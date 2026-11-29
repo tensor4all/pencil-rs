@@ -5,15 +5,18 @@ HDF5 storage. This is an I/O layer, independent of FFT providers.
 
 Requires Rust 1.96 or newer. Native dependencies depend on the selected features:
 
-- `mpi` (default): MPI-IO, named datasets, collections, and persistent sessions.
-  Requires native MPI headers, `mpicc`, and libclang for MPI bindings. Build and
-  run with the same MPI implementation; HDF5 is not needed.
+- `system` (default): selects rsmpi-rt 0.9.0's system backend and enables the
+  MPI APIs (`mpi`), including MPI-IO, named datasets, collections, and persistent
+  sessions. Requires native MPI headers, `mpicc`, and libclang; build and run
+  with the same MPI implementation. HDF5 is not needed.
+- `mpi`: enables the MPI APIs and `pencil-array` dependency, but does not select
+  an MPI backend on its own; use `system` for the supported backend.
 - `hdf5`: serial HDF5 over flat slices. Requires native serial HDF5 1.12.1 or
   newer. Disable default features to exclude MPI and `pencil-array`; use a serial
   HDF5 build to avoid native MPI dependencies as well.
-- `parallel-hdf5`: enables `mpi`, `hdf5`, and HDF5 MPIO support. Requires native
-  parallel HDF5 1.12.1 or newer, built against the same MPI implementation; a
-  serial HDF5 installation is insufficient for this feature.
+- `parallel-hdf5`: enables `mpi`, `hdf5`, and HDF5 MPIO support; use with
+  `system`. Requires native parallel HDF5 1.12.1 or newer, built against the same
+  MPI implementation; a serial HDF5 installation is insufficient for this feature.
 
 ## Serial HDF5 without MPI
 
@@ -28,7 +31,8 @@ or `HDF5_DIR`. Serial file handles disable HDF5 file locking through a per-file
 FAPL, but same-file access still requires external serialization.
 `HDF5_USE_FILE_LOCKING` can override that FAPL setting; this library does not
 modify the environment variable. Cargo features are additive: enabling `mpi` or
-`parallel-hdf5` elsewhere brings MPI back.
+`parallel-hdf5` brings in MPI APIs, but `system` is required to select the
+supported backend.
 
 Both serial functions take `(path, global_shape: &[usize], extra_shape: &[usize],
 buffer)` and return `Result<(), IoError>`; the buffer is `&[T]` for writing and

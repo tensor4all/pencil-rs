@@ -25,7 +25,7 @@ their licenses; it is provenance, not a build input.
 - Branch from `origin/dev`. Feature and fix pull requests target `dev`, and `dev`
   reaches `main` through its own pull request. `main` carries the repository
   ruleset: pull requests, the six required checks (`local-fft`, `rust`, `msrv`,
-  `serial-hdf5`, `rsmpi-rt`, `mpi-io-openmpi4`) and a branch up to date with
+  `serial-hdf5`, `downstream-communicator`, `mpi-io-openmpi4`) and a branch up to date with
   `main`. `ci.yml` defines a seventh job, `reference-source-integrity`, which the
   ruleset does not require. Renaming or removing a CI job therefore also updates
   that ruleset.
@@ -40,23 +40,25 @@ RustFFT, RealFFT, FFTW and any FFT API; that independence is the dependency set
 itself, so a new dependency there is a design change.
 
 `crates/pencil-fft` — local C2C/R2C/C2R/R2R/DHT plans, MPI- and FFTW-free by
-default (`default = []`). The opt-in `distributed` feature adds the plans over
-`pencil-array`'s checked transports; `fftw` adds the optional native backend.
-CI fails if the default tree resolves `mpi`, `pencil-array` or `pencil-fftw`.
-Tests that need a feature declare it in `required-features`, so such a test target
-does not build without it.
+default (`default = []`). The `distributed` feature adds plans over
+`pencil-array`'s checked transports but does not select an MPI backend;
+`system` selects rsmpi-rt 0.9.0's system backend and implies `distributed`.
+`fftw` adds the optional native backend. CI fails if the default tree resolves
+`mpi`, `rsmpi-rt`, `pencil-array` or `pencil-fftw`. Tests that need a feature declare it in
+`required-features`, so such a test target does not build without it.
 
 `crates/pencil-fftw` — the opt-in native FFTW adapter for the RustFFT/RealFFT
 traits. It loads a separately installed FFTW runtime at execution time, vendors
 no FFTW code, and an ordinary build or test does not need FFTW installed.
 
-`crates/pencil-io` — MPI-IO by default; `hdf5` adds serial HDF5 without MPI,
-`parallel-hdf5` adds collective HDF5. CI fails if the serial HDF5 tree resolves
-`mpi`, `mpi-sys`, `pencil-array` or the MPI build probes.
+`crates/pencil-io` — MPI-IO by default (`system` backend enabled by default);
+`hdf5` adds serial HDF5 without MPI, and `parallel-hdf5` adds collective HDF5.
+CI fails if the serial HDF5 tree resolves `mpi`, `mpi-sys`, `pencil-array` or the
+MPI build probes.
 
 Supporting trees: `tools/fftw-reference/` (opt-in Julia/FFTW reference oracle and
-its source-integrity check), `tools/rsmpi-rt.toml` (experimental runtime-MPI
-patch), `.github/workflows/ci.yml` (the gate), `.github/audit/` (the daily
+its source-integrity check), `tools/downstream-check/` (downstream communicator
+compatibility), `.github/workflows/ci.yml` (the gate), `.github/audit/` (the daily
 scheduled design/ponytail audit; Japanese prompts, files issues through
 `issues.py`). There is no `CONTRIBUTING.md` and no separate rules file: the
 API guide stays `README.md` plus the crate READMEs, and `docs/worklogs/` holds
@@ -67,19 +69,20 @@ change and measurement records only.
 Prerequisites: Rust 1.96 or newer, a C MPI with `mpicc`/`mpiexec`, `libclang`
 (bindgen builds the MPI bindings), HDF5 1.12.1 or newer for the I/O features, and
 separately installed `f32`+`f64` FFTW runtimes for the native tests. Default
-`pencil-fft` and serial-only `pencil-io` need no MPI. A missing native
+`pencil-array` and `pencil-io` use the system MPI backend; local `pencil-fft`
+and serial-only `pencil-io` need no MPI. A missing native
 prerequisite means a run was not performed; it never means it passed.
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo clippy -p pencil-fft --features distributed --all-targets --locked -- -D warnings
-cargo clippy -p pencil-fft --all-features --all-targets --locked -- -D warnings
-cargo clippy -p pencil-io --all-features --all-targets --locked -- -D warnings
-cargo test --workspace --lib --locked
+cargo clippy --workspace --features system --all-targets --locked -- -D warnings
+cargo clippy -p pencil-fft --features system --all-targets --locked -- -D warnings
+cargo clippy -p pencil-fft --features system,fftw --all-targets --locked -- -D warnings
+cargo clippy -p pencil-io --features system,hdf5,parallel-hdf5 --all-targets --locked -- -D warnings
+cargo test --workspace --features system --lib --locked
 cargo test -p pencil-fft --no-default-features --locked
 cargo test -p pencil-fftw --locked
-cargo check -p pencil-fft --features distributed --all-targets --locked
+cargo check -p pencil-fft --features system --all-targets --locked
 cargo test --workspace --doc --locked -- --show-output
 cargo doc --workspace --no-deps --locked
 cargo +1.96.0 check --workspace --all-targets --locked
@@ -113,8 +116,8 @@ Scale the gate to the change; the hosted CI jobs remain authoritative.
   exists and that each claim matches the code.
 - Any Rust change: fmt, workspace Clippy with `-D warnings`, library tests, doc
   tests and the doc build. Add the per-feature checks of every feature you
-  touched (`distributed`, the `pencil-fft` all-features set, the `pencil-io` HDF5
-  variants).
+  touched (`system`, the `pencil-fft` `system,fftw` set, and the `pencil-io`
+  HDF5 variants).
 - Anything that changes a collective, a transport or a distributed plan: the
   matching MPI matrices at their 1/4 and 1/4/6 ranks.
 - Anything MSRV-sensitive, and every dependency change: the `1.96.0` checks.
@@ -158,11 +161,9 @@ new behaviour.
   `no_run` (`crates/pencil-io/src/lib.rs`, the serial-HDF5 file example that
   needs a real HDF5 install) is the only exception. The serial-HDF5 job builds
   docs with `-D warnings`.
-- Dependencies are pinned: `mpi = "=0.8.2"` in the workspace, a committed
-  `Cargo.lock`, and `--locked` on the CI build and test commands — the
-  `rsmpi-rt` job being the deliberate exception, because its first check
-  regenerates that fork's lockfile in its own checkout. A dependency change
-  updates the lockfile in the same change.
+- Dependencies are pinned: the workspace `mpi` alias names `rsmpi-rt = "0.9.0"`,
+  with a committed `Cargo.lock` and `--locked` on CI build and test commands. A
+  dependency change updates the lockfile in the same change.
 - Steady-state local FFT, view and reduction paths are tested to allocate
   nothing. A new path keeps that property or documents and tests the exception.
 
