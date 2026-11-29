@@ -21,10 +21,12 @@ negative-sign R2C, and inverse is normalized R2C. It supports selected axes,
 batches, both transports and FFTW, but currently only out-of-place execution
 (no timing, collections or overlap variants).
 
-**Column-major migration status:** `pencil-array` migration and the distributed
-C2C selected-axis route are complete. Runtime migration and independent reference
-fixtures for other distributed FFT families, as well as `pencil-io`, remain
-follow-up work; the full FFT/I/O migration is not complete.
+**Column-major contract:** `pencil-array`, the distributed C2C selected-axis
+route, the four distributed real families, and the mixed-axis plans use the
+column-major route. The format-8 Julia reference fixtures and `pencil-io`'s v4
+single-dataset and named payloads use the same logical `[spatial..., extra...]`
+contract; the rank-contiguous v4 format stores physical-order blocks. There is
+no row-major mode or persisted-data backward-compatibility promise.
 
 FFTW-backed DCT/DST-I-IV and DHT use dedicated native real-to-real kernels,
 including componentwise complex transforms, rather than complex FFT embeddings.

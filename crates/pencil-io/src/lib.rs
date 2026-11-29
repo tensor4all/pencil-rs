@@ -17,10 +17,11 @@
 //!
 //! `write_hdf5_serial(path, global_shape, extra_shape, values)` and
 //! `read_hdf5_serial(path, global_shape, extra_shape, destination)` accept shape
-//! slices and a full flat `IoElement` buffer in row-major `[extra..., spatial...]`
-//! order. They use the same single-dataset format at `/pencil_io_v1/data` as
-//! parallel HDF5, supporting `i8`/`u8`, `i16`/`u16`, `i32`/`u32`, `i64`/`u64`,
-//! `f32`/`f64`, and `num_complex::Complex<f32>`/`Complex<f64>`.
+//! slices and a full flat `IoElement` buffer in logical column-major
+//! `[spatial..., extra...]` order with the first axis fastest. They store one
+//! dataset at `/pencil_io_v4/data`, supporting `i8`/`u8`, `i16`/`u16`,
+//! `i32`/`u32`, `i64`/`u64`, `f32`/`f64`, and
+//! `num_complex::Complex<f32>`/`Complex<f64>`.
 //! Writes exclusively create a new file (no overwrite); a returned read error
 //! leaves the destination unchanged. Serial APIs do not provide named datasets,
 //! collections, catalogs, sessions, or raw input.
@@ -46,9 +47,9 @@
 //!
 //! # Collective I/O (`mpi`)
 //!
-//! The original `write_mpi` / `read_mpi` APIs store one versioned
-//! little-endian row-major payload per file. Local buffers are packed in logical
-//! `[extra..., spatial...]` order;
+//! The original `write_mpi` / `read_mpi` APIs store one v4 little-endian
+//! column-major payload per file. Local buffers are packed in logical
+//! `[spatial..., extra...]` order with the first axis fastest;
 //! the packing is local and never gathers data at rank zero.  Readers may use
 //! a different process grid or memory-axis permutation.
 //!
@@ -90,7 +91,7 @@
 //! existing, and malformed-file errors return normally.
 //! The optional `parallel-hdf5` feature provides the same two operations over
 //! a native parallel HDF5 file.  It uses one versioned dataset at
-//! `/pencil_io_v1/data`; that is a self-describing HDF5 representation, not a
+//! `/pencil_io_v4/data`; that is a self-describing HDF5 representation, not a
 //! binary-compatible Julia PencilIO custom format.
 //!
 //! Single-call `read_mpi` and `read_hdf5` reads publish the destination only after
@@ -310,7 +311,7 @@ pub enum NamedIoError {
 
 /// The on-file format version used by both backends.
 #[cfg(any(feature = "mpi", feature = "hdf5"))]
-const FORMAT_VERSION: u64 = 1;
+const FORMAT_VERSION: u64 = 4;
 
 /// The I/O protocol namespace; array and FFT operation namespaces are unrelated.
 #[cfg(feature = "mpi")]

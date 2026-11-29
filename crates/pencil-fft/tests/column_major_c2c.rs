@@ -606,6 +606,7 @@ fn column_major_c2c_contract() {
     );
 }
 
+#[cfg(feature = "fftw")]
 fn run_math_with_plan<R: TestReal>(_topology: &Arc<MpiTopology<2>>, plan: C2cPlan<R, 4, 2>)
 where
     Complex<R>: mpi::datatype::Equivalence,

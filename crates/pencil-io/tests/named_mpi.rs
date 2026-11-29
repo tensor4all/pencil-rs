@@ -5,7 +5,8 @@ use mpi::collective::SystemOperation;
 use mpi::traits::*;
 use pencil_array::{AxisPermutation, ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_io::{
-    IoError, NamedIoError, append_mpi_named, read_mpi_named, write_mpi, write_mpi_named,
+    CatalogError, IoError, MpiFileSession, MpiIoOptions, MpiSessionError, NamedIoError,
+    append_mpi_named, read_mpi_named, read_mpi_named_catalog, write_mpi, write_mpi_named,
 };
 
 mod support;
@@ -33,6 +34,144 @@ fn reset<C: CommunicatorCollectives>(world: &C, path: &Path) {
         let _ = std::fs::remove_file(path);
     }
     world.barrier();
+}
+
+// Non-panicking root-only observations for the empty-wire block. Read success
+// is agreed on every rank; peers never hold or broadcast the file bytes.
+fn root_read_status<C: CommunicatorCollectives>(world: &C, path: &Path) -> Result<Vec<u8>, String> {
+    let local = if world.rank() == 0 {
+        std::fs::read(path).map_err(|error| error.to_string())
+    } else {
+        Ok(Vec::new())
+    };
+    let local_ok = i32::from(local.is_ok());
+    let mut all_ok = 0;
+    world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
+    if all_ok != 1 {
+        return Err(local
+            .err()
+            .unwrap_or_else(|| "peer root read failed".to_owned()));
+    }
+    Ok(local.unwrap_or_default())
+}
+
+fn root_try_exists<C: CommunicatorCollectives>(world: &C, path: &Path) -> Result<bool, String> {
+    let local = if world.rank() == 0 {
+        path.try_exists().map_err(|error| error.to_string())
+    } else {
+        Ok(false)
+    };
+    let local_ok = i32::from(local.is_ok());
+    let mut all_ok = 0;
+    world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
+    if all_ok != 1 {
+        return Err(local
+            .err()
+            .unwrap_or_else(|| "peer root existence observation failed".to_owned()));
+    }
+    let mut exists = i32::from(local.unwrap_or(false));
+    world.process_at_rank(0).broadcast_into(&mut exists);
+    Ok(exists != 0)
+}
+
+fn is_header_error(error: &NamedIoError) -> bool {
+    match error {
+        NamedIoError::Io(IoError::InvalidFile { reason }) => *reason == "named container header",
+        _ => false,
+    }
+}
+
+fn root_write_status<C: CommunicatorCollectives>(
+    world: &C,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let local = if world.rank() == 0 {
+        std::fs::write(path, bytes).map_err(|error| error.to_string())
+    } else {
+        Ok(())
+    };
+    let local_ok = i32::from(local.is_ok());
+    let mut all_ok = 0;
+    world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
+    if all_ok != 1 {
+        return Err(local
+            .err()
+            .unwrap_or_else(|| "peer root write failed".to_owned()));
+    }
+    Ok(())
+}
+
+fn install_image<C: CommunicatorCollectives>(world: &C, path: &Path, bytes: &[u8]) {
+    if let Err(error) = root_write_status(world, path, bytes) {
+        panic!("named wire image install failed: {error}");
+    }
+    world.barrier();
+}
+
+fn wire_rank_size<C: Communicator + CommunicatorCollectives>(
+    world: &C,
+) -> Result<(i32, i32), String> {
+    let rank = world.rank();
+    let size = world.size();
+    let local = match (
+        std::env::var("OMPI_COMM_WORLD_RANK"),
+        std::env::var("OMPI_COMM_WORLD_SIZE"),
+    ) {
+        (Ok(rank), Ok(size)) => rank
+            .parse::<i32>()
+            .ok()
+            .zip(size.parse::<i32>().ok())
+            .is_some_and(|(rank, size)| rank == world.rank() && size == world.size()),
+        (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => true,
+        _ => false,
+    };
+    let mut all_ok = 0;
+    world.all_reduce_into(&i32::from(local), &mut all_ok, SystemOperation::min());
+    if all_ok != 1 {
+        return Err(format!(
+            "Open MPI world environment disagrees with Rust MPI rank={rank} size={size}"
+        ));
+    }
+    Ok((rank, size))
+}
+
+// Root observes the leading 48 bytes (container header plus the first record
+// magic/version) without panicking. The success agreement comes first, then the
+// fixed 48-byte image is broadcast so every rank parses the same native value.
+fn named_wire<C: CommunicatorCollectives>(world: &C, path: &Path) -> Result<String, String> {
+    let local = if world.rank() == 0 {
+        (|| -> Result<[u8; 48], String> {
+            let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+            let mut head = [0u8; 48];
+            file.read_exact(&mut head)
+                .map_err(|error| error.to_string())?;
+            Ok(head)
+        })()
+    } else {
+        Ok([0u8; 48])
+    };
+    let local_ok = i32::from(local.is_ok());
+    let mut all_ok = 0;
+    world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
+    if all_ok != 1 {
+        return Err(local
+            .err()
+            .unwrap_or_else(|| "peer wire observation failed".to_owned()));
+    }
+    let mut head = local.unwrap_or([0u8; 48]);
+    world.process_at_rank(0).broadcast_into(&mut head[..]);
+    let mut container_version = [0u8; 8];
+    container_version.copy_from_slice(&head[8..16]);
+    let mut record_version = [0u8; 8];
+    record_version.copy_from_slice(&head[40..48]);
+    Ok(format!(
+        "{}/{},{}/{}",
+        String::from_utf8_lossy(&head[0..8]),
+        u64::from_le_bytes(container_version),
+        String::from_utf8_lossy(&head[32..40]),
+        u64::from_le_bytes(record_version)
+    ))
 }
 fn check<C: CommunicatorCollectives>(world: &C, failures: &mut Vec<String>, name: &str, ok: bool) {
     let x = i32::from(ok);
@@ -78,20 +217,20 @@ fn assert_i32(a: &PencilArray<i32, 2, 2>, extra: usize) {
     }
 }
 
-// Independent v2 parser: no production format helpers.
+// Independent v4 parser: no production format helpers.
 fn raw_oracle(bytes: &[u8]) {
     fn word(b: &[u8], p: usize) -> usize {
         u64::from_le_bytes(b[p..p + 8].try_into().unwrap()) as usize
     }
-    assert_eq!(&bytes[..8], b"PIONAM02");
-    assert_eq!(word(bytes, 8), 2);
+    assert_eq!(&bytes[..8], b"PIONAM04");
+    assert_eq!(word(bytes, 8), 4);
     assert_eq!(word(bytes, 16), 32);
     let mut p = 32;
     for (key, code, width, dims, extra) in
         [("A", 5, 4, [4, 5], vec![2]), ("B", 10, 8, [3, 4], vec![])]
     {
-        assert_eq!(&bytes[p..p + 8], b"PIOREC02");
-        assert_eq!(word(bytes, p + 8), 2);
+        assert_eq!(&bytes[p..p + 8], b"PIOREC04");
+        assert_eq!(word(bytes, p + 8), 4);
         let nl = word(bytes, p + 16);
         let ml = word(bytes, p + 24);
         let payload = word(bytes, p + 32);
@@ -120,7 +259,7 @@ fn raw_oracle(bytes: &[u8]) {
         if key == "A" {
             let expected: Vec<i32> = (0..2)
                 .flat_map(|e| {
-                    (0..4).flat_map(move |x| (0..5).map(move |y| e * 10000 + x * 100 + y))
+                    (0..5).flat_map(move |y| (0..4).map(move |x| e * 10000 + x * 100 + y))
                 })
                 .collect();
             let actual: Vec<i32> = bytes[data..data + payload]
@@ -144,7 +283,7 @@ fn raw_oracle(bytes: &[u8]) {
     assert_eq!(p, bytes.len());
 }
 
-// Independent sparse v2 fixture: >1 GiB payload, but only bounded header and
+// Independent sparse v4 fixture: >1 GiB payload, but only bounded header and
 // selected payload bytes are ever allocated or read, and none are broadcast.
 const LARGE_PAYLOAD: u64 = (1 << 30) + 8;
 const LARGE_DATA: u64 = 32 + 72 + 5 + 24;
@@ -152,12 +291,12 @@ const LARGE_END: u64 = LARGE_DATA + LARGE_PAYLOAD + 8;
 
 fn sparse_fixture(path: &Path) -> std::io::Result<()> {
     let mut file = std::fs::File::create_new(path)?;
-    file.write_all(b"PIONAM02")?;
-    for word in [2u64, 32, 0] {
+    file.write_all(b"PIONAM04")?;
+    for word in [4u64, 32, 0] {
         file.write_all(&word.to_le_bytes())?;
     }
-    file.write_all(b"PIOREC02")?;
-    for word in [2, 5, 24, LARGE_PAYLOAD, LARGE_END - 32, 1, 1, 0] {
+    file.write_all(b"PIOREC04")?;
+    for word in [4, 5, 24, LARGE_PAYLOAD, LARGE_END - 32, 1, 1, 0] {
         file.write_all(&word.to_le_bytes())?;
     }
     file.write_all(b"large")?;
@@ -327,6 +466,120 @@ fn named_mpi_matrix() {
     let mut failures = Vec::new();
 
     let a = make_i32(&world, [size, 1], [4, 5], [2]);
+    let agree = |ok: bool| {
+        let mut all_ok = 0;
+        world.all_reduce_into(&i32::from(ok), &mut all_ok, SystemOperation::min());
+        all_ok == 1
+    };
+
+    // P1: a record whose wire-order [spatial..., extra...] product overflows
+    // before reaching its trailing zero must be rejected before any commit.
+    // The writer must not accept it merely because the global and the extra
+    // products are computed separately. The legal control reaches its zero
+    // before any overflowing partial product.
+    let empty_axis = (1usize << (usize::BITS / 2 - 1)) - 1;
+    let empty_pencil = Pencil::<2, 2>::new(a.pencil().topology().clone(), [2, 1], [0, 1]).unwrap();
+    let empty = PencilArray::from_elem(
+        empty_pencil.clone(),
+        ExtraShape::new([empty_axis, empty_axis, 3, 0]).unwrap(),
+        0i32,
+    )
+    .unwrap();
+    let control = PencilArray::from_elem(
+        empty_pencil.clone(),
+        ExtraShape::new([empty_axis, empty_axis, 0, 3]).unwrap(),
+        -1i32,
+    )
+    .unwrap();
+    let fresh_path = dir.join("empty-wire-fresh.pio");
+    let append_path = dir.join("empty-wire-append.pio");
+    reset(&world, &fresh_path);
+    let fresh = write_mpi_named(&fresh_path, "empty-wire", empty.view());
+    let fresh_exists = root_try_exists(&world, &fresh_path);
+    reset(&world, &append_path);
+    let seed = write_mpi_named(&append_path, "seed", a.view());
+    let seed_ok = i32::from(seed.is_ok());
+    let mut seed_all = 0;
+    world.all_reduce_into(&seed_ok, &mut seed_all, SystemOperation::min());
+    if seed_all != 1 {
+        panic!("named empty-wire seed setup failed: {seed:?}");
+    }
+    let append_before = root_read_status(&world, &append_path);
+    let append = append_mpi_named(&append_path, "empty-wire", empty.view());
+    let append_after = root_read_status(&world, &append_path);
+    reset(&world, &fresh_path);
+    reset(&world, &append_path);
+    if let Err(error) = &fresh_exists {
+        panic!("named empty-wire existence observation failed: {error}");
+    }
+    if let Err(error) = &append_before {
+        panic!("named empty-wire byte observation failed: {error}");
+    }
+    if let Err(error) = &append_after {
+        panic!("named empty-wire byte observation failed: {error}");
+    }
+    let fresh_ok = agree(matches!(
+        &fresh,
+        Err(NamedIoError::Io(IoError::SizeLimit {
+            what: "global element count"
+        }))
+    ));
+    assert!(
+        fresh_ok,
+        "CM_NAMED_RECORD_PREFIX rank={} actual={:?} expected=SizeLimit",
+        world.rank(),
+        fresh
+    );
+    let append_ok = agree(matches!(
+        &append,
+        Err(NamedIoError::Io(IoError::SizeLimit {
+            what: "global element count"
+        }))
+    ));
+    assert!(
+        append_ok,
+        "CM_NAMED_RECORD_PREFIX rank={} actual={:?} expected=SizeLimit",
+        world.rank(),
+        append
+    );
+    let fresh_missing_ok = agree(matches!(&fresh_exists, Ok(false)));
+    assert!(
+        fresh_missing_ok,
+        "rejected fresh empty record must not create the file: {fresh_exists:?}"
+    );
+    let append_unchanged = if world.rank() == 0 {
+        append_before.as_ref().ok() == append_after.as_ref().ok()
+    } else {
+        true
+    };
+    let append_unchanged_ok = agree(append_unchanged);
+    assert!(
+        append_unchanged_ok,
+        "rejected empty append must leave every byte unchanged"
+    );
+    let control_path = dir.join("empty-wire-control.pio");
+    reset(&world, &control_path);
+    let control_write = write_mpi_named(&control_path, "control", control.view());
+    let mut control_read = PencilArray::from_elem(
+        empty_pencil,
+        ExtraShape::new([empty_axis, empty_axis, 0, 3]).unwrap(),
+        -2i32,
+    )
+    .unwrap();
+    let control_load = read_mpi_named(&control_path, "control", control_read.view_mut());
+    let control_write_ok = agree(control_write.is_ok());
+    let control_load_ok = agree(control_load.is_ok());
+    let control_empty_ok = agree(control_read.as_slice().is_empty());
+    assert!(
+        control_write_ok,
+        "legal zero-reached empty record: {control_write:?}"
+    );
+    assert!(
+        control_load_ok,
+        "legal empty record round trip: {control_load:?}"
+    );
+    assert!(control_empty_ok);
+
     reset(&world, &path);
     let slash = write_mpi_named(&path, "utf8/α", a.view());
     check(
@@ -340,12 +593,33 @@ fn named_mpi_matrix() {
     read_mpi_named(&path, "utf8/α", unicode.view_mut()).unwrap();
     assert_i32(&unicode, 2);
     reset(&world, &path);
-    check(
-        &world,
-        &mut failures,
-        "write A",
-        write_mpi_named(&path, "A", a.view()).is_ok(),
-    );
+    let a_write = write_mpi_named(&path, "A", a.view());
+    let a_write_ok = agree(a_write.is_ok());
+    check(&world, &mut failures, "write A", a_write.is_ok());
+    if !a_write_ok {
+        panic!("named first record write failed before the wire observation: {a_write:?}");
+    }
+    let (wire_rank, wire_size) =
+        wire_rank_size(&world).unwrap_or_else(|error| panic!("named wire setup failed: {error}"));
+    let actual = match named_wire(&world, &path) {
+        Ok(actual) => actual,
+        Err(error) => panic!("named wire observation failed: {error}"),
+    };
+    if actual != "PIONAM04/4,PIOREC04/4" {
+        // Stop every rank before the first failure: close the owned files, drop
+        // every MPI object, finalize, and only then assert the native wire
+        // value. The panic header is followed directly by the canonical line.
+        cleanup_owned_temp_dir(&world, &dir);
+        drop(unicode);
+        drop(control_read);
+        drop(control);
+        drop(empty);
+        drop(a);
+        drop(universe);
+        panic!(
+            "CM_NAMED_V4_WIRE rank={wire_rank} size={wire_size} actual={actual} expected=PIONAM04/4,PIOREC04/4"
+        );
+    }
     let baseline = root_bytes(&world, &path);
 
     let reader_p = Pencil::<2, 2>::new_permuted(
@@ -376,11 +650,11 @@ fn named_mpi_matrix() {
     check(
         &world,
         &mut failures,
-        "raw v2 oracle",
-        raw.get(0..8) == Some(b"PIONAM02")
-            && raw.get(8..16) == Some(&2u64.to_le_bytes())
-            && raw.get(32..40) == Some(b"PIOREC02")
-            && raw.get(40..48) == Some(&2u64.to_le_bytes()),
+        "raw v4 oracle",
+        raw.get(0..8) == Some(b"PIONAM04")
+            && raw.get(8..16) == Some(&4u64.to_le_bytes())
+            && raw.get(32..40) == Some(b"PIOREC04")
+            && raw.get(40..48) == Some(&4u64.to_le_bytes()),
     );
     assert_eq!(&raw[..baseline.len()], baseline.as_slice());
     raw_oracle(&raw);
@@ -667,6 +941,180 @@ fn named_mpi_matrix() {
         eprintln!("sparse fixture creation failed: {fixture:?}");
         failures.push("sparse fixture creation failed collectively".into());
     }
+
+    // v4 header rejection: an old container magic or version is a typed header
+    // error on read, append, catalog and session open, before any payload read.
+    let options = MpiIoOptions::default();
+    let comm = a.pencil().topology().communicator();
+    let mut header_dest =
+        PencilArray::from_elem(a.pencil().clone(), ExtraShape::new([2]).unwrap(), -123).unwrap();
+    let header_path = dir.join("v4-header-reject.pio");
+    let mut header_images: Vec<(String, Vec<u8>)> = Vec::new();
+    for (index, magic) in [b"PIONAM01", b"PIONAM02", b"PIONAM03"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut image = raw.clone();
+        image[..8].copy_from_slice(magic);
+        header_images.push((format!("old file magic {}", index + 1), image));
+    }
+    for version in [1u64, 2, 3] {
+        let mut image = raw.clone();
+        image[8..16].copy_from_slice(&version.to_le_bytes());
+        header_images.push((format!("old version {version}"), image));
+    }
+    for (label, image) in header_images {
+        install_image(&world, &header_path, &image);
+        header_dest.as_mut_slice().fill(-123);
+        let sentinel = header_dest.as_slice().to_vec();
+        let read = read_mpi_named(&header_path, "A", header_dest.view_mut());
+        let read_ok = read.as_ref().err().is_some_and(is_header_error)
+            && header_dest.as_slice() == sentinel.as_slice();
+        check(&world, &mut failures, &format!("{label}: read A"), read_ok);
+        let append = append_mpi_named(&header_path, "new", a.view());
+        let append_ok = append.as_ref().err().is_some_and(is_header_error);
+        check(
+            &world,
+            &mut failures,
+            &format!("{label}: append"),
+            append_ok,
+        );
+        let catalog = read_mpi_named_catalog(&header_path, comm);
+        let catalog_ok = match &catalog {
+            Err(CatalogError::Io(IoError::InvalidFile { reason })) => {
+                *reason == "named container header"
+            }
+            _ => false,
+        };
+        check(
+            &world,
+            &mut failures,
+            &format!("{label}: catalog"),
+            catalog_ok,
+        );
+        let read_open = match MpiFileSession::open_read(comm, &header_path, &options) {
+            Ok(mut session) => {
+                let _ = session.close();
+                false
+            }
+            Err(MpiSessionError::Named(error)) => is_header_error(&error),
+            Err(_) => false,
+        };
+        check(
+            &world,
+            &mut failures,
+            &format!("{label}: open_read"),
+            read_open,
+        );
+        let append_open = match MpiFileSession::open_append(comm, &header_path, &options) {
+            Ok(mut session) => {
+                let _ = session.close();
+                false
+            }
+            Err(MpiSessionError::Named(error)) => is_header_error(&error),
+            Err(_) => false,
+        };
+        check(
+            &world,
+            &mut failures,
+            &format!("{label}: open_append"),
+            append_open,
+        );
+    }
+
+    // A v4 container whose second record alone carries the old record version:
+    // the first record stays readable, the second is NotFound into a
+    // type/shape-matching sentinel, strict catalogs and append/open_append are
+    // InvalidTail, and open_read keeps the committed prefix.
+    let second_old_path = dir.join("v4-second-old-version.pio");
+    let mut second_old = raw.clone();
+    second_old[bstart + 8..bstart + 16].copy_from_slice(&2u64.to_le_bytes());
+    install_image(&world, &second_old_path, &second_old);
+    header_dest.as_mut_slice().fill(-123);
+    let first_read = read_mpi_named(&second_old_path, "A", header_dest.view_mut());
+    let first_ok = first_read.is_ok() && header_dest.as_slice() == a.as_slice();
+    check(
+        &world,
+        &mut failures,
+        "old second record: first record known values",
+        first_ok,
+    );
+    br.as_mut_slice().fill(-2.0);
+    let second_before = br.as_slice().to_vec();
+    let second_read = read_mpi_named(&second_old_path, "B", br.view_mut());
+    let second_ok = matches!(second_read, Err(NamedIoError::NotFound))
+        && br.as_slice() == second_before.as_slice();
+    check(
+        &world,
+        &mut failures,
+        "old second record: NotFound and destination unchanged",
+        second_ok,
+    );
+    let catalog = read_mpi_named_catalog(&second_old_path, comm);
+    check(
+        &world,
+        &mut failures,
+        "old second record: path catalog",
+        matches!(catalog, Err(CatalogError::InvalidTail)),
+    );
+    let append = append_mpi_named(&second_old_path, "new", a.view());
+    check(
+        &world,
+        &mut failures,
+        "old second record: path append",
+        matches!(append, Err(NamedIoError::InvalidTail)),
+    );
+    let append_open = match MpiFileSession::open_append(comm, &second_old_path, &options) {
+        Ok(mut session) => {
+            let _ = session.close();
+            false
+        }
+        Err(MpiSessionError::Named(error)) => matches!(error, NamedIoError::InvalidTail),
+        Err(_) => false,
+    };
+    check(
+        &world,
+        &mut failures,
+        "old second record: open_append",
+        append_open,
+    );
+    header_dest.as_mut_slice().fill(-123);
+    let prefix = match MpiFileSession::open_read(comm, &second_old_path, &options) {
+        Ok(mut session) => {
+            let read = session.read_named("A", header_dest.view_mut());
+            let read_ok = read.is_ok() && header_dest.as_slice() == a.as_slice();
+            let catalog = session.catalog();
+            let close = session.close();
+            (
+                read_ok,
+                matches!(
+                    catalog,
+                    Err(MpiSessionError::Named(NamedIoError::InvalidTail))
+                ),
+                close.is_ok(),
+            )
+        }
+        Err(_) => (false, false, false),
+    };
+    check(
+        &world,
+        &mut failures,
+        "old second record: open_read prefix",
+        prefix.0,
+    );
+    check(
+        &world,
+        &mut failures,
+        "old second record: session catalog",
+        prefix.1,
+    );
+    check(
+        &world,
+        &mut failures,
+        "old second record: session close",
+        prefix.2,
+    );
+
     issue38_named_mpi_cases(&world, &dir, &mut failures);
     cleanup_owned_temp_dir(&world, &dir);
     if !failures.is_empty() {

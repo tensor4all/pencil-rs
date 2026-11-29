@@ -1,4 +1,4 @@
-//! Single-process access to the existing HDF5 v1 dataset format.
+//! Single-process access to the HDF5 v4 dataset format.
 
 #[rustfmt::skip]
 mod global_id;
@@ -20,14 +20,18 @@ use crate::hdf5_schema::{
 };
 use crate::{COMMIT_MARKER, IoElement, IoError, MAX_PROTOCOL_RANK, format::element_count};
 
-const DATASET: &str = "/pencil_io_v1/data";
+const GROUP: &str = "pencil_io_v4";
+const DATASET: &str = "/pencil_io_v4/data";
 
-/// Creates a serial HDF5 file from a full, canonical row-major slice.
+/// Creates a serial HDF5 v4 file from a full logical column-major slice.
 ///
-/// `values` is ordered as `[extra_shape..., global_shape...]`. The global shape
-/// must have at least one axis; zero extents are allowed. The file uses the same
-/// `/pencil_io_v1/data` schema as [`crate`]'s parallel HDF5 backend, with a
-/// single-process writer grid and identity axis permutation. No MPI is used.
+/// `values` is ordered as `[global_shape..., extra_shape...]` with the first
+/// axis fastest. The global shape must have at least one axis; zero extents are
+/// allowed. The file stores one dataset at `/pencil_io_v4/data`: the native
+/// dataspace reverses every logical axis, so a row-major native write yields
+/// that column-major order, while the shape attributes stay in logical order.
+/// The single-process writer grid is `[1]` with the identity axis permutation.
+/// No MPI is used.
 ///
 /// The path must not exist. Arguments and packing are validated before file
 /// creation. A subsequent failure may leave a partial file: no rollback or
@@ -50,7 +54,7 @@ pub fn write_hdf5_serial<P: AsRef<Path>, T: IoElement>(
         let space = native(Dataspace::try_new(shape), "HDF5 serial dataspace")?;
         let file = create_file_without_locking(path)?;
         let result = (|| {
-            let group = native(file.create_group("pencil_io_v1"), "HDF5 serial group")?;
+            let group = native(file.create_group(GROUP), "HDF5 serial group")?;
             // SAFETY: live group/type/space, static NUL-terminated name, default
             // property lists. The new dataset handle is immediately RAII-owned.
             let dataset: Dataset = native(
@@ -142,12 +146,13 @@ pub fn write_hdf5_serial<P: AsRef<Path>, T: IoElement>(
     })
 }
 
-/// Reads a serial or parallel HDF5 v1 dataset into a full canonical slice.
+/// Reads a serial HDF5 v4 dataset into a full logical column-major slice.
 ///
 /// The expected shapes and scalar type must match exactly; no type conversion
-/// or shape inference is performed. `destination` uses row-major
-/// `[extra_shape..., global_shape...]` order, independently of the writer's
-/// process grid or memory permutation. No MPI is used.
+/// or shape inference is performed. `destination` uses logical column-major
+/// `[global_shape..., extra_shape...]` order with the first axis fastest,
+/// independently of the writer's process grid or memory permutation. No MPI is
+/// used.
 ///
 /// Reads stage the payload and explicitly close the file before publishing it.
 /// A returned error leaves the entire destination unchanged. Same-file access
@@ -239,7 +244,9 @@ fn layout<T: IoElement>(
         .ok_or(IoError::SizeLimit {
             what: "serial payload bytes",
         })?;
-    Ok((extra.iter().chain(global).copied().collect(), bytes))
+    // The native C-order dataspace reverses every logical column-major axis.
+    let native = global.iter().chain(extra).rev().copied().collect();
+    Ok((native, bytes))
 }
 
 fn buffer(bytes: usize) -> Result<Vec<u8>, IoError> {

@@ -10,7 +10,7 @@ use mpi::{
     datatype::Equivalence,
     traits::*,
 };
-use pencil_array::{ExtraShape, MpiTopology, Pencil, SpatialAxis};
+use pencil_array::{ExtraShape, MpiTopology, Pencil, SpatialAxis, partition_range};
 use pencil_fft::{
     AxisR2rKind, AxisSelection, AxisTransform, BackendKind, C2cPlan, Complex, DhtPlan,
     DistributedLayout, FftReal, FourierDirection, FourierDirections, MixedC2cPlan, MixedR2cPlan,
@@ -461,7 +461,7 @@ fn reduced(
         } else {
             *selection
                 .iter()
-                .max()
+                .min()
                 .expect("R2C reference selection is nonempty")
         };
         result[axis] = result[axis] / 2 + 1;
@@ -479,7 +479,7 @@ fn section_kind(element_kind: ElementKind) -> &'static str {
 fn parse_direction_fixture(text: &str) -> Result<DirectionFixture, String> {
     let lines: Vec<_> = text.lines().map(str::trim).collect();
     let mut cursor = 0;
-    if next(&lines, &mut cursor, "version")? != "PENCIL_FFTW_DIRECTION_REFERENCE 1" {
+    if next(&lines, &mut cursor, "version")? != "PENCIL_FFTW_DIRECTION_REFERENCE 2" {
         return Err("invalid direction reference version header".into());
     }
     let runtime: Vec<_> = next(&lines, &mut cursor, "runtime")?
@@ -564,13 +564,6 @@ fn parse_direction_fixture(text: &str) -> Result<DirectionFixture, String> {
         return Err("multiple RFFT axes".into());
     }
     if let Some(&axis) = boundaries.first() {
-        if transforms[..axis]
-            .iter()
-            .any(|k| !matches!(k, R2rAxisKind::Fft | R2rAxisKind::None))
-            || transforms[axis + 1..].contains(&R2rAxisKind::Fft)
-        {
-            return Err("invalid RFFT graph".into());
-        }
         output_shape[axis] = shape[axis] / 2 + 1;
     }
     let output_count = product(&output_shape, "output shape")?;
@@ -626,7 +619,7 @@ fn parse_fixture(text: &str) -> Result<Fixture, String> {
         lines.pop();
     }
     let mut cursor = 0;
-    if next(&lines, &mut cursor, "version")? != "PENCIL_FFTW_REFERENCE 7" {
+    if next(&lines, &mut cursor, "version")? != "PENCIL_FFTW_REFERENCE 8" {
         return Err("invalid reference version header".into());
     }
 
@@ -713,11 +706,6 @@ fn parse_fixture(text: &str) -> Result<Fixture, String> {
                 .iter()
                 .position(|kind| *kind == R2rAxisKind::Rfft)
                 .expect("rfft count was checked");
-            for (axis, kind) in axis_kinds.iter().enumerate() {
-                if axis > boundary && matches!(kind, R2rAxisKind::Fft | R2rAxisKind::Rfft) {
-                    return Err("mixed R2C: real prefix contains a complex axis".into());
-                }
-            }
             if original_n != Some(original_shape[boundary]) {
                 return Err("original_n does not match the RFFT axis extent".into());
             }
@@ -768,10 +756,10 @@ fn parse_fixture(text: &str) -> Result<Fixture, String> {
     if element_kind != expected_element_kind {
         return Err("element_kind is inconsistent with fixture kind".into());
     }
-    let mut input_shape = extra.clone();
-    input_shape.extend(&original_shape);
-    let mut output_shape = extra.clone();
-    output_shape.extend(reduced(kind, &original_shape, &selection, &axis_kinds));
+    let mut input_shape = original_shape.clone();
+    input_shape.extend(&extra);
+    let mut output_shape = reduced(kind, &original_shape, &selection, &axis_kinds);
+    output_shape.extend(&extra);
     let input_count = product(&input_shape, "input shape")?;
     let output_count = product(&output_shape, "output shape")?;
     let input_kind = section_kind(element_kind);
@@ -956,6 +944,9 @@ fn partial_cases() -> Vec<CaseSpec> {
         (Kind::R2c, vec![2, 3, 2, 3], vec![], vec![0, 2]),
         (Kind::R2c, vec![2, 3, 2, 3], vec![], vec![0, 3]),
         (Kind::R2c, vec![2, 3, 4], vec![2], vec![0, 2]),
+        (Kind::R2c, vec![2, 3, 4], vec![2, 3], vec![1, 2]),
+        (Kind::R2c, vec![2, 3, 4], vec![2, 3], vec![2]),
+        (Kind::R2c, vec![2, 3, 1], vec![2, 3], vec![2]),
     ]
 }
 
@@ -1024,6 +1015,44 @@ fn mixed_cases() -> Vec<MixedCaseSpec> {
             vec![],
             vec![0, 1],
             vec![R2rAxisKind::Rfft, R2rAxisKind::Dht],
+        ),
+        (
+            Kind::MixedR2c,
+            vec![3, 2, 4],
+            vec![2, 3],
+            vec![0, 1, 2],
+            vec![R2rAxisKind::Fft, R2rAxisKind::Dht, R2rAxisKind::Rfft],
+        ),
+        (
+            Kind::MixedR2c,
+            vec![4, 3, 5],
+            vec![2, 3],
+            vec![0, 2],
+            vec![R2rAxisKind::Rfft, R2rAxisKind::None, R2rAxisKind::Fft],
+        ),
+        (
+            Kind::MixedR2c,
+            vec![2, 3, 4, 5],
+            vec![2, 3],
+            vec![0, 2],
+            vec![
+                R2rAxisKind::Rfft,
+                R2rAxisKind::None,
+                R2rAxisKind::Dht,
+                R2rAxisKind::None,
+            ],
+        ),
+        (
+            Kind::MixedR2c,
+            vec![2, 3, 5, 4],
+            vec![2, 3],
+            vec![1, 2],
+            vec![
+                R2rAxisKind::None,
+                R2rAxisKind::Fft,
+                R2rAxisKind::Rfft,
+                R2rAxisKind::None,
+            ],
         ),
     ]
 }
@@ -1326,31 +1355,37 @@ fn tolerance(precision: Precision) -> (f64, f64) {
 
 fn unravel(mut linear: usize, shape: &[usize]) -> Vec<usize> {
     let mut result = vec![0; shape.len()];
-    for axis in (0..shape.len()).rev() {
+    for axis in 0..shape.len() {
         result[axis] = linear % shape[axis];
         linear /= shape[axis];
     }
     result
 }
 
-fn row_offset(shape: &[usize], indices: &[usize]) -> Result<usize, String> {
+fn column_offset(shape: &[usize], indices: &[usize]) -> Result<usize, String> {
     if shape.len() != indices.len() {
-        return Err("row-major rank mismatch".into());
+        return Err("column-major rank mismatch".into());
     }
-    shape
-        .iter()
-        .zip(indices)
-        .try_fold(0usize, |offset, (&extent, &index)| {
-            if index >= extent {
-                return Err(format!(
-                    "row-major index {index} is outside extent {extent}"
-                ));
-            }
-            offset
-                .checked_mul(extent)
-                .and_then(|value| value.checked_add(index))
-                .ok_or_else(|| "row-major offset overflow".into())
-        })
+    let mut offset = 0usize;
+    let mut stride = 1usize;
+    for (&extent, &index) in shape.iter().zip(indices) {
+        if index >= extent {
+            return Err(format!(
+                "column-major index {index} is outside extent {extent}"
+            ));
+        }
+        offset = offset
+            .checked_add(
+                index
+                    .checked_mul(stride)
+                    .ok_or("column-major offset overflow")?,
+            )
+            .ok_or("column-major offset overflow")?;
+        stride = stride
+            .checked_mul(extent)
+            .ok_or("column-major stride overflow")?;
+    }
+    Ok(offset)
 }
 
 fn offsets<const N: usize>(
@@ -1364,21 +1399,20 @@ fn offsets<const N: usize>(
         .unwrap()
         .checked_mul(product(&local_shape, "local shape").unwrap())
         .unwrap();
-    let mut physical_shape = extra.to_vec();
-    physical_shape.extend(local_shape);
-    let mut logical_shape = extra.to_vec();
-    logical_shape.extend(global);
+    let mut physical_shape = local_shape.to_vec();
+    physical_shape.extend(extra);
+    let mut logical_shape = global.to_vec();
+    logical_shape.extend(extra);
     let mut result = Vec::with_capacity(total);
     for linear in 0..total {
         let physical = unravel(linear, &physical_shape);
-        let mut index = physical[..extra.len()].to_vec();
         let mut spatial = [0; N];
         for (memory_axis, &logical_axis) in permutation.iter().enumerate() {
-            spatial[logical_axis] =
-                ranges[logical_axis].start + physical[extra.len() + memory_axis];
+            spatial[logical_axis] = ranges[logical_axis].start + physical[memory_axis];
         }
-        index.extend(spatial);
-        result.push(row_offset(&logical_shape, &index).unwrap());
+        let mut index = spatial.to_vec();
+        index.extend(&physical[N..]);
+        result.push(column_offset(&logical_shape, &index).unwrap());
     }
     result
 }
@@ -1392,14 +1426,36 @@ struct Snapshot {
 fn identity<const N: usize>() -> [usize; N] {
     std::array::from_fn(|axis| axis)
 }
-fn reverse<const N: usize>() -> [usize; N] {
-    std::array::from_fn(|axis| N - axis - 1)
+fn input_decomp<const N: usize, const M: usize>() -> [usize; M] {
+    std::array::from_fn(|slot| N - M + slot)
 }
-fn input_decomp<const M: usize>() -> [usize; M] {
-    std::array::from_fn(|axis| axis)
-}
-fn output_decomp<const M: usize>() -> [usize; M] {
-    std::array::from_fn(|axis| axis + 1)
+/// Expected output memory order after an ascending route over `selection`.
+///
+/// With `permute_dims`, each selected axis moves to the first physical
+/// position as the route advances, so the final order is the selected axes in
+/// descending order followed by the unselected axes in ascending order. An
+/// empty selection leaves the identity order.
+fn output_permutation<const N: usize>(selection: &[usize]) -> [usize; N] {
+    assert!(
+        selection.iter().all(|&axis| axis < N),
+        "selection axes must be spatial axes"
+    );
+    let mut result = [0; N];
+    let mut position = 0;
+    for axis in (0..N).rev() {
+        if selection.contains(&axis) {
+            result[position] = axis;
+            position += 1;
+        }
+    }
+    for axis in 0..N {
+        if !selection.contains(&axis) {
+            result[position] = axis;
+            position += 1;
+        }
+    }
+    assert_eq!(position, N, "selection must list each axis at most once");
+    result
 }
 
 struct Layout<'a, const N: usize> {
@@ -1407,6 +1463,43 @@ struct Layout<'a, const N: usize> {
     output: [usize; N],
     extra: &'a [usize],
     permute_dims: bool,
+    mixed: bool,
+    selection: &'a [usize],
+}
+
+/// Independently re-derives the local geometry from the global shape, the
+/// process grid and this rank's Cartesian coordinate, and the declared
+/// decomposition.
+///
+/// A decomposed axis must own exactly the floor-partitioned slab of the global
+/// extent for this rank's coordinate, and an undecomposed axis must stay whole.
+/// Together with the cross-rank ownership count this pins the ranges that
+/// `offsets` consumes without copying the production route.
+fn check_geometry<const N: usize, const M: usize>(
+    pencil: &Pencil<N, M>,
+    shape: &[usize; N],
+    label: &str,
+) {
+    let decomposition = pencil.decomposition().map(SpatialAxis::index);
+    let ranges = pencil.local_ranges();
+    let grid = pencil.topology().process_grid();
+    let coordinates = pencil.topology().local_coords();
+    for (slot, &axis) in decomposition.iter().enumerate() {
+        assert_eq!(
+            ranges[axis],
+            partition_range(shape[axis], grid[slot], coordinates[slot]).unwrap(),
+            "{label}: decomposed axis {axis} range",
+        );
+    }
+    for (axis, local) in ranges.iter().enumerate() {
+        if !decomposition.contains(&axis) {
+            assert_eq!(
+                *local,
+                0..shape[axis],
+                "{label}: undecomposed axis {axis} range"
+            );
+        }
+    }
 }
 
 fn snapshot<const N: usize, const M: usize>(
@@ -1417,35 +1510,32 @@ fn snapshot<const N: usize, const M: usize>(
     length: usize,
     label: &str,
 ) -> Snapshot {
-    let (shape, permutation, decomposition) = if output {
-        (
-            layout.output,
-            if layout.permute_dims {
-                reverse()
+    let shape = if output { layout.output } else { layout.input };
+    assert_eq!(*pencil.global_shape(), shape, "{label}: global shape");
+    let permutation = pencil.permutation().axes().map(SpatialAxis::index);
+    if output {
+        if !layout.mixed {
+            let expected_permutation = if layout.permute_dims {
+                output_permutation(layout.selection)
             } else {
                 identity()
-            },
-            output_decomp(),
-        )
+            };
+            assert_eq!(permutation, expected_permutation, "{label}: permutation");
+        }
     } else {
-        (layout.input, identity(), input_decomp())
-    };
-    assert_eq!(*pencil.global_shape(), shape, "{label}: global shape");
-    assert_eq!(
-        pencil.permutation().axes().map(SpatialAxis::index),
-        permutation,
-        "{label}: permutation"
-    );
-    assert_eq!(
-        pencil.decomposition().map(SpatialAxis::index),
-        decomposition,
-        "{label}: decomposition"
-    );
+        assert_eq!(permutation, identity(), "{label}: input permutation");
+        assert_eq!(
+            pencil.decomposition().map(SpatialAxis::index),
+            input_decomp::<N, M>(),
+            "{label}: input decomposition"
+        );
+    }
+    check_geometry(pencil, &shape, label);
     assert_eq!(extra.dimensions(), layout.extra, "{label}: extra shape");
     let offsets = offsets(layout.extra, shape, pencil.local_ranges(), permutation);
     assert_eq!(offsets.len(), length, "{label}: raw storage length");
-    let mut full = layout.extra.to_vec();
-    full.extend(shape);
+    let mut full = shape.to_vec();
+    full.extend(layout.extra);
     Snapshot {
         offsets,
         global_count: product(&full, "fixture global shape").unwrap(),
@@ -1786,6 +1876,8 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
         output: shape,
         extra: &fixture.extra,
         permute_dims,
+        mixed: false,
+        selection: &fixture.selection,
     };
     let selection = axis_selection::<N>(fixture);
     let plan = select_backend!(
@@ -1950,6 +2042,8 @@ fn mixed_c2c_case<R: Real, const N: usize, const M: usize>(
         output: shape,
         extra: &fixture.extra,
         permute_dims,
+        mixed: true,
+        selection: &fixture.selection,
     };
     let plan = select_backend!(
         MixedC2cPlan::<R, N, M>::from_shape_with_layout(
@@ -2131,6 +2225,8 @@ fn r2c_case<R: Real, const N: usize, const M: usize>(
         output: output_shape,
         extra: &fixture.extra,
         permute_dims,
+        mixed: false,
+        selection: &fixture.selection,
     };
     let plan = select_backend!(
         R2cPlan::from_shape_with_selection_and_layout(
@@ -2305,6 +2401,8 @@ fn mixed_r2c_case<R: Real, const N: usize, const M: usize>(
         output: output_shape,
         extra: &fixture.extra,
         permute_dims,
+        mixed: true,
+        selection: &fixture.selection,
     };
     let plan = select_backend!(
         MixedR2cPlan::<R, N, M>::from_shape_with_layout(
@@ -2489,6 +2587,8 @@ fn r2r_case<T: R2rValue, const N: usize, const M: usize>(
         output: shape,
         extra: &fixture.extra,
         permute_dims,
+        mixed: false,
+        selection: &fixture.selection,
     };
     let kinds = r2r_kinds::<N>(fixture);
     let plan = select_backend!(
@@ -2704,6 +2804,8 @@ fn dht_case<T: R2rValue, const N: usize, const M: usize>(
         output: shape,
         extra: &fixture.extra,
         permute_dims,
+        mixed: false,
+        selection: &fixture.selection,
     };
     let selection = axis_selection::<N>(fixture);
     let plan = select_backend!(
@@ -3069,7 +3171,7 @@ fn parser_and_offset_self_check() {
     let section = |name: &str| format!("section {name} complex 6\n{values}end\n");
     let backward_section = section("backward_expected");
     let valid = format!(
-        "PENCIL_FFTW_REFERENCE 7\nruntime julia=1.12.6 fftw_jl=1.10.0 native=3.3.12 provider=fftw\ncase c2c_2d_2x3_f64\nkind c2c\nelement_kind complex\nprecision f64\noriginal_shape 2 3\nextra_shape\naxis_kinds none none\nselected_axes 0 1\n{}{}{}{}{}",
+        "PENCIL_FFTW_REFERENCE 8\nruntime julia=1.12.6 fftw_jl=1.10.0 native=3.3.12 provider=fftw\ncase c2c_2d_2x3_f64\nkind c2c\nelement_kind complex\nprecision f64\noriginal_shape 2 3\nextra_shape\naxis_kinds none none\nselected_axes 0 1\n{}{}{}{}{}",
         section("input"),
         section("inverse_input"),
         section("forward_expected"),
@@ -3079,10 +3181,21 @@ fn parser_and_offset_self_check() {
     assert_eq!(parse_fixture(&valid).unwrap().input.len(), 6);
     assert_eq!(parse_fixture(&valid).unwrap().backward.len(), 6);
     assert!(
-        parse_fixture(&valid.replacen("PENCIL_FFTW_REFERENCE 7", "PENCIL_FFTW_REFERENCE 6", 1,))
+        parse_fixture(&valid.replacen("PENCIL_FFTW_REFERENCE 8", "PENCIL_FFTW_REFERENCE 7", 1,))
             .is_err()
     );
     assert!(parse_fixture(&valid.replacen("selected_axes 0 1", "selected_axes 1 0", 1)).is_err());
+    assert_eq!(
+        reduced(Kind::R2c, &[4, 5, 6], &[0, 2], &[R2rAxisKind::None; 3]),
+        vec![3, 5, 6],
+        "v8 R2C reduces the minimum selected axis"
+    );
+    let nonselfinverse_offsets = offsets(&[2, 3], [2, 3, 4], &[0..2, 0..3, 0..4], [1, 2, 0]);
+    assert_eq!(
+        &nonselfinverse_offsets[..16],
+        &[0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 1, 3, 5, 7],
+        "logical [spatial..., extra...] and physical [permuted spatial..., extra...] are column-major"
+    );
     assert!(parse_fixture(&valid.replacen("selected_axes 0 1", "selected_axes 0 0", 1)).is_err());
     assert!(parse_fixture(&valid.replace("axis_kinds none none", "axis_kinds fft none")).is_err());
     assert!(parse_fixture(&valid.replace("axis_kinds none none", "axis_kinds rfft none")).is_err());
@@ -3091,15 +3204,78 @@ fn parser_and_offset_self_check() {
         format!("section {name} {kind} {count}\n{values}end\n")
     };
     let r2c = format!(
-        "PENCIL_FFTW_REFERENCE 7\nruntime julia=1.12.6 fftw_jl=1.10.0 native=3.3.12 provider=fftw\ncase r2c_2d_2x3_f64\nkind r2c\nelement_kind real\nprecision f64\noriginal_shape 2 3\nextra_shape\naxis_kinds none none\nselected_axes 0 1\n{}{}{}{}{}",
+        "PENCIL_FFTW_REFERENCE 8\nruntime julia=1.12.6 fftw_jl=1.10.0 native=3.3.12 provider=fftw\ncase r2c_2d_2x3_f64\nkind r2c\nelement_kind real\nprecision f64\noriginal_shape 2 3\nextra_shape\naxis_kinds none none\nselected_axes 0 1\n{}{}{}{}{}",
         r2c_section("input", "real", 6, "1\n2\n3\n4\n5\n6\n"),
-        r2c_section("inverse_input", "complex", 4, "1 0\n2 0\n3 0\n4 0\n"),
-        r2c_section("forward_expected", "complex", 4, "1 0\n2 0\n3 0\n4 0\n"),
+        r2c_section(
+            "inverse_input",
+            "complex",
+            6,
+            "1 0\n2 0\n3 0\n4 0\n5 0\n6 0\n"
+        ),
+        r2c_section(
+            "forward_expected",
+            "complex",
+            6,
+            "1 0\n2 0\n3 0\n4 0\n5 0\n6 0\n"
+        ),
         r2c_section("inverse_expected", "real", 6, "1\n2\n3\n4\n5\n6\n"),
         r2c_section("backward_expected", "real", 6, "1\n2\n3\n4\n5\n6\n"),
     );
     let parsed_r2c = parse_fixture(&r2c).unwrap();
     assert_eq!(parsed_r2c.kind, Kind::R2c);
+    let cm_values = (0..144)
+        .map(|value| format!("{value} 0\n"))
+        .collect::<String>();
+    let cm_section = |name: &str| r2c_section(name, "complex", 144, &cm_values);
+    let cm_mixed_fixture = format!(
+        "PENCIL_FFTW_REFERENCE 8\nruntime julia=1.12.6 fftw_jl=1.10.0 native=3.3.12 provider=fftw\ncase mixed_c2c_3d_2x3x4_extra2x3_none-fft-dctii_f64\nkind mixed_c2c\nelement_kind complex\nprecision f64\noriginal_shape 2 3 4\nextra_shape 2 3\naxis_kinds none fft dctii\nselected_axes 1 2\n{}{}{}{}{}",
+        cm_section("input"),
+        cm_section("inverse_input"),
+        cm_section("forward_expected"),
+        cm_section("inverse_expected"),
+        cm_section("backward_expected"),
+    );
+    let cm_fixture = parse_fixture(&cm_mixed_fixture).unwrap();
+    assert_eq!(cm_fixture.input.len(), 144);
+    let physical_values = nonselfinverse_offsets
+        .iter()
+        .map(|&offset| cm_fixture.input[offset].re)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        &physical_values[..16],
+        &[
+            0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 1.0, 3.0, 5.0, 7.0
+        ],
+        "v8 fixture payload maps to its column-major physical view"
+    );
+    let direction_fixture = format!(
+        "PENCIL_FFTW_DIRECTION_REFERENCE 2\nruntime julia=1.12.6 fftw_jl=1.10.0 native=3.3.12 provider=fftw\ncase mixed_r2c_even\nshape 3 2\ntransforms rfft fft\ndirections forward backward\n{}{}{}{}{}",
+        r2c_section("input", "complex", 6, "1 0\n2 0\n3 0\n4 0\n5 0\n6 0\n"),
+        r2c_section("inverse_input", "complex", 4, "1 0\n2 0\n3 0\n4 0\n"),
+        r2c_section("forward_expected", "complex", 4, "1 0\n2 0\n3 0\n4 0\n"),
+        r2c_section(
+            "inverse_expected",
+            "complex",
+            6,
+            "1 0\n2 0\n3 0\n4 0\n5 0\n6 0\n"
+        ),
+        r2c_section(
+            "backward_expected",
+            "complex",
+            6,
+            "1 0\n2 0\n3 0\n4 0\n5 0\n6 0\n"
+        ),
+    );
+    let parsed_direction = parse_direction_fixture(&direction_fixture).unwrap();
+    assert_eq!(parsed_direction.transforms[0], R2rAxisKind::Rfft);
+    assert_eq!(parsed_direction.transforms[1], R2rAxisKind::Fft);
+    assert!(
+        parse_direction_fixture(&direction_fixture.replace(
+            "PENCIL_FFTW_DIRECTION_REFERENCE 2",
+            "PENCIL_FFTW_DIRECTION_REFERENCE 1"
+        ))
+        .is_err()
+    );
     assert!(parse_fixture(&r2c.replacen("selected_axes 0 1", "selected_axes", 1)).is_err());
     assert_eq!(parsed_r2c.backward.len(), 6);
     let r2c_without_backward = r2c.replacen(
@@ -3119,7 +3295,7 @@ fn parser_and_offset_self_check() {
     );
 
     let mixed_c2c = format!(
-        "PENCIL_FFTW_REFERENCE 7\nruntime julia=1.12.6 fftw_jl=1.10.0 native=3.3.12 provider=fftw\ncase mixed_c2c_2d_2x3_fft-dctii_f64\nkind mixed_c2c\nelement_kind complex\nprecision f64\noriginal_shape 2 3\nextra_shape\naxis_kinds fft dctii\nselected_axes 0 1\n{}{}{}{}{}",
+        "PENCIL_FFTW_REFERENCE 8\nruntime julia=1.12.6 fftw_jl=1.10.0 native=3.3.12 provider=fftw\ncase mixed_c2c_2d_2x3_fft-dctii_f64\nkind mixed_c2c\nelement_kind complex\nprecision f64\noriginal_shape 2 3\nextra_shape\naxis_kinds fft dctii\nselected_axes 0 1\n{}{}{}{}{}",
         section("input"),
         section("inverse_input"),
         section("forward_expected"),
@@ -3135,7 +3311,7 @@ fn parser_and_offset_self_check() {
     );
 
     let mixed_r2c = format!(
-        "PENCIL_FFTW_REFERENCE 7\nruntime julia=1.12.6 fftw_jl=1.10.0 native=3.3.12 provider=fftw\ncase mixed_r2c_2d_3x2_rfft-dht_f64\nkind mixed_r2c\nelement_kind real\nprecision f64\noriginal_shape 3 2\nextra_shape\naxis_kinds rfft dht\nselected_axes 0 1\noriginal_n 3\n{}{}{}{}{}",
+        "PENCIL_FFTW_REFERENCE 8\nruntime julia=1.12.6 fftw_jl=1.10.0 native=3.3.12 provider=fftw\ncase mixed_r2c_2d_3x2_rfft-dht_f64\nkind mixed_r2c\nelement_kind real\nprecision f64\noriginal_shape 3 2\nextra_shape\naxis_kinds rfft dht\nselected_axes 0 1\noriginal_n 3\n{}{}{}{}{}",
         r2c_section("input", "real", 6, "1\n2\n3\n4\n5\n6\n"),
         r2c_section("inverse_input", "complex", 4, "1 0\n2 0\n3 0\n4 0\n"),
         r2c_section("forward_expected", "complex", 4, "1 0\n2 0\n3 0\n4 0\n"),
@@ -3145,8 +3321,12 @@ fn parser_and_offset_self_check() {
     let parsed_mixed_r2c = parse_fixture(&mixed_r2c).unwrap();
     assert_eq!(parsed_mixed_r2c.kind, Kind::MixedR2c);
     assert_eq!(parsed_mixed_r2c.original_n, Some(3));
-    assert!(
-        parse_fixture(&mixed_r2c.replace("axis_kinds rfft dht", "axis_kinds rfft fft")).is_err()
+    let mixed_r2c_complex_suffix =
+        parse_fixture(&mixed_r2c.replace("axis_kinds rfft dht", "axis_kinds rfft fft"))
+            .expect("v8 MixedR2c permits an FFT on either side of its RFFT axis");
+    assert_eq!(
+        mixed_r2c_complex_suffix.axis_kinds,
+        vec![R2rAxisKind::Rfft, R2rAxisKind::Fft]
     );
     assert!(
         parse_fixture(&mixed_r2c.replace("axis_kinds rfft dht", "axis_kinds none dht")).is_err()
@@ -3190,7 +3370,7 @@ fn parser_and_offset_self_check() {
     );
 
     let r2r_real = format!(
-        "PENCIL_FFTW_REFERENCE 7\nruntime julia=1.12.6 fftw_jl=1.10.0 native=3.3.12 provider=fftw\ncase r2r_2d_2x3_dctii-none_f64\nkind r2r\nelement_kind real\nprecision f64\noriginal_shape 2 3\nextra_shape\naxis_kinds dctii none\nselected_axes 0\n{}{}{}{}{}",
+        "PENCIL_FFTW_REFERENCE 8\nruntime julia=1.12.6 fftw_jl=1.10.0 native=3.3.12 provider=fftw\ncase r2r_2d_2x3_dctii-none_f64\nkind r2r\nelement_kind real\nprecision f64\noriginal_shape 2 3\nextra_shape\naxis_kinds dctii none\nselected_axes 0\n{}{}{}{}{}",
         r2c_section("input", "real", 6, "1\n2\n3\n4\n5\n6\n"),
         r2c_section("inverse_input", "real", 6, "7\n8\n9\n10\n11\n12\n"),
         r2c_section("forward_expected", "real", 6, "13\n14\n15\n16\n17\n18\n"),
@@ -3227,7 +3407,7 @@ fn parser_and_offset_self_check() {
 
     let complex_values = "1 0\n2 1\n3 2\n4 3\n5 4\n6 5\n";
     let r2r_complex = format!(
-        "PENCIL_FFTW_REFERENCE 7\nruntime julia=1.12.6 fftw_jl=1.10.0 native=3.3.12 provider=fftw\ncase r2r_2d_2x3_none-dstiv_f64\nkind r2r\nelement_kind complex\nprecision f64\noriginal_shape 2 3\nextra_shape\naxis_kinds none dstiv\nselected_axes 1\n{}{}{}{}{}",
+        "PENCIL_FFTW_REFERENCE 8\nruntime julia=1.12.6 fftw_jl=1.10.0 native=3.3.12 provider=fftw\ncase r2r_2d_2x3_none-dstiv_f64\nkind r2r\nelement_kind complex\nprecision f64\noriginal_shape 2 3\nextra_shape\naxis_kinds none dstiv\nselected_axes 1\n{}{}{}{}{}",
         r2c_section("input", "complex", 6, complex_values),
         r2c_section("inverse_input", "complex", 6, complex_values),
         r2c_section("forward_expected", "complex", 6, complex_values),
@@ -3310,7 +3490,7 @@ fn parser_and_offset_self_check() {
     assert!(parse_fixture(&valid.replacen("kind c2c\n", "kind\n", 1)).is_err());
     assert_eq!(
         offsets(&[2], [2, 3], &[0..2, 0..3], [1, 0]),
-        vec![0, 3, 1, 4, 2, 5, 6, 9, 7, 10, 8, 11]
+        vec![0, 2, 4, 1, 3, 5, 6, 8, 10, 7, 9, 11]
     );
     assert!(parse_fixture(&valid.replacen("complex 6", "complex 7", 1)).is_err());
     assert!(parse_fixture(&valid.replacen("1 0", "NaN 0", 1)).is_err());
@@ -3346,6 +3526,67 @@ fn parser_and_offset_self_check() {
     assert!(compare(f64::NAN, 1.0, 1e-6, 1e-6, "nonfinite").is_err());
 }
 
+#[test]
+#[ignore = "MPI must be initialized in a separate test process"]
+fn synthetic_v8_non_mixed_consumer() {
+    let universe = mpi::initialize().expect("MPI initialization failed");
+    let world = universe.world();
+    let size = usize::try_from(world.size()).unwrap();
+    assert!(matches!(size, 1 | 4 | 6));
+    let one = MpiTopology::<1>::new(&world, [size]).unwrap();
+    let grid = match size {
+        1 => [1, 1],
+        4 => [2, 2],
+        6 => [2, 3],
+        _ => unreachable!(),
+    };
+    let two = MpiTopology::<2>::new(&world, grid).unwrap();
+    let zeros = |name: &str, kind: &str, count: usize| {
+        format!(
+            "section {name} {kind} {count}\n{}end\n",
+            match kind {
+                "real" => "0\n".repeat(count),
+                "complex" => "0 0\n".repeat(count),
+                _ => unreachable!(),
+            }
+        )
+    };
+    let header = |case: &str, kind: &str, element: &str| {
+        format!(
+            "PENCIL_FFTW_REFERENCE 8\nruntime julia=1.12.6 fftw_jl=1.10.0 native=3.3.12 provider=fftw\ncase {case}\nkind {kind}\nelement_kind {element}\nprecision f64\noriginal_shape 4 12\nextra_shape\naxis_kinds none none\nselected_axes 0 1\n"
+        )
+    };
+    let c2c = format!(
+        "{}{}{}{}{}{}",
+        header("c2c_synthetic_2d_4x12_f64", "c2c", "complex"),
+        zeros("input", "complex", 48),
+        zeros("inverse_input", "complex", 48),
+        zeros("forward_expected", "complex", 48),
+        zeros("inverse_expected", "complex", 48),
+        zeros("backward_expected", "complex", 48),
+    );
+    let r2c = format!(
+        "{}{}{}{}{}{}",
+        header("r2c_synthetic_2d_4x12_f64", "r2c", "real"),
+        zeros("input", "real", 48),
+        zeros("inverse_input", "complex", 36),
+        zeros("forward_expected", "complex", 36),
+        zeros("inverse_expected", "real", 48),
+        zeros("backward_expected", "real", 48),
+    );
+    for text in [c2c, r2c] {
+        let fixture = parse_fixture(&text).unwrap();
+        assert_eq!(fixture.shape, vec![4, 12]);
+        for permute_dims in [false, true] {
+            run_fixture(&fixture, &one, &two, permute_dims, world.rank());
+        }
+    }
+    println!(
+        "\nPENCIL_FFTW_SYNTHETIC_CONSUMER_RAN rank={} size={size}",
+        world.rank()
+    );
+}
+
 fn run_direction_c2c<R: Real, const N: usize, const M: usize>(
     topology: Arc<MpiTopology<M>>,
     fixture: &DirectionFixture,
@@ -3369,11 +3610,14 @@ fn run_direction_c2c<R: Real, const N: usize, const M: usize>(
         .unwrap(),
         directions
     );
+    let selection: Vec<usize> = (0..N).collect();
     let layout = Layout {
         input: shape,
         output: shape,
         extra: &[],
         permute_dims,
+        mixed: false,
+        selection: &selection,
     };
     let mut source = plan.allocate_input().unwrap();
     let input_snap = snapshot(
@@ -3469,6 +3713,8 @@ fn run_direction_mixed<R: Real, const N: usize, const M: usize>(
         output: shape,
         extra: &[],
         permute_dims,
+        mixed: true,
+        selection: &[],
     };
     let mut source = plan.allocate_input().unwrap();
     let input_snap = snapshot(
@@ -3566,6 +3812,8 @@ fn run_direction_real<R: Real, const N: usize, const M: usize>(
         output: *plan.output_pencil().global_shape(),
         extra: &[],
         permute_dims,
+        mixed: true,
+        selection: &[],
     };
     let mut source = plan.allocate_input().unwrap();
     let input_snap = snapshot(
@@ -3629,6 +3877,12 @@ fn fftw_direction_reference_parser() {
         .map(PathBuf::from)
         .expect("PENCIL_FFTW_DIRECTION_FIXTURES is required for the opted-in direction test");
     let fixtures = direction_fixtures(&directory);
+    assert_eq!(fixtures.len(), 5, "v8 direction fixture count");
+    let direction_configurations = fixtures.len() * 2 * 2 * 2;
+    assert_eq!(
+        direction_configurations, 40,
+        "v8 direction configuration count"
+    );
     let universe = mpi::initialize().expect("MPI initialization failed");
     let world = universe.world();
     let size = usize::try_from(world.size()).unwrap();
@@ -3731,6 +3985,11 @@ fn fftw_direction_reference_parser() {
             }
         }
     }
+    println!(
+        "PENCIL_FFTW_DIRECTION_REFERENCE_RAN_RANK rank={} fixtures={} configurations={direction_configurations}",
+        world.rank(),
+        fixtures.len()
+    );
     if world.rank() == 0 {
         println!("PENCIL_FFTW_DIRECTION_REFERENCE_RAN fixtures=5 configurations=40");
     }
@@ -3787,6 +4046,18 @@ fn fftw_reference_matrix() {
     assert_eq!(layouts, expected_layouts);
     let layout_policies = 2;
     let total_layouts = layouts * layout_policies;
+    let transport_runs = total_layouts * 2;
+    let total_fixtures = fixtures.len() + 5;
+    let total_configurations = transport_runs + 40;
+    assert_eq!(fixtures.len(), 96, "v8 base fixture file count");
+    assert_eq!(layouts, 164, "v8 base case/layout count");
+    assert_eq!(total_layouts, 328, "v8 base memory-policy count");
+    assert_eq!(transport_runs, 656, "v8 base transport count");
+    assert_eq!(total_fixtures, 101, "v8 total fixture file count");
+    assert_eq!(
+        total_configurations, 696,
+        "v8 total transport configuration count"
+    );
     println!(
         "PENCIL_FFTW_REFERENCE_MATRIX_STARTED fixtures={} layouts={layouts} layout_policies={layout_policies} total_layouts={total_layouts}",
         fixtures.len()
@@ -3797,7 +4068,8 @@ fn fftw_reference_matrix() {
         }
     }
     println!(
-        "PENCIL_FFTW_REFERENCE_MATRIX_RAN fixtures={} layouts={layouts} layout_policies={layout_policies} total_layouts={total_layouts}",
+        "PENCIL_FFTW_REFERENCE_MATRIX_RAN rank={} fixtures={} layouts={layouts} layout_policies={layout_policies} total_layouts={total_layouts} transport_runs={transport_runs} total_fixtures={total_fixtures} total_configurations={total_configurations}",
+        world.rank(),
         fixtures.len()
     );
 }

@@ -9,6 +9,8 @@ use pencil_io::{
 };
 
 mod support;
+#[cfg(feature = "parallel-hdf5")]
+use support::root_status;
 use support::{cleanup_owned_temp_dir, owned_temp_dir};
 
 fn root_write<C: CommunicatorCollectives>(world: &C, path: &std::path::Path, bytes: &[u8]) {
@@ -43,8 +45,10 @@ fn array<C: Communicator>(world: &C, grid: [usize; 2], value: i32) -> PencilArra
 
 fn raw_bytes(n: usize, prefix: usize, trailer: usize) -> Vec<u8> {
     let mut bytes = vec![0xa5; prefix];
-    for value in 0..(n * n) {
-        bytes.extend_from_slice(&(value as i32).to_be_bytes());
+    for y in 0..n {
+        for x in 0..n {
+            bytes.extend_from_slice(&((x * n + y) as i32).to_be_bytes());
+        }
     }
     bytes.extend(std::iter::repeat_n(0x5a, trailer));
     bytes
@@ -74,8 +78,12 @@ fn raw_case<T: pencil_io::IoElement + PartialEq + std::fmt::Debug>(
         let big = order == RawByteOrder::Big
             || (order == RawByteOrder::Native && cfg!(target_endian = "big"));
         let mut bytes = vec![0xa5; 7];
-        for i in 0..30 {
-            bytes.extend(encode(value(i), big));
+        for e in 0..2 {
+            for y in 0..5 {
+                for x in 0..3 {
+                    bytes.extend(encode(value(e * 15 + x * 5 + y), big));
+                }
+            }
         }
         bytes.extend([0xff; 9]);
         let path = dir.join(format!("scalar-{}-{order:?}.raw", T::CODE));
@@ -421,10 +429,12 @@ fn new_options_and_raw_contracts() {
 
     let complex_raw = directory.join("complex-independent-big.raw");
     let mut complex_bytes = vec![0xa5; 5];
-    for value in 0..n * n {
-        let value = value as f64;
-        complex_bytes.extend_from_slice(&(value + 0.25).to_be_bytes());
-        complex_bytes.extend_from_slice(&(-value - 0.5).to_be_bytes());
+    for y in 0..n {
+        for x in 0..n {
+            let value = (x * n + y) as f64;
+            complex_bytes.extend_from_slice(&(value + 0.25).to_be_bytes());
+            complex_bytes.extend_from_slice(&(-value - 0.5).to_be_bytes());
+        }
     }
     root_write(&world, &complex_raw, &complex_bytes);
     let topology = MpiTopology::<2>::new(&world, [1, n]).unwrap();
@@ -584,15 +594,24 @@ fn hdf5_options<C: CommunicatorCollectives>(
         .hint("fapl", "sec2");
     write_hdf5_with_options(&path, source.view(), &write_options).unwrap();
     world.barrier();
-    if world.rank() == 0 {
-        let file = File::open(&path).unwrap();
+    root_status(world, || {
+        let file = File::open(&path).map_err(|e| e.to_string())?;
         let dataset = file
-            .group("/pencil_io_v1")
-            .unwrap()
+            .group("/pencil_io_v4")
+            .map_err(|e| e.to_string())?
             .dataset("data")
-            .unwrap();
-        assert_eq!(dataset.chunk(), Some(vec![2, 2]));
-    }
+            .map_err(|e| e.to_string())?;
+        let chunk = dataset
+            .dcpl()
+            .map_err(|e| e.to_string())?
+            .get_chunk()
+            .map_err(|e| e.to_string())?;
+        if chunk != Some(vec![2, 2]) {
+            return Err(format!("default chunk {chunk:?}"));
+        }
+        drop(dataset);
+        file.close().map_err(|e| e.to_string())
+    });
     world.barrier();
 
     let mut destination = array(world, [1, world.size() as usize], -1);
@@ -702,12 +721,24 @@ fn hdf5_options<C: CommunicatorCollectives>(
     )
     .unwrap();
     world.barrier();
-    if world.rank() == 0 {
-        let f = File::open(&empty_path).unwrap();
-        let d = f.dataset("/pencil_io_v1/data").unwrap();
-        assert_eq!(d.chunk(), Some(vec![3, 8, 9]));
-        assert_eq!(d.shape()[0], 0);
-    }
+    root_status(world, || {
+        let file = File::open(&empty_path).map_err(|e| e.to_string())?;
+        let dataset = file
+            .dataset("/pencil_io_v4/data")
+            .map_err(|e| e.to_string())?;
+        let chunk = dataset
+            .dcpl()
+            .map_err(|e| e.to_string())?
+            .get_chunk()
+            .map_err(|e| e.to_string())?;
+        if chunk != Some(vec![9, 8, 3]) {
+            return Err("empty chunk shape".to_owned());
+        }
+        if dataset.shape().first() != Some(&0) {
+            return Err("empty native extent".to_owned());
+        }
+        file.close().map_err(|e| e.to_string())
+    });
     world.barrier();
     assert!(
         write_hdf5_with_options(

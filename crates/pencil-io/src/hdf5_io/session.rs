@@ -25,7 +25,7 @@ fn test_post_op(comm: &CartesianCommunicator, phase: u8) -> Result<(), IoError> 
     aggregate_cleanup_result(comm, error).map_or(Ok(()), Err)
 }
 
-const TREE: &[u8] = b"/pencil_io_tree_v1\0";
+const TREE: &[u8] = b"/pencil_io_tree_v4\0";
 const MAX_DEPTH: usize = 32;
 const MAX_PATH: usize = 4096;
 const MAX_COMPONENT: usize = 255;

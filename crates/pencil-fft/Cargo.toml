@@ -57,3 +57,18 @@ path = "tests/legacy_local_error_compat.rs"
 name = "fftw_distributed"
 path = "tests/fftw_distributed.rs"
 required-features = ["distributed", "fftw"]
+
+[[test]]
+name = "column_major_mixed_contract"
+path = "tests/column_major_mixed_contract.rs"
+required-features = ["distributed"]
+
+[[test]]
+name = "column_major_real"
+path = "tests/column_major_real.rs"
+required-features = ["distributed"]
+
+[[test]]
+name = "column_major_real_default"
+path = "tests/column_major_real_default.rs"
+required-features = ["distributed"]

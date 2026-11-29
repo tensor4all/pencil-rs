@@ -27,6 +27,14 @@ mod support {
 }
 use support::{cleanup_owned_temp_dir, owned_temp_dir, reset_file};
 
+#[path = "tests/raw_wire_fixture.rs"]
+mod raw_wire_fixture;
+use self::raw_wire_fixture::raw_global_bytes;
+
+#[path = "tests/named_wire_fixture.rs"]
+mod named_wire_fixture;
+use self::named_wire_fixture::{raw_container_header, raw_single_dim_record};
+
 const MAIN_COLUMNS: usize = 16_384;
 const COLLECTION_COLUMNS: usize = 8_192;
 const BOUNDARY_COLUMNS: usize = 24_576;
@@ -262,16 +270,6 @@ fn array_for(
     let mut array = PencilArray::from_elem(pencil, ExtraShape::scalar(), base).unwrap();
     fill(&mut array, base);
     array
-}
-
-fn raw_global_bytes(shape: [usize; 2], base: f64) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(shape[0] * shape[1] * std::mem::size_of::<f64>());
-    for x in 0..shape[0] {
-        for y in 0..shape[1] {
-            bytes.extend_from_slice(&(base + (x * 1000 + y) as f64).to_le_bytes());
-        }
-    }
-    bytes
 }
 
 fn write_raw_file(rig: &Rig<'_>, path: &Path, shape: [usize; 2], base: f64) {
@@ -856,14 +854,6 @@ fn named_checks(rig: &Rig<'_>) {
     );
 }
 
-fn raw_container_header() -> [u8; 32] {
-    let mut header = [0u8; 32];
-    header[..8].copy_from_slice(b"PIONAM02");
-    header[8..16].copy_from_slice(&2u64.to_le_bytes());
-    header[16..24].copy_from_slice(&32u64.to_le_bytes());
-    header
-}
-
 // T1: the scanner's collectives must not grow with the record count. Expected
 // values are derived from the format: one 32-byte container header read, then a
 // 72-byte header plus name, metadata, no payload, and an 8-byte commit marker.
@@ -950,33 +940,6 @@ fn scan_counts_checks(rig: &Rig<'_>) {
 }
 
 const COMMIT_WORD: u64 = 0x434f_4d4d_4954_5445;
-
-fn raw_single_dim_record(name: &[u8], dimension: u64, marker: u64) -> Vec<u8> {
-    let metadata_len = 24usize;
-    let payload = dimension as usize * std::mem::size_of::<f64>();
-    let total = 72 + name.len() + metadata_len + payload + 8;
-    let mut out = Vec::new();
-    out.extend_from_slice(b"PIOREC02");
-    for value in [
-        2u64,
-        name.len() as u64,
-        metadata_len as u64,
-        payload as u64,
-        total as u64,
-        crate::ScalarType::F64.code(),
-        std::mem::size_of::<f64>() as u64,
-        0,
-    ] {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    out.extend_from_slice(name);
-    out.extend_from_slice(&1u64.to_le_bytes());
-    out.extend_from_slice(&0u64.to_le_bytes());
-    out.extend_from_slice(&dimension.to_le_bytes());
-    out.resize(out.len() + payload, 0);
-    out.extend_from_slice(&marker.to_le_bytes());
-    out
-}
 
 fn raw_named_container(records: &[Vec<u8>]) -> Vec<u8> {
     let mut out = raw_container_header().to_vec();

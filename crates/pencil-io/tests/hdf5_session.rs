@@ -2,7 +2,7 @@
 
 use mpi::traits::*;
 use num_complex::{Complex32, Complex64};
-use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
+use pencil_array::{AxisPermutation, ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_io::{
     Hdf5FileSession, Hdf5ReadOptions, Hdf5SessionError, Hdf5WriteOptions, IoElement, IoError,
     MpiIoMode, MpiIoOptions,
@@ -11,6 +11,16 @@ use std::path::Path;
 
 mod support;
 use support::{cleanup_owned_temp_dir, owned_temp_dir};
+
+fn all_ranks_ok<C: CommunicatorCollectives>(world: &C, ok: bool) -> bool {
+    let mut all_ok = 0;
+    world.all_reduce_into(
+        &i32::from(ok),
+        &mut all_ok,
+        mpi::collective::SystemOperation::min(),
+    );
+    all_ok == 1
+}
 
 fn array<T: IoElement>(
     world: &mpi::topology::SimpleCommunicator,
@@ -60,51 +70,61 @@ fn root_action(world: &mpi::topology::SimpleCommunicator, action: impl FnOnce())
     world.barrier();
 }
 fn malicious(world: &mpi::topology::SimpleCommunicator, path: &Path, kind: usize) {
-    root_action(world, || {
-        let file = hdf5_metno::File::create(path).unwrap();
-        let group = file.create_group("pencil_io_tree_v1").unwrap();
+    support::root_status(world, || {
+        let file = hdf5_metno::File::create(path).map_err(|e| e.to_string())?;
+        let group = file
+            .create_group("pencil_io_tree_v4")
+            .map_err(|e| e.to_string())?;
         match kind {
-            0 => group.link_soft("/missing", "soft").unwrap(),
-            1 => group
-                .link_external("missing-external.h5", "/outside", "external")
-                .unwrap(),
-            2 => group.link_hard("/pencil_io_tree_v1", "cycle").unwrap(),
-            3 => {
-                group
-                    .new_dataset::<f64>()
-                    .shape([2])
-                    .create("unknown")
-                    .unwrap();
-            }
+            0 => group.link_soft("/missing", "soft"),
+            1 => group.link_external("missing-external.h5", "/outside", "external"),
+            2 => group.link_hard("/pencil_io_tree_v4", "cycle"),
+            3 => group
+                .new_dataset::<f64>()
+                .shape([2])
+                .create("unknown")
+                .map(|_| ()),
             4 => {
-                file.unlink("pencil_io_tree_v1").unwrap();
-                file.link_soft("/missing", "pencil_io_tree_v1").unwrap();
+                file.unlink("pencil_io_tree_v4")
+                    .map_err(|e| e.to_string())?;
+                file.link_soft("/missing", "pencil_io_tree_v4")
             }
             5 => {
-                file.unlink("pencil_io_tree_v1").unwrap();
-                file.link_external("missing-external.h5", "/outside", "pencil_io_tree_v1")
-                    .unwrap();
+                file.unlink("pencil_io_tree_v4")
+                    .map_err(|e| e.to_string())?;
+                file.link_external("missing-external.h5", "/outside", "pencil_io_tree_v4")
             }
             _ => unreachable!(),
         }
+        .map_err(|e| e.to_string())?;
+        file.close().map_err(|e| e.to_string())
     });
     let topology = MpiTopology::<2>::new(world, [world.size() as usize, 1]).unwrap();
-    let result =
+    let opened =
         Hdf5FileSession::open_read(path, topology.communicator(), &MpiIoOptions::default());
-    if kind >= 4 {
-        assert!(result.is_err());
+    let open_ok = opened.is_ok();
+    let mut session = opened.ok();
+    let mut dest = array(world, ExtraShape::scalar(), -123.0);
+    let catalog_ok = session
+        .as_mut()
+        .is_some_and(|session| session.catalog().is_err());
+    let read_ok = session.as_mut().is_some_and(|session| {
+        session
+            .read("soft", dest.view_mut(), &Hdf5ReadOptions::default())
+            .is_err()
+    });
+    let unchanged = dest.as_slice().iter().all(|&v| v == -123.0);
+    let close_ok = session
+        .as_mut()
+        .is_some_and(|session| session.close().is_ok());
+    let ok = if kind >= 4 {
+        !open_ok
     } else {
-        let mut session = result.unwrap();
-        assert!(session.catalog().is_err());
-        let mut dest = array(world, ExtraShape::scalar(), -123.0);
-        assert!(
-            session
-                .read("soft", dest.view_mut(), &Hdf5ReadOptions::default())
-                .is_err()
-        );
-        assert!(dest.as_slice().iter().all(|&v| v == -123.0));
-        session.close().unwrap();
-    }
+        open_ok && catalog_ok && read_ok && unchanged && close_ok
+    };
+    // HDF5 session open uses agreed phases, so a mixed open result aborts in the
+    // source before this branch and cannot leave peers in a later collective.
+    assert!(all_ranks_ok(world, ok), "malicious case {kind}");
 }
 
 #[test]
@@ -254,27 +274,145 @@ fn persistent_native_hierarchy_and_protocol() {
     session.close().unwrap();
     assert!(session.catalog().is_err());
     drop(session);
-    root_action(&world, || {
-        let file = hdf5_metno::File::open(&path).unwrap();
-        assert_eq!(
-            file.group("pencil_io_tree_v1/a/b")
-                .unwrap()
-                .member_names()
-                .unwrap(),
-            ["f32"]
-        );
-        let dataset = file.dataset("pencil_io_tree_v1/a/b/f32").unwrap();
-        assert_eq!(dataset.shape(), [world.size() as usize + 1, 3]);
-        assert!(!dataset.filters().is_empty());
-        assert!(
+
+    // Old tree roots fail at root kind checking; a v4 root with an old leaf
+    // version is lazy for open_read and fails in the catalog scalar metadata.
+    // Every version uses its own copy of the normal v4 file.
+    for version in 1..=3u64 {
+        let old_tree_root = directory.join(format!("old-tree-root-v{version}.h5"));
+        support::root_status(&world, || {
+            std::fs::copy(&path, &old_tree_root).map_err(|e| e.to_string())?;
+            let file = hdf5_metno::File::open_rw(&old_tree_root).map_err(|e| e.to_string())?;
+            file.relink("pencil_io_tree_v4", &format!("pencil_io_tree_v{version}"))
+                .map_err(|e| e.to_string())?;
+            file.close().map_err(|e| e.to_string())
+        });
+        world.barrier();
+        for append in [false, true] {
+            let opened = if append {
+                Hdf5FileSession::open_append(&old_tree_root, comm, &MpiIoOptions::default())
+            } else {
+                Hdf5FileSession::open_read(&old_tree_root, comm, &MpiIoOptions::default())
+            };
+            let (open_ok, open_err, close_ok) = match opened {
+                Ok(mut session) => (true, None, session.close().is_ok()),
+                Err(error) => (false, Some(error), true),
+            };
+            let expected = !open_ok
+                && matches!(
+                    open_err.as_ref(),
+                    Some(Hdf5SessionError::Io(IoError::CollectivePrecondition {
+                        phase: "session hard link and object kind"
+                    }))
+                )
+                && close_ok;
+            assert!(
+                all_ranks_ok(&world, expected),
+                "old tree root v{version} append={append}: open_ok={open_ok} err={open_err:?} close={close_ok}"
+            );
+        }
+    }
+    for version in 1..=3u64 {
+        let old_tree_leaf = directory.join(format!("old-tree-leaf-v{version}.h5"));
+        support::root_status(&world, || {
+            std::fs::copy(&path, &old_tree_leaf).map_err(|e| e.to_string())?;
+            let file = hdf5_metno::File::open_rw(&old_tree_leaf).map_err(|e| e.to_string())?;
+            let dataset = file
+                .dataset("pencil_io_tree_v4/i32")
+                .map_err(|e| e.to_string())?;
             dataset
-                .read_raw::<f32>()
-                .unwrap()
-                .iter()
-                .all(|&v| v == 1.25)
+                .delete_attr("pencil_io_version")
+                .map_err(|e| e.to_string())?;
+            dataset
+                .new_attr::<u64>()
+                .create("pencil_io_version")
+                .and_then(|attr| attr.as_writer().write_scalar(&version))
+                .map_err(|e| e.to_string())?;
+            drop(dataset);
+            file.close().map_err(|e| e.to_string())
+        });
+        world.barrier();
+        let opened = Hdf5FileSession::open_read(&old_tree_leaf, comm, &MpiIoOptions::default());
+        let (mut leaf_session, open_ok) = match opened {
+            Ok(session) => (Some(session), true),
+            Err(error) => {
+                eprintln!("old tree leaf v{version} open_read: {error:?}");
+                (None, false)
+            }
+        };
+        let old_leaf_catalog = leaf_session.as_mut().map(|session| session.catalog());
+        let catalog_ok = open_ok
+            && matches!(
+                &old_leaf_catalog,
+                Some(Err(Hdf5SessionError::Io(IoError::CollectivePrecondition {
+                    phase: "session catalog scalar metadata"
+                })))
+            );
+        let close_ok = leaf_session
+            .as_mut()
+            .is_none_or(|session| session.close().is_ok());
+        let all_ok = all_ranks_ok(&world, catalog_ok && close_ok);
+        assert!(
+            all_ok,
+            "old tree leaf v{version} catalog/close: open_ok={open_ok} catalog={old_leaf_catalog:?} close_ok={close_ok}"
         );
-        assert!(!file.link_exists("pencil_io_named_v1"));
+        let old_leaf_append =
+            Hdf5FileSession::open_append(&old_tree_leaf, comm, &MpiIoOptions::default());
+        let (append_ok, append_err, append_close) = match old_leaf_append {
+            Ok(mut session) => (true, None, session.close().is_ok()),
+            Err(error) => (false, Some(error), true),
+        };
+        let append_expected = !append_ok
+            && matches!(
+                append_err.as_ref(),
+                Some(Hdf5SessionError::Io(IoError::CollectivePrecondition {
+                    phase: "session catalog scalar metadata"
+                }))
+            )
+            && append_close;
+        assert!(
+            all_ranks_ok(&world, append_expected),
+            "old tree leaf v{version} open_append: open_ok={append_ok} err={append_err:?} close={append_close}"
+        );
+    }
+    support::root_status(&world, || {
+        let file = hdf5_metno::File::open(&path).map_err(|e| e.to_string())?;
+        let members = file
+            .group("pencil_io_tree_v4/a/b")
+            .and_then(|group| group.member_names())
+            .map_err(|e| e.to_string())?;
+        if members.len() != 1 || members.first().is_none_or(|name| name.as_str() != "f32") {
+            return Err("nested tree members".to_owned());
+        }
+        let dataset = file
+            .dataset("pencil_io_tree_v4/a/b/f32")
+            .map_err(|e| e.to_string())?;
+        if dataset.shape() != [3, world.size() as usize + 1] {
+            return Err("nested tree native shape".to_owned());
+        }
+        if dataset
+            .dcpl()
+            .map_err(|e| e.to_string())?
+            .get_filters()
+            .map_err(|e| e.to_string())?
+            .is_empty()
+        {
+            return Err("nested tree filters".to_owned());
+        }
+        let raw = dataset.read_raw::<f32>().map_err(|e| e.to_string())?;
+        if !raw.iter().all(|&value| value == 1.25) {
+            return Err("nested tree payload".to_owned());
+        }
+        let roots = file.member_names().map_err(|e| e.to_string())?;
+        if roots
+            .iter()
+            .any(|name| name.trim_start_matches('/') == "pencil_io_named_v4")
+        {
+            return Err("unexpected named namespace".to_owned());
+        }
+        file.close().map_err(|e| e.to_string())
     });
+    world.barrier();
     let mut a = Hdf5FileSession::open_read(&path, comm, &MpiIoOptions::default()).unwrap();
     let mut b = Hdf5FileSession::open_read(&path, comm, &MpiIoOptions::default()).unwrap();
     if world.size() > 1 {
@@ -307,28 +445,51 @@ fn persistent_native_hierarchy_and_protocol() {
         .unwrap();
     append.close().unwrap();
     // A second name for a valid leaf must reject the entire catalog.
-    root_action(&world, || {
-        let file = hdf5_metno::File::open_rw(&path).unwrap();
-        file.link_hard("/pencil_io_tree_v1/i32", "/pencil_io_tree_v1/alias")
-            .unwrap();
+    support::root_status(&world, || {
+        let file = hdf5_metno::File::open_rw(&path).map_err(|e| e.to_string())?;
+        file.link_hard("/pencil_io_tree_v4/i32", "/pencil_io_tree_v4/alias")
+            .map_err(|e| e.to_string())?;
+        file.close().map_err(|e| e.to_string())
     });
+    world.barrier();
     let mut invalid = Hdf5FileSession::open_read(&path, comm, &MpiIoOptions::default()).unwrap();
-    assert!(invalid.catalog().is_err());
-    invalid.close().unwrap();
-    root_action(&world, || {
-        let file = hdf5_metno::File::open_rw(&path).unwrap();
-        file.unlink("pencil_io_tree_v1/alias").unwrap();
-        file.dataset("pencil_io_tree_v1/i32")
-            .unwrap()
+    let catalog_ok = invalid.catalog().is_err();
+    let close_ok = invalid.close().is_ok();
+    let all_ok = all_ranks_ok(&world, catalog_ok && close_ok);
+    assert!(
+        all_ok,
+        "aliased tree catalog/close: catalog_ok={catalog_ok} close_ok={close_ok}"
+    );
+    support::root_status(&world, || {
+        let file = hdf5_metno::File::open_rw(&path).map_err(|e| e.to_string())?;
+        file.unlink("pencil_io_tree_v4/alias")
+            .map_err(|e| e.to_string())?;
+        file.dataset("pencil_io_tree_v4/i32")
+            .map_err(|e| e.to_string())?
             .attr("pencil_io_commit")
-            .unwrap()
+            .map_err(|e| e.to_string())?
             .write_scalar(&0x494e_434f_4d50_4c45u64)
-            .unwrap();
+            .map_err(|e| e.to_string())?;
+        file.close().map_err(|e| e.to_string())
     });
+    world.barrier();
     let mut invalid = Hdf5FileSession::open_read(&path, comm, &MpiIoOptions::default()).unwrap();
-    assert!(invalid.catalog().is_err());
-    invalid.close().unwrap();
-    assert!(Hdf5FileSession::open_append(&path, comm, &MpiIoOptions::default()).is_err());
+    let catalog_ok = invalid.catalog().is_err();
+    let close_ok = invalid.close().is_ok();
+    let all_ok = all_ranks_ok(&world, catalog_ok && close_ok);
+    assert!(
+        all_ok,
+        "incomplete tree catalog/close: catalog_ok={catalog_ok} close_ok={close_ok}"
+    );
+    let reopened = Hdf5FileSession::open_append(&path, comm, &MpiIoOptions::default());
+    let (open_ok, open_err, close_ok) = match reopened {
+        Ok(mut session) => (true, None, session.close().is_ok()),
+        Err(error) => (false, Some(error), true),
+    };
+    assert!(
+        all_ranks_ok(&world, !open_ok && close_ok),
+        "incomplete tree open_append: open_ok={open_ok} err={open_err:?} close_ok={close_ok}"
+    );
     for kind in 0..6 {
         malicious(
             &world,
@@ -345,8 +506,23 @@ fn persistent_native_hierarchy_and_protocol() {
                 .env("HOME", &mpi_tmp)
                 .env("PENCIL_HDF_SESSION_CHILD", mode).env("PENCIL_HDF_SESSION_PATH", directory.join(format!("child-{mode}.h5")))
                 .arg("-c").arg("ulimit -c 0; exec mpiexec --mca orte_base_help_aggregate 0 --mca orte_tmpdir_base \"$2\" --oversubscribe -n 1 \"$1\" --exact persistent_native_hierarchy_and_protocol --nocapture")
-                .arg("hdf-session-child").arg(std::env::current_exe().unwrap()).arg(mpi_tmp);
+                .arg("hdf-session-child").arg(std::env::current_exe().unwrap()).arg(&mpi_tmp);
             let output = command.output().unwrap();
+            eprintln!(
+                "session child diag {mode}: directory={directory:?} directory_bytes={} mpi_tmp={mpi_tmp:?} mpi_tmp_bytes={} child_path={:?} child_path_bytes={} status={:?} stdout={:?} mpi_tmp_entries={:?}",
+                std::os::unix::ffi::OsStrExt::as_bytes(directory.as_os_str()).len(),
+                std::os::unix::ffi::OsStrExt::as_bytes(mpi_tmp.as_os_str()).len(),
+                directory.join(format!("child-{mode}.h5")),
+                std::os::unix::ffi::OsStrExt::as_bytes(
+                    directory.join(format!("child-{mode}.h5")).as_os_str()
+                )
+                .len(),
+                output.status,
+                output.stdout,
+                std::fs::read_dir(&mpi_tmp).and_then(|entries| entries
+                    .map(|entry| entry.map(|entry| entry.file_name()))
+                    .collect::<std::io::Result<Vec<_>>>()),
+            );
             assert_eq!(
                 output.status.success(),
                 mode == "closed" || mode == "closed-finalized",
@@ -390,28 +566,36 @@ fn persistent_native_hierarchy_and_protocol() {
         .write("grid", source.view(), &Hdf5WriteOptions::default())
         .unwrap();
     grid_session.close().unwrap();
-    root_action(&world, || {
-        let file = hdf5_metno::File::open_rw(&bad_grid).unwrap();
-        let dataset = file.dataset("pencil_io_tree_v1/grid").unwrap();
-        dataset.delete_attr("pencil_io_writer_grid").unwrap();
+    support::root_status(&world, || {
+        let file = hdf5_metno::File::open_rw(&bad_grid).map_err(|e| e.to_string())?;
+        let dataset = file
+            .dataset("pencil_io_tree_v4/grid")
+            .map_err(|e| e.to_string())?;
+        dataset
+            .delete_attr("pencil_io_writer_grid")
+            .map_err(|e| e.to_string())?;
         dataset
             .new_attr::<u64>()
             .shape([3usize])
             .create("pencil_io_writer_grid")
-            .unwrap()
-            .write_raw(&[1u64, 1, 1])
-            .unwrap();
-        file.close().unwrap();
+            .and_then(|attr| attr.write_raw(&[1u64, 1, 1]))
+            .map_err(|e| e.to_string())?;
+        file.close().map_err(|e| e.to_string())
     });
+    world.barrier();
     let mut bad = Hdf5FileSession::open_read(&bad_grid, comm, &MpiIoOptions::default()).unwrap();
-    assert!(bad.catalog().is_err());
+    let catalog_ok = bad.catalog().is_err();
     let mut untouched = array(&world, ExtraShape::scalar(), -5i32);
+    let read_ok = bad
+        .read("grid", untouched.view_mut(), &Hdf5ReadOptions::default())
+        .is_err();
+    let untouched_ok = untouched.as_slice().iter().all(|&v| v == -5);
+    let close_ok = bad.close().is_ok();
+    let all_ok = all_ranks_ok(&world, catalog_ok && read_ok && untouched_ok && close_ok);
     assert!(
-        bad.read("grid", untouched.view_mut(), &Hdf5ReadOptions::default())
-            .is_err()
+        all_ok,
+        "bad grid catalog/read/close: catalog_ok={catalog_ok} read_ok={read_ok} untouched_ok={untouched_ok} close_ok={close_ok}"
     );
-    assert!(untouched.as_slice().iter().all(|&v| v == -5));
-    bad.close().unwrap();
     // Run after the normal HDF5 session control to separate native path failures
     // from failures in the existing lifecycle/protocol coverage.
     let oversized_path = std::path::PathBuf::from("h".repeat(64 * 1024 + 1));
@@ -430,5 +614,179 @@ fn persistent_native_hierarchy_and_protocol() {
             panic!("64 KiB HDF5 session path unexpectedly reached native create");
         }
     }
+    // The tree API has no collection writer: a combined-extra array is the
+    // documented representation. Member stays the outermost native block.
+    let combined_path = directory.join("combined-extra.h5");
+    let combined_topology =
+        MpiTopology::<3>::new(&world, [world.size() as usize, 1, 1]).map_err(|e| e.to_string());
+    let combined_prepared = (|| -> Result<_, String> {
+        let topology = combined_topology.as_ref().map_err(|e| e.to_string())?;
+        let pencil = Pencil::<3, 3>::new_permuted(
+            topology.clone(),
+            [2, 3, 5],
+            [2, 0, 1],
+            AxisPermutation::new([2, 0, 1]).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let extra = ExtraShape::new([4, 7, 3]).map_err(|e| e.to_string())?;
+        PencilArray::from_elem(pencil, extra, 0i32).map_err(|e| e.to_string())
+    })();
+    assert!(
+        all_ranks_ok(&world, combined_prepared.is_ok()),
+        "combined tree writer preparation: {:?}",
+        combined_prepared.as_ref().err()
+    );
+    let mut combined = combined_prepared.unwrap();
+    let combined_pencil = combined.pencil().clone();
+    let combined_extra = combined.extra_shape().clone();
+    {
+        let mut view = combined.view_mut();
+        let ranges = view.pencil().local_ranges().clone();
+        let mut fill_ok = true;
+        for e0 in 0..4 {
+            for e1 in 0..7 {
+                for member in 0..3 {
+                    for z in 0..ranges[2].len() {
+                        for y in 0..ranges[1].len() {
+                            for x in 0..ranges[0].len() {
+                                let tag =
+                                    (((((member * 7 + e1) * 4 + e0) * 5 + ranges[2].start + z) * 3
+                                        + ranges[1].start
+                                        + y)
+                                        * 2
+                                        + ranges[0].start
+                                        + x) as i32;
+                                if let Some(slot) = view.get_local_mut(&[e0, e1, member], [x, y, z])
+                                {
+                                    *slot = tag;
+                                } else {
+                                    fill_ok = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            all_ranks_ok(&world, fill_ok),
+            "combined tree writer local indices"
+        );
+    }
+    let combined_comm = combined_pencil.topology().communicator();
+    let mut combined_session =
+        Hdf5FileSession::create(&combined_path, combined_comm, &MpiIoOptions::default()).unwrap();
+    let combined_group = combined_session.create_group("a");
+    let combined_write =
+        combined_session.write("a/combined", combined.view(), &Hdf5WriteOptions::default());
+    let combined_close = combined_session.close();
+    assert!(
+        all_ranks_ok(
+            &world,
+            combined_group.is_ok() && combined_write.is_ok() && combined_close.is_ok()
+        ),
+        "combined tree create/write/close: {combined_group:?} {combined_write:?} {combined_close:?}"
+    );
+    support::root_status(&world, || {
+        let file = hdf5_metno::File::open(&combined_path).map_err(|e| e.to_string())?;
+        let dataset = file
+            .dataset("pencil_io_tree_v4/a/combined")
+            .map_err(|e| e.to_string())?;
+        if dataset.shape() != [3, 7, 4, 5, 3, 2] {
+            return Err("combined tree native shape".to_owned());
+        }
+        let raw = dataset.read_raw::<i32>().map_err(|e| e.to_string())?;
+        for member in 0..3 {
+            for e1 in 0..7 {
+                for e0 in 0..4 {
+                    for z in 0..5 {
+                        for y in 0..3 {
+                            for x in 0..2 {
+                                let index = (((((member * 7 + e1) * 4 + e0) * 5 + z) * 3 + y) * 2
+                                    + x) as usize;
+                                if raw.get(index) != Some(&(index as i32)) {
+                                    return Err(format!("combined tree payload {index}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        file.close().map_err(|e| e.to_string())
+    });
+    world.barrier();
+    let reader_topology =
+        MpiTopology::<3>::new(&world, [world.size() as usize, 1, 1]).map_err(|e| e.to_string());
+    let reader_prepared = (|| -> Result<_, String> {
+        let topology = reader_topology.as_ref().map_err(|e| e.to_string())?;
+        let pencil = Pencil::<3, 3>::new_permuted(
+            topology.clone(),
+            [2, 3, 5],
+            [0, 1, 2],
+            AxisPermutation::new([1, 2, 0]).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        PencilArray::from_elem(pencil, combined_extra.clone(), -1).map_err(|e| e.to_string())
+    })();
+    assert!(
+        all_ranks_ok(&world, reader_prepared.is_ok()),
+        "combined tree reader preparation: {:?}",
+        reader_prepared.as_ref().err()
+    );
+    let mut combined_dest = reader_prepared.unwrap();
+    let mut combined_reader =
+        Hdf5FileSession::open_read(&combined_path, combined_comm, &MpiIoOptions::default())
+            .unwrap();
+    let combined_catalog = combined_reader.catalog();
+    let combined_catalog_ok = combined_catalog.as_ref().is_ok_and(|entries| {
+        entries.len() == 1
+            && entries.first().is_some_and(|info| {
+                info.name() == Some("a/combined")
+                    && info.global_shape() == [2u64, 3, 5].as_slice()
+                    && info.extra_shape() == [4u64, 7, 3].as_slice()
+            })
+    });
+    let combined_read = combined_reader.read(
+        "a/combined",
+        combined_dest.view_mut(),
+        &Hdf5ReadOptions::default(),
+    );
+    let combined_read_close = combined_reader.close();
+    let mut combined_values = combined_read.is_ok();
+    if combined_values {
+        let ranges = combined_dest.pencil().local_ranges().clone();
+        for e0 in 0..4 {
+            for e1 in 0..7 {
+                for member in 0..3 {
+                    for z in 0..ranges[2].len() {
+                        for y in 0..ranges[1].len() {
+                            for x in 0..ranges[0].len() {
+                                let index =
+                                    ((((member * 7 + e1) * 4 + e0) * 5 + ranges[2].start + z) * 3
+                                        + ranges[1].start
+                                        + y)
+                                        * 2
+                                        + ranges[0].start
+                                        + x;
+                                combined_values &=
+                                    combined_dest.view().get_local(&[e0, e1, member], [x, y, z])
+                                        == Some(&(index as i32));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        all_ranks_ok(&world, combined_catalog_ok),
+        "combined tree catalog: {combined_catalog:?}"
+    );
+    assert!(
+        all_ranks_ok(&world, combined_values && combined_read_close.is_ok()),
+        "combined tree reader: {combined_read:?} {combined_read_close:?}"
+    );
+
     cleanup_owned_temp_dir(&world, &directory);
 }

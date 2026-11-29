@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use mpi::collective::SystemOperation;
 use mpi::traits::*;
 use num_complex::Complex;
 use pencil_array::{AxisPermutation, ExtraShape, MpiTopology, Pencil, PencilArray};
@@ -20,6 +21,18 @@ fn patch_u64(bytes: &mut [u8], offset: usize, value: u64) -> Result<(), String> 
         .ok_or_else(|| format!("patch offset {offset} outside file"))?;
     slot.copy_from_slice(&value.to_le_bytes());
     Ok(())
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, String> {
+    let end = offset
+        .checked_add(8)
+        .ok_or_else(|| "CM_IO_V4_header_field offset overflow".to_owned())?;
+    let slot = bytes
+        .get(offset..end)
+        .ok_or_else(|| format!("CM_IO_V4_header_field offset {offset} outside file"))?;
+    Ok(u64::from_le_bytes(
+        slot.try_into().expect("validated eight-byte header field"),
+    ))
 }
 
 fn prepare_case<C, F>(world: &C, baseline: &Path, case: &Path, mutate: F)
@@ -110,6 +123,9 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
         if baseline.get(0..8) != Some(b"PENCILIO") {
             return Err("MPI magic".to_owned());
         }
+        if read_u64_le(&baseline, 8)? != 4 {
+            return Err("CM_IO_V4_version".to_owned());
+        }
         let marker = baseline
             .get(24..32)
             .ok_or_else(|| "MPI commit marker bounds".to_owned())?;
@@ -118,15 +134,24 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
         }
         let mut expected_payload = Vec::new();
         for e in 0..2 {
-            for x in 0..4 {
-                for y in 0..5 {
+            for y in 0..5 {
+                for x in 0..4 {
                     let value: i32 = e * 1000 + x * 100 + y;
                     expected_payload.extend_from_slice(&value.to_le_bytes());
                 }
             }
         }
         if baseline.get(152..) != Some(expected_payload.as_slice()) {
-            return Err("MPI canonical payload".to_owned());
+            let actual = baseline.get(152..).unwrap_or_default();
+            let first = actual
+                .iter()
+                .zip(expected_payload.iter())
+                .position(|(actual, expected)| actual != expected);
+            return Err(format!(
+                "CM_IO_V4_payload first_byte={first:?} actual_len={} expected_len={}",
+                actual.len(),
+                expected_payload.len()
+            ));
         }
         Ok(())
     });
@@ -155,6 +180,165 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
     let mut destination = PencilArray::from_elem(reader_pencil, extra, -777i32).unwrap();
     read_mpi(&path, destination.view_mut()).unwrap();
     assert_i32_values(&destination);
+
+    // The v4 wire payload is logical column-major: spatial axis 0 is the
+    // fastest, then the remaining spatial axes, then the extra axes.  Keep
+    // the expected bytes independent of the production pack/layout helpers.
+    let volume_path = directory.join("volume-cm-v4.pio");
+    reset_file(&world, &volume_path);
+    let volume_writer_topology = MpiTopology::<2>::new(&world, [size, 1]).unwrap();
+    let volume_writer_pencil =
+        Pencil::<3, 2>::new(volume_writer_topology, [2, 3, 5], [0, 1]).unwrap();
+    let volume_extra = ExtraShape::new([2, 3]).unwrap();
+    let mut volume_source =
+        PencilArray::from_elem(volume_writer_pencil, volume_extra.clone(), -1i32).unwrap();
+    {
+        let mut view = volume_source.view_mut();
+        let ranges = view.pencil().local_ranges().clone();
+        for e1 in 0..3 {
+            for e0 in 0..2 {
+                for x in 0..ranges[0].len() {
+                    for y in 0..ranges[1].len() {
+                        for z in 0..ranges[2].len() {
+                            let global_x = ranges[0].start + x;
+                            let global_y = ranges[1].start + y;
+                            let global_z = ranges[2].start + z;
+                            *view.get_local_mut(&[e0, e1], [x, y, z]).unwrap() = (global_x
+                                + 10 * global_y
+                                + 100 * global_z
+                                + 1000 * e0
+                                + 10000 * e1)
+                                as i32;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    write_mpi(&volume_path, volume_source.view()).unwrap();
+    world.barrier();
+
+    let volume_baseline = root_read(&world, &volume_path);
+    root_status(&world, || {
+        if volume_baseline.get(0..8) != Some(b"PENCILIO") {
+            return Err("CM_IO_V4_magic".to_owned());
+        }
+        if read_u64_le(&volume_baseline, 8)? != 4 {
+            return Err("CM_IO_V4_version".to_owned());
+        }
+        if read_u64_le(&volume_baseline, 24)? != 0x434f_4d4d_4954_5445u64 {
+            return Err("CM_IO_V4_commit_marker".to_owned());
+        }
+        let header_len = read_u64_le(&volume_baseline, 16)?;
+        let expected_header_len = 96 + 8 * (2 * 3 + 2 + 2);
+        if header_len != expected_header_len {
+            return Err(format!(
+                "CM_IO_V4_header_length actual={header_len} expected={expected_header_len}"
+            ));
+        }
+        let payload_offset = read_u64_le(&volume_baseline, 64)?;
+        if payload_offset != header_len {
+            return Err(format!(
+                "CM_IO_V4_payload_offset actual={payload_offset} expected={header_len}"
+            ));
+        }
+        let payload_bytes = read_u64_le(&volume_baseline, 72)?;
+        if payload_bytes != 720 {
+            return Err(format!(
+                "CM_IO_V4_payload_bytes actual={payload_bytes} expected=720"
+            ));
+        }
+        let expected_file_len = header_len
+            .checked_add(payload_bytes)
+            .ok_or_else(|| "CM_IO_V4_file_length overflow".to_owned())?;
+        if u64::try_from(volume_baseline.len()).ok() != Some(expected_file_len) {
+            return Err(format!(
+                "CM_IO_V4_file_length actual={} expected={expected_file_len}",
+                volume_baseline.len()
+            ));
+        }
+        let mut expected_payload = Vec::new();
+        for e1 in 0..3 {
+            for e0 in 0..2 {
+                for z in 0..5 {
+                    for y in 0..3 {
+                        for x in 0..2 {
+                            let value: i32 = x + 10 * y + 100 * z + 1000 * e0 + 10000 * e1;
+                            expected_payload.extend_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        let payload_start = usize::try_from(payload_offset)
+            .map_err(|_| "CM_IO_V4_payload_offset does not fit usize".to_owned())?;
+        let actual_payload = volume_baseline
+            .get(payload_start..)
+            .ok_or_else(|| "CM_IO_V4_payload bounds".to_owned())?;
+        if actual_payload != expected_payload.as_slice() {
+            let first = actual_payload
+                .iter()
+                .zip(expected_payload.iter())
+                .position(|(actual, expected)| actual != expected);
+            return Err(format!(
+                "CM_IO_V4_payload first_byte={first:?} actual_len={} expected_len={}",
+                actual_payload.len(),
+                expected_payload.len()
+            ));
+        }
+        Ok(())
+    });
+    world.barrier();
+
+    let volume_reader_topology = MpiTopology::<2>::new(&world, [1, size]).unwrap();
+    let volume_reader_pencil = Pencil::<3, 2>::new_permuted(
+        volume_reader_topology,
+        [2, 3, 5],
+        [2, 1],
+        AxisPermutation::new([1, 2, 0]).unwrap(),
+    )
+    .unwrap();
+    let mut volume_destination =
+        PencilArray::from_elem(volume_reader_pencil, volume_extra, -777i32).unwrap();
+    read_mpi(&volume_path, volume_destination.view_mut()).unwrap();
+    {
+        let view = volume_destination.view();
+        let ranges = view.pencil().local_ranges().clone();
+        let mut mismatch = None;
+        'coordinates: for e1 in 0..3 {
+            for e0 in 0..2 {
+                for z in 0..ranges[2].len() {
+                    for y in 0..ranges[1].len() {
+                        for x in 0..ranges[0].len() {
+                            let global_x = ranges[0].start + x;
+                            let global_y = ranges[1].start + y;
+                            let global_z = ranges[2].start + z;
+                            let expected = (global_x
+                                + 10 * global_y
+                                + 100 * global_z
+                                + 1000 * e0
+                                + 10000 * e1) as i32;
+                            let actual = view.get_local(&[e0, e1], [x, y, z]);
+                            if actual != Some(&expected) {
+                                mismatch = Some(format!(
+                                    "global=({global_x},{global_y},{global_z},{e0},{e1}) expected={expected} actual={actual:?}"
+                                ));
+                                break 'coordinates;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(detail) = &mismatch {
+            eprintln!("CM_IO_V4_coordinate rank={} {detail}", world.rank());
+        }
+        let local_ok = i32::from(mismatch.is_none());
+        let mut all_ok = 0;
+        world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
+        assert_eq!(all_ok, 1, "CM_IO_V4_coordinate");
+    }
+    world.barrier();
 
     let missing_path = directory.join("missing.pio");
     reset_file(&world, &missing_path);

@@ -16,7 +16,7 @@ where
 {
     R2cPlan::from_shape(
         Arc::clone(topology),
-        [4, real_len],
+        [real_len, 4],
         ExtraShape::new(vec![batch_count]).unwrap(),
     )
     .unwrap()
@@ -145,7 +145,7 @@ where
     let batch_count = chunk + 1;
     let plan = R2cPlan::<R, 2, M>::from_shape_with_layout(
         Arc::clone(topology),
-        [4, 6],
+        [6, 4],
         ExtraShape::new(vec![batch_count]).unwrap(),
         DistributedLayout {
             permute_dims: true,
@@ -170,7 +170,7 @@ where
 {
     let plan = R2cPlan::<R, 2, M>::from_shape_with_selection(
         Arc::clone(topology),
-        [4, 2],
+        [2, 4],
         ExtraShape::scalar(),
         AxisSelection::all(),
     )
@@ -178,10 +178,10 @@ where
     let mut workspace = plan.allocate_workspace().unwrap();
     let boundary = plan.core.real_stage_index.unwrap();
     let reduction_axis = plan.core.stages[boundary].axis;
-    assert_eq!(reduction_axis, 1);
+    assert_eq!(reduction_axis, 0);
     let (real_len, complex_len) = r2c_lengths(&plan.core);
     assert_eq!((real_len, complex_len), (2, 2));
-    let depth = normalization_depth([4, 2], plan.core.selection, reduction_axis);
+    let depth = normalization_depth([2, 4], plan.core.selection, reduction_axis);
     assert_eq!(depth, 3.0);
     let relative = 128.0 * <R as crate::private::Sealed>::pencil_fft_epsilon_f64() * depth;
     let inverse_absolute =
@@ -203,11 +203,11 @@ where
             {
                 let mut data = boundary_data(&plan, &workspace);
                 for row in 0..4 {
-                    if let Some(value) = data.get_global_mut(&[], [row, k]) {
+                    if let Some(value) = data.get_global_mut(&[], [k, row]) {
                         *value = Complex::new(one, R::zero());
                     }
                 }
-                if let Some(value) = data.get_global_mut(&[], [0, k]) {
+                if let Some(value) = data.get_global_mut(&[], [k, 0]) {
                     *value = Complex::new(one, R::from_f64(im).unwrap());
                 }
                 let result = validate_with_mode(&plan, &mut workspace, &data, normalize);
@@ -226,7 +226,7 @@ where
                 .zip([true, true, false])
             {
                 let mut data = boundary_data(&plan, &workspace);
-                if let Some(value) = data.get_global_mut(&[], [0, k]) {
+                if let Some(value) = data.get_global_mut(&[], [k, 0]) {
                     *value = Complex::new(R::zero(), R::from_f64(im).unwrap());
                 }
                 let result = validate_with_mode(&plan, &mut workspace, &data, normalize);
@@ -261,7 +261,7 @@ where
     ] {
         let mut data = boundary_data(&plan, &workspace);
         for i in 0..4 {
-            if let Some(value) = data.get_global_mut(&[batch], [i, plane]) {
+            if let Some(value) = data.get_global_mut(&[batch], [plane, i]) {
                 *value = Complex::new(R::from_f64(re).unwrap(), R::from_f64(im).unwrap());
             }
         }
@@ -296,7 +296,7 @@ where
         let mut data = boundary_data(&plan, &workspace);
         data.as_mut_slice().fill(Complex::new(huge, R::zero()));
         for i in 0..4 {
-            if let Some(value) = data.get_global_mut(&[batch], [i, plane]) {
+            if let Some(value) = data.get_global_mut(&[batch], [plane, i]) {
                 *value = Complex::new(R::zero(), small);
             }
         }
@@ -322,7 +322,7 @@ where
     // Non-endpoint bins stay unconstrained.
     let mut data = boundary_data(&plan, &workspace);
     for i in 0..4 {
-        if let Some(value) = data.get_global_mut(&[chunk], [i, 1]) {
+        if let Some(value) = data.get_global_mut(&[chunk], [1, i]) {
             *value = Complex::new(R::zero(), huge);
         }
     }
@@ -335,7 +335,7 @@ where
         if real_len % 2 == 1 && complex_len > 1 {
             let mut data = boundary_data(&plan, &workspace);
             for i in 0..4 {
-                if let Some(value) = data.get_global_mut(&[batch_count - 1], [i, complex_len - 1]) {
+                if let Some(value) = data.get_global_mut(&[batch_count - 1], [complex_len - 1, i]) {
                     *value = Complex::new(R::zero(), huge);
                 }
             }
@@ -343,7 +343,7 @@ where
         }
         let mut data = boundary_data(&plan, &workspace);
         for i in 0..4 {
-            if let Some(value) = data.get_global_mut(&[batch_count - 1], [i, 0]) {
+            if let Some(value) = data.get_global_mut(&[batch_count - 1], [0, i]) {
                 *value = Complex::new(R::zero(), huge);
             }
         }
@@ -484,7 +484,7 @@ where
 
     let overlap_plan = R2cPlan::<R, 2, 1>::from_shape_with_layout(
         Arc::clone(topology),
-        [4, 6],
+        [6, 4],
         ExtraShape::new(vec![batch_count]).unwrap(),
         DistributedLayout {
             transpose_method: TransposeMethod::PointToPoint,
@@ -518,7 +518,7 @@ where
     let mut source = plan.allocate_output().unwrap();
     source.as_mut_slice().fill(zero_complex::<R>());
     for i in 0..4 {
-        if let Some(value) = source.get_global_mut(&[batch_count - 1], [i, 0]) {
+        if let Some(value) = source.get_global_mut(&[batch_count - 1], [0, i]) {
             *value = Complex::new(R::zero(), R::from_f64(1e30).unwrap());
         }
     }
@@ -543,7 +543,7 @@ where
         let mut view = array.complex_view_mut().unwrap();
         view.as_mut_slice().fill(zero_complex::<R>());
         for i in 0..4 {
-            if let Some(value) = view.get_global_mut(&[batch_count - 1], [i, 0]) {
+            if let Some(value) = view.get_global_mut(&[batch_count - 1], [0, i]) {
                 *value = Complex::new(R::zero(), R::from_f64(1e30).unwrap());
             }
         }
@@ -568,7 +568,7 @@ where
     let chunk = ENDPOINT_BATCH_CHUNK;
     let batch_count = chunk + 1;
     let plan = chunk_plan::<R, 1>(topology, batch_count, 6);
-    let pencil = Pencil::<2, 1>::new(Arc::clone(topology), [4, 4], [1]).unwrap();
+    let pencil = Pencil::<2, 1>::new(Arc::clone(topology), [4, 4], [0]).unwrap();
     let mut array = ManyPencilArray::<Complex<R>, 2, 1>::from_elem(
         vec![pencil],
         0,
@@ -626,7 +626,7 @@ where
     let batch_count = chunk + 1;
     let plan = R2cPlan::<R, 2, 1>::from_shape_with_layout(
         Arc::clone(topology),
-        [4, 6],
+        [6, 4],
         ExtraShape::new(vec![batch_count]).unwrap(),
         DistributedLayout {
             transpose_method: TransposeMethod::PointToPoint,
@@ -678,7 +678,7 @@ where
     let mut source = plan.allocate_output().unwrap();
     source.as_mut_slice().fill(zero_complex::<R>());
     for i in 0..4 {
-        if let Some(value) = source.get_global_mut(&[batch_count - 1], [i, 0]) {
+        if let Some(value) = source.get_global_mut(&[batch_count - 1], [0, i]) {
             *value = Complex::new(R::zero(), R::from_f64(1e30).unwrap());
         }
     }

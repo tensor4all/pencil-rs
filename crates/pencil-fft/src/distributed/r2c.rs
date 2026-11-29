@@ -3,7 +3,6 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::{
-    cmp::Ordering,
     mem::{align_of, size_of},
     sync::Arc,
     time::Instant,
@@ -35,11 +34,11 @@ use super::{
     OPERATION_R2C_INVERSE, OPERATION_R2C_INVERSE_IN_PLACE, OPERATION_R2C_PLAN, R2cError,
     StagePreparation, TransformPlanCore, TransformStage, TransformTiming, TransposeMethod,
     VALUE_KIND_R2C, agree_execution_descriptor_ref, agree_header, agree_result,
-    allocate_complex_workspace_buffers, build_descriptor, build_route, build_transitions,
-    collective_valid, convert_strided_complex_reverse, convert_strided_real_forward,
-    descriptor_len, initialized_vec, map_array_allocation, prepare_complex_stage_for_backend,
-    registered_pencils, strided_complex_line_len, validate_out_of_place,
-    validate_workspace_lengths_values, zero_complex,
+    allocate_complex_workspace_buffers, build_descriptor, build_transitions, collective_valid,
+    convert_strided_complex_reverse, convert_strided_real_forward, descriptor_len, initialized_vec,
+    map_array_allocation, prepare_complex_stage_for_backend, registered_pencils,
+    strided_complex_line_len, validate_out_of_place, validate_workspace_lengths_values,
+    zero_complex,
 };
 
 #[cfg(test)]
@@ -80,16 +79,32 @@ pub(super) enum RealOrientation {
 /// See the [crate-level compatibility and failure contract](crate#distributed-compatibility-and-failure-contract)
 /// for endpoint identity, workspace ownership, and error boundaries.
 ///
-/// This API requires `N >= 2` and `1 <= M < N`. The input uses identity
-/// permutation and decomposition `[0..M)` with the original real global shape.
-/// A non-empty [`AxisSelection`] chooses the largest selected axis as the
-/// real-to-half-complex boundary. Its extent `n` becomes `n / 2 + 1`; selected
-/// lower axes are complex stages and unselected axes are identity stages. The
-/// route still contains all `N` stages and `N - 1` transitions, including
-/// real-prefix transposes before a non-last boundary. The final output uses
-/// decomposition `[1..=M]`; memory order is reversed by default and remains
-/// identity when `layout.permute_dims` is false. Empty selections are
-/// collectively rejected before native planning.
+/// This API requires `N >= 2` and `1 <= M < N`. The canonical input uses
+/// identity memory permutation and the default trailing-`M` decomposition
+/// `[N-M..N)` with the original real global shape; [`Self::from_shape`] builds
+/// it, while [`Self::from_pencil`]/[`Self::from_array`] accept a
+/// caller-supplied pencil or array only with this canonical input layout
+/// (otherwise construction returns `InvalidInputLayout`). A non-empty
+/// [`AxisSelection`] chooses the smallest selected logical axis `r` as the
+/// real-to-half-complex boundary. Its extent `n` becomes `n / 2 + 1`; it is
+/// transformed first, then the remaining selected axes are complex stages in
+/// ascending logical-axis order. Unselected axes have no route stage. For
+/// logical shape `[Nx, Ny, Nz]` with all axes selected, the logical reduced
+/// global shape is `[Nx/2+1, Ny, Nz]`; for a partial selection, only its
+/// smallest selected axis is reduced. [`Self::output_pencil`] is authoritative
+/// for the physical result: its global shape is the logical reduced shape,
+/// while its permutation, decomposition, and local shapes/ranges give the
+/// actual memory order and distribution. With the default
+/// `layout.permute_dims = true`, each transformed selected axis moves to the
+/// first physical memory position, so a full ascending forward route ends in
+/// reversed logical-axis memory order (`[z, y, x]` for logical `[x, y, z]`;
+/// the global physical spatial extents are then `[Nz, Ny, Nx/2+1]`, while
+/// per-rank local shapes and ranges stay separate). Partial selections and an explicit
+/// reduction axis keep the route's actual composition, which is not a general
+/// reversal. `layout.permute_dims = false` keeps identity memory order at
+/// every stage. `inverse`/`backward` consume the recorded output layout and
+/// traverse the route in reverse back to the canonical input layout. Empty
+/// selections are collectively rejected before native planning.
 ///
 /// Constructors and `forward`/`inverse`/`backward` are collective. Every rank must use
 /// the same communicator context, API and call order, scalar type, transport
@@ -142,7 +157,7 @@ pub(super) enum RealOrientation {
 ///             ExtraShape::scalar(),
 ///         )?;
 ///         assert_eq!(plan.input_pencil().global_shape(), &[2 * world_size, 5]);
-///         assert_eq!(plan.output_pencil().global_shape(), &[2 * world_size, 3]);
+///         assert_eq!(plan.output_pencil().global_shape(), &[world_size + 1, 5]);
 ///
 ///         let mut input = plan.allocate_input()?;
 ///         for (index, value) in input.as_mut_slice().iter_mut().enumerate() {
@@ -187,8 +202,8 @@ pub(super) enum RealOrientation {
 /// absolute_R = 128 * min_subnormal_R * D
 /// ```
 ///
-/// Here `n_a` are the original extents of selected spatial axes below the
-/// real axis, and a length-one axis contributes zero. DC is constrained for every `n`; the
+/// Here `n_a` are the original extents of selected complex-tail axes after
+/// the real axis, and a length-one axis contributes zero. DC is constrained for every `n`; the
 /// Nyquist plane is additionally constrained only for even `n`. For odd
 /// `n > 1`, the final complex bin is not constrained; for `n == 1` it is DC
 /// and is constrained. Signed zero is accepted. This is an explicit
@@ -369,6 +384,90 @@ where
             extra_shape,
             selection,
             DistributedLayout::default(),
+        )
+    }
+
+    /// Collectively builds a real plan with an explicit selected reduction axis.
+    ///
+    /// The canonical input pencil uses identity permutation and the trailing
+    /// `[N-M..N)` decomposition. `reduction_axis` must be selected; the lowest
+    /// selected axis is only the default of the other constructors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`R2cError::Fft`] wrapping the first collective construction
+    /// failure: [`FftError::InvalidDimensions`] when `selection` is empty or
+    /// `reduction_axis` is out of range or unselected,
+    /// [`FftError::InvalidInputLayout`] when `input` is not the canonical
+    /// identity/trailing-decomposition pencil, and
+    /// [`FftError::CollectiveDescriptorMismatch`] when ranks disagree about the
+    /// topology, global shape, selection, layout, or reduction axis.
+    /// [`FftError::Pencil`] carries a zero global extent or invalid pencil, and
+    /// [`FftError::PreparationFailed`] or [`FftError::AllocationFailed`] report
+    /// a rejected collective route/backend preparation or allocation.
+    ///
+    /// # Example
+    ///
+    /// A doctest process is one MPI rank; topology, plan, arrays, and workspace
+    /// are dropped before the universe. The constant real input has only the
+    /// zero-frequency coefficient, whose unnormalized value is the total
+    /// element count.
+    ///
+    /// ```
+    /// use mpi::traits::*;
+    /// use pencil_array::{ExtraShape, MpiTopology, Pencil};
+    /// use pencil_fft::{AxisSelection, R2cPlan};
+    ///
+    /// fn main() -> Result<(), Box<dyn std::error::Error>> {
+    ///     let universe = mpi::initialize().expect("MPI must not already be initialized");
+    ///     let world = universe.world();
+    ///     let result = {
+    ///         let size = usize::try_from(world.size())?;
+    ///         assert_eq!(size, 1, "this doctest runs as one MPI process");
+    ///         let topology = MpiTopology::<1>::new(&world, [size])?;
+    ///         let input = Pencil::new_default(topology, [3, 4])?;
+    ///         let plan = R2cPlan::<f64, 2, 1>::from_pencil_with_reduction_axis(
+    ///             input,
+    ///             ExtraShape::scalar(),
+    ///             AxisSelection::all(),
+    ///             1,
+    ///         )?;
+    ///         let mut input = plan.allocate_input()?;
+    ///         for value in input.as_mut_slice() {
+    ///             *value = 1.0;
+    ///         }
+    ///         let mut spectrum = plan.allocate_output()?;
+    ///         let mut workspace = plan.allocate_workspace()?;
+    ///         plan.forward(&input, &mut spectrum, &mut workspace)?;
+    ///         let coefficients = spectrum.as_slice();
+    ///         let dc = coefficients[0];
+    ///         assert!((dc.re - 12.0).abs() < 1e-12);
+    ///         assert!(dc.im.abs() < 1e-12);
+    ///         for value in &coefficients[1..] {
+    ///             assert!(value.re.abs() < 1e-12);
+    ///             assert!(value.im.abs() < 1e-12);
+    ///         }
+    ///         Ok::<(), Box<dyn std::error::Error>>(())
+    ///     };
+    ///     result
+    /// }
+    /// ```
+    pub fn from_pencil_with_reduction_axis(
+        input: Arc<Pencil<N, M>>,
+        extra_shape: ExtraShape,
+        selection: AxisSelection<N>,
+        reduction_axis: usize,
+    ) -> Result<Self, R2cError> {
+        let topology = Arc::clone(input.topology());
+        let global_shape = *input.global_shape();
+        Self::construct_with_reduction_axis(
+            topology,
+            global_shape,
+            extra_shape,
+            Ok(input),
+            selection,
+            DistributedLayout::default(),
+            Some(reduction_axis),
         )
     }
 
@@ -609,12 +708,8 @@ where
         selection: AxisSelection<N>,
         layout: DistributedLayout,
     ) -> Result<Self, R2cError> {
-        let input = Pencil::new(
-            Arc::clone(&topology),
-            global_shape,
-            std::array::from_fn(|axis| axis),
-        )
-        .map_err(FftError::Pencil);
+        let input =
+            Pencil::new_default(Arc::clone(&topology), global_shape).map_err(FftError::Pencil);
         Self::construct(
             topology,
             global_shape,
@@ -641,17 +736,20 @@ where
 
     /// Returns the canonical real input pencil.
     pub fn input_pencil(&self) -> &Arc<Pencil<N, M>> {
-        &self.core.stages[0].input
+        if self.core.initial_is_real {
+            &self.core.canonical_input
+        } else {
+            &self.core.stages[0].input
+        }
     }
 
     /// Returns the reduced complex output pencil.
     pub fn output_pencil(&self) -> &Arc<Pencil<N, M>> {
-        &self
-            .core
-            .stages
-            .last()
-            .expect("distributed R2C has at least two stages")
-            .output
+        if self.core.initial_is_real {
+            &self.core.stages.last().expect("nonempty R2C route").output
+        } else {
+            &self.core.canonical_input
+        }
     }
 
     pub(super) fn collection_descriptor(&self) -> &[u64] {
@@ -660,6 +758,10 @@ where
 
     pub(super) fn selection(&self) -> AxisSelection<N> {
         self.core.selection
+    }
+
+    pub(super) fn reduction_axis(&self) -> usize {
+        self.core.reduction_axis
     }
 
     /// Returns the exact extra shape required by this plan.
@@ -712,29 +814,40 @@ where
             .real_stage_index
             .expect("R2C core has a real boundary stage");
         let (real_len, complex_len) = r2c_lengths(&self.core);
-        let intermediate = ManyPencilArray::from_elem(
+        let complex_pencils = if self.core.initial_is_real {
             registered_pencils(
                 self.core.stages[boundary..]
                     .iter()
                     .map(|stage| &stage.output),
-            )?,
+            )?
+        } else {
+            registered_pencils(
+                std::iter::once(&self.core.canonical_input).chain(
+                    self.core.stages[boundary..]
+                        .iter()
+                        .map(|stage| &stage.output),
+                ),
+            )?
+        };
+        let intermediate = ManyPencilArray::from_elem(
+            complex_pencils,
             0,
             self.core.extra_shape.clone(),
             zero_complex::<R>(),
         )
         .map_err(map_array_allocation)?;
-        let real_intermediate = if boundary == 0 {
-            None
-        } else {
+        let real_intermediate = if self.core.initial_is_real {
             Some(
                 ManyPencilArray::from_elem(
-                    registered_real_stage_pencils(&self.core.stages, boundary)?,
+                    registered_real_stage_pencils(&self.core, boundary)?,
                     0,
                     self.core.extra_shape.clone(),
                     R::zero(),
                 )
                 .map_err(map_array_allocation)?,
             )
+        } else {
+            None
         };
         let complex_buffers = allocate_complex_workspace_buffers::<R>(
             self.core.transpose_send_len,
@@ -742,13 +855,13 @@ where
             self.core.fft_scratch_len,
             self.core.strided_line_len,
         )?;
-        let real_transpose = if boundary == 0 {
-            None
-        } else {
+        let real_transpose = if self.core.initial_is_real {
             Some(TransposeWorkspace::from_vecs(
                 initialized_vec(self.core.real_transpose_send_len, R::zero())?,
                 initialized_vec(self.core.real_transpose_receive_len, R::zero())?,
             ))
+        } else {
+            None
         };
         let boundary_stride = super::memory_stride(
             self.core.stages[boundary].input.as_ref(),
@@ -782,7 +895,7 @@ where
             .core
             .real_stage_index
             .ok_or(FftError::PreparationFailed)?;
-        let real_pencils = registered_real_stage_pencils(&self.core.stages, boundary)?;
+        let real_pencils = registered_real_stage_pencils(&self.core, boundary)?;
         let complex_pencils = registered_pencils(
             self.core.stages[boundary..]
                 .iter()
@@ -818,13 +931,13 @@ where
             .real_stage_index
             .ok_or(FftError::PreparationFailed)?;
         let (real_len, complex_len) = r2c_lengths(&self.core);
-        let real_transpose = if boundary == 0 {
-            None
-        } else {
+        let real_transpose = if self.core.initial_is_real {
             Some(TransposeWorkspace::from_vecs(
                 initialized_vec(self.core.real_transpose_send_len, R::zero())?,
                 initialized_vec(self.core.real_transpose_receive_len, R::zero())?,
             ))
+        } else {
+            None
         };
         let boundary_stride = super::memory_stride(
             self.core.stages[boundary].input.as_ref(),
@@ -1100,12 +1213,8 @@ where
         extra_shape: ExtraShape,
         options: PlanOptions,
     ) -> Result<Self, BackendInitError<R2cError>> {
-        let input = Pencil::new(
-            Arc::clone(&topology),
-            global_shape,
-            std::array::from_fn(|axis| axis),
-        )
-        .map_err(FftError::Pencil);
+        let input =
+            Pencil::new_default(Arc::clone(&topology), global_shape).map_err(FftError::Pencil);
         Self::construct_with_backend(
             topology,
             global_shape,
@@ -1130,12 +1239,7 @@ where
         };
         let topology = Arc::clone(canonical.topology());
         let shape = *canonical.global_shape();
-        let input = Pencil::new(
-            Arc::clone(&topology),
-            shape,
-            std::array::from_fn(|axis| axis),
-        )
-        .map_err(FftError::Pencil);
+        let input = Pencil::new_default(Arc::clone(&topology), shape).map_err(FftError::Pencil);
         let mut plan = Self::construct_oriented(
             topology,
             shape,
@@ -1145,6 +1249,7 @@ where
             self.core.layout,
             super::BackendChoice::Fftw(options),
             self.orientation,
+            Some(self.core.reduction_axis),
         )?;
         Arc::get_mut(&mut plan.core)
             .expect("fresh core")
@@ -1180,6 +1285,37 @@ where
         })
     }
 
+    fn construct_with_reduction_axis(
+        topology: Arc<MpiTopology<M>>,
+        global_shape: [usize; N],
+        extra_shape: ExtraShape,
+        input: Result<Arc<Pencil<N, M>>, FftError>,
+        selection: AxisSelection<N>,
+        layout: DistributedLayout,
+        reduction_axis: Option<usize>,
+    ) -> Result<Self, R2cError> {
+        Self::construct_oriented(
+            topology,
+            global_shape,
+            extra_shape,
+            input,
+            selection,
+            layout,
+            super::BackendChoice::RustFft,
+            RealOrientation::R2c,
+            reduction_axis,
+        )
+        .map_err(|error| match error {
+            BackendInitError::Local(error) => error,
+            #[cfg(feature = "fftw")]
+            BackendInitError::Native(_) | BackendInitError::PeerPreflight => {
+                R2cError::Fft(FftError::PreparationFailed)
+            }
+            #[cfg(not(feature = "fftw"))]
+            BackendInitError::PeerPreflight => R2cError::Fft(FftError::PreparationFailed),
+        })
+    }
+
     fn construct_with_backend(
         topology: Arc<MpiTopology<M>>,
         global_shape: [usize; N],
@@ -1198,25 +1334,29 @@ where
             layout,
             backend,
             RealOrientation::R2c,
+            None,
         )
     }
 
     pub(super) fn construct_oriented(
         topology: Arc<MpiTopology<M>>,
-        mut global_shape: [usize; N],
+        global_shape: [usize; N],
         extra_shape: ExtraShape,
         input: Result<Arc<Pencil<N, M>>, FftError>,
         selection: AxisSelection<N>,
         layout: DistributedLayout,
         backend: super::BackendChoice,
         orientation: RealOrientation,
+        explicit_reduction_axis: Option<usize>,
     ) -> Result<Self, BackendInitError<R2cError>> {
         let (c2r, c2r_real_len) = match orientation {
             RealOrientation::R2c => (false, None),
             RealOrientation::C2r { real_len } => (true, Some(real_len)),
         };
         let communicator = topology.communicator();
-        let suffix_len = super::BACKEND_DESCRIPTOR_WORDS + usize::from(c2r);
+        let default_reduction_axis = (0..N).find(|&axis| selection.contains(axis)).unwrap_or(0);
+        let reduction_axis = explicit_reduction_axis.unwrap_or(default_reduction_axis);
+        let suffix_len = super::BACKEND_DESCRIPTOR_WORDS + 1 + usize::from(c2r);
         let expected_len =
             descriptor_len::<N, M>(&extra_shape).and_then(|length| length.checked_add(suffix_len));
         let descriptor = expected_len.and_then(|_| {
@@ -1236,6 +1376,7 @@ where
             .and_then(|mut descriptor| {
                 descriptor.try_reserve_exact(suffix_len).ok()?;
                 descriptor.extend(backend.descriptor_words::<R>());
+                descriptor.push(u64::try_from(reduction_axis).ok()?);
                 if let Some(real_len) = c2r_real_len {
                     descriptor.push(u64::try_from(real_len).ok()?);
                 }
@@ -1265,27 +1406,19 @@ where
             )));
         }
         let descriptor = super::collective_descriptor(communicator, descriptor, expected_len)?;
-        if !collective_valid(communicator, !selection.is_empty()) {
+        if !collective_valid(
+            communicator,
+            !selection.is_empty() && reduction_axis < N && selection.contains(reduction_axis),
+        ) {
             return Err(BackendInitError::Local(R2cError::Fft(
                 FftError::InvalidDimensions,
             )));
         }
-        let mut selected = selection.mask().iter();
-        let reduction_axis = if c2r {
-            selected.position(|&selected| selected)
-        } else {
-            selected.rposition(|&selected| selected)
-        }
-        .expect("collectively accepted real FFT selection is nonempty");
         let input_pencil = agree_result(
             communicator,
-            super::validate_input(input, &topology, global_shape),
+            super::validate_c2c_input(input, &topology, global_shape),
         )?;
-        let boundary = if c2r {
-            reduction_axis
-        } else {
-            N - 1 - reduction_axis
-        };
+        let mut real_shape = global_shape;
         if let Some(real_len) = c2r_real_len {
             agree_result(
                 communicator,
@@ -1297,69 +1430,240 @@ where
                     Ok(())
                 },
             )?;
-            global_shape[reduction_axis] = real_len;
+            real_shape[reduction_axis] = real_len;
         }
         let raw_absolute_threshold = agree_result(
             communicator,
-            raw_absolute_threshold_for_shape::<R, N>(global_shape, selection, reduction_axis)
+            raw_absolute_threshold_for_shape::<R, N>(real_shape, selection, reduction_axis)
                 .map_err(R2cError::Fft),
         )?;
-        let real_len = global_shape[reduction_axis];
+        let real_len = real_shape[reduction_axis];
         let complex_len = real_len / 2 + 1;
-        let mut reduced_shape = global_shape;
+        let mut reduced_shape = real_shape;
         reduced_shape[reduction_axis] = complex_len;
-
-        let other_input = agree_result(
+        let mut axes = Vec::new();
+        let required_axes = selection.len();
+        agree_result(
             communicator,
-            Pencil::new(
-                Arc::clone(&topology),
-                if c2r { global_shape } else { reduced_shape },
-                std::array::from_fn(|axis| axis),
-            )
-            .map_err(FftError::Pencil),
-        )?;
-        let (original_input, reduced_input) = if c2r {
-            (other_input, input_pencil)
-        } else {
-            (input_pencil, other_input)
-        };
-        let mut original_route = agree_result(
-            communicator,
-            build_route(
-                Ok(original_input),
-                &topology,
-                global_shape,
-                layout.permute_dims,
-            ),
-        )?;
-        let mut reduced_route = agree_result(
-            communicator,
-            build_route(
-                Ok(reduced_input),
-                &topology,
-                reduced_shape,
-                layout.permute_dims,
-            ),
+            axes.try_reserve_exact(required_axes)
+                .map_err(|_| FftError::AllocationFailed {
+                    required: required_axes,
+                }),
         )?;
         if c2r {
-            // Reverse edges as well as stages: real/complex transition types
-            // are chosen by their position relative to the boundary below.
-            for route in [&mut original_route, &mut reduced_route] {
-                route.stages.reverse();
-                route.distributed.reverse();
-            }
+            axes.extend(
+                (0..N)
+                    .rev()
+                    .filter(|&axis| selection.contains(axis) && axis != reduction_axis),
+            );
+            axes.push(reduction_axis);
+        } else {
+            axes.push(reduction_axis);
+            axes.extend((0..N).filter(|&axis| selection.contains(axis) && axis != reduction_axis));
         }
-        let prepared = prepare_r2c_stages::<R, N, M>(
-            &original_route,
-            &reduced_route,
-            global_shape,
-            reduced_shape,
-            reduction_axis,
-            selection,
-            real_len,
-            backend,
-            orientation,
-        );
+
+        let (prepared, initial_target, initial_distributed, distributed) = if c2r {
+            let mut route_axes = Vec::new();
+            agree_result(
+                communicator,
+                route_axes.try_reserve_exact(required_axes).map_err(|_| {
+                    FftError::AllocationFailed {
+                        required: required_axes,
+                    }
+                }),
+            )?;
+            route_axes.extend(
+                (0..N)
+                    .rev()
+                    .filter(|&axis| selection.contains(axis) && axis != reduction_axis),
+            );
+            route_axes.push(reduction_axis);
+            let route = agree_result(
+                communicator,
+                super::build_c2c_route_ordered(
+                    Ok(Arc::clone(&input_pencil)),
+                    &topology,
+                    global_shape,
+                    &route_axes,
+                    layout.permute_dims,
+                ),
+            )?;
+            let last = route.stages.len() - 1;
+            let boundary_complex = Arc::clone(&route.stages[last].output);
+            let boundary_real = agree_result(
+                communicator,
+                Pencil::new_permuted(
+                    Arc::clone(&topology),
+                    real_shape,
+                    boundary_complex.decomposition().map(|axis| axis.index()),
+                    boundary_complex.permutation().clone(),
+                )
+                .map_err(FftError::Pencil),
+            )?;
+            let prepared = (|| {
+                let mut stages = Vec::new();
+                stages.try_reserve_exact(required_axes).map_err(|_| {
+                    BackendInitError::Local(R2cError::Fft(FftError::AllocationFailed {
+                        required: required_axes,
+                    }))
+                })?;
+                let real_plan = match backend {
+                    super::BackendChoice::RustFft => LocalR2cPlan::new(real_len)
+                        .map_err(|error| BackendInitError::Local(R2cError::LocalR2c(error)))?,
+                    #[cfg(feature = "fftw")]
+                    super::BackendChoice::Fftw(options) => {
+                        LocalR2cPlan::new_fftw(real_len, options)
+                            .map_err(|error| error.map_local(R2cError::LocalR2c))?
+                    }
+                };
+                stages.push(TransformStage {
+                    axis: reduction_axis,
+                    input: Arc::clone(&boundary_real),
+                    output: Arc::clone(&boundary_complex),
+                    local: LocalTransform::RealComplex(real_plan),
+                });
+                let mut scratch_len = stages[0].local.scratch_len();
+                for route_stage in route.stages[..last].iter().rev() {
+                    let mut stage = prepare_complex_stage_for_backend(
+                        &route_stage.output,
+                        global_shape,
+                        route_stage.axis,
+                        true,
+                        FourierDirections::default(),
+                        backend,
+                    )
+                    .map_err(|error| error.map_local(R2cError::Fft))?;
+                    stage.input = Arc::clone(&route_stage.output);
+                    stage.output = Arc::clone(&route_stage.output);
+                    scratch_len = scratch_len.max(stage.local.scratch_len());
+                    stages.push(stage);
+                }
+                Ok(StagePreparation {
+                    stages: stages.into_boxed_slice(),
+                    fft_scratch_len: scratch_len,
+                })
+            })();
+            let mut distributed = Vec::new();
+            let transition_count = required_axes.saturating_sub(1);
+            agree_result(
+                communicator,
+                distributed
+                    .try_reserve_exact(transition_count)
+                    .map_err(|_| FftError::AllocationFailed {
+                        required: transition_count,
+                    }),
+            )?;
+            distributed.extend(route.distributed[1..].iter().rev().copied());
+            (
+                prepared,
+                Arc::clone(&route.stages[0].output),
+                route.distributed[0],
+                distributed,
+            )
+        } else {
+            let reduced_input = agree_result(
+                communicator,
+                Pencil::new_default(Arc::clone(&topology), reduced_shape).map_err(FftError::Pencil),
+            )?;
+            let original_route = agree_result(
+                communicator,
+                super::build_c2c_route_ordered(
+                    Ok(Arc::clone(&input_pencil)),
+                    &topology,
+                    real_shape,
+                    &axes,
+                    layout.permute_dims,
+                ),
+            )?;
+            let reduced_route = agree_result(
+                communicator,
+                super::build_c2c_route_ordered(
+                    Ok(Arc::clone(&reduced_input)),
+                    &topology,
+                    reduced_shape,
+                    &axes,
+                    layout.permute_dims,
+                ),
+            )?;
+            if original_route.stages.len() != reduced_route.stages.len() {
+                return Err(BackendInitError::Local(R2cError::Fft(
+                    FftError::PreparationFailed,
+                )));
+            }
+            let prepared = (|| {
+                let mut stages = Vec::new();
+                stages.try_reserve_exact(required_axes).map_err(|_| {
+                    BackendInitError::Local(R2cError::Fft(FftError::AllocationFailed {
+                        required: required_axes,
+                    }))
+                })?;
+                let boundary_real = Arc::clone(&original_route.stages[0].output);
+                let boundary_complex = Arc::clone(&reduced_route.stages[0].output);
+                if boundary_real
+                    .decomposition()
+                    .iter()
+                    .any(|axis| axis.index() == reduction_axis)
+                    || boundary_real.local_shape_logical()[reduction_axis] != real_len
+                {
+                    return Err(BackendInitError::Local(R2cError::Fft(
+                        FftError::PreparationFailed,
+                    )));
+                }
+                let real_plan = match backend {
+                    super::BackendChoice::RustFft => LocalR2cPlan::new(real_len)
+                        .map_err(|error| BackendInitError::Local(R2cError::LocalR2c(error)))?,
+                    #[cfg(feature = "fftw")]
+                    super::BackendChoice::Fftw(options) => {
+                        LocalR2cPlan::new_fftw(real_len, options)
+                            .map_err(|error| error.map_local(R2cError::LocalR2c))?
+                    }
+                };
+                stages.push(TransformStage {
+                    axis: reduction_axis,
+                    input: boundary_real,
+                    output: boundary_complex,
+                    local: LocalTransform::RealComplex(real_plan),
+                });
+                let mut scratch_len = stages[0].local.scratch_len();
+                for index in 1..required_axes {
+                    let route_stage = &reduced_route.stages[index];
+                    let mut stage = prepare_complex_stage_for_backend(
+                        &route_stage.output,
+                        reduced_shape,
+                        route_stage.axis,
+                        true,
+                        FourierDirections::default(),
+                        backend,
+                    )
+                    .map_err(|error| error.map_local(R2cError::Fft))?;
+                    stage.input = Arc::clone(&route_stage.output);
+                    stage.output = Arc::clone(&route_stage.output);
+                    scratch_len = scratch_len.max(stage.local.scratch_len());
+                    stages.push(stage);
+                }
+                Ok(StagePreparation {
+                    stages: stages.into_boxed_slice(),
+                    fft_scratch_len: scratch_len,
+                })
+            })();
+            let mut distributed = Vec::new();
+            let transition_count = required_axes.saturating_sub(1);
+            agree_result(
+                communicator,
+                distributed
+                    .try_reserve_exact(transition_count)
+                    .map_err(|_| FftError::AllocationFailed {
+                        required: transition_count,
+                    }),
+            )?;
+            distributed.extend(reduced_route.distributed[1..].iter().copied());
+            (
+                prepared,
+                Arc::clone(&original_route.stages[0].output),
+                original_route.distributed[0],
+                distributed,
+            )
+        };
         if !collective_valid(communicator, prepared.is_ok()) {
             return Err(match prepared {
                 Err(error) => error,
@@ -1367,30 +1671,28 @@ where
             });
         }
         let stages = prepared.expect("collective backend preflight accepted");
-        if original_route.distributed.len() != reduced_route.distributed.len()
-            || original_route.distributed.len() != N.saturating_sub(1)
-        {
-            return Err(BackendInitError::Local(R2cError::Fft(
-                FftError::PreparationFailed,
-            )));
-        }
-        let transition_count = original_route.distributed.len();
-        let mut distributed = Vec::new();
-        agree_result(
+        let initial_layouts = [Arc::clone(&input_pencil), Arc::clone(&initial_target)];
+        let (
+            mut initial_transitions,
+            initial_send_len,
+            initial_receive_len,
+            initial_real_send_len,
+            initial_real_receive_len,
+        ) = build_transitions::<N, M>(
             communicator,
-            distributed
-                .try_reserve_exact(transition_count)
-                .map_err(|_| FftError::AllocationFailed {
-                    required: transition_count,
-                }),
+            &initial_layouts,
+            &initial_layouts,
+            &[initial_distributed],
+            &extra_shape,
+            layout.transpose_method,
+            usize::from(!c2r),
         )?;
-        for index in 0..transition_count {
-            distributed.push(if index < boundary {
-                original_route.distributed[index]
-            } else {
-                reduced_route.distributed[index]
-            });
-        }
+        let initial_transition =
+            initial_transitions
+                .pop()
+                .ok_or(BackendInitError::Local(R2cError::Fft(
+                    FftError::PreparationFailed,
+                )))?;
         let (transition_inputs, transition_outputs) = agree_result(
             communicator,
             super::pencil_columns(
@@ -1400,10 +1702,10 @@ where
         )?;
         let (
             transitions,
-            transpose_send_len,
-            transpose_receive_len,
-            real_transpose_send_len,
-            real_transpose_receive_len,
+            mut transpose_send_len,
+            mut transpose_receive_len,
+            mut real_transpose_send_len,
+            mut real_transpose_receive_len,
         ) = build_transitions::<N, M>(
             communicator,
             &transition_inputs,
@@ -1411,8 +1713,16 @@ where
             &distributed,
             &extra_shape,
             layout.transpose_method,
-            boundary,
+            0,
         )?;
+        if c2r {
+            transpose_send_len = transpose_send_len.max(initial_send_len);
+            transpose_receive_len = transpose_receive_len.max(initial_receive_len);
+        } else {
+            real_transpose_send_len = real_transpose_send_len.max(initial_real_send_len);
+            real_transpose_receive_len = real_transpose_receive_len.max(initial_real_receive_len);
+        }
+        let boundary = 0;
         let mut strided_line_len = strided_complex_line_len(&stages.stages)?;
         let boundary_stride = super::memory_stride(
             stages.stages[boundary].input.as_ref(),
@@ -1423,10 +1733,10 @@ where
         }
         let core = TransformPlanCore {
             stages: stages.stages,
-            initial_transition: super::C2cStageTransition {
-                forward: C2cTransition::Identity,
-                backward: C2cTransition::Identity,
-            },
+            initial_transition,
+            canonical_input: input_pencil,
+            initial_is_real: !c2r,
+            reduction_axis,
             transitions: transitions.into_boxed_slice(),
             extra_shape,
             selection,
@@ -1450,92 +1760,6 @@ where
             orientation,
         })
     }
-}
-
-fn prepare_r2c_stages<R: FftReal, const N: usize, const M: usize>(
-    original_route: &super::RouteCandidate<N, M>,
-    reduced_route: &super::RouteCandidate<N, M>,
-    original_shape: [usize; N],
-    reduced_shape: [usize; N],
-    reduction_axis: usize,
-    selection: AxisSelection<N>,
-    real_len: usize,
-    backend: super::BackendChoice,
-    orientation: RealOrientation,
-) -> Result<StagePreparation<R, N, M>, BackendInitError<R2cError>> {
-    let c2r = matches!(orientation, RealOrientation::C2r { .. });
-    let boundary = if c2r {
-        reduction_axis
-    } else {
-        N - 1 - reduction_axis
-    };
-    if original_route.stages.len() != N || reduced_route.stages.len() != N {
-        return Err(BackendInitError::Local(R2cError::Fft(
-            FftError::PreparationFailed,
-        )));
-    }
-    let mut stages = Vec::new();
-    stages
-        .try_reserve_exact(N)
-        .map_err(|_| FftError::AllocationFailed { required: N })?;
-    let mut fft_scratch_len = 0usize;
-    for index in 0..N {
-        let axis = if c2r { index } else { N - 1 - index };
-        let stage = match index.cmp(&boundary) {
-            Ordering::Less => prepare_complex_stage_for_backend(
-                &original_route.stages[index],
-                original_shape,
-                axis,
-                false,
-                FourierDirections::default(),
-                backend,
-            )
-            .map_err(|error| error.map_local(R2cError::Fft))?,
-            Ordering::Equal => {
-                let pencil = &original_route.stages[index];
-                if pencil
-                    .decomposition()
-                    .iter()
-                    .any(|distributed| distributed.index() == reduction_axis)
-                    || pencil.local_shape_logical()[reduction_axis] != real_len
-                {
-                    return Err(BackendInitError::Local(R2cError::Fft(
-                        FftError::PreparationFailed,
-                    )));
-                }
-                let real = match backend {
-                    super::BackendChoice::RustFft => LocalR2cPlan::new(real_len)
-                        .map_err(|error| BackendInitError::Local(R2cError::LocalR2c(error)))?,
-                    #[cfg(feature = "fftw")]
-                    super::BackendChoice::Fftw(options) => {
-                        LocalR2cPlan::new_fftw(real_len, options)
-                            .map_err(|error| error.map_local(R2cError::LocalR2c))?
-                    }
-                };
-                TransformStage {
-                    axis: reduction_axis,
-                    input: Arc::clone(&original_route.stages[index]),
-                    output: Arc::clone(&reduced_route.stages[index]),
-                    local: LocalTransform::RealComplex(real),
-                }
-            }
-            Ordering::Greater => prepare_complex_stage_for_backend(
-                &reduced_route.stages[index],
-                reduced_shape,
-                axis,
-                selection.contains(axis),
-                FourierDirections::default(),
-                backend,
-            )
-            .map_err(|error| error.map_local(R2cError::Fft))?,
-        };
-        fft_scratch_len = fft_scratch_len.max(stage.local.scratch_len());
-        stages.push(stage);
-    }
-    Ok(StagePreparation {
-        stages: stages.into_boxed_slice(),
-        fft_scratch_len,
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1827,14 +2051,17 @@ fn registered_layout_matches<R: FftReal, const N: usize, const M: usize>(
 }
 
 fn registered_real_stage_pencils<R: FftReal, const N: usize, const M: usize>(
-    stages: &[TransformStage<R, N, M>],
+    core: &TransformPlanCore<R, N, M>,
     boundary: usize,
 ) -> Result<Box<[Arc<Pencil<N, M>>]>, FftError> {
     let count = boundary.checked_add(1).ok_or(FftError::PreparationFailed)?;
-    if count > stages.len() {
+    if count > core.stages.len() || !core.initial_is_real {
         return Err(FftError::PreparationFailed);
     }
-    registered_pencils(stages[..count].iter().map(|stage| &stage.input))
+    registered_pencils(
+        std::iter::once(&core.canonical_input)
+            .chain(core.stages[..count].iter().map(|stage| &stage.input)),
+    )
 }
 
 fn in_place_complex_capacity(
@@ -1927,9 +2154,11 @@ fn r2c_in_place_storage_requirements<R: FftReal, const N: usize, const M: usize>
         core.stages[boundary].axis,
     )?;
     in_place_storage_requirements::<R, _, _>(
-        core.stages[..=boundary]
-            .iter()
-            .map(|stage| stage.input.local_len()),
+        std::iter::once(core.canonical_input.local_len()).chain(
+            core.stages[..=boundary]
+                .iter()
+                .map(|stage| stage.input.local_len()),
+        ),
         core.stages[boundary..]
             .iter()
             .map(|stage| stage.output.local_len()),
@@ -2203,6 +2432,9 @@ where
         mut report: Option<&mut TransformTiming<N>>,
     ) -> Result<(), R2cError> {
         let started = Instant::now();
+        if let Some(timing) = report.as_deref_mut() {
+            timing.stages.set_active_len(self.core.selection.len());
+        }
         let communicator = self.input_pencil().topology().communicator();
         agree_execution_descriptor_ref::<N, M>(communicator, operation, &self.core.descriptor)?;
         let preflight = self.preflight_forward(source, destination, workspace);
@@ -2297,6 +2529,9 @@ where
         mut report: Option<&mut TransformTiming<N>>,
     ) -> Result<(), R2cError> {
         let started = Instant::now();
+        if let Some(timing) = report.as_deref_mut() {
+            timing.stages.set_active_len(self.core.selection.len());
+        }
         let communicator = self.input_pencil().topology().communicator();
         agree_execution_descriptor_ref::<N, M>(communicator, operation, &self.core.descriptor)?;
         let preflight = self.preflight_inverse(source, destination, workspace);
@@ -2329,6 +2564,9 @@ where
         mut report: Option<&mut TransformTiming<N>>,
     ) -> Result<(), R2cError> {
         let started = Instant::now();
+        if let Some(timing) = report.as_deref_mut() {
+            timing.stages.set_active_len(self.core.selection.len());
+        }
         let communicator = self.input_pencil().topology().communicator();
         let operation = match direction {
             Direction::Forward => {
@@ -2528,7 +2766,7 @@ where
             workspace.transpose.receive_len(),
             self.core.transpose_receive_len,
         )?;
-        if boundary > 0 {
+        if self.core.initial_is_real {
             let real_transpose = workspace
                 .real_transpose
                 .as_ref()
@@ -2607,7 +2845,7 @@ where
             .core
             .real_stage_index
             .ok_or(FftError::PreparationFailed)?;
-        if boundary > 0 {
+        if self.core.initial_is_real {
             let real_intermediate = workspace
                 .real_intermediate
                 .as_ref()
@@ -2739,6 +2977,44 @@ where
     let boundary = core.real_stage_index.ok_or(FftError::PreparationFailed)?;
     let source_view = source.view();
     if boundary == 0 {
+        let mut real_prefix = if core.initial_is_real {
+            let real = workspace
+                .real_intermediate
+                .as_mut()
+                .ok_or(FftError::WorkspaceMismatch)?;
+            real.overwrite_with(core.canonical_input.as_ref(), |mut target| {
+                if target.as_mut_slice().len() != source_view.as_slice().len() {
+                    return Err(());
+                }
+                target
+                    .as_mut_slice()
+                    .copy_from_slice(source_view.as_slice());
+                Ok::<_, ()>(())
+            })
+            .expect("R2C initial real layout was preflighted");
+            let transpose = workspace
+                .real_transpose
+                .as_mut()
+                .ok_or(FftError::WorkspaceMismatch)?;
+            super::execute_transition_timed(
+                &core.initial_transition.forward,
+                real,
+                transpose,
+                None,
+                0,
+            )?;
+            Some(real)
+        } else {
+            None
+        };
+        let boundary_active = real_prefix
+            .as_mut()
+            .map(|real| real.active_view())
+            .transpose()
+            .map_err(FftError::Array)?;
+        let boundary_source = boundary_active
+            .as_ref()
+            .map_or(source_view.as_slice(), |active| active.as_slice());
         let stage = &core.stages[boundary];
         let stride = super::memory_stride(stage.input.as_ref(), stage.axis)?;
         let real_line = &mut workspace.real_line;
@@ -2759,7 +3035,7 @@ where
             .overwrite_with(stage.output.as_ref(), |mut target| {
                 execute_boundary_real_forward(
                     stage,
-                    source_view.as_slice(),
+                    boundary_source,
                     target.as_mut_slice(),
                     real_source_line,
                     real_line,
@@ -2837,44 +3113,94 @@ where
         super::record_fft_timing(&mut report, boundary, fft_started);
     }
 
-    let tail = &core.stages[boundary..];
-    let tail_transitions = &core.transitions[boundary..];
-    if let Some(timing) = report {
-        // The shared tail helper numbers stages from zero.  Keep the real
-        // prefix timings intact while relocating both FFT and communication
-        // (pack/unpack/wait) fields to their route indices.
-        let mut tail_timing = TransformTiming::default();
-        super::execute_forward_complex_tail_timed(
-            tail,
-            tail_transitions,
-            &mut workspace.intermediate,
-            &mut workspace.transpose,
-            destination,
-            &mut workspace.fft_scratch,
-            &mut workspace.complex_strided_line,
-            Some(&mut tail_timing),
-        )?;
-        // Stage zero of this helper is the already-computed real boundary:
-        // retain its kernel measurement and attach only its outgoing transition.
-        let boundary_fft = timing.stages[boundary].fft;
-        let boundary_calls = timing.stages[boundary].fft_calls;
-        for index in 0..tail.len() {
-            timing.stages[boundary + index] = tail_timing.stages[index];
+    if core.initial_is_real {
+        let tail = &core.stages[boundary..];
+        let tail_transitions = &core.transitions[boundary..];
+        if let Some(timing) = report.as_deref_mut() {
+            let mut tail_timing = TransformTiming::default();
+            super::execute_forward_complex_tail_timed(
+                tail,
+                tail_transitions,
+                &mut workspace.intermediate,
+                &mut workspace.transpose,
+                destination,
+                &mut workspace.fft_scratch,
+                &mut workspace.complex_strided_line,
+                Some(&mut tail_timing),
+            )?;
+            let boundary_timing = timing.stages[boundary];
+            for index in 0..tail.len() {
+                let mut stage = tail_timing.stages[index];
+                if index == 0 {
+                    stage.fft += boundary_timing.fft;
+                    stage.transpose += boundary_timing.transpose;
+                    stage.fft_calls += boundary_timing.fft_calls;
+                    stage.transition_calls += boundary_timing.transition_calls;
+                    stage.communication.pack += boundary_timing.communication.pack;
+                    stage.communication.post_receive += boundary_timing.communication.post_receive;
+                    stage.communication.receive_wait += boundary_timing.communication.receive_wait;
+                    stage.communication.collective_wait +=
+                        boundary_timing.communication.collective_wait;
+                    stage.communication.unpack += boundary_timing.communication.unpack;
+                    stage.communication.send_wait += boundary_timing.communication.send_wait;
+                    stage.communication.total += boundary_timing.communication.total;
+                }
+                stage.total = stage.fft + stage.transpose;
+                timing.stages[boundary + index] = stage;
+            }
+        } else {
+            super::execute_forward_complex_tail_timed(
+                tail,
+                tail_transitions,
+                &mut workspace.intermediate,
+                &mut workspace.transpose,
+                destination,
+                &mut workspace.fft_scratch,
+                &mut workspace.complex_strided_line,
+                None,
+            )?;
         }
-        timing.stages[boundary].fft = boundary_fft;
-        timing.stages[boundary].fft_calls = boundary_calls;
-        timing.stages[boundary].total = boundary_fft + timing.stages[boundary].transpose;
     } else {
-        super::execute_forward_complex_tail_timed(
-            tail,
-            tail_transitions,
+        for index in 0..core.transitions.len() {
+            super::execute_transition_timed(
+                &core.transitions[index].forward,
+                &mut workspace.intermediate,
+                &mut workspace.transpose,
+                report.as_deref_mut(),
+                index,
+            )?;
+            let stage = &core.stages[index + 1];
+            let mut active = workspace
+                .intermediate
+                .active_view_mut()
+                .map_err(FftError::Array)?;
+            let started = Instant::now();
+            super::execute_complex_forward_in_place(
+                &stage.local,
+                stage.output.as_ref(),
+                stage.axis,
+                active.as_mut_slice(),
+                &mut workspace.fft_scratch,
+                &mut workspace.complex_strided_line,
+            )?;
+            super::record_fft_timing(&mut report, index + 1, started);
+        }
+        let last = core.stages.len() - 1;
+        super::execute_transition_timed(
+            &core.initial_transition.backward,
             &mut workspace.intermediate,
             &mut workspace.transpose,
-            destination,
-            &mut workspace.fft_scratch,
-            &mut workspace.complex_strided_line,
             None,
+            last,
         )?;
+        let active = workspace
+            .intermediate
+            .active_view()
+            .map_err(FftError::Array)?;
+        destination
+            .view_mut()
+            .as_mut_slice()
+            .copy_from_slice(active.as_slice());
     }
     Ok(())
 }
@@ -2889,7 +3215,13 @@ fn overlap_supported<R: FftReal, const N: usize, const M: usize>(
             Direction::Inverse | Direction::Backward => &transition.backward,
         };
         item.supports_overlap()
-    })
+    }) && (!core.initial_is_real
+        || match direction {
+            Direction::Forward => core.initial_transition.forward.supports_overlap(),
+            Direction::Inverse | Direction::Backward => {
+                core.initial_transition.backward.supports_overlap()
+            }
+        })
 }
 
 fn execute_forward_overlap<R: FftReal, const N: usize, const M: usize>(
@@ -2902,13 +3234,13 @@ where
     Complex<R>: Equivalence,
 {
     let boundary = core.real_stage_index.ok_or(FftError::PreparationFailed)?;
-    if boundary > 0 {
+    if core.initial_is_real {
         let real = workspace
             .real_intermediate
             .as_mut()
             .ok_or(FftError::WorkspaceMismatch)?;
         let view = source.view();
-        real.overwrite_with(core.stages[0].output.as_ref(), |mut target| {
+        real.overwrite_with(core.canonical_input.as_ref(), |mut target| {
             target.as_mut_slice().copy_from_slice(view.as_slice());
             Ok::<_, ()>(())
         })
@@ -2917,15 +3249,11 @@ where
         // The boundary RFFT belongs to the receive side of the last real
         // transition.  This is the only way the real prefix can overlap its
         // final redistribution (and also handles a boundary at the last stage).
-        let prefix = boundary - 1;
         let rt = workspace
             .real_transpose
             .as_mut()
             .ok_or(FftError::WorkspaceMismatch)?;
-        for index in 0..prefix {
-            super::execute_transition(&core.transitions[index].forward, real, rt)?;
-        }
-        let transition = &core.transitions[prefix].forward;
+        let transition = &core.initial_transition.forward;
         let stage = &core.stages[boundary];
         match transition {
             C2cTransition::PointToPoint(plan) => {
@@ -3224,7 +3552,7 @@ where
     if boundary < last {
         match &core.transitions[boundary].backward {
             C2cTransition::PointToPoint(plan) => {
-                if boundary == 0 {
+                if boundary == 0 && !core.initial_is_real {
                     let mut target = destination.view_mut();
                     let callback = |data: &mut [Complex<R>]| {
                         execute_boundary_real_reverse(
@@ -3275,6 +3603,23 @@ where
                         FftOverlapError::Operation(R2cError::Fft(FftError::Array(error)))
                     })
                 })?;
+                if boundary == 0 {
+                    let real_transpose = workspace
+                        .real_transpose
+                        .as_mut()
+                        .ok_or(FftError::WorkspaceMismatch)?;
+                    super::execute_transition(
+                        &core.initial_transition.backward,
+                        real,
+                        real_transpose,
+                    )?;
+                    let active = real.active_view().map_err(FftError::Array)?;
+                    destination
+                        .view_mut()
+                        .as_mut_slice()
+                        .copy_from_slice(active.as_slice());
+                    return Ok(());
+                }
             }
             transition => {
                 super::execute_transition(
@@ -3353,7 +3698,7 @@ where
 }
 
 fn execute_boundary_c2r_after_transition<R: FftReal, const N: usize, const M: usize>(
-    _core: &TransformPlanCore<R, N, M>,
+    core: &TransformPlanCore<R, N, M>,
     stage: &TransformStage<R, N, M>,
     destination: &mut PencilArray<R, N, M>,
     workspace: &mut R2cWorkspace<R, N, M>,
@@ -3367,7 +3712,7 @@ where
         .intermediate
         .active_view()
         .map_err(FftError::Array)?;
-    if boundary == 0 {
+    if boundary == 0 && !core.initial_is_real {
         return execute_boundary_real_reverse(
             stage,
             active.as_slice(),
@@ -3395,7 +3740,21 @@ where
             normalize,
         )
     })
-    .map_err(map_r2c_overwrite)
+    .map_err(map_r2c_overwrite)?;
+    if core.initial_is_real {
+        let transpose = workspace
+            .real_transpose
+            .as_mut()
+            .ok_or(FftError::WorkspaceMismatch)?;
+        super::execute_transition(&core.initial_transition.backward, real, transpose)?;
+        let active = real.active_view().map_err(FftError::Array)?;
+        let mut target = destination.view_mut();
+        if active.as_slice().len() != target.as_slice().len() {
+            return Err(FftError::PreparationFailed.into());
+        }
+        target.as_mut_slice().copy_from_slice(active.as_slice());
+    }
+    Ok(())
 }
 
 fn shift_tail_timing<const N: usize>(
@@ -3424,17 +3783,51 @@ where
     Complex<R>: Equivalence,
 {
     let boundary = core.real_stage_index.ok_or(FftError::PreparationFailed)?;
-    super::execute_inverse_complex_tail_timed(
-        &core.stages[boundary..],
-        &core.transitions[boundary..],
-        source,
-        &mut workspace.intermediate,
-        &mut workspace.transpose,
-        &mut workspace.fft_scratch,
-        &mut workspace.complex_strided_line,
-        normalize_inverse,
-        report.as_deref_mut(),
-    )?;
+    if core.initial_is_real {
+        super::execute_inverse_complex_tail_timed(
+            &core.stages[boundary..],
+            &core.transitions[boundary..],
+            source,
+            &mut workspace.intermediate,
+            &mut workspace.transpose,
+            &mut workspace.fft_scratch,
+            &mut workspace.complex_strided_line,
+            normalize_inverse,
+            report.as_deref_mut(),
+        )?;
+    } else {
+        let source_view = source.view();
+        workspace
+            .intermediate
+            .overwrite_with(core.canonical_input.as_ref(), |mut target| {
+                if target.as_mut_slice().len() != source_view.as_slice().len() {
+                    return Err(FftError::PreparationFailed);
+                }
+                target
+                    .as_mut_slice()
+                    .copy_from_slice(source_view.as_slice());
+                Ok::<_, FftError>(())
+            })
+            .map_err(map_r2c_overwrite)?;
+        let last = core.stages.len() - 1;
+        super::execute_transition_timed(
+            &core.initial_transition.forward,
+            &mut workspace.intermediate,
+            &mut workspace.transpose,
+            None,
+            last,
+        )?;
+        execute_inverse_complex_tail_active_timed(
+            &core.stages[boundary..],
+            &core.transitions[boundary..],
+            &mut workspace.intermediate,
+            &mut workspace.transpose,
+            &mut workspace.fft_scratch,
+            &mut workspace.complex_strided_line,
+            normalize_inverse,
+            report.as_deref_mut(),
+        )?;
+    }
     shift_tail_timing(&mut report, boundary, core.stages.len() - boundary);
     validate_boundary(
         core,
@@ -3451,7 +3844,7 @@ where
     // The local transform re-checks the stride; keep that failure on the old
     // side of the timer.
     super::memory_stride(stage.output.as_ref(), stage.axis)?;
-    if boundary == 0 {
+    if !core.initial_is_real {
         let mut destination_view = destination.view_mut();
         let fft_started = Instant::now();
         execute_boundary_real_reverse(
@@ -3488,21 +3881,17 @@ where
         })
         .map_err(map_r2c_overwrite)?;
     super::record_fft_timing(&mut report, boundary, fft_started);
-    {
-        let real_transpose = workspace
-            .real_transpose
-            .as_mut()
-            .ok_or(FftError::WorkspaceMismatch)?;
-        for index in (0..boundary).rev() {
-            super::execute_transition_timed(
-                &core.transitions[index].backward,
-                real_intermediate,
-                real_transpose,
-                report.as_deref_mut(),
-                index,
-            )?;
-        }
-    }
+    let real_transpose = workspace
+        .real_transpose
+        .as_mut()
+        .ok_or(FftError::WorkspaceMismatch)?;
+    super::execute_transition_timed(
+        &core.initial_transition.backward,
+        real_intermediate,
+        real_transpose,
+        None,
+        boundary,
+    )?;
     let active = real_intermediate.active_view().map_err(FftError::Array)?;
     let mut destination_view = destination.view_mut();
     if active.as_slice().len() != destination_view.as_slice().len() {
@@ -3511,6 +3900,65 @@ where
     destination_view
         .as_mut_slice()
         .copy_from_slice(active.as_slice());
+    Ok(())
+}
+
+fn execute_inverse_complex_tail_active_timed<R: FftReal, const N: usize, const M: usize>(
+    stages: &[TransformStage<R, N, M>],
+    transitions: &[super::C2cStageTransition<N, M>],
+    intermediate: &mut ManyPencilArray<Complex<R>, N, M>,
+    transpose: &mut TransposeWorkspace<Complex<R>>,
+    fft_scratch: &mut [Complex<R>],
+    line_buffer: &mut [Complex<R>],
+    normalize_inverse: bool,
+    mut report: Option<&mut TransformTiming<N>>,
+) -> Result<(), R2cError>
+where
+    Complex<R>: Equivalence,
+{
+    if stages.is_empty() || transitions.len() + 1 != stages.len() {
+        return Err(FftError::PreparationFailed.into());
+    }
+    let last = stages.len() - 1;
+    if last > 0 {
+        let stage = &stages[last];
+        let mut active = intermediate.active_view_mut().map_err(FftError::Array)?;
+        let started = Instant::now();
+        super::execute_complex_reverse_in_place(
+            &stage.local,
+            stage.input.as_ref(),
+            stage.axis,
+            active.as_mut_slice(),
+            fft_scratch,
+            line_buffer,
+            normalize_inverse,
+        )?;
+        super::record_fft_timing(&mut report, last, started);
+    }
+    for index in (0..transitions.len()).rev() {
+        super::execute_transition_timed(
+            &transitions[index].backward,
+            intermediate,
+            transpose,
+            report.as_deref_mut(),
+            index,
+        )?;
+        if index != 0 {
+            let stage = &stages[index];
+            let mut active = intermediate.active_view_mut().map_err(FftError::Array)?;
+            let started = Instant::now();
+            super::execute_complex_reverse_in_place(
+                &stage.local,
+                stage.input.as_ref(),
+                stage.axis,
+                active.as_mut_slice(),
+                fft_scratch,
+                line_buffer,
+                normalize_inverse,
+            )?;
+            super::record_fft_timing(&mut report, index, started);
+        }
+    }
     Ok(())
 }
 
@@ -3626,20 +4074,18 @@ where
         Some(R2cInPlaceStorage::Real(real)) => real,
         _ => return Err(FftError::StorageLayoutMismatch.into()),
     };
-    if boundary > 0 {
+    if core.initial_is_real {
         let real_transpose = workspace
             .real_transpose
             .as_mut()
             .ok_or(FftError::WorkspaceMismatch)?;
-        for index in 0..boundary {
-            super::execute_transition_timed(
-                &core.transitions[index].forward,
-                &mut real,
-                real_transpose,
-                report.as_deref_mut(),
-                index,
-            )?;
-        }
+        super::execute_transition_timed(
+            &core.initial_transition.forward,
+            &mut real,
+            real_transpose,
+            None,
+            boundary,
+        )?;
     }
     array.storage = Some(R2cInPlaceStorage::Real(real));
     // Conversion is rank-local. Agree once for the complete handoff before
@@ -3784,25 +4230,23 @@ where
         Some(R2cInPlaceStorage::Real(real)) => real,
         _ => return Err(FftError::StorageLayoutMismatch.into()),
     };
-    if boundary > 0 {
+    if core.initial_is_real {
         let real_transpose = workspace
             .real_transpose
             .as_mut()
             .ok_or(FftError::WorkspaceMismatch)?;
-        for index in (0..boundary).rev() {
-            super::execute_transition_timed(
-                &core.transitions[index].backward,
-                real,
-                real_transpose,
-                report.as_deref_mut(),
-                index,
-            )?;
-        }
+        super::execute_transition_timed(
+            &core.initial_transition.backward,
+            real,
+            real_transpose,
+            None,
+            boundary,
+        )?;
     }
     if !real
         .active_pencil()
         .map_err(FftError::Array)?
-        .same_layout(core.stages[0].input.as_ref())
+        .same_layout(core.canonical_input.as_ref())
         || array.real_pencils.is_some()
         || array.complex_pencils.is_none()
     {

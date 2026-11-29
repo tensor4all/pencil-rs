@@ -351,27 +351,19 @@ fn in_place_repack_has_one_shared_kernel() {
     }
 }
 
-/// #107: the DC/Nyquist endpoint rule (DC always, last bin only when the
-/// reduced length is even) is one predicate consumed by both the endpoint
-/// check and endpoint zeroing in r2c and mixed.
+/// #107: the DC/Nyquist endpoint rule (DC always, Nyquist only for an even
+/// real length) is one predicate shared by the read and write visitor paths.
 #[test]
 fn dc_nyquist_rule_is_one_predicate_shared_by_check_and_zeroing() {
     let r2c = production(R2C_RS);
     let mixed = production(MIXED_RS);
     let sources = [r2c, mixed];
-    let targets = [
-        "validate_boundary",
-        "zero_accepted_boundary",
-        "validate_mixed_boundary_data",
-        "zero_mixed_boundary_data",
-    ];
 
     let predicates: Vec<Function<'_>> = sources
         .iter()
         .flat_map(|source| functions(source))
         .filter(|function| {
-            !targets.contains(&function.name)
-                && function.body.lines().count() <= 100
+            function.body.lines().count() <= 100
                 && function.body.contains("k == 0")
                 && function.body.contains("plane_count")
         })
@@ -382,18 +374,73 @@ fn dc_nyquist_rule_is_one_predicate_shared_by_check_and_zeroing() {
         "#107: the DC/Nyquist endpoint rule must be one predicate shared by r2c and mixed, found {}",
         predicates.len()
     );
-    let predicate = predicates[0].name;
+    let predicate = predicates[0];
+    assert_eq!(
+        predicate.name, "endpoint_plane",
+        "#107: unexpected shared predicate"
+    );
+    assert!(
+        predicate
+            .body
+            .contains("plane_count == 2 && k == complex_len - 1")
+    );
 
-    for target in targets {
-        let function = sources
+    let offsets = sources
+        .iter()
+        .flat_map(|source| functions(source))
+        .find(|function| function.name == "for_each_boundary_endpoint_offset")
+        .unwrap_or_else(|| panic!("#107: missing shared endpoint offset visitor"));
+    assert!(
+        offsets
+            .body
+            .contains("if real_len.is_multiple_of(2) { 2 } else { 1 }")
+    );
+    assert!(
+        offsets
+            .body
+            .contains("endpoint_plane(k, complex_len, plane_count) != Some(plane)")
+    );
+    assert!(offsets.body.contains("visit(offset, k, plane);"));
+
+    for visitor in [
+        "for_each_boundary_endpoint",
+        "for_each_boundary_endpoint_ref",
+    ] {
+        let matches: Vec<Function<'_>> = sources
             .iter()
             .flat_map(|source| functions(source))
+            .filter(|function| function.name == visitor)
+            .collect();
+        assert_eq!(matches.len(), 1, "#107: expected one `{visitor}`");
+        assert!(
+            matches[0]
+                .body
+                .contains("for_each_boundary_endpoint_offset("),
+            "#107: `{visitor}` must delegate to the shared offset visitor"
+        );
+    }
+
+    for (source, target, visitor) in [
+        (r2c, "validate_boundary", "for_each_boundary_endpoint_ref"),
+        (r2c, "zero_accepted_boundary", "for_each_boundary_endpoint"),
+        (
+            mixed,
+            "validate_mixed_boundary_data",
+            "for_each_boundary_endpoint_ref",
+        ),
+        (
+            mixed,
+            "zero_mixed_boundary_data",
+            "for_each_boundary_endpoint",
+        ),
+    ] {
+        let function = functions(source)
+            .into_iter()
             .find(|function| function.name == target)
             .unwrap_or_else(|| panic!("#107: missing `{target}`"));
         assert!(
-            function.body.contains(&format!("{predicate}("))
-                || function.body.contains(&format!("{predicate}::<")),
-            "#107: `{target}` must use the shared `{predicate}` predicate"
+            function.body.contains(&format!("{visitor}(")),
+            "#107: `{target}` must use `{visitor}`"
         );
     }
 }

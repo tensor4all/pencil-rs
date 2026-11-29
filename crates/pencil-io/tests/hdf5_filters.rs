@@ -9,7 +9,7 @@ use pencil_io::{
 };
 
 mod support;
-use support::{cleanup_owned_temp_dir, owned_temp_dir};
+use support::{cleanup_owned_temp_dir, owned_temp_dir, root_status};
 
 fn array<T>(
     world: &mpi::topology::SimpleCommunicator,
@@ -124,17 +124,27 @@ fn native_filters_and_empty_ranks() {
     .unwrap();
     assert!(empty_destination.as_slice().is_empty());
 
-    world.barrier();
-    if world.rank() == 0 {
-        let file = hdf5_metno::File::open(&empty_path).unwrap();
-        let dataset = file.dataset("/pencil_io_v1/data").unwrap();
-        assert_eq!(dataset.shape(), vec![0, world.size() as usize, 2]);
-        assert_eq!(dataset.chunk(), Some(vec![1, 1, 2]));
-        assert!(matches!(
-            dataset.filters().as_slice(),
+    root_status(&world, || {
+        let file = hdf5_metno::File::open(&empty_path).map_err(|e| e.to_string())?;
+        let dataset = file
+            .dataset("/pencil_io_v4/data")
+            .map_err(|e| e.to_string())?;
+        if dataset.shape() != vec![0, 2, world.size() as usize] {
+            return Err("empty native shape".to_owned());
+        }
+        let dcpl = dataset.dcpl().map_err(|e| e.to_string())?;
+        if dcpl.get_chunk().map_err(|e| e.to_string())? != Some(vec![2, 1, 1]) {
+            return Err("empty native chunks".to_owned());
+        }
+        if !matches!(
+            dcpl.get_filters().map_err(|e| e.to_string())?.as_slice(),
             [Filter::Shuffle, Filter::Deflate(1)]
-        ));
-    }
+        ) {
+            return Err("empty filters".to_owned());
+        }
+        drop(dcpl);
+        file.close().map_err(|e| e.to_string())
+    });
     world.barrier();
 
     for (name, options, expected) in [
@@ -152,12 +162,22 @@ fn native_filters_and_empty_ranks() {
         let path = dir.join(name);
         let values = array(&world, [world.size() as usize, 2], 1.0_f32);
         write_hdf5_with_options(&path, values.view(), &options).unwrap();
-        world.barrier();
-        if world.rank() == 0 {
-            let file = hdf5_metno::File::open(&path).unwrap();
-            let dataset = file.dataset("/pencil_io_v1/data").unwrap();
-            assert_eq!(dataset.filters(), expected);
-        }
+        root_status(&world, || {
+            let file = hdf5_metno::File::open(&path).map_err(|e| e.to_string())?;
+            let dataset = file
+                .dataset("/pencil_io_v4/data")
+                .map_err(|e| e.to_string())?;
+            if dataset
+                .dcpl()
+                .map_err(|e| e.to_string())?
+                .get_filters()
+                .map_err(|e| e.to_string())?
+                != expected
+            {
+                return Err("filter set".to_owned());
+            }
+            file.close().map_err(|e| e.to_string())
+        });
         world.barrier();
     }
 
@@ -239,13 +259,22 @@ fn native_filters_and_empty_ranks() {
     let default_path = dir.join("defaults.h5");
     let defaults = array(&world, [world.size() as usize, 2], 1.0_f32);
     write_hdf5_with_options(&default_path, defaults.view(), &Hdf5WriteOptions::default()).unwrap();
-    world.barrier();
-    if world.rank() == 0 {
-        let file = hdf5_metno::File::open(&default_path).unwrap();
-        let dataset = file.dataset("/pencil_io_v1/data").unwrap();
-        assert_eq!(dataset.chunk(), None);
-        assert!(dataset.filters().is_empty());
-    }
+    root_status(&world, || {
+        let file = hdf5_metno::File::open(&default_path).map_err(|e| e.to_string())?;
+        let dataset = file
+            .dataset("/pencil_io_v4/data")
+            .map_err(|e| e.to_string())?;
+        let dcpl = dataset.dcpl().map_err(|e| e.to_string())?;
+        if dcpl.get_chunk().map_err(|e| e.to_string())?.is_some() {
+            return Err("default chunked".to_owned());
+        }
+        if !dcpl.get_filters().map_err(|e| e.to_string())?.is_empty() {
+            return Err("default filters".to_owned());
+        }
+        drop(dcpl);
+        drop(dataset);
+        file.close().map_err(|e| e.to_string())
+    });
     world.barrier();
     cleanup_owned_temp_dir(&world, &dir);
     if world.rank() == 0 {

@@ -1,3 +1,4 @@
+use mpi::collective::{CommunicatorCollectives, Root, SystemOperation};
 use mpi::traits::*;
 use num_complex::Complex;
 use pencil_array::{AxisPermutation, ExtraShape, MpiTopology, Pencil, PencilArray};
@@ -12,6 +13,42 @@ use pencil_io::{
     write_hdf5_named_collection,
 };
 mod support;
+
+fn all_ranks_ok<C: CommunicatorCollectives>(world: &C, ok: bool) -> bool {
+    let mut all_ok = 0;
+    world.all_reduce_into(&i32::from(ok), &mut all_ok, SystemOperation::min());
+    all_ok == 1
+}
+
+// Root reads the image without unwrapping and broadcasts it once the success
+// agreement has reached every rank, so a root-only failure cannot strand a
+// peer inside a later collective.
+fn root_image<C: CommunicatorCollectives>(world: &C, path: &std::path::Path) -> Vec<u8> {
+    let prepared = if world.rank() == 0 {
+        std::fs::read(path)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                let len = i32::try_from(bytes.len()).map_err(|error| error.to_string())?;
+                Ok((bytes, len))
+            })
+    } else {
+        Ok((Vec::new(), 0))
+    };
+    let local_ok = i32::from(prepared.is_ok());
+    let mut all_ok = 0;
+    world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
+    if all_ok != 1 {
+        panic!(
+            "collection image observation failed: {}",
+            prepared.err().unwrap_or_default()
+        );
+    }
+    let (mut bytes, mut len) = prepared.unwrap_or_default();
+    world.process_at_rank(0).broadcast_into(&mut len);
+    bytes.resize(len as usize, 0);
+    world.process_at_rank(0).broadcast_into(&mut bytes[..]);
+    bytes
+}
 
 #[test]
 fn named_collections_mpi_roundtrip_append_and_collective_validation() {
@@ -236,6 +273,174 @@ fn named_collections_mpi_roundtrip_append_and_collective_validation() {
         assert_eq!(actual.as_slice(), expected.as_slice());
     }
 
+    // COUNT=3 with an asymmetric extra [2,4]: the combined extra is [2,4,3],
+    // every member is one outermost raw block, and the reader can use another
+    // grid/permutation while every logical coordinate is checked.
+    let asym_topology = MpiTopology::<2>::new(&world, [world.size() as usize, 1]).unwrap();
+    let asym_pencil = Pencil::<2, 2>::new(asym_topology.clone(), [3, 5], [0, 1]).unwrap();
+    let asym_comm = asym_topology.communicator();
+    let mut asym: Vec<_> = (0..3)
+        .map(|_| {
+            PencilArray::from_elem(asym_pencil.clone(), ExtraShape::new([2, 4]).unwrap(), 0i32)
+                .unwrap()
+        })
+        .collect();
+    for (member, a) in asym.iter_mut().enumerate() {
+        let ranges = a.pencil().local_ranges().clone();
+        for e0 in 0..2 {
+            for e1 in 0..4 {
+                for x in 0..ranges[0].len() {
+                    for y in 0..ranges[1].len() {
+                        *a.view_mut().get_local_mut(&[e0, e1], [x, y]).unwrap() = (member * 100_000
+                            + e1 * 1_000
+                            + e0 * 100
+                            + (ranges[0].start + x) * 10
+                            + ranges[1].start
+                            + y)
+                            as i32;
+                    }
+                }
+            }
+        }
+    }
+    let asym_views: Vec<_> = asym.iter().map(|a| a.view()).collect();
+    let asym_path = dir.join("named-asym.pio");
+    let write_result =
+        write_mpi_named_collection(&asym_path, "asym", asym_comm, &asym_views, &options);
+    let append_result =
+        append_mpi_named_collection(&asym_path, "asym2", asym_comm, &asym_views, &options);
+    let catalog_result = pencil_io::read_mpi_named_catalog(&asym_path, asym_comm);
+    let catalog_ok = write_result.is_ok()
+        && append_result.is_ok()
+        && catalog_result.as_ref().is_ok_and(|records| {
+            records.len() == 2
+                && records.first().is_some_and(|info| {
+                    info.name() == Some("asym")
+                        && info.global_shape() == [3u64, 5].as_slice()
+                        && info.extra_shape() == [2u64, 4, 3].as_slice()
+                        && info.scalar_type() == pencil_io::ScalarType::I32
+                })
+                && records.get(1).is_some_and(|info| {
+                    info.name() == Some("asym2") && info.extra_shape() == [2u64, 4, 3].as_slice()
+                })
+        });
+    assert!(
+        all_ranks_ok(&world, catalog_ok),
+        "asymmetric collection fields: write={write_result:?} append={append_result:?} catalog={catalog_result:?}"
+    );
+
+    // Independent raw oracle: container, both record headers/offsets/lengths,
+    // both commit words, and the member-outermost payload order.
+    let raw = root_image(&world, &asym_path);
+    let word = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
+    assert_eq!(&raw[..8], b"PIONAM04");
+    assert_eq!(word(8), 4);
+    assert_eq!(word(16), 32);
+    let expected_payload: Vec<i32> = (0..3)
+        .flat_map(|member| {
+            (0..4).flat_map(move |e1| {
+                (0..2).flat_map(move |e0| {
+                    (0..5).flat_map(move |y| {
+                        (0..3).map(move |x| member * 100_000 + e1 * 1_000 + e0 * 100 + x * 10 + y)
+                    })
+                })
+            })
+        })
+        .collect();
+    let mut at = 32usize;
+    for (index, name) in ["asym", "asym2"].into_iter().enumerate() {
+        assert_eq!(&raw[at..at + 8], b"PIOREC04");
+        assert_eq!(word(at + 8), 4);
+        let name_len = word(at + 16) as usize;
+        let metadata_len = word(at + 24) as usize;
+        let payload = word(at + 32) as usize;
+        let total = word(at + 40) as usize;
+        assert_eq!(word(at + 48), pencil_io::ScalarType::I32.code());
+        assert_eq!(word(at + 56), 4);
+        assert_eq!(&raw[at + 72..at + 72 + name_len], name.as_bytes());
+        let metadata = at + 72 + name_len;
+        assert_eq!(word(metadata), 2);
+        assert_eq!(word(metadata + 8), 3);
+        assert_eq!(metadata_len, 16 + 8 * 5);
+        for (slot, dimension) in [3u64, 5, 2, 4, 3].into_iter().enumerate() {
+            assert_eq!(word(metadata + 16 + 8 * slot), dimension);
+        }
+        assert_eq!(payload, 3 * 5 * 2 * 4 * 3 * 4);
+        assert_eq!(total, 72 + name_len + metadata_len + payload + 8);
+        let data = metadata + metadata_len;
+        assert_eq!(
+            &raw[at + total - 8..at + total],
+            &0x434f_4d4d_4954_5445u64.to_le_bytes()
+        );
+        if index == 0 {
+            let actual: Vec<i32> = raw[data..data + payload]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| i32::from_le_bytes(*chunk))
+                .collect();
+            assert_eq!(actual, expected_payload);
+        }
+        at += total;
+    }
+    assert_eq!(at, raw.len());
+
+    // Read through a different grid and permutation, checking every local
+    // coordinate of all three members and both extra axes.
+    let reader_topology = MpiTopology::<2>::new(&world, [1, world.size() as usize]).unwrap();
+    let reader_pencil = Pencil::<2, 2>::new_permuted(
+        reader_topology.clone(),
+        [3, 5],
+        [1, 0],
+        AxisPermutation::new([1, 0]).unwrap(),
+    )
+    .unwrap();
+    let mut asym_read: Vec<_> = (0..3)
+        .map(|_| {
+            PencilArray::from_elem(
+                reader_pencil.clone(),
+                ExtraShape::new([2, 4]).unwrap(),
+                -9i32,
+            )
+            .unwrap()
+        })
+        .collect();
+    let read_result = read_mpi_named_collection(
+        &asym_path,
+        "asym",
+        reader_pencil.topology().communicator(),
+        &mut asym_read
+            .iter_mut()
+            .map(|a| a.view_mut())
+            .collect::<Vec<_>>(),
+        &options,
+    );
+    for (member, a) in asym_read.iter().enumerate() {
+        let ranges = a.pencil().local_ranges().clone();
+        let mut values_ok = true;
+        for e0 in 0..2 {
+            for e1 in 0..4 {
+                for x in 0..ranges[0].len() {
+                    for y in 0..ranges[1].len() {
+                        values_ok &= a.view().get_local(&[e0, e1], [x, y])
+                            == Some(
+                                &((member * 100_000
+                                    + e1 * 1_000
+                                    + e0 * 100
+                                    + (ranges[0].start + x) * 10
+                                    + ranges[1].start
+                                    + y) as i32),
+                            );
+                    }
+                }
+            }
+        }
+        assert!(
+            all_ranks_ok(&world, read_result.is_ok() && values_ok),
+            "asymmetric collection member {member} coordinates: read={read_result:?}"
+        );
+    }
+
     #[cfg(feature = "parallel-hdf5")]
     {
         let hpath = dir.join("named.h5");
@@ -312,6 +517,203 @@ fn named_collections_mpi_roundtrip_append_and_collective_validation() {
                     }
                 }
             }
+        }
+
+        // COUNT=3 / extra=[4,7] native geometry and member-outermost payload.
+        // Keep the writer preparation Arc through the rank agreement; the
+        // library only sees a clone.
+        let h5_topology = MpiTopology::<3>::new(&world, [world.size() as usize, 1, 1])
+            .map_err(|error| error.to_string());
+        let h5_prepared = (|| -> Result<_, String> {
+            let topology = h5_topology.as_ref().map_err(|error| error.to_string())?;
+            let pencil = Pencil::<3, 3>::new(topology.clone(), [2, 3, 5], [2, 0, 1])
+                .map_err(|error| error.to_string())?;
+            let extra = ExtraShape::new([4, 7]).map_err(|error| error.to_string())?;
+            let members = (0..3)
+                .map(|_| {
+                    PencilArray::from_elem(pencil.clone(), extra.clone(), 0i32)
+                        .map_err(|error| error.to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((pencil, members))
+        })();
+        assert!(
+            all_ranks_ok(&world, h5_prepared.is_ok()),
+            "hdf5 count3 writer preparation: {:?}",
+            h5_prepared.as_ref().err()
+        );
+        let (h5_pencil, mut h5_members) = h5_prepared.unwrap();
+        let mut fill_ok = true;
+        for (member, a) in h5_members.iter_mut().enumerate() {
+            let ranges = a.pencil().local_ranges().clone();
+            let mut view = a.view_mut();
+            for e0 in 0..4 {
+                for e1 in 0..7 {
+                    for z in 0..ranges[2].len() {
+                        for y in 0..ranges[1].len() {
+                            for x in 0..ranges[0].len() {
+                                let tag =
+                                    (((((member * 7 + e1) * 4 + e0) * 5 + ranges[2].start + z) * 3
+                                        + ranges[1].start
+                                        + y)
+                                        * 2
+                                        + ranges[0].start
+                                        + x) as i32;
+                                if let Some(slot) = view.get_local_mut(&[e0, e1], [x, y, z]) {
+                                    *slot = tag;
+                                } else {
+                                    fill_ok = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            all_ranks_ok(&world, fill_ok),
+            "hdf5 count3 writer local indices"
+        );
+        let h5_views: Vec<_> = h5_members.iter().map(|a| a.view()).collect();
+        let h5_path = dir.join("named-asym3.h5");
+        let h5_comm = h5_pencil.topology().communicator();
+        let h5_written = write_hdf5_named_collection(
+            &h5_path,
+            "asym3",
+            h5_comm,
+            &h5_views,
+            &Hdf5WriteOptions::default(),
+        );
+        assert!(
+            all_ranks_ok(&world, h5_written.is_ok()),
+            "hdf5 count3 write: {h5_written:?}"
+        );
+        world.barrier();
+        support::root_status(&world, || {
+            let file = hdf5_metno::File::open(&h5_path).map_err(|e| e.to_string())?;
+            let group = file
+                .group("pencil_io_named_v4")
+                .map_err(|e| e.to_string())?;
+            let names = group.member_names().map_err(|e| e.to_string())?;
+            if names.len() != 1 {
+                return Err("count3 named link count".to_owned());
+            }
+            let dataset = group
+                .dataset(names[0].as_str())
+                .map_err(|e| e.to_string())?;
+            if dataset.shape() != [3, 7, 4, 5, 3, 2] {
+                return Err("count3 native shape".to_owned());
+            }
+            let raw = dataset.read_raw::<i32>().map_err(|e| e.to_string())?;
+            for member in 0..3 {
+                for e1 in 0..7 {
+                    for e0 in 0..4 {
+                        for z in 0..5 {
+                            for y in 0..3 {
+                                for x in 0..2 {
+                                    let index =
+                                        (((((member * 7 + e1) * 4 + e0) * 5 + z) * 3 + y) * 2 + x)
+                                            as usize;
+                                    let tag = index as i32;
+                                    if raw.get(index) != Some(&tag) {
+                                        return Err(format!("count3 payload {index}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            drop(dataset);
+            drop(group);
+            file.close().map_err(|e| e.to_string())
+        });
+        world.barrier();
+        let h5_catalog = pencil_io::read_hdf5_catalog(&h5_path, h5_comm);
+        let h5_catalog_ok = h5_catalog.as_ref().is_ok_and(|entries| {
+            entries.len() == 1
+                && entries.first().is_some_and(|info| {
+                    info.name() == Some("asym3")
+                        && info.global_shape() == [2u64, 3, 5].as_slice()
+                        && info.extra_shape() == [4u64, 7, 3].as_slice()
+                })
+        });
+        assert!(
+            all_ranks_ok(&world, h5_catalog_ok),
+            "hdf5 count3 catalog: {h5_catalog:?}"
+        );
+
+        // The writer decomposes z on grid slot 0 ([size, 1, 1]); switch the
+        // reader to an x split on the same slot and keep the preparation Arc
+        // until the member agreement below.
+        let reader_topology = MpiTopology::<3>::new(&world, [world.size() as usize, 1, 1])
+            .map_err(|error| error.to_string());
+        let reader_prepared = (|| -> Result<Vec<PencilArray<i32, 3, 3>>, String> {
+            let topology = reader_topology
+                .as_ref()
+                .map_err(|error| error.to_string())?;
+            let pencil = Pencil::<3, 3>::new_permuted(
+                topology.clone(),
+                [2, 3, 5],
+                [0, 1, 2],
+                AxisPermutation::new([1, 2, 0]).map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+            let extra = ExtraShape::new([4, 7]).map_err(|error| error.to_string())?;
+            (0..3)
+                .map(|_| {
+                    PencilArray::from_elem(pencil.clone(), extra.clone(), -9)
+                        .map_err(|error| error.to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })();
+        assert!(
+            all_ranks_ok(&world, reader_prepared.is_ok()),
+            "hdf5 count3 reader preparation: {:?}",
+            reader_prepared.as_ref().err()
+        );
+        let mut reader_members = reader_prepared.unwrap();
+        let reader_topology = reader_topology.map_err(|error| error.to_string()).unwrap();
+        let reader_comm = reader_topology.communicator();
+        let reader_result = read_hdf5_named_collection(
+            &h5_path,
+            "asym3",
+            reader_comm,
+            &mut reader_members
+                .iter_mut()
+                .map(|a| a.view_mut())
+                .collect::<Vec<_>>(),
+            &Hdf5ReadOptions::default(),
+        );
+        assert!(
+            all_ranks_ok(&world, reader_result.is_ok()),
+            "hdf5 count3 reader: {reader_result:?}"
+        );
+        for (member, a) in reader_members.iter().enumerate() {
+            let ranges = a.pencil().local_ranges().clone();
+            let mut values_ok = true;
+            for e0 in 0..4 {
+                for e1 in 0..7 {
+                    for z in 0..ranges[2].len() {
+                        for y in 0..ranges[1].len() {
+                            for x in 0..ranges[0].len() {
+                                let tag =
+                                    (((((member * 7 + e1) * 4 + e0) * 5 + ranges[2].start + z) * 3
+                                        + ranges[1].start
+                                        + y)
+                                        * 2
+                                        + ranges[0].start
+                                        + x) as i32;
+                                values_ok &= a.view().get_local(&[e0, e1], [x, y, z]) == Some(&tag);
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                all_ranks_ok(&world, values_ok),
+                "hdf5 count3 reader member {member}"
+            );
         }
 
         let hbad_write = Hdf5WriteOptions::default().hint("", "bad");

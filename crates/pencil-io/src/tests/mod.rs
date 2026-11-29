@@ -1401,19 +1401,19 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
         world.barrier();
         for named_ns in [false, true] {
             let ns = if named_ns {
-                "pencil_io_named_v1"
+                "pencil_io_named_v4"
             } else {
-                "pencil_io_v1"
+                "pencil_io_v4"
             };
             let target_group = if named_ns {
-                "/pencil_io_v1"
+                "/pencil_io_v4"
             } else {
-                "/pencil_io_named_v1"
+                "/pencil_io_named_v4"
             };
             let target_dataset = if named_ns {
-                "/pencil_io_v1/data"
+                "/pencil_io_v4/data"
             } else {
-                "/pencil_io_named_v1/64617461"
+                "/pencil_io_named_v4/64617461"
             };
             let target_file = if named_ns {
                 &legacy_target
@@ -1434,44 +1434,51 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
                 } else {
                     super::write_hdf5_named(&path, "data", source.view()).unwrap();
                 }
-                if world.rank() == 0 {
-                    let file = hdf5_metno::File::open_rw(&path).unwrap();
+                root_status(&world, || {
+                    let file = hdf5_metno::File::open_rw(&path).map_err(|e| e.to_string())?;
                     match kind {
-                        "soft-root" => file.link_soft(target_group, ns).unwrap(),
-                        "external-root" => file
-                            .link_external(target_file.to_str().unwrap(), target_group, ns)
-                            .unwrap(),
+                        "soft-root" => file.link_soft(target_group, ns),
+                        "external-root" => file.link_external(
+                            target_file
+                                .to_str()
+                                .ok_or_else(|| "target path".to_owned())?,
+                            target_group,
+                            ns,
+                        ),
                         "soft-leaf" => {
-                            file.create_group(ns).unwrap();
+                            file.create_group(ns).map_err(|e| e.to_string())?;
                             file.link_soft(target_dataset, &format!("{ns}/{leaf}"))
-                                .unwrap();
                         }
                         "external-leaf" => {
-                            file.create_group(ns).unwrap();
+                            file.create_group(ns).map_err(|e| e.to_string())?;
                             file.link_external(
-                                target_file.to_str().unwrap(),
+                                target_file
+                                    .to_str()
+                                    .ok_or_else(|| "target path".to_owned())?,
                                 target_dataset,
                                 &format!("{ns}/{leaf}"),
                             )
-                            .unwrap();
                         }
                         "wrong-object-group" => {
-                            file.create_group(ns).unwrap();
+                            file.create_group(ns).map_err(|e| e.to_string())?;
                             file.link_hard(target_group, &format!("{ns}/{leaf}"))
-                                .unwrap();
                         }
                         _ => unreachable!(),
                     }
-                    file.close().unwrap();
-                }
+                    .map_err(|e| e.to_string())?;
+                    file.close().map_err(|e| e.to_string())
+                });
                 world.barrier();
                 let before = crate::ffi::test_payload_calls();
                 let result = super::read_hdf5_catalog(&path, comm);
-                let local_ok = i32::from(result.is_err());
+                let after = crate::ffi::test_payload_calls();
+                let local_ok = i32::from(result.is_err() && before == after);
                 let mut all_ok = 0;
                 world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
-                assert_eq!(all_ok, 1, "{ns}/{kind} was accepted on some rank");
-                assert_eq!(before, crate::ffi::test_payload_calls());
+                assert_eq!(
+                    all_ok, 1,
+                    "{ns}/{kind} was accepted or read payload on some rank"
+                );
                 world.barrier();
             }
         }

@@ -71,7 +71,7 @@ export JULIA_LOAD_PATH="@:@stdlib"
 
 cp -- "$PROJECT/Project.toml" "$PROJECT/Manifest.toml" "$JULIA_PROJECT/"
 
-"$JULIA_BIN" --startup-file=no --history-file=no \
+"$JULIA_BIN" --compiled-modules=no --startup-file=no --history-file=no \
     -e 'VERSION == v"1.12.6" || error("Julia 1.12.6 is required, got ", VERSION)'
 "$JULIA_BIN" --compiled-modules=no --startup-file=no --history-file=no --project="$JULIA_PROJECT" \
     -L "$PROJECT/verify_sources.jl" \
@@ -91,11 +91,29 @@ direction_files=("$DIRECTION_FIXTURES"/*.txt)
     printf 'expected exactly 5 direction reference files, found %s\n' "${#direction_files[@]}" >&2
     exit 1
 }
+for fixture in "${direction_files[@]}"; do
+    [[ -s "$fixture" ]] || {
+        printf 'empty direction reference: %s\n' "$fixture" >&2
+        exit 1
+    }
+    grep -Fxq 'PENCIL_FFTW_DIRECTION_REFERENCE 2' "$fixture" || {
+        printf 'direction reference is missing mandatory format-2 metadata: %s\n' "$fixture" >&2
+        exit 1
+    }
+    grep -Eq '^transforms( |$)' "$fixture" || {
+        printf 'direction reference is missing transforms metadata: %s\n' "$fixture" >&2
+        exit 1
+    }
+    grep -Eq '^directions( |$)' "$fixture" || {
+        printf 'direction reference is missing directions metadata: %s\n' "$fixture" >&2
+        exit 1
+    }
+done
 
 shopt -s nullglob
 fixture_entries=("$FIXTURES"/*)
 fixture_files=("$FIXTURES"/*.txt)
-expected_fixture_count=82
+expected_fixture_count=96
 [[ ${#fixture_entries[@]} -eq "$expected_fixture_count" && ${#fixture_files[@]} -eq "$expected_fixture_count" ]] || {
     printf 'expected exactly %s fixture files, found %s entries and %s txt files\n' \
         "$expected_fixture_count" "${#fixture_entries[@]}" "${#fixture_files[@]}" >&2
@@ -106,8 +124,8 @@ for fixture in "${fixture_files[@]}"; do
         printf 'empty fixture: %s\n' "$fixture" >&2
         exit 1
     }
-    grep -Fxq 'PENCIL_FFTW_REFERENCE 7' "$fixture" || {
-        printf 'fixture is missing mandatory format-7 metadata: %s\n' "$fixture" >&2
+    grep -Fxq 'PENCIL_FFTW_REFERENCE 8' "$fixture" || {
+        printf 'fixture is missing mandatory format-8 metadata: %s\n' "$fixture" >&2
         exit 1
     }
     grep -Eq '^element_kind (real|complex)$' "$fixture" || {
@@ -129,6 +147,20 @@ for fixture in "${fixture_files[@]}"; do
         }
     fi
 done
+require_kind_count() {
+    local kind=$1 expected=$2 count
+    count=$(grep -h -x "kind $kind" "${fixture_files[@]}" | wc -l)
+    [[ $count -eq $expected ]] || {
+        printf 'expected %s %s fixtures, found %s\n' "$expected" "$kind" "$count" >&2
+        exit 1
+    }
+}
+require_kind_count c2c 10
+require_kind_count r2c 24
+require_kind_count r2r 24
+require_kind_count dht 16
+require_kind_count mixed_c2c 8
+require_kind_count mixed_r2c 14
 
 CARGO_TEST_ARGS=(
     --manifest-path "$ROOT/Cargo.toml"
@@ -148,6 +180,49 @@ if [[ "${PENCIL_FFTW_NO_OVERSUBSCRIBE:-0}" != 1 ]]; then
     fi
 fi
 
+# Evidence reads use `grep -a`: GNU grep otherwise calls any log containing a
+# NUL byte binary and prints only "binary file matches". A line that mixes NUL
+# with text could forge a token, so any LF-delimited line doing that fails
+# closed; NUL-only lines are allowed anywhere, including after the last LF.
+require_clean_log() {
+    local log_file=$1
+    local status=0
+    LC_ALL=C grep -aEq -f <(printf '[^\000]\000|\000[^\000]\n') -- "$log_file" || status=$?
+    if [[ $status -ne 1 ]]; then
+        printf 'log mixes NUL with text evidence: %s\n' "$log_file" >&2
+        return 1
+    fi
+}
+
+# Accept only an executed Rust test reporting one completion per rank. A
+# rank-0-only legacy marker or a missing rank cannot pass the matrix.
+require_rank_markers() {
+    local log_file=$1 marker=$2 ranks=$3 expected=$4
+    local rank count observed nul_status=0
+    # This definition is also extracted on its own by the legacy marker
+    # contract, so the byte check is inline instead of calling the helper.
+    LC_ALL=C grep -aEq -f <(printf '[^\000]\000|\000[^\000]\n') -- "$log_file" || nul_status=$?
+    if [[ $nul_status -ne 1 ]]; then
+        printf 'log mixes NUL with text evidence: %s\n' "$log_file" >&2
+        return 1
+    fi
+
+    observed=$(grep -aFc "$marker " "$log_file" || true)
+    if [[ $observed -ne $ranks ]]; then
+        printf 'expected %s %s markers, found %s in %s\n' \
+            "$ranks" "$marker" "$observed" "$log_file" >&2
+        return 1
+    fi
+    for ((rank = 0; rank < ranks; ++rank)); do
+        count=$(grep -aFc "$marker rank=$rank $expected" "$log_file" || true)
+        if [[ $count -ne 1 ]]; then
+            printf 'rank %s did not report %s exactly once in %s\n' \
+                "$rank" "$marker" "$log_file" >&2
+            return 1
+        fi
+    done
+}
+
 run_direction_reference() {
     local ranks=$1 directory=$2 log_file=$3
     direction_status=0
@@ -157,21 +232,38 @@ run_direction_reference() {
         cat "$log_file" >&2
         return "$direction_status"
     fi
-    [[ $(grep -Fc 'PENCIL_FFTW_DIRECTION_REFERENCE_RAN fixtures=5 configurations=40' "$log_file") -eq 1 ]]
+    require_clean_log "$log_file" || {
+        cat "$log_file" >&2
+        return 1
+    }
+    grep -aFq 'PENCIL_FFTW_DIRECTION_REFERENCE_RAN fixtures=5 configurations=40' "$log_file" || {
+        cat "$log_file" >&2
+        return 1
+    }
+    require_rank_markers "$log_file" PENCIL_FFTW_DIRECTION_REFERENCE_RAN_RANK "$ranks" \
+        'fixtures=5 configurations=40' || {
+        cat "$log_file" >&2
+        return 1
+    }
+    cat "$log_file"
 }
 
 # Accept only an executed Rust test rejecting the intended fixture, never a failed runner.
 check_direction_rejection() {
     local status=$1 log=$2 case_name=$3 reason=$4
     [[ $status == 101 || $status == 1 ]] || return 1
-    grep -Fq 'PENCIL_FFTW_DIRECTION_REFERENCE_STARTED' "$log" || return 1
-    grep -Eq '^test result: FAILED\. 0 passed; 1 failed;' "$log" || return 1
-    grep -Fxq '    fftw_direction_reference_parser' "$log" || return 1
+    require_clean_log "$log" || return 1
+    grep -aFq 'PENCIL_FFTW_DIRECTION_REFERENCE_STARTED' "$log" || return 1
+    grep -aEq '^test result: FAILED\. 0 passed; 1 failed;' "$log" || return 1
+    grep -aFxq '    fftw_direction_reference_parser' "$log" || return 1
     if [[ -n $case_name ]]; then
-        [[ $(grep -F 'PENCIL_FFTW_DIRECTION_REFERENCE_STARTED case=' "$log" | tail -n1) == "PENCIL_FFTW_DIRECTION_REFERENCE_STARTED case=$case_name" ]] || return 1
-        grep -E "${reason}: actual=.*expected=.*bound=" "$log" >/dev/null || return 1
+        # Keep the bytes: `$(...)` drops NUL and could turn a forged line into
+        # the expected one, so compare the selected candidate with grep -Fx.
+        grep -aF 'PENCIL_FFTW_DIRECTION_REFERENCE_STARTED case=' "$log" | tail -n1 \
+            | grep -aFx "PENCIL_FFTW_DIRECTION_REFERENCE_STARTED case=$case_name" >/dev/null || return 1
+        grep -aE "${reason}: actual=.*expected=.*bound=" "$log" >/dev/null || return 1
     else
-        grep -Fq "$reason" "$log" || return 1
+        grep -aFq "$reason" "$log" || return 1
     fi
 }
 
@@ -226,10 +318,8 @@ run_reference() {
         return 1
     fi
     cat "$log_file"
-    if ! grep -Fq 'PENCIL_FFTW_REFERENCE_MATRIX_RAN' "$log_file"; then
-        printf 'MPI run did not execute the explicit ignored reference test\n' >&2
-        return 1
-    fi
+    require_rank_markers "$log_file" PENCIL_FFTW_REFERENCE_MATRIX_RAN "$ranks" \
+        'fixtures=96 layouts=164 layout_policies=2 total_layouts=328 transport_runs=656 total_fixtures=101 total_configurations=696' || return 1
 }
 
 for ranks in 1 4 6; do
@@ -248,7 +338,7 @@ for corruption in missing duplicate r2c-forward r2c-inverse r2c-backward r2c-sig
                 printf 'duplicate corruption would not change fixture\n' >&2; exit 1
             fi
             cp "$directory/mixed_r2c_even.txt" "$directory/mixed_r2c_odd.txt" ;;
-        *) "$JULIA_BIN" --startup-file=no --history-file=no --project="$JULIA_PROJECT" -e '
+        *) "$JULIA_BIN" --compiled-modules=no --startup-file=no --history-file=no --project="$JULIA_PROJECT" -e '
             path, kind = ARGS
             lines = readlines(path)
             original = copy(lines)
@@ -292,7 +382,7 @@ DIRECTION_CORRUPT="$WORK/direction-corrupt"
 mkdir -p "$DIRECTION_CORRUPT"
 cp -- "$DIRECTION_FIXTURES"/*.txt "$DIRECTION_CORRUPT/"
 first_direction="$DIRECTION_CORRUPT/c2c_2d_3x4_forward-backward.txt"
-"$JULIA_BIN" --startup-file=no --history-file=no --project="$JULIA_PROJECT" -e '
+"$JULIA_BIN" --compiled-modules=no --startup-file=no --history-file=no --project="$JULIA_PROJECT" -e '
 path = ARGS[1]; lines = readlines(path);
 i = only(findall(line -> startswith(line, "section forward_expected "), lines))
 old = lines[i + 1]
@@ -310,7 +400,7 @@ DIRECTION_BACKWARD_CORRUPT="$WORK/direction-backward-corrupt"
 mkdir -p "$DIRECTION_BACKWARD_CORRUPT"
 cp -- "$DIRECTION_FIXTURES"/*.txt "$DIRECTION_BACKWARD_CORRUPT/"
 first_direction_backward="$DIRECTION_BACKWARD_CORRUPT/c2c_2d_3x4_forward-backward.txt"
-"$JULIA_BIN" --startup-file=no --history-file=no --project="$JULIA_PROJECT" -e '
+"$JULIA_BIN" --compiled-modules=no --startup-file=no --history-file=no --project="$JULIA_PROJECT" -e '
 path = ARGS[1]; lines = readlines(path);
 i = only(findall(line -> startswith(line, "section backward_expected "), lines))
 old = lines[i + 1]
@@ -328,7 +418,7 @@ DIRECTION_SIGN_CORRUPT="$WORK/direction-sign-corrupt"
 mkdir -p "$DIRECTION_SIGN_CORRUPT"
 cp -- "$DIRECTION_FIXTURES"/*.txt "$DIRECTION_SIGN_CORRUPT/"
 first_direction_sign="$DIRECTION_SIGN_CORRUPT/c2c_2d_3x4_forward-backward.txt"
-"$JULIA_BIN" --startup-file=no --history-file=no --project="$JULIA_PROJECT" -e '
+"$JULIA_BIN" --compiled-modules=no --startup-file=no --history-file=no --project="$JULIA_PROJECT" -e '
 path = ARGS[1]; lines = readlines(path);
 i = only(findall(line -> startswith(line, "directions "), lines))
 words = split(lines[i]); words[2] == "forward" || error("unexpected original sign")
@@ -350,18 +440,19 @@ done
 check_corruption_log() {
     local log_file=$1
     local context=${2:-}
-    if [[ $reference_status != 101 && $reference_status != 1 ]] \
-        || ! grep -Eq '^test result: FAILED\. 0 passed; 1 failed;' "$log_file" \
-        || ! grep -Fxq '    fftw_reference_matrix' "$log_file" \
-        || ! grep -Fq 'PENCIL_FFTW_REFERENCE_MATRIX_STARTED' "$log_file" \
-        || ! grep -Fq 'actual=' "$log_file" \
-        || ! grep -Fq 'expected=' "$log_file" \
-        || ! grep -Fq 'bound=' "$log_file"; then
+    if ! require_clean_log "$log_file" \
+        || [[ $reference_status != 101 && $reference_status != 1 ]] \
+        || ! grep -aEq '^test result: FAILED\. 0 passed; 1 failed;' "$log_file" \
+        || ! grep -aFxq '    fftw_reference_matrix' "$log_file" \
+        || ! grep -aFq 'PENCIL_FFTW_REFERENCE_MATRIX_STARTED' "$log_file" \
+        || ! grep -aFq 'actual=' "$log_file" \
+        || ! grep -aFq 'expected=' "$log_file" \
+        || ! grep -aFq 'bound=' "$log_file"; then
         cat "$log_file" >&2
         printf 'corruption check failed without the expected comparison marker\n' >&2
         return 1
     fi
-    if [[ -n "$context" ]] && ! grep -Fq "$context" "$log_file"; then
+    if [[ -n "$context" ]] && ! grep -aFq "$context" "$log_file"; then
         cat "$log_file" >&2
         printf 'corruption check failed without %s comparison context\n' "$context" >&2
         return 1
@@ -419,7 +510,7 @@ for spec in "${corruption_specs[@]}"; do
         printf 'missing corruption candidate for %s\n' "$name" >&2
         exit 1
     }
-    "$JULIA_BIN" --startup-file=no --history-file=no --project="$JULIA_PROJECT" -e '
+    "$JULIA_BIN" --compiled-modules=no --startup-file=no --history-file=no --project="$JULIA_PROJECT" -e '
 lines = readlines(ARGS[1])
 marker = "section " * ARGS[2] * " "
 for index in eachindex(lines)
@@ -448,3 +539,13 @@ error("section not found")
     check_corruption_log "$log_file" "$context"
     printf 'corrupted %s rejected as intended\n' "$context"
 done
+
+# Record the generated inventory and hashes before the EXIT trap removes WORK.
+command -v sha256sum >/dev/null 2>&1 || {
+    printf 'missing sha256sum command\n' >&2
+    exit 1
+}
+printf '\n== fixture evidence before temporary cleanup ==\n'
+printf 'PENCIL_FFTW_REFERENCE_EVIDENCE base_fixtures=%s direction_fixtures=%s base_layouts=164 base_policies=328 base_transports=656 total_fixtures=101 total_configurations=696\n' \
+    "${#fixture_files[@]}" "${#direction_files[@]}"
+sha256sum -- "${fixture_files[@]}" "${direction_files[@]}"

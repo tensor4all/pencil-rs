@@ -305,15 +305,15 @@ fn value_at(e: usize, x: usize, y: usize) -> Complex<f64> {
 }
 
 /// Reader storage offset for the `[1, 0]` permutation: the memory shape is
-/// `[extra, y, x]`, computed here without any production decoder or inverse
-/// permutation.
+/// `[y, x, extra]`, the first physical axis fastest, computed here without any
+/// production decoder or inverse permutation.
 fn physical_offset(e: usize, x: usize, y: usize) -> usize {
-    (e * SPATIAL[1] + y) * SPATIAL[0] + x
+    y + SPATIAL[1] * (x + SPATIAL[0] * e)
 }
 
 /// Reader storage offset for the identity `[0, 1]` permutation.
 fn identity_offset(e: usize, x: usize, y: usize) -> usize {
-    (e * SPATIAL[0] + x) * SPATIAL[1] + y
+    x + SPATIAL[0] * (y + SPATIAL[1] * e)
 }
 
 fn verify_values(label: &str, array: &PencilArray<Complex<f64>, 2, 2>) {
@@ -402,8 +402,8 @@ fn reset_destination(destination: &mut PencilArray<Complex<f64>, 2, 2>) {
 fn write_big_endian_payload(path: &Path) {
     let mut bytes = Vec::with_capacity(PAYLOAD_BYTES);
     for e in 0..EXTRA {
-        for x in 0..SPATIAL[0] {
-            for y in 0..SPATIAL[1] {
+        for y in 0..SPATIAL[1] {
+            for x in 0..SPATIAL[0] {
                 let value = value_at(e, x, y);
                 bytes.extend_from_slice(&value.re.to_bits().to_be_bytes());
                 bytes.extend_from_slice(&value.im.to_bits().to_be_bytes());
@@ -431,8 +431,8 @@ fn three_axis_permutation_case(world: &mpi::topology::SimpleCommunicator, direct
         for x in 0..2 {
             for y in 0..3 {
                 for z in 0..5 {
-                    let flat = ((e * 2 + x) * 3 + y) * 5 + z;
-                    source.as_mut_slice()[flat] = oracle(e, x, y, z);
+                    let offset = x + 2 * (y + 3 * (z + 5 * e));
+                    source.as_mut_slice()[offset] = oracle(e, x, y, z);
                 }
             }
         }
@@ -459,8 +459,8 @@ fn three_axis_permutation_case(world: &mpi::topology::SimpleCommunicator, direct
         for x in 0..2 {
             for y in 0..3 {
                 for z in 0..5 {
-                    // Reader memory shape is [extra, y, z, x].
-                    let offset = ((e * 3 + y) * 5 + z) * 2 + x;
+                    // Reader memory shape is [y, z, x, extra].
+                    let offset = y + 3 * (z + 5 * (x + 2 * e));
                     assert_eq!(
                         storage[offset],
                         oracle(e, x, y, z),
@@ -516,8 +516,7 @@ fn staging_peak_is_one_payload() {
     for e in 0..EXTRA {
         for x in 0..SPATIAL[0] {
             for y in 0..SPATIAL[1] {
-                let flat = (e * SPATIAL[0] + x) * SPATIAL[1] + y;
-                source.as_mut_slice()[flat] = value_at(e, x, y);
+                source.as_mut_slice()[identity_offset(e, x, y)] = value_at(e, x, y);
             }
         }
     }
