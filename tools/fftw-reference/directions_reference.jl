@@ -2,13 +2,13 @@ using FFTW
 using Printf
 include(joinpath(@__DIR__, "mixed_reference.jl"))
 
-# Separate sign-reference format: keep the 82 legacy fixtures untouched.
-const DIRECTION_REFERENCE_VERSION = 1
+# Separate sign-reference format matching the base v8 logical column-major order.
+const DIRECTION_REFERENCE_VERSION = 2
 
 function _direction_array(shape, seed)
-    a = Array{ComplexF64}(undef, Tuple(reverse(shape)))
+    a = Array{ComplexF64}(undef, Tuple(shape))
     for index in CartesianIndices(a)
-        c = reverse(Tuple(index))
+        c = Tuple(index) .- 1
         a[index] = complex(seed + sum((axis + 0.17) * coordinate for (axis, coordinate) in enumerate(c)),
             -seed / 3 + sum((axis + 0.11) * (coordinate + 1) for (axis, coordinate) in enumerate(c)))
     end
@@ -30,13 +30,16 @@ function _write(path, name, shape, transforms, directions, provider, native)
         # Independent arbitrary reduced data, real endpoints before the complex suffix.
         reduced = copy(shape); reduced[boundary] = shape[boundary] ÷ 2 + 1
         inverse_input = _direction_array(reduced, 0.91)
-        dim = length(shape) - boundary + 1
+        dim = boundary
         selectdim(inverse_input, dim, 1) .= real.(selectdim(inverse_input, dim, 1))
         if iseven(shape[boundary])
             selectdim(inverse_input, dim, reduced[boundary]) .= real.(selectdim(inverse_input, dim, reduced[boundary]))
         end
-        for axis in boundary-1:-1:1
-            inverse_input = _axis_forward(inverse_input, length(shape)-axis+1, transforms[axis]; positive=directions[axis] == :backward)
+        # Apply every complex suffix stage on both sides of the RFFT boundary in
+        # the forward route order; the old lower-axis-only seed is gone.
+        for axis in eachindex(transforms)
+            axis == boundary && continue
+            inverse_input = _axis_forward(inverse_input, axis, transforms[axis]; positive=directions[axis] == :backward)
         end
         forward = mixed_r2c_reference(input, transforms; directions=directions)
         inverse = mixed_r2c_reference(inverse_input, transforms; inverse=true, real_n=shape[boundary], directions=directions)

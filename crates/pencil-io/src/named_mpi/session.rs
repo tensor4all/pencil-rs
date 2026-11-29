@@ -1,4 +1,7 @@
-//! Retained native handles for the existing named-v2 format.
+//! Retained native handles for the named-v4 format.
+//!
+//! The session agreement header word is the shared named `VERSION` (now 4);
+//! its namespace and opcodes are unchanged.
 use super::*;
 use crate::format::prepare_physical_decode;
 use crate::mpi_io::{
@@ -118,7 +121,7 @@ fn test_skew_view(file: ffi::MPI_File, info: ffi::MPI_Info) {
 }
 
 impl<'c> MpiFileSession<'c> {
-    /// Exclusively create an empty named-v2 container, open for reads and appends.
+    /// Exclusively create an empty named-v4 container, open for reads and appends.
     pub fn create<P: AsRef<Path>>(
         comm: &'c CartesianCommunicator,
         path: P,
@@ -371,9 +374,15 @@ impl<'c> MpiFileSession<'c> {
             }
             .into());
         }
-        let head = record(name, &view, tail);
-        agree_phase(comm, head.is_ok(), "session record preparation")?;
-        let (head, end) = head?;
+        let (head, end) =
+            record(comm, name, &view, tail, "session record preparation").map_err(|error| {
+                match error {
+                    NamedIoError::Io(error @ IoError::CollectivePrecondition { .. }) => {
+                        MpiSessionError::Io(error)
+                    }
+                    error => MpiSessionError::Named(error),
+                }
+            })?;
         let file = self.file();
         let mut datatype = None;
         let mut mutated = false;

@@ -68,6 +68,7 @@ fn r2r_and_dht_timing_overlap_cover_values_layouts_and_empty_arrays() {
         run_dht::<f64>(&topology, layout);
         run_dht::<Complex<f32>>(&topology, layout);
         run_dht::<Complex<f64>>(&topology, layout);
+        selected_profile_cases(&topology, layout);
     }
 
     // Zero extra shape exercises the empty-array/empty-rank path without
@@ -88,6 +89,168 @@ fn assert_timing<const N: usize>(timing: &TransformTiming<N>) {
         assert!(stage.communication.pack <= stage.transpose);
         assert!(stage.communication.unpack <= stage.transpose);
         assert!(stage.communication.collective_wait <= stage.transpose);
+    }
+}
+
+fn assert_selected_timing<const N: usize>(timing: &TransformTiming<N>, selected: [bool; N]) {
+    let stage_count = selected.iter().filter(|&&active| active).count();
+    let expected_fft_calls = vec![1; stage_count];
+    let expected_transition_calls = (0..stage_count)
+        .map(|stage| u64::from(stage + 1 < stage_count))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        timing.stages.len(),
+        stage_count,
+        "declared selection={selected:?}"
+    );
+    assert_eq!(
+        timing
+            .stages
+            .iter()
+            .map(|stage| stage.fft_calls)
+            .collect::<Vec<_>>(),
+        expected_fft_calls,
+        "declared selection={selected:?}"
+    );
+    assert_eq!(
+        timing
+            .stages
+            .iter()
+            .map(|stage| stage.transition_calls)
+            .collect::<Vec<_>>(),
+        expected_transition_calls,
+        "declared selection={selected:?}"
+    );
+    assert!(
+        timing.total
+            >= timing
+                .stages
+                .iter()
+                .map(|stage| stage.total)
+                .sum::<Duration>()
+    );
+}
+
+fn selected_profile_cases(topology: &Arc<MpiTopology<1>>, layout: DistributedLayout) {
+    let cases = [
+        ([None, None, None], [false, false, false]),
+        ([Some(R2rKind::DctII), None, None], [true, false, false]),
+        (
+            [Some(R2rKind::DctII), None, Some(R2rKind::DstII)],
+            [true, false, true],
+        ),
+        ([Some(R2rKind::DctII); 3], [true, true, true]),
+    ];
+    for (kinds, selected) in cases {
+        let plan = R2rPlan::<f64, 3, 1>::from_shape_with_layout(
+            Arc::clone(topology),
+            [4, 5, 6],
+            ExtraShape::scalar(),
+            kinds,
+            layout,
+        )
+        .unwrap();
+        let input = plan.allocate_input().unwrap();
+        let mut output = plan.allocate_output().unwrap();
+        let mut workspace = plan.allocate_workspace().unwrap();
+        assert_selected_timing(
+            &plan
+                .forward_with_timing(&input, &mut output, &mut workspace)
+                .unwrap(),
+            selected,
+        );
+        let mut inverse = plan.allocate_input().unwrap();
+        assert_selected_timing(
+            &plan
+                .inverse_with_timing(&output, &mut inverse, &mut workspace)
+                .unwrap(),
+            selected,
+        );
+        let mut backward = plan.allocate_input().unwrap();
+        assert_selected_timing(
+            &plan
+                .backward_with_timing(&output, &mut backward, &mut workspace)
+                .unwrap(),
+            selected,
+        );
+
+        let mut array = plan.allocate_in_place().unwrap();
+        let mut in_place_workspace = plan.allocate_in_place_workspace().unwrap();
+        assert_selected_timing(
+            &plan
+                .forward_in_place_with_timing(&mut array, &mut in_place_workspace)
+                .unwrap(),
+            selected,
+        );
+        assert_selected_timing(
+            &plan
+                .inverse_in_place_with_timing(&mut array, &mut in_place_workspace)
+                .unwrap(),
+            selected,
+        );
+        plan.forward_in_place(&mut array, &mut in_place_workspace)
+            .unwrap();
+        assert_selected_timing(
+            &plan
+                .backward_in_place_with_timing(&mut array, &mut in_place_workspace)
+                .unwrap(),
+            selected,
+        );
+
+        let selection = pencil_fft::AxisSelection::from_indices(
+            selected
+                .iter()
+                .enumerate()
+                .filter_map(|(axis, &active)| active.then_some(axis)),
+        )
+        .unwrap();
+        let dht = DhtPlan::<f64, 3, 1>::from_shape_with_selection_and_layout(
+            Arc::clone(topology),
+            [4, 5, 6],
+            ExtraShape::scalar(),
+            selection,
+            layout,
+        )
+        .unwrap();
+        let input = dht.allocate_input().unwrap();
+        let mut output = dht.allocate_output().unwrap();
+        let mut workspace = dht.allocate_workspace().unwrap();
+        assert_selected_timing(
+            &dht.forward_with_timing(&input, &mut output, &mut workspace)
+                .unwrap(),
+            selected,
+        );
+        let mut inverse = dht.allocate_input().unwrap();
+        assert_selected_timing(
+            &dht.inverse_with_timing(&output, &mut inverse, &mut workspace)
+                .unwrap(),
+            selected,
+        );
+        let mut backward = dht.allocate_input().unwrap();
+        assert_selected_timing(
+            &dht.backward_with_timing(&output, &mut backward, &mut workspace)
+                .unwrap(),
+            selected,
+        );
+        let mut array = dht.allocate_in_place().unwrap();
+        let mut in_place_workspace = dht.allocate_in_place_workspace().unwrap();
+        assert_selected_timing(
+            &dht.forward_in_place_with_timing(&mut array, &mut in_place_workspace)
+                .unwrap(),
+            selected,
+        );
+        assert_selected_timing(
+            &dht.inverse_in_place_with_timing(&mut array, &mut in_place_workspace)
+                .unwrap(),
+            selected,
+        );
+        dht.forward_in_place(&mut array, &mut in_place_workspace)
+            .unwrap();
+        assert_selected_timing(
+            &dht.backward_in_place_with_timing(&mut array, &mut in_place_workspace)
+                .unwrap(),
+            selected,
+        );
     }
 }
 

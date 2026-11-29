@@ -35,15 +35,33 @@ pub type C2rError = super::R2cError;
 /// extents. Thus `forward` followed by `inverse` recovers the complex input.
 /// Only selected spatial axes contribute to normalization, not extra batches.
 ///
-/// The input is a canonical **complex** pencil: identity memory permutation,
-/// decomposition `[0..M)`. It is not an existing R2C plan's transposed output.
-/// A nonempty selection reduces its lowest Rust axis, visited last among the
-/// selected axes of the descending canonical route. The caller must supply
-/// that axis's original real length `n`: the input extent must be `n / 2 + 1`,
-/// which cannot distinguish odd from even `n`. Output uses the original real
-/// extent and decomposition `[1..=M]`, with reversed spatial memory order by
-/// default. `permute_dims = false` keeps identity memory order at every stage.
-/// Unselected axes still participate in the full route as identity stages.
+/// The canonical complex input uses identity memory permutation and the default
+/// trailing-`M` decomposition `[N-M..N)`; [`Self::from_shape`] builds it, while
+/// [`Self::from_pencil`]/[`Self::from_array`] accept a caller-supplied pencil
+/// or array only with this canonical input layout (otherwise construction
+/// returns `InvalidInputLayout`). That canonical input is not, in general, an
+/// existing R2C plan's recorded output layout. Its values are caller-supplied
+/// and need not come from a paired R2C plan, but `forward` still applies the
+/// existing endpoint policy described below: after the transverse inverse
+/// stages, constrained DC and (for even `n`) Nyquist values must be finite and
+/// effectively real.
+/// A nonempty selection reduces its lowest Rust axis by default. The independent
+/// C2R route visits the other selected axes in descending order, then reduces
+/// that axis last. `from_pencil_with_reduction_axis` can select another axis in
+/// the selection. The caller must supply the reduction axis's original real
+/// length `n`: the input extent must be `n / 2 + 1`, which cannot distinguish
+/// odd from even `n`. Output uses the original real extent. [`Self::output_pencil`]
+/// is authoritative for the physical result: its global shape is the logical
+/// real shape, while its permutation, decomposition, and local shapes/ranges
+/// give the actual memory order and distribution. With the default
+/// `permute_dims = true`, each transformed selected axis moves to the first
+/// physical memory position; the default full-selection descending route
+/// composes back to identity real memory order, while partial selections and
+/// explicit reduction axes keep the route's actual composition (not a general
+/// reversal). `permute_dims = false` keeps identity memory order at every
+/// selected stage. `inverse`/`backward` consume the recorded real output layout
+/// and traverse this route in reverse back to the canonical complex input
+/// layout.
 /// Requires `N >= 2` and `1 <= M < N`.
 ///
 /// Constructors, backend rebuilds, and execution are collective on the same
@@ -98,6 +116,87 @@ where
         )
     }
 
+    /// Collectively builds a C2R plan with an explicit reduction axis.
+    ///
+    /// The canonical complex input pencil uses identity permutation and the
+    /// trailing `[N-M..N)` decomposition, and its extent on `reduction_axis`
+    /// must be `real_len / 2 + 1`. The lowest selected axis is only the default
+    /// of the other constructors.
+    ///
+    /// # Errors
+    ///
+    /// Returns `C2rError::Fft` (the shared real-transform error) wrapping the
+    /// first collective construction failure: [`FftError::InvalidDimensions`] when
+    /// `selection` is empty or `reduction_axis` is out of range or unselected,
+    /// [`FftError::InvalidInputLayout`] when `input` is not the canonical
+    /// identity/trailing-decomposition pencil, and
+    /// [`FftError::CollectiveDescriptorMismatch`] when ranks disagree about the
+    /// topology, global shape, real length, selection, layout, or reduction
+    /// axis. [`FftError::InputLayoutMismatch`] reports a reduction-axis extent
+    /// other than `real_len / 2 + 1`; `real_len == 0` returns
+    /// `C2rError::LocalR2c` wrapping [`crate::LocalR2cError::InvalidLength`];
+    /// [`FftError::Pencil`] carries a zero global extent or invalid pencil; and
+    /// [`FftError::PreparationFailed`] or [`FftError::AllocationFailed`] report
+    /// a rejected collective route/backend preparation or allocation.
+    ///
+    /// # Example
+    ///
+    /// A doctest process is one MPI rank; topology, plan, arrays, and workspace
+    /// are dropped before the universe. A unit zero-frequency complex bin
+    /// produces the unnormalized constant real output `1` at every point.
+    ///
+    /// ```
+    /// use mpi::traits::*;
+    /// use pencil_array::{ExtraShape, MpiTopology, Pencil};
+    /// use pencil_fft::{AxisSelection, C2rPlan, Complex};
+    ///
+    /// fn main() -> Result<(), Box<dyn std::error::Error>> {
+    ///     let universe = mpi::initialize().expect("MPI must not already be initialized");
+    ///     let world = universe.world();
+    ///     let result = {
+    ///         let size = usize::try_from(world.size())?;
+    ///         assert_eq!(size, 1, "this doctest runs as one MPI process");
+    ///         let topology = MpiTopology::<1>::new(&world, [size])?;
+    ///         let canonical = Pencil::new_default(topology, [3, 3])?;
+    ///         let plan = C2rPlan::<f64, 2, 1>::from_pencil_with_reduction_axis(
+    ///             canonical,
+    ///             4,
+    ///             ExtraShape::scalar(),
+    ///             AxisSelection::all(),
+    ///             1,
+    ///         )?;
+    ///         let mut input = plan.allocate_input()?;
+    ///         input.as_mut_slice()[0] = Complex::new(1.0, 0.0);
+    ///         let mut output = plan.allocate_output()?;
+    ///         let mut workspace = plan.allocate_workspace()?;
+    ///         plan.forward(&input, &mut output, &mut workspace)?;
+    ///         for value in output.as_slice() {
+    ///             assert!((value - 1.0).abs() < 1e-12);
+    ///         }
+    ///         Ok::<(), Box<dyn std::error::Error>>(())
+    ///     };
+    ///     result
+    /// }
+    /// ```
+    pub fn from_pencil_with_reduction_axis(
+        input: Arc<Pencil<N, M>>,
+        real_len: usize,
+        extra_shape: ExtraShape,
+        selection: AxisSelection<N>,
+        reduction_axis: usize,
+    ) -> Result<Self, C2rError> {
+        Self::construct(
+            Arc::clone(input.topology()),
+            *input.global_shape(),
+            real_len,
+            extra_shape,
+            Ok(input),
+            selection,
+            DistributedLayout::default(),
+            Some(reduction_axis),
+        )
+    }
+
     /// Collectively builds a plan with a selection, transport, and memory layout.
     pub fn from_pencil_with_selection_and_layout(
         input: Arc<Pencil<N, M>>,
@@ -114,6 +213,7 @@ where
             Ok(input),
             selection,
             layout,
+            None,
         )
     }
 
@@ -172,12 +272,8 @@ where
         selection: AxisSelection<N>,
         layout: DistributedLayout,
     ) -> Result<Self, C2rError> {
-        let input = Pencil::new(
-            Arc::clone(&topology),
-            complex_shape,
-            std::array::from_fn(|a| a),
-        )
-        .map_err(FftError::Pencil);
+        let input =
+            Pencil::new_default(Arc::clone(&topology), complex_shape).map_err(FftError::Pencil);
         Self::construct(
             topology,
             complex_shape,
@@ -186,6 +282,7 @@ where
             input,
             selection,
             layout,
+            None,
         )
     }
 
@@ -197,6 +294,7 @@ where
         input: Result<Arc<Pencil<N, M>>, FftError>,
         selection: AxisSelection<N>,
         layout: DistributedLayout,
+        reduction_axis: Option<usize>,
     ) -> Result<Self, C2rError> {
         R2cPlan::construct_oriented(
             topology,
@@ -207,6 +305,7 @@ where
             layout,
             BackendChoice::RustFft,
             RealOrientation::C2r { real_len },
+            reduction_axis,
         )
         .map(|inner| Self { inner })
         .map_err(|error| match error {
@@ -232,11 +331,9 @@ where
         self.inner.selection()
     }
 
-    /// Returns the reduction axis (the lowest selected Rust axis).
+    /// Returns the selected reduction axis.
     pub fn reduction_axis(&self) -> usize {
-        (0..N)
-            .find(|&axis| self.selection().contains(axis))
-            .expect("nonempty selection")
+        self.inner.reduction_axis()
     }
 
     /// Returns the explicit original real length of the reduction axis.

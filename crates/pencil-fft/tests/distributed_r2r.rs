@@ -8,7 +8,8 @@ use mpi::{
 };
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray, PencilArrayViewMut, SpatialAxis};
 use pencil_fft::{
-    Complex, FftError, R2rError, R2rKind, R2rPlan, R2rScalar, R2rState, TransposeMethod,
+    AxisSelection, Complex, DhtPlan, DistributedLayout, FftError, R2rError, R2rKind, R2rPlan,
+    R2rScalar, R2rState, TransposeMethod,
 };
 
 trait TestValue: R2rScalar + Equivalence + Copy + Debug + PartialEq {
@@ -154,7 +155,7 @@ fn product(values: &[usize]) -> usize {
 
 fn unravel(mut linear: usize, shape: &[usize]) -> Vec<usize> {
     let mut result = vec![0; shape.len()];
-    for axis in (0..shape.len()).rev() {
+    for axis in 0..shape.len() {
         result[axis] = linear % shape[axis];
         linear /= shape[axis];
     }
@@ -162,10 +163,13 @@ fn unravel(mut linear: usize, shape: &[usize]) -> Vec<usize> {
 }
 
 fn row_offset(shape: &[usize], indices: &[usize]) -> usize {
-    shape
-        .iter()
-        .zip(indices)
-        .fold(0, |offset, (&extent, &index)| offset * extent + index)
+    let mut offset = 0;
+    let mut stride = 1;
+    for (&extent, &index) in shape.iter().zip(indices) {
+        offset += stride * index;
+        stride *= extent;
+    }
+    offset
 }
 
 fn value_tensor<T: TestValue, const N: usize>(
@@ -173,14 +177,13 @@ fn value_tensor<T: TestValue, const N: usize>(
     extra: &[usize],
     seed: f64,
 ) -> Vec<Complex<f64>> {
-    let mut full_shape = extra.to_vec();
-    full_shape.extend(shape);
+    let mut full_shape = shape.to_vec();
+    full_shape.extend(extra);
     let mut values = Vec::with_capacity(product(&full_shape));
     for linear in 0..product(&full_shape) {
         let coordinates = unravel(linear, &full_shape);
-        let split = extra.len();
-        let extra_coordinates = &coordinates[..split];
-        let spatial = &coordinates[split..];
+        let spatial = &coordinates[..N];
+        let extra_coordinates = &coordinates[N..];
         let mut real = 0.217 + seed * 0.013;
         let mut imaginary = -0.319 - seed * 0.017;
         for (axis, &coordinate) in extra_coordinates.iter().enumerate() {
@@ -221,8 +224,8 @@ fn tensor_oracle<const N: usize>(
     normalize: bool,
 ) -> Vec<Complex<f64>> {
     let spatial_count = product(&shape);
-    let mut full_shape = extra.to_vec();
-    full_shape.extend(shape);
+    let mut full_shape = shape.to_vec();
+    full_shape.extend(extra);
     let total = product(&full_shape);
     let mut result = vec![Complex::new(0.0, 0.0); total];
     let mut factor = 1.0;
@@ -236,8 +239,8 @@ fn tensor_oracle<const N: usize>(
 
     for (target_linear, target_value) in result.iter_mut().enumerate() {
         let target_coordinates = unravel(target_linear, &full_shape);
-        let extra_coordinates = &target_coordinates[..extra.len()];
-        let target = &target_coordinates[extra.len()..];
+        let target = &target_coordinates[..N];
+        let extra_coordinates = &target_coordinates[N..];
         let mut sum = Complex::new(0.0, 0.0);
         for source_linear in 0..spatial_count {
             let source = unravel(source_linear, &shape);
@@ -257,8 +260,8 @@ fn tensor_oracle<const N: usize>(
                 }
             }
             if coefficient_product != 0.0 {
-                let mut index = extra_coordinates.to_vec();
-                index.extend(&source);
+                let mut index = source.to_vec();
+                index.extend(extra_coordinates);
                 let source_offset = row_offset(&full_shape, &index);
                 sum.re += input[source_offset].re * coefficient_product;
                 sum.im += input[source_offset].im * coefficient_product;
@@ -269,6 +272,173 @@ fn tensor_oracle<const N: usize>(
     result
 }
 
+fn dht_oracle<const N: usize>(
+    input: &[Complex<f64>],
+    shape: [usize; N],
+    extra: &[usize],
+    selection: AxisSelection<N>,
+    normalize: bool,
+) -> Vec<Complex<f64>> {
+    let spatial_count = product(&shape);
+    let mut full_shape = shape.to_vec();
+    full_shape.extend(extra);
+    let mut result = vec![Complex::new(0.0, 0.0); product(&full_shape)];
+    let scale = if normalize {
+        (0..N)
+            .filter(|&axis| selection.contains(axis))
+            .map(|axis| shape[axis])
+            .product::<usize>() as f64
+    } else {
+        1.0
+    };
+
+    for (target_linear, target_value) in result.iter_mut().enumerate() {
+        let target_coordinates = unravel(target_linear, &full_shape);
+        let target = &target_coordinates[..N];
+        let extra_coordinates = &target_coordinates[N..];
+        let mut sum = Complex::new(0.0, 0.0);
+        for source_linear in 0..spatial_count {
+            let source = unravel(source_linear, &shape);
+            let mut coefficient = 1.0;
+            for axis in 0..N {
+                if selection.contains(axis) {
+                    let angle = std::f64::consts::TAU * source[axis] as f64 * target[axis] as f64
+                        / shape[axis] as f64;
+                    coefficient *= angle.cos() + angle.sin();
+                } else if source[axis] != target[axis] {
+                    coefficient = 0.0;
+                    break;
+                }
+            }
+            if coefficient != 0.0 {
+                let mut source_index = source.to_vec();
+                source_index.extend(extra_coordinates);
+                let source_offset = row_offset(&full_shape, &source_index);
+                sum.re += input[source_offset].re * coefficient;
+                sum.im += input[source_offset].im * coefficient;
+            }
+        }
+        *target_value = Complex::new(sum.re / scale, sum.im / scale);
+    }
+    result
+}
+
+fn run_dht_inverse_oracle<T: TestValue, const N: usize, const M: usize>(
+    topology: &Arc<MpiTopology<M>>,
+    shape: [usize; N],
+    extra: ExtraShape,
+    selection: AxisSelection<N>,
+    layout: DistributedLayout,
+    seed: f64,
+) {
+    let plan = DhtPlan::<T, N, M>::from_shape_with_selection_and_layout(
+        Arc::clone(topology),
+        shape,
+        extra.clone(),
+        selection,
+        layout,
+    )
+    .unwrap();
+    let independent_values = value_tensor::<T, N>(shape, extra.dimensions(), seed);
+    let inverse_values = dht_oracle(
+        &independent_values,
+        shape,
+        extra.dimensions(),
+        selection,
+        true,
+    );
+    let backward_values = dht_oracle(
+        &independent_values,
+        shape,
+        extra.dimensions(),
+        selection,
+        false,
+    );
+    let mut source = plan.allocate_output().unwrap();
+    let source_pencil = source.pencil().clone();
+    let source_extra = source.extra_shape().clone();
+    fill_slice(
+        source.as_mut_slice(),
+        source_pencil.as_ref(),
+        &source_extra,
+        &independent_values,
+    );
+    let source_before = source.as_slice().to_vec();
+    let mut inverse = plan.allocate_input().unwrap();
+    let mut workspace = plan.allocate_workspace().unwrap();
+    plan.inverse(&source, &mut inverse, &mut workspace).unwrap();
+    assert_eq!(source.as_slice(), source_before.as_slice());
+    check_slice(
+        inverse.as_slice(),
+        inverse.pencil(),
+        inverse.extra_shape(),
+        &inverse_values,
+        "DHT independent inverse",
+    );
+    let mut backward = plan.allocate_input().unwrap();
+    plan.backward(&source, &mut backward, &mut workspace)
+        .unwrap();
+    check_slice(
+        backward.as_slice(),
+        backward.pencil(),
+        backward.extra_shape(),
+        &backward_values,
+        "DHT independent backward",
+    );
+
+    let mut overlap_inverse = plan.allocate_input().unwrap();
+    plan.inverse_with_overlap(&source, &mut overlap_inverse, &mut workspace)
+        .unwrap();
+    check_slice(
+        overlap_inverse.as_slice(),
+        overlap_inverse.pencil(),
+        overlap_inverse.extra_shape(),
+        &inverse_values,
+        "DHT independent overlap inverse",
+    );
+
+    let mut array = plan.allocate_in_place().unwrap();
+    {
+        let mut view = array.view_mut().unwrap();
+        fill_view(
+            &mut view,
+            &value_tensor::<T, N>(shape, extra.dimensions(), seed + 1.0),
+        );
+    }
+    let mut in_place_workspace = plan.allocate_in_place_workspace().unwrap();
+    plan.forward_in_place(&mut array, &mut in_place_workspace)
+        .unwrap();
+    {
+        let mut view = array.view_mut().unwrap();
+        fill_view(&mut view, &independent_values);
+    }
+    plan.inverse_in_place(&mut array, &mut in_place_workspace)
+        .unwrap();
+    check_slice(
+        array.view().unwrap().as_slice(),
+        array.view().unwrap().pencil(),
+        array.view().unwrap().extra_shape(),
+        &inverse_values,
+        "DHT independent in-place inverse",
+    );
+
+    plan.forward_in_place(&mut array, &mut in_place_workspace)
+        .unwrap();
+    {
+        let mut view = array.view_mut().unwrap();
+        fill_view(&mut view, &independent_values);
+    }
+    plan.backward_in_place(&mut array, &mut in_place_workspace)
+        .unwrap();
+    check_slice(
+        array.view().unwrap().as_slice(),
+        array.view().unwrap().pencil(),
+        array.view().unwrap().extra_shape(),
+        &backward_values,
+        "DHT independent in-place backward",
+    );
+}
+
 fn raw_offsets<const N: usize, const M: usize>(
     pencil: &Pencil<N, M>,
     extra: &ExtraShape,
@@ -277,20 +447,20 @@ fn raw_offsets<const N: usize, const M: usize>(
     let permutation = pencil.permutation().axes().map(SpatialAxis::index);
     let local_shape: [usize; N] =
         std::array::from_fn(|memory_axis| pencil.local_ranges()[permutation[memory_axis]].len());
-    let mut physical_shape = extra.dimensions().to_vec();
-    physical_shape.extend(local_shape);
-    let mut global_shape = extra.dimensions().to_vec();
-    global_shape.extend(*pencil.global_shape());
+    let mut physical_shape = local_shape.to_vec();
+    physical_shape.extend(extra.dimensions());
+    let mut global_shape = pencil.global_shape().to_vec();
+    global_shape.extend(extra.dimensions());
     let mut offsets = Vec::with_capacity(length);
     for linear in 0..length {
         let physical = unravel(linear, &physical_shape);
-        let mut global = physical[..extra.dimensions().len()].to_vec();
         let mut spatial = [0usize; N];
         for (memory_axis, &logical_axis) in permutation.iter().enumerate() {
-            spatial[logical_axis] = pencil.local_ranges()[logical_axis].start
-                + physical[extra.dimensions().len() + memory_axis];
+            spatial[logical_axis] =
+                pencil.local_ranges()[logical_axis].start + physical[memory_axis];
         }
-        global.extend(spatial);
+        let mut global = spatial.to_vec();
+        global.extend(&physical[N..]);
         offsets.push(row_offset(&global_shape, &global));
     }
     offsets
@@ -384,28 +554,54 @@ fn assert_endpoint<const N: usize, const M: usize>(
     pencil: &Pencil<N, M>,
     shape: [usize; N],
     extra: &ExtraShape,
+    kinds: [Option<R2rKind>; N],
+    layout: DistributedLayout,
     output: bool,
     label: &str,
 ) {
     assert_eq!(*pencil.global_shape(), shape, "{label}: global shape");
-    let expected_permutation = if output {
-        std::array::from_fn(|axis| N - axis - 1)
-    } else {
-        std::array::from_fn(|axis| axis)
-    };
+    let selected: Vec<_> = (0..N).filter(|&axis| kinds[axis].is_some()).collect();
+    let mut expected_permutation: Vec<_> = (0..N).collect();
+    if output && layout.permute_dims {
+        for &axis in &selected {
+            let position = expected_permutation
+                .iter()
+                .position(|&current| current == axis)
+                .unwrap();
+            let target = expected_permutation.remove(position);
+            expected_permutation.insert(0, target);
+        }
+    }
     assert_eq!(
-        pencil.permutation().axes().map(SpatialAxis::index),
-        expected_permutation,
+        pencil
+            .permutation()
+            .axes()
+            .map(SpatialAxis::index)
+            .as_slice(),
+        expected_permutation.as_slice(),
         "{label}: permutation"
     );
-    let expected_decomposition = if output {
-        std::array::from_fn(|axis| axis + 1)
-    } else {
-        std::array::from_fn(|axis| axis)
-    };
+    let mut expected_decomposition: Vec<_> = (0..M).map(|axis| N - M + axis).collect();
+    if output {
+        let mut preceding_local = None;
+        for &axis in &selected {
+            if let Some(slot) = expected_decomposition
+                .iter()
+                .position(|&decomposed| decomposed == axis)
+            {
+                let target = preceding_local.unwrap_or_else(|| {
+                    (0..N)
+                        .find(|candidate| !expected_decomposition.contains(candidate))
+                        .expect("a distributed axis has a local destination")
+                });
+                expected_decomposition[slot] = target;
+            }
+            preceding_local = Some(axis);
+        }
+    }
     assert_eq!(
-        pencil.decomposition().map(SpatialAxis::index),
-        expected_decomposition,
+        pencil.decomposition().map(SpatialAxis::index).as_slice(),
+        expected_decomposition.as_slice(),
         "{label}: decomposition"
     );
     assert!(
@@ -433,8 +629,24 @@ fn run_case<T: TestValue, const N: usize, const M: usize>(
     .unwrap();
     assert_eq!(plan.kinds(), kinds);
     assert_eq!(plan.extra_shape(), &extra);
-    assert_endpoint(plan.input_pencil(), shape, &extra, false, "R2R input");
-    assert_endpoint(plan.output_pencil(), shape, &extra, true, "R2R output");
+    assert_endpoint(
+        plan.input_pencil(),
+        shape,
+        &extra,
+        kinds,
+        plan.layout(),
+        false,
+        "R2R input",
+    );
+    assert_endpoint(
+        plan.output_pencil(),
+        shape,
+        &extra,
+        kinds,
+        plan.layout(),
+        true,
+        "R2R output",
+    );
 
     let input_values = value_tensor::<T, N>(shape, extra.dimensions(), seed);
     let reverse_values = value_tensor::<T, N>(shape, extra.dimensions(), seed + 31.75);
@@ -513,6 +725,18 @@ fn run_case<T: TestValue, const N: usize, const M: usize>(
 
     plan.forward(&source, &mut output, &mut workspace).unwrap();
     assert_eq!(source.as_slice(), source_before.as_slice());
+    if matches!(method, TransposeMethod::PointToPoint) {
+        let mut overlap = plan.allocate_output().unwrap();
+        plan.forward_with_overlap(&source, &mut overlap, &mut workspace)
+            .unwrap();
+        check_slice(
+            overlap.as_slice(),
+            overlap.pencil(),
+            overlap.extra_shape(),
+            &forward_values,
+            "R2R independent-oracle overlap forward",
+        );
+    }
     check_slice(
         output.as_slice(),
         output.pencil(),
@@ -536,6 +760,18 @@ fn run_case<T: TestValue, const N: usize, const M: usize>(
     plan.inverse(&reverse_source, &mut inverse, &mut workspace)
         .unwrap();
     assert_eq!(reverse_source.as_slice(), reverse_before.as_slice());
+    if matches!(method, TransposeMethod::PointToPoint) {
+        let mut overlap = plan.allocate_input().unwrap();
+        plan.inverse_with_overlap(&reverse_source, &mut overlap, &mut workspace)
+            .unwrap();
+        check_slice(
+            overlap.as_slice(),
+            overlap.pencil(),
+            overlap.extra_shape(),
+            &inverse_values,
+            "R2R independent-oracle overlap inverse",
+        );
+    }
     check_slice(
         inverse.as_slice(),
         inverse.pencil(),
@@ -549,6 +785,18 @@ fn run_case<T: TestValue, const N: usize, const M: usize>(
     plan.backward(&reverse_source, &mut backward, &mut workspace)
         .unwrap();
     assert_eq!(reverse_source.as_slice(), reverse_before.as_slice());
+    if matches!(method, TransposeMethod::PointToPoint) {
+        let mut overlap = plan.allocate_input().unwrap();
+        plan.backward_with_overlap(&reverse_source, &mut overlap, &mut workspace)
+            .unwrap();
+        check_slice(
+            overlap.as_slice(),
+            overlap.pencil(),
+            overlap.extra_shape(),
+            &backward_values,
+            "R2R independent-oracle overlap backward",
+        );
+    }
     check_slice(
         backward.as_slice(),
         backward.pencil(),
@@ -573,6 +821,8 @@ fn run_case<T: TestValue, const N: usize, const M: usize>(
         inplace.view().unwrap().pencil(),
         shape,
         &extra,
+        kinds,
+        plan.layout(),
         true,
         "R2R in-place forward",
     );
@@ -704,6 +954,105 @@ fn positive_cases(
     topology_1d: &Arc<MpiTopology<1>>,
     topology_2d: &Arc<MpiTopology<2>>,
 ) {
+    // Independent direct-sum inverse oracles for each single selected axis.
+    // In the 1-D grid axis 0 is pure local and axis 2 is distributed; the
+    // 2-D grid also distributes axis 1.
+    all_values!(
+        topology_1d,
+        3,
+        1,
+        [2, 3, 4],
+        ExtraShape::scalar(),
+        [Some(R2rKind::DctII), None, None],
+        111.0,
+        false,
+    );
+    all_values!(
+        topology_1d,
+        3,
+        1,
+        [2, 3, 4],
+        ExtraShape::scalar(),
+        [None, None, Some(R2rKind::DstII)],
+        112.0,
+        false,
+    );
+    all_values!(
+        topology_2d,
+        3,
+        2,
+        [3, 4, 5],
+        ExtraShape::scalar(),
+        [None, Some(R2rKind::DctII), None],
+        113.0,
+        false,
+    );
+    all_values!(
+        topology_1d,
+        3,
+        1,
+        [2, 3, 4],
+        ExtraShape::scalar(),
+        [
+            Some(R2rKind::DctII),
+            Some(R2rKind::DstIII),
+            Some(R2rKind::DctIV)
+        ],
+        114.0,
+        false,
+    );
+    all_values!(
+        topology_1d,
+        3,
+        1,
+        [2, 3, 4],
+        ExtraShape::new([2]).unwrap(),
+        [None, None, None],
+        115.0,
+        false,
+    );
+
+    for selection in [
+        AxisSelection::empty(),
+        AxisSelection::from_indices([0]).unwrap(),
+        AxisSelection::from_indices([1]).unwrap(),
+        AxisSelection::from_indices([2]).unwrap(),
+        AxisSelection::from_indices([0, 2]).unwrap(),
+        AxisSelection::all(),
+    ] {
+        let layout = DistributedLayout {
+            transpose_method: TransposeMethod::PointToPoint,
+            permute_dims: false,
+        };
+        run_dht_inverse_oracle::<f64, 3, 1>(
+            topology_1d,
+            [2, 3, 4],
+            ExtraShape::new([2]).unwrap(),
+            selection,
+            layout,
+            117.0,
+        );
+        run_dht_inverse_oracle::<Complex<f64>, 3, 1>(
+            topology_1d,
+            [2, 3, 4],
+            ExtraShape::scalar(),
+            selection,
+            layout,
+            118.0,
+        );
+    }
+    run_dht_inverse_oracle::<f64, 3, 2>(
+        topology_2d,
+        [3, 4, 5],
+        ExtraShape::scalar(),
+        AxisSelection::from_indices([1]).unwrap(),
+        DistributedLayout {
+            transpose_method: TransposeMethod::PointToPoint,
+            permute_dims: true,
+        },
+        119.0,
+    );
+
     let pairs = [
         [Some(R2rKind::DctI), Some(R2rKind::DctII)],
         [Some(R2rKind::DctIII), Some(R2rKind::DctIV)],
@@ -770,12 +1119,12 @@ fn positive_cases(
     );
 
     // This is a genuinely two-dimensional process grid. The extent one on
-    // logical axis 1 deliberately creates empty local ranks at size 4/6.
+    // default-decomposed logical axis 2 deliberately creates empty local ranks.
     all_values!(
         topology_2d,
         4,
         2,
-        [2, 1, 3, 3],
+        [2, 3, 1, 3],
         ExtraShape::new([2]).unwrap(),
         [None, None, None, None],
         100.0,
@@ -784,7 +1133,7 @@ fn positive_cases(
     let local_empty = i32::from(
         R2rPlan::<f64, 4, 2>::from_shape(
             Arc::clone(topology_2d),
-            [2, 1, 3, 3],
+            [2, 3, 1, 3],
             ExtraShape::new([2]).unwrap(),
             [None, None, None, None],
         )
@@ -1372,9 +1721,9 @@ fn negative_cases(
         // because rank 5 is outside the first changed-axis subgroup.
         let plan_2d = R2rPlan::<f64, 4, 2>::from_shape_with_method(
             Arc::clone(topology_2d),
-            [2, 1, 3, 3],
+            [2, 3, 1, 3],
             ExtraShape::new([2]).unwrap(),
-            [None, None, None, None],
+            [None, Some(R2rKind::DctII), None, None],
             TransposeMethod::PointToPoint,
         )
         .unwrap();

@@ -1,4 +1,4 @@
-//! Append-only v2: all integers are little-endian u64. The 32-byte container
+//! Append-only v4: all integers are little-endian u64. The 32-byte container
 //! header is magic/version/header-size/reserved. Each 72-byte record header is
 //! magic/version/name-length/metadata-length/payload-length/total-length/type/
 //! width/reserved, followed by UTF-8 name, metadata, canonical payload, and a
@@ -28,9 +28,9 @@ use crate::{
     COMMIT_MARKER, IoError, MAX_NAME, MAX_PROTOCOL_RANK, NamedIoError, ScalarType, valid_name_bytes,
 };
 
-const MAGIC: &[u8; 8] = b"PIONAM02";
-const RECORD_MAGIC: &[u8; 8] = b"PIOREC02";
-const VERSION: u64 = 2;
+const MAGIC: &[u8; 8] = b"PIONAM04";
+const RECORD_MAGIC: &[u8; 8] = b"PIOREC04";
+const VERSION: u64 = 4;
 const CONTAINER_BYTES: usize = 32;
 const RECORD_HEADER_BYTES: usize = 72;
 const OP_WRITE: u64 = 0x101;
@@ -886,95 +886,121 @@ pub(crate) fn scan_file_bounded<C: CommunicatorCollectives>(
 }
 
 fn record<T: IoElement, const N: usize, const M: usize>(
+    comm: &impl CommunicatorCollectives,
     name: &str,
     view: &PencilArrayView<'_, T, N, M>,
     offset: usize,
+    phase: &'static str,
 ) -> Result<(Vec<u8>, usize), NamedIoError> {
-    let global = view.pencil().global_shape();
-    let extra = view.extra_shape().dimensions();
-    let rank = N
-        .checked_add(extra.len())
-        .ok_or(NamedIoError::Io(IoError::SizeLimit {
-            what: "logical rank",
-        }))?;
-    if !valid_name_bytes(name.as_bytes())
-        || N == 0
-        || N > MAX_PROTOCOL_RANK
-        || extra.len() > MAX_PROTOCOL_RANK
-        || rank > MAX_PROTOCOL_RANK
-    {
-        return Err(NamedIoError::InvalidName);
-    }
-    let elems = element_count(global)
-        .and_then(|x| {
-            element_count(extra).and_then(|y| {
-                x.checked_mul(y).ok_or(IoError::SizeLimit {
-                    what: "global elements",
+    let prepared = (|| -> Result<(Vec<u8>, usize), NamedIoError> {
+        let global = view.pencil().global_shape();
+        let extra = view.extra_shape().dimensions();
+        let rank = N
+            .checked_add(extra.len())
+            .ok_or(NamedIoError::Io(IoError::SizeLimit {
+                what: "logical rank",
+            }))?;
+        if !valid_name_bytes(name.as_bytes())
+            || N == 0
+            || N > MAX_PROTOCOL_RANK
+            || extra.len() > MAX_PROTOCOL_RANK
+            || rank > MAX_PROTOCOL_RANK
+        {
+            return Err(NamedIoError::InvalidName);
+        }
+        let elems = element_count(global)
+            .and_then(|x| {
+                element_count(extra).and_then(|y| {
+                    x.checked_mul(y).ok_or(IoError::SizeLimit {
+                        what: "global elements",
+                    })
                 })
             })
-        })
-        .map_err(NamedIoError::Io)?;
-    let payload = elems
-        .checked_mul(T::WIDTH)
-        .ok_or(NamedIoError::Io(IoError::SizeLimit { what: "payload" }))?;
-    let meta_len = 16usize
-        .checked_add(
-            rank.checked_mul(8)
-                .ok_or(NamedIoError::Io(IoError::SizeLimit { what: "metadata" }))?,
-        )
-        .ok_or(NamedIoError::Io(IoError::SizeLimit { what: "metadata" }))?;
-    if meta_len > crate::MAX_HEADER_BYTES {
-        return Err(NamedIoError::Io(IoError::SizeLimit { what: "metadata" }));
+            .map_err(NamedIoError::Io)?;
+        let payload = elems
+            .checked_mul(T::WIDTH)
+            .ok_or(NamedIoError::Io(IoError::SizeLimit { what: "payload" }))?;
+        let meta_len = 16usize
+            .checked_add(
+                rank.checked_mul(8)
+                    .ok_or(NamedIoError::Io(IoError::SizeLimit { what: "metadata" }))?,
+            )
+            .ok_or(NamedIoError::Io(IoError::SizeLimit { what: "metadata" }))?;
+        if meta_len > crate::MAX_HEADER_BYTES {
+            return Err(NamedIoError::Io(IoError::SizeLimit { what: "metadata" }));
+        }
+        let mut meta = Vec::new();
+        meta.try_reserve_exact(meta_len).map_err(|_| {
+            NamedIoError::Io(IoError::AllocationFailed {
+                requested: meta_len,
+            })
+        })?;
+        put(&mut meta, N as u64);
+        put(&mut meta, extra.len() as u64);
+        for &x in global {
+            put(&mut meta, x as u64);
+        }
+        for &x in extra {
+            put(&mut meta, x as u64);
+        }
+        let total = RECORD_HEADER_BYTES
+            .checked_add(name.len())
+            .and_then(|x| x.checked_add(meta.len()))
+            .and_then(|x| x.checked_add(payload))
+            .and_then(|x| x.checked_add(8))
+            .ok_or(NamedIoError::Io(IoError::SizeLimit { what: "record" }))?;
+        if offset
+            .checked_add(total)
+            .filter(|&x| i64::try_from(x).is_ok())
+            .is_none()
+        {
+            return Err(NamedIoError::Io(IoError::SizeLimit { what: "record" }));
+        }
+        let header_len = RECORD_HEADER_BYTES
+            .checked_add(name.len())
+            .and_then(|x| x.checked_add(meta.len()))
+            .ok_or(NamedIoError::Io(IoError::SizeLimit { what: "header" }))?;
+        let mut h = Vec::new();
+        h.try_reserve_exact(header_len).map_err(|_| {
+            NamedIoError::Io(IoError::AllocationFailed {
+                requested: header_len,
+            })
+        })?;
+        if elems == 0 {
+            global.iter().chain(extra).try_fold(1usize, |acc, &dim| {
+                acc.checked_mul(dim)
+                    .ok_or(NamedIoError::Io(IoError::SizeLimit {
+                        what: "global element count",
+                    }))
+            })?;
+        }
+        h.extend_from_slice(RECORD_MAGIC);
+        put(&mut h, VERSION);
+        put(&mut h, name.len() as u64);
+        put(&mut h, meta.len() as u64);
+        put(&mut h, payload as u64);
+        put(&mut h, total as u64);
+        put(&mut h, T::CODE);
+        put(&mut h, T::WIDTH as u64);
+        put(&mut h, 0);
+        h.extend_from_slice(name.as_bytes());
+        h.extend_from_slice(&meta);
+        Ok((h, offset + total))
+    })();
+    let state = match &prepared {
+        Ok(_) => 0,
+        Err(NamedIoError::Io(IoError::SizeLimit { what })) if *what == "global element count" => 1,
+        Err(_) => 2,
+    };
+    let mut global = 0;
+    comm.all_reduce_into(&state, &mut global, SystemOperation::max());
+    match global {
+        0 => prepared,
+        1 => Err(NamedIoError::Io(IoError::SizeLimit {
+            what: "global element count",
+        })),
+        _ => Err(NamedIoError::Io(IoError::CollectivePrecondition { phase })),
     }
-    let mut meta = Vec::new();
-    meta.try_reserve_exact(meta_len).map_err(|_| {
-        NamedIoError::Io(IoError::AllocationFailed {
-            requested: meta_len,
-        })
-    })?;
-    put(&mut meta, N as u64);
-    put(&mut meta, extra.len() as u64);
-    for &x in global {
-        put(&mut meta, x as u64);
-    }
-    for &x in extra {
-        put(&mut meta, x as u64);
-    }
-    let total = RECORD_HEADER_BYTES
-        .checked_add(name.len())
-        .and_then(|x| x.checked_add(meta.len()))
-        .and_then(|x| x.checked_add(payload))
-        .and_then(|x| x.checked_add(8))
-        .ok_or(NamedIoError::Io(IoError::SizeLimit { what: "record" }))?;
-    if offset
-        .checked_add(total)
-        .filter(|&x| i64::try_from(x).is_ok())
-        .is_none()
-    {
-        return Err(NamedIoError::Io(IoError::SizeLimit { what: "record" }));
-    }
-    let header_len = RECORD_HEADER_BYTES
-        .checked_add(name.len())
-        .and_then(|x| x.checked_add(meta.len()))
-        .ok_or(NamedIoError::Io(IoError::SizeLimit { what: "header" }))?;
-    let mut h = Vec::new();
-    h.try_reserve_exact(header_len).map_err(|_| {
-        NamedIoError::Io(IoError::AllocationFailed {
-            requested: header_len,
-        })
-    })?;
-    h.extend_from_slice(RECORD_MAGIC);
-    put(&mut h, VERSION);
-    put(&mut h, name.len() as u64);
-    put(&mut h, meta.len() as u64);
-    put(&mut h, payload as u64);
-    put(&mut h, total as u64);
-    put(&mut h, T::CODE);
-    put(&mut h, T::WIDTH as u64);
-    put(&mut h, 0);
-    h.extend_from_slice(name.as_bytes());
-    h.extend_from_slice(&meta);
-    Ok((h, offset + total))
 }
 
 fn container_header() -> [u8; CONTAINER_BYTES] {
@@ -985,7 +1011,7 @@ fn container_header() -> [u8; CONTAINER_BYTES] {
     h
 }
 
-/// Creates an exclusive v2 named container and collectively writes its first record.
+/// Creates an exclusive v4 named container and collectively writes its first record.
 /// Keys are nonempty UTF-8 (at most 1024 bytes), without NUL; slashes are literal.
 /// Container offsets must fit MPI_Offset; local transfer counts and subarray
 /// dimensions must fit native MPI integers. Each record's local payload is limited
@@ -1158,9 +1184,7 @@ fn write_named<T: IoElement, const N: usize, const M: usize>(
     let layout = layout_result.map_err(NamedIoError::Io)?;
     let packed = prepared(comm, pack_view(&view), "named payload packing")?;
     // Build bounded metadata before opening. Append adjusts only the absolute end.
-    let record_result = record(name, &view, 0);
-    agree_phase(comm, record_result.is_ok(), "named record preparation")?;
-    let (head, record_len) = record_result?;
+    let (head, record_len) = record(comm, name, &view, 0, "named record preparation")?;
     if options.is_some() && !agreed {
         crate::options::agree_decomposition(view.pencil())?;
     }

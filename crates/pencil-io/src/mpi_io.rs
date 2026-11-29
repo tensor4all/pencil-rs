@@ -2052,7 +2052,12 @@ pub(crate) fn build_layout<const N: usize>(
     starts
         .try_reserve_exact(rank)
         .map_err(|_| IoError::AllocationFailed { requested: reserve })?;
-    for &extent in extra {
+    // The v4 payload is logical [spatial..., extra...] column-major, so the
+    // spatial axis 0 varies fastest. MPI subarray dimensions are listed in C
+    // order (last axis fastest), so list the reversed logical axes followed by
+    // the element width; the global/local extents and spatial starts follow
+    // the same order.
+    for &extent in extra.iter().rev() {
         global_dims.push(c_int::try_from(extent).map_err(|_| IoError::SizeLimit {
             what: "MPI global dimension",
         })?);
@@ -2061,7 +2066,7 @@ pub(crate) fn build_layout<const N: usize>(
         })?);
         starts.push(0);
     }
-    for axis in 0..N {
+    for axis in (0..N).rev() {
         global_dims.push(
             c_int::try_from(global[axis]).map_err(|_| IoError::SizeLimit {
                 what: "MPI global dimension",

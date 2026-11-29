@@ -243,6 +243,127 @@ fn hdf5_readers_use_one_metadata_acceptance_predicate() {
     }
 }
 
+/// Leading crate-doc prose as paragraphs: leading blank lines and crate
+/// attributes are skipped, later `//!` lines are not collected, and doc
+/// examples are skipped so their hidden `#` lines cannot become prose.
+fn crate_doc_paragraphs(src: &str) -> Vec<String> {
+    let mut prose = String::new();
+    let mut fence: Option<(char, usize)> = None;
+    for line in src
+        .lines()
+        .skip_while(|line| line.trim().is_empty() || line.starts_with("#!"))
+        .take_while(|line| line.starts_with("//!"))
+    {
+        let line = line.trim_start_matches("//!").trim_start();
+        let marker = line.chars().next().filter(|c| matches!(*c, '`' | '~'));
+        let run = marker.map_or(0, |marker| {
+            line.chars().take_while(|c| *c == marker).count()
+        });
+        if let Some((open_marker, open_len)) = fence {
+            if marker == Some(open_marker) && run >= open_len && line[run..].trim().is_empty() {
+                fence = None;
+                prose.push_str("\n\n");
+            }
+            continue;
+        }
+        if let Some(marker) = marker.filter(|_| run >= 3) {
+            fence = Some((marker, run));
+            prose.push_str("\n\n");
+            continue;
+        }
+        prose.push_str(line);
+        prose.push('\n');
+    }
+    prose
+        .split("\n\n")
+        .map(|paragraph| paragraph.trim().lines().collect::<Vec<_>>().join(" "))
+        .filter(|paragraph| !paragraph.is_empty())
+        .collect()
+}
+
+fn unique_paragraph<'a>(paragraphs: &'a [String], anchors: &[&str]) -> Option<&'a str> {
+    let mut matching = paragraphs
+        .iter()
+        .filter(|paragraph| anchors.iter().all(|anchor| paragraph.contains(*anchor)));
+    let first = matching.next()?;
+    matching.next().is_none().then_some(first.as_str())
+}
+
+/// The one dataset path code span in a current dataset-description paragraph.
+fn dataset_path(paragraph: &str) -> Option<&str> {
+    let mut paths = paragraph
+        .split_inclusive('`')
+        .skip(1)
+        .step_by(2)
+        .filter_map(|span| span.strip_suffix('`'))
+        .filter(|span| span.starts_with('/'));
+    let path = paths.next()?;
+    paths.next().is_none().then_some(path)
+}
+
+/// The single version token between the MPI intro's `APIs store one` and
+/// `little-endian`; an absent or differently versioned payload is `None`.
+fn payload_version(paragraph: &str) -> Option<&str> {
+    let mut words = paragraph
+        .split_once("APIs store one ")?
+        .1
+        .split_whitespace();
+    let version = words.next()?;
+    (words.next() == Some("little-endian")).then_some(version)
+}
+
+#[test]
+fn public_io_rustdoc_tracks_v4_column_major_contract() {
+    const LIB: &str = include_str!("../src/lib.rs");
+    const MPI_INTRO: &str = "The original `write_mpi` / `read_mpi` APIs store one ";
+
+    let paragraphs = crate_doc_paragraphs(LIB);
+    let current_mpi = paragraphs
+        .iter()
+        .filter(|paragraph| paragraph.starts_with(MPI_INTRO))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mpi = unique_paragraph(&current_mpi, &[]).unwrap_or("");
+    let serial = unique_paragraph(
+        &paragraphs,
+        &[
+            "`write_hdf5_serial(",
+            "`read_hdf5_serial(",
+            "accept shape slices",
+        ],
+    )
+    .unwrap_or("");
+    let parallel = unique_paragraph(
+        &paragraphs,
+        &[
+            "`parallel-hdf5`",
+            "provides the same two operations",
+            "dataset",
+        ],
+    )
+    .unwrap_or("");
+    let serial_path = dataset_path(serial);
+    let parallel_path = dataset_path(parallel);
+
+    let mpi_v4 = payload_version(mpi) == Some("v4");
+    let column_major = mpi.contains("column-major")
+        && mpi.contains("[spatial..., extra...]")
+        && mpi.contains("first axis fastest");
+    let hdf5_v4 =
+        serial_path == Some("/pencil_io_v4/data") && parallel_path == Some("/pencil_io_v4/data");
+    let obsolete_order =
+        mpi.contains("row-major payload") || mpi.contains("[extra..., spatial...]");
+    let obsolete_hdf5 =
+        serial_path == Some("/pencil_io_v1/data") || parallel_path == Some("/pencil_io_v1/data");
+
+    assert!(
+        mpi_v4 && column_major && hdf5_v4 && !obsolete_order && !obsolete_hdf5,
+        "DOC_IO_V4_LAYOUT_CONTRACT mpi_v4={mpi_v4} column_major={column_major} \
+         hdf5_v4={hdf5_v4} obsolete_order={obsolete_order} \
+         obsolete_hdf5={obsolete_hdf5}"
+    );
+}
+
 #[cfg(feature = "parallel-hdf5")]
 mod hdf5_metadata_regressions {
     use std::path::Path;
@@ -323,7 +444,7 @@ mod hdf5_metadata_regressions {
         })
     }
 
-    /// Writes one v1 HDF5 dataset with explicit metadata. Shapes are metadata
+    /// Writes one v4 HDF5 dataset with explicit metadata. Shapes are metadata
     /// only: the dataset uses chunked storage and is never written.
     fn write_fixture(
         path: &Path,
@@ -335,15 +456,16 @@ mod hdf5_metadata_regressions {
     ) -> Result<(), String> {
         let file = h5(File::create(path))?;
         let group = h5(file.create_group(group_name))?;
-        let shape: Vec<usize> = extra
+        let shape: Vec<usize> = global
             .iter()
-            .chain(global)
+            .chain(extra)
+            .rev()
             .map(|&extent| usize::try_from(extent).map_err(|error| error.to_string()))
             .collect::<Result<_, _>>()?;
         let dataset = create_chunked_f64_dataset(&group, dataset_name, &shape)?;
         let rank = global.len() as u64;
         let permutation: Vec<u64> = (0..rank).collect();
-        write_u64_attr(&dataset, "pencil_io_version", &[1])?;
+        write_u64_attr(&dataset, "pencil_io_version", &[4])?;
         write_u64_attr(&dataset, "pencil_io_commit", &[COMMIT_MARKER])?;
         write_u64_attr(&dataset, "pencil_io_n", &[rank])?;
         write_u64_attr(&dataset, "pencil_io_type", &[ScalarType::F64.code()])?;
@@ -533,7 +655,7 @@ mod hdf5_metadata_regressions {
         root_status(&world, || {
             write_fixture(
                 &empty_path,
-                "pencil_io_v1",
+                "pencil_io_v4",
                 "data",
                 &[1u64 << 32, 0],
                 &[1u64 << 32],
@@ -541,7 +663,7 @@ mod hdf5_metadata_regressions {
             )?;
             write_fixture(
                 &empty_tree,
-                "pencil_io_tree_v1",
+                "pencil_io_tree_v4",
                 "x",
                 &[1u64 << 32, 0],
                 &[1u64 << 32],
@@ -601,7 +723,7 @@ mod hdf5_metadata_regressions {
         root_status(&world, || {
             write_fixture(
                 &width_path,
-                "pencil_io_v1",
+                "pencil_io_v4",
                 "data",
                 &[1u64 << 30, 0],
                 &[1u64 << 32],
@@ -609,7 +731,7 @@ mod hdf5_metadata_regressions {
             )?;
             write_fixture(
                 &width_tree,
-                "pencil_io_tree_v1",
+                "pencil_io_tree_v4",
                 "x",
                 &[1u64 << 30, 0],
                 &[1u64 << 32],
@@ -660,7 +782,7 @@ mod hdf5_metadata_regressions {
         root_status(&world, || {
             write_fixture(
                 &overflow_path,
-                "pencil_io_v1",
+                "pencil_io_v4",
                 "data",
                 &[],
                 &[1u64 << 32, 1u64 << 32],
@@ -668,7 +790,7 @@ mod hdf5_metadata_regressions {
             )?;
             write_fixture(
                 &overflow_tree,
-                "pencil_io_tree_v1",
+                "pencil_io_tree_v4",
                 "x",
                 &[],
                 &[1u64 << 32, 1u64 << 32],
@@ -694,17 +816,17 @@ mod hdf5_metadata_regressions {
         let null_path = directory.join("null-extra-rank.h5");
         let null_tree = directory.join("null-extra-rank-tree.h5");
         root_status(&world, || {
-            write_fixture(&null_path, "pencil_io_v1", "data", &[], &[4], &grid)?;
+            write_fixture(&null_path, "pencil_io_v4", "data", &[], &[4], &grid)?;
             replace_with_null_dataspace(
                 &null_path,
-                "pencil_io_v1",
+                "pencil_io_v4",
                 "data",
                 "pencil_io_extra_rank",
             )?;
-            write_fixture(&null_tree, "pencil_io_tree_v1", "x", &[], &[4], &grid)?;
+            write_fixture(&null_tree, "pencil_io_tree_v4", "x", &[], &[4], &grid)?;
             replace_with_null_dataspace(
                 &null_tree,
-                "pencil_io_tree_v1",
+                "pencil_io_tree_v4",
                 "x",
                 "pencil_io_extra_rank",
             )

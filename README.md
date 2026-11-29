@@ -1,6 +1,6 @@
 # Pencil Arrays for Rust
 
-A row-major, MPI-distributed multidimensional array foundation inspired by
+A column-major, MPI-distributed multidimensional array foundation inspired by
 PencilArrays.jl, with a separately layered FFT implementation.
 
 The workspace contains the `pencil-array` core crate, the local FFT
@@ -32,14 +32,28 @@ exposing the legacy R2R axis-kind constructors.
 
 `Pencil` describes spatial distribution. `PencilArray` owns one layout and
 one local buffer. `ManyPencilArray` owns a buffer large enough for several
-registered layouts and exposes only its active layout. Array shapes use
-logical order `[extra..., spatial...]`; their row-major buffers use memory
-order `[extra..., permuted spatial...]`. `get_global` is a noncollective,
-local-only lookup: remotely owned or out-of-range coordinates return `None`.
-`Pencil::local_grid` borrows one complete global coordinate slice per spatial
-axis and iterates this rank's spatial coordinates in physical memory order;
-extra batches repeat that spatial grid. `LocalTransposePlan` provides
-process-local memory-axis permutations. `AllToAllvTransposePlan` and
+registered layouts and exposes only its active layout. `get_global` is a
+noncollective, local-only lookup: remotely owned or out-of-range coordinates
+return `None`. `Pencil::local_grid` borrows one complete global coordinate
+slice per spatial axis and iterates this rank's spatial coordinates in physical
+memory order; each extra batch repeats that spatial grid.
+
+**Column-major layout contract.** Logical shapes are `[spatial..., extra...]`;
+the physical buffer is compact `[permuted spatial..., extra...]` column-major
+with the first physical axis fastest. Extra axes remain outside spatial
+permutation and MPI partitioning. The array crate's default decomposition is
+the trailing `M` spatial axes; Cartesian grid, rank/coordinate enumeration, and
+floor partition rules are unchanged. `pencil-array`, distributed C2C, the four
+distributed real families (R2C, independent C2R, R2R, and DHT), and the
+mixed-axis plans use the selected-axis column-major route. The format-8 Julia
+reference fixtures and `pencil-io`'s v4 single-dataset and named payloads use
+the same logical contract; the rank-contiguous v4 format instead stores each
+rank's physical-order block. There is no row-major compatibility mode or
+persisted-data backward-compatibility promise. See
+[`docs/worklogs/column-major-v4-recovery.md`](docs/worklogs/column-major-v4-recovery.md)
+for the migration record and its verification status.
+
+`LocalTransposePlan` provides process-local memory-axis permutations. `AllToAllvTransposePlan` and
 `PointToPointTransposePlan` provide checked distributed redistribution through
 out-of-place views and shared-storage in-place execution. `SpatialRemapPlan`
 provides reusable affine per-axis sign/offset remapping across arbitrary pencil
@@ -89,8 +103,9 @@ an unfinished request scope may abort.
 `PencilArrayViewMut::from_slice_mut(&pencil, &extra_shape, &mut buffer)` attach
 checked pencil metadata to caller-owned storage without allocation, copying or
 ownership transfer. The slice must contain exactly the full local buffer in
-physical row-major `[extra..., permuted spatial...]` order. Metadata and storage
-remain borrowed for the view's lifetime; mutable views retain Rust's exclusive
+compact column-major `[permuted spatial..., extra...]` order, with the first axis
+varying fastest. Metadata and storage remain borrowed for the view's lifetime;
+mutable views retain Rust's exclusive
 borrow rules. Zero-length layouts are valid, and elements need not implement
 `Clone`. Existing view-based pointwise, reduction, transpose and I/O operations
 accept these views. This does not introduce arbitrary-stride views or an
@@ -107,7 +122,7 @@ infinity results follow the documented IEEE policy. Methods are available on
 functions take a validated view. `ManyPencilArray` intentionally has no direct
 collective methods: coordinate `active_view()` validity across ranks first,
 then call the corresponding view method or free function. Gather returns
-logical `[extra..., spatial...]` row-major order on the root and `None`
+logical `[spatial..., extra...]` column-major order on the root and `None`
 elsewhere; all ranks validate descriptors, counts, and root allocation before
 payload communication.
 
@@ -169,11 +184,13 @@ member index through `CollectionError<E>` and does not roll back earlier members
 An arbitrary panic during member execution is fail-stop via MPI abort, not a
 promise of cross-rank panic recovery or another potentially mismatched reduction.
 
-With its default `mpi` feature, `pencil-io` also provides `write_mpi_collection` /
-`read_mpi_collection`; their HDF5 counterparts require `parallel-hdf5`.
+With its default `system` feature (which enables its `mpi` API), `pencil-io` also
+provides `write_mpi_collection` / `read_mpi_collection`; their HDF5 counterparts
+require `system,parallel-hdf5`.
 These accept the Cartesian communicator explicitly and view
-slices, and store one `[component, extra..., spatial...]` payload using the
-existing single-dataset format. For the MPI collection APIs, each rank's
+slices, and store one `[spatial..., extra..., member]` column-major payload
+using the existing single-dataset format; the collection member count is the
+final combined extra axis. For the MPI collection APIs, each rank's
 combined payload is limited to 2147483647 bytes/rank
 (`combined_local_elements * scalar_width`; for `f64`, up to 268435455 elements),
 not each member separately. If any rank exceeds it, every rank returns
@@ -193,17 +210,22 @@ dataset writes are one collection.
 ## Distributed R2C/C2R FFT
 
 `R2cPlan<R, N, M>` accepts a canonical real input pencil and a non-empty
-`AxisSelection<N>`. The largest selected Rust axis `r` is the real-to-complex
-axis and its extent `n` is reduced to `n/2+1`; selected axes below `r` use
-complex FFTs and every unselected axis is an identity stage. The final output
-uses decomposition `[1..=M]` and reversed spatial memory order by default;
-`DistributedLayout::permute_dims = false` keeps identity memory order and uses
-strided line kernels. The route nevertheless always contains all `N` stages
-and `N-1` transitions, so
-unselected axes remain real-prefix or complex-suffix transposes rather than
-being skipped. `allocate_workspace` is noncollective; coordinate any local
-allocation failure before the next collective. Non-last real axes add an
-optional real intermediate and real transpose workspace. `forward`, normalized `inverse`, and unnormalized positive-sign `backward`
+`AxisSelection<N>`. The smallest selected Rust axis `r` is the default
+real-to-complex boundary and its extent `n` is reduced to `n/2+1`;
+`from_pencil_with_reduction_axis` can select another selected axis instead.
+`forward` transforms `r` first, then the remaining selected axes in ascending
+logical-axis order; unselected axes have no route stage or transition.
+`output_pencil()` is authoritative for the physical result: its permutation
+and decomposition are the route's actual composition rather than a fixed
+`[1..=M]` output layout. With `DistributedLayout::permute_dims = true` (the
+default), each transformed axis moves to the first physical memory position,
+so a full ascending route ends in reversed logical-axis memory order; partial
+selections are not a general reversal. `permute_dims = false` keeps identity
+memory order and uses strided line kernels. `allocate_workspace` is
+noncollective; coordinate any local allocation failure before the next
+collective. The real prefix uses a real intermediate and real transpose
+workspace. `forward`, normalized `inverse`, and unnormalized positive-sign
+`backward`
 are exposed in both out-of-place and state-checked single-allocation in-place
 forms. Empty R2C selections are collectively rejected before
 planning. The constructors and operations require the same communicator
@@ -221,8 +243,8 @@ The inverse performs the transverse complex inverse stages first, then
 validates each extra batch and constrained DC/Nyquist plane. It accepts a
 plane when either `max(abs(imaginary)) <= 128 * min_subnormal_R * D` or its
 imaginary L2 norm is at most `128 * epsilon_R * D` times its real L2 norm,
-where `D = 1 + sum(ceil(log2(n_a)))` over selected axes below the real axis.
-This is an explicit normwise-relative/componentwise-absolute acceptance
+where `D = 1 + sum(ceil(log2(n_a)))` over every selected axis except the real
+axis. This is an explicit normwise-relative/componentwise-absolute acceptance
 policy, not a formal RustFFT error bound. All constrained endpoint values
 must be finite; odd lengths constrain DC only (for `n=1` the final bin is DC),
 even lengths also constrain Nyquist, and interior bins have no blanket finite
@@ -257,11 +279,15 @@ plan.forward(&input, &mut output, &mut workspace)?; // raw positive-sign C2R
 plan.inverse(&output, &mut input, &mut workspace)?; // normalized negative-sign R2C
 ```
 
-The lowest selected Rust axis is the C2R boundary, visited last among selected
-axes of the descending route (the opposite endpoint to `R2cPlan`). `forward`
-uses the unnormalized Julia `BRFFT` convention; `backward` is raw negative-sign
-R2C, while `inverse` divides R2C output by the product of selected real extents.
-Default output decomposition is `[1..=M]` with reversed spatial memory order.
+The lowest selected Rust axis is the C2R boundary by default, visited last
+among selected axes of the descending route (the opposite endpoint to
+`R2cPlan`); `from_pencil_with_reduction_axis` can select another axis.
+`forward` uses the unnormalized Julia `BRFFT` convention; `backward` is raw
+negative-sign R2C, while `inverse` divides R2C output by the product of
+selected real extents. `output_pencil()` is authoritative for the physical
+result: the default full-selection descending route composes back to identity
+real memory order, while partial selections and explicit reduction axes keep
+the route's actual permutation and decomposition.
 Each of the three constructors has one `_with_selection_and_layout` variant;
 pass `AxisSelection::all()` or `DistributedLayout::default()` for unchanged options.
 These support extra batches, both transpose methods and `permute_dims = false`;
@@ -279,20 +305,22 @@ variants. It does not add C2R stages to arbitrary mixed-axis plans.
 
 ## Distributed C2C FFT
 
-A C2C plan also accepts `AxisSelection<N>`. It always follows the canonical
-full route from axis `N-1` through `0`, with `N` stages and `N-1`
-transitions. A selected stage performs its local FFT; an unselected stage is an
-identity with no native plan or scaling. Thus an empty selection is a valid
-identity transform whose selected-layout transposes still run. The output
-pencil uses decomposition `[1..=M]` and the reversed permutation by default;
-`DistributedLayout::permute_dims = false` keeps identity memory order and uses
-strided line kernels. Inverse/raw-backward normalization includes only
-selected axes. `AxisSelection::all()` preserves the legacy transform exactly.
+A C2C plan accepts `AxisSelection<N>` and builds one stage per selected axis,
+in ascending logical-axis order; the input list order is ignored. Unselected
+axes have no FFT stage or transition. The input is identity memory order with
+the default trailing-axis decomposition `[N-M..N)`. When a selected axis is
+distributed, its grid slot moves to the preceding local transform axis (or the
+smallest local axis for the first stage). By default, each selected axis moves
+to the first physical memory position; `DistributedLayout::permute_dims =
+false` keeps every stage in identity memory order and uses column-major prefix
+strides. An empty selection is a validated no-op with unchanged layout and
+values. In-place calls retain the public Input/Output state transition. Inverse
+and raw-backward normalization includes only selected axes.
 
 Enable the feature in this workspace with
 `cargo check -p pencil-fft --features system --locked`. The public
-`C2cPlan` supports `N >= 2` and `1 <= M < N`, canonical identity input
-pencils, exact extra shapes, reusable plan-bound
+`C2cPlan` supports `N >= 2` and `1 <= M < N`, default identity/trailing-
+decomposition input pencils, exact extra shapes, reusable plan-bound
 `C2cOutOfPlaceWorkspace`, and input-preserving forward, normalized inverse,
 and raw positive-sign backward execution. Forward consumes the canonical input
 layout and produces the selected output layout; both inverse and raw backward
@@ -318,11 +346,14 @@ overlap unfinished point-to-point transposes on that context. The
 ## Distributed R2R DCT/DST
 
 `R2rPlan<T, N, M>` accepts `[Option<R2rKind>; N]` in logical-axis order;
-`None` keeps that canonical route stage as an identity. It preserves the
-original global shape, uses the same `N` stages and `N - 1` checked
-transitions, and produces the reversed output layout by default; an explicit
-`DistributedLayout` can retain identity memory order with strided line
-kernels. `forward`, normalized paired `inverse`, and raw paired `backward` are input-preserving and support
+`None` leaves its axis untouched, so only the selected axes become route
+stages, in ascending logical order, and an empty selection is a no-op. It
+preserves the original global shape and has one checked transition per stage.
+`output_pencil()` reports the actual layout rather than a fixed reversal: with
+the default `permute_dims = true` each stage moves its axis to the first
+memory position, so selected axes come first in reverse stage order, ahead of
+the unselected axes; an explicit `DistributedLayout` can retain identity memory
+order with strided line kernels. `forward`, normalized paired `inverse`, and raw paired `backward` are input-preserving and support
 real or complex `f32`/`f64`. The in-place API uses a plan-bound
 `ManyPencilArray` and the shared `Input -> Poisoned -> Output` state contract;
 public `R2rState` reuses that completion-state enum. R2R descriptor agreement
@@ -344,13 +375,23 @@ arbitrary spectral data for either reverse operation.
 ## Distributed mixed-axis plans
 
 `MixedC2cPlan<R, N, M>` and `MixedR2cPlan<R, N, M>` apply a typed
-`[AxisTransform; N]` in canonical descending route order. `None` is an
-identity, `Fft` is a complex FFT, `R2r(AxisR2rKind::Fftw(...))` selects a DCT
-or DST, and `R2r(AxisR2rKind::Dht)` selects a Hartley transform. `MixedC2cPlan`
-rejects `Rfft`; `MixedR2cPlan` requires exactly one `Rfft`, permits only
-identity/R2R/DHT stages on the real prefix and identity/FFT/R2R stages on the
-complex suffix, and reduces only the boundary axis. It is not an arbitrary
-multi-RFFT/BRFFT graph API. Both plans provide
+`[AxisTransform; N]` to logical axes. `None` has no route stage, `Fft` is a
+complex FFT, `R2r(AxisR2rKind::Fftw(...))` selects a DCT or DST, and
+`R2r(AxisR2rKind::Dht)` selects a Hartley transform. The canonical input uses
+identity memory permutation and the trailing-`M` decomposition; `from_shape`
+builds it and the pencil/array constructors require that layout. `MixedC2cPlan`
+rejects `Rfft` and executes its nonidentity axes in ascending logical order; an
+empty selection is a no-op. `MixedR2cPlan` requires exactly one `Rfft`, performs
+it first, and then executes the other nonidentity axes in ascending logical
+order. It reduces only the RFFT axis and is not an arbitrary multi-RFFT/BRFFT
+graph API. `output_pencil()` is authoritative for the physical result: with
+`permute_dims = true`, each transformed axis moves to the first memory position,
+and partial selections keep the route's actual composition rather than a fixed
+reversal. Reverse operations traverse the recorded stages and transitions
+backwards: the inverse complex suffix runs first, then endpoint validation,
+then C2R, and the initial real redistribution last returns the result to the
+canonical input layout. Both plans
+provide
 input-preserving out-of-place forward/inverse/raw-backward operations,
 plan-bound workspaces, checked single-allocation in-place arrays, both
 Alltoallv and point-to-point transitions, and the same normalized/raw pairing
@@ -371,7 +412,7 @@ of length `n`, let `E_a` be its backend-independent logical error-model length:
 workspace-capacity accessor. Let `s_a` be its logical normalization factor,
 and `b_a` zero for FFT or two for R2R/DHT.
 Define `D = 1 + sum(ceil_log2(E_a) + b_a)` and `P = product(s_a)`.
-RFFT, real-prefix stages and identities are excluded.
+The RFFT, identities, and the initial real boundary redistribution are excluded.
 A plane passes if either its maximum absolute imaginary component is at most
 `128 * min_subnormal_R * D`, or its imaginary L2 norm is at most
 `128 * epsilon_R * D` times its real L2 norm. Raw `backward` multiplies only
@@ -406,7 +447,13 @@ methods. `TransformTiming<N>` stores local-rank, fixed-size route-stage records:
 local transform time/call count, transition time/call count, and pack/unpack and
 transport wait measurements. Reports use `std::time::Instant`; there is no
 implicit global timing reduction. Alltoallv records its collective wait rather
-than inventing separate receive/send waits.
+than inventing separate receive/send waits. A transition between route stages
+`i` and `i + 1` is assigned to slot `i`. C2C and `MixedR2cPlan` also report
+their initial transition in slot 0, so a `k`-stage mixed R2C report counts `k`
+transitions (the initial real redistribution plus `k - 1` inter-stage ones);
+the homogeneous R2C, R2cPlan reverse C2R, R2R, and DHT families exclude their
+input/output boundary redistributions. The independent `C2rPlan` has no timing,
+in-place, collection, or overlap API.
 
 For point-to-point plans, the out-of-place `*_with_overlap` methods wait for
 receives and unpack first, execute the next local FFT while sends can still be
@@ -513,13 +560,14 @@ PENCIL_FFT_BACKEND=fftw PENCIL_FFT_THREADS=2 tools/fftw-reference/check.sh
 The opt-in checker generates temporary Julia 1.12.6/FFTW.jl
 1.10.0 references and validates the distributed C2C, R2C/C2R, R2R, and DHT
 forward/inverse/raw backward APIs at 1, 4, and 6 MPI ranks with both
-transpose methods and both memory-layout policies. It covers exactly 82
-format-7 fixtures and 136 base case/layout configurations per memory-layout
-policy (272 with both policies), including mixed-axis C2C/R2C and real/complex
-R2R and DHT `f32`/`f64`.
+transpose methods and both memory-layout policies. It covers exactly 96
+format-8 fixtures and 164 base case/layout configurations per memory-layout
+policy (328 with both policies and 656 with both transports), including
+mixed-axis C2C/R2C and real/complex R2R and DHT `f32`/`f64`.
 A separate direction-format generator adds 5 signed-axis fixtures and 40
-configurations per MPI size, retaining all 82 legacy fixtures and 272 legacy
-configurations. Direction-specific corruption checks also verify that ignoring
+configurations per MPI size, retaining all 96 base fixtures and 328 base
+policy/layout runs. The combined total is 101 fixtures and 696 configurations
+per MPI size. Direction-specific corruption checks also verify that ignoring
 or altering Fourier signs is detected.
 The external comparison is explicitly opt-in; normal Rust tests need no Julia.
 See [`tools/fftw-reference/README.md`](tools/fftw-reference/README.md) and run
@@ -539,18 +587,22 @@ A native HDF5 library and headers at version 1.12.1 or newer are required
 whenever `hdf5` or `parallel-hdf5` is enabled. For this serial-only setup,
 select the serial HDF5 variant (e.g. Debian/Ubuntu's `libhdf5-dev` package at
 version 1.12.1 or newer); discovery uses `pkg-config` or `HDF5_DIR`.
-The default `mpi` feature preserves the existing collective API.
-`parallel-hdf5` enables both `mpi` and `hdf5` plus native MPIO support, and
-requires the parallel HDF5 variant built against the same MPI implementation.
-Features are additive, so enabling either MPI feature elsewhere in the
-dependency graph restores the MPI dependency.
+The default `system` feature selects the native MPI backend and preserves the
+collective API. `parallel-hdf5` enables both `mpi` and `hdf5` plus native MPIO
+support, and requires the parallel HDF5 variant built against the same MPI
+implementation. Selecting `mpi` alone enables MPI APIs but does not choose a
+backend; use `system` for the supported backend. Features are additive, so
+another dependency may also activate MPI.
 
 `write_hdf5_serial(path, global_shape, extra_shape, values)` and
 `read_hdf5_serial(path, global_shape, extra_shape, destination)` take shape slices
-and a complete `IoElement` buffer in canonical row-major `[extra..., spatial...]`
-order. Both return `Result<(), IoError>`. They use the same single-dataset
-`/pencil_io_v1/data` format as parallel HDF5, supporting all 12 scalar types
-(`i8` through `u64`, `f32`/`f64`, and complex `f32`/`f64`). Writes exclusively
+and a complete `IoElement` buffer in logical column-major
+`[spatial..., extra...]` order with the first axis fastest. Both return
+`Result<(), IoError>`. They use the same single-dataset `/pencil_io_v4/data`
+format as parallel HDF5, supporting all 12 scalar types (`i8` through `u64`,
+`f32`/`f64`, and complex `f32`/`f64`). On disk, the native HDF5 C-order
+dataspace reverses every logical axis once, so the payload stays logical
+column-major while the shape attributes stay logical. Writes exclusively
 create new files without overwriting; a returned read error leaves the
 destination unchanged. Failed writes may leave a file behind; no rollback or
 crash recovery is promised. Named datasets, collections, catalogs, sessions,
@@ -572,12 +624,13 @@ cargo tree -p pencil-io --no-default-features --features hdf5 --edges normal,bui
 
 ## Native collective I/O
 
-With its default `mpi` feature, `pencil-io` adds collective,
+With its default `system` feature, `pencil-io` adds collective,
 decomposition-independent persistence for `PencilArray` views without changing
 `pencil-array` or `pencil-fft`. Its native MPI-IO backend writes one versioned
-header and canonical little-endian row-major payload per file, and uses MPI
-byte-subarray file views; readers stage and validate the complete payload before
-mutating the destination. Writes use exclusive file creation and a flushed commit
+v4 header and a canonical little-endian column-major payload in logical
+`[spatial..., extra...]` order per file, and uses MPI byte-subarray file views
+with the element width last; readers stage and validate the complete payload
+before mutating the destination. Writes use exclusive file creation and a flushed commit
 marker, so incomplete and committed states are reported separately. The format
 records type, width, logical shapes, writer process grid, and writer permutation;
 writer layout metadata is provenance, not a read-layout requirement, though a
@@ -600,10 +653,10 @@ pack the full local payload and allocate byte or typed staging. The limit does
 not apply to HDF5 or metadata-only catalog operations. The API documentation
 identifies the wrapper type for each path.
 
-Enable the optional native parallel HDF5 backend with
-`pencil-io/parallel-hdf5`. It stores one versioned dataset at
-`/pencil_io_v1/data` in the same logical order and strict scalar or `{r,i}`
-compound little-endian type, with typed metadata attributes and the same
+Enable the optional native parallel HDF5 backend with Cargo features
+`system,parallel-hdf5`. It stores one versioned dataset at
+`/pencil_io_v4/data` in the same logical column-major order and strict scalar or
+`{r,i}` compound little-endian type, with typed metadata attributes and the same
 incomplete/committed protocol. This is a native self-describing representation,
 not Julia PencilIO wire compatibility. The feature requires native parallel
 HDF5 >=1.12.1, discoverable by `pkg-config` or `HDF5_DIR`; it is intentionally
@@ -637,23 +690,26 @@ apply. Reads use the same per-record limit and preserve the destination when it
 is rejected.
 
 The `parallel-hdf5` counterparts are `write_hdf5_named`, `append_hdf5_named`, and
-`read_hdf5_named`. They use `/pencil_io_named_v1` with injectively encoded UTF-8
+`read_hdf5_named`. They use `/pencil_io_named_v4` with injectively encoded UTF-8
 keys, original-name attributes, and per-dataset metadata/commit markers. Append
 opens the file read/write without truncation. Names are keys, not filesystem
-paths; duplicate names are rejected before mutation. `NamedIoError` preserves
-underlying `IoError` values, including commit uncertainty. Both backends retain
-staged reads that update the destination only after successful cleanup. HDF5
-is not a crash-atomic journal, and neither backend promises process-loss
-recovery. The original exclusive-create v1 APIs and file representations remain
-unchanged; no Julia PencilIO wire compatibility is claimed.
+paths; duplicate names are rejected before mutation. A named MPI read can
+recover earlier committed records from a damaged tail, while append, a strict
+catalog, and session `open_append` reject that tail with `InvalidTail`. The v4
+MPI file and named-container readers reject v1-v3 top-level formats; there is no
+on-disk backward-compatibility promise. `NamedIoError` preserves underlying
+`IoError` values, including commit uncertainty. Both backends retain staged
+reads that update the destination only after successful cleanup. HDF5 is not a
+crash-atomic journal, and neither backend promises process-loss recovery. No
+Julia PencilIO wire compatibility is claimed.
 
 ### Explicit raw input and I/O controls
 
 `read_mpi_raw(path, view_mut, RawReadOptions)` reads external headerless binary
 input. The view supplies type and global shape; options select a byte offset
-and native/little/big byte order. File elements follow canonical logical
-`[extra..., spatial...]` row-major order; each complex component is decoded
-separately. Prefixes and trailing records are allowed, but the complete requested
+and native/little/big byte order. The file has no versioned header. File
+elements follow canonical logical `[spatial..., extra...]` column-major order
+with the first axis fastest; each complex component is decoded separately. Prefixes and trailing records are allowed, but the complete requested
 range must fit the file and native count/offset limits. The requested local
 payload is subject to the same 2147483647 bytes/rank MPI limit; every rank
 returns `IoError::SizeLimit { what: "MPI local byte count" }` before staging,
@@ -663,8 +719,9 @@ this less self-describing format, and failed raw reads preserve the destination.
 
 Additive `*_with_options` APIs for ordinary and named I/O accept `MpiIoOptions`,
 `Hdf5ReadOptions`, or `Hdf5WriteOptions`. Builders configure `MpiIoMode`, validated
-MPI hints, and (for HDF5 writes) native chunk dimensions in canonical logical
-order. Hints are forwarded to MPI open/view and HDF5 MPIO properties; the native
+MPI hints, and (for HDF5 writes) public chunk dimensions in logical order; the
+native HDF5 chunk list reverses those axes once. Hints are forwarded to MPI
+open/view and HDF5 MPIO properties; the native
 implementation may ignore unsupported hints. Chunking uses a real dataset
 creation property list, including support for empty extents; it does not expose
 dataset resizing or change the existing metadata schema.
@@ -705,10 +762,11 @@ are documented in the API.
 ### Rank-contiguous MPI files
 
 `write_mpi_chunked(path, view, &options)` and
-`read_mpi_chunked(path, view_mut, &options)` use a distinct versioned format,
-leaving the existing MPI v1/v2 formats unchanged. Each Cartesian rank stores one
-contiguous physical-order little-endian block. This is the MPI rank-block layout
-option, not HDF5 dataset chunking. Collective/independent payload mode and MPI
+`read_mpi_chunked(path, view_mut, &options)` use a distinct versioned v4
+(`PNCHUNK4`) format. Each Cartesian rank stores one contiguous physical-order
+little-endian block, and the blocks are concatenated in rank order. This is the
+MPI rank-block layout option, not HDF5 dataset chunking, and it differs from the
+canonical logical payloads of the single-dataset and named formats. Collective/independent payload mode and MPI
 hints use the existing `MpiIoOptions`.
 
 Reads require the writer's exact process grid, ownership, decomposition and
@@ -728,9 +786,9 @@ binary/JSON compatibility is implied.
 
 `MpiFileSession::create(comm, path, &options)`, `open_read` and `open_append`
 retain a native MPI file and duplicated communicator across `write_named`,
-`read_named`, `catalog` and `flush` calls. They use the existing named v2
-container, interoperating with the old named path APIs—not the new chunked
-format. Writes append unique committed names. Read-only sessions can read the
+`read_named`, `catalog` and `flush` calls. They use the named v4
+`PIONAM04`/`PIOREC04` container, interoperating with the named path APIs—not
+the chunked format. Writes append unique committed names. Read-only sessions can read the
 known committed prefix, while append and catalog operations require a complete
 valid tail. MPI hints and payload mode are fixed when opening the session. The
 2147483647 bytes/rank MPI payload limit applies to each `write_named`/
@@ -742,7 +800,7 @@ for a later operation.
 With `parallel-hdf5`, `Hdf5FileSession::create(path, comm, &options)` and matching
 open methods retain the native HDF5 file. `create_group("flow")` followed by
 `write("flow/velocity", view, &write_options)` creates real groups/datasets below
-`/pencil_io_tree_v1`, not encoded flat names. `read` accepts `Hdf5ReadOptions`;
+`/pencil_io_tree_v4`, not encoded flat names. `read` accepts `Hdf5ReadOptions`;
 `catalog` inspects this hierarchy on the retained handle. Dataset filters use
 the existing checked options; file hints are fixed at open. Parents must already
 exist, and a group call creates only its final component. There is no overwrite,
@@ -765,12 +823,15 @@ a later close failure cannot undo earlier successful operations. Old path reads
 retain their close-before-destination-update guarantee. External serialization
 of same-file writers is still the caller's responsibility.
 
-Run the MPI-IO integration test at the required 1/4/6 rank matrix:
+Run the MPI-IO integration test at the required 1/2/4/6 rank matrix. Each
+launch runs one exact test function and stops the loop on a nonzero status:
 
 ```bash
-for n in 1 4 6; do
-  timeout --foreground 120s mpiexec --oversubscribe -n "$n" \
-    cargo test -p pencil-io --test mpi_io --locked -- --nocapture --test-threads=1
+for n in 1 2 4 6; do
+  timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
+    cargo test -p pencil-io --test mpi_io --locked \
+      mpi_io_preserves_logical_order_and_rejects_bad_files \
+      -- --exact --nocapture --test-threads=1 || exit $?
 done
 ```
 
@@ -779,13 +840,15 @@ The integration cases cover every supported scalar family (`i8`/`u8`,
 changed decompositions and permutations, committed-marker rejection, and
 empty local ranks.
 
-With parallel HDF5 configured, run the corresponding HDF5 matrix:
+With parallel HDF5 configured, run the corresponding 1/2/4/6 HDF5 matrix. Each
+launch runs one exact test function and stops the loop on a nonzero status:
 
 ```bash
-for n in 1 4 6; do
-  timeout --foreground 180s mpiexec --oversubscribe -n "$n" \
+for n in 1 2 4 6; do
+  timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
     cargo test -p pencil-io --features system,parallel-hdf5 --test hdf5_io --locked \
-      -- --nocapture --test-threads=1
+      parallel_hdf5_preserves_logical_order_and_rejects_bad_files \
+      -- --exact --nocapture --test-threads=1 || exit $?
 done
 ```
 
@@ -799,10 +862,10 @@ cargo test -p pencil-io --no-default-features --features system --test mpi_io --
 cargo test -p pencil-io --features system,parallel-hdf5 --test hdf5_io --no-run --locked
 cargo clippy -p pencil-io --features system,hdf5,parallel-hdf5 --all-targets --locked -- -D warnings
 cargo doc -p pencil-io --features system,hdf5,parallel-hdf5 --no-deps --locked
-timeout --foreground 120s mpiexec --oversubscribe -n 1 \
+timeout --kill-after=5s 120s mpiexec --oversubscribe -n 1 \
   cargo test -p pencil-io --features system,parallel-hdf5 --lib \
-  post_cleanup_errors_preserve_destination_and_valid_commits --locked \
-  -- --nocapture --test-threads=1
+  tests::post_cleanup_errors_preserve_destination_and_valid_commits --locked \
+  -- --exact --nocapture --test-threads=1 || exit $?
 ```
 
 For the declared MSRV, run
@@ -835,13 +898,17 @@ The build uses `rsmpi-rt` 0.9.0 with its `system` backend (see below) and native
 
 ### Open MPI 4.1.6 collective-write data loss
 
-CI covers two stacks:
+CI defines seven jobs across two stacks:
 
-- The five existing jobs run on Ubuntu 26.04. The MPI jobs (`rust`, `msrv`,
-  `downstream-communicator`) currently see Open MPI 5.0.10. `local-fft` and `serial-hdf5` have
-  no MPI; `serial-hdf5` uses serial HDF5 only.
+- Six jobs run on Ubuntu 26.04: `local-fft`, `rust`, `msrv`, `serial-hdf5`,
+  `downstream-communicator`, and `reference-source-integrity`. `local-fft` and
+  `serial-hdf5` have no MPI; `serial-hdf5` uses serial HDF5 only. The workflow
+  records MPI version output; Open MPI 5.0.10 was previously confirmed as
+  historical context, not inferred from the Ubuntu release.
 - `mpi-io-openmpi4` runs on Ubuntu 24.04 and requires Open MPI 4.1.x. The
-  current package is 4.1.6. It covers MPI-IO only, with the workaround below.
+  current package is 4.1.6. It covers MPI-IO only, with the workaround below;
+  its matrix is 1/4/6 ranks, while the normal `rust` job covers 1/2/4/6 for
+  MPI-IO and HDF5.
 
 On Open MPI 4.1.6 the default MPI-IO component (OMPIO) can lose collective
 writes: the write returns `Ok` and the commit marker is present, but parts of
@@ -922,15 +989,14 @@ Local `pencil-fft` (no features) and serial-only `pencil-io` remain MPI-free.
 
 ## Verification
 
-The following checks use the default native MPI backend, without the runtime
-patch above.
+The following checks use the default system MPI backend.
 
 ```bash
 set -euo pipefail
 cargo fmt --all -- --check
 cargo test -p pencil-fft --no-default-features --locked
 cargo tree -p pencil-fft --no-default-features --edges normal --locked | tee /tmp/pencil-fft-local-tree.txt
-if grep -Eq '(^|[[:space:]])(mpi|pencil-array)([[:space:]]|$)' /tmp/pencil-fft-local-tree.txt; then exit 1; fi
+if grep -Eq '(^|[[:space:]])(mpi|rsmpi-rt|pencil-array|pencil-fftw)([[:space:]]|$)' /tmp/pencil-fft-local-tree.txt; then exit 1; fi
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy -p pencil-fft --features system --all-targets --locked -- -D warnings
 cargo test --workspace --lib --locked
@@ -938,51 +1004,55 @@ cargo check -p pencil-fft --features system --all-targets --locked
 cargo test -p pencil-fft --features system --lib --locked
 cargo test -p pencil-fft --features system --lib distributed::r2r::tests::in_place_error_panic_backend_and_short_workspace_poison_contracts --locked -- --ignored --exact --nocapture --test-threads=1
 for n in 1 4 6; do
-  timeout --foreground --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
+  timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
     cargo test -p pencil-fft --features system --lib --locked \
       distributed::tests::in_place_transaction_poison_survives_error_and_panic \
       -- --exact --nocapture --test-threads=1
 done
 
-mpiexec -n 1 cargo test -p pencil-array --test topology --locked -- --nocapture --test-threads=1
-mpiexec -n 4 cargo test -p pencil-array --test topology --locked -- --nocapture --test-threads=1
-mpiexec -n 1 cargo test -p pencil-array --test pencil --locked -- --nocapture --test-threads=1
-mpiexec -n 4 cargo test -p pencil-array --test pencil --locked -- --nocapture --test-threads=1
-mpiexec -n 1 cargo test -p pencil-array --test array --locked -- --nocapture --test-threads=1
-mpiexec -n 4 cargo test -p pencil-array --test array --locked -- --nocapture --test-threads=1
-mpiexec -n 1 cargo test -p pencil-array --test many --locked -- --nocapture --test-threads=1
-mpiexec -n 4 cargo test -p pencil-array --test many --locked -- --nocapture --test-threads=1
+timeout --kill-after=5s 120s mpiexec -n 1 cargo test -p pencil-array --test topology --locked -- --nocapture --test-threads=1
+timeout --kill-after=5s 120s mpiexec -n 4 cargo test -p pencil-array --test topology --locked -- --nocapture --test-threads=1
+timeout --kill-after=5s 120s mpiexec -n 1 cargo test -p pencil-array --test pencil --locked -- --nocapture --test-threads=1
+timeout --kill-after=5s 120s mpiexec -n 4 cargo test -p pencil-array --test pencil --locked -- --nocapture --test-threads=1
+timeout --kill-after=5s 120s mpiexec -n 1 cargo test -p pencil-array --test array --locked -- --nocapture --test-threads=1
+timeout --kill-after=5s 120s mpiexec -n 4 cargo test -p pencil-array --test array --locked -- --nocapture --test-threads=1
+timeout --kill-after=5s 120s mpiexec -n 1 cargo test -p pencil-array --test many --locked -- --nocapture --test-threads=1
+timeout --kill-after=5s 120s mpiexec -n 4 cargo test -p pencil-array --test many --locked -- --nocapture --test-threads=1
 # The local operation is noncollective; keep a timeout to catch deadlocks.
-timeout --foreground 120s mpiexec -n 1 cargo test -p pencil-array --test local_transpose --locked -- --nocapture --test-threads=1
-timeout --foreground 120s mpiexec -n 4 cargo test -p pencil-array --test local_transpose --locked -- --nocapture --test-threads=1
-timeout --foreground 120s mpiexec -n 1 cargo test -p pencil-array --test alltoallv_transpose --locked -- --nocapture --test-threads=1
-timeout --foreground 120s mpiexec -n 4 cargo test -p pencil-array --test alltoallv_transpose --locked -- --nocapture --test-threads=1
-timeout --foreground 120s mpiexec -n 6 cargo test -p pencil-array --test alltoallv_transpose --locked -- --nocapture --test-threads=1
-timeout --foreground 120s mpiexec -n 1 cargo test -p pencil-array --test collectives --locked -- --nocapture --test-threads=1
-timeout --foreground 120s mpiexec -n 4 cargo test -p pencil-array --test collectives --locked -- --nocapture --test-threads=1
-timeout --foreground 120s mpiexec -n 6 cargo test -p pencil-array --test collectives --locked -- --nocapture --test-threads=1
+timeout --kill-after=5s 120s mpiexec -n 1 cargo test -p pencil-array --test local_transpose --locked -- --nocapture --test-threads=1
+timeout --kill-after=5s 120s mpiexec -n 4 cargo test -p pencil-array --test local_transpose --locked -- --nocapture --test-threads=1
+timeout --kill-after=5s 120s mpiexec -n 1 cargo test -p pencil-array --test alltoallv_transpose --locked -- --nocapture --test-threads=1
+timeout --kill-after=5s 120s mpiexec -n 4 cargo test -p pencil-array --test alltoallv_transpose --locked -- --nocapture --test-threads=1
+timeout --kill-after=5s 120s mpiexec -n 6 cargo test -p pencil-array --test alltoallv_transpose --locked -- --nocapture --test-threads=1
+timeout --kill-after=5s 120s mpiexec -n 1 cargo test -p pencil-array --test collectives --locked -- --nocapture --test-threads=1
+timeout --kill-after=5s 120s mpiexec -n 4 cargo test -p pencil-array --test collectives --locked -- --nocapture --test-threads=1
+timeout --kill-after=5s 120s mpiexec -n 6 cargo test -p pencil-array --test collectives --locked -- --nocapture --test-threads=1
 
 cargo doc --workspace --no-deps --locked
 cargo doc -p pencil-fft --features system --no-deps --locked
 cargo test --workspace --doc --locked -- --show-output
 cargo test -p pencil-fft --features system --doc --locked -- --show-output
-# The distributed suites cover C2C, R2C/C2R, R2R, and mixed-axis plans over
-# Alltoallv/P2P; distributed C2C, R2C/C2R, R2R, and mixed plans also have
-# in-place APIs; local C2C
+# The distributed suites cover C2C, R2C, independent C2R, R2R, and mixed-axis
+# plans over Alltoallv/P2P. Distributed C2C, R2cPlan (including its reverse C2R
+# route), R2R, and mixed plans have in-place APIs; the independent C2rPlan is
+# out-of-place only, without in-place, timing, or overlap variants. Local C2C
 # and local R2C also have in-place APIs.
 for n in 1 4 6; do
-  timeout --foreground --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
+  timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
     cargo test -p pencil-fft --features system --test distributed_c2c \
-      --locked -- --nocapture --test-threads=1 || exit 1
-  timeout --foreground --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
+      --locked distributed_c2c_one_mpi_binary -- --exact --nocapture --test-threads=1 || exit 1
+  timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
+    cargo test -p pencil-fft --features system --test distributed_c2c \
+      --locked distributed_c2c_contract_one_mpi_binary -- --exact --nocapture --test-threads=1 || exit 1
+  timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
     cargo test -p pencil-fft --features system --test distributed_c2r \
-      --locked -- --nocapture --test-threads=1 || exit 1
-  # Optional FFTW counterpart: add --features distributed,fftw and run
+      --locked distributed_c2r_one_mpi_binary -- --exact --nocapture --test-threads=1 || exit 1
+  # Optional FFTW counterpart: add --features system,fftw and run
   # distributed_c2r_fftw_one_mpi_binary with --exact --ignored.
-  timeout --foreground --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
+  timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
     cargo test -p pencil-fft --features system --test distributed_r2r \
       --locked -- --nocapture --test-threads=1 || exit 1
-  timeout --foreground --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
+  timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
     cargo test -p pencil-fft --features system --test distributed_mixed \
       --locked -- --nocapture --test-threads=1 || exit 1
 done
@@ -991,22 +1061,26 @@ done
 `main` is protected by a GitHub ruleset. The ruleset enforces pull requests,
 six required checks (`local-fft`, `rust`, `msrv`, `serial-hdf5`, `downstream-communicator`,
 and `mpi-io-openmpi4`), and branches up to date with `main` (strict). Required
-approvals are 0.
+approvals are 0. `ci.yml` defines seven jobs; `reference-source-integrity` is
+the seventh and is not a required ruleset check.
 
-Merging also requires an independent review and confirmation that every check
-passed on the pull request head. The ruleset does not enforce these; reviewers
-do. When a CI job is renamed or removed, the repository owner updates the
-ruleset's required checks in the same change.
+Merging also requires an independent review and confirmation that all six
+required checks passed on the pull request head. The ruleset does not enforce
+these; reviewers do. When a CI job is renamed or removed, the repository owner
+updates the ruleset's required checks in the same change.
 
-To run MPI-IO locally on Open MPI 4.1.6, apply the workaround and cover one,
-four, and six ranks:
+To run MPI-IO locally on Open MPI 4.1.6, apply the workaround and cover the
+dedicated job's one, four, and six ranks (the normal `rust` job also covers the
+two-rank case). Each launch runs one exact test function and stops the loop on a
+nonzero status:
 
 ```bash
 export OMPI_MCA_fs_ufs_lock_algorithm=3
 for n in 1 4 6; do
-  mpiexec --oversubscribe -n "$n" \
+  timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
     cargo test -p pencil-io --no-default-features --features system \
-    --test mpi_io --locked -- --test-threads=1
+    --test mpi_io --locked mpi_io_preserves_logical_order_and_rejects_bad_files \
+    -- --exact --test-threads=1 || exit $?
 done
 ```
 

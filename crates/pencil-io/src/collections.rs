@@ -78,6 +78,58 @@ fn header(
     Ok(())
 }
 
+/// Checks the wire-order global element prefix and the writer-representation
+/// global payload bytes of one collection payload.
+///
+/// The `[spatial..., extra..., count]` extents are folded in wire order as
+/// `u64`, so a prefix that overflows is reported before a later zero extent can
+/// hide it, and a zero reached first stays a legal empty payload.
+///
+/// The opcode selects which counts must fit `word_max`, the native `usize`:
+/// named records keep every wire prefix and the final payload bytes within it,
+/// anonymous writers keep the final element and byte counts within it, and
+/// anonymous readers keep the `u64` global count and reject only a `u64`
+/// overflow (local, rank and descriptor limits are checked by their owners).
+fn check_mpi_global_payload(
+    operation: u64,
+    global: &[usize],
+    combined_extra: &[usize],
+    width: usize,
+    word_max: u64,
+) -> Result<(), IoError> {
+    let named = matches!(
+        operation,
+        MPI_NAMED_WRITE_OPTIONS | MPI_NAMED_APPEND_OPTIONS | MPI_NAMED_READ_OPTIONS
+    );
+    let mut elements = 1u64;
+    for &extent in global.iter().chain(combined_extra) {
+        elements = elements
+            .checked_mul(extent as u64)
+            .ok_or(IoError::SizeLimit {
+                what: "global element count",
+            })?;
+        if named && elements > word_max {
+            return Err(IoError::SizeLimit {
+                what: "global element count",
+            });
+        }
+    }
+    let bytes = elements
+        .checked_mul(width as u64)
+        .ok_or(IoError::SizeLimit {
+            what: "global payload bytes",
+        })?;
+    if matches!(operation, MPI_READ | MPI_READ_OPTIONS) {
+        return Ok(());
+    }
+    if elements > word_max || bytes > word_max {
+        return Err(IoError::SizeLimit {
+            what: "global payload bytes",
+        });
+    }
+    Ok(())
+}
+
 fn prepare_metadata<'a, T: IoElement + 'a, const N: usize, const M: usize>(
     comm: &CartesianCommunicator,
     path: &Path,
@@ -132,8 +184,8 @@ fn prepare_metadata<'a, T: IoElement + 'a, const N: usize, const M: usize>(
             .map_err(|_| IoError::AllocationFailed {
                 requested: n * std::mem::size_of::<usize>(),
             })?;
-        dims.push(count);
         dims.extend_from_slice(extra.dimensions());
+        dims.push(count);
         if mpi_preflight {
             build_layout(
                 first.global_shape(),
@@ -142,6 +194,17 @@ fn prepare_metadata<'a, T: IoElement + 'a, const N: usize, const M: usize>(
                 first.local_ranges(),
                 combined,
                 T::WIDTH,
+            )?;
+            // Match the anonymous reader: fold the wire-order
+            // [spatial..., extra..., count] extents in u64 so a prefix that
+            // overflows is rejected before the file is opened. The trailing
+            // global byte count keeps the header writer's representation.
+            check_mpi_global_payload(
+                operation,
+                first.global_shape(),
+                &dims,
+                T::WIDTH,
+                usize::MAX as u64,
             )?;
         }
         Ok::<_, IoError>(dims)
@@ -234,7 +297,7 @@ fn prepare<'a, T: IoElement + 'a, const N: usize, const M: usize>(
 /// Prepares collection read metadata and reserves one combined byte-staging
 /// buffer before any destination is touched.
 ///
-/// Returns the combined `[count, extra...]` shape, the combined local element
+/// Returns the combined `[extra..., count]` shape, the combined local element
 /// count, and the reserved (empty, `capacity >= bytes`) staging buffer.
 fn prepare_read<T: IoElement, const N: usize, const M: usize>(
     comm: &CartesianCommunicator,
@@ -308,7 +371,7 @@ fn mpi_write<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
     crate::mpi_io::write_mpi_target(path, array.view(), options)?;
     Ok(())
 }
-/// Write one native combined `[component, extra..., spatial...]` MPI payload.
+/// Write one native combined `[spatial..., extra..., member]` MPI payload.
 ///
 /// Each rank's combined local payload is limited to 2147483647 bytes/rank
 /// (`combined_local_elements * scalar_width`; for `f64`, up to 268435455
@@ -716,3 +779,6 @@ pub fn read_hdf5_named_collection<
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

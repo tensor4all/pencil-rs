@@ -7,7 +7,7 @@ use mpi::{
     collective::{CommunicatorCollectives, SystemOperation},
     topology::Communicator,
 };
-use pencil_array::{ExtraShape, MpiTopology, PencilArray, PencilError};
+use pencil_array::{ExtraShape, MpiTopology, PencilArray, PencilError, SpatialAxis};
 use pencil_fft::{
     AxisR2rKind, AxisTransform, Complex, DistributedLayout, FftError, FftReal, FourierDirection,
     FourierDirections, MixedC2cPlan, MixedError, MixedR2cPlan, R2cState, R2rKind, TransposeMethod,
@@ -270,11 +270,11 @@ fn c2c_transform<const N: usize>(
     normalize: bool,
 ) -> Vec<C64> {
     if reverse {
-        for axis in 0..N {
+        for axis in (0..N).rev() {
             apply_axis(&mut data, &shape, axis, ops[axis], true, normalize);
         }
     } else {
-        for axis in (0..N).rev() {
+        for axis in 0..N {
             apply_axis(&mut data, &shape, axis, ops[axis], false, false);
         }
     }
@@ -282,19 +282,16 @@ fn c2c_transform<const N: usize>(
 }
 
 fn mixed_r2c_forward<const N: usize>(
-    mut data: Vec<C64>,
+    data: Vec<C64>,
     shape: [usize; N],
     ops: [Op; N],
     boundary: usize,
 ) -> (Vec<C64>, Vec<usize>) {
-    let mut shape = shape.to_vec();
-    for axis in (boundary + 1..N).rev() {
-        apply_axis(&mut data, &shape, axis, ops[axis], false, false);
-    }
-    let (mut data, reduced_shape) = rfft_forward(&data, &shape, boundary);
-    shape = reduced_shape;
-    for axis in (0..boundary).rev() {
-        apply_axis(&mut data, &shape, axis, ops[axis], false, false);
+    let (mut data, shape) = rfft_forward(&data, &shape, boundary);
+    for axis in 0..shape.len() {
+        if axis != boundary {
+            apply_axis(&mut data, &shape, axis, ops[axis], false, false);
+        }
     }
     (data, shape)
 }
@@ -307,16 +304,13 @@ fn mixed_r2c_reverse<const N: usize>(
     boundary: usize,
     normalize: bool,
 ) -> (Vec<C64>, Vec<usize>) {
-    let mut shape = reduced_shape.to_vec();
-    for axis in 0..boundary {
-        apply_axis(&mut data, &shape, axis, ops[axis], true, normalize);
+    let shape = reduced_shape.to_vec();
+    for axis in (0..N).rev() {
+        if axis != boundary {
+            apply_axis(&mut data, &shape, axis, ops[axis], true, normalize);
+        }
     }
-    let (mut data, full_shape) =
-        rfft_reverse(&data, &shape, boundary, original_shape[boundary], normalize);
-    shape = full_shape;
-    for axis in boundary + 1..N {
-        apply_axis(&mut data, &shape, axis, ops[axis], true, normalize);
-    }
+    let (data, shape) = rfft_reverse(&data, &shape, boundary, original_shape[boundary], normalize);
     (data, shape)
 }
 
@@ -966,6 +960,91 @@ fn run_mixed_tensor_axis_oracles(world: &mpi::topology::SimpleCommunicator) {
                 method,
                 permute_dims,
             );
+            run_c2c_case::<f64, 3, 1>(
+                Arc::clone(&topology_one),
+                [3, 4, 5],
+                &[],
+                [Op::None, Op::None, Op::None],
+                method,
+                permute_dims,
+            );
+            run_c2c_case::<f64, 3, 1>(
+                Arc::clone(&topology_one),
+                [3, 4, 5],
+                &[],
+                [Op::None, Op::Fft, Op::None],
+                method,
+                permute_dims,
+            );
+            for (shape, ops, boundary) in [
+                ([3, 4, 5], [Op::Rfft, Op::Fft, Op::DctII], 0),
+                ([3, 4, 5], [Op::Dht, Op::Rfft, Op::Fft], 1),
+                ([3, 4, 5], [Op::Fft, Op::Dht, Op::Rfft], 2),
+                ([1, 3, 2], [Op::Rfft, Op::None, Op::Dht], 0),
+            ] {
+                run_r2c_case::<f64, 3, 1>(
+                    Arc::clone(&topology_one),
+                    shape,
+                    &[2, 3],
+                    ops,
+                    boundary,
+                    method,
+                    permute_dims,
+                );
+            }
+            let graph = [Op::None, Op::Fft, Op::Rfft, Op::None];
+            let route = MixedR2cPlan::<f64, 4, 2>::from_shape_with_layout(
+                Arc::clone(&topology_two),
+                [6, 12, 5, 8],
+                extra_shape(&[2, 3]),
+                graph.map(|op| match op {
+                    Op::None => AxisTransform::None,
+                    Op::Fft => AxisTransform::Fft,
+                    Op::Rfft => AxisTransform::Rfft,
+                    Op::DctII => AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DctII)),
+                    Op::Dht => AxisTransform::R2r(AxisR2rKind::Dht),
+                }),
+                DistributedLayout {
+                    transpose_method: method,
+                    permute_dims,
+                },
+            )
+            .unwrap();
+            assert_eq!(route.reduction_axis(), 2);
+            assert_eq!(*route.input_pencil().global_shape(), [6, 12, 5, 8]);
+            assert_eq!(*route.output_pencil().global_shape(), [6, 12, 3, 8]);
+            assert_eq!(
+                route.input_pencil().decomposition().map(SpatialAxis::index),
+                [2, 3]
+            );
+            assert_eq!(
+                route
+                    .output_pencil()
+                    .decomposition()
+                    .map(SpatialAxis::index),
+                [0, 3]
+            );
+            assert_eq!(
+                route
+                    .output_pencil()
+                    .permutation()
+                    .axes()
+                    .map(SpatialAxis::index),
+                if permute_dims {
+                    [1, 2, 0, 3]
+                } else {
+                    [0, 1, 2, 3]
+                }
+            );
+            run_r2c_case::<f64, 4, 2>(
+                Arc::clone(&topology_two),
+                [6, 12, 5, 8],
+                &[2, 3],
+                [Op::None, Op::Fft, Op::Rfft, Op::None],
+                2,
+                method,
+                permute_dims,
+            );
         }
     }
     run_zero_extra::<f64>(Arc::clone(&topology_one));
@@ -1103,13 +1182,27 @@ fn mixed_tensor_oracles_and_collective_failures() {
         [AxisTransform::Rfft, AxisTransform::Rfft],
     );
     assert!(matches!(bad_graph, Err(MixedError::InvalidGraph)));
-    let bad_axis_graph = MixedR2cPlan::<f64, 2, 1>::from_shape(
+    let formerly_invalid_graph = MixedR2cPlan::<f64, 2, 1>::from_shape(
         Arc::clone(&topology),
         [2, 3],
         ExtraShape::scalar(),
         [AxisTransform::Rfft, AxisTransform::Fft],
+    )
+    .expect("RFFT at axis 0 may be followed by complex FFT at axis 1");
+    assert_eq!(formerly_invalid_graph.reduction_axis(), 0);
+    assert_eq!(
+        *formerly_invalid_graph.output_pencil().global_shape(),
+        [2, 3]
     );
-    assert!(matches!(bad_axis_graph, Err(MixedError::InvalidGraph)));
+    run_r2c_case::<f64, 2, 1>(
+        Arc::clone(&topology),
+        [2, 3],
+        &[],
+        [Op::Rfft, Op::Fft],
+        0,
+        TransposeMethod::AllToAllv,
+        true,
+    );
 
     let invalid_directions = MixedR2cPlan::<f64, 2, 1>::from_shape_with_fft_directions(
         Arc::clone(&topology),
@@ -1338,4 +1431,9 @@ fn mixed_tensor_oracles_and_collective_failures() {
     good_r2c
         .inverse(&spectrum, &mut restored, &mut workspace)
         .unwrap();
+    println!(
+        "\nCM_FFT_MIXED_CASE=independent_oracles_and_preflight rank={} size={}",
+        world.rank(),
+        world.size()
+    );
 }

@@ -250,7 +250,7 @@ fn leaf(
         actual
             .iter()
             .copied()
-            .eq(extra.iter().chain(&global).copied()),
+            .eq(global.iter().chain(&extra).rev().copied()),
         "session catalog shape",
     )?;
     let (datatype, error) = local_handle_phase(

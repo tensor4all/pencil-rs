@@ -11,7 +11,8 @@ use mpi::traits::{AsRaw, Communicator};
 use pencil_array::PencilArrayViewMut;
 use std::{ffi::CString, path::Path};
 
-/// Reads an explicitly requested raw `[extra..., spatial...]` row-major payload.
+/// Reads an explicitly requested raw `[spatial..., extra...]` logical
+/// column-major payload.
 ///
 /// The view supplies its type and global shape. No header, commit marker, format,
 /// type or Julia-wire detection is performed. Prefix and trailing records are

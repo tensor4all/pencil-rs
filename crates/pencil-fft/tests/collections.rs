@@ -151,7 +151,7 @@ fn reverse(m: usize, e: usize, x: [usize; 2], ops: [Op; 2]) -> Complex<f64> {
     z
 }
 macro_rules! exercise {
-    ($plan:expr, $ws:ident, $iv:ident, $ivm:ident, $ov:ident, $ovm:ident, $ops:expr, $complex:expr, $count:expr) => {{
+    ($plan:expr, $ws:ident, $iv:ident, $ivm:ident, $ov:ident, $ovm:ident, $ops:expr, $complex:expr, $count:expr, $member_error:pat, $workspace_error:pat, $state_error:pat) => {{
         let p = $plan;
         let ops = $ops;
         let scale = ops
@@ -187,7 +187,11 @@ macro_rules! exercise {
             .iter()
             .map(|a| a.as_slice().to_vec())
             .collect::<Vec<_>>();
-        collections_preflight::indexed(p.forward_many(&source, &mut out, &mut w), last);
+        collections_preflight::indexed_all_members(
+            p.forward_many(&source, &mut out, &mut w),
+            last,
+            |error| assert!(matches!(error, $member_error)),
+        );
         assert_eq!(
             before,
             out.iter()
@@ -201,7 +205,11 @@ macro_rules! exercise {
             .iter()
             .map(|a| a.as_slice().to_vec())
             .collect::<Vec<_>>();
-        collections_preflight::indexed(p.forward_many(&source, &mut out, &mut foreign), 0);
+        collections_preflight::indexed_all_members(
+            p.forward_many(&source, &mut out, &mut foreign),
+            0,
+            |error| assert!(matches!(error, $workspace_error)),
+        );
         assert_eq!(
             before,
             out.iter()
@@ -262,7 +270,11 @@ macro_rules! exercise {
             .map(|a| a.$iv().unwrap().as_slice().to_vec())
             .collect::<Vec<_>>();
         let last_before = ip[last].$ov().unwrap().as_slice().to_vec();
-        collections_preflight::indexed(p.forward_many_in_place(&mut ip, &mut iw), last);
+        collections_preflight::indexed_all_members(
+            p.forward_many_in_place(&mut ip, &mut iw),
+            last,
+            |error| assert!(matches!(error, $state_error)),
+        );
         assert_eq!(
             before,
             ip[..last]
@@ -292,14 +304,12 @@ macro_rules! exercise {
         }
     }};
 }
-macro_rules! families {
+macro_rules! c2c_family {
     ($r:ty, $topology:expr, $layout:expr) => {{
         let t = $topology;
-        let l = $layout;
         let extra = || ExtraShape::new(vec![2]).unwrap();
-        let dct = AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DctII));
         exercise!(
-            C2cPlan::<$r, 2, 1>::from_shape_with_layout(Arc::clone(t), SHAPE, extra(), l)
+            C2cPlan::<$r, 2, 1>::from_shape_with_layout(Arc::clone(t), SHAPE, extra(), $layout)
                 .unwrap()
                 .with_fft_directions(FourierDirections::new([
                     FourierDirection::Backward,
@@ -313,19 +323,21 @@ macro_rules! families {
             view_mut,
             [Op::Fft(1.0), Op::Fft(-1.0)],
             true,
-            3
+            3,
+            FftError::ExtraShapeMismatch,
+            FftError::WorkspaceMismatch,
+            FftError::InputLayoutMismatch
         );
-        exercise!(
-            R2cPlan::<$r, 2, 1>::from_shape_with_layout(Arc::clone(t), SHAPE, extra(), l).unwrap(),
-            allocate_workspace,
-            real_view,
-            real_view_mut,
-            complex_view,
-            complex_view_mut,
-            [Op::Fft(-1.0); 2],
-            false,
-            2
-        );
+    }};
+}
+macro_rules! families {
+    ($r:ty, $topology:expr, $layout:expr) => {{
+        let t = $topology;
+        let l = $layout;
+        let extra = || ExtraShape::new(vec![2]).unwrap();
+        let dct = AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DctII));
+        c2c_family!($r, t, l);
+        real_transform_families!($r, t, l);
         exercise!(
             MixedC2cPlan::<$r, 2, 1>::from_shape_with_layout(
                 Arc::clone(t),
@@ -342,7 +354,10 @@ macro_rules! families {
             view_mut,
             [Op::Fft(-1.0), Op::Dct],
             true,
-            3
+            3,
+            pencil_fft::MixedError::Fft(FftError::ExtraShapeMismatch),
+            pencil_fft::MixedError::Fft(FftError::WorkspaceMismatch),
+            pencil_fft::MixedError::Fft(FftError::InputLayoutMismatch)
         );
         exercise!(
             MixedR2cPlan::<$r, 2, 1>::from_shape_with_layout(
@@ -360,10 +375,11 @@ macro_rules! families {
             complex_view_mut,
             [Op::Fft(-1.0), Op::Dct],
             false,
-            2
+            2,
+            pencil_fft::MixedError::Fft(FftError::ExtraShapeMismatch),
+            pencil_fft::MixedError::Fft(FftError::WorkspaceMismatch),
+            pencil_fft::MixedError::Fft(FftError::InputLayoutMismatch)
         );
-        real_families!($r, t, l, false);
-        real_families!(Complex<$r>, t, l, true);
     }};
 }
 macro_rules! real_families {
@@ -384,7 +400,10 @@ macro_rules! real_families {
             view_mut,
             [Op::Dct; 2],
             $complex,
-            2
+            2,
+            pencil_fft::R2rError::Fft(FftError::ExtraShapeMismatch),
+            pencil_fft::R2rError::Fft(FftError::WorkspaceMismatch),
+            pencil_fft::R2rError::Fft(FftError::InputLayoutMismatch)
         );
         exercise!(
             DhtPlan::<$v, 2, 1>::from_shape_with_layout(
@@ -401,25 +420,127 @@ macro_rules! real_families {
             view_mut,
             [Op::Hartley; 2],
             $complex,
-            3
+            3,
+            pencil_fft::R2rError::Fft(FftError::ExtraShapeMismatch),
+            pencil_fft::R2rError::Fft(FftError::WorkspaceMismatch),
+            pencil_fft::R2rError::Fft(FftError::InputLayoutMismatch)
         );
     }};
 }
-#[test]
-fn collections_one_mpi_binary() {
-    let universe = mpi::initialize().unwrap();
-    let world = universe.world();
-    let topology = MpiTopology::<1>::new(&world, [world.size() as usize]).unwrap();
+macro_rules! real_transform_families {
+    ($r:ty, $topology:expr, $layout:expr) => {{
+        let t = $topology;
+        let l = $layout;
+        exercise!(
+            R2cPlan::<$r, 2, 1>::from_shape_with_layout(
+                Arc::clone(t),
+                SHAPE,
+                ExtraShape::new(vec![2]).unwrap(),
+                l
+            )
+            .unwrap(),
+            allocate_workspace,
+            real_view,
+            real_view_mut,
+            complex_view,
+            complex_view_mut,
+            [Op::Fft(-1.0); 2],
+            false,
+            2,
+            pencil_fft::R2cError::Fft(FftError::ExtraShapeMismatch),
+            pencil_fft::R2cError::Fft(FftError::WorkspaceMismatch),
+            pencil_fft::R2cError::Fft(FftError::InputLayoutMismatch)
+        );
+        real_families!($r, t, l, false);
+        real_families!(Complex<$r>, t, l, true);
+    }};
+}
+
+/// Test-only family selector for the single MPI entry point.
+///
+/// `full` is the default, so an unfiltered `--test collections` run keeps the
+/// complete preflight. The driver selects `real` or `c2c` explicitly instead
+/// of launching a second MPI-initializing test entry.
+const FAMILY_ENV: &str = "PENCIL_FFT_COLLECTIONS_FAMILY";
+
+fn selected_family() -> String {
+    let family = std::env::var(FAMILY_ENV).unwrap_or_else(|_| "full".to_owned());
+    match family.as_str() {
+        "full" | "real" | "c2c" => family,
+        other => panic!("unknown {FAMILY_ENV}={other}; expected full (default), real, or c2c"),
+    }
+}
+
+fn run_full(topology: &Arc<MpiTopology<1>>) {
     for transpose_method in [TransposeMethod::PointToPoint, TransposeMethod::AllToAllv] {
         for permute_dims in [false, true] {
             let layout = DistributedLayout {
                 transpose_method,
                 permute_dims,
             };
-            families!(f32, &topology, layout);
-            families!(f64, &topology, layout);
+            families!(f32, topology, layout);
+            families!(f64, topology, layout);
         }
     }
-    collections_preflight::run(&topology);
-    println!("COLLECTIONS_OK rank={} size={}", world.rank(), world.size());
+    collections_preflight::run(topology);
+    println!(
+        "COLLECTIONS_OK rank={} size={}",
+        topology.rank(),
+        topology.communicator().size()
+    );
+}
+
+fn run_real_families(topology: &Arc<MpiTopology<1>>) {
+    for transpose_method in [TransposeMethod::PointToPoint, TransposeMethod::AllToAllv] {
+        for permute_dims in [false, true] {
+            let layout = DistributedLayout {
+                transpose_method,
+                permute_dims,
+            };
+            real_transform_families!(f32, topology, layout);
+            real_transform_families!(f64, topology, layout);
+        }
+    }
+    collections_preflight::run_real_families(topology);
+    println!(
+        "COLLECTIONS_REAL_OK rank={} size={}",
+        topology.rank(),
+        topology.communicator().size()
+    );
+}
+
+fn run_c2c_families(topology: &Arc<MpiTopology<1>>) {
+    for transpose_method in [TransposeMethod::PointToPoint, TransposeMethod::AllToAllv] {
+        for permute_dims in [false, true] {
+            let layout = DistributedLayout {
+                transpose_method,
+                permute_dims,
+            };
+            c2c_family!(f32, topology, layout);
+            c2c_family!(f64, topology, layout);
+        }
+    }
+    collections_preflight::run_c2c(topology);
+    println!(
+        "COLLECTIONS_C2C_OK rank={} size={}",
+        topology.rank(),
+        topology.communicator().size()
+    );
+}
+
+// One test owns the process-global MPI initialization. Extra family entries
+// would make an unfiltered `--test collections` run initialize MPI twice, so
+// the family is a validated test-only mode instead.
+#[test]
+fn collections_one_mpi_binary() {
+    let family = selected_family();
+    let universe = mpi::initialize().unwrap();
+    let world = universe.world();
+    let topology = MpiTopology::<1>::new(&world, [world.size() as usize]).unwrap();
+    match family.as_str() {
+        "full" => run_full(&topology),
+        "real" => run_real_families(&topology),
+        "c2c" => run_c2c_families(&topology),
+        _ => unreachable!("selected_family rejects unknown families"),
+    }
 }

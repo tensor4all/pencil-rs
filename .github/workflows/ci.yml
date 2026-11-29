@@ -260,10 +260,12 @@ jobs:
               timeout --foreground 120s mpiexec --oversubscribe -n "$n" \
                 cargo test -p pencil-array --features system --test "$suite" --locked -- --nocapture --test-threads=1
             done
-            echo "== distributed_c2c: $n ranks =="
-            timeout --foreground 120s mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-fft --features system --test distributed_c2c \
-                --locked -- --nocapture --test-threads=1
+            for case in distributed_c2c_one_mpi_binary distributed_c2c_contract_one_mpi_binary; do
+              echo "== distributed_c2c/$case: $n ranks =="
+              timeout --foreground 120s mpiexec --oversubscribe -n "$n" \
+                cargo test -p pencil-fft --features system --test distributed_c2c \
+                  --locked "$case" -- --exact --nocapture --test-threads=1
+            done
           done
 
       - name: Run FFT, array-operation, named-I/O, and execution-contract matrices
@@ -331,12 +333,25 @@ jobs:
                 cargo test -p pencil-array --features system --test "$suite" --locked -- \
                   --nocapture --test-threads=1
             done
-            for suite in timing_overlap r2c_timing_overlap r2r_timing_overlap mixed_timing_overlap; do
+            for suite in r2c_timing_overlap r2r_timing_overlap mixed_timing_overlap; do
               run_one timeout --kill-after=5s 240s \
                 mpiexec --oversubscribe -n "$n" \
                 cargo test -p pencil-fft --features system --test "$suite" --locked -- \
                   --nocapture --test-threads=1
             done
+            for case in distributed_timing_overlap_one_mpi_binary distributed_c2c_timing_overlap_one_mpi_binary; do
+              run_one timeout --kill-after=5s 240s \
+                mpiexec --oversubscribe -n "$n" \
+                cargo test -p pencil-fft --features system --test timing_overlap --locked \
+                  "$case" -- --exact --nocapture --test-threads=1
+            done
+            if [[ "$n" == 4 || "$n" == 6 ]]; then
+              run_one timeout --kill-after=5s 240s \
+                mpiexec --oversubscribe -n "$n" \
+                cargo test -p pencil-fft --features system --test timing_overlap --locked \
+                  distributed_c2c_partial_route_timing_one_mpi_binary -- \
+                  --exact --nocapture --test-threads=1
+            fi
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \
               cargo test -p pencil-fft --features system --test collections --locked -- \

@@ -23,7 +23,7 @@ pub(crate) const ATTR_PERM: &CStr = c"pencil_io_writer_permutation";
 
 macro_rules! attributes {
     ($($variant:ident => $name:ident),+ $(,)?) => {
-        /// The ten attributes of the v1 metadata schema, in write and read order.
+        /// The ten attributes of the v4 metadata schema, in write and read order.
         #[derive(Clone, Copy, PartialEq, Eq)]
         pub(crate) enum Attribute {
             $($variant,)+

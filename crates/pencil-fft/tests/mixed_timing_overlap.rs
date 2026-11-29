@@ -76,10 +76,36 @@ fn assert_complex<R: Real>(actual: Complex<R>, expected: Complex<f64>) {
 }
 
 fn check_timing<const N: usize>(t: &TransformTiming<N>) {
+    assert_eq!(
+        t.stages
+            .iter()
+            .map(|stage| stage.transition_calls)
+            .sum::<u64>(),
+        t.stages.len() as u64,
+        "initial plus inter-stage transitions are each counted once",
+    );
     for stage in t.stages {
-        assert_eq!(stage.fft_calls, 1, "every logical stage is profiled once");
+        assert_eq!(stage.fft_calls, 1, "every active stage is profiled once");
         assert_eq!(stage.total, stage.fft + stage.transpose);
         assert!(stage.total <= t.total);
+    }
+}
+
+fn check_active_timing<const N: usize>(timing: &TransformTiming<N>, active: usize) {
+    assert_eq!(timing.stages.len(), active, "actual active mixed stages");
+    assert_eq!(
+        timing
+            .stages
+            .iter()
+            .map(|stage| stage.transition_calls)
+            .sum::<u64>(),
+        active as u64,
+        "initial plus inter-stage transitions are each counted once",
+    );
+    for stage in timing.stages {
+        assert_eq!(stage.fft_calls, 1);
+        assert_eq!(stage.total, stage.fft + stage.transpose);
+        assert!(stage.total <= timing.total);
     }
 }
 
@@ -359,6 +385,206 @@ fn r2c_case<R: Real>(
     }
 }
 
+// The in-place real-to-complex and complex-to-real conversions own the
+// nonempty ExtraShape; reusing that owner avoids a per-conversion Box clone.
+fn owned_nonempty_extra_reuse(topology: &Arc<MpiTopology<1>>) {
+    let plan = MixedR2cPlan::<f64, 3, 1>::from_shape_with_layout(
+        Arc::clone(topology),
+        [4, 8, 12],
+        ExtraShape::new([2, 3]).unwrap(),
+        [
+            AxisTransform::Fft,
+            AxisTransform::Rfft,
+            AxisTransform::R2r(pencil_fft::AxisR2rKind::Dht),
+        ],
+        DistributedLayout::default(),
+    )
+    .unwrap();
+    let mut array = plan.allocate_in_place().unwrap();
+    let owned = array
+        .real_view()
+        .unwrap()
+        .extra_shape()
+        .dimensions()
+        .as_ptr();
+    let mut workspace = plan.allocate_in_place_workspace().unwrap();
+    plan.forward_in_place(&mut array, &mut workspace).unwrap();
+    assert_eq!(
+        array
+            .complex_view()
+            .unwrap()
+            .extra_shape()
+            .dimensions()
+            .as_ptr(),
+        owned,
+        "real-to-complex conversion must reuse the owned nonempty extra metadata"
+    );
+    plan.inverse_in_place(&mut array, &mut workspace).unwrap();
+    assert_eq!(
+        array
+            .real_view()
+            .unwrap()
+            .extra_shape()
+            .dimensions()
+            .as_ptr(),
+        owned,
+        "complex-to-real conversion must reuse the owned nonempty extra metadata"
+    );
+}
+
+fn selected_mixed_timing_cases(topology: &Arc<MpiTopology<1>>) {
+    for method in [TransposeMethod::AllToAllv, TransposeMethod::PointToPoint] {
+        for permute_dims in [false, true] {
+            let layout = DistributedLayout {
+                transpose_method: method,
+                permute_dims,
+            };
+            for (transforms, active) in [
+                ([AxisTransform::None; 3], 0),
+                (
+                    [AxisTransform::None, AxisTransform::Fft, AxisTransform::None],
+                    1,
+                ),
+                (
+                    [AxisTransform::Fft, AxisTransform::None, AxisTransform::Fft],
+                    2,
+                ),
+            ] {
+                let plan = MixedC2cPlan::<f64, 3, 1>::from_shape_with_layout(
+                    Arc::clone(topology),
+                    [4, 5, 6],
+                    ExtraShape::scalar(),
+                    transforms,
+                    layout,
+                )
+                .unwrap();
+                let input = plan.allocate_input().unwrap();
+                let mut output = plan.allocate_output().unwrap();
+                let mut workspace = plan.allocate_workspace().unwrap();
+                check_active_timing(
+                    &plan
+                        .forward_with_timing(&input, &mut output, &mut workspace)
+                        .unwrap(),
+                    active,
+                );
+                let mut inverse = plan.allocate_input().unwrap();
+                check_active_timing(
+                    &plan
+                        .inverse_with_timing(&output, &mut inverse, &mut workspace)
+                        .unwrap(),
+                    active,
+                );
+                let mut backward = plan.allocate_input().unwrap();
+                check_active_timing(
+                    &plan
+                        .backward_with_timing(&output, &mut backward, &mut workspace)
+                        .unwrap(),
+                    active,
+                );
+                let mut array = plan.allocate_in_place().unwrap();
+                let mut ip_workspace = plan.allocate_in_place_workspace().unwrap();
+                check_active_timing(
+                    &plan
+                        .forward_in_place_with_timing(&mut array, &mut ip_workspace)
+                        .unwrap(),
+                    active,
+                );
+                check_active_timing(
+                    &plan
+                        .inverse_in_place_with_timing(&mut array, &mut ip_workspace)
+                        .unwrap(),
+                    active,
+                );
+                plan.forward_in_place(&mut array, &mut ip_workspace)
+                    .unwrap();
+                check_active_timing(
+                    &plan
+                        .backward_in_place_with_timing(&mut array, &mut ip_workspace)
+                        .unwrap(),
+                    active,
+                );
+            }
+
+            for (transforms, active) in [
+                (
+                    [
+                        AxisTransform::Rfft,
+                        AxisTransform::None,
+                        AxisTransform::None,
+                    ],
+                    1,
+                ),
+                (
+                    [AxisTransform::None, AxisTransform::Fft, AxisTransform::Rfft],
+                    2,
+                ),
+                (
+                    [
+                        AxisTransform::Fft,
+                        AxisTransform::Rfft,
+                        AxisTransform::R2r(pencil_fft::AxisR2rKind::Dht),
+                    ],
+                    3,
+                ),
+            ] {
+                let plan = MixedR2cPlan::<f64, 3, 1>::from_shape_with_layout(
+                    Arc::clone(topology),
+                    [4, 5, 6],
+                    ExtraShape::scalar(),
+                    transforms,
+                    layout,
+                )
+                .unwrap();
+                let input = plan.allocate_input().unwrap();
+                let mut output = plan.allocate_output().unwrap();
+                let mut workspace = plan.allocate_workspace().unwrap();
+                check_active_timing(
+                    &plan
+                        .forward_with_timing(&input, &mut output, &mut workspace)
+                        .unwrap(),
+                    active,
+                );
+                let mut inverse = plan.allocate_input().unwrap();
+                check_active_timing(
+                    &plan
+                        .inverse_with_timing(&output, &mut inverse, &mut workspace)
+                        .unwrap(),
+                    active,
+                );
+                let mut backward = plan.allocate_input().unwrap();
+                check_active_timing(
+                    &plan
+                        .backward_with_timing(&output, &mut backward, &mut workspace)
+                        .unwrap(),
+                    active,
+                );
+                let mut array = plan.allocate_in_place().unwrap();
+                let mut ip_workspace = plan.allocate_in_place_workspace().unwrap();
+                check_active_timing(
+                    &plan
+                        .forward_in_place_with_timing(&mut array, &mut ip_workspace)
+                        .unwrap(),
+                    active,
+                );
+                check_active_timing(
+                    &plan
+                        .inverse_in_place_with_timing(&mut array, &mut ip_workspace)
+                        .unwrap(),
+                    active,
+                );
+                plan.forward_in_place(&mut array, &mut ip_workspace)
+                    .unwrap();
+                check_active_timing(
+                    &plan
+                        .backward_in_place_with_timing(&mut array, &mut ip_workspace)
+                        .unwrap(),
+                    active,
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn mixed_timing_overlap_mpi_1_4_6() {
     let universe = mpi::initialize().expect("MPI initialization failed");
@@ -383,4 +609,11 @@ fn mixed_timing_overlap_mpi_1_4_6() {
     // Empty extra dimensions exercise ranks with no owned data as well.
     c2c_case::<f64>(&topology, DistributedLayout::default(), true);
     r2c_case::<f64>(&topology, DistributedLayout::default(), 1, true);
+    owned_nonempty_extra_reuse(&topology);
+    selected_mixed_timing_cases(&topology);
+    println!(
+        "\nCM_FFT_MIXED_CASE=timing_active_length rank={} size={}",
+        topology.rank(),
+        topology.communicator().size()
+    );
 }

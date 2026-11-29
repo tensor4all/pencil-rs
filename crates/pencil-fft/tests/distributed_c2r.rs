@@ -3,7 +3,7 @@
 use std::{f64::consts::TAU, sync::Arc};
 
 use mpi::{datatype::Equivalence, traits::*};
-use pencil_array::{AxisPermutation, ExtraShape, MpiTopology, PencilArray};
+use pencil_array::{AxisPermutation, ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::{
     AxisSelection, BackendKind, C2rError, C2rPlan, Complex, DistributedLayout, FftError, FftReal,
     R2cPlan, TransposeMethod,
@@ -28,7 +28,7 @@ fn visit<T, const N: usize, const M: usize>(
     for (offset, value) in array.as_mut_slice().iter_mut().enumerate() {
         let mut linear = offset % pencil.local_len();
         let mut global = [0; N];
-        for axis in pencil.permutation().axes().iter().rev() {
+        for axis in pencil.permutation().axes() {
             let a = axis.index();
             let length = pencil.local_shape_logical()[a];
             global[a] = pencil.local_ranges()[a].start + linear % length;
@@ -143,36 +143,51 @@ fn run_case<R: Real, const N: usize, const M: usize>(
     assert_eq!(plan.output_pencil().global_shape(), &shape);
     assert_eq!(
         plan.input_pencil().decomposition().map(|a| a.index()),
-        std::array::from_fn(|a| a)
-    );
-    assert_eq!(
-        plan.output_pencil().decomposition().map(|a| a.index()),
-        std::array::from_fn(|a| a + 1)
+        std::array::from_fn(|a| N - M + a),
+        "C2R canonical input uses the default trailing decomposition"
     );
     assert_eq!(
         plan.input_pencil().permutation().axes().map(|a| a.index()),
         std::array::from_fn(|a| a)
     );
+    let mut expected_axes: Vec<_> = (0..N)
+        .rev()
+        .filter(|&axis| selection.contains(axis) && axis != reduction)
+        .collect();
+    expected_axes.push(reduction);
+    let stages = plan.stage_geometry();
     assert_eq!(
-        plan.output_pencil().permutation().axes().map(|a| a.index()),
-        std::array::from_fn(|a| if layout.permute_dims { N - 1 - a } else { a })
+        stages.iter().map(|stage| stage.axis).collect::<Vec<_>>(),
+        expected_axes,
+        "C2R runs selected non-reduction axes descending and the reduction axis last"
     );
-    for (i, stage) in plan.stage_geometry().iter().enumerate() {
-        assert_eq!(stage.axis, N - 1 - i);
-        assert_eq!(
-            stage.source.global_shape(),
-            if stage.axis >= reduction {
-                &reduced
-            } else {
-                &shape
-            }
-        );
+    let mut expected_permutation: Vec<_> = (0..N).collect();
+    if layout.permute_dims {
+        for &axis in &expected_axes {
+            let position = expected_permutation
+                .iter()
+                .position(|&current| current == axis)
+                .unwrap();
+            let target = expected_permutation.remove(position);
+            expected_permutation.insert(0, target);
+        }
+    }
+    assert_eq!(
+        plan.output_pencil()
+            .permutation()
+            .axes()
+            .map(|axis| axis.index())
+            .as_slice(),
+        expected_permutation.as_slice()
+    );
+    for stage in &stages {
+        assert_eq!(stage.source.global_shape(), &reduced);
         assert_eq!(
             stage.output.global_shape(),
-            if stage.axis > reduction {
-                &reduced
-            } else {
+            if stage.axis == reduction {
                 &shape
+            } else {
+                &reduced
             }
         );
     }
@@ -214,7 +229,7 @@ fn run_case<R: Real, const N: usize, const M: usize>(
     assert_eq!(output.as_slice(), real_before);
     check_spectrum(&mut recovered, shape, selection, 1.0 / factor);
 
-    // Existing R2C still reduces the highest selected axis and uses its old route.
+    // The standalone R2C API uses the same minimum-selected reduction contract.
     let legacy = R2cPlan::<R, N, M>::from_shape_with_selection_and_layout(
         Arc::clone(topology),
         shape,
@@ -223,6 +238,17 @@ fn run_case<R: Real, const N: usize, const M: usize>(
         layout,
     )
     .unwrap();
+    assert_eq!(legacy.output_pencil().global_shape(), &reduced);
+    assert_eq!(
+        legacy
+            .stage_geometry()
+            .iter()
+            .map(|stage| stage.axis)
+            .collect::<Vec<_>>(),
+        std::iter::once(reduction)
+            .chain((0..N).filter(|&axis| axis != reduction && selection.contains(axis)))
+            .collect::<Vec<_>>()
+    );
     let mut real = legacy.allocate_input().unwrap();
     visit(&mut real, |batch, x, value| {
         *value = R::from_f64(signal(batch, x)).unwrap()
@@ -316,6 +342,136 @@ fn mismatch<T: std::fmt::Debug>(result: Result<T, C2rError>) {
         ),
         "{result:?}"
     );
+}
+
+fn canonical_input_metadata(topology: &Arc<MpiTopology<1>>) {
+    let complex_shape = [3, 3];
+    let real_shape = [4, 3];
+    let real_len = real_shape[0];
+    let extra = ExtraShape::scalar();
+
+    // Construct the expected public C2R input independently, not from a plan getter.
+    let canonical = Pencil::new(Arc::clone(topology), complex_shape, [1]).unwrap();
+    assert_eq!(canonical.global_shape(), &complex_shape);
+    assert_eq!(
+        canonical.permutation().axes().map(|axis| axis.index()),
+        [0, 1]
+    );
+    assert_eq!(
+        canonical.decomposition().map(|axis| axis.index()),
+        [1],
+        "standalone C2R canonical input is distributed over the trailing axis"
+    );
+
+    let from_shape = C2rPlan::<f64, 2, 1>::from_shape(
+        Arc::clone(topology),
+        complex_shape,
+        real_len,
+        extra.clone(),
+    )
+    .unwrap();
+    assert!(from_shape.input_pencil().same_layout(&canonical));
+    assert_eq!(from_shape.input_pencil().global_shape(), &complex_shape);
+    assert_eq!(
+        from_shape
+            .input_pencil()
+            .permutation()
+            .axes()
+            .map(|axis| axis.index()),
+        [0, 1]
+    );
+    assert_eq!(
+        from_shape
+            .input_pencil()
+            .decomposition()
+            .map(|axis| axis.index()),
+        [1]
+    );
+
+    // The caller-constructed canonical pencil must be accepted by from_pencil.
+    let standalone =
+        C2rPlan::<f64, 2, 1>::from_pencil(Arc::clone(&canonical), real_len, extra.clone()).unwrap();
+    assert!(standalone.input_pencil().same_layout(&canonical));
+    let route = standalone.stage_geometry();
+    assert_eq!(
+        route.iter().map(|stage| stage.axis).collect::<Vec<_>>(),
+        [1, 0],
+        "standalone C2R applies selected non-reduction axes descending, then r"
+    );
+    let mut expected_output_order = vec![0, 1];
+    for axis in [1, 0] {
+        let position = expected_output_order
+            .iter()
+            .position(|&candidate| candidate == axis)
+            .unwrap();
+        let ordered_axis = expected_output_order.remove(position);
+        expected_output_order.insert(0, ordered_axis);
+    }
+    assert_eq!(
+        standalone
+            .output_pencil()
+            .permutation()
+            .axes()
+            .map(|axis| axis.index())
+            .as_slice(),
+        expected_output_order.as_slice(),
+        "C2R output permutation follows the actual [1, 0] stage route"
+    );
+    assert_eq!(standalone.output_pencil().global_shape(), &real_shape);
+
+    // Direct analytic-spectrum input and hand-computed output pin execution,
+    // independent of the paired R2C inverse route.
+    let mut complex_input = standalone.allocate_input().unwrap();
+    visit(&mut complex_input, |batch, k, value| {
+        *value = complex(spectrum(batch, k, real_shape, AxisSelection::all()));
+    });
+    let input_before = complex_input.as_slice().to_vec();
+    let mut real_output = standalone.allocate_output().unwrap();
+    let mut workspace = standalone.allocate_workspace().unwrap();
+    standalone
+        .forward(&complex_input, &mut real_output, &mut workspace)
+        .unwrap();
+    assert_eq!(complex_input.as_slice(), input_before);
+    let normalization = real_shape.iter().product::<usize>() as f64;
+    visit(&mut real_output, |batch, x, actual| {
+        close(*actual, normalization * signal(batch, x));
+    });
+
+    let paired = R2cPlan::<f64, 2, 1>::from_shape(Arc::clone(topology), real_shape, extra).unwrap();
+    assert_eq!(
+        paired
+            .output_pencil()
+            .permutation()
+            .axes()
+            .map(|axis| axis.index()),
+        [1, 0]
+    );
+    assert!(
+        !paired
+            .output_pencil()
+            .same_layout(standalone.input_pencil()),
+        "paired R2C backward consumes its recorded output route, unlike standalone C2R's canonical input"
+    );
+    let mut paired_real = paired.allocate_input().unwrap();
+    visit(&mut paired_real, |batch, x, value| {
+        *value = signal(batch, x);
+    });
+    let mut paired_spectrum = paired.allocate_output().unwrap();
+    let mut paired_recovered = paired.allocate_input().unwrap();
+    let mut paired_workspace = paired.allocate_workspace().unwrap();
+    paired
+        .forward(&paired_real, &mut paired_spectrum, &mut paired_workspace)
+        .unwrap();
+    paired
+        .backward(
+            &paired_spectrum,
+            &mut paired_recovered,
+            &mut paired_workspace,
+        )
+        .unwrap();
+    visit(&mut paired_recovered, |batch, x, actual| {
+        close(*actual, normalization * signal(batch, x));
+    });
 }
 
 fn failures(topology: &Arc<MpiTopology<1>>, native: bool) {
@@ -732,6 +888,13 @@ fn run(native: bool) {
         },
     )
     .unwrap();
+    canonical_input_metadata(&one);
+    println!();
+    println!(
+        "CM_FFT_REAL_CASE=c2r_canonical_metadata rank={} size={}",
+        world.rank(),
+        size
+    );
     matrix::<f64>(&one, &two, native);
     matrix::<f32>(&one, &two, native);
     failures(&one, native);

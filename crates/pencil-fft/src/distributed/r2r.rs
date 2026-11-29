@@ -40,11 +40,10 @@ use super::{
     AxisSelection, C2cStageTransition, Direction, DistributedLayout, FftError, FftOverlapError,
     INVALID_WORD, OPERATION_R2R_BACKWARD, OPERATION_R2R_BACKWARD_IN_PLACE, OPERATION_R2R_FORWARD,
     OPERATION_R2R_FORWARD_IN_PLACE, OPERATION_R2R_INVERSE, OPERATION_R2R_INVERSE_IN_PLACE,
-    R2rError, RouteCandidate, TransformTiming, TransposeMethod, agree_execution_descriptor_ref,
-    agree_header, agree_result, allocate_r2r_workspace_buffers, build_route, build_transitions,
-    collective_descriptor, collective_valid, descriptor_len, execute_transition,
-    execute_transition_timed, map_array_allocation, registered_pencils, validate_input,
-    validate_workspace_lengths_values,
+    R2rError, TransformTiming, TransposeMethod, agree_execution_descriptor_ref, agree_header,
+    agree_result, allocate_r2r_workspace_buffers, build_transitions, collective_descriptor,
+    collective_valid, descriptor_len, execute_transition, execute_transition_timed,
+    map_array_allocation, registered_pencils, validate_workspace_lengths_values,
 };
 #[cfg(feature = "fftw")]
 use crate::PlanOptions;
@@ -63,16 +62,18 @@ use pencil_array::{
 /// See the [crate-level compatibility and failure contract](crate#distributed-compatibility-and-failure-contract)
 /// for endpoint identity, workspace ownership, and error boundaries.
 ///
-/// `None` entries are identity stages. Discrete Hartley and mixed-axis
-/// construction is separate from this legacy API. Out-of-place overlap is
-/// available with [`Self::forward_with_overlap`], [`Self::inverse_with_overlap`],
+/// Only axes with `Some(kind)` have transform stages, in ascending logical-axis
+/// order; `None` axes are omitted. An empty selection is a no-op. Discrete
+/// Hartley construction is separate from this legacy API. Out-of-place overlap
+/// is available with [`Self::forward_with_overlap`], [`Self::inverse_with_overlap`],
 /// and [`Self::backward_with_overlap`].
 #[derive(Debug)]
 pub struct R2rPlan<T: R2rScalar, const N: usize, const M: usize> {
     core: Arc<R2rCore<T, N, M>>,
 }
 
-/// A distributed separable discrete Hartley transform plan.
+/// A distributed separable discrete Hartley transform over selected logical
+/// axes in ascending order. An empty selection is a no-op.
 ///
 /// See the [crate-level compatibility and failure contract](crate#distributed-compatibility-and-failure-contract)
 /// for endpoint identity, workspace ownership, and error boundaries.
@@ -339,12 +340,8 @@ where
         selection: AxisSelection<N>,
         layout: DistributedLayout,
     ) -> Result<Self, R2rError> {
-        let input = Pencil::new(
-            Arc::clone(&topology),
-            global_shape,
-            std::array::from_fn(|axis| axis),
-        )
-        .map_err(FftError::Pencil);
+        let input =
+            Pencil::new_default(Arc::clone(&topology), global_shape).map_err(FftError::Pencil);
         Self::construct(
             topology,
             global_shape,
@@ -363,12 +360,8 @@ where
         extra_shape: ExtraShape,
         options: PlanOptions,
     ) -> Result<Self, BackendInitError<R2rError>> {
-        let input = Pencil::new(
-            Arc::clone(&topology),
-            global_shape,
-            std::array::from_fn(|axis| axis),
-        )
-        .map_err(FftError::Pencil);
+        let input =
+            Pencil::new_default(Arc::clone(&topology), global_shape).map_err(FftError::Pencil);
         Self::construct_with_backend(
             topology,
             global_shape,
@@ -434,7 +427,7 @@ where
 
     /// Returns the canonical input pencil.
     pub fn input_pencil(&self) -> &Arc<Pencil<N, M>> {
-        &self.core.stages[0].input
+        &self.core.canonical_input
     }
 
     /// Returns the output pencil. Its permutation follows this plan's layout.
@@ -480,12 +473,7 @@ where
     pub fn with_fftw(&self, options: PlanOptions) -> Result<Self, BackendInitError<R2rError>> {
         let topology = Arc::clone(self.input_pencil().topology());
         let shape = *self.input_pencil().global_shape();
-        let input = Pencil::new(
-            Arc::clone(&topology),
-            shape,
-            std::array::from_fn(|axis| axis),
-        )
-        .map_err(FftError::Pencil);
+        let input = Pencil::new_default(Arc::clone(&topology), shape).map_err(FftError::Pencil);
         Self::construct_with_backend(
             topology,
             shape,
@@ -890,9 +878,12 @@ struct R2rStage<T: R2rScalar, const N: usize, const M: usize> {
 #[derive(Debug)]
 struct R2rCore<T: R2rScalar, const N: usize, const M: usize> {
     stages: Box<[R2rStage<T, N, M>]>,
+    initial_transition: C2cStageTransition<N, M>,
+    canonical_input: Arc<Pencil<N, M>>,
     transitions: Box<[C2cStageTransition<N, M>]>,
     extra_shape: ExtraShape,
     kinds: [Option<R2rKind>; N],
+    active_stage_count: usize,
     descriptor: Box<[u64]>,
     layout: DistributedLayout,
     embedding_len: usize,
@@ -917,7 +908,10 @@ impl<T: R2rScalar, const N: usize, const M: usize> R2rCore<T, N, M> {
 
     fn allocate_many(&self) -> Result<ManyPencilArray<T, N, M>, R2rError> {
         ManyPencilArray::from_elem(
-            registered_pencils(self.stages.iter().map(|stage| &stage.output))?,
+            registered_pencils(
+                std::iter::once(&self.canonical_input)
+                    .chain(self.stages.iter().map(|stage| &stage.output)),
+            )?,
             0,
             self.extra_shape.clone(),
             crate::r2r::r2r_zero::<T>(),
@@ -1100,12 +1094,8 @@ where
         kinds: [Option<R2rKind>; N],
         method: TransposeMethod,
     ) -> Result<Self, R2rError> {
-        let input = Pencil::new(
-            Arc::clone(&topology),
-            global_shape,
-            std::array::from_fn(|axis| axis),
-        )
-        .map_err(FftError::Pencil);
+        let input =
+            Pencil::new_default(Arc::clone(&topology), global_shape).map_err(FftError::Pencil);
         Self::construct(
             topology,
             global_shape,
@@ -1127,12 +1117,8 @@ where
         kinds: [Option<R2rKind>; N],
         layout: DistributedLayout,
     ) -> Result<Self, R2rError> {
-        let input = Pencil::new(
-            Arc::clone(&topology),
-            global_shape,
-            std::array::from_fn(|axis| axis),
-        )
-        .map_err(FftError::Pencil);
+        let input =
+            Pencil::new_default(Arc::clone(&topology), global_shape).map_err(FftError::Pencil);
         Self::construct(topology, global_shape, extra_shape, input, kinds, layout)
     }
 
@@ -1145,12 +1131,8 @@ where
         kinds: [Option<R2rKind>; N],
         options: PlanOptions,
     ) -> Result<Self, BackendInitError<R2rError>> {
-        let input = Pencil::new(
-            Arc::clone(&topology),
-            global_shape,
-            std::array::from_fn(|axis| axis),
-        )
-        .map_err(FftError::Pencil);
+        let input =
+            Pencil::new_default(Arc::clone(&topology), global_shape).map_err(FftError::Pencil);
         Self::construct_with_backend(
             topology,
             global_shape,
@@ -1164,7 +1146,7 @@ where
 
     /// Returns the canonical input pencil.
     pub fn input_pencil(&self) -> &Arc<Pencil<N, M>> {
-        &self.core.stages[0].input
+        &self.core.canonical_input
     }
 
     /// Returns the output pencil selected by this plan's layout policy.
@@ -1214,12 +1196,7 @@ where
     pub fn with_fftw(&self, options: PlanOptions) -> Result<Self, BackendInitError<R2rError>> {
         let topology = Arc::clone(self.input_pencil().topology());
         let shape = *self.input_pencil().global_shape();
-        let input = Pencil::new(
-            Arc::clone(&topology),
-            shape,
-            std::array::from_fn(|axis| axis),
-        )
-        .map_err(FftError::Pencil);
+        let input = Pencil::new_default(Arc::clone(&topology), shape).map_err(FftError::Pencil);
         Self::construct_with_backend(
             topology,
             shape,
@@ -1562,11 +1539,23 @@ where
             )));
         }
         let descriptor = collective_descriptor(communicator, descriptor, expected_len)?;
-        let input = agree_result(communicator, validate_input(input, &topology, global_shape))?;
+        let input = agree_result(
+            communicator,
+            super::validate_c2c_input(input, &topology, global_shape),
+        )?;
         agree_result(communicator, validate_kinds(global_shape, kinds))?;
+        let selection =
+            AxisSelection::from_indices((0..N).filter(|&axis| axis_kinds[axis].is_some()))
+                .map_err(|_| BackendInitError::Local(R2rError::Fft(FftError::InvalidDimensions)))?;
         let route = agree_result(
             communicator,
-            build_route(Ok(input), &topology, global_shape, layout.permute_dims),
+            super::build_c2c_route(
+                Ok(Arc::clone(&input)),
+                &topology,
+                global_shape,
+                selection,
+                layout.permute_dims,
+            ),
         )?;
         let prepared =
             prepare_r2r_stages_backend::<T, N, M>(&route, global_shape, axis_kinds, backend);
@@ -1577,28 +1566,51 @@ where
             });
         }
         let stages = prepared.expect("collective backend preflight accepted");
-
-        let (
-            transitions,
-            transpose_send_len,
-            transpose_receive_len,
-            _real_send_len,
-            _real_receive_len,
-        ) = build_transitions::<N, M>(
+        let initial_layouts = [Arc::clone(&input), Arc::clone(&route.stages[0].output)];
+        let (mut initial_transitions, initial_send, initial_receive, _, _) =
+            build_transitions::<N, M>(
+                communicator,
+                &initial_layouts,
+                &initial_layouts,
+                &[route.distributed[0]],
+                &extra_shape,
+                layout.transpose_method,
+                0,
+            )?;
+        let initial_transition =
+            initial_transitions
+                .pop()
+                .ok_or(BackendInitError::Local(R2rError::Fft(
+                    FftError::PreparationFailed,
+                )))?;
+        let (transition_layouts, _) = agree_result(
             communicator,
-            &route.stages,
-            &route.stages,
-            &route.distributed,
-            &extra_shape,
-            layout.transpose_method,
-            0,
+            super::pencil_columns(
+                route.stages.iter().map(|stage| &stage.output),
+                route.stages.iter().map(|stage| &stage.output),
+            ),
         )?;
+        let (transitions, transpose_send_len, transpose_receive_len, _, _) =
+            build_transitions::<N, M>(
+                communicator,
+                &transition_layouts,
+                &transition_layouts,
+                &route.distributed[1..],
+                &extra_shape,
+                layout.transpose_method,
+                0,
+            )?;
+        let transpose_send_len = transpose_send_len.max(initial_send);
+        let transpose_receive_len = transpose_receive_len.max(initial_receive);
         let strided_line_len = strided_r2r_line_len(&stages.stages)?;
         let core = R2rCore {
             stages: stages.stages,
+            initial_transition,
+            canonical_input: input,
             transitions: transitions.into_boxed_slice(),
             extra_shape,
             kinds,
+            active_stage_count: selection.len(),
             descriptor: descriptor.into_boxed_slice(),
             layout,
             embedding_len: stages.embedding_len,
@@ -1785,7 +1797,7 @@ fn execute_r2r_out_of_place<T: R2rScalar + Equivalence, const N: usize, const M:
     source: &PencilArray<T, N, M>,
     destination: &mut PencilArray<T, N, M>,
     workspace: &mut R2rWorkspace<T, N, M>,
-    report: Option<&mut TransformTiming<N>>,
+    mut report: Option<&mut TransformTiming<N>>,
 ) -> Result<(), R2rError> {
     execute_r2r_checked(
         core,
@@ -1793,17 +1805,23 @@ fn execute_r2r_out_of_place<T: R2rScalar + Equivalence, const N: usize, const M:
         r2r_operation(operations, direction, report.is_some()),
         || preflight(direction, source, destination, workspace),
     )?;
-    match direction {
-        Direction::Forward => execute_forward(core, source, destination, workspace, report),
+    let result = match direction {
+        Direction::Forward => {
+            execute_forward(core, source, destination, workspace, report.as_deref_mut())
+        }
         Direction::Inverse | Direction::Backward => execute_reverse(
             core,
             source,
             destination,
             workspace,
             matches!(direction, Direction::Inverse),
-            report,
+            report.as_deref_mut(),
         ),
+    };
+    if let Some(report) = report {
+        report.stages.set_active_len(core.active_stage_count);
     }
+    result
 }
 
 fn execute_r2r_in_place<T: R2rScalar + Equivalence, const N: usize, const M: usize>(
@@ -1830,23 +1848,28 @@ fn execute_r2r_in_place<T: R2rScalar + Equivalence, const N: usize, const M: usi
         Direction::Forward => super::R2rState::Output,
         Direction::Inverse | Direction::Backward => super::R2rState::Input,
     };
-    run_r2r_in_place_transaction(
-        array,
-        workspace,
-        target,
-        |array, workspace| match direction {
-            Direction::Forward => {
-                execute_forward_in_place(core, array, workspace, report.as_deref_mut())
-            }
-            Direction::Inverse | Direction::Backward => execute_reverse_in_place(
-                core,
-                array,
-                workspace,
-                matches!(direction, Direction::Inverse),
-                report,
-            ),
-        },
-    )
+    let result =
+        run_r2r_in_place_transaction(
+            array,
+            workspace,
+            target,
+            |array, workspace| match direction {
+                Direction::Forward => {
+                    execute_forward_in_place(core, array, workspace, report.as_deref_mut())
+                }
+                Direction::Inverse | Direction::Backward => execute_reverse_in_place(
+                    core,
+                    array,
+                    workspace,
+                    matches!(direction, Direction::Inverse),
+                    report.as_deref_mut(),
+                ),
+            },
+        );
+    if let Some(report) = report {
+        report.stages.set_active_len(core.active_stage_count);
+    }
+    result
 }
 
 fn execute_r2r_overlap<T: R2rScalar + Equivalence, const N: usize, const M: usize>(
@@ -1871,9 +1894,11 @@ fn execute_r2r_overlap<T: R2rScalar + Equivalence, const N: usize, const M: usiz
         || preflight(direction, source, destination, workspace),
     )
     .map_err(FftOverlapError::Operation)?;
-    let supported = core.transitions.iter().all(|transition| {
-        transition.forward.supports_overlap() && transition.backward.supports_overlap()
-    });
+    let supported = core.initial_transition.forward.supports_overlap()
+        && core.initial_transition.backward.supports_overlap()
+        && core.transitions.iter().all(|transition| {
+            transition.forward.supports_overlap() && transition.backward.supports_overlap()
+        });
     if !collective_valid(communicator, supported) {
         return Err(FftOverlapError::UnsupportedTransport);
     }
@@ -1932,24 +1957,21 @@ fn validate_kinds<const N: usize>(
 }
 
 fn prepare_r2r_stages_backend<T: R2rScalar, const N: usize, const M: usize>(
-    route: &RouteCandidate<N, M>,
+    route: &super::C2cRouteCandidate<N, M>,
     global_shape: [usize; N],
     kinds: [Option<AxisR2rKind>; N],
     backend: super::BackendChoice,
 ) -> Result<R2rPreparedStages<T, N, M>, BackendInitError<R2rError>> {
-    if route.stages.len() != N {
-        return Err(BackendInitError::Local(R2rError::Fft(
-            FftError::PreparationFailed,
-        )));
-    }
+    let required = route.stages.len();
     let mut stages = Vec::new();
-    stages
-        .try_reserve_exact(N)
-        .map_err(|_| R2rError::Fft(FftError::AllocationFailed { required: N }))?;
+    stages.try_reserve_exact(required).map_err(|_| {
+        BackendInitError::Local(R2rError::Fft(FftError::AllocationFailed { required }))
+    })?;
     let mut embedding_len = 0;
     let mut fft_scratch_len = 0;
-    for (index, pencil) in route.stages.iter().enumerate() {
-        let axis = N - 1 - index;
+    for route_stage in route.stages.iter() {
+        let axis = route_stage.axis;
+        let pencil = &route_stage.output;
         if pencil
             .decomposition()
             .iter()
@@ -2046,19 +2068,57 @@ fn execute_r2r_forward_overlap<T: R2rScalar + Equivalence, const N: usize, const
     let stage = &core.stages[0];
     workspace
         .intermediate
-        .overwrite_with(stage.output.as_ref(), |mut target| {
-            execute_local_forward(
+        .overwrite_with(core.canonical_input.as_ref(), |mut target| {
+            if target.as_mut_slice().len() != source_view.as_slice().len() {
+                return Err(FftError::PreparationFailed);
+            }
+            target
+                .as_mut_slice()
+                .copy_from_slice(source_view.as_slice());
+            Ok(())
+        })
+        .map_err(map_overwrite_error)?;
+    match &core.initial_transition.forward {
+        super::C2cTransition::PointToPoint(plan) => {
+            let callback = |data: &mut [T]| {
+                execute_local_forward_in_place(
+                    &stage.local,
+                    stage.output.as_ref(),
+                    stage.axis,
+                    data,
+                    &mut workspace.embedding_line,
+                    &mut workspace.fft_scratch,
+                    &mut workspace.line_buffer,
+                )
+            };
+            plan.execute_in_place_with_callback(
+                &mut workspace.intermediate,
+                &mut workspace.transpose,
+                callback,
+            )
+            .map_err(map_r2r_overlap)?;
+        }
+        transition => {
+            execute_transition(
+                transition,
+                &mut workspace.intermediate,
+                &mut workspace.transpose,
+            )?;
+            execute_local_forward_in_place(
                 &stage.local,
                 stage.output.as_ref(),
                 stage.axis,
-                source_view.as_slice(),
-                target.as_mut_slice(),
+                workspace
+                    .intermediate
+                    .active_view_mut()
+                    .map_err(FftError::Array)?
+                    .as_mut_slice(),
                 &mut workspace.embedding_line,
                 &mut workspace.fft_scratch,
                 &mut workspace.line_buffer,
-            )
-        })
-        .map_err(map_overwrite_error)?;
+            )?;
+        }
+    }
     for (index, transition) in core.transitions.iter().enumerate() {
         let stage = &core.stages[index + 1];
         let super::C2cTransition::PointToPoint(plan) = &transition.forward else {
@@ -2180,6 +2240,11 @@ fn execute_r2r_reverse_overlap<T: R2rScalar + Equivalence, const N: usize, const
         )
         .map_err(map_r2r_overlap)?;
     }
+    execute_transition(
+        &core.initial_transition.backward,
+        &mut workspace.intermediate,
+        &mut workspace.transpose,
+    )?;
     let active = workspace
         .intermediate
         .active_view()
@@ -2204,26 +2269,41 @@ fn execute_forward<T: R2rScalar + Equivalence, const N: usize, const M: usize>(
 ) -> Result<(), R2rError> {
     let source_view = source.view();
     let stage = &core.stages[0];
+    workspace
+        .intermediate
+        .overwrite_with(core.canonical_input.as_ref(), |mut target| {
+            if target.as_mut_slice().len() != source_view.as_slice().len() {
+                return Err(FftError::PreparationFailed);
+            }
+            target
+                .as_mut_slice()
+                .copy_from_slice(source_view.as_slice());
+            Ok(())
+        })
+        .map_err(map_overwrite_error)?;
+    execute_transition_timed(
+        &core.initial_transition.forward,
+        &mut workspace.intermediate,
+        &mut workspace.transpose,
+        None,
+        0,
+    )?;
     {
-        let intermediate = &mut workspace.intermediate;
-        let embedding_line = &mut workspace.embedding_line;
-        let fft_scratch = &mut workspace.fft_scratch;
-        intermediate
-            .overwrite_with(stage.output.as_ref(), |mut target| {
-                execute_local_forward_timed(
-                    &stage.local,
-                    stage.output.as_ref(),
-                    stage.axis,
-                    source_view.as_slice(),
-                    target.as_mut_slice(),
-                    embedding_line,
-                    fft_scratch,
-                    &mut workspace.line_buffer,
-                    &mut report,
-                    0,
-                )
-            })
-            .map_err(map_overwrite_error)?;
+        let mut active = workspace
+            .intermediate
+            .active_view_mut()
+            .map_err(FftError::Array)?;
+        execute_local_forward_in_place_timed(
+            &stage.local,
+            stage.output.as_ref(),
+            stage.axis,
+            active.as_mut_slice(),
+            &mut workspace.embedding_line,
+            &mut workspace.fft_scratch,
+            &mut workspace.line_buffer,
+            &mut report,
+            0,
+        )?;
     }
     let last = core.stages.len() - 1;
     for index in 0..core.transitions.len() {
@@ -2270,6 +2350,16 @@ fn execute_forward<T: R2rScalar + Equivalence, const N: usize, const M: usize>(
                 index + 1,
             )?;
         }
+    }
+    if core.transitions.is_empty() {
+        let active = workspace
+            .intermediate
+            .active_view()
+            .map_err(FftError::Array)?;
+        destination
+            .view_mut()
+            .as_mut_slice()
+            .copy_from_slice(active.as_slice());
     }
     Ok(())
 }
@@ -2335,25 +2425,41 @@ fn execute_reverse<T: R2rScalar + Equivalence, const N: usize, const M: usize>(
             )?;
         }
     }
-    let stage = &core.stages[0];
+    if last > 0 {
+        let stage = &core.stages[0];
+        let mut active = workspace
+            .intermediate
+            .active_view_mut()
+            .map_err(FftError::Array)?;
+        execute_local_reverse_in_place_timed(
+            &stage.local,
+            stage.input.as_ref(),
+            stage.axis,
+            active.as_mut_slice(),
+            &mut workspace.embedding_line,
+            &mut workspace.fft_scratch,
+            &mut workspace.line_buffer,
+            normalize,
+            &mut report,
+            0,
+        )?;
+    }
+    execute_transition_timed(
+        &core.initial_transition.backward,
+        &mut workspace.intermediate,
+        &mut workspace.transpose,
+        None,
+        0,
+    )?;
     let active = workspace
         .intermediate
         .active_view()
         .map_err(FftError::Array)?;
-    let mut destination_view = destination.view_mut();
-    execute_local_reverse_timed(
-        &stage.local,
-        stage.input.as_ref(),
-        stage.axis,
-        active.as_slice(),
-        destination_view.as_mut_slice(),
-        &mut workspace.embedding_line,
-        &mut workspace.fft_scratch,
-        &mut workspace.line_buffer,
-        normalize,
-        &mut report,
-        0,
-    )
+    destination
+        .view_mut()
+        .as_mut_slice()
+        .copy_from_slice(active.as_slice());
+    Ok(())
 }
 
 fn execute_forward_in_place<T: R2rScalar + Equivalence, const N: usize, const M: usize>(
@@ -2362,6 +2468,13 @@ fn execute_forward_in_place<T: R2rScalar + Equivalence, const N: usize, const M:
     workspace: &mut R2rInPlaceWorkspace<T, N, M>,
     mut report: Option<&mut TransformTiming<N>>,
 ) -> Result<(), R2rError> {
+    execute_transition_timed(
+        &core.initial_transition.forward,
+        &mut array.array,
+        &mut workspace.transpose,
+        None,
+        0,
+    )?;
     {
         let stage = &core.stages[0];
         let mut active = array.array.active_view_mut().map_err(FftError::Array)?;
@@ -2449,6 +2562,13 @@ fn execute_reverse_in_place<T: R2rScalar + Equivalence, const N: usize, const M:
             index,
         )?;
     }
+    execute_transition_timed(
+        &core.initial_transition.backward,
+        &mut array.array,
+        &mut workspace.transpose,
+        None,
+        0,
+    )?;
     Ok(())
 }
 
@@ -2976,11 +3096,11 @@ fn validate_r2r_out_of_place<T: R2rScalar, const N: usize, const M: usize>(
     if !Arc::ptr_eq(&workspace.core, core) {
         return Err(FftError::WorkspaceMismatch.into());
     }
-    let input = &core.stages[0].input;
+    let input = &core.canonical_input;
     let output = &core
         .stages
         .last()
-        .expect("distributed R2R has at least two stages")
+        .expect("distributed R2R has at least one stage")
         .output;
     let (expected_source, expected_destination) = match direction {
         Direction::Forward => (input, output),
@@ -3017,10 +3137,11 @@ fn validate_r2r_out_of_place<T: R2rScalar, const N: usize, const M: usize>(
         .intermediate
         .active_pencil()
         .map_err(FftError::Array)?;
-    if !core
-        .stages
-        .iter()
-        .any(|stage| active.same_layout(stage.output.as_ref()))
+    if !active.same_layout(core.canonical_input.as_ref())
+        && !core
+            .stages
+            .iter()
+            .any(|stage| active.same_layout(stage.output.as_ref()))
     {
         return Err(FftError::WorkspaceMismatch.into());
     }
@@ -3055,7 +3176,7 @@ fn validate_r2r_in_place<T: R2rScalar, const N: usize, const M: usize>(
         return Err(FftError::ExtraShapeMismatch.into());
     }
     let expected = match direction {
-        Direction::Forward => &core.stages[0].input,
+        Direction::Forward => &core.canonical_input,
         Direction::Inverse | Direction::Backward => {
             &core
                 .stages
@@ -3138,6 +3259,8 @@ mod tests {
     use pencil_array::{ExtraShape, MpiTopology};
 
     use super::*;
+
+    mod in_place_safety;
 
     fn assert_poisoned(
         plan: &R2rPlan<f64, 2, 1>,
@@ -3558,121 +3681,6 @@ mod tests {
             .get_or_init(|| std::sync::Mutex::new(()))
             .lock()
             .unwrap();
-        let universe = mpi::initialize().expect("MPI initialization failed");
-        let world = universe.world();
-        assert_eq!(world.size(), 1, "run this unit test with one MPI rank");
-        let topology = MpiTopology::<1>::new(&world, [1]).unwrap();
-
-        for method in [TransposeMethod::AllToAllv, TransposeMethod::PointToPoint] {
-            let plan = R2rPlan::<f64, 2, 1>::from_shape_with_method(
-                Arc::clone(&topology),
-                [2, 3],
-                ExtraShape::scalar(),
-                [Some(R2rKind::DctII), Some(R2rKind::DstIII)],
-                method,
-            )
-            .unwrap();
-
-            let mut short_array = plan.allocate_in_place().unwrap();
-            let mut short_workspace = plan.allocate_in_place_workspace().unwrap();
-            short_workspace.embedding_line.clear();
-            let array_before = format!("{short_array:?}");
-            let workspace_before = format!("{short_workspace:?}");
-            let short_result = plan.forward_in_place(&mut short_array, &mut short_workspace);
-            assert!(
-                matches!(
-                    &short_result,
-                    Err(R2rError::Fft(FftError::WorkspaceTooSmall { .. }))
-                ),
-                "short workspace result: {short_result:?}"
-            );
-            assert_eq!(short_array.state(), super::super::R2rState::Input);
-            assert_eq!(format!("{short_array:?}"), array_before);
-            assert_eq!(format!("{short_workspace:?}"), workspace_before);
-
-            for panic_failure in [false, true] {
-                let mut array = plan.allocate_in_place().unwrap();
-                let mut workspace = plan.allocate_in_place_workspace().unwrap();
-                let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    run_r2r_in_place_transaction(
-                        &mut array,
-                        &mut workspace,
-                        super::super::R2rState::Output,
-                        |array, workspace| {
-                            assert_eq!(array.state(), super::super::R2rState::Poisoned);
-                            array.array.active_view_mut().unwrap().as_mut_slice()[0] = 7.0;
-                            workspace.embedding_line[0].re = 9.0;
-                            if panic_failure {
-                                panic!("R2R in-place test panic after start");
-                            }
-                            Err(FftError::PreparationFailed.into())
-                        },
-                    )
-                }));
-                if panic_failure {
-                    assert!(result.is_err());
-                } else {
-                    assert!(matches!(
-                        result,
-                        Ok(Err(R2rError::Fft(FftError::PreparationFailed)))
-                    ));
-                }
-                assert_poisoned(&plan, &mut array, &mut workspace);
-            }
-
-            let mut forward_plan = R2rPlan::<f64, 2, 1>::from_shape_with_method(
-                Arc::clone(&topology),
-                [2, 3],
-                ExtraShape::scalar(),
-                [Some(R2rKind::DctII), Some(R2rKind::DstIII)],
-                method,
-            )
-            .unwrap();
-            Arc::get_mut(&mut forward_plan.core)
-                .unwrap()
-                .stages
-                .last_mut()
-                .unwrap()
-                .local = R2rLocal::Transform(LocalR2rPlan::new(4, R2rKind::DctII).unwrap());
-            let mut forward_array = forward_plan.allocate_in_place().unwrap();
-            let mut forward_workspace = forward_plan.allocate_in_place_workspace().unwrap();
-            assert!(matches!(
-                forward_plan.forward_in_place(&mut forward_array, &mut forward_workspace),
-                Err(R2rError::LocalR2r(LocalR2rError::NonIntegralBatch))
-            ));
-            assert_poisoned(&forward_plan, &mut forward_array, &mut forward_workspace);
-
-            let mut backward_plan = R2rPlan::<f64, 2, 1>::from_shape_with_method(
-                Arc::clone(&topology),
-                [2, 3],
-                ExtraShape::scalar(),
-                [Some(R2rKind::DctII), Some(R2rKind::DstIII)],
-                method,
-            )
-            .unwrap();
-            Arc::get_mut(&mut backward_plan.core)
-                .unwrap()
-                .stages
-                .first_mut()
-                .unwrap()
-                .local = R2rLocal::Transform(LocalR2rPlan::new(4, R2rKind::DctII).unwrap());
-            let mut backward_array = backward_plan.allocate_in_place().unwrap();
-            backward_array
-                .array
-                .overwrite_with(backward_plan.output_pencil().as_ref(), |mut view| {
-                    view.as_mut_slice().fill(1.0);
-                    Ok::<_, ()>(())
-                })
-                .unwrap();
-            backward_array.state = super::super::R2rState::Output;
-            let mut backward_workspace = backward_plan.allocate_in_place_workspace().unwrap();
-            assert!(matches!(
-                backward_plan.backward_in_place(&mut backward_array, &mut backward_workspace),
-                Err(R2rError::LocalR2r(LocalR2rError::NonIntegralBatch))
-            ));
-            assert_poisoned(&backward_plan, &mut backward_array, &mut backward_workspace);
-
-            dht_public_in_place_error_contracts(&topology, method);
-        }
+        in_place_safety::run();
     }
 }

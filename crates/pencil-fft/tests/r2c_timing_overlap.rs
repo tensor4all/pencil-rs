@@ -58,13 +58,33 @@ where
         },
     )
     .unwrap();
+    assert_eq!(
+        plan.stage_geometry()
+            .iter()
+            .map(|stage| stage.axis)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
     let check = |timing: &pencil_fft::TransformTiming<4>| {
-        assert_eq!(timing.stages.map(|stage| stage.fft_calls), [0, 0, 1, 1]);
+        assert_eq!(timing.stages.len(), 2, "only selected axes have stages");
         assert_eq!(
-            timing.stages.map(|stage| stage.transition_calls),
-            [1, 1, 1, 0]
+            timing
+                .stages
+                .iter()
+                .map(|stage| stage.fft_calls)
+                .collect::<Vec<_>>(),
+            [1, 1]
         );
-        for stage in timing.stages {
+        // The only route transition between the two selected stages is owned by stage 0.
+        assert_eq!(
+            timing
+                .stages
+                .iter()
+                .map(|stage| stage.transition_calls)
+                .collect::<Vec<_>>(),
+            [1, 0]
+        );
+        for stage in &timing.stages {
             assert_eq!(stage.total, stage.fft + stage.transpose);
         }
     };
@@ -115,20 +135,11 @@ where
     }
 }
 
-fn expected_fft_calls<R: Real>(plan: &R2cPlan<R, 3, 1>, selection: AxisSelection<3>) -> [u64; 3]
+fn expected_fft_calls<R: Real>(_plan: &R2cPlan<R, 3, 1>, selection: AxisSelection<3>) -> Vec<u64>
 where
     Complex<R>: mpi::datatype::Equivalence,
 {
-    // One record is a phase invocation, not one record per line.  This remains
-    // one on an empty rank and with a zero-sized extra shape.
-    let boundary = plan
-        .stage_geometry()
-        .iter()
-        .position(|stage| selection.contains(stage.axis))
-        .unwrap();
-    // Real-prefix identities are not invoked. Complex-tail identity stages
-    // still invoke the local transform helper (copy/no-op), which is measured.
-    std::array::from_fn(|stage_index| u64::from(stage_index >= boundary))
+    vec![1; (0..3).filter(|&axis| selection.contains(axis)).count()]
 }
 
 fn assert_timing<R: Real>(
@@ -140,13 +151,17 @@ fn assert_timing<R: Real>(
 {
     assert!(timing.total >= timing.stages.iter().map(|stage| stage.total).sum());
     let expected = expected_fft_calls(plan, selection);
+    assert_eq!(timing.stages.len(), expected.len());
     for (index, stage) in timing.stages.iter().enumerate() {
         assert_eq!(
             stage.fft_calls, expected[index],
             "stage {index} FFT call count"
         );
         assert_eq!(stage.total, stage.fft + stage.transpose);
-        assert_eq!(stage.transition_calls, u64::from(index + 1 < 3));
+        assert_eq!(
+            stage.transition_calls,
+            u64::from(index + 1 < expected.len())
+        );
     }
 }
 
@@ -254,7 +269,7 @@ where
     }
 
     // Boundary regressions: the real stage may be the first or last route stage.
-    for indices in [[2usize], [0usize]] {
+    for indices in [[0usize], [1usize], [2usize]] {
         let selected = AxisSelection::from_indices(indices).unwrap();
         let boundary_plan = R2cPlan::<R, 3, 1>::from_shape_with_selection_and_layout(
             Arc::clone(topology),
@@ -311,7 +326,7 @@ where
         boundary_plan
             .backward_with_overlap(&destination, &mut overlap_backward, &mut boundary_workspace)
             .unwrap();
-        let backward_scale = if indices[0] == 2 { 6.0 } else { 4.0 };
+        let backward_scale = [4.0, 5.0, 6.0][indices[0]];
         for (actual, expected) in overlap_backward.as_slice().iter().zip(&original) {
             assert!(R::error(*actual - *expected * R::make(backward_scale)) < eps * 40.0);
         }
@@ -350,14 +365,16 @@ fn assert_analytic_forward<R: Real, const M: usize>(
     output: &pencil_array::PencilArray<Complex<R>, 3, M>,
 ) {
     let shape = [4usize, 5, 6];
+    let output_shape = *output.pencil().global_shape();
+    assert_eq!(output_shape, [3, 5, 6]);
     let eps = if std::mem::size_of::<R>() == 4 {
         3e-3
     } else {
         2e-10
     };
-    for i in 0..shape[0] {
-        for j in 0..shape[1] {
-            for k in 0..(shape[2] / 2 + 1) {
+    for i in 0..output_shape[0] {
+        for j in 0..output_shape[1] {
+            for k in 0..output_shape[2] {
                 let mut expected = (0.0, 0.0);
                 for x in 0..shape[0] {
                     for y in 0..shape[1] {

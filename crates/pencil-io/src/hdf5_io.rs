@@ -177,15 +177,17 @@ fn named_dataset_link<const N: usize, const M: usize>(
     }
 }
 
-const GROUP_NAME: &[u8] = b"/pencil_io_v1\0";
+const GROUP_NAME: &[u8] = b"/pencil_io_v4\0";
 const DATASET_NAME: &[u8] = b"data\0";
-const NAMED_GROUP: &[u8] = b"/pencil_io_named_v1\0";
+const NAMED_GROUP: &[u8] = b"/pencil_io_named_v4\0";
 const NAME_ATTR: &[u8] = b"pencil_io_original_name\0";
 
 /// Writes one view collectively with the optional parallel HDF5 backend.
 ///
-/// The dataset is `/pencil_io_v1/data`. Its dimensions are logical
-/// `[extra..., spatial...]`, and its HDF5 datatype is explicit little-endian;
+/// The dataset is `/pencil_io_v4/data`. Its native HDF5 C-order dimensions
+/// reverse the logical `[spatial..., extra...]` axes once, so the payload stays
+/// logical column-major with the first spatial axis fastest while the shape
+/// attributes keep logical order. Its HDF5 datatype is explicit little-endian;
 /// complex values use a packed compound with fields `r` and `i`.
 ///
 /// The call is collective and must not overlap another operation on the
@@ -853,7 +855,7 @@ where
     )
 }
 
-/// Reads the version-1 HDF5 dataset collectively without modifying the destination on failure.
+/// Reads the version-4 HDF5 dataset collectively without modifying the destination on failure.
 pub fn read_hdf5<P, T, const N: usize, const M: usize>(
     path: P,
     view: PencilArrayViewMut<'_, T, N, M>,
@@ -1123,9 +1125,10 @@ struct Hdf5Resources {
 fn configure_chunks(
     comm: &mpi::topology::CartesianCommunicator,
     settings: Hdf5Settings<'_>,
+    chunks: Option<&[usize]>,
     resources: &mut Hdf5Resources,
 ) -> Result<(), IoError> {
-    let Some(chunks) = settings.chunks else {
+    let Some(chunks) = chunks else {
         return Ok(());
     };
     let (dcpl, error) = local_handle_phase(
@@ -1491,9 +1494,22 @@ fn create_type_and_space_handles(
         return Err(error);
     }
 
+    // The public chunk shape is logical and the native HDF5 C order reverses
+    // every logical axis. Reverse once here and drive both the dataspace
+    // maxima and the dataset-creation chunk list from the same native slice.
+    let mut native_chunks = [0usize; crate::MAX_PROTOCOL_RANK];
+    if let Some(chunks) = settings.chunks {
+        for (slot, &value) in native_chunks[..chunks.len()]
+            .iter_mut()
+            .zip(chunks.iter().rev())
+        {
+            *slot = value;
+        }
+    }
+    let native_chunks = settings.chunks.map(|chunks| &native_chunks[..chunks.len()]);
     let (dataspace, error) = local_handle_phase(
         comm,
-        match settings.chunks {
+        match native_chunks {
             Some(chunks) => native::dataspace_chunked(&layout.global, chunks),
             None => native::dataspace_simple(&layout.global),
         },
@@ -1504,7 +1520,7 @@ fn create_type_and_space_handles(
         return Err(error);
     }
 
-    configure_chunks(comm, settings, resources)
+    configure_chunks(comm, settings, native_chunks, resources)
 }
 
 fn create_transfer_plist(
@@ -2691,13 +2707,16 @@ fn build_layout<const N: usize>(
                 requested: rank * std::mem::size_of::<hsize_t>(),
             })?;
     }
-    for &extent in extra {
+    // HDF5 C order runs the last dataspace axis fastest, while the logical
+    // payload is `[spatial..., extra...]` column-major. Reverse every logical
+    // axis once so the native dimensions and hyperslab describe that payload.
+    for &extent in extra.iter().rev() {
         global_dims.push(to_hsize(extent)?);
         local_dims.push(to_hsize(extent)?);
         starts.push(0);
         block.push(to_hsize(extent)?);
     }
-    for axis in 0..N {
+    for axis in (0..N).rev() {
         global_dims.push(to_hsize(global[axis])?);
         local_dims.push(to_hsize(local[axis])?);
         starts.push(to_hsize(ranges[axis].start)?);
@@ -3001,9 +3020,10 @@ pub(crate) fn inspect_catalog(
                 )
                 .is_ok();
                 catalog_valid(comm, shape_ok, "HDF5 catalog shape or provenance")?;
-                let expected_result: Result<Vec<hsize_t>, _> = extra
+                let expected_result: Result<Vec<hsize_t>, _> = global
                     .iter()
-                    .chain(global.iter())
+                    .chain(extra.iter())
+                    .rev()
                     .map(|&x| hsize_t::try_from(x))
                     .collect();
                 catalog_valid(

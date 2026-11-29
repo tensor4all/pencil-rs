@@ -4,16 +4,35 @@ MPI-distributed pencil arrays, Cartesian decompositions, local views, global
 collectives, and Alltoallv or point-to-point transposes. This crate provides the
 array layer; it does not depend on FFT or I/O crates.
 
-Requires Rust 1.96 or newer. Enable the `system` feature (rsmpi-rt 0.9.0's backend, as in `tenferro-mpi`); it needs a native MPI installation
+Requires Rust 1.96 or newer. The default `system` feature selects rsmpi-rt
+0.9.0's system backend (as in `tenferro-mpi`); it needs a native MPI installation
 (including headers and `mpicc`) and libclang for MPI bindings. Build and run
 against the same MPI implementation. Julia, FFTW, HDF5, and GPUs are not required.
-See [Choosing the MPI backend](https://github.com/nogaki/pencil-rs#choosing-the-mpi-backend); there is no `runtime` backend yet.
+See [Choosing the MPI backend](https://github.com/tensor4all/pencil-rs#choosing-the-mpi-backend); there is no `runtime` backend yet.
 
 Initialize MPI before constructing topologies. Every participating rank must
 enter collective construction, transpose, and global reduction operations in
 the same order with compatible descriptors. Coordinate local allocation or
 validation failures before entering the next collective. Drop MPI-owned objects
 before MPI finalization. See the API documentation for individual contracts.
+
+## Column-major storage contract
+
+Array logical shapes are `[spatial..., extra...]`; physical memory shapes are
+`[permuted spatial..., extra...]`, with the first physical axis varying fastest.
+For each extra index, its spatial block is contiguous; extra indices themselves
+use column-major order and are not permuted or distributed. `pencil.permutation()`
+only permutes spatial axes. `Pencil::new_default` distributes the trailing `M`
+spatial axes while preserving the topology grid and rank order.
+
+`from_vec`, `as_slice`, external views, `ManyPencilArray`, transpose payloads,
+and `gather` use this compact column-major contract. This is a breaking layout
+change; arbitrary-stride views and a row-major compatibility mode are not
+provided. The workspace migration is complete for the supported storage paths:
+`pencil-fft`'s distributed routes, the format-8 Julia reference fixtures, and
+`pencil-io`'s v4 single-dataset and named payloads use the same logical
+contract; the rank-contiguous v4 format stores physical-order blocks, and the
+native HDF5 boundary reverses the logical axes once for its C-order dataspace.
 
 ## Affine spatial remapping
 
