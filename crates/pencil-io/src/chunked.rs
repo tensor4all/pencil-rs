@@ -1,6 +1,8 @@
 //! Rank-ordered physical blocks, not the canonical logical MPI format.
-//! Reads require exactly the writer's grid, rank mapping, decomposition and
-//! permutation. Files are create-exclusive; concurrent access is unsupported.
+//! The current file framing is v4 (`PNCHUNK4`); the internal namespace and
+//! opcodes are unchanged. Reads require exactly the writer's grid, rank
+//! mapping, decomposition and permutation. Files are create-exclusive;
+//! concurrent access is unsupported.
 use crate::mpi_io::{
     FileGuard, abort_unrecoverable, aggregate_cleanup_result, agree_mpi_preparation, agree_phase,
     checked_local_byte_count, collective_state, descriptor_agreement, duplicate_comm, finish_comm,
@@ -15,8 +17,8 @@ use mpi::{topology::CartesianCommunicator, traits::*};
 use pencil_array::{PencilArrayView, PencilArrayViewMut, partition_range};
 use std::{ffi::CString, path::Path};
 
-const MAGIC: &[u8; 8] = b"PNCHUNK3";
-const VERSION: u64 = 3;
+const MAGIC: &[u8; 8] = b"PNCHUNK4";
+const VERSION: u64 = 4;
 const NAMESPACE: u64 = 0x504e43484e4b0003;
 const PREFIX: usize = 96;
 fn invalid() -> IoError {

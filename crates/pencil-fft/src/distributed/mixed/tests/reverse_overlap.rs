@@ -132,8 +132,8 @@ where
     Complex<R>: Equivalence,
 {
     for real_len in [7, 8] {
-        // Execution runs right-to-left: real DCT-IV precedes RFFT;
-        // only the complex DHT contributes depth/factor. Identities on both sides.
+        // The RFFT is the first mixed stage; both DHT and DCT-IV are complex
+        // suffix transforms and contribute to the reverse endpoint policy.
         let plan = MixedR2cPlan::<R, 5, 2>::from_shape_with_layout(
             Arc::clone(topology),
             [6, 12, real_len, 8, 6],
@@ -153,14 +153,21 @@ where
             #[cfg(feature = "fftw")]
             BackendChoice::Fftw(options) => plan.with_fftw(options).unwrap(),
         };
-        assert_eq!(mixed_endpoint_policy(&plan.core).unwrap(), (7.0, 12.0));
+        // DHT n=12 contributes ceil(log2(12))+2=6 and factor 12;
+        // DCT-IV n=8 contributes ceil(log2(64))+2=8 and factor 16.
+        // Thus D=1+6+8=15 and P=12*16=192; RFFT and identities are excluded.
+        assert_eq!(mixed_endpoint_policy(&plan.core).unwrap(), (15.0, 192.0));
+        assert_eq!(
+            plan.core.raw_absolute_threshold,
+            128.0 * <R as crate::private::Sealed>::pencil_fft_min_subnormal_f64() * 15.0 * 192.0
+        );
         let pencil = &plan.core.stages[plan.core.real_stage_index].output;
         let stride = memory_stride(pencil, 2).unwrap();
         let local_len = pencil.local_len();
         let reduced = real_len / 2 + 1;
         for normalize in [true, false] {
             for batch in 0..2 {
-                endpoint_threshold_probes(&plan, &[batch], normalize, 7.0, 12.0);
+                endpoint_threshold_probes(&plan, &[batch], normalize, 15.0, 192.0);
                 for bin in [0, reduced - 1] {
                     // Huge clean other planes/batches must not mask this plane's error.
                     let mut data =
@@ -549,6 +556,120 @@ fn native_endpoint_policy_contract() {
     batched_endpoint_contract::<f64>(&topology, backend);
 }
 
+fn detached_owner_panic_contract(topology: &Arc<MpiTopology<1>>) {
+    for method in [TransposeMethod::AllToAllv, TransposeMethod::PointToPoint] {
+        for permute_dims in [false, true] {
+            let plan = MixedR2cPlan::<f64, 3, 1>::from_shape_with_layout(
+                Arc::clone(topology),
+                [4, 5, 6],
+                ExtraShape::scalar(),
+                [
+                    AxisTransform::Fft,
+                    AxisTransform::Rfft,
+                    AxisTransform::R2r(AxisR2rKind::Dht),
+                ],
+                DistributedLayout {
+                    transpose_method: method,
+                    permute_dims,
+                },
+            )
+            .unwrap();
+
+            let mut array = plan.allocate_in_place().unwrap();
+            let mut workspace = plan.allocate_in_place_workspace().unwrap();
+            panic_after_forward_detach_for_r2c_test(&mut array);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                plan.forward_in_place(&mut array, &mut workspace)
+            }));
+            assert!(
+                result.is_err(),
+                "forward owner-detachment panic was not injected"
+            );
+            assert_eq!(array.state(), crate::R2cState::Poisoned);
+            assert!(matches!(
+                array.real_view(),
+                Err(MixedError::Fft(FftError::Array(ArrayError::Poisoned)))
+            ));
+            assert!(matches!(
+                array.complex_view(),
+                Err(MixedError::Fft(FftError::Array(ArrayError::Poisoned)))
+            ));
+            topology.communicator().barrier();
+
+            let mut array = plan.allocate_in_place().unwrap();
+            let mut workspace = plan.allocate_in_place_workspace().unwrap();
+            plan.forward_in_place(&mut array, &mut workspace).unwrap();
+            panic_after_reverse_detach_for_r2c_test(&mut array);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                plan.inverse_in_place(&mut array, &mut workspace)
+            }));
+            assert!(
+                result.is_err(),
+                "reverse owner-detachment panic was not injected"
+            );
+            assert_eq!(array.state(), crate::R2cState::Poisoned);
+            assert!(matches!(
+                array.real_view(),
+                Err(MixedError::Fft(FftError::Array(ArrayError::Poisoned)))
+            ));
+            assert!(matches!(
+                array.complex_view(),
+                Err(MixedError::Fft(FftError::Array(ArrayError::Poisoned)))
+            ));
+            topology.communicator().barrier();
+        }
+    }
+}
+
+// A single RFFT as the last axis needs the initial real redistribution before
+// the transform. The overlap route must run that RFFT inside the receive-side
+// P2P callback instead of waiting for every send to drain first.
+fn forward_initial_rfft_callback(topology: &Arc<MpiTopology<1>>) {
+    let plan = MixedR2cPlan::<f64, 3, 1>::from_shape_with_layout(
+        Arc::clone(topology),
+        [4, 4, 12],
+        ExtraShape::scalar(),
+        [
+            AxisTransform::None,
+            AxisTransform::None,
+            AxisTransform::Rfft,
+        ],
+        DistributedLayout {
+            transpose_method: TransposeMethod::PointToPoint,
+            permute_dims: false,
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            plan.core.initial_transition.forward,
+            super::super::C2cTransition::PointToPoint(_)
+        ),
+        "single trailing RFFT must start with a real P2P redistribution"
+    );
+    let mut source = plan.allocate_input().unwrap();
+    source.as_mut_slice().fill(1.0);
+    let mut expected = plan.allocate_output().unwrap();
+    let mut expected_workspace = plan.allocate_workspace().unwrap();
+    plan.forward(&source, &mut expected, &mut expected_workspace)
+        .unwrap();
+    let mut destination = plan.allocate_output().unwrap();
+    let mut workspace = plan.allocate_workspace().unwrap();
+    CALLBACKS.with(|count| count.set(0));
+    plan.forward_with_overlap(&source, &mut destination, &mut workspace)
+        .unwrap();
+    assert_eq!(
+        CALLBACKS.with(Cell::get),
+        1,
+        "the single RFFT must run inside the initial real P2P callback"
+    );
+    assert_eq!(
+        destination.as_slice(),
+        expected.as_slice(),
+        "the callback RFFT must match the ordinary forward result"
+    );
+}
+
 #[test]
 #[ignore = "MPI must be initialized in a separate test process"]
 fn reverse_local_routes_run_callbacks_and_independent_spectrum() {
@@ -557,6 +678,9 @@ fn reverse_local_routes_run_callbacks_and_independent_spectrum() {
     let size = world.size() as usize;
     assert!(matches!(size, 1 | 4 | 6));
     let topology = pencil_array::MpiTopology::<2>::new(&world, [size, 1]).unwrap();
+    let topology_one = pencil_array::MpiTopology::<1>::new(&world, [size]).unwrap();
+    forward_initial_rfft_callback(&topology_one);
+    detached_owner_panic_contract(&topology_one);
     endpoint_contract::<f32>(&topology, BackendChoice::RustFft);
     endpoint_contract::<f64>(&topology, BackendChoice::RustFft);
     batched_endpoint_contract::<f32>(&topology, BackendChoice::RustFft);

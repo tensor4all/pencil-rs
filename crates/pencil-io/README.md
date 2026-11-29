@@ -33,7 +33,8 @@ modify the environment variable. Cargo features are additive: enabling `mpi` or
 Both serial functions take `(path, global_shape: &[usize], extra_shape: &[usize],
 buffer)` and return `Result<(), IoError>`; the buffer is `&[T]` for writing and
 `&mut [T]` for reading, with `T: IoElement`. Supply the complete buffer in
-row-major `[extra..., spatial...]` order. For example, two `[2, 3]` arrays:
+logical column-major `[spatial..., extra...]` order with the first axis fastest.
+For example, two `[2, 3]` arrays:
 
 ```rust
 use pencil_io::{IoError, read_hdf5_serial, write_hdf5_serial};
@@ -51,9 +52,16 @@ fn main() -> Result<(), IoError> {
 }
 ```
 
-The single versioned dataset `/pencil_io_v1/data` uses the same format as the
-parallel HDF5 APIs, including metadata and the commit marker. All 12 scalar
-representations are supported: `i8`/`u8`, `i16`/`u16`, `i32`/`u32`, `i64`/`u64`,
+The single versioned dataset `/pencil_io_v4/data` uses the same format as the
+parallel HDF5 APIs, including metadata and the commit marker. On disk, the
+native HDF5 C-order dataspace reverses the logical `[spatial..., extra...]`
+axes once, so the payload stays logical column-major with the first axis
+fastest while the shape attributes stay logical; chunk extents requested through
+the parallel writer options are logical and are reversed once at the native
+boundary. Parallel named datasets live under `/pencil_io_named_v4`, the session
+tree uses `/pencil_io_tree_v4`, and a collection's member count is its final
+combined extra axis. Catalogs report logical global and extra shapes. All 12
+scalar representations are supported: `i8`/`u8`, `i16`/`u16`, `i32`/`u32`, `i64`/`u64`,
 `f32`/`f64`, and `num_complex::Complex<f32>`/`Complex<f64>`. Complex values use
 little-endian `{r,i}` compound types. A returned read error preserves the entire
 destination. Writes exclusively create files; failed writes may leave a file
@@ -90,6 +98,10 @@ remain. Normal successful paths still pack the full local payload and allocate
 byte or typed staging. HDF5 and metadata-only catalogs are not subject to this
 MPI limit. See the API documentation for each wrapper error type.
 Consult the API documentation for file formats and per-operation guarantees.
+The named container and persistent-session APIs use the v4 `PIONAM04` /
+`PIOREC04` framing, and rank-contiguous files use the v4 `PNCHUNK4` framing.
+Named payloads follow the logical `[spatial..., extra...]` column-major order;
+rank-contiguous files store each rank's physical slice order.
 
 Open MPI 4.1.6 can lose collective-write payloads; update to 4.1.7 or later
 (5.0.6 or later also works) or launch with

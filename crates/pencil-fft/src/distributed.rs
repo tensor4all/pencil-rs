@@ -296,11 +296,15 @@ pub struct StageTiming {
     /// Time spent in the local transform.
     pub fft: Duration,
     /// Sum of wall-clock times for route transitions assigned to this slot.
-    /// The initial transition, when present, is assigned to slot 0.
+    /// C2C and mixed R2C report their initial transition in slot 0; the
+    /// homogeneous R2C/C2R/R2R/DHT families exclude their input/output boundary
+    /// redistributions.
     pub transpose: Duration,
     /// Number of local FFT phases included in `fft`.
     pub fft_calls: u64,
-    /// Number of route transitions included in this slot.
+    /// Number of route transitions included in this slot. C2C and mixed R2C
+    /// report their initial transition in slot 0; the homogeneous real families
+    /// exclude their input/output boundary redistributions.
     pub transition_calls: u64,
     /// Communication phases summed across this slot's route transitions.
     /// Unused phases (including phases of local-only transitions) are zero.
@@ -384,10 +388,11 @@ impl<'a, const N: usize> IntoIterator for &'a StageTimings<N> {
 
 /// Timing returned by profiled distributed transforms.
 ///
-/// For C2C, entries follow selected-axis order. A transition between route
-/// stages `i` and `i + 1` is assigned to slot `i`; the initial transition is
-/// also assigned to slot 0. Consequently a partial route can accumulate more
-/// than one transition in a slot, in both forward and inverse execution.
+/// Entries follow selected-axis order. A transition between route stages `i`
+/// and `i + 1` is assigned to slot `i`. C2C and mixed R2C also report their
+/// initial transition in slot 0; homogeneous R2C/C2R/R2R/DHT exclude their
+/// input/output boundary redistributions and report only transitions between
+/// selected stages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransformTiming<const N: usize> {
     /// One entry for each executed route stage, in route order.
@@ -1058,6 +1063,9 @@ struct C2cStageTransition<const N: usize, const M: usize> {
 struct TransformPlanCore<R: FftReal, const N: usize, const M: usize> {
     stages: Box<[TransformStage<R, N, M>]>,
     initial_transition: C2cStageTransition<N, M>,
+    canonical_input: Arc<Pencil<N, M>>,
+    initial_is_real: bool,
+    reduction_axis: usize,
     transitions: Box<[C2cStageTransition<N, M>]>,
     extra_shape: ExtraShape,
     selection: AxisSelection<N>,
@@ -1077,12 +1085,6 @@ struct TransformPlanCore<R: FftReal, const N: usize, const M: usize> {
     // Reconfigured plans reject arrays belonging to the prior core; legacy
     // constructors retain their existing layout-compatible array contract.
     strict_array_identity: bool,
-}
-
-#[derive(Debug)]
-struct RouteCandidate<const N: usize, const M: usize> {
-    stages: Box<[Arc<Pencil<N, M>>]>,
-    distributed: Box<[bool]>,
 }
 
 #[derive(Debug)]
@@ -2072,6 +2074,9 @@ where
         let core = TransformPlanCore {
             stages: stages.stages,
             initial_transition,
+            canonical_input: Arc::clone(&route.stages[0].source),
+            initial_is_real: false,
+            reduction_axis: route.stages[0].axis,
             transitions: transitions.into_boxed_slice(),
             extra_shape,
             selection,
@@ -2429,34 +2434,6 @@ fn registered_pencils<'a, const N: usize, const M: usize>(
     Ok(registered.into_boxed_slice())
 }
 
-fn validate_input<const N: usize, const M: usize>(
-    input: Result<Arc<Pencil<N, M>>, FftError>,
-    topology: &Arc<MpiTopology<M>>,
-    global_shape: [usize; N],
-) -> Result<Arc<Pencil<N, M>>, FftError> {
-    if N < 2 || M == 0 || M >= N {
-        return Err(FftError::InvalidDimensions);
-    }
-    if let Some(axis) = global_shape.iter().position(|&extent| extent == 0) {
-        return Err(FftError::Pencil(PencilError::ZeroGlobalExtent { axis }));
-    }
-    let input = input?;
-    if !Arc::ptr_eq(input.topology(), topology) {
-        return Err(FftError::PreparationFailed);
-    }
-    if input.global_shape() != &global_shape {
-        return Err(FftError::PreparationFailed);
-    }
-    let identity = std::array::from_fn(|axis| axis);
-    if input.permutation().axes().map(SpatialAxis::index) != identity {
-        return Err(FftError::InvalidInputLayout);
-    }
-    if input.decomposition().map(SpatialAxis::index) != std::array::from_fn(|axis| axis) {
-        return Err(FftError::InvalidInputLayout);
-    }
-    Ok(input)
-}
-
 fn validate_c2c_input<const N: usize, const M: usize>(
     input: Result<Arc<Pencil<N, M>>, FftError>,
     topology: &Arc<MpiTopology<M>>,
@@ -2489,14 +2466,29 @@ fn build_c2c_route<const N: usize, const M: usize>(
     selection: AxisSelection<N>,
     permute_dims: bool,
 ) -> Result<C2cRouteCandidate<N, M>, FftError> {
-    let input = validate_c2c_input(input, topology, global_shape)?;
     let mut axes = Vec::new();
     axes.try_reserve_exact(selection.len())
         .map_err(|_| FftError::AllocationFailed {
             required: selection.len(),
         })?;
     axes.extend((0..N).filter(|&axis| selection.contains(axis)));
+    build_c2c_route_ordered(input, topology, global_shape, &axes, permute_dims)
+}
 
+fn build_c2c_route_ordered<const N: usize, const M: usize>(
+    input: Result<Arc<Pencil<N, M>>, FftError>,
+    topology: &Arc<MpiTopology<M>>,
+    global_shape: [usize; N],
+    axes: &[usize],
+    permute_dims: bool,
+) -> Result<C2cRouteCandidate<N, M>, FftError> {
+    let input = validate_c2c_input(input, topology, global_shape)?;
+    let mut seen = [false; N];
+    for &axis in axes {
+        if axis >= N || std::mem::replace(&mut seen[axis], true) {
+            return Err(FftError::PreparationFailed);
+        }
+    }
     let route_len = axes.len().max(1);
     let mut stages = Vec::new();
     stages
@@ -2575,84 +2567,6 @@ fn build_c2c_route<const N: usize, const M: usize>(
         stages: stages.into_boxed_slice(),
         distributed: distributed.into_boxed_slice(),
     })
-}
-
-fn build_route<const N: usize, const M: usize>(
-    input: Result<Arc<Pencil<N, M>>, FftError>,
-    topology: &Arc<MpiTopology<M>>,
-    global_shape: [usize; N],
-    permute_dims: bool,
-) -> Result<RouteCandidate<N, M>, FftError> {
-    let input = validate_input(input, topology, global_shape)?;
-    let mut stages = Vec::new();
-    stages
-        .try_reserve_exact(N)
-        .map_err(|_| FftError::AllocationFailed { required: N })?;
-    stages.push(Arc::clone(&input));
-    let mut distributed = Vec::new();
-    distributed
-        .try_reserve_exact(N - 1)
-        .map_err(|_| FftError::AllocationFailed { required: N - 1 })?;
-
-    let mut current = input;
-    for axis in (0..N - 1).rev() {
-        let current_axes = current.permutation().axes().map(SpatialAxis::index);
-        let mut next_axes = [0usize; N];
-        let mut position = 0;
-        for value in current_axes {
-            if value != axis {
-                next_axes[position] = value;
-                position += 1;
-            }
-        }
-        next_axes[N - 1] = axis;
-
-        let mut next_decomposition = current.decomposition().map(SpatialAxis::index);
-        let is_distributed = advance_decomposition(&mut next_decomposition, axis);
-        let next_permutation = if permute_dims {
-            AxisPermutation::new(next_axes)
-                .map_err(PencilError::InvalidPermutation)
-                .map_err(FftError::Pencil)?
-        } else {
-            AxisPermutation::identity()
-        };
-        let next = current
-            .reconfigured(PencilConfig {
-                global_shape,
-                decomposition: next_decomposition,
-                permutation: next_permutation,
-            })
-            .map_err(FftError::Pencil)?;
-        debug_assert_eq!(is_distributed, !current.same_distribution(next.as_ref()));
-        distributed.push(is_distributed);
-        stages.push(Arc::clone(&next));
-        current = next;
-    }
-
-    let expected_output = std::array::from_fn(|axis| axis + 1);
-    let expected_permutation = if permute_dims {
-        std::array::from_fn(|position| N - 1 - position)
-    } else {
-        std::array::from_fn(|position| position)
-    };
-    if current.decomposition().map(SpatialAxis::index) != expected_output
-        || current.permutation().axes().map(SpatialAxis::index) != expected_permutation
-    {
-        return Err(FftError::PreparationFailed);
-    }
-    Ok(RouteCandidate {
-        stages: stages.into_boxed_slice(),
-        distributed: distributed.into_boxed_slice(),
-    })
-}
-
-fn advance_decomposition<const M: usize>(decomposition: &mut [usize; M], axis: usize) -> bool {
-    if let Some(position) = decomposition.iter().position(|&value| value == axis) {
-        decomposition[position] = axis + 1;
-        true
-    } else {
-        false
-    }
 }
 
 #[cfg(feature = "fftw")]
@@ -4405,12 +4319,17 @@ fn validate_out_of_place<R: FftReal, T, U, V, const N: usize, const M: usize>(
     if !Arc::ptr_eq(workspace_core, core) {
         return Err(FftError::WorkspaceMismatch);
     }
-    let input = &core.stages[0].input;
-    let output = &core
+    let first = &core.stages[0].input;
+    let last = &core
         .stages
         .last()
         .expect("distributed FFT has at least two stages")
         .output;
+    let (input, output) = match (core.real_stage_index, core.initial_is_real) {
+        (Some(_), true) => (&core.canonical_input, last),
+        (Some(_), false) => (first, &core.canonical_input),
+        (None, _) => (first, last),
+    };
     let (expected_source, expected_destination) = match direction {
         Direction::Forward => (input, output),
         Direction::Inverse | Direction::Backward => (output, input),
@@ -4445,7 +4364,10 @@ fn validate_out_of_place<R: FftReal, T, U, V, const N: usize, const M: usize>(
     let active = intermediate.active_pencil()?;
     if !core.stages.iter().any(|stage| {
         active.same_layout(stage.input.as_ref()) || active.same_layout(stage.output.as_ref())
-    }) {
+    }) && !(core.real_stage_index.is_some()
+        && !core.initial_is_real
+        && active.same_layout(core.canonical_input.as_ref()))
+    {
         return Err(FftError::WorkspaceMismatch);
     }
     Ok(())

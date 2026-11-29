@@ -58,8 +58,9 @@ Supporting trees: `tools/fftw-reference/` (opt-in Julia/FFTW reference oracle an
 its source-integrity check), `tools/rsmpi-rt.toml` (experimental runtime-MPI
 patch), `.github/workflows/ci.yml` (the gate), `.github/audit/` (the daily
 scheduled design/ponytail audit; Japanese prompts, files issues through
-`issues.py`). There is no `docs/` tree, no `CONTRIBUTING.md` and no separate
-rules file: `README.md` plus the crate READMEs are the documentation.
+`issues.py`). There is no `CONTRIBUTING.md` and no separate rules file: the
+API guide stays `README.md` plus the crate READMEs, and `docs/worklogs/` holds
+change and measurement records only.
 
 ## Build and test
 
@@ -130,9 +131,15 @@ new behaviour.
 ## Conventions that are contracts
 
 - Storage order is per API and documented: `pencil-array` uses logical
-  `[extra..., spatial...]` with a row-major `[extra..., permuted spatial...]`
-  buffer; `LocalC2cNdPlan` is column-major with axis 0 fastest. Do not add a
-  conversion shim: convert at the boundary that already owns the order.
+  `[spatial..., extra...]` with a compact column-major
+  `[permuted spatial..., extra...]` buffer and the first physical axis fastest;
+  `LocalC2cNdPlan` is column-major with axis 0 fastest. `pencil-io`'s single
+  MPI, named MPI, raw, and single/named HDF5 payloads are canonical logical
+  column-major (raw additionally selects native/little/big byte order);
+  `PNCHUNK4` concatenates rank-ordered physical-order blocks. Native HDF5
+  reverses every logical axis once in its C-order dataspace, which represents
+  rather than changes that logical payload. Do not add a conversion shim:
+  convert at the boundary that already owns the order.
 - Transform conventions: forward and backward are unnormalized, backward uses the
   positive sign, and `inverse` divides by the line length (the complex length for
   C2C, the original real length for R2C/C2R). Distributed plans keep the same
@@ -190,9 +197,10 @@ prerequisite updates `README.md`, and the affected crate `README.md`, in the sam
 branch. `crates/pencil-fftw/src/lib.rs` includes its README, so there it is also
 compiled documentation.
 
-There is no `docs/` tree yet. Following the shared worklog policy, a nontrivial
-multi-phase change, a non-obvious design choice or a performance experiment gets a
-record at `docs/worklogs/<theme>.md` (the directory appears with the first
-record), linked from its pull request; small fixes, and AI assistance alone, need
-none. Keep a measurement with the command, environment and versions that produced
-it instead of restating the number without them.
+The API guide stays `README.md` plus the crate READMEs; `docs/worklogs/` holds
+change and measurement records only. Following the shared worklog policy, a
+nontrivial multi-phase change, a non-obvious design choice or a performance
+experiment gets a record at `docs/worklogs/<theme>.md`, linked from its pull
+request; small fixes, and AI assistance alone, need none. Keep a measurement
+with the command, environment and versions that produced it instead of
+restating the number without them.

@@ -12,6 +12,8 @@ use pencil_io::{
     write_hdf5_serial, write_hdf5_with_options,
 };
 
+#[path = "support/hdf5_v4.rs"]
+mod hdf5_v4;
 mod support;
 use support::{
     cleanup_owned_temp_dir, owned_temp_dir, reset_file, root_read, root_status,
@@ -55,7 +57,7 @@ fn write_protocol_attrs(
     extra: &[u64],
     global: &[u64],
 ) -> Result<(), String> {
-    replace_u64_attr(dataset, "pencil_io_version", &[1])?;
+    replace_u64_attr(dataset, "pencil_io_version", &[4])?;
     replace_u64_attr(dataset, "pencil_io_commit", &[COMMIT_MARKER])?;
     replace_u64_attr(dataset, "pencil_io_n", &[2])?;
     replace_u64_attr(dataset, "pencil_io_type", &[type_code])?;
@@ -81,7 +83,7 @@ fn recreate_dataset(
     global: &[u64],
 ) -> Result<(), String> {
     let file = h5(File::open_rw(path))?;
-    let group = h5(file.group("/pencil_io_v1"))?;
+    let group = h5(file.group("/pencil_io_v4"))?;
     h5(group.unlink("data"))?;
     let dataset = match kind {
         DatasetKind::I32 => h5(group.new_dataset::<i32>().shape(shape).create("data"))?,
@@ -125,9 +127,18 @@ fn assert_hdf5_failure<C, F>(
     F: Fn(&IoError) -> bool,
 {
     let before = destination.as_slice().to_vec();
-    let error = read_hdf5(path, destination.view_mut()).expect_err("HDF5 read must fail");
-    assert!(expected(&error), "unexpected HDF5 error: {error:?}");
-    assert_eq!(destination.as_slice(), before.as_slice());
+    let read = read_hdf5(path, destination.view_mut());
+    let ok = match &read {
+        Err(error) => expected(error) && destination.as_slice() == before.as_slice(),
+        Ok(()) => false,
+    };
+    let mut all_ok = 0;
+    world.all_reduce_into(
+        &i32::from(ok),
+        &mut all_ok,
+        mpi::collective::SystemOperation::min(),
+    );
+    assert_eq!(all_ok, 1, "unexpected HDF5 result: {read:?}");
     world.barrier();
 }
 
@@ -319,12 +330,454 @@ fn issue143_rank33_cases<
     failures
 }
 
+fn all_ranks<C: CommunicatorCollectives>(world: &C, ok: bool) -> bool {
+    let mut all_ok = 0;
+    world.all_reduce_into(
+        &i32::from(ok),
+        &mut all_ok,
+        mpi::collective::SystemOperation::min(),
+    );
+    all_ok == 1
+}
+
+fn hdf5_launcher_environment_matches(
+    launcher_rank: Result<String, std::env::VarError>,
+    launcher_size: Result<String, std::env::VarError>,
+    world_rank: i32,
+    world_size: i32,
+) -> bool {
+    match (launcher_rank, launcher_size) {
+        (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => true,
+        (Ok(rank), Ok(size)) => rank
+            .parse::<i32>()
+            .ok()
+            .zip(size.parse::<i32>().ok())
+            .is_some_and(|(rank, size)| rank == world_rank && size == world_size),
+        _ => false,
+    }
+}
+
+#[test]
+fn hdf5_launcher_environment_is_optional_but_validated() {
+    use std::env::VarError;
+
+    let cases = [
+        (
+            "両env無しを許容",
+            Err(VarError::NotPresent),
+            Err(VarError::NotPresent),
+            2,
+            4,
+            true,
+        ),
+        ("正しい値の一致", Ok("2".into()), Ok("4".into()), 2, 4, true),
+        (
+            "rankのみ欠落",
+            Err(VarError::NotPresent),
+            Ok("4".into()),
+            2,
+            4,
+            false,
+        ),
+        (
+            "sizeのみ欠落",
+            Ok("2".into()),
+            Err(VarError::NotPresent),
+            2,
+            4,
+            false,
+        ),
+        (
+            "rankのparse不正",
+            Ok("two".into()),
+            Ok("4".into()),
+            2,
+            4,
+            false,
+        ),
+        (
+            "sizeのparse不正",
+            Ok("2".into()),
+            Ok("four".into()),
+            2,
+            4,
+            false,
+        ),
+        ("rank不一致", Ok("1".into()), Ok("4".into()), 2, 4, false),
+        ("size不一致", Ok("2".into()), Ok("3".into()), 2, 4, false),
+        (
+            "rankが非Unicode",
+            Err(VarError::NotUnicode("rank".into())),
+            Ok("4".into()),
+            2,
+            4,
+            false,
+        ),
+    ];
+    for (label, launcher_rank, launcher_size, world_rank, world_size, expected) in cases {
+        assert_eq!(
+            hdf5_launcher_environment_matches(launcher_rank, launcher_size, world_rank, world_size,),
+            expected,
+            "{label}"
+        );
+    }
+}
+
+fn hdf5_rank_size<C: Communicator + CommunicatorCollectives>(
+    world: &C,
+) -> Result<(i32, i32), String> {
+    let rank = world.rank();
+    let size = world.size();
+    let local = hdf5_launcher_environment_matches(
+        std::env::var("OMPI_COMM_WORLD_RANK"),
+        std::env::var("OMPI_COMM_WORLD_SIZE"),
+        rank,
+        size,
+    );
+    let mut all_ok = 0;
+    world.all_reduce_into(
+        &i32::from(local),
+        &mut all_ok,
+        mpi::collective::SystemOperation::min(),
+    );
+    if all_ok != 1 {
+        return Err(format!(
+            "Open MPI world environment disagrees with Rust MPI rank={rank} size={size}"
+        ));
+    }
+    Ok((rank, size))
+}
+
+fn root_v4_observation<C: CommunicatorCollectives>(
+    world: &C,
+    path: &Path,
+) -> Result<String, String> {
+    let prepared = if world.rank() == 0 {
+        hdf5_v4::observe_single(path).and_then(|text| {
+            let len = i32::try_from(text.len()).map_err(|error| error.to_string())?;
+            Ok((text.into_bytes(), len))
+        })
+    } else {
+        Ok((Vec::new(), 0))
+    };
+    let mut all_ok = 0;
+    world.all_reduce_into(
+        &i32::from(prepared.is_ok()),
+        &mut all_ok,
+        mpi::collective::SystemOperation::min(),
+    );
+    if all_ok != 1 {
+        return Err(prepared
+            .err()
+            .unwrap_or_else(|| "peer root observation failed".to_owned()));
+    }
+    let (mut bytes, mut len) = prepared.unwrap_or_default();
+    world.process_at_rank(0).broadcast_into(&mut len);
+    bytes.resize(len as usize, 0);
+    world.process_at_rank(0).broadcast_into(&mut bytes[..]);
+    String::from_utf8(bytes).map_err(|error| error.to_string())
+}
+
+fn parallel_hdf5_v4_geometry(
+    world: &mpi::topology::SimpleCommunicator,
+    directory: &Path,
+) -> Result<Option<String>, String> {
+    let size = usize::try_from(world.size()).map_err(|error| error.to_string())?;
+    let path = directory.join("v4-geometry.h5");
+    // Keep the preparation Arc alive through the rank agreement even on a
+    // local error path; only the library sees the clone.
+    let writer_topology =
+        MpiTopology::<3>::new(world, [size, 1, 1]).map_err(|error| error.to_string());
+    let prepared = (|| -> Result<PencilArray<i32, 3, 3>, String> {
+        let writer_topology = writer_topology
+            .as_ref()
+            .map_err(|error| error.to_string())?;
+        let writer_pencil = Pencil::<3, 3>::new_permuted(
+            writer_topology.clone(),
+            [2, 3, 5],
+            [2, 0, 1],
+            AxisPermutation::new([2, 0, 1]).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        let extra = ExtraShape::new([4, 7]).map_err(|error| error.to_string())?;
+        let mut source = PencilArray::from_elem(writer_pencil, extra, 0i32)
+            .map_err(|error| error.to_string())?;
+        let mut view = source.view_mut();
+        let ranges = view.pencil().local_ranges().clone();
+        for e0 in 0..4 {
+            for e1 in 0..7 {
+                for z in 0..ranges[2].len() {
+                    for y in 0..ranges[1].len() {
+                        for x in 0..ranges[0].len() {
+                            let global_x = ranges[0].start + x;
+                            let global_y = ranges[1].start + y;
+                            let global_z = ranges[2].start + z;
+                            let slot = view
+                                .get_local_mut(&[e0, e1], [x, y, z])
+                                .ok_or_else(|| "v4 writer local index".to_owned())?;
+                            *slot = hdf5_v4::tag_n3(e0, e1, global_x, global_y, global_z);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(source)
+    })();
+    if !all_ranks(world, prepared.is_ok()) {
+        return Err(match prepared {
+            Ok(_) => "peer v4 writer preparation failed".to_owned(),
+            Err(error) => error,
+        });
+    }
+    let source = prepared?;
+    let options = Hdf5WriteOptions::default().chunks(vec![1, 3, 2, 4, 5]);
+    let write = write_hdf5_with_options(&path, source.view(), &options);
+    let write_ok = write.is_ok();
+    if !all_ranks(world, write_ok) {
+        return Err(format!("v4 geometry write failed: {write:?}"));
+    }
+    world.barrier();
+    let actual = root_v4_observation(world, &path)?;
+    let expected = hdf5_v4::expected_single(&[2, 3, 5], &[4, 7], &[1, 3, 2, 4, 5]);
+    if actual != expected {
+        return Ok(Some(actual));
+    }
+
+    root_status(world, || {
+        let file = h5(File::open(&path))?;
+        let dataset = h5(file.dataset("/pencil_io_v4/data"))?;
+        let (dims, maxdims) = hdf5_v4::native_shape(&dataset)?;
+        if dims != [7, 4, 5, 3, 2] {
+            return Err("v4 native dims".to_owned());
+        }
+        if maxdims.as_slice() != [Some(7usize), Some(4), Some(5), Some(3), Some(2)].as_slice() {
+            return Err("v4 native maxdims".to_owned());
+        }
+        let native_chunks = hdf5_v4::dataset_chunks(&dataset)?;
+        if native_chunks != Some(vec![5, 4, 2, 3, 1]) {
+            return Err("v4 native chunks".to_owned());
+        }
+        let global = h5(dataset.attr("pencil_io_global_shape"))?
+            .read_raw::<u64>()
+            .map_err(|error| error.to_string())?;
+        let extra = h5(dataset.attr("pencil_io_extra_shape"))?
+            .read_raw::<u64>()
+            .map_err(|error| error.to_string())?;
+        if global.as_slice() != [2u64, 3, 5].as_slice() || extra.as_slice() != [4u64, 7].as_slice()
+        {
+            return Err("v4 logical attributes".to_owned());
+        }
+        let raw = h5(dataset.read_raw::<i32>())?;
+        if raw.len() != 4 * 7 * 2 * 3 * 5 {
+            return Err("v4 native payload length".to_owned());
+        }
+        for e0 in 0..4 {
+            for e1 in 0..7 {
+                for z in 0..5 {
+                    for y in 0..3 {
+                        for x in 0..2 {
+                            let index = hdf5_v4::native_index_n3(e0, e1, x, y, z);
+                            if raw.get(index) != Some(&hdf5_v4::tag_n3(e0, e1, x, y, z)) {
+                                return Err(format!("v4 native payload index {index}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        drop(dataset);
+        h5(file.close())
+    });
+    world.barrier();
+
+    let catalog = read_hdf5_catalog(&path, source.pencil().topology().communicator());
+    let catalog_ok = catalog.as_ref().is_ok_and(|entries| {
+        entries.len() == 1
+            && entries.first().is_some_and(|info| {
+                info.global_shape() == [2u64, 3, 5].as_slice()
+                    && info.extra_shape() == [4u64, 7].as_slice()
+            })
+    });
+    if !all_ranks(world, catalog_ok) {
+        return Err(format!("v4 catalog: {catalog:?}"));
+    }
+
+    let reader_topology =
+        MpiTopology::<3>::new(world, [size, 1, 1]).map_err(|error| error.to_string());
+    let reader_prepared = (|| -> Result<PencilArray<i32, 3, 3>, String> {
+        let reader_topology = reader_topology
+            .as_ref()
+            .map_err(|error| error.to_string())?;
+        let reader_pencil = Pencil::<3, 3>::new_permuted(
+            reader_topology.clone(),
+            [2, 3, 5],
+            [0, 1, 2],
+            AxisPermutation::new([1, 2, 0]).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        let extra = ExtraShape::new([4, 7]).map_err(|error| error.to_string())?;
+        PencilArray::from_elem(reader_pencil, extra, -1).map_err(|error| error.to_string())
+    })();
+    if !all_ranks(world, reader_prepared.is_ok()) {
+        return Err(match reader_prepared {
+            Ok(_) => "peer v4 reader preparation failed".to_owned(),
+            Err(error) => error,
+        });
+    }
+    let mut destination = reader_prepared?;
+    let read = read_hdf5(&path, destination.view_mut());
+    let mut values_ok = read.is_ok();
+    if values_ok {
+        let ranges = destination.pencil().local_ranges().clone();
+        for e0 in 0..4 {
+            for e1 in 0..7 {
+                for z in 0..ranges[2].len() {
+                    for y in 0..ranges[1].len() {
+                        for x in 0..ranges[0].len() {
+                            let global_x = ranges[0].start + x;
+                            let global_y = ranges[1].start + y;
+                            let global_z = ranges[2].start + z;
+                            values_ok &= destination.view().get_local(&[e0, e1], [x, y, z])
+                                == Some(&hdf5_v4::tag_n3(e0, e1, global_x, global_y, global_z));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !all_ranks(world, values_ok) {
+        return Err("v4 reader coordinates".to_owned());
+    }
+
+    let mut serial = vec![-1i32; 4 * 7 * 2 * 3 * 5];
+    root_status(world, || {
+        read_hdf5_serial::<_, i32>(&path, &[2, 3, 5], &[4, 7], &mut serial)
+            .map_err(|error| error.to_string())?;
+        let mut index = 0usize;
+        for e1 in 0..7 {
+            for e0 in 0..4 {
+                for z in 0..5 {
+                    for y in 0..3 {
+                        for x in 0..2 {
+                            if serial.get(index) != Some(&hdf5_v4::tag_n3(e0, e1, x, y, z)) {
+                                return Err(format!("v4 serial payload index {index}"));
+                            }
+                            index += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+    world.barrier();
+
+    let serial_path = directory.join("v4-geometry-serial.h5");
+    root_status(world, || {
+        let mut values = Vec::with_capacity(4 * 7 * 2 * 3 * 5);
+        for e1 in 0..7 {
+            for e0 in 0..4 {
+                for z in 0..5 {
+                    for y in 0..3 {
+                        for x in 0..2 {
+                            values.push(hdf5_v4::tag_n3(e0, e1, x, y, z));
+                        }
+                    }
+                }
+            }
+        }
+        write_hdf5_serial::<_, i32>(&serial_path, &[2, 3, 5], &[4, 7], &values)
+            .map_err(|error| error.to_string())
+    });
+    world.barrier();
+    let serial_topology =
+        MpiTopology::<3>::new(world, [size, 1, 1]).map_err(|error| error.to_string());
+    let serial_prepared = (|| -> Result<PencilArray<i32, 3, 3>, String> {
+        let reader_topology = serial_topology
+            .as_ref()
+            .map_err(|error| error.to_string())?;
+        let reader_pencil = Pencil::<3, 3>::new_permuted(
+            reader_topology.clone(),
+            [2, 3, 5],
+            [0, 1, 2],
+            AxisPermutation::new([1, 2, 0]).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        let extra = ExtraShape::new([4, 7]).map_err(|error| error.to_string())?;
+        PencilArray::from_elem(reader_pencil, extra, -2).map_err(|error| error.to_string())
+    })();
+    if !all_ranks(world, serial_prepared.is_ok()) {
+        return Err(match serial_prepared {
+            Ok(_) => "peer serial reader preparation failed".to_owned(),
+            Err(error) => error,
+        });
+    }
+    let mut serial_destination = serial_prepared?;
+    let serial_read = read_hdf5(&serial_path, serial_destination.view_mut());
+    let mut serial_ok = serial_read.is_ok();
+    if serial_ok {
+        let ranges = serial_destination.pencil().local_ranges().clone();
+        for e0 in 0..4 {
+            for e1 in 0..7 {
+                for z in 0..ranges[2].len() {
+                    for y in 0..ranges[1].len() {
+                        for x in 0..ranges[0].len() {
+                            let global_x = ranges[0].start + x;
+                            let global_y = ranges[1].start + y;
+                            let global_z = ranges[2].start + z;
+                            serial_ok &= serial_destination.view().get_local(&[e0, e1], [x, y, z])
+                                == Some(&hdf5_v4::tag_n3(e0, e1, global_x, global_y, global_z));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !all_ranks(world, serial_ok) {
+        return Err("serial-to-parallel reader coordinates".to_owned());
+    }
+    Ok(None)
+}
+
 #[test]
 fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
     let universe = mpi::initialize().expect("MPI must initialize once");
     let world = universe.world();
     let size = usize::try_from(world.size()).unwrap();
     let directory = owned_temp_dir(&world, "pencil-io-hdf5-test");
+    let v4_expected = hdf5_v4::expected_single(&[2, 3, 5], &[4, 7], &[1, 3, 2, 4, 5]);
+    let (wire_rank, wire_size) = match hdf5_rank_size(&world) {
+        Ok(values) => values,
+        Err(error) => {
+            cleanup_owned_temp_dir(&world, &directory);
+            drop(world);
+            drop(universe);
+            panic!("HDF5 MPI environment setup failed: {error}");
+        }
+    };
+    const OLD_WIRE: &str = "group:/pencil_io_v1,version:4,native:4,7,2,3,5,chunks:1,3,2,4,5";
+    match parallel_hdf5_v4_geometry(&world, &directory) {
+        Ok(Some(actual)) => {
+            cleanup_owned_temp_dir(&world, &directory);
+            drop(world);
+            drop(universe);
+            if wire_size == 4 && actual == OLD_WIRE {
+                panic!(
+                    "CM_PARALLEL_HDF5_V4 rank={wire_rank} size={wire_size} actual={actual} expected={v4_expected}"
+                );
+            }
+            panic!(
+                "HDF5 v4 geometry mismatch (noncanonical): actual={actual} expected={v4_expected}"
+            );
+        }
+        Ok(None) => {}
+        Err(error) => {
+            cleanup_owned_temp_dir(&world, &directory);
+            drop(world);
+            drop(universe);
+            panic!("HDF5 v4 geometry setup failed: {error}");
+        }
+    }
 
     let writer_topology = MpiTopology::<2>::new(&world, [size, 1]).unwrap();
     let writer_pencil = Pencil::<2, 2>::new_permuted(
@@ -356,15 +809,19 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
 
     root_status(&world, || {
         let file = h5(File::open(&path))?;
-        let values = h5(file.group("/pencil_io_v1"))
-            .and_then(|group| h5(group.dataset("data")))
-            .and_then(|dataset| h5(dataset.read_raw::<i32>()))?;
+        let dataset =
+            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
+        if dataset.shape() != [2, 5, 4] {
+            return Err("HDF5 native dims".to_owned());
+        }
+        let values = h5(dataset.read_raw::<i32>())?;
         let expected: Vec<_> = (0..2)
-            .flat_map(|e| (0..4).flat_map(move |x| (0..5).map(move |y| e * 1000 + x * 100 + y)))
+            .flat_map(|e| (0..5).flat_map(move |y| (0..4).map(move |x| e * 1000 + x * 100 + y)))
             .collect();
         if values != expected {
             return Err("HDF5 logical payload".to_owned());
         }
+        drop(dataset);
         h5(file.close())?;
         let mut serial = vec![-1i32; expected.len()];
         read_hdf5_serial(&path, &[4, 5], &[2], &mut serial).map_err(|e| e.to_string())?;
@@ -439,7 +896,7 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
             recreate_dataset(
                 case,
                 size,
-                &[1usize << 61, 0],
+                &[0, 1usize << 61],
                 DatasetKind::F64,
                 ScalarType::F64.code(),
                 8,
@@ -480,7 +937,7 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
     prepare_case(&world, &baseline_path, &case_path, |case| {
         let file = h5(File::open_rw(case))?;
         let dataset =
-            h5(file.group("/pencil_io_v1")).and_then(|group| h5(group.dataset("data")))?;
+            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
         h5(dataset.delete_attr("pencil_io_width"))?;
         h5(file.flush())?;
         h5(file.close())
@@ -497,7 +954,7 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
     prepare_case(&world, &baseline_path, &case_path, |case| {
         let file = h5(File::open_rw(case))?;
         let dataset =
-            h5(file.group("/pencil_io_v1")).and_then(|group| h5(group.dataset("data")))?;
+            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
         h5(dataset.delete_attr("pencil_io_type"))?;
         let attr = h5(dataset.new_attr::<u32>().create("pencil_io_type"))?;
         h5(attr.as_writer().write_scalar(&5u32))?;
@@ -516,7 +973,7 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
     prepare_case(&world, &baseline_path, &case_path, |case| {
         let file = h5(File::open_rw(case))?;
         let dataset =
-            h5(file.group("/pencil_io_v1")).and_then(|group| h5(group.dataset("data")))?;
+            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
         replace_u64_attr(&dataset, "pencil_io_width", &[4, 4])?;
         h5(file.flush())?;
         h5(file.close())
@@ -530,27 +987,84 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
         )
     });
 
-    prepare_case(&world, &baseline_path, &case_path, |case| {
-        let file = h5(File::open_rw(case))?;
-        let dataset =
-            h5(file.group("/pencil_io_v1")).and_then(|group| h5(group.dataset("data")))?;
-        replace_u64_attr(&dataset, "pencil_io_version", &[2])?;
-        h5(file.flush())?;
-        h5(file.close())
-    });
-    assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::MetadataMismatch {
-                field: "version, rank, or type"
-            }
-        )
-    });
+    for version in [1u64, 2, 3] {
+        prepare_case(&world, &baseline_path, &case_path, |case| {
+            let file = h5(File::open_rw(case))?;
+            let dataset =
+                h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
+            replace_u64_attr(&dataset, "pencil_io_version", &[version])?;
+            h5(file.flush())?;
+            h5(file.close())
+        });
+        assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
+            matches!(
+                error,
+                IoError::MetadataMismatch {
+                    field: "version, rank, or type"
+                }
+            )
+        });
+        let catalog = read_hdf5_catalog(&case_path, catalog_topology.communicator());
+        let catalog_ok = matches!(
+            &catalog,
+            Err(CatalogError::Io(IoError::CollectivePrecondition {
+                phase: "HDF5 catalog metadata"
+            }))
+        );
+        let catalog_all_ok = all_ranks(&world, catalog_ok);
+        assert!(
+            catalog_all_ok,
+            "old leaf version {version} catalog: {catalog:?}"
+        );
+    }
+
+    // Old namespaces are strict rejections even when their dataset metadata is
+    // otherwise v4-valid; the destination stays untouched.
+    for (index, group) in ["pencil_io_v1", "pencil_io_v2", "pencil_io_v3"]
+        .into_iter()
+        .enumerate()
+    {
+        let old_path = directory.join(format!("old-namespace-{}.h5", index + 1));
+        root_status(&world, || {
+            std::fs::copy(&baseline_path, &old_path).map_err(|e| e.to_string())?;
+            let file = h5(File::open_rw(&old_path))?;
+            file.relink("pencil_io_v4", group)
+                .map_err(|e| e.to_string())?;
+            h5(file.close())
+        });
+        world.barrier();
+        destination.as_mut_slice().fill(-111);
+        let before = destination.as_slice().to_vec();
+        let read = read_hdf5(&old_path, destination.view_mut());
+        let read_ok = matches!(
+            &read,
+            Err(IoError::Native {
+                operation: "HDF5 group open",
+                ..
+            })
+        );
+        let unchanged = destination.as_slice() == before.as_slice();
+        let read_all_ok = all_ranks(&world, read_ok && unchanged);
+        assert!(
+            read_all_ok,
+            "old namespace {group} read: read_ok={read_ok} unchanged={unchanged} result={read:?}"
+        );
+        let catalog = read_hdf5_catalog(&old_path, catalog_topology.communicator());
+        let catalog_ok = matches!(
+            &catalog,
+            Err(CatalogError::Io(IoError::CollectivePrecondition {
+                phase: "HDF5 catalog recognized group"
+            }))
+        );
+        let catalog_all_ok = all_ranks(&world, catalog_ok);
+        assert!(catalog_all_ok, "old namespace {group} catalog: {catalog:?}");
+        world.barrier();
+    }
 
     prepare_case(&world, &baseline_path, &case_path, |case| {
         let file = h5(File::open_rw(case))?;
         let dataset =
-            h5(file.group("/pencil_io_v1")).and_then(|group| h5(group.dataset("data")))?;
+            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
         replace_u64_attr(&dataset, "pencil_io_commit", &[7])?;
         h5(file.flush())?;
         h5(file.close())
@@ -567,7 +1081,7 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
     prepare_case(&world, &baseline_path, &case_path, |case| {
         let file = h5(File::open_rw(case))?;
         let dataset =
-            h5(file.group("/pencil_io_v1")).and_then(|group| h5(group.dataset("data")))?;
+            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
         replace_u64_attr(&dataset, "pencil_io_commit", &[INCOMPLETE_MARKER])?;
         h5(file.flush())?;
         h5(file.close())
@@ -579,7 +1093,7 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
     prepare_case(&world, &baseline_path, &case_path, |case| {
         let file = h5(File::open_rw(case))?;
         let dataset =
-            h5(file.group("/pencil_io_v1")).and_then(|group| h5(group.dataset("data")))?;
+            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
         replace_u64_attr(&dataset, "pencil_io_global_shape", &[4, 4])?;
         h5(file.flush())?;
         h5(file.close())
@@ -597,7 +1111,7 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
     prepare_case(&world, &baseline_path, &case_path, |case| {
         let file = h5(File::open_rw(case))?;
         let dataset =
-            h5(file.group("/pencil_io_v1")).and_then(|group| h5(group.dataset("data")))?;
+            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
         replace_u64_attr(&dataset, "pencil_io_writer_grid", &[1, 1, 1])?;
         h5(file.flush())?;
         h5(file.close())
@@ -615,7 +1129,7 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
         recreate_dataset(
             case,
             size,
-            &[2, 4, 5],
+            &[2, 5, 4],
             DatasetKind::F64,
             5,
             4,
@@ -636,7 +1150,7 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
         recreate_dataset(
             case,
             size,
-            &[2, 4, 4],
+            &[2, 5, 3],
             DatasetKind::I32,
             5,
             4,
@@ -687,7 +1201,7 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
         recreate_dataset(
             case,
             size,
-            &[4, 5],
+            &[5, 4],
             DatasetKind::WrongCompound,
             11,
             8,
@@ -752,8 +1266,8 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
                     write_hdf5(path, view).unwrap();
                     world.barrier();
                     root_status(&world, || {
-                        let expected: Vec<$ty> = (0usize..4)
-                            .flat_map(|x| (0usize..5).map(move |y| ($make)(x, y)))
+                        let expected: Vec<$ty> = (0usize..5)
+                            .flat_map(|y| (0usize..4).map(move |x| ($make)(x, y)))
                             .collect();
                         let mut serial = vec![($make)(9usize, 9usize); 20];
                         read_hdf5_serial(path, &[4, 5], &[], &mut serial)

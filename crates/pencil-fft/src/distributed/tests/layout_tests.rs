@@ -2,22 +2,23 @@ use std::{panic::AssertUnwindSafe, sync::Arc};
 
 use super::{
     C2C_CALLBACK_INJECTION, C2cCallbackInjection, C2cInPlaceArray, C2cInPlaceWorkspace, C2cPlan,
-    C2cState, C2cTransition, Complex, Direction, DistributedLayout, ENDPOINT_BATCH_CHUNK,
-    ExtraShape, FftError, FftOverlapError, LocalC2cError, LocalC2cPlan, OPERATION_BACKWARD,
-    OPERATION_BACKWARD_IN_PLACE, OPERATION_DHT_BACKWARD, OPERATION_DHT_BACKWARD_IN_PLACE,
-    OPERATION_DHT_FORWARD, OPERATION_DHT_FORWARD_IN_PLACE, OPERATION_DHT_INVERSE,
-    OPERATION_DHT_INVERSE_IN_PLACE, OPERATION_DHT_PLAN, OPERATION_FORWARD,
+    C2cState, C2cTransition, C2rPlan, Complex, DhtPlan, Direction, DistributedLayout,
+    ENDPOINT_BATCH_CHUNK, ExtraShape, FftError, FftOverlapError, LocalC2cError, LocalC2cPlan,
+    OPERATION_BACKWARD, OPERATION_BACKWARD_IN_PLACE, OPERATION_DHT_BACKWARD,
+    OPERATION_DHT_BACKWARD_IN_PLACE, OPERATION_DHT_FORWARD, OPERATION_DHT_FORWARD_IN_PLACE,
+    OPERATION_DHT_INVERSE, OPERATION_DHT_INVERSE_IN_PLACE, OPERATION_DHT_PLAN, OPERATION_FORWARD,
     OPERATION_FORWARD_IN_PLACE, OPERATION_INVERSE, OPERATION_INVERSE_IN_PLACE, OPERATION_PLAN,
     OPERATION_R2C_BACKWARD, OPERATION_R2C_BACKWARD_IN_PLACE, OPERATION_R2C_FORWARD,
     OPERATION_R2C_FORWARD_IN_PLACE, OPERATION_R2C_INVERSE, OPERATION_R2C_INVERSE_IN_PLACE,
     OPERATION_R2C_PLAN, OPERATION_R2R_BACKWARD, OPERATION_R2R_BACKWARD_IN_PLACE,
     OPERATION_R2R_FORWARD, OPERATION_R2R_FORWARD_IN_PLACE, OPERATION_R2R_INVERSE,
     OPERATION_R2R_INVERSE_IN_PLACE, OPERATION_R2R_PLAN, OverlapError, R2C_CALLBACK_INJECTION,
-    R2cCallbackInjection, R2cError, R2cPlan, TransposeMethod, descriptor_len, endpoint_chunk_count,
-    endpoint_chunk_len, run_in_place_transaction,
+    R2cCallbackInjection, R2cError, R2cPlan, R2rPlan, TransposeMethod, descriptor_len,
+    endpoint_chunk_count, endpoint_chunk_len, run_in_place_transaction,
 };
 use crate::{
     AxisR2rKind, AxisSelection, AxisTransform, MixedC2cPlan, MixedError, MixedR2cPlan, R2cState,
+    R2rKind,
 };
 use mpi::{collective::CommunicatorCollectives, topology::Communicator};
 use pencil_array::{ArrayError, MpiTopology, Pencil, TransposeWorkspace};
@@ -1045,6 +1046,151 @@ fn assert_poisoned_views_and_retries(
         assert_eq!(format!("{array:?}"), array_before);
         assert_eq!(format!("{workspace:?}"), workspace_before);
     }
+}
+
+#[test]
+#[ignore = "MPI route construction must run in its own multi-rank process"]
+fn column_major_real_routes_match_production_stage_geometry_and_transitions() {
+    let _mpi_test_lock = super::MPI_TEST_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap();
+    let universe = mpi::initialize().expect("MPI initialization failed");
+    let world = universe.world();
+    assert!(matches!(world.size(), 4 | 6), "run with 4 or 6 MPI ranks");
+    let topology = MpiTopology::<2>::new(&world, [2, world.size() as usize / 2]).unwrap();
+    let selection = AxisSelection::from_indices([3, 1]).unwrap();
+    let real_shape = [4, 5, 6, 7];
+    let reduced_shape = [4, 3, 6, 7];
+    let extra = ExtraShape::new([2]).unwrap();
+
+    let r2c = R2cPlan::<f64, 4, 2>::from_shape_with_selection_and_layout(
+        Arc::clone(&topology),
+        real_shape,
+        extra.clone(),
+        selection,
+        DistributedLayout::default(),
+    )
+    .unwrap();
+    let stages = r2c.stage_geometry();
+    assert_eq!(
+        stages.iter().map(|stage| stage.axis).collect::<Vec<_>>(),
+        [1, 3]
+    );
+    assert_eq!(stages[0].source.global_shape(), &real_shape);
+    assert_eq!(stages[0].output.global_shape(), &reduced_shape);
+    assert_eq!(stages[1].source.global_shape(), &reduced_shape);
+    assert_eq!(stages[1].output.global_shape(), &reduced_shape);
+    assert_eq!(r2c.output_pencil().global_shape(), &reduced_shape);
+    assert_eq!(
+        r2c.output_pencil()
+            .permutation()
+            .axes()
+            .map(|axis| axis.index()),
+        [3, 1, 0, 2]
+    );
+
+    let no_permute = R2cPlan::<f64, 4, 2>::from_shape_with_selection_and_layout(
+        Arc::clone(&topology),
+        real_shape,
+        extra.clone(),
+        selection,
+        DistributedLayout {
+            permute_dims: false,
+            ..DistributedLayout::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        no_permute
+            .stage_geometry()
+            .iter()
+            .map(|stage| stage.axis)
+            .collect::<Vec<_>>(),
+        [1, 3]
+    );
+    assert_eq!(
+        no_permute
+            .output_pencil()
+            .permutation()
+            .axes()
+            .map(|axis| axis.index()),
+        [0, 1, 2, 3]
+    );
+
+    let c2r = C2rPlan::<f64, 4, 2>::from_shape_with_selection_and_layout(
+        Arc::clone(&topology),
+        reduced_shape,
+        real_shape[1],
+        extra.clone(),
+        selection,
+        DistributedLayout::default(),
+    )
+    .unwrap();
+    let stages = c2r.stage_geometry();
+    assert_eq!(
+        stages.iter().map(|stage| stage.axis).collect::<Vec<_>>(),
+        [3, 1]
+    );
+    assert!(
+        stages
+            .iter()
+            .all(|stage| stage.source.global_shape() == &reduced_shape)
+    );
+    assert_eq!(stages[0].output.global_shape(), &reduced_shape);
+    assert_eq!(stages[1].output.global_shape(), &real_shape);
+    assert_eq!(c2r.output_pencil().global_shape(), &real_shape);
+    assert_eq!(
+        c2r.output_pencil()
+            .permutation()
+            .axes()
+            .map(|axis| axis.index()),
+        [1, 3, 0, 2]
+    );
+
+    let r2r = R2rPlan::<f64, 4, 2>::from_shape_with_layout(
+        Arc::clone(&topology),
+        real_shape,
+        extra.clone(),
+        [None, Some(R2rKind::DctII), None, Some(R2rKind::DstIV)],
+        DistributedLayout::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        r2r.output_pencil()
+            .permutation()
+            .axes()
+            .map(|axis| axis.index()),
+        [3, 1, 0, 2]
+    );
+
+    let dht = DhtPlan::<f64, 4, 2>::from_shape_with_selection_and_layout(
+        Arc::clone(&topology),
+        real_shape,
+        extra,
+        selection,
+        DistributedLayout::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        dht.output_pencil()
+            .permutation()
+            .axes()
+            .map(|axis| axis.index()),
+        [3, 1, 0, 2]
+    );
+    let empty = DhtPlan::<f64, 4, 2>::from_shape_with_selection_and_layout(
+        topology,
+        real_shape,
+        ExtraShape::scalar(),
+        AxisSelection::empty(),
+        DistributedLayout {
+            permute_dims: false,
+            ..DistributedLayout::default()
+        },
+    )
+    .unwrap();
+    assert!(empty.input_pencil().same_layout(empty.output_pencil()));
 }
 
 #[test]

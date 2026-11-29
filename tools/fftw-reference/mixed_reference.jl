@@ -1,7 +1,7 @@
 using FFTW
 
 # Small independent oracle for the public mixed-axis plans.  Axes are Rust
-# logical axes (zero-based, in ascending order); Julia's dimension is N-axis.
+# logical axes (zero-based, in ascending order); Julia's dimension is axis + 1.
 # `transforms` uses :none, :fft, :rfft, :dcti/:dctii/:dctiii/:dctiv,
 # :dsti/:dstii/:dstiii/:dstiv, and :dht.
 
@@ -88,25 +88,39 @@ function _check_directions(transforms, directions)
     end
 end
 
-"""Reference C2C mixed transform for a Julia array in reversed Rust order."""
+"""Reference C2C mixed transform for a Julia array in direct logical CM order.
+
+Rust logical axis `a` is Julia dimension `a + 1`. Forward execution applies the
+nonidentity axes in ascending logical order; inverse and raw backward traverse
+the same route backwards.
+"""
 function mixed_c2c_reference(input, transforms; backward=false, inverse=false, directions=nothing)
     any(==( :rfft), transforms) && error("C2C cannot contain :rfft")
     directions === nothing && (directions = fill(:forward, length(transforms)))
     _check_directions(transforms, directions)
     output = copy(input)
     n = length(transforms)
-    for rust_axis in n:-1:1
-        dim = n - rust_axis + 1
-        positive = directions[rust_axis] == :backward
-        directions[rust_axis] in (:forward, :backward) || error("invalid direction")
-        output = backward || inverse ?
-            _axis_reverse(output, dim, transforms[rust_axis], backward; positive=positive) :
-            _axis_forward(output, dim, transforms[rust_axis]; positive=positive)
+    if backward || inverse
+        for axis in n:-1:1
+            positive = directions[axis] == :backward
+            output = _axis_reverse(output, axis, transforms[axis], backward; positive=positive)
+        end
+    else
+        for axis in 1:n
+            positive = directions[axis] == :backward
+            output = _axis_forward(output, axis, transforms[axis]; positive=positive)
+        end
     end
     return output
 end
 
-"""Reference R2C/C2R mixed transform with one :rfft boundary."""
+"""Reference R2C/C2R mixed transform with one :rfft boundary.
+
+Forward execution runs the RFFT boundary first and then every other
+nonidentity axis in ascending logical order. Inverse and raw backward undo the
+complex stages in reverse order and run the C2R boundary last. Rust logical
+axis `a` is Julia dimension `a + 1`.
+"""
 function mixed_r2c_reference(input, transforms; backward=false, inverse=false, real_n=nothing, directions=fill(:forward, length(transforms)))
     _check_directions(transforms, directions)
     boundaries = findall(==( :rfft), transforms)
@@ -116,27 +130,19 @@ function mixed_r2c_reference(input, transforms; backward=false, inverse=false, r
     output = copy(input)
     n = length(transforms)
     if !backward && !inverse
-        for rust_axis in n:-1:1
-            dim = n - rust_axis + 1
-            if rust_axis == boundary
-                output = FFTW.plan_rfft(output, [dim]; flags=FFTW.ESTIMATE, num_threads=1) * output
-            else
-                output = _axis_forward(output, dim, transforms[rust_axis]; positive=directions[rust_axis] == :backward)
-            end
+        output = FFTW.plan_rfft(output, [boundary]; flags=FFTW.ESTIMATE, num_threads=1) * output
+        for axis in 1:n
+            axis == boundary && continue
+            output = _axis_forward(output, axis, transforms[axis]; positive=directions[axis] == :backward)
         end
         return output
     end
-    for rust_axis in 1:n
-        dim = n - rust_axis + 1
-        kind = transforms[rust_axis]
-        if rust_axis == boundary
-            n_real = real_n === nothing ? size(input, dim) : real_n
-            output = backward ?
-                FFTW.brfft(copy(output), n_real, [dim]) :
-                FFTW.plan_irfft(output, n_real, [dim]; flags=FFTW.ESTIMATE, num_threads=1) * output
-        else
-            output = _axis_reverse(output, dim, kind, backward; positive=directions[rust_axis] == :backward)
-        end
+    for axis in n:-1:1
+        axis == boundary && continue
+        output = _axis_reverse(output, axis, transforms[axis], backward; positive=directions[axis] == :backward)
     end
+    output = backward ?
+        FFTW.brfft(copy(output), real_n, [boundary]) :
+        FFTW.plan_irfft(output, real_n, [boundary]; flags=FFTW.ESTIMATE, num_threads=1) * output
     return output
 end

@@ -34,21 +34,21 @@ impl From<FftError> for FftOverlapError<MixedError> {
 }
 
 use super::{
-    BackendChoice, C2cStageTransition, C2cState, Direction, DistributedLayout, FftError,
-    FftOverlapError, FourierDirection, FourierDirections, INVALID_WORD,
+    BackendChoice, C2cRouteCandidate, C2cStageTransition, C2cState, Direction, DistributedLayout,
+    FftError, FftOverlapError, FourierDirection, FourierDirections, INVALID_WORD,
     OPERATION_MIXED_C2C_BACKWARD, OPERATION_MIXED_C2C_BACKWARD_IN_PLACE,
     OPERATION_MIXED_C2C_FORWARD, OPERATION_MIXED_C2C_FORWARD_IN_PLACE, OPERATION_MIXED_C2C_INVERSE,
     OPERATION_MIXED_C2C_INVERSE_IN_PLACE, OPERATION_MIXED_R2C_BACKWARD,
     OPERATION_MIXED_R2C_BACKWARD_IN_PLACE, OPERATION_MIXED_R2C_FORWARD,
     OPERATION_MIXED_R2C_FORWARD_IN_PLACE, OPERATION_MIXED_R2C_INVERSE,
-    OPERATION_MIXED_R2C_INVERSE_IN_PLACE, RouteCandidate, TransformTiming, TransposeMethod,
-    VALUE_KIND_C2C, VALUE_KIND_R2C, agree_execution_descriptor_ref, agree_header, agree_result,
-    allocate_complex_workspace_buffers, build_route, build_transitions, collective_descriptor,
-    collective_valid, convert_strided_complex_reverse, convert_strided_real_forward,
-    initialized_vec, map_array_allocation, memory_stride,
+    OPERATION_MIXED_R2C_INVERSE_IN_PLACE, TransformTiming, TransposeMethod, VALUE_KIND_C2C,
+    VALUE_KIND_R2C, agree_execution_descriptor_ref, agree_header, agree_result,
+    allocate_complex_workspace_buffers, build_c2c_route_ordered, build_transitions,
+    collective_descriptor, collective_valid, convert_strided_complex_reverse,
+    convert_strided_real_forward, initialized_vec, map_array_allocation, memory_stride,
     r2c::{allocate_in_place_storage, in_place_storage_requirements, validate_recast_capacity},
     r2r::R2rLocal,
-    registered_pencils, validate_input, validate_workspace_lengths_values, zero_complex,
+    registered_pencils, validate_c2c_input, validate_workspace_lengths_values, zero_complex,
 };
 
 #[cfg(test)]
@@ -169,32 +169,23 @@ impl<R: FftReal> MixedComplexLocal<R> {
 
 #[derive(Debug)]
 enum MixedRealLocal<R: FftReal> {
-    Identity,
     Rfft(LocalR2cPlan<R>),
-    R2r(R2rLocal<R>),
 }
 
 impl<R: FftReal> MixedRealLocal<R> {
     fn embedding_len(&self) -> usize {
-        match self {
-            Self::Identity | Self::Rfft(_) => 0,
-            Self::R2r(plan) => plan.embedding_len(),
-        }
+        0
     }
 
     fn scratch_len(&self) -> usize {
         match self {
-            Self::Identity => 0,
             Self::Rfft(plan) => plan.scratch_len(),
-            Self::R2r(plan) => plan.scratch_len(),
         }
     }
 
     fn line_len(&self) -> usize {
         match self {
-            Self::Identity => 0,
             Self::Rfft(plan) => plan.real_len(),
-            Self::R2r(plan) => plan.line_len(),
         }
     }
 }
@@ -210,6 +201,9 @@ struct MixedC2cStage<R: FftReal, const N: usize, const M: usize> {
 #[derive(Debug)]
 struct MixedC2cCore<R: FftReal, const N: usize, const M: usize> {
     stages: Box<[MixedC2cStage<R, N, M>]>,
+    initial_transition: C2cStageTransition<N, M>,
+    canonical_input: Arc<Pencil<N, M>>,
+    active_stage_count: usize,
     transitions: Box<[C2cStageTransition<N, M>]>,
     registered_pencils: Box<[Arc<Pencil<N, M>>]>,
     extra_shape: ExtraShape,
@@ -245,6 +239,8 @@ struct MixedR2cStage<R: FftReal, const N: usize, const M: usize> {
 #[derive(Debug)]
 struct MixedR2cCore<R: FftReal, const N: usize, const M: usize> {
     stages: Box<[MixedR2cStage<R, N, M>]>,
+    initial_transition: C2cStageTransition<N, M>,
+    canonical_input: Arc<Pencil<N, M>>,
     transitions: Box<[C2cStageTransition<N, M>]>,
     real_pencils: Box<[Arc<Pencil<N, M>>]>,
     complex_pencils: Box<[Arc<Pencil<N, M>>]>,
@@ -386,6 +382,13 @@ pub struct MixedR2cInPlaceWorkspace<R: FftReal, const N: usize, const M: usize> 
 
 /// A heterogeneous complex-to-complex distributed transform.
 ///
+/// The canonical input has identity memory permutation and the trailing-`M`
+/// decomposition. Only nonidentity axes have route stages, executed in
+/// ascending logical order; an all-`None` graph is a validated no-op.
+/// [`Self::output_pencil`] is authoritative for the physical result: with the
+/// default `permute_dims = true`, each transformed axis moves to the first
+/// memory position.
+///
 /// See the [crate-level compatibility and failure contract](crate#distributed-compatibility-and-failure-contract)
 /// for endpoint identity, workspace ownership, and error boundaries.
 #[derive(Debug)]
@@ -395,6 +398,16 @@ pub struct MixedC2cPlan<R: FftReal, const N: usize, const M: usize> {
 
 /// A heterogeneous real-to-complex distributed transform.
 ///
+/// The canonical input is real with identity memory permutation and the
+/// trailing-`M` decomposition. Exactly one axis carries `Rfft`; that stage is
+/// executed first, then the other nonidentity axes in ascending logical order.
+/// The initial real redistribution is part of the route, and reverse execution
+/// traverses it backwards after C2R. A `k`-stage per-stage timing report
+/// therefore counts `k` transitions: that initial redistribution in slot 0,
+/// plus the `k - 1` inter-stage ones. [`Self::output_pencil`] is authoritative
+/// for the physical result: with the default `permute_dims = true`, each
+/// transformed axis moves to the first memory position.
+///
 /// See the [crate-level compatibility and failure contract](crate#distributed-compatibility-and-failure-contract)
 /// for endpoint identity, workspace ownership, and error boundaries.
 ///
@@ -402,8 +415,9 @@ pub struct MixedC2cPlan<R: FftReal, const N: usize, const M: usize> {
 ///
 /// All inverse/backward variants (including in-place, timing, and overlap) check
 /// the spectrum after undoing the complex suffix, immediately before C2R.
-/// Only nonidentity stages after the real stage in forward execution order
-/// contribute; the RFFT itself and the real prefix are excluded. For each suffix axis a:
+/// Only nonidentity stages after the RFFT in forward execution order
+/// contribute; the RFFT itself and the initial real redistribution are
+/// excluded. For each suffix axis a:
 ///
 /// - `Fft`: E_a = axis length, factor_a = axis length, allowance_a = 0.
 /// - `R2r` (including DHT): factor_a = the logical normalization factor,
@@ -545,12 +559,8 @@ where
         transforms: [AxisTransform; N],
         directions: FourierDirections<N>,
     ) -> Result<Self, MixedError> {
-        let input = Pencil::new(
-            Arc::clone(&topology),
-            global_shape,
-            std::array::from_fn(|axis| axis),
-        )
-        .map_err(FftError::Pencil);
+        let input =
+            Pencil::new_default(Arc::clone(&topology), global_shape).map_err(FftError::Pencil);
         Self::construct(
             topology,
             global_shape,
@@ -578,10 +588,9 @@ where
             Arc::clone(self.input_pencil().topology()),
             *self.input_pencil().global_shape(),
             self.core.extra_shape.clone(),
-            Pencil::new(
+            Pencil::new_default(
                 Arc::clone(self.input_pencil().topology()),
                 *self.input_pencil().global_shape(),
-                std::array::from_fn(|axis| axis),
             )
             .map_err(FftError::Pencil),
             self.core.transforms,
@@ -648,12 +657,8 @@ where
         transforms: [AxisTransform; N],
         layout: DistributedLayout,
     ) -> Result<Self, MixedError> {
-        let input = Pencil::new(
-            Arc::clone(&topology),
-            global_shape,
-            std::array::from_fn(|axis| axis),
-        )
-        .map_err(FftError::Pencil);
+        let input =
+            Pencil::new_default(Arc::clone(&topology), global_shape).map_err(FftError::Pencil);
         Self::construct(
             topology,
             global_shape,
@@ -677,7 +682,7 @@ where
 
     /// Returns the canonical complex input pencil.
     pub fn input_pencil(&self) -> &Arc<Pencil<N, M>> {
-        &self.core.stages[0].input
+        &self.core.canonical_input
     }
 
     /// Returns the output pencil selected by the layout policy.
@@ -1051,12 +1056,8 @@ where
         transforms: [AxisTransform; N],
         options: PlanOptions,
     ) -> Result<Self, BackendInitError<MixedError>> {
-        let input = Pencil::new(
-            Arc::clone(&topology),
-            global_shape,
-            std::array::from_fn(|axis| axis),
-        )
-        .map_err(FftError::Pencil);
+        let input =
+            Pencil::new_default(Arc::clone(&topology), global_shape).map_err(FftError::Pencil);
         Self::construct_with_backend(
             topology,
             global_shape,
@@ -1077,12 +1078,7 @@ where
     pub fn with_fftw(&self, options: PlanOptions) -> Result<Self, BackendInitError<MixedError>> {
         let topology = Arc::clone(self.input_pencil().topology());
         let shape = *self.input_pencil().global_shape();
-        let input = Pencil::new(
-            Arc::clone(&topology),
-            shape,
-            std::array::from_fn(|axis| axis),
-        )
-        .map_err(FftError::Pencil);
+        let input = Pencil::new_default(Arc::clone(&topology), shape).map_err(FftError::Pencil);
         let mut plan = Self::construct_with_backend(
             topology,
             shape,
@@ -1149,15 +1145,24 @@ where
             )));
         }
         let descriptor = collective_descriptor(communicator, descriptor, expected_len)?;
-        agree_result(communicator, validate_c2c_graph(transforms))?;
+        let axes = agree_result(communicator, validate_c2c_graph(transforms))?;
         agree_result(
             communicator,
             validate_r2c_directions(transforms, directions),
         )?;
-        let input = agree_result(communicator, validate_input(input, &topology, global_shape))?;
+        let input = agree_result(
+            communicator,
+            validate_c2c_input(input, &topology, global_shape),
+        )?;
         let route = agree_result(
             communicator,
-            build_route(Ok(input), &topology, global_shape, layout.permute_dims),
+            build_c2c_route_ordered(
+                Ok(Arc::clone(&input)),
+                &topology,
+                global_shape,
+                &axes,
+                layout.permute_dims,
+            ),
         )?;
         let prepared =
             prepare_mixed_c2c_stages(&route, global_shape, transforms, directions, backend);
@@ -1171,8 +1176,30 @@ where
             prepared.expect("collective backend preflight accepted");
         let registered_pencils = agree_result(
             communicator,
-            registered_pencils(stages.iter().map(|stage| &stage.output)).map_err(MixedError::from),
+            registered_pencils(
+                std::iter::once(&input).chain(stages.iter().map(|stage| &stage.output)),
+            )
+            .map_err(MixedError::from),
         )?;
+        let initial_layouts = [Arc::clone(&input), Arc::clone(&stages[0].output)];
+        let (mut initial_transitions, initial_send_len, initial_receive_len, _, _) = agree_result(
+            communicator,
+            build_transitions::<N, M>(
+                communicator,
+                &initial_layouts,
+                &initial_layouts,
+                &[route.distributed[0]],
+                &extra_shape,
+                layout.transpose_method,
+                0,
+            ),
+        )?;
+        let initial_transition =
+            initial_transitions
+                .pop()
+                .ok_or(BackendInitError::Local(MixedError::Fft(
+                    FftError::PreparationFailed,
+                )))?;
         let (transition_inputs, transition_outputs) = agree_result(
             communicator,
             super::pencil_columns(
@@ -1187,7 +1214,7 @@ where
                     communicator,
                     &transition_inputs,
                     &transition_outputs,
-                    &route.distributed,
+                    &route.distributed[1..],
                     &extra_shape,
                     layout.transpose_method,
                     0,
@@ -1196,6 +1223,9 @@ where
         Ok(Self {
             core: Arc::new(MixedC2cCore {
                 stages,
+                initial_transition,
+                canonical_input: input,
+                active_stage_count: axes.len(),
                 transitions: transitions.into_boxed_slice(),
                 registered_pencils,
                 extra_shape,
@@ -1205,8 +1235,8 @@ where
                 embedding_len,
                 fft_scratch_len,
                 strided_line_len,
-                transpose_send_len,
-                transpose_receive_len,
+                transpose_send_len: transpose_send_len.max(initial_send_len),
+                transpose_receive_len: transpose_receive_len.max(initial_receive_len),
                 directions,
                 backend,
                 strict_array_identity: backend.kind() == crate::BackendKind::Fftw,
@@ -1224,6 +1254,9 @@ where
     ) -> Result<(), MixedError> {
         let started = Instant::now();
         let communicator = self.input_pencil().topology().communicator();
+        if let Some(timing) = report.as_deref_mut() {
+            timing.stages.set_active_len(self.core.active_stage_count);
+        }
         let operation = if report.is_some() {
             match direction {
                 Direction::Forward => OPERATION_MIXED_FORWARD_TIMED,
@@ -1293,13 +1326,19 @@ where
         preflight?;
         if !collective_valid(
             communicator,
-            self.core.transitions.iter().all(|t| {
-                if matches!(direction, Direction::Forward) {
-                    t.forward.supports_overlap()
+            (self.core.active_stage_count == 0
+                || if matches!(direction, Direction::Forward) {
+                    self.core.initial_transition.forward.supports_overlap()
                 } else {
-                    t.backward.supports_overlap()
-                }
-            }),
+                    self.core.initial_transition.backward.supports_overlap()
+                })
+                && self.core.transitions.iter().all(|t| {
+                    if matches!(direction, Direction::Forward) {
+                        t.forward.supports_overlap()
+                    } else {
+                        t.backward.supports_overlap()
+                    }
+                }),
         ) {
             return Err(FftOverlapError::UnsupportedTransport);
         }
@@ -1315,6 +1354,9 @@ where
     ) -> Result<(), MixedError> {
         let started = Instant::now();
         let communicator = self.input_pencil().topology().communicator();
+        if let Some(timing) = report.as_deref_mut() {
+            timing.stages.set_active_len(self.core.active_stage_count);
+        }
         agree_execution_descriptor_ref::<N, M>(
             communicator,
             if report.is_some() {
@@ -1589,40 +1631,46 @@ fn axis_transform_words(transform: AxisTransform) -> (u64, u64) {
     }
 }
 
-fn validate_c2c_graph<const N: usize>(transforms: [AxisTransform; N]) -> Result<(), MixedError> {
+fn validate_c2c_graph<const N: usize>(
+    transforms: [AxisTransform; N],
+) -> Result<Vec<usize>, MixedError> {
     if transforms
         .iter()
         .any(|transform| matches!(transform, AxisTransform::Rfft))
     {
         return Err(MixedError::InvalidGraph);
     }
-    Ok(())
+    let mut axes = Vec::new();
+    axes.try_reserve_exact(N)
+        .map_err(|_| MixedError::Fft(FftError::AllocationFailed { required: N }))?;
+    axes.extend(
+        transforms
+            .iter()
+            .enumerate()
+            .filter(|(_, transform)| !matches!(transform, AxisTransform::None))
+            .map(|(axis, _)| axis),
+    );
+    Ok(axes)
 }
 
-fn validate_r2c_graph<const N: usize>(transforms: [AxisTransform; N]) -> Result<usize, MixedError> {
-    let mut boundary = None;
+fn validate_r2c_graph<const N: usize>(
+    transforms: [AxisTransform; N],
+) -> Result<(usize, Vec<usize>), MixedError> {
+    let mut reduction_axis = None;
     for (axis, transform) in transforms.into_iter().enumerate() {
-        if matches!(transform, AxisTransform::Rfft) && boundary.replace(axis).is_some() {
+        if matches!(transform, AxisTransform::Rfft) && reduction_axis.replace(axis).is_some() {
             return Err(MixedError::InvalidGraph);
         }
     }
-    let boundary = boundary.ok_or(MixedError::InvalidGraph)?;
-    for (axis, transform) in transforms.into_iter().enumerate() {
-        let valid = if axis == boundary {
-            matches!(transform, AxisTransform::Rfft)
-        } else if axis > boundary {
-            matches!(transform, AxisTransform::None | AxisTransform::R2r(_))
-        } else {
-            matches!(
-                transform,
-                AxisTransform::None | AxisTransform::Fft | AxisTransform::R2r(_)
-            )
-        };
-        if !valid {
-            return Err(MixedError::InvalidGraph);
-        }
-    }
-    Ok(boundary)
+    let reduction_axis = reduction_axis.ok_or(MixedError::InvalidGraph)?;
+    let mut axes = Vec::new();
+    axes.try_reserve_exact(N)
+        .map_err(|_| MixedError::Fft(FftError::AllocationFailed { required: N }))?;
+    axes.push(reduction_axis);
+    axes.extend((0..N).filter(|&axis| {
+        axis != reduction_axis && !matches!(transforms[axis], AxisTransform::None)
+    }));
+    Ok((reduction_axis, axes))
 }
 
 fn validate_r2c_directions<const N: usize>(
@@ -1735,27 +1783,33 @@ fn validate_exact_pencil_registry<const N: usize, const M: usize>(
 
 #[allow(clippy::type_complexity)]
 fn prepare_mixed_c2c_stages<R: FftReal, const N: usize, const M: usize>(
-    route: &RouteCandidate<N, M>,
+    route: &C2cRouteCandidate<N, M>,
     shape: [usize; N],
     transforms: [AxisTransform; N],
     directions: FourierDirections<N>,
     backend: BackendChoice,
 ) -> Result<(Box<[MixedC2cStage<R, N, M>]>, usize, usize, usize), BackendInitError<MixedError>> {
-    if route.stages.len() != N {
+    let selected = transforms
+        .iter()
+        .filter(|transform| !matches!(transform, AxisTransform::None))
+        .count();
+    if route.stages.len() != selected.max(1) {
         return Err(BackendInitError::Local(MixedError::Fft(
             FftError::PreparationFailed,
         )));
     }
     let mut stages = Vec::new();
-    stages
-        .try_reserve_exact(N)
-        .map_err(|_| MixedError::Fft(FftError::AllocationFailed { required: N }))?;
+    stages.try_reserve_exact(route.stages.len()).map_err(|_| {
+        MixedError::Fft(FftError::AllocationFailed {
+            required: route.stages.len(),
+        })
+    })?;
     let mut embedding_len = 0;
     let mut scratch_len = 0;
     let mut strided_line_len = 0;
-    for (index, pencil) in route.stages.iter().enumerate() {
-        let axis = N - 1 - index;
-        validate_stage_pencil(pencil, axis, shape[axis])?;
+    for pencil in route.stages.iter() {
+        let axis = pencil.axis;
+        validate_stage_pencil(&pencil.output, axis, shape[axis])?;
         let local = match transforms[axis] {
             AxisTransform::None => MixedComplexLocal::Identity,
             AxisTransform::Fft => MixedComplexLocal::Fft(match backend {
@@ -1784,13 +1838,13 @@ fn prepare_mixed_c2c_stages<R: FftReal, const N: usize, const M: usize>(
         };
         embedding_len = embedding_len.max(local.embedding_len());
         scratch_len = scratch_len.max(local.scratch_len());
-        if memory_stride(pencil.as_ref(), axis)? > 1 {
+        if memory_stride(pencil.output.as_ref(), axis)? > 1 {
             strided_line_len = strided_line_len.max(local.line_len());
         }
         stages.push(MixedC2cStage {
             axis,
-            input: Arc::clone(pencil),
-            output: Arc::clone(pencil),
+            input: Arc::clone(&pencil.output),
+            output: Arc::clone(&pencil.output),
             local,
         });
     }
@@ -2053,8 +2107,7 @@ fn execute_mixed_transition_timed<T: Equivalence + Copy + Clone, const N: usize,
 }
 
 fn mixed_c2c_forward_tail<R: FftReal, const N: usize, const M: usize>(
-    stages: &[MixedC2cStage<R, N, M>],
-    transitions: &[C2cStageTransition<N, M>],
+    core: &MixedC2cCore<R, N, M>,
     intermediate: &mut ManyPencilArray<Complex<R>, N, M>,
     transpose: &mut TransposeWorkspace<Complex<R>>,
     destination: &mut PencilArray<Complex<R>, N, M>,
@@ -2066,11 +2119,9 @@ fn mixed_c2c_forward_tail<R: FftReal, const N: usize, const M: usize>(
 where
     Complex<R>: Equivalence,
 {
-    if stages.is_empty() || transitions.len() + 1 != stages.len() {
-        return Err(MixedError::Fft(FftError::PreparationFailed));
-    }
-    let communicator = stages[0].input.topology().communicator();
-    if stages.len() == 1 {
+    let communicator = core.canonical_input.topology().communicator();
+    let last = core.stages.len() - 1;
+    if last == 0 {
         let active = intermediate.active_view().map_err(FftError::Array)?;
         let mut target = destination.view_mut();
         if active.as_slice().len() != target.as_slice().len() {
@@ -2079,17 +2130,16 @@ where
         target.as_mut_slice().copy_from_slice(active.as_slice());
         return Ok(());
     }
-    let last = stages.len() - 1;
-    for index in 0..transitions.len() {
+    for index in 0..core.transitions.len() {
         execute_mixed_transition_timed(
             communicator,
-            &transitions[index].forward,
+            &core.transitions[index].forward,
             intermediate,
             transpose,
             &mut report,
             index,
         )?;
-        let stage = &stages[index + 1];
+        let stage = &core.stages[index + 1];
         let fft_started = Instant::now();
         let stage_result = if index + 1 == last {
             (|| {
@@ -2127,8 +2177,7 @@ where
 }
 
 fn mixed_c2c_reverse_tail<R: FftReal, const N: usize, const M: usize>(
-    stages: &[MixedC2cStage<R, N, M>],
-    transitions: &[C2cStageTransition<N, M>],
+    core: &MixedC2cCore<R, N, M>,
     source: &PencilArray<Complex<R>, N, M>,
     intermediate: &mut ManyPencilArray<Complex<R>, N, M>,
     transpose: &mut TransposeWorkspace<Complex<R>>,
@@ -2141,69 +2190,66 @@ fn mixed_c2c_reverse_tail<R: FftReal, const N: usize, const M: usize>(
 where
     Complex<R>: Equivalence,
 {
-    if stages.is_empty() || transitions.len() + 1 != stages.len() {
-        return Err(MixedError::Fft(FftError::PreparationFailed));
-    }
+    let communicator = core.canonical_input.topology().communicator();
+    let last = core.stages.len() - 1;
     let source_view = source.view();
-    let communicator = stages[0].input.topology().communicator();
-    let last = stages.len() - 1;
     let fft_started = Instant::now();
     let overwrite_result = intermediate
-        .overwrite_with(stages[last].output.as_ref(), |mut target| {
-            if stages.len() == 1 {
-                if target.as_mut_slice().len() != source_view.as_slice().len() {
-                    return Err(MixedError::Fft(FftError::PreparationFailed));
-                }
-                target
-                    .as_mut_slice()
-                    .copy_from_slice(source_view.as_slice());
-                return Ok(());
+        .overwrite_with(core.stages[last].output.as_ref(), |mut target| {
+            if target.as_mut_slice().len() != source_view.as_slice().len() {
+                return Err(MixedError::Fft(FftError::PreparationFailed));
             }
-            mixed_complex_reverse(
-                &stages[last].local,
-                stages[last].input.as_ref(),
-                stages[last].axis,
-                source_view.as_slice(),
-                target.as_mut_slice(),
+            target
+                .as_mut_slice()
+                .copy_from_slice(source_view.as_slice());
+            Ok(())
+        })
+        .map_err(map_overwrite);
+    agree_result(communicator, overwrite_result)?;
+    {
+        let stage = &core.stages[last];
+        let stage_result = (|| {
+            let mut active = intermediate.active_view_mut().map_err(FftError::Array)?;
+            mixed_complex_reverse_in_place(
+                &stage.local,
+                stage.output.as_ref(),
+                stage.axis,
+                active.as_mut_slice(),
                 embedding,
                 scratch,
                 line,
                 normalize,
             )
-        })
-        .map_err(map_overwrite);
-    if stages.len() > 1 {
+        })();
         super::record_fft_timing(&mut report, last, fft_started);
+        agree_result(communicator, stage_result)?;
     }
-    agree_result(communicator, overwrite_result)?;
-    for index in (0..transitions.len()).rev() {
+    for index in (0..core.transitions.len()).rev() {
         execute_mixed_transition_timed(
             communicator,
-            &transitions[index].backward,
+            &core.transitions[index].backward,
             intermediate,
             transpose,
             &mut report,
             index,
         )?;
-        if index != 0 {
-            let stage = &stages[index];
-            let fft_started = Instant::now();
-            let stage_result = (|| {
-                let mut active = intermediate.active_view_mut().map_err(FftError::Array)?;
-                mixed_complex_reverse_in_place(
-                    &stage.local,
-                    stage.input.as_ref(),
-                    stage.axis,
-                    active.as_mut_slice(),
-                    embedding,
-                    scratch,
-                    line,
-                    normalize,
-                )
-            })();
-            super::record_fft_timing(&mut report, index, fft_started);
-            agree_result(communicator, stage_result)?;
-        }
+        let stage = &core.stages[index];
+        let fft_started = Instant::now();
+        let stage_result = (|| {
+            let mut active = intermediate.active_view_mut().map_err(FftError::Array)?;
+            mixed_complex_reverse_in_place(
+                &stage.local,
+                stage.output.as_ref(),
+                stage.axis,
+                active.as_mut_slice(),
+                embedding,
+                scratch,
+                line,
+                normalize,
+            )
+        })();
+        super::record_fft_timing(&mut report, index, fft_started);
+        agree_result(communicator, stage_result)?;
     }
     Ok(())
 }
@@ -2218,30 +2264,61 @@ fn execute_mixed_c2c_forward<R: FftReal, const N: usize, const M: usize>(
 where
     Complex<R>: Equivalence,
 {
-    let communicator = core.stages[0].input.topology().communicator();
+    let communicator = core.canonical_input.topology().communicator();
+    if core.active_stage_count == 0 {
+        if source.as_slice().len() != destination.as_slice().len() {
+            return Err(MixedError::Fft(FftError::PreparationFailed));
+        }
+        let source_view = source.view();
+        let mut target = destination.view_mut();
+        target
+            .as_mut_slice()
+            .copy_from_slice(source_view.as_slice());
+        return Ok(());
+    }
     let source_view = source.view();
-    let stage = &core.stages[0];
-    let fft_started = Instant::now();
     let overwrite_result = workspace
         .intermediate
-        .overwrite_with(stage.output.as_ref(), |mut target| {
-            mixed_complex_forward(
-                &stage.local,
-                stage.output.as_ref(),
-                stage.axis,
-                source_view.as_slice(),
-                target.as_mut_slice(),
-                &mut workspace.embedding_line,
-                &mut workspace.fft_scratch,
-                &mut workspace.line_buffer,
-            )
+        .overwrite_with(core.canonical_input.as_ref(), |mut target| {
+            if target.as_mut_slice().len() != source_view.as_slice().len() {
+                return Err(MixedError::Fft(FftError::PreparationFailed));
+            }
+            target
+                .as_mut_slice()
+                .copy_from_slice(source_view.as_slice());
+            Ok(())
         })
         .map_err(map_overwrite);
-    super::record_fft_timing(&mut report, 0, fft_started);
     agree_result(communicator, overwrite_result)?;
+    execute_mixed_transition_timed(
+        communicator,
+        &core.initial_transition.forward,
+        &mut workspace.intermediate,
+        &mut workspace.transpose,
+        &mut report,
+        0,
+    )?;
+    let stage = &core.stages[0];
+    let fft_started = Instant::now();
+    let stage_result = (|| {
+        let mut active = workspace
+            .intermediate
+            .active_view_mut()
+            .map_err(FftError::Array)?;
+        mixed_complex_forward_in_place(
+            &stage.local,
+            stage.output.as_ref(),
+            stage.axis,
+            active.as_mut_slice(),
+            &mut workspace.embedding_line,
+            &mut workspace.fft_scratch,
+            &mut workspace.line_buffer,
+        )
+    })();
+    super::record_fft_timing(&mut report, 0, fft_started);
+    agree_result(communicator, stage_result)?;
     mixed_c2c_forward_tail(
-        &core.stages,
-        &core.transitions,
+        core,
         &mut workspace.intermediate,
         &mut workspace.transpose,
         destination,
@@ -2263,9 +2340,20 @@ fn execute_mixed_c2c_reverse<R: FftReal, const N: usize, const M: usize>(
 where
     Complex<R>: Equivalence,
 {
+    let communicator = core.canonical_input.topology().communicator();
+    if core.active_stage_count == 0 {
+        if source.as_slice().len() != destination.as_slice().len() {
+            return Err(MixedError::Fft(FftError::PreparationFailed));
+        }
+        let source_view = source.view();
+        let mut target = destination.view_mut();
+        target
+            .as_mut_slice()
+            .copy_from_slice(source_view.as_slice());
+        return Ok(());
+    }
     mixed_c2c_reverse_tail(
-        &core.stages,
-        &core.transitions,
+        core,
         source,
         &mut workspace.intermediate,
         &mut workspace.transpose,
@@ -2275,26 +2363,24 @@ where
         normalize,
         report.as_deref_mut(),
     )?;
-    let stage = &core.stages[0];
-    let fft_started = Instant::now();
+    execute_mixed_transition_timed(
+        communicator,
+        &core.initial_transition.backward,
+        &mut workspace.intermediate,
+        &mut workspace.transpose,
+        &mut report,
+        0,
+    )?;
     let active = workspace
         .intermediate
         .active_view()
         .map_err(FftError::Array)?;
     let mut target = destination.view_mut();
-    let result = mixed_complex_reverse(
-        &stage.local,
-        stage.input.as_ref(),
-        stage.axis,
-        active.as_slice(),
-        target.as_mut_slice(),
-        &mut workspace.embedding_line,
-        &mut workspace.fft_scratch,
-        &mut workspace.line_buffer,
-        normalize,
-    );
-    super::record_fft_timing(&mut report, 0, fft_started);
-    agree_result(core.stages[0].input.topology().communicator(), result)
+    if active.as_slice().len() != target.as_slice().len() {
+        return Err(MixedError::Fft(FftError::PreparationFailed));
+    }
+    target.as_mut_slice().copy_from_slice(active.as_slice());
+    Ok(())
 }
 
 fn execute_mixed_c2c_forward_ip<R: FftReal, const N: usize, const M: usize>(
@@ -2309,37 +2395,22 @@ fn execute_mixed_c2c_forward_ip<R: FftReal, const N: usize, const M: usize>(
 where
     Complex<R>: Equivalence,
 {
-    let communicator = core.stages[0].input.topology().communicator();
-    {
-        let fft_started = Instant::now();
-        let stage_result = (|| {
-            let stage = &core.stages[0];
-            let mut active = array.active_view_mut().map_err(FftError::Array)?;
-            mixed_complex_forward_in_place(
-                &stage.local,
-                stage.output.as_ref(),
-                stage.axis,
-                active.as_mut_slice(),
-                embedding,
-                scratch,
-                line,
-            )
-        })();
-        super::record_fft_timing(&mut report, 0, fft_started);
-        agree_result(communicator, stage_result)?;
+    if core.active_stage_count == 0 {
+        return Ok(());
     }
-    for (index, transition) in core.transitions.iter().enumerate() {
-        execute_mixed_transition_timed(
-            communicator,
-            &transition.forward,
-            array,
-            transpose,
-            &mut report,
-            index,
-        )?;
+    let communicator = core.canonical_input.topology().communicator();
+    execute_mixed_transition_timed(
+        communicator,
+        &core.initial_transition.forward,
+        array,
+        transpose,
+        &mut report,
+        0,
+    )?;
+    for index in 0..core.stages.len() {
+        let stage = &core.stages[index];
         let fft_started = Instant::now();
         let stage_result = (|| {
-            let stage = &core.stages[index + 1];
             let mut active = array.active_view_mut().map_err(FftError::Array)?;
             mixed_complex_forward_in_place(
                 &stage.local,
@@ -2351,8 +2422,18 @@ where
                 line,
             )
         })();
-        super::record_fft_timing(&mut report, index + 1, fft_started);
+        super::record_fft_timing(&mut report, index, fft_started);
         agree_result(communicator, stage_result)?;
+        if index < core.transitions.len() {
+            execute_mixed_transition_timed(
+                communicator,
+                &core.transitions[index].forward,
+                array,
+                transpose,
+                &mut report,
+                index,
+            )?;
+        }
     }
     Ok(())
 }
@@ -2370,16 +2451,19 @@ fn execute_mixed_c2c_reverse_ip<R: FftReal, const N: usize, const M: usize>(
 where
     Complex<R>: Equivalence,
 {
-    let communicator = core.stages[0].input.topology().communicator();
+    if core.active_stage_count == 0 {
+        return Ok(());
+    }
+    let communicator = core.canonical_input.topology().communicator();
     let last = core.stages.len() - 1;
     {
+        let stage = &core.stages[last];
         let fft_started = Instant::now();
         let stage_result = (|| {
-            let stage = &core.stages[last];
             let mut active = array.active_view_mut().map_err(FftError::Array)?;
             mixed_complex_reverse_in_place(
                 &stage.local,
-                stage.input.as_ref(),
+                stage.output.as_ref(),
                 stage.axis,
                 active.as_mut_slice(),
                 embedding,
@@ -2391,22 +2475,22 @@ where
         super::record_fft_timing(&mut report, last, fft_started);
         agree_result(communicator, stage_result)?;
     }
-    for (index, transition) in core.transitions.iter().enumerate().rev() {
+    for index in (0..core.transitions.len()).rev() {
         execute_mixed_transition_timed(
             communicator,
-            &transition.backward,
+            &core.transitions[index].backward,
             array,
             transpose,
             &mut report,
             index,
         )?;
+        let stage = &core.stages[index];
         let fft_started = Instant::now();
         let stage_result = (|| {
-            let stage = &core.stages[index];
             let mut active = array.active_view_mut().map_err(FftError::Array)?;
             mixed_complex_reverse_in_place(
                 &stage.local,
-                stage.input.as_ref(),
+                stage.output.as_ref(),
                 stage.axis,
                 active.as_mut_slice(),
                 embedding,
@@ -2418,6 +2502,14 @@ where
         super::record_fft_timing(&mut report, index, fft_started);
         agree_result(communicator, stage_result)?;
     }
+    execute_mixed_transition_timed(
+        communicator,
+        &core.initial_transition.backward,
+        array,
+        transpose,
+        &mut report,
+        0,
+    )?;
     Ok(())
 }
 
@@ -2431,27 +2523,80 @@ fn execute_mixed_c2c_overlap<R: FftReal, const N: usize, const M: usize>(
 where
     Complex<R>: Equivalence,
 {
-    let communicator = core.stages[0].input.topology().communicator();
+    if core.active_stage_count == 0 {
+        let mut target = destination.view_mut();
+        let source_view = source.view();
+        if target.as_slice().len() != source_view.as_slice().len() {
+            return Err(MixedError::Fft(FftError::PreparationFailed).into());
+        }
+        target
+            .as_mut_slice()
+            .copy_from_slice(source_view.as_slice());
+        return Ok(());
+    }
+    let communicator = core.canonical_input.topology().communicator();
+    let normalize = matches!(direction, Direction::Inverse);
     let forward = matches!(direction, Direction::Forward);
     if forward {
-        let stage = &core.stages[0];
         let source_view = source.view();
-        let result = workspace
+        workspace
             .intermediate
-            .overwrite_with(stage.output.as_ref(), |mut target| {
-                mixed_complex_forward(
-                    &stage.local,
-                    stage.output.as_ref(),
-                    stage.axis,
-                    source_view.as_slice(),
-                    target.as_mut_slice(),
+            .overwrite_with(core.canonical_input.as_ref(), |mut target| {
+                if target.as_mut_slice().len() != source_view.as_slice().len() {
+                    return Err(MixedError::Fft(FftError::PreparationFailed));
+                }
+                target
+                    .as_mut_slice()
+                    .copy_from_slice(source_view.as_slice());
+                Ok(())
+            })
+            .map_err(map_overwrite)?;
+        let stage0 = &core.stages[0];
+        match &core.initial_transition.forward {
+            super::C2cTransition::PointToPoint(plan) => {
+                let callback = |data: &mut [Complex<R>]| {
+                    mixed_complex_forward_in_place(
+                        &stage0.local,
+                        stage0.output.as_ref(),
+                        stage0.axis,
+                        data,
+                        &mut workspace.embedding_line,
+                        &mut workspace.fft_scratch,
+                        &mut workspace.line_buffer,
+                    )
+                };
+                plan.execute_in_place_with_callback(
+                    &mut workspace.intermediate,
+                    &mut workspace.transpose,
+                    callback,
+                )
+                .map_err(map_mixed_overlap)?;
+            }
+            super::C2cTransition::Identity | super::C2cTransition::Local(_) => {
+                super::execute_transition(
+                    &core.initial_transition.forward,
+                    &mut workspace.intermediate,
+                    &mut workspace.transpose,
+                )
+                .map_err(MixedError::Fft)?;
+                let mut active = workspace
+                    .intermediate
+                    .active_view_mut()
+                    .map_err(FftError::Array)?;
+                mixed_complex_forward_in_place(
+                    &stage0.local,
+                    stage0.output.as_ref(),
+                    stage0.axis,
+                    active.as_mut_slice(),
                     &mut workspace.embedding_line,
                     &mut workspace.fft_scratch,
                     &mut workspace.line_buffer,
-                )
-            })
-            .map_err(map_overwrite);
-        agree_result(communicator, result)?;
+                )?;
+            }
+            super::C2cTransition::AllToAllv(_) => {
+                return Err(FftOverlapError::UnsupportedTransport);
+            }
+        }
         for (index, transition) in core.transitions.iter().enumerate() {
             let stage = &core.stages[index + 1];
             match &transition.forward {
@@ -2503,23 +2648,36 @@ where
     } else {
         let last = core.stages.len() - 1;
         let source_view = source.view();
-        let result = workspace
+        let overwrite = workspace
             .intermediate
             .overwrite_with(core.stages[last].output.as_ref(), |mut target| {
-                mixed_complex_reverse(
-                    &core.stages[last].local,
-                    core.stages[last].input.as_ref(),
-                    core.stages[last].axis,
-                    source_view.as_slice(),
-                    target.as_mut_slice(),
-                    &mut workspace.embedding_line,
-                    &mut workspace.fft_scratch,
-                    &mut workspace.line_buffer,
-                    matches!(direction, Direction::Inverse),
-                )
+                if target.as_mut_slice().len() != source_view.as_slice().len() {
+                    return Err(MixedError::Fft(FftError::PreparationFailed));
+                }
+                target
+                    .as_mut_slice()
+                    .copy_from_slice(source_view.as_slice());
+                Ok(())
             })
             .map_err(map_overwrite);
-        agree_result(communicator, result)?;
+        agree_result(communicator, overwrite)?;
+        {
+            let stage = &core.stages[last];
+            let mut active = workspace
+                .intermediate
+                .active_view_mut()
+                .map_err(FftError::Array)?;
+            mixed_complex_reverse_in_place(
+                &stage.local,
+                stage.output.as_ref(),
+                stage.axis,
+                active.as_mut_slice(),
+                &mut workspace.embedding_line,
+                &mut workspace.fft_scratch,
+                &mut workspace.line_buffer,
+                normalize,
+            )?;
+        }
         for (index, transition) in core.transitions.iter().enumerate().rev() {
             let stage = &core.stages[index];
             match &transition.backward {
@@ -2527,13 +2685,13 @@ where
                     let callback = |data: &mut [Complex<R>]| {
                         mixed_complex_reverse_in_place(
                             &stage.local,
-                            stage.input.as_ref(),
+                            stage.output.as_ref(),
                             stage.axis,
                             data,
                             &mut workspace.embedding_line,
                             &mut workspace.fft_scratch,
                             &mut workspace.line_buffer,
-                            matches!(direction, Direction::Inverse),
+                            normalize,
                         )
                     };
                     plan.execute_in_place_with_callback(
@@ -2556,13 +2714,13 @@ where
                         .map_err(FftError::Array)?;
                     mixed_complex_reverse_in_place(
                         &stage.local,
-                        stage.input.as_ref(),
+                        stage.output.as_ref(),
                         stage.axis,
                         active.as_mut_slice(),
                         &mut workspace.embedding_line,
                         &mut workspace.fft_scratch,
                         &mut workspace.line_buffer,
-                        matches!(direction, Direction::Inverse),
+                        normalize,
                     )?;
                 }
                 super::C2cTransition::AllToAllv(_) => {
@@ -2570,15 +2728,22 @@ where
                 }
             }
         }
+        super::execute_transition(
+            &core.initial_transition.backward,
+            &mut workspace.intermediate,
+            &mut workspace.transpose,
+        )
+        .map_err(MixedError::Fft)?;
     }
     let active = workspace
         .intermediate
         .active_view()
         .map_err(FftError::Array)?;
-    destination
-        .view_mut()
-        .as_mut_slice()
-        .copy_from_slice(active.as_slice());
+    let mut target = destination.view_mut();
+    if target.as_slice().len() != active.as_slice().len() {
+        return Err(MixedError::Fft(FftError::PreparationFailed).into());
+    }
+    target.as_mut_slice().copy_from_slice(active.as_slice());
     Ok(())
 }
 
@@ -2596,7 +2761,7 @@ fn validate_mixed_c2c_oop<R: FftReal, const N: usize, const M: usize>(
     if !Arc::ptr_eq(&workspace.core, core) {
         return Err(MixedError::Fft(FftError::WorkspaceMismatch));
     }
-    let input = &core.stages[0].input;
+    let input = &core.canonical_input;
     let output = &core.stages[core.stages.len() - 1].output;
     let (expected_source, expected_destination) = match direction {
         Direction::Forward => (input, output),
@@ -2679,7 +2844,7 @@ fn validate_mixed_c2c_ip<R: FftReal, const N: usize, const M: usize>(
     )
     .map_err(MixedError::Fft)?;
     let expected = match direction {
-        Direction::Forward => &core.stages[0].input,
+        Direction::Forward => &core.canonical_input,
         Direction::Inverse | Direction::Backward => &core.stages[core.stages.len() - 1].output,
     };
     if !array
@@ -2835,12 +3000,8 @@ where
         transforms: [AxisTransform; N],
         directions: FourierDirections<N>,
     ) -> Result<Self, MixedError> {
-        let input = Pencil::new(
-            Arc::clone(&topology),
-            global_shape,
-            std::array::from_fn(|axis| axis),
-        )
-        .map_err(FftError::Pencil);
+        let input =
+            Pencil::new_default(Arc::clone(&topology), global_shape).map_err(FftError::Pencil);
         Self::construct(
             topology,
             global_shape,
@@ -2896,12 +3057,8 @@ where
         transforms: [AxisTransform; N],
         layout: DistributedLayout,
     ) -> Result<Self, MixedError> {
-        let input = Pencil::new(
-            Arc::clone(&topology),
-            global_shape,
-            std::array::from_fn(|axis| axis),
-        )
-        .map_err(FftError::Pencil);
+        let input =
+            Pencil::new_default(Arc::clone(&topology), global_shape).map_err(FftError::Pencil);
         Self::construct(
             topology,
             global_shape,
@@ -2929,10 +3086,9 @@ where
             Arc::clone(self.input_pencil().topology()),
             *self.input_pencil().global_shape(),
             self.core.extra_shape.clone(),
-            Pencil::new(
+            Pencil::new_default(
                 Arc::clone(self.input_pencil().topology()),
                 *self.input_pencil().global_shape(),
-                std::array::from_fn(|axis| axis),
             )
             .map_err(FftError::Pencil),
             self.core.transforms,
@@ -2967,7 +3123,7 @@ where
 
     /// Returns the canonical real input pencil.
     pub fn input_pencil(&self) -> &Arc<Pencil<N, M>> {
-        &self.core.stages[0].input
+        &self.core.canonical_input
     }
 
     /// Returns the reduced complex output pencil.
@@ -2982,7 +3138,7 @@ where
 
     /// Returns the logical RFFT axis.
     pub fn reduction_axis(&self) -> usize {
-        N - 1 - self.core.real_stage_index
+        self.core.stages[self.core.real_stage_index].axis
     }
 
     /// Returns the original real extent on the RFFT axis.
@@ -3069,7 +3225,6 @@ where
 
     /// Allocates reusable out-of-place workspace.
     pub fn allocate_workspace(&self) -> Result<MixedR2cWorkspace<R, N, M>, MixedError> {
-        let boundary = self.core.real_stage_index;
         let intermediate = ManyPencilArray::from_elem(
             self.core.complex_pencils.clone(),
             0,
@@ -3077,27 +3232,19 @@ where
             zero_complex::<R>(),
         )
         .map_err(map_array_allocation)?;
-        let real_intermediate = if boundary == 0 {
-            None
-        } else {
-            Some(
-                ManyPencilArray::from_elem(
-                    self.core.real_pencils.clone(),
-                    0,
-                    self.core.extra_shape.clone(),
-                    R::zero(),
-                )
-                .map_err(map_array_allocation)?,
+        let real_intermediate = Some(
+            ManyPencilArray::from_elem(
+                self.core.real_pencils.clone(),
+                0,
+                self.core.extra_shape.clone(),
+                R::zero(),
             )
-        };
-        let real_transpose = if boundary == 0 {
-            None
-        } else {
-            Some(TransposeWorkspace::from_vecs(
-                initialized_vec(self.core.real_transpose_send_len, R::zero())?,
-                initialized_vec(self.core.real_transpose_receive_len, R::zero())?,
-            ))
-        };
+            .map_err(map_array_allocation)?,
+        );
+        let real_transpose = Some(TransposeWorkspace::from_vecs(
+            initialized_vec(self.core.real_transpose_send_len, R::zero())?,
+            initialized_vec(self.core.real_transpose_receive_len, R::zero())?,
+        ));
         let buffers = allocate_complex_workspace_buffers::<R>(
             self.core.transpose_send_len,
             self.core.transpose_receive_len,
@@ -3158,14 +3305,10 @@ where
             self.core.fft_scratch_len,
             self.core.complex_line_len,
         )?;
-        let real_transpose = if self.core.real_stage_index == 0 {
-            None
-        } else {
-            Some(TransposeWorkspace::from_vecs(
-                initialized_vec(self.core.real_transpose_send_len, R::zero())?,
-                initialized_vec(self.core.real_transpose_receive_len, R::zero())?,
-            ))
-        };
+        let real_transpose = Some(TransposeWorkspace::from_vecs(
+            initialized_vec(self.core.real_transpose_send_len, R::zero())?,
+            initialized_vec(self.core.real_transpose_receive_len, R::zero())?,
+        ));
         let line_buffers = mixed_r2c_line_buffers(&self.core)?;
         Ok(MixedR2cInPlaceWorkspace {
             core: Arc::clone(&self.core),
@@ -3386,12 +3529,8 @@ where
         transforms: [AxisTransform; N],
         options: PlanOptions,
     ) -> Result<Self, BackendInitError<MixedError>> {
-        let input = Pencil::new(
-            Arc::clone(&topology),
-            global_shape,
-            std::array::from_fn(|axis| axis),
-        )
-        .map_err(FftError::Pencil);
+        let input =
+            Pencil::new_default(Arc::clone(&topology), global_shape).map_err(FftError::Pencil);
         Self::construct_with_backend(
             topology,
             global_shape,
@@ -3412,12 +3551,7 @@ where
     pub fn with_fftw(&self, options: PlanOptions) -> Result<Self, BackendInitError<MixedError>> {
         let topology = Arc::clone(self.input_pencil().topology());
         let shape = *self.input_pencil().global_shape();
-        let input = Pencil::new(
-            Arc::clone(&topology),
-            shape,
-            std::array::from_fn(|axis| axis),
-        )
-        .map_err(FftError::Pencil);
+        let input = Pencil::new_default(Arc::clone(&topology), shape).map_err(FftError::Pencil);
         let mut plan = Self::construct_with_backend(
             topology,
             shape,
@@ -3445,11 +3579,14 @@ where
         backend: BackendChoice,
     ) -> Result<Self, BackendInitError<MixedError>> {
         let communicator = topology.communicator();
-        let local_boundary = validate_r2c_graph(transforms).ok();
+        let local_graph = validate_r2c_graph(transforms).ok();
         let mut reduced_shape = global_shape;
-        let original_len = local_boundary.map(|axis| global_shape[axis]).unwrap_or(0);
-        if let Some(axis) = local_boundary {
-            reduced_shape[axis] = global_shape[axis] / 2 + 1;
+        let original_len = local_graph
+            .as_ref()
+            .map(|(axis, _)| global_shape[*axis])
+            .unwrap_or(0);
+        if let Some((axis, _)) = &local_graph {
+            reduced_shape[*axis] = global_shape[*axis] / 2 + 1;
         }
         let expected_len = mixed_descriptor_len::<N, M>(&extra_shape)
             .and_then(|length| length.checked_add(N + super::BACKEND_DESCRIPTOR_WORDS));
@@ -3461,7 +3598,10 @@ where
                 &extra_shape,
                 transforms,
                 2,
-                local_boundary.unwrap_or(usize::MAX),
+                local_graph
+                    .as_ref()
+                    .map(|(axis, _)| *axis)
+                    .unwrap_or(usize::MAX),
                 original_len,
                 layout,
             )
@@ -3494,36 +3634,34 @@ where
             communicator,
             validate_r2c_directions(transforms, directions),
         )?;
-        let reduction_axis = agree_result(communicator, validate_r2c_graph(transforms))?;
-        let boundary = N
-            .checked_sub(1 + reduction_axis)
-            .ok_or(MixedError::Fft(FftError::PreparationFailed))?;
-        let input = agree_result(communicator, validate_input(input, &topology, global_shape))?;
+        let (reduction_axis, axes) = agree_result(communicator, validate_r2c_graph(transforms))?;
+        let input = agree_result(
+            communicator,
+            validate_c2c_input(input, &topology, global_shape),
+        )?;
         let mut reduced_shape = global_shape;
         let real_len = global_shape[reduction_axis];
         reduced_shape[reduction_axis] = real_len / 2 + 1;
         let original_route = agree_result(
             communicator,
-            build_route(
+            build_c2c_route_ordered(
                 Ok(Arc::clone(&input)),
                 &topology,
                 global_shape,
+                &axes,
                 layout.permute_dims,
             ),
         )?;
-        let reduced_input = Pencil::new(
-            Arc::clone(&topology),
-            reduced_shape,
-            std::array::from_fn(|axis| axis),
-        )
-        .map_err(FftError::Pencil);
+        let reduced_input =
+            Pencil::new_default(Arc::clone(&topology), reduced_shape).map_err(FftError::Pencil);
         let reduced_input = agree_result(communicator, reduced_input)?;
         let reduced_route = agree_result(
             communicator,
-            build_route(
+            build_c2c_route_ordered(
                 Ok(reduced_input),
                 &topology,
                 reduced_shape,
+                &axes,
                 layout.permute_dims,
             ),
         )?;
@@ -3532,7 +3670,6 @@ where
             &reduced_route,
             global_shape,
             reduced_shape,
-            reduction_axis,
             transforms,
             directions,
             backend,
@@ -3547,8 +3684,28 @@ where
             prepared.expect("collective backend preflight accepted");
         let raw_absolute_threshold = agree_result(
             communicator,
-            mixed_raw_threshold::<R, N, M>(&stages, &extra_shape, boundary),
+            mixed_raw_threshold::<R, N, M>(&stages, &extra_shape, 0),
         )?;
+        let initial_layouts = [Arc::clone(&input), Arc::clone(&stages[0].input)];
+        let (mut initial_transitions, _, _, real_transpose_send_len, real_transpose_receive_len) =
+            agree_result(
+                communicator,
+                build_transitions::<N, M>(
+                    communicator,
+                    &initial_layouts,
+                    &initial_layouts,
+                    &[original_route.distributed[0]],
+                    &extra_shape,
+                    layout.transpose_method,
+                    1,
+                ),
+            )?;
+        let initial_transition =
+            initial_transitions
+                .pop()
+                .ok_or(BackendInitError::Local(MixedError::Fft(
+                    FftError::PreparationFailed,
+                )))?;
         let (transition_inputs, transition_outputs) = agree_result(
             communicator,
             super::pencil_columns(
@@ -3556,48 +3713,34 @@ where
                 stages.iter().map(|stage| &stage.output),
             ),
         )?;
-        let mut distributed = Vec::new();
-        agree_result(
-            communicator,
-            distributed
-                .try_reserve_exact(N - 1)
-                .map_err(|_| MixedError::Fft(FftError::AllocationFailed { required: N - 1 })),
-        )?;
-        for index in 0..N - 1 {
-            distributed.push(if index < boundary {
-                original_route.distributed[index]
-            } else {
-                reduced_route.distributed[index]
-            });
-        }
-        let (
-            transitions,
-            transpose_send_len,
-            transpose_receive_len,
-            real_transpose_send_len,
-            real_transpose_receive_len,
-        ) = agree_result(
+        let (transitions, transpose_send_len, transpose_receive_len, _, _) = agree_result(
             communicator,
             build_transitions::<N, M>(
                 communicator,
                 &transition_inputs,
                 &transition_outputs,
-                &distributed,
+                &reduced_route.distributed[1..],
                 &extra_shape,
                 layout.transpose_method,
-                boundary,
+                0,
             ),
         )?;
-        let real_pencils = agree_result(communicator, mixed_r2c_real_pencils(&stages, boundary))?;
-        let complex_pencils =
-            agree_result(communicator, mixed_r2c_complex_pencils(&stages, boundary))?;
+        let real_pencils = agree_result(
+            communicator,
+            registered_pencils(std::iter::once(&input).chain(std::iter::once(&stages[0].input)))
+                .map_err(MixedError::from),
+        )?;
+        let complex_pencils = agree_result(
+            communicator,
+            registered_pencils(stages.iter().map(|stage| &stage.output)).map_err(MixedError::from),
+        )?;
         let (real_line_required, complex_line_required) = agree_result(
             communicator,
             (|| {
                 let mut real_line_required = 0;
                 let mut complex_line_required = 0;
                 for stage in &stages {
-                    let stride = memory_stride(stage.input.as_ref(), stage.axis)?;
+                    let stride = memory_stride(stage.output.as_ref(), stage.axis)?;
                     match &stage.local {
                         MixedR2cStageLocal::Real(local) if stride > 1 => {
                             real_line_required = real_line_required.max(local_line_len_real(local));
@@ -3609,7 +3752,7 @@ where
                         _ => {}
                     }
                 }
-                if memory_stride(stages[boundary].input.as_ref(), stages[boundary].axis)? > 1 {
+                if memory_stride(stages[0].output.as_ref(), stages[0].axis)? > 1 {
                     complex_line_required = complex_line_required.max(real_len / 2 + 1);
                 }
                 Ok::<_, MixedError>((real_line_required, complex_line_required))
@@ -3618,6 +3761,8 @@ where
         Ok(Self {
             core: Arc::new(MixedR2cCore {
                 stages,
+                initial_transition,
+                canonical_input: input,
                 transitions: transitions.into_boxed_slice(),
                 real_pencils,
                 complex_pencils,
@@ -3625,7 +3770,7 @@ where
                 transforms,
                 layout,
                 descriptor: descriptor.into_boxed_slice(),
-                real_stage_index: boundary,
+                real_stage_index: 0,
                 real_len,
                 complex_len: real_len / 2 + 1,
                 embedding_len,
@@ -3653,6 +3798,9 @@ where
     ) -> Result<(), MixedError> {
         let started = Instant::now();
         let communicator = self.input_pencil().topology().communicator();
+        if let Some(timing) = report.as_deref_mut() {
+            timing.stages.set_active_len(self.core.stages.len());
+        }
         agree_execution_descriptor_ref::<N, M>(
             communicator,
             if report.is_some() {
@@ -3692,6 +3840,9 @@ where
     ) -> Result<(), MixedError> {
         let started = Instant::now();
         let communicator = self.input_pencil().topology().communicator();
+        if let Some(timing) = report.as_deref_mut() {
+            timing.stages.set_active_len(self.core.stages.len());
+        }
         agree_execution_descriptor_ref::<N, M>(
             communicator,
             if report.is_some() {
@@ -3754,10 +3905,12 @@ where
         result?;
         if !collective_valid(
             communicator,
-            self.core
-                .transitions
-                .iter()
-                .all(|t| t.forward.supports_overlap()),
+            self.core.initial_transition.forward.supports_overlap()
+                && self
+                    .core
+                    .transitions
+                    .iter()
+                    .all(|t| t.forward.supports_overlap()),
         ) {
             return Err(FftOverlapError::UnsupportedTransport);
         }
@@ -3794,10 +3947,12 @@ where
         result?;
         if !collective_valid(
             communicator,
-            self.core
-                .transitions
-                .iter()
-                .all(|t| t.backward.supports_overlap()),
+            self.core.initial_transition.backward.supports_overlap()
+                && self
+                    .core
+                    .transitions
+                    .iter()
+                    .all(|t| t.backward.supports_overlap()),
         ) {
             return Err(FftOverlapError::UnsupportedTransport);
         }
@@ -3813,6 +3968,9 @@ where
     ) -> Result<(), MixedError> {
         let started = Instant::now();
         let communicator = self.input_pencil().topology().communicator();
+        if let Some(timing) = report.as_deref_mut() {
+            timing.stages.set_active_len(self.core.stages.len());
+        }
         agree_execution_descriptor_ref::<N, M>(
             communicator,
             if report.is_some() {
@@ -3865,132 +4023,110 @@ where
 
 #[allow(clippy::type_complexity)]
 fn prepare_mixed_r2c_stages<R: FftReal, const N: usize, const M: usize>(
-    original_route: &RouteCandidate<N, M>,
-    reduced_route: &RouteCandidate<N, M>,
+    original_route: &C2cRouteCandidate<N, M>,
+    reduced_route: &C2cRouteCandidate<N, M>,
     original_shape: [usize; N],
     reduced_shape: [usize; N],
-    boundary: usize,
     transforms: [AxisTransform; N],
     directions: FourierDirections<N>,
     backend: BackendChoice,
 ) -> Result<(Box<[MixedR2cStage<R, N, M>]>, usize, usize, usize, usize), BackendInitError<MixedError>>
 {
-    if original_route.stages.len() != N || reduced_route.stages.len() != N {
+    if original_route.stages.len() != reduced_route.stages.len() || original_route.stages.is_empty()
+    {
         return Err(BackendInitError::Local(MixedError::Fft(
             FftError::PreparationFailed,
         )));
     }
     let mut stages = Vec::new();
     stages
-        .try_reserve_exact(N)
-        .map_err(|_| MixedError::Fft(FftError::AllocationFailed { required: N }))?;
+        .try_reserve_exact(original_route.stages.len())
+        .map_err(|_| {
+            MixedError::Fft(FftError::AllocationFailed {
+                required: original_route.stages.len(),
+            })
+        })?;
     let mut embedding_len = 0;
     let mut scratch_len = 0;
     let mut real_line_len = 0;
     let mut complex_line_len = 0;
-    for index in 0..N {
-        let axis = N - 1 - index;
-        let (input, output, local) = if axis > boundary {
-            validate_stage_pencil(&original_route.stages[index], axis, original_shape[axis])?;
-            let local = match transforms[axis] {
-                AxisTransform::None => MixedR2cStageLocal::Real(MixedRealLocal::Identity),
-                AxisTransform::R2r(kind) => MixedR2cStageLocal::Real(MixedRealLocal::R2r(
-                    mixed_r2r_local::<R>(kind, original_shape[axis], backend)?,
-                )),
-                _ => return Err(BackendInitError::Local(MixedError::InvalidGraph)),
-            };
-            (
-                Arc::clone(&original_route.stages[index]),
-                Arc::clone(&original_route.stages[index]),
-                local,
-            )
-        } else if axis == boundary {
-            validate_stage_pencil(&original_route.stages[index], axis, original_shape[axis])?;
-            validate_stage_pencil(&reduced_route.stages[index], axis, reduced_shape[axis])?;
-            (
-                Arc::clone(&original_route.stages[index]),
-                Arc::clone(&reduced_route.stages[index]),
-                MixedR2cStageLocal::Real(MixedRealLocal::Rfft(match backend {
-                    BackendChoice::RustFft => LocalR2cPlan::new(original_shape[axis])
-                        .map_err(MixedError::from)
-                        .map_err(BackendInitError::Local)?,
-                    #[cfg(feature = "fftw")]
-                    BackendChoice::Fftw(options) => {
-                        LocalR2cPlan::new_fftw(original_shape[axis], options).map_err(|error| {
-                            match error {
-                                BackendInitError::Local(e) => {
-                                    BackendInitError::Local(MixedError::LocalR2c(e))
-                                }
-                                BackendInitError::Native(e) => BackendInitError::Native(e),
-                                BackendInitError::PeerPreflight => BackendInitError::PeerPreflight,
-                            }
-                        })?
-                    }
-                })),
-            )
-        } else {
-            validate_stage_pencil(&reduced_route.stages[index], axis, reduced_shape[axis])?;
-            let local = match transforms[axis] {
-                AxisTransform::None => MixedR2cStageLocal::Complex(MixedComplexLocal::Identity),
-                AxisTransform::Fft => {
-                    MixedR2cStageLocal::Complex(MixedComplexLocal::Fft(match backend {
-                        BackendChoice::RustFft => LocalC2cPlan::new_with_sign(
-                            reduced_shape[axis],
-                            directions.get(axis) == Some(FourierDirection::Backward),
-                        )
-                        .map_err(MixedError::from)
-                        .map_err(BackendInitError::Local)?,
-                        #[cfg(feature = "fftw")]
-                        BackendChoice::Fftw(options) => LocalC2cPlan::new_fftw_with_sign(
-                            reduced_shape[axis],
-                            directions.get(axis) == Some(FourierDirection::Backward),
-                            options,
-                        )
-                        .map_err(|error| match error {
-                            BackendInitError::Local(e) => {
-                                BackendInitError::Local(MixedError::LocalC2c(e))
-                            }
-                            BackendInitError::Native(e) => BackendInitError::Native(e),
-                            BackendInitError::PeerPreflight => BackendInitError::PeerPreflight,
-                        })?,
-                    }))
+    let boundary_axis = original_route.stages[0].axis;
+    validate_stage_pencil(
+        &original_route.stages[0].output,
+        boundary_axis,
+        original_shape[boundary_axis],
+    )?;
+    validate_stage_pencil(
+        &reduced_route.stages[0].output,
+        boundary_axis,
+        reduced_shape[boundary_axis],
+    )?;
+    let real_local = MixedRealLocal::Rfft(match backend {
+        BackendChoice::RustFft => LocalR2cPlan::new(original_shape[boundary_axis])
+            .map_err(MixedError::from)
+            .map_err(BackendInitError::Local)?,
+        #[cfg(feature = "fftw")]
+        BackendChoice::Fftw(options) => {
+            LocalR2cPlan::new_fftw(original_shape[boundary_axis], options).map_err(|error| {
+                match error {
+                    BackendInitError::Local(e) => BackendInitError::Local(MixedError::LocalR2c(e)),
+                    BackendInitError::Native(e) => BackendInitError::Native(e),
+                    BackendInitError::PeerPreflight => BackendInitError::PeerPreflight,
                 }
-                AxisTransform::R2r(kind) => {
-                    MixedR2cStageLocal::Complex(MixedComplexLocal::R2r(mixed_r2r_local::<
-                        Complex<R>,
-                    >(
-                        kind,
-                        reduced_shape[axis],
-                        backend,
-                    )?))
-                }
-                AxisTransform::Rfft => {
-                    return Err(BackendInitError::Local(MixedError::InvalidGraph));
-                }
-            };
-            (
-                Arc::clone(&reduced_route.stages[index]),
-                Arc::clone(&reduced_route.stages[index]),
-                local,
-            )
+            })?
+        }
+    });
+    embedding_len = embedding_len.max(real_local.embedding_len());
+    scratch_len = scratch_len.max(real_local.scratch_len());
+    real_line_len = real_line_len.max(real_local.line_len());
+    stages.push(MixedR2cStage {
+        axis: boundary_axis,
+        input: Arc::clone(&original_route.stages[0].output),
+        output: Arc::clone(&reduced_route.stages[0].output),
+        local: MixedR2cStageLocal::Real(real_local),
+    });
+    for stage in &reduced_route.stages[1..] {
+        let axis = stage.axis;
+        validate_stage_pencil(&stage.output, axis, reduced_shape[axis])?;
+        let local = match transforms[axis] {
+            AxisTransform::Fft => MixedComplexLocal::Fft(match backend {
+                BackendChoice::RustFft => LocalC2cPlan::new_with_sign(
+                    reduced_shape[axis],
+                    directions.get(axis) == Some(FourierDirection::Backward),
+                )
+                .map_err(MixedError::from)
+                .map_err(BackendInitError::Local)?,
+                #[cfg(feature = "fftw")]
+                BackendChoice::Fftw(options) => LocalC2cPlan::new_fftw_with_sign(
+                    reduced_shape[axis],
+                    directions.get(axis) == Some(FourierDirection::Backward),
+                    options,
+                )
+                .map_err(|error| match error {
+                    BackendInitError::Local(e) => BackendInitError::Local(MixedError::LocalC2c(e)),
+                    BackendInitError::Native(e) => BackendInitError::Native(e),
+                    BackendInitError::PeerPreflight => BackendInitError::PeerPreflight,
+                })?,
+            }),
+            AxisTransform::R2r(kind) => MixedComplexLocal::R2r(mixed_r2r_local::<Complex<R>>(
+                kind,
+                reduced_shape[axis],
+                backend,
+            )?),
+            AxisTransform::None | AxisTransform::Rfft => {
+                return Err(BackendInitError::Local(MixedError::InvalidGraph));
+            }
         };
-        match &local {
-            MixedR2cStageLocal::Real(local) => {
-                embedding_len = embedding_len.max(local.embedding_len());
-                scratch_len = scratch_len.max(local.scratch_len());
-                real_line_len = real_line_len.max(local.line_len());
-            }
-            MixedR2cStageLocal::Complex(local) => {
-                embedding_len = embedding_len.max(local.embedding_len());
-                scratch_len = scratch_len.max(local.scratch_len());
-                complex_line_len = complex_line_len.max(local.line_len());
-            }
+        embedding_len = embedding_len.max(local.embedding_len());
+        scratch_len = scratch_len.max(local.scratch_len());
+        if memory_stride(stage.output.as_ref(), axis)? > 1 {
+            complex_line_len = complex_line_len.max(local.line_len());
         }
         stages.push(MixedR2cStage {
             axis,
-            input,
-            output,
-            local,
+            input: Arc::clone(&stage.output),
+            output: Arc::clone(&stage.output),
+            local: MixedR2cStageLocal::Complex(local),
         });
     }
     Ok((
@@ -4008,33 +4144,6 @@ fn local_line_len_real<R: FftReal>(local: &MixedRealLocal<R>) -> usize {
 
 fn local_line_len_complex<R: FftReal>(local: &MixedComplexLocal<R>) -> usize {
     local.line_len()
-}
-
-fn mixed_r2c_real_pencils<R: FftReal, const N: usize, const M: usize>(
-    stages: &[MixedR2cStage<R, N, M>],
-    boundary: usize,
-) -> Result<Box<[Arc<Pencil<N, M>>]>, MixedError> {
-    let count = boundary
-        .checked_add(1)
-        .ok_or(MixedError::Fft(FftError::PreparationFailed))?;
-    if count > stages.len() {
-        return Err(MixedError::Fft(FftError::PreparationFailed));
-    }
-    Ok(registered_pencils(
-        stages[..count].iter().map(|stage| &stage.input),
-    )?)
-}
-
-fn mixed_r2c_complex_pencils<R: FftReal, const N: usize, const M: usize>(
-    stages: &[MixedR2cStage<R, N, M>],
-    boundary: usize,
-) -> Result<Box<[Arc<Pencil<N, M>>]>, MixedError> {
-    if boundary >= stages.len() {
-        return Err(MixedError::Fft(FftError::PreparationFailed));
-    }
-    Ok(registered_pencils(
-        stages[boundary..].iter().map(|stage| &stage.output),
-    )?)
 }
 
 fn mixed_r2c_line_buffers<R: FftReal, const N: usize, const M: usize>(
@@ -4062,12 +4171,9 @@ fn mixed_r2c_storage_requirements<R: FftReal, const N: usize, const M: usize>(
         core.stages[boundary].axis,
     )?;
     Ok(in_place_storage_requirements::<R, _, _>(
-        core.stages[..=boundary]
-            .iter()
-            .map(|stage| stage.input.local_len()),
-        core.stages[boundary..]
-            .iter()
-            .map(|stage| stage.output.local_len()),
+        std::iter::once(core.canonical_input.local_len())
+            .chain(std::iter::once(core.stages[boundary].input.local_len())),
+        core.stages.iter().map(|stage| stage.output.local_len()),
         core.extra_shape.element_count(),
         boundary_stride,
     )?)
@@ -4131,109 +4237,6 @@ fn mixed_raw_threshold<R: FftReal, const N: usize, const M: usize>(
         Ok(absolute)
     } else {
         Err(MixedError::Fft(FftError::PreparationFailed))
-    }
-}
-
-fn mixed_real_prefix_forward<R: FftReal, const N: usize, const M: usize>(
-    local: &MixedRealLocal<R>,
-    pencil: &Pencil<N, M>,
-    axis: usize,
-    source: &[R],
-    destination: &mut [R],
-    embedding: &mut [Complex<R>],
-    scratch: &mut [Complex<R>],
-    line: &mut [R],
-) -> Result<(), MixedError> {
-    match local {
-        MixedRealLocal::Identity => {
-            if source.len() != destination.len() {
-                return Err(MixedError::Fft(FftError::PreparationFailed));
-            }
-            destination.copy_from_slice(source);
-            Ok(())
-        }
-        MixedRealLocal::R2r(plan) => mixed_r2r_forward(
-            plan,
-            pencil,
-            axis,
-            source,
-            destination,
-            embedding,
-            scratch,
-            line,
-        ),
-        MixedRealLocal::Rfft(_) => Err(MixedError::InvalidGraph),
-    }
-}
-
-fn mixed_real_prefix_forward_in_place<R: FftReal, const N: usize, const M: usize>(
-    local: &MixedRealLocal<R>,
-    pencil: &Pencil<N, M>,
-    axis: usize,
-    data: &mut [R],
-    embedding: &mut [Complex<R>],
-    scratch: &mut [Complex<R>],
-    line: &mut [R],
-) -> Result<(), MixedError> {
-    match local {
-        MixedRealLocal::Identity => Ok(()),
-        MixedRealLocal::R2r(plan) => {
-            mixed_r2r_forward_in_place(plan, pencil, axis, data, embedding, scratch, line)
-        }
-        MixedRealLocal::Rfft(_) => Err(MixedError::InvalidGraph),
-    }
-}
-
-fn mixed_real_prefix_reverse<R: FftReal, const N: usize, const M: usize>(
-    local: &MixedRealLocal<R>,
-    pencil: &Pencil<N, M>,
-    axis: usize,
-    source: &[R],
-    destination: &mut [R],
-    embedding: &mut [Complex<R>],
-    scratch: &mut [Complex<R>],
-    line: &mut [R],
-    normalize: bool,
-) -> Result<(), MixedError> {
-    match local {
-        MixedRealLocal::Identity => {
-            if source.len() != destination.len() {
-                return Err(MixedError::Fft(FftError::PreparationFailed));
-            }
-            destination.copy_from_slice(source);
-            Ok(())
-        }
-        MixedRealLocal::R2r(plan) => mixed_r2r_reverse(
-            plan,
-            pencil,
-            axis,
-            source,
-            destination,
-            embedding,
-            scratch,
-            line,
-            normalize,
-        ),
-        MixedRealLocal::Rfft(_) => Err(MixedError::InvalidGraph),
-    }
-}
-
-fn mixed_real_prefix_reverse_in_place<R: FftReal, const N: usize, const M: usize>(
-    local: &MixedRealLocal<R>,
-    pencil: &Pencil<N, M>,
-    axis: usize,
-    data: &mut [R],
-    embedding: &mut [Complex<R>],
-    scratch: &mut [Complex<R>],
-    line: &mut [R],
-    normalize: bool,
-) -> Result<(), MixedError> {
-    match local {
-        MixedRealLocal::Identity => Ok(()),
-        MixedRealLocal::R2r(plan) => mixed_r2r_reverse_in_place(
-            plan, pencil, axis, data, embedding, scratch, line, normalize,
-        ),
-        MixedRealLocal::Rfft(_) => Err(MixedError::InvalidGraph),
     }
 }
 
@@ -4527,110 +4530,54 @@ fn execute_mixed_r2c_forward<R: FftReal, const N: usize, const M: usize>(
 where
     Complex<R>: Equivalence,
 {
-    let communicator = core.stages[0].input.topology().communicator();
-    let boundary = core.real_stage_index;
+    let communicator = core.canonical_input.topology().communicator();
     let source_view = source.view();
-    if boundary == 0 {
-        let stage = &core.stages[0];
-        let fft_started = Instant::now();
-        let overwrite_result = workspace
-            .intermediate
-            .overwrite_with(stage.output.as_ref(), |mut target| {
-                execute_mixed_boundary_real_forward(
-                    stage,
-                    source_view.as_slice(),
-                    target.as_mut_slice(),
-                    &mut workspace.real_source_line,
-                    &mut workspace.real_line,
-                    &mut workspace.complex_line,
-                    &mut workspace.fft_scratch,
-                )
-            })
-            .map_err(map_overwrite);
-        super::record_fft_timing(&mut report, 0, fft_started);
-        agree_result(communicator, overwrite_result)?;
-    } else {
-        let real = workspace
-            .real_intermediate
-            .as_mut()
-            .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
-        let stage0 = &core.stages[0];
-        let MixedR2cStageLocal::Real(local0) = &stage0.local else {
-            return Err(MixedError::Fft(FftError::PreparationFailed));
-        };
-        let fft_started = Instant::now();
-        let overwrite_result = real
-            .overwrite_with(stage0.output.as_ref(), |mut target| {
-                mixed_real_prefix_forward(
-                    local0,
-                    stage0.output.as_ref(),
-                    stage0.axis,
-                    source_view.as_slice(),
-                    target.as_mut_slice(),
-                    &mut workspace.embedding_line,
-                    &mut workspace.fft_scratch,
-                    &mut workspace.real_strided_line,
-                )
-            })
-            .map_err(map_overwrite);
-        super::record_fft_timing(&mut report, 0, fft_started);
-        agree_result(communicator, overwrite_result)?;
-        for index in 0..boundary {
-            let real_transpose = workspace
-                .real_transpose
-                .as_mut()
-                .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
-            execute_mixed_transition_timed(
-                communicator,
-                &core.transitions[index].forward,
-                real,
-                real_transpose,
-                &mut report,
-                index,
-            )?;
-            if index + 1 == boundary {
-                let active = real.active_view().map_err(FftError::Array)?;
-                let stage = &core.stages[boundary];
-                let fft_started = Instant::now();
-                let overwrite_result = workspace
-                    .intermediate
-                    .overwrite_with(stage.output.as_ref(), |mut target| {
-                        execute_mixed_boundary_real_forward(
-                            stage,
-                            active.as_slice(),
-                            target.as_mut_slice(),
-                            &mut workspace.real_source_line,
-                            &mut workspace.real_line,
-                            &mut workspace.complex_line,
-                            &mut workspace.fft_scratch,
-                        )
-                    })
-                    .map_err(map_overwrite);
-                super::record_fft_timing(&mut report, boundary, fft_started);
-                agree_result(communicator, overwrite_result)?;
-            } else {
-                let stage = &core.stages[index + 1];
-                let MixedR2cStageLocal::Real(local) = &stage.local else {
-                    return Err(MixedError::Fft(FftError::PreparationFailed));
-                };
-                let fft_started = Instant::now();
-                let stage_result = (|| {
-                    let mut active = real.active_view_mut().map_err(FftError::Array)?;
-                    mixed_real_prefix_forward_in_place(
-                        local,
-                        stage.output.as_ref(),
-                        stage.axis,
-                        active.as_mut_slice(),
-                        &mut workspace.embedding_line,
-                        &mut workspace.fft_scratch,
-                        &mut workspace.real_strided_line,
-                    )
-                })();
-                super::record_fft_timing(&mut report, index + 1, fft_started);
-                agree_result(communicator, stage_result)?;
+    let real = workspace
+        .real_intermediate
+        .as_mut()
+        .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
+    let overwrite_result = real
+        .overwrite_with(core.canonical_input.as_ref(), |mut target| {
+            if target.as_mut_slice().len() != source_view.as_slice().len() {
+                return Err(MixedError::Fft(FftError::PreparationFailed));
             }
-        }
-    }
+            target
+                .as_mut_slice()
+                .copy_from_slice(source_view.as_slice());
+            Ok(())
+        })
+        .map_err(map_overwrite);
+    agree_result(communicator, overwrite_result)?;
+    let real_transpose = workspace
+        .real_transpose
+        .as_mut()
+        .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
+    super::execute_transition_timed(
+        &core.initial_transition.forward,
+        real,
+        real_transpose,
+        report.as_deref_mut(),
+        0,
+    )?;
+    let active = real.active_view().map_err(FftError::Array)?;
+    let stage = &core.stages[0];
+    let fft_started = Instant::now();
+    let overwrite_result = workspace
+        .intermediate
+        .overwrite_with(stage.output.as_ref(), |mut target| {
+            execute_mixed_boundary_real_forward(
+                stage,
+                active.as_slice(),
+                target.as_mut_slice(),
+                &mut workspace.real_source_line,
+                &mut workspace.real_line,
+                &mut workspace.complex_line,
+                &mut workspace.fft_scratch,
+            )
+        })
+        .map_err(map_overwrite);
+    super::record_fft_timing(&mut report, 0, fft_started);
+    agree_result(communicator, overwrite_result)?;
     mixed_r2c_complex_forward_tail(
         core,
         &mut workspace.intermediate,
@@ -4654,8 +4601,7 @@ fn execute_mixed_r2c_reverse<R: FftReal, const N: usize, const M: usize>(
 where
     Complex<R>: Equivalence,
 {
-    let communicator = core.stages[0].input.topology().communicator();
-    let boundary = core.real_stage_index;
+    let communicator = core.canonical_input.topology().communicator();
     mixed_r2c_complex_reverse_tail(
         core,
         source,
@@ -4672,30 +4618,11 @@ where
         communicator,
         zero_mixed_boundary(core, &mut workspace.intermediate),
     )?;
-    let stage = &core.stages[boundary];
+    let stage = &core.stages[0];
     let active = workspace
         .intermediate
         .active_view()
         .map_err(FftError::Array)?;
-    if boundary == 0 {
-        let fft_started = Instant::now();
-        let result = {
-            let mut target = destination.view_mut();
-            execute_mixed_boundary_real_reverse(
-                stage,
-                active.as_slice(),
-                target.as_mut_slice(),
-                &mut workspace.complex_source_line,
-                &mut workspace.complex_line,
-                &mut workspace.real_line,
-                &mut workspace.fft_scratch,
-                normalize,
-            )
-        };
-        super::record_fft_timing(&mut report, boundary, fft_started);
-        let result = agree_result(communicator, result);
-        return result;
-    }
     let real = workspace
         .real_intermediate
         .as_mut()
@@ -4715,64 +4642,26 @@ where
             )
         })
         .map_err(map_overwrite);
-    super::record_fft_timing(&mut report, boundary, fft_started);
+    super::record_fft_timing(&mut report, 0, fft_started);
     agree_result(communicator, overwrite_result)?;
-    for index in (0..boundary).rev() {
-        let real_transpose = workspace
-            .real_transpose
-            .as_mut()
-            .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
-        execute_mixed_transition_timed(
-            communicator,
-            &core.transitions[index].backward,
-            real,
-            real_transpose,
-            &mut report,
-            index,
-        )?;
-        if index != 0 {
-            let stage = &core.stages[index];
-            let MixedR2cStageLocal::Real(local) = &stage.local else {
-                return Err(MixedError::Fft(FftError::PreparationFailed));
-            };
-            let fft_started = Instant::now();
-            let stage_result = (|| {
-                let mut active = real.active_view_mut().map_err(FftError::Array)?;
-                mixed_real_prefix_reverse_in_place(
-                    local,
-                    stage.input.as_ref(),
-                    stage.axis,
-                    active.as_mut_slice(),
-                    &mut workspace.embedding_line,
-                    &mut workspace.fft_scratch,
-                    &mut workspace.real_strided_line,
-                    normalize,
-                )
-            })();
-            super::record_fft_timing(&mut report, index, fft_started);
-            agree_result(communicator, stage_result)?;
-        }
-    }
+    let real_transpose = workspace
+        .real_transpose
+        .as_mut()
+        .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
+    super::execute_transition_timed(
+        &core.initial_transition.backward,
+        real,
+        real_transpose,
+        report,
+        0,
+    )?;
     let active = real.active_view().map_err(FftError::Array)?;
     let mut target = destination.view_mut();
-    let stage0 = &core.stages[0];
-    let MixedR2cStageLocal::Real(local0) = &stage0.local else {
+    if active.as_slice().len() != target.as_slice().len() {
         return Err(MixedError::Fft(FftError::PreparationFailed));
-    };
-    let fft_started = Instant::now();
-    let result = mixed_real_prefix_reverse(
-        local0,
-        stage0.input.as_ref(),
-        stage0.axis,
-        active.as_slice(),
-        target.as_mut_slice(),
-        &mut workspace.embedding_line,
-        &mut workspace.fft_scratch,
-        &mut workspace.real_strided_line,
-        normalize,
-    );
-    super::record_fft_timing(&mut report, 0, fft_started);
-    agree_result(communicator, result)
+    }
+    target.as_mut_slice().copy_from_slice(active.as_slice());
+    Ok(())
 }
 
 fn execute_mixed_r2c_forward_overlap<R: FftReal, const N: usize, const M: usize>(
@@ -4784,159 +4673,82 @@ fn execute_mixed_r2c_forward_overlap<R: FftReal, const N: usize, const M: usize>
 where
     Complex<R>: Equivalence,
 {
-    let comm = core.stages[0].input.topology().communicator();
-    let boundary = core.real_stage_index;
-    if boundary == 0 {
-        let stage = &core.stages[0];
-        let source_view = source.view();
-        let result = workspace
-            .intermediate
-            .overwrite_with(stage.output.as_ref(), |mut target| {
-                execute_mixed_boundary_real_forward(
-                    stage,
-                    source_view.as_slice(),
-                    target.as_mut_slice(),
-                    &mut workspace.real_source_line,
-                    &mut workspace.real_line,
-                    &mut workspace.complex_line,
-                    &mut workspace.fft_scratch,
-                )
-            })
-            .map_err(map_overwrite);
-        agree_result(comm, result)?;
-    } else {
-        let real = workspace
-            .real_intermediate
-            .as_mut()
-            .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
-        let stage = &core.stages[0];
-        let MixedR2cStageLocal::Real(local) = &stage.local else {
-            return Err(MixedError::Fft(FftError::PreparationFailed).into());
-        };
-        let source_view = source.view();
-        let result = real
-            .overwrite_with(stage.output.as_ref(), |mut target| {
-                mixed_real_prefix_forward(
-                    local,
-                    stage.output.as_ref(),
-                    stage.axis,
-                    source_view.as_slice(),
-                    target.as_mut_slice(),
-                    &mut workspace.embedding_line,
-                    &mut workspace.fft_scratch,
-                    &mut workspace.real_strided_line,
-                )
-            })
-            .map_err(map_overwrite);
-        agree_result(comm, result)?;
-        for index in 0..boundary {
-            if matches!(
-                core.transitions[index].forward,
-                super::C2cTransition::Identity | super::C2cTransition::Local(_)
-            ) {
-                super::execute_transition(
-                    &core.transitions[index].forward,
-                    real,
-                    workspace
-                        .real_transpose
-                        .as_mut()
-                        .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?,
-                )
-                .map_err(MixedError::Fft)?;
-                let stage = &core.stages[index + 1];
-                if index + 1 == boundary {
-                    let active = real.active_view().map_err(FftError::Array)?;
-                    workspace
-                        .intermediate
-                        .overwrite_with(stage.output.as_ref(), |mut out| {
-                            execute_mixed_boundary_real_forward(
-                                stage,
-                                active.as_slice(),
-                                out.as_mut_slice(),
-                                &mut workspace.real_source_line,
-                                &mut workspace.real_line,
-                                &mut workspace.complex_line,
-                                &mut workspace.fft_scratch,
-                            )
-                        })
-                        .map_err(map_overwrite)?;
-                } else {
-                    let MixedR2cStageLocal::Real(local) = &stage.local else {
-                        return Err(MixedError::Fft(FftError::PreparationFailed).into());
+    let comm = core.canonical_input.topology().communicator();
+    let source_view = source.view();
+    let real = workspace
+        .real_intermediate
+        .as_mut()
+        .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
+    let result = real
+        .overwrite_with(core.canonical_input.as_ref(), |mut target| {
+            if target.as_mut_slice().len() != source_view.as_slice().len() {
+                return Err(MixedError::Fft(FftError::PreparationFailed));
+            }
+            target
+                .as_mut_slice()
+                .copy_from_slice(source_view.as_slice());
+            Ok(())
+        })
+        .map_err(map_overwrite);
+    agree_result(comm, result)?;
+    let stage = &core.stages[0];
+    let real_transpose = workspace
+        .real_transpose
+        .as_mut()
+        .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
+    let real_source_line = workspace.real_source_line.as_mut_slice();
+    let real_line = workspace.real_line.as_mut_slice();
+    let complex_line = workspace.complex_line.as_mut_slice();
+    let fft_scratch = workspace.fft_scratch.as_mut_slice();
+    let intermediate = &mut workspace.intermediate;
+    match &core.initial_transition.forward {
+        // The boundary RFFT belongs to the receive side of the initial real
+        // redistribution; run it before waiting for the sends to drain.
+        super::C2cTransition::PointToPoint(plan) => {
+            intermediate
+                .overwrite_with(stage.output.as_ref(), |mut out| {
+                    let callback = |data: &mut [R]| {
+                        let result = execute_mixed_boundary_real_forward(
+                            stage,
+                            data,
+                            out.as_mut_slice(),
+                            real_source_line,
+                            real_line,
+                            complex_line,
+                            fft_scratch,
+                        );
+                        #[cfg(test)]
+                        reverse_overlap_tests::callback()?;
+                        result
                     };
-                    let mut active = real.active_view_mut().map_err(FftError::Array)?;
-                    mixed_real_prefix_forward_in_place(
-                        local,
-                        stage.output.as_ref(),
-                        stage.axis,
-                        active.as_mut_slice(),
-                        &mut workspace.embedding_line,
-                        &mut workspace.fft_scratch,
-                        &mut workspace.real_strided_line,
-                    )?;
-                }
-                continue;
-            }
-            let super::C2cTransition::PointToPoint(plan) = &core.transitions[index].forward else {
-                return Err(FftOverlapError::UnsupportedTransport);
-            };
-            if index + 1 == boundary {
-                let stage = &core.stages[boundary];
-                let callback = |data: &mut [R]| {
-                    workspace
-                        .intermediate
-                        .overwrite_with(stage.output.as_ref(), |mut out| {
-                            execute_mixed_boundary_real_forward(
-                                stage,
-                                data,
-                                out.as_mut_slice(),
-                                &mut workspace.real_source_line,
-                                &mut workspace.real_line,
-                                &mut workspace.complex_line,
-                                &mut workspace.fft_scratch,
-                            )
-                        })
-                        .map_err(map_overwrite)?;
-                    Ok::<(), MixedError>(())
-                };
-                plan.execute_in_place_with_callback(
-                    real,
-                    workspace
-                        .real_transpose
-                        .as_mut()
-                        .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?,
-                    callback,
-                )
-                .map_err(map_mixed_overlap)?;
-            } else {
-                let stage = &core.stages[index + 1];
-                let MixedR2cStageLocal::Real(local) = &stage.local else {
-                    return Err(MixedError::Fft(FftError::PreparationFailed).into());
-                };
-                let callback = |data: &mut [R]| {
-                    mixed_real_prefix_forward_in_place(
-                        local,
-                        stage.output.as_ref(),
-                        stage.axis,
-                        data,
-                        &mut workspace.embedding_line,
-                        &mut workspace.fft_scratch,
-                        &mut workspace.real_strided_line,
+                    plan.execute_in_place_with_callback(real, real_transpose, callback)
+                        .map_err(map_mixed_overlap)
+                })
+                .map_err(|error| {
+                    super::map_overwrite(error, |error| {
+                        FftOverlapError::Operation(MixedError::Fft(FftError::Array(error)))
+                    })
+                })?;
+        }
+        transition => {
+            super::execute_transition(transition, real, real_transpose).map_err(MixedError::Fft)?;
+            let active = real.active_view().map_err(FftError::Array)?;
+            intermediate
+                .overwrite_with(stage.output.as_ref(), |mut out| {
+                    execute_mixed_boundary_real_forward(
+                        stage,
+                        active.as_slice(),
+                        out.as_mut_slice(),
+                        real_source_line,
+                        real_line,
+                        complex_line,
+                        fft_scratch,
                     )
-                };
-                plan.execute_in_place_with_callback(
-                    real,
-                    workspace
-                        .real_transpose
-                        .as_mut()
-                        .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?,
-                    callback,
-                )
-                .map_err(map_mixed_overlap)?;
-            }
+                })
+                .map_err(map_overwrite)?;
         }
     }
-    for index in boundary..core.transitions.len() {
+    for index in 0..core.transitions.len() {
         let stage = &core.stages[index + 1];
         if matches!(
             core.transitions[index].forward,
@@ -4973,7 +4785,7 @@ where
             return Err(MixedError::Fft(FftError::PreparationFailed).into());
         };
         let callback = |data: &mut [Complex<R>]| {
-            mixed_complex_forward_in_place(
+            let result = mixed_complex_forward_in_place(
                 local,
                 stage.output.as_ref(),
                 stage.axis,
@@ -4981,7 +4793,10 @@ where
                 &mut workspace.embedding_line,
                 &mut workspace.fft_scratch,
                 &mut workspace.complex_strided_line,
-            )
+            );
+            #[cfg(test)]
+            reverse_overlap_tests::callback()?;
+            result
         };
         plan.execute_in_place_with_callback(
             &mut workspace.intermediate,
@@ -4994,10 +4809,11 @@ where
         .intermediate
         .active_view()
         .map_err(FftError::Array)?;
-    destination
-        .view_mut()
-        .as_mut_slice()
-        .copy_from_slice(active.as_slice());
+    let mut target = destination.view_mut();
+    if target.as_slice().len() != active.as_slice().len() {
+        return Err(MixedError::Fft(FftError::PreparationFailed).into());
+    }
+    target.as_mut_slice().copy_from_slice(active.as_slice());
     Ok(())
 }
 
@@ -5011,86 +4827,104 @@ fn execute_mixed_r2c_reverse_overlap<R: FftReal, const N: usize, const M: usize>
 where
     Complex<R>: Equivalence,
 {
-    let comm = core.stages[0].input.topology().communicator();
-    let boundary = core.real_stage_index;
+    let comm = core.canonical_input.topology().communicator();
     let last = core.stages.len() - 1;
     let stage = &core.stages[last];
+    let source_view = source.view();
     let result = workspace
         .intermediate
         .overwrite_with(stage.output.as_ref(), |mut target| {
-            if boundary == last {
-                target.as_mut_slice().copy_from_slice(source.as_slice());
-                Ok(())
-            } else {
-                let MixedR2cStageLocal::Complex(local) = &stage.local else {
-                    return Err(MixedError::Fft(FftError::PreparationFailed));
-                };
-                mixed_complex_reverse(
-                    local,
-                    stage.input.as_ref(),
-                    stage.axis,
-                    source.as_slice(),
-                    target.as_mut_slice(),
-                    &mut workspace.embedding_line,
-                    &mut workspace.fft_scratch,
-                    &mut workspace.complex_strided_line,
-                    normalize,
-                )
+            if target.as_mut_slice().len() != source_view.as_slice().len() {
+                return Err(MixedError::Fft(FftError::PreparationFailed));
             }
+            target
+                .as_mut_slice()
+                .copy_from_slice(source_view.as_slice());
+            Ok(())
         })
         .map_err(map_overwrite);
     agree_result(comm, result)?;
-    for index in (boundary + 1..core.transitions.len()).rev() {
+    if last > 0 {
+        let mut active = workspace
+            .intermediate
+            .active_view_mut()
+            .map_err(FftError::Array)?;
+        let MixedR2cStageLocal::Complex(local) = &stage.local else {
+            return Err(MixedError::Fft(FftError::PreparationFailed).into());
+        };
+        mixed_complex_reverse_in_place(
+            local,
+            stage.output.as_ref(),
+            stage.axis,
+            active.as_mut_slice(),
+            &mut workspace.embedding_line,
+            &mut workspace.fft_scratch,
+            &mut workspace.complex_strided_line,
+            normalize,
+        )?;
+    }
+    for index in (1..core.transitions.len()).rev() {
         let stage = &core.stages[index];
         let MixedR2cStageLocal::Complex(local) = &stage.local else {
             return Err(MixedError::Fft(FftError::PreparationFailed).into());
         };
-        let mut transform = |data: &mut [Complex<R>]| {
-            mixed_complex_reverse_in_place(
-                local,
-                stage.input.as_ref(),
-                stage.axis,
-                data,
-                &mut workspace.embedding_line,
-                &mut workspace.fft_scratch,
-                &mut workspace.complex_strided_line,
-                normalize,
-            )
-        };
         match &core.transitions[index].backward {
             super::C2cTransition::PointToPoint(plan) => {
+                let callback = |data: &mut [Complex<R>]| {
+                    let result = mixed_complex_reverse_in_place(
+                        local,
+                        stage.output.as_ref(),
+                        stage.axis,
+                        data,
+                        &mut workspace.embedding_line,
+                        &mut workspace.fft_scratch,
+                        &mut workspace.complex_strided_line,
+                        normalize,
+                    );
+                    #[cfg(test)]
+                    reverse_overlap_tests::callback()?;
+                    result
+                };
                 plan.execute_in_place_with_callback(
                     &mut workspace.intermediate,
                     &mut workspace.transpose,
-                    |data| {
-                        let result = transform(data);
-                        #[cfg(test)]
-                        reverse_overlap_tests::callback()?;
-                        result
-                    },
+                    callback,
                 )
                 .map_err(map_mixed_overlap)?;
             }
-            transition => {
+            super::C2cTransition::Identity | super::C2cTransition::Local(_) => {
                 super::execute_transition(
-                    transition,
+                    &core.transitions[index].backward,
                     &mut workspace.intermediate,
                     &mut workspace.transpose,
                 )
                 .map_err(MixedError::Fft)?;
-                let result = transform(
-                    workspace
-                        .intermediate
-                        .active_view_mut()
-                        .map_err(FftError::Array)?
-                        .as_mut_slice(),
-                );
-                agree_result(comm, result)?;
+                let mut active = workspace
+                    .intermediate
+                    .active_view_mut()
+                    .map_err(FftError::Array)?;
+                mixed_complex_reverse_in_place(
+                    local,
+                    stage.output.as_ref(),
+                    stage.axis,
+                    active.as_mut_slice(),
+                    &mut workspace.embedding_line,
+                    &mut workspace.fft_scratch,
+                    &mut workspace.complex_strided_line,
+                    normalize,
+                )?;
+            }
+            super::C2cTransition::AllToAllv(_) => {
+                return Err(FftOverlapError::UnsupportedTransport);
             }
         }
     }
-    let stage = &core.stages[boundary];
-    let mut convert = |data: &mut [Complex<R>]| {
+    let stage = &core.stages[0];
+    let real = workspace
+        .real_intermediate
+        .as_mut()
+        .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
+    let mut convert = |data: &mut [Complex<R>]| -> Result<(), MixedError> {
         validate_mixed_boundary_data(core, Ok((stage.output.as_ref(), data)), normalize)?;
         let axis = stage.axis;
         zero_mixed_boundary_data(
@@ -5101,33 +4935,22 @@ where
             memory_stride(stage.output.as_ref(), axis)?,
             data,
         )?;
-        let mut transform = |out: &mut [R]| {
+        real.overwrite_with(stage.input.as_ref(), |mut target| {
             execute_mixed_boundary_real_reverse(
                 stage,
                 data,
-                out,
+                target.as_mut_slice(),
                 &mut workspace.complex_source_line,
                 &mut workspace.complex_line,
                 &mut workspace.real_line,
                 &mut workspace.fft_scratch,
                 normalize,
             )
-        };
-        if boundary == 0 {
-            transform(destination.view_mut().as_mut_slice())
-        } else {
-            workspace
-                .real_intermediate
-                .as_mut()
-                .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?
-                .overwrite_with(stage.input.as_ref(), |mut out| {
-                    transform(out.as_mut_slice())
-                })
-                .map_err(map_overwrite)
-        }
+        })
+        .map_err(map_overwrite)
     };
-    if boundary < last {
-        match &core.transitions[boundary].backward {
+    if let Some(transition) = core.transitions.first() {
+        match &transition.backward {
             super::C2cTransition::PointToPoint(plan) => {
                 plan.execute_in_place_with_callback(
                     &mut workspace.intermediate,
@@ -5148,85 +4971,38 @@ where
                     &mut workspace.transpose,
                 )
                 .map_err(MixedError::Fft)?;
-                let result = convert(
-                    workspace
-                        .intermediate
-                        .active_view_mut()
-                        .map_err(FftError::Array)?
-                        .as_mut_slice(),
-                );
-                agree_result(comm, result)?;
+                let mut active = workspace
+                    .intermediate
+                    .active_view_mut()
+                    .map_err(FftError::Array)?;
+                convert(active.as_mut_slice())?;
             }
         }
     } else {
-        let result = convert(
-            workspace
-                .intermediate
-                .active_view_mut()
-                .map_err(FftError::Array)?
-                .as_mut_slice(),
-        );
-        agree_result(comm, result)?;
+        let mut active = workspace
+            .intermediate
+            .active_view_mut()
+            .map_err(FftError::Array)?;
+        convert(active.as_mut_slice())?;
     }
-    if boundary == 0 {
-        return Ok(());
+    super::execute_transition(
+        &core.initial_transition.backward,
+        real,
+        workspace
+            .real_transpose
+            .as_mut()
+            .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?,
+    )
+    .map_err(MixedError::Fft)?;
+    let active = real.active_view().map_err(FftError::Array)?;
+    let mut target = destination.view_mut();
+    if target.as_slice().len() != active.as_slice().len() {
+        return Err(MixedError::Fft(FftError::PreparationFailed).into());
     }
-    let real = workspace
-        .real_intermediate
-        .as_mut()
-        .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
-    let transpose = workspace
-        .real_transpose
-        .as_mut()
-        .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
-    for index in (0..boundary).rev() {
-        let stage = &core.stages[index];
-        let MixedR2cStageLocal::Real(local) = &stage.local else {
-            return Err(MixedError::Fft(FftError::PreparationFailed).into());
-        };
-        let mut transform = |data: &mut [R]| {
-            mixed_real_prefix_reverse_in_place(
-                local,
-                stage.input.as_ref(),
-                stage.axis,
-                data,
-                &mut workspace.embedding_line,
-                &mut workspace.fft_scratch,
-                &mut workspace.real_strided_line,
-                normalize,
-            )
-        };
-        match &core.transitions[index].backward {
-            super::C2cTransition::PointToPoint(plan) => {
-                plan.execute_in_place_with_callback(real, transpose, |data| {
-                    let result = transform(data);
-                    #[cfg(test)]
-                    reverse_overlap_tests::callback()?;
-                    result
-                })
-                .map_err(map_mixed_overlap)?;
-            }
-            transition => {
-                super::execute_transition(transition, real, transpose).map_err(MixedError::Fft)?;
-                let result = transform(
-                    real.active_view_mut()
-                        .map_err(FftError::Array)?
-                        .as_mut_slice(),
-                );
-                agree_result(comm, result)?;
-            }
-        }
-    }
-    destination
-        .view_mut()
-        .as_mut_slice()
-        .copy_from_slice(real.active_view().map_err(FftError::Array)?.as_slice());
+    target.as_mut_slice().copy_from_slice(active.as_slice());
     Ok(())
 }
 
-/// Compares the real transpose and per-line buffers of both mixed R2C workspace
-/// kinds. A missing real transpose is only an error when the plan has a real
-/// stage; `real` and `complex` hold (source, line, strided) lengths.
 fn validate_mixed_r2c_workspace_resources<R: FftReal, const N: usize, const M: usize>(
     core: &MixedR2cCore<R, N, M>,
     fft_scratch_len: usize,
@@ -5235,19 +5011,15 @@ fn validate_mixed_r2c_workspace_resources<R: FftReal, const N: usize, const M: u
     real: [usize; 3],
     complex: [usize; 3],
 ) -> Result<(), MixedError> {
-    if core.real_stage_index > 0 {
-        let transpose = real_transpose.ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
-        validate_workspace_lengths_values(
-            fft_scratch_len,
-            core.fft_scratch_len,
-            transpose.send_len(),
-            core.real_transpose_send_len,
-            transpose.receive_len(),
-            core.real_transpose_receive_len,
-        )?;
-    } else if real_transpose.is_some() {
-        return Err(MixedError::Fft(FftError::WorkspaceMismatch));
-    }
+    let transpose = real_transpose.ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
+    validate_workspace_lengths_values(
+        fft_scratch_len,
+        core.fft_scratch_len,
+        transpose.send_len(),
+        core.real_transpose_send_len,
+        transpose.receive_len(),
+        core.real_transpose_receive_len,
+    )?;
     let [real_source_line, real_line, real_strided_line] = real;
     let [complex_source_line, complex_line, complex_strided_line] = complex;
     for (actual, required, kind) in [
@@ -5308,26 +5080,22 @@ fn validate_mixed_r2c_common<R: FftReal, const N: usize, const M: usize>(
         workspace.intermediate.extra_shape(),
     )
     .map_err(MixedError::Fft)?;
-    if core.real_stage_index > 0 {
-        let real_intermediate = workspace
-            .real_intermediate
-            .as_ref()
-            .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
-        if real_intermediate.extra_shape() != &core.extra_shape {
-            return Err(MixedError::Fft(FftError::WorkspaceMismatch));
-        }
-        let real_active = real_intermediate.active_pencil().map_err(FftError::Array)?;
-        validate_exact_pencil_registry(
-            real_intermediate.pencils(),
-            &core.real_pencils,
-            real_active,
-            real_intermediate.storage_len(),
-            real_intermediate.extra_shape(),
-        )
-        .map_err(MixedError::Fft)?;
-    } else if workspace.real_intermediate.is_some() {
+    let real_intermediate = workspace
+        .real_intermediate
+        .as_ref()
+        .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
+    if real_intermediate.extra_shape() != &core.extra_shape {
         return Err(MixedError::Fft(FftError::WorkspaceMismatch));
     }
+    let real_active = real_intermediate.active_pencil().map_err(FftError::Array)?;
+    validate_exact_pencil_registry(
+        real_intermediate.pencils(),
+        &core.real_pencils,
+        real_active,
+        real_intermediate.storage_len(),
+        real_intermediate.extra_shape(),
+    )
+    .map_err(MixedError::Fft)?;
     validate_mixed_r2c_workspace_resources(
         core,
         workspace.fft_scratch.len(),
@@ -5353,8 +5121,8 @@ fn validate_mixed_r2c_forward<R: FftReal, const N: usize, const M: usize>(
     destination: &PencilArray<Complex<R>, N, M>,
     workspace: &MixedR2cWorkspace<R, N, M>,
 ) -> Result<(), MixedError> {
-    if (core.strict_array_identity && !Arc::ptr_eq(source.pencil(), &core.stages[0].input))
-        || !source.pencil().same_layout(core.stages[0].input.as_ref())
+    if (core.strict_array_identity && !Arc::ptr_eq(source.pencil(), &core.canonical_input))
+        || !source.pencil().same_layout(core.canonical_input.as_ref())
     {
         return Err(MixedError::Fft(FftError::InputLayoutMismatch));
     }
@@ -5389,10 +5157,10 @@ fn validate_mixed_r2c_reverse<R: FftReal, const N: usize, const M: usize>(
     {
         return Err(MixedError::Fft(FftError::InputLayoutMismatch));
     }
-    if (core.strict_array_identity && !Arc::ptr_eq(destination.pencil(), &core.stages[0].input))
+    if (core.strict_array_identity && !Arc::ptr_eq(destination.pencil(), &core.canonical_input))
         || !destination
             .pencil()
-            .same_layout(core.stages[0].input.as_ref())
+            .same_layout(core.canonical_input.as_ref())
     {
         return Err(MixedError::Fft(FftError::OutputLayoutMismatch));
     }
@@ -5608,7 +5376,7 @@ fn validate_mixed_r2c_ip<R: FftReal, const N: usize, const M: usize>(
         return Err(MixedError::Fft(FftError::InputLayoutMismatch));
     }
     let expected = match direction {
-        Direction::Forward => core.stages[0].input.as_ref(),
+        Direction::Forward => core.canonical_input.as_ref(),
         Direction::Inverse | Direction::Backward => {
             core.stages[core.stages.len() - 1].output.as_ref()
         }
@@ -5858,14 +5626,15 @@ where
             return Err(MixedError::Fft(FftError::StorageLayoutMismatch));
         }
     };
-    let (source_pencils, _source_active, _extra, mut storage) = match real.into_parts_preserving() {
-        Ok(parts) => parts,
-        Err((error, real)) => {
-            array.storage = Some(MixedR2cStorage::PoisonedReal(real.into_storage()));
-            array.complex_pencils = Some(destination_pencils);
-            return Err(MixedError::Fft(FftError::Array(error)));
-        }
-    };
+    let (source_pencils, _source_active, extra_shape, mut storage) =
+        match real.into_parts_preserving() {
+            Ok(parts) => parts,
+            Err((error, real)) => {
+                array.storage = Some(MixedR2cStorage::PoisonedReal(real.into_storage()));
+                array.complex_pencils = Some(destination_pencils);
+                return Err(MixedError::Fft(FftError::Array(error)));
+            }
+        };
     #[cfg(test)]
     if array.test_hook == Some(MixedInPlaceTestHook::ForwardDetach) {
         panic!("injected mixed R2C forward panic after owner detachment");
@@ -5977,7 +5746,7 @@ where
     match ManyPencilArray::from_vec_preserving(
         destination_pencils,
         active,
-        core.extra_shape.clone(),
+        extra_shape,
         complex_storage,
     ) {
         Ok(complex) => {
@@ -6026,7 +5795,7 @@ where
             return Err(MixedError::Fft(FftError::StorageLayoutMismatch));
         }
     };
-    let (source_pencils, _source_active, _extra, mut storage) =
+    let (source_pencils, _source_active, extra_shape, mut storage) =
         match complex.into_parts_preserving() {
             Ok(parts) => parts,
             Err((error, complex)) => {
@@ -6116,7 +5885,7 @@ where
         return match ManyPencilArray::from_vec_preserving(
             destination_pencils,
             active,
-            core.extra_shape.clone(),
+            extra_shape,
             real_storage,
         ) {
             Ok(real) => {
@@ -6168,7 +5937,7 @@ where
     match ManyPencilArray::from_vec_preserving(
         destination_pencils,
         active,
-        core.extra_shape.clone(),
+        extra_shape,
         real_storage,
     ) {
         Ok(real) => {
@@ -6279,67 +6048,22 @@ where
 {
     let communicator = core.stages[0].input.topology().communicator();
     let boundary = core.real_stage_index;
-    if boundary > 0 {
+    {
         let real = match array.storage.as_mut() {
             Some(MixedR2cStorage::Real(real)) => real,
             _ => return Err(MixedError::Fft(FftError::StorageLayoutMismatch)),
         };
-        let stage0 = &core.stages[0];
-        let MixedR2cStageLocal::Real(local0) = &stage0.local else {
-            return Err(MixedError::Fft(FftError::PreparationFailed));
-        };
-        let fft_started = Instant::now();
-        let stage_result = (|| {
-            mixed_real_prefix_forward_in_place(
-                local0,
-                stage0.input.as_ref(),
-                stage0.axis,
-                real.active_view_mut()
-                    .map_err(FftError::Array)?
-                    .as_mut_slice(),
-                &mut workspace.embedding_line,
-                &mut workspace.fft_scratch,
-                &mut workspace.real_strided_line,
-            )
-        })();
-        super::record_fft_timing(&mut report, 0, fft_started);
-        agree_result(communicator, stage_result)?;
-        for index in 0..boundary {
-            let transpose = workspace
-                .real_transpose
-                .as_mut()
-                .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
-            execute_mixed_transition_timed(
-                communicator,
-                &core.transitions[index].forward,
-                real,
-                transpose,
-                &mut report,
-                index,
-            )?;
-            if index + 1 < boundary {
-                let stage = &core.stages[index + 1];
-                let MixedR2cStageLocal::Real(local) = &stage.local else {
-                    return Err(MixedError::Fft(FftError::PreparationFailed));
-                };
-                let fft_started = Instant::now();
-                let stage_result = (|| {
-                    mixed_real_prefix_forward_in_place(
-                        local,
-                        stage.output.as_ref(),
-                        stage.axis,
-                        real.active_view_mut()
-                            .map_err(FftError::Array)?
-                            .as_mut_slice(),
-                        &mut workspace.embedding_line,
-                        &mut workspace.fft_scratch,
-                        &mut workspace.real_strided_line,
-                    )
-                })();
-                super::record_fft_timing(&mut report, index + 1, fft_started);
-                agree_result(communicator, stage_result)?;
-            }
-        }
+        let transpose = workspace
+            .real_transpose
+            .as_mut()
+            .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
+        super::execute_transition_timed(
+            &core.initial_transition.forward,
+            real,
+            transpose,
+            report.as_deref_mut(),
+            0,
+        )?;
     }
     let fft_started = Instant::now();
     let conversion = mixed_convert_real_to_complex(core, array, workspace);
@@ -6437,46 +6161,22 @@ where
     let conversion = mixed_convert_complex_to_real(core, array, workspace, normalize);
     super::record_fft_timing(&mut report, boundary, fft_started);
     agree_result(communicator, conversion)?;
-    if boundary > 0 {
+    {
         let real = match array.storage.as_mut() {
             Some(MixedR2cStorage::Real(real)) => real,
             _ => return Err(MixedError::Fft(FftError::StorageLayoutMismatch)),
         };
-        for index in (0..boundary).rev() {
-            let transpose = workspace
-                .real_transpose
-                .as_mut()
-                .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
-            execute_mixed_transition_timed(
-                communicator,
-                &core.transitions[index].backward,
-                real,
-                transpose,
-                &mut report,
-                index,
-            )?;
-            let stage = &core.stages[index];
-            let MixedR2cStageLocal::Real(local) = &stage.local else {
-                return Err(MixedError::Fft(FftError::PreparationFailed));
-            };
-            let fft_started = Instant::now();
-            let stage_result = (|| {
-                mixed_real_prefix_reverse_in_place(
-                    local,
-                    stage.output.as_ref(),
-                    stage.axis,
-                    real.active_view_mut()
-                        .map_err(FftError::Array)?
-                        .as_mut_slice(),
-                    &mut workspace.embedding_line,
-                    &mut workspace.fft_scratch,
-                    &mut workspace.real_strided_line,
-                    normalize,
-                )
-            })();
-            super::record_fft_timing(&mut report, index, fft_started);
-            agree_result(communicator, stage_result)?;
-        }
+        let transpose = workspace
+            .real_transpose
+            .as_mut()
+            .ok_or(MixedError::Fft(FftError::WorkspaceMismatch))?;
+        super::execute_transition_timed(
+            &core.initial_transition.backward,
+            real,
+            transpose,
+            report,
+            0,
+        )?;
     }
     Ok(())
 }

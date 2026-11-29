@@ -3,15 +3,24 @@ set -uo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
 log_root=target/cm-c2c-test-logs
-mkdir -p "$log_root" target
-run_log_dir=$(mktemp -d "$log_root/run.XXXXXX") || exit 1
+mkdir -p "$log_root" target || { printf 'FAIL setup: cannot create %s\n' "$log_root" >&2; exit 1; }
+MKTEMP=${MKTEMP:-mktemp}
 status_file=target/cm-c2c-preflight-fix-test.txt
+run_log_dir=$("$MKTEMP" -d "$log_root/run.XXXXXX") || { printf 'FAIL setup: mktemp run dir under %s\n' "$log_root" >&2; exit 1; }
+: >"$status_file" || { printf 'FAIL setup: cannot write %s\n' "$status_file" >&2; exit 1; }
 index=0
 failures=0
 
 record() {
-    printf '%s\n' "$*" >>"$status_file"
-    printf '%s\n' "$*" >>"$run_log_dir/status.txt"
+    printf '%s\n' "$*" >>"$status_file" || exit 1
+    printf '%s\n' "$*" >>"$run_log_dir/status.txt" || exit 1
+}
+
+# Skipped setup must fail the driver even under the callers' `|| true`.
+setup_failure() {
+    failures=$((failures + 1))
+    record "SETUP_FAILURE $*"
+    printf 'FAIL setup: %s\n' "$*" >&2
 }
 
 next_log() {
@@ -181,6 +190,10 @@ run_single() {
     record "COMMAND label=$label: $(printf '%q ' "$@")"
     "$@" >"$logfile" 2>&1
     status=$?
+    if [[ ! -f $logfile ]]; then
+        setup_failure "label=$label log redirect failed: $logfile"
+        return 1
+    fi
     count=$(executed_tests "$logfile")
     record "RESULT label=$label exit=$status executed_tests=$count log=$logfile"
     if ((status != 0 || count == 0)); then
@@ -197,7 +210,11 @@ run_mpi() {
     shift 2
     next_log "$label"
     local logfile=$REPLY safe=${label//[^a-zA-Z0-9_.-]/_} ranked_dir output_prefix status count
-    ranked_dir=$(mktemp -d "$run_log_dir/${index}-${safe}.ranks.XXXXXX") || return 1
+    if ! ranked_dir=$("$MKTEMP" -d "$run_log_dir/${index}-${safe}.ranks.XXXXXX"); then
+        setup_failure "label=$label mktemp -d ranked dir"
+        record "RESULT label=$label exit=setup executed_tests=0 reason=mktemp-ranked-dir"
+        return 1
+    fi
     output_prefix="$ranked_dir/openmpi"
     local -a command=(timeout --kill-after=5s 240s mpiexec --oversubscribe \
         --output-filename "$output_prefix" -n "$ranks" bash -c \
@@ -206,6 +223,10 @@ run_mpi() {
     record "COMMAND label=$label: $(printf '%q ' "${command[@]}")"
     "${command[@]}" >"$logfile" 2>&1
     status=$?
+    if [[ ! -f $logfile ]]; then
+        setup_failure "label=$label launcher log redirect failed: $logfile"
+        return 1
+    fi
     if validate_rank_logs "$status" "$ranks" "$ranked_dir"; then
         count=$RANK_EXECUTED_TESTS
         if [[ $label == collections_c2c_n4 || $label == collections_c2c_n6 ]]; then
@@ -243,13 +264,13 @@ run_contract() {
 record 'START role=test-writer scope=C2C-test-files-only goal=column-major-c2c-contract test-only-followup=1/3 formal-red=pending'
 record 'REFERENCE candidate=25060401a194d0d595fec022143ecd0eb485d514 source-worktree=/tmp/pi-super-20820215-7618-43df-9745-70aa292d2b6d/worktrees/2e378ea3-a711-451d-b614-878385fc2400 Sol=NOT_CLEAN read-only test-files-driver-reused=true'
 record 'CHANGE_REASON timing=partial-selection-initial+later-transpose-share-slot; regression checks actual call/slot counts plus source aggregation for every timing phase'
-record 'NEGATIVE_CALLGRAPH selection=distributed_c2c_contract_one_mpi_binary->negative_c2c_selection_mask_cases; collection=collections_c2c_one_mpi_binary->collections_preflight::run_c2c_preflight->{operation_mismatch,descriptor_mismatch,peer_preflight_c2c,c2c_oop_ip,empty_c2c_collection,precision_header_mismatch}; callback=lib:distributed::tests::c2c_in_place_transaction_poison_survives_error_and_panic'
-record 'PREFLIGHT_CALLGRAPH full=collections_one_mpi_binary->run->{run_c2c_preflight,peer_preflight_families,r2c_oop_ip,cross_family_headers}; c2c-only=collections_c2c_one_mpi_binary->run_c2c->run_c2c_preflight; real/mixed-only cases stay full-entry'
+record 'NEGATIVE_CALLGRAPH selection=distributed_c2c_contract_one_mpi_binary->negative_c2c_selection_mask_cases; collection=collections_one_mpi_binary(mode=c2c)->collections_preflight::run_c2c_preflight->{operation_mismatch,descriptor_mismatch,peer_preflight_c2c,c2c_oop_ip,empty_c2c_collection,precision_header_mismatch}; callback=lib:distributed::tests::c2c_in_place_transaction_poison_survives_error_and_panic'
+record 'PREFLIGHT_CALLGRAPH full=collections_one_mpi_binary->run->{run_c2c_preflight,peer_preflight_families,r2c_oop_ip,cross_family_headers}; c2c-only=collections_one_mpi_binary(mode=c2c)->run_c2c_families->run_c2c_preflight; single #[test] owns the only MPI init; default mode is full; real/mixed-only cases stay full-entry'
 record 'PREFLIGHT_CASES empty_collection=CollectionError::Empty OOP+IP, successful canonical C2C control, workspace unchanged, arrays empty; precision_header_mismatch=f32-rank0/f64-peers n4,n6, both precision controls succeed, exact CollectionError::HeaderMismatch, both inputs/outputs/workspaces unchanged; marker=per-rank stdout after assertions; driver rejects absent/duplicate marker on every n4/n6 rank'
 record 'PREFLIGHT_AUDIT operation_mismatch=shared-called n1,4,6, exact HeaderMismatch exercised n4,6, OOP/IP data+workspaces unchanged; descriptor_mismatch=shared-called n1,4,6, method/permutation/direction/shape HeaderMismatch exercised n4,6, arrays+workspaces unchanged; peer_preflight_c2c=shared-called n1,4,6, n1 returns, n4,6 exact OutputLayoutMismatch/IncompatiblePencils/WorkspaceMismatch, data/state/workspaces unchanged and retry; c2c_oop_ip=shared n1,4,6 indexed member/workspace/state/count/direction/single-vs-many checks; empty_c2c_collection=shared n1,4,6 typed Empty OOP+IP/workspace unchanged; precision_header_mismatch=shared-called n1,4,6, n1 returns, n4,6 exact HeaderMismatch and both precision inputs/outputs/workspaces unchanged; peer_preflight_families=full-only n1,4,6 (peer cases n4,6), real/mixed typed indexed checks; r2c_oop_ip=full-only n1,4,6 real indexed data/workspace checks; cross_family_headers=full-only n1,4,6 (mismatch n4,6), exact C2C-vs-R2C HeaderMismatch+arrays/workspaces unchanged'
 record 'ROUTE_CALLGRAPH ignored-lib-test=distributed::tests::column_major_routes_match_production_stage_geometry_and_transitions; exact --ignored runs at n4,n6'
 record 'TIMING_CALLGRAPH exact-integration-filter=distributed_c2c_partial_route_timing_one_mpi_binary; ranks=n4,n6; methods=alltoallv,p2p; layouts=permute,strided; forward/inverse oop+ip'
-record 'SOURCE_MAP contract=test:column_major_c2c_contract; distributed-C2C=test:distributed_c2c_contract_one_mpi_binary; timing-C2C=test:distributed_c2c_timing_overlap_one_mpi_binary; partial-timing=test:distributed_c2c_partial_route_timing_one_mpi_binary; collection-C2C=test:collections_c2c_one_mpi_binary; callback-peer=lib:distributed::tests::c2c_in_place_transaction_poison_survives_error_and_panic; strided/registry=lib:distributed::regression_tests::strided_c2c_wrappers_and_r2c_registry_preserve_contracts; route=lib:distributed::tests::column_major_routes_match_production_stage_geometry_and_transitions; timing-aggregation-source-contract=test:distributed_refactor_contracts::repeated_c2c_transitions_accumulate_every_timing_field; local-C2C-allocation=test:local_c2c_nd_no_alloc; source-contracts=distributed_refactor_contracts.rs,local_refactor_contracts.rs'
+record 'SOURCE_MAP contract=test:column_major_c2c_contract; distributed-C2C=test:distributed_c2c_contract_one_mpi_binary; timing-C2C=test:distributed_c2c_timing_overlap_one_mpi_binary; partial-timing=test:distributed_c2c_partial_route_timing_one_mpi_binary; collection-C2C=test:collections_one_mpi_binary mode=c2c env=PENCIL_FFT_COLLECTIONS_FAMILY; callback-peer=lib:distributed::tests::c2c_in_place_transaction_poison_survives_error_and_panic; strided/registry=lib:distributed::regression_tests::strided_c2c_wrappers_and_r2c_registry_preserve_contracts; route=lib:distributed::tests::column_major_routes_match_production_stage_geometry_and_transitions; timing-aggregation-source-contract=test:distributed_refactor_contracts::repeated_c2c_transitions_accumulate_every_timing_field; local-C2C-allocation=test:local_c2c_nd_no_alloc; source-contracts=distributed_refactor_contracts.rs,local_refactor_contracts.rs'
 record 'CHANGED_SCOPE crates/pencil-fft/tests/{column_major_c2c.rs,distributed_c2c.rs,collections.rs,collections_preflight/mod.rs,timing_overlap.rs,distributed_refactor_contracts.rs,check-column-major-c2c.sh}; crates/pencil-fft/src/distributed/tests/{layout_tests.rs,mod.rs} (tests only)'
 record 'REMAINING production C2C source not yet copied by implementer; expected standalone red halts before MPI matrix; new preflight runtime not claimed green; other-family IO remains out of scope'
 record 'ENV inherited BINDGEN_EXTRA_CLANG_ARGS=-isystem /usr/lib/gcc/x86_64-linux-gnu/15/include CARGO_NET_OFFLINE=true HDF5_DIR=/usr/lib/x86_64-linux-gnu/hdf5/openmpi LIBCLANG_PATH=/usr/lib/llvm-21/lib MPICC=mpicc RUST_BACKTRACE=1 RUST_TEST_THREADS=1'
@@ -275,7 +296,10 @@ record 'RESULT rank_validator_selfcheck exit=0 zero_test=reject missing_rank=rej
 # the default column-major identity/trailing-decomposition constructor contract.
 next_log column_major_c2c_initial_n1
 initial_log=$REPLY
-initial_rank_dir=$(mktemp -d "$run_log_dir/${index}-initial-n1.ranks.XXXXXX") || exit 1
+if ! initial_rank_dir=$("$MKTEMP" -d "$run_log_dir/${index}-initial-n1.ranks.XXXXXX"); then
+    setup_failure 'label=column_major_c2c_initial_n1 mktemp -d ranked dir'
+    exit 1
+fi
 initial_prefix="$initial_rank_dir/openmpi"
 initial_command=(timeout --kill-after=5s 240s mpiexec --oversubscribe \
     --output-filename "$initial_prefix" -n 1 bash -c \
@@ -317,13 +341,18 @@ for ranks in 4 6; do
 done
 
 for suite in distributed_c2c timing_overlap collections; do
+    env_prefix=()
     case "$suite" in
         distributed_c2c) test_name=distributed_c2c_contract_one_mpi_binary ;;
         timing_overlap) test_name=distributed_c2c_timing_overlap_one_mpi_binary ;;
-        collections) test_name=collections_c2c_one_mpi_binary ;;
+        collections)
+            test_name=collections_one_mpi_binary
+            env_prefix=(env PENCIL_FFT_COLLECTIONS_FAMILY=c2c)
+            ;;
     esac
     for ranks in 1 4 6; do
         run_mpi "${suite}_c2c_n${ranks}" "$ranks" \
+            ${env_prefix[@]+"${env_prefix[@]}"} \
             cargo test -p pencil-fft --all-features --test "$suite" --locked --offline \
             "$test_name" -- --exact --nocapture --test-threads=1 || true
     done

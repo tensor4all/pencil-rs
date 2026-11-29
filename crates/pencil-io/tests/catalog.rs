@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use mpi::collective::CommunicatorCollectives;
+use mpi::collective::{CommunicatorCollectives, SystemOperation};
 use mpi::traits::Communicator;
 use num_complex::{Complex32, Complex64};
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
@@ -13,7 +13,7 @@ use pencil_io::{
 };
 
 mod support;
-use support::{cleanup_owned_temp_dir, owned_temp_dir};
+use support::{cleanup_owned_temp_dir, owned_temp_dir, root_status};
 
 fn barrier_file<C: CommunicatorCollectives>(c: &C, path: &Path, bytes: &[u8]) {
     if c.rank() == 0 {
@@ -65,7 +65,7 @@ fn native_fixture_grid(grid: &[u64], code: u64, width: usize) -> Vec<u8> {
     let mut h = vec![0u8; 96];
     h[..8].copy_from_slice(b"PENCILIO");
     for (p, x) in [
-        (8, 1),
+        (8, 4),
         (16, header_len as u64),
         (24, 0x434f_4d4d_4954_5445u64),
         (32, n as u64),
@@ -97,7 +97,7 @@ fn native_rank_fixture(n: usize, er: usize) -> Vec<u8> {
     let mut bytes = vec![0u8; 96];
     bytes[..8].copy_from_slice(b"PENCILIO");
     for (offset, value) in [
-        (8, 1),
+        (8, 4),
         (16, header_len as u64),
         (24, COMMIT_WORD),
         (32, n as u64),
@@ -130,13 +130,13 @@ fn named_fixture(code: u64, width: usize) -> Vec<u8> {
     let payload = 4 * 5 * 3 * 2 * width;
     let total = 72 + name.len() + meta.len() + payload + 8;
     let mut out = Vec::new();
-    out.extend_from_slice(b"PIONAM02");
-    for x in [2u64, 32, 0] {
+    out.extend_from_slice(b"PIONAM04");
+    for x in [4u64, 32, 0] {
         out.extend_from_slice(&x.to_le_bytes());
     }
-    out.extend_from_slice(b"PIOREC02");
+    out.extend_from_slice(b"PIOREC04");
     for x in [
-        2,
+        4,
         name.len() as u64,
         meta.len() as u64,
         payload as u64,
@@ -157,7 +157,7 @@ fn named_fixture(code: u64, width: usize) -> Vec<u8> {
 const NAMED_KEY_BYTES: usize = 1_018;
 const COMMIT_WORD: u64 = 0x434f_4d4d_4954_5445;
 
-// Raw named-v2 fixture: 1-D global extent 1 (8-byte payload), keys are a
+// Raw named-v4 fixture: 1-D global extent 1 (8-byte payload), keys are a
 // 1,018-byte common prefix plus six digits. Independent of the production
 // writers, as in `named_fixture`.
 fn raw_named_record(index: usize) -> Vec<u8> {
@@ -168,9 +168,9 @@ fn raw_named_record(index: usize) -> Vec<u8> {
     let payload = 8usize;
     let total = 72 + name.len() + metadata_len + payload + 8;
     let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(b"PIOREC02");
+    out.extend_from_slice(b"PIOREC04");
     for value in [
-        2u64,
+        4u64,
         name.len() as u64,
         metadata_len as u64,
         payload as u64,
@@ -198,8 +198,8 @@ fn raw_named_key(index: usize) -> String {
 
 fn raw_named_records(count: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(b"PIONAM02");
-    for value in [2u64, 32, 0] {
+    out.extend_from_slice(b"PIONAM04");
+    for value in [4u64, 32, 0] {
         out.extend_from_slice(&value.to_le_bytes());
     }
     out.reserve(count * 1_136);
@@ -211,8 +211,8 @@ fn raw_named_records(count: usize) -> Vec<u8> {
 
 fn raw_empty_named_container() -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(b"PIONAM02");
-    for value in [2u64, 32, 0] {
+    out.extend_from_slice(b"PIONAM04");
+    for value in [4u64, 32, 0] {
         out.extend_from_slice(&value.to_le_bytes());
     }
     out
@@ -427,7 +427,7 @@ fn catalog_integration() {
     assert_eq!(cv.len(), 1);
     assert_eq!(cv[0].scalar_type(), ScalarType::I32);
     assert_eq!(cv[0].global_shape(), &[4, 5]);
-    assert_eq!(cv[0].extra_shape(), &[2, 3]);
+    assert_eq!(cv[0].extra_shape(), &[3, 2]);
 
     // Complex scalar widths and codes are catalogued without flattening.
     let cp = Pencil::<2, 2>::new(
@@ -478,6 +478,56 @@ fn catalog_integration() {
         read_mpi_named_catalog(&long_path, comm).unwrap()[0].name(),
         Some(long_name.as_str())
     );
+
+    // A v4 image with only the container magic or only the version regressed to
+    // an older value is a typed header rejection, never a payload error.
+    for (index, magic) in [b"PIONAM01", b"PIONAM02", b"PIONAM03"]
+        .into_iter()
+        .enumerate()
+    {
+        let path = dir.join(format!("named-old-magic-{}.pio", index + 1));
+        root_status(comm, || {
+            let mut bytes = std::fs::read(&named).map_err(|error| error.to_string())?;
+            let header = bytes
+                .get_mut(..8)
+                .ok_or_else(|| "short named image".to_owned())?;
+            header.copy_from_slice(magic);
+            std::fs::write(&path, &bytes).map_err(|error| error.to_string())
+        });
+        comm.barrier();
+        let got = read_mpi_named_catalog(&path, comm);
+        let ok = match &got {
+            Err(CatalogError::Io(IoError::InvalidFile { reason })) => {
+                *reason == "named container header"
+            }
+            _ => false,
+        };
+        let mut all_ok = 0;
+        comm.all_reduce_into(&i32::from(ok), &mut all_ok, SystemOperation::min());
+        assert!(all_ok == 1, "old container magic {index}: {got:?}");
+    }
+    for version in [1u64, 2, 3] {
+        let path = dir.join(format!("named-old-version-{version}.pio"));
+        root_status(comm, || {
+            let mut bytes = std::fs::read(&named).map_err(|error| error.to_string())?;
+            let header = bytes
+                .get_mut(8..16)
+                .ok_or_else(|| "short named image".to_owned())?;
+            header.copy_from_slice(&version.to_le_bytes());
+            std::fs::write(&path, &bytes).map_err(|error| error.to_string())
+        });
+        comm.barrier();
+        let got = read_mpi_named_catalog(&path, comm);
+        let ok = match &got {
+            Err(CatalogError::Io(IoError::InvalidFile { reason })) => {
+                *reason == "named container header"
+            }
+            _ => false,
+        };
+        let mut all_ok = 0;
+        comm.all_reduce_into(&i32::from(ok), &mut all_ok, SystemOperation::min());
+        assert!(all_ok == 1, "old container version {version}: {got:?}");
+    }
 
     // A committed v1 prefix followed by garbage is rejected by the strict catalog.
     let mut bad = std::fs::read(&p).unwrap();
@@ -589,13 +639,27 @@ fn catalog_integration() {
     // An empty named container is rejected by the strict path catalog but is a
     // valid empty session catalog.
     let empty_named = dir.join("named-empty.pio");
-    barrier_file(comm, &empty_named, &raw_empty_named_container());
-    assert!(read_mpi_named_catalog(&empty_named, comm).is_err());
+    root_status(comm, || {
+        std::fs::write(&empty_named, raw_empty_named_container()).map_err(|error| error.to_string())
+    });
+    comm.barrier();
+    let strict_empty = read_mpi_named_catalog(&empty_named, comm);
+    let strict_ok = matches!(&strict_empty, Err(CatalogError::InvalidTail));
+    let mut all_ok = 0;
+    comm.all_reduce_into(&i32::from(strict_ok), &mut all_ok, SystemOperation::min());
+    assert!(
+        all_ok == 1,
+        "empty v4 strict path catalog: {strict_empty:?}"
+    );
     {
         let options = MpiIoOptions::default();
         let mut session = MpiFileSession::open_read(comm, &empty_named, &options).unwrap();
-        assert!(session.catalog().unwrap().is_empty());
-        session.close().unwrap();
+        let catalog = session.catalog();
+        let close = session.close();
+        let catalog_ok = matches!(catalog, Ok(records) if records.is_empty()) && close.is_ok();
+        let mut all_ok = 0;
+        comm.all_reduce_into(&i32::from(catalog_ok), &mut all_ok, SystemOperation::min());
+        assert!(all_ok == 1, "empty v4 session catalog/close");
     }
 
     // The 65,536-record catalog limit and the unbounded path read bound. Build
@@ -674,11 +738,11 @@ fn hdf_cases<C: Communicator>(
     use pencil_io::{append_hdf5_named, read_hdf5_catalog, write_hdf5, write_hdf5_named};
     // An unrelated HDF5 file has no recognized catalog namespace.
     let unknown = dir.join("unknown.h5");
-    if comm.rank() == 0 {
-        let f = hdf5_metno::File::create(&unknown).unwrap();
-        f.create_group("other").unwrap();
-        f.close().unwrap();
-    }
+    root_status(comm, || {
+        let f = hdf5_metno::File::create(&unknown).map_err(|e| e.to_string())?;
+        f.create_group("other").map_err(|e| e.to_string())?;
+        f.close().map_err(|e| e.to_string())
+    });
     comm.barrier();
     assert!(read_hdf5_catalog(&unknown, comm).is_err());
 
@@ -695,26 +759,30 @@ fn hdf_cases<C: Communicator>(
             write_hdf5(&bad, a.view()).unwrap();
         }
         comm.barrier();
-        if comm.rank() == 0 {
-            let f = hdf5_metno::File::open_rw(&bad).unwrap();
+        root_status(comm, || {
+            let f = hdf5_metno::File::open_rw(&bad).map_err(|e| e.to_string())?;
             let dataset = if named {
-                let group = f.group("pencil_io_named_v1").unwrap();
-                let members = group.member_names().unwrap();
-                assert_eq!(members.len(), 1);
-                group.dataset(members[0].as_str()).unwrap()
+                let group = f.group("pencil_io_named_v4").map_err(|e| e.to_string())?;
+                let members = group.member_names().map_err(|e| e.to_string())?;
+                if members.len() != 1 {
+                    return Err("named member count".to_owned());
+                }
+                let member = members.first().ok_or_else(|| "named member".to_owned())?;
+                group.dataset(member.as_str()).map_err(|e| e.to_string())?
             } else {
-                f.dataset("/pencil_io_v1/data").unwrap()
+                f.dataset("/pencil_io_v4/data").map_err(|e| e.to_string())?
             };
-            dataset.delete_attr("pencil_io_writer_grid").unwrap();
+            dataset
+                .delete_attr("pencil_io_writer_grid")
+                .map_err(|e| e.to_string())?;
             dataset
                 .new_attr::<u64>()
                 .shape([3usize])
                 .create("pencil_io_writer_grid")
-                .unwrap()
-                .write_raw(&[1u64, 1, 1])
-                .unwrap();
-            f.close().unwrap();
-        }
+                .and_then(|attr| attr.write_raw(&[1u64, 1, 1]))
+                .map_err(|e| e.to_string())?;
+            f.close().map_err(|e| e.to_string())
+        });
         comm.barrier();
         assert!(read_hdf5_catalog(&bad, comm).is_err());
     }
@@ -732,22 +800,24 @@ fn hdf_cases<C: Communicator>(
         // legacy link; rejection must be because the link is followed, not
         // because its target has no metadata.
         write_hdf5_named(&bad, "data", a.view()).unwrap();
-        if comm.rank() == 0 {
-            let f = hdf5_metno::File::open_rw(&bad).unwrap();
-            f.create_group("pencil_io_v1").unwrap();
+        root_status(comm, || {
+            let f = hdf5_metno::File::open_rw(&bad).map_err(|e| e.to_string())?;
+            f.create_group("pencil_io_v4").map_err(|e| e.to_string())?;
             if external {
                 f.link_external(
-                    leaf_target.to_str().unwrap(),
-                    "/pencil_io_v1/data",
-                    "pencil_io_v1/data",
+                    leaf_target
+                        .to_str()
+                        .ok_or_else(|| "leaf target path".to_owned())?,
+                    "/pencil_io_v4/data",
+                    "pencil_io_v4/data",
                 )
-                .unwrap();
+                .map_err(|e| e.to_string())?;
             } else {
-                f.link_soft("/pencil_io_named_v1/64617461", "pencil_io_v1/data")
-                    .unwrap();
+                f.link_soft("/pencil_io_named_v4/64617461", "pencil_io_v4/data")
+                    .map_err(|e| e.to_string())?;
             }
-            f.close().unwrap();
-        }
+            f.close().map_err(|e| e.to_string())
+        });
         comm.barrier();
         assert!(read_hdf5_catalog(&bad, comm).is_err());
     }
@@ -756,9 +826,9 @@ fn hdf_cases<C: Communicator>(
     // and leaves. A valid namespace elsewhere must not mask a bad one.
     for named_ns in [false, true] {
         let ns = if named_ns {
-            "pencil_io_named_v1"
+            "pencil_io_named_v4"
         } else {
-            "pencil_io_v1"
+            "pencil_io_v4"
         };
         for kind in [
             "soft-leaf",
@@ -781,56 +851,68 @@ fn hdf_cases<C: Communicator>(
                 write_hdf5_named(&bad, "data", a.view()).unwrap();
             }
             let target_dataset = if named_ns {
-                "/pencil_io_v1/data"
+                "/pencil_io_v4/data"
             } else {
-                "/pencil_io_named_v1/64617461"
+                "/pencil_io_named_v4/64617461"
             };
             let target_group = if named_ns {
-                "/pencil_io_v1"
+                "/pencil_io_v4"
             } else {
-                "/pencil_io_named_v1"
+                "/pencil_io_named_v4"
             };
             let target_file = if named_ns {
                 &leaf_target
             } else {
                 &named_target
             };
-            if comm.rank() == 0 {
-                let f = hdf5_metno::File::open_rw(&bad).unwrap();
+            root_status(comm, || {
+                let f = hdf5_metno::File::open_rw(&bad).map_err(|e| e.to_string())?;
                 match kind {
                     "soft-leaf" => {
-                        f.create_group(ns).unwrap();
-                        f.link_soft(target_dataset, &format!("{ns}/data")).unwrap();
+                        f.create_group(ns).map_err(|e| e.to_string())?;
+                        f.link_soft(target_dataset, &format!("{ns}/data"))
+                            .map_err(|e| e.to_string())?;
                     }
                     "external-leaf" => {
-                        f.create_group(ns).unwrap();
+                        f.create_group(ns).map_err(|e| e.to_string())?;
                         f.link_external(
-                            target_file.to_str().unwrap(),
+                            target_file
+                                .to_str()
+                                .ok_or_else(|| "target path".to_owned())?,
                             target_dataset,
                             &format!("{ns}/data"),
                         )
-                        .unwrap();
+                        .map_err(|e| e.to_string())?;
                     }
                     "hard-group-leaf" => {
-                        f.create_group(ns).unwrap();
-                        f.link_hard(target_group, &format!("{ns}/data")).unwrap();
+                        f.create_group(ns).map_err(|e| e.to_string())?;
+                        f.link_hard(target_group, &format!("{ns}/data"))
+                            .map_err(|e| e.to_string())?;
                     }
-                    "soft-root" => f.link_soft(target_group, ns).unwrap(),
+                    "soft-root" => f.link_soft(target_group, ns).map_err(|e| e.to_string())?,
                     "external-root" => f
-                        .link_external(target_file.to_str().unwrap(), target_group, ns)
-                        .unwrap(),
-                    "hard-dataset-root" => f.link_hard(target_dataset, ns).unwrap(),
+                        .link_external(
+                            target_file
+                                .to_str()
+                                .ok_or_else(|| "target path".to_owned())?,
+                            target_group,
+                            ns,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    "hard-dataset-root" => {
+                        f.link_hard(target_dataset, ns).map_err(|e| e.to_string())?
+                    }
                     _ => unreachable!(),
-                }
-                f.close().unwrap();
-            }
+                };
+                f.close().map_err(|e| e.to_string())
+            });
             comm.barrier();
             assert!(read_hdf5_catalog(&bad, comm).is_err());
         }
     }
 
     // A valid other namespace cannot hide a malicious root; valid files still recover.
-    for (named_valid, bad_ns) in [(true, "pencil_io_v1"), (false, "pencil_io_named_v1")] {
+    for (named_valid, bad_ns) in [(true, "pencil_io_v4"), (false, "pencil_io_named_v4")] {
         let bad = dir.join(format!(
             "malicious-with-valid-{}.h5",
             if named_valid { "named" } else { "legacy" }
@@ -840,29 +922,39 @@ fn hdf_cases<C: Communicator>(
         } else {
             write_hdf5(&bad, a.view()).unwrap();
         }
-        if comm.rank() == 0 {
-            let f = hdf5_metno::File::open_rw(&bad).unwrap();
-            f.link_soft("/missing", bad_ns).unwrap();
-            f.close().unwrap();
-        }
+        root_status(comm, || {
+            let f = hdf5_metno::File::open_rw(&bad).map_err(|e| e.to_string())?;
+            f.link_soft("/missing", bad_ns).map_err(|e| e.to_string())?;
+            f.close().map_err(|e| e.to_string())
+        });
         comm.barrier();
         assert!(read_hdf5_catalog(&bad, comm).is_err());
     }
     // A structurally valid HDF5 container without Pencil metadata is rejected
     // during metadata inspection, before any dataset payload read.
     let missing = dir.join("missing-metadata.h5");
-    if comm.rank() == 0 {
-        let f = hdf5_metno::File::create(&missing).unwrap();
-        f.create_group("pencil_io_v1")
-            .unwrap()
+    root_status(comm, || {
+        let f = hdf5_metno::File::create(&missing).map_err(|e| e.to_string())?;
+        f.create_group("pencil_io_v4")
+            .map_err(|e| e.to_string())?
             .new_dataset::<f32>()
             .shape([1])
-            .create("0")
-            .unwrap();
-        f.close().unwrap();
-    }
+            .create("data")
+            .map_err(|e| e.to_string())?;
+        f.close().map_err(|e| e.to_string())
+    });
     comm.barrier();
-    assert!(read_hdf5_catalog(&missing, comm).is_err());
+    let missing_result = read_hdf5_catalog(&missing, comm);
+    let missing_typed = matches!(
+        &missing_result,
+        Err(CatalogError::Io(IoError::MetadataMismatch {
+            field: "missing HDF5 attribute"
+        }))
+    );
+    let local_ok = i32::from(missing_typed);
+    let mut all_ok = 0;
+    comm.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
+    assert_eq!(all_ok, 1, "missing metadata catalog: {missing_result:?}");
 
     let old = dir.join("old.h5");
     write_hdf5(&old, a.view()).unwrap();
@@ -886,30 +978,34 @@ fn hdf_cases<C: Communicator>(
             assert_eq!(got[0].extra_shape(), &[3, 2]);
             assert_eq!(named_got[0].scalar_type(), $code);
             assert_eq!(named_got[0].name(), Some("data"));
-            if comm.rank() == 0 {
+            root_status(comm, || {
                 for (file, dataset) in [
-                    (&path, "/pencil_io_v1/data"),
-                    (&named_path, "/pencil_io_named_v1/64617461"),
+                    (&path, "/pencil_io_v4/data"),
+                    (&named_path, "/pencil_io_named_v4/64617461"),
                 ] {
-                    let f = hdf5_metno::File::open(file).unwrap();
-                    let d = f.dataset(dataset).unwrap();
-                    assert_eq!(
-                        d.attr("pencil_io_type")
-                            .unwrap()
-                            .read_scalar::<u64>()
-                            .unwrap(),
-                        $code.code()
-                    );
-                    assert_eq!(
-                        d.attr("pencil_io_width")
-                            .unwrap()
-                            .read_scalar::<u64>()
-                            .unwrap(),
-                        $code.width() as u64
-                    );
-                    f.close().unwrap();
+                    let f = hdf5_metno::File::open(file).map_err(|e| e.to_string())?;
+                    let d = f.dataset(dataset).map_err(|e| e.to_string())?;
+                    let code = d
+                        .attr("pencil_io_type")
+                        .map_err(|e| e.to_string())?
+                        .read_scalar::<u64>()
+                        .map_err(|e| e.to_string())?;
+                    if code != $code.code() {
+                        return Err(format!("scalar type {code}"));
+                    }
+                    let width = d
+                        .attr("pencil_io_width")
+                        .map_err(|e| e.to_string())?
+                        .read_scalar::<u64>()
+                        .map_err(|e| e.to_string())?;
+                    if width != $code.width() as u64 {
+                        return Err(format!("scalar width {width}"));
+                    }
+                    drop(d);
+                    f.close().map_err(|e| e.to_string())?;
                 }
-            }
+                Ok(())
+            });
             comm.barrier();
         }};
     }
@@ -932,16 +1028,20 @@ fn hdf_cases<C: Communicator>(
     ] {
         let bad = dir.join(format!("bad-{label}.h5"));
         write_hdf5(&bad, a.view()).unwrap();
-        if comm.rank() == 0 {
-            let f = hdf5_metno::File::open_rw(&bad).unwrap();
-            let d = f.group("/pencil_io_v1").unwrap().dataset("data").unwrap();
+        root_status(comm, || {
+            let f = hdf5_metno::File::open_rw(&bad).map_err(|e| e.to_string())?;
+            let d = f
+                .group("/pencil_io_v4")
+                .map_err(|e| e.to_string())?
+                .dataset("data")
+                .map_err(|e| e.to_string())?;
             d.attr(attr)
-                .unwrap()
+                .map_err(|e| e.to_string())?
                 .as_writer()
                 .write_raw(&[value])
-                .unwrap();
-            f.close().unwrap();
-        }
+                .map_err(|e| e.to_string())?;
+            f.close().map_err(|e| e.to_string())
+        });
         comm.barrier();
         assert!(read_hdf5_catalog(&bad, comm).is_err());
     }
@@ -964,19 +1064,21 @@ fn hdf_cases<C: Communicator>(
     let corrupt = dir.join("named-corrupt.h5");
     write_hdf5_named(&corrupt, "first", a.view()).unwrap();
     append_hdf5_named(&corrupt, "second", a.view()).unwrap();
-    if comm.rank() == 0 {
-        let f = hdf5_metno::File::open_rw(&corrupt).unwrap();
-        let g = f.group("/pencil_io_named_v1").unwrap();
-        let mut names = g.member_names().unwrap();
+    root_status(comm, || {
+        let f = hdf5_metno::File::open_rw(&corrupt).map_err(|e| e.to_string())?;
+        let g = f.group("/pencil_io_named_v4").map_err(|e| e.to_string())?;
+        let mut names = g.member_names().map_err(|e| e.to_string())?;
         names.sort();
-        let d = g.dataset(names.last().unwrap()).unwrap();
+        let d = g
+            .dataset(names.last().ok_or_else(|| "named member".to_owned())?)
+            .map_err(|e| e.to_string())?;
         d.attr("pencil_io_commit")
-            .unwrap()
+            .map_err(|e| e.to_string())?
             .as_writer()
             .write_raw(&[0u64])
-            .unwrap();
-        f.close().unwrap();
-    }
+            .map_err(|e| e.to_string())?;
+        f.close().map_err(|e| e.to_string())
+    });
     comm.barrier();
     assert!(read_hdf5_catalog(&corrupt, comm).is_err());
 }

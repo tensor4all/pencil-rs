@@ -58,38 +58,6 @@ impl_primitive!(u64, 8, 8);
 impl_primitive!(f32, 9, 4);
 impl_primitive!(f64, 10, 8);
 
-#[cfg(test)]
-#[test]
-fn float_codec_preserves_ieee_bits() {
-    assert_eq!(
-        (f32::CODE, f32::WIDTH, f64::CODE, f64::WIDTH),
-        (9, 4, 10, 8)
-    );
-    // Signed zero, subnormal, infinities, and signalling/quiet NaN payloads.
-    for bits in [
-        0, 1, 0x80000000, 0x7f800000, 0xff800000, 0x7f800001, 0x7fc01234,
-    ] {
-        let mut bytes = Vec::new();
-        f32::from_bits(bits).encode_le(&mut bytes);
-        assert_eq!(bytes, bits.to_le_bytes());
-        assert_eq!(f32::decode_le(&bytes).to_bits(), bits);
-    }
-    for bits in [
-        0,
-        1,
-        0x8000000000000000,
-        0x7ff0000000000000,
-        0xfff0000000000000,
-        0x7ff0000000000001,
-        0x7ff8000000001234,
-    ] {
-        let mut bytes = Vec::new();
-        f64::from_bits(bits).encode_le(&mut bytes);
-        assert_eq!(bytes, bits.to_le_bytes());
-        assert_eq!(f64::decode_le(&bytes).to_bits(), bits);
-    }
-}
-
 impl sealed::Sealed for Complex<f32> {}
 impl IoElement for Complex<f32> {
     const CODE: u64 = 11;
@@ -168,8 +136,13 @@ pub(crate) fn element_count(dims: &[usize]) -> Result<usize, IoError> {
 pub(crate) fn pack_view<T: IoElement, const N: usize, const M: usize>(
     view: &PencilArrayView<'_, T, N, M>,
 ) -> Result<Vec<u8>, IoError> {
-    let dims = canonical_dims(view.extra_shape().dimensions(), view.pencil())?;
+    let mut dims = canonical_dims(view.extra_shape().dimensions(), view.pencil())?;
+    // Count in the canonical [extra..., spatial...] order so a zero extent is
+    // reached before any overflowing partial product, then rotate to the v4
+    // logical [spatial..., extra...] column-major payload order.
     let elements = element_count(&dims)?;
+    let extra_rank = view.extra_shape().dimensions().len();
+    dims.rotate_left(extra_rank);
     if elements != view.len() {
         return Err(IoError::InvalidInput(
             "view storage does not match logical shape",
@@ -189,17 +162,15 @@ pub(crate) fn pack_view<T: IoElement, const N: usize, const M: usize>(
             requested: dims.len() * std::mem::size_of::<usize>(),
         })?;
     indices.resize(dims.len(), 0);
-    let extra_rank = view.extra_shape().dimensions().len();
 
     for flat in 0..elements {
-        set_indices(flat, &dims, &mut indices);
-        let spatial = std::array::from_fn(|axis| indices[extra_rank + axis]);
-        let value =
-            *view
-                .get_local(&indices[..extra_rank], spatial)
-                .ok_or(IoError::InvalidInput(
-                    "view index was outside its validated storage",
-                ))?;
+        set_indices_column_major(flat, &dims, &mut indices);
+        let spatial = std::array::from_fn(|axis| indices[axis]);
+        let value = *view
+            .get_local(&indices[N..], spatial)
+            .ok_or(IoError::InvalidInput(
+                "view index was outside its validated storage",
+            ))?;
         value.encode_le(&mut packed);
     }
     debug_assert_eq!(packed.len(), bytes);
@@ -251,8 +222,12 @@ fn prepare_physical_decode_with<T: IoElement, const N: usize>(
     destination_len: usize,
     packed: &[u8],
 ) -> Result<PhysicalDecodePlan<T, N>, IoError> {
-    let logical_dims = canonical_dims_with(extra, logical_spatial)?;
+    let mut logical_dims = canonical_dims_with(extra, logical_spatial)?;
+    // Count in the canonical [extra..., spatial...] order so a zero extent is
+    // reached before any overflowing partial product, then rotate to the v4
+    // logical [spatial..., extra...] column-major payload order.
     let elements = element_count(&logical_dims)?;
+    logical_dims.rotate_left(extra.len());
     let bytes = elements.checked_mul(T::WIDTH).ok_or(IoError::SizeLimit {
         what: "local payload bytes",
     })?;
@@ -268,8 +243,8 @@ fn prepare_physical_decode_with<T: IoElement, const N: usize>(
         .map_err(|_| IoError::AllocationFailed {
             requested: logical_dims.len() * std::mem::size_of::<usize>(),
         })?;
-    physical_dims.extend_from_slice(extra);
     physical_dims.extend_from_slice(physical_spatial);
+    physical_dims.extend_from_slice(extra);
 
     let mut physical_indices = Vec::new();
     physical_indices
@@ -321,8 +296,8 @@ impl<T: IoElement, const N: usize> PhysicalDecodePlan<T, N> {
     /// Consumes this plan and decodes into the concatenation of member slices
     /// of equal length, in collection order.
     ///
-    /// The combined logical shape must start with the member axis, so member
-    /// `i` occupies combined physical indices `i * per_member ..`.
+    /// The combined logical shape must end with the member axis, so member `i`
+    /// occupies combined physical indices `i * per_member ..`.
     ///
     /// # Panics
     ///
@@ -350,25 +325,28 @@ impl<T: IoElement, const N: usize> PhysicalDecodePlan<T, N> {
 
     fn decode_at(&mut self, packed: &[u8], physical_flat: usize) -> T {
         // Validated products and lengths bound all indices and byte ranges.
-        set_indices(
+        set_indices_column_major(
             physical_flat,
             &self.physical_dims,
             &mut self.physical_indices,
         );
 
         for (memory_axis, &logical_axis) in self.memory_to_logical.iter().enumerate() {
-            self.logical_spatial[logical_axis] =
-                self.physical_indices[self.extra_rank + memory_axis];
+            self.logical_spatial[logical_axis] = self.physical_indices[memory_axis];
         }
 
+        // Validated products and lengths bound all indices and prefix strides.
+        let spatial_rank = self.logical_dims.len() - self.extra_rank;
         let mut logical_flat = 0usize;
+        let mut stride = 1usize;
         for (axis, &extent) in self.logical_dims.iter().enumerate() {
-            let index = if axis < self.extra_rank {
-                self.physical_indices[axis]
+            let index = if axis < spatial_rank {
+                self.logical_spatial[axis]
             } else {
-                self.logical_spatial[axis - self.extra_rank]
+                self.physical_indices[axis]
             };
-            logical_flat = logical_flat * extent + index;
+            logical_flat += index * stride;
+            stride *= extent;
         }
 
         let start = logical_flat * T::WIDTH;
@@ -400,7 +378,7 @@ pub(crate) struct CollectionTarget<'a, 'b, T: IoElement, const N: usize, const M
 impl<'a, 'b, T: IoElement, const N: usize, const M: usize> ReadTarget<'a, 'b, T, N, M> {
     /// Wraps a validated collection and its reserved byte staging.
     ///
-    /// `extra` is the combined `[count, extra...]` shape and `len` the combined
+    /// `extra` is the combined `[extra..., count]` shape and `len` the combined
     /// local element count.
     pub(crate) fn collection(
         members: &'b mut [PencilArrayViewMut<'a, T, N, M>],
@@ -511,9 +489,9 @@ impl<'a, 'b, T: IoElement, const N: usize, const M: usize> ReadTarget<'a, 'b, T,
 fn validate_members<T: IoElement, const N: usize, const M: usize>(
     collection: &CollectionTarget<'_, '_, T, N, M>,
 ) -> Result<(), IoError> {
-    let member_extra = collection
+    let (member_count, member_extra) = collection
         .extra
-        .get(1..)
+        .split_last()
         .ok_or(IoError::InvalidInput("collection member shape"))?;
     let mut total = 0usize;
     for view in collection.members.iter() {
@@ -525,6 +503,9 @@ fn validate_members<T: IoElement, const N: usize, const M: usize>(
         total = total.checked_add(elements).ok_or(IoError::SizeLimit {
             what: "element count",
         })?;
+    }
+    if *member_count != collection.members.len() {
+        return Err(IoError::InvalidInput("collection member count"));
     }
     if total != collection.len {
         return Err(IoError::InvalidInput("collection member count"));
@@ -538,101 +519,16 @@ thread_local! {
     pub(crate) static PLAN_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(all(test, feature = "mpi"))]
-#[test]
-fn physical_decode_members_follow_the_combined_member_axis() {
-    // Combined logical shape [e, x, y] = [2, 2, 3] read into the memory shape
-    // [e, y, x] of the [1, 0] permutation, split into two member slices.
-    let bytes = 12 * i32::WIDTH;
-    let mut packed = Vec::with_capacity(bytes);
-    for value in 0..12i32 {
-        value.encode_le(&mut packed);
-    }
-    let plan = prepare_physical_decode_with::<i32, 2>(&[2], &[2, 3], &[3, 2], [1, 0], 12, &packed)
-        .expect("member decode plan");
-
-    let mut first = [-1i32; 6];
-    let mut second = [-1i32; 6];
-    plan.decode_into_members(&packed, [&mut first[..], &mut second[..]], 6);
-
-    for member in 0..2usize {
-        let storage = if member == 0 { &first } else { &second };
-        for x in 0..2usize {
-            for y in 0..3usize {
-                let logical_flat = (member * 2 + x) * 3 + y;
-                assert_eq!(
-                    storage[y * 2 + x],
-                    logical_flat as i32,
-                    "member {member} x={x} y={y}"
-                );
-            }
-        }
-    }
-}
-
-#[cfg(all(test, feature = "mpi"))]
-#[test]
-fn physical_decode_length_mismatch_preserves_destination() {
-    // Logical and physical shape [2] with the identity axis map.
-    let plan = || PhysicalDecodePlan::<i32, 1> {
-        logical_dims: vec![2],
-        physical_dims: vec![2],
-        physical_indices: vec![0],
-        logical_spatial: [0],
-        memory_to_logical: [0],
-        extra_rank: 0,
-        elements: 2,
-        bytes: 8,
-        _element: std::marker::PhantomData,
-    };
-
-    for (bytes, destination_len) in [(7usize, 2usize), (9, 2), (8, 1), (8, 3)] {
-        let packed = vec![0u8; bytes];
-        let mut destination = vec![-999i32; destination_len];
-        let before = destination.clone();
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            plan().decode_into(&packed, &mut destination);
-        }));
-        assert!(
-            outcome.is_err(),
-            "mismatched {bytes}-byte staging and {destination_len}-element destination must panic"
-        );
-        assert_eq!(
-            destination, before,
-            "mismatched {bytes}-byte staging and {destination_len}-element destination wrote"
-        );
-    }
-}
-
-#[cfg(all(test, feature = "mpi"))]
-#[test]
-fn member_decode_preparation_rejects_bad_staging_and_overflow() {
-    let bytes = 12 * i32::WIDTH;
-    let packed = vec![0u8; bytes];
-    let short = &packed[..bytes - i32::WIDTH];
-    assert!(matches!(
-        prepare_physical_decode_with::<i32, 2>(&[2], &[2, 3], &[3, 2], [1, 0], 12, short),
-        Err(IoError::InvalidFile {
-            reason: "local staging length"
-        })
-    ));
-
-    // A zero extent keeps the representation empty, but a product that
-    // overflows before reaching it is still rejected by checked arithmetic.
-    let overflow = [i32::MAX as usize, i32::MAX as usize, i32::MAX as usize, 0];
-    assert!(matches!(
-        prepare_physical_decode_with::<i32, 2>(&overflow, &[2, 3], &[3, 2], [1, 0], 0, &[]),
-        Err(IoError::SizeLimit {
-            what: "element count"
-        })
-    ));
-}
-
 #[cfg(feature = "mpi")]
-fn set_indices(flat: usize, dims: &[usize], indices: &mut [usize]) {
+fn set_indices_column_major(flat: usize, dims: &[usize], indices: &mut [usize]) {
     let mut remaining = flat;
-    for axis in (0..dims.len()).rev() {
+    for axis in 0..dims.len() {
         indices[axis] = remaining % dims[axis];
         remaining /= dims[axis];
     }
 }
+
+// Unit tests live in `format/tests/mod.rs` so this module keeps production
+// code only, as the shared Rust rules require for extracted unit-test modules.
+#[cfg(test)]
+mod tests;

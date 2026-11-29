@@ -4,21 +4,58 @@ use mpi::traits::{Communicator, CommunicatorCollectives};
 use pencil_array::{ArrayError, ExtraShape, MpiTopology, PencilArray};
 use pencil_fft::{
     AxisR2rKind, AxisTransform, C2cPlan, CollectionError, Complex, DhtPlan, DistributedLayout,
-    FftError, FourierDirection, FourierDirections, MixedC2cPlan, MixedR2cPlan, R2cPlan, R2rKind,
-    R2rPlan, TransposeMethod,
+    FftError, FourierDirection, FourierDirections, MixedC2cPlan, MixedR2cPlan, R2cError, R2cPlan,
+    R2rError, R2rKind, R2rPlan, TransposeMethod,
 };
 
-pub(super) fn indexed<E: std::fmt::Debug>(result: Result<(), CollectionError<E>>, expected: usize) {
-    match result.unwrap_err() {
-        CollectionError::Member { index, .. } | CollectionError::PeerPreflight { index } => {
-            assert_eq!(index, expected)
+fn indexed_origin_peer<E: std::fmt::Debug>(
+    result: Result<(), CollectionError<E>>,
+    rank: i32,
+    expected: usize,
+    origin_error: impl FnOnce(&E),
+) {
+    match (rank == 0, result.unwrap_err()) {
+        (true, CollectionError::Member { index, error }) => {
+            assert_eq!(index, expected);
+            origin_error(&error);
         }
-        other => panic!("expected indexed preflight failure, got {other:?}"),
+        (false, CollectionError::PeerPreflight { index }) => assert_eq!(index, expected),
+        (is_origin, other) => panic!(
+            "expected {} indexed preflight error on rank {rank}, got {other:?}",
+            if is_origin {
+                "origin Member"
+            } else {
+                "peer PeerPreflight"
+            }
+        ),
+    }
+}
+
+pub(super) fn indexed_all_members<E: std::fmt::Debug>(
+    result: Result<(), CollectionError<E>>,
+    expected: usize,
+    member_error: impl FnOnce(&E),
+) {
+    match result.unwrap_err() {
+        CollectionError::Member { index, error } => {
+            assert_eq!(index, expected);
+            member_error(&error);
+        }
+        other => panic!("expected local indexed Member error on every rank, got {other:?}"),
     }
 }
 
 const SHAPE: [usize; 2] = [4, 3];
 const EXTRA: [usize; 1] = [1];
+
+fn mark_real_case(topology: &Arc<MpiTopology<1>>, case: &str) {
+    println!();
+    println!(
+        "CM_FFT_REAL_CASE=collections_{case} rank={} size={}",
+        topology.communicator().rank(),
+        topology.communicator().size()
+    );
+}
 
 fn layout() -> DistributedLayout {
     DistributedLayout {
@@ -103,7 +140,12 @@ fn c2c_oop_ip(topology: &Arc<MpiTopology<1>>) {
     if rank == 0 {
         src[count - 1] = foreign.allocate_input().unwrap();
     }
-    indexed(good.forward_many(&src, &mut dst, &mut ws), count - 1);
+    indexed_origin_peer(
+        good.forward_many(&src, &mut dst, &mut ws),
+        rank,
+        count - 1,
+        |error| assert!(matches!(error, FftError::InputLayoutMismatch)),
+    );
     assert_eq!(
         dst.iter()
             .map(|a| a.as_slice().to_vec())
@@ -127,7 +169,12 @@ fn c2c_oop_ip(topology: &Arc<MpiTopology<1>>) {
     } else {
         good.allocate_out_of_place_workspace().unwrap()
     };
-    indexed(good.forward_many(&src, &mut dst, &mut wrong_ws), 0);
+    indexed_origin_peer(
+        good.forward_many(&src, &mut dst, &mut wrong_ws),
+        rank,
+        0,
+        |error| assert!(matches!(error, FftError::WorkspaceMismatch)),
+    );
     assert_eq!(
         before,
         dst.iter()
@@ -153,9 +200,10 @@ fn c2c_oop_ip(topology: &Arc<MpiTopology<1>>) {
         .collect::<Vec<_>>();
     good.forward_in_place(&mut arrays[count - 1], &mut ipws)
         .unwrap();
-    indexed(
+    indexed_all_members(
         good.forward_many_in_place(&mut arrays, &mut ipws),
         count - 1,
+        |error| assert!(matches!(error, FftError::InputLayoutMismatch)),
     );
     assert_eq!(
         before[..count - 1],
@@ -217,6 +265,7 @@ fn c2c_oop_ip(topology: &Arc<MpiTopology<1>>) {
 fn cross_family_headers(topology: &Arc<MpiTopology<1>>) {
     let comm = topology.communicator();
     if comm.size() == 1 {
+        mark_real_case(topology, "cross_family_headers");
         return;
     }
     let rank = comm.rank();
@@ -261,6 +310,7 @@ fn cross_family_headers(topology: &Arc<MpiTopology<1>>) {
     assert_eq!(rd[0].as_slice(), r_output_before);
     assert_eq!(format!("{cw:?}"), c_workspace_before);
     assert_eq!(format!("{rw:?}"), r_workspace_before);
+    mark_real_case(topology, "cross_family_headers");
 }
 
 fn empty_c2c_collection(topology: &Arc<MpiTopology<1>>) {
@@ -371,6 +421,26 @@ fn precision_header_mismatch(topology: &Arc<MpiTopology<1>>) {
 
 fn r2c_oop_ip(topology: &Arc<MpiTopology<1>>) {
     let plan = r2c(topology, SHAPE);
+    let empty_real: Vec<PencilArray<f64, 2, 1>> = Vec::new();
+    let mut empty_complex: Vec<PencilArray<Complex<f64>, 2, 1>> = Vec::new();
+    let mut empty_workspace = plan.allocate_workspace().unwrap();
+    let empty_workspace_before = format!("{empty_workspace:?}");
+    assert!(matches!(
+        plan.forward_many(&empty_real, &mut empty_complex, &mut empty_workspace),
+        Err(CollectionError::Empty)
+    ));
+    assert!(empty_real.is_empty() && empty_complex.is_empty());
+    assert_eq!(format!("{empty_workspace:?}"), empty_workspace_before);
+    let mut empty_ip = Vec::new();
+    let mut empty_ip_workspace = plan.allocate_in_place_workspace().unwrap();
+    let empty_ip_workspace_before = format!("{empty_ip_workspace:?}");
+    assert!(matches!(
+        plan.forward_many_in_place(&mut empty_ip, &mut empty_ip_workspace),
+        Err(CollectionError::Empty)
+    ));
+    assert!(empty_ip.is_empty());
+    assert_eq!(format!("{empty_ip_workspace:?}"), empty_ip_workspace_before);
+    mark_real_case(topology, "r2c_empty_collection");
     let count = 2;
     let mut src = (0..count)
         .map(|i| {
@@ -409,7 +479,16 @@ fn r2c_oop_ip(topology: &Arc<MpiTopology<1>>) {
     let mut ipws = plan.allocate_in_place_workspace().unwrap();
     let before = arrays[0].real_view().unwrap().as_slice().to_vec();
     plan.forward_in_place(&mut arrays[1], &mut ipws).unwrap();
-    indexed(plan.forward_many_in_place(&mut arrays, &mut ipws), 1);
+    indexed_all_members(
+        plan.forward_many_in_place(&mut arrays, &mut ipws),
+        1,
+        |error| {
+            assert!(matches!(
+                error,
+                R2cError::Fft(FftError::InputLayoutMismatch)
+            ))
+        },
+    );
     assert_eq!(before, arrays[0].real_view().unwrap().as_slice());
     plan.inverse_in_place(&mut arrays[1], &mut ipws).unwrap();
     plan.forward_many_in_place(&mut arrays, &mut ipws).unwrap();
@@ -423,7 +502,17 @@ fn r2c_oop_ip(topology: &Arc<MpiTopology<1>>) {
         .iter()
         .map(|a| a.as_slice().to_vec())
         .collect::<Vec<_>>();
-    indexed(plan.forward_many(&src, &mut dst, &mut ws), 1);
+    indexed_origin_peer(
+        plan.forward_many(&src, &mut dst, &mut ws),
+        topology.communicator().rank(),
+        1,
+        |error| {
+            assert!(matches!(
+                error,
+                R2cError::Fft(FftError::OutputLayoutMismatch)
+            ))
+        },
+    );
     assert_eq!(
         before,
         dst.iter()
@@ -436,13 +525,18 @@ fn r2c_oop_ip(topology: &Arc<MpiTopology<1>>) {
         .map(|a| a.as_slice().to_vec())
         .collect::<Vec<_>>();
     let mut wrong_ws = foreign.allocate_workspace().unwrap();
-    indexed(plan.forward_many(&src, &mut dst, &mut wrong_ws), 0);
+    indexed_all_members(
+        plan.forward_many(&src, &mut dst, &mut wrong_ws),
+        0,
+        |error| assert!(matches!(error, R2cError::Fft(FftError::WorkspaceMismatch))),
+    );
     assert_eq!(
         before,
         dst.iter()
             .map(|a| a.as_slice().to_vec())
             .collect::<Vec<_>>()
     );
+    mark_real_case(topology, "r2c_oop_ip");
 }
 
 fn operation_mismatch(topology: &Arc<MpiTopology<1>>) {
@@ -585,7 +679,7 @@ fn descriptor_mismatch(topology: &Arc<MpiTopology<1>>) {
 }
 
 macro_rules! peer_preflight_ip_family {
-    ($topology:expr, $view:ident, $view_mut:ident, $good:expr, $foreign:expr) => {{
+    ($topology:expr, $view:ident, $view_mut:ident, $good:expr, $foreign:expr, $array_error:pat, $workspace_error:pat) => {{
         let good = $good;
         let foreign = $foreign;
         let rank = $topology.communicator().rank();
@@ -607,7 +701,12 @@ macro_rules! peer_preflight_ip_family {
             .collect::<Vec<_>>();
         let mut ws = good.allocate_in_place_workspace().unwrap();
         let ws_before = format!("{ws:?}");
-        indexed(good.forward_many_in_place(&mut arrays, &mut ws), 1);
+        indexed_origin_peer(
+            good.forward_many_in_place(&mut arrays, &mut ws),
+            rank,
+            1,
+            |error| assert!(matches!(error, $array_error)),
+        );
         assert_eq!(ws_before, format!("{ws:?}"));
         assert_eq!(
             before,
@@ -627,7 +726,12 @@ macro_rules! peer_preflight_ip_family {
             .map(|a| a.$view().unwrap().as_slice().to_vec())
             .collect::<Vec<_>>();
         let ws_before = format!("{bad_ws:?}");
-        indexed(good.forward_many_in_place(&mut arrays, &mut bad_ws), 0);
+        indexed_origin_peer(
+            good.forward_many_in_place(&mut arrays, &mut bad_ws),
+            rank,
+            0,
+            |error| assert!(matches!(error, $workspace_error)),
+        );
         assert_eq!(ws_before, format!("{bad_ws:?}"));
         assert_eq!(
             before,
@@ -655,7 +759,7 @@ macro_rules! peer_preflight_ip_family {
 }
 
 macro_rules! peer_preflight_family {
-    ($topology:expr, $good:expr, $foreign:expr) => {{
+    ($topology:expr, $good:expr, $foreign:expr, $output_error:pat, $workspace_error:pat) => {{
         let good = $good;
         let foreign = $foreign;
         let rank = $topology.communicator().rank();
@@ -688,7 +792,12 @@ macro_rules! peer_preflight_family {
             .collect::<Vec<_>>();
         let mut ws = good.allocate_workspace().unwrap();
         let ws_before = format!("{ws:?}");
-        indexed(good.forward_many(&source, &mut destination, &mut ws), 1);
+        indexed_origin_peer(
+            good.forward_many(&source, &mut destination, &mut ws),
+            rank,
+            1,
+            |error| assert!(matches!(error, $output_error)),
+        );
         assert_eq!(ws_before, format!("{ws:?}"));
         assert_eq!(
             before,
@@ -715,7 +824,12 @@ macro_rules! peer_preflight_family {
             .map(|a| a.as_slice().to_vec())
             .collect::<Vec<_>>();
         let ws_before = format!("{bad_ws:?}");
-        indexed(good.forward_many(&source, &mut destination, &mut bad_ws), 0);
+        indexed_origin_peer(
+            good.forward_many(&source, &mut destination, &mut bad_ws),
+            rank,
+            0,
+            |error| assert!(matches!(error, $workspace_error)),
+        );
         assert_eq!(ws_before, format!("{bad_ws:?}"));
         assert_eq!(
             before,
@@ -752,47 +866,104 @@ macro_rules! peer_preflight_family {
 
 fn peer_preflight_families(topology: &Arc<MpiTopology<1>>) {
     if topology.communicator().size() == 1 {
+        mark_real_case(topology, "peer_preflight_families");
+        return;
+    }
+    peer_preflight_family!(
+        topology,
+        R2rPlan::<f64, 2, 1>::from_shape_with_layout(
+            Arc::clone(topology),
+            SHAPE,
+            ExtraShape::new(EXTRA.to_vec()).unwrap(),
+            [Some(R2rKind::DctII); 2],
+            layout()
+        )
+        .unwrap(),
+        R2rPlan::<f64, 2, 1>::from_shape_with_layout(
+            Arc::clone(topology),
+            [3, 4],
+            ExtraShape::new(EXTRA.to_vec()).unwrap(),
+            [Some(R2rKind::DctII); 2],
+            layout()
+        )
+        .unwrap(),
+        R2rError::Fft(FftError::OutputLayoutMismatch),
+        R2rError::Fft(FftError::WorkspaceMismatch)
+    );
+    peer_preflight_family!(
+        topology,
+        DhtPlan::<f64, 2, 1>::from_shape_with_layout(
+            Arc::clone(topology),
+            SHAPE,
+            ExtraShape::new(EXTRA.to_vec()).unwrap(),
+            layout()
+        )
+        .unwrap(),
+        DhtPlan::<f64, 2, 1>::from_shape_with_layout(
+            Arc::clone(topology),
+            [3, 4],
+            ExtraShape::new(EXTRA.to_vec()).unwrap(),
+            layout()
+        )
+        .unwrap(),
+        R2rError::Fft(FftError::OutputLayoutMismatch),
+        R2rError::Fft(FftError::WorkspaceMismatch)
+    );
+    peer_preflight_ip_family!(
+        topology,
+        view,
+        view_mut,
+        R2rPlan::<f64, 2, 1>::from_shape_with_layout(
+            Arc::clone(topology),
+            SHAPE,
+            ExtraShape::new(EXTRA.to_vec()).unwrap(),
+            [Some(R2rKind::DctII); 2],
+            layout()
+        )
+        .unwrap(),
+        R2rPlan::<f64, 2, 1>::from_shape_with_layout(
+            Arc::clone(topology),
+            [3, 4],
+            ExtraShape::new(EXTRA.to_vec()).unwrap(),
+            [Some(R2rKind::DctII); 2],
+            layout()
+        )
+        .unwrap(),
+        R2rError::Fft(FftError::Array(ArrayError::IncompatiblePencils)),
+        R2rError::Fft(FftError::WorkspaceMismatch)
+    );
+    peer_preflight_ip_family!(
+        topology,
+        view,
+        view_mut,
+        DhtPlan::<f64, 2, 1>::from_shape_with_layout(
+            Arc::clone(topology),
+            SHAPE,
+            ExtraShape::new(EXTRA.to_vec()).unwrap(),
+            layout()
+        )
+        .unwrap(),
+        DhtPlan::<f64, 2, 1>::from_shape_with_layout(
+            Arc::clone(topology),
+            [3, 4],
+            ExtraShape::new(EXTRA.to_vec()).unwrap(),
+            layout()
+        )
+        .unwrap(),
+        R2rError::Fft(FftError::Array(ArrayError::IncompatiblePencils)),
+        R2rError::Fft(FftError::WorkspaceMismatch)
+    );
+    mark_real_case(topology, "peer_preflight_families");
+}
+
+fn peer_preflight_mixed_families(topology: &Arc<MpiTopology<1>>) {
+    if topology.communicator().size() == 1 {
+        mark_real_case(topology, "mixed_peer_preflight_families");
         return;
     }
     let dct = AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DctII));
     peer_preflight_family!(
         topology,
-        R2rPlan::<f64, 2, 1>::from_shape_with_layout(
-            Arc::clone(topology),
-            SHAPE,
-            ExtraShape::new(EXTRA.to_vec()).unwrap(),
-            [Some(R2rKind::DctII); 2],
-            layout()
-        )
-        .unwrap(),
-        R2rPlan::<f64, 2, 1>::from_shape_with_layout(
-            Arc::clone(topology),
-            [3, 4],
-            ExtraShape::new(EXTRA.to_vec()).unwrap(),
-            [Some(R2rKind::DctII); 2],
-            layout()
-        )
-        .unwrap()
-    );
-    peer_preflight_family!(
-        topology,
-        DhtPlan::<f64, 2, 1>::from_shape_with_layout(
-            Arc::clone(topology),
-            SHAPE,
-            ExtraShape::new(EXTRA.to_vec()).unwrap(),
-            layout()
-        )
-        .unwrap(),
-        DhtPlan::<f64, 2, 1>::from_shape_with_layout(
-            Arc::clone(topology),
-            [3, 4],
-            ExtraShape::new(EXTRA.to_vec()).unwrap(),
-            layout()
-        )
-        .unwrap()
-    );
-    peer_preflight_family!(
-        topology,
         MixedC2cPlan::<f64, 2, 1>::from_shape_with_layout(
             Arc::clone(topology),
             SHAPE,
@@ -808,7 +979,9 @@ fn peer_preflight_families(topology: &Arc<MpiTopology<1>>) {
             [AxisTransform::Fft, dct],
             layout()
         )
-        .unwrap()
+        .unwrap(),
+        pencil_fft::MixedError::Fft(FftError::OutputLayoutMismatch),
+        pencil_fft::MixedError::Fft(FftError::WorkspaceMismatch)
     );
     peer_preflight_family!(
         topology,
@@ -827,48 +1000,9 @@ fn peer_preflight_families(topology: &Arc<MpiTopology<1>>) {
             [AxisTransform::Rfft, dct],
             layout()
         )
-        .unwrap()
-    );
-
-    peer_preflight_ip_family!(
-        topology,
-        view,
-        view_mut,
-        R2rPlan::<f64, 2, 1>::from_shape_with_layout(
-            Arc::clone(topology),
-            SHAPE,
-            ExtraShape::new(EXTRA.to_vec()).unwrap(),
-            [Some(R2rKind::DctII); 2],
-            layout()
-        )
         .unwrap(),
-        R2rPlan::<f64, 2, 1>::from_shape_with_layout(
-            Arc::clone(topology),
-            [3, 4],
-            ExtraShape::new(EXTRA.to_vec()).unwrap(),
-            [Some(R2rKind::DctII); 2],
-            layout()
-        )
-        .unwrap()
-    );
-    peer_preflight_ip_family!(
-        topology,
-        view,
-        view_mut,
-        DhtPlan::<f64, 2, 1>::from_shape_with_layout(
-            Arc::clone(topology),
-            SHAPE,
-            ExtraShape::new(EXTRA.to_vec()).unwrap(),
-            layout()
-        )
-        .unwrap(),
-        DhtPlan::<f64, 2, 1>::from_shape_with_layout(
-            Arc::clone(topology),
-            [3, 4],
-            ExtraShape::new(EXTRA.to_vec()).unwrap(),
-            layout()
-        )
-        .unwrap()
+        pencil_fft::MixedError::Fft(FftError::OutputLayoutMismatch),
+        pencil_fft::MixedError::Fft(FftError::WorkspaceMismatch)
     );
     peer_preflight_ip_family!(
         topology,
@@ -889,7 +1023,9 @@ fn peer_preflight_families(topology: &Arc<MpiTopology<1>>) {
             [AxisTransform::Fft, dct],
             layout()
         )
-        .unwrap()
+        .unwrap(),
+        pencil_fft::MixedError::Fft(FftError::Array(ArrayError::IncompatiblePencils)),
+        pencil_fft::MixedError::Fft(FftError::WorkspaceMismatch)
     );
     peer_preflight_ip_family!(
         topology,
@@ -910,8 +1046,24 @@ fn peer_preflight_families(topology: &Arc<MpiTopology<1>>) {
             [AxisTransform::Rfft, dct],
             layout()
         )
-        .unwrap()
+        .unwrap(),
+        pencil_fft::MixedError::Fft(FftError::Array(ArrayError::IncompatiblePencils)),
+        pencil_fft::MixedError::Fft(FftError::WorkspaceMismatch)
     );
+    mark_real_case(topology, "mixed_peer_preflight_families");
+}
+
+fn run_real_families_preflight(topology: &Arc<MpiTopology<1>>) {
+    peer_preflight_families(topology);
+    r2c_oop_ip(topology);
+    cross_family_headers(topology);
+    topology.communicator().barrier();
+    mark_real_case(topology, "real_preflight");
+}
+
+fn run_mixed_families_preflight(topology: &Arc<MpiTopology<1>>) {
+    peer_preflight_mixed_families(topology);
+    topology.communicator().barrier();
 }
 
 fn run_c2c_preflight(topology: &Arc<MpiTopology<1>>) {
@@ -925,10 +1077,12 @@ fn run_c2c_preflight(topology: &Arc<MpiTopology<1>>) {
 
 pub fn run(topology: &Arc<MpiTopology<1>>) {
     run_c2c_preflight(topology);
-    peer_preflight_families(topology);
-    r2c_oop_ip(topology);
-    cross_family_headers(topology);
-    topology.communicator().barrier();
+    run_real_families_preflight(topology);
+    run_mixed_families_preflight(topology);
+}
+
+pub fn run_real_families(topology: &Arc<MpiTopology<1>>) {
+    run_real_families_preflight(topology);
 }
 
 pub fn run_c2c(topology: &Arc<MpiTopology<1>>) {

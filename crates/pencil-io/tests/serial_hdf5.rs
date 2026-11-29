@@ -448,7 +448,9 @@ fn resolves_static_and_dll_global_id_abis() {
     }
 }
 
-const DATA: &str = "/pencil_io_v1/data";
+const GROUP: &str = "/pencil_io_v4";
+const DATA: &str = "/pencil_io_v4/data";
+const LEGACY_GROUP: &str = "/pencil_io_v1";
 const COMMIT: u64 = 0x434f_4d4d_4954_5445;
 
 fn bytes<T: IoElement>(values: &[T]) -> Vec<u8> {
@@ -472,48 +474,90 @@ fn attribute<T: H5Type>(dataset: &Dataset, name: &str, shape: &[usize], values: 
         .unwrap();
 }
 
+fn logical_cm_dims(global: &[usize], extra: &[usize]) -> Vec<usize> {
+    global.iter().chain(extra).copied().collect()
+}
+
+fn native_cm_dims(global: &[usize], extra: &[usize]) -> Vec<usize> {
+    logical_cm_dims(global, extra).into_iter().rev().collect()
+}
+
+fn attr_u64(dataset: &Dataset, name: &str) -> Vec<u64> {
+    dataset
+        .attr(&format!("pencil_io_{name}"))
+        .unwrap()
+        .read_raw::<u64>()
+        .unwrap()
+}
+
 fn roundtrip<T: IoElement>(path: &Path, global: &[usize], extra: &[usize], values: &[T]) {
     write_hdf5_serial(path, global, extra, values).unwrap();
     let original = fs::read(path).unwrap();
+    {
+        let file = File::open(path).unwrap();
+        assert!(
+            file.link_exists(GROUP),
+            "CM_IO_V4_SERIAL: serial writer must create the {GROUP} group; {}",
+            path.display()
+        );
+        assert!(
+            file.link_exists(DATA),
+            "CM_IO_V4_SERIAL: serial writer must store {DATA} with pencil_io_version 4; {}",
+            path.display()
+        );
+        assert!(
+            !file.link_exists(LEGACY_GROUP),
+            "CM_IO_V4_SERIAL: serial writer must not also write the legacy {LEGACY_GROUP} namespace; {}",
+            path.display()
+        );
+        let dataset = file.dataset(DATA).unwrap();
+        assert_eq!(
+            dataset.shape(),
+            native_cm_dims(global, extra),
+            "CM_IO_V4_SERIAL: native dimensions must reverse every logical [spatial..., extra...] axis; {}",
+            path.display()
+        );
+        assert_eq!(dataset.dtype().unwrap().size(), T::WIDTH);
+        if let Some(chunk) = dataset.chunk() {
+            assert_eq!(
+                chunk,
+                native_cm_dims(global, extra),
+                "CM_IO_V4_SERIAL: native chunk dimensions must reverse every logical axis; {}",
+                path.display()
+            );
+        }
+        let mut attrs = vec![
+            ("version", vec![4]),
+            ("commit", vec![COMMIT]),
+            ("n", vec![global.len() as u64]),
+            ("type", vec![T::CODE]),
+            ("width", vec![T::WIDTH as u64]),
+            ("extra_rank", vec![extra.len() as u64]),
+            ("global_shape", global.iter().map(|&n| n as u64).collect()),
+            ("writer_grid", vec![1]),
+            ("writer_permutation", (0..global.len() as u64).collect()),
+        ];
+        if !extra.is_empty() {
+            attrs.push(("extra_shape", extra.iter().map(|&n| n as u64).collect()));
+        }
+        assert_eq!(dataset.attr_names().unwrap().len(), attrs.len());
+        for (name, expected) in attrs {
+            let attr = dataset.attr(&format!("pencil_io_{name}")).unwrap();
+            assert_eq!(attr.shape(), [expected.len()]);
+            assert_eq!(
+                attr.dtype().unwrap().to_descriptor().unwrap(),
+                u64::type_descriptor()
+            );
+            assert_eq!(attr.dtype().unwrap().byte_order(), ByteOrder::LittleEndian);
+            assert_eq!(attr.read_raw::<u64>().unwrap(), expected, "{name}");
+        }
+        drop(dataset);
+        file.close().unwrap();
+    }
     let mut destination = vec![T::decode_le(&vec![0; T::WIDTH]); values.len()];
     read_hdf5_serial(path, global, extra, &mut destination).unwrap();
     assert_eq!(bytes(&destination), bytes(values), "{}", path.display());
     assert_eq!(fs::read(path).unwrap(), original);
-
-    let file = File::open(path).unwrap();
-    let dataset = file.dataset(DATA).unwrap();
-    assert_eq!(
-        dataset.shape(),
-        extra.iter().chain(global).copied().collect::<Vec<_>>()
-    );
-    assert_eq!(dataset.dtype().unwrap().size(), T::WIDTH);
-    let mut attrs = vec![
-        ("version", vec![1]),
-        ("commit", vec![COMMIT]),
-        ("n", vec![global.len() as u64]),
-        ("type", vec![T::CODE]),
-        ("width", vec![T::WIDTH as u64]),
-        ("extra_rank", vec![extra.len() as u64]),
-        ("global_shape", global.iter().map(|&n| n as u64).collect()),
-        ("writer_grid", vec![1]),
-        ("writer_permutation", (0..global.len() as u64).collect()),
-    ];
-    if !extra.is_empty() {
-        attrs.push(("extra_shape", extra.iter().map(|&n| n as u64).collect()));
-    }
-    assert_eq!(dataset.attr_names().unwrap().len(), attrs.len());
-    for (name, expected) in attrs {
-        let attr = dataset.attr(&format!("pencil_io_{name}")).unwrap();
-        assert_eq!(attr.shape(), [expected.len()]);
-        assert_eq!(
-            attr.dtype().unwrap().to_descriptor().unwrap(),
-            u64::type_descriptor()
-        );
-        assert_eq!(attr.dtype().unwrap().byte_order(), ByteOrder::LittleEndian);
-        assert_eq!(attr.read_raw::<u64>().unwrap(), expected, "{name}");
-    }
-    drop(dataset);
-    file.close().unwrap();
 }
 
 fn check_type<T: IoElement>(dir: &Path, samples: &[T; 8]) {
@@ -550,6 +594,87 @@ fn serial_hdf5_contract() {
     let dir = std::env::temp_dir().join(format!("pencil-serial-{}-{stamp}", std::process::id()));
     // Exclusive creation: never claim or remove somebody else's directory.
     fs::create_dir(&dir).unwrap();
+    // Independent v4 fixture: tags encode logical CM coordinates, and the
+    // expected native shape and flat offset come from the format contract
+    // rather than from a read-back.
+    let known_global = [2usize, 3, 5];
+    let known_extra = [2usize, 4];
+    let tag = |spatial: [usize; 3], batch: [usize; 2]| -> u32 {
+        (spatial[0] + 10 * spatial[1] + 100 * spatial[2] + 1_000 * batch[0] + 10_000 * batch[1])
+            as u32
+    };
+    let mut known = Vec::new();
+    // Logical CM [spatial..., extra...] with the first axis fastest: batch 1 is
+    // the slowest axis, spatial 0 the fastest.
+    for e1 in 0..known_extra[1] {
+        for e0 in 0..known_extra[0] {
+            for z in 0..known_global[2] {
+                for y in 0..known_global[1] {
+                    for x in 0..known_global[0] {
+                        known.push(tag([x, y, z], [e0, e1]));
+                    }
+                }
+            }
+        }
+    }
+    let known_path = dir.join("known-v4.h5");
+    write_hdf5_serial(&known_path, &known_global, &known_extra, &known).unwrap();
+    let file = File::open(&known_path).unwrap();
+    assert!(
+        file.link_exists(GROUP),
+        "CM_IO_V4_SERIAL: serial writer must create {GROUP}; {}",
+        known_path.display()
+    );
+    assert!(
+        file.link_exists(DATA),
+        "CM_IO_V4_SERIAL: serial writer must store {DATA}; {}",
+        known_path.display()
+    );
+    assert!(
+        !file.link_exists(LEGACY_GROUP),
+        "CM_IO_V4_SERIAL: serial writer must not write the legacy {LEGACY_GROUP} namespace; {}",
+        known_path.display()
+    );
+    let dataset = file.dataset(DATA).unwrap();
+    assert_eq!(
+        attr_u64(&dataset, "version"),
+        [4],
+        "CM_IO_V4_SERIAL: pencil_io_version must be 4"
+    );
+    // Logical [2, 3, 5, 2, 4] is stored as reversed native C [4, 2, 5, 3, 2].
+    assert_eq!(
+        dataset.shape(),
+        [4, 2, 5, 3, 2],
+        "CM_IO_V4_SERIAL: global [2, 3, 5] and extra [2, 4] must use native C [4, 2, 5, 3, 2]"
+    );
+    if let Some(chunk) = dataset.chunk() {
+        assert_eq!(
+            chunk,
+            [4, 2, 5, 3, 2],
+            "CM_IO_V4_SERIAL: native chunk dimensions must reverse every logical axis"
+        );
+    }
+    // Metadata arrays stay in logical order.
+    assert_eq!(attr_u64(&dataset, "global_shape"), [2, 3, 5]);
+    assert_eq!(attr_u64(&dataset, "extra_shape"), [2, 4]);
+    let raw = dataset.read_raw::<u32>().unwrap();
+    assert_eq!(
+        raw, known,
+        "CM_IO_V4_SERIAL: HDF5 payload must follow logical column-major order"
+    );
+    // (x, y, z, e0, e1) = (1, 2, 3, 1, 2) on logical [2, 3, 5, 2, 4]:
+    // CM flat = 1 + 2 * (2 + 3 * (3 + 5 * (1 + 2 * 2))) = 173.
+    let cm_flat = 1 + 2 * (2 + 3 * (3 + 5 * (1 + 2 * 2)));
+    assert_eq!(cm_flat, 173);
+    assert_eq!(
+        raw[cm_flat],
+        tag([1, 2, 3], [1, 2]),
+        "CM_IO_V4_SERIAL: independent CM coordinate tag at flat {cm_flat}"
+    );
+    // The pre-v4 row-major [extra..., spatial...] layout placed it at 208.
+    assert_ne!(raw[208], tag([1, 2, 3], [1, 2]));
+    drop(dataset);
+    file.close().unwrap();
     macro_rules! integers {
         ($($ty:ty),*) => { $(
             check_type(&dir, &[<$ty>::MIN, <$ty>::MAX, 0, 1, 2, 3, 4, 5]);
@@ -634,7 +759,9 @@ fn serial_hdf5_contract() {
 
     let bad = dir.join("bad.h5");
     for (name, values) in [
+        ("version", &[1][..]),
         ("version", &[2][..]),
+        ("version", &[3][..]),
         ("commit", &[0x494e_434f_4d50_4c45][..]),
         ("commit", &[0][..]),
         ("n", &[1][..]),
@@ -684,12 +811,12 @@ fn serial_hdf5_contract() {
                 file.unlink(DATA).unwrap();
                 let replacement = if case == "datatype" {
                     file.new_dataset::<u64>()
-                        .shape([2, 3, 2, 4])
+                        .shape([3, 2, 4, 2])
                         .create(DATA)
                         .unwrap()
                 } else {
                     file.new_dataset::<f64>()
-                        .shape([3, 2, 2, 4])
+                        .shape([2, 3, 4, 2])
                         .create(DATA)
                         .unwrap()
                 };
@@ -707,19 +834,20 @@ fn serial_hdf5_contract() {
             "{case}: {error}"
         );
     }
-    // Legacy scalar attributes and nonserial writer provenance remain readable.
+    // A file carrying only the legacy v1 namespace is rejected, never
+    // reinterpreted as a v4 payload.
     fs::copy(&base, &bad).unwrap();
     let file = File::open_rw(&bad).unwrap();
-    let dataset = file.dataset(DATA).unwrap();
-    attribute(&dataset, "pencil_io_version", &[], &[1u64]);
-    attribute(&dataset, "pencil_io_writer_grid", &[2], &[2u64, 3]);
-    attribute(&dataset, "pencil_io_writer_permutation", &[2], &[1u64, 0]);
-    drop(dataset);
+    file.unlink(DATA).unwrap();
+    let legacy = file.create_group("pencil_io_v1").unwrap();
+    legacy
+        .new_dataset::<f64>()
+        .shape([2, 3, 2, 4])
+        .create("data")
+        .unwrap();
+    drop(legacy);
     file.close().unwrap();
-    let before = fs::read(&bad).unwrap();
-    read_hdf5_serial(&bad, &[2, 4], &[2, 3], &mut destination).unwrap();
-    assert_eq!(bytes(&destination), bytes(&expected));
-    assert_eq!(fs::read(&bad).unwrap(), before);
+    rejected(&bad, &[2, 4], &[2, 3], &mut destination);
 
     fs::copy(dir.join("10-0.h5"), &bad).unwrap();
     let file = File::open_rw(&bad).unwrap();

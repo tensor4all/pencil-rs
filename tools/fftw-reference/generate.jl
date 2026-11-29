@@ -3,7 +3,7 @@ using Printf
 
 include(joinpath(@__DIR__, "mixed_reference.jl"))
 
-const REFERENCE_VERSION = 7
+const REFERENCE_VERSION = 8
 
 struct ReferenceCase
     name::String
@@ -53,6 +53,9 @@ function partial_cases()
         ReferenceCase("r2c_4d_2x3x2x3_sel0-2", :r2c, [2, 3, 2, 3], Int[], [0, 2]),
         ReferenceCase("r2c_4d_2x3x2x3_sel0-3", :r2c, [2, 3, 2, 3], Int[], [0, 3]),
         ReferenceCase("r2c_3d_2x3x4_extra2_sel0-2", :r2c, [2, 3, 4], [2], [0, 2]),
+        ReferenceCase("r2c_3d_2x3x4_extra2x3_sel1-2", :r2c, [2, 3, 4], [2, 3], [1, 2]),
+        ReferenceCase("r2c_3d_2x3x4_extra2x3_sel2", :r2c, [2, 3, 4], [2, 3], [2]),
+        ReferenceCase("r2c_3d_2x3x1_extra2x3_sel2", :r2c, [2, 3, 1], [2, 3], [2]),
     ]
 end
 
@@ -151,6 +154,38 @@ function mixed_cases()
             [0, 1],
             [:rfft, :dht],
         ),
+        ReferenceCase(
+            "mixed_r2c_3d_3x2x4_extra2x3_fft-dht-rfft",
+            :mixed_r2c,
+            [3, 2, 4],
+            [2, 3],
+            [0, 1, 2],
+            [:fft, :dht, :rfft],
+        ),
+        ReferenceCase(
+            "mixed_r2c_3d_4x3x5_extra2x3_rfft-none-fft",
+            :mixed_r2c,
+            [4, 3, 5],
+            [2, 3],
+            [0, 2],
+            [:rfft, nothing, :fft],
+        ),
+        ReferenceCase(
+            "mixed_r2c_4d_2x3x4x5_extra2x3_rfft-none-dht-none",
+            :mixed_r2c,
+            [2, 3, 4, 5],
+            [2, 3],
+            [0, 2],
+            [:rfft, nothing, :dht, nothing],
+        ),
+        ReferenceCase(
+            "mixed_r2c_4d_2x3x5x4_extra2x3_none-fft-rfft-none",
+            :mixed_r2c,
+            [2, 3, 5, 4],
+            [2, 3],
+            [1, 2],
+            [nothing, :fft, :rfft, nothing],
+        ),
     ]
 end
 
@@ -189,17 +224,22 @@ end
 axis_kind_name(kind::Symbol) = String(kind)
 
 function logical_shape(item::ReferenceCase)
-    shape = vcat(item.extra, item.spatial)
+    shape = vcat(item.spatial, item.extra)
     all(>(0), shape) || error("reference shape has a zero extent")
     return shape
 end
 
 function logical_array(::Type{T}, item::ReferenceCase) where {T}
-    return Array{T}(undef, Tuple(reverse(logical_shape(item))))
+    return Array{T}(undef, Tuple(logical_shape(item)))
 end
 
-function logical_coordinates(index)
-    return [Int(coordinate) - 1 for coordinate in reverse(Tuple(index))]
+function logical_coordinates(item::ReferenceCase, index)
+    # The value pattern historically indexed the serialized [extra..., spatial...]
+    # coordinate order. Keep those coefficients; only the array dims are now the
+    # direct logical [spatial..., extra...] order.
+    coordinates = [Int(coordinate) - 1 for coordinate in Tuple(index)]
+    spatial = length(item.spatial)
+    return vcat(coordinates[spatial+1:end], coordinates[1:spatial])
 end
 
 function complex_value(::Type{T}, coordinates::Vector{Int}, seed::Float64) where {T}
@@ -234,34 +274,42 @@ function real_value(coordinates::Vector{Int}, seed::Float64)
     return value
 end
 
-function fill_complex!(array, seed::Float64)
+function fill_complex!(array, item::ReferenceCase, seed::Float64)
     for index in CartesianIndices(array)
-        array[index] = complex_value(eltype(array).parameters[1], logical_coordinates(index), seed)
+        array[index] = complex_value(eltype(array).parameters[1], logical_coordinates(item, index), seed)
     end
     return array
 end
 
-function fill_real!(array, seed::Float64)
+function fill_real!(array, item::ReferenceCase, seed::Float64)
     for index in CartesianIndices(array)
-        array[index] = eltype(array)(real_value(logical_coordinates(index), seed))
+        array[index] = eltype(array)(real_value(logical_coordinates(item, index), seed))
     end
     return array
 end
 
 function selected_julia_dims(item::ReferenceCase)
-    return sort([length(item.spatial) - axis for axis in item.selected])
+    return sort([axis + 1 for axis in item.selected])
 end
 
 function reduction_rust_axis(item::ReferenceCase)
     item.kind == :r2c || error("only R2C cases have a reduction axis")
     isempty(item.selected) && error("R2C selection must be nonempty")
-    return maximum(item.selected)
+    return minimum(item.selected)
+end
+
+function r2c_transforms(item::ReferenceCase)
+    reduction = reduction_rust_axis(item)
+    return [
+        axis in item.selected ? (axis == reduction ? :rfft : :fft) : :none
+        for axis in 0:length(item.spatial)-1
+    ]
 end
 
 function c2c_values(::Type{T}, item::ReferenceCase) where {T}
-    input = fill_complex!(logical_array(Complex{T}, item), 1.25)
-    inverse_input = fill_complex!(logical_array(Complex{T}, item), 23.75)
-    expected_input_shape = Tuple(reverse(logical_shape(item)))
+    input = fill_complex!(logical_array(Complex{T}, item), item, 1.25)
+    inverse_input = fill_complex!(logical_array(Complex{T}, item), item, 23.75)
+    expected_input_shape = Tuple(logical_shape(item))
     @assert size(input) == expected_input_shape
     @assert size(inverse_input) == expected_input_shape
     dims = selected_julia_dims(item)
@@ -287,43 +335,29 @@ function c2c_values(::Type{T}, item::ReferenceCase) where {T}
 end
 
 function r2c_values(::Type{T}, item::ReferenceCase) where {T}
-    input = fill_real!(logical_array(T, item), 31.5)
-    inverse_real_input = fill_real!(logical_array(T, item), 67.25)
-    expected_input_shape = Tuple(reverse(logical_shape(item)))
+    input = fill_real!(logical_array(T, item), item, 31.5)
+    inverse_real_input = fill_real!(logical_array(T, item), item, 67.25)
+    expected_input_shape = Tuple(logical_shape(item))
     @assert size(input) == expected_input_shape
     @assert size(inverse_real_input) == expected_input_shape
-    dims = selected_julia_dims(item)
-    isempty(dims) && error("R2C selection must be nonempty")
+    transforms = r2c_transforms(item)
     real_axis = reduction_rust_axis(item)
     real_n = item.spatial[real_axis + 1]
     input_before = copy(input)
-    forward_plan = FFTW.plan_rfft(input, dims; flags = FFTW.ESTIMATE, num_threads = 1)
-    inverse_input = forward_plan * inverse_real_input
+    forward = mixed_r2c_reference(input, transforms)
+    # The inverse spectrum comes from an independent real input, never from the
+    # forward result.
+    inverse_input = mixed_r2c_reference(inverse_real_input, transforms)
+    inverse = mixed_r2c_reference(inverse_input, transforms; inverse=true, real_n=real_n)
+    backward = mixed_r2c_reference(inverse_input, transforms; backward=true, real_n=real_n)
     reduced_spatial = copy(item.spatial)
     reduced_spatial[real_axis + 1] = real_n ÷ 2 + 1
-    expected_output_shape = Tuple(reverse(vcat(item.extra, reduced_spatial)))
-    @assert size(inverse_input) == expected_output_shape
-    inverse_input_recorded = copy(inverse_input)
-    inverse_plan_input = copy(inverse_input_recorded)
-    @assert inverse_plan_input == inverse_input_recorded
-    inverse_plan = FFTW.plan_irfft(
-        inverse_plan_input,
-        real_n,
-        dims;
-        flags = FFTW.ESTIMATE,
-        num_threads = 1,
-    )
-    inverse_work = copy(inverse_input_recorded)
-    @assert inverse_work == inverse_input_recorded
-    inverse = inverse_plan * inverse_work
-    backward = FFTW.brfft(copy(inverse_input_recorded), real_n, dims)
-    forward = forward_plan * input
+    expected_output_shape = Tuple(vcat(reduced_spatial, item.extra))
     @assert size(inverse) == expected_input_shape
     @assert size(backward) == expected_input_shape
     @assert size(forward) == expected_output_shape
-    @assert inverse_input == inverse_input_recorded
     @assert input == input_before
-    return input, inverse_input_recorded, forward, inverse, backward
+    return input, inverse_input, forward, inverse, backward
 end
 
 function r2r_julia_kind(kind::Symbol)
@@ -363,14 +397,14 @@ end
 
 function dht_values(::Type{T}, item::ReferenceCase) where {T}
     input = if T <: Complex
-        fill_complex!(logical_array(T, item), 307.5)
+        fill_complex!(logical_array(T, item), item, 307.5)
     else
-        fill_real!(logical_array(T, item), 307.5)
+        fill_real!(logical_array(T, item), item, 307.5)
     end
     inverse_input = if T <: Complex
-        fill_complex!(logical_array(T, item), 409.75)
+        fill_complex!(logical_array(T, item), item, 409.75)
     else
-        fill_real!(logical_array(T, item), 409.75)
+        fill_real!(logical_array(T, item), item, 409.75)
     end
     selected_dims = selected_julia_dims(item)
     forward = copy(input)
@@ -381,37 +415,39 @@ function dht_values(::Type{T}, item::ReferenceCase) where {T}
     end
     factor = prod(item.spatial[axis + 1] for axis in item.selected; init = 1)
     inverse = backward ./ T(factor)
-    @assert size(forward) == Tuple(reverse(logical_shape(item)))
-    @assert size(inverse) == Tuple(reverse(logical_shape(item)))
-    @assert size(backward) == Tuple(reverse(logical_shape(item)))
+    @assert size(forward) == Tuple(logical_shape(item))
+    @assert size(inverse) == Tuple(logical_shape(item))
+    @assert size(backward) == Tuple(logical_shape(item))
     return input, inverse_input, forward, inverse, backward
 end
 
 function mixed_c2c_values(::Type{T}, item::ReferenceCase) where {T}
-    input = fill_complex!(logical_array(Complex{T}, item), 501.5)
-    inverse_input = fill_complex!(logical_array(Complex{T}, item), 607.25)
-    forward = mixed_c2c_reference(input, item.axis_kinds)
-    inverse = mixed_c2c_reference(inverse_input, item.axis_kinds; inverse = true)
-    backward = mixed_c2c_reference(inverse_input, item.axis_kinds; backward = true)
+    input = fill_complex!(logical_array(Complex{T}, item), item, 501.5)
+    inverse_input = fill_complex!(logical_array(Complex{T}, item), item, 607.25)
+    transforms = [kind === nothing ? :none : kind for kind in item.axis_kinds]
+    forward = mixed_c2c_reference(input, transforms)
+    inverse = mixed_c2c_reference(inverse_input, transforms; inverse = true)
+    backward = mixed_c2c_reference(inverse_input, transforms; backward = true)
     return input, inverse_input, forward, inverse, backward
 end
 
 function mixed_r2c_values(::Type{T}, item::ReferenceCase) where {T}
-    input = fill_real!(logical_array(T, item), 701.5)
-    inverse_real_input = fill_real!(logical_array(T, item), 809.25)
+    input = fill_real!(logical_array(T, item), item, 701.5)
+    inverse_real_input = fill_real!(logical_array(T, item), item, 809.25)
     reduction = findfirst(==( :rfft), item.axis_kinds)
     real_n = item.spatial[reduction]
-    inverse_input = mixed_r2c_reference(inverse_real_input, item.axis_kinds)
-    forward = mixed_r2c_reference(input, item.axis_kinds)
+    transforms = [kind === nothing ? :none : kind for kind in item.axis_kinds]
+    inverse_input = mixed_r2c_reference(inverse_real_input, transforms)
+    forward = mixed_r2c_reference(input, transforms)
     inverse = mixed_r2c_reference(
         inverse_input,
-        item.axis_kinds;
+        transforms;
         inverse = true,
         real_n = real_n,
     )
     backward = mixed_r2c_reference(
         inverse_input,
-        item.axis_kinds;
+        transforms;
         backward = true,
         real_n = real_n,
     )
@@ -420,21 +456,21 @@ end
 
 function r2r_values(::Type{T}, item::ReferenceCase) where {T}
     input = if T <: Complex
-        fill_complex!(logical_array(T, item), 101.5)
+        fill_complex!(logical_array(T, item), item, 101.5)
     else
-        fill_real!(logical_array(T, item), 101.5)
+        fill_real!(logical_array(T, item), item, 101.5)
     end
     inverse_input = if T <: Complex
-        fill_complex!(logical_array(T, item), 203.75)
+        fill_complex!(logical_array(T, item), item, 203.75)
     else
-        fill_real!(logical_array(T, item), 203.75)
+        fill_real!(logical_array(T, item), item, 203.75)
     end
-    expected_shape = Tuple(reverse(logical_shape(item)))
+    expected_shape = Tuple(logical_shape(item))
     @assert size(input) == expected_shape
     @assert size(inverse_input) == expected_shape
     selected = findall(kind -> kind !== nothing, item.axis_kinds)
     selected_dims_and_kinds = sort([
-        (length(item.spatial) - axis + 1, item.axis_kinds[axis]) for axis in selected
+        (axis, item.axis_kinds[axis]) for axis in selected
     ]; by = first)
     dims = [pair[1] for pair in selected_dims_and_kinds]
     kinds = [r2r_julia_kind(pair[2]) for pair in selected_dims_and_kinds]
