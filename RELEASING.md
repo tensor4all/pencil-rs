@@ -89,11 +89,14 @@ ranks 1/4; distributed transpose/FFT/I/O suites support 1/4/6. For example:
 ```sh
 for n in 1 4 6; do
   timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
-    cargo +stable test -p pencil-array --test alltoallv_transpose --locked -- --test-threads=1
+    cargo +stable test -p pencil-array --test alltoallv_transpose --locked -- --test-threads=1 || exit $?
+  for case in distributed_c2c_one_mpi_binary distributed_c2c_contract_one_mpi_binary; do
+    timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
+      cargo +stable test -p pencil-fft --features system --test distributed_c2c --locked \
+        "$case" -- --exact --test-threads=1 || exit $?
+  done
   timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
-    cargo +stable test -p pencil-fft --features system --test distributed_c2c --locked -- --test-threads=1
-  timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
-    cargo +stable test -p pencil-io --features system,parallel-hdf5 --test hdf5_io --locked -- --test-threads=1
+    cargo +stable test -p pencil-io --features system,parallel-hdf5 --test hdf5_io --locked -- --test-threads=1 || exit $?
 done
 ```
 
