@@ -1356,7 +1356,8 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
     }
 
     // Collection preparation validates every member and the staging length
-    // before commit, including products that overflow only after a zero extent.
+    // before commit. #193 makes a zero extent empty before an overflowing
+    // nonzero prefix, while a zero-less overflow still fails with SizeLimit.
     {
         let extra = ExtraShape::new([2]).unwrap();
         let mut members: Vec<_> = (0..2)
@@ -1385,26 +1386,63 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
                 .all(|member| member.as_slice().iter().all(|&value| value == -41))
         );
 
-        let overflow =
+        let zero_first =
             ExtraShape::new([i32::MAX as usize, i32::MAX as usize, i32::MAX as usize, 0]).unwrap();
         let mut empty: Vec<_> = (0..2)
             .map(|_| {
-                PencilArray::from_elem(destination.pencil().clone(), overflow.clone(), -42i32)
+                PencilArray::from_elem(destination.pencil().clone(), zero_first.clone(), -42i32)
                     .unwrap()
             })
             .collect();
-        let count = empty.len();
-        let mut views = member_views(&mut empty);
+        let empty_count = empty.len();
+        let mut empty_views = member_views(&mut empty);
         let target = crate::format::ReadTarget::collection(
-            &mut views,
+            &mut empty_views,
             vec![
-                count,
                 i32::MAX as usize,
                 i32::MAX as usize,
                 i32::MAX as usize,
                 0,
+                empty_count,
             ],
             0,
+            Vec::new(),
+        );
+        assert!(
+            target.prepare(&[]).is_ok(),
+            "a zero extent must make the collection payload empty before overflow"
+        );
+        drop(target);
+        drop(empty_views);
+        assert!(empty.iter().all(|member| member.is_empty()));
+
+        // Without a zero extent the overflowing prefix is still rejected before
+        // commit, and a destination with storage keeps its values. The dense
+        // layout gives every rank a nonzero local spatial extent, so the check
+        // does not depend on the process count. The overflowing shape cannot be
+        // an `ExtraShape`, so the combined wire shape carries it instead.
+        let dense_topology = MpiTopology::<2>::new(&world, [size, 1]).unwrap();
+        let dense_pencil = Pencil::<2, 2>::new(dense_topology, [size, 5], [0, 1]).unwrap();
+        let member_extra = ExtraShape::new([2]).unwrap();
+        let mut protected: Vec<_> = (0..2)
+            .map(|_| {
+                PencilArray::from_elem(dense_pencil.clone(), member_extra.clone(), -43i32).unwrap()
+            })
+            .collect();
+        let before = snapshot(&protected);
+        let protected_count = protected.len();
+        let protected_len = protected[0].len() * protected_count;
+        let mut protected_views = member_views(&mut protected);
+        let target = crate::format::ReadTarget::collection(
+            &mut protected_views,
+            vec![
+                i32::MAX as usize,
+                i32::MAX as usize,
+                i32::MAX as usize,
+                5,
+                protected_count,
+            ],
+            protected_len,
             Vec::new(),
         );
         assert!(matches!(
@@ -1414,8 +1452,8 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
             })
         ));
         drop(target);
-        drop(views);
-        assert!(empty.iter().all(|member| member.is_empty()));
+        drop(protected_views);
+        assert_members_unchanged(&protected, &before);
     }
 
     let calls = crate::ffi::test_payload_calls();
