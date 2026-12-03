@@ -1,13 +1,13 @@
 use crate::format::{IoElement, element_count, prepare_physical_decode};
 use crate::mpi_io::{
-    DatatypeGuard, FileGuard, ReadPhases, abort_unrecoverable, aggregate_cleanup_result,
-    agree_mpi_preparation, agree_phase, build_layout, checked_local_byte_count, collective_state,
-    descriptor_agreement, duplicate_comm, finish_comm, finish_resources, mpi_preparation_error,
-    path_bytes, read_payload, set_file_errors_return,
+    FileOpenMode, ReadPhases, aggregate_cleanup_result, agree_file_error_handler,
+    agree_mpi_preparation, agree_phase, build_layout, checked_local_byte_count,
+    create_subarray_datatype, descriptor_agreement, duplicate_comm, finish_comm, finish_resources,
+    mpi_preparation_error, open_file_collective, path_bytes, read_payload, read_payload_error,
 };
 use crate::options::{InfoGuard, RawByteOrder, RawReadOptions, agree_options};
 use crate::{IoError, OP_READ_RAW_MPI, ffi};
-use mpi::traits::{AsRaw, Communicator};
+use mpi::traits::Communicator;
 use pencil_array::PencilArrayViewMut;
 use std::{ffi::CString, path::Path};
 
@@ -118,33 +118,31 @@ fn read_raw_inner<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
         preparation.expect("raw preparation agreement established");
     let info = InfoGuard::new(comm, &options.mpi)?;
     let duplicate = duplicate_comm(comm)?;
-    let opened = ffi::file_open_with_info(duplicate.raw, &path, false, info.raw);
-    let (all, mixed) = collective_state(comm, opened.is_ok());
-    if mixed {
-        abort_unrecoverable(comm.as_raw(), "raw file open");
-    }
-    if !all {
-        finish_comm(comm, duplicate);
-        return Err(IoError::Mpi {
+    let file = match open_file_collective(
+        comm,
+        &duplicate,
+        &path,
+        FileOpenMode::Read,
+        Some(info.raw),
+        |code| IoError::Mpi {
             operation: "MPI_File_open",
-            code: opened.err().unwrap_or(-1),
-        });
-    }
-    let file = FileGuard {
-        raw: opened.expect("open agreement"),
+            code: code.unwrap_or(-1),
+        },
+    ) {
+        Ok(file) => file,
+        Err(error) => {
+            finish_comm(comm, duplicate);
+            return Err(error);
+        }
     };
     let mut datatype = None;
     let result = (|| {
-        let handler = set_file_errors_return(&file);
-        if let Err(e) = agree_phase(comm, handler.is_ok(), "raw file handler") {
-            return Err(handler
-                .err()
-                .map(|code| IoError::Mpi {
-                    operation: "MPI_File_set_errhandler",
-                    code,
-                })
-                .unwrap_or(e));
-        }
+        agree_file_error_handler(comm, file.raw, "raw file handler", |code| {
+            Some(IoError::Mpi {
+                operation: "MPI_File_set_errhandler",
+                code,
+            })
+        })?;
         let allocation = (|| {
             let size = ffi::file_get_size(file.raw).map_err(|code| IoError::Mpi {
                 operation: "MPI_File_get_size",
@@ -168,39 +166,26 @@ fn read_raw_inner<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
         }
         let mut staging = allocation.expect("raw file-size agreement established");
         staging.resize(local_bytes, 0);
-        if !layout.empty {
-            datatype = ffi::type_create_subarray(
-                &layout.global,
-                &layout.local,
-                &layout.starts,
-                comm.as_raw(),
-            )
-            .ok()
-            .map(|raw| DatatypeGuard { raw });
-        }
-        let (all, mixed) = collective_state(comm, layout.empty || datatype.is_some());
-        if mixed {
-            abort_unrecoverable(comm.as_raw(), "raw datatype partial construction");
-        }
-        if !all {
-            return Err(IoError::CollectivePrecondition {
+        let (native, filetype) =
+            create_subarray_datatype(comm, &layout, || IoError::CollectivePrecondition {
                 phase: "raw datatype",
-            });
-        }
-        read_payload(
+            })?;
+        datatype = native;
+        if let Err(error) = read_payload(
             comm,
             file.raw,
             info.raw,
             options.mpi.mode,
             offset,
-            datatype.as_ref().map_or_else(ffi::byte_datatype, |d| d.raw),
+            filetype,
             &mut staging,
             ReadPhases {
                 view: "raw file view",
                 payload: "raw payload read",
             },
-        )
-        .map_err(|error| error.agreement)?;
+        ) {
+            return Err(read_payload_error(error));
+        }
         // Existing v1 decoding is little endian, not native endian. Reverse each
         // real component independently; never reverse a whole complex number.
         if options.endian.effective() == RawByteOrder::Big {

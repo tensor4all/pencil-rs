@@ -16,6 +16,23 @@ the same order with compatible descriptors. Coordinate local allocation or
 validation failures before entering the next collective. Drop MPI-owned objects
 before MPI finalization. See the API documentation for individual contracts.
 
+## Compatibility notes
+
+`AxisPermutation::position_of` was removed; `inverse_position` is the single
+memory-position accessor (#201). It returns the same result, including
+`AxisError::OutOfBounds` for an axis validated for a different dimension.
+`SpatialRemapError::Pencil` was removed because no `prepare` or `apply_views`
+path constructed it (#200). Both are source-breaking for callers that named
+them.
+
+`MpiTopology::new` and `MpiTopology::auto` still accept `C: Communicator`. The
+#198 refactor delegates their collective preflight to the shared preflight
+helper; rsmpi-rt 0.9.0 implements `CommunicatorCollectives` for every
+`Communicator`, so the public bound is unchanged and no migration is needed
+today. If a future rsmpi-rt removes that blanket implementation, those two
+constructors will need `C: CommunicatorCollectives`. This repository has no
+`CHANGELOG`, so this note is the migration record.
+
 ## Column-major storage contract
 
 Array logical shapes are `[spatial..., extra...]`; physical memory shapes are

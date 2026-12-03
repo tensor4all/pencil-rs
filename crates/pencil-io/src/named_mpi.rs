@@ -9,19 +9,21 @@
 pub(crate) mod session;
 
 use std::ffi::CString;
+use std::ops::Range;
 use std::path::Path;
 
-use mpi::collective::{CommunicatorCollectives, Root, SystemOperation};
-use mpi::topology::Communicator;
+use mpi::collective::{CommunicatorCollectives, SystemOperation};
+use mpi::topology::{CartesianCommunicator, Communicator};
 use mpi::traits::AsRaw;
-use pencil_array::{PencilArrayView, PencilArrayViewMut};
+use pencil_array::{Pencil, PencilArrayView, PencilArrayViewMut};
 
 use crate::ffi;
 use crate::format::{IoElement, ReadTarget, element_count, pack_view};
 use crate::mpi_io::agree_phase;
 use crate::mpi_io::{
-    DatatypeGuard, agree_mpi_preparation, build_layout, duplicate_comm, finish_resources,
-    path_bytes,
+    DatatypeGuard, FileOpenMode, MpiLayout, agree_file_error_handler, create_subarray_datatype,
+    duplicate_comm, finish_resources, open_file_collective, path_bytes, read_payload_error,
+    write_root_bytes,
 };
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::{
@@ -69,6 +71,19 @@ fn name_bytes<C: CommunicatorCollectives>(comm: &C, name: &str) -> Result<(), Na
     if lo != hi {
         return Err(IoError::CollectiveDescriptorMismatch.into());
     }
+    let ranks = u64::try_from(comm.size()).map_err(|_| IoError::SizeLimit { what: "MPI ranks" })?;
+    let descriptor_bytes = u64::try_from(name.len())
+        .ok()
+        .and_then(|len| len.checked_mul(ranks))
+        .ok_or(IoError::SizeLimit {
+            what: "named descriptor",
+        })?;
+    if descriptor_bytes > 64 * 1024 * 1024 {
+        return Err(IoError::SizeLimit {
+            what: "named descriptor allgather",
+        }
+        .into());
+    }
     crate::mpi_io::agree_byte_content(comm, name.as_bytes()).map_err(|_| {
         IoError::CollectivePrecondition {
             phase: "named key agreement",
@@ -79,9 +94,11 @@ fn name_bytes<C: CommunicatorCollectives>(comm: &C, name: &str) -> Result<(), Na
 
 fn allocate<C: CommunicatorCollectives>(comm: &C, len: usize) -> Result<Vec<u8>, NamedIoError> {
     let mut bytes = Vec::new();
-    let prepared = bytes.try_reserve_exact(len);
-    agree_phase(comm, prepared.is_ok(), "named allocation")?;
-    bytes.resize(len, 0);
+    crate::mpi_io::reserve_agreed_with(comm, &mut bytes, len, "named allocation", |_| {
+        IoError::CollectivePrecondition {
+            phase: "named allocation",
+        }
+    })?;
     Ok(bytes)
 }
 
@@ -108,47 +125,30 @@ fn path_c<P: AsRef<Path>>(p: P) -> Result<CString, IoError> {
     bytes.push(0);
     CString::from_vec_with_nul(bytes).map_err(|_| IoError::InvalidPath)
 }
-fn open<C: CommunicatorCollectives + Communicator>(
+fn open<C: CommunicatorCollectives>(
     comm: &C,
-    raw: ffi::MPI_Comm,
+    duplicate: &crate::mpi_io::CommGuard,
     p: &CString,
-    mode: u8,
+    mode: FileOpenMode,
     info: Option<&InfoGuard>,
 ) -> Result<ffi::MPI_File, NamedIoError> {
-    let r = if let Some(info) = info {
-        if mode == 3 {
-            ffi::file_create_readwrite(raw, p, info.raw)
-        } else if mode == 0 {
-            ffi::file_open_with_info(raw, p, true, info.raw)
-        } else if mode == 1 {
-            ffi::file_open_with_info(raw, p, false, info.raw)
-        } else {
-            ffi::file_open_update_with_info(raw, p, info.raw)
-        }
-    } else if mode == 0 {
-        ffi::file_open(raw, p, true)
-    } else if mode == 1 {
-        ffi::file_open(raw, p, false)
-    } else {
-        ffi::file_open_update(raw, p)
-    };
-    let (ok, mixed) = crate::mpi_io::collective_state(comm, r.is_ok());
-    if mixed {
-        crate::mpi_io::abort_unrecoverable(comm.as_raw(), "named MPI_File_open");
-    }
-    if !ok {
-        return Err(NamedIoError::Io(
-            r.err()
-                .map(|code| IoError::Mpi {
-                    operation: "MPI_File_open",
-                    code,
-                })
-                .unwrap_or(IoError::CollectivePrecondition {
-                    phase: "named file open",
-                }),
-        ));
-    }
-    Ok(r.expect("collectively opened file"))
+    let file = open_file_collective(
+        comm,
+        duplicate,
+        p,
+        mode,
+        info.map(|info| info.raw),
+        |code| {
+            code.map(|code| IoError::Mpi {
+                operation: "MPI_File_open",
+                code,
+            })
+            .unwrap_or(IoError::CollectivePrecondition {
+                phase: "named file open",
+            })
+        },
+    )?;
+    Ok(file.raw)
 }
 
 #[derive(Clone)]
@@ -159,6 +159,26 @@ pub(crate) struct Rec {
     pub(crate) global: Vec<usize>,
     pub(crate) extra: Vec<usize>,
     pub(crate) payload_offset: usize,
+}
+
+impl Rec {
+    /// Converts one accepted record into its public catalog entry.
+    ///
+    /// Both catalog readers call this, so the same named file cannot describe
+    /// itself differently through `read_mpi_named_catalog` and a session
+    /// catalog. The name is the validated record name and named records carry
+    /// no writer provenance.
+    pub(crate) fn dataset_info(self) -> Option<crate::catalog::DatasetInfo> {
+        let scalar_type = ScalarType::decode(self.typ, self.width as u64)?;
+        let name = String::from_utf8(self.name).ok()?;
+        Some(crate::catalog::DatasetInfo {
+            name: Some(name),
+            scalar_type,
+            global_shape: self.global.into_iter().map(|x| x as u64).collect(),
+            extra_shape: self.extra.into_iter().map(|x| x as u64).collect(),
+            provenance: Vec::new(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -211,7 +231,7 @@ pub(crate) fn scan_path_for_test(
 ) -> Result<TestScan, NamedIoError> {
     let pc = path_c(path)?;
     let duplicate = duplicate_comm(comm)?;
-    let file = match open(comm, duplicate.raw, &pc, 1, None) {
+    let file = match open(comm, &duplicate, &pc, FileOpenMode::Read, None) {
         Ok(file) => file,
         Err(error) => {
             crate::mpi_io::finish_comm(comm, duplicate);
@@ -219,11 +239,7 @@ pub(crate) fn scan_path_for_test(
         }
     };
     let result: Result<TestScan, NamedIoError> = (|| {
-        agree_phase(
-            comm,
-            ffi::file_set_errors_return(file) == ffi::MPI_SUCCESS as i32,
-            "named file error-handler setup",
-        )?;
+        agree_file_error_handler(comm, file, "named file error-handler setup", |_| None)?;
         let (allreduces, broadcasts) = test_scan_collectives();
         let at_calls = ffi::test_at_calls();
         let scanned = scan_file_bounded(comm, file, max_records);
@@ -329,6 +345,70 @@ fn root_read(file: ffi::MPI_File, offset: usize, bytes: &mut [u8]) -> Result<(),
     }
 }
 
+/// The fields one named record offers to the shared acceptance rule.
+///
+/// `scan_root` fills them from the container and `decode_catalog` from the
+/// broadcast catalog. The two paths read bytes differently, but one rule
+/// decides whether a record is accepted, so a record rank zero accepted cannot
+/// be rejected by the ranks that decode the broadcast catalog.
+struct RecordFields<'a> {
+    name: &'a [u8],
+    typ: u64,
+    width: usize,
+    metadata_len: usize,
+    /// The declared payload byte count, when the container states it. The
+    /// broadcast catalog derives it from the next record offset instead.
+    payload: Option<usize>,
+    global: &'a [usize],
+    extra: &'a [usize],
+}
+
+/// Validates the declared spatial/extra ranks and the metadata length implied
+/// by them before either path allocates its dimensions.
+fn record_layout(spatial: usize, extra_rank: usize, metadata_len: usize) -> Option<usize> {
+    if spatial == 0 || spatial > MAX_PROTOCOL_RANK || extra_rank > MAX_PROTOCOL_RANK {
+        return None;
+    }
+    let rank = spatial.checked_add(extra_rank)?;
+    if rank > MAX_PROTOCOL_RANK || metadata_len != 16usize.checked_add(rank.checked_mul(8)?)? {
+        return None;
+    }
+    Some(rank)
+}
+
+/// Returns the payload byte count of an accepted record, or `None` when the
+/// record is rejected.
+///
+/// The rule covers a non-empty valid name, the spatial/extra rank bounds and
+/// their sum, the metadata length implied by that rank, the checked element
+/// product, the scalar code/width pair, and a declared `payload` equal to
+/// `elements * width`.
+fn accept_record(fields: RecordFields<'_>) -> Option<usize> {
+    let RecordFields {
+        name,
+        typ,
+        width,
+        metadata_len,
+        payload,
+        global,
+        extra,
+    } = fields;
+    record_layout(global.len(), extra.len(), metadata_len)?;
+    if !valid_name_bytes(name) {
+        return None;
+    }
+    let elements = global
+        .iter()
+        .chain(extra)
+        .try_fold(1usize, |product, &dim| product.checked_mul(dim))?;
+    ScalarType::decode(typ, width as u64)?;
+    let bytes = elements.checked_mul(width)?;
+    if payload.is_some_and(|declared| declared != bytes) {
+        return None;
+    }
+    Some(bytes)
+}
+
 /// Rank zero scans metadata with independent reads. Payload bytes never enter
 /// its buffers.
 fn scan_root(
@@ -405,7 +485,7 @@ fn scan_root(
         body.resize(body_len, 0);
         root_read(file, p + RECORD_HEADER_BYTES, &mut body)?;
         let name = &body[..nl];
-        if !valid_name_bytes(name) || names.contains(name) {
+        if names.contains(name) {
             break;
         }
         let meta = &body[nl..];
@@ -417,17 +497,10 @@ fn scan_root(
             Some(x) if x <= MAX_PROTOCOL_RANK => x,
             _ => break,
         };
-        let rank = match nr.checked_add(er) {
-            Some(x) if x <= MAX_PROTOCOL_RANK => x,
-            _ => break,
-        };
-        let need = match 16usize.checked_add(rank.saturating_mul(8)) {
-            Some(x) => x,
+        let rank = match record_layout(nr, er, ml) {
+            Some(rank) => rank,
             None => break,
         };
-        if need != ml {
-            break;
-        }
         let mut dims = Vec::new();
         let dims_allocated = dims.try_reserve_exact(rank).is_ok();
         #[cfg(test)]
@@ -435,23 +508,11 @@ fn scan_root(
         if !dims_allocated {
             return Err(STATUS_DIMENSIONS_ALLOCATION);
         }
-        let mut elements = 1usize;
         for i in 0..rank {
-            let d = match u64at(meta, 16 + i * 8).and_then(|x| usize::try_from(x).ok()) {
-                Some(x) => x,
-                None => {
-                    dims.clear();
-                    break;
-                }
-            };
-            elements = match elements.checked_mul(d) {
-                Some(x) => x,
-                None => {
-                    dims.clear();
-                    break;
-                }
-            };
-            dims.push(d);
+            match u64at(meta, 16 + i * 8).and_then(|x| usize::try_from(x).ok()) {
+                Some(x) => dims.push(x),
+                None => break,
+            }
         }
         if dims.len() != rank {
             break;
@@ -464,8 +525,16 @@ fn scan_root(
             Some(x) => x,
             None => break,
         };
-        if ScalarType::decode(typ, width as u64).is_none()
-            || elements.checked_mul(width) != Some(payload)
+        if accept_record(RecordFields {
+            name,
+            typ,
+            width,
+            metadata_len: ml,
+            payload: Some(payload),
+            global: &dims[..nr],
+            extra: &dims[nr..],
+        })
+        .is_none()
         {
             break;
         }
@@ -573,44 +642,43 @@ fn decode_catalog(bytes: &[u8], count: usize, tail: usize, size: usize) -> Optio
         let spatial = usize::try_from(catalog_word(bytes, &mut at)?).ok()?;
         let extra_rank = usize::try_from(catalog_word(bytes, &mut at)?).ok()?;
         let payload_offset = usize::try_from(catalog_word(bytes, &mut at)?).ok()?;
-        if spatial == 0 || spatial > MAX_PROTOCOL_RANK || extra_rank > MAX_PROTOCOL_RANK {
-            return None;
-        }
-        let rank = spatial.checked_add(extra_rank)?;
-        if rank > MAX_PROTOCOL_RANK {
-            return None;
-        }
+        let metadata_len = 16usize.checked_add(spatial.checked_add(extra_rank)?.checked_mul(8)?)?;
+        let rank = record_layout(spatial, extra_rank, metadata_len)?;
         let name = catalog_slice(bytes, &mut at, name_len)?;
-        if !valid_name_bytes(name) {
-            return None;
-        }
-        let metadata_len = 16usize.checked_add(rank.checked_mul(8)?)?;
+        // Offset accounting stays structural: it decides where the next record
+        // starts, not whether this one is accepted.
         let header_len = RECORD_HEADER_BYTES
             .checked_add(name_len)?
             .checked_add(metadata_len)?;
         if payload_offset.checked_sub(header_len)? != start {
             return None;
         }
+        if bytes.len().checked_sub(at)? < rank.checked_mul(8)? {
+            return None;
+        }
         let mut global = Vec::new();
         global.try_reserve_exact(spatial).ok()?;
+        for _ in 0..spatial {
+            global.push(usize::try_from(catalog_word(bytes, &mut at)?).ok()?);
+        }
         let mut extra = Vec::new();
         extra.try_reserve_exact(extra_rank).ok()?;
-        let mut elements = 1usize;
-        for i in 0..rank {
-            let dim = usize::try_from(catalog_word(bytes, &mut at)?).ok()?;
-            elements = elements.checked_mul(dim)?;
-            if i < spatial {
-                global.push(dim);
-            } else {
-                extra.push(dim);
-            }
+        for _ in 0..extra_rank {
+            extra.push(usize::try_from(catalog_word(bytes, &mut at)?).ok()?);
         }
-        let payload = elements.checked_mul(width)?;
+        let payload = accept_record(RecordFields {
+            name,
+            typ,
+            width,
+            metadata_len,
+            payload: None,
+            global: &global,
+            extra: &extra,
+        })?;
         let end = payload_offset.checked_add(payload)?.checked_add(8)?;
         if end > size || i64::try_from(end).is_err() {
             return None;
         }
-        ScalarType::decode(typ, width as u64)?;
         let mut owned = Vec::new();
         owned.try_reserve_exact(name_len).ok()?;
         owned.extend_from_slice(name);
@@ -731,17 +799,19 @@ pub(crate) fn scan_file_bounded<C: CommunicatorCollectives>(
             code,
         })
     })?;
-    let mut min_size = local_size;
-    let mut max_size = local_size;
-    comm.all_reduce_into(&local_size, &mut min_size, SystemOperation::min());
-    comm.all_reduce_into(&local_size, &mut max_size, SystemOperation::max());
+    // The named scanner reports a size difference with the v1 reason: the two
+    // readers agree on one public variant, and
+    // `CollectiveDescriptorMismatch` stays descriptor-only.
     #[cfg(test)]
     {
         count_scan_allreduce();
         count_scan_allreduce();
     }
-    if min_size != max_size {
-        return Err(NamedIoError::Io(IoError::CollectiveDescriptorMismatch));
+    if crate::options::agree_values(comm, &[u64::try_from(local_size).unwrap_or(u64::MAX)]).is_err()
+    {
+        return Err(NamedIoError::Io(IoError::InvalidFile {
+            reason: "file size differs between ranks",
+        }));
     }
     let size = usize::try_from(local_size).ok();
 
@@ -1123,6 +1193,59 @@ pub(crate) fn write_named_target<T: IoElement, const N: usize, const M: usize>(
     write_named(path, name, view, append, false, Some(options), true)
 }
 
+/// The preflight shared by single named writes and reads.
+///
+/// Descriptor, name and options agreements are skipped only when the caller
+/// already agreed them; path preparation is always performed. The layout keeps
+/// the caller's existing phase name.
+#[allow(clippy::too_many_arguments)]
+fn named_preflight<T: IoElement, const N: usize, const M: usize>(
+    comm: &CartesianCommunicator,
+    path: &Path,
+    name: &str,
+    options: Option<&MpiIoOptions>,
+    operation: u64,
+    agreed: bool,
+    pencil: &Pencil<N, M>,
+    extra: &[usize],
+    local_shape: &[usize; N],
+    ranges: &[Range<usize>; N],
+    len: usize,
+    layout_phase: &'static str,
+) -> Result<(CString, MpiLayout), NamedIoError> {
+    if !agreed {
+        crate::mpi_io::descriptor_agreement(
+            comm,
+            path,
+            operation,
+            pencil.global_shape(),
+            extra,
+            pencil.topology().process_grid(),
+            pencil.decomposition(),
+            pencil.permutation().axes(),
+            T::CODE,
+            T::WIDTH,
+        )?;
+        name_bytes(comm, name)?;
+        if let Some(options) = options {
+            agree_options(comm, options, &[])?;
+        }
+    }
+    let pc = prepared(comm, path_c(path), "named path preparation")?;
+    let layout = crate::mpi_io::prepared_layout(
+        comm,
+        pencil.global_shape(),
+        extra,
+        local_shape,
+        ranges,
+        len,
+        T::WIDTH,
+        layout_phase,
+    )
+    .map_err(NamedIoError::Io)?;
+    Ok((pc, layout))
+}
+
 fn write_named<T: IoElement, const N: usize, const M: usize>(
     path: &Path,
     name: &str,
@@ -1133,55 +1256,31 @@ fn write_named<T: IoElement, const N: usize, const M: usize>(
     agreed: bool,
 ) -> Result<(), NamedIoError> {
     let comm = view.pencil().topology().communicator();
-    if !agreed {
-        crate::mpi_io::descriptor_agreement(
-            comm,
-            path,
-            if options.is_some() {
-                if append {
-                    OP_APPEND_OPTIONS
-                } else {
-                    OP_WRITE_OPTIONS
-                }
-            } else if append {
-                OP_APPEND
-            } else {
-                OP_WRITE
-            },
-            view.pencil().global_shape(),
-            view.extra_shape().dimensions(),
-            view.pencil().topology().process_grid(),
-            view.pencil().decomposition(),
-            view.pencil().permutation().axes(),
-            T::CODE,
-            T::WIDTH,
-        )?;
-    }
-    if !agreed {
-        name_bytes(comm, name)?;
-    }
-    if let Some(options) = options
-        && !agreed
-    {
-        agree_options(comm, options, &[])?;
-    }
-    let pc = prepared(comm, path_c(path), "named path preparation")?;
-    let layout_result = build_layout(
-        view.pencil().global_shape(),
+    let operation = if options.is_some() {
+        if append {
+            OP_APPEND_OPTIONS
+        } else {
+            OP_WRITE_OPTIONS
+        }
+    } else if append {
+        OP_APPEND
+    } else {
+        OP_WRITE
+    };
+    let (pc, layout) = named_preflight::<T, N, M>(
+        comm,
+        path,
+        name,
+        options,
+        operation,
+        agreed,
+        view.pencil(),
         view.extra_shape().dimensions(),
         &view.local_spatial_shape(),
         view.pencil().local_ranges(),
         view.len(),
-        T::WIDTH,
-    );
-    if let Err(agreement) = agree_mpi_preparation(
-        comm,
-        layout_result.as_ref().err(),
         "named layout preparation",
-    ) {
-        return Err(NamedIoError::Io(agreement));
-    }
-    let layout = layout_result.map_err(NamedIoError::Io)?;
+    )?;
     let packed = prepared(comm, pack_view(&view), "named payload packing")?;
     // Build bounded metadata before opening. Append adjusts only the absolute end.
     let (head, record_len) = record(comm, name, &view, 0, "named record preparation")?;
@@ -1194,9 +1293,13 @@ fn write_named<T: IoElement, const N: usize, const M: usize>(
     let duplicate = duplicate_comm(comm)?;
     let file = match open(
         comm,
-        duplicate.raw,
+        &duplicate,
         &pc,
-        if append { 2 } else { 0 },
+        if append {
+            FileOpenMode::Update
+        } else {
+            FileOpenMode::Write
+        },
         info.as_ref(),
     ) {
         Ok(file) => file,
@@ -1208,11 +1311,7 @@ fn write_named<T: IoElement, const N: usize, const M: usize>(
     let mut datatype = None;
     let mut marker_attempted = false;
     let result = (|| {
-        agree_phase(
-            comm,
-            ffi::file_set_errors_return(file) == ffi::MPI_SUCCESS as i32,
-            "named file error-handler setup",
-        )?;
+        agree_file_error_handler(comm, file, "named file error-handler setup", |_| None)?;
         let offset = if append {
             let (records, tail, size) = scan_file(comm, file)?;
             if tail != size {
@@ -1231,15 +1330,11 @@ fn write_named<T: IoElement, const N: usize, const M: usize>(
             .ok_or(IoError::SizeLimit {
                 what: "named container",
             })?;
-        let native_type = if layout.empty {
-            Ok(None)
-        } else {
-            ffi::type_create_subarray(&layout.global, &layout.local, &layout.starts, comm.as_raw())
-                .map(|raw| Some(DatatypeGuard { raw }))
-        };
-        let type_ok = native_type.is_ok();
-        datatype = native_type.ok().flatten();
-        agree_phase(comm, type_ok, "named datatype")?;
+        let (native, filetype) =
+            create_subarray_datatype(comm, &layout, || IoError::CollectivePrecondition {
+                phase: "named datatype",
+            })?;
+        datatype = native;
         if !append {
             let header = container_header();
             write_metadata(comm, file, 0, &header)?;
@@ -1250,9 +1345,6 @@ fn write_named<T: IoElement, const N: usize, const M: usize>(
             ffi::file_sync(file) == ffi::MPI_SUCCESS as i32,
             "named header flush",
         )?;
-        let ft = datatype
-            .as_ref()
-            .map_or_else(ffi::byte_datatype, |dt| dt.raw);
         if let Err(error) = crate::mpi_io::write_payload_and_commit(
             comm,
             file,
@@ -1260,7 +1352,7 @@ fn write_named<T: IoElement, const N: usize, const M: usize>(
             options.map_or(MpiIoMode::Collective, |o| o.mode),
             (offset + head.len()) as i64,
             &packed,
-            ft,
+            filetype,
             None,
             (end - 8) as i64,
             crate::mpi_io::WritePhases {
@@ -1311,14 +1403,8 @@ fn write_metadata<C: CommunicatorCollectives>(
     offset: usize,
     bytes: &[u8],
 ) -> Result<(), NamedIoError> {
-    let local = if comm.rank() == 0 { bytes } else { &[] };
-    let result = ffi::file_write_at_all(file, offset as i64, local);
-    agree_phase(
-        comm,
-        matches!(result, Ok(n) if n == local.len()),
-        "named metadata write",
-    )?;
-    Ok(())
+    write_root_bytes(comm, file, offset as i64, bytes, "named metadata write")
+        .map_err(|(agreement, _)| agreement.into())
 }
 
 /// Reads a committed named record using collective MPI payload I/O.
@@ -1397,47 +1483,25 @@ fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
     // Take the reserved staging out before borrowing the target's metadata.
     let mut packed = target.take_staging();
     let comm = target.pencil().topology().communicator();
-    if !agreed {
-        crate::mpi_io::descriptor_agreement(
-            comm,
-            path,
-            if options.is_some() {
-                OP_READ_OPTIONS
-            } else {
-                OP_READ
-            },
-            target.pencil().global_shape(),
-            target.extra(),
-            target.pencil().topology().process_grid(),
-            target.pencil().decomposition(),
-            target.pencil().permutation().axes(),
-            T::CODE,
-            T::WIDTH,
-        )?;
-    }
-    if !agreed {
-        name_bytes(comm, name)?;
-    }
-    if let Some(options) = options
-        && !agreed
-    {
-        agree_options(comm, options, &[])?;
-    }
-    let pc = prepared(comm, path_c(path), "named path preparation")?;
-    let layout_result = build_layout(
-        target.pencil().global_shape(),
+    let operation = if options.is_some() {
+        OP_READ_OPTIONS
+    } else {
+        OP_READ
+    };
+    let (pc, layout) = named_preflight::<T, N, M>(
+        comm,
+        path,
+        name,
+        options,
+        operation,
+        agreed,
+        target.pencil(),
         target.extra(),
         &target.local_spatial_shape(),
         target.pencil().local_ranges(),
         target.len(),
-        T::WIDTH,
-    );
-    if let Err(agreement) =
-        agree_mpi_preparation(comm, layout_result.as_ref().err(), "named read layout")
-    {
-        return Err(NamedIoError::Io(agreement));
-    }
-    let layout = layout_result.map_err(NamedIoError::Io)?;
+        "named read layout",
+    )?;
     let size = target
         .len()
         .checked_mul(T::WIDTH)
@@ -1445,9 +1509,11 @@ fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
             what: "named read buffer",
         });
     let size = prepared(comm, size, "named read size")?;
-    let allocation = packed.try_reserve_exact(size);
-    agree_phase(comm, allocation.is_ok(), "named allocation")?;
-    packed.resize(size, 0);
+    crate::mpi_io::reserve_agreed_with(comm, &mut packed, size, "named allocation", |_| {
+        IoError::CollectivePrecondition {
+            phase: "named allocation",
+        }
+    })?;
     if options.is_some() && !agreed {
         crate::options::agree_decomposition(target.pencil())?;
     }
@@ -1455,7 +1521,7 @@ fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
         .map(|options| InfoGuard::new(comm, options))
         .transpose()?;
     let duplicate = duplicate_comm(comm)?;
-    let file = match open(comm, duplicate.raw, &pc, 1, info.as_ref()) {
+    let file = match open(comm, &duplicate, &pc, FileOpenMode::Read, info.as_ref()) {
         Ok(file) => file,
         Err(e) => {
             crate::mpi_io::finish_comm(comm, duplicate);
@@ -1464,11 +1530,7 @@ fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
     };
     let mut datatype = None;
     let result = (|| {
-        agree_phase(
-            comm,
-            ffi::file_set_errors_return(file) == ffi::MPI_SUCCESS as i32,
-            "named file error-handler setup",
-        )?;
+        agree_file_error_handler(comm, file, "named file error-handler setup", |_| None)?;
         let (records, _, _) = scan_file(comm, file)?;
         let record = records
             .iter()
@@ -1484,32 +1546,25 @@ fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
             }
             .into());
         }
-        let native_type = if layout.empty {
-            Ok(None)
-        } else {
-            ffi::type_create_subarray(&layout.global, &layout.local, &layout.starts, comm.as_raw())
-                .map(|raw| Some(DatatypeGuard { raw }))
-        };
-        let type_ok = native_type.is_ok();
-        datatype = native_type.ok().flatten();
-        agree_phase(comm, type_ok, "named read datatype")?;
-        let ft = datatype
-            .as_ref()
-            .map_or_else(ffi::byte_datatype, |dt| dt.raw);
+        let (native, filetype) =
+            create_subarray_datatype(comm, &layout, || IoError::CollectivePrecondition {
+                phase: "named read datatype",
+            })?;
+        datatype = native;
         if let Err(error) = crate::mpi_io::read_payload(
             comm,
             file,
             info.as_ref().map_or_else(ffi::info_null, |i| i.raw),
             options.map_or(MpiIoMode::Collective, |o| o.mode),
             record.payload_offset as i64,
-            ft,
+            filetype,
             &mut packed,
             crate::mpi_io::ReadPhases {
                 view: "named read view",
                 payload: "named payload read",
             },
         ) {
-            return Err(NamedIoError::Io(error.agreement));
+            return Err(NamedIoError::Io(read_payload_error(error)));
         }
         prepared(comm, target.prepare(&packed), "named physical staging")
     })();

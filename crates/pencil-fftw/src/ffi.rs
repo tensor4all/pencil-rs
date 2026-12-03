@@ -39,13 +39,6 @@ type ExecR2r<R> = unsafe extern "C" fn(Handle, *mut R, *mut R);
 type ExecComplex<R> = unsafe extern "C" fn(Handle, *mut Complex<R>, *mut Complex<R>);
 type ExecForward<R> = unsafe extern "C" fn(Handle, *mut R, *mut Complex<R>);
 type ExecInverse<R> = unsafe extern "C" fn(Handle, *mut Complex<R>, *mut R);
-static SINGLE: Mutex<()> = Mutex::new(());
-static DOUBLE: Mutex<()> = Mutex::new(());
-fn lock<R: Real>() -> MutexGuard<'static, ()> {
-    (if R::SINGLE { &SINGLE } else { &DOUBLE })
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
 struct Table<R> {
     pc: PlanComplex<R>,
     pf: PlanForward<R>,
@@ -66,23 +59,12 @@ struct Table<R> {
 }
 impl<R: Real> Table<R> {
     fn load() -> Result<Self, FftwError> {
-        static SINGLE_LIBRARY: Mutex<Option<Arc<Library>>> = Mutex::new(None);
-        static DOUBLE_LIBRARY: Mutex<Option<Arc<Library>>> = Mutex::new(None);
-        let mut cache = (if R::SINGLE {
-            &SINGLE_LIBRARY
-        } else {
-            &DOUBLE_LIBRARY
-        })
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        let precision = precision::<R>();
+        let mut cache = precision.library.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(library) = cache.as_ref() {
             return Self::from_library(library.clone());
         }
-        let table = Self::load_from(if R::SINGLE {
-            "libfftw3f.so.3"
-        } else {
-            "libfftw3.so.3"
-        })?;
+        let table = Self::load_from(precision.library_name)?;
         // ponytail: bounded to one base library per precision, process lifetime.
         // Keeping the library resident preserves wisdom when every plan drops.
         *cache = Some(table._library.clone());
@@ -95,7 +77,7 @@ impl<R: Real> Table<R> {
         Self::from_library(Arc::new(library))
     }
     fn from_library(library: Arc<Library>) -> Result<Self, FftwError> {
-        let prefix = if R::SINGLE { "fftwf_" } else { "fftw_" };
+        let prefix = precision::<R>().symbol_prefix;
         macro_rules! symbol {
             ($name:literal, $ty:ty) => {{
                 // SAFETY: signatures are exactly fftw3.h for the sealed precision.
@@ -144,14 +126,51 @@ struct ThreadState {
     result: Option<Result<ThreadSetter, FftwError>>,
     init_attempted: bool,
 }
-static SINGLE_THREADS: Mutex<ThreadState> = Mutex::new(ThreadState {
-    result: None,
-    init_attempted: false,
-});
-static DOUBLE_THREADS: Mutex<ThreadState> = Mutex::new(ThreadState {
-    result: None,
-    init_attempted: false,
-});
+/// Every per-precision choice and every piece of per-precision mutable state.
+struct Precision {
+    lock: Mutex<()>,
+    library: Mutex<Option<Arc<Library>>>,
+    threads: Mutex<ThreadState>,
+    library_name: &'static str,
+    thread_library_name: &'static str,
+    symbol_prefix: &'static str,
+}
+static PRECISIONS: [Precision; 2] = [
+    // The precision flag is false for f64 and true for f32, so its `usize`
+    // value is the index: 0 selects f64, 1 selects f32.
+    Precision {
+        lock: Mutex::new(()),
+        library: Mutex::new(None),
+        threads: Mutex::new(ThreadState {
+            result: None,
+            init_attempted: false,
+        }),
+        library_name: "libfftw3.so.3",
+        thread_library_name: "libfftw3_threads.so.3",
+        symbol_prefix: "fftw_",
+    },
+    Precision {
+        lock: Mutex::new(()),
+        library: Mutex::new(None),
+        threads: Mutex::new(ThreadState {
+            result: None,
+            init_attempted: false,
+        }),
+        library_name: "libfftw3f.so.3",
+        thread_library_name: "libfftw3f_threads.so.3",
+        symbol_prefix: "fftwf_",
+    },
+];
+/// Selects the f64 or f32 entry from the precision flag.
+fn precision<R: Real>() -> &'static Precision {
+    &PRECISIONS[usize::from(R::SINGLE)]
+}
+fn lock<R: Real>() -> MutexGuard<'static, ()> {
+    precision::<R>()
+        .lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 struct ThreadReset(Option<ThreadSetter>);
 impl Drop for ThreadReset {
     fn drop(&mut self) {
@@ -170,7 +189,7 @@ fn load_threads<R: Real>(
 ) -> Result<ThreadSetter, FftwError> {
     // SAFETY: explicitly selected FFTW pthread ABI.
     let library = unsafe { Library::new(path) }.map_err(|e| FftwError::Load(e.to_string()))?;
-    let prefix = if R::SINGLE { "fftwf_" } else { "fftw_" };
+    let prefix = precision::<R>().symbol_prefix;
     // SAFETY: exact FFTW signatures, both checked before initialization.
     let (init, set) = unsafe {
         (
@@ -219,19 +238,10 @@ fn thread_setter<R: Real>(
     table: &Table<R>,
     count: c_int,
 ) -> Result<Option<ThreadSetter>, FftwError> {
-    let mut slot = (if R::SINGLE {
-        &SINGLE_THREADS
-    } else {
-        &DOUBLE_THREADS
-    })
-    .lock()
-    .unwrap_or_else(|e| e.into_inner());
+    let precision = precision::<R>();
+    let mut slot = precision.threads.lock().unwrap_or_else(|e| e.into_inner());
     if slot.result.is_none() {
-        let path = if R::SINGLE {
-            "libfftw3f_threads.so.3"
-        } else {
-            "libfftw3_threads.so.3"
-        };
+        let path = precision.thread_library_name;
         // Test-only override, read only in an isolated child process.
         #[cfg(test)]
         let override_path = std::env::var("PENCIL_FFTW_TEST_THREADS_LIBRARY").ok();
@@ -835,11 +845,7 @@ mod tests {
                 let options = options.with_threads(count).unwrap();
                 drop(Plan::<R>::new(23, kind, options).unwrap());
                 let _guard = lock::<R>();
-                let slot = if R::SINGLE {
-                    &SINGLE_THREADS
-                } else {
-                    &DOUBLE_THREADS
-                };
+                let slot = &precision::<R>().threads;
                 assert!(matches!(slot.lock().unwrap().result, Some(Ok(_))));
             }
             // Prove native reset without a nonexistent getter: seed one-thread
@@ -978,11 +984,7 @@ mod tests {
                     assert!(!events.contains(&"set>1"));
                     assert!(!events.contains(&"reset1"));
                 });
-                let slot = if R::SINGLE {
-                    &SINGLE_THREADS
-                } else {
-                    &DOUBLE_THREADS
-                };
+                let slot = &self::precision::<R>().threads;
                 let state = slot.lock().unwrap();
                 assert!(!state.init_attempted);
                 assert!(state.result.as_ref().unwrap().is_err());

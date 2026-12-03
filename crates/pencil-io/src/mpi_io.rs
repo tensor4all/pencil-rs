@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::os::raw::c_int;
 use std::path::Path;
 
-use mpi::collective::{CommunicatorCollectives, SystemOperation};
+use mpi::collective::{CommunicatorCollectives, Root, SystemOperation};
 use mpi::topology::Communicator;
 use mpi::traits::AsRaw;
 
@@ -315,8 +315,6 @@ where
         return Err(pack_error.unwrap_or(agreement));
     }
     let packed = packed_result.expect("write preparation agreement established");
-    let header_count =
-        c_int::try_from(header.bytes.len()).expect("validated header is below MPI count limit");
     let header_offset =
         to_offset(header.payload_offset).expect("validated payload offset fits MPI_Offset");
     let expected_size = header
@@ -326,33 +324,38 @@ where
 
     let duplicate = duplicate_comm(comm)?;
 
-    let file = match open_file_collective(comm, &duplicate, &path_c, true, native_info) {
+    let file = match open_file_collective(
+        comm,
+        &duplicate,
+        &path_c,
+        FileOpenMode::Write,
+        Some(native_info),
+        |code| {
+            code.map(|code| IoError::Mpi {
+                operation: "MPI_File_open",
+                code,
+            })
+            .unwrap_or(IoError::CollectivePrecondition {
+                phase: "MPI-IO file open",
+            })
+        },
+    ) {
         Ok(file) => file,
         Err(error) => return Err(cleanup_comm_error(comm, duplicate, error)),
     };
-    let file_set = set_file_errors_return(&file);
-    if let Err(agreement) = agree_phase(comm, file_set.is_ok(), "MPI-IO file error-handler setup") {
-        let primary = file_set.err().map(|code| IoError::Mpi {
-            operation: "MPI_File_set_errhandler",
-            code,
-        });
+    if let Err(error) =
+        agree_file_error_handler(comm, file.raw, "MPI-IO file error-handler setup", |code| {
+            Some(IoError::Mpi {
+                operation: "MPI_File_set_errhandler",
+                code,
+            })
+        })
+    {
         finish_resources(comm, duplicate, file, None);
-        return Err(primary.unwrap_or(agreement));
+        return Err(error);
     }
 
-    let header_write = if comm.rank() == ROOT_RANK {
-        ffi::file_write_at_all(file.raw, 0, &header.bytes)
-    } else {
-        ffi::file_write_at_all(file.raw, 0, &[])
-    };
-    let header_ok = match header_write {
-        Ok(actual) => {
-            (comm.rank() != ROOT_RANK && actual == 0)
-                || (comm.rank() == ROOT_RANK && actual == header_count as usize)
-        }
-        Err(_) => false,
-    };
-    if agree_phase(comm, header_ok, "MPI-IO header write").is_err() {
+    if write_root_bytes(comm, file.raw, 0, &header.bytes, "MPI-IO header write").is_err() {
         let primary = IoError::WriteIncomplete {
             stage: "header write",
         };
@@ -369,28 +372,16 @@ where
         return Err(primary);
     }
 
-    let mut datatype = None;
-    if !layout.empty
-        && let Ok(raw) =
-            ffi::type_create_subarray(&layout.global, &layout.local, &layout.starts, comm.as_raw())
-    {
-        datatype = Some(DatatypeGuard { raw });
-    }
-    let datatype_ok = layout.empty || datatype.is_some();
-    let (all_datatypes_ready, mixed_datatypes) = collective_state(comm, datatype_ok);
-    if mixed_datatypes {
-        abort_unrecoverable(comm.as_raw(), "MPI byte-subarray partial native datatype");
-    }
-    if !all_datatypes_ready {
-        let primary = IoError::WriteIncomplete {
+    let (datatype, filetype) =
+        match create_subarray_datatype(comm, &layout, || IoError::WriteIncomplete {
             stage: "byte-subarray preparation",
+        }) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                finish_resources(comm, duplicate, file, None);
+                return Err(error);
+            }
         };
-        finish_resources(comm, duplicate, file, None);
-        return Err(primary);
-    }
-    let filetype = datatype
-        .as_ref()
-        .map_or_else(ffi::byte_datatype, |datatype| datatype.raw);
     // Explicit-offset MPI-IO offsets are expressed in the current view's
     // etypes. The shared helper restores the byte view before writing the
     // marker at header byte 24.
@@ -580,35 +571,37 @@ where
         })
         .transpose()?;
     let native_info = info.as_ref().map_or_else(ffi::info_null, |i| i.raw);
-    let staging_result = staging
-        .try_reserve_exact(staging_len)
-        .map(|_| staging_len)
-        .map_err(|_| IoError::AllocationFailed {
-            requested: staging_len,
-        });
-    let prep_error = staging_result.as_ref().err().cloned();
-    if let Err(agreement) = agree_phase(comm, prep_error.is_none(), "read preparation") {
-        return Err(prep_error.unwrap_or(agreement));
-    }
-    staging.resize(
-        staging_result.expect("read preparation agreement established"),
-        0,
-    );
+    reserve_agreed(comm, &mut staging, staging_len, "read preparation")?;
 
     let duplicate = duplicate_comm(comm)?;
 
-    let file = match open_file_collective(comm, &duplicate, &path_c, false, native_info) {
+    let file = match open_file_collective(
+        comm,
+        &duplicate,
+        &path_c,
+        FileOpenMode::Read,
+        Some(native_info),
+        |code| {
+            code.map(|code| IoError::Mpi {
+                operation: "MPI_File_open",
+                code,
+            })
+            .unwrap_or(IoError::CollectivePrecondition {
+                phase: "MPI-IO file open",
+            })
+        },
+    ) {
         Ok(file) => file,
         Err(error) => return Err(cleanup_comm_error(comm, duplicate, error)),
     };
-    let file_set = set_file_errors_return(&file);
-    if let Err(agreement) = agree_phase(comm, file_set.is_ok(), "MPI-IO file setup") {
-        let primary = file_set.err().map(|code| IoError::Mpi {
+    if let Err(error) = agree_file_error_handler(comm, file.raw, "MPI-IO file setup", |code| {
+        Some(IoError::Mpi {
             operation: "MPI_File_set_errhandler",
             code,
-        });
+        })
+    }) {
         finish_resources(comm, duplicate, file, None);
-        return Err(primary.unwrap_or(agreement));
+        return Err(error);
     }
 
     let file_size_result = ffi::file_get_size(file.raw);
@@ -625,11 +618,7 @@ where
     }
     let file_size = u64::try_from(file_size_result.expect("file size agreement established"))
         .expect("file size agreement established");
-    let mut minimum_size = 0u64;
-    let mut maximum_size = 0u64;
-    comm.all_reduce_into(&file_size, &mut minimum_size, SystemOperation::min());
-    comm.all_reduce_into(&file_size, &mut maximum_size, SystemOperation::max());
-    if minimum_size != maximum_size {
+    if crate::options::agree_values(comm, &[file_size]).is_err() {
         finish_resources(comm, duplicate, file, None);
         return Err(IoError::InvalidFile {
             reason: "file size differs between ranks",
@@ -643,38 +632,23 @@ where
     }
 
     let mut prefix = [0u8; HEADER_PREFIX_BYTES];
-    let prefix_read = if comm.rank() == ROOT_RANK {
-        ffi::file_read_at_all(file.raw, 0, &mut prefix)
-    } else {
-        ffi::file_read_at_all(file.raw, 0, &mut prefix[..0])
-    };
-    let prefix_ok = match prefix_read {
-        Ok(actual) => {
-            (comm.rank() != ROOT_RANK && actual == 0)
-                || (comm.rank() == ROOT_RANK && actual == prefix.len())
-        }
-        Err(_) => false,
-    };
-    if let Err(agreement) = agree_phase(comm, prefix_ok, "MPI-IO header prefix read") {
+    if let Err(error) = root_read_broadcast(
+        comm,
+        file.raw,
+        0,
+        &mut prefix,
+        "MPI-IO header prefix read",
+        Some((
+            "MPI-IO header prefix broadcast",
+            "MPI_Bcast(header prefix)",
+            duplicate.raw,
+        )),
+    ) {
         finish_resources(comm, duplicate, file, None);
-        return Err(agreement);
-    }
-    let prefix_bcast = ffi::bcast_bytes(duplicate.raw, ROOT_RANK, &mut prefix).checked_success();
-    if let Err(agreement) =
-        agree_phase(comm, prefix_bcast.is_ok(), "MPI-IO header prefix broadcast")
-    {
-        finish_resources(comm, duplicate, file, None);
-        let primary = prefix_bcast
-            .err()
-            .map(|code| IoError::Mpi {
-                operation: "MPI_Bcast(header prefix)",
-                code,
-            })
-            .unwrap_or(agreement);
-        return Err(primary);
+        return Err(error);
     }
 
-    let prefix_result = Header::parse_prefix(&prefix);
+    let prefix_result = Header::parse_prefix(&prefix, false).map_err(header_error);
     if let Err(agreement) = agree_phase(comm, prefix_result.is_ok(), "header prefix validation") {
         finish_resources(comm, duplicate, file, None);
         return Err(prefix_result.err().unwrap_or(agreement));
@@ -689,66 +663,35 @@ where
         });
     }
     let mut full_header = Vec::new();
-    let allocation_result =
-        full_header
-            .try_reserve_exact(header_len)
-            .map_err(|_| IoError::AllocationFailed {
-                requested: header_len,
-            });
-    if let Err(agreement) = agree_phase(comm, allocation_result.is_ok(), "header allocation") {
+    if let Err(error) = reserve_agreed(comm, &mut full_header, header_len, "header allocation") {
         finish_resources(comm, duplicate, file, None);
-        return Err(allocation_result.err().unwrap_or(agreement));
+        return Err(error);
     }
-    full_header.resize(header_len, 0);
-    let full_read = if comm.rank() == ROOT_RANK {
-        ffi::file_read_at_all(file.raw, 0, &mut full_header)
-    } else {
-        ffi::file_read_at_all(file.raw, 0, &mut full_header[..0])
-    };
-    let full_ok = match full_read {
-        Ok(actual) => {
-            (comm.rank() != ROOT_RANK && actual == 0)
-                || (comm.rank() == ROOT_RANK && actual == header_len)
-        }
-        Err(_) => false,
-    };
-    if let Err(agreement) = agree_phase(comm, full_ok, "MPI-IO complete header read") {
+    if let Err(error) = root_read_broadcast(
+        comm,
+        file.raw,
+        0,
+        &mut full_header,
+        "MPI-IO complete header read",
+        Some((
+            "MPI-IO complete header broadcast",
+            "MPI_Bcast(header)",
+            duplicate.raw,
+        )),
+    ) {
         finish_resources(comm, duplicate, file, None);
-        return Err(agreement);
-    }
-    let full_bcast = ffi::bcast_bytes(duplicate.raw, ROOT_RANK, &mut full_header).checked_success();
-    if let Err(agreement) =
-        agree_phase(comm, full_bcast.is_ok(), "MPI-IO complete header broadcast")
-    {
-        finish_resources(comm, duplicate, file, None);
-        let primary = full_bcast
-            .err()
-            .map(|code| IoError::Mpi {
-                operation: "MPI_Bcast(header)",
-                code,
-            })
-            .unwrap_or(agreement);
-        return Err(primary);
+        return Err(error);
     }
 
-    let header_result = Header::decode(&full_header);
+    let header_result = Header::decode_inner(&full_header, None, false).map_err(header_error);
+    // The view comparison comes before the payload extent, so a view mismatch
+    // stays primary when the file is also truncated or has a trailing tail.
     let header_matches = match &header_result {
         Ok(header) => header
-            .matches_view(global_shape, extra, T::CODE, T::WIDTH)
-            .and_then(|()| {
-                let expected_size = header
-                    .payload_offset
-                    .checked_add(header.payload_bytes)
-                    .ok_or(IoError::InvalidFile {
-                        reason: "payload size overflow",
-                    })?;
-                if expected_size != file_size {
-                    return Err(IoError::InvalidFile {
-                        reason: "trailing or truncated payload",
-                    });
-                }
-                Ok(())
-            }),
+            .validate_arrays()
+            .map_err(header_error)
+            .and_then(|()| header.matches_view(global_shape, extra, T::CODE, T::WIDTH))
+            .and_then(|()| header.check_payload_extent(file_size).map_err(header_error)),
         Err(error) => Err(error.clone()),
     };
     if let Err(agreement) = agree_phase(comm, header_matches.is_ok(), "header metadata validation")
@@ -765,27 +708,16 @@ where
         }
     };
 
-    let mut datatype = None;
-    if !layout.empty
-        && let Ok(raw) =
-            ffi::type_create_subarray(&layout.global, &layout.local, &layout.starts, comm.as_raw())
-    {
-        datatype = Some(DatatypeGuard { raw });
-    }
-    let datatype_ok = layout.empty || datatype.is_some();
-    let (all_datatypes_ready, mixed_datatypes) = collective_state(comm, datatype_ok);
-    if mixed_datatypes {
-        abort_unrecoverable(comm.as_raw(), "MPI byte-subarray partial native datatype");
-    }
-    if !all_datatypes_ready {
-        finish_resources(comm, duplicate, file, None);
-        return Err(IoError::CollectivePrecondition {
+    let (datatype, filetype) =
+        match create_subarray_datatype(comm, &layout, || IoError::CollectivePrecondition {
             phase: "MPI byte-subarray preparation",
-        });
-    }
-    let filetype = datatype
-        .as_ref()
-        .map_or_else(ffi::byte_datatype, |datatype| datatype.raw);
+        }) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                finish_resources(comm, duplicate, file, None);
+                return Err(error);
+            }
+        };
     if let Err(error) = read_payload(
         comm,
         file.raw,
@@ -800,13 +732,7 @@ where
         },
     ) {
         finish_resources(comm, duplicate, file, datatype);
-        return Err(match error.step {
-            ReadStep::View => error.native.map_or(error.agreement, |code| IoError::Mpi {
-                operation: "MPI_File_set_view",
-                code,
-            }),
-            ReadStep::Payload => error.agreement,
-        });
+        return Err(read_payload_error(error));
     }
 
     // Validate layout and allocate decode scratch before native cleanup.
@@ -862,36 +788,140 @@ pub(crate) struct DatatypeGuard {
     pub(crate) raw: ffi::MPI_Datatype,
 }
 
-fn open_file_collective(
-    comm: &mpi::topology::CartesianCommunicator,
+/// Creates the byte-subarray datatype, agrees its availability, and selects the
+/// filetype. Mixed construction aborts; a collective failure is returned through
+/// `failure` so every format keeps its own error variant.
+pub(crate) fn create_subarray_datatype<C: CommunicatorCollectives>(
+    comm: &C,
+    layout: &MpiLayout,
+    failure: impl FnOnce() -> IoError,
+) -> Result<(Option<DatatypeGuard>, ffi::MPI_Datatype), IoError> {
+    let mut datatype = None;
+    if !layout.empty
+        && let Ok(raw) =
+            ffi::type_create_subarray(&layout.global, &layout.local, &layout.starts, comm.as_raw())
+    {
+        datatype = Some(DatatypeGuard { raw });
+    }
+    let ready = layout.empty || datatype.is_some();
+    let (all_ready, mixed) = collective_state(comm, ready);
+    if mixed {
+        abort_unrecoverable(comm.as_raw(), "MPI byte-subarray partial native datatype");
+    }
+    if !all_ready {
+        return Err(failure());
+    }
+    let filetype = datatype
+        .as_ref()
+        .map_or_else(ffi::byte_datatype, |datatype| datatype.raw);
+    Ok((datatype, filetype))
+}
+
+/// How an MPI file is opened. Every backend enters `open_file_collective`.
+#[derive(Clone, Copy)]
+pub(crate) enum FileOpenMode {
+    Create,
+    Write,
+    Read,
+    Update,
+}
+
+/// Opens one native file on all ranks, aborts on a partial rank set and maps a
+/// collective failure through `failure` so each format keeps its own error.
+pub(crate) fn open_file_collective<C: CommunicatorCollectives>(
+    comm: &C,
     duplicate: &CommGuard,
     path: &std::ffi::CStr,
-    write: bool,
-    info: ffi::MPI_Info,
+    mode: FileOpenMode,
+    info: Option<ffi::MPI_Info>,
+    failure: impl FnOnce(Option<i32>) -> IoError,
 ) -> Result<FileGuard, IoError> {
-    let result = ffi::file_open_with_info(duplicate.raw, path, write, info);
+    let result = match (mode, info) {
+        (FileOpenMode::Create, Some(info)) => ffi::file_create_readwrite(duplicate.raw, path, info),
+        (FileOpenMode::Create, None) => ffi::file_create(duplicate.raw, path),
+        (FileOpenMode::Write, Some(info)) => {
+            ffi::file_open_with_info(duplicate.raw, path, true, info)
+        }
+        (FileOpenMode::Write, None) => ffi::file_open(duplicate.raw, path, true),
+        (FileOpenMode::Read, Some(info)) => {
+            ffi::file_open_with_info(duplicate.raw, path, false, info)
+        }
+        (FileOpenMode::Read, None) => ffi::file_open(duplicate.raw, path, false),
+        (FileOpenMode::Update, Some(info)) => {
+            ffi::file_open_update_with_info(duplicate.raw, path, info)
+        }
+        (FileOpenMode::Update, None) => ffi::file_open_update(duplicate.raw, path),
+    };
     let (all_succeeded, mixed) = collective_state(comm, result.is_ok());
     if mixed {
         abort_unrecoverable(comm.as_raw(), "MPI_File_open partial native file handle");
     }
     if !all_succeeded {
-        return Err(result
-            .err()
-            .map(|code| IoError::Mpi {
-                operation: "MPI_File_open",
-                code,
-            })
-            .unwrap_or(IoError::CollectivePrecondition {
-                phase: "MPI-IO file open",
-            }));
+        return Err(failure(result.err()));
     }
     Ok(FileGuard {
-        raw: result.expect("MPI-IO file-open agreement established"),
+        raw: result.expect("MPI_File_open agreement established"),
     })
 }
 
-pub(crate) fn set_file_errors_return(file: &FileGuard) -> Result<(), i32> {
-    ffi::file_set_errors_return(file.raw).checked_success()
+/// Sets MPI_ERRORS_RETURN and agrees the result. `native` maps this rank's
+/// handler failure; a path that does not expose the native code passes `None`.
+pub(crate) fn agree_file_error_handler<C: CommunicatorCollectives>(
+    comm: &C,
+    file: ffi::MPI_File,
+    phase: &'static str,
+    native: impl FnOnce(i32) -> Option<IoError>,
+) -> Result<(), IoError> {
+    let code = ffi::file_set_errors_return(file);
+    let ok = code == ffi::MPI_SUCCESS as i32;
+    if let Err(agreement) = agree_phase(comm, ok, phase) {
+        return Err(if ok {
+            agreement
+        } else {
+            native(code).unwrap_or(agreement)
+        });
+    }
+    Ok(())
+}
+
+/// Root reads `buf` at `offset`, all ranks agree the read result, then the
+/// root buffer is broadcast. `broadcast` is `None` for the metadata readers
+/// that historically broadcast the root buffer without a second agreement.
+/// The checked broadcast runs on the caller's error-return communicator and
+/// keeps its success agreement on the original communicator.
+pub(crate) fn root_read_broadcast<C: CommunicatorCollectives>(
+    comm: &C,
+    file: ffi::MPI_File,
+    offset: i64,
+    buf: &mut [u8],
+    read_phase: &'static str,
+    broadcast: Option<(&'static str, &'static str, ffi::MPI_Comm)>,
+) -> Result<(), IoError> {
+    let result = if comm.rank() == ROOT_RANK {
+        ffi::file_read_at_all(file, offset, buf)
+    } else {
+        ffi::file_read_at_all(file, 0, &mut [])
+    };
+    let read_ok = matches!(
+        result,
+        Ok(actual)
+            if (comm.rank() != ROOT_RANK && actual == 0)
+                || (comm.rank() == ROOT_RANK && actual == buf.len())
+    );
+    agree_phase(comm, read_ok, read_phase)?;
+    match broadcast {
+        Some((agreement_phase, operation, broadcast_comm)) => {
+            let sent = ffi::bcast_bytes(broadcast_comm, ROOT_RANK, buf).checked_success();
+            if let Err(agreement) = agree_phase(comm, sent.is_ok(), agreement_phase) {
+                return Err(sent
+                    .err()
+                    .map(|code| IoError::Mpi { operation, code })
+                    .unwrap_or(agreement));
+            }
+        }
+        None => comm.process_at_rank(ROOT_RANK).broadcast_into(buf),
+    }
+    Ok(())
 }
 
 fn cleanup_comm_error(
@@ -942,16 +972,84 @@ pub(crate) fn aggregate_cleanup_result<C: CommunicatorCollectives>(
     }
 }
 
+/// Agrees the success of one native close and fail-stops on a failed or mixed
+/// close.
+///
+/// A one-way close that returns while another rank still owns the native handle
+/// leaves that handle alive, which is the fail-stop contract itself; keeping
+/// the agreement and the abort in one place means a new handle cannot copy the
+/// five lines and drift. `operation` names the native call in the abort.
+pub(crate) fn close_agreed(
+    comm: &mpi::topology::CartesianCommunicator,
+    closed: bool,
+    operation: &'static str,
+) {
+    if !collective_state(comm, closed).0 {
+        abort_unrecoverable(comm.as_raw(), operation);
+    }
+}
+
+/// Reserves `len` values, agrees the reservation collectively and zero-fills it.
+///
+/// `phase` names the agreement and `requested` reports `len` values in bytes,
+/// so every caller reports the same expression. A reservation is agreed even
+/// when it fails locally, because a rank that skips the following collectives
+/// would desynchronize the rest of the operation.
+pub(crate) fn reserve_agreed<T, C>(
+    comm: &C,
+    buffer: &mut Vec<T>,
+    len: usize,
+    phase: &'static str,
+) -> Result<(), IoError>
+where
+    T: Clone + Default,
+    C: CommunicatorCollectives,
+{
+    reserve_agreed_with(comm, buffer, len, phase, |len| IoError::AllocationFailed {
+        requested: len.saturating_mul(std::mem::size_of::<T>()),
+    })
+}
+
+/// The one reserve-and-agree procedure for callers that map a local allocation
+/// failure to their own error variant.
+///
+/// The agreement happens even when the local reservation fails, and the
+/// agreement count stays one all-reduce. `local_failure` receives the requested
+/// element count and is used only for this rank's failed reservation.
+pub(crate) fn reserve_agreed_with<T, C, F>(
+    comm: &C,
+    buffer: &mut Vec<T>,
+    len: usize,
+    phase: &'static str,
+    local_failure: F,
+) -> Result<(), IoError>
+where
+    T: Clone + Default,
+    C: CommunicatorCollectives,
+    F: FnOnce(usize) -> IoError,
+{
+    let reserved = buffer.try_reserve_exact(len);
+    if let Err(agreement) = agree_phase(comm, reserved.is_ok(), phase) {
+        return Err(if reserved.is_err() {
+            local_failure(len)
+        } else {
+            agreement
+        });
+    }
+    buffer.resize(len, T::default());
+    Ok(())
+}
+
 pub(crate) fn finish_comm(comm: &mpi::topology::CartesianCommunicator, mut duplicate: CommGuard) {
     let code = ffi::comm_free(&mut duplicate.raw);
-    let local_ok = code == ffi::MPI_SUCCESS as i32;
-    let (all_closed, _mixed_close) = collective_state(comm, local_ok);
-    if !all_closed {
-        // MPI_Comm_free may have left this rank's duplicate live, or may have
-        // invalidated it. Abort through the still-live original topology
-        // communicator, never through the post-free duplicate.
-        abort_unrecoverable(comm.as_raw(), "MPI_Comm_free unrecoverable native handle");
-    }
+    // MPI_Comm_free may have left this rank's duplicate live, or may have
+    // invalidated it. Abort through the still-live original topology
+    // communicator, never through the post-free duplicate.
+    close_agreed(
+        comm,
+        code == ffi::MPI_SUCCESS as i32,
+        "MPI_Comm_free unrecoverable native handle",
+    );
 }
 
 pub(crate) fn finish_resources(
@@ -968,32 +1066,33 @@ pub(crate) fn finish_resources(
         .map_or(ffi::MPI_SUCCESS as i32, |datatype| {
             ffi::type_free(&mut datatype.raw)
         });
-    let (all_datatypes_closed, _mixed_datatype_close) =
-        collective_state(comm, datatype_code == ffi::MPI_SUCCESS as i32);
-    if !all_datatypes_closed {
-        // Keep the failed datatype attached to the operation and stop rather
-        // than freeing the communicator while a native handle may remain.
-        abort_unrecoverable(comm.as_raw(), "MPI_Type_free unrecoverable native handle");
-    }
+    // Keep the failed datatype attached to the operation and stop rather than
+    // freeing the communicator while a native handle may remain.
+    close_agreed(
+        comm,
+        datatype_code == ffi::MPI_SUCCESS as i32,
+        "MPI_Type_free unrecoverable native handle",
+    );
 
     let file_code = ffi::file_close(&mut file.raw);
-    let file_local_ok = file_code == ffi::MPI_SUCCESS as i32;
-    let (all_files_closed, _mixed_file_close) = collective_state(comm, file_local_ok);
-    if !all_files_closed {
-        // A failed collective close may leave the file attached to the
-        // duplicate communicator. Do not free that communicator after a
-        // mixed/all-failed close; terminate the bounded native-resource state.
-        abort_unrecoverable(comm.as_raw(), "MPI_File_close unrecoverable native handle");
-    }
+    // A failed collective close may leave the file attached to the duplicate
+    // communicator. Do not free that communicator after a mixed/all-failed
+    // close; terminate the bounded native-resource state.
+    close_agreed(
+        comm,
+        file_code == ffi::MPI_SUCCESS as i32,
+        "MPI_File_close unrecoverable native handle",
+    );
 
     let comm_code = ffi::comm_free(&mut duplicate.raw);
-    let (all_closed, _mixed_close) = collective_state(comm, comm_code == ffi::MPI_SUCCESS as i32);
-    if !all_closed {
-        // The duplicate was just passed to MPI_Comm_free. It may now be
-        // MPI_COMM_NULL or indeterminate, so fail-stop on the original
-        // topology communicator instead.
-        abort_unrecoverable(comm.as_raw(), "MPI_Comm_free unrecoverable native handle");
-    }
+    // The duplicate was just passed to MPI_Comm_free. It may now be
+    // MPI_COMM_NULL or indeterminate, so fail-stop on the original topology
+    // communicator instead.
+    close_agreed(
+        comm,
+        comm_code == ffi::MPI_SUCCESS as i32,
+        "MPI_Comm_free unrecoverable native handle",
+    );
 }
 
 pub(crate) fn agree_phase<C>(comm: &C, local_ok: bool, phase: &'static str) -> Result<(), IoError>
@@ -1143,6 +1242,27 @@ pub(crate) fn write_payload_error(error: WriteError) -> IoError {
     }
 }
 
+/// Root writes `bytes` at `offset`, every rank agrees the written count, and
+/// the native write error stays available to the caller's variant mapping.
+pub(crate) fn write_root_bytes<C: CommunicatorCollectives>(
+    comm: &C,
+    file: ffi::MPI_File,
+    offset: i64,
+    bytes: &[u8],
+    phase: &'static str,
+) -> Result<(), (IoError, Option<i32>)> {
+    let local = if comm.rank() == ROOT_RANK { bytes } else { &[] };
+    let result = ffi::file_write_at_all(file, offset, local);
+    if let Err(agreement) = agree_phase(
+        comm,
+        matches!(result, Ok(written) if written == local.len()),
+        phase,
+    ) {
+        return Err((agreement, result.err()));
+    }
+    Ok(())
+}
+
 /// Writes one payload, flushes it, writes the commit marker, then flushes the
 /// marker. The caller owns the view/datatype and the final cleanup.
 #[allow(clippy::too_many_arguments)]
@@ -1216,21 +1336,13 @@ pub(crate) fn write_payload_and_commit<C: CommunicatorCollectives>(
     }
     *marker_attempted = true;
     let marker = COMMIT_MARKER.to_le_bytes();
-    let local = if comm.rank() == 0 {
-        &marker[..]
-    } else {
-        &[][..]
-    };
-    let written = ffi::file_write_at_all(file, marker_offset, local);
-    if let Err(agreement) = agree_phase(
-        comm,
-        matches!(written, Ok(n) if n == local.len()),
-        phases.marker_write,
-    ) {
+    if let Err((agreement, native)) =
+        write_root_bytes(comm, file, marker_offset, &marker, phases.marker_write)
+    {
         return Err(WriteError {
             step: WriteStep::MarkerWrite,
             agreement,
-            native: written.err(),
+            native,
         });
     }
     #[cfg(test)]
@@ -1265,6 +1377,18 @@ pub(crate) struct ReadError {
     pub(crate) step: ReadStep,
     pub(crate) agreement: IoError,
     pub(crate) native: Option<i32>,
+}
+
+/// Maps one failed read step for every read layer. A native view failure keeps
+/// its `MPI_File_set_view` code; payload failures stay collective preconditions.
+pub(crate) fn read_payload_error(error: ReadError) -> IoError {
+    match error.step {
+        ReadStep::View => error.native.map_or(error.agreement, |code| IoError::Mpi {
+            operation: "MPI_File_set_view",
+            code,
+        }),
+        ReadStep::Payload => error.agreement,
+    }
 }
 
 /// Reads one payload into staging after installing its view. The caller owns
@@ -1367,16 +1491,13 @@ pub(crate) fn descriptor_agreement<const N: usize, const M: usize>(
             what: "descriptor allgather",
         });
     }
-    let mut gathered = Vec::new();
-    let reserve = gathered.try_reserve_exact(total);
-    if let Err(agreement) = agree_phase(comm, reserve.is_ok(), "descriptor allgather allocation") {
-        return Err(if reserve.is_err() {
-            IoError::AllocationFailed { requested: total }
-        } else {
-            agreement
-        });
-    }
-    gathered.resize(total, 0);
+    let mut gathered: Vec<u8> = Vec::new();
+    reserve_agreed(
+        comm,
+        &mut gathered,
+        total,
+        "descriptor allgather allocation",
+    )?;
     comm.all_gather_into(&descriptor.bytes[..descriptor.len], &mut gathered);
     let matches = gathered
         .chunks_exact(descriptor.len)
@@ -1607,67 +1728,72 @@ impl Header {
         debug_assert_eq!(offset, self.bytes.len());
     }
 
-    fn parse_prefix(bytes: &[u8; HEADER_PREFIX_BYTES]) -> Result<V1Fields, IoError> {
-        let fields = V1Fields::read(bytes);
-        V1Fields::check_identity(bytes).map_err(header_error)?;
-        if fields.n > MAX_PROTOCOL_RANK as u64
+    fn parse_prefix(
+        bytes: &[u8; HEADER_PREFIX_BYTES],
+        catalog: bool,
+    ) -> Result<V1Fields, V1HeaderDefect> {
+        let fields = v1_prefix_fields(bytes)?;
+        // The catalog rejects an empty spatial rank or writer grid in the same
+        // header-bound stage as the other rank limits; the single-file reader
+        // instead bounds the writer grid by the spatial rank. Both stay before
+        // the expected length, the type descriptor and the payload offset.
+        let rank_invalid = fields.n > MAX_PROTOCOL_RANK as u64
             || fields.extra_rank > MAX_PROTOCOL_RANK as u64
             || !fields.metadata_rank_is_bounded()
-            || fields.grid_rank > MAX_PROTOCOL_RANK as u64
-            || fields.grid_rank > fields.n
-        {
-            return Err(IoError::InvalidFile {
-                reason: "rank bound",
-            });
+            || fields.grid_rank > MAX_PROTOCOL_RANK as u64;
+        let rank_invalid = rank_invalid
+            || if catalog {
+                fields.n == 0 || fields.grid_rank == 0
+            } else {
+                fields.grid_rank > fields.n
+            };
+        if rank_invalid {
+            return Err(Invalid("rank bound"));
         }
-        let expected_len = fields.expected_header_len().map_err(header_error)?;
+        let expected_len = fields.expected_header_len()?;
         if fields.header_len != expected_len || fields.header_len > MAX_HEADER_BYTES as u64 {
-            return Err(IoError::InvalidFile {
-                reason: "header length",
-            });
+            return Err(Invalid("header length"));
         }
-        fields.check_payload_offset().map_err(header_error)?;
-        fields.scalar_type().map_err(header_error)?;
+        // The catalog reports an invalid type descriptor before a payload
+        // offset; the single-file reader keeps its own offset-first order.
+        if catalog {
+            fields.scalar_type()?;
+            fields.check_payload_offset()?;
+        } else {
+            fields.check_payload_offset()?;
+            fields.scalar_type()?;
+        }
         Ok(fields)
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self, IoError> {
+    fn decode_inner(
+        bytes: &[u8],
+        file_size: Option<u64>,
+        catalog: bool,
+    ) -> Result<Self, V1HeaderDefect> {
         if bytes.len() < HEADER_PREFIX_BYTES || bytes.len() > MAX_HEADER_BYTES {
-            return Err(IoError::InvalidFile {
-                reason: "header size",
-            });
+            return Err(Invalid("header size"));
         }
         let mut prefix = [0u8; HEADER_PREFIX_BYTES];
         prefix.copy_from_slice(&bytes[..HEADER_PREFIX_BYTES]);
-        let fields = Self::parse_prefix(&prefix)?;
+        let fields = Self::parse_prefix(&prefix, catalog)?;
         if usize::try_from(fields.header_len).ok() != Some(bytes.len()) {
-            return Err(IoError::InvalidFile {
-                reason: "header trailing bytes",
-            });
+            return Err(Invalid("header trailing bytes"));
         }
-        // The catalog checks the reserved field after the type and payload
-        // fields; this is the reader's corresponding stage, once the complete
-        // header is available and before its arrays are interpreted.
-        V1Fields::check_reserved(&prefix).map_err(header_error)?;
-        let arrays = fields
-            .read_arrays(&bytes[HEADER_PREFIX_BYTES..])
-            .map_err(header_error)?;
-        let n = arrays.global.len();
-        if !valid_dimensions(&arrays.global)
-            || arrays.check_writer_grid().is_err()
-            || !is_permutation(&arrays.writer_permutation, n)
+        V1Fields::check_reserved(&prefix)?;
+        // The catalog keeps its tail check before the header arrays, as the
+        // reader did before the view comparison existed.
+        if let Some(file_size) = file_size
+            && fields.payload_offset.checked_add(fields.payload_bytes) != Some(file_size)
         {
-            return Err(IoError::InvalidFile {
-                reason: "header metadata",
-            });
+            return Err(PayloadTail);
         }
-        arrays
-            .check_payload(fields.width, fields.payload_bytes)
-            .map_err(header_error)?;
+        let arrays = fields.read_arrays(&bytes[HEADER_PREFIX_BYTES..])?;
+        let n = arrays.global.len();
         let mut stored_bytes = Vec::new();
         stored_bytes
             .try_reserve_exact(bytes.len())
-            .map_err(|_| IoError::AllocationFailed {
+            .map_err(|_| Allocation {
                 requested: bytes.len(),
             })?;
         stored_bytes.extend_from_slice(bytes);
@@ -1675,15 +1801,96 @@ impl Header {
             bytes: stored_bytes,
             n,
             type_code: fields.type_code,
-            width: usize::try_from(fields.width).map_err(|_| IoError::InvalidFile {
-                reason: "type width",
-            })?,
+            width: usize::try_from(fields.width).map_err(|_| Invalid("type width"))?,
             extra: arrays.extra,
             global: arrays.global,
             writer_grid: arrays.writer_grid,
             writer_permutation: arrays.writer_permutation,
             payload_offset: fields.payload_offset,
             payload_bytes: fields.payload_bytes,
+        })
+    }
+
+    #[cfg(test)]
+    fn decode(bytes: &[u8]) -> Result<Self, IoError> {
+        let header = Self::decode_inner(bytes, None, false).map_err(header_error)?;
+        header.validate_arrays().map_err(header_error)?;
+        Ok(header)
+    }
+
+    /// Checks the decoded catalog arrays in origin/dev's catalog order:
+    /// writer-grid overflow, then payload-element overflow, then the combined
+    /// shape/grid/permutation rejection. The individual decisions stay in the
+    /// shared `check_writer_grid` and `check_payload` helpers that the reader
+    /// also uses.
+    fn validate_catalog_arrays(&self) -> Result<(), V1HeaderDefect> {
+        let grid = check_writer_grid(&self.writer_grid, self.global.len());
+        let payload = check_payload(
+            &self.global,
+            &self.extra,
+            self.width as u64,
+            self.payload_bytes,
+        );
+        if matches!(grid, Err(WriterGridOverflow)) {
+            return Err(WriterGridOverflow);
+        }
+        // A zero extent anywhere in the global shape makes the product empty,
+        // so only a non-empty zero-free global shape can overflow on its own.
+        // That pure product defect is the payload-element shape rejection, not
+        // the generic metadata one.
+        let global_overflow =
+            !self.global.is_empty() && !self.global.contains(&0) && !valid_dimensions(&self.global);
+        if matches!(payload, Err(PayloadElements)) || global_overflow {
+            return Err(PayloadElements);
+        }
+        if !valid_dimensions(&self.global)
+            || !is_permutation(&self.writer_permutation, self.n)
+            || grid.is_err()
+            || payload.is_err()
+        {
+            return Err(Invalid("header metadata"));
+        }
+        Ok(())
+    }
+
+    /// Checks the decoded header arrays. The reader runs this after comparing
+    /// the view, so a view mismatch stays primary for a header whose declared
+    /// payload also disagrees with its shape.
+    fn validate_arrays(&self) -> Result<(), V1HeaderDefect> {
+        if !valid_dimensions(&self.global) {
+            return Err(Invalid("header metadata"));
+        }
+        check_writer_grid(&self.writer_grid, self.global.len())?;
+        if !is_permutation(&self.writer_permutation, self.n) {
+            return Err(Invalid("header metadata"));
+        }
+        check_payload(
+            &self.global,
+            &self.extra,
+            self.width as u64,
+            self.payload_bytes,
+        )
+    }
+
+    /// A declared payload extent that does not match the file is the tail
+    /// defect. The reader checks this after its view comparison, so a view
+    /// mismatch stays primary when both defects are present.
+    fn check_payload_extent(&self, file_size: u64) -> Result<(), V1HeaderDefect> {
+        (self.payload_offset.checked_add(self.payload_bytes) == Some(file_size))
+            .then_some(())
+            .ok_or(PayloadTail)
+    }
+
+    fn decode_catalog(bytes: &[u8], file_size: u64) -> Result<V1CatalogMetadata, V1HeaderDefect> {
+        let header = Self::decode_inner(bytes, Some(file_size), true)?;
+        header.validate_catalog_arrays()?;
+        let at = HEADER_PREFIX_BYTES + (header.n + header.extra.len()) * 8;
+        Ok(V1CatalogMetadata {
+            scalar_type: ScalarType::decode(header.type_code, header.width as u64)
+                .expect("validated type descriptor"),
+            global_shape: header.global,
+            extra_shape: header.extra,
+            provenance: header.bytes[at..].to_vec(),
         })
     }
 
@@ -1721,21 +1928,16 @@ impl Header {
                 field: "global shape",
             });
         }
-        let expected_elements = global.iter().copied().try_fold(1u64, |product, extent| {
-            product
-                .checked_mul(extent as u64)
-                .and_then(|product| product.checked_mul(1))
-        });
-        let expected_extra = extra
-            .iter()
-            .copied()
-            .try_fold(1u64, |product, extent| product.checked_mul(extent as u64));
-        let expected_payload = expected_elements
-            .and_then(|elements| expected_extra.and_then(|extra| elements.checked_mul(extra)))
-            .and_then(|elements| elements.checked_mul(width as u64))
-            .ok_or(IoError::SizeLimit {
-                what: "expected payload",
-            })?;
+        // The reader applies the writer's zero-first element rule: a zero
+        // extent anywhere makes the payload empty before any partial product
+        // can overflow.
+        let expected_payload = crate::format::element_count_u64(
+            global.iter().chain(extra).map(|&extent| extent as u64),
+        )
+        .and_then(|elements| elements.checked_mul(width as u64))
+        .ok_or(IoError::SizeLimit {
+            what: "expected payload",
+        })?;
         if expected_payload != self.payload_bytes {
             return Err(IoError::MetadataMismatch {
                 field: "payload size",
@@ -1863,32 +2065,37 @@ pub(crate) struct V1Arrays {
 }
 
 impl V1Arrays {
-    pub(crate) fn check_writer_grid(&self) -> Result<(), V1HeaderDefect> {
-        if self
-            .writer_grid
-            .iter()
-            .try_fold(1u64, |product, &extent| product.checked_mul(extent))
-            .is_none()
-        {
-            return Err(WriterGridOverflow);
-        }
-        (valid_extents(&self.writer_grid) && self.writer_grid.len() <= self.global.len())
-            .then_some(())
-            .ok_or(Invalid("header metadata"))
-    }
+    // Validation is shared with the reader, which runs it after its view
+    // comparison instead of inside the structural decode.
+}
 
-    pub(crate) fn check_payload(&self, width: u64, len: u64) -> Result<(), V1HeaderDefect> {
-        let elements = self
-            .global
-            .iter()
-            .chain(&self.extra)
-            .try_fold(1u64, |product, &extent| product.checked_mul(extent))
-            .ok_or(PayloadElements)?;
-        let bytes = elements
-            .checked_mul(width)
-            .ok_or(Invalid("payload bytes"))?;
-        (bytes == len).then_some(()).ok_or(Invalid("payload bytes"))
+fn check_writer_grid(writer_grid: &[u64], global_len: usize) -> Result<(), V1HeaderDefect> {
+    if writer_grid
+        .iter()
+        .try_fold(1u64, |product, &extent| product.checked_mul(extent))
+        .is_none()
+    {
+        return Err(WriterGridOverflow);
     }
+    (valid_extents(writer_grid) && writer_grid.len() <= global_len)
+        .then_some(())
+        .ok_or(Invalid("header metadata"))
+}
+
+fn check_payload(
+    global: &[u64],
+    extra: &[u64],
+    width: u64,
+    len: u64,
+) -> Result<(), V1HeaderDefect> {
+    // The zero-first element rule: a zero extent anywhere makes the payload
+    // empty before any partial product can overflow.
+    let elements = crate::format::element_count_u64(global.iter().chain(extra).copied())
+        .ok_or(PayloadElements)?;
+    let bytes = elements
+        .checked_mul(width)
+        .ok_or(Invalid("payload bytes"))?;
+    (bytes == len).then_some(()).ok_or(Invalid("payload bytes"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1897,10 +2104,13 @@ pub(crate) enum V1HeaderDefect {
     Incomplete,
     WriterGridOverflow,
     PayloadElements,
+    PayloadTail,
     Allocation { requested: usize },
 }
 
-use V1HeaderDefect::{Allocation, Incomplete, Invalid, PayloadElements, WriterGridOverflow};
+use V1HeaderDefect::{
+    Allocation, Incomplete, Invalid, PayloadElements, PayloadTail, WriterGridOverflow,
+};
 
 fn header_error(defect: V1HeaderDefect) -> IoError {
     match defect {
@@ -1912,8 +2122,54 @@ fn header_error(defect: V1HeaderDefect) -> IoError {
         PayloadElements => IoError::InvalidFile {
             reason: "payload element count",
         },
+        PayloadTail => IoError::InvalidFile {
+            reason: "trailing or truncated payload",
+        },
         Allocation { requested } => IoError::AllocationFailed { requested },
     }
+}
+
+/// Catalog metadata produced by the same structural v1 header path as the read
+/// path. The catalog only maps a returned defect to its own error type.
+pub(crate) struct V1CatalogMetadata {
+    pub(crate) scalar_type: ScalarType,
+    pub(crate) global_shape: Vec<u64>,
+    pub(crate) extra_shape: Vec<u64>,
+    pub(crate) provenance: Vec<u8>,
+}
+
+pub(crate) fn v1_header_len(
+    prefix: &[u8; HEADER_PREFIX_BYTES],
+    file_size: u64,
+) -> Result<usize, V1HeaderDefect> {
+    // Identity dominates the declared length, as in the original catalog: a
+    // broken magic, version, or commit marker is `header`, not a bounds defect.
+    let fields = v1_prefix_fields(prefix).map_err(|_| Invalid("header"))?;
+    // The declared length is a structural bound on the file, so the catalog
+    // decides it before the full header read: a truncated header keeps the
+    // bounds defect even when its type is also invalid.
+    let declared = fields.header_len;
+    let Ok(hl) = usize::try_from(declared) else {
+        return Err(Invalid("header"));
+    };
+    if !(HEADER_PREFIX_BYTES..=MAX_HEADER_BYTES).contains(&hl) || declared > file_size {
+        return Err(Invalid("header length"));
+    }
+    Ok(hl)
+}
+
+/// Reads the fixed fields and checks the v1 identity on one prefix.
+fn v1_prefix_fields(prefix: &[u8; HEADER_PREFIX_BYTES]) -> Result<V1Fields, V1HeaderDefect> {
+    let fields = V1Fields::read(prefix);
+    V1Fields::check_identity(prefix)?;
+    Ok(fields)
+}
+
+pub(crate) fn decode_v1_catalog(
+    bytes: &[u8],
+    file_size: u64,
+) -> Result<V1CatalogMetadata, V1HeaderDefect> {
+    Header::decode_catalog(bytes, file_size)
 }
 
 fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
@@ -1929,12 +2185,7 @@ fn get_u64(bytes: &[u8], offset: usize) -> u64 {
 }
 
 pub(crate) fn valid_dimensions(values: &[u64]) -> bool {
-    !values.is_empty()
-        && values
-            .iter()
-            .copied()
-            .try_fold(1u64, |product, value| product.checked_mul(value))
-            .is_some()
+    crate::format::valid_shape(values)
 }
 
 pub(crate) fn valid_extents(values: &[u64]) -> bool {
@@ -1942,24 +2193,7 @@ pub(crate) fn valid_extents(values: &[u64]) -> bool {
 }
 
 pub(crate) fn is_permutation(values: &[u64], n: usize) -> bool {
-    if values.len() != n {
-        return false;
-    }
-    // The protocol bounds every rank array by MAX_PROTOCOL_RANK.
-    let mut seen = [false; MAX_PROTOCOL_RANK];
-    let Some(seen) = seen.get_mut(..n) else {
-        return false;
-    };
-    for &value in values {
-        let Ok(index) = usize::try_from(value) else {
-            return false;
-        };
-        if index >= n || seen[index] {
-            return false;
-        }
-        seen[index] = true;
-    }
-    true
+    crate::format::is_permutation(values, n)
 }
 
 /// Checks one rank's local payload bytes against the native MPI count limit.
@@ -2014,6 +2248,26 @@ pub(crate) struct MpiLayout {
     pub(crate) empty: bool,
 }
 
+/// Builds one layout and agrees its preparation failure once.
+///
+/// The named write/read paths and both session paths call this, so the phase
+/// name stays at the call site while the agreement order is fixed here.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepared_layout<const N: usize>(
+    comm: &mpi::topology::CartesianCommunicator,
+    global: &[usize; N],
+    extra: &[usize],
+    local_shape: &[usize; N],
+    ranges: &[Range<usize>; N],
+    local_elements: usize,
+    width: usize,
+    phase: &'static str,
+) -> Result<MpiLayout, IoError> {
+    let layout = build_layout(global, extra, local_shape, ranges, local_elements, width);
+    agree_mpi_preparation(comm, layout.as_ref().err(), phase)?;
+    layout
+}
+
 pub(crate) fn build_layout<const N: usize>(
     global: &[usize; N],
     extra: &[usize],
@@ -2057,31 +2311,34 @@ pub(crate) fn build_layout<const N: usize>(
     // order (last axis fastest), so list the reversed logical axes followed by
     // the element width; the global/local extents and spatial starts follow
     // the same order.
-    for &extent in extra.iter().rev() {
-        global_dims.push(c_int::try_from(extent).map_err(|_| IoError::SizeLimit {
-            what: "MPI global dimension",
-        })?);
-        local_dims.push(c_int::try_from(extent).map_err(|_| IoError::SizeLimit {
-            what: "MPI local dimension",
-        })?);
-        starts.push(0);
-    }
-    for axis in (0..N).rev() {
+    for axis in crate::format::native_axes(global, extra) {
         global_dims.push(
-            c_int::try_from(global[axis]).map_err(|_| IoError::SizeLimit {
+            c_int::try_from(axis.extent).map_err(|_| IoError::SizeLimit {
                 what: "MPI global dimension",
             })?,
         );
-        local_dims.push(
-            c_int::try_from(local_shape[axis]).map_err(|_| IoError::SizeLimit {
-                what: "MPI local dimension",
-            })?,
-        );
-        starts.push(
-            c_int::try_from(ranges[axis].start).map_err(|_| IoError::SizeLimit {
-                what: "MPI subarray start",
-            })?,
-        );
+        match axis.spatial {
+            Some(spatial) => {
+                local_dims.push(c_int::try_from(local_shape[spatial]).map_err(|_| {
+                    IoError::SizeLimit {
+                        what: "MPI local dimension",
+                    }
+                })?);
+                starts.push(c_int::try_from(ranges[spatial].start).map_err(|_| {
+                    IoError::SizeLimit {
+                        what: "MPI subarray start",
+                    }
+                })?);
+            }
+            None => {
+                local_dims.push(
+                    c_int::try_from(axis.extent).map_err(|_| IoError::SizeLimit {
+                        what: "MPI local dimension",
+                    })?,
+                );
+                starts.push(0);
+            }
+        }
     }
     global_dims.push(c_int::try_from(width).map_err(|_| IoError::SizeLimit {
         what: "MPI element width",

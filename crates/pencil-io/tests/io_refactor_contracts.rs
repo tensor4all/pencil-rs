@@ -19,6 +19,8 @@
 //! nonzero overflow stays rejected; (2) a `H5S_NULL` u64 attribute must be
 //! rejected as malformed instead of being mistaken for a scalar.
 
+use std::path::Path;
+
 #[cfg(feature = "parallel-hdf5")]
 mod support {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mod.rs"));
@@ -65,6 +67,67 @@ fn item<'a>(fns: &'a [(String, String)], name: &str) -> &'a str {
         .find(|(candidate, _)| candidate == name)
         .unwrap_or_else(|| panic!("missing top-level fn `{name}`"));
     &found.1
+}
+
+/// Removes whole-line comments so a token in an explanatory comment cannot
+/// satisfy a source contract.
+fn without_line_comments(source: &str) -> String {
+    source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Returns the first definition of `fn <name>(`, including indented methods,
+/// sliced to its matching brace.
+fn method_body<'a>(source: &'a str, name: &str) -> &'a str {
+    let marker = format!("fn {name}(");
+    let start = source
+        .find(&marker)
+        .unwrap_or_else(|| panic!("missing fn `{name}`"));
+    let open = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .unwrap_or_else(|| panic!("missing body for `{name}`"));
+    let mut depth = 0usize;
+    for (offset, byte) in source.as_bytes()[open..].iter().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[start..open + offset + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated body for `{name}`");
+}
+
+/// Returns one call expression, including its parentheses, so a source contract
+/// can inspect the arguments the production path actually passes.
+fn call_body<'a>(source: &'a str, name: &str) -> &'a str {
+    let marker = format!("{name}(");
+    let start = source
+        .find(&marker)
+        .unwrap_or_else(|| panic!("missing call `{name}`"));
+    let open = start + marker.len() - 1;
+    let mut depth = 0usize;
+    for (offset, byte) in source.as_bytes()[open..].iter().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[start..open + offset + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated call `{name}`");
 }
 
 #[test]
@@ -120,6 +183,11 @@ fn collection_and_named_layers_do_not_reagree_pre_agreed_inputs() {
         ("hdf5_io.rs", "write_hdf5_named_with_options_inner"),
         ("hdf5_io.rs", "append_hdf5_named_with_options_inner"),
         ("hdf5_io.rs", "read_named_with_options"),
+        // #162 added the shared named write/read implementations; they are
+        // also reached from the collection/named hand-off and must not
+        // repeat the caller's descriptor, decomposition and name agreements.
+        ("hdf5_io.rs", "write_named_impl"),
+        ("hdf5_io.rs", "read_named_impl"),
     ];
 
     let mut diagnostics = Vec::new();
@@ -198,6 +266,542 @@ fn single_named_and_session_share_payload_and_commit_procedure() {
 }
 
 #[test]
+fn hdf5_catalog_and_session_share_one_leaf_metadata_reader() {
+    const PARALLEL: &str = include_str!("../src/hdf5_io.rs");
+    const SESSION: &str = include_str!("../src/hdf5_io/session/tree.rs");
+
+    // #161: the leaf attribute order and rank/commit/shape checks live in one
+    // reader shared by inspect_catalog and the session leaf wrapper. Check the
+    // actual call chain, not a comment or a coincidental token count.
+    let parallel_fns = top_level_fns(PARALLEL);
+    let session_fns = top_level_fns(SESSION);
+    let shared = item(&parallel_fns, "read_leaf_metadata");
+    assert_eq!(
+        shared.matches("metadata_acceptance(").count(),
+        2,
+        "read_leaf_metadata must apply the shared acceptance predicate to both \
+         the commit/rank metadata and the shape metadata"
+    );
+    assert!(
+        item(&parallel_fns, "inspect_catalog").contains("read_leaf_metadata("),
+        "inspect_catalog (the HDF5 catalog path) must call read_leaf_metadata"
+    );
+    assert!(
+        item(&session_fns, "leaf").contains("read_leaf_metadata("),
+        "the session catalog leaf wrapper must call read_leaf_metadata"
+    );
+    let version_reads = [PARALLEL, SESSION]
+        .iter()
+        .map(|src| src.matches("attr!(Attribute::Version)").count())
+        .sum::<usize>();
+    assert_eq!(
+        version_reads, 1,
+        "HDF5 leaf metadata reads must live in one shared reader, found {version_reads}"
+    );
+}
+
+#[test]
+fn catalog_leaf_provenance_allocation_keeps_catalog_phases() {
+    const HDF5: &str = include_str!("../src/hdf5_io.rs");
+    const MPI: &str = include_str!("../src/mpi_io.rs");
+
+    // #161: the shared leaf reader owns one provenance allocation through the
+    // existing shared reserve helper, and the catalog and the session keep
+    // their existing phase names through the kind argument instead of
+    // collapsing to a single new message. Inspect the actual call, not a
+    // stale `provenance.try_reserve_exact` comment.
+    let catalog_fns = top_level_fns(HDF5);
+    let shared = item(&catalog_fns, "read_leaf_metadata");
+    let reserve = call_body(shared, "reserve_agreed_with");
+    let closure = reserve
+        .find("|requested|")
+        .expect("the shared reserve helper call must map its local failure");
+    assert!(
+        reserve[..closure].contains("&mut provenance"),
+        "the shared reader must reserve its provenance vector: {reserve}"
+    );
+    assert!(
+        reserve[..closure].contains("kind.provenance()"),
+        "the provenance allocation agreement must use the catalog kind phase: {reserve}"
+    );
+    let reserve_at = shared
+        .find("reserve_agreed_with(")
+        .expect("the shared reader must call the shared reserve helper");
+    let filled_at = shared
+        .find("provenance.extend_from_slice")
+        .expect("the shared reader must fill provenance");
+    assert!(
+        reserve_at < filled_at,
+        "the provenance allocation must be agreed before it is filled"
+    );
+
+    // The shared helper owns the reserve-and-agree procedure: one reservation,
+    // one agreement using the caller's phase, then the resize that fills it.
+    let mpi_fns = top_level_fns(MPI);
+    let helper = item(&mpi_fns, "reserve_agreed_with");
+    let reserved_at = helper
+        .find("try_reserve_exact")
+        .expect("the shared reserve helper must reserve the vector");
+    let agreed_at = helper
+        .find("agree_phase(comm, reserved.is_ok(), phase)")
+        .expect("the shared reserve helper must agree the requested phase");
+    let resized_at = helper
+        .find("resize(")
+        .expect("the shared reserve helper must resize after the agreement");
+    assert!(
+        reserved_at < agreed_at && agreed_at < resized_at,
+        "the shared reserve helper must reserve, agree and then fill"
+    );
+    assert_eq!(
+        helper.matches("try_reserve_exact").count(),
+        1,
+        "the shared reserve helper must own exactly one reservation"
+    );
+    assert_eq!(
+        helper.matches("agree_phase(").count(),
+        1,
+        "the shared reserve helper must own exactly one agreement"
+    );
+
+    // Each catalog kind still names its own phase, and the mapping must bind
+    // each variant to that phase instead of accepting either string anywhere.
+    let phases = method_body(HDF5, "provenance");
+    for (variant, phase) in [
+        ("Self::Parallel", "HDF5 catalog provenance allocation"),
+        ("Self::Session", "session provenance allocation"),
+    ] {
+        let mapping = format!("{variant} => \"{phase}\"");
+        assert_eq!(
+            phases.matches(&mapping).count(),
+            1,
+            "LeafCatalogKind::{variant} must map to the `{phase}` phase: {phases}"
+        );
+    }
+    assert_eq!(
+        phases.matches("=>").count(),
+        2,
+        "LeafCatalogKind::provenance must map exactly the two catalog variants: {phases}"
+    );
+    assert!(
+        !shared.contains("\"HDF5 catalog provenance allocation\"")
+            && !shared.contains("\"session provenance allocation\""),
+        "read_leaf_metadata must select the phase through LeafCatalogKind, not hard-code one"
+    );
+}
+
+/// True when `line` is inside a branch that selects the parallel catalog.
+fn parallel_guarded(lines: &[&str], index: usize) -> bool {
+    let start = index.saturating_sub(6);
+    lines[start..=index]
+        .iter()
+        .any(|line| line.contains("LeafCatalogKind::Parallel") || line.contains("is_parallel()"))
+}
+
+#[test]
+fn session_catalog_leaf_reader_keeps_the_session_collective_sequence() {
+    const PARALLEL: &str = include_str!("../src/hdf5_io.rs");
+    let fns = top_level_fns(PARALLEL);
+    let shared = item(&fns, "read_leaf_metadata");
+    let lines: Vec<&str> = shared.lines().collect();
+
+    // #161: sharing the reader must not add collectives that the session
+    // catalog did not execute before the refactor. The native-shape-bounds
+    // agreement and the datatype-query agreement were single-catalog-only;
+    // the session previously agreed the final shape comparison and datatype
+    // match directly. The temporary hsize_t shape vector was also parallel
+    // only, so the session must not allocate it.
+    for marker in [
+        "kind.native_shape()",
+        "kind.datatype_query()",
+        "hsize_t::try_from",
+    ] {
+        for (index, line) in lines.iter().enumerate() {
+            if !line.contains(marker) {
+                continue;
+            }
+            assert!(
+                parallel_guarded(&lines, index),
+                "session catalog must not gain the parallel-only `{marker}` work; \
+                 guard it with a LeafCatalogKind::Parallel branch: {line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mpi_v1_header_validation_has_one_structural_path() {
+    const MPI: &str = include_str!("../src/mpi_io.rs");
+    const CATALOG: &str = include_str!("../src/catalog.rs");
+
+    // #163: the reader owns the v1 header checks; the catalog only maps the
+    // shared result to CatalogError and must not repeat the field sequence.
+    assert!(
+        !CATALOG.contains("V1Fields::"),
+        "catalog.rs must delegate v1 header validation instead of reading fields itself"
+    );
+    assert_eq!(
+        MPI.matches("V1Fields::check_identity(").count(),
+        1,
+        "the v1 identity check must live on one reader path"
+    );
+}
+
+#[test]
+fn read_payload_errors_use_one_mapper_in_every_read_layer() {
+    const MPI: &str = include_str!("../src/mpi_io.rs");
+    const NAMED: &str = include_str!("../src/named_mpi.rs");
+    const RAW: &str = include_str!("../src/raw.rs");
+    const SESSION: &str = include_str!("../src/named_mpi/session.rs");
+
+    // #164: single, named, raw and session reads all preserve the native view
+    // error by mapping the shared payload error in one place.
+    for (file, src) in [
+        ("mpi_io.rs", MPI),
+        ("named_mpi.rs", NAMED),
+        ("raw.rs", RAW),
+        ("named_mpi/session.rs", SESSION),
+    ] {
+        assert!(
+            src.contains("read_payload_error("),
+            "{file} must map payload read errors through the shared read_payload_error"
+        );
+    }
+}
+
+#[test]
+fn subarray_datatypes_are_created_in_one_helper() {
+    const MPI: &str = include_str!("../src/mpi_io.rs");
+    const NAMED: &str = include_str!("../src/named_mpi.rs");
+    const RAW: &str = include_str!("../src/raw.rs");
+    const SESSION: &str = include_str!("../src/named_mpi/session.rs");
+
+    // #166: one helper owns subarray datatype creation, agreement and filetype
+    // selection; the single, named, raw and session paths only call it.
+    let creations = [MPI, NAMED, RAW, SESSION]
+        .iter()
+        .map(|src| src.matches("type_create_subarray(").count())
+        .sum::<usize>();
+    assert_eq!(
+        creations, 1,
+        "subarray datatype creation must live in one shared helper, found {creations} call sites"
+    );
+    assert!(
+        MPI.contains("type_create_subarray("),
+        "the shared subarray helper must live in mpi_io.rs"
+    );
+
+    // A rank set that only partly creates its datatype cannot be recovered by
+    // freeing handles on a subset, so every path must fail stop on that same
+    // mixed result. The helper, not each caller, owns that policy.
+    let helper = top_level_fns(MPI)
+        .into_iter()
+        .find(|(_, body)| body.contains("type_create_subarray("))
+        .map(|(_, body)| body)
+        .expect("one shared subarray helper");
+    for token in ["collective_state(", "abort_unrecoverable(", "byte_datatype"] {
+        assert!(
+            helper.contains(token),
+            "the shared subarray helper must own `{token}` so mixed failures are uniform"
+        );
+    }
+    assert!(
+        !NAMED.contains("type_create_subarray(") && !RAW.contains("type_create_subarray("),
+        "named/raw paths must only call the shared subarray helper"
+    );
+}
+
+/// Reads every Rust source in this crate so a shared helper can be found
+/// independently of which module the implementation puts it in.
+fn crate_sources() -> Vec<(String, String)> {
+    fn visit(root: &Path, directory: &Path, out: &mut Vec<(String, String)>) {
+        let entries = std::fs::read_dir(directory).expect("read crate source directory");
+        for entry in entries {
+            let path = entry.expect("read crate source entry").path();
+            if path.is_dir() {
+                visit(root, &path, out);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("source under crate root")
+                    .to_string_lossy()
+                    .into_owned();
+                let source = std::fs::read_to_string(&path).expect("read crate source file");
+                out.push((relative, source));
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut out = Vec::new();
+    visit(&root, &root, &mut out);
+    out
+}
+
+#[test]
+fn mpi_file_open_and_error_handler_are_owned_by_one_helper() {
+    const MPI: &str = include_str!("../src/mpi_io.rs");
+    const RAW: &str = include_str!("../src/raw.rs");
+    const CHUNKED: &str = include_str!("../src/chunked.rs");
+    const CATALOG: &str = include_str!("../src/catalog.rs");
+    const NAMED: &str = include_str!("../src/named_mpi.rs");
+    const SESSION: &str = include_str!("../src/named_mpi/session.rs");
+
+    // #167: every MPI backend opens the native file through one helper, and
+    // that helper owns the partial-open fail-stop decision.
+    for (file, src) in [
+        ("raw.rs", RAW),
+        ("chunked.rs", CHUNKED),
+        ("catalog.rs", CATALOG),
+        ("named_mpi.rs", NAMED),
+        ("named_mpi/session.rs", SESSION),
+    ] {
+        assert!(
+            !src.contains("ffi::file_open"),
+            "{file} must not call MPI_File_open directly; it must use the shared checker (#167)"
+        );
+    }
+    let open_helper = top_level_fns(MPI)
+        .into_iter()
+        .find(|(_, body)| body.contains("ffi::file_open"))
+        .map(|(_, body)| body)
+        .expect("one shared MPI_File_open helper in mpi_io.rs");
+    for token in ["collective_state(", "abort_unrecoverable("] {
+        assert!(
+            open_helper.contains(token),
+            "the shared MPI_File_open helper must own `{token}`"
+        );
+    }
+
+    // #167: setting MPI_ERRORS_RETURN and agreeing its result is one helper.
+    for (file, src) in [
+        ("raw.rs", RAW),
+        ("chunked.rs", CHUNKED),
+        ("catalog.rs", CATALOG),
+        ("named_mpi.rs", NAMED),
+        ("named_mpi/session.rs", SESSION),
+    ] {
+        assert!(
+            !src.contains("ffi::file_set_errors_return("),
+            "{file} must not agree the MPI file error handler itself; use one helper (#167)"
+        );
+    }
+    let handler_helper = top_level_fns(MPI)
+        .into_iter()
+        .find(|(_, body)| body.contains("_errors_return(") && body.contains("agree_phase("))
+        .map(|(_, body)| body)
+        .expect(
+            "one shared file error-handler helper in mpi_io.rs that both sets \
+             MPI_ERRORS_RETURN and agrees the result",
+        );
+    assert!(
+        handler_helper.contains("agree_phase("),
+        "the shared file error-handler helper must agree the native result"
+    );
+}
+
+#[test]
+fn root_read_and_broadcast_live_in_one_helper() {
+    const MPI: &str = include_str!("../src/mpi_io.rs");
+    const CATALOG: &str = include_str!("../src/catalog.rs");
+    const CHUNKED: &str = include_str!("../src/chunked.rs");
+
+    // #168: catalog and chunked only map errors; the root read, its success
+    // agreement and the broadcast are one MPI helper.
+    for (file, src) in [("catalog.rs", CATALOG), ("chunked.rs", CHUNKED)] {
+        assert!(
+            !src.contains("ffi::file_read_at_all(") && !src.contains("ffi::bcast_bytes("),
+            "{file} must delegate root read/broadcast to the shared helper (#168)"
+        );
+    }
+    assert_eq!(
+        MPI.matches("ffi::bcast_bytes(").count(),
+        1,
+        "the prefix and full-header paths must share one broadcast helper (#168)"
+    );
+    let helper = top_level_fns(MPI)
+        .into_iter()
+        .find(|(_, body)| body.contains("ffi::bcast_bytes("))
+        .map(|(_, body)| body)
+        .expect("one root read/broadcast helper");
+    for token in ["ffi::file_read_at_all(", "agree_phase("] {
+        assert!(
+            helper.contains(token),
+            "the shared root read/broadcast helper must contain `{token}`"
+        );
+    }
+}
+
+#[test]
+fn hdf5_collection_entries_share_one_preparation_path() {
+    const COLLECTIONS: &str = include_str!("../src/collections.rs");
+    let fns = top_level_fns(COLLECTIONS);
+    let entries = [
+        "write_hdf5_collection",
+        "write_hdf5_collection_with_options",
+        "read_hdf5_collection",
+        "read_hdf5_collection_with_options",
+        "write_hdf5_named_collection",
+        "append_hdf5_named_collection",
+        "read_hdf5_named_collection",
+    ];
+
+    // #169: the seven public HDF5 collection entries delegate header,
+    // preparation, control validation and the target call to private helpers.
+    for name in entries {
+        let body = item(&fns, name);
+        for token in [
+            "header(",
+            "prepare(",
+            "prepare_read(",
+            "named_prepare(",
+            "validate_controls(",
+        ] {
+            assert!(
+                !body.contains(token),
+                "{name} must delegate `{token}` to the shared HDF5 collection helper (#169)"
+            );
+        }
+    }
+    let shared = fns
+        .iter()
+        .filter(|(name, body)| {
+            !entries.contains(&name.as_str())
+                && body.contains("header(")
+                && (body.contains("prepare(")
+                    || body.contains("prepare_read(")
+                    || body.contains("named_prepare("))
+        })
+        .count();
+    assert!(
+        shared >= 1,
+        "the HDF5 collection preparation must live in a private helper (#169)"
+    );
+}
+
+#[test]
+fn hdf5_single_and_session_share_one_resource_close_sequence() {
+    const HDF5: &str = include_str!("../src/hdf5_io.rs");
+    const SESSION_DATA: &str = include_str!("../src/hdf5_io/session/data.rs");
+    let hdf5_fns = top_level_fns(HDF5);
+    let session_fns = top_level_fns(SESSION_DATA);
+
+    // #170: the eight native handles close in one order, defined once.
+    let (close_name, close_body) = hdf5_fns
+        .iter()
+        .find(|(name, body)| name != "finish_hdf5" && body.matches("close_optional(").count() == 8)
+        .map(|(name, body)| (name.clone(), body.clone()))
+        .expect(
+            "one helper closing the eight HDF5 native handles, separate from finish_hdf5 (#170)",
+        );
+    assert!(
+        !item(&hdf5_fns, "finish_hdf5").contains("close_optional("),
+        "finish_hdf5 must call `{close_name}` instead of closing handles itself"
+    );
+    assert!(
+        !item(&session_fns, "finish_session").contains("close_optional("),
+        "finish_session must call `{close_name}` instead of closing handles itself"
+    );
+    assert!(
+        item(&hdf5_fns, "finish_hdf5").contains(&format!("{close_name}(")),
+        "finish_hdf5 must call the shared close helper `{close_name}`"
+    );
+    assert!(
+        item(&session_fns, "finish_session").contains(&format!("{close_name}(")),
+        "finish_session must call the shared close helper `{close_name}`"
+    );
+    assert_eq!(
+        close_body.matches("close_optional(").count(),
+        8,
+        "the shared close helper must cover all eight handles"
+    );
+}
+
+#[test]
+fn mpi_and_hdf5_sessions_share_one_id_allocator() {
+    const NAMED_SESSION: &str = include_str!("../src/named_mpi/session.rs");
+    const HDF5_SESSION: &str = include_str!("../src/hdf5_io/session.rs");
+
+    // #171: root allocation, broadcast and the zero-exhaustion check are one
+    // helper; each session keeps only its own public error conversion.
+    for (file, src) in [
+        ("named_mpi/session.rs", NAMED_SESSION),
+        ("hdf5_io/session.rs", HDF5_SESSION),
+    ] {
+        assert!(
+            !src.contains("NEXT_ID") && !src.contains("try_update("),
+            "{file} must use the shared session-id allocator (#171)"
+        );
+    }
+    let sources = crate_sources();
+    let allocators: Vec<_> = sources
+        .iter()
+        .filter(|(_, src)| src.contains("try_update("))
+        .collect();
+    assert_eq!(
+        allocators.len(),
+        1,
+        "the session-id counter must live in one shared module, found {} files",
+        allocators.len()
+    );
+    let (file, src) = allocators[0];
+    let helper = top_level_fns(src)
+        .into_iter()
+        .find(|(_, body)| body.contains("try_update("))
+        .map(|(_, body)| body)
+        .unwrap_or_else(|| panic!("{file}: try_update must be inside a named helper"));
+    for token in ["broadcast_into(", "checked_add(1)"] {
+        assert!(
+            helper.contains(token),
+            "the shared session-id helper must contain `{token}`"
+        );
+    }
+}
+
+#[test]
+fn hdf5_write_and_read_preparation_live_in_one_helper_each() {
+    const HDF5: &str = include_str!("../src/hdf5_io.rs");
+    const SESSION_DATA: &str = include_str!("../src/hdf5_io/session/data.rs");
+
+    // #172: pack/layout/agreement/resize preparation for the single API and the
+    // session is one definition each, with the same phase names and order.
+    for phase in ["HDF5 write preparation", "HDF5 read preparation"] {
+        let quoted = format!("\"{phase}\"");
+        assert_eq!(
+            HDF5.matches(&quoted).count(),
+            1,
+            "`{phase}` must appear once in hdf5_io.rs, in the shared preparation helper"
+        );
+        assert_eq!(
+            SESSION_DATA.matches(&quoted).count(),
+            0,
+            "the session must call the shared preparation helper instead of repeating `{phase}`"
+        );
+    }
+    assert_eq!(
+        HDF5.matches("pack_view(").count(),
+        1,
+        "write preparation must pack the view in one helper (#172)"
+    );
+    assert_eq!(
+        SESSION_DATA.matches("pack_view(").count(),
+        0,
+        "the session write path must delegate packing to the shared helper (#172)"
+    );
+}
+
+#[test]
+fn hdf5_named_reads_map_missing_datasets_once() {
+    const HDF5: &str = include_str!("../src/hdf5_io.rs");
+
+    // #162: create, append and read wrappers share one implementation, so the
+    // "named dataset missing" to NotFound conversion is written once.
+    let mappings = HDF5.matches("NamedIoError::NotFound").count();
+    assert_eq!(
+        mappings, 1,
+        "named read wrappers must share one missing-dataset mapping, found {mappings}"
+    );
+}
+
+#[test]
 fn hdf5_readers_use_one_metadata_acceptance_predicate() {
     const SCHEMA: &str = include_str!("../src/hdf5_schema.rs");
     const SERIAL: &str = include_str!("../src/serial_hdf5.rs");
@@ -223,17 +827,34 @@ fn hdf5_readers_use_one_metadata_acceptance_predicate() {
         .expect(
             "hdf5_schema must expose one metadata acceptance predicate (commit + shape + provenance)",
         );
+    let predicate_call = format!("{predicate}(");
 
-    // The serial, parallel (including the HDF5 catalog) and session readers all
-    // apply that same predicate, so a corrupt attribute is accepted/rejected
-    // identically on each path.
-    for (file, src) in [
-        ("serial_hdf5.rs", SERIAL),
-        ("hdf5_io.rs", PARALLEL),
-        ("hdf5_io/session/tree.rs", SESSION),
-    ] {
+    // #161: the session path reaches the predicate through the shared leaf
+    // reader, not through a comment in tree.rs. Check the call chain
+    // leaf -> read_leaf_metadata -> metadata_acceptance.
+    let parallel_fns = top_level_fns(PARALLEL);
+    let session_fns = top_level_fns(SESSION);
+    let leaf = without_line_comments(item(&session_fns, "leaf"));
+    assert!(
+        leaf.contains("read_leaf_metadata("),
+        "the session catalog leaf must call the shared leaf reader"
+    );
+    let shared = without_line_comments(item(&parallel_fns, "read_leaf_metadata"));
+    assert!(
+        shared.contains(&predicate_call),
+        "read_leaf_metadata must apply the shared `{predicate}` metadata predicate"
+    );
+    assert!(
+        without_line_comments(item(&parallel_fns, "inspect_catalog"))
+            .contains("read_leaf_metadata("),
+        "the HDF5 catalog must reach the predicate through read_leaf_metadata"
+    );
+
+    // The serial reader and the parallel single/named reader call the same
+    // predicate directly; no path defines its own provenance acceptance.
+    for (file, src) in [("serial_hdf5.rs", SERIAL), ("hdf5_io.rs", PARALLEL)] {
         assert!(
-            src.contains(&format!("{predicate}(")),
+            without_line_comments(src).contains(&predicate_call),
             "{file} must use the shared `{predicate}` metadata predicate"
         );
         assert!(
@@ -241,6 +862,448 @@ fn hdf5_readers_use_one_metadata_acceptance_predicate() {
             "{file}: writer-provenance acceptance must be defined once, in hdf5_schema"
         );
     }
+}
+
+#[test]
+fn native_close_fail_stop_policy_lives_in_one_helper() {
+    const MPI: &str = include_str!("../src/mpi_io.rs");
+    const HDF5: &str = include_str!("../src/hdf5_io.rs");
+    const HDF5_SESSION: &str = include_str!("../src/hdf5_io/session.rs");
+    const MPI_SESSION: &str = include_str!("../src/named_mpi/session.rs");
+
+    // #174: closing one native handle and aborting on a mixed close result is
+    // one policy. The per-handle copies of the agreement exist because each
+    // site names its own ignored mixed flag; one helper needs none.
+    let copies: usize = [MPI, HDF5, HDF5_SESSION, MPI_SESSION]
+        .iter()
+        .map(|src| {
+            src.matches("_mixed_close").count()
+                + src.matches("_mixed_file_close").count()
+                + src.matches("_mixed_fapl_close").count()
+        })
+        .sum();
+    assert_eq!(
+        copies, 0,
+        "the close agreement and fail-stop check must live in one helper, found {copies} per-handle copies"
+    );
+}
+
+#[test]
+fn attribute_handles_are_acquired_in_one_helper() {
+    const HDF5: &str = include_str!("../src/hdf5_io.rs");
+
+    // #178: storing a `local_handle_phase` slot and converting the error with
+    // `attr_error` is one step, so the 13 hand-written copies are gone. The
+    // helper owns the only remaining store-and-fail sequence.
+    let stores = HDF5.matches("attr_error(comm, handles, error)").count();
+    assert!(
+        stores <= 1,
+        "attribute handle acquisition must funnel through one helper, found {stores} copies"
+    );
+}
+
+#[test]
+fn extra_axis_reversal_is_shared() {
+    const MPI: &str = include_str!("../src/mpi_io.rs");
+    const HDF5: &str = include_str!("../src/hdf5_io.rs");
+    const SERIAL: &str = include_str!("../src/serial_hdf5.rs");
+    const TREE: &str = include_str!("../src/hdf5_io/session/tree.rs");
+    const CATALOG: &str = include_str!("../src/catalog.rs");
+    const FORMAT: &str = include_str!("../src/format.rs");
+
+    // #175: the MPI subarray, parallel HDF5 dataspace, serial HDF5 dataspace,
+    // catalog and session catalog order the logical axes through the same
+    // helper instead of each reversing the extra axes themselves.
+    for (file, src) in [
+        ("mpi_io.rs", MPI),
+        ("hdf5_io.rs", HDF5),
+        ("serial_hdf5.rs", SERIAL),
+        ("hdf5_io/session/tree.rs", TREE),
+        ("catalog.rs", CATALOG),
+    ] {
+        for (index, line) in src.lines().enumerate() {
+            assert!(
+                !(line.contains("rev()") && line.contains("extra")),
+                "{file}:{}: reverse the shared logical-axis helper instead: {line}",
+                index + 1
+            );
+        }
+    }
+    assert!(
+        FORMAT.contains("rev()"),
+        "format.rs must own the reversed logical-axis order"
+    );
+}
+
+#[test]
+fn collection_payload_checks_take_an_explicit_kind() {
+    const COLLECTIONS: &str = include_str!("../src/collections.rs");
+
+    // #177: the payload limit check must not classify its caller by the
+    // operation id, so adding a named or read operation cannot miss a limit.
+    let fns = top_level_fns(COLLECTIONS);
+    let check = item(&fns, "check_mpi_global_payload");
+    assert!(
+        !check.contains("matches!(operation"),
+        "check_mpi_global_payload must take an explicit kind instead of matching operation ids"
+    );
+}
+
+#[test]
+fn hdf5_metadata_mismatch_uses_one_gated_agreement() {
+    const HDF5: &str = include_str!("../src/hdf5_io.rs");
+
+    // #180: a metadata check that agrees its local boolean and then decides
+    // `MetadataMismatch` in place makes the false rank and the true rank return
+    // different public variants. Every such decision must go through one gate
+    // that agrees both directions (mixed included) before the mismatch.
+    let divergent: Vec<String> = top_level_fns(HDF5)
+        .into_iter()
+        .filter(|(_, body)| {
+            body.contains("agree_phase(") && body.contains("IoError::MetadataMismatch")
+        })
+        .map(|(name, _)| name)
+        .collect();
+    assert!(
+        divergent.is_empty(),
+        "metadata mismatch decisions must not be decided beside a bare agree_phase; still local in {divergent:?}"
+    );
+
+    // The gate itself must see both min and max, so a mixed result is a
+    // `MetadataMismatch` on every rank instead of `CollectivePrecondition` on
+    // the ranks whose local check passed. A rank carrying its own local error
+    // (for example `IncompleteFile`) must not split the mixed result either.
+    let gates: Vec<(String, String)> = top_level_fns(HDF5)
+        .into_iter()
+        .filter(|(_, body)| {
+            body.contains("collective_state(") && body.contains("IoError::MetadataMismatch")
+        })
+        .collect();
+    assert!(
+        !gates.is_empty(),
+        "one metadata gate must turn a mixed agreement into MetadataMismatch on every rank"
+    );
+    for (name, body) in &gates {
+        let body = without_line_comments(body);
+        assert!(
+            body.contains(", mixed)")
+                || body.contains(", mixed ")
+                || body.contains("mixed)")
+                || body.contains("mixed {"),
+            "{name} must retain the mixed flag from collective_state"
+        );
+        assert!(
+            !body.contains("_mixed"),
+            "{name} must decide from the mixed flag, not discard it"
+        );
+        assert!(
+            body.contains("if mixed") || body.contains("mixed =>") || body.contains("mixed {"),
+            "{name} must branch on the mixed result before falling back to a local error"
+        );
+        let mixed_branch = body
+            .find("if mixed")
+            .or_else(|| body.find("mixed =>"))
+            .unwrap_or(0);
+        let local_error = body.find("error.unwrap_or").unwrap_or(body.len());
+        let mismatch = body.find("MetadataMismatch").unwrap_or(body.len());
+        assert!(
+            mixed_branch < mismatch && mismatch < local_error,
+            "{name} must return MetadataMismatch for a mixed result before using a local error"
+        );
+    }
+}
+
+#[test]
+fn payload_byte_transfers_share_one_native_helper() {
+    const FFI: &str = include_str!("../src/ffi.rs");
+
+    // #186: count conversion, status initialization and byte_transfer_result
+    // belong to one helper; the four payload calls only pick the MPI entry
+    // point. The empty-slice pointer rule then cannot differ between them.
+    let fns = top_level_fns(FFI);
+    let payload = [
+        "file_write_all",
+        "file_write_independent",
+        "file_read_independent",
+        "file_read_all",
+    ];
+    for name in payload {
+        let body = item(&fns, name);
+        for token in [
+            "MaybeUninit",
+            "byte_transfer_result(",
+            "ffi::MPI_File_write",
+            "ffi::MPI_File_read",
+        ] {
+            assert!(
+                !body.contains(token),
+                "`{name}` must delegate its native byte transfer instead of owning `{token}`"
+            );
+        }
+    }
+    let bodies: Vec<&str> = payload.iter().map(|name| item(&fns, name)).collect();
+    let shared: Vec<String> = fns
+        .iter()
+        .map(|(name, _)| name.clone())
+        .filter(|candidate| {
+            !payload.contains(&candidate.as_str())
+                && bodies
+                    .iter()
+                    .all(|body| body.contains(&format!("{candidate}(")))
+        })
+        .collect();
+    assert_eq!(
+        shared.len(),
+        1,
+        "the four payload transfers must share exactly one native helper, found {shared:?}"
+    );
+}
+
+#[test]
+fn single_value_agreements_and_file_size_mismatch_are_shared() {
+    const OPTIONS: &str = include_str!("../src/options.rs");
+    const NAMED: &str = include_str!("../src/named_mpi.rs");
+    const MPI: &str = include_str!("../src/mpi_io.rs");
+
+    // #187: the hand-written min/max pairs for a single value are replaced by
+    // the existing `agree_values`, whose two all-reduces and comparison rule
+    // stay unchanged.
+    for (file, src, marker) in [
+        (
+            "options.rs",
+            OPTIONS,
+            "comm.all_reduce_into(&length, &mut max",
+        ),
+        (
+            "named_mpi.rs",
+            NAMED,
+            "comm.all_reduce_into(&local_size, &mut max_size",
+        ),
+        (
+            "mpi_io.rs",
+            MPI,
+            "comm.all_reduce_into(&file_size, &mut maximum_size",
+        ),
+    ] {
+        assert!(
+            !src.contains(marker),
+            "{file} must agree a single value through the shared helper instead of `{marker}`"
+        );
+        assert!(
+            src.contains("agree_values("),
+            "{file} must use the shared single-value agreement"
+        );
+    }
+
+    // The triage decision: the v1 reason is the public contract, so a named
+    // file whose size differs between ranks reports the same variant instead
+    // of `CollectiveDescriptorMismatch`.
+    assert!(
+        MPI.contains("reason: \"file size differs between ranks\""),
+        "the v1 reader keeps the file-size mismatch reason"
+    );
+    assert!(
+        NAMED.contains("reason: \"file size differs between ranks\""),
+        "the named scanner must report a file-size mismatch with the v1 reason"
+    );
+}
+
+#[test]
+fn shape_and_permutation_predicates_are_shared() {
+    const MPI: &str = include_str!("../src/mpi_io.rs");
+    const SCHEMA: &str = include_str!("../src/hdf5_schema.rs");
+    const FORMAT: &str = include_str!("../src/format.rs");
+
+    // #188: one non-empty, product-fits-u64 shape predicate in the unchanged
+    // feature-independent module; the MPI v1 reader and the HDF5 metadata
+    // readers must not each carry their own copy.
+    let shape = ".try_fold(1u64, |product, value| product.checked_mul(value))";
+    let shapes: usize = [MPI, SCHEMA, FORMAT]
+        .iter()
+        .map(|src| src.matches(shape).count())
+        .sum();
+    assert_eq!(
+        shapes, 1,
+        "the global-shape acceptance predicate must be defined once, found {shapes} copies"
+    );
+    assert!(
+        FORMAT.contains(shape),
+        "the shared shape predicate belongs in format.rs"
+    );
+
+    // The axis-permutation rule is likewise one implementation.
+    let permutations: usize = [MPI, SCHEMA, FORMAT]
+        .iter()
+        .map(|src| src.matches("seen[index] = true").count())
+        .sum();
+    assert_eq!(
+        permutations, 1,
+        "the axis-permutation acceptance predicate must be defined once, found {permutations} copies"
+    );
+    assert!(
+        FORMAT.contains("seen[index] = true"),
+        "the shared permutation predicate belongs in format.rs"
+    );
+}
+
+#[test]
+fn hdf5_agreement_state_is_one_enum_not_settings_flags() {
+    const HDF5: &str = include_str!("../src/hdf5_io.rs");
+
+    // #191: the three reachable descriptor/options states live in one enum.
+    // Restoring either bool as a second source would let a new entry point
+    // skip a collective by choosing the wrong flag combination.
+    for field in ["descriptor_agreed: bool", "options_agreed: bool"] {
+        assert!(
+            !HDF5.contains(field),
+            "Hdf5Settings must not keep a second `{field}` agreement source"
+        );
+    }
+    assert_eq!(
+        HDF5.matches("pub(crate) enum Agreement").count(),
+        1,
+        "the agreement state must have one enum definition"
+    );
+    for variant in ["Fresh,", "Descriptor,", "DescriptorAndOptions,"] {
+        assert!(
+            HDF5.contains(variant),
+            "the agreement enum must keep its `{}` state",
+            variant.trim_end_matches(',')
+        );
+    }
+    assert!(
+        HDF5.contains("pub agreement: Agreement"),
+        "Hdf5Settings must carry the agreement enum, not loose booleans"
+    );
+    for stale in ["settings.descriptor_agreed", "settings.options_agreed"] {
+        assert!(
+            !HDF5.contains(stale),
+            "call sites must read the agreement enum instead of `{stale}`"
+        );
+    }
+}
+
+#[test]
+fn session_open_agrees_the_path_once() {
+    const SESSION: &str = include_str!("../src/hdf5_io/session.rs");
+    const HDF5: &str = include_str!("../src/hdf5_io.rs");
+    const CATALOG: &str = include_str!("../src/catalog.rs");
+    const MPI: &str = include_str!("../src/mpi_io.rs");
+
+    // #189: the session open converted and agreed the path itself and then
+    // called `path_cstring`, which repeated the conversion and the content
+    // agreement. One open must agree the path content once, and the external
+    // file name keeps the descriptor bound (64 KiB), not the tree MAX_PATH.
+    let open = method_body(SESSION, "open");
+    assert!(
+        !open.contains("agree_bytes(") && !open.contains("agree_path_content("),
+        "session open must not agree the path content a second time"
+    );
+    assert_eq!(
+        open.matches("path_cstring(").count(),
+        1,
+        "session open must use the shared path conversion exactly once"
+    );
+    assert!(
+        !open.contains("cfg(unix)") && !open.contains("path.as_os_str"),
+        "session open must not own its own path byte conversion"
+    );
+    assert!(
+        open.contains("\"session file path\""),
+        "the non-empty/NUL path agreement and its phase name stay in the session open"
+    );
+    assert!(
+        open.contains("MAX_DESCRIPTOR_BYTES")
+            && !open.contains("MAX_PATH")
+            && !SESSION.contains("fn agree_path_content"),
+        "the external session path must use the 64 KiB descriptor bound, not the tree MAX_PATH"
+    );
+
+    // `path_bytes` is the only byte conversion, and it is not duplicated in
+    // the HDF5 path helper.
+    assert_eq!(
+        MPI.matches("pub(crate) fn path_bytes").count(),
+        1,
+        "path_bytes must remain the one byte conversion"
+    );
+    assert!(
+        !HDF5.contains("path.as_os_str") && !HDF5.contains("cfg(unix)"),
+        "the HDF5 path helper must delegate its byte conversion to path_bytes"
+    );
+    assert!(
+        HDF5.contains("path_bytes("),
+        "the HDF5 path helper must call path_bytes"
+    );
+
+    // #189: the catalog path is agreed once end to end. `read_hdf5_catalog`
+    // already agrees the path before opening, so `inspect_catalog` must not
+    // repeat the content agreement; alternatively the catalog entry point may
+    // leave the path agreement to `inspect_catalog`. Either way, one content
+    // agreement remains.
+    let hdf5_fns = top_level_fns(HDF5);
+    let inspect = item(&hdf5_fns, "inspect_catalog");
+    let path_call = call_body(inspect, "path_cstring");
+    let arguments = path_call
+        .trim_end_matches(')')
+        .trim()
+        .trim_end_matches(',')
+        .trim();
+    let last_argument = arguments
+        .rsplit(',')
+        .next()
+        .expect("path_cstring arguments")
+        .trim();
+    let inspect_skips_content = last_argument == "true";
+    assert!(
+        last_argument == "true" || last_argument == "false",
+        "inspect_catalog must pass path_cstring its content_agreed argument: {path_call}"
+    );
+    let catalog_fns = top_level_fns(CATALOG);
+    let catalog_entry = item(&catalog_fns, "read_hdf5_catalog");
+    let content_agreements =
+        usize::from(catalog_entry.contains("agree_path(")) + usize::from(!inspect_skips_content);
+    assert_eq!(
+        content_agreements,
+        1,
+        "read_hdf5_catalog must agree the path content exactly once, found \
+         {content_agreements} (read_hdf5_catalog agree_path={}, inspect_catalog \
+         skips content={inspect_skips_content})",
+        catalog_entry.contains("agree_path(")
+    );
+}
+
+#[test]
+fn scalar_code_width_table_lives_in_format() {
+    const FORMAT: &str = include_str!("../src/format.rs");
+    const CATALOG: &str = include_str!("../src/catalog.rs");
+    const SCHEMA: &str = include_str!("../src/hdf5_schema.rs");
+
+    // #190: one code/width table. `ScalarType` and the HDF5 scalar selection
+    // must derive their values from it instead of carrying their own arms.
+    for arm in [
+        "Self::I8 => 1,",
+        "Self::ComplexF32 => 11,",
+        "Self::ComplexF32 => 8,",
+        "Self::ComplexF64 => 16,",
+    ] {
+        assert!(
+            !CATALOG.contains(arm),
+            "catalog.rs must derive `{arm}` from the shared table"
+        );
+    }
+    for arm in [
+        "11 => (*H5T_IEEE_F32LE, true, 8)",
+        "12 => (*H5T_IEEE_F64LE, true, 16)",
+    ] {
+        assert!(
+            !SCHEMA.contains(arm),
+            "hdf5_schema.rs must derive `{arm}` from the shared table"
+        );
+    }
+    assert!(
+        FORMAT.contains("Complex<f32>") && FORMAT.contains("Complex<f64>"),
+        "format.rs must own the scalar code/width table"
+    );
 }
 
 /// Leading crate-doc prose as paragraphs: leading blank lines and crate

@@ -3,13 +3,14 @@ use std::ops::Range;
 use std::path::Path;
 
 use hdf5_metno_sys::h5::hsize_t;
-use mpi::collective::{CommunicatorCollectives, SystemOperation};
+use mpi::collective::CommunicatorCollectives;
 use mpi::raw::AsRaw;
 use mpi::topology::Communicator;
 use pencil_array::{PencilArrayView, PencilArrayViewMut};
 
 #[cfg(test)]
 use crate::INCOMPLETE_MARKER;
+use crate::catalog::{DatasetInfo, ScalarType};
 use crate::ffi;
 use crate::ffi::hdf5 as native;
 use crate::format::{IoElement, ReadTarget, pack_view};
@@ -18,8 +19,8 @@ use crate::hdf5_schema::{
     combined_rank_in_range, metadata_acceptance, rank_in_range,
 };
 use crate::mpi_io::{
-    CommGuard, abort_unrecoverable, aggregate_cleanup_result, agree_phase, collective_state,
-    descriptor_agreement, duplicate_comm, first_error2, try_u64_values,
+    CommGuard, abort_unrecoverable, aggregate_cleanup_result, agree_phase, close_agreed,
+    collective_state, descriptor_agreement, duplicate_comm, first_error2, try_u64_values,
 };
 use crate::{
     COMMIT_MARKER, IoError, MAX_NAME, MAX_PROTOCOL_RANK, NamedIoError, OP_APPEND_HDF5_NAMED,
@@ -34,17 +35,51 @@ pub use session::{Hdf5FileSession, Hdf5SessionError};
 const OP_OPTIONS_WRITE_HDF5: u64 = 13;
 const OP_OPTIONS_READ_HDF5: u64 = 14;
 
+/// Stores one acquired attribute handle and turns a failed acquisition into the
+/// single attribute cleanup path.
+///
+/// Every attribute handle goes through this one store-and-fail sequence, so the
+/// handles closed on failure, the agreement count and the cleanup order cannot
+/// drift between the five attribute call sites.
+macro_rules! acquire {
+    ($comm:expr, $handles:expr, $field:ident, $call:expr, $phase:expr) => {{
+        let (slot, error) = local_handle_phase($comm, $call, $phase);
+        $handles.$field = slot;
+        match error {
+            Some(error) => return Err(attr_error($comm, &mut $handles, error)),
+            None => $handles.$field.expect("agreed attribute handle"),
+        }
+    }};
+}
+
+/// Which agreements a caller already completed before entering a HDF5 path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Agreement {
+    /// The caller agreed neither the descriptor nor the control rules.
+    Fresh,
+    /// The caller agreed the descriptor (including the path and name) only.
+    Descriptor,
+    /// The caller agreed the descriptor and the control rules.
+    DescriptorAndOptions,
+}
+
+impl Agreement {
+    fn descriptor_agreed(self) -> bool {
+        self != Self::Fresh
+    }
+
+    fn options_agreed(self) -> bool {
+        self == Self::DescriptorAndOptions
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Hdf5Settings<'a> {
     pub collective: bool,
     pub chunks: Option<&'a [usize]>,
     pub hints: &'a [(String, String)],
     pub explicit: bool,
-    /// The caller already agreed the control rules; only the named wrapper's
-    /// filter capability query and the dataset-level validation remain.
-    pub options_agreed: bool,
-    /// A collection hand-off already agreed the descriptor and decomposition.
-    pub descriptor_agreed: bool,
+    pub agreement: Agreement,
     pub shuffle: bool,
     pub deflate: Option<u8>,
 }
@@ -56,8 +91,7 @@ impl Default for Hdf5Settings<'_> {
             chunks: None,
             hints: &[],
             explicit: false,
-            options_agreed: false,
-            descriptor_agreed: false,
+            agreement: Agreement::Fresh,
             shuffle: false,
             deflate: None,
         }
@@ -65,36 +99,7 @@ impl Default for Hdf5Settings<'_> {
 }
 
 fn named_link<C: CommunicatorCollectives>(comm: &C, name: &str) -> Result<CString, NamedIoError> {
-    let valid = valid_name_bytes(name.as_bytes());
-    let n = name.len() as i64;
-    let mut lo = 0;
-    let mut hi = 0;
-    comm.all_reduce_into(&n, &mut lo, SystemOperation::min());
-    comm.all_reduce_into(&n, &mut hi, SystemOperation::max());
-    if lo != hi {
-        return Err(NamedIoError::Io(IoError::CollectiveDescriptorMismatch));
-    }
-    let ok = i32::from(valid);
-    let mut all_ok = 0;
-    comm.all_reduce_into(&ok, &mut all_ok, SystemOperation::min());
-    if all_ok == 0 {
-        return Err(NamedIoError::InvalidName);
-    }
-    let ranks = usize::try_from(comm.size())
-        .map_err(|_| NamedIoError::Io(IoError::SizeLimit { what: "MPI ranks" }))?;
-    let bytes_len = name
-        .len()
-        .checked_mul(ranks)
-        .ok_or(NamedIoError::Io(IoError::SizeLimit {
-            what: "named descriptor",
-        }))?;
-    if bytes_len > 64 * 1024 * 1024 {
-        return Err(IoError::SizeLimit {
-            what: "named descriptor allgather",
-        }
-        .into());
-    }
-    crate::mpi_io::agree_byte_content(comm, name.as_bytes())?;
+    crate::named_mpi::agree_name(comm, name)?;
     named_link_component(comm, name)
 }
 
@@ -142,9 +147,8 @@ fn named_dataset_link<const N: usize, const M: usize>(
     width: usize,
     name: &str,
     settings: Hdf5Settings<'_>,
-    agreed: bool,
 ) -> Result<CString, NamedIoError> {
-    if !agreed {
+    if !settings.agreement.descriptor_agreed() {
         descriptor_agreement(
             comm,
             path,
@@ -163,14 +167,9 @@ fn named_dataset_link<const N: usize, const M: usize>(
         }
     }
     if settings.explicit {
-        if agreed {
-            agree_filter_capability(comm, settings).map_err(NamedIoError::Io)?;
-        } else {
-            agree_named_options(comm, settings, N + extra.len(), width)
-                .map_err(NamedIoError::Io)?;
-        }
+        agree_named_options(comm, settings, N + extra.len(), width).map_err(NamedIoError::Io)?;
     }
-    if agreed {
+    if settings.agreement.descriptor_agreed() {
         named_link_component(comm, name)
     } else {
         named_link(comm, name)
@@ -253,7 +252,7 @@ where
     T: IoElement,
 {
     let comm = view.pencil().topology().communicator();
-    if !settings.descriptor_agreed {
+    if !settings.agreement.descriptor_agreed() {
         descriptor_agreement(
             comm,
             path.as_ref(),
@@ -267,37 +266,22 @@ where
             T::WIDTH,
         )?;
     }
-    let path = path_cstring(path.as_ref(), comm)?;
-    let packed_result = pack_view(&view);
-    let layout_result = build_layout(
-        view.pencil().global_shape(),
-        view.extra_shape().dimensions(),
-        &view.local_spatial_shape(),
-        view.pencil().local_ranges(),
-        view.len(),
-    );
-    let prep_error = first_error2(&packed_result, &layout_result);
-    if let Err(agreement) = agree_phase(comm, prep_error.is_none(), "HDF5 write preparation") {
-        return Err(prep_error.unwrap_or(agreement));
-    }
-    let mut packed = packed_result.expect("HDF5 preparation agreement established");
-    let layout = layout_result.expect("HDF5 preparation agreement established");
-    if settings.explicit && !settings.descriptor_agreed {
+    let path = path_cstring(
+        path.as_ref(),
+        comm,
+        "HDF5 path preparation",
+        crate::MAX_DESCRIPTOR_BYTES,
+        true,
+    )?;
+    let (mut packed, layout) = prepare_write(comm, &view)?;
+    if settings.explicit && !settings.agreement.descriptor_agreed() {
         crate::options::agree_decomposition(view.pencil())?;
     }
-    if !settings.options_agreed {
+    if !settings.agreement.options_agreed() {
         validate_options(comm, settings, layout.global.len(), T::WIDTH)?;
     }
 
-    let duplicate = duplicate_comm(comm)?;
-    let fapl = match prepare_hdf5_fapl(comm, duplicate.raw, settings.hints) {
-        Ok(fapl) => fapl,
-        Err(error) => return Err(cleanup_comm_only(comm, duplicate, error)),
-    };
-    let opened = match open_hdf5_mode(comm, fapl, &path, !update, update) {
-        Ok(file) => file,
-        Err(error) => return Err(cleanup_comm_only(comm, duplicate, error)),
-    };
+    let (duplicate, opened) = open_hdf5_comm(comm, &path, settings.hints, !update, update)?;
     let mut resources = Hdf5Resources::default();
 
     let group = match collective_handle_phase(
@@ -413,52 +397,31 @@ where
     S: AsRef<str>,
     T: IoElement,
 {
-    write_hdf5_named_with_options_inner(path, name, view, options.settings(), false)
+    write_hdf5_named_with_options_inner(path, name, view, options.settings())
 }
 
-/// Creates a named dataset with explicit controls.  `settings.options_agreed`
-/// skips the rule agreement and leaves the capability query to this layer.
+/// Creates a named dataset with explicit controls.  `settings.agreement`
+/// records which agreements the caller already performed.
 pub(crate) fn write_hdf5_named_with_options_inner<P, S, T, const N: usize, const M: usize>(
     path: P,
     name: S,
     view: PencilArrayView<'_, T, N, M>,
     settings: Hdf5Settings<'_>,
-    agreed: bool,
 ) -> Result<(), NamedIoError>
 where
     P: AsRef<Path>,
     S: AsRef<str>,
     T: IoElement,
 {
-    let comm = view.pencil().topology().communicator();
-    let link = named_dataset_link(
-        comm,
+    write_named_impl(
         path.as_ref(),
-        71,
-        view.pencil(),
-        view.extra_shape().dimensions(),
-        T::CODE,
-        T::WIDTH,
         name.as_ref(),
-        settings,
-        agreed,
-    )?;
-    write_hdf5_inner(
-        path,
         view,
-        false,
-        cstr(NAMED_GROUP),
-        &link,
-        false,
-        Some(name.as_ref().as_bytes()),
         71,
-        Hdf5Settings {
-            options_agreed: true,
-            descriptor_agreed: true,
-            ..settings
-        },
+        false,
+        false,
+        settings,
     )
-    .map_err(NamedIoError::Io)
 }
 
 pub(crate) fn write_named<T: IoElement, const N: usize, const M: usize>(
@@ -467,32 +430,60 @@ pub(crate) fn write_named<T: IoElement, const N: usize, const M: usize>(
     view: PencilArrayView<'_, T, N, M>,
     inject: bool,
 ) -> Result<(), NamedIoError> {
+    write_named_impl(
+        path,
+        name,
+        view,
+        OP_WRITE_HDF5_NAMED,
+        false,
+        inject,
+        Hdf5Settings::default(),
+    )
+}
+
+/// Shared named write path. The wrappers choose the operation word, whether
+/// the dataset is created or appended, the duplicate-name check, and settings.
+#[allow(clippy::too_many_arguments)]
+fn write_named_impl<T: IoElement, const N: usize, const M: usize>(
+    path: &Path,
+    name: &str,
+    view: PencilArrayView<'_, T, N, M>,
+    operation: u64,
+    append: bool,
+    inject: bool,
+    settings: Hdf5Settings<'_>,
+) -> Result<(), NamedIoError> {
     let comm = view.pencil().topology().communicator();
     let link = named_dataset_link(
         comm,
         path,
-        OP_WRITE_HDF5_NAMED,
+        operation,
         view.pencil(),
         view.extra_shape().dimensions(),
         T::CODE,
         T::WIDTH,
         name,
-        Hdf5Settings::default(),
-        false,
+        settings,
     )?;
-    let group = cstr(NAMED_GROUP);
+    if append {
+        check_named_absent(comm, path, &link, settings.hints)?;
+    }
     write_hdf5_inner(
         path,
         view,
         inject,
-        group,
+        cstr(NAMED_GROUP),
         &link,
-        false,
+        append,
         Some(name.as_bytes()),
-        OP_WRITE_HDF5_NAMED,
+        operation,
         Hdf5Settings {
-            descriptor_agreed: true,
-            ..Default::default()
+            agreement: if settings.explicit {
+                Agreement::DescriptorAndOptions
+            } else {
+                Agreement::Descriptor
+            },
+            ..settings
         },
     )
     .map_err(NamedIoError::Io)
@@ -504,16 +495,15 @@ fn check_named_absent(
     link: &CStr,
     hints: &[(String, String)],
 ) -> Result<(), NamedIoError> {
-    let pc = path_cstring(path, comm).map_err(NamedIoError::Io)?;
-    let dup = duplicate_comm(comm).map_err(NamedIoError::Io)?;
-    let fapl = match prepare_hdf5_fapl(comm, dup.raw, hints) {
-        Ok(fapl) => fapl,
-        Err(error) => return Err(NamedIoError::Io(cleanup_comm_only(comm, dup, error))),
-    };
-    let file = match open_hdf5_mode(comm, fapl, &pc, false, true) {
-        Ok(file) => file,
-        Err(error) => return Err(NamedIoError::Io(cleanup_comm_only(comm, dup, error))),
-    };
+    let pc = path_cstring(
+        path,
+        comm,
+        "HDF5 path preparation",
+        crate::MAX_DESCRIPTOR_BYTES,
+        true,
+    )
+    .map_err(NamedIoError::Io)?;
+    let (dup, file) = open_hdf5_comm(comm, &pc, hints, false, true).map_err(NamedIoError::Io)?;
     let group = match collective_handle_phase(
         comm,
         native::group_open(file, cstr(NAMED_GROUP)),
@@ -573,35 +563,15 @@ where
     S: AsRef<str>,
     T: IoElement,
 {
-    let comm = view.pencil().topology().communicator();
-    let link = named_dataset_link(
-        comm,
+    write_named_impl(
         path.as_ref(),
-        OP_APPEND_HDF5_NAMED,
-        view.pencil(),
-        view.extra_shape().dimensions(),
-        T::CODE,
-        T::WIDTH,
         name.as_ref(),
-        Hdf5Settings::default(),
-        false,
-    )?;
-    check_named_absent(comm, path.as_ref(), &link, &[])?;
-    write_hdf5_inner(
-        path,
         view,
-        false,
-        cstr(NAMED_GROUP),
-        &link,
-        true,
-        Some(name.as_ref().as_bytes()),
         OP_APPEND_HDF5_NAMED,
-        Hdf5Settings {
-            descriptor_agreed: true,
-            ..Default::default()
-        },
+        true,
+        false,
+        Hdf5Settings::default(),
     )
-    .map_err(NamedIoError::Io)
 }
 
 /// Appends a named HDF5 dataset using explicit native HDF5 controls.
@@ -616,53 +586,31 @@ where
     S: AsRef<str>,
     T: IoElement,
 {
-    append_hdf5_named_with_options_inner(path, name, view, options.settings(), false)
+    append_hdf5_named_with_options_inner(path, name, view, options.settings())
 }
 
-/// Appends a named dataset with explicit controls.  `settings.options_agreed`
-/// skips the rule agreement and leaves the capability query to this layer.
+/// Appends a named dataset with explicit controls.  `settings.agreement`
+/// records which agreements the caller already performed.
 pub(crate) fn append_hdf5_named_with_options_inner<P, S, T, const N: usize, const M: usize>(
     path: P,
     name: S,
     view: PencilArrayView<'_, T, N, M>,
     settings: Hdf5Settings<'_>,
-    agreed: bool,
 ) -> Result<(), NamedIoError>
 where
     P: AsRef<Path>,
     S: AsRef<str>,
     T: IoElement,
 {
-    let comm = view.pencil().topology().communicator();
-    let link = named_dataset_link(
-        comm,
+    write_named_impl(
         path.as_ref(),
-        72,
-        view.pencil(),
-        view.extra_shape().dimensions(),
-        T::CODE,
-        T::WIDTH,
         name.as_ref(),
-        settings,
-        agreed,
-    )?;
-    check_named_absent(comm, path.as_ref(), &link, settings.hints)?;
-    write_hdf5_inner(
-        path,
         view,
-        false,
-        cstr(NAMED_GROUP),
-        &link,
-        true,
-        Some(name.as_ref().as_bytes()),
         72,
-        Hdf5Settings {
-            options_agreed: true,
-            descriptor_agreed: true,
-            ..settings
-        },
+        true,
+        false,
+        settings,
     )
-    .map_err(NamedIoError::Io)
 }
 
 /// Reads a named dataset collectively without modifying the destination on failure.
@@ -685,34 +633,38 @@ pub(crate) fn read_named<T: IoElement, const N: usize, const M: usize>(
     view: PencilArrayViewMut<'_, T, N, M>,
     inject: bool,
 ) -> Result<(), NamedIoError> {
-    read_named_inner(
+    read_named_impl(
         path,
         name,
         ReadTarget::Single(view),
         inject,
         Hdf5Settings::default(),
+        OP_READ_HDF5_NAMED,
     )
 }
 
-fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
+/// Shared named read path. The wrappers choose the operation word and settings;
+/// the missing-dataset conversion lives here once.
+#[allow(clippy::too_many_arguments)]
+fn read_named_impl<T: IoElement, const N: usize, const M: usize>(
     path: &Path,
     name: &str,
     target: ReadTarget<'_, '_, T, N, M>,
     inject: bool,
     settings: Hdf5Settings<'_>,
+    operation: u64,
 ) -> Result<(), NamedIoError> {
     let comm = target.pencil().topology().communicator();
     let link = named_dataset_link(
         comm,
         path,
-        OP_READ_HDF5_NAMED,
+        operation,
         target.pencil(),
         target.extra(),
         T::CODE,
         T::WIDTH,
         name,
         settings,
-        false,
     )?;
     read_hdf5_inner(
         path,
@@ -721,9 +673,13 @@ fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
         cstr(NAMED_GROUP),
         &link,
         Some(name.as_bytes()),
-        OP_READ_HDF5_NAMED,
+        operation,
         Hdf5Settings {
-            descriptor_agreed: true,
+            agreement: if settings.explicit {
+                Agreement::DescriptorAndOptions
+            } else {
+                Agreement::Descriptor
+            },
             ..settings
         },
     )
@@ -753,54 +709,17 @@ where
         ReadTarget::Single(view),
         options.settings(),
         73,
-        false,
     )
 }
 
-/// Reads a named dataset with explicit controls.  `settings.options_agreed`
-/// skips the rule agreement and leaves the capability query to this layer.
 pub(crate) fn read_named_with_options<T: IoElement, const N: usize, const M: usize>(
     path: &Path,
     name: &str,
     target: ReadTarget<'_, '_, T, N, M>,
     settings: Hdf5Settings<'_>,
     operation: u64,
-    agreed: bool,
 ) -> Result<(), NamedIoError> {
-    let comm = target.pencil().topology().communicator();
-    let link = named_dataset_link(
-        comm,
-        path,
-        operation,
-        target.pencil(),
-        target.extra(),
-        T::CODE,
-        T::WIDTH,
-        name,
-        settings,
-        agreed,
-    )?;
-    let settings = Hdf5Settings {
-        options_agreed: true,
-        descriptor_agreed: true,
-        ..settings
-    };
-    read_hdf5_inner(
-        path,
-        target,
-        false,
-        cstr(NAMED_GROUP),
-        &link,
-        Some(name.as_bytes()),
-        operation,
-        settings,
-    )
-    .map_err(|error| match error {
-        IoError::MetadataMismatch {
-            field: "named dataset missing",
-        } => NamedIoError::NotFound,
-        other => NamedIoError::Io(other),
-    })
+    read_named_impl(path, name, target, false, settings, operation)
 }
 
 /// Writes a prepared HDF5 collection after its caller agreed the descriptor
@@ -823,7 +742,7 @@ where
         None,
         OP_WRITE_HDF5,
         Hdf5Settings {
-            descriptor_agreed: true,
+            agreement: Agreement::Descriptor,
             ..Default::default()
         },
     )
@@ -848,10 +767,7 @@ where
         false,
         None,
         OP_OPTIONS_WRITE_HDF5,
-        Hdf5Settings {
-            descriptor_agreed: true,
-            ..settings
-        },
+        settings,
     )
 }
 
@@ -864,13 +780,13 @@ where
     P: AsRef<Path>,
     T: IoElement,
 {
-    read_hdf5_target(path, ReadTarget::Single(view), false)
+    read_hdf5_target(path, ReadTarget::Single(view), Agreement::Fresh)
 }
 
 pub(crate) fn read_hdf5_target<P, T, const N: usize, const M: usize>(
     path: P,
     target: ReadTarget<'_, '_, T, N, M>,
-    descriptor_agreed: bool,
+    agreement: Agreement,
 ) -> Result<(), IoError>
 where
     P: AsRef<Path>,
@@ -885,7 +801,7 @@ where
         None,
         OP_READ_HDF5,
         Hdf5Settings {
-            descriptor_agreed,
+            agreement,
             ..Default::default()
         },
     )
@@ -895,7 +811,6 @@ pub(crate) fn read_hdf5_target_options<P, T, const N: usize, const M: usize>(
     path: P,
     target: ReadTarget<'_, '_, T, N, M>,
     settings: Hdf5Settings<'_>,
-    descriptor_agreed: bool,
 ) -> Result<(), IoError>
 where
     P: AsRef<Path>,
@@ -909,10 +824,7 @@ where
         cstr(DATASET_NAME),
         None,
         OP_OPTIONS_READ_HDF5,
-        Hdf5Settings {
-            descriptor_agreed,
-            ..settings
-        },
+        settings,
     )
 }
 
@@ -925,7 +837,7 @@ where
     P: AsRef<Path>,
     T: IoElement,
 {
-    read_hdf5_target_options(path, ReadTarget::Single(view), settings, false)
+    read_hdf5_target_options(path, ReadTarget::Single(view), settings)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -946,7 +858,7 @@ where
     // Take the reserved staging out before borrowing the target's metadata.
     let mut staging = target.take_staging();
     let comm = target.pencil().topology().communicator();
-    if !settings.descriptor_agreed {
+    if !settings.agreement.descriptor_agreed() {
         descriptor_agreement(
             comm,
             path.as_ref(),
@@ -960,52 +872,28 @@ where
             T::WIDTH,
         )?;
     }
-    let path = path_cstring(path.as_ref(), comm)?;
-    let layout_result = build_layout(
-        target.pencil().global_shape(),
+    let path = path_cstring(
+        path.as_ref(),
+        comm,
+        "HDF5 path preparation",
+        crate::MAX_DESCRIPTOR_BYTES,
+        true,
+    )?;
+    let layout = prepare_read_staging(
+        comm,
+        target.first(),
         target.extra(),
-        &target.local_spatial_shape(),
-        target.pencil().local_ranges(),
         target.len(),
-    );
-    let bytes = target
-        .len()
-        .checked_mul(T::WIDTH)
-        .ok_or(IoError::SizeLimit {
-            what: "HDF5 staging bytes",
-        });
-    let staging_result = match bytes {
-        Ok(bytes) => staging
-            .try_reserve_exact(bytes)
-            .map(|_| bytes)
-            .map_err(|_| IoError::AllocationFailed { requested: bytes }),
-        Err(error) => Err(error),
-    };
-    let prep_error = first_error2(&layout_result, &staging_result);
-    if let Err(agreement) = agree_phase(comm, prep_error.is_none(), "HDF5 read preparation") {
-        return Err(prep_error.unwrap_or(agreement));
-    }
-    let layout = layout_result.expect("HDF5 preparation agreement established");
-    staging.resize(
-        staging_result.expect("HDF5 preparation agreement established"),
-        0,
-    );
-    if settings.explicit && !settings.descriptor_agreed {
+        &mut staging,
+    )?;
+    if settings.explicit && !settings.agreement.descriptor_agreed() {
         crate::options::agree_decomposition(target.pencil())?;
     }
-    if !settings.options_agreed {
+    if !settings.agreement.options_agreed() {
         validate_options(comm, settings, layout.global.len(), T::WIDTH)?;
     }
 
-    let duplicate = duplicate_comm(comm)?;
-    let fapl = match prepare_hdf5_fapl(comm, duplicate.raw, settings.hints) {
-        Ok(fapl) => fapl,
-        Err(error) => return Err(cleanup_comm_only(comm, duplicate, error)),
-    };
-    let opened = match open_hdf5(comm, fapl, &path, false) {
-        Ok(file) => file,
-        Err(error) => return Err(cleanup_comm_only(comm, duplicate, error)),
-    };
+    let (duplicate, opened) = open_hdf5_comm(comm, &path, settings.hints, false, false)?;
     let mut resources = Hdf5Resources::default();
 
     let group = match collective_handle_phase(
@@ -1023,16 +911,8 @@ where
             return Err(cleanup_ready(comm, duplicate, opened, resources, error));
         }
         let present = exists.expect("named lookup agreed");
-        if agree_phase(comm, present, "HDF5 named presence").is_err() {
-            return Err(cleanup_ready(
-                comm,
-                duplicate,
-                opened,
-                resources,
-                IoError::MetadataMismatch {
-                    field: "named dataset missing",
-                },
-            ));
+        if let Err(error) = metadata_gate(comm, present, None, "named dataset missing") {
+            return Err(cleanup_ready(comm, duplicate, opened, resources, error));
         }
     }
     if let Err(error) = validate_and_open_dataset::<T, N, M>(
@@ -1111,7 +991,7 @@ where
 }
 
 #[derive(Debug, Default)]
-struct Hdf5Resources {
+pub(crate) struct Hdf5Resources {
     group: Option<native::Hid>,
     dataset: Option<native::Hid>,
     datatype: Option<native::Hid>,
@@ -1269,7 +1149,7 @@ fn agree_named_options(
     rank: usize,
     width: usize,
 ) -> Result<(), IoError> {
-    if settings.options_agreed {
+    if settings.agreement.options_agreed() {
         agree_filter_capability(comm, settings)
     } else {
         validate_options(comm, settings, rank, width)
@@ -1325,20 +1205,32 @@ fn cleanup_fapl(
     primary: IoError,
 ) -> IoError {
     let close_code = fapl.as_mut().map_or(0, native::plist_close);
-    let (all_closed, _mixed_close) = collective_state(comm, close_code >= 0);
-    if !all_closed {
-        abort_unrecoverable(comm.as_raw(), "H5Pclose unrecoverable native handle");
-    }
+    close_agreed(
+        comm,
+        close_code >= 0,
+        "H5Pclose unrecoverable native handle",
+    );
     primary
 }
 
-fn open_hdf5(
+/// Duplicates the communicator, builds the FAPL and opens the file, closing
+/// everything it owns on failure.
+fn open_hdf5_comm(
     comm: &mpi::topology::CartesianCommunicator,
-    fapl: native::Hid,
     path: &CString,
+    hints: &[(String, String)],
     write: bool,
-) -> Result<native::Hid, IoError> {
-    open_hdf5_mode(comm, fapl, path, write, false)
+    update: bool,
+) -> Result<(CommGuard, native::Hid), IoError> {
+    let duplicate = duplicate_comm(comm)?;
+    let fapl = match prepare_hdf5_fapl(comm, duplicate.raw, hints) {
+        Ok(fapl) => fapl,
+        Err(error) => return Err(cleanup_comm_only(comm, duplicate, error)),
+    };
+    match open_hdf5_mode(comm, fapl, path, write, update) {
+        Ok(file) => Ok((duplicate, file)),
+        Err(error) => Err(cleanup_comm_only(comm, duplicate, error)),
+    }
 }
 
 fn open_hdf5_mode(
@@ -1356,10 +1248,11 @@ fn open_hdf5_mode(
     // The FAPL is local and must be closed on every rank before any caller can
     // enter another HDF5 collective. Keep it retained until that agreement.
     let fapl_close = native::plist_close(&mut fapl);
-    let (all_fapls_closed, _mixed_fapl_close) = collective_state(comm, fapl_close >= 0);
-    if !all_fapls_closed {
-        abort_unrecoverable(comm.as_raw(), "H5Pclose unrecoverable native handle");
-    }
+    close_agreed(
+        comm,
+        fapl_close >= 0,
+        "H5Pclose unrecoverable native handle",
+    );
 
     let (all_succeeded, mixed) = collective_state(comm, result.is_ok());
     if mixed {
@@ -1607,11 +1500,7 @@ fn open_hyperslab_spaces(
 ) -> Result<(), IoError> {
     let file_result = native::dataset_space(resources.dataset.expect("dataset creation agreement"));
     let file_space = file_result.as_ref().ok().copied();
-    let mem_result = if layout.empty && !layout.global.contains(&0) {
-        native::dataspace_simple(&layout.global)
-    } else {
-        native::dataspace_simple(&layout.local)
-    };
+    let mem_result = layout.memory_dataspace();
     let mem_space = mem_result.as_ref().ok().copied();
     let space_error = file_result
         .as_ref()
@@ -1658,7 +1547,7 @@ fn write_payload_and_commit(
     // a genuinely zero-extent dataset (it reports an address overflow). All
     // ranks still reach the phase agreement and surrounding collective flush;
     // there is no payload operation to perform in this case.
-    let io_code = if layout.global.contains(&0) {
+    let io_code = if layout.has_zero_extent() {
         0
     } else {
         native::dataset_io(dataset, datatype, mem_space, file_space, xfer, packed, true)
@@ -1705,16 +1594,7 @@ fn validate_and_open_dataset<T: IoElement, const N: usize, const M: usize>(
     resources.dataset = Some(dataset);
     if let Some(expected) = expected_name {
         let actual = read_original_name(comm, dataset, "HDF5 original-name metadata read")?;
-        let ok = actual == expected;
-        if let Err(agreement) = agree_phase(comm, ok, "HDF5 original-name metadata") {
-            return Err(if ok {
-                agreement
-            } else {
-                IoError::MetadataMismatch {
-                    field: "original name",
-                }
-            });
-        }
+        metadata_gate(comm, actual == expected, None, "original name")?;
     }
 
     validate_read_metadata::<T, N, M>(comm, duplicate, dataset, pencil, extra_dims)?;
@@ -1738,12 +1618,7 @@ fn validate_and_open_dataset<T: IoElement, const N: usize, const M: usize>(
             .unwrap_or(agreement));
     }
     let type_ok = type_result.expect("datatype validation query agreement");
-    collective_bool(comm, type_ok, "HDF5 datatype validation")?;
-    if !type_ok {
-        return Err(IoError::MetadataMismatch {
-            field: "dataset datatype",
-        });
-    }
+    metadata_gate(comm, type_ok, None, "dataset datatype")?;
 
     let (file_space, error) = local_handle_phase(
         comm,
@@ -1764,18 +1639,9 @@ fn validate_and_open_dataset<T: IoElement, const N: usize, const M: usize>(
             .unwrap_or(agreement));
     }
     let shape_ok = shape_result.expect("dataset dimensions agreement") == layout.global;
-    collective_bool(comm, shape_ok, "HDF5 dataset dimensions")?;
-    if !shape_ok {
-        return Err(IoError::MetadataMismatch {
-            field: "dataset dimensions",
-        });
-    }
+    metadata_gate(comm, shape_ok, None, "dataset dimensions")?;
 
-    let mem_result = if layout.empty && !layout.global.contains(&0) {
-        native::dataspace_simple(&layout.global)
-    } else {
-        native::dataspace_simple(&layout.local)
-    };
+    let mem_result = layout.memory_dataspace();
     let (mem_space, error) = local_handle_phase(comm, mem_result, "HDF5 read memory space");
     resources.mem_space = mem_space;
     if let Some(error) = error {
@@ -1802,7 +1668,7 @@ fn read_payload(
     let xfer = resources.xfer.expect("transfer-property agreement");
     // See the write-side zero-extent guard above. The branch is descriptor
     // identical on every rank, while the phase agreement remains collective.
-    let io_code = if layout.global.contains(&0) {
+    let io_code = if layout.has_zero_extent() {
         0
     } else {
         native::dataset_io(
@@ -1903,17 +1769,14 @@ fn write_original_name(
     bytes.push(0);
     let size = bytes.len();
     let mut handles = AttrHandles::default();
-    let (datatype, error) =
-        local_handle_phase(comm, native::type_create_string(size, abort_comm), phase);
-    handles.datatype = datatype;
-    if let Some(error) = error {
-        return Err(attr_error(comm, handles, error));
-    }
-    let (space, error) = local_handle_phase(comm, native::dataspace_scalar(), phase);
-    handles.space = space;
-    if let Some(error) = error {
-        return Err(attr_error(comm, handles, error));
-    }
+    acquire!(
+        comm,
+        handles,
+        datatype,
+        native::type_create_string(size, abort_comm),
+        phase
+    );
+    acquire!(comm, handles, space, native::dataspace_scalar(), phase);
     let attr = collective_handle_phase(
         comm,
         native::attr_create(
@@ -1926,7 +1789,7 @@ fn write_original_name(
     );
     handles.attr = match attr {
         Ok(attr) => Some(attr),
-        Err(error) => return Err(attr_error(comm, handles, error)),
+        Err(error) => return Err(attr_error(comm, &mut handles, error)),
     };
     let code = native::attr_write(
         handles.attr.expect("name attribute"),
@@ -1936,7 +1799,7 @@ fn write_original_name(
     if let Err(agreement) = agree_phase(comm, code >= 0, phase) {
         return Err(attr_error(
             comm,
-            handles,
+            &mut handles,
             if code < 0 {
                 hdf5_error("H5Awrite", code)
             } else {
@@ -1944,7 +1807,7 @@ fn write_original_name(
             },
         ));
     }
-    finish_attr_handles(comm, handles);
+    finish_attr_handles(comm, &mut handles);
     Ok(())
 }
 
@@ -1954,23 +1817,17 @@ fn read_original_name(
     phase: &'static str,
 ) -> Result<Vec<u8>, IoError> {
     let mut handles = AttrHandles::default();
-    let (attr, error) = local_handle_phase(comm, native::attr_open(object, cstr(NAME_ATTR)), phase);
-    handles.attr = attr;
-    if let Some(error) = error {
-        return Err(attr_error(comm, handles, error));
-    }
+    acquire!(
+        comm,
+        handles,
+        attr,
+        native::attr_open(object, cstr(NAME_ATTR)),
+        phase
+    );
     let attr = handles.attr.expect("name attribute");
-    let (datatype, error) = local_handle_phase(comm, native::attr_type(attr), phase);
-    handles.datatype = datatype;
-    if let Some(error) = error {
-        return Err(attr_error(comm, handles, error));
-    }
+    acquire!(comm, handles, datatype, native::attr_type(attr), phase);
     let datatype = handles.datatype.expect("name datatype");
-    let (space, error) = local_handle_phase(comm, native::attr_space(attr), phase);
-    handles.space = space;
-    if let Some(error) = error {
-        return Err(attr_error(comm, handles, error));
-    }
+    acquire!(comm, handles, space, native::attr_space(attr), phase);
     let space = handles.space.expect("name space");
     let shape = native::attr_shape(space);
     let size = native::type_size(datatype);
@@ -1980,7 +1837,7 @@ fn read_original_name(
     if let Err(agreement) = agree_phase(comm, size.is_ok() && valid, phase) {
         return Err(attr_error(
             comm,
-            handles,
+            &mut handles,
             size.err()
                 .map(|code| hdf5_error("HDF5 name type", code))
                 .unwrap_or(agreement),
@@ -1988,22 +1845,14 @@ fn read_original_name(
     }
     let size = size.expect("name size agreement");
     let mut bytes = Vec::new();
-    let allocation = bytes
-        .try_reserve_exact(size)
-        .map_err(|_| IoError::AllocationFailed { requested: size });
-    if let Err(agreement) = agree_phase(comm, allocation.is_ok(), phase) {
-        return Err(attr_error(
-            comm,
-            handles,
-            allocation.err().unwrap_or(agreement),
-        ));
+    if let Err(error) = crate::mpi_io::reserve_agreed(comm, &mut bytes, size, phase) {
+        return Err(attr_error(comm, &mut handles, error));
     }
-    bytes.resize(size, 0);
     let code = native::attr_read(attr, datatype, &mut bytes);
     if let Err(agreement) = agree_phase(comm, code >= 0, phase) {
         return Err(attr_error(
             comm,
-            handles,
+            &mut handles,
             if code < 0 {
                 hdf5_error("H5Aread", code)
             } else {
@@ -2012,21 +1861,11 @@ fn read_original_name(
         ));
     }
     let valid = bytes.last() == Some(&0);
-    if let Err(agreement) = agree_phase(comm, valid, phase) {
-        return Err(attr_error(
-            comm,
-            handles,
-            if valid {
-                agreement
-            } else {
-                IoError::MetadataMismatch {
-                    field: "original name",
-                }
-            },
-        ));
+    if let Err(error) = metadata_gate(comm, valid, None, "original name") {
+        return Err(attr_error(comm, &mut handles, error));
     }
     bytes.pop();
-    finish_attr_handles(comm, handles);
+    finish_attr_handles(comm, &mut handles);
     Ok(bytes)
 }
 
@@ -2051,15 +1890,13 @@ fn write_attr_u64(
         return Err(IoError::InvalidInput("HDF5 attributes cannot be empty"));
     }
     let mut handles = AttrHandles::default();
-    let (datatype, error) = local_handle_phase(
+    acquire!(
         comm,
+        handles,
+        datatype,
         native::type_copy(*hdf5_metno::globals::H5T_STD_U64LE),
-        phase,
+        phase
     );
-    handles.datatype = datatype;
-    if let Some(error) = error {
-        return Err(attr_error(comm, handles, error));
-    }
     let datatype = handles.datatype.expect("attribute datatype agreement");
 
     let space_result = if values.len() == 1 {
@@ -2070,11 +1907,7 @@ fn write_attr_u64(
             Err(_) => Err(-1),
         }
     };
-    let (space, error) = local_handle_phase(comm, space_result, phase);
-    handles.space = space;
-    if let Some(error) = error {
-        return Err(attr_error(comm, handles, error));
-    }
+    acquire!(comm, handles, space, space_result, phase);
     let space = handles.space.expect("attribute dataspace agreement");
 
     let attr = match collective_handle_phase(
@@ -2083,7 +1916,7 @@ fn write_attr_u64(
         phase,
     ) {
         Ok(attr) => attr,
-        Err(error) => return Err(attr_error(comm, handles, error)),
+        Err(error) => return Err(attr_error(comm, &mut handles, error)),
     };
     handles.attr = Some(attr);
 
@@ -2102,7 +1935,7 @@ fn write_attr_u64(
     if let Err(agreement) = agree_phase(comm, allocation.is_ok(), "HDF5 attribute allocation") {
         return Err(attr_error(
             comm,
-            handles,
+            &mut handles,
             allocation.err().unwrap_or(agreement),
         ));
     }
@@ -2118,7 +1951,7 @@ fn write_attr_u64(
     if let Err(agreement) = agree_phase(comm, code >= 0, "HDF5 attribute write") {
         return Err(attr_error(
             comm,
-            handles,
+            &mut handles,
             if code < 0 {
                 hdf5_error("H5Awrite", code)
             } else {
@@ -2126,7 +1959,7 @@ fn write_attr_u64(
             },
         ));
     }
-    finish_attr_handles(comm, handles);
+    finish_attr_handles(comm, &mut handles);
     Ok(())
 }
 
@@ -2137,24 +1970,20 @@ fn write_existing_attr(
     value: u64,
 ) -> Result<(), IoError> {
     let mut handles = AttrHandles::default();
-    let (attr, error) = local_handle_phase(
+    acquire!(
         comm,
+        handles,
+        attr,
         native::attr_open(object, name),
-        "HDF5 commit marker open",
+        "HDF5 commit marker open"
     );
-    handles.attr = attr;
-    if let Some(error) = error {
-        return Err(attr_error(comm, handles, error));
-    }
-    let (datatype, error) = local_handle_phase(
+    acquire!(
         comm,
+        handles,
+        datatype,
         native::type_copy(*hdf5_metno::globals::H5T_STD_U64LE),
-        "HDF5 commit marker datatype",
+        "HDF5 commit marker datatype"
     );
-    handles.datatype = datatype;
-    if let Some(error) = error {
-        return Err(attr_error(comm, handles, error));
-    }
     let code = native::attr_write(
         handles.attr.expect("commit attribute agreement"),
         handles.datatype.expect("commit datatype agreement"),
@@ -2163,7 +1992,7 @@ fn write_existing_attr(
     if let Err(agreement) = agree_phase(comm, code >= 0, "HDF5 commit marker write") {
         return Err(attr_error(
             comm,
-            handles,
+            &mut handles,
             if code < 0 {
                 hdf5_error("H5Awrite", code)
             } else {
@@ -2171,7 +2000,7 @@ fn write_existing_attr(
             },
         ));
     }
-    finish_attr_handles(comm, handles);
+    finish_attr_handles(comm, &mut handles);
     Ok(())
 }
 
@@ -2185,14 +2014,14 @@ struct AttrHandles {
 
 fn attr_error(
     comm: &mpi::topology::CartesianCommunicator,
-    handles: AttrHandles,
+    handles: &mut AttrHandles,
     primary: IoError,
 ) -> IoError {
     finish_attr_handles(comm, handles);
     primary
 }
 
-fn finish_attr_handles(comm: &mpi::topology::CartesianCommunicator, mut handles: AttrHandles) {
+fn finish_attr_handles(comm: &mpi::topology::CartesianCommunicator, handles: &mut AttrHandles) {
     close_optional(
         comm,
         &mut handles.memory,
@@ -2266,29 +2095,23 @@ fn validate_read_metadata<T: IoElement, const N: usize, const M: usize>(
         Err(MetadataIssue::Shape) => unreachable!("shape was not checked"),
     };
     let scalar_ok = metadata_ok && commit_result.is_ok();
-    if let Err(agreement) = agree_phase(comm, scalar_ok, "HDF5 scalar metadata validation") {
-        return Err(if !metadata_ok {
-            IoError::MetadataMismatch {
-                field: "version, rank, or type",
-            }
-        } else {
-            commit_result.err().unwrap_or(agreement)
-        });
-    }
+    let scalar_error = if metadata_ok {
+        commit_result.err()
+    } else {
+        None
+    };
+    metadata_gate(comm, scalar_ok, scalar_error, "version, rank, or type")?;
 
     let extra = if Attribute::ExtraShape.present(extra_rank[0] as usize) {
         read_attr(Attribute::ExtraShape, "HDF5 extra shape metadata")?
     } else {
-        if attribute_exists_phase(
+        attribute_absent_phase(
             comm,
             dataset,
             Attribute::ExtraShape.name(),
             "HDF5 zero-extra metadata",
-        )? {
-            return Err(IoError::MetadataMismatch {
-                field: "extra shape",
-            });
-        }
+            "extra shape",
+        )?;
         Vec::new()
     };
     let global = read_attr(Attribute::GlobalShape, "HDF5 global shape metadata")?;
@@ -2311,16 +2134,47 @@ fn validate_read_metadata<T: IoElement, const N: usize, const M: usize>(
         }),
     )
     .is_ok();
-    if let Err(agreement) = agree_phase(comm, metadata_ok, "HDF5 shape metadata validation") {
-        return Err(if metadata_ok {
-            agreement
-        } else {
-            IoError::MetadataMismatch {
-                field: "shape or writer provenance",
-            }
-        });
-    }
+    metadata_gate(comm, metadata_ok, None, "shape or writer provenance")?;
     Ok(())
+}
+
+/// Reports metadata that every rank already agreed must be absent.
+///
+/// The presence check is collective, so the decision itself adds no agreement;
+/// keeping the variant in one helper keeps an agreed-present attribute from
+/// being reported as a per-rank disagreement.
+fn unexpected_metadata(field: &'static str) -> IoError {
+    IoError::MetadataMismatch { field }
+}
+
+/// Classifies one attribute dataspace against the expected and maximum lengths.
+///
+/// `H5S_NULL` also reports rank zero but carries no value, so only an
+/// `H5S_SCALAR` dataspace stands for a one-element attribute.
+fn attribute_length(
+    space: native::Hid,
+    shape: &[hsize_t],
+    expected_len: Option<usize>,
+    max_len: usize,
+) -> Result<usize, IoError> {
+    let length = if shape.is_empty() {
+        if native::space_is_scalar(space) {
+            Ok(1usize)
+        } else {
+            Err(unexpected_metadata("HDF5 attribute type or shape"))
+        }
+    } else if shape.len() == 1 {
+        usize::try_from(shape[0]).map_err(|_| IoError::InvalidFile {
+            reason: "HDF5 attribute length",
+        })
+    } else {
+        Err(unexpected_metadata("HDF5 attribute type or shape"))
+    }?;
+    if length <= max_len && expected_len.is_none_or(|expected| expected == length) {
+        Ok(length)
+    } else {
+        Err(unexpected_metadata("HDF5 attribute type or shape"))
+    }
 }
 
 fn read_attr_phase(
@@ -2340,32 +2194,19 @@ fn read_attr_phase(
             .unwrap_or(agreement));
     }
     let exists = exists_result.expect("attribute-exists agreement");
-    collective_bool(comm, exists, phase)?;
-    if !exists {
-        return Err(IoError::MetadataMismatch {
-            field: "missing HDF5 attribute",
-        });
-    }
+    metadata_gate(comm, exists, None, "missing HDF5 attribute")?;
 
     let mut handles = AttrHandles::default();
-    let (attr, error) = local_handle_phase(comm, native::attr_open(object, name), phase);
-    handles.attr = attr;
-    if let Some(error) = error {
-        return Err(attr_error(comm, handles, error));
-    }
+    acquire!(comm, handles, attr, native::attr_open(object, name), phase);
     let attr = handles.attr.expect("attribute-open agreement");
 
-    let (datatype, error) = local_handle_phase(comm, native::attr_type(attr), phase);
-    handles.datatype = datatype;
-    if let Some(error) = error {
-        return Err(attr_error(comm, handles, error));
-    }
+    acquire!(comm, handles, datatype, native::attr_type(attr), phase);
     let datatype = handles.datatype.expect("attribute-type agreement");
     let type_result = native::type_matches(datatype, 8, 8, duplicate);
     if let Err(agreement) = agree_phase(comm, type_result.is_ok(), phase) {
         return Err(attr_error(
             comm,
-            handles,
+            &mut handles,
             type_result
                 .err()
                 .map(|code| hdf5_error("HDF5 attribute type validation", code))
@@ -2373,30 +2214,17 @@ fn read_attr_phase(
         ));
     }
     let type_ok = type_result.expect("attribute type validation agreement");
-    if let Err(agreement) = collective_bool(comm, type_ok, phase) {
-        return Err(attr_error(comm, handles, agreement));
-    }
-    if !type_ok {
-        return Err(attr_error(
-            comm,
-            handles,
-            IoError::MetadataMismatch {
-                field: "HDF5 attribute type or shape",
-            },
-        ));
+    if let Err(error) = metadata_gate(comm, type_ok, None, "HDF5 attribute type or shape") {
+        return Err(attr_error(comm, &mut handles, error));
     }
 
-    let (space, error) = local_handle_phase(comm, native::attr_space(attr), phase);
-    handles.space = space;
-    if let Some(error) = error {
-        return Err(attr_error(comm, handles, error));
-    }
+    acquire!(comm, handles, space, native::attr_space(attr), phase);
     let space = handles.space.expect("attribute-space agreement");
     let shape_result = native::attr_shape(space);
     if let Err(agreement) = agree_phase(comm, shape_result.is_ok(), phase) {
         return Err(attr_error(
             comm,
-            handles,
+            &mut handles,
             shape_result
                 .err()
                 .map(|code| hdf5_error("H5Sget_simple_extent_dims", code))
@@ -2404,40 +2232,14 @@ fn read_attr_phase(
         ));
     }
     let shape = shape_result.expect("attribute shape agreement");
-    let length_result = if shape.is_empty() {
-        // `H5S_NULL` also reports rank zero, but it carries no value; only an
-        // `H5S_SCALAR` dataspace stands for a one-element attribute.
-        if native::space_is_scalar(space) {
-            Ok(1usize)
-        } else {
-            Err(IoError::MetadataMismatch {
-                field: "HDF5 attribute type or shape",
-            })
-        }
-    } else if shape.len() == 1 {
-        usize::try_from(shape[0]).map_err(|_| IoError::InvalidFile {
-            reason: "HDF5 attribute length",
-        })
-    } else {
-        Err(IoError::MetadataMismatch {
-            field: "HDF5 attribute type or shape",
-        })
-    };
-    let length_result = length_result.and_then(|length| {
-        if length <= max_len && expected_len.is_none_or(|expected| expected == length) {
-            Ok(length)
-        } else {
-            Err(IoError::MetadataMismatch {
-                field: "HDF5 attribute type or shape",
-            })
-        }
-    });
-    if let Err(agreement) = agree_phase(comm, length_result.is_ok(), phase) {
-        return Err(attr_error(
-            comm,
-            handles,
-            length_result.err().unwrap_or(agreement),
-        ));
+    let length_result = attribute_length(space, &shape, expected_len, max_len);
+    if let Err(error) = metadata_gate(
+        comm,
+        length_result.is_ok(),
+        length_result.as_ref().err().cloned(),
+        "HDF5 attribute type or shape",
+    ) {
+        return Err(attr_error(comm, &mut handles, error));
     }
     let length = length_result.expect("attribute length agreement");
     let byte_len = length.checked_mul(8).ok_or(IoError::SizeLimit {
@@ -2457,27 +2259,25 @@ fn read_attr_phase(
     if let Err(agreement) = agree_phase(comm, allocation.is_ok(), "HDF5 attribute allocation") {
         return Err(attr_error(
             comm,
-            handles,
+            &mut handles,
             allocation.err().unwrap_or(agreement),
         ));
     }
     bytes.resize(byte_len.expect("attribute byte length agreement"), 0);
 
-    let (memory, error) = local_handle_phase(
+    acquire!(
         comm,
+        handles,
+        memory,
         native::type_copy(*hdf5_metno::globals::H5T_STD_U64LE),
-        phase,
+        phase
     );
-    handles.memory = memory;
-    if let Some(error) = error {
-        return Err(attr_error(comm, handles, error));
-    }
     let memory = handles.memory.expect("attribute memory-type agreement");
     let code = native::attr_read(attr, memory, &mut bytes);
     if let Err(agreement) = agree_phase(comm, code >= 0, phase) {
         return Err(attr_error(
             comm,
-            handles,
+            &mut handles,
             if code < 0 {
                 hdf5_error("H5Aread", code)
             } else {
@@ -2490,8 +2290,345 @@ fn read_attr_phase(
     for chunk in bytes.as_chunks::<8>().0 {
         values.push(u64::from_le_bytes(*chunk));
     }
-    finish_attr_handles(comm, handles);
+    finish_attr_handles(comm, &mut handles);
     Ok(values)
+}
+
+/// Catalog flavor for the shared leaf reader: error phases and the accepted
+/// shape rule differ, while the attribute order and checks are identical.
+#[derive(Clone, Copy)]
+pub(crate) enum LeafCatalogKind {
+    Parallel,
+    Session,
+}
+
+impl LeafCatalogKind {
+    fn attr(self) -> &'static str {
+        match self {
+            Self::Parallel => "HDF5 catalog attribute",
+            Self::Session => "session catalog attribute",
+        }
+    }
+    fn metadata(self) -> &'static str {
+        match self {
+            Self::Parallel => "HDF5 catalog metadata",
+            Self::Session => "session catalog scalar metadata",
+        }
+    }
+    fn extra_exists(self) -> &'static str {
+        match self {
+            Self::Parallel => "HDF5 catalog extra shape",
+            Self::Session => "session extra metadata",
+        }
+    }
+    fn extra_absent(self) -> &'static str {
+        match self {
+            Self::Parallel => "HDF5 catalog extra shape",
+            Self::Session => "session absent extra shape",
+        }
+    }
+    fn shape(self) -> &'static str {
+        match self {
+            Self::Parallel => "HDF5 catalog shape or provenance",
+            Self::Session => "session catalog shape and provenance",
+        }
+    }
+    fn native_shape(self) -> &'static str {
+        match self {
+            Self::Parallel => "HDF5 catalog native shape bounds",
+            Self::Session => "session catalog shape",
+        }
+    }
+    fn dataspace(self) -> &'static str {
+        match self {
+            Self::Parallel => "HDF5 catalog dataset space",
+            Self::Session => "session catalog dataspace",
+        }
+    }
+    fn actual_shape(self) -> &'static str {
+        match self {
+            Self::Parallel => "HDF5 catalog dataset shape",
+            Self::Session => "session catalog shape query",
+        }
+    }
+    fn compare_shape(self) -> &'static str {
+        match self {
+            Self::Parallel => "HDF5 catalog dataset shape",
+            Self::Session => "session catalog shape",
+        }
+    }
+    fn datatype(self) -> &'static str {
+        match self {
+            Self::Parallel => "HDF5 catalog datatype",
+            Self::Session => "session catalog datatype",
+        }
+    }
+    fn datatype_query(self) -> &'static str {
+        match self {
+            Self::Parallel => "HDF5 catalog datatype query",
+            Self::Session => "session catalog datatype",
+        }
+    }
+    fn datatype_match(self) -> &'static str {
+        match self {
+            Self::Parallel => "HDF5 catalog datatype",
+            Self::Session => "session catalog datatype match",
+        }
+    }
+    fn provenance(self) -> &'static str {
+        match self {
+            Self::Parallel => "HDF5 catalog provenance allocation",
+            Self::Session => "session provenance allocation",
+        }
+    }
+    fn rule(self) -> ShapeRule {
+        match self {
+            Self::Parallel => ShapeRule::Bytes,
+            Self::Session => ShapeRule::BytesFromWidth,
+        }
+    }
+    fn descriptor_agree(
+        self,
+        comm: &mpi::topology::CartesianCommunicator,
+        bytes: &[u8],
+    ) -> Result<(), IoError> {
+        match self {
+            Self::Parallel => crate::mpi_io::agree_bytes(comm, bytes),
+            Self::Session => crate::mpi_io::agree_bytes(comm, bytes).map_err(|_| {
+                IoError::CollectivePrecondition {
+                    phase: "session descriptor agreement",
+                }
+            }),
+        }
+    }
+}
+
+/// The name a catalog leaf reports. Parallel named reads decode the hex link
+/// and verify the original-name attribute; the session reports its tree path.
+pub(crate) enum LeafName<'a> {
+    None,
+    Path(String),
+    HexLink(&'a [u8]),
+}
+
+/// Reads one leaf's ten metadata attributes and validates rank, commit, shape,
+/// dataspace and datatype. Both catalog readers call this one function; only the
+/// reported name, shape rule and error phases differ.
+pub(crate) fn read_leaf_metadata(
+    comm: &mpi::topology::CartesianCommunicator,
+    duplicate: ffi::MPI_Comm,
+    dataset: native::Hid,
+    resources: &mut Hdf5Resources,
+    name: LeafName<'_>,
+    kind: LeafCatalogKind,
+) -> Result<DatasetInfo, crate::catalog::CatalogError> {
+    macro_rules! attr {
+        ($attribute:expr) => {
+            attr!($attribute, 0, 0)
+        };
+        ($attribute:expr, $n:expr, $er:expr) => {{
+            let (expected, max) = $attribute.read_len($n, $er);
+            read_agreed_attr_phase(
+                comm,
+                duplicate,
+                dataset,
+                $attribute.name(),
+                expected,
+                max,
+                kind.attr(),
+                |comm, bytes| kind.descriptor_agree(comm, bytes),
+            )?
+        }};
+    }
+    let version = attr!(Attribute::Version);
+    let commit = attr!(Attribute::Commit);
+    let nvals = attr!(Attribute::Rank);
+    let typ = attr!(Attribute::TypeCode);
+    let width = attr!(Attribute::Width);
+    let erank = attr!(Attribute::ExtraRank);
+    let scalar_result = ScalarType::decode(typ[0], width[0]);
+    if matches!(kind, LeafCatalogKind::Parallel) {
+        agree_phase(comm, scalar_result.is_some(), "HDF5 catalog scalar type")?;
+        let n = usize::try_from(nvals[0]);
+        let er = usize::try_from(erank[0]);
+        agree_phase(
+            comm,
+            n.is_ok() && er.is_ok(),
+            "HDF5 catalog rank conversion",
+        )?;
+    }
+    let metadata = Metadata::version_only();
+    let metadata_ok = metadata.matches(Attribute::Version, &version)
+        && metadata_acceptance(&metadata, Some(commit[0]), None).is_ok()
+        && nvals[0] > 0
+        && rank_in_range(nvals[0])
+        && rank_in_range(erank[0])
+        && combined_rank_in_range(nvals[0], erank[0])
+        && scalar_result.is_some();
+    agree_phase(comm, metadata_ok, kind.metadata())?;
+    let scalar = scalar_result.expect("agreed scalar type");
+    let n = usize::try_from(nvals[0]).expect("agreed spatial rank");
+    let er = usize::try_from(erank[0]).expect("agreed extra rank");
+    let extra = if Attribute::ExtraShape.present(er) {
+        attr!(Attribute::ExtraShape, n, er)
+    } else {
+        let exists = attribute_exists_phase(
+            comm,
+            dataset,
+            Attribute::ExtraShape.name(),
+            kind.extra_exists(),
+        )?;
+        agree_phase(comm, !exists, kind.extra_absent())?;
+        Vec::new()
+    };
+    let global = attr!(Attribute::GlobalShape, n, er);
+    let grid = attr!(Attribute::WriterGrid, n, er);
+    let perm = attr!(Attribute::WriterPermutation, n, er);
+    let shape_ok = metadata_acceptance(
+        &metadata,
+        None,
+        Some(ShapeMetadata {
+            extra: &extra,
+            global: &global,
+            grid: &grid,
+            permutation: &perm,
+            spatial_rank: n,
+            width: scalar.width() as u64,
+            rule: kind.rule(),
+        }),
+    )
+    .is_ok();
+    agree_phase(comm, shape_ok, kind.shape())?;
+    // The parallel catalog converts to native hsize_t extents and agrees those
+    // bounds; the session compared its native extent directly.
+    let expected = if matches!(kind, LeafCatalogKind::Parallel) {
+        let shape = crate::format::native_axes(&global, &extra).map(|axis| axis.extent);
+        let converted: Result<Vec<hsize_t>, _> = shape.map(hsize_t::try_from).collect();
+        agree_phase(comm, converted.is_ok(), kind.native_shape())?;
+        Some(converted.expect("agreed native shape"))
+    } else {
+        None
+    };
+    let (space, error) = local_handle_phase(comm, native::dataset_space(dataset), kind.dataspace());
+    resources.file_space = space;
+    if let Some(error) = error {
+        return Err(error.into());
+    }
+    let actual = catalog_query(
+        comm,
+        native::space_shape(resources.file_space.expect("agreed file space")),
+        kind.actual_shape(),
+        "H5Sget_simple_extent_dims",
+    )?;
+    if let Some(expected) = expected {
+        let actual_bytes: Vec<u8> = actual.iter().flat_map(|x| x.to_le_bytes()).collect();
+        crate::mpi_io::agree_bytes(comm, &actual_bytes)?;
+        agree_phase(comm, actual == expected, kind.compare_shape())?;
+    } else {
+        // The session compared the native extent with the logical shape
+        // directly, without a temporary native vector or a bounds agreement.
+        let same = actual.len() == global.len() + extra.len()
+            && crate::format::native_axes(&global, &extra)
+                .zip(actual.iter())
+                .all(|(logical, &native)| logical.extent == native);
+        agree_phase(comm, same, kind.compare_shape())?;
+    }
+    let (datatype, error) =
+        local_handle_phase(comm, native::dataset_type(dataset), kind.datatype());
+    resources.datatype = datatype;
+    if let Some(error) = error {
+        return Err(error.into());
+    }
+    let matches = native::type_matches(
+        resources.datatype.expect("agreed datatype"),
+        scalar.code(),
+        scalar.width(),
+        duplicate,
+    );
+    let datatype_matches = matches!(matches, Ok(true));
+    if matches!(kind, LeafCatalogKind::Parallel) {
+        agree_phase(comm, matches.is_ok(), kind.datatype_query())?;
+        crate::mpi_io::agree_bytes(comm, &[u8::from(datatype_matches)])?;
+    }
+    agree_phase(comm, datatype_matches, kind.datatype_match())?;
+    let name = match name {
+        LeafName::None => None,
+        LeafName::Path(path) => Some(path),
+        LeafName::HexLink(link) => {
+            let link_ok = !link.is_empty()
+                && link.len() % 2 == 0
+                && link.len() <= MAX_NAME * 2
+                && link
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b));
+            agree_phase(comm, link_ok, "HDF5 catalog named link")?;
+            let decoded_len = link.len() / 2;
+            let mut decoded = Vec::new();
+            let reserve = decoded.try_reserve_exact(decoded_len);
+            if let Err(error) = agree_phase(comm, reserve.is_ok(), "HDF5 catalog name allocation") {
+                return Err(crate::catalog::CatalogError::Io(
+                    reserve
+                        .err()
+                        .map(|_| IoError::AllocationFailed {
+                            requested: decoded_len,
+                        })
+                        .unwrap_or(error),
+                ));
+            }
+            for p in link.as_chunks::<2>().0 {
+                let hi = if p[0] <= b'9' {
+                    p[0] - b'0'
+                } else {
+                    p[0] - b'a' + 10
+                };
+                let lo = if p[1] <= b'9' {
+                    p[1] - b'0'
+                } else {
+                    p[1] - b'a' + 10
+                };
+                decoded.push((hi << 4) | lo);
+            }
+            let original = read_original_name(comm, dataset, "HDF5 catalog original name")?;
+            crate::mpi_io::agree_bytes(comm, &original)?;
+            let original_ok = valid_name_bytes(&original) && original == decoded;
+            agree_phase(comm, original_ok, "HDF5 catalog original name")?;
+            Some(String::from_utf8(decoded).expect("UTF-8 name agreement"))
+        }
+    };
+    let provenance_len = (grid.len() + perm.len())
+        .checked_mul(8)
+        .ok_or(IoError::SizeLimit {
+            what: "catalog provenance",
+        })?;
+    let mut provenance = Vec::new();
+    // One allocation, agreed before it is filled; the catalog kind keeps the
+    // phase name.
+    crate::mpi_io::reserve_agreed_with(
+        comm,
+        &mut provenance,
+        provenance_len,
+        kind.provenance(),
+        |requested| match kind {
+            LeafCatalogKind::Parallel => IoError::AllocationFailed { requested },
+            LeafCatalogKind::Session => IoError::CollectivePrecondition {
+                phase: kind.provenance(),
+            },
+        },
+    )
+    .map_err(crate::catalog::CatalogError::Io)?;
+    // The shared reservation agrees and zero-fills; the bytes are appended
+    // below, so drop the zeroed length and keep the agreed capacity.
+    provenance.clear();
+    for &x in grid.iter().chain(perm.iter()) {
+        provenance.extend_from_slice(&x.to_le_bytes());
+    }
+    Ok(DatasetInfo {
+        name,
+        scalar_type: scalar,
+        global_shape: global,
+        extra_shape: extra,
+        provenance,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2533,16 +2670,39 @@ fn attribute_exists_phase(
     collective_bool(comm, result.expect("attribute-exists agreement"), phase)
 }
 
+/// Requires an attribute to be absent on every rank after agreeing the native
+/// existence query itself. A mixed presence result is the same
+/// `MetadataMismatch` field as an agreed-present attribute, so no rank keeps a
+/// different public variant.
+pub(crate) fn attribute_absent_phase(
+    comm: &mpi::topology::CartesianCommunicator,
+    object: native::Hid,
+    name: &CStr,
+    phase: &'static str,
+    field: &'static str,
+) -> Result<(), IoError> {
+    let result = native::attr_exists(object, name);
+    if let Err(agreement) = agree_phase(comm, result.is_ok(), phase) {
+        return Err(result
+            .err()
+            .map(|code| hdf5_error("H5Aexists", code))
+            .unwrap_or(agreement));
+    }
+    metadata_gate(
+        comm,
+        !result.expect("attribute-exists agreement"),
+        None,
+        field,
+    )
+}
+
 fn cleanup_comm_only(
     comm: &mpi::topology::CartesianCommunicator,
     mut duplicate: CommGuard,
     primary: IoError,
 ) -> IoError {
     let code = ffi::comm_free(&mut duplicate.raw);
-    let (all_closed, _mixed_close) = collective_state(comm, code == 0);
-    if !all_closed {
-        abort_unrecoverable(comm.as_raw(), "MPI_Comm_free unrecoverable native handle");
-    }
+    close_agreed(comm, code == 0, "MPI_Comm_free unrecoverable native handle");
     primary
 }
 
@@ -2562,6 +2722,30 @@ fn finish_hdf5(
     mut duplicate: CommGuard,
     file: native::Hid,
     mut resources: Hdf5Resources,
+) {
+    close_hdf5_resources(comm, &mut resources);
+    let mut file_id = file;
+    let file_code = native::file_close(&mut file_id);
+    // H5Fclose is collective in the parallel build. Do not free the
+    // communicator after a mixed/all-failed close while a file handle may
+    // still reference it.
+    close_agreed(comm, file_code >= 0, "H5Fclose unrecoverable native handle");
+
+    let comm_code = ffi::comm_free(&mut duplicate.raw);
+    // The duplicate may be null or indeterminate after MPI_Comm_free; only the
+    // original topology communicator is a valid fail-stop path.
+    close_agreed(
+        comm,
+        comm_code == 0,
+        "MPI_Comm_free unrecoverable native handle",
+    );
+}
+
+/// Closes the eight native handles one HDF5 operation may own. The single API
+/// and the session share this order so a new handle is added in one place.
+pub(super) fn close_hdf5_resources(
+    comm: &mpi::topology::CartesianCommunicator,
+    resources: &mut Hdf5Resources,
 ) {
     close_optional(comm, &mut resources.xfer, native::plist_close, "H5Pclose");
     close_optional(comm, &mut resources.dcpl, native::plist_close, "H5Pclose");
@@ -2596,23 +2780,6 @@ fn finish_hdf5(
         "H5Dclose",
     );
     close_optional(comm, &mut resources.group, native::group_close, "H5Gclose");
-    let mut file_id = file;
-    let file_code = native::file_close(&mut file_id);
-    let (all_files_closed, _mixed_file_close) = collective_state(comm, file_code >= 0);
-    if !all_files_closed {
-        // H5Fclose is collective in the parallel build. Do not free the
-        // communicator after a mixed/all-failed close while a file handle
-        // may still reference it.
-        abort_unrecoverable(comm.as_raw(), "H5Fclose unrecoverable native handle");
-    }
-
-    let comm_code = ffi::comm_free(&mut duplicate.raw);
-    let (all_closed, _mixed_close) = collective_state(comm, comm_code == 0);
-    if !all_closed {
-        // The duplicate may be null or indeterminate after MPI_Comm_free;
-        // only the original topology communicator is a valid fail-stop path.
-        abort_unrecoverable(comm.as_raw(), "MPI_Comm_free unrecoverable native handle");
-    }
 }
 
 fn close_optional(
@@ -2622,12 +2789,9 @@ fn close_optional(
     operation: &'static str,
 ) {
     let code = slot.as_mut().map_or(0, close);
-    let (all_closed, _mixed_close) = collective_state(comm, code >= 0);
-    if !all_closed {
-        // Retain the failed handle and stop instead of dropping a still-live
-        // native object or continuing toward communicator/file cleanup.
-        abort_unrecoverable(comm.as_raw(), operation);
-    }
+    // Retain the failed handle and stop instead of dropping a still-live native
+    // object or continuing toward communicator/file cleanup.
+    close_agreed(comm, code >= 0, operation);
     slot.take();
 }
 
@@ -2647,6 +2811,28 @@ fn phase_code(
     } else {
         Ok(())
     }
+}
+
+/// Agrees one local metadata decision and returns the same public variant on
+/// every rank.
+///
+/// `ok` is this rank's decision and `error` its own metadata error, if any. The
+/// agreement sees both min and max. A mixed result is `MetadataMismatch` on
+/// every rank; only an all-rank failure keeps this rank's own error.
+fn metadata_gate(
+    comm: &mpi::topology::CartesianCommunicator,
+    ok: bool,
+    error: Option<IoError>,
+    field: &'static str,
+) -> Result<(), IoError> {
+    let (all_ok, mixed) = collective_state(comm, ok);
+    if all_ok {
+        return Ok(());
+    }
+    if mixed {
+        return Err(IoError::MetadataMismatch { field });
+    }
+    Err(error.unwrap_or(IoError::MetadataMismatch { field }))
 }
 
 fn collective_bool(
@@ -2679,6 +2865,68 @@ fn to_permutation_values<const N: usize>(
     Ok(result)
 }
 
+/// Packs one view and builds its layout, agreeing the combined preparation
+/// failure once. The single write API and the session share this order.
+fn prepare_write<T: IoElement, const N: usize, const M: usize>(
+    comm: &mpi::topology::CartesianCommunicator,
+    view: &PencilArrayView<'_, T, N, M>,
+) -> Result<(Vec<u8>, H5Layout), IoError> {
+    let packed_result = pack_view(view);
+    let layout_result = build_layout(
+        view.pencil().global_shape(),
+        view.extra_shape().dimensions(),
+        &view.local_spatial_shape(),
+        view.pencil().local_ranges(),
+        view.len(),
+    );
+    let prep_error = first_error2(&packed_result, &layout_result);
+    if let Err(agreement) = agree_phase(comm, prep_error.is_none(), "HDF5 write preparation") {
+        return Err(prep_error.unwrap_or(agreement));
+    }
+    Ok((
+        packed_result.expect("HDF5 preparation agreement established"),
+        layout_result.expect("HDF5 preparation agreement established"),
+    ))
+}
+
+/// Builds the read layout and reserves the byte staging, agreeing the combined
+/// preparation failure once. The single read API and the session share it.
+fn prepare_read_staging<T: IoElement, const N: usize, const M: usize>(
+    comm: &mpi::topology::CartesianCommunicator,
+    view: &PencilArrayViewMut<'_, T, N, M>,
+    extra: &[usize],
+    len: usize,
+    staging: &mut Vec<u8>,
+) -> Result<H5Layout, IoError> {
+    let layout_result = build_layout(
+        view.pencil().global_shape(),
+        extra,
+        &view.local_spatial_shape(),
+        view.pencil().local_ranges(),
+        len,
+    );
+    let bytes = len.checked_mul(T::WIDTH).ok_or(IoError::SizeLimit {
+        what: "HDF5 staging bytes",
+    });
+    let staging_result = match bytes {
+        Ok(bytes) => staging
+            .try_reserve_exact(bytes)
+            .map(|_| bytes)
+            .map_err(|_| IoError::AllocationFailed { requested: bytes }),
+        Err(error) => Err(error),
+    };
+    let prep_error = first_error2(&layout_result, &staging_result);
+    if let Err(agreement) = agree_phase(comm, prep_error.is_none(), "HDF5 read preparation") {
+        return Err(prep_error.unwrap_or(agreement));
+    }
+    let layout = layout_result.expect("HDF5 preparation agreement established");
+    staging.resize(
+        staging_result.expect("HDF5 preparation agreement established"),
+        0,
+    );
+    Ok(layout)
+}
+
 fn build_layout<const N: usize>(
     global: &[usize; N],
     extra: &[usize],
@@ -2708,19 +2956,22 @@ fn build_layout<const N: usize>(
             })?;
     }
     // HDF5 C order runs the last dataspace axis fastest, while the logical
-    // payload is `[spatial..., extra...]` column-major. Reverse every logical
-    // axis once so the native dimensions and hyperslab describe that payload.
-    for &extent in extra.iter().rev() {
-        global_dims.push(to_hsize(extent)?);
-        local_dims.push(to_hsize(extent)?);
-        starts.push(0);
-        block.push(to_hsize(extent)?);
-    }
-    for axis in (0..N).rev() {
-        global_dims.push(to_hsize(global[axis])?);
-        local_dims.push(to_hsize(local[axis])?);
-        starts.push(to_hsize(ranges[axis].start)?);
-        block.push(to_hsize(ranges[axis].len())?);
+    // payload is `[spatial..., extra...]` column-major; the shared
+    // `native_axes` walk reverses every logical axis once.
+    for axis in crate::format::native_axes(global, extra) {
+        global_dims.push(to_hsize(axis.extent)?);
+        match axis.spatial {
+            Some(spatial) => {
+                local_dims.push(to_hsize(local[spatial])?);
+                starts.push(to_hsize(ranges[spatial].start)?);
+                block.push(to_hsize(ranges[spatial].len())?);
+            }
+            None => {
+                local_dims.push(to_hsize(axis.extent)?);
+                starts.push(0);
+                block.push(to_hsize(axis.extent)?);
+            }
+        }
     }
     let empty = local_elements == 0 || extra.contains(&0);
     Ok(H5Layout {
@@ -2740,27 +2991,93 @@ struct H5Layout {
     empty: bool,
 }
 
+impl H5Layout {
+    /// The memory dataspace rule shared by the write and read paths.
+    ///
+    /// An empty rank whose dataset has no zero extent keeps the global memory
+    /// dataspace; every other rank and empty dataset uses the local one.
+    fn memory_dataspace(&self) -> Result<native::Hid, i32> {
+        if self.empty && !self.global.contains(&0) {
+            native::dataspace_simple(&self.global)
+        } else {
+            native::dataspace_simple(&self.local)
+        }
+    }
+
+    /// True when the dataset has a zero extent, so the payload transfer is
+    /// skipped identically on the write and read paths.
+    fn has_zero_extent(&self) -> bool {
+        self.global.contains(&0)
+    }
+}
+
+/// Agrees a session descriptor under the session bound and error phase.
+fn agree_session_descriptor(
+    comm: &mpi::topology::CartesianCommunicator,
+    bytes: &[u8],
+) -> Result<(), IoError> {
+    agree_phase(
+        comm,
+        bytes.len() <= crate::MAX_DESCRIPTOR_BYTES,
+        "session descriptor bound",
+    )?;
+    crate::mpi_io::agree_bytes(comm, bytes).map_err(|_| IoError::CollectivePrecondition {
+        phase: "session descriptor agreement",
+    })
+}
+
+/// Converts one path and agrees its rules; `content_agreed` skips the bound and
+/// content agreements when a prior descriptor agreement already covered them.
+///
+/// `path_bytes` is the only byte conversion, so the single, named, catalog and
+/// session entry points accept and reject the same path. Without a prior
+/// descriptor agreement the path is a session descriptor: the non-empty/NUL
+/// rule keeps the caller's `phase`, the non-Unix encoding agreement reuses the
+/// `path_bytes` result, and the 64 KiB `max_len` bound and the one content
+/// agreement use the baseline session descriptor phases, so the external
+/// session name reports the same defects as a tree member path.
 fn path_cstring(
     path: &Path,
     comm: &mpi::topology::CartesianCommunicator,
+    phase: &'static str,
+    max_len: usize,
+    content_agreed: bool,
 ) -> Result<CString, IoError> {
-    #[cfg(unix)]
-    use std::os::unix::ffi::OsStrExt;
-    let bytes = {
-        #[cfg(unix)]
-        {
-            path.as_os_str().as_bytes()
+    let bytes_result = crate::mpi_io::path_bytes(path);
+    if content_agreed {
+        let valid = bytes_result
+            .as_ref()
+            .is_ok_and(|bytes| !bytes.is_empty() && bytes.len() <= max_len && !bytes.contains(&0));
+        if let Err(agreement) = agree_phase(comm, valid, phase) {
+            return Err(match bytes_result {
+                Ok(_) => agreement,
+                Err(error) => error,
+            });
         }
-        #[cfg(not(unix))]
-        {
-            path.to_str().ok_or(IoError::InvalidPath)?.as_bytes()
-        }
-    };
-    let result = CString::new(bytes).map_err(|_| IoError::InvalidPath);
-    if let Err(agreement) = agree_phase(comm, result.is_ok(), "HDF5 path preparation") {
-        return Err(result.err().unwrap_or(agreement));
+        let bytes = bytes_result.map_err(|_| IoError::InvalidPath)?;
+        return CString::new(bytes).map_err(|_| IoError::InvalidPath);
     }
-    Ok(result.expect("HDF5 path agreement"))
+    // On platforms without an OS-string byte view the UTF-8 conversion failure
+    // is agreed before the path validity agreement. This call owns that
+    // agreement when no prior descriptor agreement covered the path, and the
+    // `path_bytes` result is reused instead of converted twice.
+    #[cfg(not(unix))]
+    agree_phase(comm, bytes_result.is_ok(), "session file path encoding")?;
+    let present = bytes_result
+        .as_ref()
+        .is_ok_and(|bytes| !bytes.is_empty() && !bytes.contains(&0));
+    if let Err(agreement) = agree_phase(comm, present, phase) {
+        return Err(match bytes_result {
+            Ok(_) => agreement,
+            Err(error) => error,
+        });
+    }
+    let bytes = bytes_result.map_err(|_| IoError::InvalidPath)?;
+    agree_phase(comm, bytes.len() <= max_len, "session descriptor bound")?;
+    crate::mpi_io::agree_bytes(comm, bytes).map_err(|_| IoError::CollectivePrecondition {
+        phase: "session descriptor agreement",
+    })?;
+    CString::new(bytes).map_err(|_| IoError::InvalidPath)
 }
 
 fn to_hsize(value: usize) -> Result<hsize_t, IoError> {
@@ -2795,21 +3112,36 @@ fn catalog_valid(
     agree_phase(comm, valid, phase).map_err(crate::catalog::CatalogError::Io)
 }
 
+/// Agrees a native query result before deciding its error, so a mixed native
+/// failure is the agreement error on every rank.
+fn catalog_query<T>(
+    comm: &mpi::topology::CartesianCommunicator,
+    result: Result<T, i32>,
+    phase: &'static str,
+    operation: &'static str,
+) -> Result<T, crate::catalog::CatalogError> {
+    agree_phase(comm, result.is_ok(), phase).map_err(crate::catalog::CatalogError::Io)?;
+    result.map_err(|code| crate::catalog::CatalogError::Io(hdf5_error(operation, code)))
+}
+
 pub(crate) fn inspect_catalog(
     path: &Path,
     comm: &mpi::topology::CartesianCommunicator,
 ) -> Result<Vec<crate::catalog::DatasetInfo>, crate::catalog::CatalogError> {
-    use crate::catalog::{CatalogError, ScalarType};
-    let path = path_cstring(path, comm).map_err(CatalogError::Io)?;
-    let duplicate = duplicate_comm(comm).map_err(CatalogError::Io)?;
-    let fapl = match prepare_hdf5_fapl(comm, duplicate.raw, &[]) {
-        Ok(x) => x,
-        Err(e) => return Err(CatalogError::Io(cleanup_comm_only(comm, duplicate, e))),
-    };
-    let file = match open_hdf5(comm, fapl, &path, false) {
-        Ok(x) => x,
-        Err(e) => return Err(CatalogError::Io(cleanup_comm_only(comm, duplicate, e))),
-    };
+    use crate::catalog::CatalogError;
+    // `read_hdf5_catalog` agreed the path before opening the file, so this
+    // conversion keeps the shared path rules without a second content
+    // agreement.
+    let path = path_cstring(
+        path,
+        comm,
+        "HDF5 path preparation",
+        crate::MAX_DESCRIPTOR_BYTES,
+        true,
+    )
+    .map_err(CatalogError::Io)?;
+    let (duplicate, file) =
+        open_hdf5_comm(comm, &path, &[], false, false).map_err(CatalogError::Io)?;
     let mut resources = Hdf5Resources::default();
     let result = (|| {
         let mut out = Vec::new();
@@ -2828,27 +3160,20 @@ pub(crate) fn inspect_catalog(
             ));
         }
         for group_name in [cstr(GROUP_NAME), cstr(NAMED_GROUP)] {
-            let exists_result = native::link_exists(file, group_name);
-            let exists =
-                match agree_phase(comm, exists_result.is_ok(), "HDF5 catalog group link query") {
-                    Ok(()) => {
-                        exists_result.map_err(|x| hdf5_error("HDF5 catalog group link query", x))?
-                    }
-                    Err(e) => return Err(CatalogError::Io(e)),
-                };
+            let exists = catalog_query(
+                comm,
+                native::link_exists(file, group_name),
+                "HDF5 catalog group link query",
+                "HDF5 catalog group link query",
+            )?;
             catalog_agree_bytes(comm, &[u8::from(exists)])?;
             if exists {
-                let group_result =
-                    native::link_is_hard_and_type(file, group_name, native::LinkObjectType::Group);
-                let is_group = match agree_phase(
+                let is_group = catalog_query(
                     comm,
-                    group_result.is_ok(),
+                    native::link_is_hard_and_type(file, group_name, native::LinkObjectType::Group),
                     "HDF5 catalog group link type query",
-                ) {
-                    Ok(()) => group_result
-                        .map_err(|x| hdf5_error("HDF5 catalog group link type query", x))?,
-                    Err(e) => return Err(CatalogError::Io(e)),
-                };
+                    "HDF5 catalog group link type query",
+                )?;
                 catalog_valid(comm, is_group, "HDF5 catalog group link type")?;
             }
             groups.push(exists);
@@ -2871,11 +3196,12 @@ pub(crate) fn inspect_catalog(
                 Err(e) => return Err(CatalogError::Io(e)),
             };
             resources.group = Some(group);
-            let count_result = native::group_link_count(group);
-            let count = match agree_phase(comm, count_result.is_ok(), "HDF5 catalog link count") {
-                Ok(()) => count_result.map_err(|x| hdf5_error("H5Gget_info", x))?,
-                Err(e) => return Err(CatalogError::Io(e)),
-            };
+            let count = catalog_query(
+                comm,
+                native::group_link_count(group),
+                "HDF5 catalog link count",
+                "H5Gget_info",
+            )?;
             catalog_agree_bytes(comm, &count.to_le_bytes())?;
             catalog_valid(
                 comm,
@@ -2889,23 +3215,19 @@ pub(crate) fn inspect_catalog(
                     MAX_NAME + 1
                 };
                 let mut buf = Vec::new();
-                let reserve = buf.try_reserve_exact(buf_len);
-                if let Err(e) =
-                    agree_phase(comm, reserve.is_ok(), "HDF5 catalog link-name allocation")
-                {
-                    return Err(CatalogError::Io(
-                        reserve
-                            .err()
-                            .map(|_| IoError::AllocationFailed { requested: buf_len })
-                            .unwrap_or(e),
-                    ));
-                }
-                buf.resize(buf_len, 0);
-                let nl = native::link_name_by_idx(group, index, &mut buf);
-                let nl = match agree_phase(comm, nl.is_ok(), "HDF5 catalog link name") {
-                    Ok(()) => nl.map_err(|x| hdf5_error("H5Lget_name_by_idx", x))?,
-                    Err(e) => return Err(CatalogError::Io(e)),
-                };
+                crate::mpi_io::reserve_agreed(
+                    comm,
+                    &mut buf,
+                    buf_len,
+                    "HDF5 catalog link-name allocation",
+                )
+                .map_err(CatalogError::Io)?;
+                let nl = catalog_query(
+                    comm,
+                    native::link_name_by_idx(group, index, &mut buf),
+                    "HDF5 catalog link name",
+                    "H5Lget_name_by_idx",
+                )?;
                 if let Err(e) = agree_phase(
                     comm,
                     nl <= if named { MAX_NAME * 2 } else { MAX_NAME } && nl < buf.len(),
@@ -2919,17 +3241,12 @@ pub(crate) fn inspect_catalog(
                 let dname_result = CString::new(link);
                 catalog_valid(comm, dname_result.is_ok(), "HDF5 catalog link name")?;
                 let dname = dname_result.expect("link name agreement");
-                let dataset_link =
-                    native::link_is_hard_and_type(group, &dname, native::LinkObjectType::Dataset);
-                let dataset_link = match agree_phase(
+                let dataset_link = catalog_query(
                     comm,
-                    dataset_link.is_ok(),
+                    native::link_is_hard_and_type(group, &dname, native::LinkObjectType::Dataset),
                     "HDF5 catalog dataset link query",
-                ) {
-                    Ok(()) => dataset_link
-                        .map_err(|x| hdf5_error("HDF5 catalog dataset link query", x))?,
-                    Err(e) => return Err(CatalogError::Io(e)),
-                };
+                    "HDF5 catalog dataset link query",
+                )?;
                 catalog_agree_bytes(comm, &[u8::from(dataset_link)])?;
                 catalog_valid(comm, dataset_link, "HDF5 catalog dataset link")?;
                 let dataset = match collective_handle_phase(
@@ -2941,198 +3258,19 @@ pub(crate) fn inspect_catalog(
                     Err(e) => return Err(CatalogError::Io(e)),
                 };
                 resources.dataset = Some(dataset);
-                macro_rules! attr {
-                    ($attribute:expr) => {
-                        attr!($attribute, 0, 0)
-                    };
-                    ($attribute:expr, $n:expr, $er:expr) => {{
-                        let (expected, max) = $attribute.read_len($n, $er);
-                        read_agreed_attr_phase(
-                            comm,
-                            duplicate.raw,
-                            dataset,
-                            $attribute.name(),
-                            expected,
-                            max,
-                            "HDF5 catalog attribute",
-                            crate::mpi_io::agree_bytes,
-                        )
-                        .map_err(CatalogError::Io)?
-                    }};
-                }
-                let version = attr!(Attribute::Version);
-                let commit = attr!(Attribute::Commit);
-                let nvals = attr!(Attribute::Rank);
-                let typ = attr!(Attribute::TypeCode);
-                let width = attr!(Attribute::Width);
-                let erank = attr!(Attribute::ExtraRank);
-                let scalar_result = ScalarType::decode(typ[0], width[0]);
-                catalog_valid(comm, scalar_result.is_some(), "HDF5 catalog scalar type")?;
-                let scalar = scalar_result.expect("scalar type agreement");
-                let n_result = usize::try_from(nvals[0]);
-                let er_result = usize::try_from(erank[0]);
-                catalog_valid(
-                    comm,
-                    n_result.is_ok() && er_result.is_ok(),
-                    "HDF5 catalog rank conversion",
-                )?;
-                let n = n_result.expect("rank agreement");
-                let er = er_result.expect("extra rank agreement");
-                let metadata = Metadata::version_only();
-                catalog_valid(
-                    comm,
-                    metadata.matches(Attribute::Version, &version)
-                        && metadata_acceptance(&metadata, Some(commit[0]), None).is_ok()
-                        && n > 0
-                        && rank_in_range(nvals[0])
-                        && rank_in_range(erank[0])
-                        && combined_rank_in_range(nvals[0], erank[0]),
-                    "HDF5 catalog metadata",
-                )?;
-                let extra = if Attribute::ExtraShape.present(er) {
-                    attr!(Attribute::ExtraShape, n, er)
-                } else {
-                    let has_extra = attribute_exists_phase(
-                        comm,
-                        dataset,
-                        Attribute::ExtraShape.name(),
-                        "HDF5 catalog extra shape",
-                    )
-                    .map_err(CatalogError::Io)?;
-                    catalog_valid(comm, !has_extra, "HDF5 catalog extra shape")?;
-                    Vec::new()
-                };
-                let global = attr!(Attribute::GlobalShape, n, er);
-                let grid = attr!(Attribute::WriterGrid, n, er);
-                let perm = attr!(Attribute::WriterPermutation, n, er);
-                let shape_ok = metadata_acceptance(
-                    &metadata,
-                    None,
-                    Some(ShapeMetadata {
-                        extra: &extra,
-                        global: &global,
-                        grid: &grid,
-                        permutation: &perm,
-                        spatial_rank: n,
-                        width: scalar.width() as u64,
-                        rule: ShapeRule::Bytes,
-                    }),
-                )
-                .is_ok();
-                catalog_valid(comm, shape_ok, "HDF5 catalog shape or provenance")?;
-                let expected_result: Result<Vec<hsize_t>, _> = global
-                    .iter()
-                    .chain(extra.iter())
-                    .rev()
-                    .map(|&x| hsize_t::try_from(x))
-                    .collect();
-                catalog_valid(
-                    comm,
-                    expected_result.is_ok(),
-                    "HDF5 catalog native shape bounds",
-                )?;
-                let expected = expected_result.expect("native shape agreement");
-                let (space, e) = local_handle_phase(
-                    comm,
-                    native::dataset_space(dataset),
-                    "HDF5 catalog dataset space",
-                );
-                resources.file_space = space;
-                if let Some(e) = e {
-                    return Err(CatalogError::Io(e));
-                }
-                let actual_result = native::space_shape(resources.file_space.unwrap());
-                catalog_valid(comm, actual_result.is_ok(), "HDF5 catalog dataset shape")?;
-                let actual = actual_result
-                    .map_err(|x| CatalogError::Io(hdf5_error("H5Sget_simple_extent_dims", x)))?;
-                let actual_bytes: Vec<u8> = actual.iter().flat_map(|x| x.to_le_bytes()).collect();
-                catalog_agree_bytes(comm, &actual_bytes)?;
-                catalog_valid(comm, actual == expected, "HDF5 catalog dataset shape")?;
-                let (dtype, e) = local_handle_phase(
-                    comm,
-                    native::dataset_type(dataset),
-                    "HDF5 catalog datatype",
-                );
-                resources.datatype = dtype;
-                if let Some(e) = e {
-                    return Err(CatalogError::Io(e));
-                }
-                let type_result = native::type_matches(
-                    resources.datatype.unwrap(),
-                    scalar.code(),
-                    scalar.width(),
-                    duplicate.raw,
-                );
-                catalog_valid(comm, type_result.is_ok(), "HDF5 catalog datatype query")?;
-                let type_ok = type_result
-                    .map_err(|x| CatalogError::Io(hdf5_error("HDF5 catalog datatype", x)))?;
-                catalog_agree_bytes(comm, &[u8::from(type_ok)])?;
-                catalog_valid(comm, type_ok, "HDF5 catalog datatype")?;
                 let name = if named {
-                    let link_ok = nl > 0
-                        && nl % 2 == 0
-                        && nl <= MAX_NAME * 2
-                        && link
-                            .iter()
-                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b));
-                    catalog_valid(comm, link_ok, "HDF5 catalog named link")?;
-                    let mut decoded = Vec::new();
-                    let reserve = decoded.try_reserve_exact(nl / 2);
-                    if let Err(e) =
-                        agree_phase(comm, reserve.is_ok(), "HDF5 catalog name allocation")
-                    {
-                        return Err(CatalogError::Io(
-                            reserve
-                                .err()
-                                .map(|_| IoError::AllocationFailed { requested: nl / 2 })
-                                .unwrap_or(e),
-                        ));
-                    }
-                    for p in link.as_chunks::<2>().0 {
-                        let hi = if p[0] <= b'9' {
-                            p[0] - b'0'
-                        } else {
-                            p[0] - b'a' + 10
-                        };
-                        let lo = if p[1] <= b'9' {
-                            p[1] - b'0'
-                        } else {
-                            p[1] - b'a' + 10
-                        };
-                        decoded.push((hi << 4) | lo);
-                    }
-                    let original = read_original_name(comm, dataset, "HDF5 catalog original name")
-                        .map_err(CatalogError::Io)?;
-                    catalog_agree_bytes(comm, &original)?;
-                    let original_ok = valid_name_bytes(&original) && original == decoded;
-                    catalog_valid(comm, original_ok, "HDF5 catalog original name")?;
-                    Some(String::from_utf8(decoded).expect("UTF-8 name agreement"))
+                    LeafName::HexLink(link)
                 } else {
-                    None
+                    LeafName::None
                 };
-                let provenance_len =
-                    (grid.len() + perm.len())
-                        .checked_mul(8)
-                        .ok_or(CatalogError::Io(IoError::SizeLimit {
-                            what: "catalog provenance",
-                        }))?;
-                let mut provenance = Vec::new();
-                let reserve = provenance.try_reserve_exact(provenance_len);
-                if let Err(e) =
-                    agree_phase(comm, reserve.is_ok(), "HDF5 catalog provenance allocation")
-                {
-                    return Err(CatalogError::Io(
-                        reserve
-                            .err()
-                            .map(|_| IoError::AllocationFailed {
-                                requested: provenance_len,
-                            })
-                            .unwrap_or(e),
-                    ));
-                }
-                for &x in grid.iter().chain(perm.iter()) {
-                    provenance.extend_from_slice(&x.to_le_bytes());
-                }
+                let info = read_leaf_metadata(
+                    comm,
+                    duplicate.raw,
+                    dataset,
+                    &mut resources,
+                    name,
+                    LeafCatalogKind::Parallel,
+                )?;
                 let reserve = out.try_reserve_exact(1);
                 if let Err(e) =
                     agree_phase(comm, reserve.is_ok(), "HDF5 catalog collection allocation")
@@ -3144,13 +3282,7 @@ pub(crate) fn inspect_catalog(
                             .unwrap_or(e),
                     ));
                 }
-                out.push(crate::catalog::DatasetInfo {
-                    name,
-                    scalar_type: scalar,
-                    global_shape: global,
-                    extra_shape: extra,
-                    provenance,
-                });
+                out.push(info);
                 close_optional(
                     comm,
                     &mut resources.datatype,

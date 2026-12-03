@@ -1,15 +1,13 @@
 //! Collective, metadata-only catalog readers.
 use crate::mpi_io::{
-    FileGuard, HEADER_PREFIX_BYTES, V1Fields, V1HeaderDefect, abort_unrecoverable,
-    collective_state, duplicate_comm, finish_resources, is_permutation, path_bytes,
+    FileGuard, FileOpenMode, HEADER_PREFIX_BYTES, V1HeaderDefect, agree_file_error_handler,
+    decode_v1_catalog, duplicate_comm, finish_resources, open_file_collective, path_bytes,
+    root_read_broadcast, v1_header_len,
 };
 use crate::named_mpi::scan_file_bounded;
-use crate::{
-    FORMAT_VERSION, IoError, MAX_DESCRIPTOR_BYTES, MAX_HEADER_BYTES, MAX_PROTOCOL_RANK, ffi,
-};
-use mpi::collective::{CommunicatorCollectives, Root, SystemOperation};
-use mpi::raw::AsRaw;
-use mpi::topology::{CartesianCommunicator, Communicator};
+use crate::{FORMAT_VERSION, IoError, MAX_DESCRIPTOR_BYTES, MAX_HEADER_BYTES, ffi};
+use mpi::collective::{CommunicatorCollectives, SystemOperation};
+use mpi::topology::CartesianCommunicator;
 use std::{ffi::CString, path::Path};
 
 const CATALOG_NAMESPACE: u64 = 0x494f_0000_0003;
@@ -48,51 +46,43 @@ pub enum ScalarType {
     ComplexF64,
 }
 impl ScalarType {
+    /// The shared code/width table row of this scalar type; the variant order
+    /// matches the table so code and width are never restated here.
+    fn shape(self) -> &'static crate::format::ScalarShape {
+        &crate::format::SCALARS[self as usize]
+    }
     /// Return the stable catalog code for this scalar type.
     pub fn code(self) -> u64 {
-        match self {
-            Self::I8 => 1,
-            Self::U8 => 2,
-            Self::I16 => 3,
-            Self::U16 => 4,
-            Self::I32 => 5,
-            Self::U32 => 6,
-            Self::I64 => 7,
-            Self::U64 => 8,
-            Self::F32 => 9,
-            Self::F64 => 10,
-            Self::ComplexF32 => 11,
-            Self::ComplexF64 => 12,
-        }
+        self.shape().code
     }
     /// Return the number of bytes occupied by one scalar value.
     pub fn width(self) -> usize {
-        match self {
-            Self::I8 | Self::U8 => 1,
-            Self::I16 | Self::U16 => 2,
-            Self::I32 | Self::U32 | Self::F32 => 4,
-            Self::I64 | Self::U64 | Self::F64 => 8,
-            Self::ComplexF32 => 8,
-            Self::ComplexF64 => 16,
-        }
+        self.shape().width
     }
     pub(crate) fn decode(c: u64, w: u64) -> Option<Self> {
-        let x = match c {
-            1 => Self::I8,
-            2 => Self::U8,
-            3 => Self::I16,
-            4 => Self::U16,
-            5 => Self::I32,
-            6 => Self::U32,
-            7 => Self::I64,
-            8 => Self::U64,
-            9 => Self::F32,
-            10 => Self::F64,
-            11 => Self::ComplexF32,
-            12 => Self::ComplexF64,
+        let shape = crate::format::scalar_shape(c)?;
+        if shape.width as u64 != w {
+            return None;
+        }
+        Self::from_index(shape.code as usize - 1)
+    }
+    /// Maps one shared-table index back to its variant.
+    fn from_index(index: usize) -> Option<Self> {
+        Some(match index {
+            0 => Self::I8,
+            1 => Self::U8,
+            2 => Self::I16,
+            3 => Self::U16,
+            4 => Self::I32,
+            5 => Self::U32,
+            6 => Self::I64,
+            7 => Self::U64,
+            8 => Self::F32,
+            9 => Self::F64,
+            10 => Self::ComplexF32,
+            11 => Self::ComplexF64,
             _ => return None,
-        };
-        (x.width() as u64 == w).then_some(x)
+        })
     }
 }
 /// Metadata for one dataset returned by a catalog reader.
@@ -205,24 +195,19 @@ fn read_at(
     off: usize,
     n: usize,
 ) -> Result<Vec<u8>, CatalogError> {
+    if n > MAX_HEADER_BYTES {
+        agree(c, false, "catalog metadata allocation")?;
+        unreachable!("oversized catalog metadata length was agreed");
+    }
     let mut b = Vec::new();
-    agree(
-        c,
-        n <= MAX_HEADER_BYTES && b.try_reserve_exact(n).is_ok(),
-        "catalog metadata allocation",
-    )?;
-    b.resize(n, 0);
-    let r = if c.rank() == 0 {
-        ffi::file_read_at_all(f, off as i64, &mut b)
-    } else {
-        ffi::file_read_at_all(f, 0, &mut [])
-    };
-    agree(
-        c,
-        matches!(r,Ok(x) if (c.rank()==0&&x==n)||(c.rank()!=0&&x==0)),
-        "catalog metadata read",
-    )?;
-    c.process_at_rank(0).broadcast_into(&mut b);
+    crate::mpi_io::reserve_agreed_with(c, &mut b, n, "catalog metadata allocation", |_| {
+        IoError::CollectivePrecondition {
+            phase: "catalog metadata allocation",
+        }
+    })
+    .map_err(CatalogError::Io)?;
+    root_read_broadcast(c, f, off as i64, &mut b, "catalog metadata read", None)
+        .map_err(CatalogError::Io)?;
     Ok(b)
 }
 fn open<P: AsRef<Path>>(
@@ -231,37 +216,48 @@ fn open<P: AsRef<Path>>(
 ) -> Result<(crate::mpi_io::CommGuard, ffi::MPI_File), CatalogError> {
     let p = agree_path(c, p.as_ref())?;
     let d = duplicate_comm(c)?;
-    let r = ffi::file_open(d.raw, &p, false);
-    let (all_ok, mixed) = collective_state(c, r.is_ok());
-    if mixed {
-        abort_unrecoverable(c.as_raw(), "catalog MPI_File_open partial handle");
-    }
-    if !all_ok {
-        crate::mpi_io::finish_comm(c, d);
-        return Err(r
-            .err()
-            .map(|code| IoError::Mpi {
-                operation: "MPI_File_open",
-                code,
-            })
-            .unwrap_or(IoError::CollectivePrecondition {
-                phase: "catalog file open",
-            })
-            .into());
-    }
-    let f = r.expect("collective open");
-    if let Err(e) = agree(
-        c,
-        ffi::file_set_errors_return(f) == ffi::MPI_SUCCESS as i32,
-        "catalog file error handler",
-    ) {
+    let f = match open_file_collective(c, &d, &p, FileOpenMode::Read, None, |code| {
+        code.map(|code| IoError::Mpi {
+            operation: "MPI_File_open",
+            code,
+        })
+        .unwrap_or(IoError::CollectivePrecondition {
+            phase: "catalog file open",
+        })
+    }) {
+        Ok(file) => file.raw,
+        Err(error) => {
+            crate::mpi_io::finish_comm(c, d);
+            return Err(error.into());
+        }
+    };
+    if let Err(error) = agree_file_error_handler(c, f, "catalog file error handler", |_| None) {
         close(c, d, f);
-        return Err(e);
+        return Err(error.into());
     }
     Ok((d, f))
 }
 fn close(c: &CartesianCommunicator, d: crate::mpi_io::CommGuard, f: ffi::MPI_File) {
     finish_resources(c, d, FileGuard { raw: f }, None);
+}
+
+fn catalog_header_defect(defect: V1HeaderDefect) -> CatalogError {
+    match defect {
+        V1HeaderDefect::Allocation { requested } => {
+            CatalogError::Io(IoError::AllocationFailed { requested })
+        }
+        V1HeaderDefect::WriterGridOverflow => CatalogError::Malformed("grid"),
+        V1HeaderDefect::PayloadElements => CatalogError::Malformed("shape"),
+        V1HeaderDefect::Incomplete => CatalogError::Malformed("header"),
+        V1HeaderDefect::PayloadTail => CatalogError::Malformed("tail"),
+        V1HeaderDefect::Invalid(reason) => CatalogError::Malformed(match reason {
+            "rank bound" | "header length" | "header dimensions" => "header bounds",
+            "type descriptor" => "type",
+            "payload offset" | "reserved field" | "payload tail" => "tail",
+            "header metadata" | "header array" | "payload bytes" => "shape/grid/permutation",
+            _ => "header",
+        }),
+    }
 }
 /// Read a strict metadata-only catalog from a native MPI v1 dataset collectively.
 ///
@@ -290,77 +286,18 @@ pub fn read_mpi_catalog<P: AsRef<Path>>(
         let pre: [u8; HEADER_PREFIX_BYTES] = read_at(c, f, 0, HEADER_PREFIX_BYTES)?
             .try_into()
             .expect("catalog reads the complete v1 prefix");
-        let fields = V1Fields::read(&pre);
-        V1Fields::check_identity(&pre).map_err(|_| CatalogError::Malformed("header"))?;
-        let hl =
-            usize::try_from(fields.header_len).map_err(|_| CatalogError::Malformed("header"))?;
-        if !(HEADER_PREFIX_BYTES..=MAX_HEADER_BYTES).contains(&hl) || hl > size {
-            return Err(CatalogError::Malformed("header bounds"));
-        }
+        let file_size = u64::try_from(size).map_err(|_| CatalogError::Malformed("size"))?;
+        // The file bound is decided before the type descriptor and the payload
+        // offset, so a truncated header keeps the bounds defect.
+        let hl = v1_header_len(&pre, file_size).map_err(catalog_header_defect)?;
         let h = read_at(c, f, 0, hl)?;
-        let n = usize::try_from(fields.n).map_err(|_| CatalogError::Malformed("rank"))?;
-        let er = usize::try_from(fields.extra_rank).map_err(|_| CatalogError::Malformed("rank"))?;
-        let gr = usize::try_from(fields.grid_rank).map_err(|_| CatalogError::Malformed("grid"))?;
-        if n == 0
-            || n > MAX_PROTOCOL_RANK
-            || er > MAX_PROTOCOL_RANK
-            || !fields.metadata_rank_is_bounded()
-            || gr == 0
-            || gr > MAX_PROTOCOL_RANK
-        {
-            return Err(CatalogError::Malformed("header bounds"));
-        }
-        let expected_len = fields
-            .expected_header_len()
-            .map_err(|_| CatalogError::Malformed("header bounds"))?;
-        if hl as u64 != expected_len || hl > MAX_HEADER_BYTES {
-            return Err(CatalogError::Malformed("header bounds"));
-        }
-        let st = fields
-            .scalar_type()
-            .map_err(|_| CatalogError::Malformed("type"))?;
-        let po = usize::try_from(fields.payload_offset)
-            .map_err(|_| CatalogError::Malformed("payload"))?;
-        let pb = usize::try_from(fields.payload_bytes)
-            .map_err(|_| CatalogError::Malformed("payload"))?;
-        if fields.check_payload_offset().is_err()
-            || V1Fields::check_reserved(&pre).is_err()
-            || po.checked_add(pb) != Some(size)
-        {
-            return Err(CatalogError::Malformed("tail"));
-        }
-        let arrays =
-            fields
-                .read_arrays(&h[HEADER_PREFIX_BYTES..])
-                .map_err(|defect| match defect {
-                    V1HeaderDefect::Allocation { requested } => {
-                        CatalogError::Io(IoError::AllocationFailed { requested })
-                    }
-                    _ => CatalogError::Malformed("shape/grid/permutation"),
-                })?;
-        let grid = arrays.check_writer_grid();
-        let payload = arrays.check_payload(st.width() as u64, fields.payload_bytes);
-        if matches!(grid, Err(V1HeaderDefect::WriterGridOverflow)) {
-            return Err(CatalogError::Malformed("grid"));
-        }
-        if matches!(payload, Err(V1HeaderDefect::PayloadElements)) {
-            return Err(CatalogError::Malformed("shape"));
-        }
-        if arrays.global.is_empty()
-            || arrays.global.len() > MAX_PROTOCOL_RANK
-            || grid.is_err()
-            || payload.is_err()
-            || !is_permutation(&arrays.writer_permutation, n)
-        {
-            return Err(CatalogError::Malformed("shape/grid/permutation"));
-        }
-        let at = HEADER_PREFIX_BYTES + (n + er) * 8;
+        let metadata = decode_v1_catalog(&h, file_size).map_err(catalog_header_defect)?;
         Ok(vec![DatasetInfo {
             name: None,
-            scalar_type: st,
-            global_shape: arrays.global,
-            extra_shape: arrays.extra,
-            provenance: h[at..].to_vec(),
+            scalar_type: metadata.scalar_type,
+            global_shape: metadata.global_shape,
+            extra_shape: metadata.extra_shape,
+            provenance: metadata.provenance,
         }])
     })();
     let agreement = agree(c, r.is_ok(), "catalog result validation");
@@ -414,21 +351,13 @@ pub fn read_mpi_named_catalog<P: AsRef<Path>>(
             _ => CatalogError::InvalidTail,
         })?;
         if tail != size || records.is_empty() {
+            // The path catalog rejects an empty container; the retained session
+            // catalog returns an empty Vec for the same file.
             return Err(CatalogError::InvalidTail);
         }
         records
             .into_iter()
-            .map(|r| {
-                let scalar_type =
-                    ScalarType::decode(r.typ, r.width as u64).ok_or(CatalogError::InvalidTail)?;
-                Ok(DatasetInfo {
-                    name: Some(String::from_utf8(r.name).map_err(|_| CatalogError::InvalidTail)?),
-                    scalar_type,
-                    global_shape: r.global.into_iter().map(|x| x as u64).collect(),
-                    extra_shape: r.extra.into_iter().map(|x| x as u64).collect(),
-                    provenance: Vec::new(),
-                })
-            })
+            .map(|r| r.dataset_info().ok_or(CatalogError::InvalidTail))
             .collect()
     })();
     let agreement = agree(c, r.is_ok(), "catalog result validation");

@@ -3,7 +3,7 @@ use std::{fmt, sync::Arc};
 use mpi::collective::{CommunicatorCollectives, SystemOperation};
 use mpi::topology::{CartesianCommunicator, Communicator, IntoTopology};
 
-use crate::{GeometryError, TopologyError, checked::checked_product};
+use crate::{GeometryError, TopologyError, checked::checked_product, preflight::agree_preflight};
 
 /// An owned Cartesian MPI topology and its one-dimensional axis communicators.
 ///
@@ -227,16 +227,7 @@ impl<const M: usize> MpiTopology<M> {
         comm: &C,
         local: Result<T, TopologyError>,
     ) -> Result<T, TopologyError> {
-        let valid = i32::from(local.is_ok());
-        let mut all_valid = 0;
-        comm.all_reduce_into(&valid, &mut all_valid, SystemOperation::min());
-        if all_valid == 0 {
-            Err(local
-                .err()
-                .unwrap_or(TopologyError::CollectivePreconditionFailed))
-        } else {
-            local
-        }
+        agree_preflight(comm, local, TopologyError::CollectivePreconditionFailed)
     }
 
     fn from_owned_cartesian(cartesian: CartesianCommunicator) -> Result<Arc<Self>, TopologyError> {

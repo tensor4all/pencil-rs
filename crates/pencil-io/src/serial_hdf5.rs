@@ -245,7 +245,9 @@ fn layout<T: IoElement>(
             what: "serial payload bytes",
         })?;
     // The native C-order dataspace reverses every logical column-major axis.
-    let native = global.iter().chain(extra).rev().copied().collect();
+    let native = crate::format::native_axes(global, extra)
+        .map(|axis| axis.extent)
+        .collect();
     Ok((native, bytes))
 }
 

@@ -2,7 +2,7 @@ use std::fmt;
 use std::mem::size_of;
 use std::sync::Arc;
 
-use bytemuck::{try_cast_slice, try_cast_slice_mut};
+use bytemuck::{cast_slice, cast_slice_mut};
 #[cfg(feature = "fftw")]
 use pencil_fftw::endpoint_imaginary;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
@@ -86,9 +86,6 @@ pub enum LocalR2cError {
         /// The actual number of complex storage elements.
         actual: usize,
     },
-    /// The backing storage could not be viewed as its sealed real scalar type.
-    #[error("in-place storage cannot be safely viewed as its real scalar type")]
-    StorageLayoutMismatch,
     /// An in-place operation was requested from the wrong valid state.
     #[error("in-place array is in the wrong state")]
     WrongState,
@@ -111,7 +108,9 @@ pub enum LocalR2cError {
 /// An opaque single-allocation array for local real-to-half-complex execution.
 ///
 /// The backing storage is a `Vec<Complex<R>>` with `complex_len * batch_count`
-/// elements. In [`R2cState::RealInput`], only the packed real prefix of
+/// elements. A `Complex<R>` is exactly two `R` scalars, so the real view is an
+/// infallible reinterpretation of the same allocation. In
+/// [`R2cState::RealInput`], only the packed real prefix of
 /// `real_len * batch_count` scalars is exposed. In [`R2cState::ComplexOutput`],
 /// the complex prefix is exposed. The two views borrow the same allocation and
 /// cannot be held mutably at the same time.
@@ -157,7 +156,7 @@ impl<R: FftReal> LocalR2cInPlaceArray<R> {
     pub fn real_view(&self) -> Result<&[R], LocalR2cError> {
         self.ensure_state(R2cState::RealInput)?;
         let length = self.checked_lengths()?.0;
-        let storage = cast_real_slice(&self.storage)?;
+        let storage = cast_slice(&self.storage);
         Ok(&storage[..length])
     }
 
@@ -166,7 +165,7 @@ impl<R: FftReal> LocalR2cInPlaceArray<R> {
     pub fn real_view_mut(&mut self) -> Result<&mut [R], LocalR2cError> {
         self.ensure_state(R2cState::RealInput)?;
         let length = self.checked_lengths()?.0;
-        let storage = cast_real_slice_mut(&mut self.storage)?;
+        let storage = cast_slice_mut(&mut self.storage);
         Ok(&mut storage[..length])
     }
 
@@ -194,28 +193,20 @@ impl<R: FftReal> LocalR2cInPlaceArray<R> {
     }
 
     /// Derives the packed value counts and checks that the backing storage
-    /// holds exactly the complex count and can be viewed as real scalars.
+    /// holds exactly the derived complex count.
     fn checked_lengths(&self) -> Result<(usize, usize), LocalR2cError> {
         let (real_values, complex_values) = in_place_lengths(self.real_len, self.batch_count)?;
-        self.checked_storage(real_values, complex_values)?;
+        self.checked_storage(complex_values)?;
         Ok((real_values, complex_values))
     }
 
-    /// Checks that the backing storage matches already-derived packed counts.
-    fn checked_storage(
-        &self,
-        real_values: usize,
-        complex_values: usize,
-    ) -> Result<(), LocalR2cError> {
+    /// Checks that the backing storage holds the already-derived complex count.
+    fn checked_storage(&self, complex_values: usize) -> Result<(), LocalR2cError> {
         if self.storage.len() != complex_values {
             return Err(LocalR2cError::StorageLengthMismatch {
                 required: complex_values,
                 actual: self.storage.len(),
             });
-        }
-        let storage = cast_real_slice(&self.storage)?;
-        if storage.len() < real_values {
-            return Err(LocalR2cError::StorageLayoutMismatch);
         }
         Ok(())
     }
@@ -540,8 +531,7 @@ impl<R: FftReal> LocalR2cPlan<R> {
             let source_start = batch * self.real_len;
             let source_end = source_start + self.real_len;
             {
-                let storage = cast_real_slice(&array.storage)
-                    .expect("validated in-place storage must have a real view");
+                let storage = cast_slice(&array.storage);
                 workspace.real_line[..self.real_len]
                     .copy_from_slice(&storage[source_start..source_end]);
             }
@@ -603,8 +593,7 @@ impl<R: FftReal> LocalR2cPlan<R> {
 
             let destination_start = batch * self.real_len;
             let destination_end = destination_start + self.real_len;
-            let storage = cast_real_slice_mut(&mut array.storage)
-                .expect("validated in-place storage must have a real view");
+            let storage = cast_slice_mut(&mut array.storage);
             let destination = &mut storage[destination_start..destination_end];
             self.process_inverse_line(
                 &mut workspace.complex_line,
@@ -707,10 +696,8 @@ impl<R: FftReal> LocalR2cPlan<R> {
         if workspace.real_len != self.real_len || workspace.complex_len != self.complex_len {
             return Err(LocalR2cError::WorkspaceMismatch);
         }
-        let (real_values, complex_values) =
-            checked_in_place_lengths::<R>(array.real_len, array.batch_count)?;
-        array.checked_storage(real_values, complex_values)?;
-        self.validate_batches(real_values, self.real_len, complex_values, self.complex_len)?;
+        let (_, complex_values) = checked_in_place_lengths::<R>(array.real_len, array.batch_count)?;
+        array.checked_storage(complex_values)?;
         self.validate_real_line(workspace.real_line.len())?;
         self.validate_complex_line(workspace.complex_line.len())?;
         self.validate_scratch(workspace.scratch.len())?;
@@ -823,14 +810,6 @@ fn endpoint_imaginary<R: FftReal>(line: &[Complex<R>], real_len: usize) -> (bool
     let first = line[0].im != R::zero();
     let last = real_len.is_multiple_of(2) && line[real_len / 2].im != R::zero();
     (first, last)
-}
-
-fn cast_real_slice<R: FftReal>(storage: &[Complex<R>]) -> Result<&[R], LocalR2cError> {
-    try_cast_slice(storage).map_err(|_| LocalR2cError::StorageLayoutMismatch)
-}
-
-fn cast_real_slice_mut<R: FftReal>(storage: &mut [Complex<R>]) -> Result<&mut [R], LocalR2cError> {
-    try_cast_slice_mut(storage).map_err(|_| LocalR2cError::StorageLayoutMismatch)
 }
 
 fn initialized_vec<T: Clone>(length: usize, value: T) -> Result<Vec<T>, LocalR2cError> {

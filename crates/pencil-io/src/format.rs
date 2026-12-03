@@ -29,12 +29,110 @@ pub trait IoElement: sealed::Sealed + Copy + 'static {
     fn decode_le(bytes: &[u8]) -> Self;
 }
 
+/// One row of the stable scalar code/width table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScalarShape {
+    /// Stable on-file type code.
+    pub(crate) code: u64,
+    /// Number of canonical bytes per value.
+    pub(crate) width: usize,
+    /// True when the value is a complex scalar stored as two reals.
+    #[cfg(feature = "hdf5")]
+    pub(crate) complex: bool,
+}
+
+/// The stable code/width table for the twelve supported scalar representations.
+///
+/// `IoElement`, the MPI catalog decoder and the HDF5 scalar selection all read
+/// this one table, so the code/width pair a writer stores is the pair both
+/// readers accept, and a new scalar is added in one place.
+pub(crate) const SCALARS: [ScalarShape; 12] = [
+    ScalarShape {
+        code: 1,
+        width: 1,
+        #[cfg(feature = "hdf5")]
+        complex: false,
+    },
+    ScalarShape {
+        code: 2,
+        width: 1,
+        #[cfg(feature = "hdf5")]
+        complex: false,
+    },
+    ScalarShape {
+        code: 3,
+        width: 2,
+        #[cfg(feature = "hdf5")]
+        complex: false,
+    },
+    ScalarShape {
+        code: 4,
+        width: 2,
+        #[cfg(feature = "hdf5")]
+        complex: false,
+    },
+    ScalarShape {
+        code: 5,
+        width: 4,
+        #[cfg(feature = "hdf5")]
+        complex: false,
+    },
+    ScalarShape {
+        code: 6,
+        width: 4,
+        #[cfg(feature = "hdf5")]
+        complex: false,
+    },
+    ScalarShape {
+        code: 7,
+        width: 8,
+        #[cfg(feature = "hdf5")]
+        complex: false,
+    },
+    ScalarShape {
+        code: 8,
+        width: 8,
+        #[cfg(feature = "hdf5")]
+        complex: false,
+    },
+    ScalarShape {
+        code: 9,
+        width: 4,
+        #[cfg(feature = "hdf5")]
+        complex: false,
+    },
+    ScalarShape {
+        code: 10,
+        width: 8,
+        #[cfg(feature = "hdf5")]
+        complex: false,
+    },
+    ScalarShape {
+        code: 11,
+        width: 8,
+        #[cfg(feature = "hdf5")]
+        complex: true,
+    },
+    ScalarShape {
+        code: 12,
+        width: 16,
+        #[cfg(feature = "hdf5")]
+        complex: true,
+    },
+];
+
+/// The table row of one stable code, if the code is supported.
+#[cfg(any(feature = "mpi", feature = "hdf5"))]
+pub(crate) fn scalar_shape(code: u64) -> Option<&'static ScalarShape> {
+    SCALARS.iter().find(|shape| shape.code == code)
+}
+
 macro_rules! impl_primitive {
-    ($ty:ty, $code:expr, $width:expr) => {
+    ($ty:ty, $code:expr) => {
         impl sealed::Sealed for $ty {}
         impl IoElement for $ty {
-            const CODE: u64 = $code;
-            const WIDTH: usize = $width;
+            const CODE: u64 = SCALARS[$code - 1].code;
+            const WIDTH: usize = SCALARS[$code - 1].width;
 
             fn encode_le(self, out: &mut Vec<u8>) {
                 out.extend_from_slice(&self.to_le_bytes());
@@ -47,21 +145,21 @@ macro_rules! impl_primitive {
     };
 }
 
-impl_primitive!(i8, 1, 1);
-impl_primitive!(u8, 2, 1);
-impl_primitive!(i16, 3, 2);
-impl_primitive!(u16, 4, 2);
-impl_primitive!(i32, 5, 4);
-impl_primitive!(u32, 6, 4);
-impl_primitive!(i64, 7, 8);
-impl_primitive!(u64, 8, 8);
-impl_primitive!(f32, 9, 4);
-impl_primitive!(f64, 10, 8);
+impl_primitive!(i8, 1);
+impl_primitive!(u8, 2);
+impl_primitive!(i16, 3);
+impl_primitive!(u16, 4);
+impl_primitive!(i32, 5);
+impl_primitive!(u32, 6);
+impl_primitive!(i64, 7);
+impl_primitive!(u64, 8);
+impl_primitive!(f32, 9);
+impl_primitive!(f64, 10);
 
 impl sealed::Sealed for Complex<f32> {}
 impl IoElement for Complex<f32> {
-    const CODE: u64 = 11;
-    const WIDTH: usize = 8;
+    const CODE: u64 = SCALARS[10].code;
+    const WIDTH: usize = SCALARS[10].width;
 
     fn encode_le(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.re.to_bits().to_le_bytes());
@@ -77,8 +175,8 @@ impl IoElement for Complex<f32> {
 
 impl sealed::Sealed for Complex<f64> {}
 impl IoElement for Complex<f64> {
-    const CODE: u64 = 12;
-    const WIDTH: usize = 16;
+    const CODE: u64 = SCALARS[11].code;
+    const WIDTH: usize = SCALARS[11].width;
 
     fn encode_le(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.re.to_bits().to_le_bytes());
@@ -125,11 +223,107 @@ fn canonical_dims_with<const N: usize>(
 
 #[cfg(any(feature = "mpi", feature = "hdf5"))]
 pub(crate) fn element_count(dims: &[usize]) -> Result<usize, IoError> {
+    // Zero-first, like `ExtraShape::new`: a zero extent anywhere makes the
+    // count zero, so an empty payload is accepted even when the remaining
+    // extents would overflow a partial product.
+    if dims.contains(&0) {
+        return Ok(0);
+    }
     dims.iter().try_fold(1usize, |product, &extent| {
         product.checked_mul(extent).ok_or(IoError::SizeLimit {
             what: "element count",
         })
     })
+}
+
+/// The non-empty-shape acceptance predicate shared by the MPI v1 header and the
+/// HDF5 metadata readers: `values` is non-empty, and either it contains a zero
+/// extent or its product fits `u64`.
+#[cfg(any(feature = "mpi", feature = "hdf5"))]
+pub(crate) fn valid_shape(values: &[u64]) -> bool {
+    // Zero-first, like `element_count_u64`: a zero extent makes the product
+    // zero before an earlier partial product can overflow.
+    !values.is_empty()
+        && (values.contains(&0)
+            || values
+                .iter()
+                .copied()
+                .try_fold(1u64, |product, value| product.checked_mul(value))
+                .is_some())
+}
+
+/// The zero-first element count of wire-order extents.
+///
+/// A zero extent yields zero wherever it appears, and a nonzero product that
+/// would overflow yields `None`; the MPI v1 header and the HDF5 metadata
+/// readers share this rule.
+#[cfg(any(feature = "mpi", feature = "hdf5"))]
+pub(crate) fn element_count_u64(mut dims: impl Iterator<Item = u64> + Clone) -> Option<u64> {
+    if dims.clone().any(|extent| extent == 0) {
+        return Some(0);
+    }
+    dims.try_fold(1u64, |product, extent| product.checked_mul(extent))
+}
+
+/// The axis-permutation acceptance predicate shared by the MPI v1 header and
+/// the HDF5 metadata readers: `values` is a permutation of `0..n`.
+#[cfg(any(feature = "mpi", feature = "hdf5"))]
+pub(crate) fn is_permutation(values: &[u64], n: usize) -> bool {
+    if values.len() != n {
+        return false;
+    }
+    // The protocol bounds every rank array by `MAX_PROTOCOL_RANK`.
+    let mut seen = [false; crate::MAX_PROTOCOL_RANK];
+    let Some(seen) = seen.get_mut(..n) else {
+        return false;
+    };
+    for &value in values {
+        let Ok(index) = usize::try_from(value) else {
+            return false;
+        };
+        if index >= n || seen[index] {
+            return false;
+        }
+        seen[index] = true;
+    }
+    true
+}
+
+/// One logical axis as a native C-order backend sees it.
+#[cfg(any(feature = "mpi", feature = "hdf5"))]
+#[derive(Clone, Copy)]
+pub(crate) struct NativeAxis<T> {
+    /// Extent of the axis.
+    pub(crate) extent: T,
+    /// The spatial axis index, or `None` for an extra (non-spatial) axis.
+    #[cfg(feature = "mpi")]
+    pub(crate) spatial: Option<usize>,
+}
+
+/// The logical `[spatial..., extra...]` axes in native C order.
+///
+/// The in-memory payload is column-major, so logical axis 0 varies fastest,
+/// while MPI subarrays and HDF5 dataspaces list the fastest axis last. Every
+/// backend therefore describes the same payload by walking the reversed
+/// logical axes; this is the one place that rule lives, and each caller only
+/// converts `extent` to `c_int`/`hsize_t`.
+#[cfg(any(feature = "mpi", feature = "hdf5"))]
+pub(crate) fn native_axes<'a, T: Copy + 'a>(
+    global: &'a [T],
+    extra: &'a [T],
+) -> impl Iterator<Item = NativeAxis<T>> + 'a {
+    let spatial = global.len();
+    (0..spatial + extra.len())
+        .rev()
+        .map(move |index| NativeAxis {
+            extent: if index < spatial {
+                global[index]
+            } else {
+                extra[index - spatial]
+            },
+            #[cfg(feature = "mpi")]
+            spatial: (index < spatial).then_some(index),
+        })
 }
 
 #[cfg(feature = "mpi")]
@@ -394,7 +588,7 @@ impl<'a, 'b, T: IoElement, const N: usize, const M: usize> ReadTarget<'a, 'b, T,
         })
     }
 
-    fn first(&self) -> &PencilArrayViewMut<'a, T, N, M> {
+    pub(crate) fn first(&self) -> &PencilArrayViewMut<'a, T, N, M> {
         match self {
             Self::Single(view) => view,
             Self::Collection(collection) => {

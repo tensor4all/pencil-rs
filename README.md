@@ -1102,6 +1102,29 @@ The topology constructors are collective over an MPI intracommunicator. Run
 each integration-test binary with one MPI initialization per process, and drop
 all topologies and arrays before MPI finalizes.
 
+## Compatibility notes for the audit refactors
+
+The #161-#204 refactors record their design decisions and
+verification status in
+[`docs/worklogs/audit-161-204.md`](docs/worklogs/audit-161-204.md). This
+repository has no `CHANGELOG`, so that worklog and the crate READMEs are the
+migration record. The worklog distinguishes the earlier test matrix from the
+checks rerun after the final fixes.
+
+Only three removals are source-breaking: `pencil-array` removes
+`AxisPermutation::position_of` (use `inverse_position`) and the never-produced
+`SpatialRemapError::Pencil`, and `pencil-fft` removes the never-produced
+`LocalR2cError::StorageLayoutMismatch`. The remaining changes preserve public
+signatures but change some error outcomes in `pencil-io`; the
+[`pencil-io` README](crates/pencil-io/README.md#compatibility-notes) lists them.
+
+#198's triage expected `MpiTopology::new` and `MpiTopology::auto` to narrow from
+`C: Communicator` to `C: CommunicatorCollectives`. In this tree they still
+require `C: Communicator`; rsmpi-rt 0.9.0 implements `CommunicatorCollectives`
+for every `Communicator`, so no caller migration is needed today. If that
+blanket implementation is ever removed, callers of those two constructors will
+need a communicator that implements `CommunicatorCollectives`.
+
 ## Cargo packages
 
 | Package | Purpose |

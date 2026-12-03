@@ -257,9 +257,23 @@ fn member_decode_preparation_rejects_bad_staging_and_overflow() {
         })
     ));
 
-    // A zero extent keeps the representation empty, but a product that
-    // overflows before reaching it is still rejected by checked arithmetic.
-    let overflow = [i32::MAX as usize, i32::MAX as usize, i32::MAX as usize, 0];
+    // #193: the zero-first count makes the old overflow-before-zero fixture a
+    // valid empty decode, while a zero-less shape still overflows.
+    let zero_after_overflow = [i32::MAX as usize, i32::MAX as usize, i32::MAX as usize, 0];
+    let mut destination: Vec<i32> = Vec::new();
+    let plan = prepare_physical_decode_with::<i32, 2>(
+        &zero_after_overflow,
+        &[2, 3],
+        &[3, 2],
+        [1, 0],
+        0,
+        &[],
+    )
+    .expect("a zero extent must empty the payload before an overflowing prefix");
+    plan.decode_into(&[], &mut destination);
+    assert!(destination.is_empty());
+
+    let overflow = [i32::MAX as usize, i32::MAX as usize, i32::MAX as usize, 5];
     assert!(matches!(
         prepare_physical_decode_with::<i32, 2>(&overflow, &[2, 3], &[3, 2], [1, 0], 0, &[]),
         Err(IoError::SizeLimit {
@@ -296,4 +310,80 @@ fn empty_extra_extent_is_a_valid_zero_element_decode() {
     let mut destination = before.clone();
     plan.decode_into(&[], &mut destination);
     assert_eq!(destination, before, "CM_IO_V4_EMPTY_DECODE destination");
+}
+
+#[cfg(any(feature = "mpi", feature = "hdf5"))]
+#[test]
+fn shape_acceptance_is_zero_first_like_the_element_count() {
+    // #188/#193: one zero dimension makes the global shape empty before any
+    // earlier partial product can overflow. Without a zero, the same extents
+    // still overflow u64 and stay rejected.
+    assert!(
+        valid_shape(&[1u64 << 32, 1u64 << 32, 0]),
+        "a zero global extent after an overflowing partial product must be accepted"
+    );
+    assert!(
+        !valid_shape(&[1u64 << 32, 1u64 << 32]),
+        "a global shape without a zero extent must keep the overflow rejection"
+    );
+    assert!(!valid_shape(&[]), "an empty global shape stays invalid");
+}
+
+// A 2^32 global extent has no `usize` representation on a 32-bit target, so
+// this fixture is 64-bit only; the u64 shapes above stay portable.
+#[cfg(all(feature = "hdf5", target_pointer_width = "64"))]
+#[test]
+fn hdf5_acceptance_distinguishes_a_global_zero_from_an_extra_zero() {
+    use crate::hdf5_schema::{Metadata, ShapeMetadata, ShapeRule, metadata_acceptance};
+
+    // The same native dataspace can be described as global [2^32, 2^32, 0] or
+    // as global [2^32, 2^32] plus extra [0]. A zero in the global shape makes
+    // the global product empty; an extra zero cannot rescue a global product
+    // that overflows without one. Both catalog shape rules must agree.
+    for rule in [ShapeRule::Bytes, ShapeRule::BytesFromWidth] {
+        let global_with_zero = [1u64 << 32, 1u64 << 32, 0];
+        let expected = Metadata::expected(3, 10, 8, 0, &[], &[1usize << 32, 1usize << 32, 0]);
+        let accepted = metadata_acceptance(
+            &expected,
+            None,
+            Some(ShapeMetadata {
+                extra: &[],
+                global: &global_with_zero,
+                grid: &[1],
+                permutation: &[0, 1, 2],
+                spatial_rank: 3,
+                width: 8,
+                rule,
+            }),
+        );
+        assert!(
+            accepted.is_ok(),
+            "{}: a zero global extent must be accepted",
+            match rule {
+                ShapeRule::Bytes => "catalog",
+                ShapeRule::BytesFromWidth => "session catalog",
+                _ => "unexpected rule",
+            }
+        );
+
+        let global_overflow = [1u64 << 32, 1u64 << 32];
+        let expected = Metadata::expected(2, 10, 8, 1, &[0], &[1usize << 32, 1usize << 32]);
+        let rejected = metadata_acceptance(
+            &expected,
+            None,
+            Some(ShapeMetadata {
+                extra: &[0],
+                global: &global_overflow,
+                grid: &[1],
+                permutation: &[0, 1],
+                spatial_rank: 2,
+                width: 8,
+                rule,
+            }),
+        );
+        assert!(
+            rejected.is_err(),
+            "an extra zero must not rescue an overflowing global shape"
+        );
+    }
 }

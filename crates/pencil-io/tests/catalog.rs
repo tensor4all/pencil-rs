@@ -54,6 +54,42 @@ fn native_fixture(code: u64, width: usize) -> Vec<u8> {
     native_fixture_grid(&[1], code, width)
 }
 
+fn native_fixture_arrays(
+    global: &[u64],
+    extra: &[u64],
+    grid: &[u64],
+    perm: &[u64],
+    code: u64,
+    width: usize,
+) -> Vec<u8> {
+    // The fixed header and an empty payload extent stay structurally valid so
+    // a test can isolate the array-validation precedence.
+    let n = global.len();
+    let er = extra.len();
+    let header_len = 96 + (n + er + grid.len() + perm.len()) * 8;
+    let mut h = vec![0u8; 96];
+    h[..8].copy_from_slice(b"PENCILIO");
+    for (p, x) in [
+        (8, 4),
+        (16, header_len as u64),
+        (24, COMMIT_WORD),
+        (32, n as u64),
+        (40, code),
+        (48, width as u64),
+        (56, er as u64),
+        (64, header_len as u64),
+        (72, 0),
+        (80, grid.len() as u64),
+        (88, 0),
+    ] {
+        h[p..p + 8].copy_from_slice(&x.to_le_bytes());
+    }
+    for x in global.iter().chain(extra).chain(grid).chain(perm) {
+        h.extend_from_slice(&x.to_le_bytes());
+    }
+    h
+}
+
 fn native_fixture_grid(grid: &[u64], code: u64, width: usize) -> Vec<u8> {
     let n = 2usize;
     let er = 2usize;
@@ -568,6 +604,200 @@ fn catalog_integration() {
         read_mpi_catalog(&bad_payload_path, comm),
         Err(CatalogError::Malformed("tail"))
     ));
+
+    // A payload offset that does not start immediately after the header is
+    // part of the same tail contract; the catalog must not expose the
+    // reader-internal "payload offset" reason.
+    let mut bad_offset = std::fs::read(&p).unwrap();
+    let payload_offset = u64_at(&bad_offset, 64);
+    bad_offset[64..72].copy_from_slice(&(payload_offset + 8).to_le_bytes());
+    let bad_offset_path = dir.join("bad-payload-offset.pio");
+    barrier_file(comm, &bad_offset_path, &bad_offset);
+    assert!(matches!(
+        read_mpi_catalog(&bad_offset_path, comm),
+        Err(CatalogError::Malformed("tail"))
+    ));
+
+    // When both the type descriptor and the payload offset are invalid, the
+    // catalog keeps its type-first precedence. Sharing the reader's structural
+    // validation must not silently adopt the reader's offset-first order.
+    let mut bad_type_and_offset = std::fs::read(&p).unwrap();
+    bad_type_and_offset[40..48].copy_from_slice(&999u64.to_le_bytes());
+    let payload_offset = u64_at(&bad_type_and_offset, 64);
+    bad_type_and_offset[64..72].copy_from_slice(&(payload_offset + 8).to_le_bytes());
+    let bad_type_and_offset_path = dir.join("bad-type-and-offset.pio");
+    barrier_file(comm, &bad_type_and_offset_path, &bad_type_and_offset);
+    assert!(matches!(
+        read_mpi_catalog(&bad_type_and_offset_path, comm),
+        Err(CatalogError::Malformed("type"))
+    ));
+
+    // #163: a complete v1 prefix whose declared header length exceeds the file
+    // is the "header bounds" defect. The bound is decided before the type
+    // descriptor, so a truncated header whose type is also invalid still
+    // reports the bounds defect instead of the type.
+    const V1_PREFIX_BYTES: usize = 96;
+    let mut truncated_bad_type = std::fs::read(&p).unwrap();
+    truncated_bad_type.truncate(V1_PREFIX_BYTES);
+    truncated_bad_type[40..48].copy_from_slice(&999u64.to_le_bytes());
+    assert!(
+        u64_at(&truncated_bad_type, 16) > V1_PREFIX_BYTES as u64,
+        "the fixture must declare a header longer than the truncated file"
+    );
+    let truncated_bad_type_path = dir.join("truncated-header-bad-type.pio");
+    barrier_file(comm, &truncated_bad_type_path, &truncated_bad_type);
+    let truncated_result = read_mpi_catalog(&truncated_bad_type_path, comm);
+    assert!(
+        matches!(
+            truncated_result,
+            Err(CatalogError::Malformed("header bounds"))
+        ),
+        "a truncated header with an invalid type must keep the bounds defect: {truncated_result:?}"
+    );
+
+    // #163: compound invalid headers keep origin/dev's `read_mpi_catalog`
+    // check order. The magic/version/commit identity check runs before the
+    // declared header bound, so an invalid identity dominates a truncated or
+    // oversized header length. The zero writer-grid check runs before the type
+    // descriptor and the payload offset. Collect every case so one run shows
+    // the whole precedence contract.
+    let mut precedence_failures = Vec::new();
+    let mut truncated_bad_identity = native_fixture_grid(&[1], 9, 4);
+    truncated_bad_identity.truncate(V1_PREFIX_BYTES);
+    truncated_bad_identity[..8].copy_from_slice(b"BROKEN!!");
+    assert!(u64_at(&truncated_bad_identity, 16) > V1_PREFIX_BYTES as u64);
+    let truncated_bad_identity_path = dir.join("truncated-header-bad-identity.pio");
+    barrier_file(comm, &truncated_bad_identity_path, &truncated_bad_identity);
+    let truncated_identity_result = read_mpi_catalog(&truncated_bad_identity_path, comm);
+    if !matches!(
+        &truncated_identity_result,
+        Err(CatalogError::Malformed("header"))
+    ) {
+        precedence_failures.push(format!(
+            "an invalid identity must dominate a truncated header: {truncated_identity_result:?}"
+        ));
+    }
+
+    let mut oversized_bad_identity = native_fixture_grid(&[1], 9, 4);
+    oversized_bad_identity[8..16].copy_from_slice(&3u64.to_le_bytes());
+    oversized_bad_identity[16..24].copy_from_slice(&((1024 * 1024 + 1) as u64).to_le_bytes());
+    assert!(u64_at(&oversized_bad_identity, 16) > oversized_bad_identity.len() as u64);
+    let oversized_bad_identity_path = dir.join("oversized-header-bad-identity.pio");
+    barrier_file(comm, &oversized_bad_identity_path, &oversized_bad_identity);
+    let oversized_identity_result = read_mpi_catalog(&oversized_bad_identity_path, comm);
+    if !matches!(
+        &oversized_identity_result,
+        Err(CatalogError::Malformed("header"))
+    ) {
+        precedence_failures.push(format!(
+            "an invalid identity must dominate an oversized header: {oversized_identity_result:?}"
+        ));
+    }
+
+    let zero_grid_bad_type = native_fixture_grid(&[], 999, 4);
+    assert_eq!(
+        u64_at(&zero_grid_bad_type, 80),
+        0,
+        "the fixture must have no writer grid axes"
+    );
+    let zero_grid_bad_type_path = dir.join("zero-grid-bad-type.pio");
+    barrier_file(comm, &zero_grid_bad_type_path, &zero_grid_bad_type);
+    let zero_grid_type_result = read_mpi_catalog(&zero_grid_bad_type_path, comm);
+    if !matches!(
+        &zero_grid_type_result,
+        Err(CatalogError::Malformed("header bounds"))
+    ) {
+        precedence_failures.push(format!(
+            "grid_rank=0 must dominate an invalid type: {zero_grid_type_result:?}"
+        ));
+    }
+
+    let mut zero_grid_bad_offset = native_fixture_grid(&[], 9, 4);
+    let header_len = u64_at(&zero_grid_bad_offset, 16);
+    zero_grid_bad_offset[64..72].copy_from_slice(&(header_len + 8).to_le_bytes());
+    let zero_grid_bad_offset_path = dir.join("zero-grid-bad-offset.pio");
+    barrier_file(comm, &zero_grid_bad_offset_path, &zero_grid_bad_offset);
+    let zero_grid_offset_result = read_mpi_catalog(&zero_grid_bad_offset_path, comm);
+    if !matches!(
+        &zero_grid_offset_result,
+        Err(CatalogError::Malformed("header bounds"))
+    ) {
+        precedence_failures.push(format!(
+            "grid_rank=0 must dominate an invalid payload offset: {zero_grid_offset_result:?}"
+        ));
+    }
+    // #163: the shared array validation must keep origin/dev's catalog order
+    // as well: writer-grid overflow, then payload-element overflow, then the
+    // combined shape/grid/permutation rejection. A generic array defect must
+    // not run before a payload-element overflow, and a global-shape overflow
+    // must not outrank a writer-grid overflow.
+    // The catalog folds global extents before extra extents. A zero extra
+    // extent must not turn an overflowing global product into an empty payload
+    // match, and the fixture declares no payload (field at offset 72 is zero).
+    let zero_extra_global_overflow =
+        native_fixture_arrays(&[u64::MAX, 2], &[0], &[1], &[0, 0], 9, 4);
+    assert_eq!(
+        u64_at(&zero_extra_global_overflow, 72),
+        0,
+        "the boundary fixture must declare an empty payload"
+    );
+    let array_cases: [(&str, Vec<u8>, &str); 8] = [
+        (
+            "writer-grid overflow before an extra-shape overflow",
+            native_fixture_arrays(&[4, 5], &[u64::MAX, 2], &[u64::MAX, 2], &[0, 1], 9, 4),
+            "grid",
+        ),
+        (
+            "writer-grid overflow before a global-shape overflow",
+            native_fixture_arrays(&[u64::MAX, 2], &[3, 2], &[u64::MAX, 2], &[0, 1], 9, 4),
+            "grid",
+        ),
+        (
+            "extra-shape overflow before an invalid permutation",
+            native_fixture_arrays(&[4, 5], &[u64::MAX, 2], &[1], &[0, 0], 9, 4),
+            "shape",
+        ),
+        (
+            "extra-shape overflow before an invalid writer grid",
+            native_fixture_arrays(&[4, 5], &[u64::MAX, 2], &[0], &[0, 1], 9, 4),
+            "shape",
+        ),
+        (
+            "extra-shape overflow before both a zero grid extent and a bad permutation",
+            native_fixture_arrays(&[4, 5], &[u64::MAX, 2], &[0], &[0, 0], 9, 4),
+            "shape",
+        ),
+        (
+            "global-shape overflow before an invalid permutation",
+            native_fixture_arrays(&[u64::MAX, 2], &[3, 2], &[1], &[0, 0], 9, 4),
+            "shape",
+        ),
+        (
+            "zero extra extent after a global-shape overflow",
+            zero_extra_global_overflow,
+            "shape",
+        ),
+        (
+            "combined shape, grid and permutation defects",
+            native_fixture_arrays(&[4, 5], &[3, 2], &[0], &[0, 0], 9, 4),
+            "shape/grid/permutation",
+        ),
+    ];
+    for (label, bytes, expected) in array_cases {
+        let path = dir.join(format!("array-precedence-{}.pio", label.replace(' ', "-")));
+        barrier_file(comm, &path, &bytes);
+        let result = read_mpi_catalog(&path, comm);
+        if !matches!(&result, Err(CatalogError::Malformed(reason)) if *reason == expected) {
+            precedence_failures.push(format!(
+                "{label}: expected Malformed({expected:?}), got {result:?}"
+            ));
+        }
+    }
+    assert!(
+        precedence_failures.is_empty(),
+        "#163 compound invalid header precedence:\n{}",
+        precedence_failures.join("\n")
+    );
 
     // An incomplete or malformed final named record must not be silently dropped.
     for (suffix, tail) in [("incomplete", vec![0u8; 1]), ("header-tail", vec![0u8; 72])] {
