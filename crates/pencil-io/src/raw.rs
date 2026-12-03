@@ -3,7 +3,7 @@ use crate::mpi_io::{
     DatatypeGuard, FileGuard, ReadPhases, abort_unrecoverable, aggregate_cleanup_result,
     agree_mpi_preparation, agree_phase, build_layout, checked_local_byte_count, collective_state,
     descriptor_agreement, duplicate_comm, finish_comm, finish_resources, mpi_preparation_error,
-    path_bytes, read_payload, set_file_errors_return,
+    path_bytes, read_payload, read_payload_error, set_file_errors_return,
 };
 use crate::options::{InfoGuard, RawByteOrder, RawReadOptions, agree_options};
 use crate::{IoError, OP_READ_RAW_MPI, ffi};
@@ -200,7 +200,7 @@ fn read_raw_inner<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
                 payload: "raw payload read",
             },
         )
-        .map_err(|error| error.agreement)?;
+        .map_err(read_payload_error)?;
         // Existing v1 decoding is little endian, not native endian. Reverse each
         // real component independently; never reverse a whole complex number.
         if options.endian.effective() == RawByteOrder::Big {

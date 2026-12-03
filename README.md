@@ -653,6 +653,14 @@ pack the full local payload and allocate byte or typed staging. The limit does
 not apply to HDF5 or metadata-only catalog operations. The API documentation
 identifies the wrapper type for each path.
 
+A native `MPI_File_set_view` failure while installing a named, raw, or session
+payload view for reading preserves `IoError::Mpi { operation: "MPI_File_set_view", code }`
+on each rank whose call failed; peers return the agreed
+`CollectivePrecondition` for that payload-view phase, and every destination
+stays unchanged. Payload-read failures remain `CollectivePrecondition`. The
+session byte-view reset (`reset_byte_view`) is outside that mapping and remains
+`CollectivePrecondition` on every rank (#164).
+
 Enable the optional native parallel HDF5 backend with Cargo features
 `system,parallel-hdf5`. It stores one versioned dataset at
 `/pencil_io_v4/data` in the same logical column-major order and strict scalar or

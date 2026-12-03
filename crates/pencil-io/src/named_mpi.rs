@@ -21,7 +21,7 @@ use crate::format::{IoElement, ReadTarget, element_count, pack_view};
 use crate::mpi_io::agree_phase;
 use crate::mpi_io::{
     DatatypeGuard, agree_mpi_preparation, build_layout, duplicate_comm, finish_resources,
-    path_bytes,
+    path_bytes, read_payload_error,
 };
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::{
@@ -1509,7 +1509,7 @@ fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
                 payload: "named payload read",
             },
         ) {
-            return Err(NamedIoError::Io(error.agreement));
+            return Err(NamedIoError::Io(read_payload_error(error)));
         }
         prepared(comm, target.prepare(&packed), "named physical staging")
     })();

@@ -6,7 +6,7 @@ use super::*;
 use crate::format::prepare_physical_decode;
 use crate::mpi_io::{
     CommGuard, FileGuard, ReadPhases, WritePhases, abort_unrecoverable, collective_state,
-    read_payload, write_payload_and_commit,
+    read_payload, read_payload_error, write_payload_and_commit,
 };
 use crate::{CatalogError, DatasetInfo, ScalarType};
 use mpi::topology::CartesianCommunicator;
@@ -531,7 +531,7 @@ impl<'c> MpiFileSession<'c> {
                     payload: "session payload read",
                 },
             ) {
-                return Err(error.agreement.into());
+                return Err(read_payload_error(error).into());
             }
             Ok(prepared(
                 comm,

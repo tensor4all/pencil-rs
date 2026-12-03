@@ -800,13 +800,7 @@ where
         },
     ) {
         finish_resources(comm, duplicate, file, datatype);
-        return Err(match error.step {
-            ReadStep::View => error.native.map_or(error.agreement, |code| IoError::Mpi {
-                operation: "MPI_File_set_view",
-                code,
-            }),
-            ReadStep::Payload => error.agreement,
-        });
+        return Err(read_payload_error(error));
     }
 
     // Validate layout and allocate decode scratch before native cleanup.
@@ -1265,6 +1259,18 @@ pub(crate) struct ReadError {
     pub(crate) step: ReadStep,
     pub(crate) agreement: IoError,
     pub(crate) native: Option<i32>,
+}
+
+/// Maps one failed read step for every read layer. A native view failure keeps
+/// its `MPI_File_set_view` code; payload failures stay collective preconditions.
+pub(crate) fn read_payload_error(error: ReadError) -> IoError {
+    match error.step {
+        ReadStep::View => error.native.map_or(error.agreement, |code| IoError::Mpi {
+            operation: "MPI_File_set_view",
+            code,
+        }),
+        ReadStep::Payload => error.agreement,
+    }
 }
 
 /// Reads one payload into staging after installing its view. The caller owns

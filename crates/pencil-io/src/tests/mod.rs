@@ -104,6 +104,44 @@ fn write_payload_error_maps_native_steps_and_preserves_peer_agreements() {
 }
 
 #[test]
+fn read_payload_error_maps_native_view_and_preserves_peer_agreements() {
+    use crate::mpi_io::{ReadError, ReadStep};
+
+    for (step, native, expected) in [
+        (ReadStep::View, Some(-71), Some("MPI_File_set_view")),
+        (ReadStep::View, None, None),
+        (ReadStep::Payload, Some(-71), None),
+        (ReadStep::Payload, None, None),
+    ] {
+        let actual = crate::mpi_io::read_payload_error(ReadError {
+            step,
+            agreement: IoError::CollectivePrecondition {
+                phase: "read error agreement",
+            },
+            native,
+        });
+        match (expected, actual) {
+            (
+                Some(operation),
+                IoError::Mpi {
+                    operation: got,
+                    code: -71,
+                },
+            ) => {
+                assert_eq!(got, operation);
+            }
+            (
+                None,
+                IoError::CollectivePrecondition {
+                    phase: "read error agreement",
+                },
+            ) => {}
+            (expected, actual) => panic!("unexpected mapping for {expected:?}: {actual:?}"),
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires a fresh MPI process; run this case under mpiexec"]
 fn session_and_named_write_errors_keep_pre_marker_primary_and_reads_are_atomic() {
     let universe = mpi::initialize().expect("MPI must initialize once");
@@ -299,6 +337,46 @@ fn session_and_named_write_errors_keep_pre_marker_primary_and_reads_are_atomic()
         "the injected reset failure must happen after the native payload read"
     );
     reader.close().unwrap();
+
+    // #164: the raw payload view sits at the option byte offset, so the
+    // zero-displacement reset fault reaches MPI_File_set_view itself. The
+    // failing rank keeps IoError::Mpi; peers report the agreed phase, and the
+    // destination is unchanged on every rank.
+    let raw_pencil = source.pencil().clone();
+    let raw_view_path = directory.join("raw-view-failure.bin");
+    root_status(&world, || {
+        let bytes =
+            raw_pencil.global_shape().iter().product::<usize>() * std::mem::size_of::<i32>();
+        std::fs::write(&raw_view_path, vec![0u8; bytes]).map_err(|error| error.to_string())
+    });
+    world.barrier();
+    let mut raw_target = PencilArray::from_elem(raw_pencil, ExtraShape::scalar(), -1i32).unwrap();
+    let raw_before = raw_target.as_slice().to_vec();
+    crate::ffi::FAIL_BYTE_RESET.with(|fault| fault.set(if world.rank() == 0 { 1 } else { 0 }));
+    let raw_view = super::read_mpi_raw(
+        &raw_view_path,
+        raw_target.view_mut(),
+        super::RawReadOptions::default(),
+    );
+    crate::ffi::FAIL_BYTE_RESET.with(|fault| fault.set(0));
+    let raw_view_ok = if world.rank() == 0 {
+        matches!(
+            &raw_view,
+            Err(IoError::Mpi {
+                operation: "MPI_File_set_view",
+                ..
+            })
+        )
+    } else {
+        matches!(
+            &raw_view,
+            Err(IoError::CollectivePrecondition {
+                phase: "raw file view"
+            })
+        )
+    } && raw_target.as_slice() == raw_before.as_slice();
+    every_rank(&world, || raw_view_ok);
+
     cleanup_owned_temp_dir(&world, &directory);
 }
 

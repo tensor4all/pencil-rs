@@ -113,6 +113,18 @@ Open MPI 4.1.6 can lose collective-write payloads; update to 4.1.7 or later
 local filesystems; on NFS, prefer updating. See
 [the known-issue notes](https://github.com/tensor4all/pencil-rs#open-mpi-416-collective-write-data-loss).
 
+## Compatibility notes
+
+- A native `MPI_File_set_view` failure while installing a named, raw, or session
+  payload view for reading preserves `IoError::Mpi { operation: "MPI_File_set_view", code }`
+  on each rank whose call failed. Peers still return the agreed
+  `CollectivePrecondition` with the payload-view phase (`"named read view"`,
+  `"raw file view"`, or `"session read view"`), and every destination stays
+  unchanged. Payload-read failures remain `CollectivePrecondition` (#164).
+- The session byte-view reset (`reset_byte_view`) is outside that mapping: a
+  failure there remains `CollectivePrecondition` with
+  `phase == "session byte view reset"` on every rank.
+
 No Julia, FFTW, or GPU is required. If transforms are also needed, `pencil-fft`
 uses MPI-free RustFFT/RealFFT by default, with distributed and native FFTW paths
 separately opt-in. Source license: MIT; see LICENSE and NOTICE.md for attribution
