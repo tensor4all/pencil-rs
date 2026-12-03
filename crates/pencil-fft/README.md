@@ -55,6 +55,18 @@ ranks must enter compatible calls in the same order. Coordinate local allocation
 failures before the next collective, and drop MPI-owned objects before MPI
 finalization. The `mpi_directions` example requires `system`.
 
+## Compatibility notes
+
+`LocalR2cError::StorageLayoutMismatch` was removed (#204). The sealed `FftReal`
+bound and `Complex<R>` guarantee the in-place real view, so the variant was
+unreachable; `StorageLengthMismatch` and `LengthOverflow` keep their checks and
+order. Callers matching the old variant should remove that arm.
+
+`LocalC2cPlan`'s four execution methods share private validation/execution
+helpers (#202); their public signatures and `LocalC2cError` variants are
+unchanged. The per-precision FFTW state refactor (#203) is internal to
+`pencil-fftw`.
+
 No HDF5, GPU, or Julia helper package is required. Source license: MIT; see
 LICENSE and NOTICE.md. FFTW itself is GPL v2 or later (or separately commercially
 licensed); dynamic loading is not a GPL exemption. Evaluate the runtime's terms

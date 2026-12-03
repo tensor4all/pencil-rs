@@ -92,14 +92,6 @@ impl<const N: usize> AxisPermutation<N> {
             })
     }
 
-    /// Returns the memory position of a logical axis, as [`Self::inverse_position`] does.
-    ///
-    /// This returns a [`Result`] because a [`SpatialAxis`] validated for a
-    /// different `N` may be out of bounds here.
-    pub fn position_of(&self, axis: SpatialAxis) -> Result<usize, AxisError> {
-        self.inverse_position(axis)
-    }
-
     /// Reorders logical-axis values into memory-axis order.
     pub fn permute<T: Copy>(&self, logical: [T; N]) -> [T; N] {
         std::array::from_fn(|memory_position| {
@@ -168,7 +160,6 @@ mod tests {
             dimensions: 3,
         });
 
-        assert_eq!(permutation.position_of(axis), expected);
         assert_eq!(permutation.inverse_position(axis), expected);
     }
 
@@ -181,25 +172,7 @@ mod tests {
             dimensions: 0,
         });
 
-        assert_eq!(permutation.position_of(axis), expected);
         assert_eq!(permutation.inverse_position(axis), expected);
-    }
-
-    #[test]
-    fn position_of_returns_memory_position() {
-        let permutation = AxisPermutation::<3>::new([2, 0, 1]).unwrap();
-        assert_eq!(
-            permutation.position_of(SpatialAxis::new::<3>(0).unwrap()),
-            Ok(1),
-        );
-        assert_eq!(
-            permutation.position_of(SpatialAxis::new::<3>(1).unwrap()),
-            Ok(2),
-        );
-        assert_eq!(
-            permutation.position_of(SpatialAxis::new::<3>(2).unwrap()),
-            Ok(0),
-        );
     }
 
     #[test]

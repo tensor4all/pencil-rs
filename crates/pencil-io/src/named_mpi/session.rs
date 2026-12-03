@@ -5,12 +5,14 @@
 use super::*;
 use crate::format::prepare_physical_decode;
 use crate::mpi_io::{
-    CommGuard, FileGuard, ReadPhases, WritePhases, abort_unrecoverable, collective_state,
-    read_payload, write_payload_and_commit,
+    CommGuard, FileGuard, FileOpenMode, ReadPhases, WritePhases, abort_unrecoverable,
+    agree_file_error_handler, close_agreed, create_subarray_datatype, read_payload,
+    read_payload_error, write_payload_and_commit,
 };
-use crate::{CatalogError, DatasetInfo, ScalarType};
+use crate::{CatalogError, DatasetInfo};
 use mpi::topology::CartesianCommunicator;
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::session_id::*;
 
 const NAMESPACE: u64 = 0x494f_0000_0005;
 const CREATE: u64 = 0x601;
@@ -22,7 +24,6 @@ const CATALOG: u64 = 0x606;
 const FLUSH: u64 = 0x607;
 const CLOSE: u64 = 0x608;
 const MAX_RECORDS: usize = 65_536;
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Errors specific to persistent MPI sessions; legacy error enums are unchanged.
 #[derive(Debug, thiserror::Error)]
@@ -162,26 +163,19 @@ impl<'c> MpiFileSession<'c> {
         let pc = prepared(comm, path_c(path), "session path preparation")?;
         crate::catalog::agree_bytes(comm, pc.as_bytes())?;
         // Only root advances the counter; zero is the broadcast exhaustion signal.
-        let mut id = 0;
-        if comm.rank() == 0 {
-            id = NEXT_ID
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                .unwrap_or(0);
-        }
-        comm.process_at_rank(0).broadcast_into(&mut id);
-        if id == 0 {
+        let Some(id) = next_session_id(comm) else {
             return Err(MpiSessionError::IdExhausted);
-        }
+        };
         let info = InfoGuard::new(comm, options)?;
         let duplicate = duplicate_comm(comm)?;
         let file = match open(
             comm,
-            duplicate.raw,
+            &duplicate,
             &pc,
             match op {
-                CREATE => 3,
-                OPEN_READ => 1,
-                _ => 2,
+                CREATE => FileOpenMode::Create,
+                OPEN_READ => FileOpenMode::Read,
+                _ => FileOpenMode::Update,
             },
             Some(&info),
         ) {
@@ -194,11 +188,7 @@ impl<'c> MpiFileSession<'c> {
         // No Session exists yet: constructor failures clean up acquired resources,
         // rather than invoking the open-session Drop fail-stop contract.
         let result = (|| -> Result<(), MpiSessionError> {
-            agree_phase(
-                comm,
-                ffi::file_set_errors_return(file) == ffi::MPI_SUCCESS as i32,
-                "session file error handler",
-            )?;
+            agree_file_error_handler(comm, file, "session file error handler", |_| None)?;
             if op == CREATE {
                 write_metadata(comm, file, 0, &container_header())?;
                 agree_phase(
@@ -310,9 +300,11 @@ impl<'c> MpiFileSession<'c> {
         let code = datatype
             .as_mut()
             .map_or(ffi::MPI_SUCCESS as i32, |d| ffi::type_free(&mut d.raw));
-        if !collective_state(self.comm, code == ffi::MPI_SUCCESS as i32).0 {
-            abort_unrecoverable(self.comm.as_raw(), "session MPI_Type_free");
-        }
+        close_agreed(
+            self.comm,
+            code == ffi::MPI_SUCCESS as i32,
+            "session MPI_Type_free",
+        );
         if reset.is_err() {
             self.poisoned = true;
         }
@@ -340,20 +332,17 @@ impl<'c> MpiFileSession<'c> {
             return Err(MpiSessionError::ReadOnly);
         }
         let comm = self.comm;
-        let layout_result = build_layout(
+        let layout = crate::mpi_io::prepared_layout(
+            comm,
             view.pencil().global_shape(),
             view.extra_shape().dimensions(),
             &view.local_spatial_shape(),
             view.pencil().local_ranges(),
             view.len(),
             T::WIDTH,
-        );
-        if let Err(agreement) =
-            agree_mpi_preparation(comm, layout_result.as_ref().err(), "session write layout")
-        {
-            return Err(NamedIoError::Io(agreement).into());
-        }
-        let layout = layout_result.map_err(NamedIoError::Io)?;
+            "session write layout",
+        )
+        .map_err(NamedIoError::Io)?;
         let packed = prepared(comm, pack_view(&view), "session payload packing")?;
         // Keep the injected reset fault scoped to this write, not its catalog scan.
         #[cfg(test)]
@@ -388,20 +377,12 @@ impl<'c> MpiFileSession<'c> {
         let mut mutated = false;
         let mut marker_attempted = false;
         let result = (|| -> Result<(), MpiSessionError> {
-            let native = if layout.empty {
-                Ok(None)
-            } else {
-                ffi::type_create_subarray(
-                    &layout.global,
-                    &layout.local,
-                    &layout.starts,
-                    comm.as_raw(),
-                )
-                .map(|raw| Some(DatatypeGuard { raw }))
-            };
-            let ok = native.is_ok();
-            datatype = native.ok().flatten();
-            agree_phase(comm, ok, "session write datatype")?;
+            let (native, filetype) =
+                create_subarray_datatype(comm, &layout, || IoError::CollectivePrecondition {
+                    phase: "session write datatype",
+                })
+                .map_err(MpiSessionError::Io)?;
+            datatype = native;
             mutated = true;
             write_metadata(comm, file, tail, &head)?;
             agree_phase(
@@ -409,7 +390,6 @@ impl<'c> MpiFileSession<'c> {
                 ffi::file_sync(file) == ffi::MPI_SUCCESS as i32,
                 "session header flush",
             )?;
-            let ft = datatype.as_ref().map_or_else(ffi::byte_datatype, |d| d.raw);
             if let Err(error) = write_payload_and_commit(
                 comm,
                 file,
@@ -417,7 +397,7 @@ impl<'c> MpiFileSession<'c> {
                 self.options.mode,
                 (tail + head.len()) as i64,
                 &packed,
-                ft,
+                filetype,
                 None,
                 (end - 8) as i64,
                 WritePhases {
@@ -465,20 +445,17 @@ impl<'c> MpiFileSession<'c> {
             READ,
         )?;
         let comm = self.comm;
-        let layout_result = build_layout(
+        let layout = crate::mpi_io::prepared_layout(
+            comm,
             view.pencil().global_shape(),
             view.extra_shape().dimensions(),
             &view.local_spatial_shape(),
             view.pencil().local_ranges(),
             view.len(),
             T::WIDTH,
-        );
-        if let Err(agreement) =
-            agree_mpi_preparation(comm, layout_result.as_ref().err(), "session read layout")
-        {
-            return Err(NamedIoError::Io(agreement).into());
-        }
-        let layout = layout_result.map_err(NamedIoError::Io)?;
+            "session read layout",
+        )
+        .map_err(NamedIoError::Io)?;
         let size = prepared(
             comm,
             view.len().checked_mul(T::WIDTH).ok_or(IoError::SizeLimit {
@@ -503,35 +480,26 @@ impl<'c> MpiFileSession<'c> {
         let file = self.file();
         let mut datatype = None;
         let result = (|| -> Result<_, MpiSessionError> {
-            let native = if layout.empty {
-                Ok(None)
-            } else {
-                ffi::type_create_subarray(
-                    &layout.global,
-                    &layout.local,
-                    &layout.starts,
-                    comm.as_raw(),
-                )
-                .map(|raw| Some(DatatypeGuard { raw }))
-            };
-            let ok = native.is_ok();
-            datatype = native.ok().flatten();
-            agree_phase(comm, ok, "session read datatype")?;
-            let ft = datatype.as_ref().map_or_else(ffi::byte_datatype, |d| d.raw);
+            let (native, filetype) =
+                create_subarray_datatype(comm, &layout, || IoError::CollectivePrecondition {
+                    phase: "session read datatype",
+                })
+                .map_err(MpiSessionError::Io)?;
+            datatype = native;
             if let Err(error) = read_payload(
                 comm,
                 file,
                 self.info_raw(),
                 self.options.mode,
                 record.payload_offset as i64,
-                ft,
+                filetype,
                 &mut packed,
                 ReadPhases {
                     view: "session read view",
                     payload: "session payload read",
                 },
             ) {
-                return Err(error.agreement.into());
+                return Err(read_payload_error(error).into());
             }
             Ok(prepared(
                 comm,
@@ -560,14 +528,10 @@ impl<'c> MpiFileSession<'c> {
             "session catalog allocation",
         )?;
         for r in records {
-            out.push(DatasetInfo {
-                name: Some(String::from_utf8(r.name).expect("scanner validated UTF-8")),
-                scalar_type: ScalarType::decode(r.typ, r.width as u64)
-                    .expect("scanner validated scalar"),
-                global_shape: r.global.into_iter().map(|n| n as u64).collect(),
-                extra_shape: r.extra.into_iter().map(|n| n as u64).collect(),
-                provenance: Vec::new(),
-            });
+            out.push(
+                r.dataset_info()
+                    .expect("scanner validated the record fields"),
+            );
         }
         Ok(out)
     }

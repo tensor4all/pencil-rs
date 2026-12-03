@@ -104,6 +104,44 @@ fn write_payload_error_maps_native_steps_and_preserves_peer_agreements() {
 }
 
 #[test]
+fn read_payload_error_maps_native_view_and_preserves_peer_agreements() {
+    use crate::mpi_io::{ReadError, ReadStep};
+
+    for (step, native, expected) in [
+        (ReadStep::View, Some(-71), Some("MPI_File_set_view")),
+        (ReadStep::View, None, None),
+        (ReadStep::Payload, Some(-71), None),
+        (ReadStep::Payload, None, None),
+    ] {
+        let actual = crate::mpi_io::read_payload_error(ReadError {
+            step,
+            agreement: IoError::CollectivePrecondition {
+                phase: "read error agreement",
+            },
+            native,
+        });
+        match (expected, actual) {
+            (
+                Some(operation),
+                IoError::Mpi {
+                    operation: got,
+                    code: -71,
+                },
+            ) => {
+                assert_eq!(got, operation);
+            }
+            (
+                None,
+                IoError::CollectivePrecondition {
+                    phase: "read error agreement",
+                },
+            ) => {}
+            (expected, actual) => panic!("unexpected mapping for {expected:?}: {actual:?}"),
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires a fresh MPI process; run this case under mpiexec"]
 fn session_and_named_write_errors_keep_pre_marker_primary_and_reads_are_atomic() {
     let universe = mpi::initialize().expect("MPI must initialize once");
@@ -299,6 +337,46 @@ fn session_and_named_write_errors_keep_pre_marker_primary_and_reads_are_atomic()
         "the injected reset failure must happen after the native payload read"
     );
     reader.close().unwrap();
+
+    // #164: the raw payload view sits at the option byte offset, so the
+    // zero-displacement reset fault reaches MPI_File_set_view itself. The
+    // failing rank keeps IoError::Mpi; peers report the agreed phase, and the
+    // destination is unchanged on every rank.
+    let raw_pencil = source.pencil().clone();
+    let raw_view_path = directory.join("raw-view-failure.bin");
+    root_status(&world, || {
+        let bytes =
+            raw_pencil.global_shape().iter().product::<usize>() * std::mem::size_of::<i32>();
+        std::fs::write(&raw_view_path, vec![0u8; bytes]).map_err(|error| error.to_string())
+    });
+    world.barrier();
+    let mut raw_target = PencilArray::from_elem(raw_pencil, ExtraShape::scalar(), -1i32).unwrap();
+    let raw_before = raw_target.as_slice().to_vec();
+    crate::ffi::FAIL_BYTE_RESET.with(|fault| fault.set(if world.rank() == 0 { 1 } else { 0 }));
+    let raw_view = super::read_mpi_raw(
+        &raw_view_path,
+        raw_target.view_mut(),
+        super::RawReadOptions::default(),
+    );
+    crate::ffi::FAIL_BYTE_RESET.with(|fault| fault.set(0));
+    let raw_view_ok = if world.rank() == 0 {
+        matches!(
+            &raw_view,
+            Err(IoError::Mpi {
+                operation: "MPI_File_set_view",
+                ..
+            })
+        )
+    } else {
+        matches!(
+            &raw_view,
+            Err(IoError::CollectivePrecondition {
+                phase: "raw file view"
+            })
+        )
+    } && raw_target.as_slice() == raw_before.as_slice();
+    every_rank(&world, || raw_view_ok);
+
     cleanup_owned_temp_dir(&world, &directory);
 }
 
@@ -416,26 +494,15 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
         crate::named_mpi::session::test_native_cleanup_child(&directory, &source);
     }
 
-    {
+    // #193: a zero extent anywhere makes the element count zero first, so
+    // both an overflowing prefix before the zero and a leading zero decode as
+    // an empty payload. A zero-less shape keeps the checked overflow
+    // rejection; `[usize::MAX, 2]` is a genuine overflow that cannot be an
+    // `ExtraShape`, so check the shared count directly.
+    for dims in [[usize::MAX, 2, 0], [0, usize::MAX, 2]] {
         let mut empty = PencilArray::from_elem(
             std::sync::Arc::clone(source.pencil()),
-            ExtraShape::new([usize::MAX, 2, 0]).unwrap(),
-            0i32,
-        )
-        .unwrap();
-        let view = empty.view_mut();
-        assert!(matches!(
-            crate::format::prepare_physical_decode(&view, &[]),
-            Err(IoError::SizeLimit {
-                what: "element count"
-            })
-        ));
-    }
-
-    {
-        let mut empty = PencilArray::from_elem(
-            std::sync::Arc::clone(source.pencil()),
-            ExtraShape::new([0, usize::MAX, 2]).unwrap(),
+            ExtraShape::new(dims).unwrap(),
             0i32,
         )
         .unwrap();
@@ -444,6 +511,12 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
         plan.decode_into(&[], view.as_mut_slice());
         assert!(view.is_empty());
     }
+    assert!(matches!(
+        crate::format::element_count(&[usize::MAX, 2]),
+        Err(IoError::SizeLimit {
+            what: "element count"
+        })
+    ));
     crate::chunked::tests::cleanup_and_native_contracts(&world);
     let valid_path = directory.join("valid.pio");
     root_status(&world, || reset(&valid_path));
@@ -1283,7 +1356,8 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
     }
 
     // Collection preparation validates every member and the staging length
-    // before commit, including products that overflow only after a zero extent.
+    // before commit. #193 makes a zero extent empty before an overflowing
+    // nonzero prefix, while a zero-less overflow still fails with SizeLimit.
     {
         let extra = ExtraShape::new([2]).unwrap();
         let mut members: Vec<_> = (0..2)
@@ -1312,26 +1386,63 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
                 .all(|member| member.as_slice().iter().all(|&value| value == -41))
         );
 
-        let overflow =
+        let zero_first =
             ExtraShape::new([i32::MAX as usize, i32::MAX as usize, i32::MAX as usize, 0]).unwrap();
         let mut empty: Vec<_> = (0..2)
             .map(|_| {
-                PencilArray::from_elem(destination.pencil().clone(), overflow.clone(), -42i32)
+                PencilArray::from_elem(destination.pencil().clone(), zero_first.clone(), -42i32)
                     .unwrap()
             })
             .collect();
-        let count = empty.len();
-        let mut views = member_views(&mut empty);
+        let empty_count = empty.len();
+        let mut empty_views = member_views(&mut empty);
         let target = crate::format::ReadTarget::collection(
-            &mut views,
+            &mut empty_views,
             vec![
-                count,
                 i32::MAX as usize,
                 i32::MAX as usize,
                 i32::MAX as usize,
                 0,
+                empty_count,
             ],
             0,
+            Vec::new(),
+        );
+        assert!(
+            target.prepare(&[]).is_ok(),
+            "a zero extent must make the collection payload empty before overflow"
+        );
+        drop(target);
+        drop(empty_views);
+        assert!(empty.iter().all(|member| member.is_empty()));
+
+        // Without a zero extent the overflowing prefix is still rejected before
+        // commit, and a destination with storage keeps its values. The dense
+        // layout gives every rank a nonzero local spatial extent, so the check
+        // does not depend on the process count. The overflowing shape cannot be
+        // an `ExtraShape`, so the combined wire shape carries it instead.
+        let dense_topology = MpiTopology::<2>::new(&world, [size, 1]).unwrap();
+        let dense_pencil = Pencil::<2, 2>::new(dense_topology, [size, 5], [0, 1]).unwrap();
+        let member_extra = ExtraShape::new([2]).unwrap();
+        let mut protected: Vec<_> = (0..2)
+            .map(|_| {
+                PencilArray::from_elem(dense_pencil.clone(), member_extra.clone(), -43i32).unwrap()
+            })
+            .collect();
+        let before = snapshot(&protected);
+        let protected_count = protected.len();
+        let protected_len = protected[0].len() * protected_count;
+        let mut protected_views = member_views(&mut protected);
+        let target = crate::format::ReadTarget::collection(
+            &mut protected_views,
+            vec![
+                i32::MAX as usize,
+                i32::MAX as usize,
+                i32::MAX as usize,
+                5,
+                protected_count,
+            ],
+            protected_len,
             Vec::new(),
         );
         assert!(matches!(
@@ -1341,8 +1452,8 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
             })
         ));
         drop(target);
-        drop(views);
-        assert!(empty.iter().all(|member| member.is_empty()));
+        drop(protected_views);
+        assert_members_unchanged(&protected, &before);
     }
 
     let calls = crate::ffi::test_payload_calls();
@@ -1511,4 +1622,117 @@ fn assert_i32_values(array: &PencilArray<i32, 2, 2>) {
             );
         }
     }
+}
+
+#[test]
+fn element_count_reaches_a_zero_extent_before_it_can_overflow() {
+    use crate::format::element_count;
+
+    // #193: a zero extent makes the element count zero wherever it appears,
+    // matching `pencil_array`'s `checked_product`. A shape without a zero
+    // extent keeps the `SizeLimit` rejection.
+    for dims in [
+        &[i32::MAX as usize, i32::MAX as usize, 5, 0][..],
+        &[0, i32::MAX as usize, i32::MAX as usize][..],
+        &[i32::MAX as usize, 0, i32::MAX as usize][..],
+        &[0][..],
+    ] {
+        assert_eq!(
+            element_count(dims).ok(),
+            Some(0),
+            "a zero extent must zero the count before it can overflow: {dims:?}"
+        );
+    }
+    assert_eq!(element_count(&[2, 3]).ok(), Some(6));
+    // `[i32::MAX, i32::MAX]` is only about 2^62 and fits a 64-bit `usize`, so
+    // a genuine overflow needs a third non-zero extent (the issue's `5`).
+    for dims in [
+        &[i32::MAX as usize, i32::MAX as usize, 5][..],
+        &[i32::MAX as usize, i32::MAX as usize, 5, 5][..],
+    ] {
+        assert!(
+            matches!(
+                element_count(dims),
+                Err(crate::IoError::SizeLimit {
+                    what: "element count"
+                })
+            ),
+            "a nonzero overflowing shape must keep failing with SizeLimit: {dims:?}"
+        );
+    }
+}
+
+/// Writes one v4-shaped HDF5 file whose dataset optionally carries the
+/// zero-extra attribute. Only that attribute's presence matters: the production
+/// zero-extra branch queries `H5Aexists` before reading any other metadata.
+#[cfg(feature = "parallel-hdf5")]
+fn write_zero_extra_fixture(path: &Path, extra_present: bool) -> Result<(), String> {
+    let file = hdf5_metno::File::create(path).map_err(|error| error.to_string())?;
+    let group = file
+        .create_group("pencil_io_v4")
+        .map_err(|error| error.to_string())?;
+    let dataset = group
+        .new_dataset::<f64>()
+        .shape([1usize])
+        .create("data")
+        .map_err(|error| error.to_string())?;
+    if extra_present {
+        dataset
+            .new_attr::<u64>()
+            .shape([1usize])
+            .create("pencil_io_extra_shape")
+            .and_then(|attribute| attribute.write_raw(&[2u64]))
+            .map_err(|error| error.to_string())?;
+    }
+    drop((dataset, group));
+    file.close().map_err(|error| error.to_string())
+}
+
+#[cfg(feature = "parallel-hdf5")]
+#[test]
+#[ignore = "requires an MPI launcher and exactly two fresh MPI processes"]
+fn mixed_zero_extra_branch_returns_extra_shape_mismatch_on_every_rank() {
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    assert_eq!(world.size(), 2, "run this test with exactly two ranks");
+    let topology = MpiTopology::<1>::new(&world, [2]).expect("1-D process grid");
+    let directory = owned_temp_dir(&world, "pencil-io-zero-extra-mixed");
+
+    // #180: the zero-extra branch of the metadata validation, not a synthetic
+    // gate call, must decide the mixed presence. Rank 0's object carries the
+    // extra-shape attribute source and rank 1's does not, so the production
+    // branch has to report the same `extra shape` mismatch on every rank.
+    let present = directory.join("extra-shape-present.h5");
+    let absent = directory.join("extra-shape-absent.h5");
+    root_status(&world, || {
+        write_zero_extra_fixture(&present, true)?;
+        write_zero_extra_fixture(&absent, false)
+    });
+    world.barrier();
+
+    let local = if world.rank() == 0 { &present } else { &absent };
+    let file = hdf5_metno::File::open_rw(local).expect("open the zero-extra fixture");
+    let dataset = file
+        .dataset("pencil_io_v4/data")
+        .expect("zero-extra fixture dataset");
+    let result = crate::hdf5_io::attribute_absent_phase(
+        topology.communicator(),
+        dataset.id(),
+        crate::hdf5_schema::Attribute::ExtraShape.name(),
+        "HDF5 zero-extra metadata",
+        "extra shape",
+    );
+    assert!(
+        matches!(
+            &result,
+            Err(IoError::MetadataMismatch {
+                field: "extra shape"
+            })
+        ),
+        "rank {}: mixed zero-extra presence must be MetadataMismatch {{ field: \"extra shape\" }}, got {result:?}",
+        world.rank()
+    );
+    drop(dataset);
+    file.close().expect("close the zero-extra fixture");
+    cleanup_owned_temp_dir(&world, &directory);
 }

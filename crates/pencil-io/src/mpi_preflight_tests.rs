@@ -1116,7 +1116,9 @@ fn catalog_fault_checks(rig: &Rig<'_>) {
             |error| {
                 matches!(
                     error,
-                    NamedIoError::Io(IoError::CollectiveDescriptorMismatch)
+                    NamedIoError::Io(IoError::InvalidFile {
+                        reason: "file size differs between ranks"
+                    })
                 )
             },
             3,

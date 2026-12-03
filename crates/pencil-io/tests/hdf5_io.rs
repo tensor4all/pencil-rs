@@ -1018,6 +1018,26 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
         );
     }
 
+    // The parallel catalog validates the scalar descriptor in its own agreed
+    // phase before the general metadata agreement; the session keeps its own
+    // combined "session catalog scalar metadata" phase.
+    prepare_case(&world, &baseline_path, &case_path, |case| {
+        let file = h5(File::open_rw(case))?;
+        let dataset =
+            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
+        replace_u64_attr(&dataset, "pencil_io_type", &[99])?;
+        h5(file.flush())?;
+        h5(file.close())
+    });
+    let scalar_error = read_hdf5_catalog(&case_path, catalog_topology.communicator()).unwrap_err();
+    assert!(matches!(
+        scalar_error,
+        CatalogError::Io(IoError::CollectivePrecondition {
+            phase: "HDF5 catalog scalar type"
+        })
+    ));
+    world.barrier();
+
     // Old namespaces are strict rejections even when their dataset metadata is
     // otherwise v4-valid; the destination stays untouched.
     for (index, group) in ["pencil_io_v1", "pencil_io_v2", "pencil_io_v3"]
@@ -1088,6 +1108,27 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
     });
     assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
         matches!(error, IoError::IncompleteFile)
+    });
+
+    // #180: an invalid scalar descriptor remains primary when the same file is
+    // also uncommitted. The commit marker is checked by the same gate, but the
+    // scalar metadata failure is the scalar-priority error on every rank.
+    prepare_case(&world, &baseline_path, &case_path, |case| {
+        let file = h5(File::open_rw(case))?;
+        let dataset =
+            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
+        replace_u64_attr(&dataset, "pencil_io_commit", &[INCOMPLETE_MARKER])?;
+        replace_u64_attr(&dataset, "pencil_io_type", &[99])?;
+        h5(file.flush())?;
+        h5(file.close())
+    });
+    assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
+        matches!(
+            error,
+            IoError::MetadataMismatch {
+                field: "version, rank, or type"
+            }
+        )
     });
 
     prepare_case(&world, &baseline_path, &case_path, |case| {

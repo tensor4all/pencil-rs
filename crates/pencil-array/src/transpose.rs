@@ -1056,61 +1056,154 @@ fn advance_region<const N: usize>(
     }
 }
 
-/// Visits every region run in logical column-major payload order, passing the
-/// storage offset and payload offset of each run to `visit`.
-fn walk_region<const N: usize>(walk: &RegionWalk<N>, mut visit: impl FnMut(usize, usize)) {
+/// The `expect` messages of the shared send/receive region transfer.
+struct RegionMessages {
+    region: &'static str,
+    offset: &'static str,
+    displacement: &'static str,
+    segment: &'static str,
+    payload: &'static str,
+    index: &'static str,
+}
+
+const SEND_REGION_MESSAGES: RegionMessages = RegionMessages {
+    region: "checked exchange preflight validated send region",
+    offset: "checked exchange preflight validated source offset",
+    displacement: "checked exchange preflight validated send displacement",
+    segment: "checked exchange preflight validated send segment",
+    payload: "checked exchange preflight validated send payload",
+    index: "checked exchange preflight validated send index",
+};
+
+const RECEIVE_REGION_MESSAGES: RegionMessages = RegionMessages {
+    region: "checked exchange preflight validated receive region",
+    offset: "checked exchange preflight validated destination offset",
+    displacement: "checked exchange preflight validated receive displacement",
+    segment: "checked exchange preflight validated receive segment",
+    payload: "checked exchange preflight validated receive payload",
+    index: "checked exchange preflight validated receive index",
+};
+
+/// Copies one region between pencil storage and its contiguous logical
+/// column-major payload form.
+///
+/// The payload is a packed run per odometer position, so it needs no second
+/// walk: its offset starts at zero and advances by `run_len`. The storage side
+/// starts at `walk.start` inside the storage slice. `PAYLOAD_IS_DESTINATION`
+/// selects packing (storage to payload) or unpacking (payload to storage) at
+/// compile time, so the per-run direction test disappears from the loop.
+fn copy_region_payload<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bool>(
+    walk: &RegionWalk<N>,
+    source: &[T],
+    destination: &mut [T],
+) {
     if walk.run_len == 0 {
         return;
     }
     let mut counter = [0usize; N];
-    let mut offset = walk.start;
+    let mut storage_offset = walk.start;
     let mut payload_offset = 0usize;
     for position in 0..walk.outer_len {
-        visit(offset, payload_offset);
-        payload_offset += walk.run_len;
+        let payload_end = payload_offset + walk.run_len;
+        if PAYLOAD_IS_DESTINATION {
+            if walk.run_stride == 1 {
+                destination[payload_offset..payload_end]
+                    .copy_from_slice(&source[storage_offset..storage_offset + walk.run_len]);
+            } else {
+                for index in 0..walk.run_len {
+                    destination[payload_offset + index] =
+                        source[storage_offset + index * walk.run_stride];
+                }
+            }
+        } else if walk.run_stride == 1 {
+            destination[storage_offset..storage_offset + walk.run_len]
+                .copy_from_slice(&source[payload_offset..payload_end]);
+        } else {
+            for index in 0..walk.run_len {
+                destination[storage_offset + index * walk.run_stride] =
+                    source[payload_offset + index];
+            }
+        }
+        payload_offset = payload_end;
         if position + 1 == walk.outer_len {
             break;
         }
-        advance_region(walk, &mut counter, &mut offset);
+        advance_region(walk, &mut counter, &mut storage_offset);
     }
 }
 
-/// Copies one region from pencil storage into payload order.
-fn copy_region_to_payload<T: Copy, const N: usize>(
-    walk: &RegionWalk<N>,
-    storage: &[T],
-    payload: &mut [T],
+/// Transfers one direction of a checked exchange, selecting the peer's send or
+/// receive region and displacement. `PAYLOAD_IS_DESTINATION` selects packing
+/// (storage to payload) or unpacking (payload to storage) at compile time.
+fn transfer_region_regions<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bool>(
+    peers: &[PeerMetadata<N>],
+    skip_peer_coordinate: Option<usize>,
+    layout: &LocalLayout<'_, N>,
+    extra_count: usize,
+    source: &[T],
+    destination: &mut [T],
 ) {
-    walk_region(walk, |offset, payload_offset| {
-        let payload_end = payload_offset + walk.run_len;
-        if walk.run_stride == 1 {
-            payload[payload_offset..payload_end]
-                .copy_from_slice(&storage[offset..offset + walk.run_len]);
+    if extra_count == 0 {
+        return;
+    }
+    for peer in peers {
+        let (region, spatial_len, displacement, messages) = if PAYLOAD_IS_DESTINATION {
+            (
+                &peer.send_region,
+                peer.send_spatial_len,
+                peer.send_spatial_displacement,
+                &SEND_REGION_MESSAGES,
+            )
         } else {
-            for index in 0..walk.run_len {
-                payload[payload_offset + index] = storage[offset + index * walk.run_stride];
+            (
+                &peer.receive_region,
+                peer.receive_spatial_len,
+                peer.receive_spatial_displacement,
+                &RECEIVE_REGION_MESSAGES,
+            )
+        };
+        if skip_peer_coordinate == Some(peer.peer_coordinate) || spatial_len == 0 {
+            continue;
+        }
+        let storage_walk = region_walk(layout, region).expect(messages.region);
+        debug_assert_eq!(storage_walk.outer_len * storage_walk.run_len, spatial_len);
+        let max_offset = (extra_count - 1)
+            .checked_mul(layout.local_len)
+            .and_then(|extra_offset| extra_offset.checked_add(storage_walk.max_offset))
+            .unwrap_or_else(|| panic!("{}", messages.offset));
+        debug_assert!(max_offset < layout.local_len.saturating_mul(extra_count));
+        let segment_start = displacement
+            .checked_mul(extra_count)
+            .unwrap_or_else(|| panic!("{}", messages.displacement));
+        for extra_linear in 0..extra_count {
+            let storage_offset = extra_linear
+                .checked_mul(layout.local_len)
+                .unwrap_or_else(|| panic!("{}", messages.offset));
+            let payload_offset = segment_start
+                .checked_add(
+                    extra_linear
+                        .checked_mul(spatial_len)
+                        .unwrap_or_else(|| panic!("{}", messages.segment)),
+                )
+                .unwrap_or_else(|| panic!("{}", messages.payload));
+            let payload_end = payload_offset
+                .checked_add(spatial_len)
+                .unwrap_or_else(|| panic!("{}", messages.index));
+            if PAYLOAD_IS_DESTINATION {
+                copy_region_payload::<T, N, true>(
+                    &storage_walk,
+                    &source[storage_offset..],
+                    &mut destination[payload_offset..payload_end],
+                );
+            } else {
+                copy_region_payload::<T, N, false>(
+                    &storage_walk,
+                    &source[payload_offset..payload_end],
+                    &mut destination[storage_offset..],
+                );
             }
         }
-    });
-}
-
-/// Copies one region from payload order into pencil storage.
-fn copy_region_from_payload<T: Copy, const N: usize>(
-    walk: &RegionWalk<N>,
-    payload: &[T],
-    storage: &mut [T],
-) {
-    walk_region(walk, |offset, payload_offset| {
-        let payload_end = payload_offset + walk.run_len;
-        if walk.run_stride == 1 {
-            storage[offset..offset + walk.run_len]
-                .copy_from_slice(&payload[payload_offset..payload_end]);
-        } else {
-            for index in 0..walk.run_len {
-                storage[offset + index * walk.run_stride] = payload[payload_offset + index];
-            }
-        }
-    });
+    }
 }
 
 fn pack_source_regions<T: Copy, const N: usize>(
@@ -1142,46 +1235,14 @@ fn pack_source_regions_skipping<T: Copy, const N: usize>(
     extra_count: usize,
 ) {
     debug_assert_eq!(send_buffer.len(), send_len);
-    if extra_count == 0 {
-        return;
-    }
-    for peer in peers {
-        if skip_peer_coordinate == Some(peer.peer_coordinate) || peer.send_spatial_len == 0 {
-            continue;
-        }
-        let walk = region_walk(layout, &peer.send_region)
-            .expect("checked exchange preflight validated send region");
-        debug_assert_eq!(walk.outer_len * walk.run_len, peer.send_spatial_len);
-        let max_offset = (extra_count - 1)
-            .checked_mul(layout.local_len)
-            .and_then(|extra_offset| extra_offset.checked_add(walk.max_offset))
-            .expect("checked exchange preflight validated source offset");
-        debug_assert!(max_offset < layout.local_len.saturating_mul(extra_count));
-        let segment_start = peer
-            .send_spatial_displacement
-            .checked_mul(extra_count)
-            .expect("checked exchange preflight validated send displacement");
-        for extra_linear in 0..extra_count {
-            let source_extra_offset = extra_linear
-                .checked_mul(layout.local_len)
-                .expect("checked exchange preflight validated source offset");
-            let payload_offset = segment_start
-                .checked_add(
-                    extra_linear
-                        .checked_mul(peer.send_spatial_len)
-                        .expect("checked exchange preflight validated send segment"),
-                )
-                .expect("checked exchange preflight validated send payload");
-            let payload_end = payload_offset
-                .checked_add(peer.send_spatial_len)
-                .expect("checked exchange preflight validated send index");
-            copy_region_to_payload(
-                &walk,
-                &source_storage[source_extra_offset..],
-                &mut send_buffer[payload_offset..payload_end],
-            );
-        }
-    }
+    transfer_region_regions::<T, N, true>(
+        peers,
+        skip_peer_coordinate,
+        layout,
+        extra_count,
+        source_storage,
+        send_buffer,
+    );
 }
 
 pub(crate) fn pack_source<T: Copy, const N: usize, const M: usize>(
@@ -1247,46 +1308,14 @@ fn unpack_destination_regions_skipping<T: Copy, const N: usize>(
     receive_buffer: &[T],
     extra_count: usize,
 ) {
-    if extra_count == 0 {
-        return;
-    }
-    for peer in peers {
-        if skip_peer_coordinate == Some(peer.peer_coordinate) || peer.receive_spatial_len == 0 {
-            continue;
-        }
-        let walk = region_walk(layout, &peer.receive_region)
-            .expect("checked exchange preflight validated receive region");
-        debug_assert_eq!(walk.outer_len * walk.run_len, peer.receive_spatial_len);
-        let max_offset = (extra_count - 1)
-            .checked_mul(layout.local_len)
-            .and_then(|extra_offset| extra_offset.checked_add(walk.max_offset))
-            .expect("checked exchange preflight validated destination offset");
-        debug_assert!(max_offset < layout.local_len.saturating_mul(extra_count));
-        let segment_start = peer
-            .receive_spatial_displacement
-            .checked_mul(extra_count)
-            .expect("checked exchange preflight validated receive displacement");
-        for extra_linear in 0..extra_count {
-            let destination_extra_offset = extra_linear
-                .checked_mul(layout.local_len)
-                .expect("checked exchange preflight validated destination offset");
-            let payload_offset = segment_start
-                .checked_add(
-                    extra_linear
-                        .checked_mul(peer.receive_spatial_len)
-                        .expect("checked exchange preflight validated receive segment"),
-                )
-                .expect("checked exchange preflight validated receive payload");
-            let payload_end = payload_offset
-                .checked_add(peer.receive_spatial_len)
-                .expect("checked exchange preflight validated receive index");
-            copy_region_from_payload(
-                &walk,
-                &receive_buffer[payload_offset..payload_end],
-                &mut destination_storage[destination_extra_offset..],
-            );
-        }
-    }
+    transfer_region_regions::<T, N, false>(
+        peers,
+        skip_peer_coordinate,
+        layout,
+        extra_count,
+        receive_buffer,
+        destination_storage,
+    );
 }
 
 pub(crate) fn unpack_destination<T: Copy, const N: usize, const M: usize>(

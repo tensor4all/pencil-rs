@@ -1,7 +1,8 @@
 use super::*;
 use mpi::collective::Root;
 use mpi::topology::CartesianCommunicator;
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::session_id::*;
 
 mod data;
 #[cfg(test)]
@@ -31,7 +32,6 @@ const MAX_PATH: usize = 4096;
 const MAX_COMPONENT: usize = 255;
 const MAX_OBJECTS: usize = 65_536;
 const MAX_TREE_BYTES: usize = 16 * 1024 * 1024;
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Errors specific to persistent HDF5 sessions; legacy error enums are unchanged.
 #[non_exhaustive]
@@ -97,17 +97,6 @@ fn entry_header(comm: &CartesianCommunicator, op: u64) -> Result<(), IoError> {
     crate::options::agree_values(comm, &fixed)
 }
 
-fn agree_bytes(comm: &CartesianCommunicator, bytes: &[u8]) -> Result<(), IoError> {
-    agree_phase(
-        comm,
-        bytes.len() <= crate::MAX_DESCRIPTOR_BYTES,
-        "session descriptor bound",
-    )?;
-    crate::mpi_io::agree_bytes(comm, bytes).map_err(|_| IoError::CollectivePrecondition {
-        phase: "session descriptor agreement",
-    })
-}
-
 fn valid_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= MAX_PATH
@@ -152,38 +141,19 @@ impl<'c> Hdf5FileSession<'c> {
         op: u64,
     ) -> Result<Self, Hdf5SessionError> {
         entry_header(comm, op)?;
-        let mut id = if comm.rank() == 0 {
-            NEXT_ID
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        comm.process_at_rank(0).broadcast_into(&mut id);
-        if id == 0 {
+        let Some(id) = next_session_id(comm) else {
             return Err(Hdf5SessionError::Invalid("open identity exhausted"));
-        }
+        };
         let mut state = [id, mode, 0, 0];
         comm.process_at_rank(0).broadcast_into(&mut state);
         agree_phase(comm, state == [id, mode, 0, 0], "session open state")?;
-        #[cfg(unix)]
-        let bytes = {
-            use std::os::unix::ffi::OsStrExt;
-            path.as_os_str().as_bytes()
-        };
-        #[cfg(not(unix))]
-        let bytes = {
-            let text = path.to_str();
-            agree_phase(comm, text.is_some(), "session file path encoding")?;
-            text.expect("agreed path encoding").as_bytes()
-        };
-        agree_phase(
+        let path = path_cstring(
+            path,
             comm,
-            !bytes.is_empty() && !bytes.contains(&0),
             "session file path",
+            crate::MAX_DESCRIPTOR_BYTES,
+            false,
         )?;
-        agree_bytes(comm, bytes)?;
-        let path = path_cstring(path, comm)?;
         crate::options::agree_controls(comm, options.mode, &options.hints, &[])?;
         let mut hints = Vec::new();
         agree_phase(
@@ -201,15 +171,7 @@ impl<'c> Hdf5FileSession<'c> {
             v.push_str(value);
             hints.push((k, v));
         }
-        let duplicate = duplicate_comm(comm)?;
-        let fapl = match prepare_hdf5_fapl(comm, duplicate.raw, &options.hints) {
-            Ok(x) => x,
-            Err(e) => return Err(cleanup_comm_only(comm, duplicate, e).into()),
-        };
-        let file = match open_hdf5_mode(comm, fapl, &path, mode == 1, mode == 3) {
-            Ok(x) => x,
-            Err(e) => return Err(cleanup_comm_only(comm, duplicate, e).into()),
-        };
+        let (duplicate, file) = open_hdf5_comm(comm, &path, &options.hints, mode == 1, mode == 3)?;
         let mut session = Self {
             comm,
             file: Some(file),
@@ -247,7 +209,7 @@ impl<'c> Hdf5FileSession<'c> {
     }
     fn entry(&self, op: u64, path: &str) -> Result<(), Hdf5SessionError> {
         self.entry_without_path(op)?;
-        Ok(agree_bytes(self.comm, path.as_bytes())?)
+        Ok(agree_session_descriptor(self.comm, path.as_bytes())?)
     }
     // Descriptor operations already agree the member path in
     // descriptor_agreement, so they skip the separate path agreement.
@@ -262,7 +224,7 @@ impl<'c> Hdf5FileSession<'c> {
         let mut root = local;
         self.comm.process_at_rank(0).broadcast_into(&mut root);
         agree_phase(self.comm, root == local, "session identity and state")?;
-        agree_bytes(self.comm, self.path.as_bytes())?;
+        agree_session_descriptor(self.comm, self.path.as_bytes())?;
         if op != 0x708 && (self.file.is_none() || self.poisoned) {
             return Err(Hdf5SessionError::Invalid("closed or poisoned"));
         }
@@ -365,15 +327,15 @@ impl<'c> Hdf5FileSession<'c> {
     fn close_native(&mut self) -> Result<(), Hdf5SessionError> {
         if let Some(mut file) = self.file.take() {
             let code = native::file_close(&mut file);
-            if !collective_state(self.comm, code >= 0).0 {
-                abort_unrecoverable(self.comm.as_raw(), "session file close");
-            }
+            close_agreed(self.comm, code >= 0, "session file close");
         }
         if let Some(mut duplicate) = self.duplicate.take() {
             let code = ffi::comm_free(&mut duplicate);
-            if !collective_state(self.comm, code == ffi::MPI_SUCCESS as i32).0 {
-                abort_unrecoverable(self.comm.as_raw(), "session communicator close");
-            }
+            close_agreed(
+                self.comm,
+                code == ffi::MPI_SUCCESS as i32,
+                "session communicator close",
+            );
         }
         Ok(())
     }
@@ -393,9 +355,7 @@ impl Drop for Hdf5FileSession<'_> {
 }
 fn close_group(comm: &CartesianCommunicator, mut group: native::Hid) -> Result<(), IoError> {
     let code = native::group_close(&mut group);
-    if !collective_state(comm, code >= 0).0 {
-        abort_unrecoverable(comm.as_raw(), "session group close");
-    }
+    close_agreed(comm, code >= 0, "session group close");
     Ok(())
 }
 fn check_kind(

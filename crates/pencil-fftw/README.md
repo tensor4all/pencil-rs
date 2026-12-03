@@ -152,6 +152,16 @@ cache intentionally stays resident until process exit. **Uncoordinated planning,
 destruction, wisdom, time-limit or thread-setting changes by foreign FFTW users
 in the process are outside this guarantee.**
 
+## Precision state
+
+The f32 and f64 choices (library names, symbol prefix, planner lock, base-library
+cache, and thread state) live in one private `Precision` table selected by
+`R::SINGLE` (#203). Both precisions can be planned, executed, and given wisdom
+in one process. This is an internal refactor with no public signature change.
+The host-only `tests/precision_contract.rs` checks that the production source has
+one precision-selection point and both library/symbol names; the ignored native
+tests cover the runtime behavior.
+
 ## Checks
 
 `cargo test -p pencil-fftw` runs host-only validation/load-error checks.

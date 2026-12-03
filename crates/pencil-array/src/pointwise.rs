@@ -426,24 +426,9 @@ pub fn pointwise_many_in_place_views<A, F, const N: usize, const M: usize>(
 where
     F: FnMut(&A, &[&A]) -> A,
 {
-    if inputs.is_empty() {
-        return Err(MultiInputError::EmptyInputs);
-    }
-    let (plan, first_plan) =
-        OutputPlan::new(&inputs[0], left.pencil(), left.extra_shape().dimensions())
-            .map_err(|source| MultiInputError::Input { index: 0, source })?;
-    let mut plans = Vec::new();
-    plans.try_reserve_exact(inputs.len()).map_err(|_| {
-        MultiInputError::Array(ArrayError::AllocationFailed {
-            required: inputs.len(),
-        })
-    })?;
-    plans.push(first_plan);
-    for (index, input) in inputs.iter().enumerate().skip(1) {
-        plans.push(
-            plan.input(left.pencil(), input)
-                .map_err(|source| MultiInputError::Input { index, source })?,
-        );
+    let (plan, input_strides) = many_plan(inputs, &left)?;
+    if plan.spatial == 0 {
+        return Ok(());
     }
     let mut refs = Vec::new();
     refs.try_reserve_exact(inputs.len()).map_err(|_| {
@@ -451,13 +436,23 @@ where
             required: inputs.len(),
         })
     })?;
+    let mut base_offsets = Vec::new();
+    base_offsets.try_reserve_exact(inputs.len()).map_err(|_| {
+        MultiInputError::Array(ArrayError::AllocationFailed {
+            required: inputs.len(),
+        })
+    })?;
     let os = left.as_mut_slice();
     for out_linear in 0..plan.extra_count {
+        base_offsets.clear();
+        for (dims, strides) in &input_strides {
+            let linear = broadcast_linear(out_linear, &plan.dims, dims, strides, &plan.strides);
+            base_offsets.push(linear * plan.spatial);
+        }
         for k in 0..plan.spatial {
             refs.clear();
-            for (input, (dims, strides)) in inputs.iter().zip(&plans) {
-                let i = broadcast_linear(out_linear, &plan.dims, dims, strides, &plan.strides);
-                refs.push(&input.as_slice()[i * plan.spatial + k]);
+            for (input, offset) in inputs.iter().zip(&base_offsets) {
+                refs.push(&input.as_slice()[offset + k]);
             }
             let i = out_linear * plan.spatial + k;
             let value = f(&os[i], &refs);
