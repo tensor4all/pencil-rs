@@ -17,7 +17,7 @@ use mpi::{
 use thiserror::Error;
 
 use crate::{
-    ExtraShape, MpiTopology, Pencil, PencilError, TopologyError,
+    ExtraShape, MpiTopology, Pencil, TopologyError,
     checked::checked_product,
     checked_partition::{
         CheckedPartition, CheckedPartitionMut, DatatypePartition, DatatypePartitionMut,
@@ -100,10 +100,6 @@ pub enum SpatialRemapError {
     /// The payload type or its MPI datatype cannot safely describe one Rust value.
     #[error("payload type has an unsupported MPI datatype layout")]
     UnsupportedDatatype,
-
-    /// A pencil operation failed while preparing the remap.
-    #[error(transparent)]
-    Pencil(#[from] PencilError),
 
     /// A topology operation failed while preparing the remap.
     #[error(transparent)]

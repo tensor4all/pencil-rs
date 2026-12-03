@@ -133,6 +133,8 @@ mod options;
 mod raw;
 #[cfg(feature = "hdf5")]
 mod serial_hdf5;
+#[cfg(feature = "mpi")]
+mod session_id;
 
 #[cfg(feature = "mpi")]
 mod ffi;

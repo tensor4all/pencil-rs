@@ -4,7 +4,10 @@ use mpi::collective::SystemOperation;
 use mpi::traits::*;
 use num_complex::Complex;
 use pencil_array::{AxisPermutation, ExtraShape, MpiTopology, Pencil, PencilArray};
-use pencil_io::{IoError, read_mpi, write_mpi};
+use pencil_io::{
+    IoError, MpiIoMode, MpiIoOptions, read_mpi, read_mpi_with_options, write_mpi,
+    write_mpi_with_options,
+};
 
 mod support;
 use support::{
@@ -465,6 +468,44 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
         )
     });
 
+    // A different-type view and a physically short payload can be present at
+    // the same time. The header stays structurally consistent (f32 code 9 with
+    // the same 4-byte width and payload extent as the stored i32 data), so only
+    // the actual file is truncated. The reader compares the logical view with
+    // the committed header before it reports the file-length defect, so the
+    // type mismatch remains primary.
+    prepare_case(&world, &baseline_path, &case_path, |bytes| {
+        patch_u64(bytes, 40, 9)?;
+        bytes.truncate(bytes.len() - 4);
+        Ok(())
+    });
+    assert_mpi_failure(&world, &case_path, &mut destination, |error| {
+        matches!(
+            error,
+            IoError::MetadataMismatch {
+                field: "type or rank"
+            }
+        )
+    });
+
+    // A declared payload length that disagrees with the declared shape is a
+    // structural header defect. It must stay `InvalidFile { reason: "payload
+    // bytes" }` even though the file is also short; the view comparison and
+    // the actual-file length are later checks.
+    prepare_case(&world, &baseline_path, &case_path, |bytes| {
+        patch_u64(bytes, 72, 164)?;
+        bytes.truncate(bytes.len() - 4);
+        Ok(())
+    });
+    assert_mpi_failure(&world, &case_path, &mut destination, |error| {
+        matches!(
+            error,
+            IoError::InvalidFile {
+                reason: "payload bytes"
+            }
+        )
+    });
+
     prepare_case(&world, &baseline_path, &case_path, |bytes| {
         patch_u64(bytes, 24, 7)
     });
@@ -630,6 +671,72 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
         (x as f64) - (y as f64),
     ));
 
+    // #193: `format::element_count` must reach a zero extent before an
+    // earlier overflowing partial product, so an empty array whose extra shape
+    // is `[i32::MAX, i32::MAX, 5, 0]` is written and read instead of rejected
+    // with `SizeLimit`.
+    let mut empty_failures = Vec::new();
+    let empty_topology = MpiTopology::<1>::new(&world, [size]).unwrap();
+    let empty_pencil = Pencil::<1, 1>::new(empty_topology, [1], [0]).unwrap();
+    let zero_tail_extra = ExtraShape::new([i32::MAX as usize, i32::MAX as usize, 5, 0]).unwrap();
+    let empty_source =
+        PencilArray::from_elem(empty_pencil.clone(), zero_tail_extra.clone(), 7i32).unwrap();
+    let zero_tail_path = directory.join("zero-tail.pio");
+    reset_file(&world, &zero_tail_path);
+    let write = write_mpi(&zero_tail_path, empty_source.view());
+    record_case(
+        &world,
+        &mut empty_failures,
+        "issue193_write_zero_tail_extra",
+        write.is_ok(),
+        &format!("{write:?}"),
+    );
+    world.barrier();
+    let mut empty_target = PencilArray::from_elem(empty_pencil, zero_tail_extra, -1i32).unwrap();
+    let read = read_mpi(&zero_tail_path, empty_target.view_mut());
+    record_case(
+        &world,
+        &mut empty_failures,
+        "issue193_read_zero_tail_extra",
+        read.is_ok() && empty_target.as_slice().is_empty(),
+        &format!("{read:?}"),
+    );
+
+    // #186: an empty payload goes through the collective and independent
+    // write/read entry points with the same pointer rule.
+    let payload_extra = ExtraShape::new([0]).unwrap();
+    let payload_pencil =
+        Pencil::<1, 1>::new(MpiTopology::<1>::new(&world, [size]).unwrap(), [2], [0]).unwrap();
+    for (mode, name) in [
+        (MpiIoMode::Collective, "empty-collective.pio"),
+        (MpiIoMode::Independent, "empty-independent.pio"),
+    ] {
+        let path = directory.join(name);
+        reset_file(&world, &path);
+        let options = MpiIoOptions::default().mode(mode);
+        let source =
+            PencilArray::from_elem(payload_pencil.clone(), payload_extra.clone(), 3i32).unwrap();
+        let write = write_mpi_with_options(&path, source.view(), &options);
+        record_case(
+            &world,
+            &mut empty_failures,
+            &format!("issue186_write_empty_payload_{mode:?}"),
+            write.is_ok(),
+            &format!("{write:?}"),
+        );
+        world.barrier();
+        let mut target =
+            PencilArray::from_elem(payload_pencil.clone(), payload_extra.clone(), -1i32).unwrap();
+        let read = read_mpi_with_options(&path, target.view_mut(), &options);
+        record_case(
+            &world,
+            &mut empty_failures,
+            &format!("issue186_read_empty_payload_{mode:?}"),
+            read.is_ok() && target.as_slice().is_empty(),
+            &format!("{read:?}"),
+        );
+    }
+
     let mut issue38_failures = run_decomposition_mismatch_scenario(
         &world,
         &directory,
@@ -640,9 +747,10 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
         |error| matches!(error, IoError::CollectiveDescriptorMismatch),
     );
     issue38_failures.extend(issue38_unit_grid_case(&world, &directory));
+    issue38_failures.extend(empty_failures);
     cleanup_owned_temp_dir(&world, &directory);
     if !issue38_failures.is_empty() {
-        panic!("issue38 failures: {issue38_failures:?}");
+        panic!("MPI I/O regression failures: {issue38_failures:?}");
     }
 }
 

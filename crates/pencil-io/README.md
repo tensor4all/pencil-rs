@@ -113,6 +113,29 @@ Open MPI 4.1.6 can lose collective-write payloads; update to 4.1.7 or later
 local filesystems; on NFS, prefer updating. See
 [the known-issue notes](https://github.com/tensor4all/pencil-rs#open-mpi-416-collective-write-data-loss).
 
+## Compatibility notes
+
+The #161-#204 refactors keep the public function signatures and types, but
+change these error and acceptance outcomes:
+
+- A named v1 file whose size differs between ranks returns
+  `NamedIoError::Io(IoError::InvalidFile { reason: "file size differs between ranks" })`
+  instead of `CollectiveDescriptorMismatch`, matching `read_mpi` (#187).
+- A native `MPI_File_set_view` failure in named, raw, and session reads preserves
+  `IoError::Mpi { operation: "MPI_File_set_view", code }` instead of collapsing
+  to `CollectivePrecondition`; payload-read failures remain
+  `CollectivePrecondition` (#164).
+- A mixed HDF5 metadata decision returns `MetadataMismatch` on every rank rather
+  than `CollectivePrecondition` on the ranks whose local check passed. When
+  every rank fails its own metadata check, each rank keeps its local error
+  (for example `IncompleteFile`) (#180).
+- `element_count` is zero-first: an empty array with a zero extent is accepted
+  even when earlier extents would overflow; a nonzero shape that overflows is
+  still rejected with `SizeLimit` (#193).
+
+There is no `CHANGELOG` in this repository; the audit worklog is the migration
+record.
+
 No Julia, FFTW, or GPU is required. If transforms are also needed, `pencil-fft`
 uses MPI-free RustFFT/RealFFT by default, with distributed and native FFTW paths
 separately opt-in. Source license: MIT; see LICENSE and NOTICE.md for attribution

@@ -2,13 +2,60 @@ use super::*;
 use crate::IoError;
 use crate::ffi;
 use crate::ffi::hdf5 as native;
-use crate::format::{IoElement, pack_view, prepare_physical_decode};
+use crate::format::{IoElement, prepare_physical_decode};
 use crate::hdf5_io::{Hdf5Settings, validate_options};
 use crate::mpi_io::{agree_phase, descriptor_agreement};
 use pencil_array::{PencilArrayView, PencilArrayViewMut};
 use std::ffi::CStr;
 
 impl<'c> Hdf5FileSession<'c> {
+    /// One view preflight for the session write and read entry points.
+    ///
+    /// The incoming op word, the communicator congruence, the descriptor, the
+    /// options and the hints agree in this order; the entry points only keep
+    /// their own op word and the `writable`/`check_kind` step.
+    #[allow(clippy::too_many_arguments)]
+    fn view_preflight<const N: usize, const M: usize>(
+        &self,
+        op: u64,
+        path: &str,
+        pencil: &pencil_array::Pencil<N, M>,
+        extra: &[usize],
+        descriptor_op: u64,
+        code: u64,
+        width: usize,
+        settings: Hdf5Settings<'_>,
+    ) -> Result<(), Hdf5SessionError> {
+        self.entry_without_path(op)?;
+        agree_phase(
+            self.comm,
+            matches!(
+                ffi::comm_is_congruent(
+                    self.comm.as_raw(),
+                    pencil.topology().communicator().as_raw()
+                ),
+                Ok(true)
+            ),
+            "session view communicator",
+        )?;
+        descriptor_agreement(
+            self.comm,
+            std::path::Path::new(path),
+            descriptor_op,
+            pencil.global_shape(),
+            extra,
+            pencil.topology().process_grid(),
+            pencil.decomposition(),
+            pencil.permutation().axes(),
+            code,
+            width,
+        )
+        .map_err(Hdf5SessionError::Io)?;
+        validate_options(self.comm, settings, N + extra.len(), width)?;
+        self.check_hints(settings)?;
+        Ok(())
+    }
+
     /// Append a unique dataset. Preflight failures do not mutate the file;
     /// uncertain native mutations poison the session until collective close.
     pub fn write<T: IoElement, const N: usize, const M: usize>(
@@ -17,40 +64,18 @@ impl<'c> Hdf5FileSession<'c> {
         view: PencilArrayView<'_, T, N, M>,
         options: &crate::hdf5_options::Hdf5WriteOptions,
     ) -> Result<(), Hdf5SessionError> {
-        self.entry_without_path(0x705)?;
-        agree_phase(
-            self.comm,
-            matches!(
-                ffi::comm_is_congruent(
-                    self.comm.as_raw(),
-                    view.pencil().topology().communicator().as_raw()
-                ),
-                Ok(true)
-            ),
-            "session view communicator",
-        )?;
         let comm = &self.comm;
-        descriptor_agreement(
-            comm,
-            std::path::Path::new(path),
-            OP_OPTIONS_WRITE_HDF5,
-            view.pencil().global_shape(),
+        self.view_preflight(
+            0x705,
+            path,
+            view.pencil(),
             view.extra_shape().dimensions(),
-            view.pencil().topology().process_grid(),
-            view.pencil().decomposition(),
-            view.pencil().permutation().axes(),
+            OP_OPTIONS_WRITE_HDF5,
             T::CODE,
             T::WIDTH,
-        )
-        .map_err(Hdf5SessionError::Io)?;
-        let settings = options.settings();
-        validate_options(
-            comm,
-            settings,
-            N + view.extra_shape().dimensions().len(),
-            T::WIDTH,
+            options.settings(),
         )?;
-        self.check_hints(settings)?;
+        let settings = options.settings();
         self.writable()?;
         let (parent, name) = self.parent(path)?;
         if let Err(e) = require_absent(comm, parent, &name) {
@@ -76,40 +101,18 @@ impl<'c> Hdf5FileSession<'c> {
         view: PencilArrayViewMut<'_, T, N, M>,
         options: &crate::hdf5_options::Hdf5ReadOptions,
     ) -> Result<(), Hdf5SessionError> {
-        self.entry_without_path(0x706)?;
-        agree_phase(
-            self.comm,
-            matches!(
-                ffi::comm_is_congruent(
-                    self.comm.as_raw(),
-                    view.pencil().topology().communicator().as_raw()
-                ),
-                Ok(true)
-            ),
-            "session view communicator",
-        )?;
-        let comm = &self.comm;
-        descriptor_agreement(
-            comm,
-            std::path::Path::new(path),
-            OP_OPTIONS_READ_HDF5,
-            view.pencil().global_shape(),
+        self.view_preflight(
+            0x706,
+            path,
+            view.pencil(),
             view.extra_shape().dimensions(),
-            view.pencil().topology().process_grid(),
-            view.pencil().decomposition(),
-            view.pencil().permutation().axes(),
+            OP_OPTIONS_READ_HDF5,
             T::CODE,
             T::WIDTH,
-        )
-        .map_err(Hdf5SessionError::Io)?;
-        let settings = options.settings();
-        validate_options(
-            comm,
-            settings,
-            N + view.extra_shape().dimensions().len(),
-            T::WIDTH,
+            options.settings(),
         )?;
-        self.check_hints(settings)?;
+        let settings = options.settings();
+        let comm = &self.comm;
         let (parent, name) = self.parent(path)?;
         if let Err(e) = check_kind(comm, parent, &name, native::LinkObjectType::Dataset) {
             close_group(comm, parent)?;
@@ -135,21 +138,7 @@ fn cleanup_session(
     primary
 }
 pub(super) fn finish_session(comm: &mpi::topology::CartesianCommunicator, mut r: Hdf5Resources) {
-    for (slot, close) in [
-        (
-            &mut r.xfer,
-            native::plist_close as fn(&mut native::Hid) -> i32,
-        ),
-        (&mut r.dcpl, native::plist_close),
-        (&mut r.mem_space, native::dataspace_close),
-        (&mut r.file_space, native::dataspace_close),
-        (&mut r.datatype, native::type_close),
-        (&mut r.dataspace, native::dataspace_close),
-        (&mut r.dataset, native::dataset_close),
-        (&mut r.group, native::group_close),
-    ] {
-        close_optional(comm, slot, close, "HDF5 session resource close");
-    }
+    crate::hdf5_io::close_hdf5_resources(comm, &mut r);
 }
 #[allow(clippy::too_many_arguments)]
 fn session_write<T, const N: usize, const M: usize>(
@@ -169,24 +158,10 @@ where
         group: Some(group),
         ..Hdf5Resources::default()
     };
-    let packed_result = pack_view(&view);
-    let layout_result = build_layout(
-        view.pencil().global_shape(),
-        view.extra_shape().dimensions(),
-        &view.local_spatial_shape(),
-        view.pencil().local_ranges(),
-        view.len(),
-    );
-    let prep_error = first_error2(&packed_result, &layout_result);
-    if let Err(agreement) = agree_phase(comm, prep_error.is_none(), "HDF5 write preparation") {
-        return Err(cleanup_session(
-            comm,
-            resources,
-            prep_error.unwrap_or(agreement),
-        ));
-    }
-    let mut packed = packed_result.expect("HDF5 preparation agreement established");
-    let layout = layout_result.expect("HDF5 preparation agreement established");
+    let (mut packed, layout) = match crate::hdf5_io::prepare_write(comm, &view) {
+        Ok(prepared) => prepared,
+        Err(error) => return Err(cleanup_session(comm, resources, error)),
+    };
     let file = session_file;
     let duplicate = session_duplicate;
 
@@ -248,37 +223,17 @@ where
         group: Some(group),
         ..Hdf5Resources::default()
     };
-    let layout_result = build_layout(
-        view.pencil().global_shape(),
-        view.extra_shape().dimensions(),
-        &view.local_spatial_shape(),
-        view.pencil().local_ranges(),
-        view.len(),
-    );
-    let bytes = view.len().checked_mul(T::WIDTH).ok_or(IoError::SizeLimit {
-        what: "HDF5 staging bytes",
-    });
     let mut staging = Vec::new();
-    let staging_result = match bytes {
-        Ok(bytes) => staging
-            .try_reserve_exact(bytes)
-            .map(|_| bytes)
-            .map_err(|_| IoError::AllocationFailed { requested: bytes }),
-        Err(error) => Err(error),
+    let layout = match crate::hdf5_io::prepare_read_staging(
+        comm,
+        &view,
+        view.extra_shape().dimensions(),
+        view.len(),
+        &mut staging,
+    ) {
+        Ok(layout) => layout,
+        Err(error) => return Err(cleanup_session(comm, resources, error)),
     };
-    let prep_error = first_error2(&layout_result, &staging_result);
-    if let Err(agreement) = agree_phase(comm, prep_error.is_none(), "HDF5 read preparation") {
-        return Err(cleanup_session(
-            comm,
-            resources,
-            prep_error.unwrap_or(agreement),
-        ));
-    }
-    let layout = layout_result.expect("HDF5 preparation agreement established");
-    staging.resize(
-        staging_result.expect("HDF5 preparation agreement established"),
-        0,
-    );
     let duplicate = session_duplicate;
     if let Err(error) = validate_and_open_dataset::<T, N, M>(
         comm,

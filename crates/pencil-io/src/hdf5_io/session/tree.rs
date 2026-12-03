@@ -1,6 +1,5 @@
 use super::*;
-use crate::catalog::{DatasetInfo, ScalarType};
-use crate::hdf5_schema::{Attribute, Metadata, ShapeMetadata, ShapeRule, metadata_acceptance};
+use crate::catalog::DatasetInfo;
 use std::collections::BTreeSet;
 
 impl Hdf5FileSession<'_> {
@@ -39,7 +38,7 @@ impl Hdf5FileSession<'_> {
         let count = native::group_link_count(group);
         agree_phase(self.comm, count.is_ok(), "session catalog link count")?;
         let count = count.map_err(|c| hdf5_error("H5Gget_info", c))?;
-        agree_bytes(self.comm, &count.to_le_bytes())?;
+        agree_session_descriptor(self.comm, &count.to_le_bytes())?;
         agree_phase(
             self.comm,
             count <= (MAX_OBJECTS - seen.len()) as u64,
@@ -54,7 +53,7 @@ impl Hdf5FileSession<'_> {
                 "session catalog component bound",
             )?;
             let len = len.map_err(|c| hdf5_error("H5Lget_name_by_idx", c))?;
-            agree_bytes(self.comm, &buf[..len])?;
+            agree_session_descriptor(self.comm, &buf[..len])?;
             let component = std::str::from_utf8(&buf[..len]);
             agree_phase(self.comm, component.is_ok(), "session catalog UTF-8")?;
             let component = component.expect("agreed UTF-8");
@@ -75,7 +74,7 @@ impl Hdf5FileSession<'_> {
                 native::link_is_hard_and_type(group, &name, native::LinkObjectType::Group);
             agree_phase(self.comm, is_group.is_ok(), "session catalog group kind")?;
             let is_group = is_group.map_err(|c| hdf5_error("session object kind", c))?;
-            agree_bytes(self.comm, &[u8::from(is_group)])?;
+            agree_session_descriptor(self.comm, &[u8::from(is_group)])?;
             if !is_group {
                 check_kind(self.comm, group, &name, native::LinkObjectType::Dataset)?;
             }
@@ -154,141 +153,21 @@ fn leaf(
     path: String,
     resources: &mut Hdf5Resources,
 ) -> Result<DatasetInfo, Hdf5SessionError> {
-    macro_rules! attr {
-        ($attribute:expr) => {
-            attr!($attribute, 0, 0)
-        };
-        ($attribute:expr, $n:expr, $er:expr) => {{
-            let (expected, max) = $attribute.read_len($n, $er);
-            read_agreed_attr_phase(
-                comm,
-                duplicate,
-                dataset,
-                $attribute.name(),
-                expected,
-                max,
-                "session catalog attribute",
-                |comm, bytes| {
-                    crate::mpi_io::agree_bytes(comm, bytes).map_err(|_| {
-                        IoError::CollectivePrecondition {
-                            phase: "session descriptor agreement",
-                        }
-                    })
-                },
-            )?
-        }};
-    }
-    let version = attr!(Attribute::Version);
-    let commit = attr!(Attribute::Commit);
-    let n = attr!(Attribute::Rank)[0];
-    let typ = attr!(Attribute::TypeCode)[0];
-    let width = attr!(Attribute::Width)[0];
-    let er = attr!(Attribute::ExtraRank)[0];
-    let scalar = ScalarType::decode(typ, width);
-    let metadata = Metadata::version_only();
-    agree_phase(
+    read_leaf_metadata(
         comm,
-        metadata.matches(Attribute::Version, &version)
-            && metadata_acceptance(&metadata, Some(commit[0]), None).is_ok()
-            && n > 0
-            && rank_in_range(n)
-            && rank_in_range(er)
-            && combined_rank_in_range(n, er)
-            && scalar.is_some(),
-        "session catalog scalar metadata",
-    )?;
-    let scalar = scalar.expect("agreed scalar");
-    let n = n as usize;
-    let er = er as usize;
-    let extra = if Attribute::ExtraShape.present(er) {
-        attr!(Attribute::ExtraShape, n, er)
-    } else {
-        let exists = attribute_exists_phase(
-            comm,
-            dataset,
-            Attribute::ExtraShape.name(),
-            "session extra metadata",
-        )?;
-        agree_phase(comm, !exists, "session absent extra shape")?;
-        Vec::new()
-    };
-    let global = attr!(Attribute::GlobalShape, n, er);
-    let grid = attr!(Attribute::WriterGrid, n, er);
-    let perm = attr!(Attribute::WriterPermutation, n, er);
-    agree_phase(
-        comm,
-        metadata_acceptance(
-            &metadata,
-            None,
-            Some(ShapeMetadata {
-                extra: &extra,
-                global: &global,
-                grid: &grid,
-                permutation: &perm,
-                spatial_rank: n,
-                width,
-                rule: ShapeRule::BytesFromWidth,
-            }),
-        )
-        .is_ok(),
-        "session catalog shape and provenance",
-    )?;
-    let (space, error) = local_handle_phase(
-        comm,
-        native::dataset_space(dataset),
-        "session catalog dataspace",
-    );
-    resources.file_space = space;
-    if let Some(error) = error {
-        return Err(error.into());
-    }
-    let actual = native::space_shape(space.expect("agreed space"));
-    agree_phase(comm, actual.is_ok(), "session catalog shape query")?;
-    let actual = actual.map_err(|c| hdf5_error("session catalog shape", c))?;
-    agree_phase(
-        comm,
-        actual
-            .iter()
-            .copied()
-            .eq(global.iter().chain(&extra).rev().copied()),
-        "session catalog shape",
-    )?;
-    let (datatype, error) = local_handle_phase(
-        comm,
-        native::dataset_type(dataset),
-        "session catalog datatype",
-    );
-    resources.datatype = datatype;
-    if let Some(error) = error {
-        return Err(error.into());
-    }
-    let matches = native::type_matches(
-        datatype.expect("agreed datatype"),
-        scalar.code(),
-        scalar.width(),
         duplicate,
-    );
-    agree_phase(
-        comm,
-        matches!(matches, Ok(true)),
-        "session catalog datatype match",
-    )?;
-    let mut provenance = Vec::new();
-    agree_phase(
-        comm,
-        provenance
-            .try_reserve_exact((grid.len() + perm.len()) * 8)
-            .is_ok(),
-        "session provenance allocation",
-    )?;
-    for value in grid.iter().chain(&perm) {
-        provenance.extend_from_slice(&value.to_le_bytes());
-    }
-    Ok(DatasetInfo {
-        name: Some(path),
-        scalar_type: scalar,
-        global_shape: global,
-        extra_shape: extra,
-        provenance,
+        dataset,
+        resources,
+        LeafName::Path(path),
+        LeafCatalogKind::Session,
+    )
+    .map_err(|error| match error {
+        crate::catalog::CatalogError::Io(error) => Hdf5SessionError::Io(error),
+        crate::catalog::CatalogError::Malformed(reason) => {
+            Hdf5SessionError::Io(IoError::InvalidFile { reason })
+        }
+        crate::catalog::CatalogError::InvalidTail => Hdf5SessionError::Io(IoError::InvalidFile {
+            reason: "invalid catalog tail",
+        }),
     })
 }

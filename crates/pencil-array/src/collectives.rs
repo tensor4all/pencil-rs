@@ -757,23 +757,22 @@ where
         neutral,
         type_name::<(F, R)>(),
     )?;
-    let size = usize::try_from(communicator.size()).map_err(|_| CollectiveError::CountOverflow)?;
-    let mut partials = Vec::new();
-    let allocation = partials.try_reserve_exact(size);
-    if !collective_valid(communicator, allocation.is_ok()) {
-        return Err(allocation
-            .err()
-            .map_or(CollectiveError::CollectivePreconditionFailed, |_| {
-                CollectiveError::AllocationFailed { elements: size }
-            }));
-    }
-    partials.resize(size, neutral);
+    let partials = reserve_agreed_vec(
+        communicator,
+        communicator_size(communicator)?,
+        Some(neutral),
+    )?;
     let mut local = neutral;
     for_each_triple(first, second, third, &plan, |a, b, d| {
         local = reduce(local, map(a, b, d))
     });
-    communicator.all_gather_into(&local, &mut partials[..]);
-    Ok(partials.into_iter().fold(neutral, reduce))
+    Ok(fold_rank_partials(
+        communicator,
+        local,
+        partials,
+        neutral,
+        reduce,
+    ))
 }
 
 /// Maps any non-empty collection of homogeneous views and folds it in rank order.
@@ -802,29 +801,23 @@ where
         type_name::<(F, R)>(),
         OP_MAP_REDUCE_MANY,
     )?;
-    let size = usize::try_from(communicator.size()).map_err(|_| CollectiveError::CountOverflow)?;
-    let mut partials = Vec::new();
-    let partials_ok = partials.try_reserve_exact(size).is_ok();
-    let mut refs: Vec<&T> = Vec::new();
-    let refs_ok = refs.try_reserve_exact(inputs.len()).is_ok();
-    if !collective_valid(communicator, partials_ok && refs_ok) {
-        return Err(if !partials_ok {
-            CollectiveError::AllocationFailed { elements: size }
-        } else if !refs_ok {
-            CollectiveError::AllocationFailed {
-                elements: inputs.len(),
-            }
-        } else {
-            CollectiveError::CollectivePreconditionFailed
-        });
-    }
-    partials.resize(size, neutral);
+    let (partials, mut refs) = reserve_partials_and_refs::<U, T, _>(
+        communicator,
+        communicator_size(communicator)?,
+        neutral,
+        inputs.len(),
+    )?;
     let mut local = neutral;
     for_each_many(inputs, &mut plan, &mut refs, |values| {
         local = reduce(local, map(values))
     });
-    communicator.all_gather_into(&local, &mut partials[..]);
-    Ok(partials.into_iter().fold(neutral, reduce))
+    Ok(fold_rank_partials(
+        communicator,
+        local,
+        partials,
+        neutral,
+        reduce,
+    ))
 }
 
 /// Sums values produced by mapping each tuple of homogeneous inputs.
@@ -971,24 +964,23 @@ where
 {
     let plan = prepare_map_reduce2(left, right, neutral, type_name::<(F, R)>(), OP_MAP_REDUCE2)?;
     let communicator = left.pencil().topology().communicator();
-    let size = usize::try_from(communicator.size()).map_err(|_| CollectiveError::CountOverflow)?;
-    let mut partials = Vec::new();
-    let allocation = partials.try_reserve_exact(size);
-    if !collective_valid(communicator, allocation.is_ok()) {
-        return Err(allocation
-            .err()
-            .map_or(CollectiveError::CollectivePreconditionFailed, |_| {
-                CollectiveError::AllocationFailed { elements: size }
-            }));
-    }
-    partials.resize(size, neutral);
+    let partials = reserve_agreed_vec(
+        communicator,
+        communicator_size(communicator)?,
+        Some(neutral),
+    )?;
     // The allocation agreement above is deliberately before the first callback.
     let mut local = neutral;
     for_each_pair(left, right, &plan, |a, b| {
         local = reduce(local, map(a, b));
     });
-    communicator.all_gather_into(&local, &mut partials[..]);
-    Ok(partials.into_iter().fold(neutral, reduce))
+    Ok(fold_rank_partials(
+        communicator,
+        local,
+        partials,
+        neutral,
+        reduce,
+    ))
 }
 
 /// Gathers a view to `root` in global logical column-major order.
@@ -1719,22 +1711,87 @@ fn for_each_many<'v, T, F, const N: usize, const M: usize>(
     }
 }
 
-fn prepare_many_refs<'v, T, C: CommunicatorCollectives>(
+fn communicator_size<C: CommunicatorCollectives>(
     communicator: &C,
-    input_count: usize,
-) -> Result<Vec<&'v T>, CollectiveError> {
-    let mut refs = Vec::new();
-    let allocation = refs.try_reserve_exact(input_count);
-    if !collective_valid(communicator, allocation.is_ok()) {
-        return Err(if allocation.is_err() {
-            CollectiveError::AllocationFailed {
-                elements: input_count,
-            }
+) -> Result<usize, CollectiveError> {
+    usize::try_from(communicator.size()).map_err(|_| CollectiveError::CountOverflow)
+}
+
+/// Reserves both vectors a collective operation needs under one allocation
+/// agreement and fills each one that carries an initial value. A failed
+/// reservation is reported in priority order; the peers that reserved locally
+/// report the shared precondition failure.
+fn reserve_agreed_vecs<A: Clone, B: Clone, C: CommunicatorCollectives>(
+    communicator: &C,
+    first: (usize, Option<A>),
+    second: (usize, Option<B>),
+) -> Result<(Vec<A>, Vec<B>), CollectiveError> {
+    let mut first_values = Vec::new();
+    let mut second_values = Vec::new();
+    let first_reserved = first_values.try_reserve_exact(first.0).is_ok();
+    let second_reserved = second_values.try_reserve_exact(second.0).is_ok();
+    if !collective_valid(communicator, first_reserved && second_reserved) {
+        return Err(if !first_reserved {
+            CollectiveError::AllocationFailed { elements: first.0 }
+        } else if !second_reserved {
+            CollectiveError::AllocationFailed { elements: second.0 }
         } else {
             CollectiveError::CollectivePreconditionFailed
         });
     }
-    Ok(refs)
+    if let Some(init) = first.1 {
+        first_values.resize(first.0, init);
+    }
+    if let Some(init) = second.1 {
+        second_values.resize(second.0, init);
+    }
+    Ok((first_values, second_values))
+}
+
+/// Reserves `len` slots, agrees the reservation across `communicator`, and
+/// optionally fills the vector with `init`. The single agreement is the caller's
+/// only allocation collective.
+fn reserve_agreed_vec<T: Clone, C: CommunicatorCollectives>(
+    communicator: &C,
+    len: usize,
+    init: Option<T>,
+) -> Result<Vec<T>, CollectiveError> {
+    reserve_agreed_vecs::<T, (), _>(communicator, (len, init), (0, None)).map(|(values, _)| values)
+}
+
+/// Reserves the rank partials and the scratch reference vector with one
+/// agreement. The partials are filled; the references keep zero length.
+fn reserve_partials_and_refs<'v, U: Clone, T, C: CommunicatorCollectives>(
+    communicator: &C,
+    size: usize,
+    neutral: U,
+    ref_count: usize,
+) -> Result<(Vec<U>, Vec<&'v T>), CollectiveError> {
+    reserve_agreed_vecs::<U, &'v T, _>(communicator, (size, Some(neutral)), (ref_count, None))
+}
+
+/// Gathers one partial per rank and folds the partials in rank order.
+fn fold_rank_partials<T, R, C>(
+    communicator: &C,
+    local: T,
+    mut partials: Vec<T>,
+    neutral: T,
+    reduce: R,
+) -> T
+where
+    T: SupportedScalar,
+    R: FnMut(T, T) -> T,
+    C: CommunicatorCollectives,
+{
+    communicator.all_gather_into(&local, &mut partials[..]);
+    partials.into_iter().fold(neutral, reduce)
+}
+
+fn prepare_many_refs<'v, T, C: CommunicatorCollectives>(
+    communicator: &C,
+    input_count: usize,
+) -> Result<Vec<&'v T>, CollectiveError> {
+    reserve_agreed_vec(communicator, input_count, None::<&'v T>)
 }
 
 fn prepare_map_reduce2<A, B, U, const N: usize, const M: usize>(
@@ -2550,18 +2607,11 @@ where
     T: CheckedSum,
     C: CommunicatorCollectives,
 {
-    let size = usize::try_from(communicator.size()).map_err(|_| CollectiveError::CountOverflow)?;
-    let mut partials = Vec::new();
-    let allocation = partials.try_reserve_exact(size);
-    if !collective_valid(communicator, allocation.is_ok()) {
-        return Err(if allocation.is_err() {
-            CollectiveError::AllocationFailed { elements: size }
-        } else {
-            CollectiveError::CollectivePreconditionFailed
-        });
-    }
-    partials.resize(size, T::zero_for_sum());
-    Ok(partials)
+    reserve_agreed_vec(
+        communicator,
+        communicator_size(communicator)?,
+        Some(T::zero_for_sum()),
+    )
 }
 
 fn integer_collective_sum<T, C>(communicator: &C, local: T) -> Result<T, CollectiveError>

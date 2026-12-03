@@ -165,12 +165,9 @@ pub(crate) fn agree_controls<C: CommunicatorCollectives>(
     }
     let bytes = descriptor?;
     let length = bytes.len() as u64;
-    let (mut min, mut max) = (0u64, 0u64);
-    comm.all_reduce_into(&length, &mut min, SystemOperation::min());
-    comm.all_reduce_into(&length, &mut max, SystemOperation::max());
-    if min != max {
-        return Err(IoError::CollectiveDescriptorMismatch);
-    }
+    // The shared single-value agreement keeps the two all-reduces (min, max)
+    // and the comparison rule in one place.
+    agree_values(comm, &[length])?;
     let total = bytes
         .len()
         .checked_mul(comm.size() as usize)
@@ -178,16 +175,8 @@ pub(crate) fn agree_controls<C: CommunicatorCollectives>(
         .ok_or(IoError::SizeLimit {
             what: "options allgather",
         })?;
-    let mut all = Vec::new();
-    let reserve = all.try_reserve_exact(total);
-    if let Err(e) = agree_phase(comm, reserve.is_ok(), "options allocation") {
-        return Err(if reserve.is_err() {
-            IoError::AllocationFailed { requested: total }
-        } else {
-            e
-        });
-    }
-    all.resize(total, 0);
+    let mut all: Vec<u8> = Vec::new();
+    crate::mpi_io::reserve_agreed(comm, &mut all, total, "options allocation")?;
     comm.all_gather_into(&bytes[..], &mut all[..]);
     if all.chunks_exact(bytes.len()).any(|b| b != bytes) {
         return Err(IoError::CollectiveDescriptorMismatch);

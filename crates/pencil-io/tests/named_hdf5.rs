@@ -8,7 +8,7 @@ use mpi::traits::Communicator;
 use pencil_array::{AxisPermutation, ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_io::{
     CatalogError, IoError, NamedIoError, append_hdf5_named, read_hdf5_catalog, read_hdf5_named,
-    write_hdf5_named,
+    write_hdf5_named, write_mpi_named,
 };
 
 mod support;
@@ -242,10 +242,33 @@ fn named_hdf5_matrix() {
         };
         check(&world, "old/new mismatch", mismatch.is_err());
         let name = if world.rank() == 0 { "same" } else { "diff" };
+        let hdf5_mismatch = append_hdf5_named(&path, name, a.view());
+        let mpi_mismatch_path = dir.join("named-key-content-mismatch.pio");
+        let mpi_mismatch = write_mpi_named(&mpi_mismatch_path, name, a.view());
+        let mixed_invalid = if world.rank() == 0 { "" } else { "abc" };
+        let hdf5_invalid = append_hdf5_named(&path, mixed_invalid, a.view());
+        let mpi_invalid_path = dir.join("named-key-length-mismatch.pio");
+        let mpi_invalid = write_mpi_named(&mpi_invalid_path, mixed_invalid, a.view());
+        eprintln!(
+            "named key parity: content hdf5={hdf5_mismatch:?} mpi={mpi_mismatch:?}, \
+             mixed hdf5={hdf5_invalid:?} mpi={mpi_invalid:?}"
+        );
         check(
             &world,
-            "name mismatch",
-            append_hdf5_named(&path, name, a.view()).is_err(),
+            "name content mismatch classification",
+            matches!(
+                hdf5_mismatch,
+                Err(NamedIoError::Io(IoError::CollectivePrecondition { .. }))
+            ) && matches!(
+                mpi_mismatch,
+                Err(NamedIoError::Io(IoError::CollectivePrecondition { .. }))
+            ),
+        );
+        check(
+            &world,
+            "mixed invalid name classification",
+            matches!(hdf5_invalid, Err(NamedIoError::InvalidName))
+                && matches!(mpi_invalid, Err(NamedIoError::InvalidName)),
         );
         let type_result = if world.rank() == 0 {
             write_hdf5_named(&path, "type-mismatch", a.view())

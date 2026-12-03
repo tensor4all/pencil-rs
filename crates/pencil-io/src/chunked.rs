@@ -4,9 +4,10 @@
 //! mapping, decomposition and permutation. Files are create-exclusive;
 //! concurrent access is unsupported.
 use crate::mpi_io::{
-    FileGuard, abort_unrecoverable, aggregate_cleanup_result, agree_mpi_preparation, agree_phase,
-    checked_local_byte_count, collective_state, descriptor_agreement, duplicate_comm, finish_comm,
-    finish_resources, mpi_preparation_error, path_bytes,
+    FileOpenMode, aggregate_cleanup_result, agree_file_error_handler, agree_mpi_preparation,
+    agree_phase, checked_local_byte_count, descriptor_agreement, duplicate_comm, finish_comm,
+    finish_resources, mpi_preparation_error, open_file_collective, path_bytes, root_read_broadcast,
+    write_root_bytes,
 };
 use crate::options::{InfoGuard, agree_options};
 use crate::{
@@ -237,11 +238,7 @@ fn metadata(
     n: usize,
 ) -> Result<Vec<u8>, IoError> {
     let mut b = prepared(c, buffer(n))?;
-    let slice = if c.rank() == 0 { &mut b[..] } else { &mut [] };
-    let len = slice.len();
-    let r = ffi::file_read_at_all(f, off as i64, slice);
-    agree_phase(c, matches!(r,Ok(x) if x==len), "chunked metadata read")?;
-    c.process_at_rank(0).broadcast_into(&mut b);
+    root_read_broadcast(c, f, off as i64, &mut b, "chunked metadata read", None)?;
     Ok(b)
 }
 fn scan(c: &CartesianCommunicator, f: ffi::MPI_File) -> Result<Header, IoError> {
@@ -285,27 +282,23 @@ fn with_file<T>(
     agree_options(c, opts, &[])?;
     let info = InfoGuard::new(c, opts)?;
     let dup = duplicate_comm(c)?;
-    let opened = ffi::file_open_with_info(dup.raw, &p, write, info.raw);
-    let (all, mixed) = collective_state(c, opened.is_ok());
-    if mixed {
-        abort_unrecoverable(c.as_raw(), "chunked partial open");
-    }
-    if !all {
-        finish_comm(c, dup);
-        return Err(IoError::Mpi {
-            operation: "MPI_File_open",
-            code: opened.err().unwrap_or(-1),
-        });
-    }
-    let file = FileGuard {
-        raw: opened.unwrap(),
+    let mode = if write {
+        FileOpenMode::Write
+    } else {
+        FileOpenMode::Read
     };
-    let result = agree_phase(
-        c,
-        ffi::file_set_errors_return(file.raw) == ffi::MPI_SUCCESS as i32,
-        "chunked file handler",
-    )
-    .and_then(|()| action(file.raw));
+    let file = match open_file_collective(c, &dup, &p, mode, Some(info.raw), |code| IoError::Mpi {
+        operation: "MPI_File_open",
+        code: code.unwrap_or(-1),
+    }) {
+        Ok(file) => file,
+        Err(error) => {
+            finish_comm(c, dup);
+            return Err(error);
+        }
+    };
+    let result = agree_file_error_handler(c, file.raw, "chunked file handler", |_| None)
+        .and_then(|()| action(file.raw));
     finish_resources(c, dup, file, None);
     drop(info);
     let fault = if inject && c.rank() == 0 {
@@ -402,11 +395,7 @@ pub fn write_mpi_chunked<P: AsRef<Path>, T: IoElement, const N: usize, const M: 
     h.bytes[80..88].fill(0);
     with_file(c, path.as_ref(), options, true, false, |f| {
         let b = if c.rank() == 0 { &h.bytes[..] } else { &[] };
-        agree_phase(
-            c,
-            matches!(ffi::file_write_at_all(f,0,b),Ok(n) if n==b.len()),
-            "chunked header write",
-        )?;
+        write_root_bytes(c, f, 0, b, "chunked header write").map_err(|(agreement, _)| agreement)?;
         agree_phase(
             c,
             matches!(ffi::file_write_at(f,h.offsets[rank] as i64,&payload,options.mode==MpiIoMode::Collective),Ok(n) if n==payload.len()),
@@ -423,14 +412,10 @@ pub fn write_mpi_chunked<P: AsRef<Path>, T: IoElement, const N: usize, const M: 
             "chunked file length",
         )?;
         let marker = 1u64.to_le_bytes();
-        let b = if c.rank() == 0 { &marker[..] } else { &[] };
-        agree_phase(
-            c,
-            matches!(ffi::file_write_at_all(f,80,b),Ok(n) if n==b.len()),
-            "chunked commit",
-        )
-        .map_err(|_| IoError::CommitUncertain {
-            stage: "chunked commit",
+        write_root_bytes(c, f, 80, &marker, "chunked commit").map_err(|_| {
+            IoError::CommitUncertain {
+                stage: "chunked commit",
+            }
         })?;
         agree_phase(
             c,

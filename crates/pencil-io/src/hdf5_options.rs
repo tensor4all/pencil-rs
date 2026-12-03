@@ -47,8 +47,7 @@ impl Hdf5ReadOptions {
             chunks: None,
             hints: &self.hints,
             explicit: true,
-            options_agreed: false,
-            descriptor_agreed: false,
+            agreement: crate::hdf5_io::Agreement::Fresh,
             shuffle: false,
             deflate: None,
         }
@@ -83,8 +82,7 @@ impl Hdf5WriteOptions {
             chunks: self.chunks.as_deref(),
             hints: &self.hints,
             explicit: true,
-            options_agreed: false,
-            descriptor_agreed: false,
+            agreement: crate::hdf5_io::Agreement::Fresh,
             shuffle: self.shuffle,
             deflate: self.deflate,
         }

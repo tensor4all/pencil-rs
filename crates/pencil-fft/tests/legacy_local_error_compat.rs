@@ -25,7 +25,6 @@ fn r2c(error: LocalR2cError) -> &'static str {
         LocalR2cError::ArrayMismatch => "array",
         LocalR2cError::WorkspaceMismatch => "workspace",
         LocalR2cError::StorageLengthMismatch { .. } => "storage",
-        LocalR2cError::StorageLayoutMismatch => "layout",
         LocalR2cError::WrongState => "state",
         LocalR2cError::Poisoned => "poisoned",
         LocalR2cError::InvalidSpectrumEndpoint { .. } => "endpoint",

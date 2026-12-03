@@ -176,25 +176,26 @@ pub(crate) struct ScalarSpec {
 /// Maps a sealed `IoElement` type code to its canonical HDF5 scalar.
 pub(crate) fn scalar_spec(code: u64) -> Option<ScalarSpec> {
     use hdf5_metno::globals::*;
-    let (base, complex, width) = match code {
-        1 => (*H5T_STD_I8LE, false, 1),
-        2 => (*H5T_STD_U8LE, false, 1),
-        3 => (*H5T_STD_I16LE, false, 2),
-        4 => (*H5T_STD_U16LE, false, 2),
-        5 => (*H5T_STD_I32LE, false, 4),
-        6 => (*H5T_STD_U32LE, false, 4),
-        7 => (*H5T_STD_I64LE, false, 8),
-        8 => (*H5T_STD_U64LE, false, 8),
-        9 => (*H5T_IEEE_F32LE, false, 4),
-        10 => (*H5T_IEEE_F64LE, false, 8),
-        11 => (*H5T_IEEE_F32LE, true, 8),
-        12 => (*H5T_IEEE_F64LE, true, 16),
+    // The code/width pair comes from the shared table; this maps its row to
+    // the native element type that stores those bytes.
+    let shape = crate::format::scalar_shape(code)?;
+    let base = match shape.code {
+        1 => *H5T_STD_I8LE,
+        2 => *H5T_STD_U8LE,
+        3 => *H5T_STD_I16LE,
+        4 => *H5T_STD_U16LE,
+        5 => *H5T_STD_I32LE,
+        6 => *H5T_STD_U32LE,
+        7 => *H5T_STD_I64LE,
+        8 => *H5T_STD_U64LE,
+        9 | 11 => *H5T_IEEE_F32LE,
+        10 | 12 => *H5T_IEEE_F64LE,
         _ => return None,
     };
     Some(ScalarSpec {
         base,
-        complex,
-        width,
+        complex: shape.complex,
+        width: shape.width,
     })
 }
 
@@ -222,12 +223,7 @@ pub(crate) fn combined_rank_in_range(rank: u64, extra_rank: u64) -> bool {
 }
 
 pub(crate) fn valid_global_shape(values: &[u64]) -> bool {
-    !values.is_empty()
-        && values
-            .iter()
-            .copied()
-            .try_fold(1u64, |product, value| product.checked_mul(value))
-            .is_some()
+    crate::format::valid_shape(values)
 }
 
 /// Checks a writer grid without validating the axis permutation; permutation
@@ -236,29 +232,13 @@ pub(crate) fn valid_writer_grid(grid: &[u64], spatial_rank: usize) -> bool {
     !grid.is_empty()
         && grid.len() <= spatial_rank
         && grid.iter().all(|&value| value > 0)
-        && grid
-            .iter()
-            .try_fold(1u64, |product, &value| product.checked_mul(value))
-            .is_some()
+        && crate::format::valid_shape(grid)
 }
 
 /// Checks that `values` is a permutation of `0..n`, using backend-owned
 /// scratch. `seen` must hold at least `n` flags.
-pub(crate) fn valid_permutation(values: &[u64], n: usize, seen: &mut [bool]) -> bool {
-    if values.len() != n || seen.len() < n {
-        return false;
-    }
-    seen[..n].fill(false);
-    for &value in values {
-        let Ok(index) = usize::try_from(value) else {
-            return false;
-        };
-        if index >= n || seen[index] {
-            return false;
-        }
-        seen[index] = true;
-    }
-    true
+pub(crate) fn valid_permutation(values: &[u64], n: usize, _scratch: &mut [bool]) -> bool {
+    crate::format::is_permutation(values, n)
 }
 
 /// Writer provenance: a bounded positive grid and an axis permutation.
@@ -328,25 +308,24 @@ pub(crate) fn metadata_acceptance(
     // (`BytesFromWidth`) orderings have the same result once zero extents are
     // handled together: one zero factor makes the element count zero, and no
     // later factor can overflow. Only a nonzero product may be rejected.
-    let mut dims = shape.global.iter().chain(shape.extra).copied();
     let width = match shape.rule {
         ShapeRule::Bytes | ShapeRule::BytesFromWidth => Some(shape.width),
         ShapeRule::Expected | ShapeRule::Global => None,
     };
+    let dims = || shape.global.iter().chain(shape.extra).copied();
+    // A zero extent makes the element count zero, so an empty payload is legal
+    // even when an earlier partial product would overflow.
     let bytes_ok = width == Some(0)
-        || dims.clone().any(|value| value == 0)
-        || dims
-            .try_fold(1u64, |product, value| product.checked_mul(value))
-            .and_then(|product| width.map_or(Some(product), |width| product.checked_mul(width)))
+        || crate::format::element_count_u64(dims())
+            .and_then(|elements| width.map_or(Some(elements), |width| elements.checked_mul(width)))
             .is_some();
-    let rule_ok = match shape.rule {
-        ShapeRule::Expected | ShapeRule::BytesFromWidth => true,
-        ShapeRule::Global => valid_global_shape(shape.global),
-        ShapeRule::Bytes => {
-            !shape.global.is_empty()
-                && combined_rank_in_range(shape.global.len() as u64, shape.extra.len() as u64)
-        }
-    };
+    let rule_ok = valid_global_shape(shape.global)
+        && match shape.rule {
+            ShapeRule::Bytes => {
+                combined_rank_in_range(shape.global.len() as u64, shape.extra.len() as u64)
+            }
+            ShapeRule::Expected | ShapeRule::Global | ShapeRule::BytesFromWidth => true,
+        };
     if !bytes_ok
         || !rule_ok
         || !expected.matches(Attribute::GlobalShape, shape.global)

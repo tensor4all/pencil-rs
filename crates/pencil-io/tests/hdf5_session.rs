@@ -244,11 +244,30 @@ fn persistent_native_hierarchy_and_protocol() {
             .is_err()
     );
     assert!(wrong.as_slice().iter().all(|&v| v == -9.0));
+    // A tree member path is agreed as a session descriptor as well: a
+    // rank-dependent path is the descriptor agreement phase, and a path over
+    // the 64 KiB descriptor bound is rejected before any native call. This is
+    // not #189; that rule is about the external file path, covered below.
+    let over_bound = session.create_group(&"h".repeat(64 * 1024 + 1));
+    assert!(
+        matches!(
+            &over_bound,
+            Err(Hdf5SessionError::Io(IoError::CollectivePrecondition {
+                phase: "session descriptor bound"
+            }))
+        ),
+        "over-bound session member path: {over_bound:?}"
+    );
     if world.size() > 1 {
+        let mixed = session.create_group(if world.rank() == 0 { "one" } else { "two" });
         assert!(
-            session
-                .create_group(if world.rank() == 0 { "one" } else { "two" })
-                .is_err()
+            matches!(
+                &mixed,
+                Err(Hdf5SessionError::Io(IoError::CollectivePrecondition {
+                    phase: "session descriptor agreement"
+                }))
+            ),
+            "mixed session member path: {mixed:?}"
         );
         let result = if world.rank() == 0 {
             session.close()
@@ -598,21 +617,87 @@ fn persistent_native_hierarchy_and_protocol() {
     );
     // Run after the normal HDF5 session control to separate native path failures
     // from failures in the existing lifecycle/protocol coverage.
-    let oversized_path = std::path::PathBuf::from("h".repeat(64 * 1024 + 1));
-    match Hdf5FileSession::create(&oversized_path, comm, &MpiIoOptions::default()) {
-        Err(error) => assert!(
-            matches!(
-                &error,
-                Hdf5SessionError::Io(IoError::CollectivePrecondition {
-                    phase: "session descriptor bound"
-                })
-            ),
-            "64 KiB HDF5 session path must fail collective path preflight, got {error:?}"
-        ),
-        Ok(mut session) => {
+    //
+    // #189: the external session file name keeps the descriptor bound (64 KiB);
+    // only member paths inside the tree use MAX_PATH (4096). A 4097-byte name
+    // must pass path preflight, so the deliberately invalid hint is the error;
+    // a 64 KiB + 1 name is rejected by the path preflight before any options or
+    // native call. The old tree bound rejected the 4097-byte name early.
+    let invalid_hint = MpiIoOptions::default().hint("", "x");
+    let long_external = std::path::PathBuf::from("h".repeat(4097));
+    let long_external_result = Hdf5FileSession::create(&long_external, comm, &invalid_hint);
+    let long_external_detail = match &long_external_result {
+        Ok(_) => "Ok(session)".to_owned(),
+        Err(error) => format!("{error:?}"),
+    };
+    let long_external_passed_path = matches!(
+        &long_external_result,
+        Err(Hdf5SessionError::Io(IoError::InvalidInput(
+            "invalid or duplicate MPI hint"
+        )))
+    );
+    let long_external_all_ok = all_ranks_ok(&world, long_external_passed_path);
+    assert!(
+        long_external_all_ok,
+        "4097-byte external HDF5 session path must pass path preflight and reach the hint check: {long_external_detail}"
+    );
+    if let Ok(mut session) = long_external_result {
+        session.close().unwrap();
+    }
+
+    // #189: the external file path passed to `Hdf5FileSession::open` keeps the
+    // session descriptor rule. A rank-dependent name is the descriptor
+    // agreement phase on every rank, decided before any native open.
+    if world.size() > 1 {
+        let mixed_external = directory.join(if world.rank() == 0 {
+            "mixed-a.h5"
+        } else {
+            "mixed-b.h5"
+        });
+        let mixed_result = Hdf5FileSession::create(&mixed_external, comm, &invalid_hint);
+        let mixed_detail = match &mixed_result {
+            Ok(_) => "Ok(session)".to_owned(),
+            Err(error) => format!("{error:?}"),
+        };
+        let mixed_ok = matches!(
+            &mixed_result,
+            Err(Hdf5SessionError::Io(IoError::CollectivePrecondition {
+                phase: "session descriptor agreement"
+            }))
+        );
+        assert!(
+            all_ranks_ok(&world, mixed_ok),
+            "rank-dependent external HDF5 session path must fail the session descriptor \
+             agreement, got {mixed_detail}"
+        );
+        if let Ok(mut session) = mixed_result {
             session.close().unwrap();
-            panic!("64 KiB HDF5 session path unexpectedly reached native create");
         }
+    }
+
+    // #189: an over-bound external name is the descriptor bound phase on every
+    // rank; it is not `InvalidPath` and not the member-path phase. The
+    // deliberately invalid hint would be the next error, so reaching it would
+    // prove the bound was skipped.
+    let oversized_path = std::path::PathBuf::from("h".repeat(64 * 1024 + 1));
+    let oversized_result = Hdf5FileSession::create(&oversized_path, comm, &invalid_hint);
+    let oversized_detail = match &oversized_result {
+        Ok(_) => "Ok(session)".to_owned(),
+        Err(error) => format!("{error:?}"),
+    };
+    let oversized_ok = matches!(
+        &oversized_result,
+        Err(Hdf5SessionError::Io(IoError::CollectivePrecondition {
+            phase: "session descriptor bound"
+        }))
+    );
+    assert!(
+        all_ranks_ok(&world, oversized_ok),
+        "64 KiB + 1 external HDF5 session path must fail the session descriptor \
+         bound, got {oversized_detail}"
+    );
+    if let Ok(mut session) = oversized_result {
+        session.close().unwrap();
     }
     // The tree API has no collection writer: a combined-extra array is the
     // documented representation. Member stays the outermost native block.

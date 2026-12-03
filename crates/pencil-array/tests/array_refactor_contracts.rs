@@ -15,6 +15,7 @@ use mpi::traits::*;
 use pencil_array::{
     ArrayError, AxisPermutation, CollectiveError, ExtraShape, GeometryError, ManyPencilArray,
     MpiTopology, Pencil, PencilArray, PencilArrayView, map_reduce_many, pointwise_many,
+    pointwise_many_in_place_views,
 };
 
 // ---------------------------------------------------------------------------
@@ -128,11 +129,24 @@ fn occurrences(haystack: &str, needle: &str) -> usize {
 }
 
 /// Returns the first textual definition of `fn <name>` including its body.
+/// The delimiter after the name keeps `reserve_agreed_vec` from matching
+/// `reserve_agreed_vecs`.
 fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
     let marker = format!("fn {name}");
-    let start = source
-        .find(&marker)
-        .unwrap_or_else(|| panic!("missing function `{name}`"));
+    let start = {
+        let mut from = 0usize;
+        loop {
+            let found = source[from..]
+                .find(&marker)
+                .map(|offset| from + offset)
+                .unwrap_or_else(|| panic!("missing function `{name}`"));
+            let next = source.as_bytes().get(found + marker.len()).copied();
+            if matches!(next, Some(b'(' | b'<')) {
+                break found;
+            }
+            from = found + marker.len();
+        }
+    };
     let open = source[start + marker.len()..]
         .find('{')
         .map(|offset| start + marker.len() + offset)
@@ -530,6 +544,254 @@ fn array_refactor_contracts() {
     }
     if !pointwise_ok {
         failures.push("#117: pointwise_many broadcast values changed".to_string());
+    }
+
+    // #199: the in-place many-input path must hoist its broadcast base per extra
+    // index exactly like the out-of-place path, reuse the shared plan builder
+    // and return early when the local spatial length is zero.
+    let in_place_body = function_body(pointwise_source, "pointwise_many_in_place_views");
+    if !in_place_body.contains("many_plan(") {
+        failures.push("#199: pointwise_many_in_place_views must reuse many_plan".to_string());
+    }
+    if in_place_body.contains("OutputPlan::new(") {
+        failures.push(
+            "#199: pointwise_many_in_place_views must not rebuild the output plan".to_string(),
+        );
+    }
+    if !broadcast_hoisted_out_of_spatial_loop(in_place_body) {
+        failures.push(
+            "#199: pointwise_many_in_place_views still computes broadcast_linear inside (or without) the spatial loop"
+                .to_string(),
+        );
+    }
+    let early_return = in_place_body.find("plan.spatial == 0");
+    let extra_loop = in_place_body.find("for out_linear in");
+    if !matches!((early_return, extra_loop), (Some(early), Some(loop_at)) if early < loop_at) {
+        failures.push(
+            "#199: pointwise_many_in_place_views must return before the extra loop when plan.spatial is zero"
+                .to_string(),
+        );
+    }
+
+    // #199 behaviour: the same broadcast inputs through both paths must agree,
+    // and the callback must see the same call count and values.
+    let mut in_place = PencilArray::from_vec(
+        Arc::clone(&pencil),
+        ExtraShape::new([2, 3]).unwrap(),
+        fill([2, 3]),
+    )
+    .unwrap();
+    let mut calls = 0usize;
+    let in_place_result = pointwise_many_in_place_views(
+        in_place.view_mut(),
+        &[a.view(), b.view()],
+        |left, values| {
+            calls += 1;
+            *left + *values[0] + *values[1]
+        },
+    );
+    let mut in_place_ok = in_place_result.is_ok();
+    for e0 in 0..2usize {
+        for e1 in 0..3usize {
+            for x in 0..2usize {
+                for y in 0..3usize {
+                    let gx = local_x.start + x;
+                    let a_value = (e1 * 10_000 + gx * 100 + y) as i64;
+                    let b_value = (e0 * 1_000_000 + gx * 100 + y) as i64;
+                    let left_value = (e0 * 1_000_000 + e1 * 10_000 + gx * 100 + y) as i64;
+                    in_place_ok &= in_place.get_local(&[e0, e1], [x, y])
+                        == Some(&(left_value + a_value + b_value));
+                }
+            }
+        }
+    }
+    if !in_place_ok {
+        failures.push("#199: pointwise_many_in_place_views broadcast values changed".to_string());
+    }
+    if calls != 36 {
+        failures.push(format!(
+            "#199: pointwise_many_in_place_views called the callback {calls} times (expected 36)"
+        ));
+    }
+
+    // #196: the send and receive region transfers share one helper. The
+    // segment start, payload offset/end and extra loop are written once, the
+    // copy direction is one function, and the existing expect messages stay.
+    let pack_body = function_body(transpose_source, "pack_source_regions_skipping");
+    let unpack_body = function_body(transpose_source, "unpack_destination_regions_skipping");
+    for (label, body) in [("send", pack_body), ("receive", unpack_body)] {
+        for token in [
+            "segment_start",
+            "payload_end",
+            "copy_region_",
+            "for extra_linear in",
+        ] {
+            if body.contains(token) {
+                failures.push(format!(
+                    "#196: the {label} region transfer still owns `{token}`"
+                ));
+            }
+        }
+    }
+    let copy_directions = occurrences(transpose_source, "fn copy_region_to_payload")
+        + occurrences(transpose_source, "fn copy_region_from_payload");
+    if copy_directions > 1 {
+        failures.push(format!(
+            "#196: the payload copy is still split into {copy_directions} directions"
+        ));
+    }
+    for message in [
+        "checked exchange preflight validated send payload",
+        "checked exchange preflight validated receive payload",
+    ] {
+        if !transpose_source.contains(message) {
+            failures.push(format!(
+                "#196: transpose lost the expect message `{message}`"
+            ));
+        }
+    }
+
+    // #197: the partials reservation, its single agreement and the rank fold
+    // live in helpers; the five collective entry points only call them. Follow
+    // the call destinations of those five paths instead of scanning unrelated
+    // functions for a body shape.
+    for (name, reserve_helper, folds) in [
+        ("map_reduce3", "reserve_agreed_vec", true),
+        ("map_reduce_many", "reserve_partials_and_refs", true),
+        ("map_reduce2", "reserve_agreed_vec", true),
+        ("prepare_many_refs", "reserve_agreed_vec", false),
+        (
+            "prepare_integer_collective_sum",
+            "reserve_agreed_vec",
+            false,
+        ),
+    ] {
+        let body = function_body(collectives_source, name);
+        for token in [
+            "try_reserve_exact",
+            "collective_valid(",
+            "all_gather_into(",
+            "fold(neutral, reduce)",
+        ] {
+            if body.contains(token) {
+                failures.push(format!("#197: `{name}` still owns `{token}`"));
+            }
+        }
+        let reservations = occurrences(body, &format!("{reserve_helper}("))
+            + occurrences(body, &format!("{reserve_helper}::<"));
+        if reservations != 1 {
+            failures.push(format!(
+                "#197: `{name}` must call `{reserve_helper}` exactly once, found {reservations}"
+            ));
+        }
+        // The refs-only branches reserve one vector and have no rank fold; the
+        // three folding branches gather and fold exactly once.
+        let expected_folds = usize::from(folds);
+        let fold_calls = occurrences(body, "fold_rank_partials(");
+        if fold_calls != expected_folds {
+            failures.push(format!(
+                "#197: `{name}` must call `fold_rank_partials` {expected_folds} time(s), \
+                 found {fold_calls}"
+            ));
+        }
+    }
+
+    // Both relay helpers reach the shared reservation procedure exactly once,
+    // so a duplicated reservation cannot hide behind one correct call.
+    for helper in ["reserve_agreed_vec", "reserve_partials_and_refs"] {
+        let body = function_body(collectives_source, helper);
+        let reservations =
+            occurrences(body, "reserve_agreed_vecs(") + occurrences(body, "reserve_agreed_vecs::<");
+        if reservations != 1 {
+            failures.push(format!(
+                "#197: `{helper}` must call `reserve_agreed_vecs` exactly once, \
+                 found {reservations}"
+            ));
+        }
+    }
+    let reservation = function_body(collectives_source, "reserve_agreed_vecs");
+    let reservations = occurrences(reservation, "try_reserve_exact");
+    let agreements = occurrences(reservation, "collective_valid(")
+        + occurrences(reservation, "agree_preflight(");
+    if reservations != 2 {
+        failures.push(format!(
+            "#197: the shared reservation must reserve both vectors, found {reservations}"
+        ));
+    }
+    if agreements != 1 {
+        failures.push(format!(
+            "#197: the shared reservation must agree exactly once, found {agreements}"
+        ));
+    }
+    let agreement_at = ["collective_valid(", "agree_preflight("]
+        .iter()
+        .filter_map(|token| reservation.find(token))
+        .min();
+    match (
+        reservation.find("try_reserve_exact"),
+        agreement_at,
+        reservation.find(".resize("),
+    ) {
+        (Some(reserved), Some(agreed), Some(resized)) if reserved < agreed && agreed < resized => {}
+        _ => failures
+            .push("#197: the shared reservation must reserve, agree and then resize".to_string()),
+    }
+    let fold = function_body(collectives_source, "fold_rank_partials");
+    if !fold.contains("all_gather_into(") || !fold.contains("fold(neutral, reduce)") {
+        failures.push(
+            "#197: `fold_rank_partials` must own the all-gather and rank-order fold".to_string(),
+        );
+    }
+
+    // #200: `SpatialRemapError::Pencil` had no producing path; the public error
+    // type keeps only the variants `prepare`/`apply_views` can return.
+    let remap_source = production_source(include_str!("../src/spatial_remap.rs"));
+    if remap_source.contains("PencilError") {
+        failures.push(
+            "#200: SpatialRemapError must not keep the unreachable Pencil variant".to_string(),
+        );
+    }
+
+    // #201: `position_of` only forwarded to `inverse_position`; one public
+    // method must remain for the same rule. The old positional-lookup tests
+    // move to `inverse_position` instead of keeping a test-only shim.
+    let axis_full = include_str!("../src/axis.rs");
+    let axis_source = production_source(axis_full);
+    if axis_source.contains("fn position_of") {
+        failures.push("#201: AxisPermutation must expose one memory-position accessor".to_string());
+    }
+    if occurrences(axis_source, "fn inverse_position") != 1 {
+        failures.push("#201: inverse_position must remain the single accessor".to_string());
+    }
+    if let Some(test_module) = axis_full.find("mod tests") {
+        let test_module = &axis_full[test_module..];
+        if test_module.contains("position_of") {
+            failures.push(
+                "#201: the axis test module must use inverse_position, not position_of".to_string(),
+            );
+        }
+    } else {
+        failures.push("#201: the axis behavior tests disappeared".to_string());
+    }
+    let permutation = AxisPermutation::<3>::new([2, 0, 1]).unwrap();
+    for (logical_axis, memory_position) in [(0, 1), (1, 2), (2, 0)] {
+        let axis = pencil_array::SpatialAxis::new::<3>(logical_axis).unwrap();
+        if permutation.inverse_position(axis) != Ok(memory_position) {
+            failures.push(format!(
+                "#201: inverse_position({logical_axis}) changed from {memory_position}"
+            ));
+        }
+    }
+    let larger_axis = pencil_array::SpatialAxis::new::<4>(3).unwrap();
+    if permutation.inverse_position(larger_axis).is_ok() {
+        failures.push("#201: out-of-range inverse_position must stay an error".to_string());
+    }
+    let zero_axis = pencil_array::SpatialAxis::new::<1>(0).unwrap();
+    if AxisPermutation::<0>::identity()
+        .inverse_position(zero_axis)
+        .is_ok()
+    {
+        failures.push("#201: zero-dimensional inverse_position must stay an error".to_string());
     }
 
     // #116 behaviour: the single-header preflight still succeeds for ordinary

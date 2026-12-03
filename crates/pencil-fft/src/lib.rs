@@ -501,13 +501,7 @@ impl<R: FftReal> LocalC2cPlan<R> {
         dst: &mut [Complex<R>],
         scratch: &mut [Complex<R>],
     ) -> Result<(), LocalC2cError> {
-        self.validate_out_of_place(src.len(), dst.len(), scratch.len())?;
-        if src.is_empty() {
-            return Ok(());
-        }
-
-        Self::process_immutable(self.forward.as_ref(), src, dst, scratch);
-        Ok(())
+        self.execute_out_of_place(self.forward.as_ref(), src, dst, scratch)
     }
 
     /// Computes an unnormalized positive-sign backward FFT for every line in
@@ -522,13 +516,7 @@ impl<R: FftReal> LocalC2cPlan<R> {
         dst: &mut [Complex<R>],
         scratch: &mut [Complex<R>],
     ) -> Result<(), LocalC2cError> {
-        self.validate_out_of_place(src.len(), dst.len(), scratch.len())?;
-        if src.is_empty() {
-            return Ok(());
-        }
-
-        Self::process_immutable(self.backward.as_ref(), src, dst, scratch);
-        Ok(())
+        self.execute_out_of_place(self.backward.as_ref(), src, dst, scratch)
     }
 
     /// Computes a normalized positive-sign inverse FFT for every line in
@@ -559,13 +547,7 @@ impl<R: FftReal> LocalC2cPlan<R> {
         data: &mut [Complex<R>],
         scratch: &mut [Complex<R>],
     ) -> Result<(), LocalC2cError> {
-        self.validate_in_place(data.len(), scratch.len())?;
-        if data.is_empty() {
-            return Ok(());
-        }
-
-        Self::process_in_place(self.forward.as_ref(), data, scratch);
-        Ok(())
+        self.execute_in_place(self.forward.as_ref(), data, scratch)
     }
 
     /// Computes an unnormalized positive-sign backward FFT in place for every
@@ -578,28 +560,36 @@ impl<R: FftReal> LocalC2cPlan<R> {
         data: &mut [Complex<R>],
         scratch: &mut [Complex<R>],
     ) -> Result<(), LocalC2cError> {
-        self.validate_in_place(data.len(), scratch.len())?;
-        if data.is_empty() {
-            return Ok(());
-        }
-
-        Self::process_in_place(self.backward.as_ref(), data, scratch);
-        Ok(())
+        self.execute_in_place(self.backward.as_ref(), data, scratch)
     }
 
-    /// Runs every line through `fft`, preserving `src`.
-    fn process_immutable(
+    /// Validates and then runs one out-of-place transform.
+    fn execute_out_of_place(
+        &self,
         fft: &dyn Fft<R>,
         src: &[Complex<R>],
         dst: &mut [Complex<R>],
         scratch: &mut [Complex<R>],
-    ) {
-        fft.process_immutable_with_scratch(src, dst, scratch);
+    ) -> Result<(), LocalC2cError> {
+        self.validate_out_of_place(src.len(), dst.len(), scratch.len())?;
+        if !src.is_empty() {
+            fft.process_immutable_with_scratch(src, dst, scratch);
+        }
+        Ok(())
     }
 
-    /// Runs every line through `fft` in place.
-    fn process_in_place(fft: &dyn Fft<R>, data: &mut [Complex<R>], scratch: &mut [Complex<R>]) {
-        fft.process_with_scratch(data, scratch);
+    /// Validates and then runs one in-place transform.
+    fn execute_in_place(
+        &self,
+        fft: &dyn Fft<R>,
+        data: &mut [Complex<R>],
+        scratch: &mut [Complex<R>],
+    ) -> Result<(), LocalC2cError> {
+        self.validate_in_place(data.len(), scratch.len())?;
+        if !data.is_empty() {
+            fft.process_with_scratch(data, scratch);
+        }
+        Ok(())
     }
 
     /// Computes a normalized positive-sign inverse FFT in place for every line
