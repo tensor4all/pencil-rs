@@ -1,16 +1,3 @@
-//! Source-level contracts for the distributed refactor issues #103-#108.
-//!
-//! These refactors are not observable through the public API: the numeric
-//! behaviour, error variants, collective order, and workspace capacity are
-//! already pinned by the `distributed_*` suites.  What must change is that the
-//! duplicated internal implementations are replaced by one shared helper.
-//! These checks therefore read the production sources with the same
-//! `include_str!` convention used by `distributed/fftw_tests.rs` and assert the
-//! single-owner shape directly.  They deliberately derive helper names from
-//! the source instead of pinning new names.
-
-#![cfg(feature = "distributed")]
-
 const DISTRIBUTED_RS: &str = include_str!("../src/distributed.rs");
 const R2C_RS: &str = include_str!("../src/distributed/r2c.rs");
 const R2R_RS: &str = include_str!("../src/distributed/r2r.rs");
@@ -18,9 +5,7 @@ const MIXED_RS: &str = include_str!("../src/distributed/mixed.rs");
 const C2R_RS: &str = include_str!("../src/distributed/c2r.rs");
 const COLLECTIONS_RS: &str = include_str!("../src/distributed/collections.rs");
 
-/// Drops the `#[cfg(test)] mod ...` tail so test fixtures cannot satisfy (or
-/// trip) a production-source contract.
-fn production(source: &str) -> &str {
+fn before_test_module(source: &str) -> &str {
     match source.find("\n#[cfg(test)]\nmod ") {
         Some(index) => &source[..index],
         None => source,
@@ -111,9 +96,9 @@ fn function_containing<'a>(sources: &[&'a str], needle: &str) -> Vec<Function<'a
 #[test]
 fn overlap_and_overwrite_mappings_are_single_generic_helpers() {
     let sources = [
-        production(DISTRIBUTED_RS),
-        production(R2C_RS),
-        production(MIXED_RS),
+        before_test_module(DISTRIBUTED_RS),
+        before_test_module(R2C_RS),
+        before_test_module(MIXED_RS),
     ];
     let total = |needle: &str| -> usize {
         sources
@@ -175,8 +160,8 @@ fn overlap_and_overwrite_mappings_are_single_generic_helpers() {
 
 #[test]
 fn repeated_c2c_transitions_accumulate_every_timing_field() {
-    let production = production(DISTRIBUTED_RS);
-    let transition = functions(production)
+    let source = before_test_module(DISTRIBUTED_RS);
+    let transition = functions(source)
         .into_iter()
         .find(|function| function.name == "execute_transition_timed")
         .expect("the C2C transition timing recorder exists");
@@ -216,14 +201,14 @@ fn repeated_c2c_transitions_accumulate_every_timing_field() {
 #[test]
 fn mixed_reuses_the_r2r_strided_wrapper() {
     let all_sources = [
-        production(DISTRIBUTED_RS),
-        production(R2C_RS),
-        production(R2R_RS),
-        production(MIXED_RS),
-        production(C2R_RS),
-        production(COLLECTIONS_RS),
+        before_test_module(DISTRIBUTED_RS),
+        before_test_module(R2C_RS),
+        before_test_module(R2R_RS),
+        before_test_module(MIXED_RS),
+        before_test_module(C2R_RS),
+        before_test_module(COLLECTIONS_RS),
     ];
-    let mixed = production(MIXED_RS);
+    let mixed = before_test_module(MIXED_RS);
 
     let local_plans: usize = all_sources
         .iter()
@@ -246,7 +231,7 @@ fn mixed_reuses_the_r2r_strided_wrapper() {
         "#103: mixed must reuse r2r::R2rLocal"
     );
     assert!(
-        line_count(production(R2R_RS), "for_each_strided_line") >= 1,
+        line_count(before_test_module(R2R_RS), "for_each_strided_line") >= 1,
         "#103: the strided R2R/DHT wrapper must live in r2r.rs"
     );
 }
@@ -255,8 +240,8 @@ fn mixed_reuses_the_r2r_strided_wrapper() {
 /// in `r2c.rs` instead of keeping a second copy.
 #[test]
 fn mixed_reuses_the_r2c_boundary_strided_wrapper() {
-    let r2c = production(R2C_RS);
-    let mixed = production(MIXED_RS);
+    let r2c = before_test_module(R2C_RS);
+    let mixed = before_test_module(MIXED_RS);
 
     assert_eq!(
         line_count(mixed, "for_each_strided_line_differing"),
@@ -274,9 +259,9 @@ fn mixed_reuses_the_r2c_boundary_strided_wrapper() {
 /// `LocalTransform::Identity` only to recover `input`/`output` pencils.
 #[test]
 fn transitions_take_pencil_columns_without_dummy_stages() {
-    let distributed = production(DISTRIBUTED_RS);
-    let r2r = production(R2R_RS);
-    let mixed = production(MIXED_RS);
+    let distributed = before_test_module(DISTRIBUTED_RS);
+    let r2r = before_test_module(R2R_RS);
+    let mixed = before_test_module(MIXED_RS);
 
     assert_eq!(
         line_count(r2r, "StagePreparation"),
@@ -314,15 +299,15 @@ fn transitions_take_pencil_columns_without_dummy_stages() {
 /// FFTs, and reverse slot demotion) has one kernel shared by r2c and mixed.
 #[test]
 fn in_place_repack_has_one_shared_kernel() {
-    let r2c = production(R2C_RS);
-    let mixed = production(MIXED_RS);
+    let r2c = before_test_module(R2C_RS);
+    let mixed = before_test_module(MIXED_RS);
     let all_sources = [
-        production(DISTRIBUTED_RS),
+        before_test_module(DISTRIBUTED_RS),
         r2c,
         mixed,
-        production(R2R_RS),
-        production(C2R_RS),
-        production(COLLECTIONS_RS),
+        before_test_module(R2R_RS),
+        before_test_module(C2R_RS),
+        before_test_module(COLLECTIONS_RS),
     ];
 
     // Distinctive statements of the duplicated repack bodies.  They may be
@@ -355,8 +340,8 @@ fn in_place_repack_has_one_shared_kernel() {
 /// real length) is one predicate shared by the read and write visitor paths.
 #[test]
 fn dc_nyquist_rule_is_one_predicate_shared_by_check_and_zeroing() {
-    let r2c = production(R2C_RS);
-    let mixed = production(MIXED_RS);
+    let r2c = before_test_module(R2C_RS);
+    let mixed = before_test_module(MIXED_RS);
     let sources = [r2c, mixed];
 
     let predicates: Vec<Function<'_>> = sources
@@ -441,6 +426,319 @@ fn dc_nyquist_rule_is_one_predicate_shared_by_check_and_zeroing() {
         assert!(
             function.body.contains(&format!("{visitor}(")),
             "#107: `{target}` must use `{visitor}`"
+        );
+    }
+}
+
+#[test]
+fn r2r_local_transforms_call_strided_helpers_without_passthrough_wrappers() {
+    let r2r = before_test_module(R2R_RS);
+    let mixed = before_test_module(MIXED_RS);
+
+    for wrapper in [
+        "execute_local_forward",
+        "execute_local_forward_in_place",
+        "execute_local_reverse",
+        "execute_local_reverse_in_place",
+    ] {
+        assert!(
+            functions(r2r).into_iter().all(|f| f.name != wrapper),
+            "#210: pass-through `{wrapper}` in r2r.rs must be removed"
+        );
+    }
+    for wrapper in [
+        "mixed_r2r_forward",
+        "mixed_r2r_forward_in_place",
+        "mixed_r2r_reverse",
+        "mixed_r2r_reverse_in_place",
+    ] {
+        assert!(
+            functions(mixed).into_iter().all(|f| f.name != wrapper),
+            "#210: pass-through `{wrapper}` in mixed.rs must be removed"
+        );
+    }
+
+    for (source, caller, strided) in [
+        (
+            r2r,
+            "execute_local_forward_timed",
+            "execute_strided_local_forward",
+        ),
+        (
+            r2r,
+            "execute_local_forward_in_place_timed",
+            "execute_strided_local_forward_in_place",
+        ),
+        (
+            r2r,
+            "execute_local_reverse_timed",
+            "execute_strided_local_reverse",
+        ),
+        (
+            r2r,
+            "execute_local_reverse_in_place_timed",
+            "execute_strided_local_reverse_in_place",
+        ),
+        (
+            r2r,
+            "execute_r2r_forward_overlap",
+            "execute_strided_local_forward_in_place",
+        ),
+        (
+            r2r,
+            "execute_r2r_reverse_overlap",
+            "execute_strided_local_reverse",
+        ),
+        (
+            mixed,
+            "mixed_complex_forward",
+            "execute_strided_local_forward",
+        ),
+        (
+            mixed,
+            "mixed_complex_forward_in_place",
+            "execute_strided_local_forward_in_place",
+        ),
+        (
+            mixed,
+            "mixed_complex_reverse",
+            "execute_strided_local_reverse",
+        ),
+        (
+            mixed,
+            "mixed_complex_reverse_in_place",
+            "execute_strided_local_reverse_in_place",
+        ),
+    ] {
+        let function = functions(source)
+            .into_iter()
+            .find(|f| f.name == caller)
+            .unwrap_or_else(|| panic!("#210: missing `{caller}`"));
+        assert!(
+            function.body.contains(strided),
+            "#210: `{caller}` must call `{strided}` directly"
+        );
+    }
+}
+
+#[test]
+fn r2c_boundary_forward_selects_strided_line_in_one_helper() {
+    let r2c = before_test_module(R2C_RS);
+
+    assert_eq!(
+        line_count(r2c, "strided R2C source line was preflighted"),
+        1,
+        "#211: strided R2C source-line selection must live in one helper"
+    );
+    let boundary_callers: Vec<Function<'_>> =
+        function_containing(&[r2c], "execute_strided_real_forward")
+            .into_iter()
+            .filter(|f| f.name != "execute_strided_real_forward")
+            .collect();
+    assert_eq!(
+        boundary_callers.len(),
+        1,
+        "#211: execute_strided_real_forward must be called from one boundary helper in r2c.rs"
+    );
+    assert!(
+        functions(r2c)
+            .into_iter()
+            .all(|f| f.name != "execute_boundary_real_forward"),
+        "#211: BoundaryForwardLines::execute must call execute_strided_real_forward directly without a pass-through method"
+    );
+    let callers: Vec<Function<'_>> = functions(r2c)
+        .into_iter()
+        .filter(|f| f.name == "execute_forward" || f.name == "execute_forward_overlap")
+        .collect();
+    assert_eq!(callers.len(), 3);
+    for function in callers {
+        assert_eq!(
+            line_count(function.body, "real_source_line"),
+            0,
+            "#211: `{}` must not select `real_source_line` inline",
+            function.name
+        );
+    }
+}
+
+#[test]
+fn overlap_support_agreement_has_one_shared_helper() {
+    let distributed = before_test_module(DISTRIBUTED_RS);
+    let r2c = before_test_module(R2C_RS);
+    let r2r = before_test_module(R2R_RS);
+    let mixed = before_test_module(MIXED_RS);
+    let c2r = before_test_module(C2R_RS);
+    let collections = before_test_module(COLLECTIONS_RS);
+
+    for (name, source) in [
+        ("r2c.rs", r2c),
+        ("r2r.rs", r2r),
+        ("mixed.rs", mixed),
+        ("c2r.rs", c2r),
+        ("collections.rs", collections),
+    ] {
+        assert_eq!(
+            line_count(source, "supports_overlap("),
+            0,
+            "#209: `{name}` must delegate overlap transport agreement instead of calling `supports_overlap` directly"
+        );
+    }
+    assert!(
+        functions(r2c)
+            .into_iter()
+            .all(|f| f.name != "overlap_supported"),
+        "#209: r2c.rs `overlap_supported` must be removed"
+    );
+
+    let helpers: Vec<Function<'_>> = functions(distributed)
+        .into_iter()
+        .filter(|f| {
+            f.body.contains("supports_overlap(")
+                && f.body.contains("collective_valid(")
+                && f.body.contains("FftOverlapError::UnsupportedTransport")
+        })
+        .collect();
+    assert_eq!(
+        helpers.len(),
+        1,
+        "#209: expected one shared overlap-agreement helper in distributed.rs, found {}",
+        helpers.len()
+    );
+}
+
+#[test]
+fn mixed_c2c_stage_execution_and_agreement_have_single_helpers() {
+    let mixed = before_test_module(MIXED_RS);
+    let c2c_functions: Vec<Function<'_>> = functions(mixed)
+        .into_iter()
+        .filter(|f| f.name.contains("mixed_c2c"))
+        .collect();
+
+    for removed in ["mixed_c2c_forward_tail", "mixed_c2c_reverse_tail"] {
+        assert!(
+            c2c_functions.iter().all(|f| f.name != removed),
+            "#212: `{removed}` must be unified with the shared mixed C2C stage runner"
+        );
+    }
+
+    let timed_stage_helpers: Vec<&Function<'_>> = c2c_functions
+        .iter()
+        .filter(|f| f.body.contains("record_fft_timing"))
+        .collect();
+    assert_eq!(
+        timed_stage_helpers.len(),
+        1,
+        "#212: mixed C2C per-stage timing + agree_result must live in one helper, found {}",
+        timed_stage_helpers.len()
+    );
+    assert_eq!(
+        line_count(timed_stage_helpers[0].body, "record_fft_timing"),
+        1
+    );
+    assert_eq!(line_count(timed_stage_helpers[0].body, "agree_result"), 1);
+
+    let overlap_step_helpers: Vec<&Function<'_>> = c2c_functions
+        .iter()
+        .filter(|f| f.body.contains("execute_in_place_with_callback"))
+        .collect();
+    assert_eq!(
+        overlap_step_helpers.len(),
+        1,
+        "#212: mixed C2C overlap transition-stage dispatch must live in one helper, found {}",
+        overlap_step_helpers.len()
+    );
+    assert_eq!(
+        line_count(
+            overlap_step_helpers[0].body,
+            "execute_in_place_with_callback"
+        ),
+        1
+    );
+}
+
+#[test]
+fn r2c_and_mixed_share_one_in_place_repack_driver_and_storage_representation() {
+    let r2c = before_test_module(R2C_RS);
+    let mixed = before_test_module(MIXED_RS);
+
+    assert_eq!(
+        line_count(r2c, "#[allow(dead_code)]"),
+        0,
+        "#208: R2cInPlaceStorage variants are all used and must not suppress dead_code"
+    );
+    assert_eq!(
+        line_count(r2c, "#[allow(clippy::too_many_arguments)]"),
+        4,
+        "#208: newly added repack helpers must not add per-function clippy::too_many_arguments suppressions"
+    );
+
+    assert_eq!(
+        line_count(mixed, "MixedR2cStorage"),
+        0,
+        "#208: MixedR2cInPlaceArray must share R2cInPlaceStorage instead of keeping MixedR2cStorage"
+    );
+    for marker in [
+        "into_parts_preserving",
+        "from_vec_preserving",
+        "try_cast_vec",
+        "promote_packed_real_prefix",
+        "demote_complex_prefix_to_real",
+        "repack_rows_real_to_complex",
+        "repack_rows_complex_to_real",
+        "convert_strided_real_forward",
+        "convert_strided_complex_reverse",
+        "PoisonedReal(",
+        "PoisonedComplex(",
+    ] {
+        assert_eq!(
+            line_count(mixed, marker),
+            0,
+            "#208: mixed.rs must delegate `{marker}` to the shared in-place driver in r2c.rs"
+        );
+    }
+
+    for removed in [
+        "retain_real_error",
+        "retain_complex_error",
+        "fail_real_to_complex",
+        "fail_complex_to_real",
+        "fail_forward_complex",
+        "fail_reverse_real",
+        "mixed_fail_real_forward",
+        "mixed_fail_complex_forward",
+        "mixed_fail_complex_reverse",
+        "mixed_fail_real_reverse",
+    ] {
+        assert!(
+            functions(r2c).into_iter().all(|f| f.name != removed)
+                && functions(mixed).into_iter().all(|f| f.name != removed),
+            "#208: duplicated failure helper `{removed}` must be removed"
+        );
+    }
+
+    assert_eq!(
+        function_containing(&[r2c, mixed], "in_place_complex_capacity(").len(),
+        2,
+        "#208: `in_place_complex_capacity` must only be called from `in_place_storage_requirements` and `promoted_complex_len`"
+    );
+
+    let poison_callers: Vec<Function<'_>> = functions(r2c)
+        .into_iter()
+        .filter(|f| f.body.contains("poison_complex(") && f.body.contains("into_parts_preserving("))
+        .collect();
+    assert_eq!(poison_callers.len(), 2);
+    for caller in poison_callers {
+        assert_eq!(
+            line_count(caller.body, "source_pencils"),
+            0,
+            "#208: `{}` must name `real_pencils` and `complex_pencils` directly so poison slots cannot be transposed",
+            caller.name
+        );
+        assert_eq!(
+            line_count(caller.body, "destination_pencils"),
+            0,
+            "#208: `{}` must name `real_pencils` and `complex_pencils` directly so poison slots cannot be transposed",
+            caller.name
         );
     }
 }
