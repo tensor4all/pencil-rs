@@ -716,7 +716,8 @@ fn serial_hdf5_contract() {
             &[i32::MAX as usize, i32::MAX as usize, 0][..],
             &[i32::MAX as usize, i32::MAX as usize, 5][..],
         ),
-        (&[i32::MAX as usize, 5][..], &[i32::MAX as usize, 0][..]),
+        (&[5][..], &[i32::MAX as usize, i32::MAX as usize, 0][..]),
+        (&[usize::MAX / 2][..], &[3, 0][..]),
     ]
     .into_iter()
     .enumerate()

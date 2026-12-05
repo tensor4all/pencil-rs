@@ -1068,6 +1068,9 @@ fn record<T: IoElement, const N: usize, const M: usize>(
     match agree_mpi_preparation_with(comm, local_error, "global element count", phase) {
         Ok(()) => prepared,
         Err(agreement) => Err(match prepared {
+            _ if matches!(&agreement, IoError::SizeLimit { what } if *what == "global element count") => {
+                NamedIoError::Io(agreement)
+            }
             Err(NamedIoError::Io(local)) => NamedIoError::Io(mpi_preparation_error_with(
                 Some(local),
                 agreement,

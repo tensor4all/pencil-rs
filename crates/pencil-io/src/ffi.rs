@@ -502,9 +502,8 @@ pub(crate) fn file_write_at(
 ) -> Result<usize, i32> {
     byte_transfer(
         file,
-        PayloadOp::WriteAt {
-            offset,
-            collective,
+        PayloadOp::Write {
+            mode: TransferMode::At { offset, collective },
             bytes,
         },
     )
@@ -526,27 +525,31 @@ pub(crate) fn file_read_at(
 ) -> Result<usize, i32> {
     byte_transfer(
         file,
-        PayloadOp::ReadAt {
-            offset,
-            collective,
+        PayloadOp::Read {
+            mode: TransferMode::At { offset, collective },
             bytes,
         },
     )
 }
 
-enum PayloadOp<'a> {
-    WriteAll(&'a [u8]),
-    Write(&'a [u8]),
-    ReadAll(&'a mut [u8]),
-    Read(&'a mut [u8]),
-    WriteAt {
+#[derive(Clone, Copy)]
+enum TransferMode {
+    View {
+        collective: bool,
+    },
+    At {
         offset: ffi::MPI_Offset,
         collective: bool,
+    },
+}
+
+enum PayloadOp<'a> {
+    Write {
+        mode: TransferMode,
         bytes: &'a [u8],
     },
-    ReadAt {
-        offset: ffi::MPI_Offset,
-        collective: bool,
+    Read {
+        mode: TransferMode,
         bytes: &'a mut [u8],
     },
 }
@@ -554,18 +557,37 @@ enum PayloadOp<'a> {
 impl PayloadOp<'_> {
     fn len(&self) -> usize {
         match self {
-            Self::WriteAll(bytes) | Self::Write(bytes) | Self::WriteAt { bytes, .. } => bytes.len(),
-            Self::ReadAll(bytes) | Self::Read(bytes) | Self::ReadAt { bytes, .. } => bytes.len(),
+            Self::Write { bytes, .. } => bytes.len(),
+            Self::Read { bytes, .. } => bytes.len(),
         }
     }
     #[cfg(test)]
     fn payload_slot(&self) -> Option<usize> {
         match self {
-            Self::WriteAll(_) => Some(0),
-            Self::Write(_) => Some(1),
-            Self::ReadAll(_) => Some(2),
-            Self::Read(_) => Some(3),
-            Self::WriteAt { .. } | Self::ReadAt { .. } => None,
+            Self::Write {
+                mode: TransferMode::View { collective: true },
+                ..
+            } => Some(0),
+            Self::Write {
+                mode: TransferMode::View { collective: false },
+                ..
+            } => Some(1),
+            Self::Read {
+                mode: TransferMode::View { collective: true },
+                ..
+            } => Some(2),
+            Self::Read {
+                mode: TransferMode::View { collective: false },
+                ..
+            } => Some(3),
+            Self::Write {
+                mode: TransferMode::At { .. },
+                ..
+            }
+            | Self::Read {
+                mode: TransferMode::At { .. },
+                ..
+            } => None,
         }
     }
 }
@@ -579,15 +601,24 @@ fn byte_transfer(file: ffi::MPI_File, op: PayloadOp<'_>) -> Result<usize, i32> {
     let count = c_int::try_from(len).map_err(|_| ffi::MPI_ERR_COUNT as i32)?;
     #[cfg(test)]
     match &op {
-        PayloadOp::WriteAt { collective, .. } => record_at(true, *collective, len),
-        PayloadOp::ReadAt { collective, .. } => record_at(false, *collective, len),
+        PayloadOp::Write {
+            mode: TransferMode::At { collective, .. },
+            ..
+        } => record_at(true, *collective, len),
+        PayloadOp::Read {
+            mode: TransferMode::At { collective, .. },
+            ..
+        } => record_at(false, *collective, len),
         _ => {}
     }
     #[cfg(test)]
     let independent_read = matches!(
         &op,
-        PayloadOp::ReadAt {
-            collective: false,
+        PayloadOp::Read {
+            mode: TransferMode::At {
+                collective: false,
+                ..
+            },
             ..
         }
     );
@@ -598,101 +629,78 @@ fn byte_transfer(file: ffi::MPI_File, op: PayloadOp<'_>) -> Result<usize, i32> {
     unsafe {
         let mut status = MaybeUninit::<ffi::MPI_Status>::zeroed().assume_init();
         let code = match op {
-            PayloadOp::WriteAll(bytes) => ffi::MPI_File_write_all(
-                file,
-                if len == 0 {
-                    ptr::null()
-                } else {
-                    bytes.as_ptr().cast()
-                },
-                count,
-                ffi::RSMPI_UINT8_T,
-                &mut status,
-            ),
-            PayloadOp::Write(bytes) => ffi::MPI_File_write(
-                file,
-                if len == 0 {
-                    ptr::null()
-                } else {
-                    bytes.as_ptr().cast()
-                },
-                count,
-                ffi::RSMPI_UINT8_T,
-                &mut status,
-            ),
-            PayloadOp::WriteAt {
-                offset,
-                collective,
-                bytes,
-            } => {
-                let ptr = if len == 0 {
+            PayloadOp::Write { mode, bytes } => {
+                let ptr: *const c_void = if bytes.is_empty() {
                     ptr::null()
                 } else {
                     bytes.as_ptr().cast()
                 };
-                if collective {
-                    ffi::MPI_File_write_at_all(
+                match mode {
+                    TransferMode::View { collective: true } => {
+                        ffi::MPI_File_write_all(file, ptr, count, ffi::RSMPI_UINT8_T, &mut status)
+                    }
+                    TransferMode::View { collective: false } => {
+                        ffi::MPI_File_write(file, ptr, count, ffi::RSMPI_UINT8_T, &mut status)
+                    }
+                    TransferMode::At {
+                        offset,
+                        collective: true,
+                    } => ffi::MPI_File_write_at_all(
                         file,
                         offset,
                         ptr,
                         count,
                         ffi::RSMPI_UINT8_T,
                         &mut status,
-                    )
-                } else {
-                    ffi::MPI_File_write_at(
+                    ),
+                    TransferMode::At {
+                        offset,
+                        collective: false,
+                    } => ffi::MPI_File_write_at(
                         file,
                         offset,
                         ptr,
                         count,
                         ffi::RSMPI_UINT8_T,
                         &mut status,
-                    )
+                    ),
                 }
             }
-            PayloadOp::ReadAll(bytes) => ffi::MPI_File_read_all(
-                file,
-                if len == 0 {
-                    ptr::null_mut()
-                } else {
-                    bytes.as_mut_ptr().cast()
-                },
-                count,
-                ffi::RSMPI_UINT8_T,
-                &mut status,
-            ),
-            PayloadOp::Read(bytes) => ffi::MPI_File_read(
-                file,
-                if len == 0 {
-                    ptr::null_mut()
-                } else {
-                    bytes.as_mut_ptr().cast()
-                },
-                count,
-                ffi::RSMPI_UINT8_T,
-                &mut status,
-            ),
-            PayloadOp::ReadAt {
-                offset,
-                collective,
-                bytes,
-            } => {
-                let ptr = if len == 0 {
+            PayloadOp::Read { mode, bytes } => {
+                let ptr: *mut c_void = if bytes.is_empty() {
                     ptr::null_mut()
                 } else {
                     bytes.as_mut_ptr().cast()
                 };
-                if collective {
-                    ffi::MPI_File_read_at_all(
+                match mode {
+                    TransferMode::View { collective: true } => {
+                        ffi::MPI_File_read_all(file, ptr, count, ffi::RSMPI_UINT8_T, &mut status)
+                    }
+                    TransferMode::View { collective: false } => {
+                        ffi::MPI_File_read(file, ptr, count, ffi::RSMPI_UINT8_T, &mut status)
+                    }
+                    TransferMode::At {
+                        offset,
+                        collective: true,
+                    } => ffi::MPI_File_read_at_all(
                         file,
                         offset,
                         ptr,
                         count,
                         ffi::RSMPI_UINT8_T,
                         &mut status,
-                    )
-                } else {
-                    ffi::MPI_File_read_at(file, offset, ptr, count, ffi::RSMPI_UINT8_T, &mut status)
+                    ),
+                    TransferMode::At {
+                        offset,
+                        collective: false,
+                    } => ffi::MPI_File_read_at(
+                        file,
+                        offset,
+                        ptr,
+                        count,
+                        ffi::RSMPI_UINT8_T,
+                        &mut status,
+                    ),
                 }
             }
         };
@@ -712,19 +720,43 @@ fn byte_transfer(file: ffi::MPI_File, op: PayloadOp<'_>) -> Result<usize, i32> {
 }
 
 pub(crate) fn file_write_all(file: ffi::MPI_File, bytes: &[u8]) -> Result<usize, i32> {
-    byte_transfer(file, PayloadOp::WriteAll(bytes))
+    byte_transfer(
+        file,
+        PayloadOp::Write {
+            mode: TransferMode::View { collective: true },
+            bytes,
+        },
+    )
 }
 
 pub(crate) fn file_write_independent(file: ffi::MPI_File, bytes: &[u8]) -> Result<usize, i32> {
-    byte_transfer(file, PayloadOp::Write(bytes))
+    byte_transfer(
+        file,
+        PayloadOp::Write {
+            mode: TransferMode::View { collective: false },
+            bytes,
+        },
+    )
 }
 
 pub(crate) fn file_read_independent(file: ffi::MPI_File, bytes: &mut [u8]) -> Result<usize, i32> {
-    byte_transfer(file, PayloadOp::Read(bytes))
+    byte_transfer(
+        file,
+        PayloadOp::Read {
+            mode: TransferMode::View { collective: false },
+            bytes,
+        },
+    )
 }
 
 pub(crate) fn file_read_all(file: ffi::MPI_File, bytes: &mut [u8]) -> Result<usize, i32> {
-    byte_transfer(file, PayloadOp::ReadAll(bytes))
+    byte_transfer(
+        file,
+        PayloadOp::Read {
+            mode: TransferMode::View { collective: true },
+            bytes,
+        },
+    )
 }
 
 pub(crate) fn byte_datatype() -> ffi::MPI_Datatype {

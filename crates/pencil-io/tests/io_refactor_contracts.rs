@@ -2062,6 +2062,12 @@ fn offset_byte_transfers_share_the_payload_helper() {
         "PayloadOp must carry typed slice references directly without a PayloadBuffer cast_mut trait"
     );
     let fns = top_level_fns(FFI);
+    let helper = without_line_comments(item(&fns, "byte_transfer"));
+    let null_checks = helper.matches("is_empty()").count() + helper.matches("len == 0").count();
+    assert!(
+        (1..=2).contains(&null_checks),
+        "byte_transfer must centralize empty-slice null pointer selection (at most once per const/mut direction, found {null_checks}): {helper}"
+    );
     for name in ["file_write_at", "file_read_at"] {
         let body = item(&fns, name);
         for token in [
@@ -2097,6 +2103,20 @@ fn mpi_preparation_agreement_lives_in_one_helper() {
         record.contains("agree_mpi_preparation_with(")
             && record.contains("mpi_preparation_error_with("),
         "named_mpi::record must delegate to agree_mpi_preparation_with and mpi_preparation_error_with: {record}"
+    );
+    let agree_at = record
+        .find("agree_mpi_preparation_with(")
+        .expect("named_mpi::record must call agree_mpi_preparation_with");
+    let after_agree = &record[agree_at..];
+    let priority_guard = after_agree
+        .find("IoError::SizeLimit")
+        .expect("named_mpi::record must prioritize global element count over non-Io errors");
+    let non_io_arm = after_agree.find("Err(other) =>").expect(
+        "named_mpi::record must preserve non-Io local errors when no priority error occurred",
+    );
+    assert!(
+        priority_guard < non_io_arm,
+        "global element count SizeLimit must take precedence before returning Err(other): {after_agree}"
     );
 
     let mpi_fns = top_level_fns(MPI);
