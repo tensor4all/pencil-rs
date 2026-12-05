@@ -1894,14 +1894,12 @@ fn execute_r2r_overlap<T: R2rScalar + Equivalence, const N: usize, const M: usiz
         || preflight(direction, source, destination, workspace),
     )
     .map_err(FftOverlapError::Operation)?;
-    let supported = core.initial_transition.forward.supports_overlap()
-        && core.initial_transition.backward.supports_overlap()
-        && core.transitions.iter().all(|transition| {
-            transition.forward.supports_overlap() && transition.backward.supports_overlap()
-        });
-    if !collective_valid(communicator, supported) {
-        return Err(FftOverlapError::UnsupportedTransport);
-    }
+    super::agree_overlap_supported(
+        communicator,
+        Some(&core.initial_transition),
+        &core.transitions,
+        super::OverlapCheck::BothDirections,
+    )?;
     match direction {
         Direction::Forward => execute_r2r_forward_overlap(core, source, destination, workspace),
         Direction::Inverse => {
@@ -2081,7 +2079,7 @@ fn execute_r2r_forward_overlap<T: R2rScalar + Equivalence, const N: usize, const
     match &core.initial_transition.forward {
         super::C2cTransition::PointToPoint(plan) => {
             let callback = |data: &mut [T]| {
-                execute_local_forward_in_place(
+                execute_strided_local_forward_in_place::<_, R2rError, _, _>(
                     &stage.local,
                     stage.output.as_ref(),
                     stage.axis,
@@ -2104,7 +2102,7 @@ fn execute_r2r_forward_overlap<T: R2rScalar + Equivalence, const N: usize, const
                 &mut workspace.intermediate,
                 &mut workspace.transpose,
             )?;
-            execute_local_forward_in_place(
+            execute_strided_local_forward_in_place::<_, R2rError, _, _>(
                 &stage.local,
                 stage.output.as_ref(),
                 stage.axis,
@@ -2127,7 +2125,7 @@ fn execute_r2r_forward_overlap<T: R2rScalar + Equivalence, const N: usize, const
                 &mut workspace.intermediate,
                 &mut workspace.transpose,
             )?;
-            execute_local_forward_in_place(
+            execute_strided_local_forward_in_place::<_, R2rError, _, _>(
                 &stage.local,
                 stage.output.as_ref(),
                 stage.axis,
@@ -2143,7 +2141,7 @@ fn execute_r2r_forward_overlap<T: R2rScalar + Equivalence, const N: usize, const
             continue;
         };
         let callback = |data: &mut [T]| {
-            execute_local_forward_in_place(
+            execute_strided_local_forward_in_place::<_, R2rError, _, _>(
                 &stage.local,
                 stage.output.as_ref(),
                 stage.axis,
@@ -2184,7 +2182,7 @@ fn execute_r2r_reverse_overlap<T: R2rScalar + Equivalence, const N: usize, const
     workspace
         .intermediate
         .overwrite_with(stage.output.as_ref(), |mut target| {
-            execute_local_reverse(
+            execute_strided_local_reverse::<_, R2rError, _, _>(
                 &stage.local,
                 stage.input.as_ref(),
                 stage.axis,
@@ -2205,7 +2203,7 @@ fn execute_r2r_reverse_overlap<T: R2rScalar + Equivalence, const N: usize, const
                 &mut workspace.intermediate,
                 &mut workspace.transpose,
             )?;
-            execute_local_reverse_in_place(
+            execute_strided_local_reverse_in_place::<_, R2rError, _, _>(
                 &stage.local,
                 stage.input.as_ref(),
                 stage.axis,
@@ -2222,7 +2220,7 @@ fn execute_r2r_reverse_overlap<T: R2rScalar + Equivalence, const N: usize, const
             continue;
         };
         let callback = |data: &mut [T]| {
-            execute_local_reverse_in_place(
+            execute_strided_local_reverse_in_place::<_, R2rError, _, _>(
                 &stage.local,
                 stage.input.as_ref(),
                 stage.axis,
@@ -2900,94 +2898,6 @@ where
     })
 }
 
-fn execute_local_forward<T: R2rScalar, const N: usize, const M: usize>(
-    local: &R2rLocal<T>,
-    pencil: &Pencil<N, M>,
-    axis: usize,
-    source: &[T],
-    destination: &mut [T],
-    embedding_line: &mut [Complex<T::Real>],
-    fft_scratch: &mut [Complex<T::Real>],
-    line_buffer: &mut [T],
-) -> Result<(), R2rError> {
-    execute_strided_local_forward(
-        local,
-        pencil,
-        axis,
-        source,
-        destination,
-        embedding_line,
-        fft_scratch,
-        line_buffer,
-    )
-}
-
-fn execute_local_forward_in_place<T: R2rScalar, const N: usize, const M: usize>(
-    local: &R2rLocal<T>,
-    pencil: &Pencil<N, M>,
-    axis: usize,
-    data: &mut [T],
-    embedding_line: &mut [Complex<T::Real>],
-    fft_scratch: &mut [Complex<T::Real>],
-    line_buffer: &mut [T],
-) -> Result<(), R2rError> {
-    execute_strided_local_forward_in_place(
-        local,
-        pencil,
-        axis,
-        data,
-        embedding_line,
-        fft_scratch,
-        line_buffer,
-    )
-}
-
-fn execute_local_reverse<T: R2rScalar, const N: usize, const M: usize>(
-    local: &R2rLocal<T>,
-    pencil: &Pencil<N, M>,
-    axis: usize,
-    source: &[T],
-    destination: &mut [T],
-    embedding_line: &mut [Complex<T::Real>],
-    fft_scratch: &mut [Complex<T::Real>],
-    line_buffer: &mut [T],
-    normalize: bool,
-) -> Result<(), R2rError> {
-    execute_strided_local_reverse(
-        local,
-        pencil,
-        axis,
-        source,
-        destination,
-        embedding_line,
-        fft_scratch,
-        line_buffer,
-        normalize,
-    )
-}
-
-fn execute_local_reverse_in_place<T: R2rScalar, const N: usize, const M: usize>(
-    local: &R2rLocal<T>,
-    pencil: &Pencil<N, M>,
-    axis: usize,
-    data: &mut [T],
-    embedding_line: &mut [Complex<T::Real>],
-    fft_scratch: &mut [Complex<T::Real>],
-    line_buffer: &mut [T],
-    normalize: bool,
-) -> Result<(), R2rError> {
-    execute_strided_local_reverse_in_place(
-        local,
-        pencil,
-        axis,
-        data,
-        embedding_line,
-        fft_scratch,
-        line_buffer,
-        normalize,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn execute_local_forward_timed<T: R2rScalar, const N: usize, const M: usize>(
     local: &R2rLocal<T>,
@@ -3002,7 +2912,7 @@ fn execute_local_forward_timed<T: R2rScalar, const N: usize, const M: usize>(
     index: usize,
 ) -> Result<(), R2rError> {
     let started = Instant::now();
-    let result = execute_local_forward(
+    let result = execute_strided_local_forward::<_, R2rError, _, _>(
         local,
         pencil,
         axis,
@@ -3029,8 +2939,9 @@ fn execute_local_forward_in_place_timed<T: R2rScalar, const N: usize, const M: u
     index: usize,
 ) -> Result<(), R2rError> {
     let started = Instant::now();
-    let result =
-        execute_local_forward_in_place(local, pencil, axis, data, embedding, scratch, line);
+    let result = execute_strided_local_forward_in_place::<_, R2rError, _, _>(
+        local, pencil, axis, data, embedding, scratch, line,
+    );
     super::record_fft_timing(report, index, started);
     result
 }
@@ -3050,7 +2961,7 @@ fn execute_local_reverse_timed<T: R2rScalar, const N: usize, const M: usize>(
     index: usize,
 ) -> Result<(), R2rError> {
     let started = Instant::now();
-    let result = execute_local_reverse(
+    let result = execute_strided_local_reverse::<_, R2rError, _, _>(
         local,
         pencil,
         axis,
@@ -3079,7 +2990,7 @@ fn execute_local_reverse_in_place_timed<T: R2rScalar, const N: usize, const M: u
     index: usize,
 ) -> Result<(), R2rError> {
     let started = Instant::now();
-    let result = execute_local_reverse_in_place(
+    let result = execute_strided_local_reverse_in_place::<_, R2rError, _, _>(
         local, pencil, axis, data, embedding, scratch, line, normalize,
     );
     super::record_fft_timing(report, index, started);

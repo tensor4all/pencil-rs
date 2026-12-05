@@ -1059,6 +1059,26 @@ struct C2cStageTransition<const N: usize, const M: usize> {
     backward: C2cTransition<N, M>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum OverlapCheck {
+    BothDirections,
+    Single(Direction),
+}
+
+impl<const N: usize, const M: usize> C2cStageTransition<N, M> {
+    fn supports_overlap(&self, check: OverlapCheck) -> bool {
+        match check {
+            OverlapCheck::BothDirections => {
+                self.forward.supports_overlap() && self.backward.supports_overlap()
+            }
+            OverlapCheck::Single(Direction::Forward) => self.forward.supports_overlap(),
+            OverlapCheck::Single(Direction::Inverse | Direction::Backward) => {
+                self.backward.supports_overlap()
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct TransformPlanCore<R: FftReal, const N: usize, const M: usize> {
     stages: Box<[TransformStage<R, N, M>]>,
@@ -2199,15 +2219,13 @@ where
                 .unwrap_or(FftError::CollectivePreconditionFailed)
                 .into());
         }
-        let overlap_supported = self.core.initial_transition.forward.supports_overlap()
-            && self.core.initial_transition.backward.supports_overlap()
-            && self.core.transitions.iter().all(|transition| {
-                transition.forward.supports_overlap() && transition.backward.supports_overlap()
-            });
         // This agreement is deliberately before stage-zero writes or payload.
-        if !collective_valid(communicator, overlap_supported) {
-            return Err(FftOverlapError::UnsupportedTransport);
-        }
+        agree_overlap_supported(
+            communicator,
+            Some(&self.core.initial_transition),
+            &self.core.transitions,
+            OverlapCheck::BothDirections,
+        )?;
         if self.core.selection.is_empty() {
             destination
                 .as_mut_slice()
@@ -4378,6 +4396,25 @@ fn collective_valid<C: CommunicatorCollectives>(comm: &C, valid: bool) -> bool {
     let mut result = 0i32;
     comm.all_reduce_into(&value, &mut result, SystemOperation::min());
     result != 0
+}
+
+fn agree_overlap_supported<E, const N: usize, const M: usize>(
+    communicator: &mpi::topology::CartesianCommunicator,
+    initial: Option<&C2cStageTransition<N, M>>,
+    transitions: &[C2cStageTransition<N, M>],
+    check: OverlapCheck,
+) -> Result<(), FftOverlapError<E>>
+where
+    E: std::fmt::Debug,
+{
+    let supported = initial.is_none_or(|initial| initial.supports_overlap(check))
+        && transitions
+            .iter()
+            .all(|transition| transition.supports_overlap(check));
+    if !collective_valid(communicator, supported) {
+        return Err(FftOverlapError::UnsupportedTransport);
+    }
+    Ok(())
 }
 
 fn agree_result<C: CommunicatorCollectives, T, E>(comm: &C, result: Result<T, E>) -> Result<T, E>

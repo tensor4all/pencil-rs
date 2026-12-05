@@ -295,15 +295,153 @@ pub struct R2cWorkspace<R: FftReal, const N: usize, const M: usize> {
     complex_strided_line: Vec<Complex<R>>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug)]
-enum R2cInPlaceStorage<R: FftReal, const N: usize, const M: usize> {
+pub(super) enum R2cInPlaceStorage<R: FftReal, const N: usize, const M: usize> {
     Real(ManyPencilArray<R, N, M>),
     Complex(ManyPencilArray<Complex<R>, N, M>),
     /// An owner retained after a failed representation handoff. The outer
     /// array is poisoned, so this variant is never exposed as a typed view.
     PoisonedReal(Vec<R>),
     PoisonedComplex(Vec<Complex<R>>),
+}
+
+pub(super) struct R2cInPlaceFields<'a, R: FftReal, const N: usize, const M: usize> {
+    pub(super) real_pencils: &'a mut Option<Box<[Arc<Pencil<N, M>>]>>,
+    pub(super) complex_pencils: &'a mut Option<Box<[Arc<Pencil<N, M>>]>>,
+    pub(super) real_storage_len: usize,
+    pub(super) complex_storage_len: usize,
+    pub(super) storage: &'a mut Option<R2cInPlaceStorage<R, N, M>>,
+}
+
+pub(super) enum RealSourceLine<'a, R: FftReal> {
+    Always(&'a mut [R]),
+    Split {
+        strided: Option<&'a mut [R]>,
+        packed_complex: &'a mut [Complex<R>],
+    },
+}
+
+impl<'a, R: FftReal> RealSourceLine<'a, R> {
+    fn strided(self) -> Option<&'a mut [R]> {
+        match self {
+            Self::Always(line) => Some(line),
+            Self::Split { strided, .. } => strided,
+        }
+    }
+
+    fn packed(self, real_len: usize) -> Result<&'a mut [R], FftError> {
+        match self {
+            Self::Always(line) => Ok(line),
+            Self::Split { packed_complex, .. } => {
+                let line = try_cast_slice_mut::<Complex<R>, R>(packed_complex)
+                    .map_err(|_| FftError::StorageLayoutMismatch)?;
+                if line.len() < real_len {
+                    return Err(FftError::StorageLayoutMismatch);
+                }
+                Ok(line)
+            }
+        }
+    }
+}
+
+pub(super) struct InPlaceRealToComplexBuffers<'a, R: FftReal> {
+    pub(super) real_source_line: RealSourceLine<'a, R>,
+    pub(super) real_line: &'a mut [R],
+    pub(super) complex_line: &'a mut [Complex<R>],
+    pub(super) fft_scratch: &'a mut [Complex<R>],
+}
+
+pub(super) struct InPlaceComplexToRealBuffers<'a, R: FftReal> {
+    pub(super) complex_source_line: &'a mut [Complex<R>],
+    pub(super) real_line: &'a mut [R],
+    pub(super) complex_line: &'a mut [Complex<R>],
+    pub(super) fft_scratch: &'a mut [Complex<R>],
+}
+
+#[cfg(test)]
+pub(super) struct InPlaceRepackHook {
+    pub(super) detach_panic: Option<&'static str>,
+    pub(super) odd_forward_cast: bool,
+    pub(super) reverse_restore_rejection: bool,
+}
+
+#[cfg(not(test))]
+pub(super) struct InPlaceRepackHook;
+
+pub(super) fn in_place_storage_capacity_bytes<R: FftReal, const N: usize, const M: usize>(
+    storage: Option<&R2cInPlaceStorage<R, N, M>>,
+) -> Option<usize> {
+    let (capacity, element_size) = match storage? {
+        R2cInPlaceStorage::Real(real) => (real.storage_capacity(), size_of::<R>()),
+        R2cInPlaceStorage::Complex(complex) => {
+            (complex.storage_capacity(), size_of::<Complex<R>>())
+        }
+        R2cInPlaceStorage::PoisonedReal(storage) => (storage.capacity(), size_of::<R>()),
+        R2cInPlaceStorage::PoisonedComplex(storage) => {
+            (storage.capacity(), size_of::<Complex<R>>())
+        }
+    };
+    capacity.checked_mul(element_size)
+}
+
+pub(super) fn in_place_real_view<'a, R: FftReal, const N: usize, const M: usize>(
+    state: R2cState,
+    storage: Option<&'a R2cInPlaceStorage<R, N, M>>,
+) -> Result<PencilArrayView<'a, R, N, M>, FftError> {
+    match state {
+        R2cState::Poisoned => Err(FftError::Array(ArrayError::Poisoned)),
+        R2cState::ComplexOutput => Err(FftError::InputLayoutMismatch),
+        R2cState::RealInput => match storage {
+            Some(R2cInPlaceStorage::Real(real)) => real.active_view().map_err(FftError::Array),
+            _ => Err(FftError::StorageLayoutMismatch),
+        },
+    }
+}
+
+pub(super) fn in_place_real_view_mut<'a, R: FftReal, const N: usize, const M: usize>(
+    state: R2cState,
+    storage: Option<&'a mut R2cInPlaceStorage<R, N, M>>,
+) -> Result<PencilArrayViewMut<'a, R, N, M>, FftError> {
+    match state {
+        R2cState::Poisoned => Err(FftError::Array(ArrayError::Poisoned)),
+        R2cState::ComplexOutput => Err(FftError::InputLayoutMismatch),
+        R2cState::RealInput => match storage {
+            Some(R2cInPlaceStorage::Real(real)) => real.active_view_mut().map_err(FftError::Array),
+            _ => Err(FftError::StorageLayoutMismatch),
+        },
+    }
+}
+
+pub(super) fn in_place_complex_view<'a, R: FftReal, const N: usize, const M: usize>(
+    state: R2cState,
+    storage: Option<&'a R2cInPlaceStorage<R, N, M>>,
+) -> Result<PencilArrayView<'a, Complex<R>, N, M>, FftError> {
+    match state {
+        R2cState::Poisoned => Err(FftError::Array(ArrayError::Poisoned)),
+        R2cState::RealInput => Err(FftError::OutputLayoutMismatch),
+        R2cState::ComplexOutput => match storage {
+            Some(R2cInPlaceStorage::Complex(complex)) => {
+                complex.active_view().map_err(FftError::Array)
+            }
+            _ => Err(FftError::StorageLayoutMismatch),
+        },
+    }
+}
+
+pub(super) fn in_place_complex_view_mut<'a, R: FftReal, const N: usize, const M: usize>(
+    state: R2cState,
+    storage: Option<&'a mut R2cInPlaceStorage<R, N, M>>,
+) -> Result<PencilArrayViewMut<'a, Complex<R>, N, M>, FftError> {
+    match state {
+        R2cState::Poisoned => Err(FftError::Array(ArrayError::Poisoned)),
+        R2cState::RealInput => Err(FftError::OutputLayoutMismatch),
+        R2cState::ComplexOutput => match storage {
+            Some(R2cInPlaceStorage::Complex(complex)) => {
+                complex.active_view_mut().map_err(FftError::Array)
+            }
+            _ => Err(FftError::StorageLayoutMismatch),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -2097,6 +2235,7 @@ pub(super) fn in_place_storage_requirements<R, I, J>(
     boundary_stride: usize,
 ) -> Result<(usize, usize, usize, usize), FftError>
 where
+    R: FftReal,
     I: Iterator<Item = usize>,
     J: Iterator<Item = usize>,
 {
@@ -2135,13 +2274,7 @@ where
     if storage_bytes > isize::MAX as usize {
         return Err(FftError::PreparationFailed);
     }
-    let complex_capacity = in_place_complex_capacity(
-        real_len,
-        complex_len,
-        real_bytes,
-        complex_size,
-        boundary_stride,
-    )?;
+    let complex_capacity = promoted_complex_len::<R>(real_len, complex_len, boundary_stride)?;
     Ok((real_len, complex_len, storage_bytes, complex_capacity))
 }
 
@@ -2190,17 +2323,12 @@ pub(super) fn allocate_in_place_storage<R: FftReal, const N: usize, const M: usi
         .map_err(map_array_allocation)
 }
 
-fn promoted_complex_len<R: FftReal, const N: usize, const M: usize>(
-    core: &TransformPlanCore<R, N, M>,
+fn promoted_complex_len<R: FftReal>(
     real_len: usize,
     complex_len: usize,
+    boundary_stride: usize,
 ) -> Result<usize, FftError> {
-    let boundary = core.real_stage_index.ok_or(FftError::PreparationFailed)?;
-    let stride = super::memory_stride(
-        core.stages[boundary].input.as_ref(),
-        core.stages[boundary].axis,
-    )?;
-    let real_bytes = if stride > 1 {
+    let real_bytes = if boundary_stride > 1 {
         0
     } else {
         real_len
@@ -2212,7 +2340,7 @@ fn promoted_complex_len<R: FftReal, const N: usize, const M: usize>(
         complex_len,
         real_bytes,
         size_of::<Complex<R>>(),
-        stride,
+        boundary_stride,
     )
 }
 
@@ -2283,140 +2411,461 @@ pub(super) fn validate_recast_capacity<T, U>(
     Ok(())
 }
 
-fn install_real_storage<R: FftReal, const N: usize, const M: usize>(
-    array: &mut R2cInPlaceArray<R, N, M>,
-    pencils: Box<[Arc<Pencil<N, M>>]>,
-    extra_shape: ExtraShape,
-    mut storage: Vec<R>,
-    active: usize,
-) -> Result<(), R2cError> {
-    storage.truncate(array.real_storage_len);
-    match ManyPencilArray::from_vec_preserving(pencils, active, extra_shape, storage) {
-        Ok(real) => {
-            array.storage = Some(R2cInPlaceStorage::Real(real));
-            Ok(())
-        }
-        Err((error, storage)) => {
-            array.storage = Some(R2cInPlaceStorage::PoisonedReal(storage));
-            Err(map_array_allocation(error).into())
-        }
-    }
+fn poison_real<R: FftReal, const N: usize, const M: usize>(
+    fields: &mut R2cInPlaceFields<'_, R, N, M>,
+    storage: Vec<R>,
+    real_pencils: Option<Box<[Arc<Pencil<N, M>>]>>,
+    complex_pencils: Option<Box<[Arc<Pencil<N, M>>]>>,
+) {
+    *fields.storage = Some(R2cInPlaceStorage::PoisonedReal(storage));
+    *fields.real_pencils = real_pencils;
+    *fields.complex_pencils = complex_pencils;
 }
 
-fn install_complex_storage<R: FftReal, const N: usize, const M: usize>(
-    array: &mut R2cInPlaceArray<R, N, M>,
+fn poison_complex<R: FftReal, const N: usize, const M: usize>(
+    fields: &mut R2cInPlaceFields<'_, R, N, M>,
+    storage: Vec<Complex<R>>,
+    real_pencils: Option<Box<[Arc<Pencil<N, M>>]>>,
+    complex_pencils: Option<Box<[Arc<Pencil<N, M>>]>>,
+) {
+    *fields.storage = Some(R2cInPlaceStorage::PoisonedComplex(storage));
+    *fields.real_pencils = real_pencils;
+    *fields.complex_pencils = complex_pencils;
+}
+
+fn reverse_restore_pencils<const N: usize, const M: usize>(
     pencils: Box<[Arc<Pencil<N, M>>]>,
-    extra_shape: ExtraShape,
-    mut storage: Vec<Complex<R>>,
-    active: usize,
-) -> Result<(), R2cError> {
-    storage.truncate(array.complex_storage_len);
-    match ManyPencilArray::from_vec_preserving(pencils, active, extra_shape, storage) {
+    hook: &InPlaceRepackHook,
+) -> Box<[Arc<Pencil<N, M>>]> {
+    #[cfg(test)]
+    if hook.reverse_restore_rejection {
+        let mut pencils = pencils.into_vec();
+        pencils.pop();
+        return pencils.into_boxed_slice();
+    }
+    let _ = hook;
+    pencils
+}
+
+pub(super) fn repack_in_place_real_to_complex<R, E, const N: usize, const M: usize>(
+    mut fields: R2cInPlaceFields<'_, R, N, M>,
+    expected_destination: &Pencil<N, M>,
+    plan: &LocalR2cPlan<R>,
+    rows: usize,
+    real_len: usize,
+    complex_len: usize,
+    stride: usize,
+    buffers: InPlaceRealToComplexBuffers<'_, R>,
+    hook: InPlaceRepackHook,
+) -> Result<(), E>
+where
+    R: FftReal,
+    Complex<R>: Equivalence,
+    E: From<FftError> + From<LocalR2cError>,
+{
+    #[cfg(not(test))]
+    let _ = hook;
+    let scalar_size = size_of::<R>();
+    let complex_size = size_of::<Complex<R>>();
+    let full_complex_len =
+        promoted_complex_len::<R>(fields.real_storage_len, fields.complex_storage_len, stride)?;
+    let full_bytes = full_complex_len
+        .checked_mul(complex_size)
+        .ok_or(FftError::PreparationFailed)?;
+    if full_bytes % scalar_size != 0 {
+        return Err(FftError::StorageLayoutMismatch.into());
+    }
+    let full_real_len = full_bytes / scalar_size;
+    let complex_pencils = fields
+        .complex_pencils
+        .take()
+        .ok_or(FftError::StorageLayoutMismatch)?;
+    let active = match complex_pencils
+        .iter()
+        .position(|pencil| pencil.same_layout(expected_destination))
+    {
+        Some(active) => active,
+        None => {
+            *fields.complex_pencils = Some(complex_pencils);
+            return Err(FftError::StorageLayoutMismatch.into());
+        }
+    };
+    let real = match fields.storage.take() {
+        Some(R2cInPlaceStorage::Real(real)) => real,
+        _ => {
+            *fields.complex_pencils = Some(complex_pencils);
+            return Err(FftError::StorageLayoutMismatch.into());
+        }
+    };
+    let (real_pencils, _source_active, extra_shape, mut storage) =
+        match real.into_parts_preserving() {
+            Ok(parts) => parts,
+            Err((error, real)) => {
+                poison_real(
+                    &mut fields,
+                    real.into_storage(),
+                    None,
+                    Some(complex_pencils),
+                );
+                return Err(map_array_allocation(error).into());
+            }
+        };
+    #[cfg(test)]
+    if let Some(message) = hook.detach_panic {
+        panic!("{message}");
+    }
+    if full_real_len > storage.capacity() {
+        poison_real(
+            &mut fields,
+            storage,
+            Some(real_pencils),
+            Some(complex_pencils),
+        );
+        return Err(FftError::StorageLayoutMismatch.into());
+    }
+    storage.resize(full_real_len, R::zero());
+    #[cfg(test)]
+    if hook.odd_forward_cast {
+        assert!(storage.pop().is_some());
+    }
+    let mut complex_storage = match try_cast_vec(storage) {
+        Ok(storage) => storage,
+        Err((_, storage)) => {
+            poison_real(
+                &mut fields,
+                storage,
+                Some(real_pencils),
+                Some(complex_pencils),
+            );
+            return Err(FftError::StorageLayoutMismatch.into());
+        }
+    };
+    if stride > 1 {
+        if fields.real_storage_len > complex_storage.len() {
+            poison_complex(
+                &mut fields,
+                complex_storage,
+                Some(real_pencils),
+                Some(complex_pencils),
+            );
+            return Err(FftError::StorageLayoutMismatch.into());
+        }
+        if let Err(error) =
+            promote_packed_real_prefix(&mut complex_storage, fields.real_storage_len)
+        {
+            poison_complex(
+                &mut fields,
+                complex_storage,
+                Some(real_pencils),
+                Some(complex_pencils),
+            );
+            return Err(error.into());
+        }
+        if rows != 0 {
+            let real_source_line = match buffers.real_source_line.strided() {
+                Some(line) => line,
+                None => {
+                    poison_complex(
+                        &mut fields,
+                        complex_storage,
+                        Some(real_pencils),
+                        Some(complex_pencils),
+                    );
+                    return Err(FftError::WorkspaceMismatch.into());
+                }
+            };
+            if let Err(error) = convert_strided_real_forward(
+                &mut complex_storage,
+                plan,
+                rows,
+                real_len,
+                complex_len,
+                stride,
+                real_source_line,
+                buffers.complex_line,
+                buffers.real_line,
+                buffers.fft_scratch,
+            ) {
+                poison_complex(
+                    &mut fields,
+                    complex_storage,
+                    Some(real_pencils),
+                    Some(complex_pencils),
+                );
+                return Err(error);
+            }
+        }
+        complex_storage.truncate(fields.complex_storage_len);
+        return match ManyPencilArray::from_vec_preserving(
+            complex_pencils,
+            active,
+            extra_shape,
+            complex_storage,
+        ) {
+            Ok(complex) => {
+                *fields.storage = Some(R2cInPlaceStorage::Complex(complex));
+                *fields.real_pencils = Some(real_pencils);
+                Ok(())
+            }
+            Err((error, storage)) => {
+                poison_complex(&mut fields, storage, Some(real_pencils), None);
+                Err(map_array_allocation(error).into())
+            }
+        };
+    }
+    let real_source_line = match buffers.real_source_line.packed(real_len) {
+        Ok(line) => line,
+        Err(error) => {
+            poison_complex(
+                &mut fields,
+                complex_storage,
+                Some(real_pencils),
+                Some(complex_pencils),
+            );
+            return Err(error.into());
+        }
+    };
+    let repacked = repack_rows_real_to_complex::<R, E>(
+        plan,
+        &mut complex_storage,
+        rows,
+        real_len,
+        complex_len,
+        real_source_line,
+        buffers.real_line,
+        buffers.complex_line,
+        buffers.fft_scratch,
+    );
+    if let Err(error) = repacked {
+        poison_complex(
+            &mut fields,
+            complex_storage,
+            Some(real_pencils),
+            Some(complex_pencils),
+        );
+        return Err(error);
+    }
+    complex_storage.truncate(fields.complex_storage_len);
+    match ManyPencilArray::from_vec_preserving(
+        complex_pencils,
+        active,
+        extra_shape,
+        complex_storage,
+    ) {
         Ok(complex) => {
-            array.storage = Some(R2cInPlaceStorage::Complex(complex));
+            *fields.storage = Some(R2cInPlaceStorage::Complex(complex));
+            *fields.real_pencils = Some(real_pencils);
             Ok(())
         }
         Err((error, storage)) => {
-            array.storage = Some(R2cInPlaceStorage::PoisonedComplex(storage));
+            poison_complex(&mut fields, storage, Some(real_pencils), None);
             Err(map_array_allocation(error).into())
         }
     }
 }
 
-fn retain_real_error<R: FftReal, const N: usize, const M: usize>(
-    array: &mut R2cInPlaceArray<R, N, M>,
-    pencils: Box<[Arc<Pencil<N, M>>]>,
-    extra_shape: ExtraShape,
-    storage: Vec<R>,
-    active: usize,
-    cause: R2cError,
-) -> R2cError {
-    install_real_storage(array, pencils, extra_shape, storage, active)
-        .err()
-        .unwrap_or(cause)
-}
-
-fn retain_complex_error<R: FftReal, const N: usize, const M: usize>(
-    array: &mut R2cInPlaceArray<R, N, M>,
-    pencils: Box<[Arc<Pencil<N, M>>]>,
-    extra_shape: ExtraShape,
-    storage: Vec<Complex<R>>,
-    active: usize,
-    cause: R2cError,
-) -> R2cError {
-    install_complex_storage(array, pencils, extra_shape, storage, active)
-        .err()
-        .unwrap_or(cause)
-}
-
-fn fail_real_to_complex<R: FftReal, const N: usize, const M: usize>(
-    array: &mut R2cInPlaceArray<R, N, M>,
-    source_pencils: Box<[Arc<Pencil<N, M>>]>,
-    destination_pencils: Box<[Arc<Pencil<N, M>>]>,
-    extra_shape: ExtraShape,
-    storage: Vec<R>,
-    active: usize,
-    cause: R2cError,
-) -> R2cError {
-    let error = retain_real_error(array, source_pencils, extra_shape, storage, active, cause);
-    array.complex_pencils = Some(destination_pencils);
-    error
-}
-
-fn fail_complex_to_real<R: FftReal, const N: usize, const M: usize>(
-    array: &mut R2cInPlaceArray<R, N, M>,
-    source_pencils: Box<[Arc<Pencil<N, M>>]>,
-    destination_pencils: Box<[Arc<Pencil<N, M>>]>,
-    extra_shape: ExtraShape,
-    storage: Vec<Complex<R>>,
-    active: usize,
-    cause: R2cError,
-) -> R2cError {
-    let error = retain_complex_error(array, source_pencils, extra_shape, storage, active, cause);
-    array.real_pencils = Some(destination_pencils);
-    error
-}
-
-fn fail_forward_complex<R: FftReal, const N: usize, const M: usize>(
-    array: &mut R2cInPlaceArray<R, N, M>,
-    source_pencils: Box<[Arc<Pencil<N, M>>]>,
-    destination_pencils: Box<[Arc<Pencil<N, M>>]>,
-    extra_shape: ExtraShape,
-    storage: Vec<Complex<R>>,
-    active: usize,
-    cause: R2cError,
-) -> R2cError {
-    let error = retain_complex_error(
-        array,
-        destination_pencils,
-        extra_shape,
-        storage,
-        active,
-        cause,
+pub(super) fn repack_in_place_complex_to_real<R, E, const N: usize, const M: usize>(
+    mut fields: R2cInPlaceFields<'_, R, N, M>,
+    expected_destination: &Pencil<N, M>,
+    plan: &LocalR2cPlan<R>,
+    rows: usize,
+    real_len: usize,
+    complex_len: usize,
+    capacity_stride: usize,
+    stride: usize,
+    buffers: InPlaceComplexToRealBuffers<'_, R>,
+    normalize: bool,
+    hook: InPlaceRepackHook,
+) -> Result<(), E>
+where
+    R: FftReal,
+    Complex<R>: Equivalence,
+    E: From<FftError> + From<LocalR2cError>,
+{
+    let full_complex_len = promoted_complex_len::<R>(
+        fields.real_storage_len,
+        fields.complex_storage_len,
+        capacity_stride,
+    )?;
+    let real_pencils = fields
+        .real_pencils
+        .take()
+        .ok_or(FftError::StorageLayoutMismatch)?;
+    let active = match real_pencils
+        .iter()
+        .position(|pencil| pencil.same_layout(expected_destination))
+    {
+        Some(active) => active,
+        None => {
+            *fields.real_pencils = Some(real_pencils);
+            return Err(FftError::StorageLayoutMismatch.into());
+        }
+    };
+    let complex = match fields.storage.take() {
+        Some(R2cInPlaceStorage::Complex(complex)) => complex,
+        _ => {
+            *fields.real_pencils = Some(real_pencils);
+            return Err(FftError::StorageLayoutMismatch.into());
+        }
+    };
+    let (complex_pencils, _source_active, extra_shape, mut storage) =
+        match complex.into_parts_preserving() {
+            Ok(parts) => parts,
+            Err((error, complex)) => {
+                poison_complex(
+                    &mut fields,
+                    complex.into_storage(),
+                    Some(real_pencils),
+                    None,
+                );
+                return Err(map_array_allocation(error).into());
+            }
+        };
+    #[cfg(test)]
+    if let Some(message) = hook.detach_panic {
+        panic!("{message}");
+    }
+    if full_complex_len > storage.capacity() {
+        poison_complex(
+            &mut fields,
+            storage,
+            Some(real_pencils),
+            Some(complex_pencils),
+        );
+        return Err(FftError::StorageLayoutMismatch.into());
+    }
+    storage.resize(full_complex_len, zero_complex::<R>());
+    if stride > 1 {
+        if rows != 0 {
+            let repacked = convert_strided_complex_reverse(
+                &mut storage,
+                plan,
+                rows,
+                real_len,
+                complex_len,
+                stride,
+                buffers.complex_source_line,
+                buffers.real_line,
+                buffers.complex_line,
+                buffers.fft_scratch,
+                normalize,
+            );
+            if let Err(error) = repacked {
+                poison_complex(
+                    &mut fields,
+                    storage,
+                    Some(real_pencils),
+                    Some(complex_pencils),
+                );
+                return Err(error);
+            }
+        }
+        let mut real_storage = match try_cast_vec(storage) {
+            Ok(storage) => storage,
+            Err((_, storage)) => {
+                poison_complex(
+                    &mut fields,
+                    storage,
+                    Some(real_pencils),
+                    Some(complex_pencils),
+                );
+                return Err(FftError::StorageLayoutMismatch.into());
+            }
+        };
+        if fields.real_storage_len > real_storage.len() {
+            poison_real(
+                &mut fields,
+                real_storage,
+                Some(real_pencils),
+                Some(complex_pencils),
+            );
+            return Err(FftError::StorageLayoutMismatch.into());
+        }
+        if let Err(error) =
+            demote_complex_prefix_to_real(&mut real_storage, fields.real_storage_len)
+        {
+            poison_real(
+                &mut fields,
+                real_storage,
+                Some(real_pencils),
+                Some(complex_pencils),
+            );
+            return Err(error.into());
+        }
+        let real_pencils = reverse_restore_pencils::<N, M>(real_pencils, &hook);
+        real_storage.truncate(fields.real_storage_len);
+        return match ManyPencilArray::from_vec_preserving(
+            real_pencils,
+            active,
+            extra_shape,
+            real_storage,
+        ) {
+            Ok(real) => {
+                *fields.storage = Some(R2cInPlaceStorage::Real(real));
+                *fields.complex_pencils = Some(complex_pencils);
+                Ok(())
+            }
+            Err((error, storage)) => {
+                poison_real(&mut fields, storage, None, Some(complex_pencils));
+                Err(map_array_allocation(error).into())
+            }
+        };
+    }
+    let mut real_storage = match try_cast_vec(storage) {
+        Ok(storage) => storage,
+        Err((_, storage)) => {
+            poison_complex(
+                &mut fields,
+                storage,
+                Some(real_pencils),
+                Some(complex_pencils),
+            );
+            return Err(FftError::StorageLayoutMismatch.into());
+        }
+    };
+    if fields.real_storage_len > real_storage.len() {
+        poison_real(
+            &mut fields,
+            real_storage,
+            Some(real_pencils),
+            Some(complex_pencils),
+        );
+        return Err(FftError::StorageLayoutMismatch.into());
+    }
+    let repacked = repack_rows_complex_to_real::<R, E>(
+        plan,
+        &mut real_storage,
+        rows,
+        complex_len,
+        real_len,
+        buffers.complex_source_line,
+        buffers.complex_line,
+        buffers.real_line,
+        buffers.fft_scratch,
+        normalize,
     );
-    array.real_pencils = Some(source_pencils);
-    error
-}
-
-fn fail_reverse_real<R: FftReal, const N: usize, const M: usize>(
-    array: &mut R2cInPlaceArray<R, N, M>,
-    source_pencils: Box<[Arc<Pencil<N, M>>]>,
-    destination_pencils: Box<[Arc<Pencil<N, M>>]>,
-    extra_shape: ExtraShape,
-    storage: Vec<R>,
-    active: usize,
-    cause: R2cError,
-) -> R2cError {
-    let error = retain_real_error(
-        array,
-        destination_pencils,
-        extra_shape,
-        storage,
-        active,
-        cause,
-    );
-    array.complex_pencils = Some(source_pencils);
-    error
+    if let Err(error) = repacked {
+        poison_real(
+            &mut fields,
+            real_storage,
+            Some(real_pencils),
+            Some(complex_pencils),
+        );
+        return Err(error);
+    }
+    let real_pencils = reverse_restore_pencils::<N, M>(real_pencils, &hook);
+    real_storage.truncate(fields.real_storage_len);
+    match ManyPencilArray::from_vec_preserving(real_pencils, active, extra_shape, real_storage) {
+        Ok(real) => {
+            *fields.storage = Some(R2cInPlaceStorage::Real(real));
+            *fields.complex_pencils = Some(complex_pencils);
+            Ok(())
+        }
+        Err((error, storage)) => {
+            poison_real(&mut fields, storage, None, Some(complex_pencils));
+            Err(map_array_allocation(error).into())
+        }
+    }
 }
 
 impl<R: FftReal, const N: usize, const M: usize> R2cPlan<R, N, M>
@@ -2476,12 +2925,14 @@ where
                 .unwrap_or(R2cError::Fft(FftError::CollectivePreconditionFailed))
                 .into());
         }
-        if !collective_valid(
+        super::agree_overlap_supported(
             communicator,
-            overlap_supported(&self.core, Direction::Forward),
-        ) {
-            return Err(FftOverlapError::UnsupportedTransport);
-        }
+            self.core
+                .initial_is_real
+                .then_some(&self.core.initial_transition),
+            &self.core.transitions,
+            super::OverlapCheck::Single(Direction::Forward),
+        )?;
         execute_forward_overlap(&self.core, source, destination, workspace)
     }
 
@@ -2506,9 +2957,14 @@ where
                 .unwrap_or(R2cError::Fft(FftError::CollectivePreconditionFailed))
                 .into());
         }
-        if !collective_valid(communicator, overlap_supported(&self.core, direction)) {
-            return Err(FftOverlapError::UnsupportedTransport);
-        }
+        super::agree_overlap_supported(
+            communicator,
+            self.core
+                .initial_is_real
+                .then_some(&self.core.initial_transition),
+            &self.core.transitions,
+            super::OverlapCheck::Single(direction),
+        )?;
         execute_reverse_overlap(
             &self.core,
             source,
@@ -2939,29 +3395,84 @@ fn validate_line_resources<R: FftReal, const N: usize, const M: usize>(
     Ok(())
 }
 
-fn execute_boundary_real_forward<R: FftReal, const N: usize, const M: usize>(
-    stage: &TransformStage<R, N, M>,
-    source: &[R],
-    destination: &mut [Complex<R>],
-    real_source_line: &mut [R],
-    real_line: &mut [R],
-    complex_line: &mut [Complex<R>],
-    scratch: &mut [Complex<R>],
-) -> Result<(), R2cError>
-where
-    Complex<R>: Equivalence,
-{
-    execute_strided_real_forward::<R, R2cError, N, M>(
-        stage.local.real_complex(),
-        stage.input.as_ref(),
-        stage.axis,
-        source,
-        destination,
-        real_source_line,
-        real_line,
-        complex_line,
-        scratch,
-    )
+struct BoundaryLineBuffers<'a, R: FftReal> {
+    real_source_line: &'a mut Option<Vec<R>>,
+    real_line: &'a mut Vec<R>,
+    complex_line: &'a mut Vec<Complex<R>>,
+    fft_scratch: &'a mut Vec<Complex<R>>,
+}
+
+struct BoundaryForwardLines<'a, R: FftReal, const N: usize, const M: usize> {
+    stage: &'a TransformStage<R, N, M>,
+    real_source_line: &'a mut [R],
+    real_line: &'a mut [R],
+    complex_line: &'a mut [Complex<R>],
+    fft_scratch: &'a mut [Complex<R>],
+}
+
+impl<'a, R: FftReal> BoundaryLineBuffers<'a, R> {
+    fn select<const N: usize, const M: usize>(
+        self,
+        stage: &'a TransformStage<R, N, M>,
+    ) -> Result<BoundaryForwardLines<'a, R, N, M>, FftError> {
+        let stride = super::memory_stride(stage.input.as_ref(), stage.axis)?;
+        Ok(BoundaryForwardLines {
+            stage,
+            real_source_line: if stride > 1 {
+                self.real_source_line
+                    .as_mut()
+                    .expect("strided R2C source line was preflighted")
+                    .as_mut_slice()
+            } else {
+                &mut []
+            },
+            real_line: self.real_line.as_mut_slice(),
+            complex_line: self.complex_line.as_mut_slice(),
+            fft_scratch: self.fft_scratch.as_mut_slice(),
+        })
+    }
+}
+
+impl<'a, R: FftReal, const N: usize, const M: usize> BoundaryForwardLines<'a, R, N, M> {
+    fn execute(&mut self, source: &[R], destination: &mut [Complex<R>]) -> Result<(), R2cError>
+    where
+        Complex<R>: Equivalence,
+    {
+        execute_strided_real_forward::<R, R2cError, N, M>(
+            self.stage.local.real_complex(),
+            self.stage.input.as_ref(),
+            self.stage.axis,
+            source,
+            destination,
+            self.real_source_line,
+            self.real_line,
+            self.complex_line,
+            self.fft_scratch,
+        )
+    }
+}
+
+struct BoundaryWorkspaceParts<'a, R: FftReal, const N: usize, const M: usize> {
+    intermediate: &'a mut ManyPencilArray<Complex<R>, N, M>,
+    real_intermediate: &'a mut Option<ManyPencilArray<R, N, M>>,
+    real_transpose: &'a mut Option<TransposeWorkspace<R>>,
+    buffers: BoundaryLineBuffers<'a, R>,
+}
+
+impl<R: FftReal, const N: usize, const M: usize> R2cWorkspace<R, N, M> {
+    fn boundary_parts(&mut self) -> BoundaryWorkspaceParts<'_, R, N, M> {
+        BoundaryWorkspaceParts {
+            intermediate: &mut self.intermediate,
+            real_intermediate: &mut self.real_intermediate,
+            real_transpose: &mut self.real_transpose,
+            buffers: BoundaryLineBuffers {
+                real_source_line: &mut self.real_source_line,
+                real_line: &mut self.real_line,
+                complex_line: &mut self.complex_line,
+                fft_scratch: &mut self.fft_scratch,
+            },
+        }
+    }
 }
 
 fn execute_forward<R: FftReal, const N: usize, const M: usize>(
@@ -2977,9 +3488,14 @@ where
     let boundary = core.real_stage_index.ok_or(FftError::PreparationFailed)?;
     let source_view = source.view();
     if boundary == 0 {
+        let BoundaryWorkspaceParts {
+            intermediate,
+            real_intermediate,
+            real_transpose,
+            buffers,
+        } = workspace.boundary_parts();
         let mut real_prefix = if core.initial_is_real {
-            let real = workspace
-                .real_intermediate
+            let real = real_intermediate
                 .as_mut()
                 .ok_or(FftError::WorkspaceMismatch)?;
             real.overwrite_with(core.canonical_input.as_ref(), |mut target| {
@@ -2992,10 +3508,7 @@ where
                 Ok::<_, ()>(())
             })
             .expect("R2C initial real layout was preflighted");
-            let transpose = workspace
-                .real_transpose
-                .as_mut()
-                .ok_or(FftError::WorkspaceMismatch)?;
+            let transpose = real_transpose.as_mut().ok_or(FftError::WorkspaceMismatch)?;
             super::execute_transition_timed(
                 &core.initial_transition.forward,
                 real,
@@ -3016,40 +3529,25 @@ where
             .as_ref()
             .map_or(source_view.as_slice(), |active| active.as_slice());
         let stage = &core.stages[boundary];
-        let stride = super::memory_stride(stage.input.as_ref(), stage.axis)?;
-        let real_line = &mut workspace.real_line;
-        let real_source_line = if stride > 1 {
-            workspace
-                .real_source_line
-                .as_mut()
-                .expect("strided R2C source line was preflighted")
-                .as_mut_slice()
-        } else {
-            &mut []
-        };
-        let complex_line = &mut workspace.complex_line;
-        let fft_scratch = &mut workspace.fft_scratch;
+        let mut lines = buffers.select(stage)?;
         let fft_started = Instant::now();
-        workspace
-            .intermediate
+        intermediate
             .overwrite_with(stage.output.as_ref(), |mut target| {
-                execute_boundary_real_forward(
-                    stage,
-                    boundary_source,
-                    target.as_mut_slice(),
-                    real_source_line,
-                    real_line,
-                    complex_line,
-                    fft_scratch,
-                )
-                .expect("distributed R2C boundary forward was preflighted");
+                lines
+                    .execute(boundary_source, target.as_mut_slice())
+                    .expect("distributed R2C boundary forward was preflighted");
                 Ok::<_, ()>(())
             })
             .expect("distributed R2C stage-zero overwrite was preflighted");
         super::record_fft_timing(&mut report, boundary, fft_started);
     } else {
-        let real_intermediate = workspace
-            .real_intermediate
+        let BoundaryWorkspaceParts {
+            intermediate,
+            real_intermediate,
+            real_transpose,
+            buffers,
+        } = workspace.boundary_parts();
+        let real_intermediate = real_intermediate
             .as_mut()
             .ok_or(FftError::WorkspaceMismatch)?;
         real_intermediate
@@ -3064,10 +3562,7 @@ where
             })
             .expect("distributed R2C real-prefix overwrite was preflighted");
         {
-            let real_transpose = workspace
-                .real_transpose
-                .as_mut()
-                .ok_or(FftError::WorkspaceMismatch)?;
+            let real_transpose = real_transpose.as_mut().ok_or(FftError::WorkspaceMismatch)?;
             for index in 0..boundary {
                 super::execute_transition_timed(
                     &core.transitions[index].forward,
@@ -3080,33 +3575,13 @@ where
         }
         let active = real_intermediate.active_view().map_err(FftError::Array)?;
         let stage = &core.stages[boundary];
-        let stride = super::memory_stride(stage.input.as_ref(), stage.axis)?;
-        let real_line = &mut workspace.real_line;
-        let real_source_line = if stride > 1 {
-            workspace
-                .real_source_line
-                .as_mut()
-                .expect("strided R2C source line was preflighted")
-                .as_mut_slice()
-        } else {
-            &mut []
-        };
-        let complex_line = &mut workspace.complex_line;
-        let fft_scratch = &mut workspace.fft_scratch;
+        let mut lines = buffers.select(stage)?;
         let fft_started = Instant::now();
-        workspace
-            .intermediate
+        intermediate
             .overwrite_with(stage.output.as_ref(), |mut target| {
-                execute_boundary_real_forward(
-                    stage,
-                    active.as_slice(),
-                    target.as_mut_slice(),
-                    real_source_line,
-                    real_line,
-                    complex_line,
-                    fft_scratch,
-                )
-                .expect("distributed R2C boundary forward was preflighted");
+                lines
+                    .execute(active.as_slice(), target.as_mut_slice())
+                    .expect("distributed R2C boundary forward was preflighted");
                 Ok::<_, ()>(())
             })
             .expect("distributed R2C boundary overwrite was preflighted");
@@ -3205,25 +3680,6 @@ where
     Ok(())
 }
 
-fn overlap_supported<R: FftReal, const N: usize, const M: usize>(
-    core: &TransformPlanCore<R, N, M>,
-    direction: Direction,
-) -> bool {
-    core.transitions.iter().all(|transition| {
-        let item = match direction {
-            Direction::Forward => &transition.forward,
-            Direction::Inverse | Direction::Backward => &transition.backward,
-        };
-        item.supports_overlap()
-    }) && (!core.initial_is_real
-        || match direction {
-            Direction::Forward => core.initial_transition.forward.supports_overlap(),
-            Direction::Inverse | Direction::Backward => {
-                core.initial_transition.backward.supports_overlap()
-            }
-        })
-}
-
 fn execute_forward_overlap<R: FftReal, const N: usize, const M: usize>(
     core: &Arc<TransformPlanCore<R, N, M>>,
     source: &PencilArray<R, N, M>,
@@ -3234,9 +3690,14 @@ where
     Complex<R>: Equivalence,
 {
     let boundary = core.real_stage_index.ok_or(FftError::PreparationFailed)?;
+    let BoundaryWorkspaceParts {
+        intermediate,
+        real_intermediate,
+        real_transpose,
+        buffers,
+    } = workspace.boundary_parts();
     if core.initial_is_real {
-        let real = workspace
-            .real_intermediate
+        let real = real_intermediate
             .as_mut()
             .ok_or(FftError::WorkspaceMismatch)?;
         let view = source.view();
@@ -3249,41 +3710,15 @@ where
         // The boundary RFFT belongs to the receive side of the last real
         // transition.  This is the only way the real prefix can overlap its
         // final redistribution (and also handles a boundary at the last stage).
-        let rt = workspace
-            .real_transpose
-            .as_mut()
-            .ok_or(FftError::WorkspaceMismatch)?;
+        let rt = real_transpose.as_mut().ok_or(FftError::WorkspaceMismatch)?;
         let transition = &core.initial_transition.forward;
         let stage = &core.stages[boundary];
         match transition {
             C2cTransition::PointToPoint(plan) => {
-                let stride = super::memory_stride(stage.input.as_ref(), stage.axis)?;
-                let real_source_line = if stride > 1 {
-                    workspace
-                        .real_source_line
-                        .as_mut()
-                        .expect("strided R2C source line was preflighted")
-                        .as_mut_slice()
-                } else {
-                    &mut []
-                };
-                let real_line = &mut workspace.real_line;
-                let complex_line = &mut workspace.complex_line;
-                let fft_scratch = &mut workspace.fft_scratch;
-                let intermediate = &mut workspace.intermediate;
+                let mut lines = buffers.select(stage)?;
                 intermediate
                     .overwrite_with(stage.output.as_ref(), |mut target| {
-                        let callback = |data: &mut [R]| {
-                            execute_boundary_real_forward(
-                                stage,
-                                data,
-                                target.as_mut_slice(),
-                                real_source_line,
-                                real_line,
-                                complex_line,
-                                fft_scratch,
-                            )
-                        };
+                        let callback = |data: &mut [R]| lines.execute(data, target.as_mut_slice());
                         plan.execute_in_place_with_callback(real, rt, callback)
                             .map_err(map_r2c_overlap)
                     })
@@ -3296,31 +3731,10 @@ where
             C2cTransition::Identity | C2cTransition::Local(_) => {
                 super::execute_transition(transition, real, rt)?;
                 let active = real.active_view().map_err(FftError::Array)?;
-                let stride = super::memory_stride(stage.input.as_ref(), stage.axis)?;
-                let real_source_line = if stride > 1 {
-                    workspace
-                        .real_source_line
-                        .as_mut()
-                        .expect("strided R2C source line was preflighted")
-                        .as_mut_slice()
-                } else {
-                    &mut []
-                };
-                let real_line = &mut workspace.real_line;
-                let complex_line = &mut workspace.complex_line;
-                let fft_scratch = &mut workspace.fft_scratch;
-                workspace
-                    .intermediate
+                let mut lines = buffers.select(stage)?;
+                intermediate
                     .overwrite_with(stage.output.as_ref(), |mut target| {
-                        execute_boundary_real_forward(
-                            stage,
-                            active.as_slice(),
-                            target.as_mut_slice(),
-                            real_source_line,
-                            real_line,
-                            complex_line,
-                            fft_scratch,
-                        )
+                        lines.execute(active.as_slice(), target.as_mut_slice())
                     })
                     .map_err(map_r2c_overwrite)?;
             }
@@ -3331,28 +3745,10 @@ where
     } else {
         let stage = &core.stages[boundary];
         let view = source.view();
-        let stride = super::memory_stride(stage.input.as_ref(), stage.axis)?;
-        let real_source_line = if stride > 1 {
-            workspace
-                .real_source_line
-                .as_mut()
-                .expect("strided R2C source line was preflighted")
-                .as_mut_slice()
-        } else {
-            &mut []
-        };
-        workspace
-            .intermediate
+        let mut lines = buffers.select(stage)?;
+        intermediate
             .overwrite_with(stage.output.as_ref(), |mut target| {
-                execute_boundary_real_forward(
-                    stage,
-                    view.as_slice(),
-                    target.as_mut_slice(),
-                    real_source_line,
-                    &mut workspace.real_line,
-                    &mut workspace.complex_line,
-                    &mut workspace.fft_scratch,
-                )
+                lines.execute(view.as_slice(), target.as_mut_slice())
             })
             .map_err(map_r2c_overwrite)?;
     }
@@ -3963,6 +4359,16 @@ where
 }
 
 impl<R: FftReal, const N: usize, const M: usize> R2cInPlaceArray<R, N, M> {
+    fn in_place_fields(&mut self) -> R2cInPlaceFields<'_, R, N, M> {
+        R2cInPlaceFields {
+            real_pencils: &mut self.real_pencils,
+            complex_pencils: &mut self.complex_pencils,
+            real_storage_len: self.real_storage_len,
+            complex_storage_len: self.complex_storage_len,
+            storage: &mut self.storage,
+        }
+    }
+
     /// Returns the current in-place completion state.
     pub fn state(&self) -> R2cState {
         self.state
@@ -3970,80 +4376,60 @@ impl<R: FftReal, const N: usize, const M: usize> R2cInPlaceArray<R, N, M> {
 
     /// Returns the backing allocation capacity in bytes while it is present.
     pub fn storage_capacity_bytes(&self) -> Option<usize> {
-        let (capacity, element_size) = match self.storage.as_ref()? {
-            R2cInPlaceStorage::Real(real) => (real.storage_capacity(), size_of::<R>()),
-            R2cInPlaceStorage::Complex(complex) => {
-                (complex.storage_capacity(), size_of::<Complex<R>>())
-            }
-            R2cInPlaceStorage::PoisonedReal(storage) => (storage.capacity(), size_of::<R>()),
-            R2cInPlaceStorage::PoisonedComplex(storage) => {
-                (storage.capacity(), size_of::<Complex<R>>())
-            }
-        };
-        capacity.checked_mul(element_size)
+        in_place_storage_capacity_bytes(self.storage.as_ref())
     }
 
     /// Borrows the active real input view.
     pub fn real_view(&self) -> Result<PencilArrayView<'_, R, N, M>, R2cError> {
-        match self.state {
-            R2cState::Poisoned => Err(FftError::Array(ArrayError::Poisoned).into()),
-            R2cState::ComplexOutput => Err(FftError::InputLayoutMismatch.into()),
-            R2cState::RealInput => match self.storage.as_ref() {
-                Some(R2cInPlaceStorage::Real(real)) => real
-                    .active_view()
-                    .map_err(FftError::Array)
-                    .map_err(Into::into),
-                _ => Err(FftError::StorageLayoutMismatch.into()),
-            },
-        }
+        in_place_real_view(self.state, self.storage.as_ref()).map_err(Into::into)
     }
 
     /// Borrows the active mutable real input view.
     pub fn real_view_mut(&mut self) -> Result<PencilArrayViewMut<'_, R, N, M>, R2cError> {
-        match self.state {
-            R2cState::Poisoned => Err(FftError::Array(ArrayError::Poisoned).into()),
-            R2cState::ComplexOutput => Err(FftError::InputLayoutMismatch.into()),
-            R2cState::RealInput => match self.storage.as_mut() {
-                Some(R2cInPlaceStorage::Real(real)) => real
-                    .active_view_mut()
-                    .map_err(FftError::Array)
-                    .map_err(Into::into),
-                _ => Err(FftError::StorageLayoutMismatch.into()),
-            },
-        }
+        in_place_real_view_mut(self.state, self.storage.as_mut()).map_err(Into::into)
     }
 
     /// Borrows the active reduced-complex output view.
     pub fn complex_view(&self) -> Result<PencilArrayView<'_, Complex<R>, N, M>, R2cError> {
-        match self.state {
-            R2cState::Poisoned => Err(FftError::Array(ArrayError::Poisoned).into()),
-            R2cState::RealInput => Err(FftError::OutputLayoutMismatch.into()),
-            R2cState::ComplexOutput => match self.storage.as_ref() {
-                Some(R2cInPlaceStorage::Complex(complex)) => complex
-                    .active_view()
-                    .map_err(FftError::Array)
-                    .map_err(Into::into),
-                _ => Err(FftError::StorageLayoutMismatch.into()),
-            },
-        }
+        in_place_complex_view(self.state, self.storage.as_ref()).map_err(Into::into)
     }
 
     /// Borrows the active mutable reduced-complex output view.
     pub fn complex_view_mut(
         &mut self,
     ) -> Result<PencilArrayViewMut<'_, Complex<R>, N, M>, R2cError> {
-        match self.state {
-            R2cState::Poisoned => Err(FftError::Array(ArrayError::Poisoned).into()),
-            R2cState::RealInput => Err(FftError::OutputLayoutMismatch.into()),
-            R2cState::ComplexOutput => match self.storage.as_mut() {
-                Some(R2cInPlaceStorage::Complex(complex)) => complex
-                    .active_view_mut()
-                    .map_err(FftError::Array)
-                    .map_err(Into::into),
-                _ => Err(FftError::StorageLayoutMismatch.into()),
-            },
-        }
+        in_place_complex_view_mut(self.state, self.storage.as_mut()).map_err(Into::into)
     }
+}
+
+#[cfg(test)]
+fn in_place_repack_hook<R: FftReal, const N: usize, const M: usize>(
+    array: &R2cInPlaceArray<R, N, M>,
+    direction: Direction,
+) -> InPlaceRepackHook {
+    InPlaceRepackHook {
+        detach_panic: match (direction, array.test_hook) {
+            (Direction::Forward, Some(InPlaceTestHook::PanicAfterForwardDetach)) => {
+                Some("injected R2C forward panic after owner detachment")
+            }
+            (
+                Direction::Inverse | Direction::Backward,
+                Some(InPlaceTestHook::PanicAfterReverseDetach),
+            ) => Some("injected R2C reverse panic after owner detachment"),
+            _ => None,
+        },
+        odd_forward_cast: array.test_hook == Some(InPlaceTestHook::OddForwardCast),
+        reverse_restore_rejection: array.test_hook
+            == Some(InPlaceTestHook::ReverseRestoreRejection),
+    }
+}
+
+#[cfg(not(test))]
+fn in_place_repack_hook<R: FftReal, const N: usize, const M: usize>(
+    _array: &R2cInPlaceArray<R, N, M>,
+    _direction: Direction,
+) -> InPlaceRepackHook {
+    InPlaceRepackHook
 }
 
 fn boundary_row_count<R: FftReal, const N: usize, const M: usize>(
@@ -4266,182 +4652,30 @@ where
     let boundary = core.real_stage_index.ok_or(FftError::PreparationFailed)?;
     let (real_len, complex_len) = r2c_lengths(core);
     let rows = boundary_row_count(core)?;
-    let scalar_size = size_of::<R>();
-    let complex_size = size_of::<Complex<R>>();
-    let full_complex_len =
-        promoted_complex_len(core, array.real_storage_len, array.complex_storage_len)?;
-    let full_bytes = full_complex_len
-        .checked_mul(complex_size)
-        .ok_or(FftError::PreparationFailed)?;
-    if full_bytes % scalar_size != 0 {
-        return Err(FftError::StorageLayoutMismatch.into());
-    }
-    let full_real_len = full_bytes / scalar_size;
-    let destination_pencils = array
-        .complex_pencils
-        .take()
-        .ok_or(FftError::StorageLayoutMismatch)?;
-    let real = match array.storage.take() {
-        Some(R2cInPlaceStorage::Real(real)) => real,
-        _ => {
-            array.complex_pencils = Some(destination_pencils);
-            return Err(FftError::StorageLayoutMismatch.into());
-        }
-    };
-    let (source_pencils, source_active, extra_shape, mut storage) =
-        match real.into_parts_preserving() {
-            Ok(parts) => parts,
-            Err((error, real)) => {
-                array.storage = Some(R2cInPlaceStorage::PoisonedReal(real.into_storage()));
-                array.complex_pencils = Some(destination_pencils);
-                return Err(map_array_allocation(error).into());
-            }
-        };
-    #[cfg(test)]
-    if array.test_hook == Some(InPlaceTestHook::PanicAfterForwardDetach) {
-        panic!("injected R2C forward panic after owner detachment");
-    }
-    if full_real_len > storage.capacity() {
-        return Err(fail_real_to_complex(
-            array,
-            source_pencils,
-            destination_pencils,
-            extra_shape,
-            storage,
-            source_active,
-            FftError::StorageLayoutMismatch.into(),
-        ));
-    }
-    storage.resize(full_real_len, R::zero());
-    #[cfg(test)]
-    if array.test_hook == Some(InPlaceTestHook::OddForwardCast) {
-        assert!(storage.pop().is_some());
-    }
-    let mut complex_storage = match try_cast_vec(storage) {
-        Ok(storage) => storage,
-        Err((_, storage)) => {
-            // `try_cast_vec` returns the original owner on failure. Keep that
-            // raw owner in the poisoned object instead of dropping or trying
-            // to expose it through a typed registry.
-            array.storage = Some(R2cInPlaceStorage::PoisonedReal(storage));
-            array.real_pencils = Some(source_pencils);
-            array.complex_pencils = Some(destination_pencils);
-            return Err(FftError::StorageLayoutMismatch.into());
-        }
-    };
-
-    let plan = core.stages[boundary].local.real_complex();
     let stride = super::memory_stride(
         core.stages[boundary].input.as_ref(),
         core.stages[boundary].axis,
     )?;
-    if stride > 1 {
-        if array.real_storage_len > complex_storage.len() {
-            return Err(fail_forward_complex(
-                array,
-                source_pencils,
-                destination_pencils,
-                extra_shape,
-                complex_storage,
-                0,
-                FftError::StorageLayoutMismatch.into(),
-            ));
-        }
-        // Promote the original packed real prefix before projecting any
-        // result into the compressed complex layout.
-        if let Err(error) = promote_packed_real_prefix(&mut complex_storage, array.real_storage_len)
-        {
-            return Err(fail_forward_complex(
-                array,
-                source_pencils,
-                destination_pencils,
-                extra_shape,
-                complex_storage,
-                0,
-                error.into(),
-            ));
-        }
-        if rows != 0 {
-            let Some(real_source_line) = workspace.real_source_line.as_mut() else {
-                return Err(fail_forward_complex(
-                    array,
-                    source_pencils,
-                    destination_pencils,
-                    extra_shape,
-                    complex_storage,
-                    0,
-                    FftError::WorkspaceMismatch.into(),
-                ));
-            };
-            if let Err(error) = convert_strided_real_forward(
-                &mut complex_storage,
-                plan,
-                rows,
-                real_len,
-                complex_len,
-                stride,
-                real_source_line,
-                &mut workspace.complex_line,
-                &mut workspace.real_line,
-                &mut workspace.fft_scratch,
-            ) {
-                return Err(fail_forward_complex(
-                    array,
-                    source_pencils,
-                    destination_pencils,
-                    extra_shape,
-                    complex_storage,
-                    0,
-                    error,
-                ));
-            }
-        }
-        let result =
-            install_complex_storage(array, destination_pencils, extra_shape, complex_storage, 0);
-        array.real_pencils = Some(source_pencils);
-        return result;
-    }
-    let real_source_line =
-        match try_cast_slice_mut::<Complex<R>, R>(&mut workspace.complex_source_line) {
-            Ok(line) if line.len() >= real_len => line,
-            _ => {
-                return Err(fail_forward_complex(
-                    array,
-                    source_pencils,
-                    destination_pencils,
-                    extra_shape,
-                    complex_storage,
-                    0,
-                    FftError::StorageLayoutMismatch.into(),
-                ));
-            }
-        };
-    let repacked = repack_rows_real_to_complex::<R, R2cError>(
-        plan,
-        &mut complex_storage,
+    let hook = in_place_repack_hook(array, Direction::Forward);
+    repack_in_place_real_to_complex::<R, R2cError, N, M>(
+        array.in_place_fields(),
+        core.stages[boundary].output.as_ref(),
+        core.stages[boundary].local.real_complex(),
         rows,
         real_len,
         complex_len,
-        real_source_line,
-        &mut workspace.real_line,
-        &mut workspace.complex_line,
-        &mut workspace.fft_scratch,
-    );
-    if let Err(error) = repacked {
-        return Err(fail_forward_complex(
-            array,
-            source_pencils,
-            destination_pencils,
-            extra_shape,
-            complex_storage,
-            0,
-            error,
-        ));
-    }
-    let result =
-        install_complex_storage(array, destination_pencils, extra_shape, complex_storage, 0);
-    array.real_pencils = Some(source_pencils);
-    result
+        stride,
+        InPlaceRealToComplexBuffers {
+            real_source_line: RealSourceLine::Split {
+                strided: workspace.real_source_line.as_deref_mut(),
+                packed_complex: workspace.complex_source_line.as_mut_slice(),
+            },
+            real_line: workspace.real_line.as_mut_slice(),
+            complex_line: workspace.complex_line.as_mut_slice(),
+            fft_scratch: workspace.fft_scratch.as_mut_slice(),
+        },
+        hook,
+    )
 }
 
 fn convert_complex_to_real<R: FftReal, const N: usize, const M: usize>(
@@ -4456,196 +4690,33 @@ where
     let boundary = core.real_stage_index.ok_or(FftError::PreparationFailed)?;
     let (real_len, complex_len) = r2c_lengths(core);
     let rows = boundary_row_count(core)?;
-    let full_complex_len =
-        promoted_complex_len(core, array.real_storage_len, array.complex_storage_len)?;
+    let capacity_stride = super::memory_stride(
+        core.stages[boundary].input.as_ref(),
+        core.stages[boundary].axis,
+    )?;
     let stride = super::memory_stride(
         core.stages[boundary].output.as_ref(),
         core.stages[boundary].axis,
     )?;
-    let destination_pencils = array
-        .real_pencils
-        .take()
-        .ok_or(FftError::StorageLayoutMismatch)?;
-    let destination_active = match destination_pencils
-        .iter()
-        .position(|pencil| pencil.same_layout(core.stages[boundary].input.as_ref()))
-    {
-        Some(active) => active,
-        None => {
-            array.real_pencils = Some(destination_pencils);
-            return Err(FftError::StorageLayoutMismatch.into());
-        }
-    };
-    let complex = match array.storage.take() {
-        Some(R2cInPlaceStorage::Complex(complex)) => complex,
-        _ => {
-            array.real_pencils = Some(destination_pencils);
-            return Err(FftError::StorageLayoutMismatch.into());
-        }
-    };
-    let (source_pencils, source_active, extra_shape, mut storage) =
-        match complex.into_parts_preserving() {
-            Ok(parts) => parts,
-            Err((error, complex)) => {
-                array.storage = Some(R2cInPlaceStorage::PoisonedComplex(complex.into_storage()));
-                array.real_pencils = Some(destination_pencils);
-                return Err(map_array_allocation(error).into());
-            }
-        };
-    #[cfg(test)]
-    if array.test_hook == Some(InPlaceTestHook::PanicAfterReverseDetach) {
-        panic!("injected R2C reverse panic after owner detachment");
-    }
-    if full_complex_len > storage.capacity() {
-        return Err(fail_complex_to_real(
-            array,
-            source_pencils,
-            destination_pencils,
-            extra_shape,
-            storage,
-            source_active,
-            FftError::StorageLayoutMismatch.into(),
-        ));
-    }
-    storage.resize(full_complex_len, zero_complex::<R>());
-    let plan = core.stages[boundary].local.real_complex();
-    if stride > 1 {
-        if rows != 0 {
-            let repacked = convert_strided_complex_reverse(
-                &mut storage,
-                plan,
-                rows,
-                real_len,
-                complex_len,
-                stride,
-                &mut workspace.complex_source_line,
-                &mut workspace.real_line,
-                &mut workspace.complex_line,
-                &mut workspace.fft_scratch,
-                normalize_inverse,
-            );
-            if let Err(error) = repacked {
-                return Err(fail_complex_to_real(
-                    array,
-                    source_pencils,
-                    destination_pencils,
-                    extra_shape,
-                    storage,
-                    source_active,
-                    error,
-                ));
-            }
-        }
-        let mut real_storage = match try_cast_vec(storage) {
-            Ok(storage) => storage,
-            Err((_, storage)) => {
-                array.storage = Some(R2cInPlaceStorage::PoisonedComplex(storage));
-                array.complex_pencils = Some(source_pencils);
-                array.real_pencils = Some(destination_pencils);
-                return Err(FftError::StorageLayoutMismatch.into());
-            }
-        };
-        if array.real_storage_len > real_storage.len() {
-            return Err(fail_reverse_real(
-                array,
-                source_pencils,
-                destination_pencils,
-                extra_shape,
-                real_storage,
-                destination_active,
-                FftError::StorageLayoutMismatch.into(),
-            ));
-        }
-        if let Err(error) = demote_complex_prefix_to_real(&mut real_storage, array.real_storage_len)
-        {
-            return Err(fail_reverse_real(
-                array,
-                source_pencils,
-                destination_pencils,
-                extra_shape,
-                real_storage,
-                destination_active,
-                error.into(),
-            ));
-        }
-        #[cfg(test)]
-        let mut destination_pencils = destination_pencils;
-        #[cfg(test)]
-        if array.test_hook == Some(InPlaceTestHook::ReverseRestoreRejection) {
-            let mut pencils = destination_pencils.into_vec();
-            pencils.pop();
-            destination_pencils = pencils.into_boxed_slice();
-        }
-        let result = install_real_storage(
-            array,
-            destination_pencils,
-            extra_shape,
-            real_storage,
-            destination_active,
-        );
-        array.complex_pencils = Some(source_pencils);
-        return result;
-    }
-    let mut real_storage = match try_cast_vec(storage) {
-        Ok(storage) => storage,
-        Err((_, storage)) => {
-            array.storage = Some(R2cInPlaceStorage::PoisonedComplex(storage));
-            array.complex_pencils = Some(source_pencils);
-            array.real_pencils = Some(destination_pencils);
-            return Err(FftError::StorageLayoutMismatch.into());
-        }
-    };
-    if array.real_storage_len > real_storage.len() {
-        return Err(fail_reverse_real(
-            array,
-            source_pencils,
-            destination_pencils,
-            extra_shape,
-            real_storage,
-            destination_active,
-            FftError::StorageLayoutMismatch.into(),
-        ));
-    }
-    let repacked = repack_rows_complex_to_real::<R, R2cError>(
-        plan,
-        &mut real_storage,
+    let hook = in_place_repack_hook(array, Direction::Inverse);
+    repack_in_place_complex_to_real::<R, R2cError, N, M>(
+        array.in_place_fields(),
+        core.stages[boundary].input.as_ref(),
+        core.stages[boundary].local.real_complex(),
         rows,
-        complex_len,
         real_len,
-        &mut workspace.complex_source_line,
-        &mut workspace.complex_line,
-        &mut workspace.real_line,
-        &mut workspace.fft_scratch,
+        complex_len,
+        capacity_stride,
+        stride,
+        InPlaceComplexToRealBuffers {
+            complex_source_line: workspace.complex_source_line.as_mut_slice(),
+            real_line: workspace.real_line.as_mut_slice(),
+            complex_line: workspace.complex_line.as_mut_slice(),
+            fft_scratch: workspace.fft_scratch.as_mut_slice(),
+        },
         normalize_inverse,
-    );
-    if let Err(error) = repacked {
-        return Err(fail_reverse_real(
-            array,
-            source_pencils,
-            destination_pencils,
-            extra_shape,
-            real_storage,
-            destination_active,
-            error,
-        ));
-    }
-    #[cfg(test)]
-    let mut destination_pencils = destination_pencils;
-    #[cfg(test)]
-    if array.test_hook == Some(InPlaceTestHook::ReverseRestoreRejection) {
-        let mut pencils = destination_pencils.into_vec();
-        pencils.pop();
-        destination_pencils = pencils.into_boxed_slice();
-    }
-    let result = install_real_storage(
-        array,
-        destination_pencils,
-        extra_shape,
-        real_storage,
-        destination_active,
-    );
-    array.complex_pencils = Some(source_pencils);
-    result
+        hook,
+    )
 }
 
 #[cfg(all(test, feature = "distributed"))]
@@ -4707,6 +4778,30 @@ pub(super) fn run_rank_specific_conversion_failure(world: &mpi::topology::Simple
             &mut reverse_array,
             &mut reverse_workspace,
         );
+        if topology_2d.rank() == 1 {
+            let real_shape = *reverse_plan.input_pencil().global_shape();
+            let complex_shape = *reverse_plan.output_pencil().global_shape();
+            let real_pencils = reverse_array
+                .real_pencils
+                .as_ref()
+                .expect("the failing rank keeps its real pencil registry");
+            assert!(
+                real_pencils
+                    .iter()
+                    .all(|pencil| *pencil.global_shape() == real_shape),
+                "real pencil registry after a reverse repack failure must hold the real shape"
+            );
+            let complex_pencils = reverse_array
+                .complex_pencils
+                .as_ref()
+                .expect("the failing rank keeps its complex pencil registry");
+            assert!(
+                complex_pencils
+                    .iter()
+                    .all(|pencil| *pencil.global_shape() == complex_shape),
+                "complex pencil registry after a reverse repack failure must hold the complex shape"
+            );
+        }
         topology_2d.communicator().barrier();
     }
 
@@ -4801,26 +4896,33 @@ pub(super) fn assert_poisoned_views_and_retries<const N: usize, const M: usize>(
     }
 }
 
+#[cfg(test)]
+pub(super) fn force_odd_real_capacity_in_storage<R: FftReal, const N: usize, const M: usize>(
+    storage: &mut Option<R2cInPlaceStorage<R, N, M>>,
+) {
+    let current = storage.take().expect("test array has storage");
+    let R2cInPlaceStorage::Real(real) = current else {
+        panic!("test array starts in the real representation");
+    };
+    let (pencils, active, extra_shape, data) = real.into_parts().unwrap();
+    let requested = if data.capacity() % 2 == 0 {
+        data.capacity().checked_add(1).unwrap()
+    } else {
+        data.capacity()
+    };
+    let mut replacement = Vec::with_capacity(requested);
+    replacement.extend(data);
+    assert_eq!(replacement.capacity() % 2, 1);
+    *storage = Some(R2cInPlaceStorage::Real(
+        ManyPencilArray::from_vec(pencils, active, extra_shape, replacement).unwrap(),
+    ));
+}
+
 #[cfg(all(test, feature = "distributed"))]
 pub(super) fn force_odd_real_capacity<R: FftReal, const N: usize, const M: usize>(
     array: &mut R2cInPlaceArray<R, N, M>,
 ) {
-    let storage = array.storage.take().expect("test array has storage");
-    let R2cInPlaceStorage::Real(real) = storage else {
-        panic!("test array starts in the real representation");
-    };
-    let (pencils, active, extra_shape, storage) = real.into_parts().unwrap();
-    let requested = if storage.capacity() % 2 == 0 {
-        storage.capacity().checked_add(1).unwrap()
-    } else {
-        storage.capacity()
-    };
-    let mut replacement = Vec::with_capacity(requested);
-    replacement.extend(storage);
-    assert_eq!(replacement.capacity() % 2, 1);
-    array.storage = Some(R2cInPlaceStorage::Real(
-        ManyPencilArray::from_vec(pencils, active, extra_shape, replacement).unwrap(),
-    ));
+    force_odd_real_capacity_in_storage(&mut array.storage);
 }
 
 #[cfg(all(test, feature = "distributed"))]
