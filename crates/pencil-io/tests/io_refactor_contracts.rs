@@ -79,12 +79,13 @@ fn without_line_comments(source: &str) -> String {
         .join("\n")
 }
 
-/// Returns the first definition of `fn <name>(`, including indented methods,
-/// sliced to its matching brace.
-fn method_body<'a>(source: &'a str, name: &str) -> &'a str {
-    let marker = format!("fn {name}(");
-    let start = source
-        .find(&marker)
+fn fn_brace_slice<'a>(source: &'a str, name: &str) -> &'a str {
+    let plain = format!("fn {name}(");
+    let generic = format!("fn {name}<");
+    let start = [plain.as_str(), generic.as_str()]
+        .into_iter()
+        .filter_map(|marker| source.find(marker))
+        .min()
         .unwrap_or_else(|| panic!("missing fn `{name}`"));
     let open = source[start..]
         .find('{')
@@ -321,7 +322,11 @@ fn catalog_leaf_provenance_allocation_keeps_catalog_phases() {
         "the shared reader must reserve its provenance vector: {reserve}"
     );
     assert!(
-        reserve[..closure].contains("kind.provenance()"),
+        shared.contains("let phases = kind.phases();"),
+        "the shared reader must select its phase table from LeafCatalogKind"
+    );
+    assert!(
+        reserve[..closure].contains("phases.provenance"),
         "the provenance allocation agreement must use the catalog kind phase: {reserve}"
     );
     let reserve_at = shared
@@ -363,24 +368,44 @@ fn catalog_leaf_provenance_allocation_keeps_catalog_phases() {
         "the shared reserve helper must own exactly one agreement"
     );
 
-    // Each catalog kind still names its own phase, and the mapping must bind
-    // each variant to that phase instead of accepting either string anywhere.
-    let phases = method_body(HDF5, "provenance");
-    for (variant, phase) in [
-        ("Self::Parallel", "HDF5 catalog provenance allocation"),
-        ("Self::Session", "session provenance allocation"),
+    let phases_fn = fn_brace_slice(HDF5, "phases");
+    for (variant, table, phase) in [
+        (
+            "Self::Parallel",
+            "PARALLEL_LEAF_PHASES",
+            "HDF5 catalog provenance allocation",
+        ),
+        (
+            "Self::Session",
+            "SESSION_LEAF_PHASES",
+            "session provenance allocation",
+        ),
     ] {
-        let mapping = format!("{variant} => \"{phase}\"");
+        let mapping = format!("{variant} => &{table}");
         assert_eq!(
-            phases.matches(&mapping).count(),
+            phases_fn.matches(&mapping).count(),
             1,
-            "LeafCatalogKind::{variant} must map to the `{phase}` phase: {phases}"
+            "LeafCatalogKind::{variant} must map to `{table}`: {phases_fn}"
+        );
+        let const_marker = format!("const {table}: LeafPhases = LeafPhases {{");
+        let start = HDF5
+            .find(&const_marker)
+            .unwrap_or_else(|| panic!("missing `{const_marker}`"));
+        let end = HDF5[start..]
+            .find("};")
+            .map(|offset| start + offset + 2)
+            .expect("unterminated LeafPhases const");
+        let table_body = &HDF5[start..end];
+        let expected_field = format!("provenance: \"{phase}\"");
+        assert!(
+            table_body.contains(&expected_field),
+            "`{table}` must bind `{expected_field}`: {table_body}"
         );
     }
     assert_eq!(
-        phases.matches("=>").count(),
+        phases_fn.matches("=>").count(),
         2,
-        "LeafCatalogKind::provenance must map exactly the two catalog variants: {phases}"
+        "LeafCatalogKind::phases must map exactly the two catalog variants: {phases_fn}"
     );
     assert!(
         !shared.contains("\"HDF5 catalog provenance allocation\"")
@@ -389,12 +414,13 @@ fn catalog_leaf_provenance_allocation_keeps_catalog_phases() {
     );
 }
 
-/// True when `line` is inside a branch that selects the parallel catalog.
-fn parallel_guarded(lines: &[&str], index: usize) -> bool {
+fn has_nearby_parallel_marker(lines: &[&str], index: usize) -> bool {
     let start = index.saturating_sub(6);
-    lines[start..=index]
-        .iter()
-        .any(|line| line.contains("LeafCatalogKind::Parallel") || line.contains("is_parallel()"))
+    lines[start..=index].iter().any(|line| {
+        line.contains("LeafCatalogKind::Parallel")
+            || line.contains("Self::Parallel")
+            || line.contains("is_parallel()")
+    })
 }
 
 #[test]
@@ -402,7 +428,10 @@ fn session_catalog_leaf_reader_keeps_the_session_collective_sequence() {
     const PARALLEL: &str = include_str!("../src/hdf5_io.rs");
     let fns = top_level_fns(PARALLEL);
     let shared = item(&fns, "read_leaf_metadata");
-    let lines: Vec<&str> = shared.lines().collect();
+    let prepare_native = fn_brace_slice(PARALLEL, "prepare_native_shape");
+    let datatype_query = fn_brace_slice(PARALLEL, "agree_datatype_query");
+    let combined = format!("{shared}\n{prepare_native}\n{datatype_query}");
+    let lines: Vec<&str> = combined.lines().collect();
 
     // #161: sharing the reader must not add collectives that the session
     // catalog did not execute before the refactor. The native-shape-bounds
@@ -411,20 +440,26 @@ fn session_catalog_leaf_reader_keeps_the_session_collective_sequence() {
     // match directly. The temporary hsize_t shape vector was also parallel
     // only, so the session must not allocate it.
     for marker in [
-        "kind.native_shape()",
-        "kind.datatype_query()",
+        "phases.native_shape",
+        "phases.datatype_query",
         "hsize_t::try_from",
     ] {
+        let mut seen = 0usize;
         for (index, line) in lines.iter().enumerate() {
             if !line.contains(marker) {
                 continue;
             }
+            seen += 1;
             assert!(
-                parallel_guarded(&lines, index),
+                has_nearby_parallel_marker(&lines, index),
                 "session catalog must not gain the parallel-only `{marker}` work; \
-                 guard it with a LeafCatalogKind::Parallel branch: {line}"
+                 guard it with a Parallel branch: {line}"
             );
         }
+        assert!(
+            seen > 0,
+            "expected `{marker}` to appear on the parallel leaf catalog path"
+        );
     }
 }
 
@@ -453,19 +488,20 @@ fn read_payload_errors_use_one_mapper_in_every_read_layer() {
     const RAW: &str = include_str!("../src/raw.rs");
     const SESSION: &str = include_str!("../src/named_mpi/session.rs");
 
-    // #164: single, named, raw and session reads all preserve the native view
-    // error by mapping the shared payload error in one place.
-    for (file, src) in [
-        ("mpi_io.rs", MPI),
-        ("named_mpi.rs", NAMED),
-        ("raw.rs", RAW),
-        ("named_mpi/session.rs", SESSION),
-    ] {
+    // #164/#214: single, raw and shared named/session reads all preserve the
+    // native view error by mapping the shared payload error in one place.
+    for (file, src) in [("mpi_io.rs", MPI), ("named_mpi.rs", NAMED), ("raw.rs", RAW)] {
         assert!(
             src.contains("read_payload_error("),
             "{file} must map payload read errors through the shared read_payload_error"
         );
     }
+    let named_fns = top_level_fns(NAMED);
+    let shared_read = item(&named_fns, "read_record_payload");
+    assert!(
+        shared_read.contains("read_payload_error(") && SESSION.contains("read_record_payload("),
+        "named_mpi/session.rs must delegate payload reads to read_record_payload, which maps read_payload_error"
+    );
 }
 
 #[test]
@@ -1194,7 +1230,7 @@ fn session_open_agrees_the_path_once() {
     // called `path_cstring`, which repeated the conversion and the content
     // agreement. One open must agree the path content once, and the external
     // file name keeps the descriptor bound (64 KiB), not the tree MAX_PATH.
-    let open = method_body(SESSION, "open");
+    let open = fn_brace_slice(SESSION, "open");
     assert!(
         !open.contains("agree_bytes(") && !open.contains("agree_path_content("),
         "session open must not agree the path content a second time"
@@ -1935,4 +1971,225 @@ mod hdf5_metadata_regressions {
             failures.join("\n")
         );
     }
+}
+
+#[test]
+fn serial_hdf5_and_chunked_use_zero_first_element_counts() {
+    const SERIAL: &str = include_str!("../src/serial_hdf5.rs");
+    const CHUNKED: &str = include_str!("../src/chunked.rs");
+
+    let serial_fns = top_level_fns(SERIAL);
+    let layout = without_line_comments(item(&serial_fns, "layout"));
+    let global_at = layout
+        .find("let global_elements = element_count(global)?;")
+        .expect("serial layout must validate global_shape before combining extra_shape");
+    let zero_at = layout
+        .find("global_elements == 0 || extra.contains(&0)")
+        .expect("serial layout must short-circuit zero combined counts before extra_shape product");
+    let extra_at = layout
+        .find("element_count(extra)?")
+        .expect("serial layout must compute extra_shape product for nonzero shapes");
+    assert!(
+        global_at < zero_at && zero_at < extra_at,
+        "serial layout must validate global, short-circuit zero, then multiply extra: {layout}"
+    );
+
+    let chunked_fns = top_level_fns(CHUNKED);
+    let product = without_line_comments(item(&chunked_fns, "product"));
+    let contains_zero = product
+        .find("contains(&0)")
+        .expect("chunked product must short-circuit zero extents");
+    let fold = product
+        .find("checked_mul")
+        .expect("chunked product must keep checked multiplication");
+    assert!(
+        contains_zero < fold,
+        "chunked product must check for zero before multiplying: {product}"
+    );
+}
+
+#[test]
+fn hdf5_session_fail_stop_closes_do_not_return_results() {
+    const SESSION: &str = include_str!("../src/hdf5_io/session.rs");
+    const TREE: &str = include_str!("../src/hdf5_io/session/tree.rs");
+    const DATA: &str = include_str!("../src/hdf5_io/session/data.rs");
+
+    let close_native = fn_brace_slice(SESSION, "close_native");
+    let close_native_sig = close_native
+        .split('{')
+        .next()
+        .expect("close_native signature");
+    assert!(
+        !close_native_sig.contains("->"),
+        "Hdf5FileSession::close_native fail-stops on failure and must return (): {close_native_sig}"
+    );
+
+    let session_fns = top_level_fns(SESSION);
+    let close_group = item(&session_fns, "close_group");
+    let close_group_sig = close_group
+        .split('{')
+        .next()
+        .expect("close_group signature");
+    assert!(
+        !close_group_sig.contains("->"),
+        "close_group fail-stops on failure and must return (): {close_group_sig}"
+    );
+
+    for (file, src) in [
+        ("hdf5_io/session.rs", SESSION),
+        ("hdf5_io/session/tree.rs", TREE),
+        ("hdf5_io/session/data.rs", DATA),
+    ] {
+        assert!(
+            !src.contains("let cleanup = close_group(")
+                && !src.contains("close_group(comm, parent)?")
+                && !src.contains("close_group(self.comm, group)?"),
+            "{file} must not bind or propagate a unit close_group cleanup"
+        );
+        assert!(
+            !src.contains("close_native()?"),
+            "{file} must not propagate an infallible close_native"
+        );
+    }
+}
+
+#[test]
+fn offset_byte_transfers_share_the_payload_helper() {
+    const FFI: &str = include_str!("../src/ffi.rs");
+
+    assert!(
+        !FFI.contains("trait PayloadBuffer"),
+        "PayloadOp must carry typed slice references directly without a PayloadBuffer cast_mut trait"
+    );
+    let fns = top_level_fns(FFI);
+    for name in ["file_write_at", "file_read_at"] {
+        let body = item(&fns, name);
+        for token in [
+            "MaybeUninit",
+            "byte_transfer_result(",
+            "ffi::MPI_File_write",
+            "ffi::MPI_File_read",
+        ] {
+            assert!(
+                !body.contains(token),
+                "`{name}` must delegate its native byte transfer instead of owning `{token}`"
+            );
+        }
+        assert!(
+            body.contains("byte_transfer("),
+            "`{name}` must delegate to `byte_transfer`: {body}"
+        );
+    }
+}
+
+#[test]
+fn mpi_preparation_agreement_lives_in_one_helper() {
+    const MPI: &str = include_str!("../src/mpi_io.rs");
+    const NAMED: &str = include_str!("../src/named_mpi.rs");
+
+    let named_fns = top_level_fns(NAMED);
+    let record = without_line_comments(item(&named_fns, "record"));
+    assert!(
+        !record.contains("all_reduce_into("),
+        "named_mpi::record must use the shared preparation agreement instead of its own all_reduce_into: {record}"
+    );
+    assert!(
+        record.contains("agree_mpi_preparation_with(")
+            && record.contains("mpi_preparation_error_with("),
+        "named_mpi::record must delegate to agree_mpi_preparation_with and mpi_preparation_error_with: {record}"
+    );
+
+    let mpi_fns = top_level_fns(MPI);
+    let shared = without_line_comments(item(&mpi_fns, "agree_mpi_preparation_with"));
+    assert_eq!(
+        shared.matches("all_reduce_into(").count(),
+        1,
+        "agree_mpi_preparation_with must keep a single max all_reduce_into: {shared}"
+    );
+}
+
+#[test]
+fn leaf_catalog_phases_use_two_const_tables_and_exhaustive_matches() {
+    const HDF5: &str = include_str!("../src/hdf5_io.rs");
+
+    assert!(
+        HDF5.contains("struct LeafPhases {")
+            && HDF5.contains("const PARALLEL_LEAF_PHASES: LeafPhases")
+            && HDF5.contains("const SESSION_LEAF_PHASES: LeafPhases"),
+        "leaf catalog phases must be defined in LeafPhases and two const tables"
+    );
+
+    let impl_start = HDF5
+        .find("impl LeafCatalogKind {")
+        .expect("impl LeafCatalogKind");
+    let impl_end = HDF5[impl_start..]
+        .find("\n}\n")
+        .map(|offset| impl_start + offset + 3)
+        .expect("end of impl LeafCatalogKind");
+    let impl_body = without_line_comments(&HDF5[impl_start..impl_end]);
+    assert!(
+        !impl_body.contains("-> &'static str"),
+        "LeafCatalogKind must not carry per-field &'static str match methods: {impl_body}"
+    );
+    assert!(
+        !impl_body.contains("matches!("),
+        "LeafCatalogKind methods must use exhaustive match instead of matches!: {impl_body}"
+    );
+
+    let fns = top_level_fns(HDF5);
+    let shared = without_line_comments(item(&fns, "read_leaf_metadata"));
+    let kind_branches = shared.matches("LeafCatalogKind::").count()
+        + shared.matches("match kind").count()
+        + shared.matches("matches!(kind").count();
+    assert!(
+        kind_branches <= 1,
+        "read_leaf_metadata must have at most 1 kind branch, found {kind_branches}: {shared}"
+    );
+}
+
+#[test]
+fn named_single_and_session_share_record_append_commit_and_read_helpers() {
+    const NAMED: &str = include_str!("../src/named_mpi.rs");
+    const SESSION: &str = include_str!("../src/named_mpi/session.rs");
+
+    for token in [
+        "write_payload_and_commit(",
+        "write_payload_error(",
+        "read_payload(",
+    ] {
+        assert!(
+            !SESSION.contains(token),
+            "named_mpi/session.rs must delegate `{token}` to the shared named_mpi helper"
+        );
+        assert_eq!(
+            NAMED.matches(token).count(),
+            1,
+            "named_mpi.rs must call `{token}` in one shared helper"
+        );
+    }
+
+    let named_fns = top_level_fns(NAMED);
+    assert!(
+        item(&named_fns, "write_named").contains("append_record(")
+            && item(&named_fns, "write_named").contains("finish_record_commit("),
+        "named_mpi::write_named must use append_record and finish_record_commit"
+    );
+    assert!(
+        item(&named_fns, "read_named_inner").contains("read_record_payload("),
+        "named_mpi::read_named_inner must use read_record_payload"
+    );
+
+    let session_write = fn_brace_slice(SESSION, "write_named");
+    assert!(
+        session_write.contains("append_record(")
+            && session_write.contains("finish_record_commit(")
+            && !session_write.contains("CommitUncertain"),
+        "MpiFileSession::write_named must use append_record and finish_record_commit: {session_write}"
+    );
+
+    let session_read = fn_brace_slice(SESSION, "read_named");
+    assert!(
+        session_read.contains("read_record_payload("),
+        "MpiFileSession::read_named must use read_record_payload: {session_read}"
+    );
 }

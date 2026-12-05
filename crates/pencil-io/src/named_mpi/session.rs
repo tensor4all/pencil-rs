@@ -6,8 +6,7 @@ use super::*;
 use crate::format::prepare_physical_decode;
 use crate::mpi_io::{
     CommGuard, FileGuard, FileOpenMode, ReadPhases, WritePhases, abort_unrecoverable,
-    agree_file_error_handler, close_agreed, create_subarray_datatype, read_payload,
-    read_payload_error, write_payload_and_commit,
+    agree_file_error_handler, close_agreed,
 };
 use crate::{CatalogError, DatasetInfo};
 use mpi::topology::CartesianCommunicator;
@@ -50,6 +49,24 @@ pub enum MpiSessionError {
     /// Root has exhausted the process-wide session identifier space.
     #[error("MPI session identifiers exhausted")]
     IdExhausted,
+}
+
+impl From<RecordWriteError> for MpiSessionError {
+    fn from(error: RecordWriteError) -> Self {
+        match error {
+            RecordWriteError::Metadata(error) => MpiSessionError::Named(error),
+            RecordWriteError::Io(error) => MpiSessionError::Io(error),
+        }
+    }
+}
+
+impl From<RecordReadError> for MpiSessionError {
+    fn from(error: RecordReadError) -> Self {
+        match error {
+            RecordReadError::Io(error) => MpiSessionError::Io(error),
+            RecordReadError::Decode(error) => MpiSessionError::Named(error),
+        }
+    }
 }
 
 /// One native MPI file and duplicated communicator retained across operations.
@@ -376,31 +393,21 @@ impl<'c> MpiFileSession<'c> {
         let mut datatype = None;
         let mut mutated = false;
         let mut marker_attempted = false;
-        let result = (|| -> Result<(), MpiSessionError> {
-            let (native, filetype) =
-                create_subarray_datatype(comm, &layout, || IoError::CollectivePrecondition {
-                    phase: "session write datatype",
-                })
-                .map_err(MpiSessionError::Io)?;
-            datatype = native;
-            mutated = true;
-            write_metadata(comm, file, tail, &head)?;
-            agree_phase(
-                comm,
-                ffi::file_sync(file) == ffi::MPI_SUCCESS as i32,
-                "session header flush",
-            )?;
-            if let Err(error) = write_payload_and_commit(
-                comm,
+        let result = append_record(
+            comm,
+            RecordAppend {
                 file,
-                self.info_raw(),
-                self.options.mode,
-                (tail + head.len()) as i64,
-                &packed,
-                filetype,
-                None,
-                (end - 8) as i64,
-                WritePhases {
+                info: self.info_raw(),
+                mode: self.options.mode,
+                layout: &layout,
+                datatype_phase: "session write datatype",
+                container_header: None,
+                offset: tail,
+                head: &head,
+                header_flush_phase: "session header flush",
+                packed: &packed,
+                end,
+                phases: WritePhases {
                     payload_view: "session write view",
                     payload_write: "session payload write",
                     payload_flush: "session payload flush",
@@ -408,24 +415,22 @@ impl<'c> MpiFileSession<'c> {
                     marker_write: "named metadata write",
                     marker_flush: "session marker flush",
                 },
-                &mut marker_attempted,
-            ) {
-                return Err(crate::mpi_io::write_payload_error(error).into());
-            }
-            Ok(())
-        })();
+            },
+            &mut datatype,
+            &mut mutated,
+            &mut marker_attempted,
+        )
+        .map_err(MpiSessionError::from);
         let cleanup = self.finish_operation(datatype);
         if mutated && (result.is_err() || cleanup.is_err()) {
             self.poisoned = true;
         }
-        result?;
-        if marker_attempted && cleanup.is_err() {
-            return Err(IoError::CommitUncertain {
-                stage: "session append or operation cleanup",
-            }
-            .into());
-        }
-        cleanup
+        finish_record_commit(
+            result,
+            cleanup,
+            marker_attempted,
+            "session append or operation cleanup",
+        )
     }
     /// Read a committed record, committing only after operation cleanup/agreement.
     /// The same per-record local payload limit applies before staging.
@@ -479,34 +484,26 @@ impl<'c> MpiFileSession<'c> {
         )?;
         let file = self.file();
         let mut datatype = None;
-        let result = (|| -> Result<_, MpiSessionError> {
-            let (native, filetype) =
-                create_subarray_datatype(comm, &layout, || IoError::CollectivePrecondition {
-                    phase: "session read datatype",
-                })
-                .map_err(MpiSessionError::Io)?;
-            datatype = native;
-            if let Err(error) = read_payload(
-                comm,
+        let result = read_record_payload(
+            comm,
+            RecordRead {
                 file,
-                self.info_raw(),
-                self.options.mode,
-                record.payload_offset as i64,
-                filetype,
-                &mut packed,
-                ReadPhases {
+                info: self.info_raw(),
+                mode: self.options.mode,
+                layout: &layout,
+                datatype_phase: "session read datatype",
+                payload_offset: record.payload_offset,
+                staging_phase: "session physical staging",
+                phases: ReadPhases {
                     view: "session read view",
                     payload: "session payload read",
                 },
-            ) {
-                return Err(read_payload_error(error).into());
-            }
-            Ok(prepared(
-                comm,
-                prepare_physical_decode(&view, &packed),
-                "session physical staging",
-            )?)
-        })();
+            },
+            &mut packed,
+            &mut datatype,
+            |packed| prepare_physical_decode(&view, packed),
+        )
+        .map_err(MpiSessionError::from);
         let cleanup = self.finish_operation(datatype);
         let plan = result?;
         cleanup?;

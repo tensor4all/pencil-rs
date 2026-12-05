@@ -21,9 +21,9 @@ use crate::ffi;
 use crate::format::{IoElement, ReadTarget, element_count, pack_view};
 use crate::mpi_io::agree_phase;
 use crate::mpi_io::{
-    DatatypeGuard, FileOpenMode, MpiLayout, agree_file_error_handler, create_subarray_datatype,
-    duplicate_comm, finish_resources, open_file_collective, path_bytes, read_payload_error,
-    write_root_bytes,
+    DatatypeGuard, FileOpenMode, MpiLayout, agree_file_error_handler, agree_mpi_preparation_with,
+    create_subarray_datatype, duplicate_comm, finish_resources, mpi_preparation_error_with,
+    open_file_collective, path_bytes, read_payload_error, write_root_bytes,
 };
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::{
@@ -962,6 +962,9 @@ fn record<T: IoElement, const N: usize, const M: usize>(
     offset: usize,
     phase: &'static str,
 ) -> Result<(Vec<u8>, usize), NamedIoError> {
+    const NON_IO_REDUCTION_STANDIN: IoError = IoError::CollectivePrecondition {
+        phase: "named record preparation",
+    };
     let prepared = (|| -> Result<(Vec<u8>, usize), NamedIoError> {
         let global = view.pencil().global_shape();
         let extra = view.extra_shape().dimensions();
@@ -1057,19 +1060,22 @@ fn record<T: IoElement, const N: usize, const M: usize>(
         h.extend_from_slice(&meta);
         Ok((h, offset + total))
     })();
-    let state = match &prepared {
-        Ok(_) => 0,
-        Err(NamedIoError::Io(IoError::SizeLimit { what })) if *what == "global element count" => 1,
-        Err(_) => 2,
+    let local_error = match &prepared {
+        Ok(_) => None,
+        Err(NamedIoError::Io(error)) => Some(error),
+        Err(_) => Some(&NON_IO_REDUCTION_STANDIN),
     };
-    let mut global = 0;
-    comm.all_reduce_into(&state, &mut global, SystemOperation::max());
-    match global {
-        0 => prepared,
-        1 => Err(NamedIoError::Io(IoError::SizeLimit {
-            what: "global element count",
-        })),
-        _ => Err(NamedIoError::Io(IoError::CollectivePrecondition { phase })),
+    match agree_mpi_preparation_with(comm, local_error, "global element count", phase) {
+        Ok(()) => prepared,
+        Err(agreement) => Err(match prepared {
+            Err(NamedIoError::Io(local)) => NamedIoError::Io(mpi_preparation_error_with(
+                Some(local),
+                agreement,
+                "global element count",
+            )),
+            Err(other) => other,
+            Ok(_) => NamedIoError::Io(agreement),
+        }),
     }
 }
 
@@ -1309,8 +1315,10 @@ fn write_named<T: IoElement, const N: usize, const M: usize>(
         }
     };
     let mut datatype = None;
+    let mut mutated = false;
     let mut marker_attempted = false;
-    let result = (|| {
+    let header = (!append).then(container_header);
+    let result = (|| -> Result<(), NamedIoError> {
         agree_file_error_handler(comm, file, "named file error-handler setup", |_| None)?;
         let offset = if append {
             let (records, tail, size) = scan_file(comm, file)?;
@@ -1330,43 +1338,33 @@ fn write_named<T: IoElement, const N: usize, const M: usize>(
             .ok_or(IoError::SizeLimit {
                 what: "named container",
             })?;
-        let (native, filetype) =
-            create_subarray_datatype(comm, &layout, || IoError::CollectivePrecondition {
-                phase: "named datatype",
-            })?;
-        datatype = native;
-        if !append {
-            let header = container_header();
-            write_metadata(comm, file, 0, &header)?;
-        }
-        write_metadata(comm, file, offset, &head)?;
-        agree_phase(
+        append_record(
             comm,
-            ffi::file_sync(file) == ffi::MPI_SUCCESS as i32,
-            "named header flush",
-        )?;
-        if let Err(error) = crate::mpi_io::write_payload_and_commit(
-            comm,
-            file,
-            info.as_ref().map_or_else(ffi::info_null, |i| i.raw),
-            options.map_or(MpiIoMode::Collective, |o| o.mode),
-            (offset + head.len()) as i64,
-            &packed,
-            filetype,
-            None,
-            (end - 8) as i64,
-            crate::mpi_io::WritePhases {
-                payload_view: "named payload view",
-                payload_write: "named payload write",
-                payload_flush: "named payload flush",
-                marker_view: "named marker view",
-                marker_write: "named metadata write",
-                marker_flush: "named marker flush",
+            RecordAppend {
+                file,
+                info: info.as_ref().map_or_else(ffi::info_null, |i| i.raw),
+                mode: options.map_or(MpiIoMode::Collective, |o| o.mode),
+                layout: &layout,
+                datatype_phase: "named datatype",
+                container_header: header.as_ref().map(|header| header.as_slice()),
+                offset,
+                head: &head,
+                header_flush_phase: "named header flush",
+                packed: &packed,
+                end,
+                phases: crate::mpi_io::WritePhases {
+                    payload_view: "named payload view",
+                    payload_write: "named payload write",
+                    payload_flush: "named payload flush",
+                    marker_view: "named marker view",
+                    marker_write: "named metadata write",
+                    marker_flush: "named marker flush",
+                },
             },
+            &mut datatype,
+            &mut mutated,
             &mut marker_attempted,
-        ) {
-            return Err(crate::mpi_io::write_payload_error(error).into());
-        }
+        )?;
         Ok(())
     })();
     finish_resources(
@@ -1384,17 +1382,12 @@ fn write_named<T: IoElement, const N: usize, const M: usize>(
     };
     drop(info);
     let cleanup = crate::mpi_io::aggregate_cleanup_result(comm, cleanup);
-    result?;
-    if marker_attempted && cleanup.is_some() {
-        return Err(IoError::CommitUncertain {
-            stage: "named commit or cleanup",
-        }
-        .into());
-    }
-    if let Some(error) = cleanup {
-        return Err(error.into());
-    }
-    Ok(())
+    finish_record_commit(
+        result,
+        cleanup.map_or(Ok(()), |error| Err(error.into())),
+        marker_attempted,
+        "named commit or cleanup",
+    )
 }
 
 fn write_metadata<C: CommunicatorCollectives>(
@@ -1405,6 +1398,150 @@ fn write_metadata<C: CommunicatorCollectives>(
 ) -> Result<(), NamedIoError> {
     write_root_bytes(comm, file, offset as i64, bytes, "named metadata write")
         .map_err(|(agreement, _)| agreement.into())
+}
+
+struct RecordAppend<'a> {
+    file: ffi::MPI_File,
+    info: ffi::MPI_Info,
+    mode: MpiIoMode,
+    layout: &'a MpiLayout,
+    datatype_phase: &'static str,
+    container_header: Option<&'a [u8]>,
+    offset: usize,
+    head: &'a [u8],
+    header_flush_phase: &'static str,
+    packed: &'a [u8],
+    end: usize,
+    phases: crate::mpi_io::WritePhases,
+}
+
+struct RecordRead<'a> {
+    file: ffi::MPI_File,
+    info: ffi::MPI_Info,
+    mode: MpiIoMode,
+    layout: &'a MpiLayout,
+    datatype_phase: &'static str,
+    payload_offset: usize,
+    staging_phase: &'static str,
+    phases: crate::mpi_io::ReadPhases,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum RecordWriteError {
+    #[error(transparent)]
+    Metadata(NamedIoError),
+    #[error(transparent)]
+    Io(IoError),
+}
+
+impl From<RecordWriteError> for NamedIoError {
+    fn from(error: RecordWriteError) -> Self {
+        match error {
+            RecordWriteError::Metadata(error) => error,
+            RecordWriteError::Io(error) => NamedIoError::Io(error),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum RecordReadError {
+    #[error(transparent)]
+    Io(IoError),
+    #[error(transparent)]
+    Decode(NamedIoError),
+}
+
+impl From<RecordReadError> for NamedIoError {
+    fn from(error: RecordReadError) -> Self {
+        match error {
+            RecordReadError::Io(error) => NamedIoError::Io(error),
+            RecordReadError::Decode(error) => error,
+        }
+    }
+}
+
+fn append_record(
+    comm: &CartesianCommunicator,
+    request: RecordAppend<'_>,
+    datatype: &mut Option<DatatypeGuard>,
+    mutated: &mut bool,
+    marker_attempted: &mut bool,
+) -> Result<(), RecordWriteError> {
+    let (native, filetype) =
+        create_subarray_datatype(comm, request.layout, || IoError::CollectivePrecondition {
+            phase: request.datatype_phase,
+        })
+        .map_err(RecordWriteError::Io)?;
+    *datatype = native;
+    *mutated = true;
+    if let Some(header) = request.container_header {
+        write_metadata(comm, request.file, 0, header).map_err(RecordWriteError::Metadata)?;
+    }
+    write_metadata(comm, request.file, request.offset, request.head)
+        .map_err(RecordWriteError::Metadata)?;
+    agree_phase(
+        comm,
+        ffi::file_sync(request.file) == ffi::MPI_SUCCESS as i32,
+        request.header_flush_phase,
+    )
+    .map_err(RecordWriteError::Io)?;
+    crate::mpi_io::write_payload_and_commit(
+        comm,
+        request.file,
+        request.info,
+        request.mode,
+        (request.offset + request.head.len()) as i64,
+        request.packed,
+        filetype,
+        None,
+        (request.end - 8) as i64,
+        request.phases,
+        marker_attempted,
+    )
+    .map_err(|error| RecordWriteError::Io(crate::mpi_io::write_payload_error(error)))
+}
+
+fn finish_record_commit<E: From<IoError>>(
+    result: Result<(), E>,
+    cleanup: Result<(), E>,
+    marker_attempted: bool,
+    uncertain_stage: &'static str,
+) -> Result<(), E> {
+    result?;
+    if marker_attempted && cleanup.is_err() {
+        return Err(IoError::CommitUncertain {
+            stage: uncertain_stage,
+        }
+        .into());
+    }
+    cleanup
+}
+
+fn read_record_payload<Plan>(
+    comm: &CartesianCommunicator,
+    request: RecordRead<'_>,
+    packed: &mut [u8],
+    datatype: &mut Option<DatatypeGuard>,
+    prepare_decode: impl FnOnce(&[u8]) -> Result<Plan, IoError>,
+) -> Result<Plan, RecordReadError> {
+    let (native, filetype) =
+        create_subarray_datatype(comm, request.layout, || IoError::CollectivePrecondition {
+            phase: request.datatype_phase,
+        })
+        .map_err(RecordReadError::Io)?;
+    *datatype = native;
+    crate::mpi_io::read_payload(
+        comm,
+        request.file,
+        request.info,
+        request.mode,
+        request.payload_offset as i64,
+        filetype,
+        packed,
+        request.phases,
+    )
+    .map_err(|error| RecordReadError::Io(read_payload_error(error)))?;
+    prepared(comm, prepare_decode(packed), request.staging_phase).map_err(RecordReadError::Decode)
 }
 
 /// Reads a committed named record using collective MPI payload I/O.
@@ -1529,7 +1666,7 @@ fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
         }
     };
     let mut datatype = None;
-    let result = (|| {
+    let result = (|| -> Result<_, NamedIoError> {
         agree_file_error_handler(comm, file, "named file error-handler setup", |_| None)?;
         let (records, _, _) = scan_file(comm, file)?;
         let record = records
@@ -1546,27 +1683,26 @@ fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
             }
             .into());
         }
-        let (native, filetype) =
-            create_subarray_datatype(comm, &layout, || IoError::CollectivePrecondition {
-                phase: "named read datatype",
-            })?;
-        datatype = native;
-        if let Err(error) = crate::mpi_io::read_payload(
+        read_record_payload(
             comm,
-            file,
-            info.as_ref().map_or_else(ffi::info_null, |i| i.raw),
-            options.map_or(MpiIoMode::Collective, |o| o.mode),
-            record.payload_offset as i64,
-            filetype,
-            &mut packed,
-            crate::mpi_io::ReadPhases {
-                view: "named read view",
-                payload: "named payload read",
+            RecordRead {
+                file,
+                info: info.as_ref().map_or_else(ffi::info_null, |i| i.raw),
+                mode: options.map_or(MpiIoMode::Collective, |o| o.mode),
+                layout: &layout,
+                datatype_phase: "named read datatype",
+                payload_offset: record.payload_offset,
+                staging_phase: "named physical staging",
+                phases: crate::mpi_io::ReadPhases {
+                    view: "named read view",
+                    payload: "named payload read",
+                },
             },
-        ) {
-            return Err(NamedIoError::Io(read_payload_error(error)));
-        }
-        prepared(comm, target.prepare(&packed), "named physical staging")
+            &mut packed,
+            &mut datatype,
+            |packed| target.prepare(packed),
+        )
+        .map_err(NamedIoError::from)
     })();
     finish_resources(
         comm,

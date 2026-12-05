@@ -230,11 +230,16 @@ fn layout<T: IoElement>(
     {
         return Err(IoError::InvalidInput("HDF5 logical rank must be 1..=32"));
     }
-    let elements = element_count(global)?
-        .checked_mul(element_count(extra)?)
-        .ok_or(IoError::SizeLimit {
-            what: "global element count",
-        })?;
+    let global_elements = element_count(global)?;
+    let elements = if global_elements == 0 || extra.contains(&0) {
+        0
+    } else {
+        global_elements
+            .checked_mul(element_count(extra)?)
+            .ok_or(IoError::SizeLimit {
+                what: "global element count",
+            })?
+    };
     if elements != len {
         return Err(IoError::InvalidInput("slice length does not match shape"));
     }
