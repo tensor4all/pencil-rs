@@ -20,12 +20,8 @@ impl Hdf5FileSession<'_> {
             self.walk(root, "", &mut identities, &mut bytes, &mut out)?;
             Ok(out)
         })();
-        let cleanup = close_group(self.comm, root);
-        match (result, cleanup) {
-            (Err(e), _) => Err(e),
-            (_, Err(e)) => Err(e.into()),
-            (Ok(out), Ok(())) => Ok(out),
-        }
+        close_group(self.comm, root);
+        result
     }
     fn walk(
         &self,
@@ -91,9 +87,8 @@ impl Hdf5FileSession<'_> {
                     "session catalog group open",
                 )?;
                 let result = self.walk(child, &path, seen, bytes, out);
-                let cleanup = close_group(self.comm, child);
+                close_group(self.comm, child);
                 result?;
-                cleanup?;
             } else {
                 let dataset = collective_handle_phase(
                     self.comm,

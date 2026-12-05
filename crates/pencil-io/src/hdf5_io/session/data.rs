@@ -79,7 +79,7 @@ impl<'c> Hdf5FileSession<'c> {
         self.writable()?;
         let (parent, name) = self.parent(path)?;
         if let Err(e) = require_absent(comm, parent, &name) {
-            close_group(comm, parent)?;
+            close_group(comm, parent);
             return Err(e);
         }
         let result = session_write(
@@ -115,7 +115,7 @@ impl<'c> Hdf5FileSession<'c> {
         let comm = &self.comm;
         let (parent, name) = self.parent(path)?;
         if let Err(e) = check_kind(comm, parent, &name, native::LinkObjectType::Dataset) {
-            close_group(comm, parent)?;
+            close_group(comm, parent);
             return Err(e);
         }
         session_read(

@@ -14,8 +14,8 @@ use mpi::topology::{Communicator, SimpleCommunicator};
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 
 use crate::mpi_io::{
-    LocalByteLimitGuard, MPI_LOCAL_BYTE_LIMIT_WHAT, agree_mpi_preparation, build_layout,
-    mpi_preparation_error,
+    LocalByteLimitGuard, MPI_LOCAL_BYTE_LIMIT_WHAT, agree_mpi_preparation,
+    agree_mpi_preparation_with, build_layout, mpi_preparation_error, mpi_preparation_error_with,
 };
 use crate::{
     CollectionIoError, IoError, MpiFileSession, MpiIoMode, MpiIoOptions, MpiSessionError,
@@ -428,10 +428,48 @@ fn agreement_checks(world: &SimpleCommunicator) {
     ));
     assert!(matches!(
         mpi_preparation_error(
-            Some(local),
+            Some(local.clone()),
             IoError::CollectivePrecondition { phase: "local" }
         ),
         IoError::AllocationFailed { requested: 7 }
+    ));
+
+    let global_limit = if world.rank() == 0 {
+        Some(IoError::SizeLimit {
+            what: "global element count",
+        })
+    } else if world.size() > 1 && world.rank() == 1 {
+        Some(IoError::AllocationFailed { requested: 3 })
+    } else {
+        None
+    };
+    let agreed = agree_mpi_preparation_with(
+        world,
+        global_limit.as_ref(),
+        "global element count",
+        "named record preparation",
+    );
+    all_ranks(
+        world,
+        matches!(
+            agreed,
+            Err(IoError::SizeLimit {
+                what: "global element count"
+            })
+        ),
+        "three-state custom priority size-limit error",
+    );
+    assert!(matches!(
+        mpi_preparation_error_with(
+            Some(local),
+            IoError::SizeLimit {
+                what: "global element count"
+            },
+            "global element count"
+        ),
+        IoError::SizeLimit {
+            what: "global element count"
+        }
     ));
 }
 

@@ -2302,83 +2302,64 @@ pub(crate) enum LeafCatalogKind {
     Session,
 }
 
+struct LeafPhases {
+    attr: &'static str,
+    metadata: &'static str,
+    extra_exists: &'static str,
+    extra_absent: &'static str,
+    shape: &'static str,
+    native_shape: &'static str,
+    dataspace: &'static str,
+    actual_shape: &'static str,
+    compare_shape: &'static str,
+    datatype: &'static str,
+    datatype_query: &'static str,
+    datatype_match: &'static str,
+    provenance: &'static str,
+}
+
+const PARALLEL_LEAF_PHASES: LeafPhases = LeafPhases {
+    attr: "HDF5 catalog attribute",
+    metadata: "HDF5 catalog metadata",
+    extra_exists: "HDF5 catalog extra shape",
+    extra_absent: "HDF5 catalog extra shape",
+    shape: "HDF5 catalog shape or provenance",
+    native_shape: "HDF5 catalog native shape bounds",
+    dataspace: "HDF5 catalog dataset space",
+    actual_shape: "HDF5 catalog dataset shape",
+    compare_shape: "HDF5 catalog dataset shape",
+    datatype: "HDF5 catalog datatype",
+    datatype_query: "HDF5 catalog datatype query",
+    datatype_match: "HDF5 catalog datatype",
+    provenance: "HDF5 catalog provenance allocation",
+};
+
+const SESSION_LEAF_PHASES: LeafPhases = LeafPhases {
+    attr: "session catalog attribute",
+    metadata: "session catalog scalar metadata",
+    extra_exists: "session extra metadata",
+    extra_absent: "session absent extra shape",
+    shape: "session catalog shape and provenance",
+    native_shape: "session catalog shape",
+    dataspace: "session catalog dataspace",
+    actual_shape: "session catalog shape query",
+    compare_shape: "session catalog shape",
+    datatype: "session catalog datatype",
+    datatype_query: "session catalog datatype",
+    datatype_match: "session catalog datatype match",
+    provenance: "session provenance allocation",
+};
+
+enum ExpectedDatasetShape {
+    AgreedNative(Vec<hsize_t>),
+    DirectLogical,
+}
+
 impl LeafCatalogKind {
-    fn attr(self) -> &'static str {
+    fn phases(self) -> &'static LeafPhases {
         match self {
-            Self::Parallel => "HDF5 catalog attribute",
-            Self::Session => "session catalog attribute",
-        }
-    }
-    fn metadata(self) -> &'static str {
-        match self {
-            Self::Parallel => "HDF5 catalog metadata",
-            Self::Session => "session catalog scalar metadata",
-        }
-    }
-    fn extra_exists(self) -> &'static str {
-        match self {
-            Self::Parallel => "HDF5 catalog extra shape",
-            Self::Session => "session extra metadata",
-        }
-    }
-    fn extra_absent(self) -> &'static str {
-        match self {
-            Self::Parallel => "HDF5 catalog extra shape",
-            Self::Session => "session absent extra shape",
-        }
-    }
-    fn shape(self) -> &'static str {
-        match self {
-            Self::Parallel => "HDF5 catalog shape or provenance",
-            Self::Session => "session catalog shape and provenance",
-        }
-    }
-    fn native_shape(self) -> &'static str {
-        match self {
-            Self::Parallel => "HDF5 catalog native shape bounds",
-            Self::Session => "session catalog shape",
-        }
-    }
-    fn dataspace(self) -> &'static str {
-        match self {
-            Self::Parallel => "HDF5 catalog dataset space",
-            Self::Session => "session catalog dataspace",
-        }
-    }
-    fn actual_shape(self) -> &'static str {
-        match self {
-            Self::Parallel => "HDF5 catalog dataset shape",
-            Self::Session => "session catalog shape query",
-        }
-    }
-    fn compare_shape(self) -> &'static str {
-        match self {
-            Self::Parallel => "HDF5 catalog dataset shape",
-            Self::Session => "session catalog shape",
-        }
-    }
-    fn datatype(self) -> &'static str {
-        match self {
-            Self::Parallel => "HDF5 catalog datatype",
-            Self::Session => "session catalog datatype",
-        }
-    }
-    fn datatype_query(self) -> &'static str {
-        match self {
-            Self::Parallel => "HDF5 catalog datatype query",
-            Self::Session => "session catalog datatype",
-        }
-    }
-    fn datatype_match(self) -> &'static str {
-        match self {
-            Self::Parallel => "HDF5 catalog datatype",
-            Self::Session => "session catalog datatype match",
-        }
-    }
-    fn provenance(self) -> &'static str {
-        match self {
-            Self::Parallel => "HDF5 catalog provenance allocation",
-            Self::Session => "session provenance allocation",
+            Self::Parallel => &PARALLEL_LEAF_PHASES,
+            Self::Session => &SESSION_LEAF_PHASES,
         }
     }
     fn rule(self) -> ShapeRule {
@@ -2401,6 +2382,64 @@ impl LeafCatalogKind {
             }),
         }
     }
+    fn agree_scalar_and_ranks(
+        self,
+        comm: &mpi::topology::CartesianCommunicator,
+        scalar_ok: bool,
+        nvals: u64,
+        erank: u64,
+    ) -> Result<(), IoError> {
+        match self {
+            Self::Parallel => {
+                agree_phase(comm, scalar_ok, "HDF5 catalog scalar type")?;
+                let ranks = usize::try_from(nvals).is_ok() && usize::try_from(erank).is_ok();
+                agree_phase(comm, ranks, "HDF5 catalog rank conversion")
+            }
+            Self::Session => Ok(()),
+        }
+    }
+    fn prepare_native_shape(
+        self,
+        comm: &mpi::topology::CartesianCommunicator,
+        global: &[u64],
+        extra: &[u64],
+        phases: &LeafPhases,
+    ) -> Result<ExpectedDatasetShape, IoError> {
+        match self {
+            Self::Parallel => {
+                let shape = crate::format::native_axes(global, extra).map(|axis| axis.extent);
+                let converted: Result<Vec<hsize_t>, _> = shape.map(hsize_t::try_from).collect();
+                agree_phase(comm, converted.is_ok(), phases.native_shape)?;
+                Ok(ExpectedDatasetShape::AgreedNative(
+                    converted.expect("agreed native shape"),
+                ))
+            }
+            Self::Session => Ok(ExpectedDatasetShape::DirectLogical),
+        }
+    }
+    fn agree_datatype_query(
+        self,
+        comm: &mpi::topology::CartesianCommunicator,
+        query_ok: bool,
+        datatype_matches: bool,
+        phases: &LeafPhases,
+    ) -> Result<(), IoError> {
+        match self {
+            Self::Parallel => {
+                agree_phase(comm, query_ok, phases.datatype_query)?;
+                crate::mpi_io::agree_bytes(comm, &[u8::from(datatype_matches)])
+            }
+            Self::Session => Ok(()),
+        }
+    }
+    fn provenance_allocation_error(self, requested: usize, phases: &LeafPhases) -> IoError {
+        match self {
+            Self::Parallel => IoError::AllocationFailed { requested },
+            Self::Session => IoError::CollectivePrecondition {
+                phase: phases.provenance,
+            },
+        }
+    }
 }
 
 /// The name a catalog leaf reports. Parallel named reads decode the hex link
@@ -2412,8 +2451,9 @@ pub(crate) enum LeafName<'a> {
 }
 
 /// Reads one leaf's ten metadata attributes and validates rank, commit, shape,
-/// dataspace and datatype. Both catalog readers call this one function; only the
-/// reported name, shape rule and error phases differ.
+/// dataspace and datatype. Both catalog readers call this one function; the
+/// reported name, shape rule and error phases differ, and the parallel catalog
+/// adds its scalar, native-shape and datatype agreements.
 pub(crate) fn read_leaf_metadata(
     comm: &mpi::topology::CartesianCommunicator,
     duplicate: ffi::MPI_Comm,
@@ -2422,6 +2462,7 @@ pub(crate) fn read_leaf_metadata(
     name: LeafName<'_>,
     kind: LeafCatalogKind,
 ) -> Result<DatasetInfo, crate::catalog::CatalogError> {
+    let phases = kind.phases();
     macro_rules! attr {
         ($attribute:expr) => {
             attr!($attribute, 0, 0)
@@ -2435,7 +2476,7 @@ pub(crate) fn read_leaf_metadata(
                 $attribute.name(),
                 expected,
                 max,
-                kind.attr(),
+                phases.attr,
                 |comm, bytes| kind.descriptor_agree(comm, bytes),
             )?
         }};
@@ -2447,16 +2488,7 @@ pub(crate) fn read_leaf_metadata(
     let width = attr!(Attribute::Width);
     let erank = attr!(Attribute::ExtraRank);
     let scalar_result = ScalarType::decode(typ[0], width[0]);
-    if matches!(kind, LeafCatalogKind::Parallel) {
-        agree_phase(comm, scalar_result.is_some(), "HDF5 catalog scalar type")?;
-        let n = usize::try_from(nvals[0]);
-        let er = usize::try_from(erank[0]);
-        agree_phase(
-            comm,
-            n.is_ok() && er.is_ok(),
-            "HDF5 catalog rank conversion",
-        )?;
-    }
+    kind.agree_scalar_and_ranks(comm, scalar_result.is_some(), nvals[0], erank[0])?;
     let metadata = Metadata::version_only();
     let metadata_ok = metadata.matches(Attribute::Version, &version)
         && metadata_acceptance(&metadata, Some(commit[0]), None).is_ok()
@@ -2465,7 +2497,7 @@ pub(crate) fn read_leaf_metadata(
         && rank_in_range(erank[0])
         && combined_rank_in_range(nvals[0], erank[0])
         && scalar_result.is_some();
-    agree_phase(comm, metadata_ok, kind.metadata())?;
+    agree_phase(comm, metadata_ok, phases.metadata)?;
     let scalar = scalar_result.expect("agreed scalar type");
     let n = usize::try_from(nvals[0]).expect("agreed spatial rank");
     let er = usize::try_from(erank[0]).expect("agreed extra rank");
@@ -2476,9 +2508,9 @@ pub(crate) fn read_leaf_metadata(
             comm,
             dataset,
             Attribute::ExtraShape.name(),
-            kind.extra_exists(),
+            phases.extra_exists,
         )?;
-        agree_phase(comm, !exists, kind.extra_absent())?;
+        agree_phase(comm, !exists, phases.extra_absent)?;
         Vec::new()
     };
     let global = attr!(Attribute::GlobalShape, n, er);
@@ -2498,18 +2530,9 @@ pub(crate) fn read_leaf_metadata(
         }),
     )
     .is_ok();
-    agree_phase(comm, shape_ok, kind.shape())?;
-    // The parallel catalog converts to native hsize_t extents and agrees those
-    // bounds; the session compared its native extent directly.
-    let expected = if matches!(kind, LeafCatalogKind::Parallel) {
-        let shape = crate::format::native_axes(&global, &extra).map(|axis| axis.extent);
-        let converted: Result<Vec<hsize_t>, _> = shape.map(hsize_t::try_from).collect();
-        agree_phase(comm, converted.is_ok(), kind.native_shape())?;
-        Some(converted.expect("agreed native shape"))
-    } else {
-        None
-    };
-    let (space, error) = local_handle_phase(comm, native::dataset_space(dataset), kind.dataspace());
+    agree_phase(comm, shape_ok, phases.shape)?;
+    let expected = kind.prepare_native_shape(comm, &global, &extra, phases)?;
+    let (space, error) = local_handle_phase(comm, native::dataset_space(dataset), phases.dataspace);
     resources.file_space = space;
     if let Some(error) = error {
         return Err(error.into());
@@ -2517,24 +2540,25 @@ pub(crate) fn read_leaf_metadata(
     let actual = catalog_query(
         comm,
         native::space_shape(resources.file_space.expect("agreed file space")),
-        kind.actual_shape(),
+        phases.actual_shape,
         "H5Sget_simple_extent_dims",
     )?;
-    if let Some(expected) = expected {
-        let actual_bytes: Vec<u8> = actual.iter().flat_map(|x| x.to_le_bytes()).collect();
-        crate::mpi_io::agree_bytes(comm, &actual_bytes)?;
-        agree_phase(comm, actual == expected, kind.compare_shape())?;
-    } else {
-        // The session compared the native extent with the logical shape
-        // directly, without a temporary native vector or a bounds agreement.
-        let same = actual.len() == global.len() + extra.len()
-            && crate::format::native_axes(&global, &extra)
-                .zip(actual.iter())
-                .all(|(logical, &native)| logical.extent == native);
-        agree_phase(comm, same, kind.compare_shape())?;
+    match expected {
+        ExpectedDatasetShape::AgreedNative(expected) => {
+            let actual_bytes: Vec<u8> = actual.iter().flat_map(|x| x.to_le_bytes()).collect();
+            crate::mpi_io::agree_bytes(comm, &actual_bytes)?;
+            agree_phase(comm, actual == expected, phases.compare_shape)?;
+        }
+        ExpectedDatasetShape::DirectLogical => {
+            let same = actual.len() == global.len() + extra.len()
+                && crate::format::native_axes(&global, &extra)
+                    .zip(actual.iter())
+                    .all(|(logical, &native)| logical.extent == native);
+            agree_phase(comm, same, phases.compare_shape)?;
+        }
     }
     let (datatype, error) =
-        local_handle_phase(comm, native::dataset_type(dataset), kind.datatype());
+        local_handle_phase(comm, native::dataset_type(dataset), phases.datatype);
     resources.datatype = datatype;
     if let Some(error) = error {
         return Err(error.into());
@@ -2546,11 +2570,8 @@ pub(crate) fn read_leaf_metadata(
         duplicate,
     );
     let datatype_matches = matches!(matches, Ok(true));
-    if matches!(kind, LeafCatalogKind::Parallel) {
-        agree_phase(comm, matches.is_ok(), kind.datatype_query())?;
-        crate::mpi_io::agree_bytes(comm, &[u8::from(datatype_matches)])?;
-    }
-    agree_phase(comm, datatype_matches, kind.datatype_match())?;
+    kind.agree_datatype_query(comm, matches.is_ok(), datatype_matches, phases)?;
+    agree_phase(comm, datatype_matches, phases.datatype_match)?;
     let name = match name {
         LeafName::None => None,
         LeafName::Path(path) => Some(path),
@@ -2601,23 +2622,14 @@ pub(crate) fn read_leaf_metadata(
             what: "catalog provenance",
         })?;
     let mut provenance = Vec::new();
-    // One allocation, agreed before it is filled; the catalog kind keeps the
-    // phase name.
     crate::mpi_io::reserve_agreed_with(
         comm,
         &mut provenance,
         provenance_len,
-        kind.provenance(),
-        |requested| match kind {
-            LeafCatalogKind::Parallel => IoError::AllocationFailed { requested },
-            LeafCatalogKind::Session => IoError::CollectivePrecondition {
-                phase: kind.provenance(),
-            },
-        },
+        phases.provenance,
+        |requested| kind.provenance_allocation_error(requested, phases),
     )
     .map_err(crate::catalog::CatalogError::Io)?;
-    // The shared reservation agrees and zero-fills; the bytes are appended
-    // below, so drop the zeroed length and keep the agreed capacity.
     provenance.clear();
     for &x in grid.iter().chain(perm.iter()) {
         provenance.extend_from_slice(&x.to_le_bytes());

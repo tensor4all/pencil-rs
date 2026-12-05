@@ -584,5 +584,41 @@ fn chunked() {
     assert!(dst.as_slice().iter().all(|&x| x == 99));
     read_mpi_chunked(&p, dst.view_mut(), &opts).unwrap();
     assert_eq!(dst.as_slice(), src.as_slice());
+
+    let overflow_extent = i32::MAX as usize;
+    let empty_extra =
+        ExtraShape::new([overflow_extent, overflow_extent, 5, 0]).expect("zero-element extra");
+    let empty_src = PencilArray::from_elem(src.pencil().clone(), empty_extra.clone(), 42u64)
+        .expect("empty source");
+    let mut empty_dst =
+        PencilArray::from_elem(dst.pencil().clone(), empty_extra, 99u64).expect("empty dest");
+    let mpi_empty_path = dir.join("mpi-empty-overflow-extra");
+    let chunked_empty_path = dir.join("chunked-empty-overflow-extra");
+    assert!(agreed(
+        c,
+        pencil_io::write_mpi(&mpi_empty_path, empty_src.view()).is_ok()
+    ));
+    let chunked_empty_write = write_mpi_chunked(&chunked_empty_path, empty_src.view(), &opts);
+    assert!(
+        agreed(c, chunked_empty_write.is_ok()),
+        "chunked zero-first write failed: {chunked_empty_write:?}"
+    );
+    let chunked_empty_read = read_mpi_chunked(&chunked_empty_path, empty_dst.view_mut(), &opts);
+    assert!(
+        agreed(c, chunked_empty_read.is_ok()),
+        "chunked zero-first read failed: {chunked_empty_read:?}"
+    );
+    let chunked_empty_catalog = read_mpi_chunked_catalog(&chunked_empty_path, c, &opts);
+    assert!(
+        agreed(
+            c,
+            chunked_empty_catalog.as_ref().is_ok_and(|info| {
+                info.extra_shape()
+                    == [overflow_extent as u64, overflow_extent as u64, 5, 0].as_slice()
+            })
+        ),
+        "chunked zero-first catalog failed: {chunked_empty_catalog:?}"
+    );
+
     cleanup_owned_temp_dir(&world, &dir);
 }

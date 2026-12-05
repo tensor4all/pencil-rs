@@ -188,12 +188,10 @@ impl<'c> Hdf5FileSession<'c> {
                 native::group_create(file, cstr(TREE)),
                 "session namespace create",
             )
-            .and_then(|group| close_group(comm, group))
+            .map(|group| close_group(comm, group))
             .map_err(Hdf5SessionError::from)
         } else {
-            session
-                .root()
-                .and_then(|group| close_group(comm, group).map_err(Into::into))
+            session.root().map(|group| close_group(comm, group))
         };
         if let Err(e) = setup.and_then(|()| {
             if mode == 3 {
@@ -202,7 +200,7 @@ impl<'c> Hdf5FileSession<'c> {
                 Ok(())
             }
         }) {
-            session.close_native()?;
+            session.close_native();
             return Err(e);
         }
         Ok(session)
@@ -271,15 +269,8 @@ impl<'c> Hdf5FileSession<'c> {
                     )
                     .map_err(Into::into)
                 });
-            let cleanup = close_group(self.comm, group);
-            group = match (next, cleanup) {
-                (Ok(next), Ok(())) => next,
-                (Ok(next), Err(e)) => {
-                    close_group(self.comm, next)?;
-                    return Err(e.into());
-                }
-                (Err(e), _) => return Err(e),
-            };
+            close_group(self.comm, group);
+            group = next?;
         }
         unreachable!("validated nonempty path")
     }
@@ -288,7 +279,7 @@ impl<'c> Hdf5FileSession<'c> {
         self.entry(0x704, path)?;
         self.writable()?;
         let (parent, name) = self.parent(path)?;
-        let result = (|| {
+        let result = (|| -> Result<(), Hdf5SessionError> {
             require_absent(self.comm, parent, &name)?;
             self.poisoned = true;
             let group = collective_handle_phase(
@@ -296,7 +287,7 @@ impl<'c> Hdf5FileSession<'c> {
                 native::group_create(parent, &name),
                 "session group create",
             )?;
-            close_group(self.comm, group)?;
+            close_group(self.comm, group);
             phase_code(
                 self.comm,
                 native::file_flush(self.file.expect("open session")),
@@ -304,15 +295,10 @@ impl<'c> Hdf5FileSession<'c> {
             )?;
             Ok(())
         })();
-        let cleanup = close_group(self.comm, parent);
-        match (result, cleanup) {
-            (Ok(()), Ok(())) => {
-                self.poisoned = false;
-                Ok(())
-            }
-            (Err(e), _) => Err(e),
-            (_, Err(e)) => Err(e.into()),
-        }
+        close_group(self.comm, parent);
+        result?;
+        self.poisoned = false;
+        Ok(())
     }
     /// Closes the session collectively, including when already closed.
     ///
@@ -322,9 +308,10 @@ impl<'c> Hdf5FileSession<'c> {
     /// but still participates in those collective checks.
     pub fn close(&mut self) -> Result<(), Hdf5SessionError> {
         self.entry(0x708, "")?;
-        self.close_native()
+        self.close_native();
+        Ok(())
     }
-    fn close_native(&mut self) -> Result<(), Hdf5SessionError> {
+    fn close_native(&mut self) {
         if let Some(mut file) = self.file.take() {
             let code = native::file_close(&mut file);
             close_agreed(self.comm, code >= 0, "session file close");
@@ -337,7 +324,6 @@ impl<'c> Hdf5FileSession<'c> {
                 "session communicator close",
             );
         }
-        Ok(())
     }
 }
 impl Drop for Hdf5FileSession<'_> {
@@ -353,10 +339,9 @@ impl Drop for Hdf5FileSession<'_> {
         }
     }
 }
-fn close_group(comm: &CartesianCommunicator, mut group: native::Hid) -> Result<(), IoError> {
+fn close_group(comm: &CartesianCommunicator, mut group: native::Hid) {
     let code = native::group_close(&mut group);
     close_agreed(comm, code >= 0, "session group close");
-    Ok(())
 }
 fn check_kind(
     comm: &CartesianCommunicator,

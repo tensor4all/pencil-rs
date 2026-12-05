@@ -73,7 +73,7 @@ pub(crate) fn native_contracts(
         assert_eq!(source.as_slice(), source_before);
         let (parent, name) = session.parent("one/two/data").unwrap();
         require_absent(comm, parent, &name).unwrap();
-        close_group(comm, parent).unwrap();
+        close_group(comm, parent);
         assert!(session.catalog().unwrap().is_empty());
         assert_eq!(
             ffi::HDF_FILE_CALLS.with(std::cell::Cell::get),
