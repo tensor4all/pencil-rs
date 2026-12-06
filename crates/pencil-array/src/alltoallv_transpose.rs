@@ -332,36 +332,50 @@ fn execute_exchange<T, const N: usize, const M: usize>(
         .source()
         .topology()
         .subcommunicator(plan.changed_topology_axis());
-    if prepared.requirements.send_len == 0 && prepared.requirements.receive_len == 0 {
-        // Some MPI implementations require a distinct real buffer address
-        // even when every count is zero. This initialized dummy storage is
-        // never exposed as a T value and is only used for zero-count MPI calls.
-        let send_dummy = [0i32; 1];
-        let mut receive_dummy = [0i32; 1];
-        let send_partition = Partition::new(
-            &send_dummy[..],
-            prepared.send_counts.as_slice(),
-            prepared.send_displacements.as_slice(),
-        );
-        let mut receive_partition = PartitionMut::new(
-            &mut receive_dummy[..],
-            prepared.receive_counts.as_slice(),
-            prepared.receive_displacements.as_slice(),
-        );
-        subcommunicator.all_to_all_varcount_into(&send_partition, &mut receive_partition);
-    } else {
-        let send_buffer = &workspace.send_buffer[..prepared.requirements.send_len];
-        let receive_buffer = &mut workspace.receive_buffer[..prepared.requirements.receive_len];
-        let send_partition = CheckedPartition::new(
-            send_buffer,
-            prepared.send_counts.as_slice(),
-            prepared.send_displacements.as_slice(),
-        );
-        let mut receive_partition = CheckedPartitionMut::new(
-            receive_buffer,
-            prepared.receive_counts.as_slice(),
-            prepared.receive_displacements.as_slice(),
-        );
-        subcommunicator.all_to_all_varcount_into(&send_partition, &mut receive_partition);
+    let (send_len, receive_len) = (
+        prepared.requirements.send_len,
+        prepared.requirements.receive_len,
+    );
+    let (send_counts, send_displacements) = (
+        prepared.send_counts.as_slice(),
+        prepared.send_displacements.as_slice(),
+    );
+    let (receive_counts, receive_displacements) = (
+        prepared.receive_counts.as_slice(),
+        prepared.receive_displacements.as_slice(),
+    );
+    let send = &workspace.send_buffer[..send_len];
+    let receive = &mut workspace.receive_buffer[..receive_len];
+    // An empty side needs a real buffer address: some MPI implementations
+    // reject a dangling one, and an unallocated Vec<u8> points at address 1,
+    // Open MPI's MPI_IN_PLACE. This dummy storage is never exposed as a T
+    // value and is only used for the side whose counts are all zero.
+    let send_dummy = [0i32; 1];
+    let mut receive_dummy = [0i32; 1];
+    match (send_len == 0, receive_len == 0) {
+        (true, true) => subcommunicator.all_to_all_varcount_into(
+            &Partition::new(&send_dummy[..], send_counts, send_displacements),
+            &mut PartitionMut::new(
+                &mut receive_dummy[..],
+                receive_counts,
+                receive_displacements,
+            ),
+        ),
+        (true, false) => subcommunicator.all_to_all_varcount_into(
+            &Partition::new(&send_dummy[..], send_counts, send_displacements),
+            &mut CheckedPartitionMut::new(receive, receive_counts, receive_displacements),
+        ),
+        (false, true) => subcommunicator.all_to_all_varcount_into(
+            &CheckedPartition::new(send, send_counts, send_displacements),
+            &mut PartitionMut::new(
+                &mut receive_dummy[..],
+                receive_counts,
+                receive_displacements,
+            ),
+        ),
+        (false, false) => subcommunicator.all_to_all_varcount_into(
+            &CheckedPartition::new(send, send_counts, send_displacements),
+            &mut CheckedPartitionMut::new(receive, receive_counts, receive_displacements),
+        ),
     }
 }
