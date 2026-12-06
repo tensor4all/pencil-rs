@@ -472,15 +472,25 @@ fn array_refactor_contracts() {
         ));
     }
 
-    // #117: pointwise_many computes each input's broadcast index once per extra
-    // index, outside the spatial loop.
     let pointwise_source = production_source(include_str!("../src/pointwise.rs"));
-    let many_views_body = function_body(pointwise_source, "pointwise_many_views");
-    if !broadcast_hoisted_out_of_spatial_loop(many_views_body) {
+    let traversal_body = function_body(pointwise_source, "for_each_output_point");
+    if !broadcast_hoisted_out_of_spatial_loop(traversal_body) {
         failures.push(
-            "#117: pointwise_many_views still computes broadcast_linear inside (or without) the spatial loop"
+            "#117: for_each_output_point computes broadcast_linear inside (or without) the spatial loop"
                 .to_string(),
         );
+    }
+    let broadcast_sites = occurrences(pointwise_source, "broadcast_linear(");
+    if broadcast_sites != 2 {
+        failures.push(format!(
+            "#221: broadcast_linear appears at {broadcast_sites} sites (expected its definition and the shared traversal)"
+        ));
+    }
+    let spatial_loops = occurrences(pointwise_source, "0..plan.spatial");
+    if spatial_loops != 1 {
+        failures.push(format!(
+            "#221: pointwise has {spatial_loops} spatial loops (expected one shared traversal)"
+        ));
     }
 
     // #116: the map-reduce-many preflight must agree exactly one fixed header.
@@ -558,15 +568,14 @@ fn array_refactor_contracts() {
             "#199: pointwise_many_in_place_views must not rebuild the output plan".to_string(),
         );
     }
-    if !broadcast_hoisted_out_of_spatial_loop(in_place_body) {
+    let early_return = in_place_body.find("plan.spatial == 0");
+    let traversal = in_place_body.find("for_each_output_point(");
+    if traversal.is_none() {
         failures.push(
-            "#199: pointwise_many_in_place_views still computes broadcast_linear inside (or without) the spatial loop"
-                .to_string(),
+            "#199: pointwise_many_in_place_views must use the shared hoisted traversal".to_string(),
         );
     }
-    let early_return = in_place_body.find("plan.spatial == 0");
-    let extra_loop = in_place_body.find("for out_linear in");
-    if !matches!((early_return, extra_loop), (Some(early), Some(loop_at)) if early < loop_at) {
+    if !matches!((early_return, traversal), (Some(early), Some(at)) if early < at) {
         failures.push(
             "#199: pointwise_many_in_place_views must return before the extra loop when plan.spatial is zero"
                 .to_string(),
