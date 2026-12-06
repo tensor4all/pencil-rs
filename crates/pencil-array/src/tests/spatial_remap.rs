@@ -4,8 +4,7 @@ use super::{
 };
 use mpi::Count;
 
-/// Decodes a local memory offset into local logical coordinates.
-fn local_coordinate<const N: usize, const M: usize>(
+fn memory_offset_to_logical<const N: usize, const M: usize>(
     pencil: &crate::Pencil<N, M>,
     memory_linear: usize,
 ) -> [usize; N] {
@@ -230,7 +229,7 @@ fn mpi_preflight_failure_preserves_all_plan_state() {
     let mut source_data = Vec::with_capacity(source.local_len() * extra.element_count());
     for extra_index in 0..extra.element_count() {
         for memory_index in 0..source.local_len() {
-            let local = local_coordinate(&source, memory_index);
+            let local = memory_offset_to_logical(&source, memory_index);
             let global = [
                 source.local_ranges()[0].start + local[0],
                 source.local_ranges()[1].start + local[1],
@@ -246,7 +245,7 @@ fn mpi_preflight_failure_preserves_all_plan_state() {
     let verify_oracle = |actual: &[i64]| {
         for extra_index in 0..extra.element_count() {
             for memory_index in 0..destination.local_len() {
-                let local = local_coordinate(&destination, memory_index);
+                let local = memory_offset_to_logical(&destination, memory_index);
                 let destination_global = [
                     destination.local_ranges()[0].start + local[0],
                     destination.local_ranges()[1].start + local[1],

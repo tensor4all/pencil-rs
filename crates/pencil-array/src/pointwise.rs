@@ -203,16 +203,13 @@ fn broadcast_linear(
         .sum()
 }
 
-/// Visits every output point in extra-index then spatial memory order, calling
-/// `visit(output_index, spatial_index, bases)`. `bases[q]` is the storage start
-/// of input `q`'s broadcast block for the current extra index, so that input's
-/// element is at `bases[q] + spatial_index`. `bases` must hold one slot per input.
 fn for_each_output_point(
     plan: &OutputPlan,
     inputs: &[InputStrides],
     bases: &mut [usize],
     mut visit: impl FnMut(usize, usize, &[usize]),
 ) {
+    assert_eq!(bases.len(), inputs.len());
     for n in 0..plan.extra_count {
         for ((dims, strides), base) in inputs.iter().zip(bases.iter_mut()) {
             *base = broadcast_linear(n, &plan.dims, dims, strides, &plan.strides) * plan.spatial;

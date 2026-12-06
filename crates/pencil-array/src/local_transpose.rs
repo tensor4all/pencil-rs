@@ -110,8 +110,7 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
         let source_storage = source.as_slice();
         let destination_storage = destination.as_mut_slice();
         for linear in 0..required {
-            let (source_offset, destination_offset) =
-                logical_offsets(self.source.as_ref(), self.destination.as_ref(), linear);
+            let (source_offset, destination_offset) = self.logical_offsets(linear);
             destination_storage[destination_offset] = source_storage[source_offset].clone();
         }
 
@@ -221,8 +220,7 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
         let mut guard = array.begin_in_place_write()?;
         let storage = guard.storage_mut();
         for linear in 0..required {
-            let (source_offset, destination_offset) =
-                logical_offsets(self.source.as_ref(), self.destination.as_ref(), linear);
+            let (source_offset, destination_offset) = self.logical_offsets(linear);
             storage[destination_offset].clone_from(&staged[source_offset]);
         }
         guard.commit(destination_index)?;
@@ -245,42 +243,36 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
                 .map_err(ArrayError::from)?;
         Ok((destination_index, required))
     }
-}
 
-/// Maps a logical element index below the plan's storage length to its source
-/// and destination storage offsets. The plan's pencils share one distribution,
-/// so every such index lands inside both buffers.
-fn logical_offsets<const N: usize, const M: usize>(
-    source: &Pencil<N, M>,
-    destination: &Pencil<N, M>,
-    linear: usize,
-) -> (usize, usize) {
-    let local_len = source.local_len();
-    let spatial_linear = linear % local_len;
-    let extra_linear = linear / local_len;
-    let mut spatial_indices = [0; N];
-    let mut remainder = spatial_linear;
-    let logical_shape = source.local_shape_logical();
+    fn logical_offsets(&self, linear: usize) -> (usize, usize) {
+        let (source, destination) = (self.source.as_ref(), self.destination.as_ref());
+        let local_len = source.local_len();
+        let spatial_linear = linear % local_len;
+        let extra_linear = linear / local_len;
+        let mut spatial_indices = [0; N];
+        let mut remainder = spatial_linear;
+        let logical_shape = source.local_shape_logical();
 
-    for axis in 0..N {
-        let extent = logical_shape[axis];
-        spatial_indices[axis] = remainder % extent;
-        remainder /= extent;
+        for axis in 0..N {
+            let extent = logical_shape[axis];
+            spatial_indices[axis] = remainder % extent;
+            remainder /= extent;
+        }
+
+        let source_memory_indices = source.permutation().permute(spatial_indices);
+        let destination_memory_indices = destination.permutation().permute(spatial_indices);
+        let source_spatial_offset =
+            column_major_offset(&source.local_shape_memory(), &source_memory_indices)
+                .expect("permuted local index lies inside the source memory shape");
+        let destination_spatial_offset = column_major_offset(
+            &destination.local_shape_memory(),
+            &destination_memory_indices,
+        )
+        .expect("permuted local index lies inside the destination memory shape");
+
+        (
+            extra_linear * source.local_len() + source_spatial_offset,
+            extra_linear * destination.local_len() + destination_spatial_offset,
+        )
     }
-
-    let source_memory_indices = source.permutation().permute(spatial_indices);
-    let destination_memory_indices = destination.permutation().permute(spatial_indices);
-    let source_spatial_offset =
-        column_major_offset(&source.local_shape_memory(), &source_memory_indices)
-            .expect("permuted local index lies inside the source memory shape");
-    let destination_spatial_offset = column_major_offset(
-        &destination.local_shape_memory(),
-        &destination_memory_indices,
-    )
-    .expect("permuted local index lies inside the destination memory shape");
-
-    (
-        extra_linear * source.local_len() + source_spatial_offset,
-        extra_linear * destination.local_len() + destination_spatial_offset,
-    )
 }

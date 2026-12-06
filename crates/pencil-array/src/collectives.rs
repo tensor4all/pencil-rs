@@ -1002,9 +1002,6 @@ where
     gather_layout(view, root)
 }
 
-/// Generates the single-input reduction methods once for both receivers.
-/// `$view` turns the receiver, bound to `$this`, into the
-/// `&PencilArrayView` that the free functions take.
 macro_rules! reduction_methods {
     ($receiver:ty, |$this:ident| $view:expr) => {
         impl<T, const N: usize, const M: usize> $receiver {
@@ -1624,7 +1621,6 @@ fn for_each_many<'v, T, F, const N: usize, const M: usize>(
     for linear in 0..p.extra {
         // The broadcast index does not depend on the spatial index, so each
         // input's base offset is computed once and the inner loop only adds.
-        // Each output coordinate is decoded once and shared by every input.
         p.offsets.clear();
         p.offsets.resize(inputs.len(), 0);
         for axis in 0..p.shape.len() {
