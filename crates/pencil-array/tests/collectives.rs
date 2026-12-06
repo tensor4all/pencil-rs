@@ -461,6 +461,17 @@ fn run_mapped_reduction_tests<C: CommunicatorCollectives>(
     check_all(communicator, array.len() >= 3);
     let local_input_count = array.len();
 
+    // The owned array exposes the same mapped extrema as its view.
+    let as_f64 = |value: &i64| *value as f64;
+    let array_minimum = array.min_by(as_f64);
+    let array_maximum = array.max_by(as_f64);
+    check_all(
+        communicator,
+        same_extreme(array_minimum.clone(), min_by(&array.view(), as_f64))
+            && same_extreme(array_maximum.clone(), max_by(&array.view(), as_f64))
+            && array_minimum != array_maximum,
+    );
+
     // The checked local fold overflows at the second value even though the
     // mathematical total (127) fits, and mapping still visits every value.
     let calls = Cell::new(0usize);
