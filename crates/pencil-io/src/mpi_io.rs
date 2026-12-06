@@ -1141,16 +1141,18 @@ pub(crate) fn agree_byte_content<C: CommunicatorCollectives>(
     Ok(())
 }
 
-/// Agrees a preparation failure in one maximum reduction.  A local byte-limit
-/// failure takes precedence over every other local preparation error.
-pub(crate) fn agree_mpi_preparation<C: CommunicatorCollectives>(
+/// Agrees a preparation failure in one maximum reduction.  A local size limit
+/// tagged `priority_what` takes precedence over every other local preparation
+/// error.
+pub(crate) fn agree_mpi_preparation_with<C: CommunicatorCollectives>(
     comm: &C,
     local_error: Option<&IoError>,
+    priority_what: &'static str,
     phase: &'static str,
 ) -> Result<(), IoError> {
     let state = match local_error {
         None => 0,
-        Some(IoError::SizeLimit { what }) if *what == MPI_LOCAL_BYTE_LIMIT_WHAT => 2,
+        Some(IoError::SizeLimit { what }) if *what == priority_what => 2,
         Some(_) => 1,
     };
     let mut global = 0;
@@ -1158,18 +1160,37 @@ pub(crate) fn agree_mpi_preparation<C: CommunicatorCollectives>(
     match global {
         0 => Ok(()),
         2 => Err(IoError::SizeLimit {
-            what: MPI_LOCAL_BYTE_LIMIT_WHAT,
+            what: priority_what,
         }),
         _ => Err(IoError::CollectivePrecondition { phase }),
     }
 }
 
-pub(crate) fn mpi_preparation_error(local_error: Option<IoError>, agreement: IoError) -> IoError {
-    if matches!(&agreement, IoError::SizeLimit { what } if *what == MPI_LOCAL_BYTE_LIMIT_WHAT) {
+/// Agrees `phase`, letting a local size limit tagged `MPI_LOCAL_BYTE_LIMIT_WHAT` win.
+pub(crate) fn agree_mpi_preparation<C: CommunicatorCollectives>(
+    comm: &C,
+    local_error: Option<&IoError>,
+    phase: &'static str,
+) -> Result<(), IoError> {
+    agree_mpi_preparation_with(comm, local_error, MPI_LOCAL_BYTE_LIMIT_WHAT, phase)
+}
+
+/// Returns the agreed `priority_what` size limit, else the local error, else the agreement.
+pub(crate) fn mpi_preparation_error_with(
+    local_error: Option<IoError>,
+    agreement: IoError,
+    priority_what: &'static str,
+) -> IoError {
+    if matches!(&agreement, IoError::SizeLimit { what } if *what == priority_what) {
         agreement
     } else {
         local_error.unwrap_or(agreement)
     }
+}
+
+/// Applies the local-byte-limit priority rule to the `phase` agreement.
+pub(crate) fn mpi_preparation_error(local_error: Option<IoError>, agreement: IoError) -> IoError {
+    mpi_preparation_error_with(local_error, agreement, MPI_LOCAL_BYTE_LIMIT_WHAT)
 }
 
 /// Native phases for one record payload and commit-marker write.

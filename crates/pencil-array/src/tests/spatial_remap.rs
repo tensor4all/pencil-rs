@@ -1,8 +1,22 @@
 use super::{
     OwnerRoutes, RequestRoute, SpatialRemapError, SpatialRemapPlan, affine_coordinate,
-    local_coordinate, partition_owner, payload_layout, receive_layout, validate_partition_layout,
+    partition_owner, payload_layout, receive_layout, validate_partition_layout,
 };
 use mpi::Count;
+
+fn memory_offset_to_logical<const N: usize, const M: usize>(
+    pencil: &crate::Pencil<N, M>,
+    memory_linear: usize,
+) -> [usize; N] {
+    let memory_shape = pencil.local_shape_memory();
+    let mut remainder = memory_linear;
+    let mut logical = [0usize; N];
+    for (memory_axis, axis) in pencil.permutation().axes().iter().enumerate() {
+        logical[axis.index()] = remainder % memory_shape[memory_axis];
+        remainder /= memory_shape[memory_axis];
+    }
+    logical
+}
 
 fn count_max() -> usize {
     usize::try_from(Count::MAX).unwrap()
@@ -215,7 +229,7 @@ fn mpi_preflight_failure_preserves_all_plan_state() {
     let mut source_data = Vec::with_capacity(source.local_len() * extra.element_count());
     for extra_index in 0..extra.element_count() {
         for memory_index in 0..source.local_len() {
-            let local = local_coordinate(&source, memory_index).unwrap();
+            let local = memory_offset_to_logical(&source, memory_index);
             let global = [
                 source.local_ranges()[0].start + local[0],
                 source.local_ranges()[1].start + local[1],
@@ -231,7 +245,7 @@ fn mpi_preflight_failure_preserves_all_plan_state() {
     let verify_oracle = |actual: &[i64]| {
         for extra_index in 0..extra.element_count() {
             for memory_index in 0..destination.local_len() {
-                let local = local_coordinate(&destination, memory_index).unwrap();
+                let local = memory_offset_to_logical(&destination, memory_index);
                 let destination_global = [
                     destination.local_ranges()[0].start + local[0],
                     destination.local_ranges()[1].start + local[1],

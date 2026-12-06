@@ -52,23 +52,21 @@ where
         output.pencil(),
         output.extra_shape().dimensions(),
     )?;
-    let (plan, (left_dims, left_strides)) =
+    let (plan, left_strides) =
         OutputPlan::new(&left, output.pencil(), output.extra_shape().dimensions())?;
-    let (right_dims, right_strides) = plan.input(output.pencil(), &right)?;
+    let right_strides = plan.input(output.pencil(), &right)?;
     if plan.spatial == 0 {
         return Ok(());
     }
     let ls = left.as_slice();
     let rs = right.as_slice();
     let os = output.as_mut_slice();
-    for n in 0..plan.extra_count {
-        let li = broadcast_linear(n, &plan.dims, &left_dims, &left_strides, &plan.strides);
-        let ri = broadcast_linear(n, &plan.dims, &right_dims, &right_strides, &plan.strides);
-        for k in 0..plan.spatial {
-            let i = n * plan.spatial + k;
-            os[i] = f(&ls[li * plan.spatial + k], &rs[ri * plan.spatial + k]);
-        }
-    }
+    for_each_output_point(
+        &plan,
+        &[left_strides, right_strides],
+        &mut [0; 2],
+        |i, k, bases| os[i] = f(&ls[bases[0] + k], &rs[bases[1] + k]),
+    );
     Ok(())
 }
 
@@ -114,22 +112,16 @@ where
         left.pencil(),
         left.extra_shape().dimensions(),
     )?;
-    let (plan, (left_dims, left_strides)) =
-        OutputPlan::new(&left_view, left.pencil(), left.extra_shape().dimensions())?;
-    let (right_dims, right_strides) = plan.input(left.pencil(), &right)?;
+    let (plan, _) = OutputPlan::new(&left_view, left.pencil(), left.extra_shape().dimensions())?;
+    let right_strides = plan.input(left.pencil(), &right)?;
     if plan.spatial == 0 {
         return Ok(());
     }
     let rs = right.as_slice();
     let os = left.as_mut_slice();
-    for n in 0..plan.extra_count {
-        let li = broadcast_linear(n, &plan.dims, &left_dims, &left_strides, &plan.strides);
-        let ri = broadcast_linear(n, &plan.dims, &right_dims, &right_strides, &plan.strides);
-        for k in 0..plan.spatial {
-            let i = n * plan.spatial + k;
-            os[i] = f(&os[li * plan.spatial + k], &rs[ri * plan.spatial + k]);
-        }
-    }
+    for_each_output_point(&plan, &[right_strides], &mut [0], |i, k, bases| {
+        os[i] = f(&os[i], &rs[bases[0] + k]);
+    });
     Ok(())
 }
 fn strides(dims: &[usize]) -> Result<Vec<usize>, PointwiseError> {
@@ -209,6 +201,23 @@ fn broadcast_linear(
         .zip(strides)
         .map(|(i, s)| i * s)
         .sum()
+}
+
+fn for_each_output_point(
+    plan: &OutputPlan,
+    inputs: &[InputStrides],
+    bases: &mut [usize],
+    mut visit: impl FnMut(usize, usize, &[usize]),
+) {
+    assert_eq!(bases.len(), inputs.len());
+    for n in 0..plan.extra_count {
+        for ((dims, strides), base) in inputs.iter().zip(bases.iter_mut()) {
+            *base = broadcast_linear(n, &plan.dims, dims, strides, &plan.strides) * plan.spatial;
+        }
+        for k in 0..plan.spatial {
+            visit(n * plan.spatial + k, k, bases);
+        }
+    }
 }
 
 /// Validation errors for three-input and runtime-sized pointwise operations.
@@ -375,21 +384,15 @@ where
             required: inputs.len(),
         })
     })?;
+    base_offsets.resize(inputs.len(), 0);
     let os = output.as_mut_slice();
-    for out_linear in 0..plan.extra_count {
-        base_offsets.clear();
-        for (dims, strides) in &input_strides {
-            let linear = broadcast_linear(out_linear, &plan.dims, dims, strides, &plan.strides);
-            base_offsets.push(linear * plan.spatial);
+    for_each_output_point(&plan, &input_strides, &mut base_offsets, |i, k, bases| {
+        refs.clear();
+        for (input, offset) in inputs.iter().zip(bases) {
+            refs.push(&input.as_slice()[offset + k]);
         }
-        for k in 0..plan.spatial {
-            refs.clear();
-            for (input, offset) in inputs.iter().zip(&base_offsets) {
-                refs.push(&input.as_slice()[offset + k]);
-            }
-            os[out_linear * plan.spatial + k] = f(&refs);
-        }
-    }
+        os[i] = f(&refs);
+    });
     Ok(())
 }
 
@@ -442,23 +445,15 @@ where
             required: inputs.len(),
         })
     })?;
+    base_offsets.resize(inputs.len(), 0);
     let os = left.as_mut_slice();
-    for out_linear in 0..plan.extra_count {
-        base_offsets.clear();
-        for (dims, strides) in &input_strides {
-            let linear = broadcast_linear(out_linear, &plan.dims, dims, strides, &plan.strides);
-            base_offsets.push(linear * plan.spatial);
+    for_each_output_point(&plan, &input_strides, &mut base_offsets, |i, k, bases| {
+        refs.clear();
+        for (input, offset) in inputs.iter().zip(bases) {
+            refs.push(&input.as_slice()[offset + k]);
         }
-        for k in 0..plan.spatial {
-            refs.clear();
-            for (input, offset) in inputs.iter().zip(&base_offsets) {
-                refs.push(&input.as_slice()[offset + k]);
-            }
-            let i = out_linear * plan.spatial + k;
-            let value = f(&os[i], &refs);
-            os[i] = value;
-        }
-    }
+        os[i] = f(&os[i], &refs);
+    });
     Ok(())
 }
 
@@ -494,14 +489,12 @@ pub fn pointwise3_views<A, B, C, U, F, const N: usize, const M: usize>(
 where
     F: FnMut(&A, &B, &C) -> U,
 {
-    let (plan, first_plan) =
-        OutputPlan::new(&a, output.pencil(), output.extra_shape().dimensions())
-            .map_err(|source| MultiInputError::Input { index: 0, source })?;
-    let (a_dims, a_strides) = first_plan;
-    let (b_dims, b_strides) = plan
+    let (plan, a_strides) = OutputPlan::new(&a, output.pencil(), output.extra_shape().dimensions())
+        .map_err(|source| MultiInputError::Input { index: 0, source })?;
+    let b_strides = plan
         .input(output.pencil(), &b)
         .map_err(|source| MultiInputError::Input { index: 1, source })?;
-    let (c_dims, c_strides) = plan
+    let c_strides = plan
         .input(output.pencil(), &c)
         .map_err(|source| MultiInputError::Input { index: 2, source })?;
     if plan.spatial == 0 {
@@ -513,18 +506,12 @@ where
         c.as_slice(),
         output.as_mut_slice(),
     );
-    for n in 0..plan.extra_count {
-        let ai = broadcast_linear(n, &plan.dims, &a_dims, &a_strides, &plan.strides);
-        let bi = broadcast_linear(n, &plan.dims, &b_dims, &b_strides, &plan.strides);
-        let ci = broadcast_linear(n, &plan.dims, &c_dims, &c_strides, &plan.strides);
-        for k in 0..plan.spatial {
-            os[n * plan.spatial + k] = f(
-                &as_[ai * plan.spatial + k],
-                &bs_[bi * plan.spatial + k],
-                &cs_[ci * plan.spatial + k],
-            );
-        }
-    }
+    for_each_output_point(
+        &plan,
+        &[a_strides, b_strides, c_strides],
+        &mut [0; 3],
+        |i, k, bases| os[i] = f(&as_[bases[0] + k], &bs_[bases[1] + k], &cs_[bases[2] + k]),
+    );
     Ok(())
 }
 
@@ -552,10 +539,9 @@ pub fn pointwise3_in_place_views<A, B, C, F, const N: usize, const M: usize>(
 where
     F: FnMut(&A, &B, &C) -> A,
 {
-    let (plan, first_plan) = OutputPlan::new(&b, left.pencil(), left.extra_shape().dimensions())
+    let (plan, b_strides) = OutputPlan::new(&b, left.pencil(), left.extra_shape().dimensions())
         .map_err(|source| MultiInputError::Input { index: 1, source })?;
-    let (b_dims, b_strides) = first_plan;
-    let (c_dims, c_strides) = plan
+    let c_strides = plan
         .input(left.pencil(), &c)
         .map_err(|source| MultiInputError::Input { index: 2, source })?;
     if plan.spatial == 0 {
@@ -564,18 +550,14 @@ where
     let bs = b.as_slice();
     let cs = c.as_slice();
     let os = left.as_mut_slice();
-    for n in 0..plan.extra_count {
-        let bi = broadcast_linear(n, &plan.dims, &b_dims, &b_strides, &plan.strides);
-        let ci = broadcast_linear(n, &plan.dims, &c_dims, &c_strides, &plan.strides);
-        for k in 0..plan.spatial {
-            let i = n * plan.spatial + k;
-            os[i] = f(
-                &os[i],
-                &bs[bi * plan.spatial + k],
-                &cs[ci * plan.spatial + k],
-            );
-        }
-    }
+    for_each_output_point(
+        &plan,
+        &[b_strides, c_strides],
+        &mut [0; 2],
+        |i, k, bases| {
+            os[i] = f(&os[i], &bs[bases[0] + k], &cs[bases[1] + k]);
+        },
+    );
     Ok(())
 }
 

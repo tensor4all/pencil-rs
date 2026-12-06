@@ -711,6 +711,13 @@ fn serial_hdf5_contract() {
         (&[0, 4][..], &[][..]),
         (&[2, 0][..], &[2, 3][..]),
         (&[2, 4][..], &[0, 3][..]),
+        (&[0][..], &[i32::MAX as usize, i32::MAX as usize, 5][..]),
+        (
+            &[i32::MAX as usize, i32::MAX as usize, 0][..],
+            &[i32::MAX as usize, i32::MAX as usize, 5][..],
+        ),
+        (&[5][..], &[i32::MAX as usize, i32::MAX as usize, 0][..]),
+        (&[usize::MAX / 2][..], &[3, 0][..]),
     ]
     .into_iter()
     .enumerate()
@@ -752,6 +759,21 @@ fn serial_hdf5_contract() {
         assert!(!invalid.exists());
         rejected(&base, global, extra, &mut [nan]);
     }
+    let error = write_hdf5_serial(
+        &invalid,
+        &[i32::MAX as usize, i32::MAX as usize, 5],
+        &[0],
+        &[] as &[u8],
+    )
+    .unwrap_err();
+    assert!(matches!(error, IoError::SizeLimit { .. }));
+    assert!(!invalid.exists());
+    rejected::<f64>(
+        &base,
+        &[i32::MAX as usize, i32::MAX as usize, 5],
+        &[0],
+        &mut [],
+    );
     rejected(&invalid, &[2, 4], &[2, 3], &mut destination);
     rejected(&base, &[4, 2], &[2, 3], &mut destination);
     rejected(&base, &[2, 4], &[3, 2], &mut destination);

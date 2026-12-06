@@ -1846,7 +1846,12 @@ fn run_2d_in_place_success(topology: &Arc<MpiTopology<1>>) {
     );
 }
 
-fn run_2d_empty_partition_success(topology: &Arc<MpiTopology<1>>) {
+/// `convert` picks the element type. A one-byte type matters because an empty
+/// `Vec<u8>` points at address 1, which Open MPI defines as `MPI_IN_PLACE`.
+fn run_2d_empty_partition_success<T>(topology: &Arc<MpiTopology<1>>, convert: fn(u64) -> T)
+where
+    T: Equivalence + Copy + PartialEq + Debug,
+{
     let source_pencil = Pencil::<2, 1>::new(Arc::clone(topology), [3, 5], [0]).unwrap();
     let destination_pencil = source_pencil.with_decomposition([1]).unwrap();
     let coordinate = topology.local_coords()[0];
@@ -1856,23 +1861,35 @@ fn run_2d_empty_partition_success(topology: &Arc<MpiTopology<1>>) {
         assert_eq!(source_pencil.local_len(), 0);
         assert!(destination_pencil.local_len() > 0);
     }
-    let source = fill_2d_scalar(Arc::clone(&source_pencil), 0);
+    let source = PencilArray::from_vec(
+        Arc::clone(&source_pencil),
+        ExtraShape::scalar(),
+        fill_2d_scalar(Arc::clone(&source_pencil), 0)
+            .as_slice()
+            .iter()
+            .map(|&value| convert(value))
+            .collect(),
+    )
+    .unwrap();
     let source_before = source.as_slice().to_vec();
-    let mut expected =
-        PencilArray::from_elem(Arc::clone(&destination_pencil), ExtraShape::scalar(), 0_u64)
-            .unwrap();
+    let mut expected = PencilArray::from_elem(
+        Arc::clone(&destination_pencil),
+        ExtraShape::scalar(),
+        convert(0),
+    )
+    .unwrap();
     let plan =
         AllToAllvTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
             .unwrap();
     let mut out_workspace = AllToAllvTransposeWorkspace::from_vecs(
         vec![
-            0_u64;
+            convert(0);
             plan.workspace_requirements(&ExtraShape::scalar())
                 .unwrap()
                 .send_len
         ],
         vec![
-            0_u64;
+            convert(0);
             plan.workspace_requirements(&ExtraShape::scalar())
                 .unwrap()
                 .receive_len
@@ -1886,17 +1903,17 @@ fn run_2d_empty_partition_success(topology: &Arc<MpiTopology<1>>) {
         Arc::clone(&destination_pencil),
         ExtraShape::scalar(),
         &source,
-        u64::MAX,
+        convert(u64::MAX),
     );
     let mut in_workspace = AllToAllvTransposeWorkspace::from_vecs(
         vec![
-            0_u64;
+            convert(0);
             plan.workspace_requirements(&ExtraShape::scalar())
                 .unwrap()
                 .send_len
         ],
         vec![
-            0_u64;
+            convert(0);
             plan.workspace_requirements(&ExtraShape::scalar())
                 .unwrap()
                 .receive_len
@@ -1911,14 +1928,14 @@ fn run_2d_empty_partition_success(topology: &Arc<MpiTopology<1>>) {
             .unwrap();
     let mut reverse_workspace = AllToAllvTransposeWorkspace::from_vecs(
         vec![
-            0_u64;
+            convert(0);
             reverse
                 .workspace_requirements(&ExtraShape::scalar())
                 .unwrap()
                 .send_len
         ],
         vec![
-            0_u64;
+            convert(0);
             reverse
                 .workspace_requirements(&ExtraShape::scalar())
                 .unwrap()
@@ -2260,7 +2277,8 @@ fn alltoallv_transpose_integration() {
     run_3d_point_to_point_success(&topology_2d, [2, 0], [2, 1], value_3d_f64, 0.0_f64);
     run_3d_point_to_point_success(&topology_2d, [0, 2], [1, 2], value_3d_f64, 0.0_f64);
     run_2d_in_place_success(&topology_1d);
-    run_2d_empty_partition_success(&topology_1d);
+    run_2d_empty_partition_success(&topology_1d, |value| value);
+    run_2d_empty_partition_success(&topology_1d, |value| value as u8);
     run_3d_in_place_success(&topology_2d);
     run_3d_tail_check(&topology_2d);
     #[cfg(target_pointer_width = "64")]

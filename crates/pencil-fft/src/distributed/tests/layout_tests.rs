@@ -989,6 +989,142 @@ fn mixed_in_place_error_cases(topology: &Arc<MpiTopology<1>>) {
         reverse_detach_array.complex_view(),
         Err(MixedError::Fft(FftError::Array(ArrayError::Poisoned)))
     ));
+
+    let mut odd_array = r2c_plan.allocate_in_place().unwrap();
+    odd_array.real_view_mut().unwrap().as_mut_slice().fill(7.0);
+    let odd_snapshot = odd_array.real_view().unwrap().as_slice().to_vec();
+    super::mixed::force_odd_real_capacity_for_r2c_test(&mut odd_array);
+    let odd_pointer = odd_array.real_view().unwrap().as_slice().as_ptr();
+    let mut odd_workspace = r2c_plan.allocate_in_place_workspace().unwrap();
+    let odd_workspace_snapshot = format!("{odd_workspace:?}");
+    assert!(matches!(
+        r2c_plan.forward_in_place(&mut odd_array, &mut odd_workspace),
+        Err(MixedError::Fft(FftError::StorageLayoutMismatch))
+    ));
+    assert_eq!(odd_array.state(), R2cState::RealInput);
+    assert_eq!(odd_array.real_view().unwrap().as_slice(), odd_snapshot);
+    assert_eq!(
+        odd_array.real_view().unwrap().as_slice().as_ptr(),
+        odd_pointer
+    );
+    assert_eq!(format!("{odd_workspace:?}"), odd_workspace_snapshot);
+
+    for permute_dims in [true, false] {
+        let layout = DistributedLayout {
+            transpose_method: TransposeMethod::AllToAllv,
+            permute_dims,
+        };
+        for extra in [ExtraShape::scalar(), ExtraShape::new([0]).unwrap()] {
+            let r2c_case = R2cPlan::<f64, 2, 1>::from_shape_with_selection_and_layout(
+                Arc::clone(topology),
+                [3, 4],
+                extra.clone(),
+                AxisSelection::from_indices([1]).unwrap(),
+                layout,
+            )
+            .unwrap();
+            let mixed_case = MixedR2cPlan::<f64, 2, 1>::from_shape_with_layout(
+                Arc::clone(topology),
+                [3, 4],
+                extra.clone(),
+                [AxisTransform::None, AxisTransform::Rfft],
+                layout,
+            )
+            .unwrap();
+            let mut r2c_ip = r2c_case.allocate_in_place().unwrap();
+            let mut r2c_ws = r2c_case.allocate_in_place_workspace().unwrap();
+            let mut mixed_ip = mixed_case.allocate_in_place().unwrap();
+            let mut mixed_ws = mixed_case.allocate_in_place_workspace().unwrap();
+            if extra == ExtraShape::scalar() {
+                assert_eq!(
+                    r2c_ip.storage_capacity_bytes(),
+                    Some(if permute_dims { 144 } else { 192 })
+                );
+            }
+            assert_eq!(
+                r2c_ip.storage_capacity_bytes(),
+                mixed_ip.storage_capacity_bytes()
+            );
+            for (index, slot) in r2c_ip
+                .real_view_mut()
+                .unwrap()
+                .as_mut_slice()
+                .iter_mut()
+                .enumerate()
+            {
+                *slot = (index as f64) * 0.5 + 1.0;
+            }
+            let expected_real = r2c_ip.real_view().unwrap().as_slice().to_vec();
+            mixed_ip
+                .real_view_mut()
+                .unwrap()
+                .as_mut_slice()
+                .copy_from_slice(&expected_real);
+            r2c_case.forward_in_place(&mut r2c_ip, &mut r2c_ws).unwrap();
+            mixed_case
+                .forward_in_place(&mut mixed_ip, &mut mixed_ws)
+                .unwrap();
+            assert_eq!(
+                r2c_ip.storage_capacity_bytes(),
+                mixed_ip.storage_capacity_bytes()
+            );
+            assert_eq!(
+                r2c_ip.complex_view().unwrap().as_slice(),
+                mixed_ip.complex_view().unwrap().as_slice()
+            );
+            r2c_case.inverse_in_place(&mut r2c_ip, &mut r2c_ws).unwrap();
+            mixed_case
+                .inverse_in_place(&mut mixed_ip, &mut mixed_ws)
+                .unwrap();
+            assert_eq!(
+                r2c_ip.storage_capacity_bytes(),
+                mixed_ip.storage_capacity_bytes()
+            );
+            for (actual, expected) in mixed_ip
+                .real_view()
+                .unwrap()
+                .as_slice()
+                .iter()
+                .zip(&expected_real)
+            {
+                assert!((actual - expected).abs() < 1e-12);
+            }
+        }
+    }
+
+    let alltoallv_identity = MixedC2cPlan::<f64, 2, 1>::from_shape(
+        Arc::clone(topology),
+        [2, 3],
+        ExtraShape::scalar(),
+        [AxisTransform::None, AxisTransform::None],
+    )
+    .unwrap();
+    let identity_mixed = MixedC2cPlan::<f64, 2, 1>::from_shape_with_method(
+        Arc::clone(topology),
+        [2, 3],
+        ExtraShape::scalar(),
+        [AxisTransform::None, AxisTransform::None],
+        TransposeMethod::PointToPoint,
+    )
+    .unwrap();
+    let mut id_src = identity_mixed.allocate_input().unwrap();
+    id_src.as_mut_slice().fill(Complex::new(3.5, -1.25));
+    let mut id_dst = identity_mixed.allocate_output().unwrap();
+    let mut alltoallv_ws = alltoallv_identity.allocate_workspace().unwrap();
+    assert!(matches!(
+        alltoallv_identity.forward_with_overlap(&id_src, &mut id_dst, &mut alltoallv_ws),
+        Err(FftOverlapError::UnsupportedTransport)
+    ));
+    let mut id_ws = identity_mixed.allocate_workspace().unwrap();
+    identity_mixed
+        .forward_with_overlap(&id_src, &mut id_dst, &mut id_ws)
+        .unwrap();
+    assert_eq!(id_dst.as_slice(), id_src.as_slice());
+    id_dst.as_mut_slice().fill(Complex::new(0.0, 0.0));
+    identity_mixed
+        .inverse_with_overlap(&id_src, &mut id_dst, &mut id_ws)
+        .unwrap();
+    assert_eq!(id_dst.as_slice(), id_src.as_slice());
 }
 
 fn assert_transition_method(plan: &C2cPlan<f64, 2, 1>, method: TransposeMethod) {

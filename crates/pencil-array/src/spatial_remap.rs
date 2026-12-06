@@ -705,16 +705,9 @@ fn build_owner_routes<const N: usize, const M: usize>(
             destination_offset,
         });
     }
-    entries.sort_unstable_by(|left, right| {
-        left.owner.cmp(&right.owner).then_with(|| {
-            local_logical_order(destination, left.destination_offset)
-                .expect("validated destination offset")
-                .cmp(
-                    &local_logical_order(destination, right.destination_offset)
-                        .expect("validated destination offset"),
-                )
-        })
-    });
+    // Destination offsets are unique, so the unstable sort is deterministic and
+    // needs no scratch allocation.
+    entries.sort_unstable_by_key(|entry| (entry.owner, entry.destination_offset));
 
     let mut owner_counts = filled_vec(rank_count, 0usize, "owner request counts")?;
     for entry in &entries {
@@ -746,42 +739,6 @@ fn build_owner_routes<const N: usize, const M: usize>(
         counts,
         displacements,
     })
-}
-
-fn local_logical_order<const N: usize, const M: usize>(
-    pencil: &Pencil<N, M>,
-    memory_linear: usize,
-) -> Result<usize, SpatialRemapError> {
-    let local = local_coordinate(pencil, memory_linear)?;
-    column_major_offset(&pencil.local_shape_logical(), &local)
-        .map_err(|_| SpatialRemapError::StructuralInconsistency)
-}
-
-fn local_coordinate<const N: usize, const M: usize>(
-    pencil: &Pencil<N, M>,
-    memory_linear: usize,
-) -> Result<[usize; N], SpatialRemapError> {
-    if memory_linear >= pencil.local_len() {
-        return Err(SpatialRemapError::StructuralInconsistency);
-    }
-    let memory_shape = pencil.local_shape_memory();
-    let mut remainder = memory_linear;
-    let mut memory_coordinate = [0usize; N];
-    for axis in 0..N {
-        if memory_shape[axis] == 0 {
-            return Err(SpatialRemapError::StructuralInconsistency);
-        }
-        memory_coordinate[axis] = remainder % memory_shape[axis];
-        remainder /= memory_shape[axis];
-    }
-    if remainder != 0 {
-        return Err(SpatialRemapError::StructuralInconsistency);
-    }
-    let mut logical = [0usize; N];
-    for (memory_axis, axis) in pencil.permutation().axes().iter().enumerate() {
-        logical[axis.index()] = memory_coordinate[memory_axis];
-    }
-    Ok(logical)
 }
 
 fn local_logical_coordinate<const N: usize, const M: usize>(

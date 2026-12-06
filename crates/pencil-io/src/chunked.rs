@@ -35,6 +35,9 @@ fn word(b: &[u8], i: usize) -> Result<usize, IoError> {
     usize::try_from(u64::from_le_bytes(v.try_into().unwrap())).map_err(|_| invalid())
 }
 fn product(v: &[usize]) -> Result<usize, IoError> {
+    if v.contains(&0) {
+        return Ok(0);
+    }
     v.iter()
         .try_fold(1usize, |a, &b| a.checked_mul(b).ok_or_else(invalid))
 }

@@ -1002,89 +1002,138 @@ where
     gather_layout(view, root)
 }
 
+macro_rules! reduction_methods {
+    ($receiver:ty, |$this:ident| $view:expr) => {
+        impl<T, const N: usize, const M: usize> $receiver {
+            /// See [`global_sum`].
+            pub fn global_sum(&self) -> Result<T, CollectiveError>
+            where
+                T: SupportedScalar,
+            {
+                let $this = self;
+                global_sum($view)
+            }
+
+            /// See [`global_min`].
+            pub fn global_min(&self) -> Result<Option<T>, CollectiveError>
+            where
+                T: OrderedScalar,
+            {
+                let $this = self;
+                global_min($view)
+            }
+
+            /// See [`global_max`].
+            pub fn global_max(&self) -> Result<Option<T>, CollectiveError>
+            where
+                T: OrderedScalar,
+            {
+                let $this = self;
+                global_max($view)
+            }
+
+            /// See [`l2_norm`].
+            pub fn l2_norm(&self) -> Result<T::Norm, CollectiveError>
+            where
+                T: SupportedScalar,
+            {
+                let $this = self;
+                l2_norm($view)
+            }
+
+            /// See [`any`].
+            pub fn any(&self) -> Result<bool, CollectiveError>
+            where
+                T: TruthValue,
+            {
+                let $this = self;
+                any($view)
+            }
+
+            /// See [`all`].
+            pub fn all(&self) -> Result<bool, CollectiveError>
+            where
+                T: TruthValue,
+            {
+                let $this = self;
+                all($view)
+            }
+
+            /// See [`any_by`].
+            pub fn any_by<F>(&self, predicate: F) -> Result<bool, CollectiveError>
+            where
+                F: FnMut(&T) -> bool,
+            {
+                let $this = self;
+                any_by($view, predicate)
+            }
+
+            /// See [`all_by`].
+            pub fn all_by<F>(&self, predicate: F) -> Result<bool, CollectiveError>
+            where
+                F: FnMut(&T) -> bool,
+            {
+                let $this = self;
+                all_by($view, predicate)
+            }
+
+            /// See [`sum_by`].
+            pub fn sum_by<U, F>(&self, f: F) -> Result<U, CollectiveError>
+            where
+                U: SupportedScalar,
+                F: FnMut(&T) -> U,
+            {
+                let $this = self;
+                sum_by($view, f)
+            }
+
+            /// See [`norm_by`].
+            pub fn norm_by<U, F>(&self, f: F) -> Result<U::Norm, CollectiveError>
+            where
+                U: SupportedScalar,
+                F: FnMut(&T) -> U,
+            {
+                let $this = self;
+                norm_by($view, f)
+            }
+
+            /// See [`min_by`].
+            pub fn min_by<U, F>(&self, f: F) -> Result<Option<U>, CollectiveError>
+            where
+                U: OrderedScalar,
+                F: FnMut(&T) -> U,
+            {
+                let $this = self;
+                min_by($view, f)
+            }
+
+            /// See [`max_by`].
+            pub fn max_by<U, F>(&self, f: F) -> Result<Option<U>, CollectiveError>
+            where
+                U: OrderedScalar,
+                F: FnMut(&T) -> U,
+            {
+                let $this = self;
+                max_by($view, f)
+            }
+
+            /// See [`gather`].
+            pub fn gather<R>(&self, root: R) -> Result<Option<Vec<T>>, CollectiveError>
+            where
+                T: Copy + Equivalence,
+                R: TryInto<usize> + Copy,
+            {
+                let $this = self;
+                gather($view, root)
+            }
+        }
+    };
+}
+
+reduction_methods!(PencilArrayView<'_, T, N, M>, |view| view);
+reduction_methods!(PencilArray<T, N, M>, |array| &array.view());
+
 impl<T, const N: usize, const M: usize> PencilArrayView<'_, T, N, M> {
-    /// See [`global_sum`].
-    pub fn global_sum(&self) -> Result<T, CollectiveError>
-    where
-        T: SupportedScalar,
-    {
-        global_sum(self)
-    }
-
-    /// See [`global_min`].
-    pub fn global_min(&self) -> Result<Option<T>, CollectiveError>
-    where
-        T: OrderedScalar,
-    {
-        global_min(self)
-    }
-
-    /// See [`global_max`].
-    pub fn global_max(&self) -> Result<Option<T>, CollectiveError>
-    where
-        T: OrderedScalar,
-    {
-        global_max(self)
-    }
-
-    /// See [`l2_norm`].
-    pub fn l2_norm(&self) -> Result<T::Norm, CollectiveError>
-    where
-        T: SupportedScalar,
-    {
-        l2_norm(self)
-    }
-
-    /// See [`any`].
-    pub fn any(&self) -> Result<bool, CollectiveError>
-    where
-        T: TruthValue,
-    {
-        any(self)
-    }
-
-    /// See [`all`].
-    pub fn all(&self) -> Result<bool, CollectiveError>
-    where
-        T: TruthValue,
-    {
-        all(self)
-    }
-
-    /// See [`any_by`].
-    pub fn any_by<F>(&self, predicate: F) -> Result<bool, CollectiveError>
-    where
-        F: FnMut(&T) -> bool,
-    {
-        any_by(self, predicate)
-    }
-
-    /// See [`all_by`].
-    pub fn all_by<F>(&self, predicate: F) -> Result<bool, CollectiveError>
-    where
-        F: FnMut(&T) -> bool,
-    {
-        all_by(self, predicate)
-    }
-
-    /// See [`sum_by`].
-    pub fn sum_by<U, F>(&self, f: F) -> Result<U, CollectiveError>
-    where
-        U: SupportedScalar,
-        F: FnMut(&T) -> U,
-    {
-        sum_by(self, f)
-    }
-
-    /// See [`norm_by`].
-    pub fn norm_by<U, F>(&self, f: F) -> Result<U::Norm, CollectiveError>
-    where
-        U: SupportedScalar,
-        F: FnMut(&T) -> U,
-    {
-        norm_by(self, f)
-    }
-
     /// See [`map_reduce3`].
     pub fn map_reduce3<B, D, U, F, R>(
         &self,
@@ -1125,118 +1174,9 @@ impl<T, const N: usize, const M: usize> PencilArrayView<'_, T, N, M> {
     {
         map_reduce2(self, right, neutral, map, reduce)
     }
-
-    /// See [`min_by`].
-    pub fn min_by<U, F>(&self, f: F) -> Result<Option<U>, CollectiveError>
-    where
-        U: OrderedScalar,
-        F: FnMut(&T) -> U,
-    {
-        min_by(self, f)
-    }
-
-    /// See [`max_by`].
-    pub fn max_by<U, F>(&self, f: F) -> Result<Option<U>, CollectiveError>
-    where
-        U: OrderedScalar,
-        F: FnMut(&T) -> U,
-    {
-        max_by(self, f)
-    }
-
-    /// See [`gather`].
-    pub fn gather<R>(&self, root: R) -> Result<Option<Vec<T>>, CollectiveError>
-    where
-        T: Copy + Equivalence,
-        R: TryInto<usize> + Copy,
-    {
-        gather(self, root)
-    }
 }
 
 impl<T, const N: usize, const M: usize> PencilArray<T, N, M> {
-    /// See [`global_sum`].
-    pub fn global_sum(&self) -> Result<T, CollectiveError>
-    where
-        T: SupportedScalar,
-    {
-        global_sum(&self.view())
-    }
-
-    /// See [`global_min`].
-    pub fn global_min(&self) -> Result<Option<T>, CollectiveError>
-    where
-        T: OrderedScalar,
-    {
-        global_min(&self.view())
-    }
-
-    /// See [`global_max`].
-    pub fn global_max(&self) -> Result<Option<T>, CollectiveError>
-    where
-        T: OrderedScalar,
-    {
-        global_max(&self.view())
-    }
-
-    /// See [`l2_norm`].
-    pub fn l2_norm(&self) -> Result<T::Norm, CollectiveError>
-    where
-        T: SupportedScalar,
-    {
-        l2_norm(&self.view())
-    }
-
-    /// See [`any`].
-    pub fn any(&self) -> Result<bool, CollectiveError>
-    where
-        T: TruthValue,
-    {
-        any(&self.view())
-    }
-
-    /// See [`all`].
-    pub fn all(&self) -> Result<bool, CollectiveError>
-    where
-        T: TruthValue,
-    {
-        all(&self.view())
-    }
-
-    /// See [`any_by`].
-    pub fn any_by<F>(&self, predicate: F) -> Result<bool, CollectiveError>
-    where
-        F: FnMut(&T) -> bool,
-    {
-        any_by(&self.view(), predicate)
-    }
-
-    /// See [`all_by`].
-    pub fn all_by<F>(&self, predicate: F) -> Result<bool, CollectiveError>
-    where
-        F: FnMut(&T) -> bool,
-    {
-        all_by(&self.view(), predicate)
-    }
-
-    /// See [`sum_by`].
-    pub fn sum_by<U, F>(&self, f: F) -> Result<U, CollectiveError>
-    where
-        U: SupportedScalar,
-        F: FnMut(&T) -> U,
-    {
-        sum_by(&self.view(), f)
-    }
-
-    /// See [`norm_by`].
-    pub fn norm_by<U, F>(&self, f: F) -> Result<U::Norm, CollectiveError>
-    where
-        U: SupportedScalar,
-        F: FnMut(&T) -> U,
-    {
-        norm_by(&self.view(), f)
-    }
-
     /// See [`map_reduce3`].
     pub fn map_reduce3<B, D, U, F, R>(
         &self,
@@ -1276,15 +1216,6 @@ impl<T, const N: usize, const M: usize> PencilArray<T, N, M> {
         R: FnMut(U, U) -> U,
     {
         map_reduce2(&self.view(), &right.view(), neutral, map, reduce)
-    }
-
-    /// See [`gather`].
-    pub fn gather<R>(&self, root: R) -> Result<Option<Vec<T>>, CollectiveError>
-    where
-        T: Copy + Equivalence,
-        R: TryInto<usize> + Copy,
-    {
-        gather(&self.view(), root)
     }
 }
 
@@ -1691,15 +1622,14 @@ fn for_each_many<'v, T, F, const N: usize, const M: usize>(
         // The broadcast index does not depend on the spatial index, so each
         // input's base offset is computed once and the inner loop only adds.
         p.offsets.clear();
-        for (q, input) in inputs.iter().enumerate() {
-            let mut i = 0;
-            for axis in 0..p.shape.len() {
-                let x = (linear / p.output_strides[axis]) % p.shape[axis];
+        p.offsets.resize(inputs.len(), 0);
+        for axis in 0..p.shape.len() {
+            let x = (linear / p.output_strides[axis]) % p.shape[axis];
+            for (q, input) in inputs.iter().enumerate() {
                 if input.extra_shape().dimensions()[axis] != 1 {
-                    i += x * p.strides[q][axis];
+                    p.offsets[q] += x * p.strides[q][axis] * p.spatial;
                 }
             }
-            p.offsets.push(i * p.spatial);
         }
         for k in 0..p.spatial {
             refs.clear();
