@@ -4,7 +4,7 @@ use thiserror::Error;
 
 use crate::{
     ArrayError, ManyPencilArray, Pencil, PencilArrayView, PencilArrayViewMut,
-    checked::{check_storage_len, local_storage_len, storage_length_mismatch},
+    checked::{check_storage_len, local_storage_len},
     geometry::column_major_offset,
     transpose::TransposeWorkspace,
 };
@@ -76,9 +76,8 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
     /// The arguments must be views whose pencils match the plan's source and
     /// destination layouts, and their [`crate::ExtraShape`] values must be exactly
     /// equal. The view constructors validate their storage lengths. All
-    /// ordinary validation, including checked offset validation, completes
-    /// before the first destination write and returns a
-    /// [`LocalTransposeError`] on failure.
+    /// ordinary validation completes before the first destination write and
+    /// returns a [`LocalTransposeError`] on failure.
     ///
     /// This operation is process-local and noncollective: it does not
     /// communicate with or require any other MPI rank. A panic from `T::clone`
@@ -107,24 +106,12 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
         check_storage_len(required, source.len())?;
         check_storage_len(required, destination.len())?;
 
-        // Resolve every checked offset before borrowing the destination for
-        // writes, so an ordinary validation failure cannot partially write it.
-        for linear in 0..required {
-            let (source_offset, destination_offset) =
-                logical_offsets(self.source.as_ref(), self.destination.as_ref(), linear)?;
-            if source_offset >= source.len() || destination_offset >= destination.len() {
-                return Err(
-                    storage_length_mismatch(required, source.len().min(destination.len())).into(),
-                );
-            }
-        }
-
-        // ponytail: the two-stage checked element-wise path is the baseline; optimize only after measurement.
+        // ponytail: the element-wise path is the baseline; optimize only after measurement.
         let source_storage = source.as_slice();
         let destination_storage = destination.as_mut_slice();
         for linear in 0..required {
             let (source_offset, destination_offset) =
-                logical_offsets(self.source.as_ref(), self.destination.as_ref(), linear)?;
+                logical_offsets(self.source.as_ref(), self.destination.as_ref(), linear);
             destination_storage[destination_offset] = source_storage[source_offset].clone();
         }
 
@@ -170,7 +157,7 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
 
         {
             let source = array.active_view()?;
-            self.validate_source(&source, required)?;
+            check_storage_len(required, source.len())?;
             scratch.clear();
             for value in source.as_slice() {
                 scratch.push(value.clone());
@@ -204,7 +191,7 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
 
         {
             let source = array.active_view()?;
-            self.validate_source(&source, required)?;
+            check_storage_len(required, source.len())?;
             let send = &mut workspace.send_buffer[..required];
             for (slot, value) in send.iter_mut().zip(source.as_slice()) {
                 slot.clone_from(value);
@@ -235,7 +222,7 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
         let storage = guard.storage_mut();
         for linear in 0..required {
             let (source_offset, destination_offset) =
-                logical_offsets(self.source.as_ref(), self.destination.as_ref(), linear)?;
+                logical_offsets(self.source.as_ref(), self.destination.as_ref(), linear);
             storage[destination_offset].clone_from(&staged[source_offset]);
         }
         guard.commit(destination_index)?;
@@ -258,29 +245,16 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
                 .map_err(ArrayError::from)?;
         Ok((destination_index, required))
     }
-
-    fn validate_source<T>(
-        &self,
-        source: &PencilArrayView<'_, T, N, M>,
-        required: usize,
-    ) -> Result<(), LocalTransposeError> {
-        check_storage_len(required, source.len())?;
-        for linear in 0..required {
-            let (source_offset, destination_offset) =
-                logical_offsets(self.source.as_ref(), self.destination.as_ref(), linear)?;
-            if source_offset >= source.len() || destination_offset >= required {
-                return Err(storage_length_mismatch(required, source.len().min(required)).into());
-            }
-        }
-        Ok(())
-    }
 }
 
+/// Maps a logical element index below the plan's storage length to its source
+/// and destination storage offsets. The plan's pencils share one distribution,
+/// so every such index lands inside both buffers.
 fn logical_offsets<const N: usize, const M: usize>(
     source: &Pencil<N, M>,
     destination: &Pencil<N, M>,
     linear: usize,
-) -> Result<(usize, usize), ArrayError> {
+) -> (usize, usize) {
     let local_len = source.local_len();
     let spatial_linear = linear % local_len;
     let extra_linear = linear / local_len;
@@ -298,21 +272,15 @@ fn logical_offsets<const N: usize, const M: usize>(
     let destination_memory_indices = destination.permutation().permute(spatial_indices);
     let source_spatial_offset =
         column_major_offset(&source.local_shape_memory(), &source_memory_indices)
-            .map_err(ArrayError::from)?;
+            .expect("permuted local index lies inside the source memory shape");
     let destination_spatial_offset = column_major_offset(
         &destination.local_shape_memory(),
         &destination_memory_indices,
     )
-    .map_err(ArrayError::from)?;
+    .expect("permuted local index lies inside the destination memory shape");
 
-    let source_offset = extra_linear
-        .checked_mul(source.local_len())
-        .and_then(|base| base.checked_add(source_spatial_offset))
-        .ok_or(ArrayError::Geometry(crate::GeometryError::SizeOverflow))?;
-    let destination_offset = extra_linear
-        .checked_mul(destination.local_len())
-        .and_then(|base| base.checked_add(destination_spatial_offset))
-        .ok_or(ArrayError::Geometry(crate::GeometryError::SizeOverflow))?;
-
-    Ok((source_offset, destination_offset))
+    (
+        extra_linear * source.local_len() + source_spatial_offset,
+        extra_linear * destination.local_len() + destination_spatial_offset,
+    )
 }
