@@ -472,9 +472,6 @@ fn array_refactor_contracts() {
         ));
     }
 
-    // #117: pointwise computes each input's broadcast index once per extra
-    // index, outside the spatial loop. #221: every pointwise operation shares
-    // that one traversal.
     let pointwise_source = production_source(include_str!("../src/pointwise.rs"));
     let traversal_body = function_body(pointwise_source, "for_each_output_point");
     if !broadcast_hoisted_out_of_spatial_loop(traversal_body) {
@@ -482,6 +479,12 @@ fn array_refactor_contracts() {
             "#117: for_each_output_point computes broadcast_linear inside (or without) the spatial loop"
                 .to_string(),
         );
+    }
+    let broadcast_sites = occurrences(pointwise_source, "broadcast_linear(");
+    if broadcast_sites != 2 {
+        failures.push(format!(
+            "#221: broadcast_linear appears at {broadcast_sites} sites (expected its definition and the shared traversal)"
+        ));
     }
     let spatial_loops = occurrences(pointwise_source, "0..plan.spatial");
     if spatial_loops != 1 {
@@ -565,7 +568,6 @@ fn array_refactor_contracts() {
             "#199: pointwise_many_in_place_views must not rebuild the output plan".to_string(),
         );
     }
-    // The shared traversal is the one checked for the hoist above (#117).
     let early_return = in_place_body.find("plan.spatial == 0");
     let traversal = in_place_body.find("for_each_output_point(");
     if traversal.is_none() {
