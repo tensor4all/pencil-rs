@@ -1690,16 +1690,16 @@ fn for_each_many<'v, T, F, const N: usize, const M: usize>(
     for linear in 0..p.extra {
         // The broadcast index does not depend on the spatial index, so each
         // input's base offset is computed once and the inner loop only adds.
+        // Each output coordinate is decoded once and shared by every input.
         p.offsets.clear();
-        for (q, input) in inputs.iter().enumerate() {
-            let mut i = 0;
-            for axis in 0..p.shape.len() {
-                let x = (linear / p.output_strides[axis]) % p.shape[axis];
+        p.offsets.resize(inputs.len(), 0);
+        for axis in 0..p.shape.len() {
+            let x = (linear / p.output_strides[axis]) % p.shape[axis];
+            for (q, input) in inputs.iter().enumerate() {
                 if input.extra_shape().dimensions()[axis] != 1 {
-                    i += x * p.strides[q][axis];
+                    p.offsets[q] += x * p.strides[q][axis] * p.spatial;
                 }
             }
-            p.offsets.push(i * p.spatial);
         }
         for k in 0..p.spatial {
             refs.clear();
