@@ -32,6 +32,12 @@ pub enum LocalC2cNdError {
         /// The supplied number of complex values.
         actual: usize,
     },
+    /// A requested initialized allocation could not be made.
+    #[error("failed to allocate {required} elements")]
+    AllocationFailed {
+        /// The requested number of elements.
+        required: usize,
+    },
     /// The underlying local one-dimensional FFT operation failed.
     #[error("local C2C FFT failed: {0}")]
     Local(#[source] LocalC2cError),
@@ -96,7 +102,17 @@ impl<R: FftReal> LocalC2cNdPlan<R> {
     ///
     /// Axis zero is the fastest-varying dimension. An empty `axes` list is
     /// valid and makes transform calls validated no-ops. Shape and axis
-    /// validation completes before any FFT plans are constructed.
+    /// validation completes before any buffers or FFT plans are constructed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalC2cNdError::InvalidShape`] for an empty shape or a zero
+    /// dimension, [`LocalC2cNdError::SizeOverflow`] when the total element or
+    /// byte count is not addressable, [`LocalC2cNdError::AxisOutOfRange`] or
+    /// [`LocalC2cNdError::DuplicateAxis`] for invalid `axes`,
+    /// [`LocalC2cNdError::AllocationFailed`] when an owned vector or line
+    /// buffer allocation fails, and [`LocalC2cNdError::Local`] if a
+    /// one-dimensional plan rejects its axis length.
     pub fn new_col_major(shape: &[usize], axes: &[usize]) -> Result<Self, LocalC2cNdError> {
         let total_len = validate_shape::<R>(shape)?;
         let rank = shape.len();
@@ -112,27 +128,43 @@ impl<R: FftReal> LocalC2cNdPlan<R> {
             }
         }
 
-        let mut axis_plans = Vec::with_capacity(axes.len());
+        let mut axis_plans = Vec::new();
+        axis_plans.try_reserve_exact(axes.len()).map_err(|_| {
+            LocalC2cNdError::AllocationFailed {
+                required: axes.len(),
+            }
+        })?;
         for &axis in axes {
             let len = shape[axis];
             let stride = shape[..axis].iter().product();
             let outer = total_len / len / stride;
+            let line_in = initialized_vec(len, zero_complex())?;
+            let line_out = initialized_vec(len, zero_complex())?;
             let plan = LocalC2cPlan::new(len).map_err(LocalC2cNdError::Local)?;
+            let scratch = initialized_vec(plan.scratch_len(), zero_complex())?;
             axis_plans.push(AxisPlan {
                 #[cfg(test)]
                 axis,
                 len,
                 stride,
                 outer,
-                line_in: vec![zero_complex(); len],
-                line_out: vec![zero_complex(); len],
-                scratch: vec![zero_complex(); plan.scratch_len()],
+                line_in,
+                line_out,
+                scratch,
                 plan,
             });
         }
 
+        let mut owned_shape = Vec::new();
+        owned_shape.try_reserve_exact(shape.len()).map_err(|_| {
+            LocalC2cNdError::AllocationFailed {
+                required: shape.len(),
+            }
+        })?;
+        owned_shape.extend_from_slice(shape);
+
         Ok(Self {
-            shape: shape.to_vec(),
+            shape: owned_shape,
             total_len,
             axes: axis_plans,
         })
@@ -214,6 +246,15 @@ fn zero_complex<R: FftReal>() -> Complex<R> {
         rustfft::num_traits::Zero::zero(),
         rustfft::num_traits::Zero::zero(),
     )
+}
+
+fn initialized_vec<T: Clone>(length: usize, value: T) -> Result<Vec<T>, LocalC2cNdError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(length)
+        .map_err(|_| LocalC2cNdError::AllocationFailed { required: length })?;
+    values.resize(length, value);
+    Ok(values)
 }
 
 #[cfg(test)]
@@ -625,6 +666,27 @@ mod tests {
             construction_error(&[2, 3], &[0, 1, 1]),
             LocalC2cNdError::DuplicateAxis(1)
         );
+
+        fn assert_large_line_allocation_fails_cleanly<R: FftReal>() {
+            let max_elements = isize::MAX as usize / size_of::<Complex<R>>();
+            assert_eq!(
+                LocalC2cNdPlan::<R>::new_col_major(&[max_elements], &[1]).err(),
+                Some(LocalC2cNdError::AxisOutOfRange { axis: 1, rank: 1 })
+            );
+            assert_eq!(
+                LocalC2cNdPlan::<R>::new_col_major(&[max_elements], &[0, 0]).err(),
+                Some(LocalC2cNdError::DuplicateAxis(0))
+            );
+            #[cfg(target_pointer_width = "64")]
+            assert_eq!(
+                LocalC2cNdPlan::<R>::new_col_major(&[max_elements], &[0]).err(),
+                Some(LocalC2cNdError::AllocationFailed {
+                    required: max_elements,
+                })
+            );
+        }
+        assert_large_line_allocation_fails_cleanly::<f32>();
+        assert_large_line_allocation_fails_cleanly::<f64>();
     }
 
     fn f64_bits(data: &[Complex<f64>]) -> Vec<(u64, u64)> {

@@ -130,6 +130,7 @@ pub enum LocalR2cError {
 pub struct LocalR2cInPlaceArray<R: FftReal> {
     storage: Vec<Complex<R>>,
     real_len: usize,
+    complex_len: usize,
     batch_count: usize,
     state: R2cState,
 }
@@ -139,6 +140,7 @@ impl<R: FftReal> fmt::Debug for LocalR2cInPlaceArray<R> {
         formatter
             .debug_struct("LocalR2cInPlaceArray")
             .field("real_len", &self.real_len)
+            .field("complex_len", &self.complex_len)
             .field("batch_count", &self.batch_count)
             .field("storage_len", &self.storage.len())
             .field("state", &self.state)
@@ -155,7 +157,7 @@ impl<R: FftReal> LocalR2cInPlaceArray<R> {
     /// Borrows the initialized packed real prefix in [`R2cState::RealInput`].
     pub fn real_view(&self) -> Result<&[R], LocalR2cError> {
         self.ensure_state(R2cState::RealInput)?;
-        let length = self.checked_lengths()?.0;
+        let length = self.checked_lengths(false)?.0;
         let storage = cast_slice(&self.storage);
         Ok(&storage[..length])
     }
@@ -164,7 +166,7 @@ impl<R: FftReal> LocalR2cInPlaceArray<R> {
     /// [`R2cState::RealInput`].
     pub fn real_view_mut(&mut self) -> Result<&mut [R], LocalR2cError> {
         self.ensure_state(R2cState::RealInput)?;
-        let length = self.checked_lengths()?.0;
+        let length = self.checked_lengths(false)?.0;
         let storage = cast_slice_mut(&mut self.storage);
         Ok(&mut storage[..length])
     }
@@ -172,7 +174,7 @@ impl<R: FftReal> LocalR2cInPlaceArray<R> {
     /// Borrows the initialized complex prefix in [`R2cState::ComplexOutput`].
     pub fn complex_view(&self) -> Result<&[Complex<R>], LocalR2cError> {
         self.ensure_state(R2cState::ComplexOutput)?;
-        let length = self.checked_lengths()?.1;
+        let length = self.checked_lengths(false)?.1;
         Ok(&self.storage[..length])
     }
 
@@ -180,7 +182,7 @@ impl<R: FftReal> LocalR2cInPlaceArray<R> {
     /// [`R2cState::ComplexOutput`].
     pub fn complex_view_mut(&mut self) -> Result<&mut [Complex<R>], LocalR2cError> {
         self.ensure_state(R2cState::ComplexOutput)?;
-        let length = self.checked_lengths()?.1;
+        let length = self.checked_lengths(false)?.1;
         Ok(&mut self.storage[..length])
     }
 
@@ -194,21 +196,24 @@ impl<R: FftReal> LocalR2cInPlaceArray<R> {
 
     /// Derives the packed value counts and checks that the backing storage
     /// holds exactly the derived complex count.
-    fn checked_lengths(&self) -> Result<(usize, usize), LocalR2cError> {
-        let (real_values, complex_values) = in_place_lengths(self.real_len, self.batch_count)?;
-        self.checked_storage(complex_values)?;
-        Ok((real_values, complex_values))
-    }
-
-    /// Checks that the backing storage holds the already-derived complex count.
-    fn checked_storage(&self, complex_values: usize) -> Result<(), LocalR2cError> {
+    ///
+    /// Plan execution passes `check_addressable = true` so unaddressable batch
+    /// counts fail with [`LocalR2cError::LengthOverflow`] before storage-length
+    /// comparison, while direct views preserve their storage-mismatch check
+    /// order.
+    fn checked_lengths(&self, check_addressable: bool) -> Result<(usize, usize), LocalR2cError> {
+        let (real_values, complex_values) = if check_addressable {
+            checked_in_place_lengths::<R>(self.real_len, self.complex_len, self.batch_count)?
+        } else {
+            in_place_lengths(self.real_len, self.complex_len, self.batch_count)?
+        };
         if self.storage.len() != complex_values {
             return Err(LocalR2cError::StorageLengthMismatch {
                 required: complex_values,
                 actual: self.storage.len(),
             });
         }
-        Ok(())
+        Ok((real_values, complex_values))
     }
 }
 
@@ -370,11 +375,13 @@ impl<R: FftReal> LocalR2cPlan<R> {
         &self,
         batch_count: usize,
     ) -> Result<LocalR2cInPlaceArray<R>, LocalR2cError> {
-        let (_, complex_values) = checked_in_place_lengths::<R>(self.real_len, batch_count)?;
+        let (_, complex_values) =
+            checked_in_place_lengths::<R>(self.real_len, self.complex_len, batch_count)?;
         let storage = initialized_vec(complex_values, Complex::new(R::zero(), R::zero()))?;
         Ok(LocalR2cInPlaceArray {
             storage,
             real_len: self.real_len,
+            complex_len: self.complex_len,
             batch_count,
             state: R2cState::RealInput,
         })
@@ -690,14 +697,13 @@ impl<R: FftReal> LocalR2cPlan<R> {
         expected_state: R2cState,
     ) -> Result<usize, LocalR2cError> {
         array.ensure_state(expected_state)?;
-        if array.real_len != self.real_len {
+        if array.real_len != self.real_len || array.complex_len != self.complex_len {
             return Err(LocalR2cError::ArrayMismatch);
         }
         if workspace.real_len != self.real_len || workspace.complex_len != self.complex_len {
             return Err(LocalR2cError::WorkspaceMismatch);
         }
-        let (_, complex_values) = checked_in_place_lengths::<R>(array.real_len, array.batch_count)?;
-        array.checked_storage(complex_values)?;
+        let (_, complex_values) = array.checked_lengths(true)?;
         self.validate_real_line(workspace.real_line.len())?;
         self.validate_complex_line(workspace.complex_line.len())?;
         self.validate_scratch(workspace.scratch.len())?;
@@ -843,10 +849,13 @@ fn validate_lengths<R: FftReal>(real_len: usize) -> Result<usize, LocalR2cError>
 }
 
 /// Returns the packed real and complex value counts for `batch_count` lines of
-/// `real_len` values, or [`LocalR2cError::LengthOverflow`] when either product
-/// is not representable.
-fn in_place_lengths(real_len: usize, batch_count: usize) -> Result<(usize, usize), LocalR2cError> {
-    let complex_len = real_len / 2 + 1;
+/// `real_len` real and `complex_len` complex values, or
+/// [`LocalR2cError::LengthOverflow`] when either product is not representable.
+fn in_place_lengths(
+    real_len: usize,
+    complex_len: usize,
+    batch_count: usize,
+) -> Result<(usize, usize), LocalR2cError> {
     let real_values = real_len
         .checked_mul(batch_count)
         .ok_or(LocalR2cError::LengthOverflow)?;
@@ -860,9 +869,10 @@ fn in_place_lengths(real_len: usize, batch_count: usize) -> Result<(usize, usize
 /// as real or complex values.
 fn checked_in_place_lengths<R: FftReal>(
     real_len: usize,
+    complex_len: usize,
     batch_count: usize,
 ) -> Result<(usize, usize), LocalR2cError> {
-    let (real_values, complex_values) = in_place_lengths(real_len, batch_count)?;
+    let (real_values, complex_values) = in_place_lengths(real_len, complex_len, batch_count)?;
     validate_addressable(real_values, size_of::<R>())?;
     validate_addressable(complex_values, size_of::<Complex<R>>())?;
     Ok((real_values, complex_values))
@@ -1823,6 +1833,7 @@ mod tests {
         let mut array = LocalR2cInPlaceArray::<f64> {
             storage: Vec::new(),
             real_len: 1,
+            complex_len: 1,
             batch_count,
             state: R2cState::RealInput,
         };
@@ -1842,6 +1853,16 @@ mod tests {
         assert_eq!(
             plan.forward_in_place(&mut array, &mut workspace),
             Err(LocalR2cError::LengthOverflow)
+        );
+
+        let mut valid = plan.allocate_in_place(3).unwrap();
+        assert_eq!(valid.real_view().unwrap().len(), plan.real_len() * 3);
+        plan.forward_in_place(&mut valid, &mut workspace).unwrap();
+        assert_eq!(valid.complex_view().unwrap().len(), plan.complex_len() * 3);
+        valid.complex_len += 1;
+        assert_eq!(
+            plan.inverse_in_place(&mut valid, &mut workspace),
+            Err(LocalR2cError::ArrayMismatch)
         );
     }
 

@@ -217,7 +217,7 @@ pub fn plan_r2c<R: Real>(
     n: usize,
     options: PlanOptions,
 ) -> Result<Arc<dyn RealToComplex<R>>, FftwError> {
-    Ok(Arc::new(RealPlan {
+    Ok(Arc::new(ForwardRealPlan {
         n,
         plan: ffi::Plan::new(n, ffi::Kind::Forward, options)?,
     }))
@@ -226,7 +226,7 @@ pub fn plan_c2r<R: Real>(
     n: usize,
     options: PlanOptions,
 ) -> Result<Arc<dyn ComplexToReal<R>>, FftwError> {
-    Ok(Arc::new(RealPlan {
+    Ok(Arc::new(InverseRealPlan {
         n,
         plan: ffi::Plan::new(n, ffi::Kind::Inverse, options)?,
     }))
@@ -356,9 +356,16 @@ impl<R: Real> Fft<R> for ComplexPlan<R> {
         0
     }
 }
-struct RealPlan<R: Real> {
+struct ForwardRealPlan<R: Real> {
     n: usize,
     plan: ffi::Plan<R>,
+}
+struct InverseRealPlan<R: Real> {
+    n: usize,
+    plan: ffi::Plan<R>,
+}
+const fn half_complex_len(n: usize) -> usize {
+    n / 2 + 1
 }
 fn preflight(i: usize, o: usize, ni: usize, no: usize) -> Result<(), FftError> {
     if i != ni {
@@ -369,9 +376,9 @@ fn preflight(i: usize, o: usize, ni: usize, no: usize) -> Result<(), FftError> {
     }
     Ok(())
 }
-impl<R: Real> RealToComplex<R> for RealPlan<R> {
+impl<R: Real> RealToComplex<R> for ForwardRealPlan<R> {
     fn process(&self, i: &mut [R], o: &mut [Complex<R>]) -> Result<(), FftError> {
-        RealToComplex::process_with_scratch(self, i, o, &mut [])
+        self.process_with_scratch(i, o, &mut [])
     }
     fn process_with_scratch(
         &self,
@@ -379,7 +386,7 @@ impl<R: Real> RealToComplex<R> for RealPlan<R> {
         o: &mut [Complex<R>],
         _: &mut [Complex<R>],
     ) -> Result<(), FftError> {
-        preflight(i.len(), o.len(), self.n, self.n / 2 + 1)?;
+        preflight(i.len(), o.len(), self.n, half_complex_len(self.n))?;
         self.plan.forward(i, o);
         Ok(())
     }
@@ -393,7 +400,7 @@ impl<R: Real> RealToComplex<R> for RealPlan<R> {
         vec![R::zero(); self.n]
     }
     fn make_output_vec(&self) -> Vec<Complex<R>> {
-        vec![Complex::default(); self.n / 2 + 1]
+        vec![Complex::default(); half_complex_len(self.n)]
     }
     fn make_scratch_vec(&self) -> Vec<Complex<R>> {
         Vec::new()
@@ -409,9 +416,9 @@ pub fn endpoint_imaginary<R: Real>(input: &[Complex<R>], n: usize) -> (bool, boo
     let last = n.is_multiple_of(2) && input[n / 2].im != R::zero();
     (first, last)
 }
-impl<R: Real> ComplexToReal<R> for RealPlan<R> {
+impl<R: Real> ComplexToReal<R> for InverseRealPlan<R> {
     fn process(&self, i: &mut [Complex<R>], o: &mut [R]) -> Result<(), FftError> {
-        ComplexToReal::process_with_scratch(self, i, o, &mut [])
+        self.process_with_scratch(i, o, &mut [])
     }
     fn process_with_scratch(
         &self,
@@ -419,7 +426,7 @@ impl<R: Real> ComplexToReal<R> for RealPlan<R> {
         o: &mut [R],
         _: &mut [Complex<R>],
     ) -> Result<(), FftError> {
-        preflight(i.len(), o.len(), self.n / 2 + 1, self.n)?;
+        preflight(i.len(), o.len(), half_complex_len(self.n), self.n)?;
         let (first, last) = endpoint_imaginary(i, self.n);
         self.plan.inverse(i, o);
         if first || last {
@@ -435,7 +442,7 @@ impl<R: Real> ComplexToReal<R> for RealPlan<R> {
         0
     }
     fn make_input_vec(&self) -> Vec<Complex<R>> {
-        vec![Complex::default(); self.n / 2 + 1]
+        vec![Complex::default(); half_complex_len(self.n)]
     }
     fn make_output_vec(&self) -> Vec<R> {
         vec![R::zero(); self.n]
