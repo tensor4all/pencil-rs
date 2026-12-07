@@ -615,7 +615,7 @@ setting; this library does not modify that environment variable. See the
 The focused serial CI checks select only `pencil-io`, not the MPI workspace:
 
 ```bash
-cargo test -p pencil-io --no-default-features --features hdf5 --locked
+cargo test -p pencil-io --no-default-features --features hdf5 --profile ci --locked
 cargo clippy -p pencil-io --no-default-features --features hdf5 --all-targets --locked -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc -p pencil-io --no-default-features --features hdf5 --no-deps --locked
 cargo tree -p pencil-io --no-default-features --features hdf5 --edges normal,build --prefix none --locked
@@ -846,7 +846,7 @@ launch runs one exact test function and stops the loop on a nonzero status:
 ```bash
 for n in 1 2 4 6; do
   timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
-    cargo test -p pencil-io --features system,parallel-hdf5 --test hdf5_io --locked \
+    cargo test -p pencil-io --features system,parallel-hdf5 --test hdf5_io --profile ci --locked \
       parallel_hdf5_preserves_logical_order_and_rejects_bad_files \
       -- --exact --nocapture --test-threads=1 || exit $?
 done
@@ -858,13 +858,13 @@ The feature-enabled build checks used by CI are:
 pkg-config --exists hdf5-openmpi
 pkg-config --exists hdf5
 cargo check -p pencil-io --features system,hdf5,parallel-hdf5 --all-targets --locked
-cargo test -p pencil-io --no-default-features --features system --test mpi_io --no-run --locked
-cargo test -p pencil-io --features system,parallel-hdf5 --test hdf5_io --no-run --locked
+cargo test -p pencil-io --no-default-features --features system --test mpi_io --no-run --profile ci --locked
+cargo test -p pencil-io --features system,parallel-hdf5 --test hdf5_io --no-run --profile ci --locked
 cargo clippy -p pencil-io --features system,hdf5,parallel-hdf5 --all-targets --locked -- -D warnings
 cargo doc -p pencil-io --features system,hdf5,parallel-hdf5 --no-deps --locked
 timeout --kill-after=5s 120s mpiexec --oversubscribe -n 1 \
   cargo test -p pencil-io --features system,parallel-hdf5 --lib \
-  tests::post_cleanup_errors_preserve_destination_and_valid_commits --locked \
+  tests::post_cleanup_errors_preserve_destination_and_valid_commits --profile ci --locked \
   -- --exact --nocapture --test-threads=1 || exit $?
 ```
 
@@ -873,12 +873,15 @@ For the declared MSRV, run
 `cargo +1.96.0 check -p pencil-io --features system,hdf5,parallel-hdf5 --all-targets --locked` before the native
 matrix.
 
-After building the HDF5 test binary, record its resolved native libraries before
-running the matrix (the exact binary name is printed by Cargo). These commands
-collect provenance, not a standalone ABI proof:
+After building the HDF5 test binary, resolve its exact executable path via
+Cargo's JSON artifact output (avoiding `.d` dep-info files and stale hashes) and
+record its native libraries before running the matrix. These commands collect
+provenance, not a standalone ABI proof:
 
 ```bash
-ldd target/debug/deps/hdf5_io-* | grep -E 'lib(hdf5|mpi|open-rte|open-pal)'
+hdf5_bin=$(cargo test -p pencil-io --features system,parallel-hdf5 --test hdf5_io --no-run --profile ci --locked --message-format=json |
+  python3 -c 'import json,sys; p=[r["executable"] for line in sys.stdin for r in [json.loads(line)] if r.get("reason")=="compiler-artifact" and r.get("executable") and r["target"]["name"]=="hdf5_io" and r["profile"]["test"]]; assert len(p)==1,p; print(p[0])')
+ldd "$hdf5_bin" | grep -E 'lib(hdf5|mpi|open-rte|open-pal)'
 mpiexec --version
 pkg-config --modversion hdf5-openmpi
 ```
@@ -989,7 +992,7 @@ Local `pencil-fft` (no features) and serial-only `pencil-io` remain MPI-free.
 
 ## Verification
 
-The following checks use the default system MPI backend.
+The following local checks use the default `system` MPI backend and Cargo's local `[profile.dev]` and `[profile.test]` profiles (`debug = 0`, `incremental = true`). Hosted CI passes `--profile ci` (`incremental = false`, `strip = "symbols"`) to workspace `cargo test` and `cargo build` invocations, while `downstream-communicator` stays on Cargo's default profile as an external-consumer check.
 
 ```bash
 set -euo pipefail
