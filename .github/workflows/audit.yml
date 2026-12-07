@@ -1,4 +1,4 @@
-# 定期監査: 毎日 1 範囲ずつ巡回し、見つかった問題を GitHub Issue に起票する。
+# 監査ワークフロー: workflow_dispatch で指定範囲（auto 時は日替わり巡回順）を監査し、見つかった問題を GitHub Issue に起票する。
 #
 # 必要な Secret:
 #   OPENCODE_API_KEY      OpenCode Go の API キー（pi のモデル呼び出しに使う）
@@ -6,17 +6,13 @@
 #
 # 各キーはそれぞれの実行ステップにだけ渡す。1 つのプロセスに両方を持たせると、
 # プロンプト注入で /proc/self/environ から他方のキーを読まれ得るため。
-# schedule トリガーは、このファイルがデフォルトブランチ（main）に存在するときだけ動く。
-# スケジュール実行でも監査対象は dev（env.AUDIT_REF）である。
+# 日次 schedule トリガーは #230 で停止済み。手動実行（workflow_dispatch）の監査対象は dev（env.AUDIT_REF）である。
 #
 # 権限の分離: LLM（pi）が動く audit job は issues を読むだけで、書き込み権限を持たない。
 # 起票は、LLM を使わない決まった手順（.github/audit/issues.py）だけが行う file job に任せる。
 name: Scheduled audit
 
 on:
-  schedule:
-    # 毎日 06:00 JST。OpenCode Go のピーク料金時間帯の外。
-    - cron: "0 21 * * *"
   workflow_dispatch:
     inputs:
       range:
