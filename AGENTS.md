@@ -58,8 +58,8 @@ MPI build probes.
 
 Supporting trees: `tools/fftw-reference/` (opt-in Julia/FFTW reference oracle and
 its source-integrity check), `tools/downstream-check/` (downstream communicator
-compatibility), `.github/workflows/ci.yml` (the gate), `.github/audit/` (the daily
-scheduled design/ponytail audit; Japanese prompts, files issues through
+compatibility), `.github/workflows/ci.yml` (the gate), `.github/audit/` (the manual
+`workflow_dispatch` design/ponytail audit; Japanese prompts, files issues through
 `issues.py`). There is no `CONTRIBUTING.md` and no separate rules file: the
 API guide stays `README.md` plus the crate READMEs, and `docs/worklogs/` holds
 change and measurement records only.
