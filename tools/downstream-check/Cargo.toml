@@ -5,7 +5,8 @@ edition = "2024"
 publish = false
 description = "Stand-in for a downstream crate (e.g. sphaira-rs) with its own direct rsmpi-rt dependency"
 
-# Not a member of the pencil-rs workspace: it must resolve like an external consumer.
+# Not a member of the pencil-rs workspace: it must resolve like an external consumer,
+# including Cargo's unmodified default profiles in the `downstream-communicator` CI job.
 [workspace]
 
 [features]

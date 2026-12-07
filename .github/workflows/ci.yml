@@ -27,7 +27,7 @@ jobs:
           rustc -Vv
           cargo -V
       - name: Run local FFT tests without optional features
-        run: cargo test -p pencil-fft --no-default-features --locked
+        run: cargo test -p pencil-fft --no-default-features --profile ci --locked
 
       - name: Verify multidimensional local FFT calls allocate nothing
         run: |
@@ -36,7 +36,7 @@ jobs:
           trap 'rm -f "$log"' EXIT
           run_one() {
             local test_name=$1
-            if ! cargo test -p pencil-fft --no-default-features --locked \
+            if ! cargo test -p pencil-fft --no-default-features --profile ci --locked \
                 --test local_c2c_nd_no_alloc "$test_name" -- \
                 --exact --nocapture --test-threads=1 >"$log" 2>&1; then
               cat "$log"
@@ -63,7 +63,7 @@ jobs:
           fi
 
       - name: Check native adapter host paths without FFTW installation
-        run: cargo test -p pencil-fftw --locked
+        run: cargo test -p pencil-fftw --profile ci --locked
 
   reference-source-integrity:
     runs-on: ubuntu-26.04
@@ -122,7 +122,7 @@ jobs:
           fi
 
       - name: Run serial HDF5 tests and documentation examples
-        run: cargo test -p pencil-io --no-default-features --features hdf5 --locked
+        run: cargo test -p pencil-io --no-default-features --features hdf5 --profile ci --locked
 
       - name: Check serial HDF5 with Clippy
         run: cargo clippy -p pencil-io --no-default-features --features hdf5 --all-targets --locked -- -D warnings
@@ -137,6 +137,8 @@ jobs:
     # dependency must share one rsmpi-rt, hence one Communicator type, with pencil-array.
     # Only the `system` backend is built and tested; rsmpi-rt 0.9.0's runtime
     # (mpi-native-sys) backend stubs calls pencil-array needs and is NOT supported.
+    # Intentionally runs Cargo's default profile (no `--profile ci`) to exercise
+    # external-consumer profile defaults in the standalone `tools/downstream-check` workspace.
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
@@ -223,21 +225,21 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run library tests
-        run: cargo test --workspace --features system --lib --locked
+        run: cargo test --workspace --features system --lib --profile ci --locked
 
       - name: Check optional pencil-io targets
         run: cargo check -p pencil-io --features system,hdf5,parallel-hdf5 --all-targets --locked
 
       - name: Build pencil-io integration tests
         run: |
-          cargo test -p pencil-io --no-default-features --features system --test mpi_io --no-run --locked
-          cargo test -p pencil-io --features system,parallel-hdf5 --test hdf5_io --no-run --locked
+          cargo test -p pencil-io --no-default-features --features system --test mpi_io --no-run --profile ci --locked
+          cargo test -p pencil-io --features system,parallel-hdf5 --test hdf5_io --no-run --profile ci --locked
 
       - name: Check distributed FFT targets
         run: cargo check -p pencil-fft --features system --all-targets --locked
 
       - name: Run distributed FFT library tests
-        run: cargo test -p pencil-fft --features system --lib --locked
+        run: cargo test -p pencil-fft --features system --lib --profile ci --locked
 
       - name: Run array and FFT MPI matrices
         run: |
@@ -250,7 +252,7 @@ jobs:
             for n in $ranks; do
               echo "== $suite: $n ranks =="
               mpiexec --oversubscribe -n "$n" cargo test -p pencil-array --features system \
-                --test "$suite" --locked -- --nocapture --test-threads=1
+                --test "$suite" --profile ci --locked -- --nocapture --test-threads=1
             done
           done
           for n in 1 4 6; do
@@ -258,13 +260,13 @@ jobs:
               if [[ "$n" == 6 && "$suite" == local_transpose ]]; then continue; fi
               echo "== $suite: $n ranks =="
               timeout --foreground 120s mpiexec --oversubscribe -n "$n" \
-                cargo test -p pencil-array --features system --test "$suite" --locked -- --nocapture --test-threads=1
+                cargo test -p pencil-array --features system --test "$suite" --profile ci --locked -- --nocapture --test-threads=1
             done
             for case in distributed_c2c_one_mpi_binary distributed_c2c_contract_one_mpi_binary; do
               echo "== distributed_c2c/$case: $n ranks =="
               timeout --foreground 120s mpiexec --oversubscribe -n "$n" \
                 cargo test -p pencil-fft --features system --test distributed_c2c \
-                  --locked "$case" -- --exact --nocapture --test-threads=1
+                  --profile ci --locked "$case" -- --exact --nocapture --test-threads=1
             done
           done
 
@@ -285,183 +287,183 @@ jobs:
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \
               cargo test -p pencil-io \
-                --no-default-features --features system --lib --locked \
+                --no-default-features --features system --lib --profile ci --locked \
                 tests::mpi_payload_limit_precedes_allocation -- \
                 --exact --ignored --nocapture --test-threads=1
           done
           run_one timeout --kill-after=5s 240s \
             mpiexec --oversubscribe -n 2 \
-            cargo test -p pencil-io --features system,parallel-hdf5 --lib --locked \
+            cargo test -p pencil-io --features system,parallel-hdf5 --lib --profile ci --locked \
               tests::mpi_payload_limit_precedes_allocation -- \
               --exact --ignored --nocapture --test-threads=1
           for n in 1 4 6; do
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-array --features system --test spatial_remap --locked -- \
+              cargo test -p pencil-array --features system --test spatial_remap --profile ci --locked -- \
                 --nocapture --test-threads=1
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-array --features system --lib --locked \
+              cargo test -p pencil-array --features system --lib --profile ci --locked \
                 spatial_remap::tests::mpi_preflight_failure_preserves_all_plan_state -- \
                 --exact --ignored --nocapture --test-threads=1
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \
               cargo test -p pencil-fft --features system --test distributed_c2r \
-                --locked distributed_c2r_one_mpi_binary -- --exact --nocapture --test-threads=1
+                --profile ci --locked distributed_c2r_one_mpi_binary -- --exact --nocapture --test-threads=1
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \
               cargo test -p pencil-fft --features system,fftw --test distributed_c2r \
-                --locked distributed_c2r_fftw_one_mpi_binary -- --exact --ignored --nocapture --test-threads=1
+                --profile ci --locked distributed_c2r_fftw_one_mpi_binary -- --exact --ignored --nocapture --test-threads=1
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \
               cargo test -p pencil-fft --features system --test distributed_r2r \
-                --locked distributed_r2r_oracle_matrix_and_negative_contracts -- \
+                --profile ci --locked distributed_r2r_oracle_matrix_and_negative_contracts -- \
                 --exact --nocapture --test-threads=1
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \
               cargo test -p pencil-fft --features system --test distributed_mixed \
-                --locked mixed_tensor_oracles_and_collective_failures -- \
+                --profile ci --locked mixed_tensor_oracles_and_collective_failures -- \
                 --exact --nocapture --test-threads=1
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-fft --features system --lib --locked \
+              cargo test -p pencil-fft --features system --lib --profile ci --locked \
                 distributed::tests::in_place_transaction_poison_survives_error_and_panic -- \
                 --exact --nocapture --test-threads=1
             for suite in array_ops timing_overlap multi_input external_views mapped_reduction_alloc; do
               run_one timeout --kill-after=5s 240s \
                 mpiexec --oversubscribe -n "$n" \
-                cargo test -p pencil-array --features system --test "$suite" --locked -- \
+                cargo test -p pencil-array --features system --test "$suite" --profile ci --locked -- \
                   --nocapture --test-threads=1
             done
             for suite in r2c_timing_overlap r2r_timing_overlap mixed_timing_overlap; do
               run_one timeout --kill-after=5s 240s \
                 mpiexec --oversubscribe -n "$n" \
-                cargo test -p pencil-fft --features system --test "$suite" --locked -- \
+                cargo test -p pencil-fft --features system --test "$suite" --profile ci --locked -- \
                   --nocapture --test-threads=1
             done
             for case in distributed_timing_overlap_one_mpi_binary distributed_c2c_timing_overlap_one_mpi_binary; do
               run_one timeout --kill-after=5s 240s \
                 mpiexec --oversubscribe -n "$n" \
-                cargo test -p pencil-fft --features system --test timing_overlap --locked \
+                cargo test -p pencil-fft --features system --test timing_overlap --profile ci --locked \
                   "$case" -- --exact --nocapture --test-threads=1
             done
             if [[ "$n" == 4 || "$n" == 6 ]]; then
               run_one timeout --kill-after=5s 240s \
                 mpiexec --oversubscribe -n "$n" \
-                cargo test -p pencil-fft --features system --test timing_overlap --locked \
+                cargo test -p pencil-fft --features system --test timing_overlap --profile ci --locked \
                   distributed_c2c_partial_route_timing_one_mpi_binary -- \
                   --exact --nocapture --test-threads=1
             fi
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-fft --features system --test collections --locked -- \
+              cargo test -p pencil-fft --features system --test collections --profile ci --locked -- \
                 --nocapture --test-threads=1
             for matrix in fftw_distributed_native_matrix fftw_distributed_wisdom_only_all_six; do
               run_one timeout --kill-after=5s 240s \
                 mpiexec --oversubscribe -n "$n" \
-                cargo test -p pencil-fft --features system,fftw --test fftw_distributed --locked \
+                cargo test -p pencil-fft --features system,fftw --test fftw_distributed --profile ci --locked \
                   "$matrix" -- --exact --ignored --nocapture --test-threads=1
             done
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-fft --features system,fftw --lib --locked \
+              cargo test -p pencil-fft --features system,fftw --lib --profile ci --locked \
                 distributed::fftw_tests::fftw_descriptor_and_factory_preflight_all_six -- \
                 --exact --ignored --nocapture --test-threads=1
             for contract in distributed::tests::r2c_overlap_callback_error_and_panic_map_per_rank distributed::mixed::reverse_overlap_tests::reverse_local_routes_run_callbacks_and_independent_spectrum distributed::mixed::reverse_overlap_tests::endpoint_reductions_are_chunked distributed::r2c::endpoint_reduction_tests::endpoint_reductions_are_chunked; do
               run_one timeout --kill-after=5s 240s \
                 mpiexec --oversubscribe -n "$n" \
-                cargo test -p pencil-fft --features system --lib --locked "$contract" -- \
+                cargo test -p pencil-fft --features system --lib --profile ci --locked "$contract" -- \
                   --exact --ignored --nocapture --test-threads=1
             done
             for suite in named_mpi named_hdf5 new_options collections named_collections hdf5_filters catalog chunked hdf5_session external_views_io; do
               run_one timeout --kill-after=5s 240s \
                 mpiexec --oversubscribe -n "$n" \
-                cargo test -p pencil-io --features system,parallel-hdf5 --test "$suite" --locked -- \
+                cargo test -p pencil-io --features system,parallel-hdf5 --test "$suite" --profile ci --locked -- \
                   --nocapture --test-threads=1
             done
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-io --features system,parallel-hdf5 --test mpi_session --locked \
+              cargo test -p pencil-io --features system,parallel-hdf5 --test mpi_session --profile ci --locked \
                 mpi_file_session_lifecycle_and_collective_errors -- --exact --nocapture --test-threads=1
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-io --features system,parallel-hdf5 --lib --locked \
+              cargo test -p pencil-io --features system,parallel-hdf5 --lib --profile ci --locked \
                 tests::post_cleanup_errors_preserve_destination_and_valid_commits -- --exact --nocapture --test-threads=1
           done
           # Issue #38: rank-dependent decomposition mismatch, exact two-rank example.
           for suite in named_mpi named_hdf5; do
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n 2 \
-              cargo test -p pencil-io --features system,parallel-hdf5 --test "$suite" --locked -- \
+              cargo test -p pencil-io --features system,parallel-hdf5 --test "$suite" --profile ci --locked -- \
                 --nocapture --test-threads=1
           done
           # Whole-process Rust live-byte peak for the read paths; one rank only.
           run_one timeout --kill-after=5s 240s \
             mpiexec --oversubscribe -n 1 \
             cargo test -p pencil-io --no-default-features --features system \
-              --test staging_memory --locked staging_peak_is_one_payload -- \
+              --test staging_memory --profile ci --locked staging_peak_is_one_payload -- \
               --exact --nocapture --test-threads=1
           run_one timeout --kill-after=5s 240s \
             mpiexec --oversubscribe -n 1 \
             cargo test -p pencil-io --features system,hdf5,parallel-hdf5 \
-              --test staging_memory --locked staging_peak_is_one_payload -- \
+              --test staging_memory --profile ci --locked staging_peak_is_one_payload -- \
               --exact --nocapture --test-threads=1
           run_one timeout --kill-after=5s 240s \
-            cargo test -p pencil-io --features system,parallel-hdf5 --lib --locked \
+            cargo test -p pencil-io --features system,parallel-hdf5 --lib --profile ci --locked \
               named_mpi::session::tests::native_cleanup_failstop_children -- --exact --ignored --nocapture --test-threads=1
           run_one timeout --kill-after=5s 120s \
-            cargo test -p pencil-io --features system,parallel-hdf5 --test mpi_session --locked \
+            cargo test -p pencil-io --features system,parallel-hdf5 --test mpi_session --profile ci --locked \
               mpi_file_session_active_drop_is_failstop -- --exact --ignored --nocapture --test-threads=1
           # Ordinary host tests: do not pass --ignored to these exact filters.
           for contract in backend::tests::map_local_preserves_failure_kind distributed::fftw_tests::backend_descriptor_flags distributed::fftw_tests::native_operation_words_do_not_collide; do
             run_one timeout --kill-after=5s 120s \
-              cargo test -p pencil-fft --features system,fftw --lib --locked "$contract" -- \
+              cargo test -p pencil-fft --features system,fftw --lib --profile ci --locked "$contract" -- \
                 --exact --nocapture --test-threads=1
           done
           for native in tests::native_f32 tests::native_f64 tests::native_f32_wisdom_only_all_kinds tests::native_f64_wisdom_only_all_kinds tests::native_r2r_alias_modes_wisdom_and_concurrency ffi::tests::native_r2r_flags_and_threads ffi::tests::native_c2c_second_plan_failure_drops_first_and_resets_threads ffi::tests::native_partial_construction_cleanup ffi::tests::native_wisdom_lifetime_and_threads ffi::tests::native_cached_thread_load_failure ffi::tests::native_initialization_order ffi::tests::native_timelimit_calls_on_success_error_and_unwind; do
             run_one timeout --kill-after=5s 120s \
-              cargo test -p pencil-fftw --lib --locked "$native" -- \
+              cargo test -p pencil-fftw --lib --profile ci --locked "$native" -- \
                 --exact --ignored --nocapture --test-threads=1
           done
           for native in native_f32_all_local native_f64_all_local native_f32_wisdom_only_r2r_dht native_f64_wisdom_only_r2r_dht; do
             run_one timeout --kill-after=5s 120s \
-              cargo test -p pencil-fft --features fftw --test fftw_local --locked "$native" -- \
+              cargo test -p pencil-fft --features fftw --test fftw_local --profile ci --locked "$native" -- \
                 --exact --ignored --nocapture --test-threads=1
           done
           for native in r2r::tests::native_r2r_oracles_and_workspace_contracts dht::tests::native_dht_oracles_and_workspace_contracts; do
             run_one timeout --kill-after=5s 120s \
-              cargo test -p pencil-fft --features fftw --lib --locked "$native" -- \
+              cargo test -p pencil-fft --features fftw --lib --profile ci --locked "$native" -- \
                 --exact --ignored --nocapture --test-threads=1
           done
           # MPI is initialized once in this separate one-rank test process.
           run_one timeout --kill-after=5s 120s \
-            cargo test -p pencil-fft --features system --lib --locked \
+            cargo test -p pencil-fft --features system --lib --profile ci --locked \
               distributed::r2r::tests::in_place_error_panic_backend_and_short_workspace_poison_contracts -- \
               --ignored --exact --nocapture --test-threads=1
 
       - name: Run ordinary local FFT tests with the FFTW feature
-        run: cargo test -p pencil-fft --features fftw --test fftw_local --locked
+        run: cargo test -p pencil-fft --features fftw --test fftw_local --profile ci --locked
 
       - name: Verify collection member panic fails stop rather than hangs
         run: |
           set -euo pipefail
           artifacts=$(mktemp)
           trap 'rm -f "$artifacts"' EXIT
-          cargo test -p pencil-fft --features system,fftw --lib --no-run --locked --message-format=json >"$artifacts"
+          cargo test -p pencil-fft --features system,fftw --lib --no-run --profile ci --locked --message-format=json >"$artifacts"
           binary=$(python3 -c 'import json,sys; records=[json.loads(line) for line in open(sys.argv[1])]; paths=[r["executable"] for r in records if r.get("reason")=="compiler-artifact" and r.get("executable") and r["target"]["name"]=="pencil_fft" and r["profile"]["test"]]; assert len(paths)==1,paths; print(paths[0])' "$artifacts")
           bash crates/pencil-fft/tests/collections_panic.sh "$binary" /tmp/pencil-collections-panic-ci
 
       - name: Check legacy error-enum compatibility and per-axis Fourier signs
         run: |
           set -euo pipefail
-          cargo test -p pencil-fft --features system --test legacy_error_compat --locked
-          cargo test -p pencil-fft --features system,fftw --test legacy_local_error_compat --locked
-          cargo build -p pencil-fft --features system --example mpi_directions --locked
+          cargo test -p pencil-fft --features system --test legacy_error_compat --profile ci --locked
+          cargo test -p pencil-fft --features system,fftw --test legacy_local_error_compat --profile ci --locked
+          cargo build -p pencil-fft --features system --example mpi_directions --profile ci --locked
           log=$(mktemp)
           trap 'rm -f "$log"' EXIT
           for n in 1 4 6; do
             if ! timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
-                target/debug/examples/mpi_directions >"$log" 2>&1; then
+                target/ci/examples/mpi_directions >"$log" 2>&1; then
               cat "$log"
               exit 1
             fi
@@ -473,7 +475,7 @@ jobs:
         run: |
           for n in 1 2 4 6; do
             timeout --foreground 120s mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-io --no-default-features --features system --test mpi_io --locked \
+              cargo test -p pencil-io --no-default-features --features system --test mpi_io --profile ci --locked \
                 -- --nocapture --test-threads=1
           done
 
@@ -481,7 +483,7 @@ jobs:
         run: |
           for n in 1 2 4 6; do
             timeout --foreground 180s mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-io --features system,parallel-hdf5 --test hdf5_io --locked \
+              cargo test -p pencil-io --features system,parallel-hdf5 --test hdf5_io --profile ci --locked \
                 -- --nocapture --test-threads=1
           done
 
@@ -489,7 +491,7 @@ jobs:
         run: |
           timeout --foreground 120s mpiexec --oversubscribe -n 1 \
             cargo test -p pencil-io --features system,parallel-hdf5 --lib \
-              post_cleanup_errors_preserve_destination_and_valid_commits --locked \
+              post_cleanup_errors_preserve_destination_and_valid_commits --profile ci --locked \
               -- --nocapture --test-threads=1
 
       - name: Run Clippy
@@ -502,7 +504,7 @@ jobs:
         run: |
           cargo check -p pencil-fft --features fftw --all-targets --locked
           cargo clippy -p pencil-fft --features system,fftw --all-targets --locked -- -D warnings
-          cargo test -p pencil-fft --features system,fftw --doc --locked
+          cargo test -p pencil-fft --features system,fftw --doc --profile ci --locked
 
       - name: Run pencil-io Clippy with optional HDF5
         run: cargo clippy -p pencil-io --features system,hdf5,parallel-hdf5 --all-targets --locked -- -D warnings
@@ -517,10 +519,10 @@ jobs:
         run: cargo doc -p pencil-io --features system,hdf5,parallel-hdf5 --no-deps --locked
 
       - name: Test documentation examples and public API restrictions
-        run: cargo test --workspace --features system --doc --locked -- --show-output
+        run: cargo test --workspace --features system --doc --profile ci --locked -- --show-output
 
       - name: Test distributed FFT documentation
-        run: cargo test -p pencil-fft --features system --doc --locked -- --show-output
+        run: cargo test -p pencil-fft --features system --doc --profile ci --locked -- --show-output
 
       - name: Save Cargo build data
         if: always() && steps.cargo-cache.outputs.cache-hit != 'true'
@@ -621,7 +623,7 @@ jobs:
 
       - name: Build pencil-io MPI-IO tests
         run: |
-          cargo test -p pencil-io --no-default-features --features system --locked --no-run --lib \
+          cargo test -p pencil-io --no-default-features --features system --profile ci --locked --no-run --lib \
             --test named_mpi --test mpi_io --test mpi_session --test new_options \
             --test collections --test named_collections --test catalog --test chunked \
             --test external_views_io --test staging_memory
@@ -651,27 +653,27 @@ jobs:
                 run_named "NAMED_MPI_PASSED ranks=$n" timeout --kill-after=5s 240s \
                   mpiexec --oversubscribe -n "$n" \
                   cargo test -p pencil-io --no-default-features --features system --test "$suite" \
-                    --locked -- --nocapture --test-threads=1
+                    --profile ci --locked -- --nocapture --test-threads=1
               else
                 run_one timeout --kill-after=5s 240s \
                   mpiexec --oversubscribe -n "$n" \
                   cargo test -p pencil-io --no-default-features --features system --test "$suite" \
-                    --locked -- --nocapture --test-threads=1
+                    --profile ci --locked -- --nocapture --test-threads=1
               fi
             done
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \
               cargo test -p pencil-io --no-default-features --features system --test mpi_session \
-                --locked mpi_file_session_lifecycle_and_collective_errors -- \
+                --profile ci --locked mpi_file_session_lifecycle_and_collective_errors -- \
                 --exact --nocapture --test-threads=1
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-io --no-default-features --features system --lib --locked \
+              cargo test -p pencil-io --no-default-features --features system --lib --profile ci --locked \
                 tests::post_cleanup_errors_preserve_destination_and_valid_commits -- \
                 --exact --nocapture --test-threads=1
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-io --no-default-features --features system --lib --locked \
+              cargo test -p pencil-io --no-default-features --features system --lib --profile ci --locked \
                 tests::mpi_payload_limit_precedes_allocation -- \
                 --exact --ignored --nocapture --test-threads=1
             if [[ "$n" == 4 ]]; then
@@ -680,7 +682,7 @@ jobs:
                 run_named "NAMED_MPI_PASSED ranks=$n" timeout --kill-after=5s 240s \
                   mpiexec --oversubscribe -n "$n" \
                   cargo test -p pencil-io --no-default-features --features system --test named_mpi \
-                    --locked -- --nocapture --test-threads=1
+                    --profile ci --locked -- --nocapture --test-threads=1
               done
             fi
           done
@@ -688,7 +690,7 @@ jobs:
           run_one timeout --kill-after=5s 240s \
             mpiexec --oversubscribe -n 1 \
             cargo test -p pencil-io --no-default-features --features system \
-              --test staging_memory --locked staging_peak_is_one_payload -- \
+              --test staging_memory --profile ci --locked staging_peak_is_one_payload -- \
               --exact --nocapture --test-threads=1
 
       - name: Run pencil-io fail-stop contracts outside mpiexec
@@ -705,8 +707,8 @@ jobs:
             grep -Eq 'test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out' "$log"
           }
           run_one timeout --kill-after=5s 240s \
-            cargo test -p pencil-io --no-default-features --features system --lib --locked \
+            cargo test -p pencil-io --no-default-features --features system --lib --profile ci --locked \
               named_mpi::session::tests::native_cleanup_failstop_children -- --exact --ignored --nocapture --test-threads=1
           run_one timeout --kill-after=5s 120s \
-            cargo test -p pencil-io --no-default-features --features system --test mpi_session --locked \
+            cargo test -p pencil-io --no-default-features --features system --test mpi_session --profile ci --locked \
               mpi_file_session_active_drop_is_failstop -- --exact --ignored --nocapture --test-threads=1
