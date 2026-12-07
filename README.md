@@ -1114,7 +1114,10 @@ checks rerun after the final fixes.
 Only three removals are source-breaking: `pencil-array` removes
 `AxisPermutation::position_of` (use `inverse_position`) and the never-produced
 `SpatialRemapError::Pencil`, and `pencil-fft` removes the never-produced
-`LocalR2cError::StorageLayoutMismatch`. The remaining changes preserve public
+`LocalR2cError::StorageLayoutMismatch`. `LocalC2cNdError` adds
+`AllocationFailed { required }` (#242) so `LocalC2cNdPlan::new_col_major`
+returns a checked error instead of aborting on fallible line-buffer allocation.
+The remaining changes preserve public
 signatures but change some error outcomes in `pencil-io`; the
 [`pencil-io` README](crates/pencil-io/README.md#compatibility-notes) lists them.
 

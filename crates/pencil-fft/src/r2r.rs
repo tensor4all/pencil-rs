@@ -285,19 +285,23 @@ pub enum LocalR2rError {
 /// # }
 /// ```
 pub struct LocalR2rPlan<T: R2rScalar> {
-    line_len: usize,
+    core: R2rPlanCore<T>,
     kind: R2rKind,
-    embedding_len: usize,
     #[cfg(feature = "distributed")]
     error_model_len: usize,
-    scratch_len: usize,
     normalization_factor: usize,
+}
+
+pub(crate) struct R2rPlanCore<T: R2rScalar> {
+    line_len: usize,
+    embedding_len: usize,
+    scratch_len: usize,
     fft: R2rKernel<T::Real>,
     marker: PhantomData<T>,
     backend: super::backend::LocalBackend,
 }
 
-pub(crate) enum R2rKernel<R: FftReal> {
+enum R2rKernel<R: FftReal> {
     Rust(Arc<dyn Fft<R>>),
     #[cfg(feature = "fftw")]
     Native([Arc<pencil_fftw::R2rPlan<R>>; 2]),
@@ -392,14 +396,168 @@ pub(crate) fn native_r2r_output<R: FftReal>(
         .map(|(&re, &im)| Complex::new(re, im))
 }
 
+impl<T: R2rScalar> R2rPlanCore<T> {
+    pub(crate) fn new_rust(line_len: usize, embedding_len: usize) -> Result<Self, LocalR2rError> {
+        let mut planner = FftPlanner::<T::Real>::new();
+        let fft = planner.plan_fft_forward(embedding_len);
+        let scratch_len = fft.get_inplace_scratch_len();
+        validate_addressable(scratch_len, size_of::<Complex<T::Real>>())?;
+        Ok(Self {
+            line_len,
+            embedding_len,
+            scratch_len,
+            fft: R2rKernel::Rust(fft),
+            marker: PhantomData,
+            backend: super::backend::LocalBackend::RUST,
+        })
+    }
+
+    #[cfg(feature = "fftw")]
+    pub(crate) fn new_fftw(
+        line_len: usize,
+        forward_kind: pencil_fftw::R2rKind,
+        backward_kind: pencil_fftw::R2rKind,
+        options: super::PlanOptions,
+    ) -> Result<Self, super::FftwError> {
+        let forward = super::backend::r2r(line_len, forward_kind, options)?;
+        let backward = if backward_kind == forward_kind {
+            Arc::clone(&forward)
+        } else {
+            super::backend::r2r(line_len, backward_kind, options)?
+        };
+        Ok(Self {
+            line_len,
+            embedding_len: line_len,
+            scratch_len: 0,
+            fft: R2rKernel::Native([forward, backward]),
+            marker: PhantomData,
+            backend: super::backend::LocalBackend::fftw(options),
+        })
+    }
+
+    pub(crate) fn backend_kind(&self) -> super::BackendKind {
+        self.backend.kind()
+    }
+
+    #[cfg(feature = "fftw")]
+    pub(crate) fn backend_options(&self) -> Option<super::PlanOptions> {
+        self.backend.options()
+    }
+
+    pub(crate) fn line_len(&self) -> usize {
+        self.line_len
+    }
+
+    pub(crate) fn embedding_len(&self) -> usize {
+        self.embedding_len
+    }
+
+    pub(crate) fn scratch_len(&self) -> usize {
+        self.scratch_len
+    }
+
+    /// Validates a batched out-of-place call, handles an empty batch, tries the
+    /// whole-batch `shortcut`, and otherwise runs `line` on every contiguous
+    /// `line_len` slice of `source` and `destination`.
+    pub(crate) fn execute_out_of_place(
+        &self,
+        source: &[T],
+        destination: &mut [T],
+        embedding_line: &mut [Complex<T::Real>],
+        scratch: &mut [Complex<T::Real>],
+        shortcut: impl FnOnce(&[T], &mut [T]) -> bool,
+        mut line: impl FnMut(&[T], &mut [T], &mut [Complex<T::Real>], &mut [Complex<T::Real>]),
+    ) -> Result<(), LocalR2rError> {
+        validate_r2r_out_of_place(
+            self.line_len,
+            self.embedding_len,
+            self.scratch_len,
+            source.len(),
+            destination.len(),
+            embedding_line.len(),
+            scratch.len(),
+        )?;
+        if source.is_empty() || shortcut(source, destination) {
+            return Ok(());
+        }
+        for (source_line, destination_line) in source
+            .chunks_exact(self.line_len)
+            .zip(destination.chunks_exact_mut(self.line_len))
+        {
+            line(source_line, destination_line, embedding_line, scratch);
+        }
+        Ok(())
+    }
+
+    /// In-place counterpart of [`Self::execute_out_of_place`].
+    pub(crate) fn execute_in_place(
+        &self,
+        data: &mut [T],
+        embedding_line: &mut [Complex<T::Real>],
+        scratch: &mut [Complex<T::Real>],
+        shortcut: impl FnOnce(&mut [T]) -> bool,
+        mut line: impl FnMut(&mut [T], &mut [Complex<T::Real>], &mut [Complex<T::Real>]),
+    ) -> Result<(), LocalR2rError> {
+        validate_r2r_in_place(
+            self.line_len,
+            self.embedding_len,
+            self.scratch_len,
+            data.len(),
+            embedding_line.len(),
+            scratch.len(),
+        )?;
+        if data.is_empty() || shortcut(data) {
+            return Ok(());
+        }
+        for data_line in data.chunks_exact_mut(self.line_len) {
+            line(data_line, embedding_line, scratch);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn transform_line(
+        &self,
+        plan_index: usize,
+        source: &[T],
+        embedding_line: &mut [Complex<T::Real>],
+        scratch: &mut [Complex<T::Real>],
+        fill: impl FnOnce(&mut [Complex<T::Real>]),
+    ) {
+        self.fft.transform_line(
+            plan_index,
+            source,
+            embedding_line,
+            self.embedding_len,
+            &mut scratch[..self.scratch_len],
+            fill,
+        );
+    }
+
+    pub(crate) fn write_line(
+        &self,
+        destination: &mut [T],
+        embedding_line: &[Complex<T::Real>],
+        rust_write: impl FnOnce(&mut [T]),
+        native_value: impl Fn(Complex<T::Real>) -> T,
+    ) {
+        self.fft.write_line(
+            destination,
+            embedding_line,
+            self.line_len,
+            rust_write,
+            native_value,
+        );
+    }
+}
+
 impl<T: R2rScalar> fmt::Debug for LocalR2rPlan<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("LocalR2rPlan")
-            .field("line_len", &self.line_len)
+            .field("line_len", &self.core.line_len)
             .field("kind", &self.kind)
-            .field("embedding_len", &self.embedding_len)
-            .field("scratch_len", &self.scratch_len)
+            .field("embedding_len", &self.core.embedding_len)
+            .field("scratch_len", &self.core.scratch_len)
             .field("normalization_factor", &self.normalization_factor)
             .finish_non_exhaustive()
     }
@@ -414,21 +572,12 @@ impl<T: R2rScalar> LocalR2rPlan<T> {
     /// [`LocalR2rError`].
     pub fn new(line_len: usize, kind: R2rKind) -> Result<Self, LocalR2rError> {
         let (model_len, normalization_factor) = validate_lengths::<T>(line_len, kind)?;
-        let mut planner = FftPlanner::<T::Real>::new();
-        let fft = planner.plan_fft_forward(model_len);
-        let scratch_len = fft.get_inplace_scratch_len();
-        validate_addressable(scratch_len, size_of::<Complex<T::Real>>())?;
         Ok(Self {
-            line_len,
+            core: R2rPlanCore::new_rust(line_len, model_len)?,
             kind,
-            embedding_len: model_len,
             #[cfg(feature = "distributed")]
             error_model_len: model_len,
-            scratch_len,
             normalization_factor,
-            fft: R2rKernel::Rust(fft),
-            marker: PhantomData,
-            backend: super::backend::LocalBackend::RUST,
         })
     }
 
@@ -445,42 +594,36 @@ impl<T: R2rScalar> LocalR2rPlan<T> {
     ) -> Result<Self, super::BackendInitError<LocalR2rError>> {
         let (_model_len, normalization_factor) =
             validate_lengths::<T>(line_len, kind).map_err(super::BackendInitError::Local)?;
-        let forward = super::backend::r2r(line_len, kind.native_kind(), options)
-            .map_err(super::BackendInitError::Native)?;
-        let backward = if kind.backward_kind() == kind {
-            Arc::clone(&forward)
-        } else {
-            super::backend::r2r(line_len, kind.backward_kind().native_kind(), options)
-                .map_err(super::BackendInitError::Native)?
-        };
-        Ok(Self {
+        let core = R2rPlanCore::new_fftw(
             line_len,
+            kind.native_kind(),
+            kind.backward_kind().native_kind(),
+            options,
+        )
+        .map_err(super::BackendInitError::Native)?;
+        Ok(Self {
+            core,
             kind,
-            embedding_len: line_len,
             #[cfg(feature = "distributed")]
             error_model_len: _model_len,
             normalization_factor,
-            scratch_len: 0,
-            fft: R2rKernel::Native([forward, backward]),
-            marker: PhantomData,
-            backend: super::backend::LocalBackend::fftw(options),
         })
     }
 
     /// Returns the selected backend.
     pub fn backend_kind(&self) -> super::BackendKind {
-        self.backend.kind()
+        self.core.backend_kind()
     }
 
     /// Returns the FFTW options, when this plan uses FFTW.
     #[cfg(feature = "fftw")]
     pub fn backend_options(&self) -> Option<super::PlanOptions> {
-        self.backend.options()
+        self.core.backend_options()
     }
 
     /// Returns the number of values in each logical input or output line.
     pub fn line_len(&self) -> usize {
-        self.line_len
+        self.core.line_len()
     }
 
     /// Returns the selected forward transform kind.
@@ -501,7 +644,7 @@ impl<T: R2rScalar> LocalR2rPlan<T> {
     /// This backend-specific capacity is independent of the numerical model
     /// and normalization factor. Oversized workspace tails are preserved.
     pub fn embedding_len(&self) -> usize {
-        self.embedding_len
+        self.core.embedding_len()
     }
 
     /// Returns the backend-independent model length for mixed-plan error estimates.
@@ -512,7 +655,7 @@ impl<T: R2rScalar> LocalR2rPlan<T> {
 
     /// Returns the FFT scratch length (zero for native FFTW R2R).
     pub fn scratch_len(&self) -> usize {
-        self.scratch_len
+        self.core.scratch_len()
     }
 
     /// Returns the logical FFTW raw forward/backward composition factor.
@@ -636,8 +779,7 @@ impl<T: R2rScalar> LocalR2rPlan<T> {
         embedding_line: &mut [Complex<T::Real>],
         scratch: &mut [Complex<T::Real>],
     ) -> Result<(), LocalR2rError> {
-        for_each_out_of_place_line(
-            (self.line_len, self.embedding_len, self.scratch_len),
+        self.core.execute_out_of_place(
             src,
             dst,
             embedding_line,
@@ -658,8 +800,7 @@ impl<T: R2rScalar> LocalR2rPlan<T> {
         embedding_line: &mut [Complex<T::Real>],
         scratch: &mut [Complex<T::Real>],
     ) -> Result<(), LocalR2rError> {
-        for_each_in_place_line(
-            (self.line_len, self.embedding_len, self.scratch_len),
+        self.core.execute_in_place(
             data,
             embedding_line,
             scratch,
@@ -684,12 +825,11 @@ impl<T: R2rScalar> LocalR2rPlan<T> {
         embedding_line: &mut [Complex<T::Real>],
         scratch: &mut [Complex<T::Real>],
     ) {
-        self.fft.transform_line(
+        self.core.transform_line(
             usize::from(kind != self.kind),
             source,
             embedding_line,
-            self.embedding_len,
-            &mut scratch[..self.scratch_len],
+            scratch,
             |embedding_line| self.build_embedding(kind, source, embedding_line),
         );
     }
@@ -701,14 +841,15 @@ impl<T: R2rScalar> LocalR2rPlan<T> {
         embedding_line: &mut [Complex<T::Real>],
     ) {
         let zero = Complex::new(T::Real::zero(), T::Real::zero());
-        let embedding = &mut embedding_line[..self.embedding_len];
+        let line_len = self.core.line_len;
+        let embedding = &mut embedding_line[..self.core.embedding_len];
         embedding.fill(zero);
 
         match kind {
             R2rKind::DctI => {
                 embedding[0] = source[0].to_complex();
-                embedding[self.line_len - 1] = source[self.line_len - 1].to_complex();
-                for (j, value) in source.iter().enumerate().skip(1).take(self.line_len - 2) {
+                embedding[line_len - 1] = source[line_len - 1].to_complex();
+                for (j, value) in source.iter().enumerate().skip(1).take(line_len - 2) {
                     put_pair(embedding, j, value.to_complex(), false);
                 }
             }
@@ -734,10 +875,10 @@ impl<T: R2rScalar> LocalR2rPlan<T> {
                 }
             }
             R2rKind::DstIII => {
-                for (j, value) in source.iter().enumerate().take(self.line_len - 1) {
+                for (j, value) in source.iter().enumerate().take(line_len - 1) {
                     put_pair(embedding, j + 1, value.to_complex(), true);
                 }
-                embedding[self.line_len] = source[self.line_len - 1].to_complex();
+                embedding[line_len] = source[line_len - 1].to_complex();
             }
         }
     }
@@ -749,10 +890,9 @@ impl<T: R2rScalar> LocalR2rPlan<T> {
         embedding_line: &[Complex<T::Real>],
         scale: Option<T::Real>,
     ) {
-        self.fft.write_line(
+        self.core.write_line(
             destination,
             embedding_line,
-            self.line_len,
             |destination| {
                 for (k, destination_value) in destination.iter_mut().enumerate() {
                     let mut value = embedding_line[output_bin(kind, k)];
@@ -858,7 +998,7 @@ pub(crate) fn validate_addressable(
     }
 }
 
-pub(crate) fn validate_r2r_out_of_place(
+fn validate_r2r_out_of_place(
     line_len: usize,
     required_embedding_len: usize,
     required_scratch_len: usize,
@@ -880,7 +1020,7 @@ pub(crate) fn validate_r2r_out_of_place(
     )
 }
 
-pub(crate) fn validate_r2r_in_place(
+fn validate_r2r_in_place(
     line_len: usize,
     required_embedding_len: usize,
     required_scratch_len: usize,
@@ -902,80 +1042,6 @@ pub(crate) fn validate_r2r_in_place(
             required: required_scratch_len,
             actual: scratch_len,
         });
-    }
-    Ok(())
-}
-
-/// Validates a batched out-of-place call, handles an empty batch, tries the
-/// whole-batch `shortcut`, and otherwise runs `line` on every contiguous
-/// `line_len` slice of `source` and `destination`.
-///
-/// `sizes` is `(line_len, embedding_len, scratch_len)`. The source
-/// and oversized workspace tails are preserved. A valid empty batch is a
-/// checked no-op. `shortcut` returns `true` when it handled the whole batch.
-/// Nothing is allocated here.
-pub(crate) fn for_each_out_of_place_line<T: R2rScalar>(
-    sizes: (usize, usize, usize),
-    source: &[T],
-    destination: &mut [T],
-    embedding_line: &mut [Complex<T::Real>],
-    scratch: &mut [Complex<T::Real>],
-    shortcut: impl FnOnce(&[T], &mut [T]) -> bool,
-    mut line: impl FnMut(&[T], &mut [T], &mut [Complex<T::Real>], &mut [Complex<T::Real>]),
-) -> Result<(), LocalR2rError> {
-    let (line_len, embedding_len, scratch_len) = sizes;
-    validate_r2r_out_of_place(
-        line_len,
-        embedding_len,
-        scratch_len,
-        source.len(),
-        destination.len(),
-        embedding_line.len(),
-        scratch.len(),
-    )?;
-    if source.is_empty() {
-        return Ok(());
-    }
-    if shortcut(source, destination) {
-        return Ok(());
-    }
-    for (source_line, destination_line) in source
-        .chunks_exact(line_len)
-        .zip(destination.chunks_exact_mut(line_len))
-    {
-        line(source_line, destination_line, embedding_line, scratch);
-    }
-    Ok(())
-}
-
-/// In-place variant of [`for_each_out_of_place_line`]: validation, empty-batch
-/// handling, and the `shortcut` position are the same, and `line` receives each
-/// contiguous `line_len` slice of `data`.
-pub(crate) fn for_each_in_place_line<T: R2rScalar>(
-    sizes: (usize, usize, usize),
-    data: &mut [T],
-    embedding_line: &mut [Complex<T::Real>],
-    scratch: &mut [Complex<T::Real>],
-    shortcut: impl FnOnce(&mut [T]) -> bool,
-    mut line: impl FnMut(&mut [T], &mut [Complex<T::Real>], &mut [Complex<T::Real>]),
-) -> Result<(), LocalR2rError> {
-    let (line_len, embedding_len, scratch_len) = sizes;
-    validate_r2r_in_place(
-        line_len,
-        embedding_len,
-        scratch_len,
-        data.len(),
-        embedding_line.len(),
-        scratch.len(),
-    )?;
-    if data.is_empty() {
-        return Ok(());
-    }
-    if shortcut(data) {
-        return Ok(());
-    }
-    for data_line in data.chunks_exact_mut(line_len) {
-        line(data_line, embedding_line, scratch);
     }
     Ok(())
 }
@@ -1437,7 +1503,7 @@ mod tests {
                     }
                 }
                 // Metadata-only mutation: never execute this altered plan.
-                plan.embedding_len = 0;
+                plan.core.embedding_len = 0;
                 assert_eq!(
                     (plan.error_model_len(), plan.normalization_factor()),
                     expected

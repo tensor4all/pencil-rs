@@ -132,16 +132,35 @@ fn r2c_out_of_place_validation_does_not_invent_line_buffers() {
     }
 }
 
-/// #98: a packed in-place operation derives `(real_len, batch_count)` once and
-/// casts each backing view once instead of re-deriving lengths and recasting
-/// the same view per batch.
+/// #98, #243: a packed in-place operation derives `(real_len, complex_len,
+/// batch_count)` from the single half-spectrum formula in `validate_lengths`,
+/// validates in-place storage through `LocalR2cInPlaceArray::checked_lengths`,
+/// and casts each backing view once.
 #[test]
 fn r2c_in_place_lengths_are_derived_once_and_views_cast_once() {
     let source = production(R2C);
+    let formula_sites: usize = function_bodies(source)
+        .iter()
+        .map(|body| count(&normalized(body), "real_len / 2 + 1"))
+        .sum();
+    assert_eq!(
+        formula_sites, 1,
+        "half-spectrum length `real_len / 2 + 1` must be computed in one function in r2c.rs"
+    );
+    let validate_in_place = normalized(body_of(source, "fn validate_in_place("));
+    assert!(
+        validate_in_place.contains("array.checked_lengths("),
+        "validate_in_place must delegate length and storage checks to array.checked_lengths"
+    );
+    assert!(
+        !validate_in_place.contains("checked_in_place_lengths(")
+            && !validate_in_place.contains("checked_storage("),
+        "validate_in_place must not call checked_in_place_lengths or checked_storage directly"
+    );
     for body in function_bodies(source) {
         let flat = normalized(body);
         assert!(
-            !(flat.contains("checked_in_place_lengths(") && flat.contains(".checked_lengths()")),
+            !(flat.contains("checked_in_place_lengths(") && flat.contains(".checked_lengths(")),
             "an in-place path derives the packed lengths twice: {body}"
         );
         assert!(
@@ -300,6 +319,41 @@ fn dht_does_not_branch_on_r2r_backend_variants() {
     assert!(
         production(R2R).contains("R2rKernel::Native"),
         "r2r.rs must own the shared variant dispatch"
+    );
+}
+
+/// #239: `LocalR2rPlan` and `LocalDhtPlan` hold one shared `R2rPlanCore` for
+/// construction, accessors, and batched execution instead of duplicating the
+/// six core fields in both plan structs.
+#[test]
+fn r2r_and_dht_share_plan_core() {
+    let r2r = production(R2R);
+    let dht = production(DHT);
+    assert!(
+        r2r.contains("struct R2rPlanCore<"),
+        "r2r.rs must define the shared R2rPlanCore"
+    );
+    for (name, source, struct_head) in [
+        ("r2r.rs", r2r, "pub struct LocalR2rPlan<"),
+        ("dht.rs", dht, "pub struct LocalDhtPlan<"),
+    ] {
+        let start = source.find(struct_head).expect(struct_head);
+        let open = start + source[start..].find('{').expect("plan struct body");
+        let body = normalized(brace_block(source, open));
+        assert!(
+            body.contains("core: R2rPlanCore<T>"),
+            "{name} plan struct must embed R2rPlanCore: {body}"
+        );
+        for duplicated in ["line_len:", "embedding_len:", "scratch_len:", "fft:"] {
+            assert!(
+                !body.contains(duplicated),
+                "{name} plan struct still duplicates `{duplicated}` outside R2rPlanCore: {body}"
+            );
+        }
+    }
+    assert!(
+        !dht.contains("FftPlanner"),
+        "dht.rs still constructs FftPlanner directly instead of R2rPlanCore"
     );
 }
 

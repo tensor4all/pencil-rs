@@ -345,48 +345,144 @@ pub(crate) enum Kind {
     Forward,
     Inverse,
 }
+type PlannerCall<R> = fn(&mut PlanningBuffers<R>, &Table<R>, u32) -> Handle;
+
 /// Planner scratch for one transform kind: only the arrays that transform reads
-/// and writes are allocated, each at the length FFTW requires. Initialized and
-/// private, so destructive planning never sees caller data.
+/// and writes are allocated, each at the length FFTW requires, paired in the
+/// same `match` with the planner entry point that consumes them. Initialized
+/// and private, so destructive planning never sees caller data.
 struct PlanningBuffers<R: Real> {
     complex_in: Vec<Complex<R>>,
     complex_out: Vec<Complex<R>>,
     real_in: Vec<R>,
     real_out: Vec<R>,
+    native: c_int,
+    arg: c_int,
+    extra_flags: u32,
+    call: PlannerCall<R>,
 }
 impl<R: Real> PlanningBuffers<R> {
     fn new(n: usize, kind: Kind) -> Result<Self, FftwError> {
-        let mut buffers = Self {
-            complex_in: Vec::new(),
-            complex_out: Vec::new(),
-            real_in: Vec::new(),
-            real_out: Vec::new(),
-        };
-        match kind {
+        let native = checked_len::<R>(n)?;
+        let mut complex_in = Vec::new();
+        let mut complex_out = Vec::new();
+        let mut real_in = Vec::new();
+        let mut real_out = Vec::new();
+        let (arg, extra_flags, call): (c_int, u32, PlannerCall<R>) = match kind {
             // C2C: one complex array in place, two out of place.
-            Kind::Complex(_, true) => buffers.complex_in = zeros(n)?,
-            Kind::Complex(_, false) => {
-                buffers.complex_in = zeros(n)?;
-                buffers.complex_out = zeros(n)?;
+            Kind::Complex(d, true) => {
+                complex_in = zeros(n)?;
+                let sign = if d == FftDirection::Forward { -1 } else { 1 };
+                (sign, FFTW_PRESERVE_INPUT, |b, table, flags| {
+                    let ptr = b.complex_in.as_mut_ptr();
+                    // SAFETY: `complex_in` has `n` (`b.native`) initialized
+                    // `Complex<R>` elements; caller holds the precision lock.
+                    unsafe { (table.pc)(b.native, ptr, ptr, b.arg, flags) }
+                })
+            }
+            Kind::Complex(d, false) => {
+                complex_in = zeros(n)?;
+                complex_out = zeros(n)?;
+                let sign = if d == FftDirection::Forward { -1 } else { 1 };
+                (sign, FFTW_PRESERVE_INPUT, |b, table, flags| {
+                    // SAFETY: `complex_in` and `complex_out` are disjoint and
+                    // each has `n` (`b.native`) initialized `Complex<R>` values;
+                    // caller holds the precision lock.
+                    unsafe {
+                        (table.pc)(
+                            b.native,
+                            b.complex_in.as_mut_ptr(),
+                            b.complex_out.as_mut_ptr(),
+                            b.arg,
+                            flags,
+                        )
+                    }
+                })
             }
             // R2R: one real array in place, two out of place.
-            Kind::R2r(_, true) => buffers.real_in = zeros(n)?,
-            Kind::R2r(_, false) => {
-                buffers.real_in = zeros(n)?;
-                buffers.real_out = zeros(n)?;
+            Kind::R2r(r2r_kind, true) => {
+                real_in = zeros(n)?;
+                (r2r_kind as c_int, FFTW_PRESERVE_INPUT, |b, table, flags| {
+                    let ptr = b.real_in.as_mut_ptr();
+                    // SAFETY: `real_in` has `n` (`b.native`) initialized `R`
+                    // elements and `b.arg` is the validated `R2rKind`; caller
+                    // holds the precision lock.
+                    unsafe { (table.pr)(b.native, ptr, ptr, b.arg, flags) }
+                })
+            }
+            Kind::R2r(r2r_kind, false) => {
+                real_in = zeros(n)?;
+                real_out = zeros(n)?;
+                (r2r_kind as c_int, FFTW_PRESERVE_INPUT, |b, table, flags| {
+                    // SAFETY: `real_in` and `real_out` are disjoint and each has
+                    // `n` (`b.native`) initialized `R` values; caller holds the
+                    // precision lock.
+                    unsafe {
+                        (table.pr)(
+                            b.native,
+                            b.real_in.as_mut_ptr(),
+                            b.real_out.as_mut_ptr(),
+                            b.arg,
+                            flags,
+                        )
+                    }
+                })
             }
             // R2C reads n reals, writes the n/2+1 half spectrum.
             Kind::Forward => {
-                buffers.real_in = zeros(n)?;
-                buffers.complex_out = zeros(n / 2 + 1)?;
+                real_in = zeros(n)?;
+                complex_out = zeros(n / 2 + 1)?;
+                (0, 0, |b, table, flags| {
+                    // SAFETY: `real_in` has `n` (`b.native`) initialized `R`
+                    // elements and `complex_out` has `n / 2 + 1` initialized
+                    // `Complex<R>` elements; caller holds the precision lock.
+                    unsafe {
+                        (table.pf)(
+                            b.native,
+                            b.real_in.as_mut_ptr(),
+                            b.complex_out.as_mut_ptr(),
+                            flags,
+                        )
+                    }
+                })
             }
             // C2R reads the n/2+1 half spectrum, writes n reals.
             Kind::Inverse => {
-                buffers.complex_in = zeros(n / 2 + 1)?;
-                buffers.real_in = zeros(n)?;
+                complex_in = zeros(n / 2 + 1)?;
+                real_in = zeros(n)?;
+                (0, 0, |b, table, flags| {
+                    // SAFETY: `complex_in` has `n / 2 + 1` initialized
+                    // `Complex<R>` elements and `real_in` has `n` (`b.native`)
+                    // initialized `R` elements; caller holds the precision lock.
+                    unsafe {
+                        (table.pi)(
+                            b.native,
+                            b.complex_in.as_mut_ptr(),
+                            b.real_in.as_mut_ptr(),
+                            flags,
+                        )
+                    }
+                })
             }
-        }
-        Ok(buffers)
+        };
+        Ok(Self {
+            complex_in,
+            complex_out,
+            real_in,
+            real_out,
+            native,
+            arg,
+            extra_flags,
+            call,
+        })
+    }
+
+    // SAFETY: the caller must hold the precision `R` planner lock.
+    unsafe fn create_plan(&mut self, table: &Table<R>, flags: u32) -> Handle {
+        let flags = flags | self.extra_flags;
+        #[cfg(test)]
+        trace_flags(flags);
+        (self.call)(self, table, flags)
     }
 }
 pub(crate) struct Plan<R: Real> {
@@ -419,7 +515,7 @@ impl<R: Real> Plan<R> {
         options: PlanOptions,
         flags: u32,
     ) -> Result<Self, FftwError> {
-        let native = checked_len::<R>(n)?;
+        checked_len::<R>(n)?;
         if matches!(kind, Kind::R2r(R2rKind::DctI, _)) && n < 2 {
             return Err(FftwError::InvalidOptions(
                 "DCT-I length must be at least two",
@@ -432,10 +528,9 @@ impl<R: Real> Plan<R> {
         #[cfg(test)]
         trace("limit/plan");
         let _reset = Reset(&table.limit);
-        // SAFETY: dimensions fit c_int, and every pointer below refers to an
-        // initialized buffer of exactly the length its transform needs: n complex
-        // values per C2C array, n reals in and n/2+1 complex out for R2C, n/2+1
-        // complex in and n reals out for C2R, and n reals per R2R array.
+        // SAFETY: `PlanningBuffers::new` validated `c_int` dimensions and
+        // allocated initialized buffers matching `kind`; `_guard` serializes
+        // planner state and time-limit mutation for precision `R`.
         // Complex<T> has repr(C), two consecutive T fields (num-complex).
         // UNALIGNED removes SIMD alignment constraints, NOT alias constraints.
         let handle = unsafe {
@@ -452,58 +547,7 @@ impl<R: Real> Plan<R> {
                     "planning unwind"
                 );
             }
-            match kind {
-                Kind::Complex(d, ip) => {
-                    #[cfg(test)]
-                    trace_flags(flags | FFTW_PRESERVE_INPUT);
-                    (table.pc)(
-                        native,
-                        buffers.complex_in.as_mut_ptr(),
-                        if ip {
-                            buffers.complex_in.as_mut_ptr()
-                        } else {
-                            buffers.complex_out.as_mut_ptr()
-                        },
-                        if d == FftDirection::Forward { -1 } else { 1 },
-                        flags | FFTW_PRESERVE_INPUT,
-                    )
-                }
-                Kind::R2r(kind, ip) => {
-                    #[cfg(test)]
-                    trace_flags(flags | FFTW_PRESERVE_INPUT);
-                    (table.pr)(
-                        native,
-                        buffers.real_in.as_mut_ptr(),
-                        if ip {
-                            buffers.real_in.as_mut_ptr()
-                        } else {
-                            buffers.real_out.as_mut_ptr()
-                        },
-                        kind as c_int,
-                        flags | FFTW_PRESERVE_INPUT,
-                    )
-                }
-                Kind::Forward => {
-                    #[cfg(test)]
-                    trace_flags(flags);
-                    (table.pf)(
-                        native,
-                        buffers.real_in.as_mut_ptr(),
-                        buffers.complex_out.as_mut_ptr(),
-                        flags,
-                    )
-                }
-                Kind::Inverse => {
-                    #[cfg(test)]
-                    trace_flags(flags);
-                    (table.pi)(
-                        native,
-                        buffers.complex_in.as_mut_ptr(),
-                        buffers.real_in.as_mut_ptr(),
-                        flags,
-                    )
-                }
-            }
+            buffers.create_plan(&table, flags)
         };
         drop(_reset);
         let handle = NonNull::new(handle).ok_or(FftwError::NullPlan)?;
