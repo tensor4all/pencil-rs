@@ -1,14 +1,8 @@
 use std::fmt;
-use std::marker::PhantomData;
 use std::mem::size_of;
-#[cfg(feature = "fftw")]
-use std::sync::Arc;
-
-use rustfft::FftPlanner;
 
 use super::r2r::{
-    LocalR2rError, R2rKernel, R2rScalar, for_each_in_place_line, for_each_out_of_place_line,
-    r2r_from_complex, r2r_to_complex, validate_addressable,
+    LocalR2rError, R2rPlanCore, R2rScalar, r2r_from_complex, r2r_to_complex, validate_addressable,
 };
 use super::{Complex, FftReal};
 
@@ -30,21 +24,16 @@ use super::{Complex, FftReal};
 /// zero FFT scratch. Neither backend needs full-array temporary storage.
 /// Non-finite values follow ordinary IEEE arithmetic.
 pub struct LocalDhtPlan<T: R2rScalar> {
-    line_len: usize,
-    embedding_len: usize,
-    scratch_len: usize,
-    fft: R2rKernel<T::Real>,
-    marker: PhantomData<T>,
-    backend: super::backend::LocalBackend,
+    core: R2rPlanCore<T>,
 }
 
 impl<T: R2rScalar> fmt::Debug for LocalDhtPlan<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("LocalDhtPlan")
-            .field("line_len", &self.line_len)
-            .field("embedding_len", &self.embedding_len)
-            .field("scratch_len", &self.scratch_len)
+            .field("line_len", &self.core.line_len())
+            .field("embedding_len", &self.core.embedding_len())
+            .field("scratch_len", &self.core.scratch_len())
             .finish_non_exhaustive()
     }
 }
@@ -57,18 +46,8 @@ impl<T: R2rScalar> LocalDhtPlan<T> {
     /// converted into [`LocalR2rError`].
     pub fn new(line_len: usize) -> Result<Self, LocalR2rError> {
         validate_lengths::<T>(line_len)?;
-
-        let mut planner = FftPlanner::<T::Real>::new();
-        let fft = planner.plan_fft_forward(line_len);
-        let scratch_len = fft.get_inplace_scratch_len();
-        validate_addressable(scratch_len, size_of::<Complex<T::Real>>())?;
         Ok(Self {
-            line_len,
-            embedding_len: line_len,
-            scratch_len,
-            fft: R2rKernel::Rust(fft),
-            marker: PhantomData,
-            backend: super::backend::LocalBackend::RUST,
+            core: R2rPlanCore::new_rust(line_len, line_len)?,
         })
     }
 
@@ -80,48 +59,42 @@ impl<T: R2rScalar> LocalDhtPlan<T> {
         options: super::PlanOptions,
     ) -> Result<Self, super::BackendInitError<LocalR2rError>> {
         validate_lengths::<T>(line_len).map_err(super::BackendInitError::Local)?;
-        let plan = super::backend::r2r(line_len, pencil_fftw::R2rKind::Dht, options)
+        let kind = pencil_fftw::R2rKind::Dht;
+        let core = R2rPlanCore::new_fftw(line_len, kind, kind, options)
             .map_err(super::BackendInitError::Native)?;
-        Ok(Self {
-            line_len,
-            embedding_len: line_len,
-            scratch_len: 0,
-            fft: R2rKernel::Native([Arc::clone(&plan), plan]),
-            marker: PhantomData,
-            backend: super::backend::LocalBackend::fftw(options),
-        })
+        Ok(Self { core })
     }
 
     /// Returns the selected backend.
     pub fn backend_kind(&self) -> super::BackendKind {
-        self.backend.kind()
+        self.core.backend_kind()
     }
 
     /// Returns the FFTW options, when this plan uses FFTW.
     #[cfg(feature = "fftw")]
     pub fn backend_options(&self) -> Option<super::PlanOptions> {
-        self.backend.options()
+        self.core.backend_options()
     }
 
     /// Returns the number of values in each transformed line.
     pub fn line_len(&self) -> usize {
-        self.line_len
+        self.core.line_len()
     }
 
     /// Returns the required complex workspace capacity (`line_len`). FFTW uses
     /// it for two contiguous real component lines, not a complex FFT embedding.
     pub fn embedding_len(&self) -> usize {
-        self.embedding_len
+        self.core.embedding_len()
     }
 
     /// Returns the FFT scratch length (zero for native FFTW DHT).
     pub fn scratch_len(&self) -> usize {
-        self.scratch_len
+        self.core.scratch_len()
     }
 
     /// Returns the raw forward/backward composition factor.
     pub fn normalization_factor(&self) -> usize {
-        self.line_len
+        self.core.line_len()
     }
 
     /// Computes the unnormalized Hartley transform for every source line.
@@ -206,14 +179,14 @@ impl<T: R2rScalar> LocalDhtPlan<T> {
         scratch: &mut [Complex<T::Real>],
         normalize: bool,
     ) -> Result<(), LocalR2rError> {
-        for_each_out_of_place_line(
-            (self.line_len, self.embedding_len, self.scratch_len),
+        let line_len = self.core.line_len();
+        self.core.execute_out_of_place(
             src,
             dst,
             embedding_line,
             scratch,
             |src, dst| {
-                if self.line_len == 1 {
+                if line_len == 1 {
                     // The length-one DHT is the identity; copying the batch directly
                     // also preserves the exact bits of -0.0 and NaN payloads.
                     dst.copy_from_slice(src);
@@ -236,13 +209,13 @@ impl<T: R2rScalar> LocalDhtPlan<T> {
         scratch: &mut [Complex<T::Real>],
         normalize: bool,
     ) -> Result<(), LocalR2rError> {
-        for_each_in_place_line(
-            (self.line_len, self.embedding_len, self.scratch_len),
+        let line_len = self.core.line_len();
+        self.core.execute_in_place(
             data,
             embedding_line,
             scratch,
             // The length-one in-place DHT is the identity: leave `data` untouched.
-            |_| self.line_len == 1,
+            |_| line_len == 1,
             |data_line, embedding_line, scratch| {
                 self.fill_and_fft(data_line, embedding_line, scratch);
                 self.write_line(data_line, embedding_line, normalize);
@@ -256,18 +229,12 @@ impl<T: R2rScalar> LocalDhtPlan<T> {
         embedding_line: &mut [Complex<T::Real>],
         scratch: &mut [Complex<T::Real>],
     ) {
-        self.fft.transform_line(
-            0,
-            source,
-            embedding_line,
-            self.embedding_len,
-            &mut scratch[..self.scratch_len],
-            |embedding| {
+        self.core
+            .transform_line(0, source, embedding_line, scratch, |embedding| {
                 for (embedding, &value) in embedding.iter_mut().zip(source) {
                     *embedding = r2r_to_complex(value);
                 }
-            },
-        );
+            });
     }
 
     fn write_line(
@@ -276,11 +243,10 @@ impl<T: R2rScalar> LocalDhtPlan<T> {
         embedding_line: &[Complex<T::Real>],
         normalize: bool,
     ) {
-        let line_len = self.line_len;
-        self.fft.write_line(
+        let line_len = self.core.line_len();
+        self.core.write_line(
             destination,
             embedding_line,
-            line_len,
             |destination| {
                 for (k, destination) in destination.iter_mut().enumerate() {
                     let value = embedding_line[k];
