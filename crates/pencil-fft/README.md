@@ -63,8 +63,9 @@ unreachable; `StorageLengthMismatch` and `LengthOverflow` keep their checks and
 order. Callers matching the old variant should remove that arm.
 
 `LocalC2cNdError::AllocationFailed { required }` was added (#242) for fallible
-owned-vector and line-buffer allocation in `LocalC2cNdPlan::new_col_major`;
-callers exhaustively matching `LocalC2cNdError` should handle that variant.
+owned-vector and line-buffer reservation in `LocalC2cNdPlan::new_col_major`
+(backend resource failures remain unconverted); callers exhaustively matching
+`LocalC2cNdError` should handle that variant.
 
 `LocalC2cPlan`'s four execution methods share private validation/execution
 helpers (#202); their public signatures and `LocalC2cError` variants are

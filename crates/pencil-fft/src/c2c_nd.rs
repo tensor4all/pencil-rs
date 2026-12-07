@@ -677,6 +677,7 @@ mod tests {
                 LocalC2cNdPlan::<R>::new_col_major(&[max_elements], &[0, 0]).err(),
                 Some(LocalC2cNdError::DuplicateAxis(0))
             );
+            #[cfg(target_pointer_width = "64")]
             assert_eq!(
                 LocalC2cNdPlan::<R>::new_col_major(&[max_elements], &[0]).err(),
                 Some(LocalC2cNdError::AllocationFailed {

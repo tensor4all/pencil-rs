@@ -23,6 +23,7 @@ impl Counts {
 thread_local! {
     static TRACKING: Cell<bool> = const { Cell::new(false) };
     static COUNTS: Cell<Counts> = const { Cell::new(Counts::ZERO) };
+    static FAIL_MIN_BYTES: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 struct CountingAllocator;
@@ -57,11 +58,17 @@ fn record(kind: Allocation) {
 // measured calls run synchronously on this same thread.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if FAIL_MIN_BYTES.with(|limit| limit.get().is_some_and(|min| layout.size() >= min)) {
+            return std::ptr::null_mut();
+        }
         record(Allocation::Alloc);
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if FAIL_MIN_BYTES.with(|limit| limit.get().is_some_and(|min| layout.size() >= min)) {
+            return std::ptr::null_mut();
+        }
         record(Allocation::AllocZeroed);
         unsafe { System.alloc_zeroed(layout) }
     }
@@ -71,6 +78,9 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if FAIL_MIN_BYTES.with(|limit| limit.get().is_some_and(|min| new_size >= min)) {
+            return std::ptr::null_mut();
+        }
         record(Allocation::Realloc);
         unsafe { System.realloc(pointer, layout, new_size) }
     }
@@ -269,4 +279,28 @@ fn f64_forward_first_and_repeated_allocate_nothing() {
 #[test]
 fn f64_inverse_first_and_repeated_allocate_nothing() {
     check_precision_and_direction::<f64>(true);
+}
+
+#[test]
+fn plan_line_buffer_reservation_failure_returns_allocation_failed() {
+    struct ResetFailLimit;
+    impl Drop for ResetFailLimit {
+        fn drop(&mut self) {
+            FAIL_MIN_BYTES.with(|limit| limit.set(None));
+        }
+    }
+
+    fn check<R: FftReal>() {
+        let line_len = 2048;
+        let min_bytes = line_len * std::mem::size_of::<Complex<R>>();
+        FAIL_MIN_BYTES.with(|limit| limit.set(Some(min_bytes)));
+        let _guard = ResetFailLimit;
+        assert_eq!(
+            LocalC2cNdPlan::<R>::new_col_major(&[line_len], &[0]).err(),
+            Some(LocalC2cNdError::AllocationFailed { required: line_len })
+        );
+    }
+
+    check::<f32>();
+    check::<f64>();
 }
