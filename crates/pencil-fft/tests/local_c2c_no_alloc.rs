@@ -22,25 +22,30 @@ fn record() {
     });
 }
 
-// Each test measures synchronously on its own thread; the TLS cells are
-// initialized before tracking is enabled.
+// SAFETY: every method delegates to `System` with the same arguments. Each test
+// measures synchronously on its own thread, and the TLS cells are initialized
+// before tracking is enabled.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         record();
+        // SAFETY: forwards the caller's layout and pointer contract unchanged to `System`.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         record();
+        // SAFETY: forwards the caller's layout and pointer contract unchanged to `System`.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: forwards the caller's layout and pointer contract unchanged to `System`.
         unsafe { System.dealloc(pointer, layout) }
     }
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         record();
+        // SAFETY: forwards the caller's layout and pointer contract unchanged to `System`.
         unsafe { System.realloc(pointer, layout, new_size) }
     }
 }
@@ -76,6 +81,7 @@ fn data<R: FftReal>(length: usize, convert: fn(f64) -> R) -> Vec<Complex<R>> {
 
 fn check_plan<R: FftReal>(line_len: usize, convert: fn(f64) -> R, inverse: bool) {
     let plan = LocalC2cPlan::<R>::new(line_len).unwrap();
+    let in_place_plan = LocalC2cPlan::<R>::new(line_len).unwrap();
     let batch = 3 * line_len;
     let src = data(batch, convert);
     let mut dst = vec![Complex::new(convert(0.0), convert(0.0)); batch];
@@ -101,9 +107,9 @@ fn check_plan<R: FftReal>(line_len: usize, convert: fn(f64) -> R, inverse: bool)
 
     let run_in_place = |data: &mut [Complex<R>], scratch: &mut [Complex<R>]| {
         if inverse {
-            plan.inverse_in_place(data, scratch)
+            in_place_plan.inverse_in_place(data, scratch)
         } else {
-            plan.forward_in_place(data, scratch)
+            in_place_plan.forward_in_place(data, scratch)
         }
     };
     assert_no_allocations(|| run_in_place(&mut in_place, &mut scratch));
