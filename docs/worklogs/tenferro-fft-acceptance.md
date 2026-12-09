@@ -39,9 +39,32 @@ cargo +1.96.0 run --profile ci --locked --example allocations
 
 長さ 1、3、4 の raw `irfft_into` は DC と偶数長 Nyquist の虚部を捨て、奇数長の最終ビンは捨てない。従って、ローカルの厳密なゼロ検査を置き換えるものではない。分散経路では横方向の逆変換後、C2R の直前に既存のバッチ別・平面別の有限性とノルムの検査を残す。比較対象である既存実装では `endpoint_validation_is_atomic_and_direction_aware` が両精度で合格し、`distributed_c2r_one_mpi_binary` が 1、4、6 ランクで合格した。新しい分散ラッパーの検証結果ではない。
 
-直列 CPU の `f64` で、独立した新規エンジンの `rfft_into` と `irfft_into` を各方向で 2 回呼んだ。長さ 1 では、どちらも 2 回目に Rust ヒープ要求 1 回（8 バイト）が残った。同じ向きの長さ 4 の呼び出しで先に内部バッファを準備すると、長さ 1 の 2 回目の要求はゼロになった。E0 では、利用者データに触れずに内部バッファを準備し、最初の利用者呼び出しを別に検査する必要がある。
+直列 CPU の `f64` で、独立した新規エンジンの `rfft_into` と `irfft_into` を各方向で 2 回呼んだ。長さ 1 では、どちらも 2 回目に Rust ヒープ要求 1 回（8 バイト）が残った。同じ向きの長さ 4 の呼び出しで先に内部バッファを準備すると、長さ 1 の 2 回目の要求はゼロになった。さらに各方向を独立した新規エンジンで、内部バッファ上の長さ 4 → 長さ 1 の順で準備してから別の利用者バッファに交換した。長さ 1 の初回・2 回目のどちらも要求は 0 回だった。これは E0 の初期化に使える条件であり、MPI を含めた E0 の実測ではない。
 
 `Complex64` の `32x32x32` 格子（524288 バイト）では、初回の最大単発要求は `fftn_into` が 524288 バイト、`fftn_in_place` と `ifftn_in_place` が各 512 バイトだった。実行器全体が報告した保持量は順に 1050024、40、40 バイトであり、個別バッファの内訳やコピー回数は測っていない。これらの経路と単軸 `fft_into`、`r2r_into`、`dht_into` は 2 回目に Rust ヒープを要求しなかった。論理 9 軸から空間軸 1 を選んで 3 軸に畳んだ借用ビューの構築も要求ゼロだった。アロケータは FFTW 内の native malloc を数えない。
+
+## ローカル速度比較（独立診断）
+
+`paired_c2c` は T0 の `LocalC2cNdPlan`（`26c11b0`）と固定版 tenferro の借用ビュー経路を同一 release バイナリにリンクし、別プロセスで実行する。比較用の `pencil-fft` 依存は `t0-comparison` を指定したときだけ解決グラフに入る。入力は `pbench` の `eval_c2c_nd_inplace` と同じ列優先 `[n,n,n,1]`、軸 `[0,1,2]`、batch 1。双方で非対称モード `[1,2,3]` の直接 DFT と全要素の復元を検査してから、初期入力を戻して正変換・正規化済み逆変換を 250 ms 以上反復し、7 対を個別に計時する。プラン構築、検査、出力は計時外で、借用ビューの構築は tenferro 側の呼び出しコストに含む。
+
+```sh
+# tools/tenferro-check から実行。PBENCH は d82ec20 の pencil-benchmark checkout。
+set -e
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+cargo +1.96.0 build --release --locked --features t0-comparison --example paired_c2c
+taskset -c 0-15 python3 paired-c2c.py "$CARGO_TARGET_DIR/release/examples/paired_c2c" \
+  "$PBENCH/benchmarks/scripts/pinned.sh" "$OUT"
+```
+
+`OUT` は新規ディレクトリを指定する。CPU 16、turbo 無効、各プロセス前後の busy 上限 5% で 6 組を計測し、組ごとに T0 と tenferro の順番を交代する。途中の guard 失敗やノイズ超過を除外して比較しない。これは 4 セルのみの診断であり、`pencil-benchmark` の全 suite や正式な 1.05 倍ゲートの PASS 判定には使えない。
+
+2026-12-09 10:37 UTC の試行は CPU 16 の開始前 idle 判定（exit 75）で停止した。有効な時間サンプルは 0、比率は未確定。別の動作検査では両実装の f32/f64、`32^3`/`64^3` の 4 セルずつで DFT・復元検査と 7 行の出力を確認したが、この時間を代用しない。
+
+## スレッドと依存
+
+同じ release バイナリの `tenferro` arm を `taskset -c 0 strace -f -qq -e trace=clone,clone3 -o threads.log .../paired_c2c tenferro` で別途実行し、全 4 セルを完走して `threads.log` は 0 行だった。この直列 CPU 経路は子スレッドを生成していない。これは FFTW の要求スレッド数や利用率の測定ではない。
+
+単独ハーネスで `cargo +1.96.0 tree --locked --edges normal --prefix none --format '{p}'` の重複を除き、ハーネス自身を含めて最小構成 97、`--features full` で 99、`--features fftw` で 98 パッケージ。最小構成への追加は `full` が `strided-nn` と `tenferro-cpu-fused`、`fftw` が `libloading`。速度比較用の `t0-comparison` はこれらの構成で無効。
 
 ## 残件
 

@@ -568,6 +568,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
+name = "pencil-fft"
+version = "0.1.0"
+source = "git+https://github.com/tensor4all/pencil-rs?rev=26c11b0275b19c76314bd4e845537907de28d997#26c11b0275b19c76314bd4e845537907de28d997"
+dependencies = [
+ "bytemuck",
+ "num-complex",
+ "realfft",
+ "rustfft",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1109,6 +1121,7 @@ name = "tenferro-check"
 version = "0.0.0"
 dependencies = [
  "num-complex",
+ "pencil-fft",
  "tenferro-cpu",
  "tenferro-fft",
  "tenferro-tensor",

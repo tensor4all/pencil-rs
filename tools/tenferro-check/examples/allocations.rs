@@ -72,7 +72,10 @@ fn real(n: usize, inverse: bool, seed: bool) {
                 "{} n={size} seed={seed}",
                 if inverse { "irfft_into" } else { "rfft_into" }
             );
-            let (_, repeat) = pair(&label, call);
+            let (first, repeat) = pair(&label, call);
+            if seed {
+                assert_eq!(first.0, 0, "first call with caller-owned buffers: {label}");
+            }
             if seed || size > 1 {
                 assert_eq!(repeat.0, 0, "{label}");
             }
@@ -83,6 +86,7 @@ fn real(n: usize, inverse: bool, seed: bool) {
     };
     if seed {
         run(4, false);
+        run(n, false);
     }
     run(n, true);
 }
