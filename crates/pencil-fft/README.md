@@ -34,21 +34,7 @@ including componentwise complex transforms, rather than complex FFT embeddings.
 The portable RustFFT algorithms remain unchanged.
 
 Local forward and backward transforms are unnormalized; inverse methods apply
-normalization. `LocalC2cNdPlan` provides MPI-free C2C transforms over selected
-axes of a column-major `Complex` slice (`shape[0]` is fastest). It preserves the
-supplied axes order, treats unselected dimensions as independent batches, and
-owns its FFT plans and line buffers. Its `forward` and `inverse` methods operate
-in place without Rust allocations; inverse normalization is applied once per
-selected axis. An empty axes list is a validated no-op. Consult the API
-documentation for error and shape rules.
-
-`LocalC2cNdPlan::owned_bytes()` reports the capacity-based size of the plan's
-`shape` and `axes` vectors and each axis's line and scratch buffers. The `axes`
-vector count includes its inline axis-plan handles, metadata, and padding; the
-getter excludes the plan's inline storage, backend-internal allocations,
-caller-owned data, and allocator overhead. It is a diagnostic of these direct
-`Vec` allocations, not RSS or total backend memory, and can vary by precision
-and enabled backend features.
+normalization.
 
 Distributed plan construction and execution are collective: all communicator
 ranks must enter compatible calls in the same order. Coordinate local allocation
@@ -62,10 +48,11 @@ bound and `Complex<R>` guarantee the in-place real view, so the variant was
 unreachable; `StorageLengthMismatch` and `LengthOverflow` keep their checks and
 order. Callers matching the old variant should remove that arm.
 
-`LocalC2cNdError::AllocationFailed { required }` was added (#242) for fallible
-owned-vector and line-buffer reservation in `LocalC2cNdPlan::new_col_major`
-(backend resource failures remain unconverted); callers exhaustively matching
-`LocalC2cNdError` should handle that variant.
+`LocalC2cNdPlan` and `LocalC2cNdError` were removed (#234) without a
+replacement in this crate. Local multidimensional in-place C2C belongs to
+`tenferro-fft`
+([tensor4all/tenferro-rs#2985](https://github.com/tensor4all/tenferro-rs/issues/2985)).
+The one-dimensional local plans are unchanged.
 
 `LocalC2cPlan`'s four execution methods share private validation/execution
 helpers (#202); their public signatures and `LocalC2cError` variants are
