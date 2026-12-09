@@ -1,0 +1,23 @@
+[package]
+name = "tenferro-check"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+
+[workspace]
+
+[features]
+full = ["tenferro-fft/full", "tenferro-cpu/full"]
+fftw = ["tenferro-fft/fftw"]
+
+[dependencies]
+num-complex = "0.4"
+tenferro-cpu = { git = "https://github.com/tensor4all/tenferro-rs", rev = "7dda5ce75f6db16535470b4d9257fa7ee669485b", default-features = false }
+tenferro-fft = { git = "https://github.com/tensor4all/tenferro-rs", rev = "7dda5ce75f6db16535470b4d9257fa7ee669485b", default-features = false }
+tenferro-tensor = { git = "https://github.com/tensor4all/tenferro-rs", rev = "7dda5ce75f6db16535470b4d9257fa7ee669485b", default-features = false }
+
+[profile.ci]
+inherits = "test"
+debug = 0
+incremental = false
