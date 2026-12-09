@@ -108,6 +108,16 @@ compare_cell!(c64, f64, 2e-13, 2e-11);
 fn main() {
     let backend = std::env::args().nth(1).expect("expected T0 or tenferro");
     assert!(matches!(backend.as_str(), "T0" | "tenferro"));
+    if let Some(path) = std::env::var_os("A4_AFFINITY_FILE") {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let allowed = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+            .unwrap()
+            .trim();
+        std::fs::write(path, format!("{allowed}\n")).unwrap();
+        assert_eq!(allowed, "16", "unexpected measured CPU set");
+    }
     println!("backend,n,precision,sample,ns");
     for n in [32, 64] {
         c32(n, &backend);

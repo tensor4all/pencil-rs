@@ -110,7 +110,14 @@ fn main() {
     });
     assert_eq!(folded, (0, 0));
     println!("folded view {folded:?}");
-    let shape = [32, 32, 32];
+    for n in [32, 64] {
+        grid_allocations(n);
+    }
+}
+
+fn grid_allocations(n: usize) {
+    println!("c64 grid {n}^3");
+    let shape = [n; 3];
     let count = shape.iter().product();
     let grid = count * size_of::<Complex64>();
     let x = Tensor::from_vec_col_major(shape, vec![Complex64::new(1., 0.); count]).unwrap();

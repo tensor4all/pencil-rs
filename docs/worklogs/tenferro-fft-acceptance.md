@@ -33,6 +33,7 @@ for n in 1 2; do
 done
 cargo +1.96.0 test --profile ci --locked --test endpoint
 cargo +1.96.0 run --profile ci --locked --example allocations
+cargo +1.96.0 run --release --locked --example allocations
 ```
 
 ## 端点とメモリ
@@ -42,6 +43,8 @@ cargo +1.96.0 run --profile ci --locked --example allocations
 直列 CPU の `f64` で、独立した新規エンジンの `rfft_into` と `irfft_into` を各方向で 2 回呼んだ。長さ 1 では、どちらも 2 回目に Rust ヒープ要求 1 回（8 バイト）が残った。同じ向きの長さ 4 の呼び出しで先に内部バッファを準備すると、長さ 1 の 2 回目の要求はゼロになった。さらに各方向を独立した新規エンジンで、内部バッファ上の長さ 4 → 長さ 1 の順で準備してから別の利用者バッファに交換した。長さ 1 の初回・2 回目のどちらも要求は 0 回だった。これは E0 の初期化に使える条件であり、MPI を含めた E0 の実測ではない。
 
 `Complex64` の `32x32x32` 格子（524288 バイト）では、初回の最大単発要求は `fftn_into` が 524288 バイト、`fftn_in_place` と `ifftn_in_place` が各 512 バイトだった。実行器全体が報告した保持量は順に 1050024、40、40 バイトであり、個別バッファの内訳やコピー回数は測っていない。これらの経路と単軸 `fft_into`、`r2r_into`、`dht_into` は 2 回目に Rust ヒープを要求しなかった。論理 9 軸から空間軸 1 を選んで 3 軸に畳んだ借用ビューの構築も要求ゼロだった。アロケータは FFTW 内の native malloc を数えない。
+
+同じプローブを release と ci の両プロファイルで実行し、全出力が一致した。`64^3` では `fftn_into` の初回最大要求が 4194304 バイト、実行器の保持量が 8390056 バイトだった。`fftn_in_place` と `ifftn_in_place` は初回最大 2048 バイト、保持量各 40 バイトで、`32^3`、`64^3` ともに反復時の要求は 0 回だった。D1 の候補はこの in-place 経路。保持量はピークではなく、T0 比のピークメモリ合格を意味しない。
 
 ## ローカル速度比較（独立診断）
 
@@ -56,7 +59,7 @@ taskset -c 0-15 python3 paired-c2c.py "$CARGO_TARGET_DIR/release/examples/paired
   "$PBENCH/benchmarks/scripts/pinned.sh" "$OUT"
 ```
 
-`OUT` は新規ディレクトリを指定する。CPU 16、turbo 無効、各プロセス前後の busy 上限 5% で 6 組を計測し、組ごとに T0 と tenferro の順番を交代する。途中の guard 失敗やノイズ超過を除外して比較しない。これは 4 セルのみの診断であり、`pencil-benchmark` の全 suite や正式な 1.05 倍ゲートの PASS 判定には使えない。
+`OUT` は新規ディレクトリを指定する。CPU 16、turbo 無効、各プロセス前後の busy 上限 5% で 6 組を計測し、組ごとに T0 と tenferro の順番を交代する。各 arm は `/proc/self/status` の CPU 許可リストを `.affinity` に書く。出力先には比較用バイナリ・lockfile・guard の SHA-256 とハーネスの HEAD も記録する。これは公式ランチャーのビルド証明ではない。各プロセスと guard を合わせて 120 秒で打ち切る。途中の guard 失敗やノイズ超過を除外して比較しない。これは 4 セルのみの診断であり、`pencil-benchmark` の全 suite や正式な 1.05 倍ゲートの PASS 判定には使えない。
 
 2026-12-09 10:37 UTC の試行は CPU 16 の開始前 idle 判定（exit 75）で停止した。有効な時間サンプルは 0、比率は未確定。別の動作検査では両実装の f32/f64、`32^3`/`64^3` の 4 セルずつで DFT・復元検査と 7 行の出力を確認したが、この時間を代用しない。
 

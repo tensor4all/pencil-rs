@@ -22,7 +22,7 @@ fn raw_irfft_discards_imaginary_endpoints_but_not_the_last_odd_bin() {
                 )
                 .unwrap();
             for (j, &v) in dest.as_slice::<f64>().unwrap().iter().enumerate() {
-                let expected = if k == 0 || n % 2 == 0 {
+                let expected = if k == 0 || (n % 2 == 0 && k == n / 2) {
                     0.
                 } else {
                     -2. * (std::f64::consts::TAU * (j * k) as f64 / n as f64).sin()
