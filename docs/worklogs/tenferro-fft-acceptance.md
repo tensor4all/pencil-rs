@@ -63,6 +63,17 @@ taskset -c 0-15 python3 paired-c2c.py "$CARGO_TARGET_DIR/release/examples/paired
 
 2026-12-09 10:37 UTC の試行は CPU 16 の開始前 idle 判定（exit 75）で停止した。有効な時間サンプルは 0、比率は未確定。別の動作検査では両実装の f32/f64、`32^3`/`64^3` の 4 セルずつで DFT・復元検査と 7 行の出力を確認したが、この時間を代用しない。
 
+11:07 UTC の別枠では `3cc4cfa` の両 arm が全セルを完走した。ホストは `shimanto`、CPU 16、turbo 無効。全 12 プロセスで affinity は `16`、guard は実行前後とも idle。各 7 サンプルを 6 組記録した[全時系列（ns）](tenferro-fft-paired-c2c-20261209.csv)を残す。
+
+| 格子 | 精度 | T0 の pooled median (ms) | tenferro の pooled median (ms) | tenferro/T0（診断値） |
+|---|---|---:|---:|---:|
+| `32^3` | f32 | 0.882533 | 0.866058 | 0.9813 |
+| `32^3` | f64 | 1.030718 | 0.939890 | 0.9119 |
+| `64^3` | f32 | 6.956289 | 6.557669 | 0.9427 |
+| `64^3` | f64 | 8.727982 | 8.361885 | 0.9581 |
+
+**判定は比較全体で `INCONCLUSIVE`**。`32^3` f64 の tenferro のセット中央値は順に 926701、1022998、938256、930766、946720、940404 ns で、半範囲 / 中央値が 0.051258（上限 0.05）。他のセルが範囲内でも速度回帰の有無は結論しない。この揺れの原因は未特定。閾値変更・個別セットの再計測はしていない。ELF SHA-256 は `0d46edbc85b27b93ba96fff93476ec7505d4d52bd6f00e5c2984d99a73249aa1`、lockfile は `2a1bead2c08e89cdf6bffe11557ee90fa029712ad9ad4a1ec062cd6752253327`。guard checkout は `f02c747`、`pinned.sh` と `idle_cpus.py` は `d82ec20` と同一だった。
+
 ## スレッドと依存
 
 同じ release バイナリの `tenferro` arm を `taskset -c 0 strace -f -qq -e trace=clone,clone3 -o threads.log .../paired_c2c tenferro` で別途実行し、全 4 セルを完走して `threads.log` は 0 行だった。この直列 CPU 経路は子スレッドを生成していない。これは FFTW の要求スレッド数や利用率の測定ではない。
@@ -71,4 +82,4 @@ taskset -c 0-15 python3 paired-c2c.py "$CARGO_TARGET_DIR/release/examples/paired
 
 ## 残件
 
-T0 と対にした実行時間、移行後の分散経路、FFTW の R2R/DHT 対応後の数値比較、公開版に対する MSRV 再検証は未完了。上の数値照合やヒープ計測をこれらの合格とはしない。
+対 T0 の時間比較は実行済みだが判定不能。移行後の分散経路、FFTW の R2R/DHT 対応後の数値比較、公開版に対する MSRV 再検証は未完了。上の数値照合やヒープ計測をこれらの合格とはしない。
