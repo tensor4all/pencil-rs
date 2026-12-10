@@ -117,8 +117,10 @@ three smaller corrections. The decisions it forced:
   next collective.
 - **Useful pool.** `CpuEngine::serial()` keeps 100 MiB of recycled buffers, so a
   stage whose pooled scratch is larger was dropped on release and allocated
-  again on every call. Construction raises the cap to twice the plan's largest
-  fold before the warm-up and then to the retained bytes the backend reports.
+  again on every call. Construction now sets the plan engine's retention limit
+  to `usize::MAX` instead of estimating a scratch size. The engine is private
+  and serial and only ever sees this plan's shapes, so what it retains is
+  bounded by the plan.
 - **In-place workspace.** `allocate_in_place_workspace` omits the out-of-place
   intermediate, which an in-place run never reads.
 - **Backend cause.** `MpiFftError::Backend` keeps the backend error as its
@@ -129,13 +131,44 @@ three smaller corrections. The decisions it forced:
   `pencil-array` too, and the numerics comparison checks both parts so a NaN in
   one cannot hide behind the other.
 
+### Second review round
+
+- **Layout in step, error afterwards.** The inverse's first stage runs inside the
+  layout-changing write, and its error used to leave the intermediate poisoned.
+  The next local transition then required the peers' layout and failed on that
+  rank alone while they waited. The writer now reports success and the stage
+  error is recorded beside it, so the intermediate commits the stage's output
+  layout exactly as on every peer, and the agreement after the last transition
+  reports the failure. The injection hook moved into the stage itself, so the
+  out-of-place and in-place inverse paths are covered at 1, 4 and 6 ranks.
+- **Stop on an agreed transition error.** Every `Err` a transition returns is
+  already agreed inside the transport (`agree_execute_descriptor`,
+  `agree_preflight`, and the point-to-point preflight/reservation reduction), so
+  an execution returns it at once on every rank instead of running the next
+  transition from a layout that rank does not have. An in-place carrier stays
+  poisoned on that path; local stage failures keep the continue-then-agree path
+  above.
+
 ### Retention measurement
 
 `tests/distributed_unified_no_alloc.rs` at one rank counts 10 allocations per
-`forward_into` regardless of shape. With the engine's cap forced to 1 KiB,
-`64^3` counts 16 and the shape-independence assertion fails; with the cap raised
-from the fold (`2 * 262144 * 16 B` on that shape) it is 10 again, so the pooled
-scratch is what the raise protects. `buffer_pool_cache_stats().retained_bytes`
-after the warm-up is 512 B at `32^3` and 2048 B at `64^3`, which is one and two
-64-element `Complex<f64>` lines: the line plus its in-place plan's scratch. The
-cap is therefore sized from two folds rather than one.
+`forward_into` regardless of shape, 8 on the empty point-to-point rank; that
+count is unchanged by the unlimited cap.
+
+A single undecomposed axis of length `6_700_417` of `Complex<f64>` (102 MiB of
+line) shows why no estimate works. A throwaway ignored unit test in
+`crates/pencil-fft/src/distributed/unified/tests.rs`, run as
+`mpiexec --oversubscribe -n 1 cargo test -p pencil-fft --features system --lib
+--locked -- --exact --ignored --nocapture`, built one 1-rank plan per cap, ran
+three `forward_into` calls and read `buffer_pool_cache_stats().retained_bytes`:
+
+| engine cap | retained |
+| --- | --- |
+| unlimited (what construction sets) | 537,188,368 B (512 MiB) |
+| `2 * line` (the retired estimate, 204 MiB) | 0 B |
+| the backend default, 100 MiB | 0 B |
+
+The backend keeps five lines' worth of pooled scratch for one stage, so any
+multiple of the fold is a guess that can only be too small, and a cap below the
+requirement drops the slab on every release. The unlimited cap is the only size
+that does not depend on the backend's internal scratch choices.
