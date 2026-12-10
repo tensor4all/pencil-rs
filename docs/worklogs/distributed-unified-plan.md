@@ -97,3 +97,45 @@ Environment: this worktree, `cargo 1.100.1` / `rustc 1.100.1` (MSRV check with
   `Ortho` agree with the legacy result divided by the selected-length product
   and its square root. The forward/inverse round trip stays inside `1e-10`
   (`f64`) and `2e-3` (`f32`) at all three norms.
+
+## Review fixes
+
+The cross-provider review of the first slice asked for collective safety and
+three smaller corrections. The decisions it forced:
+
+- **Continue then agree.** An execution whose local stage fails does not return
+  early any more. It records the first error, skips its remaining local stages,
+  still runs every transition, and makes one agreement after the last one: the
+  failing rank keeps its error, the peers return
+  `FftError::CollectivePreconditionFailed`, and the in-place carrier commits
+  only after that agreement, so a failed run leaves it poisoned on every rank.
+  The injected failure now lands on rank 0 only, which is what proves the
+  agreement; the earlier all-rank injection could not.
+- **Allocation between collectives.** The rank-local reservations in `fftn`,
+  `agree_run` and the descriptor build are gone. A failed reservation is not an
+  error in this crate, and converting one into `Err` left the peers inside the
+  next collective.
+- **Useful pool.** `CpuEngine::serial()` keeps 100 MiB of recycled buffers, so a
+  stage whose pooled scratch is larger was dropped on release and allocated
+  again on every call. Construction raises the cap to twice the plan's largest
+  fold before the warm-up and then to the retained bytes the backend reports.
+- **In-place workspace.** `allocate_in_place_workspace` omits the out-of-place
+  intermediate, which an in-place run never reads.
+- **Backend cause.** `MpiFftError::Backend` keeps the backend error as its
+  source; `tenferro_tensor::Error` is `Send + Sync + 'static`, so it boxes
+  without naming a tenferro type in the public error.
+- **Gates and comparison.** The `local-fft` dependency gates match package and
+  feature names as whole tokens, the `fftw` tree rejects `mpi`, `rsmpi-rt` and
+  `pencil-array` too, and the numerics comparison checks both parts so a NaN in
+  one cannot hide behind the other.
+
+### Retention measurement
+
+`tests/distributed_unified_no_alloc.rs` at one rank counts 10 allocations per
+`forward_into` regardless of shape. With the engine's cap forced to 1 KiB,
+`64^3` counts 16 and the shape-independence assertion fails; with the cap raised
+from the fold (`2 * 262144 * 16 B` on that shape) it is 10 again, so the pooled
+scratch is what the raise protects. `buffer_pool_cache_stats().retained_bytes`
+after the warm-up is 512 B at `32^3` and 2048 B at `64^3`, which is one and two
+64-element `Complex<f64>` lines: the line plus its in-place plan's scratch. The
+cap is therefore sized from two folds rather than one.
