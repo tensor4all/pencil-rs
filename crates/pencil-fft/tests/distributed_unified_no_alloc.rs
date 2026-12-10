@@ -1,4 +1,4 @@
-//! Local-stage allocation behaviour of the unified distributed complex plan.
+//! Local-stage allocation behaviour of the unified distributed plans.
 //!
 //! A counting global allocator records the allocations made on this thread
 //! while tracking is enabled. Every count below includes the per-call
@@ -114,6 +114,137 @@ fn counts<const N: usize, const M: usize>(
     (first, second, third)
 }
 
+/// One real direction: which family, and whether it runs `inverse_into`.
+#[derive(Clone, Copy, Debug)]
+enum RealRun {
+    R2cForward,
+    R2cInverse,
+    C2rForward,
+    C2rInverse,
+}
+
+/// Counts the first, second and third execution of one real direction on a
+/// fresh plan.
+///
+/// `real_shape` and `axes` fix the route; `extra` decides whether the local
+/// stages have data. A control with the same extra rank and a zero extent
+/// runs the same agreements and transitions without calling the backend, so
+/// equal counts mean the local stages allocate nothing.
+fn real_counts(
+    world: &mpi::topology::SimpleCommunicator,
+    run: RealRun,
+    real_shape: [usize; 3],
+    axes: &[isize],
+    extra: ExtraShape,
+) -> [usize; 3] {
+    let ranks = usize::try_from(world.size()).expect("MPI size fits usize");
+    let topology = MpiTopology::<1>::new(world, [ranks]).expect("process grid");
+    let options = FftnOptions::default().axes(axes.to_vec());
+    let zero = Complex::new(0.0, 0.0);
+    let run_options = MpiFftRunOptions::default();
+    let mut counts = [0; 3];
+    match run {
+        RealRun::R2cForward | RealRun::R2cInverse => {
+            let input = Pencil::new_default(Arc::clone(&topology), real_shape).expect("input");
+            let plan = MpiFftPlan::<f64, Complex<f64>, 3, 1>::rfftn(
+                input,
+                extra.clone(),
+                &options,
+                DistributedLayout::default(),
+            )
+            .expect("R2C plan");
+            let mut real = PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), 0.0)
+                .expect("real");
+            let mut half =
+                PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), zero)
+                    .expect("half");
+            let mut workspace = plan.allocate_workspace().expect("workspace");
+            for count in &mut counts {
+                *count = measure(|| {
+                    if matches!(run, RealRun::R2cForward) {
+                        plan.forward_into(&real, &mut half, &mut workspace, &run_options)
+                    } else {
+                        plan.inverse_into(&half, &mut real, &mut workspace, &run_options)
+                    }
+                    .expect("R2C run");
+                });
+            }
+        }
+        RealRun::C2rForward | RealRun::C2rInverse => {
+            let real_axis = usize::try_from(axes[axes.len() - 1]).expect("non-negative real axis");
+            let mut complex_shape = real_shape;
+            complex_shape[real_axis] = real_shape[real_axis] / 2 + 1;
+            let lengths = axes
+                .iter()
+                .map(|&axis| real_shape[usize::try_from(axis).expect("non-negative axis")])
+                .collect();
+            let input = Pencil::new_default(Arc::clone(&topology), complex_shape).expect("input");
+            let plan = MpiFftPlan::<Complex<f64>, f64, 3, 1>::irfftn(
+                input,
+                extra.clone(),
+                &options.shape(Some(lengths)),
+                DistributedLayout::default(),
+            )
+            .expect("C2R plan");
+            let mut half = PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero)
+                .expect("half");
+            let mut real = PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), 0.0)
+                .expect("real");
+            let mut workspace = plan.allocate_workspace().expect("workspace");
+            for count in &mut counts {
+                *count = measure(|| {
+                    if matches!(run, RealRun::C2rForward) {
+                        plan.forward_into(&half, &mut real, &mut workspace, &run_options)
+                    } else {
+                        plan.inverse_into(&real, &mut half, &mut workspace, &run_options)
+                    }
+                    .expect("C2R run");
+                });
+            }
+        }
+    }
+    counts
+}
+
+/// Real plans allocate no local-stage memory from the caller's first call,
+/// at real length one and logical rank nine included.
+///
+/// The pinned backend drops a released pool buffer of capacity one, which is
+/// the slab of a length-one real line, so without the plan's seeding every
+/// call would allocate it again and first-versus-steady would not see it. The
+/// zero-extent control runs the same agreements without any local stage.
+fn real_cases(world: &mpi::topology::SimpleCommunicator) {
+    let ranks = usize::try_from(world.size()).expect("MPI size fits usize");
+    let rank_nine = ExtraShape::new(vec![2, 2, 2, 2, 2, 2]).expect("rank-nine extra shape");
+    let control = ExtraShape::new(vec![2, 2, 2, 2, 2, 0]).expect("zero-count extra shape");
+    for (label, real_shape, axes) in [
+        // Only the local real axis of length one: no transition at all.
+        ("n=1 local", [1, 4, 2 * ranks], &[0isize][..]),
+        // The decomposed real axis moves before the boundary, and the
+        // transverse stages run around it.
+        ("n=6 decomposed", [3, 4, 6 * ranks], &[0, 1, 2][..]),
+    ] {
+        for run in [
+            RealRun::R2cForward,
+            RealRun::R2cInverse,
+            RealRun::C2rForward,
+            RealRun::C2rInverse,
+        ] {
+            let counts = real_counts(world, run, real_shape, axes, rank_nine.clone());
+            let empty = real_counts(world, run, real_shape, axes, control.clone());
+            println!("unified real alloc: {label} {run:?} rank-9 {counts:?} control {empty:?}");
+            assert_eq!(
+                counts, empty,
+                "{label} {run:?}: the local stages allocate on some call"
+            );
+            assert_eq!(
+                counts[0], counts[2],
+                "{label} {run:?}: first and steady counts differ"
+            );
+        }
+    }
+}
+
 #[test]
 fn distributed_unified_no_alloc_one_mpi_binary() {
     let universe = mpi::initialize().expect("MPI initialization failed");
@@ -183,6 +314,7 @@ fn distributed_unified_no_alloc_one_mpi_binary() {
             steady_64, steady_rank_nine,
             "the steady-state count depends on the logical rank"
         );
+        real_cases(&world);
     }
     drop(universe);
 }
