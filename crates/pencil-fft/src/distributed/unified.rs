@@ -114,7 +114,8 @@ impl MpiFftRunOptions {
 /// What one execution reports.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MpiFftRunReport<const N: usize> {
-    /// Per-stage timings, present only when [`MpiFftRunOptions::timing`] was set.
+    /// Per-stage timings. This slice rejects [`MpiFftRunOptions::timing`], so
+    /// the field is always `None`.
     pub timing: Option<super::TransformTiming<N>>,
 }
 
@@ -294,8 +295,7 @@ struct UnifiedStage<const N: usize, const M: usize> {
 /// The execution methods take `&self`, while the backend executor and engine
 /// take `&mut self`, so both live behind one mutex. A poisoned mutex is
 /// recovered instead of panicking: the backend holds no invariant that a panic
-/// elsewhere could break. The legacy plans are `Send + Sync`, and a mutex over
-/// `Send` values keeps this plan the same.
+/// elsewhere could break.
 struct LocalExec {
     inner: Mutex<LocalExecInner>,
 }
@@ -381,7 +381,8 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
 /// rejection fails on every rank instead of hanging.
 ///
 /// The plan owns the route, the checked transitions, one serial CPU engine and
-/// one local executor. It is `Send + Sync`; execution mutates only the caller's
+/// one local executor. Like the legacy plans it holds MPI communicator handles,
+/// so it is neither `Send` nor `Sync`; execution mutates only the caller's
 /// workspace, destination or carrier.
 ///
 /// This slice implements `Tin = Tout = Complex<R>`.
@@ -459,7 +460,9 @@ pub struct MpiFftWorkspace<T, const N: usize, const M: usize> {
 /// The active view is available while the carrier holds the plan's input or
 /// output endpoint layout. An execution poisons the carrier before its first
 /// write and commits the target state only after every local stage and
-/// transition succeeds; a poisoned carrier rejects the next call.
+/// transition succeeds. A poisoned carrier is rejected during the collective
+/// preflight, before any payload communication or write, so every rank fails
+/// together instead of leaving its peers in a transition.
 pub struct MpiFftInPlaceArray<T, const N: usize, const M: usize> {
     core: Arc<UnifiedCore<N, M>>,
     array: ManyPencilArray<T, N, M>,
