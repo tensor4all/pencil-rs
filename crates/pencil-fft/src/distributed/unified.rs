@@ -518,14 +518,6 @@ fn resolve_axes<const N: usize>(axes: &[isize]) -> Result<[bool; N], MpiFftError
     Ok(mask)
 }
 
-fn mask_axes<const N: usize>(mask: [bool; N]) -> Result<Vec<usize>, MpiFftError> {
-    let mut axes = Vec::new();
-    axes.try_reserve_exact(N)
-        .map_err(|_| FftError::AllocationFailed { required: N })?;
-    axes.extend((0..N).filter(|&axis| mask[axis]));
-    Ok(axes)
-}
-
 fn descriptor_len<const N: usize, const M: usize>(extra_shape: &ExtraShape) -> Option<usize> {
     N.checked_add(M)?
         .checked_add(1 + extra_shape.dimensions().len())?
@@ -545,10 +537,10 @@ fn build_descriptor<const N: usize, const M: usize>(
     scalar_width: usize,
 ) -> Result<Vec<u64>, MpiFftError> {
     let length = descriptor_len::<N, M>(extra_shape).ok_or(FftError::PreparationFailed)?;
-    let mut descriptor = Vec::new();
-    descriptor
-        .try_reserve_exact(length)
-        .map_err(|_| FftError::AllocationFailed { required: length })?;
+    // A rank-local allocation failure here would return before the next
+    // agreement and leave the peers inside it, so this allocates normally:
+    // resource failures are not converted into rank-local errors.
+    let mut descriptor = Vec::with_capacity(length);
     let extra_rank = extra_shape.dimensions().len();
     let extents = global_shape
         .iter()
@@ -788,7 +780,7 @@ where
                 .unwrap_or(FftError::CollectivePreconditionFailed.into()));
         }
         let mask = resolved.expect("agreed axis resolution succeeded");
-        let selected = mask_axes::<N>(mask)?;
+        let selected: Vec<usize> = (0..N).filter(|&axis| mask[axis]).collect();
 
         let descriptor = expected_len.and_then(|_| {
             build_descriptor::<N, M>(
@@ -1442,12 +1434,9 @@ fn agree_run<const N: usize, const M: usize>(
     operation: u64,
     run: MpiFftRunOptions,
 ) -> Result<(), MpiFftError> {
-    let mut descriptor = Vec::new();
-    descriptor
-        .try_reserve_exact(core.descriptor.len() + 2)
-        .map_err(|_| FftError::AllocationFailed {
-            required: core.descriptor.len() + 2,
-        })?;
+    // The descriptor agreement is the next collective, so a rank-local
+    // allocation failure must not turn into a rank-local error here.
+    let mut descriptor = Vec::with_capacity(core.descriptor.len() + 2);
     descriptor.extend_from_slice(&core.descriptor);
     descriptor.extend(run.descriptor_words());
     agree_execution_descriptor_ref::<N, M>(communicator, operation, &descriptor)?;
