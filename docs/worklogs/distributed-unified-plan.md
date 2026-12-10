@@ -73,11 +73,15 @@ Environment: this worktree, `cargo 1.100.1` / `rustc 1.100.1` (MSRV check with
 1.96.0), OpenMPI with `mpiexec --oversubscribe`, `--test-threads=1`.
 
 - Allocation counts (`tests/distributed_unified_no_alloc.rs`, counting
-  `#[global_allocator]`, one tracked `forward_into` call): 10 allocations for
-  the first caller execution, 10 for the second and 10 for the third, identical
-  for `32^3`, `64^3` and logical rank 9 (3 spatial + 6 extra axes) at 1, 4 and 6
-  ranks. The count is the per-call descriptor and agreement `Vec`s plus the
-  transport metadata; the local stages contribute nothing.
+  `#[global_allocator]`, one tracked `forward_into` call): the first caller
+  execution allocates exactly like the steady state everywhere. With the
+  Alltoallv transport the count is 10 for `32^3`, `64^3` and logical rank 9
+  (3 spatial + 6 extra axes) at 1, 4 and 6 ranks, so it does not scale with the
+  transformed shape or the logical rank. A point-to-point plan counts 10 on a
+  rank with peers and 8 on a rank whose decomposed extent is empty, because the
+  transport reserves request metadata per peer; both stay first-equals-steady.
+  The count is the per-call descriptor and agreement `Vec`s plus that transport
+  metadata; the local stages contribute nothing.
 - Numerics (`tests/distributed_unified_c2c.rs`): against the legacy `C2cPlan`
   on the same inputs, the largest observed element difference stays inside
   `1e-11` relative to the largest legacy magnitude for `f64` and `2e-4` for

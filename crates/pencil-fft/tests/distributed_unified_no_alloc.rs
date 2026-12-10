@@ -136,12 +136,23 @@ fn distributed_unified_no_alloc_one_mpi_binary() {
             scalar,
             DistributedLayout::default(),
         );
+        // Logical rank 9 on the same transport as the shapes above, so the two
+        // counts are comparable: the transport metadata is not shape-dependent,
+        // but a point-to-point plan is, so its own pair is measured separately.
         let (first_rank_nine, _, steady_rank_nine) = counts(
             &world,
             "rank 9",
             grid,
             [4, 4, 4],
-            rank_nine,
+            rank_nine.clone(),
+            DistributedLayout::default(),
+        );
+        let (first_point_to_point, _, steady_point_to_point) = counts(
+            &world,
+            "rank 9 point-to-point",
+            grid,
+            [4, 4, 4],
+            rank_nine.clone(),
             DistributedLayout {
                 transpose_method: TransposeMethod::PointToPoint,
                 permute_dims: false,
@@ -154,6 +165,10 @@ fn distributed_unified_no_alloc_one_mpi_binary() {
         assert_eq!(
             first_rank_nine, steady_rank_nine,
             "rank-nine first and steady counts differ"
+        );
+        assert_eq!(
+            first_point_to_point, steady_point_to_point,
+            "point-to-point first and steady counts differ"
         );
         // Nothing scales with the transformed shape or with the logical rank.
         assert_eq!(
