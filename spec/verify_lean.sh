@@ -6,12 +6,16 @@ CDPATH='' cd -- "$(dirname -- "$0")"
 echo "Building PencilSpec..."
 lake build
 
-# Plain ASCII module paths only, so each maps to exactly one Lean module name.
-EXPECTED_PATHS="$(find PencilSpec.lean PencilSpec -name '*.lean' | LC_ALL=C sort)"
-if grep -vxE '[A-Za-z0-9_]+(/[A-Za-z0-9_]+)*\.lean' <<<"$EXPECTED_PATHS"; then
-  echo "error: Lean source paths must be plain ASCII identifiers" >&2
-  exit 1
-fi
+# Plain identifier paths only, so each maps to exactly one Lean module name.
+# NUL-separated so a newline inside a file name cannot split one path into two.
+EXPECTED_PATHS=""
+while IFS= read -r -d '' path; do
+  if [[ ! "$path" =~ ^[A-Za-z_][A-Za-z0-9_]*(/[A-Za-z_][A-Za-z0-9_]*)*\.lean$ ]]; then
+    echo "error: Lean source path is not a plain identifier path: $path" >&2
+    exit 1
+  fi
+  EXPECTED_PATHS+="$path"$'\n'
+done < <(find PencilSpec.lean PencilSpec -name '*.lean' -print0)
 
 echo "Auditing every declaration in every PencilSpec module..."
 EXPECTED_PATHS="$EXPECTED_PATHS" lake env lean --stdin <<'LEAN'
@@ -20,7 +24,7 @@ import Lean
 
 open Lean
 
--- `sorry` shows up as `sorryAx` and `native_decide` as `Lean.ofReduceBool`, so
+-- `sorry` shows up as `sorryAx` and `native_decide` adds its own axiom, so
 -- allowing only the three standard axioms also rejects both.
 #eval show CoreM Unit from do
   let env ← getEnv

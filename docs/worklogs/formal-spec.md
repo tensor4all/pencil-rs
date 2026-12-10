@@ -65,9 +65,10 @@
     'sorry'` warnings.
   - Every one of the 708 declarations in the 6 `PencilSpec` modules depends
     only on `propext`, `Classical.choice` and `Quot.sound`, so none uses
-    `sorry` (`sorryAx`), `native_decide` (`Lean.ofReduceBool`) or a custom
-    axiom. `@[implemented_by]` and `@[extern]` are not checked: they change
-    compiled code only, and reach a proof only through `native_decide`.
+    `sorry` (`sorryAx`), `native_decide` (which adds an axiom of its own) or a
+    custom axiom. `@[implemented_by]` and `@[extern]` are not checked: they
+    change compiled code only, and reach a proof only through native
+    evaluation, which needs such an axiom.
 - **TLA+** (`./spec/tla/verify_tla.sh`, TLC2 `v1.8.0` on OpenJDK 25 locally
   and Temurin 21 in hosted `tla-models` CI):
   - All four 3-rank configurations (`P2pOverlap3Ranks.cfg`,
