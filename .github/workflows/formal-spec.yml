@@ -1,0 +1,84 @@
+name: Formal Spec
+
+on:
+  push:
+    paths:
+      - 'spec/**'
+      - '.github/workflows/formal-spec.yml'
+  pull_request:
+    paths:
+      - 'spec/**'
+      - '.github/workflows/formal-spec.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: formal-spec-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lean-proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      ELAN_VERSION: v4.5.0
+      ELAN_SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Cache Mathlib oleans
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/mathlib
+          key: mathlib-cache-${{ hashFiles('spec/lake-manifest.json') }}
+          restore-keys: |
+            mathlib-cache-
+
+      - name: Install pinned elan and Lean toolchain
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/elan.tar.gz \
+            "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${ELAN_SHA256}  /tmp/elan.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/elan-init
+          tar -xzf /tmp/elan.tar.gz -C /tmp/elan-init
+          /tmp/elan-init/elan-init -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat spec/lean-toolchain)"
+          (cd spec && "$HOME/.elan/bin/lean" --version)
+
+      - name: Fetch Mathlib prebuilt cache
+        working-directory: spec
+        run: lake exe cache get
+
+      - name: Build and audit Lean 4 proofs
+        run: ./spec/verify_lean.sh
+
+  tla-models:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TLA2TOOLS_VERSION: v1.8.0
+      TLA2TOOLS_SHA256: 28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Java
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Download and verify pinned tla2tools.jar
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/tla2tools.jar \
+            "https://github.com/tlaplus/tlaplus/releases/download/${TLA2TOOLS_VERSION}/tla2tools.jar"
+          echo "${TLA2TOOLS_SHA256}  /tmp/tla2tools.jar" | sha256sum -c -
+
+      - name: Run TLC model checks
+        run: ./spec/tla/verify_tla.sh /tmp/tla2tools.jar
