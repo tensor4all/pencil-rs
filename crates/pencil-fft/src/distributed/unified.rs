@@ -157,6 +157,11 @@ pub enum MpiFftError {
         kind: &'static str,
         /// The backend message.
         message: String,
+        /// The backend's own error, available through [`Error::source`].
+        ///
+        /// [`Error::source`]: std::error::Error::source
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
 }
 
@@ -177,6 +182,7 @@ fn map_backend(error: tenferro_tensor::Error) -> MpiFftError {
     MpiFftError::Backend {
         kind: backend_kind(error.kind()),
         message: error.to_string(),
+        source: Box::new(error),
     }
 }
 
@@ -485,6 +491,11 @@ impl<T, const N: usize, const M: usize> MpiFftInPlaceArray<T, N, M> {
     /// Borrows the active view while the carrier is in a valid state.
     ///
     /// This borrow is noncollective.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpiFftError::InvalidCarrierState`] while the carrier is
+    /// poisoned.
     pub fn view(&self) -> Result<PencilArrayView<'_, T, N, M>, MpiFftError> {
         self.ensure_viewable()?;
         self.array.active_view().map_err(map_array)
@@ -493,6 +504,11 @@ impl<T, const N: usize, const M: usize> MpiFftInPlaceArray<T, N, M> {
     /// Borrows the active mutable view while the carrier is in a valid state.
     ///
     /// This borrow is noncollective.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpiFftError::InvalidCarrierState`] while the carrier is
+    /// poisoned.
     pub fn view_mut(&mut self) -> Result<PencilArrayViewMut<'_, T, N, M>, MpiFftError> {
         self.ensure_viewable()?;
         self.array.active_view_mut().map_err(map_array)
@@ -782,6 +798,15 @@ where
     /// [`FftNorm::Ortho`] applies the reciprocal square root to both.
     ///
     /// The axes, the norm and the layout are part of the agreed descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpiFftError::Unsupported`] for a padded or cropped transform,
+    /// [`MpiFftError::InvalidAxes`] or [`MpiFftError::DuplicateAxes`] for a
+    /// rejected axis list, and the shared [`FftError`] variants for a
+    /// descriptor mismatch, a rejected route or a failed local preparation.
+    /// This call is collective: every rejection is agreed and returned on every
+    /// rank.
     pub fn fftn(
         input: Arc<Pencil<N, M>>,
         extra: ExtraShape,
@@ -934,7 +959,15 @@ where
         })
     }
 
-    /// Allocates a zero-initialized workspace for this plan.
+    /// Allocates a zero-initialized workspace for in-place and out-of-place
+    /// execution of this plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpiFftError::Fft`] for a failed local layout registration or
+    /// vector allocation. This call is noncollective, so the caller that does
+    /// not handle the error must agree it with its peers before the next
+    /// collective call.
     pub fn allocate_workspace(&self) -> Result<MpiFftWorkspace<Complex<R>, N, M>, MpiFftError> {
         let intermediate = ManyPencilArray::from_elem(
             self.core.pencils()?,
@@ -952,6 +985,12 @@ where
     /// out-of-place intermediate and this allocation leaves it out. The
     /// out-of-place methods reject such a workspace with
     /// [`FftError::WorkspaceMismatch`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpiFftError::Fft`] for a failed local vector allocation. This
+    /// call is noncollective, so the caller that does not handle the error must
+    /// agree it with its peers before the next collective call.
     pub fn allocate_in_place_workspace(
         &self,
     ) -> Result<MpiFftWorkspace<Complex<R>, N, M>, MpiFftError> {
@@ -973,6 +1012,13 @@ where
     }
 
     /// Allocates a zero-initialized in-place carrier in the input state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpiFftError::Fft`] for a failed local layout registration or
+    /// vector allocation. This call is noncollective, so the caller that does
+    /// not handle the error must agree it with its peers before the next
+    /// collective call.
     pub fn allocate_in_place(&self) -> Result<MpiFftInPlaceArray<Complex<R>, N, M>, MpiFftError> {
         let array = ManyPencilArray::from_elem(
             self.core.pencils()?,
@@ -993,6 +1039,18 @@ where
     /// The plan's [`FftNorm`] selects the normalization: `Backward` (the
     /// default) leaves this transform unnormalized, `Forward` divides by the
     /// transform lengths, and `Ortho` applies the reciprocal square root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::CollectiveDescriptorMismatch`] when the ranks pass
+    /// different run options, [`FftError::InputLayoutMismatch`],
+    /// [`FftError::OutputLayoutMismatch`], [`FftError::ExtraShapeMismatch`],
+    /// [`FftError::WorkspaceMismatch`] or [`FftError::WorkspaceTooSmall`] for a
+    /// rejected call, and [`MpiFftError::Unsupported`] for a non-default run
+    /// option. A local stage that fails returns that rank's own
+    /// [`MpiFftError::Backend`] or [`FftError`] while every other rank returns
+    /// [`FftError::CollectivePreconditionFailed`], and `dst` is unspecified on
+    /// every rank. This call is collective.
     pub fn forward_into(
         &self,
         src: &PencilArray<Complex<R>, N, M>,
@@ -1008,6 +1066,12 @@ where
     /// The plan's [`FftNorm`] selects the normalization: `Backward` (the
     /// default) divides by the transform lengths, `Forward` leaves this
     /// transform unnormalized, and `Ortho` applies the reciprocal square root.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same variants as [`MpiFftPlan::forward_into`], with `dst`
+    /// unspecified on every rank once a local stage fails. This call is
+    /// collective.
     pub fn inverse_into(
         &self,
         src: &PencilArray<Complex<R>, N, M>,
@@ -1061,6 +1125,17 @@ where
     ///     result
     /// }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpiFftError::InvalidCarrierState`] when the carrier holds the
+    /// other endpoint layout or is poisoned, [`FftError::WorkspaceMismatch`],
+    /// [`FftError::ExtraShapeMismatch`] or [`FftError::WorkspaceTooSmall`] for a
+    /// rejected workspace, and [`FftError::CollectiveDescriptorMismatch`] when
+    /// the ranks pass different run options. A local stage that fails returns
+    /// that rank's own error while every other rank returns
+    /// [`FftError::CollectivePreconditionFailed`], and the carrier ends poisoned
+    /// on every rank. This call is collective.
     pub fn forward_in_place(
         &self,
         carrier: &mut MpiFftInPlaceArray<Complex<R>, N, M>,
@@ -1071,6 +1146,12 @@ where
     }
 
     /// Runs the inverse transform inside `carrier`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same variants as [`MpiFftPlan::forward_in_place`], and a run
+    /// that fails leaves the carrier poisoned on every rank. This call is
+    /// collective.
     pub fn inverse_in_place(
         &self,
         carrier: &mut MpiFftInPlaceArray<Complex<R>, N, M>,

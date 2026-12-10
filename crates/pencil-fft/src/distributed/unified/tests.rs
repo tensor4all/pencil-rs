@@ -18,6 +18,19 @@ fn pinned_backend_revision_matches_the_manifest() {
     );
 }
 
+/// The backend error stays reachable through the public error's source, so a
+/// caller can inspect the structured cause instead of the message alone.
+#[test]
+fn backend_error_keeps_its_source() {
+    use std::error::Error as _;
+
+    let backend = tenferro_tensor::Error::shape_mismatch("add", [2], [3]);
+    let message = backend.to_string();
+    let error = map_backend(backend);
+    let source = error.source().expect("the backend error is the source");
+    assert_eq!(source.to_string(), message);
+}
+
 /// The retention cap a plan raises covers its largest fold, so the backend keeps
 /// the pooled lane scratch instead of reallocating it on every execution.
 ///
