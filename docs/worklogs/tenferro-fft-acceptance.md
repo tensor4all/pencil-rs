@@ -82,6 +82,17 @@ taskset -c 0-15 python3 paired-c2c.py "$CARGO_TARGET_DIR/release/examples/paired
 
 **判定は比較全体で `INCONCLUSIVE`**。`32^3` f64 の tenferro のセット中央値は順に 926701、1022998、938256、930766、946720、940404 ns で、半範囲 / 中央値が 0.051258（上限 0.05）。他のセルが範囲内でも速度回帰の有無は結論しない。この揺れの原因は未特定。閾値変更・個別セットの再計測はしていない。ELF SHA-256 は `0d46edbc85b27b93ba96fff93476ec7505d4d52bd6f00e5c2984d99a73249aa1`、lockfile は `2a1bead2c08e89cdf6bffe11557ee90fa029712ad9ad4a1ec062cd6752253327`。guard checkout は `f02c747`、`pinned.sh` と `idle_cpus.py` は `d82ec20` と同一だった。
 
+2026-12-10 06:46 UTC に、同じ手順と同じ判定基準で 6 組を計測し直した。上の判定不能の結果は差し替えずに残す。ハーネスは `014bba4`（`3cc4cfa` からの差分は `tests/endpoint_pipeline.rs` のみで、`paired_c2c` は同一）、ホスト `shimanto`、CPU 16、turbo 無効。計測前に、利用者のプロセスで CPU 許可リストが `0-31` のもの（他の pi セッション、agentmemory など）を `0-15` に移し、ノード 1（CPU 16–31）を空けた。全 12 プロセスで affinity は `16`、guard は実行前後とも idle。[全時系列（ns）](tenferro-fft-paired-c2c-20261210.csv)を残す。
+
+| 格子 | 精度 | T0 の pooled median (ms) | tenferro の pooled median (ms) | tenferro/T0（診断値） | 組内の最大半 IQR / 中央値 | 組間の最大半範囲 / 中央値 |
+|---|---|---:|---:|---:|---:|---:|
+| `32^3` | f32 | 0.872154 | 0.864072 | 0.9907 | 0.0023 | 0.0100 |
+| `32^3` | f64 | 1.029624 | 0.946107 | 0.9189 | 0.0011 | 0.0249 |
+| `64^3` | f32 | 6.712441 | 6.614636 | 0.9854 | 0.0011 | 0.0371 |
+| `64^3` | f64 | 8.748723 | 8.377524 | 0.9576 | 0.0008 | 0.0077 |
+
+組内・組間のばらつきは全セル・両 arm で上限 0.05 以内で、`paired-c2c.py` の出力は `Diagnostic complete (not a campaign gate verdict)`。全 4 セルで tenferro の pooled median が T0 以下だった。前回の 4 つの比と比べると差は 0.01 以内（`32^3` f32 は 0.9813 → 0.9907）。ELF SHA-256 は `ae9cef6a93a699f6e5b2c042a243076dc54b0d69a4053ec6fd3452b98b7e0b8a` で、前回と異なる（`paired_c2c` のソースと lockfile `2a1bead2…` は同一、再ビルドの結果がビット単位で一致しない理由は未調査）。これも 4 セルの診断で、`pencil-benchmark` の全 suite に対する 1.05 倍ゲートの PASS ではない。
+
 ## スレッドと依存
 
 同じ release バイナリの `tenferro` arm を `taskset -c 0 strace -f -qq -e trace=clone,clone3 -o threads.log .../paired_c2c tenferro` で別途実行し、全 4 セルを完走して `threads.log` は 0 行だった。この直列 CPU 経路は子スレッドを生成していない。これは FFTW の要求スレッド数や利用率の測定ではない。
@@ -90,4 +101,4 @@ taskset -c 0-15 python3 paired-c2c.py "$CARGO_TARGET_DIR/release/examples/paired
 
 ## 残件
 
-対 T0 の時間比較は実行済みだが判定不能。移行後の分散経路、FFTW の R2R/DHT 対応後の数値比較、公開版に対する MSRV 再検証は未完了。上の数値照合やヒープ計測をこれらの合格とはしない。
+対 T0 の時間比較は、4 セルの診断として 2026-12-10 の再計測でばらつき上限内に収まり、tenferro は全セルで T0 以下だった。`pencil-benchmark` の正式な候補比較は、D1 以降の候補をビルドできる E0 で行う。移行後の分散経路、FFTW の R2R/DHT 対応後の数値比較、公開版に対する MSRV 再検証は未完了。上の数値照合やヒープ計測をこれらの合格とはしない。
