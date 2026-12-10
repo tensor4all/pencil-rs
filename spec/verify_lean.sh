@@ -16,6 +16,7 @@ while IFS= read -r -d '' path; do
   fi
   EXPECTED_PATHS+="$path"$'\n'
 done < <(find PencilSpec.lean PencilSpec -name '*.lean' -print0)
+wait "$!" # a find failure (for example an unreadable directory) fails the audit
 
 echo "Auditing every declaration in every PencilSpec module..."
 EXPECTED_PATHS="$EXPECTED_PATHS" lake env lean --stdin <<'LEAN'
