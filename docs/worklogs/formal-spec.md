@@ -25,9 +25,8 @@
     exchange, the send/receive region agreement, the disjointness and
     exactly-once write claims, and the end-to-end value preservation across
     ranks through the real send and receive buffers, including the `skip_self`
-    direct copy), and `spec/PencilSpec/RegionWalk.lean` (the `advance_region`
-    walk of `copy_region_payload` and `copy_region_between` reads and writes
-    exactly the positions those modules name).
+    direct copy), and `spec/PencilSpec/RegionWalk.lean` (the modeled region
+    walk's read and write indices agree with those specifications).
   - Algorithm-specific conformance proofs under `spec/PencilSpec/Reductions/`:
     `DhtViaC2c.lean` (single complex DFT + mirror extraction) and
     `R2rViaC2c.lean` (symmetric/antisymmetric embedding into a complex DFT,
@@ -118,38 +117,22 @@
     `skipSelf_written` plus `selfCopySlot_not_unpacked` and `dstSlot_inj` for
     the exactly-once writes. Both paths and both exchange directions are
     therefore covered: what the value theorems do not cover is listed below.
-  - The region walk (issue #260). `advanceOuter` models `advance_region` as a
-    recursion over the outer axes: an axis that can move counts up and adds
-    its stride, and an axis that wraps first subtracts `counter * stride`,
-    resets to `0` and carries. `Walk.cursorAt p` is that step applied `p`
-    times from zero counters at `region_walk`'s `start = off r.lo`, and the
-    cursor is never built from `payloadCoord` or `finColDecode`.
-    `advanceOuter_spec` proves that one advance that is not past the last run
-    keeps the counters in range, adds one to their mixed-radix number and keeps
-    `offset = start + Σ counter * stride`; `cursorAt_spec` and
-    `cursorAt_counter` iterate it, and `cursorAt_off` gives
-    `offset + i * runStride = off (payloadCoord (p * runLen + i))` for lane `i`
-    of run `p` (`cursorAt_coord` and `cursorAt_runStart` read the counters and
-    the run start as that coordinate). `payloadCopy` and `betweenCopy` spell
-    the lanes of `copy_region_payload` and `copy_region_between` with the
-    contiguous `copy_from_slice` and the strided loop separately, and
-    `payloadCopy_pack`, `payloadCopy_unpack` (the same pairs reversed,
-    `payloadCopy_unpack_swap`) and `betweenCopy_eq` prove both forms land on
-    those positions. `slot_run`, `slot_inj`, `lane_coord` and `storage_inj`
-    give one lane per payload slot by `/` and `%` and distinct storage writes
-    through `Layout.off_injOn`. `pack_loop`, `unpack_loop` and `self_loop` add
-    the trailing block and the segment starts of `transfer_region_regions` and
-    `copy_self_region_regions`, so the pack writes `PeerSlot.index` with
-    `packValue`, the unpack reads `unpackIndex` and writes `dstSlot`, and the
-    self copy reads `selfCopyValue`'s index and writes `dstSlot`. Rank 1 is one
-    run (`outerLen_rank_one`), and a length-1 outer axis carries without its
-    stride entering the offset (`advanceOuter_unit`), the case of
-    `region_walk_wraps_length_one_axis_without_overflow`. Negative checks on
-    temporary copies: dropping the carry subtraction (and the proof's mention
-    of it) fails `advanceOuter_spec` at `o = base + Σ tail` with
-    `c 0 * stride 0 ≥ 1` in omega's counterexample; keeping the wrapped counter
-    instead of resetting it fails the counter-number and offset equations of
-    the same theorem; and `+ i` in the strided copy fails `runIndex_eq`.
+  - The region walk (issue #260). `advanceOuter` models `advance_region`:
+    count up and add the stride, or subtract `counter * stride` before
+    resetting the digit and carrying. `Walk.cursorAt p` applies the step `p`
+    times from zero counters and `start = off r.lo`. Coordinate decoding is
+    used to prove the model correct, not to construct the cursor.
+    `advanceOuter_spec` preserves the bounds and offset invariant when the
+    cursor has a next run, and `cursorAt_off` gives
+    `offset + i * runStride = off (payloadCoord (p * runLen + i))`.
+    `payloadCopy_pack`, `payloadCopy_unpack`, and `betweenCopy_eq` use that
+    identity for contiguous and strided lanes. `slot_run`, `slot_inj`, and
+    `storage_inj` show that each payload slot is one lane and that distinct
+    lanes of the same region have distinct storage offsets. `pack_loop`,
+    `unpack_loop`, and `self_loop` connect the modeled indices and values to
+    the existing exchange specification. Removing the carry subtraction or
+    reset breaks `advanceOuter_spec`; ignoring the stride in the strided
+    branch breaks `runIndex_eq`.
 - **TLA+** (`./spec/tla/verify_tla.sh`, TLC2 `v1.8.0` on OpenJDK 25 locally
   and Temurin 21 in hosted `tla-models` CI):
   - All four 3-rank configurations (`P2pOverlap3Ranks.cfg`,
@@ -168,16 +151,16 @@
 - **Exact real/complex arithmetic**: Lean proofs operate over exact `ℝ` and
   `ℂ`; IEEE-754 floating-point rounding, overflow, and backend accuracy remain
   covered by Rust unit/integration tests and the FFTW reference oracle.
-- **The region walk is modelled lane by lane**: `RegionWalk.lean` proves the
-  (read, write) index pair of every lane of `copy_region_payload` and
-  `copy_region_between`, and that the lanes cover each payload slot once and
-  write distinct storage positions. It does not model the sequential memory
-  state of the loop: that a lane's read is not disturbed by an earlier write
-  rests on Rust's separate `&[T]` source and `&mut [T]` destination, and the
-  slice bounds, `copy_from_slice`'s length check, `max_offset` and the
-  `debug_assert`s stay covered by the Rust preflight and tests. The `break`
-  before the last advance appears only as the hypothesis that an advance is
-  not past the last run.
+- **The region walk is modeled lane by lane**: `RegionWalk.lean` proves natural
+  number index equalities, not sequential memory updates. The specification
+  already has bounds such as `PeerSlot.index_lt_len`, `unpackIndex.isLt`,
+  `Layout.off_lt_localLen`, and `dstSlot_lt`. The correspondence to actual Rust
+  slice lengths, `copy_from_slice` checks, `max_offset`, `debug_assert`s, and
+  the separation of source and destination slices are outside the model.
+  Rust skips empty regions and zero extra counts, and breaks after copying
+  the last run without calling `advance_region`. The step theorem assumes a
+  next run exists. The pack and unpack results use in-range extra indices;
+  the self-copy result uses the extra index supplied by the caller.
 - **Peer order**: the Rust side indexes every peer structure by subcommunicator
   rank. `build_peer_metadata` walks `peer_index` over `0..size`, records that
   index as `peer_rank`, and looks up that rank's single-axis coordinate

@@ -3,13 +3,13 @@ import PencilSpec.TransposeExchange
 /-!
 # The region walk of a transpose
 
-`TransposeDistributed.lean` and `TransposeExchange.lean` say which storage value each payload
-slot holds. This module proves that the loops of `crates/pencil-array/src/transpose.rs` read and
-write exactly those positions, by modelling the walk as a recursion and proving it against the
-coordinates, not by defining the loop from the coordinates.
+`TransposeDistributed.lean` and `TransposeExchange.lean` specify which storage value each
+payload slot holds. This module models the region-walk loops of
+`crates/pencil-array/src/transpose.rs` and proves that each valid lane's read and write
+indices agree with that specification.
 
-The loop, for `N = n + 1` spatial axes. Axis `0` is the run; the outer axes `1 ..< n + 1` are
-`Fin n`, reached through `Fin.succ`.
+The model has `N = n + 1` spatial axes. Axis `0` is the run; the outer axes `1 ..< n + 1`
+are `Fin n`, reached through `Fin.succ`.
 
 - `Walk` is `RegionWalk`: `start`, `extent` and `stride`. `regionWalk` is `region_walk`, with
   `start = Layout.off r.lo`, `extent = Region.ext` and `stride = Layout.stride`. `Preflight` is
@@ -26,9 +26,10 @@ The loop, for `N = n + 1` spatial axes. Axis `0` is the run; the outer axes `1 .
 
 The proofs.
 
-- `advanceOuter_spec`: one advance keeps every counter in range, adds one to the mixed-radix
-  number of the counters, and keeps `offset = start + Σ counter * stride`. `cursorAt_spec` and
-  `cursorAt_counter` iterate it: the counters of run `p` are the outer digits of `p`.
+- `advanceOuter_spec`: from an in-range cursor with a next run, one advance keeps the
+  counters in range, adds one to their mixed-radix number, and preserves
+  `offset = start + Σ counter * stride`. `cursorAt_spec` and `cursorAt_counter` iterate
+  that result: the counters of run `p` are the outer digits of `p`.
 - `cursorAt_off`: lane `i` of run `p` sits at `offset + i * runStride`, which is
   `Layout.off (payloadCoord (p * runLen + i))`. `cursorAt_runStart` is lane `0`, and
   `cursorAt_coord` reads that coordinate as `r.lo` plus the lane and the counters.
@@ -41,11 +42,11 @@ The proofs.
   `unpackIndex` and writes `dstSlot`, and the self copy reads `selfCopyValue`'s index and
   writes `dstSlot`.
 
-The model is over `ℕ`. `usize` overflow, `max_offset`, the MPI `Count` limits, the
-`debug_assert`s and the `expect` paths are outside it. The callers skip empty regions and
-`extra_count = 0`, so those write nothing; `Preflight` and `Fin extra` carry that here.
-
-This module knows nothing about any Rust crate, MPI, or FFT backend.
+The model uses `ℕ` indices and does not model sequential memory updates. `usize` overflow,
+`max_offset`, the MPI `Count` limits, the `debug_assert`s and the `expect` paths are outside
+it. Rust skips empty regions and zero extra counts. The nonempty-region proofs use
+`Preflight` or an in-range slot; pack and unpack take `e : Fin extra`. The self-copy
+formula takes `e : ℕ`; the Rust caller supplies its range.
 -/
 
 namespace PencilSpec
@@ -154,8 +155,8 @@ def payloadCopy {n : ℕ} (w : Walk n) (payloadIsDestination : Bool) (p i : ℕ)
   else
     (payloadStart w.runLen p + i, runIndex w.runStride (w.cursorAt p).offset i)
 
-/-- `copy_region_between`, lane `i` of run `p`: the source index and the destination index.
-Both walks advance once per run; the copy is contiguous only when both runs are. -/
+/-- `copy_region_between`, lane `i` of run `p`: the source and destination indices.
+Both walks advance between successive runs. The copy is contiguous only when both runs are. -/
 def betweenCopy {n : ℕ} (ws wd : Walk n) (p i : ℕ) : ℕ × ℕ :=
   if ws.runStride = 1 ∧ wd.runStride = 1 then
     ((ws.cursorAt p).offset + i, (wd.cursorAt p).offset + i)
@@ -460,9 +461,7 @@ theorem payloadCopy_pack_coord (h : Preflight L r) {g : Fin (n + 1) → ℕ} (hg
   obtain ⟨hp, hi, hk⟩ := slot_run h (r.payload g) (Region.payload_lt r g hg)
   rw [payloadCopy_pack h _ _ hp hi, hk, Region.payloadCoord_payload r g hg]
 
-/-- **Storage slots are written once.** Two lanes with the same storage offset are the same
-lane: the decoded coordinates lie in the box, where `Layout.off` is injective, and decoding is
-injective on the payload slots. -/
+/-- Distinct lanes of one region have distinct storage offsets. -/
 theorem storage_inj (h : Preflight L r) {p i p' i' : ℕ} (hp : p < (regionWalk L r).outerLen)
     (hi : i < (regionWalk L r).runLen) (hp' : p' < (regionWalk L r).outerLen)
     (hi' : i' < (regionWalk L r).runLen)
@@ -544,11 +543,8 @@ section Pencil
 
 variable {n M : ℕ} (PS PD : Pencil (n + 1) M) (t : Fin M)
 
-/-- **The pack loop fills `sendBuffer`.** For peer `k`, trailing index `e` and payload slot
-`s`, the lane `(s / runLen, s % runLen)` of `copy_region_payload` inside
-`transfer_region_regions` reads source storage `e * localLen + read`, which holds `packValue`,
-and writes send-buffer index `sendSegStart + write`, which is the slot's `PeerSlot.index`
-(`sendBuffer_index`). -/
+/-- The modeled pack lane for peer `k`, trailing index `e` and payload slot `s` reads
+`packValue` from source storage and has the write index `PeerSlot.index` for that slot. -/
 theorem pack_loop {α : Type} (cS : Fin M → ℕ) (extra : ℕ) (k : Fin (PS.parts t)) (e : Fin extra)
     (s : Fin (sendSize PS PD t cS k)) (src : (Fin M → ℕ) → ℕ → α) :
     s.val / (sendWalk PS PD t cS k).runLen < (sendWalk PS PD t cS k).outerLen ∧
@@ -570,11 +566,8 @@ theorem pack_loop {α : Type} (cS : Fin M → ℕ) (extra : ℕ) (k : Fin (PS.pa
   · simp only [sendWalk, payloadCopy_pack h _ _ hp hi, hk, packValue]
   · simp only [sendWalk, payloadCopy_pack h _ _ hp hi, hk, sendIndex_seg]
 
-/-- **The unpack loop reads `unpackIndex` and writes `dstSlot`.** For peer `j`, trailing index
-`e` and a coordinate `g` of the receive region, the lane `(payload g / runLen,
-payload g % runLen)` of `copy_region_payload` reads receive-buffer index
-`recvSegStart + read`, which is `unpackIndex`, and writes destination storage
-`e * localLen + write`, which is `dstSlot`. -/
+/-- The modeled unpack lane for peer `j`, trailing index `e` and coordinate `g` has read
+index `unpackIndex` in the receive buffer and write index `dstSlot` in destination storage. -/
 theorem unpack_loop (c : Fin M → ℕ) (extra : ℕ) (j : Fin (PS.parts t)) (e : Fin extra)
     {g : Fin (n + 1) → ℕ} (hg : g ∈ (recvRegion PS PD t c j).toSet) :
     (recvRegion PS PD t c j).payload g / (recvWalk PS PD t c j).runLen <
@@ -606,12 +599,9 @@ theorem selfRegion_eq (c : Fin M → ℕ) :
   unfold sendRegion recvRegion
   rw [Function.update_eq_self]
 
-/-- **The direct copy reads `selfCopyValue` and writes `dstSlot`.** For a coordinate `g` of the
-self region and a trailing index `e`, the lane `(payload g / runLen, payload g % runLen)` of
-`copy_region_between` inside `copy_self_region_regions` reads source storage
-`e * localLen + read`, which holds `selfCopyValue`, and writes destination storage
-`e * localLen + write`, which is `dstSlot`. The loop runs `outer_len` and `run_len` of the source
-walk; both walks cover the same rectangle (`selfRegion_eq`). -/
+/-- The modeled self-copy lane for coordinate `g` and trailing index `e` reads
+`selfCopyValue` from source storage and has the write index `dstSlot`. The Rust caller
+supplies `e` in `0 ..< extra_count`, and both walks cover the same rectangle. -/
 theorem self_loop {α : Type} (c : Fin M → ℕ) (e : ℕ) {g : Fin (n + 1) → ℕ}
     (hg : g ∈ (recvRegion PS PD t c (c t)).toSet) (src : (Fin M → ℕ) → ℕ → α) :
     (recvRegion PS PD t c (c t)).payload g / (sendWalk PS PD t c (c t)).runLen <
