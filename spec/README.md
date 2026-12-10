@@ -30,6 +30,13 @@ models, independent of the Rust Cargo workspace.
   as its loop, whose destination map is a bijection on the written range
   (`localIndex_bijective`, every destination slot written exactly once) and
   whose value theorem is `localTranspose_value`.
+- `PencilSpec/TransposeBuffer.lean`: the flat peer buffer of a packed exchange.
+  `PeerSlot` is the triple a flat index encodes and `PeerSlot.index` is
+  `displacement * extra + e * spatial_len + slot`, the `payload_offset` that
+  `transfer_region_regions` reads and writes; the slots and the indices
+  `0 ..< disp parts * extra` correspond exactly (`index_inj`,
+  `index_bijective`), and a peer's block ends before the next one starts
+  (`start_add_size_le_start`).
 - `PencilSpec/TransposeDistributed.lean`: value-level correctness of the
   distributed transpose. `Pencil` is a rank distribution (global shape, process
   grid, injective spatial-axis decomposition, local permutation) with
@@ -37,12 +44,22 @@ models, independent of the Rust Cargo workspace.
   (`owns_existsUnique`). Send and receive regions agree as identical rectangles
   (`sendRegion_eq_recvRegion`, theorem 2); the receive regions partition the
   destination box (`recvRegion_existsUnique`) and every destination storage slot
-  has unique writer (`unpack_write_unique`), the peer segments are disjoint
-  (`sendSeg_disjoint`, `sendSeg_lt_sendLen`) (theorem 3); and the end-to-end
-  claim `distributedTranspose_owner_value` states that each destination slot
-  `e * localLen + off layoutD g` holds the source value at
-  `e * localLen + off layoutS g`, with `selfRegion_value` covering the
-  `skip_self` path (theorem 4).
+  has unique writer (`unpack_write_unique`), the peer segments are disjoint and
+  inside the workspace on both sides (`sendSeg_disjoint`,
+  `sendSeg_lt_sendLen`, `recvSeg_disjoint`, `recvSeg_lt_recvLen`) (theorem 3).
+- `PencilSpec/TransposeExchange.lean`: theorem 4, through the real buffers. The
+  pack is a flat send buffer (`sendBuffer`), the exchange copies the sender's
+  slice for `c t` into the receiver's slice for that sender
+  (`exchangedBuffer`, `exchangedBuffer_index`, with equal slice lengths from
+  `recvSend_size`), and the unpack reads
+  `receive displacement * extra + e * spatial_len + payload` (`unpackSlot`).
+  `unpackSlot_value` chains the three and `distributedTranspose_owner_value`
+  states that each destination slot `e * localLen + off layoutD g` holds the
+  source value at `e * localLen + off layoutS g`. The `skip_self` path has its
+  own model (`skipSelfAt`): the direct copy for this rank's own peer
+  (`skipSelfAt_self`) and the unpack for the rest (`skipSelfAt_peer`), with
+  `skipSelf_value`, `skipSelf_written` and `selfCopySlot_not_unpacked` giving
+  value preservation and exactly-once writes.
 - `PencilSpec/Reductions/DhtViaC2c.lean`: proves single-FFT even/odd mirror
   extraction matches `PencilSpec.dht`.
 - `PencilSpec/Reductions/R2rViaC2c.lean`: proves symmetric/antisymmetric

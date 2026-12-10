@@ -16,12 +16,16 @@
     R2C/C2R inversion for even and odd lengths, and N-D axis separability), and
     `spec/PencilSpec/ArrayLayout.lean` (floor-rule partitioning, column-major
     offset/decode bijection, and transpose interval-intersection routing and
-    conservation), and `spec/PencilSpec/Transpose.lean` plus
-    `spec/PencilSpec/TransposeDistributed.lean` (value-level correctness of the
+    conservation), and `spec/PencilSpec/Transpose.lean`,
+    `spec/PencilSpec/TransposeBuffer.lean`,
+    `spec/PencilSpec/TransposeDistributed.lean` plus
+    `spec/PencilSpec/TransposeExchange.lean` (value-level correctness of the
     local and the distributed transpose: the layout offset bijection, the
-    permutation loop of `execute_views`, the send/receive region agreement, the
-    disjointness and exactly-once write claims, and the end-to-end value
-    preservation across ranks).
+    permutation loop of `execute_views`, the flat peer buffers of the packed
+    exchange, the send/receive region agreement, the disjointness and
+    exactly-once write claims, and the end-to-end value preservation across
+    ranks through the real send and receive buffers, including the `skip_self`
+    direct copy).
   - Algorithm-specific conformance proofs under `spec/PencilSpec/Reductions/`:
     `DhtViaC2c.lean` (single complex DFT + mirror extraction) and
     `R2rViaC2c.lean` (symmetric/antisymmetric embedding into a complex DFT,
@@ -66,9 +70,9 @@
 
 - **Lean 4** (`./spec/verify_lean.sh`, Lean `v4.37.0-rc2` with Mathlib
   `v4.37.0-rc2`):
-  - `lake build` succeeded (4,265 jobs, exit 0) with no `declaration uses
+  - `lake build` succeeded (4,269 jobs, exit 0) with no `declaration uses
     'sorry'` warnings.
-  - Every one of the 944 declarations in the 8 `PencilSpec` modules depends
+  - Every one of the 1022 declarations in the 10 `PencilSpec` modules depends
     only on `propext`, `Classical.choice` and `Quot.sound`, so none uses
     `sorry` (`sorryAx`), `native_decide` (which adds an axiom of its own) or a
     custom axiom. `@[implemented_by]` and `@[extern]` are not checked: they
@@ -83,14 +87,26 @@
     distributed transpose proves the send and receive regions of one peer are
     the same rectangle (`sendRegion_eq_recvRegion`), that the receive regions
     partition the destination box and every destination storage slot has a
-    unique writer (`recvRegion_existsUnique`, `unpack_write_unique`), that the
-    peer segments are disjoint and inside the workspace (`sendSeg_disjoint`,
-    `sendSeg_lt_sendLen`), and the end-to-end claim
-    `distributedTranspose_owner_value`: the destination slot
+    unique writer (`recvRegion_existsUnique`, `unpack_write_unique`), and that
+    the peer segments of both directions are disjoint and inside the workspace
+    (`sendSeg_disjoint`, `sendSeg_lt_sendLen`, `recvSeg_disjoint`,
+    `recvSeg_lt_recvLen`). The value theorem runs through the two real flat
+    buffers: the pack fills the send buffer at
+    `displacement * extra + e * spatial_len + payload` (`sendBuffer`), the
+    exchange copies the sender's slice for `c t` into the receiver's slice for
+    that sender (`exchangedBuffer_index`, with equal slice lengths from
+    `recvSend_size`), and the unpack reads the receive buffer at that same
+    index (`unpackSlot`). `unpackSlot_value` chains the three, and
+    `distributedTranspose_owner_value` states that the destination slot
     `e * localLen + off layoutD g` of the destination owner holds the source
     value at `e * localLen + off layoutS g` of the source owner, for every
     in-bounds global coordinate and trailing index. The `skip_self` path is
-    covered by `selfRegion_value`.
+    modelled separately (`skipSelfAt`): the direct copy for this rank's own
+    peer without reading a buffer (`skipSelfAt_self`) and the unpack for every
+    other peer (`skipSelfAt_peer`), with `skipSelf_value` for the value and
+    `skipSelf_written` plus `selfCopySlot_not_unpacked` and `dstSlot_inj` for
+    the exactly-once writes. Both paths and both exchange directions are
+    therefore covered: what the value theorems do not cover is listed below.
 - **TLA+** (`./spec/tla/verify_tla.sh`, TLC2 `v1.8.0` on OpenJDK 25 locally
   and Temurin 21 in hosted `tla-models` CI):
   - All four 3-rank configurations (`P2pOverlap3Ranks.cfg`,
@@ -112,12 +128,34 @@
 - **Transpose pack and unpack are modeled by their semantics**: `pack`,
   `exchange` and `unpack` are specified as which payload slot holds which
   storage value (`copy_region_payload`'s payload order, `transfer_region_regions`'s
-  segments), not by the `advance_region` odometer. Proving that the odometer
-  walk visits those slots in that order is not attempted; it stays covered by
-  the Rust tests.
+  segments), not by the `advance_region` odometer. The buffers themselves are
+  modelled (`sendBuffer`, `exchangedBuffer`, `unpackSlot`, indexed exactly as
+  `transfer_region_regions` indexes them), but proving that the odometer walk
+  visits those slots in that order is not attempted; it is tracked as issue
+  [#260](https://github.com/tensor4all/pencil-rs/issues/260) and stays covered
+  by the Rust tests until then.
+- **Peer order**: `build_peer_metadata` maps each subcommunicator rank to its
+  single-axis coordinate (`rank_to_coordinates_into`) and uses that as the peer
+  coordinate; the Alltoallv counts and displacements, the peer vector and the
+  point-to-point peers are all indexed by it. The model indexes peers directly
+  by coordinate (`PeerSlot`, `sendRegion`, `recvRegion`), so it identifies the
+  subcommunicator rank with the coordinate. That holds for an `MPI_Cart_sub`
+  subgroup whose ranks are ordered by their parent coordinates, but it is not
+  proved in Lean. The identification only fixes the displacement numbers, not
+  which value reaches which slot, because every count, displacement and peer
+  index is taken in that same order.
+- **Same topology on every rank, normal completion**: the model fixes one
+  `Pencil` per side, that is the same global shape, process grid, decomposition
+  and permutation on every rank, and assumes the exchange completes. A rank
+  with a different topology, an MPI failure, a panic or a lost process is
+  outside the model and remains covered by the Rust tests.
 - **No mechanical Rust-to-spec link**: Correspondence between the Lean/TLA+
   definitions and Rust code (`crates/pencil-array`, `crates/pencil-fft`) is
   maintained by review and tests, not by code extraction or refinement proofs.
+  In particular `Clone` is treated as a value-preserving copy, and the `usize`
+  and MPI `Count` limits are outside the `ℕ` model: an offset that would
+  overflow `usize` or exceed an MPI count is not modelled, and the Rust
+  preflight (`checked_mul`, `checked_add`, `i32::try_from`) is what rejects it.
 - **Separately enumerated R2R write slots**: `writtenIndices` in
   `spec/PencilSpec/Reductions/R2rViaC2c.lean` mirrors `buildEmbedding`'s write
   positions as an explicit list rather than being derived mechanically from

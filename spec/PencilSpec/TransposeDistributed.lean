@@ -26,12 +26,12 @@ preservation across ranks.
   sides agree on every payload index.
 - Theorem 3 (`recvRegion_existsUnique`, the segment lemmas): the receive regions
   partition the destination box, so `unpack_destination` writes every
-  destination coordinate exactly once, and the peer segments are pairwise
-  disjoint inside the workspace.
-- Theorem 4 (`distributedTranspose_value`, `selfRegion_value`): for every
-  in-bounds global coordinate, the destination storage slot of each owner holds
-  the source value of that coordinate, whether the self exchange ran or was
-  skipped.
+  destination coordinate exactly once, and the peer segments of both directions
+  are pairwise disjoint inside their workspace.
+
+`TransposeExchange.lean` carries theorem 4 on these regions: the flat send and
+receive buffers, the exchange copy that connects them, and the `skip_self`
+direct copy.
 
 Pack and unpack are modeled by their semantics - which payload slot holds which
 storage value - not by the odometer of `advance_region`. See
