@@ -10,8 +10,14 @@ backend is MPI-free and needs neither native FFTW nor Julia.
   libclang; use the same MPI implementation to build and run. See
   [Choosing the MPI backend](https://github.com/tensor4all/pencil-rs#choosing-the-mpi-backend); there is no `runtime` backend yet.
 - `distributed`: the MPI API itself; it does not select a backend, so use `system`.
+  It also adds the optional `tenferro-fft`, `tenferro-cpu` and `tenferro-tensor`
+  git dependencies pinned at revision `7dda5ce`. The published `tenferro-fft`
+  0.13.0 lacks the in-place C2C entry points and the borrowed-view 1-axis
+  executor this crate uses, so `distributed` cannot be published until tenferro
+  0.14 is released; a git revision is unpublishable on crates.io.
 - `fftw`: exposes explicit native FFTW constructors through `pencil-fftw`.
-  Enabling it does not switch the default provider. Explicit FFTW construction
+  Enabling it does not switch the default provider, and it enables
+  `tenferro-fft/fftw` only when `distributed` is already on. Explicit FFTW construction
   requires the separately installed Linux `libfftw3.so.3` (f64) or
   `libfftw3f.so.3` (f32); threaded plans also require the matching thread runtime.
   Loading/planning failures are errors, not silent RustFFT fallback.
@@ -21,6 +27,27 @@ and an explicit real length: forward is raw positive-sign C2R, backward is raw
 negative-sign R2C, and inverse is normalized R2C. It supports selected axes,
 batches, both transports and FFTW, but currently only out-of-place execution
 (no timing, collections or overlap variants).
+
+`MpiFftPlan<Tin, Tout, N, M>` is the unified distributed plan that replaces the
+per-family plans over time. It is built once from a canonical input pencil, an
+`ExtraShape`, the local backend's `FftnOptions` and a `DistributedLayout`, and it
+executes through `forward_into`/`inverse_into` with an `MpiFftWorkspace` and
+`MpiFftRunOptions`, returning an `MpiFftRunReport`. `FftNorm` and `FftnOptions`
+are re-exported here, so using the plan needs no direct backend dependency.
+`FftnOptions::axes` indexes the logical spatial axes (`0..N`, negative from `N`,
+empty for all of them, extra axes never selected) and `FftnOptions::norm`
+normalizes every stage axis, so the whole transform carries the product of the
+per-axis factors; an unnormalized positive-sign transform is `inverse_into`
+with `FftNorm::Forward`. Plans whose input and output element types agree also
+provide `forward_in_place` and `inverse_in_place` over an
+`MpiFftInPlaceArray` carrier. An in-place run never reads the out-of-place
+intermediate, so `allocate_in_place_workspace` leaves it out;
+`allocate_workspace` keeps it, and the in-place methods accept either. This
+first slice implements complex-to-complex
+transforms on the serial CPU backend only: a padded or cropped `shape` and any
+non-default run option return `MpiFftError::Unsupported`. The legacy `C2cPlan`,
+`R2cPlan`, `C2rPlan`, `R2rPlan`, `DhtPlan` and the mixed plans stay unchanged
+until they are removed, so both APIs can be used in one build.
 
 **Column-major contract:** `pencil-array`, the distributed C2C selected-axis
 route, the four distributed real families, and the mixed-axis plans use the

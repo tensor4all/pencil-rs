@@ -32,9 +32,27 @@ jobs:
       - name: Check local FFT dependency boundary
         run: |
           set -euo pipefail
-          cargo tree -p pencil-fft --no-default-features --edges normal --locked | tee /tmp/pencil-fft-local-tree.txt
-          if grep -Eq '(^|[[:space:]])(mpi|rsmpi-rt|pencil-array|pencil-fftw)([[:space:]]|$)' /tmp/pencil-fft-local-tree.txt; then
-            echo "local pencil-fft unexpectedly depends on MPI or pencil-array" >&2
+          # Match package names and the comma-separated `{f}` tokens, not substrings.
+          forbidden_local='(^|[[:space:]])(mpi|rsmpi-rt|pencil-array|pencil-fftw|tenferro(-[a-z0-9_-]+)?)([[:space:]]|$)'
+          forbidden_native='(^|[[:space:]])(mpi|rsmpi-rt|pencil-array|tenferro(-[a-z0-9_-]+)?)([[:space:]]|$)'
+          cargo tree -p pencil-fft --no-default-features --edges normal --locked > /tmp/pencil-fft-local-tree.txt
+          if grep -Eq "$forbidden_local" /tmp/pencil-fft-local-tree.txt; then
+            echo "local pencil-fft unexpectedly depends on MPI, pencil-array, or tenferro" >&2
+            exit 1
+          fi
+          cargo tree -p pencil-fft --features fftw --edges normal --locked > /tmp/pencil-fft-native-tree.txt
+          if grep -Eq "$forbidden_native" /tmp/pencil-fft-native-tree.txt; then
+            echo "pencil-fft with fftw but without distributed must not resolve MPI, pencil-array, or a tenferro package" >&2
+            exit 1
+          fi
+          if ! grep -Eq '(^|[[:space:]])pencil-fftw([[:space:]]|$)' /tmp/pencil-fft-native-tree.txt; then
+            echo "pencil-fft with fftw must resolve pencil-fftw" >&2
+            exit 1
+          fi
+          cargo tree -p pencil-fft --features system,fftw -e features --locked --prefix none \
+            --format '{p} [{f}]' > /tmp/pencil-fft-distributed-tree.txt
+          if ! grep -Eq '^tenferro-fft .*\[([^][,]+,)*[[:blank:]]*fftw[[:blank:]]*(,[^][,]+)*\]([[:blank:]]+\(\*\))?$' /tmp/pencil-fft-distributed-tree.txt; then
+            echo "pencil-fft with system,fftw must enable the tenferro-fft feature fftw" >&2
             exit 1
           fi
 
@@ -244,6 +262,12 @@ jobs:
                 cargo test -p pencil-fft --features system --test distributed_c2c \
                   --profile ci --locked "$case" -- --exact --nocapture --test-threads=1
             done
+            for suite in distributed_unified_c2c distributed_unified_no_alloc; do
+              echo "== $suite: $n ranks =="
+              timeout --foreground 240s mpiexec --oversubscribe -n "$n" \
+                cargo test -p pencil-fft --features system --test "$suite" \
+                  --profile ci --locked -- --nocapture --test-threads=1
+            done
           done
 
       - name: Run FFT, array-operation, named-I/O, and execution-contract matrices
@@ -305,6 +329,11 @@ jobs:
               cargo test -p pencil-fft --features system --lib --profile ci --locked \
                 distributed::tests::in_place_transaction_poison_survives_error_and_panic -- \
                 --exact --nocapture --test-threads=1
+            run_one timeout --kill-after=5s 240s \
+              mpiexec --oversubscribe -n "$n" \
+              cargo test -p pencil-fft --features system --lib --profile ci --locked \
+                distributed::unified::tests::collective_agreement_rank_asymmetry_and_in_place_poison -- \
+                --exact --ignored --nocapture --test-threads=1
             for suite in array_ops timing_overlap multi_input external_views mapped_reduction_alloc; do
               run_one timeout --kill-after=5s 240s \
                 mpiexec --oversubscribe -n "$n" \

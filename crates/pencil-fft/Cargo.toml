@@ -15,8 +15,18 @@ features = ["system"]
 
 [features]
 default = []
-distributed = ["dep:mpi", "dep:pencil-array", "mpi/complex"]
-fftw = ["dep:pencil-fftw"]
+distributed = [
+    "dep:mpi",
+    "dep:pencil-array",
+    "mpi/complex",
+    "dep:tenferro-fft",
+    "dep:tenferro-cpu",
+    "dep:tenferro-tensor",
+]
+# The optional `tenferro-fft` dependency keeps its native backend behind `fftw`
+# only when the unified distributed API is enabled, so `--features fftw` alone
+# still resolves no `tenferro-*` package.
+fftw = ["dep:pencil-fftw", "tenferro-fft?/fftw"]
 # Same name as tenferro-mpi's; implies `distributed`. See pencil-array for why there is no `runtime`.
 system = ["distributed", "pencil-array/system"]
 
@@ -29,10 +39,26 @@ thiserror.workspace = true
 mpi = { workspace = true, optional = true }
 pencil-array = { version = "0.1.0", path = "../pencil-array", default-features = false, optional = true }
 pencil-fftw = { version = "0.1.0", path = "../pencil-fftw", optional = true }
+# Pinned by revision: tenferro-fft 0.13.0 (crates.io) lacks the in-place C2C API
+# and the 1-axis borrowed-view executor this crate needs, so the unified
+# distributed API is unpublishable until tenferro 0.14 is released.
+tenferro-fft = { git = "https://github.com/tensor4all/tenferro-rs", rev = "7dda5ce75f6db16535470b4d9257fa7ee669485b", default-features = false, optional = true }
+tenferro-cpu = { git = "https://github.com/tensor4all/tenferro-rs", rev = "7dda5ce75f6db16535470b4d9257fa7ee669485b", default-features = false, optional = true }
+tenferro-tensor = { git = "https://github.com/tensor4all/tenferro-rs", rev = "7dda5ce75f6db16535470b4d9257fa7ee669485b", default-features = false, optional = true }
 
 [[test]]
 name = "distributed_c2c"
 path = "tests/distributed_c2c.rs"
+required-features = ["distributed"]
+
+[[test]]
+name = "distributed_unified_c2c"
+path = "tests/distributed_unified_c2c.rs"
+required-features = ["distributed"]
+
+[[test]]
+name = "distributed_unified_no_alloc"
+path = "tests/distributed_unified_no_alloc.rs"
 required-features = ["distributed"]
 
 [[test]]
