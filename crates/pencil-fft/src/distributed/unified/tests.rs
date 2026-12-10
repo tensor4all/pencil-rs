@@ -146,9 +146,8 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
                 Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch))
             ));
         }
-        // The plan raises the backend's retention cap to cover its largest fold
-        // at construction, so a stage above the 100 MiB default keeps its pooled
-        // scratch instead of reallocating on every execution.
+        // The backend's retention cap covers the plan's largest fold, so the
+        // pooled line scratch a stage asks for is never dropped on release.
         let largest_fold = plan
             .core
             .stages
