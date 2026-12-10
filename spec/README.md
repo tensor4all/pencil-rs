@@ -22,6 +22,48 @@ models, independent of the Rust Cargo workspace.
   bijection (`colMajorDecode_offset`, `colMajorOffset_decode`), and transpose
   interval-intersection routing and conservation (`transpose_unique_route`,
   `transpose_send_sum`, `transpose_recv_sum`, `transpose_total_conservation`).
+- `PencilSpec/Transpose.lean`: value-level correctness of the local transpose.
+  A `Layout` is a box plus the axis permutation `AxisPermutation` builds, with
+  `region_walk`'s stride, `logical_offsets`'s column-major offset, and
+  `local_len`; the offset is a bijection from the in-box coordinates onto
+  `0 ..< localLen` (`off_bijOn`). `LocalTransposePlan::execute_views` is modeled
+  as its loop, whose destination map is a bijection on the written range
+  (`localIndex_bijective`, every destination slot written exactly once) and
+  whose value theorem is `localTranspose_value`.
+- `PencilSpec/TransposeBuffer.lean`: the flat peer buffer of a packed exchange.
+  `PeerSlot` is the triple a flat index encodes and `PeerSlot.index` is
+  `displacement * extra + e * spatial_len + slot`, the `payload_offset` that
+  `transfer_region_regions` reads and writes; the slots and the indices
+  `0 ..< disp parts * extra` correspond exactly (`index_inj`,
+  `index_bijective`), and a peer's block ends before the next one starts
+  (`start_add_size_le_start`).
+- `PencilSpec/TransposeDistributed.lean`: value-level correctness of the
+  distributed transpose. `Pencil` is a rank distribution (global shape, process
+  grid, injective spatial-axis decomposition, local permutation) with
+  `local_ranges_for`'s `box` and the unique owner of a global coordinate
+  (`owns_existsUnique`). Send and receive regions agree as identical rectangles
+  (`sendRegion_eq_recvRegion`, theorem 2); the receive regions partition the
+  destination box (`recvRegion_existsUnique`) and every destination storage slot
+  has unique writer (`unpack_write_unique`), the peer segments are disjoint and
+  inside the workspace on both sides (`sendSeg_disjoint`,
+  `sendSeg_lt_sendLen`, `recvSeg_disjoint`, `recvSeg_lt_recvLen`) (theorem 3).
+- `PencilSpec/TransposeExchange.lean`: theorem 4, through the real buffers. The
+  pack is a flat send buffer (`sendBuffer`), the exchange copies the sender's
+  slice for `c t` into the receiver's slice for that sender
+  (`exchangedBuffer`, `exchangedBuffer_index`, with equal slice lengths from
+  `recvSend_size`), and the unpack reads
+  `receive displacement * extra + e * spatial_len + payload` (`unpackIndex`,
+  which is `recvSegStart` on `recvDisp`; `unpackIndex_eq` says that index is the
+  one the exchange wrote).
+  `unpackSlot_value` chains the three, and `distributedTranspose_slot_value`
+  states that each destination slot `e * localLen + off layoutD g` is written
+  from the peer that holds `g` (`unpackSlot_writer`) with the source value at
+  `e * localLen + off layoutS g` (`distributedTranspose_owner_value`). The
+  `skip_self` path has its own model (`skipSelfAt`): the direct copy for this
+  rank's own peer (`skipSelfAt_self`) and the unpack for the rest
+  (`skipSelfAt_peer`), with `skipSelf_slot_value`, `skipSelf_written` and
+  `selfCopySlot_not_unpacked` giving value preservation and exactly-once
+  writes.
 - `PencilSpec/Reductions/DhtViaC2c.lean`: proves single-FFT even/odd mirror
   extraction matches `PencilSpec.dht`.
 - `PencilSpec/Reductions/R2rViaC2c.lean`: proves symmetric/antisymmetric
