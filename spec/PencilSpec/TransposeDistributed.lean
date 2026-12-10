@@ -466,4 +466,195 @@ theorem box_update_hi_of_ne {N M : ℕ} (P : Pencil N M) (c : Fin M → ℕ) {t 
     (P.box (Function.update c t j)).hi a = (P.box c).hi a := by
   simp only [Pencil.box, Pencil.axisCoord_update_of_ne P c j h]
 
+
+/-! ## Theorem 3: disjointness and exactly-once writes -/
+
+/-- A receive region lies inside the destination box. -/
+theorem recvRegion_subset {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (j : ℕ) :
+    (recvRegion PS PD t c j).toSet ⊆ (PD.box c).toSet :=
+  fun _ hg => ((Region.mem_inter_iff _ _ _).mp hg).2
+
+/-- **Theorem 3, disjointness.** The receive regions of rank `c` partition its destination
+box: every coordinate of the box lies in exactly one of them. With `Region.payload_injOn`
+this is the exactly-once write claim for `unpack_destination`. -/
+theorem recvRegion_existsUnique {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
+    (h : DecompChange PS PD t) (c : Fin M → ℕ) (hc : PD.Valid c) (g : Fin N → ℕ) :
+    g ∈ (PD.box c).toSet ↔ ∃! j : Fin (PS.parts t), g ∈ (recvRegion PS PD t c j).toSet := by
+  constructor
+  · intro hgD
+    have hgs : g (PS.dec t) < PS.globalShape (PS.dec t) := by
+      have hmem : ∀ a, (PD.box c).lo a ≤ g a ∧ g a < (PD.box c).hi a := hgD
+      obtain ⟨-, hhi⟩ := hmem (PS.dec t)
+      rw [PD.box_hi_of_notMem c (PS.dec t) h.dec_source_notMem] at hhi
+      rw [← h.shape] at hhi
+      exact hhi
+    obtain ⟨j, hj⟩ := (partition_unique_owner (PS.globalShape (PS.dec t)) (PS.parts t)
+      (g (PS.dec t)) (PS.parts_pos t) hgs).exists
+    obtain ⟨hjlt, hjlo, hjhi⟩ := hj
+    refine ⟨⟨j, hjlt⟩, ?_, ?_⟩
+    · refine (Region.mem_inter_iff _ _ _).mpr ⟨?_, hgD⟩
+      intro a
+      by_cases haS : a = PS.dec t
+      · rw [haS, box_update_lo, box_update_hi]
+        exact ⟨hjlo, hjhi⟩
+      · have haS' : PS.dec t ≠ a := fun hc => haS hc.symm
+        by_cases haD : a = PD.dec t
+        · rw [haD, Pencil.box_lo_of_notMem PS _ (PD.dec t) h.dec_dest_notMem,
+            Pencil.box_hi_of_notMem PS _ (PD.dec t) h.dec_dest_notMem, h.shape]
+          have hgA := hgD (PD.dec t)
+          rw [Pencil.box_hi_dec] at hgA
+          have hpos : 0 < PD.parts t := by rw [← h.parts]; exact PS.parts_pos t
+          have hle := partEnd_le_length (PD.globalShape (PD.dec t)) (PD.parts t) (c t) hpos (hc t)
+          exact ⟨Nat.zero_le _, by omega⟩
+        · have haD' : PD.dec t ≠ a := fun hc => haD hc.symm
+          have hpeq : PS.axisParts a = PD.axisParts a := h.axisParts_congr haS' haD'
+          have hceq : PS.axisCoord c a = PD.axisCoord c a := h.axisCoord_congr haS' haD' c
+          rw [box_update_lo_of_ne PS c j haS', box_update_hi_of_ne PS c j haS']
+          simp only [Pencil.box, hpeq, hceq, h.shape]
+          exact hgD a
+    · intro j' hj'
+      have hmemS' := ((Region.mem_inter_iff _ _ _).mp hj').1
+      have hA := hmemS' (PS.dec t)
+      rw [box_update_lo, box_update_hi] at hA
+      exact Fin.ext ((partition_unique_owner (PS.globalShape (PS.dec t)) (PS.parts t)
+        (g (PS.dec t)) (PS.parts_pos t) hgs).unique ⟨j'.isLt, hA.1, hA.2⟩
+        ⟨hjlt, hjlo, hjhi⟩)
+  · rintro ⟨j, hj, -⟩
+    exact recvRegion_subset PS PD t c j hj
+
+
+/-- The destination storage slot of a coordinate, as `unpack_destination` computes it:
+the trailing `extra` block plus the local storage offset. -/
+def dstSlot {N M : ℕ} (PD : Pencil N M) (c : Fin M → ℕ) (e : ℕ) (g : Fin N → ℕ) : ℕ :=
+  e * (PD.layout c).localLen + (PD.layout c).off g
+
+/-- **Theorem 3, exactly-once writes.** For a destination slot inside the written range, the
+peer, the trailing index and the coordinate that write it are unique: `unpack_destination`
+writes every destination storage slot of rank `c` exactly once across its peers. -/
+theorem unpack_write_unique {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
+    (h : DecompChange PS PD t) (c : Fin M → ℕ) (hc : PD.Valid c) (extra : ℕ) {i : ℕ}
+    (hi : i < (PD.layout c).localLen * extra) :
+    ∃! w : Fin (PS.parts t) × Fin extra × (Fin N → ℕ),
+      w.2.2 ∈ (recvRegion PS PD t c w.1).toSet ∧ i = dstSlot PD c w.2.1 w.2.2 := by
+  have hlen : 0 < (PD.layout c).localLen := by
+    rcases Nat.eq_zero_or_pos (PD.layout c).localLen with h0 | hpos
+    · rw [h0, Nat.zero_mul] at hi
+      exact absurd hi (Nat.not_lt_zero _)
+    · exact hpos
+  have hext : ∀ a, 0 < (PD.layout c).ext a := fun a => Layout.ext_pos _ hlen a
+  have hes : i / (PD.layout c).localLen < extra := by
+    rcases Nat.eq_zero_or_pos extra with h0 | hpos
+    · rw [h0, Nat.mul_zero] at hi
+      exact absurd hi (Nat.not_lt_zero _)
+    · exact Nat.div_lt_of_lt_mul hi
+  have hss : i % (PD.layout c).localLen < (PD.layout c).localLen := Nat.mod_lt _ hlen
+  obtain ⟨g, hgin, hgoff⟩ := Layout.off_exists (PD.layout c) hext (i % (PD.layout c).localLen) hss
+  have hgbox : g ∈ (PD.box c).toSet := hgin
+  obtain ⟨j, hjrecv, hjun⟩ := (recvRegion_existsUnique PS PD t h c hc g).mp hgbox
+  refine ⟨(j, ⟨i / (PD.layout c).localLen, hes⟩, g), ⟨hjrecv, ?_⟩, ?_⟩
+  · show i = i / (PD.layout c).localLen * (PD.layout c).localLen + (PD.layout c).off g
+    rw [hgoff, Nat.mul_comm, Nat.div_add_mod]
+  · rintro ⟨j', e', g'⟩ ⟨hrecv', hval'⟩
+    have hg'box : g' ∈ (PD.box c).toSet := recvRegion_subset PS PD t c j' hrecv'
+    have hg'lt : (PD.layout c).off g' < (PD.layout c).localLen :=
+      Layout.off_lt_localLen (PD.layout c) g' hg'box
+    have hsplit : i = e'.val * (PD.layout c).localLen + (PD.layout c).off g' := hval'
+    have hoffEq : (PD.layout c).off g' = i % (PD.layout c).localLen := by
+      rw [hsplit, Nat.mul_comm e'.val, Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt hg'lt]
+    have hg' : g' = g :=
+      Layout.off_injOn (PD.layout c) hg'box hgbox (by rw [hoffEq, hgoff])
+    have he' : e' = ⟨i / (PD.layout c).localLen, hes⟩ := by
+      refine Fin.ext ?_
+      show e'.val = i / (PD.layout c).localLen
+      rw [hsplit, Nat.mul_comm e'.val, Nat.mul_add_div hlen, Nat.div_eq_of_lt hg'lt,
+        Nat.add_zero]
+    have hj' : j' = j := hjun j' (hg' ▸ hrecv')
+    exact Prod.ext hj' (Prod.ext he' hg')
+
+/-- `build_peer_metadata`'s send displacement: the prefix sum of the send region sizes in
+peer-coordinate order. -/
+def sendDisp {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (k : ℕ) : ℕ :=
+  ∑ j ∈ Finset.range k, (sendRegion PS PD t c j).size
+
+/-- The workspace length `pack_source_regions` fills, that is
+`workspace_requirements_for_peers`'s `send_len`. -/
+def sendLen {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (extra : ℕ) : ℕ :=
+  sendDisp PS PD t c (PS.parts t) * extra
+
+/-- The send-buffer index of the first element of peer `k`'s block for trailing index `e`:
+`displacement * extra + e * spatial_len`, as `transfer_region_regions` computes it. -/
+def sendSegStart {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (extra : ℕ)
+    (k e : ℕ) : ℕ :=
+  sendDisp PS PD t c k * extra + e * (sendRegion PS PD t c k).size
+
+theorem sendDisp_succ {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (k : ℕ) :
+    sendDisp PS PD t c (k + 1) = sendDisp PS PD t c k + (sendRegion PS PD t c k).size :=
+  Finset.sum_range_succ _ _
+
+theorem sendDisp_mono {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) :
+    Monotone (sendDisp PS PD t c) := by
+  have hstep : ∀ n, sendDisp PS PD t c n ≤ sendDisp PS PD t c (n + 1) := fun n => by
+    rw [sendDisp_succ]
+    exact Nat.le_add_right _ _
+  intro a b hab
+  obtain ⟨d, hd⟩ : ∃ d, b = a + d := ⟨b - a, by omega⟩
+  rw [hd]
+  clear hd hab
+  induction d with
+  | zero => exact le_rfl
+  | succ d ih =>
+    refine ih.trans ?_
+    rw [← Nat.add_assoc]
+    exact hstep (a + d)
+
+/-- **Theorem 3, buffer disjointness.** A peer's block ends before the next peer's block
+starts: with `e < extra` the whole block `[disp k * extra, (disp k + size k) * extra)` lies
+below `disp k' * extra` for every later peer `k'`. So the peer segments are pairwise
+disjoint. -/
+theorem sendSeg_disjoint {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
+    (extra : ℕ) {j j' : ℕ} (hjj' : j < j') (e : ℕ) (he : e < extra) (e' : ℕ) :
+    sendSegStart PS PD t c extra j e + (sendRegion PS PD t c j).size ≤
+      sendSegStart PS PD t c extra j' e' := by
+  have hstep : sendDisp PS PD t c j + (sendRegion PS PD t c j).size ≤ sendDisp PS PD t c j' := by
+    have hmono := sendDisp_mono PS PD t c (Nat.succ_le_of_lt hjj')
+    rw [sendDisp_succ] at hmono
+    exact hmono
+  have hblocks : (sendDisp PS PD t c j + (sendRegion PS PD t c j).size) * extra ≤
+      sendDisp PS PD t c j' * extra := Nat.mul_le_mul_right _ hstep
+  have hexp : (sendDisp PS PD t c j + (sendRegion PS PD t c j).size) * extra =
+      sendDisp PS PD t c j * extra + extra * (sendRegion PS PD t c j).size := by
+    rw [Nat.add_mul, Nat.mul_comm extra]
+  have hlen : e * (sendRegion PS PD t c j).size + (sendRegion PS PD t c j).size ≤
+      extra * (sendRegion PS PD t c j).size := by
+    have := Nat.succ_le_of_lt he
+    calc e * (sendRegion PS PD t c j).size + (sendRegion PS PD t c j).size
+        = (e + 1) * (sendRegion PS PD t c j).size := (Nat.succ_mul _ _).symm
+      _ ≤ extra * (sendRegion PS PD t c j).size := Nat.mul_le_mul_right _ this
+  show sendDisp PS PD t c j * extra + e * (sendRegion PS PD t c j).size +
+      (sendRegion PS PD t c j).size ≤ sendDisp PS PD t c j' * extra + e' * _
+  omega
+
+/-- The last peer's block ends exactly at the workspace length. -/
+theorem sendSeg_lt_sendLen {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
+    (extra : ℕ) {j : ℕ} (hj : j < PS.parts t) (e : ℕ) (he : e < extra) :
+    sendSegStart PS PD t c extra j e + (sendRegion PS PD t c j).size ≤
+      sendLen PS PD t c extra := by
+  have hstep : sendDisp PS PD t c j + (sendRegion PS PD t c j).size ≤ sendDisp PS PD t c (PS.parts t) := by
+    have hmono := sendDisp_mono PS PD t c (Nat.succ_le_of_lt hj)
+    rw [sendDisp_succ] at hmono
+    exact hmono
+  have hblocks : (sendDisp PS PD t c j + (sendRegion PS PD t c j).size) * extra ≤
+      sendLen PS PD t c extra := Nat.mul_le_mul_right _ hstep
+  have hexp : (sendDisp PS PD t c j + (sendRegion PS PD t c j).size) * extra =
+      sendDisp PS PD t c j * extra + extra * (sendRegion PS PD t c j).size := by
+    rw [Nat.add_mul, Nat.mul_comm extra]
+  have hlen : e * (sendRegion PS PD t c j).size + (sendRegion PS PD t c j).size ≤
+      extra * (sendRegion PS PD t c j).size := by
+    have := Nat.succ_le_of_lt he
+    calc e * (sendRegion PS PD t c j).size + (sendRegion PS PD t c j).size
+        = (e + 1) * (sendRegion PS PD t c j).size := (Nat.succ_mul _ _).symm
+      _ ≤ extra * (sendRegion PS PD t c j).size := Nat.mul_le_mul_right _ this
+  unfold sendSegStart
+  omega
+
 end PencilSpec
