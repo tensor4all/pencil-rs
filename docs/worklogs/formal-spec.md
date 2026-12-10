@@ -25,7 +25,9 @@
     exchange, the send/receive region agreement, the disjointness and
     exactly-once write claims, and the end-to-end value preservation across
     ranks through the real send and receive buffers, including the `skip_self`
-    direct copy).
+    direct copy), and `spec/PencilSpec/RegionWalk.lean` (the `advance_region`
+    walk of `copy_region_payload` and `copy_region_between` reads and writes
+    exactly the positions those modules name).
   - Algorithm-specific conformance proofs under `spec/PencilSpec/Reductions/`:
     `DhtViaC2c.lean` (single complex DFT + mirror extraction) and
     `R2rViaC2c.lean` (symmetric/antisymmetric embedding into a complex DFT,
@@ -61,6 +63,12 @@
 - **Modeling eager/buffered MPI sends in TLA+**: Rejected because eager
   buffering can mask send/receive ordering deadlocks that surface on large
   messages or synchronous transports.
+- **The region walk over lists** (issue #260): walking lists of paired
+  extents, strides and counters was rejected in favour of a recursion over
+  `Fin (n + 1)` that splits off axis `0` and reaches the outer axes through
+  `Fin.succ` and `Fin.cons`. The types keep the counters and the extents the
+  same length, and the existing `finColOff` and `finColDecode` apply
+  unchanged.
 - **Binding Rust code directly to Lean via FFI or automated extraction**:
   Rejected as out of scope; the Rust crates depend on MPI, `unsafe` FFI, and
   floating-point arithmetic that do not extract cleanly without heavy
@@ -70,9 +78,9 @@
 
 - **Lean 4** (`./spec/verify_lean.sh`, Lean `v4.37.0-rc2` with Mathlib
   `v4.37.0-rc2`):
-  - `lake build` succeeded (4,269 jobs, exit 0) with no `declaration uses
+  - `lake build` succeeded (4,271 jobs, exit 0) with no `declaration uses
     'sorry'` warnings.
-  - Every one of the 1024 declarations in the 10 `PencilSpec` modules depends
+  - Every one of the 1,183 declarations in the 11 `PencilSpec` modules depends
     only on `propext`, `Classical.choice` and `Quot.sound`, so none uses
     `sorry` (`sorryAx`), `native_decide` (which adds an axiom of its own) or a
     custom axiom. `@[implemented_by]` and `@[extern]` are not checked: they
@@ -110,6 +118,38 @@
     `skipSelf_written` plus `selfCopySlot_not_unpacked` and `dstSlot_inj` for
     the exactly-once writes. Both paths and both exchange directions are
     therefore covered: what the value theorems do not cover is listed below.
+  - The region walk (issue #260). `advanceOuter` models `advance_region` as a
+    recursion over the outer axes: an axis that can move counts up and adds
+    its stride, and an axis that wraps first subtracts `counter * stride`,
+    resets to `0` and carries. `Walk.cursorAt p` is that step applied `p`
+    times from zero counters at `region_walk`'s `start = off r.lo`, and the
+    cursor is never built from `payloadCoord` or `finColDecode`.
+    `advanceOuter_spec` proves that one advance that is not past the last run
+    keeps the counters in range, adds one to their mixed-radix number and keeps
+    `offset = start + Σ counter * stride`; `cursorAt_spec` and
+    `cursorAt_counter` iterate it, and `cursorAt_off` gives
+    `offset + i * runStride = off (payloadCoord (p * runLen + i))` for lane `i`
+    of run `p` (`cursorAt_coord` and `cursorAt_runStart` read the counters and
+    the run start as that coordinate). `payloadCopy` and `betweenCopy` spell
+    the lanes of `copy_region_payload` and `copy_region_between` with the
+    contiguous `copy_from_slice` and the strided loop separately, and
+    `payloadCopy_pack`, `payloadCopy_unpack` (the same pairs reversed,
+    `payloadCopy_unpack_swap`) and `betweenCopy_eq` prove both forms land on
+    those positions. `slot_run`, `slot_inj`, `lane_coord` and `storage_inj`
+    give one lane per payload slot by `/` and `%` and distinct storage writes
+    through `Layout.off_injOn`. `pack_loop`, `unpack_loop` and `self_loop` add
+    the trailing block and the segment starts of `transfer_region_regions` and
+    `copy_self_region_regions`, so the pack writes `PeerSlot.index` with
+    `packValue`, the unpack reads `unpackIndex` and writes `dstSlot`, and the
+    self copy reads `selfCopyValue`'s index and writes `dstSlot`. Rank 1 is one
+    run (`outerLen_rank_one`), and a length-1 outer axis carries without its
+    stride entering the offset (`advanceOuter_unit`), the case of
+    `region_walk_wraps_length_one_axis_without_overflow`. Negative checks on
+    temporary copies: dropping the carry subtraction (and the proof's mention
+    of it) fails `advanceOuter_spec` at `o = base + Σ tail` with
+    `c 0 * stride 0 ≥ 1` in omega's counterexample; keeping the wrapped counter
+    instead of resetting it fails the counter-number and offset equations of
+    the same theorem; and `+ i` in the strided copy fails `runIndex_eq`.
 - **TLA+** (`./spec/tla/verify_tla.sh`, TLC2 `v1.8.0` on OpenJDK 25 locally
   and Temurin 21 in hosted `tla-models` CI):
   - All four 3-rank configurations (`P2pOverlap3Ranks.cfg`,
@@ -128,15 +168,16 @@
 - **Exact real/complex arithmetic**: Lean proofs operate over exact `ℝ` and
   `ℂ`; IEEE-754 floating-point rounding, overflow, and backend accuracy remain
   covered by Rust unit/integration tests and the FFTW reference oracle.
-- **Transpose pack and unpack are modeled by their semantics**: `pack`,
-  `exchange` and `unpack` are specified as which payload slot holds which
-  storage value (`copy_region_payload`'s payload order, `transfer_region_regions`'s
-  segments), not by the `advance_region` odometer. The buffers themselves are
-  modelled (`sendBuffer`, `exchangedBuffer`, `unpackSlot`, indexed exactly as
-  `transfer_region_regions` indexes them), but proving that the odometer walk
-  visits those slots in that order is not attempted; it is tracked as issue
-  [#260](https://github.com/tensor4all/pencil-rs/issues/260) and stays covered
-  by the Rust tests until then.
+- **The region walk is modelled lane by lane**: `RegionWalk.lean` proves the
+  (read, write) index pair of every lane of `copy_region_payload` and
+  `copy_region_between`, and that the lanes cover each payload slot once and
+  write distinct storage positions. It does not model the sequential memory
+  state of the loop: that a lane's read is not disturbed by an earlier write
+  rests on Rust's separate `&[T]` source and `&mut [T]` destination, and the
+  slice bounds, `copy_from_slice`'s length check, `max_offset` and the
+  `debug_assert`s stay covered by the Rust preflight and tests. The `break`
+  before the last advance appears only as the hypothesis that an advance is
+  not past the last run.
 - **Peer order**: the Rust side indexes every peer structure by subcommunicator
   rank. `build_peer_metadata` walks `peer_index` over `0..size`, records that
   index as `peer_rank`, and looks up that rank's single-axis coordinate
