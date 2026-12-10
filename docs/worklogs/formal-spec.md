@@ -96,7 +96,8 @@
     exchange copies the sender's slice for `c t` into the receiver's slice for
     that sender (`exchangedBuffer_index`, with equal slice lengths from
     `recvSend_size`), and the unpack reads the receive buffer at that same
-    index (`unpackSlot`). `unpackSlot_value` chains the three, and
+    index, spelled on `receive_spatial_displacement` (`unpackIndex`,
+    `unpackIndex_eq`). `unpackSlot_value` chains the three, and
     `distributedTranspose_slot_value` states that the destination slot
     `e * localLen + off layoutD g` of the destination owner is written from the
     peer that holds `g` (`unpackSlot_writer`) with the source value at
@@ -136,16 +137,19 @@
   visits those slots in that order is not attempted; it is tracked as issue
   [#260](https://github.com/tensor4all/pencil-rs/issues/260) and stays covered
   by the Rust tests until then.
-- **Peer order**: `build_peer_metadata` maps each subcommunicator rank to its
-  single-axis coordinate (`rank_to_coordinates_into`) and uses that as the peer
-  coordinate; the Alltoallv counts and displacements, the peer vector and the
-  point-to-point peers are all indexed by it. The model indexes peers directly
-  by coordinate (`PeerSlot`, `sendRegion`, `recvRegion`), so it identifies the
-  subcommunicator rank with the coordinate. That holds for an `MPI_Cart_sub`
-  subgroup whose ranks are ordered by their parent coordinates, but it is not
-  proved in Lean. The identification only fixes the displacement numbers, not
-  which value reaches which slot, because every count, displacement and peer
-  index is taken in that same order.
+- **Peer order**: the Rust side indexes every peer structure by subcommunicator
+  rank. `build_peer_metadata` walks `peer_index` over `0..size`, records that
+  index as `peer_rank`, and looks up that rank's single-axis coordinate
+  (`rank_to_coordinates_into`) only to build the peer's regions, so the peer
+  vector, the Alltoallv counts and displacements and the point-to-point peers
+  are all in rank order. The model indexes peers by coordinate instead
+  (`PeerSlot`, `sendRegion`, `recvRegion`), which identifies the rank order with
+  the coordinate order. That holds for an `MPI_Cart_sub` subgroup of a
+  cartesian communicator, whose ranks keep their parent coordinate order, but it
+  is not proved in Lean. Only the displacement numbers depend on the
+  identification, since the prefix sums follow the peer order; which value
+  reaches which slot does not, because every count, displacement and peer index
+  is taken in that same order.
 - **Same topology on every rank, normal completion**: the model fixes one
   `Pencil` per side, that is the same global shape, process grid, decomposition
   and permutation on every rank, and assumes the exchange completes. A rank
@@ -156,8 +160,13 @@
   maintained by review and tests, not by code extraction or refinement proofs.
   In particular `Clone` is treated as a value-preserving copy, and the `usize`
   and MPI `Count` limits are outside the `ℕ` model: an offset that would
-  overflow `usize` or exceed an MPI count is not modelled, and the Rust
-  preflight (`checked_mul`, `checked_add`, `i32::try_from`) is what rejects it.
+  overflow `usize` is not modelled, and the Rust preflight (`checked_mul`,
+  `checked_add`) is what rejects it. Only the counts, and the Alltoallv
+  displacements, have to fit MPI `Count` (`Count::try_from` on every count and
+  on an Alltoallv displacement); the point-to-point displacements stay `usize`,
+  since `transfer_region_regions` slices the payload buffer with them and they
+  never become a `Count`, so a point-to-point exchange may exceed the `Count`
+  range.
 - **Separately enumerated R2R write slots**: `writtenIndices` in
   `spec/PencilSpec/Reductions/R2rViaC2c.lean` mirrors `buildEmbedding`'s write
   positions as an explicit list rather than being derived mechanically from

@@ -52,7 +52,9 @@ models, independent of the Rust Cargo workspace.
   slice for `c t` into the receiver's slice for that sender
   (`exchangedBuffer`, `exchangedBuffer_index`, with equal slice lengths from
   `recvSend_size`), and the unpack reads
-  `receive displacement * extra + e * spatial_len + payload` (`unpackSlot`).
+  `receive displacement * extra + e * spatial_len + payload` (`unpackIndex`,
+  which is `recvSegStart` on `recvDisp`; `unpackIndex_eq` says that index is the
+  one the exchange wrote).
   `unpackSlot_value` chains the three, and `distributedTranspose_slot_value`
   states that each destination slot `e * localLen + off layoutD g` is written
   from the peer that holds `g` (`unpackSlot_writer`) with the source value at

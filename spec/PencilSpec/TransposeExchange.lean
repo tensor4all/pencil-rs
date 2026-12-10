@@ -16,13 +16,15 @@ module proves the value theorem through them instead of from region to region.
   index arithmetic on the two flat buffers, and the slice lengths agree because the send and
   receive regions are the same rectangle (theorem 2).
 - `unpackSlot` is `unpack_destination`, which reads the receive buffer at
-  `receive displacement j * extra + e * spatial_len j + payload`.
+  `receive displacement j * extra + e * spatial_len j + payload`, spelled on `recvDisp`
+  (`unpackIndex`) rather than on the shared `PeerSlot` formula, and `unpackIndex_eq` says
+  that index is the one the exchange wrote.
 - `selfCopyValue` is `copy_self_region`, the direct copy that `skip_self` runs for the rank's
-  own peer, and `skipSelfStorage` is the whole path: the direct copy for the self region and
+  own peer, and `skipSelfAt` is the whole path: the direct copy for the self region and
   `unpack_destination_except_self` for the rest.
 
 The end-to-end results are `distributedTranspose_owner_value` (every peer included) and
-`skipSelfStorage_value` (the same claim on the `skip_self` path). `unpack_write_unique`,
+`skipSelf_slot_value` (the same claim on the `skip_self` path). `unpack_write_unique`,
 `unpackSlot_writer` and `selfCopySlot_not_unpacked` give the exactly-once half.
 
 This module knows nothing about any Rust crate, MPI, or FFT backend.
