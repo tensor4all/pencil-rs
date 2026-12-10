@@ -18,7 +18,7 @@ use std::sync::Arc;
 use mpi::topology::Communicator;
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::{
-    Complex, DistributedLayout, MpiFftOptions, MpiFftPlan, MpiFftRunOptions, MpiFftWorkspace,
+    Complex, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions, MpiFftWorkspace,
     TransposeMethod,
 };
 
@@ -86,9 +86,13 @@ fn counts<const N: usize, const M: usize>(
 ) -> (usize, usize, usize) {
     let topology = MpiTopology::<M>::new(world, grid).expect("process grid");
     let input = Pencil::new_default(Arc::clone(&topology), shape).expect("input pencil");
-    let options = MpiFftOptions::default().layout(layout);
-    let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, N, M>::new(input, extra.clone(), &options)
-        .expect("unified plan");
+    let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, N, M>::fftn(
+        input,
+        extra.clone(),
+        &FftnOptions::default(),
+        layout,
+    )
+    .expect("unified plan");
     let zero = Complex::new(0.0, 0.0);
     let source =
         PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero).expect("source");

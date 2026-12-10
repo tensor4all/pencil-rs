@@ -6,17 +6,19 @@
 //!
 //! Both plans compute the same route with the same local FFT library, so only
 //! the accumulation order and the local plan internals can differ. The bound is
-//! relative to the largest legacy magnitude of the compared pair, with a floor
-//! of one: `1e-11` for `f64` and `2e-4` for `f32`. A round trip against the
-//! original input uses the same bound relative to the input magnitude.
+//! relative to the largest expected magnitude of the compared pair, with a floor
+//! of one: `1e-11` for `f64` and `2e-4` for `f32`. The normalization cases
+//! scale the legacy result by the product of the selected transform lengths and
+//! use the same bound. A round trip against the original input uses its own
+//! relative bound.
 
 use std::sync::Arc;
 
 use mpi::{datatype::Equivalence, topology::Communicator};
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::{
-    AxisSelection, AxisTransform, C2cPlan, Complex, DistributedLayout, FftReal, MpiFftOptions,
-    MpiFftPlan, MpiFftRunOptions, MpiFftWorkspace, TransposeMethod,
+    AxisSelection, C2cPlan, Complex, DistributedLayout, FftNorm, FftReal, FftnOptions, MpiFftPlan,
+    MpiFftRunOptions, MpiFftWorkspace, TransposeMethod,
 };
 use tenferro_tensor::TensorScalar;
 
@@ -71,19 +73,27 @@ fn maximum<S: TestReal>(values: &[Complex<S>]) -> f64 {
     })
 }
 
-/// Compares `actual` with `expected` under `bound * max(1, max|expected|)`.
-fn compare<S: TestReal>(case: &str, actual: &[Complex<S>], expected: &[Complex<S>], bound: f64) {
+/// Compares `actual` with `expected / divisor` under a relative bound.
+fn compare<S: TestReal>(
+    case: &str,
+    actual: &[Complex<S>],
+    expected: &[Complex<S>],
+    divisor: f64,
+    bound: f64,
+) {
     assert_eq!(
         actual.len(),
         expected.len(),
         "{case}: local length mismatch"
     );
-    let scale = maximum(expected).max(1.0);
+    let scale = (maximum(expected) / divisor).max(1.0);
     let tolerance = bound * scale;
     for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
-        let difference = (S::to_value(actual.re) - S::to_value(expected.re))
+        let expected_re = S::to_value(expected.re) / divisor;
+        let expected_im = S::to_value(expected.im) / divisor;
+        let difference = (S::to_value(actual.re) - expected_re)
             .abs()
-            .max((S::to_value(actual.im) - S::to_value(expected.im)).abs());
+            .max((S::to_value(actual.im) - expected_im).abs());
         assert!(
             difference <= tolerance,
             "{case}: element {index} differs by {difference:e} (tolerance {tolerance:e})"
@@ -119,11 +129,22 @@ fn zero_array<S: TestReal, const N: usize, const M: usize>(
     .expect("local array allocation")
 }
 
+/// The product of the selected transform lengths; the normalization factor of
+/// one whole transform at `Forward` (or `Ortho` under a square root).
+fn selected_lengths<const N: usize>(shape: [usize; N], selection: &[usize]) -> f64 {
+    selection
+        .iter()
+        .map(|&axis| shape[axis] as f64)
+        .product::<f64>()
+        .max(1.0)
+}
+
 /// Compares the unified plan against the legacy C2C plan for one configuration.
 fn check_case<S: TestReal, const N: usize, const M: usize>(
     topology: &Arc<MpiTopology<M>>,
     shape: [usize; N],
     extra: &ExtraShape,
+    axes: &[isize],
     selection: &[usize],
     method: TransposeMethod,
     permute_dims: bool,
@@ -131,7 +152,7 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
     Complex<S>: Equivalence + TensorScalar,
 {
     let case = format!(
-        "N={N} M={M} shape={shape:?} extra={:?} selection={selection:?} method={method:?} permute={permute_dims}",
+        "N={N} M={M} shape={shape:?} extra={:?} axes={axes:?} selection={selection:?} method={method:?} permute={permute_dims}",
         extra.dimensions()
     );
     let layout = DistributedLayout {
@@ -148,20 +169,20 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
     )
     .expect("legacy plan");
 
-    let mut axes = [AxisTransform::None; N];
-    for &axis in selection {
-        axes[axis] = AxisTransform::Fft;
-    }
     let input = Pencil::new_default(Arc::clone(topology), shape).expect("input pencil");
-    let options = MpiFftOptions::default().axes(axes).layout(layout);
-    let plan = MpiFftPlan::<Complex<S>, Complex<S>, N, M>::new(input, extra.clone(), &options)
-        .expect("unified plan");
+    let unnormalized = FftnOptions::default().axes(axes.to_vec());
+    let plan = MpiFftPlan::<Complex<S>, Complex<S>, N, M>::fftn(
+        input,
+        extra.clone(),
+        &unnormalized,
+        layout,
+    )
+    .expect("unified plan");
     assert_eq!(plan.input_pencil().global_shape(), &shape);
     assert_eq!(
         plan.output_pencil().global_shape(),
         legacy.output_pencil().global_shape()
     );
-    assert_eq!(plan.axes(), axes);
 
     let source = source_array::<S, N, M>(plan.input_pencil().clone(), extra);
     let legacy_source = source_array::<S, N, M>(legacy.input_pencil().clone(), extra);
@@ -190,51 +211,101 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         )
         .expect("legacy forward");
     compare::<S>(
-        &format!("{case} forward"),
+        &format!("{case} forward default-norm"),
         transformed.as_slice(),
         legacy_transformed.as_slice(),
+        1.0,
         S::legacy_bound(),
-    );
-
-    let mut restored = zero_array::<S, N, M>(plan.input_pencil().clone(), extra);
-    let mut legacy_restored = zero_array::<S, N, M>(legacy.input_pencil().clone(), extra);
-    plan.inverse_into(&transformed, &mut restored, &mut workspace, &run)
-        .expect("unified inverse");
-    legacy
-        .inverse(
-            &legacy_transformed,
-            &mut legacy_restored,
-            &mut legacy_workspace,
-        )
-        .expect("legacy inverse");
-    compare::<S>(
-        &format!("{case} inverse"),
-        restored.as_slice(),
-        legacy_restored.as_slice(),
-        S::legacy_bound(),
-    );
-    compare::<S>(
-        &format!("{case} inverse round trip"),
-        restored.as_slice(),
-        source.as_slice(),
-        S::round_trip_bound(),
     );
 
     let mut back = zero_array::<S, N, M>(plan.input_pencil().clone(), extra);
     let mut legacy_back = zero_array::<S, N, M>(legacy.input_pencil().clone(), extra);
-    plan.backward_into(&transformed, &mut back, &mut workspace, &run)
-        .expect("unified backward");
+    plan.inverse_into(&transformed, &mut back, &mut workspace, &run)
+        .expect("unified inverse");
     legacy
-        .backward(&legacy_transformed, &mut legacy_back, &mut legacy_workspace)
-        .expect("legacy backward");
+        .inverse(&legacy_transformed, &mut legacy_back, &mut legacy_workspace)
+        .expect("legacy inverse");
     compare::<S>(
-        &format!("{case} backward"),
+        &format!("{case} inverse default-norm"),
         back.as_slice(),
         legacy_back.as_slice(),
+        1.0,
         S::legacy_bound(),
     );
+    compare::<S>(
+        &format!("{case} in place round trip"),
+        back.as_slice(),
+        source.as_slice(),
+        1.0,
+        S::round_trip_bound(),
+    );
 
-    // In place: the same forward and inverse inside the carriers.
+    // The normalization matrix. `legacy_forward` is the unnormalized spectrum,
+    // `legacy_transformed` the same spectrum in the output layout, and
+    // `legacy_backward` the unnormalized positive-sign transform of it. One
+    // norm applies per stage axis, so the whole-transform factor is the product
+    // of the selected lengths.
+    let lengths = selected_lengths(shape, selection);
+    let mut legacy_forward = zero_array::<S, N, M>(legacy.output_pencil().clone(), extra);
+    legacy
+        .forward(&legacy_source, &mut legacy_forward, &mut legacy_workspace)
+        .expect("legacy forward");
+    let mut legacy_backward = zero_array::<S, N, M>(legacy.input_pencil().clone(), extra);
+    legacy
+        .backward(
+            &legacy_transformed,
+            &mut legacy_backward,
+            &mut legacy_workspace,
+        )
+        .expect("legacy backward");
+
+    for (norm, forward_divisor, inverse_divisor) in [
+        (FftNorm::Backward, 1.0, lengths),
+        (FftNorm::Forward, lengths, 1.0),
+        (FftNorm::Ortho, lengths.sqrt(), lengths.sqrt()),
+    ] {
+        let options = FftnOptions::default().axes(axes.to_vec()).norm(norm);
+        let plan = MpiFftPlan::<Complex<S>, Complex<S>, N, M>::fftn(
+            Pencil::new_default(Arc::clone(topology), shape).expect("input pencil"),
+            extra.clone(),
+            &options,
+            layout,
+        )
+        .expect("unified plan");
+        let mut workspace = plan.allocate_workspace().expect("unified workspace");
+        let mut destination = zero_array::<S, N, M>(plan.output_pencil().clone(), extra);
+        plan.forward_into(&source, &mut destination, &mut workspace, &run)
+            .expect("unified forward");
+        compare::<S>(
+            &format!("{case} forward {norm:?}"),
+            destination.as_slice(),
+            legacy_forward.as_slice(),
+            forward_divisor,
+            S::legacy_bound(),
+        );
+        let mut restored = zero_array::<S, N, M>(plan.input_pencil().clone(), extra);
+        plan.inverse_into(&legacy_transformed, &mut restored, &mut workspace, &run)
+            .expect("unified inverse");
+        compare::<S>(
+            &format!("{case} inverse {norm:?}"),
+            restored.as_slice(),
+            legacy_backward.as_slice(),
+            inverse_divisor,
+            S::legacy_bound(),
+        );
+        // Forward and inverse of one plan cancel at every normalization.
+        plan.inverse_into(&destination, &mut restored, &mut workspace, &run)
+            .expect("unified inverse round trip");
+        compare::<S>(
+            &format!("{case} round trip {norm:?}"),
+            restored.as_slice(),
+            source.as_slice(),
+            1.0,
+            S::round_trip_bound(),
+        );
+    }
+
+    // In place: the default normalization matches the legacy in-place methods.
     let mut carrier = plan.allocate_in_place().expect("unified carrier");
     let mut legacy_carrier = legacy.allocate_in_place().expect("legacy carrier");
     carrier
@@ -263,6 +334,7 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
             .view()
             .expect("legacy output view")
             .as_slice(),
+        1.0,
         S::legacy_bound(),
     );
     plan.inverse_in_place(&mut carrier, &mut in_place_workspace, &run)
@@ -274,12 +346,14 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         &format!("{case} inverse in place"),
         carrier.view().expect("input view").as_slice(),
         legacy_carrier.view().expect("legacy input view").as_slice(),
+        1.0,
         S::legacy_bound(),
     );
     compare::<S>(
         &format!("{case} in place round trip"),
         carrier.view().expect("input view").as_slice(),
         source.as_slice(),
+        1.0,
         S::round_trip_bound(),
     );
 }
@@ -307,26 +381,50 @@ where
 
     for method in [TransposeMethod::AllToAllv, TransposeMethod::PointToPoint] {
         let topology = MpiTopology::<1>::new(world, [ranks]).expect("one-dimensional grid");
-        // Both selections, both memory layouts, even and odd extents, an
-        // extent of one, and one- and two-dimensional extra shapes.
-        check_case::<S, 2, 1>(&topology, [4, even], &scalar, &[0, 1], method, true);
-        check_case::<S, 2, 1>(&topology, [4, odd], &scalar, &[0, 1], method, false);
+        // Every axis, named; and the same set written backwards with a negative
+        // index, which resolves to the same mask.
+        check_case::<S, 2, 1>(
+            &topology,
+            [4, even],
+            &scalar,
+            &[0, 1],
+            &[0, 1],
+            method,
+            true,
+        );
+        check_case::<S, 2, 1>(
+            &topology,
+            [4, odd],
+            &scalar,
+            &[-1, 0],
+            &[0, 1],
+            method,
+            false,
+        );
         // Axis 1 is decomposed; selecting only axis 0 leaves no distributed
         // transition in the route.
-        check_case::<S, 2, 1>(&topology, [5, even], &batches, &[0], method, false);
-        check_case::<S, 2, 1>(&topology, [6, odd], &batches, &[0], method, true);
-        // An extent of one on a transformed axis.
-        check_case::<S, 2, 1>(&topology, [1, even], &batches, &[0, 1], method, true);
-        // An empty selection is a validated no-op copy.
-        check_case::<S, 2, 1>(&topology, [4, even], &scalar, &[], method, true);
+        check_case::<S, 2, 1>(&topology, [5, even], &batches, &[0], &[0], method, false);
+        check_case::<S, 2, 1>(&topology, [6, odd], &batches, &[0], &[0], method, true);
+        // An empty axis list means every spatial axis, and an extent of one is
+        // still transformed.
+        check_case::<S, 2, 1>(&topology, [1, even], &batches, &[], &[0, 1], method, true);
 
         // Three spatial axes with one distributed transition.
-        check_case::<S, 3, 1>(&topology, [3, 4, even], &scalar, &[0, 1, 2], method, true);
+        check_case::<S, 3, 1>(
+            &topology,
+            [3, 4, even],
+            &scalar,
+            &[0, 1, 2],
+            &[0, 1, 2],
+            method,
+            true,
+        );
         // Logical rank nine: three spatial axes and six extra axes.
         check_case::<S, 3, 1>(
             &topology,
             [2, 3, odd],
             &rank_nine,
+            &[-2, -1, 0],
             &[0, 1, 2],
             method,
             false,
@@ -341,6 +439,7 @@ where
             [2, 3, even, 3],
             &scalar,
             &[0, 1, 2, 3],
+            &[0, 1, 2, 3],
             method,
             true,
         );
@@ -348,6 +447,7 @@ where
             &topology,
             [3, 2, even, 2],
             &batches,
+            &[0, -2, -1],
             &[0, 2, 3],
             method,
             false,
@@ -364,6 +464,5 @@ fn distributed_unified_c2c_one_mpi_binary() {
         cases::<f64>(&world);
         cases::<f32>(&world);
     }
-    drop(world);
     drop(universe);
 }

@@ -5,7 +5,7 @@ use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 
 use super::*;
 use crate::distributed::{FftError, MPI_TEST_LOCK};
-use crate::{AxisTransform, Complex};
+use crate::{Complex, DistributedLayout, FftNorm, FftnOptions};
 
 /// The descriptor tag and the manifest pin must move together.
 #[test]
@@ -38,12 +38,13 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         // every rank owns data before the route moves the grid slot.
         let shape = [2 * ranks, ranks.max(2)];
         let extra = ExtraShape::scalar();
-        let options = MpiFftOptions::default();
-        let new_plan = |topology: &Arc<MpiTopology<1>>| {
-            MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::new(
+        let options = FftnOptions::default();
+        let new_plan = |topology: &Arc<MpiTopology<1>>, options: &FftnOptions| {
+            MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
                 Pencil::new_default(Arc::clone(topology), shape).expect("pencil"),
                 extra.clone(),
-                &options,
+                options,
+                DistributedLayout::default(),
             )
         };
 
@@ -53,7 +54,7 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         if rank == 0 {
             inject_prepare_failure();
         }
-        match new_plan(&topology) {
+        match new_plan(&topology, &options) {
             Ok(_) => panic!("the injected preparation failure was not reported"),
             Err(MpiFftError::Fft(FftError::PreparationFailed)) => {
                 assert_eq!(rank, 0, "only the injected rank keeps the local error");
@@ -64,28 +65,47 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
             Err(error) => panic!("unexpected preparation error: {error}"),
         }
 
-        // An unsupported axis is rejected identically on every rank.
-        let unsupported = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::new(
-            Pencil::new_default(Arc::clone(&topology), shape).expect("pencil"),
-            extra.clone(),
-            &options.axes([AxisTransform::Rfft, AxisTransform::None]),
-        );
+        // A repeated axis, an out-of-range axis and a cropped transform are
+        // rejected identically on every rank.
         assert!(matches!(
-            unsupported,
-            Err(MpiFftError::Unsupported("a real-to-complex axis"))
+            new_plan(&topology, &options.clone().axes(vec![0, 0])),
+            Err(MpiFftError::DuplicateAxes { axis: 0 })
         ));
-        // A real output length belongs to a standalone C2R plan, not this slice.
-        let with_n = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::new(
-            Pencil::new_default(Arc::clone(&topology), shape).expect("pencil"),
-            extra.clone(),
-            &options.n(Some(shape[1])),
-        );
         assert!(matches!(
-            with_n,
-            Err(MpiFftError::Unsupported("a real output length"))
+            new_plan(&topology, &options.clone().axes(vec![2])),
+            Err(MpiFftError::InvalidAxes { axis: 2 })
+        ));
+        assert!(matches!(
+            new_plan(&topology, &options.clone().axes(vec![-3])),
+            Err(MpiFftError::InvalidAxes { axis: -3 })
+        ));
+        assert!(matches!(
+            new_plan(&topology, &options.clone().shape(Some(vec![2, 2]))),
+            Err(MpiFftError::Unsupported("a padded or cropped transform"))
         ));
 
-        let plan = new_plan(&topology).expect("plan");
+        // Two ranks may describe the same axes differently: the descriptor
+        // carries the resolved mask, so `[0, -1]` and `[0, 1]` agree.
+        let spelled = if rank == 0 {
+            options.clone().axes(vec![0, -1])
+        } else {
+            options.clone().axes(vec![0, 1])
+        };
+        let plan = new_plan(&topology, &spelled).expect("resolved axes agree across ranks");
+
+        // A rank-local norm difference is a descriptor mismatch, not a hang. A
+        // single rank cannot disagree with itself, so this needs two ranks.
+        if ranks > 1 {
+            let differing_norm = if rank == 0 {
+                options.clone()
+            } else {
+                options.clone().norm(FftNorm::Ortho)
+            };
+            assert!(matches!(
+                new_plan(&topology, &differing_norm),
+                Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch))
+            ));
+        }
         let source = PencilArray::from_elem(
             plan.input_pencil().clone(),
             extra.clone(),

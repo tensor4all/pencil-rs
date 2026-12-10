@@ -30,18 +30,21 @@ batches, both transports and FFTW, but currently only out-of-place execution
 
 `MpiFftPlan<Tin, Tout, N, M>` is the unified distributed plan that replaces the
 per-family plans over time. It is built once from a canonical input pencil, an
-`ExtraShape` and `MpiFftOptions<N>` (one `AxisTransform` per logical spatial
-axis, the `DistributedLayout` policy and the optional real output length `n`,
-each with a chainable by-value setter), and it executes
-through `forward_into`/`backward_into`/`inverse_into` with an `MpiFftWorkspace`
-and `MpiFftRunOptions`, returning an `MpiFftRunReport`. Plans whose input and
-output element types agree also provide `forward_in_place`,
-`backward_in_place` and `inverse_in_place` over an `MpiFftInPlaceArray`
-carrier. This first slice implements complex-to-complex transforms on the
-serial CPU backend only: a `Rfft` or `R2r` axis, `n = Some(_)` and any
-non-default run option return `MpiFftError::Unsupported`. The legacy `C2cPlan`, `R2cPlan`, `C2rPlan`,
-`R2rPlan`, `DhtPlan` and the mixed plans stay unchanged until they are removed,
-so both APIs can be used in one build.
+`ExtraShape`, the local backend's `FftnOptions` and a `DistributedLayout`, and it
+executes through `forward_into`/`inverse_into` with an `MpiFftWorkspace` and
+`MpiFftRunOptions`, returning an `MpiFftRunReport`. `FftNorm` and `FftnOptions`
+are re-exported here, so using the plan needs no direct backend dependency.
+`FftnOptions::axes` indexes the logical spatial axes (`0..N`, negative from `N`,
+empty for all of them, extra axes never selected) and `FftnOptions::norm`
+normalizes every stage axis, so the whole transform carries the product of the
+per-axis factors; an unnormalized positive-sign transform is `inverse_into`
+with `FftNorm::Forward`. Plans whose input and output element types agree also
+provide `forward_in_place` and `inverse_in_place` over an
+`MpiFftInPlaceArray` carrier. This first slice implements complex-to-complex
+transforms on the serial CPU backend only: a padded or cropped `shape` and any
+non-default run option return `MpiFftError::Unsupported`. The legacy `C2cPlan`,
+`R2cPlan`, `C2rPlan`, `R2rPlan`, `DhtPlan` and the mixed plans stay unchanged
+until they are removed, so both APIs can be used in one build.
 
 **Column-major contract:** `pencil-array`, the distributed C2C selected-axis
 route, the four distributed real families, and the mixed-axis plans use the

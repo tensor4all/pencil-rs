@@ -581,9 +581,12 @@ pub use c2r::{C2rError, C2rPlan, C2rWorkspace};
 pub use r2c::{R2cInPlaceArray, R2cInPlaceWorkspace, R2cPlan, R2cWorkspace};
 pub use r2r::{DhtPlan, R2rInPlaceArray, R2rInPlaceWorkspace, R2rPlan, R2rWorkspace};
 pub use unified::{
-    MpiFftError, MpiFftInPlaceArray, MpiFftOptions, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport,
-    MpiFftWorkspace,
+    MpiFftError, MpiFftInPlaceArray, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace,
 };
+// Re-exported so a caller of the unified plan needs no direct backend
+// dependency. The backend's real-to-real kinds stay unexported because they
+// collide with this crate's own kinds until the two are unified.
+pub use tenferro_fft::{FftNorm, FftnOptions};
 
 /// Selects the checked transition transport used by distributed transform plans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

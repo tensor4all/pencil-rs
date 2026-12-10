@@ -74,35 +74,48 @@ output reduces the selected reduction axis to `n/2+1`.
 
 `MpiFftPlan<Tin, Tout, N, M>` is the unified distributed plan that replaces the
 per-family legacy plans over time. One collective constructor takes the
-canonical input pencil, the exact `ExtraShape` and `MpiFftOptions<N>`, which
-carries one `AxisTransform` per logical spatial axis (every axis is `Fft` by
-default), the `DistributedLayout` policy and the optional real output length
-`n`. Fields and chainable setters share one name, like the local options:
+canonical input pencil, the exact `ExtraShape`, the local backend's n-axis
+options and the `DistributedLayout` policy:
 
 ```text
-let options = MpiFftOptions::default().axes([Fft, Fft, Fft]).n(None);
-MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::new(input, extra, &options)
+let options = FftnOptions::default().axes(vec![0, -1]).norm(FftNorm::Ortho);
+MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::fftn(input, extra, &options, layout)
 plan.forward_into(&source, &mut destination, &mut workspace, &run)?;
 plan.inverse_in_place(&mut carrier, &mut workspace, &run)?;
 ```
 
-Plans with equal input and output element types also provide the in-place
-methods over an `MpiFftInPlaceArray` carrier; `MpiFftError` is the single error
-type, and `MpiFftRunReport` is where a later slice will report the per-stage
-timings that `MpiFftRunOptions` asks for.
-Construction agrees the header and the full descriptor (shape, grid, extra
-shape, per-axis transforms, value kinds, scalar width, layout, backend word and
-the backend revision tag) first, then agrees the local preparation under its own
-operation word, so a rank-local rejection fails on every rank instead of
+`pencil-fft` re-exports `FftNorm` and `FftnOptions` behind `distributed`, so a
+caller needs no direct dependency on the local backend; the backend's
+real-to-real kinds are not re-exported because they collide with this crate's
+own kinds. `FftnOptions::axes` indexes the logical spatial axes `0..N`, where a
+negative value counts from `N` and an empty list means every spatial axis, as in
+the backend's NumPy default; extra axes are never transformed, a repeated or
+out-of-range axis is an error, and `FftnOptions::shape` must be `None` because
+no padding or cropping is supported. `FftnOptions::norm` is applied to every
+stage axis, so the whole transform carries the product of the per-axis factors:
+`Backward` (the default) leaves `forward_into` unnormalized and divides
+`inverse_into` by the transform lengths, `Forward` divides `forward_into` and
+leaves `inverse_into` unnormalized, and `Ortho` applies the reciprocal square
+root to both. There is no `backward` method: an unnormalized positive-sign
+transform is `inverse_into` with `FftNorm::Forward`, and a normalized one is
+`inverse_into` with `FftNorm::Backward`.
+
+Plans with equal input and output element types also provide
+`forward_in_place` and `inverse_in_place` over an `MpiFftInPlaceArray` carrier;
+`MpiFftError` is the single error type, and `MpiFftRunReport` is where a later
+slice will report the per-stage timings that `MpiFftRunOptions` asks for.
+Construction agrees the header first, then the resolved axis mask, the norm, the
+layout and the remaining descriptor words, then the local preparation under its
+own operation word, so a rank-local rejection fails on every rank instead of
 hanging; every execution re-agrees the descriptor plus the run options before
 the first write.
 
 This slice implements complex-to-complex transforms on a plan-owned serial CPU
-engine only. A `Rfft` or `R2r` axis, `n = Some(_)`, and any non-default
-`MpiFftRunOptions`, return `MpiFftError::Unsupported`. Local stages call
-`tenferro-fft` on a compact column-major rank-3 fold of the local buffer, so a
-logical rank above the backend's inline metadata rank stays allocation-free,
-and every stage is warmed once on plan-owned buffers during construction: the
+engine only; any non-default `MpiFftRunOptions` returns
+`MpiFftError::Unsupported`. Local stages call `tenferro-fft` on a compact
+column-major rank-3 fold of the local buffer, so a logical rank above the
+backend's inline metadata rank stays allocation-free, and every stage is warmed
+once per direction and norm on plan-owned buffers during construction: the
 caller's first execution allocates no local-stage memory. The legacy plan
 families stay unchanged, so both APIs coexist in one build until the legacy
 types are removed.

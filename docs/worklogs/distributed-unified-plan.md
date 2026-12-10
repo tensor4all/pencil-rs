@@ -7,21 +7,22 @@ collections, timing, overlap and the benchmark switch are later slices.
 ## What this slice adds
 
 `MpiFftPlan<Tin, Tout, N, M>` in a private `distributed/unified.rs` module,
-re-exported at the crate root behind `distributed`. One collective constructor
-takes the canonical input pencil, the exact `ExtraShape` and
-`MpiFftOptions<N>`: one `AxisTransform` per logical spatial axis (all `Fft` by
-default), the `DistributedLayout` policy, and the optional real output length
-`n` (accepted only by a later standalone C2R slice).
-Execution is `forward_into` / `backward_into` / `inverse_into` over an
-`MpiFftWorkspace`, or `forward_in_place` / `backward_in_place` /
-`inverse_in_place` over an `MpiFftInPlaceArray` carrier for the same-type pair.
-The legacy plan families are untouched.
+re-exported at the crate root behind `distributed`, together with the backend's
+`FftNorm` and `FftnOptions`. One collective constructor takes the canonical
+input pencil, the exact `ExtraShape`, the backend's n-axis options and the
+`DistributedLayout` policy. Execution is `forward_into` / `inverse_into` over an
+`MpiFftWorkspace`, or `forward_in_place` / `inverse_in_place` over an
+`MpiFftInPlaceArray` carrier for the same-type pair. The legacy plan families are
+untouched.
 
-Only `AxisTransform::None` and `AxisTransform::Fft` are accepted; a `Rfft` or
-`R2r` axis, and `n = Some(_)`, return `MpiFftError::Unsupported` on every rank
-after the descriptor agreement and before any preparation. Non-default
-`MpiFftRunOptions` return `Unsupported` for the same reason, after the run
-options are agreed.
+The backend options carry the whole numeric specification. Their `axes` index the
+logical spatial axes `0..N` (negative counts from `N`, empty means every spatial
+axis, extra axes never transformed); a repeated or out-of-range axis is an
+error, and `shape` must be `None` because no padding or cropping is supported.
+Their `norm` is applied per stage axis, so the product of the per-axis factors is
+the whole transform: `Backward` (default) leaves forward unnormalized and divides
+inverse, `Forward` divides forward and leaves inverse unnormalized, and `Ortho`
+applies the reciprocal square root to both. There is no `backward` method.
 
 ## Decisions
 
@@ -44,19 +45,21 @@ options are agreed.
   allocates; it replaces the legacy linear scan in `memory_stride`. `leading`
   and `trailing` may be zero on an empty rank, and an empty fold skips the
   backend call.
-- **Direction mapping.** Forward is `fft_*` with the backend's `Backward` norm,
-  backward is `ifft_*` with `Forward`, and inverse is `ifft_*` with `Backward`,
-  which is the crate's unnormalized/positive-sign/1-by-line-length contract.
+- **Direction mapping.** Forward is `fft_*` and inverse is `ifft_*`, both with
+  the plan's `FftNorm`, so the backend alone decides each stage's scale and the
+  sign stays the crate's negative-forward/positive-inverse convention.
 - **Interior mutability.** The backend executor and engine need `&mut self`
   while the execution methods take `&self`, so both live behind one `Mutex` and
   a poisoned mutex is recovered instead of panicking. The plan stays neither
   `Send` nor `Sync` for the same reason the legacy plans are: it holds MPI
   communicator handles through its pencils.
 - **Two-phase agreement.** Phase one agrees the header and the full descriptor
-  (global shape, process grid, extra shape, per-axis transforms, both value
-  kinds, scalar width, transport, `permute_dims`, the real output length, one
-  constant backend word and the first 16 hex digits of the pinned revision)
-  under operation word 138.
+  (global shape, process grid, extra shape, the resolved axis mask, both value
+  kinds, scalar width, the norm, transport, `permute_dims`, one constant backend
+  word and the first 16 hex digits of the pinned revision) under operation word
+  138. The axis mask is agreed *after* a `collective_valid` gate on the caller's
+  axis list, so an invalid list keeps its local error on the rejecting rank and
+  its peers see the shared precondition failure.
   Phase two agrees the local preparation — the fold check and the stage warm-up
   — under word 139, so a rank-local rejection returns its own error there and
   `CollectivePreconditionFailed` on the peers. Execution words are 140-145
@@ -85,8 +88,12 @@ Environment: this worktree, `cargo 1.100.1` / `rustc 1.100.1` (MSRV check with
 - Numerics (`tests/distributed_unified_c2c.rs`): against the legacy `C2cPlan`
   on the same inputs, the largest observed element difference stays inside
   `1e-11` relative to the largest legacy magnitude for `f64` and `2e-4` for
-  `f32`, across both transports, both memory layouts, selections with and
-  without a decomposed axis, an empty selection, odd and even extents, an
-  extent of one, extra shapes `[]` and `[2, 3]`, and a logical rank-9 case at 1,
-  4 and 6 ranks. The inverse round trip stays inside `1e-10` (`f64`) and `2e-3`
-  (`f32`) relative to the input magnitude.
+  `f32`, across both transports, both memory layouts, axis lists with and
+  without a decomposed axis, an empty list, negative indices, odd and even
+  extents, an extent of one, extra shapes `[]` and `[2, 3]`, and a logical
+  rank-9 case at 1, 4 and 6 ranks. `forward_into` at the default norm equals the
+  legacy forward, `inverse_into` with `Backward` equals the legacy inverse, and
+  `inverse_into` with `Forward` equals the legacy backward; `Forward` and
+  `Ortho` agree with the legacy result divided by the selected-length product
+  and its square root. The forward/inverse round trip stays inside `1e-10`
+  (`f64`) and `2e-3` (`f32`) at all three norms.

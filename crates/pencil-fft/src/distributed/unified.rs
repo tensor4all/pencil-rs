@@ -10,10 +10,16 @@
 //! it allocates nothing and it stays inline when the logical rank exceeds the
 //! backend metadata rank.
 //!
-//! Forward is unnormalized, backward is unnormalized with the positive sign,
-//! and inverse divides by the product of the selected transform lengths. These
-//! are the crate's conventions, mapped onto the backend's per-direction
-//! normalization options.
+//! The plan takes the backend's n-axis options at construction. Their `axes`
+//! index the logical spatial axes (`0..N`, negative from `N`, empty for all of
+//! them) and their `norm` selects the normalization of every stage, so the
+//! product of the per-stage factors is the total: `Backward` leaves the forward
+//! transform unnormalized and divides the inverse by the transform lengths,
+//! `Forward` divides the forward transform and leaves the inverse unnormalized,
+//! and `Ortho` applies the reciprocal square root to both.
+//! [`pencil_fft::FftNorm`](crate::FftNorm) and
+//! [`pencil_fft::FftnOptions`](crate::FftnOptions) are re-exported, so a caller
+//! needs no direct backend dependency.
 
 use std::{
     marker::PhantomData,
@@ -27,13 +33,12 @@ use pencil_array::{
     PencilArrayView, PencilArrayViewMut, SpatialAxis, TransposeWorkspace,
 };
 use tenferro_cpu::CpuEngine;
-use tenferro_fft::{FftExecutor, FftNorm, FftOptions};
+use tenferro_fft::{FftExecutor, FftNorm, FftOptions, FftnOptions};
 use tenferro_tensor::{
     Dest, ErrorKind, TensorScalar, TypedTensorView, TypedTensorViewMut, TypedTensorWrite,
 };
 use thiserror::Error;
 
-use super::mixed::AxisTransform;
 use super::{
     C2cStageTransition, C2cTransition, DistributedLayout, FftError, agree_execution_descriptor_ref,
     agree_header, agree_result, build_c2c_route_ordered, build_transitions, collective_descriptor,
@@ -48,16 +53,24 @@ use crate::{Complex, FftReal};
 const OPERATION_PLAN: u64 = 138;
 const OPERATION_PREPARE: u64 = 139;
 const OPERATION_FORWARD: u64 = 140;
-const OPERATION_BACKWARD: u64 = 141;
+// 141 stays unused so no word is recycled after the forward/inverse-only surface.
 const OPERATION_INVERSE: u64 = 142;
 const OPERATION_FORWARD_IN_PLACE: u64 = 143;
-const OPERATION_BACKWARD_IN_PLACE: u64 = 144;
+// 144 stays unused for the same reason.
 const OPERATION_INVERSE_IN_PLACE: u64 = 145;
 
 // Descriptor words for the value kinds and the backend. A complex value keeps
 // the input length; a real value does not.
 const VALUE_COMPLEX: u64 = 1;
 const BACKEND_CPU: u64 = 0;
+
+fn norm_word(norm: FftNorm) -> u64 {
+    match norm {
+        FftNorm::Backward => 0,
+        FftNorm::Forward => 1,
+        FftNorm::Ortho => 2,
+    }
+}
 
 /// First 16 hexadecimal digits of the pinned tenferro-rs revision.
 ///
@@ -66,79 +79,6 @@ const BACKEND_CPU: u64 = 0;
 const TENFERRO_REVISION_TAG: u64 = 0x7dda_5ce7_5f6d_b165;
 
 // Every public item of the distributed API is defined in this file.
-
-/// Collective construction options for a distributed FFT plan.
-///
-/// Every field is public and has a chainable by-value setter of the same name.
-/// This slice has no installable backend choice: the local stages always run on
-/// the plan's own serial CPU engine, and the type is `#[non_exhaustive]` so a
-/// later slice can add one without breaking callers.
-///
-/// # Example
-///
-/// ```
-/// use pencil_fft::{AxisTransform, DistributedLayout, MpiFftOptions, TransposeMethod};
-///
-/// let defaults = MpiFftOptions::<2>::default();
-/// assert_eq!(defaults.axes, [AxisTransform::Fft; 2]);
-/// assert_eq!(defaults.layout, DistributedLayout::default());
-/// assert_eq!(defaults.n, None);
-///
-/// let chosen = MpiFftOptions::default()
-///     .axes([AxisTransform::Fft, AxisTransform::None])
-///     .layout(DistributedLayout {
-///         transpose_method: TransposeMethod::PointToPoint,
-///         permute_dims: false,
-///     })
-///     .n(Some(6));
-/// assert_eq!(chosen.axes, [AxisTransform::Fft, AxisTransform::None]);
-/// assert_eq!(chosen.layout.transpose_method, TransposeMethod::PointToPoint);
-/// assert!(!chosen.layout.permute_dims);
-/// assert_eq!(chosen.n, Some(6));
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct MpiFftOptions<const N: usize> {
-    /// The transform of every logical spatial axis.
-    ///
-    /// [`AxisTransform::Fft`] on every axis is the default.
-    pub axes: [AxisTransform; N],
-    /// The transport and memory-layout policy.
-    pub layout: DistributedLayout,
-    /// The length of the real output along the reduced axis of a standalone
-    /// real-to-complex-inverse plan, or `None`.
-    ///
-    /// A complex-to-complex plan takes no real length, so this slice rejects
-    /// `Some(_)` with [`MpiFftError::Unsupported`].
-    pub n: Option<usize>,
-}
-
-impl<const N: usize> Default for MpiFftOptions<N> {
-    fn default() -> Self {
-        Self {
-            axes: [AxisTransform::Fft; N],
-            layout: DistributedLayout::default(),
-            n: None,
-        }
-    }
-}
-
-impl<const N: usize> MpiFftOptions<N> {
-    /// Returns these options with the given per-axis transforms.
-    pub fn axes(self, axes: [AxisTransform; N]) -> Self {
-        Self { axes, ..self }
-    }
-
-    /// Returns these options with the given transport and memory-layout policy.
-    pub fn layout(self, layout: DistributedLayout) -> Self {
-        Self { layout, ..self }
-    }
-
-    /// Returns these options with the given real output length.
-    pub fn n(self, n: Option<usize>) -> Self {
-        Self { n, ..self }
-    }
-}
 
 /// Per-call options of an out-of-place or in-place execution.
 ///
@@ -195,7 +135,14 @@ pub enum MpiFftError {
     /// A logical axis cannot carry the requested transform in this layout.
     #[error("logical axis {axis} cannot be transformed by this plan")]
     InvalidAxes {
-        /// The rejected logical axis.
+        /// The rejected axis index as given, before resolution.
+        axis: isize,
+    },
+
+    /// The requested axis list repeats an axis.
+    #[error("logical axis {axis} is selected more than once")]
+    DuplicateAxes {
+        /// The repeated axis index after resolution.
         axis: usize,
     },
 
@@ -237,15 +184,14 @@ fn map_array(error: ArrayError) -> MpiFftError {
     MpiFftError::Fft(error.into())
 }
 
-/// The direction of one execution, including its normalization.
+/// The direction of one execution.
 ///
 /// Every public execution method is a one-line wrapper over `execute_into` or
-/// `execute_in_place` with one of these values, so the public method set and
-/// its normalization conventions can be reshaped in this file alone.
+/// `execute_in_place` with one of these values, so the public method set can be
+/// reshaped in this file alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RunDirection {
     Forward,
-    Backward,
     Inverse,
 }
 
@@ -253,26 +199,20 @@ impl RunDirection {
     fn operation(self, in_place: bool) -> u64 {
         match (self, in_place) {
             (Self::Forward, false) => OPERATION_FORWARD,
-            (Self::Backward, false) => OPERATION_BACKWARD,
             (Self::Inverse, false) => OPERATION_INVERSE,
             (Self::Forward, true) => OPERATION_FORWARD_IN_PLACE,
-            (Self::Backward, true) => OPERATION_BACKWARD_IN_PLACE,
             (Self::Inverse, true) => OPERATION_INVERSE_IN_PLACE,
         }
     }
+}
 
-    /// The local backend options for this direction.
-    ///
-    /// Forward is the unnormalized negative-sign transform, backward the
-    /// unnormalized positive-sign one, and inverse the positive-sign transform
-    /// normalized by the line length.
-    fn options(self) -> FftOptions {
-        let norm = match self {
-            Self::Forward | Self::Inverse => FftNorm::Backward,
-            Self::Backward => FftNorm::Forward,
-        };
-        FftOptions::default().axis(1).norm(norm)
-    }
+/// The local backend options of one stage: one axis of the folded view and the
+/// plan's normalization.
+///
+/// Every stage takes the same normalization, and the backend applies it per
+/// axis, so the sequence of stages yields the product of the per-axis factors.
+fn stage_options(norm: FftNorm) -> FftOptions {
+    FftOptions::default().axis(1).norm(norm)
 }
 
 /// Completion state of an in-place carrier.
@@ -300,7 +240,9 @@ impl Fold {
         axis: usize,
         extra_count: usize,
     ) -> Result<Self, MpiFftError> {
-        let invalid = || MpiFftError::InvalidAxes { axis };
+        let invalid = || MpiFftError::InvalidAxes {
+            axis: isize::try_from(axis).unwrap_or(isize::MAX),
+        };
         let spatial = SpatialAxis::new::<N>(axis).map_err(|_| invalid())?;
         let position = pencil
             .permutation()
@@ -342,14 +284,7 @@ impl Fold {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StageOp {
-    Identity,
-    C2c,
-}
-
 struct UnifiedStage<const N: usize, const M: usize> {
-    op: StageOp,
     fold: Fold,
     input: Arc<Pencil<N, M>>,
     output: Arc<Pencil<N, M>>,
@@ -395,7 +330,7 @@ struct UnifiedCore<const N: usize, const M: usize> {
     initial_transition: C2cStageTransition<N, M>,
     transitions: Box<[C2cStageTransition<N, M>]>,
     extra_shape: ExtraShape,
-    axes: [AxisTransform; N],
+    norm: FftNorm,
     layout: DistributedLayout,
     descriptor: Box<[u64]>,
     transpose_send_len: usize,
@@ -414,13 +349,6 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             .last()
             .expect("a distributed route has at least one stage")
             .output
-    }
-
-    fn selected_len(&self) -> usize {
-        self.stages
-            .iter()
-            .filter(|stage| stage.op != StageOp::Identity)
-            .count()
     }
 
     /// Every registered route layout, the canonical input first.
@@ -457,7 +385,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
 /// ```
 /// use mpi::traits::*;
 /// use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
-/// use pencil_fft::{AxisTransform, Complex, MpiFftOptions, MpiFftPlan, MpiFftRunOptions};
+/// use pencil_fft::{Complex, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions};
 ///
 /// fn main() -> Result<(), Box<dyn std::error::Error>> {
 ///     let universe = mpi::initialize().expect("MPI must not already be initialized");
@@ -466,10 +394,11 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
 ///         let world_size = usize::try_from(world.size())?;
 ///         let topology = MpiTopology::<1>::new(&world, [world_size])?;
 ///         let input = Pencil::<2, 1>::new_default(topology, [4 * world_size, 4])?;
-///         let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::new(
+///         let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
 ///             input,
 ///             ExtraShape::scalar(),
-///             &MpiFftOptions::default(),
+///             &FftnOptions::default(),
+///             DistributedLayout::default(),
 ///         )?;
 ///         let mut source = PencilArray::from_elem(
 ///             plan.input_pencil().clone(),
@@ -558,51 +487,61 @@ impl<T, const N: usize, const M: usize> MpiFftInPlaceArray<T, N, M> {
     }
 }
 
-/// Builds the route selection from the transform specifications.
-fn selected_axes<const N: usize>(axes: [AxisTransform; N]) -> Result<Vec<usize>, MpiFftError> {
-    let mut selected = Vec::new();
-    selected
-        .try_reserve_exact(N)
-        .map_err(|_| FftError::AllocationFailed { required: N })?;
-    for (axis, transform) in axes.iter().copied().enumerate() {
-        match transform {
-            AxisTransform::None => {}
-            AxisTransform::Fft => selected.push(axis),
-            AxisTransform::Rfft => {
-                return Err(MpiFftError::Unsupported("a real-to-complex axis"));
-            }
-            AxisTransform::R2r(_) => {
-                return Err(MpiFftError::Unsupported("a real-to-real transform axis"));
-            }
+/// Resolves the caller's axes against the `N` logical spatial axes.
+///
+/// A negative index counts from `N`, an empty list selects every spatial axis,
+/// and extra axes are never selected because an index of `N` or beyond is
+/// rejected. The result is a boolean mask in ascending logical-axis order.
+fn resolve_axes<const N: usize>(axes: &[isize]) -> Result<[bool; N], MpiFftError> {
+    let mut mask = [false; N];
+    if axes.is_empty() {
+        mask.fill(true);
+        return Ok(mask);
+    }
+    for &axis in axes {
+        let resolved = if axis < 0 {
+            isize::try_from(N)
+                .ok()
+                .and_then(|rank| rank.checked_add(axis))
+                .filter(|&resolved| resolved >= 0)
+                .and_then(|resolved| usize::try_from(resolved).ok())
+        } else {
+            usize::try_from(axis).ok()
+        };
+        let Some(resolved) = resolved.filter(|&resolved| resolved < N) else {
+            return Err(MpiFftError::InvalidAxes { axis });
+        };
+        if std::mem::replace(&mut mask[resolved], true) {
+            return Err(MpiFftError::DuplicateAxes { axis: resolved });
         }
     }
-    Ok(selected)
+    Ok(mask)
 }
 
-fn axis_word(transform: AxisTransform) -> u64 {
-    match transform {
-        AxisTransform::None => 0,
-        AxisTransform::Fft => 1,
-        AxisTransform::Rfft => 2,
-        AxisTransform::R2r(_) => 4,
-    }
+fn mask_axes<const N: usize>(mask: [bool; N]) -> Result<Vec<usize>, MpiFftError> {
+    let mut axes = Vec::new();
+    axes.try_reserve_exact(N)
+        .map_err(|_| FftError::AllocationFailed { required: N })?;
+    axes.extend((0..N).filter(|&axis| mask[axis]));
+    Ok(axes)
 }
 
 fn descriptor_len<const N: usize, const M: usize>(extra_shape: &ExtraShape) -> Option<usize> {
     N.checked_add(M)?
         .checked_add(1 + extra_shape.dimensions().len())?
-        .checked_add(N + 9)
+        .checked_add(N + 8)
 }
 
-/// Builds the agreed descriptor: shape, grid, extra shape, axes, value kinds,
-/// scalar width, layout, real output length, backend word and backend revision.
+/// Builds the agreed descriptor: shape, grid, extra shape, the resolved axis
+/// mask, value kinds, scalar width, norm, layout, backend word and backend
+/// revision.
 fn build_descriptor<const N: usize, const M: usize>(
     topology: &MpiTopology<M>,
     global_shape: [usize; N],
     extra_shape: &ExtraShape,
-    axes: [AxisTransform; N],
+    mask: [bool; N],
+    norm: FftNorm,
     layout: DistributedLayout,
-    n: Option<usize>,
     scalar_width: usize,
 ) -> Result<Vec<u64>, MpiFftError> {
     let length = descriptor_len::<N, M>(extra_shape).ok_or(FftError::PreparationFailed)?;
@@ -620,20 +559,12 @@ fn build_descriptor<const N: usize, const M: usize>(
     for &extent in extents {
         descriptor.push(u64::try_from(extent).map_err(|_| FftError::PreparationFailed)?);
     }
-    descriptor.extend(axes.iter().map(|&transform| axis_word(transform)));
+    descriptor.extend(mask.iter().map(|&selected| u64::from(selected)));
     descriptor.push(VALUE_COMPLEX);
     descriptor.push(VALUE_COMPLEX);
+    descriptor.push(norm_word(norm));
     descriptor.push(layout.transpose_method.descriptor_word());
     descriptor.push(u64::from(layout.permute_dims));
-    let (n_present, n_value) = match n {
-        Some(n) => (
-            1u64,
-            u64::try_from(n).map_err(|_| FftError::PreparationFailed)?,
-        ),
-        None => (0, 0),
-    };
-    descriptor.push(n_present);
-    descriptor.push(n_value);
     descriptor.push(BACKEND_CPU);
     descriptor.push(TENFERRO_REVISION_TAG);
     if descriptor.len() != length {
@@ -647,19 +578,13 @@ fn stage_into<R: FftReal, const N: usize, const M: usize>(
     exec: &LocalExec,
     stage: &UnifiedStage<N, M>,
     direction: RunDirection,
+    norm: FftNorm,
     source: &[Complex<R>],
     destination: &mut [Complex<R>],
 ) -> Result<(), MpiFftError>
 where
     Complex<R>: TensorScalar,
 {
-    if stage.op == StageOp::Identity {
-        if source.len() != destination.len() {
-            return Err(FftError::PreparationFailed.into());
-        }
-        destination.copy_from_slice(source);
-        return Ok(());
-    }
     let len = stage.fold.len()?;
     if len != source.len() || len != destination.len() {
         return Err(FftError::PreparationFailed.into());
@@ -667,7 +592,7 @@ where
     if stage.fold.is_empty() {
         return Ok(());
     }
-    let options = direction.options();
+    let options = stage_options(norm);
     let view = TypedTensorView::from_slice(stage.fold.dims, stage.fold.strides()?, 0, source)
         .map_err(map_backend)?;
     let target =
@@ -676,9 +601,7 @@ where
     let write = Dest::overwrite(TypedTensorWrite::from_view(target).into_tensor_write());
     exec.with(|executor, engine| match direction {
         RunDirection::Forward => executor.fft_into(&view, &options, engine, write),
-        RunDirection::Backward | RunDirection::Inverse => {
-            executor.ifft_into(&view, &options, engine, write)
-        }
+        RunDirection::Inverse => executor.ifft_into(&view, &options, engine, write),
     })
     .map_err(map_backend)
 }
@@ -688,29 +611,25 @@ fn stage_in_place<R: FftReal, const N: usize, const M: usize>(
     exec: &LocalExec,
     stage: &UnifiedStage<N, M>,
     direction: RunDirection,
+    norm: FftNorm,
     data: &mut [Complex<R>],
 ) -> Result<(), MpiFftError>
 where
     Complex<R>: TensorScalar,
 {
-    if stage.op == StageOp::Identity {
-        return Ok(());
-    }
     if stage.fold.len()? != data.len() {
         return Err(FftError::PreparationFailed.into());
     }
     if stage.fold.is_empty() {
         return Ok(());
     }
-    let options = direction.options();
+    let options = stage_options(norm);
     let view = TypedTensorViewMut::from_slice(stage.fold.dims, stage.fold.strides()?, 0, data)
         .map_err(map_backend)?;
     let write = TypedTensorWrite::from_view(view).into_tensor_write();
     exec.with(|executor, engine| match direction {
         RunDirection::Forward => executor.fft_in_place(write, &options, engine),
-        RunDirection::Backward | RunDirection::Inverse => {
-            executor.ifft_in_place(write, &options, engine)
-        }
+        RunDirection::Inverse => executor.ifft_in_place(write, &options, engine),
     })
     .map_err(map_backend)
 }
@@ -724,6 +643,7 @@ where
 fn warm_stages<R: FftReal, const N: usize, const M: usize>(
     exec: &LocalExec,
     stages: &[UnifiedStage<N, M>],
+    norm: FftNorm,
 ) -> Result<(), MpiFftError>
 where
     Complex<R>: TensorScalar,
@@ -737,30 +657,23 @@ where
     }
     let mut buffer = initialized_vec(required, zero_complex::<R>())?;
     let mut destination = initialized_vec(required, zero_complex::<R>())?;
-    for direction in [
-        RunDirection::Forward,
-        RunDirection::Backward,
-        RunDirection::Inverse,
-    ] {
-        for stage in stages.iter().filter(|stage| stage.op == StageOp::C2c) {
+    for direction in [RunDirection::Forward, RunDirection::Inverse] {
+        for stage in stages {
             let len = stage.fold.len()?;
-            stage_in_place(exec, stage, direction, &mut buffer[..len])?;
+            stage_in_place(exec, stage, direction, norm, &mut buffer[..len])?;
         }
     }
-    // The last selected stage is the only `_into` call: forward writes the
-    // destination from the intermediate, and backward/inverse write the
-    // intermediate from the source. Both use this stage's fold and options.
-    if let Some(stage) = stages.iter().rev().find(|stage| stage.op == StageOp::C2c) {
+    // The last stage is the only `_into` call: forward writes the destination
+    // from the intermediate, and inverse writes the intermediate from the
+    // source. Both use this stage's fold and options.
+    if let Some(stage) = stages.last() {
         let len = stage.fold.len()?;
-        for direction in [
-            RunDirection::Forward,
-            RunDirection::Backward,
-            RunDirection::Inverse,
-        ] {
+        for direction in [RunDirection::Forward, RunDirection::Inverse] {
             stage_into(
                 exec,
                 stage,
                 direction,
+                norm,
                 &buffer[..len],
                 &mut destination[..len],
             )?;
@@ -772,8 +685,8 @@ where
 /// Builds the stages and their folds, then warms them on internal buffers.
 fn prepare_stages<R: FftReal, const N: usize, const M: usize>(
     route: &super::C2cRouteCandidate<N, M>,
-    axes: [AxisTransform; N],
     extra_shape: &ExtraShape,
+    norm: FftNorm,
 ) -> Result<(Box<[UnifiedStage<N, M>]>, LocalExec), MpiFftError>
 where
     Complex<R>: TensorScalar,
@@ -800,13 +713,7 @@ where
         {
             return Err(FftError::PreparationFailed.into());
         }
-        let op = match axes[route_stage.axis] {
-            AxisTransform::None => StageOp::Identity,
-            AxisTransform::Fft => StageOp::C2c,
-            _ => return Err(FftError::PreparationFailed.into()),
-        };
         stages.push(UnifiedStage {
-            op,
             fold: Fold::new(route_stage.output.as_ref(), route_stage.axis, extra_count)?,
             input: Arc::clone(&route_stage.source),
             output: Arc::clone(&route_stage.output),
@@ -814,7 +721,7 @@ where
     }
     let stages = stages.into_boxed_slice();
     let exec = LocalExec::new();
-    warm_stages::<R, N, M>(&exec, &stages)?;
+    warm_stages::<R, N, M>(&exec, &stages, norm)?;
     Ok((stages, exec))
 }
 
@@ -822,39 +729,37 @@ impl<R: FftReal, const N: usize, const M: usize> MpiFftPlan<Complex<R>, Complex<
 where
     Complex<R>: Equivalence + TensorScalar,
 {
-    /// Collectively builds a plan over one per-axis transform specification.
+    /// Collectively builds a plan from the backend's n-axis options.
     ///
-    /// [`MpiFftOptions::axes`] names the transform of every logical spatial
-    /// axis. Only [`AxisTransform::None`] and [`AxisTransform::Fft`] are
-    /// accepted by this slice, and [`MpiFftOptions::n`] must stay `None`: the
-    /// other variants and any real output length return
-    /// [`MpiFftError::Unsupported`] on every rank, after the descriptor
-    /// agreement and before any preparation.
-    pub fn new(
+    /// [`FftnOptions::axes`] indexes the logical spatial axes `0..N`, where a
+    /// negative value counts from `N` and an empty list means every spatial
+    /// axis, as in the backend's NumPy default; extra axes are never
+    /// transformed. A repeated or out-of-range axis returns
+    /// [`MpiFftError::DuplicateAxes`] or [`MpiFftError::InvalidAxes`], and
+    /// [`FftnOptions::shape`] must be `None` because no padding or cropping is
+    /// supported. Every rejection is agreed, so it fails on all ranks after the
+    /// header agreement and before any stage preparation.
+    ///
+    /// [`FftnOptions::norm`] selects the normalization applied to every stage
+    /// axis, so the total is the product of the per-axis factors:
+    /// [`FftNorm::Backward`] (the default) leaves the forward transform
+    /// unnormalized and divides the inverse, [`FftNorm::Forward`] divides the
+    /// forward transform and leaves the inverse unnormalized, and
+    /// [`FftNorm::Ortho`] applies the reciprocal square root to both.
+    ///
+    /// The axes, the norm and the layout are part of the agreed descriptor.
+    pub fn fftn(
         input: Arc<Pencil<N, M>>,
         extra: ExtraShape,
-        options: &MpiFftOptions<N>,
+        options: &FftnOptions,
+        layout: DistributedLayout,
     ) -> Result<Self, MpiFftError> {
         let topology = Arc::clone(input.topology());
         let global_shape = *input.global_shape();
         let communicator = topology.communicator();
-        let layout = options.layout;
-        let axes = options.axes;
-        let n = options.n;
+        let norm = options.norm;
 
         let expected_len = descriptor_len::<N, M>(&extra);
-        let descriptor = expected_len.and_then(|_| {
-            build_descriptor::<N, M>(
-                &topology,
-                global_shape,
-                &extra,
-                axes,
-                layout,
-                n,
-                size_of::<R>(),
-            )
-            .ok()
-        });
         let header = [
             super::DESCRIPTOR_SCHEMA,
             OPERATION_PLAN,
@@ -867,14 +772,39 @@ where
         if !agree_header(communicator, header) {
             return Err(FftError::CollectiveDescriptorMismatch.into());
         }
-        // The axes, layout, backend and backend revision are identical on
-        // every rank from here on, so a later local rejection without its own
-        // collective is still collective by construction.
-        let descriptor = collective_descriptor(communicator, descriptor, expected_len)?;
-        if n.is_some() {
-            return Err(MpiFftError::Unsupported("a real output length"));
+
+        // The caller's axis list is validated before the descriptor can be
+        // built, so a rank-local rejection is agreed here: the rejecting rank
+        // keeps its own error and the peers return the shared precondition
+        // failure instead of entering a different collective.
+        let resolved = if options.shape.is_some() {
+            Err(MpiFftError::Unsupported("a padded or cropped transform"))
+        } else {
+            resolve_axes::<N>(&options.axes)
+        };
+        if !collective_valid(communicator, resolved.is_ok()) {
+            return Err(resolved
+                .err()
+                .unwrap_or(FftError::CollectivePreconditionFailed.into()));
         }
-        let selected = selected_axes(axes)?;
+        let mask = resolved.expect("agreed axis resolution succeeded");
+        let selected = mask_axes::<N>(mask)?;
+
+        let descriptor = expected_len.and_then(|_| {
+            build_descriptor::<N, M>(
+                &topology,
+                global_shape,
+                &extra,
+                mask,
+                norm,
+                layout,
+                size_of::<R>(),
+            )
+            .ok()
+        });
+        // The resolved axes, the norm, the layout and the backend revision are
+        // identical on every rank from here on.
+        let descriptor = collective_descriptor(communicator, descriptor, expected_len)?;
 
         let route = agree_result(
             communicator,
@@ -901,7 +831,7 @@ where
         ) {
             return Err(FftError::CollectiveDescriptorMismatch.into());
         }
-        let prepared = prepare_stages::<R, N, M>(&route, axes, &extra);
+        let prepared = prepare_stages::<R, N, M>(&route, &extra, norm);
         if !collective_valid(communicator, prepared.is_ok()) {
             return Err(match prepared {
                 Err(error) => error,
@@ -953,7 +883,7 @@ where
             initial_transition,
             transitions: transitions.into_boxed_slice(),
             extra_shape: extra,
-            axes,
+            norm,
             layout,
             descriptor: descriptor.into_boxed_slice(),
             transpose_send_len: transpose_send_len.max(initial_send),
@@ -1006,7 +936,11 @@ where
         })
     }
 
-    /// Runs the unnormalized negative-sign forward transform from `src` into `dst`.
+    /// Runs the forward transform from `src` into `dst`.
+    ///
+    /// The plan's [`FftNorm`] selects the normalization: `Backward` (the
+    /// default) leaves this transform unnormalized, `Forward` divides by the
+    /// transform lengths, and `Ortho` applies the reciprocal square root.
     pub fn forward_into(
         &self,
         src: &PencilArray<Complex<R>, N, M>,
@@ -1017,18 +951,11 @@ where
         self.execute_into(RunDirection::Forward, src, dst, ws, *run)
     }
 
-    /// Runs the unnormalized positive-sign backward transform from `src` into `dst`.
-    pub fn backward_into(
-        &self,
-        src: &PencilArray<Complex<R>, N, M>,
-        dst: &mut PencilArray<Complex<R>, N, M>,
-        ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-        run: &MpiFftRunOptions,
-    ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-        self.execute_into(RunDirection::Backward, src, dst, ws, *run)
-    }
-
-    /// Runs the positive-sign transform normalized by the selected lengths.
+    /// Runs the inverse transform from `src` into `dst`.
+    ///
+    /// The plan's [`FftNorm`] selects the normalization: `Backward` (the
+    /// default) divides by the transform lengths, `Forward` leaves this
+    /// transform unnormalized, and `Ortho` applies the reciprocal square root.
     pub fn inverse_into(
         &self,
         src: &PencilArray<Complex<R>, N, M>,
@@ -1046,7 +973,7 @@ where
     /// ```
     /// use mpi::traits::*;
     /// use pencil_array::{ExtraShape, MpiTopology, Pencil};
-    /// use pencil_fft::{AxisTransform, Complex, MpiFftOptions, MpiFftPlan, MpiFftRunOptions};
+    /// use pencil_fft::{Complex, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions};
     ///
     /// fn main() -> Result<(), Box<dyn std::error::Error>> {
     ///     let universe = mpi::initialize().expect("MPI must not already be initialized");
@@ -1055,10 +982,11 @@ where
     ///         let world_size = usize::try_from(world.size())?;
     ///         let topology = MpiTopology::<1>::new(&world, [world_size])?;
     ///         let input = Pencil::<2, 1>::new_default(topology, [4 * world_size, 4])?;
-    ///         let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::new(
+    ///         let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
     ///             input,
     ///             ExtraShape::scalar(),
-    ///             &MpiFftOptions::default(),
+    ///             &FftnOptions::default(),
+    ///             DistributedLayout::default(),
     ///         )?;
     ///         let mut carrier = plan.allocate_in_place()?;
     ///         {
@@ -1090,17 +1018,7 @@ where
         self.execute_in_place(RunDirection::Forward, carrier, ws, *run)
     }
 
-    /// Runs the unnormalized positive-sign backward transform inside `carrier`.
-    pub fn backward_in_place(
-        &self,
-        carrier: &mut MpiFftInPlaceArray<Complex<R>, N, M>,
-        ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-        run: &MpiFftRunOptions,
-    ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-        self.execute_in_place(RunDirection::Backward, carrier, ws, *run)
-    }
-
-    /// Runs the normalized positive-sign transform inside `carrier`.
+    /// Runs the inverse transform inside `carrier`.
     pub fn inverse_in_place(
         &self,
         carrier: &mut MpiFftInPlaceArray<Complex<R>, N, M>,
@@ -1128,18 +1046,9 @@ where
                 .unwrap_or(FftError::CollectivePreconditionFailed.into()));
         }
 
-        if self.core.selected_len() == 0 {
-            if src.as_slice().len() != dst.as_slice().len() {
-                return Err(FftError::PreparationFailed.into());
-            }
-            dst.as_mut_slice().copy_from_slice(src.as_slice());
-            return Ok(MpiFftRunReport::default());
-        }
         match direction {
             RunDirection::Forward => self.execute_forward(src, dst, ws)?,
-            RunDirection::Backward | RunDirection::Inverse => {
-                self.execute_reverse(direction, src, dst, ws)?
-            }
+            RunDirection::Inverse => self.execute_reverse(direction, src, dst, ws)?,
         }
         Ok(MpiFftRunReport::default())
     }
@@ -1163,18 +1072,12 @@ where
 
         let target = match direction {
             RunDirection::Forward => CarrierState::Output,
-            RunDirection::Backward | RunDirection::Inverse => CarrierState::Input,
+            RunDirection::Inverse => CarrierState::Input,
         };
-        if self.core.selected_len() == 0 {
-            carrier.state = target;
-            return Ok(MpiFftRunReport::default());
-        }
         carrier.state = CarrierState::Poisoned;
         let result = match direction {
             RunDirection::Forward => self.run_forward_in_place(carrier, ws),
-            RunDirection::Backward | RunDirection::Inverse => {
-                self.run_reverse_in_place(direction, carrier, ws)
-            }
+            RunDirection::Inverse => self.run_reverse_in_place(direction, carrier, ws),
         };
         if result.is_ok() {
             carrier.state = target;
@@ -1231,6 +1134,7 @@ where
                     &core.exec,
                     stage,
                     RunDirection::Forward,
+                    core.norm,
                     active.as_slice(),
                     dst.as_mut_slice(),
                 )?;
@@ -1261,7 +1165,14 @@ where
         let source = src.as_slice();
         ws.intermediate
             .overwrite_with(stage.output.as_ref(), |mut target| {
-                stage_into(&core.exec, stage, direction, source, target.as_mut_slice())
+                stage_into(
+                    &core.exec,
+                    stage,
+                    direction,
+                    core.norm,
+                    source,
+                    target.as_mut_slice(),
+                )
             })
             .map_err(|error| match error {
                 OverwriteError::Array(error) => map_array(error),
@@ -1302,7 +1213,13 @@ where
         intermediate: &mut ManyPencilArray<Complex<R>, N, M>,
     ) -> Result<(), MpiFftError> {
         let mut active = intermediate.active_view_mut().map_err(map_array)?;
-        stage_in_place(&self.core.exec, stage, direction, active.as_mut_slice())
+        stage_in_place(
+            &self.core.exec,
+            stage,
+            direction,
+            self.core.norm,
+            active.as_mut_slice(),
+        )
     }
 
     fn run_forward_in_place(
@@ -1326,6 +1243,7 @@ where
                 &core.exec,
                 &core.stages[0],
                 RunDirection::Forward,
+                core.norm,
                 active.as_mut_slice(),
             )?;
         }
@@ -1344,6 +1262,7 @@ where
                 &core.exec,
                 &core.stages[index + 1],
                 RunDirection::Forward,
+                core.norm,
                 active.as_mut_slice(),
             )?;
         }
@@ -1364,6 +1283,7 @@ where
                 &core.exec,
                 &core.stages[last],
                 direction,
+                core.norm,
                 active.as_mut_slice(),
             )?;
         }
@@ -1380,6 +1300,7 @@ where
                 &core.exec,
                 &core.stages[index],
                 direction,
+                core.norm,
                 active.as_mut_slice(),
             )?;
         }
@@ -1408,9 +1329,7 @@ where
         }
         let (expected_source, expected_destination) = match direction {
             RunDirection::Forward => (core.input_pencil(), core.output_pencil()),
-            RunDirection::Backward | RunDirection::Inverse => {
-                (core.output_pencil(), core.input_pencil())
-            }
+            RunDirection::Inverse => (core.output_pencil(), core.input_pencil()),
         };
         if !src.pencil().same_layout(expected_source.as_ref()) {
             return Err(FftError::InputLayoutMismatch.into());
@@ -1446,7 +1365,7 @@ where
         }
         let expected_state = match direction {
             RunDirection::Forward => CarrierState::Input,
-            RunDirection::Backward | RunDirection::Inverse => CarrierState::Output,
+            RunDirection::Inverse => CarrierState::Output,
         };
         if carrier.state != expected_state {
             return Err(MpiFftError::InvalidCarrierState);
@@ -1456,7 +1375,7 @@ where
         }
         let expected_pencil = match direction {
             RunDirection::Forward => core.input_pencil(),
-            RunDirection::Backward | RunDirection::Inverse => core.output_pencil(),
+            RunDirection::Inverse => core.output_pencil(),
         };
         let active = carrier.array.active_pencil().map_err(map_array)?;
         if !active.same_layout(expected_pencil.as_ref()) {
@@ -1485,11 +1404,6 @@ impl<Tin, Tout, const N: usize, const M: usize> MpiFftPlan<Tin, Tout, N, M> {
     /// Returns the transport and memory-layout policy of this plan.
     pub fn layout(&self) -> DistributedLayout {
         self.core.layout
-    }
-
-    /// Returns the per-axis transform specification of this plan.
-    pub fn axes(&self) -> [AxisTransform; N] {
-        self.core.axes
     }
 }
 
