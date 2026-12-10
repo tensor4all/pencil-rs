@@ -40,7 +40,10 @@ normalizes every stage axis, so the whole transform carries the product of the
 per-axis factors; an unnormalized positive-sign transform is `inverse_into`
 with `FftNorm::Forward`. Plans whose input and output element types agree also
 provide `forward_in_place` and `inverse_in_place` over an
-`MpiFftInPlaceArray` carrier. This first slice implements complex-to-complex
+`MpiFftInPlaceArray` carrier. An in-place run never reads the out-of-place
+intermediate, so `allocate_in_place_workspace` leaves it out;
+`allocate_workspace` keeps it, and the in-place methods accept either. This
+first slice implements complex-to-complex
 transforms on the serial CPU backend only: a padded or cropped `shape` and any
 non-default run option return `MpiFftError::Unsupported`. The legacy `C2cPlan`,
 `R2cPlan`, `C2rPlan`, `R2rPlan`, `DhtPlan` and the mixed plans stay unchanged

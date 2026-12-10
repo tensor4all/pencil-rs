@@ -318,7 +318,9 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         .expect("legacy carrier input view")
         .as_mut_slice()
         .copy_from_slice(source.as_slice());
-    let mut in_place_workspace = plan.allocate_workspace().expect("unified workspace");
+    let mut in_place_workspace = plan
+        .allocate_in_place_workspace()
+        .expect("unified in-place workspace");
     let mut legacy_in_place_workspace = legacy
         .allocate_in_place_workspace()
         .expect("legacy in-place workspace");

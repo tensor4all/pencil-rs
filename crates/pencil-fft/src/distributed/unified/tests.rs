@@ -188,6 +188,21 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         )
         .expect("a failed run leaves the plan and workspace usable");
 
+        // An in-place workspace has no intermediate, so an out-of-place call is
+        // rejected on every rank before any payload moves.
+        let mut in_place_only = plan
+            .allocate_in_place_workspace()
+            .expect("in-place workspace");
+        match plan.forward_into(
+            &source,
+            &mut destination,
+            &mut in_place_only,
+            &MpiFftRunOptions::default(),
+        ) {
+            Err(MpiFftError::Fft(FftError::WorkspaceMismatch)) => {}
+            other => panic!("an intermediate-free workspace was not rejected: {other:?}"),
+        }
+
         // A fresh carrier still round-trips, so poisoning is per carrier.
         let mut fresh = plan.allocate_in_place().expect("carrier");
         {
@@ -197,9 +212,9 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
             }
         }
         let original = fresh.view().expect("input view").as_slice().to_vec();
-        plan.forward_in_place(&mut fresh, &mut workspace, &MpiFftRunOptions::default())
+        plan.forward_in_place(&mut fresh, &mut in_place_only, &MpiFftRunOptions::default())
             .expect("forward in place");
-        plan.inverse_in_place(&mut fresh, &mut workspace, &MpiFftRunOptions::default())
+        plan.inverse_in_place(&mut fresh, &mut in_place_only, &MpiFftRunOptions::default())
             .expect("inverse in place");
         for (actual, expected) in fresh
             .view()

@@ -102,6 +102,10 @@ transform is `inverse_into` with `FftNorm::Forward`, and a normalized one is
 
 Plans with equal input and output element types also provide
 `forward_in_place` and `inverse_in_place` over an `MpiFftInPlaceArray` carrier;
+`allocate_workspace` also reserves the out-of-place intermediate, and
+`allocate_in_place_workspace` leaves it out because an in-place run never reads
+it, so the in-place methods accept either workspace and the out-of-place methods
+reject the second with `FftError::WorkspaceMismatch`.
 `MpiFftError` is the single error type, and `MpiFftRunReport` is where a later
 slice will report the per-stage timings that `MpiFftRunOptions` asks for.
 Construction agrees the header first, then the resolved axis mask, the norm, the

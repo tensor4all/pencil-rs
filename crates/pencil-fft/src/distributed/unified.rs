@@ -439,12 +439,16 @@ pub struct MpiFftPlan<Tin, Tout, const N: usize, const M: usize> {
 
 /// Reusable storage for out-of-place and in-place execution of one plan.
 ///
-/// The workspace is private to the plan that allocated it and holds the
-/// registered intermediate layouts plus the shared checked transpose buffers.
-/// Constructing several workspaces from one plan is supported.
+/// The workspace is private to the plan that allocated it and holds the shared
+/// checked transpose buffers. [`MpiFftPlan::allocate_workspace`] adds the
+/// registered intermediate layouts that an out-of-place execution needs;
+/// [`MpiFftPlan::allocate_in_place_workspace`] drops them, and either workspace
+/// is accepted by the in-place methods. Constructing several workspaces from
+/// one plan is supported.
 pub struct MpiFftWorkspace<T, const N: usize, const M: usize> {
     core: Arc<UnifiedCore<N, M>>,
-    intermediate: ManyPencilArray<T, N, M>,
+    /// Present exactly when the workspace can run out of place.
+    intermediate: Option<ManyPencilArray<T, N, M>>,
     transpose: TransposeWorkspace<T>,
 }
 
@@ -901,14 +905,32 @@ where
             zero_complex::<R>(),
         )
         .map_err(map_array)?;
-        let transpose = TransposeWorkspace::from_vecs(
-            initialized_vec(self.core.transpose_send_len, zero_complex::<R>())?,
-            initialized_vec(self.core.transpose_receive_len, zero_complex::<R>())?,
-        );
+        self.workspace(Some(intermediate))
+    }
+
+    /// Allocates a zero-initialized workspace for in-place execution only.
+    ///
+    /// An in-place run transforms the carrier, so it never reads the
+    /// out-of-place intermediate and this allocation leaves it out. The
+    /// out-of-place methods reject such a workspace with
+    /// [`FftError::WorkspaceMismatch`].
+    pub fn allocate_in_place_workspace(
+        &self,
+    ) -> Result<MpiFftWorkspace<Complex<R>, N, M>, MpiFftError> {
+        self.workspace(None)
+    }
+
+    fn workspace(
+        &self,
+        intermediate: Option<ManyPencilArray<Complex<R>, N, M>>,
+    ) -> Result<MpiFftWorkspace<Complex<R>, N, M>, MpiFftError> {
         Ok(MpiFftWorkspace {
             core: Arc::clone(&self.core),
             intermediate,
-            transpose,
+            transpose: TransposeWorkspace::from_vecs(
+                initialized_vec(self.core.transpose_send_len, zero_complex::<R>())?,
+                initialized_vec(self.core.transpose_receive_len, zero_complex::<R>())?,
+            ),
         })
     }
 
@@ -988,7 +1010,7 @@ where
     ///             }
     ///         }
     ///         let original = carrier.view()?.as_slice().to_vec();
-    ///         let mut workspace = plan.allocate_workspace()?;
+    ///         let mut workspace = plan.allocate_in_place_workspace()?;
     ///         let run = MpiFftRunOptions::default();
     ///         plan.forward_in_place(&mut carrier, &mut workspace, &run)?;
     ///         plan.inverse_in_place(&mut carrier, &mut workspace, &run)?;
@@ -1094,7 +1116,12 @@ where
         ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
     ) {
         let core = &self.core;
-        let intermediate = &mut ws.intermediate;
+        // The agreed preflight requires the intermediate, so its absence is an
+        // internal invariant rather than a rank-local error after the agreement.
+        let intermediate = ws
+            .intermediate
+            .as_mut()
+            .expect("the agreed out-of-place preflight requires an intermediate");
         let transpose = &mut ws.transpose;
         outcome.local(|| {
             let source = src.as_slice();
@@ -1172,7 +1199,12 @@ where
         ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
     ) {
         let core = &self.core;
-        let intermediate = &mut ws.intermediate;
+        // The agreed preflight requires the intermediate, so its absence is an
+        // internal invariant rather than a rank-local error after the agreement.
+        let intermediate = ws
+            .intermediate
+            .as_mut()
+            .expect("the agreed out-of-place preflight requires an intermediate");
         let transpose = &mut ws.transpose;
         let last = core.stages.len() - 1;
         let stage = &core.stages[last];
@@ -1346,11 +1378,16 @@ where
         if src.extra_shape() != &core.extra_shape || dst.extra_shape() != &core.extra_shape {
             return Err(FftError::ExtraShapeMismatch.into());
         }
-        if ws.intermediate.extra_shape() != &core.extra_shape {
+        // An in-place workspace has no intermediate, so it cannot run out of
+        // place.
+        let Some(intermediate) = ws.intermediate.as_ref() else {
+            return Err(FftError::WorkspaceMismatch.into());
+        };
+        if intermediate.extra_shape() != &core.extra_shape {
             return Err(FftError::WorkspaceMismatch.into());
         }
         validate_transpose_lengths(core, &ws.transpose)?;
-        let active = ws.intermediate.active_pencil().map_err(map_array)?;
+        let active = intermediate.active_pencil().map_err(map_array)?;
         if !core.stages.iter().any(|stage| {
             active.same_layout(stage.input.as_ref()) || active.same_layout(stage.output.as_ref())
         }) {
