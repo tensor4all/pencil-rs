@@ -1059,7 +1059,7 @@ The following local checks use the default `system` MPI backend and Cargo's loca
 set -euo pipefail
 cargo fmt --all -- --check
 cargo test -p pencil-fft --no-default-features --locked
-# Package and feature names are whole tokens, so `fftw` is not `no_fftw`.
+# Package and feature names are whole tokens: `fftw` must sit between `[` or `, ` and `,` or `]`.
 forbidden_local='(^|[[:space:]])(mpi|rsmpi-rt|pencil-array|pencil-fftw|tenferro(-[a-z0-9_-]+)?)([[:space:]]|$)'
 forbidden_native='(^|[[:space:]])(mpi|rsmpi-rt|pencil-array|tenferro(-[a-z0-9_-]+)?)([[:space:]]|$)'
 cargo tree -p pencil-fft --no-default-features --edges normal --locked > /tmp/pencil-fft-local-tree.txt
@@ -1069,7 +1069,7 @@ if grep -Eq "$forbidden_native" /tmp/pencil-fft-native-tree.txt; then exit 1; fi
 if ! grep -Eq '(^|[[:space:]])pencil-fftw([[:space:]]|$)' /tmp/pencil-fft-native-tree.txt; then exit 1; fi
 cargo tree -p pencil-fft --features system,fftw -e features --locked --prefix none --format '{p} [{f}]' \
   > /tmp/pencil-fft-distributed-tree.txt
-if ! grep -Eq '^tenferro-fft .*\[([^]]*[^a-z0-9_-])?fftw([^a-z0-9_-]|$)' /tmp/pencil-fft-distributed-tree.txt; then exit 1; fi
+if ! grep -Eq '^tenferro-fft .*(\[fftw[],]|, fftw[],])' /tmp/pencil-fft-distributed-tree.txt; then exit 1; fi
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy -p pencil-fft --features system --all-targets --locked -- -D warnings
 cargo test --workspace --lib --locked
