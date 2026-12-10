@@ -238,6 +238,22 @@ theorem distributedTranspose_owner_value {N M : ℕ} {α : Type} (PS PD : Pencil
     rw [owner_eq_update PS PD t h hin hS hD, hpeer]
   rw [unpackSlot_value PS PD t cD (valid_of_change h hD.1 t) extra src j e g hj, hcs]
 
+/-- **Theorem 4 at a destination slot.** The destination slot `e * localLen + off layoutD g`
+of rank `cD` is written by unpacking the receive buffer of peer `j` at coordinate `g`, and the
+value is the source owner's: the writer is `(j, e, g)` and `unpackSlot` at that writer is
+`src cS (e * localLen + off layoutS g)`. -/
+theorem distributedTranspose_slot_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
+    (h : DecompChange PS PD t) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α)
+    {g : Fin N → ℕ} (hin : ∀ a, g a < PS.globalShape a) {cS cD : Fin M → ℕ}
+    (hS : PS.Owns g cS) (hD : PD.Owns g cD) (e : Fin extra)
+    (j : Fin (PS.parts t)) (hj : g ∈ (recvRegion PS PD t cD j).toSet)
+    (hlt : dstSlot PD cD e.val g < (PD.layout cD).localLen * extra) :
+    unpackWriter PS PD t h cD hD.1 extra (dstSlot PD cD e.val g) hlt = (j, e, g) ∧
+      unpackSlot PS PD t cD (valid_of_change h hD.1 t) extra src j e g hj =
+        src cS (e.val * (PS.layout cS).localLen + (PS.layout cS).off g) :=
+  ⟨unpackSlot_writer PS PD t h cD hD.1 extra j hj e hlt,
+    distributedTranspose_owner_value PS PD t h extra src hin hS hD e j hj⟩
+
 /-! ## The `skip_self` path -/
 
 /-- A destination slot names its trailing index and its coordinate: the offset of an in-box
@@ -384,5 +400,21 @@ theorem selfCopySlot_not_unpacked {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
   have hw : (⟨c t, valid_of_change h hc t⟩, e, g) = (j, e', g') :=
     huniq.unique ⟨hg, rfl⟩ ⟨hg', hs⟩
   exact hj (congrArg (fun w => w.1.val) hw).symm
+
+/-- **`skip_self` at a destination slot.** The destination slot `e * localLen + off layoutD g`
+of rank `cD` is written by `skip_self` at the writer `(j, e, g)` -- the direct copy when `j` is
+this rank, the unpack of the receive buffer otherwise (`skipSelfAt_self`,
+`skipSelfAt_peer`) -- and the value is the source owner's. -/
+theorem skipSelf_slot_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
+    (h : DecompChange PS PD t) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α)
+    {g : Fin N → ℕ} (hin : ∀ a, g a < PS.globalShape a) {cS cD : Fin M → ℕ}
+    (hS : PS.Owns g cS) (hD : PD.Owns g cD) (e : Fin extra)
+    (j : Fin (PS.parts t)) (hj : g ∈ (recvRegion PS PD t cD j).toSet)
+    (hlt : dstSlot PD cD e.val g < (PD.layout cD).localLen * extra) :
+    unpackWriter PS PD t h cD hD.1 extra (dstSlot PD cD e.val g) hlt = (j, e, g) ∧
+      skipSelfAt PS PD t cD (valid_of_change h hD.1 t) extra (j, e, g) hj src =
+        src cS (e.val * (PS.layout cS).localLen + (PS.layout cS).off g) :=
+  ⟨unpackSlot_writer PS PD t h cD hD.1 extra j hj e hlt,
+    skipSelf_value PS PD t h extra src hin hS hD e j hj⟩
 
 end PencilSpec

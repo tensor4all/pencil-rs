@@ -53,13 +53,15 @@ models, independent of the Rust Cargo workspace.
   (`exchangedBuffer`, `exchangedBuffer_index`, with equal slice lengths from
   `recvSend_size`), and the unpack reads
   `receive displacement * extra + e * spatial_len + payload` (`unpackSlot`).
-  `unpackSlot_value` chains the three and `distributedTranspose_owner_value`
-  states that each destination slot `e * localLen + off layoutD g` holds the
-  source value at `e * localLen + off layoutS g`. The `skip_self` path has its
-  own model (`skipSelfAt`): the direct copy for this rank's own peer
-  (`skipSelfAt_self`) and the unpack for the rest (`skipSelfAt_peer`), with
-  `skipSelf_value`, `skipSelf_written` and `selfCopySlot_not_unpacked` giving
-  value preservation and exactly-once writes.
+  `unpackSlot_value` chains the three, and `distributedTranspose_slot_value`
+  states that each destination slot `e * localLen + off layoutD g` is written
+  from the peer that holds `g` (`unpackSlot_writer`) with the source value at
+  `e * localLen + off layoutS g` (`distributedTranspose_owner_value`). The
+  `skip_self` path has its own model (`skipSelfAt`): the direct copy for this
+  rank's own peer (`skipSelfAt_self`) and the unpack for the rest
+  (`skipSelfAt_peer`), with `skipSelf_slot_value`, `skipSelf_written` and
+  `selfCopySlot_not_unpacked` giving value preservation and exactly-once
+  writes.
 - `PencilSpec/Reductions/DhtViaC2c.lean`: proves single-FFT even/odd mirror
   extraction matches `PencilSpec.dht`.
 - `PencilSpec/Reductions/R2rViaC2c.lean`: proves symmetric/antisymmetric

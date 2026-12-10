@@ -72,7 +72,7 @@
   `v4.37.0-rc2`):
   - `lake build` succeeded (4,269 jobs, exit 0) with no `declaration uses
     'sorry'` warnings.
-  - Every one of the 1022 declarations in the 10 `PencilSpec` modules depends
+  - Every one of the 1024 declarations in the 10 `PencilSpec` modules depends
     only on `propext`, `Classical.choice` and `Quot.sound`, so none uses
     `sorry` (`sorryAx`), `native_decide` (which adds an axiom of its own) or a
     custom axiom. `@[implemented_by]` and `@[extern]` are not checked: they
@@ -97,13 +97,15 @@
     that sender (`exchangedBuffer_index`, with equal slice lengths from
     `recvSend_size`), and the unpack reads the receive buffer at that same
     index (`unpackSlot`). `unpackSlot_value` chains the three, and
-    `distributedTranspose_owner_value` states that the destination slot
-    `e * localLen + off layoutD g` of the destination owner holds the source
-    value at `e * localLen + off layoutS g` of the source owner, for every
-    in-bounds global coordinate and trailing index. The `skip_self` path is
-    modelled separately (`skipSelfAt`): the direct copy for this rank's own
-    peer without reading a buffer (`skipSelfAt_self`) and the unpack for every
-    other peer (`skipSelfAt_peer`), with `skipSelf_value` for the value and
+    `distributedTranspose_slot_value` states that the destination slot
+    `e * localLen + off layoutD g` of the destination owner is written from the
+    peer that holds `g` (`unpackSlot_writer`) with the source value at
+    `e * localLen + off layoutS g` of the source owner
+    (`distributedTranspose_owner_value`), for every in-bounds global coordinate
+    and trailing index. The `skip_self` path is modelled separately
+    (`skipSelfAt`): the direct copy for this rank's own peer without reading a
+    buffer (`skipSelfAt_self`) and the unpack for every other peer
+    (`skipSelfAt_peer`), with `skipSelf_slot_value` for the value and
     `skipSelf_written` plus `selfCopySlot_not_unpacked` and `dstSlot_inj` for
     the exactly-once writes. Both paths and both exchange directions are
     therefore covered: what the value theorems do not cover is listed below.
