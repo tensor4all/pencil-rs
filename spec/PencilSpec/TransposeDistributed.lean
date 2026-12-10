@@ -3,6 +3,7 @@ import Mathlib.Algebra.Order.BigOperators.GroupWithZero.Finset
 import Mathlib.Data.Fintype.Card
 import PencilSpec.ArrayLayout
 import PencilSpec.Transpose
+import PencilSpec.TransposeBuffer
 
 /-!
 # Value-level transpose correctness: the distributed transpose
@@ -529,41 +530,44 @@ theorem unpack_write_unique {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
     have hj' : j' = j := hjun j' (hg' ▸ hrecv')
     exact Prod.ext hj' (Prod.ext he' hg')
 
-/-- `build_peer_metadata`'s send displacement: the prefix sum of the send region sizes in
-peer-coordinate order. -/
+/-- `build_peer_metadata`'s `send_spatial_len`: the payload count of each send region. -/
+def sendSize {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) : ℕ → ℕ :=
+  fun j => (sendRegion PS PD t c j).size
+
+/-- `receive_spatial_len`: the payload count of each receive region. -/
+def recvSize {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) : ℕ → ℕ :=
+  fun j => (recvRegion PS PD t c j).size
+
+/-- `build_peer_metadata`'s `send_spatial_displacement`: the prefix sum of the send region
+sizes in peer-coordinate order. -/
 def sendDisp {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (k : ℕ) : ℕ :=
-  ∑ j ∈ Finset.range k, (sendRegion PS PD t c j).size
+  PeerSlot.disp (sendSize PS PD t c) k
+
+/-- `receive_spatial_displacement`: the prefix sum of the receive region sizes in
+peer-coordinate order. -/
+def recvDisp {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (k : ℕ) : ℕ :=
+  PeerSlot.disp (recvSize PS PD t c) k
 
 /-- The workspace length `pack_source_regions` fills, that is
 `workspace_requirements_for_peers`'s `send_len`. -/
 def sendLen {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (extra : ℕ) : ℕ :=
-  sendDisp PS PD t c (PS.parts t) * extra
+  PeerSlot.len (PS.parts t) extra (sendSize PS PD t c)
+
+/-- `workspace_requirements_for_peers`'s `receive_len`. -/
+def recvLen {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (extra : ℕ) : ℕ :=
+  PeerSlot.len (PS.parts t) extra (recvSize PS PD t c)
 
 /-- The send-buffer index of the first element of peer `k`'s block for trailing index `e`:
 `displacement * extra + e * spatial_len`, as `transfer_region_regions` computes it. -/
 def sendSegStart {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (extra : ℕ)
     (k e : ℕ) : ℕ :=
-  sendDisp PS PD t c k * extra + e * (sendRegion PS PD t c k).size
+  PeerSlot.start extra (sendSize PS PD t c) k e
 
-theorem sendDisp_succ {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (k : ℕ) :
-    sendDisp PS PD t c (k + 1) = sendDisp PS PD t c k + (sendRegion PS PD t c k).size :=
-  Finset.sum_range_succ _ _
-
-theorem sendDisp_mono {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) :
-    Monotone (sendDisp PS PD t c) := by
-  have hstep : ∀ n, sendDisp PS PD t c n ≤ sendDisp PS PD t c (n + 1) := fun n => by
-    rw [sendDisp_succ]
-    exact Nat.le_add_right _ _
-  intro a b hab
-  obtain ⟨d, hd⟩ : ∃ d, b = a + d := ⟨b - a, by omega⟩
-  rw [hd]
-  clear hd hab
-  induction d with
-  | zero => exact le_rfl
-  | succ d ih =>
-    refine ih.trans ?_
-    rw [← Nat.add_assoc]
-    exact hstep (a + d)
+/-- The receive-buffer index of the first element of peer `k`'s block for trailing index
+`e`, the same formula on the receive displacements and region sizes. -/
+def recvSegStart {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (extra : ℕ)
+    (k e : ℕ) : ℕ :=
+  PeerSlot.start extra (recvSize PS PD t c) k e
 
 /-- **Theorem 3, buffer disjointness.** A peer's block ends before the next peer's block
 starts: with `e < extra` the whole block `[disp k * extra, (disp k + size k) * extra)` lies
@@ -572,65 +576,38 @@ disjoint. -/
 theorem sendSeg_disjoint {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
     (extra : ℕ) {j j' : ℕ} (hjj' : j < j') (e : ℕ) (he : e < extra) (e' : ℕ) :
     sendSegStart PS PD t c extra j e + (sendRegion PS PD t c j).size ≤
-      sendSegStart PS PD t c extra j' e' := by
-  have hstep : sendDisp PS PD t c j + (sendRegion PS PD t c j).size ≤ sendDisp PS PD t c j' := by
-    have hmono := sendDisp_mono PS PD t c (Nat.succ_le_of_lt hjj')
-    rw [sendDisp_succ] at hmono
-    exact hmono
-  have hblocks : (sendDisp PS PD t c j + (sendRegion PS PD t c j).size) * extra ≤
-      sendDisp PS PD t c j' * extra := Nat.mul_le_mul_right _ hstep
-  have hexp : (sendDisp PS PD t c j + (sendRegion PS PD t c j).size) * extra =
-      sendDisp PS PD t c j * extra + extra * (sendRegion PS PD t c j).size := by
-    rw [Nat.add_mul, Nat.mul_comm extra]
-  have hlen : e * (sendRegion PS PD t c j).size + (sendRegion PS PD t c j).size ≤
-      extra * (sendRegion PS PD t c j).size := by
-    have := Nat.succ_le_of_lt he
-    calc e * (sendRegion PS PD t c j).size + (sendRegion PS PD t c j).size
-        = (e + 1) * (sendRegion PS PD t c j).size := (Nat.succ_mul _ _).symm
-      _ ≤ extra * (sendRegion PS PD t c j).size := Nat.mul_le_mul_right _ this
-  show sendDisp PS PD t c j * extra + e * (sendRegion PS PD t c j).size +
-      (sendRegion PS PD t c j).size ≤ sendDisp PS PD t c j' * extra + e' * _
-  omega
+      sendSegStart PS PD t c extra j' e' :=
+  PeerSlot.start_add_size_le_start (size := sendSize PS PD t c) (extra := extra) (k := j)
+    (e := e) he (k' := j') (e' := e') (by omega)
 
-/-- The last peer's block ends exactly at the workspace length. -/
+/-- **Theorem 3, receive-side disjointness.** The same claim for the receive segments of a
+rank, whose displacements count the receive regions instead. -/
+theorem recvSeg_disjoint {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
+    (extra : ℕ) {j j' : ℕ} (hjj' : j < j') (e : ℕ) (he : e < extra) (e' : ℕ) :
+    recvSegStart PS PD t c extra j e + (recvRegion PS PD t c j).size ≤
+      recvSegStart PS PD t c extra j' e' :=
+  PeerSlot.start_add_size_le_start (size := recvSize PS PD t c) (extra := extra) (k := j)
+    (e := e) he (k' := j') (e' := e') (by omega)
+
+/-- The last peer's send block ends exactly at the workspace length. -/
 theorem sendSeg_lt_sendLen {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
     (extra : ℕ) {j : ℕ} (hj : j < PS.parts t) (e : ℕ) (he : e < extra) :
     sendSegStart PS PD t c extra j e + (sendRegion PS PD t c j).size ≤
       sendLen PS PD t c extra := by
-  have hstep : sendDisp PS PD t c j + (sendRegion PS PD t c j).size ≤ sendDisp PS PD t c (PS.parts t) := by
-    have hmono := sendDisp_mono PS PD t c (Nat.succ_le_of_lt hj)
-    rw [sendDisp_succ] at hmono
-    exact hmono
-  have hblocks : (sendDisp PS PD t c j + (sendRegion PS PD t c j).size) * extra ≤
-      sendLen PS PD t c extra := Nat.mul_le_mul_right _ hstep
-  have hexp : (sendDisp PS PD t c j + (sendRegion PS PD t c j).size) * extra =
-      sendDisp PS PD t c j * extra + extra * (sendRegion PS PD t c j).size := by
-    rw [Nat.add_mul, Nat.mul_comm extra]
-  have hlen : e * (sendRegion PS PD t c j).size + (sendRegion PS PD t c j).size ≤
-      extra * (sendRegion PS PD t c j).size := by
-    have := Nat.succ_le_of_lt he
-    calc e * (sendRegion PS PD t c j).size + (sendRegion PS PD t c j).size
-        = (e + 1) * (sendRegion PS PD t c j).size := (Nat.succ_mul _ _).symm
-      _ ≤ extra * (sendRegion PS PD t c j).size := Nat.mul_le_mul_right _ this
-  unfold sendSegStart
-  omega
+  have h := PeerSlot.start_add_size_le_start (size := sendSize PS PD t c) (extra := extra)
+    (k := j) (e := e) he (k' := PS.parts t) (e' := 0) (hk := by omega)
+  simpa only [PeerSlot.start_zero, sendSegStart, sendLen, sendSize] using h
 
-/-! ## Theorem 4: end-to-end value preservation -/
+/-- Every receive segment lies inside the receive buffer. -/
+theorem recvSeg_lt_recvLen {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
+    (extra : ℕ) {j : ℕ} (hj : j < PS.parts t) (e : ℕ) (he : e < extra) :
+    recvSegStart PS PD t c extra j e + (recvRegion PS PD t c j).size ≤
+      recvLen PS PD t c extra := by
+  have h := PeerSlot.start_add_size_le_start (size := recvSize PS PD t c) (extra := extra)
+    (k := j) (e := e) he (k' := PS.parts t) (e' := 0) (hk := by omega)
+  simpa only [PeerSlot.start_zero, recvSegStart, recvLen, recvSize] using h
 
-/-- `pack_source_regions` at the sender: the value the send buffer holds for peer `k`,
-trailing index `e` and payload slot `s`, which is the sender's storage of the coordinate
-that slot decodes to in the send region. -/
-def packedSlot {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M) (cS : Fin M → ℕ)
-    (k e s : ℕ) (src : (Fin M → ℕ) → ℕ → α) : α :=
-  src cS (e * (PS.layout cS).localLen +
-    (PS.layout cS).off (Region.payloadCoord (sendRegion PS PD t cS k) s))
-
-/-- `exchange_payloads` plus `unpack_destination` at the receiver: rank `c` reads peer `j`'s
-block and unpacks payload slot `s`. The sender is `c[t := j]`, which packed those very bytes
-because the send and receive regions are the same rectangle (theorem 2). -/
-def recvSlot {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
-    (j e s : ℕ) (src : (Fin M → ℕ) → ℕ → α) : α :=
-  packedSlot PS PD t (Function.update c t j) (c t) e s src
+/-! ## The sender of a receive slot -/
 
 /-- The sender's send region for the peer that sends to rank `c` on `j` is the receiver's
 receive region. -/
@@ -639,29 +616,6 @@ theorem sendRegion_of_recv {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin
     sendRegion PS PD t (Function.update c t j) (c t) = recvRegion PS PD t c j := by
   rw [sendRegion_eq_recvRegion]
   simp only [Function.update_idem, Function.update_self, Function.update_eq_self]
-
-/-- **Theorem 4: end-to-end value preservation.** For a coordinate of the receive region of
-peer `j` and a trailing index `e`, the value that reaches the receiver from that peer is the
-sender's storage of the same coordinate, at the sender's own slot
-`e * localLen + off layoutS g`. The sender is `c[t := j]`; nothing about the exchange is
-assumed beyond theorem 2. -/
-theorem recvSlot_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
-    (j e : ℕ) (src : (Fin M → ℕ) → ℕ → α) (g : Fin N → ℕ)
-    (hg : g ∈ (recvRegion PS PD t c j).toSet) :
-    recvSlot PS PD t c j e (Region.payload (recvRegion PS PD t c j) g) src =
-      src (Function.update c t j) (e * (PS.layout (Function.update c t j)).localLen +
-        (PS.layout (Function.update c t j)).off g) := by
-  unfold recvSlot packedSlot
-  rw [sendRegion_of_recv, Region.payloadCoord_payload _ _ hg]
-
-/-- The `skip_self` path (`copy_self_region`) writes the same value: for the peer that is
-this rank, the sender `c[t := c t]` is the rank itself, so the direct copy and the
-pack/exchange/unpack path agree. -/
-theorem selfRegion_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
-    (c : Fin M → ℕ) (e : ℕ) (src : (Fin M → ℕ) → ℕ → α) (g : Fin N → ℕ) (hg : g ∈ (recvRegion PS PD t c (c t)).toSet) :
-    recvSlot PS PD t c (c t) e (Region.payload (recvRegion PS PD t c (c t)) g) src =
-      src c (e * (PS.layout c).localLen + (PS.layout c).off g) := by
-  rw [recvSlot_value PS PD t c (c t) e src g hg, Function.update_eq_self]
 
 /-- The unique writer of a destination slot, as `unpack_write_unique` names it. -/
 noncomputable def unpackWriter {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
@@ -679,37 +633,7 @@ theorem unpackWriter_spec {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
         (unpackWriter PS PD t h c hc extra i hi).2.2 :=
   (Classical.choose_spec (unpack_write_unique PS PD t h c hc extra hi)).1
 
-/-- The destination storage of rank `c` after `unpack_destination`, at a slot inside the
-written range: `unpack_write_unique` names the single writer of the slot, and the value is
-the one that writer unpacks. -/
-noncomputable def unpackedStorage {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
-    (h : DecompChange PS PD t) (c : Fin M → ℕ) (hc : PD.Valid c) (extra i : ℕ)
-    (hi : i < (PD.layout c).localLen * extra)
-    (src : (Fin M → ℕ) → ℕ → α) : α :=
-  let w := unpackWriter PS PD t h c hc extra i hi
-  recvSlot PS PD t c w.1 (w.2.1 : ℕ) (Region.payload (recvRegion PS PD t c w.1) w.2.2) src
-
-/-- **Theorem 4, storage form.** The destination storage slot `e * localLen + off layoutD g`
-of rank `c` holds the source value at the sender's slot `e * localLen + off layoutS g`,
-where the sender is the rank owning `g` on the peer `j` side, that is `c[t := j]`. -/
-theorem distributedTranspose_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
-    (h : DecompChange PS PD t) (c : Fin M → ℕ) (hc : PD.Valid c) (extra : ℕ)
-    (src : (Fin M → ℕ) → ℕ → α) (e : ℕ) (he : e < extra) (g : Fin N → ℕ)
-    (j : Fin (PS.parts t)) (hj : g ∈ (recvRegion PS PD t c j).toSet)
-    (hlt : dstSlot PD c e g < (PD.layout c).localLen * extra) :
-    unpackedStorage PS PD t h c hc extra (dstSlot PD c e g) hlt src =
-      src (Function.update c t j) (e * (PS.layout (Function.update c t j)).localLen +
-        (PS.layout (Function.update c t j)).off g) := by
-  have hwriter : (j, (⟨e, he⟩ : Fin extra), g) =
-      unpackWriter PS PD t h c hc extra (dstSlot PD c e g) hlt := by
-    refine (unpack_write_unique PS PD t h c hc extra hlt).unique ⟨hj, rfl⟩
-      (unpackWriter_spec PS PD t h c hc extra _ hlt)
-  unfold unpackedStorage
-  rw [← hwriter]
-  show recvSlot PS PD t c j e (Region.payload (recvRegion PS PD t c j) g) src = _
-  exact recvSlot_value PS PD t c j e src g hj
-
-/-- The destination slot bound that `distributedTranspose_value` needs, discharged from the
+/-- The destination slot bound that the unpack needs, discharged from the
 `extra` index bound and the box: `unpack_destination` never leaves the written range. -/
 theorem dstSlot_lt {N M : ℕ} (PD : Pencil N M) (c : Fin M → ℕ) {g : Fin N → ℕ}
     (hg : g ∈ (PD.box c).toSet) {e extra : ℕ} (he : e < extra) :
@@ -753,23 +677,5 @@ theorem owner_eq_update {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (h : Decomp
   rcases eq_or_ne t' t with rfl | ht'
   · rw [Function.update_self]
   · rw [Function.update_of_ne ht', hagree t' ht']
-
-/-- **Theorem 4: end-to-end value preservation across ranks.** For every in-bounds global
-coordinate `g`, destination owner `cD`, source owner `cS` and trailing index `e < extra`, the
-destination storage slot `e * localLen + off layoutD g` of `cD` holds the value of the source
-storage slot `e * localLen + off layoutS g` of `cS`. `unpack_write_unique` gives the
-exactly-once half, `recvRegion_peer_eq_owner` identifies the sender, and the value itself is
-`distributedTranspose_value`. -/
-theorem distributedTranspose_owner_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
-    (h : DecompChange PS PD t) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α)
-    {g : Fin N → ℕ} (hg : ∀ a, g a < PS.globalShape a) {cS cD : Fin M → ℕ}
-    (hS : PS.Owns g cS) (hD : PD.Owns g cD) (e : ℕ) (he : e < extra)
-    (j : Fin (PS.parts t)) (hj : g ∈ (recvRegion PS PD t cD j).toSet) :
-    unpackedStorage PS PD t h cD hD.1 extra (dstSlot PD cD e g) (dstSlot_lt PD cD hD.2 he) src =
-      src cS (e * (PS.layout cS).localLen + (PS.layout cS).off g) := by
-  rw [distributedTranspose_value PS PD t h cD hD.1 extra src e he g j hj
-      (dstSlot_lt PD cD hD.2 he),
-    recvRegion_peer_eq_owner PS PD t h hg hS hD hj, owner_eq_update PS PD t h hg hS hD]
-  simp only [Function.update_self]
 
 end PencilSpec
