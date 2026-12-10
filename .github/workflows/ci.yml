@@ -59,6 +59,19 @@ jobs:
       - name: Check native adapter host paths without FFTW installation
         run: cargo test -p pencil-fftw --profile ci --locked
 
+      - name: Check workspace dependency and license invariants
+        run: |
+          set -euo pipefail
+          cargo tree -p pencil-array --edges normal --locked > /tmp/pencil-array-tree.txt
+          if grep -Eq '(^|[[:space:]])(rustfft|realfft|pencil-fft|pencil-fftw|tenferro-fft)([[:space:]]|$)' /tmp/pencil-array-tree.txt; then
+            echo "pencil-array must stay independent of FFT crates" >&2
+            exit 1
+          fi
+          for crate in pencil-array pencil-fft pencil-fftw pencil-io; do
+            cmp -s LICENSE "crates/$crate/LICENSE" || { echo "crates/$crate/LICENSE differs from root LICENSE" >&2; exit 1; }
+            cmp -s NOTICE.md "crates/$crate/NOTICE.md" || { echo "crates/$crate/NOTICE.md differs from root NOTICE.md" >&2; exit 1; }
+          done
+
   reference-source-integrity:
     runs-on: ubuntu-26.04
     timeout-minutes: 15

@@ -1,106 +1,27 @@
 # PencilSpec (Lean 4 + Mathlib & TLA+)
 
 Standalone formal specifications, algebraic proofs, and finite-state protocol
-models, independent of the Rust Cargo workspace.
+models, decoupled from the Rust Cargo workspace.
 
-## Structure
+## Modules
 
-### Lean 4 (`PencilSpec/`)
-
-- `PencilSpec/Spec.lean`: implementation-independent mathematical specification
-  (FFTW conventions for DFT, DHT, and the 8 R2R transforms DCT-I..IV / DST-I..IV,
-  valid lengths, paired backward kinds, normalization factors, real/imaginary
-  component independence, DHT self-inversion `dht_involutive`, and R2R paired
-  inversion `r2rReal_backward_forward` / `r2r_backward_forward`).
-- `PencilSpec/R2cNd.lean`: real-input Hermitian half-spectrum symmetry
-  (`dft_real_hermitian`, `dft_real_dc_im_zero`, `dft_real_nyquist_im_zero`),
-  exact R2C/C2R round-trip inversion (`c2r_r2c`), and N-D axis-separable DFT
-  theorems (`applyAxis_eq_tensor_2d`, `applyAxis_comm`,
-  `applyAxis_backward_forward`, `applyAxis_list_backward_forward`).
-- `PencilSpec/ArrayLayout.lean`: `pencil-array` floor-rule partitioning
-  (`partition_unique_owner`, `partition_sum_lengths`), column-major offset
-  bijection (`colMajorDecode_offset`, `colMajorOffset_decode`), and transpose
-  interval-intersection routing and conservation (`transpose_unique_route`,
-  `transpose_send_sum`, `transpose_recv_sum`, `transpose_total_conservation`).
-- `PencilSpec/Transpose.lean`: value-level correctness of the local transpose.
-  A `Layout` is a box plus the axis permutation `AxisPermutation` builds, with
-  `region_walk`'s stride, `logical_offsets`'s column-major offset, and
-  `local_len`; the offset is a bijection from the in-box coordinates onto
-  `0 ..< localLen` (`off_bijOn`). `LocalTransposePlan::execute_views` is modeled
-  as its loop, whose destination map is a bijection on the written range
-  (`localIndex_bijective`, every destination slot written exactly once) and
-  whose value theorem is `localTranspose_value`.
-- `PencilSpec/TransposeBuffer.lean`: the flat peer buffer of a packed exchange.
-  `PeerSlot` is the triple a flat index encodes and `PeerSlot.index` is
-  `displacement * extra + e * spatial_len + slot`, the `payload_offset` that
-  `transfer_region_regions` reads and writes; the slots and the indices
-  `0 ..< disp parts * extra` correspond exactly (`index_inj`,
-  `index_bijective`), and a peer's block ends before the next one starts
-  (`start_add_size_le_start`).
-- `PencilSpec/TransposeDistributed.lean`: value-level correctness of the
-  distributed transpose. `Pencil` is a rank distribution (global shape, process
-  grid, injective spatial-axis decomposition, local permutation) with
-  `local_ranges_for`'s `box` and the unique owner of a global coordinate
-  (`owns_existsUnique`). Send and receive regions agree as identical rectangles
-  (`sendRegion_eq_recvRegion`, theorem 2); the receive regions partition the
-  destination box (`recvRegion_existsUnique`) and every destination storage slot
-  has unique writer (`unpack_write_unique`), the peer segments are disjoint and
-  inside the workspace on both sides (`sendSeg_disjoint`,
-  `sendSeg_lt_sendLen`, `recvSeg_disjoint`, `recvSeg_lt_recvLen`) (theorem 3).
-- `PencilSpec/TransposeExchange.lean`: theorem 4, through the real buffers. The
-  pack is a flat send buffer (`sendBuffer`), the exchange copies the sender's
-  slice for `c t` into the receiver's slice for that sender
-  (`exchangedBuffer`, `exchangedBuffer_index`, with equal slice lengths from
-  `recvSend_size`), and the unpack reads
-  `receive displacement * extra + e * spatial_len + payload` (`unpackIndex`,
-  which is `recvSegStart` on `recvDisp`; `unpackIndex_eq` says that index is the
-  one the exchange wrote).
-  `unpackSlot_value` chains the three, and `distributedTranspose_slot_value`
-  states that each destination slot `e * localLen + off layoutD g` is written
-  from the peer that holds `g` (`unpackSlot_writer`) with the source value at
-  `e * localLen + off layoutS g` (`distributedTranspose_owner_value`). The
-  `skip_self` path has its own model (`skipSelfAt`): the direct copy for this
-  rank's own peer (`skipSelfAt_self`) and the unpack for the rest
-  (`skipSelfAt_peer`), with `skipSelf_slot_value`, `skipSelf_written` and
-  `selfCopySlot_not_unpacked` giving value preservation and exactly-once
-  writes.
-- `PencilSpec/RegionWalk.lean`: a model of the loops behind theorem 4.
-  `Walk.cursorAt p` applies `advanceOuter` once between successive runs. For
-  an in-range cursor with a next run, `advanceOuter_spec` preserves the bounds
-  and the offset `start + Σ counter * stride`, and increases the counters'
-  mixed-radix index by one. Lane `i` of run `p` has storage index
-  `Layout.off (payloadCoord (p * runLen + i))` (`cursorAt_off`). The modeled
-  read and write indices agree in the contiguous and strided forms of the
-  pack, unpack, and direct copy (`payloadCopy_pack`, `payloadCopy_unpack`,
-  `betweenCopy_eq`). Each payload slot corresponds to one lane, and distinct
-  lanes in a region use distinct storage positions (`slot_run`, `slot_inj`,
-  `storage_inj`). `pack_loop`, `unpack_loop`, and `self_loop` connect the
-  indices and values, including extra-block and segment offsets, to the
-  existing exchange specification. The model does not execute Rust or model
-  sequential memory updates.
-- `PencilSpec/Reductions/DhtViaC2c.lean`: proves single-FFT even/odd mirror
-  extraction matches `PencilSpec.dht`.
-- `PencilSpec/Reductions/R2rViaC2c.lean`: proves symmetric/antisymmetric
-  embedding + forward DFT matches `PencilSpec.r2r` for all 8 kinds, with
-  pairwise-disjoint in-bounds checks over the enumerated write-slot list
-  (`writtenIndices`) and in-bounds output reads (`outputBin`).
-
-### TLA+ (`tla/`)
-
-- `tla/P2pOverlapProtocol.tla` and `tla/P2pOverlap3Ranks*.cfg`: finite-state
-  model of `pencil-array`'s `agree_preflight_and_reservation`,
-  `execute_point_to_point_exchange_core`, and
-  `execute_point_to_point_exchange_callback` (collective preflight/reservation
-  agreement, nonblocking P2P exchange with callback/send-wait overlap,
-  synchronous rendezvous deadlock freedom, collective outcome agreement, and
-  status precedence). See [`tla/README.md`](tla/README.md).
+| Path | Covers |
+|---|---|
+| `PencilSpec/Spec.lean` | DFT, DHT, and 8 R2R (DCT/DST-I..IV) specs and inversion theorems |
+| `PencilSpec/R2cNd.lean` | Hermitian symmetry, R2C/C2R inversion, N-D axis-separable DFT |
+| `PencilSpec/ArrayLayout.lean` | `pencil-array` floor-rule partitioning, column-major offsets, route conservation |
+| `PencilSpec/Transpose.lean` | Local transpose value-level correctness (`LocalTransposePlan::execute_views`) |
+| `PencilSpec/TransposeBuffer.lean` | Packed peer buffer slot bijection and disjoint segments |
+| `PencilSpec/TransposeDistributed.lean` | Distributed transpose region agreement and unique destination writers |
+| `PencilSpec/TransposeExchange.lean` | Flat send/exchange/unpack and `skip_self` value preservation |
+| `PencilSpec/RegionWalk.lean` | Contiguous/strided loop cursor and lane-to-storage correspondence |
+| `PencilSpec/Reductions/{Dht,R2r}ViaC2c.lean` | DHT and R2R reductions to C2C FFT |
+| `tla/P2pOverlapProtocol.tla` | `pencil-array` preflight/reservation and P2P callback-overlap protocol (see [tla/README.md](tla/README.md)) |
 
 ## Verification
 
-Lean 4 (builds `PencilSpec`, checks that every `.lean` source file is imported,
-and checks that every declaration in every `PencilSpec` module uses only
-`propext`, `Classical.choice` and `Quot.sound`, which rejects `sorry`,
-`native_decide` and custom axioms):
+Lean 4 (builds `PencilSpec`, checks all `.lean` files are imported, and audits
+axioms against `{propext, Classical.choice, Quot.sound}`):
 
 ```sh
 lake exe cache get
@@ -113,6 +34,5 @@ TLA+ (requires Java and `tla2tools.jar`):
 ./tla/verify_tla.sh /path/to/tla2tools.jar
 ```
 
-CI runs both checks in `.github/workflows/formal-spec.yml` (`lean-proofs` and
-`tla-models`) on changes to `spec/**` or the workflow file and on manual
-dispatch.
+CI runs both in [`.github/workflows/formal-spec.yml`](../.github/workflows/formal-spec.yml)
+on changes to `spec/**` or manual dispatch.
