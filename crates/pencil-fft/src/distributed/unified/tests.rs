@@ -223,6 +223,63 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         )
         .expect("a failed run leaves the plan and workspace usable");
 
+        // The inverse path's first stage runs inside the layout-changing write,
+        // so a rank-local failure there must still commit the stage's output
+        // layout like its peers. A poisoned intermediate would turn this rank's
+        // next local transition into a rank-local panic while the peers wait.
+        let mut restored = PencilArray::from_elem(
+            plan.input_pencil().clone(),
+            extra.clone(),
+            Complex::new(0.0, 0.0),
+        )
+        .expect("restored");
+        if rank == 0 {
+            inject_stage_failure();
+        }
+        match plan.inverse_into(
+            &destination,
+            &mut restored,
+            &mut workspace,
+            &MpiFftRunOptions::default(),
+        ) {
+            Err(MpiFftError::Fft(FftError::PreparationFailed)) => {
+                assert_eq!(rank, 0, "only the injected rank keeps the local error");
+            }
+            Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed)) => {
+                assert_ne!(rank, 0, "peers see the collective precondition failure");
+            }
+            other => panic!("unexpected injected out-of-place inverse result: {other:?}"),
+        }
+        plan.inverse_into(
+            &destination,
+            &mut restored,
+            &mut workspace,
+            &MpiFftRunOptions::default(),
+        )
+        .expect("a failed inverse leaves the plan and workspace usable");
+
+        // The same failure on the in-place inverse keeps the layout progression
+        // and leaves the carrier poisoned on every rank.
+        let mut reversed = plan.allocate_in_place().expect("carrier");
+        plan.forward_in_place(&mut reversed, &mut workspace, &MpiFftRunOptions::default())
+            .expect("forward in place before the injected inverse");
+        if rank == 0 {
+            inject_stage_failure();
+        }
+        match plan.inverse_in_place(&mut reversed, &mut workspace, &MpiFftRunOptions::default()) {
+            Err(MpiFftError::Fft(FftError::PreparationFailed)) => {
+                assert_eq!(rank, 0, "only the injected rank keeps the local error");
+            }
+            Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed)) => {
+                assert_ne!(rank, 0, "peers see the collective precondition failure");
+            }
+            other => panic!("unexpected injected in-place inverse result: {other:?}"),
+        }
+        assert!(
+            reversed.view().is_err(),
+            "the carrier is poisoned on every rank"
+        );
+
         // An in-place workspace has no intermediate, so an out-of-place call is
         // rejected on every rank before any payload moves.
         let mut in_place_only = plan

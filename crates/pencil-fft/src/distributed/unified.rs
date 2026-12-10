@@ -606,6 +606,10 @@ fn stage_into<R: FftReal, const N: usize, const M: usize>(
 where
     Complex<R>: TensorScalar,
 {
+    #[cfg(test)]
+    if consume_stage_failure() {
+        return Err(FftError::PreparationFailed.into());
+    }
     let len = stage.fold.len()?;
     if len != source.len() || len != destination.len() {
         return Err(FftError::PreparationFailed.into());
@@ -638,6 +642,10 @@ fn stage_in_place<R: FftReal, const N: usize, const M: usize>(
 where
     Complex<R>: TensorScalar,
 {
+    #[cfg(test)]
+    if consume_stage_failure() {
+        return Err(FftError::PreparationFailed.into());
+    }
     if stage.fold.len()? != data.len() {
         return Err(FftError::PreparationFailed.into());
     }
@@ -1021,7 +1029,9 @@ where
     /// option. A local stage that fails returns that rank's own
     /// [`MpiFftError::Backend`] or [`FftError`] while every other rank returns
     /// [`FftError::CollectivePreconditionFailed`], and `dst` is unspecified on
-    /// every rank. This call is collective.
+    /// every rank. A transition failure is agreed by the transport, so every
+    /// rank returns it at once and `dst` is unspecified too. This call is
+    /// collective.
     pub fn forward_into(
         &self,
         src: &PencilArray<Complex<R>, N, M>,
@@ -1102,11 +1112,14 @@ where
     /// Returns [`MpiFftError::InvalidCarrierState`] when the carrier holds the
     /// other endpoint layout or is poisoned, [`FftError::WorkspaceMismatch`],
     /// [`FftError::ExtraShapeMismatch`] or [`FftError::WorkspaceTooSmall`] for a
-    /// rejected workspace, and [`FftError::CollectiveDescriptorMismatch`] when
-    /// the ranks pass different run options. A local stage that fails returns
-    /// that rank's own error while every other rank returns
-    /// [`FftError::CollectivePreconditionFailed`], and the carrier ends poisoned
-    /// on every rank. This call is collective.
+    /// rejected workspace, [`FftError::CollectiveDescriptorMismatch`] when the
+    /// ranks pass different run options, and [`MpiFftError::Unsupported`] for a
+    /// non-default run option. A preflight rejection leaves the carrier
+    /// unchanged. A failure after the preflight leaves it poisoned on every
+    /// rank: a local stage failure returns that rank's own error while every
+    /// other rank returns [`FftError::CollectivePreconditionFailed`], and a
+    /// transition failure is already agreed by the transport. This call is
+    /// collective.
     pub fn forward_in_place(
         &self,
         carrier: &mut MpiFftInPlaceArray<Complex<R>, N, M>,
@@ -1120,9 +1133,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns the same variants as [`MpiFftPlan::forward_in_place`], and a run
-    /// that fails leaves the carrier poisoned on every rank. This call is
-    /// collective.
+    /// Returns the same variants as [`MpiFftPlan::forward_in_place`]. A
+    /// preflight rejection leaves the carrier unchanged, and a failure after the
+    /// preflight leaves it poisoned on every rank. This call is collective.
     pub fn inverse_in_place(
         &self,
         carrier: &mut MpiFftInPlaceArray<Complex<R>, N, M>,
@@ -1151,10 +1164,15 @@ where
         }
 
         let mut outcome = StageOutcome::default();
-        match direction {
+        let transitions = match direction {
             RunDirection::Forward => self.execute_forward(&mut outcome, src, dst, ws),
             RunDirection::Inverse => self.execute_reverse(&mut outcome, direction, src, dst, ws),
-        }
+        };
+        // A transition error is agreed inside the transport, so every rank gets
+        // it at once and returns it here without the closing agreement. A local
+        // stage failure is rank-local, so that path still runs every transition
+        // and agrees its outcome below.
+        transitions?;
         // The one agreement after the last transition: a rank whose local stage
         // failed reports its error here instead of leaving its peers in the
         // next collective, and the peers report the shared failure.
@@ -1185,12 +1203,16 @@ where
         };
         carrier.state = CarrierState::Poisoned;
         let mut outcome = StageOutcome::default();
-        match direction {
+        let transitions = match direction {
             RunDirection::Forward => self.run_forward_in_place(&mut outcome, carrier, ws),
             RunDirection::Inverse => {
                 self.run_reverse_in_place(&mut outcome, direction, carrier, ws)
             }
-        }
+        };
+        // A transition error is agreed inside the transport, so every rank gets
+        // it at once and returns it here without the closing agreement, leaving
+        // the carrier poisoned. A local stage failure is agreed below instead.
+        transitions?;
         // The carrier commits only after the agreement, so one rank's failure
         // leaves it poisoned on every rank instead of half transformed.
         outcome.finish(communicator)?;
@@ -1204,7 +1226,7 @@ where
         src: &PencilArray<Complex<R>, N, M>,
         dst: &mut PencilArray<Complex<R>, N, M>,
         ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-    ) {
+    ) -> Result<(), MpiFftError> {
         let core = &self.core;
         // The agreed preflight requires the intermediate, so its absence is an
         // internal invariant rather than a rank-local error after the agreement.
@@ -1230,27 +1252,19 @@ where
         });
 
         if !matches!(core.initial_transition.forward, C2cTransition::Identity) {
-            outcome.transition(execute_transition_timed(
+            execute_transition_timed(
                 &core.initial_transition.forward,
                 intermediate,
                 transpose,
                 None,
                 0,
-            ));
+            )?;
         }
         outcome.local(|| self.stage_in_place(&core.stages[0], RunDirection::Forward, intermediate));
-        #[cfg(test)]
-        outcome.local(consume_stage_failure);
 
         let last = core.stages.len() - 1;
         for (index, transition) in core.transitions.iter().enumerate() {
-            outcome.transition(execute_transition_timed(
-                &transition.forward,
-                intermediate,
-                transpose,
-                None,
-                index,
-            ));
+            execute_transition_timed(&transition.forward, intermediate, transpose, None, index)?;
             let stage = &core.stages[index + 1];
             if index + 1 == last {
                 outcome.local(|| {
@@ -1278,6 +1292,7 @@ where
                 Ok(())
             });
         }
+        Ok(())
     }
 
     fn execute_reverse(
@@ -1287,7 +1302,7 @@ where
         src: &PencilArray<Complex<R>, N, M>,
         dst: &mut PencilArray<Complex<R>, N, M>,
         ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-    ) {
+    ) -> Result<(), MpiFftError> {
         let core = &self.core;
         // The agreed preflight requires the intermediate, so its absence is an
         // internal invariant rather than a rank-local error after the agreement.
@@ -1300,41 +1315,50 @@ where
         let stage = &core.stages[last];
         outcome.local(|| {
             let source = src.as_slice();
-            intermediate
+            // The stage runs inside a layout-changing write, so a failing rank
+            // reports success to the writer and commits the stage's output
+            // layout like its peers: the next transition already assumes that
+            // progression, and a poisoned intermediate would fail it on this
+            // rank alone. The values are garbage from here on, and the
+            // agreement after the last transition reports the error.
+            let mut staged = Ok(());
+            let committed = intermediate
                 .overwrite_with(stage.output.as_ref(), |mut target| {
-                    stage_into(
+                    staged = stage_into(
                         &core.exec,
                         stage,
                         direction,
                         core.norm,
                         source,
                         target.as_mut_slice(),
-                    )
+                    );
+                    Ok::<(), std::convert::Infallible>(())
                 })
                 .map_err(|error| match error {
                     OverwriteError::Array(error) => map_array(error),
-                    OverwriteError::Writer(error) => error,
-                })
+                    OverwriteError::Writer(never) => match never {},
+                });
+            committed.and(staged)
         });
 
         for index in (0..core.transitions.len()).rev() {
-            outcome.transition(execute_transition_timed(
+            execute_transition_timed(
                 &core.transitions[index].backward,
                 intermediate,
                 transpose,
                 None,
                 index,
-            ));
+            )?;
             outcome.local(|| self.stage_in_place(&core.stages[index], direction, intermediate));
         }
         if !matches!(core.initial_transition.backward, C2cTransition::Identity) {
-            outcome.transition(execute_transition_timed(
+            execute_transition_timed(
                 &core.initial_transition.backward,
                 intermediate,
                 transpose,
                 None,
                 0,
-            ));
+            )?;
         }
         outcome.local(|| {
             let active = intermediate.active_view().map_err(map_array)?;
@@ -1344,6 +1368,7 @@ where
             dst.as_mut_slice().copy_from_slice(active.as_slice());
             Ok(())
         });
+        Ok(())
     }
 
     fn stage_in_place(
@@ -1383,33 +1408,32 @@ where
         outcome: &mut StageOutcome,
         carrier: &mut MpiFftInPlaceArray<Complex<R>, N, M>,
         ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-    ) {
+    ) -> Result<(), MpiFftError> {
         let core = &self.core;
         let transpose = &mut ws.transpose;
         if !matches!(core.initial_transition.forward, C2cTransition::Identity) {
-            outcome.transition(execute_transition_timed(
+            execute_transition_timed(
                 &core.initial_transition.forward,
                 &mut carrier.array,
                 transpose,
                 None,
                 0,
-            ));
+            )?;
         }
         outcome.local(|| self.stage_in_carrier(&core.stages[0], RunDirection::Forward, carrier));
-        #[cfg(test)]
-        outcome.local(consume_stage_failure);
         for (index, transition) in core.transitions.iter().enumerate() {
-            outcome.transition(execute_transition_timed(
+            execute_transition_timed(
                 &transition.forward,
                 &mut carrier.array,
                 transpose,
                 None,
                 index,
-            ));
+            )?;
             outcome.local(|| {
                 self.stage_in_carrier(&core.stages[index + 1], RunDirection::Forward, carrier)
             });
         }
+        Ok(())
     }
 
     fn run_reverse_in_place(
@@ -1418,30 +1442,31 @@ where
         direction: RunDirection,
         carrier: &mut MpiFftInPlaceArray<Complex<R>, N, M>,
         ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-    ) {
+    ) -> Result<(), MpiFftError> {
         let core = &self.core;
         let transpose = &mut ws.transpose;
         let last = core.stages.len() - 1;
         outcome.local(|| self.stage_in_carrier(&core.stages[last], direction, carrier));
         for index in (0..core.transitions.len()).rev() {
-            outcome.transition(execute_transition_timed(
+            execute_transition_timed(
                 &core.transitions[index].backward,
                 &mut carrier.array,
                 transpose,
                 None,
                 index,
-            ));
+            )?;
             outcome.local(|| self.stage_in_carrier(&core.stages[index], direction, carrier));
         }
         if !matches!(core.initial_transition.backward, C2cTransition::Identity) {
-            outcome.transition(execute_transition_timed(
+            execute_transition_timed(
                 &core.initial_transition.backward,
                 &mut carrier.array,
                 transpose,
                 None,
                 0,
-            ));
+            )?;
         }
+        Ok(())
     }
 
     fn preflight_out_of_place(
@@ -1584,14 +1609,16 @@ fn agree_run<const N: usize, const M: usize>(
     Ok(())
 }
 
-/// Collects the first local failure while every collective step still runs.
+/// Collects the first local stage failure while every collective step still runs.
 ///
 /// A local stage failure leaves this rank's payload unusable, but its peers are
 /// already at the next transition. The run records the first error, skips its
-/// remaining local stages, keeps executing every transition, and the caller
-/// makes one agreement before it returns: the failing rank reports its own
-/// error and the peers report
-/// [`FftError::CollectivePreconditionFailed`].
+/// remaining local stages, keeps executing every transition in the same layout
+/// progression as its peers, and the caller makes one agreement before it
+/// returns: the failing rank reports its own error and the peers report
+/// [`FftError::CollectivePreconditionFailed`]. A transition error is agreed by
+/// the transport itself, so it is returned at once instead of being collected
+/// here.
 #[derive(Default)]
 struct StageOutcome {
     first_error: Option<MpiFftError>,
@@ -1603,11 +1630,6 @@ impl StageOutcome {
         if self.first_error.is_none() {
             self.record(step());
         }
-    }
-
-    /// Runs a transition every rank must execute, whatever failed locally.
-    fn transition(&mut self, step: Result<(), FftError>) {
-        self.record(step.map_err(MpiFftError::from));
     }
 
     fn record(&mut self, result: Result<(), MpiFftError>) {
@@ -1643,8 +1665,9 @@ pub(crate) fn inject_prepare_failure() {
     PREPARE_FAILURE.with(|slot| slot.set(true));
 }
 
-/// Makes the next forward execution fail after its first local stage on this
-/// rank, out of place or in place.
+/// Makes the next local stage fail on this rank, out of place or in place, in
+/// either direction. The hook lives in the stage itself, so it also reaches the
+/// inverse paths, whose first stage runs inside the layout-changing write.
 #[cfg(test)]
 pub(crate) fn inject_stage_failure() {
     STAGE_FAILURE.with(|slot| slot.set(true));
@@ -1656,11 +1679,8 @@ fn consume_prepare_failure() -> bool {
 }
 
 #[cfg(test)]
-fn consume_stage_failure() -> Result<(), MpiFftError> {
-    if STAGE_FAILURE.with(|slot| slot.replace(false)) {
-        return Err(FftError::PreparationFailed.into());
-    }
-    Ok(())
+fn consume_stage_failure() -> bool {
+    STAGE_FAILURE.with(|slot| slot.replace(false))
 }
 
 #[cfg(test)]
