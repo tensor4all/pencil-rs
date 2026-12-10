@@ -26,7 +26,7 @@ cargo +1.96.0 test --manifest-path tools/tenferro-check/Cargo.toml --profile ci 
 参照値 `FIXTURES` は pencil-rs のルートで次のように生成する。`tools/fftw-reference/check.sh` と同じく Julia 1.12.6 で固定パッケージのソースを検証し、`Manifest.toml` が変わらないことを確かめてから `generate.jl` を実行する。`check.sh` は一時ディレクトリに生成して終了時に消すため、残す先を `FIXTURES`（新規ディレクトリ）で指定する。
 
 ```sh
-# pencil-rs のルートで実行。FIXTURES は存在しないパス。
+# pencil-rs のルートで実行。FIXTURES はチェックアウトの外の、まだ存在しない絶対パス。
 set -euo pipefail
 P=tools/fftw-reference
 W=$(mktemp -d)
@@ -92,7 +92,7 @@ cargo +1.96.0 run --release --locked --example allocations
 | `rfft_into` | `n=1`、準備なし | 27, 368 | 1, 8 | — |
 | `irfft_into` | `n=1`、準備なし | 28, 368 | 1, 8 | — |
 
-保持量は `Schedule.intermediates` 単独の値ではなく、実行器キャッシュ全体の値である。tenferro はその内訳を公開していないので、`Schedule.intermediates` の保持量は直接は測っていない。推定では、多軸の `fftn_into` が格子のおよそ 2 倍（`32^3` で 1048576 バイト + 1448）を保持し、単軸と in-place は格子に比例する保持がない（`32^3`、`64^3` とも 40 または 552 バイト）。実数の `n=1` 以外の行は、R2C/C2R の保持量を出していない。
+保持量は `Schedule.intermediates` 単独の値ではなく、実行器キャッシュ全体の値である。tenferro はその内訳を公開していないので、`Schedule.intermediates` の保持量は直接は測っていない。推定では、多軸の `fftn_into` が格子のおよそ 2 倍（`32^3` で 1048576 バイト + 1448）を保持し、単軸と in-place は格子に比例する保持がない（`32^3`、`64^3` とも 40 または 552 バイト）。実数の `rfft_into` と `irfft_into` の行は、エンジンのバッファプール（`buffer_pool_stats`）だけを出し、実行器の保持量は出していない。
 
 `Complex64` の `32x32x32` 格子（524288 バイト）では、初回の最大単発要求は `fftn_into` が 524288 バイト、`fftn_in_place` と `ifftn_in_place` が各 512 バイトだった。実行器全体が報告した保持量は順に 1050024、40、40 バイトであり、個別バッファの内訳やコピー回数は測っていない。これらの経路と単軸 `fft_into`、`r2r_into`、`dht_into` は 2 回目に Rust ヒープを要求しなかった。論理 9 軸から空間軸 1 を選んで 3 軸に畳んだ借用ビューの構築も要求ゼロだった。アロケータは FFTW 内の native malloc を数えない。
 

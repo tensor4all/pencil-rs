@@ -31,11 +31,13 @@ def run(binary, pinned, out):
         sys.exit('start the observer with taskset -c 0-15')
     turbo = Path('/sys/devices/system/cpu/intel_pstate/no_turbo')
     tool = Path(__file__).resolve().parent
-    out.mkdir(exist_ok=False)
     def git(*args):
         return subprocess.check_output(['git', '-C', tool, *args], text=True).strip()
-    if git('status', '--porcelain', '--untracked-files=normal'):
+    # An empty new directory is invisible to git status, so check the path itself.
+    inside = out.resolve().is_relative_to(Path(git('rev-parse', '--show-toplevel')).resolve())
+    if inside or git('status', '--porcelain', '--untracked-files=normal'):
         sys.exit('record from a clean checkout with the output directory outside the checkout')
+    out.mkdir(exist_ok=False)
     metadata = {'head': git('rev-parse', 'HEAD'), 'host': os.uname().nodename,
                 'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
                 'lock_sha256': hashlib.sha256((tool/'Cargo.lock').read_bytes()).hexdigest(),
