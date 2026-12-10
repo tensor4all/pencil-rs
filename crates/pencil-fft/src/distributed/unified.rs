@@ -312,28 +312,22 @@ struct LocalExecInner {
 }
 
 impl LocalExec {
+    /// Builds the plan's private engine with unlimited buffer retention.
+    ///
+    /// The backend drops a released buffer above its retention cap and
+    /// allocates it again on the next call, and its 100 MiB default is below
+    /// what a large local stage asks for, so the cap starts at the unlimited
+    /// value. The engine is private and serial and only ever sees this plan's
+    /// shapes, so what it retains is bounded by the plan instead.
     fn new() -> Self {
+        let mut engine = CpuEngine::serial();
+        engine.set_buffer_pool_limit_bytes(usize::MAX);
         Self {
             inner: Mutex::new(LocalExecInner {
                 executor: FftExecutor::default(),
-                engine: CpuEngine::serial(),
+                engine,
             }),
         }
-    }
-
-    /// Raises the engine's buffer-pool retention cap so it covers `floor` bytes
-    /// and everything the engine already retains.
-    ///
-    /// The backend drops a released buffer above its cap and allocates it again
-    /// on the next call, so a plan whose local stage is larger than the 100 MiB
-    /// default would allocate on every execution.
-    fn cover_retention(&self, floor: usize) {
-        self.with(|_, engine| {
-            let required = floor.max(engine.buffer_pool_cache_stats().retained_bytes);
-            if required > engine.buffer_pool_limit_bytes() {
-                engine.set_buffer_pool_limit_bytes(required);
-            }
-        });
     }
 
     fn with<T>(&self, run: impl FnOnce(&mut FftExecutor, &mut CpuEngine) -> T) -> T {
@@ -709,23 +703,6 @@ where
     Ok(())
 }
 
-/// Bytes of pooled scratch the backend needs for the plan's largest fold.
-///
-/// A local stage hands `tenferro-fft` one axis, so the backend gathers one lane
-/// per job into pooled scratch: the line plus its in-place plan's scratch, which
-/// is at most another line. Measured with `Complex<f64>` and `CpuEngine::serial`
-/// (one job), `buffer_pool_cache_stats().retained_bytes` is twice the line at
-/// length 64 and exactly the line at length 32, so two folds cover it.
-fn retention_floor_bytes<R>(folds: impl IntoIterator<Item = Fold>) -> usize {
-    folds
-        .into_iter()
-        .filter_map(|fold| fold.len().ok())
-        .max()
-        .unwrap_or(0)
-        .saturating_mul(2)
-        .saturating_mul(size_of::<Complex<R>>())
-}
-
 /// Builds the stages and their folds, then warms them on internal buffers.
 fn prepare_stages<R: FftReal, const N: usize, const M: usize>(
     route: &super::C2cRouteCandidate<N, M>,
@@ -765,13 +742,7 @@ where
     }
     let stages = stages.into_boxed_slice();
     let exec = LocalExec::new();
-    // The warm-up is what fills the pool, so the cap is raised before it and
-    // then again to cover whatever the backend actually kept.
-    exec.cover_retention(retention_floor_bytes::<R>(
-        stages.iter().map(|stage| stage.fold),
-    ));
     warm_stages::<R, N, M>(&exec, &stages, norm)?;
-    exec.cover_retention(0);
     Ok((stages, exec))
 }
 
