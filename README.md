@@ -74,11 +74,14 @@ output reduces the selected reduction axis to `n/2+1`.
 
 `MpiFftPlan<Tin, Tout, N, M>` is the unified distributed plan that replaces the
 per-family legacy plans over time. One collective constructor takes the
-canonical input pencil, the exact `ExtraShape`, one `AxisTransform` per logical
-spatial axis and `MpiFftOptions` (the `DistributedLayout` policy):
+canonical input pencil, the exact `ExtraShape` and `MpiFftOptions<N>`, which
+carries one `AxisTransform` per logical spatial axis (every axis is `Fft` by
+default), the `DistributedLayout` policy and the optional real output length
+`n`. Fields and chainable setters share one name, like the local options:
 
 ```text
-MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::new(input, extra, axes, &options)
+let options = MpiFftOptions::default().axes([Fft, Fft, Fft]).n(None);
+MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::new(input, extra, &options)
 plan.forward_into(&source, &mut destination, &mut workspace, &run)?;
 plan.inverse_in_place(&mut carrier, &mut workspace, &run)?;
 ```
@@ -94,7 +97,7 @@ hanging; every execution re-agrees the descriptor plus the run options before
 the first write.
 
 This slice implements complex-to-complex transforms on a plan-owned serial CPU
-engine only. A `Rfft` or `R2r` axis, and any non-default
+engine only. A `Rfft` or `R2r` axis, `n = Some(_)`, and any non-default
 `MpiFftRunOptions`, return `MpiFftError::Unsupported`. Local stages call
 `tenferro-fft` on a compact column-major rank-3 fold of the local buffer, so a
 logical rank above the backend's inline metadata rank stays allocation-free,

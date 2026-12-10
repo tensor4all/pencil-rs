@@ -69,14 +69,75 @@ const TENFERRO_REVISION_TAG: u64 = 0x7dda_5ce7_5f6d_b165;
 
 /// Collective construction options for a distributed FFT plan.
 ///
+/// Every field is public and has a chainable by-value setter of the same name.
 /// This slice has no installable backend choice: the local stages always run on
-/// the plan's own serial CPU engine. The type is `#[non_exhaustive]` so a later
-/// slice can add one without breaking callers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// the plan's own serial CPU engine, and the type is `#[non_exhaustive]` so a
+/// later slice can add one without breaking callers.
+///
+/// # Example
+///
+/// ```
+/// use pencil_fft::{AxisTransform, DistributedLayout, MpiFftOptions, TransposeMethod};
+///
+/// let defaults = MpiFftOptions::<2>::default();
+/// assert_eq!(defaults.axes, [AxisTransform::Fft; 2]);
+/// assert_eq!(defaults.layout, DistributedLayout::default());
+/// assert_eq!(defaults.n, None);
+///
+/// let chosen = MpiFftOptions::default()
+///     .axes([AxisTransform::Fft, AxisTransform::None])
+///     .layout(DistributedLayout {
+///         transpose_method: TransposeMethod::PointToPoint,
+///         permute_dims: false,
+///     })
+///     .n(Some(6));
+/// assert_eq!(chosen.axes, [AxisTransform::Fft, AxisTransform::None]);
+/// assert_eq!(chosen.layout.transpose_method, TransposeMethod::PointToPoint);
+/// assert!(!chosen.layout.permute_dims);
+/// assert_eq!(chosen.n, Some(6));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct MpiFftOptions {
+pub struct MpiFftOptions<const N: usize> {
+    /// The transform of every logical spatial axis.
+    ///
+    /// [`AxisTransform::Fft`] on every axis is the default.
+    pub axes: [AxisTransform; N],
     /// The transport and memory-layout policy.
     pub layout: DistributedLayout,
+    /// The length of the real output along the reduced axis of a standalone
+    /// real-to-complex-inverse plan, or `None`.
+    ///
+    /// A complex-to-complex plan takes no real length, so this slice rejects
+    /// `Some(_)` with [`MpiFftError::Unsupported`].
+    pub n: Option<usize>,
+}
+
+impl<const N: usize> Default for MpiFftOptions<N> {
+    fn default() -> Self {
+        Self {
+            axes: [AxisTransform::Fft; N],
+            layout: DistributedLayout::default(),
+            n: None,
+        }
+    }
+}
+
+impl<const N: usize> MpiFftOptions<N> {
+    /// Returns these options with the given per-axis transforms.
+    pub fn axes(self, axes: [AxisTransform; N]) -> Self {
+        Self { axes, ..self }
+    }
+
+    /// Returns these options with the given transport and memory-layout policy.
+    pub fn layout(self, layout: DistributedLayout) -> Self {
+        Self { layout, ..self }
+    }
+
+    /// Returns these options with the given real output length.
+    pub fn n(self, n: Option<usize>) -> Self {
+        Self { n, ..self }
+    }
 }
 
 /// Per-call options of an out-of-place or in-place execution.
@@ -176,7 +237,11 @@ fn map_array(error: ArrayError) -> MpiFftError {
     MpiFftError::Fft(error.into())
 }
 
-/// The direction of one execution.
+/// The direction of one execution, including its normalization.
+///
+/// Every public execution method is a one-line wrapper over `execute_into` or
+/// `execute_in_place` with one of these values, so the public method set and
+/// its normalization conventions can be reshaped in this file alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RunDirection {
     Forward,
@@ -404,7 +469,6 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
 ///         let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::new(
 ///             input,
 ///             ExtraShape::scalar(),
-///             [AxisTransform::Fft, AxisTransform::Fft],
 ///             &MpiFftOptions::default(),
 ///         )?;
 ///         let mut source = PencilArray::from_elem(
@@ -527,17 +591,18 @@ fn axis_word(transform: AxisTransform) -> u64 {
 fn descriptor_len<const N: usize, const M: usize>(extra_shape: &ExtraShape) -> Option<usize> {
     N.checked_add(M)?
         .checked_add(1 + extra_shape.dimensions().len())?
-        .checked_add(N + 7)
+        .checked_add(N + 9)
 }
 
 /// Builds the agreed descriptor: shape, grid, extra shape, axes, value kinds,
-/// scalar width, layout, backend word and backend revision.
+/// scalar width, layout, real output length, backend word and backend revision.
 fn build_descriptor<const N: usize, const M: usize>(
     topology: &MpiTopology<M>,
     global_shape: [usize; N],
     extra_shape: &ExtraShape,
     axes: [AxisTransform; N],
     layout: DistributedLayout,
+    n: Option<usize>,
     scalar_width: usize,
 ) -> Result<Vec<u64>, MpiFftError> {
     let length = descriptor_len::<N, M>(extra_shape).ok_or(FftError::PreparationFailed)?;
@@ -560,6 +625,15 @@ fn build_descriptor<const N: usize, const M: usize>(
     descriptor.push(VALUE_COMPLEX);
     descriptor.push(layout.transpose_method.descriptor_word());
     descriptor.push(u64::from(layout.permute_dims));
+    let (n_present, n_value) = match n {
+        Some(n) => (
+            1u64,
+            u64::try_from(n).map_err(|_| FftError::PreparationFailed)?,
+        ),
+        None => (0, 0),
+    };
+    descriptor.push(n_present);
+    descriptor.push(n_value);
     descriptor.push(BACKEND_CPU);
     descriptor.push(TENFERRO_REVISION_TAG);
     if descriptor.len() != length {
@@ -750,20 +824,23 @@ where
 {
     /// Collectively builds a plan over one per-axis transform specification.
     ///
-    /// `axes` names the transform of every logical spatial axis. Only
-    /// [`AxisTransform::None`] and [`AxisTransform::Fft`] are accepted by this
-    /// slice; the other variants return [`MpiFftError::Unsupported`] on every
-    /// rank before any preparation.
+    /// [`MpiFftOptions::axes`] names the transform of every logical spatial
+    /// axis. Only [`AxisTransform::None`] and [`AxisTransform::Fft`] are
+    /// accepted by this slice, and [`MpiFftOptions::n`] must stay `None`: the
+    /// other variants and any real output length return
+    /// [`MpiFftError::Unsupported`] on every rank, after the descriptor
+    /// agreement and before any preparation.
     pub fn new(
         input: Arc<Pencil<N, M>>,
         extra: ExtraShape,
-        axes: [AxisTransform; N],
-        options: &MpiFftOptions,
+        options: &MpiFftOptions<N>,
     ) -> Result<Self, MpiFftError> {
         let topology = Arc::clone(input.topology());
         let global_shape = *input.global_shape();
         let communicator = topology.communicator();
         let layout = options.layout;
+        let axes = options.axes;
+        let n = options.n;
 
         let expected_len = descriptor_len::<N, M>(&extra);
         let descriptor = expected_len.and_then(|_| {
@@ -773,6 +850,7 @@ where
                 &extra,
                 axes,
                 layout,
+                n,
                 size_of::<R>(),
             )
             .ok()
@@ -793,6 +871,9 @@ where
         // every rank from here on, so a later local rejection without its own
         // collective is still collective by construction.
         let descriptor = collective_descriptor(communicator, descriptor, expected_len)?;
+        if n.is_some() {
+            return Err(MpiFftError::Unsupported("a real output length"));
+        }
         let selected = selected_axes(axes)?;
 
         let route = agree_result(
@@ -977,7 +1058,6 @@ where
     ///         let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::new(
     ///             input,
     ///             ExtraShape::scalar(),
-    ///             [AxisTransform::Fft, AxisTransform::Fft],
     ///             &MpiFftOptions::default(),
     ///         )?;
     ///         let mut carrier = plan.allocate_in_place()?;

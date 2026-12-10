@@ -153,11 +153,9 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         axes[axis] = AxisTransform::Fft;
     }
     let input = Pencil::new_default(Arc::clone(topology), shape).expect("input pencil");
-    let mut options = MpiFftOptions::default();
-    options.layout = layout;
-    let plan =
-        MpiFftPlan::<Complex<S>, Complex<S>, N, M>::new(input, extra.clone(), axes, &options)
-            .expect("unified plan");
+    let options = MpiFftOptions::default().axes(axes).layout(layout);
+    let plan = MpiFftPlan::<Complex<S>, Complex<S>, N, M>::new(input, extra.clone(), &options)
+        .expect("unified plan");
     assert_eq!(plan.input_pencil().global_shape(), &shape);
     assert_eq!(
         plan.output_pencil().global_shape(),

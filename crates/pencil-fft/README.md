@@ -30,15 +30,16 @@ batches, both transports and FFTW, but currently only out-of-place execution
 
 `MpiFftPlan<Tin, Tout, N, M>` is the unified distributed plan that replaces the
 per-family plans over time. It is built once from a canonical input pencil, an
-`ExtraShape`, one `AxisTransform` per logical spatial axis and
-`MpiFftOptions` (the `DistributedLayout` policy), and it executes
+`ExtraShape` and `MpiFftOptions<N>` (one `AxisTransform` per logical spatial
+axis, the `DistributedLayout` policy and the optional real output length `n`,
+each with a chainable by-value setter), and it executes
 through `forward_into`/`backward_into`/`inverse_into` with an `MpiFftWorkspace`
 and `MpiFftRunOptions`, returning an `MpiFftRunReport`. Plans whose input and
 output element types agree also provide `forward_in_place`,
 `backward_in_place` and `inverse_in_place` over an `MpiFftInPlaceArray`
 carrier. This first slice implements complex-to-complex transforms on the
-serial CPU backend only: a `Rfft` or `R2r` axis and any non-default run option
-return `MpiFftError::Unsupported`. The legacy `C2cPlan`, `R2cPlan`, `C2rPlan`,
+serial CPU backend only: a `Rfft` or `R2r` axis, `n = Some(_)` and any
+non-default run option return `MpiFftError::Unsupported`. The legacy `C2cPlan`, `R2cPlan`, `C2rPlan`,
 `R2rPlan`, `DhtPlan` and the mixed plans stay unchanged until they are removed,
 so both APIs can be used in one build.
 

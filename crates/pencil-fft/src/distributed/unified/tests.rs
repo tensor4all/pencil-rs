@@ -38,13 +38,11 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         // every rank owns data before the route moves the grid slot.
         let shape = [2 * ranks, ranks.max(2)];
         let extra = ExtraShape::scalar();
-        let axes = [AxisTransform::Fft, AxisTransform::Fft];
         let options = MpiFftOptions::default();
         let new_plan = |topology: &Arc<MpiTopology<1>>| {
             MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::new(
                 Pencil::new_default(Arc::clone(topology), shape).expect("pencil"),
                 extra.clone(),
-                axes,
                 &options,
             )
         };
@@ -70,12 +68,21 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         let unsupported = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::new(
             Pencil::new_default(Arc::clone(&topology), shape).expect("pencil"),
             extra.clone(),
-            [AxisTransform::Rfft, AxisTransform::None],
-            &options,
+            &options.axes([AxisTransform::Rfft, AxisTransform::None]),
         );
         assert!(matches!(
             unsupported,
             Err(MpiFftError::Unsupported("a real-to-complex axis"))
+        ));
+        // A real output length belongs to a standalone C2R plan, not this slice.
+        let with_n = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::new(
+            Pencil::new_default(Arc::clone(&topology), shape).expect("pencil"),
+            extra.clone(),
+            &options.n(Some(shape[1])),
+        );
+        assert!(matches!(
+            with_n,
+            Err(MpiFftError::Unsupported("a real output length"))
         ));
 
         let plan = new_plan(&topology).expect("plan");

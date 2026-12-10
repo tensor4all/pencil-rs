@@ -8,16 +8,18 @@ collections, timing, overlap and the benchmark switch are later slices.
 
 `MpiFftPlan<Tin, Tout, N, M>` in a private `distributed/unified.rs` module,
 re-exported at the crate root behind `distributed`. One collective constructor
-takes the canonical input pencil, the exact `ExtraShape`, one `AxisTransform`
-per logical spatial axis and `MpiFftOptions` (the `DistributedLayout` policy).
+takes the canonical input pencil, the exact `ExtraShape` and
+`MpiFftOptions<N>`: one `AxisTransform` per logical spatial axis (all `Fft` by
+default), the `DistributedLayout` policy, and the optional real output length
+`n` (accepted only by a later standalone C2R slice).
 Execution is `forward_into` / `backward_into` / `inverse_into` over an
 `MpiFftWorkspace`, or `forward_in_place` / `backward_in_place` /
 `inverse_in_place` over an `MpiFftInPlaceArray` carrier for the same-type pair.
 The legacy plan families are untouched.
 
 Only `AxisTransform::None` and `AxisTransform::Fft` are accepted; a `Rfft` or
-`R2r` axis returns `MpiFftError::Unsupported` on every rank after the
-descriptor agreement and before any preparation. Non-default
+`R2r` axis, and `n = Some(_)`, return `MpiFftError::Unsupported` on every rank
+after the descriptor agreement and before any preparation. Non-default
 `MpiFftRunOptions` return `Unsupported` for the same reason, after the run
 options are agreed.
 
@@ -52,8 +54,9 @@ options are agreed.
   communicator handles through its pencils.
 - **Two-phase agreement.** Phase one agrees the header and the full descriptor
   (global shape, process grid, extra shape, per-axis transforms, both value
-  kinds, scalar width, transport, `permute_dims`, one constant backend word and
-  the first 16 hex digits of the pinned revision) under operation word 138.
+  kinds, scalar width, transport, `permute_dims`, the real output length, one
+  constant backend word and the first 16 hex digits of the pinned revision)
+  under operation word 138.
   Phase two agrees the local preparation — the fold check and the stage warm-up
   — under word 139, so a rank-local rejection returns its own error there and
   `CollectivePreconditionFailed` on the peers. Execution words are 140-145
