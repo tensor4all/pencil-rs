@@ -64,6 +64,20 @@ models, independent of the Rust Cargo workspace.
   (`skipSelfAt_peer`), with `skipSelf_slot_value`, `skipSelf_written` and
   `selfCopySlot_not_unpacked` giving value preservation and exactly-once
   writes.
+- `PencilSpec/RegionWalk.lean`: a model of the loops behind theorem 4.
+  `Walk.cursorAt p` applies `advanceOuter` once between successive runs. For
+  an in-range cursor with a next run, `advanceOuter_spec` preserves the bounds
+  and the offset `start + Σ counter * stride`, and increases the counters'
+  mixed-radix index by one. Lane `i` of run `p` has storage index
+  `Layout.off (payloadCoord (p * runLen + i))` (`cursorAt_off`). The modeled
+  read and write indices agree in the contiguous and strided forms of the
+  pack, unpack, and direct copy (`payloadCopy_pack`, `payloadCopy_unpack`,
+  `betweenCopy_eq`). Each payload slot corresponds to one lane, and distinct
+  lanes in a region use distinct storage positions (`slot_run`, `slot_inj`,
+  `storage_inj`). `pack_loop`, `unpack_loop`, and `self_loop` connect the
+  indices and values, including extra-block and segment offsets, to the
+  existing exchange specification. The model does not execute Rust or model
+  sequential memory updates.
 - `PencilSpec/Reductions/DhtViaC2c.lean`: proves single-FFT even/odd mirror
   extraction matches `PencilSpec.dht`.
 - `PencilSpec/Reductions/R2rViaC2c.lean`: proves symmetric/antisymmetric

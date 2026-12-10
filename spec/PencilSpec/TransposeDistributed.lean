@@ -33,9 +33,9 @@ preservation across ranks.
 receive buffers, the exchange copy that connects them, and the `skip_self`
 direct copy.
 
-Pack and unpack are modeled by their semantics - which payload slot holds which
-storage value - not by the odometer of `advance_region`. See
-`docs/worklogs/formal-spec.md`.
+Pack and unpack are specified here by which storage value each payload slot
+holds. `RegionWalk.lean` proves that the modeled region-walk loops produce the
+read and write indices of that specification.
 
 This module knows nothing about any Rust crate, MPI, or FFT backend.
 -/
