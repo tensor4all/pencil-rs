@@ -70,6 +70,49 @@ array constructors through `AxisSelection<N>`, plus the existing
 order is ignored. The legacy constructors retain the Alltoallv default; R2C
 output reduces the selected reduction axis to `n/2+1`.
 
+## Unified distributed FFT plan
+
+`MpiFftPlan<Tin, Tout, N, M>` is the unified distributed plan that replaces the
+per-family legacy plans over time. One collective constructor takes the
+canonical input pencil, the exact `ExtraShape`, one `AxisTransform` per logical
+spatial axis and `MpiFftOptions` (`DistributedLayout` plus `MpiFftBackend`):
+
+```text
+MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::new(input, extra, axes, &options)
+plan.forward_into(&source, &mut destination, &mut workspace, &run)?;
+plan.inverse_in_place(&mut carrier, &mut workspace, &run)?;
+```
+
+Plans with equal input and output element types also provide the in-place
+methods over an `MpiFftInPlaceArray` carrier; `MpiFftError` is the single error
+type, and `MpiFftRunReport` carries whatever the `MpiFftRunOptions` request.
+Construction agrees the header and the full descriptor (shape, grid, extra
+shape, per-axis transforms, value kinds, scalar width, layout, backend and the
+backend revision tag) first, then agrees the local preparation under its own
+operation word, so a rank-local rejection fails on every rank instead of
+hanging; every execution re-agrees the descriptor plus the run options before
+the first write.
+
+This slice implements complex-to-complex transforms on the serial CPU backend
+(`MpiFftBackend::Cpu`) only. A `Rfft` or `R2r` axis, and any non-default
+`MpiFftRunOptions`, return `MpiFftError::Unsupported`. Local stages call
+`tenferro-fft` on a compact column-major rank-3 fold of the local buffer, so a
+logical rank above the backend's inline metadata rank stays allocation-free,
+and every stage is warmed once on plan-owned buffers during construction: the
+caller's first execution allocates no local-stage memory. The legacy plan
+families stay unchanged, so both APIs coexist in one build until the legacy
+types are removed.
+
+The local backend is pinned by git revision (`tenferro-fft`, `tenferro-cpu`,
+`tenferro-tensor` at `7dda5ce`) because the published `tenferro-fft` 0.13.0
+lacks the in-place C2C entry points and the borrowed-view 1-axis executor this
+crate needs. `pencil-fft` with `distributed` therefore cannot be published
+until tenferro 0.14 is released. The `local-fft` CI job checks three
+dependency trees: `--no-default-features` resolves neither `pencil-fftw` nor
+any `tenferro-*` package, `--features fftw` resolves `pencil-fftw` and no
+`tenferro-*`, and `--features system,fftw` resolves `tenferro-fft` with its
+`fftw` feature.
+
 Alltoallv and point-to-point construction and execution are collective: every
 rank must use the same source communicator context, API, order, `T`, and
 correct `Equivalence`. Source and destination pencils must share the same
@@ -998,8 +1041,14 @@ The following local checks use the default `system` MPI backend and Cargo's loca
 set -euo pipefail
 cargo fmt --all -- --check
 cargo test -p pencil-fft --no-default-features --locked
-cargo tree -p pencil-fft --no-default-features --edges normal --locked | tee /tmp/pencil-fft-local-tree.txt
-if grep -Eq '(^|[[:space:]])(mpi|rsmpi-rt|pencil-array|pencil-fftw)([[:space:]]|$)' /tmp/pencil-fft-local-tree.txt; then exit 1; fi
+cargo tree -p pencil-fft --no-default-features --edges normal --locked > /tmp/pencil-fft-local-tree.txt
+if grep -Eq '(^|[[:space:]])(mpi|rsmpi-rt|pencil-array|pencil-fftw|tenferro(-[a-z0-9_-]+)?)([[:space:]]|$)' /tmp/pencil-fft-local-tree.txt; then exit 1; fi
+cargo tree -p pencil-fft --features fftw --edges normal --locked > /tmp/pencil-fft-native-tree.txt
+if grep -Eq 'tenferro(-[a-z0-9_-]+)?' /tmp/pencil-fft-native-tree.txt; then exit 1; fi
+if ! grep -Eq '(^|[[:space:]])pencil-fftw([[:space:]]|$)' /tmp/pencil-fft-native-tree.txt; then exit 1; fi
+cargo tree -p pencil-fft --features system,fftw -e features --locked --prefix none --format '{p} [{f}]' \
+  > /tmp/pencil-fft-distributed-tree.txt
+if ! grep -Eq '^tenferro-fft .*\[[a-z0-9_, ]*fftw[a-z0-9_, ]*\]$' /tmp/pencil-fft-distributed-tree.txt; then exit 1; fi
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy -p pencil-fft --features system --all-targets --locked -- -D warnings
 cargo test --workspace --lib --locked
@@ -1010,6 +1059,10 @@ for n in 1 4 6; do
   timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
     cargo test -p pencil-fft --features system --lib --locked \
       distributed::tests::in_place_transaction_poison_survives_error_and_panic \
+      -- --exact --nocapture --test-threads=1
+  timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
+    cargo test -p pencil-fft --features system --lib --locked \
+      distributed::unified::tests::collective_agreement_rank_asymmetry_and_in_place_poison \
       -- --exact --nocapture --test-threads=1
 done
 
@@ -1057,6 +1110,14 @@ for n in 1 4 6; do
       --locked -- --nocapture --test-threads=1 || exit 1
   timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
     cargo test -p pencil-fft --features system --test distributed_mixed \
+      --locked -- --nocapture --test-threads=1 || exit 1
+  # The unified plan is checked against the legacy C2C plan on the same inputs,
+  # and its local stages are checked for shape-independent zero allocations.
+  timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
+    cargo test -p pencil-fft --features system --test distributed_unified_c2c \
+      --locked -- --nocapture --test-threads=1 || exit 1
+  timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
+    cargo test -p pencil-fft --features system --test distributed_unified_no_alloc \
       --locked -- --nocapture --test-threads=1 || exit 1
 done
 ```

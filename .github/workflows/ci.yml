@@ -260,6 +260,12 @@ jobs:
                 cargo test -p pencil-fft --features system --test distributed_c2c \
                   --profile ci --locked "$case" -- --exact --nocapture --test-threads=1
             done
+            for suite in distributed_unified_c2c distributed_unified_no_alloc; do
+              echo "== $suite: $n ranks =="
+              timeout --foreground 240s mpiexec --oversubscribe -n "$n" \
+                cargo test -p pencil-fft --features system --test "$suite" \
+                  --profile ci --locked -- --nocapture --test-threads=1
+            done
           done
 
       - name: Run FFT, array-operation, named-I/O, and execution-contract matrices
@@ -320,6 +326,11 @@ jobs:
               mpiexec --oversubscribe -n "$n" \
               cargo test -p pencil-fft --features system --lib --profile ci --locked \
                 distributed::tests::in_place_transaction_poison_survives_error_and_panic -- \
+                --exact --nocapture --test-threads=1
+            run_one timeout --kill-after=5s 240s \
+              mpiexec --oversubscribe -n "$n" \
+              cargo test -p pencil-fft --features system --lib --profile ci --locked \
+                distributed::unified::tests::collective_agreement_rank_asymmetry_and_in_place_poison -- \
                 --exact --nocapture --test-threads=1
             for suite in array_ops timing_overlap multi_input external_views mapped_reduction_alloc; do
               run_one timeout --kill-after=5s 240s \
