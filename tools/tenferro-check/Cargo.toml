@@ -1,0 +1,29 @@
+[package]
+name = "tenferro-check"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+
+[workspace]
+
+[features]
+full = ["tenferro-fft/full", "tenferro-cpu/full"]
+fftw = ["tenferro-fft/fftw"]
+t0-comparison = ["dep:pencil-fft"]
+
+[[example]]
+name = "paired_c2c"
+required-features = ["t0-comparison"]
+
+[dependencies]
+num-complex = "0.4"
+pencil-fft = { git = "https://github.com/tensor4all/pencil-rs", rev = "26c11b0275b19c76314bd4e845537907de28d997", default-features = false, optional = true }
+tenferro-cpu = { git = "https://github.com/tensor4all/tenferro-rs", rev = "7dda5ce75f6db16535470b4d9257fa7ee669485b", default-features = false }
+tenferro-fft = { git = "https://github.com/tensor4all/tenferro-rs", rev = "7dda5ce75f6db16535470b4d9257fa7ee669485b", default-features = false }
+tenferro-tensor = { git = "https://github.com/tensor4all/tenferro-rs", rev = "7dda5ce75f6db16535470b4d9257fa7ee669485b", default-features = false }
+
+[profile.ci]
+inherits = "test"
+debug = 0
+incremental = false
