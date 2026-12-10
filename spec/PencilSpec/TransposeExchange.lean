@@ -83,7 +83,8 @@ where `transfer_region_regions` puts it. -/
 theorem sendIndex_seg {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (extra : ℕ)
     (k : Fin (PS.parts t)) (e : Fin extra) (s : Fin (sendSize PS PD t c k)) :
     PeerSlot.index (⟨k, e, s⟩ : PeerSlot (PS.parts t) extra (sendSize PS PD t c)) =
-      sendSegStart PS PD t c extra k.val e.val + s.val := rfl
+      sendSegStart PS PD t c extra k.val e.val + s.val :=
+  by simp only [PeerSlot.index_mk, sendSegStart, sendDisp]
 
 /-- The slots of the send buffer are exactly its indices: no index below `sendLen` is left
 unwritten by the pack, and no slot lies outside the buffer. -/
@@ -153,11 +154,13 @@ theorem exchangedBuffer_index {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : 
     (PeerSlot.peerEquiv_symm_index w)
 
 /-- The receiver's flat index of peer `k`'s slot is that segment's start plus the payload
-slot; with `exchangedBuffer_index` this is the slice copy, segment for segment. -/
+slot, where the start is `recvDisp`'s, so this is the bridge between the displacement
+`unpack_destination` counts with and the flat index the exchange writes. -/
 theorem recvIndex_seg {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (extra : ℕ)
     (k : Fin (PS.parts t)) (e : Fin extra) (s : Fin (recvSize PS PD t c k)) :
     PeerSlot.index (⟨k, e, s⟩ : PeerSlot (PS.parts t) extra (recvSize PS PD t c)) =
-      recvSegStart PS PD t c extra k.val e.val + s.val := rfl
+      recvSegStart PS PD t c extra k.val e.val + s.val :=
+  by simp only [PeerSlot.index_mk, recvSegStart, recvDisp]
 
 /-- The slots of the receive buffer are exactly its indices: the exchange fills every index
 below `recvLen`, which is what `recvSeg_disjoint` and `recvSeg_lt_recvLen` say segment by
@@ -169,25 +172,48 @@ theorem recvSlot_card {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M �
 
 /-! ## Unpacking the receive buffer -/
 
-/-- `unpack_destination`: rank `c` reads its receive buffer for peer `j` at the flat index
-`receive displacement j * extra + e * spatial_len j + payload` (`recvIndex_seg`), where
-`payload` is the logical column-major slot of `g` inside the receive region. -/
+/-- `unpack_destination`'s read index: rank `c` reads its receive buffer for peer `j` at
+`receive displacement j * extra + e * spatial_len j + payload` (`recvSegStart`, which is
+`recvDisp` written out), where `payload` is the logical column-major slot of `g` inside the
+receive region. -/
+noncomputable def unpackIndex {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
+    (extra : ℕ) (j : Fin (PS.parts t)) (e : Fin extra) (g : Fin N → ℕ)
+    (hg : g ∈ (recvRegion PS PD t c j.val).toSet) : Fin (recvLen PS PD t c extra) :=
+  ⟨recvSegStart PS PD t c extra j.val e.val + (recvRegion PS PD t c j.val).payload g, by
+    have hblock : recvSegStart PS PD t c extra j.val e.val + recvSize PS PD t c j.val ≤
+        recvLen PS PD t c extra := recvSeg_lt_recvLen PS PD t c extra j.isLt e.val e.isLt
+    have hpay : (recvRegion PS PD t c j.val).payload g < recvSize PS PD t c j.val := by
+      simpa only [recvSize] using Region.payload_lt (recvRegion PS PD t c j.val) g hg
+    omega⟩
+
+/-- **The unpack reads the slot the exchange wrote.** `unpackIndex` is the flat index the
+exchange fills for that sender's slice, so the receive displacement `unpack_destination`
+counts with and the index the exchange writes are the same number. -/
+theorem unpackIndex_eq {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (extra : ℕ)
+    (j : Fin (PS.parts t)) (e : Fin extra) (g : Fin N → ℕ)
+    (hg : g ∈ (recvRegion PS PD t c j.val).toSet) :
+    unpackIndex PS PD t c extra j e g hg =
+      ⟨PeerSlot.index (⟨j, e, ⟨(recvRegion PS PD t c j.val).payload g, by
+          simpa only [recvSize] using Region.payload_lt (recvRegion PS PD t c j.val) g hg⟩⟩ :
+          PeerSlot (PS.parts t) extra (recvSize PS PD t c)),
+        PeerSlot.index_lt_len _⟩ :=
+  Fin.ext (recvIndex_seg PS PD t c extra j e
+    ⟨(recvRegion PS PD t c j.val).payload g, by
+      simpa only [recvSize] using Region.payload_lt (recvRegion PS PD t c j.val) g hg⟩).symm
+
+/-- `unpack_destination`: rank `c` reads its receive buffer at `unpackIndex`. -/
 noncomputable def unpackSlot {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
     (c : Fin M → ℕ) (hct : c t < PS.parts t) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α)
     (j : Fin (PS.parts t)) (e : Fin extra) (g : Fin N → ℕ)
     (hg : g ∈ (recvRegion PS PD t c j.val).toSet) : α :=
-  exchangedBuffer PS PD t c hct extra src
-    ⟨PeerSlot.index (⟨j, e, ⟨(recvRegion PS PD t c j.val).payload g, by
-        simpa only [recvSize] using Region.payload_lt (recvRegion PS PD t c j.val) g hg⟩⟩ :
-        PeerSlot (PS.parts t) extra (recvSize PS PD t c)),
-      PeerSlot.index_lt_len _⟩
+  exchangedBuffer PS PD t c hct extra src (unpackIndex PS PD t c extra j e g hg)
 
 /-- **The value a receive slot holds.** For a coordinate of the receive region of peer `j`
 and a trailing index `e`, the receive buffer after the exchange holds, at the receiver's flat
 index, the sender's own storage of that coordinate at the sender's slot
 `e * localLen + off layoutS g`. The chain is `pack_source_regions` (`sendBuffer_index`),
-`exchange_payloads` (`exchangedBuffer_index`) and `unpack_destination`, with theorem 2
-identifying the send and receive regions. -/
+`exchange_payloads` (`exchangedBuffer_index`), `unpackIndex_eq` for the read index, and
+`unpack_destination`, with theorem 2 identifying the send and receive regions. -/
 theorem unpackSlot_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
     (c : Fin M → ℕ) (hct : c t < PS.parts t) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α)
     (j : Fin (PS.parts t)) (e : Fin extra) (g : Fin N → ℕ)
@@ -197,6 +223,7 @@ theorem unpackSlot_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M
         (e.val * (PS.layout (Function.update c t j.val)).localLen +
           (PS.layout (Function.update c t j.val)).off g) := by
   unfold unpackSlot
+  rw [unpackIndex_eq]
   simp only [exchangedBuffer_index, sendBuffer_peerEquiv, packValue, exchangeSlot,
     sendRegion_of_recv, Region.payloadCoord_payload (recvRegion PS PD t c j.val) g hg]
 
