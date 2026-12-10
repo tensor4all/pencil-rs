@@ -33,8 +33,9 @@ jobs:
         run: |
           set -euo pipefail
           # Package and feature names are whole tokens, so `tenferro-fft` is not
-          # `tenferrox`. The `{f}` list is `[a, b]`, so `fftw` must sit between `[`
-          # or `, ` and `,` or `]`: `fftw+off` and `no.fftw` are not `fftw`.
+          # `tenferrox`. Cargo joins `{f}` as `[a,b]`, so `fftw` must sit between `[`
+          # or `,` and `,` or `]`, optional whitespace aside: `fftw+off` and
+          # `no.fftw` are not `fftw`.
           forbidden_local='(^|[[:space:]])(mpi|rsmpi-rt|pencil-array|pencil-fftw|tenferro(-[a-z0-9_-]+)?)([[:space:]]|$)'
           forbidden_native='(^|[[:space:]])(mpi|rsmpi-rt|pencil-array|tenferro(-[a-z0-9_-]+)?)([[:space:]]|$)'
           cargo tree -p pencil-fft --no-default-features --edges normal --locked > /tmp/pencil-fft-local-tree.txt
@@ -53,7 +54,7 @@ jobs:
           fi
           cargo tree -p pencil-fft --features system,fftw -e features --locked --prefix none \
             --format '{p} [{f}]' > /tmp/pencil-fft-distributed-tree.txt
-          if ! grep -Eq '^tenferro-fft .*(\[fftw[],]|, fftw[],])' /tmp/pencil-fft-distributed-tree.txt; then
+          if ! grep -Eq '^tenferro-fft .*[[,][[:space:]]*fftw[[:space:]]*[],]' /tmp/pencil-fft-distributed-tree.txt; then
             echo "pencil-fft with system,fftw must enable the tenferro-fft feature fftw" >&2
             exit 1
           fi

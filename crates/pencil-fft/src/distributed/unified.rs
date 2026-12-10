@@ -1030,7 +1030,9 @@ where
     /// [`MpiFftError::Backend`] or [`FftError`] while every other rank returns
     /// [`FftError::CollectivePreconditionFailed`], and `dst` is unspecified on
     /// every rank. A transition failure is agreed by the transport, so every
-    /// rank returns it at once and `dst` is unspecified too. This call is
+    /// rank returns an error at once, though the variant can differ between
+    /// ranks, and `dst` is unspecified too. A transition failure takes priority
+    /// over a local stage failure saved earlier in the run. This call is
     /// collective.
     pub fn forward_into(
         &self,
@@ -1051,8 +1053,8 @@ where
     /// # Errors
     ///
     /// Returns the same variants as [`MpiFftPlan::forward_into`], with `dst`
-    /// unspecified on every rank once a local stage fails. This call is
-    /// collective.
+    /// unspecified on every rank once a local stage or a transition fails. This
+    /// call is collective.
     pub fn inverse_into(
         &self,
         src: &PencilArray<Complex<R>, N, M>,
@@ -1117,8 +1119,10 @@ where
     /// non-default run option. A preflight rejection leaves the carrier
     /// unchanged. A failure after the preflight leaves it poisoned on every
     /// rank: a local stage failure returns that rank's own error while every
-    /// other rank returns [`FftError::CollectivePreconditionFailed`], and a
-    /// transition failure is already agreed by the transport. This call is
+    /// other rank returns [`FftError::CollectivePreconditionFailed`]. A
+    /// transition failure is already agreed by the transport, so every rank
+    /// returns an error, though the variant can differ between ranks, and it
+    /// takes priority over a saved local stage failure. This call is
     /// collective.
     pub fn forward_in_place(
         &self,
@@ -1168,14 +1172,16 @@ where
             RunDirection::Forward => self.execute_forward(&mut outcome, src, dst, ws),
             RunDirection::Inverse => self.execute_reverse(&mut outcome, direction, src, dst, ws),
         };
-        // A transition error is agreed inside the transport, so every rank gets
-        // it at once and returns it here without the closing agreement. A local
-        // stage failure is rank-local, so that path still runs every transition
-        // and agrees its outcome below.
+        // A transition error is agreed inside the transport, so every rank
+        // returns an error here at once, possibly a different variant per rank,
+        // without the closing agreement and ahead of any saved stage failure.
+        // A local stage failure is rank-local, so that path still runs every
+        // transition and agrees its outcome below.
         transitions?;
-        // The one agreement after the last transition: a rank whose local stage
-        // failed reports its error here instead of leaving its peers in the
-        // next collective, and the peers report the shared failure.
+        // Reached only when every transition succeeded. The one agreement after
+        // the last transition: a rank whose local stage failed reports its
+        // error here instead of leaving its peers in the next collective, and
+        // the peers report the shared failure.
         outcome.finish(communicator)?;
         Ok(MpiFftRunReport::default())
     }
@@ -1209,9 +1215,11 @@ where
                 self.run_reverse_in_place(&mut outcome, direction, carrier, ws)
             }
         };
-        // A transition error is agreed inside the transport, so every rank gets
-        // it at once and returns it here without the closing agreement, leaving
-        // the carrier poisoned. A local stage failure is agreed below instead.
+        // A transition error is agreed inside the transport, so every rank
+        // returns an error here at once, possibly a different variant per rank,
+        // without the closing agreement and ahead of any saved stage failure,
+        // leaving the carrier poisoned. A local stage failure is agreed below,
+        // once every transition succeeded.
         transitions?;
         // The carrier commits only after the agreement, so one rank's failure
         // leaves it poisoned on every rank instead of half transformed.
@@ -1617,8 +1625,9 @@ fn agree_run<const N: usize, const M: usize>(
 /// progression as its peers, and the caller makes one agreement before it
 /// returns: the failing rank reports its own error and the peers report
 /// [`FftError::CollectivePreconditionFailed`]. A transition error is agreed by
-/// the transport itself, so it is returned at once instead of being collected
-/// here.
+/// the transport itself, so every rank returns an error at once, though the
+/// variant can differ between ranks. It takes priority over a saved stage
+/// failure: the closing agreement runs only when every transition succeeded.
 #[derive(Default)]
 struct StageOutcome {
     first_error: Option<MpiFftError>,
@@ -1666,8 +1675,9 @@ pub(crate) fn inject_prepare_failure() {
 }
 
 /// Makes the next local stage fail on this rank, out of place or in place, in
-/// either direction. The hook lives in the stage itself, so it also reaches the
-/// inverse paths, whose first stage runs inside the layout-changing write.
+/// either direction. The hook sits in both backend call helpers, `stage_into`
+/// and `stage_in_place`, so it also reaches the out-of-place inverse, whose
+/// first stage runs inside the layout-changing write.
 #[cfg(test)]
 pub(crate) fn inject_stage_failure() {
     STAGE_FAILURE.with(|slot| slot.set(true));

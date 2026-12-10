@@ -223,10 +223,11 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         )
         .expect("a failed run leaves the plan and workspace usable");
 
-        // The inverse path's first stage runs inside the layout-changing write,
-        // so a rank-local failure there must still commit the stage's output
-        // layout like its peers. A poisoned intermediate would turn this rank's
-        // next local transition into a rank-local panic while the peers wait.
+        // The out-of-place inverse's first stage runs inside the layout-changing
+        // write, so a rank-local failure there must still commit the stage's
+        // output layout like its peers. A poisoned intermediate would fail this
+        // rank's next transition, an Alltoallv on this route, on this rank alone
+        // while the peers wait.
         let mut restored = PencilArray::from_elem(
             plan.input_pencil().clone(),
             extra.clone(),
