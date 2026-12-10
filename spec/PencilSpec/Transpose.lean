@@ -389,4 +389,258 @@ theorem off_bijOn (L : Layout N) (hd : ∀ a, 0 < L.ext a) :
 
 end Layout
 
+/-! ## The local transpose -/
+
+/-- Two layouts over the same box. `LocalTransposePlan::new` requires
+`Pencil::same_distribution`, which fixes both local ranges, so the layouts differ
+only in their axis permutation. -/
+def SameBox {N : ℕ} (L₁ L₂ : Layout N) : Prop :=
+  (∀ a, L₁.lo a = L₂.lo a) ∧ ∀ a, L₁.hi a = L₂.hi a
+
+namespace SameBox
+
+variable {N : ℕ} {L₁ L₂ : Layout N}
+
+theorem ext_eq (h : SameBox L₁ L₂) (a : Fin N) : L₁.ext a = L₂.ext a := by
+  unfold Layout.ext
+  rw [h.1 a, h.2 a]
+
+theorem localLen_eq (h : SameBox L₁ L₂) : L₁.localLen = L₂.localLen := by
+  unfold Layout.localLen
+  exact Finset.prod_congr rfl (fun a (_ : a ∈ Finset.univ) => h.ext_eq a)
+
+theorem inBox_iff (h : SameBox L₁ L₂) (g : Fin N → ℕ) : L₁.inBox g ↔ L₂.inBox g := by
+  have h1 : L₁.lo = L₂.lo := funext h.1
+  have h2 : L₁.hi = L₂.hi := funext h.2
+  unfold Layout.inBox
+  rw [h1, h2]
+
+end SameBox
+
+/-- The logical local coordinate that `logical_offsets` decodes from the spatial
+part of a linear index: axis `0` fastest over the source's logical local shape. -/
+def decodeCoord {N : ℕ} (L : Layout N) (s : ℕ) : Fin N → ℕ := finColDecode N L.ext s
+
+/-- `LocalTransposePlan::logical_offsets`'s destination offset: the extra block of
+`Ld` plus the memory offset of the decoded logical coordinate permuted by `Ld`.
+Instantiated at `Ld = Ls` it is the source offset, which is how the same loop
+reads `source_storage` and writes `destination_storage`. -/
+def localIndex {N : ℕ} (Ls Ld : Layout N) (_extra linear : ℕ) : ℕ :=
+  (linear / Ls.localLen) * Ld.localLen +
+    finColMajor Ld.memExt (fun p => decodeCoord Ls (linear % Ls.localLen) (Ld.perm p))
+
+/-- The spatial offset that `localIndex` places inside one extra block: the
+permuted memory offset of the decoded logical coordinate. -/
+def localSpatial {N : ℕ} (Ls Ld : Layout N) (linear : ℕ) : ℕ :=
+  finColMajor Ld.memExt (fun p => decodeCoord Ls (linear % Ls.localLen) (Ld.perm p))
+
+theorem localIndex_def {N : ℕ} (Ls Ld : Layout N) (extra linear : ℕ) :
+    localIndex Ls Ld extra linear = (linear / Ls.localLen) * Ld.localLen + localSpatial Ls Ld linear :=
+  rfl
+
+/-- The spatial offset stays inside one extra block. -/
+theorem localSpatial_lt {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (linear : ℕ)
+    (hs : linear % Ls.localLen < Ls.localLen) : localSpatial Ls Ld linear < Ld.localLen := by
+  have hlen : 0 < Ls.localLen := Nat.lt_of_le_of_lt (Nat.zero_le _) hs
+  have hext : ∀ a, 0 < Ls.ext a := fun a => Layout.ext_pos Ls hlen a
+  rw [Layout.localLen_eq_memProd]
+  refine finColMajor_lt _ _ (fun p => ?_)
+  have h := finColDecode_lt N Ls.ext hext (linear % Ls.localLen) (by rwa [← Layout.localLen])
+    (Ld.perm p)
+  rw [Layout.memExt, ← hbox.ext_eq (Ld.perm p)]
+  exact h
+
+/-- Division by the local length recovers the extra block of a linear index. -/
+theorem localIndex_div {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (extra linear : ℕ)
+    (hs : linear % Ls.localLen < Ls.localLen) (hlen : 0 < Ld.localLen) :
+    localIndex Ls Ld extra linear / Ld.localLen = linear / Ls.localLen := by
+  have hx := localSpatial_lt Ls Ld hbox linear hs
+  rw [localIndex_def, Nat.mul_comm (linear / Ls.localLen) Ld.localLen,
+    Nat.mul_add_div hlen, Nat.div_eq_of_lt hx, Nat.add_zero]
+
+/-- The remainder by the local length recovers the spatial offset of a linear index. -/
+theorem localIndex_mod {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (extra linear : ℕ)
+    (hs : linear % Ls.localLen < Ls.localLen) :
+    localIndex Ls Ld extra linear % Ld.localLen = localSpatial Ls Ld linear := by
+  rw [localIndex_def, Nat.mul_comm (linear / Ls.localLen) Ld.localLen,
+    Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt (localSpatial_lt Ls Ld hbox linear hs)]
+
+/-- The local transpose's destination offset stays inside the written range. -/
+theorem localIndex_lt {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (extra linear : ℕ)
+    (h : linear < Ld.localLen * extra) : localIndex Ls Ld extra linear < Ld.localLen * extra := by
+  rcases Nat.eq_zero_or_pos Ld.localLen with h0 | hpos
+  · rw [h0, Nat.zero_mul] at h
+    exact absurd h (Nat.not_lt_zero _)
+  · have hs : linear % Ls.localLen < Ls.localLen := by
+      rw [hbox.localLen_eq]
+      exact Nat.mod_lt _ hpos
+    have hx := localSpatial_lt Ls Ld hbox linear hs
+    have he : linear / Ls.localLen < extra := by
+      rw [← hbox.localLen_eq] at h
+      exact Nat.div_lt_of_lt_mul h
+    rw [localIndex_def]
+    calc (linear / Ls.localLen) * Ld.localLen + localSpatial Ls Ld linear
+        < (linear / Ls.localLen) * Ld.localLen + Ld.localLen := Nat.add_lt_add_left hx _
+      _ = ((linear / Ls.localLen) + 1) * Ld.localLen := (Nat.succ_mul _ _).symm
+      _ ≤ extra * Ld.localLen := Nat.mul_le_mul_right _ (Nat.succ_le_of_lt he)
+      _ = Ld.localLen * extra := Nat.mul_comm _ _
+
+/-- The local transpose's destination offset is injective on the written range, so
+every destination slot is written exactly once. -/
+theorem localIndex_inj {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (extra linear linear' : ℕ)
+    (h : linear < Ld.localLen * extra) (_h' : linear' < Ld.localLen * extra)
+    (heq : localIndex Ls Ld extra linear = localIndex Ls Ld extra linear') : linear = linear' := by
+  rcases Nat.eq_zero_or_pos Ld.localLen with h0 | hpos
+  · rw [h0, Nat.zero_mul] at h
+    exact absurd h (Nat.not_lt_zero _)
+  · have hs : linear % Ls.localLen < Ls.localLen := by
+      rw [hbox.localLen_eq]; exact Nat.mod_lt _ hpos
+    have hs' : linear' % Ls.localLen < Ls.localLen := by
+      rw [hbox.localLen_eq]; exact Nat.mod_lt _ hpos
+    have hdiv : linear / Ls.localLen = linear' / Ls.localLen := by
+      have := congrArg (· / Ld.localLen) heq
+      rwa [localIndex_div Ls Ld hbox extra linear hs hpos,
+        localIndex_div Ls Ld hbox extra linear' hs' hpos] at this
+    have hmod : localSpatial Ls Ld linear = localSpatial Ls Ld linear' := by
+      have := congrArg (· % Ld.localLen) heq
+      rwa [localIndex_mod Ls Ld hbox extra linear hs,
+        localIndex_mod Ls Ld hbox extra linear' hs'] at this
+    have hlen : 0 < Ls.localLen := by rw [hbox.localLen_eq]; exact hpos
+    have hext : ∀ a, 0 < Ls.ext a := fun a => Layout.ext_pos Ls hlen a
+    have hb : ∀ (s : ℕ), s < Ls.localLen → ∀ p, decodeCoord Ls s (Ld.perm p) < Ld.memExt p := by
+      intro s hsp p
+      have hp := finColDecode_lt N Ls.ext hext s (by rwa [← Layout.localLen]) (Ld.perm p)
+      rw [Layout.memExt, ← hbox.ext_eq (Ld.perm p)]
+      exact hp
+    have hvec : (fun p => decodeCoord Ls (linear % Ls.localLen) (Ld.perm p)) =
+        fun p => decodeCoord Ls (linear' % Ls.localLen) (Ld.perm p) := by
+      have hinj := finColOff_inj N Ld.memExt _ _ (hb _ hs) (hb _ hs')
+        (by rw [finColOff_eq_finColMajor, finColOff_eq_finColMajor]; exact hmod)
+      exact hinj
+    have hdec : decodeCoord Ls (linear % Ls.localLen) = decodeCoord Ls (linear' % Ls.localLen) := by
+      funext a
+      have := congrFun hvec (Ld.perm.symm a)
+      simpa using this
+    have hs_eq : linear % Ls.localLen = linear' % Ls.localLen := by
+      have h1 : finColOff N Ls.ext (decodeCoord Ls (linear % Ls.localLen)) = linear % Ls.localLen :=
+        finColOff_finColDecode N Ls.ext hext _ (by rwa [← Layout.localLen])
+      have h2 : finColOff N Ls.ext (decodeCoord Ls (linear' % Ls.localLen)) = linear' % Ls.localLen :=
+        finColOff_finColDecode N Ls.ext hext _ (by rwa [← Layout.localLen])
+      rw [← h1, hdec, h2]
+    calc linear = Ls.localLen * (linear / Ls.localLen) + linear % Ls.localLen :=
+          (Nat.div_add_mod linear Ls.localLen).symm
+      _ = Ls.localLen * (linear' / Ls.localLen) + linear' % Ls.localLen := by rw [hdiv, hs_eq]
+      _ = linear' := Nat.div_add_mod linear' Ls.localLen
+
+/-- The local transpose's destination map is a bijection on the written range: every
+destination slot of the block is written exactly once. -/
+theorem localIndex_bijective {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (extra : ℕ) :
+    Function.Bijective fun k : Fin (Ld.localLen * extra) =>
+      (⟨localIndex Ls Ld extra k, localIndex_lt Ls Ld hbox extra k k.isLt⟩ :
+        Fin (Ld.localLen * extra)) := by
+  have hinj : Function.Injective fun k : Fin (Ld.localLen * extra) =>
+      (⟨localIndex Ls Ld extra k, localIndex_lt Ls Ld hbox extra k k.isLt⟩ :
+        Fin (Ld.localLen * extra)) := by
+    intro a b hab
+    refine Fin.ext (localIndex_inj Ls Ld hbox extra a b a.isLt b.isLt ?_)
+    exact congrArg Fin.val hab
+  exact ⟨hinj, (Finite.injective_iff_surjective).mp hinj⟩
+
+/-- The local transpose's destination map as an equivalence. -/
+noncomputable def localDstEquiv {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (extra : ℕ) :
+    Fin (Ld.localLen * extra) ≃ Fin (Ld.localLen * extra) :=
+  Equiv.ofBijective _ (localIndex_bijective Ls Ld hbox extra)
+
+/-- Destination storage of `LocalTransposePlan::execute_views` inside the written
+range: the unique iteration that writes a slot supplies the slot's value. -/
+noncomputable def localTransposeAt {N : ℕ} {α : Type} (Ls Ld : Layout N) (hbox : SameBox Ls Ld)
+    (extra : ℕ) (src : ℕ → α) (k : Fin (Ld.localLen * extra)) : α :=
+  src (localIndex Ls Ls extra ((localDstEquiv Ls Ld hbox extra).symm k))
+
+/-- The logical offset of an in-box coordinate is inside the block. -/
+theorem logicalOff_lt {N : ℕ} (L : Layout N) (g : Fin N → ℕ) (hg : L.inBox g) :
+    L.logicalOff g < L.localLen := by
+  unfold Layout.logicalOff Layout.localLen
+  exact finColMajor_lt _ _ (fun a => by
+    have h := hg a
+    simp only [Layout.ext]
+    omega)
+
+/-- Decoding the logical offset of an in-box coordinate returns its local indices,
+which is what `logical_offsets` relies on when it permutes them. -/
+theorem decodeCoord_logicalOff {N : ℕ} (L : Layout N) (g : Fin N → ℕ) (hg : L.inBox g) :
+    decodeCoord L (L.logicalOff g) = fun a => g a - L.lo a := by
+  have hb : ∀ a, g a - L.lo a < L.ext a := by
+    intro a
+    have h := hg a
+    simp only [Layout.ext]
+    omega
+  unfold decodeCoord Layout.logicalOff
+  rw [← finColOff_eq_finColMajor]
+  exact finColDecode_finColOff N L.ext _ hb
+
+/-- **The local transpose preserves values and writes every destination slot once.**
+For every in-box coordinate `g` and every trailing index `e`, the destination slot
+`e * localLen + off dstL g` of `LocalTransposePlan::execute_views` holds the source
+value at `e * localLen + off srcL g`; `localIndex_bijective` gives the exactly-once
+half. The proof chains the three arithmetic facts `logical_offsets` uses: the
+logical offset of `g` decodes back to `g`'s local indices, the source and
+destination permutations turn those indices into their storage offsets, and the
+linear index `e * localLen + logicalOff g` is the one iteration that writes this
+destination slot. -/
+theorem localTranspose_value {N : ℕ} {α : Type} (Ls Ld : Layout N) (hbox : SameBox Ls Ld)
+    (extra : ℕ) (src : ℕ → α) (g : Fin N → ℕ) (e : ℕ) (hg : Ls.inBox g) (he : e < extra)
+    (hlt : e * Ld.localLen + Ld.off g < Ld.localLen * extra) :
+    localTransposeAt Ls Ld hbox extra src ⟨e * Ld.localLen + Ld.off g, hlt⟩ =
+      src (e * Ls.localLen + Ls.off g) := by
+  have hgD : Ld.inBox g := (hbox.inBox_iff g).mp hg
+  have hs : Ls.logicalOff g < Ls.localLen := logicalOff_lt Ls g hg
+  have hdec := decodeCoord_logicalOff Ls g hg
+  have hlenD : 0 < Ld.localLen := by
+    have := Layout.off_lt_localLen Ld g hgD
+    omega
+  have hlenLs : 0 < Ls.localLen := by
+    have := Layout.off_lt_localLen Ls g hg
+    omega
+  have hlinlt : e * Ld.localLen + Ls.logicalOff g < Ld.localLen * extra := by
+    have hs' : Ls.logicalOff g < Ld.localLen := by rw [← hbox.localLen_eq]; exact hs
+    calc e * Ld.localLen + Ls.logicalOff g
+        < e * Ld.localLen + Ld.localLen := Nat.add_lt_add_left hs' _
+      _ = (e + 1) * Ld.localLen := (Nat.succ_mul _ _).symm
+      _ ≤ extra * Ld.localLen := Nat.mul_le_mul_right _ (Nat.succ_le_of_lt he)
+      _ = Ld.localLen * extra := Nat.mul_comm _ _
+  have hdiv : (e * Ld.localLen + Ls.logicalOff g) / Ls.localLen = e := by
+    rw [← hbox.localLen_eq, Nat.mul_comm e Ls.localLen, Nat.mul_add_div hlenLs,
+      Nat.div_eq_of_lt hs, Nat.add_zero]
+  have hmod : (e * Ld.localLen + Ls.logicalOff g) % Ls.localLen = Ls.logicalOff g := by
+    rw [← hbox.localLen_eq, Nat.mul_comm e Ls.localLen, Nat.mul_add_mod_self_left,
+      Nat.mod_eq_of_lt hs]
+  have hmemD : (fun p => decodeCoord Ls (Ls.logicalOff g) (Ld.perm p)) = Ld.memIdx g := by
+    funext p
+    rw [hdec]
+    simp only [Layout.memIdx, hbox.1 (Ld.perm p)]
+  have hmemS : (fun p => decodeCoord Ls (Ls.logicalOff g) (Ls.perm p)) = Ls.memIdx g := by
+    funext p
+    rw [hdec]
+    rfl
+  have hdstSpatial : localSpatial Ls Ld (e * Ld.localLen + Ls.logicalOff g) = Ld.off g := by
+    simp only [localSpatial, hmod, hmemD]
+    rw [← Layout.off_eq_finColMajor_mem]
+  have hsrcSpatial : localSpatial Ls Ls (e * Ld.localLen + Ls.logicalOff g) = Ls.off g := by
+    simp only [localSpatial, hmod, hmemS]
+    rw [← Layout.off_eq_finColMajor_mem]
+  have hdst : localIndex Ls Ld extra (e * Ld.localLen + Ls.logicalOff g) =
+      e * Ld.localLen + Ld.off g := by
+    rw [localIndex_def, hdiv, hdstSpatial]
+  have hsrc : localIndex Ls Ls extra (e * Ld.localLen + Ls.logicalOff g) =
+      e * Ls.localLen + Ls.off g := by
+    rw [localIndex_def, hdiv, hsrcSpatial]
+  have hsymm : (localDstEquiv Ls Ld hbox extra).symm ⟨e * Ld.localLen + Ld.off g, hlt⟩ =
+      ⟨e * Ld.localLen + Ls.logicalOff g, hlinlt⟩ := by
+    rw [Equiv.symm_apply_eq]
+    refine Fin.ext ?_
+    simp only [localDstEquiv, Equiv.ofBijective_apply]
+    exact hdst.symm
+  rw [localTransposeAt, hsymm, hsrc]
+
 end PencilSpec
