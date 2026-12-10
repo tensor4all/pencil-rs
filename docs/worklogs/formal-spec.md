@@ -63,11 +63,10 @@
   `v4.37.0-rc2`):
   - `lake build` succeeded (4,261 jobs, exit 0) with no `declaration uses
     'sorry'` warnings.
-  - Zero `sorry`, `admit`, `implemented_by`, `native_decide`, `@[extern]`, or
-    custom `axiom` declarations under `spec/PencilSpec/`.
-  - All 34 public `theorem` and `lemma` declarations audited via `#print
-    axioms` depend only on standard axioms (`propext`, `Classical.choice`,
-    `Quot.sound`).
+  - Compiled Lean kernel environment audit across all 6 `PencilSpec` modules
+    verified all 708 declarations: zero custom axioms, `@[extern]`, user
+    `@[implemented_by]`, `sorryAx`, or other nonstandard axioms (only
+    `propext`, `Classical.choice`, `Quot.sound`).
 - **TLA+** (`./spec/tla/verify_tla.sh`, TLC2 `v1.8.0` on OpenJDK 25 locally
   and Temurin 21 in hosted `tla-models` CI):
   - All four 3-rank configurations (`P2pOverlap3Ranks.cfg`,

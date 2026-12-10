@@ -5,8 +5,10 @@ import PencilSpec.Spec
 
 Proves that the symmetric/antisymmetric embedding reduction
 (lengths `2(n - 1)`, `2(n + 1)`, `4n`, `8n`) satisfies `PencilSpec.r2r` for all
-8 `R2rKind` variants, and that all written and read indices stay pairwise
-disjoint and strictly within `0 ..< embeddingLen kind n`.
+8 `R2rKind` variants, that the separately enumerated write slots
+(`writtenIndices`) are pairwise disjoint and strictly within
+`0 ..< embeddingLen kind n`, and that every output read index (`outputBin`)
+is strictly within `0 ..< embeddingLen kind n`.
 -/
 
 namespace PencilSpec.Reductions

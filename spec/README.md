@@ -26,7 +26,8 @@ models, independent of the Rust Cargo workspace.
   extraction matches `PencilSpec.dht`.
 - `PencilSpec/Reductions/R2rViaC2c.lean`: proves symmetric/antisymmetric
   embedding + forward DFT matches `PencilSpec.r2r` for all 8 kinds, with
-  pairwise-disjoint in-bounds writes and in-bounds output reads.
+  pairwise-disjoint in-bounds checks over the enumerated write-slot list
+  (`writtenIndices`) and in-bounds output reads (`outputBin`).
 
 ### TLA+ (`tla/`)
 
@@ -40,8 +41,9 @@ models, independent of the Rust Cargo workspace.
 
 ## Verification
 
-Lean 4 (builds `PencilSpec`, checks zero `sorry` / `admit` / escape hatch, and
-audits `#print axioms` for every public theorem and lemma):
+Lean 4 (builds `PencilSpec` and audits the compiled Lean environment across
+every `PencilSpec` module for zero custom axioms, `@[extern]`,
+`@[implemented_by]`, `sorryAx`, or other nonstandard axioms):
 
 ```sh
 lake exe cache get

@@ -1,18 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")"
-
-echo "Checking Lean sources for forbidden escapes..."
-if grep -rnE '\bsorry\b|\badmit\b|implemented_by|native_decide|^[[:space:]]*axiom\b|@\[[^]]*extern' PencilSpec/; then
-  echo "error: forbidden Lean escape found in PencilSpec/" >&2
-  exit 1
-fi
+CDPATH='' cd -- "$(dirname -- "$0")"
 
 echo "Building PencilSpec..."
 BUILD_OUT="$(mktemp "${TMPDIR:-/tmp}/pencil-spec-build.XXXXXX")"
-AXIOMS_OUT="$(mktemp "${TMPDIR:-/tmp}/pencil-spec-axioms.XXXXXX")"
-trap 'rm -f "$BUILD_OUT" "$AXIOMS_OUT"' EXIT
+trap 'rm -f "$BUILD_OUT"' EXIT
 
 lake build 2>&1 | tee "$BUILD_OUT"
 if grep -q "declaration uses 'sorry'" "$BUILD_OUT"; then
@@ -20,74 +13,48 @@ if grep -q "declaration uses 'sorry'" "$BUILD_OUT"; then
   exit 1
 fi
 
-echo "Auditing axioms of all public theorems and lemmas..."
-python3 - <<'PY' | lake env lean --stdin > "$AXIOMS_OUT"
-import pathlib
-import re
-import sys
+echo "Auditing Lean environment across all PencilSpec modules..."
+lake env lean --stdin <<'LEAN'
+import PencilSpec
+import Lean
 
-root = pathlib.Path("PencilSpec")
-decls = []
-for path in sorted(root.rglob("*.lean")):
-    ns = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        m_ns = re.match(r"^\s*namespace\s+([A-Za-z0-9_.']+)\s*$", line)
-        if m_ns:
-            ns.append(m_ns.group(1))
-            continue
-        m_end = re.match(r"^\s*end\s+([A-Za-z0-9_.']+)\s*$", line)
-        if m_end and ns and ns[-1] == m_end.group(1):
-            ns.pop()
-            continue
-        m_decl = re.match(r"^(?:theorem|lemma)\s+([A-Za-z0-9_.']+)\b", line)
-        if m_decl:
-            prefix = ".".join(ns)
-            full = f"{prefix}.{m_decl.group(1)}" if prefix else m_decl.group(1)
-            decls.append(full)
+open Lean
 
-if not decls:
-    sys.exit("error: no public theorems or lemmas found in PencilSpec/")
+private def isInductiveCtorIdx (env : Environment) : Name → Bool
+  | .str parent "ctorIdx" =>
+      match env.find? parent with
+      | some (.inductInfo _) => true
+      | _ => false
+  | _ => false
 
-print("import PencilSpec")
-for name in decls:
-    print(f"#print axioms {name}")
-PY
-
-cat "$AXIOMS_OUT"
-
-AXIOMS_OUT="$AXIOMS_OUT" python3 - <<'PY'
-import os
-import pathlib
-import re
-import sys
-
-allowed = {"propext", "Classical.choice", "Quot.sound"}
-lines = [
-    line.strip()
-    for line in pathlib.Path(os.environ["AXIOMS_OUT"]).read_text(encoding="utf-8").splitlines()
-    if line.strip()
-]
-
-checked = 0
-for line in lines:
-    if line.startswith("warning:"):
-        sys.exit(f"error: unexpected Lean warning during axiom audit: {line}")
-    m_none = re.match(r"^'([^']+)' does not depend on any axioms$", line)
-    if m_none:
-        checked += 1
-        continue
-    m_some = re.match(r"^'([^']+)' depends on axioms: \[([^\]]*)\]$", line)
-    if not m_some:
-        sys.exit(f"error: unexpected Lean output line: {line}")
-    decl = m_some.group(1)
-    axioms = {a.strip() for a in m_some.group(2).split(",") if a.strip()}
-    extra = sorted(axioms - allowed)
-    if extra:
-        sys.exit(f"error: declaration {decl} depends on nonstandard axioms: {extra}")
-    checked += 1
-
-if checked == 0:
-    sys.exit("error: zero declarations were verified by #print axioms")
-
-print(f"Verified {checked} public theorems and lemmas; only standard axioms used.")
-PY
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let allowed : Std.HashSet Name :=
+    Std.HashSet.ofList [``propext, ``Classical.choice, ``Quot.sound]
+  let mut checked : Nat := 0
+  let mut modules : Nat := 0
+  for modIdx in [:env.header.moduleNames.size] do
+    let modName := env.header.moduleNames[modIdx]!
+    if modName == `PencilSpec || (`PencilSpec).isPrefixOf modName then
+      modules := modules + 1
+      let modData := env.header.moduleData[modIdx]!
+      for idx in [:modData.constNames.size] do
+        let name := modData.constNames[idx]!
+        let cinfo := modData.constants[idx]!
+        match cinfo with
+        | .axiomInfo _ =>
+            throwError "forbidden custom axiom in {modName}: {name}"
+        | _ => pure ()
+        if isExtern env name then
+          throwError "forbidden @[extern] declaration in {modName}: {name}"
+        if (Compiler.getImplementedBy? env name).isSome && !isInductiveCtorIdx env name then
+          throwError "forbidden @[implemented_by] declaration in {modName}: {name}"
+        let axioms ← collectAxioms name
+        for ax in axioms do
+          if !allowed.contains ax then
+            throwError "declaration {name} in {modName} depends on nonstandard axiom {ax}"
+        checked := checked + 1
+  if modules == 0 || checked == 0 then
+    throwError "zero declarations found in PencilSpec modules (modules={modules}, checked={checked})"
+  IO.println s!"Verified {checked} declarations across {modules} PencilSpec modules; zero custom axioms, extern/implemented_by, sorryAx, or nonstandard axioms."
+LEAN
