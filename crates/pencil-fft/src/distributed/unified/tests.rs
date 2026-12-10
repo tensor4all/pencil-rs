@@ -319,5 +319,175 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
             assert!((actual.re - expected.re).abs() < 1e-10);
             assert!((actual.im - expected.im).abs() < 1e-10);
         }
+
+        real_local_failures_are_agreed(&topology, rank);
+    }
+}
+
+/// Asserts the agreed outcome of a failure injected on rank 0 alone.
+fn expect_rank_zero_failure<T: std::fmt::Debug>(
+    result: Result<T, MpiFftError>,
+    rank: i32,
+    case: &str,
+) {
+    match result {
+        Err(MpiFftError::Fft(FftError::PreparationFailed)) => {
+            assert_eq!(
+                rank, 0,
+                "{case}: only the injected rank keeps the local error"
+            );
+        }
+        Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed)) => {
+            assert_ne!(
+                rank, 0,
+                "{case}: peers see the collective precondition failure"
+            );
+        }
+        other => panic!("{case}: unexpected result {other:?}"),
+    }
+}
+
+/// The real plans keep the two-phase agreement: one rank's preparation
+/// failure, and one rank's local stage failure on either side of the type
+/// change or of the spectrum check, fail every rank with the same split of
+/// errors, and the plan and workspace stay usable.
+fn real_local_failures_are_agreed(topology: &Arc<MpiTopology<1>>, rank: i32) {
+    let ranks = topology.process_grid()[0];
+    let extra = ExtraShape::scalar();
+    let run = MpiFftRunOptions::default();
+    // The real axis is the decomposed last axis, so the R2C real data moves
+    // before the boundary and every route has transverse stages.
+    let real_shape = [4, 3, 2 * ranks];
+    let complex_shape = [4, 3, ranks + 1];
+    let r2c = |options: &FftnOptions| {
+        MpiFftPlan::<f64, Complex<f64>, 3, 1>::rfftn(
+            Pencil::new_default(Arc::clone(topology), real_shape).expect("pencil"),
+            extra.clone(),
+            options,
+            DistributedLayout::default(),
+        )
+    };
+    let c2r = |options: &FftnOptions| {
+        MpiFftPlan::<Complex<f64>, f64, 3, 1>::irfftn(
+            Pencil::new_default(Arc::clone(topology), complex_shape).expect("pencil"),
+            extra.clone(),
+            options,
+            DistributedLayout::default(),
+        )
+    };
+    let full = FftnOptions::default().shape(Some(real_shape.to_vec()));
+    // Only the real axis: the boundary is the only local call, after the
+    // spectrum check of the C2R direction.
+    let only_real = FftnOptions::default()
+        .axes(vec![2])
+        .shape(Some(vec![2 * ranks]));
+
+    for options in [FftnOptions::default(), full.clone()] {
+        if rank == 0 {
+            inject_prepare_failure();
+        }
+        if options.shape.is_none() {
+            expect_rank_zero_failure(r2c(&options).map(|_| ()), rank, "R2C preparation");
+        } else {
+            expect_rank_zero_failure(c2r(&options).map(|_| ()), rank, "C2R preparation");
+        }
+    }
+
+    let plan = r2c(&FftnOptions::default()).expect("R2C plan");
+    let mut workspace = plan.allocate_workspace().expect("workspace");
+    let source =
+        PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), 1.0).expect("source");
+    let mut spectrum = PencilArray::from_elem(
+        plan.output_pencil().clone(),
+        extra.clone(),
+        Complex::new(0.0, 0.0),
+    )
+    .expect("spectrum");
+    let mut restored =
+        PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), 0.0).expect("restored");
+    for _ in 0..2 {
+        // The first local call is the boundary inside the layout-changing
+        // write, so the failing rank still commits the complex layout that
+        // the next transition expects.
+        if rank == 0 {
+            inject_stage_failure();
+        }
+        expect_rank_zero_failure(
+            plan.forward_into(&source, &mut spectrum, &mut workspace, &run),
+            rank,
+            "R2C forward",
+        );
+        plan.forward_into(&source, &mut spectrum, &mut workspace, &run)
+            .expect("a failed R2C forward leaves the plan usable");
+        // A rejected spectrum leaves NaN in the workspace. The first local
+        // call is then the last complex stage, and a failure there keeps this
+        // rank's stale NaN, which the transitions spread to the boundary. The
+        // run agrees the stage failure before the spectrum check, so it is
+        // reported instead of a spectrum the caller never passed.
+        let nan = PencilArray::from_elem(
+            plan.output_pencil().clone(),
+            extra.clone(),
+            Complex::new(f64::NAN, 0.0),
+        )
+        .expect("NaN spectrum");
+        assert!(matches!(
+            plan.inverse_into(&nan, &mut restored, &mut workspace, &run),
+            Err(MpiFftError::InvalidSpectrum)
+        ));
+        if rank == 0 {
+            inject_stage_failure();
+        }
+        expect_rank_zero_failure(
+            plan.inverse_into(&spectrum, &mut restored, &mut workspace, &run),
+            rank,
+            "R2C inverse",
+        );
+        plan.inverse_into(&spectrum, &mut restored, &mut workspace, &run)
+            .expect("a failed R2C inverse leaves the plan usable");
+        for value in restored.as_slice() {
+            assert!((value - 1.0).abs() < 1e-12);
+        }
+    }
+
+    for options in [full, only_real] {
+        let plan = c2r(&options).expect("C2R plan");
+        let mut workspace = plan.allocate_workspace().expect("workspace");
+        let mut real =
+            PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), 1.0).expect("real");
+        let mut half = PencilArray::from_elem(
+            plan.input_pencil().clone(),
+            extra.clone(),
+            Complex::new(0.0, 0.0),
+        )
+        .expect("half spectrum");
+        plan.inverse_into(&real, &mut half, &mut workspace, &run)
+            .expect("R2C direction of the C2R plan");
+        // The first local call is a transverse stage before the spectrum
+        // check, or the boundary after it when only the real axis runs.
+        if rank == 0 {
+            inject_stage_failure();
+        }
+        expect_rank_zero_failure(
+            plan.forward_into(&half, &mut real, &mut workspace, &run),
+            rank,
+            "C2R forward",
+        );
+        plan.forward_into(&half, &mut real, &mut workspace, &run)
+            .expect("a failed C2R forward leaves the plan usable");
+        for value in real.as_slice() {
+            assert!((value - 1.0).abs() < 1e-12);
+        }
+        // The first local call is the boundary inside the layout-changing
+        // write.
+        if rank == 0 {
+            inject_stage_failure();
+        }
+        expect_rank_zero_failure(
+            plan.inverse_into(&real, &mut half, &mut workspace, &run),
+            rank,
+            "C2R inverse",
+        );
+        plan.inverse_into(&real, &mut half, &mut workspace, &run)
+            .expect("a failed C2R inverse leaves the plan usable");
     }
 }

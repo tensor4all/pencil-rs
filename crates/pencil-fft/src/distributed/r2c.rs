@@ -5285,9 +5285,9 @@ where
             reduction_axis,
         );
         let plane_count = if real_len % 2 == 0 { 2 } else { 1 };
-        let relative = 128.0 * <R as crate::private::Sealed>::pencil_fft_epsilon_f64() * depth;
+        let (relative, inverse_absolute) = endpoint_tolerances::<R>(depth);
         let absolute = if normalize_inverse {
-            128.0 * <R as crate::private::Sealed>::pencil_fft_min_subnormal_f64() * depth
+            inverse_absolute
         } else {
             raw_absolute_threshold
         };
@@ -5388,7 +5388,19 @@ fn zero_accepted_boundary<R: FftReal, const N: usize, const M: usize>(
     Ok(())
 }
 
-fn normalization_depth<const N: usize>(
+/// The relative and the normalized absolute endpoint tolerances of a C2R
+/// boundary whose transverse inverse stages have `depth`.
+///
+/// The absolute tolerance holds for a normalized transverse inverse; an
+/// unnormalized one scales it by the transverse length product.
+pub(super) fn endpoint_tolerances<R: FftReal>(depth: f64) -> (f64, f64) {
+    (
+        128.0 * <R as crate::private::Sealed>::pencil_fft_epsilon_f64() * depth,
+        128.0 * <R as crate::private::Sealed>::pencil_fft_min_subnormal_f64() * depth,
+    )
+}
+
+pub(super) fn normalization_depth<const N: usize>(
     shape: [usize; N],
     selection: AxisSelection<N>,
     reduction_axis: usize,
@@ -5416,9 +5428,8 @@ fn raw_absolute_threshold_for_shape<R: FftReal, const N: usize>(
             }
         }
     }
-    let inverse_absolute = 128.0
-        * <R as crate::private::Sealed>::pencil_fft_min_subnormal_f64()
-        * normalization_depth(shape, selection, reduction_axis);
+    let (_, inverse_absolute) =
+        endpoint_tolerances::<R>(normalization_depth(shape, selection, reduction_axis));
     let raw_absolute = inverse_absolute * transverse;
     if raw_absolute.is_finite() && raw_absolute > 0.0 {
         Ok(raw_absolute)
