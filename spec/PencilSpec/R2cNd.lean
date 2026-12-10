@@ -28,8 +28,10 @@ open Complex Real Finset
 noncomputable def r2c (n : ℕ) (x : ℕ → ℝ) (k : ℕ) : ℂ :=
   dft n (fun j => (x j : ℂ)) k
 
-/-- Hermitian extension of a reduced half-spectrum of length `n / 2 + 1` to the
-full conjugate-symmetric spectrum of length `n`. -/
+/-- Hermitian extension of a reduced half-spectrum of length `n / 2 + 1` to
+length `n`. Leaves DC (`k = 0`) and even-length Nyquist (`k = n / 2`)
+untouched, so the result is conjugate-symmetric whenever those bins are real
+(as for `r2c n x`). -/
 noncomputable def c2rExtend (n : ℕ) (X : ℕ → ℂ) (k : ℕ) : ℂ :=
   if k < n / 2 + 1 then X k else starRingEnd ℂ (X (n - k))
 

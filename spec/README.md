@@ -40,8 +40,8 @@ models, independent of the Rust Cargo workspace.
 
 ## Verification
 
-Lean 4 (builds `PencilSpec`, checks zero `sorry` / escape hatch, and audits
-`#print axioms` for every public theorem):
+Lean 4 (builds `PencilSpec`, checks zero `sorry` / `admit` / escape hatch, and
+audits `#print axioms` for every public theorem and lemma):
 
 ```sh
 lake exe cache get

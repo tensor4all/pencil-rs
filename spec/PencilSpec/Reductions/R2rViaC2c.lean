@@ -391,7 +391,8 @@ theorem r2rViaC2c_eq_spec (kind : R2rKind) (n : ℕ) (x : ℕ → ℂ) (k : ℕ)
   | dstIII => exact r2r_dstIII n x k hn
   | dstIV => exact r2r_dstIV n x k hn
 
-/-- List of array slots written by `buildEmbedding`. -/
+/-- Explicitly enumerated list of array slots mirroring `buildEmbedding`'s
+write positions (maintained alongside `buildEmbedding`, not derived from it). -/
 def writtenIndices (kind : R2rKind) (n : ℕ) : List ℕ :=
   let L := embeddingLen kind n
   let pairs (ps : List ℕ) := ps.flatMap fun p => [p, L - p]
@@ -437,8 +438,8 @@ private lemma pairs_nodup_and_lt {L : ℕ} {ps : List ℕ}
     · have := hhalf p hp; omega
     · have := hpos p hp; have := hhalf p hp; omega
 
-/-- Every slot written by `buildEmbedding` is strictly below `embeddingLen kind n`
-and written at most once. -/
+/-- Every slot enumerated in `writtenIndices kind n` is strictly below
+`embeddingLen kind n` and appears at most once. -/
 theorem writtenIndices_nodup_and_in_bounds (kind : R2rKind) (n : ℕ) (hn : kind.ValidLen n) :
     (writtenIndices kind n).Nodup ∧ ∀ q ∈ writtenIndices kind n, q < embeddingLen kind n := by
   cases kind with

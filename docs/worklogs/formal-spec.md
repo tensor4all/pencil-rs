@@ -20,7 +20,8 @@
   - Algorithm-specific conformance proofs under `spec/PencilSpec/Reductions/`:
     `DhtViaC2c.lean` (single complex DFT + mirror extraction) and
     `R2rViaC2c.lean` (symmetric/antisymmetric embedding into a complex DFT,
-    plus pairwise-disjoint in-bounds writes and in-bounds output reads).
+    plus pairwise-disjoint in-bounds checks over the enumerated write-slot list
+    and in-bounds output reads).
   - Separating the mathematical specification from specific reductions lets
     Rust backends or reductions change without invalidating the specification
     layer.
@@ -34,12 +35,14 @@
   completion. Proving deadlock freedom under synchronous sends implies
   deadlock freedom under eager and buffered MPI implementations as well.
 - **Pinned, non-required CI workflow**: `.github/workflows/formal-spec.yml`
-  runs `lean-proofs` (Lean `v4.37.0-rc2` via `spec/lean-toolchain` and pinned
-  Mathlib in `spec/lake-manifest.json`) and `tla-models` (`tla2tools.jar`
-  `v1.8.0` verified by SHA-256) only when `spec/**` or that workflow changes
-  (plus `workflow_dispatch`). `.github/workflows/ci.yml` and the `main`
-  ruleset remain unchanged so ordinary Rust PRs pay zero formal-verification
-  CI overhead.
+  pins all GitHub Actions by commit SHA, installs `elan` `v4.5.0` from a
+  SHA-256-verified release archive (Lean `v4.37.0-rc2` via
+  `spec/lean-toolchain` and pinned Mathlib in `spec/lake-manifest.json`), and
+  verifies `tla2tools.jar` `v1.8.0` by SHA-256. It runs `lean-proofs` and
+  `tla-models` only when `spec/**` or that workflow changes (plus
+  `workflow_dispatch`), leaving `.github/workflows/ci.yml` and the `main`
+  ruleset unchanged so ordinary Rust PRs pay zero formal-verification CI
+  overhead.
 
 ## Alternatives Considered
 
@@ -57,22 +60,26 @@
 ## Verification Conclusions
 
 - **Lean 4** (`./spec/verify_lean.sh`, Lean `v4.37.0-rc2` with Mathlib
-  `v4.37.0-rc2`, run locally on `702a6fc` and in hosted `lean-proofs` CI):
-  - `lake build` succeeded (4,261 jobs, exit 0).
-  - Zero `sorry`, `implemented_by`, `native_decide`, or custom `axiom`
-    declarations under `spec/PencilSpec/`.
-  - All 29 public `theorem` declarations audited via `#print axioms` depend
-    only on standard axioms (`propext`, `Classical.choice`, `Quot.sound`).
+  `v4.37.0-rc2`):
+  - `lake build` succeeded (4,261 jobs, exit 0) with no `declaration uses
+    'sorry'` warnings.
+  - Zero `sorry`, `admit`, `implemented_by`, `native_decide`, `@[extern]`, or
+    custom `axiom` declarations under `spec/PencilSpec/`.
+  - All 34 public `theorem` and `lemma` declarations audited via `#print
+    axioms` depend only on standard axioms (`propext`, `Classical.choice`,
+    `Quot.sound`).
 - **TLA+** (`./spec/tla/verify_tla.sh`, TLC2 `v1.8.0` on OpenJDK 25 locally
   and Temurin 21 in hosted `tla-models` CI):
   - All four 3-rank configurations (`P2pOverlap3Ranks.cfg`,
     `P2pOverlap3RanksSkipSelf.cfg`, `P2pOverlap3RanksSparse.cfg`,
     `P2pOverlap3RanksIdleRank.cfg`) passed with zero errors (7,946 / 3,995 /
-    4,464 / 3,160 distinct states), verifying all 8 safety invariants, deadlock
-    freedom, and `EventuallyAllDone` under `WF_vars(Next)`.
+    4,464 / 3,160 distinct states), verifying all 9 safety invariants (including
+    `CallbackRanBeforeSendWait`), deadlock freedom, and `EventuallyAllDone`
+    under `WF_vars(Next)`.
   - Negative checks confirmed that skipping `WaitSends` on callback panic
-    violates `SendsDrainedBeforeFinalBarrier` in TLC (exit 12) and that a
-    missing `tla2tools.jar` exits non-zero.
+    violates `SendsDrainedBeforeFinalBarrier` (exit 12), skipping `RunCallback`
+    violates `CallbackRanBeforeSendWait` (exit 12), and a missing
+    `tla2tools.jar` exits non-zero.
 
 ## Remaining Constraints and Unverified Areas
 
@@ -82,11 +89,12 @@
 - **No mechanical Rust-to-spec link**: Correspondence between the Lean/TLA+
   definitions and Rust code (`crates/pencil-array`, `crates/pencil-fft`) is
   maintained by review and tests, not by code extraction or refinement proofs.
+- **Separately enumerated R2R write slots**: `writtenIndices` in
+  `spec/PencilSpec/Reductions/R2rViaC2c.lean` mirrors `buildEmbedding`'s write
+  positions as an explicit list rather than being derived mechanically from
+  `buildEmbedding`.
 - **Finite-state TLA+ scope**: TLC checks 3-rank configurations covering full,
   skip-self, asymmetric sparse, and idle-rank graphs; arbitrary rank counts
   and MPI process loss / communicator corruption are outside the model.
-- **Axiom audit selector**: `spec/verify_lean.sh` extracts `^theorem`
-  declarations for `#print axioms` (public helper `lemma` declarations in
-  `Spec.lean` are checked only by `lake build` and the forbidden-escape grep).
 - **Non-required CI**: `.github/workflows/formal-spec.yml` does not trigger
   on Rust-only PRs and is not a required check in the `main` ruleset.

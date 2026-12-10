@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")"
-
 TLA2TOOLS_JAR="${1:-${TLA2TOOLS_JAR:-}}"
 if [[ -z "$TLA2TOOLS_JAR" || ! -f "$TLA2TOOLS_JAR" ]]; then
   echo "error: pass path to tla2tools.jar as arg 1 or TLA2TOOLS_JAR env var" >&2
   exit 1
 fi
+TLA2TOOLS_JAR="$(cd "$(dirname "$TLA2TOOLS_JAR")" && pwd)/$(basename "$TLA2TOOLS_JAR")"
+
+cd "$(dirname "$0")"
 
 META_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tlc-meta.XXXXXX")"
 trap 'rm -rf "$META_DIR"' EXIT

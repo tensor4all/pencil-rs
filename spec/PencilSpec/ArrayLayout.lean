@@ -41,7 +41,7 @@ def partStart (length parts coord : ℕ) : ℕ := (length * coord) / parts
 /-- Exclusive end of the local range of rank `coord`. -/
 def partEnd (length parts coord : ℕ) : ℕ := (length * (coord + 1)) / parts
 
-/-- Number of indices owned by rank `coord`; empty when `length < parts`. -/
+/-- Number of indices owned by rank `coord`; some ranks have length `0` when `length < parts`. -/
 def partLen (length parts coord : ℕ) : ℕ := partEnd length parts coord - partStart length parts coord
 
 /-- The floor-rule boundary `⌊length * position / parts⌋` is monotone in

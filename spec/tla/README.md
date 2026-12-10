@@ -32,6 +32,7 @@ Invariants:
 - `NoCommOnPreflightFailure` (no `Irecv` or `Isend` is posted if any rank fails preflight or reservation)
 - `RecvPostedBeforeSend` (all `Irecv` requests are posted before any `Isend`)
 - `ReceiveBufferReadyBeforeCallback` (all receives complete before `RunCallback`)
+- `CallbackRanBeforeSendWait` (every rank records a callback outcome and matching status before entering `WaitSends`)
 - `SendsDrainedBeforeFinalBarrier` (all sends complete before the final status all-reduce and before `Done` / unwind)
 - `CollectiveOutcomeAgreement` (no split-brain where one rank returns `Ok` and another fails or panics)
 - `PreflightAndReservationPrecedence` (`preflight` failure takes precedence over `reserve` failure; local errors take precedence over peer errors)
@@ -44,7 +45,7 @@ Deadlock & liveness:
 ## Configurations
 
 - `P2pOverlap3Ranks.cfg`: 3 ranks, full all-to-all including self-messages (`SkipSelf = FALSE`, `EmptyPairs = {}`).
-- `P2pOverlap3RanksSkipSelf.cfg`: 3 ranks, `SkipSelf = TRUE` (in-place / self-skipped exchange).
+- `P2pOverlap3RanksSkipSelf.cfg`: 3 ranks, `SkipSelf = TRUE` (`execute_views_with_callback` self-skipped exchange; `execute_in_place_with_callback` passes `skip_self = false`).
 - `P2pOverlap3RanksSparse.cfg`: 3 ranks, asymmetric sparse communication graph (`AsymmetricSparseEmptyPairs`).
 - `P2pOverlap3RanksIdleRank.cfg`: 3 ranks where rank 2 has zero sends and zero receives (`IdleRankEmptyPairs`, modeling `length < parts`).
 

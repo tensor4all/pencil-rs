@@ -280,6 +280,13 @@ ReceiveBufferReadyBeforeCallback ==
             pc[r] \in {"RunCallback", "WaitSends", "EnterStatusBarrier", "Done"} =>
                 completedRecv[r] = RecvPeers(r)
 
+CallbackRanBeforeSendWait ==
+    (AllPreflightOk /\ AllReserveOk) =>
+        \A r \in Ranks :
+            pc[r] \in {"WaitSends", "EnterStatusBarrier", "Done"} =>
+                /\ cbOutcome[r] \in {"Ok", "Err", "Panic"}
+                /\ localStatus[r] = StatusCode(cbOutcome[r])
+
 SendsDrainedBeforeFinalBarrier ==
     (AllPreflightOk /\ AllReserveOk) =>
         \A r \in Ranks :
