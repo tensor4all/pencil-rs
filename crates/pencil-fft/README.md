@@ -30,22 +30,32 @@ batches, both transports and FFTW, but currently only out-of-place execution
 
 `MpiFftPlan<Tin, Tout, N, M>` is the unified distributed plan that replaces the
 per-family plans over time. It is built once from a canonical input pencil, an
-`ExtraShape`, the local backend's `FftnOptions` and a `DistributedLayout`, and it
-executes through `forward_into`/`inverse_into` with an `MpiFftWorkspace` and
-`MpiFftRunOptions`, returning an `MpiFftRunReport`. `FftNorm` and `FftnOptions`
+`ExtraShape`, the local backend's `FftnOptions` and a `DistributedLayout` by
+`fftn` (complex), `rfftn` (real to complex) or `irfftn` (standalone complex to
+real), and it executes through `forward_into`/`inverse_into` with an
+`MpiFftWorkspace` and `MpiFftRunOptions`, returning an `MpiFftRunReport`. `FftNorm` and `FftnOptions`
 are re-exported here, so using the plan needs no direct backend dependency.
 `FftnOptions::axes` indexes the logical spatial axes (`0..N`, negative from `N`,
 empty for all of them, extra axes never selected) and `FftnOptions::norm`
-normalizes every stage axis, so the whole transform carries the product of the
-per-axis factors; an unnormalized positive-sign transform is `inverse_into`
-with `FftNorm::Forward`. Plans whose input and output element types agree also
+normalizes each stage in its mathematical direction. With `FftNorm::Forward`,
+the positive-sign transform is unnormalized. Use `inverse_into` for `fftn` or
+`rfftn`, and `forward_into` for `irfftn`. Plans whose input and output element types agree also
 provide `forward_in_place` and `inverse_in_place` over an
 `MpiFftInPlaceArray` carrier. An in-place run never reads the out-of-place
 intermediate, so `allocate_in_place_workspace` leaves it out;
-`allocate_workspace` keeps it, and the in-place methods accept either. This
-first slice implements complex-to-complex
-transforms on the serial CPU backend only: a padded or cropped `shape` and any
-non-default run option return `MpiFftError::Unsupported`. The legacy `C2cPlan`,
+`allocate_workspace` keeps it, and the in-place methods accept either. In a
+real plan the last listed axis is the real axis. `rfftn` requires `shape = None`.
+`irfftn` requires `shape` to list the output lengths, with the real length `n`
+last. After the transverse inverse stages, the complex-to-real direction
+checks each extra batch's DC plane and even-length Nyquist plane across all
+ranks. It requires finite components and either the absolute imaginary bound
+or the relative L2 bound. A failure returns `MpiFftError::InvalidSpectrum`
+without changing the real output. An odd length greater than one has no
+constrained final bin. Real plans run out of place only, with
+`MpiFftWorkspace<Complex<R>, N, M, R>`.
+These slices implement complex-to-complex, real-to-complex and standalone
+complex-to-real transforms on the serial CPU backend only: a padded or cropped
+`shape` and any non-default run option return `MpiFftError::Unsupported`. The legacy `C2cPlan`,
 `R2cPlan`, `C2rPlan`, `R2rPlan`, `DhtPlan` and the mixed plans stay unchanged
 until they are removed, so both APIs can be used in one build.
 

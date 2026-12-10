@@ -73,12 +73,16 @@ output reduces the selected reduction axis to `n/2+1`.
 ## Unified distributed FFT plan
 
 `MpiFftPlan<Tin, Tout, N, M>` is the unified distributed plan that replaces the
-per-family legacy plans over time. One collective constructor takes the
-canonical input pencil, the exact `ExtraShape`, the local backend's n-axis
-options and the `DistributedLayout` policy. The tested form is the round-trip
-example on `MpiFftPlan` and on `MpiFftPlan::forward_in_place`, run under `mpiexec`:
-build the plan from the input pencil, allocate the workspace with
-`allocate_workspace` (or `allocate_in_place_workspace` for a carrier), then run
+per-family legacy plans over time. One collective constructor per family takes
+the canonical input pencil, the exact `ExtraShape`, the local backend's n-axis
+options and the `DistributedLayout` policy: `fftn` builds the complex plan
+(`Tin = Tout = Complex<R>`), `rfftn` the real-to-complex plan
+(`Tin = R, Tout = Complex<R>`) and `irfftn` the standalone complex-to-real plan
+(`Tin = Complex<R>, Tout = R`). The tested forms are the round-trip examples on
+`MpiFftPlan`, `MpiFftPlan::forward_in_place` and `MpiFftPlan::rfftn` and the
+constant-output example on `MpiFftPlan::irfftn`, run under `mpiexec`: build the
+plan from the input pencil, allocate the workspace with `allocate_workspace`
+(or `allocate_in_place_workspace` for a carrier), then run
 `forward_into`/`inverse_into` or `forward_in_place`/`inverse_in_place`.
 
 `pencil-fft` re-exports `FftNorm` and `FftnOptions` behind `distributed`, so a
@@ -86,16 +90,33 @@ caller needs no direct dependency on the local backend; the backend's
 real-to-real kinds are not re-exported because they collide with this crate's
 own kinds. `FftnOptions::axes` indexes the logical spatial axes `0..N`, where a
 negative value counts from `N` and an empty list means every spatial axis, as in
-the backend's NumPy default; extra axes are never transformed, a repeated or
-out-of-range axis is an error, and `FftnOptions::shape` must be `None` because
-no padding or cropping is supported. `FftnOptions::norm` is applied to every
-stage axis, so the whole transform carries the product of the per-axis factors:
-`Backward` (the default) leaves `forward_into` unnormalized and divides
-`inverse_into` by the transform lengths, `Forward` divides `forward_into` and
-leaves `inverse_into` unnormalized, and `Ortho` applies the reciprocal square
-root to both. There is no `backward` method: an unnormalized positive-sign
-transform is `inverse_into` with `FftNorm::Forward`, and a normalized one is
-`inverse_into` with `FftNorm::Backward`.
+the backend's NumPy default. Extra axes are never transformed. A repeated or
+out-of-range axis is an error. `fftn` and `rfftn` require `shape = None`.
+
+`FftnOptions::norm` applies to each selected axis in the mathematical transform
+direction. `Backward` divides the positive-sign transform by the product of
+the selected lengths, `Forward` divides the negative-sign transform, and
+`Ortho` divides both by the square root of that product. The positive-sign
+method is `inverse_into` for `fftn` and `rfftn`, but `forward_into` for
+`irfftn`. There is no `backward` method.
+
+In a real plan the last listed axis is the real axis (`N - 1` for an empty
+list). `rfftn` transforms it first and its output extent is `n / 2 + 1` for the
+real extent `n`; it takes no `shape`. `irfftn` requires `shape` with one output
+length per listed axis in the listed order: every transverse length equals its
+input extent, and the last one is the real length `n`, whose input extent must
+be `n / 2 + 1`, so the two real lengths of one half-spectrum extent stay
+distinct; a missing or malformed `shape` returns `MpiFftError::InvalidShape`
+and a padded or cropped one `MpiFftError::Unsupported`.
+
+After the transverse inverse stages and before writing real output, a
+complex-to-real run checks each extra batch's DC plane and, for even real
+lengths, Nyquist plane across all ranks. All components must be finite. Each
+plane must satisfy either the absolute imaginary bound or the relative L2
+bound. Otherwise every rank returns `MpiFftError::InvalidSpectrum` and the
+output is unchanged. The final bin is unconstrained for odd lengths greater
+than one. At length one, it is DC and is checked. Real plans run out of place
+only, with `MpiFftWorkspace<Complex<R>, N, M, R>`.
 
 Plans with equal input and output element types also provide
 `forward_in_place` and `inverse_in_place` over an `MpiFftInPlaceArray` carrier;
@@ -111,15 +132,17 @@ own operation word, so a rank-local rejection fails on every rank instead of
 hanging; every execution re-agrees the descriptor plus the run options before
 the first write.
 
-This slice implements complex-to-complex transforms on a plan-owned serial CPU
-engine only; any non-default `MpiFftRunOptions` returns
+These slices implement complex-to-complex, real-to-complex and standalone
+complex-to-real transforms on a plan-owned serial CPU engine only; any
+non-default `MpiFftRunOptions` returns
 `MpiFftError::Unsupported`. Local stages call `tenferro-fft` on a compact
-column-major rank-3 fold of the local buffer, so a logical rank above the
-backend's inline metadata rank stays allocation-free, and every stage is warmed
-once per direction and norm on plan-owned buffers during construction: the
-caller's first execution allocates no local-stage memory. The legacy plan
-families stay unchanged, so both APIs coexist in one build until the legacy
-types are removed.
+column-major rank-3 fold of the local buffer, so view metadata stays inline
+regardless of the logical rank. The constructor warms the local stages on
+plan-owned buffers. The allocation suite compares warmed calls with a
+zero-extent control, including at logical rank 9 and real length 1. The
+length-one warm-up uses a length-four transform first because the pinned
+backend's buffer pool drops released buffers of capacity one. The legacy
+plan families coexist with the unified plan.
 
 The local backend is pinned by git revision (`tenferro-fft`, `tenferro-cpu`,
 `tenferro-tensor` at `7dda5ce`) because the published `tenferro-fft` 0.13.0
@@ -1133,9 +1156,13 @@ for n in 1 4 6; do
     cargo test -p pencil-fft --features system --test distributed_mixed \
       --locked -- --nocapture --test-threads=1 || exit 1
   # The unified plan is checked against the legacy C2C plan on the same inputs,
-  # and its local stages are checked for shape-independent zero allocations.
+  # its real plans against analytic spectra and the InvalidSpectrum contract,
+  # and its local stages are checked for zero allocations.
   timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
     cargo test -p pencil-fft --features system --test distributed_unified_c2c \
+      --locked -- --nocapture --test-threads=1 || exit 1
+  timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
+    cargo test -p pencil-fft --features system --test distributed_unified_real \
       --locked -- --nocapture --test-threads=1 || exit 1
   timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
     cargo test -p pencil-fft --features system --test distributed_unified_no_alloc \

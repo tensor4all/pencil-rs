@@ -57,6 +57,11 @@ path = "tests/distributed_unified_c2c.rs"
 required-features = ["distributed"]
 
 [[test]]
+name = "distributed_unified_real"
+path = "tests/distributed_unified_real.rs"
+required-features = ["distributed"]
+
+[[test]]
 name = "distributed_unified_no_alloc"
 path = "tests/distributed_unified_no_alloc.rs"
 required-features = ["distributed"]

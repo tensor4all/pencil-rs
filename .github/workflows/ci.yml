@@ -275,7 +275,7 @@ jobs:
                 cargo test -p pencil-fft --features system --test distributed_c2c \
                   --profile ci --locked "$case" -- --exact --nocapture --test-threads=1
             done
-            for suite in distributed_unified_c2c distributed_unified_no_alloc; do
+            for suite in distributed_unified_c2c distributed_unified_real distributed_unified_no_alloc; do
               echo "== $suite: $n ranks =="
               timeout --foreground 240s mpiexec --oversubscribe -n "$n" \
                 cargo test -p pencil-fft --features system --test "$suite" \
