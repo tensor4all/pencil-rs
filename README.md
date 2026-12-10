@@ -73,12 +73,16 @@ output reduces the selected reduction axis to `n/2+1`.
 ## Unified distributed FFT plan
 
 `MpiFftPlan<Tin, Tout, N, M>` is the unified distributed plan that replaces the
-per-family legacy plans over time. One collective constructor takes the
-canonical input pencil, the exact `ExtraShape`, the local backend's n-axis
-options and the `DistributedLayout` policy. The tested form is the round-trip
-example on `MpiFftPlan` and on `MpiFftPlan::forward_in_place`, run under `mpiexec`:
-build the plan from the input pencil, allocate the workspace with
-`allocate_workspace` (or `allocate_in_place_workspace` for a carrier), then run
+per-family legacy plans over time. One collective constructor per family takes
+the canonical input pencil, the exact `ExtraShape`, the local backend's n-axis
+options and the `DistributedLayout` policy: `fftn` builds the complex plan
+(`Tin = Tout = Complex<R>`), `rfftn` the real-to-complex plan
+(`Tin = R, Tout = Complex<R>`) and `irfftn` the standalone complex-to-real plan
+(`Tin = Complex<R>, Tout = R`). The tested forms are the round-trip examples on
+`MpiFftPlan`, `MpiFftPlan::forward_in_place` and `MpiFftPlan::rfftn` and the
+constant-output example on `MpiFftPlan::irfftn`, run under `mpiexec`: build the
+plan from the input pencil, allocate the workspace with `allocate_workspace`
+(or `allocate_in_place_workspace` for a carrier), then run
 `forward_into`/`inverse_into` or `forward_in_place`/`inverse_in_place`.
 
 `pencil-fft` re-exports `FftNorm` and `FftnOptions` behind `distributed`, so a
@@ -97,6 +101,24 @@ root to both. There is no `backward` method: an unnormalized positive-sign
 transform is `inverse_into` with `FftNorm::Forward`, and a normalized one is
 `inverse_into` with `FftNorm::Backward`.
 
+In a real plan the last listed axis is the real axis (`N - 1` for an empty
+list). `rfftn` transforms it first and its output extent is `n / 2 + 1` for the
+real extent `n`; it takes no `shape`. `irfftn` requires `shape` with one output
+length per listed axis in the listed order: every transverse length equals its
+input extent, and the last one is the real length `n`, whose input extent must
+be `n / 2 + 1`, so the two real lengths of one half-spectrum extent stay
+distinct; a missing or malformed `shape` returns `MpiFftError::InvalidShape`
+and a padded or cropped one `MpiFftError::Unsupported`. The norm follows the
+backend's mathematical direction, so it applies to `inverse_into` of an R2C
+plan exactly as to `forward_into` of a C2R plan: `Backward` normalizes the
+complex-to-real direction by the product of the selected real lengths. Every
+complex-to-real run checks, on every rank and before the real output is
+written, that the DC bin and the Nyquist bin of an even real length are finite
+and real within the legacy C2R tolerance after the transverse inverse stages,
+and returns `MpiFftError::InvalidSpectrum` otherwise; the final bin of an odd
+length is not checked. Real plans run out of place only, and their workspace is
+`MpiFftWorkspace<Complex<R>, N, M, R>`.
+
 Plans with equal input and output element types also provide
 `forward_in_place` and `inverse_in_place` over an `MpiFftInPlaceArray` carrier;
 `allocate_workspace` also reserves the out-of-place intermediate, and
@@ -111,13 +133,16 @@ own operation word, so a rank-local rejection fails on every rank instead of
 hanging; every execution re-agrees the descriptor plus the run options before
 the first write.
 
-This slice implements complex-to-complex transforms on a plan-owned serial CPU
-engine only; any non-default `MpiFftRunOptions` returns
+These slices implement complex-to-complex, real-to-complex and standalone
+complex-to-real transforms on a plan-owned serial CPU engine only; any
+non-default `MpiFftRunOptions` returns
 `MpiFftError::Unsupported`. Local stages call `tenferro-fft` on a compact
 column-major rank-3 fold of the local buffer, so a logical rank above the
 backend's inline metadata rank stays allocation-free, and every stage is warmed
 once per direction and norm on plan-owned buffers during construction: the
-caller's first execution allocates no local-stage memory. The legacy plan
+caller's first execution allocates no local-stage memory. A real length of one
+is warmed after a length-four transform on the same engine, because the pinned
+backend's buffer pool drops a released buffer of capacity one. The legacy plan
 families stay unchanged, so both APIs coexist in one build until the legacy
 types are removed.
 
@@ -1133,9 +1158,13 @@ for n in 1 4 6; do
     cargo test -p pencil-fft --features system --test distributed_mixed \
       --locked -- --nocapture --test-threads=1 || exit 1
   # The unified plan is checked against the legacy C2C plan on the same inputs,
-  # and its local stages are checked for shape-independent zero allocations.
+  # its real plans against analytic spectra and the InvalidSpectrum contract,
+  # and its local stages are checked for zero allocations.
   timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
     cargo test -p pencil-fft --features system --test distributed_unified_c2c \
+      --locked -- --nocapture --test-threads=1 || exit 1
+  timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
+    cargo test -p pencil-fft --features system --test distributed_unified_real \
       --locked -- --nocapture --test-threads=1 || exit 1
   timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
     cargo test -p pencil-fft --features system --test distributed_unified_no_alloc \

@@ -172,3 +172,142 @@ The backend keeps five lines' worth of pooled scratch for one stage, so any
 multiple of the fold is a guess that can only be too small, and a cap below the
 requirement drops the slab on every release. The unlimited cap is the only size
 that does not depend on the backend's internal scratch choices.
+
+## Second slice: R2C and standalone C2R (E0 PR 2)
+
+Date: 2026-12-10. Branch `e0-real-235` from `dev` at `26feba7`. Scope: the
+CPU real-to-complex plan `MpiFftPlan::<R, Complex<R>, N, M>::rfftn` and the
+standalone complex-to-real plan `MpiFftPlan::<Complex<R>, R, N, M>::irfftn`,
+both out of place. FFTW, R2R/DHT, collections, timing, overlap and the
+benchmark switch stay in later slices.
+
+### Route
+
+- **One route shape.** The core keeps the complex plan's route in construction
+  order (canonical input, initial transition, one stage per axis, a transition
+  between stages) and adds a private `Option<RealBoundary>`. The boundary is the
+  one stage that changes the element type: stage 0 of an R2C plan and the last
+  stage of a C2R plan. Every stage's layout and fold describe its complex side,
+  so every transition between stages is complex and the complex plan's
+  transitions, workspace and agreement code run unchanged. No second pair of
+  R2C/C2R engines exists; the four executions are the complex walks with the
+  boundary at one end.
+- **Route construction.** Both families call `build_c2c_route_ordered`. R2C
+  lists the real axis first and the other axes in ascending order, builds that
+  route on the real shape to localize the real axis, then builds the same route
+  on the complex shape and replaces stage 0's source with the real input. C2R
+  lists the transverse axes in descending order and the real axis last on the
+  canonical complex input, and the real side keeps the last layout's
+  decomposition and permutation on the real shape (`Pencil::new_permuted`). The
+  preparation checks both sides of the boundary: equal decomposition and
+  permutation, the real axis local, and folds `[leading, n, trailing]` and
+  `[leading, n / 2 + 1, trailing]`. The tests compare both output layouts with
+  the legacy `R2cPlan` and `C2rPlan` built with the same reduction axis.
+- **Real staging.** Only an R2C plan whose real axis moves before its transform
+  has real layouts to move. Its initial transition is built with the real
+  buffer lengths (`build_transitions`' existing real-transition count), and its
+  workspace holds a real `ManyPencilArray` and real transpose buffers. When the
+  real axis is already local in the caller's layout, the boundary reads the
+  caller's slice and writes `dst` directly. A C2R plan's real side never moves:
+  its boundary writes `dst` and reads `src` directly.
+- **Workspace.** `MpiFftWorkspace<T, N, M, R = T>` gained a defaulted real type,
+  so `MpiFftWorkspace<Complex<R>, N, M>` still names the complex workspace and
+  the real plans return `MpiFftWorkspace<Complex<R>, N, M, R>`. It also holds the
+  `EndpointStatistics` chunk buffers of the spectrum check, reset at every call,
+  so a check allocates nothing per call.
+- **Shared code.** `fftn`, `rfftn` and `irfftn` share `build_core`, which
+  resolves the options, agrees the descriptor, builds the route, prepares and
+  warms the stages through a family-specific warm-up function, and builds the
+  transitions. The out-of-place preflight and the copy and staged-write helpers
+  became free functions used by the complex and the real executions.
+
+### Options, norms and agreement
+
+- The last listed axis is the real axis, `N - 1` for an empty list. `rfftn`
+  rejects any `shape`. `irfftn` requires one output length per listed axis in
+  the listed order, each transverse length equal to its input extent and the
+  real length `n` last with `n / 2 + 1` equal to the input extent; a missing,
+  short or zero-length `shape` is the new `MpiFftError::InvalidShape`, padding
+  or cropping is `Unsupported`.
+- The norm follows the mathematical direction: real to complex runs `rfft` on
+  the boundary and `fft` on the complex stages, complex to real runs `ifft` and
+  `irfft` with `FftOptions::n(Some(n))`, all with the plan's `FftNorm`. So
+  `Backward` normalizes R2C `inverse_into` and C2R `forward_into` by the product
+  of the selected real lengths.
+- The descriptor now also carries the two value kinds per family, the real axis
+  and the real length, so the two real lengths of one half-spectrum extent, a
+  different real axis or a different family are descriptor mismatches. The
+  complex plan writes zero for both real words. The operation words are the
+  complex plan's; the value-kind words keep the families apart.
+- Option resolution is agreed by one `collective_valid` before the descriptor,
+  the route by `agree_result`, the preparation under word 139.
+
+### Spectrum check
+
+Both complex-to-real runs agree the stage outcome first, so no rank inspects
+values a failed local stage left behind while its peers wait in a reduction,
+then reuse `EndpointStatistics::reduce_chunks` and
+`for_each_boundary_endpoint_ref` on the complex side of the boundary: DC on
+every line, Nyquist only for an even `n`, the final odd bin unchecked. The
+relative bound and the normalized absolute bound come from the legacy formulas
+through the new `r2c::endpoint_tolerances`, which the legacy check now also
+calls. The absolute bound follows the transverse inverse's normalization: the
+legacy normalized bound for `Backward`, times the transverse length product for
+`Forward`, times its square root for `Ortho`. A rejection returns
+`InvalidSpectrum` on every rank before anything writes the real side, so `dst`
+keeps its values and `src` is never written.
+
+### Allocation
+
+The pinned backend's pool drops a released buffer of capacity one, which is the
+per-line real slab of a real length of one (A4 recorded this in
+`docs/worklogs/tenferro-fft-acceptance.md`). The warm-up therefore runs a
+length-4 `rfft_into` and `irfft_into` on the same engine before warming the
+length-one boundary, and the best-fit checkout then lends the larger, retained
+slabs to the length-one lines.
+
+`tests/distributed_unified_no_alloc.rs` measures each direction on a fresh plan
+against a control with the same extra rank and a zero extent, which runs the
+same agreements and transitions without a local stage. Counts are
+`[first, second, third]` tracked allocations of one call:
+
+| case | direction | rank-9 extra | zero-extent control |
+| --- | --- | --- | --- |
+| `[1, 4, 2r]`, axes `[0]`, `n = 1` | each of the four | `[3, 3, 3]` | `[3, 3, 3]` |
+| `[3, 4, 6r]`, axes `[0, 1, 2]`, `n = 6r` | R2C forward, inverse | `[17, 17, 17]` | `[17, 17, 17]` |
+| `[3, 4, 6r]`, axes `[0, 1, 2]`, `n = 6r` | C2R forward, inverse | `[10, 10, 10]` | `[10, 10, 10]` |
+
+`r` is the rank count. Every rank printed these counts at 1, 4 and 6 ranks. With the seed removed, the length-one R2C
+forward counts `[4, 4, 4]` against the control's `[3, 3, 3]`: it allocates on
+every call, and only the control shows it because first equals steady. The T0
+live-bytes and runtime gates belong to E0 PR 4 and were not measured here.
+
+Environment: this worktree, `cargo 1.100.1` / `rustc 1.100.1`, Open MPI 5.0.10
+with `mpiexec --oversubscribe`, `--test-threads=1`, debug profile.
+
+### Verification
+
+- `tests/distributed_unified_real.rs` checks both families against a direct
+  negative-sign DFT of an analytic signal through logical global indices at the
+  three norms, for both transports and memory layouts: the default real axis,
+  a negative local real axis, a real axis that is neither the smallest nor the
+  largest selected, only the real axis (local or decomposed), two decomposed
+  axes with `n` of 1, 2, 5 and 6, a zero extra count, ranks without data, and
+  four spatial axes. It also checks the spectrum contract of both
+  constructions: accepted relative noise, one rank's out-of-tolerance and NaN
+  bin rejected on every rank with the output sentinel kept, a clean rerun on the
+  same workspace, the unchecked odd final bin, and the absolute bound in input
+  units at every norm. It ends with the option and descriptor agreements.
+- `distributed::unified::tests::collective_agreement_rank_asymmetry_and_in_place_poison`
+  now also injects one rank's preparation failure into both constructors and
+  one rank's stage failure into each of the four executions, including a stage
+  before the spectrum check whose stale NaN would otherwise surface as
+  `InvalidSpectrum`.
+- A mutation script, `target/audit/e0-real-235/mutate.py` (local, not
+  committed), confirmed that the suites fail when the check is skipped, its
+  verdict is not reset, the C2R stage direction or the C2R norm is wrong, any of
+  the three absolute-bound factors is wrong, or the agreement before the check
+  is removed.
+
+Formal reference: `spec/PencilSpec/R2cNd.lean` states the R2C/C2R guarantees of
+the model. It is not a proof of this Rust implementation.
