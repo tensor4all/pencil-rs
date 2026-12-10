@@ -657,4 +657,161 @@ theorem sendSeg_lt_sendLen {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin
   unfold sendSegStart
   omega
 
+/-! ## Theorem 4: end-to-end value preservation -/
+
+/-- `pack_source_regions` at the sender: the value the send buffer holds for peer `k`,
+trailing index `e` and payload slot `s`, which is the sender's storage of the coordinate
+that slot decodes to in the send region. -/
+def packedSlot {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M) (cS : Fin M → ℕ)
+    (k e s : ℕ) (src : (Fin M → ℕ) → ℕ → α) : α :=
+  src cS (e * (PS.layout cS).localLen +
+    (PS.layout cS).off (Region.payloadCoord (sendRegion PS PD t cS k) s))
+
+/-- `exchange_payloads` plus `unpack_destination` at the receiver: rank `c` reads peer `j`'s
+block and unpacks payload slot `s`. The sender is `c[t := j]`, which packed those very bytes
+because the send and receive regions are the same rectangle (theorem 2). -/
+def recvSlot {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
+    (j e s : ℕ) (src : (Fin M → ℕ) → ℕ → α) : α :=
+  packedSlot PS PD t (Function.update c t j) (c t) e s src
+
+/-- The sender's send region for the peer that sends to rank `c` on `j` is the receiver's
+receive region. -/
+theorem sendRegion_of_recv {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
+    (j : ℕ) :
+    sendRegion PS PD t (Function.update c t j) (c t) = recvRegion PS PD t c j := by
+  rw [sendRegion_eq_recvRegion]
+  simp only [Function.update_idem, Function.update_self, Function.update_eq_self]
+
+/-- **Theorem 4: end-to-end value preservation.** For a coordinate of the receive region of
+peer `j` and a trailing index `e`, the value that reaches the receiver from that peer is the
+sender's storage of the same coordinate, at the sender's own slot
+`e * localLen + off layoutS g`. The sender is `c[t := j]`; nothing about the exchange is
+assumed beyond theorem 2. -/
+theorem recvSlot_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
+    (j e : ℕ) (src : (Fin M → ℕ) → ℕ → α) (g : Fin N → ℕ)
+    (hg : g ∈ (recvRegion PS PD t c j).toSet) :
+    recvSlot PS PD t c j e (Region.payload (recvRegion PS PD t c j) g) src =
+      src (Function.update c t j) (e * (PS.layout (Function.update c t j)).localLen +
+        (PS.layout (Function.update c t j)).off g) := by
+  unfold recvSlot packedSlot
+  rw [sendRegion_of_recv, Region.payloadCoord_payload _ _ hg]
+
+/-- The `skip_self` path (`copy_self_region`) writes the same value: for the peer that is
+this rank, the sender `c[t := c t]` is the rank itself, so the direct copy and the
+pack/exchange/unpack path agree. -/
+theorem selfRegion_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
+    (c : Fin M → ℕ) (e : ℕ) (src : (Fin M → ℕ) → ℕ → α) (g : Fin N → ℕ) (hg : g ∈ (recvRegion PS PD t c (c t)).toSet) :
+    recvSlot PS PD t c (c t) e (Region.payload (recvRegion PS PD t c (c t)) g) src =
+      src c (e * (PS.layout c).localLen + (PS.layout c).off g) := by
+  rw [recvSlot_value PS PD t c (c t) e src g hg, Function.update_eq_self]
+
+/-- The unique writer of a destination slot, as `unpack_write_unique` names it. -/
+noncomputable def unpackWriter {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
+    (h : DecompChange PS PD t) (c : Fin M → ℕ) (hc : PD.Valid c) (extra i : ℕ) (hi : i < (PD.layout c).localLen * extra) :
+    Fin (PS.parts t) × Fin extra × (Fin N → ℕ) :=
+  Classical.choose (unpack_write_unique PS PD t h c hc extra hi)
+
+/-- The writer `unpackWriter` names really writes that slot from a receive region. -/
+theorem unpackWriter_spec {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
+    (h : DecompChange PS PD t) (c : Fin M → ℕ) (hc : PD.Valid c) (extra i : ℕ)
+    (hi : i < (PD.layout c).localLen * extra) :
+    (unpackWriter PS PD t h c hc extra i hi).2.2 ∈
+        (recvRegion PS PD t c (unpackWriter PS PD t h c hc extra i hi).1).toSet ∧
+      i = dstSlot PD c (unpackWriter PS PD t h c hc extra i hi).2.1
+        (unpackWriter PS PD t h c hc extra i hi).2.2 :=
+  (Classical.choose_spec (unpack_write_unique PS PD t h c hc extra hi)).1
+
+/-- The destination storage of rank `c` after `unpack_destination`, at a slot inside the
+written range: `unpack_write_unique` names the single writer of the slot, and the value is
+the one that writer unpacks. -/
+noncomputable def unpackedStorage {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
+    (h : DecompChange PS PD t) (c : Fin M → ℕ) (hc : PD.Valid c) (extra i : ℕ)
+    (hi : i < (PD.layout c).localLen * extra)
+    (src : (Fin M → ℕ) → ℕ → α) : α :=
+  let w := unpackWriter PS PD t h c hc extra i hi
+  recvSlot PS PD t c w.1 (w.2.1 : ℕ) (Region.payload (recvRegion PS PD t c w.1) w.2.2) src
+
+/-- **Theorem 4, storage form.** The destination storage slot `e * localLen + off layoutD g`
+of rank `c` holds the source value at the sender's slot `e * localLen + off layoutS g`,
+where the sender is the rank owning `g` on the peer `j` side, that is `c[t := j]`. -/
+theorem distributedTranspose_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
+    (h : DecompChange PS PD t) (c : Fin M → ℕ) (hc : PD.Valid c) (extra : ℕ)
+    (src : (Fin M → ℕ) → ℕ → α) (e : ℕ) (he : e < extra) (g : Fin N → ℕ)
+    (j : Fin (PS.parts t)) (hj : g ∈ (recvRegion PS PD t c j).toSet)
+    (hlt : dstSlot PD c e g < (PD.layout c).localLen * extra) :
+    unpackedStorage PS PD t h c hc extra (dstSlot PD c e g) hlt src =
+      src (Function.update c t j) (e * (PS.layout (Function.update c t j)).localLen +
+        (PS.layout (Function.update c t j)).off g) := by
+  have hwriter : (j, (⟨e, he⟩ : Fin extra), g) =
+      unpackWriter PS PD t h c hc extra (dstSlot PD c e g) hlt := by
+    refine (unpack_write_unique PS PD t h c hc extra hlt).unique ⟨hj, rfl⟩
+      (unpackWriter_spec PS PD t h c hc extra _ hlt)
+  unfold unpackedStorage
+  rw [← hwriter]
+  show recvSlot PS PD t c j e (Region.payload (recvRegion PS PD t c j) g) src = _
+  exact recvSlot_value PS PD t c j e src g hj
+
+/-- The destination slot bound that `distributedTranspose_value` needs, discharged from the
+`extra` index bound and the box: `unpack_destination` never leaves the written range. -/
+theorem dstSlot_lt {N M : ℕ} (PD : Pencil N M) (c : Fin M → ℕ) {g : Fin N → ℕ}
+    (hg : g ∈ (PD.box c).toSet) {e extra : ℕ} (he : e < extra) :
+    dstSlot PD c e g < (PD.layout c).localLen * extra := by
+  have hoff : (PD.layout c).off g < (PD.layout c).localLen :=
+    Layout.off_lt_localLen (PD.layout c) g hg
+  unfold dstSlot
+  calc e * (PD.layout c).localLen + (PD.layout c).off g
+      < e * (PD.layout c).localLen + (PD.layout c).localLen := Nat.add_lt_add_left hoff _
+    _ = (e + 1) * (PD.layout c).localLen := (Nat.succ_mul _ _).symm
+    _ ≤ extra * (PD.layout c).localLen := Nat.mul_le_mul_right _ (Nat.succ_le_of_lt he)
+    _ = (PD.layout c).localLen * extra := Nat.mul_comm _ _
+
+/-- The receive region that holds `g` names the source's owner on the changed axis: the
+sender of the exchange is the rank that owns `g` in the source. -/
+theorem recvRegion_peer_eq_owner {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
+    (h : DecompChange PS PD t) {g : Fin N → ℕ} (hg : ∀ a, g a < PS.globalShape a)
+    {cS cD : Fin M → ℕ} (hS : PS.Owns g cS) (hD : PD.Owns g cD) {j : Fin (PS.parts t)}
+    (hj : g ∈ (recvRegion PS PD t cD j).toSet) : j.val = cS t := by
+  have hvalid : PS.Valid (Function.update cD t j.val) := by
+    intro t'
+    rcases eq_or_ne t' t with rfl | hne
+    · rw [Function.update_self]
+      exact j.isLt
+    · rw [Function.update_of_ne hne, h.parts]
+      exact hD.1 t'
+  have hown : PS.Owns g (Function.update cD t j.val) :=
+    ⟨hvalid, ((Region.mem_inter_iff _ _ _).mp hj).1⟩
+  have heq : cS = Function.update cD t j.val :=
+    (Pencil.owns_existsUnique PS g hg).unique hS hown
+  have := congrFun heq t
+  rw [Function.update_self] at this
+  exact this.symm
+
+/-- The sender the exchange names is the source's owner. -/
+theorem owner_eq_update {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (h : DecompChange PS PD t)
+    {g : Fin N → ℕ} (hg : ∀ a, g a < PS.globalShape a) {cS cD : Fin M → ℕ}
+    (hS : PS.Owns g cS) (hD : PD.Owns g cD) : cS = Function.update cD t (cS t) := by
+  have hagree := Pencil.owns_agree_off_changed PS PD g h.shape h.parts h.off hg hS hD
+  funext t'
+  rcases eq_or_ne t' t with rfl | ht'
+  · rw [Function.update_self]
+  · rw [Function.update_of_ne ht', hagree t' ht']
+
+/-- **Theorem 4: end-to-end value preservation across ranks.** For every in-bounds global
+coordinate `g`, destination owner `cD`, source owner `cS` and trailing index `e < extra`, the
+destination storage slot `e * localLen + off layoutD g` of `cD` holds the value of the source
+storage slot `e * localLen + off layoutS g` of `cS`. `unpack_write_unique` gives the
+exactly-once half, `recvRegion_peer_eq_owner` identifies the sender, and the value itself is
+`distributedTranspose_value`. -/
+theorem distributedTranspose_owner_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
+    (h : DecompChange PS PD t) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α)
+    {g : Fin N → ℕ} (hg : ∀ a, g a < PS.globalShape a) {cS cD : Fin M → ℕ}
+    (hS : PS.Owns g cS) (hD : PD.Owns g cD) (e : ℕ) (he : e < extra)
+    (j : Fin (PS.parts t)) (hj : g ∈ (recvRegion PS PD t cD j).toSet)
+    (hlt : dstSlot PD cD e g < (PD.layout cD).localLen * extra) :
+    unpackedStorage PS PD t h cD hD.1 extra (dstSlot PD cD e g) hlt src =
+      src cS (e * (PS.layout cS).localLen + (PS.layout cS).off g) := by
+  rw [distributedTranspose_value PS PD t h cD hD.1 extra src e he g j hj hlt,
+    recvRegion_peer_eq_owner PS PD t h hg hS hD hj, owner_eq_update PS PD t h hg hS hD]
+  simp only [Function.update_self]
+
 end PencilSpec
