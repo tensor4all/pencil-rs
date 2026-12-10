@@ -16,7 +16,12 @@
     R2C/C2R inversion for even and odd lengths, and N-D axis separability), and
     `spec/PencilSpec/ArrayLayout.lean` (floor-rule partitioning, column-major
     offset/decode bijection, and transpose interval-intersection routing and
-    conservation).
+    conservation), and `spec/PencilSpec/Transpose.lean` plus
+    `spec/PencilSpec/TransposeDistributed.lean` (value-level correctness of the
+    local and the distributed transpose: the layout offset bijection, the
+    permutation loop of `execute_views`, the send/receive region agreement, the
+    disjointness and exactly-once write claims, and the end-to-end value
+    preservation across ranks).
   - Algorithm-specific conformance proofs under `spec/PencilSpec/Reductions/`:
     `DhtViaC2c.lean` (single complex DFT + mirror extraction) and
     `R2rViaC2c.lean` (symmetric/antisymmetric embedding into a complex DFT,
@@ -61,14 +66,31 @@
 
 - **Lean 4** (`./spec/verify_lean.sh`, Lean `v4.37.0-rc2` with Mathlib
   `v4.37.0-rc2`):
-  - `lake build` succeeded (4,261 jobs, exit 0) with no `declaration uses
+  - `lake build` succeeded (4,265 jobs, exit 0) with no `declaration uses
     'sorry'` warnings.
-  - Every one of the 708 declarations in the 6 `PencilSpec` modules depends
+  - Every one of the 944 declarations in the 8 `PencilSpec` modules depends
     only on `propext`, `Classical.choice` and `Quot.sound`, so none uses
     `sorry` (`sorryAx`), `native_decide` (which adds an axiom of its own) or a
     custom axiom. `@[implemented_by]` and `@[extern]` are not checked: they
     change compiled code only, and reach a proof only through native
     evaluation, which needs such an axiom.
+  - Value-level transpose correctness (issue #257). The local transpose proves
+    the storage offset is a bijection from the local box onto
+    `0 ..< local_len` (`off_bijOn`), that `logical_offsets`'s destination map is
+    a bijection on the written range so every destination slot is written
+    exactly once (`localIndex_bijective`), and that every in-box coordinate's
+    destination slot receives its own source value (`localTranspose_value`). The
+    distributed transpose proves the send and receive regions of one peer are
+    the same rectangle (`sendRegion_eq_recvRegion`), that the receive regions
+    partition the destination box and every destination storage slot has a
+    unique writer (`recvRegion_existsUnique`, `unpack_write_unique`), that the
+    peer segments are disjoint and inside the workspace (`sendSeg_disjoint`,
+    `sendSeg_lt_sendLen`), and the end-to-end claim
+    `distributedTranspose_owner_value`: the destination slot
+    `e * localLen + off layoutD g` of the destination owner holds the source
+    value at `e * localLen + off layoutS g` of the source owner, for every
+    in-bounds global coordinate and trailing index. The `skip_self` path is
+    covered by `selfRegion_value`.
 - **TLA+** (`./spec/tla/verify_tla.sh`, TLC2 `v1.8.0` on OpenJDK 25 locally
   and Temurin 21 in hosted `tla-models` CI):
   - All four 3-rank configurations (`P2pOverlap3Ranks.cfg`,
@@ -87,6 +109,12 @@
 - **Exact real/complex arithmetic**: Lean proofs operate over exact `ℝ` and
   `ℂ`; IEEE-754 floating-point rounding, overflow, and backend accuracy remain
   covered by Rust unit/integration tests and the FFTW reference oracle.
+- **Transpose pack and unpack are modeled by their semantics**: `pack`,
+  `exchange` and `unpack` are specified as which payload slot holds which
+  storage value (`copy_region_payload`'s payload order, `transfer_region_regions`'s
+  segments), not by the `advance_region` odometer. Proving that the odometer
+  walk visits those slots in that order is not attempted; it stays covered by
+  the Rust tests.
 - **No mechanical Rust-to-spec link**: Correspondence between the Lean/TLA+
   definitions and Rust code (`crates/pencil-array`, `crates/pencil-fft`) is
   maintained by review and tests, not by code extraction or refinement proofs.
