@@ -75,14 +75,11 @@ output reduces the selected reduction axis to `n/2+1`.
 `MpiFftPlan<Tin, Tout, N, M>` is the unified distributed plan that replaces the
 per-family legacy plans over time. One collective constructor takes the
 canonical input pencil, the exact `ExtraShape`, the local backend's n-axis
-options and the `DistributedLayout` policy:
-
-```text
-let options = FftnOptions::default().axes(vec![0, -1]).norm(FftNorm::Ortho);
-MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::fftn(input, extra, &options, layout)
-plan.forward_into(&source, &mut destination, &mut workspace, &run)?;
-plan.inverse_in_place(&mut carrier, &mut workspace, &run)?;
-```
+options and the `DistributedLayout` policy. The tested form is the round-trip
+example on `MpiFftPlan` and on `MpiFftPlan::forward_in_place`, run under `mpiexec`:
+build the plan from the input pencil, allocate the workspace with
+`allocate_workspace` (or `allocate_in_place_workspace` for a carrier), then run
+`forward_into`/`inverse_into` or `forward_in_place`/`inverse_in_place`.
 
 `pencil-fft` re-exports `FftNorm` and `FftnOptions` behind `distributed`, so a
 caller needs no direct dependency on the local backend; the backend's
