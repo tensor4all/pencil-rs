@@ -91,12 +91,13 @@ fn compare<S: TestReal>(
     for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
         let expected_re = S::to_value(expected.re) / divisor;
         let expected_im = S::to_value(expected.im) / divisor;
-        let difference = (S::to_value(actual.re) - expected_re)
-            .abs()
-            .max((S::to_value(actual.im) - expected_im).abs());
+        // Each part is compared alone, so a NaN in one does not hide behind the
+        // other's error.
+        let difference_re = (S::to_value(actual.re) - expected_re).abs();
+        let difference_im = (S::to_value(actual.im) - expected_im).abs();
         assert!(
-            difference <= tolerance,
-            "{case}: element {index} differs by {difference:e} (tolerance {tolerance:e})"
+            difference_re <= tolerance && difference_im <= tolerance,
+            "{case}: element {index} differs by ({difference_re:e}, {difference_im:e}) (tolerance {tolerance:e})"
         );
     }
 }
