@@ -40,24 +40,20 @@ models, independent of the Rust Cargo workspace.
 
 ## Verification
 
-Lean 4:
+Lean 4 (builds `PencilSpec`, checks zero `sorry` / escape hatch, and audits
+`#print axioms` for every public theorem):
 
 ```sh
 lake exe cache get
-lake build
+./verify_lean.sh
 ```
 
 TLA+ (requires Java and `tla2tools.jar`):
 
 ```sh
-cd tla
-for cfg in \
-  P2pOverlap3Ranks.cfg \
-  P2pOverlap3RanksSkipSelf.cfg \
-  P2pOverlap3RanksSparse.cfg \
-  P2pOverlap3RanksIdleRank.cfg; do
-  java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC \
-    -cleanup -metadir /tmp/tlc-meta -workers auto \
-    -config "$cfg" P2pOverlapProtocol.tla
-done
+./tla/verify_tla.sh /path/to/tla2tools.jar
 ```
+
+CI runs both checks in `.github/workflows/formal-spec.yml` (`lean-proofs` and
+`tla-models`) on changes to `spec/**` or the workflow file and on manual
+dispatch.

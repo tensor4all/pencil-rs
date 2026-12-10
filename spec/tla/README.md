@@ -50,17 +50,8 @@ Deadlock & liveness:
 
 ## Running TLC
 
-Requires Java and `tla2tools.jar`:
+Requires Java and `tla2tools.jar` (CI pins `v1.8.0`):
 
 ```sh
-cd spec/tla
-for cfg in \
-  P2pOverlap3Ranks.cfg \
-  P2pOverlap3RanksSkipSelf.cfg \
-  P2pOverlap3RanksSparse.cfg \
-  P2pOverlap3RanksIdleRank.cfg; do
-  java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC \
-    -cleanup -metadir /tmp/tlc-meta -workers auto \
-    -config "$cfg" P2pOverlapProtocol.tla
-done
+./verify_tla.sh /path/to/tla2tools.jar
 ```

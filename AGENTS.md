@@ -56,11 +56,13 @@ no FFTW code, and an ordinary build or test does not need FFTW installed.
 CI fails if the serial HDF5 tree resolves `mpi`, `mpi-sys`, `pencil-array` or the
 MPI build probes.
 
-Supporting trees: `tools/fftw-reference/` (opt-in Julia/FFTW reference oracle and
-its source-integrity check), `tools/downstream-check/` (downstream communicator
-compatibility), `.github/workflows/ci.yml` (the gate), `.github/audit/` (the manual
-`workflow_dispatch` design/ponytail audit; Japanese prompts, files issues through
-`issues.py`). There is no `CONTRIBUTING.md` and no separate rules file: the
+Supporting trees: `spec/` (standalone Lean 4 + Mathlib proofs and TLA+ protocol
+models, decoupled from the Cargo workspace, verified by
+`.github/workflows/formal-spec.yml`), `tools/fftw-reference/` (opt-in Julia/FFTW
+reference oracle and its source-integrity check), `tools/downstream-check/`
+(downstream communicator compatibility), `.github/workflows/ci.yml` (the gate),
+`.github/audit/` (the manual `workflow_dispatch` design/ponytail audit; Japanese
+prompts, files issues through `issues.py`). There is no `CONTRIBUTING.md` and no separate rules file: the
 API guide stays `README.md` plus the crate READMEs, and `docs/worklogs/` holds
 change and measurement records only.
 

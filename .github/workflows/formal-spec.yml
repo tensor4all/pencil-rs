@@ -1,0 +1,76 @@
+name: Formal Spec
+
+on:
+  push:
+    paths:
+      - 'spec/**'
+      - '.github/workflows/formal-spec.yml'
+  pull_request:
+    paths:
+      - 'spec/**'
+      - '.github/workflows/formal-spec.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: formal-spec-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lean-proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Mathlib oleans
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mathlib
+          key: mathlib-cache-${{ hashFiles('spec/lake-manifest.json') }}
+          restore-keys: |
+            mathlib-cache-
+
+      - name: Install elan and pinned Lean toolchain
+        run: |
+          set -euo pipefail
+          curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat spec/lean-toolchain)"
+          (cd spec && "$HOME/.elan/bin/lean" --version)
+
+      - name: Fetch Mathlib prebuilt cache
+        working-directory: spec
+        run: lake exe cache get
+
+      - name: Build and audit Lean 4 proofs
+        run: ./spec/verify_lean.sh
+
+  tla-models:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TLA2TOOLS_VERSION: v1.8.0
+      TLA2TOOLS_SHA256: 28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Download and verify pinned tla2tools.jar
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/tla2tools.jar \
+            "https://github.com/tlaplus/tlaplus/releases/download/${TLA2TOOLS_VERSION}/tla2tools.jar"
+          echo "${TLA2TOOLS_SHA256}  /tmp/tla2tools.jar" | sha256sum -c -
+
+      - name: Run TLC model checks
+        run: ./spec/tla/verify_tla.sh /tmp/tla2tools.jar
