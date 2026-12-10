@@ -1,10 +1,10 @@
-//! The unified distributed plan: one plan type, one collective constructor,
-//! one per-axis transform specification, and one backend choice.
+//! The unified distributed plan: one plan type, one collective constructor and
+//! one per-axis transform specification.
 //!
-//! Only the complex-to-complex slice on the CPU backend is implemented. It
-//! reuses the legacy route, the checked transitions, the agreement helpers and
-//! the timing records unchanged, so the transport, the failure contract and
-//! the collective behaviour are the ones the legacy plans already have. Every
+//! Only the complex-to-complex slice on a plan-owned serial CPU engine is
+//! implemented. It reuses the legacy route, the checked transitions and the
+//! agreement helpers unchanged, so the transport, the failure contract and the
+//! collective behaviour are the ones the legacy plans already have. Every
 //! local stage calls `tenferro-fft` on a compact column-major rank-3 fold of
 //! the local buffer; the fold is built from the pencil permutation, so building
 //! it allocates nothing and it stays inline when the logical rank exceeds the
@@ -54,8 +54,8 @@ const OPERATION_FORWARD_IN_PLACE: u64 = 143;
 const OPERATION_BACKWARD_IN_PLACE: u64 = 144;
 const OPERATION_INVERSE_IN_PLACE: u64 = 145;
 
-// Descriptor words for the value kinds and the backend choice. A complex
-// value keeps the input length; a real value does not.
+// Descriptor words for the value kinds and the backend. A complex value keeps
+// the input length; a real value does not.
 const VALUE_COMPLEX: u64 = 1;
 const BACKEND_CPU: u64 = 0;
 
