@@ -4,5 +4,6 @@ import PencilSpec.ArrayLayout
 import PencilSpec.Transpose
 import PencilSpec.TransposeBuffer
 import PencilSpec.TransposeDistributed
+import PencilSpec.TransposeExchange
 import PencilSpec.Reductions.DhtViaC2c
 import PencilSpec.Reductions.R2rViaC2c
