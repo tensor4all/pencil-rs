@@ -581,8 +581,8 @@ pub use c2r::{C2rError, C2rPlan, C2rWorkspace};
 pub use r2c::{R2cInPlaceArray, R2cInPlaceWorkspace, R2cPlan, R2cWorkspace};
 pub use r2r::{DhtPlan, R2rInPlaceArray, R2rInPlaceWorkspace, R2rPlan, R2rWorkspace};
 pub use unified::{
-    MpiFftBackend, MpiFftError, MpiFftInPlaceArray, MpiFftOptions, MpiFftPlan, MpiFftRunOptions,
-    MpiFftRunReport, MpiFftWorkspace,
+    MpiFftError, MpiFftInPlaceArray, MpiFftOptions, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport,
+    MpiFftWorkspace,
 };
 
 /// Selects the checked transition transport used by distributed transform plans.

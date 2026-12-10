@@ -75,7 +75,7 @@ output reduces the selected reduction axis to `n/2+1`.
 `MpiFftPlan<Tin, Tout, N, M>` is the unified distributed plan that replaces the
 per-family legacy plans over time. One collective constructor takes the
 canonical input pencil, the exact `ExtraShape`, one `AxisTransform` per logical
-spatial axis and `MpiFftOptions` (`DistributedLayout` plus `MpiFftBackend`):
+spatial axis and `MpiFftOptions` (the `DistributedLayout` policy):
 
 ```text
 MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::new(input, extra, axes, &options)
@@ -87,14 +87,14 @@ Plans with equal input and output element types also provide the in-place
 methods over an `MpiFftInPlaceArray` carrier; `MpiFftError` is the single error
 type, and `MpiFftRunReport` carries whatever the `MpiFftRunOptions` request.
 Construction agrees the header and the full descriptor (shape, grid, extra
-shape, per-axis transforms, value kinds, scalar width, layout, backend and the
-backend revision tag) first, then agrees the local preparation under its own
+shape, per-axis transforms, value kinds, scalar width, layout, backend word and
+the backend revision tag) first, then agrees the local preparation under its own
 operation word, so a rank-local rejection fails on every rank instead of
 hanging; every execution re-agrees the descriptor plus the run options before
 the first write.
 
-This slice implements complex-to-complex transforms on the serial CPU backend
-(`MpiFftBackend::Cpu`) only. A `Rfft` or `R2r` axis, and any non-default
+This slice implements complex-to-complex transforms on a plan-owned serial CPU
+engine only. A `Rfft` or `R2r` axis, and any non-default
 `MpiFftRunOptions`, return `MpiFftError::Unsupported`. Local stages call
 `tenferro-fft` on a compact column-major rank-3 fold of the local buffer, so a
 logical rank above the backend's inline metadata rank stays allocation-free,
@@ -1063,7 +1063,7 @@ for n in 1 4 6; do
   timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
     cargo test -p pencil-fft --features system --lib --locked \
       distributed::unified::tests::collective_agreement_rank_asymmetry_and_in_place_poison \
-      -- --exact --nocapture --test-threads=1
+      -- --exact --ignored --nocapture --test-threads=1
 done
 
 timeout --kill-after=5s 120s mpiexec -n 1 cargo test -p pencil-array --test topology --locked -- --nocapture --test-threads=1

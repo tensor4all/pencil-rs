@@ -18,8 +18,11 @@ fn pinned_backend_revision_matches_the_manifest() {
     );
 }
 
-/// Runs at one, four and six ranks with `--exact`, one test per MPI process.
+/// Runs at one, four and six ranks with `--ignored --exact`, one test per MPI
+/// process: MPI can be initialized only once per unit-test process, so this
+/// ignored entry is what CI drives instead of the shared library run.
 #[test]
+#[ignore = "MPI can be initialized only once per unit-test process; run with --ignored --exact"]
 fn collective_agreement_rank_asymmetry_and_in_place_poison() {
     let _lock = MPI_TEST_LOCK
         .get_or_init(|| std::sync::Mutex::new(()))

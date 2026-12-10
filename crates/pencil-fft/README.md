@@ -31,7 +31,7 @@ batches, both transports and FFTW, but currently only out-of-place execution
 `MpiFftPlan<Tin, Tout, N, M>` is the unified distributed plan that replaces the
 per-family plans over time. It is built once from a canonical input pencil, an
 `ExtraShape`, one `AxisTransform` per logical spatial axis and
-`MpiFftOptions` (`DistributedLayout` plus `MpiFftBackend`), and it executes
+`MpiFftOptions` (the `DistributedLayout` policy), and it executes
 through `forward_into`/`backward_into`/`inverse_into` with an `MpiFftWorkspace`
 and `MpiFftRunOptions`, returning an `MpiFftRunReport`. Plans whose input and
 output element types agree also provide `forward_in_place`,

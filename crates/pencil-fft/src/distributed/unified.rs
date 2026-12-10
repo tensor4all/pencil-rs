@@ -67,34 +67,16 @@ const TENFERRO_REVISION_TAG: u64 = 0x7dda_5ce7_5f6d_b165;
 
 // Every public item of the distributed API is defined in this file.
 
-/// The implementation that executes the local stages of a distributed plan.
-///
-/// This slice provides only the serial CPU backend; a native backend arrives
-/// with the real-to-real and mixed axes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum MpiFftBackend {
-    /// A serial CPU backend that runs on the calling thread.
-    #[default]
-    Cpu,
-}
-
-impl MpiFftBackend {
-    fn descriptor_word(self) -> u64 {
-        match self {
-            Self::Cpu => BACKEND_CPU,
-        }
-    }
-}
-
 /// Collective construction options for a distributed FFT plan.
+///
+/// This slice has no installable backend choice: the local stages always run on
+/// the plan's own serial CPU engine. The type is `#[non_exhaustive]` so a later
+/// slice can add one without breaking callers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MpiFftOptions {
     /// The transport and memory-layout policy.
     pub layout: DistributedLayout,
-    /// The local backend.
-    pub backend: MpiFftBackend,
 }
 
 /// Per-call options of an out-of-place or in-place execution.
@@ -546,14 +528,13 @@ fn descriptor_len<const N: usize, const M: usize>(extra_shape: &ExtraShape) -> O
 }
 
 /// Builds the agreed descriptor: shape, grid, extra shape, axes, value kinds,
-/// scalar width, layout, backend and backend revision.
+/// scalar width, layout, backend word and backend revision.
 fn build_descriptor<const N: usize, const M: usize>(
     topology: &MpiTopology<M>,
     global_shape: [usize; N],
     extra_shape: &ExtraShape,
     axes: [AxisTransform; N],
     layout: DistributedLayout,
-    backend: MpiFftBackend,
     scalar_width: usize,
 ) -> Result<Vec<u64>, MpiFftError> {
     let length = descriptor_len::<N, M>(extra_shape).ok_or(FftError::PreparationFailed)?;
@@ -576,7 +557,7 @@ fn build_descriptor<const N: usize, const M: usize>(
     descriptor.push(VALUE_COMPLEX);
     descriptor.push(layout.transpose_method.descriptor_word());
     descriptor.push(u64::from(layout.permute_dims));
-    descriptor.push(backend.descriptor_word());
+    descriptor.push(BACKEND_CPU);
     descriptor.push(TENFERRO_REVISION_TAG);
     if descriptor.len() != length {
         return Err(FftError::PreparationFailed.into());
@@ -789,7 +770,6 @@ where
                 &extra,
                 axes,
                 layout,
-                options.backend,
                 size_of::<R>(),
             )
             .ok()
