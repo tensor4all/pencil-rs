@@ -571,6 +571,7 @@ mod r2c;
 #[cfg(test)]
 use r2c::for_each_boundary_endpoint;
 mod r2r;
+mod unified;
 
 #[cfg(test)]
 pub(crate) static MPI_TEST_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
@@ -579,6 +580,10 @@ pub(crate) static MPI_TEST_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
 pub use c2r::{C2rError, C2rPlan, C2rWorkspace};
 pub use r2c::{R2cInPlaceArray, R2cInPlaceWorkspace, R2cPlan, R2cWorkspace};
 pub use r2r::{DhtPlan, R2rInPlaceArray, R2rInPlaceWorkspace, R2rPlan, R2rWorkspace};
+pub use unified::{
+    MpiFftBackend, MpiFftError, MpiFftInPlaceArray, MpiFftOptions, MpiFftPlan, MpiFftRunOptions,
+    MpiFftRunReport, MpiFftWorkspace,
+};
 
 /// Selects the checked transition transport used by distributed transform plans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
