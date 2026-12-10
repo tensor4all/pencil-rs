@@ -1114,16 +1114,16 @@ repository has no `CHANGELOG`, so that worklog and the crate READMEs are the
 migration record. The worklog distinguishes the earlier test matrix from the
 checks rerun after the final fixes.
 
-Only three removals are source-breaking: `pencil-array` removes
+Within #161-#204, only three removals are source-breaking: `pencil-array` removes
 `AxisPermutation::position_of` (use `inverse_position`) and the never-produced
 `SpatialRemapError::Pencil`, and `pencil-fft` removes the never-produced
-`LocalR2cError::StorageLayoutMismatch`. `LocalC2cNdError` adds
-`AllocationFailed { required }` (#242) so `LocalC2cNdPlan::new_col_major`
-returns a checked error when reserving its owned vectors or line buffers fails
-(backend resource failures remain unconverted).
+`LocalR2cError::StorageLayoutMismatch`.
 The remaining changes preserve public
 signatures but change some error outcomes in `pencil-io`; the
 [`pencil-io` README](crates/pencil-io/README.md#compatibility-notes) lists them.
+
+Separately, #234 removes `LocalC2cNdPlan` and `LocalC2cNdError`; the
+[`pencil-fft` README](crates/pencil-fft/README.md#compatibility-notes) records it.
 
 #198's triage expected `MpiTopology::new` and `MpiTopology::auto` to narrow from
 `C: Communicator` to `C: CommunicatorCollectives`. In this tree they still

@@ -102,7 +102,7 @@ Test placement: unit tests live in the module under `#[cfg(test)] mod tests`, an
 integration tests in `crates/<crate>/tests/<suite>.rs`. Prefer extending an
 existing suite family over adding a parallel one: `*_refactor_contracts.rs`
 (structural and API contracts), `*_timing_overlap*.rs` (progress, send overlap,
-timing), `local_c2c_nd_no_alloc.rs` and `mapped_reduction_alloc.rs` (allocation
+timing), `local_c2c_no_alloc.rs` and `mapped_reduction_alloc.rs` (allocation
 counting through a global allocator), `legacy_*_compat.rs` (behaviour of the
 compatibility aliases), `collections_panic.sh` (a failing member must fail stop,
 not hang) and `staging_memory` (whole-process live bytes). Native FFTW tests are
@@ -135,8 +135,8 @@ new behaviour.
 
 - Storage order is per API and documented: `pencil-array` uses logical
   `[spatial..., extra...]` with a compact column-major
-  `[permuted spatial..., extra...]` buffer and the first physical axis fastest;
-  `LocalC2cNdPlan` is column-major with axis 0 fastest. `pencil-io`'s single
+  `[permuted spatial..., extra...]` buffer and the first physical axis fastest.
+  `pencil-io`'s single
   MPI, named MPI, raw, and single/named HDF5 payloads are canonical logical
   column-major (raw additionally selects native/little/big byte order);
   `PNCHUNK4` concatenates rank-ordered physical-order blocks. Native HDF5
