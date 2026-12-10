@@ -1625,7 +1625,7 @@ where
         let last = core.stages.len() - 1;
         let stage = &core.stages[last];
         outcome.local(|| {
-            staged_write(intermediate, &stage.output, |target| {
+            write_stage_and_commit_layout(intermediate, &stage.output, |target| {
                 stage_into(
                     &core.exec,
                     stage,
@@ -1888,15 +1888,9 @@ fn copy_into<T: Copy, const N: usize, const M: usize>(
         })
 }
 
-/// Runs a stage that writes `layout` of `intermediate` and commits that layout
-/// even when the stage fails.
-///
-/// A failing rank reports success to the writer and commits the stage's
-/// output layout like its peers: the next transition already assumes that
-/// progression, and a poisoned intermediate would fail it on this rank alone.
-/// The values are garbage from here on, and the caller's agreement reports the
-/// stage's error.
-fn staged_write<T, const N: usize, const M: usize>(
+/// Commits the output layout even on stage error so every rank can enter the
+/// next transition. Returns the local stage error for collective agreement.
+fn write_stage_and_commit_layout<T, const N: usize, const M: usize>(
     intermediate: &mut ManyPencilArray<T, N, M>,
     layout: &Pencil<N, M>,
     stage: impl FnOnce(&mut [T]) -> Result<(), MpiFftError>,

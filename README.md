@@ -90,16 +90,15 @@ caller needs no direct dependency on the local backend; the backend's
 real-to-real kinds are not re-exported because they collide with this crate's
 own kinds. `FftnOptions::axes` indexes the logical spatial axes `0..N`, where a
 negative value counts from `N` and an empty list means every spatial axis, as in
-the backend's NumPy default; extra axes are never transformed, a repeated or
-out-of-range axis is an error, and `FftnOptions::shape` must be `None` because
-no padding or cropping is supported. `FftnOptions::norm` is applied to every
-stage axis, so the whole transform carries the product of the per-axis factors:
-`Backward` (the default) leaves `forward_into` unnormalized and divides
-`inverse_into` by the transform lengths, `Forward` divides `forward_into` and
-leaves `inverse_into` unnormalized, and `Ortho` applies the reciprocal square
-root to both. There is no `backward` method: an unnormalized positive-sign
-transform is `inverse_into` with `FftNorm::Forward`, and a normalized one is
-`inverse_into` with `FftNorm::Backward`.
+the backend's NumPy default. Extra axes are never transformed. A repeated or
+out-of-range axis is an error. `fftn` and `rfftn` require `shape = None`.
+
+`FftnOptions::norm` applies to each selected axis in the mathematical transform
+direction. `Backward` divides the positive-sign transform by the product of
+the selected lengths, `Forward` divides the negative-sign transform, and
+`Ortho` divides both by the square root of that product. The positive-sign
+method is `inverse_into` for `fftn` and `rfftn`, but `forward_into` for
+`irfftn`. There is no `backward` method.
 
 In a real plan the last listed axis is the real axis (`N - 1` for an empty
 list). `rfftn` transforms it first and its output extent is `n / 2 + 1` for the
@@ -108,16 +107,16 @@ length per listed axis in the listed order: every transverse length equals its
 input extent, and the last one is the real length `n`, whose input extent must
 be `n / 2 + 1`, so the two real lengths of one half-spectrum extent stay
 distinct; a missing or malformed `shape` returns `MpiFftError::InvalidShape`
-and a padded or cropped one `MpiFftError::Unsupported`. The norm follows the
-backend's mathematical direction, so it applies to `inverse_into` of an R2C
-plan exactly as to `forward_into` of a C2R plan: `Backward` normalizes the
-complex-to-real direction by the product of the selected real lengths. Every
-complex-to-real run checks, on every rank and before the real output is
-written, that the DC bin and the Nyquist bin of an even real length are finite
-and real within the legacy C2R tolerance after the transverse inverse stages,
-and returns `MpiFftError::InvalidSpectrum` otherwise; the final bin of an odd
-length is not checked. Real plans run out of place only, and their workspace is
-`MpiFftWorkspace<Complex<R>, N, M, R>`.
+and a padded or cropped one `MpiFftError::Unsupported`.
+
+After the transverse inverse stages and before writing real output, a
+complex-to-real run checks each extra batch's DC plane and, for even real
+lengths, Nyquist plane across all ranks. All components must be finite. Each
+plane must satisfy either the absolute imaginary bound or the relative L2
+bound. Otherwise every rank returns `MpiFftError::InvalidSpectrum` and the
+output is unchanged. The final bin is unconstrained for odd lengths greater
+than one. At length one, it is DC and is checked. Real plans run out of place
+only, with `MpiFftWorkspace<Complex<R>, N, M, R>`.
 
 Plans with equal input and output element types also provide
 `forward_in_place` and `inverse_in_place` over an `MpiFftInPlaceArray` carrier;
@@ -137,14 +136,13 @@ These slices implement complex-to-complex, real-to-complex and standalone
 complex-to-real transforms on a plan-owned serial CPU engine only; any
 non-default `MpiFftRunOptions` returns
 `MpiFftError::Unsupported`. Local stages call `tenferro-fft` on a compact
-column-major rank-3 fold of the local buffer, so a logical rank above the
-backend's inline metadata rank stays allocation-free, and every stage is warmed
-once per direction and norm on plan-owned buffers during construction: the
-caller's first execution allocates no local-stage memory. A real length of one
-is warmed after a length-four transform on the same engine, because the pinned
-backend's buffer pool drops a released buffer of capacity one. The legacy plan
-families stay unchanged, so both APIs coexist in one build until the legacy
-types are removed.
+column-major rank-3 fold of the local buffer, so view metadata stays inline
+regardless of the logical rank. The constructor warms the local stages on
+plan-owned buffers. The allocation suite compares warmed calls with a
+zero-extent control, including at logical rank 9 and real length 1. The
+length-one warm-up uses a length-four transform first because the pinned
+backend's buffer pool drops released buffers of capacity one. The legacy
+plan families coexist with the unified plan.
 
 The local backend is pinned by git revision (`tenferro-fft`, `tenferro-cpu`,
 `tenferro-tensor` at `7dda5ce`) because the published `tenferro-fft` 0.13.0

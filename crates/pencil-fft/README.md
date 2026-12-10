@@ -37,19 +37,22 @@ real), and it executes through `forward_into`/`inverse_into` with an
 are re-exported here, so using the plan needs no direct backend dependency.
 `FftnOptions::axes` indexes the logical spatial axes (`0..N`, negative from `N`,
 empty for all of them, extra axes never selected) and `FftnOptions::norm`
-normalizes every stage axis, so the whole transform carries the product of the
-per-axis factors; an unnormalized positive-sign transform is `inverse_into`
-with `FftNorm::Forward`. Plans whose input and output element types agree also
+normalizes each stage in its mathematical direction. With `FftNorm::Forward`,
+the positive-sign transform is unnormalized. Use `inverse_into` for `fftn` or
+`rfftn`, and `forward_into` for `irfftn`. Plans whose input and output element types agree also
 provide `forward_in_place` and `inverse_in_place` over an
 `MpiFftInPlaceArray` carrier. An in-place run never reads the out-of-place
 intermediate, so `allocate_in_place_workspace` leaves it out;
 `allocate_workspace` keeps it, and the in-place methods accept either. In a
-real plan the last listed axis is the real axis; `irfftn` reads the output
-lengths, with the real length `n` last, from `FftnOptions::shape`, the norm
-follows the mathematical direction, and every complex-to-real run rejects a
-non-finite or non-real DC or even-length Nyquist bin with
-`MpiFftError::InvalidSpectrum` on every rank before writing its output. Real
-plans run out of place only, with an `MpiFftWorkspace<Complex<R>, N, M, R>`.
+real plan the last listed axis is the real axis. `rfftn` requires `shape = None`.
+`irfftn` requires `shape` to list the output lengths, with the real length `n`
+last. After the transverse inverse stages, the complex-to-real direction
+checks each extra batch's DC plane and even-length Nyquist plane across all
+ranks. It requires finite components and either the absolute imaginary bound
+or the relative L2 bound. A failure returns `MpiFftError::InvalidSpectrum`
+without changing the real output. An odd length greater than one has no
+constrained final bin. Real plans run out of place only, with
+`MpiFftWorkspace<Complex<R>, N, M, R>`.
 These slices implement complex-to-complex, real-to-complex and standalone
 complex-to-real transforms on the serial CPU backend only: a padded or cropped
 `shape` and any non-default run option return `MpiFftError::Unsupported`. The legacy `C2cPlan`,

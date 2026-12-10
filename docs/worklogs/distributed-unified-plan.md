@@ -203,13 +203,13 @@ benchmark switch stay in later slices.
   permutation, the real axis local, and folds `[leading, n, trailing]` and
   `[leading, n / 2 + 1, trailing]`. The tests compare both output layouts with
   the legacy `R2cPlan` and `C2rPlan` built with the same reduction axis.
-- **Real staging.** Only an R2C plan whose real axis moves before its transform
-  has real layouts to move. Its initial transition is built with the real
-  buffer lengths (`build_transitions`' existing real-transition count), and its
-  workspace holds a real `ManyPencilArray` and real transpose buffers. When the
-  real axis is already local in the caller's layout, the boundary reads the
-  caller's slice and writes `dst` directly. A C2R plan's real side never moves:
-  its boundary writes `dst` and reads `src` directly.
+- **Real staging.** An R2C plan stages real data only when its initial
+  transition changes the layout. A local permutation can require staging even
+  when the real axis is not distributed. Without staging, the boundary reads
+  the caller's real input in the forward direction and writes the caller's
+  real output in reverse. A forward run writes the complex output directly
+  only when it has no transverse stages. A standalone C2R plan never stages
+  the real side.
 - **Workspace.** `MpiFftWorkspace<T, N, M, R = T>` gained a defaulted real type,
   so `MpiFftWorkspace<Complex<R>, N, M>` still names the complex workspace and
   the real plans return `MpiFftWorkspace<Complex<R>, N, M, R>`. It also holds the
@@ -248,8 +248,10 @@ Both complex-to-real runs agree the stage outcome first, so no rank inspects
 values a failed local stage left behind while its peers wait in a reduction,
 then reuse `EndpointStatistics::reduce_chunks` and
 `for_each_boundary_endpoint_ref` on the complex side of the boundary: DC on
-every line, Nyquist only for an even `n`, the final odd bin unchecked. The
-relative bound and the normalized absolute bound come from the legacy formulas
+every line and Nyquist for an even `n`. The final bin is unconstrained for
+odd lengths greater than one. The check requires finite components and either
+the absolute imaginary bound or the relative L2 bound for each extra batch
+and plane across ranks. The bounds come from the legacy formulas
 through the new `r2c::endpoint_tolerances`, which the legacy check now also
 calls. The absolute bound follows the transverse inverse's normalization: the
 legacy normalized bound for `Backward`, times the transverse length product for
@@ -266,10 +268,13 @@ length-4 `rfft_into` and `irfft_into` on the same engine before warming the
 length-one boundary, and the best-fit checkout then lends the larger, retained
 slabs to the length-one lines.
 
-`tests/distributed_unified_no_alloc.rs` measures each direction on a fresh plan
-against a control with the same extra rank and a zero extent, which runs the
-same agreements and transitions without a local stage. Counts are
-`[first, second, third]` tracked allocations of one call:
+`tests/distributed_unified_no_alloc.rs` compares fresh `f64` plans using the
+default layout and transport with zero-extent controls of the same extra rank.
+The controls preserve the descriptor size and transport but skip local FFTs
+and per-batch spectrum reductions. Counts are `[first, second, third]` Rust
+allocator calls on the calling thread for the entire API call. They do not
+measure allocation bytes, MPI's internal allocations, or the FFT stage in
+isolation:
 
 | case | direction | rank-9 extra | zero-extent control |
 | --- | --- | --- | --- |

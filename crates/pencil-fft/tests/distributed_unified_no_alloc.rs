@@ -1,12 +1,9 @@
 //! Local-stage allocation behaviour of the unified distributed plans.
 //!
-//! A counting global allocator records the allocations made on this thread
-//! while tracking is enabled. Every count below includes the per-call
-//! descriptor `Vec`s, the agreement min/max buffers and the transport request
-//! metadata; those are shape-independent, so the counts must match between the
-//! first caller execution and the steady state, and between two shapes of
-//! different size. The local stages are warmed on plan-owned buffers during
-//! construction, which is what the first-equals-steady check demonstrates.
+//! The counter records Rust allocator calls on the calling thread, including
+//! descriptor, agreement and transport metadata. The complex cases compare
+//! cold caller and steady-state calls across shapes. The real cases also run
+//! a zero-extent control to detect allocations that recur on every FFT call.
 //!
 //! One MPI binary per invocation: run with `mpiexec --oversubscribe -n {1,4,6}
 //! ... --test-threads=1`.
@@ -126,10 +123,9 @@ enum RealRun {
 /// Counts the first, second and third execution of one real direction on a
 /// fresh plan.
 ///
-/// `real_shape` and `axes` fix the route; `extra` decides whether the local
-/// stages have data. A control with the same extra rank and a zero extent
-/// runs the same agreements and transitions without calling the backend, so
-/// equal counts mean the local stages allocate nothing.
+/// `real_shape` and `axes` fix the route. The zero-extent control keeps the
+/// descriptor size and transport but skips local FFTs and per-batch spectrum
+/// reductions. Compare tracked allocations of the whole call.
 fn real_counts(
     world: &mpi::topology::SimpleCommunicator,
     run: RealRun,
@@ -206,13 +202,9 @@ fn real_counts(
     counts
 }
 
-/// Real plans allocate no local-stage memory from the caller's first call,
-/// at real length one and logical rank nine included.
-///
-/// The pinned backend drops a released pool buffer of capacity one, which is
-/// the slab of a length-one real line, so without the plan's seeding every
-/// call would allocate it again and first-versus-steady would not see it. The
-/// zero-extent control runs the same agreements without any local stage.
+/// Compare real calls with the zero-extent control at logical rank nine.
+/// The pinned backend drops released buffers of capacity one. Without seeding,
+/// a length-one call can allocate again every time and still match steady state.
 fn real_cases(world: &mpi::topology::SimpleCommunicator) {
     let ranks = usize::try_from(world.size()).expect("MPI size fits usize");
     let rank_nine = ExtraShape::new(vec![2, 2, 2, 2, 2, 2]).expect("rank-nine extra shape");
@@ -222,7 +214,7 @@ fn real_cases(world: &mpi::topology::SimpleCommunicator) {
         ("n=1 local", [1, 4, 2 * ranks], &[0isize][..]),
         // The decomposed real axis moves before the boundary, and the
         // transverse stages run around it.
-        ("n=6 decomposed", [3, 4, 6 * ranks], &[0, 1, 2][..]),
+        ("n=6r decomposed", [3, 4, 6 * ranks], &[0, 1, 2][..]),
     ] {
         for run in [
             RealRun::R2cForward,

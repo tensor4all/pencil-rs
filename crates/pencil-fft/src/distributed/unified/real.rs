@@ -25,8 +25,8 @@ use super::{
     Fold, LocalExec, MpiFftError, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace,
     Orientation, RealBoundary, RealStaging, Request, RouteParts, RunDirection, StageOutcome,
     UnifiedCore, UnifiedStage, Warm, agree_run, build_core, copy_into, copy_out, map_array,
-    map_backend, preflight_out_of_place, stage_in_place, stage_into, stage_options, staged_write,
-    validate_transpose_lengths,
+    map_backend, preflight_out_of_place, stage_in_place, stage_into, stage_options,
+    validate_transpose_lengths, write_stage_and_commit_layout,
 };
 use crate::distributed::r2c::{
     endpoint_tolerances, for_each_boundary_endpoint_ref, normalization_depth,
@@ -215,12 +215,8 @@ where
     irfft_folded(exec, stage.fold, real.fold, norm, source, destination)
 }
 
-/// Runs every local call of a real route once on plan-owned zero buffers with
-/// the exact shapes: both directions of every complex stage in place, both
-/// directions of a last complex stage out of place, and both directions of the
-/// boundary. The backend caches by operation, dtype, shape and options, never
-/// by pointer or stride, so the caller's first execution allocates nothing in
-/// the local stages. Caller data is never touched.
+/// Primes the backend's plan and schedule caches and scratch pool with the
+/// route's local calls in both directions. The warm-up uses plan-owned buffers.
 fn warm_real<R: FftReal + TensorScalar, const N: usize, const M: usize>(
     exec: &LocalExec,
     stages: &[UnifiedStage<N, M>],
@@ -321,10 +317,9 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
     /// Agrees the run so far, then checks the constrained bins of the complex
     /// side of the boundary on every rank.
     ///
-    /// The agreement comes first, so no rank inspects values that a failed
-    /// local stage left behind while its peers wait in a reduction: every rank
-    /// leaves here with the same result. The statistics buffers are reused, so
-    /// the verdict is reset before the first chunk.
+    /// If a local stage failed, all ranks return before the statistics
+    /// reductions. The failing rank keeps its error and peers get
+    /// [`FftError::CollectivePreconditionFailed`].
     ///
     /// `data` is `None` when this rank could not borrow the boundary view; the
     /// caller has recorded that error in `outcome`.
@@ -435,7 +430,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             outcome.local(|| rfft(dst.as_mut_slice()));
             return Ok(());
         }
-        outcome.local(|| staged_write(intermediate, &boundary.output, rfft));
+        outcome.local(|| write_stage_and_commit_layout(intermediate, &boundary.output, rfft));
         for (index, transition) in self.transitions.iter().enumerate() {
             execute_transition_timed(&transition.forward, intermediate, transpose, None, index)?;
             let stage = &self.stages[index + 1];
@@ -488,7 +483,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         if last > 0 {
             let stage = &self.stages[last];
             outcome.local(|| {
-                staged_write(intermediate, &stage.output, |target| {
+                write_stage_and_commit_layout(intermediate, &stage.output, |target| {
                     stage_into(
                         &self.exec,
                         stage,
@@ -542,9 +537,13 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             }),
             Some(staging) => {
                 outcome.local(|| {
-                    staged_write(&mut staging.intermediate, &real.pencil, |target| {
-                        boundary_irfft(&self.exec, real, boundary, self.norm, source, target)
-                    })
+                    write_stage_and_commit_layout(
+                        &mut staging.intermediate,
+                        &real.pencil,
+                        |target| {
+                            boundary_irfft(&self.exec, real, boundary, self.norm, source, target)
+                        },
+                    )
                 });
                 execute_transition_timed(
                     &self.initial_transition.backward,
@@ -645,7 +644,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let last = self.stages.len() - 1;
         let boundary = &self.stages[last];
         outcome.local(|| {
-            staged_write(intermediate, &boundary.output, |target| {
+            write_stage_and_commit_layout(intermediate, &boundary.output, |target| {
                 boundary_rfft(
                     &self.exec,
                     real,
@@ -919,9 +918,9 @@ where
 
     /// Allocates a zero-initialized workspace for this plan.
     ///
-    /// The workspace holds the complex route layouts, the transpose buffers,
-    /// the real staging layouts only when the real axis moves before its
-    /// transform, and the spectrum-check buffers of `inverse_into`.
+    /// The workspace holds the complex route layouts and transpose buffers,
+    /// real staging buffers if the input layout needs a transition before the
+    /// real transform, and the spectrum-check buffers of `inverse_into`.
     ///
     /// # Errors
     ///
@@ -960,11 +959,12 @@ where
 
     /// Runs the complex-to-real transform from the spectrum `src` into `dst`.
     ///
-    /// The DC bin, and the Nyquist bin of an even real length, of every line
-    /// along the real axis must be finite and real within the legacy C2R
-    /// tolerance once the transverse inverse stages ran; the backend then
-    /// ignores their imaginary parts. The final bin of an odd real length is
-    /// not constrained.
+    /// After the transverse inverse stages, every extra batch's DC plane and,
+    /// for even real lengths, Nyquist plane must be finite. Each plane must
+    /// satisfy either the absolute imaginary bound or the relative L2 bound
+    /// across ranks. The backend ignores accepted endpoint imaginary parts.
+    /// The final bin is unconstrained for odd lengths greater than one.
+    /// At length one, it is the DC bin and is checked.
     ///
     /// # Errors
     ///
@@ -1016,8 +1016,8 @@ where
     ///
     /// # Example
     ///
-    /// A unit zero-frequency bin yields the constant `1 / (4 * 6)` under the
-    /// default normalization.
+    /// Under the default normalization a unit zero-frequency bin yields
+    /// `1 / (4 * 6 * world_size)` at every output point.
     ///
     /// ```
     /// use mpi::traits::*;
@@ -1031,7 +1031,6 @@ where
     ///         let world_size = usize::try_from(world.size())?;
     ///         let topology = MpiTopology::<1>::new(&world, [world_size])?;
     ///         let input = Pencil::<2, 1>::new_default(topology, [6 * world_size, 3])?;
-    ///         let rank = usize::try_from(world.rank())?;
     ///         // The real axis is listed last: axis 1, with n = 4 and 4 / 2 + 1 = 3 bins.
     ///         let options = FftnOptions::default()
     ///             .axes(vec![0, 1])
@@ -1048,9 +1047,8 @@ where
     ///             ExtraShape::scalar(),
     ///             Complex::new(0.0, 0.0),
     ///         )?;
-    ///         if rank == 0 {
-    ///             // Rank 0 owns the global element [0, 0], the first local one.
-    ///             spectrum.as_mut_slice()[0] = Complex::new(1.0, 0.0);
+    ///         if let Some(dc) = spectrum.get_global_mut(&[], [0, 0]) {
+    ///             *dc = Complex::new(1.0, 0.0);
     ///         }
     ///         let mut real = PencilArray::from_elem(
     ///             plan.output_pencil().clone(),
@@ -1106,11 +1104,12 @@ where
 
     /// Runs the complex-to-real transform from `src` into `dst`.
     ///
-    /// The DC bin, and the Nyquist bin of an even real length, of every line
-    /// along the real axis must be finite and real within the legacy C2R
-    /// tolerance once the transverse inverse stages ran; the backend then
-    /// ignores their imaginary parts. The final bin of an odd real length is
-    /// not constrained.
+    /// After the transverse inverse stages, every extra batch's DC plane and,
+    /// for even real lengths, Nyquist plane must be finite. Each plane must
+    /// satisfy either the absolute imaginary bound or the relative L2 bound
+    /// across ranks. The backend ignores accepted endpoint imaginary parts.
+    /// The final bin is unconstrained for odd lengths greater than one.
+    /// At length one, it is the DC bin and is checked.
     ///
     /// # Errors
     ///
