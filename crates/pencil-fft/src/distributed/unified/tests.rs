@@ -18,6 +18,33 @@ fn pinned_backend_revision_matches_the_manifest() {
     );
 }
 
+/// The retention cap a plan raises covers its largest fold, so the backend keeps
+/// the pooled lane scratch instead of reallocating it on every execution.
+///
+/// The measured factor is two (one line plus its in-place plan's scratch), so
+/// the cap is twice the largest fold in bytes; a plan whose fold exceeds the
+/// backend's 100 MiB default therefore raises it.
+#[test]
+fn retention_floor_covers_the_largest_fold() {
+    let folds = [
+        Fold {
+            dims: [1, 32, 1024],
+        },
+        Fold { dims: [16, 4, 64] },
+    ];
+    let largest_f32 = 32 * 1024 * size_of::<Complex<f32>>();
+    let largest_f64 = 32 * 1024 * size_of::<Complex<f64>>();
+    assert_eq!(retention_floor_bytes::<f32>(folds), 2 * largest_f32);
+    assert_eq!(retention_floor_bytes::<f64>(folds), 2 * largest_f64);
+    assert_eq!(retention_floor_bytes::<f64>([]), 0);
+    // A 2^23-element line of `Complex<f64>` is 128 MiB, above the backend's
+    // 100 MiB default, so the cap has to grow for the pooled slab to survive.
+    let huge = Fold {
+        dims: [1, 1 << 23, 1],
+    };
+    assert!(retention_floor_bytes::<f64>([huge]) > 100 * 1024 * 1024);
+}
+
 /// Runs at one, four and six ranks with `--ignored --exact`, one test per MPI
 /// process: MPI can be initialized only once per unit-test process, so this
 /// ignored entry is what CI drives instead of the shared library run.
@@ -106,6 +133,25 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
                 Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch))
             ));
         }
+        // The plan raises the backend's retention cap to cover its largest fold
+        // at construction, so a stage above the 100 MiB default keeps its pooled
+        // scratch instead of reallocating on every execution.
+        let largest_fold = plan
+            .core
+            .stages
+            .iter()
+            .filter_map(|stage| stage.fold.len().ok())
+            .max()
+            .expect("a distributed route has at least one stage");
+        let limit = plan
+            .core
+            .exec
+            .with(|_, engine| engine.buffer_pool_limit_bytes());
+        assert!(
+            limit >= 2 * largest_fold * size_of::<Complex<f64>>(),
+            "the retention cap {limit} does not cover the largest fold"
+        );
+
         let source = PencilArray::from_elem(
             plan.input_pencil().clone(),
             extra.clone(),
