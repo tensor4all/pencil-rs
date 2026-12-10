@@ -41,9 +41,10 @@ models, independent of the Rust Cargo workspace.
 
 ## Verification
 
-Lean 4 (builds `PencilSpec` and audits the compiled Lean environment across
-every `PencilSpec` module for zero custom axioms, `@[extern]`,
-`@[implemented_by]`, `sorryAx`, or other nonstandard axioms):
+Lean 4 (builds `PencilSpec`, checks that every `.lean` source file is imported,
+and audits the compiled Lean environment across all `PencilSpec` modules for
+zero custom axioms, `@[extern]`, user `@[implemented_by]`, `sorryAx`, or other
+nonstandard axioms):
 
 ```sh
 lake exe cache get

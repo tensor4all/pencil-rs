@@ -3,6 +3,12 @@ set -euo pipefail
 
 CDPATH='' cd -- "$(dirname -- "$0")"
 
+echo "Checking Lean sources for forbidden implemented_by..."
+if grep -rnE 'implemented_by' PencilSpec.lean PencilSpec/; then
+  echo "error: forbidden implemented_by found in PencilSpec sources" >&2
+  exit 1
+fi
+
 echo "Building PencilSpec..."
 BUILD_OUT="$(mktemp "${TMPDIR:-/tmp}/pencil-spec-build.XXXXXX")"
 trap 'rm -f "$BUILD_OUT"' EXIT
@@ -13,17 +19,21 @@ if grep -q "declaration uses 'sorry'" "$BUILD_OUT"; then
   exit 1
 fi
 
+EXPECTED_MODULES="$(find PencilSpec.lean PencilSpec -name '*.lean' | sed 's/\.lean$//; s/\//./g' | LC_ALL=C sort | paste -sd, -)"
+
 echo "Auditing Lean environment across all PencilSpec modules..."
-lake env lean --stdin <<'LEAN'
+EXPECTED_MODULES="$EXPECTED_MODULES" lake env lean --stdin <<'LEAN'
 import PencilSpec
 import Lean
 
 open Lean
 
-private def isInductiveCtorIdx (env : Environment) : Name → Bool
+private def isCompilerCtorIdxImpl (env : Environment) (name implName : Name) : Bool :=
+  match name with
   | .str parent "ctorIdx" =>
+      implName == .str name "_impl" &&
       match env.find? parent with
-      | some (.inductInfo _) => true
+      | some (.inductInfo ind) => ind.type != .sort .zero
       | _ => false
   | _ => false
 
@@ -31,12 +41,16 @@ private def isInductiveCtorIdx (env : Environment) : Name → Bool
   let env ← getEnv
   let allowed : Std.HashSet Name :=
     Std.HashSet.ofList [``propext, ``Classical.choice, ``Quot.sound]
+  let expectedRaw := (← IO.getEnv "EXPECTED_MODULES").getD ""
+  let expectedMods := expectedRaw.splitOn "," |>.filter (!·.isEmpty)
+  if expectedMods.isEmpty then
+    throwError "EXPECTED_MODULES is empty"
+  let mut auditedMods : Std.HashSet String := {}
   let mut checked : Nat := 0
-  let mut modules : Nat := 0
   for modIdx in [:env.header.moduleNames.size] do
     let modName := env.header.moduleNames[modIdx]!
     if modName == `PencilSpec || (`PencilSpec).isPrefixOf modName then
-      modules := modules + 1
+      auditedMods := auditedMods.insert modName.toString
       let modData := env.header.moduleData[modIdx]!
       for idx in [:modData.constNames.size] do
         let name := modData.constNames[idx]!
@@ -47,14 +61,18 @@ private def isInductiveCtorIdx (env : Environment) : Name → Bool
         | _ => pure ()
         if isExtern env name then
           throwError "forbidden @[extern] declaration in {modName}: {name}"
-        if (Compiler.getImplementedBy? env name).isSome && !isInductiveCtorIdx env name then
-          throwError "forbidden @[implemented_by] declaration in {modName}: {name}"
+        if let some implName := Compiler.getImplementedBy? env name then
+          if !isCompilerCtorIdxImpl env name implName then
+            throwError "forbidden @[implemented_by] declaration in {modName}: {name} -> {implName}"
         let axioms ← collectAxioms name
         for ax in axioms do
           if !allowed.contains ax then
             throwError "declaration {name} in {modName} depends on nonstandard axiom {ax}"
         checked := checked + 1
-  if modules == 0 || checked == 0 then
-    throwError "zero declarations found in PencilSpec modules (modules={modules}, checked={checked})"
-  IO.println s!"Verified {checked} declarations across {modules} PencilSpec modules; zero custom axioms, extern/implemented_by, sorryAx, or nonstandard axioms."
+  for expected in expectedMods do
+    if !auditedMods.contains expected then
+      throwError "source module {expected} is not imported by PencilSpec and was not audited"
+  if checked == 0 then
+    throwError "zero declarations found in PencilSpec modules"
+  IO.println s!"Verified {checked} declarations across {auditedMods.size} PencilSpec modules; zero custom axioms, @[extern], user @[implemented_by], sorryAx, or nonstandard axioms."
 LEAN
