@@ -134,22 +134,59 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
             }
         }
 
-        // A mid-stage failure poisons the carrier on every rank, and the next
-        // call is rejected from the carrier state without touching payload.
+        // A stage failure that only rank 0 hits is agreed before the call
+        // returns: rank 0 keeps its own error, the peers report the shared
+        // precondition failure, and the carrier ends poisoned on every rank
+        // because the commit follows the agreement.
         let mut carrier = plan.allocate_in_place().expect("carrier");
-        inject_in_place_failure();
+        if rank == 0 {
+            inject_stage_failure();
+        }
         match plan.forward_in_place(&mut carrier, &mut workspace, &MpiFftRunOptions::default()) {
-            Err(MpiFftError::Fft(FftError::PreparationFailed)) => {}
+            Err(MpiFftError::Fft(FftError::PreparationFailed)) => {
+                assert_eq!(rank, 0, "only the injected rank keeps the local error");
+            }
+            Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed)) => {
+                assert_ne!(rank, 0, "peers see the collective precondition failure");
+            }
             other => panic!("unexpected injected in-place result: {other:?}"),
         }
         assert!(
             carrier.view().is_err(),
-            "a poisoned carrier is not viewable"
+            "the carrier is poisoned on every rank"
         );
         match plan.forward_in_place(&mut carrier, &mut workspace, &MpiFftRunOptions::default()) {
             Err(MpiFftError::InvalidCarrierState) => {}
             other => panic!("a poisoned carrier was not rejected: {other:?}"),
         }
+
+        // The same single-rank failure out of place is agreed too, and the
+        // workspace and plan stay usable on every rank afterwards; `dst` is
+        // unspecified on the rank that failed.
+        if rank == 0 {
+            inject_stage_failure();
+        }
+        match plan.forward_into(
+            &source,
+            &mut destination,
+            &mut workspace,
+            &MpiFftRunOptions::default(),
+        ) {
+            Err(MpiFftError::Fft(FftError::PreparationFailed)) => {
+                assert_eq!(rank, 0, "only the injected rank keeps the local error");
+            }
+            Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed)) => {
+                assert_ne!(rank, 0, "peers see the collective precondition failure");
+            }
+            other => panic!("unexpected injected out-of-place result: {other:?}"),
+        }
+        plan.forward_into(
+            &source,
+            &mut destination,
+            &mut workspace,
+            &MpiFftRunOptions::default(),
+        )
+        .expect("a failed run leaves the plan and workspace usable");
 
         // A fresh carrier still round-trips, so poisoning is per carrier.
         let mut fresh = plan.allocate_in_place().expect("carrier");

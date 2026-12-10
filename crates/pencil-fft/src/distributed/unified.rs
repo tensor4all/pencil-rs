@@ -1031,17 +1031,22 @@ where
         let communicator = self.core.input_pencil().topology().communicator();
         agree_run(communicator, &self.core, direction.operation(false), run)?;
         run.validate()?;
-        let local = self.preflight_out_of_place(direction, src, dst, ws);
-        if !collective_valid(communicator, local.is_ok()) {
-            return Err(local
+        let preflight = self.preflight_out_of_place(direction, src, dst, ws);
+        if !collective_valid(communicator, preflight.is_ok()) {
+            return Err(preflight
                 .err()
                 .unwrap_or(FftError::CollectivePreconditionFailed.into()));
         }
 
+        let mut outcome = StageOutcome::default();
         match direction {
-            RunDirection::Forward => self.execute_forward(src, dst, ws)?,
-            RunDirection::Inverse => self.execute_reverse(direction, src, dst, ws)?,
+            RunDirection::Forward => self.execute_forward(&mut outcome, src, dst, ws),
+            RunDirection::Inverse => self.execute_reverse(&mut outcome, direction, src, dst, ws),
         }
+        // The one agreement after the last transition: a rank whose local stage
+        // failed reports its error here instead of leaving its peers in the
+        // next collective, and the peers report the shared failure.
+        outcome.finish(communicator)?;
         Ok(MpiFftRunReport::default())
     }
 
@@ -1055,9 +1060,9 @@ where
         let communicator = self.core.input_pencil().topology().communicator();
         agree_run(communicator, &self.core, direction.operation(true), run)?;
         run.validate()?;
-        let local = self.preflight_in_place(direction, carrier, ws);
-        if !collective_valid(communicator, local.is_ok()) {
-            return Err(local
+        let preflight = self.preflight_in_place(direction, carrier, ws);
+        if !collective_valid(communicator, preflight.is_ok()) {
+            return Err(preflight
                 .err()
                 .unwrap_or(FftError::CollectivePreconditionFailed.into()));
         }
@@ -1067,135 +1072,156 @@ where
             RunDirection::Inverse => CarrierState::Input,
         };
         carrier.state = CarrierState::Poisoned;
-        let result = match direction {
-            RunDirection::Forward => self.run_forward_in_place(carrier, ws),
-            RunDirection::Inverse => self.run_reverse_in_place(direction, carrier, ws),
-        };
-        if result.is_ok() {
-            carrier.state = target;
+        let mut outcome = StageOutcome::default();
+        match direction {
+            RunDirection::Forward => self.run_forward_in_place(&mut outcome, carrier, ws),
+            RunDirection::Inverse => {
+                self.run_reverse_in_place(&mut outcome, direction, carrier, ws)
+            }
         }
-        result?;
+        // The carrier commits only after the agreement, so one rank's failure
+        // leaves it poisoned on every rank instead of half transformed.
+        outcome.finish(communicator)?;
+        carrier.state = target;
         Ok(MpiFftRunReport::default())
     }
 
     fn execute_forward(
         &self,
+        outcome: &mut StageOutcome,
         src: &PencilArray<Complex<R>, N, M>,
         dst: &mut PencilArray<Complex<R>, N, M>,
         ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-    ) -> Result<(), MpiFftError> {
+    ) {
         let core = &self.core;
-        let source = src.as_slice();
-        ws.intermediate
-            .overwrite_with(core.stages[0].input.as_ref(), |mut target| {
-                if target.as_mut_slice().len() != source.len() {
-                    return Err(FftError::PreparationFailed);
-                }
-                target.as_mut_slice().copy_from_slice(source);
-                Ok::<_, FftError>(())
-            })
-            .map_err(|error| match error {
-                OverwriteError::Array(error) => map_array(error),
-                OverwriteError::Writer(error) => MpiFftError::Fft(error),
-            })?;
+        let intermediate = &mut ws.intermediate;
+        let transpose = &mut ws.transpose;
+        outcome.local(|| {
+            let source = src.as_slice();
+            intermediate
+                .overwrite_with(core.stages[0].input.as_ref(), |mut target| {
+                    if target.as_mut_slice().len() != source.len() {
+                        return Err(FftError::PreparationFailed);
+                    }
+                    target.as_mut_slice().copy_from_slice(source);
+                    Ok::<_, FftError>(())
+                })
+                .map_err(|error| match error {
+                    OverwriteError::Array(error) => map_array(error),
+                    OverwriteError::Writer(error) => MpiFftError::Fft(error),
+                })
+        });
 
         if !matches!(core.initial_transition.forward, C2cTransition::Identity) {
-            execute_transition_timed(
+            outcome.transition(execute_transition_timed(
                 &core.initial_transition.forward,
-                &mut ws.intermediate,
-                &mut ws.transpose,
+                intermediate,
+                transpose,
                 None,
                 0,
-            )?;
+            ));
         }
-        self.stage_in_place(&core.stages[0], RunDirection::Forward, &mut ws.intermediate)?;
+        outcome.local(|| self.stage_in_place(&core.stages[0], RunDirection::Forward, intermediate));
+        #[cfg(test)]
+        outcome.local(consume_stage_failure);
 
         let last = core.stages.len() - 1;
         for (index, transition) in core.transitions.iter().enumerate() {
-            execute_transition_timed(
+            outcome.transition(execute_transition_timed(
                 &transition.forward,
-                &mut ws.intermediate,
-                &mut ws.transpose,
+                intermediate,
+                transpose,
                 None,
                 index,
-            )?;
+            ));
             let stage = &core.stages[index + 1];
             if index + 1 == last {
-                let active = ws.intermediate.active_view().map_err(map_array)?;
-                stage_into(
-                    &core.exec,
-                    stage,
-                    RunDirection::Forward,
-                    core.norm,
-                    active.as_slice(),
-                    dst.as_mut_slice(),
-                )?;
+                outcome.local(|| {
+                    let active = intermediate.active_view().map_err(map_array)?;
+                    stage_into(
+                        &core.exec,
+                        stage,
+                        RunDirection::Forward,
+                        core.norm,
+                        active.as_slice(),
+                        dst.as_mut_slice(),
+                    )
+                });
             } else {
-                self.stage_in_place(stage, RunDirection::Forward, &mut ws.intermediate)?;
+                outcome.local(|| self.stage_in_place(stage, RunDirection::Forward, intermediate));
             }
         }
         if last == 0 {
-            let active = ws.intermediate.active_view().map_err(map_array)?;
-            if active.as_slice().len() != dst.as_slice().len() {
-                return Err(FftError::PreparationFailed.into());
-            }
-            dst.as_mut_slice().copy_from_slice(active.as_slice());
+            outcome.local(|| {
+                let active = intermediate.active_view().map_err(map_array)?;
+                if active.as_slice().len() != dst.as_slice().len() {
+                    return Err(FftError::PreparationFailed.into());
+                }
+                dst.as_mut_slice().copy_from_slice(active.as_slice());
+                Ok(())
+            });
         }
-        Ok(())
     }
 
     fn execute_reverse(
         &self,
+        outcome: &mut StageOutcome,
         direction: RunDirection,
         src: &PencilArray<Complex<R>, N, M>,
         dst: &mut PencilArray<Complex<R>, N, M>,
         ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-    ) -> Result<(), MpiFftError> {
+    ) {
         let core = &self.core;
+        let intermediate = &mut ws.intermediate;
+        let transpose = &mut ws.transpose;
         let last = core.stages.len() - 1;
         let stage = &core.stages[last];
-        let source = src.as_slice();
-        ws.intermediate
-            .overwrite_with(stage.output.as_ref(), |mut target| {
-                stage_into(
-                    &core.exec,
-                    stage,
-                    direction,
-                    core.norm,
-                    source,
-                    target.as_mut_slice(),
-                )
-            })
-            .map_err(|error| match error {
-                OverwriteError::Array(error) => map_array(error),
-                OverwriteError::Writer(error) => error,
-            })?;
+        outcome.local(|| {
+            let source = src.as_slice();
+            intermediate
+                .overwrite_with(stage.output.as_ref(), |mut target| {
+                    stage_into(
+                        &core.exec,
+                        stage,
+                        direction,
+                        core.norm,
+                        source,
+                        target.as_mut_slice(),
+                    )
+                })
+                .map_err(|error| match error {
+                    OverwriteError::Array(error) => map_array(error),
+                    OverwriteError::Writer(error) => error,
+                })
+        });
 
         for index in (0..core.transitions.len()).rev() {
-            execute_transition_timed(
+            outcome.transition(execute_transition_timed(
                 &core.transitions[index].backward,
-                &mut ws.intermediate,
-                &mut ws.transpose,
+                intermediate,
+                transpose,
                 None,
                 index,
-            )?;
-            self.stage_in_place(&core.stages[index], direction, &mut ws.intermediate)?;
+            ));
+            outcome.local(|| self.stage_in_place(&core.stages[index], direction, intermediate));
         }
         if !matches!(core.initial_transition.backward, C2cTransition::Identity) {
-            execute_transition_timed(
+            outcome.transition(execute_transition_timed(
                 &core.initial_transition.backward,
-                &mut ws.intermediate,
-                &mut ws.transpose,
+                intermediate,
+                transpose,
                 None,
                 0,
-            )?;
+            ));
         }
-        let active = ws.intermediate.active_view().map_err(map_array)?;
-        if active.as_slice().len() != dst.as_slice().len() {
-            return Err(FftError::PreparationFailed.into());
-        }
-        dst.as_mut_slice().copy_from_slice(active.as_slice());
-        Ok(())
+        outcome.local(|| {
+            let active = intermediate.active_view().map_err(map_array)?;
+            if active.as_slice().len() != dst.as_slice().len() {
+                return Err(FftError::PreparationFailed.into());
+            }
+            dst.as_mut_slice().copy_from_slice(active.as_slice());
+            Ok(())
+        });
     }
 
     fn stage_in_place(
@@ -1214,98 +1240,86 @@ where
         )
     }
 
+    fn stage_in_carrier(
+        &self,
+        stage: &UnifiedStage<N, M>,
+        direction: RunDirection,
+        carrier: &mut MpiFftInPlaceArray<Complex<R>, N, M>,
+    ) -> Result<(), MpiFftError> {
+        let mut active = carrier.array.active_view_mut().map_err(map_array)?;
+        stage_in_place(
+            &self.core.exec,
+            stage,
+            direction,
+            self.core.norm,
+            active.as_mut_slice(),
+        )
+    }
+
     fn run_forward_in_place(
         &self,
+        outcome: &mut StageOutcome,
         carrier: &mut MpiFftInPlaceArray<Complex<R>, N, M>,
         ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-    ) -> Result<(), MpiFftError> {
+    ) {
         let core = &self.core;
+        let transpose = &mut ws.transpose;
         if !matches!(core.initial_transition.forward, C2cTransition::Identity) {
-            execute_transition_timed(
+            outcome.transition(execute_transition_timed(
                 &core.initial_transition.forward,
                 &mut carrier.array,
-                &mut ws.transpose,
+                transpose,
                 None,
                 0,
-            )?;
+            ));
         }
-        {
-            let mut active = carrier.array.active_view_mut().map_err(map_array)?;
-            stage_in_place(
-                &core.exec,
-                &core.stages[0],
-                RunDirection::Forward,
-                core.norm,
-                active.as_mut_slice(),
-            )?;
-        }
+        outcome.local(|| self.stage_in_carrier(&core.stages[0], RunDirection::Forward, carrier));
         #[cfg(test)]
-        consume_in_place_failure()?;
+        outcome.local(consume_stage_failure);
         for (index, transition) in core.transitions.iter().enumerate() {
-            execute_transition_timed(
+            outcome.transition(execute_transition_timed(
                 &transition.forward,
                 &mut carrier.array,
-                &mut ws.transpose,
+                transpose,
                 None,
                 index,
-            )?;
-            let mut active = carrier.array.active_view_mut().map_err(map_array)?;
-            stage_in_place(
-                &core.exec,
-                &core.stages[index + 1],
-                RunDirection::Forward,
-                core.norm,
-                active.as_mut_slice(),
-            )?;
+            ));
+            outcome.local(|| {
+                self.stage_in_carrier(&core.stages[index + 1], RunDirection::Forward, carrier)
+            });
         }
-        Ok(())
     }
 
     fn run_reverse_in_place(
         &self,
+        outcome: &mut StageOutcome,
         direction: RunDirection,
         carrier: &mut MpiFftInPlaceArray<Complex<R>, N, M>,
         ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-    ) -> Result<(), MpiFftError> {
+    ) {
         let core = &self.core;
+        let transpose = &mut ws.transpose;
         let last = core.stages.len() - 1;
-        {
-            let mut active = carrier.array.active_view_mut().map_err(map_array)?;
-            stage_in_place(
-                &core.exec,
-                &core.stages[last],
-                direction,
-                core.norm,
-                active.as_mut_slice(),
-            )?;
-        }
+        outcome.local(|| self.stage_in_carrier(&core.stages[last], direction, carrier));
         for index in (0..core.transitions.len()).rev() {
-            execute_transition_timed(
+            outcome.transition(execute_transition_timed(
                 &core.transitions[index].backward,
                 &mut carrier.array,
-                &mut ws.transpose,
+                transpose,
                 None,
                 index,
-            )?;
-            let mut active = carrier.array.active_view_mut().map_err(map_array)?;
-            stage_in_place(
-                &core.exec,
-                &core.stages[index],
-                direction,
-                core.norm,
-                active.as_mut_slice(),
-            )?;
+            ));
+            outcome.local(|| self.stage_in_carrier(&core.stages[index], direction, carrier));
         }
         if !matches!(core.initial_transition.backward, C2cTransition::Identity) {
-            execute_transition_timed(
+            outcome.transition(execute_transition_timed(
                 &core.initial_transition.backward,
                 &mut carrier.array,
-                &mut ws.transpose,
+                transpose,
                 None,
                 0,
-            )?;
+            ));
         }
-        Ok(())
     }
 
     fn preflight_out_of_place(
@@ -1443,10 +1457,57 @@ fn agree_run<const N: usize, const M: usize>(
     Ok(())
 }
 
+/// Collects the first local failure while every collective step still runs.
+///
+/// A local stage failure leaves this rank's payload unusable, but its peers are
+/// already at the next transition. The run records the first error, skips its
+/// remaining local stages, keeps executing every transition, and the caller
+/// makes one agreement before it returns: the failing rank reports its own
+/// error and the peers report
+/// [`FftError::CollectivePreconditionFailed`].
+#[derive(Default)]
+struct StageOutcome {
+    first_error: Option<MpiFftError>,
+}
+
+impl StageOutcome {
+    /// Runs a local step unless an earlier step already failed.
+    fn local(&mut self, step: impl FnOnce() -> Result<(), MpiFftError>) {
+        if self.first_error.is_none() {
+            self.record(step());
+        }
+    }
+
+    /// Runs a transition every rank must execute, whatever failed locally.
+    fn transition(&mut self, step: Result<(), FftError>) {
+        self.record(step.map_err(MpiFftError::from));
+    }
+
+    fn record(&mut self, result: Result<(), MpiFftError>) {
+        if self.first_error.is_none() {
+            self.first_error = result.err();
+        }
+    }
+
+    /// Agrees the run's outcome with the peers and returns the local error.
+    fn finish(
+        self,
+        communicator: &mpi::topology::CartesianCommunicator,
+    ) -> Result<(), MpiFftError> {
+        agree_result(
+            communicator,
+            match self.first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            },
+        )
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static PREPARE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static IN_PLACE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STAGE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Makes the next local stage preparation fail on this rank.
@@ -1455,10 +1516,11 @@ pub(crate) fn inject_prepare_failure() {
     PREPARE_FAILURE.with(|slot| slot.set(true));
 }
 
-/// Makes the next in-place execution fail after its first local stage.
+/// Makes the next forward execution fail after its first local stage on this
+/// rank, out of place or in place.
 #[cfg(test)]
-pub(crate) fn inject_in_place_failure() {
-    IN_PLACE_FAILURE.with(|slot| slot.set(true));
+pub(crate) fn inject_stage_failure() {
+    STAGE_FAILURE.with(|slot| slot.set(true));
 }
 
 #[cfg(test)]
@@ -1467,8 +1529,8 @@ fn consume_prepare_failure() -> bool {
 }
 
 #[cfg(test)]
-fn consume_in_place_failure() -> Result<(), MpiFftError> {
-    if IN_PLACE_FAILURE.with(|slot| slot.replace(false)) {
+fn consume_stage_failure() -> Result<(), MpiFftError> {
+    if STAGE_FAILURE.with(|slot| slot.replace(false)) {
         return Err(FftError::PreparationFailed.into());
     }
     Ok(())
