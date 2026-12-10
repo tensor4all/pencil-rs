@@ -135,7 +135,7 @@ taskset -c 0-15 python3 paired-c2c.py "$CARGO_TARGET_DIR/release/examples/paired
 | `64^3` | f32 | 6.712441 | 6.614636 | 0.9854 | 0.0011 | 0.0371 |
 | `64^3` | f64 | 8.748723 | 8.377524 | 0.9576 | 0.0008 | 0.0077 |
 
-組内・組間のばらつきは全セル・両 arm で上限 0.05 以内で、`paired-c2c.py` の出力は `Diagnostic complete (not a campaign gate verdict)`。全 4 セルで tenferro の pooled median が T0 以下だった。前回の 4 つの比と比べると差は 0.01 以内（`32^3` f32 は 0.9813 → 0.9907）。ELF SHA-256 は `ae9cef6a93a699f6e5b2c042a243076dc54b0d69a4053ec6fd3452b98b7e0b8a` で、前回と異なる（`paired_c2c` のソースと lockfile `2a1bead2…` は同一、再ビルドの結果がビット単位で一致しない理由は未調査）。これも 4 セルの診断で、`pencil-benchmark` の全 suite に対する 1.05 倍ゲートの PASS ではない。
+組内・組間のばらつきは全セル・両 arm で上限 0.05 以内で、`paired-c2c.py` の出力は `Diagnostic complete (not a campaign gate verdict)`。全 4 セルで tenferro の pooled median が T0 以下だった。前回の比との差は、`32^3` f32 が 0.0094、f64 が 0.0070、`64^3` f64 が 0.0005 で、`64^3` f32 だけが 0.0427（0.9427 → 0.9854）と大きい。後者の原因は調べていない。ELF SHA-256 は `ae9cef6a93a699f6e5b2c042a243076dc54b0d69a4053ec6fd3452b98b7e0b8a` で、前回と異なる（`paired_c2c` のソースと lockfile `2a1bead2…` は同一、再ビルドの結果がビット単位で一致しない理由は未調査）。これも 4 セルの診断で、`pencil-benchmark` の全 suite に対する 1.05 倍ゲートの PASS ではない。
 
 ## スレッドと依存
 
