@@ -272,11 +272,6 @@ is where `logical_offsets` finds the spatial coordinate of a linear index. -/
 def logicalOff (L : Layout N) (g : Fin N → ℕ) : ℕ :=
   finColMajor L.ext (fun a => g a - L.lo a)
 
-theorem memExt_def (L : Layout N) (p : Fin N) : L.memExt p = L.ext (L.perm p) := rfl
-
-theorem memIdx_def (L : Layout N) (g : Fin N → ℕ) (p : Fin N) :
-    L.memIdx g p = g (L.perm p) - L.lo (L.perm p) := rfl
-
 /-- The stride of the axis at memory position `p` is the product of the memory
 extents before `p`. -/
 theorem stride_perm (L : Layout N) (p : Fin N) :
@@ -299,18 +294,6 @@ theorem off_eq_finColMajor_mem (L : Layout N) (g : Fin N → ℕ) :
   refine Finset.sum_congr rfl (fun p (_ : p ∈ Finset.univ) => ?_)
   rw [stride_perm]
   rfl
-
-/-- The offset only depends on the local indices, and it is linear in them. -/
-theorem off_eq_sum_shift (L : Layout N) (g base : Fin N → ℕ)
-    (hbase : ∀ a, L.lo a ≤ base a) (hg : ∀ a, base a ≤ g a) :
-    L.off g = L.off base + ∑ a, (g a - base a) * L.stride a := by
-  unfold off
-  rw [← Finset.sum_add_distrib]
-  refine Finset.sum_congr rfl (fun a (_ : a ∈ Finset.univ) => ?_)
-  have h1 : L.lo a ≤ base a := hbase a
-  have h2 : base a ≤ g a := hg a
-  have h3 : g a - L.lo a = (base a - L.lo a) + (g a - base a) := by omega
-  rw [h3, Nat.add_mul]
 
 end Layout
 

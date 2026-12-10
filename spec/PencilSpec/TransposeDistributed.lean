@@ -96,9 +96,6 @@ theorem mem_inter_iff (r₁ r₂ : Region N) (g : Fin N → ℕ) :
   · rintro ⟨h₁, h₂⟩ a
     exact ⟨max_le (h₁ a).1 (h₂ a).1, lt_min (h₁ a).2 (h₂ a).2⟩
 
-theorem ext_pos_iff (r : Region N) (a : Fin N) : 0 < r.ext a ↔ r.lo a < r.hi a :=
-  Nat.sub_pos_iff_lt
-
 /-- The region's block layout with the identity permutation has the region's size. -/
 theorem size_eq_localLen (r : Region N) :
     r.size = (r.layout (Equiv.refl (Fin N))).localLen := rfl
@@ -252,27 +249,6 @@ theorem axisCoord_of_notMem (P : Pencil N M) (c : Fin M → ℕ) (a : Fin N)
   unfold axisCoord
   exact Finset.sum_eq_zero (fun t _ => by simp [h t])
 
-theorem axisParts_pos (P : Pencil N M) (a : Fin N) : 0 < P.axisParts a := by
-  unfold axisParts
-  refine Nat.pos_of_ne_zero (Finset.prod_ne_zero_iff.mpr (fun t _ => ?_))
-  by_cases h : P.dec t = a
-  · simp [h, Nat.pos_iff_ne_zero.mp (P.parts_pos t)]
-  · simp [h]
-
-theorem axisCoord_lt (P : Pencil N M) {c : Fin M → ℕ} (hc : P.Valid c) (a : Fin N) :
-    P.axisCoord c a < P.axisParts a := by
-  by_cases h : ∃ t, P.dec t = a
-  · obtain ⟨t, ht⟩ := h
-    rw [← ht, axisParts_dec, axisCoord_dec]
-    exact hc t
-  · simp only [not_exists] at h
-    rw [axisParts_of_notMem P a h, axisCoord_of_notMem P c a h]
-    exact Nat.one_pos
-
-theorem axisCoord_update_same (P : Pencil N M) (c : Fin M → ℕ) (t : Fin M) (k : ℕ) :
-    P.axisCoord (Function.update c t k) (P.dec t) = k := by
-  rw [axisCoord_dec, Function.update_self]
-
 theorem axisCoord_update_of_ne (P : Pencil N M) (c : Fin M → ℕ) {t : Fin M} (k : ℕ)
     {a : Fin N} (h : P.dec t ≠ a) :
     P.axisCoord (Function.update c t k) a = P.axisCoord c a := by
@@ -300,16 +276,6 @@ theorem box_hi_of_notMem (P : Pencil N M) (c : Fin M → ℕ) (a : Fin N)
     (h : ∀ t, P.dec t ≠ a) : (P.box c).hi a = P.globalShape a := by
   simp only [box, axisParts_of_notMem P a h, axisCoord_of_notMem P c a h, partEnd,
     Nat.zero_add, Nat.mul_one, Nat.div_one]
-
-theorem box_ext_of_notMem (P : Pencil N M) (c : Fin M → ℕ) (a : Fin N)
-    (h : ∀ t, P.dec t ≠ a) : (P.box c).ext a = P.globalShape a := by
-  unfold Region.ext
-  rw [box_lo_of_notMem P c a h, box_hi_of_notMem P c a h]
-  omega
-
-theorem box_lo_le_hi (P : Pencil N M) (c : Fin M → ℕ) (a : Fin N) :
-    (P.box c).lo a ≤ (P.box c).hi a :=
-  partStart_le_partEnd _ _ _
 
 /-- **Ownership.** Every in-bounds global coordinate belongs to the box of exactly one
 topology coordinate, the same unique-owner rule as `partition_unique_owner` applied to
@@ -435,14 +401,6 @@ theorem sendRegion_eq_recvRegion {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
     sendRegion PS PD t c k = recvRegion PS PD t (Function.update c t k) (c t) := by
   unfold sendRegion recvRegion
   rw [Function.update_idem, Function.update_eq_self]
-
-/-- A sender's block for peer `k` and the receiver's block for peer `c t` have the same
-length, so the exchange moves whole segments. -/
-theorem sendRegion_size_eq {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
-    (k : ℕ) :
-    (sendRegion PS PD t c k).size =
-      (recvRegion PS PD t (Function.update c t k) (c t)).size := by
-  rw [sendRegion_eq_recvRegion]
 
 /-- The peer's source box on the changed axis is the peer's own partition range. -/
 theorem box_update_lo {N M : ℕ} (P : Pencil N M) (c : Fin M → ℕ) (t : Fin M) (j : ℕ) :
@@ -806,11 +764,11 @@ theorem distributedTranspose_owner_value {N M : ℕ} {α : Type} (PS PD : Pencil
     (h : DecompChange PS PD t) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α)
     {g : Fin N → ℕ} (hg : ∀ a, g a < PS.globalShape a) {cS cD : Fin M → ℕ}
     (hS : PS.Owns g cS) (hD : PD.Owns g cD) (e : ℕ) (he : e < extra)
-    (j : Fin (PS.parts t)) (hj : g ∈ (recvRegion PS PD t cD j).toSet)
-    (hlt : dstSlot PD cD e g < (PD.layout cD).localLen * extra) :
-    unpackedStorage PS PD t h cD hD.1 extra (dstSlot PD cD e g) hlt src =
+    (j : Fin (PS.parts t)) (hj : g ∈ (recvRegion PS PD t cD j).toSet) :
+    unpackedStorage PS PD t h cD hD.1 extra (dstSlot PD cD e g) (dstSlot_lt PD cD hD.2 he) src =
       src cS (e * (PS.layout cS).localLen + (PS.layout cS).off g) := by
-  rw [distributedTranspose_value PS PD t h cD hD.1 extra src e he g j hj hlt,
+  rw [distributedTranspose_value PS PD t h cD hD.1 extra src e he g j hj
+      (dstSlot_lt PD cD hD.2 he),
     recvRegion_peer_eq_owner PS PD t h hg hS hD hj, owner_eq_update PS PD t h hg hS hD]
   simp only [Function.update_self]
 

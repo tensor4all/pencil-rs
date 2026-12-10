@@ -22,6 +22,27 @@ models, independent of the Rust Cargo workspace.
   bijection (`colMajorDecode_offset`, `colMajorOffset_decode`), and transpose
   interval-intersection routing and conservation (`transpose_unique_route`,
   `transpose_send_sum`, `transpose_recv_sum`, `transpose_total_conservation`).
+- `PencilSpec/Transpose.lean`: value-level correctness of the local transpose.
+  A `Layout` is a box plus the axis permutation `AxisPermutation` builds, with
+  `region_walk`'s stride, `logical_offsets`'s column-major offset, and
+  `local_len`; the offset is a bijection from the in-box coordinates onto
+  `0 ..< localLen` (`off_bijOn`). `LocalTransposePlan::execute_views` is modeled
+  as its loop, whose destination map is a bijection on the written range
+  (`localIndex_bijective`, every destination slot written exactly once) and
+  whose value theorem is `localTranspose_value`.
+- `PencilSpec/TransposeDistributed.lean`: value-level correctness of the
+  distributed transpose. `Pencil` is a rank distribution (global shape, process
+  grid, injective spatial-axis decomposition, local permutation) with
+  `local_ranges_for`'s `box` and the unique owner of a global coordinate
+  (`owns_existsUnique`). Send and receive regions agree as identical rectangles
+  (`sendRegion_eq_recvRegion`, theorem 2); the receive regions partition the
+  destination box (`recvRegion_existsUnique`) and every destination storage slot
+  has unique writer (`unpack_write_unique`), the peer segments are disjoint
+  (`sendSeg_disjoint`, `sendSeg_lt_sendLen`) (theorem 3); and the end-to-end
+  claim `distributedTranspose_owner_value` states that each destination slot
+  `e * localLen + off layoutD g` holds the source value at
+  `e * localLen + off layoutS g`, with `selfRegion_value` covering the
+  `skip_self` path (theorem 4).
 - `PencilSpec/Reductions/DhtViaC2c.lean`: proves single-FFT even/odd mirror
   extraction matches `PencilSpec.dht`.
 - `PencilSpec/Reductions/R2rViaC2c.lean`: proves symmetric/antisymmetric
