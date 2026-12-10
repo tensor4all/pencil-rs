@@ -23,7 +23,28 @@ cargo +1.96.0 test --manifest-path tools/tenferro-check/Cargo.toml --profile ci 
 
 実数の縮約軸は format 8 の最小選択軸を tenferro の軸リストの末尾に移す。逆方向には偶奇にかかわらず元の実数長を指定する。単独 `C2rPlan::inverse` 相当の R2C では、縮約後の長さでなく選択した実数軸長の積でスケールする。
 
-以下は独立ハーネスのディレクトリで実行する。`FIXTURES` は `tools/fftw-reference/check.sh` と同じソース検証を経て `generate.jl` が生成したディレクトリを指す。
+参照値 `FIXTURES` は pencil-rs のルートで次のように生成する。`tools/fftw-reference/check.sh` と同じく Julia 1.12.6 で固定パッケージのソースを検証し、`Manifest.toml` が変わらないことを確かめてから `generate.jl` を実行する。`check.sh` は一時ディレクトリに生成して終了時に消すため、残す先を `FIXTURES`（新規ディレクトリ）で指定する。
+
+```sh
+# pencil-rs のルートで実行。FIXTURES は存在しないパス。
+set -euo pipefail
+P=tools/fftw-reference
+W=$(mktemp -d)
+export JULIA_DEPOT_PATH="$W/depot" JULIA_NUM_THREADS=1 JULIA_NUM_PRECOMPILE_TASKS=1 \
+  JULIA_PKG_PRECOMPILE_AUTO=0 JULIA_LOAD_PATH="@:@stdlib"
+J=(julia --compiled-modules=no --startup-file=no --history-file=no --project="$W")
+cp "$P/Project.toml" "$P/Manifest.toml" "$W/"
+mkdir "$FIXTURES"
+"${J[@]}" -L "$P/verify_sources.jl" \
+  -e 'verify_sources(; preflight=true); Pkg.instantiate(; allow_build=false, allow_autoprecomp=false); verify_sources()'
+cmp "$W/Manifest.toml" "$P/Manifest.toml"
+"${J[@]}" -L "$P/verify_sources.jl" -e 'verify_sources(); include(popfirst!(ARGS))' "$P/generate.jl" "$FIXTURES"
+rm -rf "$W"
+```
+
+2026-12-10 にこの手順を `014bba4` で実行し、固定 9 パッケージのソース検証を通って 96 個の参照値を生成した（約 2 分 40 秒）。続けて下の 3 つの `reference` 実行がすべて `PASS` だった。最小構成は実数 24・C2C 8・R2R/DHT 32 の各参照値に一致し、`fftw` の 1・2 スレッドは実数 24・C2C 8 が一致、R2R/DHT 32 は想定どおり `Unsupported` だった。
+
+以下は独立ハーネスのディレクトリで実行する。
 
 ```sh
 set -e
@@ -49,6 +70,29 @@ cargo +1.96.0 run --release --locked --example allocations
 このモデルは pencil の非公開 `validate_boundary` を直接呼ばず、ランク間の MAX/SUM、全ランクの事前合意、分割・転置は行わない。既存の MPI テストとこのモデルが個別に通ったことは、tenferro を実際に組み込んだ複数ランクでの原子性の証明ではない。E0 では既存の collective 検査を残した実経路で失敗時の出力保存を検証する。
 
 直列 CPU の `f64` で、独立した新規エンジンの `rfft_into` と `irfft_into` を各方向で 2 回呼んだ。長さ 1 では、どちらも 2 回目に Rust ヒープ要求 1 回（8 バイト）が残った。同じ向きの長さ 4 の呼び出しで先に内部バッファを準備すると、長さ 1 の 2 回目の要求はゼロになった。さらに各方向を独立した新規エンジンで、内部バッファ上の長さ 4 → 長さ 1 の順で準備してから別の利用者バッファに交換した。長さ 1 の初回・2 回目のどちらも要求は 0 回だった。これは E0 の初期化に使える条件であり、MPI を含めた E0 の実測ではない。
+
+`allocations` は操作ごとに新しい実行器とエンジンを作り、初回と 2 回目の Rust ヒープ要求（回数、最大単発バイト数）と、その後の実行器キャッシュの保持量（`cache_stats().retained_bytes`）を出す。2026-12-10 に `--release` で実行した値を示す（`--profile ci` との一致は下記）。
+
+| 操作 | 格子 | 初回（回数, 最大バイト） | 2 回目 | 実行器の保持量（バイト） |
+|---|---|---|---|---:|
+| `fft_into`（軸 1） | `32^3` | 21, 512 | 0, 0 | 552 |
+| `fftn_into` | `32^3` | 33, 524288 | 0, 0 | 1050024 |
+| `fftn_in_place` | `32^3` | 10, 512 | 0, 0 | 40 |
+| `ifftn_in_place` | `32^3` | 10, 512 | 0, 0 | 40 |
+| `r2r_into` | `32^3` | 28, 1280 | 0, 0 | 552 |
+| `dht_into` | `32^3` | 27, 512 | 0, 0 | 552 |
+| `fft_into`（軸 1） | `64^3` | 21, 2048 | 0, 0 | 552 |
+| `fftn_into` | `64^3` | 33, 4194304 | 0, 0 | 8390056 |
+| `fftn_in_place` | `64^3` | 10, 2048 | 0, 0 | 40 |
+| `ifftn_in_place` | `64^3` | 10, 2048 | 0, 0 | 40 |
+| `r2r_into` | `64^3` | 28, 2560 | 0, 0 | 552 |
+| `dht_into` | `64^3` | 27, 1024 | 0, 0 | 552 |
+| `rfft_into` | `n=32` | 29, 368 | 0, 0 | — |
+| `irfft_into` | `n=32` | 30, 368 | 0, 0 | — |
+| `rfft_into` | `n=1`、準備なし | 27, 368 | 1, 8 | — |
+| `irfft_into` | `n=1`、準備なし | 28, 368 | 1, 8 | — |
+
+保持量は `Schedule.intermediates` 単独の値ではなく、実行器キャッシュ全体の値である。tenferro はその内訳を公開していないので、`Schedule.intermediates` の保持量は直接は測っていない。推定では、多軸の `fftn_into` が格子のおよそ 2 倍（`32^3` で 1048576 バイト + 1448）を保持し、単軸と in-place は格子に比例する保持がない（`32^3`、`64^3` とも 40 または 552 バイト）。実数の `n=1` 以外の行は、R2C/C2R の保持量を出していない。
 
 `Complex64` の `32x32x32` 格子（524288 バイト）では、初回の最大単発要求は `fftn_into` が 524288 バイト、`fftn_in_place` と `ifftn_in_place` が各 512 バイトだった。実行器全体が報告した保持量は順に 1050024、40、40 バイトであり、個別バッファの内訳やコピー回数は測っていない。これらの経路と単軸 `fft_into`、`r2r_into`、`dht_into` は 2 回目に Rust ヒープを要求しなかった。論理 9 軸から空間軸 1 を選んで 3 軸に畳んだ借用ビューの構築も要求ゼロだった。アロケータは FFTW 内の native malloc を数えない。
 
@@ -82,7 +126,7 @@ taskset -c 0-15 python3 paired-c2c.py "$CARGO_TARGET_DIR/release/examples/paired
 
 **判定は比較全体で `INCONCLUSIVE`**。`32^3` f64 の tenferro のセット中央値は順に 926701、1022998、938256、930766、946720、940404 ns で、半範囲 / 中央値が 0.051258（上限 0.05）。他のセルが範囲内でも速度回帰の有無は結論しない。この揺れの原因は未特定。閾値変更・個別セットの再計測はしていない。ELF SHA-256 は `0d46edbc85b27b93ba96fff93476ec7505d4d52bd6f00e5c2984d99a73249aa1`、lockfile は `2a1bead2c08e89cdf6bffe11557ee90fa029712ad9ad4a1ec062cd6752253327`。guard checkout は `f02c747`、`pinned.sh` と `idle_cpus.py` は `d82ec20` と同一だった。
 
-2026-12-10 06:46 UTC に、同じ手順と同じ判定基準で 6 組を計測し直した。上の判定不能の結果は差し替えずに残す。ハーネスは `014bba4`（`3cc4cfa` からの差分は `tests/endpoint_pipeline.rs` のみで、`paired_c2c` は同一）、ホスト `shimanto`、CPU 16、turbo 無効。計測前に、利用者のプロセスで CPU 許可リストが `0-31` のもの（他の pi セッション、agentmemory など）を `0-15` に移し、ノード 1（CPU 16–31）を空けた。全 12 プロセスで affinity は `16`、guard は実行前後とも idle。[全時系列（ns）](tenferro-fft-paired-c2c-20261210.csv)を残す。
+2026-12-10 06:46 UTC に、同じ手順と同じ判定基準で 6 組を計測し直した。上の判定不能の結果は差し替えずに残す。ハーネスは `014bba4`（`3cc4cfa` からの差分は `tests/endpoint_pipeline.rs` のみで、`paired_c2c` は同一）、ホスト `shimanto`、CPU 16、turbo 無効。計測前に、利用者のプロセスで CPU 許可リストが `0-31` のもの（他の pi セッション、agentmemory など）を `0-15` に移し、ノード 1（CPU 16–31）を空けた。全 12 プロセスで affinity は `16`、guard は実行前後とも idle。[全時系列（ns）](tenferro-fft-paired-c2c-20261210.csv)を、12/09 と同じく実行順（偶数組は T0 が先、奇数組は tenferro が先）で残す。
 
 | 格子 | 精度 | T0 の pooled median (ms) | tenferro の pooled median (ms) | tenferro/T0（診断値） | 組内の最大半 IQR / 中央値 | 組間の最大半範囲 / 中央値 |
 |---|---|---:|---:|---:|---:|---:|
