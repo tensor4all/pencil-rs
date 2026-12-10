@@ -88,7 +88,8 @@ plan.inverse_in_place(&mut carrier, &mut workspace, &run)?;
 
 Plans with equal input and output element types also provide the in-place
 methods over an `MpiFftInPlaceArray` carrier; `MpiFftError` is the single error
-type, and `MpiFftRunReport` carries whatever the `MpiFftRunOptions` request.
+type, and `MpiFftRunReport` is where a later slice will report the per-stage
+timings that `MpiFftRunOptions` asks for.
 Construction agrees the header and the full descriptor (shape, grid, extra
 shape, per-axis transforms, value kinds, scalar width, layout, backend word and
 the backend revision tag) first, then agrees the local preparation under its own
