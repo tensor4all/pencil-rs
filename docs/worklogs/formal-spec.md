@@ -26,7 +26,11 @@
     exactly-once write claims, and the end-to-end value preservation across
     ranks through the real send and receive buffers, including the `skip_self`
     direct copy), and `spec/PencilSpec/RegionWalk.lean` (the modeled region
-    walk's read and write indices agree with those specifications).
+    walk's read and write indices agree with those specifications), and
+    `spec/PencilSpec/SpatialRemap.lean` (the `SpatialRemapPlan` affine
+    destination-to-source map over raw `i128` offsets, its per-axis and
+    product bijection on the bounded coordinate box, and the binary-search
+    `partition_owner`).
   - Algorithm-specific conformance proofs under `spec/PencilSpec/Reductions/`:
     `DhtViaC2c.lean` (single complex DFT + mirror extraction) and
     `R2rViaC2c.lean` (symmetric/antisymmetric embedding into a complex DFT,
@@ -85,6 +89,18 @@
     custom axiom. `@[implemented_by]` and `@[extern]` are not checked: they
     change compiled code only, and reach a proof only through native
     evaluation, which needs such an axiom.
+  - Spatial remap arithmetic (issue #266, Wave 1 Step B-1).
+    [`SpatialRemap.lean`](../../spec/PencilSpec/SpatialRemap.lean) proves
+    that reducing the raw offset before adding it does not change the final
+    residue. The descriptor still compares raw offsets. If the extent fits
+    `u64`, the normalized sum fits `i128` for any raw `i128` offset. The
+    per-axis inverse yields the destination-to-source product bijection
+    `affineCoordSetEquiv`. The modeled `partition_owner` shrinks `high - low`
+    at each step and returns the unique `ArrayLayout` owner, even across
+    empty ranges. The in-tree examples cover an extent-one reflection,
+    an empty local box, one rank, and loss of injectivity when `sign = 0`.
+    In an isolated copy, making the end of the search interval inclusive
+    broke `partitionOwnerAux_sound`.
   - Value-level transpose correctness (issue #257). The local transpose proves
     the storage offset is a bijection from the local box onto
     `0 ..< local_len` (`off_bijOn`), that `logical_offsets`'s destination map is
@@ -185,6 +201,11 @@
   and permutation on every rank, and assumes the exchange completes. A rank
   with a different topology, an MPI failure, a panic or a lost process is
   outside the model and remains covered by the Rust tests.
+- **Spatial remap arithmetic**: `partitionOwner` follows the Rust search
+  over natural numbers. The model does not check machine sizes or MPI
+  `Count` conversions. `affineAxis_i128_bounds` covers the normalized sum
+  under the explicit `u64` extent bound. Descriptor agreement, requests,
+  and payload writes are separate from the arithmetic proof.
 - **No mechanical Rust-to-spec link**: Correspondence between the Lean/TLA+
   definitions and Rust code (`crates/pencil-array`, `crates/pencil-fft`) is
   maintained by review and tests, not by code extraction or refinement proofs.
