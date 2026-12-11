@@ -145,6 +145,12 @@
     violates `SendsDrainedBeforeFinalBarrier` (exit 12), skipping `RunCallback`
     violates `CallbackRanBeforeSendWait` (exit 12), and a missing
     `tla2tools.jar` exits non-zero.
+  - The runner now registers each config with its model and gives each run a
+    fresh TLC metadata directory. The old and new runners reached identical
+    state counts on the four P2P configs. On OpenJDK 25.0.5.1 and TLC 1.8.0,
+    `./spec/tla/verify_tla.sh /tmp/tla2tools-v1.8.0.jar` completed in 7.02 s
+    in one local run. In a temporary copy, adding `Orphan.cfg` or `Orphan.tla`
+    separately made the runner exit 1 before invoking TLC.
 
 ## Remaining Constraints and Unverified Areas
 

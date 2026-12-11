@@ -1,8 +1,9 @@
 # TLA+ Protocol Models (`spec/tla/`)
 
-Finite-state TLC models of `crates/pencil-array/src/point_to_point_transpose.rs`
-(`agree_preflight_and_reservation`, `execute_point_to_point_exchange_core`,
-`execute_point_to_point_exchange_callback`), decoupled from the Cargo workspace.
+The TLC models are independent of the Cargo workspace. The P2P model covers
+`agree_preflight_and_reservation`, `execute_point_to_point_exchange_core`, and
+`execute_point_to_point_exchange_callback` in
+`crates/pencil-array/src/point_to_point_transpose.rs`.
 
 ## Configurations
 
@@ -24,3 +25,8 @@ Requires Java and `tla2tools.jar` (CI pins `v1.8.0`):
 ```sh
 ./verify_tla.sh /path/to/tla2tools.jar
 ```
+
+Register each passing configuration in `verify_tla.sh` as `config.cfg:Model.tla`.
+A model can have several configurations. Each configuration runs in a separate
+TLC metadata directory. The runner rejects duplicate mappings, unregistered
+configurations, and models without a configuration before it starts TLC.
