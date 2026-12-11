@@ -263,6 +263,54 @@ fn broadcast_hoisted_out_of_spatial_loop(body: &str) -> bool {
     }
 }
 
+fn check_wire_protocol_source(collectives: &str, failures: &mut Vec<String>) {
+    let header: String = function_body(include_str!("../src/preflight.rs"), "agree_header")
+        .split_whitespace()
+        .collect();
+    let header_wire = concat!(
+        "expand_for_max(&header,&mutpaired);",
+        "comm.all_reduce_into(&paired[..],&mutreduced[..],SystemOperation::max());",
+    );
+    if !header.contains("header:[u64;HEADER_WORDS]")
+        || !header.contains("letmutpaired=[0u64;2*HEADER_WORDS];")
+        || !header.contains("letmutreduced=[0u64;2*HEADER_WORDS];")
+        || occurrences(&header, ".all_reduce_into(") != 1
+        || !header.contains(header_wire)
+        || !header.ends_with("split_min_max(&reduced,&mutminimum,&mutmaximum);minimum==maximum}")
+    {
+        failures.push("#266: fixed header must exchange 10 complemented u64 words by MAX".into());
+    }
+
+    let gather: String = function_body(collectives, "gather_layout")
+        .split_whitespace()
+        .collect();
+    let gather_messages = [
+        "gather_communicator.process_at_rank(root_rank).send_with_tag(seed,GATHER_SEED_TAG)",
+        concat!(
+            "gather_communicator.process_at_rank(i32::try_from(metadata.first_nonempty)",
+            ".expect(\"rankfitsMPI\")).receive_with_tag::<T>(GATHER_SEED_TAG)",
+        ),
+        concat!(
+            "gather_communicator.process_at_rank(i32::try_from(source_rank)",
+            ".expect(\"rankfitsMPI\")).receive_into_with_tag(scratch_block,GATHER_PAYLOAD_TAG)",
+        ),
+        concat!(
+            "gather_communicator.process_at_rank(root_rank)",
+            ".send_with_tag(view.as_slice(),GATHER_PAYLOAD_TAG)",
+        ),
+    ];
+    if !gather.contains("letgather_communicator=communicator.duplicate();")
+        || occurrences(&gather, "GATHER_SEED_TAG") != 2
+        || occurrences(&gather, "GATHER_PAYLOAD_TAG") != 2
+        || gather_messages
+            .iter()
+            .any(|message| !gather.contains(message))
+    {
+        failures
+            .push("#266: gather seed and payload must use only the duplicated communicator".into());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Contract test.
 // ---------------------------------------------------------------------------
@@ -495,6 +543,7 @@ fn array_refactor_contracts() {
 
     // #116: the map-reduce-many preflight must agree exactly one fixed header.
     let collectives_source = production_source(include_str!("../src/collectives.rs"));
+    check_wire_protocol_source(collectives_source, &mut failures);
     let header_agreements = header_agreements_on_many_path(collectives_source);
     if header_agreements != 1 {
         failures.push(format!(

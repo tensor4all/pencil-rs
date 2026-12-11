@@ -318,6 +318,9 @@ mod pencil;
 mod point_to_point_transpose;
 mod pointwise;
 mod preflight;
+#[cfg(test)]
+#[path = "tests/protocol.rs"]
+mod protocol_tests;
 mod spatial_remap;
 mod topology;
 mod transpose;
