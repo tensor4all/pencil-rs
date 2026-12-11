@@ -6,6 +6,7 @@ use std::{
     marker::PhantomData,
     mem::size_of,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use mpi::datatype::Equivalence;
@@ -23,9 +24,10 @@ use tenferro_tensor::{
 use thiserror::Error;
 
 use super::{
-    C2cStageTransition, C2cTransition, DistributedLayout, FftError, agree_execution_descriptor_ref,
-    agree_header, agree_result, build_c2c_route_ordered, build_transitions, collective_descriptor,
-    collective_valid, initialized_vec, pencil_columns, registered_pencils, zero_complex,
+    C2cStageTransition, C2cTransition, DistributedLayout, FftError, TransformTiming,
+    agree_execution_descriptor_ref, agree_header, agree_result, build_c2c_route_ordered,
+    build_transitions, collective_descriptor, collective_valid, execute_transition_timed,
+    initialized_vec, pencil_columns, record_fft_timing, registered_pencils, zero_complex,
 };
 use crate::{Complex, FftReal};
 
@@ -80,11 +82,21 @@ const TENFERRO_REVISION_TAG: u64 = 0x71a5_317c_bf79_b8ce;
 /// payload communication, so ranks that pass different options fail together
 /// instead of hanging.
 ///
-/// This slice rejects every non-default option.
+/// `timing` is supported. This slice still rejects `overlap`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MpiFftRunOptions {
     /// Collect a per-stage timing report into [`MpiFftRunReport::timing`].
+    ///
+    /// One slot holds one route stage in forward route order, and the
+    /// transition between stages `i` and `i + 1` lands in slot `i`. A complex
+    /// plan also reports its initial transition in slot 0; the real families
+    /// leave their input and output redistributions out of the slots. The run
+    /// total is this rank's wall-clock duration of the whole call, including
+    /// the descriptor agreement, the preflight, the copies and the closing
+    /// agreement. The timing of a call is never reduced across ranks.
+    ///
+    /// A run without timing reads no clock and reports `None`.
     pub timing: bool,
     /// Overlap the next local stage with point-to-point communication.
     pub overlap: bool,
@@ -96,9 +108,6 @@ impl MpiFftRunOptions {
     }
 
     fn validate(self) -> Result<(), MpiFftError> {
-        if self.timing {
-            return Err(MpiFftError::Unsupported("MpiFftRunOptions::timing"));
-        }
         if self.overlap {
             return Err(MpiFftError::Unsupported("MpiFftRunOptions::overlap"));
         }
@@ -109,9 +118,9 @@ impl MpiFftRunOptions {
 /// What one execution reports.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MpiFftRunReport<const N: usize> {
-    /// Per-stage timings. This slice rejects [`MpiFftRunOptions::timing`], so
-    /// the field is always `None`.
-    pub timing: Option<super::TransformTiming<N>>,
+    /// Per-stage timings, present exactly when the run asked for them and
+    /// succeeded. [`MpiFftRunOptions::timing`] documents the slots.
+    pub timing: Option<TransformTiming<N>>,
 }
 
 /// Errors returned by the distributed FFT plan, its workspaces and carriers.
@@ -473,6 +482,13 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         self.fft
             .as_ref()
             .expect("spectral route has a local FFT executor")
+    }
+
+    /// The slot that carries the initial transition: a complex plan reports it
+    /// in slot 0, and the homogeneous real families exclude their input and
+    /// output redistributions from the slots.
+    fn initial_slot(&self) -> Option<usize> {
+        self.real.is_none().then_some(0)
     }
 
     fn input_pencil(&self) -> &Arc<Pencil<N, M>> {
@@ -1653,17 +1669,48 @@ fn agree_run<const N: usize, const M: usize>(
 /// the transport itself, so every rank returns an error at once, though the
 /// variant can differ between ranks. It takes priority over a saved stage
 /// failure: the closing agreement runs only when every transition succeeded.
+///
+/// The same value holds the timing collection of the run, so the timed and the
+/// untimed call share one walk over the route. A stage is recorded once per
+/// slot, in the forward route index in both directions. It is timed together
+/// with the layout write that commits its output when the run writes through
+/// the intermediate, which is why that slot may be slightly wider than the
+/// backend call alone; copies, validation and every agreement stay out of the
+/// slots and inside the run total.
 #[derive(Default)]
-struct StageOutcome {
+struct StageOutcome<const N: usize> {
     first_error: Option<MpiFftError>,
+    /// The start of the call and its per-slot timing, when `timing` was asked
+    /// for. `None` reads no clock at all.
+    timing: Option<(Instant, TransformTiming<N>)>,
 }
 
-impl StageOutcome {
+impl<const N: usize> StageOutcome<N> {
+    fn new(run: MpiFftRunOptions) -> Self {
+        Self {
+            first_error: None,
+            timing: run
+                .timing
+                .then(|| (Instant::now(), TransformTiming::default())),
+        }
+    }
+
     /// Runs a local step unless an earlier step already failed.
     fn local(&mut self, step: impl FnOnce() -> Result<(), MpiFftError>) {
         if self.first_error.is_none() {
             self.record(step());
         }
+    }
+
+    /// Runs one local FFT stage into slot `index` unless an earlier step failed.
+    fn stage(&mut self, index: usize, step: impl FnOnce() -> Result<(), MpiFftError>) {
+        let started = self.timing.as_ref().map(|_| Instant::now());
+        self.local(step);
+        let Some(started) = started else {
+            return;
+        };
+        let mut report = self.timing.as_mut().map(|(_, timing)| timing);
+        record_fft_timing(&mut report, index, started);
     }
 
     fn record(&mut self, result: Result<(), MpiFftError>) {
@@ -1672,19 +1719,55 @@ impl StageOutcome {
         }
     }
 
+    /// The timing collection, for a transition that has a slot.
+    fn timing(&mut self) -> Option<&mut TransformTiming<N>> {
+        self.timing.as_mut().map(|(_, timing)| timing)
+    }
+
     /// Agrees the run's outcome with the peers and returns the local error.
-    fn finish(
-        self,
+    ///
+    /// The timing collection survives, so the checks that agree the run before
+    /// it continues, like the complex-to-real spectrum check, do not drop it.
+    fn agree(
+        &mut self,
         communicator: &mpi::topology::CartesianCommunicator,
     ) -> Result<(), MpiFftError> {
-        agree_result(
-            communicator,
-            match self.first_error {
-                Some(error) => Err(error),
-                None => Ok(()),
-            },
-        )
+        let local = match self.first_error.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        };
+        agree_result(communicator, local)
     }
+
+    /// The report of a successful run. The active slots are the route stages.
+    fn report(mut self, stage_count: usize) -> MpiFftRunReport<N> {
+        MpiFftRunReport {
+            timing: self.timing.take().map(|(started, mut timing)| {
+                timing.stages.set_active_len(stage_count);
+                timing.total = started.elapsed();
+                timing
+            }),
+        }
+    }
+}
+
+/// Runs one route transition, recording it in `slot` when it has one.
+fn run_transition<T: Equivalence + Copy + Clone, const N: usize, const M: usize>(
+    outcome: &mut StageOutcome<N>,
+    transition: &C2cTransition<N, M>,
+    intermediate: &mut ManyPencilArray<T, N, M>,
+    workspace: &mut TransposeWorkspace<T>,
+    slot: Option<usize>,
+) -> Result<(), MpiFftError> {
+    let report = slot.and(outcome.timing());
+    execute_transition_timed(
+        transition,
+        intermediate,
+        workspace,
+        report,
+        slot.unwrap_or(0),
+    )
+    .map_err(MpiFftError::from)
 }
 
 #[cfg(test)]

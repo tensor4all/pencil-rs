@@ -12,13 +12,13 @@
 //! use the same bound. A round trip against the original input uses its own
 //! relative bound.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use mpi::{datatype::Equivalence, topology::Communicator};
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::{
     AxisSelection, C2cPlan, Complex, DistributedLayout, FftNorm, FftReal, FftnOptions, MpiFftPlan,
-    MpiFftRunOptions, MpiFftWorkspace, TransposeMethod,
+    MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace, TransposeMethod,
 };
 use tenferro_tensor::TensorScalar;
 
@@ -140,6 +140,39 @@ fn selected_lengths<const N: usize>(shape: [usize; N], selection: &[usize]) -> f
         .max(1.0)
 }
 
+/// Asserts the timing structure of one complex-plan run: one FFT phase per
+/// route stage, the transition between stages `i` and `i + 1` in slot `i`, and
+/// the initial transition, when the route has one, in slot 0.
+fn assert_timing<const N: usize>(report: &MpiFftRunReport<N>, stages: usize, case: &str) {
+    let timing = report
+        .timing
+        .as_ref()
+        .unwrap_or_else(|| panic!("{case}: the run reported no timing"));
+    assert_eq!(timing.stages.len(), stages, "{case}: active slot count");
+    let mut slots = Duration::ZERO;
+    for (index, slot) in timing.stages.iter().enumerate() {
+        assert_eq!(
+            slot.fft_calls, 1,
+            "{case}: slot {index} holds one FFT phase"
+        );
+        // Every pair of consecutive stages is a scheduled step, so every slot
+        // but the last holds one transition; slot 0 may also hold the initial
+        // transition of the complex route.
+        let between = u64::from(index + 1 < stages);
+        assert!(
+            slot.transition_calls >= between
+                && slot.transition_calls <= between + u64::from(index == 0),
+            "{case}: slot {index} holds {} transitions, expected {between} plus at most one initial",
+            slot.transition_calls
+        );
+        slots += slot.total;
+    }
+    assert!(
+        slots <= timing.total,
+        "{case}: the slots exceed the run total"
+    );
+}
+
 /// Compares the unified plan against the legacy C2C plan for one configuration.
 fn check_case<S: TestReal, const N: usize, const M: usize>(
     topology: &Arc<MpiTopology<M>>,
@@ -202,8 +235,13 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
 
     let mut transformed = zero_array::<S, N, M>(plan.output_pencil().clone(), extra);
     let mut legacy_transformed = zero_array::<S, N, M>(legacy.output_pencil().clone(), extra);
-    plan.forward_into(&source, &mut transformed, &mut workspace, &run)
+    let report = plan
+        .forward_into(&source, &mut transformed, &mut workspace, &run)
         .expect("unified forward");
+    assert_eq!(
+        report.timing, None,
+        "{case}: a run without timing reports none"
+    );
     legacy
         .forward(
             &legacy_source,
@@ -354,6 +392,61 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
     );
     compare::<S>(
         &format!("{case} in place round trip"),
+        carrier.view().expect("input view").as_slice(),
+        source.as_slice(),
+        1.0,
+        S::round_trip_bound(),
+    );
+
+    // Timing: the same run reports one FFT phase per route stage and leaves
+    // the numerics alone, out of place and in place.
+    let mut timed_run = MpiFftRunOptions::default();
+    timed_run.timing = true;
+    let mut timed = zero_array::<S, N, M>(plan.output_pencil().clone(), extra);
+    let report = plan
+        .forward_into(&source, &mut timed, &mut workspace, &timed_run)
+        .expect("unified timed forward");
+    assert_eq!(
+        timed.as_slice(),
+        transformed.as_slice(),
+        "{case}: timing changed the forward numerics"
+    );
+    assert_timing(&report, selection.len(), &format!("{case} forward"));
+    let mut timed_back = zero_array::<S, N, M>(plan.input_pencil().clone(), extra);
+    let report = plan
+        .inverse_into(&timed, &mut timed_back, &mut workspace, &timed_run)
+        .expect("unified timed inverse");
+    assert_eq!(
+        timed_back.as_slice(),
+        back.as_slice(),
+        "{case}: timing changed the inverse numerics"
+    );
+    assert_timing(&report, selection.len(), &format!("{case} inverse"));
+    let report = plan
+        .forward_in_place(&mut carrier, &mut in_place_workspace, &timed_run)
+        .expect("unified timed forward in place");
+    assert_timing(
+        &report,
+        selection.len(),
+        &format!("{case} forward in place"),
+    );
+    compare::<S>(
+        &format!("{case} timed forward in place"),
+        carrier.view().expect("output view").as_slice(),
+        transformed.as_slice(),
+        1.0,
+        S::legacy_bound(),
+    );
+    let report = plan
+        .inverse_in_place(&mut carrier, &mut in_place_workspace, &timed_run)
+        .expect("unified timed inverse in place");
+    assert_timing(
+        &report,
+        selection.len(),
+        &format!("{case} inverse in place"),
+    );
+    compare::<S>(
+        &format!("{case} timed in place round trip"),
         carrier.view().expect("input view").as_slice(),
         source.as_slice(),
         1.0,

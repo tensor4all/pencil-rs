@@ -5,12 +5,16 @@ use super::{
 };
 use mpi::traits::*;
 use pencil_array::ExtraShape;
-use pencil_fft::{DhtnOptions, MpiFftError, MpiFftPlan, MpiFftRunOptions, R2rNorm, R2rnOptions};
-use std::sync::Arc;
+use pencil_fft::{
+    DhtnOptions, MpiFftError, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, R2rNorm, R2rnOptions,
+};
+use std::{sync::Arc, time::Duration};
 use tenferro_fft::R2rKind as BackendKind;
 
 type Plan<T> = MpiFftPlan<T, T, 3, 1>;
 const SHAPE: [usize; 3] = [3, 2, 5];
+/// Both families select these axes, so a route always has `AXES.len()` stages.
+const AXES: [isize; 2] = [-1, 0];
 const KINDS: [(R2rKind, BackendKind); 8] = [
     (R2rKind::DctI, BackendKind::DctI),
     (R2rKind::DctII, BackendKind::DctII),
@@ -22,12 +26,41 @@ const KINDS: [(R2rKind, BackendKind); 8] = [
     (R2rKind::DstIV, BackendKind::DstIV),
 ];
 
+/// Asserts the timing structure of one real-to-real run: one FFT phase per
+/// route stage, the transition between stages `i` and `i + 1` in slot `i`, and
+/// the input and output redistributions left out of the slots.
+fn assert_timing<const N: usize>(report: &MpiFftRunReport<N>, stages: usize, case: &str) {
+    let timing = report
+        .timing
+        .as_ref()
+        .unwrap_or_else(|| panic!("{case}: the run reported no timing"));
+    assert_eq!(timing.stages.len(), stages, "{case}: active slot count");
+    let mut slots = Duration::ZERO;
+    for (index, slot) in timing.stages.iter().enumerate() {
+        assert_eq!(
+            slot.fft_calls, 1,
+            "{case}: slot {index} holds one FFT phase"
+        );
+        assert_eq!(
+            slot.transition_calls,
+            u64::from(index + 1 < stages),
+            "{case}: slot {index} holds only the transition before its stage"
+        );
+        slots += slot.total;
+    }
+    assert!(
+        slots <= timing.total,
+        "{case}: the slots exceed the run total"
+    );
+}
+
 fn exercise<T: TestValue>(
     plan: &Plan<T>,
     input: &[Complex<f64>],
     reverse_input: &[Complex<f64>],
     oracle: impl Fn(&[Complex<f64>], bool) -> Vec<Complex<f64>>,
     round_trip_scale: f64,
+    stages: usize,
     case: &str,
 ) {
     let extra = plan.extra_shape().clone();
@@ -42,7 +75,11 @@ fn exercise<T: TestValue>(
     fill_slice(src.as_mut_slice(), plan.input_pencil(), &extra, input);
     let snapshot = src.as_slice().to_vec();
     let forward = oracle(input, false);
-    plan.forward_into(&src, &mut dst, &mut ws, &run).unwrap();
+    let report = plan.forward_into(&src, &mut dst, &mut ws, &run).unwrap();
+    assert_eq!(
+        report.timing, None,
+        "{case}: a run without timing reports none"
+    );
     check_slice(dst.as_slice(), dst.pencil(), &extra, &forward, case);
     assert_eq!(src.as_slice(), snapshot);
 
@@ -82,6 +119,43 @@ fn exercise<T: TestValue>(
         .map(|value| *value * round_trip_scale)
         .collect();
     check_slice(actual.as_slice(), actual.pencil(), &extra, &expected, case);
+
+    // Timing: the same walk reports one FFT phase per route stage and leaves
+    // the numerics alone, out of place and in place.
+    let mut timed_run = MpiFftRunOptions::default();
+    timed_run.timing = true;
+    let mut timed_dst =
+        PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), zero).unwrap();
+    let report = plan
+        .forward_into(&src, &mut timed_dst, &mut ws, &timed_run)
+        .unwrap();
+    check_slice(
+        timed_dst.as_slice(),
+        timed_dst.pencil(),
+        &extra,
+        &forward,
+        case,
+    );
+    assert_timing(&report, stages, &format!("{case} forward"));
+    let mut timed_restored =
+        PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero).unwrap();
+    let report = plan
+        .inverse_into(&timed_dst, &mut timed_restored, &mut ws, &timed_run)
+        .unwrap();
+    assert_timing(&report, stages, &format!("{case} inverse"));
+    fill_view(&mut carrier.view_mut().unwrap(), input);
+    let report = plan
+        .forward_in_place(&mut carrier, &mut in_place, &timed_run)
+        .unwrap();
+    assert_timing(&report, stages, &format!("{case} forward in place"));
+    let actual = carrier.view().unwrap();
+    check_slice(actual.as_slice(), actual.pencil(), &extra, &forward, case);
+    let report = plan
+        .inverse_in_place(&mut carrier, &mut in_place, &timed_run)
+        .unwrap();
+    assert_timing(&report, stages, &format!("{case} inverse in place"));
+    let actual = carrier.view().unwrap();
+    check_slice(actual.as_slice(), actual.pencil(), &extra, &expected, case);
 }
 
 fn r2r<T: TestValue>(
@@ -92,7 +166,7 @@ fn r2r<T: TestValue>(
     norm: R2rNorm,
 ) {
     let options = R2rnOptions::default()
-        .axes(vec![-1, 0])
+        .axes(AXES.to_vec())
         .kinds(kinds.iter().map(|&(_, kind)| kind).collect())
         .norm(norm);
     let plan = Plan::<T>::r2rn(input, extra.clone(), &options, layout).unwrap();
@@ -116,6 +190,7 @@ fn r2r<T: TestValue>(
             )
         },
         round_trip_scale,
+        AXES.len(),
         &format!("unified R2R {:?}/{:?} {norm:?} {layout:?}", a0, a2),
     );
 }
@@ -126,7 +201,7 @@ fn dht<T: TestValue>(
     layout: DistributedLayout,
     norm: R2rNorm,
 ) {
-    let options = DhtnOptions::default().axes(vec![-1, 0]).norm(norm);
+    let options = DhtnOptions::default().axes(AXES.to_vec()).norm(norm);
     let plan = Plan::<T>::dhtn(input, extra.clone(), &options, layout).unwrap();
     let selected = AxisSelection::from_indices([0, 2]).unwrap();
     let normalized = norm == R2rNorm::Inverse;
@@ -138,6 +213,7 @@ fn dht<T: TestValue>(
         &value_tensor::<T, _>(SHAPE, extra.dimensions(), -3.0),
         |values, _| dht_oracle(values, SHAPE, extra.dimensions(), selected, normalized),
         round_trip_scale,
+        AXES.len(),
         &format!("unified DHT {norm:?} {layout:?}"),
     );
 }

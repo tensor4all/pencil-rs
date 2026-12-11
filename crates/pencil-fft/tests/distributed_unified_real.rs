@@ -11,13 +11,14 @@
 //! largest local expected magnitude, with a floor of one: `1e-10` for `f64`
 //! and `1e-4` for `f32`.
 
-use std::{f64::consts::TAU, sync::Arc};
+use std::{f64::consts::TAU, sync::Arc, time::Duration};
 
 use mpi::{collective::SystemOperation, datatype::Equivalence, traits::*};
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::{
     AxisSelection, C2rPlan, Complex, DistributedLayout, FftError, FftNorm, FftReal, FftnOptions,
-    MpiFftError, MpiFftPlan, MpiFftRunOptions, MpiFftWorkspace, R2cPlan, TransposeMethod,
+    MpiFftError, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace, R2cPlan,
+    TransposeMethod,
 };
 use tenferro_tensor::TensorScalar;
 
@@ -172,6 +173,34 @@ fn resolve<const N: usize>(axes: &[isize]) -> (Vec<usize>, [bool; N]) {
     (listed, mask)
 }
 
+/// Asserts the timing structure of one real run: one FFT phase per route
+/// stage, the transition between stages `i` and `i + 1` in slot `i`, and the
+/// input and output redistributions left out of the slots.
+fn assert_timing<const N: usize>(report: &MpiFftRunReport<N>, stages: usize, case: &str) {
+    let timing = report
+        .timing
+        .as_ref()
+        .unwrap_or_else(|| panic!("{case}: the run reported no timing"));
+    assert_eq!(timing.stages.len(), stages, "{case}: active slot count");
+    let mut slots = Duration::ZERO;
+    for (index, slot) in timing.stages.iter().enumerate() {
+        assert_eq!(
+            slot.fft_calls, 1,
+            "{case}: slot {index} holds one FFT phase"
+        );
+        assert_eq!(
+            slot.transition_calls,
+            u64::from(index + 1 < stages),
+            "{case}: slot {index} holds only the transition before its stage"
+        );
+        slots += slot.total;
+    }
+    assert!(
+        slots <= timing.total,
+        "{case}: the slots exceed the run total"
+    );
+}
+
 /// Runs both real families on one geometry at every normalization.
 fn real_case<R: Real, const N: usize, const M: usize>(
     topology: &Arc<MpiTopology<M>>,
@@ -229,13 +258,37 @@ fn real_case<R: Real, const N: usize, const M: usize>(
             PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), zero).unwrap();
         let mut workspace: MpiFftWorkspace<Complex<R>, N, M, R> =
             plan.allocate_workspace().unwrap();
-        plan.forward_into(&source, &mut spectrum_out, &mut workspace, &run)
+        let report = plan
+            .forward_into(&source, &mut spectrum_out, &mut workspace, &run)
             .unwrap();
+        assert_eq!(
+            report.timing, None,
+            "{case}: a run without timing reports none"
+        );
         assert_eq!(source.as_slice(), before, "{case}: forward kept its source");
         check_complex(
             &format!("{case} r2c forward {norm:?}"),
             &mut spectrum_out,
             |b, k| spectrum_at(b, k) * rfft_scale,
+        );
+        // Timing: one slot per route stage, the same numerics, and the run total
+        // covering the call.
+        let mut timed_run = MpiFftRunOptions::default();
+        timed_run.timing = true;
+        let mut timed_out =
+            PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), zero).unwrap();
+        let report = plan
+            .forward_into(&source, &mut timed_out, &mut workspace, &timed_run)
+            .unwrap();
+        assert_eq!(
+            timed_out.as_slice(),
+            spectrum_out.as_slice(),
+            "{case}: timing changed the R2C forward numerics"
+        );
+        assert_timing(
+            &report,
+            listed.len(),
+            &format!("{case} r2c forward {norm:?}"),
         );
         let mut restored =
             PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), R::zero()).unwrap();
@@ -264,6 +317,23 @@ fn real_case<R: Real, const N: usize, const M: usize>(
             &format!("{case} r2c inverse {norm:?}"),
             &mut restored,
             |b, x| signal_at(b, x) * irfft_scale * lengths,
+        );
+        // The inverse passes the spectrum agreement before the boundary, and
+        // that must not drop the timing of the stages before it.
+        let mut timed_restored =
+            PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), R::zero()).unwrap();
+        let report = plan
+            .inverse_into(&exact, &mut timed_restored, &mut workspace, &timed_run)
+            .unwrap();
+        assert_eq!(
+            timed_restored.as_slice(),
+            restored.as_slice(),
+            "{case}: timing changed the R2C inverse numerics"
+        );
+        assert_timing(
+            &report,
+            listed.len(),
+            &format!("{case} r2c inverse {norm:?}"),
         );
         if norm == FftNorm::Backward && layout == DistributedLayout::default() {
             let legacy = R2cPlan::<R, N, M>::from_pencil_with_reduction_axis(
@@ -310,13 +380,36 @@ fn real_case<R: Real, const N: usize, const M: usize>(
             &mut output,
             |b, x| signal_at(b, x) * irfft_scale * lengths,
         );
+        // The complex-to-real direction agrees the run before the spectrum
+        // check and only then writes the real side.
+        let mut timed_output =
+            PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), R::zero()).unwrap();
+        let report = plan
+            .forward_into(&half, &mut timed_output, &mut workspace, &timed_run)
+            .unwrap();
+        assert_eq!(
+            timed_output.as_slice(),
+            output.as_slice(),
+            "{case}: timing changed the C2R forward numerics"
+        );
+        assert_timing(
+            &report,
+            listed.len(),
+            &format!("{case} c2r forward {norm:?}"),
+        );
         visit(&mut output, |batch, x, value| {
             *value = real(signal(batch, x))
         });
         let mut recovered =
             PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero).unwrap();
-        plan.inverse_into(&output, &mut recovered, &mut workspace, &run)
+        let report = plan
+            .inverse_into(&output, &mut recovered, &mut workspace, &timed_run)
             .unwrap();
+        assert_timing(
+            &report,
+            listed.len(),
+            &format!("{case} c2r inverse {norm:?}"),
+        );
         check_complex(
             &format!("{case} c2r inverse {norm:?}"),
             &mut recovered,
@@ -791,12 +884,28 @@ fn agreement_checks(one: &Arc<MpiTopology<1>>, rank: i32, ranks: usize) {
         Err(MpiFftError::Fft(FftError::WorkspaceMismatch))
     ));
     let mut workspace = plan.allocate_workspace().unwrap();
+    // Timing is reported for the same run, one slot per route stage, and it
+    // leaves the numerics alone. These axes select two stages.
     let mut timing = MpiFftRunOptions::default();
     timing.timing = true;
-    assert!(matches!(
-        plan.forward_into(&source, &mut output, &mut workspace, &timing),
-        Err(MpiFftError::Unsupported("MpiFftRunOptions::timing"))
-    ));
+    let mut untimed =
+        PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), 0.0).unwrap();
+    plan.forward_into(
+        &source,
+        &mut untimed,
+        &mut workspace,
+        &MpiFftRunOptions::default(),
+    )
+    .unwrap();
+    let report = plan
+        .forward_into(&source, &mut output, &mut workspace, &timing)
+        .unwrap();
+    assert_eq!(
+        output.as_slice(),
+        untimed.as_slice(),
+        "timing changed the complex-to-real numerics"
+    );
+    assert_timing(&report, 2, "complex-to-real timing");
 }
 
 /// Runs the real-plan matrix, one MPI binary per invocation.

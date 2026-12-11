@@ -26,8 +26,8 @@ use super::{
     Fold, LocalExec, MpiFftError, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace,
     Orientation, RealBoundary, RealStaging, RequestedBoundary, RouteParts, RunDirection,
     StageOutcome, UnifiedCore, UnifiedStage, Warm, agree_run, build_fft_core, copy_into, copy_out,
-    map_array, map_backend, preflight_out_of_place, stage_in_place, stage_into, stage_options,
-    validate_transpose_lengths, write_stage_and_commit_layout,
+    map_array, map_backend, preflight_out_of_place, run_transition, stage_in_place, stage_into,
+    stage_options, validate_transpose_lengths, write_stage_and_commit_layout,
 };
 use crate::distributed::r2c::{
     endpoint_tolerances, for_each_boundary_endpoint_ref, normalization_depth,
@@ -35,7 +35,7 @@ use crate::distributed::r2c::{
 };
 use crate::distributed::{
     AxisSelection, C2cTransition, DistributedLayout, EndpointStatistics, FftError, agree_result,
-    collective_valid, execute_transition_timed, initialized_vec, registered_pencils, zero_complex,
+    collective_valid, initialized_vec, registered_pencils, zero_complex,
 };
 use crate::{Complex, FftReal};
 
@@ -329,12 +329,12 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
     /// caller has recorded that error in `outcome`.
     fn check_spectrum<R: FftReal>(
         &self,
-        outcome: &mut StageOutcome,
+        outcome: &mut StageOutcome<N>,
         statistics: &mut EndpointStatistics,
         data: Option<&[Complex<R>]>,
     ) -> Result<(), MpiFftError> {
         let communicator = self.input_pencil().topology().communicator();
-        std::mem::take(outcome).finish(communicator)?;
+        outcome.agree(communicator)?;
         let data = data.expect("the agreed run left a valid boundary view on every rank");
 
         let real = self.real();
@@ -380,7 +380,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
     /// the complex stages front to back.
     fn r2c_forward<R: FftReal + TensorScalar>(
         &self,
-        outcome: &mut StageOutcome,
+        outcome: &mut StageOutcome<N>,
         src: &PencilArray<R, N, M>,
         dst: &mut PencilArray<Complex<R>, N, M>,
         ws: &mut RealWorkspace<R, N, M>,
@@ -406,12 +406,12 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                     src.as_slice(),
                 )
             });
-            execute_transition_timed(
+            run_transition(
+                outcome,
                 &self.initial_transition.forward,
                 &mut staging.intermediate,
                 &mut staging.transpose,
                 None,
-                0,
             )?;
         }
         // The real axis is already local in the caller's layout when nothing
@@ -438,15 +438,17 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             )
         };
         if last == 0 {
-            outcome.local(|| rfft(dst.as_mut_slice()));
+            outcome.stage(0, || rfft(dst.as_mut_slice()));
             return Ok(());
         }
-        outcome.local(|| write_stage_and_commit_layout(intermediate, &boundary.output, rfft));
-        for (index, transition) in self.transitions.iter().enumerate() {
-            execute_transition_timed(&transition.forward, intermediate, transpose, None, index)?;
+        outcome.stage(0, || {
+            write_stage_and_commit_layout(intermediate, &boundary.output, rfft)
+        });
+        for (index, step) in self.transitions.iter().enumerate() {
+            run_transition(outcome, &step.forward, intermediate, transpose, Some(index))?;
             let stage = &self.stages[index + 1];
             if index + 1 == last {
-                outcome.local(|| {
+                outcome.stage(index + 1, || {
                     let active = intermediate.active_view().map_err(map_array)?;
                     stage_into(
                         &self.fft().exec,
@@ -458,7 +460,9 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                     )
                 });
             } else {
-                outcome.local(|| self.stage_on(stage, RunDirection::Forward, intermediate));
+                outcome.stage(index + 1, || {
+                    self.stage_on(stage, RunDirection::Forward, intermediate)
+                });
             }
         }
         Ok(())
@@ -468,7 +472,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
     /// check, the boundary, then the real staging transition.
     fn r2c_inverse<R: FftReal + TensorScalar>(
         &self,
-        outcome: &mut StageOutcome,
+        outcome: &mut StageOutcome<N>,
         src: &PencilArray<Complex<R>, N, M>,
         dst: &mut PencilArray<R, N, M>,
         ws: &mut RealWorkspace<R, N, M>,
@@ -493,7 +497,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let last = self.stages.len() - 1;
         if last > 0 {
             let stage = &self.stages[last];
-            outcome.local(|| {
+            outcome.stage(last, || {
                 write_stage_and_commit_layout(intermediate, &stage.output, |target| {
                     stage_into(
                         &self.fft().exec,
@@ -506,15 +510,15 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                 })
             });
             for index in (0..self.transitions.len()).rev() {
-                execute_transition_timed(
+                run_transition(
+                    outcome,
                     &self.transitions[index].backward,
                     intermediate,
                     transpose,
-                    None,
-                    index,
+                    Some(index),
                 )?;
                 if index > 0 {
-                    outcome.local(|| {
+                    outcome.stage(index, || {
                         self.stage_on(&self.stages[index], RunDirection::Inverse, intermediate)
                     });
                 }
@@ -536,7 +540,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let source = data.expect("the agreed spectrum check read the boundary view");
         let boundary = &self.stages[0];
         match staging.as_mut() {
-            None => outcome.local(|| {
+            None => outcome.stage(0, || {
                 boundary_irfft(
                     &self.fft().exec,
                     real,
@@ -547,7 +551,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                 )
             }),
             Some(staging) => {
-                outcome.local(|| {
+                outcome.stage(0, || {
                     write_stage_and_commit_layout(
                         &mut staging.intermediate,
                         &real.pencil,
@@ -563,12 +567,12 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                         },
                     )
                 });
-                execute_transition_timed(
+                run_transition(
+                    outcome,
                     &self.initial_transition.backward,
                     &mut staging.intermediate,
                     &mut staging.transpose,
                     None,
-                    0,
                 )?;
                 outcome.local(|| copy_out(&staging.intermediate, dst.as_mut_slice()));
             }
@@ -580,7 +584,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
     /// spectrum check, then the boundary into the caller's real output.
     fn c2r_forward<R: FftReal + TensorScalar>(
         &self,
-        outcome: &mut StageOutcome,
+        outcome: &mut StageOutcome<N>,
         src: &PencilArray<Complex<R>, N, M>,
         dst: &mut PencilArray<R, N, M>,
         ws: &mut RealWorkspace<R, N, M>,
@@ -603,20 +607,22 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             .expect("the agreed real preflight requires the spectrum statistics");
         let last = self.stages.len() - 1;
         outcome.local(|| copy_into(intermediate, &self.stages[0].input, src.as_slice()));
-        execute_transition_timed(
+        run_transition(
+            outcome,
             &self.initial_transition.forward,
             intermediate,
             transpose,
             None,
-            0,
         )?;
         if last > 0 {
-            outcome.local(|| self.stage_on(&self.stages[0], RunDirection::Inverse, intermediate));
+            outcome.stage(0, || {
+                self.stage_on(&self.stages[0], RunDirection::Inverse, intermediate)
+            });
         }
-        for (index, transition) in self.transitions.iter().enumerate() {
-            execute_transition_timed(&transition.forward, intermediate, transpose, None, index)?;
+        for (index, step) in self.transitions.iter().enumerate() {
+            run_transition(outcome, &step.forward, intermediate, transpose, Some(index))?;
             if index + 1 < last {
-                outcome.local(|| {
+                outcome.stage(index + 1, || {
                     self.stage_on(&self.stages[index + 1], RunDirection::Inverse, intermediate)
                 });
             }
@@ -625,7 +631,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let data = view.as_ref().map(|view| view.as_slice());
         self.check_spectrum(outcome, spectrum, data)?;
         let source = data.expect("the agreed spectrum check read the boundary view");
-        outcome.local(|| {
+        outcome.stage(last, || {
             boundary_irfft(
                 &self.fft().exec,
                 real,
@@ -642,7 +648,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
     /// input, then the complex stages back to front.
     fn c2r_inverse<R: FftReal + TensorScalar>(
         &self,
-        outcome: &mut StageOutcome,
+        outcome: &mut StageOutcome<N>,
         src: &PencilArray<R, N, M>,
         dst: &mut PencilArray<Complex<R>, N, M>,
         ws: &mut RealWorkspace<R, N, M>,
@@ -661,7 +667,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             .expect("the agreed out-of-place preflight requires an intermediate");
         let last = self.stages.len() - 1;
         let boundary = &self.stages[last];
-        outcome.local(|| {
+        outcome.stage(last, || {
             write_stage_and_commit_layout(intermediate, &boundary.output, |target| {
                 boundary_rfft(
                     &self.fft().exec,
@@ -674,22 +680,23 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             })
         });
         for index in (0..self.transitions.len()).rev() {
-            execute_transition_timed(
+            run_transition(
+                outcome,
                 &self.transitions[index].backward,
                 intermediate,
                 transpose,
-                None,
-                index,
+                Some(index),
             )?;
-            outcome
-                .local(|| self.stage_on(&self.stages[index], RunDirection::Forward, intermediate));
+            outcome.stage(index, || {
+                self.stage_on(&self.stages[index], RunDirection::Forward, intermediate)
+            });
         }
-        execute_transition_timed(
+        run_transition(
+            outcome,
             &self.initial_transition.backward,
             intermediate,
             transpose,
             None,
-            0,
         )?;
         outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
         Ok(())
@@ -699,7 +706,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
 /// Borrows the active layout of `intermediate`, recording a failure in
 /// `outcome` so the next agreement reports it.
 fn boundary_view<'a, R, const N: usize, const M: usize>(
-    outcome: &mut StageOutcome,
+    outcome: &mut StageOutcome<N>,
     intermediate: &'a ManyPencilArray<Complex<R>, N, M>,
 ) -> Option<PencilArrayView<'a, Complex<R>, N, M>> {
     match intermediate.active_view() {
@@ -751,7 +758,7 @@ fn preflight_real<A, B, R, const N: usize, const M: usize>(
 /// agreement.
 type RealBody<A, B, R, const N: usize, const M: usize> = fn(
     &UnifiedCore<N, M>,
-    &mut StageOutcome,
+    &mut StageOutcome<N>,
     &PencilArray<A, N, M>,
     &mut PencilArray<B, N, M>,
     &mut RealWorkspace<R, N, M>,
@@ -770,6 +777,7 @@ fn execute_real<A, B, R, const N: usize, const M: usize>(
     body: RealBody<A, B, R, N, M>,
 ) -> Result<MpiFftRunReport<N>, MpiFftError> {
     let communicator = core.input_pencil().topology().communicator();
+    let mut outcome = StageOutcome::new(run);
     agree_run(communicator, core, direction.operation(false), run)?;
     run.validate()?;
     let preflight = preflight_real(core, direction, src, dst, ws);
@@ -778,13 +786,12 @@ fn execute_real<A, B, R, const N: usize, const M: usize>(
             .err()
             .unwrap_or(FftError::CollectivePreconditionFailed.into()));
     }
-    let mut outcome = StageOutcome::default();
     // A transition error is agreed inside the transport, so every rank returns
     // here at once. A local stage failure is agreed below, or before the
     // spectrum check of a complex-to-real run.
     body(core, &mut outcome, src, dst, ws)?;
-    outcome.finish(communicator)?;
-    Ok(MpiFftRunReport::default())
+    outcome.agree(communicator)?;
+    Ok(outcome.report(core.stages.len()))
 }
 
 /// Allocates the workspace of a real plan.

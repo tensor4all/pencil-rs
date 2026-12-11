@@ -71,7 +71,10 @@ and requested FFTW thread count. Native `Fftw` needs both precisions, and
 multiple threads need FFTW 3.3.9 or later with its thread runtime. Do not mix
 native planning through `Fftw` and `pencil-fftw` in one process.
 `r2rn_with_engine` and `dhtn_with_engine` reject FFTW during construction.
-Any non-default run option returns `MpiFftError::Unsupported`. The legacy
+`MpiFftRunOptions::timing` fills `MpiFftRunReport::timing` with one slot per
+route stage, in forward route order and in both directions, plus the run total;
+a run without it reads no clock. The `overlap` run option still returns
+`MpiFftError::Unsupported`. The legacy
 plan families remain available.
 
 **Column-major contract:** `pencil-array`, the distributed C2C selected-axis

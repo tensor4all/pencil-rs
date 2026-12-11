@@ -130,15 +130,22 @@ Plans with equal input and output element types also provide
 `allocate_in_place_workspace` leaves it out because an in-place run never reads
 it, so the in-place methods accept either workspace and the out-of-place methods
 reject the second with `FftError::WorkspaceMismatch`.
-`MpiFftError` is the single error type, and `MpiFftRunReport` is where a later
-slice will report the per-stage timings that `MpiFftRunOptions` asks for.
+`MpiFftError` is the single error type, and `MpiFftRunReport` carries the
+per-stage timings that `MpiFftRunOptions::timing` asks for. Timing has one slot
+per route stage in forward route order, in both directions, with the transition
+between stages `i` and `i + 1` in slot `i`. A complex plan reports its initial
+transition in slot 0, and the real families leave their input and output
+redistributions out of the slots. The run total is this rank's wall-clock
+duration of the whole call, including the descriptor agreement, the preflight,
+the copies and the closing agreement, and it is never reduced across ranks. A
+run without timing reads no clock and reports `None`.
 Construction agrees the header first, then the resolved axis mask, the norm, the
 layout and the remaining descriptor words, then the local preparation under its
 own operation word, so a rank-local rejection fails on every rank instead of
 hanging; every execution re-agrees the descriptor plus the run options before
 the first write.
 
-A non-default `MpiFftRunOptions` returns `MpiFftError::Unsupported`. The local
+The `overlap` run option returns `MpiFftError::Unsupported`. The local
 stage folds the buffer into `[leading, line, trailing]` in column-major
 order. The FFT families warm tenferro's local kernels on plan-owned buffers.
 R2R and DHT reuse pencil-fft's CPU kernels and one set of line scratch buffers.
