@@ -133,8 +133,8 @@ hanging; every execution re-agrees the descriptor plus the run options before
 the first write.
 
 These slices implement complex-to-complex, real-to-complex and standalone
-complex-to-real transforms on a plan-owned serial CPU engine only; any
-non-default `MpiFftRunOptions` returns
+complex-to-real transforms on one serial CPU engine per plan; any non-default
+`MpiFftRunOptions` returns
 `MpiFftError::Unsupported`. Local stages call `tenferro-fft` on a compact
 column-major rank-3 fold of the local buffer, so view metadata stays inline
 regardless of the logical rank. The constructor warms the local stages on
@@ -143,6 +143,24 @@ zero-extent control, including at logical rank 9 and real length 1. The
 length-one warm-up uses a length-four transform first because the pinned
 backend's buffer pool drops released buffers of capacity one. The legacy
 plan families coexist with the unified plan.
+
+`fftn`, `rfftn` and `irfftn` build the plan's own engine. `fftn_with_engine`,
+`rfftn_with_engine` and `irfftn_with_engine` take the caller's instead, as a
+`Result<CpuEngine, MpiFftError>`: pass
+`Fftw::load(planning, threads).map(|fftw| { let mut engine = CpuEngine::serial(); fftw.install(&mut engine); engine }).map_err(MpiFftError::from)`
+to run the stages on FFTW, `Ok(engine)` for an engine that is already set up.
+`CpuEngine` is re-exported behind `distributed`, `Fftw` and `FftwPlanning`
+behind `distributed,fftw`. The engine must be serial, because the route is
+rank-local and an FFTW plan takes its own thread count; the plan takes the
+engine over, raises its buffer retention so a warmed stage stays allocation
+free, and refuses a non-serial engine or a provider this build cannot identify
+with `MpiFftError::Unsupported`. The provider kind, its planning mode and its
+thread count are agreed in the descriptor, so ranks that pass differently
+configured engines fail with `FftError::CollectiveDescriptorMismatch`, and a
+rank whose provider load failed keeps its own `MpiFftError::Fftw` while its
+peers return `FftError::CollectivePreconditionFailed`. The `pencil-fftw`
+constructors and their `FftwError` are unchanged, and the mixed-axis and
+R2R/DHT plans stay on the plan-owned engine.
 
 The local backend is pinned by git revision (`tenferro-fft`, `tenferro-cpu`,
 `tenferro-tensor` at `71a5317`) because the published `tenferro-fft` 0.13.0
@@ -1167,6 +1185,14 @@ for n in 1 4 6; do
   timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
     cargo test -p pencil-fft --features system --test distributed_unified_no_alloc \
       --locked -- --nocapture --test-threads=1 || exit 1
+  # The same plans on a caller-supplied FFTW engine: numeric agreement with the
+  # CPU reference, a known DC value, a real length of one, a steady-state
+  # allocation count on the adopted engine, and the agreed rejection of engines
+  # that differ in provider, planning mode or thread count. Opt-in: it needs a
+  # host with both FFTW precisions and the FFTW thread runtime.
+  timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
+    cargo test -p pencil-fft --features system,fftw --test distributed_unified_fftw \
+      --locked -- --exact --ignored --nocapture --test-threads=1 || exit 1
 done
 ```
 

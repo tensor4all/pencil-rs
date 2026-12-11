@@ -17,7 +17,9 @@ backend is MPI-free and needs neither native FFTW nor Julia.
   0.14 is released; a git revision is unpublishable on crates.io.
 - `fftw`: exposes explicit native FFTW constructors through `pencil-fftw`.
   Enabling it does not switch the default provider, and it enables
-  `tenferro-fft/fftw` only when `distributed` is already on. Explicit FFTW construction
+  `tenferro-fft/fftw` only when `distributed` is already on, which also
+  re-exports the pinned backend's `Fftw` and `FftwPlanning` for the unified
+  plan's `*_with_engine` constructors. Explicit FFTW construction
   requires the separately installed Linux `libfftw3.so.3` (f64) or
   `libfftw3f.so.3` (f32); threaded plans also require the matching thread runtime.
   Loading/planning failures are errors, not silent RustFFT fallback.
@@ -54,8 +56,14 @@ without changing the real output. An odd length greater than one has no
 constrained final bin. Real plans run out of place only, with
 `MpiFftWorkspace<Complex<R>, N, M, R>`.
 These slices implement complex-to-complex, real-to-complex and standalone
-complex-to-real transforms on the serial CPU backend only: a padded or cropped
-`shape` and any non-default run option return `MpiFftError::Unsupported`. The legacy `C2cPlan`,
+complex-to-real transforms on one serial CPU engine per plan: a padded or
+cropped `shape` and any non-default run option return
+`MpiFftError::Unsupported`. `fftn_with_engine`, `rfftn_with_engine` and
+`irfftn_with_engine` take the caller's own `CpuEngine`, re-exported here, so an
+engine with `Fftw` (also re-exported, behind `fftw`) installed runs the stages
+on FFTW; the engine must be serial, the plan takes it over, and its provider
+kind, FFTW planning mode and FFTW thread count are agreed across ranks. The
+legacy `C2cPlan`,
 `R2cPlan`, `C2rPlan`, `R2rPlan`, `DhtPlan` and the mixed plans stay unchanged
 until they are removed, so both APIs can be used in one build.
 
