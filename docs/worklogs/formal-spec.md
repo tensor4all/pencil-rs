@@ -82,8 +82,9 @@
 - **Lean 4** (`./spec/verify_lean.sh`, Lean `v4.37.0-rc2` with Mathlib
   `v4.37.0-rc2`):
   - `lake build` succeeded with no `declaration uses 'sorry'` warnings.
-  - Every one of the 1,267 declarations in the 12 `PencilSpec` modules depends
-    only on `propext`, `Classical.choice` and `Quot.sound`, so none uses
+  - The Wave 1 integration audit checked 1,493 declarations across 13
+    `PencilSpec` modules. They depend only on `propext`, `Classical.choice`,
+    and `Quot.sound`, so none uses
     `sorry` (`sorryAx`), `native_decide` (which adds an axiom of its own) or a
     custom axiom. `@[implemented_by]` and `@[extern]` are not checked: they
     change compiled code only, and reach a proof only through native
