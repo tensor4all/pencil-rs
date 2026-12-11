@@ -10,6 +10,7 @@ models, decoupled from the Rust Cargo workspace.
 | `PencilSpec/Spec.lean` | DFT, DHT, and 8 R2R (DCT/DST-I..IV) specs and inversion theorems |
 | `PencilSpec/R2cNd.lean` | Hermitian symmetry, R2C/C2R inversion, N-D axis-separable DFT |
 | `PencilSpec/ArrayLayout.lean` | `pencil-array` floor-rule partitioning, column-major offsets, route conservation |
+| `PencilSpec/SpatialRemap.lean` | `spatial_remap` affine destination-to-source map (raw `i128` offsets, two-stage normalization, intermediate bound), per-axis and product bijection, binary-search `partition_owner` |
 | `PencilSpec/Transpose.lean` | Local transpose value-level correctness (`LocalTransposePlan::execute_views`) |
 | `PencilSpec/TransposeBuffer.lean` | Packed peer buffer slot bijection and disjoint segments |
 | `PencilSpec/TransposeDistributed.lean` | Distributed transpose region agreement and unique destination writers |

@@ -1,6 +1,7 @@
 import PencilSpec.Spec
 import PencilSpec.R2cNd
 import PencilSpec.ArrayLayout
+import PencilSpec.SpatialRemap
 import PencilSpec.Transpose
 import PencilSpec.TransposeBuffer
 import PencilSpec.TransposeDistributed
