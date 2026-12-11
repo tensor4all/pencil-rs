@@ -20,6 +20,16 @@ for ranks in 1 4 6; do
         ! grep -q 'COLLECTION_MEMBER_PANIC_ABORT index=0' "$log" ||
         ! grep -q 'MPI_ABORT' "$log"; then
         echo "FAIL ranks=$ranks status=$status log=$log" >&2
+        # Leave the reason in the job output: the runner's stdout/stderr is all
+        # that survives, and "which marker is missing" cannot be read from the
+        # exit status alone (#253).
+        for marker in COLLECTION_RANK_ASYMMETRIC_PANIC \
+            'COLLECTION_MEMBER_PANIC_ABORT index=0' MPI_ABORT; do
+            grep -Fq "$marker" "$log" || echo "MISSING marker: $marker" >&2
+        done
+        echo "----- $log (tail -n 200) -----" >&2
+        tail -n 200 "$log" >&2
+        echo "----- end $log -----" >&2
         exit 1
     fi
     echo "PASS ranks=$ranks expected_abort_status=$status log=$log"
