@@ -1,0 +1,398 @@
+import Mathlib.Data.BitVec
+import Mathlib.Data.Finset.Lattice.Fold
+
+/-!
+# Collective preflight agreement of `pencil-array`
+
+Formalizes the agreement primitives of `crates/pencil-array/src/preflight.rs` and
+the claim every caller rests on: a complemented-MAX reduction detects exactly the
+runs in which all ranks supplied identical words.
+
+- `complement w x = 2 ^ w - 1 - x` is the arithmetic form of the crate's
+  `!value` on a `w`-wide word. It reverses the order and is involutive on
+  `x < 2 ^ w` (`complement_antitone`, `complement_le_complement_iff`,
+  `complement_involutive`), and `complement_eq_toNat_not` plus
+  `toNat_add_toNat_not` bridge it to the bitwise inversion the crate really
+  runs, `BitVec.not`, so it is not a bare arithmetic convention. The `u64` case
+  `toNat_add_toNat_not_64` is the one every header word uses.
+- `complement_max_eq_min`: complementing the maximum of the complemented words
+  recovers the minimum of the words. That is why `split_min_max` may read the
+  second half of a complemented-MAX reduction as a minimum.
+- `agreeHeader_iff_all_eq`: `agree_header`'s `min == max` test holds iff every
+  rank supplied identical header words.
+- `agreeWords_iff_all_eq`: `agree_words::<CHUNK>`'s per-chunk MIN/MAX pairs hold
+  iff every rank agrees on every word. `chunkTrace_length` says the chunk trace
+  has `chunkCount CHUNK n` entries whatever the words are, so an early mismatch
+  never shortens the collective sequence, and `mem_some_chunk` says those chunks
+  cover every word, so no word escapes the test. `chunkCount_zero` and
+  `agreeWords_zero` give the empty slice: zero chunks, hence zero MIN/MAX pairs,
+  and agreement.
+- `collectiveValid_iff` says `collective_valid` reports whether every rank
+  passed `true`, and `collectiveValid_false_of_false` says any single `false`
+  makes the result `false`. `collectiveValid_all_false` and
+  `agreePreflight_failure` cover the two `unreachable!` sites in `gather_layout`
+  and the `peer_error` branch of `agree_preflight`, which all rest on a `false`
+  rank never producing a success. `ready_is_length_blind` records the matching
+  limit: every rank being ready says nothing about the descriptor length a rank
+  is about to send, so no general guarantee follows, and a variable-length
+  exchange needs the fixed header agreement first.
+
+## Agreement sites in `pencil-array` and what fixes each reduction length
+
+Every row is a reduction whose word count and call order must match on all
+ranks. The last column names the prior agreement that fixes the count.
+
+| site | reduction | count fixed by |
+|---|---|---|
+| `preflight.rs` `agree_header` | one MAX over `2 * HEADER_WORDS = 10` `u64` words, `[header, !header]` | `HEADER_WORDS`, a crate constant |
+| `preflight.rs` `agree_words::<CHUNK>` | one MIN and one MAX per `CHUNK`-word chunk | the caller's word count, agreed by an earlier header or fixed by a const generic that every rank instantiates identically |
+| `preflight.rs` `agree_preflight`, `transpose.rs` `collective_valid` | one MIN over one `i32` | constant |
+| `spatial_remap.rs` `prepare` (8 `agree_stage` sites) and `apply_views` | one MIN over one `i32` each | constant, after descriptor agreement, including the view check of `apply_views` |
+| `spatial_remap.rs` `agree_signs` | MIN/MAX per `WORD_CHUNK` chunk over `N` sign words | `N`, which 1-based header word 3 also carries |
+| `spatial_remap.rs` `agree_pencil_metadata` | MIN/MAX over the `M`-word process grid and the `N`-word global shape, plus one size word | `M` and `N`, which 1-based header words 4 and 3 also carry |
+| `spatial_remap.rs` `agree_plan_descriptor` | readiness MINs, scalar length MIN/MAX, then per-chunk MIN/MAX | the scalar length agreement fixes every chunk; the readiness checks do not fix lengths |
+| `spatial_remap.rs` `apply_views` descriptor | per-chunk MIN/MAX | the descriptor length carried by the fixed header |
+| `spatial_remap.rs` zero-sized `T` local return | no reduction; every rank returns a local `Err` | the agreed descriptor, which encodes `size_of::<T>()` and `type_name::<T>()` |
+| `collectives.rs` `prepare_layout` via `agree_descriptor` and `collective_descriptor` | readiness MIN, then MIN and MAX over `u32` words | the header's expected descriptor length |
+| `collectives.rs` `prepare_map_reduce_many` via `collective_descriptor` | fixed MAX over 4 `u64` words for readiness and length, then descriptor agreement | the header fixes input count, not descriptor length; the fixed MAX explicitly agrees lengths |
+| `transpose.rs` `collective_descriptor` | `collective_valid` on readiness, then one MAX over `2 * len` | the header's descriptor length word |
+| `point_to_point_transpose.rs` `agree_preflight_and_reservation` | one MIN over two `i32` flags | constant |
+
+Out of scope here: `topology.rs`'s constructor MIN/MAX, which agrees the process
+grid before any topology exists, and `pencil-fft`'s private copy of
+`agree_header`.
+
+This module knows nothing about MPI ranks, communicators, or Rust: a rank is any
+element of a nonempty finset.
+-/
+
+namespace PencilSpec
+
+open Finset
+
+/-! ## Bit-width-parametric order-reversing complement -/
+
+/-- `complement w x = 2 ^ w - 1 - x`, the arithmetic form of `expand_for_max`'s
+`!value` on a `w`-wide word. It is the intended complement only for
+`x < 2 ^ w`, which every theorem below assumes. -/
+def complement (w x : ℕ) : ℕ := 2 ^ w - 1 - x
+
+theorem complement_lt (w x : ℕ) (hx : x < 2 ^ w) : complement w x < 2 ^ w := by
+  have := Nat.two_pow_pos w
+  unfold complement
+  omega
+
+/-- The complement reverses the order, which is what turns a MAX into a MIN. -/
+theorem complement_antitone (w : ℕ) : Antitone (complement w) := by
+  intro a b hab
+  unfold complement
+  omega
+
+theorem complement_le_complement_iff (w : ℕ) {x y : ℕ} (hx : x < 2 ^ w) (hy : y < 2 ^ w) :
+    complement w x ≤ complement w y ↔ y ≤ x := by
+  have := Nat.two_pow_pos w
+  unfold complement
+  omega
+
+theorem complement_involutive (w x : ℕ) (hx : x < 2 ^ w) : complement w (complement w x) = x := by
+  have := Nat.two_pow_pos w
+  unfold complement
+  omega
+
+/-- The arithmetic complement is the value of the bitwise inversion the crate
+performs on a `w`-bit word. -/
+theorem complement_eq_toNat_not {w : ℕ} (x : BitVec w) : complement w x.toNat = (~~~x).toNat := by
+  rw [BitVec.toNat_not]
+  rfl
+
+/-- A word plus its bitwise inversion fills the word, the identity
+`expand_for_max` relies on. -/
+theorem toNat_add_toNat_not {w : ℕ} (x : BitVec w) : x.toNat + (~~~x).toNat = 2 ^ w - 1 := by
+  have hx : x.toNat < 2 ^ w := x.isLt
+  rw [BitVec.toNat_not]
+  omega
+
+/-- The `u64` case used by the fixed header. -/
+theorem toNat_add_toNat_not_64 (x : BitVec 64) : x.toNat + (~~~x).toNat = 2 ^ 64 - 1 :=
+  toNat_add_toNat_not x
+
+/-! ## Minimum and maximum over a nonempty rank set -/
+
+variable {ι : Type} {R : Finset ι}
+
+/-- MIN and MAX agree on a word exactly when all ranks supplied the same value. -/
+theorem inf'_eq_sup'_iff {α : Type} [LinearOrder α] (H : R.Nonempty) (f : ι → α) :
+    R.inf' H f = R.sup' H f ↔ ∀ r ∈ R, ∀ s ∈ R, f r = f s := by
+  constructor
+  · intro h r hr s hs
+    exact le_antisymm
+      ((h.symm ▸ Finset.le_sup' f hr : f r ≤ R.inf' H f).trans (Finset.inf'_le f hs))
+      ((h.symm ▸ Finset.le_sup' f hs : f s ≤ R.inf' H f).trans (Finset.inf'_le f hr))
+  · intro h
+    obtain ⟨r₀, hr₀, hmin⟩ := Finset.exists_mem_eq_inf' H f
+    obtain ⟨s₀, hs₀, hmax⟩ := Finset.exists_mem_eq_sup' H f
+    rw [hmin, hmax]
+    exact h r₀ hr₀ s₀ hs₀
+
+/-- `split_min_max`'s recovery step: complementing the complemented maximum
+yields the minimum, so the second half of a complemented-MAX reduction is a true
+MIN. Every word of `f` must be a valid `w`-bit value. -/
+theorem complement_max_eq_min (w : ℕ) (H : R.Nonempty) (f : ι → ℕ)
+    (hf : ∀ r ∈ R, f r < 2 ^ w) :
+    complement w (R.sup' H fun r => complement w (f r)) = R.inf' H f := by
+  have hinf_lt : R.inf' H f < 2 ^ w :=
+    lt_of_le_of_lt (Finset.inf'_le f H.choose_spec) (hf _ H.choose_spec)
+  obtain ⟨r₀, hr₀, hmin⟩ := Finset.exists_mem_eq_inf' H f
+  have hsup : R.sup' H (fun r => complement w (f r)) = complement w (R.inf' H f) := by
+    refine le_antisymm ?_ ?_
+    · refine Finset.sup'_le H _ fun r hr => ?_
+      rw [hmin]
+      exact (complement_le_complement_iff w (hf r hr) (hf r₀ hr₀)).2 (by
+        rw [← hmin]; exact Finset.inf'_le f hr)
+    · rw [hmin]
+      exact Finset.le_sup' (fun r => complement w (f r)) hr₀
+  rw [hsup]
+  exact complement_involutive w _ hinf_lt
+
+/-! ## `agree_header` -/
+
+/-- The test `agree_header` performs, word by word: the minimum recovered from
+the complemented-MAX reduction equals the maximum. -/
+def headerAgrees (H : R.Nonempty) (k : ℕ) (word : ι → Fin k → ℕ) : Prop :=
+  ∀ i, R.inf' H (fun r => word r i) = R.sup' H (fun r => word r i)
+
+/-- `agree_header` succeeds iff every rank supplies identical header words. -/
+theorem agreeHeader_iff_all_eq (H : R.Nonempty) (k : ℕ) (word : ι → Fin k → ℕ) :
+    headerAgrees (R := R) H k word ↔ ∀ r ∈ R, ∀ s ∈ R, word r = word s := by
+  constructor
+  · intro h r hr s hs
+    funext i
+    exact (inf'_eq_sup'_iff H _).1 (h i) r hr s hs
+  · intro h i
+    exact (inf'_eq_sup'_iff H _).2 fun r hr s hs => congrFun (h r hr s hs) i
+
+/-- The same claim in the form `agree_header` runs it: the complemented maximum,
+complemented back, equals the reduced maximum. -/
+theorem agreeHeader_complement_iff (w : ℕ) (H : R.Nonempty) (k : ℕ)
+    (word : ι → Fin k → ℕ) (hword : ∀ r ∈ R, ∀ i, word r i < 2 ^ w) :
+    (∀ i, complement w (R.sup' H fun r => complement w (word r i))
+        = R.sup' H fun r => word r i)
+      ↔ ∀ r ∈ R, ∀ s ∈ R, word r = word s := by
+  rw [← agreeHeader_iff_all_eq H k word]
+  exact forall_congr' fun i => by
+    rw [complement_max_eq_min w H (fun r => word r i) fun r hr => hword r hr i]
+
+/-! ## `agree_words` -/
+
+/-- `words.chunks(CHUNK)` visits `⌈n / CHUNK⌉` chunks. -/
+def chunkCount (CHUNK n : ℕ) : ℕ := (n + CHUNK - 1) / CHUNK
+
+/-- Chunk `c`: the words `c * CHUNK ..< (c + 1) * CHUNK`, cut off by `n`. Mirrors
+`chunks`'s slice, including a short final chunk. -/
+def chunkSet (CHUNK n c : ℕ) : Finset (Fin n) :=
+  Finset.univ.filter fun i => i.val / CHUNK = c
+
+/-- The chunks `agree_words` walks, in order, so this list's length is the number
+of MIN/MAX pairs it issues. -/
+def chunkTrace (CHUNK n : ℕ) : List (Finset (Fin n)) :=
+  (List.range (chunkCount CHUNK n)).map (chunkSet CHUNK n)
+
+/-- One chunk agrees when every rank matches on every word of the chunk, which
+is what the Rust side's MIN and MAX comparison of that chunk decides. -/
+def chunkAgrees (H : R.Nonempty) {n : ℕ} (word : ι → Fin n → ℕ) (s : Finset (Fin n)) : Prop :=
+  ∀ i ∈ s, R.inf' H (fun r => word r i) = R.sup' H (fun r => word r i)
+
+/-- `agree_words`'s return value `equal`, read as a predicate: every chunk of the
+trace agreed. `equal &= ...` has no `break`, so this is a conjunction over the
+whole trace and not a search that stops early. -/
+def agreeWords (H : R.Nonempty) {n : ℕ} (CHUNK : ℕ) (word : ι → Fin n → ℕ) : Prop :=
+  ∀ s ∈ chunkTrace CHUNK n, chunkAgrees (R := R) H word s
+
+theorem chunkTrace_length (CHUNK n : ℕ) : (chunkTrace CHUNK n).length = chunkCount CHUNK n := by
+  simp [chunkTrace]
+
+/-- An empty word slice visits no chunk. -/
+theorem chunkCount_zero {CHUNK : ℕ} (hCHUNK : 0 < CHUNK) : chunkCount CHUNK 0 = 0 := by
+  unfold chunkCount
+  obtain ⟨k, rfl⟩ : ∃ k, CHUNK = k + 1 := ⟨CHUNK - 1, by omega⟩
+  simp
+
+/-- An empty word slice issues no MIN/MAX pair and reports agreement, so an empty
+descriptor adds nothing to any rank's collective count. -/
+theorem agreeWords_zero (H : R.Nonempty) {CHUNK : ℕ} (hCHUNK : 0 < CHUNK)
+    (word : ι → Fin 0 → ℕ) : agreeWords (R := R) H CHUNK word := by
+  simp [agreeWords, chunkTrace, chunkCount_zero hCHUNK]
+
+/-- Membership in a chunk is `i / CHUNK = c`, so the trace's chunks cover the
+words. -/
+theorem mem_chunkSet {CHUNK n c : ℕ} {i : Fin n} :
+    i ∈ chunkSet CHUNK n c ↔ i.val / CHUNK = c := by
+  simp [chunkSet]
+
+/-- Every word index falls in some chunk of the trace. -/
+theorem mem_some_chunk {CHUNK n : ℕ} (hCHUNK : 0 < CHUNK) (i : Fin n) :
+    ∃ s ∈ chunkTrace CHUNK n, i ∈ s := by
+  refine ⟨chunkSet CHUNK n (i.val / CHUNK), ?_, (mem_chunkSet).2 rfl⟩
+  refine List.mem_map.2 ⟨i.val / CHUNK, List.mem_range.2 ?_, rfl⟩
+  have hi : i.val < n := i.isLt
+  rw [chunkCount, Nat.div_lt_iff_lt_mul hCHUNK]
+  have hdecomp : n + CHUNK - 1
+      = (n + CHUNK - 1) / CHUNK * CHUNK + (n + CHUNK - 1) % CHUNK := by
+    rw [Nat.mul_comm, Nat.div_add_mod]
+  have hrem : (n + CHUNK - 1) % CHUNK < CHUNK := Nat.mod_lt _ hCHUNK
+  omega
+
+/-- `agree_words` succeeds iff every rank agrees on every word. -/
+theorem agreeWords_iff_all_eq (H : R.Nonempty) {n : ℕ} (CHUNK : ℕ) (hCHUNK : 0 < CHUNK)
+    (word : ι → Fin n → ℕ) :
+    agreeWords (R := R) H CHUNK word ↔ ∀ r ∈ R, ∀ s ∈ R, ∀ i : Fin n, word r i = word s i := by
+  constructor
+  · intro h r hr s hs i
+    obtain ⟨c, hc, hic⟩ := mem_some_chunk hCHUNK i
+    exact (inf'_eq_sup'_iff H (fun t => word t i)).1 (h c hc i hic) r hr s hs
+  · intro h c _
+    exact fun i _ => (inf'_eq_sup'_iff H _).2 fun r hr t ht => h r hr t ht i
+
+/-! ## `collective_valid` and `agree_preflight` -/
+
+/-- `i32::from(local_valid)`, the word `collective_valid` reduces. -/
+def indicator (b : Bool) : ℕ := if b then 1 else 0
+
+/-- `collective_valid`: one MIN all-reduce over the per-rank flags, nonzero iff
+every rank passed `true`. The Rust side compares the reduced `i32` with zero. -/
+def collectiveValid (H : R.Nonempty) (flags : ι → Bool) : Bool :=
+  decide (0 < R.inf' H fun r => indicator (flags r))
+
+theorem collectiveValid_lt (H : R.Nonempty) (flags : ι → Bool) :
+    collectiveValid (R := R) H flags = true → 0 < R.inf' H fun r => indicator (flags r) :=
+  of_decide_eq_true
+
+/-- `collective_valid` reports whether every rank accepted its local
+precondition. -/
+theorem collectiveValid_iff (H : R.Nonempty) (flags : ι → Bool) :
+    collectiveValid (R := R) H flags = true ↔ ∀ r ∈ R, flags r = true := by
+  constructor
+  · intro h r hr
+    have hpos := collectiveValid_lt H flags h
+    have hle := Finset.inf'_le (s := R) (fun t => indicator (flags t)) hr
+    have hflag : 0 < indicator (flags r) := lt_of_lt_of_le hpos hle
+    cases hb : flags r with
+    | false => simp [indicator, hb] at hflag
+    | true => rfl
+  · intro h
+    refine decide_eq_true ?_
+    have hinf : R.inf' H (fun r => indicator (flags r)) = 1 :=
+      Finset.inf'_eq_of_forall H _ fun r hr => by simp [indicator, h r hr]
+    simp [hinf]
+
+/-- The premise both `unreachable!` sites in `gather_layout` rely on: an agreement
+every rank enters with `false` cannot come back as success. -/
+theorem collectiveValid_all_false (H : R.Nonempty) (flags : ι → Bool)
+    (h : ∀ r ∈ R, flags r = false) : collectiveValid (R := R) H flags = false := by
+  rw [Bool.eq_false_iff]
+  intro htrue
+  have hpos := collectiveValid_lt H flags htrue
+  have hle := Finset.inf'_le (s := R) (fun t => indicator (flags t)) H.choose_spec
+  have hflag : 0 < indicator (flags H.choose) := lt_of_lt_of_le hpos hle
+  rw [h H.choose H.choose_spec] at hflag
+  simp [indicator] at hflag
+
+/-- A single rank that rejected its precondition makes the agreement fail, which
+is what `agree_preflight`'s `peer_error` branch reports on the other ranks. -/
+theorem collectiveValid_false_of_false (H : R.Nonempty) (flags : ι → Bool) (r : ι)
+    (hr : r ∈ R) (hfalse : flags r = false) : collectiveValid (R := R) H flags = false := by
+  rw [Bool.eq_false_iff]
+  intro htrue
+  have hpos := collectiveValid_lt H flags htrue
+  have hle := Finset.inf'_le (s := R) (fun t => indicator (flags t)) hr
+  have hflag : 0 < indicator (flags r) := lt_of_lt_of_le hpos hle
+  rw [hfalse] at hflag
+  simp [indicator] at hflag
+
+/-- `agree_preflight`'s outcome. The error value differs per rank (`local.err()` or
+`peer_error`); this model records only whether the call fails, since the choice
+carries no cross-rank claim. -/
+inductive Agreement (V : Type) where
+  | success (value : V)
+  | failure
+  deriving DecidableEq
+
+/-- `agree_preflight`: on agreement, this rank's own result; otherwise a failure
+that every rank reports. -/
+def agreePreflight (H : R.Nonempty) (results : ι → Option V) (self : ι) : Agreement V :=
+  if collectiveValid (R := R) H fun r => (results r).isSome then
+    match results self with
+    | some value => .success value
+    | none => .failure
+  else .failure
+
+/-- Agreement never reports success when this rank rejected its precondition, so
+this rank's `Err` branch of `agree_preflight` and the `unreachable!` after a failed
+agreement are sound. -/
+theorem agreePreflight_failure (H : R.Nonempty) (results : ι → Option V) (self : ι)
+    (h : ¬ ∀ r ∈ R, (results r).isSome) :
+    agreePreflight (R := R) H results self = .failure := by
+  have hvalid : collectiveValid (R := R) H (fun r => (results r).isSome) = false := by
+    rw [Bool.eq_false_iff]
+    intro htrue
+    exact h ((collectiveValid_iff H _).1 htrue)
+  unfold agreePreflight
+  rw [hvalid]
+  rfl
+
+/-- A peer's failure is reported as failure on every rank, never as this rank's
+value. This is the `peer_error` branch of `agree_preflight`. -/
+theorem agreePreflight_peer_failure (H : R.Nonempty) (results : ι → Option V) (self : ι)
+    (h : ∃ r ∈ R, results r = none) : agreePreflight (R := R) H results self = .failure := by
+  refine agreePreflight_failure H results self ?_
+  obtain ⟨r, hr, hnone⟩ := h
+  intro hall
+  have hsome := hall r hr
+  rw [hnone] at hsome
+  exact Bool.false_ne_true hsome
+
+/-- On agreement every rank returns its own value. -/
+theorem agreePreflight_success (H : R.Nonempty) (results : ι → Option V) (self : ι) (value : V)
+    (hself : results self = some value) (h : ∀ r ∈ R, (results r).isSome) :
+    agreePreflight (R := R) H results self = .success value := by
+  have hvalid : collectiveValid (R := R) H (fun r => (results r).isSome) = true :=
+    (collectiveValid_iff H _).2 h
+  simp [agreePreflight, hvalid, hself]
+
+/-- "Every rank is ready" is not "every rank agrees on a length": two ranks can
+both pass their local precondition, so `collective_valid` reports success, while
+the descriptor lengths they are about to send differ. Nothing in the primitive
+can see that difference. Each variable-length call needs a separate reason
+its counts match. -/
+theorem ready_is_length_blind :
+    ∃ (flags : Fin 2 → Bool) (len : Fin 2 → ℕ),
+      collectiveValid (R := (Finset.univ : Finset (Fin 2))) Finset.univ_nonempty flags = true ∧
+      ∃ r s, len r ≠ len s :=
+  ⟨fun _ => true, fun r => (r : ℕ) + 1,
+    (collectiveValid_iff Finset.univ_nonempty _).2 fun _ _ => rfl,
+    ⟨0, 1, by decide⟩⟩
+
+/-! ## Negative examples -/
+
+/-- The plain-MAX design the crate did not choose cannot detect a two-rank
+mismatch: ranks holding `1` and `2` both reduce to `2`, so comparing a plain
+maximum with itself accepts them, while the complemented maximum pins their
+minimum at `1`. -/
+theorem plainMax_misses_mismatch :
+    let word : Fin 2 → Fin 1 → ℕ := fun r _ => if (r : ℕ) = 0 then 1 else 2
+    ((Finset.univ : Finset (Fin 2)).sup' Finset.univ_nonempty (fun r => word r 0) = 2
+        ∧ complement 64 ((Finset.univ : Finset (Fin 2)).sup' Finset.univ_nonempty
+            (fun r => complement 64 (word r 0))) = 1
+        ∧ ¬ ∀ r ∈ (Finset.univ : Finset (Fin 2)), ∀ s ∈ (Finset.univ : Finset (Fin 2)),
+            word r = word s) := by
+  refine ⟨by decide, by decide, ?_⟩
+  intro h
+  have hfun := congrFun (h 0 (Finset.mem_univ _) 1 (Finset.mem_univ _)) 0
+  simp at hfun
+
+/-- Dropping the word bound breaks the complement: `5` is not a `1`-bit word, and
+complementing it twice does not return it. Every theorem above carries the bound
+for this reason. -/
+theorem complement_needs_word_bound : complement 1 (complement 1 5) ≠ 5 := by decide
+
+end PencilSpec
