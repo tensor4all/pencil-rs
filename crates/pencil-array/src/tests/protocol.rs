@@ -17,8 +17,15 @@ fn declared_operations(source: &str) -> BTreeSet<&str> {
     source
         .lines()
         .filter_map(|line| {
-            let line = line.trim_start().trim_start_matches("pub(crate) ");
-            let (name, _) = line.strip_prefix("const ")?.split_once(':')?;
+            let line = line.trim_start();
+            let declaration = match line.strip_prefix("const ") {
+                Some(declaration) => declaration,
+                None if line.starts_with("pub ") || line.starts_with("pub(") => {
+                    line.split_once(" const ")?.1
+                }
+                None => return None,
+            };
+            let (name, _) = declaration.split_once(':')?;
             ((name.starts_with("OP_") || name.starts_with("OPERATION_"))
                 && name != "OPERATION_NAMESPACE")
                 .then_some(name)
