@@ -588,9 +588,6 @@ pub use unified::{
 // collide with this crate's own kinds until the two are unified.
 pub use tenferro_cpu::CpuEngine;
 pub use tenferro_fft::{DhtnOptions, FftNorm, FftnOptions, R2rNorm, R2rnOptions};
-// The caller-supplied native provider of the unified plan, re-exported for the
-// same reason. The legacy `FftwError` re-exported at the crate root stays the
-// one the legacy plans return.
 #[cfg(feature = "fftw")]
 pub use tenferro_fft::{Fftw, FftwPlanning};
 

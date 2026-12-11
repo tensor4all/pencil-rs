@@ -1,14 +1,5 @@
 //! The unified distributed plans on a caller-supplied FFTW engine.
 //!
-//! Every case runs the same plan twice: once on the caller's FFTW-provider
-//! engine and once on the plan's default CPU engine as the reference. The
-//! complex cases cover `f32` and `f64` out of place and in place, and the real
-//! cases cover real to complex and standalone complex to real, including a
-//! known DC value and a real length of one. The rank-agreement cases differ on
-//! exactly one rank: the provider, its planning mode, its thread count, a load
-//! failure and an unidentifiable provider are each rejected collectively
-//! instead of running two backends inside one collective.
-//!
 //! One MPI binary per invocation: run with
 //! `mpiexec --oversubscribe -n {1,4,6} ... --exact --ignored --test-threads=1`.
 //! The suite is opt-in because it needs both FFTW precisions on the host.
@@ -84,11 +75,6 @@ fn measure(run: impl FnOnce()) -> usize {
     COUNT.with(Cell::get)
 }
 
-/// Loads the host's FFTW and installs it on a serial engine.
-///
-/// The host must provide both precisions, and its thread runtime when `threads`
-/// is above one; a missing runtime is a broken test environment, not a skipped
-/// case.
 fn fftw_engine(planning: FftwPlanning, threads: usize) -> CpuEngine {
     let threads = NonZeroUsize::new(threads).expect("a positive FFTW thread count");
     let fftw = Fftw::load(planning, threads)
@@ -110,7 +96,6 @@ fn topology(world: &SimpleCommunicator) -> Arc<MpiTopology<1>> {
     MpiTopology::<1>::new(world, [ranks(world)]).expect("one-dimensional grid")
 }
 
-/// Builds one complex plan on `engine` over the suite's shared input shape.
 fn unified_fftn(
     world: &SimpleCommunicator,
     engine: Result<CpuEngine, MpiFftError>,
@@ -168,12 +153,6 @@ fn assert_real64_close(actual: &[f64], expected: &[f64], tolerance: f64, label: 
     }
 }
 
-/// One complex scenario: the default engine, an explicit serial engine and an
-/// FFTW engine run the same data, out of place and in place.
-///
-/// A macro keeps one body for both precisions. A generic test function cannot
-/// name them, because the plan's impls are bounded on a crate-private scalar
-/// trait.
 macro_rules! c2c_case {
     ($scalar:ty, $close:path, $tolerance:expr, $label:expr, $world:expr) => {{
         let world = $world;
@@ -190,8 +169,6 @@ macro_rules! c2c_case {
             layout,
         )
         .expect("default-engine plan");
-        // The explicit serial engine is what the default constructor uses, so
-        // the two plans must agree exactly.
         let explicit = MpiFftPlan::<Complex<$scalar>, Complex<$scalar>, 2, 1>::fftn_with_engine(
             Arc::clone(&input),
             extra.clone(),
@@ -302,10 +279,6 @@ macro_rules! c2c_case {
     }};
 }
 
-/// Real to complex and standalone complex to real on the FFTW engine.
-///
-/// The spectrum must match the CPU reference, a DC-only spectrum must unfold to
-/// a constant real output of `1 / N`, and a real length of one must round trip.
 fn real_cases(world: &SimpleCommunicator) {
     let ranks = ranks(world);
     let topology = topology(world);
@@ -544,7 +517,6 @@ fn rejects_fftw_real_same(world: &SimpleCommunicator) {
     }
 }
 
-/// Ranks that pass engines with different providers reject each other.
 fn rejects_mismatched_backend(world: &SimpleCommunicator) {
     if ranks(world) == 1 {
         return;
@@ -561,7 +533,6 @@ fn rejects_mismatched_backend(world: &SimpleCommunicator) {
     }
 }
 
-/// Ranks that pass different FFTW planning modes reject each other.
 fn rejects_mismatched_planning(world: &SimpleCommunicator) {
     if ranks(world) == 1 {
         return;
@@ -578,7 +549,6 @@ fn rejects_mismatched_planning(world: &SimpleCommunicator) {
     }
 }
 
-/// Ranks that request different FFTW thread counts reject each other.
 fn rejects_mismatched_threads(world: &SimpleCommunicator) {
     if ranks(world) == 1 {
         return;
@@ -595,8 +565,6 @@ fn rejects_mismatched_threads(world: &SimpleCommunicator) {
     }
 }
 
-/// One rank's provider load failure keeps its own error; its peers see the
-/// shared precondition failure instead of a hang or a CPU plan.
 fn rejects_provider_load_failure(world: &SimpleCommunicator) {
     let engine: Result<CpuEngine, MpiFftError> = if world.rank() == 0 {
         Fftw::load_from(
@@ -634,8 +602,6 @@ fn rejects_provider_load_failure(world: &SimpleCommunicator) {
     }
 }
 
-/// A provider the build cannot identify is refused instead of silently running
-/// the CPU backend.
 fn rejects_unidentified_provider(world: &SimpleCommunicator) {
     if ranks(world) == 1 {
         return;

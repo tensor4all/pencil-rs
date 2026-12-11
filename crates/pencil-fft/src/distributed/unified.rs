@@ -45,8 +45,6 @@ const OPERATION_INVERSE_IN_PLACE: u64 = 145;
 // the input length; a real value does not.
 const VALUE_COMPLEX: u64 = 1;
 const VALUE_REAL: u64 = 2;
-// The local backend words: the provider kind, then the FFTW planning mode and
-// thread count, which are zero on the CPU backend.
 const BACKEND_CPU: u64 = 0;
 #[cfg(feature = "fftw")]
 const BACKEND_FFTW: u64 = 1;
@@ -222,12 +220,6 @@ fn map_array(error: ArrayError) -> MpiFftError {
     MpiFftError::Fft(error.into())
 }
 
-/// The backend half of the agreed descriptor: the provider kind and, for FFTW,
-/// the planning mode and the thread count the provider requests.
-///
-/// The words are fixed length, so ranks that pass engines with different
-/// providers or different FFTW settings reject each other in the descriptor
-/// agreement instead of running two backends inside one collective.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BackendSpec {
     kind: u64,
@@ -247,11 +239,8 @@ impl BackendSpec {
     }
 }
 
-/// Classifies the caller's engine, rejecting the ones the plan cannot drive.
-///
-/// The route is rank-local, so the engine must report one worker. Refuse an
-/// unrecognized provider before warm-up, including on empty ranks that never
-/// call the backend.
+// Empty ranks must reject an unrecognized provider even though they do not
+// enter the backend during warm-up.
 fn classify_engine(engine: &CpuEngine) -> Result<BackendSpec, MpiFftError> {
     if engine.num_threads() != 1 {
         return Err(MpiFftError::Unsupported("a multi-threaded CpuEngine"));
@@ -267,10 +256,6 @@ fn classify_engine(engine: &CpuEngine) -> Result<BackendSpec, MpiFftError> {
     Ok(BackendSpec::CPU)
 }
 
-/// Describes the FFTW provider installed on `engine`, if this build has one.
-///
-/// Without the `fftw` feature the plan has no FFTW backend at all, so an
-/// installed provider is left to the presence check in [`classify_engine`].
 #[cfg(feature = "fftw")]
 fn installed_backend(engine: &CpuEngine) -> Option<BackendSpec> {
     let fftw = Fftw::installed(engine)?;
@@ -412,13 +397,8 @@ struct LocalExecInner {
 }
 
 impl LocalExec {
-    /// Adopts the caller's engine as the plan's private local backend.
-    ///
-    /// The backend drops a released buffer above its retention cap and
-    /// allocates it again on the next call, and its 100 MiB default is below
-    /// what a large local stage asks for, so the cap starts at the unlimited
-    /// value. The plan owns the serial engine and any buffers it already
-    /// retains. Subsequent allocations come from the plan's own stage shapes.
+    /// A local stage can exceed the 100 MiB default pool cap. Keep its scratch
+    /// after warm-up so the next execution does not allocate it again.
     fn adopt(mut engine: CpuEngine) -> Self {
         engine.set_buffer_pool_limit_bytes(usize::MAX);
         Self {
@@ -694,7 +674,6 @@ struct RequestedBoundary {
     n: usize,
 }
 
-/// The resolved transform and its selected logical spatial axes.
 enum Request<const N: usize> {
     Fft {
         mask: [bool; N],
@@ -816,22 +795,13 @@ fn resolve_axes<const N: usize>(axes: &[isize]) -> Result<Vec<usize>, MpiFftErro
     Ok(listed)
 }
 
-/// The agreed descriptor length: shape, grid, extra shape and scalar width,
-/// then the resolved axis operations, value kinds, real axis and length, norm,
-/// layout, and the three backend words with the backend revision.
 fn descriptor_len<const N: usize, const M: usize>(extra_shape: &ExtraShape) -> Option<usize> {
     N.checked_add(M)?
         .checked_add(1 + extra_shape.dimensions().len())?
         .checked_add(N + 12)
 }
 
-/// Builds the agreed descriptor: shape, grid, extra shape, scalar width, the
-/// resolved axis operations, value kinds, real axis and real length, norm, layout,
-/// and the backend kind, its planning mode, its thread count and the backend
-/// revision.
-///
-/// The real length tells apart the two real lengths of one half-spectrum
-/// extent, and a complex plan writes zero for both real words.
+/// Include the real length because one half-spectrum extent admits two real lengths.
 fn build_descriptor<const N: usize, const M: usize>(
     topology: &MpiTopology<M>,
     global_shape: [usize; N],
@@ -874,7 +844,11 @@ fn build_descriptor<const N: usize, const M: usize>(
             norm,
             value_kind,
         } => (
-            (*axes).map(|op| op.map_or(0, r2r_stage::R2rOp::descriptor_word)),
+            (*axes).map(|op| match op {
+                None => 0,
+                Some(r2r_stage::R2rOp::R2r(kind)) => 2 + kind as u64,
+                Some(r2r_stage::R2rOp::Dht) => 10,
+            }),
             [*value_kind; 2],
             u64::from(*norm == R2rNorm::Inverse),
         ),
@@ -1269,9 +1243,6 @@ fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
         )
         .ok()
     });
-    // The family, the resolved axes, the real axis and length, the norm, the
-    // layout, the backend and its settings and the backend revision are
-    // identical on every rank from here on.
     let descriptor = collective_descriptor(communicator, descriptor, expected_len)?;
 
     let parts = agree_result(

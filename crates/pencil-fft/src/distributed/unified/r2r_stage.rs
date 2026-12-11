@@ -1,7 +1,3 @@
-//! CPU real-to-real and Hartley stages using the local pencil-fft kernels.
-//!
-//! The leading extent of the rank-3 [`Fold`] is the line stride. A strided
-//! stage gathers one line at a time, using scratch shared by all stages.
 //! Scaling follows [`tenferro_fft::R2rNorm`] in both directions.
 
 use tenferro_fft::{R2rKind as BackendR2rKind, R2rNorm};
@@ -15,33 +11,18 @@ use crate::distributed::{
 };
 use crate::r2r::{LocalR2rError as KernelR2rError, LocalR2rPlan, R2rKind, R2rScalar, r2r_zero};
 
-/// The transform one stage applies along its axis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum R2rOp {
-    /// One legacy FFTW-compatible DCT/DST kind.
     R2r(BackendR2rKind),
-    /// The self-paired discrete Hartley transform.
     Dht,
 }
 
-impl R2rOp {
-    pub(super) fn descriptor_word(self) -> u64 {
-        // 0 skips an axis and 1 selects a complex or boundary FFT.
-        match self {
-            Self::R2r(kind) => 2 + kind as u64,
-            Self::Dht => 10,
-        }
-    }
-}
-
-/// One prepared local stage: its kernel and the layout of its lines.
 struct Stage<T: R2rScalar> {
     local: R2rLocal<T>,
     line_len: usize,
     stride: usize,
 }
 
-/// The local real-to-real and Hartley stages of one plan and their buffers.
 pub(super) struct R2rStages<T: R2rScalar> {
     stages: Box<[Stage<T>]>,
     norm: R2rNorm,
@@ -51,9 +32,6 @@ pub(super) struct R2rStages<T: R2rScalar> {
 }
 
 impl<T: R2rScalar> R2rStages<T> {
-    /// Builds one local CPU kernel per `(fold, op)` and the shared work buffers.
-    ///
-    /// Check the transform length even on ranks without data.
     pub(super) fn prepare(
         stages: impl IntoIterator<Item = (Fold, R2rOp)>,
         norm: R2rNorm,
@@ -90,7 +68,6 @@ impl<T: R2rScalar> R2rStages<T> {
         })
     }
 
-    /// Runs stage `stage` from `src` into `dst` without changing `src`.
     pub(super) fn out_of_place(
         &mut self,
         stage: usize,
@@ -131,7 +108,6 @@ impl<T: R2rScalar> R2rStages<T> {
         )
     }
 
-    /// Runs stage `stage` on `data` in place.
     pub(super) fn in_place(
         &mut self,
         stage: usize,
@@ -169,7 +145,6 @@ impl<T: R2rScalar> R2rStages<T> {
 }
 
 // INVARIANT: the two initialized scratch slices are shared by all stages.
-/// Runs one line batch from `src` into `dst`.
 #[allow(clippy::too_many_arguments)]
 fn transform_into<T: R2rScalar>(
     local: &R2rLocal<T>,
@@ -197,7 +172,6 @@ fn transform_into<T: R2rScalar>(
     }
 }
 
-/// Runs one line batch in place.
 fn transform_in_place<T: R2rScalar>(
     local: &R2rLocal<T>,
     direction: RunDirection,
@@ -222,8 +196,6 @@ fn transform_in_place<T: R2rScalar>(
     }
 }
 
-/// The kind one direction applies: the selected kind forward, its paired
-/// inverse kind backward.
 fn direction_kind(kind: R2rKind, direction: RunDirection) -> R2rKind {
     match direction {
         RunDirection::Forward => kind,
@@ -231,7 +203,6 @@ fn direction_kind(kind: R2rKind, direction: RunDirection) -> R2rKind {
     }
 }
 
-/// The scale one direction applies to the local kernel output.
 fn direction_scale<T: R2rScalar>(plan: &LocalR2rPlan<T>, norm: R2rNorm) -> Option<T::Real> {
     match norm {
         R2rNorm::None => None,
@@ -239,7 +210,6 @@ fn direction_scale<T: R2rScalar>(plan: &LocalR2rPlan<T>, norm: R2rNorm) -> Optio
     }
 }
 
-/// Maps one backend kind to the existing local kernel kind.
 fn local_kind(kind: BackendR2rKind) -> R2rKind {
     match kind {
         BackendR2rKind::DctI => R2rKind::DctI,
