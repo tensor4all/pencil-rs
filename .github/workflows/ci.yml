@@ -262,6 +262,12 @@ jobs:
                 --test "$suite" --profile ci --locked -- --nocapture --test-threads=1
             done
           done
+          for n in 1 4; do
+            echo "== array_refactor_contracts: $n ranks =="
+            timeout --foreground 120s mpiexec --oversubscribe -n "$n" \
+              cargo test -p pencil-array --features system --test array_refactor_contracts \
+                --profile ci --locked -- --nocapture --test-threads=1
+          done
           for n in 1 4 6; do
             for suite in local_transpose alltoallv_transpose; do
               if [[ "$n" == 6 && "$suite" == local_transpose ]]; then continue; fi
