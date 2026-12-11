@@ -11,7 +11,7 @@ backend is MPI-free and needs neither native FFTW nor Julia.
   [Choosing the MPI backend](https://github.com/tensor4all/pencil-rs#choosing-the-mpi-backend); there is no `runtime` backend yet.
 - `distributed`: the MPI API itself; it does not select a backend, so use `system`.
   It also adds the optional `tenferro-fft`, `tenferro-cpu` and `tenferro-tensor`
-  git dependencies pinned at revision `7dda5ce`. The published `tenferro-fft`
+  git dependencies pinned at revision `71a5317`. The published `tenferro-fft`
   0.13.0 lacks the in-place C2C entry points and the borrowed-view 1-axis
   executor this crate uses, so `distributed` cannot be published until tenferro
   0.14 is released; a git revision is unpublishable on crates.io.

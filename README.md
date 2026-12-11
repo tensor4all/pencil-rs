@@ -145,7 +145,7 @@ backend's buffer pool drops released buffers of capacity one. The legacy
 plan families coexist with the unified plan.
 
 The local backend is pinned by git revision (`tenferro-fft`, `tenferro-cpu`,
-`tenferro-tensor` at `7dda5ce`) because the published `tenferro-fft` 0.13.0
+`tenferro-tensor` at `71a5317`) because the published `tenferro-fft` 0.13.0
 lacks the in-place C2C entry points and the borrowed-view 1-axis executor this
 crate needs. `pencil-fft` with `distributed` therefore cannot be published
 until tenferro 0.14 is released. The `local-fft` CI job checks three
