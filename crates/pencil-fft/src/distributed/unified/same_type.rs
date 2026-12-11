@@ -1,10 +1,11 @@
 use super::{
     C2cTransition, CarrierState, FftError, MpiFftError, MpiFftInPlaceArray, MpiFftPlan,
     MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace, RunDirection, StageOutcome, UnifiedCore,
-    agree_run, collective_valid, copy_into, copy_out, initialized_vec, map_array,
+    agree_run, collections, collective_valid, copy_into, copy_out, initialized_vec, map_array,
     preflight_out_of_place, run_transition, run_transition_and_stage, stage_in_place, stage_into,
     validate_transpose_lengths, write_stage_and_commit_layout,
 };
+use crate::distributed::CollectionError;
 use crate::{Complex, FftReal, R2rScalar, r2r::r2r_zero};
 use mpi::datatype::Equivalence;
 use pencil_array::{ManyPencilArray, PencilArray, TransposeWorkspace};
@@ -287,6 +288,207 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         self.execute_in_place(RunDirection::Inverse, carrier, ws, *run)
     }
 
+    /// Runs the forward transform of every source into the matching
+    /// destination, sequentially, with one workspace.
+    ///
+    /// The collection agrees the operation, the count, the plan descriptor and
+    /// the run options before any write, then every member's arrays and the
+    /// shared workspace on every rank, and only then executes the members in
+    /// slice order. With [`MpiFftRunOptions::timing`], each report slot is the
+    /// sum over the successful members and the report total is the collection's
+    /// own wall clock, including its agreement and every member preflight.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use mpi::traits::*;
+    /// use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
+    /// use pencil_fft::{Complex, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions};
+    ///
+    /// fn main() -> Result<(), Box<dyn std::error::Error>> {
+    ///     let universe = mpi::initialize().expect("MPI must not already be initialized");
+    ///     let world = universe.world();
+    ///     let result = {
+    ///         let world_size = usize::try_from(world.size())?;
+    ///         let topology = MpiTopology::<1>::new(&world, [world_size])?;
+    ///         let input = Pencil::<2, 1>::new_default(topology, [4 * world_size, 4])?;
+    ///         let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+    ///             input,
+    ///             ExtraShape::scalar(),
+    ///             &FftnOptions::default(),
+    ///             DistributedLayout::default(),
+    ///         )?;
+    ///         let sources = (0..2)
+    ///             .map(|member| {
+    ///                 PencilArray::from_elem(
+    ///                     plan.input_pencil().clone(),
+    ///                     ExtraShape::scalar(),
+    ///                     Complex::new(member as f64 + 1.0, 0.0),
+    ///                 )
+    ///             })
+    ///             .collect::<Result<Vec<_>, _>>()?;
+    ///         let mut destinations = (0..2)
+    ///             .map(|_| {
+    ///                 PencilArray::from_elem(
+    ///                     plan.output_pencil().clone(),
+    ///                     ExtraShape::scalar(),
+    ///                     Complex::new(0.0, 0.0),
+    ///                 )
+    ///             })
+    ///             .collect::<Result<Vec<_>, _>>()?;
+    ///         let mut single = PencilArray::from_elem(
+    ///             plan.output_pencil().clone(),
+    ///             ExtraShape::scalar(),
+    ///             Complex::new(0.0, 0.0),
+    ///         )?;
+    ///         let mut workspace = plan.allocate_workspace()?;
+    ///         let run = MpiFftRunOptions::default();
+    ///         plan.forward_into(&sources[1], &mut single, &mut workspace, &run)?;
+    ///         let report = plan.forward_many_into(&sources, &mut destinations, &mut workspace, &run)?;
+    ///         assert!(report.timing.is_none());
+    ///         for (actual, expected) in destinations[1].as_slice().iter().zip(single.as_slice()) {
+    ///             assert!((actual.re - expected.re).abs() < 1e-9);
+    ///             assert!((actual.im - expected.im).abs() < 1e-9);
+    ///         }
+    ///         Ok::<(), Box<dyn std::error::Error>>(())
+    ///     };
+    ///     result
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CollectionError::HeaderMismatch`] when the ranks disagree on
+    /// the operation, the family, the count, the plan descriptor or the run
+    /// options, [`CollectionError::Descriptor`] when the descriptor itself could
+    /// not be agreed, [`CollectionError::Empty`] for an empty collection,
+    /// [`CollectionError::CountMismatch`] for unequal source and destination
+    /// counts, and [`CollectionError::Member`] carrying the zero-based index and
+    /// the unchanged [`MpiFftError`] of the member this rank rejected or failed.
+    /// A preflight rejection leaves every array and the workspace unchanged. A
+    /// failure after execution started keeps the earlier members' outputs, has
+    /// no rollback, and makes every other rank report
+    /// [`CollectionError::PeerExecution`] for the same index. A member that
+    /// panics is fail-stop and aborts the communicator. This call is collective.
+    pub fn forward_many_into(
+        &self,
+        sources: &[PencilArray<T, N, M>],
+        destinations: &mut [PencilArray<T, N, M>],
+        workspace: &mut MpiFftWorkspace<T, N, M>,
+        run: &MpiFftRunOptions,
+    ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
+        collections::run_into(
+            &self.core,
+            collections::FAMILY_SAME_TYPE,
+            RunDirection::Forward,
+            sources,
+            destinations,
+            workspace,
+            run,
+            |source, destination, workspace| {
+                preflight_out_of_place(
+                    &self.core,
+                    RunDirection::Forward,
+                    source,
+                    destination,
+                    workspace,
+                )
+            },
+            |source, destination, workspace| self.forward_into(source, destination, workspace, run),
+        )
+    }
+
+    /// Runs the inverse transform of every source into the matching
+    /// destination, sequentially, with one workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same variants as [`MpiFftPlan::forward_many_into`], with the
+    /// same indexed member behaviour. This call is collective.
+    pub fn inverse_many_into(
+        &self,
+        sources: &[PencilArray<T, N, M>],
+        destinations: &mut [PencilArray<T, N, M>],
+        workspace: &mut MpiFftWorkspace<T, N, M>,
+        run: &MpiFftRunOptions,
+    ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
+        collections::run_into(
+            &self.core,
+            collections::FAMILY_SAME_TYPE,
+            RunDirection::Inverse,
+            sources,
+            destinations,
+            workspace,
+            run,
+            |source, destination, workspace| {
+                preflight_out_of_place(
+                    &self.core,
+                    RunDirection::Inverse,
+                    source,
+                    destination,
+                    workspace,
+                )
+            },
+            |source, destination, workspace| self.inverse_into(source, destination, workspace, run),
+        )
+    }
+
+    /// Runs the forward transform of every carrier, sequentially, with one
+    /// workspace.
+    ///
+    /// Only same-type plans carry an in-place collection. Every carrier state,
+    /// the shared workspace and each carrier's layout are checked on every rank
+    /// before the first write.
+    ///
+    /// # Errors
+    ///
+    /// Returns the variants of [`MpiFftPlan::forward_many_into`], and
+    /// [`MpiFftError::InvalidCarrierState`] through [`CollectionError::Member`]
+    /// for a carrier that holds the other endpoint layout or is already
+    /// poisoned. A carrier the collection reached and then failed stays
+    /// poisoned, exactly as a single in-place run leaves it. This call is
+    /// collective.
+    pub fn forward_many_in_place(
+        &self,
+        arrays: &mut [MpiFftInPlaceArray<T, N, M>],
+        workspace: &mut MpiFftWorkspace<T, N, M>,
+        run: &MpiFftRunOptions,
+    ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
+        collections::run_in_place(
+            &self.core,
+            RunDirection::Forward,
+            arrays,
+            workspace,
+            run,
+            |array, workspace| self.preflight_in_place(RunDirection::Forward, array, workspace),
+            |array, workspace| self.forward_in_place(array, workspace, run),
+        )
+    }
+
+    /// Runs the inverse transform of every carrier, sequentially, with one
+    /// workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same variants as
+    /// [`MpiFftPlan::forward_many_in_place`]. This call is collective.
+    pub fn inverse_many_in_place(
+        &self,
+        arrays: &mut [MpiFftInPlaceArray<T, N, M>],
+        workspace: &mut MpiFftWorkspace<T, N, M>,
+        run: &MpiFftRunOptions,
+    ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
+        collections::run_in_place(
+            &self.core,
+            RunDirection::Inverse,
+            arrays,
+            workspace,
+            run,
+            |array, workspace| self.preflight_in_place(RunDirection::Inverse, array, workspace),
+            |array, workspace| self.inverse_in_place(array, workspace, run),
+        )
+    }
+
     fn execute_into(
         &self,
         direction: RunDirection,
@@ -347,6 +549,11 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
             RunDirection::Inverse => CarrierState::Input,
         };
         carrier.state = CarrierState::Poisoned;
+        // Test-only asymmetric panic inside the poison transaction. No owned
+        // guard is live at this point, so it unwinds exactly like an arbitrary
+        // panic from a local backend call.
+        #[cfg(test)]
+        crate::distributed::collections::consume_in_place_panic();
         let transitions = match direction {
             RunDirection::Forward => self.run_forward_in_place(&mut outcome, carrier, ws),
             RunDirection::Inverse => {

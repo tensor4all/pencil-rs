@@ -312,6 +312,14 @@ member index through `CollectionError<E>` and does not roll back earlier members
 An arbitrary panic during member execution is fail-stop via MPI abort, not a
 promise of cross-rank panic recovery or another potentially mismatched reduction.
 
+The unified `MpiFftPlan` has the same collection shape: `forward_many_into` and
+`inverse_many_into` for all five families, plus `forward_many_in_place` and
+`inverse_many_in_place` where its input and output types agree. It agrees its
+operation, family, count, complete plan descriptor and both run options through
+collection-only operation words, so a collection and a single call on one
+communicator are rejected instead of half executed, and it reports the
+zero-based index through `CollectionError<MpiFftError>`.
+
 With its default `system` feature (which enables its `mpi` API), `pencil-io` also
 provides `write_mpi_collection` / `read_mpi_collection`; their HDF5 counterparts
 require `system,parallel-hdf5`.

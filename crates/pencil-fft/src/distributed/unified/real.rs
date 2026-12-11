@@ -25,11 +25,12 @@ use tenferro_tensor::{Dest, TensorScalar, TypedTensorView, TypedTensorViewMut, T
 use super::{
     Fold, LocalExec, MpiFftError, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace,
     Orientation, RealBoundary, RealStaging, RequestedBoundary, RouteParts, RunDirection,
-    StageOutcome, UnifiedCore, UnifiedStage, Warm, agree_run, build_fft_core, copy_into, copy_out,
-    map_array, map_backend, preflight_out_of_place, run_transition, run_transition_and_stage,
-    stage_in_place, stage_into, stage_options, validate_transpose_lengths,
-    write_stage_and_commit_layout,
+    StageOutcome, UnifiedCore, UnifiedStage, Warm, agree_run, build_fft_core, collections,
+    copy_into, copy_out, map_array, map_backend, preflight_out_of_place, run_transition,
+    run_transition_and_stage, stage_in_place, stage_into, stage_options,
+    validate_transpose_lengths, write_stage_and_commit_layout,
 };
+use crate::distributed::CollectionError;
 use crate::distributed::r2c::{
     endpoint_tolerances, for_each_boundary_endpoint_ref, normalization_depth,
     validate_boundary_endpoint_layout,
@@ -1089,6 +1090,85 @@ where
             UnifiedCore::r2c_inverse::<R>,
         )
     }
+
+    /// Runs the real-to-complex transform of every source into the matching
+    /// spectrum, sequentially, with one workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`CollectionError`] variants of
+    /// [`MpiFftPlan::forward_many_into`] in the complex plan, with this plan's
+    /// own [`MpiFftError`] carried through [`CollectionError::Member`]. Every
+    /// member is preflighted on every rank before the first write, so a
+    /// rejecting member reports its index and leaves all arrays untouched. A
+    /// member that panics is fail-stop and aborts the communicator. This call is
+    /// collective.
+    pub fn forward_many_into(
+        &self,
+        sources: &[PencilArray<R, N, M>],
+        destinations: &mut [PencilArray<Complex<R>, N, M>],
+        workspace: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
+        run: &MpiFftRunOptions,
+    ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
+        collections::run_into(
+            &self.core,
+            collections::FAMILY_R2C,
+            RunDirection::Forward,
+            sources,
+            destinations,
+            workspace,
+            run,
+            |source, destination, workspace| {
+                preflight_real(
+                    &self.core,
+                    RunDirection::Forward,
+                    source,
+                    destination,
+                    workspace,
+                )
+            },
+            |source, destination, workspace| self.forward_into(source, destination, workspace, run),
+        )
+    }
+
+    /// Runs the complex-to-real transform of every spectrum into the matching
+    /// real output, sequentially, with one workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`CollectionError`] variants of
+    /// [`MpiFftPlan::forward_many_into`], including
+    /// [`MpiFftError::InvalidSpectrum`] through [`CollectionError::Member`] for
+    /// a member whose constrained bins are rejected, which is agreed on every
+    /// rank before that member's real output is written. This call is
+    /// collective.
+    pub fn inverse_many_into(
+        &self,
+        sources: &[PencilArray<Complex<R>, N, M>],
+        destinations: &mut [PencilArray<R, N, M>],
+        workspace: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
+        run: &MpiFftRunOptions,
+    ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
+        collections::run_into(
+            &self.core,
+            collections::FAMILY_R2C,
+            RunDirection::Inverse,
+            sources,
+            destinations,
+            workspace,
+            run,
+            |source, destination, workspace| {
+                preflight_real(
+                    &self.core,
+                    RunDirection::Inverse,
+                    source,
+                    destination,
+                    workspace,
+                )
+            },
+            |source, destination, workspace| self.inverse_into(source, destination, workspace, run),
+        )
+    }
 }
 
 impl<R: FftReal + TensorScalar, const N: usize, const M: usize> MpiFftPlan<Complex<R>, R, N, M>
@@ -1286,6 +1366,80 @@ where
             ws,
             *run,
             UnifiedCore::c2r_inverse::<R>,
+        )
+    }
+
+    /// Runs the complex-to-real transform of every spectrum into the matching
+    /// real output, sequentially, with one workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`CollectionError`] variants of
+    /// [`MpiFftPlan::forward_many_into`] in the complex plan, including
+    /// [`MpiFftError::InvalidSpectrum`] through [`CollectionError::Member`] for a
+    /// member whose constrained bins are rejected, which is agreed on every rank
+    /// before that member's real output is written. This call is collective.
+    pub fn forward_many_into(
+        &self,
+        sources: &[PencilArray<Complex<R>, N, M>],
+        destinations: &mut [PencilArray<R, N, M>],
+        workspace: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
+        run: &MpiFftRunOptions,
+    ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
+        collections::run_into(
+            &self.core,
+            collections::FAMILY_C2R,
+            RunDirection::Forward,
+            sources,
+            destinations,
+            workspace,
+            run,
+            |source, destination, workspace| {
+                preflight_real(
+                    &self.core,
+                    RunDirection::Forward,
+                    source,
+                    destination,
+                    workspace,
+                )
+            },
+            |source, destination, workspace| self.forward_into(source, destination, workspace, run),
+        )
+    }
+
+    /// Runs the real-to-complex transform of every source into the matching
+    /// spectrum, sequentially, with one workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`CollectionError`] variants of
+    /// [`MpiFftPlan::forward_many_into`], with this plan's own [`MpiFftError`]
+    /// carried through [`CollectionError::Member`]. This call is collective.
+    pub fn inverse_many_into(
+        &self,
+        sources: &[PencilArray<R, N, M>],
+        destinations: &mut [PencilArray<Complex<R>, N, M>],
+        workspace: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
+        run: &MpiFftRunOptions,
+    ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
+        collections::run_into(
+            &self.core,
+            collections::FAMILY_C2R,
+            RunDirection::Inverse,
+            sources,
+            destinations,
+            workspace,
+            run,
+            |source, destination, workspace| {
+                preflight_real(
+                    &self.core,
+                    RunDirection::Inverse,
+                    source,
+                    destination,
+                    workspace,
+                )
+            },
+            |source, destination, workspace| self.inverse_into(source, destination, workspace, run),
         )
     }
 }

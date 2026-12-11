@@ -75,7 +75,7 @@ pub enum CollectionError<E> {
 // Reserved collection operation words: 121..=126 (forward/inverse/backward,
 // then the corresponding in-place operations). Family words: 1..=6 in the
 // order C2C, R2C, R2R, DHT, mixed C2C, mixed R2C.
-fn begin<E, const N: usize, const M: usize>(
+pub(crate) fn begin<E, const N: usize, const M: usize>(
     comm: &mpi::topology::CartesianCommunicator,
     operation: u64,
     family: u64,
@@ -113,30 +113,32 @@ fn begin<E, const N: usize, const M: usize>(
     })
 }
 
-fn member_result<E>(
+pub(crate) fn member_result<E, T>(
     comm: &mpi::topology::CartesianCommunicator,
     index: usize,
-    result: Result<(), E>,
+    result: Result<T, E>,
     preflight: bool,
-) -> Result<(), CollectionError<E>> {
+) -> Result<T, CollectionError<E>> {
     if collective_valid(comm, result.is_ok()) {
-        return Ok(());
+        // Every rank reported success, so this rank's own result carries the
+        // payload the caller keeps.
+        return result.map_err(|error| CollectionError::Member { index, error });
     }
     Err(match result {
         Err(error) => CollectionError::Member { index, error },
-        Ok(()) if preflight => CollectionError::PeerPreflight { index },
-        Ok(()) => CollectionError::PeerExecution { index },
+        Ok(_) if preflight => CollectionError::PeerPreflight { index },
+        Ok(_) => CollectionError::PeerExecution { index },
     })
 }
 
 // Single execution can return local errors (including transaction failures), so
 // retain result agreement. A panic cannot safely join that agreement: peers may
 // still be inside the single operation. Unwind its guards, then use MPI fail-stop.
-fn execute_member<E>(
+pub(crate) fn execute_member<E, T>(
     comm: &mpi::topology::CartesianCommunicator,
     index: usize,
-    execute: impl FnOnce() -> Result<(), E>,
-) -> Result<(), CollectionError<E>> {
+    execute: impl FnOnce() -> Result<T, E>,
+) -> Result<T, CollectionError<E>> {
     let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute)) {
         Ok(result) => result,
         Err(_) => {
@@ -354,9 +356,7 @@ std::thread_local! {
 // Focused hook inside the existing poison transaction, not a substitute kernel.
 #[cfg(test)]
 pub(super) fn inject_in_place_failure() -> Result<(), FftError> {
-    PANIC_MEMBER.with(|slot| {
-        assert!(!slot.replace(false), "COLLECTION_RANK_ASYMMETRIC_PANIC");
-    });
+    consume_in_place_panic();
     FAIL_AFTER.with(|slot| match slot.get() {
         None => Ok(()),
         Some(0) => {
@@ -368,6 +368,23 @@ pub(super) fn inject_in_place_failure() -> Result<(), FftError> {
             Ok(())
         }
     })
+}
+
+/// Arms the asymmetric-panic hook for the next single in-place call that
+/// reaches its poison transaction, on the calling rank only.
+#[cfg(test)]
+pub(crate) fn arm_in_place_panic(armed: bool) {
+    PANIC_MEMBER.with(|slot| slot.set(armed));
+}
+
+/// Panics on the armed rank inside the caller's poison transaction. The legacy
+/// and the unified in-place single call both consume it, so the marker and the
+/// fail-stop below it stay one path.
+#[cfg(test)]
+pub(crate) fn consume_in_place_panic() {
+    PANIC_MEMBER.with(|slot| {
+        assert!(!slot.replace(false), "COLLECTION_RANK_ASYMMETRIC_PANIC");
+    });
 }
 
 /// Invoked only in a fresh fault subprocess, before the one-rank private suite.
@@ -387,7 +404,7 @@ pub(super) fn panic_regression(topology: &Arc<MpiTopology<1>>) {
     let mut workspace = plan.allocate_in_place_workspace().unwrap();
     // Rank zero alone panics inside Single's owned poison transaction, while
     // peers can still be executing the first member (including MPI traffic).
-    PANIC_MEMBER.with(|slot| slot.set(comm.rank() == 0));
+    arm_in_place_panic(comm.rank() == 0);
     let _ = plan.forward_many_in_place(&mut arrays, &mut workspace);
     panic!("collection unexpectedly survived member panic");
 }

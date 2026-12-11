@@ -156,8 +156,14 @@ fn run_in_place_transaction_cases(c2c_only: bool) {
     let world = universe.world();
     {
         let topology = MpiTopology::<1>::new(&world, [world.size() as usize]).unwrap();
-        if std::env::var_os("PENCIL_COLLECTION_PANIC_SUBPROCESS").is_some() {
-            super::collections::panic_regression(&topology);
+        // `unified` selects the same fail-stop through the unified plan's
+        // collection; any other value keeps the legacy collection path.
+        match std::env::var_os("PENCIL_COLLECTION_PANIC_SUBPROCESS") {
+            Some(value) if value == "unified" => {
+                super::unified::collections::panic_regression(&topology)
+            }
+            Some(_) => super::collections::panic_regression(&topology),
+            None => {}
         }
         super::collections::regression_cases(&topology);
         let plan = C2cPlan::<f64, 2, 1>::from_shape_with_method(

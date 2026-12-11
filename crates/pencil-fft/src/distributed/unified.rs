@@ -44,6 +44,13 @@ const OPERATION_INVERSE: u64 = 142;
 const OPERATION_FORWARD_IN_PLACE: u64 = 143;
 // 144 stays unused for the same reason.
 const OPERATION_INVERSE_IN_PLACE: u64 = 145;
+// Collection words. One collection call agrees one of these instead of a
+// single-call word, so a collection and a single call on one communicator are
+// rejected by the five-word header rather than half executed.
+const OPERATION_FORWARD_COLLECTION: u64 = 146;
+const OPERATION_INVERSE_COLLECTION: u64 = 147;
+const OPERATION_FORWARD_IN_PLACE_COLLECTION: u64 = 148;
+const OPERATION_INVERSE_IN_PLACE_COLLECTION: u64 = 149;
 
 // Descriptor words for the value kinds and the backend. A complex value keeps
 // the input length; a real value does not.
@@ -335,6 +342,16 @@ impl RunDirection {
             (Self::Inverse, false) => OPERATION_INVERSE,
             (Self::Forward, true) => OPERATION_FORWARD_IN_PLACE,
             (Self::Inverse, true) => OPERATION_INVERSE_IN_PLACE,
+        }
+    }
+
+    /// The collection word of this direction. It is never a single-call word.
+    fn collection_operation(self, in_place: bool) -> u64 {
+        match (self, in_place) {
+            (Self::Forward, false) => OPERATION_FORWARD_COLLECTION,
+            (Self::Inverse, false) => OPERATION_INVERSE_COLLECTION,
+            (Self::Forward, true) => OPERATION_FORWARD_IN_PLACE_COLLECTION,
+            (Self::Inverse, true) => OPERATION_INVERSE_IN_PLACE_COLLECTION,
         }
     }
 }
@@ -1929,6 +1946,7 @@ fn consume_overlap_panic() -> bool {
     OVERLAP_PANIC.with(|slot| slot.replace(false))
 }
 
+pub(super) mod collections;
 mod r2r_stage;
 mod real;
 mod real_same;
