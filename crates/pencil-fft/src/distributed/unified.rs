@@ -2,9 +2,10 @@
 //! transform family and one per-axis transform specification.
 //!
 //! Complex-to-complex, real-to-complex and standalone complex-to-real
-//! transforms are implemented on a plan-owned serial CPU engine; the real
-//! families live in the private `real` module. Every family reuses the legacy
-//! route, the checked transitions and the
+//! transforms are implemented on a serial CPU engine the plan owns, which is
+//! the caller's own engine when a `*_with_engine` constructor supplies one;
+//! the real families live in the private `real` module. Every family reuses
+//! the legacy route, the checked transitions and the
 //! agreement helpers unchanged, so the transport, the failure contract and the
 //! collective behaviour are the ones the legacy plans already have. Every
 //! local stage calls `tenferro-fft` on a compact column-major rank-3 fold of
@@ -36,6 +37,8 @@ use pencil_array::{
 };
 use tenferro_cpu::CpuEngine;
 use tenferro_fft::{FftExecutor, FftNorm, FftOptions, FftnOptions};
+#[cfg(feature = "fftw")]
+use tenferro_fft::{Fftw, FftwPlanning};
 use tenferro_tensor::{
     Dest, ErrorKind, TensorScalar, TypedTensorView, TypedTensorViewMut, TypedTensorWrite,
 };
@@ -65,7 +68,11 @@ const OPERATION_INVERSE_IN_PLACE: u64 = 145;
 // the input length; a real value does not.
 const VALUE_COMPLEX: u64 = 1;
 const VALUE_REAL: u64 = 2;
+// The local backend words: the provider kind, then the FFTW planning mode and
+// thread count, which are zero on the CPU backend.
 const BACKEND_CPU: u64 = 0;
+#[cfg(feature = "fftw")]
+const BACKEND_FFTW: u64 = 1;
 
 /// Which endpoint of a real plan is the caller's canonical input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,7 +149,8 @@ pub enum MpiFftError {
     #[error(transparent)]
     Fft(#[from] FftError),
 
-    /// The requested transform is not implemented by this plan.
+    /// The requested transform, run option, engine or provider is not
+    /// supported by this plan.
     #[error("{0} is not supported by the distributed plan yet")]
     Unsupported(&'static str),
 
@@ -190,6 +198,15 @@ pub enum MpiFftError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+
+    /// This rank's FFTW provider failed to load.
+    ///
+    /// A caller that loads the provider itself passes the failure in as the
+    /// engine argument, so [`std::error::Error::source`] stays the backend's
+    /// own load error instead of a copy of its message.
+    #[cfg(feature = "fftw")]
+    #[error(transparent)]
+    Fftw(#[from] tenferro_fft::FftwError),
 }
 
 fn backend_kind(kind: ErrorKind) -> &'static str {
@@ -215,6 +232,75 @@ fn map_backend(error: tenferro_tensor::Error) -> MpiFftError {
 
 fn map_array(error: ArrayError) -> MpiFftError {
     MpiFftError::Fft(error.into())
+}
+
+/// The backend half of the agreed descriptor: the provider kind and, for FFTW,
+/// the planning mode and the thread count the provider requests.
+///
+/// The words are fixed length, so ranks that pass engines with different
+/// providers or different FFTW settings reject each other in the descriptor
+/// agreement instead of running two backends inside one collective.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BackendSpec {
+    kind: u64,
+    planning: u64,
+    threads: u64,
+}
+
+impl BackendSpec {
+    const CPU: Self = Self {
+        kind: BACKEND_CPU,
+        planning: 0,
+        threads: 0,
+    };
+
+    fn words(self) -> [u64; 3] {
+        [self.kind, self.planning, self.threads]
+    }
+}
+
+/// Classifies the caller's engine, rejecting the ones the plan cannot drive.
+///
+/// The route is rank-local, so a pooled engine is refused. A provider this
+/// build cannot identify is refused too: the backend would ignore it and
+/// silently run its own kernels, which is the fallback a rank that asked for
+/// FFTW must not get.
+fn classify_engine(engine: &CpuEngine) -> Result<BackendSpec, MpiFftError> {
+    if engine.num_threads() != 1 {
+        return Err(MpiFftError::Unsupported("a multi-threaded CpuEngine"));
+    }
+    if let Some(backend) = installed_backend(engine) {
+        return Ok(backend);
+    }
+    if engine.fft_provider().is_some() {
+        return Err(MpiFftError::Unsupported(
+            "a CpuEngine carrying an FFT provider this build cannot identify",
+        ));
+    }
+    Ok(BackendSpec::CPU)
+}
+
+/// Describes the FFTW provider installed on `engine`, if this build has one.
+///
+/// Without the `fftw` feature the plan has no FFTW backend at all, so an
+/// installed provider is left to the presence check in [`classify_engine`].
+#[cfg(feature = "fftw")]
+fn installed_backend(engine: &CpuEngine) -> Option<BackendSpec> {
+    let fftw = Fftw::installed(engine)?;
+    let planning = match fftw.planning() {
+        FftwPlanning::Estimate => 0,
+        FftwPlanning::Measure => 1,
+    };
+    Some(BackendSpec {
+        kind: BACKEND_FFTW,
+        planning,
+        threads: u64::try_from(fftw.threads().get()).unwrap_or(u64::MAX),
+    })
+}
+
+#[cfg(not(feature = "fftw"))]
+fn installed_backend(_engine: &CpuEngine) -> Option<BackendSpec> {
+    None
 }
 
 /// The direction of one execution.
@@ -339,15 +425,14 @@ struct LocalExecInner {
 }
 
 impl LocalExec {
-    /// Builds the plan's private engine with unlimited buffer retention.
+    /// Adopts the caller's engine as the plan's private local backend.
     ///
     /// The backend drops a released buffer above its retention cap and
     /// allocates it again on the next call, and its 100 MiB default is below
     /// what a large local stage asks for, so the cap starts at the unlimited
     /// value. The engine is private and serial and only ever sees this plan's
     /// shapes, so what it retains is bounded by the plan instead.
-    fn new() -> Self {
-        let mut engine = CpuEngine::serial();
+    fn adopt(mut engine: CpuEngine) -> Self {
         engine.set_buffer_pool_limit_bytes(usize::MAX);
         Self {
             inner: Mutex::new(LocalExecInner {
@@ -459,8 +544,9 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
 /// descriptor first, then agrees the local preparation, so a rank-local
 /// rejection fails on every rank instead of hanging.
 ///
-/// The plan owns the route, the checked transitions, one serial CPU engine and
-/// one local executor. Like the legacy plans it holds MPI communicator handles,
+/// The plan owns the route, the checked transitions, one serial CPU engine
+/// (the caller's own, when it supplied one) and one local executor. Like the
+/// legacy plans it holds MPI communicator handles,
 /// so it is neither `Send` nor `Sync`; execution mutates only the caller's
 /// workspace, destination or carrier.
 ///
@@ -698,15 +784,19 @@ fn resolve_axes<const N: usize>(axes: &[isize]) -> Result<Vec<usize>, MpiFftErro
     Ok(listed)
 }
 
+/// The agreed descriptor length: shape, grid, extra shape and scalar width,
+/// then the resolved axis mask, value kinds, real axis and length, norm,
+/// layout, and the three backend words with the backend revision.
 fn descriptor_len<const N: usize, const M: usize>(extra_shape: &ExtraShape) -> Option<usize> {
     N.checked_add(M)?
         .checked_add(1 + extra_shape.dimensions().len())?
-        .checked_add(N + 10)
+        .checked_add(N + 12)
 }
 
 /// Builds the agreed descriptor: shape, grid, extra shape, scalar width, the
 /// resolved axis mask, value kinds, real axis and real length, norm, layout,
-/// backend word and backend revision.
+/// and the backend kind, its planning mode, its thread count and the backend
+/// revision.
 ///
 /// The real length tells apart the two real lengths of one half-spectrum
 /// extent, and a complex plan writes zero for both real words.
@@ -719,6 +809,7 @@ fn build_descriptor<const N: usize, const M: usize>(
     norm: FftNorm,
     layout: DistributedLayout,
     scalar_width: usize,
+    backend: BackendSpec,
 ) -> Result<Vec<u64>, MpiFftError> {
     let length = descriptor_len::<N, M>(extra_shape).ok_or(FftError::PreparationFailed)?;
     // A rank-local allocation failure here would return before the next
@@ -749,7 +840,7 @@ fn build_descriptor<const N: usize, const M: usize>(
     descriptor.push(norm_word(norm));
     descriptor.push(layout.transpose_method.descriptor_word());
     descriptor.push(u64::from(layout.permute_dims));
-    descriptor.push(BACKEND_CPU);
+    descriptor.extend(backend.words());
     descriptor.push(TENFERRO_REVISION_TAG);
     if descriptor.len() != length {
         return Err(FftError::PreparationFailed.into());
@@ -1013,6 +1104,7 @@ fn prepare_stages<R: FftReal, const N: usize, const M: usize>(
     orientation: Option<Orientation>,
     extra_shape: &ExtraShape,
     norm: FftNorm,
+    engine: CpuEngine,
     warm: Warm<'_, N, M>,
 ) -> Result<PreparedStages<N, M>, MpiFftError> {
     #[cfg(test)]
@@ -1056,7 +1148,7 @@ fn prepare_stages<R: FftReal, const N: usize, const M: usize>(
             norm,
         )?),
     };
-    let exec = LocalExec::new();
+    let exec = LocalExec::adopt(engine);
     warm(&exec, &stages, real.as_ref(), norm)?;
     Ok((stages, real, exec))
 }
@@ -1072,6 +1164,7 @@ fn build_core<R: FftReal, const N: usize, const M: usize>(
     options: &FftnOptions,
     layout: DistributedLayout,
     orientation: Option<Orientation>,
+    engine: Result<CpuEngine, MpiFftError>,
     warm: Warm<'_, N, M>,
 ) -> Result<UnifiedCore<N, M>, MpiFftError> {
     let topology = Arc::clone(input.topology());
@@ -1093,17 +1186,22 @@ fn build_core<R: FftReal, const N: usize, const M: usize>(
         return Err(FftError::CollectiveDescriptorMismatch.into());
     }
 
-    // The caller's options are validated before the descriptor can be built,
-    // so a rank-local rejection is agreed here: the rejecting rank keeps its
-    // own error and the peers return the shared precondition failure instead
-    // of entering a different collective.
+    // The caller's options and engine are validated before the descriptor can
+    // be built, so a rank-local rejection is agreed here: the rejecting rank
+    // keeps its own error, including a provider load failure, and the peers
+    // return the shared precondition failure instead of entering a different
+    // collective.
     let resolved = resolve_request::<N>(options, global_shape, orientation);
-    if !collective_valid(communicator, resolved.is_ok()) {
-        return Err(resolved
-            .err()
-            .unwrap_or(FftError::CollectivePreconditionFailed.into()));
+    let adopted = engine.and_then(|engine| classify_engine(&engine).map(|spec| (engine, spec)));
+    if !collective_valid(communicator, resolved.is_ok() && adopted.is_ok()) {
+        return Err(match (resolved, adopted) {
+            (Err(error), _) => error,
+            (Ok(_), Err(error)) => error,
+            (Ok(_), Ok(_)) => FftError::CollectivePreconditionFailed.into(),
+        });
     }
     let request = resolved.expect("agreed option resolution succeeded");
+    let (engine, backend) = adopted.expect("agreed backend classification succeeded");
 
     let descriptor = expected_len.and_then(|_| {
         build_descriptor::<N, M>(
@@ -1115,11 +1213,13 @@ fn build_core<R: FftReal, const N: usize, const M: usize>(
             norm,
             layout,
             size_of::<R>(),
+            backend,
         )
         .ok()
     });
     // The family, the resolved axes, the real axis and length, the norm, the
-    // layout and the backend revision are identical on every rank from here on.
+    // layout, the backend and its settings and the backend revision are
+    // identical on every rank from here on.
     let descriptor = collective_descriptor(communicator, descriptor, expected_len)?;
 
     let parts = agree_result(
@@ -1148,7 +1248,8 @@ fn build_core<R: FftReal, const N: usize, const M: usize>(
     ) {
         return Err(FftError::CollectiveDescriptorMismatch.into());
     }
-    let prepared = prepare_stages::<R, N, M>(&parts, &request, orientation, &extra, norm, warm);
+    let prepared =
+        prepare_stages::<R, N, M>(&parts, &request, orientation, &extra, norm, engine, warm);
     if !collective_valid(communicator, prepared.is_ok()) {
         return Err(match prepared {
             Err(error) => error,
@@ -1223,6 +1324,10 @@ where
 {
     /// Collectively builds a plan from the backend's n-axis options.
     ///
+    /// The local stages run on a serial CPU engine this plan owns.
+    /// [`MpiFftPlan::fftn_with_engine`] builds the same plan on an engine the
+    /// caller supplies, including one with an FFTW provider installed.
+    ///
     /// [`FftnOptions::axes`] indexes the logical spatial axes `0..N`, where a
     /// negative value counts from `N` and an empty list means every spatial
     /// axis, as in the backend's NumPy default; extra axes are never
@@ -1255,9 +1360,55 @@ where
         options: &FftnOptions,
         layout: DistributedLayout,
     ) -> Result<Self, MpiFftError> {
+        Self::fftn_with_engine(input, extra, options, layout, Ok(CpuEngine::serial()))
+    }
+
+    /// Collectively builds a complex plan on the caller's own CPU engine.
+    ///
+    /// The contract is [`MpiFftPlan::fftn`]'s, with the local stages' engine
+    /// chosen by the caller. Pass an engine with tenferro's FFTW provider
+    /// installed to run the stages on FFTW, or a plain
+    /// [`CpuEngine::serial`] for the backend's own kernels. The usual shape of
+    /// the call is
+    /// `Fftw::load(planning, threads).map(|fftw| { let mut engine =
+    /// CpuEngine::serial(); fftw.install(&mut engine); engine })
+    /// .map_err(MpiFftError::from)`, and `Ok(engine)` for an engine that is
+    /// already set up. The argument is a `Result` so that a rank whose provider
+    /// fails to load cannot carry on as a CPU plan while its peers run FFTW.
+    ///
+    /// The plan takes the engine over: it becomes the plan's private local
+    /// engine, its buffer retention is raised to the plan's unlimited setting
+    /// so a warmed stage stays allocation free, and it is dropped with the
+    /// plan. No other plan or caller may use it afterwards.
+    ///
+    /// The engine must be serial, so [`CpuEngine::num_threads`] must be 1: the
+    /// route is rank-local, and the parallel width of a native backend comes
+    /// from the provider's own thread count, not from the engine's pool. The
+    /// provider kind, its planning mode and its thread count are part of the
+    /// agreed descriptor, so ranks that pass differently configured engines
+    /// reject each other with [`FftError::CollectiveDescriptorMismatch`]
+    /// instead of running two backends in one collective.
+    ///
+    /// # Errors
+    ///
+    /// Returns the variants of [`MpiFftPlan::fftn`], the [`MpiFftError`]
+    /// variant that carries this rank's provider load failure (available with
+    /// the `fftw` feature), and [`MpiFftError::Unsupported`] for a non-serial
+    /// engine or an FFT provider this build cannot identify. A rejected engine
+    /// is agreed like a rejected option: the rejecting rank keeps its own error
+    /// and the peers return [`FftError::CollectivePreconditionFailed`]. This
+    /// call is collective.
+    pub fn fftn_with_engine(
+        input: Arc<Pencil<N, M>>,
+        extra: ExtraShape,
+        options: &FftnOptions,
+        layout: DistributedLayout,
+        engine: Result<CpuEngine, MpiFftError>,
+    ) -> Result<Self, MpiFftError> {
         let warm: Warm<'_, N, M> =
             &|exec, stages, _, norm| warm_stages::<R, N, M>(exec, stages, norm);
-        build_core::<R, N, M>(input, extra, options, layout, None, warm).map(Self::from_core)
+        build_core::<R, N, M>(input, extra, options, layout, None, engine, warm)
+            .map(Self::from_core)
     }
 
     /// Allocates a zero-initialized workspace for in-place and out-of-place

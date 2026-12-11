@@ -67,6 +67,11 @@ path = "tests/distributed_unified_no_alloc.rs"
 required-features = ["distributed"]
 
 [[test]]
+name = "distributed_unified_fftw"
+path = "tests/distributed_unified_fftw.rs"
+required-features = ["system", "fftw"]
+
+[[test]]
 name = "distributed_r2r"
 path = "tests/distributed_r2r.rs"
 required-features = ["distributed"]

@@ -586,7 +586,13 @@ pub use unified::{
 // Re-exported so a caller of the unified plan needs no direct backend
 // dependency. The backend's real-to-real kinds stay unexported because they
 // collide with this crate's own kinds until the two are unified.
+pub use tenferro_cpu::CpuEngine;
 pub use tenferro_fft::{FftNorm, FftnOptions};
+// The caller-supplied native provider of the unified plan, re-exported for the
+// same reason. The legacy `FftwError` re-exported at the crate root stays the
+// one the legacy plans return.
+#[cfg(feature = "fftw")]
+pub use tenferro_fft::{Fftw, FftwPlanning};
 
 /// Selects the checked transition transport used by distributed transform plans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -18,6 +18,7 @@ use mpi::datatype::Equivalence;
 use pencil_array::{
     ExtraShape, ManyPencilArray, Pencil, PencilArray, PencilArrayView, TransposeWorkspace,
 };
+use tenferro_cpu::CpuEngine;
 use tenferro_fft::{FftNorm, FftnOptions};
 use tenferro_tensor::{Dest, TensorScalar, TypedTensorView, TypedTensorViewMut, TypedTensorWrite};
 
@@ -816,12 +817,21 @@ fn build_real<R: FftReal + TensorScalar, const N: usize, const M: usize>(
     options: &FftnOptions,
     layout: DistributedLayout,
     orientation: Orientation,
+    engine: Result<CpuEngine, MpiFftError>,
 ) -> Result<UnifiedCore<N, M>, MpiFftError>
 where
     Complex<R>: TensorScalar,
 {
     let warm: Warm<'_, N, M> = &warm_real::<R, N, M>;
-    build_core::<R, N, M>(input, extra, options, layout, Some(orientation), warm)
+    build_core::<R, N, M>(
+        input,
+        extra,
+        options,
+        layout,
+        Some(orientation),
+        engine,
+        warm,
+    )
 }
 
 impl<R: FftReal + TensorScalar, const N: usize, const M: usize> MpiFftPlan<R, Complex<R>, N, M>
@@ -913,7 +923,34 @@ where
         options: &FftnOptions,
         layout: DistributedLayout,
     ) -> Result<Self, MpiFftError> {
-        build_real::<R, N, M>(input, extra, options, layout, Orientation::R2c).map(Self::from_core)
+        Self::rfftn_with_engine(input, extra, options, layout, Ok(CpuEngine::serial()))
+    }
+
+    /// Collectively builds a real-to-complex plan on the caller's own CPU
+    /// engine.
+    ///
+    /// The contract is [`MpiFftPlan::rfftn`]'s, with the local stages' engine
+    /// chosen by the caller. The engine is taken over, must be serial, and its
+    /// provider kind, FFTW planning mode and FFTW thread count are agreed
+    /// across ranks, exactly as for [`MpiFftPlan::fftn_with_engine`], which
+    /// documents the engine contract in full.
+    ///
+    /// # Errors
+    ///
+    /// Returns the variants of [`MpiFftPlan::rfftn`], the [`MpiFftError`]
+    /// variant that carries this rank's provider load failure (available with
+    /// the `fftw` feature), and [`MpiFftError::Unsupported`] for a non-serial
+    /// engine or an FFT provider this build cannot identify. This call is
+    /// collective.
+    pub fn rfftn_with_engine(
+        input: Arc<Pencil<N, M>>,
+        extra: ExtraShape,
+        options: &FftnOptions,
+        layout: DistributedLayout,
+        engine: Result<CpuEngine, MpiFftError>,
+    ) -> Result<Self, MpiFftError> {
+        build_real::<R, N, M>(input, extra, options, layout, Orientation::R2c, engine)
+            .map(Self::from_core)
     }
 
     /// Allocates a zero-initialized workspace for this plan.
@@ -1084,7 +1121,34 @@ where
         options: &FftnOptions,
         layout: DistributedLayout,
     ) -> Result<Self, MpiFftError> {
-        build_real::<R, N, M>(input, extra, options, layout, Orientation::C2r).map(Self::from_core)
+        Self::irfftn_with_engine(input, extra, options, layout, Ok(CpuEngine::serial()))
+    }
+
+    /// Collectively builds a standalone complex-to-real plan on the caller's
+    /// own CPU engine.
+    ///
+    /// The contract is [`MpiFftPlan::irfftn`]'s, with the local stages' engine
+    /// chosen by the caller. The engine is taken over, must be serial, and its
+    /// provider kind, FFTW planning mode and FFTW thread count are agreed
+    /// across ranks, exactly as for [`MpiFftPlan::fftn_with_engine`], which
+    /// documents the engine contract in full.
+    ///
+    /// # Errors
+    ///
+    /// Returns the variants of [`MpiFftPlan::irfftn`], the [`MpiFftError`]
+    /// variant that carries this rank's provider load failure (available with
+    /// the `fftw` feature), and [`MpiFftError::Unsupported`] for a non-serial
+    /// engine or an FFT provider this build cannot identify. This call is
+    /// collective.
+    pub fn irfftn_with_engine(
+        input: Arc<Pencil<N, M>>,
+        extra: ExtraShape,
+        options: &FftnOptions,
+        layout: DistributedLayout,
+        engine: Result<CpuEngine, MpiFftError>,
+    ) -> Result<Self, MpiFftError> {
+        build_real::<R, N, M>(input, extra, options, layout, Orientation::C2r, engine)
+            .map(Self::from_core)
     }
 
     /// Allocates a zero-initialized workspace for this plan.
