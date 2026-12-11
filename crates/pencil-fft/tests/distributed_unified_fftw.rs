@@ -279,8 +279,6 @@ macro_rules! c2c_case {
     }};
 }
 
-/// A minimal natively planned overlap run: a point-to-point route computes the
-/// same spectrum with FFTW and with the CPU reference, in both directions.
 fn overlap_case(world: &SimpleCommunicator) {
     let ranks = ranks(world);
     let topology = topology(world);

@@ -32,9 +32,8 @@ fn overlaps(layout: DistributedLayout) -> bool {
     layout.transpose_method == TransposeMethod::PointToPoint
 }
 
-/// Asserts the timing structure of one real-to-real run: one FFT phase per
-/// route stage, the transition between stages `i` and `i + 1` in slot `i`, and
-/// the input and output redistributions left out of the slots.
+// These cases start with the first transform axis local, so slot 0 has no
+// initial redistribution.
 fn assert_timing<const N: usize>(report: &MpiFftRunReport<N>, stages: usize, case: &str) {
     let timing = report
         .timing
@@ -50,7 +49,7 @@ fn assert_timing<const N: usize>(report: &MpiFftRunReport<N>, stages: usize, cas
         assert_eq!(
             slot.transition_calls,
             u64::from(index + 1 < stages),
-            "{case}: slot {index} holds only the transition before its stage"
+            "{case}: slot {index} holds only its forward-route inter-stage transition"
         );
         slots += slot.total;
     }

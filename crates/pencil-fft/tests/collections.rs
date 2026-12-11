@@ -544,7 +544,5 @@ fn collections_one_mpi_binary() {
         "c2c" => run_c2c_families(&topology),
         _ => unreachable!("selected_family rejects unknown families"),
     }
-    // The unified plan's collections run in the same MPI process, in every
-    // family mode, so one launch checks both APIs at one, four and six ranks.
     collections_unified::run(&topology);
 }

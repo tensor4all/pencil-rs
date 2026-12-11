@@ -133,12 +133,12 @@ reject the second with `FftError::WorkspaceMismatch`.
 `MpiFftError` is the single error type, and `MpiFftRunReport` carries the
 per-stage timings that `MpiFftRunOptions::timing` asks for. Timing has one slot
 per route stage in forward route order, in both directions, with the transition
-between stages `i` and `i + 1` in slot `i`. A complex plan reports its initial
-transition in slot 0, and the real families leave their input and output
-redistributions out of the slots. The run total is this rank's wall-clock
-duration of the whole call, including the descriptor agreement, the preflight,
-the copies and the closing agreement, and it is never reduced across ranks. A
-run without timing reads no clock and reports `None`.
+between stages `i` and `i + 1` in slot `i`. A same-type plan reports its initial
+transition in slot 0. R2C and C2R leave endpoint redistributions out of the
+slots. The run total is this rank's wall-clock duration of the whole call. It
+includes descriptor agreement, preflight, copies, and closing agreement. Timing
+is never reduced across ranks. With timing off, a run reads no clock and
+reports `None`.
 Construction agrees the header first, then the resolved axis mask, the norm, the
 layout and the remaining descriptor words, then the local preparation under its
 own operation word, so a rank-local rejection fails on every rank instead of

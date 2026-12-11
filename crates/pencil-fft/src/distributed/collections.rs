@@ -120,8 +120,6 @@ pub(crate) fn member_result<E, T>(
     preflight: bool,
 ) -> Result<T, CollectionError<E>> {
     if collective_valid(comm, result.is_ok()) {
-        // Every rank reported success, so this rank's own result carries the
-        // payload the caller keeps.
         return result.map_err(|error| CollectionError::Member { index, error });
     }
     Err(match result {

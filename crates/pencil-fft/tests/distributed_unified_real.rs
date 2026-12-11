@@ -297,9 +297,8 @@ fn real_case<R: Real, const N: usize, const M: usize>(
             listed.len(),
             &format!("{case} r2c forward {norm:?}"),
         );
-        // The same run with the boundary inside the initial point-to-point
-        // transition: the stage runs while the real payload's sends are still
-        // in flight, and the spectrum does not change.
+        // The R2C boundary runs in the initial transition's callback, before
+        // the send wait. The spectrum must not change.
         if overlap_runs(layout) {
             let mut overlap_run = timed_run;
             overlap_run.overlap = true;
@@ -553,9 +552,6 @@ fn real_case<R: Real, const N: usize, const M: usize>(
     }
 }
 
-/// Both real constructions under overlap keep the rejected-spectrum
-/// contract: a rejected DC or Nyquist plane leaves the real output exactly as
-/// the caller left it, in the complex-to-real direction of either plan.
 fn overlap_spectrum_sentinel<R: Real>(two: &Arc<MpiTopology<2>>)
 where
     Complex<R>: Equivalence + TensorScalar,
@@ -630,7 +626,6 @@ where
     plan_expect_ok(c2r.forward_into(&good, &mut dst, &mut ws, &run));
 }
 
-/// Asserts a run succeeded, printing the report only on failure.
 fn plan_expect_ok<const N: usize>(result: Result<MpiFftRunReport<N>, MpiFftError>) {
     if let Err(error) = result {
         panic!("the accepted overlapped run failed: {error}");

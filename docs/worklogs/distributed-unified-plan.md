@@ -381,9 +381,9 @@ The collection agrees its own operation word, `146..=149`, one per direction and
 mode, and a per-impl family word. Every single-call word is lower, so a
 collection and a single call on one communicator fail the header on both sides
 instead of half executing, and a collection of one family cannot meet a
-collection of another. The descriptor is the plan's agreed descriptor followed by
-the two run-option words, so `timing`, `overlap` and the member order are agreed
-before any write.
+collection of another. The operation word carries `timing` and `overlap` in bits
+32 and 33, so the header agrees the options without copying the descriptor.
+Callers must pass their members in the same order on every rank.
 
 ### Preflight and indexed errors
 
@@ -394,8 +394,9 @@ rejects is reported as the first member's error, which keeps the single API's
 wording. An option only some ranks reject is a descriptor mismatch and reports
 `HeaderMismatch`. Execution then runs the single call per member, so a
 mid-collection failure carries its index, keeps the earlier members' outputs,
-leaves a started carrier poisoned, and makes its peers report the matching
-`PeerExecution`.
+and leaves a failed carrier poisoned. Ranks whose single call returned an error
+report `Member`. A rank whose call succeeded reports `PeerExecution` if a peer
+failed.
 
 ### Report
 

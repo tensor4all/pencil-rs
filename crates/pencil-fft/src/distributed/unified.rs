@@ -95,12 +95,13 @@ pub struct MpiFftRunOptions {
     /// Collect a per-stage timing report into [`MpiFftRunReport::timing`].
     ///
     /// One slot holds one route stage in forward route order, and the
-    /// transition between stages `i` and `i + 1` lands in slot `i`. A complex
-    /// plan also reports its initial transition in slot 0; the real families
-    /// leave their input and output redistributions out of the slots. The run
-    /// total is this rank's wall-clock duration of the whole call, including
-    /// the descriptor agreement, the preflight, the copies and the closing
-    /// agreement. The timing of a call is never reduced across ranks.
+    /// transition between stages `i` and `i + 1` lands in slot `i`. A same-type
+    /// plan also reports its initial transition in slot 0. R2C and C2R leave
+    /// endpoint redistributions out of the slots. The `transpose` duration
+    /// includes the agreements made inside the transport call. The run total
+    /// is this rank's wall-clock duration of the whole call. It includes the
+    /// descriptor agreement, preflight, copies, and closing agreement. Timing
+    /// is never reduced across ranks.
     ///
     /// With [`Self::overlap`], `transpose` excludes the callback's FFT time.
     /// That time goes in the FFT stage's slot. An overlapped transition adds
@@ -533,9 +534,6 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             .expect("spectral route has a local FFT executor")
     }
 
-    /// The slot that carries the initial transition: a complex plan reports it
-    /// in slot 0, and the homogeneous real families exclude their input and
-    /// output redistributions from the slots.
     fn initial_slot(&self) -> Option<usize> {
         self.real.is_none().then_some(0)
     }
@@ -1700,14 +1698,6 @@ fn agree_run<const N: usize, const M: usize>(
 /// the transport itself, so every rank returns an error at once, though the
 /// variant can differ between ranks. It takes priority over a saved stage
 /// failure: the closing agreement runs only when every transition succeeded.
-///
-/// The same value holds the timing collection of the run, so the timed and the
-/// untimed call share one walk over the route. A stage is recorded once per
-/// slot, in the forward route index in both directions. It is timed together
-/// with the layout write that commits its output when the run writes through
-/// the intermediate, which is why that slot may be slightly wider than the
-/// backend call alone; copies, validation and every agreement stay out of the
-/// slots and inside the run total.
 #[derive(Default)]
 struct StageOutcome<const N: usize> {
     first_error: Option<MpiFftError>,
@@ -1754,7 +1744,6 @@ impl<const N: usize> StageOutcome<N> {
         }
     }
 
-    /// The timing collection, for a transition that has a slot.
     fn timing(&mut self) -> Option<&mut TransformTiming<N>> {
         self.timing.as_mut().map(|(_, timing)| timing)
     }
@@ -1835,10 +1824,7 @@ fn map_overlap(overlap: OverlapError<Infallible>) -> MpiFftError {
 /// unpacked into the destination layout and before the sends are waited for.
 /// The callback always succeeds, so the intermediate commits the destination
 /// layout on every rank even when the stage failed locally, and the run's
-/// closing agreement still carries that rank's own error. Every other case,
-/// which is a local-only or collective transition, a run that did not ask for
-/// overlap, or a transition with no following stage, runs the transition first
-/// and then `stage` on the committed layout.
+/// closing agreement still carries that rank's own error.
 fn run_transition_and_stage<T, const N: usize, const M: usize>(
     outcome: &mut StageOutcome<N>,
     transition: &C2cTransition<N, M>,

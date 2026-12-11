@@ -34,16 +34,10 @@ use mpi::topology::Communicator;
 #[cfg(test)]
 use pencil_array::{ExtraShape, MpiTopology, Pencil};
 
-/// Collection family word of the same-type impl. `fftn`, `r2rn` and `dhtn` share
-/// this impl, and their agreed descriptors tell them apart.
 pub(super) const FAMILY_SAME_TYPE: u64 = 1;
-/// Collection family word of the real-to-complex plan.
 pub(super) const FAMILY_R2C: u64 = 2;
-/// Collection family word of the standalone complex-to-real plan.
 pub(super) const FAMILY_C2R: u64 = 3;
 
-/// Agrees the operation, family, counts, plan descriptor and run options, then
-/// rejects an empty, non-symmetric or rank-different collection.
 fn begin_collection<const N: usize, const M: usize>(
     core: &Arc<UnifiedCore<N, M>>,
     operation: u32,
@@ -62,7 +56,6 @@ fn begin_collection<const N: usize, const M: usize>(
     )
 }
 
-/// Adds one successful member's per-slot counts and durations to the report.
 fn accumulate<const N: usize>(report: &mut MpiFftRunReport<N>, member: MpiFftRunReport<N>) {
     let (Some(total), Some(member)) = (report.timing.as_mut(), member.timing) else {
         return;
@@ -89,8 +82,6 @@ fn add_slot(slot: &mut StageTiming, next: &StageTiming) {
     slot.total += next.total;
 }
 
-/// Runs one out-of-place collection: the shared agreement, one agreed preflight
-/// per member, then the single call per member.
 pub(super) fn run_into<A, B, W, const N: usize, const M: usize>(
     core: &Arc<UnifiedCore<N, M>>,
     family: u64,
@@ -137,7 +128,6 @@ pub(super) fn run_into<A, B, W, const N: usize, const M: usize>(
     Ok(tag_total(report, start))
 }
 
-/// Runs one in-place collection over same-type carriers.
 pub(super) fn run_in_place<T, const N: usize, const M: usize>(
     core: &Arc<UnifiedCore<N, M>>,
     direction: RunDirection,

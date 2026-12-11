@@ -364,12 +364,14 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     /// not be agreed, [`CollectionError::Empty`] for an empty collection,
     /// [`CollectionError::CountMismatch`] for unequal source and destination
     /// counts, and [`CollectionError::Member`] carrying the zero-based index and
-    /// the unchanged [`MpiFftError`] of the member this rank rejected or failed.
-    /// A preflight rejection leaves every array and the workspace unchanged. A
-    /// failure after execution started keeps the earlier members' outputs, has
-    /// no rollback, and makes every other rank report
-    /// [`CollectionError::PeerExecution`] for the same index. A member that
-    /// panics is fail-stop and aborts the communicator. This call is collective.
+    /// the unchanged [`MpiFftError`] this rank returned. Unsupported run
+    /// options return `Member` with index 0 on every rank. If only peers reject
+    /// a member during preflight, this rank returns [`CollectionError::PeerPreflight`].
+    /// If this rank's single FFT call succeeds while a peer's fails, this rank
+    /// returns [`CollectionError::PeerExecution`]. Both variants carry the same
+    /// member index as the error. Preflight preserves all arrays and the
+    /// workspace. There is no rollback of earlier outputs after execution
+    /// starts. A member panic aborts the communicator. This call is collective.
     pub fn forward_many_into(
         &self,
         sources: &[PencilArray<T, N, M>],
