@@ -81,9 +81,8 @@
 
 - **Lean 4** (`./spec/verify_lean.sh`, Lean `v4.37.0-rc2` with Mathlib
   `v4.37.0-rc2`):
-  - `lake build` succeeded (4,271 jobs, exit 0) with no `declaration uses
-    'sorry'` warnings.
-  - Every one of the 1,183 declarations in the 11 `PencilSpec` modules depends
+  - `lake build` succeeded with no `declaration uses 'sorry'` warnings.
+  - Every one of the 1,267 declarations in the 12 `PencilSpec` modules depends
     only on `propext`, `Classical.choice` and `Quot.sound`, so none uses
     `sorry` (`sorryAx`), `native_decide` (which adds an axiom of its own) or a
     custom axiom. `@[implemented_by]` and `@[extern]` are not checked: they
@@ -149,6 +148,37 @@
     the existing exchange specification. Removing the carry subtraction or
     reset breaks `advanceOuter_spec`; ignoring the stride in the strided
     branch breaks `runIndex_eq`.
+  - Collective preflight agreement (issue #266 Wave 1 Step A).
+    [`Preflight.lean`](../../spec/PencilSpec/Preflight.lean) proves that
+    bitwise complement reverses the order and recovers the minimum from the
+    second half of the header MAX. It proves that header and descriptor
+    agreement detect every mismatched word. Equal-length descriptor slices
+    with the same positive chunk width execute all chunks even after a
+    mismatch. An empty slice performs no reduction. One `false` flag makes
+    `collective_valid` return `false`; readiness alone does not fix lengths.
+    The agreement sites use these count guarantees:
+
+    | site | reduction | length fixed by |
+    |---|---|---|
+    | `preflight.rs` `agree_header` | one MAX over `2 * HEADER_WORDS = 10` `u64` words, `[header, !header]` | `HEADER_WORDS`, a crate constant |
+    | `preflight.rs` `agree_words::<CHUNK>` | one MIN and one MAX per `CHUNK`-word chunk | a prior header, or a const generic every rank instantiates identically |
+    | `preflight.rs` `agree_preflight`, `transpose.rs` `collective_valid` | one MIN over one `i32` | constant |
+    | `spatial_remap.rs` `prepare` (8 `agree_stage` sites), `apply_views` | one MIN over one `i32` each | constant, ordered after the header and descriptor |
+    | `spatial_remap.rs` `agree_signs` | MIN/MAX per `WORD_CHUNK` chunk over `N` sign words | `N`, which 1-based header word 3 also carries |
+    | `spatial_remap.rs` `agree_pencil_metadata` | MIN/MAX over the `M`-word process grid and the `N`-word global shape, plus one size word | `M` and `N`, which 1-based header words 4 and 3 also carry |
+    | `spatial_remap.rs` `agree_plan_descriptor` / `apply_views` descriptor | chunked MIN/MAX | the scalar length agreement for `prepare`, or the length in the `apply_views` header |
+    | `collectives.rs` `prepare_map_reduce_many` | MAX over 4 `u64` words, followed by `collective_descriptor` | the fixed MAX agrees readiness and the descriptor length after the header agrees the input count |
+    | `spatial_remap.rs` zero-sized `T` local return | no reduction; every rank returns a local `Err` | the agreed descriptor, which encodes `size_of::<T>()` and `type_name::<T>()` |
+    | `collectives.rs` `prepare_layout` via `collective_descriptor` | readiness MIN, then MIN and MAX over `u32` words | the header's expected descriptor length |
+    | `transpose.rs` `collective_descriptor` | `collective_valid` on readiness, then one MAX over `2 * len` | the header's descriptor length word |
+    | `point_to_point_transpose.rs` `agree_preflight_and_reservation` | one MIN over two `i32` flags | constant |
+
+    `topology.rs`'s constructor MIN/MAX and `pencil-fft`'s private duplicate of
+    `agree_header` are outside the model. In-tree examples show that plain MAX
+    misses a `[1, 2]` mismatch and that complementing twice need not recover a
+    value outside the word width. In isolated copies, omitting `- 1` from the
+    complement or using floor instead of ceiling division for the chunk count
+    broke a proof.
 - **TLA+** (`./spec/tla/verify_tla.sh`, TLC2 `v1.8.0` on OpenJDK 25 locally
   and Temurin 21 in hosted `tla-models` CI):
   - All four 3-rank configurations (`P2pOverlap3Ranks.cfg`,
@@ -170,6 +200,12 @@
 
 ## Remaining Constraints and Unverified Areas
 
+- **Collective agreement is modeled, not executed**: `Preflight.lean` proves
+  facts about the reductions' arithmetic and their call counts. It does not
+  model an MPI communicator, rank arrival, or mismatched collective call
+  order. The chunk trace models `chunks(CHUNK)`'s count and coverage, not its
+  slice internals. In `agree_words` every rank has the same slice length and
+  chunk width. The call-site table states how the Rust paths arrange that.
 - **Exact real/complex arithmetic**: Lean proofs operate over exact `ℝ` and
   `ℂ`; IEEE-754 floating-point rounding, overflow, and backend accuracy remain
   covered by Rust unit/integration tests and the FFTW reference oracle.
