@@ -26,6 +26,12 @@ const KINDS: [(R2rKind, BackendKind); 8] = [
     (R2rKind::DstIV, BackendKind::DstIV),
 ];
 
+/// Whether the layout accepts the overlap run option: only a point-to-point
+/// route does.
+fn overlaps(layout: DistributedLayout) -> bool {
+    layout.transpose_method == TransposeMethod::PointToPoint
+}
+
 /// Asserts the timing structure of one real-to-real run: one FFT phase per
 /// route stage, the transition between stages `i` and `i + 1` in slot `i`, and
 /// the input and output redistributions left out of the slots.
@@ -60,9 +66,10 @@ fn exercise<T: TestValue>(
     reverse_input: &[Complex<f64>],
     oracle: impl Fn(&[Complex<f64>], bool) -> Vec<Complex<f64>>,
     round_trip_scale: f64,
-    stages: usize,
+    layout: DistributedLayout,
     case: &str,
 ) {
+    let stages = AXES.len();
     let extra = plan.extra_shape().clone();
     let zero = T::from_parts(0.0, 0.0);
     let mut src = PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero).unwrap();
@@ -156,6 +163,53 @@ fn exercise<T: TestValue>(
     assert_timing(&report, stages, &format!("{case} inverse in place"));
     let actual = carrier.view().unwrap();
     check_slice(actual.as_slice(), actual.pencil(), &extra, &expected, case);
+
+    // Overlap: a point-to-point route computes the same result with each local
+    // stage inside the transition that precedes it, in both directions.
+    if overlaps(layout) {
+        let mut overlap_run = MpiFftRunOptions::default();
+        overlap_run.timing = true;
+        overlap_run.overlap = true;
+        let mut overlapped =
+            PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), zero).unwrap();
+        let report = plan
+            .forward_into(&src, &mut overlapped, &mut ws, &overlap_run)
+            .unwrap();
+        assert_eq!(
+            overlapped.as_slice(),
+            timed_dst.as_slice(),
+            "{case}: overlap changed the forward numerics"
+        );
+        assert_timing(&report, stages, &format!("{case} overlapped forward"));
+        let mut overlapped_back =
+            PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero).unwrap();
+        let report = plan
+            .inverse_into(&overlapped, &mut overlapped_back, &mut ws, &overlap_run)
+            .unwrap();
+        assert_eq!(
+            overlapped_back.as_slice(),
+            timed_restored.as_slice(),
+            "{case}: overlap changed the inverse numerics"
+        );
+        assert_timing(&report, stages, &format!("{case} overlapped inverse"));
+        // An overlapped in-place run is rejected before the carrier changes.
+        let mut in_place_run = MpiFftRunOptions::default();
+        in_place_run.overlap = true;
+        fill_view(&mut carrier.view_mut().unwrap(), input);
+        let before = carrier.view().unwrap().as_slice().to_vec();
+        match plan.forward_in_place(&mut carrier, &mut in_place, &in_place_run) {
+            Err(MpiFftError::Unsupported(reason)) => assert_eq!(
+                reason, "MpiFftRunOptions::overlap with an in-place run",
+                "{case}"
+            ),
+            other => panic!("{case}: overlap was accepted for an in-place run: {other:?}"),
+        }
+        assert_eq!(
+            carrier.view().unwrap().as_slice(),
+            before.as_slice(),
+            "{case}: the rejected in-place run wrote its carrier"
+        );
+    }
 }
 
 fn r2r<T: TestValue>(
@@ -190,7 +244,7 @@ fn r2r<T: TestValue>(
             )
         },
         round_trip_scale,
-        AXES.len(),
+        layout,
         &format!("unified R2R {:?}/{:?} {norm:?} {layout:?}", a0, a2),
     );
 }
@@ -213,7 +267,7 @@ fn dht<T: TestValue>(
         &value_tensor::<T, _>(SHAPE, extra.dimensions(), -3.0),
         |values, _| dht_oracle(values, SHAPE, extra.dimensions(), selected, normalized),
         round_trip_scale,
-        AXES.len(),
+        layout,
         &format!("unified DHT {norm:?} {layout:?}"),
     );
 }

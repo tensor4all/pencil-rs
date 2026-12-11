@@ -201,6 +201,13 @@ fn assert_timing<const N: usize>(report: &MpiFftRunReport<N>, stages: usize, cas
     );
 }
 
+/// Overlapped runs of both real families on a point-to-point route.
+///
+/// Only a point-to-point route accepts the option, so the caller guards this.
+fn overlap_runs(layout: DistributedLayout) -> bool {
+    layout.transpose_method == TransposeMethod::PointToPoint
+}
+
 /// Runs both real families on one geometry at every normalization.
 fn real_case<R: Real, const N: usize, const M: usize>(
     topology: &Arc<MpiTopology<M>>,
@@ -290,6 +297,33 @@ fn real_case<R: Real, const N: usize, const M: usize>(
             listed.len(),
             &format!("{case} r2c forward {norm:?}"),
         );
+        // The same run with the boundary inside the initial point-to-point
+        // transition: the stage runs while the real payload's sends are still
+        // in flight, and the spectrum does not change.
+        if overlap_runs(layout) {
+            let mut overlap_run = timed_run;
+            overlap_run.overlap = true;
+            let mut overlapped_out =
+                PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), zero).unwrap();
+            let report = plan
+                .forward_into(&source, &mut overlapped_out, &mut workspace, &overlap_run)
+                .unwrap();
+            assert_eq!(
+                overlapped_out.as_slice(),
+                spectrum_out.as_slice(),
+                "{case}: overlap changed the R2C forward numerics"
+            );
+            assert_eq!(
+                source.as_slice(),
+                before.as_slice(),
+                "{case}: the overlapped R2C forward modified its source"
+            );
+            assert_timing(
+                &report,
+                listed.len(),
+                &format!("{case} overlap r2c forward {norm:?}"),
+            );
+        }
         let mut restored =
             PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), R::zero()).unwrap();
         let spectrum_before = spectrum_out.as_slice().to_vec();
@@ -335,6 +369,33 @@ fn real_case<R: Real, const N: usize, const M: usize>(
             listed.len(),
             &format!("{case} r2c inverse {norm:?}"),
         );
+        // The inverse overlaps its transverse complex stages only: the
+        // spectrum check and the real boundary stay after the transport.
+        if overlap_runs(layout) {
+            let mut overlap_run = timed_run;
+            overlap_run.overlap = true;
+            let mut overlapped_restored =
+                PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), R::zero())
+                    .unwrap();
+            let report = plan
+                .inverse_into(
+                    &exact,
+                    &mut overlapped_restored,
+                    &mut workspace,
+                    &overlap_run,
+                )
+                .unwrap();
+            assert_eq!(
+                overlapped_restored.as_slice(),
+                restored.as_slice(),
+                "{case}: overlap changed the R2C inverse numerics"
+            );
+            assert_timing(
+                &report,
+                listed.len(),
+                &format!("{case} overlap r2c inverse {norm:?}"),
+            );
+        }
         if norm == FftNorm::Backward && layout == DistributedLayout::default() {
             let legacy = R2cPlan::<R, N, M>::from_pencil_with_reduction_axis(
                 Pencil::new_default(Arc::clone(topology), real_shape).unwrap(),
@@ -397,6 +458,33 @@ fn real_case<R: Real, const N: usize, const M: usize>(
             listed.len(),
             &format!("{case} c2r forward {norm:?}"),
         );
+        // The complex-to-real direction overlaps its transverse stages and
+        // keeps the spectrum check and the real boundary after the transport.
+        if overlap_runs(layout) {
+            let mut overlap_run = timed_run;
+            overlap_run.overlap = true;
+            let mut overlapped_output =
+                PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), R::zero())
+                    .unwrap();
+            let report = plan
+                .forward_into(&half, &mut overlapped_output, &mut workspace, &overlap_run)
+                .unwrap();
+            assert_eq!(
+                overlapped_output.as_slice(),
+                output.as_slice(),
+                "{case}: overlap changed the C2R forward numerics"
+            );
+            assert_eq!(
+                half.as_slice(),
+                before.as_slice(),
+                "{case}: the overlapped C2R forward modified its source"
+            );
+            assert_timing(
+                &report,
+                listed.len(),
+                &format!("{case} overlap c2r forward {norm:?}"),
+            );
+        }
         visit(&mut output, |batch, x, value| {
             *value = real(signal(batch, x))
         });
@@ -410,6 +498,32 @@ fn real_case<R: Real, const N: usize, const M: usize>(
             listed.len(),
             &format!("{case} c2r inverse {norm:?}"),
         );
+        // The boundary of this direction reads the caller's real input, so it
+        // runs before any transport; the transverse stages after it overlap.
+        if overlap_runs(layout) {
+            let mut overlap_run = timed_run;
+            overlap_run.overlap = true;
+            let mut overlapped_recovered =
+                PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero).unwrap();
+            let report = plan
+                .inverse_into(
+                    &output,
+                    &mut overlapped_recovered,
+                    &mut workspace,
+                    &overlap_run,
+                )
+                .unwrap();
+            assert_eq!(
+                overlapped_recovered.as_slice(),
+                recovered.as_slice(),
+                "{case}: overlap changed the C2R inverse numerics"
+            );
+            assert_timing(
+                &report,
+                listed.len(),
+                &format!("{case} overlap c2r inverse {norm:?}"),
+            );
+        }
         check_complex(
             &format!("{case} c2r inverse {norm:?}"),
             &mut recovered,
@@ -436,6 +550,90 @@ fn real_case<R: Real, const N: usize, const M: usize>(
                 "{case}: the C2R route matches the legacy route"
             );
         }
+    }
+}
+
+/// Both real constructions under overlap keep the rejected-spectrum
+/// contract: a rejected DC or Nyquist plane leaves the real output exactly as
+/// the caller left it, in the complex-to-real direction of either plan.
+fn overlap_spectrum_sentinel<R: Real>(two: &Arc<MpiTopology<2>>)
+where
+    Complex<R>: Equivalence + TensorScalar,
+{
+    let extra = ExtraShape::new(vec![2]).unwrap();
+    let layout = DistributedLayout {
+        transpose_method: TransposeMethod::PointToPoint,
+        permute_dims: true,
+    };
+    let mut run = MpiFftRunOptions::default();
+    run.overlap = true;
+    let real_shape = [3, 4, 4];
+    let complex_shape = [3, 4, 3];
+    let sentinel = real::<R>(-7.25);
+    let nan = Complex::new(real::<R>(f64::NAN), R::zero());
+
+    let r2c = MpiFftPlan::<R, Complex<R>, 3, 2>::rfftn(
+        Pencil::new_default(Arc::clone(two), real_shape).unwrap(),
+        extra.clone(),
+        &FftnOptions::default(),
+        layout,
+    )
+    .unwrap();
+    let c2r = MpiFftPlan::<Complex<R>, R, 3, 2>::irfftn(
+        Pencil::new_default(Arc::clone(two), complex_shape).unwrap(),
+        extra.clone(),
+        &FftnOptions::default().shape(Some(real_shape.to_vec())),
+        layout,
+    )
+    .unwrap();
+
+    // The complex-to-real direction of the real-to-complex plan.
+    let mut ws = r2c.allocate_workspace().unwrap();
+    let bad = PencilArray::from_elem(r2c.output_pencil().clone(), extra.clone(), nan).unwrap();
+    let mut dst =
+        PencilArray::from_elem(r2c.input_pencil().clone(), extra.clone(), sentinel).unwrap();
+    let before = dst.as_slice().to_vec();
+    assert!(
+        matches!(
+            r2c.inverse_into(&bad, &mut dst, &mut ws, &run),
+            Err(MpiFftError::InvalidSpectrum)
+        ),
+        "the overlapped real-to-complex inverse accepted a NaN DC plane"
+    );
+    assert!(
+        unchanged(dst.as_slice(), &before),
+        "the rejected overlapped real-to-complex inverse rewrote its real output"
+    );
+    // The workspace still runs the accepted case after the rejection.
+    let zero = Complex::new(R::zero(), R::zero());
+    let good = PencilArray::from_elem(r2c.output_pencil().clone(), extra.clone(), zero).unwrap();
+    plan_expect_ok(r2c.inverse_into(&good, &mut dst, &mut ws, &run));
+
+    // The same direction of the standalone complex-to-real plan.
+    let mut ws = c2r.allocate_workspace().unwrap();
+    let bad = PencilArray::from_elem(c2r.input_pencil().clone(), extra.clone(), nan).unwrap();
+    let mut dst =
+        PencilArray::from_elem(c2r.output_pencil().clone(), extra.clone(), sentinel).unwrap();
+    let before = dst.as_slice().to_vec();
+    assert!(
+        matches!(
+            c2r.forward_into(&bad, &mut dst, &mut ws, &run),
+            Err(MpiFftError::InvalidSpectrum)
+        ),
+        "the overlapped complex-to-real forward accepted a NaN DC plane"
+    );
+    assert!(
+        unchanged(dst.as_slice(), &before),
+        "the rejected overlapped complex-to-real forward rewrote its real output"
+    );
+    let good = PencilArray::from_elem(c2r.input_pencil().clone(), extra.clone(), zero).unwrap();
+    plan_expect_ok(c2r.forward_into(&good, &mut dst, &mut ws, &run));
+}
+
+/// Asserts a run succeeded, printing the report only on failure.
+fn plan_expect_ok<const N: usize>(result: Result<MpiFftRunReport<N>, MpiFftError>) {
+    if let Err(error) = result {
+        panic!("the accepted overlapped run failed: {error}");
     }
 }
 
@@ -930,6 +1128,8 @@ fn distributed_unified_real_one_mpi_binary() {
         agreement_checks(&one, rank, ranks);
         spectrum_checks::<f64>(&two, rank);
         spectrum_checks::<f32>(&two, rank);
+        overlap_spectrum_sentinel::<f64>(&two);
+        overlap_spectrum_sentinel::<f32>(&two);
         matrix::<f64>(&one, &two, ranks);
         matrix::<f32>(&one, &two, ranks);
     }

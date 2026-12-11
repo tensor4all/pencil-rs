@@ -145,7 +145,27 @@ own operation word, so a rank-local rejection fails on every rank instead of
 hanging; every execution re-agrees the descriptor plus the run options before
 the first write.
 
-The `overlap` run option returns `MpiFftError::Unsupported`. The local
+`MpiFftRunOptions::overlap` runs the next local stage inside the point-to-point
+transition that precedes it: after the received payload is unpacked into the
+destination layout and before the sends are waited for. Every point-to-point
+transition of the route overlaps, so a complex plan overlaps its initial
+transition with stage 0 and each later transition with the stage that follows
+it, and a real plan overlaps the transverse complex stages. The final split
+write of a same-type forward stays a read from the transition's buffer into the
+caller's output, the R2C boundary runs inside the real staging transition's
+callback, and a complex-to-real boundary stays after the spectrum check. A route
+whose transitions are local-only, a plan with one rank, and a transition with no
+following local stage run their steps one after the other. The option is
+rejected with `MpiFftError::Unsupported` before any write on an in-place run and
+on a plan whose transitions are not point-to-point. A local stage failure is
+saved and agreed at the end of the run, so the intermediate still commits its
+new layout on every rank; a local stage that panics inside the callback makes
+the peers return `MpiFftError::PeerPanicked` after their sends are drained, and
+the workspace of that run is not reusable. Under `timing`, an overlapped slot
+reports the stage in `fft` and the transition's wall time without that stage in
+`transpose`, so no work is counted twice, and it adds nothing to
+`communication` because the callback transport API reports no per-phase
+timings. The local
 stage folds the buffer into `[leading, line, trailing]` in column-major
 order. The FFT families warm tenferro's local kernels on plan-owned buffers.
 R2R and DHT reuse pencil-fft's CPU kernels and one set of line scratch buffers.
@@ -1166,10 +1186,11 @@ cargo doc -p pencil-fft --features system --no-deps --locked
 cargo test --workspace --doc --locked -- --show-output
 cargo test -p pencil-fft --features system --doc --locked -- --show-output
 # The distributed suites cover C2C, R2C, independent C2R, R2R, and mixed-axis
-# plans over Alltoallv/P2P. Distributed C2C, R2cPlan (including its reverse C2R
-# route), R2R, and mixed plans have in-place APIs; the independent C2rPlan is
-# out-of-place only, without in-place, timing, or overlap variants. Local C2C
-# and local R2C also have in-place APIs.
+# plans over Alltoallv/P2P, and the unified plans also run the point-to-point
+# route with the out-of-place overlap option. Distributed C2C, R2cPlan
+# (including its reverse C2R route), R2R, and mixed plans have in-place APIs;
+# the independent C2rPlan is out-of-place only, without in-place, timing, or
+# overlap variants. Local C2C and local R2C also have in-place APIs.
 for n in 1 4 6; do
   timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
     cargo test -p pencil-fft --features system --test distributed_c2c \

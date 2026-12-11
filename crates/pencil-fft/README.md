@@ -73,7 +73,10 @@ native planning through `Fftw` and `pencil-fftw` in one process.
 `r2rn_with_engine` and `dhtn_with_engine` reject FFTW during construction.
 `MpiFftRunOptions::timing` fills `MpiFftRunReport::timing` with one slot per
 route stage, in forward route order and in both directions, plus the run total;
-a run without it reads no clock. The `overlap` run option still returns
+a run without it reads no clock. `MpiFftRunOptions::overlap` runs the next local
+stage inside each point-to-point transition, and an overlapped slot reports that
+stage in `fft` and the rest of the transition in `transpose`. In-place runs and
+plans whose transitions are not point-to-point reject the option with
 `MpiFftError::Unsupported`. The legacy
 plan families remain available.
 

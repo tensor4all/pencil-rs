@@ -1,10 +1,10 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use mpi::topology::Communicator;
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 
 use super::*;
-use crate::distributed::{FftError, MPI_TEST_LOCK};
+use crate::distributed::{FftError, MPI_TEST_LOCK, TransposeMethod};
 use crate::{Complex, DistributedLayout, FftNorm, FftnOptions};
 
 /// The descriptor tag and the manifest pin must move together.
@@ -352,6 +352,205 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         }
 
         real_local_failures_are_agreed(&topology, rank);
+        overlap_runs_the_next_stage_inside_the_transport(&topology, rank, ranks);
+    }
+}
+
+/// The overlap path, in a subsection of its own: the run options it rejects,
+/// the local stage failure that must still commit the transition's layout on
+/// every rank, and the panic that proves the stage really ran inside the
+/// transport callback.
+fn overlap_runs_the_next_stage_inside_the_transport(
+    topology: &Arc<MpiTopology<1>>,
+    rank: i32,
+    ranks: usize,
+) {
+    let extra = ExtraShape::scalar();
+    let point_to_point = DistributedLayout {
+        transpose_method: TransposeMethod::PointToPoint,
+        permute_dims: true,
+    };
+    let run = MpiFftRunOptions {
+        overlap: true,
+        ..MpiFftRunOptions::default()
+    };
+    // The trailing axis is decomposed and every rank owns data in both layouts,
+    // so a two-axis route has a real point-to-point transition, and a plan that
+    // selects the decomposed axis alone runs its only stage in the initial
+    // transition's callback.
+    let two_axis = [2 * ranks, ranks.max(2)];
+    let one_axis = [ranks.max(2), 2 * ranks];
+    let plan_of = |shape: [usize; 2], axes: Vec<isize>, layout: DistributedLayout| {
+        let options = FftnOptions::default().axes(axes);
+        MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+            Pencil::new_default(Arc::clone(topology), shape).expect("pencil"),
+            extra.clone(),
+            &options,
+            layout,
+        )
+    };
+
+    // Overlap is rejected before any write on a plan whose transitions are not
+    // point-to-point, and on an in-place run whose carrier the transport itself
+    // would be writing.
+    let alltoallv =
+        plan_of(two_axis, Vec::new(), DistributedLayout::default()).expect("collective plan");
+    let source = PencilArray::from_elem(
+        alltoallv.input_pencil().clone(),
+        extra.clone(),
+        Complex::new(1.5, -2.5),
+    )
+    .expect("source");
+    let mut destination = PencilArray::from_elem(
+        alltoallv.output_pencil().clone(),
+        extra.clone(),
+        Complex::new(9.0, 9.0),
+    )
+    .expect("destination");
+    let untouched = destination.as_slice().to_vec();
+    let mut workspace = alltoallv.allocate_workspace().expect("workspace");
+    match alltoallv.forward_into(&source, &mut destination, &mut workspace, &run) {
+        Err(MpiFftError::Unsupported(reason)) => {
+            assert_eq!(
+                reason,
+                "MpiFftRunOptions::overlap without point-to-point transitions"
+            )
+        }
+        other => panic!("overlap was accepted without point-to-point transitions: {other:?}"),
+    }
+    assert_eq!(
+        destination.as_slice(),
+        untouched.as_slice(),
+        "the rejected run wrote its destination"
+    );
+    let mut carrier = alltoallv.allocate_in_place().expect("carrier");
+    let mut in_place_workspace = alltoallv
+        .allocate_in_place_workspace()
+        .expect("in-place workspace");
+    match alltoallv.forward_in_place(&mut carrier, &mut in_place_workspace, &run) {
+        Err(MpiFftError::Unsupported(reason)) => {
+            assert_eq!(reason, "MpiFftRunOptions::overlap with an in-place run")
+        }
+        other => panic!("overlap was accepted for an in-place run: {other:?}"),
+    }
+    assert!(
+        carrier.view().is_ok(),
+        "the rejected in-place run poisoned its carrier"
+    );
+
+    // A local stage failure inside an overlapped transition is agreed like any
+    // other: the rejecting rank keeps its own error, the peers report the shared
+    // failure, and the transition still commits its layout on every rank, so the
+    // next overlapped run works instead of failing the transport preflight.
+    let one = plan_of(one_axis, vec![1], point_to_point).expect("point-to-point plan");
+    let source = PencilArray::from_elem(
+        one.input_pencil().clone(),
+        extra.clone(),
+        Complex::new(0.5, 1.5),
+    )
+    .expect("source");
+    let original = source.as_slice().to_vec();
+    let zero = Complex::new(0.0, 0.0);
+    let mut expected =
+        PencilArray::from_elem(one.output_pencil().clone(), extra.clone(), zero).expect("expected");
+    let mut workspace = one.allocate_workspace().expect("workspace");
+    let plain = MpiFftRunOptions {
+        timing: true,
+        ..MpiFftRunOptions::default()
+    };
+    let timed_overlap = MpiFftRunOptions {
+        overlap: true,
+        ..plain
+    };
+    let report = one
+        .forward_into(&source, &mut expected, &mut workspace, &plain)
+        .expect("the plan runs without overlap");
+    let plain_timing = report.timing.expect("the plain run is timed");
+    if rank == 0 {
+        inject_stage_failure();
+    }
+    let mut failed =
+        PencilArray::from_elem(one.output_pencil().clone(), extra.clone(), zero).expect("failed");
+    expect_rank_zero_failure(
+        one.forward_into(&source, &mut failed, &mut workspace, &timed_overlap),
+        rank,
+        "overlapped stage failure",
+    );
+    let mut overlapped = PencilArray::from_elem(one.output_pencil().clone(), extra.clone(), zero)
+        .expect("overlapped");
+    let report = one
+        .forward_into(&source, &mut overlapped, &mut workspace, &timed_overlap)
+        .expect("a failed overlapped run leaves the plan and workspace usable");
+    assert_eq!(
+        overlapped.as_slice(),
+        expected.as_slice(),
+        "overlap changed the forward numerics"
+    );
+    assert_eq!(
+        source.as_slice(),
+        original.as_slice(),
+        "an out-of-place overlapped run modified its source"
+    );
+    let overlapped_timing = report.timing.expect("the overlapped run is timed");
+    assert_eq!(overlapped_timing.stages.len(), 1, "one route stage");
+    assert_eq!(overlapped_timing.stages[0].fft_calls, 1, "one FFT phase");
+    assert_eq!(
+        overlapped_timing.stages[0].transition_calls, plain_timing.stages[0].transition_calls,
+        "the overlapped run reports the same transition slot as the plain run"
+    );
+    if overlapped_timing.stages[0].transition_calls > 0 {
+        // The transport's callback API reports no per-phase communication
+        // timings, so an overlapped transition adds nothing here, while its
+        // wall time still lands in the slot.
+        assert_eq!(
+            overlapped_timing.stages[0].communication,
+            pencil_array::TransposeTiming::default(),
+            "an overlapped transition reports no phase timings"
+        );
+        assert!(
+            overlapped_timing.stages[0].transpose > Duration::ZERO,
+            "an overlapped transition is still timed"
+        );
+    }
+
+    // The injected panic fires only in a stage that runs inside a transport
+    // callback, so a run that returns normally here never reached one. The
+    // panicking rank resumes unwinding after its sends were drained and every
+    // peer returns the typed peer error instead of entering the next collective.
+    if ranks > 1 {
+        let mut workspace = one.allocate_workspace().expect("workspace");
+        let mut panicking =
+            PencilArray::from_elem(one.output_pencil().clone(), extra.clone(), zero)
+                .expect("panicking destination");
+        if rank == 0 {
+            inject_overlap_panic();
+        }
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            one.forward_into(&source, &mut panicking, &mut workspace, &run)
+        }));
+        match (rank, outcome) {
+            (0, Err(_)) => {}
+            (0, Ok(result)) => {
+                panic!("the overlapped callback never ran on the panicking rank: {result:?}")
+            }
+            (_, Err(payload)) => std::panic::resume_unwind(payload),
+            (_, Ok(Err(MpiFftError::PeerPanicked))) => {}
+            (_, Ok(other)) => panic!("a peer of the panicking rank returned {other:?}"),
+        }
+        // A fresh plan and workspace run afterwards, so the panicking
+        // transition left no unfinished request behind.
+        let fresh = plan_of(one_axis, vec![1], point_to_point).expect("fresh plan");
+        let mut workspace = fresh.allocate_workspace().expect("fresh workspace");
+        let mut again = PencilArray::from_elem(fresh.output_pencil().clone(), extra.clone(), zero)
+            .expect("fresh destination");
+        fresh
+            .forward_into(&source, &mut again, &mut workspace, &run)
+            .expect("a fresh overlapped plan runs after the panic");
+        assert_eq!(
+            again.as_slice(),
+            expected.as_slice(),
+            "the run after the panic computed a different spectrum"
+        );
     }
 }
 

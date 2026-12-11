@@ -26,8 +26,9 @@ use super::{
     Fold, LocalExec, MpiFftError, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace,
     Orientation, RealBoundary, RealStaging, RequestedBoundary, RouteParts, RunDirection,
     StageOutcome, UnifiedCore, UnifiedStage, Warm, agree_run, build_fft_core, copy_into, copy_out,
-    map_array, map_backend, preflight_out_of_place, run_transition, stage_in_place, stage_into,
-    stage_options, validate_transpose_lengths, write_stage_and_commit_layout,
+    map_array, map_backend, preflight_out_of_place, run_transition, run_transition_and_stage,
+    stage_in_place, stage_into, stage_options, validate_transpose_lengths,
+    write_stage_and_commit_layout,
 };
 use crate::distributed::r2c::{
     endpoint_tolerances, for_each_boundary_endpoint_ref, normalization_depth,
@@ -398,71 +399,78 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let intermediate = intermediate
             .as_mut()
             .expect("the agreed out-of-place preflight requires an intermediate");
-        if let Some(staging) = staging.as_mut() {
-            outcome.local(|| {
-                copy_into(
-                    &mut staging.intermediate,
-                    &self.stages[0].input,
-                    src.as_slice(),
-                )
-            });
-            run_transition(
-                outcome,
-                &self.initial_transition.forward,
-                &mut staging.intermediate,
-                &mut staging.transpose,
-                None,
-            )?;
-        }
-        // The real axis is already local in the caller's layout when nothing
-        // is staged, so the boundary reads the caller's slice.
         let boundary = &self.stages[0];
         let last = self.stages.len() - 1;
-        let staging = staging.as_ref();
-        let rfft = |target: &mut [Complex<R>]| {
-            let view;
-            let source = match staging {
-                None => src.as_slice(),
-                Some(staging) => {
-                    view = staging.intermediate.active_view().map_err(map_array)?;
-                    view.as_slice()
-                }
-            };
-            boundary_rfft(
-                &self.fft().exec,
-                real,
-                boundary,
-                self.fft().norm,
-                source,
-                target,
-            )
+        let fft = self.fft();
+        let exec = &fft.exec;
+        let norm = fft.norm;
+        // An R2C route with transverse axes ends in a complex stage, so the
+        // boundary writes through the intermediate and commits its complex
+        // layout. The commit failure is recorded rather than raised here, so
+        // it cannot keep one rank out of the transport that follows.
+        let mut run_boundary = |source: &[R]| {
+            if last == 0 {
+                boundary_rfft(exec, real, boundary, norm, source, dst.as_mut_slice())
+            } else {
+                write_stage_and_commit_layout(intermediate, &boundary.output, |target| {
+                    boundary_rfft(exec, real, boundary, norm, source, target)
+                })
+            }
         };
-        if last == 0 {
-            outcome.stage(0, || rfft(dst.as_mut_slice()));
-            return Ok(());
-        }
-        outcome.stage(0, || {
-            write_stage_and_commit_layout(intermediate, &boundary.output, rfft)
-        });
-        for (index, step) in self.transitions.iter().enumerate() {
-            run_transition(outcome, &step.forward, intermediate, transpose, Some(index))?;
-            let stage = &self.stages[index + 1];
-            if index + 1 == last {
-                outcome.stage(index + 1, || {
-                    let active = intermediate.active_view().map_err(map_array)?;
-                    stage_into(
-                        &self.fft().exec,
-                        stage,
-                        RunDirection::Forward,
-                        self.fft().norm,
-                        active.as_slice(),
-                        dst.as_mut_slice(),
+        match staging.as_mut() {
+            Some(staging) => {
+                outcome.local(|| {
+                    copy_into(
+                        &mut staging.intermediate,
+                        &self.stages[0].input,
+                        src.as_slice(),
                     )
                 });
+                run_transition_and_stage(
+                    outcome,
+                    &self.initial_transition.forward,
+                    &mut staging.intermediate,
+                    &mut staging.transpose,
+                    None,
+                    0,
+                    |source: &mut [R]| run_boundary(source),
+                )?;
+            }
+            // The real axis is already local in the caller's layout when
+            // nothing is staged, so the boundary reads the caller's slice.
+            None => outcome.stage(0, || run_boundary(src.as_slice())),
+        }
+        for (index, step) in self.transitions.iter().enumerate() {
+            let stage = &self.stages[index + 1];
+            if index + 1 == last {
+                run_transition_and_stage(
+                    outcome,
+                    &step.forward,
+                    intermediate,
+                    transpose,
+                    Some(index),
+                    last,
+                    |source| {
+                        stage_into(
+                            exec,
+                            stage,
+                            RunDirection::Forward,
+                            norm,
+                            source,
+                            dst.as_mut_slice(),
+                        )
+                    },
+                )?;
             } else {
-                outcome.stage(index + 1, || {
-                    self.stage_on(stage, RunDirection::Forward, intermediate)
-                });
+                run_transition_and_stage(
+                    outcome,
+                    &step.forward,
+                    intermediate,
+                    transpose,
+                    Some(index),
+                    index + 1,
+                    |data| stage_in_place(exec, stage, RunDirection::Forward, norm, data),
+                )?;
             }
         }
         Ok(())
@@ -494,33 +502,47 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let spectrum = spectrum
             .as_mut()
             .expect("the agreed real preflight requires the spectrum statistics");
+        let fft = self.fft();
+        let exec = &fft.exec;
+        let norm = fft.norm;
         let last = self.stages.len() - 1;
         if last > 0 {
             let stage = &self.stages[last];
             outcome.stage(last, || {
                 write_stage_and_commit_layout(intermediate, &stage.output, |target| {
                     stage_into(
-                        &self.fft().exec,
+                        exec,
                         stage,
                         RunDirection::Inverse,
-                        self.fft().norm,
+                        norm,
                         src.as_slice(),
                         target,
                     )
                 })
             });
             for index in (0..self.transitions.len()).rev() {
-                run_transition(
-                    outcome,
-                    &self.transitions[index].backward,
-                    intermediate,
-                    transpose,
-                    Some(index),
-                )?;
+                // The last backward transition lands on the boundary's complex
+                // side, whose inverse transform follows the spectrum check, so
+                // it has no local stage to overlap with.
                 if index > 0 {
-                    outcome.stage(index, || {
-                        self.stage_on(&self.stages[index], RunDirection::Inverse, intermediate)
-                    });
+                    let stage = &self.stages[index];
+                    run_transition_and_stage(
+                        outcome,
+                        &self.transitions[index].backward,
+                        intermediate,
+                        transpose,
+                        Some(index),
+                        index,
+                        |data| stage_in_place(exec, stage, RunDirection::Inverse, norm, data),
+                    )?;
+                } else {
+                    run_transition(
+                        outcome,
+                        &self.transitions[index].backward,
+                        intermediate,
+                        transpose,
+                        Some(index),
+                    )?;
                 }
             }
         }
@@ -605,26 +627,47 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let spectrum = spectrum
             .as_mut()
             .expect("the agreed real preflight requires the spectrum statistics");
+        let fft = self.fft();
+        let exec = &fft.exec;
+        let norm = fft.norm;
         let last = self.stages.len() - 1;
         outcome.local(|| copy_into(intermediate, &self.stages[0].input, src.as_slice()));
-        run_transition(
-            outcome,
-            &self.initial_transition.forward,
-            intermediate,
-            transpose,
-            None,
-        )?;
         if last > 0 {
-            outcome.stage(0, || {
-                self.stage_on(&self.stages[0], RunDirection::Inverse, intermediate)
-            });
+            run_transition_and_stage(
+                outcome,
+                &self.initial_transition.forward,
+                intermediate,
+                transpose,
+                None,
+                0,
+                |data| stage_in_place(exec, &self.stages[0], RunDirection::Inverse, norm, data),
+            )?;
+        } else {
+            // The only stage is the boundary, which follows the spectrum check.
+            run_transition(
+                outcome,
+                &self.initial_transition.forward,
+                intermediate,
+                transpose,
+                None,
+            )?;
         }
         for (index, step) in self.transitions.iter().enumerate() {
-            run_transition(outcome, &step.forward, intermediate, transpose, Some(index))?;
+            // The last transition lands on the boundary's complex side, whose
+            // transform follows the spectrum check.
             if index + 1 < last {
-                outcome.stage(index + 1, || {
-                    self.stage_on(&self.stages[index + 1], RunDirection::Inverse, intermediate)
-                });
+                let stage = &self.stages[index + 1];
+                run_transition_and_stage(
+                    outcome,
+                    &step.forward,
+                    intermediate,
+                    transpose,
+                    Some(index),
+                    index + 1,
+                    |data| stage_in_place(exec, stage, RunDirection::Inverse, norm, data),
+                )?;
+            } else {
+                run_transition(outcome, &step.forward, intermediate, transpose, Some(index))?;
             }
         }
         let view = boundary_view(outcome, intermediate);
@@ -665,31 +708,27 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let intermediate = intermediate
             .as_mut()
             .expect("the agreed out-of-place preflight requires an intermediate");
+        let fft = self.fft();
+        let exec = &fft.exec;
+        let norm = fft.norm;
         let last = self.stages.len() - 1;
         let boundary = &self.stages[last];
         outcome.stage(last, || {
             write_stage_and_commit_layout(intermediate, &boundary.output, |target| {
-                boundary_rfft(
-                    &self.fft().exec,
-                    real,
-                    boundary,
-                    self.fft().norm,
-                    src.as_slice(),
-                    target,
-                )
+                boundary_rfft(exec, real, boundary, norm, src.as_slice(), target)
             })
         });
         for index in (0..self.transitions.len()).rev() {
-            run_transition(
+            let stage = &self.stages[index];
+            run_transition_and_stage(
                 outcome,
                 &self.transitions[index].backward,
                 intermediate,
                 transpose,
                 Some(index),
+                index,
+                |data| stage_in_place(exec, stage, RunDirection::Forward, norm, data),
             )?;
-            outcome.stage(index, || {
-                self.stage_on(&self.stages[index], RunDirection::Forward, intermediate)
-            });
         }
         run_transition(
             outcome,
@@ -779,7 +818,7 @@ fn execute_real<A, B, R, const N: usize, const M: usize>(
     let communicator = core.input_pencil().topology().communicator();
     let mut outcome = StageOutcome::new(run);
     agree_run(communicator, core, direction.operation(false), run)?;
-    run.validate()?;
+    run.validate(false, core.layout.transpose_method)?;
     let preflight = preflight_real(core, direction, src, dst, ws);
     if !collective_valid(communicator, preflight.is_ok()) {
         return Err(preflight

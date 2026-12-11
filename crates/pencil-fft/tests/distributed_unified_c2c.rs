@@ -17,8 +17,8 @@ use std::{sync::Arc, time::Duration};
 use mpi::{datatype::Equivalence, topology::Communicator};
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::{
-    AxisSelection, C2cPlan, Complex, DistributedLayout, FftNorm, FftReal, FftnOptions, MpiFftPlan,
-    MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace, TransposeMethod,
+    AxisSelection, C2cPlan, Complex, DistributedLayout, FftNorm, FftReal, FftnOptions, MpiFftError,
+    MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace, TransposeMethod,
 };
 use tenferro_tensor::TensorScalar;
 
@@ -173,6 +173,39 @@ fn assert_timing<const N: usize>(report: &MpiFftRunReport<N>, stages: usize, cas
     );
 }
 
+/// Asserts that an overlapped run reports the same per-slot work as the plain
+/// run of the same route, so the transition of every slot keeps its slot and
+/// the stage of every slot keeps its own.
+fn assert_same_slots<const N: usize>(
+    report: &MpiFftRunReport<N>,
+    plain: &MpiFftRunReport<N>,
+    case: &str,
+) {
+    let timing = report
+        .timing
+        .as_ref()
+        .unwrap_or_else(|| panic!("{case}: the run reported no timing"));
+    let plain = plain
+        .timing
+        .as_ref()
+        .expect("the plain reference run is timed");
+    assert_eq!(
+        timing.stages.len(),
+        plain.stages.len(),
+        "{case}: slot count"
+    );
+    for (index, (slot, plain)) in timing.stages.iter().zip(plain.stages.iter()).enumerate() {
+        assert_eq!(
+            slot.fft_calls, plain.fft_calls,
+            "{case}: slot {index} local phases"
+        );
+        assert_eq!(
+            slot.transition_calls, plain.transition_calls,
+            "{case}: slot {index} transitions"
+        );
+    }
+}
+
 /// Compares the unified plan against the legacy C2C plan for one configuration.
 fn check_case<S: TestReal, const N: usize, const M: usize>(
     topology: &Arc<MpiTopology<M>>,
@@ -225,6 +258,7 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         legacy_source.as_slice(),
         "{case}: the two plans must see the same local input"
     );
+    let source_copy = source.as_slice().to_vec();
 
     let mut workspace: MpiFftWorkspace<Complex<S>, N, M> =
         plan.allocate_workspace().expect("unified workspace");
@@ -412,6 +446,7 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         "{case}: timing changed the forward numerics"
     );
     assert_timing(&report, selection.len(), &format!("{case} forward"));
+    let forward_timing = report.clone();
     let mut timed_back = zero_array::<S, N, M>(plan.input_pencil().clone(), extra);
     let report = plan
         .inverse_into(&timed, &mut timed_back, &mut workspace, &timed_run)
@@ -422,6 +457,7 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         "{case}: timing changed the inverse numerics"
     );
     assert_timing(&report, selection.len(), &format!("{case} inverse"));
+    let inverse_timing = report.clone();
     let report = plan
         .forward_in_place(&mut carrier, &mut in_place_workspace, &timed_run)
         .expect("unified timed forward in place");
@@ -452,6 +488,129 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         1.0,
         S::round_trip_bound(),
     );
+
+    // Overlap: a point-to-point route computes the same runs with each local
+    // stage inside the transition that precedes it, in both directions and
+    // with the same per-slot structure. A collective route rejects the option
+    // on every rank before it writes anything.
+    let mut overlap_run = MpiFftRunOptions::default();
+    overlap_run.overlap = true;
+    if method == TransposeMethod::PointToPoint {
+        let mut overlapped = zero_array::<S, N, M>(plan.output_pencil().clone(), extra);
+        let report = plan
+            .forward_into(&source, &mut overlapped, &mut workspace, &overlap_run)
+            .expect("overlapped unified forward");
+        assert_eq!(
+            report.timing, None,
+            "{case}: an untimed overlapped run reports none"
+        );
+        assert_eq!(
+            overlapped.as_slice(),
+            transformed.as_slice(),
+            "{case}: overlap changed the forward numerics"
+        );
+        assert_eq!(
+            source.as_slice(),
+            source_copy.as_slice(),
+            "{case}: an overlapped run modified its source"
+        );
+        let mut overlapped_back = zero_array::<S, N, M>(plan.input_pencil().clone(), extra);
+        plan.inverse_into(
+            &overlapped,
+            &mut overlapped_back,
+            &mut workspace,
+            &overlap_run,
+        )
+        .expect("overlapped unified inverse");
+        assert_eq!(
+            overlapped_back.as_slice(),
+            back.as_slice(),
+            "{case}: overlap changed the inverse numerics"
+        );
+        // The plain timed runs of this plan are the per-slot reference; the
+        // forward and inverse reports above are the last of each direction.
+        let plain_forward = forward_timing.clone();
+        let plain_inverse = inverse_timing.clone();
+        let mut timed_overlap = overlap_run;
+        timed_overlap.timing = true;
+        let report = plan
+            .forward_into(&source, &mut overlapped, &mut workspace, &timed_overlap)
+            .expect("timed overlapped unified forward");
+        assert_timing(
+            &report,
+            selection.len(),
+            &format!("{case} overlapped forward"),
+        );
+        assert_same_slots(
+            &report,
+            &plain_forward,
+            &format!("{case} overlapped forward"),
+        );
+        let report = plan
+            .inverse_into(
+                &overlapped,
+                &mut overlapped_back,
+                &mut workspace,
+                &timed_overlap,
+            )
+            .expect("timed overlapped unified inverse");
+        assert_timing(
+            &report,
+            selection.len(),
+            &format!("{case} overlapped inverse"),
+        );
+        assert_same_slots(
+            &report,
+            &plain_inverse,
+            &format!("{case} overlapped inverse"),
+        );
+        assert_eq!(
+            overlapped_back.as_slice(),
+            back.as_slice(),
+            "{case}: timing the overlapped runs changed the inverse numerics"
+        );
+        assert_eq!(
+            source.as_slice(),
+            source_copy.as_slice(),
+            "{case}: a timed overlapped run modified its source"
+        );
+        // An overlapped in-place run is rejected before the carrier changes.
+        carrier
+            .view_mut()
+            .expect("carrier input view")
+            .as_mut_slice()
+            .copy_from_slice(source.as_slice());
+        let before = carrier.view().expect("input view").as_slice().to_vec();
+        match plan.forward_in_place(&mut carrier, &mut in_place_workspace, &overlap_run) {
+            Err(MpiFftError::Unsupported(reason)) => assert_eq!(
+                reason, "MpiFftRunOptions::overlap with an in-place run",
+                "{case}"
+            ),
+            other => panic!("{case}: overlap was accepted for an in-place run: {other:?}"),
+        }
+        assert_eq!(
+            carrier.view().expect("input view").as_slice(),
+            before.as_slice(),
+            "{case}: the rejected in-place run wrote its carrier"
+        );
+    } else {
+        let mut rejected = zero_array::<S, N, M>(plan.output_pencil().clone(), extra);
+        let untouched = rejected.as_slice().to_vec();
+        match plan.forward_into(&source, &mut rejected, &mut workspace, &overlap_run) {
+            Err(MpiFftError::Unsupported(reason)) => assert_eq!(
+                reason, "MpiFftRunOptions::overlap without point-to-point transitions",
+                "{case}"
+            ),
+            other => {
+                panic!("{case}: overlap was accepted without point-to-point transitions: {other:?}")
+            }
+        }
+        assert_eq!(
+            rejected.as_slice(),
+            untouched.as_slice(),
+            "{case}: the rejected run wrote its destination"
+        );
+    }
 }
 
 /// A decomposed extent that is a multiple of the rank count.

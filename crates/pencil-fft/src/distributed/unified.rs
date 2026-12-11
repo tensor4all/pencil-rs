@@ -3,16 +3,17 @@
 //! crate's local CPU kernels. All stages use a rank-3 column-major fold.
 
 use std::{
+    convert::Infallible,
     marker::PhantomData,
     mem::size_of,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use mpi::datatype::Equivalence;
 use pencil_array::{
-    ArrayError, ExtraShape, ManyPencilArray, MpiTopology, OverwriteError, Pencil, PencilArray,
-    PencilArrayView, PencilArrayViewMut, SpatialAxis, TransposeWorkspace,
+    ArrayError, ExtraShape, ManyPencilArray, MpiTopology, OverlapError, OverwriteError, Pencil,
+    PencilArray, PencilArrayView, PencilArrayViewMut, SpatialAxis, TransposeWorkspace,
 };
 use tenferro_cpu::CpuEngine;
 use tenferro_fft::{FftExecutor, FftNorm, FftOptions, FftnOptions, R2rNorm};
@@ -25,9 +26,10 @@ use thiserror::Error;
 
 use super::{
     C2cStageTransition, C2cTransition, DistributedLayout, FftError, TransformTiming,
-    agree_execution_descriptor_ref, agree_header, agree_result, build_c2c_route_ordered,
-    build_transitions, collective_descriptor, collective_valid, execute_transition_timed,
-    initialized_vec, pencil_columns, record_fft_timing, registered_pencils, zero_complex,
+    TransposeMethod, agree_execution_descriptor_ref, agree_header, agree_result,
+    build_c2c_route_ordered, build_transitions, collective_descriptor, collective_valid,
+    execute_transition_timed, initialized_vec, pencil_columns, record_fft_timing,
+    registered_pencils, zero_complex,
 };
 use crate::{Complex, FftReal};
 
@@ -82,7 +84,7 @@ const TENFERRO_REVISION_TAG: u64 = 0x71a5_317c_bf79_b8ce;
 /// payload communication, so ranks that pass different options fail together
 /// instead of hanging.
 ///
-/// `timing` is supported. This slice still rejects `overlap`.
+/// `timing` and `overlap` are supported.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MpiFftRunOptions {
@@ -96,9 +98,24 @@ pub struct MpiFftRunOptions {
     /// the descriptor agreement, the preflight, the copies and the closing
     /// agreement. The timing of a call is never reduced across ranks.
     ///
+    /// A slot's `transpose` time of a transition run under [`Self::overlap`]
+    /// excludes the overlapped local stage, which is reported in the same
+    /// slot's `fft` instead, so no work is counted twice. The transport's
+    /// point-to-point callback API reports no per-phase communication timings,
+    /// so that transition adds nothing to the slot's `communication`;
+    /// a non-overlapped transition of the same slot still does.
+    ///
     /// A run without timing reads no clock and reports `None`.
     pub timing: bool,
-    /// Overlap the next local stage with point-to-point communication.
+    /// Run the next local stage inside the point-to-point transition that
+    /// precedes it: after the receive is unpacked and before the sends are
+    /// waited for.
+    ///
+    /// Every transition of a point-to-point route overlaps, and a route whose
+    /// transitions are local-only, whose plan has one rank, or whose last
+    /// transition has no following local stage runs those steps one after the
+    /// other as usual. In-place runs reject this option, because their carrier
+    /// is the buffer the transport itself is writing.
     pub overlap: bool,
 }
 
@@ -107,9 +124,22 @@ impl MpiFftRunOptions {
         [u64::from(self.timing), u64::from(self.overlap)]
     }
 
-    fn validate(self) -> Result<(), MpiFftError> {
+    /// Rejects the run options this call cannot honour.
+    ///
+    /// Both the option and the transport method are agreed values, so every
+    /// rank rejects or accepts together and no rank enters a collective alone.
+    fn validate(self, in_place: bool, method: TransposeMethod) -> Result<(), MpiFftError> {
         if self.overlap {
-            return Err(MpiFftError::Unsupported("MpiFftRunOptions::overlap"));
+            if in_place {
+                return Err(MpiFftError::Unsupported(
+                    "MpiFftRunOptions::overlap with an in-place run",
+                ));
+            }
+            if method != TransposeMethod::PointToPoint {
+                return Err(MpiFftError::Unsupported(
+                    "MpiFftRunOptions::overlap without point-to-point transitions",
+                ));
+            }
         }
         Ok(())
     }
@@ -179,6 +209,14 @@ pub enum MpiFftError {
     /// The in-place carrier is poisoned, or holds the other endpoint layout.
     #[error("distributed in-place carrier is poisoned or has the wrong layout")]
     InvalidCarrierState,
+
+    /// A local stage panicked on another rank inside an overlapped transition.
+    ///
+    /// The transport drains its sends before the panicking rank resumes
+    /// unwinding, so its peers return this instead of entering the next
+    /// collective. The workspace of such a run is not reusable.
+    #[error("a local stage panicked on another rank during an overlapped transition")]
+    PeerPanicked,
 
     /// The local backend rejected the stage.
     #[error("distributed local backend failed ({kind}): {message}")]
@@ -1625,23 +1663,6 @@ fn copy_out<T: Copy, const N: usize, const M: usize>(
     Ok(())
 }
 
-impl<const N: usize, const M: usize> UnifiedCore<N, M> {
-    /// Runs one complex stage in place on the active layout of `intermediate`.
-    fn stage_on<R: FftReal>(
-        &self,
-        stage: &UnifiedStage<N, M>,
-        direction: RunDirection,
-        intermediate: &mut ManyPencilArray<Complex<R>, N, M>,
-    ) -> Result<(), MpiFftError>
-    where
-        Complex<R>: TensorScalar,
-    {
-        let mut active = intermediate.active_view_mut().map_err(map_array)?;
-        let fft = self.fft();
-        stage_in_place(&fft.exec, stage, direction, fft.norm, active.as_mut_slice())
-    }
-}
-
 /// Agrees the plan descriptor plus the run options before any write.
 fn agree_run<const N: usize, const M: usize>(
     communicator: &mpi::topology::CartesianCommunicator,
@@ -1680,6 +1701,9 @@ fn agree_run<const N: usize, const M: usize>(
 #[derive(Default)]
 struct StageOutcome<const N: usize> {
     first_error: Option<MpiFftError>,
+    /// Whether the run asked to overlap each transition with the local stage
+    /// that follows it.
+    overlap: bool,
     /// The start of the call and its per-slot timing, when `timing` was asked
     /// for. `None` reads no clock at all.
     timing: Option<(Instant, TransformTiming<N>)>,
@@ -1689,6 +1713,7 @@ impl<const N: usize> StageOutcome<N> {
     fn new(run: MpiFftRunOptions) -> Self {
         Self {
             first_error: None,
+            overlap: run.overlap,
             timing: run
                 .timing
                 .then(|| (Instant::now(), TransformTiming::default())),
@@ -1722,6 +1747,13 @@ impl<const N: usize> StageOutcome<N> {
     /// The timing collection, for a transition that has a slot.
     fn timing(&mut self) -> Option<&mut TransformTiming<N>> {
         self.timing.as_mut().map(|(_, timing)| timing)
+    }
+
+    /// The duration slot `index` measured for its local stage, when timed.
+    fn recorded_stage(&self, index: usize) -> Option<Duration> {
+        self.timing
+            .as_ref()
+            .map(|(_, timing)| timing.stages[index].fft)
     }
 
     /// Agrees the run's outcome with the peers and returns the local error.
@@ -1770,10 +1802,98 @@ fn run_transition<T: Equivalence + Copy + Clone, const N: usize, const M: usize>
     .map_err(MpiFftError::from)
 }
 
+/// Maps a transport failure of an overlapped transition.
+///
+/// The callback reports no local error of its own: a local stage failure is
+/// recorded in the run and the callback still succeeds, so `Callback` is
+/// uninhabited and `PeerCallbackFailed` cannot be agreed.
+fn map_overlap(overlap: OverlapError<Infallible>) -> MpiFftError {
+    match overlap {
+        OverlapError::Transpose(error) => MpiFftError::Fft(FftError::Transpose(error)),
+        OverlapError::Callback(never) => match never {},
+        OverlapError::PeerPanicked => MpiFftError::PeerPanicked,
+        OverlapError::PeerCallbackFailed | OverlapError::CollectivePreconditionFailed => {
+            FftError::CollectivePreconditionFailed.into()
+        }
+    }
+}
+
+/// Runs one route transition and the local stage that follows it.
+///
+/// With [`MpiFftRunOptions::overlap`] and a point-to-point transition, `stage`
+/// runs inside the transport's post-receive callback: after the payload is
+/// unpacked into the destination layout and before the sends are waited for.
+/// The callback always succeeds, so the intermediate commits the destination
+/// layout on every rank even when the stage failed locally, and the run's
+/// closing agreement still carries that rank's own error. Every other case,
+/// which is a local-only or collective transition, a run that did not ask for
+/// overlap, or a transition with no following stage, runs the transition first
+/// and then `stage` on the committed layout.
+fn run_transition_and_stage<T, const N: usize, const M: usize>(
+    outcome: &mut StageOutcome<N>,
+    transition: &C2cTransition<N, M>,
+    intermediate: &mut ManyPencilArray<T, N, M>,
+    workspace: &mut TransposeWorkspace<T>,
+    transition_slot: Option<usize>,
+    stage_slot: usize,
+    stage: impl FnOnce(&mut [T]) -> Result<(), MpiFftError>,
+) -> Result<(), MpiFftError>
+where
+    T: Equivalence + Copy + Clone,
+{
+    let overlapped = match (outcome.overlap, transition) {
+        (true, C2cTransition::PointToPoint(plan)) => Some(plan),
+        _ => None,
+    };
+    let Some(plan) = overlapped else {
+        run_transition(
+            outcome,
+            transition,
+            intermediate,
+            workspace,
+            transition_slot,
+        )?;
+        outcome.stage(stage_slot, || {
+            let mut active = intermediate.active_view_mut().map_err(map_array)?;
+            stage(active.as_mut_slice())
+        });
+        return Ok(());
+    };
+    // The clock of an overlapped transition covers the whole transport call,
+    // stage included, so it is read only when that slot is reported.
+    let started = transition_slot
+        .filter(|_| outcome.timing.is_some())
+        .map(|_| Instant::now());
+    plan.execute_in_place_with_callback(intermediate, workspace, |data: &mut [T]| {
+        #[cfg(test)]
+        if consume_overlap_panic() {
+            panic!("injected overlap callback panic");
+        }
+        outcome.stage(stage_slot, || stage(data));
+        Ok::<(), Infallible>(())
+    })
+    .map_err(map_overlap)?;
+    if let (Some(started), Some(slot)) = (started, transition_slot) {
+        let wall = started.elapsed();
+        // Subtract the stage's own measurement so the two slots' work stays
+        // disjoint. A stage skipped after an earlier error measured almost
+        // nothing, so the whole wall time stays with the transition.
+        let exclusive = wall.saturating_sub(outcome.recorded_stage(stage_slot).unwrap_or_default());
+        if let Some(timing) = outcome.timing() {
+            let entry = &mut timing.stages[slot];
+            entry.transpose += exclusive;
+            entry.transition_calls += 1;
+            entry.total = entry.fft + entry.transpose;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 thread_local! {
     static PREPARE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STAGE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OVERLAP_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Makes the next local stage preparation fail on this rank.
@@ -1799,6 +1919,19 @@ fn consume_prepare_failure() -> bool {
 #[cfg(test)]
 fn consume_stage_failure() -> bool {
     STAGE_FAILURE.with(|slot| slot.replace(false))
+}
+
+/// Makes the next local stage that runs inside an overlapped transition panic
+/// on this rank. A stage outside an overlap callback is untouched, so a run
+/// that never reaches the callback does not panic here.
+#[cfg(test)]
+pub(crate) fn inject_overlap_panic() {
+    OVERLAP_PANIC.with(|slot| slot.set(true));
+}
+
+#[cfg(test)]
+fn consume_overlap_panic() -> bool {
+    OVERLAP_PANIC.with(|slot| slot.replace(false))
 }
 
 mod r2r_stage;
