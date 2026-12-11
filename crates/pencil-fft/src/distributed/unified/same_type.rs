@@ -1,0 +1,559 @@
+use super::{
+    C2cTransition, CarrierState, FftError, MpiFftError, MpiFftInPlaceArray, MpiFftPlan,
+    MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace, RunDirection, StageOutcome, UnifiedCore,
+    agree_run, collective_valid, copy_into, copy_out, initialized_vec, map_array,
+    preflight_out_of_place, stage_in_place, stage_into, validate_transpose_lengths,
+    write_stage_and_commit_layout,
+};
+use crate::{Complex, FftReal, R2rScalar, distributed::execute_transition_timed, r2r::r2r_zero};
+use mpi::datatype::Equivalence;
+use pencil_array::{ManyPencilArray, PencilArray, TransposeWorkspace};
+use std::sync::Arc;
+use tenferro_tensor::TensorScalar;
+
+pub(super) enum StageBuffers<'a, T> {
+    Split(&'a [T], &'a mut [T]),
+    InPlace(&'a mut [T]),
+}
+
+pub(super) type StageFn<T, const N: usize, const M: usize> =
+    dyn Fn(&UnifiedCore<N, M>, usize, RunDirection, StageBuffers<'_, T>) -> Result<(), MpiFftError>;
+
+pub(super) fn c2c<R: FftReal, const N: usize, const M: usize>(
+    core: &UnifiedCore<N, M>,
+    index: usize,
+    direction: RunDirection,
+    buffers: StageBuffers<'_, Complex<R>>,
+) -> Result<(), MpiFftError>
+where
+    Complex<R>: TensorScalar,
+{
+    let stage = &core.stages[index];
+    match buffers {
+        StageBuffers::Split(src, dst) => {
+            stage_into(&core.exec, stage, direction, core.norm, src, dst)
+        }
+        StageBuffers::InPlace(data) => {
+            stage_in_place(&core.exec, stage, direction, core.norm, data)
+        }
+    }
+}
+
+impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T, N, M> {
+    pub(super) fn with_stage(
+        mut self,
+        stages: impl Fn(
+            &UnifiedCore<N, M>,
+            usize,
+            RunDirection,
+            StageBuffers<'_, T>,
+        ) -> Result<(), MpiFftError>
+        + 'static,
+    ) -> Self {
+        self.same_type = Some(Box::new(stages));
+        self
+    }
+
+    fn stage(
+        &self,
+        index: usize,
+        direction: RunDirection,
+        buffers: StageBuffers<'_, T>,
+    ) -> Result<(), MpiFftError> {
+        self.same_type
+            .as_ref()
+            .expect("same-type plan has local stages")(&self.core, index, direction, buffers)
+    }
+
+    fn stage_on(
+        &self,
+        index: usize,
+        direction: RunDirection,
+        array: &mut ManyPencilArray<T, N, M>,
+    ) -> Result<(), MpiFftError> {
+        let mut view = array.active_view_mut().map_err(map_array)?;
+        self.stage(index, direction, StageBuffers::InPlace(view.as_mut_slice()))
+    }
+
+    /// Allocates a zero-initialized workspace for in-place and out-of-place
+    /// execution of this plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpiFftError::Fft`] for a failed local layout registration or
+    /// vector allocation. This call is noncollective, so the caller that does
+    /// not handle the error must agree it with its peers before the next
+    /// collective call.
+    pub fn allocate_workspace(&self) -> Result<MpiFftWorkspace<T, N, M>, MpiFftError> {
+        let intermediate = ManyPencilArray::from_elem(
+            self.core.pencils()?,
+            0,
+            self.core.extra_shape.clone(),
+            r2r_zero::<T>(),
+        )
+        .map_err(map_array)?;
+        self.workspace(Some(intermediate))
+    }
+
+    /// Allocates a zero-initialized workspace for in-place execution only.
+    ///
+    /// An in-place run transforms the carrier, so it never reads the
+    /// out-of-place intermediate and this allocation leaves it out. The
+    /// out-of-place methods reject such a workspace with
+    /// [`FftError::WorkspaceMismatch`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpiFftError::Fft`] for a failed local vector allocation. This
+    /// call is noncollective, so the caller that does not handle the error must
+    /// agree it with its peers before the next collective call.
+    pub fn allocate_in_place_workspace(&self) -> Result<MpiFftWorkspace<T, N, M>, MpiFftError> {
+        self.workspace(None)
+    }
+
+    fn workspace(
+        &self,
+        intermediate: Option<ManyPencilArray<T, N, M>>,
+    ) -> Result<MpiFftWorkspace<T, N, M>, MpiFftError> {
+        Ok(MpiFftWorkspace {
+            core: Arc::clone(&self.core),
+            intermediate,
+            transpose: TransposeWorkspace::from_vecs(
+                initialized_vec(self.core.transpose_send_len, r2r_zero::<T>())?,
+                initialized_vec(self.core.transpose_receive_len, r2r_zero::<T>())?,
+            ),
+            staging: None,
+            spectrum: None,
+        })
+    }
+
+    /// Allocates a zero-initialized in-place carrier in the input state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpiFftError::Fft`] for a failed local layout registration or
+    /// vector allocation. This call is noncollective, so the caller that does
+    /// not handle the error must agree it with its peers before the next
+    /// collective call.
+    pub fn allocate_in_place(&self) -> Result<MpiFftInPlaceArray<T, N, M>, MpiFftError> {
+        let array = ManyPencilArray::from_elem(
+            self.core.pencils()?,
+            0,
+            self.core.extra_shape.clone(),
+            r2r_zero::<T>(),
+        )
+        .map_err(map_array)?;
+        Ok(MpiFftInPlaceArray {
+            core: Arc::clone(&self.core),
+            array,
+            state: CarrierState::Input,
+        })
+    }
+
+    /// Runs the forward transform from `src` into `dst`.
+    ///
+    /// The normalization is the one selected at construction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FftError::CollectiveDescriptorMismatch`] when the ranks pass
+    /// different run options, [`FftError::InputLayoutMismatch`],
+    /// [`FftError::OutputLayoutMismatch`], [`FftError::ExtraShapeMismatch`],
+    /// [`FftError::WorkspaceMismatch`] or [`FftError::WorkspaceTooSmall`] for a
+    /// rejected call, and [`MpiFftError::Unsupported`] for a non-default run
+    /// option. A local stage that fails returns that rank's own
+    /// [`MpiFftError::Backend`] or [`FftError`] while every other rank returns
+    /// [`FftError::CollectivePreconditionFailed`], and `dst` is unspecified on
+    /// every rank. A transition failure is agreed by the transport, so every
+    /// rank returns an error at once, though the variant can differ between
+    /// ranks, and `dst` is unspecified too. A transition failure takes priority
+    /// over a local stage failure saved earlier in the run. This call is
+    /// collective.
+    pub fn forward_into(
+        &self,
+        src: &PencilArray<T, N, M>,
+        dst: &mut PencilArray<T, N, M>,
+        ws: &mut MpiFftWorkspace<T, N, M>,
+        run: &MpiFftRunOptions,
+    ) -> Result<MpiFftRunReport<N>, MpiFftError> {
+        self.execute_into(RunDirection::Forward, src, dst, ws, *run)
+    }
+
+    /// Runs the inverse transform from `src` into `dst`.
+    ///
+    /// The normalization is the one selected at construction.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same variants as [`MpiFftPlan::forward_into`], with `dst`
+    /// unspecified on every rank once a local stage or a transition fails. This
+    /// call is collective.
+    pub fn inverse_into(
+        &self,
+        src: &PencilArray<T, N, M>,
+        dst: &mut PencilArray<T, N, M>,
+        ws: &mut MpiFftWorkspace<T, N, M>,
+        run: &MpiFftRunOptions,
+    ) -> Result<MpiFftRunReport<N>, MpiFftError> {
+        self.execute_into(RunDirection::Inverse, src, dst, ws, *run)
+    }
+
+    /// Runs the forward transform inside `carrier`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use mpi::traits::*;
+    /// use pencil_array::{ExtraShape, MpiTopology, Pencil};
+    /// use pencil_fft::{Complex, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions};
+    ///
+    /// fn main() -> Result<(), Box<dyn std::error::Error>> {
+    ///     let universe = mpi::initialize().expect("MPI must not already be initialized");
+    ///     let world = universe.world();
+    ///     let result = {
+    ///         let world_size = usize::try_from(world.size())?;
+    ///         let topology = MpiTopology::<1>::new(&world, [world_size])?;
+    ///         let input = Pencil::<2, 1>::new_default(topology, [4 * world_size, 4])?;
+    ///         let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+    ///             input,
+    ///             ExtraShape::scalar(),
+    ///             &FftnOptions::default(),
+    ///             DistributedLayout::default(),
+    ///         )?;
+    ///         let mut carrier = plan.allocate_in_place()?;
+    ///         {
+    ///             let mut view = carrier.view_mut()?;
+    ///             for (index, value) in view.as_mut_slice().iter_mut().enumerate() {
+    ///                 *value = Complex::new(index as f64 + 1.0, 0.0);
+    ///             }
+    ///         }
+    ///         let original = carrier.view()?.as_slice().to_vec();
+    ///         let mut workspace = plan.allocate_in_place_workspace()?;
+    ///         let run = MpiFftRunOptions::default();
+    ///         plan.forward_in_place(&mut carrier, &mut workspace, &run)?;
+    ///         plan.inverse_in_place(&mut carrier, &mut workspace, &run)?;
+    ///         for (actual, expected) in carrier.view()?.as_slice().iter().zip(&original) {
+    ///             assert!((actual.re - expected.re).abs() < 1e-9);
+    ///             assert!((actual.im - expected.im).abs() < 1e-9);
+    ///         }
+    ///         Ok::<(), Box<dyn std::error::Error>>(())
+    ///     };
+    ///     result
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpiFftError::InvalidCarrierState`] when the carrier holds the
+    /// other endpoint layout or is poisoned, [`FftError::WorkspaceMismatch`],
+    /// [`FftError::ExtraShapeMismatch`] or [`FftError::WorkspaceTooSmall`] for a
+    /// rejected workspace, [`FftError::CollectiveDescriptorMismatch`] when the
+    /// ranks pass different run options, and [`MpiFftError::Unsupported`] for a
+    /// non-default run option. A preflight rejection leaves the carrier
+    /// unchanged. A failure after the preflight leaves it poisoned on every
+    /// rank: a local stage failure returns that rank's own error while every
+    /// other rank returns [`FftError::CollectivePreconditionFailed`]. A
+    /// transition failure is already agreed by the transport, so every rank
+    /// returns an error, though the variant can differ between ranks, and it
+    /// takes priority over a saved local stage failure. This call is
+    /// collective.
+    pub fn forward_in_place(
+        &self,
+        carrier: &mut MpiFftInPlaceArray<T, N, M>,
+        ws: &mut MpiFftWorkspace<T, N, M>,
+        run: &MpiFftRunOptions,
+    ) -> Result<MpiFftRunReport<N>, MpiFftError> {
+        self.execute_in_place(RunDirection::Forward, carrier, ws, *run)
+    }
+
+    /// Runs the inverse transform inside `carrier`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same variants as [`MpiFftPlan::forward_in_place`]. A
+    /// preflight rejection leaves the carrier unchanged, and a failure after the
+    /// preflight leaves it poisoned on every rank. This call is collective.
+    pub fn inverse_in_place(
+        &self,
+        carrier: &mut MpiFftInPlaceArray<T, N, M>,
+        ws: &mut MpiFftWorkspace<T, N, M>,
+        run: &MpiFftRunOptions,
+    ) -> Result<MpiFftRunReport<N>, MpiFftError> {
+        self.execute_in_place(RunDirection::Inverse, carrier, ws, *run)
+    }
+
+    fn execute_into(
+        &self,
+        direction: RunDirection,
+        src: &PencilArray<T, N, M>,
+        dst: &mut PencilArray<T, N, M>,
+        ws: &mut MpiFftWorkspace<T, N, M>,
+        run: MpiFftRunOptions,
+    ) -> Result<MpiFftRunReport<N>, MpiFftError> {
+        let communicator = self.core.input_pencil().topology().communicator();
+        agree_run(communicator, &self.core, direction.operation(false), run)?;
+        run.validate()?;
+        let preflight = preflight_out_of_place(&self.core, direction, src, dst, ws);
+        if !collective_valid(communicator, preflight.is_ok()) {
+            return Err(preflight
+                .err()
+                .unwrap_or(FftError::CollectivePreconditionFailed.into()));
+        }
+
+        let mut outcome = StageOutcome::default();
+        let transitions = match direction {
+            RunDirection::Forward => self.execute_forward(&mut outcome, src, dst, ws),
+            RunDirection::Inverse => self.execute_reverse(&mut outcome, direction, src, dst, ws),
+        };
+        // A transition error is agreed inside the transport, so every rank
+        // returns an error here at once, possibly a different variant per rank,
+        // without the closing agreement and ahead of any saved stage failure.
+        // A local stage failure is rank-local, so that path still runs every
+        // transition and agrees its outcome below.
+        transitions?;
+        // Reached only when every transition succeeded. The one agreement after
+        // the last transition: a rank whose local stage failed reports its
+        // error here instead of leaving its peers in the next collective, and
+        // the peers report the shared failure.
+        outcome.finish(communicator)?;
+        Ok(MpiFftRunReport::default())
+    }
+
+    fn execute_in_place(
+        &self,
+        direction: RunDirection,
+        carrier: &mut MpiFftInPlaceArray<T, N, M>,
+        ws: &mut MpiFftWorkspace<T, N, M>,
+        run: MpiFftRunOptions,
+    ) -> Result<MpiFftRunReport<N>, MpiFftError> {
+        let communicator = self.core.input_pencil().topology().communicator();
+        agree_run(communicator, &self.core, direction.operation(true), run)?;
+        run.validate()?;
+        let preflight = self.preflight_in_place(direction, carrier, ws);
+        if !collective_valid(communicator, preflight.is_ok()) {
+            return Err(preflight
+                .err()
+                .unwrap_or(FftError::CollectivePreconditionFailed.into()));
+        }
+
+        let target = match direction {
+            RunDirection::Forward => CarrierState::Output,
+            RunDirection::Inverse => CarrierState::Input,
+        };
+        carrier.state = CarrierState::Poisoned;
+        let mut outcome = StageOutcome::default();
+        let transitions = match direction {
+            RunDirection::Forward => self.run_forward_in_place(&mut outcome, carrier, ws),
+            RunDirection::Inverse => {
+                self.run_reverse_in_place(&mut outcome, direction, carrier, ws)
+            }
+        };
+        // A transition error is agreed inside the transport, so every rank
+        // returns an error here at once, possibly a different variant per rank,
+        // without the closing agreement and ahead of any saved stage failure,
+        // leaving the carrier poisoned. A local stage failure is agreed below,
+        // once every transition succeeded.
+        transitions?;
+        // The carrier commits only after the agreement, so one rank's failure
+        // leaves it poisoned on every rank instead of half transformed.
+        outcome.finish(communicator)?;
+        carrier.state = target;
+        Ok(MpiFftRunReport::default())
+    }
+
+    fn execute_forward(
+        &self,
+        outcome: &mut StageOutcome,
+        src: &PencilArray<T, N, M>,
+        dst: &mut PencilArray<T, N, M>,
+        ws: &mut MpiFftWorkspace<T, N, M>,
+    ) -> Result<(), MpiFftError> {
+        let core = &self.core;
+        // The agreed preflight requires the intermediate, so its absence is an
+        // internal invariant rather than a rank-local error after the agreement.
+        let intermediate = ws
+            .intermediate
+            .as_mut()
+            .expect("the agreed out-of-place preflight requires an intermediate");
+        let transpose = &mut ws.transpose;
+        outcome.local(|| copy_into(intermediate, &core.stages[0].input, src.as_slice()));
+
+        if !matches!(core.initial_transition.forward, C2cTransition::Identity) {
+            execute_transition_timed(
+                &core.initial_transition.forward,
+                intermediate,
+                transpose,
+                None,
+                0,
+            )?;
+        }
+        outcome.local(|| self.stage_on(0, RunDirection::Forward, intermediate));
+
+        let last = core.stages.len() - 1;
+        for (index, transition) in core.transitions.iter().enumerate() {
+            execute_transition_timed(&transition.forward, intermediate, transpose, None, index)?;
+            if index + 1 == last {
+                outcome.local(|| {
+                    let active = intermediate.active_view().map_err(map_array)?;
+                    self.stage(
+                        index + 1,
+                        RunDirection::Forward,
+                        StageBuffers::Split(active.as_slice(), dst.as_mut_slice()),
+                    )
+                });
+            } else {
+                outcome.local(|| self.stage_on(index + 1, RunDirection::Forward, intermediate));
+            }
+        }
+        if last == 0 {
+            outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
+        }
+        Ok(())
+    }
+
+    fn execute_reverse(
+        &self,
+        outcome: &mut StageOutcome,
+        direction: RunDirection,
+        src: &PencilArray<T, N, M>,
+        dst: &mut PencilArray<T, N, M>,
+        ws: &mut MpiFftWorkspace<T, N, M>,
+    ) -> Result<(), MpiFftError> {
+        let core = &self.core;
+        // The agreed preflight requires the intermediate, so its absence is an
+        // internal invariant rather than a rank-local error after the agreement.
+        let intermediate = ws
+            .intermediate
+            .as_mut()
+            .expect("the agreed out-of-place preflight requires an intermediate");
+        let transpose = &mut ws.transpose;
+        let last = core.stages.len() - 1;
+        let stage = &core.stages[last];
+        outcome.local(|| {
+            write_stage_and_commit_layout(intermediate, &stage.output, |target| {
+                self.stage(last, direction, StageBuffers::Split(src.as_slice(), target))
+            })
+        });
+
+        for index in (0..core.transitions.len()).rev() {
+            execute_transition_timed(
+                &core.transitions[index].backward,
+                intermediate,
+                transpose,
+                None,
+                index,
+            )?;
+            outcome.local(|| self.stage_on(index, direction, intermediate));
+        }
+        if !matches!(core.initial_transition.backward, C2cTransition::Identity) {
+            execute_transition_timed(
+                &core.initial_transition.backward,
+                intermediate,
+                transpose,
+                None,
+                0,
+            )?;
+        }
+        outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
+        Ok(())
+    }
+
+    fn run_forward_in_place(
+        &self,
+        outcome: &mut StageOutcome,
+        carrier: &mut MpiFftInPlaceArray<T, N, M>,
+        ws: &mut MpiFftWorkspace<T, N, M>,
+    ) -> Result<(), MpiFftError> {
+        let core = &self.core;
+        let transpose = &mut ws.transpose;
+        if !matches!(core.initial_transition.forward, C2cTransition::Identity) {
+            execute_transition_timed(
+                &core.initial_transition.forward,
+                &mut carrier.array,
+                transpose,
+                None,
+                0,
+            )?;
+        }
+        outcome.local(|| self.stage_on(0, RunDirection::Forward, &mut carrier.array));
+        for (index, transition) in core.transitions.iter().enumerate() {
+            execute_transition_timed(
+                &transition.forward,
+                &mut carrier.array,
+                transpose,
+                None,
+                index,
+            )?;
+            outcome.local(|| self.stage_on(index + 1, RunDirection::Forward, &mut carrier.array));
+        }
+        Ok(())
+    }
+
+    fn run_reverse_in_place(
+        &self,
+        outcome: &mut StageOutcome,
+        direction: RunDirection,
+        carrier: &mut MpiFftInPlaceArray<T, N, M>,
+        ws: &mut MpiFftWorkspace<T, N, M>,
+    ) -> Result<(), MpiFftError> {
+        let core = &self.core;
+        let transpose = &mut ws.transpose;
+        let last = core.stages.len() - 1;
+        outcome.local(|| self.stage_on(last, direction, &mut carrier.array));
+        for index in (0..core.transitions.len()).rev() {
+            execute_transition_timed(
+                &core.transitions[index].backward,
+                &mut carrier.array,
+                transpose,
+                None,
+                index,
+            )?;
+            outcome.local(|| self.stage_on(index, direction, &mut carrier.array));
+        }
+        if !matches!(core.initial_transition.backward, C2cTransition::Identity) {
+            execute_transition_timed(
+                &core.initial_transition.backward,
+                &mut carrier.array,
+                transpose,
+                None,
+                0,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn preflight_in_place(
+        &self,
+        direction: RunDirection,
+        carrier: &MpiFftInPlaceArray<T, N, M>,
+        ws: &MpiFftWorkspace<T, N, M>,
+    ) -> Result<(), MpiFftError> {
+        let core = &self.core;
+        if !Arc::ptr_eq(&carrier.core, core) || !Arc::ptr_eq(&ws.core, core) {
+            return Err(FftError::WorkspaceMismatch.into());
+        }
+        let expected_state = match direction {
+            RunDirection::Forward => CarrierState::Input,
+            RunDirection::Inverse => CarrierState::Output,
+        };
+        if carrier.state != expected_state {
+            return Err(MpiFftError::InvalidCarrierState);
+        }
+        if carrier.array.extra_shape() != &core.extra_shape {
+            return Err(FftError::ExtraShapeMismatch.into());
+        }
+        let expected_pencil = match direction {
+            RunDirection::Forward => core.input_pencil(),
+            RunDirection::Inverse => core.output_pencil(),
+        };
+        let active = carrier.array.active_pencil().map_err(map_array)?;
+        if !active.same_layout(expected_pencil.as_ref()) {
+            return Err(MpiFftError::InvalidCarrierState);
+        }
+        validate_transpose_lengths(
+            &ws.transpose,
+            core.transpose_send_len,
+            core.transpose_receive_len,
+        )
+    }
+}
