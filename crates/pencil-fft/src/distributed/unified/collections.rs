@@ -46,23 +46,19 @@ pub(super) const FAMILY_C2R: u64 = 3;
 /// rejects an empty, non-symmetric or rank-different collection.
 fn begin_collection<const N: usize, const M: usize>(
     core: &Arc<UnifiedCore<N, M>>,
-    operation: u64,
+    operation: u32,
     family: u64,
     sources: usize,
     destinations: usize,
     run: MpiFftRunOptions,
 ) -> Result<(), CollectionError<MpiFftError>> {
-    let communicator = core.input_pencil().topology().communicator();
-    let mut descriptor = Vec::with_capacity(core.descriptor.len() + 2);
-    descriptor.extend_from_slice(&core.descriptor);
-    descriptor.extend(run.descriptor_words());
     begin::<MpiFftError, N, M>(
-        communicator,
-        operation,
+        core.input_pencil().topology().communicator(),
+        run.operation_word(operation),
         family,
         sources,
         destinations,
-        &descriptor,
+        &core.descriptor,
     )
 }
 
@@ -185,8 +181,8 @@ pub(super) fn run_in_place<T, const N: usize, const M: usize>(
 
 /// Rejects the run options this collection cannot honour.
 ///
-/// The options are part of the agreed collection descriptor, so every rank
-/// rejects them together. They are checked before the first member preflight, so
+/// The header agrees the options, so every rank rejects them together.
+/// The check runs before the first member preflight, so
 /// a collection-wide invalid option keeps the first member's index.
 fn validate_run<const N: usize, const M: usize>(
     core: &Arc<UnifiedCore<N, M>>,

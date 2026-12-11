@@ -38,19 +38,17 @@ use crate::{Complex, FftReal};
 // the five-word header instead of being misread.
 const OPERATION_PLAN: u64 = 138;
 const OPERATION_PREPARE: u64 = 139;
-const OPERATION_FORWARD: u64 = 140;
+const OPERATION_FORWARD: u32 = 140;
 // 141 stays unused so no word is recycled after the forward/inverse-only surface.
-const OPERATION_INVERSE: u64 = 142;
-const OPERATION_FORWARD_IN_PLACE: u64 = 143;
+const OPERATION_INVERSE: u32 = 142;
+const OPERATION_FORWARD_IN_PLACE: u32 = 143;
 // 144 stays unused for the same reason.
-const OPERATION_INVERSE_IN_PLACE: u64 = 145;
-// Collection words. One collection call agrees one of these instead of a
-// single-call word, so a collection and a single call on one communicator are
-// rejected by the five-word header rather than half executed.
-const OPERATION_FORWARD_COLLECTION: u64 = 146;
-const OPERATION_INVERSE_COLLECTION: u64 = 147;
-const OPERATION_FORWARD_IN_PLACE_COLLECTION: u64 = 148;
-const OPERATION_INVERSE_IN_PLACE_COLLECTION: u64 = 149;
+const OPERATION_INVERSE_IN_PLACE: u32 = 145;
+// Distinct header words reject mixed single and collection calls.
+const OPERATION_FORWARD_COLLECTION: u32 = 146;
+const OPERATION_INVERSE_COLLECTION: u32 = 147;
+const OPERATION_FORWARD_IN_PLACE_COLLECTION: u32 = 148;
+const OPERATION_INVERSE_IN_PLACE_COLLECTION: u32 = 149;
 
 // Descriptor words for the value kinds and the backend. A complex value keeps
 // the input length; a real value does not.
@@ -122,8 +120,9 @@ pub struct MpiFftRunOptions {
 }
 
 impl MpiFftRunOptions {
-    fn descriptor_words(self) -> [u64; 2] {
-        [u64::from(self.timing), u64::from(self.overlap)]
+    // Agree the flags in the header without copying the plan descriptor.
+    fn operation_word(self, operation: u32) -> u64 {
+        u64::from(operation) | (u64::from(self.timing) << 32) | (u64::from(self.overlap) << 33)
     }
 
     /// Rejects the run options this call cannot honour.
@@ -336,7 +335,7 @@ enum RunDirection {
 }
 
 impl RunDirection {
-    fn operation(self, in_place: bool) -> u64 {
+    fn operation(self, in_place: bool) -> u32 {
         match (self, in_place) {
             (Self::Forward, false) => OPERATION_FORWARD,
             (Self::Inverse, false) => OPERATION_INVERSE,
@@ -346,7 +345,7 @@ impl RunDirection {
     }
 
     /// The collection word of this direction. It is never a single-call word.
-    fn collection_operation(self, in_place: bool) -> u64 {
+    fn collection_operation(self, in_place: bool) -> u32 {
         match (self, in_place) {
             (Self::Forward, false) => OPERATION_FORWARD_COLLECTION,
             (Self::Inverse, false) => OPERATION_INVERSE_COLLECTION,
@@ -1679,15 +1678,14 @@ fn copy_out<T: Copy, const N: usize, const M: usize>(
 fn agree_run<const N: usize, const M: usize>(
     communicator: &mpi::topology::CartesianCommunicator,
     core: &UnifiedCore<N, M>,
-    operation: u64,
+    operation: u32,
     run: MpiFftRunOptions,
 ) -> Result<(), MpiFftError> {
-    // The descriptor agreement is the next collective, so a rank-local
-    // allocation failure must not turn into a rank-local error here.
-    let mut descriptor = Vec::with_capacity(core.descriptor.len() + 2);
-    descriptor.extend_from_slice(&core.descriptor);
-    descriptor.extend(run.descriptor_words());
-    agree_execution_descriptor_ref::<N, M>(communicator, operation, &descriptor)?;
+    agree_execution_descriptor_ref::<N, M>(
+        communicator,
+        run.operation_word(operation),
+        &core.descriptor,
+    )?;
     Ok(())
 }
 

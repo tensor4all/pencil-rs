@@ -165,20 +165,20 @@ fn same_type_c2c(topology: &Arc<MpiTopology<1>>) {
         "the collection total covers every member slot"
     );
 
-    // A rank-local run option is agreed, so this fails instead of half running.
-    if topology.communicator().size() > 1 {
-        let mismatched = if topology.rank() == 0 { run } else { timed };
-        assert!(matches!(
-            plan.forward_many_into(&sources, &mut many, &mut workspace, &mismatched),
-            Err(CollectionError::HeaderMismatch)
-        ));
-    }
-
-    // Overlap is a per-run option the collection keeps for every member, and
-    // only a point-to-point route accepts it. The default layout is Alltoallv,
-    // so it rejects the option with the first member's index instead.
     let mut overlapped = MpiFftRunOptions::default();
     overlapped.overlap = true;
+    if topology.communicator().size() > 1 {
+        for option in [timed, overlapped] {
+            let mismatched = if topology.rank() == 0 { run } else { option };
+            assert!(matches!(
+                plan.forward_many_into(&sources, &mut many, &mut workspace, &mismatched),
+                Err(CollectionError::HeaderMismatch)
+            ));
+            assert_same(&many, &singles);
+        }
+    }
+
+    // The default Alltoallv layout rejects agreed overlap before execution.
     assert!(matches!(
         plan.forward_many_into(&sources, &mut many, &mut workspace, &overlapped),
         Err(CollectionError::Member {

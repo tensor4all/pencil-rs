@@ -190,13 +190,18 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         // fails on every rank instead of leaving the peers in a transition. A
         // single rank cannot disagree with itself, so this needs two ranks.
         if ranks > 1 {
-            let mut differing = MpiFftRunOptions::default();
-            if rank != 0 {
-                differing.timing = true;
-            }
-            match plan.forward_into(&source, &mut destination, &mut workspace, &differing) {
-                Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch)) => {}
-                other => panic!("unexpected mismatched-run-option result: {other:?}"),
+            let original = destination.as_slice().to_vec();
+            for (timing, overlap) in [(true, false), (false, true), (true, true)] {
+                let differing = if rank == 0 {
+                    MpiFftRunOptions::default()
+                } else {
+                    MpiFftRunOptions { timing, overlap }
+                };
+                match plan.forward_into(&source, &mut destination, &mut workspace, &differing) {
+                    Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch)) => {}
+                    other => panic!("unexpected mismatched-run-option result: {other:?}"),
+                }
+                assert_eq!(destination.as_slice(), original);
             }
         }
 
