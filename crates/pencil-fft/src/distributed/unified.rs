@@ -1,27 +1,6 @@
-//! The unified distributed plan: one plan type, one collective constructor per
-//! transform family and one per-axis transform specification.
-//!
-//! Complex-to-complex, real-to-complex and standalone complex-to-real
-//! transforms are implemented on a plan-owned serial CPU engine; the real
-//! families live in the private `real` module. Every family reuses the legacy
-//! route, the checked transitions and the
-//! agreement helpers unchanged, so the transport, the failure contract and the
-//! collective behaviour are the ones the legacy plans already have. Every
-//! local stage calls `tenferro-fft` on a compact column-major rank-3 fold of
-//! the local buffer; the fold is built from the pencil permutation, so building
-//! it allocates nothing and it stays inline when the logical rank exceeds the
-//! backend metadata rank.
-//!
-//! The plan takes the backend's n-axis options at construction. Their `axes`
-//! index the logical spatial axes (`0..N`, negative from `N`, empty for all of
-//! them) and their `norm` selects the normalization of every stage, so the
-//! product of the per-stage factors is the total: `Backward` leaves the forward
-//! transform unnormalized and divides the inverse by the transform lengths,
-//! `Forward` divides the forward transform and leaves the inverse unnormalized,
-//! and `Ortho` applies the reciprocal square root to both.
-//! [`pencil_fft::FftNorm`](crate::FftNorm) and
-//! [`pencil_fft::FftnOptions`](crate::FftnOptions) are re-exported, so a caller
-//! needs no direct backend dependency.
+//! The unified distributed plan. Every family shares the checked route and
+//! rank agreement. The FFT families use tenferro-fft; R2R and DHT use the
+//! crate's local CPU kernels. All stages use a rank-3 column-major fold.
 
 use std::{
     marker::PhantomData,
@@ -35,7 +14,9 @@ use pencil_array::{
     PencilArrayView, PencilArrayViewMut, SpatialAxis, TransposeWorkspace,
 };
 use tenferro_cpu::CpuEngine;
-use tenferro_fft::{FftExecutor, FftNorm, FftOptions, FftnOptions};
+use tenferro_fft::{FftExecutor, FftNorm, FftOptions, FftnOptions, R2rNorm};
+#[cfg(feature = "fftw")]
+use tenferro_fft::{Fftw, FftwPlanning};
 use tenferro_tensor::{
     Dest, ErrorKind, TensorScalar, TypedTensorView, TypedTensorViewMut, TypedTensorWrite,
 };
@@ -44,8 +25,7 @@ use thiserror::Error;
 use super::{
     C2cStageTransition, C2cTransition, DistributedLayout, FftError, agree_execution_descriptor_ref,
     agree_header, agree_result, build_c2c_route_ordered, build_transitions, collective_descriptor,
-    collective_valid, execute_transition_timed, initialized_vec, pencil_columns,
-    registered_pencils, zero_complex,
+    collective_valid, initialized_vec, pencil_columns, registered_pencils, zero_complex,
 };
 use crate::{Complex, FftReal};
 
@@ -66,6 +46,8 @@ const OPERATION_INVERSE_IN_PLACE: u64 = 145;
 const VALUE_COMPLEX: u64 = 1;
 const VALUE_REAL: u64 = 2;
 const BACKEND_CPU: u64 = 0;
+#[cfg(feature = "fftw")]
+const BACKEND_FFTW: u64 = 1;
 
 /// Which endpoint of a real plan is the caller's canonical input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,9 +72,7 @@ fn norm_word(norm: FftNorm) -> u64 {
 ///
 /// The pin is part of the collective descriptor, so ranks that resolve
 /// different tenferro revisions reject each other instead of mixing plans.
-const TENFERRO_REVISION_TAG: u64 = 0x7dda_5ce7_5f6d_b165;
-
-// Every public item of the distributed API is defined in this file.
+const TENFERRO_REVISION_TAG: u64 = 0x71a5_317c_bf79_b8ce;
 
 /// Per-call options of an out-of-place or in-place execution.
 ///
@@ -142,7 +122,21 @@ pub enum MpiFftError {
     #[error(transparent)]
     Fft(#[from] FftError),
 
-    /// The requested transform is not implemented by this plan.
+    /// A local real-to-real or Hartley kernel rejected the request.
+    #[error("distributed local real-to-real stage failed: {0}")]
+    LocalR2r(#[from] crate::LocalR2rError),
+
+    /// A cosine or sine transform needs one kind or one kind per selected axis.
+    #[error("R2rnOptions::kinds has {actual} entries; expected one or {axes}")]
+    InvalidKinds {
+        /// Number of selected spatial axes.
+        axes: usize,
+        /// Number of kinds supplied by the caller.
+        actual: usize,
+    },
+
+    /// The requested transform, run option, engine or provider is not
+    /// supported by this plan.
     #[error("{0} is not supported by the distributed plan yet")]
     Unsupported(&'static str),
 
@@ -190,6 +184,15 @@ pub enum MpiFftError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+
+    /// This rank's FFTW provider failed to load.
+    ///
+    /// A caller that loads the provider itself passes the failure in as the
+    /// engine argument, so [`std::error::Error::source`] stays the backend's
+    /// own load error instead of a copy of its message.
+    #[cfg(feature = "fftw")]
+    #[error("FFTW provider setup failed: {0}")]
+    Fftw(#[from] tenferro_fft::FftwError),
 }
 
 fn backend_kind(kind: ErrorKind) -> &'static str {
@@ -215,6 +218,61 @@ fn map_backend(error: tenferro_tensor::Error) -> MpiFftError {
 
 fn map_array(error: ArrayError) -> MpiFftError {
     MpiFftError::Fft(error.into())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BackendSpec {
+    kind: u64,
+    planning: u64,
+    threads: u64,
+}
+
+impl BackendSpec {
+    const CPU: Self = Self {
+        kind: BACKEND_CPU,
+        planning: 0,
+        threads: 0,
+    };
+
+    fn words(self) -> [u64; 3] {
+        [self.kind, self.planning, self.threads]
+    }
+}
+
+// Empty ranks must reject an unrecognized provider even though they do not
+// enter the backend during warm-up.
+fn classify_engine(engine: &CpuEngine) -> Result<BackendSpec, MpiFftError> {
+    if engine.num_threads() != 1 {
+        return Err(MpiFftError::Unsupported("a multi-threaded CpuEngine"));
+    }
+    if let Some(backend) = installed_backend(engine) {
+        return Ok(backend);
+    }
+    if engine.fft_provider().is_some() {
+        return Err(MpiFftError::Unsupported(
+            "a CpuEngine carrying an FFT provider this build cannot identify",
+        ));
+    }
+    Ok(BackendSpec::CPU)
+}
+
+#[cfg(feature = "fftw")]
+fn installed_backend(engine: &CpuEngine) -> Option<BackendSpec> {
+    let fftw = Fftw::installed(engine)?;
+    let planning = match fftw.planning() {
+        FftwPlanning::Estimate => 0,
+        FftwPlanning::Measure => 1,
+    };
+    Some(BackendSpec {
+        kind: BACKEND_FFTW,
+        planning,
+        threads: u64::try_from(fftw.threads().get()).unwrap_or(u64::MAX),
+    })
+}
+
+#[cfg(not(feature = "fftw"))]
+fn installed_backend(_engine: &CpuEngine) -> Option<BackendSpec> {
+    None
 }
 
 /// The direction of one execution.
@@ -339,15 +397,9 @@ struct LocalExecInner {
 }
 
 impl LocalExec {
-    /// Builds the plan's private engine with unlimited buffer retention.
-    ///
-    /// The backend drops a released buffer above its retention cap and
-    /// allocates it again on the next call, and its 100 MiB default is below
-    /// what a large local stage asks for, so the cap starts at the unlimited
-    /// value. The engine is private and serial and only ever sees this plan's
-    /// shapes, so what it retains is bounded by the plan instead.
-    fn new() -> Self {
-        let mut engine = CpuEngine::serial();
+    /// A local stage can exceed the 100 MiB default pool cap. Keep its scratch
+    /// after warm-up so the next execution does not allocate it again.
+    fn adopt(mut engine: CpuEngine) -> Self {
         engine.set_buffer_pool_limit_bytes(usize::MAX);
         Self {
             inner: Mutex::new(LocalExecInner {
@@ -384,11 +436,15 @@ struct UnifiedCore<const N: usize, const M: usize> {
     transitions: Box<[C2cStageTransition<N, M>]>,
     real: Option<RealBoundary<N, M>>,
     extra_shape: ExtraShape,
-    norm: FftNorm,
+    fft: Option<FftLocal>,
     layout: DistributedLayout,
     descriptor: Box<[u64]>,
     transpose_send_len: usize,
     transpose_receive_len: usize,
+}
+
+struct FftLocal {
+    norm: FftNorm,
     exec: LocalExec,
 }
 
@@ -413,6 +469,12 @@ struct RealBoundary<const N: usize, const M: usize> {
 }
 
 impl<const N: usize, const M: usize> UnifiedCore<N, M> {
+    fn fft(&self) -> &FftLocal {
+        self.fft
+            .as_ref()
+            .expect("spectral route has a local FFT executor")
+    }
+
     fn input_pencil(&self) -> &Arc<Pencil<N, M>> {
         &self.stages[0].input
     }
@@ -459,16 +521,15 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
 /// descriptor first, then agrees the local preparation, so a rank-local
 /// rejection fails on every rank instead of hanging.
 ///
-/// The plan owns the route, the checked transitions, one serial CPU engine and
-/// one local executor. Like the legacy plans it holds MPI communicator handles,
-/// so it is neither `Send` nor `Sync`; execution mutates only the caller's
-/// workspace, destination or carrier.
+/// The plan owns the route, checked transitions, and local execution state.
+/// FFT plans take over the serial CPU engine supplied to `*_with_engine`,
+/// or create their own. A plan is neither `Send` nor `Sync` because it owns
+/// MPI communicator handles. Out-of-place execution does not modify the source.
 ///
-/// Three families are implemented: [`MpiFftPlan::fftn`] builds the complex
-/// plan `Tin = Tout = Complex<R>`, which also runs in place,
-/// [`MpiFftPlan::rfftn`] the real-to-complex plan `Tin = R, Tout = Complex<R>`,
-/// and [`MpiFftPlan::irfftn`] the standalone complex-to-real plan
-/// `Tin = Complex<R>, Tout = R`. The real plans run out of place only.
+/// [`MpiFftPlan::fftn`], [`MpiFftPlan::r2rn`], and [`MpiFftPlan::dhtn`] keep
+/// the element type and can run in place. [`MpiFftPlan::rfftn`] changes real
+/// input to complex output and [`MpiFftPlan::irfftn`] changes complex input to
+/// real output. The type-changing plans run out of place only.
 ///
 /// # Example
 ///
@@ -525,6 +586,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
 pub struct MpiFftPlan<Tin, Tout, const N: usize, const M: usize> {
     core: Arc<UnifiedCore<N, M>>,
     values: PhantomData<fn(Tin) -> Tout>,
+    same_type: Option<Box<same_type::StageFn<Tin, N, M>>>,
 }
 
 /// Reusable storage for out-of-place and in-place execution of one plan.
@@ -536,10 +598,8 @@ pub struct MpiFftPlan<Tin, Tout, const N: usize, const M: usize> {
 /// is accepted by the in-place methods. Constructing several workspaces from
 /// one plan is supported.
 ///
-/// `T` is the complex element type of the route. A real plan's workspace also
-/// names its real element type `R`, so an R2C or standalone C2R plan returns
-/// `MpiFftWorkspace<Complex<R>, N, M, R>`; for a complex plan `R` defaults to
-/// `T`.
+/// For a same-type plan, `T` is the element type and `R` defaults to `T`.
+/// A type-changing plan uses `MpiFftWorkspace<Complex<R>, N, M, R>`.
 pub struct MpiFftWorkspace<T, const N: usize, const M: usize, R = T> {
     core: Arc<UnifiedCore<N, M>>,
     /// Present exactly when the workspace can run out of place.
@@ -607,12 +667,40 @@ impl<T, const N: usize, const M: usize> MpiFftInPlaceArray<T, N, M> {
     }
 }
 
-/// What one constructor's options resolve to before any route is built.
-struct Request<const N: usize> {
-    /// The selected logical axes.
-    mask: [bool; N],
-    /// The real axis and its real length `n`, for a real plan.
-    real: Option<(usize, usize)>,
+#[derive(Clone, Copy)]
+struct RequestedBoundary {
+    orientation: Orientation,
+    axis: usize,
+    n: usize,
+}
+
+enum Request<const N: usize> {
+    Fft {
+        mask: [bool; N],
+        norm: FftNorm,
+        boundary: Option<RequestedBoundary>,
+    },
+    RealSame {
+        axes: [Option<r2r_stage::R2rOp>; N],
+        norm: R2rNorm,
+        value_kind: u64,
+    },
+}
+
+impl<const N: usize> Request<N> {
+    fn axis_mask(&self) -> [bool; N] {
+        match self {
+            Self::Fft { mask, .. } => *mask,
+            Self::RealSame { axes, .. } => (*axes).map(|op| op.is_some()),
+        }
+    }
+
+    fn boundary(&self) -> Option<RequestedBoundary> {
+        match self {
+            Self::Fft { boundary, .. } => *boundary,
+            Self::RealSame { .. } => None,
+        }
+    }
 }
 
 /// Resolves the options of one family against the canonical input shape.
@@ -638,7 +726,11 @@ fn resolve_request<const N: usize>(
         mask[axis] = true;
     }
     let Some(orientation) = orientation else {
-        return Ok(Request { mask, real: None });
+        return Ok(Request::Fft {
+            mask,
+            norm: options.norm,
+            boundary: None,
+        });
     };
     let &axis = listed.last().ok_or(FftError::InvalidDimensions)?;
     let n = match orientation {
@@ -660,9 +752,14 @@ fn resolve_request<const N: usize>(
             n
         }
     };
-    Ok(Request {
+    Ok(Request::Fft {
         mask,
-        real: Some((axis, n)),
+        norm: options.norm,
+        boundary: Some(RequestedBoundary {
+            orientation,
+            axis,
+            n,
+        }),
     })
 }
 
@@ -701,24 +798,18 @@ fn resolve_axes<const N: usize>(axes: &[isize]) -> Result<Vec<usize>, MpiFftErro
 fn descriptor_len<const N: usize, const M: usize>(extra_shape: &ExtraShape) -> Option<usize> {
     N.checked_add(M)?
         .checked_add(1 + extra_shape.dimensions().len())?
-        .checked_add(N + 10)
+        .checked_add(N + 12)
 }
 
-/// Builds the agreed descriptor: shape, grid, extra shape, scalar width, the
-/// resolved axis mask, value kinds, real axis and real length, norm, layout,
-/// backend word and backend revision.
-///
-/// The real length tells apart the two real lengths of one half-spectrum
-/// extent, and a complex plan writes zero for both real words.
+/// Include the real length because one half-spectrum extent admits two real lengths.
 fn build_descriptor<const N: usize, const M: usize>(
     topology: &MpiTopology<M>,
     global_shape: [usize; N],
     extra_shape: &ExtraShape,
     request: &Request<N>,
-    orientation: Option<Orientation>,
-    norm: FftNorm,
     layout: DistributedLayout,
     scalar_width: usize,
+    backend: BackendSpec,
 ) -> Result<Vec<u64>, MpiFftError> {
     let length = descriptor_len::<N, M>(extra_shape).ok_or(FftError::PreparationFailed)?;
     // A rank-local allocation failure here would return before the next
@@ -735,21 +826,43 @@ fn build_descriptor<const N: usize, const M: usize>(
     for &extent in extents {
         descriptor.push(u64::try_from(extent).map_err(|_| FftError::PreparationFailed)?);
     }
-    descriptor.extend(request.mask.iter().map(|&selected| u64::from(selected)));
-    let values = match orientation {
-        None => [VALUE_COMPLEX, VALUE_COMPLEX],
-        Some(Orientation::R2c) => [VALUE_REAL, VALUE_COMPLEX],
-        Some(Orientation::C2r) => [VALUE_COMPLEX, VALUE_REAL],
+    let (axes, values, norm_word) = match request {
+        Request::Fft {
+            mask,
+            norm,
+            boundary,
+        } => {
+            let values = match boundary.map(|boundary| boundary.orientation) {
+                None => [VALUE_COMPLEX, VALUE_COMPLEX],
+                Some(Orientation::R2c) => [VALUE_REAL, VALUE_COMPLEX],
+                Some(Orientation::C2r) => [VALUE_COMPLEX, VALUE_REAL],
+            };
+            ((*mask).map(u64::from), values, norm_word(*norm))
+        }
+        Request::RealSame {
+            axes,
+            norm,
+            value_kind,
+        } => (
+            (*axes).map(|op| match op {
+                None => 0,
+                Some(r2r_stage::R2rOp::R2r(kind)) => 2 + kind as u64,
+                Some(r2r_stage::R2rOp::Dht) => 10,
+            }),
+            [*value_kind; 2],
+            u64::from(*norm == R2rNorm::Inverse),
+        ),
     };
+    descriptor.extend(axes);
     descriptor.extend(values);
-    let (real_axis, real_len) = request.real.unwrap_or((0, 0));
+    let (real_axis, real_len) = request.boundary().map_or((0, 0), |b| (b.axis, b.n));
     for word in [real_axis, real_len] {
         descriptor.push(u64::try_from(word).map_err(|_| FftError::PreparationFailed)?);
     }
-    descriptor.push(norm_word(norm));
+    descriptor.push(norm_word);
     descriptor.push(layout.transpose_method.descriptor_word());
     descriptor.push(u64::from(layout.permute_dims));
-    descriptor.push(BACKEND_CPU);
+    descriptor.extend(backend.words());
     descriptor.push(TENFERRO_REVISION_TAG);
     if descriptor.len() != length {
         return Err(FftError::PreparationFailed.into());
@@ -910,26 +1023,27 @@ fn build_route<const N: usize, const M: usize>(
     topology: &Arc<MpiTopology<M>>,
     global_shape: [usize; N],
     request: &Request<N>,
-    orientation: Option<Orientation>,
     permute_dims: bool,
 ) -> Result<RouteParts<N, M>, MpiFftError> {
+    let mask = request.axis_mask();
     let transverse = |real_axis: Option<usize>| {
-        (0..N).filter(move |&axis| request.mask[axis] && Some(axis) != real_axis)
+        (0..N).filter(move |&axis| mask[axis] && Some(axis) != real_axis)
     };
-    let (orientation, (axis, n)) = match (orientation, request.real) {
-        (None, _) => {
-            let axes: Vec<usize> = transverse(None).collect();
-            let route =
-                build_c2c_route_ordered(Ok(input), topology, global_shape, &axes, permute_dims)?;
-            let initial_target = Arc::clone(&route.stages[0].output);
-            return Ok(RouteParts {
-                route,
-                initial_target,
-                real_pencil: None,
-            });
-        }
-        (Some(orientation), Some(real)) => (orientation, real),
-        (Some(_), None) => return Err(FftError::PreparationFailed.into()),
+    let Some(RequestedBoundary {
+        orientation,
+        axis,
+        n,
+    }) = request.boundary()
+    else {
+        let axes: Vec<usize> = transverse(None).collect();
+        let route =
+            build_c2c_route_ordered(Ok(input), topology, global_shape, &axes, permute_dims)?;
+        let initial_target = Arc::clone(&route.stages[0].output);
+        return Ok(RouteParts {
+            route,
+            initial_target,
+            real_pencil: None,
+        });
     };
     match orientation {
         Orientation::R2c => {
@@ -997,24 +1111,10 @@ fn build_route<const N: usize, const M: usize>(
     }
 }
 
-/// The prepared stages, the real boundary of a real plan, and the warmed
-/// local backend.
-type PreparedStages<const N: usize, const M: usize> = (
-    Box<[UnifiedStage<N, M>]>,
-    Option<RealBoundary<N, M>>,
-    LocalExec,
-);
-
-/// Builds the stages and their folds, checks the real boundary, then warms
-/// the stages on internal buffers.
-fn prepare_stages<R: FftReal, const N: usize, const M: usize>(
+fn prepare_stages<const N: usize, const M: usize>(
     parts: &RouteParts<N, M>,
-    request: &Request<N>,
-    orientation: Option<Orientation>,
     extra_shape: &ExtraShape,
-    norm: FftNorm,
-    warm: Warm<'_, N, M>,
-) -> Result<PreparedStages<N, M>, MpiFftError> {
+) -> Result<Box<[UnifiedStage<N, M>]>, MpiFftError> {
     #[cfg(test)]
     if consume_prepare_failure() {
         return Err(FftError::PreparationFailed.into());
@@ -1044,21 +1144,37 @@ fn prepare_stages<R: FftReal, const N: usize, const M: usize>(
             output: Arc::clone(&route_stage.output),
         });
     }
-    let stages = stages.into_boxed_slice();
-    let real = match orientation {
-        None => None,
-        Some(orientation) => Some(real::prepare_boundary::<R, N, M>(
-            parts,
-            request,
-            orientation,
-            &stages,
-            extra_count,
-            norm,
-        )?),
-    };
-    let exec = LocalExec::new();
-    warm(&exec, &stages, real.as_ref(), norm)?;
-    Ok((stages, real, exec))
+    Ok(stages.into_boxed_slice())
+}
+
+fn build_fft_core<R: FftReal, const N: usize, const M: usize>(
+    input: Arc<Pencil<N, M>>,
+    extra: ExtraShape,
+    options: &FftnOptions,
+    layout: DistributedLayout,
+    orientation: Option<Orientation>,
+    engine: Result<CpuEngine, MpiFftError>,
+    warm: Warm<'_, N, M>,
+) -> Result<UnifiedCore<N, M>, MpiFftError> {
+    build_core::<R, N, M, _>(
+        input,
+        extra,
+        layout,
+        Some(engine),
+        |shape| resolve_request(options, shape, orientation),
+        |_, _, stages, real, engine| {
+            let exec = LocalExec::adopt(engine.expect("FFT plan adopts an engine"));
+            warm(&exec, stages, real, options.norm)?;
+            Ok((
+                Some(FftLocal {
+                    exec,
+                    norm: options.norm,
+                }),
+                (),
+            ))
+        },
+    )
+    .map(|(core, ())| core)
 }
 
 /// Collectively builds the core of one family.
@@ -1066,18 +1182,23 @@ fn prepare_stages<R: FftReal, const N: usize, const M: usize>(
 /// The header is agreed first, then the resolved options, the full
 /// descriptor, the route, and the local preparation under its own operation
 /// word, so a rank-local rejection fails on every rank instead of hanging.
-fn build_core<R: FftReal, const N: usize, const M: usize>(
+fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
     input: Arc<Pencil<N, M>>,
     extra: ExtraShape,
-    options: &FftnOptions,
     layout: DistributedLayout,
-    orientation: Option<Orientation>,
-    warm: Warm<'_, N, M>,
-) -> Result<UnifiedCore<N, M>, MpiFftError> {
+    engine: Option<Result<CpuEngine, MpiFftError>>,
+    resolve: impl FnOnce([usize; N]) -> Result<Request<N>, MpiFftError>,
+    prepare: impl FnOnce(
+        &Request<N>,
+        &RouteParts<N, M>,
+        &[UnifiedStage<N, M>],
+        Option<&RealBoundary<N, M>>,
+        Option<CpuEngine>,
+    ) -> Result<(Option<FftLocal>, Local), MpiFftError>,
+) -> Result<(UnifiedCore<N, M>, Local), MpiFftError> {
     let topology = Arc::clone(input.topology());
     let global_shape = *input.global_shape();
     let communicator = topology.communicator();
-    let norm = options.norm;
 
     let expected_len = descriptor_len::<N, M>(&extra);
     let header = [
@@ -1093,17 +1214,22 @@ fn build_core<R: FftReal, const N: usize, const M: usize>(
         return Err(FftError::CollectiveDescriptorMismatch.into());
     }
 
-    // The caller's options are validated before the descriptor can be built,
-    // so a rank-local rejection is agreed here: the rejecting rank keeps its
-    // own error and the peers return the shared precondition failure instead
-    // of entering a different collective.
-    let resolved = resolve_request::<N>(options, global_shape, orientation);
-    if !collective_valid(communicator, resolved.is_ok()) {
-        return Err(resolved
-            .err()
-            .unwrap_or(FftError::CollectivePreconditionFailed.into()));
-    }
-    let request = resolved.expect("agreed option resolution succeeded");
+    // The caller's options and engine are validated before the descriptor can
+    // be built, so a rank-local rejection is agreed here: the rejecting rank
+    // keeps its own error, including a provider load failure, and the peers
+    // return the shared precondition failure instead of entering a different
+    // collective.
+    let resolved = (|| {
+        let request = resolve(global_shape)?;
+        let engine = engine.transpose()?;
+        let backend = engine
+            .as_ref()
+            .map(classify_engine)
+            .transpose()?
+            .unwrap_or(BackendSpec::CPU);
+        Ok::<_, MpiFftError>((request, engine, backend))
+    })();
+    let (request, engine, backend) = agree_result(communicator, resolved)?;
 
     let descriptor = expected_len.and_then(|_| {
         build_descriptor::<N, M>(
@@ -1111,15 +1237,12 @@ fn build_core<R: FftReal, const N: usize, const M: usize>(
             global_shape,
             &extra,
             &request,
-            orientation,
-            norm,
             layout,
             size_of::<R>(),
+            backend,
         )
         .ok()
     });
-    // The family, the resolved axes, the real axis and length, the norm, the
-    // layout and the backend revision are identical on every rank from here on.
     let descriptor = collective_descriptor(communicator, descriptor, expected_len)?;
 
     let parts = agree_result(
@@ -1129,7 +1252,6 @@ fn build_core<R: FftReal, const N: usize, const M: usize>(
             &topology,
             global_shape,
             &request,
-            orientation,
             layout.permute_dims,
         ),
     )?;
@@ -1148,19 +1270,37 @@ fn build_core<R: FftReal, const N: usize, const M: usize>(
     ) {
         return Err(FftError::CollectiveDescriptorMismatch.into());
     }
-    let prepared = prepare_stages::<R, N, M>(&parts, &request, orientation, &extra, norm, warm);
-    if !collective_valid(communicator, prepared.is_ok()) {
-        return Err(match prepared {
-            Err(error) => error,
-            Ok(_) => FftError::CollectivePreconditionFailed.into(),
-        });
-    }
-    let (stages, mut real, exec) = prepared.expect("agreed stage preparation succeeded");
+    let prepared = (|| {
+        if matches!(request, Request::RealSame { .. }) && backend != BackendSpec::CPU {
+            return Err(MpiFftError::Unsupported("FFTW for R2R or DHT"));
+        }
+        let stages = prepare_stages(&parts, &extra)?;
+        let real = match &request {
+            Request::Fft {
+                mask,
+                norm,
+                boundary: Some(boundary),
+            } => Some(real::prepare_boundary::<R, N, M>(
+                &parts,
+                *mask,
+                *boundary,
+                &stages,
+                extra.element_count(),
+                *norm,
+            )?),
+            _ => None,
+        };
+        let (fft, local) = prepare(&request, &parts, &stages, real.as_ref(), engine)?;
+        Ok((stages, real, fft, local))
+    })();
+    let (stages, mut real, fft, local) = agree_result(communicator, prepared)?;
 
     // The initial transition of an R2C plan moves real data, so its buffers
     // are the real staging buffers instead of the complex transpose buffers.
     let route = &parts.route;
-    let real_initial = orientation == Some(Orientation::R2c);
+    let real_initial = request
+        .boundary()
+        .is_some_and(|b| b.orientation == Orientation::R2c);
     let first = [
         Arc::clone(&route.stages[0].source),
         Arc::clone(&parts.initial_target),
@@ -1202,19 +1342,21 @@ fn build_core<R: FftReal, const N: usize, const M: usize>(
         0,
     )?;
 
-    Ok(UnifiedCore {
-        stages,
-        initial_transition,
-        transitions: transitions.into_boxed_slice(),
-        real,
-        extra_shape: extra,
-        norm,
-        layout,
-        descriptor: descriptor.into_boxed_slice(),
-        transpose_send_len: transpose_send_len.max(initial_send),
-        transpose_receive_len: transpose_receive_len.max(initial_receive),
-        exec,
-    })
+    Ok((
+        UnifiedCore {
+            stages,
+            initial_transition,
+            transitions: transitions.into_boxed_slice(),
+            real,
+            extra_shape: extra,
+            fft,
+            layout,
+            descriptor: descriptor.into_boxed_slice(),
+            transpose_send_len: transpose_send_len.max(initial_send),
+            transpose_receive_len: transpose_receive_len.max(initial_receive),
+        },
+        local,
+    ))
 }
 
 impl<R: FftReal, const N: usize, const M: usize> MpiFftPlan<Complex<R>, Complex<R>, N, M>
@@ -1222,6 +1364,10 @@ where
     Complex<R>: Equivalence + TensorScalar,
 {
     /// Collectively builds a plan from the backend's n-axis options.
+    ///
+    /// The local stages run on a serial CPU engine this plan owns.
+    /// [`MpiFftPlan::fftn_with_engine`] builds the same plan on an engine the
+    /// caller supplies, including one with an FFTW provider installed.
     ///
     /// [`FftnOptions::axes`] indexes the logical spatial axes `0..N`, where a
     /// negative value counts from `N` and an empty list means every spatial
@@ -1255,514 +1401,55 @@ where
         options: &FftnOptions,
         layout: DistributedLayout,
     ) -> Result<Self, MpiFftError> {
+        Self::fftn_with_engine(input, extra, options, layout, Ok(CpuEngine::serial()))
+    }
+
+    /// Collectively builds a complex plan on the caller's own CPU engine.
+    ///
+    /// The contract is [`MpiFftPlan::fftn`]'s, with the local stages' engine
+    /// chosen by the caller. Pass an engine with tenferro's FFTW provider
+    /// installed to run the stages on FFTW, or a plain
+    /// [`CpuEngine::serial`] for the backend's own kernels. The usual shape of
+    /// the call is
+    /// `Fftw::load(planning, threads).map(|fftw| { let mut engine =
+    /// CpuEngine::serial(); fftw.install(&mut engine); engine })
+    /// .map_err(MpiFftError::from)`, and `Ok(engine)` for an engine that is
+    /// already set up. The argument is a `Result` so that a rank whose provider
+    /// fails to load cannot carry on as a CPU plan while its peers run FFTW.
+    ///
+    /// The plan takes the engine over: it becomes the plan's private local
+    /// engine, its buffer retention is raised to the plan's unlimited setting
+    /// so a warmed stage stays allocation free, and it is dropped with the
+    /// plan. No other plan or caller may use it afterwards.
+    ///
+    /// The engine must be serial, so [`CpuEngine::num_threads`] must be 1: the
+    /// route is rank-local, and the parallel width of a native backend comes
+    /// from the provider's own thread count, not from the engine's pool. The
+    /// provider kind, its planning mode and its thread count are part of the
+    /// agreed descriptor, so ranks that pass differently configured engines
+    /// reject each other with [`FftError::CollectiveDescriptorMismatch`]
+    /// instead of running two backends in one collective.
+    ///
+    /// # Errors
+    ///
+    /// Returns the variants of [`MpiFftPlan::fftn`], the [`MpiFftError`]
+    /// variant that carries this rank's provider load failure (available with
+    /// the `fftw` feature), and [`MpiFftError::Unsupported`] for a non-serial
+    /// engine or an FFT provider this build cannot identify. A rejected engine
+    /// is agreed like a rejected option: the rejecting rank keeps its own error
+    /// and the peers return [`FftError::CollectivePreconditionFailed`]. This
+    /// call is collective.
+    pub fn fftn_with_engine(
+        input: Arc<Pencil<N, M>>,
+        extra: ExtraShape,
+        options: &FftnOptions,
+        layout: DistributedLayout,
+        engine: Result<CpuEngine, MpiFftError>,
+    ) -> Result<Self, MpiFftError> {
         let warm: Warm<'_, N, M> =
             &|exec, stages, _, norm| warm_stages::<R, N, M>(exec, stages, norm);
-        build_core::<R, N, M>(input, extra, options, layout, None, warm).map(Self::from_core)
-    }
-
-    /// Allocates a zero-initialized workspace for in-place and out-of-place
-    /// execution of this plan.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MpiFftError::Fft`] for a failed local layout registration or
-    /// vector allocation. This call is noncollective, so the caller that does
-    /// not handle the error must agree it with its peers before the next
-    /// collective call.
-    pub fn allocate_workspace(&self) -> Result<MpiFftWorkspace<Complex<R>, N, M>, MpiFftError> {
-        let intermediate = ManyPencilArray::from_elem(
-            self.core.pencils()?,
-            0,
-            self.core.extra_shape.clone(),
-            zero_complex::<R>(),
-        )
-        .map_err(map_array)?;
-        self.workspace(Some(intermediate))
-    }
-
-    /// Allocates a zero-initialized workspace for in-place execution only.
-    ///
-    /// An in-place run transforms the carrier, so it never reads the
-    /// out-of-place intermediate and this allocation leaves it out. The
-    /// out-of-place methods reject such a workspace with
-    /// [`FftError::WorkspaceMismatch`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MpiFftError::Fft`] for a failed local vector allocation. This
-    /// call is noncollective, so the caller that does not handle the error must
-    /// agree it with its peers before the next collective call.
-    pub fn allocate_in_place_workspace(
-        &self,
-    ) -> Result<MpiFftWorkspace<Complex<R>, N, M>, MpiFftError> {
-        self.workspace(None)
-    }
-
-    fn workspace(
-        &self,
-        intermediate: Option<ManyPencilArray<Complex<R>, N, M>>,
-    ) -> Result<MpiFftWorkspace<Complex<R>, N, M>, MpiFftError> {
-        Ok(MpiFftWorkspace {
-            core: Arc::clone(&self.core),
-            intermediate,
-            transpose: TransposeWorkspace::from_vecs(
-                initialized_vec(self.core.transpose_send_len, zero_complex::<R>())?,
-                initialized_vec(self.core.transpose_receive_len, zero_complex::<R>())?,
-            ),
-            staging: None,
-            spectrum: None,
-        })
-    }
-
-    /// Allocates a zero-initialized in-place carrier in the input state.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MpiFftError::Fft`] for a failed local layout registration or
-    /// vector allocation. This call is noncollective, so the caller that does
-    /// not handle the error must agree it with its peers before the next
-    /// collective call.
-    pub fn allocate_in_place(&self) -> Result<MpiFftInPlaceArray<Complex<R>, N, M>, MpiFftError> {
-        let array = ManyPencilArray::from_elem(
-            self.core.pencils()?,
-            0,
-            self.core.extra_shape.clone(),
-            zero_complex::<R>(),
-        )
-        .map_err(map_array)?;
-        Ok(MpiFftInPlaceArray {
-            core: Arc::clone(&self.core),
-            array,
-            state: CarrierState::Input,
-        })
-    }
-
-    /// Runs the forward transform from `src` into `dst`.
-    ///
-    /// The plan's [`FftNorm`] selects the normalization: `Backward` (the
-    /// default) leaves this transform unnormalized, `Forward` divides by the
-    /// transform lengths, and `Ortho` applies the reciprocal square root.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FftError::CollectiveDescriptorMismatch`] when the ranks pass
-    /// different run options, [`FftError::InputLayoutMismatch`],
-    /// [`FftError::OutputLayoutMismatch`], [`FftError::ExtraShapeMismatch`],
-    /// [`FftError::WorkspaceMismatch`] or [`FftError::WorkspaceTooSmall`] for a
-    /// rejected call, and [`MpiFftError::Unsupported`] for a non-default run
-    /// option. A local stage that fails returns that rank's own
-    /// [`MpiFftError::Backend`] or [`FftError`] while every other rank returns
-    /// [`FftError::CollectivePreconditionFailed`], and `dst` is unspecified on
-    /// every rank. A transition failure is agreed by the transport, so every
-    /// rank returns an error at once, though the variant can differ between
-    /// ranks, and `dst` is unspecified too. A transition failure takes priority
-    /// over a local stage failure saved earlier in the run. This call is
-    /// collective.
-    pub fn forward_into(
-        &self,
-        src: &PencilArray<Complex<R>, N, M>,
-        dst: &mut PencilArray<Complex<R>, N, M>,
-        ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-        run: &MpiFftRunOptions,
-    ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-        self.execute_into(RunDirection::Forward, src, dst, ws, *run)
-    }
-
-    /// Runs the inverse transform from `src` into `dst`.
-    ///
-    /// The plan's [`FftNorm`] selects the normalization: `Backward` (the
-    /// default) divides by the transform lengths, `Forward` leaves this
-    /// transform unnormalized, and `Ortho` applies the reciprocal square root.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same variants as [`MpiFftPlan::forward_into`], with `dst`
-    /// unspecified on every rank once a local stage or a transition fails. This
-    /// call is collective.
-    pub fn inverse_into(
-        &self,
-        src: &PencilArray<Complex<R>, N, M>,
-        dst: &mut PencilArray<Complex<R>, N, M>,
-        ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-        run: &MpiFftRunOptions,
-    ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-        self.execute_into(RunDirection::Inverse, src, dst, ws, *run)
-    }
-
-    /// Runs the forward transform inside `carrier`.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use mpi::traits::*;
-    /// use pencil_array::{ExtraShape, MpiTopology, Pencil};
-    /// use pencil_fft::{Complex, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions};
-    ///
-    /// fn main() -> Result<(), Box<dyn std::error::Error>> {
-    ///     let universe = mpi::initialize().expect("MPI must not already be initialized");
-    ///     let world = universe.world();
-    ///     let result = {
-    ///         let world_size = usize::try_from(world.size())?;
-    ///         let topology = MpiTopology::<1>::new(&world, [world_size])?;
-    ///         let input = Pencil::<2, 1>::new_default(topology, [4 * world_size, 4])?;
-    ///         let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
-    ///             input,
-    ///             ExtraShape::scalar(),
-    ///             &FftnOptions::default(),
-    ///             DistributedLayout::default(),
-    ///         )?;
-    ///         let mut carrier = plan.allocate_in_place()?;
-    ///         {
-    ///             let mut view = carrier.view_mut()?;
-    ///             for (index, value) in view.as_mut_slice().iter_mut().enumerate() {
-    ///                 *value = Complex::new(index as f64 + 1.0, 0.0);
-    ///             }
-    ///         }
-    ///         let original = carrier.view()?.as_slice().to_vec();
-    ///         let mut workspace = plan.allocate_in_place_workspace()?;
-    ///         let run = MpiFftRunOptions::default();
-    ///         plan.forward_in_place(&mut carrier, &mut workspace, &run)?;
-    ///         plan.inverse_in_place(&mut carrier, &mut workspace, &run)?;
-    ///         for (actual, expected) in carrier.view()?.as_slice().iter().zip(&original) {
-    ///             assert!((actual.re - expected.re).abs() < 1e-9);
-    ///             assert!((actual.im - expected.im).abs() < 1e-9);
-    ///         }
-    ///         Ok::<(), Box<dyn std::error::Error>>(())
-    ///     };
-    ///     result
-    /// }
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MpiFftError::InvalidCarrierState`] when the carrier holds the
-    /// other endpoint layout or is poisoned, [`FftError::WorkspaceMismatch`],
-    /// [`FftError::ExtraShapeMismatch`] or [`FftError::WorkspaceTooSmall`] for a
-    /// rejected workspace, [`FftError::CollectiveDescriptorMismatch`] when the
-    /// ranks pass different run options, and [`MpiFftError::Unsupported`] for a
-    /// non-default run option. A preflight rejection leaves the carrier
-    /// unchanged. A failure after the preflight leaves it poisoned on every
-    /// rank: a local stage failure returns that rank's own error while every
-    /// other rank returns [`FftError::CollectivePreconditionFailed`]. A
-    /// transition failure is already agreed by the transport, so every rank
-    /// returns an error, though the variant can differ between ranks, and it
-    /// takes priority over a saved local stage failure. This call is
-    /// collective.
-    pub fn forward_in_place(
-        &self,
-        carrier: &mut MpiFftInPlaceArray<Complex<R>, N, M>,
-        ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-        run: &MpiFftRunOptions,
-    ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-        self.execute_in_place(RunDirection::Forward, carrier, ws, *run)
-    }
-
-    /// Runs the inverse transform inside `carrier`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same variants as [`MpiFftPlan::forward_in_place`]. A
-    /// preflight rejection leaves the carrier unchanged, and a failure after the
-    /// preflight leaves it poisoned on every rank. This call is collective.
-    pub fn inverse_in_place(
-        &self,
-        carrier: &mut MpiFftInPlaceArray<Complex<R>, N, M>,
-        ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-        run: &MpiFftRunOptions,
-    ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-        self.execute_in_place(RunDirection::Inverse, carrier, ws, *run)
-    }
-
-    fn execute_into(
-        &self,
-        direction: RunDirection,
-        src: &PencilArray<Complex<R>, N, M>,
-        dst: &mut PencilArray<Complex<R>, N, M>,
-        ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-        run: MpiFftRunOptions,
-    ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-        let communicator = self.core.input_pencil().topology().communicator();
-        agree_run(communicator, &self.core, direction.operation(false), run)?;
-        run.validate()?;
-        let preflight = preflight_out_of_place(&self.core, direction, src, dst, ws);
-        if !collective_valid(communicator, preflight.is_ok()) {
-            return Err(preflight
-                .err()
-                .unwrap_or(FftError::CollectivePreconditionFailed.into()));
-        }
-
-        let mut outcome = StageOutcome::default();
-        let transitions = match direction {
-            RunDirection::Forward => self.execute_forward(&mut outcome, src, dst, ws),
-            RunDirection::Inverse => self.execute_reverse(&mut outcome, direction, src, dst, ws),
-        };
-        // A transition error is agreed inside the transport, so every rank
-        // returns an error here at once, possibly a different variant per rank,
-        // without the closing agreement and ahead of any saved stage failure.
-        // A local stage failure is rank-local, so that path still runs every
-        // transition and agrees its outcome below.
-        transitions?;
-        // Reached only when every transition succeeded. The one agreement after
-        // the last transition: a rank whose local stage failed reports its
-        // error here instead of leaving its peers in the next collective, and
-        // the peers report the shared failure.
-        outcome.finish(communicator)?;
-        Ok(MpiFftRunReport::default())
-    }
-
-    fn execute_in_place(
-        &self,
-        direction: RunDirection,
-        carrier: &mut MpiFftInPlaceArray<Complex<R>, N, M>,
-        ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-        run: MpiFftRunOptions,
-    ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-        let communicator = self.core.input_pencil().topology().communicator();
-        agree_run(communicator, &self.core, direction.operation(true), run)?;
-        run.validate()?;
-        let preflight = self.preflight_in_place(direction, carrier, ws);
-        if !collective_valid(communicator, preflight.is_ok()) {
-            return Err(preflight
-                .err()
-                .unwrap_or(FftError::CollectivePreconditionFailed.into()));
-        }
-
-        let target = match direction {
-            RunDirection::Forward => CarrierState::Output,
-            RunDirection::Inverse => CarrierState::Input,
-        };
-        carrier.state = CarrierState::Poisoned;
-        let mut outcome = StageOutcome::default();
-        let transitions = match direction {
-            RunDirection::Forward => self.run_forward_in_place(&mut outcome, carrier, ws),
-            RunDirection::Inverse => {
-                self.run_reverse_in_place(&mut outcome, direction, carrier, ws)
-            }
-        };
-        // A transition error is agreed inside the transport, so every rank
-        // returns an error here at once, possibly a different variant per rank,
-        // without the closing agreement and ahead of any saved stage failure,
-        // leaving the carrier poisoned. A local stage failure is agreed below,
-        // once every transition succeeded.
-        transitions?;
-        // The carrier commits only after the agreement, so one rank's failure
-        // leaves it poisoned on every rank instead of half transformed.
-        outcome.finish(communicator)?;
-        carrier.state = target;
-        Ok(MpiFftRunReport::default())
-    }
-
-    fn execute_forward(
-        &self,
-        outcome: &mut StageOutcome,
-        src: &PencilArray<Complex<R>, N, M>,
-        dst: &mut PencilArray<Complex<R>, N, M>,
-        ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-    ) -> Result<(), MpiFftError> {
-        let core = &self.core;
-        // The agreed preflight requires the intermediate, so its absence is an
-        // internal invariant rather than a rank-local error after the agreement.
-        let intermediate = ws
-            .intermediate
-            .as_mut()
-            .expect("the agreed out-of-place preflight requires an intermediate");
-        let transpose = &mut ws.transpose;
-        outcome.local(|| copy_into(intermediate, &core.stages[0].input, src.as_slice()));
-
-        if !matches!(core.initial_transition.forward, C2cTransition::Identity) {
-            execute_transition_timed(
-                &core.initial_transition.forward,
-                intermediate,
-                transpose,
-                None,
-                0,
-            )?;
-        }
-        outcome.local(|| core.stage_on(&core.stages[0], RunDirection::Forward, intermediate));
-
-        let last = core.stages.len() - 1;
-        for (index, transition) in core.transitions.iter().enumerate() {
-            execute_transition_timed(&transition.forward, intermediate, transpose, None, index)?;
-            let stage = &core.stages[index + 1];
-            if index + 1 == last {
-                outcome.local(|| {
-                    let active = intermediate.active_view().map_err(map_array)?;
-                    stage_into(
-                        &core.exec,
-                        stage,
-                        RunDirection::Forward,
-                        core.norm,
-                        active.as_slice(),
-                        dst.as_mut_slice(),
-                    )
-                });
-            } else {
-                outcome.local(|| core.stage_on(stage, RunDirection::Forward, intermediate));
-            }
-        }
-        if last == 0 {
-            outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
-        }
-        Ok(())
-    }
-
-    fn execute_reverse(
-        &self,
-        outcome: &mut StageOutcome,
-        direction: RunDirection,
-        src: &PencilArray<Complex<R>, N, M>,
-        dst: &mut PencilArray<Complex<R>, N, M>,
-        ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-    ) -> Result<(), MpiFftError> {
-        let core = &self.core;
-        // The agreed preflight requires the intermediate, so its absence is an
-        // internal invariant rather than a rank-local error after the agreement.
-        let intermediate = ws
-            .intermediate
-            .as_mut()
-            .expect("the agreed out-of-place preflight requires an intermediate");
-        let transpose = &mut ws.transpose;
-        let last = core.stages.len() - 1;
-        let stage = &core.stages[last];
-        outcome.local(|| {
-            write_stage_and_commit_layout(intermediate, &stage.output, |target| {
-                stage_into(
-                    &core.exec,
-                    stage,
-                    direction,
-                    core.norm,
-                    src.as_slice(),
-                    target,
-                )
-            })
-        });
-
-        for index in (0..core.transitions.len()).rev() {
-            execute_transition_timed(
-                &core.transitions[index].backward,
-                intermediate,
-                transpose,
-                None,
-                index,
-            )?;
-            outcome.local(|| core.stage_on(&core.stages[index], direction, intermediate));
-        }
-        if !matches!(core.initial_transition.backward, C2cTransition::Identity) {
-            execute_transition_timed(
-                &core.initial_transition.backward,
-                intermediate,
-                transpose,
-                None,
-                0,
-            )?;
-        }
-        outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
-        Ok(())
-    }
-
-    fn run_forward_in_place(
-        &self,
-        outcome: &mut StageOutcome,
-        carrier: &mut MpiFftInPlaceArray<Complex<R>, N, M>,
-        ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-    ) -> Result<(), MpiFftError> {
-        let core = &self.core;
-        let transpose = &mut ws.transpose;
-        if !matches!(core.initial_transition.forward, C2cTransition::Identity) {
-            execute_transition_timed(
-                &core.initial_transition.forward,
-                &mut carrier.array,
-                transpose,
-                None,
-                0,
-            )?;
-        }
-        outcome.local(|| core.stage_on(&core.stages[0], RunDirection::Forward, &mut carrier.array));
-        for (index, transition) in core.transitions.iter().enumerate() {
-            execute_transition_timed(
-                &transition.forward,
-                &mut carrier.array,
-                transpose,
-                None,
-                index,
-            )?;
-            outcome.local(|| {
-                core.stage_on(
-                    &core.stages[index + 1],
-                    RunDirection::Forward,
-                    &mut carrier.array,
-                )
-            });
-        }
-        Ok(())
-    }
-
-    fn run_reverse_in_place(
-        &self,
-        outcome: &mut StageOutcome,
-        direction: RunDirection,
-        carrier: &mut MpiFftInPlaceArray<Complex<R>, N, M>,
-        ws: &mut MpiFftWorkspace<Complex<R>, N, M>,
-    ) -> Result<(), MpiFftError> {
-        let core = &self.core;
-        let transpose = &mut ws.transpose;
-        let last = core.stages.len() - 1;
-        outcome.local(|| core.stage_on(&core.stages[last], direction, &mut carrier.array));
-        for index in (0..core.transitions.len()).rev() {
-            execute_transition_timed(
-                &core.transitions[index].backward,
-                &mut carrier.array,
-                transpose,
-                None,
-                index,
-            )?;
-            outcome.local(|| core.stage_on(&core.stages[index], direction, &mut carrier.array));
-        }
-        if !matches!(core.initial_transition.backward, C2cTransition::Identity) {
-            execute_transition_timed(
-                &core.initial_transition.backward,
-                &mut carrier.array,
-                transpose,
-                None,
-                0,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn preflight_in_place(
-        &self,
-        direction: RunDirection,
-        carrier: &MpiFftInPlaceArray<Complex<R>, N, M>,
-        ws: &MpiFftWorkspace<Complex<R>, N, M>,
-    ) -> Result<(), MpiFftError> {
-        let core = &self.core;
-        if !Arc::ptr_eq(&carrier.core, core) || !Arc::ptr_eq(&ws.core, core) {
-            return Err(FftError::WorkspaceMismatch.into());
-        }
-        let expected_state = match direction {
-            RunDirection::Forward => CarrierState::Input,
-            RunDirection::Inverse => CarrierState::Output,
-        };
-        if carrier.state != expected_state {
-            return Err(MpiFftError::InvalidCarrierState);
-        }
-        if carrier.array.extra_shape() != &core.extra_shape {
-            return Err(FftError::ExtraShapeMismatch.into());
-        }
-        let expected_pencil = match direction {
-            RunDirection::Forward => core.input_pencil(),
-            RunDirection::Inverse => core.output_pencil(),
-        };
-        let active = carrier.array.active_pencil().map_err(map_array)?;
-        if !active.same_layout(expected_pencil.as_ref()) {
-            return Err(MpiFftError::InvalidCarrierState);
-        }
-        validate_transpose_lengths(
-            &ws.transpose,
-            core.transpose_send_len,
-            core.transpose_receive_len,
-        )
+        build_fft_core::<R, N, M>(input, extra, options, layout, None, engine, warm)
+            .map(|core| Self::from_core(core).with_stage(same_type::c2c::<R, N, M>))
     }
 }
 
@@ -1775,6 +1462,7 @@ impl<Tin, Tout, const N: usize, const M: usize> MpiFftPlan<Tin, Tout, N, M> {
         Self {
             core,
             values: PhantomData,
+            same_type: None,
         }
     }
 
@@ -1933,13 +1621,8 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         Complex<R>: TensorScalar,
     {
         let mut active = intermediate.active_view_mut().map_err(map_array)?;
-        stage_in_place(
-            &self.exec,
-            stage,
-            direction,
-            self.norm,
-            active.as_mut_slice(),
-        )
+        let fft = self.fft();
+        stage_in_place(&fft.exec, stage, direction, fft.norm, active.as_mut_slice())
     }
 }
 
@@ -2035,7 +1718,10 @@ fn consume_stage_failure() -> bool {
     STAGE_FAILURE.with(|slot| slot.replace(false))
 }
 
+mod r2r_stage;
 mod real;
+mod real_same;
+mod same_type;
 
 #[cfg(test)]
 #[path = "unified/tests.rs"]

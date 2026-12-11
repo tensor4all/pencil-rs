@@ -316,3 +316,37 @@ with `mpiexec --oversubscribe`, `--test-threads=1`, debug profile.
 
 Formal reference: `spec/PencilSpec/R2cNd.lean` states the R2C/C2R guarantees of
 the model. It is not a proof of this Rust implementation.
+
+## Third slice: FFTW selection and same-type real transforms
+
+Pin `71a5317` includes tenferro-rs #3046's installed-provider query. Keep the
+four-argument FFT constructors and add explicit engine-taking variants. The
+`Result<CpuEngine, MpiFftError>` argument lets a rank enter the collective with
+its typed load error instead of returning early while its peers plan. The
+plan agrees the provider kind, planning mode, and requested thread count
+before preparation. Warm-up and execution use the same engine. Keep legacy
+native planning in separate processes because both wrappers use FFTW's
+process-wide planner thread setting.
+
+The same-type route walk serves C2C, R2R, and DHT. It keeps one transition
+and error-agreement implementation. The local C2C stage calls tenferro-fft.
+The R2R and DHT stages reuse the existing CPU line kernels with shared
+scratch sized to the largest stage. A rank with strided storage gathers one
+line at a time. There is no extra full-array buffer. Leave native R2R and DHT
+to E2, so the explicit engine variants reject an FFTW provider during
+construction. No mixed transform family is added.
+
+The resolved descriptor includes each axis's operation, so spelling an axis
+with a negative index does not alter agreement. For R2R, kinds follow the
+caller's axis list before the route sorts by logical axis. The inverse method
+uses paired kinds. `R2rNorm` has tenferro's scale-only meaning and affects
+both directions. R2R and DHT share the same-type carrier's commit after the
+final stage agreement.
+
+The short local checks use the existing direct cosine, sine, and Hartley
+oracles. The native suite runs its engine path in a separate MPI binary from
+the legacy native wrappers. Allocation checks compare first and later calls
+with zero-extent controls; they measure caller-thread Rust allocations, not
+MPI's or FFTW's internal allocations. The T0 runtime and live-byte gates are
+still part of the fourth slice. The Lean and TLC models do not prove these
+Rust execution paths.

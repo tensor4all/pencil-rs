@@ -42,9 +42,9 @@ pencil-fftw = { version = "0.1.0", path = "../pencil-fftw", optional = true }
 # Pinned by revision: tenferro-fft 0.13.0 (crates.io) lacks the in-place C2C API
 # and the 1-axis borrowed-view executor this crate needs, so the unified
 # distributed API is unpublishable until tenferro 0.14 is released.
-tenferro-fft = { git = "https://github.com/tensor4all/tenferro-rs", rev = "7dda5ce75f6db16535470b4d9257fa7ee669485b", default-features = false, optional = true }
-tenferro-cpu = { git = "https://github.com/tensor4all/tenferro-rs", rev = "7dda5ce75f6db16535470b4d9257fa7ee669485b", default-features = false, optional = true }
-tenferro-tensor = { git = "https://github.com/tensor4all/tenferro-rs", rev = "7dda5ce75f6db16535470b4d9257fa7ee669485b", default-features = false, optional = true }
+tenferro-fft = { git = "https://github.com/tensor4all/tenferro-rs", rev = "71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a", default-features = false, optional = true }
+tenferro-cpu = { git = "https://github.com/tensor4all/tenferro-rs", rev = "71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a", default-features = false, optional = true }
+tenferro-tensor = { git = "https://github.com/tensor4all/tenferro-rs", rev = "71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a", default-features = false, optional = true }
 
 [[test]]
 name = "distributed_c2c"
@@ -65,6 +65,11 @@ required-features = ["distributed"]
 name = "distributed_unified_no_alloc"
 path = "tests/distributed_unified_no_alloc.rs"
 required-features = ["distributed"]
+
+[[test]]
+name = "distributed_unified_fftw"
+path = "tests/distributed_unified_fftw.rs"
+required-features = ["system", "fftw"]
 
 [[test]]
 name = "distributed_r2r"

@@ -33,10 +33,10 @@ fn backend_error_keeps_its_source() {
 
 /// The plan-owned engine retains without a cap, so a stage larger than the
 /// backend's 100 MiB default keeps its pooled scratch instead of allocating it
-/// again on every execution.
+/// again on every execution. This holds for the caller's adopted engine too.
 #[test]
 fn plan_engine_retains_every_pooled_buffer() {
-    let exec = LocalExec::new();
+    let exec = LocalExec::adopt(tenferro_cpu::CpuEngine::serial());
     assert_eq!(
         exec.with(|_, engine| engine.buffer_pool_limit_bytes()),
         usize::MAX
@@ -90,6 +90,36 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
             Err(error) => panic!("unexpected preparation error: {error}"),
         }
 
+        // A non-serial engine is rejected as an unsupported backend on the rank
+        // that passes it, and agreed as the shared precondition failure on its
+        // peers. Only that rank builds the pool, and only two workers.
+        let engine: Result<tenferro_cpu::CpuEngine, MpiFftError> = if rank == 0 {
+            let pool = tenferro_cpu::Pool::builder()
+                .threads(2)
+                .build()
+                .expect("two-worker pool");
+            Ok(tenferro_cpu::CpuEngine::new(pool))
+        } else {
+            Ok(tenferro_cpu::CpuEngine::serial())
+        };
+        match MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn_with_engine(
+            Pencil::new_default(Arc::clone(&topology), shape).expect("pencil"),
+            extra.clone(),
+            &options,
+            DistributedLayout::default(),
+            engine,
+        ) {
+            Ok(_) => panic!("a non-serial engine was accepted"),
+            Err(MpiFftError::Unsupported(message)) => {
+                assert_eq!(rank, 0, "only the pool rank keeps the local rejection");
+                assert_eq!(message, "a multi-threaded CpuEngine");
+            }
+            Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed)) => {
+                assert_ne!(rank, 0, "peers see the collective precondition failure");
+            }
+            Err(error) => panic!("unexpected engine rejection: {error}"),
+        }
+
         // A repeated axis, an out-of-range axis and a cropped transform are
         // rejected identically on every rank.
         assert!(matches!(
@@ -135,6 +165,7 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         // above the backend's 100 MiB default is never dropped on release.
         assert_eq!(
             plan.core
+                .fft()
                 .exec
                 .with(|_, engine| engine.buffer_pool_limit_bytes()),
             usize::MAX,

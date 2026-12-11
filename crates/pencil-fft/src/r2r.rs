@@ -770,7 +770,7 @@ impl<T: R2rScalar> LocalR2rPlan<T> {
         )
     }
 
-    fn execute_out_of_place(
+    pub(crate) fn execute_out_of_place(
         &self,
         kind: R2rKind,
         scale: Option<T::Real>,
@@ -792,7 +792,7 @@ impl<T: R2rScalar> LocalR2rPlan<T> {
         )
     }
 
-    fn execute_in_place(
+    pub(crate) fn execute_in_place(
         &self,
         kind: R2rKind,
         scale: Option<T::Real>,
@@ -812,7 +812,7 @@ impl<T: R2rScalar> LocalR2rPlan<T> {
         )
     }
 
-    fn normalization_scale(&self) -> T::Real {
+    pub(crate) fn normalization_scale(&self) -> T::Real {
         T::Real::one()
             / T::Real::from_usize(self.normalization_factor)
                 .expect("f32 and f64 can represent every validated normalization factor")

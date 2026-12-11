@@ -11,13 +11,15 @@ backend is MPI-free and needs neither native FFTW nor Julia.
   [Choosing the MPI backend](https://github.com/tensor4all/pencil-rs#choosing-the-mpi-backend); there is no `runtime` backend yet.
 - `distributed`: the MPI API itself; it does not select a backend, so use `system`.
   It also adds the optional `tenferro-fft`, `tenferro-cpu` and `tenferro-tensor`
-  git dependencies pinned at revision `7dda5ce`. The published `tenferro-fft`
+  git dependencies pinned at revision `71a5317`. The published `tenferro-fft`
   0.13.0 lacks the in-place C2C entry points and the borrowed-view 1-axis
   executor this crate uses, so `distributed` cannot be published until tenferro
   0.14 is released; a git revision is unpublishable on crates.io.
 - `fftw`: exposes explicit native FFTW constructors through `pencil-fftw`.
   Enabling it does not switch the default provider, and it enables
-  `tenferro-fft/fftw` only when `distributed` is already on. Explicit FFTW construction
+  `tenferro-fft/fftw` only when `distributed` is already on, which also
+  re-exports the pinned backend's `Fftw` and `FftwPlanning` for the unified
+  plan's `*_with_engine` constructors. Explicit FFTW construction
   requires the separately installed Linux `libfftw3.so.3` (f64) or
   `libfftw3f.so.3` (f32); threaded plans also require the matching thread runtime.
   Loading/planning failures are errors, not silent RustFFT fallback.
@@ -30,11 +32,11 @@ batches, both transports and FFTW, but currently only out-of-place execution
 
 `MpiFftPlan<Tin, Tout, N, M>` is the unified distributed plan that replaces the
 per-family plans over time. It is built once from a canonical input pencil, an
-`ExtraShape`, the local backend's `FftnOptions` and a `DistributedLayout` by
-`fftn` (complex), `rfftn` (real to complex) or `irfftn` (standalone complex to
-real), and it executes through `forward_into`/`inverse_into` with an
-`MpiFftWorkspace` and `MpiFftRunOptions`, returning an `MpiFftRunReport`. `FftNorm` and `FftnOptions`
-are re-exported here, so using the plan needs no direct backend dependency.
+`ExtraShape`, the backend's n-axis options, and a `DistributedLayout`.
+`fftn`, `rfftn`, and `irfftn` take `FftnOptions`. `r2rn` and `dhtn` take
+`R2rnOptions` and `DhtnOptions` respectively. The options and their norms are
+re-exported behind `distributed`. Run `forward_into` or `inverse_into` with
+an `MpiFftWorkspace` and `MpiFftRunOptions`.
 `FftnOptions::axes` indexes the logical spatial axes (`0..N`, negative from `N`,
 empty for all of them, extra axes never selected) and `FftnOptions::norm`
 normalizes each stage in its mathematical direction. With `FftNorm::Forward`,
@@ -53,11 +55,24 @@ or the relative L2 bound. A failure returns `MpiFftError::InvalidSpectrum`
 without changing the real output. An odd length greater than one has no
 constrained final bin. Real plans run out of place only, with
 `MpiFftWorkspace<Complex<R>, N, M, R>`.
-These slices implement complex-to-complex, real-to-complex and standalone
-complex-to-real transforms on the serial CPU backend only: a padded or cropped
-`shape` and any non-default run option return `MpiFftError::Unsupported`. The legacy `C2cPlan`,
-`R2cPlan`, `C2rPlan`, `R2rPlan`, `DhtPlan` and the mixed plans stay unchanged
-until they are removed, so both APIs can be used in one build.
+`r2rn` and `dhtn` support real and complex `f32`/`f64` on the CPU. They accept
+no `shape` and do not mix transform families. `r2rn` takes one DCT/DST kind
+for every selected axis, or one per listed axis in that order. For an explicit
+kind, use `tenferro_fft::R2rKind` from the same pin, rather than the legacy
+`pencil_fft::R2rKind`. Inverse selects paired kinds. DHT is self-paired.
+`R2rNorm::None` leaves both directions unscaled. `R2rNorm::Inverse` scales both
+by the reciprocal of the product of their logical transform lengths.
+
+`fftn_with_engine`, `rfftn_with_engine`, and `irfftn_with_engine` take a
+`Result<CpuEngine, MpiFftError>`. Install `Fftw` on a serial `CpuEngine` to run
+on native FFTW, and pass a load failure as `Err` rather than exiting before
+peers enter construction. All ranks agree the provider kind, planning mode,
+and requested FFTW thread count. Native `Fftw` needs both precisions, and
+multiple threads need FFTW 3.3.9 or later with its thread runtime. Do not mix
+native planning through `Fftw` and `pencil-fftw` in one process.
+`r2rn_with_engine` and `dhtn_with_engine` reject FFTW during construction.
+Any non-default run option returns `MpiFftError::Unsupported`. The legacy
+plan families remain available.
 
 **Column-major contract:** `pencil-array`, the distributed C2C selected-axis
 route, the four distributed real families, and the mixed-axis plans use the
