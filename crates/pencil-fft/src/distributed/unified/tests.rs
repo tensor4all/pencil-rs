@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use mpi::topology::Communicator;
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
@@ -507,10 +507,9 @@ fn overlap_runs_the_next_stage_inside_the_transport(
             pencil_array::TransposeTiming::default(),
             "an overlapped transition reports no phase timings"
         );
-        assert!(
-            overlapped_timing.stages[0].transpose > Duration::ZERO,
-            "an overlapped transition is still timed"
-        );
+        let slot = overlapped_timing.stages[0];
+        assert_eq!(slot.total, slot.fft + slot.transpose);
+        assert!(slot.total <= overlapped_timing.total);
     }
 
     // The injected panic fires only in a stage that runs inside a transport

@@ -84,7 +84,6 @@ const TENFERRO_REVISION_TAG: u64 = 0x71a5_317c_bf79_b8ce;
 /// payload communication, so ranks that pass different options fail together
 /// instead of hanging.
 ///
-/// `timing` and `overlap` are supported.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MpiFftRunOptions {
@@ -98,12 +97,9 @@ pub struct MpiFftRunOptions {
     /// the descriptor agreement, the preflight, the copies and the closing
     /// agreement. The timing of a call is never reduced across ranks.
     ///
-    /// A slot's `transpose` time of a transition run under [`Self::overlap`]
-    /// excludes the overlapped local stage, which is reported in the same
-    /// slot's `fft` instead, so no work is counted twice. The transport's
-    /// point-to-point callback API reports no per-phase communication timings,
-    /// so that transition adds nothing to the slot's `communication`;
-    /// a non-overlapped transition of the same slot still does.
+    /// With [`Self::overlap`], `transpose` excludes the callback's FFT time.
+    /// That time goes in the FFT stage's slot. An overlapped transition adds
+    /// no per-phase durations to `communication`.
     ///
     /// A run without timing reads no clock and reports `None`.
     pub timing: bool,
@@ -111,11 +107,10 @@ pub struct MpiFftRunOptions {
     /// precedes it: after the receive is unpacked and before the sends are
     /// waited for.
     ///
-    /// Every transition of a point-to-point route overlaps, and a route whose
-    /// transitions are local-only, whose plan has one rank, or whose last
-    /// transition has no following local stage runs those steps one after the
-    /// other as usual. In-place runs reject this option, because their carrier
-    /// is the buffer the transport itself is writing.
+    /// Only out-of-place runs of point-to-point plans accept this option.
+    /// Local transitions and transitions without a following FFT stay
+    /// sequential. The complex-to-real boundary waits until after the
+    /// collective spectrum check, so it does not overlap.
     pub overlap: bool,
 }
 

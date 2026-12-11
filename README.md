@@ -145,28 +145,19 @@ own operation word, so a rank-local rejection fails on every rank instead of
 hanging; every execution re-agrees the descriptor plus the run options before
 the first write.
 
-`MpiFftRunOptions::overlap` runs the next local stage inside the point-to-point
-transition that precedes it: after the received payload is unpacked into the
-destination layout and before the sends are waited for. Every point-to-point
-transition of the route overlaps, so a complex plan overlaps its initial
-transition with stage 0 and each later transition with the stage that follows
-it, and a real plan overlaps the transverse complex stages. The final split
-write of a same-type forward stays a read from the transition's buffer into the
-caller's output, the R2C boundary runs inside the real staging transition's
-callback, and a complex-to-real boundary stays after the spectrum check. A route
-whose transitions are local-only, a plan with one rank, and a transition with no
-following local stage run their steps one after the other. The option is
-rejected with `MpiFftError::Unsupported` before any write on an in-place run and
-on a plan whose transitions are not point-to-point. A local stage failure is
-saved and agreed at the end of the run, so the intermediate still commits its
-new layout on every rank; a local stage that panics inside the callback makes
-the peers return `MpiFftError::PeerPanicked` after their sends are drained, and
-the workspace of that run is not reusable. Under `timing`, an overlapped slot
-reports the stage in `fft` and the transition's wall time without that stage in
-`transpose`, so no work is counted twice, and it adds nothing to
-`communication` because the callback transport API reports no per-phase
-timings. The local
-stage folds the buffer into `[leading, line, trailing]` in column-major
+`MpiFftRunOptions::overlap` runs eligible local stages after point-to-point
+receive unpacking and before the send wait. The real-to-complex stage can
+run in this callback. The complex-to-real stage waits until after the
+collective spectrum check. Local transitions and transitions without a
+following FFT stay sequential. In-place and Alltoallv runs reject overlap
+before writing. Stage errors retain the collective error contract. If a
+callback panics, the transport drains sends before the origin unwinds and
+peers return `MpiFftError::PeerPanicked`. Use a new workspace after that panic.
+When timing is enabled, `transpose` excludes the callback's FFT time. The
+FFT time goes in the FFT stage's slot. The callback transport reports no
+per-phase `communication` times for that transition.
+
+The local stage folds the buffer into `[leading, line, trailing]` in column-major
 order. The FFT families warm tenferro's local kernels on plan-owned buffers.
 R2R and DHT reuse pencil-fft's CPU kernels and one set of line scratch buffers.
 The allocation tests compare the first and later calls with a zero-extent
