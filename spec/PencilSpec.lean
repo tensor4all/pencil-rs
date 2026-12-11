@@ -8,3 +8,4 @@ import PencilSpec.TransposeExchange
 import PencilSpec.Reductions.DhtViaC2c
 import PencilSpec.Reductions.R2rViaC2c
 import PencilSpec.RegionWalk
+import PencilSpec.Preflight
