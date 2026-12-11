@@ -31,6 +31,13 @@ const LAYOUT_COLUMN_MAJOR: u64 = 0x434d_0001;
 const OP_PREPARE: u64 = 0x3601;
 const OP_APPLY: u64 = 0x3602;
 
+#[cfg(test)]
+crate::protocol_tests::pin_protocol! {
+    2;
+    OP_PREPARE = 0x3601,
+    OP_APPLY = 0x3602,
+}
+
 /// Errors returned while preparing or applying a [`SpatialRemapPlan`].
 #[derive(Debug, Error)]
 pub enum SpatialRemapError {

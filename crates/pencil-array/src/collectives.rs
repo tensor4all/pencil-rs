@@ -66,6 +66,33 @@ const INVALID_WORD: u64 = u64::MAX;
 const GATHER_SEED_TAG: mpi::Tag = 0x4741;
 const GATHER_PAYLOAD_TAG: mpi::Tag = 0x4742;
 
+#[cfg(test)]
+crate::protocol_tests::pin_protocol! {
+    4;
+    OP_GLOBAL_SUM = 0x4152_0001,
+    OP_GLOBAL_MIN = 0x4152_0002,
+    OP_GLOBAL_MAX = 0x4152_0003,
+    OP_L2_NORM = 0x4152_0004,
+    OP_ANY = 0x4152_0005,
+    OP_ALL = 0x4152_0006,
+    OP_ANY_BY = 0x4152_0007,
+    OP_ALL_BY = 0x4152_0008,
+    OP_SUM_BY = 0x4152_0009,
+    OP_NORM_BY = 0x4152_000a,
+    OP_GATHER = 0x4152_000b,
+    OP_MAPPED_MIN = 0x4152_000c,
+    OP_MAPPED_MAX = 0x4152_000d,
+    OP_ZIP_SUM_BY = 0x4152_000e,
+    OP_ZIP_NORM_BY = 0x4152_000f,
+    OP_SUM_MANY = 0x4152_0010,
+    OP_NORM_MANY = 0x4152_0011,
+    OP_MIN_MANY = 0x4152_0012,
+    OP_MAX_MANY = 0x4152_0013,
+    OP_MAP_REDUCE2 = 0x4d52_3201,
+    OP_MAP_REDUCE3 = 0x4d52_3301,
+    OP_MAP_REDUCE_MANY = 0x4d52_4d01,
+}
+
 mod sealed {
     pub trait Scalar {}
     pub trait Ordered {}
@@ -2898,6 +2925,13 @@ fn unpack_block<T, const N: usize, const M: usize>(
 mod tests {
     use super::{NormState, advance_coordinates};
     use num_complex::Complex64;
+
+    #[test]
+    fn gather_tags_are_distinct() {
+        assert_eq!(super::GATHER_SEED_TAG, 0x4741);
+        assert_eq!(super::GATHER_PAYLOAD_TAG, 0x4742);
+        assert_ne!(super::GATHER_SEED_TAG, super::GATHER_PAYLOAD_TAG);
+    }
 
     fn norm_state_value(state: &NormState) -> f64 {
         state.scale * state.ssq.sqrt()
