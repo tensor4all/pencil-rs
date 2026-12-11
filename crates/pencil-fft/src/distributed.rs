@@ -4149,7 +4149,7 @@ fn execute_transition_timed<T: Equivalence + Copy + Clone, const N: usize, const
     mut report: Option<&mut TransformTiming<N>>,
     stage_index: usize,
 ) -> Result<(), FftError> {
-    let started = Instant::now();
+    let started = report.as_ref().map(|_| Instant::now());
     let result = match transition {
         C2cTransition::Identity => Ok(None),
         C2cTransition::Local(plan) => {
@@ -4190,7 +4190,7 @@ fn execute_transition_timed<T: Equivalence + Copy + Clone, const N: usize, const
         timing.stages[stage_index].communication.total += phases.total;
     }
     let result = result.map(|_| ());
-    if let Some(timing) = report {
+    if let (Some(timing), Some(started)) = (report, started) {
         timing.stages[stage_index].transpose += started.elapsed();
         timing.stages[stage_index].transition_calls += 1;
         timing.stages[stage_index].total =
