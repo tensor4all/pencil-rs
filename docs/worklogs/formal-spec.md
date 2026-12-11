@@ -101,6 +101,20 @@
     an empty local box, one rank, and loss of injectivity when `sign = 0`.
     In an isolated copy, making the end of the search interval inclusive
     broke `partitionOwnerAux_sound`.
+  - Spatial remap exchange (issue #266, Wave 1 Step B-2).
+    `ValidPartition.flat` connects checked prefix displacements to the
+    existing `PeerSlot` bijection and bounds every logical access. The
+    source and destination use the same Cartesian rank enumeration.
+    `Routes.ofPermutation` retains the order within each owner segment.
+    `received_request_total` equates incoming request counts with the
+    source length. `received_request_offset` decodes the source coordinate,
+    proves that the incoming request belongs to the receiving rank, and
+    gives its physical reply offset. `unpack_once` and `unpack_pencil_value`
+    prove exactly one write of the intended affine source value at each
+    destination offset and extra index. Zero extra elements omit payload
+    slots, not spatial requests. Forcing every reply to use ordinal zero
+    broke `unpack_value` in an isolated copy. The in-tree two-slot example
+    shows that reversing a segment can change the destination value.
   - Value-level transpose correctness (issue #257). The local transpose proves
     the storage offset is a bijection from the local box onto
     `0 ..< local_len` (`off_bijOn`), that `logical_offsets`'s destination map is
@@ -201,11 +215,12 @@
   and permutation on every rank, and assumes the exchange completes. A rank
   with a different topology, an MPI failure, a panic or a lost process is
   outside the model and remains covered by the Rust tests.
-- **Spatial remap arithmetic**: `partitionOwner` follows the Rust search
-  over natural numbers. The model does not check machine sizes or MPI
-  `Count` conversions. `affineAxis_i128_bounds` covers the normalized sum
-  under the explicit `u64` extent bound. Descriptor agreement, requests,
-  and payload writes are separate from the arithmetic proof.
+- **Spatial remap assumptions**: The arithmetic proof assumes a `u64`
+  extent bound for the normalized `i128` sum. Request and reply proofs
+  use validated layouts and counts, a Cartesian rank/coordinate bijection,
+  an owner-monotone route permutation, and order-preserving MPI copies.
+  They do not verify descriptor agreement, allocation, `usize` or MPI
+  `Count` conversions, runtime datatypes, or MPI implementation behavior.
 - **No mechanical Rust-to-spec link**: Correspondence between the Lean/TLA+
   definitions and Rust code (`crates/pencil-array`, `crates/pencil-fft`) is
   maintained by review and tests, not by code extraction or refinement proofs.
