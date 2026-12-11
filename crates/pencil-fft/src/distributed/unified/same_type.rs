@@ -29,13 +29,12 @@ where
     Complex<R>: TensorScalar,
 {
     let stage = &core.stages[index];
+    let fft = core.fft();
     match buffers {
         StageBuffers::Split(src, dst) => {
-            stage_into(&core.exec, stage, direction, core.norm, src, dst)
+            stage_into(&fft.exec, stage, direction, fft.norm, src, dst)
         }
-        StageBuffers::InPlace(data) => {
-            stage_in_place(&core.exec, stage, direction, core.norm, data)
-        }
+        StageBuffers::InPlace(data) => stage_in_place(&fft.exec, stage, direction, fft.norm, data),
     }
 }
 
@@ -162,8 +161,9 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     /// [`FftError::WorkspaceMismatch`] or [`FftError::WorkspaceTooSmall`] for a
     /// rejected call, and [`MpiFftError::Unsupported`] for a non-default run
     /// option. A local stage that fails returns that rank's own
-    /// [`MpiFftError::Backend`] or [`FftError`] while every other rank returns
-    /// [`FftError::CollectivePreconditionFailed`], and `dst` is unspecified on
+    /// [`MpiFftError::Backend`], [`MpiFftError::LocalR2r`], or [`FftError`].
+    /// Every other rank returns [`FftError::CollectivePreconditionFailed`],
+    /// and `dst` is unspecified on
     /// every rank. A transition failure is agreed by the transport, so every
     /// rank returns an error at once, though the variant can differ between
     /// ranks, and `dst` is unspecified too. A transition failure takes priority

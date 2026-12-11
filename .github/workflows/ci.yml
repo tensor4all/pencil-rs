@@ -329,6 +329,10 @@ jobs:
                 --profile ci --locked distributed_c2r_fftw_one_mpi_binary -- --exact --ignored --nocapture --test-threads=1
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \
+              cargo test -p pencil-fft --features system,fftw --test distributed_unified_fftw \
+                --profile ci --locked distributed_unified_fftw_one_mpi_binary -- --exact --ignored --nocapture --test-threads=1
+            run_one timeout --kill-after=5s 240s \
+              mpiexec --oversubscribe -n "$n" \
               cargo test -p pencil-fft --features system --test distributed_r2r \
                 --profile ci --locked distributed_r2r_oracle_matrix_and_negative_contracts -- \
                 --exact --nocapture --test-threads=1

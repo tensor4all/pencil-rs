@@ -587,7 +587,7 @@ pub use unified::{
 // dependency. The backend's real-to-real kinds stay unexported because they
 // collide with this crate's own kinds until the two are unified.
 pub use tenferro_cpu::CpuEngine;
-pub use tenferro_fft::{FftNorm, FftnOptions};
+pub use tenferro_fft::{DhtnOptions, FftNorm, FftnOptions, R2rNorm, R2rnOptions};
 // The caller-supplied native provider of the unified plan, re-exported for the
 // same reason. The legacy `FftwError` re-exported at the crate root stays the
 // one the legacy plans return.

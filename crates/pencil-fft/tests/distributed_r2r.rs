@@ -1,3 +1,6 @@
+#[path = "distributed_r2r/unified.rs"]
+mod unified;
+
 use std::{fmt::Debug, sync::Arc};
 
 use mpi::{
@@ -491,7 +494,7 @@ fn fill_view<T: TestValue, const N: usize, const M: usize>(
 fn assert_close_component(actual: f64, expected: f64, tolerance: (f64, f64), label: &str) {
     let bound = tolerance.0 + tolerance.1 * actual.abs().max(expected.abs());
     assert!(
-        (actual - expected).abs() <= bound,
+        actual.is_finite() && (actual - expected).abs() <= bound,
         "{label}: actual={actual:.17e} expected={expected:.17e} bound={bound:.3e}"
     );
 }
@@ -1767,4 +1770,5 @@ fn distributed_r2r_oracle_matrix_and_negative_contracts() {
     let topology_2d = MpiTopology::<2>::new(&world, grid).unwrap();
     positive_cases(&world, &topology_1d, &topology_2d);
     negative_cases(&world, &topology_1d, &topology_2d);
+    unified::check(&topology_1d);
 }

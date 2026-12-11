@@ -73,25 +73,31 @@ output reduces the selected reduction axis to `n/2+1`.
 ## Unified distributed FFT plan
 
 `MpiFftPlan<Tin, Tout, N, M>` is the unified distributed plan that replaces the
-per-family legacy plans over time. One collective constructor per family takes
-the canonical input pencil, the exact `ExtraShape`, the local backend's n-axis
-options and the `DistributedLayout` policy: `fftn` builds the complex plan
-(`Tin = Tout = Complex<R>`), `rfftn` the real-to-complex plan
-(`Tin = R, Tout = Complex<R>`) and `irfftn` the standalone complex-to-real plan
-(`Tin = Complex<R>, Tout = R`). The tested forms are the round-trip examples on
-`MpiFftPlan`, `MpiFftPlan::forward_in_place` and `MpiFftPlan::rfftn` and the
-constant-output example on `MpiFftPlan::irfftn`, run under `mpiexec`: build the
-plan from the input pencil, allocate the workspace with `allocate_workspace`
-(or `allocate_in_place_workspace` for a carrier), then run
+per-family legacy plans over time. The collective constructors take the
+canonical input pencil, the exact `ExtraShape`, the backend's n-axis options,
+and `DistributedLayout`. Use `fftn` for complex-to-complex, `rfftn` for
+real-to-complex, and `irfftn` for standalone complex-to-real. Use `r2rn` for
+separable cosine or sine transforms and `dhtn` for the separable Hartley
+transform. A plan does not mix transform families. Allocate the workspace with
+`allocate_workspace`, or `allocate_in_place_workspace` for a carrier. Then run
 `forward_into`/`inverse_into` or `forward_in_place`/`inverse_in_place`.
 
-`pencil-fft` re-exports `FftNorm` and `FftnOptions` behind `distributed`, so a
-caller needs no direct dependency on the local backend; the backend's
-real-to-real kinds are not re-exported because they collide with this crate's
-own kinds. `FftnOptions::axes` indexes the logical spatial axes `0..N`, where a
-negative value counts from `N` and an empty list means every spatial axis, as in
-the backend's NumPy default. Extra axes are never transformed. A repeated or
-out-of-range axis is an error. `fftn` and `rfftn` require `shape = None`.
+`pencil-fft` re-exports `FftNorm`, `FftnOptions`, `R2rNorm`, `R2rnOptions`, and
+`DhtnOptions` behind `distributed`. Axis lists index the logical spatial axes
+`0..N`. A negative value counts from `N`, an empty list selects every spatial
+axis, and extra axes are never transformed. A repeated or out-of-range axis is
+an error. Only `irfftn` accepts `shape`.
+
+`r2rn` and `dhtn` keep the element type. They support real and complex
+`f32`/`f64` on the CPU. `r2rn` uses one kind for all selected axes or one kind
+per listed axis in that order. Its default is DCT-II. To name other kinds,
+use `tenferro_fft::R2rKind` from the same pinned revision. The crate does not
+re-export that kind because its legacy `R2rKind` has the same name.
+`inverse_into` applies the paired kind for DCT or DST, and the same transform
+for DHT. `R2rNorm::None` (default) leaves both directions unscaled and
+`R2rNorm::Inverse` scales both by the reciprocal of the product of the logical
+DFT lengths. The per-axis length is `2(n - 1)` for DCT-I, `2(n + 1)` for DST-I,
+`2n` for the other cosine or sine kinds, and `n` for DHT.
 
 `FftnOptions::norm` applies to each selected axis in the mathematical transform
 direction. `Backward` divides the positive-sign transform by the product of
@@ -132,17 +138,14 @@ own operation word, so a rank-local rejection fails on every rank instead of
 hanging; every execution re-agrees the descriptor plus the run options before
 the first write.
 
-These slices implement complex-to-complex, real-to-complex and standalone
-complex-to-real transforms on one serial CPU engine per plan; any non-default
-`MpiFftRunOptions` returns
-`MpiFftError::Unsupported`. Local stages call `tenferro-fft` on a compact
-column-major rank-3 fold of the local buffer, so view metadata stays inline
-regardless of the logical rank. The constructor warms the local stages on
-plan-owned buffers. The allocation suite compares warmed calls with a
-zero-extent control, including at logical rank 9 and real length 1. The
-length-one warm-up uses a length-four transform first because the pinned
-backend's buffer pool drops released buffers of capacity one. The legacy
-plan families coexist with the unified plan.
+A non-default `MpiFftRunOptions` returns `MpiFftError::Unsupported`. The local
+stage folds the buffer into `[leading, line, trailing]` in column-major
+order. The FFT families warm tenferro's local kernels on plan-owned buffers.
+R2R and DHT reuse pencil-fft's CPU kernels and one set of line scratch buffers.
+The allocation tests compare the first and later calls with a zero-extent
+control, including at logical rank 9 and real length 1. For real length 1,
+construction first warms a length-four transform. The backend's pool does not
+retain released buffers of capacity one. The legacy plans remain available.
 
 `fftn`, `rfftn` and `irfftn` build the plan's own engine. `fftn_with_engine`,
 `rfftn_with_engine` and `irfftn_with_engine` take the caller's instead, as a
@@ -158,9 +161,14 @@ with `MpiFftError::Unsupported`. The provider kind, its planning mode and its
 thread count are agreed in the descriptor, so ranks that pass differently
 configured engines fail with `FftError::CollectiveDescriptorMismatch`, and a
 rank whose provider load failed keeps its own `MpiFftError::Fftw` while its
-peers return `FftError::CollectivePreconditionFailed`. The `pencil-fftw`
-constructors and their `FftwError` are unchanged, and the mixed-axis and
-R2R/DHT plans stay on the plan-owned engine.
+peers return `FftError::CollectivePreconditionFailed`. Pass the `Result` to the
+constructor rather than returning early on this rank. `Fftw::load` needs both
+native precisions. A requested thread count above one needs FFTW 3.3.9 or
+later with the thread runtime. Do not mix native planning through `Fftw` and
+`pencil-fftw` in one process. Run native comparisons in separate MPI processes.
+`r2rn_with_engine` and `dhtn_with_engine` reject an FFTW provider with
+`MpiFftError::Unsupported` until the R2R/DHT backend switches to tenferro.
+The legacy constructors and their `FftwError` stay unchanged.
 
 The local backend is pinned by git revision (`tenferro-fft`, `tenferro-cpu`,
 `tenferro-tensor` at `71a5317`) because the published `tenferro-fft` 0.13.0

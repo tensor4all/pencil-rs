@@ -165,6 +165,7 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         // above the backend's 100 MiB default is never dropped on release.
         assert_eq!(
             plan.core
+                .fft()
                 .exec
                 .with(|_, engine| engine.buffer_pool_limit_bytes()),
             usize::MAX,

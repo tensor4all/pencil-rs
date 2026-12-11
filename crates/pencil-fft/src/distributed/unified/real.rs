@@ -24,9 +24,9 @@ use tenferro_tensor::{Dest, TensorScalar, TypedTensorView, TypedTensorViewMut, T
 
 use super::{
     Fold, LocalExec, MpiFftError, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace,
-    Orientation, RealBoundary, RealStaging, Request, RouteParts, RunDirection, StageOutcome,
-    UnifiedCore, UnifiedStage, Warm, agree_run, build_core, copy_into, copy_out, map_array,
-    map_backend, preflight_out_of_place, stage_in_place, stage_into, stage_options,
+    Orientation, RealBoundary, RealStaging, RequestedBoundary, RouteParts, RunDirection,
+    StageOutcome, UnifiedCore, UnifiedStage, Warm, agree_run, build_fft_core, copy_into, copy_out,
+    map_array, map_backend, preflight_out_of_place, stage_in_place, stage_into, stage_options,
     validate_transpose_lengths, write_stage_and_commit_layout,
 };
 use crate::distributed::r2c::{
@@ -66,14 +66,17 @@ impl<const N: usize, const M: usize> RealBoundary<N, M> {
 /// the line: `n` on the real side and `n / 2 + 1` on the complex side.
 pub(super) fn prepare_boundary<R: FftReal, const N: usize, const M: usize>(
     parts: &RouteParts<N, M>,
-    request: &Request<N>,
-    orientation: Orientation,
+    mask: [bool; N],
+    RequestedBoundary {
+        orientation,
+        axis,
+        n,
+    }: RequestedBoundary,
     stages: &[UnifiedStage<N, M>],
     extra_count: usize,
     norm: FftNorm,
 ) -> Result<RealBoundary<N, M>, MpiFftError> {
     let failed = || MpiFftError::from(FftError::PreparationFailed);
-    let (axis, n) = request.real.ok_or_else(failed)?;
     let pencil = parts.real_pencil.clone().ok_or_else(failed)?;
     let index = orientation.boundary(stages.len());
     let complex = &stages[index];
@@ -97,11 +100,11 @@ pub(super) fn prepare_boundary<R: FftReal, const N: usize, const M: usize>(
     // absolute bound grow with the transverse depth, and the absolute bound
     // follows the actual normalization of the transverse inverse stages.
     let shape = *pencil.global_shape();
-    let selection = AxisSelection { mask: request.mask };
+    let selection = AxisSelection { mask };
     let (relative, inverse_absolute) =
         endpoint_tolerances::<R>(normalization_depth(shape, selection, axis));
     let transverse = (0..N)
-        .filter(|&other| other != axis && request.mask[other])
+        .filter(|&other| other != axis && mask[other])
         .map(|other| shape[other] as f64)
         .product::<f64>();
     let absolute = match norm {
@@ -425,7 +428,14 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                     view.as_slice()
                 }
             };
-            boundary_rfft(&self.exec, real, boundary, self.norm, source, target)
+            boundary_rfft(
+                &self.fft().exec,
+                real,
+                boundary,
+                self.fft().norm,
+                source,
+                target,
+            )
         };
         if last == 0 {
             outcome.local(|| rfft(dst.as_mut_slice()));
@@ -439,10 +449,10 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                 outcome.local(|| {
                     let active = intermediate.active_view().map_err(map_array)?;
                     stage_into(
-                        &self.exec,
+                        &self.fft().exec,
                         stage,
                         RunDirection::Forward,
-                        self.norm,
+                        self.fft().norm,
                         active.as_slice(),
                         dst.as_mut_slice(),
                     )
@@ -486,10 +496,10 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             outcome.local(|| {
                 write_stage_and_commit_layout(intermediate, &stage.output, |target| {
                     stage_into(
-                        &self.exec,
+                        &self.fft().exec,
                         stage,
                         RunDirection::Inverse,
-                        self.norm,
+                        self.fft().norm,
                         src.as_slice(),
                         target,
                     )
@@ -528,10 +538,10 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         match staging.as_mut() {
             None => outcome.local(|| {
                 boundary_irfft(
-                    &self.exec,
+                    &self.fft().exec,
                     real,
                     boundary,
-                    self.norm,
+                    self.fft().norm,
                     source,
                     dst.as_mut_slice(),
                 )
@@ -542,7 +552,14 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                         &mut staging.intermediate,
                         &real.pencil,
                         |target| {
-                            boundary_irfft(&self.exec, real, boundary, self.norm, source, target)
+                            boundary_irfft(
+                                &self.fft().exec,
+                                real,
+                                boundary,
+                                self.fft().norm,
+                                source,
+                                target,
+                            )
                         },
                     )
                 });
@@ -610,10 +627,10 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let source = data.expect("the agreed spectrum check read the boundary view");
         outcome.local(|| {
             boundary_irfft(
-                &self.exec,
+                &self.fft().exec,
                 real,
                 &self.stages[last],
-                self.norm,
+                self.fft().norm,
                 source,
                 dst.as_mut_slice(),
             )
@@ -647,10 +664,10 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         outcome.local(|| {
             write_stage_and_commit_layout(intermediate, &boundary.output, |target| {
                 boundary_rfft(
-                    &self.exec,
+                    &self.fft().exec,
                     real,
                     boundary,
-                    self.norm,
+                    self.fft().norm,
                     src.as_slice(),
                     target,
                 )
@@ -823,7 +840,7 @@ where
     Complex<R>: TensorScalar,
 {
     let warm: Warm<'_, N, M> = &warm_real::<R, N, M>;
-    build_core::<R, N, M>(
+    build_fft_core::<R, N, M>(
         input,
         extra,
         options,

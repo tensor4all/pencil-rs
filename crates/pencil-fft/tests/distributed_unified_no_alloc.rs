@@ -15,8 +15,8 @@ use std::sync::Arc;
 use mpi::topology::Communicator;
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::{
-    Complex, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions, MpiFftWorkspace,
-    TransposeMethod,
+    Complex, DhtnOptions, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions,
+    MpiFftWorkspace, R2rnOptions, TransposeMethod,
 };
 
 thread_local! {
@@ -237,6 +237,64 @@ fn real_cases(world: &mpi::topology::SimpleCommunicator) {
     }
 }
 
+fn real_same_counts(
+    world: &mpi::topology::SimpleCommunicator,
+    dht: bool,
+    batches: usize,
+) -> [[usize; 4]; 2] {
+    let ranks = usize::try_from(world.size()).unwrap();
+    let topology = MpiTopology::<1>::new(world, [ranks]).unwrap();
+    let input = Pencil::new_default(topology, [3, 4, 2 * ranks]).unwrap();
+    let extra = ExtraShape::new(vec![1, 1, 1, 1, 1, batches]).unwrap();
+    let layout = DistributedLayout {
+        permute_dims: false,
+        ..DistributedLayout::default()
+    };
+    let plan = if dht {
+        MpiFftPlan::<f64, f64, 3, 1>::dhtn(
+            input,
+            extra.clone(),
+            &DhtnOptions::default().axes(vec![1]),
+            layout,
+        )
+    } else {
+        MpiFftPlan::<f64, f64, 3, 1>::r2rn(
+            input,
+            extra.clone(),
+            &R2rnOptions::default().axes(vec![1]),
+            layout,
+        )
+    }
+    .unwrap();
+    let src = PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), 1.0).unwrap();
+    let mut dst = PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), 0.0).unwrap();
+    let mut back = PencilArray::from_elem(plan.input_pencil().clone(), extra, 0.0).unwrap();
+    let mut ws = plan.allocate_workspace().unwrap();
+    let mut carrier = plan.allocate_in_place().unwrap();
+    carrier
+        .view_mut()
+        .unwrap()
+        .as_mut_slice()
+        .copy_from_slice(src.as_slice());
+    let run = MpiFftRunOptions::default();
+    std::array::from_fn(|_| {
+        [
+            measure(|| {
+                plan.forward_into(&src, &mut dst, &mut ws, &run).unwrap();
+            }),
+            measure(|| {
+                plan.inverse_into(&dst, &mut back, &mut ws, &run).unwrap();
+            }),
+            measure(|| {
+                plan.forward_in_place(&mut carrier, &mut ws, &run).unwrap();
+            }),
+            measure(|| {
+                plan.inverse_in_place(&mut carrier, &mut ws, &run).unwrap();
+            }),
+        ]
+    })
+}
+
 #[test]
 fn distributed_unified_no_alloc_one_mpi_binary() {
     let universe = mpi::initialize().expect("MPI initialization failed");
@@ -307,6 +365,14 @@ fn distributed_unified_no_alloc_one_mpi_binary() {
             "the steady-state count depends on the logical rank"
         );
         real_cases(&world);
+        for dht in [false, true] {
+            let counts = real_same_counts(&world, dht, 2);
+            let empty = real_same_counts(&world, dht, 0);
+            assert_eq!(
+                counts, empty,
+                "R2R/DHT strided local stage allocated (DHT={dht})"
+            );
+        }
     }
     drop(universe);
 }

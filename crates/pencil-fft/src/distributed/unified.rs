@@ -1,28 +1,6 @@
-//! The unified distributed plan: one plan type, one collective constructor per
-//! transform family and one per-axis transform specification.
-//!
-//! Complex-to-complex, real-to-complex and standalone complex-to-real
-//! transforms are implemented on a serial CPU engine the plan owns, which is
-//! the caller's own engine when a `*_with_engine` constructor supplies one;
-//! the real families live in the private `real` module. Every family reuses
-//! the legacy route, the checked transitions and the
-//! agreement helpers unchanged, so the transport, the failure contract and the
-//! collective behaviour are the ones the legacy plans already have. Every
-//! local stage calls `tenferro-fft` on a compact column-major rank-3 fold of
-//! the local buffer; the fold is built from the pencil permutation, so building
-//! it allocates nothing and it stays inline when the logical rank exceeds the
-//! backend metadata rank.
-//!
-//! The plan takes the backend's n-axis options at construction. Their `axes`
-//! index the logical spatial axes (`0..N`, negative from `N`, empty for all of
-//! them) and their `norm` selects the normalization of every stage, so the
-//! product of the per-stage factors is the total: `Backward` leaves the forward
-//! transform unnormalized and divides the inverse by the transform lengths,
-//! `Forward` divides the forward transform and leaves the inverse unnormalized,
-//! and `Ortho` applies the reciprocal square root to both.
-//! [`pencil_fft::FftNorm`](crate::FftNorm) and
-//! [`pencil_fft::FftnOptions`](crate::FftnOptions) are re-exported, so a caller
-//! needs no direct backend dependency.
+//! The unified distributed plan. Every family shares the checked route and
+//! rank agreement. The FFT families use tenferro-fft; R2R and DHT use the
+//! crate's local CPU kernels. All stages use a rank-3 column-major fold.
 
 use std::{
     marker::PhantomData,
@@ -36,7 +14,7 @@ use pencil_array::{
     PencilArrayView, PencilArrayViewMut, SpatialAxis, TransposeWorkspace,
 };
 use tenferro_cpu::CpuEngine;
-use tenferro_fft::{FftExecutor, FftNorm, FftOptions, FftnOptions};
+use tenferro_fft::{FftExecutor, FftNorm, FftOptions, FftnOptions, R2rNorm};
 #[cfg(feature = "fftw")]
 use tenferro_fft::{Fftw, FftwPlanning};
 use tenferro_tensor::{
@@ -98,8 +76,6 @@ fn norm_word(norm: FftNorm) -> u64 {
 /// different tenferro revisions reject each other instead of mixing plans.
 const TENFERRO_REVISION_TAG: u64 = 0x71a5_317c_bf79_b8ce;
 
-// Every public item of the distributed API is defined in this file.
-
 /// Per-call options of an out-of-place or in-place execution.
 ///
 /// The options are agreed collectively with the plan descriptor before any
@@ -147,6 +123,19 @@ pub enum MpiFftError {
     /// A shared distributed validation, transition, or agreement failure.
     #[error(transparent)]
     Fft(#[from] FftError),
+
+    /// A local real-to-real or Hartley kernel rejected the request.
+    #[error("distributed local real-to-real stage failed: {0}")]
+    LocalR2r(#[from] crate::LocalR2rError),
+
+    /// A cosine or sine transform needs one kind or one kind per selected axis.
+    #[error("R2rnOptions::kinds has {actual} entries; expected one or {axes}")]
+    InvalidKinds {
+        /// Number of selected spatial axes.
+        axes: usize,
+        /// Number of kinds supplied by the caller.
+        actual: usize,
+    },
 
     /// The requested transform, run option, engine or provider is not
     /// supported by this plan.
@@ -204,7 +193,7 @@ pub enum MpiFftError {
     /// engine argument, so [`std::error::Error::source`] stays the backend's
     /// own load error instead of a copy of its message.
     #[cfg(feature = "fftw")]
-    #[error(transparent)]
+    #[error("FFTW provider setup failed: {0}")]
     Fftw(#[from] tenferro_fft::FftwError),
 }
 
@@ -260,10 +249,9 @@ impl BackendSpec {
 
 /// Classifies the caller's engine, rejecting the ones the plan cannot drive.
 ///
-/// The route is rank-local, so a pooled engine is refused. A provider this
-/// build cannot identify is refused too: the backend would ignore it and
-/// silently run its own kernels, which is the fallback a rank that asked for
-/// FFTW must not get.
+/// The route is rank-local, so the engine must report one worker. Refuse an
+/// unrecognized provider before warm-up, including on empty ranks that never
+/// call the backend.
 fn classify_engine(engine: &CpuEngine) -> Result<BackendSpec, MpiFftError> {
     if engine.num_threads() != 1 {
         return Err(MpiFftError::Unsupported("a multi-threaded CpuEngine"));
@@ -429,8 +417,8 @@ impl LocalExec {
     /// The backend drops a released buffer above its retention cap and
     /// allocates it again on the next call, and its 100 MiB default is below
     /// what a large local stage asks for, so the cap starts at the unlimited
-    /// value. The engine is private and serial and only ever sees this plan's
-    /// shapes, so what it retains is bounded by the plan instead.
+    /// value. The plan owns the serial engine and any buffers it already
+    /// retains. Subsequent allocations come from the plan's own stage shapes.
     fn adopt(mut engine: CpuEngine) -> Self {
         engine.set_buffer_pool_limit_bytes(usize::MAX);
         Self {
@@ -468,11 +456,15 @@ struct UnifiedCore<const N: usize, const M: usize> {
     transitions: Box<[C2cStageTransition<N, M>]>,
     real: Option<RealBoundary<N, M>>,
     extra_shape: ExtraShape,
-    norm: FftNorm,
+    fft: Option<FftLocal>,
     layout: DistributedLayout,
     descriptor: Box<[u64]>,
     transpose_send_len: usize,
     transpose_receive_len: usize,
+}
+
+struct FftLocal {
+    norm: FftNorm,
     exec: LocalExec,
 }
 
@@ -497,6 +489,12 @@ struct RealBoundary<const N: usize, const M: usize> {
 }
 
 impl<const N: usize, const M: usize> UnifiedCore<N, M> {
+    fn fft(&self) -> &FftLocal {
+        self.fft
+            .as_ref()
+            .expect("spectral route has a local FFT executor")
+    }
+
     fn input_pencil(&self) -> &Arc<Pencil<N, M>> {
         &self.stages[0].input
     }
@@ -543,17 +541,15 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
 /// descriptor first, then agrees the local preparation, so a rank-local
 /// rejection fails on every rank instead of hanging.
 ///
-/// The plan owns the route, the checked transitions, one serial CPU engine
-/// (the caller's own, when it supplied one) and one local executor. Like the
-/// legacy plans it holds MPI communicator handles,
-/// so it is neither `Send` nor `Sync`; execution mutates only the caller's
-/// workspace, destination or carrier.
+/// The plan owns the route, checked transitions, and local execution state.
+/// FFT plans take over the serial CPU engine supplied to `*_with_engine`,
+/// or create their own. A plan is neither `Send` nor `Sync` because it owns
+/// MPI communicator handles. Out-of-place execution does not modify the source.
 ///
-/// Three families are implemented: [`MpiFftPlan::fftn`] builds the complex
-/// plan `Tin = Tout = Complex<R>`, which also runs in place,
-/// [`MpiFftPlan::rfftn`] the real-to-complex plan `Tin = R, Tout = Complex<R>`,
-/// and [`MpiFftPlan::irfftn`] the standalone complex-to-real plan
-/// `Tin = Complex<R>, Tout = R`. The real plans run out of place only.
+/// [`MpiFftPlan::fftn`], [`MpiFftPlan::r2rn`], and [`MpiFftPlan::dhtn`] keep
+/// the element type and can run in place. [`MpiFftPlan::rfftn`] changes real
+/// input to complex output and [`MpiFftPlan::irfftn`] changes complex input to
+/// real output. The type-changing plans run out of place only.
 ///
 /// # Example
 ///
@@ -622,10 +618,8 @@ pub struct MpiFftPlan<Tin, Tout, const N: usize, const M: usize> {
 /// is accepted by the in-place methods. Constructing several workspaces from
 /// one plan is supported.
 ///
-/// `T` is the complex element type of the route. A real plan's workspace also
-/// names its real element type `R`, so an R2C or standalone C2R plan returns
-/// `MpiFftWorkspace<Complex<R>, N, M, R>`; for a complex plan `R` defaults to
-/// `T`.
+/// For a same-type plan, `T` is the element type and `R` defaults to `T`.
+/// A type-changing plan uses `MpiFftWorkspace<Complex<R>, N, M, R>`.
 pub struct MpiFftWorkspace<T, const N: usize, const M: usize, R = T> {
     core: Arc<UnifiedCore<N, M>>,
     /// Present exactly when the workspace can run out of place.
@@ -693,12 +687,41 @@ impl<T, const N: usize, const M: usize> MpiFftInPlaceArray<T, N, M> {
     }
 }
 
-/// What one constructor's options resolve to before any route is built.
-struct Request<const N: usize> {
-    /// The selected logical axes.
-    mask: [bool; N],
-    /// The real axis and its real length `n`, for a real plan.
-    real: Option<(usize, usize)>,
+#[derive(Clone, Copy)]
+struct RequestedBoundary {
+    orientation: Orientation,
+    axis: usize,
+    n: usize,
+}
+
+/// The resolved transform and its selected logical spatial axes.
+enum Request<const N: usize> {
+    Fft {
+        mask: [bool; N],
+        norm: FftNorm,
+        boundary: Option<RequestedBoundary>,
+    },
+    RealSame {
+        axes: [Option<r2r_stage::R2rOp>; N],
+        norm: R2rNorm,
+        value_kind: u64,
+    },
+}
+
+impl<const N: usize> Request<N> {
+    fn axis_mask(&self) -> [bool; N] {
+        match self {
+            Self::Fft { mask, .. } => *mask,
+            Self::RealSame { axes, .. } => (*axes).map(|op| op.is_some()),
+        }
+    }
+
+    fn boundary(&self) -> Option<RequestedBoundary> {
+        match self {
+            Self::Fft { boundary, .. } => *boundary,
+            Self::RealSame { .. } => None,
+        }
+    }
 }
 
 /// Resolves the options of one family against the canonical input shape.
@@ -724,7 +747,11 @@ fn resolve_request<const N: usize>(
         mask[axis] = true;
     }
     let Some(orientation) = orientation else {
-        return Ok(Request { mask, real: None });
+        return Ok(Request::Fft {
+            mask,
+            norm: options.norm,
+            boundary: None,
+        });
     };
     let &axis = listed.last().ok_or(FftError::InvalidDimensions)?;
     let n = match orientation {
@@ -746,9 +773,14 @@ fn resolve_request<const N: usize>(
             n
         }
     };
-    Ok(Request {
+    Ok(Request::Fft {
         mask,
-        real: Some((axis, n)),
+        norm: options.norm,
+        boundary: Some(RequestedBoundary {
+            orientation,
+            axis,
+            n,
+        }),
     })
 }
 
@@ -785,7 +817,7 @@ fn resolve_axes<const N: usize>(axes: &[isize]) -> Result<Vec<usize>, MpiFftErro
 }
 
 /// The agreed descriptor length: shape, grid, extra shape and scalar width,
-/// then the resolved axis mask, value kinds, real axis and length, norm,
+/// then the resolved axis operations, value kinds, real axis and length, norm,
 /// layout, and the three backend words with the backend revision.
 fn descriptor_len<const N: usize, const M: usize>(extra_shape: &ExtraShape) -> Option<usize> {
     N.checked_add(M)?
@@ -794,7 +826,7 @@ fn descriptor_len<const N: usize, const M: usize>(extra_shape: &ExtraShape) -> O
 }
 
 /// Builds the agreed descriptor: shape, grid, extra shape, scalar width, the
-/// resolved axis mask, value kinds, real axis and real length, norm, layout,
+/// resolved axis operations, value kinds, real axis and real length, norm, layout,
 /// and the backend kind, its planning mode, its thread count and the backend
 /// revision.
 ///
@@ -805,8 +837,6 @@ fn build_descriptor<const N: usize, const M: usize>(
     global_shape: [usize; N],
     extra_shape: &ExtraShape,
     request: &Request<N>,
-    orientation: Option<Orientation>,
-    norm: FftNorm,
     layout: DistributedLayout,
     scalar_width: usize,
     backend: BackendSpec,
@@ -826,18 +856,36 @@ fn build_descriptor<const N: usize, const M: usize>(
     for &extent in extents {
         descriptor.push(u64::try_from(extent).map_err(|_| FftError::PreparationFailed)?);
     }
-    descriptor.extend(request.mask.iter().map(|&selected| u64::from(selected)));
-    let values = match orientation {
-        None => [VALUE_COMPLEX, VALUE_COMPLEX],
-        Some(Orientation::R2c) => [VALUE_REAL, VALUE_COMPLEX],
-        Some(Orientation::C2r) => [VALUE_COMPLEX, VALUE_REAL],
+    let (axes, values, norm_word) = match request {
+        Request::Fft {
+            mask,
+            norm,
+            boundary,
+        } => {
+            let values = match boundary.map(|boundary| boundary.orientation) {
+                None => [VALUE_COMPLEX, VALUE_COMPLEX],
+                Some(Orientation::R2c) => [VALUE_REAL, VALUE_COMPLEX],
+                Some(Orientation::C2r) => [VALUE_COMPLEX, VALUE_REAL],
+            };
+            ((*mask).map(u64::from), values, norm_word(*norm))
+        }
+        Request::RealSame {
+            axes,
+            norm,
+            value_kind,
+        } => (
+            (*axes).map(|op| op.map_or(0, r2r_stage::R2rOp::descriptor_word)),
+            [*value_kind; 2],
+            u64::from(*norm == R2rNorm::Inverse),
+        ),
     };
+    descriptor.extend(axes);
     descriptor.extend(values);
-    let (real_axis, real_len) = request.real.unwrap_or((0, 0));
+    let (real_axis, real_len) = request.boundary().map_or((0, 0), |b| (b.axis, b.n));
     for word in [real_axis, real_len] {
         descriptor.push(u64::try_from(word).map_err(|_| FftError::PreparationFailed)?);
     }
-    descriptor.push(norm_word(norm));
+    descriptor.push(norm_word);
     descriptor.push(layout.transpose_method.descriptor_word());
     descriptor.push(u64::from(layout.permute_dims));
     descriptor.extend(backend.words());
@@ -1001,26 +1049,27 @@ fn build_route<const N: usize, const M: usize>(
     topology: &Arc<MpiTopology<M>>,
     global_shape: [usize; N],
     request: &Request<N>,
-    orientation: Option<Orientation>,
     permute_dims: bool,
 ) -> Result<RouteParts<N, M>, MpiFftError> {
+    let mask = request.axis_mask();
     let transverse = |real_axis: Option<usize>| {
-        (0..N).filter(move |&axis| request.mask[axis] && Some(axis) != real_axis)
+        (0..N).filter(move |&axis| mask[axis] && Some(axis) != real_axis)
     };
-    let (orientation, (axis, n)) = match (orientation, request.real) {
-        (None, _) => {
-            let axes: Vec<usize> = transverse(None).collect();
-            let route =
-                build_c2c_route_ordered(Ok(input), topology, global_shape, &axes, permute_dims)?;
-            let initial_target = Arc::clone(&route.stages[0].output);
-            return Ok(RouteParts {
-                route,
-                initial_target,
-                real_pencil: None,
-            });
-        }
-        (Some(orientation), Some(real)) => (orientation, real),
-        (Some(_), None) => return Err(FftError::PreparationFailed.into()),
+    let Some(RequestedBoundary {
+        orientation,
+        axis,
+        n,
+    }) = request.boundary()
+    else {
+        let axes: Vec<usize> = transverse(None).collect();
+        let route =
+            build_c2c_route_ordered(Ok(input), topology, global_shape, &axes, permute_dims)?;
+        let initial_target = Arc::clone(&route.stages[0].output);
+        return Ok(RouteParts {
+            route,
+            initial_target,
+            real_pencil: None,
+        });
     };
     match orientation {
         Orientation::R2c => {
@@ -1088,25 +1137,10 @@ fn build_route<const N: usize, const M: usize>(
     }
 }
 
-/// The prepared stages, the real boundary of a real plan, and the warmed
-/// local backend.
-type PreparedStages<const N: usize, const M: usize> = (
-    Box<[UnifiedStage<N, M>]>,
-    Option<RealBoundary<N, M>>,
-    LocalExec,
-);
-
-/// Builds the stages and their folds, checks the real boundary, then warms
-/// the stages on internal buffers.
-fn prepare_stages<R: FftReal, const N: usize, const M: usize>(
+fn prepare_stages<const N: usize, const M: usize>(
     parts: &RouteParts<N, M>,
-    request: &Request<N>,
-    orientation: Option<Orientation>,
     extra_shape: &ExtraShape,
-    norm: FftNorm,
-    engine: CpuEngine,
-    warm: Warm<'_, N, M>,
-) -> Result<PreparedStages<N, M>, MpiFftError> {
+) -> Result<Box<[UnifiedStage<N, M>]>, MpiFftError> {
     #[cfg(test)]
     if consume_prepare_failure() {
         return Err(FftError::PreparationFailed.into());
@@ -1136,29 +1170,10 @@ fn prepare_stages<R: FftReal, const N: usize, const M: usize>(
             output: Arc::clone(&route_stage.output),
         });
     }
-    let stages = stages.into_boxed_slice();
-    let real = match orientation {
-        None => None,
-        Some(orientation) => Some(real::prepare_boundary::<R, N, M>(
-            parts,
-            request,
-            orientation,
-            &stages,
-            extra_count,
-            norm,
-        )?),
-    };
-    let exec = LocalExec::adopt(engine);
-    warm(&exec, &stages, real.as_ref(), norm)?;
-    Ok((stages, real, exec))
+    Ok(stages.into_boxed_slice())
 }
 
-/// Collectively builds the core of one family.
-///
-/// The header is agreed first, then the resolved options, the full
-/// descriptor, the route, and the local preparation under its own operation
-/// word, so a rank-local rejection fails on every rank instead of hanging.
-fn build_core<R: FftReal, const N: usize, const M: usize>(
+fn build_fft_core<R: FftReal, const N: usize, const M: usize>(
     input: Arc<Pencil<N, M>>,
     extra: ExtraShape,
     options: &FftnOptions,
@@ -1167,10 +1182,49 @@ fn build_core<R: FftReal, const N: usize, const M: usize>(
     engine: Result<CpuEngine, MpiFftError>,
     warm: Warm<'_, N, M>,
 ) -> Result<UnifiedCore<N, M>, MpiFftError> {
+    build_core::<R, N, M, _>(
+        input,
+        extra,
+        layout,
+        Some(engine),
+        |shape| resolve_request(options, shape, orientation),
+        |_, _, stages, real, engine| {
+            let exec = LocalExec::adopt(engine.expect("FFT plan adopts an engine"));
+            warm(&exec, stages, real, options.norm)?;
+            Ok((
+                Some(FftLocal {
+                    exec,
+                    norm: options.norm,
+                }),
+                (),
+            ))
+        },
+    )
+    .map(|(core, ())| core)
+}
+
+/// Collectively builds the core of one family.
+///
+/// The header is agreed first, then the resolved options, the full
+/// descriptor, the route, and the local preparation under its own operation
+/// word, so a rank-local rejection fails on every rank instead of hanging.
+fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
+    input: Arc<Pencil<N, M>>,
+    extra: ExtraShape,
+    layout: DistributedLayout,
+    engine: Option<Result<CpuEngine, MpiFftError>>,
+    resolve: impl FnOnce([usize; N]) -> Result<Request<N>, MpiFftError>,
+    prepare: impl FnOnce(
+        &Request<N>,
+        &RouteParts<N, M>,
+        &[UnifiedStage<N, M>],
+        Option<&RealBoundary<N, M>>,
+        Option<CpuEngine>,
+    ) -> Result<(Option<FftLocal>, Local), MpiFftError>,
+) -> Result<(UnifiedCore<N, M>, Local), MpiFftError> {
     let topology = Arc::clone(input.topology());
     let global_shape = *input.global_shape();
     let communicator = topology.communicator();
-    let norm = options.norm;
 
     let expected_len = descriptor_len::<N, M>(&extra);
     let header = [
@@ -1191,17 +1245,17 @@ fn build_core<R: FftReal, const N: usize, const M: usize>(
     // keeps its own error, including a provider load failure, and the peers
     // return the shared precondition failure instead of entering a different
     // collective.
-    let resolved = resolve_request::<N>(options, global_shape, orientation);
-    let adopted = engine.and_then(|engine| classify_engine(&engine).map(|spec| (engine, spec)));
-    if !collective_valid(communicator, resolved.is_ok() && adopted.is_ok()) {
-        return Err(match (resolved, adopted) {
-            (Err(error), _) => error,
-            (Ok(_), Err(error)) => error,
-            (Ok(_), Ok(_)) => FftError::CollectivePreconditionFailed.into(),
-        });
-    }
-    let request = resolved.expect("agreed option resolution succeeded");
-    let (engine, backend) = adopted.expect("agreed backend classification succeeded");
+    let resolved = (|| {
+        let request = resolve(global_shape)?;
+        let engine = engine.transpose()?;
+        let backend = engine
+            .as_ref()
+            .map(classify_engine)
+            .transpose()?
+            .unwrap_or(BackendSpec::CPU);
+        Ok::<_, MpiFftError>((request, engine, backend))
+    })();
+    let (request, engine, backend) = agree_result(communicator, resolved)?;
 
     let descriptor = expected_len.and_then(|_| {
         build_descriptor::<N, M>(
@@ -1209,8 +1263,6 @@ fn build_core<R: FftReal, const N: usize, const M: usize>(
             global_shape,
             &extra,
             &request,
-            orientation,
-            norm,
             layout,
             size_of::<R>(),
             backend,
@@ -1229,7 +1281,6 @@ fn build_core<R: FftReal, const N: usize, const M: usize>(
             &topology,
             global_shape,
             &request,
-            orientation,
             layout.permute_dims,
         ),
     )?;
@@ -1248,20 +1299,37 @@ fn build_core<R: FftReal, const N: usize, const M: usize>(
     ) {
         return Err(FftError::CollectiveDescriptorMismatch.into());
     }
-    let prepared =
-        prepare_stages::<R, N, M>(&parts, &request, orientation, &extra, norm, engine, warm);
-    if !collective_valid(communicator, prepared.is_ok()) {
-        return Err(match prepared {
-            Err(error) => error,
-            Ok(_) => FftError::CollectivePreconditionFailed.into(),
-        });
-    }
-    let (stages, mut real, exec) = prepared.expect("agreed stage preparation succeeded");
+    let prepared = (|| {
+        if matches!(request, Request::RealSame { .. }) && backend != BackendSpec::CPU {
+            return Err(MpiFftError::Unsupported("FFTW for R2R or DHT"));
+        }
+        let stages = prepare_stages(&parts, &extra)?;
+        let real = match &request {
+            Request::Fft {
+                mask,
+                norm,
+                boundary: Some(boundary),
+            } => Some(real::prepare_boundary::<R, N, M>(
+                &parts,
+                *mask,
+                *boundary,
+                &stages,
+                extra.element_count(),
+                *norm,
+            )?),
+            _ => None,
+        };
+        let (fft, local) = prepare(&request, &parts, &stages, real.as_ref(), engine)?;
+        Ok((stages, real, fft, local))
+    })();
+    let (stages, mut real, fft, local) = agree_result(communicator, prepared)?;
 
     // The initial transition of an R2C plan moves real data, so its buffers
     // are the real staging buffers instead of the complex transpose buffers.
     let route = &parts.route;
-    let real_initial = orientation == Some(Orientation::R2c);
+    let real_initial = request
+        .boundary()
+        .is_some_and(|b| b.orientation == Orientation::R2c);
     let first = [
         Arc::clone(&route.stages[0].source),
         Arc::clone(&parts.initial_target),
@@ -1303,19 +1371,21 @@ fn build_core<R: FftReal, const N: usize, const M: usize>(
         0,
     )?;
 
-    Ok(UnifiedCore {
-        stages,
-        initial_transition,
-        transitions: transitions.into_boxed_slice(),
-        real,
-        extra_shape: extra,
-        norm,
-        layout,
-        descriptor: descriptor.into_boxed_slice(),
-        transpose_send_len: transpose_send_len.max(initial_send),
-        transpose_receive_len: transpose_receive_len.max(initial_receive),
-        exec,
-    })
+    Ok((
+        UnifiedCore {
+            stages,
+            initial_transition,
+            transitions: transitions.into_boxed_slice(),
+            real,
+            extra_shape: extra,
+            fft,
+            layout,
+            descriptor: descriptor.into_boxed_slice(),
+            transpose_send_len: transpose_send_len.max(initial_send),
+            transpose_receive_len: transpose_receive_len.max(initial_receive),
+        },
+        local,
+    ))
 }
 
 impl<R: FftReal, const N: usize, const M: usize> MpiFftPlan<Complex<R>, Complex<R>, N, M>
@@ -1407,7 +1477,7 @@ where
     ) -> Result<Self, MpiFftError> {
         let warm: Warm<'_, N, M> =
             &|exec, stages, _, norm| warm_stages::<R, N, M>(exec, stages, norm);
-        build_core::<R, N, M>(input, extra, options, layout, None, engine, warm)
+        build_fft_core::<R, N, M>(input, extra, options, layout, None, engine, warm)
             .map(|core| Self::from_core(core).with_stage(same_type::c2c::<R, N, M>))
     }
 }
@@ -1580,13 +1650,8 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         Complex<R>: TensorScalar,
     {
         let mut active = intermediate.active_view_mut().map_err(map_array)?;
-        stage_in_place(
-            &self.exec,
-            stage,
-            direction,
-            self.norm,
-            active.as_mut_slice(),
-        )
+        let fft = self.fft();
+        stage_in_place(&fft.exec, stage, direction, fft.norm, active.as_mut_slice())
     }
 }
 
@@ -1682,7 +1747,9 @@ fn consume_stage_failure() -> bool {
     STAGE_FAILURE.with(|slot| slot.replace(false))
 }
 
+mod r2r_stage;
 mod real;
+mod real_same;
 mod same_type;
 
 #[cfg(test)]

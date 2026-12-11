@@ -27,8 +27,8 @@ use mpi::collective::CommunicatorCollectives;
 use mpi::topology::{Communicator, SimpleCommunicator};
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::{
-    Complex, CpuEngine, DistributedLayout, FftError, FftnOptions, Fftw, FftwPlanning, MpiFftError,
-    MpiFftPlan, MpiFftRunOptions,
+    Complex, CpuEngine, DhtnOptions, DistributedLayout, FftError, FftnOptions, Fftw, FftwPlanning,
+    MpiFftError, MpiFftPlan, MpiFftRunOptions, R2rnOptions,
 };
 
 thread_local! {
@@ -454,15 +454,55 @@ fn real_cases(world: &SimpleCommunicator) {
     }
 }
 
-/// The plan's first execution allocates exactly like its steady state on the
-/// adopted engine.
-///
-/// The stages are warmed during construction on the engine the plan took over,
-/// so a warm-up on a different engine would show up here as plans and scratch
-/// the first execution has to allocate again.
-fn steady_state_allocation(world: &SimpleCommunicator) {
-    let plan = unified_fftn(world, Ok(fftw_engine(FftwPlanning::Estimate, 1))).expect("FFTW plan");
+fn real32_case(world: &SimpleCommunicator) {
+    let input = Pencil::new_default(topology(world), [4, 2 * ranks(world)]).unwrap();
     let extra = ExtraShape::scalar();
+    let plan = MpiFftPlan::<f32, Complex<f32>, 2, 1>::rfftn_with_engine(
+        input,
+        extra.clone(),
+        &FftnOptions::default().axes(vec![0]),
+        DistributedLayout::default(),
+        Ok(fftw_engine(FftwPlanning::Estimate, 1)),
+    )
+    .unwrap();
+    let src = PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), 1.0).unwrap();
+    let mut spectrum = PencilArray::from_elem(
+        plan.output_pencil().clone(),
+        extra.clone(),
+        Complex::default(),
+    )
+    .unwrap();
+    let mut restored = PencilArray::from_elem(plan.input_pencil().clone(), extra, 0.0).unwrap();
+    let mut ws = plan.allocate_workspace().unwrap();
+    let run = MpiFftRunOptions::default();
+    plan.forward_into(&src, &mut spectrum, &mut ws, &run)
+        .unwrap();
+    let expected = [
+        Complex::new(4.0, 0.0),
+        Complex::default(),
+        Complex::default(),
+    ];
+    let (lines, tail) = spectrum.as_slice().as_chunks::<3>();
+    assert!(!lines.is_empty() && tail.is_empty());
+    for line in lines {
+        assert_complex32_close(line, &expected, 3e-5, "f32 real FFT of a constant");
+    }
+    plan.inverse_into(&spectrum, &mut restored, &mut ws, &run)
+        .unwrap();
+    assert!(restored.as_slice().iter().all(|x| (x - 1.0).abs() < 3e-5));
+}
+
+fn allocation_counts(world: &SimpleCommunicator, batches: usize) -> [usize; 2] {
+    let extra = ExtraShape::new(vec![batches]).unwrap();
+    let input = Pencil::new_default(topology(world), [4, 2 * ranks(world)]).unwrap();
+    let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn_with_engine(
+        input,
+        extra.clone(),
+        &FftnOptions::default().axes(vec![0]),
+        DistributedLayout::default(),
+        Ok(fftw_engine(FftwPlanning::Estimate, 1)),
+    )
+    .unwrap();
     let zero = Complex::new(0.0, 0.0);
     let source =
         PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero).expect("source");
@@ -474,13 +514,34 @@ fn steady_state_allocation(world: &SimpleCommunicator) {
         plan.forward_into(&source, destination, &mut workspace, &run)
             .expect("FFTW forward");
     };
-    let first = measure(|| call(&mut destination));
-    let second = measure(|| call(&mut destination));
-    println!("unified FFTW alloc: first={first} second={second}");
-    assert_eq!(
-        first, second,
-        "the first execution on the adopted FFTW engine allocates more than the steady state"
-    );
+    std::array::from_fn(|_| measure(|| call(&mut destination)))
+}
+
+fn rejects_fftw_real_same(world: &SimpleCommunicator) {
+    let input = Pencil::new_default(topology(world), [3, 2 * ranks(world)]).unwrap();
+    let extra = ExtraShape::scalar();
+    let layout = DistributedLayout::default();
+    for result in [
+        MpiFftPlan::<f64, f64, 2, 1>::r2rn_with_engine(
+            input.clone(),
+            extra.clone(),
+            &R2rnOptions::default(),
+            layout,
+            Ok(fftw_engine(FftwPlanning::Estimate, 1)),
+        ),
+        MpiFftPlan::<f64, f64, 2, 1>::dhtn_with_engine(
+            input,
+            extra,
+            &DhtnOptions::default(),
+            layout,
+            Ok(fftw_engine(FftwPlanning::Estimate, 1)),
+        ),
+    ] {
+        assert!(matches!(
+            result,
+            Err(MpiFftError::Unsupported("FFTW for R2R or DHT"))
+        ));
+    }
 }
 
 /// Ranks that pass engines with different providers reject each other.
@@ -611,7 +672,14 @@ fn distributed_unified_fftw_one_mpi_binary() {
         c2c_case!(f64, assert_complex64_close, 1e-9, "f64 C2C", &world);
         c2c_case!(f32, assert_complex32_close, 3e-5, "f32 C2C", &world);
         real_cases(&world);
-        steady_state_allocation(&world);
+        real32_case(&world);
+        let counts = allocation_counts(&world, 1);
+        let control = allocation_counts(&world, 0);
+        assert_eq!(
+            counts, control,
+            "FFTW local stages allocate on a caller execution"
+        );
+        rejects_fftw_real_same(&world);
         rejects_mismatched_backend(&world);
         rejects_mismatched_planning(&world);
         rejects_mismatched_threads(&world);
