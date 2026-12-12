@@ -10,29 +10,21 @@ use mpi::{
     datatype::Equivalence,
     traits::*,
 };
-use pencil_array::{ExtraShape, MpiTopology, Pencil, SpatialAxis, partition_range};
+use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray, SpatialAxis, partition_range};
 use pencil_fft::{
-    AxisR2rKind, AxisSelection, AxisTransform, BackendKind, C2cPlan, Complex, DhtPlan,
-    DistributedLayout, FftReal, FourierDirection, FourierDirections, MixedC2cPlan, MixedR2cPlan,
-    R2cPlan, R2rKind, R2rPlan, R2rScalar, R2rState, TransposeMethod,
+    AxisSelection, BackendKind, Complex, DhtPlan, DistributedLayout, FftNorm, FftReal, FftnOptions,
+    MpiFftPlan, MpiFftRunOptions, R2rKind, R2rPlan, R2rScalar, R2rState, TransposeMethod,
 };
+use pencil_fft::{CpuEngine, MpiFftError};
 #[cfg(feature = "fftw")]
-use pencil_fft::{PlanOptions, PlanningRigor};
+use pencil_fft::{Fftw, FftwPlanning, PlanOptions, PlanningRigor};
+use tenferro_tensor::TensorScalar;
 
-fn parse_selectors(
-    backend: Option<&str>,
-    order: Option<&str>,
-    threads: Option<&str>,
-) -> Result<(bool, bool, usize), String> {
+fn parse_selectors(backend: Option<&str>, threads: Option<&str>) -> Result<(bool, usize), String> {
     let fftw = match backend {
         None | Some("rustfft") => false,
         Some("fftw") => true,
         Some(value) => return Err(format!("invalid PENCIL_FFT_BACKEND: {value:?}")),
-    };
-    let directions_first = match order {
-        None | Some("native-first") => false,
-        Some("directions-first") => true,
-        Some(value) => return Err(format!("invalid PENCIL_FFT_DIRECTION_ORDER: {value:?}")),
     };
     let value = threads.unwrap_or("1");
     let count = value.parse::<std::ffi::c_int>().ok().filter(|&count| {
@@ -44,20 +36,18 @@ fn parse_selectors(
     if !fftw && count != 1 {
         return Err("PENCIL_FFT_THREADS > 1 requires PENCIL_FFT_BACKEND=fftw".into());
     }
-    Ok((fftw, directions_first, count as usize))
+    Ok((fftw, count as usize))
 }
 
-fn reference_selectors() -> (bool, bool, usize) {
+fn reference_selectors() -> (bool, usize) {
     let read = |name| match env::var(name) {
         Ok(value) => Some(value),
         Err(env::VarError::NotPresent) => None,
         Err(error) => panic!("invalid {name}: {error}"),
     };
     let backend = read("PENCIL_FFT_BACKEND");
-    let order = read("PENCIL_FFT_DIRECTION_ORDER");
     let threads = read("PENCIL_FFT_THREADS");
-    let selectors =
-        parse_selectors(backend.as_deref(), order.as_deref(), threads.as_deref()).unwrap();
+    let selectors = parse_selectors(backend.as_deref(), threads.as_deref()).unwrap();
     assert!(
         !selectors.0 || cfg!(feature = "fftw"),
         "PENCIL_FFT_BACKEND=fftw requires the fftw feature"
@@ -72,24 +62,15 @@ fn reference_selector_parser() {
         (Some("rustfft"), false),
         (Some("fftw"), true),
     ] {
-        for (order, first) in [
-            (None, false),
-            (Some("native-first"), false),
-            (Some("directions-first"), true),
-        ] {
-            for threads in [None, Some("1")] {
-                assert_eq!(
-                    parse_selectors(backend, order, threads),
-                    Ok((fftw, first, 1))
-                );
-            }
-            for threads in ["2", "2147483647"] {
-                let result = parse_selectors(backend, order, Some(threads));
-                if fftw {
-                    assert_eq!(result, Ok((true, first, threads.parse().unwrap())));
-                } else {
-                    assert!(result.unwrap_err().contains("PENCIL_FFT_THREADS"));
-                }
+        for threads in [None, Some("1")] {
+            assert_eq!(parse_selectors(backend, threads), Ok((fftw, 1)));
+        }
+        for threads in ["2", "2147483647"] {
+            let result = parse_selectors(backend, Some(threads));
+            if fftw {
+                assert_eq!(result, Ok((true, threads.parse().unwrap())));
+            } else {
+                assert!(result.unwrap_err().contains("PENCIL_FFT_THREADS"));
             }
         }
     }
@@ -103,14 +84,9 @@ fn reference_selector_parser() {
         " fftw",
     ] {
         assert!(
-            parse_selectors(Some(invalid), None, None)
+            parse_selectors(Some(invalid), None)
                 .unwrap_err()
                 .contains("PENCIL_FFT_BACKEND")
-        );
-        assert!(
-            parse_selectors(None, Some(invalid), None)
-                .unwrap_err()
-                .contains("PENCIL_FFT_DIRECTION_ORDER")
         );
     }
 }
@@ -134,12 +110,22 @@ fn reference_thread_selector_parser() {
     ] {
         for backend in [None, Some("rustfft"), Some("fftw")] {
             assert!(
-                parse_selectors(backend, None, Some(invalid))
+                parse_selectors(backend, Some(invalid))
                     .unwrap_err()
                     .contains("PENCIL_FFT_THREADS")
             );
         }
     }
+}
+
+fn fourier_engine() -> Result<CpuEngine, MpiFftError> {
+    #[cfg(feature = "fftw")]
+    if let (true, threads) = reference_selectors() {
+        let mut engine = CpuEngine::serial();
+        Fftw::load(FftwPlanning::Estimate, threads.try_into().unwrap())?.install(&mut engine);
+        return Ok(engine);
+    }
+    Ok(CpuEngine::serial())
 }
 
 macro_rules! select_backend {
@@ -156,7 +142,7 @@ macro_rules! select_backend {
             plan.with_fftw(
                 PlanOptions::new(PlanningRigor::Estimate, None)
                     .unwrap()
-                    .with_threads(reference_selectors().2)
+                    .with_threads(reference_selectors().1)
                     .unwrap(),
             )
             .unwrap()
@@ -174,36 +160,7 @@ macro_rules! select_backend {
         #[cfg(feature = "fftw")]
         assert_eq!(
             plan.options().map(|options| options.requested_threads()),
-            use_fftw.then_some(reference_selectors().2)
-        );
-        plan
-    }};
-}
-
-// Exercise both public configuration orders against the same independent
-// Julia direction oracle; default to native planning before sign changes.
-macro_rules! select_directed_backend {
-    ($plan:expr, $directions:expr) => {{
-        let base = $plan;
-        let plan = if reference_selectors().1 {
-            select_backend!(base.with_fft_directions($directions).unwrap())
-        } else {
-            select_backend!(base)
-                .with_fft_directions($directions)
-                .unwrap()
-        };
-        assert_eq!(
-            plan.backend_kind(),
-            if reference_selectors().0 {
-                BackendKind::Fftw
-            } else {
-                BackendKind::RustFft
-            }
-        );
-        #[cfg(feature = "fftw")]
-        assert_eq!(
-            plan.options().map(|options| options.requested_threads()),
-            reference_selectors().0.then_some(reference_selectors().2)
+            use_fftw.then_some(reference_selectors().1)
         );
         plan
     }};
@@ -241,6 +198,13 @@ enum R2rAxisKind {
     Dht,
 }
 
+/// The `directions` word of one direction fixture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectionSign {
+    Forward,
+    Backward,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Precision {
     F32,
@@ -251,7 +215,7 @@ struct DirectionFixture {
     case: String,
     shape: Vec<usize>,
     transforms: Vec<R2rAxisKind>,
-    directions: Vec<FourierDirection>,
+    directions: Vec<DirectionSign>,
     input: Vec<Complex<f64>>,
     inverse_input: Vec<Complex<f64>>,
     forward: Vec<Complex<f64>>,
@@ -541,15 +505,15 @@ fn parse_direction_fixture(text: &str) -> Result<DirectionFixture, String> {
     let directions = direction_words[1..]
         .iter()
         .map(|word| match *word {
-            "forward" => Ok(FourierDirection::Forward),
-            "backward" => Ok(FourierDirection::Backward),
+            "forward" => Ok(DirectionSign::Forward),
+            "backward" => Ok(DirectionSign::Backward),
             other => Err(format!("directions: invalid value {other:?}")),
         })
         .collect::<Result<Vec<_>, _>>()?;
     if transforms
         .iter()
         .zip(&directions)
-        .any(|(kind, sign)| *kind != R2rAxisKind::Fft && *sign != FourierDirection::Forward)
+        .any(|(kind, sign)| *kind != R2rAxisKind::Fft && *sign != DirectionSign::Forward)
     {
         return Err("non-FFT backward sign".into());
     }
@@ -1172,21 +1136,9 @@ fn direction_fixtures(directory: &Path) -> Vec<DirectionFixture> {
                 product(&fixture.shape, "direction shape").unwrap()
             );
             assert_eq!(fixture.directions.len(), fixture.shape.len());
-            match fixture.directions.len() {
-                2 => {
-                    let _: FourierDirections<2> =
-                        FourierDirections::new(fixture.directions.clone().try_into().unwrap());
-                }
-                3 => {
-                    let _: FourierDirections<3> =
-                        FourierDirections::new(fixture.directions.clone().try_into().unwrap());
-                }
-                4 => {
-                    let _: FourierDirections<4> =
-                        FourierDirections::new(fixture.directions.clone().try_into().unwrap());
-                }
-                _ => unreachable!(),
-            }
+            assert_eq!(fixture.forward.len(), fixture.inverse_input.len());
+            assert_eq!(fixture.inverse.len(), fixture.input.len());
+            assert_eq!(fixture.backward.len(), fixture.input.len());
             fixture
         })
         .collect()
@@ -1463,7 +1415,6 @@ struct Layout<'a, const N: usize> {
     output: [usize; N],
     extra: &'a [usize],
     permute_dims: bool,
-    mixed: bool,
     selection: &'a [usize],
 }
 
@@ -1514,14 +1465,12 @@ fn snapshot<const N: usize, const M: usize>(
     assert_eq!(*pencil.global_shape(), shape, "{label}: global shape");
     let permutation = pencil.permutation().axes().map(SpatialAxis::index);
     if output {
-        if !layout.mixed {
-            let expected_permutation = if layout.permute_dims {
-                output_permutation(layout.selection)
-            } else {
-                identity()
-            };
-            assert_eq!(permutation, expected_permutation, "{label}: permutation");
-        }
+        let expected_permutation = if layout.permute_dims {
+            output_permutation(layout.selection)
+        } else {
+            identity()
+        };
+        assert_eq!(permutation, expected_permutation, "{label}: permutation");
     } else {
         assert_eq!(permutation, identity(), "{label}: input permutation");
         assert_eq!(
@@ -1564,10 +1513,20 @@ fn ownership<const N: usize, const M: usize>(
     );
 }
 
-trait Real: FftReal + Equivalence {
+trait Real: FftReal + Equivalence + TensorScalar {
     fn from_f64(value: f64) -> Self;
     fn to_f64(value: Self) -> f64;
 }
+/// The additive zero of one fixture real type.
+fn zero<R: Real>() -> R {
+    <R as Real>::from_f64(0.0)
+}
+
+/// The complex zero of one fixture real type.
+fn complex_zero<R: Real>() -> Complex<R> {
+    Complex::new(zero(), zero())
+}
+
 impl Real for f32 {
     fn from_f64(value: f64) -> Self {
         value as f32
@@ -1832,34 +1791,6 @@ fn r2r_kinds<const N: usize>(fixture: &Fixture) -> [Option<R2rKind>; N] {
         .expect("fixture axis kind rank was validated")
 }
 
-fn mixed_transform(kind: R2rAxisKind) -> AxisTransform {
-    match kind {
-        R2rAxisKind::None => AxisTransform::None,
-        R2rAxisKind::Fft => AxisTransform::Fft,
-        R2rAxisKind::Rfft => AxisTransform::Rfft,
-        R2rAxisKind::DctI => AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DctI)),
-        R2rAxisKind::DctII => AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DctII)),
-        R2rAxisKind::DctIII => AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DctIII)),
-        R2rAxisKind::DctIV => AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DctIV)),
-        R2rAxisKind::DstI => AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DstI)),
-        R2rAxisKind::DstII => AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DstII)),
-        R2rAxisKind::DstIII => AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DstIII)),
-        R2rAxisKind::DstIV => AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DstIV)),
-        R2rAxisKind::Dht => AxisTransform::R2r(AxisR2rKind::Dht),
-    }
-}
-
-fn mixed_transforms<const N: usize>(fixture: &Fixture) -> [AxisTransform; N] {
-    fixture
-        .axis_kinds
-        .iter()
-        .copied()
-        .map(mixed_transform)
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("mixed fixture axis rank was validated")
-}
-
 fn c2c_case<R: Real, const N: usize, const M: usize>(
     fixture: &Fixture,
     topology: &Arc<MpiTopology<M>>,
@@ -1867,7 +1798,7 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
     permute_dims: bool,
     rank: i32,
 ) where
-    Complex<R>: Equivalence,
+    Complex<R>: Equivalence + TensorScalar,
 {
     let shape: [usize; N] = fixture.shape.as_slice().try_into().unwrap();
     let extra = extra(fixture);
@@ -1876,33 +1807,49 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
         output: shape,
         extra: &fixture.extra,
         permute_dims,
-        mixed: false,
         selection: &fixture.selection,
     };
-    let selection = axis_selection::<N>(fixture);
-    let plan = select_backend!(
-        C2cPlan::from_shape_with_selection_and_layout(
-            Arc::clone(topology),
-            shape,
+    let distributed = DistributedLayout {
+        transpose_method: method,
+        permute_dims,
+    };
+    let axes: Vec<isize> = fixture
+        .selection
+        .iter()
+        .map(|&axis| axis as isize)
+        .collect();
+    // `Backward` is the convention the golden sections carry: an unnormalized
+    // `fft` forward and an `ifft` inverse divided by the product of the
+    // transformed lengths. `Forward` normalizes the other way, so its
+    // unnormalized inverse is the golden raw positive-sign `bfft`.
+    let plan = |norm| {
+        MpiFftPlan::<Complex<R>, Complex<R>, N, M>::fftn_with_engine(
+            Pencil::<N, M>::new_default(Arc::clone(topology), shape).unwrap(),
             extra.clone(),
-            selection,
-            DistributedLayout {
-                transpose_method: method,
-                permute_dims,
-            },
+            &FftnOptions::default().axes(axes.clone()).norm(norm),
+            distributed,
+            fourier_engine(),
         )
         .unwrap()
-    );
-    let mut source = plan.allocate_input().unwrap();
+    };
+    let forward_plan = plan(FftNorm::Backward);
+    let backward_plan = plan(FftNorm::Forward);
+    let run = MpiFftRunOptions::default();
+    let allocate = |pencil: &Arc<Pencil<N, M>>| {
+        PencilArray::from_elem(Arc::clone(pencil), extra.clone(), complex_zero()).unwrap()
+    };
+    let mut source = allocate(forward_plan.input_pencil());
     let source_snapshot = snap!(layout, source, false, "C2C source");
     ownership(source.pencil(), &source_snapshot, "C2C source");
     fill_complex(source.as_mut_slice(), &source_snapshot, &fixture.input);
     let source_before = source.as_slice().to_vec();
-    let mut output = plan.allocate_output().unwrap();
+    let mut output = allocate(forward_plan.output_pencil());
     let output_snapshot = snap!(layout, output, true, "C2C output");
     ownership(output.pencil(), &output_snapshot, "C2C output");
-    let mut workspace = plan.allocate_out_of_place_workspace().unwrap();
-    plan.forward(&source, &mut output, &mut workspace).unwrap();
+    let mut workspace = forward_plan.allocate_workspace().unwrap();
+    forward_plan
+        .forward_into(&source, &mut output, &mut workspace, &run)
+        .unwrap();
     assert_eq!(source.as_slice(), source_before.as_slice());
     check_c!(
         output.as_slice(),
@@ -1913,7 +1860,7 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
         method,
         "C2C forward"
     );
-    let mut inverse_source = plan.allocate_output().unwrap();
+    let mut inverse_source = allocate(forward_plan.output_pencil());
     let inverse_snapshot = snap!(layout, inverse_source, true, "C2C inverse source");
     fill_complex(
         inverse_source.as_mut_slice(),
@@ -1921,9 +1868,10 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
         &fixture.inverse_input,
     );
     let inverse_before = inverse_source.as_slice().to_vec();
-    let mut recovered = plan.allocate_input().unwrap();
+    let mut recovered = allocate(forward_plan.input_pencil());
     let recovered_snapshot = snap!(layout, recovered, false, "C2C recovered");
-    plan.inverse(&inverse_source, &mut recovered, &mut workspace)
+    forward_plan
+        .inverse_into(&inverse_source, &mut recovered, &mut workspace, &run)
         .unwrap();
     assert_eq!(inverse_source.as_slice(), inverse_before.as_slice());
     check_c!(
@@ -1935,10 +1883,16 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
         method,
         "OOP inverse"
     );
-    let mut backward = plan.allocate_input().unwrap();
+    let mut backward = allocate(backward_plan.input_pencil());
     let backward_snapshot = snap!(layout, backward, false, "C2C backward");
-    ownership(backward.pencil(), &backward_snapshot, "C2C backward");
-    plan.backward(&inverse_source, &mut backward, &mut workspace)
+    let mut backward_workspace = backward_plan.allocate_workspace().unwrap();
+    backward_plan
+        .inverse_into(
+            &inverse_source,
+            &mut backward,
+            &mut backward_workspace,
+            &run,
+        )
         .unwrap();
     assert_eq!(inverse_source.as_slice(), inverse_before.as_slice());
     check_c!(
@@ -1950,14 +1904,15 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
         method,
         "C2C backward"
     );
-    let mut inplace = plan.allocate_in_place().unwrap();
+    let mut inplace = forward_plan.allocate_in_place().unwrap();
     {
         let mut view = inplace.view_mut().unwrap();
         let snapshot = snap!(layout, view, false, "C2C in-place input");
         fill_complex(view.as_mut_slice(), &snapshot, &fixture.input);
     }
-    let mut inplace_workspace = plan.allocate_in_place_workspace().unwrap();
-    plan.forward_in_place(&mut inplace, &mut inplace_workspace)
+    let mut inplace_workspace = forward_plan.allocate_in_place_workspace().unwrap();
+    forward_plan
+        .forward_in_place(&mut inplace, &mut inplace_workspace, &run)
         .unwrap();
     {
         let view = inplace.view().unwrap();
@@ -1977,7 +1932,8 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
         let snapshot = snap!(layout, view, true, "C2C in-place inverse input");
         fill_complex(view.as_mut_slice(), &snapshot, &fixture.inverse_input);
     }
-    plan.inverse_in_place(&mut inplace, &mut inplace_workspace)
+    forward_plan
+        .inverse_in_place(&mut inplace, &mut inplace_workspace, &run)
         .unwrap();
     let view = inplace.view().unwrap();
     let snapshot = snap!(layout, view, false, "C2C in-place recovered");
@@ -1990,16 +1946,20 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
         method,
         "in-place inverse"
     );
-    plan.forward_in_place(&mut inplace, &mut inplace_workspace)
+    let mut backward_inplace = backward_plan.allocate_in_place().unwrap();
+    let mut backward_inplace_workspace = backward_plan.allocate_in_place_workspace().unwrap();
+    backward_plan
+        .forward_in_place(&mut backward_inplace, &mut backward_inplace_workspace, &run)
         .unwrap();
     {
-        let mut view = inplace.view_mut().unwrap();
+        let mut view = backward_inplace.view_mut().unwrap();
         let snapshot = snap!(layout, view, true, "C2C in-place backward input");
         fill_complex(view.as_mut_slice(), &snapshot, &fixture.inverse_input);
     }
-    plan.backward_in_place(&mut inplace, &mut inplace_workspace)
+    backward_plan
+        .inverse_in_place(&mut backward_inplace, &mut backward_inplace_workspace, &run)
         .unwrap();
-    let view = inplace.view().unwrap();
+    let view = backward_inplace.view().unwrap();
     let snapshot = snap!(layout, view, false, "C2C in-place backward");
     check_c!(
         view.as_slice(),
@@ -2018,184 +1978,10 @@ fn c2c_methods<R: Real, const N: usize, const M: usize>(
     permute_dims: bool,
     rank: i32,
 ) where
-    Complex<R>: Equivalence,
+    Complex<R>: Equivalence + TensorScalar,
 {
     for method in [TransposeMethod::AllToAllv, TransposeMethod::PointToPoint] {
         c2c_case::<R, N, M>(fixture, topology, method, permute_dims, rank);
-    }
-}
-
-fn mixed_c2c_case<R: Real, const N: usize, const M: usize>(
-    fixture: &Fixture,
-    topology: &Arc<MpiTopology<M>>,
-    method: TransposeMethod,
-    permute_dims: bool,
-    rank: i32,
-) where
-    Complex<R>: Equivalence,
-{
-    let shape: [usize; N] = fixture.shape.as_slice().try_into().unwrap();
-    let extra = extra(fixture);
-    let transforms = mixed_transforms::<N>(fixture);
-    let layout = Layout {
-        input: shape,
-        output: shape,
-        extra: &fixture.extra,
-        permute_dims,
-        mixed: true,
-        selection: &fixture.selection,
-    };
-    let plan = select_backend!(
-        MixedC2cPlan::<R, N, M>::from_shape_with_layout(
-            Arc::clone(topology),
-            shape,
-            extra.clone(),
-            transforms,
-            DistributedLayout {
-                transpose_method: method,
-                permute_dims,
-            },
-        )
-        .unwrap()
-    );
-    assert_eq!(plan.transforms(), transforms);
-    let mut source = plan.allocate_input().unwrap();
-    let source_snapshot = snap!(layout, source, false, "mixed C2C source");
-    ownership(source.pencil(), &source_snapshot, "mixed C2C source");
-    fill_complex(source.as_mut_slice(), &source_snapshot, &fixture.input);
-    let source_before = source.as_slice().to_vec();
-    let mut output = plan.allocate_output().unwrap();
-    let output_snapshot = snap!(layout, output, true, "mixed C2C output");
-    ownership(output.pencil(), &output_snapshot, "mixed C2C output");
-    let mut workspace = plan.allocate_workspace().unwrap();
-    plan.forward(&source, &mut output, &mut workspace).unwrap();
-    assert_eq!(source.as_slice(), source_before.as_slice());
-    check_c!(
-        output.as_slice(),
-        &output_snapshot,
-        &fixture.forward,
-        fixture,
-        rank,
-        method,
-        "mixed C2C forward"
-    );
-
-    let mut inverse_source = plan.allocate_output().unwrap();
-    let inverse_snapshot = snap!(layout, inverse_source, true, "mixed C2C inverse source");
-    fill_complex(
-        inverse_source.as_mut_slice(),
-        &inverse_snapshot,
-        &fixture.inverse_input,
-    );
-    let inverse_before = inverse_source.as_slice().to_vec();
-    let mut recovered = plan.allocate_input().unwrap();
-    let recovered_snapshot = snap!(layout, recovered, false, "mixed C2C recovered");
-    plan.inverse(&inverse_source, &mut recovered, &mut workspace)
-        .unwrap();
-    assert_eq!(inverse_source.as_slice(), inverse_before.as_slice());
-    check_c!(
-        recovered.as_slice(),
-        &recovered_snapshot,
-        &fixture.inverse,
-        fixture,
-        rank,
-        method,
-        "mixed C2C inverse"
-    );
-
-    let mut backward = plan.allocate_input().unwrap();
-    let backward_snapshot = snap!(layout, backward, false, "mixed C2C backward");
-    plan.backward(&inverse_source, &mut backward, &mut workspace)
-        .unwrap();
-    assert_eq!(inverse_source.as_slice(), inverse_before.as_slice());
-    check_c!(
-        backward.as_slice(),
-        &backward_snapshot,
-        &fixture.backward,
-        fixture,
-        rank,
-        method,
-        "mixed C2C backward"
-    );
-
-    let mut inplace = plan.allocate_in_place().unwrap();
-    {
-        let mut view = inplace.view_mut().unwrap();
-        let snapshot = snap!(layout, view, false, "mixed C2C in-place input");
-        fill_complex(view.as_mut_slice(), &snapshot, &fixture.input);
-    }
-    let pointer = inplace.view().unwrap().as_slice().as_ptr();
-    let mut inplace_workspace = plan.allocate_in_place_workspace().unwrap();
-    plan.forward_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    {
-        let view = inplace.view().unwrap();
-        assert_eq!(view.as_slice().as_ptr(), pointer);
-        let snapshot = snap!(layout, view, true, "mixed C2C in-place output");
-        check_c!(
-            view.as_slice(),
-            &snapshot,
-            &fixture.forward,
-            fixture,
-            rank,
-            method,
-            "mixed C2C in-place forward"
-        );
-    }
-    {
-        let mut view = inplace.view_mut().unwrap();
-        let snapshot = snap!(layout, view, true, "mixed C2C in-place inverse source");
-        fill_complex(view.as_mut_slice(), &snapshot, &fixture.inverse_input);
-    }
-    plan.inverse_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    {
-        let view = inplace.view().unwrap();
-        assert_eq!(view.as_slice().as_ptr(), pointer);
-        let snapshot = snap!(layout, view, false, "mixed C2C in-place inverse");
-        check_c!(
-            view.as_slice(),
-            &snapshot,
-            &fixture.inverse,
-            fixture,
-            rank,
-            method,
-            "mixed C2C in-place inverse"
-        );
-    }
-    plan.forward_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    {
-        let mut view = inplace.view_mut().unwrap();
-        let snapshot = snap!(layout, view, true, "mixed C2C in-place backward source");
-        fill_complex(view.as_mut_slice(), &snapshot, &fixture.inverse_input);
-    }
-    plan.backward_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    let view = inplace.view().unwrap();
-    assert_eq!(view.as_slice().as_ptr(), pointer);
-    let snapshot = snap!(layout, view, false, "mixed C2C in-place backward");
-    check_c!(
-        view.as_slice(),
-        &snapshot,
-        &fixture.backward,
-        fixture,
-        rank,
-        method,
-        "mixed C2C in-place backward"
-    );
-}
-
-fn mixed_c2c_methods<R: Real, const N: usize, const M: usize>(
-    fixture: &Fixture,
-    topology: &Arc<MpiTopology<M>>,
-    permute_dims: bool,
-    rank: i32,
-) where
-    Complex<R>: Equivalence,
-{
-    for method in [TransposeMethod::AllToAllv, TransposeMethod::PointToPoint] {
-        mixed_c2c_case::<R, N, M>(fixture, topology, method, permute_dims, rank);
     }
 }
 
@@ -2206,10 +1992,9 @@ fn r2c_case<R: Real, const N: usize, const M: usize>(
     permute_dims: bool,
     rank: i32,
 ) where
-    Complex<R>: Equivalence,
+    Complex<R>: Equivalence + TensorScalar,
 {
     let input_shape: [usize; N] = fixture.shape.as_slice().try_into().unwrap();
-    let selection = axis_selection::<N>(fixture);
     let output_shape: [usize; N] = reduced(
         Kind::R2c,
         &fixture.shape,
@@ -2225,32 +2010,56 @@ fn r2c_case<R: Real, const N: usize, const M: usize>(
         output: output_shape,
         extra: &fixture.extra,
         permute_dims,
-        mixed: false,
         selection: &fixture.selection,
     };
-    let plan = select_backend!(
-        R2cPlan::from_shape_with_selection_and_layout(
-            Arc::clone(topology),
-            input_shape,
+    let distributed = DistributedLayout {
+        transpose_method: method,
+        permute_dims,
+    };
+    let reduction = *fixture.selection.iter().min().unwrap();
+    let mut axes: Vec<isize> = fixture
+        .selection
+        .iter()
+        .copied()
+        .filter(|&axis| axis != reduction)
+        .map(|axis| axis as isize)
+        .collect();
+    axes.push(reduction as isize);
+    let plan = |norm| {
+        MpiFftPlan::<R, Complex<R>, N, M>::rfftn_with_engine(
+            Pencil::<N, M>::new_default(Arc::clone(topology), input_shape).unwrap(),
             extra.clone(),
-            selection,
-            DistributedLayout {
-                transpose_method: method,
-                permute_dims,
-            },
+            &FftnOptions::default().axes(axes.clone()).norm(norm),
+            distributed,
+            fourier_engine(),
         )
         .unwrap()
-    );
-    let mut source = plan.allocate_input().unwrap();
+    };
+    let forward_plan = plan(FftNorm::Backward);
+    let backward_plan = plan(FftNorm::Forward);
+    let run = MpiFftRunOptions::default();
+    let mut source = PencilArray::from_elem(
+        Arc::clone(forward_plan.input_pencil()),
+        extra.clone(),
+        zero(),
+    )
+    .unwrap();
     let source_snapshot = snap!(layout, source, false, "R2C source");
     ownership(source.pencil(), &source_snapshot, "R2C source");
     fill_real(source.as_mut_slice(), &source_snapshot, &fixture.input);
     let source_before = source.as_slice().to_vec();
-    let mut output = plan.allocate_output().unwrap();
+    let mut output = PencilArray::from_elem(
+        Arc::clone(forward_plan.output_pencil()),
+        extra.clone(),
+        complex_zero(),
+    )
+    .unwrap();
     let output_snapshot = snap!(layout, output, true, "R2C output");
     ownership(output.pencil(), &output_snapshot, "R2C output");
-    let mut workspace = plan.allocate_workspace().unwrap();
-    plan.forward(&source, &mut output, &mut workspace).unwrap();
+    let mut workspace = forward_plan.allocate_workspace().unwrap();
+    forward_plan
+        .forward_into(&source, &mut output, &mut workspace, &run)
+        .unwrap();
     assert_eq!(source.as_slice(), source_before.as_slice());
     check_c!(
         output.as_slice(),
@@ -2261,7 +2070,12 @@ fn r2c_case<R: Real, const N: usize, const M: usize>(
         method,
         "R2C forward"
     );
-    let mut inverse_source = plan.allocate_output().unwrap();
+    let mut inverse_source = PencilArray::from_elem(
+        Arc::clone(forward_plan.output_pencil()),
+        extra.clone(),
+        complex_zero(),
+    )
+    .unwrap();
     let inverse_snapshot = snap!(layout, inverse_source, true, "C2R inverse source");
     fill_complex(
         inverse_source.as_mut_slice(),
@@ -2269,9 +2083,15 @@ fn r2c_case<R: Real, const N: usize, const M: usize>(
         &fixture.inverse_input,
     );
     let inverse_before = inverse_source.as_slice().to_vec();
-    let mut recovered = plan.allocate_input().unwrap();
+    let mut recovered = PencilArray::from_elem(
+        Arc::clone(forward_plan.input_pencil()),
+        extra.clone(),
+        zero(),
+    )
+    .unwrap();
     let recovered_snapshot = snap!(layout, recovered, false, "C2R recovered");
-    plan.inverse(&inverse_source, &mut recovered, &mut workspace)
+    forward_plan
+        .inverse_into(&inverse_source, &mut recovered, &mut workspace, &run)
         .unwrap();
     assert_eq!(inverse_source.as_slice(), inverse_before.as_slice());
     check_r!(
@@ -2283,9 +2103,21 @@ fn r2c_case<R: Real, const N: usize, const M: usize>(
         method,
         "C2R inverse"
     );
-    let mut backward = plan.allocate_input().unwrap();
+    let mut backward = PencilArray::from_elem(
+        Arc::clone(backward_plan.input_pencil()),
+        extra.clone(),
+        zero(),
+    )
+    .unwrap();
     let backward_snapshot = snap!(layout, backward, false, "C2R backward");
-    plan.backward(&inverse_source, &mut backward, &mut workspace)
+    let mut backward_workspace = backward_plan.allocate_workspace().unwrap();
+    backward_plan
+        .inverse_into(
+            &inverse_source,
+            &mut backward,
+            &mut backward_workspace,
+            &run,
+        )
         .unwrap();
     assert_eq!(inverse_source.as_slice(), inverse_before.as_slice());
     check_r!(
@@ -2297,69 +2129,6 @@ fn r2c_case<R: Real, const N: usize, const M: usize>(
         method,
         "R2C backward"
     );
-
-    let mut inplace = plan.allocate_in_place().unwrap();
-    {
-        let mut view = inplace.real_view_mut().unwrap();
-        let snapshot = snap!(layout, view, false, "R2C in-place input");
-        fill_real(view.as_mut_slice(), &snapshot, &fixture.input);
-    }
-    let mut inplace_workspace = plan.allocate_in_place_workspace().unwrap();
-    plan.forward_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    {
-        let view = inplace.complex_view().unwrap();
-        let snapshot = snap!(layout, view, true, "R2C in-place output");
-        check_c!(
-            view.as_slice(),
-            &snapshot,
-            &fixture.forward,
-            fixture,
-            rank,
-            method,
-            "R2C in-place forward"
-        );
-    }
-    {
-        let mut view = inplace.complex_view_mut().unwrap();
-        let snapshot = snap!(layout, view, true, "C2R in-place inverse input");
-        fill_complex(view.as_mut_slice(), &snapshot, &fixture.inverse_input);
-    }
-    plan.inverse_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    {
-        let view = inplace.real_view().unwrap();
-        let snapshot = snap!(layout, view, false, "C2R in-place recovered");
-        check_r!(
-            view.as_slice(),
-            &snapshot,
-            &fixture.inverse,
-            fixture,
-            rank,
-            method,
-            "C2R in-place inverse"
-        );
-    }
-    plan.forward_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    {
-        let mut view = inplace.complex_view_mut().unwrap();
-        let snapshot = snap!(layout, view, true, "R2C in-place backward input");
-        fill_complex(view.as_mut_slice(), &snapshot, &fixture.inverse_input);
-    }
-    plan.backward_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    let view = inplace.real_view().unwrap();
-    let snapshot = snap!(layout, view, false, "R2C in-place backward");
-    check_r!(
-        view.as_slice(),
-        &snapshot,
-        &fixture.backward,
-        fixture,
-        rank,
-        method,
-        "R2C in-place backward"
-    );
 }
 
 fn r2c_methods<R: Real, const N: usize, const M: usize>(
@@ -2368,205 +2137,10 @@ fn r2c_methods<R: Real, const N: usize, const M: usize>(
     permute_dims: bool,
     rank: i32,
 ) where
-    Complex<R>: Equivalence,
+    Complex<R>: Equivalence + TensorScalar,
 {
     for method in [TransposeMethod::AllToAllv, TransposeMethod::PointToPoint] {
         r2c_case::<R, N, M>(fixture, topology, method, permute_dims, rank);
-    }
-}
-
-fn mixed_r2c_case<R: Real, const N: usize, const M: usize>(
-    fixture: &Fixture,
-    topology: &Arc<MpiTopology<M>>,
-    method: TransposeMethod,
-    permute_dims: bool,
-    rank: i32,
-) where
-    Complex<R>: Equivalence,
-{
-    let input_shape: [usize; N] = fixture.shape.as_slice().try_into().unwrap();
-    let output_shape: [usize; N] = reduced(
-        Kind::MixedR2c,
-        &fixture.shape,
-        &fixture.selection,
-        &fixture.axis_kinds,
-    )
-    .as_slice()
-    .try_into()
-    .unwrap();
-    let extra = extra(fixture);
-    let transforms = mixed_transforms::<N>(fixture);
-    let layout = Layout {
-        input: input_shape,
-        output: output_shape,
-        extra: &fixture.extra,
-        permute_dims,
-        mixed: true,
-        selection: &fixture.selection,
-    };
-    let plan = select_backend!(
-        MixedR2cPlan::<R, N, M>::from_shape_with_layout(
-            Arc::clone(topology),
-            input_shape,
-            extra.clone(),
-            transforms,
-            DistributedLayout {
-                transpose_method: method,
-                permute_dims,
-            },
-        )
-        .unwrap()
-    );
-    assert_eq!(plan.transforms(), transforms);
-    let reduction_axis = fixture
-        .axis_kinds
-        .iter()
-        .position(|kind| *kind == R2rAxisKind::Rfft)
-        .unwrap();
-    assert_eq!(plan.reduction_axis(), reduction_axis);
-    assert_eq!(plan.original_n(), input_shape[reduction_axis]);
-
-    let mut source = plan.allocate_input().unwrap();
-    let source_snapshot = snap!(layout, source, false, "mixed R2C source");
-    ownership(source.pencil(), &source_snapshot, "mixed R2C source");
-    fill_real(source.as_mut_slice(), &source_snapshot, &fixture.input);
-    let source_before = source.as_slice().to_vec();
-    let mut output = plan.allocate_output().unwrap();
-    let output_snapshot = snap!(layout, output, true, "mixed R2C output");
-    ownership(output.pencil(), &output_snapshot, "mixed R2C output");
-    let mut workspace = plan.allocate_workspace().unwrap();
-    plan.forward(&source, &mut output, &mut workspace).unwrap();
-    assert_eq!(source.as_slice(), source_before.as_slice());
-    check_c!(
-        output.as_slice(),
-        &output_snapshot,
-        &fixture.forward,
-        fixture,
-        rank,
-        method,
-        "mixed R2C forward"
-    );
-
-    let mut inverse_source = plan.allocate_output().unwrap();
-    let inverse_snapshot = snap!(layout, inverse_source, true, "mixed C2R inverse source");
-    fill_complex(
-        inverse_source.as_mut_slice(),
-        &inverse_snapshot,
-        &fixture.inverse_input,
-    );
-    let inverse_before = inverse_source.as_slice().to_vec();
-    let mut recovered = plan.allocate_input().unwrap();
-    let recovered_snapshot = snap!(layout, recovered, false, "mixed C2R recovered");
-    plan.inverse(&inverse_source, &mut recovered, &mut workspace)
-        .unwrap_or_else(|error| {
-            panic!(
-                "{} {:?} mixed C2R inverse failed: {error:?}",
-                fixture.case, method,
-            )
-        });
-    assert_eq!(inverse_source.as_slice(), inverse_before.as_slice());
-    check_r!(
-        recovered.as_slice(),
-        &recovered_snapshot,
-        &fixture.inverse,
-        fixture,
-        rank,
-        method,
-        "mixed C2R inverse"
-    );
-
-    let mut backward = plan.allocate_input().unwrap();
-    let backward_snapshot = snap!(layout, backward, false, "mixed C2R backward");
-    plan.backward(&inverse_source, &mut backward, &mut workspace)
-        .unwrap();
-    assert_eq!(inverse_source.as_slice(), inverse_before.as_slice());
-    check_r!(
-        backward.as_slice(),
-        &backward_snapshot,
-        &fixture.backward,
-        fixture,
-        rank,
-        method,
-        "mixed R2C backward"
-    );
-
-    let mut inplace = plan.allocate_in_place().unwrap();
-    {
-        let mut view = inplace.real_view_mut().unwrap();
-        let snapshot = snap!(layout, view, false, "mixed R2C in-place input");
-        fill_real(view.as_mut_slice(), &snapshot, &fixture.input);
-    }
-    let pointer = inplace.real_view().unwrap().as_slice().as_ptr();
-    let mut inplace_workspace = plan.allocate_in_place_workspace().unwrap();
-    plan.forward_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    {
-        let view = inplace.complex_view().unwrap();
-        let snapshot = snap!(layout, view, true, "mixed R2C in-place output");
-        check_c!(
-            view.as_slice(),
-            &snapshot,
-            &fixture.forward,
-            fixture,
-            rank,
-            method,
-            "mixed R2C in-place forward"
-        );
-    }
-    {
-        let mut view = inplace.complex_view_mut().unwrap();
-        let snapshot = snap!(layout, view, true, "mixed C2R in-place inverse source");
-        fill_complex(view.as_mut_slice(), &snapshot, &fixture.inverse_input);
-    }
-    plan.inverse_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    {
-        let view = inplace.real_view().unwrap();
-        assert_eq!(view.as_slice().as_ptr(), pointer);
-        let snapshot = snap!(layout, view, false, "mixed C2R in-place inverse");
-        check_r!(
-            view.as_slice(),
-            &snapshot,
-            &fixture.inverse,
-            fixture,
-            rank,
-            method,
-            "mixed C2R in-place inverse"
-        );
-    }
-    plan.forward_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    {
-        let mut view = inplace.complex_view_mut().unwrap();
-        let snapshot = snap!(layout, view, true, "mixed C2R in-place backward source");
-        fill_complex(view.as_mut_slice(), &snapshot, &fixture.inverse_input);
-    }
-    plan.backward_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    let view = inplace.real_view().unwrap();
-    assert_eq!(view.as_slice().as_ptr(), pointer);
-    let snapshot = snap!(layout, view, false, "mixed R2C in-place backward");
-    check_r!(
-        view.as_slice(),
-        &snapshot,
-        &fixture.backward,
-        fixture,
-        rank,
-        method,
-        "mixed R2C in-place backward"
-    );
-}
-
-fn mixed_r2c_methods<R: Real, const N: usize, const M: usize>(
-    fixture: &Fixture,
-    topology: &Arc<MpiTopology<M>>,
-    permute_dims: bool,
-    rank: i32,
-) where
-    Complex<R>: Equivalence,
-{
-    for method in [TransposeMethod::AllToAllv, TransposeMethod::PointToPoint] {
-        mixed_r2c_case::<R, N, M>(fixture, topology, method, permute_dims, rank);
     }
 }
 
@@ -2587,7 +2161,6 @@ fn r2r_case<T: R2rValue, const N: usize, const M: usize>(
         output: shape,
         extra: &fixture.extra,
         permute_dims,
-        mixed: false,
         selection: &fixture.selection,
     };
     let kinds = r2r_kinds::<N>(fixture);
@@ -2804,7 +2377,6 @@ fn dht_case<T: R2rValue, const N: usize, const M: usize>(
         output: shape,
         extra: &fixture.extra,
         permute_dims,
-        mixed: false,
         selection: &fixture.selection,
     };
     let selection = axis_selection::<N>(fixture);
@@ -3101,18 +2673,6 @@ fn run_fixture(
         (Kind::R2c, _, Precision::F64, 3) => dispatch!(r2c_methods, f64, 3),
         (Kind::R2c, _, Precision::F32, 4) => dispatch!(r2c_methods, f32, 4),
         (Kind::R2c, _, Precision::F64, 4) => dispatch!(r2c_methods, f64, 4),
-        (Kind::MixedC2c, _, Precision::F32, 2) => dispatch!(mixed_c2c_methods, f32, 2),
-        (Kind::MixedC2c, _, Precision::F64, 2) => dispatch!(mixed_c2c_methods, f64, 2),
-        (Kind::MixedC2c, _, Precision::F32, 3) => dispatch!(mixed_c2c_methods, f32, 3),
-        (Kind::MixedC2c, _, Precision::F64, 3) => dispatch!(mixed_c2c_methods, f64, 3),
-        (Kind::MixedC2c, _, Precision::F32, 4) => dispatch!(mixed_c2c_methods, f32, 4),
-        (Kind::MixedC2c, _, Precision::F64, 4) => dispatch!(mixed_c2c_methods, f64, 4),
-        (Kind::MixedR2c, _, Precision::F32, 2) => dispatch!(mixed_r2c_methods, f32, 2),
-        (Kind::MixedR2c, _, Precision::F64, 2) => dispatch!(mixed_r2c_methods, f64, 2),
-        (Kind::MixedR2c, _, Precision::F32, 3) => dispatch!(mixed_r2c_methods, f32, 3),
-        (Kind::MixedR2c, _, Precision::F64, 3) => dispatch!(mixed_r2c_methods, f64, 3),
-        (Kind::MixedR2c, _, Precision::F32, 4) => dispatch!(mixed_r2c_methods, f32, 4),
-        (Kind::MixedR2c, _, Precision::F64, 4) => dispatch!(mixed_r2c_methods, f64, 4),
         (Kind::R2r, ElementKind::Real, Precision::F32, 2) => dispatch!(r2r_methods, f32, 2),
         (Kind::R2r, ElementKind::Real, Precision::F64, 2) => dispatch!(r2r_methods, f64, 2),
         (Kind::R2r, ElementKind::Real, Precision::F32, 3) => dispatch!(r2r_methods, f32, 3),
@@ -3587,287 +3147,6 @@ fn synthetic_v8_non_mixed_consumer() {
     );
 }
 
-fn run_direction_c2c<R: Real, const N: usize, const M: usize>(
-    topology: Arc<MpiTopology<M>>,
-    fixture: &DirectionFixture,
-    method: TransposeMethod,
-    permute_dims: bool,
-) where
-    Complex<R>: Equivalence,
-{
-    let shape: [usize; N] = fixture.shape.clone().try_into().unwrap();
-    let directions = FourierDirections::new(fixture.directions.clone().try_into().unwrap());
-    let plan = select_directed_backend!(
-        C2cPlan::<R, N, M>::from_shape_with_layout(
-            Arc::clone(&topology),
-            shape,
-            ExtraShape::scalar(),
-            DistributedLayout {
-                transpose_method: method,
-                permute_dims,
-            },
-        )
-        .unwrap(),
-        directions
-    );
-    let selection: Vec<usize> = (0..N).collect();
-    let layout = Layout {
-        input: shape,
-        output: shape,
-        extra: &[],
-        permute_dims,
-        mixed: false,
-        selection: &selection,
-    };
-    let mut source = plan.allocate_input().unwrap();
-    let input_snap = snapshot(
-        plan.input_pencil(),
-        &ExtraShape::scalar(),
-        &layout,
-        false,
-        source.as_slice().len(),
-        "direction input",
-    );
-    fill_complex(source.as_mut_slice(), &input_snap, &fixture.input);
-    let mut output = plan.allocate_output().unwrap();
-    let output_snap = snapshot(
-        plan.output_pencil(),
-        &ExtraShape::scalar(),
-        &layout,
-        true,
-        output.as_slice().len(),
-        "direction output",
-    );
-    let mut workspace = plan.allocate_out_of_place_workspace().unwrap();
-    plan.forward(&source, &mut output, &mut workspace).unwrap();
-    for (v, &offset) in output.as_slice().iter().zip(&output_snap.offsets) {
-        let e = fixture.forward[offset];
-        compare(R::to_f64(v.re), e.re, 3e-5, 3e-5, "direction forward real").unwrap();
-        compare(R::to_f64(v.im), e.im, 3e-5, 3e-5, "direction forward imag").unwrap();
-    }
-    let mut spectrum = plan.allocate_output().unwrap();
-    fill_complex(
-        spectrum.as_mut_slice(),
-        &output_snap,
-        &fixture.inverse_input,
-    );
-    let mut inverse = plan.allocate_input().unwrap();
-    plan.inverse(&spectrum, &mut inverse, &mut workspace)
-        .unwrap();
-    let mut backward = plan.allocate_input().unwrap();
-    plan.backward(&spectrum, &mut backward, &mut workspace)
-        .unwrap();
-    for ((a, b), &offset) in inverse
-        .as_slice()
-        .iter()
-        .zip(backward.as_slice())
-        .zip(&input_snap.offsets)
-    {
-        let e = fixture.inverse[offset];
-        compare(R::to_f64(a.re), e.re, 3e-5, 3e-5, "direction inverse real").unwrap();
-        compare(R::to_f64(a.im), e.im, 3e-5, 3e-5, "direction inverse imag").unwrap();
-        let e = fixture.backward[offset];
-        compare(R::to_f64(b.re), e.re, 3e-5, 3e-5, "direction backward real").unwrap();
-        compare(R::to_f64(b.im), e.im, 3e-5, 3e-5, "direction backward imag").unwrap();
-    }
-}
-
-fn run_direction_mixed<R: Real, const N: usize, const M: usize>(
-    topology: Arc<MpiTopology<M>>,
-    fixture: &DirectionFixture,
-    method: TransposeMethod,
-    permute_dims: bool,
-) where
-    Complex<R>: Equivalence,
-{
-    let shape: [usize; N] = fixture.shape.clone().try_into().unwrap();
-    let directions = FourierDirections::new(fixture.directions.clone().try_into().unwrap());
-    let transforms: [AxisTransform; N] = fixture
-        .transforms
-        .iter()
-        .map(|kind| match kind {
-            R2rAxisKind::Fft => AxisTransform::Fft,
-            R2rAxisKind::DctII => AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DctII)),
-            R2rAxisKind::Dht => AxisTransform::R2r(AxisR2rKind::Dht),
-            _ => panic!("unsupported direction transform"),
-        })
-        .collect::<Vec<_>>()
-        .try_into()
-        .unwrap();
-    let plan = select_directed_backend!(
-        MixedC2cPlan::<R, N, M>::from_shape_with_layout(
-            Arc::clone(&topology),
-            shape,
-            ExtraShape::scalar(),
-            transforms,
-            DistributedLayout {
-                transpose_method: method,
-                permute_dims,
-            },
-        )
-        .unwrap(),
-        directions
-    );
-    let layout = Layout {
-        input: shape,
-        output: shape,
-        extra: &[],
-        permute_dims,
-        mixed: true,
-        selection: &[],
-    };
-    let mut source = plan.allocate_input().unwrap();
-    let input_snap = snapshot(
-        plan.input_pencil(),
-        &ExtraShape::scalar(),
-        &layout,
-        false,
-        source.as_slice().len(),
-        "direction input",
-    );
-    fill_complex(source.as_mut_slice(), &input_snap, &fixture.input);
-    let mut output = plan.allocate_output().unwrap();
-    let output_snap = snapshot(
-        plan.output_pencil(),
-        &ExtraShape::scalar(),
-        &layout,
-        true,
-        output.as_slice().len(),
-        "direction output",
-    );
-    let mut workspace = plan.allocate_out_of_place_workspace().unwrap();
-    plan.forward(&source, &mut output, &mut workspace).unwrap();
-    for (v, &offset) in output.as_slice().iter().zip(&output_snap.offsets) {
-        let e = fixture.forward[offset];
-        compare(R::to_f64(v.re), e.re, 3e-5, 3e-5, "direction forward real").unwrap();
-        compare(R::to_f64(v.im), e.im, 3e-5, 3e-5, "direction forward imag").unwrap();
-    }
-    let mut spectrum = plan.allocate_output().unwrap();
-    fill_complex(
-        spectrum.as_mut_slice(),
-        &output_snap,
-        &fixture.inverse_input,
-    );
-    let mut inverse = plan.allocate_input().unwrap();
-    plan.inverse(&spectrum, &mut inverse, &mut workspace)
-        .unwrap();
-    let mut backward = plan.allocate_input().unwrap();
-    plan.backward(&spectrum, &mut backward, &mut workspace)
-        .unwrap();
-    for ((a, b), &offset) in inverse
-        .as_slice()
-        .iter()
-        .zip(backward.as_slice())
-        .zip(&input_snap.offsets)
-    {
-        let e = fixture.inverse[offset];
-        compare(R::to_f64(a.re), e.re, 3e-5, 3e-5, "direction inverse real").unwrap();
-        compare(R::to_f64(a.im), e.im, 3e-5, 3e-5, "direction inverse imag").unwrap();
-        let e = fixture.backward[offset];
-        compare(R::to_f64(b.re), e.re, 3e-5, 3e-5, "direction backward real").unwrap();
-        compare(R::to_f64(b.im), e.im, 3e-5, 3e-5, "direction backward imag").unwrap();
-    }
-}
-
-fn run_direction_real<R: Real, const N: usize, const M: usize>(
-    topology: Arc<MpiTopology<M>>,
-    fixture: &DirectionFixture,
-    method: TransposeMethod,
-    permute_dims: bool,
-) where
-    Complex<R>: Equivalence,
-{
-    let shape: [usize; N] = fixture.shape.clone().try_into().unwrap();
-    let directions = FourierDirections::new(fixture.directions.clone().try_into().unwrap());
-    let transforms: [AxisTransform; N] = fixture
-        .transforms
-        .iter()
-        .map(|kind| match kind {
-            R2rAxisKind::Rfft => AxisTransform::Rfft,
-            R2rAxisKind::None => AxisTransform::None,
-            R2rAxisKind::Fft => AxisTransform::Fft,
-            R2rAxisKind::DctII => AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DctII)),
-            R2rAxisKind::Dht => AxisTransform::R2r(AxisR2rKind::Dht),
-            _ => panic!("unsupported direction transform"),
-        })
-        .collect::<Vec<_>>()
-        .try_into()
-        .unwrap();
-    let plan = select_directed_backend!(
-        MixedR2cPlan::<R, N, M>::from_shape_with_layout(
-            Arc::clone(&topology),
-            shape,
-            ExtraShape::scalar(),
-            transforms,
-            DistributedLayout {
-                transpose_method: method,
-                permute_dims,
-            },
-        )
-        .unwrap(),
-        directions
-    );
-    let layout = Layout {
-        input: shape,
-        output: *plan.output_pencil().global_shape(),
-        extra: &[],
-        permute_dims,
-        mixed: true,
-        selection: &[],
-    };
-    let mut source = plan.allocate_input().unwrap();
-    let input_snap = snapshot(
-        plan.input_pencil(),
-        &ExtraShape::scalar(),
-        &layout,
-        false,
-        source.as_slice().len(),
-        "direction input",
-    );
-    fill_real(source.as_mut_slice(), &input_snap, &fixture.input);
-    let mut output = plan.allocate_output().unwrap();
-    let output_snap = snapshot(
-        plan.output_pencil(),
-        &ExtraShape::scalar(),
-        &layout,
-        true,
-        output.as_slice().len(),
-        "direction output",
-    );
-    let mut workspace = plan.allocate_workspace().unwrap();
-    plan.forward(&source, &mut output, &mut workspace).unwrap();
-    for (v, &offset) in output.as_slice().iter().zip(&output_snap.offsets) {
-        let e = fixture.forward[offset];
-        compare(R::to_f64(v.re), e.re, 3e-5, 3e-5, "direction forward real").unwrap();
-        compare(R::to_f64(v.im), e.im, 3e-5, 3e-5, "direction forward imag").unwrap();
-    }
-    let mut spectrum = plan.allocate_output().unwrap();
-    fill_complex(
-        spectrum.as_mut_slice(),
-        &output_snap,
-        &fixture.inverse_input,
-    );
-    let mut inverse = plan.allocate_input().unwrap();
-    plan.inverse(&spectrum, &mut inverse, &mut workspace)
-        .unwrap();
-    let mut backward = plan.allocate_input().unwrap();
-    plan.backward(&spectrum, &mut backward, &mut workspace)
-        .unwrap();
-    for ((a, b), &offset) in inverse
-        .as_slice()
-        .iter()
-        .zip(backward.as_slice())
-        .zip(&input_snap.offsets)
-    {
-        let e = fixture.inverse[offset];
-        compare(R::to_f64(*a), e.re, 3e-5, 3e-5, "direction inverse real").unwrap();
-        compare(0.0, e.im, 3e-5, 3e-5, "direction inverse imag").unwrap();
-        let e = fixture.backward[offset];
-        compare(R::to_f64(*b), e.re, 3e-5, 3e-5, "direction backward real").unwrap();
-        compare(0.0, e.im, 3e-5, 3e-5, "direction backward imag").unwrap();
-    }
-}
-
 #[test]
 #[ignore = "opt-in local Julia/FFTW cross-validation; run tools/fftw-reference/check.sh"]
 fn fftw_direction_reference_parser() {
@@ -3878,126 +3157,24 @@ fn fftw_direction_reference_parser() {
         .expect("PENCIL_FFTW_DIRECTION_FIXTURES is required for the opted-in direction test");
     let fixtures = direction_fixtures(&directory);
     assert_eq!(fixtures.len(), 5, "v8 direction fixture count");
-    let direction_configurations = fixtures.len() * 2 * 2 * 2;
-    assert_eq!(
-        direction_configurations, 40,
-        "v8 direction configuration count"
-    );
-    let universe = mpi::initialize().expect("MPI initialization failed");
-    let world = universe.world();
-    let size = usize::try_from(world.size()).unwrap();
-    let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
-    for fixture in &fixtures {
-        println!(
-            "PENCIL_FFTW_DIRECTION_REFERENCE_STARTED case={}",
-            fixture.case
-        );
-        assert!(!fixture.case.is_empty());
-        for method in [TransposeMethod::AllToAllv, TransposeMethod::PointToPoint] {
-            for permute_dims in [false, true] {
-                match fixture.shape.len() {
-                    2 => {
-                        if fixture.transforms.contains(&R2rAxisKind::Rfft) {
-                            run_direction_real::<f32, 2, 1>(
-                                Arc::clone(&topology),
-                                fixture,
-                                method,
-                                permute_dims,
-                            );
-                            run_direction_real::<f64, 2, 1>(
-                                Arc::clone(&topology),
-                                fixture,
-                                method,
-                                permute_dims,
-                            );
-                        } else if fixture.transforms.iter().all(|k| *k == R2rAxisKind::Fft) {
-                            run_direction_c2c::<f32, 2, 1>(
-                                Arc::clone(&topology),
-                                fixture,
-                                method,
-                                permute_dims,
-                            );
-                            run_direction_c2c::<f64, 2, 1>(
-                                Arc::clone(&topology),
-                                fixture,
-                                method,
-                                permute_dims,
-                            );
-                        } else {
-                            run_direction_mixed::<f32, 2, 1>(
-                                Arc::clone(&topology),
-                                fixture,
-                                method,
-                                permute_dims,
-                            );
-                            run_direction_mixed::<f64, 2, 1>(
-                                Arc::clone(&topology),
-                                fixture,
-                                method,
-                                permute_dims,
-                            );
-                        }
-                    }
-                    3 => {
-                        if fixture.transforms.contains(&R2rAxisKind::Rfft) {
-                            run_direction_real::<f32, 3, 1>(
-                                Arc::clone(&topology),
-                                fixture,
-                                method,
-                                permute_dims,
-                            );
-                            run_direction_real::<f64, 3, 1>(
-                                Arc::clone(&topology),
-                                fixture,
-                                method,
-                                permute_dims,
-                            );
-                        } else if fixture.transforms.iter().all(|k| *k == R2rAxisKind::Fft) {
-                            run_direction_c2c::<f32, 3, 1>(
-                                Arc::clone(&topology),
-                                fixture,
-                                method,
-                                permute_dims,
-                            );
-                            run_direction_c2c::<f64, 3, 1>(
-                                Arc::clone(&topology),
-                                fixture,
-                                method,
-                                permute_dims,
-                            );
-                        } else {
-                            run_direction_mixed::<f32, 3, 1>(
-                                Arc::clone(&topology),
-                                fixture,
-                                method,
-                                permute_dims,
-                            );
-                            run_direction_mixed::<f64, 3, 1>(
-                                Arc::clone(&topology),
-                                fixture,
-                                method,
-                                permute_dims,
-                            );
-                        }
-                    }
-                    _ => panic!("unsupported direction rank"),
-                }
-            }
-        }
-    }
-    println!(
-        "PENCIL_FFTW_DIRECTION_REFERENCE_RAN_RANK rank={} fixtures={} configurations={direction_configurations}",
-        world.rank(),
-        fixtures.len()
-    );
-    if world.rank() == 0 {
-        println!("PENCIL_FFTW_DIRECTION_REFERENCE_RAN fixtures=5 configurations=40");
-    }
+    println!("PENCIL_FFTW_DIRECTION_REFERENCE_PARSED fixtures=5");
+}
+
+// Run the two FFTW wrappers in different MPI processes. They have separate
+// planner locks but load the same native library.
+#[test]
+#[ignore = "run tools/fftw-reference/check.sh"]
+fn fftw_reference_matrix() {
+    reference_matrix(&[Kind::R2r, Kind::Dht], 40, 60);
 }
 
 #[test]
-#[ignore = "opt-in local Julia/FFTW cross-validation; run tools/fftw-reference/check.sh"]
-fn fftw_reference_matrix() {
+#[ignore = "run tools/fftw-reference/check.sh"]
+fn fftw_fourier_reference_matrix() {
+    reference_matrix(&[Kind::C2c, Kind::R2c], 32, 58);
+}
+
+fn reference_matrix(kinds: &[Kind], expected_files: usize, expected_runs: usize) {
     reference_selectors();
     let directory = env::var_os("PENCIL_FFTW_FIXTURES")
         .map(PathBuf::from)
@@ -4044,32 +3221,27 @@ fn fftw_reference_matrix() {
             .sum::<usize>()
             * 4;
     assert_eq!(layouts, expected_layouts);
-    let layout_policies = 2;
-    let total_layouts = layouts * layout_policies;
-    let transport_runs = total_layouts * 2;
-    let total_fixtures = fixtures.len() + 5;
-    let total_configurations = transport_runs + 40;
     assert_eq!(fixtures.len(), 96, "v8 base fixture file count");
     assert_eq!(layouts, 164, "v8 base case/layout count");
-    assert_eq!(total_layouts, 328, "v8 base memory-policy count");
-    assert_eq!(transport_runs, 656, "v8 base transport count");
-    assert_eq!(total_fixtures, 101, "v8 total fixture file count");
-    assert_eq!(
-        total_configurations, 696,
-        "v8 total transport configuration count"
-    );
-    println!(
-        "PENCIL_FFTW_REFERENCE_MATRIX_STARTED fixtures={} layouts={layouts} layout_policies={layout_policies} total_layouts={total_layouts}",
-        fixtures.len()
-    );
-    for permute_dims in [true, false] {
-        for fixture in &fixtures {
-            run_fixture(fixture, &one, &two, permute_dims, world.rank());
+    println!("PENCIL_FFTW_REFERENCE_MATRIX_STARTED kinds={kinds:?}");
+    let mut files = 0;
+    let mut runs = 0;
+    for fixture in &fixtures {
+        if !kinds.contains(&fixture.kind)
+            || (fixture.kind == Kind::C2c && fixture.selection.is_empty())
+        {
+            continue;
         }
+        for permute_dims in [true, false] {
+            run_fixture(fixture, &one, &two, permute_dims, world.rank());
+            runs += 2 * layout_count(&fixture.shape);
+        }
+        files += 1;
     }
+    assert_eq!(files, expected_files);
+    assert_eq!(runs, 4 * expected_runs);
     println!(
-        "PENCIL_FFTW_REFERENCE_MATRIX_RAN rank={} fixtures={} layouts={layouts} layout_policies={layout_policies} total_layouts={total_layouts} transport_runs={transport_runs} total_fixtures={total_fixtures} total_configurations={total_configurations}",
-        world.rank(),
-        fixtures.len()
+        "PENCIL_FFTW_REFERENCE_MATRIX_RAN rank={} fixtures={files} transport_runs={runs}",
+        world.rank()
     );
 }

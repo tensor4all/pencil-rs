@@ -1,18 +1,11 @@
 # Local Julia/FFTW reference validation
 
-This opt-in checker validates the distributed `pencil-fft` C2C, R2C/C2R, R2R,
-and DHT forward/inverse/backward APIs. C2C backward is the positive-sign,
-unnormalized route from reversed output layout to canonical input layout; R2C
-backward is the corresponding raw C2R route; R2R backward applies the paired
-raw DCT/DST kind. It changes no production tolerances, CI, or checked-in
-numeric data. Mixed-axis plans compose these independent one-axis FFTW/R2R/DHT
-values in route order. Mixed R2C fixtures use exactly one `rfft` boundary;
-the format is not an arbitrary multi-RFFT/BRFFT graph description. Their
-focused MPI coverage is kept separate in
-`crates/pencil-fft/tests/distributed_mixed.rs` for focused state/layout
-coverage. The reusable Julia oracle is
-`tools/fftw-reference/mixed_reference.jl`; it accepts Rust-axis transform
-symbols and is included by the fixture generator for the mixed cases.
+This checker compares `MpiFftPlan::fftn` and `MpiFftPlan::rfftn` with Julia's
+FFTW reference values. It also checks the separate `R2rPlan` and `DhtPlan`
+APIs. The Fourier cases use `FftNorm::Backward` for forward and normalized
+inverse values. To check raw `backward_expected` values, they run the inverse
+with `FftNorm::Forward`. The fixture's minimum selected real axis goes last
+in the `rfftn` axis list. The real transform runs out of place.
 
 ## Run
 
@@ -33,42 +26,19 @@ JULIA=julia MPIEXEC=mpiexec \
 
 The default/unset `PENCIL_FFT_BACKEND` (or explicit `rustfft`) builds
 `--features system`. Set `PENCIL_FFT_BACKEND=fftw` to build
-`--features system,fftw` and actually configure every plan with
-`with_fftw` (ESTIMATE). This requires installed native FFTW runtimes for
-both f32 and f64; missing libraries fail the explicit run, never fall back
-to RustFFT. Ordinary Cargo tests need neither Julia nor native FFTW.
-The consumer runtime observed here is FFTW 3.3.8, while the Julia oracle
-currently reports FFTW 3.3.11. These are observed runtime versions, not a
-general constant or a promise that consumer and oracle versions match.
+`--features system,fftw`. The checker launches Fourier and R2R/DHT tests
+in separate MPI processes. The former install `Fftw` on a serial `CpuEngine`.
+The latter call `with_fftw` on the `pencil-fftw` plans. Both use `Estimate`
+and require the native libraries for both precisions. A load failure fails
+the run, with no RustFFT fallback.
 
-`PENCIL_FFT_THREADS` defaults to `1` and accepts canonical positive decimal
-integers through `2147483647` (positive `c_int`; no signs, whitespace, or leading
-zeros). Native plans use `PlanOptions.with_threads` and assert the resulting
-plan's `requested_threads`, including after either direction configuration order.
-This is a requested native planner thread cap, not observed utilization or a
-speed guarantee. RustFFT accepts only `1`; larger values fail rather than
-pretending to control its threads. The Julia oracle remains fixed at one FFTW
-thread, independently of this selector.
-
-`PENCIL_FFT_DIRECTION_ORDER` accepts `native-first` (default) or
-`directions-first`, applying native planning before or after Fourier direction
-configuration. Unknown values (including empty strings) for any selector
-fail before any tool is launched; direct ignored Rust test invocations reject
-them too. Run both native configuration orders with the same full checker:
+`PENCIL_FFT_THREADS` defaults to `1`. Use a positive decimal integer through
+`2147483647` without signs, whitespace, or leading zeros. RustFFT accepts only
+`1`. The Julia oracle always uses one FFTW thread. The runner rejects the
+obsolete `PENCIL_FFT_DIRECTION_ORDER` selector.
 
 ```bash
-export JULIA=/home/kosuke/local/bin/julia
-export JULIA_DEPOT_PATH=$(mktemp -d /tmp/pencil-reference-depot.XXXXXX)
-export JULIA_NUM_THREADS=1 JULIA_NUM_PRECOMPILE_TASKS=1 CARGO_BUILD_JOBS=2
-export CARGO_TARGET_DIR=$(mktemp -d /tmp/pencil-reference-target.XXXXXX)
-PENCIL_FFT_BACKEND=rustfft ./tools/fftw-reference/check.sh
-PENCIL_FFT_BACKEND=fftw PENCIL_FFT_THREADS=2 PENCIL_FFT_DIRECTION_ORDER=native-first ./tools/fftw-reference/check.sh
-PENCIL_FFT_BACKEND=fftw PENCIL_FFT_THREADS=2 PENCIL_FFT_DIRECTION_ORDER=directions-first ./tools/fftw-reference/check.sh
-# Exact installed MSRV, isolated target; equivalent to cargo +1.96.0 inside the runner:
-RUSTUP_HOME=/tmp/pencil-rs-rustup-msrv.0vuEDM RUSTUP_TOOLCHAIN=1.96.0 \
-CARGO_TARGET_DIR=$(mktemp -d /tmp/pencil-reference-msrv-target.XXXXXX) \
-PENCIL_FFT_THREADS=2 PENCIL_FFT_BACKEND=fftw PENCIL_FFT_DIRECTION_ORDER=native-first ./tools/fftw-reference/check.sh
-# Pure parser checks (no environment mutation, MPI launch, or runtime loading):
+PENCIL_FFT_BACKEND=fftw PENCIL_FFT_THREADS=2 ./tools/fftw-reference/check.sh
 cargo test -p pencil-fft --features system --test fftw_reference --locked
 ```
 
@@ -113,50 +83,29 @@ populate its first entry. Startup files are disabled and
 user preferences are never edited. Open MPI/OpenRTE gets `--oversubscribe` unless
 `PENCIL_FFTW_NO_OVERSUBSCRIBE=1` is set.
 
-The runner generates exactly 96 base temporary, non-empty fixtures:
-34 C2C/R2C fixtures, 24 R2R fixtures (six cases × real and
-complex `f32`/`f64`), 16 DHT fixtures (four cases × real and complex
-`f32`/`f64`), and 22 mixed-axis C2C/R2C fixtures. The mixed fixtures include
-FFT, RFFT, DCT, DHT, extra dimensions, and both odd/even reduced lengths.
-It builds the Rust test once with `cargo test --no-run`, runs its ordinary
-parser self-check, then runs the explicit ignored test
-through `cargo test -- --ignored` at 1, 4, and 6 MPI ranks. The original full
-and partial C2C/R2C cases are retained, together with the partial R2C
-smallest-selected-axis, non-leading-axis and length-one reductions. For every
-R2C or mixed R2C fixture and
-transport, the Rust checker compares the same independent expected values through
-out-of-place and single-allocation real in-place forward/inverse/raw backward
-paths. All fixtures contain raw
-`backward_expected` values. It verifies per-rank completion markers and the exact
-fixture/layout/transport counts, so a missing ignored test, a zero-test filter, a
-missing rank or a single failed peer cannot pass silently. It also runs eight
-independent pristine-fixture copies for legacy C2C, R2C,
-R2R, and DHT, plus twelve independent mixed-axis corruption copies covering
-both mixed plan families and all forward/inverse/raw-backward expected sections;
-each one-rank run must fail with status 1 or 101, the executed test's START
-and failed-test markers, and comparison markers with matching kind/operation
-context. Missing Julia, MPI, fixtures, or matrix members is a failure, never a
-skip. The runner uses Cargo's selected toolchain and target directory; it never
-selects an executable by filename or timestamp. Set `RUSTUP_TOOLCHAIN=1.96.0`
-to run the reference matrix with an installed MSRV toolchain.
+## Matrix and negative checks
 
-## Per-axis Fourier directions
+The runner generates and parses 96 format-8 fixtures. Each MPI size (1, 4,
+and 6 ranks) runs two tests separately. A layout is a fixture paired with a
+valid process grid. Each layout runs with `permute_dims` both on and off and
+with both Alltoallv and point-to-point communication.
 
-A separate `directions_reference.jl` generator preserves the 96 base fixtures
-and 328 base policy/layout runs unchanged. It adds exactly 5 direction fixtures:
-2 C2C, 1 mixed C2C (FFT/DCT/DHT), and 2 mixed R2C (odd/even real axis with a
-positive-sign complex suffix). Each runs both precisions, transports, and
-memory policies: 40 additional configurations per MPI size (1, 4, and 6).
-Forward, independent inverse input, normalized inverse, and raw backward are
-compared numerically. The inverse R2C spectrum starts from an endpoint-valid
-seed and applies every complex suffix stage on both sides of the boundary, so
-no stage is silently skipped. The combined total is 101 fixtures and 696
-configurations per MPI size, unchanged for either backend or configuration order.
-Ten direction corruptions plus the twenty legacy/mixed corruptions give 30
-required rejections; status, START, failed-test, per-rank completion and
-intended-reason guards reject
-runner/build/timeout failures as evidence. Missing/duplicate fixtures, altered
-signs, and altered expected outputs must fail.
+| Test | Fixtures | Layouts | Transport runs |
+| --- | ---: | ---: | ---: |
+| `fftw_fourier_reference_matrix` | 8 C2C and 24 R2C | 58 | 232 |
+| `fftw_reference_matrix` | 24 R2R and 16 DHT | 60 | 240 |
+
+The other 24 fixtures are parser inputs only. They cover 22 mixed transforms
+and two C2C identities with an empty selection. `fftn` transforms all axes
+for an empty axis list. Mixed plans and per-axis signs have no replacement.
+The separate five format-2 signed-axis files also exercise only the parser,
+not MPI execution. The driver checks missing and duplicate files, invalid
+signs, and non-real inputs in the historical real fixture.
+
+For each executable family, the runner corrupts one forward and one raw
+backward expected value on separate copies. Each rejection must identify
+the test, operation, and numerical mismatch. Each positive MPI run must
+emit one completion marker per rank with the exact counts above.
 
 Direction format 2 starts with `PENCIL_FFTW_DIRECTION_REFERENCE 2`, the pinned
 runtime line, then `case`, `shape`, `transforms`, and `directions` (one
@@ -166,13 +115,12 @@ The single RFFT axis determines reduced section lengths; non-FFT axes require
 `forward`. `backward` configures an unscaled positive forward exponent, with
 opposite signs for the paired inverse/raw-backward operations.
 
-The standalone numerical regression also exercises in-place execution, partial
-selection, core identity, and rank-dependent configuration rejection:
+For a standalone example of the unified Fourier API:
 
 ```bash
 cargo build -p pencil-fft --features system --example mpi_directions
 for ranks in 1 4 6; do
-    timeout --kill-after=5s 120s mpiexec -n "$ranks" target/debug/examples/mpi_directions
+    timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$ranks" target/debug/examples/mpi_directions
 done
 ```
 
@@ -305,33 +253,17 @@ same four combinations; mixed C2C/R2C adds eleven cases at two precisions, for
   `[2,3,4,5]` with extra `[2,3]` and `rfft-none-dht-none`, and `[2,3,5,4]`
   with extra `[2,3]` and `none-fft-rfft-none`.
 
-The original and mixed cases are generated for f32 and f64. R2R and DHT cases
-are generated for real and complex f32 and f64. No fixture topology is serialized.
-For every file Rust runs all valid `M=1` layouts for `N=2,3,4` and also `M=2`
-for `N=3,4`: 164 base case/layout configurations per memory-layout policy per
-rank. Each configuration checks both Alltoallv and point-to-point, and both
-`DistributedLayout::permute_dims` values give 328 total policy/layout runs and
-656 transport runs.
-Small leading axes (including the R2R `[2,1,3,3]` case) deliberately create
+The checker runs `M=1` for `N=2,3,4` and `M=2` for `N=3,4` on the executable
+fixtures. No topology is serialized. Small leading axes deliberately create
 empty local ranges.
 
 The checker derives raw physical-local to global-logical offsets from each
 returned pencil's actual permutation and local ranges, and fills/compares raw
 slices without `get_local`. Inputs are checked for identity permutation and the
-standard trailing-`M` decomposition. Non-mixed outputs are checked against the
-selection-derived permutation (identity when `permute_dims=false`); mixed
-outputs have no fixed permutation comparison, and offsets use the returned
-pencil. Independently, local ranges are checked against the declared
-decomposition, process grid, and Cartesian coordinate; there is no fixed
-expected output decomposition. A Cartesian integer all-reduce proves every tiny
-fixture element is owned exactly once. It also checks out-of-place source and
-spectrum preservation, normalized inverse, raw backward, and C2C/R2R in-place
-values, including independent real and imaginary component bounds. Mixed
-fixtures use an independent per-axis FFTW/R2R/DHT oracle rather than
-round-trip-only assertions. DHT uses an independent direct Hartley oracle.
-
-## Short plan
-
-Keep the Julia project locked and the generator deterministic; keep fixtures
-temporary; use the existing ignored distributed test as the sole MPI runner;
-keep this README as the canonical format, matrix, and execution contract.
+standard trailing-`M` decomposition. It checks the output permutation derived
+from the selection (identity when `permute_dims=false`). It also checks the
+local ranges against the declared decomposition, process grid, and Cartesian
+coordinate. A Cartesian integer all-reduce verifies that each fixture element
+is owned exactly once. The tests check source preservation and componentwise
+error bounds, including in-place execution for C2C, R2R, and DHT. The DHT
+oracle uses the direct Hartley definition.

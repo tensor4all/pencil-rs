@@ -7,16 +7,8 @@ The workspace contains the `pencil-array` core crate, the local FFT
 `pencil-fft` crate, the separate `pencil-io` crate, and the optional native CPU
 `pencil-fftw` adapter. `pencil-array` is
 intentionally independent of RustFFT, RealFFT, FFTW, and any FFT-specific API.
-The local `pencil-fft` path accepts flat slices, uses RustFFT/RealFFT, and is
-independent of MPI and `pencil-array`. Local C2C provides unnormalized
-forward and positive-sign `backward` transforms plus normalized `inverse`. An
-opt-in `pencil-fft/distributed` feature adds out-of-place, input-preserving and
-single-buffer in-place distributed C2C FFTs, including raw positive-sign
-`backward`, and out-of-place distributed R2C/C2R forward, normalized inverse,
-and raw backward over checked Alltoallv or point-to-point transitions. Its
-R2C/C2R API also provides a state-checked single-allocation in-place buffer.
-Local out-of-place and packed single-allocation in-place R2C/C2R are also
-available. `LocalR2rPlan` provides all eight
+The MPI-free `pencil-fft` path accepts flat slices and uses RustFFT for
+real-to-real transforms. `LocalR2rPlan` provides all eight
 FFTW-compatible DCT/DST-I-IV kinds for real and complex `f32`/`f64`, with
 out-of-place and in-place execution. Its `forward`/`backward` operations use
 raw unnormalized FFTW conventions, while `inverse` is normalized by the
@@ -43,9 +35,8 @@ the physical buffer is compact `[permuted spatial..., extra...]` column-major
 with the first physical axis fastest. Extra axes remain outside spatial
 permutation and MPI partitioning. The array crate's default decomposition is
 the trailing `M` spatial axes; Cartesian grid, rank/coordinate enumeration, and
-floor partition rules are unchanged. `pencil-array`, distributed C2C, the four
-distributed real families (R2C, independent C2R, R2R, and DHT), and the
-mixed-axis plans use the selected-axis column-major route. The format-8 Julia
+floor partition rules are unchanged. The distributed transforms use the
+same column-major layout as `pencil-array`. The format-8 Julia
 reference fixtures and `pencil-io`'s v4 single-dataset and named payloads use
 the same logical contract; the rank-contiguous v4 format instead stores each
 rank's physical-order block. There is no row-major compatibility mode or
@@ -58,22 +49,11 @@ for the migration record and its verification status.
 out-of-place views and shared-storage in-place execution. `SpatialRemapPlan`
 provides reusable affine per-axis sign/offset remapping across arbitrary pencil
 decompositions, with collective descriptor checks and allocation-free apply.
-The optional
-`pencil-fft/distributed` feature composes these checked transitions into
-out-of-place and in-place distributed C2C forward/inverse/backward transforms and
-out-of-place plus single-allocation in-place R2C/C2R; this does not change
-the MPI-free local FFT default.
-`C2cPlan` and `R2cPlan` provide matching selection-aware shape, pencil, and
-array constructors through `AxisSelection<N>`, plus the existing
-`from_*_with_method` forms. `AxisSelection::all()` is the default; its
-`from_indices` input is validated for duplicates/out-of-bounds values and its
-order is ignored. The legacy constructors retain the Alltoallv default; R2C
-output reduces the selected reduction axis to `n/2+1`.
 
 ## Unified distributed FFT plan
 
-`MpiFftPlan<Tin, Tout, N, M>` is the unified distributed plan that replaces the
-per-family legacy plans over time. The collective constructors take the
+Enable `pencil-fft/system` for `MpiFftPlan<Tin, Tout, N, M>`. The collective
+constructors take the
 canonical input pencil, the exact `ExtraShape`, the backend's n-axis options,
 and `DistributedLayout`. Use `fftn` for complex-to-complex, `rfftn` for
 real-to-complex, and `irfftn` for standalone complex-to-real. Use `r2rn` for
@@ -163,7 +143,7 @@ R2R and DHT reuse pencil-fft's CPU kernels and one set of line scratch buffers.
 The allocation tests compare the first and later calls with a zero-extent
 control, including at logical rank 9 and real length 1. For real length 1,
 construction first warms a length-four transform. The backend's pool does not
-retain released buffers of capacity one. The legacy plans remain available.
+retain released buffers of capacity one.
 
 `fftn`, `rfftn` and `irfftn` build the plan's own engine. `fftn_with_engine`,
 `rfftn_with_engine` and `irfftn_with_engine` take the caller's instead, as a
@@ -186,7 +166,7 @@ later with the thread runtime. Do not mix native planning through `Fftw` and
 `pencil-fftw` in one process. Run native comparisons in separate MPI processes.
 `r2rn_with_engine` and `dhtn_with_engine` reject an FFTW provider with
 `MpiFftError::Unsupported` until the R2R/DHT backend switches to tenferro.
-The legacy constructors and their `FftwError` stay unchanged.
+For native DCT, DST, and Hartley transforms use `R2rPlan` and `DhtPlan`.
 
 The local backend is pinned by git revision (`tenferro-fft`, `tenferro-cpu`,
 `tenferro-tensor` at `71a5317`) because the published `tenferro-fft` 0.13.0
@@ -297,9 +277,8 @@ lists are rejected; zero-element arrays remain valid.
 
 ## Collections of separate arrays
 
-The six original distributed plan families (excluding the independent `C2rPlan`)
-provide `forward_many`, `inverse_many`, and
-`backward_many`, plus `*_many_in_place` for their existing in-place array types.
+`R2rPlan` and `DhtPlan` provide `forward_many`, `inverse_many`, and
+`backward_many`, plus `*_many_in_place` for their in-place array types.
 They take standard slices of separate arrays and reuse one plan-bound workspace
 sequentially. This differs from one array with `ExtraShape` batch axes. Use
 standard Rust iterator/`Vec` allocation rather than a separate collection owner.
@@ -343,141 +322,15 @@ dataset and accept explicit options. Names, options and all members agree before
 payload staging or mutation. These APIs do not pretend several independent
 dataset writes are one collection.
 
-## Distributed R2C/C2R FFT
+## Migrating Fourier transforms
 
-`R2cPlan<R, N, M>` accepts a canonical real input pencil and a non-empty
-`AxisSelection<N>`. The smallest selected Rust axis `r` is the default
-real-to-complex boundary and its extent `n` is reduced to `n/2+1`;
-`from_pencil_with_reduction_axis` can select another selected axis instead.
-`forward` transforms `r` first, then the remaining selected axes in ascending
-logical-axis order; unselected axes have no route stage or transition.
-`output_pencil()` is authoritative for the physical result: its permutation
-and decomposition are the route's actual composition rather than a fixed
-`[1..=M]` output layout. With `DistributedLayout::permute_dims = true` (the
-default), each transformed axis moves to the first physical memory position,
-so a full ascending route ends in reversed logical-axis memory order; partial
-selections are not a general reversal. `permute_dims = false` keeps identity
-memory order and uses strided line kernels. `allocate_workspace` is
-noncollective; coordinate any local allocation failure before the next
-collective. The real prefix uses a real intermediate and real transpose
-workspace. `forward`, normalized `inverse`, and unnormalized positive-sign
-`backward`
-are exposed in both out-of-place and state-checked single-allocation in-place
-forms. Empty R2C selections are collectively rejected before
-planning. The constructors and operations require the same communicator
-context, API/order, scalar type, selection, method, and layouts on every rank.
-Legacy constructors use Alltoallv; point-to-point uses the fixed `0x5054` tag
-and must not overlap unfinished transposes on its context. The in-place array
-exposes only the state-matching real or complex `PencilArrayView`; its one
-allocation is recast safely between separate real-prefix and reduced-complex
-suffix registries. Forward processes packed boundary rows back-to-front and
-C2R processes them front-to-back. Initial preflight errors preserve the array;
-after start, an error, invalid spectrum, or panic leaves it poisoned. In-place
-operation words are 25/26/27; 18..24 remain reserved for distributed R2R.
-
-The inverse performs the transverse complex inverse stages first, then
-validates each extra batch and constrained DC/Nyquist plane. It accepts a
-plane when either `max(abs(imaginary)) <= 128 * min_subnormal_R * D` or its
-imaginary L2 norm is at most `128 * epsilon_R * D` times its real L2 norm,
-where `D = 1 + sum(ceil(log2(n_a)))` over every selected axis except the real
-axis. This is an explicit normwise-relative/componentwise-absolute acceptance
-policy, not a formal RustFFT error bound. All constrained endpoint values
-must be finite; odd lengths constrain DC only (for `n=1` the final bin is DC),
-even lengths also constrain Nyquist, and interior bins have no blanket finite
-policy. Nonfinite or materially non-real constrained planes return
-`R2cError::InvalidSpectrum` before any real destination write; the workspace
-may already have changed on that post-start error path, while source and
-destination remain unchanged. `backward` uses the same relative endpoint
-criterion, but its componentwise absolute threshold is the inverse threshold
-times the product of the selected transverse extents, excluding the real axis
-and extra dimensions. That finite-positive factor is collectively validated at
-plan construction. A forward/backward pair scales by the product of all
-selected spatial extents; identity axes do not contribute.
-
-## Independent distributed C2R (BRFFT)
-
-`C2rPlan<R, N, M>` accepts a canonical **complex** input pencil or array;
-no preceding R2C plan or forward transform is required. `from_shape` takes the
-reduced complex shape and an explicit original real length, since `n/2+1`
-does not determine whether `n` was odd or even. `from_array` and `from_pencil`
-accept the same real length.
-
-```rust,ignore
-let plan = C2rPlan::<f64, 3, 2>::from_shape(
-    topology, [5, 6, 7], 8, ExtraShape::scalar(),
-)?;
-// Input: canonical complex [5, 6, 7]; output: real [8, 6, 7].
-let mut input = plan.allocate_input()?;
-let mut output = plan.allocate_output()?;
-let mut workspace = plan.allocate_workspace()?;
-// Populate input with a valid half-spectrum before execution.
-plan.forward(&input, &mut output, &mut workspace)?; // raw positive-sign C2R
-plan.inverse(&output, &mut input, &mut workspace)?; // normalized negative-sign R2C
-```
-
-The lowest selected Rust axis is the C2R boundary by default, visited last
-among selected axes of the descending route (the opposite endpoint to
-`R2cPlan`); `from_pencil_with_reduction_axis` can select another axis.
-`forward` uses the unnormalized Julia `BRFFT` convention; `backward` is raw
-negative-sign R2C, while `inverse` divides R2C output by the product of
-selected real extents. `output_pencil()` is authoritative for the physical
-result: the default full-selection descending route composes back to identity
-real memory order, while partial selections and explicit reduction axes keep
-the route's actual permutation and decomposition.
-Each of the three constructors has one `_with_selection_and_layout` variant;
-pass `AxisSelection::all()` or `DistributedLayout::default()` for unchanged options.
-These support extra batches, both transpose methods and `permute_dims = false`;
-`with_fftw(options)` preserves this orientation.
-Defaults remain RustFFT even when `fftw` is enabled.
-
-Sources are preserved. Collective descriptor/preflight failures also preserve
-destinations and workspaces. Forward uses the existing R2C reverse endpoint
-validation, including all selected transverse axes in its tolerance; invalid
-DC/Nyquist planes leave the destination unchanged after private workspace use.
-Constructors and execution require matching collective call order on every rank;
-workspace allocation is noncollective and workspaces are plan-bound. This initial
-API is **out-of-place only**, without in-place, timing, collection, or overlap
-variants. It does not add C2R stages to arbitrary mixed-axis plans.
-
-## Distributed C2C FFT
-
-A C2C plan accepts `AxisSelection<N>` and builds one stage per selected axis,
-in ascending logical-axis order; the input list order is ignored. Unselected
-axes have no FFT stage or transition. The input is identity memory order with
-the default trailing-axis decomposition `[N-M..N)`. When a selected axis is
-distributed, its grid slot moves to the preceding local transform axis (or the
-smallest local axis for the first stage). By default, each selected axis moves
-to the first physical memory position; `DistributedLayout::permute_dims =
-false` keeps every stage in identity memory order and uses column-major prefix
-strides. An empty selection is a validated no-op with unchanged layout and
-values. In-place calls retain the public Input/Output state transition. Inverse
-and raw-backward normalization includes only selected axes.
-
-Enable the feature in this workspace with
-`cargo check -p pencil-fft --features system --locked`. The public
-`C2cPlan` supports `N >= 2` and `1 <= M < N`, default identity/trailing-
-decomposition input pencils, exact extra shapes, reusable plan-bound
-`C2cOutOfPlaceWorkspace`, and input-preserving forward, normalized inverse,
-and raw positive-sign backward execution. Forward consumes the canonical input
-layout and produces the selected output layout; both inverse and raw backward
-consume that output layout and produce canonical input. Raw backward does not
-normalize, so a forward/backward pair scales by the product of selected
-spatial extents; identity axes and extra dimensions do not contribute. Construction and execution are collective
-on the topology's Cartesian communicator; every rank must call matching
-operations in order and select the same `TransposeMethod`. The selected method is appended to the
-minimal checked C2C descriptor (after global shape, process grid, extra shape,
-axis mask, value kind, precision width, and method), so a rank-local method
-mismatch returns
-`FftError::CollectiveDescriptorMismatch` before native FFT, output, workspace,
-or in-place state changes. Each rank checks its actual source and destination
-against the plan before a full-Cartesian preflight agreement, and no data is
-changed before that initial agreement. Once execution starts, a resource or
-later transition metadata failure may mutate the workspace; no general
-allocation-free rollback is promised. Point-to-point uses the existing
-changed-axis topology context, fixed internal `0x5054` tag, receive-before-send,
-wait-all, and MPI failure contract; it reserves request metadata. Do not
-overlap unfinished point-to-point transposes on that context. The
-`distributed` API is not enabled by default.
+Use `tenferro-fft` directly for local C2C, R2C, and C2R. For distributed
+transforms, replace the old per-family plans with `MpiFftPlan`. `fftn` supports
+in-place and out-of-place execution. `rfftn` and `irfftn` use separate real
+and complex arrays. Move the real axis to the end of the axis list and supply
+its original length to `irfftn`. Per-axis Fourier signs and mixed-family plans
+have no replacement. See the [migration notes](crates/pencil-fft/README.md#compatibility-notes)
+and the [MPI example](crates/pencil-fft/examples/mpi_directions.rs).
 
 ## Distributed R2R DCT/DST
 
@@ -491,8 +344,7 @@ memory position, so selected axes come first in reverse stage order, ahead of
 the unselected axes; an explicit `DistributedLayout` can retain identity memory
 order with strided line kernels. `forward`, normalized paired `inverse`, and raw paired `backward` are input-preserving and support
 real or complex `f32`/`f64`. The in-place API uses a plan-bound
-`ManyPencilArray` and the shared `Input -> Poisoned -> Output` state contract;
-public `R2rState` reuses that completion-state enum. R2R descriptor agreement
+`ManyPencilArray` and tracks its state with `R2rState`. R2R descriptor agreement
 includes scalar value kind, underlying precision, all
 per-axis kind codes, and transport before local native planning or data writes.
 
@@ -508,88 +360,19 @@ poisoned before its first write, and any later failure or panic leaves it
 `Poisoned`, so callers reallocate it. A mutable output view may contain
 arbitrary spectral data for either reverse operation.
 
-## Distributed mixed-axis plans
+`DhtPlan` uses `AxisSelection` instead of per-axis kinds. Duplicate and
+out-of-bounds axes are rejected. The plan visits selected axes in ascending
+order. An empty selection leaves the data and layout unchanged.
 
-`MixedC2cPlan<R, N, M>` and `MixedR2cPlan<R, N, M>` apply a typed
-`[AxisTransform; N]` to logical axes. `None` has no route stage, `Fft` is a
-complex FFT, `R2r(AxisR2rKind::Fftw(...))` selects a DCT or DST, and
-`R2r(AxisR2rKind::Dht)` selects a Hartley transform. The canonical input uses
-identity memory permutation and the trailing-`M` decomposition; `from_shape`
-builds it and the pencil/array constructors require that layout. `MixedC2cPlan`
-rejects `Rfft` and executes its nonidentity axes in ascending logical order; an
-empty selection is a no-op. `MixedR2cPlan` requires exactly one `Rfft`, performs
-it first, and then executes the other nonidentity axes in ascending logical
-order. It reduces only the RFFT axis and is not an arbitrary multi-RFFT/BRFFT
-graph API. `output_pencil()` is authoritative for the physical result: with
-`permute_dims = true`, each transformed axis moves to the first memory position,
-and partial selections keep the route's actual composition rather than a fixed
-reversal. Reverse operations traverse the recorded stages and transitions
-backwards: the inverse complex suffix runs first, then endpoint validation,
-then C2R, and the initial real redistribution last returns the result to the
-canonical input layout. Both plans
-provide
-input-preserving out-of-place forward/inverse/raw-backward operations,
-plan-bound workspaces, checked single-allocation in-place arrays, both
-Alltoallv and point-to-point transitions, and the same normalized/raw pairing
-as the homogeneous plans. `MixedR2cPlan` validates finite DC/Nyquist planes
-collectively before C2R output and preserves the poisoned in-place state after
-post-start errors or panics; a representation handoff panic may discard the
-backing owner. `DistributedLayout::permute_dims = false` selects the strided
-per-line kernels. The mixed descriptors use distinct collective
-operation words, scalar widths, reduced shape, axis transform codes, and
-transport policy, so mixed and legacy calls cannot accidentally agree.
-
-Mixed reverse endpoint acceptance is checked after undoing the complex suffix
-and before C2R, separately for every extra batch and constrained DC/Nyquist plane.
-All endpoint components must be finite. For each nonidentity suffix stage `a`
-of length `n`, let `E_a` be its backend-independent logical error-model length:
-`n` for FFT/DHT, `2 * (n - 1)` for DCT-I, `2 * (n + 1)` for DST-I,
-`4 * n` for DCT/DST-II/III, and `8 * n` for DCT/DST-IV. This is not the public
-workspace-capacity accessor. Let `s_a` be its logical normalization factor,
-and `b_a` zero for FFT or two for R2R/DHT.
-Define `D = 1 + sum(ceil_log2(E_a) + b_a)` and `P = product(s_a)`.
-The RFFT, identities, and the initial real boundary redistribution are excluded.
-A plane passes if either its maximum absolute imaginary component is at most
-`128 * min_subnormal_R * D`, or its imaginary L2 norm is at most
-`128 * epsilon_R * D` times its real L2 norm. Raw `backward` multiplies only
-the absolute threshold by `P`; `inverse` does not. R2R/DHT error-model lengths
-are not generally their normalization factors. Odd lengths constrain DC only
-(including length one); even lengths also constrain Nyquist. The
-`MixedR2cPlan` reverse-method rustdoc specifies the same policy and failure
-boundaries. This is an acceptance policy, not a formal numerical-error bound.
-
-The existing `tools/fftw-reference` Julia/FFTW checker remains the independent
-numerical reference for the component FFT, R2R, DHT, and R2C kernels. Mixed
-plans are validated by composing those same one-axis references in route order.
-The reusable oracle is `tools/fftw-reference/mixed_reference.jl`; focused MPI
-coverage is in `crates/pencil-fft/tests/distributed_mixed.rs`.
-
-## Per-axis Fourier directions, timing, and send overlap
-
-`FourierDirections<N>` selects `FourierDirection::Forward` (negative exponent)
-or `Backward` (positive exponent) per complex FFT axis. `C2cPlan`,
-`MixedC2cPlan`, and `MixedR2cPlan` expose `with_fft_directions`; it collectively
-creates a fresh core with strict endpoint-pencil `Arc` identity, even with
-RustFFT or unchanged signs. Use the returned plan's endpoint pencils and new
-workspaces/in-place arrays. Direct `from_shape_with_fft_directions` constructors
-instead accept `same_layout` plus matching `ExtraShape`. Existing constructors
-keep their original signs. A configured positive-sign forward pairs with a
-negative-sign reverse; only `inverse` normalizes. Identity, R2R and RFFT axes must retain the default direction.
-The existing closed `AxisTransform` and error enums remain unchanged.
-
-The six original distributed CPU plan families (not `C2rPlan`) provide `forward_with_timing`,
+`R2rPlan` and `DhtPlan` provide `forward_with_timing`,
 `inverse_with_timing`, `backward_with_timing`, and corresponding in-place
 methods. `TransformTiming<N>` stores local-rank, fixed-size route-stage records:
 local transform time/call count, transition time/call count, and pack/unpack and
 transport wait measurements. Reports use `std::time::Instant`; there is no
 implicit global timing reduction. Alltoallv records its collective wait rather
 than inventing separate receive/send waits. A transition between route stages
-`i` and `i + 1` is assigned to slot `i`. C2C and `MixedR2cPlan` also report
-their initial transition in slot 0, so a `k`-stage mixed R2C report counts `k`
-transitions (the initial real redistribution plus `k - 1` inter-stage ones);
-the homogeneous R2C, R2cPlan reverse C2R, R2R, and DHT families exclude their
-input/output boundary redistributions. The independent `C2rPlan` has no timing,
-in-place, collection, or overlap API.
+`i` and `i + 1` is assigned to slot `i`. Initial and final redistributions
+are excluded from the stage slots for these two plans.
 
 For point-to-point plans, the out-of-place `*_with_overlap` methods wait for
 receives and unpack first, execute the next local FFT while sends can still be
@@ -602,14 +385,12 @@ old, profiled and overlap calls have distinct collective operation words.
 
 ## Optional native CPU FFTW backend
 
-Enable `pencil-fft/fftw` to use explicit `new_fftw` constructors for local C2C,
-R2C/C2R, R2R and DHT plans. All distributed families provide `with_fftw(options)`;
-the six original families also provide native shape constructors. Existing constructors **always select RustFFT /
-RealFFT**, even when the feature is enabled; default builds need no native FFTW.
-Distributed FFTW construction and `with_fftw` rebuilds require the exact expected
-endpoint-pencil `Arc`s, not just matching layouts. Rebuilds need new plan-bound workspaces and
-in-place arrays; sufficient buffer size does not make old ones reusable.
-Fourier-direction rebuilding preserves the selected backend. See the
+Enable `pencil-fft/fftw` for `LocalR2rPlan::new_fftw` and `LocalDhtPlan::new_fftw`.
+Distributed `R2rPlan` and `DhtPlan` also offer `from_shape_with_fftw` and
+`with_fftw`. These plans require the exact endpoint-pencil `Arc`s returned by
+the native plan. A rebuild requires new workspaces and in-place arrays.
+Enabling the feature does not change the default provider. For `MpiFftPlan`,
+use the [engine constructors](#unified-distributed-fft-plan) instead. See the
 [`pencil-fft` crate-level compatibility and failure contract](https://docs.rs/pencil-fft/latest/pencil_fft/#distributed-compatibility-and-failure-contract).
 
 `PlanOptions` selects `PlanningRigor::{Estimate, Measure, Patient, Exhaustive}`
@@ -634,8 +415,7 @@ Compatibility: native DCT/DST `embedding_len()` and too-small-buffer errors'
 Old larger local buffers remain valid, with unused tails untouched; a compact
 native buffer is not sufficient for a RustFFT plan unless it meets that plan's
 getters. Distributed shared embedding lines use the maximum stage requirement,
-so they may not shrink when another stage dominates. Mixed-plan endpoint
-acceptance still uses the independent, unchanged logical tolerance model above.
+so they may not shrink when another stage dominates.
 No RSS reduction or speedup is promised.
 Planning/destruction are locked per precision, and the adapter resets its
 planning time limit to NO_TIMELIMIT. Uncoordinated foreign FFTW planner/state
@@ -655,12 +435,10 @@ not an invented prior foreign setting.
 `PlanOptions::with_wisdom_only(true)` requests native `FFTW_WISDOM_ONLY`:
 planning fails with `NullPlan` if compatible wisdom is unavailable, rather than
 silently planning afresh. Train/import wisdom with the required precision,
-rigor, thread count and plan forms first; C2C needs both in-place and
-out-of-place native plans. `with_conserve_memory(true)` requests native
-`FFTW_CONSERVE_MEMORY`, not a measured memory-reduction guarantee. Both flags
+rigor, thread count and plan forms first. `with_conserve_memory(true)` requests
+native `FFTW_CONSERVE_MEMORY`, not a measured memory-reduction guarantee. Both flags
 default false; `wisdom_only()` and `conserve_memory()` report the settings.
-All distributed families agree both flags before native planning and preserve
-them through either direction/backend configuration order. Mandatory alignment
+`R2rPlan` and `DhtPlan` agree both flags before native planning. Mandatory alignment
 safety and existing input-preservation contracts are unchanged; arbitrary unsafe
 FFTW flags are not exposed.
 
@@ -687,24 +465,14 @@ cargo test -p pencil-fft --features fftw --test fftw_local -- --ignored
 cargo test -p pencil-fft --features fftw --lib native_r2r_oracles_and_workspace_contracts -- --ignored
 cargo test -p pencil-fft --features fftw --lib native_dht_oracles_and_workspace_contracts -- --ignored
 PENCIL_FFT_BACKEND=fftw tools/fftw-reference/check.sh
-PENCIL_FFT_BACKEND=fftw PENCIL_FFT_DIRECTION_ORDER=directions-first tools/fftw-reference/check.sh
 PENCIL_FFT_BACKEND=fftw PENCIL_FFT_THREADS=2 tools/fftw-reference/check.sh
 ```
 
 ## Local Julia/FFTW reference validation
 
-The opt-in checker generates temporary Julia 1.12.6/FFTW.jl
-1.10.0 references and validates the distributed C2C, R2C/C2R, R2R, and DHT
-forward/inverse/raw backward APIs at 1, 4, and 6 MPI ranks with both
-transpose methods and both memory-layout policies. It covers exactly 96
-format-8 fixtures and 164 base case/layout configurations per memory-layout
-policy (328 with both policies and 656 with both transports), including
-mixed-axis C2C/R2C and real/complex R2R and DHT `f32`/`f64`.
-A separate direction-format generator adds 5 signed-axis fixtures and 40
-configurations per MPI size, retaining all 96 base fixtures and 328 base
-policy/layout runs. The combined total is 101 fixtures and 696 configurations
-per MPI size. Direction-specific corruption checks also verify that ignoring
-or altering Fourier signs is detected.
+The checker generates Julia 1.12.6 and FFTW.jl 1.10.0 references for the
+MPI tests. Historical mixed and signed-axis fixtures are not evidence for
+an executable plan in the current API.
 The external comparison is explicitly opt-in; normal Rust tests need no Julia.
 See [`tools/fftw-reference/README.md`](tools/fftw-reference/README.md) and run
 `tools/fftw-reference/check.sh` only when Julia, FFTW.jl, and MPI are locally
@@ -1184,42 +952,14 @@ cargo doc --workspace --no-deps --locked
 cargo doc -p pencil-fft --features system --no-deps --locked
 cargo test --workspace --doc --locked -- --show-output
 cargo test -p pencil-fft --features system --doc --locked -- --show-output
-# The distributed suites cover C2C, R2C, independent C2R, R2R, and mixed-axis
-# plans over Alltoallv/P2P, and the unified plans also run the point-to-point
-# route with the out-of-place overlap option. Distributed C2C, R2cPlan
-# (including its reverse C2R route), R2R, and mixed plans have in-place APIs;
-# the independent C2rPlan is out-of-place only, without in-place, timing, or
-# overlap variants. Local C2C and local R2C also have in-place APIs.
+# One test binary per MPI launch, with a single MPI initialization per rank.
 for n in 1 4 6; do
-  timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
-    cargo test -p pencil-fft --features system --test distributed_c2c \
-      --locked distributed_c2c_one_mpi_binary -- --exact --nocapture --test-threads=1 || exit 1
-  timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
-    cargo test -p pencil-fft --features system --test distributed_c2c \
-      --locked distributed_c2c_contract_one_mpi_binary -- --exact --nocapture --test-threads=1 || exit 1
-  timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
-    cargo test -p pencil-fft --features system --test distributed_c2r \
-      --locked distributed_c2r_one_mpi_binary -- --exact --nocapture --test-threads=1 || exit 1
-  # Optional FFTW counterpart: add --features system,fftw and run
-  # distributed_c2r_fftw_one_mpi_binary with --exact --ignored.
-  timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
-    cargo test -p pencil-fft --features system --test distributed_r2r \
-      --locked -- --nocapture --test-threads=1 || exit 1
-  timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
-    cargo test -p pencil-fft --features system --test distributed_mixed \
-      --locked -- --nocapture --test-threads=1 || exit 1
-  # The unified plan is checked against the legacy C2C plan on the same inputs,
-  # its real plans against analytic spectra and the InvalidSpectrum contract,
-  # and its local stages are checked for zero allocations.
-  timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
-    cargo test -p pencil-fft --features system --test distributed_unified_c2c \
-      --locked -- --nocapture --test-threads=1 || exit 1
-  timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
-    cargo test -p pencil-fft --features system --test distributed_unified_real \
-      --locked -- --nocapture --test-threads=1 || exit 1
-  timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
-    cargo test -p pencil-fft --features system --test distributed_unified_no_alloc \
-      --locked -- --nocapture --test-threads=1 || exit 1
+  for suite in distributed_unified_c2c distributed_unified_real distributed_unified_no_alloc \
+      distributed_r2r r2r_timing_overlap collections; do
+    timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
+      cargo test -p pencil-fft --features system --test "$suite" \
+        --locked -- --nocapture --test-threads=1 || exit 1
+  done
   # The same plans on a caller-supplied FFTW engine: numeric agreement with the
   # CPU reference, a known DC value, a real length of one, a steady-state
   # allocation count on the adopted engine, and the agreed rejection of engines
@@ -1262,18 +1002,7 @@ done
 ```
 
 Rustdoc tests cover usage examples and compile-time borrowing and visibility
-restrictions. `LocalR2cPlan` preserves its source by copying one line at a time
-into caller-owned initialized storage, uses caller-owned complex scratch, and
-provides a packed single-allocation in-place API. It exposes the original real
-length `n`, the reduced complex length `n/2+1`, and the shared native scratch
-requirement; forward and backward are unscaled and inverse divides each line by
-`n`. The in-place API owns one `Vec<Complex<R>>` and exposes only its
-initialized real or complex prefix for the current state. Its inverse and
-backward accept only strict-zero DC and, for even lengths, Nyquist imaginary
-components; for odd lengths greater than one, the final-bin imaginary
-component is unconstrained, while `n = 1` DC remains constrained. Ordinary
-validation errors preserve data and workspace, while backend/resource panics
-are not converted.
+restrictions.
 
 The topology constructors are collective over an MPI intracommunicator. Run
 each integration-test binary with one MPI initialization per process, and drop
@@ -1296,8 +1025,8 @@ The remaining changes preserve public
 signatures but change some error outcomes in `pencil-io`; the
 [`pencil-io` README](crates/pencil-io/README.md#compatibility-notes) lists them.
 
-Separately, #234 removes `LocalC2cNdPlan` and `LocalC2cNdError`; the
-[`pencil-fft` README](crates/pencil-fft/README.md#compatibility-notes) records it.
+For the local and distributed Fourier API removals in #234 and #236, see the
+[`pencil-fft` migration notes](crates/pencil-fft/README.md#compatibility-notes).
 
 #198's triage expected `MpiTopology::new` and `MpiTopology::auto` to narrow from
 `C: Communicator` to `C: CommunicatorCollectives`. In this tree they still
@@ -1311,7 +1040,7 @@ need a communicator that implements `CommunicatorCollectives`.
 | Package | Purpose |
 |---|---|
 | [`pencil-array`](crates/pencil-array/README.md) | MPI-distributed arrays, layouts and transposes |
-| [`pencil-fft`](crates/pencil-fft/README.md) | MPI-free local FFTs, with optional distributed/native backends |
+| [`pencil-fft`](crates/pencil-fft/README.md) | Local DCT, DST, and DHT, with optional distributed FFTs and native FFTW |
 | [`pencil-fftw`](crates/pencil-fftw/README.md) | Optional native FFTW adapter |
 | [`pencil-io`](crates/pencil-io/README.md) | MPI-IO by default; optional serial HDF5 without MPI or parallel HDF5 |
 

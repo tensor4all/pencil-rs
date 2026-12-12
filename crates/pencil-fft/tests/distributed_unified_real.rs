@@ -16,9 +16,8 @@ use std::{f64::consts::TAU, sync::Arc, time::Duration};
 use mpi::{collective::SystemOperation, datatype::Equivalence, traits::*};
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::{
-    AxisSelection, C2rPlan, Complex, DistributedLayout, FftError, FftNorm, FftReal, FftnOptions,
-    MpiFftError, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace, R2cPlan,
-    TransposeMethod,
+    Complex, DistributedLayout, FftError, FftNorm, FftReal, FftnOptions, MpiFftError, MpiFftPlan,
+    MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace, TransposeMethod,
 };
 use tenferro_tensor::TensorScalar;
 
@@ -156,6 +155,8 @@ fn scales(norm: FftNorm, lengths: f64) -> (f64, f64) {
     }
 }
 
+mod unified_layout;
+
 /// Resolves `axes` like the plan: negative from `N`, empty for every axis, and
 /// the last listed axis is the real axis.
 fn resolve<const N: usize>(axes: &[isize]) -> (Vec<usize>, [bool; N]) {
@@ -220,6 +221,7 @@ fn real_case<R: Real, const N: usize, const M: usize>(
 {
     let (listed, mask) = resolve::<N>(axes);
     let real_axis = *listed.last().unwrap();
+    let order = std::iter::once(real_axis).chain((0..N).filter(|&a| mask[a] && a != real_axis));
     let n = real_shape[real_axis];
     let mut complex_shape = real_shape;
     complex_shape[real_axis] = n / 2 + 1;
@@ -395,19 +397,13 @@ fn real_case<R: Real, const N: usize, const M: usize>(
                 &format!("{case} overlap r2c inverse {norm:?}"),
             );
         }
-        if norm == FftNorm::Backward && layout == DistributedLayout::default() {
-            let legacy = R2cPlan::<R, N, M>::from_pencil_with_reduction_axis(
-                Pencil::new_default(Arc::clone(topology), real_shape).unwrap(),
-                extra.clone(),
-                AxisSelection::from_indices(listed.iter().copied()).unwrap(),
-                real_axis,
-            )
-            .unwrap();
-            assert!(
-                plan.output_pencil().same_layout(legacy.output_pencil()),
-                "{case}: the R2C route matches the legacy route"
-            );
-        }
+        unified_layout::assert_route(
+            plan.output_pencil(),
+            topology,
+            complex_shape,
+            order.clone(),
+            layout.permute_dims,
+        );
 
         // Standalone complex to real: the canonical input is complex.
         let options = options.shape(Some(output_lengths.clone()));
@@ -535,20 +531,13 @@ fn real_case<R: Real, const N: usize, const M: usize>(
             &mut output,
             signal_at,
         );
-        if norm == FftNorm::Backward && layout == DistributedLayout::default() {
-            let legacy = C2rPlan::<R, N, M>::from_pencil_with_reduction_axis(
-                Pencil::new_default(Arc::clone(topology), complex_shape).unwrap(),
-                n,
-                extra.clone(),
-                AxisSelection::from_indices(listed.iter().copied()).unwrap(),
-                real_axis,
-            )
-            .unwrap();
-            assert!(
-                plan.output_pencil().same_layout(legacy.output_pencil()),
-                "{case}: the C2R route matches the legacy route"
-            );
-        }
+        unified_layout::assert_route(
+            plan.output_pencil(),
+            topology,
+            real_shape,
+            order.clone().rev(),
+            layout.permute_dims,
+        );
     }
 }
 

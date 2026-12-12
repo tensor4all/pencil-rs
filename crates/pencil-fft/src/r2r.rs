@@ -89,7 +89,7 @@ impl R2rKind {
 /// self-paired discrete Hartley transform without changing [`R2rKind`].
 #[cfg(feature = "distributed")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AxisR2rKind {
+pub(crate) enum AxisR2rKind {
     /// One of the legacy FFTW-compatible DCT/DST kinds.
     Fftw(R2rKind),
     /// The discrete Hartley transform.
@@ -169,9 +169,6 @@ mod private {
     }
 }
 
-// `FftReal` is sealed to `f32` and `f64`, so these blanket impls expose
-// exactly the legacy four scalar representations while letting the mixed
-// generic kernels name their real and complex endpoint types.
 impl<R: FftReal> R2rScalar for R {
     type Real = R;
 }
@@ -254,8 +251,7 @@ pub enum LocalR2rError {
 /// scratch. FFTW uses native DCT/DST kernels, requiring only `n` complex workspace
 /// values as two contiguous real component buffers, with zero FFT scratch.
 /// Larger workspaces remain valid; their unused tails and all native scratch
-/// are preserved. Mixed-plan error estimates use a separate, backend-independent
-/// model length, unchanged by this compact native workspace.
+/// are preserved.
 ///
 /// # Example
 ///
@@ -287,8 +283,6 @@ pub enum LocalR2rError {
 pub struct LocalR2rPlan<T: R2rScalar> {
     core: R2rPlanCore<T>,
     kind: R2rKind,
-    #[cfg(feature = "distributed")]
-    error_model_len: usize,
     normalization_factor: usize,
 }
 
@@ -575,8 +569,6 @@ impl<T: R2rScalar> LocalR2rPlan<T> {
         Ok(Self {
             core: R2rPlanCore::new_rust(line_len, model_len)?,
             kind,
-            #[cfg(feature = "distributed")]
-            error_model_len: model_len,
             normalization_factor,
         })
     }
@@ -604,8 +596,6 @@ impl<T: R2rScalar> LocalR2rPlan<T> {
         Ok(Self {
             core,
             kind,
-            #[cfg(feature = "distributed")]
-            error_model_len: _model_len,
             normalization_factor,
         })
     }
@@ -645,12 +635,6 @@ impl<T: R2rScalar> LocalR2rPlan<T> {
     /// and normalization factor. Oversized workspace tails are preserved.
     pub fn embedding_len(&self) -> usize {
         self.core.embedding_len()
-    }
-
-    /// Returns the backend-independent model length for mixed-plan error estimates.
-    #[cfg(feature = "distributed")]
-    pub(crate) fn error_model_len(&self) -> usize {
-        self.error_model_len
     }
 
     /// Returns the FFT scratch length (zero for native FFTW R2R).
@@ -1468,10 +1452,7 @@ mod tests {
                         super::super::BackendKind::Fftw => n,
                     }
                 );
-                assert_eq!(
-                    (plan.error_model_len(), plan.normalization_factor()),
-                    expected
-                );
+                assert_eq!(plan.normalization_factor(), expected.1);
                 if plan.backend_kind() == super::super::BackendKind::RustFft && n < expected.0 {
                     // A compact native buffer is not sufficient for RustFFT.
                     let source = input::<T>(n, 1);
@@ -1504,10 +1485,7 @@ mod tests {
                 }
                 // Metadata-only mutation: never execute this altered plan.
                 plan.core.embedding_len = 0;
-                assert_eq!(
-                    (plan.error_model_len(), plan.normalization_factor()),
-                    expected
-                );
+                assert_eq!(plan.normalization_factor(), expected.1);
             }
         }
 
