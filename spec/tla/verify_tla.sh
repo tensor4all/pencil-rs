@@ -11,6 +11,10 @@ TLA2TOOLS_JAR="$(CDPATH='' cd -- "$(dirname -- "$TLA2TOOLS_JAR")" && pwd)/$(base
 CDPATH='' cd -- "$(dirname -- "$0")"
 
 checks=(
+  'CollectiveCrossApi3Ranks.cfg:CollectiveProtocol.tla'
+  'CollectiveGather1Rank.cfg:CollectiveProtocol.tla'
+  'CollectiveGather3Ranks.cfg:CollectiveProtocol.tla'
+  'CollectiveRemap3Ranks.cfg:CollectiveProtocol.tla'
   'P2pOverlap3Ranks.cfg:P2pOverlapProtocol.tla'
   'P2pOverlap3RanksIdleRank.cfg:P2pOverlapProtocol.tla'
   'P2pOverlap3RanksSkipSelf.cfg:P2pOverlapProtocol.tla'
