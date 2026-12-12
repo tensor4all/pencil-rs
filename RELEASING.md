@@ -20,8 +20,8 @@ availability. No Julia/GPU helper packages are part of this release.
   native HDF5 1.12.1 or newer: serial tests select the serial variant, and parallel
   tests select parallel HDF5 built with the same MPI. Use the same MPI at runtime.
   FFTW checks need separately installed f32/f64 base and thread runtimes. Default
-  `pencil-fft` is RustFFT/RealFFT and
-  MPI-free; native FFTW remains explicit opt-in. Julia is not required.
+  `pencil-fft` runs local real-to-real transforms with RustFFT without MPI.
+  Native FFTW remains explicit opt-in. Julia is not required.
 - Use a clean checkout and separate target directories for each compiler.
   A private Cargo home can isolate registry/build settings. Do not include
   credentials or environment dumps in verification logs or package archives.
@@ -90,10 +90,10 @@ ranks 1/4; distributed transpose/FFT/I/O suites support 1/4/6. For example:
 for n in 1 4 6; do
   timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
     cargo +stable test -p pencil-array --test alltoallv_transpose --locked -- --test-threads=1 || exit $?
-  for case in distributed_c2c_one_mpi_binary distributed_c2c_contract_one_mpi_binary; do
+  for suite in distributed_unified_c2c distributed_unified_real distributed_unified_no_alloc distributed_r2r; do
     timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
-      cargo +stable test -p pencil-fft --features system --test distributed_c2c --locked \
-        "$case" -- --exact --test-threads=1 || exit $?
+      cargo +stable test -p pencil-fft --features system --test "$suite" --locked \
+        -- --test-threads=1 || exit $?
   done
   timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
     cargo +stable test -p pencil-io --features system,parallel-hdf5 --test hdf5_io --locked -- --test-threads=1 || exit $?

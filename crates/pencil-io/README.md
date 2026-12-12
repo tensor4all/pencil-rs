@@ -137,6 +137,6 @@ There is no `CHANGELOG` in this repository; the audit worklog is the migration
 record.
 
 No Julia, FFTW, or GPU is required. If transforms are also needed, `pencil-fft`
-uses MPI-free RustFFT/RealFFT by default, with distributed and native FFTW paths
+uses MPI-free RustFFT for local real-to-real transforms, with distributed and native FFTW paths
 separately opt-in. Source license: MIT; see LICENSE and NOTICE.md for attribution
 and the distinct optional FFTW licensing obligations.

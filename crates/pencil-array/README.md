@@ -88,7 +88,7 @@ extent and true extent but cannot prove a custom typemap correct. Drop the plan
 before MPI finalization. MPI failures, process loss, and arbitrary panics do not
 guarantee recovery.
 
-For transforms, `pencil-fft` uses MPI-free RustFFT/RealFFT by default; its
+For local DCT, DST, and Hartley transforms, `pencil-fft` uses MPI-free RustFFT by default; its
 `distributed` feature adds this crate, and native FFTW is a separate opt-in.
 For collective storage, use `pencil-io`.
 
