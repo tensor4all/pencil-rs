@@ -13,8 +13,6 @@ const MEMBERS: usize = 3;
 
 type ComplexPlan = MpiFftPlan<Complex<f64>, Complex<f64>, 2, 1>;
 type RealPlan = MpiFftPlan<f64, f64, 2, 1>;
-type R2cPlan = MpiFftPlan<f64, Complex<f64>, 2, 1>;
-type C2rPlan = MpiFftPlan<Complex<f64>, f64, 2, 1>;
 
 fn fill_complex(array: &mut [Complex<f64>], member: usize) {
     for (index, value) in array.iter_mut().enumerate() {
@@ -262,7 +260,7 @@ fn same_type_in_place(topology: &Arc<MpiTopology<1>>) {
 }
 
 fn real_families(topology: &Arc<MpiTopology<1>>) {
-    let r2c = R2cPlan::rfftn(
+    let r2c = MpiFftPlan::<f64, Complex<f64>, 2, 1>::rfftn(
         Pencil::new_default(Arc::clone(topology), SHAPE).unwrap(),
         ExtraShape::scalar(),
         &FftnOptions::default(),
@@ -300,7 +298,7 @@ fn real_families(topology: &Arc<MpiTopology<1>>) {
     assert_close(&real_destinations, &before, "R2C collection round trip");
 
     // The standalone complex-to-real plan runs both directions out of place.
-    let c2r = C2rPlan::irfftn(
+    let c2r = MpiFftPlan::<Complex<f64>, f64, 2, 1>::irfftn(
         r2c.output_pencil().clone(),
         ExtraShape::scalar(),
         &FftnOptions::default().shape(Some(SHAPE.to_vec())),

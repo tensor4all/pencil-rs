@@ -93,7 +93,7 @@ impl<T: R2rScalar> R2rStages<T> {
             return transform_into(&stage.local, direction, *norm, src, dst, embedding, scratch)
                 .map_err(Into::into);
         }
-        let count = strided_line_count(src.len(), stage.line_len, stage.stride)?;
+        let count = strided_line_count::<MpiFftError>(src.len(), stage.line_len, stage.stride)?;
         for_each_strided_line(
             src,
             dst,
@@ -129,7 +129,7 @@ impl<T: R2rScalar> R2rStages<T> {
             return transform_in_place(&stage.local, direction, *norm, data, embedding, scratch)
                 .map_err(Into::into);
         }
-        let count = strided_line_count(data.len(), stage.line_len, stage.stride)?;
+        let count = strided_line_count::<MpiFftError>(data.len(), stage.line_len, stage.stride)?;
         for_each_strided_line_in_place(
             data,
             &mut lines[..stage.line_len],

@@ -2,8 +2,8 @@
 //!
 //! All ranks first agree one MAX all-reduce over 10 words, the five-word header
 //! extended to `[header, !header]` so the complemented half yields the minimum.
-//! Then the complete existing plan descriptor (including backend and Fourier
-//! directions) is agreed. The descriptor plus member count specifies the expected
+//! Then the complete existing plan descriptor (including backend and kind
+//! choices) is agreed. The descriptor plus member count specifies the expected
 //! metadata of every member; each member is checked against that plan on every
 //! rank before any execution. Rank-local extents are validated locally, not
 //! compared across uneven ranks. Empty collections are collectively rejected.
@@ -16,13 +16,10 @@
 //! recovery collective is safe at an unknown single-member MPI phase; global panic
 //! recovery is not promised.
 
-use super::mixed::{
-    MixedC2cInPlaceArray, MixedC2cInPlaceWorkspace, MixedC2cPlan, MixedC2cWorkspace, MixedError,
-    MixedR2cInPlaceArray, MixedR2cInPlaceWorkspace, MixedR2cPlan, MixedR2cWorkspace,
-};
 use super::*;
 use crate::R2rScalar;
 use mpi::topology::Communicator;
+use pencil_array::PencilArray;
 
 /// Collection agreement, validation, or indexed execution failure.
 #[derive(Debug, thiserror::Error)]
@@ -72,9 +69,6 @@ pub enum CollectionError<E> {
     },
 }
 
-// Reserved collection operation words: 121..=126 (forward/inverse/backward,
-// then the corresponding in-place operations). Family words: 1..=6 in the
-// order C2C, R2C, R2R, DHT, mixed C2C, mixed R2C.
 pub(crate) fn begin<E, const N: usize, const M: usize>(
     comm: &mpi::topology::CartesianCommunicator,
     operation: u64,
@@ -309,24 +303,6 @@ macro_rules! methods {
     };
 }
 
-impl<R: FftReal, const N: usize, const M: usize> C2cPlan<R, N, M>
-where
-    Complex<R>: Equivalence,
-{
-    fn collection_descriptor(&self) -> &[u64] {
-        &self.core.descriptor
-    }
-    methods!(Complex<R>, Complex<R>, C2cOutOfPlaceWorkspace<R,N,M>, C2cInPlaceArray<R,N,M>, C2cInPlaceWorkspace<R,N,M>, FftError, 1,
-        |p: &Self, s, d, w| p.preflight(Direction::Forward, s, d, w),
-        |p: &Self, s, d, w| p.preflight(Direction::Inverse, s, d, w), preflight_in_place, Self::collection_descriptor);
-}
-impl<R: FftReal + Equivalence, const N: usize, const M: usize> R2cPlan<R, N, M>
-where
-    Complex<R>: Equivalence,
-{
-    methods!(R, Complex<R>, R2cWorkspace<R,N,M>, R2cInPlaceArray<R,N,M>, R2cInPlaceWorkspace<R,N,M>, R2cError, 2,
-        Self::preflight_forward, Self::preflight_inverse, preflight_in_place, Self::collection_descriptor);
-}
 impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> R2rPlan<T, N, M> {
     methods!(T, T, R2rWorkspace<T,N,M>, R2rInPlaceArray<T,N,M>, R2rInPlaceWorkspace<T,N,M>, R2rError, 3,
         |p: &Self, s, d, w| p.collection_preflight(Direction::Forward, s, d, w),
@@ -337,14 +313,6 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> DhtPlan<T, N, M
         |p: &Self, s, d, w| p.collection_preflight(Direction::Forward, s, d, w),
         |p: &Self, s, d, w| p.collection_preflight(Direction::Inverse, s, d, w), collection_preflight_in_place, Self::collection_descriptor);
 }
-impl<R: FftReal, const N: usize, const M: usize> MixedC2cPlan<R, N, M>
-where
-    Complex<R>: Equivalence,
-{
-    methods!(Complex<R>, Complex<R>, MixedC2cWorkspace<R,N,M>, MixedC2cInPlaceArray<R,N,M>, MixedC2cInPlaceWorkspace<R,N,M>, MixedError, 5,
-        Self::collection_preflight_forward, Self::collection_preflight_inverse, collection_preflight_in_place, Self::collection_descriptor);
-}
-
 #[cfg(test)]
 std::thread_local! {
     static FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -389,13 +357,7 @@ pub(crate) fn consume_in_place_panic() {
 #[cfg(test)]
 pub(super) fn panic_regression(topology: &Arc<MpiTopology<1>>) {
     let comm = topology.communicator();
-    let plan = C2cPlan::<f64, 2, 1>::from_shape_with_method(
-        Arc::clone(topology),
-        [comm.size() as usize * 4, 3],
-        ExtraShape::scalar(),
-        TransposeMethod::PointToPoint,
-    )
-    .unwrap();
+    let plan = dht_plan(topology, [comm.size() as usize * 4, 3]);
     let mut arrays = (0..2)
         .map(|_| plan.allocate_in_place().unwrap())
         .collect::<Vec<_>>();
@@ -408,21 +370,23 @@ pub(super) fn panic_regression(topology: &Arc<MpiTopology<1>>) {
 }
 
 #[cfg(test)]
-pub(super) fn regression_cases(topology: &Arc<MpiTopology<1>>) {
-    let plan = C2cPlan::<f64, 2, 1>::from_shape_with_method(
+fn dht_plan(topology: &Arc<MpiTopology<1>>, shape: [usize; 2]) -> DhtPlan<f64, 2, 1> {
+    DhtPlan::from_shape_with_layout(
         Arc::clone(topology),
-        [4, 3],
+        shape,
         ExtraShape::scalar(),
-        TransposeMethod::PointToPoint,
+        DistributedLayout::default(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[cfg(test)]
+pub(super) fn regression_cases(topology: &Arc<MpiTopology<1>>) {
+    let plan = dht_plan(topology, [4, 3]);
     let mut arrays = (0..3)
         .map(|_| {
             let mut a = plan.allocate_in_place().unwrap();
-            a.view_mut()
-                .unwrap()
-                .as_mut_slice()
-                .fill(Complex::new(2.0, 1.0));
+            a.view_mut().unwrap().as_mut_slice().fill(2.0);
             a
         })
         .collect::<Vec<_>>();
@@ -433,19 +397,19 @@ pub(super) fn regression_cases(topology: &Arc<MpiTopology<1>>) {
         plan.forward_many_in_place(&mut arrays, &mut workspace),
         Err(CollectionError::Member {
             index: 1,
-            error: FftError::PreparationFailed
+            error: R2rError::Fft(FftError::PreparationFailed)
         })
     ));
-    assert_eq!(arrays[0].state(), C2cState::Output);
-    assert_eq!(arrays[1].state(), C2cState::Poisoned);
-    assert_eq!(arrays[2].state(), C2cState::Input);
+    assert_eq!(arrays[0].state(), R2rState::Output);
+    assert_eq!(arrays[1].state(), R2rState::Poisoned);
+    assert_eq!(arrays[2].state(), R2rState::Input);
     assert_eq!(arrays[2].view().unwrap().as_slice(), before);
     assert!(arrays[1].view().is_err());
     assert!(matches!(
         plan.forward_many_in_place(&mut arrays[1..], &mut workspace),
         Err(CollectionError::Member {
             index: 0,
-            error: FftError::Array(ArrayError::Poisoned)
+            error: R2rError::Fft(FftError::Array(ArrayError::Poisoned))
         })
     ));
 
@@ -455,7 +419,7 @@ pub(super) fn regression_cases(topology: &Arc<MpiTopology<1>>) {
     let mut destinations = (0..3)
         .map(|_| {
             let mut a = plan.allocate_output().unwrap();
-            a.as_mut_slice().fill(Complex::new(77.0, -2.0));
+            a.as_mut_slice().fill(77.0);
             a
         })
         .collect::<Vec<_>>();
@@ -463,51 +427,22 @@ pub(super) fn regression_cases(topology: &Arc<MpiTopology<1>>) {
         .iter()
         .map(|a| a.as_slice().to_vec())
         .collect::<Vec<_>>();
-    let mut ws = plan.allocate_out_of_place_workspace().unwrap();
-    ws.fft_scratch.clear();
-    if plan.core.fft_scratch_len > 0 {
-        assert!(
-            plan.forward_many(&sources, &mut destinations, &mut ws)
-                .is_err()
-        );
-        assert_eq!(
-            before,
-            destinations
-                .iter()
-                .map(|a| a.as_slice().to_vec())
-                .collect::<Vec<_>>()
-        );
-    }
-    let mut ws = plan.allocate_out_of_place_workspace().unwrap();
-    C2C_CALLBACK_INJECTION.with(|slot| slot.set(Some(C2cCallbackInjection::Error)));
-    assert!(
-        plan.forward_with_overlap(&sources[0], &mut destinations[0], &mut ws)
-            .is_err()
+    let mut ws = dht_plan(topology, [3, 4]).allocate_workspace().unwrap();
+    let ws_before = format!("{ws:?}");
+    assert!(matches!(
+        plan.forward_many(&sources, &mut destinations, &mut ws),
+        Err(CollectionError::Member {
+            index: 0,
+            error: R2rError::Fft(FftError::WorkspaceMismatch)
+        })
+    ));
+    assert_eq!(
+        before,
+        destinations
+            .iter()
+            .map(|a| a.as_slice().to_vec())
+            .collect::<Vec<_>>()
     );
-    let before = destinations
-        .iter()
-        .map(|a| a.as_slice().to_vec())
-        .collect::<Vec<_>>();
-    for _ in 0..2 {
-        assert!(
-            plan.forward_many(&sources, &mut destinations, &mut ws)
-                .is_err()
-        );
-        assert_eq!(
-            before,
-            destinations
-                .iter()
-                .map(|a| a.as_slice().to_vec())
-                .collect::<Vec<_>>()
-        );
-    }
+    assert_eq!(ws_before, format!("{ws:?}"));
     println!("COLLECTION_PRIVATE_OK");
-}
-
-impl<R: FftReal + Equivalence, const N: usize, const M: usize> MixedR2cPlan<R, N, M>
-where
-    Complex<R>: Equivalence,
-{
-    methods!(R, Complex<R>, MixedR2cWorkspace<R,N,M>, MixedR2cInPlaceArray<R,N,M>, MixedR2cInPlaceWorkspace<R,N,M>, MixedError, 6,
-        Self::collection_preflight_forward, Self::collection_preflight_inverse, collection_preflight_in_place, Self::collection_descriptor);
 }

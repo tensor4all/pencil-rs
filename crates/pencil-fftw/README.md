@@ -83,8 +83,7 @@ Old larger local buffers remain valid, with unused tails untouched. Compact
 native buffers must not be used with RustFFT unless they meet that plan's
 getters. Distributed shared embedding lines take the maximum stage requirement,
 which may not shrink when another stage dominates; no RSS reduction or speedup
-is promised. The independent [mixed endpoint tolerance model](../../README.md#distributed-mixed-axis-plans)
-is unchanged and does not use the workspace-capacity getter.
+is promised.
 
 ## Wisdom and CPU threads
 

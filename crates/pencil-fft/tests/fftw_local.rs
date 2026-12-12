@@ -1,8 +1,10 @@
 #![cfg(feature = "fftw")]
 
+//! Native FFTW coverage for local R2R and DHT plans in both precisions.
+
 use pencil_fft::{
-    BackendKind, Complex, FftReal, LocalC2cPlan, LocalDhtPlan, LocalR2cPlan, LocalR2rPlan,
-    PlanOptions, PlanningRigor, R2rKind, R2rScalar,
+    BackendKind, Complex, FftReal, LocalDhtPlan, LocalR2rPlan, PlanOptions, PlanningRigor, R2rKind,
+    R2rScalar,
 };
 use pencil_fft::{export_wisdom, forget_wisdom, import_wisdom};
 use rustfft::num_traits::{FromPrimitive, ToPrimitive, Zero};
@@ -43,21 +45,6 @@ fn close<T: Value>(actual: T, expected: Complex<f64>) {
     };
     assert!((re - expected.re).abs() < e * (1.0 + expected.re.abs()));
     assert!((im - expected.im).abs() < e * (1.0 + expected.im.abs()));
-}
-fn dft(input: &[Complex<f64>], inverse: bool) -> Vec<Complex<f64>> {
-    (0..input.len())
-        .map(|k| {
-            input
-                .iter()
-                .enumerate()
-                .map(|(j, &x)| {
-                    let a = (if inverse { 1.0 } else { -1.0 }) * TAU * (j * k) as f64
-                        / input.len() as f64;
-                    x * Complex::new(a.cos(), a.sin())
-                })
-                .sum()
-        })
-        .collect()
 }
 fn r2r(kind: R2rKind, input: &[Complex<f64>]) -> Vec<Complex<f64>> {
     let n = input.len();
@@ -139,29 +126,24 @@ fn dht(input: &[Complex<f64>]) -> Vec<Complex<f64>> {
         })
         .collect()
 }
-
-fn close_complex<R: FftReal + ToPrimitive>(actual: Complex<R>, expected: Complex<f64>) {
-    let re = actual.re.to_f64().unwrap();
-    let im = actual.im.to_f64().unwrap();
-    let e = if std::mem::size_of::<R>() == 4 {
-        3e-4
-    } else {
-        2e-10
-    };
-    assert!((re - expected.re).abs() < e * (1.0 + expected.re.abs()));
-    assert!((im - expected.im).abs() < e * (1.0 + expected.im.abs()));
+fn dft(input: &[Complex<f64>], inverse: bool) -> Vec<Complex<f64>> {
+    (0..input.len())
+        .map(|k| {
+            input
+                .iter()
+                .enumerate()
+                .map(|(j, &x)| {
+                    let a = (if inverse { 1.0 } else { -1.0 }) * TAU * (j * k) as f64
+                        / input.len() as f64;
+                    x * Complex::new(a.cos(), a.sin())
+                })
+                .sum()
+        })
+        .collect()
 }
 
 fn rust_defaults() {
     for n in [1, 3, 4, 5] {
-        assert_eq!(
-            LocalC2cPlan::<f64>::new(n).unwrap().backend_kind(),
-            BackendKind::RustFft
-        );
-        assert_eq!(
-            LocalR2cPlan::<f64>::new(n).unwrap().backend_kind(),
-            BackendKind::RustFft
-        );
         assert_eq!(
             LocalR2rPlan::<f64>::new(n, R2rKind::DctII)
                 .unwrap()
@@ -171,18 +153,6 @@ fn rust_defaults() {
         assert_eq!(
             LocalDhtPlan::<f64>::new(n).unwrap().backend_kind(),
             BackendKind::RustFft
-        );
-        assert!(
-            LocalC2cPlan::<f64>::new(n)
-                .unwrap()
-                .backend_options()
-                .is_none()
-        );
-        assert!(
-            LocalR2cPlan::<f64>::new(n)
-                .unwrap()
-                .backend_options()
-                .is_none()
         );
         assert!(
             LocalR2rPlan::<f64>::new(n, R2rKind::DctII)
@@ -199,63 +169,8 @@ fn rust_defaults() {
     }
 }
 
-fn edge_native<R: FftReal + ToPrimitive + FromPrimitive>() {
+fn dht_edge<R: FftReal + ToPrimitive + FromPrimitive>() {
     for n in [1, 3, 4, 5] {
-        let source: Vec<_> = (0..n * 2)
-            .map(|i| {
-                Complex::new(
-                    R::from_f64(i as f64 * 0.17 - 0.2).unwrap(),
-                    R::from_f64(i as f64 * 0.09).unwrap(),
-                )
-            })
-            .collect();
-        let p = LocalC2cPlan::<R>::new_fftw(
-            n,
-            PlanOptions::new(PlanningRigor::Estimate, Some(Duration::from_millis(2)))
-                .unwrap()
-                .with_threads(2)
-                .unwrap(),
-        )
-        .unwrap();
-        let mut out = vec![Complex::new(R::zero(), R::zero()); source.len()];
-        let mut scratch = Vec::new();
-        p.forward(&[], &mut [], &mut scratch).unwrap();
-        p.backward(&[], &mut [], &mut scratch).unwrap();
-        p.inverse(&[], &mut [], &mut scratch).unwrap();
-        p.forward_in_place(&mut [], &mut scratch).unwrap();
-        p.backward_in_place(&mut [], &mut scratch).unwrap();
-        p.inverse_in_place(&mut [], &mut scratch).unwrap();
-        p.forward(&source, &mut out, &mut scratch).unwrap();
-        let mut back = vec![Complex::new(R::zero(), R::zero()); source.len()];
-        p.backward(&out, &mut back, &mut scratch).unwrap();
-        for (a, e) in back.iter().zip(source.iter()) {
-            close_complex(
-                *a,
-                Complex::new(
-                    e.re.to_f64().unwrap() * n as f64,
-                    e.im.to_f64().unwrap() * n as f64,
-                ),
-            );
-        }
-        for op in 0..3 {
-            let mut data = source.clone();
-            match op {
-                0 => p.forward_in_place(&mut data, &mut scratch),
-                1 => p.backward_in_place(&mut data, &mut scratch),
-                _ => p.inverse_in_place(&mut data, &mut scratch),
-            }
-            .unwrap();
-            for (input, actual) in source.chunks(n).zip(data.chunks(n)) {
-                let input: Vec<_> = input
-                    .iter()
-                    .map(|x| Complex::new(x.re.to_f64().unwrap(), x.im.to_f64().unwrap()))
-                    .collect();
-                let expected = dft(&input, op != 0);
-                for (&actual, expected) in actual.iter().zip(expected) {
-                    close_complex(actual, expected / if op == 2 { n as f64 } else { 1.0 });
-                }
-            }
-        }
         let d = LocalDhtPlan::<R>::new_fftw(
             n,
             PlanOptions::new(PlanningRigor::Estimate, Some(Duration::from_millis(2)))
@@ -385,139 +300,6 @@ where
                     Complex::new(re, im)
                 })
                 .collect();
-            let mut csrc = vec![Complex::new(T::Real::zero(), T::Real::zero()); 2 * n + 2];
-            for (slot, value) in csrc[1..1 + 2 * n].iter_mut().zip(&source) {
-                *slot = Complex::new(
-                    T::Real::from_f64(value.re).unwrap(),
-                    T::Real::from_f64(value.im).unwrap(),
-                );
-            }
-            let mut cdst = vec![
-                Complex::new(
-                    T::Real::from_f64(77.).unwrap(),
-                    T::Real::from_f64(77.).unwrap()
-                );
-                csrc.len()
-            ];
-            let cp = LocalC2cPlan::<T::Real>::new_fftw(n, options).unwrap();
-            assert_eq!(cp.backend_kind(), BackendKind::Fftw);
-            assert_options(cp.backend_options(), options);
-            cp.forward(&csrc[1..1 + 2 * n], &mut cdst[1..1 + 2 * n], &mut [])
-                .unwrap();
-            for (batch, line) in cdst[1..1 + 2 * n].chunks(n).enumerate() {
-                let expected_c = dft(&source[batch * n..(batch + 1) * n], false);
-                for (k, &value) in line.iter().enumerate() {
-                    close_complex(value, expected_c[k]);
-                }
-            }
-            assert_eq!(cdst[0].re.to_f64().unwrap(), 77.);
-            assert_eq!(cdst.last().unwrap().re.to_f64().unwrap(), 77.);
-            let real_src: Vec<T::Real> = (0..n * 2)
-                .map(|i| T::Real::from_f64(i as f64 * 0.23 - 0.4).unwrap())
-                .collect();
-            let rp = LocalR2cPlan::<T::Real>::new_fftw(n, options).unwrap();
-            assert_eq!(rp.backend_kind(), BackendKind::Fftw);
-            assert_options(rp.backend_options(), options);
-            let m = rp.complex_len();
-            let expected = real_src
-                .chunks(n)
-                .flat_map(|line| {
-                    dft(
-                        &line
-                            .iter()
-                            .map(|&x| Complex::new(x.to_f64().unwrap(), 0.))
-                            .collect::<Vec<_>>(),
-                        false,
-                    )[..m]
-                        .to_vec()
-                })
-                .collect::<Vec<_>>();
-            let mut spectrum = vec![Complex::new(T::Real::zero(), T::Real::zero()); expected.len()];
-            let mut rl = vec![T::Real::zero(); n + 2];
-            rl[n] = T::Real::from_f64(91.).unwrap();
-            rl[n + 1] = T::Real::from_f64(92.).unwrap();
-            let mut cs = Vec::new();
-            rp.forward(&real_src, &mut spectrum, &mut rl, &mut cs)
-                .unwrap();
-            assert_eq!(rl[n].to_f64().unwrap(), 91.);
-            assert_eq!(rl[n + 1].to_f64().unwrap(), 92.);
-            for (a, e) in spectrum.iter().zip(expected.iter()) {
-                close_complex(*a, *e);
-            }
-            let preserved = spectrum.clone();
-            let mut recovered = vec![T::Real::zero(); real_src.len()];
-            let mut cl = vec![Complex::new(T::Real::zero(), T::Real::zero()); m + 2];
-            cl[m] = Complex::new(T::Real::from_f64(93.).unwrap(), T::Real::zero());
-            cl[m + 1] = Complex::new(T::Real::from_f64(94.).unwrap(), T::Real::zero());
-            rp.inverse(&spectrum, &mut recovered, &mut cl, &mut cs)
-                .unwrap();
-            assert_eq!(spectrum, preserved);
-            assert_eq!(cl[m].re.to_f64().unwrap(), 93.);
-            assert_eq!(cl[m + 1].re.to_f64().unwrap(), 94.);
-            for (a, e) in recovered.iter().zip(real_src.iter()) {
-                assert!((a.to_f64().unwrap() - e.to_f64().unwrap()).abs() < 3e-4);
-            }
-            let arbitrary: Vec<_> = (0..2 * m)
-                .map(|i| {
-                    let k = i % m;
-                    Complex::new(
-                        T::Real::from_f64(i as f64 * 0.13 - 0.5).unwrap(),
-                        if k == 0 || (n % 2 == 0 && k + 1 == m) {
-                            T::Real::zero()
-                        } else {
-                            T::Real::from_f64(i as f64 * 0.07).unwrap()
-                        },
-                    )
-                })
-                .collect();
-            rp.backward(&arbitrary, &mut recovered, &mut cl, &mut cs)
-                .unwrap();
-            for (b, line) in arbitrary.chunks(m).enumerate() {
-                for (j, a) in recovered[b * n..(b + 1) * n].iter().enumerate() {
-                    let expected: Complex<f64> = line
-                        .iter()
-                        .enumerate()
-                        .map(|(k, x)| {
-                            let q = TAU * (j * k) as f64 / n as f64;
-                            let weight = if k == 0 || (n % 2 == 0 && k == n / 2) {
-                                1.0
-                            } else {
-                                2.0
-                            };
-                            Complex::new(x.re.to_f64().unwrap(), x.im.to_f64().unwrap())
-                                * Complex::new(q.cos(), q.sin())
-                                * weight
-                        })
-                        .sum();
-                    assert!((a.to_f64().unwrap() - expected.re).abs() < 3e-3);
-                }
-            }
-            rp.forward(&[], &mut [], &mut rl, &mut cs).unwrap();
-            rp.backward(&[], &mut [], &mut cl, &mut cs).unwrap();
-            rp.inverse(&[], &mut [], &mut cl, &mut cs).unwrap();
-            let mut bad = arbitrary.clone();
-            bad[m].im = T::Real::from_f64(1.0).unwrap();
-            let before_output = recovered.clone();
-            let before_line = cl.clone();
-            for inverse in [false, true] {
-                let result = if inverse {
-                    rp.inverse(&bad, &mut recovered, &mut cl, &mut cs)
-                } else {
-                    rp.backward(&bad, &mut recovered, &mut cl, &mut cs)
-                };
-                assert!(result.is_err());
-                assert_eq!(recovered, before_output);
-                assert_eq!(cl, before_line);
-            }
-            let mut packed = rp.allocate_in_place(2).unwrap();
-            packed.real_view_mut().unwrap().copy_from_slice(&real_src);
-            let mut workspace = rp.allocate_in_place_workspace().unwrap();
-            rp.forward_in_place(&mut packed, &mut workspace).unwrap();
-            rp.inverse_in_place(&mut packed, &mut workspace).unwrap();
-            for (a, e) in packed.real_view().unwrap().iter().zip(real_src.iter()) {
-                assert!((a.to_f64().unwrap() - e.to_f64().unwrap()).abs() < 3e-4);
-            }
-
             let mut dst = vec![T::value(99.); src.len()];
             for &kind in [
                 R2rKind::DstI,
@@ -660,15 +442,15 @@ fn native_f32_wisdom_only_r2r_dht() {
 
 #[test]
 #[ignore = "requires native libfftw3.so.3"]
-fn native_f64_all_local() {
-    edge_native::<f64>();
+fn native_f64_all_local_r2r_dht() {
+    dht_edge::<f64>();
     native::<f64>();
     native::<Complex<f64>>();
 }
 #[test]
 #[ignore = "requires native libfftw3f.so.3"]
-fn native_f32_all_local() {
-    edge_native::<f32>();
+fn native_f32_all_local_r2r_dht() {
+    dht_edge::<f32>();
     native::<f32>();
     native::<Complex<f32>>();
 }

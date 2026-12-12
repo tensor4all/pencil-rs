@@ -1,4 +1,4 @@
-//! Structural contracts for the local FFT refactor (#97-#102, #119-#121).
+//! Structural contracts for the local R2R and DHT plans.
 //!
 //! These requirements only remove duplication from the implementation, so
 //! there is no public behavior that can observe them. The checks therefore
@@ -7,8 +7,6 @@
 //! requirement it enforces.
 
 const BACKEND: &str = include_str!("../src/backend.rs");
-const LIB: &str = include_str!("../src/lib.rs");
-const R2C: &str = include_str!("../src/r2c.rs");
 const R2R: &str = include_str!("../src/r2r.rs");
 const DHT: &str = include_str!("../src/dht.rs");
 
@@ -24,10 +22,6 @@ fn production(source: &str) -> &str {
 
 fn normalized(source: &str) -> String {
     source.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn count(haystack: &str, needle: &str) -> usize {
-    haystack.match_indices(needle).count()
 }
 
 /// Returns the brace-delimited block that starts at `open`.
@@ -105,92 +99,11 @@ fn type_bodies(source: &str) -> Vec<&str> {
     bodies
 }
 
-/// #97: out-of-place forward takes no complex line buffer and out-of-place
-/// inverse takes no real line buffer. Validating a fabricated "required"
-/// length for those buffers can never fail, so the fake-length branch must be
-/// removed while the real, complex, and scratch checks stay.
-#[test]
-fn r2c_out_of_place_validation_does_not_invent_line_buffers() {
-    let source = normalized(production(R2C));
-    assert!(
-        !source.contains("source_line_is_real"),
-        "out-of-place validation still selects a fabricated line length for a buffer it does not own"
-    );
-    assert!(
-        !source.contains("self.complex_len, scratch_len"),
-        "forward validation still passes the plan's complex length for a buffer it does not accept"
-    );
-    assert!(
-        !source.contains("self.real_len, complex_line_len"),
-        "inverse validation still passes the plan's real length for a buffer it does not accept"
-    );
-    for required in ["RealLineTooSmall", "ComplexLineTooSmall", "ScratchTooSmall"] {
-        assert!(
-            source.contains(required),
-            "line or scratch validation disappeared: {required}"
-        );
-    }
-}
-
-/// #98, #243: a packed in-place operation derives `(real_len, complex_len,
-/// batch_count)` from the single half-spectrum formula in `validate_lengths`,
-/// validates in-place storage through `LocalR2cInPlaceArray::checked_lengths`,
-/// and casts each backing view once.
-#[test]
-fn r2c_in_place_lengths_are_derived_once_and_views_cast_once() {
-    let source = production(R2C);
-    let formula_sites: usize = function_bodies(source)
-        .iter()
-        .map(|body| count(&normalized(body), "real_len / 2 + 1"))
-        .sum();
-    assert_eq!(
-        formula_sites, 1,
-        "half-spectrum length `real_len / 2 + 1` must be computed in one function in r2c.rs"
-    );
-    let validate_in_place = normalized(body_of(source, "fn validate_in_place("));
-    assert!(
-        validate_in_place.contains("array.checked_lengths("),
-        "validate_in_place must delegate length and storage checks to array.checked_lengths"
-    );
-    assert!(
-        !validate_in_place.contains("checked_in_place_lengths(")
-            && !validate_in_place.contains("checked_storage("),
-        "validate_in_place must not call checked_in_place_lengths or checked_storage directly"
-    );
-    for body in function_bodies(source) {
-        let flat = normalized(body);
-        assert!(
-            !(flat.contains("checked_in_place_lengths(") && flat.contains(".checked_lengths(")),
-            "an in-place path derives the packed lengths twice: {body}"
-        );
-        assert!(
-            count(body, "cast_real_slice_mut(") <= 1,
-            "an in-place path casts the mutable real view more than once: {body}"
-        );
-    }
-}
-
-/// #100: out-of-place and in-place forward share one per-line routine, and the
-/// same holds for inverse, so RealFFT is invoked from shared helpers only.
-#[test]
-fn r2c_line_processing_is_shared_between_place_modes() {
-    let calls = count(production(R2C), "process_with_scratch");
-    assert!(
-        calls <= 2,
-        "out-of-place/in-place line processing is not shared: {calls} RealFFT call sites"
-    );
-}
-
 /// #99: the backend kind and the FFTW options are held in one common type in
 /// `backend.rs`; the plans delegate to it instead of storing both fields.
 #[test]
 fn local_plans_share_backend_kind_and_options() {
-    for (name, source) in [
-        ("lib.rs", LIB),
-        ("r2c.rs", R2C),
-        ("r2r.rs", R2R),
-        ("dht.rs", DHT),
-    ] {
+    for (name, source) in [("r2r.rs", R2R), ("dht.rs", DHT)] {
         let flat = normalized(production(source));
         assert!(
             !flat.contains("backend_options:"),
@@ -208,38 +121,6 @@ fn local_plans_share_backend_kind_and_options() {
     assert!(
         shared,
         "backend.rs must define the shared backend kind + options type"
-    );
-}
-
-/// #121: the r2c backend is constructed through the backend module, so the
-/// test factory hook and the direct `pencil_fftw::plan_*` calls are no longer
-/// duplicated in `r2c.rs`.
-#[test]
-fn r2c_native_planning_goes_through_backend_module() {
-    let source = production(R2C);
-    assert!(
-        !source.contains("before_factory"),
-        "r2c.rs still calls the native factory hook directly"
-    );
-    assert!(
-        !source.contains("pencil_fftw::plan_"),
-        "r2c.rs still plans native transforms directly"
-    );
-    assert!(
-        source.contains("backend::"),
-        "r2c.rs does not build native plans through the backend module"
-    );
-    assert!(
-        production(BACKEND).contains("before_factory"),
-        "backend.rs must keep the native factory hook"
-    );
-    let hook_calls: usize = [LIB, R2C, R2R, DHT]
-        .iter()
-        .map(|source| count(production(source), "before_factory"))
-        .sum();
-    assert_eq!(
-        hook_calls, 0,
-        "native plan construction outside backend.rs still calls the factory hook"
     );
 }
 
@@ -354,30 +235,5 @@ fn r2r_and_dht_share_plan_core() {
     assert!(
         !dht.contains("FftPlanner"),
         "dht.rs still constructs FftPlanner directly instead of R2rPlanCore"
-    );
-}
-
-/// #120: the public forward/backward out-of-place/in-place paths delegate to a
-/// common execution helper instead of calling RustFFT themselves.
-#[test]
-fn local_c2c_paths_delegate_to_shared_execution() {
-    let source = production(LIB);
-    for signature in [
-        "pub fn forward(",
-        "pub fn backward(",
-        "pub fn forward_in_place(",
-        "pub fn backward_in_place(",
-    ] {
-        let body = body_of(source, signature);
-        assert!(
-            !body.contains("with_scratch"),
-            "{signature} still calls RustFFT directly instead of a shared helper"
-        );
-    }
-    let calls =
-        count(source, "process_immutable_with_scratch") + count(source, ".process_with_scratch");
-    assert!(
-        calls <= 2,
-        "the four local c2c execution paths are not shared: {calls} RustFFT call sites"
     );
 }

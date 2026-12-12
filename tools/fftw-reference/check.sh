@@ -14,10 +14,10 @@ case "${PENCIL_FFT_BACKEND-rustfft}" in
     fftw) features=system,fftw ;;
     *) printf 'invalid PENCIL_FFT_BACKEND: %s\n' "$PENCIL_FFT_BACKEND" >&2; exit 1 ;;
 esac
-case "${PENCIL_FFT_DIRECTION_ORDER-native-first}" in
-    native-first|directions-first) ;;
-    *) printf 'invalid PENCIL_FFT_DIRECTION_ORDER: %s\n' "$PENCIL_FFT_DIRECTION_ORDER" >&2; exit 1 ;;
-esac
+if [[ -v PENCIL_FFT_DIRECTION_ORDER ]]; then
+    echo 'PENCIL_FFT_DIRECTION_ORDER was removed with per-axis Fourier signs' >&2
+    exit 1
+fi
 
 threads=${PENCIL_FFT_THREADS-1}
 # Bound the length before arithmetic so even huge inputs cannot overflow Bash.
@@ -224,10 +224,10 @@ require_rank_markers() {
 }
 
 run_direction_reference() {
-    local ranks=$1 directory=$2 log_file=$3
+    local directory=$1 log_file=$2
     direction_status=0
-    timeout --kill-after=5s 120s "$MPIEXEC" "${mpi_flags[@]}" -n "$ranks" env PENCIL_FFTW_DIRECTION_FIXTURES="$directory" \
-        cargo test "${CARGO_TEST_ARGS[@]}" -- --ignored fftw_direction_reference --nocapture --test-threads=1 >"$log_file" 2>&1 || direction_status=$?
+    timeout --kill-after=5s 120s env PENCIL_FFTW_DIRECTION_FIXTURES="$directory" \
+        cargo test "${CARGO_TEST_ARGS[@]}" -- --ignored --exact fftw_direction_reference_parser --nocapture --test-threads=1 >"$log_file" 2>&1 || direction_status=$?
     if ((direction_status != 0)); then
         cat "$log_file" >&2
         return "$direction_status"
@@ -236,12 +236,7 @@ run_direction_reference() {
         cat "$log_file" >&2
         return 1
     }
-    grep -aFq 'PENCIL_FFTW_DIRECTION_REFERENCE_RAN fixtures=5 configurations=40' "$log_file" || {
-        cat "$log_file" >&2
-        return 1
-    }
-    require_rank_markers "$log_file" PENCIL_FFTW_DIRECTION_REFERENCE_RAN_RANK "$ranks" \
-        'fixtures=5 configurations=40' || {
+    grep -aFq 'PENCIL_FFTW_DIRECTION_REFERENCE_PARSED fixtures=5' "$log_file" || {
         cat "$log_file" >&2
         return 1
     }
@@ -308,26 +303,28 @@ run_reference() {
     local ranks=$1
     local fixture_directory=$2
     local log_file=$3
+    local matrix=$4 expected
+    case $matrix in
+        fftw_fourier_reference_matrix) expected='fixtures=32 transport_runs=232' ;;
+        fftw_reference_matrix) expected='fixtures=40 transport_runs=240' ;;
+        *) return 2 ;;
+    esac
     reference_status=0
     timeout --kill-after=5s 120s "$MPIEXEC" "${mpi_flags[@]}" -n "$ranks" \
         env -u PENCIL_FFTW_DIRECTION_FIXTURES PENCIL_FFTW_FIXTURES="$fixture_directory" \
         cargo test "${CARGO_TEST_ARGS[@]}" -- \
-            --ignored fftw_reference_matrix --nocapture --test-threads=1 >"$log_file" 2>&1 || reference_status=$?
+            --ignored --exact "$matrix" --nocapture --test-threads=1 >"$log_file" 2>&1 || reference_status=$?
     if ((reference_status != 0)); then
         cat "$log_file" >&2
         return 1
     fi
     cat "$log_file"
-    require_rank_markers "$log_file" PENCIL_FFTW_REFERENCE_MATRIX_RAN "$ranks" \
-        'fixtures=96 layouts=164 layout_policies=2 total_layouts=328 transport_runs=656 total_fixtures=101 total_configurations=696' || return 1
+    require_rank_markers "$log_file" PENCIL_FFTW_REFERENCE_MATRIX_RAN "$ranks" "$expected"
 }
 
-for ranks in 1 4 6; do
-    run_direction_reference "$ranks" "$DIRECTION_FIXTURES" "$WORK/direction-positive-$ranks.log"
-done
-printf 'direction references accepted at MPI ranks 1, 4, and 6\n'
-# Direction-matrix omissions and MixedR2C outputs must fail, not merely parse.
-for corruption in missing duplicate r2c-forward r2c-inverse r2c-backward r2c-sign r2c-real-imaginary; do
+# Signed-axis fixtures are parser inputs only. No E1 plan accepts per-axis signs.
+run_direction_reference "$DIRECTION_FIXTURES" "$WORK/direction-positive.log"
+for corruption in missing duplicate r2c-real-imaginary; do
     directory="$WORK/direction-$corruption"
     mkdir "$directory"
     cp -- "${direction_files[@]}" "$directory/"
@@ -339,31 +336,18 @@ for corruption in missing duplicate r2c-forward r2c-inverse r2c-backward r2c-sig
             fi
             cp "$directory/mixed_r2c_even.txt" "$directory/mixed_r2c_odd.txt" ;;
         *) "$JULIA_BIN" --compiled-modules=no --startup-file=no --history-file=no --project="$JULIA_PROJECT" -e '
-            path, kind = ARGS
+            path = only(ARGS)
             lines = readlines(path)
             original = copy(lines)
-            if kind == "r2c-sign"
-                i = only(findall(line -> startswith(line, "directions "), lines))
-                count(==("backward"), split(lines[i])) == 1 || error("expected one backward sign")
-                lines[i] = replace(lines[i], "backward" => "forward")
-            elseif kind == "r2c-real-imaginary"
-                i = only(findall(line -> startswith(line, "section input "), lines))
-                values = split(lines[i+1]); parse(Float64, values[2]) == 0 || error("input already imaginary")
-                values[2] = "1.0"
-                lines[i+1] = join(values, " ")
-            else
-                section = replace(kind, "r2c-" => "") * "_expected"
-                i = only(findall(line -> startswith(line, "section " * section * " "), lines))
-                values = split(lines[i+1]); old = parse(Float64, values[1])
-                values[1] = string(old + 100)
-                parse(Float64, values[1]) != old || error("unchanged value")
-                lines[i+1] = join(values, " ")
-            end
+            i = only(findall(line -> startswith(line, "section input "), lines))
+            values = split(lines[i+1]); parse(Float64, values[2]) == 0 || error("input already imaginary")
+            values[2] = "1.0"
+            lines[i+1] = join(values, " ")
             count(lines .!= original) == 1 || error("corruption must change exactly one line")
             write(path, join(lines, "\n") * "\n")
-        ' "$directory/mixed_r2c_even.txt" "$corruption" ;;
+        ' "$directory/mixed_r2c_even.txt" ;;
     esac
-    if run_direction_reference 1 "$directory" "$WORK/$corruption.log"; then
+    if run_direction_reference "$directory" "$WORK/$corruption.log"; then
         printf 'checker accepted direction corruption: %s\n' "$corruption" >&2
         exit 1
     fi
@@ -373,47 +357,9 @@ for corruption in missing duplicate r2c-forward r2c-inverse r2c-backward r2c-sig
             require_direction_rejection "$WORK/$corruption.log" '' 'left: Some("mixed_r2c_odd")'
             require_direction_rejection "$WORK/$corruption.log" '' 'right: Some("mixed_r2c_even")' ;;
         r2c-real-imaginary) require_direction_rejection "$WORK/$corruption.log" '' 'RFFT real sections must have zero imaginary parts' ;;
-        r2c-sign) require_direction_rejection "$WORK/$corruption.log" mixed_r2c_even 'direction forward (real|imag)' ;;
-        *) require_direction_rejection "$WORK/$corruption.log" mixed_r2c_even "direction ${corruption#r2c-} real" ;;
     esac
     printf 'direction corruption rejected: %s\n' "$corruption"
 done
-DIRECTION_CORRUPT="$WORK/direction-corrupt"
-mkdir -p "$DIRECTION_CORRUPT"
-cp -- "$DIRECTION_FIXTURES"/*.txt "$DIRECTION_CORRUPT/"
-first_direction="$DIRECTION_CORRUPT/c2c_2d_3x4_forward-backward.txt"
-"$JULIA_BIN" --compiled-modules=no --startup-file=no --history-file=no --project="$JULIA_PROJECT" -e '
-path = ARGS[1]; lines = readlines(path);
-i = only(findall(line -> startswith(line, "section forward_expected "), lines))
-old = lines[i + 1]
-words = split(old); words[1] = string(parse(Float64, words[1]) + 1.0); lines[i + 1] = join(words, " ")
-parse(Float64, split(old)[1]) != parse(Float64, words[1]) || error("unchanged value")
-open(path, "w") do io; write(io, join(lines, "\n"), "\n"); end
-' "$first_direction"
-if run_direction_reference 1 "$DIRECTION_CORRUPT" "$WORK/direction-corrupt.log"; then
-    printf 'checker accepted a corrupted direction reference\n' >&2
-    exit 1
-fi
-require_direction_rejection "$WORK/direction-corrupt.log" c2c_2d_3x4_forward-backward 'direction forward real'
-printf 'corrupted direction forward_expected rejected as intended\n'
-DIRECTION_BACKWARD_CORRUPT="$WORK/direction-backward-corrupt"
-mkdir -p "$DIRECTION_BACKWARD_CORRUPT"
-cp -- "$DIRECTION_FIXTURES"/*.txt "$DIRECTION_BACKWARD_CORRUPT/"
-first_direction_backward="$DIRECTION_BACKWARD_CORRUPT/c2c_2d_3x4_forward-backward.txt"
-"$JULIA_BIN" --compiled-modules=no --startup-file=no --history-file=no --project="$JULIA_PROJECT" -e '
-path = ARGS[1]; lines = readlines(path);
-i = only(findall(line -> startswith(line, "section backward_expected "), lines))
-old = lines[i + 1]
-words = split(old); words[1] = string(parse(Float64, words[1]) + 1.0); lines[i + 1] = join(words, " ")
-parse(Float64, split(old)[1]) != parse(Float64, words[1]) || error("unchanged value")
-open(path, "w") do io; write(io, join(lines, "\n"), "\n"); end
-' "$first_direction_backward"
-if run_direction_reference 1 "$DIRECTION_BACKWARD_CORRUPT" "$WORK/direction-backward-corrupt.log"; then
-    printf 'checker accepted corrupted direction backward_expected\n' >&2
-    exit 1
-fi
-require_direction_rejection "$WORK/direction-backward-corrupt.log" c2c_2d_3x4_forward-backward 'direction backward real'
-printf 'corrupted direction backward_expected rejected as intended\n'
 DIRECTION_SIGN_CORRUPT="$WORK/direction-sign-corrupt"
 mkdir -p "$DIRECTION_SIGN_CORRUPT"
 cp -- "$DIRECTION_FIXTURES"/*.txt "$DIRECTION_SIGN_CORRUPT/"
@@ -425,7 +371,7 @@ words = split(lines[i]); words[2] == "forward" || error("unexpected original sig
 words[2] = "sideways"; lines[i] = join(words, " ")
 open(path, "w") do io; write(io, join(lines, "\n"), "\n"); end
 ' "$first_direction_sign"
-if run_direction_reference 1 "$DIRECTION_SIGN_CORRUPT" "$WORK/direction-sign-corrupt.log"; then
+if run_direction_reference "$DIRECTION_SIGN_CORRUPT" "$WORK/direction-sign-corrupt.log"; then
     printf 'checker accepted corrupted direction metadata\n' >&2
     exit 1
 fi
@@ -434,16 +380,17 @@ printf 'corrupted direction metadata rejected as intended\n'
 
 for ranks in 1 4 6; do
     printf '\n== Julia/FFTW reference: %s MPI ranks ==\n' "$ranks"
-    run_reference "$ranks" "$FIXTURES" "$WORK/reference-$ranks.log"
+    run_reference "$ranks" "$FIXTURES" "$WORK/fourier-$ranks.log" fftw_fourier_reference_matrix
+    run_reference "$ranks" "$FIXTURES" "$WORK/r2r-$ranks.log" fftw_reference_matrix
 done
 
 check_corruption_log() {
     local log_file=$1
-    local context=${2:-}
+    local context=${2:-} matrix=${3:-fftw_reference_matrix}
     if ! require_clean_log "$log_file" \
         || [[ $reference_status != 101 && $reference_status != 1 ]] \
         || ! grep -aEq '^test result: FAILED\. 0 passed; 1 failed;' "$log_file" \
-        || ! grep -aFxq '    fftw_reference_matrix' "$log_file" \
+        || ! grep -aFxq "    $matrix" "$log_file" \
         || ! grep -aFq 'PENCIL_FFTW_REFERENCE_MATRIX_STARTED' "$log_file" \
         || ! grep -aFq 'actual=' "$log_file" \
         || ! grep -aFq 'expected=' "$log_file" \
@@ -469,18 +416,6 @@ corruption_specs=(
     'r2r-backward:r2r:backward_expected:real:R2R backward'
     'dht-forward:dht:forward_expected:real:DHT forward'
     'dht-backward:dht:backward_expected:real:DHT backward'
-    'mixed-c2c-forward:mixed_c2c:forward_expected::mixed C2C forward'
-    'mixed-c2c-inverse:mixed_c2c:inverse_expected::mixed C2C inverse'
-    'mixed-c2c-backward:mixed_c2c:backward_expected::mixed C2C backward'
-    'mixed-c2c-forward-2:mixed_c2c:forward_expected::mixed C2C forward'
-    'mixed-c2c-inverse-2:mixed_c2c:inverse_expected::mixed C2C inverse'
-    'mixed-c2c-backward-2:mixed_c2c:backward_expected::mixed C2C backward'
-    'mixed-r2c-forward:mixed_r2c:forward_expected::mixed R2C forward'
-    'mixed-r2c-inverse:mixed_r2c:inverse_expected::mixed C2R inverse'
-    'mixed-r2c-backward:mixed_r2c:backward_expected::mixed R2C backward'
-    'mixed-r2c-forward-2:mixed_r2c:forward_expected::mixed R2C forward'
-    'mixed-r2c-inverse-2:mixed_r2c:inverse_expected::mixed C2R inverse'
-    'mixed-r2c-backward-2:mixed_r2c:backward_expected::mixed R2C backward'
 )
 for spec in "${corruption_specs[@]}"; do
     IFS=: read -r name kind section section_type context <<<"$spec"
@@ -493,15 +428,14 @@ for spec in "${corruption_specs[@]}"; do
         exit 1
     }
     candidate=
-    candidate_skip=0
-    [[ $name == *-2 ]] && candidate_skip=1
+    case $kind in
+        c2c|r2c) matrix=fftw_fourier_reference_matrix ;;
+        *) matrix=fftw_reference_matrix ;;
+    esac
     for fixture in "$directory"/*.txt; do
+        if [[ $kind == c2c ]] && grep -Fxq 'selected_axes' "$fixture"; then continue; fi
         if grep -Fxq "kind $kind" "$fixture" \
             && grep -Fq "section $section ${section_type:+$section_type }" "$fixture"; then
-            if ((candidate_skip > 0)); then
-                ((candidate_skip--))
-                continue
-            fi
             candidate=$fixture
             break
         fi
@@ -532,11 +466,11 @@ error("section not found")
 ' "$candidate" "$section"
     log_file="$WORK/corrupted-$name.log"
     printf '\n== corrupted %s rejection ==\n' "$context"
-    if run_reference 1 "$directory" "$log_file"; then
+    if run_reference 1 "$directory" "$log_file" "$matrix"; then
         printf 'checker accepted a deliberately corrupted %s value\n' "$context" >&2
         exit 1
     fi
-    check_corruption_log "$log_file" "$context"
+    check_corruption_log "$log_file" "$context" "$matrix"
     printf 'corrupted %s rejected as intended\n' "$context"
 done
 
@@ -546,6 +480,6 @@ command -v sha256sum >/dev/null 2>&1 || {
     exit 1
 }
 printf '\n== fixture evidence before temporary cleanup ==\n'
-printf 'PENCIL_FFTW_REFERENCE_EVIDENCE base_fixtures=%s direction_fixtures=%s base_layouts=164 base_policies=328 base_transports=656 total_fixtures=101 total_configurations=696\n' \
+printf 'PENCIL_FFTW_REFERENCE_EVIDENCE base_fixtures=%s direction_fixtures=%s executed_fixtures=72 transport_runs_per_rank_count=472\n' \
     "${#fixture_files[@]}" "${#direction_files[@]}"
 sha256sum -- "${fixture_files[@]}" "${direction_files[@]}"

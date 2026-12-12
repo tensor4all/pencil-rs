@@ -1,3 +1,5 @@
+#[path = "distributed_r2r/dht_contract.rs"]
+mod dht_contract;
 #[path = "distributed_r2r/unified.rs"]
 mod unified;
 
@@ -1770,5 +1772,7 @@ fn distributed_r2r_oracle_matrix_and_negative_contracts() {
     let topology_2d = MpiTopology::<2>::new(&world, grid).unwrap();
     positive_cases(&world, &topology_1d, &topology_2d);
     negative_cases(&world, &topology_1d, &topology_2d);
+    dht_contract::empty_selection_is_a_valid_noop(&topology_1d);
+    dht_contract::negative_dht_collective_cases(&world, &topology_1d);
     unified::check(&topology_1d);
 }

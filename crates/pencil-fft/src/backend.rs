@@ -2,17 +2,12 @@
 use std::sync::Arc;
 
 #[cfg(feature = "fftw")]
-use realfft::{ComplexToReal, RealToComplex};
-#[cfg(feature = "fftw")]
-use rustfft::{Fft, FftDirection};
-
-#[cfg(feature = "fftw")]
 use crate::FftReal;
 
 /// The implementation used by a local or distributed plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendKind {
-    /// The portable RustFFT/RealFFT implementation.
+    /// The portable RustFFT implementation.
     RustFft,
     /// The optional runtime-loaded FFTW implementation.
     Fftw,
@@ -30,7 +25,7 @@ pub(crate) struct LocalBackend {
 }
 
 impl LocalBackend {
-    /// The portable RustFFT/RealFFT backend.
+    /// The portable RustFFT backend.
     pub(crate) const RUST: Self = Self {
         kind: BackendKind::RustFft,
         #[cfg(feature = "fftw")]
@@ -73,7 +68,7 @@ pub enum BackendInitError<E> {
     PeerPreflight,
 }
 
-#[cfg(feature = "distributed")]
+#[cfg(all(feature = "distributed", any(feature = "fftw", test)))]
 impl<E> BackendInitError<E> {
     pub(crate) fn map_local<F>(self, map: impl FnOnce(E) -> F) -> BackendInitError<F> {
         match self {
@@ -92,17 +87,6 @@ impl<E> From<E> for BackendInitError<E> {
 }
 
 #[cfg(feature = "fftw")]
-pub(crate) fn c2c<R: FftReal>(
-    n: usize,
-    direction: FftDirection,
-    options: pencil_fftw::PlanOptions,
-) -> Result<Arc<dyn Fft<R>>, pencil_fftw::FftwError> {
-    #[cfg(all(test, feature = "distributed"))]
-    crate::distributed::fftw_tests::before_factory()?;
-    pencil_fftw::plan_c2c(n, direction, options)
-}
-
-#[cfg(feature = "fftw")]
 pub(crate) fn r2r<R: FftReal>(
     n: usize,
     kind: pencil_fftw::R2rKind,
@@ -111,23 +95,6 @@ pub(crate) fn r2r<R: FftReal>(
     #[cfg(all(test, feature = "distributed"))]
     crate::distributed::fftw_tests::before_factory()?;
     pencil_fftw::plan_r2r(n, kind, options)
-}
-
-/// The forward and inverse native plans of a real-to-complex transform.
-#[cfg(feature = "fftw")]
-type R2cPlans<R> = (Arc<dyn RealToComplex<R>>, Arc<dyn ComplexToReal<R>>);
-
-#[cfg(feature = "fftw")]
-pub(crate) fn r2c<R: FftReal>(
-    real_len: usize,
-    options: pencil_fftw::PlanOptions,
-) -> Result<R2cPlans<R>, pencil_fftw::FftwError> {
-    #[cfg(all(test, feature = "distributed"))]
-    crate::distributed::fftw_tests::before_factory()?;
-    Ok((
-        pencil_fftw::plan_r2c(real_len, options)?,
-        pencil_fftw::plan_c2r(real_len, options)?,
-    ))
 }
 
 #[cfg(all(test, feature = "distributed"))]

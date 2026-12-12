@@ -24,7 +24,7 @@ const REQUIRED_JULIA_OPTIONS = (
     "--history-file=no",
 )
 const BODY_OR_SCRIPT_OPTIONS = ("-L", "-e", "--")
-const EXPECTED_SITE_LINES = [74, 76, 83, 85, 87, 341, 385, 403, 421, 513]
+const EXPECTED_SITE_LINES = [74, 76, 83, 85, 87, 338, 367, 447]
 const EXPECTED_REFERENCE_LINES = [33, 34, 45, 46]
 
 struct ShellToken

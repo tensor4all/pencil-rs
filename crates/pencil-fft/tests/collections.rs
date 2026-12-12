@@ -36,13 +36,11 @@ value!(f32);
 value!(f64);
 #[derive(Clone, Copy)]
 enum Op {
-    Fft(f64),
     Dct,
     Hartley,
 }
 fn weight(op: Op, k: usize, x: usize, n: usize) -> Complex<f64> {
     match op {
-        Op::Fft(sign) => Complex::from_polar(1.0, sign * TAU * (k * x) as f64 / n as f64),
         Op::Dct => Complex::new(
             2.0 * (TAU * (x as f64 + 0.5) * k as f64 / (2 * n) as f64).cos(),
             0.0,
@@ -118,19 +116,11 @@ fn direct(m: usize, e: usize, k: [usize; 2], ops: [Op; 2], complex: bool) -> Com
     }
     z
 }
-// A non-DC spectrum defined independently of any forward execution. Reflection
-// on Fourier axes makes the same full spectrum usable as Hermitian R2C input.
-fn spectrum(m: usize, e: usize, mut g: [usize; 2], ops: [Op; 2]) -> Complex<f64> {
-    for axis in 0..2 {
-        if matches!(ops[axis], Op::Fft(_)) {
-            g[axis] = g[axis].min(SHAPE[axis] - g[axis]);
-        }
-    }
+fn spectrum(m: usize, e: usize, g: [usize; 2], _ops: [Op; 2]) -> Complex<f64> {
     sample(m, e, g, false)
 }
 fn reverse(m: usize, e: usize, x: [usize; 2], ops: [Op; 2]) -> Complex<f64> {
     let reverse_weight = |op, k, x, n| match op {
-        Op::Fft(sign) => weight(Op::Fft(-sign), k, x, n),
         Op::Hartley => weight(op, k, x, n),
         Op::Dct => Complex::new(
             if k == 0 {
@@ -305,84 +295,6 @@ macro_rules! exercise {
         }
     }};
 }
-macro_rules! c2c_family {
-    ($r:ty, $topology:expr, $layout:expr) => {{
-        let t = $topology;
-        let extra = || ExtraShape::new(vec![2]).unwrap();
-        exercise!(
-            C2cPlan::<$r, 2, 1>::from_shape_with_layout(Arc::clone(t), SHAPE, extra(), $layout)
-                .unwrap()
-                .with_fft_directions(FourierDirections::new([
-                    FourierDirection::Backward,
-                    FourierDirection::Forward
-                ]))
-                .unwrap(),
-            allocate_out_of_place_workspace,
-            view,
-            view_mut,
-            view,
-            view_mut,
-            [Op::Fft(1.0), Op::Fft(-1.0)],
-            true,
-            3,
-            FftError::ExtraShapeMismatch,
-            FftError::WorkspaceMismatch,
-            FftError::InputLayoutMismatch
-        );
-    }};
-}
-macro_rules! families {
-    ($r:ty, $topology:expr, $layout:expr) => {{
-        let t = $topology;
-        let l = $layout;
-        let extra = || ExtraShape::new(vec![2]).unwrap();
-        let dct = AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DctII));
-        c2c_family!($r, t, l);
-        real_transform_families!($r, t, l);
-        exercise!(
-            MixedC2cPlan::<$r, 2, 1>::from_shape_with_layout(
-                Arc::clone(t),
-                SHAPE,
-                extra(),
-                [AxisTransform::Fft, dct],
-                l
-            )
-            .unwrap(),
-            allocate_workspace,
-            view,
-            view_mut,
-            view,
-            view_mut,
-            [Op::Fft(-1.0), Op::Dct],
-            true,
-            3,
-            pencil_fft::MixedError::Fft(FftError::ExtraShapeMismatch),
-            pencil_fft::MixedError::Fft(FftError::WorkspaceMismatch),
-            pencil_fft::MixedError::Fft(FftError::InputLayoutMismatch)
-        );
-        exercise!(
-            MixedR2cPlan::<$r, 2, 1>::from_shape_with_layout(
-                Arc::clone(t),
-                SHAPE,
-                extra(),
-                [AxisTransform::Rfft, dct],
-                l
-            )
-            .unwrap(),
-            allocate_workspace,
-            real_view,
-            real_view_mut,
-            complex_view,
-            complex_view_mut,
-            [Op::Fft(-1.0), Op::Dct],
-            false,
-            2,
-            pencil_fft::MixedError::Fft(FftError::ExtraShapeMismatch),
-            pencil_fft::MixedError::Fft(FftError::WorkspaceMismatch),
-            pencil_fft::MixedError::Fft(FftError::InputLayoutMismatch)
-        );
-    }};
-}
 macro_rules! real_families {
     ($v:ty,$t:expr,$l:expr,$complex:expr) => {{
         exercise!(
@@ -428,59 +340,18 @@ macro_rules! real_families {
         );
     }};
 }
-macro_rules! real_transform_families {
-    ($r:ty, $topology:expr, $layout:expr) => {{
-        let t = $topology;
-        let l = $layout;
-        exercise!(
-            R2cPlan::<$r, 2, 1>::from_shape_with_layout(
-                Arc::clone(t),
-                SHAPE,
-                ExtraShape::new(vec![2]).unwrap(),
-                l
-            )
-            .unwrap(),
-            allocate_workspace,
-            real_view,
-            real_view_mut,
-            complex_view,
-            complex_view_mut,
-            [Op::Fft(-1.0); 2],
-            false,
-            2,
-            pencil_fft::R2cError::Fft(FftError::ExtraShapeMismatch),
-            pencil_fft::R2cError::Fft(FftError::WorkspaceMismatch),
-            pencil_fft::R2cError::Fft(FftError::InputLayoutMismatch)
-        );
-        real_families!($r, t, l, false);
-        real_families!(Complex<$r>, t, l, true);
-    }};
-}
 
-/// Test-only family selector for the single MPI entry point.
-///
-/// `full` is the default, so an unfiltered `--test collections` run keeps the
-/// complete preflight. The driver selects `real` or `c2c` explicitly instead
-/// of launching a second MPI-initializing test entry.
-const FAMILY_ENV: &str = "PENCIL_FFT_COLLECTIONS_FAMILY";
-
-fn selected_family() -> String {
-    let family = std::env::var(FAMILY_ENV).unwrap_or_else(|_| "full".to_owned());
-    match family.as_str() {
-        "full" | "real" | "c2c" => family,
-        other => panic!("unknown {FAMILY_ENV}={other}; expected full (default), real, or c2c"),
-    }
-}
-
-fn run_full(topology: &Arc<MpiTopology<1>>) {
+fn run_r2r_and_dht(topology: &Arc<MpiTopology<1>>) {
     for transpose_method in [TransposeMethod::PointToPoint, TransposeMethod::AllToAllv] {
         for permute_dims in [false, true] {
             let layout = DistributedLayout {
                 transpose_method,
                 permute_dims,
             };
-            families!(f32, topology, layout);
-            families!(f64, topology, layout);
+            real_families!(f32, topology, layout, false);
+            real_families!(Complex<f32>, topology, layout, true);
+            real_families!(f64, topology, layout, false);
+            real_families!(Complex<f64>, topology, layout, true);
         }
     }
     collections_preflight::run(topology);
@@ -491,58 +362,11 @@ fn run_full(topology: &Arc<MpiTopology<1>>) {
     );
 }
 
-fn run_real_families(topology: &Arc<MpiTopology<1>>) {
-    for transpose_method in [TransposeMethod::PointToPoint, TransposeMethod::AllToAllv] {
-        for permute_dims in [false, true] {
-            let layout = DistributedLayout {
-                transpose_method,
-                permute_dims,
-            };
-            real_transform_families!(f32, topology, layout);
-            real_transform_families!(f64, topology, layout);
-        }
-    }
-    collections_preflight::run_real_families(topology);
-    println!(
-        "COLLECTIONS_REAL_OK rank={} size={}",
-        topology.rank(),
-        topology.communicator().size()
-    );
-}
-
-fn run_c2c_families(topology: &Arc<MpiTopology<1>>) {
-    for transpose_method in [TransposeMethod::PointToPoint, TransposeMethod::AllToAllv] {
-        for permute_dims in [false, true] {
-            let layout = DistributedLayout {
-                transpose_method,
-                permute_dims,
-            };
-            c2c_family!(f32, topology, layout);
-            c2c_family!(f64, topology, layout);
-        }
-    }
-    collections_preflight::run_c2c(topology);
-    println!(
-        "COLLECTIONS_C2C_OK rank={} size={}",
-        topology.rank(),
-        topology.communicator().size()
-    );
-}
-
-// One test owns the process-global MPI initialization. Extra family entries
-// would make an unfiltered `--test collections` run initialize MPI twice, so
-// the family is a validated test-only mode instead.
 #[test]
 fn collections_one_mpi_binary() {
-    let family = selected_family();
     let universe = mpi::initialize().unwrap();
     let world = universe.world();
     let topology = MpiTopology::<1>::new(&world, [world.size() as usize]).unwrap();
-    match family.as_str() {
-        "full" => run_full(&topology),
-        "real" => run_real_families(&topology),
-        "c2c" => run_c2c_families(&topology),
-        _ => unreachable!("selected_family rejects unknown families"),
-    }
+    run_r2r_and_dht(&topology);
     collections_unified::run(&topology);
 }

@@ -78,6 +78,8 @@ fn r2r_and_dht_timing_overlap_cover_values_layouts_and_empty_arrays() {
         ..Default::default()
     };
     run_empty::<f64>(&topology, layout);
+
+    run_2d_baseline(&topology);
 }
 
 fn assert_timing<const N: usize>(timing: &TransformTiming<N>) {
@@ -506,6 +508,44 @@ fn run_empty<T: Value>(topology: &Arc<MpiTopology<1>>, layout: DistributedLayout
             .forward_with_timing(&input, &mut output, &mut ws)
             .unwrap(),
     );
+}
+
+fn run_2d_baseline(topology: &Arc<MpiTopology<1>>) {
+    let layout = DistributedLayout {
+        transpose_method: TransposeMethod::PointToPoint,
+        permute_dims: true,
+    };
+    let r2r = R2rPlan::<f64, 2, 1>::from_shape_with_layout(
+        Arc::clone(topology),
+        [5, 7],
+        ExtraShape::scalar(),
+        [Some(R2rKind::DctII), Some(R2rKind::DctII)],
+        layout,
+    )
+    .unwrap();
+    let source = r2r.allocate_input().unwrap();
+    let mut output = r2r.allocate_output().unwrap();
+    let mut workspace = r2r.allocate_workspace().unwrap();
+    assert_timing(
+        &r2r.forward_with_timing(&source, &mut output, &mut workspace)
+            .unwrap(),
+    );
+
+    let dht = DhtPlan::<f64, 2, 1>::from_shape_with_layout(
+        Arc::clone(topology),
+        [5, 7],
+        ExtraShape::scalar(),
+        layout,
+    )
+    .unwrap();
+    let source = dht.allocate_input().unwrap();
+    let mut output = dht.allocate_output().unwrap();
+    let mut workspace = dht.allocate_workspace().unwrap();
+    assert_timing(
+        &dht.forward_with_timing(&source, &mut output, &mut workspace)
+            .unwrap(),
+    );
+    dht.forward(&source, &mut output, &mut workspace).unwrap();
 }
 
 fn tolerance<T: Value>() -> f64 {

@@ -22,6 +22,10 @@ use tenferro_cpu::CpuEngine;
 use tenferro_fft::{FftNorm, FftnOptions};
 use tenferro_tensor::{Dest, TensorScalar, TypedTensorView, TypedTensorViewMut, TypedTensorWrite};
 
+use super::spectrum::{
+    EndpointStatistics, endpoint_tolerances, for_each_boundary_endpoint_ref, normalization_depth,
+    validate_boundary_endpoint_layout,
+};
 use super::{
     Fold, LocalExec, MpiFftError, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace,
     Orientation, RealBoundary, RealStaging, RequestedBoundary, RouteParts, RunDirection,
@@ -31,13 +35,9 @@ use super::{
     validate_transpose_lengths, write_stage_and_commit_layout,
 };
 use crate::distributed::CollectionError;
-use crate::distributed::r2c::{
-    endpoint_tolerances, for_each_boundary_endpoint_ref, normalization_depth,
-    validate_boundary_endpoint_layout,
-};
 use crate::distributed::{
-    AxisSelection, C2cTransition, DistributedLayout, EndpointStatistics, FftError, agree_result,
-    collective_valid, initialized_vec, registered_pencils, zero_complex,
+    AxisSelection, DistributedLayout, FftError, Transition, agree_result, collective_valid,
+    initialized_vec, registered_pencils, zero_complex,
 };
 use crate::{Complex, FftReal};
 
@@ -317,7 +317,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         self.real
             .as_ref()
             .is_some_and(|real| real.orientation == Orientation::R2c)
-            && !matches!(self.initial_transition.forward, C2cTransition::Identity)
+            && !matches!(self.initial_transition.forward, Transition::Identity)
     }
 
     /// Agrees the run so far, then checks the constrained bins of the complex
@@ -353,7 +353,6 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             });
         agree_result(communicator, prepared.map_err(MpiFftError::from))?;
 
-        statistics.invalid = false;
         statistics.reduce_chunks(
             communicator,
             batch_count,

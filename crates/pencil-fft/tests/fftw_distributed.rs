@@ -1,15 +1,19 @@
 #![cfg(all(feature = "distributed", feature = "fftw"))]
 
+//! Native FFTW coverage for distributed R2R and DHT plans.
+
 use std::{sync::Arc, time::Duration};
 
 use mpi::traits::*;
 use pencil_array::{ExtraShape, MpiTopology};
+use rustfft::num_traits::{FromPrimitive, ToPrimitive};
+
 use pencil_fft::{
-    AxisR2rKind, AxisSelection, AxisTransform, BackendKind, C2cPlan, C2rPlan, Complex, DhtPlan,
-    DistributedLayout, FourierDirection, FourierDirections, MixedC2cPlan, MixedR2cPlan,
-    PlanOptions, PlanningRigor, R2cPlan, R2rKind, R2rPlan, TransposeMethod, export_wisdom,
-    forget_wisdom, import_wisdom,
+    BackendKind, Complex, DhtPlan, DistributedLayout, PlanOptions, PlanningRigor, R2rKind, R2rPlan,
+    TransposeMethod, export_wisdom, forget_wisdom, import_wisdom,
 };
+
+const KINDS: [Option<R2rKind>; 2] = [Some(R2rKind::DctII), Some(R2rKind::DstIII)];
 
 fn options() -> PlanOptions {
     PlanOptions::new(PlanningRigor::Estimate, Some(Duration::from_millis(1)))
@@ -25,20 +29,6 @@ fn assert_options(actual: PlanOptions, expected: PlanOptions) {
     assert_eq!(actual.time_limit(), expected.time_limit());
     assert_eq!(actual.wisdom_only(), expected.wisdom_only());
     assert_eq!(actual.conserve_memory(), expected.conserve_memory());
-}
-
-fn assert_complex_close(actual: &[Complex<f64>], expected: &[Complex<f64>], tol: f64) {
-    assert_eq!(actual.len(), expected.len());
-    for (a, e) in actual.iter().zip(expected) {
-        assert!(
-            (a.re - e.re).abs() <= tol * (1.0 + e.re.abs()),
-            "real {a:?} != {e:?}"
-        );
-        assert!(
-            (a.im - e.im).abs() <= tol * (1.0 + e.im.abs()),
-            "imag {a:?} != {e:?}"
-        );
-    }
 }
 
 fn assert_real_close(actual: &[f64], expected: &[f64], tol: f64) {
@@ -60,10 +50,19 @@ fn assert_values_close<T: Copy + Into<Complex<f64>>>(actual: &[T], expected: &[T
     }
 }
 
-fn run_real_fftw_families(topology: &Arc<MpiTopology<1>>) {
-    let size = usize::try_from(topology.communicator().size()).unwrap();
-    let shape = [4 * size, 3];
-    let reduced_shape = [2 * size + 1, 3];
+fn fill_r2r<T: FromPrimitive>(array: &mut [T], rank: usize, step: f64, offset: f64) {
+    array.iter_mut().enumerate().for_each(|(i, value)| {
+        *value = T::from_f64((rank * 12 + i) as f64 * step + offset).unwrap();
+    });
+}
+
+/// Train, export, forget and reimport one wisdom set, then rebuild both
+/// surviving native families from wisdom only and check their numerics.
+fn run_r2r_dht_wisdom<R>(topology: &Arc<MpiTopology<1>>, shape: [usize; 2], tol: f64)
+where
+    R: pencil_fft::FftReal + rustfft::num_traits::FromPrimitive + ToPrimitive,
+{
+    let rank = usize::try_from(topology.rank()).unwrap();
     let trained = PlanOptions::new(PlanningRigor::Measure, None)
         .unwrap()
         .with_threads(2)
@@ -71,36 +70,19 @@ fn run_real_fftw_families(topology: &Arc<MpiTopology<1>>) {
         .with_conserve_memory(true);
     let only = trained.with_wisdom_only(true);
 
-    forget_wisdom::<f64>().unwrap();
+    forget_wisdom::<R>().unwrap();
     assert!(
-        R2cPlan::<f64, 2, 1>::from_shape_with_fftw(
+        R2rPlan::<R, 2, 1>::from_shape_with_fftw(
             Arc::clone(topology),
             shape,
             ExtraShape::scalar(),
-            only
-        )
-        .is_err()
-    );
-    let rust_c2r = C2rPlan::<f64, 2, 1>::from_shape(
-        Arc::clone(topology),
-        reduced_shape,
-        shape[0],
-        ExtraShape::scalar(),
-    )
-    .unwrap();
-    assert!(rust_c2r.with_fftw(only).is_err());
-    assert!(
-        R2rPlan::<f64, 2, 1>::from_shape_with_fftw(
-            Arc::clone(topology),
-            shape,
-            ExtraShape::scalar(),
-            [Some(R2rKind::DctII), Some(R2rKind::DstIII)],
+            KINDS,
             only
         )
         .is_err()
     );
     assert!(
-        DhtPlan::<f64, 2, 1>::from_shape_with_fftw(
+        DhtPlan::<R, 2, 1>::from_shape_with_fftw(
             Arc::clone(topology),
             shape,
             ExtraShape::scalar(),
@@ -109,183 +91,95 @@ fn run_real_fftw_families(topology: &Arc<MpiTopology<1>>) {
         .is_err()
     );
 
-    let rust_r2c =
-        R2cPlan::<f64, 2, 1>::from_shape(Arc::clone(topology), shape, ExtraShape::scalar())
+    let trained_r2r = R2rPlan::<R, 2, 1>::from_shape_with_fftw(
+        Arc::clone(topology),
+        shape,
+        ExtraShape::scalar(),
+        KINDS,
+        trained,
+    )
+    .unwrap();
+    let trained_dht = DhtPlan::<R, 2, 1>::from_shape_with_fftw(
+        Arc::clone(topology),
+        shape,
+        ExtraShape::scalar(),
+        trained,
+    )
+    .unwrap();
+    assert_options(trained_r2r.options().unwrap(), trained);
+    assert_options(trained_dht.options().unwrap(), trained);
+    let wisdom = export_wisdom::<R>().unwrap();
+    drop((trained_r2r, trained_dht));
+    forget_wisdom::<R>().unwrap();
+    import_wisdom::<R>(&wisdom).unwrap();
+
+    let rust_r2r =
+        R2rPlan::<R, 2, 1>::from_shape(Arc::clone(topology), shape, ExtraShape::scalar(), KINDS)
             .unwrap();
-    let r2c = R2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(topology),
-        shape,
-        ExtraShape::scalar(),
-        trained,
-    )
-    .unwrap();
-    let c2r = rust_c2r.with_fftw(trained).unwrap();
-    let r2r = R2rPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(topology),
-        shape,
-        ExtraShape::scalar(),
-        [Some(R2rKind::DctII), Some(R2rKind::DstIII)],
-        trained,
-    )
-    .unwrap();
-    let dht = DhtPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(topology),
-        shape,
-        ExtraShape::scalar(),
-        trained,
-    )
-    .unwrap();
-    for options in [r2c.options(), c2r.options(), r2r.options(), dht.options()] {
-        assert_options(options.unwrap(), trained);
-    }
-    let wisdom = export_wisdom::<f64>().unwrap();
-    drop((r2c, c2r, r2r, dht));
-    forget_wisdom::<f64>().unwrap();
-    import_wisdom::<f64>(&wisdom).unwrap();
+    let rust_dht =
+        DhtPlan::<R, 2, 1>::from_shape(Arc::clone(topology), shape, ExtraShape::scalar()).unwrap();
 
-    let r2c = R2cPlan::<f64, 2, 1>::from_shape_with_fftw(
+    let r2r = R2rPlan::<R, 2, 1>::from_shape_with_fftw(
+        Arc::clone(topology),
+        shape,
+        ExtraShape::scalar(),
+        KINDS,
+        only,
+    )
+    .unwrap();
+    let dht = DhtPlan::<R, 2, 1>::from_shape_with_fftw(
         Arc::clone(topology),
         shape,
         ExtraShape::scalar(),
         only,
     )
     .unwrap();
-    let c2r = rust_c2r.with_fftw(only).unwrap();
-    let r2r = R2rPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(topology),
-        shape,
-        ExtraShape::scalar(),
-        [Some(R2rKind::DctII), Some(R2rKind::DstIII)],
-        only,
-    )
-    .unwrap();
-    let dht = DhtPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(topology),
-        shape,
-        ExtraShape::scalar(),
-        only,
-    )
-    .unwrap();
-    for options in [r2c.options(), c2r.options(), r2r.options(), dht.options()] {
-        assert_options(options.unwrap(), only);
-    }
+    assert_eq!(r2r.backend_kind(), BackendKind::Fftw);
+    assert_eq!(dht.backend_kind(), BackendKind::Fftw);
+    assert_options(r2r.options().unwrap(), only);
+    assert_options(dht.options().unwrap(), only);
 
-    let mut real_input = r2c.allocate_input().unwrap();
-    real_input
-        .as_mut_slice()
-        .iter_mut()
-        .enumerate()
-        .for_each(|(i, value)| *value = i as f64 * 0.17 - 0.3);
-    let mut native_spectrum = r2c.allocate_output().unwrap();
-    let mut native_r2c_workspace = r2c.allocate_workspace().unwrap();
-    r2c.forward(&real_input, &mut native_spectrum, &mut native_r2c_workspace)
+    let mut native_input = r2r.allocate_input().unwrap();
+    fill_r2r(native_input.as_mut_slice(), rank, 0.11, 0.2);
+    let r2r_expected = native_input.as_slice().to_vec();
+    let mut native_output = r2r.allocate_output().unwrap();
+    let mut workspace = r2r.allocate_workspace().unwrap();
+    r2r.forward(&native_input, &mut native_output, &mut workspace)
         .unwrap();
-    let mut rust_real_input = rust_r2c.allocate_input().unwrap();
-    rust_real_input
+    let mut rust_input = rust_r2r.allocate_input().unwrap();
+    rust_input
         .as_mut_slice()
-        .copy_from_slice(real_input.as_slice());
-    let mut rust_spectrum = rust_r2c.allocate_output().unwrap();
-    let mut rust_r2c_workspace = rust_r2c.allocate_workspace().unwrap();
-    rust_r2c
-        .forward(
-            &rust_real_input,
-            &mut rust_spectrum,
-            &mut rust_r2c_workspace,
-        )
-        .unwrap();
-    assert_complex_close(native_spectrum.as_slice(), rust_spectrum.as_slice(), 3e-9);
-
-    let mut native_complex_input = c2r.allocate_input().unwrap();
-    native_complex_input
-        .as_mut_slice()
-        .fill(Complex::new(0.0, 0.0));
-    if let Some(dc) = native_complex_input.get_global_mut(&[], [0, 0]) {
-        *dc = Complex::new(1.0, 0.0);
-    }
-    let mut native_real_output = c2r.allocate_output().unwrap();
-    let mut native_c2r_workspace = c2r.allocate_workspace().unwrap();
-    c2r.forward(
-        &native_complex_input,
-        &mut native_real_output,
-        &mut native_c2r_workspace,
-    )
-    .unwrap();
-    let mut rust_complex_input = rust_c2r.allocate_input().unwrap();
-    rust_complex_input
-        .as_mut_slice()
-        .copy_from_slice(native_complex_input.as_slice());
-    let mut rust_real_output = rust_c2r.allocate_output().unwrap();
-    let mut rust_c2r_workspace = rust_c2r.allocate_workspace().unwrap();
-    rust_c2r
-        .forward(
-            &rust_complex_input,
-            &mut rust_real_output,
-            &mut rust_c2r_workspace,
-        )
-        .unwrap();
-    assert_real_close(
-        native_real_output.as_slice(),
-        rust_real_output.as_slice(),
-        3e-9,
-    );
-
-    let mut r2r_input = r2r.allocate_input().unwrap();
-    r2r_input
-        .as_mut_slice()
-        .iter_mut()
-        .enumerate()
-        .for_each(|(i, value)| *value = i as f64 * 0.11 + 0.2);
-    let mut native_r2r_output = r2r.allocate_output().unwrap();
-    let mut native_r2r_workspace = r2r.allocate_workspace().unwrap();
-    r2r.forward(
-        &r2r_input,
-        &mut native_r2r_output,
-        &mut native_r2r_workspace,
-    )
-    .unwrap();
-    let rust_r2r = R2rPlan::<f64, 2, 1>::from_shape(
-        Arc::clone(topology),
-        shape,
-        ExtraShape::scalar(),
-        [Some(R2rKind::DctII), Some(R2rKind::DstIII)],
-    )
-    .unwrap();
-    let mut rust_r2r_input = rust_r2r.allocate_input().unwrap();
-    rust_r2r_input
-        .as_mut_slice()
-        .copy_from_slice(r2r_input.as_slice());
-    let mut rust_r2r_output = rust_r2r.allocate_output().unwrap();
-    let mut rust_r2r_workspace = rust_r2r.allocate_workspace().unwrap();
+        .copy_from_slice(native_input.as_slice());
+    let mut rust_output = rust_r2r.allocate_output().unwrap();
+    let mut rust_workspace = rust_r2r.allocate_workspace().unwrap();
     rust_r2r
-        .forward(
-            &rust_r2r_input,
-            &mut rust_r2r_output,
-            &mut rust_r2r_workspace,
-        )
+        .forward(&rust_input, &mut rust_output, &mut rust_workspace)
         .unwrap();
-    assert_real_close(
-        native_r2r_output.as_slice(),
-        rust_r2r_output.as_slice(),
-        3e-8,
-    );
+    assert_close(native_output.as_slice(), rust_output.as_slice(), tol);
+    let mut recovered = r2r.allocate_input().unwrap();
+    r2r.inverse(&native_output, &mut recovered, &mut workspace)
+        .unwrap();
+    assert_close(recovered.as_slice(), &r2r_expected, tol);
+
+    let mut collection_output = r2r.allocate_output().unwrap();
+    collection_output
+        .as_mut_slice()
+        .fill(R::from_f64(f64::NAN).unwrap());
+    r2r.forward_many(
+        std::slice::from_ref(&native_input),
+        std::slice::from_mut(&mut collection_output),
+        &mut workspace,
+    )
+    .unwrap();
+    assert_close(collection_output.as_slice(), native_output.as_slice(), tol);
 
     let mut dht_input = dht.allocate_input().unwrap();
-    dht_input
-        .as_mut_slice()
-        .iter_mut()
-        .enumerate()
-        .for_each(|(i, value)| *value = i as f64 * 0.07 - 0.1);
-    let mut native_dht_output = dht.allocate_output().unwrap();
-    let mut native_dht_workspace = dht.allocate_workspace().unwrap();
-    dht.forward(
-        &dht_input,
-        &mut native_dht_output,
-        &mut native_dht_workspace,
-    )
-    .unwrap();
-    let rust_dht =
-        DhtPlan::<f64, 2, 1>::from_shape(Arc::clone(topology), shape, ExtraShape::scalar())
-            .unwrap();
+    fill_r2r(dht_input.as_mut_slice(), rank, 0.07, 0.4);
+    let dht_expected = dht_input.as_slice().to_vec();
+    let mut dht_output = dht.allocate_output().unwrap();
+    let mut dht_workspace = dht.allocate_workspace().unwrap();
+    dht.forward(&dht_input, &mut dht_output, &mut dht_workspace)
+        .unwrap();
     let mut rust_dht_input = rust_dht.allocate_input().unwrap();
     rust_dht_input
         .as_mut_slice()
@@ -299,502 +193,48 @@ fn run_real_fftw_families(topology: &Arc<MpiTopology<1>>) {
             &mut rust_dht_workspace,
         )
         .unwrap();
-    assert_real_close(
-        native_dht_output.as_slice(),
-        rust_dht_output.as_slice(),
-        3e-8,
-    );
+    assert_close(dht_output.as_slice(), rust_dht_output.as_slice(), tol);
+    let mut dht_recovered = dht.allocate_input().unwrap();
+    dht.inverse(&dht_output, &mut dht_recovered, &mut dht_workspace)
+        .unwrap();
+    assert_close(dht_recovered.as_slice(), &dht_expected, tol);
+    let mut dht_collection = dht.allocate_output().unwrap();
+    dht_collection
+        .as_mut_slice()
+        .fill(R::from_f64(f64::NAN).unwrap());
+    dht.forward_many(
+        std::slice::from_ref(&dht_input),
+        std::slice::from_mut(&mut dht_collection),
+        &mut dht_workspace,
+    )
+    .unwrap();
+    assert_close(dht_collection.as_slice(), dht_output.as_slice(), tol);
+}
 
-    run_real_fftw_layout_matrix(topology, trained, shape);
-    run_real_fftw_collection_headers(topology, shape, trained);
-    run_real_fftw_factory_mismatches(topology, shape, reduced_shape, trained);
-    for case in ["fftw_r2c", "fftw_c2r", "fftw_r2r", "fftw_dht"] {
-        println!();
-        println!(
-            "CM_FFT_REAL_CASE={case} rank={} size={}",
-            topology.rank(),
-            topology.communicator().size()
+fn assert_close<T: rustfft::num_traits::ToPrimitive>(actual: &[T], expected: &[T], tol: f64) {
+    assert_eq!(actual.len(), expected.len());
+    for (actual, expected) in actual.iter().zip(expected) {
+        let actual = actual.to_f64().unwrap();
+        let expected = expected.to_f64().unwrap();
+        assert!(
+            (actual - expected).abs() <= tol * (1.0 + expected.abs()),
+            "{actual} != {expected}"
         );
     }
 }
 
-fn run_real_fftw_layout_matrix(
-    topology: &Arc<MpiTopology<1>>,
-    options: PlanOptions,
-    shape: [usize; 2],
-) {
-    let reduced_shape = [shape[0] / 2 + 1, shape[1]];
-    let extra = ExtraShape::scalar();
-    let selection = AxisSelection::all();
-
-    macro_rules! real_to_real_family {
-        ($plan:expr, $rust:expr) => {{
-            let plan = $plan;
-            let rust = $rust;
-            assert_eq!(plan.backend_kind(), BackendKind::Fftw);
-            assert_options(plan.options().unwrap(), options);
-            let mut input = plan.allocate_input().unwrap();
-            input
-                .as_mut_slice()
-                .iter_mut()
-                .enumerate()
-                .for_each(|(i, value)| *value = i as f64 * 0.071 - 0.23);
-            let original = input.as_slice().to_vec();
-            let mut output = plan.allocate_output().unwrap();
-            let mut workspace = plan.allocate_workspace().unwrap();
-            let timing = plan
-                .forward_with_timing(&input, &mut output, &mut workspace)
-                .unwrap();
-            assert_eq!(timing.stages.len(), 2);
-            assert_eq!(
-                timing
-                    .stages
-                    .iter()
-                    .map(|stage| stage.fft_calls)
-                    .collect::<Vec<_>>(),
-                [1, 1]
-            );
-
-            let mut rust_input = rust.allocate_input().unwrap();
-            rust_input.as_mut_slice().copy_from_slice(&original);
-            let mut rust_output = rust.allocate_output().unwrap();
-            let mut rust_workspace = rust.allocate_workspace().unwrap();
-            rust.forward(&rust_input, &mut rust_output, &mut rust_workspace)
-                .unwrap();
-            assert_values_close(output.as_slice(), rust_output.as_slice());
-
-            let mut inverse = plan.allocate_input().unwrap();
-            let timing = plan
-                .inverse_with_timing(&output, &mut inverse, &mut workspace)
-                .unwrap();
-            assert_eq!(timing.stages.len(), 2);
-            let mut rust_inverse = rust.allocate_input().unwrap();
-            rust.inverse(&rust_output, &mut rust_inverse, &mut rust_workspace)
-                .unwrap();
-            assert_values_close(inverse.as_slice(), rust_inverse.as_slice());
-            let mut backward = plan.allocate_input().unwrap();
-            let timing = plan
-                .backward_with_timing(&output, &mut backward, &mut workspace)
-                .unwrap();
-            assert_eq!(timing.stages.len(), 2);
-            let mut rust_backward = rust.allocate_input().unwrap();
-            rust.backward(&rust_output, &mut rust_backward, &mut rust_workspace)
-                .unwrap();
-            assert_values_close(backward.as_slice(), rust_backward.as_slice());
-
-            let mut overlap = plan.allocate_output().unwrap();
-            match plan.forward_with_overlap(&input, &mut overlap, &mut workspace) {
-                Ok(()) => assert_values_close(overlap.as_slice(), output.as_slice()),
-                Err(pencil_fft::FftOverlapError::UnsupportedTransport) => {
-                    assert_eq!(overlap.as_slice(), vec![0.0; overlap.len()].as_slice());
-                    assert_eq!(plan.layout().transpose_method, TransposeMethod::AllToAllv);
-                }
-                Err(error) => panic!("unexpected native real-family overlap error: {error:?}"),
-            }
-            let mut inverse_overlap = plan.allocate_input().unwrap();
-            inverse_overlap.as_mut_slice().fill(37.0);
-            let inverse_before = inverse_overlap.as_slice().to_vec();
-            let result = plan.inverse_with_overlap(&output, &mut inverse_overlap, &mut workspace);
-            if plan.layout().transpose_method == TransposeMethod::PointToPoint {
-                result.unwrap();
-                assert_values_close(inverse_overlap.as_slice(), inverse.as_slice());
-            } else {
-                assert!(matches!(
-                    result,
-                    Err(pencil_fft::FftOverlapError::UnsupportedTransport)
-                ));
-                assert_eq!(inverse_overlap.as_slice(), inverse_before.as_slice());
-            }
-            let mut backward_overlap = plan.allocate_input().unwrap();
-            backward_overlap.as_mut_slice().fill(41.0);
-            let backward_before = backward_overlap.as_slice().to_vec();
-            let result = plan.backward_with_overlap(&output, &mut backward_overlap, &mut workspace);
-            if plan.layout().transpose_method == TransposeMethod::PointToPoint {
-                result.unwrap();
-                assert_values_close(backward_overlap.as_slice(), backward.as_slice());
-            } else {
-                assert!(matches!(
-                    result,
-                    Err(pencil_fft::FftOverlapError::UnsupportedTransport)
-                ));
-                assert_eq!(backward_overlap.as_slice(), backward_before.as_slice());
-            }
-
-            let mut inplace = plan.allocate_in_place().unwrap();
-            inplace
-                .view_mut()
-                .unwrap()
-                .as_mut_slice()
-                .copy_from_slice(&original);
-            let mut inplace_workspace = plan.allocate_in_place_workspace().unwrap();
-            let timing = plan
-                .forward_in_place_with_timing(&mut inplace, &mut inplace_workspace)
-                .unwrap();
-            assert_eq!(timing.stages.len(), 2);
-            assert_values_close(inplace.view().unwrap().as_slice(), output.as_slice());
-            plan.inverse_in_place_with_timing(&mut inplace, &mut inplace_workspace)
-                .unwrap();
-            assert_values_close(inplace.view().unwrap().as_slice(), inverse.as_slice());
-            inplace
-                .view_mut()
-                .unwrap()
-                .as_mut_slice()
-                .copy_from_slice(&original);
-            plan.forward_in_place(&mut inplace, &mut inplace_workspace)
-                .unwrap();
-            plan.backward_in_place_with_timing(&mut inplace, &mut inplace_workspace)
-                .unwrap();
-            assert_values_close(inplace.view().unwrap().as_slice(), backward.as_slice());
-
-            let mut many_sources = vec![
-                plan.allocate_input().unwrap(),
-                plan.allocate_input().unwrap(),
-            ];
-            for source in &mut many_sources {
-                source.as_mut_slice().copy_from_slice(&original);
-            }
-            let mut many_destinations = vec![
-                plan.allocate_output().unwrap(),
-                plan.allocate_output().unwrap(),
-            ];
-            plan.forward_many(&many_sources, &mut many_destinations, &mut workspace)
-                .unwrap();
-            for destination in &many_destinations {
-                assert_values_close(destination.as_slice(), output.as_slice());
-            }
-            let mut many_in_place = vec![
-                plan.allocate_in_place().unwrap(),
-                plan.allocate_in_place().unwrap(),
-            ];
-            for array in &mut many_in_place {
-                array
-                    .view_mut()
-                    .unwrap()
-                    .as_mut_slice()
-                    .copy_from_slice(&original);
-            }
-            plan.forward_many_in_place(&mut many_in_place, &mut inplace_workspace)
-                .unwrap();
-            for array in &many_in_place {
-                assert_values_close(array.view().unwrap().as_slice(), output.as_slice());
-            }
-        }};
-    }
-
-    for method in [TransposeMethod::AllToAllv, TransposeMethod::PointToPoint] {
-        for permute_dims in [false, true] {
-            let layout = DistributedLayout {
-                transpose_method: method,
-                permute_dims,
-            };
-            let rust_r2c = R2cPlan::<f64, 2, 1>::from_shape_with_layout(
-                Arc::clone(topology),
-                shape,
-                extra.clone(),
-                layout,
-            )
-            .unwrap();
-            let r2c = rust_r2c.with_fftw(options).unwrap();
-            assert_eq!(r2c.backend_kind(), BackendKind::Fftw);
-            let mut input = r2c.allocate_input().unwrap();
-            input
-                .as_mut_slice()
-                .iter_mut()
-                .enumerate()
-                .for_each(|(i, value)| {
-                    *value = i as f64 * 0.093 + 0.17;
-                });
-            let original = input.as_slice().to_vec();
-            let mut output = r2c.allocate_output().unwrap();
-            let mut workspace = r2c.allocate_workspace().unwrap();
-            let timing = r2c
-                .forward_with_timing(&input, &mut output, &mut workspace)
-                .unwrap();
-            assert_eq!(timing.stages.len(), 2);
-            let mut rust_input = rust_r2c.allocate_input().unwrap();
-            rust_input.as_mut_slice().copy_from_slice(&original);
-            let mut rust_output = rust_r2c.allocate_output().unwrap();
-            let mut rust_workspace = rust_r2c.allocate_workspace().unwrap();
-            rust_r2c
-                .forward(&rust_input, &mut rust_output, &mut rust_workspace)
-                .unwrap();
-            assert_complex_close(output.as_slice(), rust_output.as_slice(), 3e-9);
-
-            let mut inverse = r2c.allocate_input().unwrap();
-            r2c.inverse_with_timing(&output, &mut inverse, &mut workspace)
-                .unwrap();
-            assert_real_close(inverse.as_slice(), &original, 3e-9);
-            let mut raw = r2c.allocate_input().unwrap();
-            r2c.backward_with_timing(&output, &mut raw, &mut workspace)
-                .unwrap();
-            let scale = shape.iter().product::<usize>() as f64;
-            let expected_raw: Vec<_> = original.iter().map(|value| value * scale).collect();
-            assert_real_close(raw.as_slice(), &expected_raw, 3e-8);
-
-            let mut overlap = r2c.allocate_output().unwrap();
-            match r2c.forward_with_overlap(&input, &mut overlap, &mut workspace) {
-                Ok(()) => assert_complex_close(overlap.as_slice(), output.as_slice(), 3e-9),
-                Err(pencil_fft::FftOverlapError::UnsupportedTransport) => {
-                    assert_eq!(
-                        overlap.as_slice(),
-                        vec![Complex::new(0.0, 0.0); overlap.len()].as_slice()
-                    );
-                    assert_eq!(layout.transpose_method, TransposeMethod::AllToAllv);
-                }
-                Err(error) => panic!("unexpected native R2C overlap error: {error:?}"),
-            }
-            let mut inverse_overlap = r2c.allocate_input().unwrap();
-            inverse_overlap.as_mut_slice().fill(37.0);
-            let inverse_before = inverse_overlap.as_slice().to_vec();
-            let result = r2c.inverse_with_overlap(&output, &mut inverse_overlap, &mut workspace);
-            if method == TransposeMethod::PointToPoint {
-                result.unwrap();
-                assert_real_close(inverse_overlap.as_slice(), &original, 3e-9);
-            } else {
-                assert!(matches!(
-                    result,
-                    Err(pencil_fft::FftOverlapError::UnsupportedTransport)
-                ));
-                assert_eq!(inverse_overlap.as_slice(), inverse_before.as_slice());
-            }
-            let mut backward_overlap = r2c.allocate_input().unwrap();
-            backward_overlap.as_mut_slice().fill(41.0);
-            let backward_before = backward_overlap.as_slice().to_vec();
-            let result = r2c.backward_with_overlap(&output, &mut backward_overlap, &mut workspace);
-            if method == TransposeMethod::PointToPoint {
-                result.unwrap();
-                assert_real_close(backward_overlap.as_slice(), &expected_raw, 3e-8);
-            } else {
-                assert!(matches!(
-                    result,
-                    Err(pencil_fft::FftOverlapError::UnsupportedTransport)
-                ));
-                assert_eq!(backward_overlap.as_slice(), backward_before.as_slice());
-            }
-            let mut inplace = r2c.allocate_in_place().unwrap();
-            inplace
-                .real_view_mut()
-                .unwrap()
-                .as_mut_slice()
-                .copy_from_slice(&original);
-            let mut inplace_workspace = r2c.allocate_in_place_workspace().unwrap();
-            r2c.forward_in_place_with_timing(&mut inplace, &mut inplace_workspace)
-                .unwrap();
-            assert_complex_close(
-                inplace.complex_view().unwrap().as_slice(),
-                output.as_slice(),
-                3e-9,
-            );
-            r2c.inverse_in_place_with_timing(&mut inplace, &mut inplace_workspace)
-                .unwrap();
-            assert_real_close(inplace.real_view().unwrap().as_slice(), &original, 3e-9);
-            inplace
-                .real_view_mut()
-                .unwrap()
-                .as_mut_slice()
-                .copy_from_slice(&original);
-            r2c.forward_in_place(&mut inplace, &mut inplace_workspace)
-                .unwrap();
-            r2c.backward_in_place_with_timing(&mut inplace, &mut inplace_workspace)
-                .unwrap();
-            assert_real_close(inplace.real_view().unwrap().as_slice(), &expected_raw, 3e-8);
-            let mut many_sources =
-                vec![r2c.allocate_input().unwrap(), r2c.allocate_input().unwrap()];
-            for source in &mut many_sources {
-                source.as_mut_slice().copy_from_slice(&original);
-            }
-            let mut many_outputs = vec![
-                r2c.allocate_output().unwrap(),
-                r2c.allocate_output().unwrap(),
-            ];
-            r2c.forward_many(&many_sources, &mut many_outputs, &mut workspace)
-                .unwrap();
-            for member in &many_outputs {
-                assert_complex_close(member.as_slice(), output.as_slice(), 3e-9);
-            }
-            let mut many_in_place = vec![
-                r2c.allocate_in_place().unwrap(),
-                r2c.allocate_in_place().unwrap(),
-            ];
-            for member in &mut many_in_place {
-                member
-                    .real_view_mut()
-                    .unwrap()
-                    .as_mut_slice()
-                    .copy_from_slice(&original);
-            }
-            r2c.forward_many_in_place(&mut many_in_place, &mut inplace_workspace)
-                .unwrap();
-            for member in &many_in_place {
-                assert_complex_close(
-                    member.complex_view().unwrap().as_slice(),
-                    output.as_slice(),
-                    3e-9,
-                );
-            }
-
-            let rust_c2r = C2rPlan::<f64, 2, 1>::from_shape_with_selection_and_layout(
-                Arc::clone(topology),
-                reduced_shape,
-                shape[0],
-                extra.clone(),
-                selection,
-                layout,
-            )
-            .unwrap();
-            let c2r = rust_c2r.with_fftw(options).unwrap();
-            let mut complex_source = c2r.allocate_input().unwrap();
-            complex_source.as_mut_slice().fill(Complex::new(0.0, 0.0));
-            if let Some(dc) = complex_source.get_global_mut(&[], [0, 0]) {
-                *dc = Complex::new(1.0, 0.0);
-            }
-            let complex_before = complex_source.as_slice().to_vec();
-            let mut native_real = c2r.allocate_output().unwrap();
-            let mut native_workspace = c2r.allocate_workspace().unwrap();
-            c2r.forward(&complex_source, &mut native_real, &mut native_workspace)
-                .unwrap();
-            let mut rust_source = rust_c2r.allocate_input().unwrap();
-            rust_source.as_mut_slice().copy_from_slice(&complex_before);
-            let mut rust_real = rust_c2r.allocate_output().unwrap();
-            let mut rust_workspace = rust_c2r.allocate_workspace().unwrap();
-            rust_c2r
-                .forward(&rust_source, &mut rust_real, &mut rust_workspace)
-                .unwrap();
-            assert_real_close(native_real.as_slice(), rust_real.as_slice(), 3e-9);
-            assert_eq!(complex_source.as_slice(), complex_before.as_slice());
-            let mut invalid = c2r.allocate_input().unwrap();
-            invalid.as_mut_slice().fill(Complex::new(0.0, 0.0));
-            if let Some(dc) = invalid.get_global_mut(&[], [0, 0]) {
-                *dc = Complex::new(0.0, 1.0e30);
-            }
-            let invalid_before = invalid.as_slice().to_vec();
-            let mut rejected_output = c2r.allocate_output().unwrap();
-            rejected_output.as_mut_slice().fill(37.0);
-            let rejected_before = rejected_output.as_slice().to_vec();
-            let mut rejected_workspace = c2r.allocate_workspace().unwrap();
-            assert!(matches!(
-                c2r.forward(&invalid, &mut rejected_output, &mut rejected_workspace),
-                Err(pencil_fft::C2rError::InvalidSpectrum)
-            ));
-            assert_eq!(invalid.as_slice(), invalid_before.as_slice());
-            assert_eq!(rejected_output.as_slice(), rejected_before.as_slice());
-
-            let rust_r2r = R2rPlan::<f64, 2, 1>::from_shape_with_layout(
-                Arc::clone(topology),
-                shape,
-                extra.clone(),
-                [Some(R2rKind::DctII), Some(R2rKind::DstIII)],
-                layout,
-            )
-            .unwrap();
-            real_to_real_family!(rust_r2r.with_fftw(options).unwrap(), rust_r2r);
-            let rust_dht = DhtPlan::<f64, 2, 1>::from_shape_with_layout(
-                Arc::clone(topology),
-                shape,
-                extra.clone(),
-                layout,
-            )
-            .unwrap();
-            real_to_real_family!(rust_dht.with_fftw(options).unwrap(), rust_dht);
-        }
-    }
-}
-
-fn run_real_fftw_collection_headers(
+/// Rank-asymmetric descriptors and factory preflight for the surviving
+/// families: both must fail before any native planning.
+fn run_r2r_dht_factory_mismatches(
     topology: &Arc<MpiTopology<1>>,
     shape: [usize; 2],
     options: PlanOptions,
+    size: usize,
+    rank: i32,
 ) {
-    let size = topology.communicator().size();
     if size == 1 {
         return;
     }
-    let extra = ExtraShape::scalar();
-    let alternate_options = options.with_threads(1).unwrap();
-
-    macro_rules! assert_header_rejected {
-        ($base:expr, $alternate:expr, $case:literal) => {{
-            let base = $base;
-            let alternate = $alternate;
-            let selected = if topology.rank() == 0 {
-                &alternate
-            } else {
-                &base
-            };
-            let mut source = selected.allocate_input().unwrap();
-            source.as_mut_slice().fill(0.25);
-            let source_before = source.as_slice().to_vec();
-            let mut destination = selected.allocate_output().unwrap();
-            let destination_before = destination.as_slice().to_vec();
-            let mut workspace = selected.allocate_workspace().unwrap();
-            let result = selected.forward_many(
-                std::slice::from_ref(&source),
-                std::slice::from_mut(&mut destination),
-                &mut workspace,
-            );
-            assert!(
-                matches!(result, Err(pencil_fft::CollectionError::HeaderMismatch)),
-                "fftw collection header mismatch {}: {result:?}",
-                $case
-            );
-            assert_eq!(source.as_slice(), source_before.as_slice(), "{}", $case);
-            assert_eq!(
-                destination.as_slice(),
-                destination_before.as_slice(),
-                "{}",
-                $case
-            );
-            println!(
-                "CM_FFT_REAL_CASE={} rank={} size={}",
-                $case,
-                topology.rank(),
-                size
-            );
-        }};
-    }
-
-    let r2c = R2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(topology),
-        shape,
-        extra.clone(),
-        options,
-    )
-    .unwrap();
-    let alternate = r2c.with_fftw(alternate_options).unwrap();
-    println!();
-    assert_header_rejected!(r2c, alternate, "fftw_r2c_collection_header");
-
-    let r2r = R2rPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(topology),
-        shape,
-        extra.clone(),
-        [Some(R2rKind::DctII), Some(R2rKind::DstIII)],
-        options,
-    )
-    .unwrap();
-    let alternate = r2r.with_fftw(alternate_options).unwrap();
-    assert_header_rejected!(r2r, alternate, "fftw_r2r_collection_header");
-
-    let dht =
-        DhtPlan::<f64, 2, 1>::from_shape_with_fftw(Arc::clone(topology), shape, extra, options)
-            .unwrap();
-    let alternate = dht.with_fftw(alternate_options).unwrap();
-    assert_header_rejected!(dht, alternate, "fftw_dht_collection_header");
-
-    // C2R intentionally exposes no collections API; its scalar route is covered above.
-}
-
-fn run_real_fftw_factory_mismatches(
-    topology: &Arc<MpiTopology<1>>,
-    shape: [usize; 2],
-    reduced_shape: [usize; 2],
-    options: PlanOptions,
-) {
-    let size = topology.communicator().size();
-    if size == 1 {
-        return;
-    }
-    let rank = topology.rank();
     let extra = ExtraShape::scalar();
     let thread_options = options.with_threads(if rank == 0 { 1 } else { 2 }).unwrap();
 
@@ -806,42 +246,11 @@ fn run_real_fftw_factory_mismatches(
         }};
     }
 
-    let result = R2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(topology),
-        shape,
-        extra.clone(),
-        thread_options,
-    )
-    .map(|_| ());
-    assert_typed_case!(
-        "fftw_r2c_thread_mismatch",
-        result,
-        Err(pencil_fft::BackendInitError::Local(
-            pencil_fft::R2cError::Fft(pencil_fft::FftError::CollectiveDescriptorMismatch)
-        ))
-    );
-
-    let c2r = C2rPlan::<f64, 2, 1>::from_shape(
-        Arc::clone(topology),
-        reduced_shape,
-        shape[0],
-        extra.clone(),
-    )
-    .unwrap();
-    let result = c2r.with_fftw(thread_options).map(|_| ());
-    assert_typed_case!(
-        "fftw_c2r_thread_mismatch",
-        result,
-        Err(pencil_fft::BackendInitError::Local(
-            pencil_fft::C2rError::Fft(pencil_fft::FftError::CollectiveDescriptorMismatch)
-        ))
-    );
-
     let result = R2rPlan::<f64, 2, 1>::from_shape_with_fftw(
         Arc::clone(topology),
         shape,
         extra.clone(),
-        [Some(R2rKind::DctII), Some(R2rKind::DstIII)],
+        KINDS,
         thread_options,
     )
     .map(|_| ());
@@ -852,7 +261,6 @@ fn run_real_fftw_factory_mismatches(
             pencil_fft::R2rError::Fft(pencil_fft::FftError::CollectiveDescriptorMismatch)
         ))
     );
-
     let result = DhtPlan::<f64, 2, 1>::from_shape_with_fftw(
         Arc::clone(topology),
         shape,
@@ -869,123 +277,11 @@ fn run_real_fftw_factory_mismatches(
     );
 
     let result = if rank == 0 {
-        R2cPlan::<f32, 2, 1>::from_shape_with_fftw(
-            Arc::clone(topology),
-            shape,
-            extra.clone(),
-            options,
-        )
-        .map(|_| ())
-    } else {
-        R2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-            Arc::clone(topology),
-            shape,
-            extra.clone(),
-            options,
-        )
-        .map(|_| ())
-    };
-    assert_typed_case!(
-        "fftw_r2c_precision_rank_mismatch",
-        result,
-        Err(pencil_fft::BackendInitError::Local(
-            pencil_fft::R2cError::Fft(pencil_fft::FftError::CollectiveDescriptorMismatch)
-        ))
-    );
-
-    let result = if rank == 0 {
-        C2rPlan::<f32, 2, 1>::from_shape(
-            Arc::clone(topology),
-            reduced_shape,
-            shape[0],
-            extra.clone(),
-        )
-        .map(|_| ())
-    } else {
-        C2rPlan::<f64, 2, 1>::from_shape(
-            Arc::clone(topology),
-            reduced_shape,
-            shape[0],
-            extra.clone(),
-        )
-        .map(|_| ())
-    };
-    assert_typed_case!(
-        "fftw_c2r_precision_rank_mismatch",
-        result,
-        Err(pencil_fft::C2rError::Fft(
-            pencil_fft::FftError::CollectiveDescriptorMismatch
-        ))
-    );
-
-    // Native C2R precision mismatch: both RustFFT precisions are built on
-    // every rank in the same collective order from identical endpoint
-    // metadata, then only the rank-selected plan is converted with FFTW.
-    // A RustFFT construction failure therefore cannot pass as the rejection.
-    let rust_c2r_f32 = C2rPlan::<f32, 2, 1>::from_shape(
-        Arc::clone(topology),
-        reduced_shape,
-        shape[0],
-        extra.clone(),
-    )
-    .expect("f32 RustFFT C2R plan must construct before the native conversion");
-    let rust_c2r_f64 = C2rPlan::<f64, 2, 1>::from_shape(
-        Arc::clone(topology),
-        reduced_shape,
-        shape[0],
-        extra.clone(),
-    )
-    .expect("f64 RustFFT C2R plan must construct before the native conversion");
-    macro_rules! assert_native_precision_rejected {
-        ($plan:expr, $case:literal) => {{
-            let plan = $plan;
-            let before = format!("{plan:?}");
-            assert_eq!(
-                plan.input_pencil().global_shape(),
-                &reduced_shape,
-                "{}: RustFFT plan endpoint metadata before native conversion",
-                $case
-            );
-            let result = plan.with_fftw(options).map(|_| ());
-            assert!(
-                matches!(
-                    result,
-                    Err(pencil_fft::BackendInitError::Local(
-                        pencil_fft::C2rError::Fft(
-                            pencil_fft::FftError::CollectiveDescriptorMismatch
-                        )
-                    ))
-                ),
-                "{}: {result:?}",
-                $case
-            );
-            assert_eq!(
-                format!("{plan:?}"),
-                before,
-                "{}: rejected native conversion changed the RustFFT plan state",
-                $case
-            );
-            assert_eq!(
-                plan.input_pencil().global_shape(),
-                &reduced_shape,
-                "{}: rejected native conversion changed the RustFFT endpoint metadata",
-                $case
-            );
-            println!("CM_FFT_REAL_CASE={} rank={} size={}", $case, rank, size);
-        }};
-    }
-    if rank == 0 {
-        assert_native_precision_rejected!(rust_c2r_f32, "fftw_c2r_precision_rank_mismatch_native");
-    } else {
-        assert_native_precision_rejected!(rust_c2r_f64, "fftw_c2r_precision_rank_mismatch_native");
-    }
-
-    let result = if rank == 0 {
         R2rPlan::<f32, 2, 1>::from_shape_with_fftw(
             Arc::clone(topology),
             shape,
             extra.clone(),
-            [Some(R2rKind::DctII), Some(R2rKind::DstIII)],
+            KINDS,
             options,
         )
         .map(|_| ())
@@ -994,7 +290,7 @@ fn run_real_fftw_factory_mismatches(
             Arc::clone(topology),
             shape,
             extra.clone(),
-            [Some(R2rKind::DctII), Some(R2rKind::DstIII)],
+            KINDS,
             options,
         )
         .map(|_| ())
@@ -1006,10 +302,14 @@ fn run_real_fftw_factory_mismatches(
             pencil_fft::R2rError::Fft(pencil_fft::FftError::CollectiveDescriptorMismatch)
         ))
     );
-
     let result = if rank == 0 {
-        DhtPlan::<f32, 2, 1>::from_shape_with_fftw(Arc::clone(topology), shape, extra, options)
-            .map(|_| ())
+        DhtPlan::<f32, 2, 1>::from_shape_with_fftw(
+            Arc::clone(topology),
+            shape,
+            extra.clone(),
+            options,
+        )
+        .map(|_| ())
     } else {
         DhtPlan::<f64, 2, 1>::from_shape_with_fftw(Arc::clone(topology), shape, extra, options)
             .map(|_| ())
@@ -1023,363 +323,149 @@ fn run_real_fftw_factory_mismatches(
     );
 }
 
-#[test]
-#[ignore = "MPI must be launched explicitly by the parent test runner"]
-fn fftw_distributed_real_families_one_mpi_binary() {
-    let universe = mpi::initialize().expect("MPI initialization failed");
-    let world = universe.world();
-    let size = usize::try_from(world.size()).unwrap();
-    assert!(matches!(size, 1 | 4 | 6));
-    let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
-    println!();
-    println!(
-        "CM_FFT_REAL_CASE=fftw_real_families rank={} size={}",
-        world.rank(),
-        size
-    );
-    run_real_fftw_families(&topology);
-    world.barrier();
-}
-
-#[test]
-#[ignore = "MPI must be launched explicitly by the parent test runner"]
-fn fftw_distributed_wisdom_only_all_six() {
-    let universe = mpi::initialize().expect("MPI initialization failed");
-    let world = universe.world();
-    let size = usize::try_from(world.size()).unwrap();
-    assert!(matches!(size, 1 | 4 | 6));
-    let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
-    run_real_fftw_families(&topology);
-    let shape = [4 * size, 3];
-    let trained = PlanOptions::new(PlanningRigor::Measure, None)
-        .unwrap()
-        .with_threads(2)
-        .unwrap()
-        .with_conserve_memory(true);
-    let only = trained.with_wisdom_only(true);
-    forget_wisdom::<f64>().unwrap();
+/// Descriptor disagreement, a matching rebuild, and workspace reuse after a
+/// rejected preflight.
+fn run_r2r_dht_descriptor_retry(
+    topology: &Arc<MpiTopology<1>>,
+    shape: [usize; 2],
+    options: PlanOptions,
+    size: usize,
+    rank: i32,
+) {
+    if size == 1 {
+        return;
+    }
+    let extra = ExtraShape::scalar();
+    let mismatched_rigor = PlanOptions::new(
+        if rank == 0 {
+            PlanningRigor::Measure
+        } else {
+            PlanningRigor::Estimate
+        },
+        None,
+    )
+    .unwrap();
     assert!(
-        C2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-            Arc::clone(&topology),
+        R2rPlan::<f64, 2, 1>::from_shape_with_fftw(
+            Arc::clone(topology),
             shape,
-            ExtraShape::scalar(),
-            only
+            extra.clone(),
+            KINDS,
+            mismatched_rigor
+        )
+        .is_err()
+    );
+    let mismatched_time = PlanOptions::new(
+        PlanningRigor::Estimate,
+        Some(Duration::from_millis(if rank == 0 { 1 } else { 2 })),
+    )
+    .unwrap();
+    assert!(
+        DhtPlan::<f64, 2, 1>::from_shape_with_fftw(
+            Arc::clone(topology),
+            shape,
+            extra.clone(),
+            mismatched_time
+        )
+        .is_err()
+    );
+    let mismatched_none_some = PlanOptions::new(
+        PlanningRigor::Estimate,
+        if rank == 0 {
+            None
+        } else {
+            Some(Duration::from_nanos(1))
+        },
+    )
+    .unwrap();
+    assert!(
+        DhtPlan::<f64, 2, 1>::from_shape_with_fftw(
+            Arc::clone(topology),
+            shape,
+            extra.clone(),
+            mismatched_none_some
         )
         .is_err()
     );
 
-    // Train every native family before exporting one complete f64 wisdom set.
-    let c2c = C2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(&topology),
-        shape,
-        ExtraShape::scalar(),
-        trained,
-    )
-    .unwrap();
-    let r2c = R2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(&topology),
-        shape,
-        ExtraShape::scalar(),
-        trained,
-    )
-    .unwrap();
-    let r2r = R2rPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(&topology),
-        shape,
-        ExtraShape::scalar(),
-        [Some(R2rKind::DctII); 2],
-        trained,
-    )
-    .unwrap();
-    let dht = DhtPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(&topology),
-        shape,
-        ExtraShape::scalar(),
-        trained,
-    )
-    .unwrap();
-    let mixed_c2c = MixedC2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(&topology),
-        shape,
-        ExtraShape::scalar(),
-        [
-            AxisTransform::Fft,
-            AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DctII)),
-        ],
-        trained,
-    )
-    .unwrap();
-    let mixed_r2c = MixedR2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(&topology),
-        shape,
-        ExtraShape::scalar(),
-        [AxisTransform::Fft, AxisTransform::Rfft],
-        trained,
-    )
-    .unwrap();
-    for options in [
-        c2c.options(),
-        r2c.options(),
-        r2r.options(),
-        dht.options(),
-        mixed_c2c.options(),
-        mixed_r2c.options(),
-    ] {
-        assert_options(options.unwrap(), trained);
-    }
-    let wisdom = export_wisdom::<f64>().unwrap();
-    drop((c2c, r2c, r2r, dht, mixed_c2c, mixed_r2c));
-    forget_wisdom::<f64>().unwrap();
-    import_wisdom::<f64>(&wisdom).unwrap();
-
-    // Exercise both configuration orders and a rebuilt collection on wisdom only.
-    let c2c = C2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(&topology),
-        shape,
-        ExtraShape::scalar(),
-        only,
-    )
-    .unwrap();
-    let c2c_native_first = c2c
-        .with_fft_directions(FourierDirections::new([
-            FourierDirection::Backward,
-            FourierDirection::Forward,
-        ]))
-        .unwrap();
-    let c2c_rebuilt = C2cPlan::<f64, 2, 1>::from_shape_with_fft_directions(
-        Arc::clone(&topology),
-        shape,
-        ExtraShape::scalar(),
-        FourierDirections::new([FourierDirection::Backward, FourierDirection::Forward]),
-    )
-    .unwrap()
-    .with_fftw(only)
-    .unwrap();
-    let r2c = R2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(&topology),
-        shape,
-        ExtraShape::scalar(),
-        only,
-    )
-    .unwrap();
-    let r2r = R2rPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(&topology),
-        shape,
-        ExtraShape::scalar(),
-        [Some(R2rKind::DctII); 2],
-        only,
-    )
-    .unwrap();
-    let dht = DhtPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(&topology),
-        shape,
-        ExtraShape::scalar(),
-        only,
-    )
-    .unwrap();
-    let mixed_c2c = MixedC2cPlan::<f64, 2, 1>::from_shape_with_fft_directions(
-        Arc::clone(&topology),
-        shape,
-        ExtraShape::scalar(),
-        [
-            AxisTransform::Fft,
-            AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DctII)),
-        ],
-        FourierDirections::new([FourierDirection::Backward, FourierDirection::Forward]),
-    )
-    .unwrap()
-    .with_fftw(only)
-    .unwrap();
-    let mixed_c2c_native_first = mixed_c2c
-        .with_fft_directions(FourierDirections::new([
-            FourierDirection::Backward,
-            FourierDirection::Forward,
-        ]))
-        .unwrap();
-    let mixed_r2c = MixedR2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(&topology),
-        shape,
-        ExtraShape::scalar(),
-        [AxisTransform::Fft, AxisTransform::Rfft],
-        only,
-    )
-    .unwrap();
-    let mixed_r2c_native_first = mixed_r2c
-        .with_fft_directions(FourierDirections::new([
-            FourierDirection::Backward,
-            FourierDirection::Forward,
-        ]))
-        .unwrap();
-    let mixed_r2c_directions_first = MixedR2cPlan::<f64, 2, 1>::from_shape_with_fft_directions(
-        Arc::clone(&topology),
-        shape,
-        ExtraShape::scalar(),
-        [AxisTransform::Fft, AxisTransform::Rfft],
-        FourierDirections::new([FourierDirection::Backward, FourierDirection::Forward]),
-    )
-    .unwrap()
-    .with_fftw(only)
-    .unwrap();
-    for options in [
-        c2c.options(),
-        c2c_native_first.options(),
-        c2c_rebuilt.options(),
-        r2c.options(),
-        r2r.options(),
-        dht.options(),
-        mixed_c2c.options(),
-        mixed_c2c_native_first.options(),
-        mixed_r2c.options(),
-        mixed_r2c_native_first.options(),
-        mixed_r2c_directions_first.options(),
-    ] {
-        assert_options(options.unwrap(), only);
-    }
-    let mut input = c2c.allocate_input().unwrap();
-    input
-        .as_mut_slice()
-        .iter_mut()
-        .enumerate()
-        .for_each(|(i, x)| {
-            let global = (world.rank() as usize * 12 + i) as f64;
-            *x = Complex::new(global + 1.0, -0.25 * global + 0.5);
-        });
-    let mut output = c2c.allocate_output().unwrap();
-    let mut workspace = c2c.allocate_out_of_place_workspace().unwrap();
-    c2c.forward(&input, &mut output, &mut workspace).unwrap();
-    let mut recovered = c2c.allocate_input().unwrap();
-    c2c.inverse(&output, &mut recovered, &mut workspace)
-        .unwrap();
-    assert_values_close(recovered.as_slice(), input.as_slice());
-    let mut second_input = c2c.allocate_input().unwrap();
-    second_input
-        .as_mut_slice()
-        .copy_from_slice(input.as_slice());
-    let many_inputs = vec![input, second_input];
-    let mut many_output = vec![
-        c2c.allocate_output().unwrap(),
-        c2c.allocate_output().unwrap(),
-    ];
-    c2c.forward_many(&many_inputs, &mut many_output, &mut workspace)
-        .unwrap();
-    for member in &many_output {
-        assert_values_close(member.as_slice(), output.as_slice());
-    }
-
-    // Collections use the same plans and options; compare each singleton
-    // collection with its scalar execution before checking the inverse.
-    macro_rules! check_many {
-        ($plan:ident, $input:ident, $output:ident, $workspace:ident) => {{
-            let mut actual = $plan.allocate_output().unwrap();
-            actual.as_mut_slice().fill(f64::NAN.into());
-            $plan
-                .forward_many(
-                    std::slice::from_ref(&$input),
-                    std::slice::from_mut(&mut actual),
-                    &mut $workspace,
+    for bad_rank in [1, 2] {
+        if bad_rank < size {
+            let rank_opts =
+                PlanOptions::new(PlanningRigor::Estimate, Some(Duration::from_millis(1)))
+                    .unwrap()
+                    .with_threads(if rank == bad_rank as i32 { 1 } else { 2 })
+                    .unwrap();
+            assert!(
+                R2rPlan::<f64, 2, 1>::from_shape_with_fftw(
+                    Arc::clone(topology),
+                    shape,
+                    extra.clone(),
+                    KINDS,
+                    rank_opts
                 )
-                .unwrap();
-            assert_values_close(actual.as_slice(), $output.as_slice());
-        }};
+                .is_err()
+            );
+            assert!(
+                DhtPlan::<f64, 2, 1>::from_shape_with_fftw(
+                    Arc::clone(topology),
+                    shape,
+                    extra.clone(),
+                    rank_opts
+                )
+                .is_err()
+            );
+        }
     }
-    let mut ri = r2c.allocate_input().unwrap();
-    ri.as_mut_slice().iter_mut().enumerate().for_each(|(i, x)| {
-        *x = (world.rank() as usize * 12 + i) as f64 * 0.17 + 0.3;
-    });
-    let ri_expected = ri.as_slice().to_vec();
-    let mut ro = r2c.allocate_output().unwrap();
-    let mut rw = r2c.allocate_workspace().unwrap();
-    r2c.forward(&ri, &mut ro, &mut rw).unwrap();
-    check_many!(r2c, ri, ro, rw);
-    let mut ri_recovered = r2c.allocate_input().unwrap();
-    r2c.inverse(&ro, &mut ri_recovered, &mut rw).unwrap();
-    assert_real_close(ri_recovered.as_slice(), &ri_expected, 3e-9);
-
-    let mut ai = r2r.allocate_input().unwrap();
-    ai.as_mut_slice().iter_mut().enumerate().for_each(|(i, x)| {
-        *x = (world.rank() as usize * 12 + i) as f64 * 0.11 + 0.2;
-    });
-    let ai_expected = ai.as_slice().to_vec();
-    let mut ao = r2r.allocate_output().unwrap();
-    let mut aw = r2r.allocate_workspace().unwrap();
-    r2r.forward(&ai, &mut ao, &mut aw).unwrap();
-    check_many!(r2r, ai, ao, aw);
-    let mut ai_recovered = r2r.allocate_input().unwrap();
-    r2r.inverse(&ao, &mut ai_recovered, &mut aw).unwrap();
-    assert_real_close(ai_recovered.as_slice(), &ai_expected, 3e-9);
-
-    let mut di = dht.allocate_input().unwrap();
-    di.as_mut_slice().iter_mut().enumerate().for_each(|(i, x)| {
-        *x = (world.rank() as usize * 12 + i) as f64 * 0.07 + 0.4;
-    });
-    let di_expected = di.as_slice().to_vec();
-    let mut do_ = dht.allocate_output().unwrap();
-    let mut dw = dht.allocate_workspace().unwrap();
-    dht.forward(&di, &mut do_, &mut dw).unwrap();
-    check_many!(dht, di, do_, dw);
-    let mut di_recovered = dht.allocate_input().unwrap();
-    dht.inverse(&do_, &mut di_recovered, &mut dw).unwrap();
-    assert_real_close(di_recovered.as_slice(), &di_expected, 3e-9);
-
-    let mut mi = mixed_c2c.allocate_input().unwrap();
-    mi.as_mut_slice().iter_mut().enumerate().for_each(|(i, x)| {
-        let global = (world.rank() as usize * 12 + i) as f64;
-        *x = Complex::new(global * 0.13 - 0.4, global * -0.09 + 0.2);
-    });
-    let mi_expected = mi.as_slice().to_vec();
-    let mut mo = mixed_c2c.allocate_output().unwrap();
-    let mut mw = mixed_c2c.allocate_workspace().unwrap();
-    mixed_c2c.forward(&mi, &mut mo, &mut mw).unwrap();
-    check_many!(mixed_c2c, mi, mo, mw);
-    let mut mi_recovered = mixed_c2c.allocate_input().unwrap();
-    mixed_c2c.inverse(&mo, &mut mi_recovered, &mut mw).unwrap();
-    assert_values_close(mi_recovered.as_slice(), &mi_expected);
-
-    let mut mri = mixed_r2c.allocate_input().unwrap();
-    mri.as_mut_slice()
-        .iter_mut()
-        .enumerate()
-        .for_each(|(i, x)| {
-            *x = (world.rank() as usize * 12 + i) as f64 * 0.05 + 0.1;
-        });
-    let mri_expected = mri.as_slice().to_vec();
-    let mut mro = mixed_r2c.allocate_output().unwrap();
-    let mut mrw = mixed_r2c.allocate_workspace().unwrap();
-    mixed_r2c.forward(&mri, &mut mro, &mut mrw).unwrap();
-    check_many!(mixed_r2c, mri, mro, mrw);
-    let mut mri_recovered = mixed_r2c.allocate_input().unwrap();
-    mixed_r2c
-        .inverse(&mro, &mut mri_recovered, &mut mrw)
+    let retry = R2rPlan::<f64, 2, 1>::from_shape_with_fftw(
+        Arc::clone(topology),
+        shape,
+        extra.clone(),
+        KINDS,
+        options,
+    )
+    .unwrap();
+    let mut input = retry.allocate_input().unwrap();
+    fill_r2r(
+        input.as_mut_slice(),
+        usize::try_from(rank).unwrap(),
+        0.11,
+        0.2,
+    );
+    let mut output = retry.allocate_output().unwrap();
+    let mut workspace = retry.allocate_workspace().unwrap();
+    retry.forward(&input, &mut output, &mut workspace).unwrap();
+    retry.forward(&input, &mut output, &mut workspace).unwrap();
+    let dht_retry =
+        DhtPlan::<f64, 2, 1>::from_shape_with_fftw(Arc::clone(topology), shape, extra, options)
+            .unwrap();
+    let mut dht_input = dht_retry.allocate_input().unwrap();
+    fill_r2r(
+        dht_input.as_mut_slice(),
+        usize::try_from(rank).unwrap(),
+        0.07,
+        0.4,
+    );
+    let mut dht_output = dht_retry.allocate_output().unwrap();
+    let mut dht_workspace = dht_retry.allocate_workspace().unwrap();
+    dht_retry
+        .forward(&dht_input, &mut dht_output, &mut dht_workspace)
         .unwrap();
-    assert_real_close(mri_recovered.as_slice(), &mri_expected, 3e-9);
-    world.barrier();
+    dht_retry
+        .forward(&dht_input, &mut dht_output, &mut dht_workspace)
+        .unwrap();
 }
 
-#[test]
-#[ignore = "MPI must be launched explicitly by the parent test runner"]
-fn fftw_distributed_native_matrix() {
-    let universe = mpi::initialize().expect("MPI initialization failed");
-    let world = universe.world();
-    let size = usize::try_from(world.size()).unwrap();
-    assert!(matches!(size, 1 | 4 | 6), "run with 1, 4, or 6 ranks");
-    let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
-    run_real_fftw_families(&topology);
-    let opts = options();
-    if world.rank() == 0 {
-        eprintln!(
-            "FFTW native f32: {}",
-            pencil_fft::runtime_version::<f32>().unwrap()
-        );
-        eprintln!(
-            "FFTW native f64: {}",
-            pencil_fft::runtime_version::<f64>().unwrap()
-        );
-    }
-
-    // Keep the auxiliary matrix in one macro: every family exposes the same
-    // collective surface, while their array element types remain distinct.
+/// Layout, timing, overlap, in-place and collection contracts for one
+/// native plan against its RustFft twin.
+fn run_r2r_dht_layout_matrix(
+    topology: &Arc<MpiTopology<1>>,
+    opts: PlanOptions,
+    shape: [usize; 2],
+    size: usize,
+    rank: i32,
+) {
     macro_rules! aux {
-        ($plan:ident, $rust:ident, $input:ident, $output:ident, $workspace:ident, $rust_input:ident, $rust_output:ident, $rust_workspace:ident, $ip_mut:ident, $ip_input:ident, $ip_output:ident) => {{
+        ($plan:ident, $rust:ident, $input:ident, $output:ident, $workspace:ident, $rust_input:ident, $rust_output:ident, $rust_workspace:ident) => {{
             let native_options = $plan.options().unwrap();
             assert_eq!(native_options.rigor(), opts.rigor());
             assert_eq!(native_options.time_limit(), opts.time_limit());
@@ -1445,26 +531,73 @@ fn fftw_distributed_native_matrix() {
             assert_eq!(timed_output.as_slice(), before.as_slice());
 
             let mut ip = $plan.allocate_in_place().unwrap();
-            ip.$ip_mut().unwrap().as_mut_slice().copy_from_slice($input.as_slice());
+            ip.view_mut()
+                .unwrap()
+                .as_mut_slice()
+                .copy_from_slice($input.as_slice());
             let mut ip_workspace = $plan.allocate_in_place_workspace().unwrap();
-            $plan.forward_in_place_with_timing(&mut ip, &mut ip_workspace).unwrap();
-            assert_values_close(ip.$ip_output().unwrap().as_slice(), $output.as_slice());
-            $plan.inverse_in_place_with_timing(&mut ip, &mut ip_workspace).unwrap();
-            assert_values_close(ip.$ip_input().unwrap().as_slice(), inverse_expected.as_slice());
-            ip.$ip_mut().unwrap().as_mut_slice().copy_from_slice($input.as_slice());
+            $plan
+                .forward_in_place_with_timing(&mut ip, &mut ip_workspace)
+                .unwrap();
+            assert_values_close(ip.view().unwrap().as_slice(), $output.as_slice());
+            $plan
+                .inverse_in_place_with_timing(&mut ip, &mut ip_workspace)
+                .unwrap();
+            assert_values_close(ip.view().unwrap().as_slice(), inverse_expected.as_slice());
+            ip.view_mut()
+                .unwrap()
+                .as_mut_slice()
+                .copy_from_slice($input.as_slice());
             $plan.forward_in_place(&mut ip, &mut ip_workspace).unwrap();
-            $plan.backward_in_place_with_timing(&mut ip, &mut ip_workspace).unwrap();
-            assert_values_close(ip.$ip_input().unwrap().as_slice(), backward_expected.as_slice());
-            let mut ip_many = vec![$plan.allocate_in_place().unwrap(), $plan.allocate_in_place().unwrap()];
-            for member in &mut ip_many { member.$ip_mut().unwrap().as_mut_slice().copy_from_slice($input.as_slice()); }
-            $plan.forward_many_in_place(&mut ip_many, &mut ip_workspace).unwrap();
-            for member in &ip_many { assert_values_close(member.$ip_output().unwrap().as_slice(), $output.as_slice()); }
-            $plan.inverse_many_in_place(&mut ip_many, &mut ip_workspace).unwrap();
-            for member in &ip_many { assert_values_close(member.$ip_input().unwrap().as_slice(), inverse_expected.as_slice()); }
-            for member in &mut ip_many { member.$ip_mut().unwrap().as_mut_slice().copy_from_slice($input.as_slice()); }
-            $plan.forward_many_in_place(&mut ip_many, &mut ip_workspace).unwrap();
-            $plan.backward_many_in_place(&mut ip_many, &mut ip_workspace).unwrap();
-            for member in &ip_many { assert_values_close(member.$ip_input().unwrap().as_slice(), backward_expected.as_slice()); }
+            $plan
+                .backward_in_place_with_timing(&mut ip, &mut ip_workspace)
+                .unwrap();
+            assert_values_close(ip.view().unwrap().as_slice(), backward_expected.as_slice());
+            let mut ip_many = vec![
+                $plan.allocate_in_place().unwrap(),
+                $plan.allocate_in_place().unwrap(),
+            ];
+            for member in &mut ip_many {
+                member
+                    .view_mut()
+                    .unwrap()
+                    .as_mut_slice()
+                    .copy_from_slice($input.as_slice());
+            }
+            $plan
+                .forward_many_in_place(&mut ip_many, &mut ip_workspace)
+                .unwrap();
+            for member in &ip_many {
+                assert_values_close(member.view().unwrap().as_slice(), $output.as_slice());
+            }
+            $plan
+                .inverse_many_in_place(&mut ip_many, &mut ip_workspace)
+                .unwrap();
+            for member in &ip_many {
+                assert_values_close(
+                    member.view().unwrap().as_slice(),
+                    inverse_expected.as_slice(),
+                );
+            }
+            for member in &mut ip_many {
+                member
+                    .view_mut()
+                    .unwrap()
+                    .as_mut_slice()
+                    .copy_from_slice($input.as_slice());
+            }
+            $plan
+                .forward_many_in_place(&mut ip_many, &mut ip_workspace)
+                .unwrap();
+            $plan
+                .backward_many_in_place(&mut ip_many, &mut ip_workspace)
+                .unwrap();
+            for member in &ip_many {
+                assert_values_close(
+                    member.view().unwrap().as_slice(),
+                    backward_expected.as_slice(),
+                );
+            }
 
             let mut second = $plan.allocate_input().unwrap();
             second.as_mut_slice().copy_from_slice($input.as_slice());
@@ -1496,7 +629,7 @@ fn fftw_distributed_native_matrix() {
                 assert_values_close(destination.as_slice(), backward_expected.as_slice());
             }
 
-            let foreign = if world.rank() == 0 {
+            let foreign = if rank == 0 {
                 $rust.allocate_input().unwrap()
             } else {
                 $plan.allocate_input().unwrap()
@@ -1526,7 +659,7 @@ fn fftw_distributed_native_matrix() {
                             .unwrap(),
                     )
                     .unwrap();
-                let selected = if world.rank() == 0 { &other } else { &$plan };
+                let selected = if rank == 0 { &other } else { &$plan };
                 let sources = vec![selected.allocate_input().unwrap()];
                 let mut destinations = vec![selected.allocate_output().unwrap()];
                 let before = destinations[0].as_slice().to_vec();
@@ -1542,664 +675,274 @@ fn fftw_distributed_native_matrix() {
         }};
     }
 
-    // One binary, one MPI init, both transports and both memory routes.
     for method in [TransposeMethod::AllToAllv, TransposeMethod::PointToPoint] {
         for permute_dims in [false, true] {
             let layout = DistributedLayout {
                 transpose_method: method,
                 permute_dims,
             };
-            let rust = C2cPlan::<f64, 2, 1>::from_shape_with_layout(
-                Arc::clone(&topology),
-                [4 * size, 3],
-                ExtraShape::new([2]).unwrap(),
+            let rust_r2r = R2rPlan::<f64, 2, 1>::from_shape_with_layout(
+                Arc::clone(topology),
+                shape,
+                ExtraShape::scalar(),
+                KINDS,
                 layout,
             )
             .unwrap();
-            let plan = rust.with_fftw(opts).unwrap();
-            assert_eq!(plan.layout(), layout);
-            assert_eq!(plan.backend_kind(), BackendKind::Fftw);
-            let mut input = plan.allocate_input().unwrap();
-            input
-                .as_mut_slice()
-                .iter_mut()
-                .enumerate()
-                .for_each(|(i, x)| {
-                    *x = Complex::new(i as f64 - 3.0, -(i as f64) - 0.25);
-                });
-            let original = input.as_slice().to_vec();
-            let mut output = plan.allocate_output().unwrap();
-            let mut workspace = plan.allocate_out_of_place_workspace().unwrap();
-            plan.forward(&input, &mut output, &mut workspace).unwrap();
-
-            // Compare against a separately built Rust plan, not just a
-            // round-trip.  A paired inverse can hide a shared sign/layout bug.
-            let mut rust_input = rust.allocate_input().unwrap();
-            rust_input
-                .as_mut_slice()
-                .iter_mut()
-                .zip(&original)
-                .for_each(|(dst, src)| *dst = *src);
-            let mut rust_output = rust.allocate_output().unwrap();
-            let mut rust_workspace = rust.allocate_out_of_place_workspace().unwrap();
-            rust.forward(&rust_input, &mut rust_output, &mut rust_workspace)
-                .unwrap();
-            assert_complex_close(output.as_slice(), rust_output.as_slice(), 3e-9);
-
-            // Old-core arrays and workspaces must not cross the backend
-            // boundary, even though their element types and shapes match.
-            assert!(
-                plan.forward(&rust_input, &mut output, &mut workspace)
-                    .is_err()
-            );
-            assert!(
-                plan.forward(&input, &mut output, &mut rust_workspace)
-                    .is_err()
-            );
-            assert_eq!(input.as_slice(), original.as_slice());
-            let timing = plan
-                .forward_with_timing(&input, &mut output, &mut workspace)
-                .unwrap();
-            assert_eq!(timing.stages.len(), 2);
-            assert!(timing.total >= Duration::ZERO);
-            if method == TransposeMethod::PointToPoint {
-                let mut overlap = plan.allocate_output().unwrap();
-                plan.forward_with_overlap(&input, &mut overlap, &mut workspace)
-                    .unwrap();
-            }
-            let mut recovered = plan.allocate_input().unwrap();
-            plan.inverse(&output, &mut recovered, &mut workspace)
-                .unwrap();
-            for (a, b) in recovered.as_slice().iter().zip(&original) {
-                assert!((a.re - b.re).abs() < 1e-8);
-                assert!((a.im - b.im).abs() < 1e-8);
-            }
-
-            let mut backward = plan.allocate_input().unwrap();
-            plan.backward(&output, &mut backward, &mut workspace)
-                .unwrap();
-            let scale = (4 * size * 3) as f64;
-            for (a, b) in backward.as_slice().iter().zip(&original) {
-                assert!((a.re - b.re * scale).abs() < 1e-7 * scale);
-                assert!((a.im - b.im * scale).abs() < 1e-7 * scale);
-            }
-            let mut inplace = plan.allocate_in_place().unwrap();
-            inplace
-                .view_mut()
-                .unwrap()
-                .as_mut_slice()
-                .copy_from_slice(&original);
-            let mut ip_workspace = plan.allocate_in_place_workspace().unwrap();
-            plan.forward_in_place(&mut inplace, &mut ip_workspace)
-                .unwrap();
-            plan.inverse_in_place(&mut inplace, &mut ip_workspace)
-                .unwrap();
-            assert_complex_close(inplace.view().unwrap().as_slice(), &original, 3e-9);
-            plan.forward_in_place(&mut inplace, &mut ip_workspace)
-                .unwrap();
-            plan.backward_in_place(&mut inplace, &mut ip_workspace)
-                .unwrap();
-            let scaled: Vec<_> = original.iter().map(|value| value * scale).collect();
-            assert_complex_close(inplace.view().unwrap().as_slice(), &scaled, 3e-9);
-
-            // Auxiliary timing/overlap/collection coverage uses the same
-            // native plan and deliberately exercises a foreign member on rank 0.
-            aux!(
-                plan,
-                rust,
-                input,
-                output,
-                workspace,
-                rust_input,
-                rust_output,
-                rust_workspace,
-                view_mut,
-                view,
-                view
-            );
-        }
-    }
-
-    // Explicit signs/configuration order are part of the native descriptor.
-    let signed = C2cPlan::<f64, 2, 1>::from_shape_with_fft_directions(
-        Arc::clone(&topology),
-        [4 * size, 3],
-        ExtraShape::scalar(),
-        FourierDirections::new([FourierDirection::Backward, FourierDirection::Forward]),
-    )
-    .unwrap()
-    .with_fftw(opts)
-    .unwrap();
-    assert_eq!(
-        signed.fft_directions().get(0),
-        Some(FourierDirection::Backward)
-    );
-    assert_eq!(signed.options().unwrap().requested_threads(), 2);
-    let native_first = signed
-        .with_fft_directions(FourierDirections::new([
-            FourierDirection::Forward,
-            FourierDirection::Backward,
-        ]))
-        .unwrap();
-    assert_eq!(native_first.backend_kind(), BackendKind::Fftw);
-    assert_options(native_first.options().unwrap(), opts);
-    assert_eq!(
-        native_first.fft_directions().get(1),
-        Some(FourierDirection::Backward)
-    );
-    assert!(
-        signed
-            .with_fftw(PlanOptions::new(PlanningRigor::Measure, None).unwrap())
-            .is_ok()
-    );
-
-    let partial_rust = C2cPlan::<f64, 2, 1>::from_shape_with_selection_and_layout(
-        Arc::clone(&topology),
-        [4 * size, 3],
-        ExtraShape::scalar(),
-        AxisSelection::from_indices([1]).unwrap(),
-        DistributedLayout::default(),
-    )
-    .unwrap();
-    let partial = partial_rust.with_fftw(opts).unwrap();
-    assert_eq!(partial.backend_kind(), BackendKind::Fftw);
-    let mut partial_input = partial.allocate_input().unwrap();
-    partial_input
-        .as_mut_slice()
-        .iter_mut()
-        .enumerate()
-        .for_each(|(i, x)| {
-            *x = Complex::new(i as f64 * 0.19 + 0.1, -(i as f64) * 0.03);
-        });
-    let mut partial_output = partial.allocate_output().unwrap();
-    let mut partial_workspace = partial.allocate_out_of_place_workspace().unwrap();
-    partial
-        .forward(&partial_input, &mut partial_output, &mut partial_workspace)
-        .unwrap();
-    let mut partial_expected = partial_rust.allocate_output().unwrap();
-    let mut partial_rust_workspace = partial_rust.allocate_out_of_place_workspace().unwrap();
-    partial_rust
-        .forward(
-            &partial_input,
-            &mut partial_expected,
-            &mut partial_rust_workspace,
-        )
-        .unwrap();
-    assert_complex_close(partial_output.as_slice(), partial_expected.as_slice(), 3e-9);
-
-    // Descriptor mismatches are rejected collectively; a matching rebuild
-    // proves the communicator and native loader remain recoverable.
-    if size > 1 {
-        let mismatched_rigor = PlanOptions::new(
-            if world.rank() == 0 {
-                PlanningRigor::Measure
-            } else {
-                PlanningRigor::Estimate
-            },
-            None,
-        )
-        .unwrap();
-        assert!(
-            C2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-                Arc::clone(&topology),
-                [4 * size, 3],
-                ExtraShape::scalar(),
-                mismatched_rigor,
-            )
-            .is_err()
-        );
-        world.barrier();
-        let mismatched_time = PlanOptions::new(
-            PlanningRigor::Estimate,
-            Some(Duration::from_millis(if world.rank() == 0 { 1 } else { 2 })),
-        )
-        .unwrap();
-        assert!(
-            C2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-                Arc::clone(&topology),
-                [4 * size, 3],
-                ExtraShape::scalar(),
-                mismatched_time,
-            )
-            .is_err()
-        );
-        world.barrier();
-        let mismatched_none_some = PlanOptions::new(
-            PlanningRigor::Estimate,
-            if world.rank() == 0 {
-                None
-            } else {
-                Some(Duration::from_nanos(1))
-            },
-        )
-        .unwrap();
-        assert!(
-            C2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-                Arc::clone(&topology),
-                [4 * size, 3],
-                ExtraShape::scalar(),
-                mismatched_none_some,
-            )
-            .is_err()
-        );
-        world.barrier();
-        assert!(
-            C2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-                Arc::clone(&topology),
-                [4 * size, 3],
-                ExtraShape::scalar(),
-                opts,
-            )
-            .is_ok()
-        );
-    }
-
-    // Rank-local thread choices must be rejected before native planning, and a
-    // matching retry must still support workspace reuse.
-    if size > 1 {
-        for bad_rank in [1, 2] {
-            if bad_rank < size {
-                let rank_opts =
-                    PlanOptions::new(PlanningRigor::Estimate, Some(Duration::from_millis(1)))
-                        .unwrap()
-                        .with_threads(if world.rank() == bad_rank as i32 {
-                            1
-                        } else {
-                            2
-                        })
-                        .unwrap();
-                macro_rules! reject {
-                    ($call:expr) => {{
-                        assert!($call.is_err());
-                        world.barrier();
-                    }};
-                }
-                reject!(C2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-                    Arc::clone(&topology),
-                    [4 * size, 3],
-                    ExtraShape::scalar(),
-                    rank_opts
-                ));
-                reject!(R2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-                    Arc::clone(&topology),
-                    [4 * size, 3],
-                    ExtraShape::scalar(),
-                    rank_opts
-                ));
-                reject!(R2rPlan::<f64, 2, 1>::from_shape_with_fftw(
-                    Arc::clone(&topology),
-                    [4 * size, 3],
-                    ExtraShape::scalar(),
-                    [Some(R2rKind::DctII), Some(R2rKind::DstIII)],
-                    rank_opts
-                ));
-                reject!(DhtPlan::<f64, 2, 1>::from_shape_with_fftw(
-                    Arc::clone(&topology),
-                    [4 * size, 3],
-                    ExtraShape::scalar(),
-                    rank_opts
-                ));
-                reject!(MixedC2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-                    Arc::clone(&topology),
-                    [4 * size, 3],
-                    ExtraShape::scalar(),
-                    [
-                        AxisTransform::Fft,
-                        AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DctII))
-                    ],
-                    rank_opts
-                ));
-                reject!(MixedR2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-                    Arc::clone(&topology),
-                    [4 * size, 3],
-                    ExtraShape::scalar(),
-                    [AxisTransform::None, AxisTransform::Rfft],
-                    rank_opts
-                ));
-                let retry = C2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-                    Arc::clone(&topology),
-                    [4 * size, 3],
-                    ExtraShape::scalar(),
-                    opts,
-                )
-                .unwrap();
-                let input = retry.allocate_input().unwrap();
-                let mut output = retry.allocate_output().unwrap();
-                let mut workspace = retry.allocate_out_of_place_workspace().unwrap();
-                retry.forward(&input, &mut output, &mut workspace).unwrap();
-                retry.forward(&input, &mut output, &mut workspace).unwrap();
-                world.barrier();
-            }
-        }
-    }
-
-    for method in [TransposeMethod::AllToAllv, TransposeMethod::PointToPoint] {
-        for permute_dims in [false, true] {
-            let layout = DistributedLayout {
-                transpose_method: method,
-                permute_dims,
-            };
-            // The remaining native families are constructed and executed in the same
-            // process/communicator, catching backend, rank, and descriptor regressions.
-            let r2c = R2cPlan::<f64, 2, 1>::from_shape_with_layout(
-                Arc::clone(&topology),
-                [4 * size, 3],
-                ExtraShape::scalar(),
-                layout,
-            )
-            .unwrap()
-            .with_fftw(opts)
-            .unwrap();
-            assert_eq!(r2c.backend_kind(), BackendKind::Fftw);
-            let mut ri = r2c.allocate_input().unwrap();
-            ri.as_mut_slice()
-                .iter_mut()
-                .enumerate()
-                .for_each(|(i, x)| *x = i as f64 * 0.17 - 0.3);
-            let mut ro = r2c.allocate_output().unwrap();
-            let mut r2cw = r2c.allocate_workspace().unwrap();
-            r2c.forward(&ri, &mut ro, &mut r2cw).unwrap();
-            let rust_r2c = R2cPlan::<f64, 2, 1>::from_shape_with_layout(
-                Arc::clone(&topology),
-                [4 * size, 3],
-                ExtraShape::scalar(),
-                layout,
-            )
-            .unwrap();
-            let mut rri = rust_r2c.allocate_input().unwrap();
-            rri.as_mut_slice().copy_from_slice(ri.as_slice());
-            let mut rro = rust_r2c.allocate_output().unwrap();
-            let mut rrw = rust_r2c.allocate_workspace().unwrap();
-            rust_r2c.forward(&rri, &mut rro, &mut rrw).unwrap();
-            assert_complex_close(ro.as_slice(), rro.as_slice(), 3e-9);
-            let r2r = R2rPlan::<f64, 2, 1>::from_shape_with_layout(
-                Arc::clone(&topology),
-                [4 * size, 3],
-                ExtraShape::scalar(),
-                [Some(R2rKind::DctII), Some(R2rKind::DstIII)],
-                layout,
-            )
-            .unwrap()
-            .with_fftw(opts)
-            .unwrap();
+            let r2r = rust_r2r.with_fftw(opts).unwrap();
+            assert_eq!(r2r.layout(), layout);
             assert_eq!(r2r.backend_kind(), BackendKind::Fftw);
-            assert_eq!(r2r.options().unwrap().rigor(), opts.rigor());
             let mut a = r2r.allocate_input().unwrap();
-            a.as_mut_slice()
-                .iter_mut()
-                .enumerate()
-                .for_each(|(i, x)| *x = i as f64 * 0.11 + 0.2);
+            fill_r2r(a.as_mut_slice(), usize::try_from(rank).unwrap(), 0.11, 0.2);
+            let original = a.as_slice().to_vec();
             let mut b = r2r.allocate_output().unwrap();
             let mut w = r2r.allocate_workspace().unwrap();
             r2r.forward(&a, &mut b, &mut w).unwrap();
-            let rust_r2r = R2rPlan::<f64, 2, 1>::from_shape_with_layout(
-                Arc::clone(&topology),
-                [4 * size, 3],
-                ExtraShape::scalar(),
-                [Some(R2rKind::DctII), Some(R2rKind::DstIII)],
-                layout,
-            )
-            .unwrap();
             let mut ra = rust_r2r.allocate_input().unwrap();
-            ra.as_mut_slice().copy_from_slice(a.as_slice());
+            ra.as_mut_slice().copy_from_slice(&original);
             let mut rb = rust_r2r.allocate_output().unwrap();
             let mut rw = rust_r2r.allocate_workspace().unwrap();
             rust_r2r.forward(&ra, &mut rb, &mut rw).unwrap();
             assert_real_close(b.as_slice(), rb.as_slice(), 3e-8);
-            let dht = DhtPlan::<f64, 2, 1>::from_shape_with_layout(
-                Arc::clone(&topology),
-                [4 * size, 3],
+            assert_eq!(a.as_slice(), original.as_slice());
+            aux!(r2r, rust_r2r, a, b, w, ra, rb, rw);
+
+            let rust_dht = DhtPlan::<f64, 2, 1>::from_shape_with_layout(
+                Arc::clone(topology),
+                shape,
                 ExtraShape::scalar(),
                 layout,
             )
-            .unwrap()
-            .with_fftw(opts)
             .unwrap();
+            let dht = rust_dht.with_fftw(opts).unwrap();
+            assert_eq!(dht.layout(), layout);
             assert_eq!(dht.backend_kind(), BackendKind::Fftw);
-            assert_eq!(dht.options().unwrap().rigor(), opts.rigor());
             let mut da = dht.allocate_input().unwrap();
-            da.as_mut_slice()
-                .iter_mut()
-                .enumerate()
-                .for_each(|(i, x)| *x = i as f64 * 0.07 - 0.1);
+            fill_r2r(da.as_mut_slice(), usize::try_from(rank).unwrap(), 0.07, 0.4);
+            let dht_original = da.as_slice().to_vec();
             let mut db = dht.allocate_output().unwrap();
             let mut dw = dht.allocate_workspace().unwrap();
             dht.forward(&da, &mut db, &mut dw).unwrap();
-            let rust_dht = DhtPlan::<f64, 2, 1>::from_shape_with_layout(
-                Arc::clone(&topology),
-                [4 * size, 3],
-                ExtraShape::scalar(),
-                layout,
-            )
-            .unwrap();
             let mut rda = rust_dht.allocate_input().unwrap();
-            rda.as_mut_slice().copy_from_slice(da.as_slice());
+            rda.as_mut_slice().copy_from_slice(&dht_original);
             let mut rdb = rust_dht.allocate_output().unwrap();
             let mut rdw = rust_dht.allocate_workspace().unwrap();
             rust_dht.forward(&rda, &mut rdb, &mut rdw).unwrap();
             assert_real_close(db.as_slice(), rdb.as_slice(), 3e-8);
+            assert_eq!(da.as_slice(), dht_original.as_slice());
+            aux!(dht, rust_dht, da, db, dw, rda, rdb, rdw);
+        }
+    }
+}
 
-            let mc = MixedC2cPlan::<f64, 2, 1>::from_shape_with_layout(
-                Arc::clone(&topology),
-                [4 * size, 3],
-                ExtraShape::scalar(),
-                [
-                    AxisTransform::Fft,
-                    AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DctII)),
-                ],
-                layout,
-            )
-            .unwrap()
-            .with_fftw(opts)
-            .unwrap();
-            assert_eq!(mc.backend_kind(), BackendKind::Fftw);
-            assert_eq!(mc.options().unwrap().rigor(), opts.rigor());
-            let mc_signed = mc
-                .with_fft_directions(FourierDirections::new([
-                    FourierDirection::Backward,
-                    FourierDirection::Forward,
-                ]))
-                .unwrap();
-            assert_eq!(mc_signed.backend_kind(), BackendKind::Fftw);
-            assert_eq!(mc_signed.options().unwrap().requested_threads(), 2);
-            assert_options(mc_signed.options().unwrap(), opts);
-            assert_eq!(
-                mc_signed.fft_directions().get(0),
-                Some(FourierDirection::Backward)
+/// Collection headers carry the descriptor, so a rank-local rebuild with
+/// different options is rejected before any member executes.
+fn run_r2r_dht_collection_headers(
+    topology: &Arc<MpiTopology<1>>,
+    shape: [usize; 2],
+    options: PlanOptions,
+    size: usize,
+    rank: i32,
+) {
+    if size == 1 {
+        return;
+    }
+    let alternate_options = options.with_threads(1).unwrap();
+    macro_rules! assert_header_rejected {
+        ($base:expr, $alternate:expr, $case:literal) => {{
+            let base = $base;
+            let alternate = $alternate;
+            let selected = if rank == 0 { &alternate } else { &base };
+            let mut source = selected.allocate_input().unwrap();
+            source.as_mut_slice().fill(0.25);
+            let source_before = source.as_slice().to_vec();
+            let mut destination = selected.allocate_output().unwrap();
+            let destination_before = destination.as_slice().to_vec();
+            let mut workspace = selected.allocate_workspace().unwrap();
+            let result = selected.forward_many(
+                std::slice::from_ref(&source),
+                std::slice::from_mut(&mut destination),
+                &mut workspace,
             );
-            let mut ma = mc.allocate_input().unwrap();
-            ma.as_mut_slice().iter_mut().enumerate().for_each(|(i, x)| {
-                *x = Complex::new(i as f64 * 0.13 - 0.4, i as f64 * -0.09 + 0.2)
-            });
-            let original_mixed = ma.as_slice().to_vec();
-            let mut mb = mc.allocate_output().unwrap();
-            let mut mw = mc.allocate_workspace().unwrap();
-            mc.forward(&ma, &mut mb, &mut mw).unwrap();
-            let rust_mc = MixedC2cPlan::<f64, 2, 1>::from_shape_with_layout(
-                Arc::clone(&topology),
-                [4 * size, 3],
-                ExtraShape::scalar(),
-                [
-                    AxisTransform::Fft,
-                    AxisTransform::R2r(AxisR2rKind::Fftw(R2rKind::DctII)),
-                ],
-                layout,
-            )
-            .unwrap();
-            let directions_first = rust_mc
-                .with_fft_directions(mc_signed.fft_directions())
-                .unwrap()
-                .with_fftw(opts)
-                .unwrap();
-            assert_eq!(directions_first.backend_kind(), BackendKind::Fftw);
-            assert_options(directions_first.options().unwrap(), opts);
-            assert_eq!(
-                directions_first.fft_directions(),
-                mc_signed.fft_directions()
+            assert!(
+                matches!(result, Err(pencil_fft::CollectionError::HeaderMismatch)),
+                "fftw collection header mismatch {}: {result:?}",
+                $case
             );
-            let mut rma = rust_mc.allocate_input().unwrap();
-            rma.as_mut_slice().copy_from_slice(&original_mixed);
-            let mut rmb = rust_mc.allocate_output().unwrap();
-            let mut rmw = rust_mc.allocate_workspace().unwrap();
-            rust_mc.forward(&rma, &mut rmb, &mut rmw).unwrap();
-            assert_complex_close(mb.as_slice(), rmb.as_slice(), 3e-8);
-            let mixed_directions =
-                FourierDirections::new([FourierDirection::Backward, FourierDirection::Forward]);
-            let mr = MixedR2cPlan::<f64, 2, 1>::from_shape_with_layout(
+            assert_eq!(source.as_slice(), source_before.as_slice(), "{}", $case);
+            assert_eq!(
+                destination.as_slice(),
+                destination_before.as_slice(),
+                "{}",
+                $case
+            );
+            println!("CM_FFT_REAL_CASE={} rank={} size={}", $case, rank, size);
+        }};
+    }
+    let r2r = R2rPlan::<f64, 2, 1>::from_shape_with_fftw(
+        Arc::clone(topology),
+        shape,
+        ExtraShape::scalar(),
+        KINDS,
+        options,
+    )
+    .unwrap();
+    let alternate = r2r.with_fftw(alternate_options).unwrap();
+    assert_header_rejected!(r2r, alternate, "fftw_r2r_collection_header");
+    let dht = DhtPlan::<f64, 2, 1>::from_shape_with_fftw(
+        Arc::clone(topology),
+        shape,
+        ExtraShape::scalar(),
+        options,
+    )
+    .unwrap();
+    let alternate = dht.with_fftw(alternate_options).unwrap();
+    assert_header_rejected!(dht, alternate, "fftw_dht_collection_header");
+}
+
+#[test]
+#[ignore = "MPI must be launched explicitly by the parent test runner"]
+fn fftw_distributed_r2r_dht_families_one_mpi_binary() {
+    let universe = mpi::initialize().expect("MPI initialization failed");
+    let world = universe.world();
+    let size = usize::try_from(world.size()).unwrap();
+    assert!(matches!(size, 1 | 4 | 6));
+    let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
+    let shape = [4 * size, 3];
+    let opts = options();
+    run_r2r_dht_factory_mismatches(&topology, shape, opts, size, world.rank());
+    run_r2r_dht_descriptor_retry(&topology, shape, opts, size, world.rank());
+    run_r2r_dht_collection_headers(&topology, shape, opts, size, world.rank());
+    run_r2r_dht_layout_matrix(&topology, opts, shape, size, world.rank());
+    if world.rank() == 0 {
+        eprintln!(
+            "FFTW native f32: {}",
+            pencil_fft::runtime_version::<f32>().unwrap()
+        );
+        eprintln!(
+            "FFTW native f64: {}",
+            pencil_fft::runtime_version::<f64>().unwrap()
+        );
+        println!(
+            "PASSED fftw_distributed_r2r_dht_families_one_mpi_binary rank={} size={}",
+            world.rank(),
+            size
+        );
+    }
+    world.barrier();
+}
+
+#[test]
+#[ignore = "MPI must be launched explicitly by the parent test runner"]
+fn fftw_distributed_wisdom_only_r2r_dht() {
+    let universe = mpi::initialize().expect("MPI initialization failed");
+    let world = universe.world();
+    let size = usize::try_from(world.size()).unwrap();
+    assert!(matches!(size, 1 | 4 | 6));
+    let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
+    let shape = [4 * size, 3];
+    run_r2r_dht_wisdom::<f64>(&topology, shape, 3e-9);
+    run_r2r_dht_wisdom::<f32>(&topology, shape, 3e-5);
+    if world.rank() == 0 {
+        println!("PASSED fftw_distributed_wisdom_only_r2r_dht size={size}");
+    }
+    world.barrier();
+}
+
+#[test]
+#[ignore = "MPI must be launched explicitly by the parent test runner"]
+fn fftw_distributed_native_r2r_dht_matrix() {
+    let universe = mpi::initialize().expect("MPI initialization failed");
+    let world = universe.world();
+    let size = usize::try_from(world.size()).unwrap();
+    assert!(matches!(size, 1 | 4 | 6), "run with 1, 4, or 6 ranks");
+    let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
+    let opts = options();
+    let shape = [4 * size, 3];
+
+    for elements in 0..2 {
+        if elements == 0 {
+            let rust = R2rPlan::<f32, 2, 1>::from_shape(
                 Arc::clone(&topology),
-                [4 * size, 3],
+                shape,
                 ExtraShape::scalar(),
-                [AxisTransform::Fft, AxisTransform::Rfft],
-                layout,
+                KINDS,
             )
-            .unwrap()
-            .with_fftw(opts)
             .unwrap();
-            assert_eq!(mr.backend_kind(), BackendKind::Fftw);
-            assert_eq!(mr.options().unwrap().rigor(), opts.rigor());
-            let mr_signed = mr.with_fft_directions(mixed_directions).unwrap();
-            assert_eq!(mr_signed.fft_directions(), mixed_directions);
-            assert_eq!(mr_signed.backend_kind(), BackendKind::Fftw);
-            assert_eq!(mr_signed.options().unwrap().requested_threads(), 2);
-            assert_options(mr_signed.options().unwrap(), opts);
-            let mut mra = mr.allocate_input().unwrap();
-            mra.as_mut_slice()
-                .iter_mut()
-                .enumerate()
-                .for_each(|(i, x)| *x = i as f64 * 0.05 + 0.1);
-            let original_mixed_real = mra.as_slice().to_vec();
-            let mut mrb = mr.allocate_output().unwrap();
-            let mut mrw = mr.allocate_workspace().unwrap();
-            mr.forward(&mra, &mut mrb, &mut mrw).unwrap();
-            let rust_mr = MixedR2cPlan::<f64, 2, 1>::from_shape_with_layout(
+            let native = R2rPlan::<f32, 2, 1>::from_shape_with_fftw(
                 Arc::clone(&topology),
-                [4 * size, 3],
+                shape,
                 ExtraShape::scalar(),
-                [AxisTransform::Fft, AxisTransform::Rfft],
-                layout,
+                KINDS,
+                opts,
             )
             .unwrap();
-            let rust_mr_signed = rust_mr.with_fft_directions(mixed_directions).unwrap();
-            let directions_first = rust_mr_signed.with_fftw(opts).unwrap();
-            assert_eq!(directions_first.backend_kind(), BackendKind::Fftw);
-            assert_options(directions_first.options().unwrap(), opts);
-            assert_eq!(directions_first.fft_directions(), mixed_directions);
-            assert_eq!(directions_first.options().unwrap().requested_threads(), 2);
-            let mut signed_input = rust_mr_signed.allocate_input().unwrap();
-            signed_input
-                .as_mut_slice()
-                .copy_from_slice(&original_mixed_real);
-            let mut signed_expected = rust_mr_signed.allocate_output().unwrap();
-            let mut signed_workspace = rust_mr_signed.allocate_workspace().unwrap();
-            rust_mr_signed
-                .forward(&signed_input, &mut signed_expected, &mut signed_workspace)
+            assert_eq!(native.backend_kind(), BackendKind::Fftw);
+            let mut input = native.allocate_input().unwrap();
+            fill_r2r(
+                input.as_mut_slice(),
+                usize::try_from(world.rank()).unwrap(),
+                0.03,
+                -0.2,
+            );
+            let mut output = native.allocate_output().unwrap();
+            let mut workspace = native.allocate_workspace().unwrap();
+            native.forward(&input, &mut output, &mut workspace).unwrap();
+            let mut expected_output = rust.allocate_output().unwrap();
+            let mut rust_workspace = rust.allocate_workspace().unwrap();
+            rust.forward(&input, &mut expected_output, &mut rust_workspace)
                 .unwrap();
-            for signed_plan in [&mr_signed, &directions_first] {
-                let mut input = signed_plan.allocate_input().unwrap();
-                input.as_mut_slice().copy_from_slice(&original_mixed_real);
-                let mut output = signed_plan.allocate_output().unwrap();
-                let mut workspace = signed_plan.allocate_workspace().unwrap();
-                signed_plan
-                    .forward(&input, &mut output, &mut workspace)
-                    .unwrap();
-                assert_complex_close(output.as_slice(), signed_expected.as_slice(), 3e-8);
-                let mut recovered = signed_plan.allocate_input().unwrap();
-                signed_plan
-                    .inverse(&output, &mut recovered, &mut workspace)
-                    .unwrap();
-                assert_real_close(recovered.as_slice(), &original_mixed_real, 3e-8);
+            for (actual, expected) in output.as_slice().iter().zip(expected_output.as_slice()) {
+                assert!(
+                    (f64::from(*actual) - f64::from(*expected)).abs() < 3e-5,
+                    "{actual} != {expected}"
+                );
             }
-            let mut rmra = rust_mr.allocate_input().unwrap();
-            rmra.as_mut_slice().copy_from_slice(&original_mixed_real);
-            let mut rmrb = rust_mr.allocate_output().unwrap();
-            let mut rmrw = rust_mr.allocate_workspace().unwrap();
-            rust_mr.forward(&rmra, &mut rmrb, &mut rmrw).unwrap();
-            assert_complex_close(mrb.as_slice(), rmrb.as_slice(), 3e-8);
-
-            // The same auxiliary contract is generated for the other five families.
-            aux!(
-                r2c,
-                rust_r2c,
-                ri,
-                ro,
-                r2cw,
-                rri,
-                rro,
-                rrw,
-                real_view_mut,
-                real_view,
-                complex_view
+        } else {
+            let rust = DhtPlan::<f32, 2, 1>::from_shape(
+                Arc::clone(&topology),
+                shape,
+                ExtraShape::scalar(),
+            )
+            .unwrap();
+            let native = DhtPlan::<f32, 2, 1>::from_shape_with_fftw(
+                Arc::clone(&topology),
+                shape,
+                ExtraShape::scalar(),
+                opts,
+            )
+            .unwrap();
+            assert_eq!(native.backend_kind(), BackendKind::Fftw);
+            let mut input = native.allocate_input().unwrap();
+            fill_r2r(
+                input.as_mut_slice(),
+                usize::try_from(world.rank()).unwrap(),
+                0.02,
+                -0.1,
             );
-            aux!(r2r, rust_r2r, a, b, w, ra, rb, rw, view_mut, view, view);
-            aux!(
-                dht, rust_dht, da, db, dw, rda, rdb, rdw, view_mut, view, view
-            );
-            aux!(mc, rust_mc, ma, mb, mw, rma, rmb, rmw, view_mut, view, view);
-            aux!(
-                mr,
-                rust_mr,
-                mra,
-                mrb,
-                mrw,
-                rmra,
-                rmrb,
-                rmrw,
-                real_view_mut,
-                real_view,
-                complex_view
-            );
+            let mut output = native.allocate_output().unwrap();
+            let mut workspace = native.allocate_workspace().unwrap();
+            native.forward(&input, &mut output, &mut workspace).unwrap();
+            let mut expected_output = rust.allocate_output().unwrap();
+            let mut rust_workspace = rust.allocate_workspace().unwrap();
+            rust.forward(&input, &mut expected_output, &mut rust_workspace)
+                .unwrap();
+            for (actual, expected) in output.as_slice().iter().zip(expected_output.as_slice()) {
+                assert!(
+                    (f64::from(*actual) - f64::from(*expected)).abs() < 3e-5,
+                    "{actual} != {expected}"
+                );
+            }
         }
     }
 
-    // The generic native path must not accidentally instantiate only f64.
-    let f32_rust = C2cPlan::<f32, 2, 1>::from_shape_with_method(
-        Arc::clone(&topology),
-        [4 * size, 3],
-        ExtraShape::scalar(),
-        TransposeMethod::AllToAllv,
-    )
-    .unwrap();
-    let f32_native = f32_rust.with_fftw(opts).unwrap();
-    let mut f32_input = f32_native.allocate_input().unwrap();
-    f32_input
-        .as_mut_slice()
-        .iter_mut()
-        .enumerate()
-        .for_each(|(i, x)| {
-            *x = Complex::new(i as f32 * 0.031 - 0.2, i as f32 * -0.017 + 0.1);
-        });
-    let mut f32_output = f32_native.allocate_output().unwrap();
-    let mut f32_workspace = f32_native.allocate_out_of_place_workspace().unwrap();
-    f32_native
-        .forward(&f32_input, &mut f32_output, &mut f32_workspace)
-        .unwrap();
-    let mut f32_expected = f32_rust.allocate_output().unwrap();
-    let mut f32_rust_workspace = f32_rust.allocate_out_of_place_workspace().unwrap();
-    f32_rust
-        .forward(&f32_input, &mut f32_expected, &mut f32_rust_workspace)
-        .unwrap();
-    for (a, e) in f32_output.as_slice().iter().zip(f32_expected.as_slice()) {
-        assert!((f64::from(a.re) - f64::from(e.re)).abs() < 3e-5);
-        assert!((f64::from(a.im) - f64::from(e.im)).abs() < 3e-5);
-    }
-
-    // Collection path, including reuse and recovery after a clean call.
-    let cp = C2cPlan::<f64, 2, 1>::from_shape_with_fftw(
-        Arc::clone(&topology),
-        [4 * size, 3],
-        ExtraShape::scalar(),
-        opts,
-    )
-    .unwrap();
-    let sources = vec![cp.allocate_input().unwrap(), cp.allocate_input().unwrap()];
-    let mut destinations = vec![cp.allocate_output().unwrap(), cp.allocate_output().unwrap()];
-    let mut cw = cp.allocate_out_of_place_workspace().unwrap();
-    cp.forward_many(&sources, &mut destinations, &mut cw)
-        .unwrap();
-    cp.forward_many(&sources, &mut destinations, &mut cw)
-        .unwrap();
-    world.barrier();
+    run_r2r_dht_layout_matrix(&topology, opts, shape, size, world.rank());
     if world.rank() == 0 {
-        println!("PASSED fftw_distributed_native_matrix");
+        println!(
+            "PASSED fftw_distributed_native_r2r_dht_matrix rank={} size={}",
+            world.rank(),
+            size
+        );
     }
+    world.barrier();
 }
