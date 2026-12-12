@@ -1,32 +1,33 @@
-//! Numerics of the unified distributed complex plan against the legacy C2C plan.
+//! Numerics of the unified distributed complex plan against a direct DFT.
 //!
 //! One MPI binary per invocation: the single test initializes MPI once and
 //! drops every topology and array before the universe is released. Run it with
 //! `mpiexec --oversubscribe -n {1,4,6} ... --test-threads=1`.
 //!
-//! Both plans compute the same route with the same local FFT library, so only
-//! the accumulation order and the local plan internals can differ. The bound is
-//! relative to the largest expected magnitude of the compared pair, with a floor
-//! of one: `1e-11` for `f64` and `2e-4` for `f32`. The normalization cases
-//! scale the legacy result by the product of the selected transform lengths and
-//! use the same bound. A round trip against the original input uses its own
-//! relative bound.
+//! The reference is a direct separable sum over the whole global grid of an
+//! analytic complex field, never another FFT plan and never a buffer order: the
+//! input is filled and the output is read through the logical global index of
+//! each local element. The bound is relative to the largest expected magnitude
+//! of the compared array, with a floor of one: `1e-11` for `f64` and `2e-4` for
+//! `f32`. The normalization cases divide that same reference by the product of
+//! the selected transform lengths (or its square root), and a round trip
+//! against the original input uses its own relative bound.
 
-use std::{sync::Arc, time::Duration};
+use std::{f64::consts::TAU, sync::Arc, time::Duration};
 
-use mpi::{datatype::Equivalence, topology::Communicator};
+use mpi::{datatype::Equivalence, traits::*};
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::{
-    AxisSelection, C2cPlan, Complex, DistributedLayout, FftNorm, FftReal, FftnOptions, MpiFftError,
-    MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace, TransposeMethod,
+    Complex, DistributedLayout, FftNorm, FftReal, FftnOptions, MpiFftError, MpiFftPlan,
+    MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace, TransposeMethod,
 };
 use tenferro_tensor::TensorScalar;
 
 trait TestReal: FftReal + std::fmt::Debug {
     fn from_value(value: f64) -> Self;
     fn to_value(value: Self) -> f64;
-    /// Relative bound for the unified-versus-legacy comparison.
-    fn legacy_bound() -> f64;
+    /// Relative bound for the direct-DFT comparison.
+    fn transform_bound() -> f64;
     /// Relative bound for the inverse round trip against the input.
     fn round_trip_bound() -> f64;
 }
@@ -40,7 +41,7 @@ impl TestReal for f32 {
         f64::from(value)
     }
 
-    fn legacy_bound() -> f64 {
+    fn transform_bound() -> f64 {
         2e-4
     }
 
@@ -58,7 +59,7 @@ impl TestReal for f64 {
         value
     }
 
-    fn legacy_bound() -> f64 {
+    fn transform_bound() -> f64 {
         1e-11
     }
 
@@ -67,67 +68,112 @@ impl TestReal for f64 {
     }
 }
 
-fn maximum<S: TestReal>(values: &[Complex<S>]) -> f64 {
-    values.iter().fold(0.0f64, |maximum, value| {
-        maximum.max(S::to_value(value.re).abs().max(S::to_value(value.im).abs()))
-    })
+/// The analytic complex field the whole comparison is built on: a deterministic
+/// function of the batch index and the logical global index, so every rank
+/// knows the global input without communicating it.
+fn field<const N: usize>(batch: usize, x: [usize; N]) -> Complex<f64> {
+    let q = x
+        .iter()
+        .enumerate()
+        .map(|(axis, &x)| (axis + 3) * (x + 1))
+        .sum::<usize>() as f64;
+    let re = 0.23 - 0.019 * batch as f64 + 0.061 * q + (0.7 * q).sin();
+    let im = -0.11 + 0.027 * batch as f64 + 0.043 * q - (0.5 * q).cos();
+    Complex::new(re, im)
 }
 
-/// Compares `actual` with `expected / divisor` under a relative bound.
-fn compare<S: TestReal>(
-    case: &str,
-    actual: &[Complex<S>],
-    expected: &[Complex<S>],
-    divisor: f64,
-    bound: f64,
+/// The unnormalized negative-sign DFT of `field` over the selected axes.
+///
+/// An unselected axis is left alone, so the sum keeps only the terms whose
+/// index matches the output index on that axis.
+fn spectrum<const N: usize>(
+    batch: usize,
+    k: [usize; N],
+    shape: [usize; N],
+    mask: [bool; N],
+) -> Complex<f64> {
+    let mut sum = Complex::new(0.0, 0.0);
+    for mut linear in 0..shape.iter().product() {
+        let mut x = k;
+        for axis in 0..N {
+            x[axis] = linear % shape[axis];
+            linear /= shape[axis];
+        }
+        if (0..N).any(|axis| !mask[axis] && x[axis] != k[axis]) {
+            continue;
+        }
+        let phase = -TAU
+            * (0..N)
+                .filter(|&axis| mask[axis])
+                .map(|axis| (k[axis] * x[axis]) as f64 / shape[axis] as f64)
+                .sum::<f64>();
+        sum += field(batch, x) * Complex::new(phase.cos(), phase.sin());
+    }
+    sum
+}
+
+/// The batch index and logical global index of every local buffer element,
+/// without assuming the memory permutation.
+fn local_indices<const N: usize, const M: usize>(
+    pencil: &Pencil<N, M>,
+    len: usize,
+) -> Vec<(usize, [usize; N])> {
+    let local_len = pencil.local_len();
+    let local_shape = pencil.local_shape_logical();
+    (0..len)
+        .map(|offset| {
+            let mut linear = offset % local_len;
+            let mut global = [0; N];
+            for axis in pencil.permutation().axes() {
+                let a = axis.index();
+                global[a] = pencil.local_ranges()[a].start + linear % local_shape[a];
+                linear /= local_shape[a];
+            }
+            (offset / local_len, global)
+        })
+        .collect()
+}
+
+/// Fills every local element from `value`.
+fn fill<S: TestReal, const N: usize, const M: usize>(
+    pencil: &Pencil<N, M>,
+    data: &mut [Complex<S>],
+    value: impl Fn(usize, [usize; N]) -> Complex<f64>,
 ) {
-    assert_eq!(
-        actual.len(),
-        expected.len(),
-        "{case}: local length mismatch"
-    );
-    let scale = (maximum(expected) / divisor).max(1.0);
-    let tolerance = bound * scale;
-    for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
-        let expected_re = S::to_value(expected.re) / divisor;
-        let expected_im = S::to_value(expected.im) / divisor;
-        // Each part is compared alone, so a NaN in one does not hide behind the
-        // other's error.
-        let difference_re = (S::to_value(actual.re) - expected_re).abs();
-        let difference_im = (S::to_value(actual.im) - expected_im).abs();
-        assert!(
-            difference_re <= tolerance && difference_im <= tolerance,
-            "{case}: element {index} differs by ({difference_re:e}, {difference_im:e}) (tolerance {tolerance:e})"
-        );
+    for ((batch, index), slot) in local_indices(pencil, data.len()).into_iter().zip(data) {
+        let expected = value(batch, index);
+        *slot = Complex::new(S::from_value(expected.re), S::from_value(expected.im));
     }
 }
 
-/// A deterministic local dataset that is not symmetric under the route.
-fn source_array<S: TestReal, const N: usize, const M: usize>(
-    pencil: Arc<Pencil<N, M>>,
-    extra: &ExtraShape,
-) -> PencilArray<Complex<S>, N, M> {
-    let mut counter = 0u64;
-    PencilArray::from_fn(pencil, extra.clone(), || {
-        let index = counter;
-        counter += 1;
-        let re = ((index * 7 % 13) as f64) - 6.0;
-        let im = ((index * 5 % 11) as f64) - 5.0;
-        Complex::new(S::from_value(re), S::from_value(im))
-    })
-    .expect("local source allocation")
-}
-
-fn zero_array<S: TestReal, const N: usize, const M: usize>(
-    pencil: Arc<Pencil<N, M>>,
-    extra: &ExtraShape,
-) -> PencilArray<Complex<S>, N, M> {
-    PencilArray::from_elem(
-        pencil,
-        extra.clone(),
-        Complex::new(S::from_value(0.0), S::from_value(0.0)),
-    )
-    .expect("local array allocation")
+/// Checks every local element against `expected` under a bound relative to the
+/// largest local expected magnitude.
+fn check<S: TestReal, const N: usize, const M: usize>(
+    case: &str,
+    pencil: &Pencil<N, M>,
+    data: &[Complex<S>],
+    bound: f64,
+    expected: impl Fn(usize, [usize; N]) -> Complex<f64>,
+) {
+    let values: Vec<_> = local_indices(pencil, data.len())
+        .into_iter()
+        .zip(data)
+        .map(|((batch, index), value)| (index, batch, value.re, value.im, expected(batch, index)))
+        .collect();
+    let scale = values.iter().fold(1.0f64, |scale, (_, _, _, _, expected)| {
+        scale.max(expected.re.abs()).max(expected.im.abs())
+    });
+    let tolerance = bound * scale;
+    for (index, batch, re, im, expected) in values {
+        let (re, im) = (S::to_value(re), S::to_value(im));
+        // Each part is compared alone, so a NaN in one does not hide behind the
+        // other's error.
+        let (difference_re, difference_im) = ((re - expected.re).abs(), (im - expected.im).abs());
+        assert!(
+            difference_re <= tolerance && difference_im <= tolerance,
+            "{case}: {index:?} of batch {batch} is ({re}, {im}), expected {expected} (tolerance {tolerance:e})"
+        );
+    }
 }
 
 /// The product of the selected transform lengths; the normalization factor of
@@ -139,6 +185,8 @@ fn selected_lengths<const N: usize>(shape: [usize; N], selection: &[usize]) -> f
         .product::<f64>()
         .max(1.0)
 }
+
+mod unified_layout;
 
 /// Asserts the timing structure of one complex-plan run: one FFT phase per
 /// route stage, the transition between stages `i` and `i + 1` in slot `i`, and
@@ -206,7 +254,7 @@ fn assert_same_slots<const N: usize>(
     }
 }
 
-/// Compares the unified plan against the legacy C2C plan for one configuration.
+/// Compares the unified plan against the direct DFT for one configuration.
 fn check_case<S: TestReal, const N: usize, const M: usize>(
     topology: &Arc<MpiTopology<M>>,
     shape: [usize; N],
@@ -226,15 +274,12 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         transpose_method: method,
         permute_dims,
     };
-
-    let legacy = C2cPlan::<S, N, M>::from_shape_with_selection_and_layout(
-        Arc::clone(topology),
-        shape,
-        extra.clone(),
-        AxisSelection::from_indices(selection).expect("valid selection"),
-        layout,
-    )
-    .expect("legacy plan");
+    let mut mask = [false; N];
+    for &axis in selection {
+        mask[axis] = true;
+    }
+    let lengths = selected_lengths(shape, selection);
+    let spectrum_at = |batch: usize, k: [usize; N]| spectrum(batch, k, shape, mask);
 
     let input = Pencil::new_default(Arc::clone(topology), shape).expect("input pencil");
     let unnormalized = FftnOptions::default().axes(axes.to_vec());
@@ -245,30 +290,33 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         layout,
     )
     .expect("unified plan");
-    assert_eq!(plan.input_pencil().global_shape(), &shape);
-    assert_eq!(
-        plan.output_pencil().global_shape(),
-        legacy.output_pencil().global_shape()
+    unified_layout::assert_route(plan.input_pencil(), topology, shape, [], false);
+    unified_layout::assert_route(
+        plan.output_pencil(),
+        topology,
+        shape,
+        selection.iter().copied(),
+        permute_dims,
     );
 
-    let source = source_array::<S, N, M>(plan.input_pencil().clone(), extra);
-    let legacy_source = source_array::<S, N, M>(legacy.input_pencil().clone(), extra);
-    assert_eq!(
-        source.as_slice(),
-        legacy_source.as_slice(),
-        "{case}: the two plans must see the same local input"
-    );
+    let mut source = PencilArray::from_elem(
+        plan.input_pencil().clone(),
+        extra.clone(),
+        Complex::new(S::from_value(0.0), S::from_value(0.0)),
+    )
+    .expect("local source allocation");
+    fill(plan.input_pencil(), source.as_mut_slice(), field::<N>);
     let source_copy = source.as_slice().to_vec();
 
     let mut workspace: MpiFftWorkspace<Complex<S>, N, M> =
         plan.allocate_workspace().expect("unified workspace");
-    let mut legacy_workspace = legacy
-        .allocate_out_of_place_workspace()
-        .expect("legacy workspace");
     let run = MpiFftRunOptions::default();
-
-    let mut transformed = zero_array::<S, N, M>(plan.output_pencil().clone(), extra);
-    let mut legacy_transformed = zero_array::<S, N, M>(legacy.output_pencil().clone(), extra);
+    let mut transformed = PencilArray::from_elem(
+        plan.output_pencil().clone(),
+        extra.clone(),
+        Complex::new(S::from_value(0.0), S::from_value(0.0)),
+    )
+    .expect("local output allocation");
     let report = plan
         .forward_into(&source, &mut transformed, &mut workspace, &run)
         .expect("unified forward");
@@ -276,62 +324,40 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         report.timing, None,
         "{case}: a run without timing reports none"
     );
-    legacy
-        .forward(
-            &legacy_source,
-            &mut legacy_transformed,
-            &mut legacy_workspace,
-        )
-        .expect("legacy forward");
-    compare::<S>(
+    check(
         &format!("{case} forward default-norm"),
+        plan.output_pencil(),
         transformed.as_slice(),
-        legacy_transformed.as_slice(),
-        1.0,
-        S::legacy_bound(),
+        S::transform_bound(),
+        spectrum_at,
+    );
+    assert_eq!(
+        source.as_slice(),
+        source_copy.as_slice(),
+        "{case}: the forward run modified its source"
     );
 
-    let mut back = zero_array::<S, N, M>(plan.input_pencil().clone(), extra);
-    let mut legacy_back = zero_array::<S, N, M>(legacy.input_pencil().clone(), extra);
+    let mut back = PencilArray::from_elem(
+        plan.input_pencil().clone(),
+        extra.clone(),
+        Complex::new(S::from_value(0.0), S::from_value(0.0)),
+    )
+    .expect("local input allocation");
     plan.inverse_into(&transformed, &mut back, &mut workspace, &run)
         .expect("unified inverse");
-    legacy
-        .inverse(&legacy_transformed, &mut legacy_back, &mut legacy_workspace)
-        .expect("legacy inverse");
-    compare::<S>(
-        &format!("{case} inverse default-norm"),
+    // The inverse of the exact unnormalized spectrum is the input again at
+    // `Backward`, so the round trip and the inverse oracle agree here.
+    check(
+        &format!("{case} out-of-place round trip"),
+        plan.input_pencil(),
         back.as_slice(),
-        legacy_back.as_slice(),
-        1.0,
-        S::legacy_bound(),
-    );
-    compare::<S>(
-        &format!("{case} in place round trip"),
-        back.as_slice(),
-        source.as_slice(),
-        1.0,
         S::round_trip_bound(),
+        field::<N>,
     );
 
-    // The normalization matrix. `legacy_forward` is the unnormalized spectrum,
-    // `legacy_transformed` the same spectrum in the output layout, and
-    // `legacy_backward` the unnormalized positive-sign transform of it. One
-    // norm applies per stage axis, so the whole-transform factor is the product
-    // of the selected lengths.
-    let lengths = selected_lengths(shape, selection);
-    let mut legacy_forward = zero_array::<S, N, M>(legacy.output_pencil().clone(), extra);
-    legacy
-        .forward(&legacy_source, &mut legacy_forward, &mut legacy_workspace)
-        .expect("legacy forward");
-    let mut legacy_backward = zero_array::<S, N, M>(legacy.input_pencil().clone(), extra);
-    legacy
-        .backward(
-            &legacy_transformed,
-            &mut legacy_backward,
-            &mut legacy_workspace,
-        )
-        .expect("legacy backward");
-
+    // The normalization matrix. One norm applies per stage axis, so the whole
+    // transform scales by the product of the selected lengths, and the inverse
+    // reads the exact unnormalized spectrum instead of the plan's own output.
     for (norm, forward_divisor, inverse_divisor) in [
         (FftNorm::Backward, 1.0, lengths),
         (FftNorm::Forward, lengths, 1.0),
@@ -346,97 +372,111 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         )
         .expect("unified plan");
         let mut workspace = plan.allocate_workspace().expect("unified workspace");
-        let mut destination = zero_array::<S, N, M>(plan.output_pencil().clone(), extra);
+        let mut destination = PencilArray::from_elem(
+            plan.output_pencil().clone(),
+            extra.clone(),
+            Complex::new(S::from_value(0.0), S::from_value(0.0)),
+        )
+        .expect("local output allocation");
         plan.forward_into(&source, &mut destination, &mut workspace, &run)
             .expect("unified forward");
-        compare::<S>(
+        check(
             &format!("{case} forward {norm:?}"),
+            plan.output_pencil(),
             destination.as_slice(),
-            legacy_forward.as_slice(),
-            forward_divisor,
-            S::legacy_bound(),
+            S::transform_bound(),
+            |batch, k| {
+                let value = spectrum_at(batch, k);
+                Complex::new(value.re / forward_divisor, value.im / forward_divisor)
+            },
         );
-        let mut restored = zero_array::<S, N, M>(plan.input_pencil().clone(), extra);
-        plan.inverse_into(&legacy_transformed, &mut restored, &mut workspace, &run)
+        // The inverse reads the spectrum in the plan's output layout.
+        let mut exact = PencilArray::from_elem(
+            plan.output_pencil().clone(),
+            extra.clone(),
+            Complex::new(S::from_value(0.0), S::from_value(0.0)),
+        )
+        .expect("local spectrum allocation");
+        fill(plan.output_pencil(), exact.as_mut_slice(), spectrum_at);
+        let mut restored = PencilArray::from_elem(
+            plan.input_pencil().clone(),
+            extra.clone(),
+            Complex::new(S::from_value(0.0), S::from_value(0.0)),
+        )
+        .expect("local input allocation");
+        plan.inverse_into(&exact, &mut restored, &mut workspace, &run)
             .expect("unified inverse");
-        compare::<S>(
+        // The exact spectrum at the inverse of this norm returns the input
+        // times the reciprocal of its forward scale.
+        check(
             &format!("{case} inverse {norm:?}"),
+            plan.input_pencil(),
             restored.as_slice(),
-            legacy_backward.as_slice(),
-            inverse_divisor,
-            S::legacy_bound(),
+            S::transform_bound(),
+            |batch, x| {
+                let value = field::<N>(batch, x);
+                let scale = lengths / inverse_divisor;
+                Complex::new(value.re * scale, value.im * scale)
+            },
         );
         // Forward and inverse of one plan cancel at every normalization.
         plan.inverse_into(&destination, &mut restored, &mut workspace, &run)
             .expect("unified inverse round trip");
-        compare::<S>(
+        check(
             &format!("{case} round trip {norm:?}"),
+            plan.input_pencil(),
             restored.as_slice(),
-            source.as_slice(),
-            1.0,
             S::round_trip_bound(),
+            field::<N>,
         );
     }
 
-    // In place: the default normalization matches the legacy in-place methods.
+    // In place: the same route and the same numbers as the out-of-place path.
     let mut carrier = plan.allocate_in_place().expect("unified carrier");
-    let mut legacy_carrier = legacy.allocate_in_place().expect("legacy carrier");
-    carrier
-        .view_mut()
-        .expect("carrier input view")
-        .as_mut_slice()
-        .copy_from_slice(source.as_slice());
-    legacy_carrier
-        .view_mut()
-        .expect("legacy carrier input view")
-        .as_mut_slice()
-        .copy_from_slice(source.as_slice());
+    {
+        let mut view = carrier.view_mut().expect("carrier input view");
+        view.as_mut_slice().copy_from_slice(source.as_slice());
+    }
     let mut in_place_workspace = plan
         .allocate_in_place_workspace()
         .expect("unified in-place workspace");
-    let mut legacy_in_place_workspace = legacy
-        .allocate_in_place_workspace()
-        .expect("legacy in-place workspace");
     plan.forward_in_place(&mut carrier, &mut in_place_workspace, &run)
         .expect("unified forward in place");
-    legacy
-        .forward_in_place(&mut legacy_carrier, &mut legacy_in_place_workspace)
-        .expect("legacy forward in place");
-    compare::<S>(
-        &format!("{case} forward in place"),
-        carrier.view().expect("output view").as_slice(),
-        legacy_carrier
-            .view()
-            .expect("legacy output view")
-            .as_slice(),
-        1.0,
-        S::legacy_bound(),
-    );
+    {
+        let view = carrier.view().expect("output view");
+        let pencil = view.pencil();
+        check(
+            &format!("{case} forward in place"),
+            pencil,
+            view.as_slice(),
+            S::transform_bound(),
+            spectrum_at,
+        );
+    }
     plan.inverse_in_place(&mut carrier, &mut in_place_workspace, &run)
         .expect("unified inverse in place");
-    legacy
-        .inverse_in_place(&mut legacy_carrier, &mut legacy_in_place_workspace)
-        .expect("legacy inverse in place");
-    compare::<S>(
-        &format!("{case} inverse in place"),
-        carrier.view().expect("input view").as_slice(),
-        legacy_carrier.view().expect("legacy input view").as_slice(),
-        1.0,
-        S::legacy_bound(),
-    );
-    compare::<S>(
-        &format!("{case} in place round trip"),
-        carrier.view().expect("input view").as_slice(),
-        source.as_slice(),
-        1.0,
-        S::round_trip_bound(),
-    );
+    {
+        let view = carrier.view().expect("input view");
+        let pencil = view.pencil();
+        check(
+            &format!("{case} in place round trip"),
+            pencil,
+            view.as_slice(),
+            S::round_trip_bound(),
+            field::<N>,
+        );
+    }
 
     // Timing: the same run reports one FFT phase per route stage and leaves
     // the numerics alone, out of place and in place.
     let mut timed_run = MpiFftRunOptions::default();
     timed_run.timing = true;
-    let mut timed = zero_array::<S, N, M>(plan.output_pencil().clone(), extra);
+    let mut timed = PencilArray::from_elem(
+        plan.output_pencil().clone(),
+        extra.clone(),
+        Complex::new(S::from_value(0.0), S::from_value(0.0)),
+    )
+    .expect("local output allocation");
     let report = plan
         .forward_into(&source, &mut timed, &mut workspace, &timed_run)
         .expect("unified timed forward");
@@ -447,7 +487,12 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
     );
     assert_timing(&report, selection.len(), &format!("{case} forward"));
     let forward_timing = report.clone();
-    let mut timed_back = zero_array::<S, N, M>(plan.input_pencil().clone(), extra);
+    let mut timed_back = PencilArray::from_elem(
+        plan.input_pencil().clone(),
+        extra.clone(),
+        Complex::new(S::from_value(0.0), S::from_value(0.0)),
+    )
+    .expect("local input allocation");
     let report = plan
         .inverse_into(&timed, &mut timed_back, &mut workspace, &timed_run)
         .expect("unified timed inverse");
@@ -466,13 +511,16 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         selection.len(),
         &format!("{case} forward in place"),
     );
-    compare::<S>(
-        &format!("{case} timed forward in place"),
-        carrier.view().expect("output view").as_slice(),
-        transformed.as_slice(),
-        1.0,
-        S::legacy_bound(),
-    );
+    {
+        let view = carrier.view().expect("output view");
+        check(
+            &format!("{case} timed forward in place"),
+            view.pencil(),
+            view.as_slice(),
+            S::transform_bound(),
+            spectrum_at,
+        );
+    }
     let report = plan
         .inverse_in_place(&mut carrier, &mut in_place_workspace, &timed_run)
         .expect("unified timed inverse in place");
@@ -481,13 +529,17 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         selection.len(),
         &format!("{case} inverse in place"),
     );
-    compare::<S>(
-        &format!("{case} timed in place round trip"),
-        carrier.view().expect("input view").as_slice(),
-        source.as_slice(),
-        1.0,
-        S::round_trip_bound(),
-    );
+    {
+        let view = carrier.view().expect("input view");
+        let pencil = view.pencil();
+        check(
+            &format!("{case} timed in place round trip"),
+            pencil,
+            view.as_slice(),
+            S::round_trip_bound(),
+            field::<N>,
+        );
+    }
 
     // Overlap: a point-to-point route computes the same runs with each local
     // stage inside the transition that precedes it, in both directions and
@@ -496,7 +548,12 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
     let mut overlap_run = MpiFftRunOptions::default();
     overlap_run.overlap = true;
     if method == TransposeMethod::PointToPoint {
-        let mut overlapped = zero_array::<S, N, M>(plan.output_pencil().clone(), extra);
+        let mut overlapped = PencilArray::from_elem(
+            plan.output_pencil().clone(),
+            extra.clone(),
+            Complex::new(S::from_value(0.0), S::from_value(0.0)),
+        )
+        .expect("local output allocation");
         let report = plan
             .forward_into(&source, &mut overlapped, &mut workspace, &overlap_run)
             .expect("overlapped unified forward");
@@ -514,7 +571,12 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
             source_copy.as_slice(),
             "{case}: an overlapped run modified its source"
         );
-        let mut overlapped_back = zero_array::<S, N, M>(plan.input_pencil().clone(), extra);
+        let mut overlapped_back = PencilArray::from_elem(
+            plan.input_pencil().clone(),
+            extra.clone(),
+            Complex::new(S::from_value(0.0), S::from_value(0.0)),
+        )
+        .expect("local input allocation");
         plan.inverse_into(
             &overlapped,
             &mut overlapped_back,
@@ -575,12 +637,15 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
             "{case}: a timed overlapped run modified its source"
         );
         // An overlapped in-place run is rejected before the carrier changes.
-        carrier
-            .view_mut()
-            .expect("carrier input view")
-            .as_mut_slice()
-            .copy_from_slice(source.as_slice());
-        let before = carrier.view().expect("input view").as_slice().to_vec();
+        {
+            let mut view = carrier.view_mut().expect("carrier input view");
+            view.as_mut_slice().copy_from_slice(source.as_slice());
+        }
+        let mut before = Vec::new();
+        {
+            let view = carrier.view().expect("input view");
+            before.extend_from_slice(view.as_slice());
+        }
         match plan.forward_in_place(&mut carrier, &mut in_place_workspace, &overlap_run) {
             Err(MpiFftError::Unsupported(reason)) => assert_eq!(
                 reason, "MpiFftRunOptions::overlap with an in-place run",
@@ -588,13 +653,19 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
             ),
             other => panic!("{case}: overlap was accepted for an in-place run: {other:?}"),
         }
+        let after = carrier.view().expect("input view");
         assert_eq!(
-            carrier.view().expect("input view").as_slice(),
+            after.as_slice(),
             before.as_slice(),
             "{case}: the rejected in-place run wrote its carrier"
         );
     } else {
-        let mut rejected = zero_array::<S, N, M>(plan.output_pencil().clone(), extra);
+        let mut rejected = PencilArray::from_elem(
+            plan.output_pencil().clone(),
+            extra.clone(),
+            Complex::new(S::from_value(0.0), S::from_value(0.0)),
+        )
+        .expect("local output allocation");
         let untouched = rejected.as_slice().to_vec();
         match plan.forward_into(&source, &mut rejected, &mut workspace, &overlap_run) {
             Err(MpiFftError::Unsupported(reason)) => assert_eq!(
@@ -710,7 +781,7 @@ where
     }
 }
 
-/// Runs the unified-versus-legacy matrix, one MPI binary per invocation.
+/// Runs the direct-DFT matrix, one MPI binary per invocation.
 #[test]
 fn distributed_unified_c2c_one_mpi_binary() {
     let universe = mpi::initialize().expect("MPI initialization failed");
