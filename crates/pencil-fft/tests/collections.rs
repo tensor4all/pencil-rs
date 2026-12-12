@@ -5,6 +5,7 @@ use pencil_array::{ExtraShape, MpiTopology, PencilArrayView, PencilArrayViewMut}
 use pencil_fft::*;
 use std::{f64::consts::TAU, sync::Arc};
 mod collections_preflight;
+mod collections_unified;
 const SHAPE: [usize; 2] = [4, 3];
 
 trait Value: Copy + std::fmt::Debug + PartialEq {
@@ -543,4 +544,5 @@ fn collections_one_mpi_binary() {
         "c2c" => run_c2c_families(&topology),
         _ => unreachable!("selected_family rejects unknown families"),
     }
+    collections_unified::run(&topology);
 }

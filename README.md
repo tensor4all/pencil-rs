@@ -130,16 +130,34 @@ Plans with equal input and output element types also provide
 `allocate_in_place_workspace` leaves it out because an in-place run never reads
 it, so the in-place methods accept either workspace and the out-of-place methods
 reject the second with `FftError::WorkspaceMismatch`.
-`MpiFftError` is the single error type, and `MpiFftRunReport` is where a later
-slice will report the per-stage timings that `MpiFftRunOptions` asks for.
+`MpiFftError` is the single error type, and `MpiFftRunReport` carries the
+per-stage timings that `MpiFftRunOptions::timing` asks for. Timing has one slot
+per route stage in forward route order, in both directions, with the transition
+between stages `i` and `i + 1` in slot `i`. A same-type plan reports its initial
+transition in slot 0. R2C and C2R leave endpoint redistributions out of the
+slots. The run total is this rank's wall-clock duration of the whole call. It
+includes descriptor agreement, preflight, copies, and closing agreement. Timing
+is never reduced across ranks. With timing off, a run reads no clock and
+reports `None`.
 Construction agrees the header first, then the resolved axis mask, the norm, the
 layout and the remaining descriptor words, then the local preparation under its
 own operation word, so a rank-local rejection fails on every rank instead of
 hanging; every execution re-agrees the descriptor plus the run options before
 the first write.
 
-A non-default `MpiFftRunOptions` returns `MpiFftError::Unsupported`. The local
-stage folds the buffer into `[leading, line, trailing]` in column-major
+`MpiFftRunOptions::overlap` runs eligible local stages after point-to-point
+receive unpacking and before the send wait. The real-to-complex stage can
+run in this callback. The complex-to-real stage waits until after the
+collective spectrum check. Local transitions and transitions without a
+following FFT stay sequential. In-place and Alltoallv runs reject overlap
+before writing. Stage errors retain the collective error contract. If a
+callback panics, the transport drains sends before the origin unwinds and
+peers return `MpiFftError::PeerPanicked`. Use a new workspace after that panic.
+When timing is enabled, `transpose` excludes the callback's FFT time. The
+FFT time goes in the FFT stage's slot. The callback transport reports no
+per-phase `communication` times for that transition.
+
+The local stage folds the buffer into `[leading, line, trailing]` in column-major
 order. The FFT families warm tenferro's local kernels on plan-owned buffers.
 R2R and DHT reuse pencil-fft's CPU kernels and one set of line scratch buffers.
 The allocation tests compare the first and later calls with a zero-extent
@@ -293,6 +311,14 @@ all arrays and the workspace unchanged; a later execution error reports the
 member index through `CollectionError<E>` and does not roll back earlier members.
 An arbitrary panic during member execution is fail-stop via MPI abort, not a
 promise of cross-rank panic recovery or another potentially mismatched reduction.
+
+The unified `MpiFftPlan` has the same collection shape: `forward_many_into` and
+`inverse_many_into` for all five families, plus `forward_many_in_place` and
+`inverse_many_in_place` where its input and output types agree. It agrees its
+operation, family, count, complete plan descriptor and both run options through
+collection-only operation words, so a collection and a single call on one
+communicator are rejected instead of half executed, and it reports the
+zero-based index through `CollectionError<MpiFftError>`.
 
 With its default `system` feature (which enables its `mpi` API), `pencil-io` also
 provides `write_mpi_collection` / `read_mpi_collection`; their HDF5 counterparts
@@ -1159,10 +1185,11 @@ cargo doc -p pencil-fft --features system --no-deps --locked
 cargo test --workspace --doc --locked -- --show-output
 cargo test -p pencil-fft --features system --doc --locked -- --show-output
 # The distributed suites cover C2C, R2C, independent C2R, R2R, and mixed-axis
-# plans over Alltoallv/P2P. Distributed C2C, R2cPlan (including its reverse C2R
-# route), R2R, and mixed plans have in-place APIs; the independent C2rPlan is
-# out-of-place only, without in-place, timing, or overlap variants. Local C2C
-# and local R2C also have in-place APIs.
+# plans over Alltoallv/P2P, and the unified plans also run the point-to-point
+# route with the out-of-place overlap option. Distributed C2C, R2cPlan
+# (including its reverse C2R route), R2R, and mixed plans have in-place APIs;
+# the independent C2rPlan is out-of-place only, without in-place, timing, or
+# overlap variants. Local C2C and local R2C also have in-place APIs.
 for n in 1 4 6; do
   timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
     cargo test -p pencil-fft --features system --test distributed_c2c \

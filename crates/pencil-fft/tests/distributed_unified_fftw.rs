@@ -19,7 +19,7 @@ use mpi::topology::{Communicator, SimpleCommunicator};
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::{
     Complex, CpuEngine, DhtnOptions, DistributedLayout, FftError, FftnOptions, Fftw, FftwPlanning,
-    MpiFftError, MpiFftPlan, MpiFftRunOptions, R2rnOptions,
+    MpiFftError, MpiFftPlan, MpiFftRunOptions, R2rnOptions, TransposeMethod,
 };
 
 thread_local! {
@@ -277,6 +277,79 @@ macro_rules! c2c_case {
             concat!($label, ": FFTW in-place round trip"),
         );
     }};
+}
+
+fn overlap_case(world: &SimpleCommunicator) {
+    let ranks = ranks(world);
+    let topology = topology(world);
+    let extra = ExtraShape::scalar();
+    let input =
+        Pencil::<2, 1>::new_default(Arc::clone(&topology), [4 * ranks, 4]).expect("input pencil");
+    let layout = DistributedLayout {
+        transpose_method: TransposeMethod::PointToPoint,
+        permute_dims: true,
+    };
+    let options = FftnOptions::default();
+    let cpu = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+        Arc::clone(&input),
+        extra.clone(),
+        &options,
+        layout,
+    )
+    .expect("CPU plan");
+    let native = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn_with_engine(
+        input,
+        extra.clone(),
+        &options,
+        layout,
+        Ok(fftw_engine(FftwPlanning::Estimate, 1)),
+    )
+    .expect("FFTW plan");
+    let zero = Complex::<f64>::default();
+    let mut source =
+        PencilArray::from_elem(cpu.input_pencil().clone(), extra.clone(), zero).expect("source");
+    for (index, value) in source.as_mut_slice().iter_mut().enumerate() {
+        let phase = index as f64 * 0.21;
+        *value = Complex::new(phase.cos(), phase.sin() * 0.5);
+    }
+    let original = source.as_slice().to_vec();
+    let mut run = MpiFftRunOptions::default();
+    run.overlap = true;
+
+    let mut cpu_out =
+        PencilArray::from_elem(cpu.output_pencil().clone(), extra.clone(), zero).expect("CPU out");
+    let mut cpu_workspace = cpu.allocate_workspace().expect("CPU workspace");
+    cpu.forward_into(&source, &mut cpu_out, &mut cpu_workspace, &run)
+        .expect("overlapped CPU forward");
+    let mut native_out =
+        PencilArray::from_elem(native.output_pencil().clone(), extra.clone(), zero)
+            .expect("FFTW out");
+    let mut native_workspace = native.allocate_workspace().expect("FFTW workspace");
+    native
+        .forward_into(&source, &mut native_out, &mut native_workspace, &run)
+        .expect("overlapped FFTW forward");
+    assert_complex64_close(
+        native_out.as_slice(),
+        cpu_out.as_slice(),
+        1e-9,
+        "FFTW overlapped spectrum against the CPU reference",
+    );
+    assert_eq!(
+        source.as_slice(),
+        original.as_slice(),
+        "the overlapped forward modified its source"
+    );
+    let mut restored = PencilArray::from_elem(native.input_pencil().clone(), extra.clone(), zero)
+        .expect("restored");
+    native
+        .inverse_into(&native_out, &mut restored, &mut native_workspace, &run)
+        .expect("overlapped FFTW inverse");
+    assert_complex64_close(
+        restored.as_slice(),
+        &original,
+        1e-9,
+        "FFTW overlapped round trip",
+    );
 }
 
 fn real_cases(world: &SimpleCommunicator) {
@@ -639,6 +712,7 @@ fn distributed_unified_fftw_one_mpi_binary() {
         c2c_case!(f32, assert_complex32_close, 3e-5, "f32 C2C", &world);
         real_cases(&world);
         real32_case(&world);
+        overlap_case(&world);
         let counts = allocation_counts(&world, 1);
         let control = allocation_counts(&world, 0);
         assert_eq!(

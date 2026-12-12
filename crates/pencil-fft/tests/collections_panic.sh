@@ -6,31 +6,39 @@ binary=${1:?supply the distributed pencil-fft unit-test executable}
 log_dir=${2:-/tmp/pencil-collections-panic-logs}
 [[ -x "$binary" ]] || { echo "missing test executable: $binary" >&2; exit 1; }
 mkdir -p "$log_dir"
-for ranks in 1 4 6; do
-    log="$log_dir/panic-$ranks.log"
-    status=0
-    PENCIL_COLLECTION_PANIC_SUBPROCESS=1 timeout --kill-after=5s 60s \
-        "${MPIEXEC:-mpiexec}" --oversubscribe -n "$ranks" "$binary" \
-        --exact distributed::tests::in_place_transaction_poison_survives_error_and_panic \
-        --nocapture --test-threads=1 >"$log" 2>&1 || status=$?
-    # OpenMPI propagates the explicit error code. Reject timeouts, test-filter
-    # mistakes, launch/build failures, and unrelated nonzero exits.
-    if [[ $status -ne 86 ]] ||
-        ! grep -q 'COLLECTION_RANK_ASYMMETRIC_PANIC' "$log" ||
-        ! grep -q 'COLLECTION_MEMBER_PANIC_ABORT index=0' "$log" ||
-        ! grep -q 'MPI_ABORT' "$log"; then
-        echo "FAIL ranks=$ranks status=$status log=$log" >&2
-        # Leave the reason in the job output: the runner's stdout/stderr is all
-        # that survives, and "which marker is missing" cannot be read from the
-        # exit status alone (#253).
-        for marker in COLLECTION_RANK_ASYMMETRIC_PANIC \
-            'COLLECTION_MEMBER_PANIC_ABORT index=0' MPI_ABORT; do
-            grep -Fq "$marker" "$log" || echo "MISSING marker: $marker" >&2
-        done
-        echo "----- $log (tail -n 200) -----" >&2
-        tail -n 200 "$log" >&2
-        echo "----- end $log -----" >&2
-        exit 1
-    fi
-    echo "PASS ranks=$ranks expected_abort_status=$status log=$log"
+# The legacy families and the unified collection each run in their own fresh
+# MPI process group, so one abort never hides the other.
+for mode in legacy unified; do
+    case $mode in
+        legacy) subprocess=1 log_prefix=panic ;;
+        unified) subprocess=unified log_prefix=panic-unified ;;
+    esac
+    for ranks in 1 4 6; do
+        log="$log_dir/$log_prefix-$ranks.log"
+        status=0
+        PENCIL_COLLECTION_PANIC_SUBPROCESS=$subprocess timeout --kill-after=5s 60s \
+            "${MPIEXEC:-mpiexec}" --oversubscribe -n "$ranks" "$binary" \
+            --exact distributed::tests::in_place_transaction_poison_survives_error_and_panic \
+            --nocapture --test-threads=1 >"$log" 2>&1 || status=$?
+        # OpenMPI propagates the explicit error code. Reject timeouts, test-filter
+        # mistakes, launch/build failures, and unrelated nonzero exits.
+        if [[ $status -ne 86 ]] ||
+            ! grep -q 'COLLECTION_RANK_ASYMMETRIC_PANIC' "$log" ||
+            ! grep -q 'COLLECTION_MEMBER_PANIC_ABORT index=0' "$log" ||
+            ! grep -q 'MPI_ABORT' "$log"; then
+            echo "FAIL mode=$mode ranks=$ranks status=$status log=$log" >&2
+            # Leave the reason in the job output: the runner's stdout/stderr is all
+            # that survives, and "which marker is missing" cannot be read from the
+            # exit status alone (#253).
+            for marker in COLLECTION_RANK_ASYMMETRIC_PANIC \
+                'COLLECTION_MEMBER_PANIC_ABORT index=0' MPI_ABORT; do
+                grep -Fq "$marker" "$log" || echo "MISSING marker: $marker" >&2
+            done
+            echo "----- $log (tail -n 200) -----" >&2
+            tail -n 200 "$log" >&2
+            echo "----- end $log -----" >&2
+            exit 1
+        fi
+        echo "PASS mode=$mode ranks=$ranks expected_abort_status=$status log=$log"
+    done
 done

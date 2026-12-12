@@ -71,8 +71,30 @@ and requested FFTW thread count. Native `Fftw` needs both precisions, and
 multiple threads need FFTW 3.3.9 or later with its thread runtime. Do not mix
 native planning through `Fftw` and `pencil-fftw` in one process.
 `r2rn_with_engine` and `dhtn_with_engine` reject FFTW during construction.
-Any non-default run option returns `MpiFftError::Unsupported`. The legacy
+`MpiFftRunOptions::timing` fills `MpiFftRunReport::timing` with one slot per
+route stage, in forward route order and in both directions, plus the run total;
+a run without it reads no clock. `MpiFftRunOptions::overlap` runs the next local
+stage inside each point-to-point transition, and an overlapped slot reports that
+stage in `fft` and the rest of the transition in `transpose`. In-place runs and
+plans whose transitions are not point-to-point reject the option with
+`MpiFftError::Unsupported`. The legacy
 plan families remain available.
+
+`forward_many_into` and `inverse_many_into` run one checked call per member over
+standard slices of separate arrays with one reusable workspace. Plans whose
+input and output types agree add `forward_many_in_place` and
+`inverse_many_in_place` over `MpiFftInPlaceArray` carriers. A collection agrees
+its own operation word, family, count, complete plan descriptor and both run
+options first, so a collection and a single call never agree on one
+communicator, then checks every member's layouts and the shared workspace on
+every rank before the first write. Failures are reported as
+`CollectionError<MpiFftError>` with the zero-based member index, a preflight
+rejection changes no array or workspace, and a later failure keeps the earlier
+members' results without rollback. With `MpiFftRunOptions::timing`, the report's
+slots are the sums over the successful members and its total is the collection's
+own wall clock, including its agreement and preflights. `overlap` keeps the
+single call's point-to-point and out-of-place limits for every member. An
+arbitrary member panic is fail-stop through MPI abort, not recovery.
 
 **Column-major contract:** `pencil-array`, the distributed C2C selected-axis
 route, the four distributed real families, and the mixed-axis plans use the

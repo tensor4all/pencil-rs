@@ -350,3 +350,76 @@ with zero-extent controls; they measure caller-thread Rust allocations, not
 MPI's or FFTW's internal allocations. The T0 runtime and live-byte gates are
 still part of the fourth slice. The Lean and TLC models do not prove these
 Rust execution paths.
+
+## Collections over the unified plan (E0 PR 4, collections unit)
+
+Date: 2026-12-12. Branch `e0-final-235` from `dev` at `5671f70`. Scope: the
+collections unit only. T0 gates, benchmarks and the timing/overlap slices stay
+with their own units.
+
+### Shape
+
+`forward_many_into` and `inverse_many_into` exist for all five families, and the
+same-type plan adds `forward_many_in_place` and `inverse_many_in_place`. The
+arguments are the existing single call's `PencilArray` or `MpiFftInPlaceArray`
+slices, one workspace, and `&MpiFftRunOptions`; the result is
+`Result<MpiFftRunReport<N>, CollectionError<MpiFftError>>`. No collection owner,
+no per-family error type and no backward variant is added, because the unified
+surface has no backward call.
+
+### Agreement
+
+The legacy helpers in `distributed/collections.rs` carry the contract:
+`begin` agrees the five-word header and the execution descriptor, `member_result`
+agrees one member's preflight and picks the indexed error, and `execute_member`
+keeps the single call's own closing agreement and turns a member panic into MPI
+fail-stop after unwinding owned guards. Only their visibility and payload
+genericity changed: `member_result` and `execute_member` now return the member's
+payload, so a collection keeps each member's report instead of discarding it.
+
+The collection agrees its own operation word, `146..=149`, one per direction and
+mode, and a per-impl family word. Every single-call word is lower, so a
+collection and a single call on one communicator fail the header on both sides
+instead of half executing, and a collection of one family cannot meet a
+collection of another. The operation word carries `timing` and `overlap` in bits
+32 and 33, so the header agrees the options without copying the descriptor.
+Callers must pass their members in the same order on every rank.
+
+### Preflight and indexed errors
+
+Each member is preflighted with the same checked function its single call uses,
+and every rank agrees the outcome before the loop moves on, so a rejecting
+member reports its index and no array is written. A run option that every rank
+rejects is reported as the first member's error, which keeps the single API's
+wording. An option only some ranks reject is a descriptor mismatch and reports
+`HeaderMismatch`. Execution then runs the single call per member, so a
+mid-collection failure carries its index, keeps the earlier members' outputs,
+and leaves a failed carrier poisoned. Ranks whose single call returned an error
+report `Member`. A rank whose call succeeded reports `PeerExecution` if a peer
+failed.
+
+### Report
+
+`timing = false` reports `None` and reads no clock. With `timing = true`, each
+slot's counts and durations are the sums over the successful members, taken from
+the member reports the collection now keeps, and `total` is the collection's own
+wall clock, which includes its agreement and every member preflight. No report
+array or `Vec` is built per member.
+
+### Verification
+
+`crates/pencil-fft/tests/collections.rs` runs the unified collections in the same
+MPI process as the legacy families, at one, four and six ranks. Values come from
+the matching single call, so the check is against the plan the collection wraps.
+`collections_unified` also covers the timing sums, the overlap option on both
+transport kinds, an empty and an asymmetric collection, a rejected member at a
+later index, a foreign workspace and a rejected spectrum at index one.
+
+`distributed::unified::tests::collective_agreement_rank_asymmetry_and_in_place_poison`
+covers the mixed single/collection header, a member only one rank rejects, and an
+injected mid-run failure at the second member: the first carrier is committed,
+the second stays poisoned and the third is untouched. The panic entry keeps one
+test and gains a `unified` mode of `PENCIL_COLLECTION_PANIC_SUBPROCESS`, which
+arms the private `PANIC_MEMBER` hook inside the unified single call's poison
+transaction. `collections_panic.sh` runs both modes at one, four and six ranks
+and checks the same three markers and status 86 in six fresh process groups.
