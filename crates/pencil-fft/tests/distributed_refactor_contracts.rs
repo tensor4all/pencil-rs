@@ -64,6 +64,49 @@ fn function_body(rest: &str) -> Option<&str> {
     None
 }
 
+// The MPI-free lane checks the wire format even when `distributed` is not compiled.
+#[test]
+fn distributed_header_uses_schema_five_and_one_ten_word_max() {
+    let source = before_test_module(DISTRIBUTED_RS);
+    for constant in [
+        "const DESCRIPTOR_SCHEMA: u64 = 5;",
+        "const HEADER_WORDS: usize = 5;",
+    ] {
+        assert!(
+            source.lines().any(|line| line == constant),
+            "missing {constant}"
+        );
+    }
+    let header = functions(source)
+        .into_iter()
+        .find(|function| function.name == "agree_header")
+        .expect("fixed header agreement");
+    let code = header
+        .body
+        .lines()
+        .map(|line| line.split("//").next().unwrap())
+        .flat_map(str::split_whitespace)
+        .collect::<String>();
+    assert_eq!(code.matches(".all_reduce_into(").count(), 1);
+    let mut rest = code.as_str();
+    for required in [
+        "header:[u64;HEADER_WORDS]",
+        "letmutpaired=[0u64;2*HEADER_WORDS];",
+        "letmutreduced=[0u64;2*HEADER_WORDS];",
+        "let(top,bottom)=paired.split_at_mut(HEADER_WORDS);",
+        "top.copy_from_slice(&header);",
+        "for(destination,&value)inbottom.iter_mut().zip(header.iter()){*destination=!value;}",
+        "comm.all_reduce_into(&paired[..],&mutreduced[..],SystemOperation::max());",
+        "let(maximum,complemented_minimum)=reduced.split_at(HEADER_WORDS);",
+        "maximum.iter().zip(complemented_minimum).all(|(&maximum,&complemented_minimum)|maximum==!complemented_minimum)}",
+    ] {
+        rest = rest
+            .split_once(required)
+            .unwrap_or_else(|| panic!("agree_header: missing or out-of-order {required}"))
+            .1;
+    }
+}
+
 fn signature<'a>(source: &'a str, needle: &str) -> &'a str {
     let start = source
         .find(needle)
