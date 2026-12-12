@@ -1,8 +1,9 @@
 # Local Julia/FFTW reference validation
 
-This checker compares `MpiFftPlan::fftn` and `MpiFftPlan::rfftn` with Julia's
-FFTW reference values. It also checks `MpiFftPlan::r2rn_with_engine` and
-`MpiFftPlan::dhtn_with_engine`. The Fourier cases use `FftNorm::Backward` for
+This checker compares the Fourier, cosine, sine, and Hartley transforms of
+`MpiFftPlan` with Julia's FFTW reference values. The plan constructors are
+`fftn_with_engine`, `rfftn_with_engine`, `r2rn_with_engine`, and
+`dhtn_with_engine`. The Fourier cases use `FftNorm::Backward` for
 forward and normalized inverse values. To check raw `backward_expected`
 values, they run the inverse with `FftNorm::Forward`. The fixture's minimum
 selected real axis goes last in the `rfftn` axis list. The real transform runs
@@ -28,12 +29,10 @@ JULIA=julia MPIEXEC=mpiexec \
 The default/unset `PENCIL_FFT_BACKEND` (or explicit `rustfft`) builds
 `--features system`. Set `PENCIL_FFT_BACKEND=fftw` to build
 `--features system,fftw`. The checker launches Fourier and R2R/DHT tests
-in separate MPI processes. Every family builds on one shared serial
-`fourier_engine()`: `Fftw` is installed on a serial `CpuEngine` when
-`PENCIL_FFT_BACKEND=fftw`, so the R2R/DHT plans reach native FFTW through the
-unified engine rather than a backend of their own. Both use `Estimate`
-and require the native libraries for both precisions. A load failure fails
-the run, with no RustFFT fallback.
+in separate MPI processes. `reference_engine()` creates a serial `CpuEngine`
+for each plan. With `PENCIL_FFT_BACKEND=fftw`, the helper installs `Fftw`
+with `Estimate` planning and the requested thread count. Both native
+precisions must be available. A load failure stops the run without fallback.
 
 `PENCIL_FFT_THREADS` defaults to `1`. Use a positive decimal integer through
 `2147483647` without signs, whitespace, or leading zeros. RustFFT accepts only
