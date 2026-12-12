@@ -1,5 +1,10 @@
 //! The unified distributed plans on a caller-supplied FFTW engine.
 //!
+//! The Fourier cases cover C2C, R2C, C2R and the overlapped route; the
+//! real-same cases cover R2R (DCT/DST I–IV) and DHT on the leading and strided
+//! axes, both FFTW planning modes, inverse-first execution, batch remainders
+//! and zero local-stage allocation against a zero-extent control.
+//!
 //! One MPI binary per invocation: run with
 //! `mpiexec --oversubscribe -n {1,4,6} ... --exact --ignored --test-threads=1`.
 //! The suite is opt-in because it needs both FFTW precisions on the host.
@@ -15,12 +20,15 @@ use std::{
 };
 
 use mpi::collective::CommunicatorCollectives;
+use mpi::datatype::Equivalence;
 use mpi::topology::{Communicator, SimpleCommunicator};
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::{
     Complex, CpuEngine, DhtnOptions, DistributedLayout, FftError, FftnOptions, Fftw, FftwPlanning,
-    MpiFftError, MpiFftPlan, MpiFftRunOptions, R2rnOptions, TransposeMethod,
+    MpiFftError, MpiFftPlan, MpiFftRunOptions, R2rNorm, R2rScalar, R2rnOptions, TransposeMethod,
 };
+use tenferro_fft::R2rKind;
+use tenferro_tensor::TensorScalar;
 
 thread_local! {
     static TRACKING: Cell<bool> = const { Cell::new(false) };
@@ -563,30 +571,548 @@ fn allocation_counts(world: &SimpleCommunicator, batches: usize) -> [usize; 2] {
     std::array::from_fn(|_| measure(|| call(&mut destination)))
 }
 
-fn rejects_fftw_real_same(world: &SimpleCommunicator) {
-    let input = Pencil::new_default(topology(world), [3, 2 * ranks(world)]).unwrap();
-    let extra = ExtraShape::scalar();
-    let layout = DistributedLayout::default();
-    for result in [
-        MpiFftPlan::<f64, f64, 2, 1>::r2rn_with_engine(
-            input.clone(),
-            extra.clone(),
-            &R2rnOptions::default(),
-            layout,
-            Ok(fftw_engine(FftwPlanning::Estimate, 1)),
+/// One R2R or DHT family with the options that select its route.
+#[derive(Clone, Copy, Debug)]
+enum RealSame {
+    R2r(R2rKind),
+    Dht,
+}
+
+/// One real-same case: family, axes, normalization and route layout.
+#[derive(Clone, Copy, Debug)]
+struct RealSameCase {
+    family: RealSame,
+    axes: &'static [isize],
+    norm: R2rNorm,
+    layout: DistributedLayout,
+    planning: FftwPlanning,
+}
+
+/// The strided route keeps the transform axis off the leading local axis.
+fn strided_layout() -> DistributedLayout {
+    DistributedLayout {
+        permute_dims: false,
+        ..DistributedLayout::default()
+    }
+}
+
+/// Scalar fills and comparisons for the four real-same input types.
+trait RealSameValue: R2rScalar + TensorScalar + Equivalence + Copy + Default {
+    fn sample(index: usize) -> Self;
+    fn assert_close(actual: &[Self], expected: &[Self], label: &str);
+}
+
+macro_rules! real_value {
+    ($($scalar:ty => $tolerance:expr);+ $(;)?) => {$(
+        impl RealSameValue for $scalar {
+            fn sample(index: usize) -> Self {
+                let x = index as f64 * 0.37 - 0.6;
+                (x.sin() + index as f64 * 0.031) as $scalar
+            }
+
+            fn assert_close(actual: &[Self], expected: &[Self], label: &str) {
+                const TOLERANCE: f64 = $tolerance;
+                assert_eq!(actual.len(), expected.len(), "{label}: element count");
+                for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+                    let (actual, expected) = (f64::from(*actual), f64::from(*expected));
+                    assert!(
+                        (actual - expected).abs() <= TOLERANCE * (1.0 + expected.abs()),
+                        "{label}: element {index} is {actual}, expected {expected}"
+                    );
+                }
+            }
+        }
+    )+};
+}
+
+macro_rules! complex_value {
+    ($($scalar:ty => $tolerance:expr);+ $(;)?) => {$(
+        impl RealSameValue for Complex<$scalar> {
+            fn sample(index: usize) -> Self {
+                let x = index as f64 * 0.23 - 0.4;
+                Complex::new(
+                    (x.cos() * 0.5) as $scalar,
+                    (x.sin() * 0.25 - 0.1) as $scalar,
+                )
+            }
+
+            fn assert_close(actual: &[Self], expected: &[Self], label: &str) {
+                const TOLERANCE: f64 = $tolerance;
+                assert_eq!(actual.len(), expected.len(), "{label}: element count");
+                for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+                    let error = f64::from((actual - expected).norm());
+                    let size = f64::from(expected.norm());
+                    assert!(
+                        error <= TOLERANCE * (1.0 + size),
+                        "{label}: element {index} is {actual:?}, expected {expected:?}"
+                    );
+                }
+            }
+        }
+    )+};
+}
+
+real_value! {
+    f64 => 1e-9;
+    f32 => 3e-5;
+}
+
+complex_value! {
+    f64 => 1e-9;
+    f32 => 3e-5;
+}
+
+fn real_same_plan<T>(
+    input: Arc<Pencil<2, 1>>,
+    extra: &ExtraShape,
+    case: RealSameCase,
+    engine: Option<CpuEngine>,
+) -> Result<MpiFftPlan<T, T, 2, 1>, MpiFftError>
+where
+    T: R2rScalar + TensorScalar + Equivalence,
+{
+    match case.family {
+        RealSame::R2r(kind) => {
+            let options = R2rnOptions::default()
+                .axes(case.axes.to_vec())
+                .kinds(vec![kind])
+                .norm(case.norm);
+            match engine {
+                Some(engine) => MpiFftPlan::r2rn_with_engine(
+                    input,
+                    extra.clone(),
+                    &options,
+                    case.layout,
+                    Ok(engine),
+                ),
+                None => MpiFftPlan::r2rn(input, extra.clone(), &options, case.layout),
+            }
+        }
+        RealSame::Dht => {
+            let options = DhtnOptions::default()
+                .axes(case.axes.to_vec())
+                .norm(case.norm);
+            match engine {
+                Some(engine) => MpiFftPlan::dhtn_with_engine(
+                    input,
+                    extra.clone(),
+                    &options,
+                    case.layout,
+                    Ok(engine),
+                ),
+                None => MpiFftPlan::dhtn(input, extra.clone(), &options, case.layout),
+            }
+        }
+    }
+}
+
+/// Compares one FFTW real-same plan against the default CPU engine on the same
+/// pencil, out of place in both directions and in place after a forward.
+fn real_same_parity<T: RealSameValue>(
+    world: &SimpleCommunicator,
+    shape: [usize; 2],
+    extra: &ExtraShape,
+    case: RealSameCase,
+    label: &str,
+) {
+    let input = Pencil::<2, 1>::new_default(topology(world), shape).expect("input pencil");
+    let reference =
+        real_same_plan::<T>(Arc::clone(&input), extra, case, None).expect("default-engine plan");
+    let native = real_same_plan::<T>(input, extra, case, Some(fftw_engine(case.planning, 1)))
+        .expect("FFTW plan");
+    assert_eq!(
+        native.output_pencil().global_shape(),
+        reference.output_pencil().global_shape(),
+        "{label}: the FFTW plan changed the output shape"
+    );
+    let run = MpiFftRunOptions::default();
+    let zero = T::default();
+    let mut source =
+        PencilArray::from_elem(native.input_pencil().clone(), extra.clone(), zero).expect("source");
+    for (index, value) in source.as_mut_slice().iter_mut().enumerate() {
+        *value = T::sample(index);
+    }
+    let original = source.as_slice().to_vec();
+
+    let mut reference_out =
+        PencilArray::from_elem(reference.output_pencil().clone(), extra.clone(), zero)
+            .expect("reference output");
+    let mut reference_workspace = reference.allocate_workspace().expect("reference workspace");
+    reference
+        .forward_into(&source, &mut reference_out, &mut reference_workspace, &run)
+        .expect("default forward");
+    let mut native_out =
+        PencilArray::from_elem(native.output_pencil().clone(), extra.clone(), zero)
+            .expect("FFTW output");
+    let mut native_workspace = native.allocate_workspace().expect("FFTW workspace");
+    native
+        .forward_into(&source, &mut native_out, &mut native_workspace, &run)
+        .expect("FFTW forward");
+    T::assert_close(
+        native_out.as_slice(),
+        reference_out.as_slice(),
+        &format!("{label}: forward against the CPU engine"),
+    );
+
+    let mut reference_restored =
+        PencilArray::from_elem(reference.input_pencil().clone(), extra.clone(), zero)
+            .expect("reference restored");
+    reference
+        .inverse_into(
+            &reference_out,
+            &mut reference_restored,
+            &mut reference_workspace,
+            &run,
+        )
+        .expect("default inverse");
+    let mut restored = PencilArray::from_elem(native.input_pencil().clone(), extra.clone(), zero)
+        .expect("restored");
+    native
+        .inverse_into(&native_out, &mut restored, &mut native_workspace, &run)
+        .expect("FFTW inverse");
+    T::assert_close(
+        restored.as_slice(),
+        reference_restored.as_slice(),
+        &format!("{label}: inverse against the CPU engine"),
+    );
+
+    let inverse_first = real_same_plan::<T>(
+        native.input_pencil().clone(),
+        extra,
+        case,
+        Some(fftw_engine(case.planning, 1)),
+    )
+    .expect("inverse-first FFTW plan");
+    let mut first_out =
+        PencilArray::from_elem(inverse_first.input_pencil().clone(), extra.clone(), zero).unwrap();
+    let mut first_workspace = inverse_first.allocate_workspace().unwrap();
+    inverse_first
+        .inverse_into(&reference_out, &mut first_out, &mut first_workspace, &run)
+        .unwrap();
+    T::assert_close(first_out.as_slice(), reference_restored.as_slice(), label);
+
+    let mut carrier = native.allocate_in_place().expect("carrier");
+    carrier
+        .view_mut()
+        .expect("carrier view")
+        .as_mut_slice()
+        .copy_from_slice(&original);
+    let mut in_place_workspace = native
+        .allocate_in_place_workspace()
+        .expect("in-place workspace");
+    native
+        .forward_in_place(&mut carrier, &mut in_place_workspace, &run)
+        .expect("FFTW forward in place");
+    T::assert_close(
+        carrier.view().expect("carrier view").as_slice(),
+        reference_out.as_slice(),
+        &format!("{label}: in-place forward against the CPU engine"),
+    );
+    native
+        .inverse_in_place(&mut carrier, &mut in_place_workspace, &run)
+        .expect("FFTW inverse in place");
+    T::assert_close(
+        carrier.view().expect("carrier view").as_slice(),
+        reference_restored.as_slice(),
+        &format!("{label}: in-place inverse against the CPU engine"),
+    );
+}
+
+/// A constant line exposes the DC gain without a reference plan.
+fn real_same_dc<T: RealSameValue>(
+    world: &SimpleCommunicator,
+    shape: [usize; 2],
+    case: RealSameCase,
+    label: &str,
+) {
+    assert_eq!(
+        case.axes,
+        [0],
+        "{label}: the DC case needs the leading axis"
+    );
+    let input = Pencil::<2, 1>::new_default(topology(world), shape).expect("input pencil");
+    let native = real_same_plan::<T>(
+        input,
+        &ExtraShape::scalar(),
+        case,
+        Some(fftw_engine(case.planning, 1)),
+    )
+    .expect("FFTW plan");
+    let constant = T::sample(0);
+    let source = PencilArray::from_elem(
+        native.input_pencil().clone(),
+        ExtraShape::scalar(),
+        constant,
+    )
+    .expect("constant input");
+    let mut out = PencilArray::from_elem(
+        native.output_pencil().clone(),
+        ExtraShape::scalar(),
+        T::default(),
+    )
+    .expect("output");
+    let mut workspace = native.allocate_workspace().expect("workspace");
+    native
+        .forward_into(
+            &source,
+            &mut out,
+            &mut workspace,
+            &MpiFftRunOptions::default(),
+        )
+        .expect("FFTW forward");
+    for line in out.as_slice().chunks(shape[0]) {
+        for (k, value) in line.iter().enumerate() {
+            let expected = if k == 0 { constant } else { T::default() };
+            T::assert_close(&[*value], &[expected], &format!("{label}: DC wave {k}"));
+        }
+    }
+}
+
+/// Counts the allocations of two full execution rounds on a fresh FFTW plan.
+///
+/// `inverse_first` runs `inverse_into` before any forward. New carriers start in input state.
+fn real_same_alloc<T: RealSameValue>(
+    world: &SimpleCommunicator,
+    case: RealSameCase,
+    n: usize,
+    batches: usize,
+    inverse_first: bool,
+) -> [[usize; 4]; 2] {
+    let shape = if case.axes == [0] {
+        [n, 3 * ranks(world)]
+    } else {
+        [3 * ranks(world), n]
+    };
+    let input = Pencil::<2, 1>::new_default(topology(world), shape).expect("input pencil");
+    let extra = ExtraShape::new(vec![batches]).expect("extra shape");
+    let plan = real_same_plan::<T>(input, &extra, case, Some(fftw_engine(case.planning, 1)))
+        .expect("FFTW plan");
+    let zero = T::default();
+    let mut source =
+        PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero).expect("source");
+    for (index, value) in source.as_mut_slice().iter_mut().enumerate() {
+        *value = T::sample(index);
+    }
+    let mut destination = PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), zero)
+        .expect("destination");
+    let mut back = PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero)
+        .expect("scratch destination");
+    let mut workspace = plan.allocate_workspace().expect("workspace");
+    let mut carrier = plan.allocate_in_place().expect("carrier");
+    carrier
+        .view_mut()
+        .expect("carrier view")
+        .as_mut_slice()
+        .copy_from_slice(source.as_slice());
+    let mut in_place_workspace = plan
+        .allocate_in_place_workspace()
+        .expect("in-place workspace");
+    let run = MpiFftRunOptions::default();
+    destination.as_mut_slice().fill(T::sample(0));
+    std::array::from_fn(|_| {
+        let (first, second) = if inverse_first {
+            let inv = measure(|| {
+                plan.inverse_into(&destination, &mut back, &mut workspace, &run)
+                    .unwrap();
+            });
+            let fwd = measure(|| {
+                plan.forward_into(&back, &mut destination, &mut workspace, &run)
+                    .unwrap();
+            });
+            (inv, fwd)
+        } else {
+            let fwd = measure(|| {
+                plan.forward_into(&source, &mut destination, &mut workspace, &run)
+                    .unwrap();
+            });
+            let inv = measure(|| {
+                plan.inverse_into(&destination, &mut back, &mut workspace, &run)
+                    .unwrap();
+            });
+            (fwd, inv)
+        };
+        [
+            first,
+            second,
+            measure(|| {
+                plan.forward_in_place(&mut carrier, &mut in_place_workspace, &run)
+                    .unwrap();
+            }),
+            measure(|| {
+                plan.inverse_in_place(&mut carrier, &mut in_place_workspace, &run)
+                    .unwrap();
+            }),
+        ]
+    })
+}
+
+fn real_same_cases(world: &SimpleCommunicator) {
+    use FftwPlanning::{Estimate, Measure};
+    use R2rKind::{DctII, DctIV, DstII, DstIII};
+    use RealSame::{Dht, R2r};
+    let leading = DistributedLayout::default();
+    let strided = strided_layout();
+    let scalar = ExtraShape::scalar();
+    let tail = ExtraShape::new([5]).unwrap();
+    let rows = [2 * ranks(world), 4];
+    let columns = [4, 2 * ranks(world)];
+    let case = |family, axes: &'static [isize], norm, layout, planning| RealSameCase {
+        family,
+        axes,
+        norm,
+        layout,
+        planning,
+    };
+    let cosine = case(R2r(DctII), &[0], R2rNorm::None, leading, Estimate);
+    let hartley = case(Dht, &[1], R2rNorm::None, strided, Measure);
+    for (label, shape, extra, spec) in [
+        ("DCT-II", rows, &scalar, cosine),
+        (
+            "strided DCT-IV",
+            columns,
+            &scalar,
+            case(R2r(DctIV), &[1], R2rNorm::None, strided, Measure),
         ),
-        MpiFftPlan::<f64, f64, 2, 1>::dhtn_with_engine(
-            input,
-            extra,
-            &DhtnOptions::default(),
-            layout,
-            Ok(fftw_engine(FftwPlanning::Estimate, 1)),
+        (
+            "DST-II tail",
+            rows,
+            &tail,
+            case(R2r(DstII), &[0], R2rNorm::Inverse, leading, Estimate),
+        ),
+        (
+            "DHT",
+            rows,
+            &scalar,
+            case(Dht, &[0], R2rNorm::None, leading, Estimate),
+        ),
+        ("strided DHT", columns, &scalar, hartley),
+        (
+            "DHT both axes",
+            [2 * ranks(world), 3],
+            &tail,
+            case(Dht, &[0, 1], R2rNorm::Inverse, leading, Estimate),
+        ),
+        (
+            "strided DST-III tail",
+            columns,
+            &tail,
+            case(R2r(DstIII), &[1], R2rNorm::Inverse, strided, Estimate),
         ),
     ] {
-        assert!(matches!(
-            result,
-            Err(MpiFftError::Unsupported("FFTW for R2R or DHT"))
-        ));
+        real_same_parity::<f64>(world, shape, extra, spec, label);
+        real_same_parity::<f32>(world, shape, extra, spec, label);
+    }
+    real_same_parity::<Complex<f64>>(world, rows, &scalar, cosine, "complex DCT-II");
+    real_same_parity::<Complex<f32>>(
+        world,
+        columns,
+        &tail,
+        RealSameCase {
+            norm: R2rNorm::Inverse,
+            ..hartley
+        },
+        "complex strided DHT",
+    );
+    for family in [R2r(DctII), Dht] {
+        real_same_dc::<f64>(
+            world,
+            rows,
+            case(family, &[0], R2rNorm::Inverse, leading, Estimate),
+            "constant input",
+        );
+    }
+    for inverse_first in [false, true] {
+        for spec in [
+            cosine,
+            hartley,
+            case(R2r(DstII), &[0], R2rNorm::Inverse, leading, Measure),
+            case(R2r(DctIV), &[1], R2rNorm::None, strided, Estimate),
+        ] {
+            macro_rules! check {
+                ($ty:ty) => {
+                    for n in [1, 4] {
+                        assert_eq!(
+                            real_same_alloc::<$ty>(world, spec, n, 5, inverse_first),
+                            real_same_alloc::<$ty>(world, spec, n, 0, inverse_first),
+                            "{} {spec:?} n={n} inverse_first={inverse_first}",
+                            stringify!($ty)
+                        );
+                    }
+                };
+            }
+            check!(f64);
+            check!(f32);
+            check!(Complex<f64>);
+            check!(Complex<f32>);
+        }
+    }
+}
+
+fn rejects_mismatched_r2r_kinds(world: &SimpleCommunicator) {
+    if ranks(world) == 1 {
+        return;
+    }
+    let input = Pencil::new_default(topology(world), [3, 2 * ranks(world)]).unwrap();
+    let kind = if world.rank() == 0 {
+        R2rKind::DctII
+    } else {
+        R2rKind::DctIII
+    };
+    let options = R2rnOptions::default().axes(vec![0]).kinds(vec![kind]);
+    match MpiFftPlan::<f64, f64, 2, 1>::r2rn_with_engine(
+        input,
+        ExtraShape::scalar(),
+        &options,
+        DistributedLayout::default(),
+        Ok(fftw_engine(FftwPlanning::Estimate, 1)),
+    ) {
+        Ok(_) => panic!("ranks with different DCT kinds agreed one plan"),
+        Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch)) => {}
+        Err(error) => panic!("unexpected kind mismatch rejection: {error}"),
+    }
+}
+
+fn rejects_mismatched_r2r_providers(world: &SimpleCommunicator) {
+    if ranks(world) == 1 {
+        return;
+    }
+    let input = Pencil::new_default(topology(world), [3, 2 * ranks(world)]).unwrap();
+    let engine = if world.rank() == 0 {
+        fftw_engine(FftwPlanning::Estimate, 1)
+    } else {
+        CpuEngine::serial()
+    };
+    let options = R2rnOptions::default()
+        .axes(vec![0])
+        .kinds(vec![R2rKind::DctII]);
+    match MpiFftPlan::<f64, f64, 2, 1>::r2rn_with_engine(
+        input,
+        ExtraShape::scalar(),
+        &options,
+        DistributedLayout::default(),
+        Ok(engine),
+    ) {
+        Ok(_) => panic!("ranks with different providers agreed one R2R plan"),
+        Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch)) => {}
+        Err(error) => panic!("unexpected R2R provider mismatch rejection: {error}"),
+    }
+}
+
+fn rejects_dct_i_of_length_one(world: &SimpleCommunicator) {
+    let input = Pencil::new_default(topology(world), [1, 2 * ranks(world)]).unwrap();
+    let options = R2rnOptions::default()
+        .axes(vec![0])
+        .kinds(vec![R2rKind::DctI]);
+    match MpiFftPlan::<f64, f64, 2, 1>::r2rn_with_engine(
+        input,
+        ExtraShape::scalar(),
+        &options,
+        DistributedLayout::default(),
+        Ok(fftw_engine(FftwPlanning::Estimate, 1)),
+    ) {
+        Ok(_) => panic!("a length-one DCT-I native plan was accepted"),
+        Err(MpiFftError::InvalidShape) => {}
+        Err(error) => panic!("unexpected length-one DCT-I rejection: {error}"),
     }
 }
 
@@ -641,7 +1167,7 @@ fn rejects_mismatched_threads(world: &SimpleCommunicator) {
 fn rejects_provider_load_failure(world: &SimpleCommunicator) {
     let engine: Result<CpuEngine, MpiFftError> = if world.rank() == 0 {
         Fftw::load_from(
-            Path::new("/nonexistent/pencil-fftw"),
+            Path::new("/nonexistent/fft-provider"),
             FftwPlanning::Estimate,
             NonZeroUsize::MIN,
         )
@@ -719,7 +1245,10 @@ fn distributed_unified_fftw_one_mpi_binary() {
             counts, control,
             "FFTW local stages allocate on a caller execution"
         );
-        rejects_fftw_real_same(&world);
+        real_same_cases(&world);
+        rejects_mismatched_r2r_kinds(&world);
+        rejects_mismatched_r2r_providers(&world);
+        rejects_dct_i_of_length_one(&world);
         rejects_mismatched_backend(&world);
         rejects_mismatched_planning(&world);
         rejects_mismatched_threads(&world);

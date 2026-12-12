@@ -1,6 +1,4 @@
-//! The unified distributed plan. Every family shares the checked route and
-//! rank agreement. The FFT families use tenferro-fft; R2R and DHT use the
-//! crate's local CPU kernels. All stages use a rank-3 column-major fold.
+//! All plan families share a checked route, rank agreement and a tenferro executor.
 
 use std::{
     convert::Infallible,
@@ -50,6 +48,8 @@ const OPERATION_INVERSE_IN_PLACE_COLLECTION: u32 = 149;
 // the input length; a real value does not.
 const VALUE_COMPLEX: u64 = 1;
 const VALUE_REAL: u64 = 2;
+const R2R_REAL: u64 = 1;
+const R2R_COMPLEX: u64 = 2;
 const BACKEND_CPU: u64 = 0;
 #[cfg(feature = "fftw")]
 const BACKEND_FFTW: u64 = 1;
@@ -159,10 +159,6 @@ pub enum MpiFftError {
     #[error(transparent)]
     Fft(#[from] FftError),
 
-    /// A local real-to-real or Hartley kernel rejected the request.
-    #[error("distributed local real-to-real stage failed: {0}")]
-    LocalR2r(#[from] crate::LocalR2rError),
-
     /// A cosine or sine transform needs one kind or one kind per selected axis.
     #[error("R2rnOptions::kinds has {actual} entries; expected one or {axes}")]
     InvalidKinds {
@@ -191,10 +187,9 @@ pub enum MpiFftError {
         axis: usize,
     },
 
-    /// [`FftnOptions::shape`] does not give the output lengths of a standalone
-    /// complex-to-real plan: it is missing, it does not hold one length per
-    /// selected axis, or the real length is zero.
-    #[error("FftnOptions::shape must give one positive output length per selected axis")]
+    /// A standalone complex-to-real plan lacks the required output lengths,
+    /// or a real-to-real axis has an invalid or unrepresentable logical length.
+    #[error("invalid transform shape or logical transform length")]
     InvalidShape,
 
     /// A complex-to-real input has a constrained bin that is not finite or not
@@ -491,16 +486,12 @@ struct UnifiedCore<const N: usize, const M: usize> {
     transitions: Box<[StageTransition<N, M>]>,
     real: Option<RealBoundary<N, M>>,
     extra_shape: ExtraShape,
-    fft: Option<FftLocal>,
+    exec: LocalExec,
+    fft_norm: Option<FftNorm>,
     layout: DistributedLayout,
     descriptor: Box<[u64]>,
     transpose_send_len: usize,
     transpose_receive_len: usize,
-}
-
-struct FftLocal {
-    norm: FftNorm,
-    exec: LocalExec,
 }
 
 /// The type-changing stage of a real plan.
@@ -524,10 +515,9 @@ struct RealBoundary<const N: usize, const M: usize> {
 }
 
 impl<const N: usize, const M: usize> UnifiedCore<N, M> {
-    fn fft(&self) -> &FftLocal {
-        self.fft
-            .as_ref()
-            .expect("spectral route has a local FFT executor")
+    fn fft_norm(&self) -> FftNorm {
+        self.fft_norm
+            .expect("Fourier plans have a Fourier normalization")
     }
 
     fn initial_slot(&self) -> Option<usize> {
@@ -742,7 +732,7 @@ enum Request<const N: usize> {
     RealSame {
         axes: [Option<r2r_stage::R2rOp>; N],
         norm: R2rNorm,
-        value_kind: u64,
+        complex: bool,
     },
 }
 
@@ -901,14 +891,14 @@ fn build_descriptor<const N: usize, const M: usize>(
         Request::RealSame {
             axes,
             norm,
-            value_kind,
+            complex,
         } => (
             (*axes).map(|op| match op {
                 None => 0,
                 Some(r2r_stage::R2rOp::R2r(kind)) => 2 + kind as u64,
                 Some(r2r_stage::R2rOp::Dht) => 10,
             }),
-            [*value_kind; 2],
+            [if *complex { R2R_COMPLEX } else { R2R_REAL }; 2],
             u64::from(*norm == R2rNorm::Inverse),
         ),
     };
@@ -1213,19 +1203,9 @@ fn build_fft_core<R: FftReal, const N: usize, const M: usize>(
         input,
         extra,
         layout,
-        Some(engine),
+        engine,
         |shape| resolve_request(options, shape, orientation),
-        |_, _, stages, real, engine| {
-            let exec = LocalExec::adopt(engine.expect("FFT plan adopts an engine"));
-            warm(&exec, stages, real, options.norm)?;
-            Ok((
-                Some(FftLocal {
-                    exec,
-                    norm: options.norm,
-                }),
-                (),
-            ))
-        },
+        |_, _, stages, real, exec| warm(exec, stages, real, options.norm),
     )
     .map(|(core, ())| core)
 }
@@ -1239,15 +1219,15 @@ fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
     input: Arc<Pencil<N, M>>,
     extra: ExtraShape,
     layout: DistributedLayout,
-    engine: Option<Result<CpuEngine, MpiFftError>>,
+    engine: Result<CpuEngine, MpiFftError>,
     resolve: impl FnOnce([usize; N]) -> Result<Request<N>, MpiFftError>,
     prepare: impl FnOnce(
         &Request<N>,
         &RouteParts<N, M>,
         &[UnifiedStage<N, M>],
         Option<&RealBoundary<N, M>>,
-        Option<CpuEngine>,
-    ) -> Result<(Option<FftLocal>, Local), MpiFftError>,
+        &LocalExec,
+    ) -> Result<Local, MpiFftError>,
 ) -> Result<(UnifiedCore<N, M>, Local), MpiFftError> {
     let topology = Arc::clone(input.topology());
     let global_shape = *input.global_shape();
@@ -1274,12 +1254,8 @@ fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
     // collective.
     let resolved = (|| {
         let request = resolve(global_shape)?;
-        let engine = engine.transpose()?;
-        let backend = engine
-            .as_ref()
-            .map(classify_engine)
-            .transpose()?
-            .unwrap_or(BackendSpec::CPU);
+        let engine = engine?;
+        let backend = classify_engine(&engine)?;
         Ok::<_, MpiFftError>((request, engine, backend))
     })();
     let (request, engine, backend) = agree_result(communicator, resolved)?;
@@ -1324,9 +1300,6 @@ fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
         return Err(FftError::CollectiveDescriptorMismatch.into());
     }
     let prepared = (|| {
-        if matches!(request, Request::RealSame { .. }) && backend != BackendSpec::CPU {
-            return Err(MpiFftError::Unsupported("FFTW for R2R or DHT"));
-        }
         let stages = prepare_stages(&parts, &extra)?;
         let real = match &request {
             Request::Fft {
@@ -1343,10 +1316,11 @@ fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
             )?),
             _ => None,
         };
-        let (fft, local) = prepare(&request, &parts, &stages, real.as_ref(), engine)?;
-        Ok((stages, real, fft, local))
+        let exec = LocalExec::adopt(engine);
+        let local = prepare(&request, &parts, &stages, real.as_ref(), &exec)?;
+        Ok::<_, MpiFftError>((stages, real, exec, local))
     })();
-    let (stages, mut real, fft, local) = agree_result(communicator, prepared)?;
+    let (stages, mut real, exec, local) = agree_result(communicator, prepared)?;
 
     // The initial transition of an R2C plan moves real data, so its buffers
     // are the real staging buffers instead of the complex transpose buffers.
@@ -1402,7 +1376,11 @@ fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
             transitions: transitions.into_boxed_slice(),
             real,
             extra_shape: extra,
-            fft,
+            exec,
+            fft_norm: match request {
+                Request::Fft { norm, .. } => Some(norm),
+                Request::RealSame { .. } => None,
+            },
             layout,
             descriptor: descriptor.into_boxed_slice(),
             transpose_send_len: transpose_send_len.max(initial_send),
@@ -1509,7 +1487,7 @@ where
 impl<Tin, Tout, const N: usize, const M: usize> MpiFftPlan<Tin, Tout, N, M> {
     fn from_core(core: UnifiedCore<N, M>) -> Self {
         // The route holds MPI communicator handles, which are neither `Send`
-        // nor `Sync`, exactly like the legacy plans and `pencil_array::Pencil`.
+        // nor `Sync`, just like `pencil_array::Pencil`.
         #[allow(clippy::arc_with_non_send_sync)]
         let core = Arc::new(core);
         Self {

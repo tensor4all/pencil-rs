@@ -9,18 +9,20 @@ use super::{
     DistributedLayout, MpiFftError, MpiFftPlan, Request, build_core,
     r2r_stage::{R2rOp, R2rStages},
     resolve_axes,
-    same_type::StageBuffers,
 };
-use crate::{R2rScalar, r2r::r2r_value_kind};
+use crate::R2rScalar;
+use tenferro_tensor::TensorScalar;
 
-impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T, N, M> {
+impl<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usize>
+    MpiFftPlan<T, T, N, M>
+{
     /// Collectively builds a CPU plan for separable DCT or DST transforms.
     ///
     /// Axes index the spatial dimensions only. Negative indices count from
     /// `N` and an empty list selects all axes. Pass one kind for all selected
     /// axes or one kind per listed axis, in the listed order. `shape` must be
-    /// `None`. The kind type is `tenferro_fft::R2rKind`, not this crate's
-    /// legacy [`crate::R2rKind`]. Both real and complex `f32`/`f64` inputs
+    /// `None`. The kind type is [`crate::R2rKind`], re-exported from
+    /// `tenferro-fft`. Both real and complex `f32`/`f64` inputs
     /// are supported. Complex input transforms each component separately.
     ///
     /// Forward applies the listed kinds. Inverse applies their paired kinds
@@ -71,7 +73,8 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     /// or [`MpiFftError::InvalidKinds`] for invalid options, and
     /// [`MpiFftError::Unsupported`] if a shape is specified. A length rejected
     /// by a local kernel, such as DCT-I of length one, returns
-    /// [`MpiFftError::LocalR2r`]. Descriptor, route, and preparation errors
+    /// [`MpiFftError::InvalidShape`]. Backend failures return
+    /// [`MpiFftError::Backend`]. Descriptor, route, and preparation errors
     /// return [`MpiFftError::Fft`]. Every rejection is agreed across ranks.
     pub fn r2rn(
         input: Arc<Pencil<N, M>>,
@@ -79,19 +82,19 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         options: &R2rnOptions,
         layout: DistributedLayout,
     ) -> Result<Self, MpiFftError> {
-        build(input, extra, layout, None, || r2r_request::<T, N>(options))
+        Self::r2rn_with_engine(input, extra, options, layout, Ok(CpuEngine::serial()))
     }
 
     /// Collectively builds a DCT or DST plan with explicit engine selection.
     ///
     /// This is [`Self::r2rn`] with the same rank-local engine preparation
-    /// convention as [`MpiFftPlan::fftn_with_engine`]. The CPU real-to-real
-    /// kernels do not keep the engine after construction.
+    /// convention as [`MpiFftPlan::fftn_with_engine`]. The plan keeps the
+    /// engine, including an installed FFTW provider, for all local stages.
     ///
     /// # Errors
     ///
     /// Returns [`Self::r2rn`]'s errors and any rank-local engine setup error.
-    /// An FFTW provider, an unrecognized provider, or a non-serial engine
+    /// An unrecognized provider or a non-serial engine
     /// returns [`MpiFftError::Unsupported`].
     pub fn r2rn_with_engine(
         input: Arc<Pencil<N, M>>,
@@ -100,7 +103,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         layout: DistributedLayout,
         engine: Result<CpuEngine, MpiFftError>,
     ) -> Result<Self, MpiFftError> {
-        build(input, extra, layout, Some(engine), || {
+        build(input, extra, layout, engine, || {
             r2r_request::<T, N>(options)
         })
     }
@@ -116,7 +119,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     ///
     /// Returns [`MpiFftError::InvalidAxes`] or [`MpiFftError::DuplicateAxes`]
     /// for invalid axes and [`MpiFftError::Unsupported`] for a specified
-    /// shape. Returns [`MpiFftError::LocalR2r`] for a local kernel error and
+    /// shape. Returns [`MpiFftError::Backend`] for a local kernel error and
     /// [`MpiFftError::Fft`] for a descriptor, route, or preparation failure.
     /// Every rejection is agreed across ranks.
     pub fn dhtn(
@@ -125,7 +128,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         options: &DhtnOptions,
         layout: DistributedLayout,
     ) -> Result<Self, MpiFftError> {
-        build(input, extra, layout, None, || dht_request::<T, N>(options))
+        Self::dhtn_with_engine(input, extra, options, layout, Ok(CpuEngine::serial()))
     }
 
     /// Collectively builds a Hartley plan with explicit engine selection.
@@ -136,7 +139,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     /// # Errors
     ///
     /// Returns [`Self::dhtn`]'s errors and any rank-local engine setup error.
-    /// An FFTW provider, an unrecognized provider, or a non-serial engine
+    /// An unrecognized provider or a non-serial engine
     /// returns [`MpiFftError::Unsupported`].
     pub fn dhtn_with_engine(
         input: Arc<Pencil<N, M>>,
@@ -145,7 +148,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         layout: DistributedLayout,
         engine: Result<CpuEngine, MpiFftError>,
     ) -> Result<Self, MpiFftError> {
-        build(input, extra, layout, Some(engine), || {
+        build(input, extra, layout, engine, || {
             dht_request::<T, N>(options)
         })
     }
@@ -171,7 +174,7 @@ fn r2r_request<T: R2rScalar, const N: usize>(
     Ok(Request::RealSame {
         axes,
         norm: options.norm,
-        value_kind: r2r_value_kind::<T>(),
+        complex: T::IS_COMPLEX,
     })
 }
 
@@ -185,7 +188,7 @@ fn dht_request<T: R2rScalar, const N: usize>(
     Ok(Request::RealSame {
         axes,
         norm: options.norm,
-        value_kind: r2r_value_kind::<T>(),
+        complex: T::IS_COMPLEX,
     })
 }
 
@@ -199,20 +202,20 @@ fn selected<const N: usize>(
     resolve_axes::<N>(axes)
 }
 
-fn build<T: R2rScalar + Equivalence, const N: usize, const M: usize>(
+fn build<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usize>(
     input: Arc<Pencil<N, M>>,
     extra: ExtraShape,
     layout: DistributedLayout,
-    engine: Option<Result<CpuEngine, MpiFftError>>,
+    engine: Result<CpuEngine, MpiFftError>,
     resolve: impl FnOnce() -> Result<Request<N>, MpiFftError>,
 ) -> Result<MpiFftPlan<T, T, N, M>, MpiFftError> {
-    let (core, local) = build_core::<T::Real, N, M, _>(
+    let (core, local) = build_core::<<T as R2rScalar>::Real, N, M, _>(
         input,
         extra,
         layout,
         engine,
         |_| resolve(),
-        |request, parts, stages, _, _| {
+        |request, parts, stages, _, exec| {
             let Request::RealSame { axes, norm, .. } = request else {
                 unreachable!("a real-to-real or Hartley constructor resolves its own family");
             };
@@ -222,21 +225,22 @@ fn build<T: R2rScalar + Equivalence, const N: usize, const M: usize>(
                     axes[route.axis].expect("the route contains only selected axes"),
                 )
             });
-            let local = R2rStages::<T>::prepare(operations, *norm)?;
-            Ok((None, RefCell::new(local)))
+            R2rStages::<T>::prepare(exec, operations, *norm).map(RefCell::new)
         },
     )?;
     Ok(
-        MpiFftPlan::from_core(core).with_stage(move |_, stage, direction, buffers| {
+        MpiFftPlan::from_core(core).with_stage(move |core, stage, direction, buffers| {
             #[cfg(test)]
             if super::consume_stage_failure() {
                 return Err(crate::FftError::PreparationFailed.into());
             }
-            let mut local = local.borrow_mut();
-            match buffers {
-                StageBuffers::Split(src, dst) => local.out_of_place(stage, direction, src, dst),
-                StageBuffers::InPlace(data) => local.in_place(stage, direction, data),
-            }
+            local.borrow_mut().run(
+                &core.exec,
+                stage,
+                core.stages[stage].fold,
+                direction,
+                buffers,
+            )
         }),
     )
 }

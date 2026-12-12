@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Local and optional MPI-distributed FFTs on pencil arrays"
+description = "MPI-distributed FFTs on pencil arrays using tenferro-fft"
 readme = "README.md"
 include = ["Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "NOTICE.md", "src/**/*.rs", "tests/**/*.rs", "examples/**/*.rs", "tests/collections_panic.sh"]
 
@@ -26,18 +26,16 @@ distributed = [
 # The optional `tenferro-fft` dependency keeps its native backend behind `fftw`
 # only when the unified distributed API is enabled, so `--features fftw` alone
 # still resolves no `tenferro-*` package.
-fftw = ["dep:pencil-fftw", "tenferro-fft?/fftw"]
+fftw = ["tenferro-fft?/fftw"]
 # Same name as tenferro-mpi's; implies `distributed`. See pencil-array for why there is no `runtime`.
 system = ["distributed", "pencil-array/system"]
 
 [dependencies]
-bytemuck = "1.25.2"
-num-complex = { version = "0.4.6", features = ["bytemuck"] }
-rustfft = "~6.4.1"
+num-complex = "0.4.6"
+num-traits = "0.2.19"
 thiserror.workspace = true
 mpi = { workspace = true, optional = true }
 pencil-array = { version = "0.1.0", path = "../pencil-array", default-features = false, optional = true }
-pencil-fftw = { version = "0.1.0", path = "../pencil-fftw", optional = true }
 # Pinned by revision: tenferro-fft 0.13.0 (crates.io) lacks the in-place C2C API
 # and the 1-axis borrowed-view executor this crate needs, so the unified
 # distributed API is unpublishable until tenferro 0.14 is released.
@@ -78,13 +76,4 @@ required-features = ["distributed"]
 [[test]]
 name = "fftw_local"
 path = "tests/fftw_local.rs"
-required-features = ["fftw"]
-
-[[test]]
-name = "legacy_local_error_compat"
-path = "tests/legacy_local_error_compat.rs"
-
-[[test]]
-name = "fftw_distributed"
-path = "tests/fftw_distributed.rs"
-required-features = ["distributed", "fftw"]
+required-features = ["system", "fftw"]

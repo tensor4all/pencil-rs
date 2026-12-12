@@ -12,12 +12,13 @@ use mpi::{
 };
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray, SpatialAxis, partition_range};
 use pencil_fft::{
-    AxisSelection, BackendKind, Complex, DhtPlan, DistributedLayout, FftNorm, FftReal, FftnOptions,
-    MpiFftPlan, MpiFftRunOptions, R2rKind, R2rPlan, R2rScalar, R2rState, TransposeMethod,
+    Complex, DhtnOptions, DistributedLayout, FftNorm, FftReal, FftnOptions, MpiFftPlan,
+    MpiFftRunOptions, R2rNorm, R2rScalar, R2rnOptions, TransposeMethod,
 };
 use pencil_fft::{CpuEngine, MpiFftError};
 #[cfg(feature = "fftw")]
-use pencil_fft::{Fftw, FftwPlanning, PlanOptions, PlanningRigor};
+use pencil_fft::{Fftw, FftwPlanning};
+use tenferro_fft::R2rKind;
 use tenferro_tensor::TensorScalar;
 
 fn parse_selectors(backend: Option<&str>, threads: Option<&str>) -> Result<(bool, usize), String> {
@@ -118,7 +119,7 @@ fn reference_thread_selector_parser() {
     }
 }
 
-fn fourier_engine() -> Result<CpuEngine, MpiFftError> {
+fn reference_engine() -> Result<CpuEngine, MpiFftError> {
     #[cfg(feature = "fftw")]
     if let (true, threads) = reference_selectors() {
         let mut engine = CpuEngine::serial();
@@ -126,44 +127,6 @@ fn fourier_engine() -> Result<CpuEngine, MpiFftError> {
         return Ok(engine);
     }
     Ok(CpuEngine::serial())
-}
-
-macro_rules! select_backend {
-    ($plan:expr) => {{
-        let plan = $plan;
-        let use_fftw = reference_selectors().0;
-        #[cfg(not(feature = "fftw"))]
-        assert!(
-            !use_fftw,
-            "PENCIL_FFT_BACKEND=fftw requires the fftw feature"
-        );
-        #[cfg(feature = "fftw")]
-        let plan = if use_fftw {
-            plan.with_fftw(
-                PlanOptions::new(PlanningRigor::Estimate, None)
-                    .unwrap()
-                    .with_threads(reference_selectors().1)
-                    .unwrap(),
-            )
-            .unwrap()
-        } else {
-            plan
-        };
-        assert_eq!(
-            plan.backend_kind(),
-            if use_fftw {
-                BackendKind::Fftw
-            } else {
-                BackendKind::RustFft
-            }
-        );
-        #[cfg(feature = "fftw")]
-        assert_eq!(
-            plan.options().map(|options| options.requested_threads()),
-            use_fftw.then_some(reference_selectors().1)
-        );
-        plan
-    }};
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1544,7 +1507,7 @@ impl Real for f64 {
     }
 }
 
-trait R2rValue: R2rScalar + Equivalence + std::fmt::Debug + PartialEq {
+trait R2rValue: R2rScalar + TensorScalar + Equivalence + std::fmt::Debug + PartialEq {
     fn from_complex(value: Complex<f64>) -> Self;
     fn to_complex(value: Self) -> Complex<f64>;
 }
@@ -1761,10 +1724,6 @@ fn extra(fixture: &Fixture) -> ExtraShape {
     ExtraShape::new(fixture.extra.clone().into_boxed_slice()).unwrap()
 }
 
-fn axis_selection<const N: usize>(fixture: &Fixture) -> AxisSelection<N> {
-    AxisSelection::from_indices(fixture.selection.iter().copied()).unwrap()
-}
-
 fn r2r_kind(kind: R2rAxisKind) -> Option<R2rKind> {
     match kind {
         R2rAxisKind::None | R2rAxisKind::Fft | R2rAxisKind::Rfft => None,
@@ -1780,15 +1739,13 @@ fn r2r_kind(kind: R2rAxisKind) -> Option<R2rKind> {
     }
 }
 
-fn r2r_kinds<const N: usize>(fixture: &Fixture) -> [Option<R2rKind>; N] {
+/// The kind of every selected axis, in ascending logical axis order.
+fn r2r_kinds(fixture: &Fixture) -> Vec<R2rKind> {
     fixture
         .axis_kinds
         .iter()
-        .copied()
-        .map(r2r_kind)
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("fixture axis kind rank was validated")
+        .filter_map(|kind| r2r_kind(*kind))
+        .collect()
 }
 
 fn c2c_case<R: Real, const N: usize, const M: usize>(
@@ -1828,7 +1785,7 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
             extra.clone(),
             &FftnOptions::default().axes(axes.clone()).norm(norm),
             distributed,
-            fourier_engine(),
+            reference_engine(),
         )
         .unwrap()
     };
@@ -2031,7 +1988,7 @@ fn r2c_case<R: Real, const N: usize, const M: usize>(
             extra.clone(),
             &FftnOptions::default().axes(axes.clone()).norm(norm),
             distributed,
-            fourier_engine(),
+            reference_engine(),
         )
         .unwrap()
     };
@@ -2163,180 +2120,164 @@ fn r2r_case<T: R2rValue, const N: usize, const M: usize>(
         permute_dims,
         selection: &fixture.selection,
     };
-    let kinds = r2r_kinds::<N>(fixture);
-    let plan = select_backend!(
-        R2rPlan::<T, N, M>::from_shape_with_layout(
-            Arc::clone(topology),
-            shape,
-            extra.clone(),
-            kinds,
-            DistributedLayout {
-                transpose_method: method,
-                permute_dims,
-            },
-        )
+    let distributed = DistributedLayout {
+        transpose_method: method,
+        permute_dims,
+    };
+    let axes: Vec<isize> = fixture
+        .selection
+        .iter()
+        .map(|&axis| axis as isize)
+        .collect();
+    let family = match fixture.kind {
+        Kind::R2r => "R2R",
+        Kind::Dht => "DHT",
+        _ => unreachable!(),
+    };
+    let plan = |norm| {
+        let input = Pencil::new_default(Arc::clone(topology), shape).unwrap();
+        let engine = reference_engine();
+        if fixture.kind == Kind::Dht {
+            MpiFftPlan::<T, T, N, M>::dhtn_with_engine(
+                input,
+                extra.clone(),
+                &DhtnOptions::default().axes(axes.clone()).norm(norm),
+                distributed,
+                engine,
+            )
+        } else {
+            let kinds = r2r_kinds(fixture);
+            assert_eq!(kinds.len(), axes.len(), "one kind per selected axis");
+            MpiFftPlan::<T, T, N, M>::r2rn_with_engine(
+                input,
+                extra.clone(),
+                &R2rnOptions::default()
+                    .axes(axes.clone())
+                    .kinds(kinds)
+                    .norm(norm),
+                distributed,
+                engine,
+            )
+        }
         .unwrap()
-    );
-    assert_eq!(plan.kinds(), kinds);
-    let mut source = plan.allocate_input().unwrap();
-    let source_snapshot = snap!(layout, source, false, "R2R source");
-    if source_snapshot.global_count != 0 {
-        ownership(source.pencil(), &source_snapshot, "R2R source");
-    }
-    fill_r2r(source.as_mut_slice(), &source_snapshot, &fixture.input);
-    let source_before = source.as_slice().to_vec();
-    let mut output = plan.allocate_output().unwrap();
-    let output_snapshot = snap!(layout, output, true, "R2R output");
-    if output_snapshot.global_count != 0 {
-        ownership(output.pencil(), &output_snapshot, "R2R output");
-    }
-    let mut workspace = plan.allocate_workspace().unwrap();
-    plan.forward(&source, &mut output, &mut workspace).unwrap();
-    assert_eq!(source.as_slice(), source_before.as_slice());
-    check_r2r!(
-        output.as_slice(),
-        &output_snapshot,
-        &fixture.forward,
-        fixture,
-        rank,
-        method,
-        "R2R forward"
-    );
-    let forward_snapshot = output.as_slice().to_vec();
-
-    let mut inverse_source = plan.allocate_output().unwrap();
-    let inverse_source_snapshot = snap!(layout, inverse_source, true, "R2R inverse source");
-    fill_r2r(
-        inverse_source.as_mut_slice(),
-        &inverse_source_snapshot,
-        &fixture.inverse_input,
-    );
-    let inverse_source_before = inverse_source.as_slice().to_vec();
-    let mut inverse = plan.allocate_input().unwrap();
-    let inverse_snapshot = snap!(layout, inverse, false, "R2R inverse");
-    plan.inverse(&inverse_source, &mut inverse, &mut workspace)
-        .unwrap();
-    assert_eq!(inverse_source.as_slice(), inverse_source_before.as_slice());
-    check_r2r!(
-        inverse.as_slice(),
-        &inverse_snapshot,
-        &fixture.inverse,
-        fixture,
-        rank,
-        method,
-        "OOP inverse"
-    );
-    let inverse_result = inverse.as_slice().to_vec();
-
-    let mut backward = plan.allocate_input().unwrap();
-    let backward_snapshot = snap!(layout, backward, false, "R2R backward");
-    plan.backward(&inverse_source, &mut backward, &mut workspace)
-        .unwrap();
-    assert_eq!(inverse_source.as_slice(), inverse_source_before.as_slice());
-    check_r2r!(
-        backward.as_slice(),
-        &backward_snapshot,
-        &fixture.backward,
-        fixture,
-        rank,
-        method,
-        "R2R backward"
-    );
-    let backward_result = backward.as_slice().to_vec();
-
-    let mut inplace = plan.allocate_in_place().unwrap();
-    {
-        let mut view = inplace.view_mut().unwrap();
-        let snapshot = snap!(layout, view, false, "R2R in-place input");
-        fill_r2r(view.as_mut_slice(), &snapshot, &fixture.input);
-    }
-    let pointer = inplace.view().unwrap().as_slice().as_ptr();
-    let mut inplace_workspace = plan.allocate_in_place_workspace().unwrap();
-    plan.forward_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    assert_eq!(inplace.state(), R2rState::Output);
-    assert_eq!(inplace.view().unwrap().as_slice().as_ptr(), pointer);
-    {
-        let view = inplace.view().unwrap();
-        let snapshot = snap!(layout, view, true, "R2R in-place forward");
+    };
+    let raw = plan(R2rNorm::None);
+    let normalized = plan(R2rNorm::Inverse);
+    let run = MpiFftRunOptions::default();
+    let allocate = |pencil: &Arc<Pencil<N, M>>| {
+        PencilArray::from_elem(Arc::clone(pencil), extra.clone(), T::zero()).unwrap()
+    };
+    let mut source = allocate(raw.input_pencil());
+    let mut output = allocate(raw.output_pencil());
+    let spatial = snap!(layout, source, false, "R2R source");
+    let transformed = snap!(layout, output, true, "R2R output");
+    ownership(source.pencil(), &spatial, "R2R source");
+    ownership(output.pencil(), &transformed, "R2R output");
+    assert!(raw.output_pencil().same_layout(normalized.output_pencil()));
+    fill_r2r(source.as_mut_slice(), &spatial, &fixture.input);
+    let mut reverse = allocate(raw.output_pencil());
+    fill_r2r(reverse.as_mut_slice(), &transformed, &fixture.inverse_input);
+    let original = source.as_slice().to_vec();
+    let reverse_original = reverse.as_slice().to_vec();
+    let mut inverse = allocate(raw.input_pencil());
+    let mut backward = allocate(raw.input_pencil());
+    let mut raw_ws = raw.allocate_workspace().unwrap();
+    let mut normalized_ws = normalized.allocate_workspace().unwrap();
+    for _ in 0..2 {
+        raw.forward_into(&source, &mut output, &mut raw_ws, &run)
+            .unwrap();
+        assert_eq!(source.as_slice(), original);
         check_r2r!(
-            view.as_slice(),
-            &snapshot,
+            output.as_slice(),
+            &transformed,
             &fixture.forward,
             fixture,
             rank,
             method,
-            "in-place forward"
+            format!("{family} forward")
         );
-    }
-    let inplace_forward = inplace.view().unwrap().as_slice().to_vec();
-
-    {
-        let mut view = inplace.view_mut().unwrap();
-        let snapshot = snap!(layout, view, true, "R2R in-place inverse source");
-        fill_r2r(view.as_mut_slice(), &snapshot, &fixture.inverse_input);
-    }
-    plan.inverse_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    assert_eq!(inplace.state(), R2rState::Input);
-    assert_eq!(inplace.view().unwrap().as_slice().as_ptr(), pointer);
-    {
-        let view = inplace.view().unwrap();
-        let snapshot = snap!(layout, view, false, "R2R in-place inverse");
+        normalized
+            .inverse_into(&reverse, &mut inverse, &mut normalized_ws, &run)
+            .unwrap();
+        assert_eq!(reverse.as_slice(), reverse_original);
         check_r2r!(
-            view.as_slice(),
-            &snapshot,
+            inverse.as_slice(),
+            &spatial,
             &fixture.inverse,
             fixture,
             rank,
             method,
-            "in-place inverse"
+            format!("{family} inverse")
         );
-    }
-    let inplace_inverse = inplace.view().unwrap().as_slice().to_vec();
-
-    plan.forward_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    {
-        let mut view = inplace.view_mut().unwrap();
-        let snapshot = snap!(layout, view, true, "R2R in-place backward source");
-        fill_r2r(view.as_mut_slice(), &snapshot, &fixture.inverse_input);
-    }
-    plan.backward_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    assert_eq!(inplace.state(), R2rState::Input);
-    assert_eq!(inplace.view().unwrap().as_slice().as_ptr(), pointer);
-    {
-        let view = inplace.view().unwrap();
-        let snapshot = snap!(layout, view, false, "R2R in-place backward");
+        raw.inverse_into(&reverse, &mut backward, &mut raw_ws, &run)
+            .unwrap();
+        assert_eq!(reverse.as_slice(), reverse_original);
         check_r2r!(
-            view.as_slice(),
-            &snapshot,
+            backward.as_slice(),
+            &spatial,
             &fixture.backward,
             fixture,
             rank,
             method,
-            "in-place backward"
+            format!("{family} backward")
         );
     }
-    let inplace_backward = inplace.view().unwrap().as_slice().to_vec();
 
-    // Reuse the same workspaces after all three directions.
-    plan.forward(&source, &mut output, &mut workspace).unwrap();
-    plan.inverse(&inverse_source, &mut inverse, &mut workspace)
-        .unwrap();
-    plan.forward_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    plan.inverse_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-
+    let in_place = |plan: &MpiFftPlan<T, T, N, M>, expected: &[Complex<f64>], raw_forward: bool| {
+        let mut data = plan.allocate_in_place().unwrap();
+        let pointer = data.view().unwrap().as_slice().as_ptr();
+        let mut ws = plan.allocate_in_place_workspace().unwrap();
+        let mut forward = Vec::new();
+        for _ in 0..3 {
+            data.view_mut()
+                .unwrap()
+                .as_mut_slice()
+                .copy_from_slice(&original);
+            plan.forward_in_place(&mut data, &mut ws, &run).unwrap();
+            let view = data.view().unwrap();
+            assert_eq!(view.as_slice().as_ptr(), pointer);
+            assert!(view.pencil().same_layout(plan.output_pencil()));
+            if raw_forward {
+                check_r2r!(
+                    view.as_slice(),
+                    &transformed,
+                    &fixture.forward,
+                    fixture,
+                    rank,
+                    method,
+                    format!("{family} in-place forward")
+                );
+                forward = view.as_slice().to_vec();
+            }
+            data.view_mut()
+                .unwrap()
+                .as_mut_slice()
+                .copy_from_slice(&reverse_original);
+            plan.inverse_in_place(&mut data, &mut ws, &run).unwrap();
+            let view = data.view().unwrap();
+            assert_eq!(view.as_slice().as_ptr(), pointer);
+            assert!(view.pencil().same_layout(plan.input_pencil()));
+            check_r2r!(
+                view.as_slice(),
+                &spatial,
+                expected,
+                fixture,
+                rank,
+                method,
+                format!("{family} in-place reverse")
+            );
+        }
+        (forward, data.view().unwrap().as_slice().to_vec())
+    };
+    let (ip_forward, ip_backward) = in_place(&raw, &fixture.backward, true);
+    let (_, ip_inverse) = in_place(&normalized, &fixture.inverse, false);
     R2rSnapshots(
-        forward_snapshot,
-        inverse_result,
-        backward_result,
-        inplace_forward,
-        inplace_inverse,
-        inplace_backward,
+        output.as_slice().to_vec(),
+        inverse.as_slice().to_vec(),
+        backward.as_slice().to_vec(),
+        ip_forward,
+        ip_inverse,
+        ip_backward,
     )
 }
 
@@ -2361,280 +2302,6 @@ fn r2r_methods<T: R2rValue + Equivalence, const N: usize, const M: usize>(
         rank,
     );
     assert_eq!(alltoallv, point_to_point, "R2R transport parity");
-}
-
-fn dht_case<T: R2rValue, const N: usize, const M: usize>(
-    fixture: &Fixture,
-    topology: &Arc<MpiTopology<M>>,
-    method: TransposeMethod,
-    permute_dims: bool,
-    rank: i32,
-) -> R2rSnapshots<T> {
-    let shape: [usize; N] = fixture.shape.as_slice().try_into().unwrap();
-    let extra = extra(fixture);
-    let layout = Layout {
-        input: shape,
-        output: shape,
-        extra: &fixture.extra,
-        permute_dims,
-        selection: &fixture.selection,
-    };
-    let selection = axis_selection::<N>(fixture);
-    let plan = select_backend!(
-        DhtPlan::<T, N, M>::from_shape_with_selection_and_layout(
-            Arc::clone(topology),
-            shape,
-            extra.clone(),
-            selection,
-            DistributedLayout {
-                transpose_method: method,
-                permute_dims,
-            },
-        )
-        .unwrap()
-    );
-    assert_eq!(plan.selection(), selection);
-    let mut source = plan.allocate_input().unwrap();
-    let source_snapshot = snap!(layout, source, false, "DHT source");
-    ownership(source.pencil(), &source_snapshot, "DHT source");
-    fill_r2r(source.as_mut_slice(), &source_snapshot, &fixture.input);
-    let source_before = source.as_slice().to_vec();
-    let mut output = plan.allocate_output().unwrap();
-    let output_snapshot = snap!(layout, output, true, "DHT output");
-    ownership(output.pencil(), &output_snapshot, "DHT output");
-    let mut workspace = plan.allocate_workspace().unwrap();
-    plan.forward(&source, &mut output, &mut workspace).unwrap();
-    assert_eq!(source.as_slice(), source_before.as_slice());
-    check_r2r!(
-        output.as_slice(),
-        &output_snapshot,
-        &fixture.forward,
-        fixture,
-        rank,
-        method,
-        "DHT forward"
-    );
-    let forward_result = output.as_slice().to_vec();
-
-    let mut inverse_source = plan.allocate_output().unwrap();
-    let inverse_source_snapshot = snap!(layout, inverse_source, true, "DHT inverse source");
-    fill_r2r(
-        inverse_source.as_mut_slice(),
-        &inverse_source_snapshot,
-        &fixture.inverse_input,
-    );
-    let inverse_before = inverse_source.as_slice().to_vec();
-    let mut inverse = plan.allocate_input().unwrap();
-    let inverse_snapshot = snap!(layout, inverse, false, "DHT inverse");
-    plan.inverse(&inverse_source, &mut inverse, &mut workspace)
-        .unwrap();
-    assert_eq!(inverse_source.as_slice(), inverse_before.as_slice());
-    check_r2r!(
-        inverse.as_slice(),
-        &inverse_snapshot,
-        &fixture.inverse,
-        fixture,
-        rank,
-        method,
-        "DHT inverse"
-    );
-    let inverse_result = inverse.as_slice().to_vec();
-    let mut backward = plan.allocate_input().unwrap();
-    let backward_snapshot = snap!(layout, backward, false, "DHT backward");
-    plan.backward(&inverse_source, &mut backward, &mut workspace)
-        .unwrap();
-    assert_eq!(inverse_source.as_slice(), inverse_before.as_slice());
-    check_r2r!(
-        backward.as_slice(),
-        &backward_snapshot,
-        &fixture.backward,
-        fixture,
-        rank,
-        method,
-        "DHT backward"
-    );
-    let backward_result = backward.as_slice().to_vec();
-
-    let mut inplace = plan.allocate_in_place().unwrap();
-    {
-        let mut view = inplace.view_mut().unwrap();
-        let snapshot = snap!(layout, view, false, "DHT in-place input");
-        fill_r2r(view.as_mut_slice(), &snapshot, &fixture.input);
-    }
-    let pointer = inplace.view().unwrap().as_slice().as_ptr();
-    let mut inplace_workspace = plan.allocate_in_place_workspace().unwrap();
-    plan.forward_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    assert_eq!(inplace.state(), R2rState::Output);
-    assert_eq!(inplace.view().unwrap().as_slice().as_ptr(), pointer);
-    let view = inplace.view().unwrap();
-    let snapshot = snap!(layout, view, true, "DHT in-place forward");
-    check_r2r!(
-        view.as_slice(),
-        &snapshot,
-        &fixture.forward,
-        fixture,
-        rank,
-        method,
-        "DHT in-place forward"
-    );
-    {
-        let mut view = inplace.view_mut().unwrap();
-        let snapshot = snap!(layout, view, true, "DHT in-place inverse source");
-        fill_r2r(view.as_mut_slice(), &snapshot, &fixture.inverse_input);
-    }
-    plan.inverse_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    assert_eq!(inplace.state(), R2rState::Input);
-    {
-        let view = inplace.view().unwrap();
-        assert_eq!(view.as_slice().as_ptr(), pointer);
-        assert!(view.pencil().same_layout(plan.input_pencil().as_ref()));
-        let snapshot = snap!(layout, view, false, "DHT in-place inverse");
-        check_r2r!(
-            view.as_slice(),
-            &snapshot,
-            &fixture.inverse,
-            fixture,
-            rank,
-            method,
-            "DHT in-place inverse"
-        );
-    }
-    plan.forward_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    {
-        let mut view = inplace.view_mut().unwrap();
-        let snapshot = snap!(layout, view, true, "DHT in-place backward source");
-        fill_r2r(view.as_mut_slice(), &snapshot, &fixture.inverse_input);
-    }
-    plan.backward_in_place(&mut inplace, &mut inplace_workspace)
-        .unwrap();
-    assert_eq!(inplace.state(), R2rState::Input);
-    {
-        let view = inplace.view().unwrap();
-        assert_eq!(view.as_slice().as_ptr(), pointer);
-        assert!(view.pencil().same_layout(plan.input_pencil().as_ref()));
-        let snapshot = snap!(layout, view, false, "DHT in-place backward");
-        check_r2r!(
-            view.as_slice(),
-            &snapshot,
-            &fixture.backward,
-            fixture,
-            rank,
-            method,
-            "DHT in-place backward"
-        );
-    }
-
-    // Reuse the same allocation and workspace through every direction again.
-    for cycle in 0..2 {
-        {
-            let mut view = inplace.view_mut().unwrap();
-            let snapshot = snap!(layout, view, false, "DHT repeated input");
-            fill_r2r(view.as_mut_slice(), &snapshot, &fixture.input);
-        }
-        plan.forward_in_place(&mut inplace, &mut inplace_workspace)
-            .unwrap();
-        assert_eq!(inplace.state(), R2rState::Output);
-        {
-            let view = inplace.view().unwrap();
-            assert_eq!(view.as_slice().as_ptr(), pointer);
-            assert!(view.pencil().same_layout(plan.output_pencil().as_ref()));
-            let snapshot = snap!(layout, view, true, "DHT repeated forward");
-            check_r2r!(
-                view.as_slice(),
-                &snapshot,
-                &fixture.forward,
-                fixture,
-                rank,
-                method,
-                &format!("DHT repeated forward {cycle}")
-            );
-        }
-        {
-            let mut view = inplace.view_mut().unwrap();
-            let snapshot = snap!(layout, view, true, "DHT repeated inverse source");
-            fill_r2r(view.as_mut_slice(), &snapshot, &fixture.inverse_input);
-        }
-        plan.inverse_in_place(&mut inplace, &mut inplace_workspace)
-            .unwrap();
-        assert_eq!(inplace.state(), R2rState::Input);
-        {
-            let view = inplace.view().unwrap();
-            assert_eq!(view.as_slice().as_ptr(), pointer);
-            assert!(view.pencil().same_layout(plan.input_pencil().as_ref()));
-            let snapshot = snap!(layout, view, false, "DHT repeated inverse");
-            check_r2r!(
-                view.as_slice(),
-                &snapshot,
-                &fixture.inverse,
-                fixture,
-                rank,
-                method,
-                &format!("DHT repeated inverse {cycle}")
-            );
-        }
-        plan.forward_in_place(&mut inplace, &mut inplace_workspace)
-            .unwrap();
-        {
-            let mut view = inplace.view_mut().unwrap();
-            let snapshot = snap!(layout, view, true, "DHT repeated backward source");
-            fill_r2r(view.as_mut_slice(), &snapshot, &fixture.inverse_input);
-        }
-        plan.backward_in_place(&mut inplace, &mut inplace_workspace)
-            .unwrap();
-        assert_eq!(inplace.state(), R2rState::Input);
-        {
-            let view = inplace.view().unwrap();
-            assert_eq!(view.as_slice().as_ptr(), pointer);
-            assert!(view.pencil().same_layout(plan.input_pencil().as_ref()));
-            let snapshot = snap!(layout, view, false, "DHT repeated backward");
-            check_r2r!(
-                view.as_slice(),
-                &snapshot,
-                &fixture.backward,
-                fixture,
-                rank,
-                method,
-                &format!("DHT repeated backward {cycle}")
-            );
-        }
-    }
-
-    R2rSnapshots(
-        forward_result,
-        inverse_result,
-        backward_result,
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    )
-}
-
-fn dht_methods<T: R2rValue + Equivalence, const N: usize, const M: usize>(
-    fixture: &Fixture,
-    topology: &Arc<MpiTopology<M>>,
-    permute_dims: bool,
-    rank: i32,
-) {
-    let alltoallv = dht_case::<T, N, M>(
-        fixture,
-        topology,
-        TransposeMethod::AllToAllv,
-        permute_dims,
-        rank,
-    );
-    let point_to_point = dht_case::<T, N, M>(
-        fixture,
-        topology,
-        TransposeMethod::PointToPoint,
-        permute_dims,
-        rank,
-    );
-    assert_eq!(alltoallv.0, point_to_point.0, "DHT transport parity");
-    assert_eq!(alltoallv.1, point_to_point.1, "DHT transport parity");
-    assert_eq!(alltoallv.2, point_to_point.2, "DHT transport parity");
 }
 
 fn run_fixture(
@@ -2697,29 +2364,29 @@ fn run_fixture(
         (Kind::R2r, ElementKind::Complex, Precision::F64, 4) => {
             dispatch!(r2r_methods, Complex<f64>, 4)
         }
-        (Kind::Dht, ElementKind::Real, Precision::F32, 2) => dispatch!(dht_methods, f32, 2),
-        (Kind::Dht, ElementKind::Real, Precision::F64, 2) => dispatch!(dht_methods, f64, 2),
-        (Kind::Dht, ElementKind::Real, Precision::F32, 3) => dispatch!(dht_methods, f32, 3),
-        (Kind::Dht, ElementKind::Real, Precision::F64, 3) => dispatch!(dht_methods, f64, 3),
-        (Kind::Dht, ElementKind::Real, Precision::F32, 4) => dispatch!(dht_methods, f32, 4),
-        (Kind::Dht, ElementKind::Real, Precision::F64, 4) => dispatch!(dht_methods, f64, 4),
+        (Kind::Dht, ElementKind::Real, Precision::F32, 2) => dispatch!(r2r_methods, f32, 2),
+        (Kind::Dht, ElementKind::Real, Precision::F64, 2) => dispatch!(r2r_methods, f64, 2),
+        (Kind::Dht, ElementKind::Real, Precision::F32, 3) => dispatch!(r2r_methods, f32, 3),
+        (Kind::Dht, ElementKind::Real, Precision::F64, 3) => dispatch!(r2r_methods, f64, 3),
+        (Kind::Dht, ElementKind::Real, Precision::F32, 4) => dispatch!(r2r_methods, f32, 4),
+        (Kind::Dht, ElementKind::Real, Precision::F64, 4) => dispatch!(r2r_methods, f64, 4),
         (Kind::Dht, ElementKind::Complex, Precision::F32, 2) => {
-            dispatch!(dht_methods, Complex<f32>, 2)
+            dispatch!(r2r_methods, Complex<f32>, 2)
         }
         (Kind::Dht, ElementKind::Complex, Precision::F64, 2) => {
-            dispatch!(dht_methods, Complex<f64>, 2)
+            dispatch!(r2r_methods, Complex<f64>, 2)
         }
         (Kind::Dht, ElementKind::Complex, Precision::F32, 3) => {
-            dispatch!(dht_methods, Complex<f32>, 3)
+            dispatch!(r2r_methods, Complex<f32>, 3)
         }
         (Kind::Dht, ElementKind::Complex, Precision::F64, 3) => {
-            dispatch!(dht_methods, Complex<f64>, 3)
+            dispatch!(r2r_methods, Complex<f64>, 3)
         }
         (Kind::Dht, ElementKind::Complex, Precision::F32, 4) => {
-            dispatch!(dht_methods, Complex<f32>, 4)
+            dispatch!(r2r_methods, Complex<f32>, 4)
         }
         (Kind::Dht, ElementKind::Complex, Precision::F64, 4) => {
-            dispatch!(dht_methods, Complex<f64>, 4)
+            dispatch!(r2r_methods, Complex<f64>, 4)
         }
         _ => panic!("unsupported fixture"),
     }
@@ -3160,18 +2827,26 @@ fn fftw_direction_reference_parser() {
     println!("PENCIL_FFTW_DIRECTION_REFERENCE_PARSED fixtures=5");
 }
 
-// Run the two FFTW wrappers in different MPI processes. They have separate
-// planner locks but load the same native library.
 #[test]
 #[ignore = "run tools/fftw-reference/check.sh"]
 fn fftw_reference_matrix() {
-    reference_matrix(&[Kind::R2r, Kind::Dht], 40, 60);
+    reference_matrix(&[Kind::R2r, Kind::Dht], 32, 44);
 }
 
 #[test]
 #[ignore = "run tools/fftw-reference/check.sh"]
 fn fftw_fourier_reference_matrix() {
     reference_matrix(&[Kind::C2c, Kind::R2c], 32, 58);
+}
+
+/// Whether the unified plans execute a fixture.
+///
+/// An empty axis list means every axis to `fftn`, `r2rn`, and `dhtn`, so a
+/// generated fixture whose empty selection stood for the identity has no
+/// replacement. Those C2C, R2R, and DHT identity fixtures are still parsed and
+/// validated; only their execution is retired.
+fn executable(fixture: &Fixture) -> bool {
+    !fixture.selection.is_empty() && !matches!(fixture.kind, Kind::MixedC2c | Kind::MixedR2c)
 }
 
 fn reference_matrix(kinds: &[Kind], expected_files: usize, expected_runs: usize) {
@@ -3196,40 +2871,39 @@ fn reference_matrix(kinds: &[Kind], expected_files: usize, expected_runs: usize)
     assert_eq!(two.process_grid(), &grid);
     let layouts: usize = fixtures
         .iter()
+        .filter(|fixture| executable(fixture))
         .map(|fixture| std::cmp::min(2, fixture.shape.len() - 1))
         .sum();
     let layout_count = |shape: &[usize]| std::cmp::min(2, shape.len() - 1);
+    let expects_route =
+        |axis_kinds: &[R2rAxisKind]| axis_kinds.iter().any(|kind| *kind != R2rAxisKind::None);
     let expected_layouts = base_cases()
         .into_iter()
         .chain(partial_cases())
+        .filter(|(_, _, _, selection)| !selection.is_empty())
         .map(|(_, shape, _, _)| layout_count(&shape))
         .sum::<usize>()
         * 2
         + r2r_cases()
             .into_iter()
+            .filter(|(_, _, axis_kinds)| expects_route(axis_kinds))
             .map(|(shape, _, _)| layout_count(&shape))
             .sum::<usize>()
             * 4
-        + mixed_cases()
-            .into_iter()
-            .map(|(_, shape, _, _, _)| layout_count(&shape))
-            .sum::<usize>()
-            * 2
         + dht_cases()
             .into_iter()
+            .filter(|(_, _, axis_kinds)| expects_route(axis_kinds))
             .map(|(shape, _, _)| layout_count(&shape))
             .sum::<usize>()
             * 4;
     assert_eq!(layouts, expected_layouts);
     assert_eq!(fixtures.len(), 96, "v8 base fixture file count");
-    assert_eq!(layouts, 164, "v8 base case/layout count");
+    assert_eq!(layouts, 102, "v8 executable case/layout count");
     println!("PENCIL_FFTW_REFERENCE_MATRIX_STARTED kinds={kinds:?}");
     let mut files = 0;
     let mut runs = 0;
     for fixture in &fixtures {
-        if !kinds.contains(&fixture.kind)
-            || (fixture.kind == Kind::C2c && fixture.selection.is_empty())
-        {
+        if !kinds.contains(&fixture.kind) || !executable(fixture) {
             continue;
         }
         for permute_dims in [true, false] {

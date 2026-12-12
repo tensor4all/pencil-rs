@@ -1,40 +1,105 @@
 use super::{
-    AxisSelection, Complex, DistributedLayout, FftError, MpiTopology, Pencil, PencilArray, R2rKind,
-    TestValue, TransposeMethod, check_slice, dht_oracle, fill_slice, fill_view, logical_scale,
-    tensor_oracle, value_tensor,
+    Complex, TestValue, assert_ownership, check_slice, dht_oracle, fill_slice, fill_view,
+    logical_scale, tensor_oracle, value_tensor,
 };
 use mpi::traits::*;
-use pencil_array::ExtraShape;
+use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray, SpatialAxis};
+use pencil_fft::R2rKind;
 use pencil_fft::{
-    DhtnOptions, MpiFftError, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, R2rNorm, R2rnOptions,
+    DhtnOptions, DistributedLayout, MpiFftError, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport,
+    R2rNorm, R2rnOptions, TransposeMethod,
 };
 use std::{sync::Arc, time::Duration};
-use tenferro_fft::R2rKind as BackendKind;
 
-type Plan<T> = MpiFftPlan<T, T, 3, 1>;
 const SHAPE: [usize; 3] = [3, 2, 5];
-/// Both families select these axes, so a route always has `AXES.len()` stages.
-const AXES: [isize; 2] = [-1, 0];
-const KINDS: [(R2rKind, BackendKind); 8] = [
-    (R2rKind::DctI, BackendKind::DctI),
-    (R2rKind::DctII, BackendKind::DctII),
-    (R2rKind::DctIII, BackendKind::DctIII),
-    (R2rKind::DctIV, BackendKind::DctIV),
-    (R2rKind::DstI, BackendKind::DstI),
-    (R2rKind::DstII, BackendKind::DstII),
-    (R2rKind::DstIII, BackendKind::DstIII),
-    (R2rKind::DstIV, BackendKind::DstIV),
+const KINDS: [R2rKind; 8] = [
+    R2rKind::DctI,
+    R2rKind::DctII,
+    R2rKind::DctIII,
+    R2rKind::DctIV,
+    R2rKind::DstI,
+    R2rKind::DstII,
+    R2rKind::DstIII,
+    R2rKind::DstIV,
 ];
+/// Three axes: `-1` (distributed) and `0` (local) so a route has both kinds.
+const AXES: [isize; 2] = [-1, 0];
 
-/// Whether the layout accepts the overlap run option: only a point-to-point
-/// route does.
+/// Resolves option axes as `R2rnOptions`/`DhtnOptions` do: negative indices
+/// count from `N`, and an empty list selects every axis in order.
+fn resolve<const N: usize>(axes: &[isize]) -> Vec<usize> {
+    if axes.is_empty() {
+        return (0..N).collect();
+    }
+    axes.iter()
+        .map(|&axis| {
+            let resolved = if axis < 0 { N as isize + axis } else { axis };
+            usize::try_from(resolved).expect("axis is non-negative")
+        })
+        .collect()
+}
+
+/// One kind applies to every listed axis; otherwise one kind per listed axis.
+fn kind_masks<const N: usize>(axes: &[isize], kinds: &[R2rKind]) -> [Option<R2rKind>; N] {
+    let mut masks = [None; N];
+    for (index, axis) in resolve::<N>(axes).into_iter().enumerate() {
+        masks[axis] = Some(kinds[index % kinds.len()]);
+    }
+    masks
+}
+
+fn selected<const N: usize>(axes: &[isize]) -> [bool; N] {
+    let mut mask = [false; N];
+    for axis in resolve::<N>(axes) {
+        mask[axis] = true;
+    }
+    mask
+}
+
+fn layouts() -> Vec<DistributedLayout> {
+    let mut layouts = Vec::new();
+    for transpose_method in [TransposeMethod::AllToAllv, TransposeMethod::PointToPoint] {
+        for permute_dims in [true, false] {
+            layouts.push(DistributedLayout {
+                transpose_method,
+                permute_dims,
+            });
+        }
+    }
+    layouts
+}
+
+fn point_to_point() -> DistributedLayout {
+    DistributedLayout {
+        transpose_method: TransposeMethod::PointToPoint,
+        permute_dims: true,
+    }
+}
+
+/// Whether this layout accepts the overlap run option.
 fn overlaps(layout: DistributedLayout) -> bool {
     layout.transpose_method == TransposeMethod::PointToPoint
 }
 
-// These cases start with the first transform axis local, so slot 0 has no
-// initial redistribution.
-fn assert_timing<const N: usize>(report: &MpiFftRunReport<N>, stages: usize, case: &str) {
+fn initial_transition<T, const N: usize, const M: usize>(
+    plan: &MpiFftPlan<T, T, N, M>,
+    axes: &[isize],
+) -> bool {
+    let first = resolve::<N>(axes).into_iter().min().unwrap();
+    (plan.layout().permute_dims && first != 0)
+        || plan
+            .input_pencil()
+            .decomposition()
+            .map(SpatialAxis::index)
+            .contains(&first)
+}
+
+fn assert_timing<const N: usize>(
+    report: &MpiFftRunReport<N>,
+    stages: usize,
+    initial: bool,
+    case: &str,
+) {
     let timing = report
         .timing
         .as_ref()
@@ -48,8 +113,18 @@ fn assert_timing<const N: usize>(report: &MpiFftRunReport<N>, stages: usize, cas
         );
         assert_eq!(
             slot.transition_calls,
-            u64::from(index + 1 < stages),
-            "{case}: slot {index} holds only its forward-route inter-stage transition"
+            u64::from(index + 1 < stages) + u64::from(index == 0 && initial),
+            "{case}: slot {index} must count every transition assigned to it"
+        );
+        assert!(
+            slot.total >= slot.fft && slot.total >= slot.transpose,
+            "{case}: slot {index} total covers its parts"
+        );
+        assert!(
+            slot.communication.pack <= slot.transpose
+                && slot.communication.unpack <= slot.transpose
+                && slot.communication.collective_wait <= slot.transpose,
+            "{case}: slot {index} communication is part of its transition"
         );
         slots += slot.total;
     }
@@ -59,21 +134,37 @@ fn assert_timing<const N: usize>(report: &MpiFftRunReport<N>, stages: usize, cas
     );
 }
 
-fn exercise<T: TestValue>(
-    plan: &Plan<T>,
-    input: &[Complex<f64>],
-    reverse_input: &[Complex<f64>],
+/// Runs one plan out of place and in place against the oracle, then with
+/// timing, and finally with overlap where the layout accepts it.
+fn exercise<T: TestValue, const N: usize, const M: usize>(
+    plan: &MpiFftPlan<T, T, N, M>,
     oracle: impl Fn(&[Complex<f64>], bool) -> Vec<Complex<f64>>,
     round_trip_scale: f64,
-    layout: DistributedLayout,
+    stages: usize,
+    initial: bool,
     case: &str,
 ) {
-    let stages = AXES.len();
     let extra = plan.extra_shape().clone();
+    let shape = *plan.input_pencil().global_shape();
+    let layout = plan.layout();
+    let input = &value_tensor::<T, N>(shape, extra.dimensions(), 2.0);
+    let reverse_input = &value_tensor::<T, N>(shape, extra.dimensions(), -3.0);
     let zero = T::from_parts(0.0, 0.0);
     let mut src = PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero).unwrap();
     let mut dst =
         PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), zero).unwrap();
+    assert_ownership(
+        src.pencil(),
+        &extra,
+        src.len(),
+        &format!("{case} input ownership"),
+    );
+    assert_ownership(
+        dst.pencil(),
+        &extra,
+        dst.len(),
+        &format!("{case} output ownership"),
+    );
     let mut restored =
         PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero).unwrap();
     let mut ws = plan.allocate_workspace().unwrap();
@@ -142,24 +233,34 @@ fn exercise<T: TestValue>(
         &forward,
         case,
     );
-    assert_timing(&report, stages, &format!("{case} forward"));
+    assert_timing(&report, stages, initial, &format!("{case} forward"));
     let mut timed_restored =
         PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero).unwrap();
     let report = plan
         .inverse_into(&timed_dst, &mut timed_restored, &mut ws, &timed_run)
         .unwrap();
-    assert_timing(&report, stages, &format!("{case} inverse"));
+    assert_timing(&report, stages, initial, &format!("{case} inverse"));
     fill_view(&mut carrier.view_mut().unwrap(), input);
     let report = plan
         .forward_in_place(&mut carrier, &mut in_place, &timed_run)
         .unwrap();
-    assert_timing(&report, stages, &format!("{case} forward in place"));
+    assert_timing(
+        &report,
+        stages,
+        initial,
+        &format!("{case} forward in place"),
+    );
     let actual = carrier.view().unwrap();
     check_slice(actual.as_slice(), actual.pencil(), &extra, &forward, case);
     let report = plan
         .inverse_in_place(&mut carrier, &mut in_place, &timed_run)
         .unwrap();
-    assert_timing(&report, stages, &format!("{case} inverse in place"));
+    assert_timing(
+        &report,
+        stages,
+        initial,
+        &format!("{case} inverse in place"),
+    );
     let actual = carrier.view().unwrap();
     check_slice(actual.as_slice(), actual.pencil(), &extra, &expected, case);
 
@@ -179,7 +280,12 @@ fn exercise<T: TestValue>(
             timed_dst.as_slice(),
             "{case}: overlap changed the forward numerics"
         );
-        assert_timing(&report, stages, &format!("{case} overlapped forward"));
+        assert_timing(
+            &report,
+            stages,
+            initial,
+            &format!("{case} overlapped forward"),
+        );
         let mut overlapped_back =
             PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero).unwrap();
         let report = plan
@@ -190,7 +296,12 @@ fn exercise<T: TestValue>(
             timed_restored.as_slice(),
             "{case}: overlap changed the inverse numerics"
         );
-        assert_timing(&report, stages, &format!("{case} overlapped inverse"));
+        assert_timing(
+            &report,
+            stages,
+            initial,
+            &format!("{case} overlapped inverse"),
+        );
         // An overlapped in-place run is rejected before the carrier changes.
         let mut in_place_run = MpiFftRunOptions::default();
         in_place_run.overlap = true;
@@ -211,104 +322,154 @@ fn exercise<T: TestValue>(
     }
 }
 
-fn r2r<T: TestValue>(
-    input: Arc<Pencil<3, 1>>,
+fn r2r<T: TestValue, const N: usize, const M: usize>(
+    input: Arc<Pencil<N, M>>,
     extra: &ExtraShape,
     layout: DistributedLayout,
-    kinds: &[(R2rKind, BackendKind)],
+    axes: &[isize],
+    kinds: &[R2rKind],
     norm: R2rNorm,
 ) {
+    let shape = *input.global_shape();
     let options = R2rnOptions::default()
-        .axes(AXES.to_vec())
-        .kinds(kinds.iter().map(|&(_, kind)| kind).collect())
+        .axes(axes.to_vec())
+        .kinds(kinds.to_vec())
         .norm(norm);
-    let plan = Plan::<T>::r2rn(input, extra.clone(), &options, layout).unwrap();
-    let a0 = kinds.last().unwrap().0;
-    let a2 = kinds[0].0;
+    let plan = MpiFftPlan::<T, T, N, M>::r2rn(input, extra.clone(), &options, layout).unwrap();
+    let masks = kind_masks::<N>(axes, kinds);
     let normalized = norm == R2rNorm::Inverse;
-    let factor = logical_scale(a0, SHAPE[0]) * logical_scale(a2, SHAPE[2]);
+    let mut factor = 1.0;
+    for (axis, kind) in masks.iter().enumerate() {
+        if let Some(kind) = kind {
+            factor *= logical_scale(*kind, shape[axis]);
+        }
+    }
     let round_trip_scale = if normalized { factor.recip() } else { factor };
-    exercise(
+    exercise::<T, N, M>(
         &plan,
-        &value_tensor::<T, _>(SHAPE, extra.dimensions(), 2.0),
-        &value_tensor::<T, _>(SHAPE, extra.dimensions(), -3.0),
         |values, inverse| {
             tensor_oracle(
                 values,
-                SHAPE,
+                shape,
                 extra.dimensions(),
-                [Some(a0), None, Some(a2)],
+                masks,
                 inverse,
                 normalized,
             )
         },
         round_trip_scale,
-        layout,
-        &format!("unified R2R {:?}/{:?} {norm:?} {layout:?}", a0, a2),
+        resolve::<N>(axes).len(),
+        initial_transition(&plan, axes),
+        &format!("unified R2R {axes:?} {kinds:?} {norm:?} {layout:?}"),
     );
 }
 
-fn dht<T: TestValue>(
-    input: Arc<Pencil<3, 1>>,
+fn dht<T: TestValue, const N: usize, const M: usize>(
+    input: Arc<Pencil<N, M>>,
     extra: &ExtraShape,
     layout: DistributedLayout,
+    axes: &[isize],
     norm: R2rNorm,
 ) {
-    let options = DhtnOptions::default().axes(AXES.to_vec()).norm(norm);
-    let plan = Plan::<T>::dhtn(input, extra.clone(), &options, layout).unwrap();
-    let selected = AxisSelection::from_indices([0, 2]).unwrap();
+    let shape = *input.global_shape();
+    let options = DhtnOptions::default().axes(axes.to_vec()).norm(norm);
+    let plan = MpiFftPlan::<T, T, N, M>::dhtn(input, extra.clone(), &options, layout).unwrap();
+    let mask = selected::<N>(axes);
     let normalized = norm == R2rNorm::Inverse;
-    let factor = (SHAPE[0] * SHAPE[2]) as f64;
+    let factor = (0..N)
+        .filter(|&axis| mask[axis])
+        .map(|axis| shape[axis])
+        .product::<usize>() as f64;
     let round_trip_scale = if normalized { factor.recip() } else { factor };
-    exercise(
+    exercise::<T, N, M>(
         &plan,
-        &value_tensor::<T, _>(SHAPE, extra.dimensions(), 2.0),
-        &value_tensor::<T, _>(SHAPE, extra.dimensions(), -3.0),
-        |values, _| dht_oracle(values, SHAPE, extra.dimensions(), selected, normalized),
+        |values, _| dht_oracle(values, shape, extra.dimensions(), mask, normalized),
         round_trip_scale,
-        layout,
-        &format!("unified DHT {norm:?} {layout:?}"),
+        resolve::<N>(axes).len(),
+        initial_transition(&plan, axes),
+        &format!("unified DHT {axes:?} {norm:?} {layout:?}"),
     );
 }
 
-pub(super) fn check(topology: &Arc<MpiTopology<1>>) {
-    let input = Pencil::new_default(topology.clone(), SHAPE).unwrap();
+pub(super) fn check(topology: &Arc<MpiTopology<1>>, topology_2d: &Arc<MpiTopology<2>>) {
+    let input = || Pencil::new_default(topology.clone(), SHAPE).unwrap();
     let extra = ExtraShape::new(vec![1, 2, 1, 1, 3, 1]).unwrap();
-    for transpose_method in [TransposeMethod::AllToAllv, TransposeMethod::PointToPoint] {
-        for permute_dims in [true, false] {
-            let layout = DistributedLayout {
-                transpose_method,
-                permute_dims,
-            };
-            let kinds = [KINDS[4], KINDS[1]];
-            for norm in [R2rNorm::None, R2rNorm::Inverse] {
-                r2r::<f32>(input.clone(), &extra, layout, &kinds, norm);
-                r2r::<Complex<f64>>(input.clone(), &extra, layout, &kinds, norm);
-                dht::<f64>(input.clone(), &extra, layout, norm);
-                dht::<Complex<f32>>(input.clone(), &extra, layout, norm);
-            }
+    let layout = DistributedLayout::default();
+
+    for kind in KINDS {
+        r2r::<f64, 3, 1>(input(), &extra, layout, &AXES, &[kind], R2rNorm::None);
+        r2r::<f32, 3, 1>(input(), &extra, layout, &AXES, &[kind], R2rNorm::Inverse);
+    }
+    for kind in [KINDS[1], KINDS[6]] {
+        r2r::<Complex<f64>, 3, 1>(input(), &extra, layout, &AXES, &[kind], R2rNorm::Inverse);
+        r2r::<Complex<f32>, 3, 1>(input(), &extra, layout, &AXES, &[kind], R2rNorm::None);
+    }
+
+    for layout in layouts() {
+        r2r::<Complex<f64>, 3, 1>(
+            input(),
+            &extra,
+            layout,
+            &AXES,
+            &[KINDS[4], KINDS[1]],
+            R2rNorm::Inverse,
+        );
+        for norm in [R2rNorm::None, R2rNorm::Inverse] {
+            dht::<Complex<f32>, 3, 1>(input(), &extra, layout, &AXES, norm);
         }
     }
-    for kind in KINDS {
-        r2r::<f64>(
-            input.clone(),
+
+    r2r::<Complex<f32>, 3, 1>(input(), &extra, layout, &[0], &[KINDS[3]], R2rNorm::Inverse);
+    r2r::<Complex<f64>, 3, 1>(input(), &extra, layout, &[-1], &[KINDS[5]], R2rNorm::None);
+    dht::<f64, 3, 1>(input(), &extra, layout, &[0], R2rNorm::Inverse);
+    dht::<f64, 3, 1>(input(), &extra, layout, &[], R2rNorm::Inverse);
+
+    for batch in [0usize, 3, 7, 13] {
+        let extra = ExtraShape::new([batch]).unwrap();
+        r2r::<f64, 3, 1>(
+            input(),
             &extra,
-            DistributedLayout::default(),
-            &[kind],
+            point_to_point(),
+            &AXES,
+            &[KINDS[2], KINDS[7]],
             R2rNorm::None,
         );
+        dht::<Complex<f64>, 3, 1>(input(), &extra, point_to_point(), &AXES, R2rNorm::Inverse);
     }
-    errors(topology, &input);
+
+    let grid_shape = [2, 3, 1, 3];
+    let grid = || Pencil::new_default(topology_2d.clone(), grid_shape).unwrap();
+    let grid_extra = ExtraShape::new([2]).unwrap();
+    r2r::<f64, 4, 2>(
+        grid(),
+        &grid_extra,
+        point_to_point(),
+        &[-1, 1],
+        &[KINDS[1], KINDS[6]],
+        R2rNorm::Inverse,
+    );
+    dht::<Complex<f64>, 4, 2>(
+        grid(),
+        &grid_extra,
+        point_to_point(),
+        &[-1, 1],
+        R2rNorm::None,
+    );
+
+    errors(topology);
 }
 
-fn errors(topology: &Arc<MpiTopology<1>>, input: &Arc<Pencil<3, 1>>) {
+fn errors(topology: &Arc<MpiTopology<1>>) {
     let extra = ExtraShape::scalar();
     let layout = DistributedLayout::default();
     let rank = topology.communicator().rank();
-    let r2r =
-        |options: &R2rnOptions| Plan::<f64>::r2rn(input.clone(), extra.clone(), options, layout);
-    let dht =
-        |options: &DhtnOptions| Plan::<f64>::dhtn(input.clone(), extra.clone(), options, layout);
+    let input = Pencil::new_default(topology.clone(), SHAPE).unwrap();
+    let r2r = |options: &R2rnOptions| {
+        MpiFftPlan::<f64, f64, 3, 1>::r2rn(input.clone(), extra.clone(), options, layout)
+    };
+    let dht = |options: &DhtnOptions| {
+        MpiFftPlan::<f64, f64, 3, 1>::dhtn(input.clone(), extra.clone(), options, layout)
+    };
     let options = R2rnOptions::default().axes(vec![-1, 0]);
     assert!(matches!(
         r2r(&options.clone().axes(vec![-1, 2])),
@@ -324,7 +485,7 @@ fn errors(topology: &Arc<MpiTopology<1>>, input: &Arc<Pencil<3, 1>>) {
     ));
     for actual in [0, 3] {
         assert!(matches!(
-            r2r(&options.clone().kinds(vec![BackendKind::DctII; actual])),
+            r2r(&options.clone().kinds(vec![R2rKind::DctII; actual])),
             Err(MpiFftError::InvalidKinds { axes: 2, actual: got }) if got == actual
         ));
     }
@@ -332,19 +493,19 @@ fn errors(topology: &Arc<MpiTopology<1>>, input: &Arc<Pencil<3, 1>>) {
     let single = Pencil::new_default(topology.clone(), [1, 2, 5]).unwrap();
     let dct1 = R2rnOptions::default()
         .axes(vec![0])
-        .kinds(vec![BackendKind::DctI]);
+        .kinds(vec![R2rKind::DctI]);
     assert!(matches!(
-        Plan::<f64>::r2rn(single, extra.clone(), &dct1, layout),
-        Err(MpiFftError::LocalR2r(
-            pencil_fft::LocalR2rError::InvalidLength
-        ))
+        MpiFftPlan::<f64, f64, 3, 1>::r2rn(single, extra.clone(), &dct1, layout),
+        Err(MpiFftError::InvalidShape)
     ));
 
     if topology.communicator().size() > 1 {
         let mismatch = |result| {
             assert!(matches!(
                 result,
-                Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch))
+                Err(MpiFftError::Fft(
+                    super::FftError::CollectiveDescriptorMismatch
+                ))
             ))
         };
         let norm = if rank == 0 {
@@ -353,9 +514,9 @@ fn errors(topology: &Arc<MpiTopology<1>>, input: &Arc<Pencil<3, 1>>) {
             R2rNorm::Inverse
         };
         let unequal_kind = if rank == 0 {
-            BackendKind::DctII
+            R2rKind::DctII
         } else {
-            BackendKind::DstI
+            R2rKind::DstI
         };
         mismatch(r2r(&options.clone().norm(norm)));
         mismatch(r2r(&options.kinds(vec![unequal_kind])));
@@ -368,11 +529,11 @@ fn errors(topology: &Arc<MpiTopology<1>>, input: &Arc<Pencil<3, 1>>) {
         let equivalent = if rank == 0 {
             R2rnOptions::default()
                 .axes(vec![-1, 0])
-                .kinds(vec![BackendKind::DstI, BackendKind::DctII])
+                .kinds(vec![R2rKind::DstI, R2rKind::DctII])
         } else {
             R2rnOptions::default()
                 .axes(vec![0, 2])
-                .kinds(vec![BackendKind::DctII, BackendKind::DstI])
+                .kinds(vec![R2rKind::DctII, R2rKind::DstI])
         };
         assert!(r2r(&equivalent).is_ok());
     }

@@ -33,41 +33,30 @@ jobs:
         run: |
           set -euo pipefail
           # Match package names and the comma-separated `{f}` tokens, not substrings.
-          forbidden_local='(^|[[:space:]])(mpi|rsmpi-rt|pencil-array|pencil-fftw|tenferro(-[a-z0-9_-]+)?)([[:space:]]|$)'
-          forbidden_native='(^|[[:space:]])(mpi|rsmpi-rt|pencil-array|tenferro(-[a-z0-9_-]+)?)([[:space:]]|$)'
-          cargo tree -p pencil-fft --no-default-features --edges normal --locked > /tmp/pencil-fft-local-tree.txt
-          if grep -Eq "$forbidden_local" /tmp/pencil-fft-local-tree.txt; then
-            echo "local pencil-fft unexpectedly depends on MPI, pencil-array, or tenferro" >&2
-            exit 1
-          fi
-          cargo tree -p pencil-fft --features fftw --edges normal --locked > /tmp/pencil-fft-native-tree.txt
-          if grep -Eq "$forbidden_native" /tmp/pencil-fft-native-tree.txt; then
-            echo "pencil-fft with fftw but without distributed must not resolve MPI, pencil-array, or a tenferro package" >&2
-            exit 1
-          fi
-          if ! grep -Eq '(^|[[:space:]])pencil-fftw([[:space:]]|$)' /tmp/pencil-fft-native-tree.txt; then
-            echo "pencil-fft with fftw must resolve pencil-fftw" >&2
-            exit 1
-          fi
+          forbidden_local='(^|[[:space:]])(mpi|rsmpi-rt|pencil-array|rustfft|realfft|pencil-fftw|tenferro(-[a-z0-9_-]+)?)([[:space:]]|$)'
+          for args in --no-default-features --features=fftw; do
+            cargo tree -p pencil-fft "$args" --edges normal --locked > "$RUNNER_TEMP/pencil-fft-local-tree.txt"
+            if grep -Eq "$forbidden_local" "$RUNNER_TEMP/pencil-fft-local-tree.txt"; then
+              echo "pencil-fft $args unexpectedly resolves MPI, pencil-array or an FFT backend" >&2
+              exit 1
+            fi
+          done
           cargo tree -p pencil-fft --features system,fftw -e features --locked --prefix none \
-            --format '{p} [{f}]' > /tmp/pencil-fft-distributed-tree.txt
-          if ! grep -Eq '^tenferro-fft .*\[([^][,]+,)*[[:blank:]]*fftw[[:blank:]]*(,[^][,]+)*\]([[:blank:]]+\(\*\))?$' /tmp/pencil-fft-distributed-tree.txt; then
+            --format '{p} [{f}]' > "$RUNNER_TEMP/pencil-fft-distributed-tree.txt"
+          if ! grep -Eq '^tenferro-fft .*\[([^][,]+,)*[[:blank:]]*fftw[[:blank:]]*(,[^][,]+)*\]([[:blank:]]+\(\*\))?$' "$RUNNER_TEMP/pencil-fft-distributed-tree.txt"; then
             echo "pencil-fft with system,fftw must enable the tenferro-fft feature fftw" >&2
             exit 1
           fi
 
-      - name: Check native adapter host paths without FFTW installation
-        run: cargo test -p pencil-fftw --profile ci --locked
-
       - name: Check workspace dependency and license invariants
         run: |
           set -euo pipefail
-          cargo tree -p pencil-array --edges normal --locked > /tmp/pencil-array-tree.txt
-          if grep -Eq '(^|[[:space:]])(rustfft|realfft|pencil-fft|pencil-fftw|tenferro-fft)([[:space:]]|$)' /tmp/pencil-array-tree.txt; then
+          cargo tree -p pencil-array --edges normal --locked > "$RUNNER_TEMP/pencil-array-tree.txt"
+          if grep -Eq '(^|[[:space:]])(rustfft|realfft|pencil-fft|pencil-fftw|tenferro-fft)([[:space:]]|$)' "$RUNNER_TEMP/pencil-array-tree.txt"; then
             echo "pencil-array must stay independent of FFT crates" >&2
             exit 1
           fi
-          for crate in pencil-array pencil-fft pencil-fftw pencil-io; do
+          for crate in pencil-array pencil-fft pencil-io; do
             cmp -s LICENSE "crates/$crate/LICENSE" || { echo "crates/$crate/LICENSE differs from root LICENSE" >&2; exit 1; }
             cmp -s NOTICE.md "crates/$crate/NOTICE.md" || { echo "crates/$crate/NOTICE.md differs from root NOTICE.md" >&2; exit 1; }
           done
@@ -336,11 +325,6 @@ jobs:
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \
               cargo test -p pencil-fft --features system --lib --profile ci --locked \
-                distributed::tests::in_place_transaction_poison_survives_error_and_panic -- \
-                --exact --nocapture --test-threads=1
-            run_one timeout --kill-after=5s 240s \
-              mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-fft --features system --lib --profile ci --locked \
                 distributed::unified::tests::collective_agreement_rank_asymmetry_and_in_place_poison -- \
                 --exact --ignored --nocapture --test-threads=1
             for suite in array_ops timing_overlap multi_input external_views mapped_reduction_alloc; do
@@ -349,30 +333,10 @@ jobs:
                 cargo test -p pencil-array --features system --test "$suite" --profile ci --locked -- \
                   --nocapture --test-threads=1
             done
-            for suite in r2r_timing_overlap collections; do
-              run_one timeout --kill-after=5s 240s \
-                mpiexec --oversubscribe -n "$n" \
-                cargo test -p pencil-fft --features system --test "$suite" --profile ci --locked -- \
-                  --nocapture --test-threads=1
-            done
-            if [[ "$n" == 4 || "$n" == 6 ]]; then
-              run_one timeout --kill-after=5s 240s \
-                mpiexec --oversubscribe -n "$n" \
-                cargo test -p pencil-fft --features system --lib --profile ci --locked \
-                  distributed::tests::column_major_r2r_and_dht_routes_match_selected_axes -- \
-                  --exact --ignored --nocapture --test-threads=1
-            fi
-            for matrix in fftw_distributed_native_r2r_dht_matrix fftw_distributed_wisdom_only_r2r_dht fftw_distributed_r2r_dht_families_one_mpi_binary; do
-              run_one timeout --kill-after=5s 240s \
-                mpiexec --oversubscribe -n "$n" \
-                cargo test -p pencil-fft --features system,fftw --test fftw_distributed --profile ci --locked \
-                  "$matrix" -- --exact --ignored --nocapture --test-threads=1
-            done
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-fft --features system,fftw --lib --profile ci --locked \
-                distributed::fftw_tests::fftw_descriptor_and_factory_preflight_r2r_dht -- \
-                --exact --ignored --nocapture --test-threads=1
+              cargo test -p pencil-fft --features system --test collections --profile ci --locked -- \
+                --nocapture --test-threads=1
             for suite in named_mpi named_hdf5 new_options collections named_collections hdf5_filters catalog chunked hdf5_session external_views_io; do
               run_one timeout --kill-after=5s 240s \
                 mpiexec --oversubscribe -n "$n" \
@@ -412,35 +376,13 @@ jobs:
           run_one timeout --kill-after=5s 120s \
             cargo test -p pencil-io --features system,parallel-hdf5 --test mpi_session --profile ci --locked \
               mpi_file_session_active_drop_is_failstop -- --exact --ignored --nocapture --test-threads=1
-          # Ordinary host tests: do not pass --ignored to these exact filters.
-          for contract in backend::tests::map_local_preserves_failure_kind distributed::fftw_tests::backend_descriptor_flags distributed::fftw_tests::native_operation_words_do_not_collide; do
+          for native in fftw_provider_load_is_typed_and_reports_planning_and_threads \
+                        fftw_dct_ii_iii_pair_and_dht_column_major_slabs_f32 \
+                        fftw_dct_ii_iii_pair_and_dht_column_major_slabs_f64; do
             run_one timeout --kill-after=5s 120s \
-              cargo test -p pencil-fft --features system,fftw --lib --profile ci --locked "$contract" -- \
-                --exact --nocapture --test-threads=1
-          done
-          for native in tests::native_f32 tests::native_f64 tests::native_f32_wisdom_only_all_kinds tests::native_f64_wisdom_only_all_kinds tests::native_r2r_alias_modes_wisdom_and_concurrency ffi::tests::native_r2r_flags_and_threads ffi::tests::native_c2c_second_plan_failure_drops_first_and_resets_threads ffi::tests::native_partial_construction_cleanup ffi::tests::native_wisdom_lifetime_and_threads ffi::tests::native_cached_thread_load_failure ffi::tests::native_initialization_order ffi::tests::native_timelimit_calls_on_success_error_and_unwind; do
-            run_one timeout --kill-after=5s 120s \
-              cargo test -p pencil-fftw --lib --profile ci --locked "$native" -- \
+              cargo test -p pencil-fft --features system,fftw --test fftw_local --profile ci --locked "$native" -- \
                 --exact --ignored --nocapture --test-threads=1
           done
-          for native in native_f32_all_local_r2r_dht native_f64_all_local_r2r_dht native_f32_wisdom_only_r2r_dht native_f64_wisdom_only_r2r_dht; do
-            run_one timeout --kill-after=5s 120s \
-              cargo test -p pencil-fft --features fftw --test fftw_local --profile ci --locked "$native" -- \
-                --exact --ignored --nocapture --test-threads=1
-          done
-          for native in r2r::tests::native_r2r_oracles_and_workspace_contracts dht::tests::native_dht_oracles_and_workspace_contracts; do
-            run_one timeout --kill-after=5s 120s \
-              cargo test -p pencil-fft --features fftw --lib --profile ci --locked "$native" -- \
-                --exact --ignored --nocapture --test-threads=1
-          done
-          # MPI is initialized once in this separate one-rank test process.
-          run_one timeout --kill-after=5s 120s \
-            cargo test -p pencil-fft --features system --lib --profile ci --locked \
-              distributed::r2r::tests::in_place_error_panic_backend_and_short_workspace_poison_contracts -- \
-              --ignored --exact --nocapture --test-threads=1
-
-      - name: Run ordinary local FFT tests with the FFTW feature
-        run: cargo test -p pencil-fft --features fftw --test fftw_local --profile ci --locked
 
       - name: Verify collection member panic fails stop rather than hangs
         run: |
@@ -449,13 +391,12 @@ jobs:
           trap 'rm -f "$artifacts"' EXIT
           cargo test -p pencil-fft --features system,fftw --lib --no-run --profile ci --locked --message-format=json >"$artifacts"
           binary=$(python3 -c 'import json,sys; records=[json.loads(line) for line in open(sys.argv[1])]; paths=[r["executable"] for r in records if r.get("reason")=="compiler-artifact" and r.get("executable") and r["target"]["name"]=="pencil_fft" and r["profile"]["test"]]; assert len(paths)==1,paths; print(paths[0])' "$artifacts")
-          bash crates/pencil-fft/tests/collections_panic.sh "$binary" /tmp/pencil-collections-panic-ci
+          bash crates/pencil-fft/tests/collections_panic.sh "$binary" "$RUNNER_TEMP/pencil-collections-panic-ci"
 
-      - name: Check R2R and DHT error compatibility and unified FFT directions
+      - name: Check distributed errors and unified FFT directions
         run: |
           set -euo pipefail
           cargo test -p pencil-fft --features system --test legacy_error_compat --profile ci --locked
-          cargo test -p pencil-fft --features system,fftw --test legacy_local_error_compat --profile ci --locked
           cargo build -p pencil-fft --features system --example mpi_directions --profile ci --locked
           log=$(mktemp)
           trap 'rm -f "$log"' EXIT

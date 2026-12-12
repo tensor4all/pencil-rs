@@ -240,14 +240,17 @@ fn real_cases(world: &mpi::topology::SimpleCommunicator) {
 fn real_same_counts(
     world: &mpi::topology::SimpleCommunicator,
     dht: bool,
+    n: usize,
     batches: usize,
+    inverse_first: bool,
+    permute_dims: bool,
 ) -> [[usize; 4]; 2] {
     let ranks = usize::try_from(world.size()).unwrap();
     let topology = MpiTopology::<1>::new(world, [ranks]).unwrap();
-    let input = Pencil::new_default(topology, [3, 4, 2 * ranks]).unwrap();
+    let input = Pencil::new_default(topology, [3, n, 2 * ranks]).unwrap();
     let extra = ExtraShape::new(vec![1, 1, 1, 1, 1, batches]).unwrap();
     let layout = DistributedLayout {
-        permute_dims: false,
+        permute_dims,
         ..DistributedLayout::default()
     };
     let plan = if dht {
@@ -277,14 +280,25 @@ fn real_same_counts(
         .as_mut_slice()
         .copy_from_slice(src.as_slice());
     let run = MpiFftRunOptions::default();
+    dst.as_mut_slice().fill(1.0);
     std::array::from_fn(|_| {
-        [
-            measure(|| {
-                plan.forward_into(&src, &mut dst, &mut ws, &run).unwrap();
-            }),
-            measure(|| {
+        let first = measure(|| {
+            if inverse_first {
                 plan.inverse_into(&dst, &mut back, &mut ws, &run).unwrap();
-            }),
+            } else {
+                plan.forward_into(&src, &mut dst, &mut ws, &run).unwrap();
+            }
+        });
+        let second = measure(|| {
+            if inverse_first {
+                plan.forward_into(&back, &mut dst, &mut ws, &run).unwrap();
+            } else {
+                plan.inverse_into(&dst, &mut back, &mut ws, &run).unwrap();
+            }
+        });
+        [
+            first,
+            second,
             measure(|| {
                 plan.forward_in_place(&mut carrier, &mut ws, &run).unwrap();
             }),
@@ -366,12 +380,19 @@ fn distributed_unified_no_alloc_one_mpi_binary() {
         );
         real_cases(&world);
         for dht in [false, true] {
-            let counts = real_same_counts(&world, dht, 2);
-            let empty = real_same_counts(&world, dht, 0);
-            assert_eq!(
-                counts, empty,
-                "R2R/DHT strided local stage allocated (DHT={dht})"
-            );
+            for n in [1, 4] {
+                for inverse_first in [false, true] {
+                    for permute_dims in [false, true] {
+                        let counts =
+                            |b| real_same_counts(&world, dht, n, b, inverse_first, permute_dims);
+                        assert_eq!(
+                            counts(2),
+                            counts(0),
+                            "R2R/DHT allocation: dht={dht}, n={n}, inverse_first={inverse_first}, permute_dims={permute_dims}"
+                        );
+                    }
+                }
+            }
         }
     }
     drop(universe);

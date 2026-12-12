@@ -1,268 +1,194 @@
-//! Scaling follows [`tenferro_fft::R2rNorm`] in both directions.
+//! Bounded, disjoint column-major inputs and outputs for tenferro's R2R and DHT calls.
 
-use tenferro_fft::{R2rKind as BackendR2rKind, R2rNorm};
+use super::same_type::StageBuffers;
+use super::{FftError, Fold, LocalExec, MpiFftError, RunDirection, initialized_vec, map_backend};
+use crate::R2rScalar;
+use tenferro_cpu::CpuEngine;
+use tenferro_fft::{DhtOptions, FftExecutor, R2rKind, R2rNorm, R2rOptions};
+use tenferro_tensor::{Dest, TensorScalar, TypedTensorView, TypedTensorViewMut, TypedTensorWrite};
 
-use super::{Fold, MpiFftError, RunDirection};
-use crate::Complex;
-use crate::dht::LocalDhtPlan;
-use crate::distributed::r2r::R2rLocal;
-use crate::distributed::{
-    for_each_strided_line, for_each_strided_line_in_place, strided_line_count, zero_complex,
-};
-use crate::r2r::{LocalR2rError as KernelR2rError, LocalR2rPlan, R2rKind, R2rScalar, r2r_zero};
+const LANES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum R2rOp {
-    R2r(BackendR2rKind),
+    R2r(R2rKind),
     Dht,
 }
 
-struct Stage<T: R2rScalar> {
-    local: R2rLocal<T>,
-    line_len: usize,
-    stride: usize,
-}
-
-pub(super) struct R2rStages<T: R2rScalar> {
-    stages: Box<[Stage<T>]>,
-    norm: R2rNorm,
-    embedding: Vec<Complex<T::Real>>,
-    scratch: Vec<Complex<T::Real>>,
-    lines: Vec<T>,
-}
-
-impl<T: R2rScalar> R2rStages<T> {
-    pub(super) fn prepare(
-        stages: impl IntoIterator<Item = (Fold, R2rOp)>,
+impl R2rOp {
+    fn execute<T: TensorScalar>(
+        self,
+        fft: &mut FftExecutor,
+        engine: &mut CpuEngine,
         norm: R2rNorm,
-    ) -> Result<Self, KernelR2rError> {
-        let mut prepared = Vec::new();
-        let (mut embedding, mut scratch, mut lines) = (0usize, 0usize, 0usize);
-        for (fold, op) in stages {
-            let [leading, line_len, _] = fold.dims;
-            let local = match op {
-                R2rOp::R2r(kind) => {
-                    R2rLocal::Transform(LocalR2rPlan::new(line_len, local_kind(kind))?)
-                }
-                R2rOp::Dht => R2rLocal::Hartley(LocalDhtPlan::new(line_len)?),
-            };
-            if !fold.is_empty() {
-                embedding = embedding.max(local.embedding_len());
-                scratch = scratch.max(local.scratch_len());
-                if leading > 1 {
-                    lines = lines.max(line_len);
+        n: usize,
+        input: &[T],
+        output: &mut [T],
+    ) -> Result<(), MpiFftError> {
+        let shape = [n, input.len() / n];
+        let strides = [
+            1,
+            isize::try_from(n).map_err(|_| FftError::PreparationFailed)?,
+        ];
+        let view = TypedTensorView::from_slice(shape, strides, 0, input).map_err(map_backend)?;
+        let target =
+            TypedTensorViewMut::from_slice(shape, strides, 0, output).map_err(map_backend)?;
+        let dest = Dest::overwrite(TypedTensorWrite::from_view(target).into_tensor_write());
+        match self {
+            Self::R2r(kind) => fft.r2r_into(
+                &view,
+                &R2rOptions::default().axis(0).kind(kind).norm(norm),
+                engine,
+                dest,
+            ),
+            Self::Dht => fft.dht_into(
+                &view,
+                &DhtOptions::default().axis(0).norm(norm),
+                engine,
+                dest,
+            ),
+        }
+        .map_err(map_backend)
+    }
+
+    fn for_direction(self, direction: RunDirection) -> Self {
+        match (self, direction) {
+            (Self::R2r(kind), RunDirection::Inverse) => Self::R2r(kind.inverse_kind()),
+            _ => self,
+        }
+    }
+}
+
+pub(super) struct R2rStages<T> {
+    operations: Box<[R2rOp]>,
+    norm: R2rNorm,
+    input: Vec<T>,
+    output: Vec<T>,
+}
+
+impl<T: R2rScalar + TensorScalar> R2rStages<T> {
+    pub(super) fn prepare(
+        exec: &LocalExec,
+        stages: impl Iterator<Item = (Fold, R2rOp)> + Clone,
+        norm: R2rNorm,
+    ) -> Result<Self, MpiFftError> {
+        let mut capacity = 0;
+        let mut seed = None;
+        for (fold, op) in stages.clone() {
+            let n = fold.dims[1];
+            let len = fold.len()?;
+            if let R2rOp::R2r(kind) = op {
+                kind.checked_logical_dft_len(n)
+                    .ok_or(MpiFftError::InvalidShape)?;
+                if n == 1 && len > 0 && !T::IS_COMPLEX {
+                    seed = Some(op);
                 }
             }
-            prepared.push(Stage {
-                local,
-                line_len,
-                stride: leading,
-            });
+            capacity = capacity.max(n * (len / n).min(LANES));
         }
+        let input = initialized_vec(capacity, T::zero())?;
+        let mut output = initialized_vec(capacity, T::zero())?;
+        exec.with(|fft, engine| {
+            // FFTW uses one real scratch element for a length-one real lane.
+            // The pinned CPU pool drops capacity one but reuses larger buffers.
+            if let Some(op) = seed.filter(|_| engine.fft_provider().is_some()) {
+                op.execute(fft, engine, norm, 2, &[T::zero(); 2], &mut [T::zero(); 2])?;
+            }
+            for (fold, op) in stages.clone() {
+                let n = fold.dims[1];
+                let lines = fold.len()? / n;
+                // The schedule cache keys on the exact shape. Warm the tail as well
+                // so inverse-first execution never needs a new schedule.
+                for width in [LANES, lines % LANES] {
+                    if width == 0 || width > lines {
+                        continue;
+                    }
+                    for direction in [RunDirection::Forward, RunDirection::Inverse] {
+                        op.for_direction(direction).execute(
+                            fft,
+                            engine,
+                            norm,
+                            n,
+                            &input[..n * width],
+                            &mut output[..n * width],
+                        )?;
+                    }
+                }
+            }
+            Ok::<_, MpiFftError>(())
+        })?;
         Ok(Self {
-            stages: prepared.into_boxed_slice(),
+            operations: stages.map(|(_, op)| op).collect(),
             norm,
-            embedding: vec![zero_complex(); embedding],
-            scratch: vec![zero_complex(); scratch],
-            lines: vec![r2r_zero::<T>(); lines],
+            input,
+            output,
         })
     }
 
-    pub(super) fn out_of_place(
+    pub(super) fn run(
         &mut self,
+        exec: &LocalExec,
         stage: usize,
+        fold: Fold,
         direction: RunDirection,
-        src: &[T],
-        dst: &mut [T],
+        buffers: StageBuffers<'_, T>,
     ) -> Result<(), MpiFftError> {
-        if src.len() != dst.len() {
-            return Err(KernelR2rError::BufferLengthMismatch.into());
+        let len = fold.len()?;
+        let (source, destination) = match buffers {
+            StageBuffers::Split(src, dst) if src.len() == len => (Some(src), dst),
+            StageBuffers::Split(..) => return Err(FftError::PreparationFailed.into()),
+            StageBuffers::InPlace(dst) => (None, dst),
+        };
+        if destination.len() != len {
+            return Err(FftError::PreparationFailed.into());
         }
-        let Self {
-            stages,
-            norm,
-            embedding,
-            scratch,
-            lines,
-        } = self;
-        let stage = &stages[stage];
-        if src.is_empty() {
+        if len == 0 {
             return Ok(());
         }
-        if stage.stride <= 1 {
-            return transform_into(&stage.local, direction, *norm, src, dst, embedding, scratch)
-                .map_err(Into::into);
-        }
-        let count = strided_line_count::<MpiFftError>(src.len(), stage.line_len, stage.stride)?;
-        for_each_strided_line(
-            src,
-            dst,
-            &mut lines[..stage.line_len],
-            count,
-            stage.line_len,
-            stage.stride,
-            |line| {
-                transform_in_place(&stage.local, direction, *norm, line, embedding, scratch)
-                    .map_err(MpiFftError::from)
-            },
-        )
-    }
-
-    pub(super) fn in_place(
-        &mut self,
-        stage: usize,
-        direction: RunDirection,
-        data: &mut [T],
-    ) -> Result<(), MpiFftError> {
-        let Self {
-            stages,
-            norm,
-            embedding,
-            scratch,
-            lines,
-        } = self;
-        let stage = &stages[stage];
-        if data.is_empty() {
-            return Ok(());
-        }
-        if stage.stride <= 1 {
-            return transform_in_place(&stage.local, direction, *norm, data, embedding, scratch)
-                .map_err(Into::into);
-        }
-        let count = strided_line_count::<MpiFftError>(data.len(), stage.line_len, stage.stride)?;
-        for_each_strided_line_in_place(
-            data,
-            &mut lines[..stage.line_len],
-            count,
-            stage.line_len,
-            stage.stride,
-            |line| {
-                transform_in_place(&stage.local, direction, *norm, line, embedding, scratch)
-                    .map_err(MpiFftError::from)
-            },
-        )
-    }
-}
-
-// INVARIANT: the two initialized scratch slices are shared by all stages.
-#[allow(clippy::too_many_arguments)]
-fn transform_into<T: R2rScalar>(
-    local: &R2rLocal<T>,
-    direction: RunDirection,
-    norm: R2rNorm,
-    src: &[T],
-    dst: &mut [T],
-    embedding: &mut [Complex<T::Real>],
-    scratch: &mut [Complex<T::Real>],
-) -> Result<(), KernelR2rError> {
-    match local {
-        R2rLocal::Identity => unreachable!("only selected axes have a stage"),
-        R2rLocal::Transform(plan) => plan.execute_out_of_place(
-            direction_kind(plan.kind(), direction),
-            direction_scale(plan, norm),
-            src,
-            dst,
-            embedding,
-            scratch,
-        ),
-        R2rLocal::Hartley(plan) => match norm {
-            R2rNorm::None => plan.forward(src, dst, embedding, scratch),
-            R2rNorm::Inverse => plan.inverse(src, dst, embedding, scratch),
-        },
-    }
-}
-
-fn transform_in_place<T: R2rScalar>(
-    local: &R2rLocal<T>,
-    direction: RunDirection,
-    norm: R2rNorm,
-    data: &mut [T],
-    embedding: &mut [Complex<T::Real>],
-    scratch: &mut [Complex<T::Real>],
-) -> Result<(), KernelR2rError> {
-    match local {
-        R2rLocal::Identity => unreachable!("only selected axes have a stage"),
-        R2rLocal::Transform(plan) => plan.execute_in_place(
-            direction_kind(plan.kind(), direction),
-            direction_scale(plan, norm),
-            data,
-            embedding,
-            scratch,
-        ),
-        R2rLocal::Hartley(plan) => match norm {
-            R2rNorm::None => plan.forward_in_place(data, embedding, scratch),
-            R2rNorm::Inverse => plan.inverse_in_place(data, embedding, scratch),
-        },
-    }
-}
-
-fn direction_kind(kind: R2rKind, direction: RunDirection) -> R2rKind {
-    match direction {
-        RunDirection::Forward => kind,
-        RunDirection::Inverse => kind.backward_kind(),
-    }
-}
-
-fn direction_scale<T: R2rScalar>(plan: &LocalR2rPlan<T>, norm: R2rNorm) -> Option<T::Real> {
-    match norm {
-        R2rNorm::None => None,
-        R2rNorm::Inverse => Some(plan.normalization_scale()),
-    }
-}
-
-fn local_kind(kind: BackendR2rKind) -> R2rKind {
-    match kind {
-        BackendR2rKind::DctI => R2rKind::DctI,
-        BackendR2rKind::DctII => R2rKind::DctII,
-        BackendR2rKind::DctIII => R2rKind::DctIII,
-        BackendR2rKind::DctIV => R2rKind::DctIV,
-        BackendR2rKind::DstI => R2rKind::DstI,
-        BackendR2rKind::DstII => R2rKind::DstII,
-        BackendR2rKind::DstIII => R2rKind::DstIII,
-        BackendR2rKind::DstIV => R2rKind::DstIV,
+        let [stride, n, _] = fold.dims;
+        let op = self.operations[stage].for_direction(direction);
+        exec.with(|fft, engine| {
+            let lines = len / n;
+            if let Some(src) = source.filter(|_| stride == 1) {
+                let block = n * lines.min(LANES);
+                for (input, output) in src.chunks(block).zip(destination.chunks_mut(block)) {
+                    op.execute(fft, engine, self.norm, n, input, output)?;
+                }
+                return Ok(());
+            }
+            for first in (0..lines).step_by(LANES) {
+                let width = (lines - first).min(LANES);
+                let input = &mut self.input[..n * width];
+                let output = &mut self.output[..n * width];
+                let src = source.unwrap_or(destination);
+                if stride == 1 {
+                    input.copy_from_slice(&src[n * first..n * (first + width)]);
+                } else {
+                    for (i, column) in input.chunks_exact_mut(n).enumerate() {
+                        let lane = first + i;
+                        let base = (lane / stride) * n * stride + lane % stride;
+                        for (k, value) in column.iter_mut().enumerate() {
+                            *value = src[base + k * stride];
+                        }
+                    }
+                }
+                op.execute(fft, engine, self.norm, n, input, output)?;
+                if stride == 1 {
+                    destination[n * first..n * (first + width)].copy_from_slice(output);
+                } else {
+                    for (i, column) in output.chunks_exact(n).enumerate() {
+                        let lane = first + i;
+                        let base = (lane / stride) * n * stride + lane % stride;
+                        for (k, value) in column.iter().enumerate() {
+                            destination[base + k * stride] = *value;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dct_i_rejects_length_one_even_without_local_elements() {
-        let fold = Fold { dims: [0, 1, 0] };
-        assert!(matches!(
-            R2rStages::<f64>::prepare([(fold, R2rOp::R2r(BackendR2rKind::DctI))], R2rNorm::None),
-            Err(KernelR2rError::InvalidLength)
-        ));
-    }
-
-    #[test]
-    fn scaled_dct_ii_runs_two_strided_lines() {
-        let fold = Fold { dims: [2, 3, 1] };
-        let mut stages = R2rStages::<f64>::prepare(
-            [(fold, R2rOp::R2r(BackendR2rKind::DctII))],
-            R2rNorm::Inverse,
-        )
-        .unwrap();
-        let input = [0.0, 0.0, 1.0, 2.0, 0.0, 0.0];
-        let mut output = [0.0; 6];
-        stages
-            .out_of_place(0, RunDirection::Forward, &input, &mut output)
-            .unwrap();
-        for (actual, exact) in output.iter().zip([1.0, 2.0, 0.0, 0.0, -1.0, -2.0]) {
-            assert!(
-                (actual - exact / 3.0).abs() < 1e-12,
-                "{actual} vs {exact}/3"
-            );
-        }
-        stages
-            .in_place(0, RunDirection::Inverse, &mut output)
-            .unwrap();
-        for (actual, exact) in output.iter().zip(input) {
-            assert!(
-                (actual - exact / 6.0).abs() < 1e-12,
-                "{actual} vs {exact}/6"
-            );
-        }
-    }
-}
+mod tests;

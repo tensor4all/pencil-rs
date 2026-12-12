@@ -3,7 +3,6 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::{
-    borrow::Borrow,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -15,78 +14,15 @@ use mpi::{
 };
 use pencil_array::{
     AllToAllvTransposePlan, ArrayError, AxisPermutation, ExtraShape, LocalTransposeError,
-    LocalTransposePlan, ManyPencilArray, MpiTopology, OverlapError, OverwriteError, Pencil,
-    PencilConfig, PencilError, PointToPointTransposePlan, SpatialAxis, TransposeError,
-    TransposeWorkspace, TransposeWorkspaceRequirements,
+    LocalTransposePlan, ManyPencilArray, MpiTopology, Pencil, PencilConfig, PencilError,
+    PointToPointTransposePlan, SpatialAxis, TransposeError, TransposeWorkspace,
+    TransposeWorkspaceRequirements,
 };
 use thiserror::Error;
 
-use crate::BackendInitError;
-#[cfg(feature = "fftw")]
-use crate::PlanOptions;
-use crate::{Complex, FftReal, LocalR2rError};
-
-#[cfg(test)]
-#[path = "distributed/tests/mod.rs"]
-mod regression_tests;
-
-#[derive(Clone, Copy, Debug)]
-enum BackendChoice {
-    RustFft,
-    #[cfg(feature = "fftw")]
-    Fftw(PlanOptions),
-}
-
-impl BackendChoice {
-    fn kind(self) -> crate::BackendKind {
-        match self {
-            Self::RustFft => crate::BackendKind::RustFft,
-            #[cfg(feature = "fftw")]
-            Self::Fftw(_) => crate::BackendKind::Fftw,
-        }
-    }
-
-    #[allow(clippy::extra_unused_type_parameters)]
-    fn descriptor_words<R: FftReal>(self) -> [u64; BACKEND_DESCRIPTOR_WORDS] {
-        match self {
-            Self::RustFft => [0; BACKEND_DESCRIPTOR_WORDS],
-            #[cfg(feature = "fftw")]
-            Self::Fftw(options) => {
-                let (present, secs, nanos) = options.time_limit().map_or((0, 0, 0), |limit| {
-                    (1, limit.as_secs(), u64::from(limit.subsec_nanos()))
-                });
-                [
-                    1,
-                    std::mem::size_of::<R>() as u64,
-                    options.rigor() as u64,
-                    present,
-                    secs,
-                    nanos,
-                    options.requested_threads() as u64,
-                    u64::from(options.wisdom_only()) | (u64::from(options.conserve_memory()) << 1),
-                ]
-            }
-        }
-    }
-}
-
-const BACKEND_DESCRIPTOR_WORDS: usize = 8;
+use crate::{Complex, FftReal};
 
 const DESCRIPTOR_SCHEMA: u64 = 5;
-const OPERATION_R2R_PLAN: u64 = 18;
-const OPERATION_R2R_FORWARD: u64 = 19;
-const OPERATION_R2R_INVERSE: u64 = 20;
-const OPERATION_R2R_BACKWARD: u64 = 21;
-const OPERATION_R2R_FORWARD_IN_PLACE: u64 = 22;
-const OPERATION_R2R_INVERSE_IN_PLACE: u64 = 23;
-const OPERATION_R2R_BACKWARD_IN_PLACE: u64 = 24;
-const OPERATION_DHT_PLAN: u64 = 28;
-const OPERATION_DHT_FORWARD: u64 = 29;
-const OPERATION_DHT_INVERSE: u64 = 30;
-const OPERATION_DHT_BACKWARD: u64 = 31;
-const OPERATION_DHT_FORWARD_IN_PLACE: u64 = 32;
-const OPERATION_DHT_INVERSE_IN_PLACE: u64 = 33;
-const OPERATION_DHT_BACKWARD_IN_PLACE: u64 = 34;
 const INVALID_WORD: u64 = u64::MAX;
 const METHOD_ALL_TO_ALLV: u64 = 0;
 const METHOD_POINT_TO_POINT: u64 = 1;
@@ -207,17 +143,6 @@ impl<const N: usize> Default for TransformTiming<N> {
     }
 }
 
-/// Completion state of a distributed R2R or Hartley in-place array.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum R2rState {
-    /// The active buffer contains canonical spatial input data.
-    Input,
-    /// The active buffer contains the plan's output-layout spectral data.
-    Output,
-    /// An in-place execution started but did not complete.
-    Poisoned,
-}
-
 /// Errors returned by the feature-gated distributed FFT APIs.
 #[derive(Debug, Error)]
 pub enum FftError {
@@ -292,66 +217,21 @@ pub enum FftError {
     LocalTranspose(#[from] LocalTransposeError),
 }
 
-/// Errors returned only by the out-of-place `*_with_overlap` APIs.
-#[derive(Debug, Error)]
-pub enum FftOverlapError<E: std::fmt::Debug> {
-    /// The base transform operation failed validation or execution.
-    #[error(transparent)]
-    Operation(E),
-    /// Alltoallv transitions do not support overlap.
-    #[error("distributed FFT overlap does not support Alltoallv transpose")]
-    UnsupportedTransport,
-    /// A transpose or local callback failed, or a peer callback failed or panicked.
-    #[error(transparent)]
-    Overlap(OverlapError<E>),
-}
-
-impl<E: std::fmt::Debug> From<E> for FftOverlapError<E> {
-    fn from(error: E) -> Self {
-        Self::Operation(error)
-    }
-}
-
-/// Errors returned by the distributed DCT/DST/DHT real-to-real APIs.
-#[derive(Debug, Error)]
-pub enum R2rError {
-    /// An existing distributed FFT or array/transpose validation failed.
-    #[error(transparent)]
-    Fft(#[from] FftError),
-
-    /// The local DCT/DST plan or operation rejected checked input.
-    #[error(transparent)]
-    LocalR2r(#[from] LocalR2rError),
-}
-
-impl From<FftError> for BackendInitError<R2rError> {
-    fn from(error: FftError) -> Self {
-        Self::Local(R2rError::Fft(error))
-    }
-}
-
-pub mod collections;
+mod collections;
 pub use collections::CollectionError;
-#[cfg(all(test, feature = "fftw"))]
-pub(crate) mod fftw_tests;
-mod r2r;
 mod unified;
 
 #[cfg(test)]
 pub(crate) static MPI_TEST_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
     std::sync::OnceLock::new();
 
-pub use r2r::{DhtPlan, R2rInPlaceArray, R2rInPlaceWorkspace, R2rPlan, R2rWorkspace};
+pub use tenferro_cpu::CpuEngine;
+pub use tenferro_fft::{DhtnOptions, FftNorm, FftnOptions, R2rKind, R2rNorm, R2rnOptions};
+#[cfg(feature = "fftw")]
+pub use tenferro_fft::{Fftw, FftwPlanning};
 pub use unified::{
     MpiFftError, MpiFftInPlaceArray, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace,
 };
-// Re-exported so a caller of the unified plan needs no direct backend
-// dependency. The backend's real-to-real kinds stay unexported because they
-// collide with this crate's own kinds until the two are unified.
-pub use tenferro_cpu::CpuEngine;
-pub use tenferro_fft::{DhtnOptions, FftNorm, FftnOptions, R2rNorm, R2rnOptions};
-#[cfg(feature = "fftw")]
-pub use tenferro_fft::{Fftw, FftwPlanning};
 
 /// Selects the checked transition transport used by distributed transform plans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -391,93 +271,6 @@ impl Default for DistributedLayout {
     }
 }
 
-/// A validated set of spatial axes to transform.
-///
-/// The selection stores a private boolean mask. Indices supplied to
-/// [`Self::from_indices`] are only validation input; the Hartley plan visits
-/// selected logical axes in ascending order, not caller order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AxisSelection<const N: usize> {
-    mask: [bool; N],
-}
-
-/// An invalid axis-selection index list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-pub enum AxisSelectionError {
-    /// An index is outside `0..N`.
-    #[error("selected axis {axis} is out of bounds for N={dimensions}")]
-    OutOfBounds {
-        /// The invalid axis index.
-        axis: usize,
-        /// The number of spatial axes.
-        dimensions: usize,
-    },
-    /// An index occurs more than once.
-    #[error("selected axis {axis} occurs more than once")]
-    Duplicate {
-        /// The repeated axis index.
-        axis: usize,
-    },
-}
-
-impl<const N: usize> AxisSelection<N> {
-    /// Selects every spatial axis.
-    pub fn all() -> Self {
-        Self { mask: [true; N] }
-    }
-
-    /// Selects no spatial axes.
-    pub fn empty() -> Self {
-        Self { mask: [false; N] }
-    }
-
-    /// Validates and creates a selection from axis indices.
-    ///
-    /// Duplicate and out-of-bounds indices are rejected. The input order does
-    /// not affect the resulting selection or transform route.
-    pub fn from_indices<I>(indices: I) -> Result<Self, AxisSelectionError>
-    where
-        I: IntoIterator,
-        I::Item: Borrow<usize>,
-    {
-        let mut mask = [false; N];
-        for axis in indices {
-            let axis = *axis.borrow();
-            if axis >= N {
-                return Err(AxisSelectionError::OutOfBounds {
-                    axis,
-                    dimensions: N,
-                });
-            }
-            if mask[axis] {
-                return Err(AxisSelectionError::Duplicate { axis });
-            }
-            mask[axis] = true;
-        }
-        Ok(Self { mask })
-    }
-
-    /// Returns whether `axis` is selected.
-    pub fn contains(&self, axis: usize) -> bool {
-        self.mask.get(axis).copied().unwrap_or(false)
-    }
-
-    /// Returns whether this selection is empty.
-    pub fn is_empty(&self) -> bool {
-        !self.mask.iter().any(|&selected| selected)
-    }
-
-    /// Returns the number of selected axes.
-    pub fn len(&self) -> usize {
-        self.mask.iter().filter(|&&selected| selected).count()
-    }
-
-    /// Returns whether this selection contains every spatial axis.
-    pub fn is_all(&self) -> bool {
-        self.mask.iter().all(|&selected| selected)
-    }
-}
-
 #[derive(Debug)]
 enum Transition<const N: usize, const M: usize> {
     /// The two adjacent stages already have the same registered layout.
@@ -487,52 +280,10 @@ enum Transition<const N: usize, const M: usize> {
     PointToPoint(PointToPointTransposePlan<N, M>),
 }
 
-impl<const N: usize, const M: usize> Transition<N, M> {
-    fn supports_overlap(&self) -> bool {
-        !matches!(self, Self::AllToAllv(_))
-    }
-}
-
-pub(super) struct R2rTransposeBuffers<T> {
-    pub(super) send_buffer: Vec<T>,
-    pub(super) receive_buffer: Vec<T>,
-}
-
-pub(super) struct R2rWorkspaceBuffers<T: crate::R2rScalar> {
-    pub(super) transpose: R2rTransposeBuffers<T>,
-    pub(super) embedding_line: Vec<Complex<T::Real>>,
-    pub(super) fft_scratch: Vec<Complex<T::Real>>,
-    pub(super) line_buffer: Vec<T>,
-}
-
-pub(super) fn allocate_r2r_workspace_buffers<T: crate::R2rScalar>(
-    send_len: usize,
-    receive_len: usize,
-    embedding_len: usize,
-    scratch_len: usize,
-    line_len: usize,
-) -> Result<R2rWorkspaceBuffers<T>, FftError> {
-    Ok(R2rWorkspaceBuffers {
-        transpose: R2rTransposeBuffers {
-            send_buffer: initialized_vec(send_len, crate::r2r::r2r_zero::<T>())?,
-            receive_buffer: initialized_vec(receive_len, crate::r2r::r2r_zero::<T>())?,
-        },
-        embedding_line: initialized_vec(embedding_len, zero_complex::<T::Real>())?,
-        fft_scratch: initialized_vec(scratch_len, zero_complex::<T::Real>())?,
-        line_buffer: initialized_vec(line_len, crate::r2r::r2r_zero::<T>())?,
-    })
-}
-
 #[derive(Debug)]
 struct StageTransition<const N: usize, const M: usize> {
     forward: Transition<N, M>,
     backward: Transition<N, M>,
-}
-
-impl<const N: usize, const M: usize> StageTransition<N, M> {
-    fn supports_overlap(&self) -> bool {
-        self.forward.supports_overlap() && self.backward.supports_overlap()
-    }
 }
 
 #[derive(Debug)]
@@ -546,13 +297,6 @@ struct RouteStage<const N: usize, const M: usize> {
 struct RouteCandidate<const N: usize, const M: usize> {
     stages: Box<[RouteStage<N, M>]>,
     distributed: Box<[bool]>,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Direction {
-    Forward,
-    Inverse,
-    Backward,
 }
 
 fn registered_pencils<'a, const N: usize, const M: usize>(
@@ -598,22 +342,6 @@ fn validate_route_input<const N: usize, const M: usize>(
         return Err(FftError::InvalidInputLayout);
     }
     Ok(input)
-}
-
-fn build_route<const N: usize, const M: usize>(
-    input: Result<Arc<Pencil<N, M>>, FftError>,
-    topology: &Arc<MpiTopology<M>>,
-    global_shape: [usize; N],
-    selection: AxisSelection<N>,
-    permute_dims: bool,
-) -> Result<RouteCandidate<N, M>, FftError> {
-    let mut axes = Vec::new();
-    axes.try_reserve_exact(selection.len())
-        .map_err(|_| FftError::AllocationFailed {
-            required: selection.len(),
-        })?;
-    axes.extend((0..N).filter(|&axis| selection.contains(axis)));
-    build_route_ordered(input, topology, global_shape, &axes, permute_dims)
 }
 
 fn build_route_ordered<const N: usize, const M: usize>(
@@ -892,139 +620,6 @@ fn transition_workspace_requirements<const N: usize, const M: usize>(
     }
 }
 
-fn memory_stride<const N: usize, const M: usize>(
-    pencil: &Pencil<N, M>,
-    axis: usize,
-) -> Result<usize, FftError> {
-    let position = pencil
-        .permutation()
-        .axes()
-        .iter()
-        .position(|value| value.index() == axis)
-        .ok_or(FftError::PreparationFailed)?;
-    let shape = pencil.local_shape_memory();
-    let mut stride = 1usize;
-    for &extent in &shape[..position] {
-        stride = stride
-            .checked_mul(extent)
-            .ok_or(FftError::PreparationFailed)?;
-    }
-    Ok(if pencil.local_len() == 0 { 0 } else { stride })
-}
-
-fn strided_line_count<E: From<FftError> + From<LocalR2rError>>(
-    data_len: usize,
-    line_len: usize,
-    stride: usize,
-) -> Result<usize, E> {
-    if stride == 0 {
-        return if data_len == 0 {
-            Ok(0)
-        } else {
-            Err(FftError::PreparationFailed.into())
-        };
-    }
-    let block = line_len
-        .checked_mul(stride)
-        .ok_or(FftError::PreparationFailed)?;
-    if !data_len.is_multiple_of(block) {
-        return Err(LocalR2rError::NonIntegralBatch.into());
-    }
-    Ok(data_len / block)
-}
-
-/// Runs `transform` on each length-`line_len` strided line of `source` and writes
-/// the transformed line back to the same strided position in `destination`.
-///
-/// The caller owns the fast paths: `line_buffer`, `count` (from
-/// [`strided_line_count`]), the length checks, and the contiguous and empty
-/// cases. Nothing is allocated here.
-fn for_each_strided_line<T: Copy, E: From<FftError>>(
-    source: &[T],
-    destination: &mut [T],
-    line_buffer: &mut [T],
-    count: usize,
-    line_len: usize,
-    stride: usize,
-    mut transform: impl FnMut(&mut [T]) -> Result<(), E>,
-) -> Result<(), E> {
-    let block = line_len
-        .checked_mul(stride)
-        .ok_or_else(|| E::from(FftError::PreparationFailed))?;
-    for outer in 0..count {
-        let base = outer
-            .checked_mul(block)
-            .ok_or_else(|| E::from(FftError::PreparationFailed))?;
-        for inner in 0..stride {
-            for k in 0..line_len {
-                line_buffer[k] = source[base + k * stride + inner];
-            }
-            transform(&mut line_buffer[..line_len])?;
-            for k in 0..line_len {
-                destination[base + k * stride + inner] = line_buffer[k];
-            }
-        }
-    }
-    Ok(())
-}
-
-/// In-place variant of [`for_each_strided_line`]: the strided lines are gathered
-/// from `data` and the transformed line is written back to `data`.
-fn for_each_strided_line_in_place<T: Copy, E: From<FftError>>(
-    data: &mut [T],
-    line_buffer: &mut [T],
-    count: usize,
-    line_len: usize,
-    stride: usize,
-    mut transform: impl FnMut(&mut [T]) -> Result<(), E>,
-) -> Result<(), E> {
-    let block = line_len
-        .checked_mul(stride)
-        .ok_or_else(|| E::from(FftError::PreparationFailed))?;
-    for outer in 0..count {
-        let base = outer
-            .checked_mul(block)
-            .ok_or_else(|| E::from(FftError::PreparationFailed))?;
-        for inner in 0..stride {
-            for k in 0..line_len {
-                line_buffer[k] = data[base + k * stride + inner];
-            }
-            transform(&mut line_buffer[..line_len])?;
-            for k in 0..line_len {
-                data[base + k * stride + inner] = line_buffer[k];
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Repacks every `OverlapError` variant into a new callback error type.
-fn map_overlap<E, F>(error: OverlapError<E>) -> FftOverlapError<F>
-where
-    E: Into<F>,
-    F: std::fmt::Debug,
-{
-    FftOverlapError::Overlap(match error {
-        OverlapError::Transpose(error) => OverlapError::Transpose(error),
-        OverlapError::Callback(error) => OverlapError::Callback(error.into()),
-        OverlapError::PeerPanicked => OverlapError::PeerPanicked,
-        OverlapError::PeerCallbackFailed => OverlapError::PeerCallbackFailed,
-        OverlapError::CollectivePreconditionFailed => OverlapError::CollectivePreconditionFailed,
-    })
-}
-
-/// Maps an overwrite failure to any writer/array error pair reachable from the
-/// caller, including the overlap wrapper whose array arm is an operation error.
-fn map_overwrite<E, F>(error: OverwriteError<E>, array: impl FnOnce(ArrayError) -> F) -> F
-where
-    E: Into<F>,
-{
-    match error {
-        OverwriteError::Array(error) => array(error),
-        OverwriteError::Writer(error) => error.into(),
-    }
-}
-
 fn record_fft_timing<const N: usize>(
     report: &mut Option<&mut TransformTiming<N>>,
     index: usize,
@@ -1035,14 +630,6 @@ fn record_fft_timing<const N: usize>(
         timing.stages[index].fft_calls += 1;
         timing.stages[index].total = timing.stages[index].fft + timing.stages[index].transpose;
     }
-}
-
-fn execute_transition<T: Equivalence + Copy + Clone, const N: usize, const M: usize>(
-    transition: &Transition<N, M>,
-    intermediate: &mut ManyPencilArray<T, N, M>,
-    workspace: &mut TransposeWorkspace<T>,
-) -> Result<(), FftError> {
-    execute_transition_timed(transition, intermediate, workspace, None, 0)
 }
 
 fn execute_transition_timed<T: Equivalence + Copy + Clone, const N: usize, const M: usize>(
@@ -1102,26 +689,6 @@ fn execute_transition_timed<T: Equivalence + Copy + Clone, const N: usize, const
     result
 }
 
-fn descriptor_len<const N: usize, const M: usize>(extra_shape: &ExtraShape) -> Option<usize> {
-    N.checked_add(M)?
-        .checked_add(3)?
-        .checked_add(extra_shape.dimensions().len())?
-        .checked_add(N)?
-        .checked_add(2)
-}
-
-fn append_shape(descriptor: &mut Vec<u64>, shape: &ExtraShape) -> Result<(), ()> {
-    append_usizes(descriptor, &[shape.dimensions().len()])?;
-    append_usizes(descriptor, shape.dimensions())
-}
-
-fn append_usizes(descriptor: &mut Vec<u64>, values: &[usize]) -> Result<(), ()> {
-    for &value in values {
-        descriptor.push(u64::try_from(value).map_err(|_| ())?);
-    }
-    Ok(())
-}
-
 fn agree_header<C: CommunicatorCollectives>(comm: &C, header: [u64; HEADER_WORDS]) -> bool {
     let mut paired = [0u64; 2 * HEADER_WORDS];
     let mut reduced = [0u64; 2 * HEADER_WORDS];
@@ -1156,38 +723,6 @@ fn agree_execution_descriptor_ref<const N: usize, const M: usize>(
         return Err(FftError::CollectiveDescriptorMismatch);
     }
     collective_descriptor_ref(communicator, Some(descriptor), Some(descriptor.len()))
-}
-
-fn validate_workspace_lengths_values(
-    fft_scratch_len: usize,
-    required_fft_scratch_len: usize,
-    transpose_send_len: usize,
-    required_transpose_send_len: usize,
-    transpose_receive_len: usize,
-    required_transpose_receive_len: usize,
-) -> Result<(), FftError> {
-    for (actual, required, kind) in [
-        (fft_scratch_len, required_fft_scratch_len, "FFT scratch"),
-        (
-            transpose_send_len,
-            required_transpose_send_len,
-            "transpose send",
-        ),
-        (
-            transpose_receive_len,
-            required_transpose_receive_len,
-            "transpose receive",
-        ),
-    ] {
-        if actual < required {
-            return Err(FftError::WorkspaceTooSmall {
-                kind,
-                required,
-                actual,
-            });
-        }
-    }
-    Ok(())
 }
 
 fn collective_valid<C: CommunicatorCollectives>(comm: &C, valid: bool) -> bool {
@@ -1273,17 +808,6 @@ fn initialized_vec<T: Clone>(length: usize, value: T) -> Result<Vec<T>, FftError
     Ok(values)
 }
 
-fn map_array_allocation(error: ArrayError) -> FftError {
-    match error {
-        ArrayError::AllocationFailed { required } => FftError::AllocationFailed { required },
-        other => FftError::Array(other),
-    }
-}
-
 fn zero_complex<R: FftReal>() -> Complex<R> {
     Complex::new(R::zero(), R::zero())
 }
-
-#[cfg(test)]
-#[path = "distributed/tests/layout_tests.rs"]
-mod tests;
