@@ -30,8 +30,8 @@ runs in which all ranks supplied identical words.
 - `collectiveValid_iff` says `collective_valid` reports whether every rank
   passed `true`, and `collectiveValid_false_of_false` says any single `false`
   makes the result `false`. `collectiveValid_all_false` and
-  `agreePreflight_failure` cover the two `unreachable!` sites in `gather_layout`
-  and the `peer_error` branch of `agree_preflight`, which all rest on a `false`
+  `agreePreflight_failure` cover `gather_layout`'s zero-sized-type rejection
+  and the `peer_error` branch of `agree_preflight`, which both rest on a `false`
   rank never producing a success. `ready_is_length_blind` records the matching
   limit: every rank being ready says nothing about the descriptor length a rank
   is about to send, so no general guarantee follows, and a variable-length
@@ -285,7 +285,7 @@ theorem collectiveValid_iff (H : R.Nonempty) (flags : ι → Bool) :
       Finset.inf'_eq_of_forall H _ fun r hr => by simp [indicator, h r hr]
     simp [hinf]
 
-/-- The premise both `unreachable!` sites in `gather_layout` rely on: an agreement
+/-- The premise of the zero-sized-type check in `gather_layout`: an agreement
 every rank enters with `false` cannot come back as success. -/
 theorem collectiveValid_all_false (H : R.Nonempty) (flags : ι → Bool)
     (h : ∀ r ∈ R, flags r = false) : collectiveValid (R := R) H flags = false := by
