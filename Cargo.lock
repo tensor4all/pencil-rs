@@ -960,7 +960,6 @@ dependencies = [
  "num-complex",
  "pencil-array",
  "pencil-fftw",
- "realfft",
  "rsmpi-rt",
  "rustfft",
  "tenferro-cpu",

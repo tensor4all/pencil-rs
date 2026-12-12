@@ -1,6 +1,6 @@
 use super::{
-    C2cTransition, CarrierState, FftError, MpiFftError, MpiFftInPlaceArray, MpiFftPlan,
-    MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace, RunDirection, StageOutcome, UnifiedCore,
+    CarrierState, FftError, MpiFftError, MpiFftInPlaceArray, MpiFftPlan, MpiFftRunOptions,
+    MpiFftRunReport, MpiFftWorkspace, RunDirection, StageOutcome, Transition, UnifiedCore,
     agree_run, collections, collective_valid, copy_into, copy_out, initialized_vec, map_array,
     preflight_out_of_place, run_transition, run_transition_and_stage, stage_in_place, stage_into,
     validate_transpose_lengths, write_stage_and_commit_layout,
@@ -592,7 +592,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         let transpose = &mut ws.transpose;
         outcome.local(|| copy_into(intermediate, &core.stages[0].input, src.as_slice()));
 
-        if !matches!(core.initial_transition.forward, C2cTransition::Identity) {
+        if !matches!(core.initial_transition.forward, Transition::Identity) {
             run_transition_and_stage(
                 outcome,
                 &core.initial_transition.forward,
@@ -683,7 +683,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
                 |data| self.stage(index, direction, StageBuffers::InPlace(data)),
             )?;
         }
-        if !matches!(core.initial_transition.backward, C2cTransition::Identity) {
+        if !matches!(core.initial_transition.backward, Transition::Identity) {
             run_transition(
                 outcome,
                 &core.initial_transition.backward,
@@ -704,7 +704,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     ) -> Result<(), MpiFftError> {
         let core = &self.core;
         let transpose = &mut ws.transpose;
-        if !matches!(core.initial_transition.forward, C2cTransition::Identity) {
+        if !matches!(core.initial_transition.forward, Transition::Identity) {
             run_transition(
                 outcome,
                 &core.initial_transition.forward,
@@ -754,7 +754,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
                 self.stage_on(index, direction, &mut carrier.array)
             });
         }
-        if !matches!(core.initial_transition.backward, C2cTransition::Identity) {
+        if !matches!(core.initial_transition.backward, Transition::Identity) {
             run_transition(
                 outcome,
                 &core.initial_transition.backward,

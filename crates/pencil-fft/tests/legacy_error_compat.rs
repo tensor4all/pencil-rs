@@ -1,10 +1,10 @@
-//! Exhaustive-match compatibility for five distributed FFT/transpose error enums
-//! at b4325a8 (not an audit of every public enum in the workspace).
-//! No wildcard arms: adding a legacy variant must break this downstream check.
+//! Exhaustive-match compatibility for the retained distributed FFT error enums
+//! (FftError, R2rError) plus the transpose enum they wrap.
+//! Adding a variant must break this downstream check.
 #![cfg(feature = "distributed")]
 
 use pencil_array::TransposeError;
-use pencil_fft::{FftError, MixedError, R2cError, R2rError};
+use pencil_fft::{FftError, R2rError};
 
 #[allow(dead_code)]
 fn exhaustive_ffterror(error: FftError) {
@@ -20,8 +20,6 @@ fn exhaustive_ffterror(error: FftError) {
         FftError::CollectivePreconditionFailed => (),
         FftError::PreparationFailed => (),
         FftError::AllocationFailed { .. } => (),
-        FftError::StorageLayoutMismatch => (),
-        FftError::LocalC2c(_) => (),
         FftError::Pencil(_) => (),
         FftError::Array(_) => (),
         FftError::Transpose(_) => (),
@@ -30,31 +28,10 @@ fn exhaustive_ffterror(error: FftError) {
 }
 
 #[allow(dead_code)]
-fn exhaustive_r2cerror(error: R2cError) {
-    match error {
-        R2cError::Fft(_) => (),
-        R2cError::LocalR2c(_) => (),
-        R2cError::InvalidSpectrum => (),
-    }
-}
-
-#[allow(dead_code)]
 fn exhaustive_r2rerror(error: R2rError) {
     match error {
         R2rError::Fft(_) => (),
         R2rError::LocalR2r(_) => (),
-    }
-}
-
-#[allow(dead_code)]
-fn exhaustive_mixederror(error: MixedError) {
-    match error {
-        MixedError::Fft(_) => (),
-        MixedError::LocalC2c(_) => (),
-        MixedError::LocalR2r(_) => (),
-        MixedError::LocalR2c(_) => (),
-        MixedError::InvalidGraph => (),
-        MixedError::InvalidSpectrum => (),
     }
 }
 
@@ -98,28 +75,6 @@ fn only_overlap_methods_use_the_additive_error() {
             let _: Call<P, $dst, $src, W, (), FftOverlapError<$error>> = P::backward_with_overlap;
         }};
     }
-    check!(
-        C2cPlan,
-        C2cOutOfPlaceWorkspace,
-        Complex<f64>,
-        Complex<f64>,
-        FftError
-    );
-    check!(R2cPlan, R2cWorkspace, f64, Complex<f64>, R2cError);
     check!(R2rPlan, R2rWorkspace, f64, f64, R2rError);
     check!(DhtPlan, R2rWorkspace, f64, f64, R2rError);
-    check!(
-        MixedC2cPlan,
-        MixedC2cWorkspace,
-        Complex<f64>,
-        Complex<f64>,
-        MixedError
-    );
-    check!(
-        MixedR2cPlan,
-        MixedR2cWorkspace,
-        f64,
-        Complex<f64>,
-        MixedError
-    );
 }

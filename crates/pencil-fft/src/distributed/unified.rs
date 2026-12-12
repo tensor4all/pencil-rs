@@ -25,17 +25,13 @@ use tenferro_tensor::{
 use thiserror::Error;
 
 use super::{
-    C2cStageTransition, C2cTransition, DistributedLayout, FftError, TransformTiming,
-    TransposeMethod, agree_execution_descriptor_ref, agree_header, agree_result,
-    build_c2c_route_ordered, build_transitions, collective_descriptor, collective_valid,
-    execute_transition_timed, initialized_vec, pencil_columns, record_fft_timing,
-    registered_pencils, zero_complex,
+    DistributedLayout, FftError, StageTransition, TransformTiming, Transition, TransposeMethod,
+    agree_execution_descriptor_ref, agree_header, agree_result, build_route_ordered,
+    build_transitions, collective_descriptor, collective_valid, execute_transition_timed,
+    initialized_vec, pencil_columns, record_fft_timing, registered_pencils, zero_complex,
 };
 use crate::{Complex, FftReal};
 
-// Collective operation words. They start above the highest word the legacy
-// plans use (132) so a mixed-API collective on one communicator is rejected by
-// the five-word header instead of being misread.
 const OPERATION_PLAN: u64 = 138;
 const OPERATION_PREPARE: u64 = 139;
 const OPERATION_FORWARD: u32 = 140;
@@ -491,8 +487,8 @@ impl LocalExec {
 /// every transition between stages is complex.
 struct UnifiedCore<const N: usize, const M: usize> {
     stages: Box<[UnifiedStage<N, M>]>,
-    initial_transition: C2cStageTransition<N, M>,
-    transitions: Box<[C2cStageTransition<N, M>]>,
+    initial_transition: StageTransition<N, M>,
+    transitions: Box<[StageTransition<N, M>]>,
     real: Option<RealBoundary<N, M>>,
     extra_shape: ExtraShape,
     fft: Option<FftLocal>,
@@ -672,7 +668,7 @@ pub struct MpiFftWorkspace<T, const N: usize, const M: usize, R = T> {
     /// boundary stage.
     staging: Option<RealStaging<R, N, M>>,
     /// The `InvalidSpectrum` statistics buffers of a real plan.
-    spectrum: Option<super::EndpointStatistics>,
+    spectrum: Option<spectrum::EndpointStatistics>,
 }
 
 /// The real layouts and transpose buffers of an R2C initial transition.
@@ -1062,7 +1058,7 @@ type Warm<'a, const N: usize, const M: usize> = &'a dyn Fn(
 struct RouteParts<const N: usize, const M: usize> {
     /// The stages in construction order. Every `output` is the stage's
     /// complex layout; the `source` of stage 0 is the canonical input.
-    route: super::C2cRouteCandidate<N, M>,
+    route: super::RouteCandidate<N, M>,
     /// Where the initial transition moves the canonical input: the real side
     /// of the boundary for an R2C plan, and stage 0's layout otherwise.
     initial_target: Arc<Pencil<N, M>>,
@@ -1070,7 +1066,7 @@ struct RouteParts<const N: usize, const M: usize> {
     real_pencil: Option<Arc<Pencil<N, M>>>,
 }
 
-/// Builds the route of one family with the legacy ordered route builder.
+/// Builds the ordered route of one family.
 ///
 /// A complex plan visits the selected axes in ascending order. An R2C plan
 /// localizes the real axis first on the real shape, then builds the same
@@ -1099,8 +1095,7 @@ fn build_route<const N: usize, const M: usize>(
     }) = request.boundary()
     else {
         let axes: Vec<usize> = transverse(None).collect();
-        let route =
-            build_c2c_route_ordered(Ok(input), topology, global_shape, &axes, permute_dims)?;
+        let route = build_route_ordered(Ok(input), topology, global_shape, &axes, permute_dims)?;
         let initial_target = Arc::clone(&route.stages[0].output);
         return Ok(RouteParts {
             route,
@@ -1115,7 +1110,7 @@ fn build_route<const N: usize, const M: usize>(
                 .collect();
             let mut complex_shape = global_shape;
             complex_shape[axis] = n / 2 + 1;
-            let real_route = build_c2c_route_ordered(
+            let real_route = build_route_ordered(
                 Ok(Arc::clone(&input)),
                 topology,
                 global_shape,
@@ -1124,13 +1119,8 @@ fn build_route<const N: usize, const M: usize>(
             )?;
             let complex_input =
                 Pencil::new_default(Arc::clone(topology), complex_shape).map_err(FftError::Pencil);
-            let complex_route = build_c2c_route_ordered(
-                complex_input,
-                topology,
-                complex_shape,
-                &axes,
-                permute_dims,
-            )?;
+            let complex_route =
+                build_route_ordered(complex_input, topology, complex_shape, &axes, permute_dims)?;
             // Stage 0 reads the real input after the real initial transition;
             // every later stage and transition is the complex route's.
             let mut stages = complex_route.stages.into_vec();
@@ -1139,7 +1129,7 @@ fn build_route<const N: usize, const M: usize>(
             distributed[0] = real_route.distributed[0];
             let real_pencil = Arc::clone(&real_route.stages[0].output);
             Ok(RouteParts {
-                route: super::C2cRouteCandidate {
+                route: super::RouteCandidate {
                     stages: stages.into_boxed_slice(),
                     distributed: distributed.into_boxed_slice(),
                 },
@@ -1153,7 +1143,7 @@ fn build_route<const N: usize, const M: usize>(
                 .chain(std::iter::once(axis))
                 .collect();
             let route =
-                build_c2c_route_ordered(Ok(input), topology, global_shape, &axes, permute_dims)?;
+                build_route_ordered(Ok(input), topology, global_shape, &axes, permute_dims)?;
             let boundary = &route.stages[route.stages.len() - 1].output;
             let mut real_shape = global_shape;
             real_shape[axis] = n;
@@ -1785,7 +1775,7 @@ impl<const N: usize> StageOutcome<N> {
 /// Runs one route transition, recording it in `slot` when it has one.
 fn run_transition<T: Equivalence + Copy + Clone, const N: usize, const M: usize>(
     outcome: &mut StageOutcome<N>,
-    transition: &C2cTransition<N, M>,
+    transition: &Transition<N, M>,
     intermediate: &mut ManyPencilArray<T, N, M>,
     workspace: &mut TransposeWorkspace<T>,
     slot: Option<usize>,
@@ -1827,7 +1817,7 @@ fn map_overlap(overlap: OverlapError<Infallible>) -> MpiFftError {
 /// closing agreement still carries that rank's own error.
 fn run_transition_and_stage<T, const N: usize, const M: usize>(
     outcome: &mut StageOutcome<N>,
-    transition: &C2cTransition<N, M>,
+    transition: &Transition<N, M>,
     intermediate: &mut ManyPencilArray<T, N, M>,
     workspace: &mut TransposeWorkspace<T>,
     transition_slot: Option<usize>,
@@ -1838,7 +1828,7 @@ where
     T: Equivalence + Copy + Clone,
 {
     let overlapped = match (outcome.overlap, transition) {
-        (true, C2cTransition::PointToPoint(plan)) => Some(plan),
+        (true, Transition::PointToPoint(plan)) => Some(plan),
         _ => None,
     };
     let Some(plan) = overlapped else {
@@ -1935,6 +1925,7 @@ mod r2r_stage;
 mod real;
 mod real_same;
 mod same_type;
+mod spectrum;
 
 #[cfg(test)]
 #[path = "unified/tests.rs"]

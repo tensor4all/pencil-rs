@@ -37,13 +37,14 @@ impl From<FftError> for FftOverlapError<R2rError> {
 }
 
 use super::{
-    AxisSelection, C2cStageTransition, Direction, DistributedLayout, FftError, FftOverlapError,
-    INVALID_WORD, OPERATION_R2R_BACKWARD, OPERATION_R2R_BACKWARD_IN_PLACE, OPERATION_R2R_FORWARD,
+    AxisSelection, Direction, DistributedLayout, FftError, FftOverlapError, INVALID_WORD,
+    OPERATION_R2R_BACKWARD, OPERATION_R2R_BACKWARD_IN_PLACE, OPERATION_R2R_FORWARD,
     OPERATION_R2R_FORWARD_IN_PLACE, OPERATION_R2R_INVERSE, OPERATION_R2R_INVERSE_IN_PLACE,
-    R2rError, TransformTiming, TransposeMethod, agree_execution_descriptor_ref, agree_header,
-    agree_result, allocate_r2r_workspace_buffers, build_transitions, collective_descriptor,
-    collective_valid, descriptor_len, execute_transition, execute_transition_timed,
-    map_array_allocation, registered_pencils, validate_workspace_lengths_values,
+    R2rError, StageTransition, TransformTiming, TransposeMethod, agree_execution_descriptor_ref,
+    agree_header, agree_result, allocate_r2r_workspace_buffers, build_transitions,
+    collective_descriptor, collective_valid, descriptor_len, execute_transition,
+    execute_transition_timed, map_array_allocation, registered_pencils,
+    validate_workspace_lengths_values,
 };
 #[cfg(feature = "fftw")]
 use crate::PlanOptions;
@@ -878,9 +879,9 @@ struct R2rStage<T: R2rScalar, const N: usize, const M: usize> {
 #[derive(Debug)]
 struct R2rCore<T: R2rScalar, const N: usize, const M: usize> {
     stages: Box<[R2rStage<T, N, M>]>,
-    initial_transition: C2cStageTransition<N, M>,
+    initial_transition: StageTransition<N, M>,
     canonical_input: Arc<Pencil<N, M>>,
-    transitions: Box<[C2cStageTransition<N, M>]>,
+    transitions: Box<[StageTransition<N, M>]>,
     extra_shape: ExtraShape,
     kinds: [Option<R2rKind>; N],
     active_stage_count: usize,
@@ -1541,7 +1542,7 @@ where
         let descriptor = collective_descriptor(communicator, descriptor, expected_len)?;
         let input = agree_result(
             communicator,
-            super::validate_c2c_input(input, &topology, global_shape),
+            super::validate_route_input(input, &topology, global_shape),
         )?;
         agree_result(communicator, validate_kinds(global_shape, kinds))?;
         let selection =
@@ -1549,7 +1550,7 @@ where
                 .map_err(|_| BackendInitError::Local(R2rError::Fft(FftError::InvalidDimensions)))?;
         let route = agree_result(
             communicator,
-            super::build_c2c_route(
+            super::build_route(
                 Ok(Arc::clone(&input)),
                 &topology,
                 global_shape,
@@ -1894,12 +1895,14 @@ fn execute_r2r_overlap<T: R2rScalar + Equivalence, const N: usize, const M: usiz
         || preflight(direction, source, destination, workspace),
     )
     .map_err(FftOverlapError::Operation)?;
-    super::agree_overlap_supported(
-        communicator,
-        Some(&core.initial_transition),
-        &core.transitions,
-        super::OverlapCheck::BothDirections,
-    )?;
+    let supported = core.initial_transition.supports_overlap()
+        && core
+            .transitions
+            .iter()
+            .all(StageTransition::supports_overlap);
+    if !collective_valid(communicator, supported) {
+        return Err(FftOverlapError::UnsupportedTransport);
+    }
     match direction {
         Direction::Forward => execute_r2r_forward_overlap(core, source, destination, workspace),
         Direction::Inverse => {
@@ -1935,6 +1938,8 @@ where
     ) -> Result<(), R2rError>,
 {
     array.state = super::R2rState::Poisoned;
+    #[cfg(test)]
+    super::collections::inject_in_place_failure()?;
     let result = body(array, workspace);
     if result.is_ok() {
         array.state = target;
@@ -1955,7 +1960,7 @@ fn validate_kinds<const N: usize>(
 }
 
 fn prepare_r2r_stages_backend<T: R2rScalar, const N: usize, const M: usize>(
-    route: &super::C2cRouteCandidate<N, M>,
+    route: &super::RouteCandidate<N, M>,
     global_shape: [usize; N],
     kinds: [Option<AxisR2rKind>; N],
     backend: super::BackendChoice,
@@ -2077,9 +2082,9 @@ fn execute_r2r_forward_overlap<T: R2rScalar + Equivalence, const N: usize, const
         })
         .map_err(map_overwrite_error)?;
     match &core.initial_transition.forward {
-        super::C2cTransition::PointToPoint(plan) => {
+        super::Transition::PointToPoint(plan) => {
             let callback = |data: &mut [T]| {
-                execute_strided_local_forward_in_place::<_, R2rError, _, _>(
+                execute_strided_local_forward_in_place(
                     &stage.local,
                     stage.output.as_ref(),
                     stage.axis,
@@ -2102,7 +2107,7 @@ fn execute_r2r_forward_overlap<T: R2rScalar + Equivalence, const N: usize, const
                 &mut workspace.intermediate,
                 &mut workspace.transpose,
             )?;
-            execute_strided_local_forward_in_place::<_, R2rError, _, _>(
+            execute_strided_local_forward_in_place(
                 &stage.local,
                 stage.output.as_ref(),
                 stage.axis,
@@ -2119,13 +2124,13 @@ fn execute_r2r_forward_overlap<T: R2rScalar + Equivalence, const N: usize, const
     }
     for (index, transition) in core.transitions.iter().enumerate() {
         let stage = &core.stages[index + 1];
-        let super::C2cTransition::PointToPoint(plan) = &transition.forward else {
+        let super::Transition::PointToPoint(plan) = &transition.forward else {
             execute_transition(
                 &transition.forward,
                 &mut workspace.intermediate,
                 &mut workspace.transpose,
             )?;
-            execute_strided_local_forward_in_place::<_, R2rError, _, _>(
+            execute_strided_local_forward_in_place(
                 &stage.local,
                 stage.output.as_ref(),
                 stage.axis,
@@ -2141,7 +2146,7 @@ fn execute_r2r_forward_overlap<T: R2rScalar + Equivalence, const N: usize, const
             continue;
         };
         let callback = |data: &mut [T]| {
-            execute_strided_local_forward_in_place::<_, R2rError, _, _>(
+            execute_strided_local_forward_in_place(
                 &stage.local,
                 stage.output.as_ref(),
                 stage.axis,
@@ -2182,7 +2187,7 @@ fn execute_r2r_reverse_overlap<T: R2rScalar + Equivalence, const N: usize, const
     workspace
         .intermediate
         .overwrite_with(stage.output.as_ref(), |mut target| {
-            execute_strided_local_reverse::<_, R2rError, _, _>(
+            execute_strided_local_reverse(
                 &stage.local,
                 stage.input.as_ref(),
                 stage.axis,
@@ -2197,13 +2202,13 @@ fn execute_r2r_reverse_overlap<T: R2rScalar + Equivalence, const N: usize, const
         .map_err(map_overwrite_error)?;
     for (index, transition) in core.transitions.iter().enumerate().rev() {
         let stage = &core.stages[index];
-        let super::C2cTransition::PointToPoint(plan) = &transition.backward else {
+        let super::Transition::PointToPoint(plan) = &transition.backward else {
             execute_transition(
                 &transition.backward,
                 &mut workspace.intermediate,
                 &mut workspace.transpose,
             )?;
-            execute_strided_local_reverse_in_place::<_, R2rError, _, _>(
+            execute_strided_local_reverse_in_place(
                 &stage.local,
                 stage.input.as_ref(),
                 stage.axis,
@@ -2220,7 +2225,7 @@ fn execute_r2r_reverse_overlap<T: R2rScalar + Equivalence, const N: usize, const
             continue;
         };
         let callback = |data: &mut [T]| {
-            execute_strided_local_reverse_in_place::<_, R2rError, _, _>(
+            execute_strided_local_reverse_in_place(
                 &stage.local,
                 stage.input.as_ref(),
                 stage.axis,
@@ -2587,10 +2592,7 @@ fn strided_r2r_line_len<T: R2rScalar, const N: usize, const M: usize>(
     Ok(required)
 }
 
-fn identity_forward<T: R2rScalar, E: From<FftError>>(
-    source: &[T],
-    destination: &mut [T],
-) -> Result<(), E> {
+fn identity_forward<T: R2rScalar>(source: &[T], destination: &mut [T]) -> Result<(), R2rError> {
     if source.len() != destination.len() {
         return Err(FftError::PreparationFailed.into());
     }
@@ -2599,7 +2601,7 @@ fn identity_forward<T: R2rScalar, E: From<FftError>>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn execute_strided_local_forward<T, E, const N: usize, const M: usize>(
+fn execute_strided_local_forward<T, const N: usize, const M: usize>(
     local: &R2rLocal<T>,
     pencil: &Pencil<N, M>,
     axis: usize,
@@ -2608,10 +2610,9 @@ pub(super) fn execute_strided_local_forward<T, E, const N: usize, const M: usize
     embedding_line: &mut [Complex<T::Real>],
     fft_scratch: &mut [Complex<T::Real>],
     line_buffer: &mut [T],
-) -> Result<(), E>
+) -> Result<(), R2rError>
 where
     T: R2rScalar,
-    E: From<FftError> + From<LocalR2rError>,
 {
     if matches!(local, R2rLocal::Identity) {
         return identity_forward(source, destination);
@@ -2628,7 +2629,7 @@ where
             }
             R2rLocal::Identity => unreachable!("identity handled above"),
         }
-        .map_err(E::from);
+        .map_err(R2rError::from);
     }
     if line_buffer.len() < line_len {
         return Err(FftError::WorkspaceTooSmall {
@@ -2638,7 +2639,7 @@ where
         }
         .into());
     }
-    let count = super::strided_line_count(source.len(), line_len, stride)?;
+    let count = super::strided_line_count::<R2rError>(source.len(), line_len, stride)?;
     if destination.len() != source.len() {
         return Err(FftError::PreparationFailed.into());
     }
@@ -2652,7 +2653,7 @@ where
             }
             R2rLocal::Identity => unreachable!("identity handled above"),
         }
-        .map_err(E::from);
+        .map_err(R2rError::from);
     }
     super::for_each_strided_line(
         source,
@@ -2669,13 +2670,13 @@ where
                 R2rLocal::Hartley(plan) => plan.forward_in_place(line, embedding_line, fft_scratch),
                 R2rLocal::Identity => unreachable!("identity handled above"),
             }
-            .map_err(E::from)
+            .map_err(R2rError::from)
         },
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn execute_strided_local_forward_in_place<T, E, const N: usize, const M: usize>(
+fn execute_strided_local_forward_in_place<T, const N: usize, const M: usize>(
     local: &R2rLocal<T>,
     pencil: &Pencil<N, M>,
     axis: usize,
@@ -2683,10 +2684,9 @@ pub(super) fn execute_strided_local_forward_in_place<T, E, const N: usize, const
     embedding_line: &mut [Complex<T::Real>],
     fft_scratch: &mut [Complex<T::Real>],
     line_buffer: &mut [T],
-) -> Result<(), E>
+) -> Result<(), R2rError>
 where
     T: R2rScalar,
-    E: From<FftError> + From<LocalR2rError>,
 {
     if matches!(local, R2rLocal::Identity) {
         return Ok(());
@@ -2699,7 +2699,7 @@ where
             R2rLocal::Hartley(plan) => plan.forward_in_place(data, embedding_line, fft_scratch),
             R2rLocal::Identity => unreachable!("identity handled above"),
         }
-        .map_err(E::from);
+        .map_err(R2rError::from);
     }
     if line_buffer.len() < line_len {
         return Err(FftError::WorkspaceTooSmall {
@@ -2709,14 +2709,14 @@ where
         }
         .into());
     }
-    let count = super::strided_line_count(data.len(), line_len, stride)?;
+    let count = super::strided_line_count::<R2rError>(data.len(), line_len, stride)?;
     if data.is_empty() {
         return match local {
             R2rLocal::Transform(plan) => plan.forward_in_place(data, embedding_line, fft_scratch),
             R2rLocal::Hartley(plan) => plan.forward_in_place(data, embedding_line, fft_scratch),
             R2rLocal::Identity => unreachable!("identity handled above"),
         }
-        .map_err(E::from);
+        .map_err(R2rError::from);
     }
     super::for_each_strided_line_in_place(data, line_buffer, count, line_len, stride, |line| {
         match local {
@@ -2724,12 +2724,12 @@ where
             R2rLocal::Hartley(plan) => plan.forward_in_place(line, embedding_line, fft_scratch),
             R2rLocal::Identity => unreachable!("identity handled above"),
         }
-        .map_err(E::from)
+        .map_err(R2rError::from)
     })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn execute_strided_local_reverse<T, E, const N: usize, const M: usize>(
+fn execute_strided_local_reverse<T, const N: usize, const M: usize>(
     local: &R2rLocal<T>,
     pencil: &Pencil<N, M>,
     axis: usize,
@@ -2739,10 +2739,9 @@ pub(super) fn execute_strided_local_reverse<T, E, const N: usize, const M: usize
     fft_scratch: &mut [Complex<T::Real>],
     line_buffer: &mut [T],
     normalize: bool,
-) -> Result<(), E>
+) -> Result<(), R2rError>
 where
     T: R2rScalar,
-    E: From<FftError> + From<LocalR2rError>,
 {
     if matches!(local, R2rLocal::Identity) {
         return identity_forward(source, destination);
@@ -2765,7 +2764,7 @@ where
             }
             R2rLocal::Identity => unreachable!("identity handled above"),
         }
-        .map_err(E::from);
+        .map_err(R2rError::from);
     }
     if line_buffer.len() < line_len {
         return Err(FftError::WorkspaceTooSmall {
@@ -2775,7 +2774,7 @@ where
         }
         .into());
     }
-    let count = super::strided_line_count(source.len(), line_len, stride)?;
+    let count = super::strided_line_count::<R2rError>(source.len(), line_len, stride)?;
     if destination.len() != source.len() {
         return Err(FftError::PreparationFailed.into());
     }
@@ -2795,7 +2794,7 @@ where
             }
             R2rLocal::Identity => unreachable!("identity handled above"),
         }
-        .map_err(E::from);
+        .map_err(R2rError::from);
     }
     super::for_each_strided_line(
         source,
@@ -2820,13 +2819,13 @@ where
                 }
                 R2rLocal::Identity => unreachable!("identity handled above"),
             }
-            .map_err(E::from)
+            .map_err(R2rError::from)
         },
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn execute_strided_local_reverse_in_place<T, E, const N: usize, const M: usize>(
+fn execute_strided_local_reverse_in_place<T, const N: usize, const M: usize>(
     local: &R2rLocal<T>,
     pencil: &Pencil<N, M>,
     axis: usize,
@@ -2835,10 +2834,9 @@ pub(super) fn execute_strided_local_reverse_in_place<T, E, const N: usize, const
     fft_scratch: &mut [Complex<T::Real>],
     line_buffer: &mut [T],
     normalize: bool,
-) -> Result<(), E>
+) -> Result<(), R2rError>
 where
     T: R2rScalar,
-    E: From<FftError> + From<LocalR2rError>,
 {
     if matches!(local, R2rLocal::Identity) {
         return Ok(());
@@ -2857,7 +2855,7 @@ where
             R2rLocal::Hartley(plan) => plan.backward_in_place(data, embedding_line, fft_scratch),
             R2rLocal::Identity => unreachable!("identity handled above"),
         }
-        .map_err(E::from);
+        .map_err(R2rError::from);
     }
     if line_buffer.len() < line_len {
         return Err(FftError::WorkspaceTooSmall {
@@ -2867,7 +2865,7 @@ where
         }
         .into());
     }
-    let count = super::strided_line_count(data.len(), line_len, stride)?;
+    let count = super::strided_line_count::<R2rError>(data.len(), line_len, stride)?;
     if data.is_empty() {
         return match local {
             R2rLocal::Transform(plan) if normalize => {
@@ -2880,7 +2878,7 @@ where
             R2rLocal::Hartley(plan) => plan.backward_in_place(data, embedding_line, fft_scratch),
             R2rLocal::Identity => unreachable!("identity handled above"),
         }
-        .map_err(E::from);
+        .map_err(R2rError::from);
     }
     super::for_each_strided_line_in_place(data, line_buffer, count, line_len, stride, |line| {
         match local {
@@ -2894,7 +2892,7 @@ where
             R2rLocal::Hartley(plan) => plan.backward_in_place(line, embedding_line, fft_scratch),
             R2rLocal::Identity => unreachable!("identity handled above"),
         }
-        .map_err(E::from)
+        .map_err(R2rError::from)
     })
 }
 
@@ -2912,7 +2910,7 @@ fn execute_local_forward_timed<T: R2rScalar, const N: usize, const M: usize>(
     index: usize,
 ) -> Result<(), R2rError> {
     let started = Instant::now();
-    let result = execute_strided_local_forward::<_, R2rError, _, _>(
+    let result = execute_strided_local_forward(
         local,
         pencil,
         axis,
@@ -2939,9 +2937,8 @@ fn execute_local_forward_in_place_timed<T: R2rScalar, const N: usize, const M: u
     index: usize,
 ) -> Result<(), R2rError> {
     let started = Instant::now();
-    let result = execute_strided_local_forward_in_place::<_, R2rError, _, _>(
-        local, pencil, axis, data, embedding, scratch, line,
-    );
+    let result =
+        execute_strided_local_forward_in_place(local, pencil, axis, data, embedding, scratch, line);
     super::record_fft_timing(report, index, started);
     result
 }
@@ -2961,7 +2958,7 @@ fn execute_local_reverse_timed<T: R2rScalar, const N: usize, const M: usize>(
     index: usize,
 ) -> Result<(), R2rError> {
     let started = Instant::now();
-    let result = execute_strided_local_reverse::<_, R2rError, _, _>(
+    let result = execute_strided_local_reverse(
         local,
         pencil,
         axis,
@@ -2990,7 +2987,7 @@ fn execute_local_reverse_in_place_timed<T: R2rScalar, const N: usize, const M: u
     index: usize,
 ) -> Result<(), R2rError> {
     let started = Instant::now();
-    let result = execute_strided_local_reverse_in_place::<_, R2rError, _, _>(
+    let result = execute_strided_local_reverse_in_place(
         local, pencil, axis, data, embedding, scratch, line, normalize,
     );
     super::record_fft_timing(report, index, started);
