@@ -281,9 +281,43 @@ fn check_wire_protocol_source(collectives: &str, failures: &mut Vec<String>) {
         failures.push("#266: fixed header must exchange 10 complemented u64 words by MAX".into());
     }
 
-    let gather: String = function_body(collectives, "gather_layout")
+    let gather = function_body(collectives, "gather_layout")
         .split_whitespace()
-        .collect();
+        .collect::<String>()
+        .replace(",)", ")");
+    let steps = [
+        "prepare_layout::<",
+        "collective_valid(communicator,root_valid)",
+        "collective_valid(communicator,false)",
+        "collective_valid(communicator,metadata_ok)",
+        "collective_valid(communicator,count_ok)",
+        "all_reduce_into(&local_count,&mutmaximum_count,SystemOperation::max())",
+        "all_reduce_into(&local_first,&mutfirst_nonempty,SystemOperation::min())",
+        "letmetadata_consistent=",
+        "ifmetadata_consistent&&rank==root{",
+        "collective_valid(communicator,metadata_consistent&&allocation_error.is_none())",
+        "communicator.duplicate()",
+    ];
+    let mut rest = gather.as_str();
+    for step in steps {
+        let Some((before, after)) = rest.split_once(step) else {
+            failures.push(format!("#266: missing or out-of-order gather step: {step}"));
+            break;
+        };
+        if step.contains("metadata_consistent&&")
+            && (before.contains("communicator.") || before.contains("agree_preflight("))
+        {
+            failures.push("#266: communication before final gather agreement".into());
+        }
+        rest = after;
+    }
+    if occurrences(&gather, "collective_valid(") != 5
+        || occurrences(&gather, ".all_reduce_into(") != 2
+        || occurrences(&gather, "?") != 1
+        || !gather.contains("type_name::<()>())?;")
+    {
+        failures.push("#266: gather must agree local errors before its next collective".into());
+    }
     let gather_messages = [
         "gather_communicator.process_at_rank(root_rank).send_with_tag(seed,GATHER_SEED_TAG)",
         concat!(
@@ -322,6 +356,18 @@ fn array_refactor_contracts() {
     let size = usize::try_from(world.size()).expect("world size fits");
     let topology = MpiTopology::<1>::new(&world, [size]).expect("topology");
     let mut failures: Vec<String> = Vec::new();
+
+    // With more than one rank, floor partitioning puts the only point on the last rank.
+    let singleton = Pencil::<2, 1>::new(Arc::clone(&topology), [1, 1], [0]).unwrap();
+    let sparse = PencilArray::from_elem(singleton, ExtraShape::scalar(), 17_i32).unwrap();
+    let gathered = sparse.gather(0);
+    if sparse.is_empty() != (world.rank() != world.size() - 1)
+        || gathered != Ok((world.rank() == 0).then(|| vec![17]))
+    {
+        failures.push(format!(
+            "#266: gathering a singleton to rank zero: {gathered:?}"
+        ));
+    }
 
     let pencil = Pencil::<2, 1>::new_permuted(
         Arc::clone(&topology),

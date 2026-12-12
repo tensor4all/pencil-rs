@@ -2651,7 +2651,9 @@ where
         }
         unreachable!("zero-sized gather type agreement returned success")
     }
-    let root_rank = root_rank.expect("collective root validation succeeded");
+    let (root, root_rank) = parsed_root
+        .zip(root_rank)
+        .expect("collective root validation succeeded");
     let metadata = build_gather_metadata(view, prepared.global_count);
     let metadata_ok = metadata.is_ok();
     if !collective_valid(communicator, metadata_ok) {
@@ -2661,39 +2663,30 @@ where
     }
     let metadata = metadata.expect("collective gather metadata validation succeeded");
 
-    let local_count = u64::try_from(view.len()).map_err(|_| CollectiveError::CountOverflow);
-    let count_ok = local_count.is_ok() && Count::try_from(view.len()).is_ok();
+    let rank = usize::try_from(communicator.rank()).ok();
+    let local_first =
+        if view.is_empty() { Some(size) } else { rank }.and_then(|value| u64::try_from(value).ok());
+    let local = rank.zip(u64::try_from(view.len()).ok()).zip(local_first);
+    let count_ok = local.is_some() && Count::try_from(view.len()).is_ok();
     if !collective_valid(communicator, count_ok) {
-        return Err(
-            if local_count.is_err() || Count::try_from(view.len()).is_err() {
-                CollectiveError::CountOverflow
-            } else {
-                CollectiveError::CollectivePreconditionFailed
-            },
-        );
+        return Err(if count_ok {
+            CollectiveError::CollectivePreconditionFailed
+        } else {
+            CollectiveError::CountOverflow
+        });
     }
-    let local_count = local_count.expect("collective local count validation succeeded");
+    let ((rank, local_count), local_first) = local.expect("collective count validation succeeded");
     let mut maximum_count = 0u64;
     communicator.all_reduce_into(&local_count, &mut maximum_count, SystemOperation::max());
-    let local_first = if local_count == 0 {
-        u64::try_from(size).map_err(|_| CollectiveError::CountOverflow)?
-    } else {
-        u64::try_from(communicator.rank()).map_err(|_| CollectiveError::CountOverflow)?
-    };
     let mut first_nonempty = 0u64;
     communicator.all_reduce_into(&local_first, &mut first_nonempty, SystemOperation::min());
-    if usize::try_from(maximum_count).ok() != Some(metadata.maximum_count)
-        || usize::try_from(first_nonempty).ok() != Some(metadata.first_nonempty)
-    {
-        if !collective_valid(communicator, false) {
-            return Err(CollectiveError::CollectivePreconditionFailed);
-        }
-        unreachable!("gather metadata and scalar count agreements diverged")
-    }
-
+    // The shared layout determines every block count. Even a local discrepancy
+    // must reach the same final agreement as a failed root allocation.
+    let metadata_consistent = usize::try_from(maximum_count).ok() == Some(metadata.maximum_count)
+        && usize::try_from(first_nonempty).ok() == Some(metadata.first_nonempty);
     let mut root_buffers = None;
     let mut allocation_error = None;
-    if communicator.rank() == root_rank {
+    if metadata_consistent && rank == root {
         let mut global = Vec::new();
         if global.try_reserve_exact(prepared.global_count).is_err() {
             allocation_error = Some(CollectiveError::AllocationFailed {
@@ -2710,13 +2703,14 @@ where
             }
         }
     }
-    if !collective_valid(communicator, allocation_error.is_none()) {
+    if !collective_valid(
+        communicator,
+        metadata_consistent && allocation_error.is_none(),
+    ) {
         return Err(allocation_error.unwrap_or(CollectiveError::CollectivePreconditionFailed));
     }
 
     let gather_communicator = communicator.duplicate();
-    let rank = usize::try_from(communicator.rank()).map_err(|_| CollectiveError::CountOverflow)?;
-    let root = usize::try_from(root_rank).map_err(|_| CollectiveError::CountOverflow)?;
     if prepared.global_count != 0
         && metadata.first_nonempty != root
         && rank == metadata.first_nonempty
