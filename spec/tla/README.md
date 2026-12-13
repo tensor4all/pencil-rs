@@ -45,7 +45,8 @@ Invariants and state machine transitions are defined directly in
 
 ## Running TLC
 
-Requires Java and `tla2tools.jar` (CI pins `v1.8.0`):
+Requires Java and `tla2tools.jar`. CI pins the
+[stable v1.7.4 release](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4).
 
 ```sh
 ./verify_tla.sh /path/to/tla2tools.jar
