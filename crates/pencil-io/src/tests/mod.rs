@@ -383,23 +383,7 @@ fn session_and_named_write_errors_keep_pre_marker_primary_and_reads_are_atomic()
 mod support {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mod.rs"));
 }
-use support::{cleanup_owned_temp_dir, owned_temp_dir};
-
-fn root_status<C, F>(world: &C, operation: F)
-where
-    C: CommunicatorCollectives,
-    F: FnOnce() -> Result<(), String>,
-{
-    let result = if world.rank() == 0 {
-        operation()
-    } else {
-        Ok(())
-    };
-    let local_ok = i32::from(result.is_ok());
-    let mut all_ok = 0;
-    world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
-    assert_eq!(all_ok, 1, "root test setup failed: {:?}", result.err());
-}
+use support::{cleanup_owned_temp_dir, owned_temp_dir, reset_file, root_status};
 
 use super::{CollectionIoError, NamedIoError};
 
@@ -452,12 +436,15 @@ fn assert_members_unchanged(members: &[PencilArray<i32, 2, 2>], before: &[Vec<i3
     }
 }
 
-fn reset(path: &Path) -> Result<(), String> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.to_string()),
-    }
+fn keeps_errhandler<T>(comm: crate::ffi::MPI_Comm, operation: impl FnOnce() -> T) -> T {
+    let before = crate::ffi::test_comm_errhandler_token(comm).unwrap();
+    let result = operation();
+    assert_eq!(
+        before,
+        crate::ffi::test_comm_errhandler_token(comm).unwrap(),
+        "communicator error handler was replaced"
+    );
+    result
 }
 
 #[test]
@@ -519,35 +506,23 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
     ));
     crate::chunked::tests::cleanup_and_native_contracts(&world);
     let valid_path = directory.join("valid.pio");
-    root_status(&world, || reset(&valid_path));
-    world.barrier();
-    let handler_before =
-        crate::ffi::test_comm_errhandler_token(source.pencil().topology().communicator().as_raw())
-            .unwrap();
-    write_mpi(&valid_path, source.view()).unwrap();
-    let handler_after =
-        crate::ffi::test_comm_errhandler_token(source.pencil().topology().communicator().as_raw())
-            .unwrap();
-    assert_eq!(handler_before, handler_after);
+    reset_file(&world, &valid_path);
+    let source_comm = source.pencil().topology().communicator().as_raw();
+    keeps_errhandler(source_comm, || {
+        write_mpi(&valid_path, source.view()).unwrap()
+    });
     world.barrier();
 
     let reader_topology = MpiTopology::<2>::new(&world, [size, 1]).unwrap();
     let reader_pencil = Pencil::<2, 2>::new(reader_topology, [4, 5], [0, 1]).unwrap();
     let mut destination =
         PencilArray::from_elem(reader_pencil, ExtraShape::scalar(), -777i32).unwrap();
+    let dest_comm = destination.pencil().topology().communicator().as_raw();
     let before = destination.as_slice().to_vec();
-    let handler_before = crate::ffi::test_comm_errhandler_token(
-        destination.pencil().topology().communicator().as_raw(),
-    )
-    .unwrap();
-    let error =
+    let error = keeps_errhandler(dest_comm, || {
         crate::mpi_io::read_mpi_with_post_cleanup_failure(&valid_path, destination.view_mut())
-            .expect_err("synthetic post-cleanup read failure");
-    let handler_after = crate::ffi::test_comm_errhandler_token(
-        destination.pencil().topology().communicator().as_raw(),
-    )
-    .unwrap();
-    assert_eq!(handler_before, handler_after);
+            .expect_err("synthetic post-cleanup read failure")
+    });
     if world.rank() == 0 {
         assert!(matches!(
             error,
@@ -567,32 +542,18 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
     assert_eq!(destination.as_slice(), before.as_slice());
     world.barrier();
 
-    let handler_before = crate::ffi::test_comm_errhandler_token(
-        destination.pencil().topology().communicator().as_raw(),
-    )
-    .unwrap();
-    read_mpi(&valid_path, destination.view_mut()).unwrap();
-    let handler_after = crate::ffi::test_comm_errhandler_token(
-        destination.pencil().topology().communicator().as_raw(),
-    )
-    .unwrap();
-    assert_eq!(handler_before, handler_after);
+    keeps_errhandler(dest_comm, || {
+        read_mpi(&valid_path, destination.view_mut()).unwrap()
+    });
     assert_i32_values(&destination);
     world.barrier();
 
     let uncertain_path = directory.join("uncertain.pio");
-    root_status(&world, || reset(&uncertain_path));
-    world.barrier();
-    let handler_before =
-        crate::ffi::test_comm_errhandler_token(source.pencil().topology().communicator().as_raw())
-            .unwrap();
-    let error =
+    reset_file(&world, &uncertain_path);
+    let error = keeps_errhandler(source_comm, || {
         crate::mpi_io::write_mpi_with_postmarker_uncertainty(&uncertain_path, source.view())
-            .expect_err("synthetic post-marker uncertainty");
-    let handler_after =
-        crate::ffi::test_comm_errhandler_token(source.pencil().topology().communicator().as_raw())
-            .unwrap();
-    assert_eq!(handler_before, handler_after);
+            .expect_err("synthetic post-marker uncertainty")
+    });
     let local_ok = i32::from(if world.rank() == 0 {
         matches!(
             &error,
@@ -612,16 +573,9 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
     world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
     assert_eq!(all_ok, 1, "post-marker error was not preserved");
     world.barrier();
-    let handler_before = crate::ffi::test_comm_errhandler_token(
-        destination.pencil().topology().communicator().as_raw(),
-    )
-    .unwrap();
-    read_mpi(&uncertain_path, destination.view_mut()).unwrap();
-    let handler_after = crate::ffi::test_comm_errhandler_token(
-        destination.pencil().topology().communicator().as_raw(),
-    )
-    .unwrap();
-    assert_eq!(handler_before, handler_after);
+    keeps_errhandler(dest_comm, || {
+        read_mpi(&uncertain_path, destination.view_mut()).unwrap()
+    });
     assert_i32_values(&destination);
     world.barrier();
 
@@ -665,34 +619,16 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
         );
 
         let valid_path = directory.join("valid.h5");
-        root_status(&world, || reset(&valid_path));
-        world.barrier();
-        let handler_before = crate::ffi::test_comm_errhandler_token(
-            source.pencil().topology().communicator().as_raw(),
-        )
-        .unwrap();
-        write_hdf5(&valid_path, source.view()).unwrap();
-        let handler_after = crate::ffi::test_comm_errhandler_token(
-            source.pencil().topology().communicator().as_raw(),
-        )
-        .unwrap();
-        assert_eq!(handler_before, handler_after);
+        reset_file(&world, &valid_path);
+        keeps_errhandler(source_comm, || {
+            write_hdf5(&valid_path, source.view()).unwrap()
+        });
         world.barrier();
         let before = destination.as_slice().to_vec();
-        let handler_before = crate::ffi::test_comm_errhandler_token(
-            destination.pencil().topology().communicator().as_raw(),
-        )
-        .unwrap();
-        let error = crate::hdf5_io::read_hdf5_with_post_cleanup_failure(
-            &valid_path,
-            destination.view_mut(),
-        )
-        .expect_err("synthetic HDF5 post-cleanup read failure");
-        let handler_after = crate::ffi::test_comm_errhandler_token(
-            destination.pencil().topology().communicator().as_raw(),
-        )
-        .unwrap();
-        assert_eq!(handler_before, handler_after);
+        let error = keeps_errhandler(dest_comm, || {
+            crate::hdf5_io::read_hdf5_with_post_cleanup_failure(&valid_path, destination.view_mut())
+                .expect_err("synthetic HDF5 post-cleanup read failure")
+        });
         if world.rank() == 0 {
             assert!(matches!(
                 error,
@@ -711,34 +647,18 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
         }
         assert_eq!(destination.as_slice(), before.as_slice());
         world.barrier();
-        let handler_before = crate::ffi::test_comm_errhandler_token(
-            destination.pencil().topology().communicator().as_raw(),
-        )
-        .unwrap();
-        read_hdf5(&valid_path, destination.view_mut()).unwrap();
-        let handler_after = crate::ffi::test_comm_errhandler_token(
-            destination.pencil().topology().communicator().as_raw(),
-        )
-        .unwrap();
-        assert_eq!(handler_before, handler_after);
+        keeps_errhandler(dest_comm, || {
+            read_hdf5(&valid_path, destination.view_mut()).unwrap()
+        });
         assert_i32_values(&destination);
         world.barrier();
 
         let uncertain_path = directory.join("uncertain.h5");
-        root_status(&world, || reset(&uncertain_path));
-        world.barrier();
-        let handler_before = crate::ffi::test_comm_errhandler_token(
-            source.pencil().topology().communicator().as_raw(),
-        )
-        .unwrap();
-        let error =
+        reset_file(&world, &uncertain_path);
+        let error = keeps_errhandler(source_comm, || {
             crate::hdf5_io::write_hdf5_with_postmarker_uncertainty(&uncertain_path, source.view())
-                .expect_err("synthetic HDF5 post-marker uncertainty");
-        let handler_after = crate::ffi::test_comm_errhandler_token(
-            source.pencil().topology().communicator().as_raw(),
-        )
-        .unwrap();
-        assert_eq!(handler_before, handler_after);
+                .expect_err("synthetic HDF5 post-marker uncertainty")
+        });
         let local_ok = i32::from(if world.rank() == 0 {
             matches!(
                 &error,
@@ -758,16 +678,9 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
         world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
         assert_eq!(all_ok, 1, "HDF5 post-marker error was not preserved");
         world.barrier();
-        let handler_before = crate::ffi::test_comm_errhandler_token(
-            destination.pencil().topology().communicator().as_raw(),
-        )
-        .unwrap();
-        read_hdf5(&uncertain_path, destination.view_mut()).unwrap();
-        let handler_after = crate::ffi::test_comm_errhandler_token(
-            destination.pencil().topology().communicator().as_raw(),
-        )
-        .unwrap();
-        assert_eq!(handler_before, handler_after);
+        keeps_errhandler(dest_comm, || {
+            read_hdf5(&uncertain_path, destination.view_mut()).unwrap()
+        });
         assert_i32_values(&destination);
         world.barrier();
     }
@@ -775,35 +688,24 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
     #[cfg(feature = "parallel-hdf5")]
     {
         let named_path = directory.join("named-uncertain.h5");
-        root_status(&world, || reset(&named_path));
-        world.barrier();
+        reset_file(&world, &named_path);
         let result = crate::hdf5_io::write_named(&named_path, "A/温度", source.view(), true);
         assert!(
             result.is_err(),
             "named HDF5 uncertainty must propagate collectively"
         );
         let before = destination.as_slice().to_vec();
-        let handler_before = crate::ffi::test_comm_errhandler_token(
-            destination.pencil().topology().communicator().as_raw(),
-        )
-        .unwrap();
-        crate::hdf5_io::read_named(&named_path, "A/温度", destination.view_mut(), true)
-            .expect_err("named HDF5 post-cleanup failure");
+        keeps_errhandler(dest_comm, || {
+            crate::hdf5_io::read_named(&named_path, "A/温度", destination.view_mut(), true)
+                .expect_err("named HDF5 post-cleanup failure");
+        });
         assert_eq!(destination.as_slice(), before);
-        assert_eq!(
-            handler_before,
-            crate::ffi::test_comm_errhandler_token(
-                destination.pencil().topology().communicator().as_raw(),
-            )
-            .unwrap()
-        );
         super::read_hdf5_named(&named_path, "A/温度", destination.view_mut()).unwrap();
         assert_i32_values(&destination);
     }
 
     let named_path = directory.join("named-uncertain.pio");
-    root_status(&world, || reset(&named_path));
-    world.barrier();
+    reset_file(&world, &named_path);
     let named_error =
         crate::named_mpi::write_with_commit_uncertainty(&named_path, "A/温度", source.view())
             .expect_err("named post-marker uncertainty");
@@ -812,20 +714,11 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
         super::NamedIoError::Io(IoError::CommitUncertain { .. })
     ));
     let before = destination.as_slice().to_vec();
-    let handler_before = crate::ffi::test_comm_errhandler_token(
-        destination.pencil().topology().communicator().as_raw(),
-    )
-    .unwrap();
-    crate::named_mpi::read_with_cleanup_failure(&named_path, "A/温度", destination.view_mut())
-        .expect_err("named post-cleanup failure");
+    keeps_errhandler(dest_comm, || {
+        crate::named_mpi::read_with_cleanup_failure(&named_path, "A/温度", destination.view_mut())
+            .expect_err("named post-cleanup failure");
+    });
     assert_eq!(destination.as_slice(), before);
-    assert_eq!(
-        handler_before,
-        crate::ffi::test_comm_errhandler_token(
-            destination.pencil().topology().communicator().as_raw(),
-        )
-        .unwrap()
-    );
     super::read_mpi_named(&named_path, "A/温度", destination.view_mut()).unwrap();
     assert_i32_values(&destination);
 
@@ -1504,9 +1397,8 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
     {
         let legacy_target = directory.join("catalog-proof-legacy.h5");
         let named_target = directory.join("catalog-proof-named.h5");
-        root_status(&world, || reset(&legacy_target));
-        root_status(&world, || reset(&named_target));
-        world.barrier();
+        reset_file(&world, &legacy_target);
+        reset_file(&world, &named_target);
         super::write_hdf5(&legacy_target, source.view()).unwrap();
         super::write_hdf5_named(&named_target, "data", source.view()).unwrap();
         world.barrier();

@@ -595,24 +595,13 @@ fn normal_checks(rig: &Rig<'_>) {
 
     let injected_path = rig.directory.join("injected-normal-write.pio");
     reset_file(rig.world, &injected_path);
-    let (result, snapshot) = {
-        let probe = ProbeGuard::new(
-            PROBE_THRESHOLD,
-            (rig.world.rank() == 0).then_some(rig.boundary_bytes),
-        );
-        let result = crate::write_mpi(&injected_path, rig.boundary.view());
-        (result, probe.finish())
-    };
+    let (result, snapshot) = inject_boundary(rig, || {
+        crate::write_mpi(&injected_path, rig.boundary.view())
+    });
     assert_injected_allocation(rig, "normal write pack", &snapshot, rig.boundary_bytes);
     all_ranks(
         rig.world,
-        match (&result, rig.world.rank() == 0) {
-            (Err(IoError::AllocationFailed { requested }), true) => {
-                *requested == rig.boundary_bytes
-            }
-            (Err(IoError::CollectivePrecondition { .. }), false) => true,
-            _ => false,
-        },
+        injected_variant(rig, &result),
         "normal write pack failure variants",
     );
     all_ranks(
@@ -625,24 +614,13 @@ fn normal_checks(rig: &Rig<'_>) {
         PencilArray::from_elem(boundary_pencil, ExtraShape::scalar(), -7.0).unwrap();
     let before = destination.as_slice().to_vec();
     let payload_calls = crate::ffi::test_payload_calls();
-    let (result, snapshot) = {
-        let probe = ProbeGuard::new(
-            PROBE_THRESHOLD,
-            (rig.world.rank() == 0).then_some(rig.boundary_bytes),
-        );
-        let result = crate::read_mpi(&boundary_path, destination.view_mut());
-        (result, probe.finish())
-    };
+    let (result, snapshot) = inject_boundary(rig, || {
+        crate::read_mpi(&boundary_path, destination.view_mut())
+    });
     assert_injected_allocation(rig, "normal read staging", &snapshot, rig.boundary_bytes);
     all_ranks(
         rig.world,
-        match (&result, rig.world.rank() == 0) {
-            (Err(IoError::AllocationFailed { requested }), true) => {
-                *requested == rig.boundary_bytes
-            }
-            (Err(IoError::CollectivePrecondition { .. }), false) => true,
-            _ => false,
-        },
+        injected_variant(rig, &result),
         "normal read staging failure variants",
     );
     all_ranks(
@@ -657,13 +635,37 @@ fn normal_checks(rig: &Rig<'_>) {
     );
 }
 
-fn assert_injected_allocation(rig: &Rig<'_>, label: &str, snapshot: &Snapshot, bytes: usize) {
-    let local_ok = if rig.world.rank() == 0 {
+fn inject_boundary<T>(rig: &Rig<'_>, operation: impl FnOnce() -> T) -> (T, Snapshot) {
+    let probe = ProbeGuard::new(
+        PROBE_THRESHOLD,
+        (rig.world.rank() == 0).then_some(rig.boundary_bytes),
+    );
+    let result = operation();
+    (result, probe.finish())
+}
+
+fn injected_allocation_ok(rig: &Rig<'_>, snapshot: &Snapshot, bytes: usize) -> bool {
+    if rig.world.rank() == 0 {
         snapshot.reached && snapshot.injected_size == Some(bytes)
     } else {
         !snapshot.reached
-    };
-    all_ranks(rig.world, local_ok, label);
+    }
+}
+
+fn assert_injected_allocation(rig: &Rig<'_>, label: &str, snapshot: &Snapshot, bytes: usize) {
+    all_ranks(
+        rig.world,
+        injected_allocation_ok(rig, snapshot, bytes),
+        label,
+    );
+}
+
+fn injected_variant(rig: &Rig<'_>, result: &Result<(), IoError>) -> bool {
+    match (result, rig.world.rank() == 0) {
+        (Err(IoError::AllocationFailed { requested }), true) => *requested == rig.boundary_bytes,
+        (Err(IoError::CollectivePrecondition { .. }), false) => true,
+        _ => false,
+    }
 }
 
 fn named_checks(rig: &Rig<'_>) {
@@ -742,12 +744,7 @@ fn named_checks(rig: &Rig<'_>) {
         crate::append_mpi_named(&base_path, "after", small.view()).is_ok(),
         "named append reuse",
     );
-    let mut after_destination = PencilArray::from_elem(
-        Pencil::<2, 1>::new(rig.topology.clone(), [rig.world.size() as usize, 512], [0]).unwrap(),
-        ExtraShape::scalar(),
-        -7.0,
-    )
-    .unwrap();
+    let mut after_destination = array_for(rig.topology, [rig.world.size() as usize, 512], -7.0);
     all_ranks(
         rig.world,
         crate::read_mpi_named(&base_path, "after", after_destination.view_mut()).is_ok()
@@ -838,14 +835,9 @@ fn named_checks(rig: &Rig<'_>) {
 
     let injected_path = rig.directory.join("named-injected.pio");
     reset_file(rig.world, &injected_path);
-    let (result, snapshot) = {
-        let probe = ProbeGuard::new(
-            PROBE_THRESHOLD,
-            (rig.world.rank() == 0).then_some(rig.boundary_bytes),
-        );
-        let result = crate::write_mpi_named(&injected_path, "injected", rig.boundary.view());
-        (result, probe.finish())
-    };
+    let (result, snapshot) = inject_boundary(rig, || {
+        crate::write_mpi_named(&injected_path, "injected", rig.boundary.view())
+    });
     assert_injected_allocation(rig, "named write pack", &snapshot, rig.boundary_bytes);
     all_ranks(
         rig.world,
@@ -866,14 +858,9 @@ fn named_checks(rig: &Rig<'_>) {
     let mut destination =
         PencilArray::from_elem(boundary_pencil, ExtraShape::scalar(), -7.0).unwrap();
     let before = destination.as_slice().to_vec();
-    let (result, snapshot) = {
-        let probe = ProbeGuard::new(
-            PROBE_THRESHOLD,
-            (rig.world.rank() == 0).then_some(rig.boundary_bytes),
-        );
-        let result = crate::read_mpi_named(&boundary_path, "boundary", destination.view_mut());
-        (result, probe.finish())
-    };
+    let (result, snapshot) = inject_boundary(rig, || {
+        crate::read_mpi_named(&boundary_path, "boundary", destination.view_mut())
+    });
     assert_injected_allocation(rig, "named read allocation", &snapshot, rig.boundary_bytes);
     all_ranks(
         rig.world,
@@ -1541,28 +1528,17 @@ fn raw_checks(rig: &Rig<'_>) {
         PencilArray::from_elem(boundary_pencil.clone(), ExtraShape::scalar(), -7.0).unwrap();
     let before = destination.as_slice().to_vec();
     let payload_calls = crate::ffi::test_payload_calls();
-    let (result, snapshot) = {
-        let probe = ProbeGuard::new(
-            PROBE_THRESHOLD,
-            (rig.world.rank() == 0).then_some(rig.boundary_bytes),
-        );
-        let result = crate::read_mpi_raw(
+    let (result, snapshot) = inject_boundary(rig, || {
+        crate::read_mpi_raw(
             &boundary_raw,
             destination.view_mut(),
             RawReadOptions::default(),
-        );
-        (result, probe.finish())
-    };
+        )
+    });
     assert_injected_allocation(rig, "raw staging", &snapshot, rig.boundary_bytes);
     all_ranks(
         rig.world,
-        match (&result, rig.world.rank() == 0) {
-            (Err(IoError::AllocationFailed { requested }), true) => {
-                *requested == rig.boundary_bytes
-            }
-            (Err(IoError::CollectivePrecondition { .. }), false) => true,
-            _ => false,
-        },
+        injected_variant(rig, &result),
         "raw staging failure variants",
     );
     all_ranks(
@@ -1675,28 +1651,17 @@ fn chunked_checks(rig: &Rig<'_>) {
 
     let injected_path = rig.directory.join("injected-chunked-write.pio");
     reset_file(rig.world, &injected_path);
-    let (result, snapshot) = {
-        let probe = ProbeGuard::new(
-            PROBE_THRESHOLD,
-            (rig.world.rank() == 0).then_some(rig.boundary_bytes),
-        );
-        let result = crate::write_mpi_chunked(
+    let (result, snapshot) = inject_boundary(rig, || {
+        crate::write_mpi_chunked(
             &injected_path,
             rig.boundary.view(),
             &MpiIoOptions::default(),
-        );
-        (result, probe.finish())
-    };
+        )
+    });
     assert_injected_allocation(rig, "chunked write buffer", &snapshot, rig.boundary_bytes);
     all_ranks(
         rig.world,
-        match (&result, rig.world.rank() == 0) {
-            (Err(IoError::AllocationFailed { requested }), true) => {
-                *requested == rig.boundary_bytes
-            }
-            (Err(IoError::CollectivePrecondition { .. }), false) => true,
-            _ => false,
-        },
+        injected_variant(rig, &result),
         "chunked write buffer failure variants",
     );
     all_ranks(
@@ -1710,28 +1675,17 @@ fn chunked_checks(rig: &Rig<'_>) {
         PencilArray::from_elem(boundary_pencil, ExtraShape::scalar(), -7.0).unwrap();
     let before = destination.as_slice().to_vec();
     let at_calls = crate::ffi::test_at_calls();
-    let (result, snapshot) = {
-        let probe = ProbeGuard::new(
-            PROBE_THRESHOLD,
-            (rig.world.rank() == 0).then_some(rig.boundary_bytes),
-        );
-        let result = crate::read_mpi_chunked(
+    let (result, snapshot) = inject_boundary(rig, || {
+        crate::read_mpi_chunked(
             &boundary_chunked,
             destination.view_mut(),
             &MpiIoOptions::default(),
-        );
-        (result, probe.finish())
-    };
+        )
+    });
     assert_injected_allocation(rig, "chunked read buffer", &snapshot, rig.boundary_bytes);
     all_ranks(
         rig.world,
-        match (&result, rig.world.rank() == 0) {
-            (Err(IoError::AllocationFailed { requested }), true) => {
-                *requested == rig.boundary_bytes
-            }
-            (Err(IoError::CollectivePrecondition { .. }), false) => true,
-            _ => false,
-        },
+        injected_variant(rig, &result),
         "chunked read buffer failure variants",
     );
     all_ranks(
@@ -1836,18 +1790,8 @@ fn collection_checks(rig: &Rig<'_>) {
     }
 
     let discarded = |path: PathBuf, label: &str, options: Option<&MpiIoOptions>| {
-        let mut d0 = PencilArray::from_elem(
-            Pencil::<2, 1>::new(rig.topology.clone(), main_shape, [0]).unwrap(),
-            ExtraShape::scalar(),
-            -7.0,
-        )
-        .unwrap();
-        let mut d1 = PencilArray::from_elem(
-            Pencil::<2, 1>::new(rig.topology.clone(), main_shape, [0]).unwrap(),
-            ExtraShape::scalar(),
-            -7.0,
-        )
-        .unwrap();
+        let mut d0 = array_for(rig.topology, main_shape, -7.0);
+        let mut d1 = array_for(rig.topology, main_shape, -7.0);
         let before0 = d0.as_slice().to_vec();
         let before1 = d1.as_slice().to_vec();
         let staging_before = crate::collections::STAGING_CALLS.with(Cell::get);
@@ -1930,18 +1874,8 @@ fn collection_checks(rig: &Rig<'_>) {
     }
 
     for (index, options) in modes().iter().enumerate() {
-        let mut d0 = PencilArray::from_elem(
-            Pencil::<2, 1>::new(rig.topology.clone(), main_shape, [0]).unwrap(),
-            ExtraShape::scalar(),
-            -7.0,
-        )
-        .unwrap();
-        let mut d1 = PencilArray::from_elem(
-            Pencil::<2, 1>::new(rig.topology.clone(), main_shape, [0]).unwrap(),
-            ExtraShape::scalar(),
-            -7.0,
-        )
-        .unwrap();
+        let mut d0 = array_for(rig.topology, main_shape, -7.0);
+        let mut d1 = array_for(rig.topology, main_shape, -7.0);
         let before0 = d0.as_slice().to_vec();
         let before1 = d1.as_slice().to_vec();
         let result = rejected(
@@ -1984,18 +1918,8 @@ fn collection_checks(rig: &Rig<'_>) {
             },
             "collection boundary write",
         );
-        let mut d0 = PencilArray::from_elem(
-            Pencil::<2, 1>::new(rig.topology.clone(), boundary_shape, [0]).unwrap(),
-            ExtraShape::scalar(),
-            -7.0,
-        )
-        .unwrap();
-        let mut d1 = PencilArray::from_elem(
-            Pencil::<2, 1>::new(rig.topology.clone(), boundary_shape, [0]).unwrap(),
-            ExtraShape::scalar(),
-            -7.0,
-        )
-        .unwrap();
+        let mut d0 = array_for(rig.topology, boundary_shape, -7.0);
+        let mut d1 = array_for(rig.topology, boundary_shape, -7.0);
         all_ranks(
             rig.world,
             {
@@ -2024,18 +1948,8 @@ fn collection_checks(rig: &Rig<'_>) {
             },
             "named collection boundary write",
         );
-        let mut d0 = PencilArray::from_elem(
-            Pencil::<2, 1>::new(rig.topology.clone(), boundary_shape, [0]).unwrap(),
-            ExtraShape::scalar(),
-            -7.0,
-        )
-        .unwrap();
-        let mut d1 = PencilArray::from_elem(
-            Pencil::<2, 1>::new(rig.topology.clone(), boundary_shape, [0]).unwrap(),
-            ExtraShape::scalar(),
-            -7.0,
-        )
-        .unwrap();
+        let mut d0 = array_for(rig.topology, boundary_shape, -7.0);
+        let mut d1 = array_for(rig.topology, boundary_shape, -7.0);
         all_ranks(
             rig.world,
             {
@@ -2058,18 +1972,8 @@ fn collection_checks(rig: &Rig<'_>) {
             },
             "named collection boundary append",
         );
-        let mut d0 = PencilArray::from_elem(
-            Pencil::<2, 1>::new(rig.topology.clone(), boundary_shape, [0]).unwrap(),
-            ExtraShape::scalar(),
-            -7.0,
-        )
-        .unwrap();
-        let mut d1 = PencilArray::from_elem(
-            Pencil::<2, 1>::new(rig.topology.clone(), boundary_shape, [0]).unwrap(),
-            ExtraShape::scalar(),
-            -7.0,
-        )
-        .unwrap();
+        let mut d0 = array_for(rig.topology, boundary_shape, -7.0);
+        let mut d1 = array_for(rig.topology, boundary_shape, -7.0);
         all_ranks(
             rig.world,
             {
@@ -2088,15 +1992,10 @@ fn collection_checks(rig: &Rig<'_>) {
 
     let injected_path = rig.directory.join("injected-collection.pio");
     reset_file(rig.world, &injected_path);
-    let (result, snapshot) = {
-        let probe = ProbeGuard::new(
-            PROBE_THRESHOLD,
-            (rig.world.rank() == 0).then_some(rig.boundary_bytes),
-        );
+    let (result, snapshot) = inject_boundary(rig, || {
         let views = [boundary0.view(), boundary1.view()];
-        let result = crate::write_mpi_collection(&injected_path, comm, &views);
-        (result, probe.finish())
-    };
+        crate::write_mpi_collection(&injected_path, comm, &views)
+    });
     assert_injected_allocation(rig, "collection staging", &snapshot, rig.boundary_bytes);
     all_ranks(
         rig.world,
@@ -2116,32 +2015,15 @@ fn collection_checks(rig: &Rig<'_>) {
     );
 
     let boundary_collection_path = rig.directory.join("boundary-collection-0.pio");
-    let mut d0 = PencilArray::from_elem(
-        Pencil::<2, 1>::new(rig.topology.clone(), boundary_shape, [0]).unwrap(),
-        ExtraShape::scalar(),
-        -7.0,
-    )
-    .unwrap();
-    let mut d1 = PencilArray::from_elem(
-        Pencil::<2, 1>::new(rig.topology.clone(), boundary_shape, [0]).unwrap(),
-        ExtraShape::scalar(),
-        -7.0,
-    )
-    .unwrap();
+    let mut d0 = array_for(rig.topology, boundary_shape, -7.0);
+    let mut d1 = array_for(rig.topology, boundary_shape, -7.0);
     let before0 = d0.as_slice().to_vec();
     let before1 = d1.as_slice().to_vec();
     let payload_calls = crate::ffi::test_payload_calls();
-    let (result, snapshot) = {
-        let probe = ProbeGuard::new(
-            PROBE_THRESHOLD,
-            (rig.world.rank() == 0).then_some(rig.boundary_bytes),
-        );
-        let result = {
-            let mut views = [d0.view_mut(), d1.view_mut()];
-            crate::read_mpi_collection(&boundary_collection_path, comm, &mut views)
-        };
-        (result, probe.finish())
-    };
+    let (result, snapshot) = inject_boundary(rig, || {
+        let mut views = [d0.view_mut(), d1.view_mut()];
+        crate::read_mpi_collection(&boundary_collection_path, comm, &mut views)
+    });
     assert_injected_allocation(
         rig,
         "collection read staging",
@@ -2211,12 +2093,7 @@ fn session_checks(rig: &Rig<'_>) {
                 ) {
                     failures.push("session main fixture write");
                 }
-                let mut main_destination = PencilArray::from_elem(
-                    Pencil::<2, 1>::new(rig.topology.clone(), rig.main_shape, [0]).unwrap(),
-                    ExtraShape::scalar(),
-                    -7.0,
-                )
-                .unwrap();
+                let mut main_destination = array_for(rig.topology, rig.main_shape, -7.0);
                 let main_read =
                     unlimited(|| session.read_named("main", main_destination.view_mut()));
                 if !collective_and(
@@ -2260,19 +2137,9 @@ fn session_checks(rig: &Rig<'_>) {
                     failures.push("session boundary read");
                 }
 
-                let (error, snapshot) = {
-                    let probe = ProbeGuard::new(
-                        PROBE_THRESHOLD,
-                        (rig.world.rank() == 0).then_some(rig.boundary_bytes),
-                    );
-                    let error = session.write_named("injected", rig.boundary.view());
-                    (error, probe.finish())
-                };
-                let injected_ok = if rig.world.rank() == 0 {
-                    snapshot.reached && snapshot.injected_size == Some(rig.boundary_bytes)
-                } else {
-                    !snapshot.reached
-                };
+                let (error, snapshot) =
+                    inject_boundary(rig, || session.write_named("injected", rig.boundary.view()));
+                let injected_ok = injected_allocation_ok(rig, &snapshot, rig.boundary_bytes);
                 if !collective_and(
                     rig.world,
                     injected_ok
@@ -2290,19 +2157,10 @@ fn session_checks(rig: &Rig<'_>) {
                     PencilArray::from_elem(boundary_pencil.clone(), ExtraShape::scalar(), -7.0)
                         .unwrap();
                 let before = destination.as_slice().to_vec();
-                let (error, snapshot) = {
-                    let probe = ProbeGuard::new(
-                        PROBE_THRESHOLD,
-                        (rig.world.rank() == 0).then_some(rig.boundary_bytes),
-                    );
-                    let error = session.read_named("boundary", destination.view_mut());
-                    (error, probe.finish())
-                };
-                let injected_ok = if rig.world.rank() == 0 {
-                    snapshot.reached && snapshot.injected_size == Some(rig.boundary_bytes)
-                } else {
-                    !snapshot.reached
-                };
+                let (error, snapshot) = inject_boundary(rig, || {
+                    session.read_named("boundary", destination.view_mut())
+                });
+                let injected_ok = injected_allocation_ok(rig, &snapshot, rig.boundary_bytes);
                 if !collective_and(
                     rig.world,
                     injected_ok
@@ -2323,12 +2181,7 @@ fn session_checks(rig: &Rig<'_>) {
                 ) {
                     failures.push("session reuse write");
                 }
-                let mut destination = PencilArray::from_elem(
-                    Pencil::<2, 1>::new(rig.topology.clone(), [size, 512], [0]).unwrap(),
-                    ExtraShape::scalar(),
-                    -7.0,
-                )
-                .unwrap();
+                let mut destination = array_for(rig.topology, [size, 512], -7.0);
                 let after_read = session.read_named("after", destination.view_mut());
                 if !collective_and(
                     rig.world,
