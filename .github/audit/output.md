@@ -33,7 +33,7 @@ If there are no candidates, output `[]`.
 
 ## Choosing candidates
 
-- Only include findings whose evidence you confirmed by rereading the code. Report anything you could not confirm, but leave it out of the candidates.
+- Only include findings whose evidence you confirmed by rereading the code. Keep anything you could not confirm out of the candidates; mention it only in the report, if at all.
 - Order by severity, most severe first.
 - In the ponytail audit, only Must fix and Should fix become candidates. Nice to have does not.
 
@@ -47,7 +47,7 @@ The attached `existing-issues.json` lists every existing audit issue (`number`, 
 
 ## Writing style
 
-- Write `title`, `problem`, `fix`, and `acceptance` in English, even if the report or other instructions are in Japanese.
+- Write `title`, `principle`, `problem`, `fix`, and `acceptance` in English, even if the report or other instructions are in Japanese.
 - `title` is one sentence saying what to do. Example: "Share MPI v1 header parsing between reader and catalog and align reserved-field checks".
 - In `problem` and `fix`, write code locations as `` `crates/...:start-end` ``.
 
