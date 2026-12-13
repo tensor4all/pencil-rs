@@ -881,6 +881,28 @@ pub(crate) fn root_read_broadcast<C: CommunicatorCollectives>(
     Ok(())
 }
 
+/// Opens a collective MPI file on `duplicate` and frees `duplicate` on failure.
+pub(crate) fn open_guarded(
+    comm: &mpi::topology::CartesianCommunicator,
+    duplicate: CommGuard,
+    path: &std::ffi::CStr,
+    mode: FileOpenMode,
+    info: ffi::MPI_Info,
+) -> Result<(FileGuard, CommGuard), IoError> {
+    match open_file_collective(comm, &duplicate, path, mode, Some(info), |code| {
+        IoError::Mpi {
+            operation: "MPI_File_open",
+            code: code.unwrap_or(-1),
+        }
+    }) {
+        Ok(file) => Ok((file, duplicate)),
+        Err(error) => {
+            finish_comm(comm, duplicate);
+            Err(error)
+        }
+    }
+}
+
 /// Opens and configures one native file for the single-call MPI-IO paths.
 fn open_io_file(
     comm: &mpi::topology::CartesianCommunicator,
@@ -1273,14 +1295,12 @@ pub(crate) fn write_payload_and_commit<C: CommunicatorCollectives>(
             native: written.err(),
         });
     }
-    let flush = ffi::file_sync(file);
-    if let Err(agreement) =
-        agree_phase(comm, flush == ffi::MPI_SUCCESS as i32, phases.payload_flush)
-    {
+    let flush = ffi::file_sync(file).checked_success();
+    if let Err(agreement) = agree_phase(comm, flush.is_ok(), phases.payload_flush) {
         return Err(WriteError {
             step: WriteStep::PayloadFlush,
             agreement,
-            native: (flush != ffi::MPI_SUCCESS as i32).then_some(flush),
+            native: flush.err(),
         });
     }
     if let Some((expected, phase)) = expected_size {
@@ -1319,13 +1339,12 @@ pub(crate) fn write_payload_and_commit<C: CommunicatorCollectives>(
     if crate::tests::FAIL_NEXT_MARKER_FLUSH.swap(false, std::sync::atomic::Ordering::SeqCst) {
         ffi::FAIL_FILE_SYNC.with(|fault| fault.set(true));
     }
-    let flush = ffi::file_sync(file);
-    if let Err(agreement) = agree_phase(comm, flush == ffi::MPI_SUCCESS as i32, phases.marker_flush)
-    {
+    let flush = ffi::file_sync(file).checked_success();
+    if let Err(agreement) = agree_phase(comm, flush.is_ok(), phases.marker_flush) {
         return Err(WriteError {
             step: WriteStep::MarkerFlush,
             agreement,
-            native: (flush != ffi::MPI_SUCCESS as i32).then_some(flush),
+            native: flush.err(),
         });
     }
     Ok(())
@@ -1447,32 +1466,32 @@ pub(crate) fn descriptor_agreement<const N: usize, const M: usize>(
             .unwrap_or(IoError::CollectiveDescriptorMismatch));
     }
     let descriptor = descriptor.expect("descriptor validity established");
-    let ranks = usize::try_from(comm.size()).map_err(|_| IoError::SizeLimit {
-        what: "communicator size",
-    })?;
-    let total = descriptor
-        .len
-        .checked_mul(ranks)
-        .ok_or(IoError::SizeLimit {
-            what: "descriptor allgather",
-        })?;
-    if total > 64 * 1024 * 1024 {
-        return Err(IoError::SizeLimit {
-            what: "descriptor allgather",
-        });
-    }
-    let mut gathered: Vec<u8> = Vec::new();
-    reserve_agreed(
+    gather_agreed(
         comm,
-        &mut gathered,
-        total,
+        &descriptor.bytes[..descriptor.len],
+        "descriptor allgather",
         "descriptor allgather allocation",
-    )?;
-    comm.all_gather_into(&descriptor.bytes[..descriptor.len], &mut gathered);
-    let matches = gathered
-        .chunks_exact(descriptor.len)
-        .all(|chunk| chunk == &descriptor.bytes[..descriptor.len]);
-    if matches {
+    )
+}
+
+pub(crate) fn gather_agreed<C: CommunicatorCollectives>(
+    comm: &C,
+    bytes: &[u8],
+    what: &'static str,
+    phase: &'static str,
+) -> Result<(), IoError> {
+    let total = bytes
+        .len()
+        .checked_mul(comm.size() as usize)
+        .filter(|&total| total <= 64 * 1024 * 1024)
+        .ok_or(IoError::SizeLimit { what })?;
+    let mut gathered: Vec<u8> = Vec::new();
+    reserve_agreed(comm, &mut gathered, total, phase)?;
+    comm.all_gather_into(bytes, &mut gathered);
+    if gathered
+        .chunks_exact(bytes.len())
+        .all(|chunk| chunk == bytes)
+    {
         Ok(())
     } else {
         Err(IoError::CollectiveDescriptorMismatch)
@@ -1508,47 +1527,36 @@ fn build_descriptor<const N: usize, const M: usize>(
     descriptor.push_u64(IO_NAMESPACE)?;
     descriptor.push_u64(operation)?;
     descriptor.push_u64(FORMAT_VERSION)?;
-    descriptor.push_u64(u64::try_from(N).map_err(|_| IoError::SizeLimit { what: "rank" })?)?;
-    descriptor.push_u64(u64::try_from(M).map_err(|_| IoError::SizeLimit {
-        what: "topology rank",
-    })?)?;
+    descriptor.push_usize(N, "rank")?;
+    descriptor.push_usize(M, "topology rank")?;
     descriptor.push_u64(type_code)?;
-    descriptor
-        .push_u64(u64::try_from(width).map_err(|_| IoError::SizeLimit { what: "type width" })?)?;
-    descriptor.push_u64(
-        u64::try_from(extra.len()).map_err(|_| IoError::SizeLimit { what: "extra rank" })?,
-    )?;
+    descriptor.push_usize(width, "type width")?;
+    descriptor.push_usize(extra.len(), "extra rank")?;
     for &extent in global {
-        descriptor
-            .push_u64(u64::try_from(extent).map_err(|_| IoError::SizeLimit { what: "shape" })?)?;
+        descriptor.push_usize(extent, "shape")?;
     }
     for &extent in extra {
-        descriptor.push_u64(u64::try_from(extent).map_err(|_| IoError::SizeLimit {
-            what: "extra shape",
-        })?)?;
+        descriptor.push_usize(extent, "extra shape")?;
     }
     for &extent in grid {
-        descriptor.push_u64(u64::try_from(extent).map_err(|_| IoError::SizeLimit {
-            what: "process grid",
-        })?)?;
+        descriptor.push_usize(extent, "process grid")?;
     }
     for axis in decomposition {
-        descriptor.push_u64(u64::try_from(axis.index()).map_err(|_| IoError::SizeLimit {
-            what: "decomposition",
-        })?)?;
+        descriptor.push_usize(axis.index(), "decomposition")?;
     }
     for axis in permutation {
-        descriptor.push_u64(u64::try_from(axis.index()).map_err(|_| IoError::SizeLimit {
-            what: "permutation",
-        })?)?;
+        descriptor.push_usize(axis.index(), "permutation")?;
     }
-    descriptor
-        .push_u64(u64::try_from(path.len()).map_err(|_| IoError::SizeLimit { what: "path" })?)?;
+    descriptor.push_usize(path.len(), "path")?;
     descriptor.push_bytes(path)?;
     Ok(descriptor)
 }
 
 impl Descriptor {
+    fn push_usize(&mut self, value: usize, what: &'static str) -> Result<(), IoError> {
+        self.push_u64(u64::try_from(value).map_err(|_| IoError::SizeLimit { what })?)
+    }
+
     fn push_u64(&mut self, value: u64) -> Result<(), IoError> {
         self.push_bytes(&value.to_le_bytes())
     }
@@ -1753,10 +1761,8 @@ impl Header {
         V1Fields::check_reserved(&prefix)?;
         // The catalog keeps its tail check before the header arrays, as the
         // reader did before the view comparison existed.
-        if let Some(file_size) = file_size
-            && fields.payload_offset.checked_add(fields.payload_bytes) != Some(file_size)
-        {
-            return Err(PayloadTail);
+        if let Some(file_size) = file_size {
+            check_payload_tail(fields.payload_offset, fields.payload_bytes, file_size)?;
         }
         let arrays = fields.read_arrays(&bytes[HEADER_PREFIX_BYTES..])?;
         let n = arrays.global.len();
@@ -1846,9 +1852,7 @@ impl Header {
     /// defect. The reader checks this after its view comparison, so a view
     /// mismatch stays primary when both defects are present.
     fn check_payload_extent(&self, file_size: u64) -> Result<(), V1HeaderDefect> {
-        (self.payload_offset.checked_add(self.payload_bytes) == Some(file_size))
-            .then_some(())
-            .ok_or(PayloadTail)
+        check_payload_tail(self.payload_offset, self.payload_bytes, file_size)
     }
 
     fn decode_catalog(bytes: &[u8], file_size: u64) -> Result<V1CatalogMetadata, V1HeaderDefect> {
@@ -1876,24 +1880,12 @@ impl Header {
                 field: "type or rank",
             });
         }
-        if self.extra.len() != extra.len()
-            || self
-                .extra
-                .iter()
-                .zip(extra)
-                .any(|(&stored, &expected)| stored != expected as u64)
-        {
+        if !same_extents(&self.extra, extra) {
             return Err(IoError::MetadataMismatch {
                 field: "extra shape",
             });
         }
-        if self.global.len() != N
-            || self
-                .global
-                .iter()
-                .zip(global)
-                .any(|(&stored, &expected)| stored != expected as u64)
-        {
+        if !same_extents(&self.global, global) {
             return Err(IoError::MetadataMismatch {
                 field: "global shape",
             });
@@ -2033,6 +2025,8 @@ impl V1Fields {
     }
 }
 
+/// Validation is shared with the reader, which runs it after its view
+/// comparison instead of inside the structural decode.
 pub(crate) struct V1Arrays {
     pub(crate) global: Vec<u64>,
     pub(crate) extra: Vec<u64>,
@@ -2040,9 +2034,22 @@ pub(crate) struct V1Arrays {
     pub(crate) writer_permutation: Vec<u64>,
 }
 
-impl V1Arrays {
-    // Validation is shared with the reader, which runs it after its view
-    // comparison instead of inside the structural decode.
+fn check_payload_tail(
+    payload_offset: u64,
+    payload_bytes: u64,
+    file_size: u64,
+) -> Result<(), V1HeaderDefect> {
+    (payload_offset.checked_add(payload_bytes) == Some(file_size))
+        .then_some(())
+        .ok_or(PayloadTail)
+}
+
+fn same_extents(stored: &[u64], expected: &[usize]) -> bool {
+    stored.len() == expected.len()
+        && stored
+            .iter()
+            .zip(expected)
+            .all(|(&stored, &expected)| stored == expected as u64)
 }
 
 fn check_writer_grid(writer_grid: &[u64], global_len: usize) -> Result<(), V1HeaderDefect> {

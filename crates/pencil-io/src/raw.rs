@@ -2,8 +2,8 @@ use crate::format::{IoElement, element_count, prepare_physical_decode};
 use crate::mpi_io::{
     FileOpenMode, ReadPhases, aggregate_cleanup_result, agree_file_error_handler,
     agree_mpi_preparation, agree_phase, build_layout, checked_local_byte_count,
-    create_subarray_datatype, descriptor_agreement, duplicate_comm, finish_comm, finish_resources,
-    mpi_preparation_error, open_file_collective, path_bytes, read_payload, read_payload_error,
+    create_subarray_datatype, descriptor_agreement, duplicate_comm, finish_resources,
+    mpi_preparation_error, open_guarded, path_bytes, read_payload, read_payload_error,
 };
 use crate::options::{InfoGuard, RawByteOrder, RawReadOptions, agree_options};
 use crate::{IoError, OP_READ_RAW_MPI, ffi};
@@ -118,23 +118,7 @@ fn read_raw_inner<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
         preparation.expect("raw preparation agreement established");
     let info = InfoGuard::new(comm, &options.mpi)?;
     let duplicate = duplicate_comm(comm)?;
-    let file = match open_file_collective(
-        comm,
-        &duplicate,
-        &path,
-        FileOpenMode::Read,
-        Some(info.raw),
-        |code| IoError::Mpi {
-            operation: "MPI_File_open",
-            code: code.unwrap_or(-1),
-        },
-    ) {
-        Ok(file) => file,
-        Err(error) => {
-            finish_comm(comm, duplicate);
-            return Err(error);
-        }
-    };
+    let (file, duplicate) = open_guarded(comm, duplicate, &path, FileOpenMode::Read, info.raw)?;
     let mut datatype = None;
     let result = (|| {
         agree_file_error_handler(comm, file.raw, "raw file handler", |code| {

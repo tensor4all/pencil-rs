@@ -168,20 +168,7 @@ pub(crate) fn agree_controls<C: CommunicatorCollectives>(
     // The shared single-value agreement keeps the two all-reduces (min, max)
     // and the comparison rule in one place.
     agree_values(comm, &[length])?;
-    let total = bytes
-        .len()
-        .checked_mul(comm.size() as usize)
-        .filter(|&n| n <= 64 * 1024 * 1024)
-        .ok_or(IoError::SizeLimit {
-            what: "options allgather",
-        })?;
-    let mut all: Vec<u8> = Vec::new();
-    crate::mpi_io::reserve_agreed(comm, &mut all, total, "options allocation")?;
-    comm.all_gather_into(&bytes[..], &mut all[..]);
-    if all.chunks_exact(bytes.len()).any(|b| b != bytes) {
-        return Err(IoError::CollectiveDescriptorMismatch);
-    }
-    Ok(())
+    crate::mpi_io::gather_agreed(comm, &bytes, "options allgather", "options allocation")
 }
 
 // The shared descriptor already includes the ordered decomposition axes; this

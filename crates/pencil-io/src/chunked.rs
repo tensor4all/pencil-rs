@@ -5,9 +5,8 @@
 //! concurrent access is unsupported.
 use crate::mpi_io::{
     FileOpenMode, aggregate_cleanup_result, agree_file_error_handler, agree_mpi_preparation,
-    agree_phase, checked_local_byte_count, descriptor_agreement, duplicate_comm, finish_comm,
-    finish_resources, mpi_preparation_error, open_file_collective, path_bytes, root_read_broadcast,
-    write_root_bytes,
+    agree_phase, checked_local_byte_count, descriptor_agreement, duplicate_comm, finish_resources,
+    mpi_preparation_error, open_guarded, path_bytes, root_read_broadcast, write_root_bytes,
 };
 use crate::options::{InfoGuard, agree_options};
 use crate::{
@@ -297,16 +296,7 @@ fn with_file<T>(
     } else {
         FileOpenMode::Read
     };
-    let file = match open_file_collective(c, &dup, &p, mode, Some(info.raw), |code| IoError::Mpi {
-        operation: "MPI_File_open",
-        code: code.unwrap_or(-1),
-    }) {
-        Ok(file) => file,
-        Err(error) => {
-            finish_comm(c, dup);
-            return Err(error);
-        }
-    };
+    let (file, dup) = open_guarded(c, dup, &p, mode, info.raw)?;
     let result = agree_file_error_handler(c, file.raw, "chunked file handler", |_| None)
         .and_then(|()| action(file.raw));
     finish_resources(c, dup, file, None);
