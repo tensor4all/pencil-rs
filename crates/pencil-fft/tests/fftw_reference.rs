@@ -403,15 +403,8 @@ fn section_kind(element_kind: ElementKind) -> &'static str {
     }
 }
 
-fn parse_direction_fixture(text: &str) -> Result<DirectionFixture, String> {
-    let lines: Vec<_> = text.lines().map(str::trim).collect();
-    let mut cursor = 0;
-    if next(&lines, &mut cursor, "version")? != "PENCIL_FFTW_DIRECTION_REFERENCE 2" {
-        return Err("invalid direction reference version header".into());
-    }
-    let runtime: Vec<_> = next(&lines, &mut cursor, "runtime")?
-        .split_whitespace()
-        .collect();
+fn parse_runtime_header(lines: &[&str], cursor: &mut usize) -> Result<(), String> {
+    let runtime: Vec<_> = next(lines, cursor, "runtime")?.split_whitespace().collect();
     if runtime.len() != 5
         || runtime[0] != "runtime"
         || runtime_value(runtime[1], "julia")? != "1.12.6"
@@ -421,6 +414,16 @@ fn parse_direction_fixture(text: &str) -> Result<DirectionFixture, String> {
     {
         return Err("reference runtime metadata is not the pinned FFTW setup".into());
     }
+    Ok(())
+}
+
+fn parse_direction_fixture(text: &str) -> Result<DirectionFixture, String> {
+    let lines: Vec<_> = text.lines().map(str::trim).collect();
+    let mut cursor = 0;
+    if next(&lines, &mut cursor, "version")? != "PENCIL_FFTW_DIRECTION_REFERENCE 2" {
+        return Err("invalid direction reference version header".into());
+    }
+    parse_runtime_header(&lines, &mut cursor)?;
     let case = field(next(&lines, &mut cursor, "case")?, "case")?.to_owned();
     let shape = shape(next(&lines, &mut cursor, "shape")?, "shape")?;
     if !(2..=4).contains(&shape.len()) {
@@ -438,25 +441,6 @@ fn parse_direction_fixture(text: &str) -> Result<DirectionFixture, String> {
         .iter()
         .map(|word| parse_r2r_axis_kind(word))
         .collect::<Result<Vec<_>, _>>()?;
-    if transforms.iter().any(|kind| {
-        !matches!(
-            kind,
-            R2rAxisKind::Fft
-                | R2rAxisKind::Rfft
-                | R2rAxisKind::None
-                | R2rAxisKind::DctI
-                | R2rAxisKind::DctII
-                | R2rAxisKind::DctIII
-                | R2rAxisKind::DctIV
-                | R2rAxisKind::DstI
-                | R2rAxisKind::DstII
-                | R2rAxisKind::DstIII
-                | R2rAxisKind::DstIV
-                | R2rAxisKind::Dht
-        )
-    }) {
-        return Err("transforms: invalid kind".into());
-    }
     let direction_words: Vec<_> = next(&lines, &mut cursor, "directions")?
         .split_whitespace()
         .collect();
@@ -550,19 +534,7 @@ fn parse_fixture(text: &str) -> Result<Fixture, String> {
         return Err("invalid reference version header".into());
     }
 
-    let runtime: Vec<_> = next(&lines, &mut cursor, "runtime")?
-        .split_whitespace()
-        .collect();
-    if runtime.len() != 5 || runtime[0] != "runtime" {
-        return Err("malformed runtime line".into());
-    }
-    let julia = runtime_value(runtime[1], "julia")?;
-    let fftw_jl = runtime_value(runtime[2], "fftw_jl")?;
-    let native = runtime_value(runtime[3], "native")?;
-    let provider = runtime_value(runtime[4], "provider")?;
-    if julia != "1.12.6" || fftw_jl != "1.10.0" || native.is_empty() || provider != "fftw" {
-        return Err("reference runtime metadata is not the pinned FFTW setup".into());
-    }
+    parse_runtime_header(&lines, &mut cursor)?;
 
     let case = field(next(&lines, &mut cursor, "case")?, "case")?.to_owned();
     let kind = match field(next(&lines, &mut cursor, "kind")?, "kind")? {
@@ -1055,16 +1027,22 @@ fn r2r_cases() -> Vec<(Vec<usize>, Vec<usize>, Vec<R2rAxisKind>)> {
     ]
 }
 
-fn direction_fixtures(directory: &Path) -> Vec<DirectionFixture> {
+fn sorted_paths(directory: &Path, label: &str) -> Vec<PathBuf> {
     assert!(
         directory.is_dir(),
-        "direction reference directory does not exist: {directory:?}"
+        "{label} directory does not exist: {directory:?}"
     );
-    let mut paths: Vec<_> = fs::read_dir(directory)
+    let mut paths: Vec<PathBuf> = fs::read_dir(directory)
         .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<_, _>>()
+        .unwrap();
     paths.sort();
+    paths
+}
+
+fn direction_fixtures(directory: &Path) -> Vec<DirectionFixture> {
+    let paths = sorted_paths(directory, "direction reference");
     assert_eq!(paths.len(), 5, "unexpected direction reference count");
     let expected = [
         "c2c_2d_3x4_forward-backward",
@@ -1107,17 +1085,18 @@ fn direction_fixtures(directory: &Path) -> Vec<DirectionFixture> {
         .collect()
 }
 
+fn unique_fixture<'a>(
+    fixtures: &'a [Fixture],
+    label: &str,
+    wanted: impl Fn(&Fixture) -> bool,
+) -> &'a Fixture {
+    let matches: Vec<_> = fixtures.iter().filter(|fixture| wanted(fixture)).collect();
+    assert_eq!(matches.len(), 1, "missing or duplicate {label} fixture");
+    matches[0]
+}
+
 fn fixtures(directory: &Path) -> Vec<Fixture> {
-    assert!(
-        directory.is_dir(),
-        "fixture directory does not exist: {directory:?}"
-    );
-    let mut paths: Vec<PathBuf> = fs::read_dir(directory)
-        .unwrap()
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<Result<_, _>>()
-        .unwrap();
-    paths.sort();
+    let paths = sorted_paths(directory, "fixture");
     let expected_files = 2 * (base_cases().len() + partial_cases().len())
         + 4 * r2r_cases().len()
         + 2 * mixed_cases().len()
@@ -1153,66 +1132,52 @@ fn fixtures(directory: &Path) -> Vec<Fixture> {
             fixture
         })
         .collect::<Vec<_>>();
-    let expected_cases = base_cases()
-        .into_iter()
-        .chain(partial_cases())
-        .collect::<Vec<_>>();
-    for (kind, shape, extra, selection) in expected_cases {
+    for (kind, shape, extra, selection) in base_cases().into_iter().chain(partial_cases()) {
         for precision in [Precision::F32, Precision::F64] {
-            assert_eq!(
-                result
-                    .iter()
-                    .filter(|fixture| fixture.kind == kind
-                        && fixture.precision == precision
-                        && fixture.shape == shape
-                        && fixture.extra == extra
-                        && fixture.selection == selection)
-                    .count(),
-                1,
-                "missing or duplicate fixture"
-            );
+            unique_fixture(&result, "base", |fixture| {
+                fixture.kind == kind
+                    && fixture.precision == precision
+                    && fixture.shape == shape
+                    && fixture.extra == extra
+                    && fixture.selection == selection
+            });
         }
     }
-    for (shape, extra, axis_kinds) in r2r_cases() {
-        for precision in [Precision::F32, Precision::F64] {
-            for element_kind in [ElementKind::Real, ElementKind::Complex] {
-                assert_eq!(
-                    result
-                        .iter()
-                        .filter(|fixture| fixture.kind == Kind::R2r
+    for (kind, label, cases) in [
+        (Kind::R2r, "R2R", r2r_cases()),
+        (Kind::Dht, "DHT", dht_cases()),
+    ] {
+        for (shape, extra, axis_kinds) in cases {
+            for precision in [Precision::F32, Precision::F64] {
+                for element_kind in [ElementKind::Real, ElementKind::Complex] {
+                    unique_fixture(&result, label, |fixture| {
+                        fixture.kind == kind
                             && fixture.element_kind == element_kind
                             && fixture.precision == precision
                             && fixture.shape == shape
                             && fixture.extra == extra
-                            && fixture.axis_kinds == axis_kinds)
-                        .count(),
-                    1,
-                    "missing or duplicate R2R fixture"
-                );
+                            && fixture.axis_kinds == axis_kinds
+                    });
+                }
             }
         }
     }
     for (kind, shape, extra, selection, axis_kinds) in mixed_cases() {
         for precision in [Precision::F32, Precision::F64] {
-            let matches = result
-                .iter()
-                .filter(|fixture| {
-                    fixture.kind == kind
-                        && fixture.element_kind
-                            == if kind == Kind::MixedC2c {
-                                ElementKind::Complex
-                            } else {
-                                ElementKind::Real
-                            }
-                        && fixture.precision == precision
-                        && fixture.shape == shape
-                        && fixture.extra == extra
-                        && fixture.selection == selection
-                        && fixture.axis_kinds == axis_kinds
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(matches.len(), 1, "missing or duplicate mixed fixture");
-            let fixture = matches[0];
+            let expected_element_kind = if kind == Kind::MixedC2c {
+                ElementKind::Complex
+            } else {
+                ElementKind::Real
+            };
+            let fixture = unique_fixture(&result, "mixed", |fixture| {
+                fixture.kind == kind
+                    && fixture.element_kind == expected_element_kind
+                    && fixture.precision == precision
+                    && fixture.shape == shape
+                    && fixture.extra == extra
+                    && fixture.selection == selection
+                    && fixture.axis_kinds == axis_kinds
+            });
             assert_eq!(
                 fixture.original_n,
                 (kind == Kind::MixedR2c).then(|| {
@@ -1236,25 +1201,6 @@ fn fixtures(directory: &Path) -> Vec<Fixture> {
                 )
                 .unwrap()
             );
-        }
-    }
-    for (shape, extra, axis_kinds) in dht_cases() {
-        for precision in [Precision::F32, Precision::F64] {
-            for element_kind in [ElementKind::Real, ElementKind::Complex] {
-                assert_eq!(
-                    result
-                        .iter()
-                        .filter(|fixture| fixture.kind == Kind::Dht
-                            && fixture.element_kind == element_kind
-                            && fixture.precision == precision
-                            && fixture.shape == shape
-                            && fixture.extra == extra
-                            && fixture.axis_kinds == axis_kinds)
-                        .count(),
-                    1,
-                    "missing or duplicate DHT fixture"
-                );
-            }
         }
     }
     result
@@ -1594,19 +1540,21 @@ fn compare(actual: f64, expected: f64, abs: f64, relative: f64, label: &str) -> 
     Ok(())
 }
 
-fn check_complex<R: Real>(
-    storage: &[Complex<R>],
+fn check_complex_values<T>(
+    storage: &[T],
     snapshot: &Snapshot,
     expected: &[Complex<f64>],
     precision: Precision,
     label: &str,
+    to_complex: impl Fn(&T) -> Complex<f64>,
 ) {
     assert_eq!(storage.len(), snapshot.offsets.len());
     let (abs, relative) = tolerance(precision);
     for (value, &offset) in storage.iter().zip(&snapshot.offsets) {
+        let actual = to_complex(value);
         let expected = expected[offset];
         compare(
-            R::to_f64(value.re),
+            actual.re,
             expected.re,
             abs,
             relative,
@@ -1614,7 +1562,7 @@ fn check_complex<R: Real>(
         )
         .unwrap();
         compare(
-            R::to_f64(value.im),
+            actual.im,
             expected.im,
             abs,
             relative,
@@ -1623,6 +1571,19 @@ fn check_complex<R: Real>(
         .unwrap();
     }
 }
+
+fn check_complex<R: Real>(
+    storage: &[Complex<R>],
+    snapshot: &Snapshot,
+    expected: &[Complex<f64>],
+    precision: Precision,
+    label: &str,
+) {
+    check_complex_values(storage, snapshot, expected, precision, label, |value| {
+        Complex::new(R::to_f64(value.re), R::to_f64(value.im))
+    });
+}
+
 fn check_real<R: Real>(
     storage: &[R],
     snapshot: &Snapshot,
@@ -1651,27 +1612,9 @@ fn check_r2r<T: R2rValue>(
     precision: Precision,
     label: &str,
 ) {
-    assert_eq!(storage.len(), snapshot.offsets.len());
-    let (abs, relative) = tolerance(precision);
-    for (value, &offset) in storage.iter().zip(&snapshot.offsets) {
-        let actual = <T as R2rValue>::to_complex(*value);
-        compare(
-            actual.re,
-            expected[offset].re,
-            abs,
-            relative,
-            &format!("{label} offset={offset} real"),
-        )
-        .unwrap();
-        compare(
-            actual.im,
-            expected[offset].im,
-            abs,
-            relative,
-            &format!("{label} offset={offset} imaginary"),
-        )
-        .unwrap();
-    }
+    check_complex_values(storage, snapshot, expected, precision, label, |value| {
+        <T as R2rValue>::to_complex(*value)
+    });
 }
 
 macro_rules! snap {
@@ -1686,31 +1629,9 @@ macro_rules! snap {
         )
     };
 }
-macro_rules! check_c {
-    ($array:expr, $snapshot:expr, $expected:expr, $fixture:expr, $rank:expr, $method:expr, $label:expr) => {
-        check_complex(
-            $array,
-            $snapshot,
-            $expected,
-            $fixture.precision,
-            &format!("rank {} {} {:?} {}", $rank, $fixture.case, $method, $label),
-        )
-    };
-}
-macro_rules! check_r {
-    ($array:expr, $snapshot:expr, $expected:expr, $fixture:expr, $rank:expr, $method:expr, $label:expr) => {
-        check_real(
-            $array,
-            $snapshot,
-            $expected,
-            $fixture.precision,
-            &format!("rank {} {} {:?} {}", $rank, $fixture.case, $method, $label),
-        )
-    };
-}
-macro_rules! check_r2r {
-    ($array:expr, $snapshot:expr, $expected:expr, $fixture:expr, $rank:expr, $method:expr, $label:expr) => {
-        check_r2r(
+macro_rules! check {
+    ($check:ident, $array:expr, $snapshot:expr, $expected:expr, $fixture:expr, $rank:expr, $method:expr, $label:expr) => {
+        $check(
             $array,
             $snapshot,
             $expected,
@@ -1808,7 +1729,8 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
         .forward_into(&source, &mut output, &mut workspace, &run)
         .unwrap();
     assert_eq!(source.as_slice(), source_before.as_slice());
-    check_c!(
+    check!(
+        check_complex,
         output.as_slice(),
         &output_snapshot,
         &fixture.forward,
@@ -1831,7 +1753,8 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
         .inverse_into(&inverse_source, &mut recovered, &mut workspace, &run)
         .unwrap();
     assert_eq!(inverse_source.as_slice(), inverse_before.as_slice());
-    check_c!(
+    check!(
+        check_complex,
         recovered.as_slice(),
         &recovered_snapshot,
         &fixture.inverse,
@@ -1852,7 +1775,8 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
         )
         .unwrap();
     assert_eq!(inverse_source.as_slice(), inverse_before.as_slice());
-    check_c!(
+    check!(
+        check_complex,
         backward.as_slice(),
         &backward_snapshot,
         &fixture.backward,
@@ -1874,7 +1798,8 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
     {
         let view = inplace.view().unwrap();
         let snapshot = snap!(layout, view, true, "C2C in-place output");
-        check_c!(
+        check!(
+            check_complex,
             view.as_slice(),
             &snapshot,
             &fixture.forward,
@@ -1894,7 +1819,8 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
         .unwrap();
     let view = inplace.view().unwrap();
     let snapshot = snap!(layout, view, false, "C2C in-place recovered");
-    check_c!(
+    check!(
+        check_complex,
         view.as_slice(),
         &snapshot,
         &fixture.inverse,
@@ -1918,7 +1844,8 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
         .unwrap();
     let view = backward_inplace.view().unwrap();
     let snapshot = snap!(layout, view, false, "C2C in-place backward");
-    check_c!(
+    check!(
+        check_complex,
         view.as_slice(),
         &snapshot,
         &fixture.backward,
@@ -1995,22 +1922,18 @@ fn r2c_case<R: Real, const N: usize, const M: usize>(
     let forward_plan = plan(FftNorm::Backward);
     let backward_plan = plan(FftNorm::Forward);
     let run = MpiFftRunOptions::default();
-    let mut source = PencilArray::from_elem(
-        Arc::clone(forward_plan.input_pencil()),
-        extra.clone(),
-        zero(),
-    )
-    .unwrap();
+    let allocate_real = |pencil: &Arc<Pencil<N, M>>| {
+        PencilArray::from_elem(Arc::clone(pencil), extra.clone(), zero()).unwrap()
+    };
+    let allocate_complex = |pencil: &Arc<Pencil<N, M>>| {
+        PencilArray::from_elem(Arc::clone(pencil), extra.clone(), complex_zero()).unwrap()
+    };
+    let mut source = allocate_real(forward_plan.input_pencil());
     let source_snapshot = snap!(layout, source, false, "R2C source");
     ownership(source.pencil(), &source_snapshot, "R2C source");
     fill_real(source.as_mut_slice(), &source_snapshot, &fixture.input);
     let source_before = source.as_slice().to_vec();
-    let mut output = PencilArray::from_elem(
-        Arc::clone(forward_plan.output_pencil()),
-        extra.clone(),
-        complex_zero(),
-    )
-    .unwrap();
+    let mut output = allocate_complex(forward_plan.output_pencil());
     let output_snapshot = snap!(layout, output, true, "R2C output");
     ownership(output.pencil(), &output_snapshot, "R2C output");
     let mut workspace = forward_plan.allocate_workspace().unwrap();
@@ -2018,7 +1941,8 @@ fn r2c_case<R: Real, const N: usize, const M: usize>(
         .forward_into(&source, &mut output, &mut workspace, &run)
         .unwrap();
     assert_eq!(source.as_slice(), source_before.as_slice());
-    check_c!(
+    check!(
+        check_complex,
         output.as_slice(),
         &output_snapshot,
         &fixture.forward,
@@ -2027,12 +1951,7 @@ fn r2c_case<R: Real, const N: usize, const M: usize>(
         method,
         "R2C forward"
     );
-    let mut inverse_source = PencilArray::from_elem(
-        Arc::clone(forward_plan.output_pencil()),
-        extra.clone(),
-        complex_zero(),
-    )
-    .unwrap();
+    let mut inverse_source = allocate_complex(forward_plan.output_pencil());
     let inverse_snapshot = snap!(layout, inverse_source, true, "C2R inverse source");
     fill_complex(
         inverse_source.as_mut_slice(),
@@ -2040,18 +1959,14 @@ fn r2c_case<R: Real, const N: usize, const M: usize>(
         &fixture.inverse_input,
     );
     let inverse_before = inverse_source.as_slice().to_vec();
-    let mut recovered = PencilArray::from_elem(
-        Arc::clone(forward_plan.input_pencil()),
-        extra.clone(),
-        zero(),
-    )
-    .unwrap();
+    let mut recovered = allocate_real(forward_plan.input_pencil());
     let recovered_snapshot = snap!(layout, recovered, false, "C2R recovered");
     forward_plan
         .inverse_into(&inverse_source, &mut recovered, &mut workspace, &run)
         .unwrap();
     assert_eq!(inverse_source.as_slice(), inverse_before.as_slice());
-    check_r!(
+    check!(
+        check_real,
         recovered.as_slice(),
         &recovered_snapshot,
         &fixture.inverse,
@@ -2060,12 +1975,7 @@ fn r2c_case<R: Real, const N: usize, const M: usize>(
         method,
         "C2R inverse"
     );
-    let mut backward = PencilArray::from_elem(
-        Arc::clone(backward_plan.input_pencil()),
-        extra.clone(),
-        zero(),
-    )
-    .unwrap();
+    let mut backward = allocate_real(backward_plan.input_pencil());
     let backward_snapshot = snap!(layout, backward, false, "C2R backward");
     let mut backward_workspace = backward_plan.allocate_workspace().unwrap();
     backward_plan
@@ -2077,7 +1987,8 @@ fn r2c_case<R: Real, const N: usize, const M: usize>(
         )
         .unwrap();
     assert_eq!(inverse_source.as_slice(), inverse_before.as_slice());
-    check_r!(
+    check!(
+        check_real,
         backward.as_slice(),
         &backward_snapshot,
         &fixture.backward,
@@ -2187,7 +2098,8 @@ fn r2r_case<T: R2rValue, const N: usize, const M: usize>(
         raw.forward_into(&source, &mut output, &mut raw_ws, &run)
             .unwrap();
         assert_eq!(source.as_slice(), original);
-        check_r2r!(
+        check!(
+            check_r2r,
             output.as_slice(),
             &transformed,
             &fixture.forward,
@@ -2200,7 +2112,8 @@ fn r2r_case<T: R2rValue, const N: usize, const M: usize>(
             .inverse_into(&reverse, &mut inverse, &mut normalized_ws, &run)
             .unwrap();
         assert_eq!(reverse.as_slice(), reverse_original);
-        check_r2r!(
+        check!(
+            check_r2r,
             inverse.as_slice(),
             &spatial,
             &fixture.inverse,
@@ -2212,7 +2125,8 @@ fn r2r_case<T: R2rValue, const N: usize, const M: usize>(
         raw.inverse_into(&reverse, &mut backward, &mut raw_ws, &run)
             .unwrap();
         assert_eq!(reverse.as_slice(), reverse_original);
-        check_r2r!(
+        check!(
+            check_r2r,
             backward.as_slice(),
             &spatial,
             &fixture.backward,
@@ -2238,7 +2152,8 @@ fn r2r_case<T: R2rValue, const N: usize, const M: usize>(
             assert_eq!(view.as_slice().as_ptr(), pointer);
             assert!(view.pencil().same_layout(plan.output_pencil()));
             if raw_forward {
-                check_r2r!(
+                check!(
+                    check_r2r,
                     view.as_slice(),
                     &transformed,
                     &fixture.forward,
@@ -2257,7 +2172,8 @@ fn r2r_case<T: R2rValue, const N: usize, const M: usize>(
             let view = data.view().unwrap();
             assert_eq!(view.as_slice().as_ptr(), pointer);
             assert!(view.pencil().same_layout(plan.input_pencil()));
-            check_r2r!(
+            check!(
+                check_r2r,
                 view.as_slice(),
                 &spatial,
                 expected,
@@ -2322,71 +2238,25 @@ fn run_fixture(
             }
         };
     }
-    match (
-        fixture.kind,
-        fixture.element_kind,
-        fixture.precision,
-        fixture.shape.len(),
-    ) {
-        (Kind::C2c, _, Precision::F32, 2) => dispatch!(c2c_methods, f32, 2),
-        (Kind::C2c, _, Precision::F64, 2) => dispatch!(c2c_methods, f64, 2),
-        (Kind::C2c, _, Precision::F32, 3) => dispatch!(c2c_methods, f32, 3),
-        (Kind::C2c, _, Precision::F64, 3) => dispatch!(c2c_methods, f64, 3),
-        (Kind::C2c, _, Precision::F32, 4) => dispatch!(c2c_methods, f32, 4),
-        (Kind::C2c, _, Precision::F64, 4) => dispatch!(c2c_methods, f64, 4),
-        (Kind::R2c, _, Precision::F32, 2) => dispatch!(r2c_methods, f32, 2),
-        (Kind::R2c, _, Precision::F64, 2) => dispatch!(r2c_methods, f64, 2),
-        (Kind::R2c, _, Precision::F32, 3) => dispatch!(r2c_methods, f32, 3),
-        (Kind::R2c, _, Precision::F64, 3) => dispatch!(r2c_methods, f64, 3),
-        (Kind::R2c, _, Precision::F32, 4) => dispatch!(r2c_methods, f32, 4),
-        (Kind::R2c, _, Precision::F64, 4) => dispatch!(r2c_methods, f64, 4),
-        (Kind::R2r, ElementKind::Real, Precision::F32, 2) => dispatch!(r2r_methods, f32, 2),
-        (Kind::R2r, ElementKind::Real, Precision::F64, 2) => dispatch!(r2r_methods, f64, 2),
-        (Kind::R2r, ElementKind::Real, Precision::F32, 3) => dispatch!(r2r_methods, f32, 3),
-        (Kind::R2r, ElementKind::Real, Precision::F64, 3) => dispatch!(r2r_methods, f64, 3),
-        (Kind::R2r, ElementKind::Real, Precision::F32, 4) => dispatch!(r2r_methods, f32, 4),
-        (Kind::R2r, ElementKind::Real, Precision::F64, 4) => dispatch!(r2r_methods, f64, 4),
-        (Kind::R2r, ElementKind::Complex, Precision::F32, 2) => {
-            dispatch!(r2r_methods, Complex<f32>, 2)
-        }
-        (Kind::R2r, ElementKind::Complex, Precision::F64, 2) => {
-            dispatch!(r2r_methods, Complex<f64>, 2)
-        }
-        (Kind::R2r, ElementKind::Complex, Precision::F32, 3) => {
-            dispatch!(r2r_methods, Complex<f32>, 3)
-        }
-        (Kind::R2r, ElementKind::Complex, Precision::F64, 3) => {
-            dispatch!(r2r_methods, Complex<f64>, 3)
-        }
-        (Kind::R2r, ElementKind::Complex, Precision::F32, 4) => {
-            dispatch!(r2r_methods, Complex<f32>, 4)
-        }
-        (Kind::R2r, ElementKind::Complex, Precision::F64, 4) => {
-            dispatch!(r2r_methods, Complex<f64>, 4)
-        }
-        (Kind::Dht, ElementKind::Real, Precision::F32, 2) => dispatch!(r2r_methods, f32, 2),
-        (Kind::Dht, ElementKind::Real, Precision::F64, 2) => dispatch!(r2r_methods, f64, 2),
-        (Kind::Dht, ElementKind::Real, Precision::F32, 3) => dispatch!(r2r_methods, f32, 3),
-        (Kind::Dht, ElementKind::Real, Precision::F64, 3) => dispatch!(r2r_methods, f64, 3),
-        (Kind::Dht, ElementKind::Real, Precision::F32, 4) => dispatch!(r2r_methods, f32, 4),
-        (Kind::Dht, ElementKind::Real, Precision::F64, 4) => dispatch!(r2r_methods, f64, 4),
-        (Kind::Dht, ElementKind::Complex, Precision::F32, 2) => {
-            dispatch!(r2r_methods, Complex<f32>, 2)
-        }
-        (Kind::Dht, ElementKind::Complex, Precision::F64, 2) => {
-            dispatch!(r2r_methods, Complex<f64>, 2)
-        }
-        (Kind::Dht, ElementKind::Complex, Precision::F32, 3) => {
-            dispatch!(r2r_methods, Complex<f32>, 3)
-        }
-        (Kind::Dht, ElementKind::Complex, Precision::F64, 3) => {
-            dispatch!(r2r_methods, Complex<f64>, 3)
-        }
-        (Kind::Dht, ElementKind::Complex, Precision::F32, 4) => {
-            dispatch!(r2r_methods, Complex<f32>, 4)
-        }
-        (Kind::Dht, ElementKind::Complex, Precision::F64, 4) => {
-            dispatch!(r2r_methods, Complex<f64>, 4)
+    macro_rules! by_precision {
+        ($run:ident, $low:ty, $high:ty) => {
+            match (fixture.precision, fixture.shape.len()) {
+                (Precision::F32, 2) => dispatch!($run, $low, 2),
+                (Precision::F32, 3) => dispatch!($run, $low, 3),
+                (Precision::F32, 4) => dispatch!($run, $low, 4),
+                (Precision::F64, 2) => dispatch!($run, $high, 2),
+                (Precision::F64, 3) => dispatch!($run, $high, 3),
+                (Precision::F64, 4) => dispatch!($run, $high, 4),
+                _ => panic!("unsupported fixture"),
+            }
+        };
+    }
+    match (fixture.kind, fixture.element_kind) {
+        (Kind::C2c, _) => by_precision!(c2c_methods, f32, f64),
+        (Kind::R2c, _) => by_precision!(r2c_methods, f32, f64),
+        (Kind::R2r | Kind::Dht, ElementKind::Real) => by_precision!(r2r_methods, f32, f64),
+        (Kind::R2r | Kind::Dht, ElementKind::Complex) => {
+            by_precision!(r2r_methods, Complex<f32>, Complex<f64>)
         }
         _ => panic!("unsupported fixture"),
     }
