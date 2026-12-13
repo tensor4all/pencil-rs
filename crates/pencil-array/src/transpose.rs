@@ -4,7 +4,7 @@ use std::{
     mem::{align_of, size_of, take},
     ops::Range,
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use mpi::{
@@ -636,6 +636,7 @@ pub(crate) fn finish_in_place<T: Copy, const N: usize, const M: usize>(
         .expect("collective in-place preflight validated the active state");
     unpack_destination(
         plan.peers(),
+        None,
         plan.destination.as_ref(),
         &mut guard.storage_mut()[..exchange.requirements.receive_len],
         receive_buffer,
@@ -644,6 +645,45 @@ pub(crate) fn finish_in_place<T: Copy, const N: usize, const M: usize>(
     guard
         .commit(destination_index)
         .expect("collective in-place preflight validated the destination layout");
+}
+
+/// Runs one local execution phase, recording its wall-clock duration in `sink`.
+/// Without a sink the clock is not read at all.
+pub(crate) fn timed<R>(sink: Option<&mut Duration>, phase: impl FnOnce() -> R) -> R {
+    let Some(sink) = sink else {
+        return phase();
+    };
+    let started = Instant::now();
+    let result = phase();
+    *sink = started.elapsed();
+    result
+}
+
+/// Runs a timed transpose body and fills `timing.total` across the full call.
+pub(crate) fn timed_total(
+    body: impl FnOnce(Option<&mut TransposeTiming>) -> Result<(), TransposeError>,
+) -> Result<TransposeTiming, TransposeError> {
+    let total = Instant::now();
+    let mut timing = TransposeTiming::default();
+    body(Some(&mut timing))?;
+    timing.total = total.elapsed();
+    Ok(timing)
+}
+
+fn single_changed_axis<const N: usize, const M: usize>(
+    source: &Pencil<N, M>,
+    destination: &Pencil<N, M>,
+) -> Option<usize> {
+    let mut changed = None;
+    for axis in 0..M {
+        if source.decomposition()[axis] != destination.decomposition()[axis] {
+            if changed.is_some() {
+                return None;
+            }
+            changed = Some(axis);
+        }
+    }
+    changed
 }
 
 fn validate_plan_layout<const N: usize, const M: usize>(
@@ -656,16 +696,7 @@ fn validate_plan_layout<const N: usize, const M: usize>(
     if source.global_shape() != destination.global_shape() {
         return Err(TransposeError::IncompatibleGlobalShape);
     }
-    let mut changed = None;
-    for axis in 0..M {
-        if source.decomposition()[axis] != destination.decomposition()[axis] {
-            if changed.is_some() {
-                return Err(TransposeError::UnsupportedDecompositionChange);
-            }
-            changed = Some(axis);
-        }
-    }
-    changed.ok_or(TransposeError::UnsupportedDecompositionChange)
+    single_changed_axis(source, destination).ok_or(TransposeError::UnsupportedDecompositionChange)
 }
 
 fn build_peer_metadata<const N: usize, const M: usize>(
@@ -751,6 +782,34 @@ fn region_spatial_len<const N: usize>(region: &[Range<usize>; N]) -> Result<usiz
     checked_product(&shape).map_err(|_| TransposeError::PreparationFailed)
 }
 
+fn peer_scaled<const N: usize>(
+    peer: &PeerMetadata<N>,
+    batch: usize,
+) -> Result<(usize, usize, usize, usize), TransposeError> {
+    let send_count = peer
+        .send_spatial_len
+        .checked_mul(batch)
+        .ok_or(TransposeError::CountOverflow)?;
+    let receive_count = peer
+        .receive_spatial_len
+        .checked_mul(batch)
+        .ok_or(TransposeError::CountOverflow)?;
+    let send_displacement = peer
+        .send_spatial_displacement
+        .checked_mul(batch)
+        .ok_or(TransposeError::CountOverflow)?;
+    let receive_displacement = peer
+        .receive_spatial_displacement
+        .checked_mul(batch)
+        .ok_or(TransposeError::CountOverflow)?;
+    Ok((
+        send_count,
+        receive_count,
+        send_displacement,
+        receive_displacement,
+    ))
+}
+
 fn workspace_requirements_for_peers<const N: usize>(
     peers: &[PeerMetadata<N>],
     batch: usize,
@@ -759,22 +818,8 @@ fn workspace_requirements_for_peers<const N: usize>(
     let mut send_len = 0usize;
     let mut receive_len = 0usize;
     for peer in peers {
-        let send_count = peer
-            .send_spatial_len
-            .checked_mul(batch)
-            .ok_or(TransposeError::CountOverflow)?;
-        let receive_count = peer
-            .receive_spatial_len
-            .checked_mul(batch)
-            .ok_or(TransposeError::CountOverflow)?;
-        let send_displacement = peer
-            .send_spatial_displacement
-            .checked_mul(batch)
-            .ok_or(TransposeError::CountOverflow)?;
-        let receive_displacement = peer
-            .receive_spatial_displacement
-            .checked_mul(batch)
-            .ok_or(TransposeError::CountOverflow)?;
+        let (send_count, receive_count, send_displacement, receive_displacement) =
+            peer_scaled(peer, batch)?;
         checked_count(send_count, send_displacement, mode)?;
         checked_count(receive_count, receive_displacement, mode)?;
         send_len = send_len
@@ -813,22 +858,8 @@ fn prepare_exchange_counts<const N: usize>(
         if index >= peer_count || peer.peer_coordinate >= coordinate_extent {
             return Err(TransposeError::PreparationFailed);
         }
-        let send_count = peer
-            .send_spatial_len
-            .checked_mul(batch)
-            .ok_or(TransposeError::CountOverflow)?;
-        let receive_count = peer
-            .receive_spatial_len
-            .checked_mul(batch)
-            .ok_or(TransposeError::CountOverflow)?;
-        let send_displacement = peer
-            .send_spatial_displacement
-            .checked_mul(batch)
-            .ok_or(TransposeError::CountOverflow)?;
-        let receive_displacement = peer
-            .receive_spatial_displacement
-            .checked_mul(batch)
-            .ok_or(TransposeError::CountOverflow)?;
+        let (send_count, receive_count, send_displacement, receive_displacement) =
+            peer_scaled(peer, batch)?;
 
         send_counts[index] =
             checked_partition_count(send_count, send_displacement, requirements.send_len, mode)?;
@@ -1137,6 +1168,23 @@ const RECEIVE_REGION_MESSAGES: RegionMessages = RegionMessages {
     index: "checked exchange preflight validated receive index",
 };
 
+#[inline]
+fn copy_run<T: Copy>(
+    destination: &mut [T],
+    destination_stride: usize,
+    source: &[T],
+    source_stride: usize,
+    len: usize,
+) {
+    if destination_stride == 1 && source_stride == 1 {
+        destination[..len].copy_from_slice(&source[..len]);
+    } else {
+        for index in 0..len {
+            destination[index * destination_stride] = source[index * source_stride];
+        }
+    }
+}
+
 /// Copies one region between pencil storage and its contiguous logical
 /// column-major payload form.
 ///
@@ -1159,23 +1207,21 @@ fn copy_region_payload<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bo
     for position in 0..walk.outer_len {
         let payload_end = payload_offset + walk.run_len;
         if PAYLOAD_IS_DESTINATION {
-            if walk.run_stride == 1 {
-                destination[payload_offset..payload_end]
-                    .copy_from_slice(&source[storage_offset..storage_offset + walk.run_len]);
-            } else {
-                for index in 0..walk.run_len {
-                    destination[payload_offset + index] =
-                        source[storage_offset + index * walk.run_stride];
-                }
-            }
-        } else if walk.run_stride == 1 {
-            destination[storage_offset..storage_offset + walk.run_len]
-                .copy_from_slice(&source[payload_offset..payload_end]);
+            copy_run(
+                &mut destination[payload_offset..payload_end],
+                1,
+                &source[storage_offset..],
+                walk.run_stride,
+                walk.run_len,
+            );
         } else {
-            for index in 0..walk.run_len {
-                destination[storage_offset + index * walk.run_stride] =
-                    source[payload_offset + index];
-            }
+            copy_run(
+                &mut destination[storage_offset..],
+                walk.run_stride,
+                &source[payload_offset..payload_end],
+                1,
+                walk.run_len,
+            );
         }
         payload_offset = payload_end;
         if position + 1 == walk.outer_len {
@@ -1259,28 +1305,9 @@ fn transfer_region_regions<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION
     }
 }
 
+#[cfg(test)]
 fn pack_source_regions<T: Copy, const N: usize>(
     peers: &[PeerMetadata<N>],
-    layout: &LocalLayout<'_, N>,
-    source_storage: &[T],
-    send_buffer: &mut [T],
-    send_len: usize,
-    extra_count: usize,
-) {
-    pack_source_regions_skipping(
-        peers,
-        None,
-        layout,
-        source_storage,
-        send_buffer,
-        send_len,
-        extra_count,
-    );
-}
-
-fn pack_source_regions_skipping<T: Copy, const N: usize>(
-    peers: &[PeerMetadata<N>],
-    skip_peer_coordinate: Option<usize>,
     layout: &LocalLayout<'_, N>,
     source_storage: &[T],
     send_buffer: &mut [T],
@@ -1290,7 +1317,7 @@ fn pack_source_regions_skipping<T: Copy, const N: usize>(
     debug_assert_eq!(send_buffer.len(), send_len);
     transfer_region_regions::<T, N, true>(
         peers,
-        skip_peer_coordinate,
+        None,
         layout,
         extra_count,
         source_storage,
@@ -1300,42 +1327,25 @@ fn pack_source_regions_skipping<T: Copy, const N: usize>(
 
 pub(crate) fn pack_source<T: Copy, const N: usize, const M: usize>(
     peers: &[PeerMetadata<N>],
+    skip_peer_coordinate: Option<usize>,
     source_pencil: &Pencil<N, M>,
     source_storage: &[T],
     send_buffer: &mut [T],
     send_len: usize,
     extra_count: usize,
 ) {
-    pack_source_regions(
+    debug_assert_eq!(send_buffer.len(), send_len);
+    transfer_region_regions::<T, N, true>(
         peers,
+        skip_peer_coordinate,
         &LocalLayout::new(source_pencil),
+        extra_count,
         source_storage,
         send_buffer,
-        send_len,
-        extra_count,
     );
 }
 
-pub(crate) fn pack_source_except_self<T: Copy, const N: usize, const M: usize>(
-    peers: &[PeerMetadata<N>],
-    self_coordinate: usize,
-    source_pencil: &Pencil<N, M>,
-    source_storage: &[T],
-    send_buffer: &mut [T],
-    send_len: usize,
-    extra_count: usize,
-) {
-    pack_source_regions_skipping(
-        peers,
-        Some(self_coordinate),
-        &LocalLayout::new(source_pencil),
-        source_storage,
-        send_buffer,
-        send_len,
-        extra_count,
-    );
-}
-
+#[cfg(test)]
 fn unpack_destination_regions<T: Copy, const N: usize>(
     peers: &[PeerMetadata<N>],
     layout: &LocalLayout<'_, N>,
@@ -1343,27 +1353,9 @@ fn unpack_destination_regions<T: Copy, const N: usize>(
     receive_buffer: &[T],
     extra_count: usize,
 ) {
-    unpack_destination_regions_skipping(
-        peers,
-        None,
-        layout,
-        destination_storage,
-        receive_buffer,
-        extra_count,
-    );
-}
-
-fn unpack_destination_regions_skipping<T: Copy, const N: usize>(
-    peers: &[PeerMetadata<N>],
-    skip_peer_coordinate: Option<usize>,
-    layout: &LocalLayout<'_, N>,
-    destination_storage: &mut [T],
-    receive_buffer: &[T],
-    extra_count: usize,
-) {
     transfer_region_regions::<T, N, false>(
         peers,
-        skip_peer_coordinate,
+        None,
         layout,
         extra_count,
         receive_buffer,
@@ -1373,35 +1365,19 @@ fn unpack_destination_regions_skipping<T: Copy, const N: usize>(
 
 pub(crate) fn unpack_destination<T: Copy, const N: usize, const M: usize>(
     peers: &[PeerMetadata<N>],
+    skip_peer_coordinate: Option<usize>,
     destination_pencil: &Pencil<N, M>,
     destination_storage: &mut [T],
     receive_buffer: &[T],
     extra_count: usize,
 ) {
-    unpack_destination_regions(
+    transfer_region_regions::<T, N, false>(
         peers,
+        skip_peer_coordinate,
         &LocalLayout::new(destination_pencil),
-        destination_storage,
-        receive_buffer,
         extra_count,
-    );
-}
-
-pub(crate) fn unpack_destination_except_self<T: Copy, const N: usize, const M: usize>(
-    peers: &[PeerMetadata<N>],
-    self_coordinate: usize,
-    destination_pencil: &Pencil<N, M>,
-    destination_storage: &mut [T],
-    receive_buffer: &[T],
-    extra_count: usize,
-) {
-    unpack_destination_regions_skipping(
-        peers,
-        Some(self_coordinate),
-        &LocalLayout::new(destination_pencil),
-        destination_storage,
         receive_buffer,
-        extra_count,
+        destination_storage,
     );
 }
 
@@ -1422,17 +1398,13 @@ fn copy_region_between<T: Copy, const N: usize>(
     let mut source_offset = source_walk.start;
     let mut destination_offset = destination_walk.start;
     for position in 0..source_walk.outer_len {
-        if source_walk.run_stride == 1 && destination_walk.run_stride == 1 {
-            destination_storage[destination_offset..destination_offset + destination_walk.run_len]
-                .copy_from_slice(
-                    &source_storage[source_offset..source_offset + source_walk.run_len],
-                );
-        } else {
-            for index in 0..source_walk.run_len {
-                destination_storage[destination_offset + index * destination_walk.run_stride] =
-                    source_storage[source_offset + index * source_walk.run_stride];
-            }
-        }
+        copy_run(
+            &mut destination_storage[destination_offset..],
+            destination_walk.run_stride,
+            &source_storage[source_offset..],
+            source_walk.run_stride,
+            source_walk.run_len,
+        );
         if position + 1 == source_walk.outer_len {
             break;
         }
@@ -1563,16 +1535,7 @@ fn changed_axis_sentinel<const N: usize, const M: usize>(
     source: &Pencil<N, M>,
     destination: &Pencil<N, M>,
 ) -> u64 {
-    let mut changed = None;
-    for axis in 0..M {
-        if source.decomposition()[axis] != destination.decomposition()[axis] {
-            if changed.is_some() {
-                return INVALID_AXIS;
-            }
-            changed = Some(axis as u64);
-        }
-    }
-    changed.unwrap_or(INVALID_AXIS)
+    single_changed_axis(source, destination).map_or(INVALID_AXIS, |axis| axis as u64)
 }
 
 fn append_usizes(descriptor: &mut Vec<u64>, values: &[usize]) {

@@ -1,7 +1,6 @@
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
-    time::{Duration, Instant},
 };
 
 #[cfg(test)]
@@ -32,9 +31,8 @@ use crate::{
     transpose::{
         CommunicationMode, OverlapError, POINT_TO_POINT_RESERVED_TAG, PreparedExchange,
         TransposeError, TransposePlanCore, TransposeTiming, TransposeWorkspace,
-        TransposeWorkspaceRequirements, copy_self_region, finish_in_place, pack_source,
-        pack_source_except_self, prepare_in_place, unpack_destination,
-        unpack_destination_except_self,
+        TransposeWorkspaceRequirements, agree_execute_descriptor, copy_self_region,
+        finish_in_place, pack_source, prepare_in_place, timed, timed_total, unpack_destination,
     },
 };
 
@@ -166,17 +164,41 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
     where
         T: Equivalence + Copy,
     {
-        let total = Instant::now();
-        let mut timing = TransposeTiming::default();
-        self.execute_views_impl(
+        timed_total(|timing| {
+            self.execute_views_impl(
+                source,
+                destination,
+                workspace,
+                CommunicationMode::PointToPoint.timed_views_operation(),
+                timing,
+            )
+        })
+    }
+
+    fn copy_self_and_unpack<T: Copy>(
+        &self,
+        source: &[T],
+        destination: &mut [T],
+        receive_buffer: &[T],
+        extra_count: usize,
+    ) {
+        let self_peer = self.core.self_peer();
+        copy_self_region(
+            self_peer,
+            self.core.source().as_ref(),
             source,
+            self.core.destination().as_ref(),
             destination,
-            workspace,
-            CommunicationMode::PointToPoint.timed_views_operation(),
-            Some(&mut timing),
-        )?;
-        timing.total = total.elapsed();
-        Ok(timing)
+            extra_count,
+        );
+        unpack_destination(
+            self.core.peers(),
+            Some(self_peer.peer_coordinate),
+            self.core.destination().as_ref(),
+            destination,
+            receive_buffer,
+            extra_count,
+        );
     }
 
     /// Execution body shared by [`Self::execute_views`] and its timed variant.
@@ -194,7 +216,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         T: Equivalence + Copy,
     {
         let communicator = self.core.source().topology().cartesian();
-        crate::transpose::agree_execute_descriptor::<_, T, N, M>(
+        agree_execute_descriptor::<_, T, N, M>(
             &self.core,
             communicator,
             source.extra_shape(),
@@ -214,29 +236,14 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
             true,
         )?;
 
-        let unpack = timing.as_deref().map(|_| Instant::now());
-        let self_peer = self.core.self_peer();
-        copy_self_region(
-            self_peer,
-            self.core.source().as_ref(),
-            source.as_slice(),
-            self.core.destination().as_ref(),
-            destination.as_mut_slice(),
-            extra_count,
-        );
-        unpack_destination_except_self(
-            self.core.peers(),
-            self_peer.peer_coordinate,
-            self.core.destination().as_ref(),
-            destination.as_mut_slice(),
-            &workspace.receive_buffer[..prepared.requirements.receive_len],
-            extra_count,
-        );
-        if let Some(timing) = timing {
-            timing.unpack = unpack
-                .expect("timed execution has an unpack clock")
-                .elapsed();
-        }
+        timed(timing.as_mut().map(|t| &mut t.unpack), || {
+            self.copy_self_and_unpack(
+                source.as_slice(),
+                destination.as_mut_slice(),
+                &workspace.receive_buffer[..prepared.requirements.receive_len],
+                extra_count,
+            );
+        });
         Ok(())
     }
 
@@ -257,7 +264,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         E: std::fmt::Debug,
     {
         let communicator = self.core.source().topology().cartesian();
-        crate::transpose::agree_execute_descriptor::<_, T, N, M>(
+        agree_execute_descriptor::<_, T, N, M>(
             &self.core,
             communicator,
             source.extra_shape(),
@@ -275,9 +282,9 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
             extra_count,
             true,
             |prepared, send_buffer| {
-                pack_source_except_self(
+                pack_source(
                     self.core.peers(),
-                    self.core.self_peer().peer_coordinate,
+                    Some(self.core.self_peer().peer_coordinate),
                     self.core.source().as_ref(),
                     source.as_slice(),
                     send_buffer,
@@ -286,25 +293,14 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
                 );
             },
             |receive_buffer| {
-                let self_peer = self.core.self_peer();
-                copy_self_region(
-                    self_peer,
-                    self.core.source().as_ref(),
+                self.copy_self_and_unpack(
                     source.as_slice(),
-                    self.core.destination().as_ref(),
-                    destination.as_mut_slice(),
-                    extra_count,
-                );
-                unpack_destination_except_self(
-                    self.core.peers(),
-                    self_peer.peer_coordinate,
-                    self.core.destination().as_ref(),
                     destination.as_mut_slice(),
                     receive_buffer,
                     extra_count,
                 );
                 #[cfg(test)]
-                crate::point_to_point_transpose::test_trace_event("unpack");
+                test_trace_event("unpack");
                 callback(destination.as_mut_slice())
             },
         )
@@ -328,7 +324,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         E: std::fmt::Debug,
     {
         let communicator = self.core.source().topology().cartesian();
-        crate::transpose::agree_execute_descriptor::<_, T, N, M>(
+        agree_execute_descriptor::<_, T, N, M>(
             &self.core,
             communicator,
             array.extra_shape(),
@@ -356,6 +352,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
                     .expect("in-place callback preflight validated active state");
                 pack_source(
                     self.core.peers(),
+                    None,
                     self.core.source().as_ref(),
                     guard.storage_mut(),
                     send_buffer,
@@ -370,13 +367,14 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
                     [..receive_buffer.len()];
                 unpack_destination(
                     self.core.peers(),
+                    None,
                     self.core.destination().as_ref(),
                     destination,
                     receive_buffer,
                     extra_count,
                 );
                 #[cfg(test)]
-                crate::point_to_point_transpose::test_trace_event("unpack");
+                test_trace_event("unpack");
                 callback(destination)
             },
         );
@@ -433,16 +431,14 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
     where
         T: Equivalence + Copy,
     {
-        let total = Instant::now();
-        let mut timing = TransposeTiming::default();
-        self.execute_in_place_impl(
-            array,
-            workspace,
-            CommunicationMode::PointToPoint.timed_in_place_operation(),
-            Some(&mut timing),
-        )?;
-        timing.total = total.elapsed();
-        Ok(timing)
+        timed_total(|timing| {
+            self.execute_in_place_impl(
+                array,
+                workspace,
+                CommunicationMode::PointToPoint.timed_in_place_operation(),
+                timing,
+            )
+        })
     }
 
     /// Execution body shared by [`Self::execute_in_place`] and its timed
@@ -459,7 +455,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         T: Equivalence + Copy,
     {
         let communicator = self.core.source().topology().cartesian();
-        crate::transpose::agree_execute_descriptor::<_, T, N, M>(
+        agree_execute_descriptor::<_, T, N, M>(
             &self.core,
             communicator,
             array.extra_shape(),
@@ -498,20 +494,16 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
                 false,
             ),
         }?;
-        let unpack = timing.as_deref().map(|_| Instant::now());
-        finish_in_place(
-            &self.core,
-            array,
-            destination_index.expect("agreed in-place preflight has a destination layout"),
-            &exchange,
-            &workspace.receive_buffer[..exchange.requirements.receive_len],
-            extra_count,
-        );
-        if let Some(timing) = timing {
-            timing.unpack = unpack
-                .expect("timed execution has an unpack clock")
-                .elapsed();
-        }
+        timed(timing.as_mut().map(|t| &mut t.unpack), || {
+            finish_in_place(
+                &self.core,
+                array,
+                destination_index.expect("agreed in-place preflight has a destination layout"),
+                &exchange,
+                &workspace.receive_buffer[..exchange.requirements.receive_len],
+                extra_count,
+            );
+        });
         Ok(())
     }
 }
@@ -544,18 +536,6 @@ fn agree_preflight_and_reservation<C: CommunicatorCollectives, T, E>(
         });
     }
     local
-}
-
-/// Runs one local execution phase, recording its wall-clock duration in `sink`.
-/// Without a sink the clock is not read at all.
-fn timed<R>(sink: Option<&mut Duration>, phase: impl FnOnce() -> R) -> R {
-    let Some(sink) = sink else {
-        return phase();
-    };
-    let started = Instant::now();
-    let result = phase();
-    *sink = started.elapsed();
-    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -747,26 +727,15 @@ where
         TransposeError::CollectivePreconditionFailed,
         TransposeError::PreparationFailed,
         |prepared, send_buffer| {
-            if skip_self {
-                pack_source_except_self(
-                    plan.peers(),
-                    plan.self_peer().peer_coordinate,
-                    plan.source().as_ref(),
-                    source_storage,
-                    send_buffer,
-                    prepared.requirements.send_len,
-                    extra_count,
-                );
-            } else {
-                pack_source(
-                    plan.peers(),
-                    plan.source().as_ref(),
-                    source_storage,
-                    send_buffer,
-                    prepared.requirements.send_len,
-                    extra_count,
-                );
-            }
+            pack_source(
+                plan.peers(),
+                skip_self.then_some(plan.self_peer().peer_coordinate),
+                plan.source().as_ref(),
+                source_storage,
+                send_buffer,
+                prepared.requirements.send_len,
+                extra_count,
+            );
         },
         |_| (),
         timing,

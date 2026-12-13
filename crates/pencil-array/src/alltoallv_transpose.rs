@@ -1,7 +1,4 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
 
 use mpi::{
     collective::CommunicatorCollectives,
@@ -14,7 +11,7 @@ use crate::{
     transpose::{
         CommunicationMode, PreparedExchange, TransposeError, TransposePlanCore, TransposeWorkspace,
         TransposeWorkspaceRequirements, agree_execute_descriptor, agree_preflight, finish_in_place,
-        pack_source, prepare_in_place, unpack_destination,
+        pack_source, prepare_in_place, timed, timed_total, unpack_destination,
     },
 };
 
@@ -133,17 +130,15 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
     where
         T: Equivalence + Copy,
     {
-        let total = Instant::now();
-        let mut timing = TransposeTiming::default();
-        self.execute_views_impl(
-            source,
-            destination,
-            workspace,
-            CommunicationMode::AllToAllv.timed_views_operation(),
-            Some(&mut timing),
-        )?;
-        timing.total = total.elapsed();
-        Ok(timing)
+        timed_total(|timing| {
+            self.execute_views_impl(
+                source,
+                destination,
+                workspace,
+                CommunicationMode::AllToAllv.timed_views_operation(),
+                timing,
+            )
+        })
     }
 
     /// Executes the transpose by replacing the active layout in shared storage.
@@ -186,16 +181,14 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
     where
         T: Equivalence + Copy,
     {
-        let total = Instant::now();
-        let mut timing = TransposeTiming::default();
-        self.execute_in_place_impl(
-            array,
-            workspace,
-            CommunicationMode::AllToAllv.timed_in_place_operation(),
-            Some(&mut timing),
-        )?;
-        timing.total = total.elapsed();
-        Ok(timing)
+        timed_total(|timing| {
+            self.execute_in_place_impl(
+                array,
+                workspace,
+                CommunicationMode::AllToAllv.timed_in_place_operation(),
+                timing,
+            )
+        })
     }
 
     /// Execution body shared by [`Self::execute_views`] and its timed variant.
@@ -231,6 +224,7 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         timed(timing.as_mut().map(|t| &mut t.pack), || {
             pack_source(
                 self.core.peers(),
+                None,
                 self.core.source().as_ref(),
                 source.as_slice(),
                 &mut workspace.send_buffer[..prepared.requirements.send_len],
@@ -244,6 +238,7 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         timed(timing.as_mut().map(|t| &mut t.unpack), || {
             unpack_destination(
                 self.core.peers(),
+                None,
                 self.core.destination().as_ref(),
                 destination.as_mut_slice(),
                 &workspace.receive_buffer[..prepared.requirements.receive_len],
@@ -286,6 +281,7 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
                 .expect("collective in-place preflight validated the active source");
             pack_source(
                 self.core.peers(),
+                None,
                 self.core.source().as_ref(),
                 source.as_slice(),
                 &mut workspace.send_buffer[..prepared.exchange.requirements.send_len],
@@ -308,17 +304,6 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         });
         Ok(())
     }
-}
-
-/// Runs one local execution phase, recording its wall-clock duration in `sink`.
-/// Without a sink the clock is not read at all.
-fn timed(sink: Option<&mut Duration>, phase: impl FnOnce()) {
-    let Some(sink) = sink else {
-        return phase();
-    };
-    let started = Instant::now();
-    phase();
-    *sink = started.elapsed();
 }
 
 fn execute_exchange<T, const N: usize, const M: usize>(
