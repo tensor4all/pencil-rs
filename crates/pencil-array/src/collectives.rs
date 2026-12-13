@@ -350,7 +350,7 @@ macro_rules! impl_integer_scalar {
 }
 
 macro_rules! impl_float_scalar {
-    ($ty:ty, $norm:ty) => {
+    ($ty:ty, $norm:ty, $sum_component:ident) => {
         impl sealed::Scalar for $ty {}
         impl sealed::Ordered for $ty {}
         impl sealed::Truth for $ty {}
@@ -377,17 +377,12 @@ macro_rules! impl_float_scalar {
                 // A finite partial must not manufacture the opposite infinity
                 // sign and override a globally declared infinity.
                 let global_flags = collective_flags(communicator, local_flags);
-                if global_flags[0] != 0 {
-                    Ok(<$ty>::NAN)
-                } else if global_flags[1] != 0 && global_flags[2] != 0 {
-                    Ok(<$ty>::NAN)
-                } else if global_flags[1] != 0 {
-                    Ok(<$ty>::INFINITY)
-                } else if global_flags[2] != 0 {
-                    Ok(<$ty>::NEG_INFINITY)
-                } else {
-                    Ok(result)
-                }
+                Ok($sum_component(
+                    result,
+                    global_flags[0],
+                    global_flags[1],
+                    global_flags[2],
+                ))
             }
 
             fn nonfinite_flags(self) -> [u32; 6] {
@@ -460,115 +455,70 @@ macro_rules! impl_float_scalar {
     };
 }
 
+macro_rules! impl_complex_scalar {
+    ($ty:ty, $norm:ty, $sum_component:ident, $flags:ident) => {
+        impl sealed::Scalar for $ty {}
+        impl sealed::Truth for $ty {}
+        impl SupportedScalar for $ty {
+            type Norm = $norm;
+
+            fn zero() -> Self {
+                <$ty>::new(0.0, 0.0)
+            }
+
+            fn local_sum(values: &[Self]) -> Result<Self, CollectiveError> {
+                Ok(values
+                    .iter()
+                    .copied()
+                    .fold(Self::zero(), |sum, value| sum + value))
+            }
+
+            fn collective_sum<C: CommunicatorCollectives>(
+                communicator: &C,
+                local: Self,
+                local_flags: [u32; 6],
+            ) -> Result<Self, CollectiveError> {
+                let mut result = local;
+                communicator.all_reduce_into(&local, &mut result, SystemOperation::sum());
+                let global_flags = collective_flags(communicator, local_flags);
+                let real =
+                    $sum_component(result.re, global_flags[0], global_flags[1], global_flags[2]);
+                let imaginary =
+                    $sum_component(result.im, global_flags[3], global_flags[4], global_flags[5]);
+                Ok(Self::new(real, imaginary))
+            }
+
+            fn nonfinite_flags(self) -> [u32; 6] {
+                $flags(self)
+            }
+
+            fn norm_abs(self) -> f64 {
+                f64::from(self.re).hypot(f64::from(self.im))
+            }
+
+            fn truth(self) -> bool {
+                self.re != 0.0 || self.im != 0.0
+            }
+
+            fn append_le_bits(self, bytes: &mut Vec<u8>) {
+                bytes.extend_from_slice(&self.re.to_bits().to_le_bytes());
+                bytes.extend_from_slice(&self.im.to_bits().to_le_bytes());
+            }
+        }
+
+        impl TruthValue for $ty {
+            fn truth(self) -> bool {
+                <Self as SupportedScalar>::truth(self)
+            }
+        }
+    };
+}
+
 impl_integer_scalar!(i32, i64);
-impl_float_scalar!(f32, f32);
-impl_float_scalar!(f64, f64);
-
-impl sealed::Scalar for Complex32 {}
-impl sealed::Truth for Complex32 {}
-impl SupportedScalar for Complex32 {
-    type Norm = f32;
-
-    fn zero() -> Self {
-        Complex32::new(0.0, 0.0)
-    }
-
-    fn local_sum(values: &[Self]) -> Result<Self, CollectiveError> {
-        Ok(values
-            .iter()
-            .copied()
-            .fold(Self::zero(), |sum, value| sum + value))
-    }
-
-    fn collective_sum<C: CommunicatorCollectives>(
-        communicator: &C,
-        local: Self,
-        local_flags: [u32; 6],
-    ) -> Result<Self, CollectiveError> {
-        let mut result = local;
-        communicator.all_reduce_into(&local, &mut result, SystemOperation::sum());
-        let global_flags = collective_flags(communicator, local_flags);
-        let real = sum_component_f32(result.re, global_flags[0], global_flags[1], global_flags[2]);
-        let imaginary =
-            sum_component_f32(result.im, global_flags[3], global_flags[4], global_flags[5]);
-        Ok(Self::new(real, imaginary))
-    }
-
-    fn nonfinite_flags(self) -> [u32; 6] {
-        complex_flags_f32(self)
-    }
-
-    fn norm_abs(self) -> f64 {
-        f64::from(self.re).hypot(f64::from(self.im))
-    }
-
-    fn truth(self) -> bool {
-        self.re != 0.0 || self.im != 0.0
-    }
-    fn append_le_bits(self, bytes: &mut Vec<u8>) {
-        bytes.extend_from_slice(&self.re.to_bits().to_le_bytes());
-        bytes.extend_from_slice(&self.im.to_bits().to_le_bytes());
-    }
-}
-
-impl TruthValue for Complex32 {
-    fn truth(self) -> bool {
-        <Self as SupportedScalar>::truth(self)
-    }
-}
-
-impl sealed::Scalar for Complex64 {}
-impl sealed::Truth for Complex64 {}
-impl SupportedScalar for Complex64 {
-    type Norm = f64;
-
-    fn zero() -> Self {
-        Complex64::new(0.0, 0.0)
-    }
-
-    fn local_sum(values: &[Self]) -> Result<Self, CollectiveError> {
-        Ok(values
-            .iter()
-            .copied()
-            .fold(Self::zero(), |sum, value| sum + value))
-    }
-
-    fn collective_sum<C: CommunicatorCollectives>(
-        communicator: &C,
-        local: Self,
-        local_flags: [u32; 6],
-    ) -> Result<Self, CollectiveError> {
-        let mut result = local;
-        communicator.all_reduce_into(&local, &mut result, SystemOperation::sum());
-        let global_flags = collective_flags(communicator, local_flags);
-        let real = sum_component_f64(result.re, global_flags[0], global_flags[1], global_flags[2]);
-        let imaginary =
-            sum_component_f64(result.im, global_flags[3], global_flags[4], global_flags[5]);
-        Ok(Self::new(real, imaginary))
-    }
-
-    fn nonfinite_flags(self) -> [u32; 6] {
-        complex_flags_f64(self)
-    }
-
-    fn norm_abs(self) -> f64 {
-        self.re.hypot(self.im)
-    }
-
-    fn truth(self) -> bool {
-        self.re != 0.0 || self.im != 0.0
-    }
-    fn append_le_bits(self, bytes: &mut Vec<u8>) {
-        bytes.extend_from_slice(&self.re.to_bits().to_le_bytes());
-        bytes.extend_from_slice(&self.im.to_bits().to_le_bytes());
-    }
-}
-
-impl TruthValue for Complex64 {
-    fn truth(self) -> bool {
-        <Self as SupportedScalar>::truth(self)
-    }
-}
+impl_float_scalar!(f32, f32, sum_component_f32);
+impl_float_scalar!(f64, f64, sum_component_f64);
+impl_complex_scalar!(Complex32, f32, sum_component_f32, complex_flags_f32);
+impl_complex_scalar!(Complex64, f64, sum_component_f64, complex_flags_f64);
 
 impl sealed::Truth for bool {}
 impl TruthValue for bool {
@@ -868,11 +818,10 @@ where
         type_name::<(F, R)>(),
         OP_MAP_REDUCE_MANY,
     )?;
-    let (partials, mut refs) = reserve_partials_and_refs::<U, T, _>(
+    let (partials, mut refs) = reserve_agreed_vecs::<U, &T, _>(
         communicator,
-        communicator_size(communicator)?,
-        neutral,
-        inputs.len(),
+        (communicator_size(communicator)?, Some(neutral)),
+        (inputs.len(), None),
     )?;
     let mut local = neutral;
     for_each_many(inputs, &mut plan, &mut refs, |values| {
@@ -1002,13 +951,13 @@ where
         local = U::local_extreme(&[local, value], minimum);
         flags = merge_flags(flags, value.nonfinite_flags());
     });
-    let result = U::collective_extreme(communicator, local, minimum);
-    let flags = collective_flags(communicator, flags);
-    Ok((plan.global_count != 0).then_some(if flags[0] != 0 {
-        U::nan_value()
-    } else {
-        result
-    }))
+    Ok(finish_extreme(
+        communicator,
+        local,
+        flags,
+        minimum,
+        plan.global_count,
+    ))
 }
 
 /// Maps two locally aligned inputs and folds their mapped pairs in rank order.
@@ -1756,17 +1705,6 @@ fn reserve_agreed_vec<T: Clone, C: CommunicatorCollectives>(
     reserve_agreed_vecs::<T, (), _>(communicator, (len, init), (0, None)).map(|(values, _)| values)
 }
 
-/// Reserves the rank partials and the scratch reference vector with one
-/// agreement. The partials are filled; the references keep zero length.
-fn reserve_partials_and_refs<'v, U: Clone, T, C: CommunicatorCollectives>(
-    communicator: &C,
-    size: usize,
-    neutral: U,
-    ref_count: usize,
-) -> Result<(Vec<U>, Vec<&'v T>), CollectiveError> {
-    reserve_agreed_vecs::<U, &'v T, _>(communicator, (size, Some(neutral)), (ref_count, None))
-}
-
 /// Gathers one partial per rank and folds the partials in rank order.
 fn fold_rank_partials<T, R, C>(
     communicator: &C,
@@ -1977,16 +1915,11 @@ where
     L: LocalArrayLayout<T, N, M>,
     T: SupportedScalar,
 {
-    let prepared = prepare_layout::<L, T, T, N, M>(layout, operation, 0, type_name::<()>())?;
+    prepare_layout::<L, T, T, N, M>(layout, operation, 0, type_name::<()>())?;
     let communicator = layout.pencil().topology().communicator();
     let value = agree_sum_result(communicator, T::local_sum(layout.as_slice()))?;
     let local_flags = values_nonfinite_flags(layout.as_slice().iter().copied());
-    let _ = prepared;
-    T::collective_sum(
-        layout.pencil().topology().communicator(),
-        value,
-        local_flags,
-    )
+    T::collective_sum(communicator, value, local_flags)
 }
 
 fn extreme_layout<L, T, const N: usize, const M: usize>(
@@ -2011,11 +1944,12 @@ where
     L: LocalArrayLayout<T, N, M>,
     T: SupportedScalar,
 {
-    let prepared = prepare_layout::<L, T, T::Norm, N, M>(layout, operation, 0, type_name::<()>())?;
+    let global_count =
+        prepare_layout::<L, T, T::Norm, N, M>(layout, operation, 0, type_name::<()>())?;
     norm_values(
         layout.pencil().topology().communicator(),
         layout.as_slice(),
-        prepared,
+        global_count,
     )
 }
 
@@ -2129,7 +2063,7 @@ where
     U: OrderedScalar,
     F: FnMut(&T) -> U,
 {
-    let prepared = prepare_layout::<L, T, U, N, M>(layout, operation, 0, callback_name)?;
+    let global_count = prepare_layout::<L, T, U, N, M>(layout, operation, 0, callback_name)?;
     let communicator = layout.pencil().topology().communicator();
     let mut local = U::local_extreme(&[], minimum);
     let mut flags = [0_u32; 6];
@@ -2138,15 +2072,34 @@ where
         local = U::local_extreme(&[local, mapped], minimum);
         flags = merge_flags(flags, mapped.nonfinite_flags());
     }
+    Ok(finish_extreme(
+        communicator,
+        local,
+        flags,
+        minimum,
+        global_count,
+    ))
+}
+
+fn finish_extreme<U, C: CommunicatorCollectives>(
+    communicator: &C,
+    local: U,
+    local_flags: [u32; 6],
+    minimum: bool,
+    global_count: usize,
+) -> Option<U>
+where
+    U: OrderedScalar,
+{
     let result = U::collective_extreme(communicator, local, minimum);
-    let flags = collective_flags(communicator, flags);
-    Ok(if prepared.global_count == 0 {
+    let flags = collective_flags(communicator, local_flags);
+    if global_count == 0 {
         None
     } else if flags[0] != 0 {
         Some(U::nan_value())
     } else {
         Some(result)
-    })
+    }
 }
 
 fn mapped_norm_layout<L, T, U, F, const N: usize, const M: usize>(
@@ -2159,13 +2112,14 @@ where
     U: SupportedScalar,
     F: FnMut(&T) -> U,
 {
-    let prepared = prepare_layout::<L, T, U::Norm, N, M>(layout, operation, 0, type_name::<F>())?;
+    let global_count =
+        prepare_layout::<L, T, U::Norm, N, M>(layout, operation, 0, type_name::<F>())?;
     let communicator = layout.pencil().topology().communicator();
     let mut state = NormState::default();
     for value in layout.as_slice() {
         state.push(f(value));
     }
-    Ok(state.finish(communicator, prepared.global_count))
+    Ok(state.finish(communicator, global_count))
 }
 
 fn finish_sum_prepared<T, C: CommunicatorCollectives>(
@@ -2264,7 +2218,7 @@ impl NormState {
 fn norm_values<T, C: CommunicatorCollectives>(
     communicator: &C,
     values: &[T],
-    prepared: PreparedLayout,
+    global_count: usize,
 ) -> Result<T::Norm, CollectiveError>
 where
     T: SupportedScalar,
@@ -2288,7 +2242,7 @@ where
     if global_max.is_infinite() {
         return Ok(<T::Norm as NormOutput>::from_f64(f64::INFINITY));
     }
-    if global_max == 0.0 || prepared.global_count == 0 {
+    if global_max == 0.0 || global_count == 0 {
         return Ok(<T::Norm as NormOutput>::from_f64(0.0));
     }
 
@@ -2303,17 +2257,12 @@ where
     ))
 }
 
-#[derive(Debug)]
-struct PreparedLayout {
-    global_count: usize,
-}
-
 fn prepare_layout<L, T, U, const N: usize, const M: usize>(
     layout: &L,
     operation: u64,
     root_word: u64,
     callback_name: &str,
-) -> Result<PreparedLayout, CollectiveError>
+) -> Result<usize, CollectiveError>
 where
     L: LocalArrayLayout<T, N, M>,
 {
@@ -2344,9 +2293,7 @@ where
             .err()
             .unwrap_or(CollectiveError::CollectivePreconditionFailed));
     }
-    Ok(PreparedLayout {
-        global_count: global_count.expect("collective global count validation succeeded"),
-    })
+    Ok(global_count.expect("collective global count validation succeeded"))
 }
 
 fn descriptor_len<T, U, const N: usize, const M: usize>(
@@ -2553,51 +2500,35 @@ fn merge_flags(mut left: [u32; 6], right: [u32; 6]) -> [u32; 6] {
     left
 }
 
-fn sum_component_f32(value: f32, nan: u32, positive: u32, negative: u32) -> f32 {
-    if nan != 0 || (positive != 0 && negative != 0) {
-        f32::NAN
-    } else if positive != 0 {
-        f32::INFINITY
-    } else if negative != 0 {
-        f32::NEG_INFINITY
-    } else {
-        value
-    }
+macro_rules! impl_float_nonfinite_helpers {
+    ($ty:ty, $complex:ty, $sum_component:ident, $complex_flags:ident) => {
+        fn $sum_component(value: $ty, nan: u32, positive: u32, negative: u32) -> $ty {
+            if nan != 0 || (positive != 0 && negative != 0) {
+                <$ty>::NAN
+            } else if positive != 0 {
+                <$ty>::INFINITY
+            } else if negative != 0 {
+                <$ty>::NEG_INFINITY
+            } else {
+                value
+            }
+        }
+
+        fn $complex_flags(value: $complex) -> [u32; 6] {
+            [
+                u32::from(value.re.is_nan()),
+                u32::from(value.re.is_infinite() && value.re.is_sign_positive()),
+                u32::from(value.re.is_infinite() && value.re.is_sign_negative()),
+                u32::from(value.im.is_nan()),
+                u32::from(value.im.is_infinite() && value.im.is_sign_positive()),
+                u32::from(value.im.is_infinite() && value.im.is_sign_negative()),
+            ]
+        }
+    };
 }
 
-fn sum_component_f64(value: f64, nan: u32, positive: u32, negative: u32) -> f64 {
-    if nan != 0 || (positive != 0 && negative != 0) {
-        f64::NAN
-    } else if positive != 0 {
-        f64::INFINITY
-    } else if negative != 0 {
-        f64::NEG_INFINITY
-    } else {
-        value
-    }
-}
-
-fn complex_flags_f32(value: Complex32) -> [u32; 6] {
-    [
-        u32::from(value.re.is_nan()),
-        u32::from(value.re.is_infinite() && value.re.is_sign_positive()),
-        u32::from(value.re.is_infinite() && value.re.is_sign_negative()),
-        u32::from(value.im.is_nan()),
-        u32::from(value.im.is_infinite() && value.im.is_sign_positive()),
-        u32::from(value.im.is_infinite() && value.im.is_sign_negative()),
-    ]
-}
-
-fn complex_flags_f64(value: Complex64) -> [u32; 6] {
-    [
-        u32::from(value.re.is_nan()),
-        u32::from(value.re.is_infinite() && value.re.is_sign_positive()),
-        u32::from(value.re.is_infinite() && value.re.is_sign_negative()),
-        u32::from(value.im.is_nan()),
-        u32::from(value.im.is_infinite() && value.im.is_sign_positive()),
-        u32::from(value.im.is_infinite() && value.im.is_sign_negative()),
-    ]
-}
+impl_float_nonfinite_helpers!(f32, Complex32, sum_component_f32, complex_flags_f32);
+impl_float_nonfinite_helpers!(f64, Complex64, sum_component_f64, complex_flags_f64);
 
 fn prepare_integer_collective_sum<T, C>(communicator: &C) -> Result<Vec<T>, CollectiveError>
 where
@@ -2669,7 +2600,8 @@ where
     let communicator = view.pencil().topology().communicator();
     let parsed_root = root.try_into().ok();
     let root_word = parsed_root.map_or(INVALID_WORD, |value| value as u64);
-    let prepared = prepare_layout::<_, T, T, N, M>(view, OP_GATHER, root_word, type_name::<()>())?;
+    let global_count =
+        prepare_layout::<_, T, T, N, M>(view, OP_GATHER, root_word, type_name::<()>())?;
     let size = view.pencil().topology().size();
     let root_rank = parsed_root.and_then(|value| i32::try_from(value).ok());
     let root_valid = root_rank.is_some_and(|rank| rank >= 0 && rank < communicator.size());
@@ -2694,7 +2626,7 @@ where
     let (root, root_rank) = parsed_root
         .zip(root_rank)
         .expect("collective root validation succeeded");
-    let metadata = build_gather_metadata(view, prepared.global_count);
+    let metadata = build_gather_metadata(view, global_count);
     let metadata_ok = metadata.is_ok();
     if !collective_valid(communicator, metadata_ok) {
         return Err(metadata
@@ -2728,9 +2660,9 @@ where
     let mut allocation_error = None;
     if metadata_consistent && rank == root {
         let mut global = Vec::new();
-        if global.try_reserve_exact(prepared.global_count).is_err() {
+        if global.try_reserve_exact(global_count).is_err() {
             allocation_error = Some(CollectiveError::AllocationFailed {
-                elements: prepared.global_count,
+                elements: global_count,
             });
         } else {
             let mut scratch = Vec::new();
@@ -2751,10 +2683,7 @@ where
     }
 
     let gather_communicator = communicator.duplicate();
-    if prepared.global_count != 0
-        && metadata.first_nonempty != root
-        && rank == metadata.first_nonempty
-    {
+    if global_count != 0 && metadata.first_nonempty != root && rank == metadata.first_nonempty {
         let seed = &view.as_slice()[0];
         gather_communicator
             .process_at_rank(root_rank)
@@ -2765,7 +2694,7 @@ where
         let (global, scratch) = root_buffers
             .as_mut()
             .expect("root allocation agreement created root buffers");
-        let seed = if prepared.global_count == 0 {
+        let seed = if global_count == 0 {
             None
         } else if metadata.first_nonempty == root {
             Some(view.as_slice()[0])
@@ -2778,7 +2707,7 @@ where
             )
         };
         if let Some(seed) = seed {
-            global.resize_with(prepared.global_count, || seed);
+            global.resize_with(global_count, || seed);
             scratch.resize_with(metadata.maximum_count, || seed);
         }
 
