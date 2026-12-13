@@ -26,9 +26,10 @@ The model checks deadlock freedom and `EventuallyAllDone` under weak fairness.
 
 The inputs model a representative descriptor length, two remap chunks and
 an asymmetric request matrix. Failures represent the first failing stage.
-The model assumes exact reductions and successful transport. It does not
-simulate asynchronous MPI progress or the ordering of individual payload
-values. See the [Lean modules](../README.md) for value proofs.
+The model assumes exact reductions and successful transport. The gather
+sender and receiver use the same block count. The model checks the order
+and presence of rendezvous, not agreement on block lengths or asynchronous
+MPI progress. The [Lean modules](../README.md) cover array values.
 
 ## P2P transpose
 

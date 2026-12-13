@@ -198,8 +198,8 @@
     value outside the word width. In isolated copies, omitting `- 1` from the
     complement or using floor instead of ceiling division for the chunk count
     broke a proof.
-- **TLA+** (`./spec/tla/verify_tla.sh`, TLC2 `v1.8.0` on OpenJDK 25 locally
-  and Temurin 21 in hosted `tla-models` CI):
+- **TLA+** (`./spec/tla/verify_tla.sh`, OpenJDK 25 locally and Temurin 21
+  in hosted `tla-models` CI):
   - All four 3-rank configurations (`P2pOverlap3Ranks.cfg`,
     `P2pOverlap3RanksSkipSelf.cfg`, `P2pOverlap3RanksSparse.cfg`,
     `P2pOverlap3RanksIdleRank.cfg`) passed with zero errors (7,946 / 3,995 /
@@ -216,11 +216,11 @@
     `./spec/tla/verify_tla.sh /tmp/tla2tools-v1.8.0.jar` completed in 7.02 s
     in one local run. In a temporary copy, adding `Orphan.cfg` or `Orphan.tla`
     separately made the runner exit 1 before invoking TLC.
-  - Collective protocol (issue #266, Wave 2 Step C-1). With the pinned
-    TLC v1.8.0 jar (revision `308bdb6`), OpenJDK 25.0.5.1, and two workers,
+  - Collective protocol (issue #266, Wave 2 Step C-1). With the stable
+    TLC v1.7.4 jar (revision `5a47802`), OpenJDK 25.0.5.1, and two workers,
     `./spec/tla/verify_tla.sh "$jar"` passed all eight configurations in
-    272.82 seconds in one local run under load. This is not a hosted job
-    timing. The new configurations reached 660 distinct states for mixed
+    239.51 seconds in one local run. The previous v1.8.0 prerelease
+    (revision `308bdb6`) reached identical state counts. The new configurations reached 660 distinct states for mixed
     APIs, 158 for single-rank gather, 10,022 for three-rank gather, and
     6,304 for remap. In scratch copies, negated reachability checks produced
     witnesses for all-empty gather, root allocation failure alongside a
