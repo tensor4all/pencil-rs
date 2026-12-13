@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use mpi::collective::{CommunicatorCollectives, SystemOperation};
+use mpi::collective::CommunicatorCollectives;
 use mpi::traits::Communicator;
 use num_complex::{Complex32, Complex64};
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
@@ -11,7 +11,7 @@ use pencil_io::{
 use pencil_io::{MpiFileSession, MpiIoOptions, MpiSessionError, ScalarType, write_mpi_collection};
 
 mod support;
-use support::{cleanup_owned_temp_dir, owned_temp_dir, root_status};
+use support::{all_ranks, cleanup_owned_temp_dir, owned_temp_dir, root_status};
 
 fn barrier_file<C: CommunicatorCollectives>(c: &C, path: &Path, bytes: &[u8]) {
     if c.rank() == 0 {
@@ -48,6 +48,40 @@ fn u64_at(b: &[u8], p: usize) -> u64 {
 
 // Keep these fixtures independent of the array writers: catalog decoding must
 // be tested against the on-disk codes, not only against Rust type dispatch.
+fn v1_fixture(
+    global: &[u64],
+    extra: &[u64],
+    grid: &[u64],
+    perm: &[u64],
+    code: u64,
+    width: usize,
+    payload: usize,
+) -> Vec<u8> {
+    let header_len = 96 + (global.len() + extra.len() + grid.len() + perm.len()) * 8;
+    let mut h = vec![0u8; 96];
+    h[..8].copy_from_slice(b"PENCILIO");
+    for (p, x) in [
+        (8, 4),
+        (16, header_len as u64),
+        (24, COMMIT_WORD),
+        (32, global.len() as u64),
+        (40, code),
+        (48, width as u64),
+        (56, extra.len() as u64),
+        (64, header_len as u64),
+        (72, payload as u64),
+        (80, grid.len() as u64),
+        (88, 0),
+    ] {
+        h[p..p + 8].copy_from_slice(&x.to_le_bytes());
+    }
+    for x in global.iter().chain(extra).chain(grid).chain(perm) {
+        h.extend_from_slice(&x.to_le_bytes());
+    }
+    h.resize(h.len() + payload, 0);
+    h
+}
+
 fn native_fixture(code: u64, width: usize) -> Vec<u8> {
     native_fixture_grid(&[1], code, width)
 }
@@ -62,97 +96,21 @@ fn native_fixture_arrays(
 ) -> Vec<u8> {
     // The fixed header and an empty payload extent stay structurally valid so
     // a test can isolate the array-validation precedence.
-    let n = global.len();
-    let er = extra.len();
-    let header_len = 96 + (n + er + grid.len() + perm.len()) * 8;
-    let mut h = vec![0u8; 96];
-    h[..8].copy_from_slice(b"PENCILIO");
-    for (p, x) in [
-        (8, 4),
-        (16, header_len as u64),
-        (24, COMMIT_WORD),
-        (32, n as u64),
-        (40, code),
-        (48, width as u64),
-        (56, er as u64),
-        (64, header_len as u64),
-        (72, 0),
-        (80, grid.len() as u64),
-        (88, 0),
-    ] {
-        h[p..p + 8].copy_from_slice(&x.to_le_bytes());
-    }
-    for x in global.iter().chain(extra).chain(grid).chain(perm) {
-        h.extend_from_slice(&x.to_le_bytes());
-    }
-    h
+    v1_fixture(global, extra, grid, perm, code, width, 0)
 }
 
 fn native_fixture_grid(grid: &[u64], code: u64, width: usize) -> Vec<u8> {
-    let n = 2usize;
-    let er = 2usize;
     let global = [4u64, 5];
     let extra = [3u64, 2];
-    let perm = [0u64, 1];
-    let header_len = 96 + (n + er + grid.len() + n) * 8;
     let payload = global.iter().chain(extra.iter()).product::<u64>() as usize * width;
-    let mut h = vec![0u8; 96];
-    h[..8].copy_from_slice(b"PENCILIO");
-    for (p, x) in [
-        (8, 4),
-        (16, header_len as u64),
-        (24, 0x434f_4d4d_4954_5445u64),
-        (32, n as u64),
-        (40, code),
-        (48, width as u64),
-        (56, er as u64),
-        (64, header_len as u64),
-        (72, payload as u64),
-        (80, grid.len() as u64),
-        (88, 0),
-    ] {
-        h[p..p + 8].copy_from_slice(&x.to_le_bytes());
-    }
-    for x in global
-        .into_iter()
-        .chain(extra)
-        .chain(grid.iter().copied())
-        .chain(perm)
-    {
-        h.extend_from_slice(&x.to_le_bytes());
-    }
-    h.extend(vec![0; payload]);
-    h
+    v1_fixture(&global, &extra, grid, &[0, 1], code, width, payload)
 }
 
 fn native_rank_fixture(n: usize, er: usize) -> Vec<u8> {
-    let grid = [1u64];
-    let header_len = 96 + (n + er + grid.len() + n) * 8;
-    let mut bytes = vec![0u8; 96];
-    bytes[..8].copy_from_slice(b"PENCILIO");
-    for (offset, value) in [
-        (8, 4),
-        (16, header_len as u64),
-        (24, COMMIT_WORD),
-        (32, n as u64),
-        (40, ScalarType::F32.code()),
-        (48, 4),
-        (56, er as u64),
-        (64, header_len as u64),
-        (72, 4),
-        (80, grid.len() as u64),
-        (88, 0),
-    ] {
-        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-    }
-    for value in std::iter::repeat_n(1u64, n + er)
-        .chain(grid)
-        .chain(0..n as u64)
-    {
-        bytes.extend_from_slice(&value.to_le_bytes());
-    }
-    bytes.extend_from_slice(&[0; 4]);
-    bytes
+    let global = vec![1u64; n];
+    let extra = vec![1u64; er];
+    let perm: Vec<u64> = (0..n as u64).collect();
+    v1_fixture(&global, &extra, &[1], &perm, ScalarType::F32.code(), 4, 4)
 }
 
 /// One committed named v4 record with global `[4, 5]` and extra `[3, 2]`.
@@ -663,9 +621,7 @@ fn catalog_integration() {
             }
             _ => false,
         };
-        let mut all_ok = 0;
-        comm.all_reduce_into(&i32::from(ok), &mut all_ok, SystemOperation::min());
-        assert!(all_ok == 1, "old container magic {index}: {got:?}");
+        assert!(all_ranks(comm, ok), "old container magic {index}: {got:?}");
     }
     for version in [1u64, 2, 3] {
         let path = dir.join(format!("named-old-version-{version}.pio"));
@@ -685,9 +641,10 @@ fn catalog_integration() {
             }
             _ => false,
         };
-        let mut all_ok = 0;
-        comm.all_reduce_into(&i32::from(ok), &mut all_ok, SystemOperation::min());
-        assert!(all_ok == 1, "old container version {version}: {got:?}");
+        assert!(
+            all_ranks(comm, ok),
+            "old container version {version}: {got:?}"
+        );
     }
 
     // A committed v1 prefix followed by garbage is rejected by the strict catalog.
@@ -1000,10 +957,8 @@ fn catalog_integration() {
     comm.barrier();
     let strict_empty = read_mpi_named_catalog(&empty_named, comm);
     let strict_ok = matches!(&strict_empty, Err(CatalogError::InvalidTail));
-    let mut all_ok = 0;
-    comm.all_reduce_into(&i32::from(strict_ok), &mut all_ok, SystemOperation::min());
     assert!(
-        all_ok == 1,
+        all_ranks(comm, strict_ok),
         "empty v4 strict path catalog: {strict_empty:?}"
     );
     {
@@ -1012,9 +967,10 @@ fn catalog_integration() {
         let catalog = session.catalog();
         let close = session.close();
         let catalog_ok = matches!(catalog, Ok(records) if records.is_empty()) && close.is_ok();
-        let mut all_ok = 0;
-        comm.all_reduce_into(&i32::from(catalog_ok), &mut all_ok, SystemOperation::min());
-        assert!(all_ok == 1, "empty v4 session catalog/close");
+        assert!(
+            all_ranks(comm, catalog_ok),
+            "empty v4 session catalog/close"
+        );
     }
 
     // The 65,536-record catalog limit and the unbounded path read bound. Build
@@ -1306,10 +1262,10 @@ fn hdf_cases<C: Communicator>(
             field: "missing HDF5 attribute"
         }))
     );
-    let local_ok = i32::from(missing_typed);
-    let mut all_ok = 0;
-    comm.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
-    assert_eq!(all_ok, 1, "missing metadata catalog: {missing_result:?}");
+    assert!(
+        all_ranks(comm, missing_typed),
+        "missing metadata catalog: {missing_result:?}"
+    );
 
     let old = dir.join("old.h5");
     write_hdf5(&old, a.view()).unwrap();

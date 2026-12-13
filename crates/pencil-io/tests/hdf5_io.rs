@@ -16,8 +16,8 @@ use pencil_io::{
 mod hdf5_v4;
 mod support;
 use support::{
-    cleanup_owned_temp_dir, owned_temp_dir, reset_file, root_read, root_status,
-    run_decomposition_mismatch_scenario, run_scalar_case,
+    all_ranks, cleanup_owned_temp_dir, owned_temp_dir, record_family_case, reset_file, root_read,
+    root_status, run_decomposition_mismatch_scenario, run_scalar_case,
 };
 
 const COMMIT_MARKER: u64 = 0x434f_4d4d_4954_5445;
@@ -117,6 +117,21 @@ where
     world.barrier();
 }
 
+fn prepare_leaf_case<C, F>(world: &C, baseline: &Path, case: &Path, mutate: F)
+where
+    C: CommunicatorCollectives,
+    F: FnOnce(&hdf5_metno::Dataset) -> Result<(), String>,
+{
+    prepare_case(world, baseline, case, |case| {
+        let file = h5(File::open_rw(case))?;
+        let dataset =
+            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
+        mutate(&dataset)?;
+        h5(file.flush())?;
+        h5(file.close())
+    });
+}
+
 fn assert_hdf5_failure<C, F>(
     world: &C,
     path: &Path,
@@ -132,13 +147,7 @@ fn assert_hdf5_failure<C, F>(
         Err(error) => expected(error) && destination.as_slice() == before.as_slice(),
         Ok(()) => false,
     };
-    let mut all_ok = 0;
-    world.all_reduce_into(
-        &i32::from(ok),
-        &mut all_ok,
-        mpi::collective::SystemOperation::min(),
-    );
-    assert_eq!(all_ok, 1, "unexpected HDF5 result: {read:?}");
+    assert!(all_ranks(world, ok), "unexpected HDF5 result: {read:?}");
     world.barrier();
 }
 
@@ -149,25 +158,7 @@ fn record_issue143<C: mpi::collective::CommunicatorCollectives>(
     ok: bool,
     detail: &str,
 ) {
-    if !ok {
-        eprintln!("issue143 {name} rank={}: {detail}", world.rank());
-    }
-    let local_ok = i32::from(ok);
-    let mut all_ok = 0;
-    world.all_reduce_into(
-        &local_ok,
-        &mut all_ok,
-        mpi::collective::SystemOperation::min(),
-    );
-    if world.rank() == 0 {
-        eprintln!(
-            "issue143 {name}: {}",
-            if all_ok == 1 { "PASS" } else { "FAIL" }
-        );
-    }
-    if all_ok == 0 {
-        failures.push(name.to_owned());
-    }
+    record_family_case(world, "issue143", failures, name, ok, detail);
 }
 
 // N=32 spatial axes plus ExtraShape([1]) make the physical HDF5 dataspace
@@ -330,16 +321,6 @@ fn issue143_rank33_cases<
     failures
 }
 
-fn all_ranks<C: CommunicatorCollectives>(world: &C, ok: bool) -> bool {
-    let mut all_ok = 0;
-    world.all_reduce_into(
-        &i32::from(ok),
-        &mut all_ok,
-        mpi::collective::SystemOperation::min(),
-    );
-    all_ok == 1
-}
-
 fn hdf5_launcher_environment_matches(
     launcher_rank: Result<String, std::env::VarError>,
     launcher_size: Result<String, std::env::VarError>,
@@ -434,13 +415,7 @@ fn hdf5_rank_size<C: Communicator + CommunicatorCollectives>(
         rank,
         size,
     );
-    let mut all_ok = 0;
-    world.all_reduce_into(
-        &i32::from(local),
-        &mut all_ok,
-        mpi::collective::SystemOperation::min(),
-    );
-    if all_ok != 1 {
+    if !all_ranks(world, local) {
         return Err(format!(
             "Open MPI world environment disagrees with Rust MPI rank={rank} size={size}"
         ));
@@ -460,13 +435,7 @@ fn root_v4_observation<C: CommunicatorCollectives>(
     } else {
         Ok((Vec::new(), 0))
     };
-    let mut all_ok = 0;
-    world.all_reduce_into(
-        &i32::from(prepared.is_ok()),
-        &mut all_ok,
-        mpi::collective::SystemOperation::min(),
-    );
-    if all_ok != 1 {
+    if !all_ranks(world, prepared.is_ok()) {
         return Err(prepared
             .err()
             .unwrap_or_else(|| "peer root observation failed".to_owned()));
@@ -934,13 +903,8 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
     ));
     world.barrier();
 
-    prepare_case(&world, &baseline_path, &case_path, |case| {
-        let file = h5(File::open_rw(case))?;
-        let dataset =
-            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
-        h5(dataset.delete_attr("pencil_io_width"))?;
-        h5(file.flush())?;
-        h5(file.close())
+    prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
+        h5(dataset.delete_attr("pencil_io_width"))
     });
     assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
         matches!(
@@ -951,15 +915,10 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
         )
     });
 
-    prepare_case(&world, &baseline_path, &case_path, |case| {
-        let file = h5(File::open_rw(case))?;
-        let dataset =
-            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
+    prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
         h5(dataset.delete_attr("pencil_io_type"))?;
         let attr = h5(dataset.new_attr::<u32>().create("pencil_io_type"))?;
-        h5(attr.as_writer().write_scalar(&5u32))?;
-        h5(file.flush())?;
-        h5(file.close())
+        h5(attr.as_writer().write_scalar(&5u32))
     });
     assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
         matches!(
@@ -970,13 +929,8 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
         )
     });
 
-    prepare_case(&world, &baseline_path, &case_path, |case| {
-        let file = h5(File::open_rw(case))?;
-        let dataset =
-            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
-        replace_u64_attr(&dataset, "pencil_io_width", &[4, 4])?;
-        h5(file.flush())?;
-        h5(file.close())
+    prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
+        replace_u64_attr(dataset, "pencil_io_width", &[4, 4])
     });
     assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
         matches!(
@@ -988,13 +942,8 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
     });
 
     for version in [1u64, 2, 3] {
-        prepare_case(&world, &baseline_path, &case_path, |case| {
-            let file = h5(File::open_rw(case))?;
-            let dataset =
-                h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
-            replace_u64_attr(&dataset, "pencil_io_version", &[version])?;
-            h5(file.flush())?;
-            h5(file.close())
+        prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
+            replace_u64_attr(dataset, "pencil_io_version", &[version])
         });
         assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
             matches!(
@@ -1021,13 +970,8 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
     // The parallel catalog validates the scalar descriptor in its own agreed
     // phase before the general metadata agreement; the session keeps its own
     // combined "session catalog scalar metadata" phase.
-    prepare_case(&world, &baseline_path, &case_path, |case| {
-        let file = h5(File::open_rw(case))?;
-        let dataset =
-            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
-        replace_u64_attr(&dataset, "pencil_io_type", &[99])?;
-        h5(file.flush())?;
-        h5(file.close())
+    prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
+        replace_u64_attr(dataset, "pencil_io_type", &[99])
     });
     let scalar_error = read_hdf5_catalog(&case_path, catalog_topology.communicator()).unwrap_err();
     assert!(matches!(
@@ -1042,13 +986,8 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
     // longer reads, so both paths name the code instead of calling the file
     // malformed, and the destination stays untouched.
     for code in [1u64, 2, 3, 4, 6, 8] {
-        prepare_case(&world, &baseline_path, &case_path, |case| {
-            let file = h5(File::open_rw(case))?;
-            let dataset =
-                h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
-            replace_u64_attr(&dataset, "pencil_io_type", &[code])?;
-            h5(file.flush())?;
-            h5(file.close())
+        prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
+            replace_u64_attr(dataset, "pencil_io_type", &[code])
         });
         assert_hdf5_failure(
             &world,
@@ -1110,13 +1049,8 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
         world.barrier();
     }
 
-    prepare_case(&world, &baseline_path, &case_path, |case| {
-        let file = h5(File::open_rw(case))?;
-        let dataset =
-            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
-        replace_u64_attr(&dataset, "pencil_io_commit", &[7])?;
-        h5(file.flush())?;
-        h5(file.close())
+    prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
+        replace_u64_attr(dataset, "pencil_io_commit", &[7])
     });
     assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
         matches!(
@@ -1127,13 +1061,8 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
         )
     });
 
-    prepare_case(&world, &baseline_path, &case_path, |case| {
-        let file = h5(File::open_rw(case))?;
-        let dataset =
-            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
-        replace_u64_attr(&dataset, "pencil_io_commit", &[INCOMPLETE_MARKER])?;
-        h5(file.flush())?;
-        h5(file.close())
+    prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
+        replace_u64_attr(dataset, "pencil_io_commit", &[INCOMPLETE_MARKER])
     });
     assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
         matches!(error, IoError::IncompleteFile)
@@ -1142,14 +1071,9 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
     // #180: an invalid scalar descriptor remains primary when the same file is
     // also uncommitted. The commit marker is checked by the same gate, but the
     // scalar metadata failure is the scalar-priority error on every rank.
-    prepare_case(&world, &baseline_path, &case_path, |case| {
-        let file = h5(File::open_rw(case))?;
-        let dataset =
-            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
-        replace_u64_attr(&dataset, "pencil_io_commit", &[INCOMPLETE_MARKER])?;
-        replace_u64_attr(&dataset, "pencil_io_type", &[99])?;
-        h5(file.flush())?;
-        h5(file.close())
+    prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
+        replace_u64_attr(dataset, "pencil_io_commit", &[INCOMPLETE_MARKER])?;
+        replace_u64_attr(dataset, "pencil_io_type", &[99])
     });
     assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
         matches!(
@@ -1160,13 +1084,8 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
         )
     });
 
-    prepare_case(&world, &baseline_path, &case_path, |case| {
-        let file = h5(File::open_rw(case))?;
-        let dataset =
-            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
-        replace_u64_attr(&dataset, "pencil_io_global_shape", &[4, 4])?;
-        h5(file.flush())?;
-        h5(file.close())
+    prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
+        replace_u64_attr(dataset, "pencil_io_global_shape", &[4, 4])
     });
     assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
         matches!(
@@ -1178,13 +1097,8 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
     });
 
     // The writer grid rank may not exceed the spatial rank.
-    prepare_case(&world, &baseline_path, &case_path, |case| {
-        let file = h5(File::open_rw(case))?;
-        let dataset =
-            h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
-        replace_u64_attr(&dataset, "pencil_io_writer_grid", &[1, 1, 1])?;
-        h5(file.flush())?;
-        h5(file.close())
+    prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
+        replace_u64_attr(dataset, "pencil_io_writer_grid", &[1, 1, 1])
     });
     assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
         matches!(

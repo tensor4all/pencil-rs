@@ -11,6 +11,13 @@ use pencil_array::{
 
 // Each test binary uses only the helpers it needs.
 #[allow(dead_code)]
+pub(crate) fn all_ranks<C: CommunicatorCollectives>(world: &C, ok: bool) -> bool {
+    let mut all_ok = 0;
+    world.all_reduce_into(&i32::from(ok), &mut all_ok, SystemOperation::min());
+    all_ok == 1
+}
+
+#[allow(dead_code)]
 pub(crate) fn root_status<C, F>(world: &C, operation: F)
 where
     C: CommunicatorCollectives,
@@ -21,10 +28,7 @@ where
     } else {
         Ok(())
     };
-    let local_ok = i32::from(result.is_ok());
-    let mut all_ok = 0;
-    world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
-    if all_ok != 1 {
+    if !all_ranks(world, result.is_ok()) {
         panic!(
             "root operation failed: {}",
             result.err().unwrap_or_default()
@@ -42,10 +46,7 @@ where
     } else {
         Ok(Vec::new())
     };
-    let local_ok = i32::from(result.is_ok());
-    let mut all_ok = 0;
-    world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
-    if all_ok != 1 {
+    if !all_ranks(world, result.is_ok()) {
         panic!(
             "root file read failed: {}",
             result.err().unwrap_or_default()
@@ -182,8 +183,9 @@ pub(crate) fn decomposition_values_match(array: &PencilArray<i32, 2, 2>) -> bool
 
 /// Reports one rank-local observation, then records a collective failure name.
 #[allow(dead_code)]
-pub(crate) fn record_case<C>(
+pub(crate) fn record_family_case<C>(
     world: &C,
+    family: &str,
     failures: &mut Vec<String>,
     name: &str,
     ok: bool,
@@ -193,20 +195,28 @@ pub(crate) fn record_case<C>(
 {
     if !ok {
         let rank = world.rank();
-        eprintln!("issue38 {name} rank={rank}: {detail}");
+        eprintln!("{family} {name} rank={rank}: {detail}");
     }
-    let local_ok = i32::from(ok);
-    let mut all_ok = 0;
-    world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
+    let passed = all_ranks(world, ok);
     if world.rank() == 0 {
-        eprintln!(
-            "issue38 {name}: {}",
-            if all_ok == 1 { "PASS" } else { "FAIL" }
-        );
+        eprintln!("{family} {name}: {}", if passed { "PASS" } else { "FAIL" });
     }
-    if all_ok == 0 {
+    if !passed {
         failures.push(name.to_owned());
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn record_case<C>(
+    world: &C,
+    failures: &mut Vec<String>,
+    name: &str,
+    ok: bool,
+    detail: &str,
+) where
+    C: CommunicatorCollectives,
+{
+    record_family_case(world, "issue38", failures, name, ok, detail);
 }
 
 #[allow(dead_code)]
