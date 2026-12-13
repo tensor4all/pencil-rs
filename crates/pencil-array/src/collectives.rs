@@ -131,13 +131,18 @@ impl sealed::NormOutput for f64 {}
 /// `i32`, `i64`, `f32`, `f64`, `Complex32`, and `Complex64`.
 ///
 /// ```
-/// fn reducible<T: pencil_array::SupportedScalar>() {}
-/// reducible::<i32>();
-/// reducible::<i64>();
-/// reducible::<f32>();
-/// reducible::<f64>();
-/// reducible::<num_complex::Complex32>();
-/// reducible::<num_complex::Complex64>();
+/// use num_complex::{Complex32, Complex64};
+/// use pencil_array::SupportedScalar;
+///
+/// fn zero<T: SupportedScalar>() -> T {
+///     T::zero()
+/// }
+/// assert_eq!(zero::<i32>(), 0);
+/// assert_eq!(zero::<i64>(), 0);
+/// assert_eq!(zero::<f32>(), 0.0);
+/// assert_eq!(zero::<f64>(), 0.0);
+/// assert_eq!(zero::<Complex32>(), Complex32::new(0.0, 0.0));
+/// assert_eq!(zero::<Complex64>(), Complex64::new(0.0, 0.0));
 /// ```
 ///
 /// No other scalar implements it:
@@ -217,11 +222,16 @@ pub trait SupportedScalar: sealed::Scalar + Equivalence + Copy + 'static {
 /// Complex values intentionally do not implement this trait.
 ///
 /// ```
-/// fn ordered<T: pencil_array::OrderedScalar>() {}
-/// ordered::<i32>();
-/// ordered::<i64>();
-/// ordered::<f32>();
-/// ordered::<f64>();
+/// use pencil_array::OrderedScalar;
+///
+/// fn nan<T: OrderedScalar>() -> T {
+///     T::nan_value()
+/// }
+/// // Integers return an unused zero; floats return NaN.
+/// assert_eq!(nan::<i32>(), 0);
+/// assert_eq!(nan::<i64>(), 0);
+/// assert!(nan::<f32>().is_nan());
+/// assert!(nan::<f64>().is_nan());
 /// ```
 ///
 /// ```compile_fail

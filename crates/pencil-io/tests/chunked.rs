@@ -494,20 +494,21 @@ fn chunked() {
     assert!(read_mpi_chunked(&p, dst.view_mut(), &opts).is_err());
     replace_checked(c, &p, &b);
     // A retired scalar code is intact metadata about a type this version no
-    // longer reads, so it reports the code instead of a malformed header.
+    // longer reads, so it reports the code instead of a malformed header. The
+    // fixture is `i64`, so code 8 (`u64`, also 8 bytes) makes an otherwise
+    // valid file.
     let mut retired = b.clone();
-    retired[4 * 8..5 * 8].copy_from_slice(&2u64.to_le_bytes());
-    retired[5 * 8..6 * 8].copy_from_slice(&1u64.to_le_bytes());
+    retired[4 * 8..5 * 8].copy_from_slice(&8u64.to_le_bytes());
     replace_checked(c, &p, &retired);
     let read = read_mpi_chunked(&p, dst.view_mut(), &opts);
-    let read_ok = matches!(&read, Err(IoError::UnsupportedScalar { code: 2 }))
+    let read_ok = matches!(&read, Err(IoError::UnsupportedScalar { code: 8 }))
         && dst.as_slice().iter().all(|&x| x == 99);
     assert!(agreed(c, read_ok), "retired code chunked read: {read:?}");
     let catalog = read_mpi_chunked_catalog(&p, c, &opts);
     assert!(
         agreed(
             c,
-            matches!(&catalog, Err(IoError::UnsupportedScalar { code: 2 }))
+            matches!(&catalog, Err(IoError::UnsupportedScalar { code: 8 }))
         ),
         "retired code chunked catalog: {catalog:?}"
     );

@@ -526,6 +526,42 @@ fn catalog_integration() {
         );
     }
 
+    // An uncommitted retired record is a damaged tail, not a stored scalar: the
+    // committed prefix stays readable and only the strict catalog rejects it.
+    let mut uncommitted = named_record(b"retired", 2, 1);
+    let marker = uncommitted.len() - 8;
+    uncommitted[marker..].fill(0);
+    let damaged = named_container(&[
+        named_record(b"first", ScalarType::F64.code(), ScalarType::F64.width()),
+        uncommitted,
+    ]);
+    let damaged_path = dir.join("damaged-retired.named");
+    barrier_file(comm, &damaged_path, &damaged);
+    let pencil = Pencil::<2, 2>::new(
+        MpiTopology::new(comm, [comm.size() as usize, 1]).unwrap(),
+        [4, 5],
+        [0, 1],
+    )
+    .unwrap();
+    let mut batched =
+        PencilArray::from_elem(pencil, ExtraShape::new([3, 2]).unwrap(), 2.5).unwrap();
+    let read = read_mpi_named(&damaged_path, "first", batched.view_mut());
+    assert!(
+        read.is_ok(),
+        "prefix read before a damaged retired tail: {read:?}"
+    );
+    assert!(batched.as_slice().iter().all(|&x| x == 0.0));
+    let session = MpiFileSession::open_read(comm, &damaged_path, &MpiIoOptions::default());
+    match session {
+        Ok(mut session) => session.close().unwrap(),
+        Err(error) => panic!("session open before a damaged retired tail: {error:?}"),
+    }
+    let strict = read_mpi_named_catalog(&damaged_path, comm);
+    assert!(
+        matches!(&strict, Err(CatalogError::InvalidTail)),
+        "strict catalog of a damaged retired tail: {strict:?}"
+    );
+
     // A writer grid may not have more axes than the spatial rank.
     let bad_grid = dir.join("bad-grid.pio");
     barrier_file(comm, &bad_grid, &native_fixture_grid(&[1, 1, 1], 9, 4));

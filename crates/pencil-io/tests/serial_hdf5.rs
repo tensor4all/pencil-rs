@@ -825,7 +825,7 @@ fn serial_hdf5_contract() {
             ),
         }
     }
-    for code in [1u64, 3, 4, 6] {
+    for code in [1u64, 2, 3, 4, 6] {
         fs::copy(&base, &bad).unwrap();
         let file = File::open_rw(&bad).unwrap();
         attribute(

@@ -16,7 +16,10 @@ of scope and belong to a separate change.
   the #224 empty-rank `Vec<u8>` Alltoallv transpose case keep working.
 - **`pencil-io`**: `IoElement` covers the same six types, and `ScalarType`
   loses `I8`, `U8`, `I16`, `U16`, `U32`, and `U64`. `IoError` gains
-  `UnsupportedScalar { code: u64 }`.
+  `UnsupportedScalar { code: u64 }`. The remaining `ScalarType` variants carry
+  their on-disk codes as discriminants, so a Rust cast such as
+  `ScalarType::I32 as u64` changes from 4 to 5; `ScalarType::code()` and the
+  stored codes do not change.
 
 ## Design choices
 
@@ -39,9 +42,12 @@ of scope and belong to a separate change.
   first and a non-v4 header that happens to carry one of these values stays a
   version mismatch.
 - **A retired record invalidates its named container.** `named_mpi` scanning
-  refuses the whole container when a structurally complete record states a
-  retired code, so reading any name, the catalog, or the session reports the
-  code rather than `NotFound` or `InvalidTail`. A container mixing readable and
+  refuses the whole container when a committed record that is valid apart from
+  its scalar states a retired code with that scalar's historical width, so
+  reading any name, the catalog, or the session reports the code rather than
+  `NotFound` or `InvalidTail`. An uncommitted or otherwise malformed retired
+  record stays a damaged tail: the committed prefix remains readable and only
+  the strict catalog reports `InvalidTail`. A container mixing readable and
   newly unsupported records is therefore rejected as a whole, which is the
   honest report: this version cannot interpret the stream after that record.
 - **Header attributes are `u64` by format, not by trait.** The serial backend
@@ -69,7 +75,8 @@ of scope and belong to a separate change.
 - `pencil-io` `tests/catalog.rs`: the v4 header byte fixture pins codes and
   widths `5/4`, `7/8`, `9/4`, `10/8`, `11/8`, `12/16`, and the retired loop plus
   the mixed `[f64, retired u8, f64]` named container cover `read`, `catalog`, and
-  session open with destinations asserted untouched.
+  session open with destinations asserted untouched; an uncommitted retired
+  tail keeps the committed prefix readable.
 - `pencil-io` `tests/mpi_io.rs`, `tests/chunked.rs`, `tests/serial_hdf5.rs`,
   `tests/hdf5_io.rs`: retired-code cases for the single-file v1 header, PNCHUNK4,
   serial HDF5, and parallel HDF5 read plus catalog.

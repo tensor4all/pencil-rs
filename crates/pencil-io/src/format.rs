@@ -18,13 +18,19 @@ mod sealed {
 /// user-defined types so equal-width values cannot be confused on disk.
 ///
 /// ```
-/// fn storable<T: pencil_io::IoElement>() {}
-/// storable::<i32>();
-/// storable::<i64>();
-/// storable::<f32>();
-/// storable::<f64>();
-/// storable::<num_complex::Complex<f32>>();
-/// storable::<num_complex::Complex<f64>>();
+/// use num_complex::Complex;
+/// use pencil_io::IoElement;
+///
+/// // The fixed v4 on-disk code and width each writer stores.
+/// fn stored<T: IoElement>() -> (u64, usize) {
+///     (T::CODE, T::WIDTH)
+/// }
+/// assert_eq!(stored::<i32>(), (5, 4));
+/// assert_eq!(stored::<i64>(), (7, 8));
+/// assert_eq!(stored::<f32>(), (9, 4));
+/// assert_eq!(stored::<f64>(), (10, 8));
+/// assert_eq!(stored::<Complex<f32>>(), (11, 8));
+/// assert_eq!(stored::<Complex<f64>>(), (12, 16));
 /// ```
 ///
 /// The retired scalars no longer implement it:
@@ -60,18 +66,28 @@ pub(crate) mod code {
     pub(crate) const COMPLEX_F64: u64 = 12;
 }
 
-/// Codes of the scalars the supported set was narrowed away from.
+/// Codes and widths of the scalars the supported set was narrowed away from:
+/// `i8`, `u8`, `i16`, `u16`, `u32`, `u64`.
 ///
 /// A reader that meets one reports [`crate::IoError::UnsupportedScalar`] rather
 /// than a malformed-file error, because the metadata is intact and only the
 /// scalar is gone.
 #[cfg(any(feature = "mpi", feature = "hdf5"))]
-const RETIRED_SCALAR_CODES: [u64; 6] = [1, 2, 3, 4, 6, 8];
+const RETIRED_SCALAR_CODES: [(u64, usize); 6] = [(1, 1), (2, 1), (3, 2), (4, 2), (6, 4), (8, 8)];
 
 /// True when `code` names a scalar this version no longer reads.
 #[cfg(any(feature = "mpi", feature = "hdf5"))]
 pub(crate) fn is_retired_scalar_code(code: u64) -> bool {
-    RETIRED_SCALAR_CODES.contains(&code)
+    retired_scalar_width(code).is_some()
+}
+
+/// The width a retired `code` was stored with.
+#[cfg(any(feature = "mpi", feature = "hdf5"))]
+pub(crate) fn retired_scalar_width(code: u64) -> Option<usize> {
+    RETIRED_SCALAR_CODES
+        .iter()
+        .find(|&&(retired, _)| retired == code)
+        .map(|&(_, width)| width)
 }
 
 /// One row of the stable scalar code/width table.
