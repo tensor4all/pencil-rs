@@ -13,7 +13,7 @@
 //! the selected transform lengths (or its square root), and a round trip
 //! against the original input uses its own relative bound.
 
-use std::{f64::consts::TAU, sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use mpi::{datatype::Equivalence, traits::*};
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
@@ -92,24 +92,7 @@ fn spectrum<const N: usize>(
     shape: [usize; N],
     mask: [bool; N],
 ) -> Complex<f64> {
-    let mut sum = Complex::new(0.0, 0.0);
-    for mut linear in 0..shape.iter().product() {
-        let mut x = k;
-        for axis in 0..N {
-            x[axis] = linear % shape[axis];
-            linear /= shape[axis];
-        }
-        if (0..N).any(|axis| !mask[axis] && x[axis] != k[axis]) {
-            continue;
-        }
-        let phase = -TAU
-            * (0..N)
-                .filter(|&axis| mask[axis])
-                .map(|axis| (k[axis] * x[axis]) as f64 / shape[axis] as f64)
-                .sum::<f64>();
-        sum += field(batch, x) * Complex::new(phase.cos(), phase.sin());
-    }
-    sum
+    unified_layout::direct_dft(batch, k, shape, mask, field)
 }
 
 /// The batch index and logical global index of every local buffer element,
@@ -118,20 +101,11 @@ fn local_indices<const N: usize, const M: usize>(
     pencil: &Pencil<N, M>,
     len: usize,
 ) -> Vec<(usize, [usize; N])> {
-    let local_len = pencil.local_len();
-    let local_shape = pencil.local_shape_logical();
-    (0..len)
-        .map(|offset| {
-            let mut linear = offset % local_len;
-            let mut global = [0; N];
-            for axis in pencil.permutation().axes() {
-                let a = axis.index();
-                global[a] = pencil.local_ranges()[a].start + linear % local_shape[a];
-                linear /= local_shape[a];
-            }
-            (offset / local_len, global)
-        })
-        .collect()
+    let mut indices = Vec::with_capacity(len);
+    unified_layout::visit_indices(pencil, len, |_, batch, global| {
+        indices.push((batch, global));
+    });
+    indices
 }
 
 /// Fills every local element from `value`.
@@ -192,33 +166,7 @@ mod unified_layout;
 /// route stage, the transition between stages `i` and `i + 1` in slot `i`, and
 /// the initial transition, when the route has one, in slot 0.
 fn assert_timing<const N: usize>(report: &MpiFftRunReport<N>, stages: usize, case: &str) {
-    let timing = report
-        .timing
-        .as_ref()
-        .unwrap_or_else(|| panic!("{case}: the run reported no timing"));
-    assert_eq!(timing.stages.len(), stages, "{case}: active slot count");
-    let mut slots = Duration::ZERO;
-    for (index, slot) in timing.stages.iter().enumerate() {
-        assert_eq!(
-            slot.fft_calls, 1,
-            "{case}: slot {index} holds one FFT phase"
-        );
-        // Every pair of consecutive stages is a scheduled step, so every slot
-        // but the last holds one transition; slot 0 may also hold the initial
-        // transition of the complex route.
-        let between = u64::from(index + 1 < stages);
-        assert!(
-            slot.transition_calls >= between
-                && slot.transition_calls <= between + u64::from(index == 0),
-            "{case}: slot {index} holds {} transitions, expected {between} plus at most one initial",
-            slot.transition_calls
-        );
-        slots += slot.total;
-    }
-    assert!(
-        slots <= timing.total,
-        "{case}: the slots exceed the run total"
-    );
+    unified_layout::assert_timing(report, stages, true, case);
 }
 
 /// Asserts that an overlapped run reports the same per-slot work as the plain

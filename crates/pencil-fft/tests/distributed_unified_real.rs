@@ -11,7 +11,7 @@
 //! largest local expected magnitude, with a floor of one: `1e-10` for `f64`
 //! and `1e-4` for `f32`.
 
-use std::{f64::consts::TAU, sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use mpi::{collective::SystemOperation, datatype::Equivalence, traits::*};
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
@@ -45,17 +45,10 @@ fn visit<T, const N: usize, const M: usize>(
     mut f: impl FnMut(usize, [usize; N], &mut T),
 ) {
     let pencil = Arc::clone(array.pencil());
-    for (offset, value) in array.as_mut_slice().iter_mut().enumerate() {
-        let mut linear = offset % pencil.local_len();
-        let mut global = [0; N];
-        for axis in pencil.permutation().axes() {
-            let a = axis.index();
-            let length = pencil.local_shape_logical()[a];
-            global[a] = pencil.local_ranges()[a].start + linear % length;
-            linear /= length;
-        }
-        f(offset / pencil.local_len(), global, value);
-    }
+    let data = array.as_mut_slice();
+    unified_layout::visit_indices(&pencil, data.len(), |offset, batch, global| {
+        f(batch, global, &mut data[offset]);
+    });
 }
 
 fn signal<const N: usize>(batch: usize, x: [usize; N]) -> f64 {
@@ -74,24 +67,9 @@ fn spectrum<const N: usize>(
     shape: [usize; N],
     mask: [bool; N],
 ) -> Complex<f64> {
-    let mut sum = Complex::new(0.0, 0.0);
-    for mut linear in 0..shape.iter().product() {
-        let mut x = k;
-        for a in 0..N {
-            x[a] = linear % shape[a];
-            linear /= shape[a];
-        }
-        if (0..N).any(|a| !mask[a] && x[a] != k[a]) {
-            continue;
-        }
-        let phase = -TAU
-            * (0..N)
-                .filter(|&a| mask[a])
-                .map(|a| (k[a] * x[a]) as f64 / shape[a] as f64)
-                .sum::<f64>();
-        sum += signal(batch, x) * Complex::new(phase.cos(), phase.sin());
-    }
-    sum
+    unified_layout::direct_dft(batch, k, shape, mask, |b, x| {
+        Complex::new(signal(b, x), 0.0)
+    })
 }
 
 /// Checks every local element against `expected(batch, index)` under a bound
@@ -178,35 +156,18 @@ fn resolve<const N: usize>(axes: &[isize]) -> (Vec<usize>, [bool; N]) {
 /// stage, the transition between stages `i` and `i + 1` in slot `i`, and the
 /// input and output redistributions left out of the slots.
 fn assert_timing<const N: usize>(report: &MpiFftRunReport<N>, stages: usize, case: &str) {
-    let timing = report
-        .timing
-        .as_ref()
-        .unwrap_or_else(|| panic!("{case}: the run reported no timing"));
-    assert_eq!(timing.stages.len(), stages, "{case}: active slot count");
-    let mut slots = Duration::ZERO;
-    for (index, slot) in timing.stages.iter().enumerate() {
-        assert_eq!(
-            slot.fft_calls, 1,
-            "{case}: slot {index} holds one FFT phase"
-        );
-        assert_eq!(
-            slot.transition_calls,
-            u64::from(index + 1 < stages),
-            "{case}: slot {index} holds only the transition before its stage"
-        );
-        slots += slot.total;
-    }
-    assert!(
-        slots <= timing.total,
-        "{case}: the slots exceed the run total"
-    );
+    unified_layout::assert_timing(report, stages, false, case);
 }
 
-/// Overlapped runs of both real families on a point-to-point route.
-///
-/// Only a point-to-point route accepts the option, so the caller guards this.
-fn overlap_runs(layout: DistributedLayout) -> bool {
-    layout.transpose_method == TransposeMethod::PointToPoint
+/// Overlapped run options for a point-to-point route, derived from the timed run.
+fn overlap_run(
+    layout: DistributedLayout,
+    mut timed_run: MpiFftRunOptions,
+) -> Option<MpiFftRunOptions> {
+    (layout.transpose_method == TransposeMethod::PointToPoint).then(|| {
+        timed_run.overlap = true;
+        timed_run
+    })
 }
 
 /// Runs both real families on one geometry at every normalization.
@@ -301,9 +262,7 @@ fn real_case<R: Real, const N: usize, const M: usize>(
         );
         // The R2C boundary runs in the initial transition's callback, before
         // the send wait. The spectrum must not change.
-        if overlap_runs(layout) {
-            let mut overlap_run = timed_run;
-            overlap_run.overlap = true;
+        if let Some(overlap_run) = overlap_run(layout, timed_run) {
             let mut overlapped_out =
                 PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), zero).unwrap();
             let report = plan
@@ -372,9 +331,7 @@ fn real_case<R: Real, const N: usize, const M: usize>(
         );
         // The inverse overlaps its transverse complex stages only: the
         // spectrum check and the real boundary stay after the transport.
-        if overlap_runs(layout) {
-            let mut overlap_run = timed_run;
-            overlap_run.overlap = true;
+        if let Some(overlap_run) = overlap_run(layout, timed_run) {
             let mut overlapped_restored =
                 PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), R::zero())
                     .unwrap();
@@ -455,9 +412,7 @@ fn real_case<R: Real, const N: usize, const M: usize>(
         );
         // The complex-to-real direction overlaps its transverse stages and
         // keeps the spectrum check and the real boundary after the transport.
-        if overlap_runs(layout) {
-            let mut overlap_run = timed_run;
-            overlap_run.overlap = true;
+        if let Some(overlap_run) = overlap_run(layout, timed_run) {
             let mut overlapped_output =
                 PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), R::zero())
                     .unwrap();
@@ -495,9 +450,7 @@ fn real_case<R: Real, const N: usize, const M: usize>(
         );
         // The boundary of this direction reads the caller's real input, so it
         // runs before any transport; the transverse stages after it overlap.
-        if overlap_runs(layout) {
-            let mut overlap_run = timed_run;
-            overlap_run.overlap = true;
+        if let Some(overlap_run) = overlap_run(layout, timed_run) {
             let mut overlapped_recovered =
                 PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero).unwrap();
             let report = plan
@@ -592,7 +545,8 @@ where
     // The workspace still runs the accepted case after the rejection.
     let zero = Complex::new(R::zero(), R::zero());
     let good = PencilArray::from_elem(r2c.output_pencil().clone(), extra.clone(), zero).unwrap();
-    plan_expect_ok(r2c.inverse_into(&good, &mut dst, &mut ws, &run));
+    r2c.inverse_into(&good, &mut dst, &mut ws, &run)
+        .expect("the accepted overlapped run failed");
 
     // The same direction of the standalone complex-to-real plan.
     let mut ws = c2r.allocate_workspace().unwrap();
@@ -612,13 +566,8 @@ where
         "the rejected overlapped complex-to-real forward rewrote its real output"
     );
     let good = PencilArray::from_elem(c2r.input_pencil().clone(), extra.clone(), zero).unwrap();
-    plan_expect_ok(c2r.forward_into(&good, &mut dst, &mut ws, &run));
-}
-
-fn plan_expect_ok<const N: usize>(result: Result<MpiFftRunReport<N>, MpiFftError>) {
-    if let Err(error) = result {
-        panic!("the accepted overlapped run failed: {error}");
-    }
+    c2r.forward_into(&good, &mut dst, &mut ws, &run)
+        .expect("the accepted overlapped run failed");
 }
 
 fn matrix<R: Real>(one: &Arc<MpiTopology<1>>, two: &Arc<MpiTopology<2>>, ranks: usize)
