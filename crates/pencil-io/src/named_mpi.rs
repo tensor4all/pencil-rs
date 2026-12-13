@@ -12,7 +12,7 @@ use std::ffi::CString;
 use std::ops::Range;
 use std::path::Path;
 
-use mpi::collective::{CommunicatorCollectives, SystemOperation};
+use mpi::collective::CommunicatorCollectives;
 use mpi::topology::{CartesianCommunicator, Communicator};
 use mpi::traits::AsRaw;
 use pencil_array::{Pencil, PencilArrayView, PencilArrayViewMut};
@@ -63,14 +63,7 @@ fn name_bytes<C: CommunicatorCollectives>(comm: &C, name: &str) -> Result<(), Na
     if agree_phase(comm, valid, "named key validation").is_err() {
         return Err(NamedIoError::InvalidName);
     }
-    let n = name.len() as u64;
-    let mut lo = 0;
-    let mut hi = 0;
-    comm.all_reduce_into(&n, &mut lo, SystemOperation::min());
-    comm.all_reduce_into(&n, &mut hi, SystemOperation::max());
-    if lo != hi {
-        return Err(IoError::CollectiveDescriptorMismatch.into());
-    }
+    crate::options::agree_values(comm, &[name.len() as u64])?;
     let ranks = u64::try_from(comm.size()).map_err(|_| IoError::SizeLimit { what: "MPI ranks" })?;
     let descriptor_bytes = u64::try_from(name.len())
         .ok()
@@ -92,14 +85,17 @@ fn name_bytes<C: CommunicatorCollectives>(comm: &C, name: &str) -> Result<(), Na
     Ok(())
 }
 
-fn allocate<C: CommunicatorCollectives>(comm: &C, len: usize) -> Result<Vec<u8>, NamedIoError> {
-    let mut bytes = Vec::new();
-    crate::mpi_io::reserve_agreed_with(comm, &mut bytes, len, "named allocation", |_| {
+fn allocate<C: CommunicatorCollectives>(
+    comm: &C,
+    bytes: &mut Vec<u8>,
+    len: usize,
+) -> Result<(), NamedIoError> {
+    crate::mpi_io::reserve_agreed_with(comm, bytes, len, "named allocation", |_| {
         IoError::CollectivePrecondition {
             phase: "named allocation",
         }
     })?;
-    Ok(bytes)
+    Ok(())
 }
 
 fn prepared<C: CommunicatorCollectives, T>(
@@ -125,16 +121,16 @@ fn path_c<P: AsRef<Path>>(p: P) -> Result<CString, IoError> {
     bytes.push(0);
     CString::from_vec_with_nul(bytes).map_err(|_| IoError::InvalidPath)
 }
-fn open<C: CommunicatorCollectives>(
-    comm: &C,
-    duplicate: &crate::mpi_io::CommGuard,
+fn open(
+    comm: &CartesianCommunicator,
+    duplicate: crate::mpi_io::CommGuard,
     p: &CString,
     mode: FileOpenMode,
     info: Option<&InfoGuard>,
-) -> Result<ffi::MPI_File, NamedIoError> {
-    let file = open_file_collective(
+) -> Result<(ffi::MPI_File, crate::mpi_io::CommGuard), NamedIoError> {
+    match open_file_collective(
         comm,
-        duplicate,
+        &duplicate,
         p,
         mode,
         info.map(|info| info.raw),
@@ -147,8 +143,13 @@ fn open<C: CommunicatorCollectives>(
                 phase: "named file open",
             })
         },
-    )?;
-    Ok(file.raw)
+    ) {
+        Ok(file) => Ok((file.raw, duplicate)),
+        Err(error) => {
+            crate::mpi_io::finish_comm(comm, duplicate);
+            Err(error.into())
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -230,14 +231,7 @@ pub(crate) fn scan_path_for_test(
     max_records: usize,
 ) -> Result<TestScan, NamedIoError> {
     let pc = path_c(path)?;
-    let duplicate = duplicate_comm(comm)?;
-    let file = match open(comm, &duplicate, &pc, FileOpenMode::Read, None) {
-        Ok(file) => file,
-        Err(error) => {
-            crate::mpi_io::finish_comm(comm, duplicate);
-            return Err(error);
-        }
-    };
+    let (file, duplicate) = open(comm, duplicate_comm(comm)?, &pc, FileOpenMode::Read, None)?;
     let result: Result<TestScan, NamedIoError> = (|| {
         agree_file_error_handler(comm, file, "named file error-handler setup", |_| None)?;
         let (allreduces, broadcasts) = test_scan_collectives();
@@ -1327,10 +1321,9 @@ fn write_named<T: IoElement, const N: usize, const M: usize>(
     let info = options
         .map(|options| InfoGuard::new(comm, options))
         .transpose()?;
-    let duplicate = duplicate_comm(comm)?;
-    let file = match open(
+    let (file, duplicate) = open(
         comm,
-        &duplicate,
+        duplicate_comm(comm)?,
         &pc,
         if append {
             FileOpenMode::Update
@@ -1338,13 +1331,7 @@ fn write_named<T: IoElement, const N: usize, const M: usize>(
             FileOpenMode::Write
         },
         info.as_ref(),
-    ) {
-        Ok(file) => file,
-        Err(e) => {
-            crate::mpi_io::finish_comm(comm, duplicate);
-            return Err(e);
-        }
-    };
+    )?;
     let mut datatype = None;
     let mut mutated = false;
     let mut marker_attempted = false;
@@ -1458,35 +1445,18 @@ struct RecordRead<'a> {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum RecordWriteError {
+enum RecordError {
     #[error(transparent)]
-    Metadata(NamedIoError),
-    #[error(transparent)]
-    Io(IoError),
-}
-
-impl From<RecordWriteError> for NamedIoError {
-    fn from(error: RecordWriteError) -> Self {
-        match error {
-            RecordWriteError::Metadata(error) => error,
-            RecordWriteError::Io(error) => NamedIoError::Io(error),
-        }
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-enum RecordReadError {
+    Named(NamedIoError),
     #[error(transparent)]
     Io(IoError),
-    #[error(transparent)]
-    Decode(NamedIoError),
 }
 
-impl From<RecordReadError> for NamedIoError {
-    fn from(error: RecordReadError) -> Self {
+impl From<RecordError> for NamedIoError {
+    fn from(error: RecordError) -> Self {
         match error {
-            RecordReadError::Io(error) => NamedIoError::Io(error),
-            RecordReadError::Decode(error) => error,
+            RecordError::Named(error) => error,
+            RecordError::Io(error) => NamedIoError::Io(error),
         }
     }
 }
@@ -1497,25 +1467,24 @@ fn append_record(
     datatype: &mut Option<DatatypeGuard>,
     mutated: &mut bool,
     marker_attempted: &mut bool,
-) -> Result<(), RecordWriteError> {
+) -> Result<(), RecordError> {
     let (native, filetype) =
         create_subarray_datatype(comm, request.layout, || IoError::CollectivePrecondition {
             phase: request.datatype_phase,
         })
-        .map_err(RecordWriteError::Io)?;
+        .map_err(RecordError::Io)?;
     *datatype = native;
     *mutated = true;
     if let Some(header) = request.container_header {
-        write_metadata(comm, request.file, 0, header).map_err(RecordWriteError::Metadata)?;
+        write_metadata(comm, request.file, 0, header).map_err(RecordError::Named)?;
     }
-    write_metadata(comm, request.file, request.offset, request.head)
-        .map_err(RecordWriteError::Metadata)?;
+    write_metadata(comm, request.file, request.offset, request.head).map_err(RecordError::Named)?;
     agree_phase(
         comm,
         ffi::file_sync(request.file) == ffi::MPI_SUCCESS as i32,
         request.header_flush_phase,
     )
-    .map_err(RecordWriteError::Io)?;
+    .map_err(RecordError::Io)?;
     crate::mpi_io::write_payload_and_commit(
         comm,
         request.file,
@@ -1529,7 +1498,7 @@ fn append_record(
         request.phases,
         marker_attempted,
     )
-    .map_err(|error| RecordWriteError::Io(crate::mpi_io::write_payload_error(error)))
+    .map_err(|error| RecordError::Io(crate::mpi_io::write_payload_error(error)))
 }
 
 fn finish_record_commit<E: From<IoError>>(
@@ -1554,12 +1523,12 @@ fn read_record_payload<Plan>(
     packed: &mut [u8],
     datatype: &mut Option<DatatypeGuard>,
     prepare_decode: impl FnOnce(&[u8]) -> Result<Plan, IoError>,
-) -> Result<Plan, RecordReadError> {
+) -> Result<Plan, RecordError> {
     let (native, filetype) =
         create_subarray_datatype(comm, request.layout, || IoError::CollectivePrecondition {
             phase: request.datatype_phase,
         })
-        .map_err(RecordReadError::Io)?;
+        .map_err(RecordError::Io)?;
     *datatype = native;
     crate::mpi_io::read_payload(
         comm,
@@ -1571,8 +1540,8 @@ fn read_record_payload<Plan>(
         packed,
         request.phases,
     )
-    .map_err(|error| RecordReadError::Io(read_payload_error(error)))?;
-    prepared(comm, prepare_decode(packed), request.staging_phase).map_err(RecordReadError::Decode)
+    .map_err(|error| RecordError::Io(read_payload_error(error)))?;
+    prepared(comm, prepare_decode(packed), request.staging_phase).map_err(RecordError::Named)
 }
 
 /// Reads a committed named record using collective MPI payload I/O.
@@ -1677,25 +1646,20 @@ fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
             what: "named read buffer",
         });
     let size = prepared(comm, size, "named read size")?;
-    crate::mpi_io::reserve_agreed_with(comm, &mut packed, size, "named allocation", |_| {
-        IoError::CollectivePrecondition {
-            phase: "named allocation",
-        }
-    })?;
+    allocate(comm, &mut packed, size)?;
     if options.is_some() && !agreed {
         crate::options::agree_decomposition(target.pencil())?;
     }
     let info = options
         .map(|options| InfoGuard::new(comm, options))
         .transpose()?;
-    let duplicate = duplicate_comm(comm)?;
-    let file = match open(comm, &duplicate, &pc, FileOpenMode::Read, info.as_ref()) {
-        Ok(file) => file,
-        Err(e) => {
-            crate::mpi_io::finish_comm(comm, duplicate);
-            return Err(e);
-        }
-    };
+    let (file, duplicate) = open(
+        comm,
+        duplicate_comm(comm)?,
+        &pc,
+        FileOpenMode::Read,
+        info.as_ref(),
+    )?;
     let mut datatype = None;
     let result = (|| -> Result<_, NamedIoError> {
         agree_file_error_handler(comm, file, "named file error-handler setup", |_| None)?;

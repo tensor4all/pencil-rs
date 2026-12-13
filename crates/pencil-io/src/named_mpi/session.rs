@@ -51,20 +51,11 @@ pub enum MpiSessionError {
     IdExhausted,
 }
 
-impl From<RecordWriteError> for MpiSessionError {
-    fn from(error: RecordWriteError) -> Self {
+impl From<RecordError> for MpiSessionError {
+    fn from(error: RecordError) -> Self {
         match error {
-            RecordWriteError::Metadata(error) => MpiSessionError::Named(error),
-            RecordWriteError::Io(error) => MpiSessionError::Io(error),
-        }
-    }
-}
-
-impl From<RecordReadError> for MpiSessionError {
-    fn from(error: RecordReadError) -> Self {
-        match error {
-            RecordReadError::Io(error) => MpiSessionError::Io(error),
-            RecordReadError::Decode(error) => MpiSessionError::Named(error),
+            RecordError::Named(error) => MpiSessionError::Named(error),
+            RecordError::Io(error) => MpiSessionError::Io(error),
         }
     }
 }
@@ -184,10 +175,9 @@ impl<'c> MpiFileSession<'c> {
             return Err(MpiSessionError::IdExhausted);
         };
         let info = InfoGuard::new(comm, options)?;
-        let duplicate = duplicate_comm(comm)?;
-        let file = match open(
+        let (file, duplicate) = open(
             comm,
-            &duplicate,
+            duplicate_comm(comm)?,
             &pc,
             match op {
                 CREATE => FileOpenMode::Create,
@@ -195,13 +185,7 @@ impl<'c> MpiFileSession<'c> {
                 _ => FileOpenMode::Update,
             },
             Some(&info),
-        ) {
-            Ok(file) => file,
-            Err(e) => {
-                crate::mpi_io::finish_comm(comm, duplicate);
-                return Err(e.into());
-            }
-        };
+        )?;
         // No Session exists yet: constructor failures clean up acquired resources,
         // rather than invoking the open-session Drop fail-stop contract.
         let result = (|| -> Result<(), MpiSessionError> {
@@ -327,6 +311,18 @@ impl<'c> MpiFileSession<'c> {
         }
         reset
     }
+    fn begin_record<T: IoElement, const N: usize, const M: usize>(
+        &self,
+        name: &str,
+        pencil: &pencil_array::Pencil<N, M>,
+        extra: &[usize],
+        op: u64,
+    ) -> Result<(), MpiSessionError> {
+        self.begin(op)?;
+        name_bytes(self.comm, name)?;
+        self.view_preflight(pencil, extra, T::CODE, T::WIDTH, op)
+    }
+
     /// Append one uniquely named record using the existing flush/commit protocol.
     /// Applies the same per-record 2147483647 bytes/rank local payload limit as
     /// the session.
@@ -335,16 +331,8 @@ impl<'c> MpiFileSession<'c> {
         name: impl AsRef<str>,
         view: PencilArrayView<'_, T, N, M>,
     ) -> Result<(), MpiSessionError> {
-        self.begin(WRITE)?;
         let name = name.as_ref();
-        name_bytes(self.comm, name)?;
-        self.view_preflight(
-            view.pencil(),
-            view.extra_shape().dimensions(),
-            T::CODE,
-            T::WIDTH,
-            WRITE,
-        )?;
+        self.begin_record::<T, N, M>(name, view.pencil(), view.extra_shape().dimensions(), WRITE)?;
         if self.readonly {
             return Err(MpiSessionError::ReadOnly);
         }
@@ -439,16 +427,8 @@ impl<'c> MpiFileSession<'c> {
         name: impl AsRef<str>,
         mut view: PencilArrayViewMut<'_, T, N, M>,
     ) -> Result<(), MpiSessionError> {
-        self.begin(READ)?;
         let name = name.as_ref();
-        name_bytes(self.comm, name)?;
-        self.view_preflight(
-            view.pencil(),
-            view.extra_shape().dimensions(),
-            T::CODE,
-            T::WIDTH,
-            READ,
-        )?;
+        self.begin_record::<T, N, M>(name, view.pencil(), view.extra_shape().dimensions(), READ)?;
         let comm = self.comm;
         let layout = crate::mpi_io::prepared_layout(
             comm,
@@ -468,7 +448,8 @@ impl<'c> MpiFileSession<'c> {
             }),
             "session read size",
         )?;
-        let mut packed = allocate(comm, size)?;
+        let mut packed = Vec::new();
+        allocate(comm, &mut packed, size)?;
         let (records, _, _) = self.scan()?;
         let record = records
             .iter()
