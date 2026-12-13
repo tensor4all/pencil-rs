@@ -1,11 +1,69 @@
-use std::{fmt::Debug, sync::Arc};
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    fmt::Debug,
+    sync::Arc,
+};
 
 use mpi::traits::*;
+use num_complex::Complex64;
 use pencil_array::{
     AllToAllvTransposeError, AllToAllvTransposePlan, AllToAllvTransposeWorkspace, ArrayError,
     AxisPermutation, ExtraShape, ManyPencilArray, MpiTopology, Pencil, PencilArray,
     PointToPointTransposePlan,
 };
+
+thread_local! {
+    static TRACKING: Cell<bool> = const { Cell::new(false) };
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+struct CountingAllocator;
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+fn record_allocation() {
+    if TRACKING.with(Cell::get) {
+        ALLOCATIONS.with(|count| count.set(count.get() + 1));
+    }
+}
+
+// SAFETY: every method delegates to `System` with the same arguments; the
+// counter is thread-local and only read by the measuring thread.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record_allocation();
+        // SAFETY: forwarded unchanged to the system allocator.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        record_allocation();
+        // SAFETY: forwarded unchanged to the system allocator.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: forwarded unchanged to the system allocator.
+        unsafe { System.dealloc(pointer, layout) }
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        record_allocation();
+        // SAFETY: forwarded unchanged to the system allocator.
+        unsafe { System.realloc(pointer, layout, size) }
+    }
+}
+
+/// Counts the Rust heap allocations `operation` makes on this thread.
+fn allocations(operation: impl FnOnce()) -> usize {
+    ALLOCATIONS.with(|count| count.set(0));
+    TRACKING.with(|tracking| tracking.set(true));
+    operation();
+    TRACKING.with(|tracking| tracking.set(false));
+    ALLOCATIONS.with(Cell::get)
+}
 
 fn value_2d_u64(extra: [usize; 2], global: [usize; 2]) -> u64 {
     (extra[0] * 1_000_000 + extra[1] * 10_000 + global[0] * 100 + global[1]) as u64
@@ -2226,6 +2284,166 @@ fn run_metadata_only_count_limits(topology: &Arc<MpiTopology<1>>) {
     );
 }
 
+/// Repeated executions do not allocate (#255): the first call may size the
+/// workspace's per-peer counts, later calls reuse them. Point-to-point still
+/// reserves its receive and send request vectors on every call.
+fn run_steady_state_allocations(topology: &Arc<MpiTopology<1>>) {
+    let [source_pencil, destination_pencil] =
+        [([0], [0, 1]), ([1], [1, 0])].map(|(decomposition, permutation)| {
+            Pencil::<2, 1>::new_permuted(
+                Arc::clone(topology),
+                [7, 9],
+                decomposition,
+                AxisPermutation::new(permutation).unwrap(),
+            )
+            .unwrap()
+        });
+    let extra = ExtraShape::new([2, 3]).unwrap();
+    let zero = Complex64::new(0.0, 0.0);
+    let source = PencilArray::from_elem(
+        Arc::clone(&source_pencil),
+        extra.clone(),
+        Complex64::new(1.0, -2.0),
+    )
+    .unwrap();
+    let mut destination =
+        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), zero).unwrap();
+    let mut many = ManyPencilArray::from_elem(
+        vec![Arc::clone(&source_pencil), Arc::clone(&destination_pencil)],
+        0,
+        extra.clone(),
+        zero,
+    )
+    .unwrap();
+    let len = source_pencil
+        .local_len()
+        .max(destination_pencil.local_len())
+        * extra.element_count();
+    let mut workspace = AllToAllvTransposeWorkspace::from_vecs(vec![zero; len], vec![zero; len]);
+
+    let forward =
+        AllToAllvTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
+            .unwrap();
+    let backward =
+        AllToAllvTransposePlan::new(Arc::clone(&destination_pencil), Arc::clone(&source_pencil))
+            .unwrap();
+    let alltoallv: Vec<[usize; 6]> = (0..3)
+        .map(|_| {
+            [
+                allocations(|| {
+                    forward
+                        .execute_views(source.view(), destination.view_mut(), &mut workspace)
+                        .unwrap()
+                }),
+                allocations(|| {
+                    forward
+                        .execute_views_with_timing(
+                            source.view(),
+                            destination.view_mut(),
+                            &mut workspace,
+                        )
+                        .unwrap();
+                }),
+                allocations(|| forward.execute_in_place(&mut many, &mut workspace).unwrap()),
+                allocations(|| {
+                    backward
+                        .execute_in_place(&mut many, &mut workspace)
+                        .unwrap()
+                }),
+                allocations(|| {
+                    forward
+                        .execute_in_place_with_timing(&mut many, &mut workspace)
+                        .unwrap();
+                }),
+                allocations(|| {
+                    backward
+                        .execute_in_place_with_timing(&mut many, &mut workspace)
+                        .unwrap();
+                }),
+            ]
+        })
+        .collect();
+
+    let forward =
+        PointToPointTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
+            .unwrap();
+    let backward =
+        PointToPointTransposePlan::new(Arc::clone(&destination_pencil), Arc::clone(&source_pencil))
+            .unwrap();
+    let point_to_point: Vec<[usize; 8]> = (0..3)
+        .map(|_| {
+            [
+                allocations(|| {
+                    forward
+                        .execute_views(source.view(), destination.view_mut(), &mut workspace)
+                        .unwrap()
+                }),
+                allocations(|| {
+                    forward
+                        .execute_views_with_timing(
+                            source.view(),
+                            destination.view_mut(),
+                            &mut workspace,
+                        )
+                        .unwrap();
+                }),
+                allocations(|| {
+                    forward
+                        .execute_views_with_callback(
+                            source.view(),
+                            destination.view_mut(),
+                            &mut workspace,
+                            |_| Ok::<(), ()>(()),
+                        )
+                        .unwrap()
+                }),
+                allocations(|| forward.execute_in_place(&mut many, &mut workspace).unwrap()),
+                allocations(|| {
+                    backward
+                        .execute_in_place(&mut many, &mut workspace)
+                        .unwrap()
+                }),
+                allocations(|| {
+                    forward
+                        .execute_in_place_with_timing(&mut many, &mut workspace)
+                        .unwrap();
+                }),
+                allocations(|| {
+                    backward
+                        .execute_in_place_with_timing(&mut many, &mut workspace)
+                        .unwrap();
+                }),
+                allocations(|| {
+                    forward
+                        .execute_in_place_with_callback(&mut many, &mut workspace, |_| {
+                            Ok::<(), ()>(())
+                        })
+                        .unwrap();
+                    backward
+                        .execute_in_place(&mut many, &mut workspace)
+                        .unwrap();
+                }),
+            ]
+        })
+        .collect();
+    println!("steady-state allocations: alltoallv={alltoallv:?} point_to_point={point_to_point:?}");
+
+    for calls in &alltoallv[1..] {
+        assert_eq!(
+            calls, &[0; 6],
+            "Alltoallv executions allocate: {alltoallv:?}"
+        );
+    }
+    // The last entry runs two transposes, so it reserves twice.
+    for calls in &point_to_point[1..] {
+        assert_eq!(
+            calls,
+            &[2, 2, 2, 2, 2, 2, 2, 4],
+            "point-to-point executions allocate beyond their request vectors: {point_to_point:?}"
+        );
+    }
+}
+
 #[test]
 fn alltoallv_transpose_integration() {
     let universe = mpi::initialize().expect("MPI initialization failed");
@@ -2283,6 +2501,7 @@ fn alltoallv_transpose_integration() {
     run_3d_tail_check(&topology_2d);
     #[cfg(target_pointer_width = "64")]
     run_metadata_only_count_limits(&topology_1d);
+    run_steady_state_allocations(&topology_1d);
     world.barrier();
 
     let source_pencil = Pencil::<2, 1>::new_permuted(
