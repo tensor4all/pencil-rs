@@ -332,230 +332,185 @@ fn run_twice<R>(
     (values_ok, stats)
 }
 
+fn bump(calls: &Cell<usize>) {
+    calls.set(calls.get() + 1);
+}
+
+fn push_call<R>(
+    results: &mut Vec<CallResult>,
+    name: &'static str,
+    operation: impl FnMut(&Cell<usize>) -> R,
+    check: impl FnMut(&R, usize) -> bool,
+) {
+    let (values_ok, stats) = run_twice(operation, check);
+    results.push(CallResult {
+        name,
+        values_ok,
+        stats,
+    });
+}
+
 fn run_calls(
     communicator: &CartesianCommunicator,
     size: usize,
     inputs: &Inputs,
-    n: usize,
 ) -> Vec<CallResult> {
     let x = &inputs.x;
     let y = &inputs.y;
     let xi = &inputs.xi;
     let yi = &inputs.yi;
+    let n = x.len();
     let expected_sum = (size * n) as f64;
     let expected_norm = expected_sum.sqrt();
     let expected_integer_sum = (size * n) as i64;
+    let norm_ok = |result: &Result<f64, CollectiveError>, calls: usize| {
+        matches!(result, Ok(value) if (*value / expected_norm - 1.0).abs() < 1.0e-12) && calls == n
+    };
     let mut results = Vec::with_capacity(13);
 
-    let (values_ok, stats) = run_twice(
+    push_call(
+        &mut results,
+        "sum_by f64",
         |calls| {
             sum_by(&x.view(), |value| {
-                calls.set(calls.get() + 1);
+                bump(calls);
                 *value
             })
         },
         |result, calls| *result == Ok(expected_sum) && calls == n,
     );
-    results.push(CallResult {
-        name: "sum_by f64",
-        values_ok,
-        stats,
-    });
-
-    let (values_ok, stats) = run_twice(
+    push_call(
+        &mut results,
+        "norm_by f64",
         |calls| {
             norm_by(&x.view(), |value| {
-                calls.set(calls.get() + 1);
+                bump(calls);
                 *value
             })
         },
-        |result, calls| {
-            (match result {
-                Ok(value) => (*value / expected_norm - 1.0).abs() < 1.0e-12,
-                Err(_) => false,
-            }) && calls == n
-        },
+        norm_ok,
     );
-    results.push(CallResult {
-        name: "norm_by f64",
-        values_ok,
-        stats,
-    });
-
-    let (values_ok, stats) = run_twice(
+    push_call(
+        &mut results,
+        "min_by f64",
         |calls| {
             min_by(&x.view(), |value| {
-                calls.set(calls.get() + 1);
+                bump(calls);
                 *value
             })
         },
         |result, calls| *result == Ok(Some(1.0)) && calls == n,
     );
-    results.push(CallResult {
-        name: "min_by f64",
-        values_ok,
-        stats,
-    });
-
-    let (values_ok, stats) = run_twice(
+    push_call(
+        &mut results,
+        "max_by f64",
         |calls| {
             max_by(&x.view(), |value| {
-                calls.set(calls.get() + 1);
+                bump(calls);
                 *value
             })
         },
         |result, calls| *result == Ok(Some(1.0)) && calls == n,
     );
-    results.push(CallResult {
-        name: "max_by f64",
-        values_ok,
-        stats,
-    });
-
-    let (values_ok, stats) = run_twice(
+    push_call(
+        &mut results,
+        "zip_sum_by f64",
         |calls| {
             zip_sum_by(&x.view(), &y.view(), |left, right| {
-                calls.set(calls.get() + 1);
+                bump(calls);
                 left * right
             })
         },
         |result, calls| *result == Ok(expected_sum) && calls == n,
     );
-    results.push(CallResult {
-        name: "zip_sum_by f64",
-        values_ok,
-        stats,
-    });
-
-    let (values_ok, stats) = run_twice(
+    push_call(
+        &mut results,
+        "zip_norm_by f64",
         |calls| {
             zip_norm_by(&x.view(), &y.view(), |left, right| {
-                calls.set(calls.get() + 1);
+                bump(calls);
                 left * right
             })
         },
-        |result, calls| {
-            (match result {
-                Ok(value) => (*value / expected_norm - 1.0).abs() < 1.0e-12,
-                Err(_) => false,
-            }) && calls == n
-        },
+        norm_ok,
     );
-    results.push(CallResult {
-        name: "zip_norm_by f64",
-        values_ok,
-        stats,
-    });
-
-    let (values_ok, stats) = run_twice(
+    push_call(
+        &mut results,
+        "sum_many_by f64",
         |calls| {
             sum_many_by(communicator, &[x.view(), y.view()], |values| {
-                calls.set(calls.get() + 1);
+                bump(calls);
                 values[0] * values[1]
             })
         },
         |result, calls| *result == Ok(expected_sum) && calls == n,
     );
-    results.push(CallResult {
-        name: "sum_many_by f64",
-        values_ok,
-        stats,
-    });
-
-    let (values_ok, stats) = run_twice(
+    push_call(
+        &mut results,
+        "norm_many_by f64",
         |calls| {
             norm_many_by(communicator, &[x.view(), y.view()], |values| {
-                calls.set(calls.get() + 1);
+                bump(calls);
                 values[0] * values[1]
             })
         },
-        |result, calls| {
-            (match result {
-                Ok(value) => (*value / expected_norm - 1.0).abs() < 1.0e-12,
-                Err(_) => false,
-            }) && calls == n
-        },
+        norm_ok,
     );
-    results.push(CallResult {
-        name: "norm_many_by f64",
-        values_ok,
-        stats,
-    });
-
-    let (values_ok, stats) = run_twice(
+    push_call(
+        &mut results,
+        "min_many_by f64",
         |calls| {
             min_many_by(communicator, &[x.view(), y.view()], |values| {
-                calls.set(calls.get() + 1);
+                bump(calls);
                 values[0] * values[1]
             })
         },
         |result, calls| *result == Ok(Some(1.0)) && calls == n,
     );
-    results.push(CallResult {
-        name: "min_many_by f64",
-        values_ok,
-        stats,
-    });
-
-    let (values_ok, stats) = run_twice(
+    push_call(
+        &mut results,
+        "max_many_by f64",
         |calls| {
             max_many_by(communicator, &[x.view(), y.view()], |values| {
-                calls.set(calls.get() + 1);
+                bump(calls);
                 values[0] * values[1]
             })
         },
         |result, calls| *result == Ok(Some(1.0)) && calls == n,
     );
-    results.push(CallResult {
-        name: "max_many_by f64",
-        values_ok,
-        stats,
-    });
-
-    let (values_ok, stats) = run_twice(
+    push_call(
+        &mut results,
+        "sum_by i64",
         |calls| {
             sum_by(&xi.view(), |value| {
-                calls.set(calls.get() + 1);
+                bump(calls);
                 *value
             })
         },
         |result, calls| *result == Ok(expected_integer_sum) && calls == n,
     );
-    results.push(CallResult {
-        name: "sum_by i64",
-        values_ok,
-        stats,
-    });
-
-    let (values_ok, stats) = run_twice(
+    push_call(
+        &mut results,
+        "zip_sum_by i64",
         |calls| {
             zip_sum_by(&xi.view(), &yi.view(), |left, right| {
-                calls.set(calls.get() + 1);
+                bump(calls);
                 left * right
             })
         },
         |result, calls| *result == Ok(expected_integer_sum) && calls == n,
     );
-    results.push(CallResult {
-        name: "zip_sum_by i64",
-        values_ok,
-        stats,
-    });
-
-    let (values_ok, stats) = run_twice(
+    push_call(
+        &mut results,
+        "sum_many_by i64",
         |calls| {
             sum_many_by(communicator, &[xi.view(), yi.view()], |values| {
-                calls.set(calls.get() + 1);
+                bump(calls);
                 values[0] * values[1]
             })
         },
         |result, calls| *result == Ok(expected_integer_sum) && calls == n,
     );
-    results.push(CallResult {
-        name: "sum_many_by i64",
-        values_ok,
-        stats,
-    });
 
     results
 }
@@ -680,8 +635,8 @@ fn mapped_reduction_alloc() {
     let (pencil_large, inputs_large) = build_inputs(&topology, size, 65536);
     check_all(communicator, pencil_small.local_len() == 4096);
     check_all(communicator, pencil_large.local_len() == 65536);
-    let small = run_calls(communicator, size, &inputs_small, 4096);
-    let large = run_calls(communicator, size, &inputs_large, 65536);
+    let small = run_calls(communicator, size, &inputs_small);
+    let large = run_calls(communicator, size, &inputs_large);
     let failures = allocation_failures(&small, &large);
     agree_failures(communicator, &failures);
     eprintln!("STAGE ok: mapped reduction allocation growth rank={rank}");

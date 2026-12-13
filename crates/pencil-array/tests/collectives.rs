@@ -110,6 +110,27 @@ fn run_cross_api_mismatch<C: CommunicatorCollectives>(
     successful_empty_collective(communicator, followup);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn check_preflight_case<C: CommunicatorCollectives>(
+    communicator: &C,
+    rank: usize,
+    size: usize,
+    followup: &PencilArray<i64, 2, 2>,
+    single: impl FnOnce() -> bool,
+    root: impl FnOnce() -> bool,
+    other: impl FnOnce() -> bool,
+) {
+    let local_ok = if size == 1 {
+        single()
+    } else if rank == 0 {
+        root()
+    } else {
+        other()
+    };
+    check_all(communicator, local_ok);
+    successful_empty_collective(communicator, followup);
+}
+
 fn run_descriptor_mismatch_suite<C: CommunicatorCollectives>(
     communicator: &C,
     rank: usize,
@@ -125,18 +146,24 @@ fn run_descriptor_mismatch_suite<C: CommunicatorCollectives>(
     let scalar_f64 =
         PencilArray::from_elem(Arc::clone(pencil), ExtraShape::scalar(), 1.0_f64).unwrap();
     let scalar_f64_before = scalar_f64.as_slice().to_vec();
-    let local_ok = if size == 1 {
-        global_sum(&scalar_i64.view()) == Ok(pencil.global_len() as i64)
-            && scalar_i64.as_slice() == scalar_i64_before.as_slice()
-    } else if rank == 0 {
-        descriptor_mismatch(&global_sum(&scalar_f64.view()))
-            && scalar_f64.as_slice() == scalar_f64_before.as_slice()
-    } else {
-        descriptor_mismatch(&global_sum(&scalar_i64.view()))
-            && scalar_i64.as_slice() == scalar_i64_before.as_slice()
-    };
-    check_all(communicator, local_ok);
-    successful_empty_collective(communicator, followup);
+    check_preflight_case(
+        communicator,
+        rank,
+        size,
+        followup,
+        || {
+            global_sum(&scalar_i64.view()) == Ok(pencil.global_len() as i64)
+                && scalar_i64.as_slice() == scalar_i64_before.as_slice()
+        },
+        || {
+            descriptor_mismatch(&global_sum(&scalar_f64.view()))
+                && scalar_f64.as_slice() == scalar_f64_before.as_slice()
+        },
+        || {
+            descriptor_mismatch(&global_sum(&scalar_i64.view()))
+                && scalar_i64.as_slice() == scalar_i64_before.as_slice()
+        },
+    );
 
     // Scalar precision mismatch.
     let scalar_i32 =
@@ -145,85 +172,103 @@ fn run_descriptor_mismatch_suite<C: CommunicatorCollectives>(
         PencilArray::from_elem(Arc::clone(pencil), ExtraShape::scalar(), 1_i64).unwrap();
     let scalar_i32_before = scalar_i32.as_slice().to_vec();
     let scalar_i64_again_before = scalar_i64_again.as_slice().to_vec();
-    let local_ok = if size == 1 {
-        global_sum(&scalar_i32.view()) == Ok(pencil.global_len() as i32)
-            && scalar_i32.as_slice() == scalar_i32_before.as_slice()
-    } else if rank == 0 {
-        descriptor_mismatch(&global_sum(&scalar_i32.view()))
-            && scalar_i32.as_slice() == scalar_i32_before.as_slice()
-    } else {
-        descriptor_mismatch(&global_sum(&scalar_i64_again.view()))
-            && scalar_i64_again.as_slice() == scalar_i64_again_before.as_slice()
-    };
-    check_all(communicator, local_ok);
-    successful_empty_collective(communicator, followup);
+    check_preflight_case(
+        communicator,
+        rank,
+        size,
+        followup,
+        || {
+            global_sum(&scalar_i32.view()) == Ok(pencil.global_len() as i32)
+                && scalar_i32.as_slice() == scalar_i32_before.as_slice()
+        },
+        || {
+            descriptor_mismatch(&global_sum(&scalar_i32.view()))
+                && scalar_i32.as_slice() == scalar_i32_before.as_slice()
+        },
+        || {
+            descriptor_mismatch(&global_sum(&scalar_i64_again.view()))
+                && scalar_i64_again.as_slice() == scalar_i64_again_before.as_slice()
+        },
+    );
 
     // Mismatched mapped output types must reject before invoking either
     // callback. The input snapshots also cover the no-write preflight path.
     let output_before = scalar_i64.as_slice().to_vec();
     let calls = Cell::new(0usize);
-    let local_ok = if size == 1 {
-        let result = sum_by(&scalar_i64.view(), |value| {
-            calls.set(calls.get() + 1);
-            *value as i32
-        });
-        result == Ok(pencil.global_len() as i32)
-            && calls.get() == scalar_i64.len()
-            && scalar_i64.as_slice() == output_before.as_slice()
-    } else if rank == 0 {
-        let result = sum_by(&scalar_i64.view(), |value| {
-            calls.set(calls.get() + 1);
-            *value as f32
-        });
-        descriptor_mismatch(&result)
-            && calls.get() == 0
-            && scalar_i64.as_slice() == output_before.as_slice()
-    } else {
-        let result = sum_by(&scalar_i64.view(), |value| {
-            calls.set(calls.get() + 1);
-            *value as f64
-        });
-        descriptor_mismatch(&result)
-            && calls.get() == 0
-            && scalar_i64.as_slice() == output_before.as_slice()
-    };
-    check_all(communicator, local_ok);
-    successful_empty_collective(communicator, followup);
+    check_preflight_case(
+        communicator,
+        rank,
+        size,
+        followup,
+        || {
+            let result = sum_by(&scalar_i64.view(), |value| {
+                calls.set(calls.get() + 1);
+                *value as i32
+            });
+            result == Ok(pencil.global_len() as i32)
+                && calls.get() == scalar_i64.len()
+                && scalar_i64.as_slice() == output_before.as_slice()
+        },
+        || {
+            let result = sum_by(&scalar_i64.view(), |value| {
+                calls.set(calls.get() + 1);
+                *value as f32
+            });
+            descriptor_mismatch(&result)
+                && calls.get() == 0
+                && scalar_i64.as_slice() == output_before.as_slice()
+        },
+        || {
+            let result = sum_by(&scalar_i64.view(), |value| {
+                calls.set(calls.get() + 1);
+                *value as f64
+            });
+            descriptor_mismatch(&result)
+                && calls.get() == 0
+                && scalar_i64.as_slice() == output_before.as_slice()
+        },
+    );
 
     // Norm output types are also part of the descriptor.
     let calls = Cell::new(0usize);
-    let local_ok = if size == 1 {
-        let result = norm_by(&scalar_i64.view(), |value| {
-            calls.set(calls.get() + 1);
-            *value as f32
-        });
-        result.is_ok() && calls.get() == scalar_i64.len()
-    } else if rank == 0 {
-        let result = norm_by(&scalar_i64.view(), |value| {
-            calls.set(calls.get() + 1);
-            *value as f32
-        });
-        descriptor_mismatch(&result) && calls.get() == 0
-    } else {
-        let result = norm_by(&scalar_i64.view(), |value| {
-            calls.set(calls.get() + 1);
-            *value as f64
-        });
-        descriptor_mismatch(&result) && calls.get() == 0
-    };
-    check_all(communicator, local_ok);
-    successful_empty_collective(communicator, followup);
+    check_preflight_case(
+        communicator,
+        rank,
+        size,
+        followup,
+        || {
+            let result = norm_by(&scalar_i64.view(), |value| {
+                calls.set(calls.get() + 1);
+                *value as f32
+            });
+            result.is_ok() && calls.get() == scalar_i64.len()
+        },
+        || {
+            let result = norm_by(&scalar_i64.view(), |value| {
+                calls.set(calls.get() + 1);
+                *value as f32
+            });
+            descriptor_mismatch(&result) && calls.get() == 0
+        },
+        || {
+            let result = norm_by(&scalar_i64.view(), |value| {
+                calls.set(calls.get() + 1);
+                *value as f64
+            });
+            descriptor_mismatch(&result) && calls.get() == 0
+        },
+    );
 
     // Operation mismatch.
-    let local_ok = if size == 1 {
-        global_sum(&scalar_i64.view()) == Ok(pencil.global_len() as i64)
-    } else if rank == 0 {
-        descriptor_mismatch(&global_sum(&scalar_i64.view()))
-    } else {
-        descriptor_mismatch(&global_min(&scalar_i64.view()))
-    };
-    check_all(communicator, local_ok);
-    successful_empty_collective(communicator, followup);
+    check_preflight_case(
+        communicator,
+        rank,
+        size,
+        followup,
+        || global_sum(&scalar_i64.view()) == Ok(pencil.global_len() as i64),
+        || descriptor_mismatch(&global_sum(&scalar_i64.view())),
+        || descriptor_mismatch(&global_min(&scalar_i64.view())),
+    );
 
     // Root mismatch is rejected by the descriptor before point-to-point
     // gather traffic begins.
@@ -246,15 +291,40 @@ fn run_descriptor_mismatch_suite<C: CommunicatorCollectives>(
     let wrong_array =
         PencilArray::from_elem(Arc::clone(&wrong_pencil), ExtraShape::scalar(), 1_i64).unwrap();
     let wrong_before = wrong_array.as_slice().to_vec();
+    check_preflight_case(
+        communicator,
+        rank,
+        size,
+        followup,
+        || global_sum(&scalar_i64.view()) == Ok(pencil.global_len() as i64),
+        || {
+            descriptor_mismatch(&global_sum(&wrong_array.view()))
+                && wrong_array.as_slice() == wrong_before.as_slice()
+        },
+        || {
+            descriptor_mismatch(&global_sum(&scalar_i64.view()))
+                && scalar_i64.as_slice() == scalar_i64_before.as_slice()
+        },
+    );
+}
+
+fn check_cross_rank_overflow<T, C: CommunicatorCollectives>(
+    communicator: &C,
+    size: usize,
+    pencil: &Arc<Pencil<2, 2>>,
+    value: T,
+    followup: &PencilArray<i64, 2, 2>,
+) where
+    T: pencil_array::SupportedScalar + Clone + PartialEq,
+{
+    let array = PencilArray::from_elem(Arc::clone(pencil), ExtraShape::scalar(), value).unwrap();
+    let before = array.as_slice().to_vec();
+    let result = global_sum(&array.view());
     let local_ok = if size == 1 {
-        global_sum(&scalar_i64.view()) == Ok(pencil.global_len() as i64)
-    } else if rank == 0 {
-        descriptor_mismatch(&global_sum(&wrong_array.view()))
-            && wrong_array.as_slice() == wrong_before.as_slice()
+        result == Ok(value)
     } else {
-        descriptor_mismatch(&global_sum(&scalar_i64.view()))
-            && scalar_i64.as_slice() == scalar_i64_before.as_slice()
-    };
+        matches!(result, Err(CollectiveError::IntegerOverflow))
+    } && array.as_slice() == before.as_slice();
     check_all(communicator, local_ok);
     successful_empty_collective(communicator, followup);
 }
@@ -279,44 +349,37 @@ fn run_integer_overflow_tests<C: CommunicatorCollectives>(
     check_all(communicator, local_ok);
     successful_empty_collective(communicator, followup);
 
-    // Every rank's partial fits in i32, but the checked rank-order fold does
+    // Every rank's partial fits in i32/i64, but the checked rank-order fold does
     // not. This is distinct from the local partial overflow above.
     let grid = *topology.process_grid();
     let one_value_pencil = Pencil::<2, 2>::new(Arc::clone(topology), grid, [0, 1]).unwrap();
-    let cross_rank_value = i32::MAX / 2 + 1;
-    let global_only_array = PencilArray::from_elem(
-        Arc::clone(&one_value_pencil),
-        ExtraShape::scalar(),
-        cross_rank_value,
-    )
-    .unwrap();
-    let global_only_before = global_only_array.as_slice().to_vec();
-    let result = global_sum(&global_only_array.view());
-    let local_ok = if size == 1 {
-        result == Ok(cross_rank_value)
-    } else {
-        matches!(result, Err(CollectiveError::IntegerOverflow))
-    } && global_only_array.as_slice() == global_only_before.as_slice();
-    check_all(communicator, local_ok);
-    successful_empty_collective(communicator, followup);
+    check_cross_rank_overflow(
+        communicator,
+        size,
+        &one_value_pencil,
+        i32::MAX / 2 + 1,
+        followup,
+    );
+    check_cross_rank_overflow(
+        communicator,
+        size,
+        &one_value_pencil,
+        i64::MAX / 2 + 1,
+        followup,
+    );
+}
 
-    // The same cross-rank fold is checked in the wider type.
-    let cross_rank_i64 = i64::MAX / 2 + 1;
-    let global_only_i64 = PencilArray::from_elem(
-        Arc::clone(&one_value_pencil),
-        ExtraShape::scalar(),
-        cross_rank_i64,
-    )
-    .unwrap();
-    let global_only_i64_before = global_only_i64.as_slice().to_vec();
-    let result = global_sum(&global_only_i64.view());
-    let local_ok = if size == 1 {
-        result == Ok(cross_rank_i64)
-    } else {
-        matches!(result, Err(CollectiveError::IntegerOverflow))
-    } && global_only_i64.as_slice() == global_only_i64_before.as_slice();
-    check_all(communicator, local_ok);
-    successful_empty_collective(communicator, followup);
+fn gather_ok(
+    gathered: &Result<Option<Vec<i64>>, CollectiveError>,
+    rank: usize,
+    root: usize,
+    expected: &[i64],
+) -> bool {
+    match gathered.as_ref() {
+        Ok(Some(values)) => rank == root && values.as_slice() == expected,
+        Ok(None) => rank != root,
+        Err(_) => false,
+    }
 }
 
 fn run_gather_tests<C: CommunicatorCollectives>(
@@ -330,12 +393,7 @@ fn run_gather_tests<C: CommunicatorCollectives>(
     let root = if size == 1 { 0 } else { size - 1 };
     let before = array.as_slice().to_vec();
     let gathered = gather(&array.view(), i32::try_from(root).unwrap());
-    let local_ok = match gathered.as_ref() {
-        Ok(Some(values)) => rank == root && values == expected,
-        Ok(None) => rank != root,
-        Err(_) => false,
-    };
-    check_all(communicator, local_ok);
+    check_all(communicator, gather_ok(&gathered, rank, root, expected));
     check_all(communicator, array.as_slice() == before.as_slice());
 
     // A process whose local spatial block is empty can still be the root.
@@ -344,12 +402,7 @@ fn run_gather_tests<C: CommunicatorCollectives>(
         PencilArray::from_elem(Arc::clone(&empty_pencil), ExtraShape::scalar(), 7_i64).unwrap();
     let empty_before = empty_array.as_slice().to_vec();
     let gathered = gather(&empty_array.view(), i32::try_from(root).unwrap());
-    let local_ok = match gathered.as_ref() {
-        Ok(Some(values)) => rank == root && values == &[7_i64],
-        Ok(None) => rank != root,
-        Err(_) => false,
-    };
-    check_all(communicator, local_ok);
+    check_all(communicator, gather_ok(&gathered, rank, root, &[7_i64]));
     check_all(
         communicator,
         empty_array.as_slice() == empty_before.as_slice(),
@@ -361,12 +414,7 @@ fn run_gather_tests<C: CommunicatorCollectives>(
     let zero_array = PencilArray::from_elem(Arc::clone(pencil), zero_extra, 9_i64).unwrap();
     let zero_before = zero_array.as_slice().to_vec();
     let gathered = gather(&zero_array.view(), i32::try_from(root).unwrap());
-    let local_ok = match gathered.as_ref() {
-        Ok(Some(values)) => rank == root && values.is_empty(),
-        Ok(None) => rank != root,
-        Err(_) => false,
-    };
-    check_all(communicator, local_ok);
+    check_all(communicator, gather_ok(&gathered, rank, root, &[]));
     check_all(
         communicator,
         zero_array.as_slice() == zero_before.as_slice(),
