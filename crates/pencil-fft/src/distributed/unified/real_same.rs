@@ -154,6 +154,17 @@ impl<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usize>
     }
 }
 
+fn real_same_request<T: R2rScalar, const N: usize>(
+    axes: [Option<R2rOp>; N],
+    norm: tenferro_fft::R2rNorm,
+) -> Request<N> {
+    Request::RealSame {
+        axes,
+        norm,
+        complex: T::IS_COMPLEX,
+    }
+}
+
 fn r2r_request<T: R2rScalar, const N: usize>(
     options: &R2rnOptions,
 ) -> Result<Request<N>, MpiFftError> {
@@ -171,11 +182,7 @@ fn r2r_request<T: R2rScalar, const N: usize>(
     {
         axes[axis] = Some(R2rOp::R2r(kind));
     }
-    Ok(Request::RealSame {
-        axes,
-        norm: options.norm,
-        complex: T::IS_COMPLEX,
-    })
+    Ok(real_same_request::<T, N>(axes, options.norm))
 }
 
 fn dht_request<T: R2rScalar, const N: usize>(
@@ -185,11 +192,7 @@ fn dht_request<T: R2rScalar, const N: usize>(
     for axis in selected::<N>(options.shape.as_deref(), &options.axes)? {
         axes[axis] = Some(R2rOp::Dht);
     }
-    Ok(Request::RealSame {
-        axes,
-        norm: options.norm,
-        complex: T::IS_COMPLEX,
-    })
+    Ok(real_same_request::<T, N>(axes, options.norm))
 }
 
 fn selected<const N: usize>(

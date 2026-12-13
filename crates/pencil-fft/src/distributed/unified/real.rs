@@ -32,7 +32,7 @@ use super::{
     StageOutcome, UnifiedCore, UnifiedStage, begin_run, build_fft_core, check_stage, collections,
     copy_into, copy_out, map_array, map_backend, preflight_out_of_place, run_transition,
     run_transition_and_stage, stage_in_place, stage_into, stage_options,
-    validate_transpose_lengths, write_stage_and_commit_layout,
+    validate_transpose_lengths, warm_complex_stages, write_stage_and_commit_layout,
 };
 use crate::distributed::CollectionError;
 use crate::distributed::{
@@ -139,6 +139,10 @@ fn rfft_folded<R: FftReal + TensorScalar>(
 where
     Complex<R>: TensorScalar,
 {
+    check_stage(real, source.len(), complex, destination.len())?;
+    if complex.is_empty() {
+        return Ok(());
+    }
     let options = stage_options(norm);
     let view =
         TypedTensorView::from_slice(real.dims, real.strides()?, 0, source).map_err(map_backend)?;
@@ -160,6 +164,10 @@ fn irfft_folded<R: FftReal + TensorScalar>(
 where
     Complex<R>: TensorScalar,
 {
+    check_stage(complex, source.len(), real, destination.len())?;
+    if complex.is_empty() {
+        return Ok(());
+    }
     let options = stage_options(norm).n(Some(real.dims[1]));
     let view = TypedTensorView::from_slice(complex.dims, complex.strides()?, 0, source)
         .map_err(map_backend)?;
@@ -168,44 +176,6 @@ where
     let write = Dest::overwrite(TypedTensorWrite::from_view(target).into_tensor_write());
     exec.with(|executor, engine| executor.irfft_into(&view, &options, engine, write))
         .map_err(map_backend)
-}
-
-/// Runs the boundary from the real side to the complex side.
-fn boundary_rfft<R: FftReal + TensorScalar, const N: usize, const M: usize>(
-    exec: &LocalExec,
-    real: &RealBoundary<N, M>,
-    stage: &UnifiedStage<N, M>,
-    norm: FftNorm,
-    source: &[R],
-    destination: &mut [Complex<R>],
-) -> Result<(), MpiFftError>
-where
-    Complex<R>: TensorScalar,
-{
-    check_stage(real.fold, source.len(), stage.fold, destination.len())?;
-    if stage.fold.is_empty() {
-        return Ok(());
-    }
-    rfft_folded(exec, real.fold, stage.fold, norm, source, destination)
-}
-
-/// Runs the boundary from the complex side to the real side.
-fn boundary_irfft<R: FftReal + TensorScalar, const N: usize, const M: usize>(
-    exec: &LocalExec,
-    real: &RealBoundary<N, M>,
-    stage: &UnifiedStage<N, M>,
-    norm: FftNorm,
-    source: &[Complex<R>],
-    destination: &mut [R],
-) -> Result<(), MpiFftError>
-where
-    Complex<R>: TensorScalar,
-{
-    check_stage(stage.fold, source.len(), real.fold, destination.len())?;
-    if stage.fold.is_empty() {
-        return Ok(());
-    }
-    irfft_folded(exec, stage.fold, real.fold, norm, source, destination)
 }
 
 /// Primes the backend's plan and schedule caches and scratch pool with the
@@ -221,46 +191,15 @@ where
 {
     let real = real.ok_or(FftError::PreparationFailed)?;
     let boundary = real.orientation.boundary(stages.len());
-    let mut required = 0usize;
-    for stage in stages {
-        required = required.max(stage.fold.len()?);
-    }
-    if required == 0 {
+    let mut buffer = warm_complex_stages::<R, N, M>(exec, stages, Some(boundary), norm)?;
+    if buffer.is_empty() {
         return Ok(());
-    }
-    let mut buffer = initialized_vec(required, zero_complex::<R>())?;
-    let mut destination = initialized_vec(required, zero_complex::<R>())?;
-    let mut real_buffer = initialized_vec(real.fold.len()?, R::zero())?;
-    for direction in [RunDirection::Forward, RunDirection::Inverse] {
-        for (index, stage) in stages.iter().enumerate() {
-            if index != boundary {
-                let len = stage.fold.len()?;
-                stage_in_place(exec, stage, direction, norm, &mut buffer[..len])?;
-            }
-        }
-    }
-    // An R2C route with transverse axes ends in a complex stage, which is the
-    // only complex `_into` call: forward writes the destination, and inverse
-    // reads the caller's spectrum.
-    let last = stages.len() - 1;
-    if boundary != last {
-        let stage = &stages[last];
-        let len = stage.fold.len()?;
-        for direction in [RunDirection::Forward, RunDirection::Inverse] {
-            stage_into(
-                exec,
-                stage,
-                direction,
-                norm,
-                &buffer[..len],
-                &mut destination[..len],
-            )?;
-        }
     }
     let stage = &stages[boundary];
     if stage.fold.is_empty() {
         return Ok(());
     }
+    let mut real_buffer = initialized_vec(real.fold.len()?, R::zero())?;
     if real.n == 1 {
         // The pinned backend drops a released pool buffer of capacity one,
         // which is exactly the per-line real and spectrum slab of a length-one
@@ -290,13 +229,31 @@ where
         )?;
     }
     let len = stage.fold.len()?;
-    boundary_rfft(exec, real, stage, norm, &real_buffer, &mut buffer[..len])?;
-    boundary_irfft(exec, real, stage, norm, &buffer[..len], &mut real_buffer)
+    rfft_folded(
+        exec,
+        real.fold,
+        stage.fold,
+        norm,
+        &real_buffer,
+        &mut buffer[..len],
+    )?;
+    irfft_folded(
+        exec,
+        stage.fold,
+        real.fold,
+        norm,
+        &buffer[..len],
+        &mut real_buffer,
+    )
 }
 
 impl<const N: usize, const M: usize> UnifiedCore<N, M> {
     fn real(&self) -> &RealBoundary<N, M> {
         self.real.as_ref().expect("a real plan has a real boundary")
+    }
+
+    fn boundary_index(&self) -> usize {
+        self.real().orientation.boundary(self.stages.len())
     }
 
     /// Whether an R2C plan moves its real data before the boundary.
@@ -327,7 +284,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let data = data.expect("the agreed run left a valid boundary view on every rank");
 
         let real = self.real();
-        let boundary = &self.stages[real.orientation.boundary(self.stages.len())];
+        let boundary = &self.stages[self.boundary_index()];
         let [stride, line, _] = boundary.fold.dims;
         let local_len = boundary.output.local_len();
         let batch_count = self.extra_shape.element_count();
@@ -396,10 +353,17 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         // it cannot keep one rank out of the transport that follows.
         let mut run_boundary = |source: &[R]| {
             if last == 0 {
-                boundary_rfft(exec, real, boundary, norm, source, dst.as_mut_slice())
+                rfft_folded(
+                    exec,
+                    real.fold,
+                    boundary.fold,
+                    norm,
+                    source,
+                    dst.as_mut_slice(),
+                )
             } else {
                 write_stage_and_commit_layout(intermediate, &boundary.output, |target| {
-                    boundary_rfft(exec, real, boundary, norm, source, target)
+                    rfft_folded(exec, real.fold, boundary.fold, norm, source, target)
                 })
             }
         };
@@ -548,11 +512,11 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let boundary = &self.stages[0];
         match staging.as_mut() {
             None => outcome.stage(0, || {
-                boundary_irfft(
-                    &self.exec,
-                    real,
-                    boundary,
-                    self.fft_norm(),
+                irfft_folded(
+                    exec,
+                    boundary.fold,
+                    real.fold,
+                    norm,
                     source,
                     dst.as_mut_slice(),
                 )
@@ -562,16 +526,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                     write_stage_and_commit_layout(
                         &mut staging.intermediate,
                         &real.pencil,
-                        |target| {
-                            boundary_irfft(
-                                &self.exec,
-                                real,
-                                boundary,
-                                self.fft_norm(),
-                                source,
-                                target,
-                            )
-                        },
+                        |target| irfft_folded(exec, boundary.fold, real.fold, norm, source, target),
                     )
                 });
                 run_transition(
@@ -659,11 +614,11 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         self.check_spectrum(outcome, spectrum, data)?;
         let source = data.expect("the agreed spectrum check read the boundary view");
         outcome.stage(last, || {
-            boundary_irfft(
-                &self.exec,
-                real,
-                &self.stages[last],
-                self.fft_norm(),
+            irfft_folded(
+                exec,
+                self.stages[last].fold,
+                real.fold,
+                norm,
                 source,
                 dst.as_mut_slice(),
             )
@@ -698,7 +653,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let boundary = &self.stages[last];
         outcome.stage(last, || {
             write_stage_and_commit_layout(intermediate, &boundary.output, |target| {
-                boundary_rfft(exec, real, boundary, norm, src.as_slice(), target)
+                rfft_folded(exec, real.fold, boundary.fold, norm, src.as_slice(), target)
             })
         });
         for index in (0..self.transitions.len()).rev() {

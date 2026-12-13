@@ -992,17 +992,20 @@ where
     .map_err(map_backend)
 }
 
-/// Runs every stage once on plan-owned zero buffers with the exact shapes.
+/// Runs every complex stage (except an optional real-boundary stage) once on
+/// plan-owned zero buffers with the exact shapes, returning the complex scratch
+/// buffer (empty when no stage has nonzero length) for caller reuse.
 ///
 /// The backend caches schedules, plans and scratch slabs by operation, dtype,
 /// shape and options, never by pointer or stride, so the caller's first
 /// execution then allocates nothing in the local stages. Caller data is never
 /// touched.
-fn warm_stages<R: FftReal, const N: usize, const M: usize>(
+fn warm_complex_stages<R: FftReal, const N: usize, const M: usize>(
     exec: &LocalExec,
     stages: &[UnifiedStage<N, M>],
+    boundary: Option<usize>,
     norm: FftNorm,
-) -> Result<(), MpiFftError>
+) -> Result<Vec<Complex<R>>, MpiFftError>
 where
     Complex<R>: TensorScalar,
 {
@@ -1011,20 +1014,25 @@ where
         required = required.max(stage.fold.len()?);
     }
     if required == 0 {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut buffer = initialized_vec(required, zero_complex::<R>())?;
     let mut destination = initialized_vec(required, zero_complex::<R>())?;
     for direction in [RunDirection::Forward, RunDirection::Inverse] {
-        for stage in stages {
-            let len = stage.fold.len()?;
-            stage_in_place(exec, stage, direction, norm, &mut buffer[..len])?;
+        for (index, stage) in stages.iter().enumerate() {
+            if boundary != Some(index) {
+                let len = stage.fold.len()?;
+                stage_in_place(exec, stage, direction, norm, &mut buffer[..len])?;
+            }
         }
     }
-    // The last stage is the only `_into` call: forward writes the destination
-    // from the intermediate, and inverse writes the intermediate from the
-    // source. Both use this stage's fold and options.
-    if let Some(stage) = stages.last() {
+    // The last stage (when it is not the real boundary) is the only complex
+    // `_into` call: forward writes the destination, and inverse reads the
+    // caller's input. Both use this stage's fold and options.
+    if let Some(last) = stages.len().checked_sub(1)
+        && boundary != Some(last)
+    {
+        let stage = &stages[last];
         let len = stage.fold.len()?;
         for direction in [RunDirection::Forward, RunDirection::Inverse] {
             stage_into(
@@ -1037,6 +1045,18 @@ where
             )?;
         }
     }
+    Ok(buffer)
+}
+
+fn warm_stages<R: FftReal, const N: usize, const M: usize>(
+    exec: &LocalExec,
+    stages: &[UnifiedStage<N, M>],
+    norm: FftNorm,
+) -> Result<(), MpiFftError>
+where
+    Complex<R>: TensorScalar,
+{
+    let _ = warm_complex_stages::<R, N, M>(exec, stages, None, norm)?;
     Ok(())
 }
 
