@@ -19,6 +19,7 @@ models, decoupled from the Rust Cargo workspace.
 | `PencilSpec/Reductions/{Dht,R2r}ViaC2c.lean` | DHT and R2R reductions to C2C FFT |
 | `PencilSpec/Preflight.lean` | Complemented MAX, fixed header and chunked descriptor agreement, and preflight flags |
 | `tla/P2pOverlapProtocol.tla` | `pencil-array` preflight/reservation and P2P callback-overlap protocol (see [tla/README.md](tla/README.md)) |
+| `tla/CollectiveProtocol.tla` | Collective phase agreement, remap exchanges, gather rendezvous, and recovery from mismatched API headers |
 
 ## Verification
 

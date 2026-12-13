@@ -198,8 +198,8 @@
     value outside the word width. In isolated copies, omitting `- 1` from the
     complement or using floor instead of ceiling division for the chunk count
     broke a proof.
-- **TLA+** (`./spec/tla/verify_tla.sh`, TLC2 `v1.8.0` on OpenJDK 25 locally
-  and Temurin 21 in hosted `tla-models` CI):
+- **TLA+** (`./spec/tla/verify_tla.sh`, OpenJDK 25 locally and Temurin 21
+  in hosted `tla-models` CI):
   - All four 3-rank configurations (`P2pOverlap3Ranks.cfg`,
     `P2pOverlap3RanksSkipSelf.cfg`, `P2pOverlap3RanksSparse.cfg`,
     `P2pOverlap3RanksIdleRank.cfg`) passed with zero errors (7,946 / 3,995 /
@@ -216,6 +216,23 @@
     `./spec/tla/verify_tla.sh /tmp/tla2tools-v1.8.0.jar` completed in 7.02 s
     in one local run. In a temporary copy, adding `Orphan.cfg` or `Orphan.tla`
     separately made the runner exit 1 before invoking TLC.
+  - Collective protocol (issue #266, Wave 2 Step C-1). With the stable
+    TLC v1.7.4 jar (revision `5a47802`), OpenJDK 25.0.5.1, and two workers,
+    `./spec/tla/verify_tla.sh "$jar"` passed all eight configurations in
+    239.51 seconds in one local run. The previous v1.8.0 prerelease
+    (revision `308bdb6`) reached identical state counts. The new configurations reached 660 distinct states for mixed
+    APIs, 158 for single-rank gather, 10,022 for three-rank gather, and
+    6,304 for remap. In scratch copies, negated reachability checks produced
+    witnesses for all-empty gather, root allocation failure alongside a
+    peer metadata discrepancy, failure after requests, successful apply,
+    and a successful retry after header mismatch.
+  - Negative checks used `java -cp "$jar" tlc2.TLC -cleanup -workers auto
+    -config <cfg> CollectiveProtocol.tla` on temporary model copies.
+    Requiring `nonempty # {}` for non-root sends deadlocked all-empty
+    gather (exit 11). Advancing only rank zero on a rejected header or
+    giving one rank an unrelated phase at the allocation MIN violated
+    `CollectiveShapeAndPhaseAgreement`. Replacing the count transpose with
+    zeros violated `AlltoallvCountAgreement` (all three exit 12).
 
 ## Remaining Constraints and Unverified Areas
 
@@ -278,8 +295,10 @@
   `spec/PencilSpec/Reductions/R2rViaC2c.lean` mirrors `buildEmbedding`'s write
   positions as an explicit list rather than being derived mechanically from
   `buildEmbedding`.
-- **Finite-state TLA+ scope**: TLC checks 3-rank configurations covering full,
-  skip-self, asymmetric sparse, and idle-rank graphs; arbitrary rank counts
-  and MPI process loss / communicator corruption are outside the model.
+- **Finite-state TLA+ scope**: The P2P transpose uses three ranks. The
+  collective protocol uses one or three ranks with representative message
+  lengths, opaque payloads, and synchronous rendezvous. The model treats
+  each blocking collective as a joint action. It does not verify arbitrary
+  rank counts, MPI progress, process loss, or communicator corruption.
 - **Non-required CI**: `.github/workflows/formal-spec.yml` does not trigger
   on Rust-only PRs and is not a required check in the `main` ruleset.
