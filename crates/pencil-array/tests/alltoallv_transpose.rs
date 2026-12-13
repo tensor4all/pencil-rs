@@ -1,11 +1,70 @@
-use std::{fmt::Debug, sync::Arc};
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::{Cell, RefCell},
+    fmt::Debug,
+    rc::Rc,
+    sync::Arc,
+};
 
 use mpi::traits::*;
+use num_complex::Complex64;
 use pencil_array::{
     AllToAllvTransposeError, AllToAllvTransposePlan, AllToAllvTransposeWorkspace, ArrayError,
     AxisPermutation, ExtraShape, ManyPencilArray, MpiTopology, Pencil, PencilArray,
     PointToPointTransposePlan,
 };
+
+thread_local! {
+    static TRACKING: Cell<bool> = const { Cell::new(false) };
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+struct CountingAllocator;
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+fn record_allocation() {
+    if TRACKING.with(Cell::get) {
+        ALLOCATIONS.with(|count| count.set(count.get() + 1));
+    }
+}
+
+// SAFETY: every method delegates to `System` with the same arguments; the
+// counter is thread-local and only read by the measuring thread.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record_allocation();
+        // SAFETY: forwarded unchanged to the system allocator.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        record_allocation();
+        // SAFETY: forwarded unchanged to the system allocator.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: forwarded unchanged to the system allocator.
+        unsafe { System.dealloc(pointer, layout) }
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        record_allocation();
+        // SAFETY: forwarded unchanged to the system allocator.
+        unsafe { System.realloc(pointer, layout, size) }
+    }
+}
+
+/// Counts the Rust heap allocations `operation` makes on this thread.
+fn allocations(operation: impl FnOnce()) -> usize {
+    ALLOCATIONS.with(|count| count.set(0));
+    TRACKING.with(|tracking| tracking.set(true));
+    operation();
+    TRACKING.with(|tracking| tracking.set(false));
+    ALLOCATIONS.with(Cell::get)
+}
 
 fn value_2d_u64(extra: [usize; 2], global: [usize; 2]) -> u64 {
     (extra[0] * 1_000_000 + extra[1] * 10_000 + global[0] * 100 + global[1]) as u64
@@ -2226,6 +2285,331 @@ fn run_metadata_only_count_limits(topology: &Arc<MpiTopology<1>>) {
     );
 }
 
+/// Executions do not allocate (#255), from the first call on: the plan owns
+/// its per-peer counts and the descriptor is agreed from stack chunks.
+/// Point-to-point still reserves its receive and send request vectors.
+fn run_steady_state_allocations(topology: &Arc<MpiTopology<1>>) {
+    let [source_pencil, destination_pencil] =
+        [([0], [0, 1]), ([1], [1, 0])].map(|(decomposition, permutation)| {
+            Pencil::<2, 1>::new_permuted(
+                Arc::clone(topology),
+                [7, 9],
+                decomposition,
+                AxisPermutation::new(permutation).unwrap(),
+            )
+            .unwrap()
+        });
+    let extra = ExtraShape::new([2, 3]).unwrap();
+    let zero = Complex64::new(0.0, 0.0);
+    let source = PencilArray::from_elem(
+        Arc::clone(&source_pencil),
+        extra.clone(),
+        Complex64::new(1.0, -2.0),
+    )
+    .unwrap();
+    let mut destination =
+        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), zero).unwrap();
+    let mut many = ManyPencilArray::from_elem(
+        vec![Arc::clone(&source_pencil), Arc::clone(&destination_pencil)],
+        0,
+        extra.clone(),
+        zero,
+    )
+    .unwrap();
+    let len = source_pencil
+        .local_len()
+        .max(destination_pencil.local_len())
+        * extra.element_count();
+    let mut workspace = AllToAllvTransposeWorkspace::from_vecs(vec![zero; len], vec![zero; len]);
+
+    let forward =
+        AllToAllvTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
+            .unwrap();
+    let backward =
+        AllToAllvTransposePlan::new(Arc::clone(&destination_pencil), Arc::clone(&source_pencil))
+            .unwrap();
+    let alltoallv: Vec<[usize; 6]> = (0..3)
+        .map(|_| {
+            [
+                allocations(|| {
+                    forward
+                        .execute_views(source.view(), destination.view_mut(), &mut workspace)
+                        .unwrap()
+                }),
+                allocations(|| {
+                    forward
+                        .execute_views_with_timing(
+                            source.view(),
+                            destination.view_mut(),
+                            &mut workspace,
+                        )
+                        .unwrap();
+                }),
+                allocations(|| forward.execute_in_place(&mut many, &mut workspace).unwrap()),
+                allocations(|| {
+                    backward
+                        .execute_in_place(&mut many, &mut workspace)
+                        .unwrap()
+                }),
+                allocations(|| {
+                    forward
+                        .execute_in_place_with_timing(&mut many, &mut workspace)
+                        .unwrap();
+                }),
+                allocations(|| {
+                    backward
+                        .execute_in_place_with_timing(&mut many, &mut workspace)
+                        .unwrap();
+                }),
+            ]
+        })
+        .collect();
+
+    let forward =
+        PointToPointTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
+            .unwrap();
+    let backward =
+        PointToPointTransposePlan::new(Arc::clone(&destination_pencil), Arc::clone(&source_pencil))
+            .unwrap();
+    let point_to_point: Vec<[usize; 8]> = (0..3)
+        .map(|_| {
+            [
+                allocations(|| {
+                    forward
+                        .execute_views(source.view(), destination.view_mut(), &mut workspace)
+                        .unwrap()
+                }),
+                allocations(|| {
+                    forward
+                        .execute_views_with_timing(
+                            source.view(),
+                            destination.view_mut(),
+                            &mut workspace,
+                        )
+                        .unwrap();
+                }),
+                allocations(|| {
+                    forward
+                        .execute_views_with_callback(
+                            source.view(),
+                            destination.view_mut(),
+                            &mut workspace,
+                            |_| Ok::<(), ()>(()),
+                        )
+                        .unwrap()
+                }),
+                allocations(|| forward.execute_in_place(&mut many, &mut workspace).unwrap()),
+                allocations(|| {
+                    backward
+                        .execute_in_place(&mut many, &mut workspace)
+                        .unwrap()
+                }),
+                allocations(|| {
+                    forward
+                        .execute_in_place_with_timing(&mut many, &mut workspace)
+                        .unwrap();
+                }),
+                allocations(|| {
+                    backward
+                        .execute_in_place_with_timing(&mut many, &mut workspace)
+                        .unwrap();
+                }),
+                allocations(|| {
+                    forward
+                        .execute_in_place_with_callback(&mut many, &mut workspace, |_| {
+                            Ok::<(), ()>(())
+                        })
+                        .unwrap();
+                    backward
+                        .execute_in_place(&mut many, &mut workspace)
+                        .unwrap();
+                }),
+            ]
+        })
+        .collect();
+    println!("execution allocations: alltoallv={alltoallv:?} point_to_point={point_to_point:?}");
+
+    for calls in &alltoallv {
+        assert_eq!(
+            calls, &[0; 6],
+            "Alltoallv executions allocate: {alltoallv:?}"
+        );
+    }
+    // The last entry runs two transposes, so it reserves twice.
+    for calls in &point_to_point {
+        assert_eq!(
+            calls,
+            &[2, 2, 2, 2, 2, 2, 2, 4],
+            "point-to-point executions allocate beyond their request vectors: {point_to_point:?}"
+        );
+    }
+}
+
+/// Seventy extra axes spread the execution descriptor over three 64-word
+/// agreement chunks. Every rank reports a difference confined to the first or
+/// to the last chunk as a descriptor mismatch and leaves the destination
+/// untouched.
+fn run_chunked_descriptor_agreement(topology: &Arc<MpiTopology<1>>) {
+    fn execute<T: mpi::datatype::Equivalence + Copy + PartialEq + Debug>(
+        [source_pencil, destination_pencil]: &[Arc<Pencil<2, 1>>; 2],
+        [source_extra, destination_extra]: [&ExtraShape; 2],
+        value: T,
+        fill: T,
+    ) -> [Result<(), AllToAllvTransposeError>; 2] {
+        let source =
+            PencilArray::from_elem(Arc::clone(source_pencil), source_extra.clone(), value).unwrap();
+        let mut destination = PencilArray::from_elem(
+            Arc::clone(destination_pencil),
+            destination_extra.clone(),
+            fill,
+        )
+        .unwrap();
+        let alltoallv =
+            AllToAllvTransposePlan::new(Arc::clone(source_pencil), Arc::clone(destination_pencil))
+                .unwrap();
+        let point_to_point = PointToPointTransposePlan::new(
+            Arc::clone(source_pencil),
+            Arc::clone(destination_pencil),
+        )
+        .unwrap();
+        let mut workspace = workspace_for(&alltoallv, source_extra, fill);
+        let results = [
+            alltoallv.execute_views(source.view(), destination.view_mut(), &mut workspace),
+            point_to_point.execute_views(source.view(), destination.view_mut(), &mut workspace),
+        ];
+        let expected = if results[0].is_ok() { value } else { fill };
+        assert!(
+            destination
+                .as_slice()
+                .iter()
+                .all(|&element| element == expected)
+        );
+        results
+    }
+
+    let pencils = [([0], [0, 1]), ([1], [1, 0])].map(|(decomposition, permutation)| {
+        Pencil::<2, 1>::new_permuted(
+            Arc::clone(topology),
+            [7, 9],
+            decomposition,
+            AxisPermutation::new(permutation).unwrap(),
+        )
+        .unwrap()
+    });
+    let uniform = ExtraShape::new(vec![1; 70]).unwrap();
+    assert_eq!(
+        execute(&pencils, [&uniform, &uniform], 7_u64, 0),
+        [Ok(()), Ok(())]
+    );
+    if topology.communicator().size() == 1 {
+        return;
+    }
+    let rank_zero = topology.communicator().rank() == 0;
+    let mismatch = [
+        Err(AllToAllvTransposeError::CollectiveDescriptorMismatch),
+        Err(AllToAllvTransposeError::CollectiveDescriptorMismatch),
+    ];
+
+    // Only the source shape's first axis, in the first chunk, differs; the
+    // destination shape keeps chunks two and three equal.
+    let mut early = vec![1; 70];
+    if rank_zero {
+        early[0] = 2;
+    }
+    let early = ExtraShape::new(early).unwrap();
+    assert_eq!(execute(&pencils, [&early, &uniform], 7_u64, 0), mismatch);
+
+    // `u64` and `i64` names have one length, so only the last chunk differs.
+    let results = if rank_zero {
+        execute(&pencils, [&uniform, &uniform], 7_i64, 0)
+    } else {
+        execute(&pencils, [&uniform, &uniform], 7_u64, 0)
+    };
+    assert_eq!(results, mismatch);
+}
+
+thread_local! {
+    /// A nested transpose for the next `ReentrantScalar` datatype lookup.
+    static NESTED_TRANSPOSE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+/// A `u64` whose MPI datatype lookup first runs a pending nested transpose,
+/// as a caller's `Equivalence` implementation may before MPI is entered.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ReentrantScalar(u64);
+
+// SAFETY: `repr(transparent)` gives `u64`'s layout, whose datatype is returned.
+unsafe impl mpi::datatype::Equivalence for ReentrantScalar {
+    type Out = <u64 as mpi::datatype::Equivalence>::Out;
+
+    fn equivalent_datatype() -> Self::Out {
+        if let Some(nested) = NESTED_TRANSPOSE.with(|slot| slot.borrow_mut().take()) {
+            nested();
+        }
+        u64::equivalent_datatype()
+    }
+}
+
+/// A transpose nested in the outer call's datatype lookup may use the same
+/// plan: the outer call holds its counts without locking the plan.
+fn run_reentrant_datatype_lookup(topology: &Arc<MpiTopology<1>>) {
+    let [source_pencil, destination_pencil] =
+        [([0], [0, 1]), ([1], [1, 0])].map(|(decomposition, permutation)| {
+            Pencil::<2, 1>::new_permuted(
+                Arc::clone(topology),
+                [7, 9],
+                decomposition,
+                AxisPermutation::new(permutation).unwrap(),
+            )
+            .unwrap()
+        });
+    let extra = ExtraShape::new([2]).unwrap();
+    let plan = Rc::new(
+        AllToAllvTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
+            .unwrap(),
+    );
+    let nested_done = Rc::new(Cell::new(false));
+    {
+        let (plan, extra, done) = (Rc::clone(&plan), extra.clone(), Rc::clone(&nested_done));
+        let (source_pencil, destination_pencil) =
+            (Arc::clone(&source_pencil), Arc::clone(&destination_pencil));
+        NESTED_TRANSPOSE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let source = PencilArray::from_elem(source_pencil, extra.clone(), 5_u64).unwrap();
+                let mut destination =
+                    PencilArray::from_elem(destination_pencil, extra.clone(), 0_u64).unwrap();
+                let mut workspace = workspace_for(&plan, &extra, 0_u64);
+                plan.execute_views(source.view(), destination.view_mut(), &mut workspace)
+                    .unwrap();
+                assert!(destination.as_slice().iter().all(|&value| value == 5));
+                done.set(true);
+            }))
+        });
+    }
+    let source = PencilArray::from_elem(source_pencil, extra.clone(), ReentrantScalar(9)).unwrap();
+    let mut destination =
+        PencilArray::from_elem(destination_pencil, extra.clone(), ReentrantScalar(0)).unwrap();
+    let mut workspace = workspace_for(&plan, &extra, ReentrantScalar(0));
+    plan.execute_views(source.view(), destination.view_mut(), &mut workspace)
+        .unwrap();
+    assert!(nested_done.get());
+    assert!(
+        destination
+            .as_slice()
+            .iter()
+            .all(|&value| value == ReentrantScalar(9))
+    );
+}
+
+/// Plans stay usable inside `catch_unwind` closures.
+#[test]
+fn transpose_plans_are_unwind_safe() {
+    fn unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+    unwind_safe::<AllToAllvTransposePlan<2, 1>>();
+    unwind_safe::<PointToPointTransposePlan<2, 1>>();
+}
+
 #[test]
 fn alltoallv_transpose_integration() {
     let universe = mpi::initialize().expect("MPI initialization failed");
@@ -2283,6 +2667,9 @@ fn alltoallv_transpose_integration() {
     run_3d_tail_check(&topology_2d);
     #[cfg(target_pointer_width = "64")]
     run_metadata_only_count_limits(&topology_1d);
+    run_steady_state_allocations(&topology_1d);
+    run_chunked_descriptor_agreement(&topology_1d);
+    run_reentrant_datatype_lookup(&topology_1d);
     world.barrier();
 
     let source_pencil = Pencil::<2, 1>::new_permuted(

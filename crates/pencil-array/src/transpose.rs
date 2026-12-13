@@ -1,8 +1,9 @@
 use std::{
     any::type_name,
-    mem::{align_of, size_of},
+    iter,
+    mem::{align_of, size_of, take},
     ops::Range,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -19,7 +20,7 @@ use crate::{
     PencilArrayViewMut,
     checked::{checked_product, local_storage_len},
     geometry::column_major_offset,
-    preflight::{agree_header, expand_for_max},
+    preflight::{WORD_CHUNK, agree_header, expand_for_max},
 };
 
 pub(crate) use crate::preflight::agree_preflight;
@@ -246,6 +247,32 @@ pub struct TransposeWorkspace<T> {
     pub(crate) receive_buffer: Vec<T>,
 }
 
+/// Per-peer counts, indexed by subcommunicator rank. Displacements are filled
+/// only for Alltoallv; point-to-point uses `PeerMetadata`'s `usize` values.
+#[derive(Debug, Default)]
+pub(crate) struct ExchangeCounts {
+    pub(crate) send_counts: Vec<Count>,
+    pub(crate) send_displacements: Vec<Count>,
+    pub(crate) receive_counts: Vec<Count>,
+    pub(crate) receive_displacements: Vec<Count>,
+}
+
+impl ExchangeCounts {
+    /// Zeroes `peer_count` entries of each vector, allocating only when the
+    /// capacity is short.
+    fn reset(&mut self, peer_count: usize, mode: CommunicationMode) -> Result<(), TransposeError> {
+        let displacement_count = if mode == CommunicationMode::AllToAllv {
+            peer_count
+        } else {
+            0
+        };
+        zero_fill(&mut self.send_counts, peer_count)?;
+        zero_fill(&mut self.send_displacements, displacement_count)?;
+        zero_fill(&mut self.receive_counts, peer_count)?;
+        zero_fill(&mut self.receive_displacements, displacement_count)
+    }
+}
+
 impl<T> TransposeWorkspace<T> {
     /// Creates a workspace from initialized vectors without calling MPI.
     ///
@@ -295,6 +322,12 @@ pub(crate) struct TransposePlanCore<const N: usize, const M: usize> {
     destination: Arc<Pencil<N, M>>,
     changed_topology_axis: usize,
     peers: Vec<PeerMetadata<N>>,
+    // Sized for `peers` at construction. Each preflight moves the storage into
+    // its `PreparedExchange`, which refills it and hands it back on drop, so
+    // executions do not allocate and nothing stays locked while MPI runs user
+    // datatype code. shortcut: an Alltoallv nested in that code finds the slot
+    // empty and allocates; keep a second slot if nested calls become hot.
+    counts: Mutex<ExchangeCounts>,
     descriptor: Vec<u64>,
     mode: CommunicationMode,
 }
@@ -311,21 +344,25 @@ pub(crate) struct PeerMetadata<const N: usize> {
     pub(crate) receive_spatial_displacement: usize,
 }
 
-// Displacement vectors are populated only for Alltoallv; point-to-point uses
-// PeerMetadata's usize displacements.
+/// A successful execution preflight with its per-peer counts, borrowed from
+/// the plan's storage and returned to it on drop.
 #[derive(Debug)]
-pub(crate) struct PreparedExchange {
+pub(crate) struct PreparedExchange<'a> {
     pub(crate) requirements: TransposeWorkspaceRequirements,
-    pub(crate) send_counts: Vec<Count>,
-    pub(crate) send_displacements: Vec<Count>,
-    pub(crate) receive_counts: Vec<Count>,
-    pub(crate) receive_displacements: Vec<Count>,
+    pub(crate) counts: ExchangeCounts,
+    home: &'a Mutex<ExchangeCounts>,
+}
+
+impl Drop for PreparedExchange<'_> {
+    fn drop(&mut self) {
+        *self.home.lock().unwrap_or_else(PoisonError::into_inner) = take(&mut self.counts);
+    }
 }
 
 #[derive(Debug)]
-pub(crate) struct PreparedInPlace {
+pub(crate) struct PreparedInPlace<'a> {
     pub(crate) destination_index: usize,
-    pub(crate) exchange: PreparedExchange,
+    pub(crate) exchange: PreparedExchange<'a>,
 }
 
 impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
@@ -360,16 +397,28 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         if !agree_header(communicator, header) {
             return Err(TransposeError::CollectiveDescriptorMismatch);
         }
-        let descriptor = collective_descriptor(communicator, descriptor_result, expected_len.ok())?;
+
+        // Building the descriptor can fail to allocate, so agree that first.
+        if !collective_valid(communicator, descriptor_result.is_some()) {
+            return Err(TransposeError::PreparationFailed);
+        }
+        let descriptor = descriptor_result.expect("every rank built its descriptor");
+        if !agree_descriptor_words(communicator, descriptor.iter().copied()) {
+            return Err(TransposeError::CollectiveDescriptorMismatch);
+        }
 
         let changed_topology_axis = agree_preflight(
             communicator,
             validate_plan_layout(&source, &destination),
             TransposeError::CollectivePreconditionFailed,
         )?;
-        let peers = agree_preflight(
+        let (peers, counts) = agree_preflight(
             communicator,
-            build_peer_metadata(&source, &destination, changed_topology_axis),
+            build_peer_metadata(&source, &destination, changed_topology_axis).and_then(|peers| {
+                let mut counts = ExchangeCounts::default();
+                counts.reset(peers.len(), mode)?;
+                Ok((peers, counts))
+            }),
             TransposeError::CollectivePreconditionFailed,
         )?;
 
@@ -378,6 +427,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
             destination,
             changed_topology_axis,
             peers,
+            counts: Mutex::new(counts),
             descriptor,
             mode,
         })
@@ -407,20 +457,15 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         self.changed_topology_axis
     }
 
-    pub(crate) fn request_counts(&self, prepared: &PreparedExchange) -> (usize, usize) {
-        debug_assert_eq!(prepared.receive_counts.len(), self.peers.len());
-        debug_assert_eq!(prepared.send_counts.len(), self.peers.len());
-        let receive = prepared
-            .receive_counts
-            .iter()
-            .filter(|&&count| count != 0)
-            .count();
-        let send = prepared
-            .send_counts
-            .iter()
-            .filter(|&&count| count != 0)
-            .count();
-        (receive, send)
+    pub(crate) fn request_counts(&self, prepared: &PreparedExchange<'_>) -> (usize, usize) {
+        let counts = &prepared.counts;
+        debug_assert_eq!(counts.receive_counts.len(), self.peers.len());
+        debug_assert_eq!(counts.send_counts.len(), self.peers.len());
+        let nonzero = |counts: &[Count]| counts.iter().filter(|&&count| count != 0).count();
+        (
+            nonzero(&counts.receive_counts),
+            nonzero(&counts.send_counts),
+        )
     }
 
     /// Returns the initialized workspace lengths required for `extra_shape`.
@@ -441,7 +486,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         source: &PencilArrayView<'_, T, N, M>,
         destination: &PencilArrayViewMut<'_, T, N, M>,
         workspace: &TransposeWorkspace<T>,
-    ) -> Result<PreparedExchange, TransposeError>
+    ) -> Result<PreparedExchange<'_>, TransposeError>
     where
         T: Equivalence + Copy,
     {
@@ -468,7 +513,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         source_len: usize,
         destination_len: usize,
         workspace: &TransposeWorkspace<T>,
-    ) -> Result<PreparedExchange, TransposeError> {
+    ) -> Result<PreparedExchange<'_>, TransposeError> {
         let requirements = self.workspace_requirements(extra_shape)?;
         if workspace.send_buffer.len() < requirements.send_len
             || workspace.receive_buffer.len() < requirements.receive_len
@@ -481,18 +526,25 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
             });
         }
 
-        let prepared = prepare_exchange_counts(
+        // An error return drops `prepared`, which hands the storage back.
+        let mut prepared = PreparedExchange {
+            requirements,
+            counts: take(&mut *self.counts.lock().unwrap_or_else(PoisonError::into_inner)),
+            home: &self.counts,
+        };
+        prepare_exchange_counts(
             &self.peers,
             extra_shape.element_count(),
             self.source.topology().process_grid()[self.changed_topology_axis],
             self.mode,
+            &mut prepared.counts,
         )?;
         if requirements.send_len != source_len || requirements.receive_len != destination_len {
             return Err(TransposeError::PreparationFailed);
         }
         for (counts, expected_len) in [
-            (prepared.send_counts.as_slice(), source_len),
-            (prepared.receive_counts.as_slice(), destination_len),
+            (prepared.counts.send_counts.as_slice(), source_len),
+            (prepared.counts.receive_counts.as_slice(), destination_len),
         ] {
             let total = counts.iter().try_fold(0usize, |total, &count| {
                 let count =
@@ -535,11 +587,11 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
     }
 }
 
-pub(crate) fn prepare_in_place<T, const N: usize, const M: usize>(
-    plan: &TransposePlanCore<N, M>,
+pub(crate) fn prepare_in_place<'p, T, const N: usize, const M: usize>(
+    plan: &'p TransposePlanCore<N, M>,
     array: &ManyPencilArray<T, N, M>,
     workspace: &TransposeWorkspace<T>,
-) -> Result<PreparedInPlace, TransposeError>
+) -> Result<PreparedInPlace<'p>, TransposeError>
 where
     T: Equivalence + Copy,
 {
@@ -575,7 +627,7 @@ pub(crate) fn finish_in_place<T: Copy, const N: usize, const M: usize>(
     plan: &TransposePlanCore<N, M>,
     array: &mut ManyPencilArray<T, N, M>,
     destination_index: usize,
-    exchange: &PreparedExchange,
+    exchange: &PreparedExchange<'_>,
     receive_buffer: &[T],
     extra_count: usize,
 ) {
@@ -743,21 +795,17 @@ fn prepare_exchange_counts<const N: usize>(
     batch: usize,
     coordinate_extent: usize,
     mode: CommunicationMode,
-) -> Result<PreparedExchange, TransposeError> {
+    counts: &mut ExchangeCounts,
+) -> Result<(), TransposeError> {
     let requirements = workspace_requirements_for_peers(peers, batch, mode)?;
     let peer_count = peers.len();
-    let mut send_counts = zeroed_vec(peer_count)?;
-    let mut send_displacements = if mode == CommunicationMode::AllToAllv {
-        zeroed_vec(peer_count)?
-    } else {
-        Vec::new()
-    };
-    let mut receive_counts = zeroed_vec(peer_count)?;
-    let mut receive_displacements = if mode == CommunicationMode::AllToAllv {
-        zeroed_vec(peer_count)?
-    } else {
-        Vec::new()
-    };
+    counts.reset(peer_count, mode)?;
+    let ExchangeCounts {
+        send_counts,
+        send_displacements,
+        receive_counts,
+        receive_displacements,
+    } = counts;
 
     for peer in peers {
         let index =
@@ -799,13 +847,7 @@ fn prepare_exchange_counts<const N: usize>(
                 Count::try_from(receive_displacement).map_err(|_| TransposeError::CountOverflow)?;
         }
     }
-    Ok(PreparedExchange {
-        requirements,
-        send_counts,
-        send_displacements,
-        receive_counts,
-        receive_displacements,
-    })
+    Ok(())
 }
 
 fn checked_count(
@@ -839,19 +881,13 @@ fn checked_partition_count(
     Ok(count_as_mpi)
 }
 
-fn checked_count_len(len: usize) -> Result<(), TransposeError> {
-    Count::try_from(len)
-        .map(|_| ())
-        .map_err(|_| TransposeError::CountOverflow)
-}
-
-fn zeroed_vec<T: Copy + Default>(len: usize) -> Result<Vec<T>, TransposeError> {
-    let mut values = Vec::new();
+fn zero_fill(values: &mut Vec<Count>, len: usize) -> Result<(), TransposeError> {
+    values.clear();
     values
         .try_reserve_exact(len)
         .map_err(|_| TransposeError::PreparationFailed)?;
-    values.resize(len, T::default());
-    Ok(values)
+    values.resize(len, 0);
+    Ok(())
 }
 
 // Bounds the region with metadata only; the elementwise scan survives as the
@@ -1554,101 +1590,51 @@ where
     C: CommunicatorCollectives,
     T: Equivalence,
 {
-    let expected_len =
-        execute_descriptor_len::<T, N, M>(plan, source_extra_shape, destination_extra_shape);
-    let descriptor_result = expected_len.ok().and_then(|_| {
-        build_execute_descriptor::<T, N, M>(
-            plan,
-            source_extra_shape,
-            destination_extra_shape,
-            operation,
-        )
-        .ok()
-    });
-    let descriptor_len_word = expected_len.map_or(INVALID_AXIS, |len| len as u64);
+    let descriptor =
+        execute_descriptor::<T, N, M>(plan, source_extra_shape, destination_extra_shape, operation);
     let header = [
         DESCRIPTOR_SCHEMA,
         operation,
         N as u64,
         M as u64,
-        descriptor_len_word,
+        descriptor.clone().count() as u64,
     ];
-    if !agree_header(communicator, header) {
+    // The header result is global, so every rank skips the words together.
+    if !agree_header(communicator, header) || !agree_descriptor_words(communicator, descriptor) {
         return Err(TransposeError::CollectiveDescriptorMismatch);
     }
-    collective_descriptor(communicator, descriptor_result, expected_len.ok())?;
     Ok(())
 }
 
-fn execute_descriptor_len<T: Equivalence, const N: usize, const M: usize>(
-    plan: &TransposePlanCore<N, M>,
-    source_extra_shape: &ExtraShape,
-    destination_extra_shape: &ExtraShape,
-) -> Result<usize, ()> {
-    let source_name_len = type_name::<T>().len();
-    let mpi_name_len = type_name::<<T as Equivalence>::Out>().len();
-    let mut length = 4usize.checked_add(plan.descriptor.len()).ok_or(())?;
-    length = length
-        .checked_add(
-            1usize
-                .checked_add(source_extra_shape.dimensions().len())
-                .ok_or(())?,
-        )
-        .ok_or(())?;
-    length = length
-        .checked_add(
-            1usize
-                .checked_add(destination_extra_shape.dimensions().len())
-                .ok_or(())?,
-        )
-        .ok_or(())?;
-    length = length.checked_add(2).ok_or(())?;
-    length = length
-        .checked_add(1usize.checked_add(source_name_len).ok_or(())?)
-        .ok_or(())?;
-    length = length
-        .checked_add(1usize.checked_add(mpi_name_len).ok_or(())?)
-        .ok_or(())?;
-    Ok(length)
-}
-
-fn build_execute_descriptor<T, const N: usize, const M: usize>(
-    plan: &TransposePlanCore<N, M>,
-    source_extra_shape: &ExtraShape,
-    destination_extra_shape: &ExtraShape,
+/// The execution descriptor words, generated without allocating.
+fn execute_descriptor<'a, T: Equivalence, const N: usize, const M: usize>(
+    plan: &'a TransposePlanCore<N, M>,
+    source_extra_shape: &'a ExtraShape,
+    destination_extra_shape: &'a ExtraShape,
     operation: u64,
-) -> Result<Vec<u64>, ()>
-where
-    T: Equivalence,
-{
-    let len = execute_descriptor_len::<T, N, M>(plan, source_extra_shape, destination_extra_shape)?;
-    let mut descriptor = Vec::new();
-    descriptor.try_reserve_exact(len).map_err(|_| ())?;
-    descriptor.push(DESCRIPTOR_SCHEMA);
-    descriptor.push(operation);
-    descriptor.push(N as u64);
-    descriptor.push(M as u64);
-    descriptor.extend(plan.descriptor.iter().copied());
-    append_shape(&mut descriptor, source_extra_shape);
-    append_shape(&mut descriptor, destination_extra_shape);
-    descriptor.push(size_of::<T>() as u64);
-    descriptor.push(align_of::<T>() as u64);
-    append_type_name(&mut descriptor, type_name::<T>());
-    append_type_name(&mut descriptor, type_name::<<T as Equivalence>::Out>());
-    if descriptor.len() != len {
-        return Err(());
-    }
-    Ok(descriptor)
+) -> impl Iterator<Item = u64> + Clone + 'a {
+    [DESCRIPTOR_SCHEMA, operation, N as u64, M as u64]
+        .into_iter()
+        .chain(plan.descriptor.iter().copied())
+        .chain(shape_words(source_extra_shape))
+        .chain(shape_words(destination_extra_shape))
+        .chain([size_of::<T>() as u64, align_of::<T>() as u64])
+        .chain(name_words(type_name::<T>()))
+        .chain(name_words(type_name::<<T as Equivalence>::Out>()))
 }
 
-fn append_shape(descriptor: &mut Vec<u64>, shape: &ExtraShape) {
-    descriptor.push(shape.dimensions().len() as u64);
-    append_usizes(descriptor, shape.dimensions());
+fn shape_words(shape: &ExtraShape) -> impl Iterator<Item = u64> + Clone + '_ {
+    iter::once(shape.dimensions().len() as u64)
+        .chain(shape.dimensions().iter().map(|&dimension| dimension as u64))
 }
 
-fn append_type_name(descriptor: &mut Vec<u64>, name: &str) {
-    descriptor.push(name.len() as u64);
-    descriptor.extend(name.as_bytes().iter().copied().map(u64::from));
+/// The byte length, then the bytes packed eight per little-endian word.
+fn name_words(name: &'static str) -> impl Iterator<Item = u64> + Clone {
+    iter::once(name.len() as u64).chain(name.as_bytes().chunks(8).map(|bytes| {
+        let mut word = [0; 8];
+        word[..bytes.len()].copy_from_slice(bytes);
+        u64::from_le_bytes(word)
+    }))
 }
 
 /// Returns whether every rank reported `true` through one MIN all-reduce.
@@ -1659,56 +1645,40 @@ pub(crate) fn collective_valid<C: CommunicatorCollectives>(comm: &C, local_valid
     result != 0
 }
 
-fn collective_descriptor<C: CommunicatorCollectives>(
+/// Returns whether every rank supplied the same `words`, with one MAX over
+/// `[chunk, !chunk]` per `WORD_CHUNK` words. Every rank must supply the same
+/// word count, agreed by a fixed header first; a mismatch never shortens the
+/// collective sequence.
+fn agree_descriptor_words<C: CommunicatorCollectives>(
     comm: &C,
-    local_descriptor: Option<Vec<u64>>,
-    expected_len: Option<usize>,
-) -> Result<Vec<u64>, TransposeError> {
-    let mut paired: Option<Vec<u64>> = None;
-    let mut reduced: Option<Vec<u64>> = None;
-    let mut length = 0usize;
-    let mut ready = false;
-    if let (Some(descriptor), Some(expected_len)) = (&local_descriptor, expected_len) {
-        let doubled = expected_len.checked_mul(2);
-        ready = descriptor.len() == expected_len
-            && doubled.is_some_and(|len| checked_count_len(len).is_ok());
-        if ready {
-            let doubled = doubled.expect("ready descriptor length fits twice");
-            paired = zeroed_vec(doubled).ok();
-            reduced = zeroed_vec(doubled).ok();
-            if paired.is_none() || reduced.is_none() {
-                ready = false;
-            } else {
-                length = expected_len;
-            }
+    mut words: impl Iterator<Item = u64>,
+) -> bool {
+    let mut equal = true;
+    loop {
+        let mut chunk = [0u64; WORD_CHUNK];
+        let mut len = 0;
+        for word in words.by_ref().take(WORD_CHUNK) {
+            chunk[len] = word;
+            len += 1;
         }
+        if len == 0 {
+            return equal;
+        }
+        let mut paired = [0u64; 2 * WORD_CHUNK];
+        let mut reduced = [0u64; 2 * WORD_CHUNK];
+        expand_for_max(&chunk[..len], &mut paired[..2 * len]);
+        comm.all_reduce_into(
+            &paired[..2 * len],
+            &mut reduced[..2 * len],
+            SystemOperation::max(),
+        );
+        // The second half is the complement of the global minimum.
+        let (maximum, complemented_minimum) = reduced[..2 * len].split_at(len);
+        equal &= maximum
+            .iter()
+            .zip(complemented_minimum)
+            .all(|(&maximum, &complemented_minimum)| maximum == !complemented_minimum);
     }
-
-    let all_ready = collective_valid(comm, ready);
-    if !all_ready {
-        return Err(TransposeError::PreparationFailed);
-    }
-
-    let descriptor = local_descriptor.expect("ready descriptors have a value");
-    let mut paired = paired.expect("ready descriptors have a paired buffer");
-    let mut reduced = reduced.expect("ready descriptors have a reduction buffer");
-    expand_for_max(&descriptor, &mut paired);
-    comm.all_reduce_into(
-        paired.as_slice(),
-        reduced.as_mut_slice(),
-        SystemOperation::max(),
-    );
-    // ponytail: exact native word comparison replaces a full all-rank gather;
-    // the second half is the complement of the global minimum.
-    let (maximum, complemented_minimum) = reduced.split_at(length);
-    if maximum
-        .iter()
-        .zip(complemented_minimum)
-        .any(|(&maximum, &complemented_minimum)| maximum != !complemented_minimum)
-    {
-        return Err(TransposeError::CollectiveDescriptorMismatch);
-    }
-    Ok(descriptor)
 }
 
 #[cfg(test)]

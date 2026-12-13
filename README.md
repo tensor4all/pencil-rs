@@ -186,7 +186,12 @@ replace that communicator, collective-order, type, or `Equivalence` contract.
 the same types. `workspace_requirements` and
 `TransposeWorkspace::from_vecs` are noncollective and do not call MPI;
 execution checks initialized `len` (not capacity) and does not resize or
-reallocate workspace vectors. Each peer count must fit `mpi::Count`; Alltoallv
+reallocate workspace vectors. Alltoallv execution makes no Rust heap
+allocation of its own, and point-to-point execution allocates only its receive
+and send request vectors; caller `Equivalence` implementations and overlap
+callbacks may still allocate. An Alltoallv transpose nested inside a caller's
+`Equivalence` on the same plan works, but allocates its per-peer counts on
+every call. Each peer count must fit `mpi::Count`; Alltoallv
 additionally requires each displacement to fit `mpi::Count`. Segment ends,
 total lengths, and point-to-point displacements use checked `usize` arithmetic
 and may exceed `mpi::Count::MAX`. All segments and view/workspace lengths are

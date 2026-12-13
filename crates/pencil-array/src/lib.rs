@@ -47,7 +47,12 @@
 //! [`TransposeWorkspace::from_vecs`] and both plans'
 //! `workspace_requirements` methods are noncollective and do not call MPI.
 //! Workspace validation uses initialized `len`, never capacity, and execution
-//! does not resize or reallocate the backing vectors. Each peer count must fit
+//! does not resize or reallocate the backing vectors. Alltoallv execution makes
+//! no Rust heap allocation of its own, and point-to-point execution allocates
+//! only its receive and send request vectors; caller `Equivalence`
+//! implementations and overlap callbacks may still allocate. An Alltoallv
+//! transpose nested inside a caller's `Equivalence` on the same plan works, but
+//! allocates its per-peer counts on every call. Each peer count must fit
 //! `mpi::Count`; Alltoallv additionally requires each displacement to fit
 //! `mpi::Count`. Segment ends, total lengths, and point-to-point displacements
 //! use checked `usize` arithmetic and may exceed `mpi::Count::MAX`. All segments
