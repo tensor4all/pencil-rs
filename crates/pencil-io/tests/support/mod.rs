@@ -56,31 +56,122 @@ where
 }
 
 #[allow(dead_code)]
-pub(crate) fn root_image<C>(world: &C, path: &Path) -> Vec<u8>
+pub(crate) fn root_bytes<C, F>(world: &C, op: F) -> Result<Vec<u8>, String>
 where
     C: CommunicatorCollectives,
+    F: FnOnce() -> Result<Vec<u8>, String>,
 {
     let prepared = if world.rank() == 0 {
-        std::fs::read(path)
-            .map_err(|error| error.to_string())
-            .and_then(|bytes| {
-                let len = i32::try_from(bytes.len()).map_err(|error| error.to_string())?;
-                Ok((bytes, len))
-            })
+        op().and_then(|bytes| {
+            let len = i32::try_from(bytes.len()).map_err(|error| error.to_string())?;
+            Ok((bytes, len))
+        })
     } else {
         Ok((Vec::new(), 0))
     };
     if !all_ranks(world, prepared.is_ok()) {
-        panic!(
-            "root image observation failed: {}",
-            prepared.err().unwrap_or_default()
-        );
+        return Err(prepared
+            .err()
+            .unwrap_or_else(|| "peer root read failed".to_owned()));
     }
     let (mut bytes, mut len) = prepared.unwrap_or_default();
     world.process_at_rank(0).broadcast_into(&mut len);
     bytes.resize(len as usize, 0);
     world.process_at_rank(0).broadcast_into(&mut bytes[..]);
-    bytes
+    Ok(bytes)
+}
+
+#[allow(dead_code)]
+pub(crate) fn root_image<C>(world: &C, path: &Path) -> Vec<u8>
+where
+    C: CommunicatorCollectives,
+{
+    root_bytes(world, || {
+        std::fs::read(path).map_err(|error| error.to_string())
+    })
+    .unwrap_or_else(|error| panic!("root image observation failed: {error}"))
+}
+
+#[allow(dead_code)]
+pub(crate) fn wire_rank_size<C: Communicator + CommunicatorCollectives>(
+    world: &C,
+) -> Result<(i32, i32), String> {
+    let rank = world.rank();
+    let size = world.size();
+    let local = match (
+        std::env::var("OMPI_COMM_WORLD_RANK"),
+        std::env::var("OMPI_COMM_WORLD_SIZE"),
+    ) {
+        (Ok(rank), Ok(size)) => rank
+            .parse::<i32>()
+            .ok()
+            .zip(size.parse::<i32>().ok())
+            .is_some_and(|(rank, size)| rank == world.rank() && size == world.size()),
+        (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => true,
+        _ => false,
+    };
+    if !all_ranks(world, local) {
+        return Err(format!(
+            "Open MPI world environment disagrees with Rust MPI rank={rank} size={size}"
+        ));
+    }
+    Ok((rank, size))
+}
+
+#[allow(dead_code)]
+pub(crate) fn make_i32<C: Communicator>(
+    world: &C,
+    grid: [usize; 2],
+    shape: [usize; 2],
+    extra: [usize; 1],
+) -> PencilArray<i32, 2, 2> {
+    let p = Pencil::<2, 2>::new(MpiTopology::new(world, grid).unwrap(), shape, [0, 1]).unwrap();
+    let mut a = PencilArray::from_elem(p, ExtraShape::new(extra).unwrap(), -1).unwrap();
+    let mut v = a.view_mut();
+    let r = v.pencil().local_ranges().clone();
+    for e in 0..extra[0] {
+        for x in 0..r[0].len() {
+            for y in 0..r[1].len() {
+                *v.get_local_mut(&[e], [x, y]).unwrap() =
+                    (e * 10_000 + (r[0].start + x) * 100 + r[1].start + y) as i32;
+            }
+        }
+    }
+    a
+}
+
+#[allow(dead_code)]
+pub(crate) fn assert_i32(a: &PencilArray<i32, 2, 2>, extra: usize) {
+    let v = a.view();
+    let r = v.pencil().local_ranges().clone();
+    for e in 0..extra {
+        for x in 0..r[0].len() {
+            for y in 0..r[1].len() {
+                assert_eq!(
+                    v.get_local(&[e], [x, y]),
+                    Some(&((e * 10_000 + (r[0].start + x) * 100 + r[1].start + y) as i32))
+                );
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn assert_i32_values(array: &PencilArray<i32, 2, 2>) {
+    let view = array.view();
+    let ranges = view.pencil().local_ranges().clone();
+    for e in 0..2 {
+        for x in 0..ranges[0].len() {
+            for y in 0..ranges[1].len() {
+                let global_x = ranges[0].start + x;
+                let global_y = ranges[1].start + y;
+                assert_eq!(
+                    view.get_local(&[e], [x, y]),
+                    Some(&((e * 1000 + global_x * 100 + global_y) as i32))
+                );
+            }
+        }
+    }
 }
 
 #[allow(dead_code)]

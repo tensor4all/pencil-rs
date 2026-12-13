@@ -1,6 +1,6 @@
 use std::{path::Path, process::Command, sync::Arc};
 
-use mpi::collective::{CommunicatorCollectives, Root, SystemOperation};
+use mpi::collective::{CommunicatorCollectives, SystemOperation};
 use mpi::traits::Communicator;
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_io::{
@@ -9,15 +9,11 @@ use pencil_io::{
 };
 
 mod support;
-use support::{cleanup_owned_temp_dir, owned_temp_dir, root_status};
+use support::{
+    all_ranks as all_ranks_ok, cleanup_owned_temp_dir, owned_temp_dir, root_bytes, root_status,
+};
 
 const COMMIT_WORD: u64 = 0x434f_4d4d_4954_5445;
-
-fn all_ranks_ok<C: CommunicatorCollectives>(world: &C, ok: bool) -> bool {
-    let mut all_ok = 0;
-    world.all_reduce_into(&i32::from(ok), &mut all_ok, SystemOperation::min());
-    all_ok == 1
-}
 
 fn array(topology: &Arc<MpiTopology<2>>, value: i32) -> PencilArray<i32, 2, 2> {
     let pencil = Pencil::<2, 2>::new(topology.clone(), [4, 5], [0, 1]).unwrap();
@@ -28,35 +24,13 @@ fn names(catalog: &[DatasetInfo]) -> Vec<&str> {
     catalog.iter().map(|d| d.name().unwrap()).collect()
 }
 
-// Reads the whole file on root and broadcasts it without panicking. Read
-// success and the i32 length check are agreed on every rank before any
-// broadcast, so a root-only failure cannot leave peers waiting.
 fn session_root_bytes<C>(world: &C, path: &Path) -> Result<Vec<u8>, String>
 where
     C: CommunicatorCollectives,
 {
-    let local = if world.rank() == 0 {
+    root_bytes(world, || {
         std::fs::read(path).map_err(|error| error.to_string())
-    } else {
-        Ok(Vec::new())
-    };
-    let prepared = local.and_then(|bytes| {
-        let len = i32::try_from(bytes.len()).map_err(|error| error.to_string())?;
-        Ok((bytes, len))
-    });
-    let local_ok = i32::from(prepared.is_ok());
-    let mut all_ok = 0;
-    world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
-    if all_ok != 1 {
-        return Err(prepared
-            .err()
-            .unwrap_or_else(|| "peer root read failed".to_owned()));
-    }
-    let (mut bytes, mut len) = prepared.unwrap_or_default();
-    world.process_at_rank(0).broadcast_into(&mut len);
-    bytes.resize(len as usize, 0);
-    world.process_at_rank(0).broadcast_into(&mut bytes[..]);
-    Ok(bytes)
+    })
 }
 
 // Run directly, outside mpiexec: this harness launches a fresh MPI child.

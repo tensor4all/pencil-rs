@@ -16,8 +16,9 @@ use pencil_io::{
 mod hdf5_v4;
 mod support;
 use support::{
-    all_ranks, cleanup_owned_temp_dir, owned_temp_dir, record_family_case, reset_file, root_read,
-    root_status, run_decomposition_mismatch_scenario, run_scalar_case,
+    all_ranks, assert_i32_values, cleanup_owned_temp_dir, owned_temp_dir, record_family_case,
+    reset_file, root_bytes, root_read, root_status, run_decomposition_mismatch_scenario,
+    run_scalar_case,
 };
 
 const COMMIT_MARKER: u64 = 0x434f_4d4d_4954_5445;
@@ -427,23 +428,9 @@ fn root_v4_observation<C: CommunicatorCollectives>(
     world: &C,
     path: &Path,
 ) -> Result<String, String> {
-    let prepared = if world.rank() == 0 {
-        hdf5_v4::observe_single(path).and_then(|text| {
-            let len = i32::try_from(text.len()).map_err(|error| error.to_string())?;
-            Ok((text.into_bytes(), len))
-        })
-    } else {
-        Ok((Vec::new(), 0))
-    };
-    if !all_ranks(world, prepared.is_ok()) {
-        return Err(prepared
-            .err()
-            .unwrap_or_else(|| "peer root observation failed".to_owned()));
-    }
-    let (mut bytes, mut len) = prepared.unwrap_or_default();
-    world.process_at_rank(0).broadcast_into(&mut len);
-    bytes.resize(len as usize, 0);
-    world.process_at_rank(0).broadcast_into(&mut bytes[..]);
+    let bytes = root_bytes(world, || {
+        hdf5_v4::observe_single(path).map(String::into_bytes)
+    })?;
     String::from_utf8(bytes).map_err(|error| error.to_string())
 }
 
@@ -1304,21 +1291,4 @@ where
         |path, view| read_hdf5(path, view),
         |error| matches!(error, IoError::CollectiveDescriptorMismatch),
     )
-}
-
-fn assert_i32_values(array: &PencilArray<i32, 2, 2>) {
-    let view = array.view();
-    let ranges = view.pencil().local_ranges().clone();
-    for e in 0..2 {
-        for x in 0..ranges[0].len() {
-            for y in 0..ranges[1].len() {
-                let global_x = ranges[0].start + x;
-                let global_y = ranges[1].start + y;
-                assert_eq!(
-                    view.get_local(&[e], [x, y]),
-                    Some(&((e * 1000 + global_x * 100 + global_y) as i32))
-                );
-            }
-        }
-    }
 }

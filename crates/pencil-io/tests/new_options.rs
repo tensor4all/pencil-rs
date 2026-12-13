@@ -9,26 +9,12 @@ use pencil_io::{
 };
 
 mod support;
-#[cfg(feature = "parallel-hdf5")]
-use support::root_status;
-use support::{cleanup_owned_temp_dir, owned_temp_dir};
+use support::{cleanup_owned_temp_dir, owned_temp_dir, reset_file as reset, root_status};
 
 fn root_write<C: CommunicatorCollectives>(world: &C, path: &std::path::Path, bytes: &[u8]) {
-    let ok = if world.rank() == 0 {
-        std::fs::write(path, bytes).is_ok()
-    } else {
-        true
-    };
-    let mut all = 0;
-    world.all_reduce_into(&i32::from(ok), &mut all, SystemOperation::min());
-    assert_eq!(all, 1);
-    world.barrier();
-}
-
-fn reset<C: CommunicatorCollectives>(world: &C, path: &std::path::Path) {
-    if world.rank() == 0 {
-        let _ = std::fs::remove_file(path);
-    }
+    root_status(world, || {
+        std::fs::write(path, bytes).map_err(|error| error.to_string())
+    });
     world.barrier();
 }
 

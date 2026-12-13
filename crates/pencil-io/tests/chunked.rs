@@ -10,7 +10,9 @@ use pencil_io::{
 use std::{path::Path, sync::Arc};
 mod support;
 use mpi::collective::SystemOperation;
-use support::{cleanup_owned_temp_dir, owned_temp_dir};
+use support::{
+    all_ranks as agreed, cleanup_owned_temp_dir, owned_temp_dir, root_bytes, wire_rank_size,
+};
 
 struct WireObservation {
     rank: i32,
@@ -18,60 +20,13 @@ struct WireObservation {
     actual: String,
 }
 
-fn wire_rank_size<C: Communicator + CommunicatorCollectives>(
-    world: &C,
-) -> Result<(i32, i32), String> {
-    let rank = world.rank();
-    let size = world.size();
-    let local = match (
-        std::env::var("OMPI_COMM_WORLD_RANK"),
-        std::env::var("OMPI_COMM_WORLD_SIZE"),
-    ) {
-        (Ok(rank), Ok(size)) => rank
-            .parse::<i32>()
-            .ok()
-            .zip(size.parse::<i32>().ok())
-            .is_some_and(|(rank, size)| rank == world.rank() && size == world.size()),
-        (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => true,
-        _ => false,
-    };
-    let mut all_ok = 0;
-    world.all_reduce_into(&i32::from(local), &mut all_ok, SystemOperation::min());
-    if all_ok != 1 {
-        return Err(format!(
-            "Open MPI world environment disagrees with Rust MPI rank={rank} size={size}"
-        ));
-    }
-    Ok((rank, size))
-}
-
 fn root_read_status<C: Communicator + CommunicatorCollectives>(
     world: &C,
     path: &Path,
 ) -> Result<Vec<u8>, String> {
-    let prepared = if world.rank() == 0 {
-        std::fs::read(path)
-            .map_err(|error| error.to_string())
-            .and_then(|bytes| {
-                let len = i32::try_from(bytes.len()).map_err(|error| error.to_string())?;
-                Ok((bytes, len))
-            })
-    } else {
-        Ok((Vec::new(), 0))
-    };
-    let local_ok = i32::from(prepared.is_ok());
-    let mut all_ok = 0;
-    world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
-    if all_ok != 1 {
-        return Err(prepared
-            .err()
-            .unwrap_or_else(|| "peer root read failed".to_owned()));
-    }
-    let (mut bytes, mut len) = prepared.unwrap_or_default();
-    world.process_at_rank(0).broadcast_into(&mut len);
-    bytes.resize(len as usize, 0);
-    world.process_at_rank(0).broadcast_into(&mut bytes[..]);
-    Ok(bytes)
+    root_bytes(world, || {
+        std::fs::read(path).map_err(|error| error.to_string())
+    })
 }
 
 fn chunked_wire<C: Communicator + CommunicatorCollectives>(
@@ -96,10 +51,7 @@ fn replace_checked<C: Communicator + CommunicatorCollectives>(c: &C, p: &Path, b
     } else {
         Ok(())
     };
-    let local_ok = i32::from(local.is_ok());
-    let mut all_ok = 0;
-    c.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
-    if all_ok != 1 {
+    if !agreed(c, local.is_ok()) {
         panic!(
             "chunked wire image write failed: {}",
             local.err().unwrap_or_default()
@@ -108,11 +60,6 @@ fn replace_checked<C: Communicator + CommunicatorCollectives>(c: &C, p: &Path, b
     c.barrier();
 }
 
-fn agreed<C: Communicator + CommunicatorCollectives>(c: &C, ok: bool) -> bool {
-    let mut all_ok = 0;
-    c.all_reduce_into(&i32::from(ok), &mut all_ok, SystemOperation::min());
-    all_ok == 1
-}
 fn replace(c: &impl CommunicatorCollectives, p: &Path, b: &[u8]) {
     if c.rank() == 0 {
         std::fs::write(p, b).unwrap();

@@ -3,7 +3,7 @@
 use std::str::FromStr;
 
 use hdf5_metno::{File, types::FixedUnicode};
-use mpi::collective::{CommunicatorCollectives, SystemOperation};
+use mpi::collective::CommunicatorCollectives;
 use mpi::traits::Communicator;
 use pencil_array::{AxisPermutation, ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_io::{
@@ -13,8 +13,8 @@ use pencil_io::{
 
 mod support;
 use support::{
-    cleanup_owned_temp_dir, decomposition_array, decomposition_values_match,
-    mismatched_decomposition, owned_temp_dir, record_case, reset_file, root_read,
+    all_ranks, assert_i32, cleanup_owned_temp_dir, decomposition_array, decomposition_values_match,
+    make_i32, mismatched_decomposition, owned_temp_dir, record_case, reset_file, root_read,
 };
 
 // Issue #38: the named HDF5 paths must reject a decomposition that differs
@@ -135,44 +135,7 @@ where
 }
 
 fn check<C: CommunicatorCollectives>(world: &C, name: &str, ok: bool) {
-    let local = i32::from(ok);
-    let mut all = 0;
-    world.all_reduce_into(&local, &mut all, SystemOperation::min());
-    assert_eq!(all, 1, "{name}");
-}
-
-fn make_a<C: Communicator>(
-    world: &C,
-    grid: [usize; 2],
-    shape: [usize; 2],
-) -> PencilArray<i32, 2, 2> {
-    let p = Pencil::<2, 2>::new(MpiTopology::new(world, grid).unwrap(), shape, [0, 1]).unwrap();
-    let mut a = PencilArray::from_elem(p, ExtraShape::new([2]).unwrap(), -1).unwrap();
-    let ranges = a.view().pencil().local_ranges().clone();
-    for e in 0..2 {
-        for x in 0..ranges[0].len() {
-            for y in 0..ranges[1].len() {
-                *a.view_mut().get_local_mut(&[e], [x, y]).unwrap() =
-                    (e * 10_000 + (ranges[0].start + x) * 100 + ranges[1].start + y) as i32;
-            }
-        }
-    }
-    a
-}
-
-fn assert_a(a: &PencilArray<i32, 2, 2>) {
-    let v = a.view();
-    let r = v.pencil().local_ranges().clone();
-    for e in 0..2 {
-        for x in 0..r[0].len() {
-            for y in 0..r[1].len() {
-                assert_eq!(
-                    v.get_local(&[e], [x, y]),
-                    Some(&((e * 10_000 + (r[0].start + x) * 100 + r[1].start + y) as i32))
-                );
-            }
-        }
-    }
+    assert!(all_ranks(world, ok), "{name}");
 }
 
 fn root_status<C, F>(world: &C, f: F) -> Result<(), String>
@@ -183,10 +146,10 @@ where
     // Fence per-rank work before the root-only HDF5 action.
     world.barrier();
     let result = if world.rank() == 0 { f() } else { Ok(()) };
-    let ok = i32::from(result.is_ok());
-    let mut all = 0;
-    world.all_reduce_into(&ok, &mut all, SystemOperation::min());
-    assert_eq!(all, 1, "root HDF5 oracle: {result:?}");
+    assert!(
+        all_ranks(world, result.is_ok()),
+        "root HDF5 oracle: {result:?}"
+    );
     result
 }
 
@@ -198,7 +161,7 @@ fn named_hdf5_matrix() {
     let dir = owned_temp_dir(&world, "pencil-io-named-hdf5");
     let path = dir.join("named.h5");
 
-    let a = make_a(&world, [size, 1], [4, 5]);
+    let a = make_i32(&world, [size, 1], [4, 5], [2]);
     check(
         &world,
         "write A",
@@ -383,7 +346,7 @@ fn named_hdf5_matrix() {
         "read A changed grid and AxisPermutation",
         read_hdf5_named(&path, "A", ar.view_mut()).is_ok(),
     );
-    assert_a(&ar);
+    assert_i32(&ar, 2);
 
     let brp = Pencil::<2, 2>::new_permuted(
         MpiTopology::new(&world, [1, size]).unwrap(),
@@ -397,7 +360,7 @@ fn named_hdf5_matrix() {
     assert!(br.as_slice().iter().all(|&v| v == 3.25));
     append_hdf5_named(&path, "α/温度", a.view()).unwrap();
     read_hdf5_named(&path, "α/温度", ar.view_mut()).unwrap();
-    assert_a(&ar);
+    assert_i32(&ar, 2);
     let before_duplicate = std::fs::read(&path).unwrap();
     assert!(matches!(
         append_hdf5_named(&path, "B", b.view()),
@@ -420,7 +383,7 @@ fn named_hdf5_matrix() {
     assert!(read_hdf5_named(&path, "B", br.view_mut()).is_err());
     assert_eq!(br.as_slice(), before_b);
     read_hdf5_named(&path, "A", ar.view_mut()).unwrap();
-    assert_a(&ar);
+    assert_i32(&ar, 2);
 
     // Independently constructed malformed name attributes must never size an unsafe read.
     for vector in [false, true] {

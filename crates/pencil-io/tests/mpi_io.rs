@@ -11,8 +11,8 @@ use pencil_io::{
 
 mod support;
 use support::{
-    cleanup_owned_temp_dir, owned_temp_dir, record_case, reset_file, root_absent, root_read,
-    root_status, run_decomposition_mismatch_scenario, run_scalar_case,
+    assert_i32_values, cleanup_owned_temp_dir, owned_temp_dir, record_case, reset_file,
+    root_absent, root_read, root_status, run_decomposition_mismatch_scenario, run_scalar_case,
 };
 
 fn patch_u64(bytes: &mut [u8], offset: usize, value: u64) -> Result<(), String> {
@@ -809,23 +809,6 @@ where
     );
 
     failures
-}
-
-fn assert_i32_values(array: &PencilArray<i32, 2, 2>) {
-    let view = array.view();
-    let ranges = view.pencil().local_ranges().clone();
-    for e in 0..2 {
-        for x in 0..ranges[0].len() {
-            for y in 0..ranges[1].len() {
-                let global_x = ranges[0].start + x;
-                let global_y = ranges[1].start + y;
-                assert_eq!(
-                    view.get_local(&[e], [x, y]),
-                    Some(&((e * 1000 + global_x * 100 + global_y) as i32))
-                );
-            }
-        }
-    }
 }
 
 fn assert_complex_values(array: &PencilArray<Complex<f64>, 2, 2>) {

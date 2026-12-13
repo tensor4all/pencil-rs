@@ -10,9 +10,9 @@ use pencil_io::{
 
 mod support;
 use support::{
-    all_ranks, cleanup_owned_temp_dir, decomposition_array, decomposition_values_match,
-    mismatched_decomposition, owned_temp_dir, record_case, reset_file as reset, root_absent,
-    root_image as root_bytes, root_read,
+    all_ranks, assert_i32, cleanup_owned_temp_dir, decomposition_array, decomposition_values_match,
+    make_i32, mismatched_decomposition, owned_temp_dir, record_case, reset_file as reset,
+    root_absent, root_image as root_bytes, root_read, wire_rank_size,
 };
 
 // Non-panicking root-only observations for the empty-wire block. Read success
@@ -79,31 +79,6 @@ fn install_image<C: CommunicatorCollectives>(world: &C, path: &Path, bytes: &[u8
     world.barrier();
 }
 
-fn wire_rank_size<C: Communicator + CommunicatorCollectives>(
-    world: &C,
-) -> Result<(i32, i32), String> {
-    let rank = world.rank();
-    let size = world.size();
-    let local = match (
-        std::env::var("OMPI_COMM_WORLD_RANK"),
-        std::env::var("OMPI_COMM_WORLD_SIZE"),
-    ) {
-        (Ok(rank), Ok(size)) => rank
-            .parse::<i32>()
-            .ok()
-            .zip(size.parse::<i32>().ok())
-            .is_some_and(|(rank, size)| rank == world.rank() && size == world.size()),
-        (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => true,
-        _ => false,
-    };
-    if !all_ranks(world, local) {
-        return Err(format!(
-            "Open MPI world environment disagrees with Rust MPI rank={rank} size={size}"
-        ));
-    }
-    Ok((rank, size))
-}
-
 // Root observes the leading 48 bytes (container header plus the first record
 // magic/version) without panicking. The success agreement comes first, then the
 // fixed 48-byte image is broadcast so every rank parses the same native value.
@@ -141,41 +116,6 @@ fn named_wire<C: CommunicatorCollectives>(world: &C, path: &Path) -> Result<Stri
 fn check<C: CommunicatorCollectives>(world: &C, failures: &mut Vec<String>, name: &str, ok: bool) {
     if !all_ranks(world, ok) {
         failures.push(name.into());
-    }
-}
-
-fn make_i32<C: Communicator>(
-    world: &C,
-    grid: [usize; 2],
-    shape: [usize; 2],
-    extra: [usize; 1],
-) -> PencilArray<i32, 2, 2> {
-    let p = Pencil::<2, 2>::new(MpiTopology::new(world, grid).unwrap(), shape, [0, 1]).unwrap();
-    let mut a = PencilArray::from_elem(p, ExtraShape::new(extra).unwrap(), -1).unwrap();
-    let mut v = a.view_mut();
-    let r = v.pencil().local_ranges().clone();
-    for e in 0..extra[0] {
-        for x in 0..r[0].len() {
-            for y in 0..r[1].len() {
-                *v.get_local_mut(&[e], [x, y]).unwrap() =
-                    (e * 10000 + (r[0].start + x) * 100 + r[1].start + y) as i32;
-            }
-        }
-    }
-    a
-}
-fn assert_i32(a: &PencilArray<i32, 2, 2>, extra: usize) {
-    let v = a.view();
-    let r = v.pencil().local_ranges().clone();
-    for e in 0..extra {
-        for x in 0..r[0].len() {
-            for y in 0..r[1].len() {
-                assert_eq!(
-                    v.get_local(&[e], [x, y]),
-                    Some(&((e * 10000 + (r[0].start + x) * 100 + r[1].start + y) as i32))
-                );
-            }
-        }
     }
 }
 
