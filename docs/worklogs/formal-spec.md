@@ -31,10 +31,9 @@
     destination-to-source map over raw `i128` offsets, its per-axis and
     product bijection on the bounded coordinate box, and the binary-search
     `partition_owner`), and
-    `spec/PencilSpec/Collectives.lean` (the `gather_layout` process-grid walk
-    and its separate Cartesian rank map, the block table with its MAX/MIN
-    agreement, and the unpack's exactly-once, seed-independent value
-    preservation).
+    `spec/PencilSpec/Collectives.lean` (the `gather_layout` process-grid walk,
+    the Cartesian rank map, the block table, exactly-once unpack, and
+    reductions over rank-local blocks).
   - Algorithm-specific conformance proofs under `spec/PencilSpec/Reductions/`:
     `DhtViaC2c.lean` (single complex DFT + mirror extraction) and
     `R2rViaC2c.lean` (symmetric/antisymmetric embedding into a complex DFT,
@@ -189,6 +188,24 @@
     made `lake env lean` fail at `unpack_index`. With Lean 4.37.0-rc2,
     `./spec/verify_lean.sh` audited 1,569 declarations across 14 modules
     using only the three allowed axioms.
+  - Reductions (issue #266, Wave 3 Step D part 2). `Collectives.lean`
+    models a rank's physical input order and the rank order of partials
+    separately. `twoStage_sound` proves that success gives the exact sum
+    of all input integers. `partials_fail_iff` accounts for local overflow
+    before the exchange. `ranks_agree` derives the same arithmetic outcome
+    at each receiver from the per-sender `all_gather_into` contract.
+    `partition_counterexample` proves that `[MAX, 1, -1]` overflows within
+    one block or across three singleton blocks, but succeeds when the last
+    two values share a block. The examples instantiate `i32` and `i64`.
+    In scratch copies, dropping the first partial broke `twoStage_sound`
+    and reversing the received list broke `rankResult_eq`.
+    `globalMin_perm`, `globalMax_perm`, `globalAny_perm`, and `globalAll_perm`
+    permit a different number of ranks, empty ranks, and arbitrary changes
+    in element order while preserving multiplicity. For globally empty
+    inputs, extrema return `none`, `any` returns false, and `all` returns
+    true. Checking only whether the outer list is empty broke `extreme_eq`.
+    `./spec/verify_lean.sh` on Lean 4.37.0-rc2 audited 1,621 declarations
+    across 14 modules using only the three allowed axioms.
   - Collective preflight agreement (issue #266 Wave 1 Step A).
     [`Preflight.lean`](../../spec/PencilSpec/Preflight.lean) proves that
     bitwise complement reverses the order and recovers the minimum from the
@@ -264,6 +281,12 @@
   order. The chunk trace models `chunks(CHUNK)`'s count and coverage, not its
   slice internals. In `agree_words` every rank has the same slice length and
   chunk width. The call-site table states how the Rust paths arrange that.
+- **Reduction proof boundary**: The arithmetic model starts after successful
+  preparation and treats `none` in a checked sum as `IntegerOverflow` only.
+  It assumes faithful MPI transfer. It does not prove agreement of local
+  allocation errors. Ordered extrema use a total order with identity bounds,
+  not IEEE NaNs or bitwise signed-zero behavior. Boolean inputs are the
+  truth values after mapping. Stateful callback effects are outside the model.
 - **Gather proof boundary**: `Collectives.lean` assumes a common validated
   pencil and Cartesian rank map, exact scalar reductions, and unchanged
   transfer of each block. It checks the indices and values of the unpack,
