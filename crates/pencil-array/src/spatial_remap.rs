@@ -137,6 +137,7 @@ struct ReceiveLayout {
     total: usize,
 }
 
+#[cfg_attr(test, derive(Debug, Clone, PartialEq, Eq))]
 struct PayloadLayout {
     send_counts: Vec<Count>,
     send_displacements: Vec<Count>,
@@ -183,14 +184,9 @@ pub struct SpatialRemapPlan<T, const N: usize, const M: usize> {
     request_receive_displacements: Vec<Count>,
     destination_offsets: Vec<usize>,
     source_offsets: Vec<usize>,
-    payload_send_counts: Vec<Count>,
-    payload_send_displacements: Vec<Count>,
-    payload_receive_counts: Vec<Count>,
-    payload_receive_displacements: Vec<Count>,
+    payload: PayloadLayout,
     send_buffer: Vec<T>,
     receive_buffer: Vec<T>,
-    send_len: usize,
-    receive_len: usize,
     datatype: UserDatatype,
 }
 
@@ -202,8 +198,8 @@ impl<T, const N: usize, const M: usize> fmt::Debug for SpatialRemapPlan<T, N, M>
             .field("extra_shape", &self.extra_shape)
             .field("signs", &self.signs)
             .field("offsets", &self.offsets)
-            .field("send_len", &self.send_len)
-            .field("receive_len", &self.receive_len)
+            .field("send_len", &self.payload.send_len)
+            .field("receive_len", &self.payload.receive_len)
             .finish_non_exhaustive()
     }
 }
@@ -329,14 +325,9 @@ where
             request_receive_displacements: receive_layout.displacements,
             destination_offsets: request_buffers.destination_offsets,
             source_offsets,
-            payload_send_counts: payload.send_counts,
-            payload_send_displacements: payload.send_displacements,
-            payload_receive_counts: payload.receive_counts,
-            payload_receive_displacements: payload.receive_displacements,
+            payload,
             send_buffer,
             receive_buffer,
-            send_len: payload.send_len,
-            receive_len: payload.receive_len,
             datatype,
         })
     }
@@ -367,9 +358,11 @@ where
         if !agree_header(communicator, header) {
             return Err(SpatialRemapError::CollectiveDescriptorMismatch);
         }
-        if !agree_words::<_, WORD_CHUNK>(communicator, &self.descriptor) {
-            return Err(SpatialRemapError::CollectiveDescriptorMismatch);
-        }
+        agree_or::<_, WORD_CHUNK>(
+            communicator,
+            &self.descriptor,
+            SpatialRemapError::CollectiveDescriptorMismatch,
+        )?;
 
         let validation = validate_views(self, &source, &destination);
         agree_stage(communicator, validation)?;
@@ -385,8 +378,8 @@ where
             let send_partition = unsafe {
                 DatatypePartition::new(
                     &self.send_buffer[..],
-                    self.payload_send_counts.as_slice(),
-                    self.payload_send_displacements.as_slice(),
+                    self.payload.send_counts.as_slice(),
+                    self.payload.send_displacements.as_slice(),
                     &self.datatype,
                 )
             };
@@ -396,8 +389,8 @@ where
             let mut receive_partition = unsafe {
                 DatatypePartitionMut::new(
                     &mut self.receive_buffer[..],
-                    self.payload_receive_counts.as_slice(),
-                    self.payload_receive_displacements.as_slice(),
+                    self.payload.receive_counts.as_slice(),
+                    self.payload.receive_displacements.as_slice(),
                     &self.datatype,
                 )
             };
@@ -412,6 +405,14 @@ fn dimension_word(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
+fn count_of(value: usize) -> Result<Count, SpatialRemapError> {
+    Count::try_from(value).map_err(|_| SpatialRemapError::MpiCountOverflow)
+}
+
+fn index_of(value: Count) -> Result<usize, SpatialRemapError> {
+    usize::try_from(value).map_err(|_| SpatialRemapError::MpiCountOverflow)
+}
+
 fn sign_word(sign: i8) -> u64 {
     u64::from(sign.to_le_bytes()[0])
 }
@@ -423,14 +424,28 @@ where
     agree_preflight(comm, local, SpatialRemapError::CollectivePreconditionFailed)
 }
 
+fn agree_or<C: CommunicatorCollectives, const CHUNK: usize>(
+    comm: &C,
+    words: &[u64],
+    mismatch: SpatialRemapError,
+) -> Result<(), SpatialRemapError> {
+    if agree_words::<_, CHUNK>(comm, words) {
+        Ok(())
+    } else {
+        Err(mismatch)
+    }
+}
+
 fn agree_signs<C: CommunicatorCollectives, const N: usize>(
     comm: &C,
     signs: &[i8; N],
 ) -> Result<(), SpatialRemapError> {
     let words = signs.map(sign_word);
-    if !agree_words::<_, WORD_CHUNK>(comm, &words) {
-        return Err(SpatialRemapError::CollectiveDescriptorMismatch);
-    }
+    agree_or::<_, WORD_CHUNK>(
+        comm,
+        &words,
+        SpatialRemapError::CollectiveDescriptorMismatch,
+    )?;
     let valid = signs
         .iter()
         .enumerate()
@@ -468,9 +483,7 @@ where
         SpatialRemapError::DifferentTopology,
     )?;
     let size = [dimension_word(source.topology().size())];
-    if !agree_words::<_, 1>(comm, &size) {
-        return Err(SpatialRemapError::DifferentTopology);
-    }
+    agree_or::<_, 1>(comm, &size, SpatialRemapError::DifferentTopology)?;
 
     agree_usize_array(
         comm,
@@ -487,21 +500,12 @@ fn agree_usize_array<C, const K: usize>(
 where
     C: CommunicatorCollectives,
 {
-    agree_stage(
-        comm,
-        Count::try_from(K)
-            .map(|_| ())
-            .map_err(|_| SpatialRemapError::MpiCountOverflow),
-    )?;
+    agree_stage(comm, count_of(K).map(|_| ()))?;
     if K == 0 {
         return Ok(());
     }
     let words = (*values).map(dimension_word);
-    if agree_words::<_, K>(comm, &words) {
-        Ok(())
-    } else {
-        Err(mismatch)
-    }
+    agree_or::<_, K>(comm, &words, mismatch)
 }
 
 fn descriptor_length<T: Equivalence, const N: usize, const M: usize>(
@@ -551,9 +555,11 @@ where
         comm,
         u64::try_from(descriptor_len).map_err(|_| SpatialRemapError::SizeOverflow),
     )?;
-    if !agree_words::<_, 1>(comm, &[length_word]) {
-        return Err(SpatialRemapError::CollectiveDescriptorMismatch);
-    }
+    agree_or::<_, 1>(
+        comm,
+        &[length_word],
+        SpatialRemapError::CollectiveDescriptorMismatch,
+    )?;
 
     let descriptor = agree_stage(
         comm,
@@ -566,11 +572,12 @@ where
             offsets,
         ),
     )?;
-    if agree_words::<_, WORD_CHUNK>(comm, &descriptor) {
-        Ok(descriptor)
-    } else {
-        Err(SpatialRemapError::CollectiveDescriptorMismatch)
-    }
+    agree_or::<_, WORD_CHUNK>(
+        comm,
+        &descriptor,
+        SpatialRemapError::CollectiveDescriptorMismatch,
+    )?;
+    Ok(descriptor)
 }
 
 fn build_descriptor<T, const N: usize, const M: usize>(
@@ -726,21 +733,13 @@ fn build_owner_routes<const N: usize, const M: usize>(
             .ok_or(SpatialRemapError::SizeOverflow)?;
     }
     let mut counts = filled_vec(rank_count, 0 as Count, "owner MPI counts")?;
-    let mut displacements = filled_vec(rank_count, 0 as Count, "owner MPI displacements")?;
-    let mut displacement = 0usize;
-    for peer in 0..rank_count {
-        let count = owner_counts[peer];
-        counts[peer] = Count::try_from(count).map_err(|_| SpatialRemapError::MpiCountOverflow)?;
-        displacements[peer] =
-            Count::try_from(displacement).map_err(|_| SpatialRemapError::MpiCountOverflow)?;
-        displacement = displacement
-            .checked_add(count)
-            .ok_or(SpatialRemapError::SizeOverflow)?;
+    for (dst, &count) in counts.iter_mut().zip(&owner_counts) {
+        *dst = count_of(count)?;
     }
-    if displacement != entries.len() {
+    let (displacements, total) = prefix_displacements(&counts, "owner MPI displacements")?;
+    if total != entries.len() {
         return Err(SpatialRemapError::StructuralInconsistency);
     }
-    validate_partition_layout(&counts, &displacements, entries.len())?;
     Ok(OwnerRoutes {
         entries,
         counts,
@@ -841,23 +840,28 @@ fn partition_owner(index: usize, extent: usize, parts: usize) -> Result<usize, S
     Err(SpatialRemapError::StructuralInconsistency)
 }
 
+fn prefix_displacements(
+    counts: &[Count],
+    stage: &'static str,
+) -> Result<(Vec<Count>, usize), SpatialRemapError> {
+    let mut displacements = filled_vec(counts.len(), 0 as Count, stage)?;
+    let mut total = 0usize;
+    for (peer, count) in counts.iter().copied().enumerate() {
+        let count_usize = index_of(count)?;
+        displacements[peer] = count_of(total)?;
+        total = total
+            .checked_add(count_usize)
+            .ok_or(SpatialRemapError::SizeOverflow)?;
+    }
+    validate_partition_layout(counts, &displacements, total)?;
+    Ok((displacements, total))
+}
+
 fn receive_layout(
     counts: &[Count],
     expected_total: usize,
 ) -> Result<ReceiveLayout, SpatialRemapError> {
-    let mut displacements = filled_vec(counts.len(), 0 as Count, "request receive displacements")?;
-    let mut total = 0usize;
-    for (peer, count) in counts.iter().copied().enumerate() {
-        if count < 0 {
-            return Err(SpatialRemapError::MpiCountOverflow);
-        }
-        displacements[peer] =
-            Count::try_from(total).map_err(|_| SpatialRemapError::MpiCountOverflow)?;
-        total = total
-            .checked_add(usize::try_from(count).map_err(|_| SpatialRemapError::MpiCountOverflow)?)
-            .ok_or(SpatialRemapError::SizeOverflow)?;
-    }
-    validate_partition_layout(counts, &displacements, total)?;
+    let (displacements, total) = prefix_displacements(counts, "request receive displacements")?;
     if total != expected_total {
         return Err(SpatialRemapError::StructuralInconsistency);
     }
@@ -1008,37 +1012,24 @@ fn payload_layout<T>(
         0 as Count,
         "payload receive displacements",
     )?;
+    let scaled = |count: usize, displacement: usize| -> Result<(Count, Count), SpatialRemapError> {
+        let elements = count
+            .checked_mul(extra_count)
+            .ok_or(SpatialRemapError::SizeOverflow)?;
+        let offset = displacement
+            .checked_mul(extra_count)
+            .ok_or(SpatialRemapError::SizeOverflow)?;
+        Ok((count_of(elements)?, count_of(offset)?))
+    };
     for peer in 0..communicator_size {
-        let incoming = usize::try_from(request_receive_counts[peer])
-            .map_err(|_| SpatialRemapError::MpiCountOverflow)?;
-        let incoming_displacement = usize::try_from(request_receive_displacements[peer])
-            .map_err(|_| SpatialRemapError::MpiCountOverflow)?;
-        let outgoing = usize::try_from(routes.counts[peer])
-            .map_err(|_| SpatialRemapError::MpiCountOverflow)?;
-        let outgoing_displacement = usize::try_from(routes.displacements[peer])
-            .map_err(|_| SpatialRemapError::MpiCountOverflow)?;
+        let incoming = index_of(request_receive_counts[peer])?;
+        let incoming_displacement = index_of(request_receive_displacements[peer])?;
+        let outgoing = index_of(routes.counts[peer])?;
+        let outgoing_displacement = index_of(routes.displacements[peer])?;
 
-        let send_elements = incoming
-            .checked_mul(extra_count)
-            .ok_or(SpatialRemapError::SizeOverflow)?;
-        let send_offset = incoming_displacement
-            .checked_mul(extra_count)
-            .ok_or(SpatialRemapError::SizeOverflow)?;
-        send_counts[peer] =
-            Count::try_from(send_elements).map_err(|_| SpatialRemapError::MpiCountOverflow)?;
-        send_displacements[peer] =
-            Count::try_from(send_offset).map_err(|_| SpatialRemapError::MpiCountOverflow)?;
-
-        let receive_elements = outgoing
-            .checked_mul(extra_count)
-            .ok_or(SpatialRemapError::SizeOverflow)?;
-        let receive_offset = outgoing_displacement
-            .checked_mul(extra_count)
-            .ok_or(SpatialRemapError::SizeOverflow)?;
-        receive_counts[peer] =
-            Count::try_from(receive_elements).map_err(|_| SpatialRemapError::MpiCountOverflow)?;
-        receive_displacements[peer] =
-            Count::try_from(receive_offset).map_err(|_| SpatialRemapError::MpiCountOverflow)?;
+        (send_counts[peer], send_displacements[peer]) = scaled(incoming, incoming_displacement)?;
+        (receive_counts[peer], receive_displacements[peer]) =
+            scaled(outgoing, outgoing_displacement)?;
     }
     validate_partition_layout(&send_counts, &send_displacements, send_len)?;
     validate_partition_layout(&receive_counts, &receive_displacements, receive_len)?;
@@ -1062,12 +1053,8 @@ fn validate_partition_layout(
     }
     let mut next = 0usize;
     for (&count, &displacement) in counts.iter().zip(displacements) {
-        if count < 0 || displacement < 0 {
-            return Err(SpatialRemapError::MpiCountOverflow);
-        }
-        let count = usize::try_from(count).map_err(|_| SpatialRemapError::MpiCountOverflow)?;
-        let displacement =
-            usize::try_from(displacement).map_err(|_| SpatialRemapError::MpiCountOverflow)?;
+        let count = index_of(count)?;
+        let displacement = index_of(displacement)?;
         if displacement != next {
             return Err(SpatialRemapError::StructuralInconsistency);
         }
@@ -1189,12 +1176,16 @@ where
     }
     if !source.pencil().same_layout(plan.source.as_ref())
         || !destination.pencil().same_layout(plan.destination.as_ref())
-        || source.len() != plan.send_len
-        || destination.len() != plan.receive_len
+        || source.len() != plan.payload.send_len
+        || destination.len() != plan.payload.receive_len
     {
         return Err(SpatialRemapError::LayoutMismatch);
     }
     Ok(())
+}
+
+fn prepared_count(value: Count) -> usize {
+    usize::try_from(value).expect("prepared MPI count is nonnegative")
 }
 
 fn pack_payload<T: Copy, const N: usize, const M: usize>(
@@ -1203,12 +1194,9 @@ fn pack_payload<T: Copy, const N: usize, const M: usize>(
 ) {
     let extra_count = plan.extra_shape.element_count();
     for peer in 0..plan.request_receive_counts.len() {
-        let request_start = usize::try_from(plan.request_receive_displacements[peer])
-            .expect("prepared request displacement is nonnegative");
-        let request_count = usize::try_from(plan.request_receive_counts[peer])
-            .expect("prepared request count is nonnegative");
-        let payload_start = usize::try_from(plan.payload_send_displacements[peer])
-            .expect("prepared payload displacement is nonnegative");
+        let request_start = prepared_count(plan.request_receive_displacements[peer]);
+        let request_count = prepared_count(plan.request_receive_counts[peer]);
+        let payload_start = prepared_count(plan.payload.send_displacements[peer]);
         for extra in 0..extra_count {
             let source_extra = extra * plan.source.local_len();
             let payload_extra = payload_start + extra * request_count;
@@ -1226,12 +1214,9 @@ fn unpack_payload<T: Copy, const N: usize, const M: usize>(
 ) {
     let extra_count = plan.extra_shape.element_count();
     for peer in 0..plan.request_send_counts.len() {
-        let request_start = usize::try_from(plan.request_send_displacements[peer])
-            .expect("prepared request displacement is nonnegative");
-        let request_count = usize::try_from(plan.request_send_counts[peer])
-            .expect("prepared request count is nonnegative");
-        let payload_start = usize::try_from(plan.payload_receive_displacements[peer])
-            .expect("prepared payload displacement is nonnegative");
+        let request_start = prepared_count(plan.request_send_displacements[peer]);
+        let request_count = prepared_count(plan.request_send_counts[peer]);
+        let payload_start = prepared_count(plan.payload.receive_displacements[peer]);
         for extra in 0..extra_count {
             let destination_extra = extra * plan.destination.local_len();
             let payload_extra = payload_start + extra * request_count;

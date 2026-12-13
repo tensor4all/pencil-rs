@@ -322,17 +322,12 @@ fn mpi_preflight_failure_preserves_all_plan_state() {
         plan.request_receive_displacements.clone(),
         plan.destination_offsets.clone(),
         plan.source_offsets.clone(),
-        plan.payload_send_counts.clone(),
-        plan.payload_send_displacements.clone(),
-        plan.payload_receive_counts.clone(),
-        plan.payload_receive_displacements.clone(),
+        plan.payload.clone(),
     );
     let metadata_before = (
         plan.extra_shape.clone(),
         plan.signs,
         plan.offsets,
-        plan.send_len,
-        plan.receive_len,
         plan.datatype.as_raw(),
     );
     let source_before = source_data.clone();
@@ -365,10 +360,7 @@ fn mpi_preflight_failure_preserves_all_plan_state() {
             plan.request_receive_displacements.clone(),
             plan.destination_offsets.clone(),
             plan.source_offsets.clone(),
-            plan.payload_send_counts.clone(),
-            plan.payload_send_displacements.clone(),
-            plan.payload_receive_counts.clone(),
-            plan.payload_receive_displacements.clone(),
+            plan.payload.clone(),
         ),
         route_state_before,
     );
@@ -377,8 +369,6 @@ fn mpi_preflight_failure_preserves_all_plan_state() {
             plan.extra_shape.clone(),
             plan.signs,
             plan.offsets,
-            plan.send_len,
-            plan.receive_len,
             plan.datatype.as_raw(),
         ),
         metadata_before,
