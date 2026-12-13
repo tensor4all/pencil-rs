@@ -323,7 +323,7 @@ fn timed(sink: Option<&mut Duration>, phase: impl FnOnce()) {
 
 fn execute_exchange<T, const N: usize, const M: usize>(
     plan: &TransposePlanCore<N, M>,
-    prepared: &PreparedExchange,
+    prepared: &PreparedExchange<'_>,
     workspace: &mut TransposeWorkspace<T>,
 ) where
     T: Equivalence + Copy,
@@ -336,7 +336,7 @@ fn execute_exchange<T, const N: usize, const M: usize>(
         prepared.requirements.send_len,
         prepared.requirements.receive_len,
     );
-    let counts = plan.counts();
+    let counts = &prepared.counts;
     let (send_counts, send_displacements) = (
         counts.send_counts.as_slice(),
         counts.send_displacements.as_slice(),

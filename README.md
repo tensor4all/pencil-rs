@@ -187,8 +187,9 @@ the same types. `workspace_requirements` and
 `TransposeWorkspace::from_vecs` are noncollective and do not call MPI;
 execution checks initialized `len` (not capacity) and does not resize or
 reallocate workspace vectors. Alltoallv execution makes no Rust heap
-allocation; point-to-point execution allocates only its receive and send
-request vectors. Each peer count must fit `mpi::Count`; Alltoallv
+allocation of its own, and point-to-point execution allocates only its receive
+and send request vectors; caller `Equivalence` implementations and overlap
+callbacks may still allocate. Each peer count must fit `mpi::Count`; Alltoallv
 additionally requires each displacement to fit `mpi::Count`. Segment ends,
 total lengths, and point-to-point displacements use checked `usize` arithmetic
 and may exceed `mpi::Count::MAX`. All segments and view/workspace lengths are

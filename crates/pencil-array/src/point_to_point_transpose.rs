@@ -559,9 +559,9 @@ fn timed<R>(sink: Option<&mut Duration>, phase: impl FnOnce() -> R) -> R {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_point_to_point_exchange_core<T, E, R, P, A, const N: usize, const M: usize>(
-    plan: &TransposePlanCore<N, M>,
-    preflight: Result<PreparedExchange, E>,
+fn execute_point_to_point_exchange_core<'p, T, E, R, P, A, const N: usize, const M: usize>(
+    plan: &'p TransposePlanCore<N, M>,
+    preflight: Result<PreparedExchange<'p>, E>,
     workspace: &mut TransposeWorkspace<T>,
     extra_count: usize,
     skip_self: bool,
@@ -570,10 +570,10 @@ fn execute_point_to_point_exchange_core<T, E, R, P, A, const N: usize, const M: 
     pack: P,
     after_receive: A,
     mut timing: Option<&mut TransposeTiming>,
-) -> Result<(PreparedExchange, R), E>
+) -> Result<(PreparedExchange<'p>, R), E>
 where
     T: Equivalence + Copy,
-    P: FnOnce(&PreparedExchange, &mut [T]),
+    P: FnOnce(&PreparedExchange<'p>, &mut [T]),
     A: FnOnce(&mut [T]) -> R,
 {
     let self_coordinate = plan.self_peer().peer_coordinate;
@@ -581,7 +581,7 @@ where
         let mut send_requests = Vec::new();
         let mut receive_requests = Vec::new();
         let (receive_slots, send_slots) = match preflight.as_ref() {
-            Ok(_) => plan.request_counts(),
+            Ok(prepared) => plan.request_counts(prepared),
             Err(_) => (0, 0),
         };
         // Reserve the actual request vectors before packing or posting.
@@ -674,9 +674,9 @@ where
     })
 }
 
-fn execute_point_to_point_exchange_callback<T, P, F, E, const N: usize, const M: usize>(
-    plan: &TransposePlanCore<N, M>,
-    preflight: Result<PreparedExchange, OverlapError<E>>,
+fn execute_point_to_point_exchange_callback<'p, T, P, F, E, const N: usize, const M: usize>(
+    plan: &'p TransposePlanCore<N, M>,
+    preflight: Result<PreparedExchange<'p>, OverlapError<E>>,
     workspace: &mut TransposeWorkspace<T>,
     extra_count: usize,
     skip_self: bool,
@@ -685,7 +685,7 @@ fn execute_point_to_point_exchange_callback<T, P, F, E, const N: usize, const M:
 ) -> Result<(), OverlapError<E>>
 where
     T: Equivalence + Copy,
-    P: FnOnce(&PreparedExchange, &mut [T]),
+    P: FnOnce(&PreparedExchange<'p>, &mut [T]),
     F: FnOnce(&mut [T]) -> Result<(), E>,
     E: std::fmt::Debug,
 {
@@ -726,15 +726,15 @@ where
     }
 }
 
-fn execute_point_to_point_exchange<T, const N: usize, const M: usize>(
-    plan: &TransposePlanCore<N, M>,
+fn execute_point_to_point_exchange<'p, T, const N: usize, const M: usize>(
+    plan: &'p TransposePlanCore<N, M>,
     source_storage: &[T],
-    preflight: Result<PreparedExchange, TransposeError>,
+    preflight: Result<PreparedExchange<'p>, TransposeError>,
     workspace: &mut TransposeWorkspace<T>,
     extra_count: usize,
     timing: Option<&mut TransposeTiming>,
     skip_self: bool,
-) -> Result<PreparedExchange, TransposeError>
+) -> Result<PreparedExchange<'p>, TransposeError>
 where
     T: Equivalence + Copy,
 {

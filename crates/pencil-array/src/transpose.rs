@@ -1,10 +1,9 @@
 use std::{
     any::type_name,
-    cell::{Ref, RefCell},
     iter,
-    mem::{align_of, size_of},
+    mem::{align_of, size_of, take},
     ops::Range,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -323,9 +322,11 @@ pub(crate) struct TransposePlanCore<const N: usize, const M: usize> {
     destination: Arc<Pencil<N, M>>,
     changed_topology_axis: usize,
     peers: Vec<PeerMetadata<N>>,
-    // Sized for `peers` at construction and refilled by every preflight, so
-    // executions do not allocate. Plans are `!Sync` through their topology.
-    counts: RefCell<ExchangeCounts>,
+    // Sized for `peers` at construction. Each preflight moves the storage into
+    // its `PreparedExchange`, which refills it and hands it back on drop, so
+    // executions do not allocate and nothing stays locked while MPI runs user
+    // datatype code.
+    counts: Mutex<ExchangeCounts>,
     descriptor: Vec<u64>,
     mode: CommunicationMode,
 }
@@ -342,17 +343,25 @@ pub(crate) struct PeerMetadata<const N: usize> {
     pub(crate) receive_spatial_displacement: usize,
 }
 
-/// A successful execution preflight. The plan's counts hold this exchange's
-/// per-peer counts until the next preflight.
+/// A successful execution preflight with its per-peer counts, borrowed from
+/// the plan's storage and returned to it on drop.
 #[derive(Debug)]
-pub(crate) struct PreparedExchange {
+pub(crate) struct PreparedExchange<'a> {
     pub(crate) requirements: TransposeWorkspaceRequirements,
+    pub(crate) counts: ExchangeCounts,
+    home: &'a Mutex<ExchangeCounts>,
+}
+
+impl Drop for PreparedExchange<'_> {
+    fn drop(&mut self) {
+        *self.home.lock().unwrap_or_else(PoisonError::into_inner) = take(&mut self.counts);
+    }
 }
 
 #[derive(Debug)]
-pub(crate) struct PreparedInPlace {
+pub(crate) struct PreparedInPlace<'a> {
     pub(crate) destination_index: usize,
-    pub(crate) exchange: PreparedExchange,
+    pub(crate) exchange: PreparedExchange<'a>,
 }
 
 impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
@@ -417,7 +426,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
             destination,
             changed_topology_axis,
             peers,
-            counts: RefCell::new(counts),
+            counts: Mutex::new(counts),
             descriptor,
             mode,
         })
@@ -447,12 +456,8 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         self.changed_topology_axis
     }
 
-    pub(crate) fn counts(&self) -> Ref<'_, ExchangeCounts> {
-        self.counts.borrow()
-    }
-
-    pub(crate) fn request_counts(&self) -> (usize, usize) {
-        let counts = self.counts();
+    pub(crate) fn request_counts(&self, prepared: &PreparedExchange<'_>) -> (usize, usize) {
+        let counts = &prepared.counts;
         debug_assert_eq!(counts.receive_counts.len(), self.peers.len());
         debug_assert_eq!(counts.send_counts.len(), self.peers.len());
         let nonzero = |counts: &[Count]| counts.iter().filter(|&&count| count != 0).count();
@@ -480,7 +485,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         source: &PencilArrayView<'_, T, N, M>,
         destination: &PencilArrayViewMut<'_, T, N, M>,
         workspace: &TransposeWorkspace<T>,
-    ) -> Result<PreparedExchange, TransposeError>
+    ) -> Result<PreparedExchange<'_>, TransposeError>
     where
         T: Equivalence + Copy,
     {
@@ -507,7 +512,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         source_len: usize,
         destination_len: usize,
         workspace: &TransposeWorkspace<T>,
-    ) -> Result<PreparedExchange, TransposeError> {
+    ) -> Result<PreparedExchange<'_>, TransposeError> {
         let requirements = self.workspace_requirements(extra_shape)?;
         if workspace.send_buffer.len() < requirements.send_len
             || workspace.receive_buffer.len() < requirements.receive_len
@@ -520,20 +525,25 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
             });
         }
 
-        let mut counts = self.counts.borrow_mut();
+        // An error return drops `prepared`, which hands the storage back.
+        let mut prepared = PreparedExchange {
+            requirements,
+            counts: take(&mut *self.counts.lock().unwrap_or_else(PoisonError::into_inner)),
+            home: &self.counts,
+        };
         prepare_exchange_counts(
             &self.peers,
             extra_shape.element_count(),
             self.source.topology().process_grid()[self.changed_topology_axis],
             self.mode,
-            &mut counts,
+            &mut prepared.counts,
         )?;
         if requirements.send_len != source_len || requirements.receive_len != destination_len {
             return Err(TransposeError::PreparationFailed);
         }
         for (counts, expected_len) in [
-            (counts.send_counts.as_slice(), source_len),
-            (counts.receive_counts.as_slice(), destination_len),
+            (prepared.counts.send_counts.as_slice(), source_len),
+            (prepared.counts.receive_counts.as_slice(), destination_len),
         ] {
             let total = counts.iter().try_fold(0usize, |total, &count| {
                 let count =
@@ -572,15 +582,15 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
                 extra_shape.element_count(),
             )?;
         }
-        Ok(PreparedExchange { requirements })
+        Ok(prepared)
     }
 }
 
-pub(crate) fn prepare_in_place<T, const N: usize, const M: usize>(
-    plan: &TransposePlanCore<N, M>,
+pub(crate) fn prepare_in_place<'p, T, const N: usize, const M: usize>(
+    plan: &'p TransposePlanCore<N, M>,
     array: &ManyPencilArray<T, N, M>,
     workspace: &TransposeWorkspace<T>,
-) -> Result<PreparedInPlace, TransposeError>
+) -> Result<PreparedInPlace<'p>, TransposeError>
 where
     T: Equivalence + Copy,
 {
@@ -616,7 +626,7 @@ pub(crate) fn finish_in_place<T: Copy, const N: usize, const M: usize>(
     plan: &TransposePlanCore<N, M>,
     array: &mut ManyPencilArray<T, N, M>,
     destination_index: usize,
-    exchange: &PreparedExchange,
+    exchange: &PreparedExchange<'_>,
     receive_buffer: &[T],
     extra_count: usize,
 ) {
