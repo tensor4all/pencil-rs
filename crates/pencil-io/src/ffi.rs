@@ -44,8 +44,11 @@ thread_local! {
     pub(crate) static FAIL_INDEPENDENT_READ: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 #[cfg(test)]
-fn record_file_call(index: usize) {
-    FILE_CALLS.with(|c| {
+fn bump<const N: usize>(
+    calls: &'static std::thread::LocalKey<std::cell::Cell<[usize; N]>>,
+    index: usize,
+) {
+    calls.with(|c| {
         let mut n = c.get();
         n[index] += 1;
         c.set(n);
@@ -68,14 +71,6 @@ pub(crate) fn test_file_byte_offsets(file: MPI_File) -> [i64; 2] {
 
 #[cfg(test)]
 thread_local! { static PAYLOAD_CALLS: std::cell::Cell<[usize;6]> = const { std::cell::Cell::new([0;6]) }; }
-#[cfg(test)]
-fn record_payload(index: usize) {
-    PAYLOAD_CALLS.with(|c| {
-        let mut n = c.get();
-        n[index] += 1;
-        c.set(n);
-    });
-}
 #[cfg(test)]
 pub(crate) fn test_payload_calls() -> [usize; 6] {
     PAYLOAD_CALLS.with(std::cell::Cell::get)
@@ -365,7 +360,7 @@ fn file_open_mode(
         #[cfg(test)]
         inspect_info_argument(info, 0);
         #[cfg(test)]
-        record_file_call(0);
+        bump(&FILE_CALLS, 0);
         let code = ffi::MPI_File_open(comm, path.as_ptr(), mode, info, &mut file);
         if code == ffi::MPI_SUCCESS as c_int && file != ffi::RSMPI_FILE_NULL {
             Ok(file)
@@ -388,7 +383,7 @@ pub(crate) fn file_close(file: &mut ffi::MPI_File) -> i32 {
     // SAFETY: `file` points to a live MPI file handle and all ranks call the
     // collective close while their duplicate communicator remains alive.
     #[cfg(test)]
-    record_file_call(1);
+    bump(&FILE_CALLS, 1);
     let code = unsafe { ffi::MPI_File_close(file) };
     #[cfg(test)]
     if FAIL_SESSION_CLEANUP.with(|f| f.get() == 2) {
@@ -445,7 +440,7 @@ pub(crate) fn file_set_view_with_info(
         #[cfg(test)]
         inspect_info_argument(info, 1);
         #[cfg(test)]
-        record_file_call(3);
+        bump(&FILE_CALLS, 3);
         let code = ffi::MPI_File_set_view(
             file,
             displacement,
@@ -596,7 +591,7 @@ fn byte_transfer(file: ffi::MPI_File, op: PayloadOp<'_>) -> Result<usize, i32> {
     let len = op.len();
     #[cfg(test)]
     if let Some(slot) = op.payload_slot() {
-        record_payload(slot);
+        bump(&PAYLOAD_CALLS, slot);
     }
     let count = c_int::try_from(len).map_err(|_| ffi::MPI_ERR_COUNT as i32)?;
     #[cfg(test)]
@@ -812,7 +807,7 @@ pub(crate) fn type_create_subarray(
 
 pub(crate) fn type_free(datatype: &mut ffi::MPI_Datatype) -> i32 {
     #[cfg(test)]
-    record_file_call(2);
+    bump(&FILE_CALLS, 2);
     // SAFETY: `datatype` points to a live committed derived datatype owned by
     // this rank and no in-flight operation refers to it.
     let code = unsafe { ffi::MPI_Type_free(datatype) };
@@ -857,17 +852,18 @@ pub(crate) mod hdf5 {
         id < 0
     }
 
+    fn owned(id: Hid) -> Result<Hid, i32> {
+        if hdf5_invalid(id) {
+            Err(id as i32)
+        } else {
+            Ok(id)
+        }
+    }
+
     pub(crate) fn fapl_create() -> Result<Hid, i32> {
         hdf5_metno::sync::sync(|| {
             // SAFETY: the global file-access property-list class is live.
-            unsafe {
-                let fapl = h5::h5p::H5Pcreate(*hdf5_metno::globals::H5P_FILE_ACCESS);
-                if hdf5_invalid(fapl) {
-                    Err(fapl as i32)
-                } else {
-                    Ok(fapl)
-                }
-            }
+            unsafe { owned(h5::h5p::H5Pcreate(*hdf5_metno::globals::H5P_FILE_ACCESS)) }
         })
     }
 
@@ -886,10 +882,7 @@ pub(crate) mod hdf5 {
 
     pub(crate) fn file_open(fapl: Hid, path: &CStr, write: bool) -> Result<Hid, i32> {
         #[cfg(test)]
-        super::HDF_FILE_CALLS.with(|c| {
-            let [open, close] = c.get();
-            c.set([open + 1, close]);
-        });
+        super::bump(&super::HDF_FILE_CALLS, 0);
         hdf5_metno::sync::sync(|| {
             // SAFETY: HDF5 is serialized by its documented crate-global lock;
             // `fapl` and `path` remain live for this collective call. The
@@ -900,36 +893,21 @@ pub(crate) mod hdf5 {
                 } else {
                     h5::h5f::H5F_ACC_RDONLY
                 };
-                let file = if write {
+                owned(if write {
                     h5::h5f::H5Fcreate(path.as_ptr(), flags, h5::h5p::H5P_DEFAULT, fapl)
                 } else {
                     h5::h5f::H5Fopen(path.as_ptr(), flags, fapl)
-                };
-                if hdf5_invalid(file) {
-                    Err(file as i32)
-                } else {
-                    Ok(file)
-                }
+                })
             }
         })
     }
 
     pub(crate) fn file_open_update(fapl: Hid, path: &CStr) -> Result<Hid, i32> {
         #[cfg(test)]
-        super::HDF_FILE_CALLS.with(|c| {
-            let [open, close] = c.get();
-            c.set([open + 1, close]);
-        });
+        super::bump(&super::HDF_FILE_CALLS, 0);
         hdf5_metno::sync::sync(|| {
             // SAFETY: HDF5 is serialized; fapl and path are live for this call.
-            unsafe {
-                let file = h5::h5f::H5Fopen(path.as_ptr(), h5::h5f::H5F_ACC_RDWR, fapl);
-                if hdf5_invalid(file) {
-                    Err(file as i32)
-                } else {
-                    Ok(file)
-                }
-            }
+            unsafe { owned(h5::h5f::H5Fopen(path.as_ptr(), h5::h5f::H5F_ACC_RDWR, fapl)) }
         })
     }
 
@@ -943,10 +921,7 @@ pub(crate) mod hdf5 {
 
     pub(crate) fn file_close(file: &mut Hid) -> i32 {
         #[cfg(test)]
-        super::HDF_FILE_CALLS.with(|c| {
-            let [open, close] = c.get();
-            c.set([open, close + 1]);
-        });
+        super::bump(&super::HDF_FILE_CALLS, 1);
         hdf5_metno::sync::sync(|| {
             // SAFETY: `file` is a live identifier owned by this rank and all
             // ranks close their corresponding parallel file collectively.
@@ -959,18 +934,13 @@ pub(crate) mod hdf5 {
             // SAFETY: file/name are live and valid for the duration of this
             // collective HDF5 metadata operation.
             unsafe {
-                let id = h5::h5g::H5Gcreate2(
+                owned(h5::h5g::H5Gcreate2(
                     file,
                     name.as_ptr(),
                     h5::h5p::H5P_DEFAULT,
                     h5::h5p::H5P_DEFAULT,
                     h5::h5p::H5P_DEFAULT,
-                );
-                if hdf5_invalid(id) {
-                    Err(id as i32)
-                } else {
-                    Ok(id)
-                }
+                ))
             }
         })
     }
@@ -979,14 +949,7 @@ pub(crate) mod hdf5 {
         hdf5_metno::sync::sync(|| {
             // SAFETY: file/name are live and valid for the duration of this
             // collective HDF5 metadata operation.
-            unsafe {
-                let id = h5::h5g::H5Gopen2(file, name.as_ptr(), h5::h5p::H5P_DEFAULT);
-                if hdf5_invalid(id) {
-                    Err(id as i32)
-                } else {
-                    Ok(id)
-                }
-            }
+            unsafe { owned(h5::h5g::H5Gopen2(file, name.as_ptr(), h5::h5p::H5P_DEFAULT)) }
         })
     }
 
@@ -999,12 +962,7 @@ pub(crate) mod hdf5 {
 
     pub(crate) fn dcpl_create() -> Result<Hid, i32> {
         hdf5_metno::sync::sync(|| unsafe {
-            let id = h5::h5p::H5Pcreate(*hdf5_metno::globals::H5P_DATASET_CREATE);
-            if hdf5_invalid(id) {
-                Err(id as i32)
-            } else {
-                Ok(id)
-            }
+            owned(h5::h5p::H5Pcreate(*hdf5_metno::globals::H5P_DATASET_CREATE))
         })
     }
 
@@ -1027,7 +985,7 @@ pub(crate) mod hdf5 {
             // SAFETY: all identifiers and the NUL-terminated name are live;
             // the dataspace/type remain alive through the create call.
             unsafe {
-                let id = h5::h5d::H5Dcreate2(
+                owned(h5::h5d::H5Dcreate2(
                     group,
                     name.as_ptr(),
                     datatype,
@@ -1035,12 +993,7 @@ pub(crate) mod hdf5 {
                     h5::h5p::H5P_DEFAULT,
                     dcpl,
                     h5::h5p::H5P_DEFAULT,
-                );
-                if hdf5_invalid(id) {
-                    Err(id as i32)
-                } else {
-                    Ok(id)
-                }
+                ))
             }
         })
     }
@@ -1059,16 +1012,12 @@ pub(crate) mod hdf5 {
         })
     }
 
-    /// Checks a link without resolving it until its class is known to be hard.
+    /// Object info for a hard link without resolving soft or external links.
     /// H5Lget_info2 and H5L_info2_t require native HDF5 1.12 or newer.
-    pub(crate) fn link_is_hard_and_type(
-        loc: Hid,
-        name: &CStr,
-        expected: LinkObjectType,
-    ) -> Result<bool, i32> {
+    fn hard_object_info(loc: Hid, name: &CStr) -> Result<Option<h5::h5o::H5O_info1_t>, i32> {
         hdf5_metno::sync::sync(|| {
             // SAFETY: loc/name are live and link uses the native HDF5 1.12 ABI;
-            // the result union is intentionally unused because only type_ matters.
+            // only type_ is read, and hard-link validation precedes object lookup.
             unsafe {
                 let mut link = h5::h5l::H5L_info2_t::default();
                 let code =
@@ -1077,36 +1026,7 @@ pub(crate) mod hdf5 {
                     return Err(code as i32);
                 }
                 if link.type_ != h5::h5l::H5L_TYPE_HARD {
-                    return Ok(false);
-                }
-                let mut object = h5::h5o::H5O_info1_t::default();
-                let code = h5::h5o::H5Oget_info_by_name2(
-                    loc,
-                    name.as_ptr(),
-                    &mut object,
-                    h5::h5o::H5O_INFO_BASIC,
-                    h5::h5p::H5P_DEFAULT,
-                );
-                if code < 0 {
-                    return Err(code as i32);
-                }
-                Ok(object.type_ == expected.hdf5())
-            }
-        })
-    }
-
-    /// Identity of a hard-linked object. Never follows soft or external links.
-    #[allow(clippy::unnecessary_cast)] // c_ulong is 32-bit on some targets.
-    pub(crate) fn hard_object_identity(loc: Hid, name: &CStr) -> Result<(u64, u64), i32> {
-        hdf5_metno::sync::sync(|| {
-            // SAFETY: live location/name and native HDF5 1.12 ABI output storage;
-            // only type_ is used, and hard-link validation precedes object lookup.
-            unsafe {
-                let mut link = h5::h5l::H5L_info2_t::default();
-                let code =
-                    h5::h5l::H5Lget_info2(loc, name.as_ptr(), &mut link, h5::h5p::H5P_DEFAULT);
-                if code < 0 || link.type_ != h5::h5l::H5L_TYPE_HARD {
-                    return Err(-1);
+                    return Ok(None);
                 }
                 let mut object = h5::h5o::H5O_info1_t::default();
                 let code = h5::h5o::H5Oget_info_by_name2(
@@ -1119,10 +1039,27 @@ pub(crate) mod hdf5 {
                 if code < 0 {
                     Err(code as i32)
                 } else {
-                    Ok((object.fileno as u64, object.addr))
+                    Ok(Some(object))
                 }
             }
         })
+    }
+
+    /// Checks a link without resolving it until its class is known to be hard.
+    pub(crate) fn link_is_hard_and_type(
+        loc: Hid,
+        name: &CStr,
+        expected: LinkObjectType,
+    ) -> Result<bool, i32> {
+        Ok(hard_object_info(loc, name)?.is_some_and(|object| object.type_ == expected.hdf5()))
+    }
+
+    /// Identity of a hard-linked object. Never follows soft or external links.
+    #[allow(clippy::unnecessary_cast)] // c_ulong is 32-bit on some targets.
+    pub(crate) fn hard_object_identity(loc: Hid, name: &CStr) -> Result<(u64, u64), i32> {
+        hard_object_info(loc, name)?
+            .map(|object| (object.fileno as u64, object.addr))
+            .ok_or(-1)
     }
 
     #[derive(Clone, Copy)]
@@ -1145,12 +1082,11 @@ pub(crate) mod hdf5 {
             // SAFETY: group/name are live for the duration of the collective
             // metadata operation.
             unsafe {
-                let id = h5::h5d::H5Dopen2(group, name.as_ptr(), h5::h5p::H5P_DEFAULT);
-                if hdf5_invalid(id) {
-                    Err(id as i32)
-                } else {
-                    Ok(id)
-                }
+                owned(h5::h5d::H5Dopen2(
+                    group,
+                    name.as_ptr(),
+                    h5::h5p::H5P_DEFAULT,
+                ))
             }
         })
     }
@@ -1165,28 +1101,14 @@ pub(crate) mod hdf5 {
     pub(crate) fn dataset_space(dataset: Hid) -> Result<Hid, i32> {
         hdf5_metno::sync::sync(|| {
             // SAFETY: dataset is live and H5Dget_space returns a new identifier.
-            unsafe {
-                let id = h5::h5d::H5Dget_space(dataset);
-                if hdf5_invalid(id) {
-                    Err(id as i32)
-                } else {
-                    Ok(id)
-                }
-            }
+            unsafe { owned(h5::h5d::H5Dget_space(dataset)) }
         })
     }
 
     pub(crate) fn dataset_type(dataset: Hid) -> Result<Hid, i32> {
         hdf5_metno::sync::sync(|| {
             // SAFETY: dataset is live and H5Dget_type returns a new identifier.
-            unsafe {
-                let id = h5::h5d::H5Dget_type(dataset);
-                if hdf5_invalid(id) {
-                    Err(id as i32)
-                } else {
-                    Ok(id)
-                }
-            }
+            unsafe { owned(h5::h5d::H5Dget_type(dataset)) }
         })
     }
 
@@ -1195,14 +1117,7 @@ pub(crate) mod hdf5 {
         hdf5_metno::sync::sync(|| {
             // SAFETY: dims has `rank` entries and remains borrowed for the
             // call; a null maxdims pointer requests fixed extents.
-            unsafe {
-                let id = h5::h5s::H5Screate_simple(rank, dims.as_ptr(), ptr::null());
-                if hdf5_invalid(id) {
-                    Err(id as i32)
-                } else {
-                    Ok(id)
-                }
-            }
+            unsafe { owned(h5::h5s::H5Screate_simple(rank, dims.as_ptr(), ptr::null())) }
         })
     }
 
@@ -1217,28 +1132,16 @@ pub(crate) mod hdf5 {
         hdf5_metno::sync::sync(|| {
             // SAFETY: dimensions and maxima have the checked equal rank. Each
             // maximum accommodates both the current extent and the chunk.
-            let id = unsafe {
+            owned(unsafe {
                 h5::h5s::H5Screate_simple(dims.len() as c_int, dims.as_ptr(), max.as_ptr())
-            };
-            if hdf5_invalid(id) {
-                Err(id as i32)
-            } else {
-                Ok(id)
-            }
+            })
         })
     }
 
     pub(crate) fn dataspace_scalar() -> Result<Hid, i32> {
         hdf5_metno::sync::sync(|| {
             // SAFETY: H5S_SCALAR is a valid HDF5 dataspace class.
-            unsafe {
-                let id = h5::h5s::H5Screate(h5::h5s::H5S_class_t::H5S_SCALAR);
-                if hdf5_invalid(id) {
-                    Err(id as i32)
-                } else {
-                    Ok(id)
-                }
-            }
+            unsafe { owned(h5::h5s::H5Screate(h5::h5s::H5S_class_t::H5S_SCALAR)) }
         })
     }
 
@@ -1284,14 +1187,7 @@ pub(crate) mod hdf5 {
     pub(crate) fn type_copy(type_id: Hid) -> Result<Hid, i32> {
         hdf5_metno::sync::sync(|| {
             // SAFETY: type_id is a live HDF5 datatype identifier.
-            unsafe {
-                let id = h5::h5t::H5Tcopy(type_id);
-                if hdf5_invalid(id) {
-                    Err(id as i32)
-                } else {
-                    Ok(id)
-                }
-            }
+            unsafe { owned(h5::h5t::H5Tcopy(type_id)) }
         })
     }
 
@@ -1311,10 +1207,10 @@ pub(crate) mod hdf5 {
             // SAFETY: scalar is live; field names are static NUL-terminated
             // strings and offsets/widths were checked by the caller.
             unsafe {
-                let compound = h5::h5t::H5Tcreate(h5::h5t::H5T_class_t::H5T_COMPOUND, width);
-                if hdf5_invalid(compound) {
-                    return Err(compound as i32);
-                }
+                let compound = owned(h5::h5t::H5Tcreate(
+                    h5::h5t::H5T_class_t::H5T_COMPOUND,
+                    width,
+                ))?;
                 let half = width / 2;
                 let real = h5::h5t::H5Tinsert(compound, c"r".as_ptr().cast(), 0, scalar);
                 let imag = h5::h5t::H5Tinsert(compound, c"i".as_ptr().cast(), half, scalar);
@@ -1453,19 +1349,14 @@ pub(crate) mod hdf5 {
             // SAFETY: all identifiers/name are live and the created attribute
             // owns its own HDF5 handle.
             unsafe {
-                let id = h5::h5a::H5Acreate2(
+                owned(h5::h5a::H5Acreate2(
                     obj,
                     name.as_ptr(),
                     datatype,
                     space,
                     h5::h5p::H5P_DEFAULT,
                     h5::h5p::H5P_DEFAULT,
-                );
-                if hdf5_invalid(id) {
-                    Err(id as i32)
-                } else {
-                    Ok(id)
-                }
+                ))
             }
         })
     }
@@ -1473,14 +1364,7 @@ pub(crate) mod hdf5 {
     pub(crate) fn attr_open(obj: Hid, name: &CStr) -> Result<Hid, i32> {
         hdf5_metno::sync::sync(|| {
             // SAFETY: obj/name are live for the duration of the open call.
-            unsafe {
-                let id = h5::h5a::H5Aopen(obj, name.as_ptr(), h5::h5p::H5P_DEFAULT);
-                if hdf5_invalid(id) {
-                    Err(id as i32)
-                } else {
-                    Ok(id)
-                }
-            }
+            unsafe { owned(h5::h5a::H5Aopen(obj, name.as_ptr(), h5::h5p::H5P_DEFAULT)) }
         })
     }
 
@@ -1504,10 +1388,7 @@ pub(crate) mod hdf5 {
 
     pub(crate) fn type_create_string(size: usize, abort_comm: ffi::MPI_Comm) -> Result<Hid, i32> {
         hdf5_metno::sync::sync(|| unsafe {
-            let datatype = h5::h5t::H5Tcopy(*hdf5_metno::globals::H5T_C_S1);
-            if hdf5_invalid(datatype) {
-                return Err(datatype as i32);
-            }
+            let datatype = owned(h5::h5t::H5Tcopy(*hdf5_metno::globals::H5T_C_S1))?;
             let valid = h5::h5t::H5Tset_size(datatype, size) >= 0
                 && h5::h5t::H5Tset_cset(datatype, h5::h5t::H5T_cset_t::H5T_CSET_UTF8) >= 0
                 && h5::h5t::H5Tset_strpad(datatype, h5::h5t::H5T_str_t::H5T_STR_NULLTERM) >= 0;
@@ -1560,28 +1441,14 @@ pub(crate) mod hdf5 {
     pub(crate) fn attr_space(attr: Hid) -> Result<Hid, i32> {
         hdf5_metno::sync::sync(|| {
             // SAFETY: attr is live and H5Aget_space returns a new identifier.
-            unsafe {
-                let id = h5::h5a::H5Aget_space(attr);
-                if hdf5_invalid(id) {
-                    Err(id as i32)
-                } else {
-                    Ok(id)
-                }
-            }
+            unsafe { owned(h5::h5a::H5Aget_space(attr)) }
         })
     }
 
     pub(crate) fn attr_type(attr: Hid) -> Result<Hid, i32> {
         hdf5_metno::sync::sync(|| {
             // SAFETY: attr is live and H5Aget_type returns a new identifier.
-            unsafe {
-                let id = h5::h5a::H5Aget_type(attr);
-                if hdf5_invalid(id) {
-                    Err(id as i32)
-                } else {
-                    Ok(id)
-                }
-            }
+            unsafe { owned(h5::h5a::H5Aget_type(attr)) }
         })
     }
 
@@ -1621,10 +1488,6 @@ pub(crate) mod hdf5 {
         })
     }
 
-    pub(crate) fn attr_shape(space: Hid) -> Result<Vec<hsize_t>, i32> {
-        space_shape(space)
-    }
-
     /// Whether a live dataspace is `H5S_SCALAR`. `H5S_NULL` also reports rank
     /// zero, so readers must not read every empty shape as a scalar attribute.
     pub(crate) fn space_is_scalar(space: Hid) -> bool {
@@ -1643,10 +1506,7 @@ pub(crate) mod hdf5 {
         hdf5_metno::sync::sync(|| {
             // SAFETY: the global dataset-transfer property-list class is live.
             unsafe {
-                let id = h5::h5p::H5Pcreate(*hdf5_metno::globals::H5P_DATASET_XFER);
-                if hdf5_invalid(id) {
-                    return Err(id as i32);
-                }
+                let id = owned(h5::h5p::H5Pcreate(*hdf5_metno::globals::H5P_DATASET_XFER))?;
                 let mode_id = id;
                 #[cfg(test)]
                 let mode_id = if FAIL_XFER_MODE.with(std::cell::Cell::get) {
@@ -1755,11 +1615,14 @@ pub(crate) mod hdf5 {
                     use h5::h5p::H5FD_mpio_xfer_t;
                     let mut actual = H5FD_mpio_xfer_t::H5FD_MPIO_COLLECTIVE;
                     assert!(h5::h5p::H5Pget_dxpl_mpio(xfer, &mut actual) >= 0);
-                    super::record_payload(if actual == H5FD_mpio_xfer_t::H5FD_MPIO_INDEPENDENT {
-                        5
-                    } else {
-                        4
-                    });
+                    super::bump(
+                        &super::PAYLOAD_CALLS,
+                        if actual == H5FD_mpio_xfer_t::H5FD_MPIO_INDEPENDENT {
+                            5
+                        } else {
+                            4
+                        },
+                    );
                 }
                 if write {
                     h5::h5d::H5Dwrite(

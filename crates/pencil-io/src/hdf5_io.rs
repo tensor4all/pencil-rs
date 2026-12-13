@@ -1749,7 +1749,7 @@ fn read_original_name(
     let datatype = handles.datatype.expect("name datatype");
     acquire!(comm, handles, space, native::attr_space(attr), phase);
     let space = handles.space.expect("name space");
-    let shape = native::attr_shape(space);
+    let shape = native::space_shape(space);
     let size = native::type_size(datatype);
     let valid = shape.is_ok_and(|shape| shape.is_empty())
         && size.is_ok_and(|size| (1..=MAX_NAME + 1).contains(&size))
@@ -2093,7 +2093,7 @@ fn read_attr_phase(
 
     acquire!(comm, handles, space, native::attr_space(attr), phase);
     let space = handles.space.expect("attribute-space agreement");
-    let shape_result = native::attr_shape(space);
+    let shape_result = native::space_shape(space);
     if let Err(agreement) = agree_phase(comm, shape_result.is_ok(), phase) {
         return Err(attr_error(
             comm,

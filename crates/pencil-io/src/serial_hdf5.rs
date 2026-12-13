@@ -52,7 +52,7 @@ pub fn write_hdf5_serial<P: AsRef<Path>, T: IoElement>(
     hdf5_metno::sync::sync(|| {
         let datatype = datatype::<T>()?;
         let space = native(Dataspace::try_new(shape), "HDF5 serial dataspace")?;
-        let file = create_file_without_locking(path)?;
+        let file = open_file(path, true)?;
         let result = (|| {
             let group = native(file.create_group(GROUP), "HDF5 serial group")?;
             // SAFETY: live group/type/space, static NUL-terminated name, default
@@ -85,17 +85,9 @@ pub fn write_hdf5_serial<P: AsRef<Path>, T: IoElement>(
                 &permutation,
             );
             for attribute in Attribute::ALL {
-                if attribute == Attribute::ExtraShape {
-                    continue;
+                if attribute.present(extra.len()) {
+                    write_attribute(&dataset, attribute.name(), metadata.value(attribute))?;
                 }
-                write_attribute(&dataset, attribute.name(), metadata.value(attribute))?;
-            }
-            if Attribute::ExtraShape.present(extra.len()) {
-                write_attribute(
-                    &dataset,
-                    Attribute::ExtraShape.name(),
-                    metadata.value(Attribute::ExtraShape),
-                )?;
             }
             native(file.flush(), "HDF5 serial initial metadata flush")?;
             if !packed.is_empty() {
@@ -167,7 +159,7 @@ pub fn read_hdf5_serial<P: AsRef<Path>, T: IoElement>(
     let mut packed = buffer(bytes)?;
     packed.resize(bytes, 0);
     hdf5_metno::sync::sync(|| {
-        let file = open_file_without_locking(path)?;
+        let file = open_file(path, false)?;
         let result = (|| {
             let dataset = native(file.dataset(DATASET), "HDF5 serial dataset open")?;
             validate_metadata::<T>(&dataset, global_shape, extra_shape)?;
@@ -264,58 +256,48 @@ fn buffer(bytes: usize) -> Result<Vec<u8>, IoError> {
     Ok(result)
 }
 
-fn native<T>(result: hdf5_metno::Result<T>, operation: &'static str) -> Result<T, IoError> {
-    result.map_err(|_| IoError::Native {
+fn native_error(operation: &'static str) -> IoError {
+    IoError::Native {
         operation,
         code: -1,
-    })
+    }
+}
+
+fn native<T>(result: hdf5_metno::Result<T>, operation: &'static str) -> Result<T, IoError> {
+    result.map_err(|_| native_error(operation))
 }
 
 fn file_access_without_locking(operation: &'static str) -> Result<FileAccess, IoError> {
     let fapl = native(FileAccess::try_new(), operation)?;
     if unsafe { hdf5_metno_sys::h5p::H5Pset_file_locking(fapl.id(), 0, 1) } < 0 {
-        return Err(IoError::Native {
-            operation,
-            code: -1,
-        });
+        return Err(native_error(operation));
     }
     Ok(fapl)
 }
 
-fn create_file_without_locking<P: AsRef<Path>>(path: P) -> Result<File, IoError> {
-    let fapl = file_access_without_locking("HDF5 serial create")?;
-    let filename = hdf5_filename(path.as_ref()).ok_or(IoError::Native {
-        operation: "HDF5 serial create",
-        code: -1,
-    })?;
-    // SAFETY: filename is NUL-terminated, the FAPL is live, and the new ID is
-    // immediately transferred to an RAII File. H5P_DEFAULT preserves the
-    // default file-creation properties and EXCL preserves non-overwrite.
-    let file_id =
-        unsafe { h5f::H5Fcreate(filename.as_ptr(), h5f::H5F_ACC_EXCL, H5P_DEFAULT, fapl.id()) };
+fn open_file<P: AsRef<Path>>(path: P, write: bool) -> Result<File, IoError> {
+    let operation = if write {
+        "HDF5 serial create"
+    } else {
+        "HDF5 serial open"
+    };
+    let fapl = file_access_without_locking(operation)?;
+    let filename = hdf5_filename(path.as_ref()).ok_or_else(|| native_error(operation))?;
+    // SAFETY: filename is NUL-terminated, the FAPL stays live through the call,
+    // and any returned handle is immediately transferred to an RAII File.
+    // H5P_DEFAULT keeps default creation properties and EXCL prevents overwrite.
+    let file_id = unsafe {
+        if write {
+            h5f::H5Fcreate(filename.as_ptr(), h5f::H5F_ACC_EXCL, H5P_DEFAULT, fapl.id())
+        } else {
+            h5f::H5Fopen(filename.as_ptr(), h5f::H5F_ACC_RDONLY, fapl.id())
+        }
+    };
     if file_id < 0 {
-        return Err(file_open_error("HDF5 serial create"));
+        return Err(file_open_error(operation));
     }
-    // SAFETY: H5Fcreate returned a fresh file identifier with one owned ref.
-    native(
-        unsafe { hdf5_metno::from_id(file_id) },
-        "HDF5 serial create",
-    )
-}
-
-fn open_file_without_locking<P: AsRef<Path>>(path: P) -> Result<File, IoError> {
-    let fapl = file_access_without_locking("HDF5 serial open")?;
-    let filename = hdf5_filename(path.as_ref()).ok_or(IoError::Native {
-        operation: "HDF5 serial open",
-        code: -1,
-    })?;
-    // SAFETY: filename is NUL-terminated and the FAPL remains live through open.
-    let file_id = unsafe { h5f::H5Fopen(filename.as_ptr(), h5f::H5F_ACC_RDONLY, fapl.id()) };
-    if file_id < 0 {
-        return Err(file_open_error("HDF5 serial open"));
-    }
-    // SAFETY: H5Fopen returned a fresh file identifier with one owned ref.
-    native(unsafe { hdf5_metno::from_id(file_id) }, "HDF5 serial open")
+    // SAFETY: H5Fcreate/H5Fopen returned a fresh file identifier with one owned ref.
+    native(unsafe { hdf5_metno::from_id(file_id) }, operation)
 }
 
 fn hdf5_filename(path: &Path) -> Option<CString> {
@@ -324,15 +306,9 @@ fn hdf5_filename(path: &Path) -> Option<CString> {
 
 fn file_open_error(operation: &'static str) -> IoError {
     if current_error_is_file_lock() {
-        IoError::Native {
-            operation: "HDF5 serial file lock",
-            code: -1,
-        }
+        native_error("HDF5 serial file lock")
     } else {
-        IoError::Native {
-            operation,
-            code: -1,
-        }
+        native_error(operation)
     }
 }
 
