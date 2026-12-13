@@ -1305,9 +1305,9 @@ fn transfer_region_regions<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION
     }
 }
 
-#[cfg(test)]
-fn pack_source_regions<T: Copy, const N: usize>(
+fn pack_source_regions_skipping<T: Copy, const N: usize>(
     peers: &[PeerMetadata<N>],
+    skip_peer_coordinate: Option<usize>,
     layout: &LocalLayout<'_, N>,
     source_storage: &[T],
     send_buffer: &mut [T],
@@ -1317,11 +1317,31 @@ fn pack_source_regions<T: Copy, const N: usize>(
     debug_assert_eq!(send_buffer.len(), send_len);
     transfer_region_regions::<T, N, true>(
         peers,
-        None,
+        skip_peer_coordinate,
         layout,
         extra_count,
         source_storage,
         send_buffer,
+    );
+}
+
+#[cfg(test)]
+fn pack_source_regions<T: Copy, const N: usize>(
+    peers: &[PeerMetadata<N>],
+    layout: &LocalLayout<'_, N>,
+    source_storage: &[T],
+    send_buffer: &mut [T],
+    send_len: usize,
+    extra_count: usize,
+) {
+    pack_source_regions_skipping(
+        peers,
+        None,
+        layout,
+        source_storage,
+        send_buffer,
+        send_len,
+        extra_count,
     );
 }
 
@@ -1334,14 +1354,32 @@ pub(crate) fn pack_source<T: Copy, const N: usize, const M: usize>(
     send_len: usize,
     extra_count: usize,
 ) {
-    debug_assert_eq!(send_buffer.len(), send_len);
-    transfer_region_regions::<T, N, true>(
+    pack_source_regions_skipping(
         peers,
         skip_peer_coordinate,
         &LocalLayout::new(source_pencil),
-        extra_count,
         source_storage,
         send_buffer,
+        send_len,
+        extra_count,
+    );
+}
+
+fn unpack_destination_regions_skipping<T: Copy, const N: usize>(
+    peers: &[PeerMetadata<N>],
+    skip_peer_coordinate: Option<usize>,
+    layout: &LocalLayout<'_, N>,
+    destination_storage: &mut [T],
+    receive_buffer: &[T],
+    extra_count: usize,
+) {
+    transfer_region_regions::<T, N, false>(
+        peers,
+        skip_peer_coordinate,
+        layout,
+        extra_count,
+        receive_buffer,
+        destination_storage,
     );
 }
 
@@ -1353,13 +1391,13 @@ fn unpack_destination_regions<T: Copy, const N: usize>(
     receive_buffer: &[T],
     extra_count: usize,
 ) {
-    transfer_region_regions::<T, N, false>(
+    unpack_destination_regions_skipping(
         peers,
         None,
         layout,
-        extra_count,
-        receive_buffer,
         destination_storage,
+        receive_buffer,
+        extra_count,
     );
 }
 
@@ -1371,13 +1409,13 @@ pub(crate) fn unpack_destination<T: Copy, const N: usize, const M: usize>(
     receive_buffer: &[T],
     extra_count: usize,
 ) {
-    transfer_region_regions::<T, N, false>(
+    unpack_destination_regions_skipping(
         peers,
         skip_peer_coordinate,
         &LocalLayout::new(destination_pencil),
-        extra_count,
-        receive_buffer,
         destination_storage,
+        receive_buffer,
+        extra_count,
     );
 }
 

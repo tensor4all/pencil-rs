@@ -356,27 +356,25 @@ fn owned_views<'a, A, const N: usize, const M: usize>(
     Ok(views)
 }
 
-fn run_pointwise_many<A, U, const N: usize, const M: usize>(
-    inputs: &[PencilArrayView<'_, A, N, M>],
-    mut output: PencilArrayViewMut<'_, U, N, M>,
-    mut apply: impl FnMut(&mut U, &[&A]),
-) -> Result<(), MultiInputError> {
-    let (plan, input_strides) = many_plan(inputs, &output)?;
-    if plan.spatial == 0 {
-        return Ok(());
-    }
-    let mut refs = try_vec(inputs.len())?;
+fn many_scratch<'a, A, const N: usize, const M: usize>(
+    inputs: &'a [PencilArrayView<'_, A, N, M>],
+) -> Result<(Vec<&'a A>, Vec<usize>), MultiInputError> {
+    let refs = try_vec(inputs.len())?;
     let mut base_offsets = try_vec(inputs.len())?;
     base_offsets.resize(inputs.len(), 0);
-    let os = output.as_mut_slice();
-    for_each_output_point(&plan, &input_strides, &mut base_offsets, |i, k, bases| {
-        refs.clear();
-        for (input, offset) in inputs.iter().zip(bases) {
-            refs.push(&input.as_slice()[offset + k]);
-        }
-        apply(&mut os[i], &refs);
-    });
-    Ok(())
+    Ok((refs, base_offsets))
+}
+
+fn fill_refs<'a, A, const N: usize, const M: usize>(
+    refs: &mut Vec<&'a A>,
+    inputs: &'a [PencilArrayView<'_, A, N, M>],
+    bases: &[usize],
+    k: usize,
+) {
+    refs.clear();
+    for (input, offset) in inputs.iter().zip(bases) {
+        refs.push(&input.as_slice()[offset + k]);
+    }
 }
 
 /// Applies a closure to each point of a non-empty homogeneous input slice.
@@ -386,13 +384,23 @@ fn run_pointwise_many<A, U, const N: usize, const M: usize>(
 /// storage order: extra indices first, then spatial memory order.
 pub fn pointwise_many_views<A, U, F, const N: usize, const M: usize>(
     inputs: &[PencilArrayView<'_, A, N, M>],
-    output: PencilArrayViewMut<'_, U, N, M>,
+    mut output: PencilArrayViewMut<'_, U, N, M>,
     mut f: F,
 ) -> Result<(), MultiInputError>
 where
     F: FnMut(&[&A]) -> U,
 {
-    run_pointwise_many(inputs, output, |dst, refs| *dst = f(refs))
+    let (plan, input_strides) = many_plan(inputs, &output)?;
+    if plan.spatial == 0 {
+        return Ok(());
+    }
+    let (mut refs, mut base_offsets) = many_scratch(inputs)?;
+    let os = output.as_mut_slice();
+    for_each_output_point(&plan, &input_strides, &mut base_offsets, |i, k, bases| {
+        fill_refs(&mut refs, inputs, bases, k);
+        os[i] = f(&refs);
+    });
+    Ok(())
 }
 
 /// Owned-array convenience wrapper for [`pointwise_many_views`].
@@ -415,14 +423,24 @@ where
 /// partial writes in physical storage order: extra indices first, then spatial
 /// memory order.
 pub fn pointwise_many_in_place_views<A, F, const N: usize, const M: usize>(
-    left: PencilArrayViewMut<'_, A, N, M>,
+    mut left: PencilArrayViewMut<'_, A, N, M>,
     inputs: &[PencilArrayView<'_, A, N, M>],
     mut f: F,
 ) -> Result<(), MultiInputError>
 where
     F: FnMut(&A, &[&A]) -> A,
 {
-    run_pointwise_many(inputs, left, |dst, refs| *dst = f(dst, refs))
+    let (plan, input_strides) = many_plan(inputs, &left)?;
+    if plan.spatial == 0 {
+        return Ok(());
+    }
+    let (mut refs, mut base_offsets) = many_scratch(inputs)?;
+    let os = left.as_mut_slice();
+    for_each_output_point(&plan, &input_strides, &mut base_offsets, |i, k, bases| {
+        fill_refs(&mut refs, inputs, bases, k);
+        os[i] = f(&os[i], &refs);
+    });
+    Ok(())
 }
 
 /// Owned-array convenience wrapper for [`pointwise_many_in_place_views`].

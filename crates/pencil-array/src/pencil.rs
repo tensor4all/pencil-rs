@@ -187,9 +187,8 @@ impl<const N: usize, const M: usize> Pencil<N, M> {
     /// Derives a pencil with a different ordered decomposition.
     pub fn with_decomposition(&self, decomposition: [usize; M]) -> Result<Arc<Self>, PencilError> {
         self.reconfigured(PencilConfig {
-            global_shape: self.global_shape,
             decomposition,
-            permutation: self.permutation.clone(),
+            ..PencilConfig::from(self)
         })
     }
 
@@ -199,9 +198,8 @@ impl<const N: usize, const M: usize> Pencil<N, M> {
         permutation: AxisPermutation<N>,
     ) -> Result<Arc<Self>, PencilError> {
         self.reconfigured(PencilConfig {
-            global_shape: self.global_shape,
-            decomposition: std::array::from_fn(|axis| self.decomposition[axis].index()),
             permutation,
+            ..PencilConfig::from(self)
         })
     }
 
@@ -209,8 +207,7 @@ impl<const N: usize, const M: usize> Pencil<N, M> {
     pub fn with_global_shape(&self, global_shape: [usize; N]) -> Result<Arc<Self>, PencilError> {
         self.reconfigured(PencilConfig {
             global_shape,
-            decomposition: std::array::from_fn(|axis| self.decomposition[axis].index()),
-            permutation: self.permutation.clone(),
+            ..PencilConfig::from(self)
         })
     }
 

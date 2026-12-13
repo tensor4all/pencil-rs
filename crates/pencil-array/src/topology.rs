@@ -96,16 +96,8 @@ impl<const M: usize> MpiTopology<M> {
             },
         )?;
 
-        let process_grid = Self::collective_result(
-            comm,
-            (|| {
-                let mut process_grid = [0usize; M];
-                for (slot, extent) in process_grid.iter_mut().zip(dims) {
-                    *slot = usize::try_from(extent).map_err(|_| GeometryError::CountOverflow)?;
-                }
-                Ok(process_grid)
-            })(),
-        )?;
+        let process_grid =
+            Self::collective_result(comm, mpi_extents::<M>(&dims).map_err(TopologyError::from))?;
 
         Self::new(comm, process_grid)
     }
@@ -242,17 +234,8 @@ impl<const M: usize> MpiTopology<M> {
                     });
                 }
 
-                let mut process_grid = [0usize; M];
-                for (slot, extent) in process_grid.iter_mut().zip(layout.dims.iter().copied()) {
-                    *slot = usize::try_from(extent).map_err(|_| GeometryError::CountOverflow)?;
-                }
-
-                let mut local_coords = [0usize; M];
-                for (slot, coordinate) in local_coords.iter_mut().zip(layout.coords.iter().copied())
-                {
-                    *slot = usize::try_from(coordinate)
-                        .map_err(|_| TopologyError::Geometry(GeometryError::CountOverflow))?;
-                }
+                let process_grid = mpi_extents::<M>(&layout.dims)?;
+                let local_coords = mpi_extents::<M>(&layout.coords)?;
                 Ok((process_grid, local_coords))
             })(),
         )?;
@@ -311,4 +294,12 @@ impl<const M: usize> fmt::Debug for MpiTopology<M> {
             .field("size", &self.size())
             .finish_non_exhaustive()
     }
+}
+
+fn mpi_extents<const M: usize>(values: &[i32]) -> Result<[usize; M], GeometryError> {
+    let mut out = [0usize; M];
+    for (slot, &value) in out.iter_mut().zip(values) {
+        *slot = usize::try_from(value).map_err(|_| GeometryError::CountOverflow)?;
+    }
+    Ok(out)
 }

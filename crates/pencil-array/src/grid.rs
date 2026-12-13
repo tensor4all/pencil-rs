@@ -1,6 +1,6 @@
 use std::{iter::FusedIterator, ops::Range};
 
-use crate::{LocalGridError, Pencil, checked::checked_product};
+use crate::{LocalGridError, Pencil};
 
 /// Borrowed global coordinate axes for one pencil's local spatial domain.
 ///
@@ -44,11 +44,7 @@ impl<'a, C, const N: usize> LocalGrid<'a, C, N> {
 
         let logical_shape = pencil.local_shape_logical();
         let memory_shape = pencil.local_shape_memory();
-        let len = checked_product(&logical_shape).map_err(|_| LocalGridError::SizeOverflow)?;
-        let memory_len =
-            checked_product(&memory_shape).map_err(|_| LocalGridError::SizeOverflow)?;
-        debug_assert_eq!(len, memory_len);
-        debug_assert_eq!(len, pencil.local_len());
+        let len = pencil.local_len();
 
         let axes = std::array::from_fn(|axis| {
             let range: Range<usize> = pencil.local_ranges()[axis].clone();
@@ -56,11 +52,7 @@ impl<'a, C, const N: usize> LocalGrid<'a, C, N> {
                 .get(range)
                 .expect("validated global coordinate axes cover the pencil ranges")
         });
-        let axes_in_memory_order = pencil.permutation().axes();
-        let mut logical_to_memory = [0; N];
-        for (memory_position, axis) in axes_in_memory_order.iter().copied().enumerate() {
-            logical_to_memory[axis.index()] = memory_position;
-        }
+        let logical_to_memory = *pencil.permutation().logical_to_memory();
 
         Ok(Self {
             axes,

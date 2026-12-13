@@ -1,4 +1,4 @@
-use crate::{AxisError, SpatialAxis};
+use crate::{AxisError, SpatialAxis, axis::validated_axes};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// An ordered mapping from topology axes to distributed spatial axes.
@@ -15,25 +15,8 @@ impl<const N: usize, const M: usize> Decomposition<N, M> {
                 topology_dimensions: M,
             });
         }
-
-        let mut seen = [false; N];
-        for &axis in &axes {
-            if axis >= N {
-                return Err(AxisError::OutOfBounds {
-                    axis,
-                    dimensions: N,
-                });
-            }
-            if seen[axis] {
-                return Err(AxisError::Duplicate { axis });
-            }
-            seen[axis] = true;
-        }
-
         Ok(Self {
-            axes: std::array::from_fn(|index| {
-                SpatialAxis::new::<N>(axes[index]).expect("axis was validated")
-            }),
+            axes: validated_axes::<N, M>(axes)?,
         })
     }
 
@@ -53,23 +36,27 @@ impl<const N: usize, const M: usize> Decomposition<N, M> {
     ///
     /// Undistributed spatial axes receive coordinate zero.
     pub fn complete_process_coords(&self, process_coords: [usize; M]) -> [usize; N] {
-        let mut completed = [0; N];
-        for (axis, coordinate) in self.axes.iter().copied().zip(process_coords) {
-            completed[axis.index()] = coordinate;
-        }
-        completed
+        complete_axes(self.axes.map(SpatialAxis::index), process_coords, 0)
     }
 }
 
-pub(crate) fn complete_dims<const N: usize, const M: usize>(
+fn complete_axes<const N: usize, const M: usize>(
     axes: [usize; M],
     values: [usize; M],
+    default: usize,
 ) -> [usize; N] {
-    let mut completed = [1; N];
+    let mut completed = [default; N];
     for (axis, value) in axes.into_iter().zip(values) {
         completed[axis] = value;
     }
     completed
+}
+
+fn complete_dims<const N: usize, const M: usize>(
+    axes: [usize; M],
+    values: [usize; M],
+) -> [usize; N] {
+    complete_axes(axes, values, 1)
 }
 
 #[cfg(test)]

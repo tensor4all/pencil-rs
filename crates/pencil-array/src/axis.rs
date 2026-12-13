@@ -33,27 +33,31 @@ pub struct AxisPermutation<const N: usize> {
     logical_to_memory: [usize; N],
 }
 
+pub(crate) fn validated_axes<const N: usize, const K: usize>(
+    axes: [usize; K],
+) -> Result<[SpatialAxis; K], AxisError> {
+    let mut seen = [false; N];
+    for &axis in &axes {
+        if axis >= N {
+            return Err(AxisError::OutOfBounds {
+                axis,
+                dimensions: N,
+            });
+        }
+        if seen[axis] {
+            return Err(AxisError::Duplicate { axis });
+        }
+        seen[axis] = true;
+    }
+    Ok(std::array::from_fn(|position| SpatialAxis(axes[position])))
+}
+
 impl<const N: usize> AxisPermutation<N> {
     /// Creates a permutation from logical-axis indices in memory order.
     ///
     /// Duplicate indices and indices outside `0..N` are rejected.
     pub fn new(axes: [usize; N]) -> Result<Self, AxisError> {
-        let mut seen = [false; N];
-
-        for &axis in &axes {
-            if axis >= N {
-                return Err(AxisError::OutOfBounds {
-                    axis,
-                    dimensions: N,
-                });
-            }
-            if seen[axis] {
-                return Err(AxisError::Duplicate { axis });
-            }
-            seen[axis] = true;
-        }
-
-        let axes_in_memory_order = std::array::from_fn(|position| SpatialAxis(axes[position]));
+        let axes_in_memory_order = validated_axes::<N, N>(axes)?;
         let mut logical_to_memory = [0; N];
         for (memory_position, axis) in axes_in_memory_order.iter().copied().enumerate() {
             logical_to_memory[axis.index()] = memory_position;
@@ -76,6 +80,10 @@ impl<const N: usize> AxisPermutation<N> {
     /// Returns the logical spatial axes in memory order.
     pub fn axes(&self) -> &[SpatialAxis; N] {
         &self.axes_in_memory_order
+    }
+
+    pub(crate) fn logical_to_memory(&self) -> &[usize; N] {
+        &self.logical_to_memory
     }
 
     /// Returns the memory position of a logical axis.

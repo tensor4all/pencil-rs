@@ -818,10 +818,11 @@ where
         type_name::<(F, R)>(),
         OP_MAP_REDUCE_MANY,
     )?;
-    let (partials, mut refs) = reserve_agreed_vecs::<U, &T, _>(
+    let (partials, mut refs) = reserve_partials_and_refs::<U, T, _>(
         communicator,
-        (communicator_size(communicator)?, Some(neutral)),
-        (inputs.len(), None),
+        communicator_size(communicator)?,
+        neutral,
+        inputs.len(),
     )?;
     let mut local = neutral;
     for_each_many(inputs, &mut plan, &mut refs, |values| {
@@ -1703,6 +1704,17 @@ fn reserve_agreed_vec<T: Clone, C: CommunicatorCollectives>(
     init: Option<T>,
 ) -> Result<Vec<T>, CollectiveError> {
     reserve_agreed_vecs::<T, (), _>(communicator, (len, init), (0, None)).map(|(values, _)| values)
+}
+
+/// Reserves the rank partials and the scratch reference vector with one
+/// agreement. The partials are filled; the references keep zero length.
+fn reserve_partials_and_refs<'v, U: Clone, T, C: CommunicatorCollectives>(
+    communicator: &C,
+    size: usize,
+    neutral: U,
+    ref_count: usize,
+) -> Result<(Vec<U>, Vec<&'v T>), CollectiveError> {
+    reserve_agreed_vecs::<U, &'v T, _>(communicator, (size, Some(neutral)), (ref_count, None))
 }
 
 /// Gathers one partial per rank and folds the partials in rank order.
