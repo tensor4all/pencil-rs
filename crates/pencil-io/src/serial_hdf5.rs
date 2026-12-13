@@ -430,8 +430,18 @@ fn datatype<T: IoElement>() -> Result<Datatype, IoError> {
     Ok(datatype)
 }
 
+fn attribute_datatype() -> Result<Datatype, IoError> {
+    // v4 header attributes are always `u64`, whatever the payload scalar set is.
+    // SAFETY: `H5T_STD_U64LE` is a predefined scalar ID initialized by globals;
+    // `H5Tcopy` returns a new owned datatype for the RAII handle.
+    native(
+        unsafe { hdf5_metno::from_id(h5t::H5Tcopy(*hdf5_metno::globals::H5T_STD_U64LE)) },
+        "HDF5 serial attribute datatype",
+    )
+}
+
 fn write_attribute(dataset: &Dataset, name: &CStr, values: &[u64]) -> Result<(), IoError> {
-    let datatype = datatype::<u64>()?;
+    let datatype = attribute_datatype()?;
     let space = native(
         Dataspace::try_new([values.len()]),
         "HDF5 serial attribute space",
@@ -512,7 +522,7 @@ fn read_attribute(
     };
     if len > MAX_PROTOCOL_RANK
         || expected_len.is_some_and(|expected| len != expected)
-        || native(attribute.dtype(), "HDF5 serial attribute type")? != datatype::<u64>()?
+        || native(attribute.dtype(), "HDF5 serial attribute type")? != attribute_datatype()?
     {
         return Err(malformed());
     }
@@ -540,9 +550,15 @@ fn validate_metadata<T: IoElement>(
         )
     };
     let scalar = |attribute: Attribute| read(attribute).map(|values| values[0]);
+    let stored_type = scalar(Attribute::TypeCode)?;
+    // A retired code is intact metadata about a scalar this version no longer
+    // reads, so it is reported as unsupported before the mismatch check.
+    if crate::format::is_retired_scalar_code(stored_type) {
+        return Err(IoError::UnsupportedScalar { code: stored_type });
+    }
     if !metadata.matches(Attribute::Version, &[scalar(Attribute::Version)?])
         || !metadata.matches(Attribute::Rank, &[scalar(Attribute::Rank)?])
-        || !metadata.matches(Attribute::TypeCode, &[scalar(Attribute::TypeCode)?])
+        || !metadata.matches(Attribute::TypeCode, &[stored_type])
         || !metadata.matches(Attribute::Width, &[scalar(Attribute::Width)?])
         || !metadata.matches(Attribute::ExtraRank, &[scalar(Attribute::ExtraRank)?])
     {

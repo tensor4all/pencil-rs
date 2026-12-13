@@ -1353,6 +1353,21 @@ pub(crate) mod hdf5 {
         }
     }
 
+    /// True when `type_id` is the v4 header attribute scalar, `H5T_STD_U64LE`.
+    ///
+    /// Header attributes always store `u64` metadata, whatever the payload scalar
+    /// set is, so they never consult the payload type table.
+    pub(crate) fn header_attribute_type_matches(type_id: Hid) -> bool {
+        hdf5_metno::sync::sync(|| {
+            // SAFETY: type_id is live; every query only reads the datatype.
+            unsafe {
+                h5::h5t::H5Tget_class(type_id) == h5::h5t::H5T_class_t::H5T_INTEGER
+                    && h5::h5t::H5Tget_size(type_id) == 8
+                    && h5::h5t::H5Tequal(type_id, *hdf5_metno::globals::H5T_STD_U64LE) > 0
+            }
+        })
+    }
+
     pub(crate) fn type_matches(
         type_id: Hid,
         code: u64,

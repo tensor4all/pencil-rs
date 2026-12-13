@@ -17,72 +17,57 @@ const NAMED_CATALOG_OP: u64 = 0x402;
 const HDF5_CATALOG_OP: u64 = 0x403;
 
 /// Scalar element types recorded in a dataset catalog.
+///
+/// Each discriminant is the fixed v4 on-disk type code, so `code` is never
+/// restated and a type that is not on disk cannot be constructed here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ScalarType {
-    /// Signed 8-bit integer.
-    I8,
-    /// Unsigned 8-bit integer.
-    U8,
-    /// Signed 16-bit integer.
-    I16,
-    /// Unsigned 16-bit integer.
-    U16,
     /// Signed 32-bit integer.
-    I32,
-    /// Unsigned 32-bit integer.
-    U32,
+    I32 = 5,
     /// Signed 64-bit integer.
-    I64,
-    /// Unsigned 64-bit integer.
-    U64,
+    I64 = 7,
     /// 32-bit floating point.
-    F32,
+    F32 = 9,
     /// 64-bit floating point.
-    F64,
+    F64 = 10,
     /// Complex number with 32-bit floating-point components.
-    ComplexF32,
+    ComplexF32 = 11,
     /// Complex number with 64-bit floating-point components.
-    ComplexF64,
+    ComplexF64 = 12,
 }
 impl ScalarType {
-    /// The shared code/width table row of this scalar type; the variant order
-    /// matches the table so code and width are never restated here.
+    /// Every scalar type this version reads.
+    const ALL: [Self; 6] = [
+        Self::I32,
+        Self::I64,
+        Self::F32,
+        Self::F64,
+        Self::ComplexF32,
+        Self::ComplexF64,
+    ];
+
+    /// The shared code/width table row of this scalar type; code and width are
+    /// never restated here.
     fn shape(self) -> &'static crate::format::ScalarShape {
-        &crate::format::SCALARS[self as usize]
+        crate::format::scalar_shape(self as u64).expect("ScalarType covers the shared table")
     }
     /// Return the stable catalog code for this scalar type.
     pub fn code(self) -> u64 {
-        self.shape().code
+        self as u64
     }
     /// Return the number of bytes occupied by one scalar value.
     pub fn width(self) -> usize {
         self.shape().width
     }
+    /// Parses one on-disk code/width pair, or `None` when this version reads
+    /// neither the code nor that width of it.
     pub(crate) fn decode(c: u64, w: u64) -> Option<Self> {
-        let shape = crate::format::scalar_shape(c)?;
-        if shape.width as u64 != w {
-            return None;
-        }
-        Self::from_index(shape.code as usize - 1)
+        Self::from_code(c).filter(|scalar| scalar.width() as u64 == w)
     }
-    /// Maps one shared-table index back to its variant.
-    fn from_index(index: usize) -> Option<Self> {
-        Some(match index {
-            0 => Self::I8,
-            1 => Self::U8,
-            2 => Self::I16,
-            3 => Self::U16,
-            4 => Self::I32,
-            5 => Self::U32,
-            6 => Self::I64,
-            7 => Self::U64,
-            8 => Self::F32,
-            9 => Self::F64,
-            10 => Self::ComplexF32,
-            11 => Self::ComplexF64,
-            _ => return None,
-        })
+    /// Maps one on-disk type code back to its variant.
+    fn from_code(code: u64) -> Option<Self> {
+        Self::ALL.into_iter().find(|scalar| scalar.code() == code)
     }
 }
 /// Metadata for one dataset returned by a catalog reader.
@@ -250,6 +235,9 @@ fn catalog_header_defect(defect: V1HeaderDefect) -> CatalogError {
         V1HeaderDefect::PayloadElements => CatalogError::Malformed("shape"),
         V1HeaderDefect::Incomplete => CatalogError::Malformed("header"),
         V1HeaderDefect::PayloadTail => CatalogError::Malformed("tail"),
+        V1HeaderDefect::UnsupportedScalar(code) => {
+            CatalogError::Io(IoError::UnsupportedScalar { code })
+        }
         V1HeaderDefect::Invalid(reason) => CatalogError::Malformed(match reason {
             "rank bound" | "header length" | "header dimensions" => "header bounds",
             "type descriptor" => "type",

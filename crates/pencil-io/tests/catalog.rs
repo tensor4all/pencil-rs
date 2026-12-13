@@ -5,12 +5,10 @@ use mpi::traits::Communicator;
 use num_complex::{Complex32, Complex64};
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_io::{
-    CatalogError, IoError, read_mpi, read_mpi_catalog, read_mpi_named, read_mpi_named_catalog,
+    CatalogError, IoError, NamedIoError, append_mpi_named, read_mpi, read_mpi_catalog,
+    read_mpi_named, read_mpi_named_catalog, write_mpi, write_mpi_named,
 };
-use pencil_io::{
-    MpiFileSession, MpiIoOptions, ScalarType, append_mpi_named, write_mpi, write_mpi_collection,
-    write_mpi_named,
-};
+use pencil_io::{MpiFileSession, MpiIoOptions, MpiSessionError, ScalarType, write_mpi_collection};
 
 mod support;
 use support::{cleanup_owned_temp_dir, owned_temp_dir, root_status};
@@ -157,8 +155,8 @@ fn native_rank_fixture(n: usize, er: usize) -> Vec<u8> {
     bytes
 }
 
-fn named_fixture(code: u64, width: usize) -> Vec<u8> {
-    let name = b"scalar";
+/// One committed named v4 record with global `[4, 5]` and extra `[3, 2]`.
+fn named_record(name: &[u8], code: u64, width: usize) -> Vec<u8> {
     let mut meta = Vec::new();
     for x in [2u64, 2, 4, 5, 3, 2] {
         meta.extend_from_slice(&x.to_le_bytes());
@@ -166,10 +164,6 @@ fn named_fixture(code: u64, width: usize) -> Vec<u8> {
     let payload = 4 * 5 * 3 * 2 * width;
     let total = 72 + name.len() + meta.len() + payload + 8;
     let mut out = Vec::new();
-    out.extend_from_slice(b"PIONAM04");
-    for x in [4u64, 32, 0] {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
     out.extend_from_slice(b"PIOREC04");
     for x in [
         4,
@@ -188,6 +182,23 @@ fn named_fixture(code: u64, width: usize) -> Vec<u8> {
     out.extend(vec![0; payload]);
     out.extend_from_slice(&0x434f_4d4d_4954_5445u64.to_le_bytes());
     out
+}
+
+/// A named v4 container holding `records` in append order.
+fn named_container(records: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PIONAM04");
+    for x in [4u64, 32, 0] {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    for record in records {
+        out.extend_from_slice(record);
+    }
+    out
+}
+
+fn named_fixture(code: u64, width: usize) -> Vec<u8> {
+    named_container(&[named_record(b"scalar", code, width)])
 }
 
 const NAMED_KEY_BYTES: usize = 1_018;
@@ -395,14 +406,8 @@ fn catalog_integration() {
 
     // Exercise every stable scalar code and width with bytes written directly.
     let scalars = [
-        (ScalarType::I8, 1, 1),
-        (ScalarType::U8, 2, 1),
-        (ScalarType::I16, 3, 2),
-        (ScalarType::U16, 4, 2),
         (ScalarType::I32, 5, 4),
-        (ScalarType::U32, 6, 4),
         (ScalarType::I64, 7, 8),
-        (ScalarType::U64, 8, 8),
         (ScalarType::F32, 9, 4),
         (ScalarType::F64, 10, 8),
         (ScalarType::ComplexF32, 11, 8),
@@ -435,6 +440,90 @@ fn catalog_integration() {
         let np = dir.join(format!("bad-scalar-{label}.named"));
         barrier_file(comm, &np, &named_fixture(code, width));
         assert!(read_mpi_named_catalog(&np, comm).is_err());
+    }
+
+    // The six retired codes stay absent from the public scalar set, so a file
+    // that stores one reports the code itself rather than a malformed tail, and
+    // the read returns before the destination is written.
+    let mut destination = array_f64(comm, [4, 5]);
+    for (code, width) in [(1u64, 1usize), (2, 1), (3, 2), (4, 2), (6, 4), (8, 8)] {
+        let vp = dir.join(format!("retired-{code}.pio"));
+        barrier_file(comm, &vp, &native_fixture(code, width));
+        let catalog = read_mpi_catalog(&vp, comm);
+        assert!(
+            matches!(
+                &catalog,
+                Err(CatalogError::Io(IoError::UnsupportedScalar { code: found })) if *found == code
+            ),
+            "retired code {code} catalog: {catalog:?}"
+        );
+        let before = destination.as_slice().to_vec();
+        let read = read_mpi(&vp, destination.view_mut());
+        assert!(
+            matches!(
+                &read,
+                Err(IoError::UnsupportedScalar { code: found }) if *found == code
+            ),
+            "retired code {code} read: {read:?}"
+        );
+        assert_eq!(destination.as_slice(), before.as_slice());
+        let np = dir.join(format!("retired-{code}.named"));
+        barrier_file(comm, &np, &named_fixture(code, width));
+        let named = read_mpi_named_catalog(&np, comm);
+        assert!(
+            matches!(
+                &named,
+                Err(CatalogError::Io(IoError::UnsupportedScalar { code: found })) if *found == code
+            ),
+            "retired code {code} named catalog: {named:?}"
+        );
+    }
+
+    // A retired record in the middle of an append container must not read as a
+    // missing name or a broken tail. The scan refuses the whole container, so
+    // even the earlier record reports the retired code.
+    let mixed = named_container(&[
+        named_record(b"first", ScalarType::F64.code(), ScalarType::F64.width()),
+        named_record(b"retired", 2, 1),
+        named_record(b"last", ScalarType::F64.code(), ScalarType::F64.width()),
+    ]);
+    let mixed_path = dir.join("mixed-retired.named");
+    barrier_file(comm, &mixed_path, &mixed);
+    for name in ["first", "retired", "last"] {
+        let before = destination.as_slice().to_vec();
+        let read = read_mpi_named(&mixed_path, name, destination.view_mut());
+        assert!(
+            matches!(
+                &read,
+                Err(NamedIoError::Io(IoError::UnsupportedScalar { code: 2 }))
+            ),
+            "mixed named read of {name}: {read:?}"
+        );
+        assert_eq!(destination.as_slice(), before.as_slice());
+    }
+    let named_catalog = read_mpi_named_catalog(&mixed_path, comm);
+    assert!(
+        matches!(
+            &named_catalog,
+            Err(CatalogError::Io(IoError::UnsupportedScalar { code: 2 }))
+        ),
+        "mixed named catalog: {named_catalog:?}"
+    );
+    {
+        // The session validates the committed prefix when it opens, so the
+        // retired code is reported there rather than as a missing name.
+        let options = MpiIoOptions::default();
+        let session = MpiFileSession::open_read(comm, &mixed_path, &options);
+        assert!(
+            matches!(
+                &session,
+                Err(MpiSessionError::Named(NamedIoError::Io(
+                    IoError::UnsupportedScalar { code: 2 }
+                )))
+            ),
+            "mixed named session open: {:?}",
+            session.as_ref().err()
+        );
     }
 
     // A writer grid may not have more axes than the spatial rank.
@@ -1239,14 +1328,8 @@ fn hdf_cases<C: Communicator>(
             comm.barrier();
         }};
     }
-    hdf_scalar!(ScalarType::I8, -1i8);
-    hdf_scalar!(ScalarType::U8, 1u8);
-    hdf_scalar!(ScalarType::I16, -1i16);
-    hdf_scalar!(ScalarType::U16, 1u16);
     hdf_scalar!(ScalarType::I32, -1i32);
-    hdf_scalar!(ScalarType::U32, 1u32);
     hdf_scalar!(ScalarType::I64, -1i64);
-    hdf_scalar!(ScalarType::U64, 1u64);
     hdf_scalar!(ScalarType::F32, 1.0f32);
     hdf_scalar!(ScalarType::F64, 1.0f64);
     hdf_scalar!(ScalarType::ComplexF32, Complex32::new(1.0, 2.0));

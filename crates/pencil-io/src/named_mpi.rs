@@ -279,6 +279,10 @@ const STATUS_INDEX_ALLOCATION: u64 = 7;
 const STATUS_CATALOG_BYTES: u64 = 8;
 const STATUS_CATALOG_ENCODING: u64 = 9;
 
+/// Status of a record whose scalar type code this version no longer reads; the
+/// low 32 bits carry the code so the failure names it.
+const STATUS_UNSUPPORTED_SCALAR: u64 = 1 << 32;
+
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScanFault {
@@ -525,7 +529,7 @@ fn scan_root(
             Some(x) => x,
             None => break,
         };
-        if accept_record(RecordFields {
+        let fields = RecordFields {
             name,
             typ,
             width,
@@ -533,9 +537,14 @@ fn scan_root(
             payload: Some(payload),
             global: &dims[..nr],
             extra: &dims[nr..],
-        })
-        .is_none()
-        {
+        };
+        if accept_record(fields).is_none() {
+            // A structurally complete record rejected only because this version
+            // no longer reads its scalar type is a named failure, not a broken
+            // tail: the payload after it is intact.
+            if crate::format::is_retired_scalar_code(typ) {
+                return Err(STATUS_UNSUPPORTED_SCALAR | typ);
+            }
             break;
         }
         let mut marker = [0u8; 8];
@@ -666,6 +675,8 @@ fn decode_catalog(bytes: &[u8], count: usize, tail: usize, size: usize) -> Optio
         for _ in 0..extra_rank {
             extra.push(usize::try_from(catalog_word(bytes, &mut at)?).ok()?);
         }
+        // A retired scalar code never reaches this decode: rank zero's scan
+        // stops the whole catalog first and that status is already agreed.
         let payload = accept_record(RecordFields {
             name,
             typ,
@@ -737,6 +748,11 @@ fn report_fields(report: &[u8; REPORT_BYTES]) -> [u64; 5] {
 }
 
 fn failure_status(status: u64) -> Option<NamedIoError> {
+    if status & STATUS_UNSUPPORTED_SCALAR == STATUS_UNSUPPORTED_SCALAR {
+        return Some(NamedIoError::Io(IoError::UnsupportedScalar {
+            code: status & u32::MAX as u64,
+        }));
+    }
     Some(match status {
         STATUS_CONTAINER_HEADER => NamedIoError::Io(IoError::InvalidFile {
             reason: "named container header",

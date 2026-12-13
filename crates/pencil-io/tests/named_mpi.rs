@@ -296,11 +296,11 @@ fn sparse_fixture(path: &Path) -> std::io::Result<()> {
         file.write_all(&word.to_le_bytes())?;
     }
     file.write_all(b"PIOREC04")?;
-    for word in [4, 5, 24, LARGE_PAYLOAD, LARGE_END - 32, 1, 1, 0] {
+    for word in [4, 5, 24, LARGE_PAYLOAD, LARGE_END - 32, 5, 4, 0] {
         file.write_all(&word.to_le_bytes())?;
     }
     file.write_all(b"large")?;
-    for word in [1u64, 0, LARGE_PAYLOAD] {
+    for word in [1u64, 0, LARGE_PAYLOAD / 4] {
         file.write_all(&word.to_le_bytes())?;
     }
     for offset in [LARGE_DATA, LARGE_DATA + LARGE_PAYLOAD / 2, LARGE_END - 16] {

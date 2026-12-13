@@ -1038,6 +1038,35 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
     ));
     world.barrier();
 
+    // A retired scalar code is intact metadata about a type this version no
+    // longer reads, so both paths name the code instead of calling the file
+    // malformed, and the destination stays untouched.
+    for code in [1u64, 2, 3, 4, 6, 8] {
+        prepare_case(&world, &baseline_path, &case_path, |case| {
+            let file = h5(File::open_rw(case))?;
+            let dataset =
+                h5(file.group("/pencil_io_v4")).and_then(|group| h5(group.dataset("data")))?;
+            replace_u64_attr(&dataset, "pencil_io_type", &[code])?;
+            h5(file.flush())?;
+            h5(file.close())
+        });
+        assert_hdf5_failure(
+            &world,
+            &case_path,
+            &mut destination,
+            |error| matches!(error, IoError::UnsupportedScalar { code: found } if *found == code),
+        );
+        let catalog = read_hdf5_catalog(&case_path, catalog_topology.communicator());
+        assert!(
+            matches!(
+                &catalog,
+                Err(CatalogError::Io(IoError::UnsupportedScalar { code: found }))
+                    if *found == code
+            ),
+            "retired catalog code {code}: {catalog:?}"
+        );
+    }
+
     // Old namespaces are strict rejections even when their dataset metadata is
     // otherwise v4-valid; the destination stays untouched.
     for (index, group) in ["pencil_io_v1", "pencil_io_v2", "pencil_io_v3"]
@@ -1324,14 +1353,8 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
             );
         };
     }
-    scalar_case!("i8.h5", i8, |x, y| (x * 100 + y) as i8);
-    scalar_case!("u8.h5", u8, |x, y| (x * 10 + y) as u8);
-    scalar_case!("i16.h5", i16, |x, y| (x * 100 + y) as i16);
-    scalar_case!("u16.h5", u16, |x, y| (x * 100 + y) as u16);
     scalar_case!("i32.h5", i32, |x, y| (x * 100 + y) as i32);
-    scalar_case!("u32.h5", u32, |x, y| (x * 100 + y) as u32);
     scalar_case!("i64.h5", i64, |x, y| (x * 100 + y) as i64);
-    scalar_case!("u64.h5", u64, |x, y| (x * 100 + y) as u64);
     scalar_case!("f32.h5", f32, |x, y| (x * 100 + y) as f32);
     scalar_case!("f64.h5", f64, |x, y| (x * 100 + y) as f64);
     scalar_case!("complex-f32.h5", Complex<f32>, |x, y| Complex::new(

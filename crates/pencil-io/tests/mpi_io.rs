@@ -565,7 +565,7 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
     });
 
     prepare_case(&world, &baseline_path, &case_path, |bytes| {
-        patch_u64(bytes, 40, 6)
+        patch_u64(bytes, 40, 9)
     });
     assert_mpi_failure(&world, &case_path, &mut destination, |error| {
         matches!(
@@ -575,6 +575,20 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
             }
         )
     });
+
+    // A retired scalar code is intact metadata about a type this version no
+    // longer reads, so it names the code instead of reporting a type mismatch.
+    for code in [1u64, 2, 3, 4, 6, 8] {
+        prepare_case(&world, &baseline_path, &case_path, |bytes| {
+            patch_u64(bytes, 40, code)
+        });
+        assert_mpi_failure(
+            &world,
+            &case_path,
+            &mut destination,
+            |error| matches!(error, IoError::UnsupportedScalar { code: found } if *found == code),
+        );
+    }
 
     // The untouched baseline remains readable after every rejected case.
     read_mpi(&baseline_path, destination.view_mut()).unwrap();
@@ -653,13 +667,8 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
             );
         };
     }
-    scalar_case!("i8.pio", i8, |x, y| (x * 100 + y) as i8);
-    scalar_case!("u8.pio", u8, |x, y| (x * 10 + y) as u8);
-    scalar_case!("i16.pio", i16, |x, y| (x * 100 + y) as i16);
-    scalar_case!("u16.pio", u16, |x, y| (x * 100 + y) as u16);
-    scalar_case!("u32.pio", u32, |x, y| (x * 100 + y) as u32);
+    scalar_case!("i32.pio", i32, |x, y| (x * 100 + y) as i32);
     scalar_case!("i64.pio", i64, |x, y| (x * 100 + y) as i64);
-    scalar_case!("u64.pio", u64, |x, y| (x * 100 + y) as u64);
     scalar_case!("f32.pio", f32, |x, y| (x * 100 + y) as f32);
     scalar_case!("f64.pio", f64, |x, y| (x * 100 + y) as f64);
     scalar_case!("complex-f32.pio", Complex<f32>, |x, y| Complex::new(
