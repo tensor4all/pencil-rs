@@ -18,8 +18,10 @@ and [.github/workflows/ci.yml](.github/workflows/ci.yml).
 - Feature/fix PRs target `dev`; `dev` reaches `main` via its own PR. Never push
   to a branch whose PR is already merged.
 - `main`'s ruleset requires six checks (`local-fft`, `rust`, `msrv`,
-  `serial-hdf5`, `downstream-communicator`, `mpi-io-openmpi4`). Do not rename or
-  remove CI jobs or alter audit scripts as a side effect of an unrelated change.
+  `serial-hdf5`, `downstream-communicator`, `mpi-io-openmpi4`). `ci.yml` defines
+  `reference-source-integrity` as the seventh job; it is not a required ruleset
+  check. Do not rename or remove CI jobs or alter audit scripts as a side effect
+  of an unrelated change.
 
 ## Verification
 
@@ -35,6 +37,9 @@ Scale checks to the change; `.github/workflows/ci.yml` and
   `mpiexec --oversubscribe -n <ranks>` with `--test-threads=1`, one integration
   test binary per `mpiexec` invocation, wrapped in `timeout`. Drop every
   topology and array before MPI finalizes.
+- Native FFTW checks need `--features system,fftw` (`fftw` alone is weak) plus
+  separately installed `f32` and `f64` runtimes: `fftw_local`,
+  `distributed_unified_fftw`, and `tools/fftw-reference/check.sh`.
 - Missing native prerequisites (MPI, HDF5, `f32`+`f64` FFTW) mean a run was not
   performed, never that it passed.
 - Report exact commands and results, plus what was not run and why. Never weaken
@@ -43,6 +48,9 @@ Scale checks to the change; `.github/workflows/ci.yml` and
 
 ## Contracts not enforced by the compiler
 
+- Every transform kernel comes from `tenferro-fft`. Do not add a local FFT
+  kernel, a second native FFTW binding, or a parallel planning path to this
+  workspace; local transforms are `tenferro-fft` APIs used directly.
 - Convert storage order at the boundary that already owns it; do not add
   conversion shims.
 - Ordinary validation errors return `Err` before payload communication while

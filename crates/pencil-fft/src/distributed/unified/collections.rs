@@ -1,7 +1,7 @@
 //! Sequential collections over the unified plan.
 //!
 //! One collection call walks the same checked single call once per member with
-//! one shared workspace. The existing legacy helpers supply the agreement and
+//! one shared workspace. The collection helpers supply the agreement and
 //! the indexed result: [`begin`] agrees the header, the plan descriptor and the
 //! run options, [`member_result`] agrees one member's preflight, and
 //! [`execute_member`] keeps the single call's own agreement and turns an
@@ -218,19 +218,25 @@ fn arm_member_failure(index: usize) {
     });
 }
 
-/// Invoked only in a fresh fault subprocess, in the `unified` mode of the
-/// existing panic entry: rank 0 alone panics inside the poison transaction of
-/// the first member's single in-place call, while its peers can still be inside
-/// that member's collective.
-#[cfg(test)]
-pub(crate) fn panic_regression(topology: &Arc<MpiTopology<1>>) {
+#[test]
+#[ignore = "collections_panic.sh launches a fresh MPI process group for each abort"]
+fn panic_regression() {
+    use crate::{DhtnOptions, R2rnOptions};
+    let universe = mpi::initialize().unwrap();
+    let world = universe.world();
+    let topology = MpiTopology::<1>::new(&world, [world.size() as usize]).unwrap();
     let communicator = topology.communicator();
-    let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
-        Pencil::new_default(Arc::clone(topology), [communicator.size() as usize * 4, 3]).unwrap(),
-        ExtraShape::scalar(),
-        &FftnOptions::default(),
-        DistributedLayout::default(),
-    )
+    let pencil =
+        Pencil::new_default(Arc::clone(&topology), [world.size() as usize * 4, 3]).unwrap();
+    let extra = ExtraShape::scalar();
+    let layout = DistributedLayout::default();
+    type Plan = MpiFftPlan<Complex<f64>, Complex<f64>, 2, 1>;
+    let plan = match std::env::var("PENCIL_COLLECTION_PANIC_SUBPROCESS").as_deref() {
+        Ok("c2c") => Plan::fftn(pencil, extra, &FftnOptions::default(), layout),
+        Ok("r2r") => Plan::r2rn(pencil, extra, &R2rnOptions::default(), layout),
+        Ok("dht") => Plan::dhtn(pencil, extra, &DhtnOptions::default(), layout),
+        _ => panic!("run via collections_panic.sh"),
+    }
     .unwrap();
     let mut arrays = (0..2)
         .map(|_| plan.allocate_in_place().unwrap())

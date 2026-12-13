@@ -1,6 +1,6 @@
 //! Finite DC and even-length Nyquist planes, checked per extra-shape batch.
 
-use crate::distributed::{AxisSelection, FftError, collective_valid, initialized_vec};
+use crate::distributed::{FftError, collective_valid, initialized_vec};
 use crate::{Complex, FftReal};
 use mpi::collective::{CommunicatorCollectives, SystemOperation};
 
@@ -150,8 +150,8 @@ impl EndpointStatistics {
                     .checked_mul(local_len)
                     .expect("validated boundary batch offset");
                 walk(&data[start..start + local_len], &mut |slot, value| {
-                    let re = <R as crate::private::Sealed>::pencil_fft_as_f64(value.re);
-                    let im = <R as crate::private::Sealed>::pencil_fft_as_f64(value.im);
+                    let re = value.re.into();
+                    let im = value.im.into();
                     if !re.is_finite() || !im.is_finite() {
                         *invalid = true;
                         return;
@@ -177,8 +177,8 @@ impl EndpointStatistics {
                     .checked_mul(local_len)
                     .expect("validated boundary batch offset");
                 walk(&data[start..start + local_len], &mut |slot, value| {
-                    let re = <R as crate::private::Sealed>::pencil_fft_as_f64(value.re);
-                    let im = <R as crate::private::Sealed>::pencil_fft_as_f64(value.im);
+                    let re = value.re.into();
+                    let im = value.im.into();
                     if !re.is_finite() || !im.is_finite() {
                         return;
                     }
@@ -370,20 +370,22 @@ pub(super) fn for_each_boundary_endpoint_ref<R: FftReal>(
 /// The absolute tolerance holds for a normalized transverse inverse; an
 /// unnormalized one scales it by the transverse length product.
 pub(super) fn endpoint_tolerances<R: FftReal>(depth: f64) -> (f64, f64) {
-    (
-        128.0 * <R as crate::private::Sealed>::pencil_fft_epsilon_f64() * depth,
-        128.0 * <R as crate::private::Sealed>::pencil_fft_min_subnormal_f64() * depth,
-    )
+    let (epsilon, smallest) = if size_of::<R>() == size_of::<f32>() {
+        (f64::from(f32::EPSILON), f64::from(f32::from_bits(1)))
+    } else {
+        (f64::EPSILON, f64::from_bits(1))
+    };
+    (128.0 * epsilon * depth, 128.0 * smallest * depth)
 }
 
 pub(super) fn normalization_depth<const N: usize>(
     shape: [usize; N],
-    selection: AxisSelection<N>,
+    selection: [bool; N],
     reduction_axis: usize,
 ) -> f64 {
     let mut depth = 1.0_f64;
     for (axis, length) in shape.into_iter().enumerate() {
-        if axis != reduction_axis && selection.contains(axis) && length > 1 {
+        if axis != reduction_axis && selection[axis] && length > 1 {
             depth += (usize::BITS - (length - 1).leading_zeros()) as f64;
         }
     }

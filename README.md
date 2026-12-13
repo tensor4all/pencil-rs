@@ -3,24 +3,16 @@
 A column-major, MPI-distributed multidimensional array foundation inspired by
 PencilArrays.jl, with a separately layered FFT implementation.
 
-The workspace contains the `pencil-array` core crate, the local FFT
-`pencil-fft` crate, the separate `pencil-io` crate, and the optional native CPU
-`pencil-fftw` adapter. `pencil-array` is
-intentionally independent of RustFFT, RealFFT, FFTW, and any FFT-specific API.
-The MPI-free `pencil-fft` path accepts flat slices and uses RustFFT for
-real-to-real transforms. `LocalR2rPlan` provides all eight
-FFTW-compatible DCT/DST-I-IV kinds for real and complex `f32`/`f64`, with
-out-of-place and in-place execution. Its `forward`/`backward` operations use
-raw unnormalized FFTW conventions, while `inverse` is normalized by the
-logical transform factor. Each line uses at most `8n` complex embedding values
-plus queried native scratch, using the existing RustFFT backend without MPI.
-`LocalDhtPlan` provides the local self-paired discrete Hartley transform for
-the same four scalar types, with the same caller-owned line/scratch and
-out-of-place/in-place conventions.
-Distributed R2R uses the same eight kinds per logical axis, with `None` identity
-stages, for real and complex `f32`/`f64` over the existing checked transports.
-`DhtPlan` provides selected-axis self-paired discrete Hartley transforms without
-exposing the legacy R2R axis-kind constructors.
+The workspace contains the `pencil-array` core crate, the FFT `pencil-fft`
+crate, and the separate `pencil-io` crate. `pencil-array` is intentionally
+independent of FFTW and any FFT-specific API. Every transform this project runs
+comes from `tenferro-fft`: local DCT/DST-I-IV and DHT on its CPU or `fftw`
+backend used directly, and distributed R2R/DHT and Fourier families through the
+unified `MpiFftPlan`. `pencil-fft` keeps the `f32`/`f64` scalar types and the
+optional MPI layer; it holds no local transform kernel and no native FFTW
+binding of its own.
+`r2rn` and `dhtn` provide the eight R2R kinds per logical axis for real and
+complex `f32`/`f64` over the existing checked transports.
 
 `Pencil` describes spatial distribution. `PencilArray` owns one layout and
 one local buffer. `ManyPencilArray` owns a buffer large enough for several
@@ -62,17 +54,16 @@ transform. A plan does not mix transform families. Allocate the workspace with
 `allocate_workspace`, or `allocate_in_place_workspace` for a carrier. Then run
 `forward_into`/`inverse_into` or `forward_in_place`/`inverse_in_place`.
 
-`pencil-fft` re-exports `FftNorm`, `FftnOptions`, `R2rNorm`, `R2rnOptions`, and
-`DhtnOptions` behind `distributed`. Axis lists index the logical spatial axes
-`0..N`. A negative value counts from `N`, an empty list selects every spatial
-axis, and extra axes are never transformed. A repeated or out-of-range axis is
+`pencil-fft` re-exports `FftNorm`, `FftnOptions`, `R2rNorm`, `R2rnOptions`,
+`DhtnOptions`, and `R2rKind` behind `distributed`. Axis lists index the logical
+spatial axes `0..N`. A negative value counts from `N`, an empty list selects
+every spatial axis, and extra axes are never transformed. A repeated or out-of-range axis is
 an error. Only `irfftn` accepts `shape`.
 
 `r2rn` and `dhtn` keep the element type. They support real and complex
 `f32`/`f64` on the CPU. `r2rn` uses one kind for all selected axes or one kind
-per listed axis in that order. Its default is DCT-II. To name other kinds,
-use `tenferro_fft::R2rKind` from the same pinned revision. The crate does not
-re-export that kind because its legacy `R2rKind` has the same name.
+per listed axis in that order. Its default is DCT-II. To name other kinds, use
+`R2rKind`, re-exported from `tenferro_fft` under `distributed`.
 `inverse_into` applies the paired kind for DCT or DST, and the same transform
 for DHT. `R2rNorm::None` (default) leaves both directions unscaled and
 `R2rNorm::Inverse` scales both by the reciprocal of the product of the logical
@@ -138,15 +129,18 @@ FFT time goes in the FFT stage's slot. The callback transport reports no
 per-phase `communication` times for that transition.
 
 The local stage folds the buffer into `[leading, line, trailing]` in column-major
-order. The FFT families warm tenferro's local kernels on plan-owned buffers.
-R2R and DHT reuse pencil-fft's CPU kernels and one set of line scratch buffers.
+order. For R2R and DHT, construction warms `r2r_into` and `dht_into` for both
+directions and the final partial batch. Each call processes up to eight lines.
+Contiguous out-of-place calls borrow the input and output directly. In-place
+or strided calls reuse two disjoint column-major buffers of at most eight lines
+each, not a second full-array buffer.
 The allocation tests compare the first and later calls with a zero-extent
 control, including at logical rank 9 and real length 1. For real length 1,
 construction first warms a length-four transform. The backend's pool does not
 retain released buffers of capacity one.
 
-`fftn`, `rfftn` and `irfftn` build the plan's own engine. `fftn_with_engine`,
-`rfftn_with_engine` and `irfftn_with_engine` take the caller's instead, as a
+All five constructors build a serial engine. Their `*_with_engine` variants
+take the caller's engine instead, as a
 `Result<CpuEngine, MpiFftError>`: pass
 `Fftw::load(planning, threads).map(|fftw| { let mut engine = CpuEngine::serial(); fftw.install(&mut engine); engine }).map_err(MpiFftError::from)`
 to run the stages on FFTW, `Ok(engine)` for an engine that is already set up.
@@ -162,21 +156,21 @@ rank whose provider load failed keeps its own `MpiFftError::Fftw` while its
 peers return `FftError::CollectivePreconditionFailed`. Pass the `Result` to the
 constructor rather than returning early on this rank. `Fftw::load` needs both
 native precisions. A requested thread count above one needs FFTW 3.3.9 or
-later with the thread runtime. Do not mix native planning through `Fftw` and
-`pencil-fftw` in one process. Run native comparisons in separate MPI processes.
-`r2rn_with_engine` and `dhtn_with_engine` reject an FFTW provider with
-`MpiFftError::Unsupported` until the R2R/DHT backend switches to tenferro.
-For native DCT, DST, and Hartley transforms use `R2rPlan` and `DhtPlan`.
+later with the thread runtime. Run native comparisons in separate MPI
+processes. `r2rn_with_engine` and `dhtn_with_engine` accept an FFTW provider on
+the same terms as the Fourier families: native DCT, DST, and Hartley stages run
+on `tenferro-fft`'s `fftw` backend.
 
-The local backend is pinned by git revision (`tenferro-fft`, `tenferro-cpu`,
-`tenferro-tensor` at `71a5317`) because the published `tenferro-fft` 0.13.0
-lacks the in-place C2C entry points and the borrowed-view 1-axis executor this
-crate needs. `pencil-fft` with `distributed` therefore cannot be published
-until tenferro 0.14 is released. The `local-fft` CI job checks three
-dependency trees: `--no-default-features` resolves neither `pencil-fftw` nor
-any `tenferro-*` package, `--features fftw` resolves `pencil-fftw` and no
-`tenferro-*`, and `--features system,fftw` resolves `tenferro-fft` with its
-`fftw` feature.
+The distributed backend is pinned by git revision (`tenferro-fft`,
+`tenferro-cpu`, `tenferro-tensor` at `71a5317`) because the published
+`tenferro-fft` 0.13.0 lacks the in-place C2C entry points, the borrowed-view
+1-axis executor, and native `fftw` R2R/DHT that this crate needs. `pencil-fft`
+with `distributed` therefore cannot be published until tenferro 0.14 is
+available; re-check that prerequisite (A4) before the first publication. The
+`local-fft` CI job checks three dependency trees: `--no-default-features`
+resolves no `tenferro-*` package and no MPI, `--features fftw` is a weak feature
+that alone resolves no `tenferro-*` package and no MPI, and
+`--features system,fftw` resolves `tenferro-fft` with its `fftw` feature.
 
 Alltoallv and point-to-point construction and execution are collective: every
 rank must use the same source communicator context, API, order, `T`, and
@@ -277,27 +271,23 @@ lists are rejected; zero-element arrays remain valid.
 
 ## Collections of separate arrays
 
-`R2rPlan` and `DhtPlan` provide `forward_many`, `inverse_many`, and
-`backward_many`, plus `*_many_in_place` for their in-place array types.
-They take standard slices of separate arrays and reuse one plan-bound workspace
-sequentially. This differs from one array with `ExtraShape` batch axes. Use
-standard Rust iterator/`Vec` allocation rather than a separate collection owner.
+`MpiFftPlan` provides `forward_many_into` and `inverse_many_into` for all five
+families, plus `forward_many_in_place` and `inverse_many_in_place` where its
+input and output types agree. Collections take standard slices of separate
+arrays and reuse one plan-bound workspace sequentially; this differs from one
+array with `ExtraShape` batch axes. Use standard Rust iterator/`Vec` allocation
+rather than a separate collection owner.
 
-A collection call collectively agrees its operation, family, count and complete
-plan/member metadata, then validates every member before executing the first.
-Empty collections are rejected collectively. Ordinary preflight failures leave
-all arrays and the workspace unchanged; a later execution error reports the
-member index through `CollectionError<E>` and does not roll back earlier members.
-An arbitrary panic during member execution is fail-stop via MPI abort, not a
-promise of cross-rank panic recovery or another potentially mismatched reduction.
-
-The unified `MpiFftPlan` has the same collection shape: `forward_many_into` and
-`inverse_many_into` for all five families, plus `forward_many_in_place` and
-`inverse_many_in_place` where its input and output types agree. It agrees its
-operation, family, count, complete plan descriptor and both run options through
-collection-only operation words, so a collection and a single call on one
-communicator are rejected instead of half executed, and it reports the
-zero-based index through `CollectionError<MpiFftError>`.
+A collection call collectively agrees its operation, family, count, complete
+plan descriptor and both run options through collection-only operation words, so
+a collection and a single call on one communicator are rejected instead of half
+executed, then validates every member before the first write. Empty collections
+are rejected collectively. Ordinary preflight failures leave all arrays and the
+workspace unchanged; a later execution error reports the zero-based member index
+through `CollectionError<MpiFftError>` and does not roll back earlier members. An
+arbitrary panic during member execution is fail-stop via MPI abort, not a
+promise of cross-rank panic recovery or another potentially mismatched
+reduction.
 
 With its default `system` feature (which enables its `mpi` API), `pencil-io` also
 provides `write_mpi_collection` / `read_mpi_collection`; their HDF5 counterparts
@@ -324,149 +314,84 @@ dataset writes are one collection.
 
 ## Migrating Fourier transforms
 
-Use `tenferro-fft` directly for local C2C, R2C, and C2R. For distributed
-transforms, replace the old per-family plans with `MpiFftPlan`. `fftn` supports
-in-place and out-of-place execution. `rfftn` and `irfftn` use separate real
-and complex arrays. Move the real axis to the end of the axis list and supply
-its original length to `irfftn`. Per-axis Fourier signs and mixed-family plans
-have no replacement. See the [migration notes](crates/pencil-fft/README.md#compatibility-notes)
+Use `tenferro-fft` directly for every local transform: C2C, R2C, C2R,
+DCT/DST-I-IV, and DHT. `LocalR2rPlan`, `LocalDhtPlan`, `R2rPlan`, `DhtPlan`,
+the `pencil-fftw` adapter, and this crate's own local kernels were removed in
+#237; `tenferro-fft` is their replacement, native `fftw` R2R/DHT included. For
+distributed transforms, replace the old per-family plans with `MpiFftPlan`.
+`fftn` supports in-place and out-of-place execution. `rfftn` and `irfftn` use
+separate real and complex arrays. Move the real axis to the end of the axis
+list and supply its original length to `irfftn`. Per-axis Fourier signs,
+mixed-family plans, `AxisSelection`, and the legacy alias names have no
+replacement. See the [migration notes](crates/pencil-fft/README.md#compatibility-notes)
 and the [MPI example](crates/pencil-fft/examples/mpi_directions.rs).
 
 ## Distributed R2R DCT/DST
 
-`R2rPlan<T, N, M>` accepts `[Option<R2rKind>; N]` in logical-axis order;
-`None` leaves its axis untouched, so only the selected axes become route
-stages, in ascending logical order, and an empty selection is a no-op. It
-preserves the original global shape and has one checked transition per stage.
-`output_pencil()` reports the actual layout rather than a fixed reversal: with
-the default `permute_dims = true` each stage moves its axis to the first
-memory position, so selected axes come first in reverse stage order, ahead of
-the unselected axes; an explicit `DistributedLayout` can retain identity memory
-order with strided line kernels. `forward`, normalized paired `inverse`, and raw paired `backward` are input-preserving and support
-real or complex `f32`/`f64`. The in-place API uses a plan-bound
-`ManyPencilArray` and tracks its state with `R2rState`. R2R descriptor agreement
-includes scalar value kind, underlying precision, all
-per-axis kind codes, and transport before local native planning or data writes.
+`r2rn` and `dhtn` on `MpiFftPlan` are the only R2R/DHT entry points. A plan
+carries one family, so a C2C/R2R or R2C/R2R mix is rejected at construction.
+`r2rn` takes `R2rnOptions`: axes index the logical spatial axes like the other
+families, and one `R2rKind` applies to every selected axis or one kind per
+listed axis in that order. `dhtn` takes `DhtnOptions` and no kind. An empty axis
+list selects every spatial axis. `shape` is `None` for both, and the element
+type is preserved. Real and complex `f32`/`f64` run on the CPU and, with
+`system,fftw`, on native FFTW.
 
-Plan construction and transform calls are collective. In-place array/workspace
-allocation and views are noncollective; callers must coordinate an allocation
-failure before the next collective call. `R2rPlan::allocate_in_place` returns
-an opaque `R2rInPlaceArray` and `allocate_in_place_workspace` returns its
-plan-bound scratch. The array exposes only `state`, `view`, and `view_mut`:
-`Input -> Poisoned -> Output` for forward and `Output -> Poisoned -> Input`
-for normalized inverse or raw backward. Initial collective preflight errors
-preserve state, data, and workspace; once execution begins, the array is
-poisoned before its first write, and any later failure or panic leaves it
-`Poisoned`, so callers reallocate it. A mutable output view may contain
-arbitrary spectral data for either reverse operation.
+`R2rNorm::None` (the default) leaves both raw directions unscaled.
+`R2rNorm::Inverse` scales both by the reciprocal of the product of the logical
+transform lengths, and the inverse direction applies the paired kind itself, so
+DCT-II inverts as DCT-III and DST-II as DST-III. DHT is self-paired. The
+per-axis length is `2(n - 1)` for DCT-I, `2(n + 1)` for DST-I, `2n` for the
+other cosine or sine kinds, and `n` for DHT. DCT-I rejects an axis of length
+one with `MpiFftError::InvalidShape`.
 
-`DhtPlan` uses `AxisSelection` instead of per-axis kinds. Duplicate and
-out-of-bounds axes are rejected. The plan visits selected axes in ascending
-order. An empty selection leaves the data and layout unchanged.
+Out-of-place runs use `forward_into`/`inverse_into` with
+`MpiFftWorkspace<T, N, M>`. Same-type plans also provide `forward_in_place`
+and `inverse_in_place` over an `MpiFftInPlaceArray` carrier on the same
+workspace rules as the Fourier families. Timing and overlap are
+`MpiFftRunOptions::timing` and `MpiFftRunOptions::overlap`; an R2R/DHT stage is
+a route stage like any other, so the shared slot, overlap and rejection rules
+apply. There is no separate R2R/DHT plan, timing, state, or overlap API, and no
+`AxisSelection`: a one-axis selection is an axis list of one.
 
-`R2rPlan` and `DhtPlan` provide `forward_with_timing`,
-`inverse_with_timing`, `backward_with_timing`, and corresponding in-place
-methods. `TransformTiming<N>` stores local-rank, fixed-size route-stage records:
-local transform time/call count, transition time/call count, and pack/unpack and
-transport wait measurements. Reports use `std::time::Instant`; there is no
-implicit global timing reduction. Alltoallv records its collective wait rather
-than inventing separate receive/send waits. A transition between route stages
-`i` and `i + 1` is assigned to slot `i`. Initial and final redistributions
-are excluded from the stage slots for these two plans.
-
-For point-to-point plans, the out-of-place `*_with_overlap` methods wait for
-receives and unpack first, execute the next local FFT while sends can still be
-outstanding, and then wait for every send. They return the additive
-`FftOverlapError<E>` rather than changing legacy error enums. Callback errors
-and panic status are agreed after requests are drained; this does not promise
-recovery from MPI failure or process loss. In-place overlap is not exposed;
-in-place profiling remains supported. Overlap on Alltoallv is rejected, and
-old, profiled and overlap calls have distinct collective operation words.
+R2R/DHT descriptor agreement includes scalar value kind, precision, every
+per-axis kind code, and transport.
 
 ## Optional native CPU FFTW backend
 
-Enable `pencil-fft/fftw` for `LocalR2rPlan::new_fftw` and `LocalDhtPlan::new_fftw`.
-Distributed `R2rPlan` and `DhtPlan` also offer `from_shape_with_fftw` and
-`with_fftw`. These plans require the exact endpoint-pencil `Arc`s returned by
-the native plan. A rebuild requires new workspaces and in-place arrays.
-Enabling the feature does not change the default provider. For `MpiFftPlan`,
-use the [engine constructors](#unified-distributed-fft-plan) instead. See the
-[`pencil-fft` crate-level compatibility and failure contract](https://docs.rs/pencil-fft/latest/pencil_fft/#distributed-compatibility-and-failure-contract).
+Enable `system,fftw` to plan and run every distributed family, R2R/DHT
+included, on native FFTW through `tenferro-fft`'s `fftw` backend. `fftw` on its
+own is a weak feature: without `system` it enables no FFTW provider, adds no
+`tenferro-*` package, and adds no MPI. Enabling the feature does not change the
+default provider; a `MpiFftPlan` uses FFTW only through its `*_with_engine`
+constructors.
 
-`PlanOptions` selects `PlanningRigor::{Estimate, Measure, Patient, Exhaustive}`
-and an optional positive `Duration` planning budget. It is FFTW's approximate
-planning limit, not a real-time deadline. Backend, precision, rigor and exact
-requested duration are agreed before native planning. `BackendInitError<E>`
-reports initialization failures without extending legacy error enums; a missing
-native library never silently falls back to RustFFT. Plan `backend_kind()` and
-option accessors expose the actual selection.
-
-The MPI-free adapter dynamically loads Linux `libfftw3.so.3` and
-`libfftw3f.so.3`, with initialized private planning buffers, separate native
-in-place/out-of-place plans, and unaligned new-array execution. R2R/DHT now use native
-`fftw[f]_plan_r2r_1d` / `execute_r2r` DCT/DST-I-IV and Hartley kernels, not
-complex FFT embeddings. Complex inputs transform their real and imaginary
-components independently. Native DCT/DST and DHT of length `n` report
-`embedding_len() = n` initialized complex elements and `scratch_len() = 0`.
-RustFFT workspace requirements are unchanged.
-
-Compatibility: native DCT/DST `embedding_len()` and too-small-buffer errors'
-`required` values now use `n`, not the historical RustFFT extension lengths.
-Old larger local buffers remain valid, with unused tails untouched; a compact
-native buffer is not sufficient for a RustFFT plan unless it meets that plan's
-getters. Distributed shared embedding lines use the maximum stage requirement,
-so they may not shrink when another stage dominates.
-No RSS reduction or speedup is promised.
-Planning/destruction are locked per precision, and the adapter resets its
-planning time limit to NO_TIMELIMIT. Uncoordinated foreign FFTW planner/state
-changes are outside its guarantee.
-
-`PlanOptions::with_threads(n)` requests a positive per-plan CPU thread count
-(default one); `requested_threads()` reports that request, not observed thread
-utilization or a speedup. Distributed descriptors include the exact count.
-Before the first coordinated stateful FFTW call, the adapter probes and, when
-available, initializes the matching pthread runtime. Base/thread libraries remain
-pinned for process lifetime. A pre-initialization load/symbol failure leaves
-serial planning and wisdom available but rejects requests above one; it is not
-silently retried after serial use. Attempted native initialization failure blocks
-further stateful calls. Successful planning resets the native count to known one,
-not an invented prior foreign setting.
-
-`PlanOptions::with_wisdom_only(true)` requests native `FFTW_WISDOM_ONLY`:
-planning fails with `NullPlan` if compatible wisdom is unavailable, rather than
-silently planning afresh. Train/import wisdom with the required precision,
-rigor, thread count and plan forms first. `with_conserve_memory(true)` requests
-native `FFTW_CONSERVE_MEMORY`, not a measured memory-reduction guarantee. Both flags
-default false; `wisdom_only()` and `conserve_memory()` report the settings.
-`R2rPlan` and `DhtPlan` agree both flags before native planning. Mandatory alignment
-safety and existing input-preservation contracts are unchanged; arbitrary unsafe
-FFTW flags are not exposed.
-
-`export_wisdom::<R>()`, `import_wisdom::<R>()`, and `forget_wisdom::<R>()` manage
-actual precision-specific native wisdom. Use ordinary file I/O to persist the
-returned string; these operations are process-local, not implicit MPI broadcasts.
-Forgetting wisdom does not invalidate existing plans. The pinned runtime keeps
-imported wisdom alive even with no live plans. Invalid imports have no rollback
-guarantee, and wisdom portability across FFTW versions, machines, flags and
-thread settings is determined by FFTW. Coordinate local errors before entering
-subsequent MPI operations.
-
-**Licensing:** this project's wrapper source remains MIT; FFTW is GPL-2.0-or-later
-or separately commercially licensed. No FFTW source or binary is vendored.
-Dynamic loading is **not** a licensing exemption; FFTW-enabled distributions
-must address the applicable terms. See [`NOTICE.md`](NOTICE.md) and
-[`crates/pencil-fftw/README.md`](crates/pencil-fftw/README.md).
+`Fftw::load(planning, threads)` loads both native precisions up front and
+returns an installable provider; `Fftw` and `FftwPlanning` are re-exported
+behind `distributed,fftw`. `FftwPlanning` keeps `Estimate` and `Measure`. The
+retired `pencil-fftw` options have no replacement: `Patient`/`Exhaustive` rigor,
+wisdom import/export/forget, `wisdom_only`, a planning time limit,
+`conserve_memory`, and `runtime_version` are gone. A requested thread count above
+one needs FFTW 3.3.9 or later with its thread runtime, and both the `f32` and
+`f64` runtime libraries must be installed whether or not both precisions are
+used. A load or planning failure is an error, never a silent CPU fallback.
 
 Native tests are explicitly opt-in and fail if the runtime is unavailable:
 
 ```bash
-cargo test -p pencil-fftw -- --ignored
-cargo test -p pencil-fft --features fftw --test fftw_local -- --ignored
-cargo test -p pencil-fft --features fftw --lib native_r2r_oracles_and_workspace_contracts -- --ignored
-cargo test -p pencil-fft --features fftw --lib native_dht_oracles_and_workspace_contracts -- --ignored
+cargo test -p pencil-fft --features system,fftw --test fftw_local -- --ignored --test-threads=1
 PENCIL_FFT_BACKEND=fftw tools/fftw-reference/check.sh
 PENCIL_FFT_BACKEND=fftw PENCIL_FFT_THREADS=2 tools/fftw-reference/check.sh
 ```
+
+`fftw_local` covers the local DCT/DST/DHT entry points through `tenferro-fft`
+itself, so it exercises the same backend that the distributed native stages
+use.
+
+**Licensing:** this project's source remains MIT; FFTW is GPL-2.0-or-later or
+separately commercially licensed. No FFTW source or binary is vendored.
+Dynamic loading is **not** a licensing exemption; FFTW-enabled distributions
+must address the applicable terms. See [`NOTICE.md`](NOTICE.md).
 
 ## Local Julia/FFTW reference validation
 
@@ -802,6 +727,9 @@ The build uses `rsmpi-rt` 0.9.0 with its `system` backend (see below) and native
 - `mpicc` and `mpiexec` available on `PATH`
 - libclang and its C development headers, required by bindgen while building
   the MPI bindings
+- Separately installed `f32` and `f64` FFTW runtime libraries for
+  `system,fftw`; plans that ask for more than one thread also need FFTW 3.3.9 or
+  later with its thread runtime
 
 ### Open MPI 4.1.6 collective-write data loss
 
@@ -903,13 +831,12 @@ set -euo pipefail
 cargo fmt --all -- --check
 cargo test -p pencil-fft --no-default-features --locked
 # Match package names and the comma-separated `{f}` tokens, not substrings.
-forbidden_local='(^|[[:space:]])(mpi|rsmpi-rt|pencil-array|pencil-fftw|tenferro(-[a-z0-9_-]+)?)([[:space:]]|$)'
-forbidden_native='(^|[[:space:]])(mpi|rsmpi-rt|pencil-array|tenferro(-[a-z0-9_-]+)?)([[:space:]]|$)'
+# `fftw` is weak: without `system` it adds no tenferro backend and no MPI.
+forbidden_local='(^|[[:space:]])(mpi|rsmpi-rt|pencil-array|tenferro(-[a-z0-9_-]+)?)([[:space:]]|$)'
 cargo tree -p pencil-fft --no-default-features --edges normal --locked > /tmp/pencil-fft-local-tree.txt
 if grep -Eq "$forbidden_local" /tmp/pencil-fft-local-tree.txt; then exit 1; fi
 cargo tree -p pencil-fft --features fftw --edges normal --locked > /tmp/pencil-fft-native-tree.txt
-if grep -Eq "$forbidden_native" /tmp/pencil-fft-native-tree.txt; then exit 1; fi
-if ! grep -Eq '(^|[[:space:]])pencil-fftw([[:space:]]|$)' /tmp/pencil-fft-native-tree.txt; then exit 1; fi
+if grep -Eq "$forbidden_local" /tmp/pencil-fft-native-tree.txt; then exit 1; fi
 cargo tree -p pencil-fft --features system,fftw -e features --locked --prefix none --format '{p} [{f}]' \
   > /tmp/pencil-fft-distributed-tree.txt
 if ! grep -Eq '^tenferro-fft .*\[([^][,]+,)*[[:blank:]]*fftw[[:blank:]]*(,[^][,]+)*\]([[:blank:]]+\(\*\))?$' /tmp/pencil-fft-distributed-tree.txt; then exit 1; fi
@@ -918,7 +845,6 @@ cargo clippy -p pencil-fft --features system --all-targets --locked -- -D warnin
 cargo test --workspace --lib --locked
 cargo check -p pencil-fft --features system --all-targets --locked
 cargo test -p pencil-fft --features system --lib --locked
-cargo test -p pencil-fft --features system --lib distributed::r2r::tests::in_place_error_panic_backend_and_short_workspace_poison_contracts --locked -- --ignored --exact --nocapture --test-threads=1
 for n in 1 4 6; do
   timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
     cargo test -p pencil-fft --features system --lib --locked \
@@ -955,7 +881,7 @@ cargo test -p pencil-fft --features system --doc --locked -- --show-output
 # One test binary per MPI launch, with a single MPI initialization per rank.
 for n in 1 4 6; do
   for suite in distributed_unified_c2c distributed_unified_real distributed_unified_no_alloc \
-      distributed_r2r r2r_timing_overlap collections; do
+      distributed_r2r collections; do
     timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
       cargo test -p pencil-fft --features system --test "$suite" \
         --locked -- --nocapture --test-threads=1 || exit 1
@@ -969,6 +895,10 @@ for n in 1 4 6; do
     cargo test -p pencil-fft --features system,fftw --test distributed_unified_fftw \
       --locked -- --exact --ignored --nocapture --test-threads=1 || exit 1
 done
+# Native FFTW local transforms run through tenferro directly; both precisions
+# and the thread runtime must be installed.
+cargo test -p pencil-fft --features system,fftw --test fftw_local --locked \
+  -- --ignored --test-threads=1
 ```
 
 `main` is protected by a GitHub ruleset. The ruleset enforces pull requests,
@@ -1025,7 +955,8 @@ The remaining changes preserve public
 signatures but change some error outcomes in `pencil-io`; the
 [`pencil-io` README](crates/pencil-io/README.md#compatibility-notes) lists them.
 
-For the local and distributed Fourier API removals in #234 and #236, see the
+For the local and distributed Fourier API removals in #234 and #236, and the
+local R2R/DHT kernel plus `pencil-fftw` retirement in #237, see the
 [`pencil-fft` migration notes](crates/pencil-fft/README.md#compatibility-notes).
 
 #198's triage expected `MpiTopology::new` and `MpiTopology::auto` to narrow from
@@ -1040,8 +971,7 @@ need a communicator that implements `CommunicatorCollectives`.
 | Package | Purpose |
 |---|---|
 | [`pencil-array`](crates/pencil-array/README.md) | MPI-distributed arrays, layouts and transposes |
-| [`pencil-fft`](crates/pencil-fft/README.md) | Local DCT, DST, and DHT, with optional distributed FFTs and native FFTW |
-| [`pencil-fftw`](crates/pencil-fftw/README.md) | Optional native FFTW adapter |
+| [`pencil-fft`](crates/pencil-fft/README.md) | Distributed FFTs and R2R/DHT over MPI for `f32`/`f64`, with optional native FFTW; local transforms come from `tenferro-fft` |
 | [`pencil-io`](crates/pencil-io/README.md) | MPI-IO by default; optional serial HDF5 without MPI or parallel HDF5 |
 
 See [RELEASING.md](RELEASING.md) for package verification, native prerequisites,

@@ -88,9 +88,10 @@ extent and true extent but cannot prove a custom typemap correct. Drop the plan
 before MPI finalization. MPI failures, process loss, and arbitrary panics do not
 guarantee recovery.
 
-For local DCT, DST, and Hartley transforms, `pencil-fft` uses MPI-free RustFFT by default; its
-`distributed` feature adds this crate, and native FFTW is a separate opt-in.
-For collective storage, use `pencil-io`.
+For local DCT, DST, and Hartley transforms, use `tenferro-fft` directly; it
+needs no MPI. `pencil-fft`'s `distributed` feature adds this crate and
+`tenferro-fft`, and its `fftw` feature is a separate native opt-in that only
+takes effect with `system`. For collective storage, use `pencil-io`.
 
 Source license: MIT; see LICENSE and NOTICE.md for attribution and the separate
 licensing obligations of the optional native FFTW runtime. No Julia runtime or

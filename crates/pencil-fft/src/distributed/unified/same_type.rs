@@ -6,7 +6,7 @@ use super::{
     validate_transpose_lengths, write_stage_and_commit_layout,
 };
 use crate::distributed::CollectionError;
-use crate::{Complex, FftReal, R2rScalar, r2r::r2r_zero};
+use crate::{Complex, FftReal, R2rScalar};
 use mpi::datatype::Equivalence;
 use pencil_array::{ManyPencilArray, PencilArray, TransposeWorkspace};
 use std::sync::Arc;
@@ -30,12 +30,10 @@ where
     Complex<R>: TensorScalar,
 {
     let stage = &core.stages[index];
-    let fft = core.fft();
+    let norm = core.fft_norm();
     match buffers {
-        StageBuffers::Split(src, dst) => {
-            stage_into(&fft.exec, stage, direction, fft.norm, src, dst)
-        }
-        StageBuffers::InPlace(data) => stage_in_place(&fft.exec, stage, direction, fft.norm, data),
+        StageBuffers::Split(src, dst) => stage_into(&core.exec, stage, direction, norm, src, dst),
+        StageBuffers::InPlace(data) => stage_in_place(&core.exec, stage, direction, norm, data),
     }
 }
 
@@ -89,7 +87,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
             self.core.pencils()?,
             0,
             self.core.extra_shape.clone(),
-            r2r_zero::<T>(),
+            T::zero(),
         )
         .map_err(map_array)?;
         self.workspace(Some(intermediate))
@@ -119,8 +117,8 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
             core: Arc::clone(&self.core),
             intermediate,
             transpose: TransposeWorkspace::from_vecs(
-                initialized_vec(self.core.transpose_send_len, r2r_zero::<T>())?,
-                initialized_vec(self.core.transpose_receive_len, r2r_zero::<T>())?,
+                initialized_vec(self.core.transpose_send_len, T::zero())?,
+                initialized_vec(self.core.transpose_receive_len, T::zero())?,
             ),
             staging: None,
             spectrum: None,
@@ -140,7 +138,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
             self.core.pencils()?,
             0,
             self.core.extra_shape.clone(),
-            r2r_zero::<T>(),
+            T::zero(),
         )
         .map_err(map_array)?;
         Ok(MpiFftInPlaceArray {
@@ -164,7 +162,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     /// `MpiFftRunOptions::overlap` on a route whose transitions are not
     /// point-to-point; [`MpiFftRunOptions::timing`] is reported in the returned
     /// [`MpiFftRunReport`]. A local stage that fails returns that rank's own
-    /// [`MpiFftError::Backend`], [`MpiFftError::LocalR2r`], or [`FftError`].
+    /// [`MpiFftError::Backend`] or [`FftError`].
     /// Every other rank returns [`FftError::CollectivePreconditionFailed`],
     /// and `dst` is unspecified on
     /// every rank. A transition failure is agreed by the transport, so every

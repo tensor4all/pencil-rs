@@ -306,7 +306,7 @@ run_reference() {
     local matrix=$4 expected
     case $matrix in
         fftw_fourier_reference_matrix) expected='fixtures=32 transport_runs=232' ;;
-        fftw_reference_matrix) expected='fixtures=40 transport_runs=240' ;;
+        fftw_reference_matrix) expected='fixtures=32 transport_runs=176' ;;
         *) return 2 ;;
     esac
     reference_status=0
@@ -480,6 +480,6 @@ command -v sha256sum >/dev/null 2>&1 || {
     exit 1
 }
 printf '\n== fixture evidence before temporary cleanup ==\n'
-printf 'PENCIL_FFTW_REFERENCE_EVIDENCE base_fixtures=%s direction_fixtures=%s executed_fixtures=72 transport_runs_per_rank_count=472\n' \
+printf 'PENCIL_FFTW_REFERENCE_EVIDENCE base_fixtures=%s direction_fixtures=%s executed_fixtures=64 transport_runs_per_rank_count=408\n' \
     "${#fixture_files[@]}" "${#direction_files[@]}"
 sha256sum -- "${fixture_files[@]}" "${direction_files[@]}"

@@ -35,7 +35,7 @@ focus=${foci[$(((day / 4) % 3))]}
 
 case "$range" in
   array) scope='crates/pencil-array/src' ;;
-  fft-local) scope='crates/pencil-fft/src（distributed.rs と distributed/ を除く）, crates/pencil-fftw/src' ;;
+  fft-local) scope='crates/pencil-fft/src/lib.rs, crates/pencil-fft/src/distributed/unified/r2r_stage.rs, crates/pencil-fft/tests/fftw_local.rs' ;;
   fft-distributed) scope='crates/pencil-fft/src/distributed.rs, crates/pencil-fft/src/distributed/' ;;
   io) scope='crates/pencil-io/src' ;;
 esac

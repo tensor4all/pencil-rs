@@ -136,7 +136,8 @@ change these error and acceptance outcomes:
 There is no `CHANGELOG` in this repository; the audit worklog is the migration
 record.
 
-No Julia, FFTW, or GPU is required. If transforms are also needed, `pencil-fft`
-uses MPI-free RustFFT for local real-to-real transforms, with distributed and native FFTW paths
-separately opt-in. Source license: MIT; see LICENSE and NOTICE.md for attribution
-and the distinct optional FFTW licensing obligations.
+No Julia, FFTW, or GPU is required. If transforms are also needed, use
+`tenferro-fft` directly for local real-to-real transforms and `pencil-fft` for
+the distributed and native FFTW paths. Source license: MIT; see LICENSE and
+NOTICE.md for attribution and the distinct optional FFTW licensing
+obligations.

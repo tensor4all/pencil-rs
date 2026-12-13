@@ -36,8 +36,8 @@ use super::{
 };
 use crate::distributed::CollectionError;
 use crate::distributed::{
-    AxisSelection, DistributedLayout, FftError, Transition, agree_result, collective_valid,
-    initialized_vec, registered_pencils, zero_complex,
+    DistributedLayout, FftError, Transition, agree_result, collective_valid, initialized_vec,
+    registered_pencils, zero_complex,
 };
 use crate::{Complex, FftReal};
 
@@ -102,9 +102,8 @@ pub(super) fn prepare_boundary<R: FftReal, const N: usize, const M: usize>(
     // absolute bound grow with the transverse depth, and the absolute bound
     // follows the actual normalization of the transverse inverse stages.
     let shape = *pencil.global_shape();
-    let selection = AxisSelection { mask };
     let (relative, inverse_absolute) =
-        endpoint_tolerances::<R>(normalization_depth(shape, selection, axis));
+        endpoint_tolerances::<R>(normalization_depth(shape, mask, axis));
     let transverse = (0..N)
         .filter(|&other| other != axis && mask[other])
         .map(|other| shape[other] as f64)
@@ -401,9 +400,8 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             .expect("the agreed out-of-place preflight requires an intermediate");
         let boundary = &self.stages[0];
         let last = self.stages.len() - 1;
-        let fft = self.fft();
-        let exec = &fft.exec;
-        let norm = fft.norm;
+        let exec = &self.exec;
+        let norm = self.fft_norm();
         // An R2C route with transverse axes ends in a complex stage, so the
         // boundary writes through the intermediate and commits its complex
         // layout. The commit failure is recorded rather than raised here, so
@@ -502,9 +500,8 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let spectrum = spectrum
             .as_mut()
             .expect("the agreed real preflight requires the spectrum statistics");
-        let fft = self.fft();
-        let exec = &fft.exec;
-        let norm = fft.norm;
+        let exec = &self.exec;
+        let norm = self.fft_norm();
         let last = self.stages.len() - 1;
         if last > 0 {
             let stage = &self.stages[last];
@@ -564,10 +561,10 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         match staging.as_mut() {
             None => outcome.stage(0, || {
                 boundary_irfft(
-                    &self.fft().exec,
+                    &self.exec,
                     real,
                     boundary,
-                    self.fft().norm,
+                    self.fft_norm(),
                     source,
                     dst.as_mut_slice(),
                 )
@@ -579,10 +576,10 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                         &real.pencil,
                         |target| {
                             boundary_irfft(
-                                &self.fft().exec,
+                                &self.exec,
                                 real,
                                 boundary,
-                                self.fft().norm,
+                                self.fft_norm(),
                                 source,
                                 target,
                             )
@@ -627,9 +624,8 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let spectrum = spectrum
             .as_mut()
             .expect("the agreed real preflight requires the spectrum statistics");
-        let fft = self.fft();
-        let exec = &fft.exec;
-        let norm = fft.norm;
+        let exec = &self.exec;
+        let norm = self.fft_norm();
         let last = self.stages.len() - 1;
         outcome.local(|| copy_into(intermediate, &self.stages[0].input, src.as_slice()));
         if last > 0 {
@@ -676,10 +672,10 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let source = data.expect("the agreed spectrum check read the boundary view");
         outcome.stage(last, || {
             boundary_irfft(
-                &self.fft().exec,
+                &self.exec,
                 real,
                 &self.stages[last],
-                self.fft().norm,
+                self.fft_norm(),
                 source,
                 dst.as_mut_slice(),
             )
@@ -708,9 +704,8 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let intermediate = intermediate
             .as_mut()
             .expect("the agreed out-of-place preflight requires an intermediate");
-        let fft = self.fft();
-        let exec = &fft.exec;
-        let norm = fft.norm;
+        let exec = &self.exec;
+        let norm = self.fft_norm();
         let last = self.stages.len() - 1;
         let boundary = &self.stages[last];
         outcome.stage(last, || {

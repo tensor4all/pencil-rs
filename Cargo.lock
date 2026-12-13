@@ -956,26 +956,13 @@ dependencies = [
 name = "pencil-fft"
 version = "0.1.0"
 dependencies = [
- "bytemuck",
  "num-complex",
+ "num-traits",
  "pencil-array",
- "pencil-fftw",
  "rsmpi-rt",
- "rustfft",
  "tenferro-cpu",
  "tenferro-fft",
  "tenferro-tensor",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "pencil-fftw"
-version = "0.1.0"
-dependencies = [
- "libloading",
- "num-complex",
- "realfft",
- "rustfft",
  "thiserror 2.0.20",
 ]
 

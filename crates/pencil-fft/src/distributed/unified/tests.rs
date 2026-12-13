@@ -165,7 +165,6 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         // above the backend's 100 MiB default is never dropped on release.
         assert_eq!(
             plan.core
-                .fft()
                 .exec
                 .with(|_, engine| engine.buffer_pool_limit_bytes()),
             usize::MAX,
@@ -357,6 +356,7 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         }
 
         real_local_failures_are_agreed(&topology, rank);
+        real_same_failures_are_agreed(&topology, rank);
         collections_are_indexed(&topology, rank, ranks);
         overlap_runs_the_next_stage_inside_the_transport(&topology, rank, ranks);
     }
@@ -717,6 +717,59 @@ fn collections_are_indexed(topology: &Arc<MpiTopology<1>>, rank: i32, ranks: usi
         last_before.as_slice(),
         "a rejected collection writes nothing"
     );
+}
+
+fn real_same_failures_are_agreed(topology: &Arc<MpiTopology<1>>, rank: i32) {
+    use crate::{DhtnOptions, R2rnOptions};
+
+    let input =
+        Pencil::new_default(Arc::clone(topology), [4, 3 * topology.process_grid()[0]]).unwrap();
+    let extra = ExtraShape::scalar();
+    let layout = DistributedLayout {
+        transpose_method: TransposeMethod::PointToPoint,
+        permute_dims: false,
+    };
+    type Plan = MpiFftPlan<f64, f64, 2, 1>;
+    let run = MpiFftRunOptions::default();
+    for plan in [
+        Plan::r2rn(
+            Arc::clone(&input),
+            extra.clone(),
+            &R2rnOptions::default(),
+            layout,
+        )
+        .unwrap(),
+        Plan::dhtn(input, extra, &DhtnOptions::default(), layout).unwrap(),
+    ] {
+        let mut ws = plan.allocate_in_place_workspace().unwrap();
+        let mut carrier = plan.allocate_in_place().unwrap();
+        if rank == 0 {
+            inject_stage_failure();
+        }
+        expect_rank_zero_failure(
+            plan.forward_in_place(&mut carrier, &mut ws, &run),
+            rank,
+            "real-same stage",
+        );
+        assert!(matches!(
+            carrier.view(),
+            Err(MpiFftError::InvalidCarrierState)
+        ));
+        let mut fresh = plan.allocate_in_place().unwrap();
+        plan.forward_in_place(&mut fresh, &mut ws, &run).unwrap();
+        if rank == 0 {
+            inject_stage_failure();
+        }
+        expect_rank_zero_failure(
+            plan.inverse_in_place(&mut fresh, &mut ws, &run),
+            rank,
+            "real-same inverse",
+        );
+        assert!(matches!(
+            fresh.view(),
+            Err(MpiFftError::InvalidCarrierState)
+        ));
+    }
 }
 
 /// Asserts the agreed outcome of a failure injected on rank 0 alone.

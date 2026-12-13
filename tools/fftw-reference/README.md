@@ -1,11 +1,13 @@
 # Local Julia/FFTW reference validation
 
-This checker compares `MpiFftPlan::fftn` and `MpiFftPlan::rfftn` with Julia's
-FFTW reference values. It also checks the separate `R2rPlan` and `DhtPlan`
-APIs. The Fourier cases use `FftNorm::Backward` for forward and normalized
-inverse values. To check raw `backward_expected` values, they run the inverse
-with `FftNorm::Forward`. The fixture's minimum selected real axis goes last
-in the `rfftn` axis list. The real transform runs out of place.
+This checker compares the Fourier, cosine, sine, and Hartley transforms of
+`MpiFftPlan` with Julia's FFTW reference values. The plan constructors are
+`fftn_with_engine`, `rfftn_with_engine`, `r2rn_with_engine`, and
+`dhtn_with_engine`. The Fourier cases use `FftNorm::Backward` for
+forward and normalized inverse values. To check raw `backward_expected`
+values, they run the inverse with `FftNorm::Forward`. The fixture's minimum
+selected real axis goes last in the `rfftn` axis list. The real transform runs
+out of place.
 
 ## Run
 
@@ -27,10 +29,10 @@ JULIA=julia MPIEXEC=mpiexec \
 The default/unset `PENCIL_FFT_BACKEND` (or explicit `rustfft`) builds
 `--features system`. Set `PENCIL_FFT_BACKEND=fftw` to build
 `--features system,fftw`. The checker launches Fourier and R2R/DHT tests
-in separate MPI processes. The former install `Fftw` on a serial `CpuEngine`.
-The latter call `with_fftw` on the `pencil-fftw` plans. Both use `Estimate`
-and require the native libraries for both precisions. A load failure fails
-the run, with no RustFFT fallback.
+in separate MPI processes. `reference_engine()` creates a serial `CpuEngine`
+for each plan. With `PENCIL_FFT_BACKEND=fftw`, the helper installs `Fftw`
+with `Estimate` planning and the requested thread count. Both native
+precisions must be available. A load failure stops the run without fallback.
 
 `PENCIL_FFT_THREADS` defaults to `1`. Use a positive decimal integer through
 `2147483647` without signs, whitespace, or leading zeros. RustFFT accepts only
@@ -93,11 +95,15 @@ with both Alltoallv and point-to-point communication.
 | Test | Fixtures | Layouts | Transport runs |
 | --- | ---: | ---: | ---: |
 | `fftw_fourier_reference_matrix` | 8 C2C and 24 R2C | 58 | 232 |
-| `fftw_reference_matrix` | 24 R2R and 16 DHT | 60 | 240 |
+| `fftw_reference_matrix` | 20 R2R and 12 DHT | 44 | 176 |
 
-The other 24 fixtures are parser inputs only. They cover 22 mixed transforms
-and two C2C identities with an empty selection. `fftn` transforms all axes
-for an empty axis list. Mixed plans and per-axis signs have no replacement.
+The other 32 fixtures are parser inputs only. They cover 22 mixed transforms,
+two C2C identities with an empty selection, and the four R2R plus four DHT
+identity files with an empty selection. `fftn`, `r2rn`, and `dhtn` transform
+all axes for an empty axis list, so those identity fixtures have no plan and
+their execution is retired; the parser still validates them. Mixed plans and
+per-axis signs have no replacement.
+
 The separate five format-2 signed-axis files also exercise only the parser,
 not MPI execution. The driver checks missing and duplicate files, invalid
 signs, and non-real inputs in the historical real fixture.
@@ -196,7 +202,11 @@ by direct unnormalized `brfft(copy(inverse_input), original_real_n, spatial_dims
 R2R uses raw `plan_r2r` plans for the forward kind and its independently planned
 paired kind; normalized inverse values are the raw paired result divided by the
 logical FFTW factor (`2*(n-1)` for DCT-I, `2*(n+1)` for DST-I, otherwise `2*n`)
-for each transformed axis. R2C comparison uses its raw result directly. Real
+for each transformed axis. The Rust replay builds one `R2rNorm::None` plan for
+the raw forward and the raw backward and one `R2rNorm::Inverse` plan for the
+normalized inverse, both through `r2rn_with_engine`. A `dhtn_with_engine` plan
+is self-paired, so its raw backward is the same unscaled transform as its
+forward. R2C comparison uses its raw result directly. Real
 values are one finite number and are represented internally as a zero-imaginary
 complex value; complex values are two finite numbers. Rust derives the reduced
 output shape and topology grids and uses fixed precision-specific comparison

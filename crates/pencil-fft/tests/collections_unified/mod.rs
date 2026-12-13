@@ -1,6 +1,4 @@
-//! Unified-plan collections, driven from the same MPI process as the legacy
-//! families. Values come from the matching single call, so the collection is
-//! checked against the plan it wraps instead of a second oracle.
+//! Check collections against the matching individual calls on the same plan.
 
 use std::{mem, sync::Arc, time::Duration};
 
@@ -211,14 +209,7 @@ fn same_type_c2c(topology: &Arc<MpiTopology<1>>) {
     assert_same(&overlapped_many, &overlapped_singles);
 }
 
-fn same_type_in_place(topology: &Arc<MpiTopology<1>>) {
-    let plan = RealPlan::dhtn(
-        Pencil::new_default(Arc::clone(topology), SHAPE).unwrap(),
-        ExtraShape::scalar(),
-        &DhtnOptions::default(),
-        DistributedLayout::default(),
-    )
-    .unwrap();
+fn same_type_in_place(plan: RealPlan) {
     let mut carriers = (0..MEMBERS)
         .map(|_| plan.allocate_in_place().unwrap())
         .collect::<Vec<_>>();
@@ -244,8 +235,6 @@ fn same_type_in_place(topology: &Arc<MpiTopology<1>>) {
             single.view().unwrap().as_slice()
         );
     }
-    // DHT is self-paired, so the inverse of the collection must match the
-    // inverse of the single calls it wraps.
     for single in singles.iter_mut() {
         plan.inverse_in_place(single, &mut workspace, &run).unwrap();
     }
@@ -418,7 +407,20 @@ fn collection_errors(topology: &Arc<MpiTopology<1>>) {
 
 pub(crate) fn run(topology: &Arc<MpiTopology<1>>) {
     same_type_c2c(topology);
-    same_type_in_place(topology);
+    let input = Pencil::new_default(Arc::clone(topology), SHAPE).unwrap();
+    let layout = DistributedLayout::default();
+    same_type_in_place(
+        RealPlan::dhtn(
+            Arc::clone(&input),
+            ExtraShape::scalar(),
+            &DhtnOptions::default(),
+            layout,
+        )
+        .unwrap(),
+    );
+    same_type_in_place(
+        RealPlan::r2rn(input, ExtraShape::scalar(), &R2rnOptions::default(), layout).unwrap(),
+    );
     real_families(topology);
     collection_errors(topology);
     println!(

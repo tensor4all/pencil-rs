@@ -19,9 +19,10 @@ Reference commits used by the design:
 
 ## Optional native FFTW
 
-The new Rust `pencil-fftw` adapter source is part of this MIT-licensed project.
-It does not vendor FFTW source or binaries. The optional backend loads a separately
-installed FFTW runtime; ordinary RustFFT/RealFFT builds do not require it.
+The optional native FFTW backend is `tenferro-fft`'s `fftw` module; this
+project's own source remains MIT-licensed. Neither project vendors FFTW source or
+binaries. The optional backend loads a separately installed FFTW runtime; builds
+without the `fftw` feature do not require it.
 
 FFTW itself is distributed under the GNU General Public License, version 2 or
 (at the recipient's option) any later version. Commercial licensing is also
