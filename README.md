@@ -222,8 +222,9 @@ accept these views. This does not introduce arbitrary-stride views or an
 
 `pencil-array` provides collective `global_sum`, `global_min`, `global_max`,
 `l2_norm`, `any`, `all`, `sum_by`, and `norm_by` operations, plus root
-`gather`. Numeric reductions use the sealed `i8`-through-`u64`, `f32`/`f64`,
-and complex scalar set; integer sums are checked and floating-point NaN and
+`gather`. Numeric reductions use the sealed `i32`, `i64`, `f32`, `f64`, and
+complex scalar set, so only the four ordered reals have `global_min` and
+`global_max`; integer sums are checked and floating-point NaN and
 infinity results follow the documented IEEE policy. Methods are available on
 `PencilArray` and `PencilArrayView`; free
 functions take a validated view. `ManyPencilArray` intentionally has no direct
@@ -433,8 +434,8 @@ another dependency may also activate MPI.
 and a complete `IoElement` buffer in logical column-major
 `[spatial..., extra...]` order with the first axis fastest. Both return
 `Result<(), IoError>`. They use the same single-dataset `/pencil_io_v4/data`
-format as parallel HDF5, supporting all 12 scalar types (`i8` through `u64`,
-`f32`/`f64`, and complex `f32`/`f64`). On disk, the native HDF5 C-order
+format as parallel HDF5, supporting the six scalar types (`i32`, `i64`,
+`f32`, `f64`, and complex `f32`/`f64`). On disk, the native HDF5 C-order
 dataspace reverses every logical axis once, so the payload stays logical
 column-major while the shape attributes stay logical. Writes exclusively
 create new files without overwriting; a returned read error leaves the
@@ -669,8 +670,8 @@ for n in 1 2 4 6; do
 done
 ```
 
-The integration cases cover every supported scalar family (`i8`/`u8`,
-`i16`/`u16`, `i32`/`u32`, `i64`/`u64`, `f32`/`f64`, and complex `f32`/`f64`),
+The integration cases cover every supported scalar family (`i32`, `i64`,
+`f32`, `f64`, and complex `f32`/`f64`),
 changed decompositions and permutations, committed-marker rejection, and
 empty local ranks.
 
