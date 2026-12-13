@@ -316,16 +316,18 @@ impl<'c> MpiFileSession<'c> {
         }
         reset
     }
-    fn begin_record<T: IoElement, const N: usize, const M: usize>(
+    fn begin_record<'n, T: IoElement, const N: usize, const M: usize>(
         &self,
-        name: &str,
+        name: &'n impl AsRef<str>,
         pencil: &pencil_array::Pencil<N, M>,
         extra: &[usize],
         op: u64,
-    ) -> Result<(), MpiSessionError> {
+    ) -> Result<&'n str, MpiSessionError> {
         self.begin(op)?;
+        let name = name.as_ref();
         name_bytes(self.comm, name)?;
-        self.view_preflight(pencil, extra, T::CODE, T::WIDTH, op)
+        self.view_preflight(pencil, extra, T::CODE, T::WIDTH, op)?;
+        Ok(name)
     }
 
     /// Append one uniquely named record using the existing flush/commit protocol.
@@ -336,8 +338,12 @@ impl<'c> MpiFileSession<'c> {
         name: impl AsRef<str>,
         view: PencilArrayView<'_, T, N, M>,
     ) -> Result<(), MpiSessionError> {
-        let name = name.as_ref();
-        self.begin_record::<T, N, M>(name, view.pencil(), view.extra_shape().dimensions(), WRITE)?;
+        let name = self.begin_record::<T, N, M>(
+            &name,
+            view.pencil(),
+            view.extra_shape().dimensions(),
+            WRITE,
+        )?;
         if self.readonly {
             return Err(MpiSessionError::ReadOnly);
         }
@@ -432,8 +438,12 @@ impl<'c> MpiFileSession<'c> {
         name: impl AsRef<str>,
         mut view: PencilArrayViewMut<'_, T, N, M>,
     ) -> Result<(), MpiSessionError> {
-        let name = name.as_ref();
-        self.begin_record::<T, N, M>(name, view.pencil(), view.extra_shape().dimensions(), READ)?;
+        let name = self.begin_record::<T, N, M>(
+            &name,
+            view.pencil(),
+            view.extra_shape().dimensions(),
+            READ,
+        )?;
         let comm = self.comm;
         let layout = crate::mpi_io::prepared_layout(
             comm,
