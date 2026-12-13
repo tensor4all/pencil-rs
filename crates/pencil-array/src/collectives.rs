@@ -33,8 +33,11 @@ use mpi::{
 use num_complex::{Complex32, Complex64};
 
 use crate::{
-    CollectiveError, ExtraShape, Pencil, PencilArray, PencilArrayView, checked::checked_product,
-    error::ArrayError, preflight::agree_header, transpose::collective_valid,
+    CollectiveError, ExtraShape, Pencil, PencilArray, PencilArrayView,
+    checked::checked_product,
+    error::ArrayError,
+    preflight::{agree_header, agree_preflight},
+    transpose::collective_valid,
     view::LocalArrayLayout,
 };
 
@@ -1320,20 +1323,11 @@ where
     let shape = shape?;
     let valid = a.pencil().same_layout(b.pencil())
         && a.pencil().same_layout(d.pencil())
-        && matches!(
-            c.compare(a.pencil().topology().communicator()),
-            CommunicatorRelation::Identical | CommunicatorRelation::Congruent
-        )
-        && matches!(
-            c.compare(b.pencil().topology().communicator()),
-            CommunicatorRelation::Identical | CommunicatorRelation::Congruent
-        )
-        && matches!(
-            c.compare(d.pencil().topology().communicator()),
-            CommunicatorRelation::Identical | CommunicatorRelation::Congruent
-        )
+        && is_congruent(c, a.pencil().topology().communicator())
+        && is_congruent(c, b.pencil().topology().communicator())
+        && is_congruent(c, d.pencil().topology().communicator())
         && shape.is_some();
-    if !collective_valid(c, valid) || !valid {
+    if !collective_valid(c, valid) {
         return Err(CollectiveError::CollectivePreconditionFailed);
     }
     let shape = shape.unwrap();
@@ -1343,23 +1337,13 @@ where
         d.extra_shape().dimensions(),
     ];
     let extra = extra_count(&shape).ok();
-    let empty = extra == Some(0);
     // No element is visited for an empty extra shape, so the stride products
     // may overflow without affecting the reduction.
-    let strides = if empty {
-        [Ok(Vec::new()), Ok(Vec::new()), Ok(Vec::new())]
-    } else if extra.is_some() {
-        dims.map(strides_for_dims)
-    } else {
-        [Ok(Vec::new()), Ok(Vec::new()), Ok(Vec::new())]
-    };
-    let output_strides = if empty || extra.is_none() {
-        Ok(Vec::new())
-    } else {
-        strides_for_dims(&shape)
-    };
+    let skip_strides = matches!(extra, None | Some(0));
+    let strides = dims.map(|dims| strides_or_empty(dims, skip_strides));
+    let output_strides = strides_or_empty(&shape, skip_strides);
     let ok = extra.is_some() && strides.iter().all(Result::is_ok) && output_strides.is_ok();
-    if !collective_valid(c, ok) || !ok {
+    if !collective_valid(c, ok) {
         return Err(CollectiveError::PreparationFailed);
     }
     let extra = extra.ok_or(CollectiveError::CountOverflow)?;
@@ -1388,12 +1372,31 @@ fn broadcast_shape3(
     broadcast_shape_dims(&ab, d.dimensions())
 }
 
+fn is_congruent(c: &impl Communicator, other: &impl Communicator) -> bool {
+    matches!(
+        c.compare(other),
+        CommunicatorRelation::Identical | CommunicatorRelation::Congruent
+    )
+}
+
+fn reserved_vec<T>(elements: usize) -> Result<Vec<T>, CollectiveError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(elements)
+        .map_err(|_| CollectiveError::AllocationFailed { elements })?;
+    Ok(values)
+}
+
+fn strides_or_empty(dims: &[usize], skip: bool) -> Result<Vec<usize>, CollectiveError> {
+    if skip {
+        Ok(Vec::new())
+    } else {
+        strides_for_dims(dims)
+    }
+}
+
 fn strides_for_dims(dims: &[usize]) -> Result<Vec<usize>, CollectiveError> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(dims.len())
-        .map_err(|_| CollectiveError::AllocationFailed {
-            elements: dims.len(),
-        })?;
+    let mut out = reserved_vec(dims.len())?;
     let mut stride: usize = 1;
     for &dim in dims {
         out.push(stride);
@@ -1474,12 +1477,7 @@ where
         if inputs.is_empty() {
             return Err(CollectiveError::CollectivePreconditionFailed);
         }
-        let mut lengths = Vec::new();
-        lengths
-            .try_reserve_exact(inputs.len())
-            .map_err(|_| CollectiveError::AllocationFailed {
-                elements: inputs.len(),
-            })?;
+        let mut lengths = reserved_vec(inputs.len())?;
         let mut expected = size_of::<U>()
             .checked_mul(2)
             .ok_or(CollectiveError::CountOverflow)?;
@@ -1491,10 +1489,7 @@ where
                 .ok_or(CollectiveError::CountOverflow)?;
             lengths.push(length);
         }
-        let mut descriptor = Vec::new();
-        descriptor
-            .try_reserve_exact(expected)
-            .map_err(|_| CollectiveError::AllocationFailed { elements: expected })?;
+        let mut descriptor = reserved_vec(expected)?;
         for (input, length) in inputs.iter().zip(&lengths) {
             let words = build_descriptor::<_, T, U, N, M>(input, operation, 0, callback)
                 .map_err(|_| CollectiveError::PreparationFailed)?;
@@ -1511,12 +1506,7 @@ where
         if descriptor.len() != expected {
             return Err(CollectiveError::PreparationFailed);
         }
-        let mut shape = Vec::new();
-        shape
-            .try_reserve_exact(inputs[0].extra_shape().dimensions().len())
-            .map_err(|_| CollectiveError::AllocationFailed {
-                elements: inputs[0].extra_shape().dimensions().len(),
-            })?;
+        let mut shape = reserved_vec(inputs[0].extra_shape().dimensions().len())?;
         shape.extend_from_slice(inputs[0].extra_shape().dimensions());
         for input in &inputs[1..] {
             shape = broadcast_shape_dims(&shape, input.extra_shape().dimensions())?
@@ -1526,12 +1516,7 @@ where
         let (strides, output_strides) = if extra == 0 {
             (Vec::new(), Vec::new())
         } else {
-            let mut strides = Vec::new();
-            strides.try_reserve_exact(inputs.len()).map_err(|_| {
-                CollectiveError::AllocationFailed {
-                    elements: inputs.len(),
-                }
-            })?;
+            let mut strides = reserved_vec(inputs.len())?;
             for input in inputs {
                 strides.push(strides_for_dims(input.extra_shape().dimensions())?);
             }
@@ -1601,16 +1586,13 @@ where
     let mut layout_ok = true;
     for input in inputs {
         if !(input.pencil().same_layout(inputs[0].pencil())
-            && matches!(
-                c.compare(input.pencil().topology().communicator()),
-                CommunicatorRelation::Identical | CommunicatorRelation::Congruent
-            ))
+            && is_congruent(c, input.pencil().topology().communicator()))
         {
             layout_ok = false;
             break;
         }
     }
-    if !collective_valid(c, layout_ok) || !layout_ok {
+    if !collective_valid(c, layout_ok) {
         return Err(CollectiveError::CollectivePreconditionFailed);
     }
     Ok(ManyPlan {
@@ -1792,7 +1774,7 @@ where
     }
     let shape = shape?;
     let valid = left.pencil().same_layout(right.pencil()) && shape.is_some();
-    if !collective_valid(communicator, valid) || !valid {
+    if !collective_valid(communicator, valid) {
         return Err(CollectiveError::CollectivePreconditionFailed);
     }
     let shape = shape.expect("broadcast shape validated");
@@ -1863,12 +1845,7 @@ fn broadcast_shape_dims(
     if left.len() != right.len() {
         return Ok(None);
     }
-    let mut shape = Vec::new();
-    shape
-        .try_reserve_exact(left.len())
-        .map_err(|_| CollectiveError::AllocationFailed {
-            elements: left.len(),
-        })?;
+    let mut shape = reserved_vec(left.len())?;
     for (&a, &b) in left.iter().zip(right) {
         let dimension = if a == b {
             a
@@ -1958,11 +1935,11 @@ where
 {
     let global_count =
         prepare_layout::<L, T, T::Norm, N, M>(layout, operation, 0, type_name::<()>())?;
-    norm_values(
+    Ok(norm_values(
         layout.pencil().topology().communicator(),
         layout.as_slice(),
         global_count,
-    )
+    ))
 }
 
 fn truth_layout<L, T, const N: usize, const M: usize>(
@@ -2208,16 +2185,8 @@ impl NormState {
         }
         let mut global_scale = 0.0_f64;
         communicator.all_reduce_into(&self.scale, &mut global_scale, SystemOperation::max());
-        if flags[1] != 0
-            || flags[2] != 0
-            || flags[4] != 0
-            || flags[5] != 0
-            || global_scale.is_infinite()
-        {
-            return R::from_f64(f64::INFINITY);
-        }
-        if global_scale == 0.0 || global_count == 0 {
-            return R::from_f64(0.0);
+        if let Some(edge) = norm_edge(flags, global_scale, global_count) {
+            return edge;
         }
         let ratio = self.scale / global_scale;
         let local_scaled = (self.ssq * ratio) * ratio;
@@ -2227,18 +2196,33 @@ impl NormState {
     }
 }
 
+fn norm_edge<R: NormOutput>(flags: [u32; 6], global_scale: f64, global_count: usize) -> Option<R> {
+    if flags[1] != 0
+        || flags[2] != 0
+        || flags[4] != 0
+        || flags[5] != 0
+        || global_scale.is_infinite()
+    {
+        Some(R::from_f64(f64::INFINITY))
+    } else if global_scale == 0.0 || global_count == 0 {
+        Some(R::from_f64(0.0))
+    } else {
+        None
+    }
+}
+
 fn norm_values<T, C: CommunicatorCollectives>(
     communicator: &C,
     values: &[T],
     global_count: usize,
-) -> Result<T::Norm, CollectiveError>
+) -> T::Norm
 where
     T: SupportedScalar,
 {
     let local_flags = values_nonfinite_flags(values.iter().copied());
     let flags = collective_flags(communicator, local_flags);
     if flags[0] != 0 || flags[3] != 0 {
-        return Ok(<T::Norm as NormOutput>::from_f64(f64::NAN));
+        return <T::Norm as NormOutput>::from_f64(f64::NAN);
     }
 
     let local_max = values
@@ -2248,14 +2232,8 @@ where
         .fold(0.0_f64, f64::max);
     let mut global_max = 0.0_f64;
     communicator.all_reduce_into(&local_max, &mut global_max, SystemOperation::max());
-    if flags[1] != 0 || flags[2] != 0 || flags[4] != 0 || flags[5] != 0 {
-        return Ok(<T::Norm as NormOutput>::from_f64(f64::INFINITY));
-    }
-    if global_max.is_infinite() {
-        return Ok(<T::Norm as NormOutput>::from_f64(f64::INFINITY));
-    }
-    if global_max == 0.0 || global_count == 0 {
-        return Ok(<T::Norm as NormOutput>::from_f64(0.0));
+    if let Some(edge) = norm_edge(flags, global_max, global_count) {
+        return edge;
     }
 
     let local_scaled = values.iter().copied().fold(0.0_f64, |sum, value| {
@@ -2264,9 +2242,7 @@ where
     });
     let mut global_scaled = 0.0_f64;
     communicator.all_reduce_into(&local_scaled, &mut global_scaled, SystemOperation::sum());
-    Ok(<T::Norm as NormOutput>::from_f64(
-        global_max * global_scaled.sqrt(),
-    ))
+    <T::Norm as NormOutput>::from_f64(global_max * global_scaled.sqrt())
 }
 
 fn prepare_layout<L, T, U, const N: usize, const M: usize>(
@@ -2300,12 +2276,11 @@ where
         .element_count()
         .checked_mul(layout.pencil().global_len())
         .ok_or(CollectiveError::CountOverflow);
-    if !collective_valid(communicator, global_count.is_ok()) {
-        return Err(global_count
-            .err()
-            .unwrap_or(CollectiveError::CollectivePreconditionFailed));
-    }
-    Ok(global_count.expect("collective global count validation succeeded"))
+    agree_preflight(
+        communicator,
+        global_count,
+        CollectiveError::CollectivePreconditionFailed,
+    )
 }
 
 fn descriptor_len<T, U, const N: usize, const M: usize>(
@@ -2770,10 +2745,7 @@ fn build_gather_metadata<T, const N: usize, const M: usize>(
 ) -> Result<GatherMetadata<N>, CollectiveError> {
     let topology = view.pencil().topology();
     let size = topology.size();
-    let mut slots: Vec<Option<GatherBlock<N>>> = Vec::new();
-    slots
-        .try_reserve_exact(size)
-        .map_err(|_| CollectiveError::AllocationFailed { elements: size })?;
+    let mut slots: Vec<Option<GatherBlock<N>>> = reserved_vec(size)?;
     slots.resize_with(size, || None);
 
     let grid = *topology.process_grid();
@@ -2808,10 +2780,7 @@ fn build_gather_metadata<T, const N: usize, const M: usize>(
         }
     }
 
-    let mut blocks = Vec::new();
-    blocks
-        .try_reserve_exact(size)
-        .map_err(|_| CollectiveError::AllocationFailed { elements: size })?;
+    let mut blocks = reserved_vec(size)?;
     for block in slots {
         blocks.push(block.ok_or(CollectiveError::PreparationFailed)?);
     }
@@ -2869,6 +2838,12 @@ fn unpack_block<T, const N: usize, const M: usize>(
     }
     let global_spatial_shape = pencil.global_shape();
     let global_spatial_count = pencil.global_len();
+    let mut global_strides = [0usize; N];
+    let mut stride = 1usize;
+    for axis in 0..N {
+        global_strides[axis] = stride;
+        stride *= global_spatial_shape[axis];
+    }
     let extra_count = block.count / block.spatial_count;
     for (physical_offset, &physical_value) in physical.iter().enumerate() {
         let extra_offset = physical_offset / block.spatial_count;
@@ -2885,10 +2860,8 @@ fn unpack_block<T, const N: usize, const M: usize>(
             global_coordinates[logical_axis] = block.ranges[logical_axis].start + local_coordinate;
         }
         let mut global_spatial_offset = 0usize;
-        let mut global_stride = 1usize;
         for (logical_axis, &coordinate) in global_coordinates.iter().enumerate() {
-            global_spatial_offset += coordinate * global_stride;
-            global_stride *= global_spatial_shape[logical_axis];
+            global_spatial_offset += coordinate * global_strides[logical_axis];
         }
         let global_offset = global_spatial_offset + extra_offset * global_spatial_count;
         debug_assert!(extra_offset < extra_count);
