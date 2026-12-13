@@ -19,13 +19,9 @@ pub(crate) fn local_storage_len(
 
 pub(crate) fn check_storage_len(required: usize, actual: usize) -> Result<(), ArrayError> {
     if actual != required {
-        return Err(storage_length_mismatch(required, actual));
+        return Err(ArrayError::StorageLengthMismatch { required, actual });
     }
     Ok(())
-}
-
-pub(crate) fn storage_length_mismatch(required: usize, actual: usize) -> ArrayError {
-    ArrayError::StorageLengthMismatch { required, actual }
 }
 
 #[cfg(test)]

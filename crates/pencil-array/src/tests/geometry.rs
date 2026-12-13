@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use proptest::prelude::*;
 
-use super::{local_ranges_for, partition_range, row_major_offset, shape_from_ranges};
+use super::{column_major_offset, local_ranges_for, partition_range, shape_from_ranges};
 use crate::{GeometryError, SpatialAxis};
 
 #[test]
@@ -85,21 +85,21 @@ fn local_ranges_report_the_failing_topology_axis() {
 }
 
 #[test]
-fn row_major_offsets_validate_rank_bounds_and_overflow() {
-    assert_eq!(row_major_offset(&[], &[]), Ok(0));
-    assert_eq!(row_major_offset(&[2, 3, 4], &[1, 2, 3]), Ok(23));
-    assert_eq!(row_major_offset(&[2, 3, 4], &[1, 0, 0]), Ok(1));
-    assert_eq!(row_major_offset(&[2, 3, 4], &[0, 1, 0]), Ok(2));
-    assert_eq!(row_major_offset(&[2, 3, 4], &[0, 0, 1]), Ok(6));
+fn column_major_offsets_validate_rank_bounds_and_overflow() {
+    assert_eq!(column_major_offset(&[], &[]), Ok(0));
+    assert_eq!(column_major_offset(&[2, 3, 4], &[1, 2, 3]), Ok(23));
+    assert_eq!(column_major_offset(&[2, 3, 4], &[1, 0, 0]), Ok(1));
+    assert_eq!(column_major_offset(&[2, 3, 4], &[0, 1, 0]), Ok(2));
+    assert_eq!(column_major_offset(&[2, 3, 4], &[0, 0, 1]), Ok(6));
     assert_eq!(
-        row_major_offset(&[2, 3], &[1]),
+        column_major_offset(&[2, 3], &[1]),
         Err(GeometryError::RankMismatch {
             shape_rank: 2,
             index_rank: 1,
         }),
     );
     assert_eq!(
-        row_major_offset(&[2, 3], &[2, 0]),
+        column_major_offset(&[2, 3], &[2, 0]),
         Err(GeometryError::LocalIndexOutOfBounds {
             axis: 0,
             index: 2,
@@ -107,15 +107,15 @@ fn row_major_offsets_validate_rank_bounds_and_overflow() {
         }),
     );
     assert_eq!(
-        row_major_offset(&[usize::MAX, 2], &[usize::MAX - 1, 1]),
+        column_major_offset(&[usize::MAX, 2], &[usize::MAX - 1, 1]),
         Err(GeometryError::SizeOverflow),
     );
     assert_eq!(
-        row_major_offset(&[usize::MAX, usize::MAX], &[1, 1]),
+        column_major_offset(&[usize::MAX, usize::MAX], &[1, 1]),
         Err(GeometryError::SizeOverflow),
     );
     assert_eq!(
-        row_major_offset(&[2, 0], &[0, 0]),
+        column_major_offset(&[2, 0], &[0, 0]),
         Err(GeometryError::LocalIndexOutOfBounds {
             axis: 1,
             index: 0,
@@ -144,12 +144,12 @@ proptest! {
     }
 
     #[test]
-    fn row_major_offsets_follow_nested_loop_order(shape in proptest::array::uniform3(1usize..8)) {
+    fn column_major_offsets_follow_nested_loop_order(shape in proptest::array::uniform3(1usize..8)) {
         let mut expected = 0;
         for k in 0..shape[2] {
             for j in 0..shape[1] {
                 for i in 0..shape[0] {
-                    prop_assert_eq!(row_major_offset(&shape, &[i, j, k]).unwrap(), expected);
+                    prop_assert_eq!(column_major_offset(&shape, &[i, j, k]).unwrap(), expected);
                     expected += 1;
                 }
             }

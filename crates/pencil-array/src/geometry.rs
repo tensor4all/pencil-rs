@@ -62,12 +62,6 @@ pub(crate) fn shape_from_ranges<const N: usize>(ranges: &[Range<usize>; N]) -> [
     std::array::from_fn(|axis| ranges[axis].len())
 }
 
-// Keep the private unit-test symbol; its old name is not a runtime layout mode.
-#[cfg(test)]
-fn row_major_offset(shape: &[usize], indices: &[usize]) -> Result<usize, GeometryError> {
-    column_major_offset(shape, indices)
-}
-
 pub(crate) fn column_major_offset(
     shape: &[usize],
     indices: &[usize],

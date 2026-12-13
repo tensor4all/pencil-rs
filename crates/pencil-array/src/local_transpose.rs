@@ -98,11 +98,7 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
             return Err(LocalTransposeError::ExtraShapeMismatch);
         }
 
-        let required = local_storage_len(
-            self.source.local_len(),
-            source.extra_shape().element_count(),
-        )
-        .map_err(ArrayError::from)?;
+        let required = self.required_len(source.extra_shape().element_count())?;
         check_storage_len(required, source.len())?;
         check_storage_len(required, destination.len())?;
 
@@ -147,12 +143,7 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
         scratch: &mut Vec<T>,
     ) -> Result<(), LocalTransposeError> {
         let (destination_index, required) = self.validate_in_place(array)?;
-        if scratch.capacity() < required {
-            return Err(LocalTransposeError::ScratchTooSmall {
-                required,
-                actual: scratch.capacity(),
-            });
-        }
+        require_scratch(required, scratch.capacity())?;
 
         {
             let source = array.active_view()?;
@@ -181,12 +172,7 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
         workspace: &mut TransposeWorkspace<T>,
     ) -> Result<(), LocalTransposeError> {
         let (destination_index, required) = self.validate_in_place(array)?;
-        if workspace.send_buffer.len() < required {
-            return Err(LocalTransposeError::ScratchTooSmall {
-                required,
-                actual: workspace.send_buffer.len(),
-            });
-        }
+        require_scratch(required, workspace.send_buffer.len())?;
 
         {
             let source = array.active_view()?;
@@ -238,10 +224,12 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
         let destination_index = array
             .find_layout(self.destination.as_ref())
             .ok_or(LocalTransposeError::DestinationLayoutMismatch)?;
-        let required =
-            local_storage_len(self.source.local_len(), array.extra_shape().element_count())
-                .map_err(ArrayError::from)?;
+        let required = self.required_len(array.extra_shape().element_count())?;
         Ok((destination_index, required))
+    }
+
+    fn required_len(&self, extra_count: usize) -> Result<usize, LocalTransposeError> {
+        Ok(local_storage_len(self.source.local_len(), extra_count).map_err(ArrayError::from)?)
     }
 
     fn logical_offsets(&self, linear: usize) -> (usize, usize) {
@@ -275,4 +263,11 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
             extra_linear * destination.local_len() + destination_spatial_offset,
         )
     }
+}
+
+fn require_scratch(required: usize, actual: usize) -> Result<(), LocalTransposeError> {
+    if actual < required {
+        return Err(LocalTransposeError::ScratchTooSmall { required, actual });
+    }
+    Ok(())
 }

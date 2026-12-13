@@ -50,15 +50,28 @@ impl<'a, T> CheckedPartition<'a, T> {
     }
 }
 
-impl<T> Partitioned for CheckedPartition<'_, T> {
-    fn counts(&self) -> &[Count] {
-        self.counts
-    }
+macro_rules! impl_partitioned {
+    ($($partition:ident),+ $(,)?) => {
+        $(
+            impl<T> Partitioned for $partition<'_, T> {
+                fn counts(&self) -> &[Count] {
+                    self.counts
+                }
 
-    fn displs(&self) -> &[Count] {
-        self.displacements
-    }
+                fn displs(&self) -> &[Count] {
+                    self.displacements
+                }
+            }
+        )+
+    };
 }
+
+impl_partitioned!(
+    CheckedPartition,
+    CheckedPartitionMut,
+    DatatypePartition,
+    DatatypePartitionMut,
+);
 
 // SAFETY: the initialized slice supplies its own pointer and remains shared
 // for this partition's lifetime; every segment was checked against its length.
@@ -99,16 +112,6 @@ impl<'a, T> CheckedPartitionMut<'a, T> {
             counts,
             displacements,
         }
-    }
-}
-
-impl<T> Partitioned for CheckedPartitionMut<'_, T> {
-    fn counts(&self) -> &[Count] {
-        self.counts
-    }
-
-    fn displs(&self) -> &[Count] {
-        self.displacements
     }
 }
 
@@ -179,16 +182,6 @@ impl<'a, T> DatatypePartition<'a, T> {
     }
 }
 
-impl<T> Partitioned for DatatypePartition<'_, T> {
-    fn counts(&self) -> &[Count] {
-        self.counts
-    }
-
-    fn displs(&self) -> &[Count] {
-        self.displacements
-    }
-}
-
 // SAFETY: the initialized slice supplies its own pointer and remains shared for
 // this partition's lifetime; every segment was checked against its length.
 unsafe impl<T> Pointer for DatatypePartition<'_, T> {
@@ -239,16 +232,6 @@ impl<'a, T> DatatypePartitionMut<'a, T> {
             displacements,
             datatype,
         }
-    }
-}
-
-impl<T> Partitioned for DatatypePartitionMut<'_, T> {
-    fn counts(&self) -> &[Count] {
-        self.counts
-    }
-
-    fn displs(&self) -> &[Count] {
-        self.displacements
     }
 }
 
