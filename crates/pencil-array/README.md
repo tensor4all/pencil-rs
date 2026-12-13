@@ -93,6 +93,6 @@ needs no MPI. `pencil-fft`'s `distributed` feature adds this crate and
 `tenferro-fft`, and its `fftw` feature is a separate native opt-in that only
 takes effect with `system`. For collective storage, use `pencil-io`.
 
-Source license: MIT; see LICENSE and NOTICE.md for attribution and the separate
-licensing obligations of the optional native FFTW runtime. No Julia runtime or
-helper package is needed.
+Source license: MIT OR Apache-2.0; see LICENSE-MIT, LICENSE-APACHE, and
+NOTICE.md for attribution and the separate licensing obligations of the optional
+native FFTW runtime. No Julia runtime or helper package is needed.

@@ -139,7 +139,8 @@ replacement. Use separate real and complex arrays for real transforms. For
 R2R/DHT callers, use `r2rn` and `dhtn`; there are no legacy alias names and no
 per-axis `None` identity stages, so list exactly the axes to transform.
 
-No HDF5, GPU, or Julia helper package is required. Source license: MIT; see
-LICENSE and NOTICE.md. FFTW itself is GPL v2 or later (or separately commercially
-licensed); dynamic loading is not a GPL exemption. Evaluate the runtime's terms
-before distributing FFTW-backed software.
+No HDF5, GPU, or Julia helper package is required. Source license: MIT OR
+Apache-2.0; see LICENSE-MIT, LICENSE-APACHE, and NOTICE.md. FFTW itself is GPL
+v2 or later (or separately commercially licensed); dynamic loading is not a GPL
+exemption. Evaluate the runtime's terms before distributing FFTW-backed
+software.

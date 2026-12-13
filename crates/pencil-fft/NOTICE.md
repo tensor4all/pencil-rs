@@ -20,7 +20,7 @@ Reference commits used by the design:
 ## Optional native FFTW
 
 The optional native FFTW backend is `tenferro-fft`'s `fftw` module; this
-project's own source remains MIT-licensed. Neither project vendors FFTW source or
+project's own source is licensed under MIT OR Apache-2.0. Neither project vendors FFTW source or
 binaries. The optional backend loads a separately installed FFTW runtime; builds
 without the `fftw` feature do not require it.
 

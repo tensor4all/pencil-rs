@@ -8,8 +8,9 @@ part of this release.
 
 ## Prerequisites
 
-- Review a clean, committed tree and each package's metadata, README, LICENSE,
-  and NOTICE.md. Keep the three license/notice copies byte-identical to the root.
+- Review a clean, committed tree and each package's metadata, README,
+  LICENSE-MIT, LICENSE-APACHE, and NOTICE.md. Keep each crate's copies of these
+  three files byte-identical to the root.
 - Preserve Rust 1.96 support (edition 2024). Check with exactly Rust 1.96.0 as well
   as stable. Workspace staging commands below require a recent stable Cargo
   supporting native `--workspace` packaging/publish dry-runs (tested with 1.98.1).
@@ -68,8 +69,8 @@ fails. Refreshing registry data requires permitted network access.
 Inspect every `.crate` archive in each configured `$CARGO_TARGET_DIR/package`
 (default `target/package`; the MSRV example uses `target/package-msrv/package`):
 normalized/original Cargo manifests, generated Cargo metadata/lockfile, README,
-LICENSE, NOTICE.md, Rust source/tests/examples, and the FFT collection panic test
-script only. Confirm `pencil-io/tests/support/mod.rs` (included by a unit test)
+LICENSE-MIT, LICENSE-APACHE, NOTICE.md, Rust source/tests/examples, and the FFT
+collection panic test script only. Confirm `pencil-io/tests/support/mod.rs` (included by a unit test)
 and the source files that contract tests read with `include_str!` are present.
 No environment files, credentials, targets, logs, audit/planning material,
 Julia/GPU helpers, or temporary files may ship. Cargo may generate

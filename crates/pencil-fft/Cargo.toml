@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 description = "MPI-distributed FFTs on pencil arrays using tenferro-fft"
 readme = "README.md"
-include = ["Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "NOTICE.md", "src/**/*.rs", "tests/**/*.rs", "examples/**/*.rs", "tests/collections_panic.sh"]
+include = ["Cargo.toml", "Cargo.lock", "README.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE.md", "src/**/*.rs", "tests/**/*.rs", "examples/**/*.rs", "tests/collections_panic.sh"]
 
 [package.metadata.docs.rs]
 # rsmpi-rt does not compile without a backend.
