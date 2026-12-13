@@ -28,6 +28,12 @@ const METHOD_ALL_TO_ALLV: u64 = 0;
 const METHOD_POINT_TO_POINT: u64 = 1;
 const HEADER_WORDS: usize = 5;
 
+#[cfg(test)]
+const _: () = {
+    assert!(DESCRIPTOR_SCHEMA == 5);
+    assert!(HEADER_WORDS == 5);
+};
+
 /// Timing aggregated into one fixed route-stage slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StageTiming {
