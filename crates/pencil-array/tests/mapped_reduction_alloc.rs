@@ -182,7 +182,7 @@ fn agree_failures(communicator: &CartesianCommunicator, failures: &[String]) {
     );
 }
 
-// Each call reserves partials with exactly P * size_of::<i16>() bytes and i16
+// Each call reserves partials with exactly P * size_of::<i32>() bytes and i32
 // alignment; Observe verifies that this request matches only the partials
 // reservation.
 fn exercise_integer_partial_failure(
@@ -191,10 +191,10 @@ fn exercise_integer_partial_failure(
     size: usize,
     failing_rank: usize,
     local_output: usize,
-    mut run: impl FnMut(&Cell<usize>) -> Result<i16, CollectiveError>,
+    mut run: impl FnMut(&Cell<usize>) -> Result<i32, CollectiveError>,
 ) {
-    let bytes = size * size_of::<i16>();
-    let align = align_of::<i16>();
+    let bytes = size * size_of::<i32>();
+    let align = align_of::<i32>();
 
     // Observe: exactly one allocation request matches the partials vector.
     let calls = Cell::new(0usize);
@@ -640,7 +640,7 @@ fn mapped_reduction_alloc() {
         |calls| {
             sum_by(&x.view(), |value| {
                 calls.set(calls.get() + 1);
-                *value as i16
+                *value as i32
             })
         },
     );
@@ -653,7 +653,7 @@ fn mapped_reduction_alloc() {
         |calls| {
             zip_sum_by(&x.view(), &y.view(), |left, _| {
                 calls.set(calls.get() + 1);
-                *left as i16
+                *left as i32
             })
         },
     );
@@ -666,7 +666,7 @@ fn mapped_reduction_alloc() {
         |calls| {
             sum_many_by(communicator, &[x.view(), y.view()], |values| {
                 calls.set(calls.get() + 1);
-                *values[0] as i16
+                *values[0] as i32
             })
         },
     );

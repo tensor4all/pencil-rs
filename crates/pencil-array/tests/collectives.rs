@@ -268,7 +268,7 @@ fn run_integer_overflow_tests<C: CommunicatorCollectives>(
     followup: &PencilArray<i64, 2, 2>,
 ) {
     // Rank zero overflows its local partial; the other ranks do not.
-    let local_value = if rank == 0 { i8::MAX } else { 0_i8 };
+    let local_value = if rank == 0 { i32::MAX } else { 0_i32 };
     let local_array =
         PencilArray::from_elem(Arc::clone(pencil), ExtraShape::scalar(), local_value).unwrap();
     let local_before = local_array.as_slice().to_vec();
@@ -279,20 +279,42 @@ fn run_integer_overflow_tests<C: CommunicatorCollectives>(
     check_all(communicator, local_ok);
     successful_empty_collective(communicator, followup);
 
-    // Every rank's partial fits in u8, but the checked rank-order fold does
+    // Every rank's partial fits in i32, but the checked rank-order fold does
     // not. This is distinct from the local partial overflow above.
     let grid = *topology.process_grid();
     let one_value_pencil = Pencil::<2, 2>::new(Arc::clone(topology), grid, [0, 1]).unwrap();
-    let global_only_array =
-        PencilArray::from_elem(Arc::clone(&one_value_pencil), ExtraShape::scalar(), 200_u8)
-            .unwrap();
+    let cross_rank_value = i32::MAX / 2 + 1;
+    let global_only_array = PencilArray::from_elem(
+        Arc::clone(&one_value_pencil),
+        ExtraShape::scalar(),
+        cross_rank_value,
+    )
+    .unwrap();
     let global_only_before = global_only_array.as_slice().to_vec();
     let result = global_sum(&global_only_array.view());
     let local_ok = if size == 1 {
-        result == Ok(200_u8)
+        result == Ok(cross_rank_value)
     } else {
         matches!(result, Err(CollectiveError::IntegerOverflow))
     } && global_only_array.as_slice() == global_only_before.as_slice();
+    check_all(communicator, local_ok);
+    successful_empty_collective(communicator, followup);
+
+    // The same cross-rank fold is checked in the wider type.
+    let cross_rank_i64 = i64::MAX / 2 + 1;
+    let global_only_i64 = PencilArray::from_elem(
+        Arc::clone(&one_value_pencil),
+        ExtraShape::scalar(),
+        cross_rank_i64,
+    )
+    .unwrap();
+    let global_only_i64_before = global_only_i64.as_slice().to_vec();
+    let result = global_sum(&global_only_i64.view());
+    let local_ok = if size == 1 {
+        result == Ok(cross_rank_i64)
+    } else {
+        matches!(result, Err(CollectiveError::IntegerOverflow))
+    } && global_only_i64.as_slice() == global_only_i64_before.as_slice();
     check_all(communicator, local_ok);
     successful_empty_collective(communicator, followup);
 }
@@ -474,13 +496,14 @@ fn run_mapped_reduction_tests<C: CommunicatorCollectives>(
     );
 
     // The checked local fold overflows at the second value even though the
-    // mathematical total (127) fits, and mapping still visits every value.
+    // mathematical total (`i32::MAX`) fits, and mapping still visits every
+    // value.
     let calls = Cell::new(0usize);
     let result = sum_by(&array.view(), |_| {
         let k = calls.get();
         calls.set(k + 1);
         match k {
-            0 => 127_i8,
+            0 => i32::MAX,
             1 => 1,
             2 => -1,
             _ => 0,
@@ -896,14 +919,8 @@ fn reductions_and_logical_gather_cover_permuted_pencils() {
     let world = universe.world();
     let size = usize::try_from(world.size()).unwrap();
 
-    check_prepared_sum::<i8>(&world, size);
-    check_prepared_sum::<i16>(&world, size);
     check_prepared_sum::<i32>(&world, size);
     check_prepared_sum::<i64>(&world, size);
-    check_prepared_sum::<u8>(&world, size);
-    check_prepared_sum::<u16>(&world, size);
-    check_prepared_sum::<u32>(&world, size);
-    check_prepared_sum::<u64>(&world, size);
     check_prepared_sum::<f32>(&world, 0);
     check_prepared_sum::<f64>(&world, 0);
     check_prepared_sum::<Complex32>(&world, 0);
@@ -1042,4 +1059,33 @@ fn reductions_and_logical_gather_cover_permuted_pencils() {
     );
     run_many_error_precedence_tests(&topology, &pencil, rank, size);
     run_zero_final_broadcast_product_tests(&topology, grid);
+}
+
+/// The reduction scalar set is exactly the six `tenferro` types, and no complex
+/// scalar gains an order. Both are compile-time properties, so the source is the
+/// only artifact a test can pin.
+#[test]
+fn reduction_scalar_set_is_the_six_numeric_types() {
+    const COLLECTIVES: &str = include_str!("../src/collectives.rs");
+    for line in [
+        "impl_integer_scalar!(i32, i64);",
+        "impl_float_scalar!(f32, f32);",
+        "impl_float_scalar!(f64, f64);",
+    ] {
+        assert!(
+            COLLECTIVES.contains(line),
+            "missing scalar set line: {line}"
+        );
+    }
+    for line in [
+        "impl sealed::Ordered for Complex32",
+        "impl sealed::Ordered for Complex64",
+        "impl OrderedScalar for Complex32",
+        "impl OrderedScalar for Complex64",
+    ] {
+        assert!(
+            !COLLECTIVES.contains(line),
+            "complex scalars must not be ordered: {line}"
+        );
+    }
 }

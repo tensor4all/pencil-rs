@@ -14,7 +14,8 @@
 //! Standard integer sums check every addition in the local storage-order fold
 //! and the rank-order fold of partials. An intermediate overflow is an error
 //! even if the final mathematical sum would fit; for example, one rank's
-//! `[127i8, 1, -1]` fails at the second value rather than returning 127.
+//! `[i32::MAX, 1, -1]` fails at the second value rather than returning
+//! `i32::MAX`.
 
 use std::{
     any::{type_name, type_name_of_val},
@@ -127,8 +128,7 @@ impl sealed::NormOutput for f64 {}
 /// A scalar supported by global sum, norm, and mapped reduction operations.
 ///
 /// Implementations are deliberately sealed to the crate's fixed scalar set:
-/// `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`,
-/// `Complex32`, and `Complex64`.
+/// `i32`, `i64`, `f32`, `f64`, `Complex32`, and `Complex64`.
 ///
 /// These are low-level hooks. Calls that enter MPI require matching scalar
 /// types, communicators, and collective call order on every rank.
@@ -420,7 +420,7 @@ macro_rules! impl_float_scalar {
     };
 }
 
-impl_integer_scalar!(i8, i16, i32, i64, u8, u16, u32, u64);
+impl_integer_scalar!(i32, i64);
 impl_float_scalar!(f32, f32);
 impl_float_scalar!(f64, f64);
 
