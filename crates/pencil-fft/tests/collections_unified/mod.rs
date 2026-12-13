@@ -27,38 +27,24 @@ fn fill_real(array: &mut [f64], member: usize) {
     }
 }
 
-fn complex_arrays(
-    pencil: &Arc<Pencil<2, 1>>,
-    count: usize,
-) -> Vec<PencilArray<Complex<f64>, 2, 1>> {
-    (0..count)
+fn arrays<T: Clone>(pencil: &Arc<Pencil<2, 1>>, zero: T) -> Vec<PencilArray<T, 2, 1>> {
+    (0..MEMBERS)
         .map(|_| {
-            PencilArray::from_elem(pencil.clone(), ExtraShape::scalar(), Complex::new(0.0, 0.0))
-                .unwrap()
+            PencilArray::from_elem(pencil.clone(), ExtraShape::scalar(), zero.clone()).unwrap()
         })
         .collect()
 }
 
-fn real_arrays(pencil: &Arc<Pencil<2, 1>>, count: usize) -> Vec<PencilArray<f64, 2, 1>> {
-    (0..count)
-        .map(|_| PencilArray::from_elem(pencil.clone(), ExtraShape::scalar(), 0.0).unwrap())
-        .collect()
-}
-
-fn complex_inputs(plan: &ComplexPlan) -> Vec<PencilArray<Complex<f64>, 2, 1>> {
-    let mut arrays = complex_arrays(plan.input_pencil(), MEMBERS);
-    for (member, array) in arrays.iter_mut().enumerate() {
-        fill_complex(array.as_mut_slice(), member);
+fn filled<T: Clone>(
+    pencil: &Arc<Pencil<2, 1>>,
+    zero: T,
+    fill: impl Fn(&mut [T], usize),
+) -> Vec<PencilArray<T, 2, 1>> {
+    let mut members = arrays(pencil, zero);
+    for (member, array) in members.iter_mut().enumerate() {
+        fill(array.as_mut_slice(), member);
     }
-    arrays
-}
-
-fn real_inputs(pencil: &Arc<Pencil<2, 1>>) -> Vec<PencilArray<f64, 2, 1>> {
-    let mut arrays = real_arrays(pencil, MEMBERS);
-    for (member, array) in arrays.iter_mut().enumerate() {
-        fill_real(array.as_mut_slice(), member);
-    }
-    arrays
+    members
 }
 
 fn snapshot<T: Clone>(arrays: &[PencilArray<T, 2, 1>]) -> Vec<Vec<T>> {
@@ -106,10 +92,10 @@ fn c2c_plan(topology: &Arc<MpiTopology<1>>, layout: DistributedLayout) -> Comple
 
 fn same_type_c2c(topology: &Arc<MpiTopology<1>>) {
     let plan = c2c_plan(topology, DistributedLayout::default());
-    let sources = complex_inputs(&plan);
+    let sources = filled(plan.input_pencil(), Complex::new(0.0, 0.0), fill_complex);
     let before = snapshot(&sources);
-    let mut many = complex_arrays(plan.output_pencil(), MEMBERS);
-    let mut singles = complex_arrays(plan.output_pencil(), MEMBERS);
+    let mut many = arrays(plan.output_pencil(), Complex::new(0.0, 0.0));
+    let mut singles = arrays(plan.output_pencil(), Complex::new(0.0, 0.0));
     let mut workspace = plan.allocate_workspace().unwrap();
     let run = MpiFftRunOptions::default();
 
@@ -190,8 +176,8 @@ fn same_type_c2c(topology: &Arc<MpiTopology<1>>) {
             permute_dims: false,
         },
     );
-    let mut overlapped_many = complex_arrays(point_to_point.output_pencil(), MEMBERS);
-    let mut overlapped_singles = complex_arrays(point_to_point.output_pencil(), MEMBERS);
+    let mut overlapped_many = arrays(point_to_point.output_pencil(), Complex::new(0.0, 0.0));
+    let mut overlapped_singles = arrays(point_to_point.output_pencil(), Complex::new(0.0, 0.0));
     let mut point_workspace = point_to_point.allocate_workspace().unwrap();
     for (source, single) in sources.iter().zip(overlapped_singles.iter_mut()) {
         point_to_point
@@ -210,18 +196,27 @@ fn same_type_c2c(topology: &Arc<MpiTopology<1>>) {
 }
 
 fn same_type_in_place(plan: RealPlan) {
-    let mut carriers = (0..MEMBERS)
-        .map(|_| plan.allocate_in_place().unwrap())
-        .collect::<Vec<_>>();
-    for (member, carrier) in carriers.iter_mut().enumerate() {
-        fill_real(carrier.view_mut().unwrap().as_mut_slice(), member);
-    }
-    let mut singles = (0..MEMBERS)
-        .map(|_| plan.allocate_in_place().unwrap())
-        .collect::<Vec<_>>();
-    for (member, single) in singles.iter_mut().enumerate() {
-        fill_real(single.view_mut().unwrap().as_mut_slice(), member);
-    }
+    let make_carriers = || {
+        let mut members = (0..MEMBERS)
+            .map(|_| plan.allocate_in_place().unwrap())
+            .collect::<Vec<_>>();
+        for (member, carrier) in members.iter_mut().enumerate() {
+            fill_real(carrier.view_mut().unwrap().as_mut_slice(), member);
+        }
+        members
+    };
+    let assert_members_match =
+        |carriers: &[pencil_fft::MpiFftInPlaceArray<f64, 2, 1>],
+         singles: &[pencil_fft::MpiFftInPlaceArray<f64, 2, 1>]| {
+            for (carrier, single) in carriers.iter().zip(singles.iter()) {
+                assert_eq!(
+                    carrier.view().unwrap().as_slice(),
+                    single.view().unwrap().as_slice()
+                );
+            }
+        };
+    let mut carriers = make_carriers();
+    let mut singles = make_carriers();
     let mut workspace = plan.allocate_in_place_workspace().unwrap();
     let run = MpiFftRunOptions::default();
     for single in singles.iter_mut() {
@@ -229,23 +224,13 @@ fn same_type_in_place(plan: RealPlan) {
     }
     plan.forward_many_in_place(&mut carriers, &mut workspace, &run)
         .unwrap();
-    for (carrier, single) in carriers.iter().zip(singles.iter()) {
-        assert_eq!(
-            carrier.view().unwrap().as_slice(),
-            single.view().unwrap().as_slice()
-        );
-    }
+    assert_members_match(&carriers, &singles);
     for single in singles.iter_mut() {
         plan.inverse_in_place(single, &mut workspace, &run).unwrap();
     }
     plan.inverse_many_in_place(&mut carriers, &mut workspace, &run)
         .unwrap();
-    for (carrier, single) in carriers.iter().zip(singles.iter()) {
-        assert_eq!(
-            carrier.view().unwrap().as_slice(),
-            single.view().unwrap().as_slice()
-        );
-    }
+    assert_members_match(&carriers, &singles);
 }
 
 fn real_families(topology: &Arc<MpiTopology<1>>) {
@@ -256,11 +241,11 @@ fn real_families(topology: &Arc<MpiTopology<1>>) {
         DistributedLayout::default(),
     )
     .unwrap();
-    let real_sources = real_inputs(r2c.input_pencil());
+    let real_sources = filled(r2c.input_pencil(), 0.0, fill_real);
     let before = snapshot(&real_sources);
-    let mut spectra = complex_arrays(r2c.output_pencil(), MEMBERS);
-    let mut single_spectra = complex_arrays(r2c.output_pencil(), MEMBERS);
-    let mut real_destinations = real_arrays(r2c.input_pencil(), MEMBERS);
+    let mut spectra = arrays(r2c.output_pencil(), Complex::new(0.0, 0.0));
+    let mut single_spectra = arrays(r2c.output_pencil(), Complex::new(0.0, 0.0));
+    let mut real_destinations = arrays(r2c.input_pencil(), 0.0);
     let mut workspace = r2c.allocate_workspace().unwrap();
     let run = MpiFftRunOptions::default();
     for ((source, single), destination) in real_sources
@@ -295,10 +280,10 @@ fn real_families(topology: &Arc<MpiTopology<1>>) {
     )
     .unwrap();
     let inputs = snapshot(&spectra);
-    let mut real_many = real_arrays(c2r.output_pencil(), MEMBERS);
-    let mut real_singles = real_arrays(c2r.output_pencil(), MEMBERS);
-    let mut complex_many = complex_arrays(c2r.input_pencil(), MEMBERS);
-    let mut complex_singles = complex_arrays(c2r.input_pencil(), MEMBERS);
+    let mut real_many = arrays(c2r.output_pencil(), 0.0);
+    let mut real_singles = arrays(c2r.output_pencil(), 0.0);
+    let mut complex_many = arrays(c2r.input_pencil(), Complex::new(0.0, 0.0));
+    let mut complex_singles = arrays(c2r.input_pencil(), Complex::new(0.0, 0.0));
     let mut c2r_workspace = c2r.allocate_workspace().unwrap();
     for (spectrum, single) in spectra.iter().zip(real_singles.iter_mut()) {
         c2r.forward_into(spectrum, single, &mut c2r_workspace, &run)
@@ -318,7 +303,7 @@ fn real_families(topology: &Arc<MpiTopology<1>>) {
 
     // A non-real constrained bin is rejected at its own index on every rank,
     // before that member's real output is written.
-    let mut bad = complex_arrays(c2r.input_pencil(), MEMBERS);
+    let mut bad = arrays(c2r.input_pencil(), Complex::new(0.0, 0.0));
     for (member, spectrum) in bad.iter_mut().enumerate() {
         spectrum
             .as_mut_slice()
@@ -348,11 +333,8 @@ fn real_families(topology: &Arc<MpiTopology<1>>) {
 /// workspace rejection, all before the first write.
 fn collection_errors(topology: &Arc<MpiTopology<1>>) {
     let plan = c2c_plan(topology, DistributedLayout::default());
-    let sources = complex_inputs(&plan);
-    let mut many = complex_arrays(plan.output_pencil(), MEMBERS);
-    for (member, destination) in many.iter_mut().enumerate() {
-        fill_complex(destination.as_mut_slice(), member);
-    }
+    let sources = filled(plan.input_pencil(), Complex::new(0.0, 0.0), fill_complex);
+    let mut many = filled(plan.output_pencil(), Complex::new(0.0, 0.0), fill_complex);
     let before = snapshot(&many);
     let mut workspace = plan.allocate_workspace().unwrap();
     let run = MpiFftRunOptions::default();

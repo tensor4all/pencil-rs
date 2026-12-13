@@ -1,6 +1,6 @@
 use super::{
     Complex, TestValue, assert_ownership, check_slice, dht_oracle, fill_slice, fill_view,
-    logical_scale, tensor_oracle, value_tensor,
+    tensor_oracle, value_tensor,
 };
 use mpi::traits::*;
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray, SpatialAxis};
@@ -338,12 +338,7 @@ fn r2r<T: TestValue, const N: usize, const M: usize>(
     let plan = MpiFftPlan::<T, T, N, M>::r2rn(input, extra.clone(), &options, layout).unwrap();
     let masks = kind_masks::<N>(axes, kinds);
     let normalized = norm == R2rNorm::Inverse;
-    let mut factor = 1.0;
-    for (axis, kind) in masks.iter().enumerate() {
-        if let Some(kind) = kind {
-            factor *= logical_scale(*kind, shape[axis]);
-        }
-    }
+    let factor = super::r2r_factor(shape, masks);
     let round_trip_scale = if normalized { factor.recip() } else { factor };
     exercise::<T, N, M>(
         &plan,
@@ -376,10 +371,7 @@ fn dht<T: TestValue, const N: usize, const M: usize>(
     let plan = MpiFftPlan::<T, T, N, M>::dhtn(input, extra.clone(), &options, layout).unwrap();
     let mask = selected::<N>(axes);
     let normalized = norm == R2rNorm::Inverse;
-    let factor = (0..N)
-        .filter(|&axis| mask[axis])
-        .map(|axis| shape[axis])
-        .product::<usize>() as f64;
+    let factor = super::dht_factor(shape, mask);
     let round_trip_scale = if normalized { factor.recip() } else { factor };
     exercise::<T, N, M>(
         &plan,
@@ -500,14 +492,6 @@ fn errors(topology: &Arc<MpiTopology<1>>) {
     ));
 
     if topology.communicator().size() > 1 {
-        let mismatch = |result| {
-            assert!(matches!(
-                result,
-                Err(MpiFftError::Fft(
-                    super::FftError::CollectiveDescriptorMismatch
-                ))
-            ))
-        };
         let norm = if rank == 0 {
             R2rNorm::None
         } else {
@@ -518,9 +502,9 @@ fn errors(topology: &Arc<MpiTopology<1>>) {
         } else {
             R2rKind::DstI
         };
-        mismatch(r2r(&options.clone().norm(norm)));
-        mismatch(r2r(&options.kinds(vec![unequal_kind])));
-        mismatch(if rank == 0 {
+        super::assert_descriptor_mismatch(r2r(&options.clone().norm(norm)));
+        super::assert_descriptor_mismatch(r2r(&options.kinds(vec![unequal_kind])));
+        super::assert_descriptor_mismatch(if rank == 0 {
             r2r(&R2rnOptions::default())
         } else {
             dht(&DhtnOptions::default())

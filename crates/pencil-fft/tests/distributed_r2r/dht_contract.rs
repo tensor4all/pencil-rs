@@ -137,6 +137,20 @@ pub(super) fn negative_collective_cases(
         world.barrier();
 
         let foreign = hartley(SHAPE);
+        let assert_rank_state_mismatch = |result: Result<_, MpiFftError>| {
+            if rank == 0 {
+                assert!(matches!(
+                    result,
+                    Err(MpiFftError::Fft(FftError::WorkspaceMismatch))
+                ));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed))
+                ));
+            }
+        };
+
         let mut valid = plan.allocate_in_place().unwrap();
         let mut foreign_carrier = foreign.allocate_in_place().unwrap();
         let valid_before = valid.view().unwrap().as_slice().to_vec();
@@ -146,17 +160,7 @@ pub(super) fn negative_collective_cases(
         } else {
             plan.forward_in_place(&mut valid, &mut workspace, &run)
         };
-        if rank == 0 {
-            assert!(matches!(
-                result,
-                Err(MpiFftError::Fft(FftError::WorkspaceMismatch))
-            ));
-        } else {
-            assert!(matches!(
-                result,
-                Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed))
-            ));
-        }
+        assert_rank_state_mismatch(result);
         assert_eq!(valid.view().unwrap().as_slice(), valid_before.as_slice());
         assert_eq!(
             foreign_carrier.view().unwrap().as_slice(),
@@ -176,17 +180,7 @@ pub(super) fn negative_collective_cases(
         } else {
             plan.forward_in_place(&mut valid, &mut workspace, &run)
         };
-        if rank == 0 {
-            assert!(matches!(
-                result,
-                Err(MpiFftError::Fft(FftError::WorkspaceMismatch))
-            ));
-        } else {
-            assert!(matches!(
-                result,
-                Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed))
-            ));
-        }
+        assert_rank_state_mismatch(result);
         assert_eq!(valid.view().unwrap().as_slice(), valid_before.as_slice());
         plan.forward_in_place(&mut valid, &mut workspace, &run)
             .unwrap();
@@ -214,10 +208,6 @@ pub(super) fn negative_collective_cases(
         world.barrier();
 
         if size > 1 {
-            let mismatch = |result: Result<(), MpiFftError>| match result {
-                Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch)) => {}
-                other => panic!("expected a descriptor mismatch, got {other:?}"),
-            };
             let r2r = |options: &R2rnOptions, shape: [usize; 2], layout: DistributedLayout| {
                 MpiFftPlan::<f64, f64, 2, 1>::r2rn(
                     Pencil::new_default(topology.clone(), shape).unwrap(),
@@ -231,7 +221,7 @@ pub(super) fn negative_collective_cases(
                 .axes(vec![0, 1])
                 .kinds(vec![R2rKind::DctII]);
 
-            mismatch(if rank == 0 {
+            super::assert_descriptor_mismatch(if rank == 0 {
                 r2r(&base, SHAPE, layout)
             } else {
                 MpiFftPlan::<f64, f64, 2, 1>::dhtn(
@@ -247,17 +237,17 @@ pub(super) fn negative_collective_cases(
             } else {
                 R2rKind::DstI
             };
-            mismatch(r2r(&base.clone().kinds(vec![kind]), SHAPE, layout));
+            super::assert_descriptor_mismatch(r2r(&base.clone().kinds(vec![kind]), SHAPE, layout));
             let norm = if rank == 0 {
                 R2rNorm::None
             } else {
                 R2rNorm::Inverse
             };
-            mismatch(r2r(&base.clone().norm(norm), SHAPE, layout));
+            super::assert_descriptor_mismatch(r2r(&base.clone().norm(norm), SHAPE, layout));
             let axes = if rank == 0 { vec![0, 1] } else { vec![0] };
-            mismatch(r2r(&base.clone().axes(axes), SHAPE, layout));
+            super::assert_descriptor_mismatch(r2r(&base.clone().axes(axes), SHAPE, layout));
             let shape = if rank == 0 { SHAPE } else { [4, 3] };
-            mismatch(r2r(&base, shape, layout));
+            super::assert_descriptor_mismatch(r2r(&base, shape, layout));
             let strided = if rank == 0 {
                 layout
             } else {
@@ -266,7 +256,7 @@ pub(super) fn negative_collective_cases(
                     ..layout
                 }
             };
-            mismatch(r2r(&base, SHAPE, strided));
+            super::assert_descriptor_mismatch(r2r(&base, SHAPE, strided));
             world.barrier();
 
             let mut array = plan.allocate_in_place().unwrap();
@@ -283,10 +273,7 @@ pub(super) fn negative_collective_cases(
             } else {
                 plan.forward_in_place(&mut array, &mut in_place, &run)
             };
-            assert!(matches!(
-                result,
-                Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch))
-            ));
+            super::assert_descriptor_mismatch(result);
             assert_eq!(array.view().unwrap().as_slice(), before.as_slice());
             world.barrier();
         }
