@@ -313,3 +313,221 @@ example : ∃ e e' : Fin 2, e ≠ e' ∧
   ⟨0, 1, by decide, by decide, by decide⟩
 
 end PencilSpec.Gather
+
+/-!
+# Checked signed sums in `crates/pencil-array/src/collectives.rs`
+
+A block is a rank's input in physical storage order. The outer list is in
+communicator rank order. `none` represents `IntegerOverflow`, not a preparation
+or allocation failure. `mapM` models the collective outcome of the local
+folds; it does not model when individual ranks finish. On success, MPI must
+deliver each partial at its rank index. No reassociation is assumed.
+-/
+
+namespace PencilSpec.Reduction
+
+/-- The signed domain with `bits` value bits and one sign bit. -/
+def fits (bits : ℕ) (x : ℤ) : Prop := -(2 ^ bits : ℤ) ≤ x ∧ x < 2 ^ bits
+
+instance (bits : ℕ) (x : ℤ) : Decidable (fits bits x) := by unfold fits; infer_instance
+
+theorem i32_fits (x : Int32) : fits 31 x.toInt := ⟨x.le_toInt, x.toInt_lt⟩
+theorem i64_fits (x : Int64) : fits 63 x.toInt := ⟨x.le_toInt, x.toInt_lt⟩
+
+/-- `checked_add` tests the next accumulator, not just the final sum. -/
+def checkedAdd (bits : ℕ) (acc x : ℤ) : Option ℤ :=
+  if fits bits (acc + x) then some (acc + x) else none
+
+def checkedSum (bits : ℕ) (xs : List ℤ) : Option ℤ := xs.foldlM (checkedAdd bits) 0
+
+private theorem fold_sound (bits : ℕ) (xs : List ℤ) (acc s : ℤ)
+    (h : xs.foldlM (checkedAdd bits) acc = some s) : s = acc + xs.sum := by
+  induction xs generalizing acc with
+  | nil => simpa [eq_comm] using h
+  | cons x xs ih =>
+    rw [List.foldlM_cons] at h
+    unfold checkedAdd at h
+    split at h
+    · rw [List.sum_cons, ← add_assoc]; exact ih (acc + x) h
+    · contradiction
+
+theorem checkedSum_sound {bits : ℕ} {xs : List ℤ} {s : ℤ}
+    (h : checkedSum bits xs = some s) : s = xs.sum := by
+  simpa using fold_sound bits xs 0 s h
+
+/-- `agree_sum_result` rejects the entire operation if any local fold failed. -/
+theorem partials_fail_iff (bits : ℕ) (blocks : List (List ℤ)) :
+    blocks.mapM (checkedSum bits) = none ↔ ∃ xs ∈ blocks, checkedSum bits xs = none :=
+  List.mapM_eq_none_iff
+
+private theorem partials_exact {bits : ℕ} {blocks : List (List ℤ)} {parts : List ℤ}
+    (h : blocks.mapM (checkedSum bits) = some parts) : parts = blocks.map List.sum := by
+  apply List.mapM_eq_some_iff_forall₂.mp at h
+  induction h with
+  | nil => rfl
+  | cons h₁ _ ih => exact congrArg₂ List.cons (checkedSum_sound h₁) ih
+
+/-- First fold each local block. Only successful partials enter the second
+checked fold, in the order returned by `all_gather_into`. -/
+def twoStage (bits : ℕ) (blocks : List (List ℤ)) : Option ℤ :=
+  (blocks.mapM (checkedSum bits)).bind (checkedSum bits)
+
+theorem twoStage_sound {bits : ℕ} {blocks : List (List ℤ)} {s : ℤ}
+    (h : twoStage bits blocks = some s) : s = blocks.flatten.sum := by
+  obtain ⟨parts, hp, hs⟩ := Option.bind_eq_some_iff.mp h
+  rw [checkedSum_sound hs, partials_exact hp, List.sum_flatten]
+
+/-- The transfer contract is pointwise: each receiver gets exactly one
+partial per sender, in sender rank order. No result agreement is assumed. -/
+def rankResult (bits : ℕ) (blocks : List (List ℤ)) (received : List ℤ) : Option ℤ :=
+  (blocks.mapM (checkedSum bits)).bind (fun _ => checkedSum bits received)
+
+theorem rankResult_eq (bits : ℕ) (blocks : List (List ℤ)) (received : List ℤ)
+    (transfer : ∀ parts, blocks.mapM (checkedSum bits) = some parts →
+      ∀ i : ℕ, received[i]? = parts[i]?) :
+    rankResult bits blocks received = twoStage bits blocks := by
+  unfold rankResult twoStage
+  cases h : blocks.mapM (checkedSum bits) with
+  | none => rfl
+  | some parts => rw [List.ext_getElem? (transfer parts h)]; rfl
+
+theorem rankResult_sound (bits : ℕ) (blocks : List (List ℤ)) (received : List ℤ)
+    (transfer : ∀ parts, blocks.mapM (checkedSum bits) = some parts →
+      ∀ i : ℕ, received[i]? = parts[i]?) {s : ℤ} (h : rankResult bits blocks received = some s)
+    {values : List ℤ} (partition : blocks.flatten.Perm values) : s = values.sum := by
+  rw [rankResult_eq _ _ _ transfer] at h
+  exact (twoStage_sound h).trans partition.sum_eq
+
+theorem ranks_agree (bits : ℕ) (blocks : List (List ℤ))
+    (received : Fin blocks.length → List ℤ)
+    (transfer : ∀ r parts, blocks.mapM (checkedSum bits) = some parts →
+      ∀ i : ℕ, (received r)[i]? = parts[i]?) (r s : Fin blocks.length) :
+    rankResult bits blocks (received r) = rankResult bits blocks (received s) := by
+  rw [rankResult_eq _ _ _ (transfer r), rankResult_eq _ _ _ (transfer s)]
+
+/-- The same three values in the same order. A local overflow, a rank-fold
+failure with all local folds successful, and a successful two-rank split. -/
+theorem partition_counterexample (bits : ℕ) (h : 0 < bits) :
+    let m : ℤ := 2 ^ bits - 1
+    checkedSum bits [m, 1, -1] = none ∧
+    [[m], [1], [-1]].mapM (checkedSum bits) = some [m, 1, -1] ∧
+    twoStage bits [[m], [1], [-1]] = none ∧
+    twoStage bits [[m], [1, -1]] = some m := by
+  have hpow : (1 : ℤ) < 2 ^ bits := one_lt_pow₀ (by decide) (Nat.ne_of_gt h)
+  have hm : fits bits (2 ^ bits - 1) := by unfold fits; omega
+  have h1 : fits bits 1 := by unfold fits; omega
+  have hn : fits bits (-1) := by unfold fits; omega
+  have hz : fits bits 0 := by unfold fits; omega
+  simp [checkedSum, twoStage, checkedAdd, List.mapM_cons, List.foldlM_cons, hm, h1, hn, hz,
+    show ¬ fits bits (2 ^ bits) by simp [fits]]
+
+example : twoStage 31 [[Int32.maxValue.toInt], [1], [-1]] = none ∧
+    twoStage 31 [[Int32.maxValue.toInt], [1, -1]] = some Int32.maxValue.toInt := by
+  rw [Int32.toInt_maxValue]; exact (partition_counterexample 31 (by decide)).2.2
+
+example : twoStage 63 [[Int64.maxValue.toInt], [1], [-1]] = none ∧
+    twoStage 63 [[Int64.maxValue.toInt], [1, -1]] = some Int64.maxValue.toInt := by
+  rw [Int64.toInt_maxValue]; exact (partition_counterexample 63 (by decide)).2.2
+
+example : twoStage 31 [[], [], []] = some 0 := by decide
+example : twoStage 31 [[Int32.minValue.toInt], [], [-1, 1]] = some Int32.minValue.toInt := by
+  decide
+example : twoStage 63 [[Int64.minValue.toInt], [-1], [1]] = none := by decide
+
+/-! ## Extrema and truth values
+
+`mapped_extreme_layout` starts each local `min` at the greatest value and
+`max` at the least. `collective_extreme` reduces the partials and the global
+count distinguishes empty input from a real result equal to the identity.
+`by_truth_layout` reduces the local truth values as zero or one. These claims
+concern fixed input values, not NaNs, signed-zero bit patterns or effects of
+calling a stateful predicate. `List.Perm` allows empty ranks, repartitioning,
+and different local orders without losing repeated elements.
+-/
+
+variable {α : Type}
+
+def extreme (op : α → α → α) (s : α) (blocks : List (List α)) : Option α :=
+  if blocks.flatten = [] then none
+  else some (blocks.foldl (fun acc block => op acc (block.foldl op s)) s)
+
+private theorem extreme_eq (op : α → α → α) [Std.Associative op] (s : α)
+    (hid : ∀ a, op a s = a) (blocks : List (List α)) :
+    extreme op s blocks =
+      if blocks.flatten = [] then none else some (blocks.flatten.foldl op s) := by
+  have step : (fun (acc : α) (block : List α) => op acc (block.foldl op s)) =
+      (fun acc block => block.foldl op acc) := by
+    funext acc block
+    rw [← List.foldl_assoc (op := op) (a₁ := acc) (a₂ := s), hid]
+  rw [extreme, step, List.foldl_flatten]
+
+private theorem extreme_perm (op : α → α → α) [Std.Associative op] [Std.Commutative op]
+    (s : α) (hid : ∀ a, op a s = a) {rs ss : List (List α)} (h : rs.flatten.Perm ss.flatten) :
+    extreme op s rs = extreme op s ss := by
+  have empty : rs.flatten = [] ↔ ss.flatten = [] := by
+    rw [← List.length_eq_zero_iff, ← List.length_eq_zero_iff, h.length_eq]
+  rw [extreme_eq op s hid, extreme_eq op s hid, h.foldl_eq s]
+  simp only [empty]
+
+section Bounds
+
+variable [LinearOrder α]
+
+def globalMin [OrderTop α] (rs : List (List α)) : Option α := extreme min ⊤ rs
+def globalMax [OrderBot α] (rs : List (List α)) : Option α := extreme max ⊥ rs
+
+theorem globalMin_perm [OrderTop α] {rs ss : List (List α)} (h : rs.flatten.Perm ss.flatten) :
+    globalMin rs = globalMin ss := extreme_perm min ⊤ (fun _ => min_eq_left le_top) h
+
+theorem globalMax_perm [OrderBot α] {rs ss : List (List α)} (h : rs.flatten.Perm ss.flatten) :
+    globalMax rs = globalMax ss := extreme_perm max ⊥ (fun _ => max_eq_left bot_le) h
+
+theorem globalMin_some [OrderTop α] (rs : List (List α)) (h : rs.flatten ≠ []) :
+    globalMin rs = some (rs.flatten.foldl min ⊤) := by
+  rw [globalMin, extreme_eq min ⊤ (fun _ => min_eq_left le_top), ite_eq_right h]
+
+theorem globalMax_some [OrderBot α] (rs : List (List α)) (h : rs.flatten ≠ []) :
+    globalMax rs = some (rs.flatten.foldl max ⊥) := by
+  rw [globalMax, extreme_eq max ⊥ (fun _ => max_eq_left bot_le), ite_eq_right h]
+
+theorem globalMin_none [OrderTop α] (rs : List (List α)) :
+    globalMin rs = none ↔ rs.flatten = [] := by simp [globalMin, extreme]
+
+theorem globalMax_none [OrderBot α] (rs : List (List α)) :
+    globalMax rs = none ↔ rs.flatten = [] := by simp [globalMax, extreme]
+
+end Bounds
+
+/-- A nonempty block of sentinel values must not be treated as empty. -/
+example : globalMin [[], [(⊤ : Fin 3)]] = some ⊤ ∧
+    globalMax [[(⊥ : Fin 3)], []] = some ⊥ := by decide
+
+def globalAny (rs : List (List Bool)) : Bool := rs.any (fun r => r.any id)
+def globalAll (rs : List (List Bool)) : Bool := rs.all (fun r => r.all id)
+
+theorem globalAny_true (rs : List (List Bool)) : globalAny rs = true ↔ true ∈ rs.flatten := by
+  simp [globalAny, List.mem_flatten]
+
+theorem globalAll_false (rs : List (List Bool)) : globalAll rs = false ↔ false ∈ rs.flatten := by
+  simp [globalAll, List.mem_flatten]
+
+theorem globalAny_perm {rs ss : List (List Bool)} (h : rs.flatten.Perm ss.flatten) :
+    globalAny rs = globalAny ss := by
+  simpa only [List.any_flatten, globalAny] using (h.any_eq (f := id))
+
+theorem globalAll_perm {rs ss : List (List Bool)} (h : rs.flatten.Perm ss.flatten) :
+    globalAll rs = globalAll ss := by
+  simpa only [List.all_flatten, globalAll] using (h.all_eq (f := id))
+
+theorem truth_empty {rs : List (List Bool)} (h : rs.flatten = []) :
+    globalAny rs = false ∧ globalAll rs = true := by
+  unfold globalAny globalAll
+  rw [← List.any_flatten, ← List.all_flatten, h]
+  exact ⟨rfl, rfl⟩
+
+/-- MPI MAX on the local `any` flags is OR, and MIN on `all` is AND. -/
+theorem truth_flags (a b : Bool) :
+    max a.toNat b.toNat = (a || b).toNat ∧ min a.toNat b.toNat = (a && b).toNat := by
+  cases a <;> cases b <;> decide
+
+end PencilSpec.Reduction
