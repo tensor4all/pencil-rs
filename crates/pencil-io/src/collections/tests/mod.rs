@@ -10,36 +10,21 @@
 //! `prepare_metadata`'s `first.global_shape()` followed by the combined
 //! `[extra..., count]` dims.
 
-use super::{
-    MPI_NAMED_APPEND_OPTIONS, MPI_NAMED_READ_OPTIONS, MPI_NAMED_WRITE_OPTIONS, MPI_READ,
-    MPI_READ_OPTIONS, MPI_WRITE, MPI_WRITE_OPTIONS, check_mpi_global_payload,
-};
+use super::{PayloadKind, check_mpi_global_payload};
 use crate::IoError;
 
 const PORTABLE_32_WORD_MAX: u64 = u32::MAX as u64;
 
-const NAMED_OPS: [(&str, u64); 3] = [
-    ("named write", MPI_NAMED_WRITE_OPTIONS),
-    ("named append", MPI_NAMED_APPEND_OPTIONS),
-    ("named read", MPI_NAMED_READ_OPTIONS),
+const NAMED_OPS: [(&str, PayloadKind); 1] = [("named record", PayloadKind::Named)];
+
+const ANONYMOUS_OPS: [(&str, PayloadKind); 2] = [
+    ("anonymous write", PayloadKind::Write),
+    ("anonymous read", PayloadKind::Read),
 ];
 
-const ANONYMOUS_OPS: [(&str, u64); 4] = [
-    ("anonymous write", MPI_WRITE),
-    ("anonymous write options", MPI_WRITE_OPTIONS),
-    ("anonymous read", MPI_READ),
-    ("anonymous read options", MPI_READ_OPTIONS),
-];
+const ANONYMOUS_READ_OPS: [(&str, PayloadKind); 1] = [("anonymous read", PayloadKind::Read)];
 
-const ANONYMOUS_READ_OPS: [(&str, u64); 2] = [
-    ("anonymous read", MPI_READ),
-    ("anonymous read options", MPI_READ_OPTIONS),
-];
-
-const ANONYMOUS_WRITE_OPS: [(&str, u64); 2] = [
-    ("anonymous write", MPI_WRITE),
-    ("anonymous write options", MPI_WRITE_OPTIONS),
-];
+const ANONYMOUS_WRITE_OPS: [(&str, PayloadKind); 1] = [("anonymous write", PayloadKind::Write)];
 
 fn expect_ok(case: &str, result: Result<(), IoError>) {
     if let Err(error) = result {

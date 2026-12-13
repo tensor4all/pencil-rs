@@ -94,20 +94,6 @@ enum PayloadKind {
     Read,
 }
 
-#[cfg(test)]
-impl From<u64> for PayloadKind {
-    /// The sealed portable-32 unit tests pass operation ids.
-    fn from(operation: u64) -> Self {
-        match operation {
-            MPI_NAMED_WRITE_OPTIONS | MPI_NAMED_APPEND_OPTIONS | MPI_NAMED_READ_OPTIONS => {
-                Self::Named
-            }
-            MPI_READ | MPI_READ_OPTIONS => Self::Read,
-            _ => Self::Write,
-        }
-    }
-}
-
 /// Checks the wire-order global element prefix and the writer-representation
 /// global payload bytes of one collection payload.
 ///
@@ -121,13 +107,12 @@ impl From<u64> for PayloadKind {
 /// anonymous readers keep the `u64` global count and reject only a `u64`
 /// overflow (local, rank and descriptor limits are checked by their owners).
 fn check_mpi_global_payload(
-    kind: impl Into<PayloadKind>,
+    kind: PayloadKind,
     global: &[usize],
     combined_extra: &[usize],
     width: usize,
     word_max: u64,
 ) -> Result<(), IoError> {
-    let kind = kind.into();
     let named = kind == PayloadKind::Named;
     let mut elements = 1u64;
     for &extent in global.iter().chain(combined_extra) {
@@ -324,16 +309,13 @@ fn prepare<'a, T: IoElement + 'a, const N: usize, const M: usize>(
 
 /// Prepares collection read metadata and reserves one combined byte-staging
 /// buffer before any destination is touched.
-///
-/// Returns the combined `[extra..., count]` shape, the combined local element
-/// count, and the reserved (empty, `capacity >= bytes`) staging buffer.
-fn prepare_read<T: IoElement, const N: usize, const M: usize>(
+fn prepare_read<'a, 'b, T: IoElement, const N: usize, const M: usize>(
     comm: &CartesianCommunicator,
     path: &Path,
     operation: u64,
     preflight: Option<PayloadKind>,
-    views: &[PencilArrayViewMut<'_, T, N, M>],
-) -> Result<(Vec<usize>, usize, Vec<u8>), CollectionIoError> {
+    views: &'b mut [PencilArrayViewMut<'a, T, N, M>],
+) -> Result<ReadTarget<'a, 'b, T, N, M>, CollectionIoError> {
     let dims = prepare_metadata(
         comm,
         path,
@@ -375,7 +357,7 @@ fn prepare_read<T: IoElement, const N: usize, const M: usize>(
         return Err(staged.err().unwrap_or(e).into());
     }
     let (len, staging) = staged?;
-    Ok((dims, len, staging))
+    Ok(ReadTarget::collection(views, dims, len, staging))
 }
 
 fn mpi_write<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
@@ -447,14 +429,13 @@ fn mpi_read<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
     operation: u64,
 ) -> Result<(), CollectionIoError> {
     header(comm, operation, views.len())?;
-    let (dims, len, staging) = prepare_read(
+    let target = prepare_read(
         comm,
         path.as_ref(),
         operation,
         Some(PayloadKind::Read),
         views,
     )?;
-    let target = ReadTarget::collection(views, dims, len, staging);
     crate::mpi_io::read_mpi_target(path, target, options)?;
     Ok(())
 }
@@ -619,14 +600,13 @@ pub fn read_mpi_named_collection<
     o: &MpiIoOptions,
 ) -> Result<(), CollectionIoError> {
     named_header(comm, MPI_NAMED_READ_OPTIONS, views.len(), name.as_ref(), o)?;
-    let (dims, len, staging) = prepare_read(
+    let target = prepare_read(
         comm,
         path.as_ref(),
         MPI_NAMED_READ_OPTIONS,
         Some(PayloadKind::Named),
         views,
     )?;
-    let target = ReadTarget::collection(views, dims, len, staging);
     crate::named_mpi::read_named_target(path.as_ref(), name.as_ref(), target, Some(o))?;
     Ok(())
 }
@@ -686,8 +666,7 @@ fn hdf5_read<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
             N + first.extra_shape().dimensions().len() + 1,
             T::WIDTH,
         )?;
-        let (dims, len, staging) = prepare_read(comm, path.as_ref(), operation, None, views)?;
-        let target = ReadTarget::collection(views, dims, len, staging);
+        let target = prepare_read(comm, path.as_ref(), operation, None, views)?;
         crate::hdf5_io::read_named_with_options(
             path.as_ref(),
             name,
@@ -699,8 +678,7 @@ fn hdf5_read<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
             73,
         )?;
     } else {
-        let (dims, len, staging) = prepare_read(comm, path.as_ref(), operation, None, views)?;
-        let target = ReadTarget::collection(views, dims, len, staging);
+        let target = prepare_read(comm, path.as_ref(), operation, None, views)?;
         match settings {
             Some(o) => crate::hdf5_io::read_hdf5_target_options(
                 path,

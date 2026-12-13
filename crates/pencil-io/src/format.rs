@@ -226,14 +226,6 @@ impl IoElement for Complex<f64> {
 }
 
 #[cfg(feature = "mpi")]
-fn canonical_dims<const N: usize, const M: usize>(
-    extra: &[usize],
-    pencil: &Pencil<N, M>,
-) -> Result<Vec<usize>, IoError> {
-    canonical_dims_with(extra, &pencil.local_shape_logical())
-}
-
-#[cfg(feature = "mpi")]
 fn canonical_dims_with<const N: usize>(
     extra: &[usize],
     spatial: &[usize; N],
@@ -365,7 +357,10 @@ pub(crate) fn native_axes<'a, T: Copy + 'a>(
 pub(crate) fn pack_view<T: IoElement, const N: usize, const M: usize>(
     view: &PencilArrayView<'_, T, N, M>,
 ) -> Result<Vec<u8>, IoError> {
-    let mut dims = canonical_dims(view.extra_shape().dimensions(), view.pencil())?;
+    let mut dims = canonical_dims_with(
+        view.extra_shape().dimensions(),
+        &view.pencil().local_shape_logical(),
+    )?;
     // Count in the canonical [extra..., spatial...] order so a zero extent is
     // reached before any overflowing partial product, then rotate to the v4
     // logical [spatial..., extra...] column-major payload order.

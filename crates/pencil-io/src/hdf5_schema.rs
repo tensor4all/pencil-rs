@@ -180,14 +180,8 @@ pub(crate) fn scalar_spec(code: u64) -> Option<ScalarSpec> {
     // the native element type that stores those bytes.
     let shape = crate::format::scalar_shape(code)?;
     let base = match shape.code {
-        1 => *H5T_STD_I8LE,
-        2 => *H5T_STD_U8LE,
-        3 => *H5T_STD_I16LE,
-        4 => *H5T_STD_U16LE,
         5 => *H5T_STD_I32LE,
-        6 => *H5T_STD_U32LE,
         7 => *H5T_STD_I64LE,
-        8 => *H5T_STD_U64LE,
         9 | 11 => *H5T_IEEE_F32LE,
         10 | 12 => *H5T_IEEE_F64LE,
         _ => return None,
@@ -222,23 +216,12 @@ pub(crate) fn combined_rank_in_range(rank: u64, extra_rank: u64) -> bool {
     rank.checked_add(extra_rank).is_some_and(rank_in_range)
 }
 
-pub(crate) fn valid_global_shape(values: &[u64]) -> bool {
-    crate::format::valid_shape(values)
-}
-
-/// Checks a writer grid without validating the axis permutation; permutation
-/// scratch ownership differs between the serial and parallel backends.
+/// Checks a bounded positive writer process grid.
 pub(crate) fn valid_writer_grid(grid: &[u64], spatial_rank: usize) -> bool {
     !grid.is_empty()
         && grid.len() <= spatial_rank
         && grid.iter().all(|&value| value > 0)
         && crate::format::valid_shape(grid)
-}
-
-/// Checks that `values` is a permutation of `0..n`, using backend-owned
-/// scratch. `seen` must hold at least `n` flags.
-pub(crate) fn valid_permutation(values: &[u64], n: usize, _scratch: &mut [bool]) -> bool {
-    crate::format::is_permutation(values, n)
 }
 
 /// Writer provenance: a bounded positive grid and an axis permutation.
@@ -247,8 +230,8 @@ pub(crate) fn valid_writer_provenance(
     permutation: &[u64],
     spatial_rank: usize,
 ) -> bool {
-    let mut seen = [false; MAX_PROTOCOL_RANK];
-    valid_writer_grid(grid, spatial_rank) && valid_permutation(permutation, spatial_rank, &mut seen)
+    valid_writer_grid(grid, spatial_rank)
+        && crate::format::is_permutation(permutation, spatial_rank)
 }
 
 /// Which extra shape/overflow rule a reader applies to stored metadata.
@@ -319,7 +302,7 @@ pub(crate) fn metadata_acceptance(
         || crate::format::element_count_u64(dims())
             .and_then(|elements| width.map_or(Some(elements), |width| elements.checked_mul(width)))
             .is_some();
-    let rule_ok = valid_global_shape(shape.global)
+    let rule_ok = crate::format::valid_shape(shape.global)
         && match shape.rule {
             ShapeRule::Bytes => {
                 combined_rank_in_range(shape.global.len() as u64, shape.extra.len() as u64)

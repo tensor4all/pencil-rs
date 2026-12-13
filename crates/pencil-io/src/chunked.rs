@@ -58,9 +58,6 @@ fn entry(c: &CartesianCommunicator, op: u64) -> Result<(), IoError> {
     let h = [NAMESPACE, op, VERSION, 0, 1];
     crate::options::agree_values(c, &h)
 }
-fn bytes_agree(c: &CartesianCommunicator, b: &[u8]) -> Result<(), IoError> {
-    crate::catalog::agree_bytes(c, b).map_err(|_| IoError::CollectiveDescriptorMismatch)
-}
 
 struct Header {
     bytes: Vec<u8>,
@@ -287,7 +284,8 @@ fn with_file<T>(
         c,
         path_bytes(path).and_then(|b| CString::new(b).map_err(|_| IoError::InvalidPath)),
     )?;
-    bytes_agree(c, p.as_bytes())?;
+    crate::mpi_io::agree_bytes(c, p.as_bytes())
+        .map_err(|_| IoError::CollectiveDescriptorMismatch)?;
     agree_options(c, opts, &[])?;
     let info = InfoGuard::new(c, opts)?;
     let dup = duplicate_comm(c)?;
