@@ -124,16 +124,18 @@ where
     });
     Ok(())
 }
-fn strides(dims: &[usize]) -> Result<Vec<usize>, PointwiseError> {
+fn try_vec<T>(len: usize) -> Result<Vec<T>, ArrayError> {
     let mut out = Vec::new();
-    out.try_reserve_exact(dims.len())
-        .map_err(|_| ArrayError::AllocationFailed {
-            required: dims.len(),
-        })?;
-    out.resize(dims.len(), 1);
+    out.try_reserve_exact(len)
+        .map_err(|_| ArrayError::AllocationFailed { required: len })?;
+    Ok(out)
+}
+
+fn strides(dims: &[usize]) -> Result<Vec<usize>, PointwiseError> {
+    let mut out = try_vec(dims.len())?;
     let mut stride = 1usize;
-    for (axis, &extent) in dims.iter().enumerate() {
-        out[axis] = stride;
+    for &extent in dims {
+        out.push(stride);
         stride = stride
             .checked_mul(extent)
             .ok_or(ArrayError::AllocationFailed {
@@ -240,11 +242,7 @@ pub enum MultiInputError {
 }
 
 fn copy_dims(dims: &[usize]) -> Result<Vec<usize>, ArrayError> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(dims.len())
-        .map_err(|_| ArrayError::AllocationFailed {
-            required: dims.len(),
-        })?;
+    let mut out = try_vec(dims.len())?;
     out.extend_from_slice(dims);
     Ok(out)
 }
@@ -339,12 +337,7 @@ fn many_plan<A, U, const N: usize, const M: usize>(
         output.extra_shape().dimensions(),
     )
     .map_err(|source| MultiInputError::Input { index: 0, source })?;
-    let mut strides = Vec::new();
-    strides.try_reserve_exact(inputs.len()).map_err(|_| {
-        MultiInputError::Array(ArrayError::AllocationFailed {
-            required: inputs.len(),
-        })
-    })?;
+    let mut strides = try_vec(inputs.len())?;
     strides.push(first_strides);
     for (index, input) in inputs.iter().enumerate().skip(1) {
         strides.push(
@@ -355,35 +348,25 @@ fn many_plan<A, U, const N: usize, const M: usize>(
     Ok((plan, strides))
 }
 
-/// Applies a closure to each point of a non-empty homogeneous input slice.
-/// Inputs may broadcast singleton extra dimensions; the output is caller-provided.
-/// All validation completes before callbacks run, so validation errors leave
-/// output unchanged. Callback panics may leave partial writes in physical
-/// storage order: extra indices first, then spatial memory order.
-pub fn pointwise_many_views<A, U, F, const N: usize, const M: usize>(
+fn owned_views<'a, A, const N: usize, const M: usize>(
+    inputs: &'a [&'a PencilArray<A, N, M>],
+) -> Result<Vec<PencilArrayView<'a, A, N, M>>, MultiInputError> {
+    let mut views = try_vec(inputs.len())?;
+    views.extend(inputs.iter().map(|input| input.view()));
+    Ok(views)
+}
+
+fn run_pointwise_many<A, U, const N: usize, const M: usize>(
     inputs: &[PencilArrayView<'_, A, N, M>],
     mut output: PencilArrayViewMut<'_, U, N, M>,
-    mut f: F,
-) -> Result<(), MultiInputError>
-where
-    F: FnMut(&[&A]) -> U,
-{
+    mut apply: impl FnMut(&mut U, &[&A]),
+) -> Result<(), MultiInputError> {
     let (plan, input_strides) = many_plan(inputs, &output)?;
     if plan.spatial == 0 {
         return Ok(());
     }
-    let mut refs = Vec::new();
-    refs.try_reserve_exact(inputs.len()).map_err(|_| {
-        MultiInputError::Array(ArrayError::AllocationFailed {
-            required: inputs.len(),
-        })
-    })?;
-    let mut base_offsets = Vec::new();
-    base_offsets.try_reserve_exact(inputs.len()).map_err(|_| {
-        MultiInputError::Array(ArrayError::AllocationFailed {
-            required: inputs.len(),
-        })
-    })?;
+    let mut refs = try_vec(inputs.len())?;
+    let mut base_offsets = try_vec(inputs.len())?;
     base_offsets.resize(inputs.len(), 0);
     let os = output.as_mut_slice();
     for_each_output_point(&plan, &input_strides, &mut base_offsets, |i, k, bases| {
@@ -391,9 +374,25 @@ where
         for (input, offset) in inputs.iter().zip(bases) {
             refs.push(&input.as_slice()[offset + k]);
         }
-        os[i] = f(&refs);
+        apply(&mut os[i], &refs);
     });
     Ok(())
+}
+
+/// Applies a closure to each point of a non-empty homogeneous input slice.
+/// Inputs may broadcast singleton extra dimensions; the output is caller-provided.
+/// All validation completes before callbacks run, so validation errors leave
+/// output unchanged. Callback panics may leave partial writes in physical
+/// storage order: extra indices first, then spatial memory order.
+pub fn pointwise_many_views<A, U, F, const N: usize, const M: usize>(
+    inputs: &[PencilArrayView<'_, A, N, M>],
+    output: PencilArrayViewMut<'_, U, N, M>,
+    mut f: F,
+) -> Result<(), MultiInputError>
+where
+    F: FnMut(&[&A]) -> U,
+{
+    run_pointwise_many(inputs, output, |dst, refs| *dst = f(refs))
 }
 
 /// Owned-array convenience wrapper for [`pointwise_many_views`].
@@ -407,13 +406,7 @@ pub fn pointwise_many<A, U, F, const N: usize, const M: usize>(
 where
     F: FnMut(&[&A]) -> U,
 {
-    let mut views = Vec::new();
-    views.try_reserve_exact(inputs.len()).map_err(|_| {
-        MultiInputError::Array(ArrayError::AllocationFailed {
-            required: inputs.len(),
-        })
-    })?;
-    views.extend(inputs.iter().map(|input| input.view()));
+    let views = owned_views(inputs)?;
     pointwise_many_views(&views, output.view_mut(), f)
 }
 
@@ -422,39 +415,14 @@ where
 /// partial writes in physical storage order: extra indices first, then spatial
 /// memory order.
 pub fn pointwise_many_in_place_views<A, F, const N: usize, const M: usize>(
-    mut left: PencilArrayViewMut<'_, A, N, M>,
+    left: PencilArrayViewMut<'_, A, N, M>,
     inputs: &[PencilArrayView<'_, A, N, M>],
     mut f: F,
 ) -> Result<(), MultiInputError>
 where
     F: FnMut(&A, &[&A]) -> A,
 {
-    let (plan, input_strides) = many_plan(inputs, &left)?;
-    if plan.spatial == 0 {
-        return Ok(());
-    }
-    let mut refs = Vec::new();
-    refs.try_reserve_exact(inputs.len()).map_err(|_| {
-        MultiInputError::Array(ArrayError::AllocationFailed {
-            required: inputs.len(),
-        })
-    })?;
-    let mut base_offsets = Vec::new();
-    base_offsets.try_reserve_exact(inputs.len()).map_err(|_| {
-        MultiInputError::Array(ArrayError::AllocationFailed {
-            required: inputs.len(),
-        })
-    })?;
-    base_offsets.resize(inputs.len(), 0);
-    let os = left.as_mut_slice();
-    for_each_output_point(&plan, &input_strides, &mut base_offsets, |i, k, bases| {
-        refs.clear();
-        for (input, offset) in inputs.iter().zip(bases) {
-            refs.push(&input.as_slice()[offset + k]);
-        }
-        os[i] = f(&os[i], &refs);
-    });
-    Ok(())
+    run_pointwise_many(inputs, left, |dst, refs| *dst = f(dst, refs))
 }
 
 /// Owned-array convenience wrapper for [`pointwise_many_in_place_views`].
@@ -468,13 +436,7 @@ pub fn pointwise_many_in_place<A, F, const N: usize, const M: usize>(
 where
     F: FnMut(&A, &[&A]) -> A,
 {
-    let mut views = Vec::new();
-    views.try_reserve_exact(inputs.len()).map_err(|_| {
-        MultiInputError::Array(ArrayError::AllocationFailed {
-            required: inputs.len(),
-        })
-    })?;
-    views.extend(inputs.iter().map(|input| input.view()));
+    let views = owned_views(inputs)?;
     pointwise_many_in_place_views(left.view_mut(), &views, f)
 }
 

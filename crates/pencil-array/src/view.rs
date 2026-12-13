@@ -70,12 +70,116 @@ pub(crate) trait LocalArrayLayout<T, const N: usize, const M: usize> {
         self.local_offset(extra_indices, local_spatial_indices).ok()
     }
 
+    fn get_local(&self, extra_indices: &[usize], spatial_indices: [usize; N]) -> Option<&T> {
+        let offset = self.local_offset(extra_indices, spatial_indices).ok()?;
+        self.as_slice().get(offset)
+    }
+
+    fn get_global(
+        &self,
+        extra_indices: &[usize],
+        global_spatial_indices: [usize; N],
+    ) -> Option<&T> {
+        let offset = self.global_offset(extra_indices, global_spatial_indices)?;
+        self.as_slice().get(offset)
+    }
+
     fn local_grid<'a, C>(
         &self,
         coordinates: [&'a [C]; N],
     ) -> Result<LocalGrid<'a, C, N>, LocalGridError> {
         self.pencil().local_grid(coordinates)
     }
+}
+
+macro_rules! impl_view_shared {
+    ($view:ident) => {
+        impl<'a, T, const N: usize, const M: usize> $view<'a, T, N, M> {
+            /// Returns the view's pencil layout.
+            pub fn pencil(&self) -> &Pencil<N, M> {
+                LocalArrayLayout::pencil(self)
+            }
+
+            /// Returns the view's extra shape.
+            pub fn extra_shape(&self) -> &ExtraShape {
+                LocalArrayLayout::extra_shape(self)
+            }
+
+            /// Returns the local spatial shape in logical-axis order.
+            pub fn local_spatial_shape(&self) -> [usize; N] {
+                LocalArrayLayout::local_spatial_shape(self)
+            }
+
+            /// Returns the local spatial shape in memory-axis order.
+            pub fn local_spatial_memory_shape(&self) -> [usize; N] {
+                LocalArrayLayout::local_spatial_memory_shape(self)
+            }
+
+            /// Returns `[spatial..., extra...]` in logical-axis order.
+            pub fn logical_shape(&self) -> Vec<usize> {
+                LocalArrayLayout::logical_shape(self)
+            }
+
+            /// Returns `[permuted spatial..., extra...]` in column-major memory order.
+            pub fn memory_shape(&self) -> Vec<usize> {
+                LocalArrayLayout::memory_shape(self)
+            }
+
+            /// Returns the number of elements in the borrowed buffer.
+            pub fn len(&self) -> usize {
+                self.storage.len()
+            }
+
+            /// Returns whether the borrowed buffer has no elements.
+            pub fn is_empty(&self) -> bool {
+                self.storage.is_empty()
+            }
+
+            /// Returns an element at local logical indices, or `None` if invalid.
+            pub fn get_local(
+                &self,
+                extra_indices: &[usize],
+                spatial_indices: [usize; N],
+            ) -> Option<&T> {
+                LocalArrayLayout::get_local(self, extra_indices, spatial_indices)
+            }
+
+            /// Returns a shared reference at locally owned global spatial indices.
+            ///
+            /// Global indices owned by another rank, outside the global shape, or
+            /// outside this rank's local range return `None`. This accessor is local
+            /// and performs no MPI operation.
+            pub fn get_global(
+                &self,
+                extra_indices: &[usize],
+                global_spatial_indices: [usize; N],
+            ) -> Option<&T> {
+                LocalArrayLayout::get_global(self, extra_indices, global_spatial_indices)
+            }
+
+            /// Borrows caller-provided global coordinate axes for this view's local grid.
+            pub fn local_grid<'c, C>(
+                &self,
+                coordinates: [&'c [C]; N],
+            ) -> Result<LocalGrid<'c, C, N>, LocalGridError> {
+                LocalArrayLayout::local_grid(self, coordinates)
+            }
+        }
+
+        impl<T, const N: usize, const M: usize> LocalArrayLayout<T, N, M> for $view<'_, T, N, M> {
+            fn pencil(&self) -> &Pencil<N, M> {
+                self.pencil
+            }
+
+            fn extra_shape(&self) -> &ExtraShape {
+                self.extra_shape
+            }
+
+            fn as_slice(&self) -> &[T] {
+                self.storage
+            }
+        }
+    };
 }
 
 #[derive(Debug)]
@@ -120,93 +224,13 @@ impl<'a, T, const N: usize, const M: usize> PencilArrayView<'a, T, N, M> {
         })
     }
 
-    /// Returns the view's pencil layout.
-    pub fn pencil(&self) -> &Pencil<N, M> {
-        LocalArrayLayout::pencil(self)
-    }
-
-    /// Returns the view's extra shape.
-    pub fn extra_shape(&self) -> &ExtraShape {
-        LocalArrayLayout::extra_shape(self)
-    }
-
-    /// Returns the local spatial shape in logical-axis order.
-    pub fn local_spatial_shape(&self) -> [usize; N] {
-        LocalArrayLayout::local_spatial_shape(self)
-    }
-
-    /// Returns the local spatial shape in memory-axis order.
-    pub fn local_spatial_memory_shape(&self) -> [usize; N] {
-        LocalArrayLayout::local_spatial_memory_shape(self)
-    }
-
-    /// Returns `[spatial..., extra...]` in logical-axis order.
-    pub fn logical_shape(&self) -> Vec<usize> {
-        LocalArrayLayout::logical_shape(self)
-    }
-
-    /// Returns `[permuted spatial..., extra...]` in column-major memory order.
-    pub fn memory_shape(&self) -> Vec<usize> {
-        LocalArrayLayout::memory_shape(self)
-    }
-
-    /// Returns the number of elements in the borrowed buffer.
-    pub fn len(&self) -> usize {
-        self.storage.len()
-    }
-
-    /// Returns whether the borrowed buffer has no elements.
-    pub fn is_empty(&self) -> bool {
-        self.storage.is_empty()
-    }
-
     /// Returns the borrowed column-major buffer.
     pub fn as_slice(&self) -> &[T] {
         LocalArrayLayout::as_slice(self)
     }
-
-    /// Returns an element at local logical indices, or `None` if invalid.
-    pub fn get_local(&self, extra_indices: &[usize], spatial_indices: [usize; N]) -> Option<&T> {
-        let offset = LocalArrayLayout::local_offset(self, extra_indices, spatial_indices).ok()?;
-        self.storage.get(offset)
-    }
-
-    /// Returns a shared reference at locally owned global spatial indices.
-    ///
-    /// Global indices owned by another rank, outside the global shape, or
-    /// outside this rank's local range return `None`. This accessor is local
-    /// and performs no MPI operation.
-    pub fn get_global(
-        &self,
-        extra_indices: &[usize],
-        global_spatial_indices: [usize; N],
-    ) -> Option<&T> {
-        let offset = LocalArrayLayout::global_offset(self, extra_indices, global_spatial_indices)?;
-        self.storage.get(offset)
-    }
-
-    /// Borrows caller-provided global coordinate axes for this view's local grid.
-    pub fn local_grid<'c, C>(
-        &self,
-        coordinates: [&'c [C]; N],
-    ) -> Result<LocalGrid<'c, C, N>, LocalGridError> {
-        LocalArrayLayout::local_grid(self, coordinates)
-    }
 }
 
-impl<T, const N: usize, const M: usize> LocalArrayLayout<T, N, M> for PencilArrayView<'_, T, N, M> {
-    fn pencil(&self) -> &Pencil<N, M> {
-        self.pencil
-    }
-
-    fn extra_shape(&self) -> &ExtraShape {
-        self.extra_shape
-    }
-
-    fn as_slice(&self) -> &[T] {
-        self.storage
-    }
-}
+impl_view_shared!(PencilArrayView);
 
 #[derive(Debug)]
 /// An exclusive local array view borrowing its layout metadata and storage.
@@ -251,46 +275,6 @@ impl<'a, T, const N: usize, const M: usize> PencilArrayViewMut<'a, T, N, M> {
         })
     }
 
-    /// Returns the view's pencil layout.
-    pub fn pencil(&self) -> &Pencil<N, M> {
-        LocalArrayLayout::pencil(self)
-    }
-
-    /// Returns the view's extra shape.
-    pub fn extra_shape(&self) -> &ExtraShape {
-        LocalArrayLayout::extra_shape(self)
-    }
-
-    /// Returns the local spatial shape in logical-axis order.
-    pub fn local_spatial_shape(&self) -> [usize; N] {
-        LocalArrayLayout::local_spatial_shape(self)
-    }
-
-    /// Returns the local spatial shape in memory-axis order.
-    pub fn local_spatial_memory_shape(&self) -> [usize; N] {
-        LocalArrayLayout::local_spatial_memory_shape(self)
-    }
-
-    /// Returns `[spatial..., extra...]` in logical-axis order.
-    pub fn logical_shape(&self) -> Vec<usize> {
-        LocalArrayLayout::logical_shape(self)
-    }
-
-    /// Returns `[permuted spatial..., extra...]` in column-major memory order.
-    pub fn memory_shape(&self) -> Vec<usize> {
-        LocalArrayLayout::memory_shape(self)
-    }
-
-    /// Returns the number of elements in the borrowed buffer.
-    pub fn len(&self) -> usize {
-        self.storage.len()
-    }
-
-    /// Returns whether the borrowed buffer has no elements.
-    pub fn is_empty(&self) -> bool {
-        self.storage.is_empty()
-    }
-
     /// Returns a shared borrow of the column-major buffer.
     pub fn as_slice(&self) -> &[T] {
         LocalArrayLayout::as_slice(self)
@@ -310,12 +294,6 @@ impl<'a, T, const N: usize, const M: usize> PencilArrayViewMut<'a, T, N, M> {
         self.storage
     }
 
-    /// Returns an element at local logical indices, or `None` if invalid.
-    pub fn get_local(&self, extra_indices: &[usize], spatial_indices: [usize; N]) -> Option<&T> {
-        let offset = LocalArrayLayout::local_offset(self, extra_indices, spatial_indices).ok()?;
-        self.storage.get(offset)
-    }
-
     /// Returns a mutable element at local logical indices, or `None` if invalid.
     pub fn get_local_mut(
         &mut self,
@@ -324,20 +302,6 @@ impl<'a, T, const N: usize, const M: usize> PencilArrayViewMut<'a, T, N, M> {
     ) -> Option<&mut T> {
         let offset = LocalArrayLayout::local_offset(self, extra_indices, spatial_indices).ok()?;
         self.storage.get_mut(offset)
-    }
-
-    /// Returns a shared reference at locally owned global spatial indices.
-    ///
-    /// Global indices owned by another rank, outside the global shape, or
-    /// outside this rank's local range return `None`. This accessor is local
-    /// and performs no MPI operation.
-    pub fn get_global(
-        &self,
-        extra_indices: &[usize],
-        global_spatial_indices: [usize; N],
-    ) -> Option<&T> {
-        let offset = LocalArrayLayout::global_offset(self, extra_indices, global_spatial_indices)?;
-        self.storage.get(offset)
     }
 
     /// Returns a mutable reference at locally owned global spatial indices.
@@ -351,31 +315,9 @@ impl<'a, T, const N: usize, const M: usize> PencilArrayViewMut<'a, T, N, M> {
         let offset = LocalArrayLayout::global_offset(self, extra_indices, global_spatial_indices)?;
         self.storage.get_mut(offset)
     }
-
-    /// Borrows caller-provided global coordinate axes for this view's local grid.
-    pub fn local_grid<'c, C>(
-        &self,
-        coordinates: [&'c [C]; N],
-    ) -> Result<LocalGrid<'c, C, N>, LocalGridError> {
-        LocalArrayLayout::local_grid(self, coordinates)
-    }
 }
 
-impl<T, const N: usize, const M: usize> LocalArrayLayout<T, N, M>
-    for PencilArrayViewMut<'_, T, N, M>
-{
-    fn pencil(&self) -> &Pencil<N, M> {
-        self.pencil
-    }
-
-    fn extra_shape(&self) -> &ExtraShape {
-        self.extra_shape
-    }
-
-    fn as_slice(&self) -> &[T] {
-        self.storage
-    }
-}
+impl_view_shared!(PencilArrayViewMut);
 
 fn validate_storage_len<const N: usize, const M: usize>(
     pencil: &Pencil<N, M>,

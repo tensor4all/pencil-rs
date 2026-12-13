@@ -184,6 +184,10 @@ impl<T, const N: usize, const M: usize> ManyPencilArray<T, N, M> {
     /// Returns an exclusive view of the active layout's buffer prefix.
     pub fn active_view_mut(&mut self) -> Result<PencilArrayViewMut<'_, T, N, M>, ArrayError> {
         let index = self.active_index()?;
+        self.view_mut_at(index)
+    }
+
+    fn view_mut_at(&mut self, index: usize) -> Result<PencilArrayViewMut<'_, T, N, M>, ArrayError> {
         let used_len = self.layout_len(index)?;
         PencilArrayViewMut::new(
             self.pencils[index].as_ref(),
@@ -290,12 +294,7 @@ impl<'a, T, const N: usize, const M: usize> LayoutWriteGuard<'a, T, N, M> {
     }
 
     fn view_mut(&mut self, index: usize) -> Result<PencilArrayViewMut<'_, T, N, M>, ArrayError> {
-        let used_len = self.array.layout_len(index)?;
-        PencilArrayViewMut::new(
-            self.array.pencils[index].as_ref(),
-            &self.array.extra_shape,
-            &mut self.array.storage[..used_len],
-        )
+        self.array.view_mut_at(index)
     }
 }
 
