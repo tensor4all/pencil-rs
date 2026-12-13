@@ -1597,7 +1597,7 @@ fn validate_and_open_dataset<T: IoElement, const N: usize, const M: usize>(
         metadata_gate(comm, actual == expected, None, "original name")?;
     }
 
-    validate_read_metadata::<T, N, M>(comm, duplicate, dataset, pencil, extra_dims)?;
+    validate_read_metadata::<T, N, M>(comm, dataset, pencil, extra_dims)?;
 
     let (dataset_type, error) = local_handle_phase(
         comm,
@@ -2045,7 +2045,6 @@ fn finish_attr_handles(comm: &mpi::topology::CartesianCommunicator, handles: &mu
 
 fn validate_read_metadata<T: IoElement, const N: usize, const M: usize>(
     comm: &mpi::topology::CartesianCommunicator,
-    duplicate: ffi::MPI_Comm,
     dataset: native::Hid,
     pencil: &pencil_array::Pencil<N, M>,
     extra_dims: &[usize],
@@ -2062,7 +2061,6 @@ fn validate_read_metadata<T: IoElement, const N: usize, const M: usize>(
         let (expected, max) = attribute.read_len(N, extra_dims.len());
         read_agreed_attr_phase(
             comm,
-            duplicate,
             dataset,
             attribute.name(),
             expected,
@@ -2078,6 +2076,14 @@ fn validate_read_metadata<T: IoElement, const N: usize, const M: usize>(
     let commit = read_attr(Attribute::Commit, "HDF5 commit metadata")?;
     let n = read_attr(Attribute::Rank, "HDF5 rank metadata")?;
     let type_code = read_attr(Attribute::TypeCode, "HDF5 type metadata")?;
+    // Every rank reads the same agreed bytes, so a retired code returns on all
+    // ranks before the next collective and no destination is touched. Only a
+    // v4 header states v4 codes; another version stays a metadata mismatch.
+    if expected.matches(Attribute::Version, &version)
+        && crate::format::is_retired_scalar_code(type_code[0])
+    {
+        return Err(IoError::UnsupportedScalar { code: type_code[0] });
+    }
     let width = read_attr(Attribute::Width, "HDF5 width metadata")?;
     let extra_rank = read_attr(Attribute::ExtraRank, "HDF5 extra-rank metadata")?;
     let metadata_ok = expected.matches(Attribute::Version, &version)
@@ -2179,7 +2185,6 @@ fn attribute_length(
 
 fn read_attr_phase(
     comm: &mpi::topology::CartesianCommunicator,
-    duplicate: ffi::MPI_Comm,
     object: native::Hid,
     name: &CStr,
     expected_len: Option<usize>,
@@ -2202,18 +2207,7 @@ fn read_attr_phase(
 
     acquire!(comm, handles, datatype, native::attr_type(attr), phase);
     let datatype = handles.datatype.expect("attribute-type agreement");
-    let type_result = native::type_matches(datatype, 8, 8, duplicate);
-    if let Err(agreement) = agree_phase(comm, type_result.is_ok(), phase) {
-        return Err(attr_error(
-            comm,
-            &mut handles,
-            type_result
-                .err()
-                .map(|code| hdf5_error("HDF5 attribute type validation", code))
-                .unwrap_or(agreement),
-        ));
-    }
-    let type_ok = type_result.expect("attribute type validation agreement");
+    let type_ok = native::header_attribute_type_matches(datatype);
     if let Err(error) = metadata_gate(comm, type_ok, None, "HDF5 attribute type or shape") {
         return Err(attr_error(comm, &mut handles, error));
     }
@@ -2471,7 +2465,6 @@ pub(crate) fn read_leaf_metadata(
             let (expected, max) = $attribute.read_len($n, $er);
             read_agreed_attr_phase(
                 comm,
-                duplicate,
                 dataset,
                 $attribute.name(),
                 expected,
@@ -2488,6 +2481,15 @@ pub(crate) fn read_leaf_metadata(
     let width = attr!(Attribute::Width);
     let erank = attr!(Attribute::ExtraRank);
     let scalar_result = ScalarType::decode(typ[0], width[0]);
+    // Like the read path, a retired code in a v4 header is reported on every
+    // rank before the next collective rather than as a metadata mismatch.
+    if Metadata::version_only().matches(Attribute::Version, &version)
+        && crate::format::is_retired_scalar_code(typ[0])
+    {
+        return Err(crate::catalog::CatalogError::Io(
+            IoError::UnsupportedScalar { code: typ[0] },
+        ));
+    }
     kind.agree_scalar_and_ranks(comm, scalar_result.is_some(), nvals[0], erank[0])?;
     let metadata = Metadata::version_only();
     let metadata_ok = metadata.matches(Attribute::Version, &version)
@@ -2646,7 +2648,6 @@ pub(crate) fn read_leaf_metadata(
 #[allow(clippy::too_many_arguments)]
 fn read_agreed_attr_phase<A>(
     comm: &mpi::topology::CartesianCommunicator,
-    duplicate: ffi::MPI_Comm,
     object: native::Hid,
     name: &CStr,
     expected_len: Option<usize>,
@@ -2657,7 +2658,7 @@ fn read_agreed_attr_phase<A>(
 where
     A: FnOnce(&mpi::topology::CartesianCommunicator, &[u8]) -> Result<(), IoError>,
 {
-    let values = read_attr_phase(comm, duplicate, object, name, expected_len, max_len, phase)?;
+    let values = read_attr_phase(comm, object, name, expected_len, max_len, phase)?;
     let mut bytes = [0u8; MAX_PROTOCOL_RANK * 8];
     for (slot, value) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(&values) {
         slot.copy_from_slice(&value.to_le_bytes());

@@ -2026,7 +2026,13 @@ impl V1Fields {
     }
 
     pub(crate) fn scalar_type(&self) -> Result<ScalarType, V1HeaderDefect> {
-        ScalarType::decode(self.type_code, self.width).ok_or(Invalid("type descriptor"))
+        ScalarType::decode(self.type_code, self.width).ok_or_else(|| {
+            if crate::format::is_retired_scalar_code(self.type_code) {
+                UnsupportedScalar(self.type_code)
+            } else {
+                Invalid("type descriptor")
+            }
+        })
     }
 
     pub(crate) fn check_payload_offset(&self) -> Result<(), V1HeaderDefect> {
@@ -2122,20 +2128,26 @@ fn check_payload(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum V1HeaderDefect {
     Invalid(&'static str),
+    /// The header states a scalar type code this version no longer reads.
+    UnsupportedScalar(u64),
     Incomplete,
     WriterGridOverflow,
     PayloadElements,
     PayloadTail,
-    Allocation { requested: usize },
+    Allocation {
+        requested: usize,
+    },
 }
 
 use V1HeaderDefect::{
-    Allocation, Incomplete, Invalid, PayloadElements, PayloadTail, WriterGridOverflow,
+    Allocation, Incomplete, Invalid, PayloadElements, PayloadTail, UnsupportedScalar,
+    WriterGridOverflow,
 };
 
 fn header_error(defect: V1HeaderDefect) -> IoError {
     match defect {
         Invalid(reason) => IoError::InvalidFile { reason },
+        UnsupportedScalar(code) => IoError::UnsupportedScalar { code },
         Incomplete => IoError::IncompleteFile,
         WriterGridOverflow => IoError::InvalidFile {
             reason: "header metadata",

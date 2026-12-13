@@ -249,7 +249,7 @@ fn total_rank_bound(
     let mut dst = PencilArray::from_elem(
         pencil.clone(),
         ExtraShape::new(vec![1; 1023]).unwrap(),
-        99u64,
+        99i64,
     )
     .unwrap();
     let opts = MpiIoOptions::default();
@@ -264,7 +264,7 @@ fn total_rank_bound(
     }
     // A single invalid rank must also reject collectively, after common entry.
     if world.size() > 1 {
-        let valid = array(t.clone(), 1, 42u64, [0, 1]);
+        let valid = array(t.clone(), 1, 42i64, [0, 1]);
         let src = if c.rank() == 0 {
             dst.view()
         } else {
@@ -319,7 +319,7 @@ fn total_rank_bound(
     // The boundary itself is legal. Add one unit extra axis to its otherwise
     // canonical file, shifting the header/end and every block offset together.
     let valid =
-        PencilArray::from_elem(pencil, ExtraShape::new(vec![1; 1022]).unwrap(), 42u64).unwrap();
+        PencilArray::from_elem(pencil, ExtraShape::new(vec![1; 1022]).unwrap(), 42i64).unwrap();
     let path = dir.join("rank-bound-header");
     let first_write = write_mpi_chunked(&path, valid.view(), &opts);
     let mut first_write_all = 0;
@@ -437,7 +437,7 @@ fn chunked() {
         );
     }
     macro_rules! real { ($($t:ty),*)=> { $(scalar(&world,&dir,|i|i as $t);)* }; }
-    real!(i8, u8, i16, u16, i32, u32, i64, u64, f32, f64);
+    real!(i32, i64, f32, f64);
     scalar(&world, &dir, |i| {
         num_complex::Complex::new(i as f32 + 0.25, -(i as f32) - 0.5)
     });
@@ -448,13 +448,13 @@ fn chunked() {
     let c = t.communicator();
     let p = dir.join("corruption");
     let opts = MpiIoOptions::default();
-    let src = array(t.clone(), 2, 42u64, [1, 0]);
+    let src = array(t.clone(), 2, 42i64, [1, 0]);
     write_mpi_chunked(&p, src.view(), &opts).unwrap();
     // Broadcast a pristine image, then corrupt every metadata word, including
     // every rank's coordinates, ranges, local count and byte offset.
     let b = root_read_status(c, &p)
         .unwrap_or_else(|error| panic!("chunked corruption image observation failed: {error}"));
-    let mut dst = array(t.clone(), 2, 99u64, [1, 0]);
+    let mut dst = array(t.clone(), 2, 99i64, [1, 0]);
     for i in 0..u(&b, 2) / 8 {
         for value in [u64::MAX, 0] {
             if value == u(&b, i) as u64 {
@@ -493,6 +493,25 @@ fn chunked() {
     replace(c, &p, &trailing);
     assert!(read_mpi_chunked(&p, dst.view_mut(), &opts).is_err());
     replace_checked(c, &p, &b);
+    // A retired scalar code is intact metadata about a type this version no
+    // longer reads, so it reports the code instead of a malformed header. The
+    // fixture is `i64`, so code 8 (`u64`, also 8 bytes) makes an otherwise
+    // valid file.
+    let mut retired = b.clone();
+    retired[4 * 8..5 * 8].copy_from_slice(&8u64.to_le_bytes());
+    replace_checked(c, &p, &retired);
+    let read = read_mpi_chunked(&p, dst.view_mut(), &opts);
+    let read_ok = matches!(&read, Err(IoError::UnsupportedScalar { code: 8 }))
+        && dst.as_slice().iter().all(|&x| x == 99);
+    assert!(agreed(c, read_ok), "retired code chunked read: {read:?}");
+    let catalog = read_mpi_chunked_catalog(&p, c, &opts);
+    assert!(
+        agreed(
+            c,
+            matches!(&catalog, Err(IoError::UnsupportedScalar { code: 8 }))
+        ),
+        "retired code chunked catalog: {catalog:?}"
+    );
     // The new magic with an old version and the old magic with the new version
     // are rejected independently, with the destination and data unchanged.
     let mut old_version = b.clone();
@@ -520,10 +539,12 @@ fn chunked() {
         "old magic chunked catalog"
     );
     replace_checked(c, &p, &b);
-    let mut wrong = array(t.clone(), 2, 99i64, [1, 0]);
+    // A different payload type and a different memory permutation are separate
+    // rejections.
+    let mut wrong = array(t.clone(), 2, 99f64, [1, 0]);
     assert!(read_mpi_chunked(&p, wrong.view_mut(), &opts).is_err());
-    assert!(wrong.as_slice().iter().all(|&x| x == 99));
-    let mut wrong = array(t.clone(), 2, 99u64, [0, 1]);
+    assert!(wrong.as_slice().iter().all(|&x| x == 99.0));
+    let mut wrong = array(t.clone(), 2, 99i64, [0, 1]);
     assert!(read_mpi_chunked(&p, wrong.view_mut(), &opts).is_err());
     assert!(wrong.as_slice().iter().all(|&x| x == 99));
     if world.size() > 1 {
@@ -532,7 +553,7 @@ fn chunked() {
             Pencil::new_permuted(other, [3, 5], [1, 0], AxisPermutation::new([1, 0]).unwrap())
                 .unwrap();
         assert_eq!(same.local_ranges(), src.pencil().local_ranges());
-        let mut wrong = PencilArray::from_elem(same, ExtraShape::new([2]).unwrap(), 99u64).unwrap();
+        let mut wrong = PencilArray::from_elem(same, ExtraShape::new([2]).unwrap(), 99i64).unwrap();
         assert!(read_mpi_chunked(&p, wrong.view_mut(), &opts).is_err());
         assert!(wrong.as_slice().iter().all(|&x| x == 99));
         let one_axis = MpiTopology::new(&world, [world.size() as usize]).unwrap();
@@ -568,7 +589,7 @@ fn chunked() {
             assert!(read_mpi_chunked(&p, dst.view_mut(), &opts).is_err());
         }
         let p1 = Pencil::new(t.clone(), [3, 5, 1], [0, 1]).unwrap();
-        let mut a1 = PencilArray::from_elem(p1, ExtraShape::new([2]).unwrap(), 99u64).unwrap();
+        let mut a1 = PencilArray::from_elem(p1, ExtraShape::new([2]).unwrap(), 99i64).unwrap();
         if world.rank() == 0 {
             assert!(read_mpi_chunked(&p, a1.view_mut(), &opts).is_err());
         } else {
@@ -588,10 +609,10 @@ fn chunked() {
     let overflow_extent = i32::MAX as usize;
     let empty_extra =
         ExtraShape::new([overflow_extent, overflow_extent, 5, 0]).expect("zero-element extra");
-    let empty_src = PencilArray::from_elem(src.pencil().clone(), empty_extra.clone(), 42u64)
+    let empty_src = PencilArray::from_elem(src.pencil().clone(), empty_extra.clone(), 42i64)
         .expect("empty source");
     let mut empty_dst =
-        PencilArray::from_elem(dst.pencil().clone(), empty_extra, 99u64).expect("empty dest");
+        PencilArray::from_elem(dst.pencil().clone(), empty_extra, 99i64).expect("empty dest");
     let mpi_empty_path = dir.join("mpi-empty-overflow-extra");
     let chunked_empty_path = dir.join("chunked-empty-overflow-extra");
     assert!(agreed(

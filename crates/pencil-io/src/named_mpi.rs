@@ -279,6 +279,10 @@ const STATUS_INDEX_ALLOCATION: u64 = 7;
 const STATUS_CATALOG_BYTES: u64 = 8;
 const STATUS_CATALOG_ENCODING: u64 = 9;
 
+/// Status of a record whose scalar type code this version no longer reads; the
+/// low 32 bits carry the code so the failure names it.
+const STATUS_UNSUPPORTED_SCALAR: u64 = 1 << 32;
+
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScanFault {
@@ -384,6 +388,16 @@ fn record_layout(spatial: usize, extra_rank: usize, metadata_len: usize) -> Opti
 /// product, the scalar code/width pair, and a declared `payload` equal to
 /// `elements * width`.
 fn accept_record(fields: RecordFields<'_>) -> Option<usize> {
+    match check_record(fields)? {
+        (bytes, true) => Some(bytes),
+        (_, false) => None,
+    }
+}
+
+/// Returns the payload byte count of a structurally valid record and whether
+/// this version reads its scalar. A retired scalar must keep its historical
+/// width, so a retired code never hides other damage.
+fn check_record(fields: RecordFields<'_>) -> Option<(usize, bool)> {
     let RecordFields {
         name,
         typ,
@@ -401,12 +415,15 @@ fn accept_record(fields: RecordFields<'_>) -> Option<usize> {
         .iter()
         .chain(extra)
         .try_fold(1usize, |product, &dim| product.checked_mul(dim))?;
-    ScalarType::decode(typ, width as u64)?;
+    let supported = ScalarType::decode(typ, width as u64).is_some();
+    if !supported && crate::format::retired_scalar_width(typ) != Some(width) {
+        return None;
+    }
     let bytes = elements.checked_mul(width)?;
     if payload.is_some_and(|declared| declared != bytes) {
         return None;
     }
-    Some(bytes)
+    Some((bytes, supported))
 }
 
 /// Rank zero scans metadata with independent reads. Payload bytes never enter
@@ -525,7 +542,7 @@ fn scan_root(
             Some(x) => x,
             None => break,
         };
-        if accept_record(RecordFields {
+        let fields = RecordFields {
             name,
             typ,
             width,
@@ -533,15 +550,19 @@ fn scan_root(
             payload: Some(payload),
             global: &dims[..nr],
             extra: &dims[nr..],
-        })
-        .is_none()
-        {
+        };
+        let Some((_, supported)) = check_record(fields) else {
             break;
-        }
+        };
         let mut marker = [0u8; 8];
         root_read(file, end - 8, &mut marker)?;
         if u64::from_le_bytes(marker) != COMMIT_MARKER {
             break;
+        }
+        // A committed, otherwise valid record whose scalar this version no
+        // longer reads is a named failure, not a broken tail.
+        if !supported {
+            return Err(STATUS_UNSUPPORTED_SCALAR | typ);
         }
         let mut extra = Vec::new();
         let mut key = Vec::new();
@@ -666,6 +687,8 @@ fn decode_catalog(bytes: &[u8], count: usize, tail: usize, size: usize) -> Optio
         for _ in 0..extra_rank {
             extra.push(usize::try_from(catalog_word(bytes, &mut at)?).ok()?);
         }
+        // A retired scalar code never reaches this decode: rank zero's scan
+        // stops the whole catalog first and that status is already agreed.
         let payload = accept_record(RecordFields {
             name,
             typ,
@@ -737,6 +760,11 @@ fn report_fields(report: &[u8; REPORT_BYTES]) -> [u64; 5] {
 }
 
 fn failure_status(status: u64) -> Option<NamedIoError> {
+    if status & STATUS_UNSUPPORTED_SCALAR == STATUS_UNSUPPORTED_SCALAR {
+        return Some(NamedIoError::Io(IoError::UnsupportedScalar {
+            code: status & u32::MAX as u64,
+        }));
+    }
     Some(match status {
         STATUS_CONTAINER_HEADER => NamedIoError::Io(IoError::InvalidFile {
             reason: "named container header",

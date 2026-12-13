@@ -254,7 +254,7 @@ mod serial_lock_tests {
                     Ok("TRUE")
                 );
                 let path = PathBuf::from(std::env::var_os(CHILD_PATH).unwrap());
-                let error = read_hdf5_serial(&path, &[1], &[], &mut [0u64]).unwrap_err();
+                let error = read_hdf5_serial(&path, &[1], &[], &mut [0i64]).unwrap_err();
                 assert!(
                     matches!(
                         error,
@@ -282,7 +282,7 @@ mod serial_lock_tests {
             },
             &[1],
             &[],
-            &[73u64],
+            &[73i64],
         )
         .unwrap();
         let Ok((mut child, proof)) = state.lock().unwrap().take().expect("path Drop handshake")
@@ -299,7 +299,7 @@ mod serial_lock_tests {
         }
         let before = exclusive_lock_held(&path).expect("independent flock probe");
         eprintln!("writer lock retained after return: {before}");
-        let mut actual = [0u64];
+        let mut actual = [0i64];
         if let Err(error) = read_hdf5_serial(&path, &[1], &[], &mut actual) {
             assert!(
                 matches!(
@@ -313,7 +313,7 @@ mod serial_lock_tests {
             );
             panic!("inherited writer descriptor blocked read: {error:?}");
         }
-        assert_eq!(actual, [73]);
+        assert_eq!(actual, [73i64]);
         assert!(
             !exclusive_lock_held(&path).expect("independent flock probe after read"),
             "writer left an exclusive native lock after close/read"
@@ -326,7 +326,7 @@ mod serial_lock_tests {
     fn reader_ignores_an_inherited_external_writer_lock() {
         let dir = TempDir::new();
         let path = dir.0.join("external-writer.h5");
-        write_hdf5_serial(&path, &[1], &[], &[91u64]).unwrap();
+        write_hdf5_serial(&path, &[1], &[], &[91i64]).unwrap();
         let writer = File::open_rw(&path).unwrap();
         let fd = match inheritable_fd(&path) {
             Ok(Some(fd)) => fd,
@@ -358,7 +358,7 @@ mod serial_lock_tests {
             assert!(status.success(), "holder child: {status}; {output}");
             return;
         }
-        let mut actual = [0u64];
+        let mut actual = [0i64];
         if let Err(error) = read_hdf5_serial(&path, &[1], &[], &mut actual) {
             assert!(
                 matches!(
@@ -385,7 +385,7 @@ mod serial_lock_tests {
     fn native_lock_failure_has_a_distinct_operation() {
         let dir = TempDir::new();
         let path = dir.0.join("locked.h5");
-        write_hdf5_serial(&path, &[1], &[], &[17u64]).unwrap();
+        write_hdf5_serial(&path, &[1], &[], &[17i64]).unwrap();
         let writer = File::open_rw(&path).unwrap();
         if !exclusive_lock_held(&path).expect("independent flock probe before child") {
             eprintln!("SKIP lock-diagnostic fixture: HDF5 writer lock unavailable");
@@ -411,7 +411,7 @@ mod serial_lock_tests {
     #[test]
     fn non_lock_open_failure_keeps_the_generic_operation() {
         let dir = TempDir::new();
-        let mut destination = [0u64];
+        let mut destination = [0i64];
         let error =
             read_hdf5_serial(dir.0.join("missing.h5"), &[1], &[], &mut destination).unwrap_err();
         assert!(
@@ -599,9 +599,9 @@ fn serial_hdf5_contract() {
     // rather than from a read-back.
     let known_global = [2usize, 3, 5];
     let known_extra = [2usize, 4];
-    let tag = |spatial: [usize; 3], batch: [usize; 2]| -> u32 {
+    let tag = |spatial: [usize; 3], batch: [usize; 2]| -> i32 {
         (spatial[0] + 10 * spatial[1] + 100 * spatial[2] + 1_000 * batch[0] + 10_000 * batch[1])
-            as u32
+            as i32
     };
     let mut known = Vec::new();
     // Logical CM [spatial..., extra...] with the first axis fastest: batch 1 is
@@ -657,7 +657,7 @@ fn serial_hdf5_contract() {
     // Metadata arrays stay in logical order.
     assert_eq!(attr_u64(&dataset, "global_shape"), [2, 3, 5]);
     assert_eq!(attr_u64(&dataset, "extra_shape"), [2, 4]);
-    let raw = dataset.read_raw::<u32>().unwrap();
+    let raw = dataset.read_raw::<i32>().unwrap();
     assert_eq!(
         raw, known,
         "CM_IO_V4_SERIAL: HDF5 payload must follow logical column-major order"
@@ -680,7 +680,7 @@ fn serial_hdf5_contract() {
             check_type(&dir, &[<$ty>::MIN, <$ty>::MAX, 0, 1, 2, 3, 4, 5]);
         )* };
     }
-    integers!(i8, u8, i16, u16, i32, u32, i64, u64);
+    integers!(i32, i64);
     // Signed zeros, subnormal, infinities, signalling and signed quiet NaN payloads.
     let f32s = [
         0, 0x80000000, 1, 0x7f800000, 0xff800000, 0x7f800001, 0x7fc12345, 0xffc54321,
@@ -722,9 +722,9 @@ fn serial_hdf5_contract() {
     .into_iter()
     .enumerate()
     {
-        roundtrip::<u8>(&dir.join(format!("empty-{i}.h5")), global, extra, &[]);
+        roundtrip::<i32>(&dir.join(format!("empty-{i}.h5")), global, extra, &[]);
     }
-    roundtrip(&dir.join("rank32.h5"), &[1; 16], &[1; 16], &[7u8]);
+    roundtrip(&dir.join("rank32.h5"), &[1; 16], &[1; 16], &[7i32]);
 
     let base = dir.join("10-2.h5");
     let original = fs::read(&base).unwrap();
@@ -751,7 +751,7 @@ fn serial_hdf5_contract() {
         (&[usize::MAX][..], &[2][..]),
         (&[1][..], &[usize::MAX, 2][..]),
     ] {
-        let error = write_hdf5_serial(&invalid, global, extra, &[0u8]).unwrap_err();
+        let error = write_hdf5_serial(&invalid, global, extra, &[0i32]).unwrap_err();
         assert!(matches!(
             error,
             IoError::InvalidInput(_) | IoError::SizeLimit { .. }
@@ -763,7 +763,7 @@ fn serial_hdf5_contract() {
         &invalid,
         &[i32::MAX as usize, i32::MAX as usize, 5],
         &[0],
-        &[] as &[u8],
+        &[] as &[i32],
     )
     .unwrap_err();
     assert!(matches!(error, IoError::SizeLimit { .. }));
@@ -777,7 +777,7 @@ fn serial_hdf5_contract() {
     rejected(&invalid, &[2, 4], &[2, 3], &mut destination);
     rejected(&base, &[4, 2], &[2, 3], &mut destination);
     rejected(&base, &[2, 4], &[3, 2], &mut destination);
-    rejected(&base, &[2, 4], &[2, 3], &mut [0u64; 48]);
+    rejected(&base, &[2, 4], &[2, 3], &mut [0i64; 48]);
 
     let bad = dir.join("bad.h5");
     for (name, values) in [
@@ -814,12 +814,49 @@ fn serial_hdf5_contract() {
         match name {
             "commit" if values[0] == 0 => assert!(matches!(error, IoError::InvalidFile { .. })),
             "commit" => assert!(matches!(error, IoError::IncompleteFile)),
+            // Code 8 named a scalar this version no longer reads.
+            "type" => assert!(
+                matches!(error, IoError::UnsupportedScalar { code: 8 }),
+                "{name}: {error}"
+            ),
             _ => assert!(
                 matches!(error, IoError::MetadataMismatch { .. }),
                 "{name}: {error}"
             ),
         }
     }
+    for code in [1u64, 2, 3, 4, 6] {
+        fs::copy(&base, &bad).unwrap();
+        let file = File::open_rw(&bad).unwrap();
+        attribute(
+            &file.dataset(DATA).unwrap(),
+            "pencil_io_type",
+            &[1],
+            &[code],
+        );
+        file.close().unwrap();
+        let error = rejected(&bad, &[2, 4], &[2, 3], &mut destination);
+        assert!(
+            matches!(error, IoError::UnsupportedScalar { code: found } if found == code),
+            "retired serial code {code}: {error}"
+        );
+    }
+    // Only a v4 header states v4 codes; another version stays a mismatch.
+    fs::copy(&base, &bad).unwrap();
+    let file = File::open_rw(&bad).unwrap();
+    attribute(&file.dataset(DATA).unwrap(), "pencil_io_type", &[1], &[2]);
+    attribute(
+        &file.dataset(DATA).unwrap(),
+        "pencil_io_version",
+        &[1],
+        &[3],
+    );
+    file.close().unwrap();
+    let error = rejected(&bad, &[2, 4], &[2, 3], &mut destination);
+    assert!(
+        matches!(error, IoError::MetadataMismatch { .. }),
+        "retired code in a v3 header: {error}"
+    );
     for case in ["missing", "rank2", "oversized", "u32", "datatype", "shape"] {
         fs::copy(&base, &bad).unwrap();
         let file = File::open_rw(&bad).unwrap();

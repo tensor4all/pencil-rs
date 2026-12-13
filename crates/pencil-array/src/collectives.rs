@@ -14,7 +14,8 @@
 //! Standard integer sums check every addition in the local storage-order fold
 //! and the rank-order fold of partials. An intermediate overflow is an error
 //! even if the final mathematical sum would fit; for example, one rank's
-//! `[127i8, 1, -1]` fails at the second value rather than returning 127.
+//! `[i32::MAX, 1, -1]` fails at the second value rather than returning
+//! `i32::MAX`.
 
 use std::{
     any::{type_name, type_name_of_val},
@@ -127,8 +128,29 @@ impl sealed::NormOutput for f64 {}
 /// A scalar supported by global sum, norm, and mapped reduction operations.
 ///
 /// Implementations are deliberately sealed to the crate's fixed scalar set:
-/// `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`,
-/// `Complex32`, and `Complex64`.
+/// `i32`, `i64`, `f32`, `f64`, `Complex32`, and `Complex64`.
+///
+/// ```
+/// use num_complex::{Complex32, Complex64};
+/// use pencil_array::SupportedScalar;
+///
+/// fn zero<T: SupportedScalar>() -> T {
+///     T::zero()
+/// }
+/// assert_eq!(zero::<i32>(), 0);
+/// assert_eq!(zero::<i64>(), 0);
+/// assert_eq!(zero::<f32>(), 0.0);
+/// assert_eq!(zero::<f64>(), 0.0);
+/// assert_eq!(zero::<Complex32>(), Complex32::new(0.0, 0.0));
+/// assert_eq!(zero::<Complex64>(), Complex64::new(0.0, 0.0));
+/// ```
+///
+/// No other scalar implements it:
+///
+/// ```compile_fail
+/// fn reducible<T: pencil_array::SupportedScalar>() {}
+/// reducible::<u8>();
+/// ```
 ///
 /// These are low-level hooks. Calls that enter MPI require matching scalar
 /// types, communicators, and collective call order on every rank.
@@ -198,6 +220,24 @@ pub trait SupportedScalar: sealed::Scalar + Equivalence + Copy + 'static {
 /// A supported scalar for order-based global minimum and maximum.
 ///
 /// Complex values intentionally do not implement this trait.
+///
+/// ```
+/// use pencil_array::OrderedScalar;
+///
+/// fn nan<T: OrderedScalar>() -> T {
+///     T::nan_value()
+/// }
+/// // Integers return an unused zero; floats return NaN.
+/// assert_eq!(nan::<i32>(), 0);
+/// assert_eq!(nan::<i64>(), 0);
+/// assert!(nan::<f32>().is_nan());
+/// assert!(nan::<f64>().is_nan());
+/// ```
+///
+/// ```compile_fail
+/// fn ordered<T: pencil_array::OrderedScalar>() {}
+/// ordered::<num_complex::Complex64>();
+/// ```
 pub trait OrderedScalar: SupportedScalar + sealed::Ordered {
     /// Returns a NaN value for the explicit floating-point NaN policy.
     ///
@@ -420,7 +460,7 @@ macro_rules! impl_float_scalar {
     };
 }
 
-impl_integer_scalar!(i8, i16, i32, i64, u8, u16, u32, u64);
+impl_integer_scalar!(i32, i64);
 impl_float_scalar!(f32, f32);
 impl_float_scalar!(f64, f64);
 

@@ -19,8 +19,7 @@
 //! `read_hdf5_serial(path, global_shape, extra_shape, destination)` accept shape
 //! slices and a full flat `IoElement` buffer in logical column-major
 //! `[spatial..., extra...]` order with the first axis fastest. They store one
-//! dataset at `/pencil_io_v4/data`, supporting `i8`/`u8`, `i16`/`u16`,
-//! `i32`/`u32`, `i64`/`u64`, `f32`/`f64`, and
+//! dataset at `/pencil_io_v4/data`, supporting `i32`, `i64`, `f32`, `f64`, and
 //! `num_complex::Complex<f32>`/`Complex<f64>`.
 //! Writes exclusively create a new file (no overwrite); a returned read error
 //! leaves the destination unchanged. Serial APIs do not provide named datasets,
@@ -255,6 +254,18 @@ pub enum IoError {
     InvalidFile {
         /// The structural file property that was invalid.
         reason: &'static str,
+    },
+
+    /// A dataset states a scalar type code this version no longer reads.
+    ///
+    /// Codes `1`, `2`, `3`, `4`, `6`, and `8` named scalars outside the
+    /// supported `i32`/`i64`/`f32`/`f64`/`Complex32`/`Complex64` set. The
+    /// metadata is intact, so this is not a malformed-file error, and the read
+    /// returns before any destination buffer is written.
+    #[error("file stores unsupported scalar type code {code}")]
+    UnsupportedScalar {
+        /// The retired on-disk scalar type code.
+        code: u64,
     },
 
     /// A file was observed before its commit marker.

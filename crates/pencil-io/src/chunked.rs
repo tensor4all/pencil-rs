@@ -216,7 +216,14 @@ fn parse(c: &CartesianCommunicator, b: &[u8], size: usize) -> Result<Header, IoE
     {
         return Err(invalid());
     }
-    let typ = ScalarType::decode(word(b, 4)? as u64, word(b, 5)? as u64).ok_or_else(invalid)?;
+    let (type_code, width) = (word(b, 4)? as u64, word(b, 5)? as u64);
+    let typ = ScalarType::decode(type_code, width).ok_or_else(|| {
+        if crate::format::is_retired_scalar_code(type_code) {
+            IoError::UnsupportedScalar { code: type_code }
+        } else {
+            invalid()
+        }
+    })?;
     let (n, e, m) = (word(b, 6)?, word(b, 7)?, word(b, 8)?);
     if n > MAX_PROTOCOL_RANK || e > MAX_PROTOCOL_RANK || m > MAX_PROTOCOL_RANK {
         return Err(invalid());
@@ -508,8 +515,8 @@ pub(crate) mod tests {
         let dir = support::owned_temp_dir(world, "chunked-native");
         let t = MpiTopology::new(world, [world.size() as usize]).unwrap();
         let p = Pencil::new(t.clone(), [3, 5], [0]).unwrap();
-        let src = PencilArray::from_elem(p.clone(), ExtraShape::scalar(), 42u64).unwrap();
-        let mut dst = PencilArray::from_elem(p, ExtraShape::scalar(), 99u64).unwrap();
+        let src = PencilArray::from_elem(p.clone(), ExtraShape::scalar(), 42i64).unwrap();
+        let mut dst = PencilArray::from_elem(p, ExtraShape::scalar(), 99i64).unwrap();
         let c = t.communicator();
         for mode in [MpiIoMode::Collective, MpiIoMode::Independent] {
             let path = dir.join(format!("{mode:?}"));

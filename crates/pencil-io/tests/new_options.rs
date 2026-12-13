@@ -125,14 +125,8 @@ fn all_raw_scalars(world: &mpi::topology::SimpleCommunicator, dir: &std::path::P
             );
         };
     }
-    scalar!(i8);
-    scalar!(u8);
-    scalar!(i16);
-    scalar!(u16);
     scalar!(i32);
-    scalar!(u32);
     scalar!(i64);
-    scalar!(u64);
     scalar!(f32);
     scalar!(f64);
     macro_rules! complex {

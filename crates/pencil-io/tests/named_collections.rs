@@ -835,14 +835,8 @@ fn scalar_named_roundtrip<T: IoElement + PartialEq + std::fmt::Debug>(
 
 fn named_collections_cover_all_scalar_types(world: &mpi::topology::SimpleCommunicator) {
     let dir = support::owned_temp_dir(world, "io-named-scalars");
-    scalar_named_roundtrip(world, &dir, "i8", -3i8);
-    scalar_named_roundtrip(world, &dir, "u8", 3u8);
-    scalar_named_roundtrip(world, &dir, "i16", -300i16);
-    scalar_named_roundtrip(world, &dir, "u16", 300u16);
     scalar_named_roundtrip(world, &dir, "i32", -30_000i32);
-    scalar_named_roundtrip(world, &dir, "u32", 30_000u32);
     scalar_named_roundtrip(world, &dir, "i64", -3_000_000i64);
-    scalar_named_roundtrip(world, &dir, "u64", 3_000_000u64);
     scalar_named_roundtrip(world, &dir, "f32", 1.25f32);
     scalar_named_roundtrip(world, &dir, "f64", -1.25f64);
     scalar_named_roundtrip(world, &dir, "cf32", Complex::new(1.0f32, -2.0));

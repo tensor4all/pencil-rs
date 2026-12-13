@@ -64,9 +64,11 @@ fastest while the shape attributes stay logical; chunk extents requested through
 the parallel writer options are logical and are reversed once at the native
 boundary. Parallel named datasets live under `/pencil_io_named_v4`, the session
 tree uses `/pencil_io_tree_v4`, and a collection's member count is its final
-combined extra axis. Catalogs report logical global and extra shapes. All 12
-scalar representations are supported: `i8`/`u8`, `i16`/`u16`, `i32`/`u32`, `i64`/`u64`,
-`f32`/`f64`, and `num_complex::Complex<f32>`/`Complex<f64>`. Complex values use
+combined extra axis. Catalogs report logical global and extra shapes. Six
+scalar representations are supported: `i32`, `i64`, `f32`, `f64`, and
+`num_complex::Complex<f32>`/`Complex<f64>`. Their v4 on-disk type codes are
+fixed at 5, 7, 9, 10, 11, and 12; a file that stores one of the retired codes
+1, 2, 3, 4, 6, or 8 is reported as `IoError::UnsupportedScalar`. Complex values use
 little-endian `{r,i}` compound types. A returned read error preserves the entire
 destination. Writes exclusively create files; failed writes may leave a file
 behind, with no rollback or crash-recovery promise. The serial API is limited

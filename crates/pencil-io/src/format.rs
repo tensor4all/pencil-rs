@@ -16,6 +16,29 @@ mod sealed {
 /// Values are identified by a stable code and encoded in canonical
 /// little-endian bytes.  The set intentionally excludes platform-sized and
 /// user-defined types so equal-width values cannot be confused on disk.
+///
+/// ```
+/// use num_complex::Complex;
+/// use pencil_io::IoElement;
+///
+/// // The fixed v4 on-disk code and width each writer stores.
+/// fn stored<T: IoElement>() -> (u64, usize) {
+///     (T::CODE, T::WIDTH)
+/// }
+/// assert_eq!(stored::<i32>(), (5, 4));
+/// assert_eq!(stored::<i64>(), (7, 8));
+/// assert_eq!(stored::<f32>(), (9, 4));
+/// assert_eq!(stored::<f64>(), (10, 8));
+/// assert_eq!(stored::<Complex<f32>>(), (11, 8));
+/// assert_eq!(stored::<Complex<f64>>(), (12, 16));
+/// ```
+///
+/// The retired scalars no longer implement it:
+///
+/// ```compile_fail
+/// fn storable<T: pencil_io::IoElement>() {}
+/// storable::<u8>();
+/// ```
 pub trait IoElement: sealed::Sealed + Copy + 'static {
     /// Stable on-file type code.
     const CODE: u64;
@@ -27,6 +50,44 @@ pub trait IoElement: sealed::Sealed + Copy + 'static {
 
     /// Decodes one canonical little-endian value.
     fn decode_le(bytes: &[u8]) -> Self;
+}
+
+/// Fixed v4 on-disk scalar codes.
+///
+/// A published file keeps its type code forever, so these values never change
+/// and are never renumbered. The retired codes `1, 2, 3, 4, 6, 8` named scalars
+/// this version no longer reads: see [`RETIRED_SCALAR_CODES`].
+pub(crate) mod code {
+    pub(crate) const I32: u64 = 5;
+    pub(crate) const I64: u64 = 7;
+    pub(crate) const F32: u64 = 9;
+    pub(crate) const F64: u64 = 10;
+    pub(crate) const COMPLEX_F32: u64 = 11;
+    pub(crate) const COMPLEX_F64: u64 = 12;
+}
+
+/// Codes and widths of the scalars the supported set was narrowed away from:
+/// `i8`, `u8`, `i16`, `u16`, `u32`, `u64`.
+///
+/// A reader that meets one reports [`crate::IoError::UnsupportedScalar`] rather
+/// than a malformed-file error, because the metadata is intact and only the
+/// scalar is gone.
+#[cfg(any(feature = "mpi", feature = "hdf5"))]
+const RETIRED_SCALAR_CODES: [(u64, usize); 6] = [(1, 1), (2, 1), (3, 2), (4, 2), (6, 4), (8, 8)];
+
+/// True when `code` names a scalar this version no longer reads.
+#[cfg(any(feature = "mpi", feature = "hdf5"))]
+pub(crate) fn is_retired_scalar_code(code: u64) -> bool {
+    retired_scalar_width(code).is_some()
+}
+
+/// The width a retired `code` was stored with.
+#[cfg(any(feature = "mpi", feature = "hdf5"))]
+pub(crate) fn retired_scalar_width(code: u64) -> Option<usize> {
+    RETIRED_SCALAR_CODES
+        .iter()
+        .find(|&&(retired, _)| retired == code)
+        .map(|&(_, width)| width)
 }
 
 /// One row of the stable scalar code/width table.
@@ -41,80 +102,44 @@ pub(crate) struct ScalarShape {
     pub(crate) complex: bool,
 }
 
-/// The stable code/width table for the twelve supported scalar representations.
+/// The stable code/width table for the six supported scalar representations.
 ///
 /// `IoElement`, the MPI catalog decoder and the HDF5 scalar selection all read
 /// this one table, so the code/width pair a writer stores is the pair both
 /// readers accept, and a new scalar is added in one place.
-pub(crate) const SCALARS: [ScalarShape; 12] = [
+pub(crate) const SCALARS: [ScalarShape; 6] = [
     ScalarShape {
-        code: 1,
-        width: 1,
-        #[cfg(feature = "hdf5")]
-        complex: false,
-    },
-    ScalarShape {
-        code: 2,
-        width: 1,
-        #[cfg(feature = "hdf5")]
-        complex: false,
-    },
-    ScalarShape {
-        code: 3,
-        width: 2,
-        #[cfg(feature = "hdf5")]
-        complex: false,
-    },
-    ScalarShape {
-        code: 4,
-        width: 2,
-        #[cfg(feature = "hdf5")]
-        complex: false,
-    },
-    ScalarShape {
-        code: 5,
+        code: code::I32,
         width: 4,
         #[cfg(feature = "hdf5")]
         complex: false,
     },
     ScalarShape {
-        code: 6,
+        code: code::I64,
+        width: 8,
+        #[cfg(feature = "hdf5")]
+        complex: false,
+    },
+    ScalarShape {
+        code: code::F32,
         width: 4,
         #[cfg(feature = "hdf5")]
         complex: false,
     },
     ScalarShape {
-        code: 7,
+        code: code::F64,
         width: 8,
         #[cfg(feature = "hdf5")]
         complex: false,
     },
     ScalarShape {
-        code: 8,
-        width: 8,
-        #[cfg(feature = "hdf5")]
-        complex: false,
-    },
-    ScalarShape {
-        code: 9,
-        width: 4,
-        #[cfg(feature = "hdf5")]
-        complex: false,
-    },
-    ScalarShape {
-        code: 10,
-        width: 8,
-        #[cfg(feature = "hdf5")]
-        complex: false,
-    },
-    ScalarShape {
-        code: 11,
+        code: code::COMPLEX_F32,
         width: 8,
         #[cfg(feature = "hdf5")]
         complex: true,
     },
     ScalarShape {
-        code: 12,
+        code: code::COMPLEX_F64,
         width: 16,
         #[cfg(feature = "hdf5")]
         complex: true,
@@ -127,12 +152,28 @@ pub(crate) fn scalar_shape(code: u64) -> Option<&'static ScalarShape> {
     SCALARS.iter().find(|shape| shape.code == code)
 }
 
+/// The canonical width of one supported code.
+///
+/// A `const` function so [`IoElement::WIDTH`] derives from the table instead of
+/// restating it; a table row added without a matching implementation, or the
+/// reverse, fails to compile.
+const fn table_width(code: u64) -> usize {
+    let mut index = 0;
+    while index < SCALARS.len() {
+        if SCALARS[index].code == code {
+            return SCALARS[index].width;
+        }
+        index += 1;
+    }
+    panic!("scalar code is missing from the shared table")
+}
+
 macro_rules! impl_primitive {
     ($ty:ty, $code:expr) => {
         impl sealed::Sealed for $ty {}
         impl IoElement for $ty {
-            const CODE: u64 = SCALARS[$code - 1].code;
-            const WIDTH: usize = SCALARS[$code - 1].width;
+            const CODE: u64 = $code;
+            const WIDTH: usize = table_width($code);
 
             fn encode_le(self, out: &mut Vec<u8>) {
                 out.extend_from_slice(&self.to_le_bytes());
@@ -145,21 +186,15 @@ macro_rules! impl_primitive {
     };
 }
 
-impl_primitive!(i8, 1);
-impl_primitive!(u8, 2);
-impl_primitive!(i16, 3);
-impl_primitive!(u16, 4);
-impl_primitive!(i32, 5);
-impl_primitive!(u32, 6);
-impl_primitive!(i64, 7);
-impl_primitive!(u64, 8);
-impl_primitive!(f32, 9);
-impl_primitive!(f64, 10);
+impl_primitive!(i32, code::I32);
+impl_primitive!(i64, code::I64);
+impl_primitive!(f32, code::F32);
+impl_primitive!(f64, code::F64);
 
 impl sealed::Sealed for Complex<f32> {}
 impl IoElement for Complex<f32> {
-    const CODE: u64 = SCALARS[10].code;
-    const WIDTH: usize = SCALARS[10].width;
+    const CODE: u64 = code::COMPLEX_F32;
+    const WIDTH: usize = table_width(code::COMPLEX_F32);
 
     fn encode_le(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.re.to_bits().to_le_bytes());
@@ -175,8 +210,8 @@ impl IoElement for Complex<f32> {
 
 impl sealed::Sealed for Complex<f64> {}
 impl IoElement for Complex<f64> {
-    const CODE: u64 = SCALARS[11].code;
-    const WIDTH: usize = SCALARS[11].width;
+    const CODE: u64 = code::COMPLEX_F64;
+    const WIDTH: usize = table_width(code::COMPLEX_F64);
 
     fn encode_le(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.re.to_bits().to_le_bytes());
