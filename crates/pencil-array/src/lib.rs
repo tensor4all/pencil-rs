@@ -50,9 +50,9 @@
 //! does not resize or reallocate the backing vectors. Alltoallv execution makes
 //! no Rust heap allocation of its own, and point-to-point execution allocates
 //! only its receive and send request vectors; caller `Equivalence`
-//! implementations and overlap callbacks may still allocate. A transpose
-//! nested inside a caller's `Equivalence` on the same plan works, but allocates
-//! its per-peer counts on every call. Each peer count must fit
+//! implementations and overlap callbacks may still allocate. An Alltoallv
+//! transpose nested inside a caller's `Equivalence` on the same plan works, but
+//! allocates its per-peer counts on every call. Each peer count must fit
 //! `mpi::Count`; Alltoallv additionally requires each displacement to fit
 //! `mpi::Count`. Segment ends, total lengths, and point-to-point displacements
 //! use checked `usize` arithmetic and may exceed `mpi::Count::MAX`. All segments

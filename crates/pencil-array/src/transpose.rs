@@ -325,7 +325,7 @@ pub(crate) struct TransposePlanCore<const N: usize, const M: usize> {
     // Sized for `peers` at construction. Each preflight moves the storage into
     // its `PreparedExchange`, which refills it and hands it back on drop, so
     // executions do not allocate and nothing stays locked while MPI runs user
-    // datatype code. shortcut: a transpose nested in that code finds the slot
+    // datatype code. shortcut: an Alltoallv nested in that code finds the slot
     // empty and allocates; keep a second slot if nested calls become hot.
     counts: Mutex<ExchangeCounts>,
     descriptor: Vec<u64>,
