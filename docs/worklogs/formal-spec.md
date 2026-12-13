@@ -52,7 +52,11 @@
   pins all GitHub Actions by commit SHA, installs `elan` `v4.5.0` from a
   SHA-256-verified release archive (Lean `v4.37.0-rc2` via
   `spec/lean-toolchain` and pinned Mathlib in `spec/lake-manifest.json`), and
-  verifies `tla2tools.jar` `v1.8.0` by SHA-256. It runs `lean-proofs` and
+  verifies `tla2tools.jar` `v1.7.4` by SHA-256. The `v1.8.0` prerelease
+  replaced the asset pinned in #270, breaking verification before TLC ran.
+  The stable release's jar matches its published checksum and tag revision
+  `5a47802`. Its four P2P runs reached the same distinct state counts as the
+  previous pin. The workflow runs `lean-proofs` and
   `tla-models` only when `spec/**` or that workflow changes (plus
   `workflow_dispatch`), leaving `.github/workflows/ci.yml` and the `main`
   ruleset unchanged so ordinary Rust PRs pay zero formal-verification CI
