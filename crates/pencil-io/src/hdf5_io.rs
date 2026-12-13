@@ -199,23 +199,14 @@ where
     P: AsRef<Path>,
     T: IoElement,
 {
-    write_hdf5_inner(
-        path,
-        view,
-        false,
-        cstr(GROUP_NAME),
-        cstr(DATASET_NAME),
-        false,
-        None,
-        OP_WRITE_HDF5,
-        Hdf5Settings::default(),
-    )
+    write_single_hdf5(path, view, false, OP_WRITE_HDF5, Hdf5Settings::default())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn write_hdf5_inner_options<P, T, const N: usize, const M: usize>(
+fn write_single_hdf5<P, T, const N: usize, const M: usize>(
     path: P,
     view: PencilArrayView<'_, T, N, M>,
+    inject_post_cleanup_failure: bool,
+    operation: u64,
     settings: Hdf5Settings<'_>,
 ) -> Result<(), IoError>
 where
@@ -225,12 +216,12 @@ where
     write_hdf5_inner(
         path,
         view,
-        false,
+        inject_post_cleanup_failure,
         cstr(GROUP_NAME),
         cstr(DATASET_NAME),
         false,
         None,
-        OP_OPTIONS_WRITE_HDF5,
+        operation,
         settings,
     )
 }
@@ -266,13 +257,7 @@ where
             T::WIDTH,
         )?;
     }
-    let path = path_cstring(
-        path.as_ref(),
-        comm,
-        "HDF5 path preparation",
-        crate::MAX_DESCRIPTOR_BYTES,
-        true,
-    )?;
+    let path = descriptor_path(comm, path.as_ref())?;
     let (mut packed, layout) = prepare_write(comm, &view)?;
     if settings.explicit && !settings.agreement.descriptor_agreed() {
         crate::options::agree_decomposition(view.pencil())?;
@@ -357,17 +342,7 @@ where
     P: AsRef<Path>,
     T: IoElement,
 {
-    write_hdf5_inner(
-        path,
-        view,
-        true,
-        cstr(GROUP_NAME),
-        cstr(DATASET_NAME),
-        false,
-        None,
-        OP_WRITE_HDF5,
-        Hdf5Settings::default(),
-    )
+    write_single_hdf5(path, view, true, OP_WRITE_HDF5, Hdf5Settings::default())
 }
 
 /// Creates an exclusive named HDF5 container and writes its first dataset.
@@ -495,14 +470,7 @@ fn check_named_absent(
     link: &CStr,
     hints: &[(String, String)],
 ) -> Result<(), NamedIoError> {
-    let pc = path_cstring(
-        path,
-        comm,
-        "HDF5 path preparation",
-        crate::MAX_DESCRIPTOR_BYTES,
-        true,
-    )
-    .map_err(NamedIoError::Io)?;
+    let pc = descriptor_path(comm, path).map_err(NamedIoError::Io)?;
     let (dup, file) = open_hdf5_comm(comm, &pc, hints, false, true).map_err(NamedIoError::Io)?;
     let group = match collective_handle_phase(
         comm,
@@ -732,14 +700,10 @@ where
     P: AsRef<Path>,
     T: IoElement,
 {
-    write_hdf5_inner(
+    write_single_hdf5(
         path,
         view,
         false,
-        cstr(GROUP_NAME),
-        cstr(DATASET_NAME),
-        false,
-        None,
         OP_WRITE_HDF5,
         Hdf5Settings {
             agreement: Agreement::Descriptor,
@@ -758,17 +722,7 @@ where
     P: AsRef<Path>,
     T: IoElement,
 {
-    write_hdf5_inner(
-        path,
-        view,
-        false,
-        cstr(GROUP_NAME),
-        cstr(DATASET_NAME),
-        false,
-        None,
-        OP_OPTIONS_WRITE_HDF5,
-        settings,
-    )
+    write_single_hdf5(path, view, false, OP_OPTIONS_WRITE_HDF5, settings)
 }
 
 /// Reads the version-4 HDF5 dataset collectively without modifying the destination on failure.
@@ -872,13 +826,7 @@ where
             T::WIDTH,
         )?;
     }
-    let path = path_cstring(
-        path.as_ref(),
-        comm,
-        "HDF5 path preparation",
-        crate::MAX_DESCRIPTOR_BYTES,
-        true,
-    )?;
+    let path = descriptor_path(comm, path.as_ref())?;
     let layout = prepare_read_staging(
         comm,
         target.first(),
@@ -1089,22 +1037,15 @@ pub(crate) fn validate_controls(
         && settings.deflate.is_none_or(|level| level <= 9)
         && !(filtered && !settings.collective && settings.chunks.is_some());
     agree_phase(comm, valid, "HDF5 filter/chunk validation")?;
-    let len = if let Some(chunks) = settings.chunks {
-        extra[0] = 2;
-        extra[1] = u64::from(settings.shuffle);
-        extra[2] = settings.deflate.map_or(0, |level| u64::from(level) + 1);
-        extra[3] = chunks.len() as u64;
-        for (dst, &x) in extra[4..].iter_mut().zip(chunks) {
-            *dst = x as u64;
-        }
-        chunks.len() + 4
-    } else {
-        extra[0] = 2;
-        extra[1] = u64::from(settings.shuffle);
-        extra[2] = settings.deflate.map_or(0, |level| u64::from(level) + 1);
-        extra[3] = 0;
-        4
-    };
+    let chunks = settings.chunks.unwrap_or(&[]);
+    extra[0] = 2;
+    extra[1] = u64::from(settings.shuffle);
+    extra[2] = settings.deflate.map_or(0, |level| u64::from(level) + 1);
+    extra[3] = chunks.len() as u64;
+    for (dst, &x) in extra[4..].iter_mut().zip(chunks) {
+        *dst = x as u64;
+    }
+    let len = chunks.len() + 4;
     crate::options::agree_controls(
         comm,
         if settings.collective {
@@ -3042,6 +2983,19 @@ fn agree_session_descriptor(
 /// Converts one path and agrees its rules; `content_agreed` skips the bound and
 /// content agreements when a prior descriptor agreement already covered them.
 ///
+fn descriptor_path(
+    comm: &mpi::topology::CartesianCommunicator,
+    path: &Path,
+) -> Result<CString, IoError> {
+    path_cstring(
+        path,
+        comm,
+        "HDF5 path preparation",
+        crate::MAX_DESCRIPTOR_BYTES,
+        true,
+    )
+}
+
 /// `path_bytes` is the only byte conversion, so the single, named, catalog and
 /// session entry points accept and reject the same path. Without a prior
 /// descriptor agreement the path is a session descriptor: the non-empty/NUL
