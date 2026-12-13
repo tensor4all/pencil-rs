@@ -581,7 +581,7 @@ where
         let mut send_requests = Vec::new();
         let mut receive_requests = Vec::new();
         let (receive_slots, send_slots) = match preflight.as_ref() {
-            Ok(prepared) => plan.request_counts(prepared),
+            Ok(_) => plan.request_counts(),
             Err(_) => (0, 0),
         };
         // Reserve the actual request vectors before packing or posting.

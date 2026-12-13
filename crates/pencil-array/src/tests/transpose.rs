@@ -622,13 +622,6 @@ fn region_walk_wraps_length_one_axis_without_overflow() {
     pack_source_regions(&[peer], &layout, &storage, &mut send_buffer, 2, 1);
 }
 
-#[test]
-fn descriptor_count_boundary_is_checked_without_allocation() {
-    let maximum = usize::try_from(Count::MAX).expect("Count::MAX fits usize");
-    assert!(checked_count_len(maximum).is_ok());
-    assert!(checked_count_len(maximum + 1).is_err());
-}
-
 /// One-dimensional peers whose send and receive segments are identical.
 /// Each tuple is `(spatial_count, spatial_displacement)`.
 #[allow(clippy::single_range_in_vec_init)]
@@ -665,6 +658,18 @@ fn zero_direction(peers: &mut [PeerMetadata<1>], send_side: bool) {
     }
 }
 
+/// Runs `prepare_exchange_counts` into fresh storage.
+fn prepare_counts<const N: usize>(
+    peers: &[PeerMetadata<N>],
+    batch: usize,
+    coordinate_extent: usize,
+    mode: CommunicationMode,
+) -> Result<ExchangeCounts, TransposeError> {
+    let mut counts = ExchangeCounts::default();
+    prepare_exchange_counts(peers, batch, coordinate_extent, mode, &mut counts)?;
+    Ok(counts)
+}
+
 fn count_values(values: &[usize]) -> Vec<Count> {
     values
         .iter()
@@ -694,8 +699,7 @@ fn count_limits_accept_issue_peer_sizes() {
             }
         );
 
-        let prepared = prepare_exchange_counts(&peers, 1, peers.len(), mode).unwrap();
-        assert_eq!(prepared.requirements, requirements);
+        let prepared = prepare_counts(&peers, 1, peers.len(), mode).unwrap();
         assert_eq!(prepared.send_counts, count_values(&[count, count]));
         assert_eq!(prepared.receive_counts, count_values(&[count, count]));
         if mode == CommunicationMode::AllToAllv {
@@ -706,6 +710,19 @@ fn count_limits_accept_issue_peer_sizes() {
             assert!(prepared.receive_displacements.is_empty());
         }
     }
+}
+
+#[test]
+fn reused_exchange_counts_hold_only_the_latest_exchange() {
+    let mut counts = ExchangeCounts::default();
+    let peers = count_test_peers(&[(2, 0), (3, 2)]);
+    prepare_exchange_counts(&peers, 1, 2, CommunicationMode::AllToAllv, &mut counts).unwrap();
+    let peers = count_test_peers(&[(4, 0)]);
+    prepare_exchange_counts(&peers, 1, 1, CommunicationMode::PointToPoint, &mut counts).unwrap();
+    assert_eq!(counts.send_counts, count_values(&[4]));
+    assert_eq!(counts.receive_counts, count_values(&[4]));
+    assert!(counts.send_displacements.is_empty());
+    assert!(counts.receive_displacements.is_empty());
 }
 
 #[test]
@@ -723,9 +740,7 @@ fn count_limits_keep_point_to_point_displacements_in_usize() {
             receive_len: total,
         }
     );
-    let prepared =
-        prepare_exchange_counts(&peers, 1, peers.len(), CommunicationMode::PointToPoint).unwrap();
-    assert_eq!(prepared.requirements, requirements);
+    let prepared = prepare_counts(&peers, 1, peers.len(), CommunicationMode::PointToPoint).unwrap();
     assert_eq!(prepared.send_counts, count_values(&[count, count, count]));
     assert_eq!(
         prepared.receive_counts,
@@ -739,7 +754,7 @@ fn count_limits_keep_point_to_point_displacements_in_usize() {
         TransposeError::CountOverflow,
     );
     assert_eq!(
-        prepare_exchange_counts(&peers, 1, peers.len(), CommunicationMode::AllToAllv).unwrap_err(),
+        prepare_counts(&peers, 1, peers.len(), CommunicationMode::AllToAllv).unwrap_err(),
         TransposeError::CountOverflow,
     );
 }
@@ -760,8 +775,7 @@ fn count_limits_bound_peer_counts_and_arithmetic() {
                 receive_len: maximum,
             }
         );
-        let prepared = prepare_exchange_counts(&peers, 1, peers.len(), mode).unwrap();
-        assert_eq!(prepared.requirements, requirements);
+        let prepared = prepare_counts(&peers, 1, peers.len(), mode).unwrap();
         assert_eq!(prepared.send_counts, count_values(&[maximum]));
         assert_eq!(prepared.receive_counts, count_values(&[maximum]));
     }
@@ -780,7 +794,7 @@ fn count_limits_bound_peer_counts_and_arithmetic() {
                 TransposeError::CountOverflow,
             );
             assert_eq!(
-                prepare_exchange_counts(&peers, batch, peers.len(), mode).unwrap_err(),
+                prepare_counts(&peers, batch, peers.len(), mode).unwrap_err(),
                 TransposeError::CountOverflow,
             );
         }
@@ -791,7 +805,7 @@ fn count_limits_bound_peer_counts_and_arithmetic() {
             TransposeError::CountOverflow,
         );
         assert_eq!(
-            prepare_exchange_counts(&peers, 1, peers.len(), mode).unwrap_err(),
+            prepare_counts(&peers, 1, peers.len(), mode).unwrap_err(),
             TransposeError::CountOverflow,
         );
 
@@ -804,7 +818,7 @@ fn count_limits_bound_peer_counts_and_arithmetic() {
             }
         );
         assert_eq!(
-            prepare_exchange_counts(&peers, 1, peers.len(), mode).unwrap_err(),
+            prepare_counts(&peers, 1, peers.len(), mode).unwrap_err(),
             TransposeError::PreparationFailed,
         );
 
@@ -817,8 +831,7 @@ fn count_limits_bound_peer_counts_and_arithmetic() {
                 receive_len: 0,
             }
         );
-        let prepared = prepare_exchange_counts(&peers, 0, peers.len(), mode).unwrap();
-        assert_eq!(prepared.requirements, requirements);
+        let prepared = prepare_counts(&peers, 0, peers.len(), mode).unwrap();
         assert_eq!(prepared.send_counts, count_values(&[0]));
         assert_eq!(prepared.receive_counts, count_values(&[0]));
         if mode == CommunicationMode::AllToAllv {
@@ -847,7 +860,7 @@ fn count_limits_check_send_and_receive_independently() {
                     TransposeError::CountOverflow,
                 );
                 assert_eq!(
-                    prepare_exchange_counts(&peers, batch, peers.len(), mode).unwrap_err(),
+                    prepare_counts(&peers, batch, peers.len(), mode).unwrap_err(),
                     TransposeError::CountOverflow,
                 );
             }
@@ -863,7 +876,7 @@ fn count_limits_check_send_and_receive_independently() {
                 }
             );
             assert_eq!(
-                prepare_exchange_counts(&peers, 1, peers.len(), mode).unwrap_err(),
+                prepare_counts(&peers, 1, peers.len(), mode).unwrap_err(),
                 TransposeError::PreparationFailed,
             );
         }
@@ -884,7 +897,7 @@ fn count_limits_reject_invalid_peer_indices() {
             expected,
         );
         assert_eq!(
-            prepare_exchange_counts(&peers, 1, peers.len(), mode).unwrap_err(),
+            prepare_counts(&peers, 1, peers.len(), mode).unwrap_err(),
             TransposeError::PreparationFailed,
         );
 
@@ -895,7 +908,7 @@ fn count_limits_reject_invalid_peer_indices() {
             expected,
         );
         assert_eq!(
-            prepare_exchange_counts(&peers, 1, peers.len(), mode).unwrap_err(),
+            prepare_counts(&peers, 1, peers.len(), mode).unwrap_err(),
             TransposeError::PreparationFailed,
         );
 
@@ -906,7 +919,7 @@ fn count_limits_reject_invalid_peer_indices() {
             expected,
         );
         assert_eq!(
-            prepare_exchange_counts(&peers, 1, 1, mode).unwrap_err(),
+            prepare_counts(&peers, 1, 1, mode).unwrap_err(),
             TransposeError::PreparationFailed,
         );
     }

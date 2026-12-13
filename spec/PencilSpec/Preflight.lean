@@ -55,7 +55,7 @@ ranks. The last column names the prior agreement that fixes the count.
 | `spatial_remap.rs` zero-sized `T` local return | no reduction; every rank returns a local `Err` | the agreed descriptor, which encodes `size_of::<T>()` and `type_name::<T>()` |
 | `collectives.rs` `prepare_layout` via `agree_descriptor` and `collective_descriptor` | readiness MIN, then MIN and MAX over `u32` words | the header's expected descriptor length |
 | `collectives.rs` `prepare_map_reduce_many` via `collective_descriptor` | fixed MAX over 4 `u64` words for readiness and length, then descriptor agreement | the header fixes input count, not descriptor length; the fixed MAX explicitly agrees lengths |
-| `transpose.rs` `collective_descriptor` | `collective_valid` on readiness, then one MAX over `2 * len` | the header's descriptor length word |
+| `transpose.rs` `agree_descriptor_words` | one MAX over `[chunk, !chunk]` per `WORD_CHUNK` chunk; plan construction first agrees descriptor readiness with `collective_valid` | the header's descriptor length word |
 | `point_to_point_transpose.rs` `agree_preflight_and_reservation` | one MIN over two `i32` flags | constant |
 
 Out of scope here: `topology.rs`'s constructor MIN/MAX, which agrees the process

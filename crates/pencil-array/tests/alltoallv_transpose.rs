@@ -2284,9 +2284,9 @@ fn run_metadata_only_count_limits(topology: &Arc<MpiTopology<1>>) {
     );
 }
 
-/// Repeated executions do not allocate (#255): the first call may size the
-/// workspace's per-peer counts, later calls reuse them. Point-to-point still
-/// reserves its receive and send request vectors on every call.
+/// Executions do not allocate (#255), from the first call on: the plan owns
+/// its per-peer counts and the descriptor is agreed from stack chunks.
+/// Point-to-point still reserves its receive and send request vectors.
 fn run_steady_state_allocations(topology: &Arc<MpiTopology<1>>) {
     let [source_pencil, destination_pencil] =
         [([0], [0, 1]), ([1], [1, 0])].map(|(decomposition, permutation)| {
@@ -2426,22 +2426,95 @@ fn run_steady_state_allocations(topology: &Arc<MpiTopology<1>>) {
             ]
         })
         .collect();
-    println!("steady-state allocations: alltoallv={alltoallv:?} point_to_point={point_to_point:?}");
+    println!("execution allocations: alltoallv={alltoallv:?} point_to_point={point_to_point:?}");
 
-    for calls in &alltoallv[1..] {
+    for calls in &alltoallv {
         assert_eq!(
             calls, &[0; 6],
             "Alltoallv executions allocate: {alltoallv:?}"
         );
     }
     // The last entry runs two transposes, so it reserves twice.
-    for calls in &point_to_point[1..] {
+    for calls in &point_to_point {
         assert_eq!(
             calls,
             &[2, 2, 2, 2, 2, 2, 2, 4],
             "point-to-point executions allocate beyond their request vectors: {point_to_point:?}"
         );
     }
+}
+
+/// Seventy extra axes spread the execution descriptor over three 64-word
+/// agreement chunks. Every rank reports a difference in the first or the last
+/// chunk as a descriptor mismatch and leaves the destination untouched.
+fn run_chunked_descriptor_agreement(topology: &Arc<MpiTopology<1>>) {
+    fn execute<T: mpi::datatype::Equivalence + Copy + PartialEq + Debug>(
+        [source_pencil, destination_pencil]: &[Arc<Pencil<2, 1>>; 2],
+        extra: &ExtraShape,
+        value: T,
+        fill: T,
+    ) -> [Result<(), AllToAllvTransposeError>; 2] {
+        let source =
+            PencilArray::from_elem(Arc::clone(source_pencil), extra.clone(), value).unwrap();
+        let mut destination =
+            PencilArray::from_elem(Arc::clone(destination_pencil), extra.clone(), fill).unwrap();
+        let alltoallv =
+            AllToAllvTransposePlan::new(Arc::clone(source_pencil), Arc::clone(destination_pencil))
+                .unwrap();
+        let point_to_point = PointToPointTransposePlan::new(
+            Arc::clone(source_pencil),
+            Arc::clone(destination_pencil),
+        )
+        .unwrap();
+        let mut workspace = workspace_for(&alltoallv, extra, fill);
+        let results = [
+            alltoallv.execute_views(source.view(), destination.view_mut(), &mut workspace),
+            point_to_point.execute_views(source.view(), destination.view_mut(), &mut workspace),
+        ];
+        let expected = if results[0].is_ok() { value } else { fill };
+        assert!(
+            destination
+                .as_slice()
+                .iter()
+                .all(|&element| element == expected)
+        );
+        results
+    }
+
+    let pencils = [([0], [0, 1]), ([1], [1, 0])].map(|(decomposition, permutation)| {
+        Pencil::<2, 1>::new_permuted(
+            Arc::clone(topology),
+            [7, 9],
+            decomposition,
+            AxisPermutation::new(permutation).unwrap(),
+        )
+        .unwrap()
+    });
+    let uniform = ExtraShape::new(vec![1; 70]).unwrap();
+    assert_eq!(execute(&pencils, &uniform, 7_u64, 0), [Ok(()), Ok(())]);
+    if topology.communicator().size() == 1 {
+        return;
+    }
+    let rank_zero = topology.communicator().rank() == 0;
+    let mismatch = [
+        Err(AllToAllvTransposeError::CollectiveDescriptorMismatch),
+        Err(AllToAllvTransposeError::CollectiveDescriptorMismatch),
+    ];
+
+    let mut early = vec![1; 70];
+    if rank_zero {
+        early[0] = 2;
+    }
+    let early = ExtraShape::new(early).unwrap();
+    assert_eq!(execute(&pencils, &early, 7_u64, 0), mismatch);
+
+    // `u64` and `i64` names have one length, so only the last chunk differs.
+    let results = if rank_zero {
+        execute(&pencils, &uniform, 7_i64, 0)
+    } else {
+        execute(&pencils, &uniform, 7_u64, 0)
+    };
+    assert_eq!(results, mismatch);
 }
 
 #[test]
@@ -2502,6 +2575,7 @@ fn alltoallv_transpose_integration() {
     #[cfg(target_pointer_width = "64")]
     run_metadata_only_count_limits(&topology_1d);
     run_steady_state_allocations(&topology_1d);
+    run_chunked_descriptor_agreement(&topology_1d);
     world.barrier();
 
     let source_pencil = Pencil::<2, 1>::new_permuted(
