@@ -405,10 +405,11 @@ impl Fold {
     }
 
     fn strides(self) -> Result<[isize; 3], MpiFftError> {
+        let to_isize = |v: usize| isize::try_from(v).map_err(|_| FftError::PreparationFailed);
         let [leading, line, _] = self.dims;
-        let leading = isize::try_from(leading).map_err(|_| FftError::PreparationFailed)?;
+        let leading = to_isize(leading)?;
         let block = leading
-            .checked_mul(isize::try_from(line).map_err(|_| FftError::PreparationFailed)?)
+            .checked_mul(to_isize(line)?)
             .ok_or(FftError::PreparationFailed)?;
         Ok([1, leading, block])
     }
@@ -864,6 +865,9 @@ fn build_descriptor<const N: usize, const M: usize>(
     // A rank-local allocation failure here would return before the next
     // agreement and leave the peers inside it, so this allocates normally:
     // resource failures are not converted into rank-local errors.
+    let to_word = |v: usize| -> Result<u64, MpiFftError> {
+        u64::try_from(v).map_err(|_| FftError::PreparationFailed.into())
+    };
     let mut descriptor = Vec::with_capacity(length);
     let extra_rank = extra_shape.dimensions().len();
     let extents = global_shape
@@ -873,7 +877,7 @@ fn build_descriptor<const N: usize, const M: usize>(
         .chain(extra_shape.dimensions().iter())
         .chain(std::iter::once(&scalar_width));
     for &extent in extents {
-        descriptor.push(u64::try_from(extent).map_err(|_| FftError::PreparationFailed)?);
+        descriptor.push(to_word(extent)?);
     }
     let (axes, values, norm_word) = match request {
         Request::Fft {
@@ -906,7 +910,7 @@ fn build_descriptor<const N: usize, const M: usize>(
     descriptor.extend(values);
     let (real_axis, real_len) = request.boundary().map_or((0, 0), |b| (b.axis, b.n));
     for word in [real_axis, real_len] {
-        descriptor.push(u64::try_from(word).map_err(|_| FftError::PreparationFailed)?);
+        descriptor.push(to_word(word)?);
     }
     descriptor.push(norm_word);
     descriptor.push(layout.transpose_method.descriptor_word());
@@ -917,6 +921,19 @@ fn build_descriptor<const N: usize, const M: usize>(
         return Err(FftError::PreparationFailed.into());
     }
     Ok(descriptor)
+}
+
+/// Runs the shared pre-check of one local stage: test failure hook, then exact
+/// folded lengths of both buffers in caller order.
+fn check_stage(a: Fold, a_len: usize, b: Fold, b_len: usize) -> Result<(), MpiFftError> {
+    #[cfg(test)]
+    if consume_stage_failure() {
+        return Err(FftError::PreparationFailed.into());
+    }
+    if a.len()? != a_len || b.len()? != b_len {
+        return Err(FftError::PreparationFailed.into());
+    }
+    Ok(())
 }
 
 /// Runs one folded stage out of place on the plan's local backend.
@@ -931,14 +948,7 @@ fn stage_into<R: FftReal, const N: usize, const M: usize>(
 where
     Complex<R>: TensorScalar,
 {
-    #[cfg(test)]
-    if consume_stage_failure() {
-        return Err(FftError::PreparationFailed.into());
-    }
-    let len = stage.fold.len()?;
-    if len != source.len() || len != destination.len() {
-        return Err(FftError::PreparationFailed.into());
-    }
+    check_stage(stage.fold, source.len(), stage.fold, destination.len())?;
     if stage.fold.is_empty() {
         return Ok(());
     }
@@ -967,13 +977,7 @@ fn stage_in_place<R: FftReal, const N: usize, const M: usize>(
 where
     Complex<R>: TensorScalar,
 {
-    #[cfg(test)]
-    if consume_stage_failure() {
-        return Err(FftError::PreparationFailed.into());
-    }
-    if stage.fold.len()? != data.len() {
-        return Err(FftError::PreparationFailed.into());
-    }
+    check_stage(stage.fold, data.len(), stage.fold, data.len())?;
     if stage.fold.is_empty() {
         return Ok(());
     }
@@ -1035,14 +1039,6 @@ where
     }
     Ok(())
 }
-
-/// The local preparation step that warms the stages on plan-owned buffers.
-type Warm<'a, const N: usize, const M: usize> = &'a dyn Fn(
-    &LocalExec,
-    &[UnifiedStage<N, M>],
-    Option<&RealBoundary<N, M>>,
-    FftNorm,
-) -> Result<(), MpiFftError>;
 
 /// The agreed route of one plan, before its local stages are prepared.
 struct RouteParts<const N: usize, const M: usize> {
@@ -1197,7 +1193,12 @@ fn build_fft_core<R: FftReal, const N: usize, const M: usize>(
     layout: DistributedLayout,
     orientation: Option<Orientation>,
     engine: Result<CpuEngine, MpiFftError>,
-    warm: Warm<'_, N, M>,
+    warm: impl Fn(
+        &LocalExec,
+        &[UnifiedStage<N, M>],
+        Option<&RealBoundary<N, M>>,
+        FftNorm,
+    ) -> Result<(), MpiFftError>,
 ) -> Result<UnifiedCore<N, M>, MpiFftError> {
     build_core::<R, N, M, _>(
         input,
@@ -1477,10 +1478,16 @@ where
         layout: DistributedLayout,
         engine: Result<CpuEngine, MpiFftError>,
     ) -> Result<Self, MpiFftError> {
-        let warm: Warm<'_, N, M> =
-            &|exec, stages, _, norm| warm_stages::<R, N, M>(exec, stages, norm);
-        build_fft_core::<R, N, M>(input, extra, options, layout, None, engine, warm)
-            .map(|core| Self::from_core(core).with_stage(same_type::c2c::<R, N, M>))
+        build_fft_core::<R, N, M>(
+            input,
+            extra,
+            options,
+            layout,
+            None,
+            engine,
+            |exec, stages, _, norm| warm_stages::<R, N, M>(exec, stages, norm),
+        )
+        .map(|core| Self::from_core(core).with_stage(same_type::c2c::<R, N, M>))
     }
 }
 
@@ -1640,19 +1647,28 @@ fn copy_out<T: Copy, const N: usize, const M: usize>(
     Ok(())
 }
 
-/// Agrees the plan descriptor plus the run options before any write.
-fn agree_run<const N: usize, const M: usize>(
+/// Agrees the plan descriptor, validates run options, and agrees local preflight.
+fn begin_run<const N: usize, const M: usize>(
     communicator: &mpi::topology::CartesianCommunicator,
     core: &UnifiedCore<N, M>,
-    operation: u32,
+    direction: RunDirection,
+    in_place: bool,
     run: MpiFftRunOptions,
+    preflight: impl FnOnce() -> Result<(), MpiFftError>,
 ) -> Result<(), MpiFftError> {
     agree_execution_descriptor_ref::<N, M>(
         communicator,
-        run.operation_word(operation),
+        run.operation_word(direction.operation(in_place)),
         &core.descriptor,
     )?;
-    Ok(())
+    run.validate(in_place, core.layout.transpose_method)?;
+    let preflight = preflight();
+    if collective_valid(communicator, preflight.is_ok()) {
+        return Ok(());
+    }
+    Err(preflight
+        .err()
+        .unwrap_or(FftError::CollectivePreconditionFailed.into()))
 }
 
 /// Collects the first local stage failure while every collective step still runs.
@@ -1854,49 +1870,50 @@ where
 }
 
 #[cfg(test)]
-thread_local! {
-    static PREPARE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static STAGE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static OVERLAP_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
+macro_rules! failure_hook {
+    ($(#[$doc:meta])* $flag:ident, $inject:ident, $consume:ident) => {
+        thread_local! {
+            static $flag: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
 
-/// Makes the next local stage preparation fail on this rank.
-#[cfg(test)]
-pub(crate) fn inject_prepare_failure() {
-    PREPARE_FAILURE.with(|slot| slot.set(true));
-}
+        $(#[$doc])*
+        pub(crate) fn $inject() {
+            $flag.with(|slot| slot.set(true));
+        }
 
-/// Makes the next local stage fail on this rank, out of place or in place, in
-/// either direction. The hook sits in both backend call helpers, `stage_into`
-/// and `stage_in_place`, so it also reaches the out-of-place inverse, whose
-/// first stage runs inside the layout-changing write.
-#[cfg(test)]
-pub(crate) fn inject_stage_failure() {
-    STAGE_FAILURE.with(|slot| slot.set(true));
+        fn $consume() -> bool {
+            $flag.with(|slot| slot.replace(false))
+        }
+    };
 }
 
 #[cfg(test)]
-fn consume_prepare_failure() -> bool {
-    PREPARE_FAILURE.with(|slot| slot.replace(false))
-}
+failure_hook!(
+    /// Makes the next local stage preparation fail on this rank.
+    PREPARE_FAILURE,
+    inject_prepare_failure,
+    consume_prepare_failure
+);
 
 #[cfg(test)]
-fn consume_stage_failure() -> bool {
-    STAGE_FAILURE.with(|slot| slot.replace(false))
-}
-
-/// Makes the next local stage that runs inside an overlapped transition panic
-/// on this rank. A stage outside an overlap callback is untouched, so a run
-/// that never reaches the callback does not panic here.
-#[cfg(test)]
-pub(crate) fn inject_overlap_panic() {
-    OVERLAP_PANIC.with(|slot| slot.set(true));
-}
+failure_hook!(
+    /// Makes the next local stage fail on this rank, out of place or in place, in
+    /// either direction. The hook sits in `check_stage`, so it reaches every
+    /// local stage including the out-of-place inverse and real boundary stages.
+    STAGE_FAILURE,
+    inject_stage_failure,
+    consume_stage_failure
+);
 
 #[cfg(test)]
-fn consume_overlap_panic() -> bool {
-    OVERLAP_PANIC.with(|slot| slot.replace(false))
-}
+failure_hook!(
+    /// Makes the next local stage that runs inside an overlapped transition panic
+    /// on this rank. A stage outside an overlap callback is untouched, so a run
+    /// that never reaches the callback does not panic here.
+    OVERLAP_PANIC,
+    inject_overlap_panic,
+    consume_overlap_panic
+);
 
 pub(super) mod collections;
 mod r2r_stage;

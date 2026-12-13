@@ -1,7 +1,7 @@
 use super::{
     CarrierState, FftError, MpiFftError, MpiFftInPlaceArray, MpiFftPlan, MpiFftRunOptions,
     MpiFftRunReport, MpiFftWorkspace, RunDirection, StageOutcome, Transition, UnifiedCore,
-    agree_run, collections, collective_valid, copy_into, copy_out, initialized_vec, map_array,
+    begin_run, collections, copy_into, copy_out, initialized_vec, map_array,
     preflight_out_of_place, run_transition, run_transition_and_stage, stage_in_place, stage_into,
     validate_transpose_lengths, write_stage_and_commit_layout,
 };
@@ -499,14 +499,9 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     ) -> Result<MpiFftRunReport<N>, MpiFftError> {
         let communicator = self.core.input_pencil().topology().communicator();
         let mut outcome = StageOutcome::new(run);
-        agree_run(communicator, &self.core, direction.operation(false), run)?;
-        run.validate(false, self.core.layout.transpose_method)?;
-        let preflight = preflight_out_of_place(&self.core, direction, src, dst, ws);
-        if !collective_valid(communicator, preflight.is_ok()) {
-            return Err(preflight
-                .err()
-                .unwrap_or(FftError::CollectivePreconditionFailed.into()));
-        }
+        begin_run(communicator, &self.core, direction, false, run, || {
+            preflight_out_of_place(&self.core, direction, src, dst, ws)
+        })?;
 
         let transitions = match direction {
             RunDirection::Forward => self.execute_forward(&mut outcome, src, dst, ws),
@@ -535,14 +530,9 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     ) -> Result<MpiFftRunReport<N>, MpiFftError> {
         let communicator = self.core.input_pencil().topology().communicator();
         let mut outcome = StageOutcome::new(run);
-        agree_run(communicator, &self.core, direction.operation(true), run)?;
-        run.validate(true, self.core.layout.transpose_method)?;
-        let preflight = self.preflight_in_place(direction, carrier, ws);
-        if !collective_valid(communicator, preflight.is_ok()) {
-            return Err(preflight
-                .err()
-                .unwrap_or(FftError::CollectivePreconditionFailed.into()));
-        }
+        begin_run(communicator, &self.core, direction, true, run, || {
+            self.preflight_in_place(direction, carrier, ws)
+        })?;
 
         let target = match direction {
             RunDirection::Forward => CarrierState::Output,

@@ -29,15 +29,15 @@ use super::spectrum::{
 use super::{
     Fold, LocalExec, MpiFftError, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace,
     Orientation, RealBoundary, RealStaging, RequestedBoundary, RouteParts, RunDirection,
-    StageOutcome, UnifiedCore, UnifiedStage, Warm, agree_run, build_fft_core, collections,
+    StageOutcome, UnifiedCore, UnifiedStage, begin_run, build_fft_core, check_stage, collections,
     copy_into, copy_out, map_array, map_backend, preflight_out_of_place, run_transition,
     run_transition_and_stage, stage_in_place, stage_into, stage_options,
     validate_transpose_lengths, write_stage_and_commit_layout,
 };
 use crate::distributed::CollectionError;
 use crate::distributed::{
-    DistributedLayout, FftError, Transition, agree_result, collective_valid, initialized_vec,
-    registered_pencils, zero_complex,
+    DistributedLayout, FftError, Transition, agree_result, initialized_vec, registered_pencils,
+    zero_complex,
 };
 use crate::{Complex, FftReal};
 
@@ -182,13 +182,7 @@ fn boundary_rfft<R: FftReal + TensorScalar, const N: usize, const M: usize>(
 where
     Complex<R>: TensorScalar,
 {
-    #[cfg(test)]
-    if super::consume_stage_failure() {
-        return Err(FftError::PreparationFailed.into());
-    }
-    if real.fold.len()? != source.len() || stage.fold.len()? != destination.len() {
-        return Err(FftError::PreparationFailed.into());
-    }
+    check_stage(real.fold, source.len(), stage.fold, destination.len())?;
     if stage.fold.is_empty() {
         return Ok(());
     }
@@ -207,13 +201,7 @@ fn boundary_irfft<R: FftReal + TensorScalar, const N: usize, const M: usize>(
 where
     Complex<R>: TensorScalar,
 {
-    #[cfg(test)]
-    if super::consume_stage_failure() {
-        return Err(FftError::PreparationFailed.into());
-    }
-    if stage.fold.len()? != source.len() || real.fold.len()? != destination.len() {
-        return Err(FftError::PreparationFailed.into());
-    }
+    check_stage(stage.fold, source.len(), real.fold, destination.len())?;
     if stage.fold.is_empty() {
         return Ok(());
     }
@@ -812,14 +800,9 @@ fn execute_real<A, B, R, const N: usize, const M: usize>(
 ) -> Result<MpiFftRunReport<N>, MpiFftError> {
     let communicator = core.input_pencil().topology().communicator();
     let mut outcome = StageOutcome::new(run);
-    agree_run(communicator, core, direction.operation(false), run)?;
-    run.validate(false, core.layout.transpose_method)?;
-    let preflight = preflight_real(core, direction, src, dst, ws);
-    if !collective_valid(communicator, preflight.is_ok()) {
-        return Err(preflight
-            .err()
-            .unwrap_or(FftError::CollectivePreconditionFailed.into()));
-    }
+    begin_run(communicator, core, direction, false, run, || {
+        preflight_real(core, direction, src, dst, ws)
+    })?;
     // A transition error is agreed inside the transport, so every rank returns
     // here at once. A local stage failure is agreed below, or before the
     // spectrum check of a complex-to-real run.
@@ -880,7 +863,6 @@ fn build_real<R: FftReal + TensorScalar, const N: usize, const M: usize>(
 where
     Complex<R>: TensorScalar,
 {
-    let warm: Warm<'_, N, M> = &warm_real::<R, N, M>;
     build_fft_core::<R, N, M>(
         input,
         extra,
@@ -888,7 +870,7 @@ where
         layout,
         Some(orientation),
         engine,
-        warm,
+        warm_real::<R, N, M>,
     )
 }
 
