@@ -56,6 +56,39 @@ where
 }
 
 #[allow(dead_code)]
+pub(crate) fn root_image<C>(world: &C, path: &Path) -> Vec<u8>
+where
+    C: CommunicatorCollectives,
+{
+    let prepared = if world.rank() == 0 {
+        std::fs::read(path)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                let len = i32::try_from(bytes.len()).map_err(|error| error.to_string())?;
+                Ok((bytes, len))
+            })
+    } else {
+        Ok((Vec::new(), 0))
+    };
+    if !all_ranks(world, prepared.is_ok()) {
+        panic!(
+            "root image observation failed: {}",
+            prepared.err().unwrap_or_default()
+        );
+    }
+    let (mut bytes, mut len) = prepared.unwrap_or_default();
+    world.process_at_rank(0).broadcast_into(&mut len);
+    bytes.resize(len as usize, 0);
+    world.process_at_rank(0).broadcast_into(&mut bytes[..]);
+    bytes
+}
+
+#[allow(dead_code)]
+pub(crate) fn root_absent<C: Communicator>(world: &C, path: &Path) -> bool {
+    world.rank() != 0 || path.try_exists().map(|exists| !exists).unwrap_or(false)
+}
+
+#[allow(dead_code)]
 pub(crate) fn reset_file<C>(world: &C, path: &Path)
 where
     C: CommunicatorCollectives,

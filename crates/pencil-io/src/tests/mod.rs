@@ -1,3 +1,4 @@
+#[cfg(feature = "parallel-hdf5")]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 

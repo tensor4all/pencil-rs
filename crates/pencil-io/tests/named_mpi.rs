@@ -1,7 +1,6 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use mpi::collective::SystemOperation;
 use mpi::traits::*;
 use pencil_array::{AxisPermutation, ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_io::{
@@ -11,30 +10,10 @@ use pencil_io::{
 
 mod support;
 use support::{
-    cleanup_owned_temp_dir, decomposition_array, decomposition_values_match,
-    mismatched_decomposition, owned_temp_dir, record_case, root_read,
+    all_ranks, cleanup_owned_temp_dir, decomposition_array, decomposition_values_match,
+    mismatched_decomposition, owned_temp_dir, record_case, reset_file as reset, root_absent,
+    root_image as root_bytes, root_read,
 };
-
-fn root_bytes<C: CommunicatorCollectives>(world: &C, path: &Path) -> Vec<u8> {
-    let mut n = if world.rank() == 0 {
-        std::fs::metadata(path).unwrap().len()
-    } else {
-        0
-    };
-    world.process_at_rank(0).broadcast_into(&mut n);
-    let mut b = vec![0; n as usize];
-    if world.rank() == 0 {
-        b = std::fs::read(path).unwrap();
-    }
-    world.process_at_rank(0).broadcast_into(&mut b);
-    b
-}
-fn reset<C: CommunicatorCollectives>(world: &C, path: &Path) {
-    if world.rank() == 0 {
-        let _ = std::fs::remove_file(path);
-    }
-    world.barrier();
-}
 
 // Non-panicking root-only observations for the empty-wire block. Read success
 // is agreed on every rank; peers never hold or broadcast the file bytes.
@@ -44,10 +23,7 @@ fn root_read_status<C: CommunicatorCollectives>(world: &C, path: &Path) -> Resul
     } else {
         Ok(Vec::new())
     };
-    let local_ok = i32::from(local.is_ok());
-    let mut all_ok = 0;
-    world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
-    if all_ok != 1 {
+    if !all_ranks(world, local.is_ok()) {
         return Err(local
             .err()
             .unwrap_or_else(|| "peer root read failed".to_owned()));
@@ -61,10 +37,7 @@ fn root_try_exists<C: CommunicatorCollectives>(world: &C, path: &Path) -> Result
     } else {
         Ok(false)
     };
-    let local_ok = i32::from(local.is_ok());
-    let mut all_ok = 0;
-    world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
-    if all_ok != 1 {
+    if !all_ranks(world, local.is_ok()) {
         return Err(local
             .err()
             .unwrap_or_else(|| "peer root existence observation failed".to_owned()));
@@ -91,10 +64,7 @@ fn root_write_status<C: CommunicatorCollectives>(
     } else {
         Ok(())
     };
-    let local_ok = i32::from(local.is_ok());
-    let mut all_ok = 0;
-    world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
-    if all_ok != 1 {
+    if !all_ranks(world, local.is_ok()) {
         return Err(local
             .err()
             .unwrap_or_else(|| "peer root write failed".to_owned()));
@@ -126,9 +96,7 @@ fn wire_rank_size<C: Communicator + CommunicatorCollectives>(
         (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => true,
         _ => false,
     };
-    let mut all_ok = 0;
-    world.all_reduce_into(&i32::from(local), &mut all_ok, SystemOperation::min());
-    if all_ok != 1 {
+    if !all_ranks(world, local) {
         return Err(format!(
             "Open MPI world environment disagrees with Rust MPI rank={rank} size={size}"
         ));
@@ -151,10 +119,7 @@ fn named_wire<C: CommunicatorCollectives>(world: &C, path: &Path) -> Result<Stri
     } else {
         Ok([0u8; 48])
     };
-    let local_ok = i32::from(local.is_ok());
-    let mut all_ok = 0;
-    world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
-    if all_ok != 1 {
+    if !all_ranks(world, local.is_ok()) {
         return Err(local
             .err()
             .unwrap_or_else(|| "peer wire observation failed".to_owned()));
@@ -174,10 +139,7 @@ fn named_wire<C: CommunicatorCollectives>(world: &C, path: &Path) -> Result<Stri
     ))
 }
 fn check<C: CommunicatorCollectives>(world: &C, failures: &mut Vec<String>, name: &str, ok: bool) {
-    let x = i32::from(ok);
-    let mut all = 0;
-    world.all_reduce_into(&x, &mut all, SystemOperation::min());
-    if all == 0 {
+    if !all_ranks(world, ok) {
         failures.push(name.into());
     }
 }
@@ -422,14 +384,7 @@ where
     let source = decomposition_array(world, mismatched_decomposition(world), None);
     let result = write_mpi_named(&write_path, "field", source.view());
     world.barrier();
-    let absent = if world.rank() == 0 {
-        write_path
-            .try_exists()
-            .map(|exists| !exists)
-            .unwrap_or(false)
-    } else {
-        true
-    };
+    let absent = root_absent(world, &write_path);
     let ok = matches!(
         result,
         Err(NamedIoError::Io(IoError::CollectiveDescriptorMismatch))
@@ -466,11 +421,7 @@ fn named_mpi_matrix() {
     let mut failures = Vec::new();
 
     let a = make_i32(&world, [size, 1], [4, 5], [2]);
-    let agree = |ok: bool| {
-        let mut all_ok = 0;
-        world.all_reduce_into(&i32::from(ok), &mut all_ok, SystemOperation::min());
-        all_ok == 1
-    };
+    let agree = |ok: bool| all_ranks(&world, ok);
 
     // P1: a record whose wire-order [spatial..., extra...] product overflows
     // before reaching its trailing zero must be rejected before any commit.
@@ -498,10 +449,7 @@ fn named_mpi_matrix() {
     let fresh_exists = root_try_exists(&world, &fresh_path);
     reset(&world, &append_path);
     let seed = write_mpi_named(&append_path, "seed", a.view());
-    let seed_ok = i32::from(seed.is_ok());
-    let mut seed_all = 0;
-    world.all_reduce_into(&seed_ok, &mut seed_all, SystemOperation::min());
-    if seed_all != 1 {
+    if !all_ranks(&world, seed.is_ok()) {
         panic!("named empty-wire seed setup failed: {seed:?}");
     }
     let append_before = root_read_status(&world, &append_path);

@@ -11,8 +11,8 @@ use pencil_io::{
 
 mod support;
 use support::{
-    cleanup_owned_temp_dir, owned_temp_dir, record_case, reset_file, root_read, root_status,
-    run_decomposition_mismatch_scenario, run_scalar_case,
+    cleanup_owned_temp_dir, owned_temp_dir, record_case, reset_file, root_absent, root_read,
+    root_status, run_decomposition_mismatch_scenario, run_scalar_case,
 };
 
 fn patch_u64(bytes: &mut [u8], offset: usize, value: u64) -> Result<(), String> {
@@ -799,14 +799,7 @@ where
     let result = write_mpi(&unit_path, unit_source.view());
     let local_ok = matches!(result, Err(IoError::CollectiveDescriptorMismatch));
     world.barrier();
-    let absent = if world.rank() == 0 {
-        unit_path
-            .try_exists()
-            .map(|exists| !exists)
-            .unwrap_or(false)
-    } else {
-        true
-    };
+    let absent = root_absent(world, &unit_path);
     record_case(
         world,
         &mut failures,

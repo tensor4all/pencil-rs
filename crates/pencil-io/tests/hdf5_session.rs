@@ -10,17 +10,7 @@ use pencil_io::{
 use std::path::Path;
 
 mod support;
-use support::{cleanup_owned_temp_dir, owned_temp_dir};
-
-fn all_ranks_ok<C: CommunicatorCollectives>(world: &C, ok: bool) -> bool {
-    let mut all_ok = 0;
-    world.all_reduce_into(
-        &i32::from(ok),
-        &mut all_ok,
-        mpi::collective::SystemOperation::min(),
-    );
-    all_ok == 1
-}
+use support::{all_ranks as all_ranks_ok, cleanup_owned_temp_dir, owned_temp_dir};
 
 fn array<T: IoElement>(
     world: &mpi::topology::SimpleCommunicator,

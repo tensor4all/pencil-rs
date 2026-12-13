@@ -1,4 +1,3 @@
-use mpi::collective::{CommunicatorCollectives, Root, SystemOperation};
 use mpi::traits::*;
 use num_complex::Complex;
 use pencil_array::{AxisPermutation, ExtraShape, MpiTopology, Pencil, PencilArray};
@@ -13,42 +12,7 @@ use pencil_io::{
     write_hdf5_named_collection,
 };
 mod support;
-
-fn all_ranks_ok<C: CommunicatorCollectives>(world: &C, ok: bool) -> bool {
-    let mut all_ok = 0;
-    world.all_reduce_into(&i32::from(ok), &mut all_ok, SystemOperation::min());
-    all_ok == 1
-}
-
-// Root reads the image without unwrapping and broadcasts it once the success
-// agreement has reached every rank, so a root-only failure cannot strand a
-// peer inside a later collective.
-fn root_image<C: CommunicatorCollectives>(world: &C, path: &std::path::Path) -> Vec<u8> {
-    let prepared = if world.rank() == 0 {
-        std::fs::read(path)
-            .map_err(|error| error.to_string())
-            .and_then(|bytes| {
-                let len = i32::try_from(bytes.len()).map_err(|error| error.to_string())?;
-                Ok((bytes, len))
-            })
-    } else {
-        Ok((Vec::new(), 0))
-    };
-    let local_ok = i32::from(prepared.is_ok());
-    let mut all_ok = 0;
-    world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
-    if all_ok != 1 {
-        panic!(
-            "collection image observation failed: {}",
-            prepared.err().unwrap_or_default()
-        );
-    }
-    let (mut bytes, mut len) = prepared.unwrap_or_default();
-    world.process_at_rank(0).broadcast_into(&mut len);
-    bytes.resize(len as usize, 0);
-    world.process_at_rank(0).broadcast_into(&mut bytes[..]);
-    bytes
-}
+use support::{all_ranks as all_ranks_ok, root_image};
 
 #[test]
 fn named_collections_mpi_roundtrip_append_and_collective_validation() {
@@ -789,7 +753,8 @@ fn scalar_named_roundtrip<T: IoElement + PartialEq + std::fmt::Debug>(
     )
     .unwrap();
     let zero = T::decode_le(&[0; 16][..T::WIDTH]);
-    let mut destination = PencilArray::from_elem(reader_p, ExtraShape::scalar(), zero).unwrap();
+    let mut destination =
+        PencilArray::from_elem(reader_p.clone(), ExtraShape::scalar(), zero).unwrap();
     let destination_topology = destination.pencil().topology().clone();
     let destination_comm = destination_topology.communicator();
     read_mpi_named_collection(
@@ -807,18 +772,7 @@ fn scalar_named_roundtrip<T: IoElement + PartialEq + std::fmt::Debug>(
         let hpath = dir.join(format!("{name}.h5"));
         write_hdf5_named_collection(&hpath, "scalar", comm, &views, &Hdf5WriteOptions::default())
             .unwrap();
-        let mut hdest = PencilArray::from_elem(
-            Pencil::<2, 2>::new_permuted(
-                MpiTopology::new(world, [1, world.size() as usize]).unwrap(),
-                [2, 2],
-                [1, 0],
-                AxisPermutation::new([1, 0]).unwrap(),
-            )
-            .unwrap(),
-            ExtraShape::scalar(),
-            zero,
-        )
-        .unwrap();
+        let mut hdest = PencilArray::from_elem(reader_p, ExtraShape::scalar(), zero).unwrap();
         let hdest_topology = hdest.pencil().topology().clone();
         let hdest_comm = hdest_topology.communicator();
         read_hdf5_named_collection(
