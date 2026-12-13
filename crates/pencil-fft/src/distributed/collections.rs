@@ -135,10 +135,14 @@ pub(crate) fn execute_member<E, T>(
             use std::io::Write;
             // Unbuffered stderr writes each `writeln!` piece separately, and
             // mpiexec can print its MPI_ABORT notice between them (#253). One
-            // write keeps the line whole. A closed stderr must not prevent
-            // communicator termination.
-            let line = format!("COLLECTION_MEMBER_PANIC_ABORT index={index}\n");
-            let _ = std::io::stderr().write_all(line.as_bytes());
+            // write keeps the line whole; a stack buffer keeps an allocation
+            // failure from bypassing MPI_Abort. A closed stderr must not
+            // prevent communicator termination.
+            let mut line = [0u8; 64];
+            let mut cursor = std::io::Cursor::new(&mut line[..]);
+            let _ = writeln!(cursor, "COLLECTION_MEMBER_PANIC_ABORT index={index}");
+            let len = cursor.position() as usize;
+            let _ = std::io::stderr().write_all(&line[..len]);
             comm.abort(86)
         }
     };
