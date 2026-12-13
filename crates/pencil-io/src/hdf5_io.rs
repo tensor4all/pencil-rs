@@ -2077,8 +2077,11 @@ fn validate_read_metadata<T: IoElement, const N: usize, const M: usize>(
     let n = read_attr(Attribute::Rank, "HDF5 rank metadata")?;
     let type_code = read_attr(Attribute::TypeCode, "HDF5 type metadata")?;
     // Every rank reads the same agreed bytes, so a retired code returns on all
-    // ranks before the next collective and no destination is touched.
-    if crate::format::is_retired_scalar_code(type_code[0]) {
+    // ranks before the next collective and no destination is touched. Only a
+    // v4 header states v4 codes; another version stays a metadata mismatch.
+    if expected.matches(Attribute::Version, &version)
+        && crate::format::is_retired_scalar_code(type_code[0])
+    {
         return Err(IoError::UnsupportedScalar { code: type_code[0] });
     }
     let width = read_attr(Attribute::Width, "HDF5 width metadata")?;
@@ -2478,9 +2481,11 @@ pub(crate) fn read_leaf_metadata(
     let width = attr!(Attribute::Width);
     let erank = attr!(Attribute::ExtraRank);
     let scalar_result = ScalarType::decode(typ[0], width[0]);
-    // Like the read path, a retired code is reported on every rank before the
-    // next collective rather than as a metadata mismatch.
-    if crate::format::is_retired_scalar_code(typ[0]) {
+    // Like the read path, a retired code in a v4 header is reported on every
+    // rank before the next collective rather than as a metadata mismatch.
+    if Metadata::version_only().matches(Attribute::Version, &version)
+        && crate::format::is_retired_scalar_code(typ[0])
+    {
         return Err(crate::catalog::CatalogError::Io(
             IoError::UnsupportedScalar { code: typ[0] },
         ));

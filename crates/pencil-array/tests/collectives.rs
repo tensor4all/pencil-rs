@@ -1060,32 +1060,3 @@ fn reductions_and_logical_gather_cover_permuted_pencils() {
     run_many_error_precedence_tests(&topology, &pencil, rank, size);
     run_zero_final_broadcast_product_tests(&topology, grid);
 }
-
-/// The reduction scalar set is exactly the six `tenferro` types, and no complex
-/// scalar gains an order. Both are compile-time properties, so the source is the
-/// only artifact a test can pin.
-#[test]
-fn reduction_scalar_set_is_the_six_numeric_types() {
-    const COLLECTIVES: &str = include_str!("../src/collectives.rs");
-    for line in [
-        "impl_integer_scalar!(i32, i64);",
-        "impl_float_scalar!(f32, f32);",
-        "impl_float_scalar!(f64, f64);",
-    ] {
-        assert!(
-            COLLECTIVES.contains(line),
-            "missing scalar set line: {line}"
-        );
-    }
-    for line in [
-        "impl sealed::Ordered for Complex32",
-        "impl sealed::Ordered for Complex64",
-        "impl OrderedScalar for Complex32",
-        "impl OrderedScalar for Complex64",
-    ] {
-        assert!(
-            !COLLECTIVES.contains(line),
-            "complex scalars must not be ordered: {line}"
-        );
-    }
-}

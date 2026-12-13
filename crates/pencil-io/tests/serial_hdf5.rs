@@ -841,6 +841,22 @@ fn serial_hdf5_contract() {
             "retired serial code {code}: {error}"
         );
     }
+    // Only a v4 header states v4 codes; another version stays a mismatch.
+    fs::copy(&base, &bad).unwrap();
+    let file = File::open_rw(&bad).unwrap();
+    attribute(&file.dataset(DATA).unwrap(), "pencil_io_type", &[1], &[2]);
+    attribute(
+        &file.dataset(DATA).unwrap(),
+        "pencil_io_version",
+        &[1],
+        &[3],
+    );
+    file.close().unwrap();
+    let error = rejected(&bad, &[2, 4], &[2, 3], &mut destination);
+    assert!(
+        matches!(error, IoError::MetadataMismatch { .. }),
+        "retired code in a v3 header: {error}"
+    );
     for case in ["missing", "rank2", "oversized", "u32", "datatype", "shape"] {
         fs::copy(&base, &bad).unwrap();
         let file = File::open_rw(&bad).unwrap();

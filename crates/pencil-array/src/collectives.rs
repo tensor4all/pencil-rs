@@ -130,6 +130,23 @@ impl sealed::NormOutput for f64 {}
 /// Implementations are deliberately sealed to the crate's fixed scalar set:
 /// `i32`, `i64`, `f32`, `f64`, `Complex32`, and `Complex64`.
 ///
+/// ```
+/// fn reducible<T: pencil_array::SupportedScalar>() {}
+/// reducible::<i32>();
+/// reducible::<i64>();
+/// reducible::<f32>();
+/// reducible::<f64>();
+/// reducible::<num_complex::Complex32>();
+/// reducible::<num_complex::Complex64>();
+/// ```
+///
+/// No other scalar implements it:
+///
+/// ```compile_fail
+/// fn reducible<T: pencil_array::SupportedScalar>() {}
+/// reducible::<u8>();
+/// ```
+///
 /// These are low-level hooks. Calls that enter MPI require matching scalar
 /// types, communicators, and collective call order on every rank.
 pub trait SupportedScalar: sealed::Scalar + Equivalence + Copy + 'static {
@@ -198,6 +215,19 @@ pub trait SupportedScalar: sealed::Scalar + Equivalence + Copy + 'static {
 /// A supported scalar for order-based global minimum and maximum.
 ///
 /// Complex values intentionally do not implement this trait.
+///
+/// ```
+/// fn ordered<T: pencil_array::OrderedScalar>() {}
+/// ordered::<i32>();
+/// ordered::<i64>();
+/// ordered::<f32>();
+/// ordered::<f64>();
+/// ```
+///
+/// ```compile_fail
+/// fn ordered<T: pencil_array::OrderedScalar>() {}
+/// ordered::<num_complex::Complex64>();
+/// ```
 pub trait OrderedScalar: SupportedScalar + sealed::Ordered {
     /// Returns a NaN value for the explicit floating-point NaN policy.
     ///

@@ -16,6 +16,23 @@ mod sealed {
 /// Values are identified by a stable code and encoded in canonical
 /// little-endian bytes.  The set intentionally excludes platform-sized and
 /// user-defined types so equal-width values cannot be confused on disk.
+///
+/// ```
+/// fn storable<T: pencil_io::IoElement>() {}
+/// storable::<i32>();
+/// storable::<i64>();
+/// storable::<f32>();
+/// storable::<f64>();
+/// storable::<num_complex::Complex<f32>>();
+/// storable::<num_complex::Complex<f64>>();
+/// ```
+///
+/// The retired scalars no longer implement it:
+///
+/// ```compile_fail
+/// fn storable<T: pencil_io::IoElement>() {}
+/// storable::<u8>();
+/// ```
 pub trait IoElement: sealed::Sealed + Copy + 'static {
     /// Stable on-file type code.
     const CODE: u64;

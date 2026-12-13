@@ -35,7 +35,9 @@ of scope and belong to a separate change.
   `STATUS_UNSUPPORTED_SCALAR` scan status whose low 32 bits carry the code, and
   the two HDF5 backends after the agreed `pencil_io_type` attribute read. All of
   these paths return before payload transfer, so caller destinations stay
-  unchanged.
+  unchanged. The codes are v4 codes, so every reader checks the format version
+  first and a non-v4 header that happens to carry one of these values stays a
+  version mismatch.
 - **A retired record invalidates its named container.** `named_mpi` scanning
   refuses the whole container when a structurally complete record states a
   retired code, so reading any name, the catalog, or the session reports the
@@ -53,9 +55,11 @@ of scope and belong to a separate change.
 
 ## Tests that pin the invariants
 
-- `pencil-array` `tests/collectives.rs`:
-  `reduction_scalar_set_is_the_six_numeric_types` (macro set and absent complex
-  ordering), `run_integer_overflow_tests` (local `i32` partial overflow,
+- Doctests on `SupportedScalar`, `OrderedScalar` (`pencil-array`) and
+  `IoElement` (`pencil-io`): each supported type satisfies the bound, and
+  `compile_fail` examples reject `u8` and an ordered `Complex64`.
+- `pencil-array` `tests/collectives.rs`: `run_integer_overflow_tests` (local
+  `i32` partial overflow,
   `i32` and `i64` cross-rank checked folds), and the mapped `sum_by` overflow at
   `[i32::MAX, 1, -1]`.
 - `pencil-array` `tests/mapped_reduction_alloc.rs`: the integer partials
@@ -70,7 +74,8 @@ of scope and belong to a separate change.
   `tests/hdf5_io.rs`: retired-code cases for the single-file v1 header, PNCHUNK4,
   serial HDF5, and parallel HDF5 read plus catalog.
 - `pencil-io` `tests/serial_hdf5.rs` also keeps the `u64` attribute datatype
-  assertion for the decoupled header attributes.
+  assertion for the decoupled header attributes, and checks that a retired code
+  in a v3 header is still reported as a metadata mismatch.
 
 ## Verification
 

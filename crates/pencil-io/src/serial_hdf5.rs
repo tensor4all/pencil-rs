@@ -550,13 +550,14 @@ fn validate_metadata<T: IoElement>(
         )
     };
     let scalar = |attribute: Attribute| read(attribute).map(|values| values[0]);
+    let version_ok = metadata.matches(Attribute::Version, &[scalar(Attribute::Version)?]);
     let stored_type = scalar(Attribute::TypeCode)?;
-    // A retired code is intact metadata about a scalar this version no longer
-    // reads, so it is reported as unsupported before the mismatch check.
-    if crate::format::is_retired_scalar_code(stored_type) {
+    // A retired code in a v4 header is intact metadata about a scalar this
+    // version no longer reads, so it is reported before the mismatch check.
+    if version_ok && crate::format::is_retired_scalar_code(stored_type) {
         return Err(IoError::UnsupportedScalar { code: stored_type });
     }
-    if !metadata.matches(Attribute::Version, &[scalar(Attribute::Version)?])
+    if !version_ok
         || !metadata.matches(Attribute::Rank, &[scalar(Attribute::Rank)?])
         || !metadata.matches(Attribute::TypeCode, &[stored_type])
         || !metadata.matches(Attribute::Width, &[scalar(Attribute::Width)?])
