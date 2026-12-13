@@ -24,9 +24,9 @@ use thiserror::Error;
 
 use super::{
     DistributedLayout, FftError, StageTransition, TransformTiming, Transition, TransposeMethod,
-    agree_execution_descriptor_ref, agree_header, agree_result, build_route_ordered,
-    build_transitions, collective_descriptor, collective_valid, execute_transition_timed,
-    initialized_vec, pencil_columns, record_fft_timing, registered_pencils, zero_complex,
+    agree_execution_descriptor_ref, agree_plan_header, agree_result, build_route_ordered,
+    build_transitions, collective_descriptor, execute_transition_timed, initialized_vec,
+    pencil_column, record_fft_timing, registered_pencils, zero_complex,
 };
 use crate::{Complex, FftReal};
 
@@ -1255,18 +1255,7 @@ fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
     let communicator = topology.communicator();
 
     let expected_len = descriptor_len::<N, M>(&extra);
-    let header = [
-        super::DESCRIPTOR_SCHEMA,
-        OPERATION_PLAN,
-        u64::try_from(N).unwrap_or(u64::MAX),
-        u64::try_from(M).unwrap_or(u64::MAX),
-        expected_len
-            .and_then(|length| u64::try_from(length).ok())
-            .unwrap_or(u64::MAX),
-    ];
-    if !agree_header(communicator, header) {
-        return Err(FftError::CollectiveDescriptorMismatch.into());
-    }
+    agree_plan_header::<N, M>(communicator, OPERATION_PLAN, expected_len)?;
 
     // The caller's options and engine are validated before the descriptor can
     // be built, so a rank-local rejection is agreed here: the rejecting rank
@@ -1308,18 +1297,7 @@ fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
 
     // Phase two: a distinct operation word marks the local preparation
     // agreement, so a mixed-API collective cannot be mistaken for it.
-    if !agree_header(
-        communicator,
-        [
-            header[0],
-            OPERATION_PREPARE,
-            header[2],
-            header[3],
-            header[4],
-        ],
-    ) {
-        return Err(FftError::CollectiveDescriptorMismatch.into());
-    }
+    agree_plan_header::<N, M>(communicator, OPERATION_PREPARE, expected_len)?;
     let prepared = (|| {
         let stages = prepare_stages(&parts, &extra)?;
         let real = match &request {
@@ -1353,13 +1331,11 @@ fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
         Arc::clone(&route.stages[0].source),
         Arc::clone(&parts.initial_target),
     ];
-    let (initial_inputs, initial_outputs) =
-        agree_result(communicator, pencil_columns(first.iter(), first.iter()))?;
+    let initial_layouts = agree_result(communicator, pencil_column(first.iter()))?;
     let (mut initial_transitions, initial_send, initial_receive, real_send, real_receive) =
         build_transitions::<N, M>(
             communicator,
-            &initial_inputs,
-            &initial_outputs,
+            &initial_layouts,
             &[route.distributed[0]],
             &extra,
             layout.transpose_method,
@@ -1373,16 +1349,12 @@ fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
         real.transpose_receive_len = real_receive;
     }
 
-    let (transition_layouts, _) = agree_result(
+    let transition_layouts = agree_result(
         communicator,
-        pencil_columns(
-            route.stages.iter().map(|stage| &stage.output),
-            route.stages.iter().map(|stage| &stage.output),
-        ),
+        pencil_column(route.stages.iter().map(|stage| &stage.output)),
     )?;
     let (transitions, transpose_send_len, transpose_receive_len, _, _) = build_transitions::<N, M>(
         communicator,
-        &transition_layouts,
         &transition_layouts,
         &route.distributed[1..],
         &extra,
@@ -1682,13 +1654,7 @@ fn begin_run<const N: usize, const M: usize>(
         &core.descriptor,
     )?;
     run.validate(in_place, core.layout.transpose_method)?;
-    let preflight = preflight();
-    if collective_valid(communicator, preflight.is_ok()) {
-        return Ok(());
-    }
-    Err(preflight
-        .err()
-        .unwrap_or(FftError::CollectivePreconditionFailed.into()))
+    agree_result(communicator, preflight())
 }
 
 /// Collects the first local stage failure while every collective step still runs.
@@ -1738,8 +1704,7 @@ impl<const N: usize> StageOutcome<N> {
         let Some(started) = started else {
             return;
         };
-        let mut report = self.timing.as_mut().map(|(_, timing)| timing);
-        record_fft_timing(&mut report, index, started);
+        record_fft_timing(self.timing(), index, started);
     }
 
     fn record(&mut self, result: Result<(), MpiFftError>) {

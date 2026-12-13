@@ -444,44 +444,25 @@ fn build_route_ordered<const N: usize, const M: usize>(
     })
 }
 
-/// Copies the stage input and output pencils into the two transition columns.
-///
-/// Transition `index` runs from `outputs[index]` to `inputs[index + 1]`; the
-/// two columns differ at the real/complex boundary that a single pencil column
-/// cannot express.
-#[allow(clippy::type_complexity)]
-fn pencil_columns<'a, I, J, const N: usize, const M: usize>(
-    inputs: I,
-    outputs: J,
-) -> Result<(Box<[Arc<Pencil<N, M>>]>, Box<[Arc<Pencil<N, M>>]>), FftError>
+/// Copies a sequence of stage pencils into one owned column for transition planning.
+fn pencil_column<'a, I, const N: usize, const M: usize>(
+    pencils: I,
+) -> Result<Box<[Arc<Pencil<N, M>>]>, FftError>
 where
     I: ExactSizeIterator<Item = &'a Arc<Pencil<N, M>>>,
-    J: ExactSizeIterator<Item = &'a Arc<Pencil<N, M>>>,
 {
-    let required = inputs.len();
-    if outputs.len() != required {
-        return Err(FftError::PreparationFailed);
-    }
-    let mut input_column = Vec::new();
-    input_column
+    let required = pencils.len();
+    let mut column = Vec::new();
+    column
         .try_reserve_exact(required)
         .map_err(|_| FftError::AllocationFailed { required })?;
-    input_column.extend(inputs.map(Arc::clone));
-    let mut output_column = Vec::new();
-    output_column
-        .try_reserve_exact(required)
-        .map_err(|_| FftError::AllocationFailed { required })?;
-    output_column.extend(outputs.map(Arc::clone));
-    Ok((
-        input_column.into_boxed_slice(),
-        output_column.into_boxed_slice(),
-    ))
+    column.extend(pencils.map(Arc::clone));
+    Ok(column.into_boxed_slice())
 }
 
 fn build_transitions<const N: usize, const M: usize>(
     communicator: &mpi::topology::CartesianCommunicator,
-    inputs: &[Arc<Pencil<N, M>>],
-    outputs: &[Arc<Pencil<N, M>>],
+    pencils: &[Arc<Pencil<N, M>>],
     distributed: &[bool],
     extra_shape: &ExtraShape,
     method: TransposeMethod,
@@ -491,7 +472,7 @@ fn build_transitions<const N: usize, const M: usize>(
         .len()
         .checked_add(1)
         .ok_or(FftError::PreparationFailed)?;
-    if inputs.len() < required_columns || outputs.len() < required_columns {
+    if pencils.len() < required_columns {
         return Err(FftError::PreparationFailed);
     }
     let mut transitions = Vec::new();
@@ -511,8 +492,8 @@ fn build_transitions<const N: usize, const M: usize>(
     let extra_count = extra_shape.element_count();
 
     for (index, &is_distributed) in distributed.iter().enumerate() {
-        let source = Arc::clone(&outputs[index]);
-        let destination = Arc::clone(&inputs[index + 1]);
+        let source = Arc::clone(&pencils[index]);
+        let destination = Arc::clone(&pencils[index + 1]);
         let is_real = index < real_transition_count;
         if is_distributed {
             let forward = agree_result(
@@ -627,14 +608,15 @@ fn transition_workspace_requirements<const N: usize, const M: usize>(
 }
 
 fn record_fft_timing<const N: usize>(
-    report: &mut Option<&mut TransformTiming<N>>,
+    report: Option<&mut TransformTiming<N>>,
     index: usize,
     started: Instant,
 ) {
-    if let Some(timing) = report.as_deref_mut() {
-        timing.stages[index].fft = started.elapsed();
-        timing.stages[index].fft_calls += 1;
-        timing.stages[index].total = timing.stages[index].fft + timing.stages[index].transpose;
+    if let Some(timing) = report {
+        let stage = &mut timing.stages[index];
+        stage.fft = started.elapsed();
+        stage.fft_calls += 1;
+        stage.total = stage.fft + stage.transpose;
     }
 }
 
@@ -713,21 +695,32 @@ fn agree_header<C: CommunicatorCollectives>(comm: &C, header: [u64; HEADER_WORDS
         .all(|(&maximum, &complemented_minimum)| maximum == !complemented_minimum)
 }
 
-fn agree_execution_descriptor_ref<const N: usize, const M: usize>(
+fn agree_plan_header<const N: usize, const M: usize>(
     communicator: &mpi::topology::CartesianCommunicator,
     operation: u64,
-    descriptor: &[u64],
+    expected_len: Option<usize>,
 ) -> Result<(), FftError> {
     let header = [
         DESCRIPTOR_SCHEMA,
         operation,
         u64::try_from(N).unwrap_or(INVALID_WORD),
         u64::try_from(M).unwrap_or(INVALID_WORD),
-        u64::try_from(descriptor.len()).unwrap_or(INVALID_WORD),
+        expected_len
+            .and_then(|length| u64::try_from(length).ok())
+            .unwrap_or(INVALID_WORD),
     ];
     if !agree_header(communicator, header) {
         return Err(FftError::CollectiveDescriptorMismatch);
     }
+    Ok(())
+}
+
+fn agree_execution_descriptor_ref<const N: usize, const M: usize>(
+    communicator: &mpi::topology::CartesianCommunicator,
+    operation: u64,
+    descriptor: &[u64],
+) -> Result<(), FftError> {
+    agree_plan_header::<N, M>(communicator, operation, Some(descriptor.len()))?;
     collective_descriptor_ref(communicator, Some(descriptor), Some(descriptor.len()))
 }
 

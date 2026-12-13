@@ -38,6 +38,8 @@ pub(super) const FAMILY_SAME_TYPE: u64 = 1;
 pub(super) const FAMILY_R2C: u64 = 2;
 pub(super) const FAMILY_C2R: u64 = 3;
 
+/// Agrees the collection header, descriptor, and run options, then rejects any
+/// run option the collection cannot honour before the first member preflight.
 fn begin_collection<const N: usize, const M: usize>(
     core: &Arc<UnifiedCore<N, M>>,
     operation: u32,
@@ -45,6 +47,7 @@ fn begin_collection<const N: usize, const M: usize>(
     sources: usize,
     destinations: usize,
     run: MpiFftRunOptions,
+    in_place: bool,
 ) -> Result<(), CollectionError<MpiFftError>> {
     begin::<MpiFftError, N, M>(
         core.input_pencil().topology().communicator(),
@@ -53,7 +56,9 @@ fn begin_collection<const N: usize, const M: usize>(
         sources,
         destinations,
         &core.descriptor,
-    )
+    )?;
+    run.validate(in_place, core.layout.transpose_method)
+        .map_err(|error| CollectionError::Member { index: 0, error })
 }
 
 fn accumulate<const N: usize>(report: &mut MpiFftRunReport<N>, member: MpiFftRunReport<N>) {
@@ -106,8 +111,8 @@ pub(super) fn run_into<A, B, W, const N: usize, const M: usize>(
         sources.len(),
         destinations.len(),
         *run,
+        false,
     )?;
-    validate_run(core, *run, false)?;
     for (index, (source, destination)) in sources.iter().zip(destinations.iter()).enumerate() {
         member_result(
             communicator,
@@ -152,8 +157,8 @@ pub(super) fn run_in_place<T, const N: usize, const M: usize>(
         arrays.len(),
         arrays.len(),
         *run,
+        true,
     )?;
-    validate_run(core, *run, true)?;
     for (index, array) in arrays.iter().enumerate() {
         member_result(communicator, index, preflight(array, workspace), true)?;
     }
@@ -167,20 +172,6 @@ pub(super) fn run_in_place<T, const N: usize, const M: usize>(
         accumulate(&mut report, member);
     }
     Ok(tag_total(report, start))
-}
-
-/// Rejects the run options this collection cannot honour.
-///
-/// The header agrees the options, so every rank rejects them together.
-/// The check runs before the first member preflight, so
-/// a collection-wide invalid option keeps the first member's index.
-fn validate_run<const N: usize, const M: usize>(
-    core: &Arc<UnifiedCore<N, M>>,
-    run: MpiFftRunOptions,
-    in_place: bool,
-) -> Result<(), CollectionError<MpiFftError>> {
-    run.validate(in_place, core.layout.transpose_method)
-        .map_err(|error| CollectionError::Member { index: 0, error })
 }
 
 /// Stamps the collection's own wall-clock total, which includes the collection
