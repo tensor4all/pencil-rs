@@ -68,6 +68,7 @@ Scale checks to the change; `.github/workflows/ci.yml` and
 
 - Follow [RELEASING.md](RELEASING.md) for packaging/publication. An actual
   `cargo publish` requires explicit user confirmation (dry-runs do not).
+- Write issues, PRs, review comments, and commit messages in English.
 - One PR per agreed deliverable, stating the change, issue, and exact local
   commands/results. Merging requires an independent review and all six required
   checks green on the current PR head.

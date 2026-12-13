@@ -43,7 +43,7 @@ echo "https://example.invalid/issues/$n"
 def candidate(**overrides):
     item = {
         "title": "共通化する",
-        "severity": "中",
+        "severity": "medium",
         "principle": "DRY",
         "locations": ["crates/a/src/lib.rs:10-20"],
         "problem": "同じ処理がある",
@@ -124,7 +124,7 @@ class ExtractTest(unittest.TestCase):
         items = [candidate(title=f"直す {i}") for i in range(6)]
         proc, _ = self.run_extract(report(*items))
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("最大 5 件", proc.stderr)
+        self.assertIn("at most 5 candidates", proc.stderr)
 
     def test_type_violations(self):
         cases = {
@@ -266,14 +266,14 @@ class FileTest(unittest.TestCase):
         )
 
         body = bodies[0]
-        self.assertIn("## 問題\n\n同じ処理がある", body)
-        self.assertIn("## 修正方針\n\n共通化する", body)
-        self.assertIn("## 受け入れ条件\n\n- [ ] 共通関数を使う", body)
-        self.assertIn("## 該当箇所\n\n- `crates/d0.rs:1-2`", body)
+        self.assertIn("## Problem\n\n同じ処理がある", body)
+        self.assertIn("## Proposed fix\n\n共通化する", body)
+        self.assertIn("## Acceptance criteria\n\n- [ ] 共通関数を使う", body)
+        self.assertIn("## Locations\n\n- `crates/d0.rs:1-2`", body)
         self.assertIn(
-            "定期監査（design、範囲 array、重点 DRY、DRY、重大度 中）で見つかった項目です。"
-            "test/model による静的な確認で、ビルドや実行による確認はしていません。"
-            "行番号は dev abc1234 のものです。",
+            "Found by the periodic audit (design, scope array, focus DRY, DRY, severity medium). "
+            "Checked statically by test/model; not verified by building or running. "
+            "Line numbers refer to dev abc1234.",
             body,
         )
 
@@ -286,7 +286,7 @@ class FileTest(unittest.TestCase):
         with open(self.summary, encoding="utf-8") as f:
             summary = f.read()
         self.assertIn("https://example.invalid/issues/1", summary)
-        self.assertIn("上限", summary)
+        self.assertIn("cap of 3 issues per kind", summary)
 
     def test_same_kind_overlap_is_not_deduplicated(self):
         self.write(
@@ -328,9 +328,9 @@ class FileTest(unittest.TestCase):
         self.assertEqual(self.titles(), [])
         with open(self.summary, encoding="utf-8") as f:
             summary = f.read()
-        self.assertIn("設計 3 — 1 種類につき 3 件までの上限", summary)
-        self.assertIn("設計 4 — 1 種類につき 3 件までの上限", summary)
-        self.assertIn("前回の設計 0 と重なる — 起票済みの他の種類の候補と同じ箇所", summary)
+        self.assertIn("設計 3 — cap of 3 issues per kind", summary)
+        self.assertIn("設計 4 — cap of 3 issues per kind", summary)
+        self.assertIn("前回の設計 0 と重なる — same location as a filed candidate of another kind", summary)
 
     def test_same_title_in_one_run_is_filed_once(self):
         self.write("design", [candidate(title="同じ題", locations=["crates/a.rs:1-2"])])
@@ -371,7 +371,7 @@ class FileTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.titles(), ["PR の題"])
         with open(self.summary, encoding="utf-8") as f:
-            self.assertIn("同じタイトルの Issue が既にある（#12）", f.read())
+            self.assertIn("an issue with the same title already exists (#12)", f.read())
 
     def test_existing_issues_failure_stops_filing(self):
         self.env["GH_FAIL_API"] = "1"
@@ -398,7 +398,7 @@ class FileTest(unittest.TestCase):
         proc = self.run_file()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn(
-            "#42 は修正済みとして閉じられていますが、問題が残っています。",
+            "#42 was closed as fixed, but the problem remains.",
             self.bodies_written()[0],
         )
 
@@ -419,11 +419,11 @@ class FileTest(unittest.TestCase):
         proc = self.run_file()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         body = self.bodies_written()[0]
-        self.assertIn("#42 は修正済みとして", body)
+        self.assertIn("#42 was closed as fixed", body)
         self.assertNotIn("#63", body)
         with open(self.summary, encoding="utf-8") as f:
             summary = f.read()
-        self.assertIn("related_closed から除外: #63（state open", summary)
+        self.assertIn("Dropped from related_closed: #63 (state open", summary)
 
     def test_related_closed_unknown_number_is_not_listed(self):
         self.write("ponytail", [candidate(title="再発", related_closed=[999])])
@@ -431,7 +431,7 @@ class FileTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn("#999", self.bodies_written()[0])
         with open(self.summary, encoding="utf-8") as f:
-            self.assertIn("related_closed から除外: #999（監査 Issue の一覧にない）", f.read())
+            self.assertIn("Dropped from related_closed: #999 (not in the audit issue list)", f.read())
 
     def test_single_kind(self):
         self.write("ponytail", [candidate(title="一つだけ")])
@@ -439,7 +439,7 @@ class FileTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         bodies = self.bodies_written()
         self.assertEqual(len(bodies), 1)
-        self.assertIn("（ponytail、", bodies[0])
+        self.assertIn("(ponytail, ", bodies[0])
 
     def test_model_file_overrides_footer(self):
         self.write("design", [candidate(title="モデルを書く")])
@@ -448,7 +448,7 @@ class FileTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         body = self.bodies_written()[0]
         self.assertIn(
-            "commandcode/deepseek/deepseek-v4.1-flash による静的な確認", body
+            "Checked statically by commandcode/deepseek/deepseek-v4.1-flash", body
         )
         self.assertNotIn("test/model", body)
 
@@ -457,7 +457,7 @@ class FileTest(unittest.TestCase):
         self.write_model("design", "commandcode model\n")
         proc = self.run_file()
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("モデル名が不正", proc.stderr)
+        self.assertIn("invalid model name", proc.stderr)
         self.assertEqual(self.bodies_written(), [])
 
     def test_missing_env(self):
