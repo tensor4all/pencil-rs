@@ -144,12 +144,17 @@ impl EndpointStatistics {
             let maxima = &mut global_maxima[..chunk];
             let sums = &mut global_sums[..chunk];
 
+            let visit_batch =
+                |walk: &mut W, batch: usize, visit: &mut dyn FnMut(usize, Complex<R>)| {
+                    let start = batch
+                        .checked_mul(local_len)
+                        .expect("validated boundary batch offset");
+                    walk(&data[start..start + local_len], visit);
+                };
+
             local.fill([0.0_f64; 4]);
             for (batch_max, batch) in local.iter_mut().zip(chunk_start..chunk_start + chunk) {
-                let start = batch
-                    .checked_mul(local_len)
-                    .expect("validated boundary batch offset");
-                walk(&data[start..start + local_len], &mut |slot, value| {
+                visit_batch(&mut walk, batch, &mut |slot, value| {
                     let re = value.re.into();
                     let im = value.im.into();
                     if !re.is_finite() || !im.is_finite() {
@@ -173,10 +178,7 @@ impl EndpointStatistics {
             local.fill([0.0_f64; 4]);
             for (batch, (local_sum, global_max)) in local.iter_mut().zip(maxima.iter()).enumerate()
             {
-                let start = (chunk_start + batch)
-                    .checked_mul(local_len)
-                    .expect("validated boundary batch offset");
-                walk(&data[start..start + local_len], &mut |slot, value| {
+                visit_batch(&mut walk, chunk_start + batch, &mut |slot, value| {
                     let re = value.re.into();
                     let im = value.im.into();
                     if !re.is_finite() || !im.is_finite() {
@@ -236,28 +238,25 @@ impl EndpointStatistics {
     }
 }
 
-/// The DC bin is always constrained; the Nyquist bin only when the reduced
-/// boundary length is even.
-fn endpoint_plane(k: usize, complex_len: usize, plane_count: usize) -> Option<usize> {
-    if k == 0 {
-        Some(0)
-    } else if plane_count == 2 && k == complex_len - 1 {
-        Some(1)
-    } else {
-        None
-    }
+struct BoundaryEndpointLayout {
+    complex_len: usize,
+    axis_end: usize,
+    line_block: usize,
+    outer_count: usize,
+    batch_count: usize,
+    plane_count: usize,
 }
 
-pub(super) fn validate_boundary_endpoint_layout(
+fn parse_boundary_endpoint_layout(
     values_len: usize,
     local_len: usize,
     local_axis_len: usize,
     global_axis_start: usize,
     stride: usize,
     real_len: usize,
-) -> Result<(), FftError> {
+) -> Result<Option<BoundaryEndpointLayout>, FftError> {
     if values_len == 0 {
-        return Ok(());
+        return Ok(None);
     }
     if local_len == 0
         || local_axis_len == 0
@@ -277,7 +276,33 @@ pub(super) fn validate_boundary_endpoint_layout(
     if axis_end > complex_len || line_block == 0 || !local_len.is_multiple_of(line_block) {
         return Err(FftError::PreparationFailed);
     }
-    Ok(())
+    Ok(Some(BoundaryEndpointLayout {
+        complex_len,
+        axis_end,
+        line_block,
+        outer_count: local_len / line_block,
+        batch_count: values_len / local_len,
+        plane_count: if real_len.is_multiple_of(2) { 2 } else { 1 },
+    }))
+}
+
+pub(super) fn validate_boundary_endpoint_layout(
+    values_len: usize,
+    local_len: usize,
+    local_axis_len: usize,
+    global_axis_start: usize,
+    stride: usize,
+    real_len: usize,
+) -> Result<(), FftError> {
+    parse_boundary_endpoint_layout(
+        values_len,
+        local_len,
+        local_axis_len,
+        global_axis_start,
+        stride,
+        real_len,
+    )
+    .map(|_| ())
 }
 
 fn for_each_boundary_endpoint_offset(
@@ -289,42 +314,33 @@ fn for_each_boundary_endpoint_offset(
     real_len: usize,
     mut visit: impl FnMut(usize, usize, usize),
 ) -> Result<(), FftError> {
-    validate_boundary_endpoint_layout(
+    let Some(layout) = parse_boundary_endpoint_layout(
         values_len,
         local_len,
         local_axis_len,
         global_axis_start,
         stride,
         real_len,
-    )?;
-    if values_len == 0 {
+    )?
+    else {
         return Ok(());
-    }
-    let complex_len = real_len / 2 + 1;
-    let line_block = local_axis_len
-        .checked_mul(stride)
-        .ok_or(FftError::PreparationFailed)?;
-    let outer_count = local_len / line_block;
-    let batch_count = values_len / local_len;
-    let axis_end = global_axis_start
-        .checked_add(local_axis_len)
-        .ok_or(FftError::PreparationFailed)?;
-    let plane_count = if real_len.is_multiple_of(2) { 2 } else { 1 };
-    for batch in 0..batch_count {
+    };
+    for batch in 0..layout.batch_count {
         let batch_base = batch
             .checked_mul(local_len)
             .ok_or(FftError::PreparationFailed)?;
-        for outer in 0..outer_count {
+        for outer in 0..layout.outer_count {
             let outer_base = outer
-                .checked_mul(line_block)
+                .checked_mul(layout.line_block)
                 .and_then(|offset| batch_base.checked_add(offset))
                 .ok_or(FftError::PreparationFailed)?;
-            for plane in 0..plane_count {
-                let k = if plane == 0 { 0 } else { complex_len - 1 };
-                if endpoint_plane(k, complex_len, plane_count) != Some(plane)
-                    || k < global_axis_start
-                    || k >= axis_end
-                {
+            for plane in 0..layout.plane_count {
+                let k = if plane == 0 {
+                    0
+                } else {
+                    layout.complex_len - 1
+                };
+                if k < global_axis_start || k >= layout.axis_end {
                     continue;
                 }
                 let plane_base = (k - global_axis_start)

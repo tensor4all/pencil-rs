@@ -165,8 +165,7 @@ impl<T: R2rScalar + TensorScalar> R2rStages<T> {
                     input.copy_from_slice(&src[n * first..n * (first + width)]);
                 } else {
                     for (i, column) in input.chunks_exact_mut(n).enumerate() {
-                        let lane = first + i;
-                        let base = (lane / stride) * n * stride + lane % stride;
+                        let base = line_base(first + i, n, stride);
                         for (k, value) in column.iter_mut().enumerate() {
                             *value = src[base + k * stride];
                         }
@@ -177,8 +176,7 @@ impl<T: R2rScalar + TensorScalar> R2rStages<T> {
                     destination[n * first..n * (first + width)].copy_from_slice(output);
                 } else {
                     for (i, column) in output.chunks_exact(n).enumerate() {
-                        let lane = first + i;
-                        let base = (lane / stride) * n * stride + lane % stride;
+                        let base = line_base(first + i, n, stride);
                         for (k, value) in column.iter().enumerate() {
                             destination[base + k * stride] = *value;
                         }
@@ -188,6 +186,11 @@ impl<T: R2rScalar + TensorScalar> R2rStages<T> {
             Ok(())
         })
     }
+}
+
+#[inline]
+fn line_base(lane: usize, n: usize, stride: usize) -> usize {
+    (lane / stride) * n * stride + lane % stride
 }
 
 #[cfg(test)]

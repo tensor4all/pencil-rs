@@ -83,14 +83,17 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     /// not handle the error must agree it with its peers before the next
     /// collective call.
     pub fn allocate_workspace(&self) -> Result<MpiFftWorkspace<T, N, M>, MpiFftError> {
-        let intermediate = ManyPencilArray::from_elem(
+        self.workspace(Some(self.empty_array()?))
+    }
+
+    fn empty_array(&self) -> Result<ManyPencilArray<T, N, M>, MpiFftError> {
+        ManyPencilArray::from_elem(
             self.core.pencils()?,
             0,
             self.core.extra_shape.clone(),
             T::zero(),
         )
-        .map_err(map_array)?;
-        self.workspace(Some(intermediate))
+        .map_err(map_array)
     }
 
     /// Allocates a zero-initialized workspace for in-place execution only.
@@ -134,16 +137,9 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     /// not handle the error must agree it with its peers before the next
     /// collective call.
     pub fn allocate_in_place(&self) -> Result<MpiFftInPlaceArray<T, N, M>, MpiFftError> {
-        let array = ManyPencilArray::from_elem(
-            self.core.pencils()?,
-            0,
-            self.core.extra_shape.clone(),
-            T::zero(),
-        )
-        .map_err(map_array)?;
         Ok(MpiFftInPlaceArray {
             core: Arc::clone(&self.core),
-            array,
+            array: self.empty_array()?,
             state: CarrierState::Input,
         })
     }
@@ -505,7 +501,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
 
         let transitions = match direction {
             RunDirection::Forward => self.execute_forward(&mut outcome, src, dst, ws),
-            RunDirection::Inverse => self.execute_reverse(&mut outcome, direction, src, dst, ws),
+            RunDirection::Inverse => self.execute_reverse(&mut outcome, src, dst, ws),
         };
         // A transition error is agreed inside the transport, so every rank
         // returns an error here at once, possibly a different variant per rank,
@@ -546,9 +542,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         crate::distributed::collections::consume_in_place_panic();
         let transitions = match direction {
             RunDirection::Forward => self.run_forward_in_place(&mut outcome, carrier, ws),
-            RunDirection::Inverse => {
-                self.run_reverse_in_place(&mut outcome, direction, carrier, ws)
-            }
+            RunDirection::Inverse => self.run_reverse_in_place(&mut outcome, carrier, ws),
         };
         // A transition error is agreed inside the transport, so every rank
         // returns an error here at once, possibly a different variant per rank,
@@ -596,39 +590,26 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
 
         let last = core.stages.len() - 1;
         for (index, step) in core.transitions.iter().enumerate() {
-            if index + 1 == last {
-                run_transition_and_stage(
-                    outcome,
-                    &step.forward,
-                    intermediate,
-                    transpose,
-                    Some(index),
-                    last,
-                    |source| {
+            let next = index + 1;
+            run_transition_and_stage(
+                outcome,
+                &step.forward,
+                intermediate,
+                transpose,
+                Some(index),
+                next,
+                |source| {
+                    if next == last {
                         self.stage(
                             last,
                             RunDirection::Forward,
                             StageBuffers::Split(source, dst.as_mut_slice()),
                         )
-                    },
-                )?;
-            } else {
-                run_transition_and_stage(
-                    outcome,
-                    &step.forward,
-                    intermediate,
-                    transpose,
-                    Some(index),
-                    index + 1,
-                    |data| {
-                        self.stage(
-                            index + 1,
-                            RunDirection::Forward,
-                            StageBuffers::InPlace(data),
-                        )
-                    },
-                )?;
-            }
+                    } else {
+                        self.stage(next, RunDirection::Forward, StageBuffers::InPlace(source))
+                    }
+                },
+            )?;
         }
         if last == 0 {
             outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
@@ -639,7 +620,6 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     fn execute_reverse(
         &self,
         outcome: &mut StageOutcome<N>,
-        direction: RunDirection,
         src: &PencilArray<T, N, M>,
         dst: &mut PencilArray<T, N, M>,
         ws: &mut MpiFftWorkspace<T, N, M>,
@@ -656,7 +636,11 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         let stage = &core.stages[last];
         outcome.stage(last, || {
             write_stage_and_commit_layout(intermediate, &stage.output, |target| {
-                self.stage(last, direction, StageBuffers::Split(src.as_slice(), target))
+                self.stage(
+                    last,
+                    RunDirection::Inverse,
+                    StageBuffers::Split(src.as_slice(), target),
+                )
             })
         });
 
@@ -668,7 +652,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
                 transpose,
                 Some(index),
                 index,
-                |data| self.stage(index, direction, StageBuffers::InPlace(data)),
+                |data| self.stage(index, RunDirection::Inverse, StageBuffers::InPlace(data)),
             )?;
         }
         if !matches!(core.initial_transition.backward, Transition::Identity) {
@@ -681,6 +665,29 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
             )?;
         }
         outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
+        Ok(())
+    }
+
+    fn in_place_step(
+        &self,
+        outcome: &mut StageOutcome<N>,
+        carrier: &mut MpiFftInPlaceArray<T, N, M>,
+        transpose: &mut TransposeWorkspace<T>,
+        step: usize,
+        direction: RunDirection,
+    ) -> Result<(), MpiFftError> {
+        let (transition, exit) = match direction {
+            RunDirection::Forward => (&self.core.transitions[step].forward, step + 1),
+            RunDirection::Inverse => (&self.core.transitions[step].backward, step),
+        };
+        run_transition(
+            outcome,
+            transition,
+            &mut carrier.array,
+            transpose,
+            Some(step),
+        )?;
+        outcome.stage(exit, || self.stage_on(exit, direction, &mut carrier.array));
         Ok(())
     }
 
@@ -704,17 +711,8 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         outcome.stage(0, || {
             self.stage_on(0, RunDirection::Forward, &mut carrier.array)
         });
-        for (index, step) in core.transitions.iter().enumerate() {
-            run_transition(
-                outcome,
-                &step.forward,
-                &mut carrier.array,
-                transpose,
-                Some(index),
-            )?;
-            outcome.stage(index + 1, || {
-                self.stage_on(index + 1, RunDirection::Forward, &mut carrier.array)
-            });
+        for step in 0..core.transitions.len() {
+            self.in_place_step(outcome, carrier, transpose, step, RunDirection::Forward)?;
         }
         Ok(())
     }
@@ -722,25 +720,17 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     fn run_reverse_in_place(
         &self,
         outcome: &mut StageOutcome<N>,
-        direction: RunDirection,
         carrier: &mut MpiFftInPlaceArray<T, N, M>,
         ws: &mut MpiFftWorkspace<T, N, M>,
     ) -> Result<(), MpiFftError> {
         let core = &self.core;
         let transpose = &mut ws.transpose;
         let last = core.stages.len() - 1;
-        outcome.stage(last, || self.stage_on(last, direction, &mut carrier.array));
-        for index in (0..core.transitions.len()).rev() {
-            run_transition(
-                outcome,
-                &core.transitions[index].backward,
-                &mut carrier.array,
-                transpose,
-                Some(index),
-            )?;
-            outcome.stage(index, || {
-                self.stage_on(index, direction, &mut carrier.array)
-            });
+        outcome.stage(last, || {
+            self.stage_on(last, RunDirection::Inverse, &mut carrier.array)
+        });
+        for step in (0..core.transitions.len()).rev() {
+            self.in_place_step(outcome, carrier, transpose, step, RunDirection::Inverse)?;
         }
         if !matches!(core.initial_transition.backward, Transition::Identity) {
             run_transition(
@@ -764,9 +754,9 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         if !Arc::ptr_eq(&carrier.core, core) || !Arc::ptr_eq(&ws.core, core) {
             return Err(FftError::WorkspaceMismatch.into());
         }
-        let expected_state = match direction {
-            RunDirection::Forward => CarrierState::Input,
-            RunDirection::Inverse => CarrierState::Output,
+        let (expected_state, expected_pencil) = match direction {
+            RunDirection::Forward => (CarrierState::Input, core.input_pencil()),
+            RunDirection::Inverse => (CarrierState::Output, core.output_pencil()),
         };
         if carrier.state != expected_state {
             return Err(MpiFftError::InvalidCarrierState);
@@ -774,10 +764,6 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         if carrier.array.extra_shape() != &core.extra_shape {
             return Err(FftError::ExtraShapeMismatch.into());
         }
-        let expected_pencil = match direction {
-            RunDirection::Forward => core.input_pencil(),
-            RunDirection::Inverse => core.output_pencil(),
-        };
         let active = carrier.array.active_pencil().map_err(map_array)?;
         if !active.same_layout(expected_pencil.as_ref()) {
             return Err(MpiFftError::InvalidCarrierState);
