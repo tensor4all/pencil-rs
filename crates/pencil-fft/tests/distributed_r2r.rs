@@ -328,12 +328,11 @@ fn dht_oracle<const N: usize>(
 }
 
 fn assert_descriptor_mismatch<T>(result: Result<T, pencil_fft::MpiFftError>) {
-    assert!(matches!(
-        result,
-        Err(pencil_fft::MpiFftError::Fft(
-            FftError::CollectiveDescriptorMismatch
-        ))
-    ));
+    match result {
+        Err(pencil_fft::MpiFftError::Fft(FftError::CollectiveDescriptorMismatch)) => {}
+        Err(error) => panic!("expected a descriptor mismatch, got Err({error:?})"),
+        Ok(_) => panic!("expected a descriptor mismatch, got Ok"),
+    }
 }
 
 fn raw_offsets<const N: usize, const M: usize>(

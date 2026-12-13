@@ -2863,9 +2863,6 @@ fn agree_session_descriptor(
     })
 }
 
-/// Converts one path and agrees its rules; `content_agreed` skips the bound and
-/// content agreements when a prior descriptor agreement already covered them.
-///
 fn descriptor_path(
     comm: &mpi::topology::CartesianCommunicator,
     path: &Path,
@@ -2879,6 +2876,9 @@ fn descriptor_path(
     )
 }
 
+/// Converts one path and agrees its rules; `content_agreed` skips the bound and
+/// content agreements when a prior descriptor agreement already covered them.
+///
 /// `path_bytes` is the only byte conversion, so the single, named, catalog and
 /// session entry points accept and reject the same path. Without a prior
 /// descriptor agreement the path is a session descriptor: the non-empty/NUL
