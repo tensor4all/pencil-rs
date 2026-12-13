@@ -324,36 +324,14 @@ where
 
     let duplicate = duplicate_comm(comm)?;
 
-    let file = match open_file_collective(
+    let (file, duplicate) = open_io_file(
         comm,
-        &duplicate,
+        duplicate,
         &path_c,
         FileOpenMode::Write,
-        Some(native_info),
-        |code| {
-            code.map(|code| IoError::Mpi {
-                operation: "MPI_File_open",
-                code,
-            })
-            .unwrap_or(IoError::CollectivePrecondition {
-                phase: "MPI-IO file open",
-            })
-        },
-    ) {
-        Ok(file) => file,
-        Err(error) => return Err(cleanup_comm_error(comm, duplicate, error)),
-    };
-    if let Err(error) =
-        agree_file_error_handler(comm, file.raw, "MPI-IO file error-handler setup", |code| {
-            Some(IoError::Mpi {
-                operation: "MPI_File_set_errhandler",
-                code,
-            })
-        })
-    {
-        finish_resources(comm, duplicate, file, None);
-        return Err(error);
-    }
+        native_info,
+        "MPI-IO file error-handler setup",
+    )?;
 
     if write_root_bytes(comm, file.raw, 0, &header.bytes, "MPI-IO header write").is_err() {
         let primary = IoError::WriteIncomplete {
@@ -538,10 +516,9 @@ where
 
     let path_result = path_bytes(path.as_ref())
         .and_then(|bytes| CString::new(bytes).map_err(|_| IoError::InvalidPath));
-    let global_shape = target.pencil().global_shape();
     let local_shape = target.local_spatial_shape();
     let layout_result = build_layout(
-        global_shape,
+        global,
         extra,
         &local_shape,
         target.pencil().local_ranges(),
@@ -575,34 +552,14 @@ where
 
     let duplicate = duplicate_comm(comm)?;
 
-    let file = match open_file_collective(
+    let (file, duplicate) = open_io_file(
         comm,
-        &duplicate,
+        duplicate,
         &path_c,
         FileOpenMode::Read,
-        Some(native_info),
-        |code| {
-            code.map(|code| IoError::Mpi {
-                operation: "MPI_File_open",
-                code,
-            })
-            .unwrap_or(IoError::CollectivePrecondition {
-                phase: "MPI-IO file open",
-            })
-        },
-    ) {
-        Ok(file) => file,
-        Err(error) => return Err(cleanup_comm_error(comm, duplicate, error)),
-    };
-    if let Err(error) = agree_file_error_handler(comm, file.raw, "MPI-IO file setup", |code| {
-        Some(IoError::Mpi {
-            operation: "MPI_File_set_errhandler",
-            code,
-        })
-    }) {
-        finish_resources(comm, duplicate, file, None);
-        return Err(error);
-    }
+        native_info,
+        "MPI-IO file setup",
+    )?;
 
     let file_size_result = ffi::file_get_size(file.raw);
     let size_ok = matches!(file_size_result, Ok(size) if size >= 0 && u64::try_from(size).is_ok());
@@ -690,7 +647,7 @@ where
         Ok(header) => header
             .validate_arrays()
             .map_err(header_error)
-            .and_then(|()| header.matches_view(global_shape, extra, T::CODE, T::WIDTH))
+            .and_then(|()| header.matches_view(global, extra, T::CODE, T::WIDTH))
             .and_then(|()| header.check_payload_extent(file_size).map_err(header_error)),
         Err(error) => Err(error.clone()),
     };
@@ -924,13 +881,40 @@ pub(crate) fn root_read_broadcast<C: CommunicatorCollectives>(
     Ok(())
 }
 
-fn cleanup_comm_error(
+/// Opens and configures one native file for the single-call MPI-IO paths.
+fn open_io_file(
     comm: &mpi::topology::CartesianCommunicator,
     duplicate: CommGuard,
-    primary: IoError,
-) -> IoError {
-    finish_comm(comm, duplicate);
-    primary
+    path: &std::ffi::CStr,
+    mode: FileOpenMode,
+    info: ffi::MPI_Info,
+    handler_phase: &'static str,
+) -> Result<(FileGuard, CommGuard), IoError> {
+    let file = match open_file_collective(comm, &duplicate, path, mode, Some(info), |code| {
+        code.map(|code| IoError::Mpi {
+            operation: "MPI_File_open",
+            code,
+        })
+        .unwrap_or(IoError::CollectivePrecondition {
+            phase: "MPI-IO file open",
+        })
+    }) {
+        Ok(file) => file,
+        Err(error) => {
+            finish_comm(comm, duplicate);
+            return Err(error);
+        }
+    };
+    if let Err(error) = agree_file_error_handler(comm, file.raw, handler_phase, |code| {
+        Some(IoError::Mpi {
+            operation: "MPI_File_set_errhandler",
+            code,
+        })
+    }) {
+        finish_resources(comm, duplicate, file, None);
+        return Err(error);
+    }
+    Ok((file, duplicate))
 }
 
 #[cfg(test)]
@@ -1054,7 +1038,7 @@ pub(crate) fn finish_comm(comm: &mpi::topology::CartesianCommunicator, mut dupli
 
 pub(crate) fn finish_resources(
     comm: &mpi::topology::CartesianCommunicator,
-    mut duplicate: CommGuard,
+    duplicate: CommGuard,
     mut file: FileGuard,
     mut datatype: Option<DatatypeGuard>,
 ) {
@@ -1084,15 +1068,7 @@ pub(crate) fn finish_resources(
         "MPI_File_close unrecoverable native handle",
     );
 
-    let comm_code = ffi::comm_free(&mut duplicate.raw);
-    // The duplicate was just passed to MPI_Comm_free. It may now be
-    // MPI_COMM_NULL or indeterminate, so fail-stop on the original topology
-    // communicator instead.
-    close_agreed(
-        comm,
-        comm_code == ffi::MPI_SUCCESS as i32,
-        "MPI_Comm_free unrecoverable native handle",
-    );
+    finish_comm(comm, duplicate);
 }
 
 pub(crate) fn agree_phase<C>(comm: &C, local_ok: bool, phase: &'static str) -> Result<(), IoError>
@@ -1116,12 +1092,7 @@ pub(crate) fn agree_bytes<C: CommunicatorCollectives>(
     bytes: &[u8],
 ) -> Result<(), IoError> {
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    let (mut minimum, mut maximum) = (0u64, 0u64);
-    comm.all_reduce_into(&len, &mut minimum, SystemOperation::min());
-    comm.all_reduce_into(&len, &mut maximum, SystemOperation::max());
-    if minimum != maximum {
-        return Err(IoError::CollectiveDescriptorMismatch);
-    }
+    crate::options::agree_values(comm, &[len])?;
     agree_byte_content(comm, bytes)
 }
 
@@ -1222,44 +1193,22 @@ pub(crate) struct WriteError {
 }
 
 pub(crate) fn write_payload_error(error: WriteError) -> IoError {
-    match error.step {
-        WriteStep::PayloadView => {
-            error
-                .native
-                .map_or(error.agreement, |_| IoError::WriteIncomplete {
-                    stage: "MPI_File_set_view",
-                })
-        }
-        WriteStep::PayloadWrite => IoError::WriteIncomplete {
-            stage: "payload write",
-        },
-        WriteStep::PayloadSize => IoError::WriteIncomplete {
-            stage: "payload size",
-        },
-        WriteStep::PayloadFlush => {
-            error
-                .native
-                .map_or(error.agreement, |_| IoError::WriteIncomplete {
-                    stage: "payload flush",
-                })
-        }
-        WriteStep::MarkerView => {
-            error
-                .native
-                .map_or(error.agreement, |_| IoError::WriteIncomplete {
-                    stage: "commit marker view",
-                })
-        }
-        WriteStep::MarkerWrite => IoError::CommitUncertain {
-            stage: "commit marker write",
-        },
-        WriteStep::MarkerFlush => {
-            error
-                .native
-                .map_or(error.agreement, |_| IoError::CommitUncertain {
-                    stage: "commit marker flush",
-                })
-        }
+    let (stage, uncertain, native_primary) = match error.step {
+        WriteStep::PayloadView => ("MPI_File_set_view", false, true),
+        WriteStep::PayloadWrite => ("payload write", false, false),
+        WriteStep::PayloadSize => ("payload size", false, false),
+        WriteStep::PayloadFlush => ("payload flush", false, true),
+        WriteStep::MarkerView => ("commit marker view", false, true),
+        WriteStep::MarkerWrite => ("commit marker write", true, false),
+        WriteStep::MarkerFlush => ("commit marker flush", true, true),
+    };
+    if native_primary && error.native.is_none() {
+        return error.agreement;
+    }
+    if uncertain {
+        IoError::CommitUncertain { stage }
+    } else {
+        IoError::WriteIncomplete { stage }
     }
 }
 
