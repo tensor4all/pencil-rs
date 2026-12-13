@@ -732,15 +732,8 @@ fn spatial_remap_collective_contract_and_oracles() {
         .take(padded_destination.local_len() * padded_extra.element_count())
         .collect::<Vec<_>>();
     let padded_source_data = make_values(&source, padded_extra.element_count(), padded_probe_value);
-    let padded_source_fields = padded_source_data
-        .iter()
-        .map(|value| (value.tag, value.value))
-        .collect::<Vec<_>>();
-    CUSTOM_OUT_AS_RAW_CALLS.store(0, Ordering::SeqCst);
-    CUSTOM_OUT_CLONE_CALLS.store(0, Ordering::SeqCst);
-    CUSTOM_OUT_DROP_CALLS.store(0, Ordering::SeqCst);
-    CLONE_CALLS.store(0, Ordering::SeqCst);
-    EQUIVALENCE_CALLS.store(0, Ordering::SeqCst);
+    let padded_source_fields = padded_fields(&padded_source_data);
+    reset_probe_counters();
     let mut padded_plan = SpatialRemapPlan::<PaddedProbe, 3, 2>::prepare(
         Arc::clone(&source),
         Arc::clone(&padded_destination),
@@ -750,11 +743,7 @@ fn spatial_remap_collective_contract_and_oracles() {
         padded_initial,
     )
     .unwrap();
-    assert_eq!(CUSTOM_OUT_AS_RAW_CALLS.load(Ordering::SeqCst), 1);
-    assert_eq!(CUSTOM_OUT_CLONE_CALLS.load(Ordering::SeqCst), 0);
-    assert_eq!(CUSTOM_OUT_DROP_CALLS.load(Ordering::SeqCst), 1);
-    assert_eq!(EQUIVALENCE_CALLS.load(Ordering::SeqCst), 1);
-    assert_eq!(CLONE_CALLS.load(Ordering::SeqCst), 0);
+    assert_probe_counters([1, 0, 1, 1, 0]);
 
     let source_view =
         PencilArrayView::from_slice(&source, &padded_extra, &padded_source_data).unwrap();
@@ -768,11 +757,7 @@ fn spatial_remap_collective_contract_and_oracles() {
         measured(|| padded_plan.apply_views(source_view, destination_view));
     first_apply.unwrap();
     assert_eq!(first_apply_allocations, [0, 0, 0]);
-    assert_eq!(CUSTOM_OUT_AS_RAW_CALLS.load(Ordering::SeqCst), 1);
-    assert_eq!(CUSTOM_OUT_CLONE_CALLS.load(Ordering::SeqCst), 0);
-    assert_eq!(CUSTOM_OUT_DROP_CALLS.load(Ordering::SeqCst), 1);
-    assert_eq!(EQUIVALENCE_CALLS.load(Ordering::SeqCst), 1);
-    assert_eq!(CLONE_CALLS.load(Ordering::SeqCst), 0);
+    assert_probe_counters([1, 0, 1, 1, 0]);
     assert_oracle(
         &padded_destination,
         padded_extra.element_count(),
@@ -786,10 +771,7 @@ fn spatial_remap_collective_contract_and_oracles() {
         make_values(&source, padded_extra.element_count(), |extra, global| {
             padded_probe_value(extra + 1000, global)
         });
-    let changed_padded_source_fields = changed_padded_source
-        .iter()
-        .map(|value| (value.tag, value.value))
-        .collect::<Vec<_>>();
+    let changed_padded_source_fields = padded_fields(&changed_padded_source);
     let source_view =
         PencilArrayView::from_slice(&source, &padded_extra, &changed_padded_source).unwrap();
     let destination_view = PencilArrayViewMut::from_slice_mut(
@@ -812,14 +794,8 @@ fn spatial_remap_collective_contract_and_oracles() {
         &padded_repeated,
     );
 
-    let repeated_fields_before = padded_repeated
-        .iter()
-        .map(|value| (value.tag, value.value))
-        .collect::<Vec<_>>();
-    let failed_fields_before = padded_failed_data
-        .iter()
-        .map(|value| (value.tag, value.value))
-        .collect::<Vec<_>>();
+    let repeated_fields_before = padded_fields(&padded_repeated);
+    let failed_fields_before = padded_fields(&padded_failed_data);
     let source_view =
         PencilArrayView::from_slice(&source, &padded_extra, &changed_padded_source).unwrap();
     let (failed_apply, failed_apply_allocations) = measured(|| {
@@ -842,39 +818,14 @@ fn spatial_remap_collective_contract_and_oracles() {
     });
     assert_eq!(failed_apply_allocations, [0, 0, 0]);
     mismatch_result(failed_apply, rank, SpatialRemapError::LayoutMismatch);
+    assert_eq!(padded_fields(&padded_failed_data), failed_fields_before);
+    assert_eq!(padded_fields(&padded_repeated), repeated_fields_before);
+    assert_eq!(padded_fields(&padded_source_data), padded_source_fields);
     assert_eq!(
-        padded_failed_data
-            .iter()
-            .map(|value| (value.tag, value.value))
-            .collect::<Vec<_>>(),
-        failed_fields_before,
+        padded_fields(&changed_padded_source),
+        changed_padded_source_fields
     );
-    assert_eq!(
-        padded_repeated
-            .iter()
-            .map(|value| (value.tag, value.value))
-            .collect::<Vec<_>>(),
-        repeated_fields_before,
-    );
-    assert_eq!(
-        padded_source_data
-            .iter()
-            .map(|value| (value.tag, value.value))
-            .collect::<Vec<_>>(),
-        padded_source_fields,
-    );
-    assert_eq!(
-        changed_padded_source
-            .iter()
-            .map(|value| (value.tag, value.value))
-            .collect::<Vec<_>>(),
-        changed_padded_source_fields,
-    );
-    assert_eq!(CUSTOM_OUT_AS_RAW_CALLS.load(Ordering::SeqCst), 1);
-    assert_eq!(CUSTOM_OUT_CLONE_CALLS.load(Ordering::SeqCst), 0);
-    assert_eq!(CUSTOM_OUT_DROP_CALLS.load(Ordering::SeqCst), 1);
-    assert_eq!(EQUIVALENCE_CALLS.load(Ordering::SeqCst), 1);
-    assert_eq!(CLONE_CALLS.load(Ordering::SeqCst), 0);
+    assert_probe_counters([1, 0, 1, 1, 0]);
 
     let source_view =
         PencilArrayView::from_slice(&source, &padded_extra, &changed_padded_source).unwrap();
@@ -895,11 +846,7 @@ fn spatial_remap_collective_contract_and_oracles() {
         |extra, global| padded_probe_value(extra + 1000, global),
         &padded_repeated,
     );
-    assert_eq!(CUSTOM_OUT_AS_RAW_CALLS.load(Ordering::SeqCst), 1);
-    assert_eq!(CUSTOM_OUT_CLONE_CALLS.load(Ordering::SeqCst), 0);
-    assert_eq!(CUSTOM_OUT_DROP_CALLS.load(Ordering::SeqCst), 1);
-    assert_eq!(EQUIVALENCE_CALLS.load(Ordering::SeqCst), 1);
-    assert_eq!(CLONE_CALLS.load(Ordering::SeqCst), 0);
+    assert_probe_counters([1, 0, 1, 1, 0]);
 
     let mut valid_plan = SpatialRemapPlan::<Probe, 3, 2>::prepare(
         Arc::clone(&source),
@@ -1251,4 +1198,27 @@ fn spatial_remap_collective_contract_and_oracles() {
         probe_value,
         &destination_data,
     );
+}
+
+fn padded_fields(values: &[PaddedProbe]) -> Vec<(u8, u64)> {
+    values
+        .iter()
+        .map(|value| (value.tag, value.value))
+        .collect()
+}
+
+fn reset_probe_counters() {
+    CUSTOM_OUT_AS_RAW_CALLS.store(0, Ordering::SeqCst);
+    CUSTOM_OUT_CLONE_CALLS.store(0, Ordering::SeqCst);
+    CUSTOM_OUT_DROP_CALLS.store(0, Ordering::SeqCst);
+    CLONE_CALLS.store(0, Ordering::SeqCst);
+    EQUIVALENCE_CALLS.store(0, Ordering::SeqCst);
+}
+
+fn assert_probe_counters([as_raw, out_clone, out_drop, equivalence, clone]: [usize; 5]) {
+    assert_eq!(CUSTOM_OUT_AS_RAW_CALLS.load(Ordering::SeqCst), as_raw);
+    assert_eq!(CUSTOM_OUT_CLONE_CALLS.load(Ordering::SeqCst), out_clone);
+    assert_eq!(CUSTOM_OUT_DROP_CALLS.load(Ordering::SeqCst), out_drop);
+    assert_eq!(EQUIVALENCE_CALLS.load(Ordering::SeqCst), equivalence);
+    assert_eq!(CLONE_CALLS.load(Ordering::SeqCst), clone);
 }
