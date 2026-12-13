@@ -30,7 +30,11 @@
     `spec/PencilSpec/SpatialRemap.lean` (the `SpatialRemapPlan` affine
     destination-to-source map over raw `i128` offsets, its per-axis and
     product bijection on the bounded coordinate box, and the binary-search
-    `partition_owner`).
+    `partition_owner`), and
+    `spec/PencilSpec/Collectives.lean` (the `gather_layout` process-grid walk
+    and its separate Cartesian rank map, the block table with its MAX/MIN
+    agreement, and the unpack's exactly-once, seed-independent value
+    preservation).
   - Algorithm-specific conformance proofs under `spec/PencilSpec/Reductions/`:
     `DhtViaC2c.lean` (single complex DFT + mirror extraction) and
     `R2rViaC2c.lean` (symmetric/antisymmetric embedding into a complex DFT,
@@ -167,6 +171,24 @@
     the existing exchange specification. Removing the carry subtraction or
     reset breaks `advanceOuter_spec`; ignoring the stride in the strided
     branch breaks `runIndex_eq`.
+  - Collective gather (issue #266, Wave 2 Step D part 1).
+    [`Collectives.lean`](../../spec/PencilSpec/Collectives.lean) reuses
+    `RegionWalk.advanceOuter` with reversed axes for `advance_coordinates`.
+    `walk` visits each grid point once. `visitRank` applies the shared
+    Cartesian bijection, so the loop need not visit blocks in rank order.
+    `table_unique` proves that all observers fill the same count table.
+    Given only the per-rank check of its own block against its view,
+    `reductions_match` rules out divergence of the scalar MAX and MIN.
+    `table_total` checks the sum of block sizes. `unpack_index` connects
+    each physical offset to the column-major global destination, including
+    the extra index. `unpack_once`, `gather_root_value`, and
+    `unpack_seed_independent` derive coverage, values, and seed independence
+    from this map. `unpack_empty` covers zero extra batches. The in-tree
+    counterexample shows aliasing if the batch term is omitted. In a
+    scratch copy, substituting zero for `w.2.val / L.localLen * globalLen p`
+    made `lake env lean` fail at `unpack_index`. With Lean 4.37.0-rc2,
+    `./spec/verify_lean.sh` audited 1,569 declarations across 14 modules
+    using only the three allowed axioms.
   - Collective preflight agreement (issue #266 Wave 1 Step A).
     [`Preflight.lean`](../../spec/PencilSpec/Preflight.lean) proves that
     bitwise complement reverses the order and recovers the minimum from the
@@ -242,6 +264,10 @@
   order. The chunk trace models `chunks(CHUNK)`'s count and coverage, not its
   slice internals. In `agree_words` every rank has the same slice length and
   chunk width. The call-site table states how the Rust paths arrange that.
+- **Gather proof boundary**: `Collectives.lean` assumes a common validated
+  pencil and Cartesian rank map, exact scalar reductions, and unchanged
+  transfer of each block. It checks the indices and values of the unpack,
+  not sequential writes, MPI execution, or machine integer conversions.
 - **Exact real/complex arithmetic**: Lean proofs operate over exact `ℝ` and
   `ℂ`; IEEE-754 floating-point rounding, overflow, and backend accuracy remain
   covered by Rust unit/integration tests and the FFTW reference oracle.
