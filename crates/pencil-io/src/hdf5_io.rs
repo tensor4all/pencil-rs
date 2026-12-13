@@ -19,8 +19,9 @@ use crate::hdf5_schema::{
     combined_rank_in_range, metadata_acceptance, rank_in_range,
 };
 use crate::mpi_io::{
-    CommGuard, abort_unrecoverable, aggregate_cleanup_result, agree_phase, close_agreed,
-    collective_state, descriptor_agreement, duplicate_comm, first_error2, try_u64_values,
+    CommGuard, abort_unrecoverable, agree_phase, close_agreed, collective_state,
+    descriptor_agreement, duplicate_comm, first_error2, post_marker_cleanup, post_read_cleanup,
+    try_u64_values,
 };
 use crate::{
     COMMIT_MARKER, IoError, MAX_NAME, MAX_PROTOCOL_RANK, NamedIoError, OP_APPEND_HDF5_NAMED,
@@ -149,19 +150,8 @@ fn named_dataset_link<const N: usize, const M: usize>(
     settings: Hdf5Settings<'_>,
 ) -> Result<CString, NamedIoError> {
     if !settings.agreement.descriptor_agreed() {
-        descriptor_agreement(
-            comm,
-            path,
-            operation,
-            pencil.global_shape(),
-            extra,
-            pencil.topology().process_grid(),
-            pencil.decomposition(),
-            pencil.permutation().axes(),
-            type_code,
-            width,
-        )
-        .map_err(NamedIoError::Io)?;
+        descriptor_agreement(comm, path, operation, pencil, extra, type_code, width)
+            .map_err(NamedIoError::Io)?;
         if settings.explicit {
             crate::options::agree_decomposition(pencil).map_err(NamedIoError::Io)?;
         }
@@ -248,11 +238,8 @@ where
             comm,
             path.as_ref(),
             operation,
-            view.pencil().global_shape(),
+            view.pencil(),
             view.extra_shape().dimensions(),
-            view.pencil().topology().process_grid(),
-            view.pencil().decomposition(),
-            view.pencil().permutation().axes(),
             T::CODE,
             T::WIDTH,
         )?;
@@ -320,17 +307,7 @@ where
     }
 
     finish_hdf5(comm, duplicate, opened, resources);
-    let injected = if inject_post_cleanup_failure && comm.rank() == 0 {
-        Some(IoError::CommitUncertain {
-            stage: "test post-marker cleanup result",
-        })
-    } else {
-        None
-    };
-    if let Some(error) = aggregate_cleanup_result(comm, injected) {
-        return Err(error);
-    }
-    Ok(())
+    post_marker_cleanup(comm, inject_post_cleanup_failure)
 }
 
 #[cfg(test)]
@@ -817,11 +794,8 @@ where
             comm,
             path.as_ref(),
             operation,
-            target.pencil().global_shape(),
+            target.pencil(),
             target.extra(),
-            target.pencil().topology().process_grid(),
-            target.pencil().decomposition(),
-            target.pencil().permutation().axes(),
             T::CODE,
             T::WIDTH,
         )?;
@@ -900,19 +874,7 @@ where
     }
     let plan = plan_result.expect("HDF5 read physical staging agreement");
     finish_hdf5(comm, duplicate, opened, resources);
-    let injected = if crate::mpi_io::post_cleanup_failure_injected(inject_post_cleanup_failure)
-        && comm.rank() == 0
-    {
-        Some(IoError::Native {
-            operation: "test post-cleanup result",
-            code: -1,
-        })
-    } else {
-        None
-    };
-    if let Some(error) = aggregate_cleanup_result(comm, injected) {
-        return Err(error);
-    }
+    post_read_cleanup(comm, inject_post_cleanup_failure)?;
     target.commit(plan, &staging);
     Ok(())
 }

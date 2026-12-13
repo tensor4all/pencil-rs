@@ -3,13 +3,13 @@ use crate::mpi_io::{
     FileOpenMode, ReadPhases, aggregate_cleanup_result, agree_file_error_handler,
     agree_mpi_preparation, agree_phase, build_layout, checked_local_byte_count,
     create_subarray_datatype, descriptor_agreement, duplicate_comm, finish_resources,
-    mpi_preparation_error, open_guarded, path_bytes, read_payload, read_payload_error,
+    mpi_preparation_error, open_guarded, path_cstring, read_payload, read_payload_error,
 };
 use crate::options::{InfoGuard, RawByteOrder, RawReadOptions, agree_options};
 use crate::{IoError, OP_READ_RAW_MPI, ffi};
 use mpi::traits::Communicator;
 use pencil_array::PencilArrayViewMut;
-use std::{ffi::CString, path::Path};
+use std::path::Path;
 
 /// Reads an explicitly requested raw `[spatial..., extra...]` logical
 /// column-major payload.
@@ -61,11 +61,8 @@ fn read_raw_inner<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
         comm,
         path.as_ref(),
         OP_READ_RAW_MPI,
-        global,
+        view.pencil(),
         extra,
-        view.pencil().topology().process_grid(),
-        view.pencil().decomposition(),
-        view.pencil().permutation().axes(),
         T::CODE,
         T::WIDTH,
     )?;
@@ -89,7 +86,7 @@ fn read_raw_inner<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
             view.len(),
             T::WIDTH,
         )?;
-        let path = CString::new(path_bytes(path.as_ref())?).map_err(|_| IoError::InvalidPath)?;
+        let path = path_cstring(path.as_ref())?;
         let payload = (element_count(global)? as u64)
             .checked_mul(element_count(extra)? as u64)
             .and_then(|n| n.checked_mul(T::WIDTH as u64))

@@ -162,13 +162,21 @@ impl<'c> MpiFileSession<'c> {
     ) -> Result<Self, MpiSessionError> {
         entry(comm, op)?;
         agree_options(comm, options, &[])?;
-        let bytes = prepared(comm, path_bytes(path), "session raw path preparation")?;
+        let bytes = prepared(
+            comm,
+            crate::mpi_io::path_bytes(path),
+            "session raw path preparation",
+        )?;
         agree_phase(
             comm,
             !bytes.is_empty() && !bytes.contains(&0) && bytes.len() <= crate::MAX_DESCRIPTOR_BYTES,
             "session path validation",
         )?;
-        let pc = prepared(comm, path_c(path), "session path preparation")?;
+        let pc = prepared(
+            comm,
+            crate::mpi_io::path_cstring(path),
+            "session path preparation",
+        )?;
         crate::catalog::agree_bytes(comm, pc.as_bytes())?;
         // Only root advances the counter; zero is the broadcast exhaustion signal.
         let Some(id) = next_session_id(comm) else {
@@ -274,11 +282,8 @@ impl<'c> MpiFileSession<'c> {
             self.comm,
             Path::new("session"),
             op,
-            pencil.global_shape(),
+            pencil,
             extra,
-            pencil.topology().process_grid(),
-            pencil.decomposition(),
-            pencil.permutation().axes(),
             code,
             width,
         )?;

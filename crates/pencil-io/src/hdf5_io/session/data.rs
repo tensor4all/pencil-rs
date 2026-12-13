@@ -42,11 +42,8 @@ impl<'c> Hdf5FileSession<'c> {
             self.comm,
             std::path::Path::new(path),
             descriptor_op,
-            pencil.global_shape(),
+            pencil,
             extra,
-            pencil.topology().process_grid(),
-            pencil.decomposition(),
-            pencil.permutation().axes(),
             code,
             width,
         )

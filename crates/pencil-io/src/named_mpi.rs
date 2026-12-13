@@ -23,7 +23,7 @@ use crate::mpi_io::agree_phase;
 use crate::mpi_io::{
     DatatypeGuard, FileOpenMode, MpiLayout, agree_file_error_handler, agree_mpi_preparation_with,
     create_subarray_datatype, duplicate_comm, finish_resources, mpi_preparation_error_with,
-    open_file_collective, path_bytes, read_payload_error, write_root_bytes,
+    open_file_collective, path_cstring, read_payload_error, write_root_bytes,
 };
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::{
@@ -107,20 +107,6 @@ fn prepared<C: CommunicatorCollectives, T>(
     value.map_err(Into::into)
 }
 
-fn path_c<P: AsRef<Path>>(p: P) -> Result<CString, IoError> {
-    let path = path_bytes(p.as_ref())?;
-    let len = path
-        .len()
-        .checked_add(1)
-        .ok_or(IoError::SizeLimit { what: "path" })?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(len)
-        .map_err(|_| IoError::AllocationFailed { requested: len })?;
-    bytes.extend_from_slice(path);
-    bytes.push(0);
-    CString::from_vec_with_nul(bytes).map_err(|_| IoError::InvalidPath)
-}
 fn open(
     comm: &CartesianCommunicator,
     duplicate: crate::mpi_io::CommGuard,
@@ -230,7 +216,7 @@ pub(crate) fn scan_path_for_test(
     path: &Path,
     max_records: usize,
 ) -> Result<TestScan, NamedIoError> {
-    let pc = path_c(path)?;
+    let pc = path_cstring(path)?;
     let (file, duplicate) = open(comm, duplicate_comm(comm)?, &pc, FileOpenMode::Read, None)?;
     let result: Result<TestScan, NamedIoError> = (|| {
         agree_file_error_handler(comm, file, "named file error-handler setup", |_| None)?;
@@ -1249,11 +1235,8 @@ fn named_preflight<T: IoElement, const N: usize, const M: usize>(
             comm,
             path,
             operation,
-            pencil.global_shape(),
+            pencil,
             extra,
-            pencil.topology().process_grid(),
-            pencil.decomposition(),
-            pencil.permutation().axes(),
             T::CODE,
             T::WIDTH,
         )?;
@@ -1262,7 +1245,7 @@ fn named_preflight<T: IoElement, const N: usize, const M: usize>(
             agree_options(comm, options, &[])?;
         }
     }
-    let pc = prepared(comm, path_c(path), "named path preparation")?;
+    let pc = prepared(comm, path_cstring(path), "named path preparation")?;
     let layout = crate::mpi_io::prepared_layout(
         comm,
         pencil.global_shape(),

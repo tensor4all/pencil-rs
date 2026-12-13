@@ -23,7 +23,7 @@ fn test_post_op(comm: &CartesianCommunicator, phase: u8) -> Result<(), IoError> 
     } else {
         None
     };
-    aggregate_cleanup_result(comm, error).map_or(Ok(()), Err)
+    crate::mpi_io::aggregate_cleanup_result(comm, error).map_or(Ok(()), Err)
 }
 
 const TREE: &[u8] = b"/pencil_io_tree_v4\0";

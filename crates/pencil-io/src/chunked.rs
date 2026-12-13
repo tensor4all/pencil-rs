@@ -6,7 +6,7 @@
 use crate::mpi_io::{
     FileOpenMode, aggregate_cleanup_result, agree_file_error_handler, agree_mpi_preparation,
     agree_phase, checked_local_byte_count, descriptor_agreement, duplicate_comm, finish_resources,
-    mpi_preparation_error, open_guarded, path_bytes, root_read_broadcast, write_root_bytes,
+    mpi_preparation_error, open_guarded, path_cstring, root_read_broadcast, write_root_bytes,
 };
 use crate::options::{InfoGuard, agree_options};
 use crate::{
@@ -15,7 +15,7 @@ use crate::{
 };
 use mpi::{topology::CartesianCommunicator, traits::*};
 use pencil_array::{PencilArrayView, PencilArrayViewMut, partition_range};
-use std::{ffi::CString, path::Path};
+use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"PNCHUNK4";
 const VERSION: u64 = 4;
@@ -280,10 +280,7 @@ fn with_file<T>(
     inject: bool,
     action: impl FnOnce(ffi::MPI_File) -> Result<T, IoError>,
 ) -> Result<T, IoError> {
-    let p = prepared(
-        c,
-        path_bytes(path).and_then(|b| CString::new(b).map_err(|_| IoError::InvalidPath)),
-    )?;
+    let p = prepared(c, path_cstring(path))?;
     crate::mpi_io::agree_bytes(c, p.as_bytes())
         .map_err(|_| IoError::CollectiveDescriptorMismatch)?;
     agree_options(c, opts, &[])?;
@@ -320,18 +317,7 @@ fn view_header<T: IoElement, const N: usize, const M: usize>(
     extra: &[usize],
     local_elements: usize,
 ) -> Result<(Header, usize), IoError> {
-    descriptor_agreement(
-        c,
-        path,
-        op,
-        pencil.global_shape(),
-        extra,
-        pencil.topology().process_grid(),
-        pencil.decomposition(),
-        pencil.permutation().axes(),
-        T::CODE,
-        T::WIDTH,
-    )?;
+    descriptor_agreement(c, path, op, pencil, extra, T::CODE, T::WIDTH)?;
     crate::options::agree_decomposition(pencil)?;
     let prepared = (|| {
         let bytes = checked_local_byte_count(local_elements, T::WIDTH)?;

@@ -240,18 +240,7 @@ fn prepare_metadata<'a, T: IoElement + 'a, const N: usize, const M: usize>(
         return Err(error.into());
     }
     let dims = dims?;
-    descriptor_agreement(
-        comm,
-        path,
-        operation,
-        first.global_shape(),
-        &dims,
-        first.topology().process_grid(),
-        first.decomposition(),
-        first.permutation().axes(),
-        T::CODE,
-        T::WIDTH,
-    )?;
+    descriptor_agreement(comm, path, operation, first, &dims, T::CODE, T::WIDTH)?;
     crate::options::agree_decomposition(first)?;
     Ok(dims)
 }

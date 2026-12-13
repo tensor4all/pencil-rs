@@ -4,17 +4,17 @@ use std::os::raw::c_int;
 use std::path::Path;
 
 use mpi::collective::{CommunicatorCollectives, Root, SystemOperation};
-use mpi::topology::Communicator;
 use mpi::traits::AsRaw;
 
 use crate::ffi;
-use pencil_array::{PencilArrayView, PencilArrayViewMut, SpatialAxis};
+use pencil_array::{Pencil, PencilArrayView, PencilArrayViewMut, SpatialAxis};
 
 use crate::format::{IoElement, ReadTarget, element_count, pack_view};
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::{
-    COMMIT_MARKER, FORMAT_VERSION, INCOMPLETE_MARKER, IO_NAMESPACE, IoError, MAX_DESCRIPTOR_BYTES,
-    MAX_HEADER_BYTES, MAX_PROTOCOL_RANK, OP_READ_MPI, OP_WRITE_MPI, ScalarType,
+    COMMIT_MARKER, DatasetInfo, FORMAT_VERSION, INCOMPLETE_MARKER, IO_NAMESPACE, IoError,
+    MAX_DESCRIPTOR_BYTES, MAX_HEADER_BYTES, MAX_PROTOCOL_RANK, OP_READ_MPI, OP_WRITE_MPI,
+    ScalarType,
 };
 
 pub(crate) const HEADER_PREFIX_BYTES: usize = 96;
@@ -257,25 +257,19 @@ where
     let comm = view.pencil().topology().communicator();
     let global = view.pencil().global_shape();
     let extra = view.extra_shape().dimensions();
-    let grid = view.pencil().topology().process_grid();
-    let permutation = view.pencil().permutation().axes();
     if !agreed.descriptor {
         descriptor_agreement(
             comm,
             path.as_ref(),
             if options.is_some() { 41 } else { OP_WRITE_MPI },
-            global,
+            view.pencil(),
             extra,
-            grid,
-            view.pencil().decomposition(),
-            permutation,
             T::CODE,
             T::WIDTH,
         )?;
     }
 
-    let path_result = path_bytes(path.as_ref())
-        .and_then(|bytes| CString::new(bytes).map_err(|_| IoError::InvalidPath));
+    let path_result = path_cstring(path.as_ref());
     let header_result = Header::for_write(&view);
     let layout_result = build_layout(
         global,
@@ -391,17 +385,7 @@ where
 
     finish_resources(comm, duplicate, file, datatype);
     drop(info);
-    let injected = if inject_post_cleanup_failure && comm.rank() == ROOT_RANK {
-        Some(IoError::CommitUncertain {
-            stage: "test post-marker cleanup result",
-        })
-    } else {
-        None
-    };
-    if let Some(error) = aggregate_cleanup_result(comm, injected) {
-        return Err(error);
-    }
-    Ok(())
+    post_marker_cleanup(comm, inject_post_cleanup_failure)
 }
 
 #[cfg(test)]
@@ -497,25 +481,19 @@ where
     let comm = target.pencil().topology().communicator();
     let global = target.pencil().global_shape();
     let extra = target.extra();
-    let grid = target.pencil().topology().process_grid();
-    let permutation = target.pencil().permutation().axes();
     if !agreed.descriptor {
         descriptor_agreement(
             comm,
             path.as_ref(),
             if options.is_some() { 42 } else { OP_READ_MPI },
-            global,
+            target.pencil(),
             extra,
-            grid,
-            target.pencil().decomposition(),
-            permutation,
             T::CODE,
             T::WIDTH,
         )?;
     }
 
-    let path_result = path_bytes(path.as_ref())
-        .and_then(|bytes| CString::new(bytes).map_err(|_| IoError::InvalidPath));
+    let path_result = path_cstring(path.as_ref());
     let local_shape = target.local_spatial_shape();
     let layout_result = build_layout(
         global,
@@ -701,18 +679,7 @@ where
     let plan = plan_result.expect("read physical staging agreement established");
     finish_resources(comm, duplicate, file, datatype);
     drop(info);
-    let injected =
-        if post_cleanup_failure_injected(inject_post_cleanup_failure) && comm.rank() == ROOT_RANK {
-            Some(IoError::Native {
-                operation: "test post-cleanup result",
-                code: -1,
-            })
-        } else {
-            None
-        };
-    if let Some(error) = aggregate_cleanup_result(comm, injected) {
-        return Err(error);
-    }
+    post_read_cleanup(comm, inject_post_cleanup_failure)?;
     target.commit(plan, &staging);
     Ok(())
 }
@@ -976,6 +943,29 @@ pub(crate) fn aggregate_cleanup_result<C: CommunicatorCollectives>(
             phase: "post-cleanup result",
         }))
     }
+}
+
+pub(crate) fn post_marker_cleanup<C: CommunicatorCollectives>(
+    comm: &C,
+    inject: bool,
+) -> Result<(), IoError> {
+    let injected = (inject && comm.rank() == ROOT_RANK).then_some(IoError::CommitUncertain {
+        stage: "test post-marker cleanup result",
+    });
+    aggregate_cleanup_result(comm, injected).map_or(Ok(()), Err)
+}
+
+pub(crate) fn post_read_cleanup<C: CommunicatorCollectives>(
+    comm: &C,
+    inject: bool,
+) -> Result<(), IoError> {
+    let injected = (post_cleanup_failure_injected(inject) && comm.rank() == ROOT_RANK).then_some(
+        IoError::Native {
+            operation: "test post-cleanup result",
+            code: -1,
+        },
+    );
+    aggregate_cleanup_result(comm, injected).map_or(Ok(()), Err)
 }
 
 /// Agrees the success of one native close and fail-stops on a failed or mixed
@@ -1420,27 +1410,23 @@ pub(crate) fn read_payload<C: CommunicatorCollectives>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn descriptor_agreement<const N: usize, const M: usize>(
     comm: &mpi::topology::CartesianCommunicator,
     path: &Path,
     operation: u64,
-    global: &[usize; N],
+    pencil: &Pencil<N, M>,
     extra: &[usize],
-    grid: &[usize; M],
-    decomposition: &[SpatialAxis; M],
-    permutation: &[SpatialAxis; N],
     type_code: u64,
     width: usize,
 ) -> Result<(), IoError> {
     let descriptor = build_descriptor(
         path,
         operation,
-        global,
+        pencil.global_shape(),
         extra,
-        grid,
-        decomposition,
-        permutation,
+        pencil.topology().process_grid(),
+        pencil.decomposition(),
+        pencil.permutation().axes(),
         type_code,
         width,
     );
@@ -1855,11 +1841,12 @@ impl Header {
         check_payload_tail(self.payload_offset, self.payload_bytes, file_size)
     }
 
-    fn decode_catalog(bytes: &[u8], file_size: u64) -> Result<V1CatalogMetadata, V1HeaderDefect> {
+    fn decode_catalog(bytes: &[u8], file_size: u64) -> Result<DatasetInfo, V1HeaderDefect> {
         let header = Self::decode_inner(bytes, Some(file_size), true)?;
         header.validate_catalog_arrays()?;
         let at = HEADER_PREFIX_BYTES + (header.n + header.extra.len()) * 8;
-        Ok(V1CatalogMetadata {
+        Ok(DatasetInfo {
+            name: None,
             scalar_type: ScalarType::decode(header.type_code, header.width as u64)
                 .expect("validated type descriptor"),
             global_shape: header.global,
@@ -2118,15 +2105,6 @@ fn header_error(defect: V1HeaderDefect) -> IoError {
     }
 }
 
-/// Catalog metadata produced by the same structural v1 header path as the read
-/// path. The catalog only maps a returned defect to its own error type.
-pub(crate) struct V1CatalogMetadata {
-    pub(crate) scalar_type: ScalarType,
-    pub(crate) global_shape: Vec<u64>,
-    pub(crate) extra_shape: Vec<u64>,
-    pub(crate) provenance: Vec<u8>,
-}
-
 pub(crate) fn v1_header_len(
     prefix: &[u8; HEADER_PREFIX_BYTES],
     file_size: u64,
@@ -2157,7 +2135,7 @@ fn v1_prefix_fields(prefix: &[u8; HEADER_PREFIX_BYTES]) -> Result<V1Fields, V1He
 pub(crate) fn decode_v1_catalog(
     bytes: &[u8],
     file_size: u64,
-) -> Result<V1CatalogMetadata, V1HeaderDefect> {
+) -> Result<DatasetInfo, V1HeaderDefect> {
     Header::decode_catalog(bytes, file_size)
 }
 
@@ -2361,6 +2339,10 @@ pub(crate) fn path_bytes(path: &Path) -> Result<&[u8], IoError> {
     {
         path.to_str().map(str::as_bytes).ok_or(IoError::InvalidPath)
     }
+}
+
+pub(crate) fn path_cstring(path: &Path) -> Result<CString, IoError> {
+    CString::new(path_bytes(path)?).map_err(|_| IoError::InvalidPath)
 }
 
 pub(crate) fn try_u64_values(values: &[usize], what: &'static str) -> Result<Vec<u64>, IoError> {

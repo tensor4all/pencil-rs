@@ -128,9 +128,6 @@ pub enum CatalogError {
     #[error("invalid catalog tail")]
     InvalidTail,
 }
-fn path<P: AsRef<Path>>(p: P) -> Result<CString, CatalogError> {
-    CString::new(path_bytes(p.as_ref())?).map_err(|_| IoError::InvalidPath.into())
-}
 fn catalog_header(c: &CartesianCommunicator, op: u64) -> Result<(), CatalogError> {
     let fixed = [CATALOG_NAMESPACE, op, FORMAT_VERSION, 0, 0];
     crate::options::agree_values(c, &fixed).map_err(Into::into)
@@ -168,7 +165,7 @@ fn agree_path(c: &CartesianCommunicator, p: &Path) -> Result<CString, CatalogErr
         return Err(IoError::CollectiveDescriptorMismatch.into());
     }
     agree_bytes(c, s)?;
-    path(p)
+    Ok(crate::mpi_io::path_cstring(p)?)
 }
 pub(crate) fn agree_bytes(c: &CartesianCommunicator, bytes: &[u8]) -> Result<(), CatalogError> {
     crate::mpi_io::agree_bytes(c, bytes).map_err(Into::into)
@@ -280,13 +277,7 @@ pub fn read_mpi_catalog<P: AsRef<Path>>(
         let hl = v1_header_len(&pre, file_size).map_err(catalog_header_defect)?;
         let h = read_at(c, f, 0, hl)?;
         let metadata = decode_v1_catalog(&h, file_size).map_err(catalog_header_defect)?;
-        Ok(vec![DatasetInfo {
-            name: None,
-            scalar_type: metadata.scalar_type,
-            global_shape: metadata.global_shape,
-            extra_shape: metadata.extra_shape,
-            provenance: metadata.provenance,
-        }])
+        Ok(vec![metadata])
     })();
     let agreement = agree(c, r.is_ok(), "catalog result validation");
     close(c, d, f);
