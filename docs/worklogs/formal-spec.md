@@ -418,11 +418,12 @@
   freshly computed two-file `sha256sum` of `crates/pencil-array/src/scalar_kernel.rs`
   and `ScalarKernel.lean`, and `.github/workflows/formal-spec.yml` triggers on
   `crates/pencil-array/src/scalar_kernel.rs`. Updated `verify_lean.sh` and
-  `test_layer_audit.sh` (28 cases) to accept Aeneas's root-level
-  `Aeneas.Std.Discriminant` instances strictly in `Impl/` for inductive types
-  defined in the same module whose declaration range encloses the instance's
-  attribute range, rejecting handwritten local, sibling, and child-module
-  instances as well as truncated manifests.
+  `test_layer_audit.sh` (29 cases) to accept Aeneas's root-level simple
+  `instDiscriminant<Enum><Int>` instances strictly in SHA-256-pinned
+  Aeneas-extracted `Impl/` modules (`PencilSpec.Impl.ScalarKernel`) for
+  inductive types defined in the same module whose declaration range encloses
+  the instance's attribute range, rejecting handwritten local, sibling,
+  child-module, and macro-emitted instances as well as truncated manifests.
 - **End-to-end refinement proofs (`PencilSpec/Impl/ScalarKernelRefinement.lean`)**:
   Proved panic-freedom, overflow-freedom across all supported `usize` widths
   (`<= 64` bits) and all `i128` offsets, error completeness, and exact

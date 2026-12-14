@@ -116,20 +116,26 @@ GEN_SHA="$(sha256sum "$GEN_FILE" | awk '{print $1}')"
 MANIFEST_FILE="$WORK_DIR/ScalarKernel.sha256"
 printf '%s  %s\n%s  %s\n' "$SNAP_SHA" "$RUST_REL" "$GEN_SHA" "$LEAN_REL" > "$MANIFEST_FILE"
 
-# Reject publication or verification if the working Rust source changed mid-run.
-LIVE_SHA="$(sha256sum "$RUST_SRC" | awk '{print $1}')"
-if [[ "$LIVE_SHA" != "$SNAP_SHA" ]]; then
-  echo "error: $RUST_REL changed during extraction; re-run $0 on a quiet working tree" >&2
-  exit 1
-fi
+check_live_unchanged() {
+  local live_sha
+  live_sha="$(sha256sum "$RUST_SRC" | awk '{print $1}')"
+  if [[ "$live_sha" != "$SNAP_SHA" ]]; then
+    echo "error: $RUST_REL changed during extraction; re-run $0 on a quiet working tree" >&2
+    exit 1
+  fi
+}
+
+check_live_unchanged
 
 if [[ "$CHECK_MODE" == 1 ]]; then
   diff -u "$LEAN_OUT" "$GEN_FILE"
   diff -u "$HASH_OUT" "$MANIFEST_FILE"
+  check_live_unchanged
   echo "Aeneas extraction check passed: $LEAN_REL matches $RUST_REL."
 else
   mkdir -p "$(dirname -- "$LEAN_OUT")"
   cp "$GEN_FILE" "$LEAN_OUT"
   cp "$MANIFEST_FILE" "$HASH_OUT"
+  check_live_unchanged
   echo "Extracted $LEAN_REL and updated $HASH_REL."
 fi

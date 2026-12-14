@@ -424,3 +424,23 @@ if ! grep -F 'Rust/Lean Aeneas extraction manifest mismatch' "$tmp/omitted_manif
   exit 1
 fi
 printf 'omitted_manifest_entry: rejected (Rust/Lean Aeneas extraction manifest mismatch)\n'
+
+# 28. Command macro in a non-extracted `Impl/` module emitting a local enum and
+# a `Discriminant` instance under `PencilSpec.Spec.Fft` with identical ranges must be rejected.
+case_dir=$(new_case forged_macro_discriminant_in_impl)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/MacroForgedDiscr.lean" <<'LEAN'
+import Aeneas
+import PencilSpec.Spec.Fft
+namespace PencilSpec.Impl.MacroForgedDiscr
+end PencilSpec.Impl.MacroForgedDiscr
+local macro "emit_forged_discr" t:ident i:ident : command => `(
+  inductive $t where | a
+  instance $i:ident : Aeneas.Std.Discriminant $t Aeneas.Std.Isize where
+    read_discriminant _ := 0#isize
+)
+emit_forged_discr PencilSpec.Impl.MacroForgedDiscr.LocalTag PencilSpec.Spec.Fft.forgedDiscrInst
+LEAN
+printf '\nimport PencilSpec.Impl.MacroForgedDiscr\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected forged_macro_discriminant_in_impl "$case_dir" \
+  'declaration outside module namespace in PencilSpec.Impl.MacroForgedDiscr:' 'PencilSpec.Spec.Fft.forgedDiscrInst'

@@ -107,7 +107,7 @@ Lean 4 (uses `leanprover/lean4:v4.36.0`, `mathlib v4.36.0`, and pinned
 `AeneasVerif/aeneas` Lean runtime without needing Charon or Aeneas binaries in
 CI; checks the canonical two-file `ScalarKernel.sha256` manifest, runs
 comment-aware `audit_layers.py`, builds `PencilSpec` failing on any `sorry`
-warning, runs 28 isolated layer, namespace, discriminant-instance, manifest,
+warning, runs 29 isolated layer, namespace, discriminant-instance, manifest,
 and `sorry` audit cases in `test_layer_audit.sh`, runs 13 two-sided `Spec`-only
 witnesses and counterexamples in `test_spec_soundness.sh`, and audits every
 declaration namespace, source-range provenance, `moduleData` import edge, and

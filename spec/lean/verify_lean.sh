@@ -57,6 +57,8 @@ open Lean
   let env ← getEnv
   let allowed : Std.HashSet Name :=
     Std.HashSet.ofList [``propext, ``Classical.choice, ``Quot.sound]
+  let aeneasExtractedModules : Std.HashSet Name :=
+    Std.HashSet.ofList [`PencilSpec.Impl.ScalarKernel]
   let expected := ((← IO.getEnv "EXPECTED_PATHS").getD "").splitOn "\n" |>.filter (!·.isEmpty)
   let mut audited : Std.HashSet String := {}
   let mut checked : Nat := 0
@@ -145,27 +147,36 @@ open Lean
             | some baseIdx => baseIdx != modIdx
             | none => false
           | none => false
-        -- Aeneas's `@[discriminant ...]` macro emits `Aeneas.Std.Discriminant`
-        -- instances at the root namespace with a declaration range inside the
-        -- inductive type's own range, for enums declared in the same `Impl/` module.
+        -- Aeneas's `@[discriminant ...]` macro emits a root-level simple
+        -- instance `instDiscriminant<Enum><Int>` with a declaration range
+        -- inside the inductive type's own range. Restrict this exception
+        -- strictly to SHA-256-pinned Aeneas-extracted `Impl/` modules.
         let posLe (a b : Lean.Position) : Bool :=
           a.line < b.line || (a.line == b.line && a.column ≤ b.column)
         let isAeneasDiscriminantInst : Bool ←
-          if layers[modName]? != some 2 || !Meta.isInstanceCore env declName then
+          if !aeneasExtractedModules.contains modName ||
+              layers[modName]? != some 2 ||
+              !Meta.isInstanceCore env declName then
             pure false
           else
             match info.type.getAppFn, info.type.getAppArgs with
-            | .const fnName _, #[.const targetType _, .const _ _] =>
-              if fnName != `Aeneas.Std.Discriminant || env.getModuleIdxFor? targetType != some modIdx then
-                pure false
-              else
-                match env.find? targetType with
-                | some (.inductInfo _) =>
-                  match ← findDeclarationRanges? declName, ← findDeclarationRanges? targetType with
-                  | some ir, some tr =>
-                    pure (posLe tr.range.pos ir.range.pos && posLe ir.range.endPos tr.range.endPos)
-                  | _, _ => pure false
-                | _ => pure false
+            | .const fnName _, #[.const targetType _, .const intTy _] =>
+              match targetType, intTy with
+              | .str _ shortEnum, .str _ shortInt =>
+                let expectedInst := Name.mkSimple s!"instDiscriminant{shortEnum}{shortInt}"
+                if fnName != `Aeneas.Std.Discriminant ||
+                    userName != expectedInst ||
+                    env.getModuleIdxFor? targetType != some modIdx then
+                  pure false
+                else
+                  match env.find? targetType with
+                  | some (.inductInfo _) =>
+                    match ← findDeclarationRanges? declName, ← findDeclarationRanges? targetType with
+                    | some ir, some tr =>
+                      pure (posLe tr.range.pos ir.range.pos && posLe ir.range.endPos tr.range.endPos)
+                    | _, _ => pure false
+                  | _ => pure false
+              | _, _ => pure false
             | _, _ => pure false
         if !underSelf && !isValidImportedAux && !isAeneasDiscriminantInst then
           throwError "declaration outside module namespace in {modName}: {userName}"
