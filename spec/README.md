@@ -54,6 +54,22 @@ Lean (`audit_layers.py`, `verify_lean.sh` `moduleData.imports` check, and
 | [`lean/PencilSpec/Algorithm/Preflight.lean`](lean/PencilSpec/Algorithm/Preflight.lean) | Complemented MAX, fixed header and chunked descriptor agreement, and preflight flags refining `Spec.Collectives` |
 | [`lean/PencilSpec/Algorithm/Collectives.lean`](lean/PencilSpec/Algorithm/Collectives.lean) | `gather` metadata and unpack, checked signed sums (with grouping-sensitive overflow counterexample), and ordered extrema / Boolean reductions refining `Spec.Collectives` |
 
+### Collective protocol proofs
+
+[`Algorithm/CollectiveProtocol/`](lean/PencilSpec/Algorithm/CollectiveProtocol/) models
+blocking collectives as joint actions. It preserves the common header and chunk
+order in `preflight.rs`, the request and reply counts in `spatial_remap.rs`, and
+the seed, rank-ordered blocks and successful integer-sum retry in `collectives.rs`.
+It computes the first failing agreement before execution because the input fixes
+the fault. Every call up to that agreement remains a separate transition.
+
+The proofs cover nonempty finite rank sets in the modeled scenarios. They assume
+faithful synchronous transfer, representative descriptor lengths and identical
+gather block counts on the two sides. They do not cover independent arrival times,
+all Rust sum failure paths (including the extra overflow reduction), or extraction
+of MPI code. The progress theorem assumes weak fairness of state-changing steps
+and includes the second call after a mixed header rejection.
+
 ### `PencilSpec.Impl.*` (Aeneas-extracted Rust kernels and refinement proofs)
 
 | Path | Covers |
