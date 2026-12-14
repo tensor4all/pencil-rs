@@ -4,7 +4,9 @@ set -euo pipefail
 CDPATH='' cd -- "$(dirname -- "$0")"
 
 echo "Running two-sided Spec soundness tests (alternative witnesses + counterexamples)..."
-lake env lean --stdin <<'LEAN'
+SOUNDNESS_LOG="$(mktemp "${TMPDIR:-/tmp}/pencil-spec-soundness.XXXXXX")"
+trap 'rm -f -- "$SOUNDNESS_LOG"' EXIT
+lake env lean --stdin <<'LEAN' 2>&1 | tee "$SOUNDNESS_LOG"
 -- Import ONLY PencilSpec.Spec.* (never Algorithm or Impl) to prove Spec contracts
 -- are both realizable by alternative implementations and non-vacuous on defects.
 import PencilSpec.Spec.Distribution
@@ -20,6 +22,7 @@ namespace SpecSoundnessTests
 
 open PencilSpec.Spec.Distribution
 open PencilSpec.Spec.Remap
+open PencilSpec.Spec.Transpose
 open PencilSpec.Spec.Collectives
 open PencilSpec.Spec.FftApi
 
@@ -258,6 +261,54 @@ theorem resolveAxes_rejects_dup_and_oob :
     resolveAxes 3 [0, -3] = none ∧ resolveAxes 3 [3] = none := by
   decide
 
+/-- Distributed transpose contract rejects global shape mismatch (e.g., length 2
+truncated to length 1). -/
+theorem transpose_shape_mismatch_rejected :
+    let part2 : Partition1D 2 1 := allOnRank0 2 1 (by decide)
+    let part1 : Partition1D 1 1 := allOnRank0 1 1 (by decide)
+    let PS : PencilDist 1 1 := {
+      globalShape := fun _ => 2
+      grid := fun _ => 1
+      decomp := fun _ => 0
+      decomp_inj := fun _ _ _ => Subsingleton.elim _ _
+      axisPart := fun _ => part2
+    }
+    let PD : PencilDist 1 1 := {
+      globalShape := fun _ => 1
+      grid := fun _ => 1
+      decomp := fun _ => 0
+      decomp_inj := fun _ _ _ => Subsingleton.elim _ _
+      axisPart := fun _ => part1
+    }
+    ¬ DistributedTransposePreservesValues PS PD
+        (fun _ g _ => g 0) (fun _ g _ => g 0)
+        (fun _ i => i) (fun _ i => i) 1 := by
+  intro part2 part1 PS PD h
+  have h0 : (2 : ℕ) = 1 := congrFun h.1 0
+  omega
+
+/-- For non-ascending axes `[1, 0]` on a 2-D `[8, 6]` array, the real axis MUST
+be the last listed axis (`0`, giving output shape `[5, 6]`), and choosing axis
+`1` (`[8, 4]`) is rejected by `RfftnRequestValid`. -/
+theorem rfftn_non_ascending_axes_real_axis :
+    let inShape : Fin 2 → ℕ := fun a => if a.1 = 0 then 8 else 6
+    let goodOut : Fin 2 → ℕ := fun a => if a.1 = 0 then 5 else 6
+    let badOut : Fin 2 → ℕ := fun a => if a.1 = 0 then 8 else 4
+    RfftnRequestValid 2 inShape [1, 0] none ⟨0, by decide⟩ goodOut ∧
+    ¬ RfftnRequestValid 2 inShape [1, 0] none ⟨1, by decide⟩ badOut := by
+  intro inShape goodOut badOut
+  constructor
+  · refine ⟨rfl, [⟨1, by decide⟩, ⟨0, by decide⟩], by decide, by decide, rfl, by decide, ?_⟩
+    intro a
+    fin_cases a <;> decide
+  · rintro ⟨_, resolved, hne, hres, hlast, _, _⟩
+    have hEq : resolved = [⟨1, by decide⟩, ⟨0, by decide⟩] := by
+      have hcalc : resolveAxes 2 [1, 0] = some [⟨1, by decide⟩, ⟨0, by decide⟩] := by decide
+      rw [hcalc] at hres
+      exact Option.some.inj hres.symm
+    subst hEq
+    simp at hlast
+
 /-! ## Audit that all tests above use only standard Lean axioms (no sorryAx) -/
 
 open Lean in
@@ -276,7 +327,9 @@ open Lean in
     ``gap_fails_partition,
     ``zero_sign_not_injective,
     ``bad_spectrum_rejected,
-    ``resolveAxes_rejects_dup_and_oob
+    ``resolveAxes_rejects_dup_and_oob,
+    ``transpose_shape_mismatch_rejected,
+    ``rfftn_non_ascending_axes_real_axis
   ]
   for n in names do
     if !env.contains n then
@@ -288,3 +341,8 @@ open Lean in
 
 end SpecSoundnessTests
 LEAN
+
+if grep -Fq "declaration uses 'sorry'" "$SOUNDNESS_LOG"; then
+  echo "error: test_spec_soundness.sh detected 'declaration uses sorry'" >&2
+  exit 1
+fi

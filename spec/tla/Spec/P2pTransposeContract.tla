@@ -8,32 +8,40 @@
  * under fairness is checked on concrete Impl models.
  *
  * Enforced contract properties:
- *   - No P2P communication starts if any rank fails preflight or reservation.
- *   - A rank executes its callback only after its incoming receive data is ready.
- *   - Outgoing sends drain after callback completion (even on Err or Panic)
- *     before the collective returns final outcomes.
- *   - Collective outcome agreement and exact precedence:
+ *   - No P2P activity (posted or completed recv/send) occurs if any rank
+ *     fails preflight or reservation.
+ *   - A rank executes its callback only after its incoming receive data is
+ *     complete (`recvDone[r]`).
+ *   - For any rank with outgoing sends (`r \in SendRanks`), outgoing send
+ *     waits (`sendWaitStarted[r]`, `sendDone[r]`) occur strictly AFTER its
+ *     callback has completed (`cbDone[r]`), even on callback Err or Panic.
+ *   - Every rank returns (`returned[r]`) only together with a non-Pending
+ *     final outcome obeying exact collective precedence:
  *       Preflight > Reserve > Panic > CallbackErr > Ok.
  *)
 
 EXTENDS FiniteSets
 
 CONSTANTS
-    Ranks
+    Ranks,
+    RecvRanks,    \* Subset of Ranks with at least one incoming peer
+    SendRanks     \* Subset of Ranks with at least one outgoing peer
 
 VARIABLES
-    preflightOk,   \* [Ranks -> BOOLEAN]
-    reserveOk,     \* [Ranks -> BOOLEAN] (~preflightOk[r] => ~reserveOk[r])
-    commStarted,   \* BOOLEAN: any P2P transfer started
-    recvReady,     \* [Ranks -> BOOLEAN]: rank's receive data is ready
-    cbDone,        \* [Ranks -> BOOLEAN]: rank's callback has completed
-    cbResult,      \* [Ranks -> {"None", "Ok", "Err", "Panic"}]
-    sendsDrained,  \* [Ranks -> BOOLEAN]: rank's outgoing sends have completed
-    finalOutcome   \* [Ranks -> Outcomes]
+    preflightOk,     \* [Ranks -> BOOLEAN]
+    reserveOk,       \* [Ranks -> BOOLEAN] (~preflightOk[r] => ~reserveOk[r])
+    commStarted,     \* BOOLEAN: any P2P post or completion occurred
+    recvDone,        \* [Ranks -> BOOLEAN]: rank's incoming payload is complete
+    cbDone,          \* [Ranks -> BOOLEAN]: rank's callback has completed
+    cbResult,        \* [Ranks -> {"None", "Ok", "Err", "Panic"}]
+    sendWaitStarted, \* [Ranks -> BOOLEAN]: rank completed at least one outgoing send
+    sendDone,        \* [Ranks -> BOOLEAN]: all outgoing sends for rank completed
+    returned,        \* [Ranks -> BOOLEAN]: rank reached terminal return state
+    finalOutcome     \* [Ranks -> Outcomes]
 
 vars == <<
-    preflightOk, reserveOk, commStarted, recvReady,
-    cbDone, cbResult, sendsDrained, finalOutcome
+    preflightOk, reserveOk, commStarted, recvDone, cbDone, cbResult,
+    sendWaitStarted, sendDone, returned, finalOutcome
 >>
 
 AllPreflightOk == \A r \in Ranks : preflightOk[r]
@@ -44,81 +52,97 @@ Init ==
     /\ reserveOk \in [Ranks -> BOOLEAN]
     /\ \A r \in Ranks : ~preflightOk[r] => ~reserveOk[r]
     /\ commStarted = FALSE
-    /\ recvReady = [r \in Ranks |-> FALSE]
+    /\ recvDone = [r \in Ranks |-> FALSE]
     /\ cbDone = [r \in Ranks |-> FALSE]
     /\ cbResult = [r \in Ranks |-> "None"]
-    /\ sendsDrained = [r \in Ranks |-> FALSE]
+    /\ sendWaitStarted = [r \in Ranks |-> FALSE]
+    /\ sendDone = [r \in Ranks |-> FALSE]
+    /\ returned = [r \in Ranks |-> FALSE]
     /\ finalOutcome = [r \in Ranks |-> "Pending"]
 
-\* Collective abort on preflight or reservation failure before any P2P comm.
+\* Collective abort on preflight or reservation failure before any P2P activity.
 AbortOnPreflightOrReserve ==
     /\ (~AllPreflightOk \/ ~AllReserveOk)
     /\ ~commStarted
-    /\ \A r \in Ranks : finalOutcome[r] = "Pending"
+    /\ \A r \in Ranks : ~recvDone[r] /\ ~cbDone[r] /\ ~sendWaitStarted[r] /\ ~sendDone[r]
+    /\ \A r \in Ranks : ~returned[r] /\ finalOutcome[r] = "Pending"
+    /\ returned' = [r \in Ranks |-> TRUE]
     /\ finalOutcome' = [r \in Ranks |->
            IF ~AllPreflightOk THEN
                IF ~preflightOk[r] THEN "LocalPreflightErr" ELSE "PeerPreflightErr"
            ELSE
                IF ~reserveOk[r] THEN "LocalReserveErr" ELSE "PeerReserveErr"]
     /\ UNCHANGED <<
-           preflightOk, reserveOk, commStarted, recvReady,
-           cbDone, cbResult, sendsDrained
+           preflightOk, reserveOk, commStarted, recvDone,
+           cbDone, cbResult, sendWaitStarted, sendDone
        >>
 
 \* Start point-to-point communication only after collective preflight & reserve.
 StartComm ==
     /\ AllPreflightOk /\ AllReserveOk
     /\ ~commStarted
-    /\ \A r \in Ranks : finalOutcome[r] = "Pending"
+    /\ \A r \in Ranks : ~returned[r] /\ finalOutcome[r] = "Pending"
     /\ commStarted' = TRUE
     /\ UNCHANGED <<
-           preflightOk, reserveOk, recvReady, cbDone,
-           cbResult, sendsDrained, finalOutcome
+           preflightOk, reserveOk, recvDone, cbDone, cbResult,
+           sendWaitStarted, sendDone, returned, finalOutcome
        >>
 
-\* Rank r's incoming receive buffer becomes ready (requires admission).
-MarkRecvReady(r) ==
+\* Rank r's incoming receive buffer becomes ready (requires admission; ranks in
+\* RecvRanks require commStarted).
+MarkRecvDone(r) ==
     /\ AllPreflightOk /\ AllReserveOk
-    /\ ~recvReady[r]
-    /\ finalOutcome[r] = "Pending"
-    /\ recvReady' = [recvReady EXCEPT ![r] = TRUE]
+    /\ (r \in RecvRanks => commStarted)
+    /\ ~recvDone[r]
+    /\ ~returned[r]
+    /\ recvDone' = [recvDone EXCEPT ![r] = TRUE]
     /\ UNCHANGED <<
-           preflightOk, reserveOk, commStarted, cbDone,
-           cbResult, sendsDrained, finalOutcome
+           preflightOk, reserveOk, commStarted, cbDone, cbResult,
+           sendWaitStarted, sendDone, returned, finalOutcome
        >>
 
-\* Rank r runs its callback only after recvReady[r]. If rank r has zero outgoing
-\* sends, sendsDrained[r] may become TRUE in the same step.
+\* Rank r runs its callback only after recvDone[r].
+\* Ranks without outgoing sends (r \notin SendRanks) complete sendDone[r]
+\* immediately without waiting; ranks in SendRanks MUST NOT complete sends here.
 FinishCallback(r) ==
     /\ AllPreflightOk /\ AllReserveOk
-    /\ recvReady[r]
+    /\ recvDone[r]
     /\ ~cbDone[r]
-    /\ finalOutcome[r] = "Pending"
+    /\ ~sendWaitStarted[r]
+    /\ ~sendDone[r]
+    /\ ~returned[r]
     /\ \E o \in {"Ok", "Err", "Panic"} :
            cbResult' = [cbResult EXCEPT ![r] = o]
     /\ cbDone' = [cbDone EXCEPT ![r] = TRUE]
-    /\ sendsDrained' \in {sendsDrained, [sendsDrained EXCEPT ![r] = TRUE]}
-    /\ UNCHANGED <<preflightOk, reserveOk, commStarted, recvReady, finalOutcome>>
-
-\* Rank r finishes draining its outgoing sends after callback execution.
-DrainSends(r) ==
-    /\ AllPreflightOk /\ AllReserveOk
-    /\ cbDone[r]
-    /\ ~sendsDrained[r]
-    /\ finalOutcome[r] = "Pending"
-    /\ sendsDrained' = [sendsDrained EXCEPT ![r] = TRUE]
+    /\ sendDone' = IF r \notin SendRanks THEN [sendDone EXCEPT ![r] = TRUE] ELSE sendDone
     /\ UNCHANGED <<
-           preflightOk, reserveOk, commStarted, recvReady,
-           cbDone, cbResult, finalOutcome
+           preflightOk, reserveOk, commStarted, recvDone,
+           sendWaitStarted, returned, finalOutcome
+       >>
+
+\* Rank r with outgoing sends drains sends strictly AFTER its callback ran.
+StepSendDrain(r) ==
+    /\ AllPreflightOk /\ AllReserveOk
+    /\ r \in SendRanks
+    /\ commStarted
+    /\ cbDone[r]
+    /\ ~sendDone[r]
+    /\ ~returned[r]
+    /\ sendWaitStarted' = [sendWaitStarted EXCEPT ![r] = TRUE]
+    /\ sendDone' \in {sendDone, [sendDone EXCEPT ![r] = TRUE]}
+    /\ UNCHANGED <<
+           preflightOk, reserveOk, commStarted, recvDone,
+           cbDone, cbResult, returned, finalOutcome
        >>
 
 \* Collective completion once every rank has finished its callback and drained
-\* its outgoing sends, resolving outcomes with exact Panic > CallbackErr > Ok
-\* precedence.
+\* its outgoing sends, setting returned and finalOutcome together with exact
+\* Panic > CallbackErr > Ok precedence.
 CompleteExchange ==
     /\ AllPreflightOk /\ AllReserveOk
     /\ \A r \in Ranks :
-           recvReady[r] /\ cbDone[r] /\ sendsDrained[r] /\ finalOutcome[r] = "Pending"
+           recvDone[r] /\ cbDone[r] /\ sendDone[r] /\ ~returned[r] /\ finalOutcome[r] = "Pending"
+    /\ returned' = [r \in Ranks |-> TRUE]
     /\ LET anyPanic == \E r \in Ranks : cbResult[r] = "Panic"
            anyErr   == \E r \in Ranks : cbResult[r] = "Err"
        IN finalOutcome' = [r \in Ranks |->
@@ -128,17 +152,17 @@ CompleteExchange ==
               ELSE IF anyErr           THEN "PeerCallbackFailed"
               ELSE "Ok"]
     /\ UNCHANGED <<
-           preflightOk, reserveOk, commStarted, recvReady,
-           cbDone, cbResult, sendsDrained
+           preflightOk, reserveOk, commStarted, recvDone,
+           cbDone, cbResult, sendWaitStarted, sendDone
        >>
 
 Next ==
     \/ AbortOnPreflightOrReserve
     \/ StartComm
     \/ \E r \in Ranks :
-           \/ MarkRecvReady(r)
+           \/ MarkRecvDone(r)
            \/ FinishCallback(r)
-           \/ DrainSends(r)
+           \/ StepSendDrain(r)
     \/ CompleteExchange
 
 Spec == Init /\ [][Next]_vars

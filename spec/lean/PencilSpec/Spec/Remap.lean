@@ -97,9 +97,19 @@ def affineCoordEquiv {N : ℕ} (extent : Fin N → ℕ) (sign offset : Fin N →
     (∀ a, Fin (extent a)) ≃ (∀ a, Fin (extent a)) :=
   Equiv.piCongrRight fun a => affineAxisEquiv (extent a) (sign a) (offset a) (he a) (hs a)
 
-/-- First-principles value preservation for a spatial remap. -/
-def RemapPreservesValues {Coord Value : Type}
-    (map : Coord → Coord) (src dst : Coord → Value) : Prop :=
+/-- N-dimensional periodic affine map on constrained global coordinates
+`{ g : Fin N → ℕ // ∀ a, g a < extent a }`. -/
+def affineGlobalMap {N : ℕ} (extent : Fin N → ℕ) (sign offset : Fin N → ℤ)
+    (he : ∀ a, 0 < extent a)
+    (d : { g : Fin N → ℕ // ∀ a, g a < extent a }) :
+    { g : Fin N → ℕ // ∀ a, g a < extent a } :=
+  ⟨fun a => affineAxis (d.1 a) (extent a) (sign a) (offset a),
+   fun a => affineAxis_lt (d.1 a) (extent a) (sign a) (offset a) (he a)⟩
+
+/-- First-principles value preservation for a spatial remap (`dst d = src (map d)`),
+with distinct destination and source coordinate types. -/
+def RemapPreservesValues {DstCoord SrcCoord Value : Type}
+    (map : DstCoord → SrcCoord) (src : SrcCoord → Value) (dst : DstCoord → Value) : Prop :=
   ∀ d, dst d = src (map d)
 
 /-! ## Mathematical map equivalence vs collective raw-argument agreement -/

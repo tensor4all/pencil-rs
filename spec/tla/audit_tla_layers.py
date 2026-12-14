@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static layer and config auditor for spec/tla (Spec < Algorithm < Impl)."""
+"""Static layer and strict TLC .cfg auditor for spec/tla (Spec < Algorithm < Impl)."""
 
 from __future__ import annotations
 
@@ -24,6 +24,43 @@ STDLIB_MODULES = {
     "Sequences",
     "SequencesExt",
     "TLC",
+}
+ALLOWED_CFG_OVERRIDES = {
+    "EmptyPairs": {
+        "NoEmptyPairs",
+        "AsymmetricSparseEmptyPairs",
+        "IdleRankEmptyPairs",
+    },
+}
+PROTECTED_CFG_LHS = {
+    "AbstractSpec",
+    "Contract",
+    "EventuallyAllDone",
+    "Init",
+    "Next",
+    "Spec",
+}
+FORBIDDEN_CFG_DIRECTIVES = {
+    "ACTION_CONSTRAINT",
+    "ACTION_CONSTRAINTS",
+    "ALIAS",
+    "CHECK_DEADLOCK",
+    "CONSTRAINT",
+    "CONSTRAINTS",
+    "INIT",
+    "NEXT",
+    "POSTCONDITION",
+    "SYMMETRY",
+    "VIEW",
+}
+ALLOWED_CFG_DIRECTIVES = {
+    "CONSTANT",
+    "CONSTANTS",
+    "INVARIANT",
+    "INVARIANTS",
+    "PROPERTY",
+    "PROPERTIES",
+    "SPECIFICATION",
 }
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 TLA_KEYWORDS = {
@@ -143,25 +180,40 @@ def parse_tla_module(path: Path) -> tuple[str, list[str], str]:
     raw = path.read_text(encoding="utf-8")
     stripped = strip_tla_comments(raw, path)
 
-    header = re.search(
-        r"^[ \t]*-{4,}[ \t]*MODULE[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*-{4,}[ \t]*$",
-        stripped,
-        re.M,
+    # Mask string literals before scanning structural tokens so strings cannot
+    # mimic MODULE headers, footers, EXTENDS, or INSTANCE.
+    masked = re.sub(r'"(?:\\.|[^"\\])*"', '""', stripped)
+
+    headers = list(
+        re.finditer(
+            r"^[ \t]*-{4,}[ \t]*MODULE[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*-{4,}[ \t]*$",
+            masked,
+            re.M,
+        )
     )
-    if not header:
+    if not headers:
         raise ValueError(f"{path}: missing TLA+ MODULE header")
+    if len(headers) > 1:
+        raise ValueError(f"{path}: nested or multiple MODULE headers are not allowed")
+
+    header = headers[0]
     mod_name = header.group(1)
     if mod_name != path.stem:
         raise ValueError(f"{path}: MODULE name '{mod_name}' does not match filename '{path.stem}'")
+    if mod_name in STDLIB_MODULES:
+        raise ValueError(f"{path}: local TLA+ module shadows standard library module '{mod_name}'")
 
-    footer = re.search(r"^[ \t]*={4,}[ \t]*$", stripped[header.end() :], re.M)
-    if not footer:
+    footers = list(re.finditer(r"^[ \t]*={4,}[ \t]*$", masked[header.end() :], re.M))
+    if not footers:
         raise ValueError(f"{path}: missing '====' module footer")
-    body = stripped[header.end() : header.end() + footer.start()]
+    if len(footers) > 1:
+        raise ValueError(f"{path}: multiple '====' footers (nested module) are not allowed")
 
-    # Reject string literals before scanning for EXTENDS / INSTANCE so strings
-    # cannot trigger false positives or hide syntax.
-    body_no_str = re.sub(r'"(?:\\.|[^"\\])*"', '""', body)
+    body_no_str = masked[header.end() : header.end() + footers[0].start()]
+
+    # Reject stray MODULE keyword inside body (e.g. inline nested module syntax).
+    if re.search(r"\bMODULE\b", body_no_str):
+        raise ValueError(f"{path}: unexpected MODULE keyword inside module body")
 
     refs: list[str] = []
 
@@ -206,40 +258,95 @@ def parse_tla_module(path: Path) -> tuple[str, list[str], str]:
     return mod_name, refs, body_no_str
 
 
-def parse_cfg_properties(path: Path) -> set[str]:
-    """Extract property names declared under PROPERTY / PROPERTIES in a TLC .cfg."""
+def audit_positive_cfg(path: Path, rel: Path) -> None:
+    """Strictly validate a positive Impl/*.cfg so AbstractSpec/liveness/deadlock
+    cannot be bypassed via operator overrides or TLC directives."""
     raw = path.read_text(encoding="utf-8")
     stripped = strip_tla_comments(raw, path)
-    cfg_keywords = {
-        "SPECIFICATION",
-        "INIT",
-        "NEXT",
-        "CONSTANT",
-        "CONSTANTS",
-        "INVARIANT",
-        "INVARIANTS",
-        "PROPERTY",
-        "PROPERTIES",
-        "SYMMETRY",
-        "CONSTRAINT",
-        "CONSTRAINTS",
-        "ACTION_CONSTRAINT",
-        "ACTION_CONSTRAINTS",
-        "VIEW",
-        "ALIAS",
-        "POSTCONDITION",
-        "CHECK_DEADLOCK",
-    }
+    all_directives = ALLOWED_CFG_DIRECTIVES | FORBIDDEN_CFG_DIRECTIVES
+
+    # Tokenize directives, identifiers, strings, numbers, braces, commas, '=', '<-'.
+    tokens = re.findall(
+        r'"(?:\\.|[^"\\])*"|<-|=|\{|\}|,|[A-Za-z_][A-Za-z0-9_]*|[0-9]+|\S',
+        stripped,
+    )
+    section: str | None = None
+    specs: list[str] = []
     props: set[str] = set()
-    in_props = False
-    for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*|<-|=", stripped):
-        if tok in cfg_keywords:
-            in_props = tok in {"PROPERTY", "PROPERTIES"}
+    const_tokens: list[str] = []
+
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in FORBIDDEN_CFG_DIRECTIVES:
+            raise ValueError(
+                f"TLC config {rel}: forbidden directive '{tok}' (must not disable deadlock or restrict exploration)"
+            )
+        if tok in ALLOWED_CFG_DIRECTIVES:
+            section = tok
+            i += 1
             continue
-        if in_props:
-            if IDENT_RE.match(tok):
-                props.add(tok)
-    return props
+        if section is None:
+            raise ValueError(f"TLC config {rel}: unexpected token '{tok}' before any directive")
+        if section == "SPECIFICATION":
+            specs.append(tok)
+        elif section in {"PROPERTY", "PROPERTIES"}:
+            if not IDENT_RE.match(tok):
+                raise ValueError(f"TLC config {rel}: invalid property token '{tok}'")
+            props.add(tok)
+        elif section in {"CONSTANT", "CONSTANTS"}:
+            const_tokens.append(tok)
+        elif section in {"INVARIANT", "INVARIANTS"}:
+            if not IDENT_RE.match(tok):
+                raise ValueError(f"TLC config {rel}: invalid invariant token '{tok}'")
+        i += 1
+
+    if specs != ["Spec"]:
+        raise ValueError(f"TLC config {rel}: expected 'SPECIFICATION Spec', found {specs!r}")
+
+    for required_prop in ("AbstractSpec", "EventuallyAllDone"):
+        if required_prop not in props:
+            raise ValueError(
+                f"TLC config {rel} does not check {required_prop} under PROPERTIES"
+            )
+
+    # Validate CONSTANT/CONSTANTS assignments and '<-' operator overrides.
+    j = 0
+    while j < len(const_tokens):
+        lhs = const_tokens[j]
+        if not IDENT_RE.match(lhs):
+            raise ValueError(f"TLC config {rel}: invalid CONSTANT name '{lhs}'")
+        if lhs in PROTECTED_CFG_LHS:
+            raise ValueError(
+                f"TLC config {rel}: overriding protected symbol '{lhs}' in CONSTANTS is forbidden"
+            )
+        if j + 2 >= len(const_tokens) or const_tokens[j + 1] not in {"=", "<-"}:
+            raise ValueError(f"TLC config {rel}: malformed CONSTANT entry near '{lhs}'")
+        op = const_tokens[j + 1]
+        if op == "<-":
+            rhs = const_tokens[j + 2]
+            allowed_rhs = ALLOWED_CFG_OVERRIDES.get(lhs, set())
+            if rhs not in allowed_rhs:
+                raise ValueError(
+                    f"TLC config {rel}: disallowed operator override '{lhs} <- {rhs}'"
+                )
+            j += 3
+        else:
+            # Parse RHS value: literal or brace-enclosed set of literals.
+            j += 2
+            if const_tokens[j] == "{":
+                depth = 1
+                j += 1
+                while j < len(const_tokens) and depth > 0:
+                    if const_tokens[j] == "{":
+                        depth += 1
+                    elif const_tokens[j] == "}":
+                        depth -= 1
+                    j += 1
+                if depth != 0:
+                    raise ValueError(f"TLC config {rel}: unclosed '{{' in CONSTANT '{lhs}'")
+            else:
+                j += 1
 
 
 def audit_tla_root(root: Path) -> str:
@@ -282,16 +389,17 @@ def audit_tla_root(root: Path) -> str:
     for mod_name, (layer, path, refs, _body) in modules.items():
         local_refs: list[str] = []
         for ref in refs:
-            if ref in STDLIB_MODULES:
+            if ref in modules:
+                local_refs.append(ref)
+                ref_layer = modules[ref][0]
+                if LAYER_RANK[ref_layer] > LAYER_RANK[layer]:
+                    raise ValueError(
+                        f"reverse TLA+ layer dependency: {layer}/{mod_name} -> {ref_layer}/{ref}"
+                    )
+            elif ref in STDLIB_MODULES:
                 continue
-            if ref not in modules:
+            else:
                 raise ValueError(f"{path.relative_to(root)}: unknown referenced module '{ref}'")
-            local_refs.append(ref)
-            ref_layer = modules[ref][0]
-            if LAYER_RANK[ref_layer] > LAYER_RANK[layer]:
-                raise ValueError(
-                    f"reverse TLA+ layer dependency: {layer}/{mod_name} -> {ref_layer}/{ref}"
-                )
         adj[mod_name] = local_refs
 
     # Also verify transitive closure has no reverse edges or cycles.
@@ -333,16 +441,14 @@ def audit_tla_root(root: Path) -> str:
         if layer == "Spec" and mod_name not in referenced_specs:
             raise ValueError(f"unused Spec contract: {path.relative_to(root)}")
 
-    # Validate .cfg locations and AbstractSpec property requirement.
+    # Validate .cfg locations and strict positive-config rules.
     if not cfg_files:
         raise ValueError(f"no .cfg files found under {root}")
     for cfg in cfg_files:
         rel = cfg.relative_to(root)
         if len(rel.parts) != 2 or rel.parts[0] != "Impl":
             raise ValueError(f"out-of-layer TLC config path: {rel}")
-        props = parse_cfg_properties(cfg)
-        if "AbstractSpec" not in props:
-            raise ValueError(f"TLC config {rel} does not check AbstractSpec under PROPERTIES")
+        audit_positive_cfg(cfg, rel)
 
     return (
         f"TLA+ layer audit passed: {len(modules)} modules "
@@ -354,7 +460,7 @@ def audit_tla_root(root: Path) -> str:
 
 
 def run_self_tests() -> None:
-    """Verify audit_tla_layers.py rejects layer, comment, duplicate, and config defects."""
+    """Verify audit_tla_layers.py rejects layer, comment, nesting, shadowing, and config bypasses."""
 
     def make_valid(base: Path) -> None:
         (base / "Spec").mkdir(parents=True)
@@ -372,7 +478,10 @@ def run_self_tests() -> None:
             encoding="utf-8",
         )
         (base / "Impl" / "M.cfg").write_text(
-            "SPECIFICATION Spec\nPROPERTIES\n  AbstractSpec\n", encoding="utf-8"
+            "SPECIFICATION Spec\n"
+            "CONSTANTS\n  EmptyPairs <- IdleRankEmptyPairs\n"
+            "PROPERTIES\n  EventuallyAllDone\n  AbstractSpec\n",
+            encoding="utf-8",
         )
 
     def expect_fail(name: str, mutate, needle: str) -> None:
@@ -390,7 +499,7 @@ def run_self_tests() -> None:
                 return
             raise AssertionError(f"self-test '{name}' unexpectedly passed")
 
-    # Baseline valid case (including nested comments) must pass.
+    # Baseline valid case (including nested comments and allowed EmptyPairs override) must pass.
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         make_valid(root)
@@ -425,17 +534,17 @@ def run_self_tests() -> None:
         "duplicate TLA+ module basename",
     )
 
-    # 4. AbstractSpec mentioned only in a comment in .cfg must be rejected
+    # 4. AbstractSpec mentioned only in a comment in .cfg
     expect_fail(
         "cfg_comment_only_abstract_spec",
         lambda r: (r / "Impl" / "M.cfg").write_text(
-            "SPECIFICATION Spec\n\\* PROPERTIES AbstractSpec\nINVARIANT TypeOK\n",
+            "SPECIFICATION Spec\n\\* PROPERTIES AbstractSpec\nPROPERTIES\n  EventuallyAllDone\n",
             encoding="utf-8",
         ),
         "does not check AbstractSpec",
     )
 
-    # 5. Unclosed nested comment must be rejected
+    # 5. Unclosed nested comment
     expect_fail(
         "unclosed_nested_comment",
         lambda r: (r / "Impl" / "M.tla").write_text(
@@ -445,7 +554,7 @@ def run_self_tests() -> None:
         "unclosed '(*' block comment",
     )
 
-    # 6. Out-of-layer module must be rejected
+    # 6. Out-of-layer module
     expect_fail(
         "out_of_layer_tla",
         lambda r: (r / "Rogue.tla").write_text(
@@ -454,7 +563,76 @@ def run_self_tests() -> None:
         "out-of-layer TLA+ module path",
     )
 
-    print("TLA+ layer auditor self-tests passed (6 negative cases + nested-comment valid case).")
+    # 7. Override AbstractSpec <- EventuallyAllDone in .cfg
+    expect_fail(
+        "cfg_override_abstract_spec",
+        lambda r: (r / "Impl" / "M.cfg").write_text(
+            "SPECIFICATION Spec\n"
+            "CONSTANTS\n  AbstractSpec <- EventuallyAllDone\n"
+            "PROPERTIES\n  EventuallyAllDone\n  AbstractSpec\n",
+            encoding="utf-8",
+        ),
+        "overriding protected symbol 'AbstractSpec'",
+    )
+
+    # 8. Disable deadlock checking in .cfg
+    expect_fail(
+        "cfg_disable_deadlock",
+        lambda r: (r / "Impl" / "M.cfg").write_text(
+            "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n"
+            "PROPERTIES\n  EventuallyAllDone\n  AbstractSpec\n",
+            encoding="utf-8",
+        ),
+        "forbidden directive 'CHECK_DEADLOCK'",
+    )
+
+    # 9. Missing EventuallyAllDone in .cfg
+    expect_fail(
+        "cfg_missing_eventually_all_done",
+        lambda r: (r / "Impl" / "M.cfg").write_text(
+            "SPECIFICATION Spec\nPROPERTIES\n  AbstractSpec\n",
+            encoding="utf-8",
+        ),
+        "does not check EventuallyAllDone",
+    )
+
+    # 10. State-space restriction directive in .cfg
+    expect_fail(
+        "cfg_state_constraint",
+        lambda r: (r / "Impl" / "M.cfg").write_text(
+            "SPECIFICATION Spec\nCONSTRAINT FALSE\n"
+            "PROPERTIES\n  EventuallyAllDone\n  AbstractSpec\n",
+            encoding="utf-8",
+        ),
+        "forbidden directive 'CONSTRAINT'",
+    )
+
+    # 11. Nested submodule hiding LOCAL INSTANCE after inner ====
+    expect_fail(
+        "nested_module_hidden_instance",
+        lambda r: (r / "Spec" / "C.tla").write_text(
+            "---- MODULE C ----\n"
+            "---- MODULE Inner ----\n====\n"
+            "LOCAL INSTANCE M\n"
+            "Spec == TRUE\n"
+            "====\n",
+            encoding="utf-8",
+        ),
+        "nested or multiple MODULE headers",
+    )
+
+    # 12. Local module shadowing standard library module
+    expect_fail(
+        "shadow_stdlib_module",
+        lambda r: (r / "Impl" / "Naturals.tla").write_text(
+            "---- MODULE Naturals ----\n"
+            "CInst == INSTANCE C\nAbstractSpec == CInst!Spec\n====\n",
+            encoding="utf-8",
+        ),
+        "shadows standard library module 'Naturals'",
+    )
+
+    print("TLA+ layer auditor self-tests passed (12 negative cases + nested-comment valid case).")
 
 
 def main() -> int:

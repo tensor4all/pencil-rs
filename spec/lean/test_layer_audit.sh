@@ -134,3 +134,38 @@ namespace PencilSpec
 end PencilSpec
 LEAN
 expect_rejected wrong_namespace "$case_dir" 'out-of-layer namespace:'
+
+# 8. Namespace only inside a comment must not pass.
+case_dir=$(new_case comment_only_namespace)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/CommentNs.lean" <<'LEAN'
+/-
+namespace PencilSpec.Impl.CommentNs
+-/
+def Rogue.x : Nat := 0
+LEAN
+printf '\nimport PencilSpec.Impl.CommentNs\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected comment_only_namespace "$case_dir" 'out-of-layer namespace:'
+
+# 9. Declaration outside module namespace after closing valid namespace must be rejected by CoreM.
+case_dir=$(new_case out_of_namespace_decl)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/EscapedDecl.lean" <<'LEAN'
+namespace PencilSpec.Impl.EscapedDecl
+end PencilSpec.Impl.EscapedDecl
+def Rogue.escaped : Nat := 0
+LEAN
+printf '\nimport PencilSpec.Impl.EscapedDecl\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected out_of_namespace_decl "$case_dir" 'declaration outside module namespace in PencilSpec.Impl.EscapedDecl:' \
+  'Rogue.escaped'
+
+# 10. Anonymous `example : False := sorry` must be rejected.
+case_dir=$(new_case anonymous_example_sorry)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/AnonSorry.lean" <<'LEAN'
+namespace PencilSpec.Impl.AnonSorry
+example : False := sorry
+end PencilSpec.Impl.AnonSorry
+LEAN
+printf '\nimport PencilSpec.Impl.AnonSorry\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected anonymous_example_sorry "$case_dir" "forbidden 'sorry' or 'admit'"

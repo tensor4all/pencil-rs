@@ -15,9 +15,10 @@ with the user-visible API contracts of `crates/pencil-fft`:
   extent is `n / 2 + 1`, `rfftn` requires `shape = none`, and `irfftn` requires
   an explicit positive real length `n` because `2k` and `2k + 1` share the same
   half-spectrum length (`halfSpectrum_ambiguous`).
-- **Normalization** (`FftNorm`, `R2rNorm`): forward and backward scaling
-  factors compose to `1 / L` (canceling the unnormalized `L * x` of `Spec.Fft`
-  and `Spec.R2cNd`).
+- **Normalization** (`FftNorm`, `R2rNorm`): `FftNorm` forward and backward
+  scaling factors multiply to `1 / L` (canceling the unnormalized `L * x` of
+  `Spec.Fft` and `Spec.R2cNd`), whereas `R2rNorm.none` scales by `1` and
+  `R2rNorm.inverse` divides both forward and inverse transforms by `L`.
 - **R2R valid lengths**: DCT-I rejects length 1 (`R2rKind.ValidLen`).
 - **C2R endpoint spectrum acceptance**: constrained endpoint bins are DC
   (`k = 0`) and, for even `n > 0`, Nyquist (`k = n / 2`); odd `n > 1` has only
@@ -120,28 +121,48 @@ theorem halfSpectrum_ambiguous (k : ℕ) :
   unfold halfSpectrumLen
   omega
 
-/-- Valid `rfftn` shape contract: `shape` must be `none`, axes must be nonempty
-and valid, and the last listed axis is the real axis. -/
-def RfftnRequestValid (N : ℕ) (axes : List ℤ) (shapeOpt : Option (List ℕ)) : Prop :=
-  shapeOpt = none ∧ ∃ resolved, resolveAxes N axes = some resolved ∧ resolved ≠ []
-
-/-- Valid `irfftn` shape contract: `shape` must supply one length per listed
-axis, match the input half-spectrum extent `n / 2 + 1` on the last listed axis
-with `0 < n`, and match input extents on transverse axes (no padding/cropping). -/
-def IrfftnRequestValid (N : ℕ) (inputShape : Fin N → ℕ)
-    (axes : List ℤ) (shapeOpt : Option (List ℕ)) : Prop :=
-  ∃ resolved lengths,
+/-- Valid `rfftn` plan contract: `shape` must be `none`, axes must be nonempty
+and valid, the plan's real axis is the **last** resolved axis (`resolved.getLast`),
+its extent is positive, and `outputShape` halves only `realAxis` to
+`halfSpectrumLen (inputShape realAxis)` while leaving every other axis unchanged. -/
+def RfftnRequestValid (N : ℕ) (inputShape : Fin N → ℕ)
+    (axes : List ℤ) (shapeOpt : Option (List ℕ))
+    (realAxis : Fin N) (outputShape : Fin N → ℕ) : Prop :=
+  shapeOpt = none ∧
+  ∃ resolved, ∃ (hne : resolved ≠ []),
     resolveAxes N axes = some resolved ∧
-    resolved ≠ [] ∧
+    realAxis = resolved.getLast hne ∧
+    0 < inputShape realAxis ∧
+    ∀ a, outputShape a =
+      if a = realAxis then halfSpectrumLen (inputShape a) else inputShape a
+
+/-- Valid `irfftn` plan contract: `shape` supplies one length per listed axis,
+the real axis is the **last** resolved axis (`resolved.getLast`), the input
+extent on `realAxis` matches `halfSpectrumLen reqLen` with `0 < reqLen`,
+transverse listed axes match `inputShape` (no padding/cropping), and
+`outputShape` restores `reqLen` on `realAxis` while preserving all other axes. -/
+def IrfftnRequestValid (N : ℕ) (inputShape : Fin N → ℕ)
+    (axes : List ℤ) (shapeOpt : Option (List ℕ))
+    (realAxis : Fin N) (outputShape : Fin N → ℕ) : Prop :=
+  ∃ resolved lengths, ∃ (hne : resolved ≠ []),
+    resolveAxes N axes = some resolved ∧
+    realAxis = resolved.getLast hne ∧
     shapeOpt = some lengths ∧
     ∃ (hLen : lengths.length = resolved.length),
-      ∀ (i : ℕ) (hi : i < resolved.length),
+      (∀ (i : ℕ) (hi : i < resolved.length),
         let axis := resolved[i]
         let reqLen := lengths[i]'(hLen.symm ▸ hi)
         if i + 1 = resolved.length then
           0 < reqLen ∧ inputShape axis = halfSpectrumLen reqLen
         else
-          reqLen = inputShape axis
+          reqLen = inputShape axis) ∧
+      (∀ a, outputShape a =
+        if a = realAxis then
+          lengths[resolved.length - 1]'(by
+            have hpos : 0 < resolved.length := List.length_pos_of_ne_nil hne
+            omega)
+        else
+          inputShape a)
 
 /-! ## Normalization scaling -/
 

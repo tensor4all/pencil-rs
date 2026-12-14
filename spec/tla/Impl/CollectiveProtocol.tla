@@ -196,14 +196,27 @@ EventuallyAllDone == <>Finished
 
 -----------------------------------------------------------------------------
 (* Refinement mapping to Spec/CollectiveOperationContract.tla *)
+(* Preflight completion and per-rank data-plane work are projected directly
+   from protocol control/data state, never reverse-inferred from `outcome`. *)
 
-AbsAccepted ==
-    IF rejected THEN "Rejected"
-    ELSE IF duplicated \/ packed # {} \/ wrote \/ (\E r \in Ranks : outcome[r] = "ok")
-         THEN "Ok"
-         ELSE "Pending"
+AbsPreflightDone ==
+    \/ rejected
+    \/ duplicated
+    \/ (Current(0) = "apply" /\ \A r \in Ranks : pc[r] >= Len(Trace(r)))
+    \/ (Current(0) \in {"prepare", "sum"} /\ \A r \in Ranks : pc[r] > Len(Trace(r)))
 
-AbsPayloadActive == duplicated \/ packed # {} \/ wrote
+AbsWorkDone ==
+    [r \in Ranks |->
+        IF rejected THEN FALSE
+        ELSE IF Current(r) = "gather" THEN
+            IF r = root THEN
+                duplicated /\ cursor = P /\ payloads = Ranks \ {root} /\ (NeedSeed => seedSent)
+            ELSE
+                duplicated /\ r \in payloads
+        ELSE IF Current(r) = "apply" THEN
+            packed = Ranks /\ pc[r] > Len(Trace(r))
+        ELSE
+            pc[r] > Len(Trace(r))]
 
 AbsRankOutcome ==
     [r \in Ranks |->
@@ -215,8 +228,9 @@ Contract ==
     INSTANCE CollectiveOperationContract WITH
         Ranks          <- Ranks,
         callEpoch      <- round,
-        accepted       <- AbsAccepted,
-        payloadActive  <- AbsPayloadActive,
+        preflightDone  <- AbsPreflightDone,
+        rejected       <- rejected,
+        workDone       <- AbsWorkDone,
         payloadWritten <- wrote,
         rankOutcome    <- AbsRankOutcome
 

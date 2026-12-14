@@ -6,7 +6,13 @@ CDPATH='' cd -- "$(dirname -- "$0")"
 python3 -B audit_layers.py PencilSpec
 
 echo "Building PencilSpec..."
-lake build
+BUILD_LOG="$(mktemp "${TMPDIR:-/tmp}/pencil-lean-build.XXXXXX")"
+trap 'rm -f -- "$BUILD_LOG"' EXIT
+lake build 2>&1 | tee "$BUILD_LOG"
+if grep -Fq "declaration uses 'sorry'" "$BUILD_LOG"; then
+  echo "error: Lean build reported 'declaration uses sorry'" >&2
+  exit 1
+fi
 
 if [[ "${SKIP_LAYER_MUTATIONS:-0}" != 1 ]]; then
   bash test_layer_audit.sh
@@ -61,8 +67,19 @@ open Lean
         else
           throwError "out-of-layer Lean module namespace: {modName}"
       importsByModule := importsByModule.insert modName (modData.imports.map (·.module))
+      let importedMods : Std.HashSet Name :=
+        Std.HashSet.ofList (modData.imports.map (·.module) |>.toList)
       for info in modData.constants do
         let name := info.name
+        let userName := Lean.privateToUserName name
+        let underSelf := modName.isPrefixOf userName
+        let isLeanAutoAux :=
+          userName.isInternalDetail ||
+          ((userName.toString.endsWith ".eq_def" || userName.toString.endsWith ".congr_simp" ||
+            userName.toString.endsWith ".splitter" || userName.toString.contains ".congr_eq_") &&
+           importedMods.toList.any (fun im => (`PencilSpec).isPrefixOf im && im.isPrefixOf userName))
+        if !underSelf && !isLeanAutoAux then
+          throwError "declaration outside module namespace in {modName}: {userName}"
         if let .axiomInfo _ := info then
           throwError "custom axiom in {modName}: {name}"
         for ax in ← collectAxioms name do

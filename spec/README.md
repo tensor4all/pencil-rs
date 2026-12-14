@@ -90,10 +90,12 @@ following remain outside the formal proof boundary until subsequent phases:
 
 ## Verification
 
-Lean 4 (runs `audit_layers.py`, builds `PencilSpec`, runs 7 isolated layer-audit
-mutations in `test_layer_audit.sh`, runs 11 two-sided `Spec`-only witnesses and
-counterexamples in `test_spec_soundness.sh`, and audits every declaration and
-`moduleData` import edge against `{propext, Classical.choice, Quot.sound}`):
+Lean 4 (runs comment-aware `audit_layers.py`, builds `PencilSpec` failing on
+any `sorry` warning, runs 10 isolated layer/namespace/`sorry` audit cases in
+`test_layer_audit.sh`, runs 13 two-sided `Spec`-only witnesses and
+counterexamples in `test_spec_soundness.sh`, and audits every declaration
+namespace, `moduleData` import edge, and axiom against
+`{propext, Classical.choice, Quot.sound}`):
 
 ```sh
 cd spec/lean
@@ -102,10 +104,10 @@ lake exe cache get
 ```
 
 TLA+ (requires Java and pinned `tla2tools.jar` v1.7.4; verifies jar SHA-256,
-runs `audit_tla_layers.py` self-tests and layer audit, checks all 8 positive
-`Impl/` configs with `AbstractSpec` refinement, 4 reachability witnesses
-expecting exit code 12, and 4 `AbstractSpec`-breaking mutations expecting exit
-code 13):
+runs `audit_tla_layers.py` 12 negative self-tests and strict layer/config audit,
+checks all 8 positive `Impl/` configs with `AbstractSpec` refinement, 4
+reachability witnesses expecting exit code 12, and 9 `AbstractSpec`-breaking
+mutations expecting exit code 13):
 
 ```sh
 ./spec/tla/verify_tla.sh /path/to/tla2tools.jar

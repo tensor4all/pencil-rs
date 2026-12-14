@@ -193,6 +193,8 @@ run_refinement_mutation() {
   echo "  PASS: AbstractSpec caught defect in $contract_mod (exit 13)"
 }
 
+# --- CollectiveOperationContract mutations ---
+
 run_refinement_mutation "M1_collective_write_on_reject" \
   "CollectiveProtocol.tla" "CollectiveOperationContract.tla" \
   $'SPECIFICATION Spec\nCONSTANTS\n  P = 3\n  Suite = "cross"\nPROPERTIES\n  AbstractSpec' \
@@ -219,7 +221,35 @@ assert old in s, "M2 anchor not found"
 p.write_text(s.replace(old, new, 1))
 '
 
-run_refinement_mutation "M3_p2p_comm_on_preflight_fail" \
+run_refinement_mutation "M3_collective_root_early_ok" \
+  "CollectiveProtocol.tla" "CollectiveOperationContract.tla" \
+  $'SPECIFICATION Spec\nCONSTANTS\n  P = 3\n  Suite = "gather"\nPROPERTIES\n  AbstractSpec' \
+'import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+s = p.read_text()
+old = "![root] = IF cursor + 1 = P THEN \"ok\" ELSE @]"
+new = "![root] = \"ok\"]"
+assert old in s, "M3 anchor not found"
+p.write_text(s.replace(old, new, 1))
+'
+
+run_refinement_mutation "M4_collective_write_after_return" \
+  "CollectiveProtocol.tla" "CollectiveOperationContract.tla" \
+  $'SPECIFICATION Spec\nCONSTANTS\n  P = 3\n  Suite = "gather"\nPROPERTIES\n  AbstractSpec' \
+'import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+s = p.read_text()
+old = "(Finished /\\ UNCHANGED vars)"
+new = "(Finished /\\ ((~rejected /\\ ~wrote /\\ wrote'\'' = TRUE /\\ UNCHANGED <<Inputs, pc, outcome, round, rejected, packed, duplicated, seedSent, payloads, cursor, incoming>>) \\/ UNCHANGED vars))"
+assert old in s, "M4 anchor not found"
+p.write_text(s.replace(old, new, 1))
+'
+
+# --- P2pTransposeContract mutations ---
+
+run_refinement_mutation "M5_p2p_comm_on_preflight_fail" \
   "P2pOverlapProtocol.tla" "P2pTransposeContract.tla" \
   $'SPECIFICATION Spec\nCONSTANTS\n  Ranks = {0, 1, 2}\n  SkipSelf = FALSE\n  EmptyPairs = {}\nPROPERTIES\n  AbstractSpec' \
 'import sys
@@ -230,11 +260,11 @@ old = """    /\\ IF ~AllPreflightOk THEN
            /\\ pc'\'' = [r \\in Ranks |-> "Done"]"""
 new = """    /\\ IF ~AllPreflightOk THEN
            /\\ pc'\'' = [r \\in Ranks |-> "PostRecvs"]"""
-assert old in s, "M3 anchor not found"
+assert old in s, "M5 anchor not found"
 p.write_text(s.replace(old, new, 1))
 '
 
-run_refinement_mutation "M4_p2p_callback_before_recv" \
+run_refinement_mutation "M6_p2p_callback_before_recv" \
   "P2pOverlapProtocol.tla" "P2pTransposeContract.tla" \
   $'SPECIFICATION Spec\nCONSTANTS\n  Ranks = {0, 1, 2}\n  SkipSelf = FALSE\n  EmptyPairs = {}\nPROPERTIES\n  AbstractSpec' \
 'import sys
@@ -248,4 +278,70 @@ idx2 = s.index(old, idx)
 p.write_text(s[:idx2] + "IF FALSE THEN" + s[idx2 + len(old):])
 '
 
-echo "Verified ${#cfgs[@]} positive TLC configs (with AbstractSpec refinement), 4 reachability witnesses (exit 12), and 4 AbstractSpec refinement mutations (exit 13)."
+run_refinement_mutation "M7_p2p_send_wait_before_callback" \
+  "P2pOverlapProtocol.tla" "P2pTransposeContract.tla" \
+  $'SPECIFICATION Spec\nCONSTANTS\n  Ranks = {0, 1, 2}\n  SkipSelf = FALSE\n  EmptyPairs = {}\nPROPERTIES\n  AbstractSpec' \
+'import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+s = p.read_text()
+# Route WaitRecvs -> WaitSends -> RunCallback -> EnterStatusBarrier
+old1 = """       ELSE
+           /\\ pc'\'' = [pc EXCEPT ![r] = "RunCallback"]
+           /\\ UNCHANGED completedRecv"""
+new1 = """       ELSE
+           /\\ pc'\'' = [pc EXCEPT ![r] = "WaitSends"]
+           /\\ UNCHANGED completedRecv"""
+old2 = """       ELSE
+           /\\ pc'\'' = [pc EXCEPT ![r] = "EnterStatusBarrier"]
+           /\\ UNCHANGED completedSend"""
+new2 = """       ELSE
+           /\\ pc'\'' = [pc EXCEPT ![r] = "RunCallback"]
+           /\\ UNCHANGED completedSend"""
+old3 = """    /\\ pc'\'' = [pc EXCEPT ![r] = "WaitSends"]"""
+new3 = """    /\\ pc'\'' = [pc EXCEPT ![r] = "EnterStatusBarrier"]"""
+assert old1 in s and old2 in s and old3 in s, "M7 anchors not found"
+s = s.replace(old1, new1, 1).replace(old2, new2, 1).replace(old3, new3, 1)
+p.write_text(s)
+'
+
+run_refinement_mutation "M8_p2p_recv_completed_on_preflight_fail" \
+  "P2pOverlapProtocol.tla" "P2pTransposeContract.tla" \
+  $'SPECIFICATION Spec\nCONSTANTS\n  Ranks = {0, 1, 2}\n  SkipSelf = FALSE\n  EmptyPairs = {}\nPROPERTIES\n  AbstractSpec' \
+'import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+s = p.read_text()
+old = """    /\\ UNCHANGED <<
+           preflightOk, reserveOk, postedRecv, postedSend,
+           completedRecv, completedSend, cbOutcome, localStatus
+       >>"""
+new = """    /\\ completedRecv'\'' = IF ~AllPreflightOk THEN [r \\in Ranks |-> RecvPeers(r)] ELSE completedRecv
+    /\\ UNCHANGED <<
+           preflightOk, reserveOk, postedRecv, postedSend,
+           completedSend, cbOutcome, localStatus
+       >>"""
+assert old in s, "M8 anchor not found"
+p.write_text(s.replace(old, new, 1))
+'
+
+run_refinement_mutation "M9_p2p_done_with_pending_outcome" \
+  "P2pOverlapProtocol.tla" "P2pTransposeContract.tla" \
+  $'SPECIFICATION Spec\nCONSTANTS\n  Ranks = {0, 1, 2}\n  SkipSelf = FALSE\n  EmptyPairs = {}\nPROPERTIES\n  AbstractSpec' \
+'import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+s = p.read_text()
+old = """    /\\ IF ~AllPreflightOk THEN
+           /\\ pc'\'' = [r \\in Ranks |-> "Done"]
+           /\\ outcome'\'' = [r \\in Ranks |->
+                  IF ~preflightOk[r] THEN "LocalPreflightErr"
+                                     ELSE "PeerPreflightErr"]"""
+new = """    /\\ IF ~AllPreflightOk THEN
+           /\\ pc'\'' = [r \\in Ranks |-> "Done"]
+           /\\ outcome'\'' = outcome"""
+assert old in s, "M9 anchor not found"
+p.write_text(s.replace(old, new, 1))
+'
+
+echo "Verified ${#cfgs[@]} positive TLC configs (with AbstractSpec refinement), 4 reachability witnesses (exit 12), and 9 AbstractSpec refinement mutations (exit 13)."

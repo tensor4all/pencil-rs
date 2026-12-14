@@ -34,12 +34,14 @@ def LocalTransposePreservesValues {Point α : Type}
   ∀ p, dstBuf (dstSlot p) = srcBuf (srcSlot p)
 
 /-- Logical value preservation for a distributed transpose between two
-distributions over the same global spatial shape. -/
+distributions over the same global spatial shape (explicitly requiring
+`PS.globalShape = PD.globalShape` so dropping trailing elements is rejected). -/
 def DistributedTransposePreservesValues {N M : ℕ} {α : Type}
     (PS PD : PencilDist N M)
     (srcSlot dstSlot : (Fin M → ℕ) → (Fin N → ℕ) → ℕ → ℕ)
     (srcBuf dstBuf : (Fin M → ℕ) → ℕ → α)
     (extra : ℕ) : Prop :=
+  PS.globalShape = PD.globalShape ∧
   ∀ g, PS.ValidGlobal g →
     ∀ cs cd, PS.Owns cs g → PD.Owns cd g →
       ∀ e < extra, dstBuf cd (dstSlot cd g e) = srcBuf cs (srcSlot cs g e)

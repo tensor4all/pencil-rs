@@ -70,10 +70,13 @@ Requires Java, Python 3, and the pinned
 
 `verify_tla.sh` performs four checks:
 
-1. **Static layer audit (`audit_tla_layers.py`)**: runs its 6 negative self-tests
-   (plus nested-comment valid case) and verifies unique basenames, comment-aware
-   `EXTENDS`/`INSTANCE` DAG ordering (`Spec < Algorithm < Impl`), and that every
-   `Impl/*.cfg` lists `AbstractSpec` under `PROPERTIES`.
+1. **Static layer and config audit (`audit_tla_layers.py`)**: runs its 12
+   negative self-tests (plus nested-comment valid case) and verifies unique
+   basenames, no standard-library shadowing, no nested modules, comment-aware
+   `EXTENDS`/`INSTANCE` DAG ordering (`Spec < Algorithm < Impl`), and strict
+   positive `.cfg` rules (`SPECIFICATION Spec`, both `AbstractSpec` and
+   `EventuallyAllDone` under `PROPERTIES`, only whitelisted `EmptyPairs <-`
+   presets, and no deadlock-disabling or exploration-restricting directives).
 2. **Positive model checks (8 `Impl/*.cfg` files)**: runs TLC from `Impl/` by
    basename with absolute `-DTLA-Library` paths (required by TLC v1.7.4 so
    `SimpleFilenameToStream` does not ignore `TLA-Library`), verifies exit code
@@ -83,10 +86,13 @@ Requires Java, Python 3, and the pinned
    states (successful gather commit, mixed-API retry commit, P2P `Ok`, and
    cross-rank `Panic`/`PeerPanicked` precedence) are reachable by asserting TLC
    exit code `12` and the exact violated invariant name.
-4. **Refinement-breaking mutations (4 isolated `Impl` defects)**: checks
+4. **Refinement-breaking mutations (9 isolated `Impl` defects)**: checks
    `PROPERTIES AbstractSpec` alone (without local `Impl` invariants) and asserts
    TLC exit code `13` with an `Action property ... of module <Contract> is
-   violated.` diagnostic.
+   violated.` diagnostic, covering write-on-reject, split outcome, gather root
+   early return, post-return write, P2P comm on preflight failure, callback
+   before recv, send-wait before callback, recv completion on preflight failure,
+   and `Done` with `Pending` outcome.
 
 Register each passing positive configuration in `verify_tla.sh` as
 `config.cfg:ImplModel.tla:SpecContract.tla`.

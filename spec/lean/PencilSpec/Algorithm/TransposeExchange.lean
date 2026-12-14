@@ -522,6 +522,7 @@ theorem distributedTranspose_refines_spec {N M : ℕ} {α : Type} (PS PD : Penci
       src
       (distributedDstBuf PS PD t h extra src fallback)
       extra := by
+  refine ⟨h.shape, ?_⟩
   intro g hg cs cd hcs hcd e he
   have hS : PS.Owns g cs := (Pencil.toPencilDist_owns_iff PS cs g).mp hcs
   have hD : PD.Owns g cd := (Pencil.toPencilDist_owns_iff PD cd g).mp hcd
@@ -552,6 +553,7 @@ theorem skipSelf_refines_spec {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : 
       src
       (skipSelfDstBuf PS PD t h extra src fallback)
       extra := by
+  refine ⟨h.shape, ?_⟩
   intro g hg cs cd hcs hcd e he
   have hS : PS.Owns g cs := (Pencil.toPencilDist_owns_iff PS cs g).mp hcs
   have hD : PD.Owns g cd := (Pencil.toPencilDist_owns_iff PD cd g).mp hcd

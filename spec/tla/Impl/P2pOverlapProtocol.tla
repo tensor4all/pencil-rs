@@ -327,37 +327,60 @@ EventuallyAllDone == <>AllDone
 
 -----------------------------------------------------------------------------
 (* Refinement mapping to Spec/P2pTransposeContract.tla *)
+(* Every milestone is projected independently without masking by preflight,
+   callback, or outcome state so ordering and failure-path violations surface
+   directly in AbstractSpec. *)
+
+RecvRanks == { r \in Ranks : RecvPeers(r) # {} }
+SendRanks == { r \in Ranks : SendPeers(r) # {} }
 
 AbsCommStarted ==
-    \E r \in Ranks : postedRecv[r] # {} \/ postedSend[r] # {}
+    \E r \in Ranks :
+        \/ postedRecv[r] # {}
+        \/ postedSend[r] # {}
+        \/ completedRecv[r] # {}
+        \/ completedSend[r] # {}
 
-AbsRecvReady ==
+AbsRecvDone ==
     [r \in Ranks |->
-        /\ AllPreflightOk /\ AllReserveOk
-        /\ completedRecv[r] = RecvPeers(r)
-        /\ pc[r] \in {"WaitRecvs", "RunCallback", "WaitSends", "EnterStatusBarrier", "Done"}]
+        IF r \in RecvRanks THEN
+            completedRecv[r] = RecvPeers(r)
+        ELSE
+            pc[r] \in {"WaitRecvs", "RunCallback", "WaitSends", "EnterStatusBarrier"} \/
+            (pc[r] = "Done" /\ cbOutcome[r] # "None")]
 
 AbsCbDone ==
     [r \in Ranks |-> cbOutcome[r] # "None"]
 
-AbsSendsDrained ==
+AbsSendWaitStarted ==
+    [r \in Ranks |-> completedSend[r] # {}]
+
+AbsSendDone ==
     [r \in Ranks |->
-        /\ AllPreflightOk /\ AllReserveOk
-        /\ cbOutcome[r] # "None"
-        /\ completedSend[r] = SendPeers(r)
-        /\ pc[r] \in {"WaitSends", "EnterStatusBarrier", "Done"}]
+        IF r \in SendRanks THEN
+            completedSend[r] = SendPeers(r)
+        ELSE
+            pc[r] \in {"WaitSends", "EnterStatusBarrier"} \/
+            (pc[r] = "Done" /\ cbOutcome[r] # "None")]
+
+AbsReturned ==
+    [r \in Ranks |-> pc[r] = "Done"]
 
 Contract ==
     INSTANCE P2pTransposeContract WITH
-        Ranks        <- Ranks,
-        preflightOk  <- preflightOk,
-        reserveOk    <- reserveOk,
-        commStarted  <- AbsCommStarted,
-        recvReady    <- AbsRecvReady,
-        cbDone       <- AbsCbDone,
-        cbResult     <- cbOutcome,
-        sendsDrained <- AbsSendsDrained,
-        finalOutcome <- outcome
+        Ranks           <- Ranks,
+        RecvRanks       <- RecvRanks,
+        SendRanks       <- SendRanks,
+        preflightOk     <- preflightOk,
+        reserveOk       <- reserveOk,
+        commStarted     <- AbsCommStarted,
+        recvDone        <- AbsRecvDone,
+        cbDone          <- AbsCbDone,
+        cbResult        <- cbOutcome,
+        sendWaitStarted <- AbsSendWaitStarted,
+        sendDone        <- AbsSendDone,
+        returned        <- AbsReturned,
+        finalOutcome    <- outcome
 
 AbstractSpec == Contract!Spec
 

@@ -1038,26 +1038,61 @@ theorem affineAxis_eq_spec : affineAxis = PencilSpec.Spec.Remap.affineAxis := rf
 /-- `Algorithm.SpatialRemap.affineAxisInv` coincides with `Spec.Remap.affineAxisInv`. -/
 theorem affineAxisInv_eq_spec : affineAxisInv = PencilSpec.Spec.Remap.affineAxisInv := rfl
 
-/-- The routed pencil exchange refines `Spec.Remap.RemapPreservesValues` on
-all global `(g, e)` coordinates. -/
+/-- Build the global coordinate equivalence between `Global pd` and `Global ps`
+induced by the requested per-axis `sign` and `offset` parameters when both
+pencils share the same global shape. -/
+def requestedAffineEquiv {N M : ℕ} (ps pd : Pencil N M)
+    (hshape : pd.globalShape = ps.globalShape)
+    (sign offset : Fin N → ℤ)
+    (he : ∀ a, 0 < ps.globalShape a)
+    (hs : ∀ a, sign a = 1 ∨ sign a = -1) : Global pd ≃ Global ps :=
+  let castGlobal : Global pd ≃ Global ps :=
+    { toFun := fun g => ⟨g.val, fun a => hshape ▸ g.prop a⟩
+      invFun := fun g => ⟨g.val, fun a => hshape.symm ▸ g.prop a⟩
+      left_inv := fun _ => Subtype.ext rfl
+      right_inv := fun _ => Subtype.ext rfl }
+  have hsq : ∀ a, sign a * sign a = 1 := fun a => by
+    rcases hs a with h | h <;> simp [h]
+  castGlobal.trans (affineCoordSetEquiv ps.globalShape sign offset he hsq)
+
+/-- The routed pencil exchange for the requested `(sign, offset)` affine map
+refines `Spec.Remap.RemapPreservesValues` against the **untransformed** source
+array and `Spec.Remap.affineGlobalMap`. -/
 theorem unpack_pencil_refines_spec {N M ranks : ℕ} {ps pd : Pencil N M}
     {rank : RankOrder ps ranks} {grid : ps.parts = pd.parts}
-    {affine : Global pd ≃ Global ps} {α : Type} {extra : ℕ}
-    (routes : Routes (pencilAddresses ps pd rank grid affine))
+    (hshape : pd.globalShape = ps.globalShape)
+    (sign offset : Fin N → ℤ)
+    (he : ∀ a, 0 < ps.globalShape a)
+    (hs : ∀ a, sign a = 1 ∨ sign a = -1)
+    {α : Type} {extra : ℕ}
+    (routes : Routes (pencilAddresses ps pd rank grid
+      (requestedAffineEquiv ps pd hshape sign offset he hs)))
     (src : ∀ s, Fin (extra * localLen ps rank s) → α) :
     PencilSpec.Spec.Remap.RemapPreservesValues
-      (Coord := Global pd × Fin extra)
-      (fun p => (p.1, p.2))
+      (DstCoord := Global pd × Fin extra)
+      (SrcCoord := Global ps × Fin extra)
       (fun p =>
-        let s := owner ps rank (affine p.1)
-        src s (finProdFinEquiv (p.2, localSlot ps rank s ⟨affine p.1, owner_owns ps rank (affine p.1)⟩)))
+        (PencilSpec.Spec.Remap.affineGlobalMap ps.globalShape sign offset he
+          ⟨p.1.val, fun a => hshape ▸ p.1.prop a⟩, p.2))
+      (fun q =>
+        let s := owner ps rank q.1
+        src s (finProdFinEquiv (q.2, localSlot ps rank s ⟨q.1, owner_owns ps rank q.1⟩)))
       (fun p =>
         let d := owner pd (sameRankOrder rank grid) p.1
         routes.unpack src d
           (finProdFinEquiv (p.2, localSlot pd (sameRankOrder rank grid) d
             ⟨p.1, owner_owns pd (sameRankOrder rank grid) p.1⟩))) := by
   rintro ⟨g, e⟩
-  exact unpack_pencil_value routes src
+  let affine := requestedAffineEquiv ps pd hshape sign offset he hs
+  have hmap : affine g =
+      PencilSpec.Spec.Remap.affineGlobalMap ps.globalShape sign offset he
+        ⟨g.val, fun a => hshape ▸ g.prop a⟩ := by
+    apply Subtype.ext
+    funext a
+    rfl
+  dsimp only
+  rw [← hmap]
+  exact unpack_pencil_value (affine := affine) routes src
     (owner pd (sameRankOrder rank grid) g)
     (owner ps rank (affine g))
     e g
