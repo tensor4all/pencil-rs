@@ -345,6 +345,65 @@ def parse_identifier_list(
     return found
 
 
+def strip_balanced_let_in(text: str) -> str:
+    """Mask nested `LET ... IN` blocks so local `LET` bindings never shadow
+    module-level CONSTANT declarations in pure-Python parsing."""
+    tokens = list(re.finditer(r"\b(?:LET|IN)\b", text))
+    if not tokens:
+        return text
+    out: list[str] = []
+    pos = 0
+    depth = 0
+    for m in tokens:
+        word = m.group(0)
+        if word == "LET":
+            if depth == 0:
+                out.append(text[pos : m.start()])
+            depth += 1
+        else:  # IN
+            if depth > 0:
+                depth -= 1
+                if depth == 0:
+                    out.append(" ")
+                    pos = m.end()
+    if depth == 0:
+        out.append(text[pos:])
+    return "".join(out)
+
+
+def strip_theorem_assume_prove(text: str) -> str:
+    """Mask (possibly nested) `ASSUME ... PROVE` blocks inside theorems/lemmas
+    without swallowing module-level declarations between a standalone `ASSUME`
+    and a subsequent theorem."""
+    tok_re = re.compile(
+        r"\b(?:THEOREM|LEMMA|PROPOSITION|COROLLARY|ASSUME|PROVE|CONSTANTS?|VARIABLES?|EXTENDS|INSTANCE)\b"
+    )
+    out: list[str] = []
+    pos = 0
+    in_theorem_stmt = False
+    assume_depth = 0
+    for m in tok_re.finditer(text):
+        word = m.group(0)
+        if assume_depth > 0:
+            if word == "ASSUME":
+                assume_depth += 1
+            elif word == "PROVE":
+                assume_depth -= 1
+                if assume_depth == 0:
+                    out.append(" ")
+                    pos = m.end()
+                    in_theorem_stmt = False
+        else:
+            if word in {"THEOREM", "LEMMA", "PROPOSITION", "COROLLARY"}:
+                in_theorem_stmt = True
+            elif word in {"CONSTANT", "CONSTANTS", "VARIABLE", "VARIABLES", "EXTENDS", "INSTANCE"}:
+                in_theorem_stmt = False
+            elif word == "ASSUME" and in_theorem_stmt:
+                out.append(text[pos : m.start()])
+                assume_depth = 1
+    if assume_depth == 0:
+        out.append(text[pos:])
+    return "".join(out)
 def parse_tla_module(
     path: Path, stdlib_modules: set[str]
 ) -> tuple[str, list[str], set[str], set[str], str]:
@@ -408,15 +467,15 @@ def parse_tla_module(
             raise ValueError(f"{path}: unsupported or malformed INSTANCE syntax")
         refs.append(ident.group(1))
 
-    # Strip theorem-local `ASSUME ... PROVE` blocks before scanning module-level
-    # CONSTANT/CONSTANTS declarations so neither `ASSUME NEW CONSTANT ... PROVE`
-    # nor `ASSUME CONSTANT ... PROVE` can masquerade as a module CONSTANT.
-    body_no_assume = re.sub(r"\bASSUME\b.*?\bPROVE\b", " ", body_no_str, flags=re.S)
+    # Strip nested theorem-local `ASSUME ... PROVE` blocks (leaving standalone
+    # top-level `ASSUME expr` followed by `CONSTANT ...` intact) and ignore any
+    # `NEW CONSTANT` / `ASSUME CONSTANT` across newlines.
+    body_no_assume = strip_theorem_assume_prove(body_no_str)
     declared_constants: set[str] = set()
     for m in re.finditer(r"\bCONSTANTS?\b", body_no_assume):
         prefix = body_no_assume[: m.start()].rstrip()
         prev_tok = re.search(r"([A-Za-z_][A-Za-z0-9_]*)$", prefix)
-        if prev_tok and prev_tok.group(1) == "NEW":
+        if prev_tok and prev_tok.group(1) in {"NEW", "ASSUME"}:
             continue
         declared_constants.update(
             parse_identifier_list(
@@ -424,9 +483,9 @@ def parse_tla_module(
             )
         )
 
-    # Strip `LET ... IN` blocks before scanning top-level operator definitions
-    # so `LET P == 1 IN P` does not shadow a legitimate module CONSTANT `P`.
-    body_no_let = re.sub(r"\bLET\b.*?\bIN\b", " ", body_no_str, flags=re.S)
+    # Strip nested `LET ... IN` blocks before scanning top-level operator
+    # definitions so `LET P == 1 IN P` does not shadow a module CONSTANT `P`.
+    body_no_let = strip_balanced_let_in(body_no_str)
     defined_ops: set[str] = set()
     for m in re.finditer(
         r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*==", body_no_let
@@ -604,7 +663,9 @@ def discover_verify_tla_checks(root: Path) -> dict[str, str] | None:
     if not m:
         return None
     mapping: dict[str, str] = {}
-    for entry in re.findall(r"'([^']+\.cfg:[^']+\.tla:[^']+\.tla)'", m.group(1)):
+    for entry in re.findall(
+        r"""['"]([^'"]+\.cfg:[^'"]+\.tla:[^'"]+\.tla)['"]""", m.group(1)
+    ):
         cfg, mod, _contract = entry.split(":", 2)
         mapping[cfg] = Path(mod).stem
     return mapping or None
@@ -783,9 +844,11 @@ def run_self_tests(jar_path: Path | None = None) -> None:
         )
         (base / "Impl" / "M.tla").write_text(
             "---- MODULE M ----\n"
+            "ASSUME TRUE\n"
             "CONSTANTS Unused(_), Ranks, EmptyPairs\n"
             "(* (* nested comment INSTANCE Bad *) *)\n"
-            "ReviewProbe == LET Ranks == 1 IN Ranks\n"
+            "ReviewProbe == LET Ranks == (LET Inner == 1 IN Inner) IN Ranks\n"
+            "THEOREM ValidThm == ASSUME 1 = 1 PROVE 1 = 1\n"
             "ActivePairs == {}\n"
             "CInst == INSTANCE C\n"
             "AbstractSpec == CInst!Spec\n"
@@ -817,11 +880,15 @@ def run_self_tests(jar_path: Path | None = None) -> None:
                 return
             raise AssertionError(f"self-test '{name}' unexpectedly passed")
 
-    # Baseline valid case (including nested comments, higher-order constant Unused(_), and EmptyPairs override) must pass.
+    # Baseline valid case (including standalone ASSUME TRUE before CONSTANTS,
+    # nested LET shadowing Ranks, nested comments, higher-order constant Unused(_),
+    # and EmptyPairs override) must pass in BOTH pure-Python and SANY AST modes.
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         make_valid(root)
-        audit_tla_root(root, {"M.cfg": "M"}, jar_path=jar_path, use_sany=(jar_path is not None))
+        audit_tla_root(root, {"M.cfg": "M"}, jar_path=jar_path, use_sany=False)
+        if jar_path is not None:
+            audit_tla_root(root, {"M.cfg": "M"}, jar_path=jar_path, use_sany=True)
 
     # 1. Multiline EXTENDS reverse edge (Spec -> Impl)
     expect_fail(
@@ -1084,13 +1151,13 @@ def run_self_tests(jar_path: Path | None = None) -> None:
                 "self-test 'multi_impl_commented_check' unexpectedly passed"
             )
 
-    # 19. Pure-Python mode must reject `ASSUME CONSTANT P PROVE TRUE` (without NEW)
-    # masquerading as a module CONSTANT.
+    # 19. Pure-Python mode must reject nested `ASSUME ... PROVE` with `CONSTANT`
+    # after the inner `PROVE` (without NEW) masquerading as a module CONSTANT.
     def mut_assume_constant_no_new(r: Path) -> None:
         (r / "Impl" / "M.tla").write_text(
             "---- MODULE M ----\n"
             "CONSTANTS Ranks, EmptyPairs\n"
-            "THEOREM Dummy == ASSUME CONSTANT FakeP PROVE TRUE\n"
+            "THEOREM Dummy == ASSUME ASSUME 1 = 1 PROVE 1 = 1, CONSTANT FakeP PROVE TRUE\n"
             "CInst == INSTANCE C\n"
             "AbstractSpec == CInst!Spec\n"
             "====\n",
@@ -1140,15 +1207,15 @@ def run_self_tests(jar_path: Path | None = None) -> None:
             use_sany=True,
         )
 
-    # 21. Quoted '#' inside verify_tla.sh checks entry must not be truncated.
+    # 21. Quoted '#' (single or double quotes) inside verify_tla.sh checks must not be truncated.
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         (root / "verify_tla.sh").write_text(
-            "checks=(\n  'M#1.cfg:M.tla:C.tla' # trailing comment\n)\n",
+            "checks=(\n  'M#1.cfg:M.tla:C.tla' # trailing comment\n  \"M#2.cfg:M.tla:C.tla\"\n)\n",
             encoding="utf-8",
         )
         parsed = discover_verify_tla_checks(root)
-        assert parsed == {"M#1.cfg": "M"}, f"unexpected checks parse: {parsed!r}"
+        assert parsed == {"M#1.cfg": "M", "M#2.cfg": "M"}, f"unexpected checks parse: {parsed!r}"
 
     print(
         "TLA+ layer auditor self-tests passed (20 negative/edge cases + SANY AST check + LET/nested-comment/higher-order valid case)."

@@ -152,11 +152,16 @@ def strip_lean_comments_and_strings(text: str, path: Path) -> str:
 
 
 def check_forbidden_tokens(stripped: str, path: Path) -> None:
-    if re.search(r"\b(sorry|admit)\b", stripped):
+    # Use Lean identifier boundaries (including `'`) so primed identifiers such
+    # as `addDecl'` are not falsely flagged.
+    if re.search(r"(?<![A-Za-z0-9_'])(?:sorry|admit)(?![A-Za-z0-9_'])", stripped):
         raise SystemExit(f"forbidden 'sorry' or 'admit' in {path}")
-    if re.search(r"#guard_msgs\b", stripped):
+    if re.search(r"#guard_msgs(?![A-Za-z0-9_'])", stripped):
         raise SystemExit(f"forbidden '#guard_msgs' in {path}")
-    if re.search(r"\b(run_cmd|run_elab|elab_rules|addDecl)\b", stripped):
+    if re.search(
+        r"(?<![A-Za-z0-9_'])(?:run_cmd|run_elab|elab_rules|addDecl)(?![A-Za-z0-9_'])",
+        stripped,
+    ):
         raise SystemExit(f"forbidden metaprogramming declaration hook in {path}")
 
 
