@@ -6,6 +6,8 @@ import PencilSpec.Spec.Remap
 import PencilSpec.Spec.Transpose
 import PencilSpec.Spec.Collectives
 import PencilSpec.Spec.FftApi
+import PencilSpec.Spec.P2pTransposeContract
+import PencilSpec.Spec.CollectiveOperationContract
 import PencilSpec.Algorithm.ArrayLayout
 import PencilSpec.Algorithm.SpatialRemap
 import PencilSpec.Algorithm.Transpose
