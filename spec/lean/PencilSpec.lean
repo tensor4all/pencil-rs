@@ -17,6 +17,8 @@ import PencilSpec.Algorithm.TransposeExchange
 import PencilSpec.Algorithm.Reductions.DhtViaC2c
 import PencilSpec.Algorithm.Reductions.R2rViaC2c
 import PencilSpec.Algorithm.RegionWalk
+import PencilSpec.Algorithm.CollectiveProtocol.Safety
+import PencilSpec.Algorithm.CollectiveProtocol.Progress
 import PencilSpec.Algorithm.Preflight
 import PencilSpec.Algorithm.Collectives
 
