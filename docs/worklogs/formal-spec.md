@@ -349,5 +349,82 @@
   lengths, opaque payloads, and synchronous rendezvous. The model treats
   each blocking collective as a joint action. It does not verify arbitrary
   rank counts, MPI progress, process loss, or communicator corruption.
-- **Non-required CI**: `.github/workflows/formal-spec.yml` does not trigger
-  on Rust-only PRs and is not a required check in the `main` ruleset.
+- **Non-required CI**: `.github/workflows/formal-spec.yml` triggers on
+  `spec/**`, `crates/pencil-array/src/scalar_kernel.rs`, and the workflow file
+  itself (plus `workflow_dispatch`), and is not a required check in the `main`
+  ruleset.
+
+## Phase 1: Three-Layer `Spec < Algorithm < Impl` Reorganization (#292, PR #293)
+
+- **Relocation and three-layer split**: Relocated the Lean 4 project from
+  `spec/` root to `spec/lean/` alongside `spec/tla/`. Reorganized both Lean 4
+  and TLA+ into three dependency-ordered layers (`Spec < Algorithm < Impl`),
+  enforced mechanically on actual import and `EXTENDS`/`INSTANCE` graphs.
+- **First-principles `Spec/` contracts (Lean 4)**: Kept pure transform math in
+  `Spec/Fft.lean` and `Spec/R2cNd.lean`, and added implementation-independent
+  contracts in `Spec/Distribution.lean`, `Spec/Remap.lean`,
+  `Spec/Transpose.lean`, `Spec/Collectives.lean`, and `Spec/FftApi.lean`.
+  Relocated all 11 existing implementation-shaped modules into `Algorithm/`
+  with zero theorem loss and added refinement theorems into `Spec/`.
+- **Lean auditors and two-sided soundness checks**: Added comment-aware
+  `spec/lean/audit_layers.py`, `CoreM` module-import, namespace, source-range,
+  and standard-axiom (`{propext, Classical.choice, Quot.sound}`) auditing in
+  `spec/lean/verify_lean.sh`, isolated layer/namespace/`sorry` mutation suites
+  in `spec/lean/test_layer_audit.sh`, and 13 two-sided `Spec` witness and
+  counterexample checks in `spec/lean/test_spec_soundness.sh`.
+- **TLA+ three-layer split and SANY-backed audit**: Split `spec/tla/` into
+  `Spec/` safety-only contracts (`CollectiveOperationContract.tla` and
+  `P2pTransposeContract.tla`), reserved `Algorithm/`, and `Impl/` models
+  (`CollectiveProtocol.tla` and `P2pOverlapProtocol.tla`) refining `Spec/` via
+  `PROPERTIES AbstractSpec`. Added SANY-backed `spec/tla/audit_tla_layers.py`
+  (20 self-tests), 4 reachability witnesses (TLC exit 12), and 11
+  `AbstractSpec`-breaking mutations (TLC exit 13) in `spec/tla/verify_tla.sh`
+  using pinned `tla2tools.jar` `v1.7.4`.
+- **Phase 1 verification (`bc38ce3`, merged to `dev` in `1e8f11b`)**:
+  `verify_lean.sh` verified 1,903 declarations across 19 modules (22 layer
+  audit cases, 13 soundness checks, standard axioms only); `verify_tla.sh`
+  passed all 8 positive configs, 4 reachability witnesses, and 11 mutations.
+
+## Phase 2: Aeneas Rust-to-Lean Extraction and Refinement (#294)
+
+- **Zero-dependency Rust scalar kernel (`crates/pencil-array/src/scalar_kernel.rs`)**:
+  Extracted `partition_range_bounds`, `rem_euclid_pos`,
+  `affine_coordinate_axis`, and `partition_owner` into a private standalone
+  module with no external crate imports and no `#[cfg]` divergence. Wired
+  `geometry::partition_range`, `spatial_remap::affine_coordinate`, and
+  `spatial_remap::partition_owner` to call `scalar_kernel` directly so the
+  compiled Rust kernels and extracted Lean definitions are identical. Using
+  primitive `%` and `+` in `rem_euclid_pos` plus lossless `usize` to `i128`
+  casts eliminates unmodeled stdlib axioms (`TryFrom` and `i128::rem_euclid`)
+  from the Aeneas output.
+- **Toolchain alignment and single Lake project**: Aligned
+  `spec/lean/lean-toolchain` and `mathlib` from `v4.37.0-rc2` to stable
+  `v4.36.0` (updating two `Complex.exp_natCast_mul` references to
+  `Complex.exp_nat_mul` in `Spec/Fft.lean` and `Spec/R2cNd.lean`) to match the
+  pinned `AeneasVerif/aeneas` Lean runtime
+  (`b89ab1eb38812ae8d668fae9974bbb92ca3eb37f`, `subDir = "backends/lean"`,
+  prebuilt release oleans).
+- **Local-only extraction with CI anti-drift enforcement**: Added
+  `spec/lean/extract_aeneas.sh` (using pinned `charon` and `aeneas`, with
+  relative-path normalization and `--check` mode) to generate
+  `PencilSpec/Impl/ScalarKernel.lean` and `PencilSpec/Impl/ScalarKernel.sha256`.
+  CI never installs Charon or Aeneas binaries; instead `verify_lean.sh` checks
+  `ScalarKernel.sha256` against both `crates/pencil-array/src/scalar_kernel.rs`
+  and `ScalarKernel.lean`, and `.github/workflows/formal-spec.yml` triggers on
+  `crates/pencil-array/src/scalar_kernel.rs`. Updated `verify_lean.sh` and
+  `test_layer_audit.sh` (25 cases) to accept Aeneas's root-level
+  `Aeneas.Std.Discriminant` instances strictly in `Impl/` for types declared in
+  the same module, rejecting all forged instances.
+- **End-to-end refinement proofs (`PencilSpec/Impl/ScalarKernelRefinement.lean`)**:
+  Proved panic-freedom, overflow-freedom across all supported `usize` widths
+  (`<= 64` bits) and all `i128` offsets, error completeness, and exact
+  equivalence of all four extracted Rust functions with
+  `Algorithm.ArrayLayout` and `Algorithm.SpatialRemap`, refining
+  `Spec.Distribution` (`Partition1D`, `PublicFloorRule`, `Balanced`, unique
+  owner) and `Spec.Remap` (`affineAxis`).
+- **Narrowed trust boundary**: The four scalar/index kernels in
+  `crates/pencil-array/src/scalar_kernel.rs` are now mechanically linked from
+  Rust to `Spec/` (trusting Charon/Aeneas translation semantics and the
+  `ScalarKernel.sha256` check). Higher-level Rust orchestration, error mapping,
+  MPI runtime behavior, and floating-point arithmetic remain outside the formal
+  proof boundary as documented in [`spec/README.md`](../../spec/README.md).
