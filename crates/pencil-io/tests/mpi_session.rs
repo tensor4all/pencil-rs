@@ -435,6 +435,16 @@ fn mpi_file_session_lifecycle_and_collective_errors() {
         });
         world.barrier();
     };
+    let header_rejected = |opened: Result<MpiFileSession<'_>, MpiSessionError>| match opened {
+        Ok(mut session) => {
+            let _ = session.close();
+            false
+        }
+        Err(MpiSessionError::Named(NamedIoError::Io(IoError::InvalidFile {
+            reason: "named container header",
+        }))) => true,
+        Err(_) => false,
+    };
     for (index, magic) in [b"PIONAM01", b"PIONAM02", b"PIONAM03"]
         .into_iter()
         .enumerate()
@@ -442,32 +452,9 @@ fn mpi_file_session_lifecycle_and_collective_errors() {
         let mut bytes = header_image.clone();
         bytes[..8].copy_from_slice(magic);
         install_header(&bytes);
-        let read_open = match MpiFileSession::open_read(comm, &header_path, &options) {
-            Ok(mut session) => {
-                let _ = session.close();
-                false
-            }
-            Err(MpiSessionError::Named(error)) => matches!(
-                error,
-                NamedIoError::Io(IoError::InvalidFile {
-                    reason: "named container header"
-                })
-            ),
-            Err(_) => false,
-        };
-        let append_open = match MpiFileSession::open_append(comm, &header_path, &options) {
-            Ok(mut session) => {
-                let _ = session.close();
-                false
-            }
-            Err(MpiSessionError::Named(error)) => matches!(
-                error,
-                NamedIoError::Io(IoError::InvalidFile {
-                    reason: "named container header"
-                })
-            ),
-            Err(_) => false,
-        };
+        let read_open = header_rejected(MpiFileSession::open_read(comm, &header_path, &options));
+        let append_open =
+            header_rejected(MpiFileSession::open_append(comm, &header_path, &options));
         assert!(
             all_ranks_ok(&world, read_open),
             "old container magic {} open_read",
@@ -483,32 +470,9 @@ fn mpi_file_session_lifecycle_and_collective_errors() {
         let mut bytes = header_image.clone();
         bytes[8..16].copy_from_slice(&version.to_le_bytes());
         install_header(&bytes);
-        let read_open = match MpiFileSession::open_read(comm, &header_path, &options) {
-            Ok(mut session) => {
-                let _ = session.close();
-                false
-            }
-            Err(MpiSessionError::Named(error)) => matches!(
-                error,
-                NamedIoError::Io(IoError::InvalidFile {
-                    reason: "named container header"
-                })
-            ),
-            Err(_) => false,
-        };
-        let append_open = match MpiFileSession::open_append(comm, &header_path, &options) {
-            Ok(mut session) => {
-                let _ = session.close();
-                false
-            }
-            Err(MpiSessionError::Named(error)) => matches!(
-                error,
-                NamedIoError::Io(IoError::InvalidFile {
-                    reason: "named container header"
-                })
-            ),
-            Err(_) => false,
-        };
+        let read_open = header_rejected(MpiFileSession::open_read(comm, &header_path, &options));
+        let append_open =
+            header_rejected(MpiFileSession::open_append(comm, &header_path, &options));
         assert!(
             all_ranks_ok(&world, read_open),
             "old container version {version} open_read"

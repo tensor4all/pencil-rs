@@ -558,52 +558,14 @@ fn parallel_hdf5_v4_geometry(
         return Err(format!("v4 catalog: {catalog:?}"));
     }
 
-    let reader_topology =
-        MpiTopology::<3>::new(world, [size, 1, 1]).map_err(|error| error.to_string());
-    let reader_prepared = (|| -> Result<PencilArray<i32, 3, 3>, String> {
-        let reader_topology = reader_topology
-            .as_ref()
-            .map_err(|error| error.to_string())?;
-        let reader_pencil = Pencil::<3, 3>::new_permuted(
-            reader_topology.clone(),
-            [2, 3, 5],
-            [0, 1, 2],
-            AxisPermutation::new([1, 2, 0]).map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
-        let extra = ExtraShape::new([4, 7]).map_err(|error| error.to_string())?;
-        PencilArray::from_elem(reader_pencil, extra, -1).map_err(|error| error.to_string())
-    })();
-    if !all_ranks(world, reader_prepared.is_ok()) {
-        return Err(match reader_prepared {
-            Ok(_) => "peer v4 reader preparation failed".to_owned(),
-            Err(error) => error,
-        });
-    }
-    let mut destination = reader_prepared?;
-    let read = read_hdf5(&path, destination.view_mut());
-    let mut values_ok = read.is_ok();
-    if values_ok {
-        let ranges = destination.pencil().local_ranges().clone();
-        for e0 in 0..4 {
-            for e1 in 0..7 {
-                for z in 0..ranges[2].len() {
-                    for y in 0..ranges[1].len() {
-                        for x in 0..ranges[0].len() {
-                            let global_x = ranges[0].start + x;
-                            let global_y = ranges[1].start + y;
-                            let global_z = ranges[2].start + z;
-                            values_ok &= destination.view().get_local(&[e0, e1], [x, y, z])
-                                == Some(&hdf5_v4::tag_n3(e0, e1, global_x, global_y, global_z));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if !all_ranks(world, values_ok) {
-        return Err("v4 reader coordinates".to_owned());
-    }
+    read_v4_geometry(
+        world,
+        &path,
+        size,
+        -1,
+        "peer v4 reader preparation failed",
+        "v4 reader coordinates",
+    )?;
 
     let mut serial = vec![-1i32; 4 * 7 * 2 * 3 * 5];
     root_status(world, || {
@@ -646,10 +608,29 @@ fn parallel_hdf5_v4_geometry(
             .map_err(|error| error.to_string())
     });
     world.barrier();
-    let serial_topology =
+    read_v4_geometry(
+        world,
+        &serial_path,
+        size,
+        -2,
+        "peer serial reader preparation failed",
+        "serial-to-parallel reader coordinates",
+    )?;
+    Ok(None)
+}
+
+fn read_v4_geometry<C: CommunicatorCollectives>(
+    world: &C,
+    path: &Path,
+    size: usize,
+    fill: i32,
+    peer_prep_error: &str,
+    coord_error: &str,
+) -> Result<(), String> {
+    let reader_topology =
         MpiTopology::<3>::new(world, [size, 1, 1]).map_err(|error| error.to_string());
-    let serial_prepared = (|| -> Result<PencilArray<i32, 3, 3>, String> {
-        let reader_topology = serial_topology
+    let reader_prepared = (|| -> Result<PencilArray<i32, 3, 3>, String> {
+        let reader_topology = reader_topology
             .as_ref()
             .map_err(|error| error.to_string())?;
         let reader_pencil = Pencil::<3, 3>::new_permuted(
@@ -660,19 +641,19 @@ fn parallel_hdf5_v4_geometry(
         )
         .map_err(|error| error.to_string())?;
         let extra = ExtraShape::new([4, 7]).map_err(|error| error.to_string())?;
-        PencilArray::from_elem(reader_pencil, extra, -2).map_err(|error| error.to_string())
+        PencilArray::from_elem(reader_pencil, extra, fill).map_err(|error| error.to_string())
     })();
-    if !all_ranks(world, serial_prepared.is_ok()) {
-        return Err(match serial_prepared {
-            Ok(_) => "peer serial reader preparation failed".to_owned(),
+    if !all_ranks(world, reader_prepared.is_ok()) {
+        return Err(match reader_prepared {
+            Ok(_) => peer_prep_error.to_owned(),
             Err(error) => error,
         });
     }
-    let mut serial_destination = serial_prepared?;
-    let serial_read = read_hdf5(&serial_path, serial_destination.view_mut());
-    let mut serial_ok = serial_read.is_ok();
-    if serial_ok {
-        let ranges = serial_destination.pencil().local_ranges().clone();
+    let mut destination = reader_prepared?;
+    let read = read_hdf5(path, destination.view_mut());
+    let mut values_ok = read.is_ok();
+    if values_ok {
+        let ranges = destination.pencil().local_ranges().clone();
         for e0 in 0..4 {
             for e1 in 0..7 {
                 for z in 0..ranges[2].len() {
@@ -681,7 +662,7 @@ fn parallel_hdf5_v4_geometry(
                             let global_x = ranges[0].start + x;
                             let global_y = ranges[1].start + y;
                             let global_z = ranges[2].start + z;
-                            serial_ok &= serial_destination.view().get_local(&[e0, e1], [x, y, z])
+                            values_ok &= destination.view().get_local(&[e0, e1], [x, y, z])
                                 == Some(&hdf5_v4::tag_n3(e0, e1, global_x, global_y, global_z));
                         }
                     }
@@ -689,10 +670,10 @@ fn parallel_hdf5_v4_geometry(
             }
         }
     }
-    if !all_ranks(world, serial_ok) {
-        return Err("serial-to-parallel reader coordinates".to_owned());
+    if !all_ranks(world, values_ok) {
+        return Err(coord_error.to_owned());
     }
-    Ok(None)
+    Ok(())
 }
 
 #[test]
