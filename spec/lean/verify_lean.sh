@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CDPATH='' cd -- "$(dirname -- "$0")"
+
+python3 -B audit_layers.py PencilSpec
+
+echo "Building PencilSpec..."
+BUILD_LOG="$(mktemp "${TMPDIR:-/tmp}/pencil-lean-build.XXXXXX")"
+trap 'rm -f -- "$BUILD_LOG"' EXIT
+lake build 2>&1 | tee "$BUILD_LOG"
+if grep -Eq "declaration uses ['\`]sorry['\`]" "$BUILD_LOG"; then
+  echo "error: Lean build reported declaration uses sorry" >&2
+  exit 1
+fi
+
+if [[ "${SKIP_LAYER_MUTATIONS:-0}" != 1 ]]; then
+  bash test_layer_audit.sh
+  bash test_spec_soundness.sh
+fi
+
+# Plain identifier paths only, so each maps to exactly one Lean module name.
+# NUL-separated so a newline inside a file name cannot split one path into two.
+EXPECTED_PATHS=""
+while IFS= read -r -d '' path; do
+  path=${path#./}
+  if [[ ! "$path" =~ ^[A-Za-z_][A-Za-z0-9_]*(/[A-Za-z_][A-Za-z0-9_]*)*\.lean$ ]]; then
+    echo "error: Lean source path is not a plain identifier path: $path" >&2
+    exit 1
+  fi
+  EXPECTED_PATHS+="$path"$'\n'
+done < <(find . -path './.lake' -prune -o -name '*.lean' -print0)
+wait "$!"
+
+echo "Auditing every declaration and module import edge in PencilSpec..."
+EXPECTED_PATHS="$EXPECTED_PATHS" lake env lean --stdin <<'LEAN'
+import PencilSpec
+import Lean
+
+open Lean
+
+-- `sorry` shows up as `sorryAx` and `native_decide` adds its own axiom, so
+-- allowing only the three standard axioms also rejects both.
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let allowed : Std.HashSet Name :=
+    Std.HashSet.ofList [``propext, ``Classical.choice, ``Quot.sound]
+  let expected := ((← IO.getEnv "EXPECTED_PATHS").getD "").splitOn "\n" |>.filter (!·.isEmpty)
+  let mut audited : Std.HashSet String := {}
+  let mut checked : Nat := 0
+  let mut layers : Std.HashMap Name Nat := {}
+  let mut importsByModule : Std.HashMap Name (Array Name) := {}
+
+  let isDigits (s : String.Slice) : Bool :=
+    !s.isEmpty && s.toString.all Char.isDigit
+
+  let isAutoAuxSuffix (s : String) : Bool :=
+    s == "eq_def" || s == "congr_simp" || s == "splitter" ||
+    s == "_arg_pusher" || s == "_sunfold" ||
+    (s.startsWith "eq_" && isDigits (s.drop 3)) ||
+    (s.startsWith "congr_eq_" && isDigits (s.drop 9)) ||
+    (s.startsWith "match_" && isDigits (s.drop 6)) ||
+    (s.startsWith "_sparseCasesOn_" && isDigits (s.drop 15))
+
+  let isEqLemmaName (n : Name) : Bool :=
+    match n with
+    | .str _ seg =>
+      seg == "eq_def" || seg == "congr_simp" || seg == "else_eq" ||
+      (seg.startsWith "eq_" && isDigits (seg.drop 3)) ||
+      (seg.startsWith "congr_eq_" && isDigits (seg.drop 9))
+    | _ => false
+
+  let rec isEqConclusion (e : Expr) : Bool :=
+    match e with
+    | .forallE _ _ body _ => isEqConclusion body
+    | .letE _ _ _ body _ => isEqConclusion body
+    | _ => e.isAppOf ``Eq || e.isAppOf ``HEq
+
+  let stripAutoAuxBase (n : Name) : Option Name :=
+    let rec go (cur : Name) (strippedAny : Bool) : Option Name :=
+      match cur with
+      | .str (.str gp pseg) "else_eq" =>
+        if pseg.startsWith "_sparseCasesOn_" && isDigits (pseg.drop 15) then
+          go gp true
+        else
+          none
+      | .str parent seg =>
+        if isAutoAuxSuffix seg then
+          go parent true
+        else if strippedAny then
+          some cur
+        else
+          none
+      | _ => none
+    go n false
+
+  for modIdx in [:env.header.moduleNames.size] do
+    let modName := env.header.moduleNames[modIdx]!
+    let modData := env.header.moduleData[modIdx]!
+    if modName == `PencilSpec || (`PencilSpec).isPrefixOf modName then
+      audited := audited.insert ("/".intercalate (modName.components.map Name.toString) ++ ".lean")
+      let components := modName.toString.splitOn "."
+      if components.length > 1 then
+        let layer := components.drop 1 |>.headD ""
+        let rank := match layer with
+          | "Spec" => some 0
+          | "Algorithm" => some 1
+          | "Impl" => some 2
+          | _ => none
+        if let some rank := rank then
+          layers := layers.insert modName rank
+        else
+          throwError "out-of-layer Lean module namespace: {modName}"
+      importsByModule := importsByModule.insert modName (modData.imports.map (·.module))
+      for info in modData.constants do
+        let name := info.name
+        let userName := Lean.privateToUserName name
+        let underSelf := modName.isPrefixOf userName
+        let kindOk :=
+          if isEqLemmaName userName then
+            match info with
+            | .thmInfo v => isEqConclusion v.type
+            | _ => false
+          else
+            true
+        let hasNoSourceRange := (← findDeclarationRanges? name).isNone
+        let isValidImportedAux :=
+          hasNoSourceRange &&
+          kindOk &&
+          match stripAutoAuxBase userName with
+          | some base =>
+            match env.getModuleIdxFor? base with
+            | some baseIdx => baseIdx != modIdx
+            | none => false
+          | none => false
+        if !underSelf && !isValidImportedAux then
+          throwError "declaration outside module namespace in {modName}: {userName}"
+        if let .axiomInfo _ := info then
+          throwError "custom axiom in {modName}: {name}"
+        for ax in ← collectAxioms name do
+          if !allowed.contains ax then
+            throwError "{name} in {modName} depends on nonstandard axiom {ax}"
+        checked := checked + 1
+
+  for path in expected do
+    if !audited.contains path then
+      throwError "{path} is not imported by PencilSpec.lean, so it was not audited"
+  if expected.isEmpty || checked == 0 then
+    throwError "nothing to audit"
+
+  for selectedRank in [0, 1, 2] do
+    for (start, startRank) in layers.toList do
+      if startRank == selectedRank then
+        let mut pending : Array (Name × Array Name) := #[(start, #[start])]
+        let mut visited : Std.HashSet Name := {}
+        let mut firstReverse : Option (Array Name) := none
+        while !pending.isEmpty do
+          let (current, path) := pending[0]!
+          pending := pending.extract 1 pending.size
+          if !visited.contains current then
+            visited := visited.insert current
+            for imported in importsByModule[current]!.toList do
+              if let some importedRank := layers[imported]? then
+                let chain := " -> ".intercalate ((path.push imported).toList.map Name.toString)
+                if importedRank > startRank then
+                  if startRank == 0 && importedRank == 2 then
+                    throwError "transitive Spec-to-Impl dependency: {chain}"
+                  if firstReverse.isNone then
+                    firstReverse := some (path.push imported)
+                if !visited.contains imported then
+                  pending := pending.push (imported, path.push imported)
+        if let some path := firstReverse then
+          let chain := " -> ".intercalate (path.toList.map Name.toString)
+          throwError "transitive reverse layer dependency: {chain}"
+
+  IO.println s!"Verified {checked} declarations across {audited.size} modules; moduleData imports obey Spec < Algorithm < Impl and only propext, Classical.choice and Quot.sound."
+LEAN
