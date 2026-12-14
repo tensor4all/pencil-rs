@@ -143,20 +143,7 @@ fn run_2d_success<T>(
 ) where
     T: mpi::datatype::Equivalence + Copy + Clone + PartialEq + Debug,
 {
-    let source_pencil = Pencil::<2, 1>::new_permuted(
-        Arc::clone(topology),
-        [7, 9],
-        [0],
-        AxisPermutation::new([0, 1]).unwrap(),
-    )
-    .unwrap();
-    let destination_pencil = Pencil::<2, 1>::new_permuted(
-        Arc::clone(topology),
-        [7, 9],
-        [1],
-        AxisPermutation::new([1, 0]).unwrap(),
-    )
-    .unwrap();
+    let [source_pencil, destination_pencil] = permuted_2d_pair(topology);
     let extra = ExtraShape::new([2, 3]).unwrap();
     let source = fill_2d(Arc::clone(&source_pencil), extra.clone(), zero, value);
     let source_before = source.as_slice().to_vec();
@@ -166,10 +153,7 @@ fn run_2d_success<T>(
         AllToAllvTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
             .unwrap();
     let requirements = plan.workspace_requirements(&extra).unwrap();
-    let mut workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![zero; requirements.send_len],
-        vec![zero; requirements.receive_len],
-    );
+    let mut workspace = workspace_from(requirements, zero);
     plan.execute_views(source.view(), destination.view_mut(), &mut workspace)
         .unwrap();
     assert_eq!(source.as_slice(), source_before.as_slice());
@@ -179,10 +163,7 @@ fn run_2d_success<T>(
         AllToAllvTransposePlan::new(Arc::clone(&destination_pencil), Arc::clone(&source_pencil))
             .unwrap();
     let reverse_requirements = reverse.workspace_requirements(&extra).unwrap();
-    let mut reverse_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![zero; reverse_requirements.send_len],
-        vec![zero; reverse_requirements.receive_len],
-    );
+    let mut reverse_workspace = workspace_from(reverse_requirements, zero);
     let mut roundtrip =
         PencilArray::from_elem(Arc::clone(&source_pencil), extra.clone(), zero).unwrap();
     reverse
@@ -202,20 +183,7 @@ fn run_2d_point_to_point_success<T>(
 ) where
     T: mpi::datatype::Equivalence + Copy + Clone + PartialEq + Debug,
 {
-    let source_pencil = Pencil::<2, 1>::new_permuted(
-        Arc::clone(topology),
-        [7, 9],
-        [0],
-        AxisPermutation::new([0, 1]).unwrap(),
-    )
-    .unwrap();
-    let destination_pencil = Pencil::<2, 1>::new_permuted(
-        Arc::clone(topology),
-        [7, 9],
-        [1],
-        AxisPermutation::new([1, 0]).unwrap(),
-    )
-    .unwrap();
+    let [source_pencil, destination_pencil] = permuted_2d_pair(topology);
     let extra = ExtraShape::new([2, 3]).unwrap();
     let source = fill_2d(Arc::clone(&source_pencil), extra.clone(), zero, value);
     let source_before = source.as_slice().to_vec();
@@ -230,34 +198,15 @@ fn run_2d_point_to_point_success<T>(
     let p2p_requirements = p2p_plan.workspace_requirements(&extra).unwrap();
     assert_eq!(all_requirements, p2p_requirements);
 
-    let mut all_destination =
-        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), zero).unwrap();
-    let mut p2p_destination =
-        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), zero).unwrap();
-    let mut all_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![zero; all_requirements.send_len],
-        vec![zero; all_requirements.receive_len],
+    let [all_destination, p2p_destination] = execute_both_plans(
+        &all_plan,
+        &p2p_plan,
+        &source,
+        (&destination_pencil, &extra),
+        [all_requirements, p2p_requirements],
+        (zero, zero),
     );
-    let mut p2p_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![zero; p2p_requirements.send_len],
-        vec![zero; p2p_requirements.receive_len],
-    );
-    all_plan
-        .execute_views(
-            source.view(),
-            all_destination.view_mut(),
-            &mut all_workspace,
-        )
-        .unwrap();
-    p2p_plan
-        .execute_views(
-            source.view(),
-            p2p_destination.view_mut(),
-            &mut p2p_workspace,
-        )
-        .unwrap();
     assert_eq!(source.as_slice(), source_before.as_slice());
-    assert_eq!(p2p_destination.as_slice(), all_destination.as_slice());
     check_2d(&p2p_destination, value);
 
     let mut p2p_in_place = many_from_source_2d(
@@ -271,62 +220,18 @@ fn run_2d_point_to_point_success<T>(
         PointToPointTransposePlan::new(Arc::clone(&destination_pencil), Arc::clone(&source_pencil))
             .unwrap();
     let reverse_requirements = reverse.workspace_requirements(&extra).unwrap();
-    let mut p2p_in_place_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![zero; p2p_requirements.send_len.max(reverse_requirements.send_len)],
-        vec![
-            zero;
-            p2p_requirements
-                .receive_len
-                .max(reverse_requirements.receive_len)
-        ],
+    let mut p2p_in_place_workspace = max_workspace(p2p_requirements, reverse_requirements, zero);
+    check_forward_reverse_forward(
+        &p2p_plan,
+        &reverse,
+        &mut p2p_in_place,
+        &mut p2p_in_place_workspace,
+        source_pencil.as_ref(),
+        destination_pencil.as_ref(),
+        (&source_before, all_destination.as_slice()),
     );
 
-    // Reuse this same array and max-sized workspace in both directions, then
-    // run the forward operation again and compare each physical buffer.
-    p2p_plan
-        .execute_in_place(&mut p2p_in_place, &mut p2p_in_place_workspace)
-        .unwrap();
-    assert!(
-        p2p_in_place
-            .active_pencil()
-            .unwrap()
-            .same_layout(destination_pencil.as_ref())
-    );
-    assert_eq!(
-        p2p_in_place.active_view().unwrap().as_slice(),
-        all_destination.as_slice()
-    );
-    reverse
-        .execute_in_place(&mut p2p_in_place, &mut p2p_in_place_workspace)
-        .unwrap();
-    assert!(
-        p2p_in_place
-            .active_pencil()
-            .unwrap()
-            .same_layout(source_pencil.as_ref())
-    );
-    assert_eq!(
-        p2p_in_place.active_view().unwrap().as_slice(),
-        source_before.as_slice()
-    );
-    p2p_plan
-        .execute_in_place(&mut p2p_in_place, &mut p2p_in_place_workspace)
-        .unwrap();
-    assert!(
-        p2p_in_place
-            .active_pencil()
-            .unwrap()
-            .same_layout(destination_pencil.as_ref())
-    );
-    assert_eq!(
-        p2p_in_place.active_view().unwrap().as_slice(),
-        all_destination.as_slice()
-    );
-
-    let mut reverse_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![zero; reverse_requirements.send_len],
-        vec![zero; reverse_requirements.receive_len],
-    );
+    let mut reverse_workspace = workspace_from(reverse_requirements, zero);
     let mut roundtrip =
         PencilArray::from_elem(Arc::clone(&source_pencil), extra.clone(), zero).unwrap();
     reverse
@@ -375,34 +280,15 @@ fn run_2d_point_to_point_empty_success(topology: &Arc<MpiTopology<1>>) {
             }
         }
     }
-    let mut all_destination =
-        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), u64::MAX).unwrap();
-    let mut p2p_destination =
-        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), u64::MAX).unwrap();
-    let mut all_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; all_requirements.send_len],
-        vec![0_u64; all_requirements.receive_len],
+    let [all_destination, p2p_destination] = execute_both_plans(
+        &all_plan,
+        &p2p_plan,
+        &source,
+        (&destination_pencil, &extra),
+        [all_requirements, p2p_requirements],
+        (u64::MAX, 0_u64),
     );
-    let mut p2p_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; p2p_requirements.send_len],
-        vec![0_u64; p2p_requirements.receive_len],
-    );
-    all_plan
-        .execute_views(
-            source.view(),
-            all_destination.view_mut(),
-            &mut all_workspace,
-        )
-        .unwrap();
-    p2p_plan
-        .execute_views(
-            source.view(),
-            p2p_destination.view_mut(),
-            &mut p2p_workspace,
-        )
-        .unwrap();
     assert_eq!(source.as_slice(), source_before.as_slice());
-    assert_eq!(p2p_destination.as_slice(), all_destination.as_slice());
     for x in 0..destination_pencil.local_shape_logical()[0] {
         for y in 0..destination_pencil.local_shape_logical()[1] {
             let global = [
@@ -427,64 +313,18 @@ fn run_2d_point_to_point_empty_success(topology: &Arc<MpiTopology<1>>) {
         PointToPointTransposePlan::new(Arc::clone(&destination_pencil), Arc::clone(&source_pencil))
             .unwrap();
     let reverse_requirements = reverse.workspace_requirements(&extra).unwrap();
-    let mut p2p_in_place_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; p2p_requirements.send_len.max(reverse_requirements.send_len)],
-        vec![
-            0_u64;
-            p2p_requirements
-                .receive_len
-                .max(reverse_requirements.receive_len)
-        ],
-    );
-    p2p_plan
-        .execute_in_place(&mut p2p_in_place, &mut p2p_in_place_workspace)
-        .unwrap();
-    assert!(
-        p2p_in_place
-            .active_pencil()
-            .unwrap()
-            .same_layout(destination_pencil.as_ref())
-    );
-    assert_eq!(
-        p2p_in_place.active_view().unwrap().as_slice(),
-        all_destination.as_slice()
-    );
-    reverse
-        .execute_in_place(&mut p2p_in_place, &mut p2p_in_place_workspace)
-        .unwrap();
-    assert!(
-        p2p_in_place
-            .active_pencil()
-            .unwrap()
-            .same_layout(source_pencil.as_ref())
-    );
-    assert_eq!(
-        p2p_in_place.active_view().unwrap().as_slice(),
-        source_before.as_slice()
-    );
-    p2p_plan
-        .execute_in_place(&mut p2p_in_place, &mut p2p_in_place_workspace)
-        .unwrap();
-    assert!(
-        p2p_in_place
-            .active_pencil()
-            .unwrap()
-            .same_layout(destination_pencil.as_ref())
-    );
-    assert_eq!(
-        p2p_in_place.active_view().unwrap().as_slice(),
-        all_destination.as_slice()
+    let mut p2p_in_place_workspace = max_workspace(p2p_requirements, reverse_requirements, 0_u64);
+    check_forward_reverse_forward(
+        &p2p_plan,
+        &reverse,
+        &mut p2p_in_place,
+        &mut p2p_in_place_workspace,
+        source_pencil.as_ref(),
+        destination_pencil.as_ref(),
+        (&source_before, all_destination.as_slice()),
     );
 
-    let mut reusable_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; p2p_requirements.send_len.max(reverse_requirements.send_len)],
-        vec![
-            0_u64;
-            p2p_requirements
-                .receive_len
-                .max(reverse_requirements.receive_len)
-        ],
-    );
+    let mut reusable_workspace = max_workspace(p2p_requirements, reverse_requirements, 0_u64);
     let mut roundtrip =
         PencilArray::from_elem(Arc::clone(&source_pencil), extra.clone(), 0_u64).unwrap();
     reverse
@@ -592,41 +432,14 @@ fn run_point_to_point_large_payload(topology: &Arc<MpiTopology<1>>) {
         .workspace_requirements(&ExtraShape::scalar())
         .unwrap();
     assert_eq!(all_requirements, p2p_requirements);
-    let mut all_destination = PencilArray::from_elem(
-        Arc::clone(&destination_pencil),
-        ExtraShape::scalar(),
-        u64::MAX,
-    )
-    .unwrap();
-    let mut p2p_destination = PencilArray::from_elem(
-        Arc::clone(&destination_pencil),
-        ExtraShape::scalar(),
-        u64::MAX,
-    )
-    .unwrap();
-    let mut all_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; all_requirements.send_len],
-        vec![0_u64; all_requirements.receive_len],
+    let [all_destination, p2p_destination] = execute_both_plans(
+        &all_plan,
+        &p2p_plan,
+        &source,
+        (&destination_pencil, &ExtraShape::scalar()),
+        [all_requirements, p2p_requirements],
+        (u64::MAX, 0_u64),
     );
-    let mut p2p_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; p2p_requirements.send_len],
-        vec![0_u64; p2p_requirements.receive_len],
-    );
-    all_plan
-        .execute_views(
-            source.view(),
-            all_destination.view_mut(),
-            &mut all_workspace,
-        )
-        .unwrap();
-    p2p_plan
-        .execute_views(
-            source.view(),
-            p2p_destination.view_mut(),
-            &mut p2p_workspace,
-        )
-        .unwrap();
-    assert_eq!(p2p_destination.as_slice(), all_destination.as_slice());
     let destination_shape = destination_pencil.local_shape_logical();
     for x in 0..destination_shape[0] {
         for y in 0..destination_shape[1] {
@@ -656,10 +469,7 @@ fn run_point_to_point_large_payload(topology: &Arc<MpiTopology<1>>) {
         .unwrap()
         .as_mut_slice()
         .copy_from_slice(source.as_slice());
-    let mut p2p_in_place_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; p2p_requirements.send_len],
-        vec![0_u64; p2p_requirements.receive_len],
-    );
+    let mut p2p_in_place_workspace = workspace_from(p2p_requirements, 0_u64);
     p2p_plan
         .execute_in_place(&mut p2p_in_place, &mut p2p_in_place_workspace)
         .unwrap();
@@ -696,12 +506,7 @@ fn run_point_to_point_preflight_failures(topology: &Arc<MpiTopology<1>>) {
     let requirements = plan.workspace_requirements(&extra).unwrap();
     let rank = usize::try_from(topology.rank()).unwrap();
     let size = topology.size();
-    let full_workspace = || {
-        AllToAllvTransposeWorkspace::from_vecs(
-            vec![0_u64; requirements.send_len],
-            vec![0_u64; requirements.receive_len],
-        )
-    };
+    let full_workspace = || workspace_from(requirements, 0_u64);
 
     // A rank-zero send shortage is agreed before pack or request creation.
     let mut destination =
@@ -781,10 +586,7 @@ fn run_point_to_point_preflight_failures(topology: &Arc<MpiTopology<1>>) {
     .unwrap();
     let local_before = local_destination.as_slice().to_vec();
     let local_requirements = plan.workspace_requirements(&local_extra).unwrap();
-    let mut local_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; local_requirements.send_len],
-        vec![0_u64; local_requirements.receive_len],
-    );
+    let mut local_workspace = workspace_from(local_requirements, 0_u64);
     let result = plan.execute_views(
         local_source.view(),
         local_destination.view_mut(),
@@ -814,10 +616,7 @@ fn run_point_to_point_preflight_failures(topology: &Arc<MpiTopology<1>>) {
     .unwrap();
     let rank_local_before = rank_local_destination.as_slice().to_vec();
     let rank_local_requirements = plan.workspace_requirements(&rank_local_extra).unwrap();
-    let mut rank_local_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; rank_local_requirements.send_len],
-        vec![0_u64; rank_local_requirements.receive_len],
-    );
+    let mut rank_local_workspace = workspace_from(rank_local_requirements, 0_u64);
     let result = plan.execute_views(
         rank_local_source.view(),
         rank_local_destination.view_mut(),
@@ -842,15 +641,7 @@ fn run_point_to_point_preflight_failures(topology: &Arc<MpiTopology<1>>) {
     let direction_before = direction_destination.as_slice().to_vec();
     // This sufficiently sized workspace is used for the direction mismatch
     // and retained for the final successful execution below.
-    let mut reusable_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; requirements.send_len.max(reverse_requirements.send_len)],
-        vec![
-            0_u64;
-            requirements
-                .receive_len
-                .max(reverse_requirements.receive_len)
-        ],
-    );
+    let mut reusable_workspace = max_workspace(requirements, reverse_requirements, 0_u64);
     let result = if rank == 0 {
         reverse.execute_views(
             source.view(),
@@ -910,11 +701,7 @@ fn run_point_to_point_preflight_failures(topology: &Arc<MpiTopology<1>>) {
         AllToAllvTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
             .map(|_| ())
     };
-    if size == 1 {
-        assert!(mixed_new.is_ok());
-    } else {
-        assert!(mixed_new.is_err());
-    }
+    assert_eq!(mixed_new.is_ok(), size == 1);
 
     let all_plan =
         AllToAllvTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
@@ -987,11 +774,7 @@ fn run_point_to_point_preflight_failures(topology: &Arc<MpiTopology<1>>) {
         let mut workspace = full_workspace();
         plan.execute_views(source.view(), destination.view_mut(), &mut workspace)
     };
-    if size == 1 {
-        assert!(mixed_new_execute.is_ok());
-    } else {
-        assert!(mixed_new_execute.is_err());
-    }
+    assert_eq!(mixed_new_execute.is_ok(), size == 1);
 
     // The original plan and the workspace used by the direction failure remain
     // reusable after every preflight; no new workspace is made for success.
@@ -1042,12 +825,7 @@ fn run_point_to_point_in_place_preflight_failures(topology: &Arc<MpiTopology<1>>
     let size = topology.size();
     // This sentinel differs from every source value and makes accidental pack
     // writes visible even when a later successful call reuses the workspace.
-    let full_workspace = || {
-        AllToAllvTransposeWorkspace::from_vecs(
-            vec![u64::MAX; requirements.send_len],
-            vec![u64::MAX; requirements.receive_len],
-        )
-    };
+    let full_workspace = || workspace_from(requirements, u64::MAX);
     let make_array = || {
         many_from_source_2d(
             Arc::clone(&source_pencil),
@@ -1212,10 +990,7 @@ fn run_point_to_point_in_place_preflight_failures(topology: &Arc<MpiTopology<1>>
     );
     let local_before = local_array.active_view().unwrap().as_slice().to_vec();
     let local_requirements = plan.workspace_requirements(&local_extra).unwrap();
-    let mut local_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![u64::MAX; local_requirements.send_len],
-        vec![u64::MAX; local_requirements.receive_len],
-    );
+    let mut local_workspace = workspace_from(local_requirements, u64::MAX);
     let local_workspace_before = format!("{local_workspace:?}");
     let local_result = plan.execute_in_place(&mut local_array, &mut local_workspace);
     if size == 1 {
@@ -1261,11 +1036,7 @@ fn run_point_to_point_in_place_preflight_failures(topology: &Arc<MpiTopology<1>>
         }
         result
     };
-    if size == 1 {
-        assert!(type_result.is_ok());
-    } else {
-        assert!(type_result.is_err());
-    }
+    assert_eq!(type_result.is_ok(), size == 1);
 
     // A rank-local direction mismatch is rejected before changing state.
     let mut direction = if rank == 0 {
@@ -1280,15 +1051,7 @@ fn run_point_to_point_in_place_preflight_failures(topology: &Arc<MpiTopology<1>>
         make_array()
     };
     let direction_before = direction.active_view().unwrap().as_slice().to_vec();
-    let mut direction_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![u64::MAX; requirements.send_len.max(reverse_requirements.send_len)],
-        vec![
-            u64::MAX;
-            requirements
-                .receive_len
-                .max(reverse_requirements.receive_len)
-        ],
-    );
+    let mut direction_workspace = max_workspace(requirements, reverse_requirements, u64::MAX);
     let direction_workspace_before = format!("{direction_workspace:?}");
     let direction_result = if rank == 0 {
         reverse.execute_in_place(&mut direction, &mut direction_workspace)
@@ -1352,15 +1115,7 @@ fn run_point_to_point_in_place_preflight_failures(topology: &Arc<MpiTopology<1>>
 
     // A preflight failure leaves the same workspace reusable for a later success.
     let mut reusable = make_array();
-    let mut reusable_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![u64::MAX; requirements.send_len.max(reverse_requirements.send_len)],
-        vec![
-            u64::MAX;
-            requirements
-                .receive_len
-                .max(reverse_requirements.receive_len)
-        ],
-    );
+    let mut reusable_workspace = max_workspace(requirements, reverse_requirements, u64::MAX);
     if size == 1 {
         plan.execute_in_place(&mut reusable, &mut reusable_workspace)
             .unwrap();
@@ -1484,36 +1239,17 @@ fn run_3d_point_to_point_success<T>(
     let all_requirements = all_plan.workspace_requirements(&extra).unwrap();
     let p2p_requirements = p2p_plan.workspace_requirements(&extra).unwrap();
     assert_eq!(all_requirements, p2p_requirements);
-    let mut all_destination =
-        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), zero).unwrap();
-    let mut p2p_destination =
-        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), zero).unwrap();
-    let mut all_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![zero; all_requirements.send_len],
-        vec![zero; all_requirements.receive_len],
+    let [all_destination, p2p_destination] = execute_both_plans(
+        &all_plan,
+        &p2p_plan,
+        &source,
+        (&destination_pencil, &extra),
+        [all_requirements, p2p_requirements],
+        (zero, zero),
     );
-    let mut p2p_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![zero; p2p_requirements.send_len],
-        vec![zero; p2p_requirements.receive_len],
-    );
-    all_plan
-        .execute_views(
-            source.view(),
-            all_destination.view_mut(),
-            &mut all_workspace,
-        )
-        .unwrap();
-    p2p_plan
-        .execute_views(
-            source.view(),
-            p2p_destination.view_mut(),
-            &mut p2p_workspace,
-        )
-        .unwrap();
     assert_eq!(source.as_slice(), source_before.as_slice());
     assert_eq!(all_destination.as_slice(), expected.as_slice());
     assert_eq!(p2p_destination.as_slice(), expected.as_slice());
-    assert_eq!(p2p_destination.as_slice(), all_destination.as_slice());
     check_3d(&p2p_destination, value);
 
     let required = source_pencil
@@ -1535,57 +1271,18 @@ fn run_3d_point_to_point_success<T>(
         PointToPointTransposePlan::new(Arc::clone(&destination_pencil), Arc::clone(&source_pencil))
             .unwrap();
     let reverse_requirements = reverse.workspace_requirements(&extra).unwrap();
-    let max_send = p2p_requirements.send_len.max(reverse_requirements.send_len);
-    let max_receive = p2p_requirements
-        .receive_len
-        .max(reverse_requirements.receive_len);
-    let mut p2p_in_place_workspace =
-        AllToAllvTransposeWorkspace::from_vecs(vec![zero; max_send], vec![zero; max_receive]);
-
-    // The same array and max-sized workspace make a forward, reverse, and
-    // forward trip; each assertion observes the active physical buffer.
-    p2p_plan
-        .execute_in_place(&mut p2p_in_place, &mut p2p_in_place_workspace)
-        .unwrap();
-    assert!(
-        p2p_in_place
-            .active_pencil()
-            .unwrap()
-            .same_layout(destination_pencil.as_ref())
-    );
-    assert_eq!(
-        p2p_in_place.active_view().unwrap().as_slice(),
-        expected.as_slice()
-    );
-    reverse
-        .execute_in_place(&mut p2p_in_place, &mut p2p_in_place_workspace)
-        .unwrap();
-    assert!(
-        p2p_in_place
-            .active_pencil()
-            .unwrap()
-            .same_layout(source_pencil.as_ref())
-    );
-    assert_eq!(
-        p2p_in_place.active_view().unwrap().as_slice(),
-        source_before.as_slice()
-    );
-    p2p_plan
-        .execute_in_place(&mut p2p_in_place, &mut p2p_in_place_workspace)
-        .unwrap();
-    assert!(
-        p2p_in_place
-            .active_pencil()
-            .unwrap()
-            .same_layout(destination_pencil.as_ref())
-    );
-    assert_eq!(
-        p2p_in_place.active_view().unwrap().as_slice(),
-        expected.as_slice()
+    let mut p2p_in_place_workspace = max_workspace(p2p_requirements, reverse_requirements, zero);
+    check_forward_reverse_forward(
+        &p2p_plan,
+        &reverse,
+        &mut p2p_in_place,
+        &mut p2p_in_place_workspace,
+        source_pencil.as_ref(),
+        destination_pencil.as_ref(),
+        (&source_before, expected.as_slice()),
     );
 
-    let mut reusable_workspace =
-        AllToAllvTransposeWorkspace::from_vecs(vec![zero; max_send], vec![zero; max_receive]);
+    let mut reusable_workspace = max_workspace(p2p_requirements, reverse_requirements, zero);
     let mut roundtrip =
         PencilArray::from_elem(Arc::clone(&source_pencil), extra.clone(), zero).unwrap();
     reverse
@@ -1630,10 +1327,7 @@ fn run_3d_success(
         AllToAllvTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
             .unwrap();
     let requirements = plan.workspace_requirements(&ExtraShape::scalar()).unwrap();
-    let mut workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; requirements.send_len],
-        vec![0_u64; requirements.receive_len],
-    );
+    let mut workspace = workspace_from(requirements, 0_u64);
     plan.execute_views(source.view(), destination.view_mut(), &mut workspace)
         .unwrap();
     assert_eq!(source.as_slice(), source_before.as_slice());
@@ -1693,10 +1387,7 @@ fn run_3d_success(
     let reverse_requirements = reverse
         .workspace_requirements(&ExtraShape::scalar())
         .unwrap();
-    let mut reverse_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; reverse_requirements.send_len],
-        vec![0_u64; reverse_requirements.receive_len],
-    );
+    let mut reverse_workspace = workspace_from(reverse_requirements, 0_u64);
     let mut roundtrip =
         PencilArray::from_elem(Arc::clone(&source_pencil), ExtraShape::scalar(), 0_u64).unwrap();
     reverse
@@ -1717,6 +1408,85 @@ fn workspace_from<T: Clone>(
         vec![value.clone(); requirements.send_len],
         vec![value; requirements.receive_len],
     )
+}
+
+fn max_workspace<T: Clone>(
+    forward: TransposeWorkspaceRequirements,
+    reverse: TransposeWorkspaceRequirements,
+    value: T,
+) -> AllToAllvTransposeWorkspace<T> {
+    AllToAllvTransposeWorkspace::from_vecs(
+        vec![value.clone(); forward.send_len.max(reverse.send_len)],
+        vec![value; forward.receive_len.max(reverse.receive_len)],
+    )
+}
+
+fn permuted_2d_pair(topology: &Arc<MpiTopology<1>>) -> [Arc<Pencil<2, 1>>; 2] {
+    [([0], [0, 1]), ([1], [1, 0])].map(|(decomposition, permutation)| {
+        Pencil::<2, 1>::new_permuted(
+            Arc::clone(topology),
+            [7, 9],
+            decomposition,
+            AxisPermutation::new(permutation).unwrap(),
+        )
+        .unwrap()
+    })
+}
+
+fn execute_both_plans<T, const N: usize, const M: usize>(
+    all_plan: &AllToAllvTransposePlan<N, M>,
+    p2p_plan: &PointToPointTransposePlan<N, M>,
+    source: &PencilArray<T, N, M>,
+    (destination_pencil, extra): (&Arc<Pencil<N, M>>, &ExtraShape),
+    [all_requirements, p2p_requirements]: [TransposeWorkspaceRequirements; 2],
+    (dest_fill, ws_fill): (T, T),
+) -> [PencilArray<T, N, M>; 2]
+where
+    T: mpi::datatype::Equivalence + Copy + PartialEq + Debug,
+{
+    let [mut all_destination, mut p2p_destination] = [(); 2].map(|()| {
+        PencilArray::from_elem(Arc::clone(destination_pencil), extra.clone(), dest_fill).unwrap()
+    });
+    let mut all_workspace = workspace_from(all_requirements, ws_fill);
+    let mut p2p_workspace = workspace_from(p2p_requirements, ws_fill);
+    all_plan
+        .execute_views(
+            source.view(),
+            all_destination.view_mut(),
+            &mut all_workspace,
+        )
+        .unwrap();
+    p2p_plan
+        .execute_views(
+            source.view(),
+            p2p_destination.view_mut(),
+            &mut p2p_workspace,
+        )
+        .unwrap();
+    assert_eq!(p2p_destination.as_slice(), all_destination.as_slice());
+    [all_destination, p2p_destination]
+}
+
+fn check_forward_reverse_forward<T, const N: usize, const M: usize>(
+    forward: &PointToPointTransposePlan<N, M>,
+    reverse: &PointToPointTransposePlan<N, M>,
+    array: &mut ManyPencilArray<T, N, M>,
+    workspace: &mut AllToAllvTransposeWorkspace<T>,
+    source_pencil: &Pencil<N, M>,
+    destination_pencil: &Pencil<N, M>,
+    (source_before, destination_expected): (&[T], &[T]),
+) where
+    T: mpi::datatype::Equivalence + Copy + PartialEq + Debug,
+{
+    for (plan, pencil, payload) in [
+        (forward, destination_pencil, destination_expected),
+        (reverse, source_pencil, source_before),
+        (forward, destination_pencil, destination_expected),
+    ] {
+        plan.execute_in_place(array, workspace).unwrap();
+        assert!(array.active_pencil().unwrap().same_layout(pencil));
+        assert_eq!(array.active_view().unwrap().as_slice(), payload);
+    }
 }
 
 fn workspace_for<T: Clone, const N: usize, const M: usize>(
@@ -1804,20 +1574,7 @@ fn many_2d_with_value(
 }
 
 fn run_2d_in_place_success(topology: &Arc<MpiTopology<1>>) {
-    let source_pencil = Pencil::<2, 1>::new_permuted(
-        Arc::clone(topology),
-        [7, 9],
-        [0],
-        AxisPermutation::new([0, 1]).unwrap(),
-    )
-    .unwrap();
-    let destination_pencil = Pencil::<2, 1>::new_permuted(
-        Arc::clone(topology),
-        [7, 9],
-        [1],
-        AxisPermutation::new([1, 0]).unwrap(),
-    )
-    .unwrap();
+    let [source_pencil, destination_pencil] = permuted_2d_pair(topology);
     let extra = ExtraShape::new([2, 3]).unwrap();
     let source = fill_2d(
         Arc::clone(&source_pencil),
@@ -1989,10 +1746,7 @@ fn run_3d_in_place_success(topology: &Arc<MpiTopology<2>>) {
     let reverse_requirements = reverse
         .workspace_requirements(&ExtraShape::scalar())
         .unwrap();
-    let mut reverse_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; reverse_requirements.send_len],
-        vec![0_u64; reverse_requirements.receive_len],
-    );
+    let mut reverse_workspace = workspace_from(reverse_requirements, 0_u64);
     reverse
         .execute_in_place(&mut array, &mut reverse_workspace)
         .unwrap();
@@ -2035,10 +1789,7 @@ fn run_3d_tail_check(topology: &Arc<MpiTopology<2>>) {
         AllToAllvTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
             .unwrap();
     let requirements = plan.workspace_requirements(&ExtraShape::scalar()).unwrap();
-    let mut out_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; requirements.send_len],
-        vec![0_u64; requirements.receive_len],
-    );
+    let mut out_workspace = workspace_from(requirements, 0_u64);
     plan.execute_views(source.view(), expected.view_mut(), &mut out_workspace)
         .unwrap();
 
@@ -2059,10 +1810,7 @@ fn run_3d_tail_check(topology: &Arc<MpiTopology<2>>) {
         initial.clone(),
     )
     .unwrap();
-    let mut in_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; requirements.send_len],
-        vec![0_u64; requirements.receive_len],
-    );
+    let mut in_workspace = workspace_from(requirements, 0_u64);
     plan.execute_in_place(&mut array, &mut in_workspace)
         .unwrap();
     assert_eq!(array.active_view().unwrap().as_slice(), expected.as_slice());
@@ -2122,10 +1870,7 @@ fn run_3d_tail_check(topology: &Arc<MpiTopology<2>>) {
         .unwrap()
         .as_mut_slice()
         .copy_from_slice(source.as_slice());
-    let mut p2p_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; p2p_requirements.send_len],
-        vec![0_u64; p2p_requirements.receive_len],
-    );
+    let mut p2p_workspace = workspace_from(p2p_requirements, 0_u64);
     p2p_plan
         .execute_in_place(&mut p2p_array, &mut p2p_workspace)
         .unwrap();
@@ -2201,16 +1946,7 @@ fn run_metadata_only_count_limits(topology: &Arc<MpiTopology<1>>) {
 /// its per-peer counts and the descriptor is agreed from stack chunks.
 /// Point-to-point still reserves its receive and send request vectors.
 fn run_steady_state_allocations(topology: &Arc<MpiTopology<1>>) {
-    let [source_pencil, destination_pencil] =
-        [([0], [0, 1]), ([1], [1, 0])].map(|(decomposition, permutation)| {
-            Pencil::<2, 1>::new_permuted(
-                Arc::clone(topology),
-                [7, 9],
-                decomposition,
-                AxisPermutation::new(permutation).unwrap(),
-            )
-            .unwrap()
-        });
+    let [source_pencil, destination_pencil] = permuted_2d_pair(topology);
     let extra = ExtraShape::new([2, 3]).unwrap();
     let zero = Complex64::new(0.0, 0.0);
     let source = PencilArray::from_elem(
@@ -2399,15 +2135,7 @@ fn run_chunked_descriptor_agreement(topology: &Arc<MpiTopology<1>>) {
         results
     }
 
-    let pencils = [([0], [0, 1]), ([1], [1, 0])].map(|(decomposition, permutation)| {
-        Pencil::<2, 1>::new_permuted(
-            Arc::clone(topology),
-            [7, 9],
-            decomposition,
-            AxisPermutation::new(permutation).unwrap(),
-        )
-        .unwrap()
-    });
+    let pencils = permuted_2d_pair(topology);
     let uniform = ExtraShape::new(vec![1; 70]).unwrap();
     assert_eq!(
         execute(&pencils, [&uniform, &uniform], 7_u64, 0),
@@ -2466,16 +2194,7 @@ unsafe impl mpi::datatype::Equivalence for ReentrantScalar {
 /// A transpose nested in the outer call's datatype lookup may use the same
 /// plan: the outer call holds its counts without locking the plan.
 fn run_reentrant_datatype_lookup(topology: &Arc<MpiTopology<1>>) {
-    let [source_pencil, destination_pencil] =
-        [([0], [0, 1]), ([1], [1, 0])].map(|(decomposition, permutation)| {
-            Pencil::<2, 1>::new_permuted(
-                Arc::clone(topology),
-                [7, 9],
-                decomposition,
-                AxisPermutation::new(permutation).unwrap(),
-            )
-            .unwrap()
-        });
+    let [source_pencil, destination_pencil] = permuted_2d_pair(topology);
     let extra = ExtraShape::new([2]).unwrap();
     let plan = Rc::new(
         AllToAllvTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
@@ -2613,10 +2332,7 @@ fn alltoallv_transpose_integration() {
 
     let mut success_destination =
         PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 90_u64).unwrap();
-    let mut success_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; requirements.send_len],
-        vec![0_u64; requirements.receive_len],
-    );
+    let mut success_workspace = workspace_from(requirements, 0_u64);
     plan.execute_views(
         source.view(),
         success_destination.view_mut(),
@@ -2658,10 +2374,7 @@ fn alltoallv_transpose_integration() {
             }
         }
     }
-    let mut reverse_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; reverse_requirements.send_len],
-        vec![0_u64; reverse_requirements.receive_len],
-    );
+    let mut reverse_workspace = workspace_from(reverse_requirements, 0_u64);
     let mut roundtrip =
         PencilArray::from_elem(Arc::clone(&source_pencil), extra.clone(), 0_u64).unwrap();
     reverse
@@ -2751,10 +2464,7 @@ fn alltoallv_transpose_integration() {
     let mut normal_destination =
         PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 94_u64).unwrap();
     let normal_destination_before = normal_destination.as_slice().to_vec();
-    let mut alternate_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; requirements.send_len],
-        vec![0_u64; requirements.receive_len],
-    );
+    let mut alternate_workspace = workspace_from(requirements, 0_u64);
     let result = if rank == 0 {
         plan.execute_views(
             alternate_source.view(),
@@ -2796,10 +2506,7 @@ fn alltoallv_transpose_integration() {
     .unwrap();
     let rank_local_destination_before = rank_local_destination.as_slice().to_vec();
     let rank_local_requirements = plan.workspace_requirements(&rank_local_extra).unwrap();
-    let mut rank_local_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; rank_local_requirements.send_len],
-        vec![0_u64; rank_local_requirements.receive_len],
-    );
+    let mut rank_local_workspace = workspace_from(rank_local_requirements, 0_u64);
     let result = plan.execute_views(
         rank_local_source.view(),
         rank_local_destination.view_mut(),
@@ -2835,10 +2542,7 @@ fn alltoallv_transpose_integration() {
             .unwrap();
     let rank_extra_destination_before = rank_extra_destination.as_slice().to_vec();
     let rank_extra_requirements = plan.workspace_requirements(&rank_extra).unwrap();
-    let mut rank_extra_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; rank_extra_requirements.send_len],
-        vec![0_u64; rank_extra_requirements.receive_len],
-    );
+    let mut rank_extra_workspace = workspace_from(rank_extra_requirements, 0_u64);
     let result = plan.execute_views(
         rank_extra_source.view(),
         rank_extra_destination.view_mut(),
@@ -2931,16 +2635,10 @@ fn alltoallv_transpose_integration() {
         PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 98_u64).unwrap();
     let destination_u32_before = destination_u32.as_slice().to_vec();
     let destination_u64_before = destination_u64.as_slice().to_vec();
-    let mut type_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; requirements.send_len],
-        vec![0_u64; requirements.receive_len],
-    );
+    let mut type_workspace = workspace_from(requirements, 0_u64);
     let result = if rank == 0 {
         let req = plan.workspace_requirements(&extra).unwrap();
-        let mut workspace = AllToAllvTransposeWorkspace::from_vecs(
-            vec![0_u32; req.send_len],
-            vec![0_u32; req.receive_len],
-        );
+        let mut workspace = workspace_from(req, 0_u32);
         plan.execute_views(
             source_u32.view(),
             destination_u32.view_mut(),
@@ -2992,11 +2690,7 @@ fn alltoallv_transpose_integration() {
     } else {
         AllToAllvTransposePlan::new(Arc::clone(&source_3d), normal_3d_destination)
     };
-    if size == 1 {
-        assert!(result.is_ok());
-    } else {
-        assert!(result.is_err());
-    }
+    assert_eq!(result.is_ok(), size == 1);
     world.barrier();
 
     // A different const N still completes the common fixed-header reductions.
@@ -3004,11 +2698,7 @@ fn alltoallv_transpose_integration() {
         let source_3d = Pencil::<3, 1>::new(Arc::clone(&topology_1d), [7, 9, 5], [0]).unwrap();
         let destination_3d = source_3d.with_decomposition([1]).unwrap();
         let result = AllToAllvTransposePlan::new(source_3d, destination_3d);
-        if size == 1 {
-            assert!(result.is_ok());
-        } else {
-            assert!(result.is_err());
-        }
+        assert_eq!(result.is_ok(), size == 1);
     } else {
         assert!(
             AllToAllvTransposePlan::new(
@@ -3091,20 +2781,7 @@ fn alltoallv_transpose_integration() {
     assert!(ExtraShape::new([usize::MAX, 2]).is_err());
     world.barrier();
 
-    let inplace_source_pencil = Pencil::<2, 1>::new_permuted(
-        Arc::clone(&topology_1d),
-        [7, 9],
-        [0],
-        AxisPermutation::new([0, 1]).unwrap(),
-    )
-    .unwrap();
-    let inplace_destination_pencil = Pencil::<2, 1>::new_permuted(
-        Arc::clone(&topology_1d),
-        [7, 9],
-        [1],
-        AxisPermutation::new([1, 0]).unwrap(),
-    )
-    .unwrap();
+    let [inplace_source_pencil, inplace_destination_pencil] = permuted_2d_pair(&topology_1d);
     let inplace_extra = ExtraShape::new([2, 3]).unwrap();
     let inplace_source = fill_2d(
         Arc::clone(&inplace_source_pencil),
@@ -3318,10 +2995,7 @@ fn alltoallv_transpose_integration() {
     );
     let extra_mismatch_before = extra_mismatch.active_view().unwrap().as_slice().to_vec();
     let local_requirements = inplace_plan.workspace_requirements(&local_extra).unwrap();
-    let mut extra_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![0_u64; local_requirements.send_len],
-        vec![0_u64; local_requirements.receive_len],
-    );
+    let mut extra_workspace = workspace_from(local_requirements, 0_u64);
     let result = inplace_plan.execute_in_place(&mut extra_mismatch, &mut extra_workspace);
     if size == 1 {
         assert!(result.is_ok());
@@ -3445,20 +3119,7 @@ fn alltoallv_transpose_integration() {
         .unwrap()
         .as_slice()
         .to_vec();
-    let mut direction_workspace = AllToAllvTransposeWorkspace::from_vecs(
-        vec![
-            0_u64;
-            inplace_requirements
-                .send_len
-                .max(reverse_requirements.send_len)
-        ],
-        vec![
-            0_u64;
-            inplace_requirements
-                .receive_len
-                .max(reverse_requirements.receive_len)
-        ],
-    );
+    let mut direction_workspace = max_workspace(inplace_requirements, reverse_requirements, 0_u64);
     let result = if rank == 0 {
         reverse_inplace_plan.execute_in_place(&mut direction_mismatch, &mut direction_workspace)
     } else {
