@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Static layer and strict TLC .cfg auditor for spec/tla (Spec < Algorithm < Impl)."""
+"""Static layer, SANY AST, and strict TLC .cfg auditor for spec/tla (Spec < Algorithm < Impl)."""
 
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
@@ -142,6 +145,101 @@ def load_jar_stdlib_modules(jar_path: Path | None) -> set[str]:
     return mods
 
 
+def sany_extract_constants_and_ops(
+    root: Path, impl_path: Path, jar_path: Path
+) -> tuple[set[str], set[str]]:
+    """Run TLA+ SANY's own XMLExporter to extract the exact module-level
+    CONSTANT declarations (`kind == 2`) and UserDefinedOp definitions."""
+    tmpdir = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    cmd = [
+        "java",
+        f"-Djava.io.tmpdir={tmpdir}",
+        "-cp",
+        str(jar_path),
+        "tla2sany.xml.XMLExporter",
+        "-I",
+        str(root / "Spec"),
+        "-I",
+        str(root / "Algorithm"),
+        "-I",
+        str(root / "Impl"),
+        "-o",
+        impl_path.name,
+    ]
+    proc = subprocess.run(
+        cmd,
+        cwd=str(impl_path.parent),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise ValueError(
+            f"SANY failed to parse {impl_path.relative_to(root)}:\n{proc.stderr or proc.stdout}"
+        )
+    xml_start = proc.stdout.find("<?xml")
+    if xml_start < 0:
+        xml_start = proc.stdout.find("<modules")
+    if xml_start < 0:
+        raise ValueError(
+            f"SANY XMLExporter produced no XML for {impl_path.relative_to(root)}"
+        )
+    xml_root = ET.fromstring(proc.stdout[xml_start:])
+    entries: dict[str, ET.Element] = {}
+    for entry in xml_root.findall("./context/entry"):
+        uid_el = entry.find("UID")
+        if uid_el is not None and uid_el.text:
+            for child in entry:
+                if child.tag != "UID":
+                    entries[uid_el.text.strip()] = child
+                    break
+
+    target_mod = impl_path.stem
+    mod_node: ET.Element | None = None
+    for el in entries.values():
+        if el.tag == "ModuleNode":
+            un = el.find("uniquename")
+            if un is not None and un.text and un.text.strip() == target_mod:
+                mod_node = el
+                break
+    if mod_node is None:
+        raise ValueError(f"SANY XML missing ModuleNode for '{target_mod}'")
+
+    sany_consts: set[str] = set()
+    sany_ops: set[str] = set()
+    for ref in mod_node.findall("OpDeclNodeRef"):
+        uid_el = ref.find("UID")
+        if uid_el is None or not uid_el.text:
+            continue
+        decl = entries.get(uid_el.text.strip())
+        if decl is None:
+            continue
+        kind_el = decl.find("kind")
+        name_el = decl.find("uniquename")
+        # SANY OpDeclNode.ConstantDeclKind == 2 (VariableDeclKind == 3).
+        if (
+            kind_el is not None
+            and kind_el.text
+            and kind_el.text.strip() == "2"
+            and name_el is not None
+            and name_el.text
+        ):
+            sany_consts.add(name_el.text.strip())
+
+    for ref in mod_node.findall("UserDefinedOpKindRef"):
+        uid_el = ref.find("UID")
+        if uid_el is None or not uid_el.text:
+            continue
+        op = entries.get(uid_el.text.strip())
+        if op is None:
+            continue
+        name_el = op.find("uniquename")
+        if name_el is not None and name_el.text:
+            sany_ops.add(name_el.text.strip())
+
+    return sany_consts, sany_ops
+
+
 def strip_tla_comments(text: str, path: Path) -> str:
     """Strip \\* line comments and nested (* ... *) block comments."""
     out: list[str] = []
@@ -271,7 +369,9 @@ def parse_tla_module(
     # Reject any extra MODULE keyword anywhere outside the single matched header.
     outside_header = masked[: header.start()] + " " + masked[header.end() :]
     if re.search(r"\bMODULE\b", outside_header):
-        raise ValueError(f"{path}: unexpected MODULE keyword (nested module not allowed)")
+        raise ValueError(
+            f"{path}: unexpected MODULE keyword (nested module not allowed)"
+        )
 
     footers = list(re.finditer(r"={4,}", masked[header.end() :]))
     if not footers:
@@ -298,25 +398,30 @@ def parse_tla_module(
             raise ValueError(f"{path}: unsupported or malformed INSTANCE syntax")
         refs.append(ident.group(1))
 
-    # Parse ONLY top-level module CONSTANT/CONSTANTS declarations (at column 0 /
-    # line start, never theorem-local `NEW CONSTANT ...`), supporting arity like `Op(_)`.
+    # Parse top-level module CONSTANT/CONSTANTS declarations while ignoring any
+    # `NEW CONSTANT` even across newlines (`ASSUME NEW\nCONSTANT ...`).
     declared_constants: set[str] = set()
-    for m in re.finditer(r"^[ \t]*CONSTANTS?\b", body_no_str, re.M):
+    for m in re.finditer(r"\bCONSTANTS?\b", body_no_str):
+        prefix = body_no_str[: m.start()].rstrip()
+        prev_tok = re.search(r"([A-Za-z_][A-Za-z0-9_]*)$", prefix)
+        if prev_tok and prev_tok.group(1) == "NEW":
+            continue
         declared_constants.update(
             parse_identifier_list(
                 body_no_str, m.end(), path, "CONSTANT(S)", allow_arity=True
             )
         )
 
-    # Collect top-level operator definitions (`Name ==` or `Name(...) ==`) so
-    # defined operators can never be overridden as CONSTANTS in .cfg.
+    # Collect operator definitions (`Name ==` or `Name(...) ==`) even across
+    # newlines (`ActivePairs\n==`) so defined operators can never be overridden
+    # as CONSTANTS in .cfg.
     defined_ops: set[str] = set()
     for m in re.finditer(
-        r"^[ \t]*(?:LOCAL[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:\([^)]*\))?[ \t]*==",
-        body_no_str,
-        re.M,
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*==", body_no_str
     ):
-        defined_ops.add(m.group(1))
+        op_name = m.group(1)
+        if op_name not in TLA_KEYWORDS:
+            defined_ops.add(op_name)
 
     return mod_name, refs, declared_constants, defined_ops, body_no_str
 
@@ -434,11 +539,19 @@ def audit_positive_cfg(
 
 def discover_verify_tla_checks(root: Path) -> dict[str, str] | None:
     """In standalone CLI mode, read `checks=(...)` from `verify_tla.sh` if present
-    so multi-model repos never pool CONSTANTS across unrelated Impl modules."""
+    (ignoring `#` shell comment lines) so multi-model repos never pool CONSTANTS
+    across unrelated Impl modules."""
     script = root / "verify_tla.sh"
     if not script.is_file():
         return None
-    text = script.read_text(encoding="utf-8")
+    uncommented_lines = []
+    for line in script.read_text(encoding="utf-8").splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        # Strip trailing unquoted `# ...` shell comments.
+        cleaned = re.sub(r"(?<!['\"])#.*$", "", line)
+        uncommented_lines.append(cleaned)
+    text = "\n".join(uncommented_lines)
     m = re.search(r"checks=\((.*?)\)", text, re.S)
     if not m:
         return None
@@ -453,6 +566,7 @@ def audit_tla_root(
     root: Path,
     cfg_to_module: dict[str, str] | None = None,
     jar_path: Path | None = None,
+    use_sany: bool = True,
 ) -> str:
     if not root.is_dir():
         raise ValueError(f"TLA+ root does not exist: {root}")
@@ -534,7 +648,7 @@ def audit_tla_root(
     # Every Impl module must instantiate at least one Spec contract and define AbstractSpec.
     impl_modules = [m for m, (l, _, _, _, _, _) in modules.items() if l == "Impl"]
     for mod_name in impl_modules:
-        _layer, path, _refs, _consts, _ops, body = modules[mod_name]
+        layer, path, refs, consts, ops, body = modules[mod_name]
         spec_refs = [r for r in adj[mod_name] if modules[r][0] == "Spec"]
         if not spec_refs:
             raise ValueError(
@@ -543,6 +657,18 @@ def audit_tla_root(
         if not re.search(r"^[ \t]*AbstractSpec[ \t]*==", body, re.M):
             raise ValueError(
                 f"Impl module {path.relative_to(root)} does not define AbstractSpec"
+            )
+        # When tla2tools.jar is supplied, cross-check exact top-level CONSTANTS
+        # and defined operators via TLA+ SANY's own AST (XMLExporter).
+        if jar_path is not None and use_sany:
+            sany_consts, sany_ops = sany_extract_constants_and_ops(root, path, jar_path)
+            modules[mod_name] = (
+                layer,
+                path,
+                refs,
+                sany_consts,
+                ops | sany_ops,
+                body,
             )
 
     # Every Spec contract must be instantiated by at least one Algorithm or Impl module.
@@ -625,14 +751,14 @@ def run_self_tests(jar_path: Path | None = None) -> None:
             encoding="utf-8",
         )
 
-    def expect_fail(name: str, mutate, needle: str, cfg_map=None) -> None:
+    def expect_fail(name: str, mutate, needle: str, cfg_map=None, use_sany: bool = False) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             make_valid(root)
             mutate(root)
             try:
                 effective = {"M.cfg": "M"} if cfg_map is None else cfg_map
-                audit_tla_root(root, effective, jar_path=jar_path)
+                audit_tla_root(root, effective, jar_path=jar_path, use_sany=use_sany)
             except ValueError as exc:
                 if needle not in str(exc):
                     raise AssertionError(
@@ -645,7 +771,7 @@ def run_self_tests(jar_path: Path | None = None) -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         make_valid(root)
-        audit_tla_root(root, {"M.cfg": "M"}, jar_path=jar_path)
+        audit_tla_root(root, {"M.cfg": "M"}, jar_path=jar_path, use_sany=(jar_path is not None))
 
     # 1. Multiline EXTENDS reverse edge (Spec -> Impl)
     expect_fail(
@@ -831,14 +957,15 @@ def run_self_tests(jar_path: Path | None = None) -> None:
         "multiple '====' footers",
     )
 
-    # 17. Theorem-local `ASSUME NEW CONSTANT ActivePairs PROVE TRUE` must NOT
-    # allow overriding defined operator `ActivePairs` in .cfg.
-    def mut_new_constant_assume(r: Path) -> None:
+    # 17. Theorem-local `ASSUME NEW\nCONSTANT ActivePairs PROVE TRUE` + multiline
+    # `ActivePairs\n== {}` must NOT allow overriding `ActivePairs` in .cfg (tested
+    # both in pure-Python mode and with SANY AST when --jar is given).
+    def mut_multiline_new_constant(r: Path) -> None:
         (r / "Impl" / "M.tla").write_text(
             "---- MODULE M ----\n"
             "CONSTANTS Ranks, EmptyPairs\n"
-            "THEOREM Dummy == ASSUME NEW CONSTANT ActivePairs PROVE TRUE\n"
-            "ActivePairs == {}\n"
+            "THEOREM Dummy == ASSUME NEW\nCONSTANT ActivePairs PROVE TRUE\n"
+            "ActivePairs\n== {}\n"
             "CInst == INSTANCE C\n"
             "AbstractSpec == CInst!Spec\n"
             "====\n",
@@ -852,13 +979,22 @@ def run_self_tests(jar_path: Path | None = None) -> None:
         )
 
     expect_fail(
-        "new_constant_assume_cannot_override_operator",
-        mut_new_constant_assume,
+        "multiline_new_constant_pure_python",
+        mut_multiline_new_constant,
         "overriding defined operator 'ActivePairs'",
+        use_sany=False,
     )
+    if jar_path is not None:
+        expect_fail(
+            "multiline_new_constant_sany_ast",
+            mut_multiline_new_constant,
+            "overriding defined operator 'ActivePairs'",
+            use_sany=True,
+        )
 
-    # 18. Standalone CLI with multiple Impl modules must NOT pool CONSTANTS across models.
-    def mut_multi_impl_cross_const(r: Path) -> None:
+    # 18. Standalone CLI with multiple Impl modules must ignore `#` comments inside
+    # `checks=(...)` and NOT pool CONSTANTS across models.
+    def mut_multi_impl_commented_check(r: Path) -> None:
         (r / "Impl" / "M2.tla").write_text(
             "---- MODULE M2 ----\n"
             "CONSTANTS P\n"
@@ -874,26 +1010,32 @@ def run_self_tests(jar_path: Path | None = None) -> None:
             encoding="utf-8",
         )
         (r / "verify_tla.sh").write_text(
-            "checks=(\n  'M.cfg:M.tla:C.tla'\n  'M2.cfg:M2.tla:C.tla'\n)\n",
+            "checks=(\n"
+            "  'M.cfg:M.tla:C.tla'\n"
+            "  'M2.cfg:M2.tla:C.tla'\n"
+            "  # 'M2.cfg:M.tla:C.tla'\n"
+            ")\n",
             encoding="utf-8",
         )
 
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         make_valid(root)
-        mut_multi_impl_cross_const(root)
+        mut_multi_impl_commented_check(root)
         try:
-            audit_tla_root(root, cfg_to_module=None, jar_path=jar_path)
+            audit_tla_root(root, cfg_to_module=None, jar_path=jar_path, use_sany=False)
         except ValueError as exc:
             if "'Ranks' is not a declared CONSTANT of M2.tla" not in str(exc):
                 raise AssertionError(
-                    f"self-test 'multi_impl_cross_const' failed with unexpected error: {exc!r}"
+                    f"self-test 'multi_impl_commented_check' failed with unexpected error: {exc!r}"
                 )
         else:
-            raise AssertionError("self-test 'multi_impl_cross_const' unexpectedly passed")
+            raise AssertionError(
+                "self-test 'multi_impl_commented_check' unexpectedly passed"
+            )
 
     print(
-        "TLA+ layer auditor self-tests passed (18 negative cases + nested-comment & higher-order constant valid case)."
+        "TLA+ layer auditor self-tests passed (18 negative cases + SANY AST check + nested-comment & higher-order constant valid case)."
     )
 
 

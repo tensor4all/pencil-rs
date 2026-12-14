@@ -38,12 +38,15 @@ expect_rejected() {
 }
 
 # 1. Valid forward wrappers (Algorithm -> Spec, Impl -> Algorithm), including
-# an interpolated string containing `'{'` char literal, must pass.
+# an interpolated string containing `'{'` char literal and non-interpolating
+# function `id! "{"`, must pass.
 case_dir=$(new_case valid_wrappers)
 cat > "$case_dir/PencilSpec/Algorithm/SpecWrapper.lean" <<'LEAN'
 import PencilSpec.Spec.Fft
 namespace PencilSpec.Algorithm.SpecWrapper
+def id! (x : String) : String := x
 def sampleBrace : String := s! "{let _ := '{'; (1 : Nat)}"
+def sampleNonInterp : String := id! "{"
 end PencilSpec.Algorithm.SpecWrapper
 LEAN
 mkdir -p "$case_dir/PencilSpec/Impl"
@@ -268,3 +271,39 @@ LEAN
 printf '\nimport PencilSpec.Impl.ForgedElseEq\n' >> "$case_dir/PencilSpec.lean"
 expect_rejected forged_else_eq "$case_dir" \
   'declaration outside module namespace in PencilSpec.Impl.ForgedElseEq:' 'PencilSpec.Spec.Fft.dft.else_eq'
+
+# 19. Handwritten `congr_eq_<digits>` and `_sparseCasesOn_<digits>.else_eq` have source ranges and must be rejected.
+case_dir=$(new_case forged_congr_eq_with_range)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/ForgedCongrEq.lean" <<'LEAN'
+import PencilSpec.Spec.Fft
+namespace PencilSpec.Impl.ForgedCongrEq
+end PencilSpec.Impl.ForgedCongrEq
+theorem PencilSpec.Spec.Fft.dft.congr_eq_987654 : 0 = 0 := rfl
+LEAN
+printf '\nimport PencilSpec.Impl.ForgedCongrEq\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected forged_congr_eq_with_range "$case_dir" \
+  'declaration outside module namespace in PencilSpec.Impl.ForgedCongrEq:' 'PencilSpec.Spec.Fft.dft.congr_eq_987654'
+
+case_dir=$(new_case forged_sparse_else_eq_with_range)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/ForgedSparseElseEq.lean" <<'LEAN'
+import PencilSpec.Spec.Fft
+namespace PencilSpec.Impl.ForgedSparseElseEq
+end PencilSpec.Impl.ForgedSparseElseEq
+theorem PencilSpec.Spec.Fft.dft._sparseCasesOn_999.else_eq : 0 = 0 := rfl
+LEAN
+printf '\nimport PencilSpec.Impl.ForgedSparseElseEq\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected forged_sparse_else_eq_with_range "$case_dir" \
+  'declaration outside module namespace in PencilSpec.Impl.ForgedSparseElseEq:' 'PencilSpec.Spec.Fft.dft._sparseCasesOn_999.else_eq'
+
+# 20. Comment between `s!` and `"` hiding `sorry` must be rejected by audit_layers.py.
+case_dir=$(new_case comment_between_s_bang_and_quote)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/CommentSBang.lean" <<'LEAN'
+namespace PencilSpec.Impl.CommentSBang
+example : String := s! /- comment -/ "{(sorry : Nat)}"
+end PencilSpec.Impl.CommentSBang
+LEAN
+printf '\nimport PencilSpec.Impl.CommentSBang\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected comment_between_s_bang_and_quote "$case_dir" "forbidden 'sorry' or 'admit'"

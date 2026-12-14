@@ -123,7 +123,9 @@ open Lean
             | _ => false
           else
             true
+        let hasNoSourceRange := (← findDeclarationRanges? name).isNone
         let isValidImportedAux :=
+          hasNoSourceRange &&
           kindOk &&
           match stripAutoAuxBase userName with
           | some base =>

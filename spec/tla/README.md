@@ -70,17 +70,18 @@ Requires Java, Python 3, and the pinned
 
 `verify_tla.sh` performs four checks:
 
-1. **Static layer and config audit (`audit_tla_layers.py`)**: runs its 18
-   negative self-tests (plus nested-comment and higher-order constant valid
-   case) and verifies unique basenames, no standard-library shadowing (checked
-   against the bundled `tla2tools.jar` modules), no nested modules or extra
-   `====` footers, comment-aware `EXTENDS`/`INSTANCE` DAG ordering
-   (`Spec < Algorithm < Impl`), and strict positive `.cfg` rules
-   (`SPECIFICATION Spec`, both `AbstractSpec` and `EventuallyAllDone` under
-   `PROPERTIES`, every `CONSTANT` LHS declared as a top-level `CONSTANT` — never
-   a defined operator or theorem-local `NEW CONSTANT` — in its bound
+1. **Static layer, SANY AST, and config audit (`audit_tla_layers.py`)**: runs
+   its 18 negative self-tests (plus SANY AST check and nested-comment /
+   higher-order constant valid case) and verifies unique basenames, no
+   standard-library shadowing (checked against the bundled `tla2tools.jar`
+   modules), no nested modules or extra `====` footers, comment-aware
+   `EXTENDS`/`INSTANCE` DAG ordering (`Spec < Algorithm < Impl`), and strict
+   positive `.cfg` rules backed by SANY's own AST (`tla2sany.xml.XMLExporter`):
+   `SPECIFICATION Spec`, both `AbstractSpec` and `EventuallyAllDone` under
+   `PROPERTIES`, every `CONSTANT` LHS declared as a real module-level `CONSTANT`
+   (never a defined operator or theorem-local `NEW CONSTANT`) in its bound
    `Impl/*.tla`, only whitelisted `EmptyPairs <-` presets, and no
-   deadlock-disabling or exploration-restricting directives).
+   deadlock-disabling or exploration-restricting directives.
 2. **Positive model checks (8 `Impl/*.cfg` files)**: runs TLC from `Impl/` by
    basename with absolute `-DTLA-Library` paths (required by TLC v1.7.4 so
    `SimpleFilenameToStream` does not ignore `TLA-Library`), verifies exit code

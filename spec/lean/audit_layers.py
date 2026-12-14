@@ -7,11 +7,52 @@ import re
 import sys
 from pathlib import Path
 
+INTERP_PREFIXES = {"s", "m", "f"}
+
+
+def skip_ws_and_lean_comments(text: str, pos: int, path: Path) -> tuple[int, int]:
+    """Skip whitespace, `-- ...` line comments, and nested `/- ... -/` block
+    comments starting at `pos`. Returns `(new_pos, newline_count)`."""
+    n = len(text)
+    newlines = 0
+    while pos < n:
+        ch = text[pos]
+        nxt = text[pos + 1] if pos + 1 < n else ""
+        if ch in " \t\r\n":
+            if ch == "\n":
+                newlines += 1
+            pos += 1
+        elif ch == "-" and nxt == "-":
+            while pos < n and text[pos] != "\n":
+                pos += 1
+        elif ch == "/" and nxt == "-":
+            depth = 1
+            pos += 2
+            while pos < n and depth > 0:
+                c = text[pos]
+                c2 = text[pos + 1] if pos + 1 < n else ""
+                if c == "/" and c2 == "-":
+                    depth += 1
+                    pos += 2
+                elif c == "-" and c2 == "/":
+                    depth -= 1
+                    pos += 2
+                else:
+                    if c == "\n":
+                        newlines += 1
+                    pos += 1
+            if depth != 0:
+                raise SystemExit(f"unclosed Lean block comment: {path}")
+        else:
+            break
+    return pos, newlines
+
 
 def strip_lean_comments_and_strings(text: str, path: Path) -> str:
     """Strip `--` line comments, nested `/- ... -/` block comments, plain string
-    literals, and character literals, while preserving code inside interpolated
-    strings (`s!"..."`, `s! "..."`, `m!"..."`, `f!"..."`, etc.)."""
+    literals, and character literals, while preserving code inside Lean's
+    interpolated strings (`s!`, `m!`, `f!` followed by optional whitespace /
+    comments and `"`)."""
     out: list[str] = []
     i = 0
     n = len(text)
@@ -77,15 +118,15 @@ def strip_lean_comments_and_strings(text: str, path: Path) -> str:
                     continue
             out.append(ch)
             i += 1
-        elif ch == "!" and (i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")):
-            # Match `<ident>!` followed by optional whitespace/newlines and `"`.
-            m_interp = re.match(r'![ \t\r\n]*"', text[i:])
-            if m_interp:
-                str_stack.append(["interp", 0])
-                # Preserve any newlines for line-number sanity.
-                out.append(" " + "\n" * m_interp.group(0).count("\n"))
-                i += m_interp.end()
-                continue
+        elif ch in INTERP_PREFIXES and nxt == "!":
+            prev = text[i - 1] if i > 0 else " "
+            if not (prev.isalnum() or prev in {"_", "'"}):
+                after, nls = skip_ws_and_lean_comments(text, i + 2, path)
+                if after < n and text[after] == '"':
+                    str_stack.append(["interp", 0])
+                    out.append(" " + "\n" * nls)
+                    i = after + 1
+                    continue
             out.append(ch)
             i += 1
         elif ch == '"':
