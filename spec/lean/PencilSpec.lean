@@ -21,6 +21,7 @@ import PencilSpec.Algorithm.Preflight
 import PencilSpec.Algorithm.Collectives
 import PencilSpec.Algorithm.P2pOverlap.Observation
 import PencilSpec.Algorithm.P2pOverlap.Progress
+import PencilSpec.Algorithm.P2pOverlap.Mutations
 
 import PencilSpec.Impl.ScalarKernel
 import PencilSpec.Impl.ScalarKernelRefinement
