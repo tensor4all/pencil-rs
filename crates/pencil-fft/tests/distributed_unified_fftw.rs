@@ -901,6 +901,7 @@ fn real_same_cases(world: &SimpleCommunicator) {
             hartley,
             case(R2r(DstII), &[0], R2rNorm::Inverse, leading, Measure),
             case(R2r(DctIV), &[1], R2rNorm::None, strided, Estimate),
+            case(R2r(DctII), &[0, 1], R2rNorm::None, strided, Estimate),
         ] {
             macro_rules! check {
                 ($ty:ty) => {

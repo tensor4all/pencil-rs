@@ -1,3 +1,5 @@
+use tenferro_cpu::CpuEngine;
+
 use super::*;
 
 #[test]
@@ -6,22 +8,20 @@ fn dct_i_rejects_length_one_even_without_local_elements() {
     let exec = LocalExec::adopt(CpuEngine::serial());
     let ops = [(fold, R2rOp::R2r(R2rKind::DctI))];
     assert!(matches!(
-        R2rStages::<f64>::prepare(&exec, ops.into_iter(), R2rNorm::None),
+        R2rStages::prepare::<f64>(&exec, ops.into_iter(), R2rNorm::None),
         Err(MpiFftError::InvalidShape)
     ));
 }
 
 #[test]
-fn scaled_dct_ii_runs_strided_lines_across_a_slab_boundary() {
+fn scaled_dct_ii_runs_leading_and_strided_lines() {
     let exec = LocalExec::adopt(CpuEngine::serial());
-    for [stride, n, blocks] in [[2, 3, 1], [3, 3, 5], [1, 3, LANES + 1]] {
+    for [stride, n, blocks] in [[2, 3, 1], [3, 3, 5], [1, 3, 9]] {
         let fold = Fold {
             dims: [stride, n, blocks],
         };
         let ops = [(fold, R2rOp::R2r(R2rKind::DctII))];
-        let mut stages =
-            R2rStages::<f64>::prepare(&exec, ops.into_iter(), R2rNorm::Inverse).unwrap();
-        assert!(stages.input.len() <= n * LANES && stages.output.len() <= n * LANES);
+        let stages = R2rStages::prepare::<f64>(&exec, ops.into_iter(), R2rNorm::Inverse).unwrap();
         let mut input = vec![0.0; fold.len().unwrap()];
         let mut expected = input.clone();
         for lane in 0..stride * blocks {

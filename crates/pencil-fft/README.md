@@ -12,7 +12,7 @@ transform kernel nor a native FFTW binding of its own.
   R2C, C2R, DCT/DST-I-IV, and DHT APIs are `tenferro-fft`'s.
 - `system`: selects rsmpi-rt 0.9.0's system backend and implies `distributed`
   (adds MPI, `pencil-array`, and the optional `tenferro-fft`, `tenferro-cpu` and
-  `tenferro-tensor` git dependencies pinned at revision `71a5317`). Requires
+  `tenferro-tensor` git dependencies pinned at revision `11e3c90`). Requires
   native MPI headers, `mpicc`, and libclang; use the same MPI implementation to
   build and run. See
   [Choosing the MPI backend](https://github.com/tensor4all/pencil-rs#choosing-the-mpi-backend);

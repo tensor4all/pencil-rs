@@ -77,7 +77,7 @@ fn norm_word(norm: FftNorm) -> u64 {
 ///
 /// The pin is part of the collective descriptor, so ranks that resolve
 /// different tenferro revisions reject each other instead of mixing plans.
-const TENFERRO_REVISION_TAG: u64 = 0x71a5_317c_bf79_b8ce;
+const TENFERRO_REVISION_TAG: u64 = 0x11e3_c904_cfad_ccaa;
 
 /// Per-call options of an out-of-place or in-place execution.
 ///

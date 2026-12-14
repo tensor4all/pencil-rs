@@ -22,7 +22,21 @@ line first gives the same engine a reusable buffer. Without it, the first and
 repeated allocation checks both exceeded the empty control. DHT of length one
 needs no such preparation.
 
-## Verification and limits
+## Borrowed stages (#290)
+
+Pin `11e3c90` adds `r2r_in_place` and `dht_in_place`. Single-buffer
+stages use those APIs, and split-buffer stages pass disjoint folded views to
+`_into`. Construction warms both directions and drops its temporary arrays;
+plans no longer retain the two eight-line buffers. Copying the split source
+into the destination before an in-place call would add a full local-array copy.
+
+The length-two FFTW warm-up remains only for the final split stage when it
+runs a length-one real DCT/DST. A one-rank run of `distributed_unified_fftw`
+without that warm-up detected one extra Rust heap allocation in every
+`inverse_into` call for length-one `f64` DCT-II. This is an allocation check,
+not a timing verdict for #276.
+
+## E2 verification and limits
 
 On Linux x86-64, Rust 1.100.1, Open MPI 5.0.10, and FFTW 3.3.10, the
 [verification matrix](../../README.md#verification) covered both precisions,
