@@ -16,3 +16,6 @@ import PencilSpec.Algorithm.Reductions.R2rViaC2c
 import PencilSpec.Algorithm.RegionWalk
 import PencilSpec.Algorithm.Preflight
 import PencilSpec.Algorithm.Collectives
+
+import PencilSpec.Impl.ScalarKernel
+import PencilSpec.Impl.ScalarKernelRefinement

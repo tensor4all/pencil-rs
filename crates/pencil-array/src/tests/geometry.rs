@@ -3,7 +3,13 @@ use std::ops::Range;
 use proptest::prelude::*;
 
 use super::{column_major_offset, local_ranges_for, partition_range, shape_from_ranges};
-use crate::{GeometryError, SpatialAxis};
+use crate::{
+    GeometryError, SpatialAxis,
+    scalar_kernel::{
+        AffineKernelError, PartitionKernelError, affine_coordinate_axis, partition_owner,
+        partition_range_bounds, rem_euclid_pos,
+    },
+};
 
 #[test]
 fn partition_matches_floor_rule_without_multiplication_overflow() {
@@ -155,4 +161,71 @@ proptest! {
             }
         }
     }
+
+    #[test]
+    fn scalar_kernel_partition_owner_matches_bounds(
+        extent in 1usize..64,
+        parts in 1usize..16,
+    ) {
+        for index in 0..extent {
+            let owner = partition_owner(index, extent, parts).ok().unwrap();
+            let (start, end) = partition_range_bounds(extent, parts, owner).ok().unwrap();
+            prop_assert!(owner < parts);
+            prop_assert!(start <= index && index < end);
+        }
+    }
+
+    #[test]
+    fn scalar_kernel_affine_matches_std_rem_euclid(
+        extent in 1usize..64,
+        sign in prop_oneof![Just(-1i8), Just(1i8)],
+        offset in any::<i128>(),
+    ) {
+        let extent_i128 = extent as i128;
+        for destination in 0..extent {
+            let got = affine_coordinate_axis(destination, extent, sign, offset).ok().unwrap();
+            let signed = if sign == 1 {
+                destination as i128
+            } else {
+                -(destination as i128)
+            };
+            let expected = (signed + offset.rem_euclid(extent_i128)).rem_euclid(extent_i128) as usize;
+            prop_assert_eq!(got, expected);
+        }
+    }
+}
+
+#[test]
+fn scalar_kernel_handles_extreme_boundaries_and_errors() {
+    for modulus in [1i128, 2, 7, usize::MAX as i128] {
+        for value in [i128::MIN, i128::MIN + 1, -modulus - 1, -1, 0, 1, i128::MAX] {
+            assert_eq!(
+                rem_euclid_pos(value, modulus).ok(),
+                Some(value.rem_euclid(modulus)),
+            );
+        }
+    }
+    for modulus in [i128::MIN, -7, -1, 0] {
+        for value in [i128::MIN, -1, 0, 1, i128::MAX] {
+            assert!(rem_euclid_pos(value, modulus) == Err(AffineKernelError::InvalidExtent));
+        }
+    }
+
+    assert!(affine_coordinate_axis(0, 0, 1, 0) == Err(AffineKernelError::InvalidExtent));
+    assert!(affine_coordinate_axis(0, 5, 0, 0) == Err(AffineKernelError::InvalidSign));
+    assert!(affine_coordinate_axis(0, 5, 2, 0) == Err(AffineKernelError::InvalidSign));
+    assert_eq!(
+        affine_coordinate_axis(usize::MAX - 1, usize::MAX, -1, i128::MIN).ok(),
+        Some(
+            (-(usize::MAX as i128 - 1) + i128::MIN.rem_euclid(usize::MAX as i128))
+                .rem_euclid(usize::MAX as i128) as usize
+        ),
+    );
+
+    assert!(partition_owner(0, 4, 0) == Err(PartitionKernelError::ZeroPartitions));
+    assert!(partition_owner(0, 0, 2) == Err(PartitionKernelError::CoordinateOutOfBounds));
+    assert!(partition_owner(4, 4, 2) == Err(PartitionKernelError::CoordinateOutOfBounds));
+    assert_eq!(partition_owner(0, 2, 4).ok(), Some(1));
+    assert_eq!(partition_owner(1, 2, 4).ok(), Some(3));
+    assert_eq!(partition_owner(usize::MAX - 1, usize::MAX, 2).ok(), Some(1));
 }

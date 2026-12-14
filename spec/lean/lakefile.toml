@@ -9,7 +9,13 @@ pp.unicode.fun = true # pretty-prints `fun a ↦ b`
 [[require]]
 name = "mathlib"
 scope = "leanprover-community"
-rev = "v4.37.0-rc2"
+rev = "v4.36.0"
+
+[[require]]
+name = "aeneas"
+git = "https://github.com/AeneasVerif/aeneas.git"
+rev = "b89ab1eb38812ae8d668fae9974bbb92ca3eb37f"
+subDir = "backends/lean"
 
 [[lean_lib]]
 name = "PencilSpec"

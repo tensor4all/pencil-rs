@@ -4,10 +4,12 @@ on:
   push:
     paths:
       - 'spec/**'
+      - 'crates/pencil-array/src/scalar_kernel.rs'
       - '.github/workflows/formal-spec.yml'
   pull_request:
     paths:
       - 'spec/**'
+      - 'crates/pencil-array/src/scalar_kernel.rs'
       - '.github/workflows/formal-spec.yml'
   workflow_dispatch:
 

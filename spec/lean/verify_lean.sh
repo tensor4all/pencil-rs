@@ -3,6 +3,18 @@ set -euo pipefail
 
 CDPATH='' cd -- "$(dirname -- "$0")"
 
+if [[ "${SKIP_RUST_HASH_CHECK:-0}" != 1 ]]; then
+  if [[ ! -f PencilSpec/Impl/ScalarKernel.sha256 ]]; then
+    echo "error: missing PencilSpec/Impl/ScalarKernel.sha256; run ./extract_aeneas.sh" >&2
+    exit 1
+  fi
+  EXPECTED_MANIFEST="$(cd ../.. && sha256sum crates/pencil-array/src/scalar_kernel.rs spec/lean/PencilSpec/Impl/ScalarKernel.lean)"
+  if ! diff -u <(printf '%s\n' "$EXPECTED_MANIFEST") PencilSpec/Impl/ScalarKernel.sha256 >/dev/null; then
+    echo "error: Rust/Lean Aeneas extraction manifest mismatch; re-run ./spec/lean/extract_aeneas.sh" >&2
+    exit 1
+  fi
+fi
+
 python3 -B audit_layers.py PencilSpec
 
 echo "Building PencilSpec..."
@@ -45,6 +57,8 @@ open Lean
   let env ← getEnv
   let allowed : Std.HashSet Name :=
     Std.HashSet.ofList [``propext, ``Classical.choice, ``Quot.sound]
+  let aeneasExtractedModules : Std.HashSet Name :=
+    Std.HashSet.ofList [`PencilSpec.Impl.ScalarKernel]
   let expected := ((← IO.getEnv "EXPECTED_PATHS").getD "").splitOn "\n" |>.filter (!·.isEmpty)
   let mut audited : Std.HashSet String := {}
   let mut checked : Nat := 0
@@ -113,8 +127,8 @@ open Lean
           throwError "out-of-layer Lean module namespace: {modName}"
       importsByModule := importsByModule.insert modName (modData.imports.map (·.module))
       for info in modData.constants do
-        let name := info.name
-        let userName := Lean.privateToUserName name
+        let declName := info.name
+        let userName := Lean.privateToUserName declName
         let underSelf := modName.isPrefixOf userName
         let kindOk :=
           if isEqLemmaName userName then
@@ -123,7 +137,7 @@ open Lean
             | _ => false
           else
             true
-        let hasNoSourceRange := (← findDeclarationRanges? name).isNone
+        let hasNoSourceRange := (← findDeclarationRanges? declName).isNone
         let isValidImportedAux :=
           hasNoSourceRange &&
           kindOk &&
@@ -133,13 +147,44 @@ open Lean
             | some baseIdx => baseIdx != modIdx
             | none => false
           | none => false
-        if !underSelf && !isValidImportedAux then
+        -- Aeneas's `@[discriminant ...]` macro emits a root-level simple
+        -- instance `instDiscriminant<Enum><Int>` with a declaration range
+        -- inside the inductive type's own range. Restrict this exception
+        -- strictly to SHA-256-pinned Aeneas-extracted `Impl/` modules.
+        let posLe (a b : Lean.Position) : Bool :=
+          a.line < b.line || (a.line == b.line && a.column ≤ b.column)
+        let isAeneasDiscriminantInst : Bool ←
+          if !aeneasExtractedModules.contains modName ||
+              layers[modName]? != some 2 ||
+              !Meta.isInstanceCore env declName then
+            pure false
+          else
+            match info.type.getAppFn, info.type.getAppArgs with
+            | .const fnName _, #[.const targetType _, .const intTy _] =>
+              match targetType, intTy with
+              | .str _ shortEnum, .str _ shortInt =>
+                let expectedInst := Name.mkSimple s!"instDiscriminant{shortEnum}{shortInt}"
+                if fnName != `Aeneas.Std.Discriminant ||
+                    userName != expectedInst ||
+                    env.getModuleIdxFor? targetType != some modIdx then
+                  pure false
+                else
+                  match env.find? targetType with
+                  | some (.inductInfo _) =>
+                    match ← findDeclarationRanges? declName, ← findDeclarationRanges? targetType with
+                    | some ir, some tr =>
+                      pure (posLe tr.range.pos ir.range.pos && posLe ir.range.endPos tr.range.endPos)
+                    | _, _ => pure false
+                  | _ => pure false
+              | _, _ => pure false
+            | _, _ => pure false
+        if !underSelf && !isValidImportedAux && !isAeneasDiscriminantInst then
           throwError "declaration outside module namespace in {modName}: {userName}"
         if let .axiomInfo _ := info then
-          throwError "custom axiom in {modName}: {name}"
-        for ax in ← collectAxioms name do
+          throwError "custom axiom in {modName}: {declName}"
+        for ax in ← collectAxioms declName do
           if !allowed.contains ax then
-            throwError "{name} in {modName} depends on nonstandard axiom {ax}"
+            throwError "{declName} in {modName} depends on nonstandard axiom {ax}"
         checked := checked + 1
 
   for path in expected do

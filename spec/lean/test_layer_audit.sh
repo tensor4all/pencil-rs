@@ -25,7 +25,7 @@ new_case() {
 
 expect_rejected() {
   local name=$1 dir=$2 diagnostic=$3 edge=${4:-}
-  if (cd "$dir" && SKIP_LAYER_MUTATIONS=1 bash verify_lean.sh) >"$tmp/$name.out" 2>&1; then
+  if (cd "$dir" && SKIP_LAYER_MUTATIONS=1 SKIP_RUST_HASH_CHECK=1 bash verify_lean.sh) >"$tmp/$name.out" 2>&1; then
     printf 'Lean module audit accepted mutation %s\n' "$name" >&2
     exit 1
   fi
@@ -62,7 +62,7 @@ namespace PencilSpec.Impl.AlgorithmWrapper
 end PencilSpec.Impl.AlgorithmWrapper
 LEAN
 printf '\nimport PencilSpec.Algorithm.SpecWrapper\nimport PencilSpec.Impl.AlgorithmWrapper\n' >> "$case_dir/PencilSpec.lean"
-if (cd "$case_dir" && SKIP_LAYER_MUTATIONS=1 bash verify_lean.sh) >"$tmp/valid_wrappers.out" 2>&1; then
+if (cd "$case_dir" && SKIP_LAYER_MUTATIONS=1 SKIP_RUST_HASH_CHECK=1 bash verify_lean.sh) >"$tmp/valid_wrappers.out" 2>&1; then
   printf 'valid_wrappers: accepted by moduleData imports\n'
 else
   printf 'valid_wrappers were rejected:\n' >&2
@@ -325,3 +325,122 @@ end PencilSpec.Impl.MetaInject
 LEAN
 printf '\nimport PencilSpec.Impl.MetaInject\n' >> "$case_dir/PencilSpec.lean"
 expect_rejected metaprogramming_add_decl "$case_dir" "forbidden metaprogramming declaration hook"
+
+# 22. Root-level non-Discriminant instance in `Impl/` must be rejected.
+case_dir=$(new_case forged_root_instance_impl)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/ForgedInst.lean" <<'LEAN'
+namespace PencilSpec.Impl.ForgedInst
+inductive Tag where | a
+end PencilSpec.Impl.ForgedInst
+instance : Inhabited PencilSpec.Impl.ForgedInst.Tag := ⟨.a⟩
+LEAN
+printf '\nimport PencilSpec.Impl.ForgedInst\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected forged_root_instance_impl "$case_dir" \
+  'declaration outside module namespace in PencilSpec.Impl.ForgedInst:'
+
+# 23. Root-level `Aeneas.Std.Discriminant` instance in `Algorithm/` must be rejected.
+case_dir=$(new_case forged_discriminant_in_algorithm)
+cat > "$case_dir/PencilSpec/Algorithm/ForgedDiscr.lean" <<'LEAN'
+import Aeneas
+namespace PencilSpec.Algorithm.ForgedDiscr
+@[discriminant isize]
+inductive Tag where | a
+end PencilSpec.Algorithm.ForgedDiscr
+LEAN
+printf '\nimport PencilSpec.Algorithm.ForgedDiscr\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected forged_discriminant_in_algorithm "$case_dir" \
+  'declaration outside module namespace in PencilSpec.Algorithm.ForgedDiscr:'
+
+# 24. Root-level `Aeneas.Std.Discriminant` instance in `Impl/` targeting another module's type must be rejected.
+case_dir=$(new_case forged_discriminant_other_module)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/OtherEnum.lean" <<'LEAN'
+namespace PencilSpec.Impl.OtherEnum
+inductive Tag where | a
+end PencilSpec.Impl.OtherEnum
+LEAN
+cat > "$case_dir/PencilSpec/Impl/ForgedOtherDiscr.lean" <<'LEAN'
+import Aeneas
+import PencilSpec.Impl.OtherEnum
+namespace PencilSpec.Impl.ForgedOtherDiscr
+end PencilSpec.Impl.ForgedOtherDiscr
+instance instForgedOtherDiscr : Aeneas.Std.Discriminant PencilSpec.Impl.OtherEnum.Tag Aeneas.Std.Isize where
+  read_discriminant _ := 0#isize
+LEAN
+printf '\nimport PencilSpec.Impl.OtherEnum\nimport PencilSpec.Impl.ForgedOtherDiscr\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected forged_discriminant_other_module "$case_dir" \
+  'declaration outside module namespace in PencilSpec.Impl.ForgedOtherDiscr:' 'instForgedOtherDiscr'
+
+# 25. Handwritten root `Aeneas.Std.Discriminant` instance for a LOCAL enum in `Impl/` must be rejected.
+case_dir=$(new_case forged_handwritten_local_discriminant)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/HandwrittenLocalDiscr.lean" <<'LEAN'
+import Aeneas
+namespace PencilSpec.Impl.HandwrittenLocalDiscr
+inductive Tag where | a
+end PencilSpec.Impl.HandwrittenLocalDiscr
+instance instHandwrittenLocalDiscr : Aeneas.Std.Discriminant PencilSpec.Impl.HandwrittenLocalDiscr.Tag Aeneas.Std.Isize where
+  read_discriminant _ := 0#isize
+LEAN
+printf '\nimport PencilSpec.Impl.HandwrittenLocalDiscr\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected forged_handwritten_local_discriminant "$case_dir" \
+  'declaration outside module namespace in PencilSpec.Impl.HandwrittenLocalDiscr:' 'instHandwrittenLocalDiscr'
+
+# 26. Root `Aeneas.Std.Discriminant` instance in `Impl/Parent.lean` targeting a child module's enum must be rejected.
+case_dir=$(new_case forged_discriminant_child_module)
+mkdir -p "$case_dir/PencilSpec/Impl/DiscrParent"
+cat > "$case_dir/PencilSpec/Impl/DiscrParent/Child.lean" <<'LEAN'
+namespace PencilSpec.Impl.DiscrParent.Child
+inductive Tag where | a
+end PencilSpec.Impl.DiscrParent.Child
+LEAN
+cat > "$case_dir/PencilSpec/Impl/DiscrParent.lean" <<'LEAN'
+import Aeneas
+import PencilSpec.Impl.DiscrParent.Child
+namespace PencilSpec.Impl.DiscrParent
+end PencilSpec.Impl.DiscrParent
+instance instForgedChildDiscr : Aeneas.Std.Discriminant PencilSpec.Impl.DiscrParent.Child.Tag Aeneas.Std.Isize where
+  read_discriminant _ := 0#isize
+LEAN
+printf '\nimport PencilSpec.Impl.DiscrParent.Child\nimport PencilSpec.Impl.DiscrParent\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected forged_discriminant_child_module "$case_dir" \
+  'declaration outside module namespace in PencilSpec.Impl.DiscrParent:' 'instForgedChildDiscr'
+
+# 27. Omitting the Rust entry from `ScalarKernel.sha256` must be rejected by the manifest check.
+mock_repo="$tmp/omitted_manifest_entry"
+mkdir -p "$mock_repo/crates/pencil-array/src" "$mock_repo/spec/lean/PencilSpec/Impl"
+cp ../../crates/pencil-array/src/scalar_kernel.rs "$mock_repo/crates/pencil-array/src/scalar_kernel.rs"
+cp PencilSpec/Impl/ScalarKernel.lean "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.lean"
+cp verify_lean.sh "$mock_repo/spec/lean/verify_lean.sh"
+grep 'ScalarKernel\.lean' PencilSpec/Impl/ScalarKernel.sha256 > "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.sha256"
+if (cd "$mock_repo/spec/lean" && SKIP_LAYER_MUTATIONS=1 bash verify_lean.sh) >"$tmp/omitted_manifest_entry.out" 2>&1; then
+  printf 'verify_lean.sh accepted ScalarKernel.sha256 with omitted Rust entry\n' >&2
+  exit 1
+fi
+if ! grep -F 'Rust/Lean Aeneas extraction manifest mismatch' "$tmp/omitted_manifest_entry.out" >/dev/null; then
+  printf 'omitted_manifest_entry failed with unexpected diagnostic:\n' >&2
+  tail -30 "$tmp/omitted_manifest_entry.out" >&2
+  exit 1
+fi
+printf 'omitted_manifest_entry: rejected (Rust/Lean Aeneas extraction manifest mismatch)\n'
+
+# 28. Command macro in a non-extracted `Impl/` module emitting a local enum and
+# a `Discriminant` instance under `PencilSpec.Spec.Fft` with identical ranges must be rejected.
+case_dir=$(new_case forged_macro_discriminant_in_impl)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/MacroForgedDiscr.lean" <<'LEAN'
+import Aeneas
+import PencilSpec.Spec.Fft
+namespace PencilSpec.Impl.MacroForgedDiscr
+end PencilSpec.Impl.MacroForgedDiscr
+local macro "emit_forged_discr" t:ident i:ident : command => `(
+  inductive $t where | a
+  instance $i:ident : Aeneas.Std.Discriminant $t Aeneas.Std.Isize where
+    read_discriminant _ := 0#isize
+)
+emit_forged_discr PencilSpec.Impl.MacroForgedDiscr.LocalTag PencilSpec.Spec.Fft.forgedDiscrInst
+LEAN
+printf '\nimport PencilSpec.Impl.MacroForgedDiscr\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected forged_macro_discriminant_in_impl "$case_dir" \
+  'declaration outside module namespace in PencilSpec.Impl.MacroForgedDiscr:' 'PencilSpec.Spec.Fft.forgedDiscrInst'

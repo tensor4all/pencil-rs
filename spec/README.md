@@ -17,8 +17,8 @@ Spec  <  Algorithm  <  Impl
   preflight, binary-search ownership, chunked/packed exchanges, R2R/DHT
   reductions to C2C).
 - **`Impl/`**: Concrete protocol state machines (`spec/tla/Impl/`) refining
-  `Spec/` safety contracts, and the target layer for Phase 2 Rust-to-Lean
-  Aeneas extraction (`spec/lean/PencilSpec/Impl/`, currently empty).
+  `Spec/` safety contracts, and Aeneas-extracted Rust kernels plus end-to-end
+  refinement proofs (`spec/lean/PencilSpec/Impl/`).
 
 Layer direction (`Spec < Algorithm < Impl`) is enforced mechanically in both
 Lean (`audit_layers.py`, `verify_lean.sh` `moduleData.imports` check, and
@@ -54,6 +54,13 @@ Lean (`audit_layers.py`, `verify_lean.sh` `moduleData.imports` check, and
 | [`lean/PencilSpec/Algorithm/Preflight.lean`](lean/PencilSpec/Algorithm/Preflight.lean) | Complemented MAX, fixed header and chunked descriptor agreement, and preflight flags refining `Spec.Collectives` |
 | [`lean/PencilSpec/Algorithm/Collectives.lean`](lean/PencilSpec/Algorithm/Collectives.lean) | `gather` metadata and unpack, checked signed sums (with grouping-sensitive overflow counterexample), and ordered extrema / Boolean reductions refining `Spec.Collectives` |
 
+### `PencilSpec.Impl.*` (Aeneas-extracted Rust kernels and refinement proofs)
+
+| Path | Covers |
+|---|---|
+| [`lean/PencilSpec/Impl/ScalarKernel.lean`](lean/PencilSpec/Impl/ScalarKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-array/src/scalar_kernel.rs`](../crates/pencil-array/src/scalar_kernel.rs) (`partition_range_bounds`, `rem_euclid_pos`, `affine_coordinate_axis`, `partition_owner`) with zero custom axioms; guarded against drift by [`ScalarKernel.sha256`](lean/PencilSpec/Impl/ScalarKernel.sha256) |
+| [`lean/PencilSpec/Impl/ScalarKernelRefinement.lean`](lean/PencilSpec/Impl/ScalarKernelRefinement.lean) | Panic-freedom, overflow-freedom, error completeness, and exact refinement of all four extracted Rust scalar kernels into `Algorithm.ArrayLayout`, `Algorithm.SpatialRemap`, `Spec.Distribution`, and `Spec.Remap` |
+
 ## TLA+ Protocol Models (`spec/tla/`)
 
 See [`tla/README.md`](tla/README.md) for details.
@@ -67,15 +74,21 @@ See [`tla/README.md`](tla/README.md) for details.
 
 ## Trust Boundaries and Unverified Assumptions
 
-Phase 1 verifies mathematical and protocol models inside Lean 4 and TLC. The
-following remain outside the formal proof boundary until subsequent phases:
+The formal proofs verify mathematical contracts, protocol models, and the
+Aeneas-extracted scalar kernels in `crates/pencil-array/src/scalar_kernel.rs`.
+The following remain outside the formal proof boundary:
 
-- **Rust-to-Lean correspondence**: Lean `Algorithm` models are hand-written
-  models of `crates/pencil-array` and `crates/pencil-fft` logic; Phase 2 will
-  extract pure Rust scalar/index kernels via Aeneas into
-  `spec/lean/PencilSpec/Impl/` and prove equivalence against `Algorithm/` and
-  `Spec/`. (Note: Aeneas toolchain alignment with `spec/lean/lean-toolchain`
-  will be handled in Phase 2.)
+- **Rust-to-Lean correspondence**: `crates/pencil-array/src/scalar_kernel.rs`
+  (`partition_range_bounds`, `rem_euclid_pos`, `affine_coordinate_axis`,
+  `partition_owner`) is mechanically extracted by Charon and Aeneas into
+  `PencilSpec.Impl.ScalarKernel` and proven equivalent to `Algorithm/` and
+  `Spec/` in `PencilSpec.Impl.ScalarKernelRefinement` (drift is caught by
+  `ScalarKernel.sha256` in `verify_lean.sh`). Remaining Rust modules in
+  `crates/pencil-array` and `crates/pencil-fft` (wrapper error mapping,
+  packed exchanges, preflight/collectives, and FFT orchestration) remain
+  hand-modeled in `Algorithm/` and verified by review and tests.
+- **Charon and Aeneas translation soundness**: `Impl/` proofs trust Charon's
+  Rust MIR extraction and Aeneas's Lean 4 semantics (`Aeneas.Std`).
 - **MPI runtime & transport**: TLA+ models assume exact collective reductions,
   ordered point-to-point transport without message corruption or MPI error
   returns, and do not model asynchronous MPI progress or arbitrary rank crash.
@@ -90,17 +103,29 @@ following remain outside the formal proof boundary until subsequent phases:
 
 ## Verification
 
-Lean 4 (runs comment-aware `audit_layers.py`, builds `PencilSpec` failing on
-any `sorry` warning, runs 22 isolated layer/namespace/`sorry` audit cases in
-`test_layer_audit.sh`, runs 13 two-sided `Spec`-only witnesses and
-counterexamples in `test_spec_soundness.sh`, and audits every declaration
-namespace, source-range provenance, `moduleData` import edge, and axiom against
-`{propext, Classical.choice, Quot.sound}`):
+Lean 4 (uses `leanprover/lean4:v4.36.0`, `mathlib v4.36.0`, and pinned
+`AeneasVerif/aeneas` Lean runtime without needing Charon or Aeneas binaries in
+CI; checks the canonical two-file `ScalarKernel.sha256` manifest, runs
+comment-aware `audit_layers.py`, builds `PencilSpec` failing on any `sorry`
+warning, runs 29 isolated layer, namespace, discriminant-instance, manifest,
+and `sorry` audit cases in `test_layer_audit.sh`, runs 13 two-sided `Spec`-only
+witnesses and counterexamples in `test_spec_soundness.sh`, and audits every
+declaration namespace, source-range provenance, `moduleData` import edge, and
+axiom against `{propext, Classical.choice, Quot.sound}`):
 
 ```sh
 cd spec/lean
 lake exe cache get
 ./verify_lean.sh
+```
+
+Local regeneration and drift check after editing
+`crates/pencil-array/src/scalar_kernel.rs` (requires Charon and Aeneas binaries
+from the pinned `AeneasVerif/aeneas` release):
+
+```sh
+./spec/lean/extract_aeneas.sh --aeneas-dir /path/to/aeneas
+./spec/lean/extract_aeneas.sh --check --aeneas-dir /path/to/aeneas
 ```
 
 TLA+ (requires Java and pinned `tla2tools.jar` v1.7.4; verifies jar SHA-256,
@@ -114,4 +139,5 @@ code 12, and 11 `AbstractSpec`-breaking mutations expecting exit code 13):
 ```
 
 CI runs both in [`.github/workflows/formal-spec.yml`](../.github/workflows/formal-spec.yml)
-on changes to `spec/**` or manual dispatch.
+on changes to `spec/**`, `crates/pencil-array/src/scalar_kernel.rs`, or the
+workflow file itself, plus manual dispatch.
