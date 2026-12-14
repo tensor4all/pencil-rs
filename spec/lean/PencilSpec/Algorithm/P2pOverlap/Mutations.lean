@@ -31,7 +31,7 @@ private def jump (x : Snapshot 3) (i : Fin 3) (target : Pc) : Snapshot 3 :=
 
 private def run (x : Snapshot 3) (i : Fin 3) (o : Callback) (m : Fault) : Snapshot 3 :=
   Function.update x i { x i with
-    pc := if m = .m6 then .waitSend else .barrier
+    pc := if m = .m7 then .barrier else .waitSend
     cb := some o
     code := status o }
 
@@ -48,7 +48,8 @@ inductive Edge (m : Fault) : Snapshot 3 → Snapshot 3 → Prop where
   | earlyWait {x : Snapshot 3} (i : Fin 3) (h : m = .m7 ∨ m = .m7b)
       (atWait : (x i).pc = .waitRecv) (all : (x i).req.completedRecv = incoming full i) :
       Edge m x (jump x i .waitSend)
-  | drain {x : Snapshot 3} (i : Fin 3) (h : m = .m7) (atWait : (x i).pc = .waitSend)
+  | drain {x : Snapshot 3} (i : Fin 3) (h : m = .m7 ∨ (m = .m7b ∧ (x i).cb ≠ none))
+      (atWait : (x i).pc = .waitSend)
       (left : Finset (Fin 3)) (rem : left = outgoing full i \ (x i).req.completedSend)
       (ne : left.Nonempty) (ready : i ∈ (x (left.min' ne)).req.completedRecv) :
       Edge m x (Function.update x i { x i with req := { (x i).req with
@@ -56,6 +57,9 @@ inductive Edge (m : Fault) : Snapshot 3 → Snapshot 3 → Prop where
   | toCallback {x : Snapshot 3} (i : Fin 3) (atWait : (x i).pc = .waitSend)
       (h : (m = .m7 ∧ (x i).req.completedSend = outgoing full i) ∨
         (m = .m7b ∧ (x i).cb = none)) : Edge m x (jump x i .run)
+  | toBarrier {x : Snapshot 3} (i : Fin 3) (h : m = .m7b) (atWait : (x i).pc = .waitSend)
+      (ran : (x i).cb ≠ none) (all : (x i).req.completedSend = outgoing full i) :
+      Edge m x (jump x i .barrier)
   | callback {x : Snapshot 3} (i : Fin 3) (o : Callback) (atRun : (x i).pc = .run) :
       Edge m x (run x i o m)
 
@@ -141,6 +145,11 @@ private theorem early_wait (m : Fault) (h : m = .m7 ∨ m = .m7b) : Violated m :
   refine ⟨_, _, pre, .earlyWait 0 h rfl (by decide), fun step => ?_⟩
   have ran := (order step (by decide) (by decide)).2 (by decide)
   exact (by decide : ((project full (jump a 0 .waitSend)).rank 0).cbDone ≠ true) ran
+
+theorem callback_routes (x : Snapshot 3) (i : Fin 3) (o : Callback) :
+    (run x i o .m7 i).pc = .barrier ∧ (run x i o .m7b i).pc = .waitSend ∧
+    (run x i o .m7b i).req = (x i).req := by
+  simp [run]
 
 theorem m7 : Violated .m7 := early_wait _ (Or.inl rfl)
 theorem m7b : Violated .m7b := early_wait _ (Or.inr rfl)
