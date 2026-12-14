@@ -157,7 +157,7 @@ private lemma sum_exp_two_pi_div (N : ℕ) (hN : 0 < N) (d : ℤ) :
   have hterm : ∀ k : ℕ,
       Complex.exp (((2 * Real.pi * (d : ℝ) * (k : ℝ) / (N : ℝ) : ℝ) : ℂ) * Complex.I) = ω ^ k := by
     intro k
-    rw [← Complex.exp_natCast_mul]
+    rw [← Complex.exp_nat_mul]
     congr 1
     push_cast
     ring
@@ -199,7 +199,7 @@ private lemma sum_exp_two_pi_div (N : ℕ) (hN : 0 < N) (d : ℤ) :
       exact hdvd ⟨q, Int.cast_injective (α := ℝ) hd_eq⟩
     have hpow : ω ^ N = 1 := by
       dsimp [ω]
-      rw [← Complex.exp_natCast_mul]
+      rw [← Complex.exp_nat_mul]
       have harg :
           (N : ℂ) * (((2 * Real.pi * (d : ℝ) / (N : ℝ) : ℝ) : ℂ) * Complex.I) =
             (d : ℤ) * (2 * Real.pi * Complex.I) := by

@@ -3,6 +3,17 @@ set -euo pipefail
 
 CDPATH='' cd -- "$(dirname -- "$0")"
 
+if [[ "${SKIP_RUST_HASH_CHECK:-0}" != 1 ]]; then
+  if [[ ! -f PencilSpec/Impl/ScalarKernel.sha256 ]]; then
+    echo "error: missing PencilSpec/Impl/ScalarKernel.sha256; run ./extract_aeneas.sh" >&2
+    exit 1
+  fi
+  if ! (cd ../.. && sha256sum -c spec/lean/PencilSpec/Impl/ScalarKernel.sha256 >/dev/null); then
+    echo "error: Rust/Lean Aeneas extraction hash mismatch; re-run ./spec/lean/extract_aeneas.sh" >&2
+    exit 1
+  fi
+fi
+
 python3 -B audit_layers.py PencilSpec
 
 echo "Building PencilSpec..."
@@ -113,8 +124,8 @@ open Lean
           throwError "out-of-layer Lean module namespace: {modName}"
       importsByModule := importsByModule.insert modName (modData.imports.map (·.module))
       for info in modData.constants do
-        let name := info.name
-        let userName := Lean.privateToUserName name
+        let declName := info.name
+        let userName := Lean.privateToUserName declName
         let underSelf := modName.isPrefixOf userName
         let kindOk :=
           if isEqLemmaName userName then
@@ -123,7 +134,7 @@ open Lean
             | _ => false
           else
             true
-        let hasNoSourceRange := (← findDeclarationRanges? name).isNone
+        let hasNoSourceRange := (← findDeclarationRanges? declName).isNone
         let isValidImportedAux :=
           hasNoSourceRange &&
           kindOk &&
@@ -133,13 +144,22 @@ open Lean
             | some baseIdx => baseIdx != modIdx
             | none => false
           | none => false
-        if !underSelf && !isValidImportedAux then
+        -- Aeneas's `@[discriminant ...]` macro emits `Aeneas.Std.Discriminant`
+        -- instances at the root namespace for enums declared in `Impl/` modules.
+        let isAeneasDiscriminantInst : Bool :=
+          layers[modName]? == some 2 &&
+          Meta.isInstanceCore env declName &&
+          match info.type.getAppFn, info.type.getAppArgs with
+          | .const fnName _, #[.const targetType _, _] =>
+            fnName == `Aeneas.Std.Discriminant && modName.isPrefixOf targetType
+          | _, _ => false
+        if !underSelf && !isValidImportedAux && !isAeneasDiscriminantInst then
           throwError "declaration outside module namespace in {modName}: {userName}"
         if let .axiomInfo _ := info then
-          throwError "custom axiom in {modName}: {name}"
-        for ax in ← collectAxioms name do
+          throwError "custom axiom in {modName}: {declName}"
+        for ax in ← collectAxioms declName do
           if !allowed.contains ax then
-            throwError "{name} in {modName} depends on nonstandard axiom {ax}"
+            throwError "{declName} in {modName} depends on nonstandard axiom {ax}"
         checked := checked + 1
 
   for path in expected do
