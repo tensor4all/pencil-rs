@@ -1,4 +1,4 @@
-use std::{cell::RefCell, sync::Arc};
+use std::sync::Arc;
 
 use mpi::datatype::Equivalence;
 use pencil_array::{ExtraShape, Pencil};
@@ -228,7 +228,7 @@ fn build<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usi
                     axes[route.axis].expect("the route contains only selected axes"),
                 )
             });
-            R2rStages::<T>::prepare(exec, operations, *norm).map(RefCell::new)
+            R2rStages::prepare::<T>(exec, operations, *norm)
         },
     )?;
     Ok(
@@ -237,7 +237,7 @@ fn build<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usi
             if super::consume_stage_failure() {
                 return Err(crate::FftError::PreparationFailed.into());
             }
-            local.borrow_mut().run(
+            local.run(
                 &core.exec,
                 stage,
                 core.stages[stage].fold,

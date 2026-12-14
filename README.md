@@ -129,11 +129,10 @@ FFT time goes in the FFT stage's slot. The callback transport reports no
 per-phase `communication` times for that transition.
 
 The local stage folds the buffer into `[leading, line, trailing]` in column-major
-order. For R2R and DHT, construction warms `r2r_into` and `dht_into` for both
-directions and the final partial batch. Each call processes up to eight lines.
-Contiguous out-of-place calls borrow the input and output directly. In-place
-or strided calls reuse two disjoint column-major buffers of at most eight lines
-each, not a second full-array buffer.
+order. R2R and DHT pass these views directly to tenferro for both
+single-buffer and split-buffer stages. Construction warms the local calls in
+both directions. Length-one real FFTW DCT/DST uses a length-two warm-up only
+when the split-buffer stage needs reusable scratch.
 The allocation tests compare the first and later calls with a zero-extent
 control, including at logical rank 9 and real length 1. For real length 1,
 construction first warms a length-four transform. The backend's pool does not
@@ -162,7 +161,7 @@ the same terms as the Fourier families: native DCT, DST, and Hartley stages run
 on `tenferro-fft`'s `fftw` backend.
 
 The distributed backend is pinned by git revision (`tenferro-fft`,
-`tenferro-cpu`, `tenferro-tensor` at `71a5317`) because the published
+`tenferro-cpu`, `tenferro-tensor` at `11e3c90`) because the published
 `tenferro-fft` 0.13.0 lacks the in-place C2C entry points, the borrowed-view
 1-axis executor, and native `fftw` R2R/DHT that this crate needs. `pencil-fft`
 with `distributed` therefore cannot be published until tenferro 0.14 is

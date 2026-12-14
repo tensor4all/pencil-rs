@@ -169,9 +169,9 @@ dependencies = [
 
 [[package]]
 name = "colmat"
-version = "0.34.0"
+version = "0.36.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "377a0236b482724d72c85121804a30499ac73a38ae3d6b7a5e0e54a0e90264fc"
+checksum = "8ac219f3025e58c5242235905a33584b763120a2f32d2f179b0977b2a90fc15c"
 dependencies = [
  "bytemuck",
  "colmat-traits",
@@ -192,9 +192,9 @@ dependencies = [
 
 [[package]]
 name = "colmat-traits"
-version = "0.25.0"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bbf08552b8f5b652984a82f5e67a4560528fdbe70db32f19fc3f6cb7b49414c"
+checksum = "450e64513cadd0eb45ac9036cb85acc462044186f9b7f3b5ebb4d7b683419452"
 dependencies = [
  "bytemuck",
  "dyn-stack",
@@ -224,15 +224,16 @@ dependencies = [
 
 [[package]]
 name = "cpueinsum"
-version = "0.16.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "286cb659bcb038050ffd9b1ab16093f73b4b516723067bdd9029a5eeab977efc"
+checksum = "d1d79ce8f24832c3d2c0b7fc09f5bbcfc907206038d5f7894270ecba48e8a951"
 dependencies = [
  "num-complex",
  "strided-view",
  "t4a-desc",
  "tcontract",
  "tcontract-exec",
+ "tcontract-kernel",
  "thiserror 1.0.69",
 ]
 
@@ -1746,9 +1747,9 @@ dependencies = [
 
 [[package]]
 name = "tcontract"
-version = "0.19.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce3619fcfd60c219518b2cbaef26d57e47715786d7703f53c71a065b67d8352"
+checksum = "7accab81acc273f8853d0f0bb1d2ba3063d52315b4098a1472b1967f6340e9a2"
 dependencies = [
  "colmat",
  "num-complex",
@@ -1767,9 +1768,9 @@ dependencies = [
 
 [[package]]
 name = "tcontract-exec"
-version = "0.15.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b012a81913286f9a615a46f800a25700444e51062d57e126cedc75465ba36d56"
+checksum = "8d32ff75c182ffe17049946331efa33e358c25b4846dc6e55d3114d6b4203f8d"
 dependencies = [
  "colmat",
  "t4a-cost",
@@ -1779,9 +1780,9 @@ dependencies = [
 
 [[package]]
 name = "tcontract-kernel"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "159f26d53c07f60fc70ed050db2ce8a849a568a5909f169fa48d09b449227a9b"
+checksum = "c463c5c46dc245613e7edf3dc1eb4164fd9fd7c0d6df64f54ed6b136c0ff5afe"
 dependencies = [
  "num-complex",
 ]
@@ -1802,12 +1803,12 @@ dependencies = [
 [[package]]
 name = "tenferro-core-ops"
 version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs?rev=71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a#71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a"
+source = "git+https://github.com/tensor4all/tenferro-rs?rev=11e3c904cfadccaa9721b78f145f1939a0b8f0da#11e3c904cfadccaa9721b78f145f1939a0b8f0da"
 
 [[package]]
 name = "tenferro-cpu"
 version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs?rev=71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a#71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a"
+source = "git+https://github.com/tensor4all/tenferro-rs?rev=11e3c904cfadccaa9721b78f145f1939a0b8f0da#11e3c904cfadccaa9721b78f145f1939a0b8f0da"
 dependencies = [
  "colmat",
  "cpueinsum",
@@ -1819,6 +1820,7 @@ dependencies = [
  "strided-kernel",
  "tenferro-core-ops",
  "tenferro-cpu-basic",
+ "tenferro-cpu-fused",
  "tenferro-internal-cpu-kernels",
  "tenferro-runtime",
  "tenferro-tensor",
@@ -1830,7 +1832,7 @@ dependencies = [
 [[package]]
 name = "tenferro-cpu-basic"
 version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs?rev=71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a#71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a"
+source = "git+https://github.com/tensor4all/tenferro-rs?rev=11e3c904cfadccaa9721b78f145f1939a0b8f0da#11e3c904cfadccaa9721b78f145f1939a0b8f0da"
 dependencies = [
  "num-complex",
  "num-traits",
@@ -1840,9 +1842,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tenferro-cpu-fused"
+version = "0.13.0"
+source = "git+https://github.com/tensor4all/tenferro-rs?rev=11e3c904cfadccaa9721b78f145f1939a0b8f0da#11e3c904cfadccaa9721b78f145f1939a0b8f0da"
+dependencies = [
+ "num-complex",
+ "num-traits",
+ "strided-basic",
+ "strided-fused",
+ "tenferro-cpu-basic",
+ "tenferro-tensor",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "tenferro-fft"
 version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs?rev=71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a#71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a"
+source = "git+https://github.com/tensor4all/tenferro-rs?rev=11e3c904cfadccaa9721b78f145f1939a0b8f0da#11e3c904cfadccaa9721b78f145f1939a0b8f0da"
 dependencies = [
  "computegraph",
  "libloading",
@@ -1860,7 +1876,7 @@ dependencies = [
 [[package]]
 name = "tenferro-internal-cpu-kernels"
 version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs?rev=71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a#71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a"
+source = "git+https://github.com/tensor4all/tenferro-rs?rev=11e3c904cfadccaa9721b78f145f1939a0b8f0da#11e3c904cfadccaa9721b78f145f1939a0b8f0da"
 dependencies = [
  "num-complex",
  "num-traits",
@@ -1875,7 +1891,7 @@ dependencies = [
 [[package]]
 name = "tenferro-internal-extension-macros"
 version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs?rev=71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a#71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a"
+source = "git+https://github.com/tensor4all/tenferro-rs?rev=11e3c904cfadccaa9721b78f145f1939a0b8f0da#11e3c904cfadccaa9721b78f145f1939a0b8f0da"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1885,7 +1901,7 @@ dependencies = [
 [[package]]
 name = "tenferro-internal-ops"
 version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs?rev=71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a#71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a"
+source = "git+https://github.com/tensor4all/tenferro-rs?rev=11e3c904cfadccaa9721b78f145f1939a0b8f0da#11e3c904cfadccaa9721b78f145f1939a0b8f0da"
 dependencies = [
  "computegraph",
  "num-complex",
@@ -1898,7 +1914,7 @@ dependencies = [
 [[package]]
 name = "tenferro-runtime"
 version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs?rev=71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a#71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a"
+source = "git+https://github.com/tensor4all/tenferro-rs?rev=11e3c904cfadccaa9721b78f145f1939a0b8f0da#11e3c904cfadccaa9721b78f145f1939a0b8f0da"
 dependencies = [
  "computegraph",
  "lru",
@@ -1915,7 +1931,7 @@ dependencies = [
 [[package]]
 name = "tenferro-tensor"
 version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs?rev=71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a#71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a"
+source = "git+https://github.com/tensor4all/tenferro-rs?rev=11e3c904cfadccaa9721b78f145f1939a0b8f0da#11e3c904cfadccaa9721b78f145f1939a0b8f0da"
 dependencies = [
  "num-complex",
  "num-traits",
@@ -1928,7 +1944,7 @@ dependencies = [
 [[package]]
 name = "tenferro-tensor-core"
 version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs?rev=71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a#71a5317cbf79b8cebab8c1f52ab6356d52b2fa0a"
+source = "git+https://github.com/tensor4all/tenferro-rs?rev=11e3c904cfadccaa9721b78f145f1939a0b8f0da#11e3c904cfadccaa9721b78f145f1939a0b8f0da"
 dependencies = [
  "num-complex",
  "strided-view",

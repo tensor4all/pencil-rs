@@ -26,7 +26,7 @@ part of this release.
   directly, and native FFTW remains explicit opt-in through `system,fftw`
   (`fftw` alone is a weak feature). Julia is not required.
 - `pencil-fft` with `distributed` is pinned to the `tenferro-fft`,
-  `tenferro-cpu`, and `tenferro-tensor` git revision `71a5317`, which is
+  `tenferro-cpu`, and `tenferro-tensor` git revision `11e3c90`, which is
   unpublishable. Before the first publication, re-check prerequisite A4 (a
   published tenferro release, 0.14 or later, carrying the same entry points and
   native `fftw` R2R/DHT) and update the pin, `Cargo.lock`, and these documents
