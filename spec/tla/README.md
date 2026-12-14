@@ -1,59 +1,92 @@
 # TLA+ Protocol Models (`spec/tla/`)
 
-The TLC models are independent of the Cargo workspace. The P2P model covers
-`agree_preflight_and_reservation`, `execute_point_to_point_exchange_core`, and
+The TLC models are independent of the Cargo workspace and follow the three-layer
+structure `Spec < Algorithm < Impl`:
+
+- `Spec/`: Safety-only abstract contracts (`Init /\ [][Next]_vars`) independent
+  of MPI wire shapes, request posting order, and integer status encodings:
+  - [`Spec/CollectiveOperationContract.tla`](Spec/CollectiveOperationContract.tla)
+  - [`Spec/P2pTransposeContract.tla`](Spec/P2pTransposeContract.tla)
+- `Algorithm/`: Reserved for genuinely shared protocol-level abstractions; kept
+  empty until shared rules emerge across concrete protocols.
+- `Impl/`: Concrete protocol state machines with liveness (`EventuallyAllDone`
+  under `WF_vars(Next)`), refinement mappings (`AbstractSpec == Contract!Spec`),
+  and TLC `.cfg` files:
+  - [`Impl/CollectiveProtocol.tla`](Impl/CollectiveProtocol.tla)
+  - [`Impl/P2pOverlapProtocol.tla`](Impl/P2pOverlapProtocol.tla)
+
+The P2P model covers `agree_preflight_and_reservation`,
+`execute_point_to_point_exchange_core`, and
 `execute_point_to_point_exchange_callback` in
 `crates/pencil-array/src/point_to_point_transpose.rs`.
 
 ## Collective preflight and gather
 
-[CollectiveProtocol.tla](CollectiveProtocol.tla) models blocking collectives as
-joint steps. It compares the MPI signature independently of the phase label.
-For `Alltoallv`, it compares each send count with the matching receive count.
-The model checks deadlock freedom and `EventuallyAllDone` under weak fairness.
+[`Impl/CollectiveProtocol.tla`](Impl/CollectiveProtocol.tla) models blocking
+collectives as joint steps, checks deadlock freedom, `EventuallyAllDone` under
+weak fairness, and safety refinement (`AbstractSpec`) against
+[`Spec/CollectiveOperationContract.tla`](Spec/CollectiveOperationContract.tla).
 
-- `CollectiveGather1Rank.cfg` checks local copies without P2P traffic.
-- `CollectiveGather3Ranks.cfg` varies the root and every subset of nonempty
+- `Impl/CollectiveGather1Rank.cfg` checks local copies without P2P traffic.
+- `Impl/CollectiveGather3Ranks.cfg` varies the root and every subset of nonempty
   ranks. It checks seed delivery and one payload rendezvous per non-root,
   even for zero elements. The final gate combines metadata and allocation
   failures and preserves the root's local allocation error.
-- `CollectiveRemap3Ranks.cfg` checks remap preparation and application with
+- `Impl/CollectiveRemap3Ranks.cfg` checks remap preparation and application with
   zero or two extra batches. Preparation can fail after exchanging requests.
   A failed application must not pack, exchange values, or write output.
-- `CollectiveCrossApi3Ranks.cfg` exercises all mixed assignments of gather,
+- `Impl/CollectiveCrossApi3Ranks.cfg` exercises all mixed assignments of gather,
   remap preparation, remap application, and integer sum. After rejecting the
   header mismatch, all ranks retry the same integer sum on the same context.
 
-The inputs model a representative descriptor length, two remap chunks and
-an asymmetric request matrix. Failures represent the first failing stage.
-The model assumes exact reductions and successful transport. The gather
-sender and receiver use the same block count. The model checks the order
-and presence of rendezvous, not agreement on block lengths or asynchronous
-MPI progress. The [Lean modules](../README.md) cover array values.
+The inputs model a representative descriptor length, two remap chunks, and an
+asymmetric request matrix. Failures represent the first failing stage. The model
+assumes exact reductions and successful transport. The gather sender and
+receiver use the same `Count(r)`. The model checks the order and presence of
+rendezvous, not independent block-length agreement or asynchronous MPI progress.
+The [Lean modules](../README.md) cover array values and layout counts.
 
 ## P2P transpose
 
-The four transpose configurations use three ranks, synchronous send completion,
-deadlock checking, and `EventuallyAllDone`:
+[`Impl/P2pOverlapProtocol.tla`](Impl/P2pOverlapProtocol.tla) checks four
+three-rank configurations with synchronous send completion, deadlock checking,
+`EventuallyAllDone`, and safety refinement (`AbstractSpec`) against
+[`Spec/P2pTransposeContract.tla`](Spec/P2pTransposeContract.tla):
 
-- `P2pOverlap3Ranks.cfg`: full all-to-all including self-messages (`SkipSelf = FALSE`).
-- `P2pOverlap3RanksSkipSelf.cfg`: self-skipped exchange (`SkipSelf = TRUE`, `execute_views_with_callback`).
-- `P2pOverlap3RanksSparse.cfg`: asymmetric sparse communication graph.
-- `P2pOverlap3RanksIdleRank.cfg`: rank 2 has zero sends/receives (`length < parts`).
+- `Impl/P2pOverlap3Ranks.cfg`: full all-to-all including self-messages (`SkipSelf = FALSE`).
+- `Impl/P2pOverlap3RanksSkipSelf.cfg`: self-skipped exchange (`SkipSelf = TRUE`, `execute_views_with_callback`).
+- `Impl/P2pOverlap3RanksSparse.cfg`: asymmetric sparse communication graph.
+- `Impl/P2pOverlap3RanksIdleRank.cfg`: rank 2 has zero sends/receives (`length < parts`).
 
-Invariants and state machine transitions are defined directly in
-[P2pOverlapProtocol.tla](P2pOverlapProtocol.tla).
+## Running TLC and Auditing Layers
 
-## Running TLC
-
-Requires Java and `tla2tools.jar`. CI pins the
-[stable v1.7.4 release](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4).
+Requires Java, Python 3, and the pinned
+[TLA+ Tools v1.7.4](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4)
+`tla2tools.jar` (SHA-256 verified by `verify_tla.sh`):
 
 ```sh
 ./verify_tla.sh /path/to/tla2tools.jar
 ```
 
-Register each passing configuration in `verify_tla.sh` as `config.cfg:Model.tla`.
-A model can have several configurations. Each configuration runs in a separate
-TLC metadata directory. The runner rejects duplicate mappings, unregistered
-configurations, and models without a configuration before it starts TLC.
+`verify_tla.sh` performs four checks:
+
+1. **Static layer audit (`audit_tla_layers.py`)**: runs its 6 negative self-tests
+   (plus nested-comment valid case) and verifies unique basenames, comment-aware
+   `EXTENDS`/`INSTANCE` DAG ordering (`Spec < Algorithm < Impl`), and that every
+   `Impl/*.cfg` lists `AbstractSpec` under `PROPERTIES`.
+2. **Positive model checks (8 `Impl/*.cfg` files)**: runs TLC from `Impl/` by
+   basename with absolute `-DTLA-Library` paths (required by TLC v1.7.4 so
+   `SimpleFilenameToStream` does not ignore `TLA-Library`), verifies exit code
+   `0`, zero deadlocks/unspecified transitions, and confirms the expected
+   `Spec/*.tla` contract file was parsed.
+3. **Reachability witnesses (4 negated invariants)**: confirms key execution
+   states (successful gather commit, mixed-API retry commit, P2P `Ok`, and
+   cross-rank `Panic`/`PeerPanicked` precedence) are reachable by asserting TLC
+   exit code `12` and the exact violated invariant name.
+4. **Refinement-breaking mutations (4 isolated `Impl` defects)**: checks
+   `PROPERTIES AbstractSpec` alone (without local `Impl` invariants) and asserts
+   TLC exit code `13` with an `Action property ... of module <Contract> is
+   violated.` diagnostic.
+
+Register each passing positive configuration in `verify_tla.sh` as
+`config.cfg:ImplModel.tla:SpecContract.tla`.

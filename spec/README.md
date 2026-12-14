@@ -3,39 +3,112 @@
 Standalone formal specifications, algebraic proofs, and finite-state protocol
 models, decoupled from the Rust Cargo workspace.
 
-## Modules
+Both the Lean 4 project (`spec/lean/`) and the TLA+ protocol models (`spec/tla/`)
+are organized into three dependency-ordered layers:
+
+```text
+Spec  <  Algorithm  <  Impl
+```
+
+- **`Spec/`**: First-principles mathematical and public API contracts,
+  independent of concrete algorithms or Rust/MPI data representations.
+- **`Algorithm/`**: Concrete algorithmic models and proofs refining `Spec/`
+  contracts (floor-rule partitioning, column-major offsets, complemented-MAX
+  preflight, binary-search ownership, chunked/packed exchanges, R2R/DHT
+  reductions to C2C).
+- **`Impl/`**: Concrete protocol state machines (`spec/tla/Impl/`) refining
+  `Spec/` safety contracts, and the target layer for Phase 2 Rust-to-Lean
+  Aeneas extraction (`spec/lean/PencilSpec/Impl/`, currently empty).
+
+Layer direction (`Spec < Algorithm < Impl`) is enforced mechanically in both
+Lean (`audit_layers.py`, `verify_lean.sh` `moduleData.imports` check, and
+`test_layer_audit.sh`) and TLA+ (`audit_tla_layers.py`).
+
+## Lean 4 Modules (`spec/lean/`)
+
+### `PencilSpec.Spec.*` (first-principles contracts)
 
 | Path | Covers |
 |---|---|
-| `PencilSpec/Spec.lean` | DFT, DHT, and 8 R2R (DCT/DST-I..IV) specs and inversion theorems |
-| `PencilSpec/R2cNd.lean` | Hermitian symmetry, R2C/C2R inversion, N-D axis-separable DFT |
-| `PencilSpec/ArrayLayout.lean` | `pencil-array` floor-rule partitioning, column-major offsets, route conservation |
-| `PencilSpec/SpatialRemap.lean` | Affine remap, binary-search ownership, checked peer slots, and value preservation through both exchanges |
-| `PencilSpec/Transpose.lean` | Local transpose value-level correctness (`LocalTransposePlan::execute_views`) |
-| `PencilSpec/TransposeBuffer.lean` | Packed peer buffer slot bijection and disjoint segments |
-| `PencilSpec/TransposeDistributed.lean` | Distributed transpose region agreement and unique destination writers |
-| `PencilSpec/TransposeExchange.lean` | Flat send/exchange/unpack and `skip_self` value preservation |
-| `PencilSpec/RegionWalk.lean` | Contiguous/strided loop cursor and lane-to-storage correspondence |
-| `PencilSpec/Reductions/{Dht,R2r}ViaC2c.lean` | DHT and R2R reductions to C2C FFT |
-| `PencilSpec/Preflight.lean` | Complemented MAX, fixed header and chunked descriptor agreement, and preflight flags |
-| `PencilSpec/Collectives.lean` | `gather` metadata and unpack, checked signed sums, and partition invariance of ordered extrema and Boolean reductions |
-| `tla/P2pOverlapProtocol.tla` | `pencil-array` preflight/reservation and P2P callback-overlap protocol (see [tla/README.md](tla/README.md)) |
-| `tla/CollectiveProtocol.tla` | Collective phase agreement, remap exchanges, gather rendezvous, and recovery from mismatched API headers |
+| [`lean/PencilSpec/Spec/Fft.lean`](lean/PencilSpec/Spec/Fft.lean) | Unnormalized DFT, DHT, and 8 R2R (DCT/DST-I..IV) definitions and inversion theorems |
+| [`lean/PencilSpec/Spec/R2cNd.lean`](lean/PencilSpec/Spec/R2cNd.lean) | Exact Hermitian symmetry, R2C/C2R inversion, N-D axis-separable DFT |
+| [`lean/PencilSpec/Spec/Distribution.lean`](lean/PencilSpec/Spec/Distribution.lean) | Abstract `Partition1D` (bounds + unique owner, derived `sum_lengths`, optional `Balanced`), `PencilDist`, `LocalStorageLayout`, kept distinct from concrete `PublicFloorRule` and `PublicColMajorContract` |
+| [`lean/PencilSpec/Spec/Remap.lean`](lean/PencilSpec/Spec/Remap.lean) | Periodic affine `destination -> source` bijection, value preservation, and `SameAffineMap` vs `RawOffsetAgreement` |
+| [`lean/PencilSpec/Spec/Transpose.lean`](lean/PencilSpec/Spec/Transpose.lean) | Local/distributed transpose value preservation, `UniqueValueOrigin`, and API state-preservation / pre-callback boundaries |
+| [`lean/PencilSpec/Spec/Collectives.lean`](lean/PencilSpec/Spec/Collectives.lean) | `CollectiveAgree` vs `CollectiveAllValid`, exact associative-commutative monoid partition invariance, `CheckedSumExactOnSuccess`, and `GatherPreservesValues` |
+| [`lean/PencilSpec/Spec/FftApi.lean`](lean/PencilSpec/Spec/FftApi.lean) | `pencil-fft` public API contracts: axis resolution, real-axis-last / half-spectrum parity ambiguity, `FftNorm`/`R2rNorm`, DCT-I length-1 rejection, and tolerance-bounded endpoint acceptance separated from exact Hermitian symmetry |
+
+### `PencilSpec.Algorithm.*` (concrete algorithms refining `Spec`)
+
+| Path | Covers |
+|---|---|
+| [`lean/PencilSpec/Algorithm/ArrayLayout.lean`](lean/PencilSpec/Algorithm/ArrayLayout.lean) | Floor-rule partitioning (`floorPartition1D`, `Balanced`, `PublicFloorRule`), column-major offsets (`PublicColMajorContract`), route conservation |
+| [`lean/PencilSpec/Algorithm/SpatialRemap.lean`](lean/PencilSpec/Algorithm/SpatialRemap.lean) | Affine remap (`i128` bounds, residue reduction), binary-search ownership, checked peer slots, and value preservation refining `Spec.Remap` |
+| [`lean/PencilSpec/Algorithm/Transpose.lean`](lean/PencilSpec/Algorithm/Transpose.lean) | Local transpose value-level correctness (`LocalTransposePlan::execute_views`) refining `Spec.Transpose` |
+| [`lean/PencilSpec/Algorithm/TransposeBuffer.lean`](lean/PencilSpec/Algorithm/TransposeBuffer.lean) | Packed peer buffer slot bijection and disjoint segments |
+| [`lean/PencilSpec/Algorithm/TransposeDistributed.lean`](lean/PencilSpec/Algorithm/TransposeDistributed.lean) | Distributed transpose region agreement, `Pencil.toPencilDist`, and unique destination writers |
+| [`lean/PencilSpec/Algorithm/TransposeExchange.lean`](lean/PencilSpec/Algorithm/TransposeExchange.lean) | Flat send/exchange/unpack and `skip_self` value preservation refining `Spec.Transpose` |
+| [`lean/PencilSpec/Algorithm/RegionWalk.lean`](lean/PencilSpec/Algorithm/RegionWalk.lean) | Contiguous/strided loop cursor and lane-to-storage correspondence |
+| [`lean/PencilSpec/Algorithm/Reductions/DhtViaC2c.lean`](lean/PencilSpec/Algorithm/Reductions/DhtViaC2c.lean) | DHT via complex forward DFT + mirror extraction |
+| [`lean/PencilSpec/Algorithm/Reductions/R2rViaC2c.lean`](lean/PencilSpec/Algorithm/Reductions/R2rViaC2c.lean) | All 8 R2R transforms via symmetric/antisymmetric embedding + complex forward DFT |
+| [`lean/PencilSpec/Algorithm/Preflight.lean`](lean/PencilSpec/Algorithm/Preflight.lean) | Complemented MAX, fixed header and chunked descriptor agreement, and preflight flags refining `Spec.Collectives` |
+| [`lean/PencilSpec/Algorithm/Collectives.lean`](lean/PencilSpec/Algorithm/Collectives.lean) | `gather` metadata and unpack, checked signed sums (with grouping-sensitive overflow counterexample), and ordered extrema / Boolean reductions refining `Spec.Collectives` |
+
+## TLA+ Protocol Models (`spec/tla/`)
+
+See [`tla/README.md`](tla/README.md) for details.
+
+| Path | Layer | Covers |
+|---|---|---|
+| [`tla/Spec/CollectiveOperationContract.tla`](tla/Spec/CollectiveOperationContract.tla) | `Spec` | Safety-only abstract lifecycle for collective admission, payload activation/writes, outcome agreement, and retry after rejection |
+| [`tla/Spec/P2pTransposeContract.tla`](tla/Spec/P2pTransposeContract.tla) | `Spec` | Safety-only abstract contract for preflight/reserve gating, recv-before-callback, send-drain before return, and outcome precedence |
+| [`tla/Impl/CollectiveProtocol.tla`](tla/Impl/CollectiveProtocol.tla) | `Impl` | Blocking collective phase agreement, remap exchanges, gather rendezvous, retry recovery, liveness, and `AbstractSpec` refinement |
+| [`tla/Impl/P2pOverlapProtocol.tla`](tla/Impl/P2pOverlapProtocol.tla) | `Impl` | `pencil-array` preflight/reservation and P2P callback-overlap protocol, liveness, and `AbstractSpec` refinement |
+
+## Trust Boundaries and Unverified Assumptions
+
+Phase 1 verifies mathematical and protocol models inside Lean 4 and TLC. The
+following remain outside the formal proof boundary until subsequent phases:
+
+- **Rust-to-Lean correspondence**: Lean `Algorithm` models are hand-written
+  models of `crates/pencil-array` and `crates/pencil-fft` logic; Phase 2 will
+  extract pure Rust scalar/index kernels via Aeneas into
+  `spec/lean/PencilSpec/Impl/` and prove equivalence against `Algorithm/` and
+  `Spec/`. (Note: Aeneas toolchain alignment with `spec/lean/lean-toolchain`
+  will be handled in Phase 2.)
+- **MPI runtime & transport**: TLA+ models assume exact collective reductions,
+  ordered point-to-point transport without message corruption or MPI error
+  returns, and do not model asynchronous MPI progress or arbitrary rank crash.
+  In `CollectiveProtocol.tla`, gather send and receive use the same `Count(r)`
+  (block-count agreement is checked in Lean, not modeled independently in TLC).
+- **Floating-point arithmetic**: Lean FFT/R2R/DHT proofs are over exact `ℝ`/`ℂ`;
+  IEEE-754 rounding, NaN, signed-zero bit patterns, and finite-precision
+  tolerance calibration are tested in Rust/FFTW reference suites.
+- **OS, memory allocator, and panic unwinding**: Rust allocator failures beyond
+  modeled `try_reserve` gates, FFI safety, and arbitrary panic rollback after a
+  user callback has mutated destination buffers are outside these models.
 
 ## Verification
 
-Lean 4 (builds `PencilSpec`, checks all `.lean` files are imported, and audits
-axioms against `{propext, Classical.choice, Quot.sound}`):
+Lean 4 (runs `audit_layers.py`, builds `PencilSpec`, runs 7 isolated layer-audit
+mutations in `test_layer_audit.sh`, runs 11 two-sided `Spec`-only witnesses and
+counterexamples in `test_spec_soundness.sh`, and audits every declaration and
+`moduleData` import edge against `{propext, Classical.choice, Quot.sound}`):
 
 ```sh
+cd spec/lean
 lake exe cache get
 ./verify_lean.sh
 ```
 
-TLA+ (requires Java and `tla2tools.jar`):
+TLA+ (requires Java and pinned `tla2tools.jar` v1.7.4; verifies jar SHA-256,
+runs `audit_tla_layers.py` self-tests and layer audit, checks all 8 positive
+`Impl/` configs with `AbstractSpec` refinement, 4 reachability witnesses
+expecting exit code 12, and 4 `AbstractSpec`-breaking mutations expecting exit
+code 13):
 
 ```sh
-./tla/verify_tla.sh /path/to/tla2tools.jar
+./spec/tla/verify_tla.sh /path/to/tla2tools.jar
 ```
 
 CI runs both in [`.github/workflows/formal-spec.yml`](../.github/workflows/formal-spec.yml)
