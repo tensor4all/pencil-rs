@@ -229,6 +229,19 @@ fn region_offsets_preserve_zero_and_empty_cases() {
     }
 }
 
+fn identity_metadata<const N: usize>(
+    local_ranges: [Range<usize>; N],
+    local_shape_memory: [usize; N],
+    local_len: usize,
+) -> RegionMetadata<N> {
+    RegionMetadata {
+        local_ranges,
+        local_shape_memory,
+        permutation: AxisPermutation::identity(),
+        local_len,
+    }
+}
+
 // clippy's single_range_in_vec_init misreads one-axis `[Range; 1]` arrays.
 #[allow(clippy::single_range_in_vec_init)]
 #[test]
@@ -236,35 +249,20 @@ fn region_offsets_check_storage_and_usize_boundaries() {
     let maximum = usize::MAX;
     let half = maximum / 2 + 1;
 
-    let tall = RegionMetadata {
-        local_ranges: [0..half],
-        local_shape_memory: [half],
-        permutation: AxisPermutation::identity(),
-        local_len: half,
-    };
+    let tall = identity_metadata([0..half], [half], half);
     assert_eq!(checked_offsets(&tall, &[0..1], 2, half + 1), Ok(()));
     assert_eq!(
         checked_offsets(&tall, &[0..1], 3, maximum),
         Err(TransposeError::PreparationFailed),
     );
 
-    let huge_local = RegionMetadata {
-        local_ranges: [0..maximum],
-        local_shape_memory: [maximum],
-        permutation: AxisPermutation::identity(),
-        local_len: maximum,
-    };
+    let huge_local = identity_metadata([0..maximum], [maximum], maximum);
     assert_eq!(
         checked_offsets(&huge_local, &[1..2], 2, maximum),
         Err(TransposeError::PreparationFailed),
     );
 
-    let single = RegionMetadata {
-        local_ranges: [0..1],
-        local_shape_memory: [1],
-        permutation: AxisPermutation::identity(),
-        local_len: 1,
-    };
+    let single = identity_metadata([0..1], [1], 1);
     assert_eq!(checked_offsets(&single, &[0..1], 1, 1), Ok(()));
     assert_eq!(
         checked_offsets(&single, &[0..1], 1, 0),
@@ -272,67 +270,38 @@ fn region_offsets_check_storage_and_usize_boundaries() {
     );
 
     let half = maximum / 2;
-    let column_major_multiplication = RegionMetadata {
-        local_ranges: [0..half + 1, 0..3],
-        local_shape_memory: [half + 1, 3],
-        permutation: AxisPermutation::identity(),
-        local_len: maximum,
-    };
+    let column_major_multiplication =
+        identity_metadata([0..half + 1, 0..3], [half + 1, 3], maximum);
     assert_eq!(
         checked_offsets(&column_major_multiplication, &[0..1, 2..3], 1, maximum),
         Err(TransposeError::PreparationFailed),
     );
 
-    let column_major_addition = RegionMetadata {
-        local_ranges: [0..half, 0..3],
-        local_shape_memory: [half, 3],
-        permutation: AxisPermutation::identity(),
-        local_len: maximum,
-    };
+    let column_major_addition = identity_metadata([0..half, 0..3], [half, 3], maximum);
     assert_eq!(
         checked_offsets(&column_major_addition, &[2..3, 2..3], 1, maximum),
         Err(TransposeError::PreparationFailed),
     );
 
-    let region_product = RegionMetadata {
-        local_ranges: [0..maximum, 0..2],
-        local_shape_memory: [maximum, 2],
-        permutation: AxisPermutation::identity(),
-        local_len: 1,
-    };
+    let region_product = identity_metadata([0..maximum, 0..2], [maximum, 2], 1);
     assert_eq!(
         checked_offsets(&region_product, &[0..maximum, 0..2], 1, maximum),
         Err(TransposeError::PreparationFailed),
     );
 
-    let zero_extent = RegionMetadata {
-        local_ranges: [0..2, 0..2],
-        local_shape_memory: [0, 2],
-        permutation: AxisPermutation::identity(),
-        local_len: 1,
-    };
+    let zero_extent = identity_metadata([0..2, 0..2], [0, 2], 1);
     assert_eq!(
         checked_offsets(&zero_extent, &[0..1, 0..1], 1, maximum),
         Err(TransposeError::PreparationFailed),
     );
 
-    let short_memory = RegionMetadata {
-        local_ranges: [0..2, 0..2],
-        local_shape_memory: [1, 2],
-        permutation: AxisPermutation::identity(),
-        local_len: 1,
-    };
+    let short_memory = identity_metadata([0..2, 0..2], [1, 2], 1);
     assert_eq!(
         checked_offsets(&short_memory, &[1..2, 0..1], 1, maximum),
         Err(TransposeError::PreparationFailed),
     );
 
-    let zero_product = RegionMetadata {
-        local_ranges: [0..maximum, 0..2, 0..0],
-        local_shape_memory: [maximum, 2, 0],
-        permutation: AxisPermutation::identity(),
-        local_len: 0,
-    };
+    let zero_product = identity_metadata([0..maximum, 0..2, 0..0], [maximum, 2, 0], 0);
     assert_eq!(
         checked_offsets(&zero_product, &[0..maximum, 0..2, 0..0], 1, 0),
         Ok(()),
@@ -684,20 +653,41 @@ fn both_modes() -> [CommunicationMode; 2] {
     ]
 }
 
+fn assert_requirements<const N: usize>(
+    peers: &[PeerMetadata<N>],
+    batch: usize,
+    mode: CommunicationMode,
+    expected: Result<(usize, usize), TransposeError>,
+) {
+    assert_eq!(
+        workspace_requirements_for_peers(peers, batch, mode),
+        expected.map(|(send_len, receive_len)| TransposeWorkspaceRequirements {
+            send_len,
+            receive_len,
+        }),
+    );
+}
+
+fn assert_prepared_err<const N: usize>(
+    peers: &[PeerMetadata<N>],
+    batch: usize,
+    coordinate_extent: usize,
+    mode: CommunicationMode,
+    expected: TransposeError,
+) {
+    assert_eq!(
+        prepare_counts(peers, batch, coordinate_extent, mode).unwrap_err(),
+        expected,
+    );
+}
+
 #[test]
 fn count_limits_accept_issue_peer_sizes() {
     let count = usize::try_from(1_500_000_000_u64).unwrap();
     let total = usize::try_from(3_000_000_000_u64).unwrap();
     let peers = count_test_peers(&[(count, 0), (count, count)]);
     for mode in both_modes() {
-        let requirements = workspace_requirements_for_peers(&peers, 1, mode).unwrap();
-        assert_eq!(
-            requirements,
-            TransposeWorkspaceRequirements {
-                send_len: total,
-                receive_len: total,
-            }
-        );
+        assert_requirements(&peers, 1, mode, Ok((total, total)));
 
         let prepared = prepare_counts(&peers, 1, peers.len(), mode).unwrap();
         assert_eq!(prepared.send_counts, count_values(&[count, count]));
@@ -731,14 +721,11 @@ fn count_limits_keep_point_to_point_displacements_in_usize() {
     let total = 3 * count;
     let peers = count_test_peers(&[(count, 0), (count, count), (count, 2 * count)]);
 
-    let requirements =
-        workspace_requirements_for_peers(&peers, 1, CommunicationMode::PointToPoint).unwrap();
-    assert_eq!(
-        requirements,
-        TransposeWorkspaceRequirements {
-            send_len: total,
-            receive_len: total,
-        }
+    assert_requirements(
+        &peers,
+        1,
+        CommunicationMode::PointToPoint,
+        Ok((total, total)),
     );
     let prepared = prepare_counts(&peers, 1, peers.len(), CommunicationMode::PointToPoint).unwrap();
     assert_eq!(prepared.send_counts, count_values(&[count, count, count]));
@@ -749,12 +736,17 @@ fn count_limits_keep_point_to_point_displacements_in_usize() {
     assert!(prepared.send_displacements.is_empty());
     assert!(prepared.receive_displacements.is_empty());
 
-    assert_eq!(
-        workspace_requirements_for_peers(&peers, 1, CommunicationMode::AllToAllv).unwrap_err(),
-        TransposeError::CountOverflow,
+    assert_requirements(
+        &peers,
+        1,
+        CommunicationMode::AllToAllv,
+        Err(TransposeError::CountOverflow),
     );
-    assert_eq!(
-        prepare_counts(&peers, 1, peers.len(), CommunicationMode::AllToAllv).unwrap_err(),
+    assert_prepared_err(
+        &peers,
+        1,
+        peers.len(),
+        CommunicationMode::AllToAllv,
         TransposeError::CountOverflow,
     );
 }
@@ -767,14 +759,7 @@ fn count_limits_bound_peer_counts_and_arithmetic() {
 
     for mode in both_modes() {
         let peers = count_test_peers(&[(maximum, 0)]);
-        let requirements = workspace_requirements_for_peers(&peers, 1, mode).unwrap();
-        assert_eq!(
-            requirements,
-            TransposeWorkspaceRequirements {
-                send_len: maximum,
-                receive_len: maximum,
-            }
-        );
+        assert_requirements(&peers, 1, mode, Ok((maximum, maximum)));
         let prepared = prepare_counts(&peers, 1, peers.len(), mode).unwrap();
         assert_eq!(prepared.send_counts, count_values(&[maximum]));
         assert_eq!(prepared.receive_counts, count_values(&[maximum]));
@@ -785,52 +770,33 @@ fn count_limits_bound_peer_counts_and_arithmetic() {
         (&[(maximum, 0)], 2),
         (&[(half, 0)], 2),
         (&[(0, half)], 2),
+        (&[(1, usize::MAX)], 1),
     ];
     for mode in both_modes() {
         for &(segments, batch) in overflow_cases {
             let peers = count_test_peers(segments);
-            assert_eq!(
-                workspace_requirements_for_peers(&peers, batch, mode).unwrap_err(),
-                TransposeError::CountOverflow,
-            );
-            assert_eq!(
-                prepare_counts(&peers, batch, peers.len(), mode).unwrap_err(),
+            assert_requirements(&peers, batch, mode, Err(TransposeError::CountOverflow));
+            assert_prepared_err(
+                &peers,
+                batch,
+                peers.len(),
+                mode,
                 TransposeError::CountOverflow,
             );
         }
 
-        let peers = count_test_peers(&[(1, usize::MAX)]);
-        assert_eq!(
-            workspace_requirements_for_peers(&peers, 1, mode).unwrap_err(),
-            TransposeError::CountOverflow,
-        );
-        assert_eq!(
-            prepare_counts(&peers, 1, peers.len(), mode).unwrap_err(),
-            TransposeError::CountOverflow,
-        );
-
         let peers = count_test_peers(&[(1, 1)]);
-        assert_eq!(
-            workspace_requirements_for_peers(&peers, 1, mode).unwrap(),
-            TransposeWorkspaceRequirements {
-                send_len: 1,
-                receive_len: 1,
-            }
-        );
-        assert_eq!(
-            prepare_counts(&peers, 1, peers.len(), mode).unwrap_err(),
+        assert_requirements(&peers, 1, mode, Ok((1, 1)));
+        assert_prepared_err(
+            &peers,
+            1,
+            peers.len(),
+            mode,
             TransposeError::PreparationFailed,
         );
 
         let peers = count_test_peers(&[(usize::MAX, usize::MAX)]);
-        let requirements = workspace_requirements_for_peers(&peers, 0, mode).unwrap();
-        assert_eq!(
-            requirements,
-            TransposeWorkspaceRequirements {
-                send_len: 0,
-                receive_len: 0,
-            }
-        );
+        assert_requirements(&peers, 0, mode, Ok((0, 0)));
         let prepared = prepare_counts(&peers, 0, peers.len(), mode).unwrap();
         assert_eq!(prepared.send_counts, count_values(&[0]));
         assert_eq!(prepared.receive_counts, count_values(&[0]));
@@ -855,12 +821,12 @@ fn count_limits_check_send_and_receive_independently() {
             for (segments, batch) in [(vec![(half, 0)], 2usize), (vec![(above_maximum, 0)], 1)] {
                 let mut peers = count_test_peers(&segments);
                 zero_direction(&mut peers, send_side);
-                assert_eq!(
-                    workspace_requirements_for_peers(&peers, batch, mode).unwrap_err(),
-                    TransposeError::CountOverflow,
-                );
-                assert_eq!(
-                    prepare_counts(&peers, batch, peers.len(), mode).unwrap_err(),
+                assert_requirements(&peers, batch, mode, Err(TransposeError::CountOverflow));
+                assert_prepared_err(
+                    &peers,
+                    batch,
+                    peers.len(),
+                    mode,
                     TransposeError::CountOverflow,
                 );
             }
@@ -868,15 +834,12 @@ fn count_limits_check_send_and_receive_independently() {
             let mut peers = count_test_peers(&[(1, 1)]);
             zero_direction(&mut peers, send_side);
             let (send_len, receive_len) = if send_side { (1, 0) } else { (0, 1) };
-            assert_eq!(
-                workspace_requirements_for_peers(&peers, 1, mode).unwrap(),
-                TransposeWorkspaceRequirements {
-                    send_len,
-                    receive_len,
-                }
-            );
-            assert_eq!(
-                prepare_counts(&peers, 1, peers.len(), mode).unwrap_err(),
+            assert_requirements(&peers, 1, mode, Ok((send_len, receive_len)));
+            assert_prepared_err(
+                &peers,
+                1,
+                peers.len(),
+                mode,
                 TransposeError::PreparationFailed,
             );
         }
@@ -885,43 +848,33 @@ fn count_limits_check_send_and_receive_independently() {
 
 #[test]
 fn count_limits_reject_invalid_peer_indices() {
-    let expected = TransposeWorkspaceRequirements {
-        send_len: 1,
-        receive_len: 1,
-    };
     for mode in both_modes() {
         let mut peers = count_test_peers(&[(1, 0)]);
         peers[0].peer_rank = -1;
-        assert_eq!(
-            workspace_requirements_for_peers(&peers, 1, mode).unwrap(),
-            expected,
-        );
-        assert_eq!(
-            prepare_counts(&peers, 1, peers.len(), mode).unwrap_err(),
+        assert_requirements(&peers, 1, mode, Ok((1, 1)));
+        assert_prepared_err(
+            &peers,
+            1,
+            peers.len(),
+            mode,
             TransposeError::PreparationFailed,
         );
 
         let mut peers = count_test_peers(&[(1, 0)]);
         peers[0].peer_rank = 1;
-        assert_eq!(
-            workspace_requirements_for_peers(&peers, 1, mode).unwrap(),
-            expected,
-        );
-        assert_eq!(
-            prepare_counts(&peers, 1, peers.len(), mode).unwrap_err(),
+        assert_requirements(&peers, 1, mode, Ok((1, 1)));
+        assert_prepared_err(
+            &peers,
+            1,
+            peers.len(),
+            mode,
             TransposeError::PreparationFailed,
         );
 
         let mut peers = count_test_peers(&[(1, 0)]);
         peers[0].peer_coordinate = 1;
-        assert_eq!(
-            workspace_requirements_for_peers(&peers, 1, mode).unwrap(),
-            expected,
-        );
-        assert_eq!(
-            prepare_counts(&peers, 1, 1, mode).unwrap_err(),
-            TransposeError::PreparationFailed,
-        );
+        assert_requirements(&peers, 1, mode, Ok((1, 1)));
+        assert_prepared_err(&peers, 1, 1, mode, TransposeError::PreparationFailed);
     }
 }
 
