@@ -11,13 +11,7 @@
 
 #![cfg(all(feature = "distributed", feature = "fftw"))]
 
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-    num::NonZeroUsize,
-    path::Path,
-    sync::Arc,
-};
+use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 use mpi::collective::CommunicatorCollectives;
 use mpi::datatype::Equivalence;
@@ -30,58 +24,12 @@ use pencil_fft::{
 use tenferro_fft::R2rKind;
 use tenferro_tensor::TensorScalar;
 
-thread_local! {
-    static TRACKING: Cell<bool> = const { Cell::new(false) };
-    static COUNT: Cell<usize> = const { Cell::new(0) };
-}
-
-struct CountingAllocator;
+#[path = "support/counting_alloc.rs"]
+mod counting_alloc;
+use counting_alloc::measure;
 
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
-
-fn record() {
-    TRACKING.with(|tracking| {
-        if tracking.get() {
-            COUNT.with(|count| count.set(count.get() + 1));
-        }
-    });
-}
-
-// SAFETY: every method delegates to `System` with the same arguments, and the
-// tracked state is thread-local, so other test threads are unaffected.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record();
-        // SAFETY: forwards the caller's layout and pointer contract to `System`.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record();
-        // SAFETY: forwards the caller's layout and pointer contract to `System`.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        // SAFETY: forwards the caller's layout and pointer contract to `System`.
-        unsafe { System.dealloc(pointer, layout) }
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        record();
-        // SAFETY: forwards the caller's layout, size and pointer contract to `System`.
-        unsafe { System.realloc(pointer, layout, new_size) }
-    }
-}
-
-fn measure(run: impl FnOnce()) -> usize {
-    COUNT.with(|slot| slot.set(0));
-    TRACKING.with(|tracking| tracking.set(true));
-    run();
-    TRACKING.with(|tracking| tracking.set(false));
-    COUNT.with(Cell::get)
-}
+static ALLOCATOR: counting_alloc::CountingAllocator = counting_alloc::CountingAllocator;
 
 fn fftw_engine(planning: FftwPlanning, threads: usize) -> CpuEngine {
     let threads = NonZeroUsize::new(threads).expect("a positive FFTW thread count");
