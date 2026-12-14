@@ -1,0 +1,124 @@
+import PencilSpec.Spec.P2pTransposeContract
+import Mathlib.Data.Finset.Max
+
+/-! Synchronous overlap protocol from `Impl/P2pOverlapProtocol.tla`.
+The active phase stores only the peers still to visit. Earlier phases have
+visited all their peers and later phases have visited none. -/
+namespace PencilSpec.Algorithm.P2pOverlap.Model
+
+open PencilSpec.Spec.Protocol PencilSpec.Spec.P2pTransposeContract
+
+variable {n : ℕ}
+
+structure Plan (n : ℕ) where
+  edge : Fin n → Fin n → Bool
+  preflight : Fin n → Bool
+  reserved : Fin n → Bool
+
+variable (p : Plan n)
+
+def incoming (r : Fin n) := Finset.univ.filter (fun s => p.edge s r)
+def outgoing (r : Fin n) := Finset.univ.filter (fun d => p.edge r d)
+
+def input : Input n where
+  preflight := p.preflight
+  reserve r := p.preflight r && p.reserved r
+  receives r := decide (incoming p r ≠ ∅)
+  sends r := decide (outgoing p r ≠ ∅)
+
+inductive Phase (n : ℕ) where
+  | postRecv (left : Finset (Fin n))
+  | postSend (left : Finset (Fin n))
+  | waitRecv (left : Finset (Fin n))
+  | run
+  | waitSend (o : Callback) (left : Finset (Fin n))
+  | barrier (o : Callback)
+  deriving DecidableEq
+
+abbrev Ranks (n : ℕ) := Fin n → Phase n
+
+inductive Machine (n : ℕ) where
+  | enter
+  | rejected
+  | active (ranks : Ranks n)
+  | done (results : Fin n → Callback)
+
+/-- Data exposed to the concrete comparison, not just the abstract contract. -/
+structure Requests (n : ℕ) where
+  postedRecv : Finset (Fin n)
+  postedSend : Finset (Fin n)
+  completedRecv : Finset (Fin n)
+  completedSend : Finset (Fin n)
+
+def requests (r : Fin n) : Phase n → Requests n
+  | .postRecv a => ⟨incoming p r \ a, ∅, ∅, ∅⟩
+  | .postSend a => ⟨incoming p r, outgoing p r \ a, ∅, ∅⟩
+  | .waitRecv a => ⟨incoming p r, outgoing p r, incoming p r \ a, ∅⟩
+  | .run => ⟨incoming p r, outgoing p r, incoming p r, ∅⟩
+  | .waitSend _ a => ⟨incoming p r, outgoing p r, incoming p r, outgoing p r \ a⟩
+  | .barrier _ => ⟨incoming p r, outgoing p r, incoming p r, outgoing p r⟩
+
+def callback : Phase n → Option Callback
+  | .waitSend o _ | .barrier o => some o
+  | _ => none
+
+def atBarrier : Phase n → Bool
+  | .barrier _ => true
+  | _ => false
+
+def first : Ranks n := fun i => .postRecv (incoming p i)
+
+def outcomes (a : Ranks n) (i : Fin n) := (callback (a i)).getD .ok
+
+def passed : Bool := (List.finRange n).all fun r => p.preflight r && p.reserved r
+
+def afterCheck : Machine n := if passed p then .active (first p) else .rejected
+
+inductive Action (n : ℕ) where
+  | preflight
+  | postRecv (r : Fin n) (peer : Option (Fin n))
+  | postSend (r : Fin n) (peer : Option (Fin n))
+  | waitRecv (r : Fin n) (peer : Option (Fin n))
+  | run (r : Fin n) (o : Callback)
+  | waitSend (r : Fin n) (peer : Option (Fin n))
+  | status
+  | terminated
+  deriving DecidableEq
+
+/-- A blocked head request cannot be skipped in favor of a later peer. -/
+def visit (left : Finset (Fin n)) (ready : Fin n → Bool)
+    (label : Option (Fin n) → Action n) (stay : Finset (Fin n) → Phase n)
+    (advance : Phase n) : List (Action n × Phase n) :=
+  if h : left.Nonempty then
+    let peer := left.min' h
+    if ready peer then [(label (some peer), stay (left.erase peer))] else []
+  else [(label none, advance)]
+
+def choices (a : Ranks n) (r : Fin n) : Phase n → List (Action n × Phase n)
+  | .postRecv left => visit left (fun _ => true) (.postRecv r) .postRecv (.postSend (outgoing p r))
+  | .postSend left => visit left (fun _ => true) (.postSend r) .postSend (.waitRecv (incoming p r))
+  | .waitRecv left => visit left (fun s => decide (r ∈ (requests p s (a s)).postedSend))
+      (.waitRecv r) .waitRecv .run
+  | .run => [Callback.ok, .err, .panic].map fun o => (.run r o, .waitSend o (outgoing p r))
+  | .waitSend o left => visit left (fun d => decide (r ∈ (requests p d (a d)).completedRecv))
+      (.waitSend r) (.waitSend o) (.barrier o)
+  | .barrier _ => []
+
+def successors : Machine n → List (Action n × Machine n)
+  | .enter => [(.preflight, afterCheck p)]
+  | .active a =>
+    if ∀ r, atBarrier (a r) = true then [(.status, .done (outcomes a))]
+    else (List.finRange n).flatMap fun r =>
+      (choices p a r (a r)).map fun (label, q) => (label, .active (Function.update a r q))
+  | .done cb => [(.terminated, .done cb)]
+  | .rejected => [(.terminated, .rejected)]
+
+def protocol : System (Machine n) where
+  init := (· = .enter)
+  next s t := ∃ event, (event, t) ∈ successors p s
+
+def allDone : Machine n → Bool
+  | .rejected | .done _ => true
+  | _ => false
+
+end PencilSpec.Algorithm.P2pOverlap.Model

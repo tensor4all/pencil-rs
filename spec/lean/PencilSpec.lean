@@ -19,6 +19,8 @@ import PencilSpec.Algorithm.Reductions.R2rViaC2c
 import PencilSpec.Algorithm.RegionWalk
 import PencilSpec.Algorithm.Preflight
 import PencilSpec.Algorithm.Collectives
+import PencilSpec.Algorithm.P2pOverlap.Observation
+import PencilSpec.Algorithm.P2pOverlap.Progress
 
 import PencilSpec.Impl.ScalarKernel
 import PencilSpec.Impl.ScalarKernelRefinement
