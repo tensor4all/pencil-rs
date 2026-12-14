@@ -33,7 +33,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/mathlib
-          key: mathlib-cache-${{ hashFiles('spec/lake-manifest.json') }}
+          key: mathlib-cache-${{ hashFiles('spec/lean/lake-manifest.json') }}
           restore-keys: |
             mathlib-cache-
 
@@ -47,15 +47,15 @@ jobs:
           tar -xzf /tmp/elan.tar.gz -C /tmp/elan-init
           /tmp/elan-init/elan-init -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          "$HOME/.elan/bin/elan" toolchain install "$(cat spec/lean-toolchain)"
-          (cd spec && "$HOME/.elan/bin/lean" --version)
+          "$HOME/.elan/bin/elan" toolchain install "$(cat spec/lean/lean-toolchain)"
+          (cd spec/lean && "$HOME/.elan/bin/lean" --version)
 
       - name: Fetch Mathlib prebuilt cache
-        working-directory: spec
+        working-directory: spec/lean
         run: lake exe cache get
 
       - name: Build and audit Lean 4 proofs
-        run: ./spec/verify_lean.sh
+        run: ./spec/lean/verify_lean.sh
 
   tla-models:
     runs-on: ubuntu-24.04
