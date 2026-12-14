@@ -79,16 +79,11 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         if rank == 0 {
             inject_prepare_failure();
         }
-        match new_plan(&topology, &options) {
-            Ok(_) => panic!("the injected preparation failure was not reported"),
-            Err(MpiFftError::Fft(FftError::PreparationFailed)) => {
-                assert_eq!(rank, 0, "only the injected rank keeps the local error");
-            }
-            Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed)) => {
-                assert_ne!(rank, 0, "peers see the collective precondition failure");
-            }
-            Err(error) => panic!("unexpected preparation error: {error}"),
-        }
+        expect_rank_zero_failure(
+            new_plan(&topology, &options).map(|_| ()),
+            rank,
+            "injected preparation",
+        );
 
         // A non-serial engine is rejected as an unsupported backend on the rank
         // that passes it, and agreed as the shared precondition failure on its
@@ -204,6 +199,8 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
             }
         }
 
+        let run = MpiFftRunOptions::default();
+
         // A stage failure that only rank 0 hits is agreed before the call
         // returns: rank 0 keeps its own error, the peers report the shared
         // precondition failure, and the carrier ends poisoned on every rank
@@ -212,20 +209,16 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         if rank == 0 {
             inject_stage_failure();
         }
-        match plan.forward_in_place(&mut carrier, &mut workspace, &MpiFftRunOptions::default()) {
-            Err(MpiFftError::Fft(FftError::PreparationFailed)) => {
-                assert_eq!(rank, 0, "only the injected rank keeps the local error");
-            }
-            Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed)) => {
-                assert_ne!(rank, 0, "peers see the collective precondition failure");
-            }
-            other => panic!("unexpected injected in-place result: {other:?}"),
-        }
+        expect_rank_zero_failure(
+            plan.forward_in_place(&mut carrier, &mut workspace, &run),
+            rank,
+            "injected in-place forward",
+        );
         assert!(
             carrier.view().is_err(),
             "the carrier is poisoned on every rank"
         );
-        match plan.forward_in_place(&mut carrier, &mut workspace, &MpiFftRunOptions::default()) {
+        match plan.forward_in_place(&mut carrier, &mut workspace, &run) {
             Err(MpiFftError::InvalidCarrierState) => {}
             other => panic!("a poisoned carrier was not rejected: {other:?}"),
         }
@@ -236,27 +229,13 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         if rank == 0 {
             inject_stage_failure();
         }
-        match plan.forward_into(
-            &source,
-            &mut destination,
-            &mut workspace,
-            &MpiFftRunOptions::default(),
-        ) {
-            Err(MpiFftError::Fft(FftError::PreparationFailed)) => {
-                assert_eq!(rank, 0, "only the injected rank keeps the local error");
-            }
-            Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed)) => {
-                assert_ne!(rank, 0, "peers see the collective precondition failure");
-            }
-            other => panic!("unexpected injected out-of-place result: {other:?}"),
-        }
-        plan.forward_into(
-            &source,
-            &mut destination,
-            &mut workspace,
-            &MpiFftRunOptions::default(),
-        )
-        .expect("a failed run leaves the plan and workspace usable");
+        expect_rank_zero_failure(
+            plan.forward_into(&source, &mut destination, &mut workspace, &run),
+            rank,
+            "injected out-of-place forward",
+        );
+        plan.forward_into(&source, &mut destination, &mut workspace, &run)
+            .expect("a failed run leaves the plan and workspace usable");
 
         // The out-of-place inverse's first stage runs inside the layout-changing
         // write, so a rank-local failure there must still commit the stage's
@@ -272,45 +251,27 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         if rank == 0 {
             inject_stage_failure();
         }
-        match plan.inverse_into(
-            &destination,
-            &mut restored,
-            &mut workspace,
-            &MpiFftRunOptions::default(),
-        ) {
-            Err(MpiFftError::Fft(FftError::PreparationFailed)) => {
-                assert_eq!(rank, 0, "only the injected rank keeps the local error");
-            }
-            Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed)) => {
-                assert_ne!(rank, 0, "peers see the collective precondition failure");
-            }
-            other => panic!("unexpected injected out-of-place inverse result: {other:?}"),
-        }
-        plan.inverse_into(
-            &destination,
-            &mut restored,
-            &mut workspace,
-            &MpiFftRunOptions::default(),
-        )
-        .expect("a failed inverse leaves the plan and workspace usable");
+        expect_rank_zero_failure(
+            plan.inverse_into(&destination, &mut restored, &mut workspace, &run),
+            rank,
+            "injected out-of-place inverse",
+        );
+        plan.inverse_into(&destination, &mut restored, &mut workspace, &run)
+            .expect("a failed inverse leaves the plan and workspace usable");
 
         // The same failure on the in-place inverse keeps the layout progression
         // and leaves the carrier poisoned on every rank.
         let mut reversed = plan.allocate_in_place().expect("carrier");
-        plan.forward_in_place(&mut reversed, &mut workspace, &MpiFftRunOptions::default())
+        plan.forward_in_place(&mut reversed, &mut workspace, &run)
             .expect("forward in place before the injected inverse");
         if rank == 0 {
             inject_stage_failure();
         }
-        match plan.inverse_in_place(&mut reversed, &mut workspace, &MpiFftRunOptions::default()) {
-            Err(MpiFftError::Fft(FftError::PreparationFailed)) => {
-                assert_eq!(rank, 0, "only the injected rank keeps the local error");
-            }
-            Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed)) => {
-                assert_ne!(rank, 0, "peers see the collective precondition failure");
-            }
-            other => panic!("unexpected injected in-place inverse result: {other:?}"),
-        }
+        expect_rank_zero_failure(
+            plan.inverse_in_place(&mut reversed, &mut workspace, &run),
+            rank,
+            "injected in-place inverse",
+        );
         assert!(
             reversed.view().is_err(),
             "the carrier is poisoned on every rank"
