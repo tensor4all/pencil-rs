@@ -9,7 +9,7 @@ use mpi::traits::*;
 use pencil_array::{
     AllToAllvTransposePlan, ArrayError, AxisPermutation, ExtraShape, GeometryError,
     LocalTransposeError, LocalTransposePlan, ManyPencilArray, MpiTopology, Pencil, PencilArray,
-    TransposeWorkspace,
+    PencilArrayView, TransposeWorkspace,
 };
 
 #[derive(Debug)]
@@ -90,20 +90,66 @@ fn value_3d(pencil: &Pencil<3, 2>, spatial: [usize; 3]) -> u64 {
     (x * 10_000 + y * 100 + z) as u64
 }
 
-fn assert_many_values_3d(array: &ManyPencilArray<u64, 3, 2>, pencil: &Pencil<3, 2>) {
+fn assert_active_layout<T, const N: usize, const M: usize>(
+    array: &ManyPencilArray<T, N, M>,
+    pencil: &Pencil<N, M>,
+) {
     assert!(array.active_pencil().unwrap().same_layout(pencil));
-    let shape = pencil.local_shape_logical();
-    let view = array.active_view().unwrap();
+}
+
+fn assert_values_2d(view: &PencilArrayView<'_, u64, 2, 1>, expected: &Pencil<2, 1>) {
+    let shape = view.pencil().local_shape_logical();
+    for extra_0 in 0..2 {
+        for extra_1 in 0..3 {
+            for x in 0..shape[0] {
+                for y in 0..shape[1] {
+                    assert_eq!(
+                        view.get_local(&[extra_0, extra_1], [x, y]),
+                        Some(&value_2d(expected, [extra_0, extra_1], [x, y])),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn assert_values_3d(view: &PencilArrayView<'_, u64, 3, 2>, expected: &Pencil<3, 2>) {
+    let shape = view.pencil().local_shape_logical();
     for x in 0..shape[0] {
         for y in 0..shape[1] {
             for z in 0..shape[2] {
                 assert_eq!(
                     view.get_local(&[], [x, y, z]),
-                    Some(&value_3d(pencil, [x, y, z])),
+                    Some(&value_3d(expected, [x, y, z])),
                 );
             }
         }
     }
+}
+
+fn assert_many_values_3d(array: &ManyPencilArray<u64, 3, 2>, pencil: &Pencil<3, 2>) {
+    assert_active_layout(array, pencil);
+    assert_values_3d(&array.active_view().unwrap(), pencil);
+}
+
+fn many_2d<T>(
+    source: &Arc<Pencil<2, 1>>,
+    destination: &Arc<Pencil<2, 1>>,
+    active: usize,
+    extra: &ExtraShape,
+    storage: Vec<T>,
+) -> ManyPencilArray<T, 2, 1> {
+    ManyPencilArray::from_vec(
+        vec![Arc::clone(source), Arc::clone(destination)],
+        active,
+        extra.clone(),
+        storage,
+    )
+    .unwrap()
+}
+
+fn values<T>(items: &[T], value: impl Fn(&T) -> usize) -> Vec<usize> {
+    items.iter().map(value).collect()
 }
 
 #[test]
@@ -169,19 +215,7 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
         .execute_views(source.view(), destination.view_mut())
         .unwrap();
     assert_eq!(source.as_slice(), source_before.as_slice());
-    let destination_shape = destination_2d.local_shape_logical();
-    for extra_0 in 0..2 {
-        for extra_1 in 0..3 {
-            for x in 0..destination_shape[0] {
-                for y in 0..destination_shape[1] {
-                    assert_eq!(
-                        destination.get_local(&[extra_0, extra_1], [x, y]),
-                        Some(&value_2d(&source_2d, [extra_0, extra_1], [x, y])),
-                    );
-                }
-            }
-        }
-    }
+    assert_values_2d(&destination.view(), &source_2d);
 
     let same_layout_plan =
         LocalTransposePlan::new(Arc::clone(&source_2d), Arc::clone(&source_2d)).unwrap();
@@ -201,13 +235,13 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
     assert_eq!(roundtrip.as_slice(), source_before.as_slice());
 
     let required_2d = source_2d.local_len() * extra.element_count();
-    let mut in_place_2d = ManyPencilArray::from_vec(
-        vec![Arc::clone(&source_2d), Arc::clone(&destination_2d)],
+    let mut in_place_2d = many_2d(
+        &source_2d,
+        &destination_2d,
         0,
-        extra.clone(),
+        &extra,
         source_before.clone(),
-    )
-    .unwrap();
+    );
     let mut scratch_2d = Vec::with_capacity(required_2d);
     let scratch_2d_ptr = scratch_2d.as_ptr();
     let scratch_2d_capacity = scratch_2d.capacity();
@@ -217,37 +251,13 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
     assert_eq!(scratch_2d.as_ptr(), scratch_2d_ptr);
     assert_eq!(scratch_2d.capacity(), scratch_2d_capacity);
     assert_eq!(scratch_2d.as_slice(), source_before.as_slice());
-    assert!(
-        in_place_2d
-            .active_pencil()
-            .unwrap()
-            .same_layout(destination_2d.as_ref())
-    );
-    {
-        let view = in_place_2d.active_view().unwrap();
-        for extra_0 in 0..2 {
-            for extra_1 in 0..3 {
-                for x in 0..destination_shape[0] {
-                    for y in 0..destination_shape[1] {
-                        assert_eq!(
-                            view.get_local(&[extra_0, extra_1], [x, y]),
-                            Some(&value_2d(&source_2d, [extra_0, extra_1], [x, y])),
-                        );
-                    }
-                }
-            }
-        }
-    }
+    assert_active_layout(&in_place_2d, &destination_2d);
+    assert_values_2d(&in_place_2d.active_view().unwrap(), &source_2d);
     let mut backward_scratch_2d = Vec::with_capacity(required_2d);
     backward_plan
         .execute_in_place(&mut in_place_2d, &mut backward_scratch_2d)
         .unwrap();
-    assert!(
-        in_place_2d
-            .active_pencil()
-            .unwrap()
-            .same_layout(source_2d.as_ref())
-    );
+    assert_active_layout(&in_place_2d, &source_2d);
     assert_eq!(
         in_place_2d.active_view().unwrap().as_slice(),
         source_before.as_slice()
@@ -264,12 +274,7 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
     same_layout_plan
         .execute_in_place(&mut same_layout_array, &mut same_layout_scratch)
         .unwrap();
-    assert!(
-        same_layout_array
-            .active_pencil()
-            .unwrap()
-            .same_layout(source_2d.as_ref())
-    );
+    assert_active_layout(&same_layout_array, &source_2d);
     assert_eq!(
         same_layout_array.active_view().unwrap().as_slice(),
         source_before.as_slice()
@@ -357,12 +362,7 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
         .unwrap()
         .execute_in_place(&mut zero_many, &mut zero_scratch)
         .unwrap();
-    assert!(
-        zero_many
-            .active_pencil()
-            .unwrap()
-            .same_layout(destination_2d.as_ref())
-    );
+    assert_active_layout(&zero_many, &destination_2d);
     assert!(zero_many.active_view().unwrap().is_empty());
     assert!(zero_scratch.is_empty());
     assert_eq!(zero_scratch.as_ptr(), zero_scratch_ptr);
@@ -432,12 +432,7 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
     huge_zero_plan
         .execute_in_place(&mut huge_zero_many, &mut huge_zero_scratch)
         .unwrap();
-    assert!(
-        huge_zero_many
-            .active_pencil()
-            .unwrap()
-            .same_layout(huge_destination_pencil.as_ref())
-    );
+    assert_active_layout(&huge_zero_many, &huge_destination_pencil);
     assert!(huge_zero_many.active_view().unwrap().is_empty());
     assert!(huge_zero_scratch.is_empty());
 
@@ -536,17 +531,7 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
         .execute_views(source_3d_array.view(), destination_3d_array.view_mut())
         .unwrap();
     assert_eq!(source_3d_array.as_slice(), source_3d_before.as_slice());
-    let destination_3d_shape = destination_3d.local_shape_logical();
-    for x in 0..destination_3d_shape[0] {
-        for y in 0..destination_3d_shape[1] {
-            for z in 0..destination_3d_shape[2] {
-                assert_eq!(
-                    destination_3d_array.get_local(&[], [x, y, z]),
-                    Some(&value_3d(&source_3d, [x, y, z])),
-                );
-            }
-        }
-    }
+    assert_values_3d(&destination_3d_array.view(), &source_3d);
     let reverse_plan_3d =
         LocalTransposePlan::new(Arc::clone(&destination_3d), Arc::clone(&source_3d)).unwrap();
     let mut reverse_3d_array =
@@ -554,16 +539,7 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
     reverse_plan_3d
         .execute_views(destination_3d_array.view(), reverse_3d_array.view_mut())
         .unwrap();
-    for x in 0..shape_3d[0] {
-        for y in 0..shape_3d[1] {
-            for z in 0..shape_3d[2] {
-                assert_eq!(
-                    reverse_3d_array.get_local(&[], [x, y, z]),
-                    Some(&value_3d(&source_3d, [x, y, z])),
-                );
-            }
-        }
-    }
+    assert_values_3d(&reverse_3d_array.view(), &source_3d);
     assert_eq!(reverse_3d_array.as_slice(), source_3d_before.as_slice());
 
     let required_3d = source_3d.local_len();
@@ -591,19 +567,7 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
     assert_eq!(scratch_3d.as_ptr(), scratch_3d_ptr);
     assert_eq!(scratch_3d.capacity(), scratch_3d_capacity);
     assert_eq!(scratch_3d.as_slice(), source_3d_before.as_slice());
-    {
-        let view = in_place_3d.active_view().unwrap();
-        for x in 0..destination_3d_shape[0] {
-            for y in 0..destination_3d_shape[1] {
-                for z in 0..destination_3d_shape[2] {
-                    assert_eq!(
-                        view.get_local(&[], [x, y, z]),
-                        Some(&value_3d(&source_3d, [x, y, z])),
-                    );
-                }
-            }
-        }
-    }
+    assert_values_3d(&in_place_3d.active_view().unwrap(), &source_3d);
     if redistributed_3d.local_len() > required_3d {
         in_place_3d
             .overwrite_with(redistributed_3d.as_ref(), |mut view| {
@@ -666,12 +630,7 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
     empty_plan
         .execute_in_place(&mut empty_many, &mut empty_scratch)
         .unwrap();
-    assert!(
-        empty_many
-            .active_pencil()
-            .unwrap()
-            .same_layout(empty_destination_pencil.as_ref())
-    );
+    assert_active_layout(&empty_many, &empty_destination_pencil);
     assert_eq!(
         empty_many.active_view().unwrap().len(),
         empty_destination_pencil.local_len()
@@ -703,11 +662,7 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
         panic_destination_values,
     )
     .unwrap();
-    let panic_source_before: Vec<_> = panic_source
-        .as_slice()
-        .iter()
-        .map(|item| item.value)
-        .collect();
+    let panic_source_before = values(panic_source.as_slice(), |item| item.value);
     let panic_plan =
         LocalTransposePlan::new(Arc::clone(&source_2d), Arc::clone(&destination_2d)).unwrap();
     let panic_result = catch_unwind(AssertUnwindSafe(|| {
@@ -716,20 +671,18 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
             .unwrap();
     }));
     assert!(panic_result.is_err());
-    let panic_source_after: Vec<_> = panic_source
-        .as_slice()
-        .iter()
-        .map(|item| item.value)
-        .collect();
-    assert_eq!(panic_source_after, panic_source_before);
+    assert_eq!(
+        values(panic_source.as_slice(), |item| item.value),
+        panic_source_before
+    );
 
-    let mut too_small_array = ManyPencilArray::from_vec(
-        vec![Arc::clone(&source_2d), Arc::clone(&destination_2d)],
+    let mut too_small_array = many_2d(
+        &source_2d,
+        &destination_2d,
         0,
-        extra.clone(),
+        &extra,
         source_before.clone(),
-    )
-    .unwrap();
+    );
     let too_small_before = too_small_array.active_view().unwrap().as_slice().to_vec();
     let mut too_small_scratch = Vec::<u64>::new();
     let too_small_scratch_before = too_small_scratch.clone();
@@ -743,12 +696,7 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
             actual,
         }) if required == required_2d && actual == too_small_capacity,
     ));
-    assert!(
-        too_small_array
-            .active_pencil()
-            .unwrap()
-            .same_layout(source_2d.as_ref())
-    );
+    assert_active_layout(&too_small_array, &source_2d);
     assert_eq!(
         too_small_array.active_view().unwrap().as_slice(),
         too_small_before.as_slice()
@@ -757,13 +705,13 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
     assert_eq!(too_small_scratch.as_ptr(), too_small_ptr);
     assert_eq!(too_small_scratch.capacity(), too_small_capacity);
 
-    let mut wrong_active_array = ManyPencilArray::from_vec(
-        vec![Arc::clone(&source_2d), Arc::clone(&destination_2d)],
+    let mut wrong_active_array = many_2d(
+        &source_2d,
+        &destination_2d,
         1,
-        extra.clone(),
+        &extra,
         source_before.clone(),
-    )
-    .unwrap();
+    );
     let wrong_active_before = wrong_active_array
         .active_view()
         .unwrap()
@@ -775,12 +723,7 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
         plan_2d.execute_in_place(&mut wrong_active_array, &mut wrong_active_scratch),
         Err(LocalTransposeError::SourceLayoutMismatch),
     ));
-    assert!(
-        wrong_active_array
-            .active_pencil()
-            .unwrap()
-            .same_layout(destination_2d.as_ref())
-    );
+    assert_active_layout(&wrong_active_array, &destination_2d);
     assert_eq!(
         wrong_active_array.active_view().unwrap().as_slice(),
         wrong_active_before.as_slice()
@@ -808,12 +751,7 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
         ),
         Err(LocalTransposeError::DestinationLayoutMismatch),
     ));
-    assert!(
-        unregistered_destination_array
-            .active_pencil()
-            .unwrap()
-            .same_layout(source_2d.as_ref())
-    );
+    assert_active_layout(&unregistered_destination_array, &source_2d);
     assert_eq!(
         unregistered_destination_array
             .active_view()
@@ -830,20 +768,10 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
             remaining: Rc::clone(&staging_budget),
         })
         .collect();
-    let mut staging_array = ManyPencilArray::from_vec(
-        vec![Arc::clone(&source_2d), Arc::clone(&destination_2d)],
-        0,
-        extra.clone(),
-        staging_values,
-    )
-    .unwrap();
-    let staging_before: Vec<_> = staging_array
-        .active_view()
-        .unwrap()
-        .as_slice()
-        .iter()
-        .map(|item| item.value)
-        .collect();
+    let mut staging_array = many_2d(&source_2d, &destination_2d, 0, &extra, staging_values);
+    let staging_before = values(staging_array.active_view().unwrap().as_slice(), |item| {
+        item.value
+    });
     let mut staging_scratch = Vec::with_capacity(required_2d);
     let staging_result = catch_unwind(AssertUnwindSafe(|| {
         plan_2d
@@ -851,20 +779,13 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
             .unwrap();
     }));
     assert!(staging_result.is_err());
-    assert!(
-        staging_array
-            .active_pencil()
-            .unwrap()
-            .same_layout(source_2d.as_ref())
+    assert_active_layout(&staging_array, &source_2d);
+    assert_eq!(
+        values(staging_array.active_view().unwrap().as_slice(), |item| {
+            item.value
+        }),
+        staging_before
     );
-    let staging_after: Vec<_> = staging_array
-        .active_view()
-        .unwrap()
-        .as_slice()
-        .iter()
-        .map(|item| item.value)
-        .collect();
-    assert_eq!(staging_after, staging_before);
 
     let clear_drop_panic = Rc::new(Cell::new(false));
     let clear_values: Vec<_> = (0..required_2d)
@@ -873,20 +794,10 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
             panic_on_drop: Rc::clone(&clear_drop_panic),
         })
         .collect();
-    let mut clear_array = ManyPencilArray::from_vec(
-        vec![Arc::clone(&source_2d), Arc::clone(&destination_2d)],
-        0,
-        extra.clone(),
-        clear_values,
-    )
-    .unwrap();
-    let clear_before: Vec<_> = clear_array
-        .active_view()
-        .unwrap()
-        .as_slice()
-        .iter()
-        .map(|item| item.value)
-        .collect();
+    let mut clear_array = many_2d(&source_2d, &destination_2d, 0, &extra, clear_values);
+    let clear_before = values(clear_array.active_view().unwrap().as_slice(), |item| {
+        item.value
+    });
     let mut clear_scratch = Vec::with_capacity(required_2d);
     clear_scratch.push(PanicDrop {
         value: usize::MAX,
@@ -900,20 +811,13 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
     }));
     assert!(clear_result.is_err());
     assert!(!clear_drop_panic.get());
-    assert!(
-        clear_array
-            .active_pencil()
-            .unwrap()
-            .same_layout(source_2d.as_ref())
+    assert_active_layout(&clear_array, &source_2d);
+    assert_eq!(
+        values(clear_array.active_view().unwrap().as_slice(), |item| {
+            item.value
+        }),
+        clear_before
     );
-    let clear_after: Vec<_> = clear_array
-        .active_view()
-        .unwrap()
-        .as_slice()
-        .iter()
-        .map(|item| item.value)
-        .collect();
-    assert_eq!(clear_after, clear_before);
 
     let body_drop_panic = Rc::new(Cell::new(false));
     let body_drop_values: Vec<_> = (0..required_2d)
@@ -922,13 +826,7 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
             panic_on_drop: Rc::clone(&body_drop_panic),
         })
         .collect();
-    let mut body_drop_array = ManyPencilArray::from_vec(
-        vec![Arc::clone(&source_2d), Arc::clone(&destination_2d)],
-        0,
-        extra.clone(),
-        body_drop_values,
-    )
-    .unwrap();
+    let mut body_drop_array = many_2d(&source_2d, &destination_2d, 0, &extra, body_drop_values);
     let mut body_drop_scratch = Vec::with_capacity(required_2d);
     body_drop_panic.set(true);
     let body_drop_result = catch_unwind(AssertUnwindSafe(|| {
@@ -967,13 +865,7 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
             panic: Rc::clone(&clone_from_panic),
         })
         .collect();
-    let mut post_poison_array = ManyPencilArray::from_vec(
-        vec![Arc::clone(&source_2d), Arc::clone(&destination_2d)],
-        0,
-        extra.clone(),
-        clone_from_values,
-    )
-    .unwrap();
+    let mut post_poison_array = many_2d(&source_2d, &destination_2d, 0, &extra, clone_from_values);
     let mut post_poison_scratch = Vec::with_capacity(required_2d);
     let post_poison_ptr = post_poison_scratch.as_ptr();
     let post_poison_capacity = post_poison_scratch.capacity();
@@ -992,8 +884,7 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
         ArrayError::Poisoned
     );
     assert_eq!(post_poison_scratch.len(), required_2d);
-    let post_poison_scratch_before: Vec<_> =
-        post_poison_scratch.iter().map(|item| item.value).collect();
+    let post_poison_scratch_before = values(&post_poison_scratch, |item| item.value);
     assert_eq!(post_poison_scratch.as_ptr(), post_poison_ptr);
     assert_eq!(post_poison_scratch.capacity(), post_poison_capacity);
     assert!(matches!(
@@ -1001,10 +892,7 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
         Err(LocalTransposeError::Array(ArrayError::Poisoned)),
     ));
     assert_eq!(
-        post_poison_scratch
-            .iter()
-            .map(|item| item.value)
-            .collect::<Vec<_>>(),
+        values(&post_poison_scratch, |item| item.value),
         post_poison_scratch_before,
     );
     assert_eq!(post_poison_scratch.as_ptr(), post_poison_ptr);
@@ -1016,12 +904,7 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
             Ok::<_, ()>(())
         })
         .unwrap();
-    assert!(
-        post_poison_array
-            .active_pencil()
-            .unwrap()
-            .same_layout(destination_2d.as_ref())
-    );
+    assert_active_layout(&post_poison_array, &destination_2d);
     assert!(
         post_poison_array
             .active_view()
@@ -1055,12 +938,7 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
         plan_2d
             .execute_in_place(&mut root_many, &mut root_scratch)
             .unwrap();
-        assert!(
-            root_many
-                .active_pencil()
-                .unwrap()
-                .same_layout(destination_2d.as_ref())
-        );
+        assert_active_layout(&root_many, &destination_2d);
         assert!(
             root_many
                 .active_view()

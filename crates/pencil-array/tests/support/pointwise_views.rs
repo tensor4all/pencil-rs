@@ -25,6 +25,39 @@ fn match_pointwise_error(error: PointwiseError) {
     }
 }
 
+fn exercise_four_apis(
+    on: &PencilArray<i32, 2, 1>,
+    out: &mut PencilArray<i32, 2, 1>,
+    calls: &std::cell::Cell<usize>,
+) {
+    pointwise3_views(
+        on.view(),
+        on.view(),
+        on.view(),
+        out.view_mut(),
+        |x, y, z| {
+            calls.set(calls.get() + 1);
+            x + y + z
+        },
+    )
+    .unwrap();
+    pointwise_many_views(&[on.view()], out.view_mut(), |xs| {
+        calls.set(calls.get() + 1);
+        *xs[0]
+    })
+    .unwrap();
+    pointwise3_in_place_views(out.view_mut(), on.view(), on.view(), |x, y, z| {
+        calls.set(calls.get() + 1);
+        x + y + z
+    })
+    .unwrap();
+    pointwise_many_in_place_views(out.view_mut(), &[on.view()], |x, xs| {
+        calls.set(calls.get() + 1);
+        x + xs[0]
+    })
+    .unwrap();
+}
+
 /// Run the pointwise borrowed-view matrix from `multi_input`.
 ///
 /// Invocation from the existing MPI test:
@@ -168,32 +201,7 @@ pub fn run<C: Communicator>(world: &C) {
         Vec::new(),
     );
     let calls = std::cell::Cell::new(0);
-    pointwise_many_views(&[zero.view()], zero_out.view_mut(), |_| {
-        calls.set(calls.get() + 1);
-        0
-    })
-    .unwrap();
-    pointwise3_views(
-        zero.view(),
-        zero.view(),
-        zero.view(),
-        zero_out.view_mut(),
-        |_, _, _| {
-            calls.set(calls.get() + 1);
-            0
-        },
-    )
-    .unwrap();
-    pointwise3_in_place_views(zero_out.view_mut(), zero.view(), zero.view(), |_, _, _| {
-        calls.set(calls.get() + 1);
-        0
-    })
-    .unwrap();
-    pointwise_many_in_place_views(zero_out.view_mut(), &[zero.view()], |_, _| {
-        calls.set(calls.get() + 1);
-        0
-    })
-    .unwrap();
+    exercise_four_apis(&zero, &mut zero_out, &calls);
     assert_eq!(calls.get(), 0);
 
     // A rank-empty local geometry still validates and runs without callbacks.
@@ -203,37 +211,7 @@ pub fn run<C: Communicator>(world: &C) {
         PencilArray::from_elem(Arc::clone(&empty_pencil), ExtraShape::scalar(), 1_i32).unwrap();
     let mut empty_out =
         PencilArray::from_elem(Arc::clone(&empty_pencil), ExtraShape::scalar(), 0_i32).unwrap();
-    pointwise3_views(
-        empty.view(),
-        empty.view(),
-        empty.view(),
-        empty_out.view_mut(),
-        |x, y, z| {
-            calls.set(calls.get() + 1);
-            x + y + z
-        },
-    )
-    .unwrap();
-    pointwise_many_views(&[empty.view()], empty_out.view_mut(), |xs| {
-        calls.set(calls.get() + 1);
-        *xs[0]
-    })
-    .unwrap();
-    pointwise3_in_place_views(
-        empty_out.view_mut(),
-        empty.view(),
-        empty.view(),
-        |x, y, z| {
-            calls.set(calls.get() + 1);
-            x + y + z
-        },
-    )
-    .unwrap();
-    pointwise_many_in_place_views(empty_out.view_mut(), &[empty.view()], |x, xs| {
-        calls.set(calls.get() + 1);
-        x + xs[0]
-    })
-    .unwrap();
+    exercise_four_apis(&empty, &mut empty_out, &calls);
     assert_eq!(calls.get(), 4 * empty_pencil.local_len());
     if empty_pencil.local_len() == 0 {
         assert!(empty_out.as_slice().is_empty());

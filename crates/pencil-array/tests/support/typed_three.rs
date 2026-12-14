@@ -7,6 +7,22 @@ fn sum_two(x: i64, y: i64) -> i64 {
     x + y
 }
 
+fn assert_recovered(topology: &MpiTopology<1>, good: &PencilArray<i64, 1, 1>, size: usize) {
+    assert_eq!(
+        map_reduce3(
+            topology.communicator(),
+            &good.view(),
+            &good.view(),
+            &good.view(),
+            0_i64,
+            |x, y, z| x + y + z,
+            sum_two,
+        )
+        .unwrap(),
+        size as i64 * 3
+    );
+}
+
 /// Exercises every map_reduce3 preflight mismatch that can be selected by rank.
 /// Every rejected call is followed by a successful call, so this also covers
 /// protocol recovery.  The mismatch callbacks must never be entered.
@@ -16,25 +32,15 @@ pub fn run_map_reduce3_mismatch_retry_suite<C: Communicator>(
     pencil: &Arc<Pencil<1, 1>>,
 ) {
     let size = usize::try_from(world.size()).unwrap();
+    let scalar =
+        |value| PencilArray::from_elem(Arc::clone(pencil), ExtraShape::scalar(), value).unwrap();
+    let good = scalar(1_i64);
     if size == 1 {
-        let a = PencilArray::from_elem(Arc::clone(pencil), ExtraShape::scalar(), 1_i64).unwrap();
-        let result = map_reduce3(
-            topology.communicator(),
-            &a.view(),
-            &a.view(),
-            &a.view(),
-            0_i64,
-            |x, y, z| x + y + z,
-            |x, y| x + y,
-        )
-        .unwrap();
-        assert_eq!(result, 3);
+        assert_recovered(topology, &good, size);
         return;
     }
 
     let rank = usize::try_from(world.rank()).unwrap();
-    let scalar =
-        |value| PencilArray::from_elem(Arc::clone(pencil), ExtraShape::scalar(), value).unwrap();
 
     // Descriptor mismatch: one rank uses a different extra shape.
     let mismatched = if rank == 0 {
@@ -60,20 +66,7 @@ pub fn run_map_reduce3_mismatch_retry_suite<C: Communicator>(
         Err(CollectiveError::CollectiveDescriptorMismatch)
     ));
     assert_eq!(calls.get(), 0);
-    let good = scalar(1_i64);
-    assert_eq!(
-        map_reduce3(
-            topology.communicator(),
-            &good.view(),
-            &good.view(),
-            &good.view(),
-            0_i64,
-            |x, y, z| x + y + z,
-            |x, y| x + y,
-        )
-        .unwrap(),
-        size as i64 * 3
-    );
+    assert_recovered(topology, &good, size);
 
     // Input type mismatch.
     let i32_input =
@@ -112,19 +105,7 @@ pub fn run_map_reduce3_mismatch_retry_suite<C: Communicator>(
         Err(CollectiveError::CollectiveDescriptorMismatch)
     ));
     assert_eq!(calls.get(), 0);
-    assert_eq!(
-        map_reduce3(
-            topology.communicator(),
-            &good.view(),
-            &good.view(),
-            &good.view(),
-            0_i64,
-            |x, y, z| x + y + z,
-            |x, y| x + y,
-        )
-        .unwrap(),
-        size as i64 * 3
-    );
+    assert_recovered(topology, &good, size);
 
     // Neutral mismatch.
     let calls = std::cell::Cell::new(0);
@@ -145,19 +126,7 @@ pub fn run_map_reduce3_mismatch_retry_suite<C: Communicator>(
         Err(CollectiveError::CollectiveDescriptorMismatch)
     ));
     assert_eq!(calls.get(), 0);
-    assert_eq!(
-        map_reduce3(
-            topology.communicator(),
-            &good.view(),
-            &good.view(),
-            &good.view(),
-            0_i64,
-            |x, y, z| x + y + z,
-            |x, y| x + y,
-        )
-        .unwrap(),
-        size as i64 * 3
-    );
+    assert_recovered(topology, &good, size);
 
     // Layout mismatch: descriptors match, but rank zero uses an equivalent
     // layout backed by a distinct topology object.
@@ -184,19 +153,7 @@ pub fn run_map_reduce3_mismatch_retry_suite<C: Communicator>(
         Err(CollectiveError::CollectivePreconditionFailed)
     ));
     assert_eq!(calls.get(), 0);
-    assert_eq!(
-        map_reduce3(
-            topology.communicator(),
-            &good.view(),
-            &good.view(),
-            &good.view(),
-            0_i64,
-            |x, y, z| x + y + z,
-            |x, y| x + y,
-        )
-        .unwrap(),
-        size as i64 * 3
-    );
+    assert_recovered(topology, &good, size);
 
     // Protocol operation mismatch, with both callbacks observed.
     let map_calls = std::cell::Cell::new(0);
@@ -238,17 +195,5 @@ pub fn run_map_reduce3_mismatch_retry_suite<C: Communicator>(
     ));
     assert_eq!(map_calls.get(), 0);
     assert_eq!(reduce_calls.get(), 0);
-    assert_eq!(
-        map_reduce3(
-            topology.communicator(),
-            &good.view(),
-            &good.view(),
-            &good.view(),
-            0_i64,
-            |x, y, z| x + y + z,
-            |x, y| x + y,
-        )
-        .unwrap(),
-        size as i64 * 3
-    );
+    assert_recovered(topology, &good, size);
 }

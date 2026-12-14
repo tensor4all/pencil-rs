@@ -257,23 +257,20 @@ fn profiled_alltoallv_and_callback_regression() {
     assert_eq!(source.as_slice(), source_before);
     world.barrier();
 
-    let in_place = ManyPencilArray::from_elem(
-        vec![Arc::clone(&source_pencil), Arc::clone(&destination_pencil)],
-        0,
-        extra.clone(),
-        7_u64,
-    )
-    .unwrap();
+    let fresh_in_place = || {
+        ManyPencilArray::from_elem(
+            vec![Arc::clone(&source_pencil), Arc::clone(&destination_pencil)],
+            0,
+            extra.clone(),
+            7_u64,
+        )
+        .unwrap()
+    };
+    let in_place = fresh_in_place();
     let in_place_tail_start = destination_pencil.local_len() * extra.element_count();
     let initial_storage = in_place.into_storage();
     let tail_before = initial_storage[in_place_tail_start..].to_vec();
-    let mut in_place = ManyPencilArray::from_elem(
-        vec![Arc::clone(&source_pencil), Arc::clone(&destination_pencil)],
-        0,
-        extra.clone(),
-        7_u64,
-    )
-    .unwrap();
+    let mut in_place = fresh_in_place();
     let req = p2p.workspace_requirements(&extra).unwrap();
     let mut in_place_workspace =
         TransposeWorkspace::from_vecs(vec![0; req.send_len], vec![0; req.receive_len]);
@@ -325,13 +322,7 @@ fn profiled_alltoallv_and_callback_regression() {
     let storage = in_place.into_storage();
     assert_eq!(&storage[in_place_tail_start..], tail_before.as_slice());
 
-    let mut in_place = ManyPencilArray::from_elem(
-        vec![Arc::clone(&source_pencil), Arc::clone(&destination_pencil)],
-        0,
-        extra.clone(),
-        7_u64,
-    )
-    .unwrap();
+    let mut in_place = fresh_in_place();
     let result =
         p2p.execute_in_place_with_callback(&mut in_place, &mut in_place_workspace, |_values| {
             if rank == 0 {
@@ -353,13 +344,7 @@ fn profiled_alltoallv_and_callback_regression() {
     ));
     world.barrier();
 
-    let mut in_place = ManyPencilArray::from_elem(
-        vec![Arc::clone(&source_pencil), Arc::clone(&destination_pencil)],
-        0,
-        extra,
-        7_u64,
-    )
-    .unwrap();
+    let mut in_place = fresh_in_place();
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
         p2p.execute_in_place_with_callback(&mut in_place, &mut in_place_workspace, |_values| {
             if rank == 0 {
