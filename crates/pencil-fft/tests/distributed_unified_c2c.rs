@@ -247,24 +247,22 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         permute_dims,
     );
 
-    let mut source = PencilArray::from_elem(
-        plan.input_pencil().clone(),
-        extra.clone(),
-        Complex::new(S::from_value(0.0), S::from_value(0.0)),
-    )
-    .expect("local source allocation");
+    let zeros = |pencil: &Arc<Pencil<N, M>>, context: &str| {
+        PencilArray::from_elem(
+            Arc::clone(pencil),
+            extra.clone(),
+            Complex::new(S::from_value(0.0), S::from_value(0.0)),
+        )
+        .expect(context)
+    };
+    let mut source = zeros(plan.input_pencil(), "local source allocation");
     fill(plan.input_pencil(), source.as_mut_slice(), field::<N>);
     let source_copy = source.as_slice().to_vec();
 
     let mut workspace: MpiFftWorkspace<Complex<S>, N, M> =
         plan.allocate_workspace().expect("unified workspace");
     let run = MpiFftRunOptions::default();
-    let mut transformed = PencilArray::from_elem(
-        plan.output_pencil().clone(),
-        extra.clone(),
-        Complex::new(S::from_value(0.0), S::from_value(0.0)),
-    )
-    .expect("local output allocation");
+    let mut transformed = zeros(plan.output_pencil(), "local output allocation");
     let report = plan
         .forward_into(&source, &mut transformed, &mut workspace, &run)
         .expect("unified forward");
@@ -285,12 +283,7 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         "{case}: the forward run modified its source"
     );
 
-    let mut back = PencilArray::from_elem(
-        plan.input_pencil().clone(),
-        extra.clone(),
-        Complex::new(S::from_value(0.0), S::from_value(0.0)),
-    )
-    .expect("local input allocation");
+    let mut back = zeros(plan.input_pencil(), "local input allocation");
     plan.inverse_into(&transformed, &mut back, &mut workspace, &run)
         .expect("unified inverse");
     // The inverse of the exact unnormalized spectrum is the input again at
@@ -320,12 +313,7 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         )
         .expect("unified plan");
         let mut workspace = plan.allocate_workspace().expect("unified workspace");
-        let mut destination = PencilArray::from_elem(
-            plan.output_pencil().clone(),
-            extra.clone(),
-            Complex::new(S::from_value(0.0), S::from_value(0.0)),
-        )
-        .expect("local output allocation");
+        let mut destination = zeros(plan.output_pencil(), "local output allocation");
         plan.forward_into(&source, &mut destination, &mut workspace, &run)
             .expect("unified forward");
         check(
@@ -339,19 +327,9 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
             },
         );
         // The inverse reads the spectrum in the plan's output layout.
-        let mut exact = PencilArray::from_elem(
-            plan.output_pencil().clone(),
-            extra.clone(),
-            Complex::new(S::from_value(0.0), S::from_value(0.0)),
-        )
-        .expect("local spectrum allocation");
+        let mut exact = zeros(plan.output_pencil(), "local spectrum allocation");
         fill(plan.output_pencil(), exact.as_mut_slice(), spectrum_at);
-        let mut restored = PencilArray::from_elem(
-            plan.input_pencil().clone(),
-            extra.clone(),
-            Complex::new(S::from_value(0.0), S::from_value(0.0)),
-        )
-        .expect("local input allocation");
+        let mut restored = zeros(plan.input_pencil(), "local input allocation");
         plan.inverse_into(&exact, &mut restored, &mut workspace, &run)
             .expect("unified inverse");
         // The exact spectrum at the inverse of this norm returns the input
@@ -419,12 +397,7 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
     // the numerics alone, out of place and in place.
     let mut timed_run = MpiFftRunOptions::default();
     timed_run.timing = true;
-    let mut timed = PencilArray::from_elem(
-        plan.output_pencil().clone(),
-        extra.clone(),
-        Complex::new(S::from_value(0.0), S::from_value(0.0)),
-    )
-    .expect("local output allocation");
+    let mut timed = zeros(plan.output_pencil(), "local output allocation");
     let report = plan
         .forward_into(&source, &mut timed, &mut workspace, &timed_run)
         .expect("unified timed forward");
@@ -435,12 +408,7 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
     );
     assert_timing(&report, selection.len(), &format!("{case} forward"));
     let forward_timing = report.clone();
-    let mut timed_back = PencilArray::from_elem(
-        plan.input_pencil().clone(),
-        extra.clone(),
-        Complex::new(S::from_value(0.0), S::from_value(0.0)),
-    )
-    .expect("local input allocation");
+    let mut timed_back = zeros(plan.input_pencil(), "local input allocation");
     let report = plan
         .inverse_into(&timed, &mut timed_back, &mut workspace, &timed_run)
         .expect("unified timed inverse");
@@ -496,12 +464,7 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
     let mut overlap_run = MpiFftRunOptions::default();
     overlap_run.overlap = true;
     if method == TransposeMethod::PointToPoint {
-        let mut overlapped = PencilArray::from_elem(
-            plan.output_pencil().clone(),
-            extra.clone(),
-            Complex::new(S::from_value(0.0), S::from_value(0.0)),
-        )
-        .expect("local output allocation");
+        let mut overlapped = zeros(plan.output_pencil(), "local output allocation");
         let report = plan
             .forward_into(&source, &mut overlapped, &mut workspace, &overlap_run)
             .expect("overlapped unified forward");
@@ -519,12 +482,7 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
             source_copy.as_slice(),
             "{case}: an overlapped run modified its source"
         );
-        let mut overlapped_back = PencilArray::from_elem(
-            plan.input_pencil().clone(),
-            extra.clone(),
-            Complex::new(S::from_value(0.0), S::from_value(0.0)),
-        )
-        .expect("local input allocation");
+        let mut overlapped_back = zeros(plan.input_pencil(), "local input allocation");
         plan.inverse_into(
             &overlapped,
             &mut overlapped_back,
@@ -608,12 +566,7 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
             "{case}: the rejected in-place run wrote its carrier"
         );
     } else {
-        let mut rejected = PencilArray::from_elem(
-            plan.output_pencil().clone(),
-            extra.clone(),
-            Complex::new(S::from_value(0.0), S::from_value(0.0)),
-        )
-        .expect("local output allocation");
+        let mut rejected = zeros(plan.output_pencil(), "local output allocation");
         let untouched = rejected.as_slice().to_vec();
         match plan.forward_into(&source, &mut rejected, &mut workspace, &overlap_run) {
             Err(MpiFftError::Unsupported(reason)) => assert_eq!(

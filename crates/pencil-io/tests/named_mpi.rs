@@ -12,7 +12,7 @@ mod support;
 use support::{
     all_ranks, assert_i32, cleanup_owned_temp_dir, decomposition_array, decomposition_values_match,
     make_i32, mismatched_decomposition, owned_temp_dir, record_case, reset_file as reset,
-    root_absent, root_image as root_bytes, root_read, wire_rank_size,
+    root_image as root_bytes, root_read, run_decomposition_mismatch_scenario, wire_rank_size,
 };
 
 // Non-panicking root-only observations for the empty-wire block. Read success
@@ -248,43 +248,32 @@ where
         return;
     }
 
-    let read_path = dir.join("issue38-named-read.pio");
-    reset(world, &read_path);
+    failures.extend(run_decomposition_mismatch_scenario(
+        world,
+        dir,
+        "pio",
+        "default_named_mpi",
+        |path, view| write_mpi_named(path, "field", view),
+        |path, view| read_mpi_named(path, "field", view),
+        |error| {
+            matches!(
+                error,
+                NamedIoError::Io(IoError::CollectiveDescriptorMismatch)
+            )
+        },
+    ));
+
+    let append_path = dir.join("issue38-named-append.pio");
+    reset(world, &append_path);
     let source = decomposition_array(world, [0, 1], None);
-    write_mpi_named(&read_path, "field", source.view()).unwrap();
+    write_mpi_named(&append_path, "field", source.view()).unwrap();
     world.barrier();
 
-    let mut destination = decomposition_array(world, mismatched_decomposition(world), Some(-888));
-    let before = destination.as_slice().to_vec();
-    let result = read_mpi_named(&read_path, "field", destination.view_mut());
-    let ok = matches!(
-        result,
-        Err(NamedIoError::Io(IoError::CollectiveDescriptorMismatch))
-    ) && destination.as_slice() == before.as_slice();
-    record_case(
-        world,
-        failures,
-        "default_named_mpi_read_decomposition_mismatch",
-        ok,
-        &format!("{result:?}"),
-    );
-
-    let mut recovered = decomposition_array(world, [1, 0], Some(-888));
-    let result = read_mpi_named(&read_path, "field", recovered.view_mut());
-    let ok = result.is_ok() && decomposition_values_match(&recovered);
-    record_case(
-        world,
-        failures,
-        "default_named_mpi_read_decomposition_mismatch/recovery",
-        ok,
-        &format!("{result:?}"),
-    );
-
-    let before_append = root_read(world, &read_path);
+    let before_append = root_read(world, &append_path);
     let source = decomposition_array(world, mismatched_decomposition(world), None);
-    let result = append_mpi_named(&read_path, "other", source.view());
+    let result = append_mpi_named(&append_path, "other", source.view());
     world.barrier();
-    let after_append = root_read(world, &read_path);
+    let after_append = root_read(world, &append_path);
     let unchanged = world.rank() != 0 || after_append == before_append;
     let ok = matches!(
         result,
@@ -299,7 +288,7 @@ where
     );
 
     let source = decomposition_array(world, [0, 1], None);
-    let result = append_mpi_named(&read_path, "other_ok", source.view());
+    let result = append_mpi_named(&append_path, "other_ok", source.view());
     record_case(
         world,
         failures,
@@ -309,43 +298,13 @@ where
     );
 
     let mut recovered = decomposition_array(world, [0, 1], Some(0));
-    let result = read_mpi_named(&read_path, "field", recovered.view_mut());
+    let result = read_mpi_named(&append_path, "field", recovered.view_mut());
     let ok = result.is_ok() && decomposition_values_match(&recovered);
     record_case(
         world,
         failures,
         "default_named_mpi_append_decomposition_mismatch/recovery_field",
         ok,
-        &format!("{result:?}"),
-    );
-
-    let write_path = dir.join("issue38-named-write.pio");
-    reset(world, &write_path);
-    let source = decomposition_array(world, mismatched_decomposition(world), None);
-    let result = write_mpi_named(&write_path, "field", source.view());
-    world.barrier();
-    let absent = root_absent(world, &write_path);
-    let ok = matches!(
-        result,
-        Err(NamedIoError::Io(IoError::CollectiveDescriptorMismatch))
-    ) && absent;
-    record_case(
-        world,
-        failures,
-        "default_named_mpi_write_decomposition_mismatch",
-        ok,
-        &format!("{result:?} file_absent={absent}"),
-    );
-
-    let recovery_path = dir.join("issue38-named-write-recovery.pio");
-    reset(world, &recovery_path);
-    let source = decomposition_array(world, [0, 1], None);
-    let result = write_mpi_named(&recovery_path, "field", source.view());
-    record_case(
-        world,
-        failures,
-        "default_named_mpi_write_decomposition_mismatch/recovery",
-        result.is_ok(),
         &format!("{result:?}"),
     );
 }
