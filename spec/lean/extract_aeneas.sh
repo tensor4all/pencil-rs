@@ -72,6 +72,12 @@ command -v "$AENEAS_BIN" >/dev/null 2>&1 || {
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pencil-aeneas-extract.XXXXXX")"
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 
+# Snapshot the Rust input before invoking Charon so extraction and digest
+# generation always operate on the exact same bytes (no TOCTOU race).
+SNAP_SRC="$WORK_DIR/scalar_kernel.rs"
+cp "$RUST_SRC" "$SNAP_SRC"
+SNAP_SHA="$(sha256sum "$SNAP_SRC" | awk '{print $1}')"
+
 LLBC_FILE="$WORK_DIR/scalar_kernel.llbc"
 GEN_FILE="$WORK_DIR/ScalarKernel.lean"
 
@@ -82,7 +88,7 @@ GEN_FILE="$WORK_DIR/ScalarKernel.lean"
   --edition=2024 \
   --crate-name=scalar_kernel \
   --crate-type=lib \
-  "$RUST_SRC"
+  "$SNAP_SRC"
 
 "$AENEAS_BIN" \
   -backend lean \
@@ -96,26 +102,34 @@ GEN_FILE="$WORK_DIR/ScalarKernel.lean"
   exit 1
 }
 
-# Normalize absolute source paths in Aeneas docstrings so extraction is
+# Normalize temporary snapshot path in Aeneas docstrings so extraction is
 # byte-for-byte deterministic across machines and worktree paths.
-python3 - "$GEN_FILE" "$RUST_SRC" "$RUST_REL" <<'PY'
+python3 - "$GEN_FILE" "$SNAP_SRC" "$RUST_REL" <<'PY'
 import pathlib, sys
-gen_path, rust_abs, rust_rel = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+gen_path, snap_abs, rust_rel = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 text = gen_path.read_text(encoding="utf-8")
-text = text.replace(rust_abs, rust_rel)
+text = text.replace(snap_abs, rust_rel)
 gen_path.write_text(text, encoding="utf-8")
 PY
 
+GEN_SHA="$(sha256sum "$GEN_FILE" | awk '{print $1}')"
+MANIFEST_FILE="$WORK_DIR/ScalarKernel.sha256"
+printf '%s  %s\n%s  %s\n' "$SNAP_SHA" "$RUST_REL" "$GEN_SHA" "$LEAN_REL" > "$MANIFEST_FILE"
+
+# Reject publication or verification if the working Rust source changed mid-run.
+LIVE_SHA="$(sha256sum "$RUST_SRC" | awk '{print $1}')"
+if [[ "$LIVE_SHA" != "$SNAP_SHA" ]]; then
+  echo "error: $RUST_REL changed during extraction; re-run $0 on a quiet working tree" >&2
+  exit 1
+fi
+
 if [[ "$CHECK_MODE" == 1 ]]; then
   diff -u "$LEAN_OUT" "$GEN_FILE"
-  (cd "$REPO_ROOT" && sha256sum -c "$HASH_REL")
+  diff -u "$HASH_OUT" "$MANIFEST_FILE"
   echo "Aeneas extraction check passed: $LEAN_REL matches $RUST_REL."
 else
   mkdir -p "$(dirname -- "$LEAN_OUT")"
   cp "$GEN_FILE" "$LEAN_OUT"
-  (
-    cd "$REPO_ROOT"
-    sha256sum "$RUST_REL" "$LEAN_REL" > "$HASH_REL"
-  )
+  cp "$MANIFEST_FILE" "$HASH_OUT"
   echo "Extracted $LEAN_REL and updated $HASH_REL."
 fi

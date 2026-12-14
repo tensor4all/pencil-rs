@@ -8,8 +8,9 @@ if [[ "${SKIP_RUST_HASH_CHECK:-0}" != 1 ]]; then
     echo "error: missing PencilSpec/Impl/ScalarKernel.sha256; run ./extract_aeneas.sh" >&2
     exit 1
   fi
-  if ! (cd ../.. && sha256sum -c spec/lean/PencilSpec/Impl/ScalarKernel.sha256 >/dev/null); then
-    echo "error: Rust/Lean Aeneas extraction hash mismatch; re-run ./spec/lean/extract_aeneas.sh" >&2
+  EXPECTED_MANIFEST="$(cd ../.. && sha256sum crates/pencil-array/src/scalar_kernel.rs spec/lean/PencilSpec/Impl/ScalarKernel.lean)"
+  if ! diff -u <(printf '%s\n' "$EXPECTED_MANIFEST") PencilSpec/Impl/ScalarKernel.sha256 >/dev/null; then
+    echo "error: Rust/Lean Aeneas extraction manifest mismatch; re-run ./spec/lean/extract_aeneas.sh" >&2
     exit 1
   fi
 fi
@@ -145,14 +146,27 @@ open Lean
             | none => false
           | none => false
         -- Aeneas's `@[discriminant ...]` macro emits `Aeneas.Std.Discriminant`
-        -- instances at the root namespace for enums declared in `Impl/` modules.
-        let isAeneasDiscriminantInst : Bool :=
-          layers[modName]? == some 2 &&
-          Meta.isInstanceCore env declName &&
-          match info.type.getAppFn, info.type.getAppArgs with
-          | .const fnName _, #[.const targetType _, _] =>
-            fnName == `Aeneas.Std.Discriminant && modName.isPrefixOf targetType
-          | _, _ => false
+        -- instances at the root namespace with a declaration range inside the
+        -- inductive type's own range, for enums declared in the same `Impl/` module.
+        let posLe (a b : Lean.Position) : Bool :=
+          a.line < b.line || (a.line == b.line && a.column ≤ b.column)
+        let isAeneasDiscriminantInst : Bool ←
+          if layers[modName]? != some 2 || !Meta.isInstanceCore env declName then
+            pure false
+          else
+            match info.type.getAppFn, info.type.getAppArgs with
+            | .const fnName _, #[.const targetType _, .const _ _] =>
+              if fnName != `Aeneas.Std.Discriminant || env.getModuleIdxFor? targetType != some modIdx then
+                pure false
+              else
+                match env.find? targetType with
+                | some (.inductInfo _) =>
+                  match ← findDeclarationRanges? declName, ← findDeclarationRanges? targetType with
+                  | some ir, some tr =>
+                    pure (posLe tr.range.pos ir.range.pos && posLe ir.range.endPos tr.range.endPos)
+                  | _, _ => pure false
+                | _ => pure false
+            | _, _ => pure false
         if !underSelf && !isValidImportedAux && !isAeneasDiscriminantInst then
           throwError "declaration outside module namespace in {modName}: {userName}"
         if let .axiomInfo _ := info then

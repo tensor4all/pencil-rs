@@ -371,3 +371,56 @@ LEAN
 printf '\nimport PencilSpec.Impl.OtherEnum\nimport PencilSpec.Impl.ForgedOtherDiscr\n' >> "$case_dir/PencilSpec.lean"
 expect_rejected forged_discriminant_other_module "$case_dir" \
   'declaration outside module namespace in PencilSpec.Impl.ForgedOtherDiscr:' 'instForgedOtherDiscr'
+
+# 25. Handwritten root `Aeneas.Std.Discriminant` instance for a LOCAL enum in `Impl/` must be rejected.
+case_dir=$(new_case forged_handwritten_local_discriminant)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/HandwrittenLocalDiscr.lean" <<'LEAN'
+import Aeneas
+namespace PencilSpec.Impl.HandwrittenLocalDiscr
+inductive Tag where | a
+end PencilSpec.Impl.HandwrittenLocalDiscr
+instance instHandwrittenLocalDiscr : Aeneas.Std.Discriminant PencilSpec.Impl.HandwrittenLocalDiscr.Tag Aeneas.Std.Isize where
+  read_discriminant _ := 0#isize
+LEAN
+printf '\nimport PencilSpec.Impl.HandwrittenLocalDiscr\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected forged_handwritten_local_discriminant "$case_dir" \
+  'declaration outside module namespace in PencilSpec.Impl.HandwrittenLocalDiscr:' 'instHandwrittenLocalDiscr'
+
+# 26. Root `Aeneas.Std.Discriminant` instance in `Impl/Parent.lean` targeting a child module's enum must be rejected.
+case_dir=$(new_case forged_discriminant_child_module)
+mkdir -p "$case_dir/PencilSpec/Impl/DiscrParent"
+cat > "$case_dir/PencilSpec/Impl/DiscrParent/Child.lean" <<'LEAN'
+namespace PencilSpec.Impl.DiscrParent.Child
+inductive Tag where | a
+end PencilSpec.Impl.DiscrParent.Child
+LEAN
+cat > "$case_dir/PencilSpec/Impl/DiscrParent.lean" <<'LEAN'
+import Aeneas
+import PencilSpec.Impl.DiscrParent.Child
+namespace PencilSpec.Impl.DiscrParent
+end PencilSpec.Impl.DiscrParent
+instance instForgedChildDiscr : Aeneas.Std.Discriminant PencilSpec.Impl.DiscrParent.Child.Tag Aeneas.Std.Isize where
+  read_discriminant _ := 0#isize
+LEAN
+printf '\nimport PencilSpec.Impl.DiscrParent.Child\nimport PencilSpec.Impl.DiscrParent\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected forged_discriminant_child_module "$case_dir" \
+  'declaration outside module namespace in PencilSpec.Impl.DiscrParent:' 'instForgedChildDiscr'
+
+# 27. Omitting the Rust entry from `ScalarKernel.sha256` must be rejected by the manifest check.
+mock_repo="$tmp/omitted_manifest_entry"
+mkdir -p "$mock_repo/crates/pencil-array/src" "$mock_repo/spec/lean/PencilSpec/Impl"
+cp ../../crates/pencil-array/src/scalar_kernel.rs "$mock_repo/crates/pencil-array/src/scalar_kernel.rs"
+cp PencilSpec/Impl/ScalarKernel.lean "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.lean"
+cp verify_lean.sh "$mock_repo/spec/lean/verify_lean.sh"
+grep 'ScalarKernel\.lean' PencilSpec/Impl/ScalarKernel.sha256 > "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.sha256"
+if (cd "$mock_repo/spec/lean" && SKIP_LAYER_MUTATIONS=1 bash verify_lean.sh) >"$tmp/omitted_manifest_entry.out" 2>&1; then
+  printf 'verify_lean.sh accepted ScalarKernel.sha256 with omitted Rust entry\n' >&2
+  exit 1
+fi
+if ! grep -F 'Rust/Lean Aeneas extraction manifest mismatch' "$tmp/omitted_manifest_entry.out" >/dev/null; then
+  printf 'omitted_manifest_entry failed with unexpected diagnostic:\n' >&2
+  tail -30 "$tmp/omitted_manifest_entry.out" >&2
+  exit 1
+fi
+printf 'omitted_manifest_entry: rejected (Rust/Lean Aeneas extraction manifest mismatch)\n'

@@ -51,18 +51,19 @@
   (`r \in completedRecv[d]`), modeling strict synchronous/rendezvous MPI send
   completion. Proving deadlock freedom under synchronous sends implies
   deadlock freedom under eager and buffered MPI implementations as well.
-- **Pinned, non-required CI workflow**: `.github/workflows/formal-spec.yml`
-  pins all GitHub Actions by commit SHA, installs `elan` `v4.5.0` from a
-  SHA-256-verified release archive (Lean `v4.37.0-rc2` via
-  `spec/lean-toolchain` and pinned Mathlib in `spec/lake-manifest.json`), and
-  verifies `tla2tools.jar` `v1.7.4` by SHA-256. The `v1.8.0` prerelease
-  replaced the asset pinned in #270, breaking verification before TLC ran.
-  The stable release's jar matches its published checksum and tag revision
-  `5a47802`. Its four P2P runs reached the same distinct state counts as the
-  previous pin. The workflow runs `lean-proofs` and
-  `tla-models` only when `spec/**` or that workflow changes (plus
-  `workflow_dispatch`), leaving `.github/workflows/ci.yml` and the `main`
-  ruleset unchanged so ordinary Rust PRs pay zero formal-verification CI
+- **Pinned, non-required CI workflow (initial Wave 1 baseline; see Phase 1
+  and Phase 2 sections below for the relocated `spec/lean/` layout, `v4.36.0`
+  toolchain alignment, and added `scalar_kernel.rs` trigger)**:
+  `.github/workflows/formal-spec.yml` pins all GitHub Actions by commit SHA,
+  installs `elan` `v4.5.0` from a SHA-256-verified release archive (originally
+  Lean `v4.37.0-rc2` via `spec/lean-toolchain` and pinned Mathlib in
+  `spec/lake-manifest.json`), and verifies `tla2tools.jar` `v1.7.4` by SHA-256.
+  The `v1.8.0` prerelease replaced the asset pinned in #270, breaking
+  verification before TLC ran. The stable release's jar matches its published
+  checksum and tag revision `5a47802`. Its four P2P runs reached the same
+  distinct state counts as the previous pin. The workflow leaves
+  `.github/workflows/ci.yml` and the `main` ruleset unchanged so ordinary Rust
+  PRs outside the extracted scalar kernel pay zero formal-verification CI
   overhead.
 
 ## Alternatives Considered
@@ -393,10 +394,13 @@
   module with no external crate imports and no `#[cfg]` divergence. Wired
   `geometry::partition_range`, `spatial_remap::affine_coordinate`, and
   `spatial_remap::partition_owner` to call `scalar_kernel` directly so the
-  compiled Rust kernels and extracted Lean definitions are identical. Using
-  primitive `%` and `+` in `rem_euclid_pos` plus lossless `usize` to `i128`
-  casts eliminates unmodeled stdlib axioms (`TryFrom` and `i128::rem_euclid`)
-  from the Aeneas output.
+  compiled Rust kernels and extracted Lean definitions are identical. Making
+  `rem_euclid_pos` return `Result<i128, AffineKernelError>` (rejecting
+  `modulus <= 0` before `%`) makes all four kernels total and panic-free
+  across their entire machine integer domains (including `(i128::MIN, -1)`),
+  while primitive `%` and `+` plus lossless `usize` to `i128` casts eliminate
+  unmodeled stdlib axioms (`TryFrom` and `i128::rem_euclid`) from the Aeneas
+  output.
 - **Toolchain alignment and single Lake project**: Aligned
   `spec/lean/lean-toolchain` and `mathlib` from `v4.37.0-rc2` to stable
   `v4.36.0` (updating two `Complex.exp_natCast_mul` references to
@@ -405,16 +409,20 @@
   (`b89ab1eb38812ae8d668fae9974bbb92ca3eb37f`, `subDir = "backends/lean"`,
   prebuilt release oleans).
 - **Local-only extraction with CI anti-drift enforcement**: Added
-  `spec/lean/extract_aeneas.sh` (using pinned `charon` and `aeneas`, with
-  relative-path normalization and `--check` mode) to generate
-  `PencilSpec/Impl/ScalarKernel.lean` and `PencilSpec/Impl/ScalarKernel.sha256`.
-  CI never installs Charon or Aeneas binaries; instead `verify_lean.sh` checks
-  `ScalarKernel.sha256` against both `crates/pencil-array/src/scalar_kernel.rs`
+  `spec/lean/extract_aeneas.sh` (snapshotting `scalar_kernel.rs` before running
+  pinned `charon` and `aeneas`, normalizing paths, rejecting mid-run working
+  tree edits, and offering `--check` mode) to generate
+  `PencilSpec/Impl/ScalarKernel.lean` and the canonical two-file manifest
+  `PencilSpec/Impl/ScalarKernel.sha256`. CI never installs Charon or Aeneas
+  binaries; instead `verify_lean.sh` compares `ScalarKernel.sha256` against a
+  freshly computed two-file `sha256sum` of `crates/pencil-array/src/scalar_kernel.rs`
   and `ScalarKernel.lean`, and `.github/workflows/formal-spec.yml` triggers on
   `crates/pencil-array/src/scalar_kernel.rs`. Updated `verify_lean.sh` and
-  `test_layer_audit.sh` (25 cases) to accept Aeneas's root-level
-  `Aeneas.Std.Discriminant` instances strictly in `Impl/` for types declared in
-  the same module, rejecting all forged instances.
+  `test_layer_audit.sh` (28 cases) to accept Aeneas's root-level
+  `Aeneas.Std.Discriminant` instances strictly in `Impl/` for inductive types
+  defined in the same module whose declaration range encloses the instance's
+  attribute range, rejecting handwritten local, sibling, and child-module
+  instances as well as truncated manifests.
 - **End-to-end refinement proofs (`PencilSpec/Impl/ScalarKernelRefinement.lean`)**:
   Proved panic-freedom, overflow-freedom across all supported `usize` widths
   (`<= 64` bits) and all `i128` offsets, error completeness, and exact

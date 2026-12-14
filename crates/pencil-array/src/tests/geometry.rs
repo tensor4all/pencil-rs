@@ -199,7 +199,15 @@ proptest! {
 fn scalar_kernel_handles_extreme_boundaries_and_errors() {
     for modulus in [1i128, 2, 7, usize::MAX as i128] {
         for value in [i128::MIN, i128::MIN + 1, -modulus - 1, -1, 0, 1, i128::MAX] {
-            assert_eq!(rem_euclid_pos(value, modulus), value.rem_euclid(modulus));
+            assert_eq!(
+                rem_euclid_pos(value, modulus).ok(),
+                Some(value.rem_euclid(modulus)),
+            );
+        }
+    }
+    for modulus in [i128::MIN, -7, -1, 0] {
+        for value in [i128::MIN, -1, 0, 1, i128::MAX] {
+            assert!(rem_euclid_pos(value, modulus) == Err(AffineKernelError::InvalidExtent));
         }
     }
 

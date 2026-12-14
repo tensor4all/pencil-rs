@@ -48,9 +48,16 @@ pub fn partition_range_bounds(
 
 /// Computes `value.rem_euclid(modulus)` for `modulus > 0` using primitive `%`
 /// and `+` so Aeneas extracts it without unmodeled stdlib axioms.
-pub fn rem_euclid_pos(value: i128, modulus: i128) -> i128 {
+///
+/// Returns `Err(AffineKernelError::InvalidExtent)` when `modulus <= 0`, making
+/// the helper total and panic-free across all `(i128, i128)` pairs (including
+/// `(i128::MIN, -1)` and `modulus == 0`).
+pub fn rem_euclid_pos(value: i128, modulus: i128) -> Result<i128, AffineKernelError> {
+    if modulus <= 0 {
+        return Err(AffineKernelError::InvalidExtent);
+    }
     let rem = value % modulus;
-    if rem < 0 { rem + modulus } else { rem }
+    if rem < 0 { Ok(rem + modulus) } else { Ok(rem) }
 }
 
 /// Maps one destination coordinate to its periodic affine source coordinate
@@ -73,12 +80,12 @@ pub fn affine_coordinate_axis(
     } else {
         return Err(AffineKernelError::InvalidSign);
     };
-    let reduced_offset = rem_euclid_pos(offset, extent_i128);
+    let reduced_offset = rem_euclid_pos(offset, extent_i128)?;
     let translated = match signed.checked_add(reduced_offset) {
         Some(value) => value,
         None => return Err(AffineKernelError::SizeOverflow),
     };
-    let source = rem_euclid_pos(translated, extent_i128);
+    let source = rem_euclid_pos(translated, extent_i128)?;
     Ok(source as usize)
 }
 

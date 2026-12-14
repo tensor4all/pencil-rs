@@ -105,13 +105,13 @@ The following remain outside the formal proof boundary:
 
 Lean 4 (uses `leanprover/lean4:v4.36.0`, `mathlib v4.36.0`, and pinned
 `AeneasVerif/aeneas` Lean runtime without needing Charon or Aeneas binaries in
-CI; checks `ScalarKernel.sha256`, runs comment-aware `audit_layers.py`, builds
-`PencilSpec` failing on any `sorry` warning, runs 25 isolated layer, namespace,
-discriminant-instance, and `sorry` audit cases in `test_layer_audit.sh`, runs
-13 two-sided `Spec`-only witnesses and counterexamples in
-`test_spec_soundness.sh`, and audits every declaration namespace, source-range
-provenance, `moduleData` import edge, and axiom against
-`{propext, Classical.choice, Quot.sound}`):
+CI; checks the canonical two-file `ScalarKernel.sha256` manifest, runs
+comment-aware `audit_layers.py`, builds `PencilSpec` failing on any `sorry`
+warning, runs 28 isolated layer, namespace, discriminant-instance, manifest,
+and `sorry` audit cases in `test_layer_audit.sh`, runs 13 two-sided `Spec`-only
+witnesses and counterexamples in `test_spec_soundness.sh`, and audits every
+declaration namespace, source-range provenance, `moduleData` import edge, and
+axiom against `{propext, Classical.choice, Quot.sound}`):
 
 ```sh
 cd spec/lean
@@ -139,4 +139,5 @@ code 12, and 11 `AbstractSpec`-breaking mutations expecting exit code 13):
 ```
 
 CI runs both in [`.github/workflows/formal-spec.yml`](../.github/workflows/formal-spec.yml)
-on changes to `spec/**` or manual dispatch.
+on changes to `spec/**`, `crates/pencil-array/src/scalar_kernel.rs`, or the
+workflow file itself, plus manual dispatch.

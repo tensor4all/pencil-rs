@@ -1,2 +1,2 @@
-89ec70410c4762735ebbc4cdc49170ce9dd6cdb7f8766a89f4e5908aa193e692  crates/pencil-array/src/scalar_kernel.rs
-67031c577908c1f23c24bb07f772f70f6afbbc1175a46e50a1f04d9bdc767c5d  spec/lean/PencilSpec/Impl/ScalarKernel.lean
+119b2af8cdfc416ed9ae6bcf0923bf3fceee5a45e2536478fd17a07e8d38fc58  crates/pencil-array/src/scalar_kernel.rs
+452258d6be2d8399eaa228b20d2b9e9ec3f4a42a829a0c3c02d4d020030950d6  spec/lean/PencilSpec/Impl/ScalarKernel.lean
