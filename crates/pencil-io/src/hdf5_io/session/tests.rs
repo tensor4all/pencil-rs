@@ -1,5 +1,13 @@
 use super::*;
 
+fn hdf_file_calls() -> [usize; 2] {
+    ffi::HDF_FILE_CALLS.with(std::cell::Cell::get)
+}
+
+fn duplicate_calls() -> usize {
+    ffi::DUPLICATE_CALLS.with(std::cell::Cell::get)
+}
+
 // Called by the existing single-MPI-init unit test, never initializes MPI itself.
 pub(crate) fn native_contracts(
     path: &Path,
@@ -7,8 +15,8 @@ pub(crate) fn native_contracts(
     dest: &mut pencil_array::PencilArray<i32, 2, 2>,
 ) {
     let comm = source.pencil().topology().communicator();
-    let before = ffi::HDF_FILE_CALLS.with(std::cell::Cell::get);
-    let dup_before = ffi::DUPLICATE_CALLS.with(std::cell::Cell::get);
+    let before = hdf_file_calls();
+    let dup_before = duplicate_calls();
     assert!(Hdf5FileSession::create("", comm, &crate::MpiIoOptions::default()).is_err());
     if comm.size() > 1 {
         let different = path.with_extension(comm.rank().to_string());
@@ -33,8 +41,8 @@ pub(crate) fn native_contracts(
             .is_err()
         );
     }
-    assert_eq!(ffi::HDF_FILE_CALLS.with(std::cell::Cell::get), before);
-    assert_eq!(ffi::DUPLICATE_CALLS.with(std::cell::Cell::get), dup_before);
+    assert_eq!(hdf_file_calls(), before);
+    assert_eq!(duplicate_calls(), dup_before);
     let mut session = Hdf5FileSession::create(
         path,
         comm,
@@ -75,14 +83,8 @@ pub(crate) fn native_contracts(
         require_absent(comm, parent, &name).unwrap();
         close_group(comm, parent);
         assert!(session.catalog().unwrap().is_empty());
-        assert_eq!(
-            ffi::HDF_FILE_CALLS.with(std::cell::Cell::get),
-            [before[0] + 1, before[1]]
-        );
-        assert_eq!(
-            ffi::DUPLICATE_CALLS.with(std::cell::Cell::get),
-            dup_before + 1
-        );
+        assert_eq!(hdf_file_calls(), [before[0] + 1, before[1]]);
+        assert_eq!(duplicate_calls(), dup_before + 1);
     }
     session
         .write("one/two/data", source.view(), &write)
@@ -156,19 +158,10 @@ pub(crate) fn native_contracts(
     );
     assert_eq!(session.file, file);
     assert_eq!(session.duplicate, duplicate);
-    assert_eq!(
-        ffi::HDF_FILE_CALLS.with(std::cell::Cell::get),
-        [before[0] + 1, before[1]]
-    );
-    assert_eq!(
-        ffi::DUPLICATE_CALLS.with(std::cell::Cell::get),
-        dup_before + 1
-    );
+    assert_eq!(hdf_file_calls(), [before[0] + 1, before[1]]);
+    assert_eq!(duplicate_calls(), dup_before + 1);
     session.close().unwrap();
-    assert_eq!(
-        ffi::HDF_FILE_CALLS.with(std::cell::Cell::get),
-        [before[0] + 1, before[1] + 1]
-    );
+    assert_eq!(hdf_file_calls(), [before[0] + 1, before[1] + 1]);
     let saved = if comm.rank() == 0 {
         NEXT_ID.swap(u64::MAX, Ordering::Relaxed)
     } else {
@@ -208,10 +201,7 @@ pub(crate) fn native_contracts(
     }
     comm.barrier();
     // Counter exhaustion returned before native open or duplication.
-    assert_eq!(
-        ffi::HDF_FILE_CALLS.with(std::cell::Cell::get),
-        [before[0] + 1, before[1] + 1]
-    );
+    assert_eq!(hdf_file_calls(), [before[0] + 1, before[1] + 1]);
     let mut a = Hdf5FileSession::open_read(path, comm, &crate::MpiIoOptions::default()).unwrap();
     let mut b = Hdf5FileSession::open_read(path, comm, &crate::MpiIoOptions::default()).unwrap();
     assert_ne!(a.id, b.id, "same-path sessions require distinct identities");

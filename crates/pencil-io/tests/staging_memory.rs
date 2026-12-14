@@ -489,6 +489,18 @@ fn oracle(e: usize, x: usize, y: usize, z: usize) -> i32 {
 // The memory test
 // ---------------------------------------------------------------------------
 
+fn measured<E: std::fmt::Debug>(
+    samples: &mut Vec<Sample>,
+    label: &'static str,
+    operation: impl FnOnce() -> Result<(), E>,
+) {
+    let (result, sample) = measure(label, operation);
+    match result {
+        Ok(()) => samples.push(sample),
+        Err(error) => panic!("{label} failed: Err({error:?})"),
+    }
+}
+
 #[test]
 fn staging_peak_is_one_payload() {
     let universe = mpi::initialize().expect("MPI must initialize once");
@@ -678,70 +690,52 @@ fn staging_peak_is_one_payload() {
     let mut samples: Vec<Sample> = Vec::new();
 
     reset_destination(&mut destination);
-    let (result, sample) = measure("mpi_io", || read_mpi(&mpi_path, destination.view_mut()));
-    assert!(result.is_ok(), "read_mpi failed: {result:?}");
-    samples.push(sample);
+    measured(&mut samples, "mpi_io", || {
+        read_mpi(&mpi_path, destination.view_mut())
+    });
     verify_values("read_mpi", &destination);
 
     let raw_options = RawReadOptions::default().byte_order(RawByteOrder::Big);
     reset_destination(&mut destination);
-    let (result, sample) = measure("mpi_raw", || {
+    measured(&mut samples, "mpi_raw", || {
         read_mpi_raw(&raw_path, destination.view_mut(), raw_options)
     });
-    assert!(result.is_ok(), "read_mpi_raw failed: {result:?}");
-    samples.push(sample);
     verify_values("read_mpi_raw", &destination);
 
     reset_destination(&mut destination);
-    let (result, sample) = measure("mpi_named", || {
+    measured(&mut samples, "mpi_named", || {
         read_mpi_named(&named_path, "large", destination.view_mut())
     });
-    assert!(result.is_ok(), "read_mpi_named failed: {result:?}");
-    samples.push(sample);
     verify_values("read_mpi_named", &destination);
 
     reset_destination(&mut destination);
-    let (result, sample) = measure("mpi_session", || {
+    measured(&mut samples, "mpi_session", || {
         mpi_session.read_named("large", destination.view_mut())
     });
-    assert!(
-        result.is_ok(),
-        "MpiFileSession::read_named failed: {result:?}"
-    );
-    samples.push(sample);
     verify_values("MpiFileSession::read_named", &destination);
 
     reset_destination(&mut chunked_destination);
-    let (result, sample) = measure("mpi_chunked", || {
+    measured(&mut samples, "mpi_chunked", || {
         read_mpi_chunked(&chunked_path, chunked_destination.view_mut(), &options)
     });
-    assert!(result.is_ok(), "read_mpi_chunked failed: {result:?}");
-    samples.push(sample);
     verify_identity_values("read_mpi_chunked", &chunked_destination);
 
     reset_collection(&mut collection_destinations);
-    let (result, sample) = measure("mpi_collection", || {
+    measured(&mut samples, "mpi_collection", || {
         let mut views = member_views(&mut collection_destinations);
         read_mpi_collection(&collection_path, comm, &mut views)
     });
-    assert!(result.is_ok(), "read_mpi_collection failed: {result:?}");
-    samples.push(sample);
     verify_collection_values("read_mpi_collection", &collection_destinations);
 
     reset_collection(&mut collection_destinations);
-    let (result, sample) = measure("mpi_collection_options", || {
+    measured(&mut samples, "mpi_collection_options", || {
         let mut views = member_views(&mut collection_destinations);
         read_mpi_collection_with_options(&collection_options_path, comm, &mut views, &options)
     });
-    assert!(
-        result.is_ok(),
-        "read_mpi_collection_with_options failed: {result:?}"
-    );
-    samples.push(sample);
     verify_collection_values("read_mpi_collection_with_options", &collection_destinations);
 
     reset_collection(&mut collection_destinations);
-    let (result, sample) = measure("mpi_named_collection", || {
+    measured(&mut samples, "mpi_named_collection", || {
         let mut views = member_views(&mut collection_destinations);
         read_mpi_named_collection(
             &collection_named_path,
@@ -751,40 +745,31 @@ fn staging_peak_is_one_payload() {
             &options,
         )
     });
-    assert!(
-        result.is_ok(),
-        "read_mpi_named_collection failed: {result:?}"
-    );
-    samples.push(sample);
     verify_collection_values("read_mpi_named_collection", &collection_destinations);
 
     #[cfg(feature = "parallel-hdf5")]
     {
         reset_destination(&mut destination);
-        let (result, sample) = measure("hdf5", || read_hdf5(&hdf5_path, destination.view_mut()));
-        assert!(result.is_ok(), "read_hdf5 failed: {result:?}");
-        samples.push(sample);
+        measured(&mut samples, "hdf5", || {
+            read_hdf5(&hdf5_path, destination.view_mut())
+        });
         verify_values("read_hdf5", &destination);
 
         reset_destination(&mut destination);
-        let (result, sample) = measure("hdf5_session", || {
+        measured(&mut samples, "hdf5_session", || {
             hdf5_session.read("large", destination.view_mut(), &hdf5_read_options)
         });
-        assert!(result.is_ok(), "Hdf5FileSession::read failed: {result:?}");
-        samples.push(sample);
         verify_values("Hdf5FileSession::read", &destination);
 
         reset_collection(&mut collection_destinations);
-        let (result, sample) = measure("hdf5_collection", || {
+        measured(&mut samples, "hdf5_collection", || {
             let mut views = member_views(&mut collection_destinations);
             read_hdf5_collection(&hdf5_collection_path, comm, &mut views)
         });
-        assert!(result.is_ok(), "read_hdf5_collection failed: {result:?}");
-        samples.push(sample);
         verify_collection_values("read_hdf5_collection", &collection_destinations);
 
         reset_collection(&mut collection_destinations);
-        let (result, sample) = measure("hdf5_collection_options", || {
+        measured(&mut samples, "hdf5_collection_options", || {
             let mut views = member_views(&mut collection_destinations);
             read_hdf5_collection_with_options(
                 &hdf5_collection_options_path,
@@ -793,18 +778,13 @@ fn staging_peak_is_one_payload() {
                 &hdf5_read_options,
             )
         });
-        assert!(
-            result.is_ok(),
-            "read_hdf5_collection_with_options failed: {result:?}"
-        );
-        samples.push(sample);
         verify_collection_values(
             "read_hdf5_collection_with_options",
             &collection_destinations,
         );
 
         reset_collection(&mut collection_destinations);
-        let (result, sample) = measure("hdf5_named_collection", || {
+        measured(&mut samples, "hdf5_named_collection", || {
             let mut views = member_views(&mut collection_destinations);
             read_hdf5_named_collection(
                 &hdf5_collection_named_path,
@@ -814,11 +794,6 @@ fn staging_peak_is_one_payload() {
                 &hdf5_read_options,
             )
         });
-        assert!(
-            result.is_ok(),
-            "read_hdf5_named_collection failed: {result:?}"
-        );
-        samples.push(sample);
         verify_collection_values("read_hdf5_named_collection", &collection_destinations);
     }
 

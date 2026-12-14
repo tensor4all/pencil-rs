@@ -71,31 +71,29 @@ fn named_mpi_rejects_word_overflow_before_zero() {
     }
 }
 
+fn expect_wide_shape(global: &[usize], extra: &[usize], width: usize, named_what: &'static str) {
+    let check =
+        |operation| check_mpi_global_payload(operation, global, extra, width, PORTABLE_32_WORD_MAX);
+    for (label, operation) in ANONYMOUS_READ_OPS {
+        expect_ok(label, check(operation));
+    }
+    for (label, operation) in ANONYMOUS_WRITE_OPS {
+        expect_size_limit(label, check(operation), "global payload bytes");
+    }
+    for (label, operation) in NAMED_OPS {
+        expect_size_limit(label, check(operation), named_what);
+    }
+}
+
 #[test]
 fn anonymous_mpi_read_accepts_u64_global_payload() {
     // 32768 * 32768 * 2 elements * 2 bytes = 2^32 payload bytes: it exceeds a
     // 32-bit size_t but is a legal u64 payload. The reader's global
     // representation is u64, so `word_max` is not a cap on the read global
     // element count; local/rank limits are separate (four 2^30-byte chunks,
-    // each <= c_int).
-    let global: &[usize] = &[32768, 32768];
-    let combined_extra: &[usize] = &[2];
-    for (label, operation) in ANONYMOUS_READ_OPS {
-        expect_ok(
-            label,
-            check_mpi_global_payload(operation, global, combined_extra, 2, PORTABLE_32_WORD_MAX),
-        );
-    }
-
-    // Writers and named records keep their own representation, so the same
-    // payload is still rejected as exceeding a 32-bit byte count.
-    for (label, operation) in ANONYMOUS_WRITE_OPS.into_iter().chain(NAMED_OPS) {
-        expect_size_limit(
-            label,
-            check_mpi_global_payload(operation, global, combined_extra, 2, PORTABLE_32_WORD_MAX),
-            "global payload bytes",
-        );
-    }
+    // each <= c_int). Writers and named records keep their own representation,
+    // so the same payload is still rejected as exceeding a 32-bit byte count.
+    expect_wide_shape(&[32768, 32768], &[2], 2, "global payload bytes");
 
     // 32768 * 65536 * 2 elements = 2^32 elements: the reader keeps the u64
     // global count and does not apply `word_max` to it (local/rank limits are
@@ -106,28 +104,7 @@ fn anonymous_mpi_read_accepts_u64_global_payload() {
     // collection preflight helper's contract, not the scanner's own label, and
     // the scanner may first convert the payload bytes to usize, so it need not
     // return the same label.
-    let wide_global: &[usize] = &[32768, 65536];
-    let wide_extra: &[usize] = &[2];
-    for (label, operation) in ANONYMOUS_READ_OPS {
-        expect_ok(
-            label,
-            check_mpi_global_payload(operation, wide_global, wide_extra, 1, PORTABLE_32_WORD_MAX),
-        );
-    }
-    for (label, operation) in ANONYMOUS_WRITE_OPS {
-        expect_size_limit(
-            label,
-            check_mpi_global_payload(operation, wide_global, wide_extra, 1, PORTABLE_32_WORD_MAX),
-            "global payload bytes",
-        );
-    }
-    for (label, operation) in NAMED_OPS {
-        expect_size_limit(
-            label,
-            check_mpi_global_payload(operation, wide_global, wide_extra, 1, PORTABLE_32_WORD_MAX),
-            "global element count",
-        );
-    }
+    expect_wide_shape(&[32768, 65536], &[2], 1, "global element count");
 }
 
 #[test]
