@@ -25,7 +25,8 @@ with the send and receive region sizes and `TransposeExchange.lean` with the two
 buffers.
 -/
 
-namespace PencilSpec
+namespace PencilSpec.Algorithm.TransposeBuffer
+
 
 open Finset
 
@@ -249,4 +250,4 @@ theorem peerEquiv_symm_index (w : PeerSlot parts extra size) :
 
 end PeerSlot
 
-end PencilSpec
+end PencilSpec.Algorithm.TransposeBuffer

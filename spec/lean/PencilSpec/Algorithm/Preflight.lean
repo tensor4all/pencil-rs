@@ -66,7 +66,8 @@ This module knows nothing about MPI ranks, communicators, or Rust: a rank is any
 element of a nonempty finset.
 -/
 
-namespace PencilSpec
+namespace PencilSpec.Algorithm.Preflight
+
 
 open Finset
 
@@ -395,4 +396,4 @@ complementing it twice does not return it. Every theorem above carries the bound
 for this reason. -/
 theorem complement_needs_word_bound : complement 1 (complement 1 5) ≠ 5 := by decide
 
-end PencilSpec
+end PencilSpec.Algorithm.Preflight

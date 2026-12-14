@@ -1,5 +1,5 @@
-import PencilSpec.RegionWalk
-import PencilSpec.SpatialRemap
+import PencilSpec.Algorithm.RegionWalk
+import PencilSpec.Algorithm.SpatialRemap
 
 /-!
 # `gather_layout` in `crates/pencil-array/src/collectives.rs`
@@ -15,7 +15,11 @@ preserve the values. It does not model message scheduling, allocation, machine
 integer conversions, or failures of the MPI implementation.
 -/
 
-namespace PencilSpec.Gather
+namespace PencilSpec.Algorithm.Collectives
+
+open PencilSpec.Algorithm.ArrayLayout PencilSpec.Algorithm.Transpose PencilSpec.Algorithm.TransposeBuffer PencilSpec.Algorithm.TransposeDistributed PencilSpec.Algorithm.TransposeExchange PencilSpec.Algorithm.RegionWalk PencilSpec.Algorithm.SpatialRemap
+
+namespace Gather
 
 open Finset SpatialRemapRouting
 
@@ -312,7 +316,7 @@ example : ∃ e e' : Fin 2, e ≠ e' ∧
     (finProdFinEquiv (e, (0 : Fin 1))).val % 1 = (finProdFinEquiv (e', (0 : Fin 1))).val % 1 :=
   ⟨0, 1, by decide, by decide, by decide⟩
 
-end PencilSpec.Gather
+end Gather
 
 /-!
 # Checked signed sums in `crates/pencil-array/src/collectives.rs`
@@ -324,7 +328,7 @@ folds; it does not model when individual ranks finish. On success, MPI must
 deliver each partial at its rank index. No reassociation is assumed.
 -/
 
-namespace PencilSpec.Reduction
+namespace Reduction
 
 /-- The signed domain with `bits` value bits and one sign bit. -/
 def fits (bits : ℕ) (x : ℤ) : Prop := -(2 ^ bits : ℤ) ≤ x ∧ x < 2 ^ bits
@@ -530,4 +534,6 @@ theorem truth_flags (a b : Bool) :
     max a.toNat b.toNat = (a || b).toNat ∧ min a.toNat b.toNat = (a && b).toNat := by
   cases a <;> cases b <;> decide
 
-end PencilSpec.Reduction
+end Reduction
+
+end PencilSpec.Algorithm.Collectives

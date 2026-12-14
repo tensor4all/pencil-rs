@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CDPATH='' cd -- "$(dirname -- "$0")"
+[[ -d .lake/packages && -d .lake/build ]] || {
+  echo "error: build PencilSpec first so .lake/packages and .lake/build exist" >&2
+  exit 1
+}
+
+PACKAGES_DIR=$(realpath -- .lake/packages)
+BUILD_DIR=$(realpath -- .lake/build)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/pencil-layer-audit.XXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+
+new_case() {
+  local dir="$tmp/$1"
+  mkdir -p "$dir/.lake/build/lib/lean"
+  cp -R PencilSpec PencilSpec.lean audit_layers.py verify_lean.sh lakefile.toml lake-manifest.json lean-toolchain "$dir/"
+  # Share pre-built external packages (Mathlib, Batteries, ...) without mutating
+  # the caller's .lake/build directory: copy only PencilSpec's own small .lake/build.
+  ln -s "$PACKAGES_DIR" "$dir/.lake/packages"
+  cp -R "$BUILD_DIR/." "$dir/.lake/build/"
+  printf '%s' "$dir"
+}
+
+expect_rejected() {
+  local name=$1 dir=$2 diagnostic=$3 edge=${4:-}
+  if (cd "$dir" && SKIP_LAYER_MUTATIONS=1 bash verify_lean.sh) >"$tmp/$name.out" 2>&1; then
+    printf 'Lean module audit accepted mutation %s\n' "$name" >&2
+    exit 1
+  fi
+  if ! grep -F "$diagnostic" "$tmp/$name.out" | grep -F -- "$edge" >/dev/null; then
+    printf 'mutation %s failed with unexpected diagnostic:\n' "$name" >&2
+    tail -30 "$tmp/$name.out" >&2
+    exit 1
+  fi
+  printf '%s: rejected (%s)\n' "$name" "$diagnostic"
+}
+
+# 1. Valid forward wrappers (Algorithm -> Spec, Impl -> Algorithm) must pass.
+case_dir=$(new_case valid_wrappers)
+cat > "$case_dir/PencilSpec/Algorithm/SpecWrapper.lean" <<'LEAN'
+import PencilSpec.Spec.Fft
+namespace PencilSpec.Algorithm.SpecWrapper
+end PencilSpec.Algorithm.SpecWrapper
+LEAN
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/AlgorithmWrapper.lean" <<'LEAN'
+import PencilSpec.Algorithm.ArrayLayout
+namespace PencilSpec.Impl.AlgorithmWrapper
+end PencilSpec.Impl.AlgorithmWrapper
+LEAN
+printf '\nimport PencilSpec.Algorithm.SpecWrapper\nimport PencilSpec.Impl.AlgorithmWrapper\n' >> "$case_dir/PencilSpec.lean"
+if (cd "$case_dir" && SKIP_LAYER_MUTATIONS=1 bash verify_lean.sh) >"$tmp/valid_wrappers.out" 2>&1; then
+  printf 'valid_wrappers: accepted by moduleData imports\n'
+else
+  printf 'valid_wrappers were rejected:\n' >&2
+  tail -30 "$tmp/valid_wrappers.out" >&2
+  exit 1
+fi
+
+# 2. Direct reverse dependency: Spec -> Algorithm.
+case_dir=$(new_case spec_to_algorithm)
+cat > "$case_dir/PencilSpec/Spec/BadSpec.lean" <<'LEAN'
+import PencilSpec.Algorithm.ArrayLayout
+namespace PencilSpec.Spec.BadSpec
+end PencilSpec.Spec.BadSpec
+LEAN
+printf '\nimport PencilSpec.Spec.BadSpec\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected spec_to_algorithm "$case_dir" 'transitive reverse layer dependency:' \
+  'PencilSpec.Spec.BadSpec -> PencilSpec.Algorithm.ArrayLayout'
+
+# 3. Direct reverse dependency: Algorithm -> Impl.
+case_dir=$(new_case algorithm_to_impl)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/Stub.lean" <<'LEAN'
+import PencilSpec.Algorithm.ArrayLayout
+namespace PencilSpec.Impl.Stub
+end PencilSpec.Impl.Stub
+LEAN
+cat > "$case_dir/PencilSpec/Algorithm/BadAlgo.lean" <<'LEAN'
+import PencilSpec.Impl.Stub
+namespace PencilSpec.Algorithm.BadAlgo
+end PencilSpec.Algorithm.BadAlgo
+LEAN
+printf '\nimport PencilSpec.Impl.Stub\nimport PencilSpec.Algorithm.BadAlgo\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected algorithm_to_impl "$case_dir" 'transitive reverse layer dependency:' \
+  'PencilSpec.Algorithm.BadAlgo -> PencilSpec.Impl.Stub'
+
+# 4. Transitive reverse dependency: Spec -> Algorithm -> Impl.
+case_dir=$(new_case via_intermediary)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/Stub.lean" <<'LEAN'
+import PencilSpec.Algorithm.ArrayLayout
+namespace PencilSpec.Impl.Stub
+end PencilSpec.Impl.Stub
+LEAN
+cat > "$case_dir/PencilSpec/Algorithm/Bridge.lean" <<'LEAN'
+import PencilSpec.Impl.Stub
+namespace PencilSpec.Algorithm.Bridge
+end PencilSpec.Algorithm.Bridge
+LEAN
+cat > "$case_dir/PencilSpec/Spec/Bridge.lean" <<'LEAN'
+import PencilSpec.Algorithm.Bridge
+namespace PencilSpec.Spec.Bridge
+end PencilSpec.Spec.Bridge
+LEAN
+printf '\nimport PencilSpec.Spec.Bridge\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected via_intermediary "$case_dir" 'transitive Spec-to-Impl dependency:' \
+  'PencilSpec.Spec.Bridge -> PencilSpec.Algorithm.Bridge -> PencilSpec.Impl.Stub'
+
+# 5. Unimported orphan module.
+case_dir=$(new_case orphan)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/Orphan.lean" <<'LEAN'
+namespace PencilSpec.Impl.Orphan
+end PencilSpec.Impl.Orphan
+LEAN
+expect_rejected orphan "$case_dir" 'PencilSpec/Impl/Orphan.lean is not imported by PencilSpec.lean'
+
+# 6. Out-of-layer directory.
+case_dir=$(new_case out_of_layer)
+mkdir -p "$case_dir/PencilSpec/Outside"
+cat > "$case_dir/PencilSpec/Outside/Bad.lean" <<'LEAN'
+namespace PencilSpec.Outside.Bad
+end PencilSpec.Outside.Bad
+LEAN
+expect_rejected out_of_layer "$case_dir" 'out-of-layer module path:'
+
+# 7. Wrong namespace.
+case_dir=$(new_case wrong_namespace)
+cat > "$case_dir/PencilSpec/Spec/BadNs.lean" <<'LEAN'
+namespace PencilSpec
+end PencilSpec
+LEAN
+expect_rejected wrong_namespace "$case_dir" 'out-of-layer namespace:'

@@ -1,4 +1,4 @@
-import PencilSpec.Spec
+import PencilSpec.Spec.Fft
 
 /-!
 # Conformance proof: 8 R2R transforms via symmetric embedding + complex forward DFT
@@ -11,7 +11,9 @@ Proves that the symmetric/antisymmetric embedding reduction
 is strictly within `0 ..< embeddingLen kind n`.
 -/
 
-namespace PencilSpec.Reductions
+namespace PencilSpec.Algorithm.Reductions.R2rViaC2c
+
+open PencilSpec.Spec.Fft
 
 open Complex Real Finset
 
@@ -532,4 +534,4 @@ theorem outputBin_lt_embeddingLen (kind : R2rKind) (n k : ℕ)
     outputBin kind k < embeddingLen kind n := by
   cases kind <;> simp only [R2rKind.ValidLen, outputBin, embeddingLen] at hn ⊢ <;> omega
 
-end PencilSpec.Reductions
+end PencilSpec.Algorithm.Reductions.R2rViaC2c

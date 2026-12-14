@@ -1,4 +1,4 @@
-import PencilSpec.TransposeDistributed
+import PencilSpec.Algorithm.TransposeDistributed
 import Mathlib.Data.Finset.Sort
 import Mathlib.Logic.Equiv.Sum
 import Mathlib.Algebra.Order.BigOperators.Group.Finset
@@ -8,8 +8,8 @@ import Mathlib.Logic.Equiv.Fin.Basic
 import Mathlib.Tactic.Linarith
 import Mathlib.Tactic.NormNum
 import Mathlib.Tactic.Ring
-import PencilSpec.ArrayLayout
-import PencilSpec.Transpose
+import PencilSpec.Algorithm.ArrayLayout
+import PencilSpec.Algorithm.Transpose
 
 /-!
 # Spatial remap arithmetic: the affine map and `partition_owner`
@@ -56,7 +56,9 @@ three conditions.
 This module knows nothing about any Rust crate, MPI, or FFT backend.
 -/
 
-namespace PencilSpec
+namespace PencilSpec.Algorithm.SpatialRemap
+
+open PencilSpec.Algorithm.ArrayLayout PencilSpec.Algorithm.Transpose PencilSpec.Algorithm.TransposeBuffer PencilSpec.Algorithm.TransposeDistributed
 
 /-! ## The affine map on one axis -/
 
@@ -494,7 +496,6 @@ theorem affineAxis_zero_sign_not_injective :
 proof the guard cannot be dropped for `extent ≥ 2`. -/
 example : affineAxis 0 2 0 0 = affineAxis 1 2 0 0 := by decide
 
-end PencilSpec
 
 /-!
 ## Request and value exchange
@@ -522,7 +523,7 @@ successful Rust allocation and validation. It does not prove the `Count` or
 `usize` checks, MPI matching, or the implementation of sorting or transport.
 -/
 
-namespace PencilSpec.SpatialRemapRouting
+namespace SpatialRemapRouting
 
 open Finset
 
@@ -1030,4 +1031,6 @@ example : (10 + ((Equiv.swap (0 : Fin 2) 1) 0).val) ≠ 10 := by decide
 example : Nonempty (PeerSlot 1 1 (fun _ => 2)) ∧ IsEmpty (PeerSlot 1 0 (fun _ => 2)) :=
   ⟨⟨⟨0, 0, 0⟩⟩, ⟨fun w => Fin.elim0 w.2.1⟩⟩
 
-end PencilSpec.SpatialRemapRouting
+end SpatialRemapRouting
+
+end PencilSpec.Algorithm.SpatialRemap

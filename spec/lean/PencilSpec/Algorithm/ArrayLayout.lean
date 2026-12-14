@@ -29,7 +29,8 @@ that `crates/pencil-array` relies on.
 This module knows nothing about any Rust crate, MPI, or FFT backend.
 -/
 
-namespace PencilSpec
+namespace PencilSpec.Algorithm.ArrayLayout
+
 
 open Finset
 
@@ -312,4 +313,4 @@ theorem transpose_total_conservation (length p₁ p₂ : ℕ) (hp₁ : 0 < p₁)
       transpose_send_sum length p₁ p₂ c₁ hp₁ hp₂ (Finset.mem_range.mp hc₁))]
   exact partition_sum_lengths length p₁ hp₁
 
-end PencilSpec
+end PencilSpec.Algorithm.ArrayLayout

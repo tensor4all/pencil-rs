@@ -1,5 +1,5 @@
-import PencilSpec.TransposeBuffer
-import PencilSpec.TransposeDistributed
+import PencilSpec.Algorithm.TransposeBuffer
+import PencilSpec.Algorithm.TransposeDistributed
 
 /-!
 # Value-level transpose correctness: the exchange buffers and the `skip_self` path
@@ -30,7 +30,9 @@ The end-to-end results are `distributedTranspose_owner_value` (every peer includ
 This module knows nothing about any Rust crate, MPI, or FFT backend.
 -/
 
-namespace PencilSpec
+namespace PencilSpec.Algorithm.TransposeExchange
+
+open PencilSpec.Algorithm.ArrayLayout PencilSpec.Algorithm.Transpose PencilSpec.Algorithm.TransposeBuffer PencilSpec.Algorithm.TransposeDistributed
 
 open Finset
 
@@ -446,4 +448,4 @@ theorem skipSelf_slot_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fi
   ⟨unpackSlot_writer PS PD t h cD hD.1 extra j hj e hlt,
     skipSelf_value PS PD t h extra src hin hS hD e j hj⟩
 
-end PencilSpec
+end PencilSpec.Algorithm.TransposeExchange

@@ -1,9 +1,9 @@
 import Mathlib.Algebra.BigOperators.Fin
 import Mathlib.Algebra.Order.BigOperators.GroupWithZero.Finset
 import Mathlib.Data.Fintype.Card
-import PencilSpec.ArrayLayout
-import PencilSpec.Transpose
-import PencilSpec.TransposeBuffer
+import PencilSpec.Algorithm.ArrayLayout
+import PencilSpec.Algorithm.Transpose
+import PencilSpec.Algorithm.TransposeBuffer
 
 /-!
 # Value-level transpose correctness: the distributed transpose
@@ -40,7 +40,9 @@ read and write indices of that specification.
 This module knows nothing about any Rust crate, MPI, or FFT backend.
 -/
 
-namespace PencilSpec
+namespace PencilSpec.Algorithm.TransposeDistributed
+
+open PencilSpec.Algorithm.ArrayLayout PencilSpec.Algorithm.Transpose PencilSpec.Algorithm.TransposeBuffer
 
 open Finset
 
@@ -697,4 +699,4 @@ theorem owner_eq_update {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (h : Decomp
   · rw [Function.update_self]
   · rw [Function.update_of_ne ht', hagree t' ht']
 
-end PencilSpec
+end PencilSpec.Algorithm.TransposeDistributed

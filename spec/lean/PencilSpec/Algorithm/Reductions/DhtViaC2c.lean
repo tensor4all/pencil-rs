@@ -1,4 +1,4 @@
-import PencilSpec.Spec
+import PencilSpec.Spec.Fft
 
 /-!
 # Conformance proof: DHT via one complex forward DFT + mirror extraction
@@ -9,7 +9,9 @@ independently on the real and imaginary components simultaneously, for every
 `n ≥ 1` and `k < n`.
 -/
 
-namespace PencilSpec.Reductions
+namespace PencilSpec.Algorithm.Reductions.DhtViaC2c
+
+open PencilSpec.Spec.Fft
 
 open Complex Real Finset
 
@@ -131,4 +133,4 @@ theorem dhtViaC2c_eq_spec (n : ℕ) (z : ℕ → ℂ) (k : ℕ) (hn : 0 < n) (hk
       refine Finset.sum_congr rfl fun j _ => ?_
       ring
 
-end PencilSpec.Reductions
+end PencilSpec.Algorithm.Reductions.DhtViaC2c

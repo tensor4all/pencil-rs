@@ -1,4 +1,4 @@
-import PencilSpec.TransposeExchange
+import PencilSpec.Algorithm.TransposeExchange
 
 /-!
 # The region walk of a transpose
@@ -49,9 +49,9 @@ it. Rust skips empty regions and zero extra counts. The nonempty-region proofs u
 formula takes `e : ℕ`; the Rust caller supplies its range.
 -/
 
-namespace PencilSpec
+namespace PencilSpec.Algorithm.RegionWalk
 
-namespace RegionWalk
+open PencilSpec.Algorithm.ArrayLayout PencilSpec.Algorithm.Transpose PencilSpec.Algorithm.TransposeBuffer PencilSpec.Algorithm.TransposeDistributed PencilSpec.Algorithm.TransposeExchange
 
 open Finset
 
@@ -638,6 +638,4 @@ theorem self_loop {α : Type} (c : Fin M → ℕ) (e : ℕ) {g : Fin (n + 1) →
 
 end Pencil
 
-end RegionWalk
-
-end PencilSpec
+end PencilSpec.Algorithm.RegionWalk

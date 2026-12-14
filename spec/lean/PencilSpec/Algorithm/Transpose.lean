@@ -3,7 +3,7 @@ import Mathlib.Data.Fintype.BigOperators
 import Mathlib.Data.Fintype.Card
 import Mathlib.Logic.Equiv.Basic
 import Mathlib.Logic.Function.Basic
-import PencilSpec.ArrayLayout
+import PencilSpec.Algorithm.ArrayLayout
 
 /-!
 # Value-level transpose correctness: layout arithmetic and the local transpose
@@ -36,7 +36,9 @@ offset and writes every destination slot exactly once.
 This module knows nothing about any Rust crate, MPI, or FFT backend.
 -/
 
-namespace PencilSpec
+namespace PencilSpec.Algorithm.Transpose
+
+open PencilSpec.Algorithm.ArrayLayout
 
 open Finset
 
@@ -626,4 +628,4 @@ theorem localTranspose_value {N : ℕ} {α : Type} (Ls Ld : Layout N) (hbox : Sa
     exact hdst.symm
   rw [localTransposeAt, hsymm, hsrc]
 
-end PencilSpec
+end PencilSpec.Algorithm.Transpose

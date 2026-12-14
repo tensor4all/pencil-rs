@@ -1,4 +1,4 @@
-import PencilSpec.Spec
+import PencilSpec.Spec.Fft
 
 /-!
 # R2C / C2R half-spectrum and N-dimensional axis separability
@@ -18,7 +18,9 @@ specification does not state.
   axes (`applyAxis_list_backward_forward`).
 -/
 
-namespace PencilSpec
+namespace PencilSpec.Spec.R2cNd
+
+open PencilSpec.Spec.Fft
 
 open Complex Real Finset
 
@@ -368,4 +370,4 @@ theorem applyAxis_list_backward_forward {N : ℕ} (s : Fin N → ℕ) (axes : Li
       (fun b hb => hcoord b (List.mem_cons_of_mem a hb))]
     ring
 
-end PencilSpec
+end PencilSpec.Spec.R2cNd

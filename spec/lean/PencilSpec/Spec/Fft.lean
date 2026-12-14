@@ -20,7 +20,8 @@ algorithm. Algorithm-specific conformance proofs live under
 `PencilSpec/Reductions/`.
 -/
 
-namespace PencilSpec
+namespace PencilSpec.Spec.Fft
+
 
 open Complex Real Finset
 
@@ -1009,4 +1010,4 @@ theorem r2r_backward_forward (kind : R2rKind) (n : ℕ) (x : ℕ → ℂ) (m : �
     rw [hfun, r2rReal_backward_forward kind n _ m hn hm]
     simp
 
-end PencilSpec
+end PencilSpec.Spec.Fft
