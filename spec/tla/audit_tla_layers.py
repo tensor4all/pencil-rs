@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -372,37 +373,34 @@ def strip_balanced_let_in(text: str) -> str:
 
 
 def strip_theorem_assume_prove(text: str) -> str:
-    """Mask (possibly nested) `ASSUME ... PROVE` blocks inside theorems/lemmas
-    without swallowing module-level declarations between a standalone `ASSUME`
-    and a subsequent theorem."""
-    tok_re = re.compile(
-        r"\b(?:THEOREM|LEMMA|PROPOSITION|COROLLARY|ASSUME|PROVE|CONSTANTS?|VARIABLES?|EXTENDS|INSTANCE)\b"
-    )
+    """Mask every balanced `ASSUME ... PROVE` block (including nested ones and
+    proof steps) by pairing each `PROVE` with the nearest preceding unmatched
+    `ASSUME`. Standalone `ASSUME expr` statements (with no matching `PROVE`)
+    remain unmasked, preserving module-level `CONSTANT` declarations after them."""
+    open_assumes: list[int] = []
+    spans: list[tuple[int, int]] = []
+    for m in re.finditer(r"\b(?:ASSUME|PROVE)\b", text):
+        if m.group(0) == "ASSUME":
+            open_assumes.append(m.start())
+        elif open_assumes:
+            start = open_assumes.pop()
+            spans.append((start, m.end()))
+    if not spans:
+        return text
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for s, e in spans:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
     out: list[str] = []
     pos = 0
-    in_theorem_stmt = False
-    assume_depth = 0
-    for m in tok_re.finditer(text):
-        word = m.group(0)
-        if assume_depth > 0:
-            if word == "ASSUME":
-                assume_depth += 1
-            elif word == "PROVE":
-                assume_depth -= 1
-                if assume_depth == 0:
-                    out.append(" ")
-                    pos = m.end()
-                    in_theorem_stmt = False
-        else:
-            if word in {"THEOREM", "LEMMA", "PROPOSITION", "COROLLARY"}:
-                in_theorem_stmt = True
-            elif word in {"CONSTANT", "CONSTANTS", "VARIABLE", "VARIABLES", "EXTENDS", "INSTANCE"}:
-                in_theorem_stmt = False
-            elif word == "ASSUME" and in_theorem_stmt:
-                out.append(text[pos : m.start()])
-                assume_depth = 1
-    if assume_depth == 0:
-        out.append(text[pos:])
+    for s, e in merged:
+        out.append(text[pos:s])
+        out.append(" ")
+        pos = e
+    out.append(text[pos:])
     return "".join(out)
 def parse_tla_module(
     path: Path, stdlib_modules: set[str]
@@ -663,11 +661,15 @@ def discover_verify_tla_checks(root: Path) -> dict[str, str] | None:
     if not m:
         return None
     mapping: dict[str, str] = {}
-    for entry in re.findall(
-        r"""['"]([^'"]+\.cfg:[^'"]+\.tla:[^'"]+\.tla)['"]""", m.group(1)
-    ):
-        cfg, mod, _contract = entry.split(":", 2)
-        mapping[cfg] = Path(mod).stem
+    for entry in shlex.split(m.group(1)):
+        parts = entry.split(":")
+        if (
+            len(parts) == 3
+            and parts[0].endswith(".cfg")
+            and parts[1].endswith(".tla")
+            and parts[2].endswith(".tla")
+        ):
+            mapping[parts[0]] = Path(parts[1]).stem
     return mapping or None
 
 
@@ -844,6 +846,7 @@ def run_self_tests(jar_path: Path | None = None) -> None:
         )
         (base / "Impl" / "M.tla").write_text(
             "---- MODULE M ----\n"
+            "THEOREM PreThm == TRUE\n"
             "ASSUME TRUE\n"
             "CONSTANTS Unused(_), Ranks, EmptyPairs\n"
             "(* (* nested comment INSTANCE Bad *) *)\n"
@@ -1151,13 +1154,15 @@ def run_self_tests(jar_path: Path | None = None) -> None:
                 "self-test 'multi_impl_commented_check' unexpectedly passed"
             )
 
-    # 19. Pure-Python mode must reject nested `ASSUME ... PROVE` with `CONSTANT`
-    # after the inner `PROVE` (without NEW) masquerading as a module CONSTANT.
+    # 19. Pure-Python mode must reject nested `ASSUME ... PROVE` and proof-step
+    # `ASSUME TRUE, CONSTANT FakeP PROVE TRUE` masquerading as a module CONSTANT.
     def mut_assume_constant_no_new(r: Path) -> None:
         (r / "Impl" / "M.tla").write_text(
             "---- MODULE M ----\n"
             "CONSTANTS Ranks, EmptyPairs\n"
-            "THEOREM Dummy == ASSUME ASSUME 1 = 1 PROVE 1 = 1, CONSTANT FakeP PROVE TRUE\n"
+            "THEOREM Dummy ==\n"
+            "  <1>1. ASSUME TRUE, CONSTANT FakeP PROVE TRUE\n"
+            "  <1> QED\n"
             "CInst == INSTANCE C\n"
             "AbstractSpec == CInst!Spec\n"
             "====\n",
@@ -1207,15 +1212,23 @@ def run_self_tests(jar_path: Path | None = None) -> None:
             use_sany=True,
         )
 
-    # 21. Quoted '#' (single or double quotes) inside verify_tla.sh checks must not be truncated.
+    # 21. Quoted '#' and embedded opposite quotes inside verify_tla.sh checks must parse cleanly.
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         (root / "verify_tla.sh").write_text(
-            "checks=(\n  'M#1.cfg:M.tla:C.tla' # trailing comment\n  \"M#2.cfg:M.tla:C.tla\"\n)\n",
+            "checks=(\n"
+            "  'M#1.cfg:M.tla:C.tla' # trailing comment\n"
+            "  \"M#2.cfg:M.tla:C.tla\"\n"
+            "  'M\"3.cfg:M.tla:C.tla'\n"
+            ")\n",
             encoding="utf-8",
         )
         parsed = discover_verify_tla_checks(root)
-        assert parsed == {"M#1.cfg": "M", "M#2.cfg": "M"}, f"unexpected checks parse: {parsed!r}"
+        assert parsed == {
+            "M#1.cfg": "M",
+            "M#2.cfg": "M",
+            'M"3.cfg': "M",
+        }, f"unexpected checks parse: {parsed!r}"
 
     print(
         "TLA+ layer auditor self-tests passed (20 negative/edge cases + SANY AST check + LET/nested-comment/higher-order valid case)."

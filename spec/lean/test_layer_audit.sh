@@ -46,6 +46,7 @@ import PencilSpec.Spec.Fft
 namespace PencilSpec.Algorithm.SpecWrapper
 def id! (x : String) : String := x
 def addDecl' : Nat := 0
+def addDeclα : Nat := 0
 namespace Helper
 def «s!» (x : String) : String := x
 end Helper
