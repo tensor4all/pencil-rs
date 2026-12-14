@@ -10,6 +10,34 @@ use pencil_array::{
     OverwriteError, Pencil, PencilConfig,
 };
 
+fn registry(
+    pencils: Vec<Arc<Pencil<3, 2>>>,
+    active: usize,
+    storage: Vec<u32>,
+) -> Result<ManyPencilArray<u32, 3, 2>, ArrayError> {
+    ManyPencilArray::from_vec(pencils, active, ExtraShape::scalar(), storage)
+}
+
+fn assert_active_filled(array: &ManyPencilArray<u32, 3, 2>, expected: u32) {
+    assert!(
+        array
+            .active_view()
+            .unwrap()
+            .as_slice()
+            .iter()
+            .all(|&x| x == expected)
+    );
+}
+
+fn overwrite_fill(array: &mut ManyPencilArray<u32, 3, 2>, target: &Pencil<3, 2>, value: u32) {
+    array
+        .overwrite_with(target, |mut view| {
+            view.as_mut_slice().fill(value);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+}
+
 #[test]
 fn many_pencil_array_enforces_registry_views_and_transactions() {
     let universe = mpi::initialize().expect("MPI initialization failed");
@@ -32,18 +60,11 @@ fn many_pencil_array_enforces_registry_views_and_transactions() {
 
     let empty: Vec<Arc<Pencil<3, 2>>> = Vec::new();
     assert_eq!(
-        ManyPencilArray::<u32, 3, 2>::from_vec(empty, 0, ExtraShape::scalar(), Vec::new(),)
-            .unwrap_err(),
+        registry(empty, 0, Vec::new()).unwrap_err(),
         ArrayError::IncompatiblePencils,
     );
     assert_eq!(
-        ManyPencilArray::<u32, 3, 2>::from_vec(
-            vec![Arc::clone(&base)],
-            1,
-            ExtraShape::scalar(),
-            vec![0; base.local_len()],
-        )
-        .unwrap_err(),
+        registry(vec![Arc::clone(&base)], 1, vec![0; base.local_len()]).unwrap_err(),
         ArrayError::InvalidActiveLayout {
             index: 1,
             layout_count: 1,
@@ -53,35 +74,22 @@ fn many_pencil_array_enforces_registry_views_and_transactions() {
     let distinct_topology = MpiTopology::<2>::new(&world, grid).unwrap();
     let other_topology = Pencil::<3, 2>::new(distinct_topology, [3, 7, 5], [1, 2]).unwrap();
     assert_eq!(
-        ManyPencilArray::<u32, 3, 2>::from_vec(
-            vec![Arc::clone(&base), other_topology],
-            0,
-            ExtraShape::scalar(),
-            Vec::new(),
-        )
-        .unwrap_err(),
+        registry(vec![Arc::clone(&base), other_topology], 0, Vec::new()).unwrap_err(),
         ArrayError::IncompatiblePencils,
     );
 
     let different_shape = base.with_global_shape([3, 7, 6]).unwrap();
     assert_eq!(
-        ManyPencilArray::<u32, 3, 2>::from_vec(
+        registry(
             vec![Arc::clone(&base), Arc::clone(&different_shape)],
             0,
-            ExtraShape::scalar(),
-            Vec::new(),
+            Vec::new()
         )
         .unwrap_err(),
         ArrayError::IncompatiblePencils,
     );
     assert_eq!(
-        ManyPencilArray::<u32, 3, 2>::from_vec(
-            vec![Arc::clone(&base), duplicate],
-            0,
-            ExtraShape::scalar(),
-            Vec::new(),
-        )
-        .unwrap_err(),
+        registry(vec![Arc::clone(&base), duplicate], 0, Vec::new()).unwrap_err(),
         ArrayError::IncompatiblePencils,
     );
 
@@ -162,14 +170,7 @@ fn many_pencil_array_enforces_registry_views_and_transactions() {
     assert!(array.active_pencil().unwrap().same_layout(&base));
     assert_eq!(array.active_view().unwrap().len(), base.local_len() * 2);
     array.active_view_mut().unwrap().as_mut_slice().fill(3);
-    assert!(
-        array
-            .active_view()
-            .unwrap()
-            .as_slice()
-            .iter()
-            .all(|&x| x == 3)
-    );
+    assert_active_filled(&array, 3);
 
     let equivalent_target = redistributed
         .reconfigured(PencilConfig::from(redistributed.as_ref()))
@@ -186,14 +187,7 @@ fn many_pencil_array_enforces_registry_views_and_transactions() {
         array.active_view().unwrap().len(),
         redistributed.local_len() * 2
     );
-    assert!(
-        array
-            .active_view()
-            .unwrap()
-            .as_slice()
-            .iter()
-            .all(|&x| x == 7)
-    );
+    assert_active_filled(&array, 7);
 
     let invalid_writer_called = Cell::new(false);
     let before_invalid = array.active_view().unwrap().as_slice().to_vec();
@@ -218,21 +212,9 @@ fn many_pencil_array_enforces_registry_views_and_transactions() {
     assert_eq!(array.active_pencil().unwrap_err(), ArrayError::Poisoned);
     assert_eq!(array.active_view().unwrap_err(), ArrayError::Poisoned);
     assert_eq!(array.active_view_mut().unwrap_err(), ArrayError::Poisoned);
-    array
-        .overwrite_with(base.as_ref(), |mut view| {
-            view.as_mut_slice().fill(17);
-            Ok::<_, &'static str>(())
-        })
-        .unwrap();
+    overwrite_fill(&mut array, base.as_ref(), 17);
     assert!(array.active_pencil().unwrap().same_layout(&base));
-    assert!(
-        array
-            .active_view()
-            .unwrap()
-            .as_slice()
-            .iter()
-            .all(|&x| x == 17)
-    );
+    assert_active_filled(&array, 17);
 
     let panic_result = catch_unwind(AssertUnwindSafe(|| {
         let _ = array.overwrite_with(permuted.as_ref(), |mut view| -> Result<(), ()> {
@@ -242,22 +224,10 @@ fn many_pencil_array_enforces_registry_views_and_transactions() {
     }));
     assert!(panic_result.is_err());
     assert_eq!(array.active_view().unwrap_err(), ArrayError::Poisoned);
-    array
-        .overwrite_with(permuted.as_ref(), |mut view| {
-            view.as_mut_slice().fill(23);
-            Ok::<_, &'static str>(())
-        })
-        .unwrap();
+    overwrite_fill(&mut array, permuted.as_ref(), 23);
     assert!(array.active_pencil().unwrap().same_layout(&permuted));
     assert_eq!(array.active_view().unwrap().len(), permuted.local_len() * 2);
-    assert!(
-        array
-            .active_view()
-            .unwrap()
-            .as_slice()
-            .iter()
-            .all(|&x| x == 23)
-    );
+    assert_active_filled(&array, 23);
 
     let filled = ManyPencilArray::from_elem(
         vec![Arc::clone(&base), Arc::clone(&redistributed)],
@@ -267,14 +237,7 @@ fn many_pencil_array_enforces_registry_views_and_transactions() {
     )
     .unwrap();
     assert!(filled.active_pencil().unwrap().same_layout(&redistributed));
-    assert!(
-        filled
-            .active_view()
-            .unwrap()
-            .as_slice()
-            .iter()
-            .all(|&x| x == 29)
-    );
+    assert_active_filled(&filled, 29);
 
     // One layout can have an empty local partition while another registered
     // layout needs storage on the same rank. ManyPencilArray must expose only
@@ -307,31 +270,14 @@ fn many_pencil_array_enforces_registry_views_and_transactions() {
     );
     assert_eq!(zero_active.pencils().len(), 2);
 
-    zero_active
-        .overwrite_with(positive_target.as_ref(), |mut view| {
-            view.as_mut_slice().fill(41);
-            Ok::<_, ()>(())
-        })
-        .unwrap();
+    overwrite_fill(&mut zero_active, positive_target.as_ref(), 41);
     assert_eq!(
         zero_active.active_view().unwrap().len(),
         positive_target.local_len(),
     );
-    assert!(
-        zero_active
-            .active_view()
-            .unwrap()
-            .as_slice()
-            .iter()
-            .all(|&value| value == 41)
-    );
+    assert_active_filled(&zero_active, 41);
 
-    zero_active
-        .overwrite_with(zero_base.as_ref(), |mut view| {
-            view.as_mut_slice().fill(43);
-            Ok::<_, ()>(())
-        })
-        .unwrap();
+    overwrite_fill(&mut zero_active, zero_base.as_ref(), 43);
     assert_eq!(
         zero_active.active_view().unwrap().len(),
         zero_base.local_len()

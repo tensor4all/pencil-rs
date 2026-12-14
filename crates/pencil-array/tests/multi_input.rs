@@ -38,6 +38,13 @@ fn generic_callback<T>(xs: &[&T]) -> i64 {
     xs.len() as i64
 }
 
+fn assert_descriptor_mismatch<T: std::fmt::Debug>(result: Result<T, CollectiveError>) {
+    assert!(
+        matches!(result, Err(CollectiveError::CollectiveDescriptorMismatch)),
+        "expected CollectiveDescriptorMismatch, got {result:?}",
+    );
+}
+
 #[test]
 fn multi_input_current_api_and_edge_cases() {
     let universe = mpi::initialize().expect("MPI initialization failed");
@@ -223,10 +230,7 @@ fn multi_input_current_api_and_edge_cases() {
                 reduce_i64,
             )
         };
-        assert!(matches!(
-            count_mismatch,
-            Err(CollectiveError::CollectiveDescriptorMismatch)
-        ));
+        assert_descriptor_mismatch(count_mismatch);
         assert_eq!(
             map_reduce_many(
                 topology.communicator(),
@@ -259,10 +263,7 @@ fn multi_input_current_api_and_edge_cases() {
                 reduce_i64,
             )
         };
-        assert!(matches!(
-            typed_i32,
-            Err(CollectiveError::CollectiveDescriptorMismatch)
-        ));
+        assert_descriptor_mismatch(typed_i32);
     }
     if size > 1 {
         let signed_zero = map_reduce_many(
@@ -272,10 +273,7 @@ fn multi_input_current_api_and_edge_cases() {
             sum_f64,
             |x, y| x + y,
         );
-        assert!(matches!(
-            signed_zero,
-            Err(CollectiveError::CollectiveDescriptorMismatch)
-        ));
+        assert_descriptor_mismatch(signed_zero);
         assert_eq!(
             map_reduce_many(
                 topology.communicator(),
@@ -309,10 +307,7 @@ fn multi_input_current_api_and_edge_cases() {
         } else {
             norm_many_by::<_, f64, _, 1, 1>(topology.communicator(), &views4, |_| 1.0).map(|_| ())
         };
-        assert!(matches!(
-            old_new,
-            Err(CollectiveError::CollectiveDescriptorMismatch)
-        ));
+        assert_descriptor_mismatch(old_new);
         assert_eq!(
             sum_many_by(topology.communicator(), &views4, map_i64).unwrap(),
             size as i64 * 6 * 10
@@ -553,40 +548,25 @@ fn multi_input_current_api_and_edge_cases() {
     assert!(sentinel.as_slice().iter().all(|x| *x == 99));
 
     // Only the last rank supplies a bad last member; every rank must reject.
-    let last = if world.rank() == world.size() - 1 {
-        &wrong
-    } else {
-        &inputs4[3]
-    };
-    assert!(
-        sum_many_by(
-            topology.communicator(),
-            &[inputs4[0].view(), last.view()],
-            |xs| {
-                wrong_calls.set(wrong_calls.get() + 1);
-                i64::from(*xs[0])
-            }
-        )
-        .is_err()
-    );
-    assert_eq!(wrong_calls.get(), 0);
-    let last = if world.rank() == world.size() - 1 {
-        &bad
-    } else {
-        &inputs4[3]
-    };
-    assert!(
-        sum_many_by(
-            topology.communicator(),
-            &[inputs4[3].view(), last.view()],
-            |xs| {
-                wrong_calls.set(wrong_calls.get() + 1);
-                i64::from(*xs[0])
-            }
-        )
-        .is_err()
-    );
-    assert_eq!(wrong_calls.get(), 0);
+    for (first, culprit) in [(&inputs4[0], &wrong), (&inputs4[3], &bad)] {
+        let last = if world.rank() == world.size() - 1 {
+            culprit
+        } else {
+            &inputs4[3]
+        };
+        assert!(
+            sum_many_by(
+                topology.communicator(),
+                &[first.view(), last.view()],
+                |xs| {
+                    wrong_calls.set(wrong_calls.get() + 1);
+                    i64::from(*xs[0])
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(wrong_calls.get(), 0);
+    }
 
     if size > 1 {
         for old_two in [false, true] {
@@ -605,10 +585,7 @@ fn multi_input_current_api_and_edge_cases() {
             } else {
                 map_reduce_many(topology.communicator(), &views4, 0_i64, map_i64, reduce_i64)
             };
-            assert!(matches!(
-                result,
-                Err(CollectiveError::CollectiveDescriptorMismatch)
-            ));
+            assert_descriptor_mismatch(result);
             assert_eq!(
                 sum_many_by(topology.communicator(), &views4, map_i64).unwrap(),
                 size as i64 * 60
