@@ -54,7 +54,19 @@ Lean (`audit_layers.py`, `verify_lean.sh` `moduleData.imports` check, and
 | [`lean/PencilSpec/Algorithm/Preflight.lean`](lean/PencilSpec/Algorithm/Preflight.lean) | Complemented MAX, fixed header and chunked descriptor agreement, and preflight flags refining `Spec.Collectives` |
 | [`lean/PencilSpec/Algorithm/Collectives.lean`](lean/PencilSpec/Algorithm/Collectives.lean) | `gather` metadata and unpack, checked signed sums (with grouping-sensitive overflow counterexample), and ordered extrema / Boolean reductions refining `Spec.Collectives` |
 
-### Collective protocol proofs
+### Protocol proofs
+
+[`Spec/Protocol.lean`](lean/PencilSpec/Spec/Protocol.lean) defines stuttering,
+trace refinement and weak fairness for the union of state-changing steps.
+[`Algorithm/P2pOverlap/`](lean/PencilSpec/Algorithm/P2pOverlap/) models any
+positive rank count and directed peer graph. It checks receive and send order,
+callback results, synchronous send completion and the final status reduction.
+The proofs assume that callbacks terminate and transport is faithful.
+
+[`ProtocolClaims.lean`](lean/PencilSpec/Algorithm/ProtocolClaims.lean) checks the
+required theorem statements independently of their proofs. Both families retain
+concrete witnesses and contract-breaking executions. For the finite translation
+check, see the [migration procedure](../docs/worklogs/protocol-migration.md).
 
 [`Algorithm/CollectiveProtocol/`](lean/PencilSpec/Algorithm/CollectiveProtocol/) models
 blocking collectives as joint actions. It preserves the common header and chunk
@@ -123,8 +135,8 @@ Lean 4 (uses `leanprover/lean4:v4.36.0`, `mathlib v4.36.0`, and pinned
 `AeneasVerif/aeneas` Lean runtime without needing Charon or Aeneas binaries in
 CI; checks the canonical two-file `ScalarKernel.sha256` manifest, runs
 comment-aware `audit_layers.py`, builds `PencilSpec` failing on any `sorry`
-warning, runs 29 isolated layer, namespace, discriminant-instance, manifest,
-and `sorry` audit cases in `test_layer_audit.sh`, runs 13 two-sided `Spec`-only
+warning, runs isolated layer, namespace, discriminant-instance, manifest,
+protocol and `sorry` audit cases in `test_layer_audit.sh`, runs 18 two-sided `Spec`-only
 witnesses and counterexamples in `test_spec_soundness.sh`, and audits every
 declaration namespace, source-range provenance, `moduleData` import edge, and
 axiom against `{propext, Classical.choice, Quot.sound}`):
