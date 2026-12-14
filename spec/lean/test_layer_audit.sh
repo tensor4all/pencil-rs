@@ -471,4 +471,4 @@ protocol_case extra_premise Algorithm/P2pOverlap/Progress \
 protocol_case immediate_progress Spec/Protocol \
   '∀ i, ∃ j ≥ i, ¬ p.Enabled (x j) ∨ p.Moves (x j) (x (j+1))' \
   '∀ i, p.Enabled (x i) → p.Moves (x i) (x (i+1))' \
-  'Spec/Protocol.lean:' 'error'
+  'once.Enabled (delayed (n + 1) i)' 'once.Moves (delayed (n + 1) i)'
