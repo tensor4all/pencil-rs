@@ -233,7 +233,7 @@ pub(crate) fn run_scalar_case<C, T, F>(
     let reader_topology = MpiTopology::<2>::new(world, [1, size]).unwrap();
     let reader_pencil = Pencil::<2, 2>::new(reader_topology, [4, 5], [1, 0]).unwrap();
     let mut destination =
-        PencilArray::from_elem(reader_pencil, ExtraShape::scalar(), make_value(0, 0)).unwrap();
+        PencilArray::from_elem(reader_pencil, ExtraShape::scalar(), make_value(9, 9)).unwrap();
     read(&path, destination.view_mut());
     let view = destination.view();
     let ranges = view.pencil().local_ranges().clone();

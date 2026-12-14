@@ -14,7 +14,7 @@ use pencil_io::{
 mod support;
 use support::{
     all_ranks, assert_i32, cleanup_owned_temp_dir, decomposition_array, decomposition_values_match,
-    make_i32, mismatched_decomposition, owned_temp_dir, record_case, reset_file, root_read,
+    make_i32, mismatched_decomposition, owned_temp_dir, record_case, root_read,
     run_decomposition_mismatch_scenario,
 };
 
@@ -43,11 +43,7 @@ where
         return failures;
     }
 
-    let append_path = dir.join("issue38-named-append.h5");
-    reset_file(world, &append_path);
-    let source = decomposition_array(world, [0, 1], None);
-    write_hdf5_named(&append_path, "field", source.view()).unwrap();
-    world.barrier();
+    let append_path = dir.join("issue38-default-read.h5");
 
     let before_bytes = root_read(world, &append_path);
     let source = decomposition_array(world, mismatched_decomposition(world), None);

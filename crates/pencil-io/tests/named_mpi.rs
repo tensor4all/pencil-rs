@@ -263,11 +263,7 @@ where
         },
     ));
 
-    let append_path = dir.join("issue38-named-append.pio");
-    reset(world, &append_path);
-    let source = decomposition_array(world, [0, 1], None);
-    write_mpi_named(&append_path, "field", source.view()).unwrap();
-    world.barrier();
+    let append_path = dir.join("issue38-default-read.pio");
 
     let before_append = root_read(world, &append_path);
     let source = decomposition_array(world, mismatched_decomposition(world), None);

@@ -98,7 +98,7 @@ fn assert_active_layout<T, const N: usize, const M: usize>(
 }
 
 fn assert_values_2d(view: &PencilArrayView<'_, u64, 2, 1>, expected: &Pencil<2, 1>) {
-    let shape = view.pencil().local_shape_logical();
+    let shape = expected.local_shape_logical();
     for extra_0 in 0..2 {
         for extra_1 in 0..3 {
             for x in 0..shape[0] {
@@ -114,7 +114,7 @@ fn assert_values_2d(view: &PencilArrayView<'_, u64, 2, 1>, expected: &Pencil<2, 
 }
 
 fn assert_values_3d(view: &PencilArrayView<'_, u64, 3, 2>, expected: &Pencil<3, 2>) {
-    let shape = view.pencil().local_shape_logical();
+    let shape = expected.local_shape_logical();
     for x in 0..shape[0] {
         for y in 0..shape[1] {
             for z in 0..shape[2] {
@@ -567,6 +567,7 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
     assert_eq!(scratch_3d.as_ptr(), scratch_3d_ptr);
     assert_eq!(scratch_3d.capacity(), scratch_3d_capacity);
     assert_eq!(scratch_3d.as_slice(), source_3d_before.as_slice());
+    assert_active_layout(&in_place_3d, &destination_3d);
     assert_values_3d(&in_place_3d.active_view().unwrap(), &source_3d);
     if redistributed_3d.local_len() > required_3d {
         in_place_3d
