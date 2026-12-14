@@ -91,7 +91,7 @@ following remain outside the formal proof boundary until subsequent phases:
 ## Verification
 
 Lean 4 (runs comment-aware `audit_layers.py`, builds `PencilSpec` failing on
-any `sorry` warning, runs 14 isolated layer/namespace/`sorry` audit cases in
+any `sorry` warning, runs 18 isolated layer/namespace/`sorry` audit cases in
 `test_layer_audit.sh`, runs 13 two-sided `Spec`-only witnesses and
 counterexamples in `test_spec_soundness.sh`, and audits every declaration
 namespace, `moduleData` import edge, and axiom against
@@ -104,7 +104,7 @@ lake exe cache get
 ```
 
 TLA+ (requires Java and pinned `tla2tools.jar` v1.7.4; verifies jar SHA-256,
-runs `audit_tla_layers.py` 16 negative self-tests and strict layer/config audit,
+runs `audit_tla_layers.py` 18 negative self-tests and strict layer/config audit,
 checks all 8 positive `Impl/` configs with `AbstractSpec` refinement and
 nonzero initial states, 4 reachability witnesses expecting exit code 12, and 11
 `AbstractSpec`-breaking mutations expecting exit code 13):

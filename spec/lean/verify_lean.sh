@@ -51,15 +51,39 @@ open Lean
   let mut layers : Std.HashMap Name Nat := {}
   let mut importsByModule : Std.HashMap Name (Array Name) := {}
 
+  let isDigits (s : String.Slice) : Bool :=
+    !s.isEmpty && s.toString.all Char.isDigit
+
   let isAutoAuxSuffix (s : String) : Bool :=
     s == "eq_def" || s == "congr_simp" || s == "splitter" ||
-    s == "else_eq" || s == "_arg_pusher" || s == "_sunfold" ||
-    s.startsWith "eq_" || s.startsWith "congr_eq_" ||
-    s.startsWith "match_" || s.startsWith "_sparseCasesOn_"
+    s == "_arg_pusher" || s == "_sunfold" ||
+    (s.startsWith "eq_" && isDigits (s.drop 3)) ||
+    (s.startsWith "congr_eq_" && isDigits (s.drop 9)) ||
+    (s.startsWith "match_" && isDigits (s.drop 6)) ||
+    (s.startsWith "_sparseCasesOn_" && isDigits (s.drop 15))
+
+  let isEqLemmaName (n : Name) : Bool :=
+    match n with
+    | .str _ seg =>
+      seg == "eq_def" || seg == "congr_simp" || seg == "else_eq" ||
+      (seg.startsWith "eq_" && isDigits (seg.drop 3)) ||
+      (seg.startsWith "congr_eq_" && isDigits (seg.drop 9))
+    | _ => false
+
+  let rec isEqConclusion (e : Expr) : Bool :=
+    match e with
+    | .forallE _ _ body _ => isEqConclusion body
+    | .letE _ _ _ body _ => isEqConclusion body
+    | _ => e.isAppOf ``Eq || e.isAppOf ``HEq
 
   let stripAutoAuxBase (n : Name) : Option Name :=
     let rec go (cur : Name) (strippedAny : Bool) : Option Name :=
       match cur with
+      | .str (.str gp pseg) "else_eq" =>
+        if pseg.startsWith "_sparseCasesOn_" && isDigits (pseg.drop 15) then
+          go gp true
+        else
+          none
       | .str parent seg =>
         if isAutoAuxSuffix seg then
           go parent true
@@ -92,7 +116,15 @@ open Lean
         let name := info.name
         let userName := Lean.privateToUserName name
         let underSelf := modName.isPrefixOf userName
+        let kindOk :=
+          if isEqLemmaName userName then
+            match info with
+            | .thmInfo v => isEqConclusion v.type
+            | _ => false
+          else
+            true
         let isValidImportedAux :=
+          kindOk &&
           match stripAutoAuxBase userName with
           | some base =>
             match env.getModuleIdxFor? base with

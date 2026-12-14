@@ -37,11 +37,13 @@ expect_rejected() {
   printf '%s: rejected (%s)\n' "$name" "$diagnostic"
 }
 
-# 1. Valid forward wrappers (Algorithm -> Spec, Impl -> Algorithm) must pass.
+# 1. Valid forward wrappers (Algorithm -> Spec, Impl -> Algorithm), including
+# an interpolated string containing `'{'` char literal, must pass.
 case_dir=$(new_case valid_wrappers)
 cat > "$case_dir/PencilSpec/Algorithm/SpecWrapper.lean" <<'LEAN'
 import PencilSpec.Spec.Fft
 namespace PencilSpec.Algorithm.SpecWrapper
+def sampleBrace : String := s! "{let _ := '{'; (1 : Nat)}"
 end PencilSpec.Algorithm.SpecWrapper
 LEAN
 mkdir -p "$case_dir/PencilSpec/Impl"
@@ -217,3 +219,52 @@ LEAN
 printf '\nimport PencilSpec.Impl.WarnSorry\n' >> "$case_dir/PencilSpec.lean"
 printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' > "$case_dir/audit_layers.py"
 expect_rejected build_warning_sorry "$case_dir" "Lean build reported declaration uses sorry"
+
+# 15. Space-separated `s! "..."` with `'}'` char literal hiding `sorry` must be rejected.
+case_dir=$(new_case spaced_interp_char_sorry)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/SpacedInterpSorry.lean" <<'LEAN'
+namespace PencilSpec.Impl.SpacedInterpSorry
+example : String := s! "{let _ := '}'; (sorry : Nat)}"
+end PencilSpec.Impl.SpacedInterpSorry
+LEAN
+printf '\nimport PencilSpec.Impl.SpacedInterpSorry\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected spaced_interp_char_sorry "$case_dir" "forbidden 'sorry' or 'admit'"
+
+# 16. `#guard_msgs (drop warning)` attempting to silence warnings must be rejected.
+case_dir=$(new_case guard_msgs_forbidden)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/GuardMsgs.lean" <<'LEAN'
+namespace PencilSpec.Impl.GuardMsgs
+#guard_msgs (drop warning) in
+example : Nat := 0
+end PencilSpec.Impl.GuardMsgs
+LEAN
+printf '\nimport PencilSpec.Impl.GuardMsgs\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected guard_msgs_forbidden "$case_dir" "forbidden '#guard_msgs'"
+
+# 17. Forged non-numeric `eq_forged` under an existing imported declaration must be rejected.
+case_dir=$(new_case forged_eq_suffix)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/ForgedEq.lean" <<'LEAN'
+import PencilSpec.Spec.Fft
+namespace PencilSpec.Impl.ForgedEq
+end PencilSpec.Impl.ForgedEq
+theorem PencilSpec.Spec.Fft.dft.eq_forged : True := trivial
+LEAN
+printf '\nimport PencilSpec.Impl.ForgedEq\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected forged_eq_suffix "$case_dir" \
+  'declaration outside module namespace in PencilSpec.Impl.ForgedEq:' 'PencilSpec.Spec.Fft.dft.eq_forged'
+
+# 18. Handwritten `else_eq` under an existing imported declaration (not under `_sparseCasesOn_<n>`) must be rejected.
+case_dir=$(new_case forged_else_eq)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/ForgedElseEq.lean" <<'LEAN'
+import PencilSpec.Spec.Fft
+namespace PencilSpec.Impl.ForgedElseEq
+end PencilSpec.Impl.ForgedElseEq
+theorem PencilSpec.Spec.Fft.dft.else_eq : 0 = 0 := rfl
+LEAN
+printf '\nimport PencilSpec.Impl.ForgedElseEq\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected forged_else_eq "$case_dir" \
+  'declaration outside module namespace in PencilSpec.Impl.ForgedElseEq:' 'PencilSpec.Spec.Fft.dft.else_eq'

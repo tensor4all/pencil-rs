@@ -9,13 +9,14 @@ from pathlib import Path
 
 
 def strip_lean_comments_and_strings(text: str, path: Path) -> str:
-    """Strip `--` line comments, nested `/- ... -/` block comments, and plain
-    string literals while preserving code inside `s!"...{expr}..."` interpolations."""
+    """Strip `--` line comments, nested `/- ... -/` block comments, plain string
+    literals, and character literals, while preserving code inside interpolated
+    strings (`s!"..."`, `s! "..."`, `m!"..."`, `f!"..."`, etc.)."""
     out: list[str] = []
     i = 0
     n = len(text)
     comment_depth = 0
-    # Stack entries: ("plain",) or ("interp", brace_depth)
+    # Stack entries: ["plain" | "interp", brace_depth]
     str_stack: list[list] = []
     while i < n:
         ch = text[i]
@@ -61,10 +62,32 @@ def strip_lean_comments_and_strings(text: str, path: Path) -> str:
             comment_depth = 1
             out.append(" ")
             i += 2
-        elif ch == "s" and nxt == "!" and i + 2 < n and text[i + 2] == '"':
-            str_stack.append(["interp", 0])
-            out.append(" ")
-            i += 3
+        elif ch == "'":
+            # Lean character literal ('a', '{', '}', '\n', '\x41', '\u0041') vs
+            # prime in an identifier (e.g. `x'`).
+            prev = text[i - 1] if i > 0 else " "
+            if not (prev.isalnum() or prev in {"_", "'", ")"}):
+                m_char = re.match(
+                    r"'(?:\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)|[^'\\\n])'",
+                    text[i:],
+                )
+                if m_char:
+                    out.append("''")
+                    i += m_char.end()
+                    continue
+            out.append(ch)
+            i += 1
+        elif ch == "!" and (i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")):
+            # Match `<ident>!` followed by optional whitespace/newlines and `"`.
+            m_interp = re.match(r'![ \t\r\n]*"', text[i:])
+            if m_interp:
+                str_stack.append(["interp", 0])
+                # Preserve any newlines for line-number sanity.
+                out.append(" " + "\n" * m_interp.group(0).count("\n"))
+                i += m_interp.end()
+                continue
+            out.append(ch)
+            i += 1
         elif ch == '"':
             str_stack.append(["plain", 0])
             i += 1
@@ -85,6 +108,13 @@ def strip_lean_comments_and_strings(text: str, path: Path) -> str:
     if str_stack:
         raise SystemExit(f"unclosed Lean string literal: {path}")
     return "".join(out)
+
+
+def check_forbidden_tokens(stripped: str, path: Path) -> None:
+    if re.search(r"\b(sorry|admit)\b", stripped):
+        raise SystemExit(f"forbidden 'sorry' or 'admit' in {path}")
+    if re.search(r"#guard_msgs\b", stripped):
+        raise SystemExit(f"forbidden '#guard_msgs' in {path}")
 
 
 def main() -> int:
@@ -112,16 +142,14 @@ def main() -> int:
             raise SystemExit(
                 f"out-of-layer namespace: {path}: expected {expected}, found {actual}"
             )
-        if re.search(r"\b(sorry|admit)\b", stripped):
-            raise SystemExit(f"forbidden 'sorry' or 'admit' in {path}")
+        check_forbidden_tokens(stripped, path)
 
     root_file = root.parent / "PencilSpec.lean"
     if root_file.is_file():
         root_stripped = strip_lean_comments_and_strings(
             root_file.read_text(encoding="utf-8"), root_file
         )
-        if re.search(r"\b(sorry|admit)\b", root_stripped):
-            raise SystemExit(f"forbidden 'sorry' or 'admit' in {root_file}")
+        check_forbidden_tokens(root_stripped, root_file)
 
     print(f"Layer source audit passed: {len(files)} modules; paths and namespaces match.")
     return 0
