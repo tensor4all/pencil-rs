@@ -140,6 +140,6 @@ record.
 
 No Julia, FFTW, or GPU is required. If transforms are also needed, use
 `tenferro-fft` directly for local real-to-real transforms and `pencil-fft` for
-the distributed and native FFTW paths. Source license: MIT; see LICENSE and
-NOTICE.md for attribution and the distinct optional FFTW licensing
-obligations.
+the distributed and native FFTW paths. Source license: MIT OR Apache-2.0; see
+LICENSE-MIT, LICENSE-APACHE, and NOTICE.md for attribution and the distinct
+optional FFTW licensing obligations.

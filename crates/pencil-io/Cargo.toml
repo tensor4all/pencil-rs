@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 description = "MPI-IO for pencil arrays and optional serial or parallel HDF5"
 readme = "README.md"
-include = ["Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "NOTICE.md", "src/**/*.rs", "tests/**/*.rs", "examples/**/*.rs"]
+include = ["Cargo.toml", "Cargo.lock", "README.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE.md", "src/**/*.rs", "tests/**/*.rs", "examples/**/*.rs"]
 
 [package.metadata.docs.rs]
 # rsmpi-rt does not compile without a backend.

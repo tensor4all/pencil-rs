@@ -57,8 +57,9 @@ jobs:
             exit 1
           fi
           for crate in pencil-array pencil-fft pencil-io; do
-            cmp -s LICENSE "crates/$crate/LICENSE" || { echo "crates/$crate/LICENSE differs from root LICENSE" >&2; exit 1; }
-            cmp -s NOTICE.md "crates/$crate/NOTICE.md" || { echo "crates/$crate/NOTICE.md differs from root NOTICE.md" >&2; exit 1; }
+            for file in LICENSE-MIT LICENSE-APACHE NOTICE.md; do
+              cmp -s "$file" "crates/$crate/$file" || { echo "crates/$crate/$file differs from root $file" >&2; exit 1; }
+            done
           done
 
   reference-source-integrity:

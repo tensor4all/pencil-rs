@@ -394,7 +394,8 @@ PENCIL_FFT_BACKEND=fftw PENCIL_FFT_THREADS=2 tools/fftw-reference/check.sh
 itself, so it exercises the same backend that the distributed native stages
 use.
 
-**Licensing:** this project's source remains MIT; FFTW is GPL-2.0-or-later or
+**Licensing:** this project's source is licensed under MIT OR Apache-2.0
+(`LICENSE-MIT`, `LICENSE-APACHE`); FFTW is GPL-2.0-or-later or
 separately commercially licensed. No FFTW source or binary is vendored.
 Dynamic loading is **not** a licensing exemption; FFTW-enabled distributions
 must address the applicable terms. See [`NOTICE.md`](NOTICE.md).
