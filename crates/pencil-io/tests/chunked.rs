@@ -7,12 +7,24 @@ use pencil_io::{
     IoElement, IoError, MpiIoMode, MpiIoOptions, read_mpi_chunked, read_mpi_chunked_catalog,
     write_mpi_chunked,
 };
-use std::{path::Path, sync::Arc};
+use std::{fmt::Debug, path::Path, sync::Arc};
 mod support;
-use mpi::collective::SystemOperation;
 use support::{
     all_ranks as agreed, cleanup_owned_temp_dir, owned_temp_dir, root_bytes, wire_rank_size,
 };
+
+fn observed<C: CommunicatorCollectives, T, E: Debug>(
+    world: &C,
+    label: &str,
+    local: Result<T, E>,
+) -> T {
+    let ok = agreed(world, local.is_ok());
+    match local {
+        Ok(value) if ok => value,
+        Ok(_) => panic!("{label}: another rank failed"),
+        Err(error) => panic!("{label} failed: {error:?}"),
+    }
+}
 
 struct WireObservation {
     rank: i32,
@@ -164,22 +176,8 @@ fn scalar<T: IoElement + PartialEq + std::fmt::Debug>(
                 } else {
                     Ok(true)
                 };
-                let mut raw_read = 0;
-                c.all_reduce_into(
-                    &i32::from(raw_check.is_ok()),
-                    &mut raw_read,
-                    SystemOperation::min(),
-                );
-                if raw_read != 1 {
-                    panic!(
-                        "chunked raw oracle observation failed: {:?}",
-                        raw_check.err()
-                    );
-                }
-                assert!(
-                    agreed(c, raw_check.unwrap_or(false)),
-                    "chunked physical CM raw oracle"
-                );
+                let raw_ok = observed(c, "chunked raw oracle observation", raw_check);
+                assert!(agreed(c, raw_ok), "chunked physical CM raw oracle");
                 c.barrier();
             }
         }
@@ -238,24 +236,13 @@ fn total_rank_bound(
         );
     }
     assert!(agreed(c, !absent.exists()), "chunked absent path");
-    let existing_local = std::fs::read(&existing).map_err(|error| error.to_string());
-    let mut existing_read = 0;
-    c.all_reduce_into(
-        &i32::from(existing_local.is_ok()),
-        &mut existing_read,
-        SystemOperation::min(),
+    let existing_bytes = observed(
+        c,
+        "chunked existing image observation",
+        std::fs::read(&existing).map_err(|error| error.to_string()),
     );
-    if existing_read != 1 {
-        panic!(
-            "chunked existing image observation failed: {:?}",
-            existing_local.err()
-        );
-    }
     assert!(
-        agreed(
-            c,
-            existing_local.unwrap_or_default().as_slice() == b"unchanged"
-        ),
+        agreed(c, existing_bytes.as_slice() == b"unchanged"),
         "chunked existing image bytes"
     );
     assert!(
@@ -268,16 +255,11 @@ fn total_rank_bound(
     let valid =
         PencilArray::from_elem(pencil, ExtraShape::new(vec![1; 1022]).unwrap(), 42i64).unwrap();
     let path = dir.join("rank-bound-header");
-    let first_write = write_mpi_chunked(&path, valid.view(), &opts);
-    let mut first_write_all = 0;
-    world.all_reduce_into(
-        &i32::from(first_write.is_ok()),
-        &mut first_write_all,
-        SystemOperation::min(),
+    observed(
+        world,
+        "chunked first successful write",
+        write_mpi_chunked(&path, valid.view(), &opts),
     );
-    if first_write_all != 1 {
-        panic!("chunked first successful write failed: {first_write:?}");
-    }
     let (rank, size) =
         wire_rank_size(world).unwrap_or_else(|error| panic!("chunked wire setup failed: {error}"));
     let actual = chunked_wire(world, &path)
@@ -315,30 +297,13 @@ fn total_rank_bound(
     } else {
         Ok(())
     };
-    let mut mutation_ok = 0;
-    c.all_reduce_into(
-        &i32::from(mutation.is_ok()),
-        &mut mutation_ok,
-        SystemOperation::min(),
-    );
-    if mutation_ok != 1 {
-        panic!("chunked header mutation failed: {:?}", mutation.err());
-    }
+    observed(c, "chunked header mutation", mutation);
     c.barrier();
-    let before_local = std::fs::read(&path).map_err(|error| error.to_string());
-    let mut before_ok = 0;
-    c.all_reduce_into(
-        &i32::from(before_local.is_ok()),
-        &mut before_ok,
-        SystemOperation::min(),
+    let before = observed(
+        c,
+        "chunked mutated image observation",
+        std::fs::read(&path).map_err(|error| error.to_string()),
     );
-    if before_ok != 1 {
-        panic!(
-            "chunked mutated image observation failed: {:?}",
-            before_local.err()
-        );
-    }
-    let before = before_local.unwrap_or_default();
     let mut valid_dst = valid;
     let valid_read = read_mpi_chunked(&path, valid_dst.view_mut(), &opts);
     let valid_ok = valid_read.is_err() && valid_dst.as_slice().iter().all(|&x| x == 42);
@@ -351,21 +316,13 @@ fn total_rank_bound(
         agreed(c, mutated_catalog.is_err()),
         "chunked mutated catalog"
     );
-    let after_local = std::fs::read(&path).map_err(|error| error.to_string());
-    let mut after_ok = 0;
-    c.all_reduce_into(
-        &i32::from(after_local.is_ok()),
-        &mut after_ok,
-        SystemOperation::min(),
+    let after = observed(
+        c,
+        "chunked mutated image observation",
+        std::fs::read(&path).map_err(|error| error.to_string()),
     );
-    if after_ok != 1 {
-        panic!(
-            "chunked mutated image observation failed: {:?}",
-            after_local.err()
-        );
-    }
     assert!(
-        agreed(c, after_local.unwrap_or_default() == before),
+        agreed(c, after == before),
         "chunked mutated image unchanged"
     );
     None
