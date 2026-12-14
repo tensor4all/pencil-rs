@@ -18,3 +18,4 @@ import PencilSpec.Algorithm.Preflight
 import PencilSpec.Algorithm.Collectives
 
 import PencilSpec.Impl.ScalarKernel
+import PencilSpec.Impl.ScalarKernelRefinement
