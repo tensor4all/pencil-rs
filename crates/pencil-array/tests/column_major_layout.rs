@@ -30,6 +30,32 @@ fn column_major_offset(
     spatial_index + (spatial_shape[0] * spatial_shape[1] * spatial_shape[2]) * extra_index
 }
 
+fn visit_extra_spatial(local: [usize; 3], mut visit: impl FnMut([usize; 2], [usize; 3])) {
+    for e1 in 0..3 {
+        for e0 in 0..2 {
+            for x in 0..local[0] {
+                for y in 0..local[1] {
+                    for z in 0..local[2] {
+                        visit([e0, e1], [x, y, z]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn global_point(ranges: &[std::ops::Range<usize>; 3], spatial: [usize; 3]) -> [usize; 3] {
+    std::array::from_fn(|axis| ranges[axis].start + spatial[axis])
+}
+
+fn logical_value(extra: [usize; 2], global: [usize; 3]) -> i32 {
+    (extra[0] * 100_000 + extra[1] * 10_000 + global[0] * 100 + global[1] * 10 + global[2]) as i32
+}
+
+fn broadcast_value(e1: usize, global: [usize; 3]) -> i32 {
+    (1_000 + e1 * 100 + global[0] * 10 + global[1] + global[2]) as i32
+}
+
 #[test]
 fn column_major_layout_contract() {
     let universe = mpi::initialize().expect("MPI initialization failed");
@@ -90,64 +116,37 @@ fn column_major_layout_contract() {
     );
     assert_eq!(array.len(), length);
 
-    for e1 in 0..3 {
-        for e0 in 0..2 {
-            for x in 0..local[0] {
-                for y in 0..local[1] {
-                    for z in 0..local[2] {
-                        let spatial = [x, y, z];
-                        let extra = [e0, e1];
-                        let offset = column_major_offset(local, [2, 3], extra, spatial);
-                        assert_eq!(
-                            array.get_local(&extra, spatial),
-                            Some(&offset),
-                            "CM_LAYOUT_CONTRACT: logical lookup must use CM spatial strides and contiguous extra batches"
-                        );
-                        let global = [
-                            pencil.local_ranges()[0].start + x,
-                            pencil.local_ranges()[1].start + y,
-                            pencil.local_ranges()[2].start + z,
-                        ];
-                        assert_eq!(array.get_global(&extra, global), Some(&offset));
-                    }
-                }
-            }
-        }
-    }
+    let ranges = pencil.local_ranges();
+    visit_extra_spatial(local, |extra, spatial| {
+        let offset = column_major_offset(local, [2, 3], extra, spatial);
+        assert_eq!(
+            array.get_local(&extra, spatial),
+            Some(&offset),
+            "CM_LAYOUT_CONTRACT: logical lookup must use CM spatial strides and contiguous extra batches"
+        );
+        assert_eq!(
+            array.get_global(&extra, global_point(ranges, spatial)),
+            Some(&offset)
+        );
+    });
 
     let view = PencilArrayView::from_slice(pencil.as_ref(), &extra_shape, array.as_slice())
         .expect("compact external CM view");
     assert_eq!(view.memory_shape(), memory_shape);
     assert_eq!(view.logical_shape(), [local[0], local[1], local[2], 2, 3]);
     assert_eq!(view.as_slice(), array.as_slice());
-    for e1 in 0..3 {
-        for e0 in 0..2 {
-            for x in 0..local[0] {
-                for y in 0..local[1] {
-                    for z in 0..local[2] {
-                        let expected = column_major_offset(local, [2, 3], [e0, e1], [x, y, z]);
-                        assert_eq!(view.get_local(&[e0, e1], [x, y, z]), Some(&expected));
-                    }
-                }
-            }
-        }
-    }
+    visit_extra_spatial(local, |extra, spatial| {
+        let expected = column_major_offset(local, [2, 3], extra, spatial);
+        assert_eq!(view.get_local(&extra, spatial), Some(&expected));
+    });
 
     let coordinates: [Vec<usize>; 3] = std::array::from_fn(|axis| (0..[3, 5, 7][axis]).collect());
     let coordinate_axes = std::array::from_fn(|axis| coordinates[axis].as_slice());
     let grid_view = array.local_grid(coordinate_axes).unwrap();
-    let ranges = pencil.local_ranges();
     let expected_points = (0..local[1])
         .flat_map(|y| {
-            (0..local[0]).flat_map(move |x| {
-                (0..local[2]).map(move |z| {
-                    [
-                        ranges[0].start + x,
-                        ranges[1].start + y,
-                        ranges[2].start + z,
-                    ]
-                })
-            })
+            (0..local[0])
+                .flat_map(move |x| (0..local[2]).map(move |z| global_point(ranges, [x, y, z])))
         })
         .collect::<Vec<_>>();
     assert_eq!(
@@ -164,29 +163,12 @@ fn column_major_layout_contract() {
     let broadcast_shape = ExtraShape::new([1, 3]).unwrap();
     let mut broadcast =
         PencilArray::from_elem(Arc::clone(&pencil), broadcast_shape, 0_i32).unwrap();
-    for e1 in 0..3 {
-        for e0 in 0..2 {
-            for x in 0..local[0] {
-                for y in 0..local[1] {
-                    for z in 0..local[2] {
-                        let global = [
-                            ranges[0].start + x,
-                            ranges[1].start + y,
-                            ranges[2].start + z,
-                        ];
-                        *logical_values.get_local_mut(&[e0, e1], [x, y, z]).unwrap() =
-                            (e0 * 100_000
-                                + e1 * 10_000
-                                + global[0] * 100
-                                + global[1] * 10
-                                + global[2]) as i32;
-                        *broadcast.get_local_mut(&[0, e1], [x, y, z]).unwrap() =
-                            (1_000 + e1 * 100 + global[0] * 10 + global[1] + global[2]) as i32;
-                    }
-                }
-            }
-        }
-    }
+    visit_extra_spatial(local, |extra, spatial| {
+        let global = global_point(ranges, spatial);
+        *logical_values.get_local_mut(&extra, spatial).unwrap() = logical_value(extra, global);
+        *broadcast.get_local_mut(&[0, extra[1]], spatial).unwrap() =
+            broadcast_value(extra[1], global);
+    });
     let mut pointwise =
         PencilArray::from_elem(Arc::clone(&pencil), extra_shape.clone(), -1_i32).unwrap();
     pencil_array::pointwise2(
@@ -196,32 +178,11 @@ fn column_major_layout_contract() {
         |left, right| *left + *right,
     )
     .unwrap();
-    for e1 in 0..3 {
-        for e0 in 0..2 {
-            for x in 0..local[0] {
-                for y in 0..local[1] {
-                    for z in 0..local[2] {
-                        let global = [
-                            ranges[0].start + x,
-                            ranges[1].start + y,
-                            ranges[2].start + z,
-                        ];
-                        let expected = (e0 * 100_000
-                            + e1 * 10_000
-                            + global[0] * 100
-                            + global[1] * 10
-                            + global[2]
-                            + 1_000
-                            + e1 * 100
-                            + global[0] * 10
-                            + global[1]
-                            + global[2]) as i32;
-                        assert_eq!(pointwise.get_local(&[e0, e1], [x, y, z]), Some(&expected));
-                    }
-                }
-            }
-        }
-    }
+    visit_extra_spatial(local, |extra, spatial| {
+        let global = global_point(ranges, spatial);
+        let expected = logical_value(extra, global) + broadcast_value(extra[1], global);
+        assert_eq!(pointwise.get_local(&extra, spatial), Some(&expected));
+    });
 
     let gathered = pencil_array::gather(&logical_values.view(), 0).unwrap();
     if topology.rank() == 0 {
