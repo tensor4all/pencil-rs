@@ -444,3 +444,31 @@ LEAN
 printf '\nimport PencilSpec.Impl.MacroForgedDiscr\n' >> "$case_dir/PencilSpec.lean"
 expect_rejected forged_macro_discriminant_in_impl "$case_dir" \
   'declaration outside module namespace in PencilSpec.Impl.MacroForgedDiscr:' 'PencilSpec.Spec.Fft.forgedDiscrInst'
+
+# These edits preserve the layer graph. The independent theorem statements
+# must reject both a missing witness and a stronger liveness premise.
+protocol_case() {
+  local dir
+  dir=$(new_case "$1")
+  python3 - "$dir/PencilSpec/$2.lean" "$3" "$4" <<'PY'
+import sys
+from pathlib import Path
+path, old, new = sys.argv[1:]
+text = Path(path).read_text()
+if text.count(old) != 1:
+    raise SystemExit(f"expected one mutation site in {path}: {old}")
+Path(path).write_text(text.replace(old, new))
+PY
+  expect_rejected "$1" "$dir" "$5" "$6"
+}
+
+protocol_case missing_witness Algorithm/P2pOverlap/Witnesses \
+  'theorem p2p_ok :' 'theorem dropped_ok :' \
+  'ProtocolClaims.lean:' 'Witnesses.p2p_ok'
+protocol_case extra_premise Algorithm/P2pOverlap/Progress \
+  'theorem eventually_done' 'theorem eventually_done (_extra : False)' \
+  'ProtocolClaims.lean:' 'Application type mismatch'
+protocol_case immediate_progress Spec/Protocol \
+  '∀ i, ∃ j ≥ i, ¬ p.Enabled (x j) ∨ p.Moves (x j) (x (j+1))' \
+  '∀ i, p.Enabled (x i) → p.Moves (x i) (x (i+1))' \
+  'Spec/Protocol.lean:' 'error'
