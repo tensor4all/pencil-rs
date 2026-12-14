@@ -1629,17 +1629,6 @@ macro_rules! snap {
         )
     };
 }
-macro_rules! check {
-    ($check:ident, $array:expr, $snapshot:expr, $expected:expr, $fixture:expr, $rank:expr, $method:expr, $label:expr) => {
-        $check(
-            $array,
-            $snapshot,
-            $expected,
-            $fixture.precision,
-            &format!("rank {} {} {:?} {}", $rank, $fixture.case, $method, $label),
-        )
-    };
-}
 
 fn extra(fixture: &Fixture) -> ExtraShape {
     ExtraShape::new(fixture.extra.clone().into_boxed_slice()).unwrap()
@@ -1713,6 +1702,16 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
     let forward_plan = plan(FftNorm::Backward);
     let backward_plan = plan(FftNorm::Forward);
     let run = MpiFftRunOptions::default();
+    let verify =
+        |storage: &[Complex<R>], snapshot: &Snapshot, expected: &[Complex<f64>], label: &str| {
+            check_complex(
+                storage,
+                snapshot,
+                expected,
+                fixture.precision,
+                &format!("rank {rank} {} {method:?} {label}", fixture.case),
+            );
+        };
     let allocate = |pencil: &Arc<Pencil<N, M>>| {
         PencilArray::from_elem(Arc::clone(pencil), extra.clone(), complex_zero()).unwrap()
     };
@@ -1729,15 +1728,11 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
         .forward_into(&source, &mut output, &mut workspace, &run)
         .unwrap();
     assert_eq!(source.as_slice(), source_before.as_slice());
-    check!(
-        check_complex,
+    verify(
         output.as_slice(),
         &output_snapshot,
         &fixture.forward,
-        fixture,
-        rank,
-        method,
-        "C2C forward"
+        "C2C forward",
     );
     let mut inverse_source = allocate(forward_plan.output_pencil());
     let inverse_snapshot = snap!(layout, inverse_source, true, "C2C inverse source");
@@ -1753,15 +1748,11 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
         .inverse_into(&inverse_source, &mut recovered, &mut workspace, &run)
         .unwrap();
     assert_eq!(inverse_source.as_slice(), inverse_before.as_slice());
-    check!(
-        check_complex,
+    verify(
         recovered.as_slice(),
         &recovered_snapshot,
         &fixture.inverse,
-        fixture,
-        rank,
-        method,
-        "OOP inverse"
+        "OOP inverse",
     );
     let mut backward = allocate(backward_plan.input_pencil());
     let backward_snapshot = snap!(layout, backward, false, "C2C backward");
@@ -1775,15 +1766,11 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
         )
         .unwrap();
     assert_eq!(inverse_source.as_slice(), inverse_before.as_slice());
-    check!(
-        check_complex,
+    verify(
         backward.as_slice(),
         &backward_snapshot,
         &fixture.backward,
-        fixture,
-        rank,
-        method,
-        "C2C backward"
+        "C2C backward",
     );
     let mut inplace = forward_plan.allocate_in_place().unwrap();
     {
@@ -1798,15 +1785,11 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
     {
         let view = inplace.view().unwrap();
         let snapshot = snap!(layout, view, true, "C2C in-place output");
-        check!(
-            check_complex,
+        verify(
             view.as_slice(),
             &snapshot,
             &fixture.forward,
-            fixture,
-            rank,
-            method,
-            "in-place forward"
+            "in-place forward",
         );
     }
     {
@@ -1819,15 +1802,11 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
         .unwrap();
     let view = inplace.view().unwrap();
     let snapshot = snap!(layout, view, false, "C2C in-place recovered");
-    check!(
-        check_complex,
+    verify(
         view.as_slice(),
         &snapshot,
         &fixture.inverse,
-        fixture,
-        rank,
-        method,
-        "in-place inverse"
+        "in-place inverse",
     );
     let mut backward_inplace = backward_plan.allocate_in_place().unwrap();
     let mut backward_inplace_workspace = backward_plan.allocate_in_place_workspace().unwrap();
@@ -1844,15 +1823,11 @@ fn c2c_case<R: Real, const N: usize, const M: usize>(
         .unwrap();
     let view = backward_inplace.view().unwrap();
     let snapshot = snap!(layout, view, false, "C2C in-place backward");
-    check!(
-        check_complex,
+    verify(
         view.as_slice(),
         &snapshot,
         &fixture.backward,
-        fixture,
-        rank,
-        method,
-        "in-place backward"
+        "in-place backward",
     );
 }
 
@@ -1937,19 +1912,21 @@ fn r2c_case<R: Real, const N: usize, const M: usize>(
     let output_snapshot = snap!(layout, output, true, "R2C output");
     ownership(output.pencil(), &output_snapshot, "R2C output");
     let mut workspace = forward_plan.allocate_workspace().unwrap();
+    let label = |name: &str| format!("rank {rank} {} {method:?} {name}", fixture.case);
+    let verify_real =
+        |storage: &[R], snapshot: &Snapshot, expected: &[Complex<f64>], name: &str| {
+            check_real(storage, snapshot, expected, fixture.precision, &label(name));
+        };
     forward_plan
         .forward_into(&source, &mut output, &mut workspace, &run)
         .unwrap();
     assert_eq!(source.as_slice(), source_before.as_slice());
-    check!(
-        check_complex,
+    check_complex(
         output.as_slice(),
         &output_snapshot,
         &fixture.forward,
-        fixture,
-        rank,
-        method,
-        "R2C forward"
+        fixture.precision,
+        &label("R2C forward"),
     );
     let mut inverse_source = allocate_complex(forward_plan.output_pencil());
     let inverse_snapshot = snap!(layout, inverse_source, true, "C2R inverse source");
@@ -1965,15 +1942,11 @@ fn r2c_case<R: Real, const N: usize, const M: usize>(
         .inverse_into(&inverse_source, &mut recovered, &mut workspace, &run)
         .unwrap();
     assert_eq!(inverse_source.as_slice(), inverse_before.as_slice());
-    check!(
-        check_real,
+    verify_real(
         recovered.as_slice(),
         &recovered_snapshot,
         &fixture.inverse,
-        fixture,
-        rank,
-        method,
-        "C2R inverse"
+        "C2R inverse",
     );
     let mut backward = allocate_real(backward_plan.input_pencil());
     let backward_snapshot = snap!(layout, backward, false, "C2R backward");
@@ -1987,15 +1960,11 @@ fn r2c_case<R: Real, const N: usize, const M: usize>(
         )
         .unwrap();
     assert_eq!(inverse_source.as_slice(), inverse_before.as_slice());
-    check!(
-        check_real,
+    verify_real(
         backward.as_slice(),
         &backward_snapshot,
         &fixture.backward,
-        fixture,
-        rank,
-        method,
-        "R2C backward"
+        "R2C backward",
     );
 }
 
@@ -2094,47 +2063,29 @@ fn r2r_case<T: R2rValue, const N: usize, const M: usize>(
     let mut backward = allocate(raw.input_pencil());
     let mut raw_ws = raw.allocate_workspace().unwrap();
     let mut normalized_ws = normalized.allocate_workspace().unwrap();
+    let verify = |storage: &[T], snapshot: &Snapshot, expected: &[Complex<f64>], step: &str| {
+        check_r2r(
+            storage,
+            snapshot,
+            expected,
+            fixture.precision,
+            &format!("rank {rank} {} {method:?} {family} {step}", fixture.case),
+        );
+    };
     for _ in 0..2 {
         raw.forward_into(&source, &mut output, &mut raw_ws, &run)
             .unwrap();
         assert_eq!(source.as_slice(), original);
-        check!(
-            check_r2r,
-            output.as_slice(),
-            &transformed,
-            &fixture.forward,
-            fixture,
-            rank,
-            method,
-            format!("{family} forward")
-        );
+        verify(output.as_slice(), &transformed, &fixture.forward, "forward");
         normalized
             .inverse_into(&reverse, &mut inverse, &mut normalized_ws, &run)
             .unwrap();
         assert_eq!(reverse.as_slice(), reverse_original);
-        check!(
-            check_r2r,
-            inverse.as_slice(),
-            &spatial,
-            &fixture.inverse,
-            fixture,
-            rank,
-            method,
-            format!("{family} inverse")
-        );
+        verify(inverse.as_slice(), &spatial, &fixture.inverse, "inverse");
         raw.inverse_into(&reverse, &mut backward, &mut raw_ws, &run)
             .unwrap();
         assert_eq!(reverse.as_slice(), reverse_original);
-        check!(
-            check_r2r,
-            backward.as_slice(),
-            &spatial,
-            &fixture.backward,
-            fixture,
-            rank,
-            method,
-            format!("{family} backward")
-        );
+        verify(backward.as_slice(), &spatial, &fixture.backward, "backward");
     }
 
     let in_place = |plan: &MpiFftPlan<T, T, N, M>, expected: &[Complex<f64>], raw_forward: bool| {
@@ -2152,15 +2103,11 @@ fn r2r_case<T: R2rValue, const N: usize, const M: usize>(
             assert_eq!(view.as_slice().as_ptr(), pointer);
             assert!(view.pencil().same_layout(plan.output_pencil()));
             if raw_forward {
-                check!(
-                    check_r2r,
+                verify(
                     view.as_slice(),
                     &transformed,
                     &fixture.forward,
-                    fixture,
-                    rank,
-                    method,
-                    format!("{family} in-place forward")
+                    "in-place forward",
                 );
                 forward = view.as_slice().to_vec();
             }
@@ -2172,16 +2119,7 @@ fn r2r_case<T: R2rValue, const N: usize, const M: usize>(
             let view = data.view().unwrap();
             assert_eq!(view.as_slice().as_ptr(), pointer);
             assert!(view.pencil().same_layout(plan.input_pencil()));
-            check!(
-                check_r2r,
-                view.as_slice(),
-                &spatial,
-                expected,
-                fixture,
-                rank,
-                method,
-                format!("{family} in-place reverse")
-            );
+            verify(view.as_slice(), &spatial, expected, "in-place reverse");
         }
         (forward, data.view().unwrap().as_slice().to_vec())
     };
@@ -2275,13 +2213,16 @@ fn parser_and_offset_self_check() {
         section("inverse_expected"),
         backward_section
     );
+    let rejects = |text: &str, from: &str, to: &str| {
+        assert!(
+            parse_fixture(&text.replacen(from, to, 1)).is_err(),
+            "accepted {from:?} -> {to:?}",
+        );
+    };
     assert_eq!(parse_fixture(&valid).unwrap().input.len(), 6);
     assert_eq!(parse_fixture(&valid).unwrap().backward.len(), 6);
-    assert!(
-        parse_fixture(&valid.replacen("PENCIL_FFTW_REFERENCE 8", "PENCIL_FFTW_REFERENCE 7", 1,))
-            .is_err()
-    );
-    assert!(parse_fixture(&valid.replacen("selected_axes 0 1", "selected_axes 1 0", 1)).is_err());
+    rejects(&valid, "PENCIL_FFTW_REFERENCE 8", "PENCIL_FFTW_REFERENCE 7");
+    rejects(&valid, "selected_axes 0 1", "selected_axes 1 0");
     assert_eq!(
         reduced(Kind::R2c, &[4, 5, 6], &[0, 2], &[R2rAxisKind::None; 3]),
         vec![3, 5, 6],
@@ -2293,9 +2234,9 @@ fn parser_and_offset_self_check() {
         &[0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 1, 3, 5, 7],
         "logical [spatial..., extra...] and physical [permuted spatial..., extra...] are column-major"
     );
-    assert!(parse_fixture(&valid.replacen("selected_axes 0 1", "selected_axes 0 0", 1)).is_err());
-    assert!(parse_fixture(&valid.replace("axis_kinds none none", "axis_kinds fft none")).is_err());
-    assert!(parse_fixture(&valid.replace("axis_kinds none none", "axis_kinds rfft none")).is_err());
+    rejects(&valid, "selected_axes 0 1", "selected_axes 0 0");
+    rejects(&valid, "axis_kinds none none", "axis_kinds fft none");
+    rejects(&valid, "axis_kinds none none", "axis_kinds rfft none");
 
     let r2c_section = |name: &str, kind: &str, count: usize, values: &str| {
         format!("section {name} {kind} {count}\n{values}end\n")
@@ -2373,22 +2314,18 @@ fn parser_and_offset_self_check() {
         ))
         .is_err()
     );
-    assert!(parse_fixture(&r2c.replacen("selected_axes 0 1", "selected_axes", 1)).is_err());
+    rejects(&r2c, "selected_axes 0 1", "selected_axes");
     assert_eq!(parsed_r2c.backward.len(), 6);
-    let r2c_without_backward = r2c.replacen(
+    rejects(
+        &r2c,
         &r2c_section("backward_expected", "real", 6, "1\n2\n3\n4\n5\n6\n"),
         "",
-        1,
     );
-    assert!(parse_fixture(&r2c_without_backward).is_err());
     assert!(parse_fixture(&format!("{r2c}{backward_section}")).is_err());
-    assert!(
-        parse_fixture(&r2c.replacen(
-            "section backward_expected real 6",
-            "section backward_expected real 7",
-            1,
-        ))
-        .is_err()
+    rejects(
+        &r2c,
+        "section backward_expected real 6",
+        "section backward_expected real 7",
     );
 
     let mixed_c2c = format!(
@@ -2403,9 +2340,7 @@ fn parser_and_offset_self_check() {
     assert_eq!(parsed_mixed_c2c.kind, Kind::MixedC2c);
     assert_eq!(parsed_mixed_c2c.element_kind, ElementKind::Complex);
     assert_eq!(parsed_mixed_c2c.original_n, None);
-    assert!(
-        parse_fixture(&mixed_c2c.replace("axis_kinds fft dctii", "axis_kinds rfft dctii")).is_err()
-    );
+    rejects(&mixed_c2c, "axis_kinds fft dctii", "axis_kinds rfft dctii");
 
     let mixed_r2c = format!(
         "PENCIL_FFTW_REFERENCE 8\nruntime julia=1.12.6 fftw_jl=1.10.0 native=3.3.12 provider=fftw\ncase mixed_r2c_2d_3x2_rfft-dht_f64\nkind mixed_r2c\nelement_kind real\nprecision f64\noriginal_shape 3 2\nextra_shape\naxis_kinds rfft dht\nselected_axes 0 1\noriginal_n 3\n{}{}{}{}{}",
@@ -2425,45 +2360,27 @@ fn parser_and_offset_self_check() {
         mixed_r2c_complex_suffix.axis_kinds,
         vec![R2rAxisKind::Rfft, R2rAxisKind::Fft]
     );
-    assert!(
-        parse_fixture(&mixed_r2c.replace("axis_kinds rfft dht", "axis_kinds none dht")).is_err()
+    rejects(&mixed_r2c, "axis_kinds rfft dht", "axis_kinds none dht");
+    rejects(&mixed_r2c, "axis_kinds rfft dht", "axis_kinds rfft rfft");
+    rejects(&mixed_r2c, "element_kind real", "element_kind complex");
+    rejects(&mixed_r2c, "axis_kinds rfft dht", "axis_kinds rfft none");
+    rejects(&mixed_r2c, "original_n 3", "original_n 4");
+    rejects(&mixed_r2c, "original_n 3\n", "");
+    rejects(&mixed_r2c, "original_n 3\n", "original_n 3\noriginal_n 3\n");
+    rejects(
+        &mixed_r2c,
+        "section forward_expected complex 4",
+        "section forward_expected real 4",
     );
-    assert!(
-        parse_fixture(&mixed_r2c.replace("axis_kinds rfft dht", "axis_kinds rfft rfft")).is_err()
+    rejects(
+        &mixed_r2c,
+        "section backward_expected real 6",
+        "section backward_expected real 5",
     );
-    assert!(
-        parse_fixture(&mixed_r2c.replace("element_kind real", "element_kind complex")).is_err()
-    );
-    assert!(
-        parse_fixture(&mixed_r2c.replace("axis_kinds rfft dht", "axis_kinds rfft none")).is_err()
-    );
-    assert!(parse_fixture(&mixed_r2c.replace("original_n 3", "original_n 4")).is_err());
-    assert!(parse_fixture(&mixed_r2c.replace("original_n 3\n", "")).is_err());
-    assert!(
-        parse_fixture(&mixed_r2c.replace("original_n 3\n", "original_n 3\noriginal_n 3\n"))
-            .is_err()
-    );
-    assert!(
-        parse_fixture(&mixed_r2c.replace(
-            "section forward_expected complex 4",
-            "section forward_expected real 4"
-        ))
-        .is_err()
-    );
-    assert!(
-        parse_fixture(&mixed_r2c.replace(
-            "section backward_expected real 6",
-            "section backward_expected real 5"
-        ))
-        .is_err()
-    );
-    assert!(
-        parse_fixture(&r2c.replacen(
-            "section backward_expected real 6\n1",
-            "section backward_expected real 6\nNaN",
-            1,
-        ))
-        .is_err()
+    rejects(
+        &r2c,
+        "section backward_expected real 6\n1",
+        "section backward_expected real 6\nNaN",
     );
 
     let r2r_real = format!(
@@ -2483,12 +2400,8 @@ fn parser_and_offset_self_check() {
     );
     assert_eq!(parsed_r2r_real.selection, vec![0]);
     assert_eq!(parsed_r2r_real.forward.len(), 6);
-    assert!(
-        parse_fixture(&r2r_real.replace("axis_kinds dctii none", "axis_kinds fft none")).is_err()
-    );
-    assert!(
-        parse_fixture(&r2r_real.replace("axis_kinds dctii none", "axis_kinds rfft none")).is_err()
-    );
+    rejects(&r2r_real, "axis_kinds dctii none", "axis_kinds fft none");
+    rejects(&r2r_real, "axis_kinds dctii none", "axis_kinds rfft none");
     let dht = r2r_real
         .replace("r2r_2d_2x3_dctii-none_f64", "dht_2d_2x3_dht-none_f64")
         .replace("kind r2r", "kind dht")
@@ -2496,11 +2409,8 @@ fn parser_and_offset_self_check() {
     let parsed_dht = parse_fixture(&dht).unwrap();
     assert_eq!(parsed_dht.kind, Kind::Dht);
     assert_eq!(parsed_dht.axis_kinds[0], R2rAxisKind::Dht);
-    assert!(
-        parse_fixture(&r2r_real.replace("axis_kinds dctii none", "axis_kinds dht none")).is_err()
-    );
-    let dht_with_dct_axis = dht.replace("axis_kinds dht none", "axis_kinds dctii none");
-    assert!(parse_fixture(&dht_with_dct_axis).is_err());
+    rejects(&r2r_real, "axis_kinds dctii none", "axis_kinds dht none");
+    rejects(&dht, "axis_kinds dht none", "axis_kinds dctii none");
 
     let complex_values = "1 0\n2 1\n3 2\n4 3\n5 4\n6 5\n";
     let r2r_complex = format!(
@@ -2521,101 +2431,76 @@ fn parser_and_offset_self_check() {
     assert_eq!(parsed_r2r_complex.selection, vec![1]);
     assert_eq!(parsed_r2r_complex.inverse_input.len(), 6);
 
-    assert!(parse_fixture(&r2r_real.replacen("axis_kinds dctii none\n", "", 1)).is_err());
-    assert!(
-        parse_fixture(&r2r_real.replacen("axis_kinds dctii none", "axis_kinds dctii", 1)).is_err()
+    rejects(&r2r_real, "axis_kinds dctii none\n", "");
+    rejects(&r2r_real, "axis_kinds dctii none", "axis_kinds dctii");
+    rejects(
+        &r2r_real,
+        "axis_kinds dctii none",
+        "axis_kinds dctii none none",
     );
-    assert!(
-        parse_fixture(&r2r_real.replacen("axis_kinds dctii none", "axis_kinds dctii none none", 1))
-            .is_err()
+    rejects(
+        &r2r_real,
+        "axis_kinds dctii none",
+        "axis_kinds unknown none",
     );
-    assert!(
-        parse_fixture(&r2r_real.replacen("axis_kinds dctii none", "axis_kinds unknown none", 1))
-            .is_err()
+    rejects(&r2r_real, "selected_axes 0", "selected_axes 1");
+    rejects(&r2r_real, "element_kind real", "element_kind scalar");
+    rejects(&valid, "element_kind complex", "element_kind real");
+    rejects(&r2c, "element_kind real", "element_kind complex");
+    rejects(&r2r_real, "section input real 6", "section input complex 6");
+    rejects(
+        &r2r_complex,
+        "section input complex 6",
+        "section input real 6",
     );
-    assert!(parse_fixture(&r2r_real.replacen("selected_axes 0", "selected_axes 1", 1)).is_err());
-    assert!(
-        parse_fixture(&r2r_real.replacen("element_kind real", "element_kind scalar", 1)).is_err()
+    rejects(
+        &r2r_real,
+        "section forward_expected real 6",
+        "section forward_expected real 5",
     );
-    assert!(
-        parse_fixture(&valid.replacen("element_kind complex", "element_kind real", 1)).is_err()
-    );
-    assert!(parse_fixture(&r2c.replacen("element_kind real", "element_kind complex", 1)).is_err());
-    assert!(
-        parse_fixture(&r2r_real.replacen("section input real 6", "section input complex 6", 1,))
-            .is_err()
-    );
-    assert!(
-        parse_fixture(&r2r_complex.replacen("section input complex 6", "section input real 6", 1,))
-            .is_err()
-    );
-    assert!(
-        parse_fixture(&r2r_real.replacen(
-            "section forward_expected real 6",
-            "section forward_expected real 5",
-            1,
-        ))
-        .is_err()
-    );
-    let r2r_real_without_backward = r2r_real.replacen(
+    rejects(
+        &r2r_real,
         &r2c_section("backward_expected", "real", 6, "25\n26\n27\n28\n29\n30\n"),
         "",
-        1,
     );
-    assert!(parse_fixture(&r2r_real_without_backward).is_err());
-    assert!(
-        parse_fixture(&r2r_real.replacen(
-            "section forward_expected real 6\n13",
-            "section forward_expected real 6\nNaN",
-            1,
-        ))
-        .is_err()
+    rejects(
+        &r2r_real,
+        "section forward_expected real 6\n13",
+        "section forward_expected real 6\nNaN",
     );
-    assert!(
-        parse_fixture(&r2r_complex.replacen(
-            "section forward_expected complex 6\n1 0",
-            "section forward_expected complex 6\n1 NaN",
-            1,
-        ))
-        .is_err()
+    rejects(
+        &r2r_complex,
+        "section forward_expected complex 6\n1 0",
+        "section forward_expected complex 6\n1 NaN",
     );
     assert!(parse_fixture(&format!("{r2r_complex}unexpected\n")).is_err());
 
     for malformed in ["kind", "", "kind c2c trailing"] {
         assert!(field(malformed, "kind").is_err());
     }
-    assert!(parse_fixture(&valid.replacen("kind c2c\n", "kind\n", 1)).is_err());
+    rejects(&valid, "kind c2c\n", "kind\n");
     assert_eq!(
         offsets(&[2], [2, 3], &[0..2, 0..3], [1, 0]),
         vec![0, 2, 4, 1, 3, 5, 6, 8, 10, 7, 9, 11]
     );
-    assert!(parse_fixture(&valid.replacen("complex 6", "complex 7", 1)).is_err());
-    assert!(parse_fixture(&valid.replacen("1 0", "NaN 0", 1)).is_err());
-    assert!(parse_fixture(&valid.replacen("kind c2c\n", "kind c2c\nkind c2c\n", 1)).is_err());
-    assert!(parse_fixture(&valid.replacen(&backward_section, "", 1)).is_err());
-    assert!(
-        parse_fixture(&valid.replacen(
-            "section backward_expected complex 6",
-            "section backward_expected real 6",
-            1,
-        ))
-        .is_err()
+    rejects(&valid, "complex 6", "complex 7");
+    rejects(&valid, "1 0", "NaN 0");
+    rejects(&valid, "kind c2c\n", "kind c2c\nkind c2c\n");
+    rejects(&valid, &backward_section, "");
+    rejects(
+        &valid,
+        "section backward_expected complex 6",
+        "section backward_expected real 6",
     );
-    assert!(
-        parse_fixture(&valid.replacen(
-            "section backward_expected complex 6",
-            "section backward_expected complex 7",
-            1,
-        ))
-        .is_err()
+    rejects(
+        &valid,
+        "section backward_expected complex 6",
+        "section backward_expected complex 7",
     );
-    assert!(
-        parse_fixture(&valid.replacen(
-            "section backward_expected complex 6\n1 0",
-            "section backward_expected complex 6\nNaN 0",
-            1,
-        ))
-        .is_err()
+    rejects(
+        &valid,
+        "section backward_expected complex 6\n1 0",
+        "section backward_expected complex 6\nNaN 0",
     );
     assert!(parse_fixture(&format!("{valid}unexpected\n")).is_err());
     assert!(compare(1.0, 1.0, 1e-6, 1e-6, "equal").is_ok());

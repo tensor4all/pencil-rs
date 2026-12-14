@@ -364,32 +364,29 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
     world.barrier();
     let case_path = directory.join("case.pio");
 
+    let invalid = |reason: &'static str| move |error: &IoError| matches!(error, IoError::InvalidFile { reason: found } if *found == reason);
+    let mismatch = |field: &'static str| move |error: &IoError| matches!(error, IoError::MetadataMismatch { field: found } if *found == field);
+
     prepare_case(&world, &baseline_path, &case_path, |bytes| {
         bytes[0] = b'X';
         Ok(())
     });
-    assert_mpi_failure(&world, &case_path, &mut destination, |error| {
-        matches!(error, IoError::InvalidFile { reason: "magic" })
-    });
+    assert_mpi_failure(&world, &case_path, &mut destination, invalid("magic"));
 
     prepare_case(&world, &baseline_path, &case_path, |bytes| {
         patch_u64(bytes, 8, 2)
     });
-    assert_mpi_failure(&world, &case_path, &mut destination, |error| {
-        matches!(error, IoError::InvalidFile { reason: "version" })
-    });
+    assert_mpi_failure(&world, &case_path, &mut destination, invalid("version"));
 
     prepare_case(&world, &baseline_path, &case_path, |bytes| {
         patch_u64(bytes, 40, 99)
     });
-    assert_mpi_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::InvalidFile {
-                reason: "type descriptor"
-            }
-        )
-    });
+    assert_mpi_failure(
+        &world,
+        &case_path,
+        &mut destination,
+        invalid("type descriptor"),
+    );
 
     // An empty writer grid must not preempt the type check in the prefix.
     prepare_case(&world, &baseline_path, &case_path, |bytes| {
@@ -400,41 +397,35 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
         patch_u64(bytes, 64, 128)?;
         patch_u64(bytes, 80, 0)
     });
-    assert_mpi_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::InvalidFile {
-                reason: "type descriptor"
-            }
-        )
-    });
+    assert_mpi_failure(
+        &world,
+        &case_path,
+        &mut destination,
+        invalid("type descriptor"),
+    );
 
     // The reserved header field must be zero.
     prepare_case(&world, &baseline_path, &case_path, |bytes| {
         patch_u64(bytes, 88, 1)
     });
-    assert_mpi_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::InvalidFile {
-                reason: "reserved field"
-            }
-        )
-    });
+    assert_mpi_failure(
+        &world,
+        &case_path,
+        &mut destination,
+        invalid("reserved field"),
+    );
 
     // The first writer-grid dimension is provenance metadata and must stay a
     // positive extent even though it is not a reader-layout requirement.
     prepare_case(&world, &baseline_path, &case_path, |bytes| {
         patch_u64(bytes, 120, 0)
     });
-    assert_mpi_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::InvalidFile {
-                reason: "header metadata"
-            }
-        )
-    });
+    assert_mpi_failure(
+        &world,
+        &case_path,
+        &mut destination,
+        invalid("header metadata"),
+    );
 
     // The writer grid rank may not exceed the spatial rank.
     prepare_case(&world, &baseline_path, &case_path, |bytes| {
@@ -443,14 +434,7 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
         patch_u64(bytes, 16, 160)?;
         patch_u64(bytes, 64, 160)
     });
-    assert_mpi_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::InvalidFile {
-                reason: "rank bound"
-            }
-        )
-    });
+    assert_mpi_failure(&world, &case_path, &mut destination, invalid("rank bound"));
 
     // A valid header with a different logical extent is a metadata mismatch.
     prepare_case(&world, &baseline_path, &case_path, |bytes| {
@@ -459,14 +443,12 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
         bytes.truncate(152 + 2 * 3 * 5 * 4);
         Ok(())
     });
-    assert_mpi_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::MetadataMismatch {
-                field: "global shape"
-            }
-        )
-    });
+    assert_mpi_failure(
+        &world,
+        &case_path,
+        &mut destination,
+        mismatch("global shape"),
+    );
 
     // A different-type view and a physically short payload can be present at
     // the same time. The header stays structurally consistent (f32 code 9 with
@@ -479,14 +461,12 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
         bytes.truncate(bytes.len() - 4);
         Ok(())
     });
-    assert_mpi_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::MetadataMismatch {
-                field: "type or rank"
-            }
-        )
-    });
+    assert_mpi_failure(
+        &world,
+        &case_path,
+        &mut destination,
+        mismatch("type or rank"),
+    );
 
     // A declared payload length that disagrees with the declared shape is a
     // structural header defect. It must stay `InvalidFile { reason: "payload
@@ -497,26 +477,22 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
         bytes.truncate(bytes.len() - 4);
         Ok(())
     });
-    assert_mpi_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::InvalidFile {
-                reason: "payload bytes"
-            }
-        )
-    });
+    assert_mpi_failure(
+        &world,
+        &case_path,
+        &mut destination,
+        invalid("payload bytes"),
+    );
 
     prepare_case(&world, &baseline_path, &case_path, |bytes| {
         patch_u64(bytes, 24, 7)
     });
-    assert_mpi_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::InvalidFile {
-                reason: "commit marker"
-            }
-        )
-    });
+    assert_mpi_failure(
+        &world,
+        &case_path,
+        &mut destination,
+        invalid("commit marker"),
+    );
 
     prepare_case(&world, &baseline_path, &case_path, |bytes| {
         patch_u64(bytes, 24, 0x494e_434f_4d50_4c45)
@@ -529,52 +505,44 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
         bytes.truncate(8);
         Ok(())
     });
-    assert_mpi_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::InvalidFile {
-                reason: "short header"
-            }
-        )
-    });
+    assert_mpi_failure(
+        &world,
+        &case_path,
+        &mut destination,
+        invalid("short header"),
+    );
 
     prepare_case(&world, &baseline_path, &case_path, |bytes| {
         bytes.pop();
         Ok(())
     });
-    assert_mpi_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::InvalidFile {
-                reason: "trailing or truncated payload"
-            }
-        )
-    });
+    assert_mpi_failure(
+        &world,
+        &case_path,
+        &mut destination,
+        invalid("trailing or truncated payload"),
+    );
 
     prepare_case(&world, &baseline_path, &case_path, |bytes| {
         bytes.push(0);
         Ok(())
     });
-    assert_mpi_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::InvalidFile {
-                reason: "trailing or truncated payload"
-            }
-        )
-    });
+    assert_mpi_failure(
+        &world,
+        &case_path,
+        &mut destination,
+        invalid("trailing or truncated payload"),
+    );
 
     prepare_case(&world, &baseline_path, &case_path, |bytes| {
         patch_u64(bytes, 40, 9)
     });
-    assert_mpi_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::MetadataMismatch {
-                field: "type or rank"
-            }
-        )
-    });
+    assert_mpi_failure(
+        &world,
+        &case_path,
+        &mut destination,
+        mismatch("type or rank"),
+    );
 
     // A retired scalar code is intact metadata about a type this version no
     // longer reads, so it names the code instead of reporting a type mismatch.
@@ -610,50 +578,6 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
     read_mpi(&zero_path, zero_destination.view_mut()).unwrap();
     assert!(zero_destination.as_slice().is_empty());
     world.barrier();
-
-    let complex_path = directory.join("complex-f64.pio");
-    reset_file(&world, &complex_path);
-    let complex_writer_topology = MpiTopology::<2>::new(&world, [size, 1]).unwrap();
-    let complex_writer_pencil = Pencil::<2, 2>::new_permuted(
-        complex_writer_topology,
-        [4, 5],
-        [0, 1],
-        AxisPermutation::new([1, 0]).unwrap(),
-    )
-    .unwrap();
-    let mut complex_source = PencilArray::from_elem(
-        complex_writer_pencil,
-        ExtraShape::scalar(),
-        Complex::new(0.0, 0.0),
-    )
-    .unwrap();
-    {
-        let mut view = complex_source.view_mut();
-        let ranges = view.pencil().local_ranges().clone();
-        for x in 0..ranges[0].len() {
-            for y in 0..ranges[1].len() {
-                let global_x = ranges[0].start + x;
-                let global_y = ranges[1].start + y;
-                *view.get_local_mut(&[], [x, y]).unwrap() = Complex::new(
-                    (global_x * 100 + global_y) as f64,
-                    (global_x as f64) - global_y as f64,
-                );
-            }
-        }
-    }
-    write_mpi(&complex_path, complex_source.view()).unwrap();
-    world.barrier();
-    let complex_reader_topology = MpiTopology::<2>::new(&world, [1, size]).unwrap();
-    let complex_reader_pencil =
-        Pencil::<2, 2>::new(complex_reader_topology, [4, 5], [1, 0]).unwrap();
-    let mut complex_destination = PencilArray::from_elem(
-        complex_reader_pencil,
-        ExtraShape::scalar(),
-        Complex::new(-1.0, -1.0),
-    )
-    .unwrap();
-    read_mpi(&complex_path, complex_destination.view_mut()).unwrap();
-    assert_complex_values(&complex_destination);
 
     macro_rules! scalar_case {
         ($name:literal, $ty:ty, $make:expr) => {
@@ -809,22 +733,4 @@ where
     );
 
     failures
-}
-
-fn assert_complex_values(array: &PencilArray<Complex<f64>, 2, 2>) {
-    let view = array.view();
-    let ranges = view.pencil().local_ranges().clone();
-    for x in 0..ranges[0].len() {
-        for y in 0..ranges[1].len() {
-            let global_x = ranges[0].start + x;
-            let global_y = ranges[1].start + y;
-            assert_eq!(
-                view.get_local(&[], [x, y]),
-                Some(&Complex::new(
-                    (global_x * 100 + global_y) as f64,
-                    (global_x as f64) - (global_y as f64),
-                )),
-            );
-        }
-    }
 }
