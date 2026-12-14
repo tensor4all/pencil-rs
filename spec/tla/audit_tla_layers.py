@@ -149,7 +149,11 @@ def sany_extract_constants_and_ops(
     root: Path, impl_path: Path, jar_path: Path
 ) -> tuple[set[str], set[str]]:
     """Run TLA+ SANY's own XMLExporter to extract the exact module-level
-    CONSTANT declarations (`kind == 2`) and UserDefinedOp definitions."""
+    CONSTANT declarations (`kind == 2`, declared directly in `impl_path`, not
+    inherited via EXTENDS) and top-level UserDefinedOp definitions."""
+    root = root.resolve()
+    impl_path = impl_path.resolve()
+    jar_path = jar_path.resolve()
     tmpdir = os.environ.get("TMPDIR") or tempfile.gettempdir()
     cmd = [
         "java",
@@ -216,13 +220,19 @@ def sany_extract_constants_and_ops(
             continue
         kind_el = decl.find("kind")
         name_el = decl.find("uniquename")
+        file_el = decl.find("./location/filename")
         # SANY OpDeclNode.ConstantDeclKind == 2 (VariableDeclKind == 3).
+        # Require filename == target_mod so constants inherited via EXTENDS
+        # are not treated as declared in the Impl module itself.
         if (
             kind_el is not None
             and kind_el.text
             and kind_el.text.strip() == "2"
             and name_el is not None
             and name_el.text
+            and file_el is not None
+            and file_el.text
+            and file_el.text.strip() == target_mod
         ):
             sany_consts.add(name_el.text.strip())
 
@@ -398,26 +408,28 @@ def parse_tla_module(
             raise ValueError(f"{path}: unsupported or malformed INSTANCE syntax")
         refs.append(ident.group(1))
 
-    # Parse top-level module CONSTANT/CONSTANTS declarations while ignoring any
-    # `NEW CONSTANT` even across newlines (`ASSUME NEW\nCONSTANT ...`).
+    # Strip theorem-local `ASSUME ... PROVE` blocks before scanning module-level
+    # CONSTANT/CONSTANTS declarations so neither `ASSUME NEW CONSTANT ... PROVE`
+    # nor `ASSUME CONSTANT ... PROVE` can masquerade as a module CONSTANT.
+    body_no_assume = re.sub(r"\bASSUME\b.*?\bPROVE\b", " ", body_no_str, flags=re.S)
     declared_constants: set[str] = set()
-    for m in re.finditer(r"\bCONSTANTS?\b", body_no_str):
-        prefix = body_no_str[: m.start()].rstrip()
+    for m in re.finditer(r"\bCONSTANTS?\b", body_no_assume):
+        prefix = body_no_assume[: m.start()].rstrip()
         prev_tok = re.search(r"([A-Za-z_][A-Za-z0-9_]*)$", prefix)
         if prev_tok and prev_tok.group(1) == "NEW":
             continue
         declared_constants.update(
             parse_identifier_list(
-                body_no_str, m.end(), path, "CONSTANT(S)", allow_arity=True
+                body_no_assume, m.end(), path, "CONSTANT(S)", allow_arity=True
             )
         )
 
-    # Collect operator definitions (`Name ==` or `Name(...) ==`) even across
-    # newlines (`ActivePairs\n==`) so defined operators can never be overridden
-    # as CONSTANTS in .cfg.
+    # Strip `LET ... IN` blocks before scanning top-level operator definitions
+    # so `LET P == 1 IN P` does not shadow a legitimate module CONSTANT `P`.
+    body_no_let = re.sub(r"\bLET\b.*?\bIN\b", " ", body_no_str, flags=re.S)
     defined_ops: set[str] = set()
     for m in re.finditer(
-        r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*==", body_no_str
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*==", body_no_let
     ):
         op_name = m.group(1)
         if op_name not in TLA_KEYWORDS:
@@ -537,21 +549,57 @@ def audit_positive_cfg(
                 j += 1
 
 
+def strip_shell_comments(text: str) -> str:
+    """Strip unquoted `# ...` shell comments while preserving `#` inside single
+    or double quotes (e.g. `'M#1.cfg:M.tla:C.tla'`)."""
+    out: list[str] = []
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_sq:
+            out.append(ch)
+            if ch == "'":
+                in_sq = False
+            i += 1
+        elif in_dq:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+            elif ch == '"':
+                in_dq = False
+                i += 1
+            else:
+                i += 1
+        else:
+            if ch == "'":
+                in_sq = True
+                out.append(ch)
+                i += 1
+            elif ch == '"':
+                in_dq = True
+                out.append(ch)
+                i += 1
+            elif ch == "#":
+                while i < n and text[i] != "\n":
+                    i += 1
+            else:
+                out.append(ch)
+                i += 1
+    return "".join(out)
+
+
 def discover_verify_tla_checks(root: Path) -> dict[str, str] | None:
     """In standalone CLI mode, read `checks=(...)` from `verify_tla.sh` if present
-    (ignoring `#` shell comment lines) so multi-model repos never pool CONSTANTS
-    across unrelated Impl modules."""
+    (ignoring unquoted `#` shell comments while preserving `#` inside quotes) so
+    multi-model repos never pool CONSTANTS across unrelated Impl modules."""
     script = root / "verify_tla.sh"
     if not script.is_file():
         return None
-    uncommented_lines = []
-    for line in script.read_text(encoding="utf-8").splitlines():
-        if line.lstrip().startswith("#"):
-            continue
-        # Strip trailing unquoted `# ...` shell comments.
-        cleaned = re.sub(r"(?<!['\"])#.*$", "", line)
-        uncommented_lines.append(cleaned)
-    text = "\n".join(uncommented_lines)
+    text = strip_shell_comments(script.read_text(encoding="utf-8"))
     m = re.search(r"checks=\((.*?)\)", text, re.S)
     if not m:
         return None
@@ -658,8 +706,9 @@ def audit_tla_root(
             raise ValueError(
                 f"Impl module {path.relative_to(root)} does not define AbstractSpec"
             )
-        # When tla2tools.jar is supplied, cross-check exact top-level CONSTANTS
-        # and defined operators via TLA+ SANY's own AST (XMLExporter).
+        # When tla2tools.jar is supplied, use TLA+ SANY's own AST (XMLExporter)
+        # for exact direct module-level CONSTANTS and top-level defined operators
+        # (avoiding LET-local shadowing and inherited EXTENDS constants).
         if jar_path is not None and use_sany:
             sany_consts, sany_ops = sany_extract_constants_and_ops(root, path, jar_path)
             modules[mod_name] = (
@@ -667,7 +716,7 @@ def audit_tla_root(
                 path,
                 refs,
                 sany_consts,
-                ops | sany_ops,
+                sany_ops,
                 body,
             )
 
@@ -736,6 +785,7 @@ def run_self_tests(jar_path: Path | None = None) -> None:
             "---- MODULE M ----\n"
             "CONSTANTS Unused(_), Ranks, EmptyPairs\n"
             "(* (* nested comment INSTANCE Bad *) *)\n"
+            "ReviewProbe == LET Ranks == 1 IN Ranks\n"
             "ActivePairs == {}\n"
             "CInst == INSTANCE C\n"
             "AbstractSpec == CInst!Spec\n"
@@ -1034,8 +1084,74 @@ def run_self_tests(jar_path: Path | None = None) -> None:
                 "self-test 'multi_impl_commented_check' unexpectedly passed"
             )
 
+    # 19. Pure-Python mode must reject `ASSUME CONSTANT P PROVE TRUE` (without NEW)
+    # masquerading as a module CONSTANT.
+    def mut_assume_constant_no_new(r: Path) -> None:
+        (r / "Impl" / "M.tla").write_text(
+            "---- MODULE M ----\n"
+            "CONSTANTS Ranks, EmptyPairs\n"
+            "THEOREM Dummy == ASSUME CONSTANT FakeP PROVE TRUE\n"
+            "CInst == INSTANCE C\n"
+            "AbstractSpec == CInst!Spec\n"
+            "====\n",
+            encoding="utf-8",
+        )
+        (r / "Impl" / "M.cfg").write_text(
+            "SPECIFICATION Spec\n"
+            "CONSTANTS\n  Ranks = {0, 1}\n  FakeP = 1\n"
+            "PROPERTIES\n  EventuallyAllDone\n  AbstractSpec\n",
+            encoding="utf-8",
+        )
+
+    expect_fail(
+        "assume_constant_no_new_pure_python",
+        mut_assume_constant_no_new,
+        "'FakeP' is not a declared CONSTANT of M.tla",
+        use_sany=False,
+    )
+
+    # 20. SANY AST mode must reject CONSTANT inherited from Algorithm/ via EXTENDS
+    # (not declared directly in the Impl module).
+    if jar_path is not None:
+        def mut_inherited_constant(r: Path) -> None:
+            (r / "Algorithm" / "A.tla").write_text(
+                "---- MODULE A ----\nCONSTANT InheritedC\n====\n", encoding="utf-8"
+            )
+            (r / "Impl" / "M.tla").write_text(
+                "---- MODULE M ----\n"
+                "EXTENDS A\n"
+                "CONSTANTS Ranks, EmptyPairs\n"
+                "CInst == INSTANCE C\n"
+                "AbstractSpec == CInst!Spec\n"
+                "====\n",
+                encoding="utf-8",
+            )
+            (r / "Impl" / "M.cfg").write_text(
+                "SPECIFICATION Spec\n"
+                "CONSTANTS\n  Ranks = {0, 1}\n  InheritedC = 1\n"
+                "PROPERTIES\n  EventuallyAllDone\n  AbstractSpec\n",
+                encoding="utf-8",
+            )
+
+        expect_fail(
+            "inherited_constant_sany_ast",
+            mut_inherited_constant,
+            "'InheritedC' is not a declared CONSTANT of M.tla",
+            use_sany=True,
+        )
+
+    # 21. Quoted '#' inside verify_tla.sh checks entry must not be truncated.
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "verify_tla.sh").write_text(
+            "checks=(\n  'M#1.cfg:M.tla:C.tla' # trailing comment\n)\n",
+            encoding="utf-8",
+        )
+        parsed = discover_verify_tla_checks(root)
+        assert parsed == {"M#1.cfg": "M"}, f"unexpected checks parse: {parsed!r}"
+
     print(
-        "TLA+ layer auditor self-tests passed (18 negative cases + SANY AST check + nested-comment & higher-order constant valid case)."
+        "TLA+ layer auditor self-tests passed (20 negative/edge cases + SANY AST check + LET/nested-comment/higher-order valid case)."
     )
 
 

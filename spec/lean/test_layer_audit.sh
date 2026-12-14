@@ -39,14 +39,18 @@ expect_rejected() {
 
 # 1. Valid forward wrappers (Algorithm -> Spec, Impl -> Algorithm), including
 # an interpolated string containing `'{'` char literal and non-interpolating
-# function `id! "{"`, must pass.
+# functions `id! "{"` and `Helper.s! "{"`, must pass.
 case_dir=$(new_case valid_wrappers)
 cat > "$case_dir/PencilSpec/Algorithm/SpecWrapper.lean" <<'LEAN'
 import PencilSpec.Spec.Fft
 namespace PencilSpec.Algorithm.SpecWrapper
 def id! (x : String) : String := x
+namespace Helper
+def «s!» (x : String) : String := x
+end Helper
 def sampleBrace : String := s! "{let _ := '{'; (1 : Nat)}"
 def sampleNonInterp : String := id! "{"
+def sampleQualifiedS : String := Helper.s! "{"
 end PencilSpec.Algorithm.SpecWrapper
 LEAN
 mkdir -p "$case_dir/PencilSpec/Impl"
@@ -307,3 +311,15 @@ end PencilSpec.Impl.CommentSBang
 LEAN
 printf '\nimport PencilSpec.Impl.CommentSBang\n' >> "$case_dir/PencilSpec.lean"
 expect_rejected comment_between_s_bang_and_quote "$case_dir" "forbidden 'sorry' or 'admit'"
+
+# 21. Metaprogramming `run_cmd` / `addDecl` attempting to inject a sourceless declaration must be rejected.
+case_dir=$(new_case metaprogramming_add_decl)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/MetaInject.lean" <<'LEAN'
+import Lean
+namespace PencilSpec.Impl.MetaInject
+run_cmd Lean.Elab.Command.liftCoreM (pure ())
+end PencilSpec.Impl.MetaInject
+LEAN
+printf '\nimport PencilSpec.Impl.MetaInject\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected metaprogramming_add_decl "$case_dir" "forbidden metaprogramming declaration hook"

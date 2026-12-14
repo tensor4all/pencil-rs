@@ -120,7 +120,7 @@ def strip_lean_comments_and_strings(text: str, path: Path) -> str:
             i += 1
         elif ch in INTERP_PREFIXES and nxt == "!":
             prev = text[i - 1] if i > 0 else " "
-            if not (prev.isalnum() or prev in {"_", "'"}):
+            if not (prev.isalnum() or prev in {"_", "'", "."}):
                 after, nls = skip_ws_and_lean_comments(text, i + 2, path)
                 if after < n and text[after] == '"':
                     str_stack.append(["interp", 0])
@@ -156,6 +156,8 @@ def check_forbidden_tokens(stripped: str, path: Path) -> None:
         raise SystemExit(f"forbidden 'sorry' or 'admit' in {path}")
     if re.search(r"#guard_msgs\b", stripped):
         raise SystemExit(f"forbidden '#guard_msgs' in {path}")
+    if re.search(r"\b(run_cmd|run_elab|elab_rules|addDecl)\b", stripped):
+        raise SystemExit(f"forbidden metaprogramming declaration hook in {path}")
 
 
 def main() -> int:

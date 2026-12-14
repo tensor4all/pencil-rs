@@ -71,8 +71,8 @@ Requires Java, Python 3, and the pinned
 `verify_tla.sh` performs four checks:
 
 1. **Static layer, SANY AST, and config audit (`audit_tla_layers.py`)**: runs
-   its 18 negative self-tests (plus SANY AST check and nested-comment /
-   higher-order constant valid case) and verifies unique basenames, no
+   its 20 negative/edge self-tests (plus SANY AST check and
+   LET/nested-comment/higher-order constant valid case) and verifies unique basenames, no
    standard-library shadowing (checked against the bundled `tla2tools.jar`
    modules), no nested modules or extra `====` footers, comment-aware
    `EXTENDS`/`INSTANCE` DAG ordering (`Spec < Algorithm < Impl`), and strict
