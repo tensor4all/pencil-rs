@@ -325,4 +325,46 @@ CallbackStatusPrecedence ==
 
 EventuallyAllDone == <>AllDone
 
+-----------------------------------------------------------------------------
+(* Refinement mapping to Spec/P2pTransposeContract.tla *)
+
+AbsCommStarted ==
+    \E r \in Ranks : postedRecv[r] # {} \/ postedSend[r] # {}
+
+AbsRecvReady ==
+    [r \in Ranks |->
+        /\ AllPreflightOk /\ AllReserveOk
+        /\ completedRecv[r] = RecvPeers(r)
+        /\ pc[r] \in {"WaitRecvs", "RunCallback", "WaitSends", "EnterStatusBarrier", "Done"}]
+
+AbsCbDone ==
+    [r \in Ranks |-> cbOutcome[r] # "None"]
+
+AbsSendsDrained ==
+    [r \in Ranks |->
+        /\ AllPreflightOk /\ AllReserveOk
+        /\ cbOutcome[r] # "None"
+        /\ completedSend[r] = SendPeers(r)
+        /\ pc[r] \in {"WaitSends", "EnterStatusBarrier", "Done"}]
+
+Contract ==
+    INSTANCE P2pTransposeContract WITH
+        Ranks        <- Ranks,
+        preflightOk  <- preflightOk,
+        reserveOk    <- reserveOk,
+        commStarted  <- AbsCommStarted,
+        recvReady    <- AbsRecvReady,
+        cbDone       <- AbsCbDone,
+        cbResult     <- cbOutcome,
+        sendsDrained <- AbsSendsDrained,
+        finalOutcome <- outcome
+
+AbstractSpec == Contract!Spec
+
+(* Reachability witnesses (used as negated invariants in witness configs) *)
+NotReachedOk == ~(AllDone /\ (\A r \in Ranks : outcome[r] = "Ok"))
+NotReachedPanicPrecedence ==
+    ~(AllDone /\ (\E r \in Ranks : outcome[r] = "Panic") /\
+      (\E r \in Ranks : outcome[r] = "PeerPanicked"))
+
 =============================================================================

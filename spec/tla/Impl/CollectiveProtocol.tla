@@ -193,4 +193,36 @@ GatherP2pSafety ==
     /\ (duplicated /\ Done => payloads = Ranks \ {root} /\ seedSent = NeedSeed /\ cursor = P)
     /\ (Done /\ ~rejected /\ Current(0) = "gather" => duplicated /\ (wrote <=> nonempty # {}))
 EventuallyAllDone == <>Finished
+
+-----------------------------------------------------------------------------
+(* Refinement mapping to Spec/CollectiveOperationContract.tla *)
+
+AbsAccepted ==
+    IF rejected THEN "Rejected"
+    ELSE IF duplicated \/ packed # {} \/ wrote \/ (\E r \in Ranks : outcome[r] = "ok")
+         THEN "Ok"
+         ELSE "Pending"
+
+AbsPayloadActive == duplicated \/ packed # {} \/ wrote
+
+AbsRankOutcome ==
+    [r \in Ranks |->
+        IF outcome[r] = "pending" THEN "Pending"
+        ELSE IF outcome[r] = "ok" THEN "Ok"
+        ELSE "Err"]
+
+Contract ==
+    INSTANCE CollectiveOperationContract WITH
+        Ranks          <- Ranks,
+        callEpoch      <- round,
+        accepted       <- AbsAccepted,
+        payloadActive  <- AbsPayloadActive,
+        payloadWritten <- wrote,
+        rankOutcome    <- AbsRankOutcome
+
+AbstractSpec == Contract!Spec
+
+(* Reachability witnesses (used as negated invariants in witness configs) *)
+NotReachedOkCommit == ~(Finished /\ ~rejected)
+NotReachedRetrySuccess == ~(round = 2 /\ Done /\ ~rejected)
 =============================================================================
