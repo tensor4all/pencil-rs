@@ -1,8 +1,51 @@
-use mpi::collective::SystemOperation;
+use std::sync::Arc;
+
 use mpi::traits::*;
-use pencil_array::{AxisPermutation, ExtraShape, MpiTopology, Pencil, PencilArray};
+use pencil_array::{
+    AxisPermutation, ExtraShape, MpiTopology, Pencil, PencilArray, PencilArrayView,
+    PencilArrayViewMut,
+};
 use pencil_io::{CollectionIoError, IoError, read_mpi_collection, write_mpi_collection};
 mod support;
+
+fn collection_arrays<const D: usize>(
+    pencil: &Arc<Pencil<D, 2>>,
+    extra: &ExtraShape,
+    count: usize,
+    value: i32,
+) -> Vec<PencilArray<i32, D, 2>> {
+    (0..count)
+        .map(|_| PencilArray::from_elem(Arc::clone(pencil), extra.clone(), value).unwrap())
+        .collect()
+}
+
+fn member_views<const D: usize>(
+    arrays: &[PencilArray<i32, D, 2>],
+) -> Vec<PencilArrayView<'_, i32, D, 2>> {
+    arrays.iter().map(|a| a.view()).collect()
+}
+
+fn member_views_mut<const D: usize>(
+    arrays: &mut [PencilArray<i32, D, 2>],
+) -> Vec<PencilArrayViewMut<'_, i32, D, 2>> {
+    arrays.iter_mut().map(|a| a.view_mut()).collect()
+}
+
+fn assert_size_limit(
+    world: &mpi::topology::SimpleCommunicator,
+    result: &Result<(), CollectionIoError>,
+) {
+    let expected_error = matches!(
+        result,
+        Err(CollectionIoError::Io(IoError::SizeLimit {
+            what: "global element count"
+        }))
+    );
+    assert!(
+        support::all_ranks(world, expected_error),
+        "CM_COLLECTION_EMPTY_WIRE assertion failed: expected SizeLimit(global element count), got {result:?}"
+    );
+}
 
 #[test]
 fn collections_are_single_payloads_and_atomic_reads() {
@@ -33,11 +76,7 @@ fn collections_are_single_payloads_and_atomic_reads() {
             AxisPermutation::new([1, 2, 0]).unwrap(),
         )
         .unwrap();
-        let mut source: Vec<_> = (0..COUNT)
-            .map(|_| {
-                PencilArray::from_elem(writer_pencil.clone(), member_extra.clone(), 0i32).unwrap()
-            })
-            .collect();
+        let mut source = collection_arrays(&writer_pencil, &member_extra, COUNT, 0);
         for (member, array) in source.iter_mut().enumerate() {
             let mut view = array.view_mut();
             let ranges = view.pencil().local_ranges().clone();
@@ -62,12 +101,7 @@ fn collections_are_single_payloads_and_atomic_reads() {
             }
         }
         let path = dir.join("member-last-collection.pio");
-        write_mpi_collection(
-            &path,
-            comm,
-            &source.iter().map(|a| a.view()).collect::<Vec<_>>(),
-        )
-        .unwrap();
+        write_mpi_collection(&path, comm, &member_views(&source)).unwrap();
         world.barrier();
         let bytes = support::root_read(&world, &path);
         let oracle = member_last_oracle(COUNT);
@@ -75,18 +109,8 @@ fn collections_are_single_payloads_and_atomic_reads() {
             check_member_last_collection(&bytes, &[world.size() as u64, 1], &oracle)
         });
         world.barrier();
-        let mut dest: Vec<_> = (0..COUNT)
-            .map(|_| {
-                PencilArray::from_elem(permuted_reader.clone(), member_extra.clone(), -1i32)
-                    .unwrap()
-            })
-            .collect();
-        read_mpi_collection(
-            &path,
-            comm,
-            &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
-        )
-        .unwrap();
+        let mut dest = collection_arrays(&permuted_reader, &member_extra, COUNT, -1);
+        read_mpi_collection(&path, comm, &mut member_views_mut(&mut dest)).unwrap();
         let mut local_ok = true;
         for (member, array) in dest.iter().enumerate() {
             let view = array.view();
@@ -111,10 +135,8 @@ fn collections_are_single_payloads_and_atomic_reads() {
                 }
             }
         }
-        let mut all_ok = 0;
-        world.all_reduce_into(&i32::from(local_ok), &mut all_ok, SystemOperation::min());
-        assert_eq!(
-            all_ok, 1,
+        assert!(
+            support::all_ranks(&world, local_ok),
             "CM_COLLECTION_COORDS assertion failed: member-last read coordinates"
         );
     }
@@ -132,26 +154,11 @@ fn collections_are_single_payloads_and_atomic_reads() {
                     .unwrap()
             })
             .collect();
-        let views: Vec<_> = source.iter().map(|a| a.view()).collect();
+        let views = member_views(&source);
         let fresh = dir.join("empty-wire-overflow-fresh.pio");
         support::reset_file(&world, &fresh);
         let result = write_mpi_collection(&fresh, comm, &views);
-        let expected_error = matches!(
-            &result,
-            Err(CollectionIoError::Io(IoError::SizeLimit {
-                what: "global element count"
-            }))
-        );
-        let mut all_expected = 0;
-        world.all_reduce_into(
-            &i32::from(expected_error),
-            &mut all_expected,
-            SystemOperation::min(),
-        );
-        assert_eq!(
-            all_expected, 1,
-            "CM_COLLECTION_EMPTY_WIRE assertion failed: expected SizeLimit(global element count), got {result:?}"
-        );
+        assert_size_limit(&world, &result);
         world.barrier();
         support::root_status(&world, || {
             if fresh.exists() {
@@ -169,22 +176,7 @@ fn collections_are_single_payloads_and_atomic_reads() {
         world.barrier();
         let before = support::root_read(&world, &existing);
         let result = write_mpi_collection(&existing, comm, &views);
-        let expected_error = matches!(
-            &result,
-            Err(CollectionIoError::Io(IoError::SizeLimit {
-                what: "global element count"
-            }))
-        );
-        let mut all_expected = 0;
-        world.all_reduce_into(
-            &i32::from(expected_error),
-            &mut all_expected,
-            SystemOperation::min(),
-        );
-        assert_eq!(
-            all_expected, 1,
-            "CM_COLLECTION_EMPTY_WIRE assertion failed: expected SizeLimit(global element count), got {result:?}"
-        );
+        assert_size_limit(&world, &result);
         world.barrier();
         let after = support::root_read(&world, &existing);
         support::root_status(&world, || {
@@ -200,11 +192,8 @@ fn collections_are_single_payloads_and_atomic_reads() {
     }
 
     for count in [1, 2, 3] {
-        let mut source: Vec<_> = (0..count)
-            .map(|_| {
-                PencilArray::from_elem(pencil.clone(), ExtraShape::new([2]).unwrap(), 0i32).unwrap()
-            })
-            .collect();
+        let extra = ExtraShape::new([2]).unwrap();
+        let mut source = collection_arrays(&pencil, &extra, count, 0);
         for (c, a) in source.iter_mut().enumerate() {
             let mut v = a.view_mut();
             let r = v.pencil().local_ranges().clone();
@@ -218,13 +207,8 @@ fn collections_are_single_payloads_and_atomic_reads() {
             }
         }
         let preserved: Vec<_> = source.iter().map(|a| a.as_slice().to_vec()).collect();
-        let views: Vec<_> = source.iter().map(|a| a.view()).collect();
-        let mut dest: Vec<_> = (0..count)
-            .map(|_| {
-                PencilArray::from_elem(reader.clone(), ExtraShape::new([2]).unwrap(), -9i32)
-                    .unwrap()
-            })
-            .collect();
+        let views = member_views(&source);
+        let mut dest = collection_arrays(&reader, &extra, count, -9);
         let path = dir.join(format!("collection-{count}.pio"));
         write_mpi_collection(&path, comm, &views).unwrap();
         let oracle: Vec<i32> = (0..count)
@@ -270,12 +254,7 @@ fn collections_are_single_payloads_and_atomic_reads() {
             Ok(())
         });
         world.barrier();
-        read_mpi_collection(
-            &path,
-            comm,
-            &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
-        )
-        .unwrap();
+        read_mpi_collection(&path, comm, &mut member_views_mut(&mut dest)).unwrap();
         let mut local_ok = true;
         for (c, a) in dest.iter().enumerate() {
             let v = a.view();
@@ -290,10 +269,8 @@ fn collections_are_single_payloads_and_atomic_reads() {
                 }
             }
         }
-        let mut all_ok = 0;
-        world.all_reduce_into(&i32::from(local_ok), &mut all_ok, SystemOperation::min());
-        assert_eq!(
-            all_ok, 1,
+        assert!(
+            support::all_ranks(&world, local_ok),
             "CM_COLLECTION_COORDS assertion failed: 2D read coordinates"
         );
         if world.size() > 1 {
@@ -302,12 +279,7 @@ fn collections_are_single_payloads_and_atomic_reads() {
             let mismatch = if world.rank() == 0 {
                 pencil_io::read_mpi(&path, dest[0].view_mut()).is_err()
             } else {
-                read_mpi_collection(
-                    &path,
-                    comm,
-                    &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
-                )
-                .is_err()
+                read_mpi_collection(&path, comm, &mut member_views_mut(&mut dest)).is_err()
             };
             assert!(mismatch);
         }
@@ -341,7 +313,7 @@ fn collections_are_single_payloads_and_atomic_reads() {
         let bad_before = bad_destination.as_slice().to_vec();
         // Replace the last member with a differently shaped one on rank 0, so a
         // later member is rejected before the first destination is touched.
-        let mut bad_views: Vec<_> = dest.iter_mut().map(|a| a.view_mut()).collect();
+        let mut bad_views = member_views_mut(&mut dest);
         bad_views.pop();
         bad_views.push(bad_destination.view_mut());
         assert!(read_mpi_collection(&path, comm, &mut bad_views).is_err());
@@ -350,12 +322,8 @@ fn collections_are_single_payloads_and_atomic_reads() {
             assert_eq!(a.as_slice(), b);
         }
         assert!(
-            read_mpi_collection(
-                dir.join("missing"),
-                comm,
-                &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>()
-            )
-            .is_err()
+            read_mpi_collection(dir.join("missing"), comm, &mut member_views_mut(&mut dest))
+                .is_err()
         );
         for (a, b) in dest.iter().zip(&sentinel) {
             assert_eq!(a.as_slice(), b);
@@ -386,12 +354,8 @@ fn collections_are_single_payloads_and_atomic_reads() {
             for a in &mut dest {
                 a.as_mut_slice().fill(-1);
             }
-            pencil_io::read_hdf5_collection(
-                &hpath,
-                comm,
-                &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
-            )
-            .unwrap();
+            pencil_io::read_hdf5_collection(&hpath, comm, &mut member_views_mut(&mut dest))
+                .unwrap();
             for (a, b) in dest.iter().zip(&file_values) {
                 assert_eq!(a.as_slice(), b);
             }
@@ -399,7 +363,7 @@ fn collections_are_single_payloads_and_atomic_reads() {
                 pencil_io::read_hdf5_collection(
                     dir.join("missing.h5"),
                     comm,
-                    &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>()
+                    &mut member_views_mut(&mut dest)
                 )
                 .is_err()
             );
@@ -421,47 +385,22 @@ fn collections_are_single_payloads_and_atomic_reads() {
             AxisPermutation::new([1, 2, 0]).unwrap(),
         )
         .unwrap();
-        let mut source: Vec<_> = (0..COUNT)
-            .map(|_| PencilArray::from_elem(writer_pencil.clone(), extra.clone(), 0i32).unwrap())
-            .collect();
+        let mut source = collection_arrays(&writer_pencil, &extra, COUNT, 0);
         fill_permuted_collection(&mut source);
-        let mut dest: Vec<_> = (0..COUNT)
-            .map(|_| {
-                PencilArray::from_elem(permuted_reader.clone(), extra.clone(), -11i32).unwrap()
-            })
-            .collect();
+        let mut dest = collection_arrays(&permuted_reader, &extra, COUNT, -11);
         let path = dir.join("permuted-collection.pio");
-        write_mpi_collection(
-            &path,
-            comm,
-            &source.iter().map(|a| a.view()).collect::<Vec<_>>(),
-        )
-        .unwrap();
-        read_mpi_collection(
-            &path,
-            comm,
-            &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
-        )
-        .unwrap();
+        write_mpi_collection(&path, comm, &member_views(&source)).unwrap();
+        read_mpi_collection(&path, comm, &mut member_views_mut(&mut dest)).unwrap();
         assert_permuted_collection(&dest);
         #[cfg(feature = "parallel-hdf5")]
         {
             let hpath = dir.join("permuted-collection.h5");
-            pencil_io::write_hdf5_collection(
-                &hpath,
-                comm,
-                &source.iter().map(|a| a.view()).collect::<Vec<_>>(),
-            )
-            .unwrap();
+            pencil_io::write_hdf5_collection(&hpath, comm, &member_views(&source)).unwrap();
             for a in &mut dest {
                 a.as_mut_slice().fill(-12);
             }
-            pencil_io::read_hdf5_collection(
-                &hpath,
-                comm,
-                &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
-            )
-            .unwrap();
+            pencil_io::read_hdf5_collection(&hpath, comm, &mut member_views_mut(&mut dest))
+                .unwrap();
             assert_permuted_collection(&dest);
         }
     }
@@ -470,50 +409,23 @@ fn collections_are_single_payloads_and_atomic_reads() {
     {
         let extra = ExtraShape::new([0]).unwrap();
         let count = 2;
-        let source: Vec<_> = (0..count)
-            .map(|_| PencilArray::from_elem(pencil.clone(), extra.clone(), 7i32).unwrap())
-            .collect();
-        let mut dest: Vec<_> = (0..count)
-            .map(|_| PencilArray::from_elem(reader.clone(), extra.clone(), -9i32).unwrap())
-            .collect();
+        let source = collection_arrays(&pencil, &extra, count, 7);
+        let mut dest = collection_arrays(&reader, &extra, count, -9);
         let path = dir.join("zero-collection.pio");
-        write_mpi_collection(
-            &path,
-            comm,
-            &source.iter().map(|a| a.view()).collect::<Vec<_>>(),
-        )
-        .unwrap();
-        read_mpi_collection(
-            &path,
-            comm,
-            &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
-        )
-        .unwrap();
+        write_mpi_collection(&path, comm, &member_views(&source)).unwrap();
+        read_mpi_collection(&path, comm, &mut member_views_mut(&mut dest)).unwrap();
         assert!(dest.iter().all(|a| a.is_empty()));
         #[cfg(feature = "parallel-hdf5")]
         {
             let hpath = dir.join("zero-collection.h5");
-            pencil_io::write_hdf5_collection(
-                &hpath,
-                comm,
-                &source.iter().map(|a| a.view()).collect::<Vec<_>>(),
-            )
-            .unwrap();
-            pencil_io::read_hdf5_collection(
-                &hpath,
-                comm,
-                &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
-            )
-            .unwrap();
+            pencil_io::write_hdf5_collection(&hpath, comm, &member_views(&source)).unwrap();
+            pencil_io::read_hdf5_collection(&hpath, comm, &mut member_views_mut(&mut dest))
+                .unwrap();
             assert!(dest.iter().all(|a| a.is_empty()));
         }
     }
     // A malformed existing payload must preserve every member, not only the first.
-    let mut dest: Vec<_> = (0..3)
-        .map(|_| {
-            PencilArray::from_elem(reader.clone(), ExtraShape::new([2]).unwrap(), -123i32).unwrap()
-        })
-        .collect();
+    let mut dest = collection_arrays(&reader, &ExtraShape::new([2]).unwrap(), 3, -123);
     let corrupt = dir.join("collection-3.pio");
     support::root_status(&world, || {
         std::fs::OpenOptions::new()
@@ -523,14 +435,7 @@ fn collections_are_single_payloads_and_atomic_reads() {
             .map_err(|error| error.to_string())
     });
     world.barrier();
-    assert!(
-        read_mpi_collection(
-            &corrupt,
-            comm,
-            &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>()
-        )
-        .is_err()
-    );
+    assert!(read_mpi_collection(&corrupt, comm, &mut member_views_mut(&mut dest)).is_err());
     assert!(dest.iter().all(|a| a.as_slice().iter().all(|&x| x == -123)));
     support::cleanup_owned_temp_dir(&world, &dir);
 }
