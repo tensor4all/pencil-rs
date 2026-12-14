@@ -1,5 +1,6 @@
 import Mathlib.Data.BitVec
 import Mathlib.Data.Finset.Lattice.Fold
+import PencilSpec.Spec.Collectives
 
 /-!
 # Collective preflight agreement of `pencil-array`
@@ -395,5 +396,30 @@ theorem plainMax_misses_mismatch :
 complementing it twice does not return it. Every theorem above carries the bound
 for this reason. -/
 theorem complement_needs_word_bound : complement 1 (complement 1 5) ≠ 5 := by decide
+
+/-! ## Refinement to `PencilSpec.Spec.Collectives` -/
+
+/-- `headerAgrees` satisfies the first-principles `CollectiveAgree` contract. -/
+theorem headerAgrees_refines_collectiveAgree (H : R.Nonempty) (k : ℕ)
+    (word : ι → Fin k → ℕ) [Decidable (headerAgrees H k word)] :
+    PencilSpec.Spec.Collectives.CollectiveAgree R word
+      (decide (headerAgrees H k word)) := by
+  rw [PencilSpec.Spec.Collectives.CollectiveAgree, decide_eq_true_eq]
+  exact agreeHeader_iff_all_eq H k word
+
+/-- `agreeWords` satisfies the first-principles `CollectiveAgree` contract. -/
+theorem agreeWords_refines_collectiveAgree (H : R.Nonempty) {n : ℕ} (CHUNK : ℕ)
+    (hCHUNK : 0 < CHUNK) (word : ι → Fin n → ℕ) [Decidable (agreeWords H CHUNK word)] :
+    PencilSpec.Spec.Collectives.CollectiveAgree R word
+      (decide (agreeWords H CHUNK word)) := by
+  rw [PencilSpec.Spec.Collectives.CollectiveAgree, decide_eq_true_eq]
+  exact (agreeWords_iff_all_eq H CHUNK hCHUNK word).trans
+    ⟨fun h r₁ hr₁ r₂ hr₂ => funext (h r₁ hr₁ r₂ hr₂),
+     fun h r₁ hr₁ r₂ hr₂ i => congrFun (h r₁ hr₁ r₂ hr₂) i⟩
+
+/-- `collectiveValid` satisfies the first-principles `CollectiveAllValid` contract. -/
+theorem collectiveValid_refines_collectiveAllValid (H : R.Nonempty) (flags : ι → Bool) :
+    PencilSpec.Spec.Collectives.CollectiveAllValid R flags (collectiveValid H flags) :=
+  collectiveValid_iff H flags
 
 end PencilSpec.Algorithm.Preflight

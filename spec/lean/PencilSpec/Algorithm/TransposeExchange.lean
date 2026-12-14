@@ -1,5 +1,6 @@
 import PencilSpec.Algorithm.TransposeBuffer
 import PencilSpec.Algorithm.TransposeDistributed
+import PencilSpec.Spec.Transpose
 
 /-!
 # Value-level transpose correctness: the exchange buffers and the `skip_self` path
@@ -447,5 +448,128 @@ theorem skipSelf_slot_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fi
         src cS (e.val * (PS.layout cS).localLen + (PS.layout cS).off g) :=
   ⟨unpackSlot_writer PS PD t h cD hD.1 extra j hj e hlt,
     skipSelf_value PS PD t h extra src hin hS hD e j hj⟩
+
+/-! ## Refinement to `PencilSpec.Spec.Transpose` -/
+
+/-- `dstSlot` satisfies the first-principles `UniqueValueOrigin` contract. -/
+theorem dstSlot_refines_uniqueValueOrigin {N M : ℕ} (PD : Pencil N M)
+    (cd : Fin M → ℕ) (extra : ℕ) :
+    PencilSpec.Spec.Transpose.UniqueValueOrigin PD.toPencilDist cd extra
+      (fun g e => dstSlot PD cd e g) := by
+  intro g₁ g₂ h₁ h₂ e₁ _ e₂ _ hs
+  have h1' : PD.Owns g₁ cd := (Pencil.toPencilDist_owns_iff PD cd g₁).mp h₁
+  have h2' : PD.Owns g₂ cd := (Pencil.toPencilDist_owns_iff PD cd g₂).mp h₂
+  have ⟨he, hg⟩ := dstSlot_inj PD cd h1'.2 h2'.2 hs
+  exact ⟨hg, he⟩
+
+private theorem unpackSlot_congr_writer {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
+    (cD : Fin M → ℕ) (hc : cD t < PS.parts t) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α)
+    {w₁ w₂ : Fin (PS.parts t) × Fin extra × (Fin N → ℕ)} (hw : w₁ = w₂)
+    (h₁ : w₁.2.2 ∈ (recvRegion PS PD t cD w₁.1.val).toSet)
+    (h₂ : w₂.2.2 ∈ (recvRegion PS PD t cD w₂.1.val).toSet) :
+    unpackSlot PS PD t cD hc extra src w₁.1 w₁.2.1 w₁.2.2 h₁ =
+      unpackSlot PS PD t cD hc extra src w₂.1 w₂.2.1 w₂.2.2 h₂ := by
+  subst hw
+  rfl
+
+private theorem skipSelfAt_congr_writer {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
+    (cD : Fin M → ℕ) (hc : cD t < PS.parts t) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α)
+    {w₁ w₂ : Fin (PS.parts t) × Fin extra × (Fin N → ℕ)} (hw : w₁ = w₂)
+    (h₁ : w₁.2.2 ∈ (recvRegion PS PD t cD w₁.1.val).toSet)
+    (h₂ : w₂.2.2 ∈ (recvRegion PS PD t cD w₂.1.val).toSet) :
+    skipSelfAt PS PD t cD hc extra w₁ h₁ src =
+      skipSelfAt PS PD t cD hc extra w₂ h₂ src := by
+  subst hw
+  rfl
+
+/-- Destination storage populated by the distributed transpose unpack. -/
+noncomputable def distributedDstBuf {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
+    (h : DecompChange PS PD t) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α) (fallback : α)
+    (cd : Fin M → ℕ) (slot : ℕ) : α := by
+  classical
+  exact if hc : PD.Valid cd then
+    if hlt : slot < (PD.layout cd).localLen * extra then
+      let w := unpackWriter PS PD t h cd hc extra slot hlt
+      unpackSlot PS PD t cd (valid_of_change h hc t) extra src w.1 w.2.1 w.2.2
+        (unpackWriter_spec PS PD t h cd hc extra slot hlt).1
+    else
+      fallback
+  else
+    fallback
+
+/-- Destination storage populated by the `skip_self` transpose path. -/
+noncomputable def skipSelfDstBuf {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
+    (h : DecompChange PS PD t) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α) (fallback : α)
+    (cd : Fin M → ℕ) (slot : ℕ) : α := by
+  classical
+  exact if hc : PD.Valid cd then
+    if hlt : slot < (PD.layout cd).localLen * extra then
+      let w := unpackWriter PS PD t h cd hc extra slot hlt
+      skipSelfAt PS PD t cd (valid_of_change h hc t) extra w
+        (unpackWriter_spec PS PD t h cd hc extra slot hlt).1 src
+    else
+      fallback
+  else
+    fallback
+
+/-- Full distributed transpose unpack satisfies `Spec.Transpose.DistributedTransposePreservesValues`. -/
+theorem distributedTranspose_refines_spec {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
+    (h : DecompChange PS PD t) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α) (fallback : α) :
+    PencilSpec.Spec.Transpose.DistributedTransposePreservesValues
+      PS.toPencilDist PD.toPencilDist
+      (fun c g e => e * (PS.layout c).localLen + (PS.layout c).off g)
+      (fun c g e => dstSlot PD c e g)
+      src
+      (distributedDstBuf PS PD t h extra src fallback)
+      extra := by
+  intro g hg cs cd hcs hcd e he
+  have hS : PS.Owns g cs := (Pencil.toPencilDist_owns_iff PS cs g).mp hcs
+  have hD : PD.Owns g cd := (Pencil.toPencilDist_owns_iff PD cd g).mp hcd
+  have hlt : dstSlot PD cd e g < (PD.layout cd).localLen * extra :=
+    dstSlot_lt PD cd hD.2 he
+  have hcs_t : cs t < PS.parts t := hS.1 t
+  have hj : g ∈ (recvRegion PS PD t cd (cs t)).toSet := by
+    rw [recvRegion, Region.mem_inter_iff]
+    refine ⟨?_, hD.2⟩
+    have heq := owner_eq_update PS PD t h hg hS hD
+    rw [← heq]
+    exact hS.2
+  have hpair := distributedTranspose_slot_value PS PD t h extra src hg hS hD ⟨e, he⟩
+    ⟨cs t, hcs_t⟩ hj hlt
+  unfold distributedDstBuf
+  rw [dite_eq_left hD.1, dite_eq_left hlt]
+  exact (unpackSlot_congr_writer PS PD t cd (valid_of_change h hD.1 t) extra src
+    hpair.1 (unpackWriter_spec PS PD t h cd hD.1 extra (dstSlot PD cd e g) hlt).1 hj).trans
+    hpair.2
+
+/-- The `skip_self` transpose path satisfies `Spec.Transpose.DistributedTransposePreservesValues`. -/
+theorem skipSelf_refines_spec {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
+    (h : DecompChange PS PD t) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α) (fallback : α) :
+    PencilSpec.Spec.Transpose.DistributedTransposePreservesValues
+      PS.toPencilDist PD.toPencilDist
+      (fun c g e => e * (PS.layout c).localLen + (PS.layout c).off g)
+      (fun c g e => dstSlot PD c e g)
+      src
+      (skipSelfDstBuf PS PD t h extra src fallback)
+      extra := by
+  intro g hg cs cd hcs hcd e he
+  have hS : PS.Owns g cs := (Pencil.toPencilDist_owns_iff PS cs g).mp hcs
+  have hD : PD.Owns g cd := (Pencil.toPencilDist_owns_iff PD cd g).mp hcd
+  have hlt : dstSlot PD cd e g < (PD.layout cd).localLen * extra :=
+    dstSlot_lt PD cd hD.2 he
+  have hcs_t : cs t < PS.parts t := hS.1 t
+  have hj : g ∈ (recvRegion PS PD t cd (cs t)).toSet := by
+    rw [recvRegion, Region.mem_inter_iff]
+    refine ⟨?_, hD.2⟩
+    have heq := owner_eq_update PS PD t h hg hS hD
+    rw [← heq]
+    exact hS.2
+  have hpair := skipSelf_slot_value PS PD t h extra src hg hS hD ⟨e, he⟩
+    ⟨cs t, hcs_t⟩ hj hlt
+  unfold skipSelfDstBuf
+  rw [dite_eq_left hD.1, dite_eq_left hlt]
+  exact (skipSelfAt_congr_writer PS PD t cd (valid_of_change h hD.1 t) extra src
+    hpair.1 (unpackWriter_spec PS PD t h cd hD.1 extra (dstSlot PD cd e g) hlt).1 hj).trans
+    hpair.2
 
 end PencilSpec.Algorithm.TransposeExchange

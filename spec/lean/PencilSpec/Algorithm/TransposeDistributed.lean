@@ -4,6 +4,7 @@ import Mathlib.Data.Fintype.Card
 import PencilSpec.Algorithm.ArrayLayout
 import PencilSpec.Algorithm.Transpose
 import PencilSpec.Algorithm.TransposeBuffer
+import PencilSpec.Spec.Distribution
 
 /-!
 # Value-level transpose correctness: the distributed transpose
@@ -698,5 +699,53 @@ theorem owner_eq_update {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (h : Decomp
   rcases eq_or_ne t' t with rfl | ht'
   · rw [Function.update_self]
   · rw [Function.update_of_ne ht', hagree t' ht']
+
+/-! ## Refinement to `PencilSpec.Spec.Distribution` -/
+
+/-- View a floor-rule `Pencil` as an instance of the abstract
+`Spec.Distribution.PencilDist` contract. -/
+def Pencil.toPencilDist {N M : ℕ} (P : Pencil N M) :
+    PencilSpec.Spec.Distribution.PencilDist N M where
+  globalShape := P.globalShape
+  grid := P.parts
+  decomp := P.dec
+  decomp_inj := P.dec_inj
+  axisPart t := floorPartition1D (P.globalShape (P.dec t)) (P.parts t) (P.parts_pos t)
+
+/-- Abstract ownership in `P.toPencilDist` coincides with `P.Owns`. -/
+theorem Pencil.toPencilDist_owns_iff {N M : ℕ} (P : Pencil N M)
+    (c : Fin M → ℕ) (g : Fin N → ℕ) :
+    P.toPencilDist.Owns c g ↔ P.Owns g c := by
+  constructor
+  · rintro ⟨hvalid, hg, hdec⟩
+    refine ⟨hvalid, ?_⟩
+    intro a
+    by_cases hmem : ∃ t, P.dec t = a
+    · obtain ⟨t, rfl⟩ := hmem
+      simpa [Pencil.box, Pencil.axisParts_dec, Pencil.axisCoord_dec,
+        Pencil.toPencilDist, floorPartition1D] using hdec t
+    · have hnot : ∀ t, P.dec t ≠ a := fun t ht => hmem ⟨t, ht⟩
+      have hparts1 : P.axisParts a = 1 := P.axisParts_of_notMem a hnot
+      have hcoord0 : P.axisCoord c a = 0 := P.axisCoord_of_notMem c a hnot
+      simp only [Pencil.box, hparts1, hcoord0, partStart, partEnd,
+        Nat.mul_zero, Nat.zero_add, Nat.mul_one, Nat.div_one]
+      exact ⟨Nat.zero_le _, hg a⟩
+  · rintro ⟨hvalid, hbox⟩
+    refine ⟨hvalid, ?_, ?_⟩
+    · intro a
+      have ha := hbox a
+      by_cases hmem : ∃ t, P.dec t = a
+      · obtain ⟨t, rfl⟩ := hmem
+        have hlt : g (P.dec t) < partEnd (P.globalShape (P.dec t)) (P.parts t) (c t) := by
+          simpa [Pencil.box, Pencil.axisParts_dec, Pencil.axisCoord_dec] using ha.2
+        exact lt_of_lt_of_le hlt
+          (partEnd_le_length (P.globalShape (P.dec t)) (P.parts t) (c t) (P.parts_pos t) (hvalid t))
+      · have hnot : ∀ t, P.dec t ≠ a := fun t ht => hmem ⟨t, ht⟩
+        have hparts1 : P.axisParts a = 1 := P.axisParts_of_notMem a hnot
+        have hcoord0 : P.axisCoord c a = 0 := P.axisCoord_of_notMem c a hnot
+        simpa [Pencil.box, hparts1, hcoord0, partEnd, Pencil.toPencilDist] using ha.2
+    · intro t
+      simpa [Pencil.box, Pencil.axisParts_dec, Pencil.axisCoord_dec,
+        Pencil.toPencilDist, floorPartition1D] using hbox (P.dec t)
 
 end PencilSpec.Algorithm.TransposeDistributed

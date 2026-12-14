@@ -10,6 +10,7 @@ import Mathlib.Tactic.NormNum
 import Mathlib.Tactic.Ring
 import PencilSpec.Algorithm.ArrayLayout
 import PencilSpec.Algorithm.Transpose
+import PencilSpec.Spec.Remap
 
 /-!
 # Spatial remap arithmetic: the affine map and `partition_owner`
@@ -1030,6 +1031,38 @@ example : (10 + ((Equiv.swap (0 : Fin 2) 1) 0).val) ≠ 10 := by decide
 /-- Zero extra elements remove every payload slot, not the spatial requests. -/
 example : Nonempty (PeerSlot 1 1 (fun _ => 2)) ∧ IsEmpty (PeerSlot 1 0 (fun _ => 2)) :=
   ⟨⟨⟨0, 0, 0⟩⟩, ⟨fun w => Fin.elim0 w.2.1⟩⟩
+
+/-- `Algorithm.SpatialRemap.affineAxis` coincides with `Spec.Remap.affineAxis`. -/
+theorem affineAxis_eq_spec : affineAxis = PencilSpec.Spec.Remap.affineAxis := rfl
+
+/-- `Algorithm.SpatialRemap.affineAxisInv` coincides with `Spec.Remap.affineAxisInv`. -/
+theorem affineAxisInv_eq_spec : affineAxisInv = PencilSpec.Spec.Remap.affineAxisInv := rfl
+
+/-- The routed pencil exchange refines `Spec.Remap.RemapPreservesValues` on
+all global `(g, e)` coordinates. -/
+theorem unpack_pencil_refines_spec {N M ranks : ℕ} {ps pd : Pencil N M}
+    {rank : RankOrder ps ranks} {grid : ps.parts = pd.parts}
+    {affine : Global pd ≃ Global ps} {α : Type} {extra : ℕ}
+    (routes : Routes (pencilAddresses ps pd rank grid affine))
+    (src : ∀ s, Fin (extra * localLen ps rank s) → α) :
+    PencilSpec.Spec.Remap.RemapPreservesValues
+      (Coord := Global pd × Fin extra)
+      (fun p => (p.1, p.2))
+      (fun p =>
+        let s := owner ps rank (affine p.1)
+        src s (finProdFinEquiv (p.2, localSlot ps rank s ⟨affine p.1, owner_owns ps rank (affine p.1)⟩)))
+      (fun p =>
+        let d := owner pd (sameRankOrder rank grid) p.1
+        routes.unpack src d
+          (finProdFinEquiv (p.2, localSlot pd (sameRankOrder rank grid) d
+            ⟨p.1, owner_owns pd (sameRankOrder rank grid) p.1⟩))) := by
+  rintro ⟨g, e⟩
+  exact unpack_pencil_value routes src
+    (owner pd (sameRankOrder rank grid) g)
+    (owner ps rank (affine g))
+    e g
+    (owner_owns pd (sameRankOrder rank grid) g)
+    (owner_owns ps rank (affine g))
 
 end SpatialRemapRouting
 

@@ -10,6 +10,7 @@ lake build
 
 if [[ "${SKIP_LAYER_MUTATIONS:-0}" != 1 ]]; then
   bash test_layer_audit.sh
+  bash test_spec_soundness.sh
 fi
 
 # Plain identifier paths only, so each maps to exactly one Lean module name.

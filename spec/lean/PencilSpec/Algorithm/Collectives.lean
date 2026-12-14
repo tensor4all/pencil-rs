@@ -1,5 +1,6 @@
 import PencilSpec.Algorithm.RegionWalk
 import PencilSpec.Algorithm.SpatialRemap
+import PencilSpec.Spec.Collectives
 
 /-!
 # `gather_layout` in `crates/pencil-array/src/collectives.rs`
@@ -534,6 +535,138 @@ theorem truth_flags (a b : Bool) :
     max a.toNat b.toNat = (a || b).toNat ∧ min a.toNat b.toNat = (a && b).toNat := by
   cases a <;> cases b <;> decide
 
+/-! ## Refinement to `PencilSpec.Spec.Collectives` -/
+
+/-- Checked two-stage signed summation satisfies `Spec.Collectives.CheckedSumExactOnSuccess`. -/
+theorem twoStage_refines_checkedSum (bits : ℕ) :
+    PencilSpec.Spec.Collectives.CheckedSumExactOnSuccess (twoStage bits) :=
+  fun _ _ h => twoStage_sound h
+
+/-- `globalAny` agrees with `Spec.Collectives.foldShards` for Boolean disjunction. -/
+theorem globalAny_eq_foldShards (rs : List (List Bool)) :
+    globalAny rs = PencilSpec.Spec.Collectives.foldShards (· || ·) false rs := by
+  have hor : ∀ xs : List Bool, xs.any id = PencilSpec.Spec.Collectives.foldMonoid (· || ·) false xs := by
+    intro xs
+    unfold PencilSpec.Spec.Collectives.foldMonoid
+    suffices h : ∀ acc, (acc || xs.any id) = xs.foldl (· || ·) acc by
+      simpa using h false
+    induction xs with
+    | nil => intro acc; simp
+    | cons x xs ih =>
+        intro acc
+        simp only [List.any_cons, id_eq, List.foldl_cons, ← ih, Bool.or_assoc]
+  rw [PencilSpec.Spec.Collectives.foldShards_eq_foldMonoid (· || ·) false
+    Bool.or_assoc Bool.or_false]
+  rw [← hor rs.flatten]
+  unfold globalAny
+  rw [List.any_flatten]
+
+/-- `globalAll` agrees with `Spec.Collectives.foldShards` for Boolean conjunction. -/
+theorem globalAll_eq_foldShards (rs : List (List Bool)) :
+    globalAll rs = PencilSpec.Spec.Collectives.foldShards (· && ·) true rs := by
+  have hand : ∀ xs : List Bool, xs.all id = PencilSpec.Spec.Collectives.foldMonoid (· && ·) true xs := by
+    intro xs
+    unfold PencilSpec.Spec.Collectives.foldMonoid
+    suffices h : ∀ acc, (acc && xs.all id) = xs.foldl (· && ·) acc by
+      simpa using h true
+    induction xs with
+    | nil => intro acc; simp
+    | cons x xs ih =>
+        intro acc
+        simp only [List.all_cons, id_eq, List.foldl_cons, ← ih, Bool.and_assoc]
+  rw [PencilSpec.Spec.Collectives.foldShards_eq_foldMonoid (· && ·) true
+    Bool.and_assoc Bool.and_true]
+  rw [← hand rs.flatten]
+  unfold globalAll
+  rw [List.all_flatten]
+
+/-- Nonempty `globalMin` agrees with `Spec.Collectives.foldShards min ⊤`. -/
+theorem globalMin_eq_foldShards [LinearOrder α] [OrderTop α] (rs : List (List α))
+    (hne : rs.flatten ≠ []) :
+    globalMin rs = some (PencilSpec.Spec.Collectives.foldShards min ⊤ rs) := by
+  rw [globalMin_some rs hne,
+    PencilSpec.Spec.Collectives.foldShards_eq_foldMonoid min ⊤ min_assoc
+      (fun _ => min_eq_left le_top)]
+  rfl
+
+/-- Nonempty `globalMax` agrees with `Spec.Collectives.foldShards max ⊥`. -/
+theorem globalMax_eq_foldShards [LinearOrder α] [OrderBot α] (rs : List (List α))
+    (hne : rs.flatten ≠ []) :
+    globalMax rs = some (PencilSpec.Spec.Collectives.foldShards max ⊥ rs) := by
+  rw [globalMax_some rs hne,
+    PencilSpec.Spec.Collectives.foldShards_eq_foldMonoid max ⊥ max_assoc
+      (fun _ => max_eq_left bot_le)]
+  rfl
+
 end Reduction
+
+/-! ## Gather refinement to `PencilSpec.Spec.Collectives` -/
+
+namespace Gather
+
+open SpatialRemapRouting
+
+/-- Source storage adapter for `Gather.gather_refines_spec`. -/
+noncomputable def gatherSrcBuf {N M R : ℕ} {α : Type}
+    (p : Pencil N M) (order : RankOrder p R) {extra : ℕ}
+    (src : Gather.Physical p order extra → α) (fallback : α)
+    (c : Fin M → ℕ) (slot : ℕ) : α := by
+  classical
+  exact if hc : p.Valid c then
+    let r := order.symm ⟨c, hc⟩
+    if hlt : slot < extra * localLen p order r then
+      src ⟨r, ⟨slot, hlt⟩⟩
+    else
+      fallback
+  else
+    fallback
+
+/-- Root-gathered output adapter for `Gather.gather_refines_spec`. -/
+noncomputable def gatherOut {N M R : ℕ} {α : Type}
+    (p : Pencil N M) (order : RankOrder p R)
+    (pos : ∀ a, 0 < p.globalShape a) {extra : ℕ}
+    (src : Gather.Physical p order extra → α) (seed : α) (fallback : α)
+    (g : Fin N → ℕ) (e : ℕ) : α := by
+  classical
+  exact if h : (∀ a, g a < p.globalShape a) ∧ e < extra then
+    Gather.unpack p order src seed (Gather.logical p pos extra (⟨g, h.1⟩, ⟨e, h.2⟩))
+  else
+    fallback
+
+theorem gather_refines_spec {N M R : ℕ} {α : Type}
+    (p : Pencil N M) (order : RankOrder p R)
+    (pos : ∀ a, 0 < p.globalShape a) {extra : ℕ}
+    (src : Gather.Physical p order extra → α) (seed : α) (fallback : α) :
+    PencilSpec.Spec.Collectives.GatherPreservesValues
+      p.toPencilDist
+      (fun c g e => e * (p.layout c).localLen + (p.layout c).off g)
+      (gatherSrcBuf p order src fallback)
+      (gatherOut p order pos src seed fallback)
+      extra := by
+  intro g hg c hc e he
+  have howns : p.Owns g c := (Pencil.toPencilDist_owns_iff p c g).mp hc
+  let r : Fin R := order.symm ⟨c, howns.1⟩
+  have hrc : (order r).val = c := by
+    simp [r]
+  have howns_r : p.Owns g (order r).val := hrc.symm ▸ howns
+  have hslot_val :
+      (finProdFinEquiv (⟨e, he⟩, localSlot p order r ⟨⟨g, hg⟩, howns_r⟩)).val =
+        e * (p.layout c).localLen + (p.layout c).off g := by
+    rw [finProdFinEquiv_apply_val, localSlot_index]
+    change (p.layout (order r).val).off g + (p.layout (order r).val).localLen * e = _
+    rw [hrc, Nat.add_comm, Nat.mul_comm]
+  have hlt : e * (p.layout c).localLen + (p.layout c).off g < extra * localLen p order r := by
+    rw [← hslot_val]
+    exact (finProdFinEquiv (⟨e, he⟩, localSlot p order r ⟨⟨g, hg⟩, howns_r⟩)).isLt
+  have hval := Gather.gather_root_value p order pos src seed r ⟨⟨g, hg⟩, howns_r⟩ ⟨e, he⟩
+  have hcond : (∀ a, g a < p.globalShape a) ∧ e < extra := ⟨hg, he⟩
+  unfold gatherOut gatherSrcBuf
+  rw [dite_eq_left hcond, dite_eq_left howns.1, dite_eq_left hlt]
+  rw [hval]
+  congr 1
+  refine Sigma.ext rfl (heq_of_eq (Fin.ext ?_))
+  exact hslot_val
+
+end Gather
 
 end PencilSpec.Algorithm.Collectives

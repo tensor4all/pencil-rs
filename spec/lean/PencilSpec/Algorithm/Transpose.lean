@@ -4,6 +4,7 @@ import Mathlib.Data.Fintype.Card
 import Mathlib.Logic.Equiv.Basic
 import Mathlib.Logic.Function.Basic
 import PencilSpec.Algorithm.ArrayLayout
+import PencilSpec.Spec.Transpose
 
 /-!
 # Value-level transpose correctness: layout arithmetic and the local transpose
@@ -627,5 +628,33 @@ theorem localTranspose_value {N : ℕ} {α : Type} (Ls Ld : Layout N) (hbox : Sa
     simp only [localDstEquiv, Equiv.ofBijective_apply]
     exact hdst.symm
   rw [localTransposeAt, hsymm, hsrc]
+
+/-! ## Refinement to `PencilSpec.Spec.Transpose` -/
+
+/-- `localTransposeAt` refines the first-principles `LocalTransposePreservesValues`
+contract on all valid in-box `(g, e)` points. -/
+theorem localTranspose_refines_spec {N : ℕ} {α : Type} (Ls Ld : Layout N) (hbox : SameBox Ls Ld)
+    (extra : ℕ) (src : ℕ → α) (fallback : α) :
+    PencilSpec.Spec.Transpose.LocalTransposePreservesValues
+      (Point := { p : (Fin N → ℕ) × ℕ // Ls.inBox p.1 ∧ p.2 < extra })
+      (fun p => p.1.2 * Ls.localLen + Ls.off p.1.1)
+      (fun p => p.1.2 * Ld.localLen + Ld.off p.1.1)
+      src
+      (fun slot =>
+        if h : slot < Ld.localLen * extra then
+          localTransposeAt Ls Ld hbox extra src ⟨slot, h⟩
+        else
+          fallback) := by
+  rintro ⟨⟨g, e⟩, hg, he⟩
+  have hgD : Ld.inBox g := (hbox.inBox_iff g).mp hg
+  have hoff : Ld.off g < Ld.localLen := Layout.off_lt_localLen Ld g hgD
+  have hlt : e * Ld.localLen + Ld.off g < Ld.localLen * extra := by
+    calc e * Ld.localLen + Ld.off g
+        < e * Ld.localLen + Ld.localLen := Nat.add_lt_add_left hoff _
+      _ = (e + 1) * Ld.localLen := (Nat.succ_mul _ _).symm
+      _ ≤ extra * Ld.localLen := Nat.mul_le_mul_right _ (Nat.succ_le_of_lt he)
+      _ = Ld.localLen * extra := Nat.mul_comm _ _
+  simp only [hlt, ↓reduceDIte]
+  exact localTranspose_value Ls Ld hbox extra src g e hg he hlt
 
 end PencilSpec.Algorithm.Transpose

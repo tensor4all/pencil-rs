@@ -1,6 +1,7 @@
 import Mathlib.Algebra.BigOperators.Group.Finset.Basic
 import Mathlib.Data.List.Forall2
 import Mathlib.Data.Nat.Find
+import PencilSpec.Spec.Distribution
 
 /-!
 # Spatial layout contracts of `pencil-array`
@@ -312,5 +313,73 @@ theorem transpose_total_conservation (length p₁ p₂ : ℕ) (hp₁ : 0 < p₁)
     Finset.sum_congr rfl (fun c₁ hc₁ =>
       transpose_send_sum length p₁ p₂ c₁ hp₁ hp₂ (Finset.mem_range.mp hc₁))]
   exact partition_sum_lengths length p₁ hp₁
+
+/-! ## Refinement to `PencilSpec.Spec.Distribution` -/
+
+/-- The floor-rule partition instantiates the abstract `Spec.Distribution.Partition1D`
+contract. -/
+def floorPartition1D (length parts : ℕ) (hparts : 0 < parts) :
+    PencilSpec.Spec.Distribution.Partition1D length parts where
+  lo := partStart length parts
+  hi := partEnd length parts
+  lo_le_hi c _ := partStart_le_partEnd length parts c
+  hi_le_length c hc := partEnd_le_length length parts c hparts hc
+  unique_owner i hi := partition_unique_owner length parts i hparts hi
+
+private theorem partLen_bounds (length parts c : ℕ) (hparts : 0 < parts) :
+    length / parts ≤ partLen length parts c ∧ partLen length parts c ≤ length / parts + 1 := by
+  unfold partLen partEnd partStart
+  have hdiv : length = parts * (length / parts) + length % parts := (Nat.div_add_mod length parts).symm
+  have hmod : length % parts < parts := Nat.mod_lt length hparts
+  have hlo : (length * c) / parts = (length / parts) * c + ((length % parts) * c) / parts := by
+    conv_lhs => rw [hdiv, Nat.add_mul, Nat.mul_assoc]
+    rw [Nat.mul_add_div hparts]
+  have hhi : (length * (c + 1)) / parts =
+      (length / parts) * (c + 1) + ((length % parts) * (c + 1)) / parts := by
+    conv_lhs => rw [hdiv, Nat.add_mul, Nat.mul_assoc]
+    rw [Nat.mul_add_div hparts]
+  have hstep_lo : ((length % parts) * c) / parts ≤ ((length % parts) * (c + 1)) / parts :=
+    Nat.div_le_div_right (Nat.mul_le_mul_left _ (Nat.le_succ c))
+  have hstep_hi : ((length % parts) * (c + 1)) / parts ≤ ((length % parts) * c) / parts + 1 := by
+    have hlt : (length % parts) * (c + 1) < (length % parts) * c + parts := by
+      rw [Nat.mul_add, Nat.mul_one]
+      exact Nat.add_lt_add_left hmod _
+    have hle : ((length % parts) * (c + 1)) / parts ≤ ((length % parts) * c + parts) / parts :=
+      Nat.div_le_div_right (Nat.le_of_lt hlt)
+    rwa [Nat.add_div_right _ hparts] at hle
+  have hmul : (length / parts) * (c + 1) = (length / parts) * c + length / parts := by
+    rw [Nat.mul_add, Nat.mul_one]
+  rw [hlo, hhi, hmul]
+  generalize length / parts = q
+  generalize (length % parts * c) / parts = b at hstep_lo hstep_hi ⊢
+  generalize (length % parts * (c + 1)) / parts = d at hstep_lo hstep_hi ⊢
+  omega
+
+/-- The floor-rule partition additionally satisfies the optional `Balanced`
+property (`|len c₁ - len c₂| ≤ 1`). -/
+theorem floorPartition1D_balanced (length parts : ℕ) (hparts : 0 < parts) :
+    (floorPartition1D length parts hparts).Balanced := by
+  intro c₁ _ c₂ _
+  have h₁ := partLen_bounds length parts c₁ hparts
+  have h₂ := partLen_bounds length parts c₂ hparts
+  change partLen length parts c₁ ≤ partLen length parts c₂ + 1
+  omega
+
+/-- The floor-rule partition satisfies the concrete public floor-rule contract. -/
+theorem floorPartition1D_public (length parts : ℕ) :
+    PencilSpec.Spec.Distribution.PublicFloorRule length parts
+      (partStart length parts) (partEnd length parts) := by
+  intro c _
+  exact ⟨rfl, rfl⟩
+
+/-- `colMajorOffset` satisfies the concrete public column-major storage contract. -/
+theorem colMajorOffset_public (shape : List ℕ) :
+    PencilSpec.Spec.Distribution.PublicColMajorContract shape (colMajorOffset shape) := by
+  intro coords h
+  induction h with
+  | nil => rfl
+  | cons _ _ ih =>
+      simp only [colMajorOffset, List.zipWith_cons_cons, List.foldr_cons]
+      rw [ih]
 
 end PencilSpec.Algorithm.ArrayLayout

@@ -1,5 +1,10 @@
 import PencilSpec.Spec.Fft
 import PencilSpec.Spec.R2cNd
+import PencilSpec.Spec.Distribution
+import PencilSpec.Spec.Remap
+import PencilSpec.Spec.Transpose
+import PencilSpec.Spec.Collectives
+import PencilSpec.Spec.FftApi
 import PencilSpec.Algorithm.ArrayLayout
 import PencilSpec.Algorithm.SpatialRemap
 import PencilSpec.Algorithm.Transpose
