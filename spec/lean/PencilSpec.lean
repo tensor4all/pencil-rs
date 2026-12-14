@@ -1,3 +1,4 @@
+import PencilSpec.Spec.Protocol
 import PencilSpec.Spec.Fft
 import PencilSpec.Spec.R2cNd
 import PencilSpec.Spec.Distribution
