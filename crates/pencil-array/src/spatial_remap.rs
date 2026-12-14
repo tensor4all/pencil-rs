@@ -22,8 +22,11 @@ use crate::{
     checked_partition::{
         CheckedPartition, CheckedPartitionMut, DatatypePartition, DatatypePartitionMut,
     },
-    geometry::{column_major_offset, partition_range},
+    geometry::column_major_offset,
     preflight::{WORD_CHUNK, agree_header, agree_preflight, agree_words},
+    scalar_kernel::{
+        AffineKernelError, affine_coordinate_axis, partition_owner as kernel_partition_owner,
+    },
 };
 
 const DESCRIPTOR_SCHEMA: u64 = 2;
@@ -778,22 +781,14 @@ fn affine_coordinate<const N: usize>(
 ) -> Result<[usize; N], SpatialRemapError> {
     let mut source = [0usize; N];
     for axis in 0..N {
-        let extent = i128::try_from(shape[axis]).map_err(|_| SpatialRemapError::SizeOverflow)?;
-        if extent <= 0 || (signs[axis] != -1 && signs[axis] != 1) {
-            return Err(SpatialRemapError::StructuralInconsistency);
-        }
-        let destination =
-            i128::try_from(destination[axis]).map_err(|_| SpatialRemapError::SizeOverflow)?;
-        let signed = if signs[axis] == 1 {
-            destination
-        } else {
-            -destination
-        };
-        let translated = signed
-            .checked_add(offsets[axis].rem_euclid(extent))
-            .ok_or(SpatialRemapError::SizeOverflow)?;
-        source[axis] = usize::try_from(translated.rem_euclid(extent))
-            .map_err(|_| SpatialRemapError::SizeOverflow)?;
+        source[axis] =
+            affine_coordinate_axis(destination[axis], shape[axis], signs[axis], offsets[axis])
+                .map_err(|err| match err {
+                    AffineKernelError::InvalidExtent | AffineKernelError::InvalidSign => {
+                        SpatialRemapError::StructuralInconsistency
+                    }
+                    AffineKernelError::SizeOverflow => SpatialRemapError::SizeOverflow,
+                })?;
     }
     Ok(source)
 }
@@ -820,24 +815,8 @@ fn owner_rank<const N: usize, const M: usize>(
 }
 
 fn partition_owner(index: usize, extent: usize, parts: usize) -> Result<usize, SpatialRemapError> {
-    if extent == 0 || index >= extent || parts == 0 {
-        return Err(SpatialRemapError::StructuralInconsistency);
-    }
-    let mut low = 0usize;
-    let mut high = parts;
-    while low < high {
-        let middle = low + (high - low) / 2;
-        let range = partition_range(extent, parts, middle)
-            .map_err(|_| SpatialRemapError::StructuralInconsistency)?;
-        if index < range.start {
-            high = middle;
-        } else if index >= range.end {
-            low = middle + 1;
-        } else {
-            return Ok(middle);
-        }
-    }
-    Err(SpatialRemapError::StructuralInconsistency)
+    kernel_partition_owner(index, extent, parts)
+        .map_err(|_| SpatialRemapError::StructuralInconsistency)
 }
 
 fn prefix_displacements(

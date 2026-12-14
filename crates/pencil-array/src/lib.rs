@@ -326,6 +326,7 @@ mod preflight;
 #[cfg(test)]
 #[path = "tests/protocol.rs"]
 mod protocol_tests;
+mod scalar_kernel;
 mod spatial_remap;
 mod topology;
 mod transpose;
