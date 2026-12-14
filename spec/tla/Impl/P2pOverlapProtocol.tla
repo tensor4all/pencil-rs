@@ -353,7 +353,7 @@ AbsCbDone ==
     [r \in Ranks |-> cbOutcome[r] # "None"]
 
 AbsSendWaitStarted ==
-    [r \in Ranks |-> completedSend[r] # {}]
+    [r \in Ranks |-> (r \in SendRanks /\ pc[r] = "WaitSends") \/ completedSend[r] # {}]
 
 AbsSendDone ==
     [r \in Ranks |->

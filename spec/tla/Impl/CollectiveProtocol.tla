@@ -55,9 +55,9 @@ Cases(a) == {[at |-> "none", bad |-> {}]} \cup
             => f.bad # Ranks)}
 
 VARIABLES api, fault, root, nonempty, batches, pc, outcome, round, rejected,
-          packed, wrote, duplicated, seedSent, payloads, cursor, incoming
+          packed, wrote, writes, duplicated, seedSent, payloads, cursor, incoming
 vars == <<api, fault, root, nonempty, batches, pc, outcome, round, rejected,
-          packed, wrote, duplicated, seedSent, payloads, cursor, incoming>>
+          packed, wrote, writes, duplicated, seedSent, payloads, cursor, incoming>>
 Inputs == <<api, fault, root, nonempty, batches>>
 
 \* The row index is the destination rank requesting data from a source.
@@ -89,7 +89,7 @@ Scenario == CASE Suite = "gather" ->
                    /\ root = 0 /\ nonempty = {} /\ batches = 1
 Init == /\ Scenario
         /\ pc = Uniform(1) /\ outcome = Uniform("pending") /\ round = 1
-        /\ rejected = FALSE /\ packed = {} /\ wrote = FALSE /\ duplicated = FALSE
+        /\ rejected = FALSE /\ packed = {} /\ wrote = FALSE /\ writes = 0 /\ duplicated = FALSE
         /\ seedSent = FALSE /\ payloads = {} /\ cursor = 0
         /\ incoming = IF api[0] = "apply" THEN Transpose ELSE Uniform(Uniform(0))
 
@@ -124,7 +124,7 @@ Expected(d,s) == IF Phase = "indices" THEN incoming[d][s] ELSE Requests(d,s) * b
 
 Pack(r) == /\ AtCollective(r) /\ Observe(r).phase = "values" /\ r \notin packed
            /\ packed' = packed \cup {r}
-           /\ UNCHANGED <<Inputs, pc, outcome, round, rejected, wrote, duplicated,
+           /\ UNCHANGED <<Inputs, pc, outcome, round, rejected, wrote, writes, duplicated,
                           seedSent, payloads, cursor, incoming>>
 
 Join == /\ AllWaiting /\ SameWire
@@ -139,6 +139,7 @@ Join == /\ AllWaiting /\ SameWire
         /\ incoming' = IF Phase = "counts" THEN Transpose ELSE incoming
         /\ duplicated' = (duplicated \/ Phase = "duplicate")
         /\ wrote' = (wrote \/ (Phase = "values" /\ batches > 0))
+        /\ writes' = IF Phase = "values" /\ batches > 0 THEN writes + 1 ELSE writes
         /\ UNCHANGED <<Inputs, round, packed, seedSent, payloads, cursor>>
 
 \* Synchronous sends finish only with the matching receive. The root receives
@@ -149,7 +150,7 @@ Receive(r) == IF NeedSeed /\ ~seedSent THEN <<"dup",First,root,"seed",1>>
               ELSE <<"dup",r,root,"payload",Count(r)>>
 Seed == /\ duplicated /\ NeedSeed /\ ~seedSent /\ Send(First) = Receive(First)
         /\ seedSent' = TRUE
-        /\ UNCHANGED <<Inputs, pc, outcome, round, rejected, packed, wrote,
+        /\ UNCHANGED <<Inputs, pc, outcome, round, rejected, packed, wrote, writes,
                        duplicated, payloads, cursor, incoming>>
 Block == /\ duplicated /\ (NeedSeed => seedSent) /\ cursor < P
          /\ cursor = root \/ (cursor # root /\ Send(cursor) = Receive(cursor))
@@ -158,13 +159,14 @@ Block == /\ duplicated /\ (NeedSeed => seedSent) /\ cursor < P
                                        ![root] = IF cursor + 1 = P THEN "ok" ELSE @]
          /\ cursor' = cursor + 1
          /\ wrote' = (wrote \/ Count(cursor) > 0)
+         /\ writes' = IF Count(cursor) > 0 THEN writes + 1 ELSE writes
          /\ UNCHANGED <<Inputs, pc, round, rejected, packed, duplicated, seedSent, incoming>>
 
 \* The next call on the same communicator after a rejected mixed header uses
 \* a checked integer sum so that its last exchange is an Allgather.
 Retry == /\ Done /\ Mixed /\ round = 1
          /\ round' = 2 /\ pc' = Uniform(1) /\ outcome' = Uniform("pending") /\ rejected' = FALSE
-         /\ UNCHANGED <<Inputs, packed, wrote, duplicated, seedSent, payloads, cursor, incoming>>
+         /\ UNCHANGED <<Inputs, packed, wrote, writes, duplicated, seedSent, payloads, cursor, incoming>>
 Finished == Done /\ (~Mixed \/ round = 2)
 Next == Join \/ (\E r \in Ranks : Pack(r)) \/ Seed \/ Block \/ Retry \/ (Finished /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
@@ -205,6 +207,9 @@ AbsPreflightDone ==
     \/ (Current(0) = "apply" /\ \A r \in Ranks : pc[r] >= Len(Trace(r)))
     \/ (Current(0) \in {"prepare", "sum"} /\ \A r \in Ranks : pc[r] > Len(Trace(r)))
 
+AbsPayloadActive ==
+    duplicated \/ packed # {} \/ wrote \/ writes > 0 \/ payloads # {} \/ seedSent
+
 AbsWorkDone ==
     [r \in Ranks |->
         IF rejected THEN FALSE
@@ -226,13 +231,14 @@ AbsRankOutcome ==
 
 Contract ==
     INSTANCE CollectiveOperationContract WITH
-        Ranks          <- Ranks,
-        callEpoch      <- round,
-        preflightDone  <- AbsPreflightDone,
-        rejected       <- rejected,
-        workDone       <- AbsWorkDone,
-        payloadWritten <- wrote,
-        rankOutcome    <- AbsRankOutcome
+        Ranks         <- Ranks,
+        callEpoch     <- round,
+        preflightDone <- AbsPreflightDone,
+        rejected      <- rejected,
+        payloadActive <- AbsPayloadActive,
+        workDone      <- AbsWorkDone,
+        writeCount    <- writes,
+        rankOutcome   <- AbsRankOutcome
 
 AbstractSpec == Contract!Spec
 

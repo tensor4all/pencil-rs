@@ -10,11 +10,11 @@ with the user-visible API contracts of `crates/pencil-fft`:
 - **Axis resolution** (`resolveAxis`, `resolveAxes`): empty selects `0 ..< N`
   in ascending order, negative indices count from `N`, out-of-range and
   duplicate axes are rejected, and extra axes are never selected.
-- **Real-plan shape and parity** (`halfSpectrumLen`, `RealPlanShapeValid`):
-  in `rfftn` / `irfftn` the real axis is the last listed axis, the half-spectrum
-  extent is `n / 2 + 1`, `rfftn` requires `shape = none`, and `irfftn` requires
-  an explicit positive real length `n` because `2k` and `2k + 1` share the same
-  half-spectrum length (`halfSpectrum_ambiguous`).
+- **Real-plan shape and parity** (`halfSpectrumLen`, `RfftnRequestValid`,
+  `IrfftnRequestValid`): in `rfftn` / `irfftn` the real axis is the last listed
+  axis, the half-spectrum extent is `n / 2 + 1`, `rfftn` requires `shape = none`,
+  and `irfftn` requires an explicit positive real length `n` because `2k` and
+  `2k + 1` share the same half-spectrum length (`halfSpectrum_ambiguous`).
 - **Normalization** (`FftNorm`, `R2rNorm`): `FftNorm` forward and backward
   scaling factors multiply to `1 / L` (canceling the unnormalized `L * x` of
   `Spec.Fft` and `Spec.R2cNd`), whereas `R2rNorm.none` scales by `1` and

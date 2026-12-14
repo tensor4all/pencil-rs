@@ -9,8 +9,8 @@ echo "Building PencilSpec..."
 BUILD_LOG="$(mktemp "${TMPDIR:-/tmp}/pencil-lean-build.XXXXXX")"
 trap 'rm -f -- "$BUILD_LOG"' EXIT
 lake build 2>&1 | tee "$BUILD_LOG"
-if grep -Fq "declaration uses 'sorry'" "$BUILD_LOG"; then
-  echo "error: Lean build reported 'declaration uses sorry'" >&2
+if grep -Eq "declaration uses ['\`]sorry['\`]" "$BUILD_LOG"; then
+  echo "error: Lean build reported declaration uses sorry" >&2
   exit 1
 fi
 
@@ -51,7 +51,28 @@ open Lean
   let mut layers : Std.HashMap Name Nat := {}
   let mut importsByModule : Std.HashMap Name (Array Name) := {}
 
-  for (modName, modData) in env.header.moduleNames.zip env.header.moduleData do
+  let isAutoAuxSuffix (s : String) : Bool :=
+    s == "eq_def" || s == "congr_simp" || s == "splitter" ||
+    s == "else_eq" || s == "_arg_pusher" || s == "_sunfold" ||
+    s.startsWith "eq_" || s.startsWith "congr_eq_" ||
+    s.startsWith "match_" || s.startsWith "_sparseCasesOn_"
+
+  let stripAutoAuxBase (n : Name) : Option Name :=
+    let rec go (cur : Name) (strippedAny : Bool) : Option Name :=
+      match cur with
+      | .str parent seg =>
+        if isAutoAuxSuffix seg then
+          go parent true
+        else if strippedAny then
+          some cur
+        else
+          none
+      | _ => none
+    go n false
+
+  for modIdx in [:env.header.moduleNames.size] do
+    let modName := env.header.moduleNames[modIdx]!
+    let modData := env.header.moduleData[modIdx]!
     if modName == `PencilSpec || (`PencilSpec).isPrefixOf modName then
       audited := audited.insert ("/".intercalate (modName.components.map Name.toString) ++ ".lean")
       let components := modName.toString.splitOn "."
@@ -67,18 +88,18 @@ open Lean
         else
           throwError "out-of-layer Lean module namespace: {modName}"
       importsByModule := importsByModule.insert modName (modData.imports.map (·.module))
-      let importedMods : Std.HashSet Name :=
-        Std.HashSet.ofList (modData.imports.map (·.module) |>.toList)
       for info in modData.constants do
         let name := info.name
         let userName := Lean.privateToUserName name
         let underSelf := modName.isPrefixOf userName
-        let isLeanAutoAux :=
-          userName.isInternalDetail ||
-          ((userName.toString.endsWith ".eq_def" || userName.toString.endsWith ".congr_simp" ||
-            userName.toString.endsWith ".splitter" || userName.toString.contains ".congr_eq_") &&
-           importedMods.toList.any (fun im => (`PencilSpec).isPrefixOf im && im.isPrefixOf userName))
-        if !underSelf && !isLeanAutoAux then
+        let isValidImportedAux :=
+          match stripAutoAuxBase userName with
+          | some base =>
+            match env.getModuleIdxFor? base with
+            | some baseIdx => baseIdx != modIdx
+            | none => false
+          | none => false
+        if !underSelf && !isValidImportedAux then
           throwError "declaration outside module namespace in {modName}: {userName}"
         if let .axiomInfo _ := info then
           throwError "custom axiom in {modName}: {name}"

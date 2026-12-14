@@ -23,9 +23,6 @@ IMPL_DIR="$ROOT_DIR/Impl"
 
 cd "$ROOT_DIR"
 
-python3 -B "$ROOT_DIR/audit_tla_layers.py" --self-test
-python3 -B "$ROOT_DIR/audit_tla_layers.py" "$ROOT_DIR"
-
 # Format: config:impl_module:expected_spec_contract
 checks=(
   'CollectiveCrossApi3Ranks.cfg:CollectiveProtocol.tla:CollectiveOperationContract.tla'
@@ -37,6 +34,14 @@ checks=(
   'P2pOverlap3RanksSkipSelf.cfg:P2pOverlapProtocol.tla:P2pTransposeContract.tla'
   'P2pOverlap3RanksSparse.cfg:P2pOverlapProtocol.tla:P2pTransposeContract.tla'
 )
+
+audit_check_args=()
+for entry in "${checks[@]}"; do
+  audit_check_args+=(--check "$entry")
+done
+
+python3 -B "$ROOT_DIR/audit_tla_layers.py" --self-test --jar "$TLA2TOOLS_JAR"
+python3 -B "$ROOT_DIR/audit_tla_layers.py" --jar "$TLA2TOOLS_JAR" "${audit_check_args[@]}" "$ROOT_DIR"
 
 fail() { echo "error: $*" >&2; exit 1; }
 
@@ -96,6 +101,7 @@ for cfg in "${cfgs[@]}"; do
   (
     cd "$IMPL_DIR"
     java -XX:+UseParallelGC \
+      -Djava.io.tmpdir="$WORK_DIR" \
       -DTLA-Library="$SPEC_DIR:$ALGO_DIR:$IMPL_DIR" \
       -cp "$TLA2TOOLS_JAR" tlc2.TLC \
       -cleanup -metadir "$WORK_DIR/meta_${cfg%.cfg}" -workers auto \
@@ -104,6 +110,8 @@ for cfg in "${cfgs[@]}"; do
   reject_bad_tlc_diagnostics "$cfg" "$log"
   grep -Fq "Model checking completed. No error has been found." "$log" ||
     fail "$cfg did not report clean completion"
+  grep -Eq "Finished computing initial states: [1-9][0-9]* " "$log" ||
+    fail "$cfg explored zero initial states (vacuous configuration)"
   grep -Fq "Parsing file $SPEC_DIR/$contract" "$log" ||
     fail "$cfg did not load expected contract $SPEC_DIR/$contract"
 done
@@ -122,6 +130,7 @@ run_reachability_witness() {
   (
     cd "$case_dir"
     java -XX:+UseParallelGC \
+      -Djava.io.tmpdir="$WORK_DIR" \
       -DTLA-Library="$SPEC_DIR:$ALGO_DIR:$case_dir" \
       -cp "$TLA2TOOLS_JAR" tlc2.TLC \
       -cleanup -metadir "$WORK_DIR/meta_w_$name" -workers auto \
@@ -170,6 +179,7 @@ run_refinement_mutation() {
   (
     cd "$case_dir"
     java -XX:+UseParallelGC \
+      -Djava.io.tmpdir="$WORK_DIR" \
       -DTLA-Library="$SPEC_DIR:$ALGO_DIR:$case_dir" \
       -cp "$TLA2TOOLS_JAR" tlc2.TLC \
       -cleanup -metadir "$WORK_DIR/meta_m_$name" -workers auto \
@@ -208,6 +218,19 @@ assert old in s, "M1 anchor not found"
 p.write_text(s.replace(old, new, 1))
 '
 
+run_refinement_mutation "M1b_collective_pack_on_reject" \
+  "CollectiveProtocol.tla" "CollectiveOperationContract.tla" \
+  $'SPECIFICATION Spec\nCONSTANTS\n  P = 3\n  Suite = "cross"\nPROPERTIES\n  AbstractSpec' \
+'import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+s = p.read_text()
+old = "/\\ UNCHANGED <<Inputs, round, packed, seedSent, payloads, cursor>>"
+new = "/\\ packed'\'' = IF (\\E r \\in Ranks : Failed(r)) THEN {0} ELSE packed\n        /\\ UNCHANGED <<Inputs, round, seedSent, payloads, cursor>>"
+assert old in s, "M1b anchor not found"
+p.write_text(s.replace(old, new, 1))
+'
+
 run_refinement_mutation "M2_collective_split_outcome" \
   "CollectiveProtocol.tla" "CollectiveOperationContract.tla" \
   $'SPECIFICATION Spec\nCONSTANTS\n  P = 3\n  Suite = "cross"\nPROPERTIES\n  AbstractSpec' \
@@ -234,15 +257,16 @@ assert old in s, "M3 anchor not found"
 p.write_text(s.replace(old, new, 1))
 '
 
-run_refinement_mutation "M4_collective_write_after_return" \
+run_refinement_mutation "M4_collective_rewrite_after_return" \
   "CollectiveProtocol.tla" "CollectiveOperationContract.tla" \
   $'SPECIFICATION Spec\nCONSTANTS\n  P = 3\n  Suite = "gather"\nPROPERTIES\n  AbstractSpec' \
 'import sys
 from pathlib import Path
 p = Path(sys.argv[1])
 s = p.read_text()
+# Trigger a repeat write even when wrote is ALREADY TRUE after all ranks returned.
 old = "(Finished /\\ UNCHANGED vars)"
-new = "(Finished /\\ ((~rejected /\\ ~wrote /\\ wrote'\'' = TRUE /\\ UNCHANGED <<Inputs, pc, outcome, round, rejected, packed, duplicated, seedSent, payloads, cursor, incoming>>) \\/ UNCHANGED vars))"
+new = "(Finished /\\ ((~rejected /\\ wrote /\\ writes'\'' = writes + 1 /\\ UNCHANGED <<Inputs, pc, outcome, round, rejected, packed, wrote, duplicated, seedSent, payloads, cursor, incoming>>) \\/ UNCHANGED vars))"
 assert old in s, "M4 anchor not found"
 p.write_text(s.replace(old, new, 1))
 '
@@ -285,23 +309,48 @@ run_refinement_mutation "M7_p2p_send_wait_before_callback" \
 from pathlib import Path
 p = Path(sys.argv[1])
 s = p.read_text()
-# Route WaitRecvs -> WaitSends -> RunCallback -> EnterStatusBarrier
-old1 = """       ELSE
-           /\\ pc'\'' = [pc EXCEPT ![r] = "RunCallback"]
-           /\\ UNCHANGED completedRecv"""
-new1 = """       ELSE
-           /\\ pc'\'' = [pc EXCEPT ![r] = "WaitSends"]
-           /\\ UNCHANGED completedRecv"""
-old2 = """       ELSE
-           /\\ pc'\'' = [pc EXCEPT ![r] = "EnterStatusBarrier"]
-           /\\ UNCHANGED completedSend"""
-new2 = """       ELSE
-           /\\ pc'\'' = [pc EXCEPT ![r] = "RunCallback"]
-           /\\ UNCHANGED completedSend"""
-old3 = """    /\\ pc'\'' = [pc EXCEPT ![r] = "WaitSends"]"""
-new3 = """    /\\ pc'\'' = [pc EXCEPT ![r] = "EnterStatusBarrier"]"""
-assert old1 in s and old2 in s and old3 in s, "M7 anchors not found"
-s = s.replace(old1, new1, 1).replace(old2, new2, 1).replace(old3, new3, 1)
+# Accurately route WaitRecvs -> WaitSends -> RunCallback -> EnterStatusBarrier
+# by mutating each action body at its own anchor so replacements cannot collide.
+def replace_in_action(text, anchor, old, new):
+    i = text.index(anchor)
+    j = text.index(old, i)
+    return text[:j] + new + text[j + len(old):]
+
+s = replace_in_action(s, "RunCallback(r) ==",
+    "/\\ pc'\'' = [pc EXCEPT ![r] = \"WaitSends\"]",
+    "/\\ pc'\'' = [pc EXCEPT ![r] = \"EnterStatusBarrier\"]")
+s = replace_in_action(s, "WaitNextRecv(r) ==",
+    "/\\ pc'\'' = [pc EXCEPT ![r] = \"RunCallback\"]",
+    "/\\ pc'\'' = [pc EXCEPT ![r] = \"WaitSends\"]")
+s = replace_in_action(s, "WaitNextSend(r) ==",
+    "/\\ pc'\'' = [pc EXCEPT ![r] = \"EnterStatusBarrier\"]",
+    "/\\ pc'\'' = [pc EXCEPT ![r] = \"RunCallback\"]")
+p.write_text(s)
+'
+
+run_refinement_mutation "M7b_p2p_enter_wait_sends_before_callback" \
+  "P2pOverlapProtocol.tla" "P2pTransposeContract.tla" \
+  $'SPECIFICATION Spec\nCONSTANTS\n  Ranks = {0, 1, 2}\n  SkipSelf = FALSE\n  EmptyPairs = {}\nPROPERTIES\n  AbstractSpec' \
+'import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+s = p.read_text()
+# Enter WaitSends before callback, then immediately jump to RunCallback without
+# completing any send. Must still violate AbstractSpec at entry to WaitSends.
+def replace_in_action(text, anchor, old, new):
+    i = text.index(anchor)
+    j = text.index(old, i)
+    return text[:j] + new + text[j + len(old):]
+
+s = replace_in_action(s, "WaitNextRecv(r) ==",
+    "/\\ pc'\'' = [pc EXCEPT ![r] = \"RunCallback\"]",
+    "/\\ pc'\'' = [pc EXCEPT ![r] = \"WaitSends\"]")
+s = replace_in_action(s, "WaitNextSend(r) ==",
+    "IF rem # {} THEN",
+    "IF rem # {} /\\ cbOutcome[r] # \"None\" THEN")
+s = replace_in_action(s, "WaitNextSend(r) ==",
+    "/\\ pc'\'' = [pc EXCEPT ![r] = \"EnterStatusBarrier\"]",
+    "/\\ pc'\'' = [pc EXCEPT ![r] = IF cbOutcome[r] = \"None\" THEN \"RunCallback\" ELSE \"EnterStatusBarrier\"]")
 p.write_text(s)
 '
 
@@ -344,4 +393,4 @@ assert old in s, "M9 anchor not found"
 p.write_text(s.replace(old, new, 1))
 '
 
-echo "Verified ${#cfgs[@]} positive TLC configs (with AbstractSpec refinement), 4 reachability witnesses (exit 12), and 9 AbstractSpec refinement mutations (exit 13)."
+echo "Verified ${#cfgs[@]} positive TLC configs (with AbstractSpec refinement), 4 reachability witnesses (exit 12), and 11 AbstractSpec refinement mutations (exit 13)."

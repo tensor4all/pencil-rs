@@ -342,7 +342,7 @@ open Lean in
 end SpecSoundnessTests
 LEAN
 
-if grep -Fq "declaration uses 'sorry'" "$SOUNDNESS_LOG"; then
-  echo "error: test_spec_soundness.sh detected 'declaration uses sorry'" >&2
+if grep -Eq "declaration uses ['\`]sorry['\`]" "$SOUNDNESS_LOG"; then
+  echo "error: test_spec_soundness.sh detected declaration uses sorry" >&2
   exit 1
 fi

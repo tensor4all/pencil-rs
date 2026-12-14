@@ -169,3 +169,51 @@ end PencilSpec.Impl.AnonSorry
 LEAN
 printf '\nimport PencilSpec.Impl.AnonSorry\n' >> "$case_dir/PencilSpec.lean"
 expect_rejected anonymous_example_sorry "$case_dir" "forbidden 'sorry' or 'admit'"
+
+# 11. Underscore-prefixed declaration outside module namespace (`Rogue._escaped`) must be rejected.
+case_dir=$(new_case underscore_outside_namespace)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/UnderscoreEscape.lean" <<'LEAN'
+namespace PencilSpec.Impl.UnderscoreEscape
+end PencilSpec.Impl.UnderscoreEscape
+def Rogue._escaped : Nat := 0
+LEAN
+printf '\nimport PencilSpec.Impl.UnderscoreEscape\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected underscore_outside_namespace "$case_dir" \
+  'declaration outside module namespace in PencilSpec.Impl.UnderscoreEscape:' 'Rogue._escaped'
+
+# 12. Forged `.eq_def` under an imported namespace (`PencilSpec.Spec.Fft.injected.eq_def`) must be rejected.
+case_dir=$(new_case fake_imported_eq_def)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/FakeEqDef.lean" <<'LEAN'
+import PencilSpec.Spec.Fft
+namespace PencilSpec.Impl.FakeEqDef
+end PencilSpec.Impl.FakeEqDef
+def PencilSpec.Spec.Fft.injected.eq_def : Nat := 0
+LEAN
+printf '\nimport PencilSpec.Impl.FakeEqDef\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected fake_imported_eq_def "$case_dir" \
+  'declaration outside module namespace in PencilSpec.Impl.FakeEqDef:' 'PencilSpec.Spec.Fft.injected.eq_def'
+
+# 13. Anonymous `sorry` inside an interpolated string `s!"..."` must be rejected.
+case_dir=$(new_case interpolated_sorry)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/InterpSorry.lean" <<'LEAN'
+namespace PencilSpec.Impl.InterpSorry
+example : String := s!"{(sorry : Nat)}"
+end PencilSpec.Impl.InterpSorry
+LEAN
+printf '\nimport PencilSpec.Impl.InterpSorry\n' >> "$case_dir/PencilSpec.lean"
+expect_rejected interpolated_sorry "$case_dir" "forbidden 'sorry' or 'admit'"
+
+# 14. Build-warning backtick-sorry check catches anonymous `example` even without audit_layers.py.
+case_dir=$(new_case build_warning_sorry)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/WarnSorry.lean" <<'LEAN'
+namespace PencilSpec.Impl.WarnSorry
+example : False := sorry
+end PencilSpec.Impl.WarnSorry
+LEAN
+printf '\nimport PencilSpec.Impl.WarnSorry\n' >> "$case_dir/PencilSpec.lean"
+printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' > "$case_dir/audit_layers.py"
+expect_rejected build_warning_sorry "$case_dir" "Lean build reported declaration uses sorry"

@@ -34,7 +34,7 @@ VARIABLES
     recvDone,        \* [Ranks -> BOOLEAN]: rank's incoming payload is complete
     cbDone,          \* [Ranks -> BOOLEAN]: rank's callback has completed
     cbResult,        \* [Ranks -> {"None", "Ok", "Err", "Panic"}]
-    sendWaitStarted, \* [Ranks -> BOOLEAN]: rank completed at least one outgoing send
+    sendWaitStarted, \* [Ranks -> BOOLEAN]: rank entered send-wait or completed a send
     sendDone,        \* [Ranks -> BOOLEAN]: all outgoing sends for rank completed
     returned,        \* [Ranks -> BOOLEAN]: rank reached terminal return state
     finalOutcome     \* [Ranks -> Outcomes]
@@ -101,9 +101,11 @@ MarkRecvDone(r) ==
            sendWaitStarted, sendDone, returned, finalOutcome
        >>
 
-\* Rank r runs its callback only after recvDone[r].
-\* Ranks without outgoing sends (r \notin SendRanks) complete sendDone[r]
-\* immediately without waiting; ranks in SendRanks MUST NOT complete sends here.
+\* Rank r runs its callback only after recvDone[r] and strictly before
+\* entering send-wait (`~sendWaitStarted[r]`).
+\* Ranks in SendRanks enter send-wait (`sendWaitStarted'[r] = TRUE`) upon
+\* callback completion; ranks without outgoing sends complete `sendDone'[r]`
+\* immediately without waiting.
 FinishCallback(r) ==
     /\ AllPreflightOk /\ AllReserveOk
     /\ recvDone[r]
@@ -114,25 +116,29 @@ FinishCallback(r) ==
     /\ \E o \in {"Ok", "Err", "Panic"} :
            cbResult' = [cbResult EXCEPT ![r] = o]
     /\ cbDone' = [cbDone EXCEPT ![r] = TRUE]
-    /\ sendDone' = IF r \notin SendRanks THEN [sendDone EXCEPT ![r] = TRUE] ELSE sendDone
+    /\ sendWaitStarted' =
+           IF r \in SendRanks THEN [sendWaitStarted EXCEPT ![r] = TRUE] ELSE sendWaitStarted
+    /\ sendDone' =
+           IF r \notin SendRanks THEN [sendDone EXCEPT ![r] = TRUE] ELSE sendDone
     /\ UNCHANGED <<
            preflightOk, reserveOk, commStarted, recvDone,
-           sendWaitStarted, returned, finalOutcome
+           returned, finalOutcome
        >>
 
-\* Rank r with outgoing sends drains sends strictly AFTER its callback ran.
+\* Rank r with outgoing sends finishes draining sends strictly AFTER its
+\* callback completed and send-wait started.
 StepSendDrain(r) ==
     /\ AllPreflightOk /\ AllReserveOk
     /\ r \in SendRanks
     /\ commStarted
     /\ cbDone[r]
+    /\ sendWaitStarted[r]
     /\ ~sendDone[r]
     /\ ~returned[r]
-    /\ sendWaitStarted' = [sendWaitStarted EXCEPT ![r] = TRUE]
-    /\ sendDone' \in {sendDone, [sendDone EXCEPT ![r] = TRUE]}
+    /\ sendDone' = [sendDone EXCEPT ![r] = TRUE]
     /\ UNCHANGED <<
            preflightOk, reserveOk, commStarted, recvDone,
-           cbDone, cbResult, returned, finalOutcome
+           cbDone, cbResult, sendWaitStarted, returned, finalOutcome
        >>
 
 \* Collective completion once every rank has finished its callback and drained

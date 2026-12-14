@@ -9,55 +9,80 @@ from pathlib import Path
 
 
 def strip_lean_comments_and_strings(text: str, path: Path) -> str:
-    """Strip `--` line comments, nested `/- ... -/` block comments, and string literals."""
+    """Strip `--` line comments, nested `/- ... -/` block comments, and plain
+    string literals while preserving code inside `s!"...{expr}..."` interpolations."""
     out: list[str] = []
     i = 0
     n = len(text)
-    depth = 0
-    in_string = False
+    comment_depth = 0
+    # Stack entries: ("plain",) or ("interp", brace_depth)
+    str_stack: list[list] = []
     while i < n:
         ch = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
-        if depth > 0:
+        if comment_depth > 0:
             if ch == "/" and nxt == "-":
-                depth += 1
+                comment_depth += 1
                 i += 2
             elif ch == "-" and nxt == "/":
-                depth -= 1
+                comment_depth -= 1
                 out.append(" ")
                 i += 2
             else:
                 if ch == "\n":
                     out.append("\n")
                 i += 1
-        elif in_string:
+            continue
+
+        # Inside a string literal (not inside an active `{...}` interpolation)
+        if str_stack and str_stack[-1][1] == 0:
+            mode = str_stack[-1][0]
             if ch == "\\" and i + 1 < n:
                 i += 2
             elif ch == '"':
-                in_string = False
+                str_stack.pop()
                 out.append('""')
+                i += 1
+            elif mode == "interp" and ch == "{":
+                str_stack[-1][1] = 1
+                out.append(" { ")
                 i += 1
             else:
                 if ch == "\n":
                     out.append("\n")
                 i += 1
+            continue
+
+        # Regular Lean code (top-level or inside `{...}` of an interpolated string)
+        if ch == "-" and nxt == "-":
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "-":
+            comment_depth = 1
+            out.append(" ")
+            i += 2
+        elif ch == "s" and nxt == "!" and i + 2 < n and text[i + 2] == '"':
+            str_stack.append(["interp", 0])
+            out.append(" ")
+            i += 3
+        elif ch == '"':
+            str_stack.append(["plain", 0])
+            i += 1
+        elif str_stack and ch == "{":
+            str_stack[-1][1] += 1
+            out.append(ch)
+            i += 1
+        elif str_stack and ch == "}":
+            str_stack[-1][1] -= 1
+            out.append(" } ")
+            i += 1
         else:
-            if ch == '"':
-                in_string = True
-                i += 1
-            elif ch == "-" and nxt == "-":
-                while i < n and text[i] != "\n":
-                    i += 1
-            elif ch == "/" and nxt == "-":
-                depth = 1
-                out.append(" ")
-                i += 2
-            else:
-                out.append(ch)
-                i += 1
-    if depth != 0:
+            out.append(ch)
+            i += 1
+
+    if comment_depth != 0:
         raise SystemExit(f"unclosed Lean block comment: {path}")
-    if in_string:
+    if str_stack:
         raise SystemExit(f"unclosed Lean string literal: {path}")
     return "".join(out)
 

@@ -70,29 +70,32 @@ Requires Java, Python 3, and the pinned
 
 `verify_tla.sh` performs four checks:
 
-1. **Static layer and config audit (`audit_tla_layers.py`)**: runs its 12
+1. **Static layer and config audit (`audit_tla_layers.py`)**: runs its 16
    negative self-tests (plus nested-comment valid case) and verifies unique
-   basenames, no standard-library shadowing, no nested modules, comment-aware
-   `EXTENDS`/`INSTANCE` DAG ordering (`Spec < Algorithm < Impl`), and strict
-   positive `.cfg` rules (`SPECIFICATION Spec`, both `AbstractSpec` and
-   `EventuallyAllDone` under `PROPERTIES`, only whitelisted `EmptyPairs <-`
-   presets, and no deadlock-disabling or exploration-restricting directives).
+   basenames, no standard-library shadowing (checked against the bundled
+   `tla2tools.jar` modules), no nested modules or extra `====` footers,
+   comment-aware `EXTENDS`/`INSTANCE` DAG ordering (`Spec < Algorithm < Impl`),
+   and strict positive `.cfg` rules (`SPECIFICATION Spec`, both `AbstractSpec`
+   and `EventuallyAllDone` under `PROPERTIES`, every `CONSTANT` LHS declared in
+   its bound `Impl/*.tla`, only whitelisted `EmptyPairs <-` presets, and no
+   deadlock-disabling or exploration-restricting directives).
 2. **Positive model checks (8 `Impl/*.cfg` files)**: runs TLC from `Impl/` by
    basename with absolute `-DTLA-Library` paths (required by TLC v1.7.4 so
    `SimpleFilenameToStream` does not ignore `TLA-Library`), verifies exit code
-   `0`, zero deadlocks/unspecified transitions, and confirms the expected
-   `Spec/*.tla` contract file was parsed.
+   `0`, nonzero initial states, zero deadlocks/unspecified transitions, and
+   confirms the expected `Spec/*.tla` contract file was parsed.
 3. **Reachability witnesses (4 negated invariants)**: confirms key execution
    states (successful gather commit, mixed-API retry commit, P2P `Ok`, and
    cross-rank `Panic`/`PeerPanicked` precedence) are reachable by asserting TLC
    exit code `12` and the exact violated invariant name.
-4. **Refinement-breaking mutations (9 isolated `Impl` defects)**: checks
+4. **Refinement-breaking mutations (11 isolated `Impl` defects)**: checks
    `PROPERTIES AbstractSpec` alone (without local `Impl` invariants) and asserts
    TLC exit code `13` with an `Action property ... of module <Contract> is
-   violated.` diagnostic, covering write-on-reject, split outcome, gather root
-   early return, post-return write, P2P comm on preflight failure, callback
-   before recv, send-wait before callback, recv completion on preflight failure,
-   and `Done` with `Pending` outcome.
+   violated.` diagnostic, covering write-on-reject, pack-on-reject, split
+   outcome, gather root early return, post-return repeat write, P2P comm on
+   preflight failure, callback before recv, send-wait before callback, entering
+   `WaitSends` before callback without completing a send, recv completion on
+   preflight failure, and `Done` with `Pending` outcome.
 
 Register each passing positive configuration in `verify_tla.sh` as
 `config.cfg:ImplModel.tla:SpecContract.tla`.
