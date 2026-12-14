@@ -1,4 +1,13 @@
-# Standalone Lean 4 and TLA+ Formal Specifications (`spec/`)
+# Standalone Lean 4 formal specifications (`spec/`)
+
+## Protocol migration (#297, #306)
+
+Lean now checks both communication protocols. The independent contract proofs,
+weak-fair termination theorems, four execution witnesses and eleven mutation
+counterexamples replace the finite TLC checks. See the [current verification
+instructions](../../spec/README.md#verification) and the [migration evidence](protocol-migration.md).
+The historical phases below refer to the [pre-removal tree](https://github.com/tensor4all/pencil-rs/tree/9a363107ec586358e10495ffcc93349e60b857a1/spec/tla)
+or earlier versions. Their TLC commands are not current build requirements.
 
 ## Chosen Approach and Rationale
 
@@ -98,7 +107,7 @@
     change compiled code only, and reach a proof only through native
     evaluation, which needs such an axiom.
   - Spatial remap arithmetic (issue #266, Wave 1 Step B-1).
-    [`SpatialRemap.lean`](../../spec/PencilSpec/SpatialRemap.lean) proves
+    [`SpatialRemap.lean`](https://github.com/tensor4all/pencil-rs/blob/a8894e1dbfe136d98d6a45c628c213f865fbae5b/spec/PencilSpec/SpatialRemap.lean) proves
     that reducing the raw offset before adding it does not change the final
     residue. The descriptor still compares raw offsets. If the extent fits
     `u64`, the normalized sum fits `i128` for any raw `i128` offset. The
@@ -172,7 +181,7 @@
     reset breaks `advanceOuter_spec`; ignoring the stride in the strided
     branch breaks `runIndex_eq`.
   - Collective gather (issue #266, Wave 2 Step D part 1).
-    [`Collectives.lean`](../../spec/PencilSpec/Collectives.lean) reuses
+    [`Collectives.lean`](https://github.com/tensor4all/pencil-rs/blob/a8894e1dbfe136d98d6a45c628c213f865fbae5b/spec/PencilSpec/Collectives.lean) reuses
     `RegionWalk.advanceOuter` with reversed axes for `advance_coordinates`.
     `walk` visits each grid point once. `visitRank` applies the shared
     Cartesian bijection, so the loop need not visit blocks in rank order.
@@ -208,7 +217,7 @@
     `./spec/verify_lean.sh` on Lean 4.37.0-rc2 audited 1,621 declarations
     across 14 modules using only the three allowed axioms.
   - Collective preflight agreement (issue #266 Wave 1 Step A).
-    [`Preflight.lean`](../../spec/PencilSpec/Preflight.lean) proves that
+    [`Preflight.lean`](https://github.com/tensor4all/pencil-rs/blob/a8894e1dbfe136d98d6a45c628c213f865fbae5b/spec/PencilSpec/Preflight.lean) proves that
     bitwise complement reverses the order and recovers the minimum from the
     second half of the header MAX. It proves that header and descriptor
     agreement detect every mismatched word. Equal-length descriptor slices

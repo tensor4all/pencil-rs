@@ -1,8 +1,23 @@
 # From TLC checks to Lean protocol proofs
 
+## Retirement decision (#306)
+
+[PR #314](https://github.com/tensor4all/pencil-rs/pull/314) verified
+[`9a36310`](https://github.com/tensor4all/pencil-rs/tree/9a363107ec586358e10495ffcc93349e60b857a1)
+against the pinned reference. Both suites passed. All eight concrete graphs
+matched in both directions and both negative controls detected the intended
+differences. `git diff --exit-code 9a36310 2fa1ec6` confirmed that the removal
+base on `dev` had the same tree. The cleanup preserves `spec/lean/` unchanged.
+
+Lean retains the general proofs and known counterexamples, but it does not
+automatically discover new counterexample traces as TLC did. The comparison
+scripts were migration tools, not permanent Lean dependencies. To reproduce
+the following historical checks, use the recorded revisions and a full Git
+history. For current checks, see [Verification](../../spec/README.md#verification).
+
 ## Reference and build isolation (#298)
 
-Use the [TLA+ models, configurations and runner at 1e8f11b](https://github.com/tensor4all/pencil-rs/tree/1e8f11ba2713026b74e611e5c9432bfe8653507c/spec/tla) as the migration reference. `git diff --exit-code 1e8f11b 5464849 -- spec/tla` confirmed that the Aeneas integration did not change this input. A passing refinement proof does not establish that the port models the same protocol. For example, the P2P contract observes the start of communication but not which peer receives the first post.
+We used the [TLA+ models, configurations and runner at 1e8f11b](https://github.com/tensor4all/pencil-rs/tree/1e8f11ba2713026b74e611e5c9432bfe8653507c/spec/tla) as the migration reference. `git diff --exit-code 1e8f11b 5464849 -- spec/tla` confirmed that the Aeneas integration did not change this input. A passing refinement proof does not establish that the port models the same protocol. For example, the P2P contract observes the start of communication but not which peer receives the first post.
 
 At `54648491e15cf9f1d2c9bf8d79c46d4a482201ee`, `bash spec/lean/verify_lean.sh` verified 1,939 declarations in 21 modules and 13 two-sided examples. The Rust extraction hash and layer checks passed. The Linux x86-64 build used Lean and Mathlib 4.36.0, the checked-in Lake manifest and a fresh worktree-local build directory. Only external packages at the manifest revisions were cached. Never share the project's `.lake/build` with another worktree. For a clean reproduction from the repository root:
 
@@ -33,7 +48,7 @@ The cross-API configuration generates 96 initial candidates but only 60 distinct
 
 Compare the concrete initial states, reachable states, labeled edges and terminal outcomes in both directions. Keep state-preserving edges distinct from progress. A comparison by count or by abstract contract state can miss differences in posting order. For collectives, the state variables alone do not capture the actual call. Include the phase and wire tuple at each waiting rank, the per-peer transfer counts and the gather rendezvous.
 
-The migration tool reads the pinned tree with `git archive`, so the reference commit must be available locally. With Python 3.12, run these commands from the worktree containing the tool:
+The [migration tool](https://github.com/tensor4all/pencil-rs/blob/9a363107ec586358e10495ffcc93349e60b857a1/spec/tla/export_reference_graph.py) reads the pinned tree with `git archive`. The following commands require Python 3.12 and a checkout of `9a36310`:
 
 ```sh
 python3 -B spec/tla/export_reference_graph.py export "$JAR" "$REF"
@@ -49,7 +64,7 @@ The Lean export must use the same initial states, steps, observations and comple
 
 ## Integrated check (#305)
 
-On the same checkout, record `git rev-parse HEAD`, run the two verification commands above, then run `bash spec/tla/compare_lean.sh "$JAR"`. The comparison driver exports both families from the proof definitions, reruns the two controls, and compares all eight graphs against the pinned archive. The CI jobs check each suite separately. They cannot replace the graph comparison. Record the integrated SHA and results in the PR. Before removal, compare the tested tree with the removal base, and rerun these checks if the inputs changed.
+At `9a36310`, we ran `bash spec/lean/verify_lean.sh`, `bash spec/tla/verify_tla.sh "$JAR"` and `bash spec/tla/compare_lean.sh "$JAR"`. The [comparison driver](https://github.com/tensor4all/pencil-rs/blob/9a363107ec586358e10495ffcc93349e60b857a1/spec/tla/compare_lean.sh) exported both families from the proof definitions, reran the two controls, and compared all eight graphs against the pinned archive. The [two CI jobs](https://github.com/tensor4all/pencil-rs/actions/runs/49337281755) checked each suite separately.
 
 `PencilSpec.Algorithm.ProtocolClaims` checks the following statements independently of their proof declarations. The layer tests remove a witness, add a `False` premise to liveness and replace weak fairness with immediate progress. Each edit must fail for the expected reason. `fair_semantics` unfolds the requirement on every suffix without using the model's enabledness helper. `finite_stuttering` permits any finite delay.
 

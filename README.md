@@ -912,11 +912,10 @@ six required checks (`local-fft`, `rust`, `msrv`, `serial-hdf5`, `downstream-com
 and `mpi-io-openmpi4`), and branches up to date with `main` (strict). Required
 approvals are 0. `ci.yml` defines seven jobs; `reference-source-integrity` is
 the seventh and is not a required ruleset check. Separately,
-`.github/workflows/formal-spec.yml` runs two non-required checks (`lean-proofs`
-and `tla-models`) over the standalone formal specifications in [`spec/`](spec/README.md)
-when `spec/**`, `crates/pencil-array/src/scalar_kernel.rs`, or that workflow
-changes (or on `workflow_dispatch`); `spec/` is independent of the Cargo
-workspace and adds no Rust build prerequisites.
+[Formal Spec](.github/workflows/formal-spec.yml) runs the non-required
+`lean-proofs` check when `spec/**`, `crates/pencil-array/src/scalar_kernel.rs`,
+or the workflow itself changes, and on manual dispatch. The [Lean proofs](spec/README.md)
+add no Rust build prerequisites.
 
 Merging also requires an independent review and confirmation that all six
 required checks passed on the pull request head. The ruleset does not enforce

@@ -1,10 +1,7 @@
-# PencilSpec (Lean 4 + Mathlib & TLA+)
+# PencilSpec (Lean 4 and Mathlib)
 
-Standalone formal specifications, algebraic proofs, and finite-state protocol
-models, decoupled from the Rust Cargo workspace.
-
-Both the Lean 4 project (`spec/lean/`) and the TLA+ protocol models (`spec/tla/`)
-are organized into three dependency-ordered layers:
+The standalone Lean project in `spec/lean/` verifies mathematical contracts,
+communication protocols and extracted Rust scalar kernels. It has three layers:
 
 ```text
 Spec  <  Algorithm  <  Impl
@@ -14,15 +11,12 @@ Spec  <  Algorithm  <  Impl
   independent of concrete algorithms or Rust/MPI data representations.
 - **`Algorithm/`**: Concrete algorithmic models and proofs refining `Spec/`
   contracts (floor-rule partitioning, column-major offsets, complemented-MAX
-  preflight, binary-search ownership, chunked/packed exchanges, R2R/DHT
-  reductions to C2C).
-- **`Impl/`**: Concrete protocol state machines (`spec/tla/Impl/`) refining
-  `Spec/` safety contracts, and Aeneas-extracted Rust kernels plus end-to-end
-  refinement proofs (`spec/lean/PencilSpec/Impl/`).
+  preflight, binary-search ownership, P2P and collective protocols, packed
+  exchanges, and R2R/DHT reductions to C2C).
+- **`Impl/`**: Aeneas-extracted Rust kernels and end-to-end refinement proofs.
 
-Layer direction (`Spec < Algorithm < Impl`) is enforced mechanically in both
-Lean (`audit_layers.py`, `verify_lean.sh` `moduleData.imports` check, and
-`test_layer_audit.sh`) and TLA+ (`audit_tla_layers.py`).
+`audit_layers.py`, `verify_lean.sh` and `test_layer_audit.sh` enforce the layer
+order through source checks, compiled imports and negative tests.
 
 ## Lean 4 Modules (`spec/lean/`)
 
@@ -56,8 +50,12 @@ Lean (`audit_layers.py`, `verify_lean.sh` `moduleData.imports` check, and
 
 ### Protocol proofs
 
-[`Spec/Protocol.lean`](lean/PencilSpec/Spec/Protocol.lean) defines stuttering,
-trace refinement and weak fairness for the union of state-changing steps.
+[`Spec/Protocol.lean`](lean/PencilSpec/Spec/Protocol.lean) permits finite delays
+and proves termination under weak fairness. If some state-changing step stays
+available, the system must eventually take a state-changing step. The
+[P2P](lean/PencilSpec/Spec/P2pTransposeContract.lean) and
+[collective](lean/PencilSpec/Spec/CollectiveOperationContract.lean) safety contracts
+do not assume a particular scheduler, peer order or MPI wire format.
 [`Algorithm/P2pOverlap/`](lean/PencilSpec/Algorithm/P2pOverlap/) models any
 positive rank count and directed peer graph. It checks receive and send order,
 callback results, synchronous send completion and the final status reduction.
@@ -65,8 +63,10 @@ The proofs assume that callbacks terminate and transport is faithful.
 
 [`ProtocolClaims.lean`](lean/PencilSpec/Algorithm/ProtocolClaims.lean) checks the
 required theorem statements independently of their proofs. Both families retain
-concrete witnesses and contract-breaking executions. For the finite translation
-check, see the [migration procedure](../docs/worklogs/protocol-migration.md).
+four execution witnesses and eleven contract-breaking traces in total. Lean
+does not automatically search for new counterexamples as TLC did. The
+[migration record](../docs/worklogs/protocol-migration.md) links to the last
+revision that compared the eight finite graphs.
 
 [`Algorithm/CollectiveProtocol/`](lean/PencilSpec/Algorithm/CollectiveProtocol/) models
 blocking collectives as joint actions. It preserves the common header and chunk
@@ -89,17 +89,6 @@ and includes the second call after a mixed header rejection.
 | [`lean/PencilSpec/Impl/ScalarKernel.lean`](lean/PencilSpec/Impl/ScalarKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-array/src/scalar_kernel.rs`](../crates/pencil-array/src/scalar_kernel.rs) (`partition_range_bounds`, `rem_euclid_pos`, `affine_coordinate_axis`, `partition_owner`) with zero custom axioms; guarded against drift by [`ScalarKernel.sha256`](lean/PencilSpec/Impl/ScalarKernel.sha256) |
 | [`lean/PencilSpec/Impl/ScalarKernelRefinement.lean`](lean/PencilSpec/Impl/ScalarKernelRefinement.lean) | Panic-freedom, overflow-freedom, error completeness, and exact refinement of all four extracted Rust scalar kernels into `Algorithm.ArrayLayout`, `Algorithm.SpatialRemap`, `Spec.Distribution`, and `Spec.Remap` |
 
-## TLA+ Protocol Models (`spec/tla/`)
-
-See [`tla/README.md`](tla/README.md) for details.
-
-| Path | Layer | Covers |
-|---|---|---|
-| [`tla/Spec/CollectiveOperationContract.tla`](tla/Spec/CollectiveOperationContract.tla) | `Spec` | Safety-only abstract lifecycle for collective admission, payload activation/writes, outcome agreement, and retry after rejection |
-| [`tla/Spec/P2pTransposeContract.tla`](tla/Spec/P2pTransposeContract.tla) | `Spec` | Safety-only abstract contract for preflight/reserve gating, recv-before-callback, send-drain before return, and outcome precedence |
-| [`tla/Impl/CollectiveProtocol.tla`](tla/Impl/CollectiveProtocol.tla) | `Impl` | Blocking collective phase agreement, remap exchanges, gather rendezvous, retry recovery, liveness, and `AbstractSpec` refinement |
-| [`tla/Impl/P2pOverlapProtocol.tla`](tla/Impl/P2pOverlapProtocol.tla) | `Impl` | `pencil-array` preflight/reservation and P2P callback-overlap protocol, liveness, and `AbstractSpec` refinement |
-
 ## Trust Boundaries and Unverified Assumptions
 
 The formal proofs verify mathematical contracts, protocol models, and the
@@ -117,11 +106,10 @@ The following remain outside the formal proof boundary:
   hand-modeled in `Algorithm/` and verified by review and tests.
 - **Charon and Aeneas translation soundness**: `Impl/` proofs trust Charon's
   Rust MIR extraction and Aeneas's Lean 4 semantics (`Aeneas.Std`).
-- **MPI runtime & transport**: TLA+ models assume exact collective reductions,
-  ordered point-to-point transport without message corruption or MPI error
-  returns, and do not model asynchronous MPI progress or arbitrary rank crash.
-  In `CollectiveProtocol.tla`, gather send and receive use the same `Count(r)`
-  (block-count agreement is checked in Lean, not modeled independently in TLC).
+- **MPI runtime and transport**: The protocol proofs assume exact collective
+  reductions and ordered, uncorrupted transfers. They do not cover MPI error
+  returns, asynchronous runtime progress or rank crashes. The gather protocol
+  uses a shared block count. `Algorithm.Collectives` checks layout counts separately.
 - **Floating-point arithmetic**: Lean FFT/R2R/DHT proofs are over exact `ℝ`/`ℂ`;
   IEEE-754 rounding, NaN, signed-zero bit patterns, and finite-precision
   tolerance calibration are tested in Rust/FFTW reference suites.
@@ -156,16 +144,6 @@ from the pinned `AeneasVerif/aeneas` release):
 ./spec/lean/extract_aeneas.sh --check --aeneas-dir /path/to/aeneas
 ```
 
-TLA+ (requires Java and pinned `tla2tools.jar` v1.7.4; verifies jar SHA-256,
-runs `audit_tla_layers.py` 20 negative/edge self-tests and SANY-AST-backed
-layer/config audit, checks all 8 positive `Impl/` configs with `AbstractSpec`
-refinement and nonzero initial states, 4 reachability witnesses expecting exit
-code 12, and 11 `AbstractSpec`-breaking mutations expecting exit code 13):
-
-```sh
-./spec/tla/verify_tla.sh /path/to/tla2tools.jar
-```
-
-CI runs both in [`.github/workflows/formal-spec.yml`](../.github/workflows/formal-spec.yml)
+CI runs `lean-proofs` in [`.github/workflows/formal-spec.yml`](../.github/workflows/formal-spec.yml)
 on changes to `spec/**`, `crates/pencil-array/src/scalar_kernel.rs`, or the
 workflow file itself, plus manual dispatch.
