@@ -628,18 +628,17 @@ pub(crate) fn finish_in_place<T: Copy, const N: usize, const M: usize>(
     array: &mut ManyPencilArray<T, N, M>,
     destination_index: usize,
     exchange: &PreparedExchange<'_>,
-    receive_buffer: &[T],
+    workspace: &TransposeWorkspace<T>,
     extra_count: usize,
 ) {
     let mut guard = array
         .begin_in_place_write()
         .expect("collective in-place preflight validated the active state");
-    unpack_destination(
-        plan.peers(),
-        None,
-        plan.destination.as_ref(),
+    unpack_in_place(
+        plan,
         &mut guard.storage_mut()[..exchange.requirements.receive_len],
-        receive_buffer,
+        &workspace.send_buffer[..exchange.requirements.send_len],
+        &workspace.receive_buffer[..exchange.requirements.receive_len],
         extra_count,
     );
     guard
@@ -1271,6 +1270,7 @@ fn copy_region_payload<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bo
 fn transfer_region_regions<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bool>(
     peers: &[PeerMetadata<N>],
     skip_peer_coordinate: Option<usize>,
+    packed_self: Option<(usize, &[T])>,
     layout: &LocalLayout<'_, N>,
     extra_count: usize,
     source: &[T],
@@ -1298,6 +1298,14 @@ fn transfer_region_regions<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION
         if skip_peer_coordinate == Some(peer.peer_coordinate) || spatial_len == 0 {
             continue;
         }
+        // The self intersection is the same rectangle on both sides, but the
+        // two prefix sums need not agree. The receive hole has no payload.
+        let (source, displacement) = match packed_self {
+            Some((coord, send)) if coord == peer.peer_coordinate => {
+                (send, peer.send_spatial_displacement)
+            }
+            _ => (source, displacement),
+        };
         let storage_walk = region_walk(layout, region).expect(messages.region);
         debug_assert_eq!(storage_walk.outer_len * storage_walk.run_len, spatial_len);
         let max_offset = (extra_count - 1)
@@ -1352,6 +1360,7 @@ fn pack_source_regions_skipping<T: Copy, const N: usize>(
     transfer_region_regions::<T, N, true>(
         peers,
         skip_peer_coordinate,
+        None,
         layout,
         extra_count,
         source_storage,
@@ -1410,6 +1419,7 @@ fn unpack_destination_regions_skipping<T: Copy, const N: usize>(
     transfer_region_regions::<T, N, false>(
         peers,
         skip_peer_coordinate,
+        None,
         layout,
         extra_count,
         receive_buffer,
@@ -1450,6 +1460,28 @@ pub(crate) fn unpack_destination<T: Copy, const N: usize, const M: usize>(
         destination_storage,
         receive_buffer,
         extra_count,
+    );
+}
+
+pub(crate) fn unpack_in_place<T: Copy, const N: usize, const M: usize>(
+    plan: &TransposePlanCore<N, M>,
+    destination: &mut [T],
+    send: &[T],
+    receive: &[T],
+    extra_count: usize,
+) {
+    let packed_self = match plan.mode {
+        CommunicationMode::AllToAllv => None,
+        CommunicationMode::PointToPoint => Some((plan.self_peer().peer_coordinate, send)),
+    };
+    transfer_region_regions::<T, N, false>(
+        plan.peers(),
+        None,
+        packed_self,
+        &LocalLayout::new(plan.destination()),
+        extra_count,
+        receive,
+        destination,
     );
 }
 
