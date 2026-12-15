@@ -21,6 +21,7 @@ fn views_validate_storage_and_expose_permuted_local_layout() {
             check_send_order(&grid, [11, 7, 5]);
             check_send_order(&grid, [2, 1, 5]);
         }
+        check_packed_self(&topology);
         return;
     }
 
@@ -215,6 +216,90 @@ fn views_validate_storage_and_expose_permuted_local_layout() {
     );
 
     check_callback_schedule(&topology);
+    check_packed_self(&topology);
+}
+
+fn check_packed_self(topology: &Arc<MpiTopology<1>>) {
+    use crate::point_to_point_transpose::{FAIL_RESERVATION, POST_TRACE};
+    let rank = topology.subcommunicator(0).rank() as usize;
+    let size = topology.size();
+    let src = Pencil::new(topology.clone(), [3, 5], [0]).unwrap();
+    let dst = Pencil::new(topology.clone(), [3, 5], [1]).unwrap();
+    let plan = PointToPointTransposePlan::new(src.clone(), dst.clone()).unwrap();
+    let xs = &src.local_ranges()[0];
+    let ys = &dst.local_ranges()[1];
+    let send_start = xs.len() * ys.start;
+    let recv_start = ys.len() * xs.start;
+    if size == 2 && rank == 1 {
+        assert_eq!((send_start, recv_start), (4, 3));
+    }
+    for batch in [1, 3] {
+        let extra = ExtraShape::new([batch]).unwrap();
+        let req = plan.workspace_requirements(&extra).unwrap();
+        let mut ws =
+            TransposeWorkspace::from_vecs(vec![-1; req.send_len], vec![-2; req.receive_len]);
+        let mut array =
+            ManyPencilArray::from_elem(vec![src.clone(), dst.clone()], 0, extra, 0_i32).unwrap();
+        let values = |x: usize, y: usize, b: usize| (1 + x + 3 * y + 15 * b) as i32;
+        let source: Vec<_> = (0..batch)
+            .flat_map(|b| (0..5).flat_map(move |y| xs.clone().map(move |x| values(x, y, b))))
+            .collect();
+        let expected: Vec<_> = (0..batch)
+            .flat_map(|b| {
+                ys.clone()
+                    .flat_map(move |y| (0..3).map(move |x| values(x, y, b)))
+            })
+            .collect();
+        array
+            .active_view_mut()
+            .unwrap()
+            .as_mut_slice()
+            .copy_from_slice(&source);
+        POST_TRACE.with_borrow_mut(Vec::clear);
+        FAIL_RESERVATION.set(rank == 0);
+        assert!(plan.execute_in_place(&mut array, &mut ws).is_err());
+        assert!(POST_TRACE.take().is_empty());
+        assert_eq!(array.active_view().unwrap().as_slice(), source);
+        assert!(ws.send_buffer.iter().all(|&x| x == -1));
+        assert!(ws.receive_buffer.iter().all(|&x| x == -2));
+        if batch == 1 {
+            plan.execute_in_place_with_timing(&mut array, &mut ws)
+                .unwrap();
+        } else {
+            plan.execute_in_place_with_callback(&mut array, &mut ws, |data| {
+                assert_eq!(data, expected);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        }
+        assert_eq!(array.active_view().unwrap().as_slice(), expected);
+        let len = xs.len() * ys.len() * batch;
+        assert!(
+            ws.receive_buffer[recv_start * batch..recv_start * batch + len]
+                .iter()
+                .all(|&x| x == -2)
+        );
+        assert!(
+            ws.send_buffer[send_start * batch..send_start * batch + len]
+                .iter()
+                .all(|&x| x > 0)
+        );
+        let posts = POST_TRACE.take();
+        assert!(posts.iter().all(|&(_, peer)| peer as usize != rank));
+        for send in [false, true] {
+            let count = (0..size)
+                .filter(|&i| {
+                    let (extent, active) = if send {
+                        (5, !xs.is_empty())
+                    } else {
+                        (3, !ys.is_empty())
+                    };
+                    i != rank && active && extent * i / size < extent * (i + 1) / size
+                })
+                .count();
+            assert_eq!(posts.iter().filter(|(s, _)| *s == send).count(), count);
+        }
+    }
 }
 
 fn check_send_order(topology: &Arc<MpiTopology<2>>, shape: [usize; 3]) {
@@ -252,7 +337,7 @@ fn check_send_order(topology: &Arc<MpiTopology<2>>, shape: [usize; 3]) {
                 comm.rank_to_coordinates_into(peer, &mut coord);
                 let i = coord[0] as usize;
                 let n = comm.size() as usize;
-                (in_place || peer != comm.rank())
+                peer != comm.rank()
                     && src.local_len() != 0
                     && shape[1] * i / n < shape[1] * (i + 1) / n
             })

@@ -599,6 +599,42 @@ theorem selfRegion_eq (c : Fin M → ℕ) :
   unfold sendRegion recvRegion
   rw [Function.update_eq_self]
 
+/-- An in-place self lane unpacks the original value from the *send* segment.
+The receive walk supplies the relative lane, not its receive displacement. -/
+theorem packed_self_loop {α : Type} (c : Fin M → ℕ) (hc : c t < PS.parts t)
+    (extra : ℕ) (e : Fin extra) {g : Fin (n + 1) → ℕ}
+    (hg : g ∈ (recvRegion PS PD t c (c t)).toSet) (src : (Fin M → ℕ) → ℕ → α) :
+    let w := recvWalk PS PD t c (c t)
+    let slot := (recvRegion PS PD t c (c t)).payload g
+    let lane := payloadCopy w false (slot / w.runLen) (slot % w.runLen)
+    ∃ i : Fin (sendLen PS PD t c extra),
+      i.val = sendSegStart PS PD t c extra (c t) e.val + lane.1 ∧
+      sendBuffer PS PD t c extra src i = selfCopyValue PS c src e.val g ∧
+      e.val * (PD.layout c).localLen + lane.2 = dstSlot PD c e.val g := by
+  intro w slot lane
+  let j : Fin (PS.parts t) := ⟨c t, hc⟩
+  have hd : Preflight (PD.layout c) (recvRegion PS PD t c (c t)) :=
+    preflight_inter_right _ _ _ (lo_lt_hi_of_mem _ hg)
+  have hs : slot < sendSize PS PD t c j := by
+    change slot < (sendRegion PS PD t c (c t)).size
+    rw [selfRegion_eq]
+    exact Region.payload_lt _ _ hg
+  let s : Fin (sendSize PS PD t c j) := ⟨slot, hs⟩
+  let peer : PeerSlot (PS.parts t) extra (sendSize PS PD t c) := ⟨j, e, s⟩
+  refine ⟨⟨PeerSlot.index peer, PeerSlot.index_lt_len peer⟩, ?_, ?_, ?_⟩
+  · have rel : lane.1 = slot := by
+      simp only [lane, w, slot, recvWalk, payloadCopy_unpack_swap, payloadCopy_pack_coord hd hg,
+        Prod.swap_prod_mk]
+    rw [rel]
+    exact sendIndex_seg PS PD t c extra j e s
+  · rw [sendBuffer_index]
+    change src c (e.val * (PS.layout c).localLen +
+      (PS.layout c).off ((sendRegion PS PD t c (c t)).payloadCoord slot)) = _
+    rw [selfRegion_eq, show (recvRegion PS PD t c (c t)).payloadCoord slot = g from
+      Region.payloadCoord_payload _ _ hg]
+    rfl
+  · exact (unpack_loop PS PD t c extra j e hg).2.2.2
+
 /-- The modeled self-copy lane for coordinate `g` and trailing index `e` reads
 `selfCopyValue` from source storage and has the write index `dstSlot`. The Rust caller
 supplies `e` in `0 ..< extra_count`, and both walks cover the same rectangle. -/
