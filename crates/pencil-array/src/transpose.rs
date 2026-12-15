@@ -1201,6 +1201,40 @@ fn copy_region_payload<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bo
     if walk.run_len == 0 {
         return;
     }
+    // Group neighboring z planes so the strided x walk reuses each storage
+    // cache line before moving on. Four complex doubles fill a 64-byte line.
+    const STRIP: usize = 4;
+    if N == 3 && walk.run_stride > 1 && walk.stride[2] == 1 && walk.extent[2] >= STRIP {
+        let plane = walk.run_len * walk.extent[1];
+        for z in (0..walk.extent[2]).step_by(STRIP) {
+            let width = STRIP.min(walk.extent[2] - z);
+            for y in 0..walk.extent[1] {
+                let row = z * plane + y * walk.run_len;
+                let storage = walk.start + z + y * walk.stride[1];
+                for x in 0..walk.run_len {
+                    let offset = storage + x * walk.run_stride;
+                    if PAYLOAD_IS_DESTINATION {
+                        copy_run(
+                            &mut destination[row + x..],
+                            plane,
+                            &source[offset..],
+                            1,
+                            width,
+                        );
+                    } else {
+                        copy_run(
+                            &mut destination[offset..],
+                            1,
+                            &source[row + x..],
+                            plane,
+                            width,
+                        );
+                    }
+                }
+            }
+        }
+        return;
+    }
     let mut counter = [0usize; N];
     let mut storage_offset = walk.start;
     let mut payload_offset = 0usize;
