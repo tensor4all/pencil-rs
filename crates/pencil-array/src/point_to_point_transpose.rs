@@ -30,12 +30,13 @@ use mpi::{collective::SystemOperation, datatype::Equivalence, request::scope, tr
 
 use crate::{
     ExtraShape, ManyPencilArray, Pencil, PencilArrayView, PencilArrayViewMut,
+    preflight::{WORD_CHUNK, expand_for_max},
     transpose::{
         CommunicationMode, OverlapError, POINT_TO_POINT_RESERVED_TAG, PreparedExchange,
         TransposeError, TransposePlanCore, TransposeTiming, TransposeWorkspace,
-        TransposeWorkspaceRequirements, agree_execute_descriptor, copy_self_region,
-        finish_in_place, pack_source, prepare_in_place, timed, timed_total, unpack_destination,
-        unpack_in_place,
+        TransposeWorkspaceRequirements, agree_descriptor_words, checked_execute_words,
+        copy_self_region, finish_in_place, pack_source, prepare_in_place, timed, timed_total,
+        unpack_destination, unpack_in_place,
     },
 };
 
@@ -217,14 +218,8 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
     where
         T: Equivalence + Copy,
     {
-        let communicator = self.core.source().topology().cartesian();
-        agree_execute_descriptor::<_, T, N, M>(
-            &self.core,
-            communicator,
-            source.extra_shape(),
-            destination.extra_shape(),
-            operation,
-        )?;
+        let agreement =
+            self.begin_agreement::<T>(source.extra_shape(), destination.extra_shape(), operation)?;
 
         let extra_count = source.extra_shape().element_count();
         let prepared = execute_point_to_point_exchange(
@@ -233,7 +228,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
             self.core
                 .prepare_execution(&source, &destination, workspace),
             workspace,
-            extra_count,
+            &agreement,
             timing.as_deref_mut(),
             true,
         )?;
@@ -265,15 +260,11 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         F: FnOnce(&mut [T]) -> Result<(), E>,
         E: std::fmt::Debug,
     {
-        let communicator = self.core.source().topology().cartesian();
-        agree_execute_descriptor::<_, T, N, M>(
-            &self.core,
-            communicator,
+        let agreement = self.begin_agreement::<T>(
             source.extra_shape(),
             destination.extra_shape(),
             CommunicationMode::PointToPoint.callback_operation(),
-        )
-        .map_err(OverlapError::Transpose)?;
+        )?;
         let extra_count = source.extra_shape().element_count();
         execute_point_to_point_exchange_callback(
             &self.core,
@@ -281,7 +272,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
                 .prepare_execution(&source, &destination, workspace)
                 .map_err(OverlapError::Transpose),
             workspace,
-            extra_count,
+            &agreement,
             |prepared, send_buffer| {
                 pack_source(
                     self.core.peers(),
@@ -324,15 +315,11 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         F: FnOnce(&mut [T]) -> Result<(), E>,
         E: std::fmt::Debug,
     {
-        let communicator = self.core.source().topology().cartesian();
-        agree_execute_descriptor::<_, T, N, M>(
-            &self.core,
-            communicator,
+        let agreement = self.begin_agreement::<T>(
             array.extra_shape(),
             array.extra_shape(),
             CommunicationMode::PointToPoint.callback_in_place_operation(),
-        )
-        .map_err(OverlapError::Transpose)?;
+        )?;
         let extra_count = array.extra_shape().element_count();
         let (destination_index, exchange) = match prepare_in_place(&self.core, array, workspace) {
             Ok(prepared) => (Some(prepared.destination_index), Ok(prepared.exchange)),
@@ -345,7 +332,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
             &self.core,
             exchange,
             workspace,
-            extra_count,
+            &agreement,
             |prepared, send_buffer| {
                 let mut guard = array
                     .begin_in_place_write()
@@ -453,14 +440,8 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
     where
         T: Equivalence + Copy,
     {
-        let communicator = self.core.source().topology().cartesian();
-        agree_execute_descriptor::<_, T, N, M>(
-            &self.core,
-            communicator,
-            array.extra_shape(),
-            array.extra_shape(),
-            operation,
-        )?;
+        let agreement =
+            self.begin_agreement::<T>(array.extra_shape(), array.extra_shape(), operation)?;
         let extra_count = array.extra_shape().element_count();
         let (destination_index, exchange) = match prepare_in_place(&self.core, array, workspace) {
             Ok(prepared) => (Some(prepared.destination_index), Ok(prepared.exchange)),
@@ -476,7 +457,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
                     source.as_slice(),
                     Ok(exchange),
                     workspace,
-                    extra_count,
+                    &agreement,
                     timing.as_deref_mut(),
                     false,
                 )
@@ -488,7 +469,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
                 &[],
                 Err(error),
                 workspace,
-                extra_count,
+                &agreement,
                 timing.as_deref_mut(),
                 false,
             ),
@@ -505,15 +486,59 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         });
         Ok(())
     }
+
+    fn begin_agreement<T: Equivalence>(
+        &self,
+        source: &ExtraShape,
+        destination: &ExtraShape,
+        operation: u64,
+    ) -> Result<Agreement, TransposeError> {
+        let comm = self.core.source().topology().cartesian();
+        let (len, words) =
+            checked_execute_words::<_, T, N, M>(&self.core, comm, source, destination, operation)?;
+        Ok(Agreement::begin(comm, source.element_count(), len, words))
+    }
 }
 
-/// Agrees a preflight result and request reservation in one reduction.
+struct Agreement {
+    extra_count: usize,
+    prefix_equal: bool,
+    tail: [u64; WORD_CHUNK],
+    len: usize,
+}
+
+impl Agreement {
+    fn begin<C: CommunicatorCollectives>(
+        comm: &C,
+        extra_count: usize,
+        len: usize,
+        mut words: impl Iterator<Item = u64>,
+    ) -> Self {
+        // Every execution descriptor starts with schema and operation words.
+        // Leave one complete chunk pending even for an exact multiple of 64.
+        let prefix = (len - 1) / WORD_CHUNK * WORD_CHUNK;
+        let prefix_equal = agree_descriptor_words(comm, words.by_ref().take(prefix));
+        let mut tail = [0; WORD_CHUNK];
+        for (i, word) in words.enumerate() {
+            tail[i] = word;
+        }
+        Self {
+            extra_count,
+            prefix_equal,
+            tail,
+            len: len - prefix,
+        }
+    }
+}
+
+/// Compare the last chunk and reduce two failure bits in the same MAX.
 ///
-/// A local preflight error still wins locally, and a rank whose preflight
-/// failed does not attempt the reservation. `peer_error` is returned when a
+/// A descriptor mismatch always wins. Otherwise a local preflight error wins
+/// locally and skips reservation. `peer_error` is returned when a
 /// peer failed; `local_reservation_error` when this rank could not reserve.
-fn agree_preflight_and_reservation<C: CommunicatorCollectives, T, E>(
+fn agree_preflight_and_reservation<C: CommunicatorCollectives, T, E: From<TransposeError>>(
     comm: &C,
+    agreement: &Agreement,
     local: Result<T, E>,
     reserved: bool,
     peer_error: E,
@@ -521,13 +546,22 @@ fn agree_preflight_and_reservation<C: CommunicatorCollectives, T, E>(
 ) -> Result<T, E> {
     let preflight_ok = local.is_ok();
     let reservation_ok = preflight_ok && reserved;
-    let flags = [i32::from(preflight_ok), i32::from(reservation_ok)];
-    let mut result = [0i32; 2];
-    comm.all_reduce_into(&flags[..], &mut result[..], SystemOperation::min());
-    if result[0] == 0 {
+    let len = agreement.len;
+    let count = 2 * len + 2;
+    let mut wire = [0u64; 2 * WORD_CHUNK + 2];
+    let mut result = [0u64; 2 * WORD_CHUNK + 2];
+    wire[0] = u64::from(!preflight_ok);
+    wire[1] = u64::from(!reservation_ok);
+    expand_for_max(&agreement.tail[..len], &mut wire[2..count]);
+    comm.all_reduce_into(&wire[..count], &mut result[..count], SystemOperation::max());
+    let (max, inverted_min) = result[2..count].split_at(len);
+    if !agreement.prefix_equal || max.iter().zip(inverted_min).any(|(&a, &b)| a != !b) {
+        return Err(TransposeError::CollectiveDescriptorMismatch.into());
+    }
+    if result[0] != 0 {
         return Err(local.err().unwrap_or(peer_error));
     }
-    if result[1] == 0 {
+    if result[1] != 0 {
         return Err(if reservation_ok {
             peer_error
         } else {
@@ -542,7 +576,7 @@ fn execute_point_to_point_exchange_core<'p, T, E, R, P, A, const N: usize, const
     plan: &'p TransposePlanCore<N, M>,
     preflight: Result<PreparedExchange<'p>, E>,
     workspace: &mut TransposeWorkspace<T>,
-    extra_count: usize,
+    agreement: &Agreement,
     peer_error: E,
     local_reservation_error: E,
     pack: P,
@@ -553,7 +587,9 @@ where
     T: Equivalence + Copy,
     P: FnOnce(&PreparedExchange<'p>, &mut [T]),
     A: FnOnce(&[T], &[T]) -> R,
+    E: From<TransposeError>,
 {
+    let extra_count = agreement.extra_count;
     let self_coordinate = plan.self_peer().peer_coordinate;
     scope(|send_scope| {
         let mut send_requests = Vec::new();
@@ -574,6 +610,7 @@ where
         let reserved = reserved && !FAIL_RESERVATION.replace(false);
         let prepared = agree_preflight_and_reservation(
             plan.source().topology().cartesian(),
+            agreement,
             preflight,
             reserved,
             peer_error,
@@ -665,7 +702,7 @@ fn execute_point_to_point_exchange_callback<'p, T, P, F, E, const N: usize, cons
     plan: &'p TransposePlanCore<N, M>,
     preflight: Result<PreparedExchange<'p>, OverlapError<E>>,
     workspace: &mut TransposeWorkspace<T>,
-    extra_count: usize,
+    agreement: &Agreement,
     pack: P,
     callback: F,
 ) -> Result<(), OverlapError<E>>
@@ -679,7 +716,7 @@ where
         plan,
         preflight,
         workspace,
-        extra_count,
+        agreement,
         OverlapError::CollectivePreconditionFailed,
         OverlapError::CollectivePreconditionFailed,
         pack,
@@ -716,7 +753,7 @@ fn execute_point_to_point_exchange<'p, T, const N: usize, const M: usize>(
     source_storage: &[T],
     preflight: Result<PreparedExchange<'p>, TransposeError>,
     workspace: &mut TransposeWorkspace<T>,
-    extra_count: usize,
+    agreement: &Agreement,
     timing: Option<&mut TransposeTiming>,
     skip_self_pack: bool,
 ) -> Result<PreparedExchange<'p>, TransposeError>
@@ -727,7 +764,7 @@ where
         plan,
         preflight,
         workspace,
-        extra_count,
+        agreement,
         TransposeError::CollectivePreconditionFailed,
         TransposeError::PreparationFailed,
         |prepared, send_buffer| {
@@ -738,7 +775,7 @@ where
                 source_storage,
                 send_buffer,
                 prepared.requirements.send_len,
-                extra_count,
+                agreement.extra_count,
             );
         },
         |_, _| (),
@@ -746,3 +783,7 @@ where
     )?;
     Ok(prepared)
 }
+
+#[cfg(test)]
+#[path = "tests/p2p_agreement.rs"]
+mod tests;

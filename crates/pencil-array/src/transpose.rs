@@ -1657,20 +1657,41 @@ where
     C: CommunicatorCollectives,
     T: Equivalence,
 {
-    let descriptor =
-        execute_descriptor::<T, N, M>(plan, source_extra_shape, destination_extra_shape, operation);
-    let header = [
-        DESCRIPTOR_SCHEMA,
+    let (_, words) = checked_execute_words::<_, T, N, M>(
+        plan,
+        communicator,
+        source_extra_shape,
+        destination_extra_shape,
         operation,
-        N as u64,
-        M as u64,
-        descriptor.clone().count() as u64,
-    ];
-    // The header result is global, so every rank skips the words together.
-    if !agree_header(communicator, header) || !agree_descriptor_words(communicator, descriptor) {
+    )?;
+    if !agree_descriptor_words(communicator, words) {
         return Err(TransposeError::CollectiveDescriptorMismatch);
     }
     Ok(())
+}
+
+/// Only a matching fixed header permits variable-sized reductions.
+pub(crate) fn checked_execute_words<
+    'a,
+    C: CommunicatorCollectives,
+    T: Equivalence,
+    const N: usize,
+    const M: usize,
+>(
+    plan: &'a TransposePlanCore<N, M>,
+    communicator: &C,
+    source_extra_shape: &'a ExtraShape,
+    destination_extra_shape: &'a ExtraShape,
+    operation: u64,
+) -> Result<(usize, impl Iterator<Item = u64> + 'a), TransposeError> {
+    let descriptor =
+        execute_descriptor::<T, N, M>(plan, source_extra_shape, destination_extra_shape, operation);
+    let len = descriptor.clone().count();
+    let header = [DESCRIPTOR_SCHEMA, operation, N as u64, M as u64, len as u64];
+    if !agree_header(communicator, header) {
+        return Err(TransposeError::CollectiveDescriptorMismatch);
+    }
+    Ok((len, descriptor))
 }
 
 /// The execution descriptor words, generated without allocating.
@@ -1716,7 +1737,7 @@ pub(crate) fn collective_valid<C: CommunicatorCollectives>(comm: &C, local_valid
 /// `[chunk, !chunk]` per `WORD_CHUNK` words. Every rank must supply the same
 /// word count, agreed by a fixed header first; a mismatch never shortens the
 /// collective sequence.
-fn agree_descriptor_words<C: CommunicatorCollectives>(
+pub(crate) fn agree_descriptor_words<C: CommunicatorCollectives>(
     comm: &C,
     mut words: impl Iterator<Item = u64>,
 ) -> bool {
