@@ -5,6 +5,8 @@ use std::{
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static POST_TRACE: std::cell::RefCell<Vec<(bool, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static FAIL_RESERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EVENT_TRACE: std::cell::RefCell<Vec<&'static str>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -33,6 +35,7 @@ use crate::{
         TransposeError, TransposePlanCore, TransposeTiming, TransposeWorkspace,
         TransposeWorkspaceRequirements, agree_execute_descriptor, copy_self_region,
         finish_in_place, pack_source, prepare_in_place, timed, timed_total, unpack_destination,
+        unpack_in_place,
     },
 };
 
@@ -69,14 +72,13 @@ use crate::{
 /// tag are not a per-operation namespace: callers must not overlap unfinished
 /// transposes on the same context. Before packing, the implementation reserves
 /// all request slots and agrees that reservation succeeded on every Cartesian
-/// rank. It then posts every nonzero receive before any send, waits for every
-/// request, and returns only after all requests and their borrowed segments are
-/// complete. View execution copies the calling rank's own segment directly
-/// instead of posting a self request; in-place execution keeps the MPI self
-/// request so it cannot overwrite unread source storage.
-/// For in-place execution, the scope ends before the array is marked
-/// `Poisoned`, the destination prefix is unpacked, and the destination layout is
-/// committed.
+/// rank. It posts all nonzero remote receives before any send and completes
+/// all requests before returning. Views copy the local segment directly.
+/// In-place execution packs it before communication and unpacks it from the
+/// send buffer, without posting either local request.
+/// Ordinary and timed in-place calls mark the array `Poisoned` only after
+/// the request scope ends. The callback variant does so after reservation
+/// agreement, before packing, and commits only on collective success.
 /// `mpi::request::scope` may abort the process if it exits with unfinished
 /// requests, including while unwinding an arbitrary panic. MPI failures,
 /// arbitrary panics, and process loss do not
@@ -280,7 +282,6 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
                 .map_err(OverlapError::Transpose),
             workspace,
             extra_count,
-            true,
             |prepared, send_buffer| {
                 pack_source(
                     self.core.peers(),
@@ -292,7 +293,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
                     extra_count,
                 );
             },
-            |receive_buffer| {
+            |_, receive_buffer| {
                 self.copy_self_and_unpack(
                     source.as_slice(),
                     destination.as_mut_slice(),
@@ -345,7 +346,6 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
             exchange,
             workspace,
             extra_count,
-            false,
             |prepared, send_buffer| {
                 let mut guard = array
                     .begin_in_place_write()
@@ -361,15 +361,14 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
                 );
                 *guard_cell.borrow_mut() = Some(guard);
             },
-            |receive_buffer| {
+            |send_buffer, receive_buffer| {
                 let mut guard = guard_cell.borrow_mut();
                 let destination = &mut guard.as_mut().expect("packing created guard").storage_mut()
                     [..receive_buffer.len()];
-                unpack_destination(
-                    self.core.peers(),
-                    None,
-                    self.core.destination().as_ref(),
+                unpack_in_place(
+                    &self.core,
                     destination,
+                    send_buffer,
                     receive_buffer,
                     extra_count,
                 );
@@ -500,7 +499,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
                 array,
                 destination_index.expect("agreed in-place preflight has a destination layout"),
                 &exchange,
-                &workspace.receive_buffer[..exchange.requirements.receive_len],
+                workspace,
                 extra_count,
             );
         });
@@ -544,7 +543,6 @@ fn execute_point_to_point_exchange_core<'p, T, E, R, P, A, const N: usize, const
     preflight: Result<PreparedExchange<'p>, E>,
     workspace: &mut TransposeWorkspace<T>,
     extra_count: usize,
-    skip_self: bool,
     peer_error: E,
     local_reservation_error: E,
     pack: P,
@@ -554,7 +552,7 @@ fn execute_point_to_point_exchange_core<'p, T, E, R, P, A, const N: usize, const
 where
     T: Equivalence + Copy,
     P: FnOnce(&PreparedExchange<'p>, &mut [T]),
-    A: FnOnce(&mut [T]) -> R,
+    A: FnOnce(&[T], &[T]) -> R,
 {
     let self_coordinate = plan.self_peer().peer_coordinate;
     scope(|send_scope| {
@@ -572,6 +570,8 @@ where
         } else {
             false
         };
+        #[cfg(test)]
+        let reserved = reserved && !FAIL_RESERVATION.replace(false);
         let prepared = agree_preflight_and_reservation(
             plan.source().topology().cartesian(),
             preflight,
@@ -602,9 +602,11 @@ where
                     }
                     let (segment, rest) = receive_tail.split_at_mut(count);
                     receive_tail = rest;
-                    if skip_self && peer.peer_coordinate == self_coordinate {
+                    if peer.peer_coordinate == self_coordinate {
                         continue;
                     }
+                    #[cfg(test)]
+                    POST_TRACE.with_borrow_mut(|v| v.push((false, peer.peer_rank)));
                     receive_requests.push(
                         subcommunicator
                             .process_at_rank(peer.peer_rank)
@@ -628,9 +630,11 @@ where
                 }
                 let (segment, rest) = send_tail.split_at(count);
                 send_tail = rest;
-                if skip_self && peer.peer_coordinate == self_coordinate {
+                if peer.peer_coordinate == self_coordinate {
                     continue;
                 }
+                #[cfg(test)]
+                POST_TRACE.with_borrow_mut(|v| v.push((true, peer.peer_rank)));
                 send_requests.push(
                     subcommunicator
                         .process_at_rank(peer.peer_rank)
@@ -644,7 +648,10 @@ where
             });
             Ok::<(), E>(())
         })?;
-        let result = after_receive(&mut workspace.receive_buffer[..receive_len]);
+        let result = after_receive(
+            &workspace.send_buffer[..send_len],
+            &workspace.receive_buffer[..receive_len],
+        );
         timed(timing.map(|t| &mut t.send_wait), || {
             for request in send_requests.drain(..) {
                 request.wait_without_status();
@@ -659,14 +666,13 @@ fn execute_point_to_point_exchange_callback<'p, T, P, F, E, const N: usize, cons
     preflight: Result<PreparedExchange<'p>, OverlapError<E>>,
     workspace: &mut TransposeWorkspace<T>,
     extra_count: usize,
-    skip_self: bool,
     pack: P,
     callback: F,
 ) -> Result<(), OverlapError<E>>
 where
     T: Equivalence + Copy,
     P: FnOnce(&PreparedExchange<'p>, &mut [T]),
-    F: FnOnce(&mut [T]) -> Result<(), E>,
+    F: FnOnce(&[T], &[T]) -> Result<(), E>,
     E: std::fmt::Debug,
 {
     let (_, callback_result) = execute_point_to_point_exchange_core(
@@ -674,12 +680,11 @@ where
         preflight,
         workspace,
         extra_count,
-        skip_self,
         OverlapError::CollectivePreconditionFailed,
         OverlapError::CollectivePreconditionFailed,
         pack,
-        |receive_buffer| {
-            let result = catch_unwind(AssertUnwindSafe(|| callback(receive_buffer)));
+        |send_buffer, receive_buffer| {
+            let result = catch_unwind(AssertUnwindSafe(|| callback(send_buffer, receive_buffer)));
             #[cfg(test)]
             test_trace_event("send_wait");
             result
@@ -713,7 +718,7 @@ fn execute_point_to_point_exchange<'p, T, const N: usize, const M: usize>(
     workspace: &mut TransposeWorkspace<T>,
     extra_count: usize,
     timing: Option<&mut TransposeTiming>,
-    skip_self: bool,
+    skip_self_pack: bool,
 ) -> Result<PreparedExchange<'p>, TransposeError>
 where
     T: Equivalence + Copy,
@@ -723,13 +728,12 @@ where
         preflight,
         workspace,
         extra_count,
-        skip_self,
         TransposeError::CollectivePreconditionFailed,
         TransposeError::PreparationFailed,
         |prepared, send_buffer| {
             pack_source(
                 plan.peers(),
-                skip_self.then_some(plan.self_peer().peer_coordinate),
+                skip_self_pack.then_some(plan.self_peer().peer_coordinate),
                 plan.source().as_ref(),
                 source_storage,
                 send_buffer,
@@ -737,7 +741,7 @@ where
                 extra_count,
             );
         },
-        |_| (),
+        |_, _| (),
         timing,
     )?;
     Ok(prepared)

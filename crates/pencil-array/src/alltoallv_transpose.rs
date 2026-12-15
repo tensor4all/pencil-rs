@@ -298,7 +298,7 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
                 array,
                 prepared.destination_index,
                 &prepared.exchange,
-                &workspace.receive_buffer[..prepared.exchange.requirements.receive_len],
+                workspace,
                 extra_count,
             );
         });
