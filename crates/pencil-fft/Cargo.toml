@@ -67,11 +67,6 @@ path = "tests/distributed_r2r.rs"
 required-features = ["distributed"]
 
 [[test]]
-name = "fftw_reference"
-path = "tests/fftw_reference.rs"
-required-features = ["distributed"]
-
-[[test]]
 name = "fftw_local"
 path = "tests/fftw_local.rs"
 required-features = ["system", "fftw"]

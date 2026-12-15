@@ -45,11 +45,10 @@ spatial axes while preserving the topology grid and rank order.
 `from_vec`, `as_slice`, external views, `ManyPencilArray`, transpose payloads,
 and `gather` use this compact column-major contract. This is a breaking layout
 change; arbitrary-stride views and a row-major compatibility mode are not
-provided. The workspace migration is complete for the supported storage paths:
-`pencil-fft`'s distributed routes, the format-8 Julia reference fixtures, and
-`pencil-io`'s v4 single-dataset and named payloads use the same logical
-contract; the rank-contiguous v4 format stores physical-order blocks, and the
-native HDF5 boundary reverses the logical axes once for its C-order dataspace.
+provided. Distributed transforms in `pencil-fft` and v4 single-dataset and
+named payloads in `pencil-io` use the same logical layout. The rank-contiguous
+v4 format stores physical-order blocks. The native HDF5 boundary reverses the
+logical axes once for its C-order dataspace.
 
 ## Affine spatial remapping
 

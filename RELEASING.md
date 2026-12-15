@@ -117,7 +117,7 @@ checks passed: `local-fft`, `rust`, `msrv`, `serial-hdf5`, `downstream-communica
 `mpi-io-openmpi4`. Record the run URL plus the OS, Rust, MPI, and HDF5 versions
 that each job reports from its "Record toolchain versions" step.
 
-The six jobs other than `mpi-io-openmpi4` run on Ubuntu 26.04, and the MPI jobs
+The five jobs other than `mpi-io-openmpi4` run on Ubuntu 26.04, and the MPI jobs
 among them (`rust`, `msrv`, `downstream-communicator`) currently use Open MPI
 5.0.10. The `mpi-io-openmpi4` job runs on Ubuntu 24.04 and requires Open MPI
 4.1.x; the current package is 4.1.6. Record the version that job reports and

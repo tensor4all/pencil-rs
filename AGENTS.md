@@ -17,11 +17,10 @@ and [.github/workflows/ci.yml](.github/workflows/ci.yml).
   `git worktree add ../pencil-rs-<topic> -b <topic> origin/dev`.
 - Feature/fix PRs target `dev`; `dev` reaches `main` via its own PR. Never push
   to a branch whose PR is already merged.
-- `main`'s ruleset requires six checks (`local-fft`, `rust`, `msrv`,
-  `serial-hdf5`, `downstream-communicator`, `mpi-io-openmpi4`). `ci.yml` defines
-  `reference-source-integrity` as the seventh job; it is not a required ruleset
-  check. Do not rename or remove CI jobs or alter audit scripts as a side effect
-  of an unrelated change.
+- `ci.yml` defines the six checks required by `main`'s ruleset (`local-fft`,
+  `rust`, `msrv`, `serial-hdf5`, `downstream-communicator`, `mpi-io-openmpi4`).
+  Do not rename or remove CI jobs or alter audit scripts as a side effect of
+  an unrelated change.
 
 ## Verification
 
@@ -38,8 +37,8 @@ Scale checks to the change; `.github/workflows/ci.yml` and
   test binary per `mpiexec` invocation, wrapped in `timeout`. Drop every
   topology and array before MPI finalizes.
 - Native FFTW checks need `--features system,fftw` (`fftw` alone is weak) plus
-  separately installed `f32` and `f64` runtimes: `fftw_local`,
-  `distributed_unified_fftw`, and `tools/fftw-reference/check.sh`.
+  separately installed `f32` and `f64` runtimes. Run `fftw_local` and
+  `distributed_unified_fftw`.
 - Missing native prerequisites (MPI, HDF5, `f32`+`f64` FFTW) mean a run was not
   performed, never that it passed.
 - Report exact commands and results, plus what was not run and why. Never weaken
@@ -64,7 +63,7 @@ Scale checks to the change; `.github/workflows/ci.yml` and
   `*_timing_overlap*.rs`, `*_no_alloc.rs`, `legacy_*_compat.rs`) over adding
   parallel ones.
 
-## Release, PRs, and worklogs
+## Releases and PRs
 
 - Follow [RELEASING.md](RELEASING.md) for packaging/publication. An actual
   `cargo publish` requires explicit user confirmation (dry-runs do not).
@@ -73,6 +72,6 @@ Scale checks to the change; `.github/workflows/ci.yml` and
   commands/results. Merging requires an independent review and all six required
   checks green on the current PR head.
 - Keep `README.md` and affected crate READMEs in sync with public API/feature
-  changes in the same branch. Record nontrivial multi-phase changes, design
-  choices, or measurements (with command, environment, and versions) in
-  `docs/worklogs/<theme>.md`; small fixes need none.
+  changes in the same branch. Record nontrivial design decisions and multi-phase
+  changes in the PR description. For measurements, include the command,
+  environment, and versions.

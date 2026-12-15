@@ -65,8 +65,8 @@ The proofs assume that callbacks terminate and transport is faithful.
 required theorem statements independently of their proofs. Both families retain
 four execution witnesses and eleven contract-breaking traces in total. Lean
 does not automatically search for new counterexamples as TLC did. The
-[migration record](../docs/worklogs/protocol-migration.md) links to the last
-revision that compared the eight finite graphs.
+[migration record](https://github.com/tensor4all/pencil-rs/blob/c63c5ac7eb864625d3f65a15e16e75f5bf0b1308/docs/worklogs/protocol-migration.md)
+links to the last revision that compared the eight finite graphs.
 
 [`Algorithm/CollectiveProtocol/`](lean/PencilSpec/Algorithm/CollectiveProtocol/) models
 blocking collectives as joint actions. It preserves the common header and chunk
@@ -111,8 +111,9 @@ The following remain outside the formal proof boundary:
   returns, asynchronous runtime progress or rank crashes. The gather protocol
   uses a shared block count. `Algorithm.Collectives` checks layout counts separately.
 - **Floating-point arithmetic**: Lean FFT/R2R/DHT proofs are over exact `ℝ`/`ℂ`;
-  IEEE-754 rounding, NaN, signed-zero bit patterns, and finite-precision
-  tolerance calibration are tested in Rust/FFTW reference suites.
+  they do not cover IEEE-754 rounding, NaNs, or signed zeros. The Rust direct-sum
+  and native FFTW test suites check numerical results within finite-precision
+  tolerances.
 - **OS, memory allocator, and panic unwinding**: Rust allocator failures beyond
   modeled `try_reserve` gates, FFI safety, and arbitrary panic rollback after a
   user callback has mutated destination buffers are outside these models.
