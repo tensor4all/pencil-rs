@@ -32,6 +32,31 @@ order through source checks, compiled imports and negative tests.
 | [`lean/PencilSpec/Spec/Collectives.lean`](lean/PencilSpec/Spec/Collectives.lean) | `CollectiveAgree` vs `CollectiveAllValid`, exact associative-commutative monoid partition invariance, `CheckedSumExactOnSuccess`, and `GatherPreservesValues` |
 | [`lean/PencilSpec/Spec/FftApi.lean`](lean/PencilSpec/Spec/FftApi.lean) | `pencil-fft` public API contracts: axis resolution, real-axis-last / half-spectrum parity ambiguity, `FftNorm`/`R2rNorm`, DCT-I length-1 rejection, and tolerance-bounded endpoint acceptance separated from exact Hermitian symmetry |
 
+### Public API coverage
+
+These specifications describe observable behavior. A row does not imply that
+Lean extracted the Rust implementation or proved that it satisfies the contract.
+
+| `pencil-array` API | Spec module and contract |
+|---|---|
+| `Pencil`, `partition_range`, local storage | `Distribution` defines unique ownership and the public floor and column-major rules. [`ArrayOps`](lean/PencilSpec/Spec/ArrayOps.lean) maps `ValidExtra` indices bijectively to flat slots, first axis fastest. |
+| `get_global`, `local_grid`, external views | `ArrayOps.PublicLocalAccess` ties lookup and grid iteration to one spatial order, independent of empty extra axes. `mutableView_readback` proves lookup sees a write to the corresponding backing slot. |
+| `ManyPencilArray` | `ArrayOps.ManyStep` distinguishes valid, writing and poisoned storage. A complete overwrite can recover a poisoned buffer. Successful writes preserve the inactive tail. |
+| `pointwise2`, `pointwise3`, `pointwise_many`, including views and in-place forms | `ArrayOps` specifies validation order, input indices, atomic validation failure and pure callback results. Only RHS operands may broadcast in place. |
+| Local and distributed transposes, spatial remap | `Transpose`, `P2pTransposeContract`, `Protocol` and `Remap` specify value preservation, communication safety and affine indexing. |
+| Agreement, gather and reductions | `Collectives` and `CollectiveOperationContract` cover preflight, partition invariance and gather. `ArrayOps` separates the scaled MAX/SUM norm used by `l2_norm` and `norm_by` from the rank-ordered fold of mapped partials in `map_reduce*`. |
+
+`ArrayOps` assumes representable sizes and successful allocation. Its uniform
+preflight model excludes rank-local errors such as `AllocationFailed` on one
+rank and `CollectivePreconditionFailed` on its peers. It models norm edge
+precedence separately from the exact finite norm. A NaN component
+wins over an infinite magnitude, including infinity from complex `hypot`.
+Rounding, overflow in the final multiplication (for example, two `f64::MAX`
+values), and overflow when converting the result to `f32` are outside the
+exact model. Either overflow can produce positive infinity. These contracts
+do not specify heap allocation counts, performance, timing values, wire magic
+bytes, FFI behavior or licensing obligations.
+
 ### `PencilSpec.Algorithm.*` (concrete algorithms refining `Spec`)
 
 | Path | Covers |
@@ -125,7 +150,7 @@ Lean 4 (uses `leanprover/lean4:v4.36.0`, `mathlib v4.36.0`, and pinned
 CI; checks the canonical two-file `ScalarKernel.sha256` manifest, runs
 comment-aware `audit_layers.py`, builds `PencilSpec` failing on any `sorry`
 warning, runs isolated layer, namespace, discriminant-instance, manifest,
-protocol and `sorry` audit cases in `test_layer_audit.sh`, runs 18 two-sided `Spec`-only
+protocol and `sorry` audit cases in `test_layer_audit.sh`, runs two-sided `Spec`-only
 witnesses and counterexamples in `test_spec_soundness.sh`, and audits every
 declaration namespace, source-range provenance, `moduleData` import edge, and
 axiom against `{propext, Classical.choice, Quot.sound}`):
