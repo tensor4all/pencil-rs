@@ -200,34 +200,6 @@ where
         return Ok(());
     }
     let mut real_buffer = initialized_vec(real.fold.len()?, R::zero())?;
-    if real.n == 1 {
-        // The pinned backend drops a released pool buffer of capacity one,
-        // which is exactly the per-line real and spectrum slab of a length-one
-        // real axis, so every call would allocate it again. A length-4
-        // transform on the same engine first leaves larger slabs, the
-        // best-fit checkout lends them to the length-one lines, and those are
-        // retained.
-        let real_seed = Fold { dims: [1, 4, 1] };
-        let complex_seed = Fold { dims: [1, 3, 1] };
-        let mut seed_real = [R::zero(); 4];
-        let mut seed_complex = [zero_complex::<R>(); 3];
-        rfft_folded(
-            exec,
-            real_seed,
-            complex_seed,
-            norm,
-            &seed_real,
-            &mut seed_complex,
-        )?;
-        irfft_folded(
-            exec,
-            complex_seed,
-            real_seed,
-            norm,
-            &seed_complex,
-            &mut seed_real,
-        )?;
-    }
     let len = stage.fold.len()?;
     rfft_folded(
         exec,

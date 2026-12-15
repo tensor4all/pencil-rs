@@ -104,21 +104,6 @@ impl R2rStages {
         }
         if let Some((fold, op)) = stages.clone().last() {
             let len = fold.len()?;
-            // FFTW's split real R2R path needs one scratch element at length one,
-            // but the pool retains only buffers with capacity greater than one.
-            if len != 0
-                && fold.dims[1] == 1
-                && !T::IS_COMPLEX
-                && matches!(op, R2rOp::R2r(_))
-                && exec.with(|_, engine| engine.fft_provider().is_some())
-            {
-                op.run(
-                    exec,
-                    Fold { dims: [1, 2, 1] },
-                    norm,
-                    StageBuffers::Split(&[T::zero(); 2], &mut [T::zero(); 2]),
-                )?;
-            }
             let mut destination = initialized_vec(len, T::zero())?;
             if stages.clone().nth(1).is_some() {
                 op.run(

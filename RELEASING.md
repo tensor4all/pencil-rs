@@ -27,10 +27,12 @@ part of this release.
   directly, and native FFTW remains explicit opt-in through `system,fftw`
   (`fftw` alone is a weak feature). Julia is not required.
 - `pencil-fft` with `distributed` is pinned to the `tenferro-fft`,
-  `tenferro-cpu`, and `tenferro-tensor` git revision `11e3c90`, which is
-  unpublishable. Before the first publication, re-check prerequisite A4 (a
-  published tenferro release, 0.14 or later, carrying the same entry points and
-  native `fftw` R2R/DHT) and update the pin, `Cargo.lock`, and these documents
+  `tenferro-cpu`, and `tenferro-tensor` git revision `094f1b9`, which is
+  unpublishable. For prerequisite A4, verify that a published tenferro release
+  provides the same entry points, native `fftw` R2R/DHT, and length-one scratch
+  reuse. Version 0.14.0 on crates.io lacks [the scratch fix](https://github.com/tensor4all/tenferro-rs/pull/3122).
+  Run `distributed_unified_no_alloc` and `distributed_unified_fftw` with the
+  candidate release. Update the dependencies, `Cargo.lock`, and these documents
   together. Do not substitute a 0.13.x release or a path dependency.
 - Use a clean checkout and separate target directories for each compiler.
   A private Cargo home can isolate registry/build settings. Do not include

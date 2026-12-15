@@ -155,8 +155,6 @@ fn real_counts(
 }
 
 /// Compare real calls with the zero-extent control at logical rank nine.
-/// The pinned backend drops released buffers of capacity one. Without seeding,
-/// a length-one call can allocate again every time and still match steady state.
 fn real_cases(world: &mpi::topology::SimpleCommunicator) {
     let ranks = usize::try_from(world.size()).expect("MPI size fits usize");
     let rank_nine = ExtraShape::new(vec![2, 2, 2, 2, 2, 2]).expect("rank-nine extra shape");
