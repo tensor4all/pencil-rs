@@ -7,6 +7,10 @@ use std::{
 thread_local! {
     static EVENT_TRACE: std::cell::RefCell<Vec<&'static str>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static SEND_TRACE: std::cell::RefCell<Vec<(i32, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static WAIT_TRACE: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -556,7 +560,8 @@ where
     P: FnOnce(&PreparedExchange<'p>, &mut [T]),
     A: FnOnce(&mut [T]) -> R,
 {
-    let self_coordinate = plan.self_peer().peer_coordinate;
+    let local = plan.self_peer();
+    let self_coordinate = local.peer_coordinate;
     scope(|send_scope| {
         let mut send_requests = Vec::new();
         let mut receive_requests = Vec::new();
@@ -617,20 +622,19 @@ where
                 }
                 subcommunicator
             });
-            let mut send_tail = &workspace.send_buffer[..send_len];
-            for peer in plan.peers() {
-                let count = peer
-                    .send_spatial_len
-                    .checked_mul(extra_count)
-                    .expect("point-to-point preflight validated send count");
-                if count == 0 {
+            let send_buffer = &workspace.send_buffer[..send_len];
+            // Peer metadata stays in subcommunicator rank order. Rotate only the posts.
+            let (before, from_self) = plan.peers().split_at(local.peer_rank as usize);
+            for peer in from_self.iter().chain(before) {
+                let count = peer.send_spatial_len * extra_count;
+                if count == 0 || (skip_self && peer.peer_coordinate == self_coordinate) {
                     continue;
                 }
-                let (segment, rest) = send_tail.split_at(count);
-                send_tail = rest;
-                if skip_self && peer.peer_coordinate == self_coordinate {
-                    continue;
-                }
+                // INVARIANT: prepare_exchange_counts checked both scaled bounds in usize.
+                let start = peer.send_spatial_displacement * extra_count;
+                let segment = &send_buffer[start..start + count];
+                #[cfg(test)]
+                SEND_TRACE.with_borrow_mut(|v| v.push((peer.peer_rank, segment.as_ptr() as usize)));
                 send_requests.push(
                     subcommunicator
                         .process_at_rank(peer.peer_rank)
@@ -647,7 +651,13 @@ where
         let result = after_receive(&mut workspace.receive_buffer[..receive_len]);
         timed(timing.map(|t| &mut t.send_wait), || {
             for request in send_requests.drain(..) {
+                #[cfg(not(test))]
                 request.wait_without_status();
+                #[cfg(test)]
+                {
+                    let sent = request.wait_for_data();
+                    WAIT_TRACE.with_borrow_mut(|v| v.push(sent.as_ptr() as usize));
+                }
             }
         });
         Ok((prepared, result))
