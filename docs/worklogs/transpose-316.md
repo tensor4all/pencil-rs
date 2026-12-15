@@ -1,0 +1,29 @@
+# Transpose experiment #316
+
+**INCONCLUSIVE**. The host-load gate failed. No sample was discarded or retried. These times do not establish a speedup. 24 of 84 arm observations exceeded the host limits. All timed cells passed the per-rank correctness checks.
+
+The sender walks the suffix starting at its subcommunicator rank, then the prefix. It uses the original scaled displacements, not a cursor over the rotated order. Receive order and the individual MPI waits are unchanged. The Lean model chooses the minimum remaining cyclic distance for both send stages. The previous #256 Waitall probe is not a measurement of this change.
+
+A separate instrumented run of `python3 -B "$D/diagnose.py" 316 ARM 0` timed the send-post loop only, from the end of receive posting through the last send post. Mean per-rank posting time was 156.9 µs for `base-phases` and 148.4 µs for `shift-phases`. These are single diagnostic runs including priming, not adoption evidence. The paired loopback view case favored rotation in all seven rounds, but unrelated CPU activity reached 98% in one observation. Leave this candidate unmerged pending a new complete controlled comparison.
+
+## Paired results
+
+Times are median [min, max] in microseconds per operation over seven rounds. The ratio is the median of paired candidate/baseline times. The primary case is row 0. A win requires paired time ratio median <= 0.99, >=6/7 wins; secondary medians <=1.05; no correctness, allocation or host gate failures. No performance conclusion overrides a failed correctness or noise check.
+
+| ID | Kind | N | Grid | Perm | Loops | Ranks | Transport | Baseline | Candidate | Ratio | Wins |
+|---|---|---:|---:|---:|---:|---:|---|---|---|---:|---:|
+| 0 | view | 64 | 1 | 1 | 320 | 16 | tcp | 591.64 [584.55, 602.86] | 578.03 [574.85, 593.33] | 0.9821 | 7/7 |
+| 1 | view | 64 | 1 | 0 | 320 | 16 | tcp | 547.16 [544.81, 560.33] | 533.11 [530.67, 546.80] | 0.9757 | 7/7 |
+| 2 | view | 64 | 1 | 1 | 600 | 16 | sm | 233.01 [228.16, 274.58] | 229.87 [226.49, 239.58] | 0.9873 | 5/7 |
+| 3 | view | 64 | 1 | 0 | 600 | 16 | sm | 185.54 [181.97, 188.16] | 182.78 [179.49, 185.60] | 0.9853 | 5/7 |
+| 4 | ip | 64 | 1 | 1 | 100 | 8 | sm | 272.13 [268.84, 274.19] | 271.53 [271.03, 277.08] | 0.9988 | 4/7 |
+| 5 | overlap | 64 | 1 | 1 | 80 | 16 | tcp | 1889.08 [1873.96, 4001.80] | 1871.68 [1859.77, 1934.77] | 0.9883 | 7/7 |
+
+[All samples](transpose-316.csv) include the maximum-rank duration of the fixed loop divided by its call count, host utilization fractions and a separate rank-0 phase sample after each loop. Phase samples are not additive across ranks. `ip` times a forward/backward cycle and divides by two. `view` is P2P, `all` is Alltoallv. FFT controls use serial RustFFT except `fftw`, which uses FFTW Estimate with one thread. `overlap` enables the out-of-place callback. Inputs are scalar-extra complex doubles on cubic grids. Grid 1 uses `[P]`, `[2]` to `[0]`, identity or `[2,0,1]` destination. Grid 2 uses `[4,4]`, `[1,2]` to `[0,2]`, destination `[1,2,0]`. FFT uses the planner's routes. Each rank checks transpose results against Alltoallv and FFT errors below 1e-10. The allocation suite observed two Rust request-vector allocations per P2P call and zero for Alltoallv.
+
+## Reproduction
+
+- Base `832ea6d737ca612e69a11076fd9472e33be3609c`, candidate `1b3d3753245d03d173683c29050d45ed20172ef6`. Release binaries (SHA-256) `8595a030c23bd86ed5e3a667882c64a2cf59bf6c1c106f192d8450f962dd4b64` and `baced4fc471f67096f01e7f519977ecaa8fa00d75c56840de1d074f09124eaed`.
+- Host shimanto, Intel Xeon Gold 6226R, Linux x86-64, Rust 1.100.1, Open MPI 5.0.10. Single node only. One rank per core on CPUs 16–31, observer on CPUs 0–15. OB1 with self and shared memory or TCP over `lo`. All thread budgets one. No evidence for a multi-node fabric.
+- `cargo build --release --locked -p pencil-fft --features system,fftw --example transpose_probe` in separate source snapshots with the same external probe. The driver uses a collective exit decision after at least 200 ms of warmup. The first arm alternates by round and case. Start/end CPU windows are one second each over CPUs 16–31. Any maximum above 10% or mean above 4% invalidates the whole experiment.
+- Local evidence directory on shimanto: `/media/shared/kosuke/irflex-build/pencil-256/`. `results/316-manifest.json` records settings and source hashes. `results/316/samples.jsonl` preserves all raw observations. Run `python3 -B "$D/experiment.py" 316 base shift` in a fresh evidence directory after staging both binaries with `build.py`. Probe SHA-256 `1903c2f9c36897c98b070dbd35bb464ba7161f00dc5808fad1291ecdee6d4bb6`. No diagnostic overlay is linked into the measured binaries.
