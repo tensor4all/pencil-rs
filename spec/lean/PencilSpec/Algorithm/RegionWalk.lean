@@ -479,6 +479,80 @@ theorem storage_inj (h : Preflight L r) {p i p' i' : ℕ} (hp : p < (regionWalk 
 
 end Copy
 
+/-! ## Three-dimensional payload tiles
+
+For a contiguous third storage axis, visit a strip of adjacent `z` values
+at each `(x,y)` before moving to the next lane. The logical payload stays
+column-major. The bound on `z` clips the last strip. -/
+section Tiles
+
+variable {L : Layout 3} {r : Region 3} {width : ℕ}
+
+/-- A valid strip and a lane in that strip determine one coordinate, including
+when the last strip is shorter than `width`. -/
+theorem strip_unique (hw : 0 < width) (z extent : ℕ) (hz : z < extent) :
+    ∃! pair : ℕ × ℕ, pair.1 * width + pair.2 = z ∧
+      pair.2 < min width (extent - pair.1 * width) := by
+  have eq := Nat.div_add_mod' z width
+  refine ⟨(z / width, z % width), ⟨eq, lt_min (Nat.mod_lt z hw) (by dsimp; omega)⟩, ?_⟩
+  rintro ⟨tile, lane⟩ ⟨e, h⟩
+  have hl : lane < width := (lt_min_iff.mp h).1
+  dsimp at e ⊢
+  rw [← e, Nat.mul_comm tile, Nat.mul_add_div hw, Nat.div_eq_of_lt hl,
+    Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt hl, Nat.add_zero]
+
+/-- A tile visits run `z * extent[1] + y`. Its computed storage index and
+payload index are exactly those of the original walk in both directions. -/
+theorem strip_offsets (h : Preflight L r) (unit : L.stride 2 = 1)
+    (tile lane y x : ℕ) (clip : lane < min width (r.ext 2 - tile * width))
+    (hy : y < r.ext 1) (hx : x < r.ext 0) :
+    let z := tile * width + lane
+    let p := z * r.ext 1 + y
+    let slot := p * r.ext 0 + x
+    let storage := L.off r.lo + y * L.stride 1 + x * L.stride 0 + z
+    slot < r.size ∧ payloadCopy (regionWalk L r) true p x = (storage, slot) ∧
+      payloadCopy (regionWalk L r) false p x = (slot, storage) := by
+  intro z p slot storage
+  have hz : z < r.ext 2 := by
+    have := (lt_min_iff.mp clip).2
+    unfold z; omega
+  have hp : p < (regionWalk L r).outerLen := by
+    rw [Walk.outerLen, Fin.prod_univ_two]
+    change z * r.ext 1 + y < r.ext 1 * r.ext 2
+    rw [Nat.mul_comm (r.ext 1)]
+    exact lt_of_lt_of_le (Nat.add_lt_add_left hy _) (by
+      rw [← Nat.succ_mul]; exact Nat.mul_le_mul_right _ hz)
+  have coord := (regionWalk L r).cursorAt_counter p hp
+  have cy : ((regionWalk L r).cursorAt p).counter 0 = y := by
+    rw [coord]; change (z * r.ext 1 + y) % r.ext 1 = y
+    rw [Nat.mul_comm z, Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt hy]
+  have cz : ((regionWalk L r).cursorAt p).counter 1 = z := by
+    rw [coord]; change ((z * r.ext 1 + y) / r.ext 1) % r.ext 2 = z
+    rw [Nat.mul_comm z, Nat.mul_add_div (h.ext_pos 1), Nat.div_eq_of_lt hy,
+      Nat.add_zero, Nat.mod_eq_of_lt hz]
+  have off : ((regionWalk L r).cursorAt p).offset + x * L.stride 0 = storage := by
+    rw [((regionWalk L r).cursorAt_spec p hp).2.2, Fin.sum_univ_two, cy, cz]
+    change L.off r.lo + (y * L.stride 1 + z * L.stride 2) + x * L.stride 0 = storage
+    rw [unit, Nat.mul_one]; unfold storage; omega
+  refine ⟨slot_lt L p x hp hx, ?_, ?_⟩ <;>
+    simp only [payloadCopy, runIndex_eq, payloadStart_eq, ↓reduceIte] <;>
+    rw [show (regionWalk L r).runStride = L.stride 0 from rfl, off] <;> rfl
+
+/-- Inverse of the flattened `(z,y,x)` index. Together with `strip_unique`
+this supplies the unique tile visit for every slot. -/
+theorem strip_decode (h : Preflight L r) (k : ℕ) (hk : k < r.size) :
+    let p := k / r.ext 0
+    p / r.ext 1 < r.ext 2 ∧ p % r.ext 1 < r.ext 1 ∧ k % r.ext 0 < r.ext 0 ∧
+    (p / r.ext 1 * r.ext 1 + p % r.ext 1) * r.ext 0 + k % r.ext 0 = k := by
+  intro p
+  obtain ⟨hp, hx, eq⟩ := slot_run h k hk
+  rw [Walk.outerLen, Fin.prod_univ_two] at hp
+  change p < r.ext 1 * r.ext 2 at hp
+  rw [Nat.div_add_mod' p, Nat.div_lt_iff_lt_mul (h.ext_pos 1), Nat.mul_comm (r.ext 2)]
+  exact ⟨hp, Nat.mod_lt _ (h.ext_pos 1), hx, eq⟩
+
+end Tiles
+
 section Between
 
 variable {n : ℕ} {Ls Ld : Layout (n + 1)} {r : Region (n + 1)}
