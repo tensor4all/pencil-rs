@@ -57,6 +57,27 @@ exact model. Either overflow can produce positive infinity. These contracts
 do not specify heap allocation counts, performance, timing values, wire magic
 bytes, FFI behavior or licensing obligations.
 
+### `pencil-io` persistence
+
+[`IoPersistence`](lean/PencilSpec/Spec/IoPersistence.lean) describes one operation
+at a time. Each check assumes earlier checks succeeded. Passing a check does
+not guarantee that a later transfer or close succeeds.
+
+| Public behavior | `IoPersistence` contract |
+|---|---|
+| Scalar codes and widths | `PublicScalarDecoder` separates unsupported retired codes from malformed input. Named MPI requires the historical width, valid metadata and a commit. `NamedScanContract` keeps the committed prefix readable when scanning stops. |
+| Element counts and HDF5 axes | `ZeroFirstCheckedProductSpec` applies to `format::element_count`, not checked prefix products in collections or named records. `hdf5_axis_reversal` proves that reversing both extents and coordinates preserves the flat offset. |
+| Single-dataset MPI and HDF5, named datasets | `LogicalPersistenceRoundTrip` preserves logical values across grids and decompositions, with equal global and extra shapes. `serialDist` models one participant, not a zero-dimensional MPI constructor. `Hdf5FilterInvariance` covers accepted chunk, shuffle and deflate settings. |
+| Chunked MPI and raw input | `ChunkedPersistenceContract` requires the same grid, rank mapping, decomposition and permutation and preserves each physical slice. `RawReadContract` uses the caller's offset, component decoder and byte order. It accepts trailing data without format detection. |
+| Commit and corruption errors | `CommitContract` distinguishes incomplete files, malformed catalog headers and invalid named tails. `PublicChunkedFile` separates a short 96-byte prefix read from an invalid file. |
+| Destination and file publication | `ReadErrorPreservesDestination` covers returned errors. `ExclusiveCreateContract` forbids overwriting an existing file but makes no rollback promise for a failed new write. |
+| Collective preflight | `DescriptorAgreement` assumes successful descriptor construction, size checks and allocation. `KeyAgreement` separates named key byte length from content and HDF5 session group paths. `MixedHdf5MetadataContract` preserves local errors only when all ranks fail. |
+| MPI payload size | `PayloadByteLimitContract` checks every rank before packing or staging. The limit is `2^31 - 1` bytes per local payload, combined for collections and per record for sessions. It excludes HDF5 and metadata-only catalogs. |
+
+The model does not parse wire magic bytes, simulate filesystem crashes or prove
+native library behavior. It assumes valid distributions, file layouts and
+scalar codecs. Persistent handle lifetimes are separate from these checks.
+
 ### `PencilSpec.Algorithm.*` (concrete algorithms refining `Spec`)
 
 | Path | Covers |
