@@ -16,6 +16,11 @@ fn views_validate_storage_and_expose_permuted_local_layout() {
     if world.size() != 1 {
         let topology = MpiTopology::<1>::new(&world, [world.size() as usize]).unwrap();
         check_callback_schedule(&topology);
+        if matches!(world.size(), 4 | 6) {
+            let grid = MpiTopology::<2>::new(&world, [world.size() as usize / 2, 2]).unwrap();
+            check_send_order(&grid, [11, 7, 5]);
+            check_send_order(&grid, [2, 1, 5]);
+        }
         check_packed_self(&topology);
         return;
     }
@@ -294,6 +299,55 @@ fn check_packed_self(topology: &Arc<MpiTopology<1>>) {
                 .count();
             assert_eq!(posts.iter().filter(|(s, _)| *s == send).count(), count);
         }
+    }
+}
+
+fn check_send_order(topology: &Arc<MpiTopology<2>>, shape: [usize; 3]) {
+    use crate::point_to_point_transpose::{SEND_TRACE, WAIT_TRACE};
+
+    let src = Pencil::new(Arc::clone(topology), shape, [0, 2]).unwrap();
+    let dst = Pencil::new(Arc::clone(topology), shape, [1, 2]).unwrap();
+    let plan = PointToPointTransposePlan::new(src.clone(), dst.clone()).unwrap();
+    let extra = ExtraShape::new([2]).unwrap();
+    let req = plan.workspace_requirements(&extra).unwrap();
+    let mut ws = TransposeWorkspace::from_vecs(vec![0; req.send_len], vec![0; req.receive_len]);
+    let mut array =
+        ManyPencilArray::from_elem(vec![src.clone(), dst.clone()], 0, extra.clone(), 0_i32)
+            .unwrap();
+    let mut out = vec![0; req.receive_len];
+    let comm = topology.subcommunicator(0);
+    for in_place in [false, true] {
+        SEND_TRACE.with_borrow_mut(Vec::clear);
+        WAIT_TRACE.with_borrow_mut(Vec::clear);
+        if in_place {
+            plan.execute_in_place(&mut array, &mut ws).unwrap();
+        } else {
+            plan.execute_views_with_callback(
+                array.active_view().unwrap(),
+                PencilArrayViewMut::new(&dst, &extra, &mut out).unwrap(),
+                &mut ws,
+                |_| Ok::<_, ()>(()),
+            )
+            .unwrap();
+        }
+        let peers: Vec<_> = (0..comm.size())
+            .map(|step| (comm.rank() + step) % comm.size())
+            .filter(|&peer| {
+                let mut coord = [0];
+                comm.rank_to_coordinates_into(peer, &mut coord);
+                let i = coord[0] as usize;
+                let n = comm.size() as usize;
+                peer != comm.rank()
+                    && src.local_len() != 0
+                    && shape[1] * i / n < shape[1] * (i + 1) / n
+            })
+            .collect();
+        let sent = SEND_TRACE.take();
+        assert_eq!(sent.iter().map(|x| x.0).collect::<Vec<_>>(), peers);
+        assert_eq!(
+            WAIT_TRACE.take(),
+            sent.iter().map(|x| x.1).collect::<Vec<_>>()
+        );
     }
 }
 

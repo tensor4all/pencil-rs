@@ -100,10 +100,10 @@ private theorem mark_receive (a : Ranks n) (r : Fin n) (q : Phase n)
   exact Or.inl (Step.receive r ok comm (by rw [hr]) (by rw [hr]))
 
 omit [NeZero n] in
-private theorem new_post {left peers : Finset (Fin n)} (sub : left ⊆ peers) (h : left.Nonempty) :
-    peers \ left.erase (left.min' h) ≠ ∅ := by
+private theorem new_post {left peers : Finset (Fin n)} (sub : left ⊆ peers) {i} (h : i ∈ left) :
+    peers \ left.erase i ≠ ∅ := by
   intro eq
-  exact Finset.notMem_erase _ _ (Finset.sdiff_eq_empty_iff_subset.mp eq (sub (left.min'_mem h)))
+  exact Finset.notMem_erase _ _ (Finset.sdiff_eq_empty_iff_subset.mp eq (sub h))
 
 private theorem local_step (a : Ranks n) (r : Fin n) (q t : Phase n) (event : Action n)
     (ok : Admitted (input p)) (eq : a r = q) (valid : Valid p r q)
@@ -117,7 +117,7 @@ private theorem local_step (a : Ranks n) (r : Fin n) (q t : Phase n) (event : Ac
       simp only [ite_true, List.mem_singleton, Prod.mk.injEq] at step
       rw [step.2]
       apply post_step p a r _ ok _ (by rw [eq]; rfl)
-      exact decide_eq_true (Or.inl (new_post valid h))
+      exact decide_eq_true (Or.inl (new_post valid (left.min'_mem h)))
     · rename_i h
       simp only [List.mem_singleton, Prod.mk.injEq] at step
       rw [step.2]
@@ -130,7 +130,7 @@ private theorem local_step (a : Ranks n) (r : Fin n) (q t : Phase n) (event : Ac
       simp only [ite_true, List.mem_singleton, Prod.mk.injEq] at step
       rw [step.2]
       apply post_step p a r _ ok _ (by rw [eq]; rfl)
-      exact decide_eq_true (Or.inr (new_post valid h))
+      exact decide_eq_true (Or.inr (new_post valid (sendPeer_mem r h)))
     · rename_i h
       simp only [List.mem_singleton, Prod.mk.injEq] at step
       rw [step.2]
@@ -181,7 +181,7 @@ private theorem local_step (a : Ranks n) (r : Fin n) (q t : Phase n) (event : Ac
       · simp only [List.mem_singleton, Prod.mk.injEq] at step
         rw [step.2]
         have hn := h.ne_empty
-        by_cases empty : left.erase (left.min' h) = ∅
+        by_cases empty : left.erase (sendPeer r left h) = ∅
         · have nonempty : outgoing p r ≠ ∅ := (h.mono valid).ne_empty
           have sender : (input p).sends r = true := decide_eq_true nonempty
           have comm := has_post p a r (by rw [eq]; exact decide_eq_true (Or.inr nonempty))
