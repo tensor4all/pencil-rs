@@ -135,9 +135,6 @@ change these error and acceptance outcomes:
   even when earlier extents would overflow; a nonzero shape that overflows is
   still rejected with `SizeLimit` (#193).
 
-There is no `CHANGELOG` in this repository; the audit worklog is the migration
-record.
-
 No Julia, FFTW, or GPU is required. If transforms are also needed, use
 `tenferro-fft` directly for local real-to-real transforms and `pencil-fft` for
 the distributed and native FFTW paths. Source license: MIT OR Apache-2.0; see

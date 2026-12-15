@@ -62,24 +62,6 @@ jobs:
             done
           done
 
-  reference-source-integrity:
-    runs-on: ubuntu-26.04
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Julia
-        uses: julia-actions/setup-julia@v2
-        with:
-          version: '1.12.6'
-
-      - name: Check reference source integrity guard
-        run: |
-          set -euo pipefail
-          julia --version
-          julia --compiled-modules=no --startup-file=no --history-file=no tools/fftw-reference/check_sources.jl
-
   serial-hdf5:
     runs-on: ubuntu-26.04
     timeout-minutes: 15

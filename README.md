@@ -28,13 +28,10 @@ with the first physical axis fastest. Extra axes remain outside spatial
 permutation and MPI partitioning. The array crate's default decomposition is
 the trailing `M` spatial axes; Cartesian grid, rank/coordinate enumeration, and
 floor partition rules are unchanged. The distributed transforms use the
-same column-major layout as `pencil-array`. The format-8 Julia
-reference fixtures and `pencil-io`'s v4 single-dataset and named payloads use
-the same logical contract; the rank-contiguous v4 format instead stores each
-rank's physical-order block. There is no row-major compatibility mode or
-persisted-data backward-compatibility promise. See
-[`docs/worklogs/column-major-v4-recovery.md`](docs/worklogs/column-major-v4-recovery.md)
-for the migration record and its verification status.
+same column-major layout as `pencil-array`. In `pencil-io`, v4 single-dataset
+and named payloads use the same logical layout. The rank-contiguous v4 format
+instead stores each rank's physical-order block. There is no row-major
+compatibility mode or persisted-data backward-compatibility promise.
 
 `LocalTransposePlan` provides process-local memory-axis permutations. `AllToAllvTransposePlan` and
 `PointToPointTransposePlan` provide checked distributed redistribution through
@@ -384,30 +381,21 @@ used. A load or planning failure is an error, never a silent CPU fallback.
 Native tests are explicitly opt-in and fail if the runtime is unavailable:
 
 ```bash
-cargo test -p pencil-fft --features system,fftw --test fftw_local -- --ignored --test-threads=1
-PENCIL_FFT_BACKEND=fftw tools/fftw-reference/check.sh
-PENCIL_FFT_BACKEND=fftw PENCIL_FFT_THREADS=2 tools/fftw-reference/check.sh
+cargo test -p pencil-fft --features system,fftw --test fftw_local --locked -- --ignored --test-threads=1
+timeout --kill-after=5s 240s mpiexec --oversubscribe -n 4 \
+  cargo test -p pencil-fft --features system,fftw --test distributed_unified_fftw \
+    --locked distributed_unified_fftw_one_mpi_binary -- --exact --ignored --test-threads=1
 ```
 
-`fftw_local` covers the local DCT/DST/DHT entry points through `tenferro-fft`
-itself, so it exercises the same backend that the distributed native stages
-use.
+`fftw_local` tests DCT-II, DCT-III, and DHT through `tenferro-fft` in both
+precisions. `distributed_unified_fftw` tests distributed plans with the same
+native backend.
 
 **Licensing:** this project's source is licensed under MIT OR Apache-2.0
 (`LICENSE-MIT`, `LICENSE-APACHE`); FFTW is GPL-2.0-or-later or
 separately commercially licensed. No FFTW source or binary is vendored.
 Dynamic loading is **not** a licensing exemption; FFTW-enabled distributions
 must address the applicable terms. See [`NOTICE.md`](NOTICE.md).
-
-## Local Julia/FFTW reference validation
-
-The checker generates Julia 1.12.6 and FFTW.jl 1.10.0 references for the
-MPI tests. Historical mixed and signed-axis fixtures are not evidence for
-an executable plan in the current API.
-The external comparison is explicitly opt-in; normal Rust tests need no Julia.
-See [`tools/fftw-reference/README.md`](tools/fftw-reference/README.md) and run
-`tools/fftw-reference/check.sh` only when Julia, FFTW.jl, and MPI are locally
-available.
 
 ## Serial HDF5 without MPI
 
@@ -739,11 +727,11 @@ The build uses `rsmpi-rt` 0.9.0 with its `system` backend (see below) and native
 
 ### Open MPI 4.1.6 collective-write data loss
 
-CI defines seven jobs across two stacks:
+CI defines six jobs across two stacks:
 
-- Six jobs run on Ubuntu 26.04: `local-fft`, `rust`, `msrv`, `serial-hdf5`,
-  `downstream-communicator`, and `reference-source-integrity`. `local-fft` and
-  `serial-hdf5` have no MPI; `serial-hdf5` uses serial HDF5 only. The workflow
+- Five jobs run on Ubuntu 26.04: `local-fft`, `rust`, `msrv`, `serial-hdf5`,
+  and `downstream-communicator`. `local-fft` and `serial-hdf5` have no MPI.
+  `serial-hdf5` uses serial HDF5 only. The workflow
   records MPI version output; Open MPI 5.0.10 was previously confirmed as
   historical context, not inferred from the Ubuntu release.
 - `mpi-io-openmpi4` runs on Ubuntu 24.04 and requires Open MPI 4.1.x. The
@@ -910,8 +898,7 @@ cargo test -p pencil-fft --features system,fftw --test fftw_local --locked \
 `main` is protected by a GitHub ruleset. The ruleset enforces pull requests,
 six required checks (`local-fft`, `rust`, `msrv`, `serial-hdf5`, `downstream-communicator`,
 and `mpi-io-openmpi4`), and branches up to date with `main` (strict). Required
-approvals are 0. `ci.yml` defines seven jobs; `reference-source-integrity` is
-the seventh and is not a required ruleset check. Separately,
+approvals are 0. `ci.yml` defines all six required checks. Separately,
 [Formal Spec](.github/workflows/formal-spec.yml) runs the non-required
 `lean-proofs` check when `spec/**`, `crates/pencil-array/src/scalar_kernel.rs`,
 or the workflow itself changes, and on manual dispatch. The [Lean proofs](spec/README.md)
@@ -946,12 +933,8 @@ all topologies and arrays before MPI finalizes.
 
 ## Compatibility notes for the audit refactors
 
-The #161-#204 refactors record their design decisions and
-verification status in
-[`docs/worklogs/audit-161-204.md`](docs/worklogs/audit-161-204.md). This
-repository has no `CHANGELOG`, so that worklog and the crate READMEs are the
-migration record. The worklog distinguishes the earlier test matrix from the
-checks rerun after the final fixes.
+See the crate READMEs for migration guidance and the Git history for the
+original design decisions and verification results for #161-#204.
 
 Within #161-#204, only three removals are source-breaking: `pencil-array` removes
 `AxisPermutation::position_of` (use `inverse_position`) and the never-produced

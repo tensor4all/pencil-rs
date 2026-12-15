@@ -102,10 +102,10 @@ single call's point-to-point and out-of-place limits for every member. An
 arbitrary member panic is fail-stop through MPI abort, not recovery.
 
 **Column-major contract:** All distributed plans use the same column-major
-layout as `pencil-array`. The format-8 Julia reference fixtures and `pencil-io`'s v4
-single-dataset and named payloads use the same logical `[spatial..., extra...]`
-contract; the rank-contiguous v4 format stores physical-order blocks. There is
-no row-major mode or persisted-data backward-compatibility promise.
+layout as `pencil-array`. In `pencil-io`, v4 single-dataset and named payloads
+use the same logical `[spatial..., extra...]` layout. The rank-contiguous v4
+format stores physical-order blocks. There is no row-major mode or
+persisted-data backward-compatibility promise.
 
 FFTW-backed DCT/DST-I-IV and DHT use FFTW's dedicated native real-to-real
 kernels, including componentwise complex transforms, rather than complex FFT
