@@ -1,12 +1,34 @@
 # Transpose experiment #316
 
+## Complete repeat after #324
+
+**INCONCLUSIVE**. 7 of 84 host observations failed. The shared-memory view, in-place and FFT controls encountered host interference. The primary TCP pairs favored rotation, but the whole comparison remains inconclusive. Keep the draft unmerged. Both paths now skip MPI self requests after #324.
+
+We repeated every case, including both arms in each of seven rounds, without pooling any samples from the first experiment. The primary metric, gates, order, driver, hardware, CPU placement and warmup were unchanged. The original experiment below remains inconclusive. The runner required ten consecutive quiet seconds before starting each suite. The maximum observed pre/post CPU load was 65.31%. All ranks passed the correctness checks.
+
+| Case ID below | Baseline µs, median [min, max] | Candidate µs, median [min, max] | Paired median ratio | Wins |
+|---|---:|---:|---:|---:|
+| 0 | 591.82 [590.29, 594.51] | 580.47 [579.39, 583.58] | 0.97993 | 7/7 |
+| 1 | 549.75 [547.69, 552.53] | 537.60 [535.62, 547.34] | 0.97919 | 7/7 |
+| 2 | 233.09 [230.01, 238.34] | 230.69 [227.62, 334.03] | 0.99246 | 5/7 |
+| 3 | 184.28 [183.01, 188.06] | 183.08 [178.81, 186.32] | 0.99266 | 5/7 |
+| 4 | 269.81 [266.44, 274.32] | 269.35 [267.44, 271.58] | 0.99427 | 5/7 |
+| 5 | 1887.08 [1878.99, 1903.18] | 1873.77 [1868.33, 6290.77] | 0.99295 | 6/7 |
+
+[All repeat samples](transpose-316-repeat.csv) use the original case IDs and timing units. The local repeat directory on shimanto is `/media/shared/kosuke/irflex-build/pencil-256/rerun1/`. The command was `taskset -c 0-15 python3 -B "$D/experiment.py" 316 base shift` with `D` set to that directory. `results/316-manifest.json` records both pins and hashes. We rejected a shared-target staging attempt before timing because it produced identical binaries. The repeat used separate Cargo target directories, removed both workspace crates' cached artifacts, and verified recompilation. The measured binaries had no phase instrumentation.
+
+- Base `8cc2fe31cae1633e7cccf74109fdd4de49a3c56c`, SHA-256 `d02d04002081a96ea1cf73b0702502fd184b9603309a7866c38a45c0109c6ae9`.
+- Candidate `1faf007827bfa88f5f413cf473383fbb3fcc0190`, SHA-256 `259914ddae8ee474ebef5bba20e4578152b98b6a9e35c36cdce99f1eaf9601a9`.
+
+## Original experiment (retained, not used for adoption)
+
 **INCONCLUSIVE**. The host-load gate failed. No sample was discarded or retried. These times do not establish a speedup. 24 of 84 arm observations exceeded the host limits. All timed cells passed the per-rank correctness checks.
 
 The sender walks the suffix starting at its subcommunicator rank, then the prefix. It uses the original scaled displacements, not a cursor over the rotated order. Receive order and the individual MPI waits are unchanged. The Lean model chooses the minimum remaining cyclic distance for both send stages. The previous #256 Waitall probe is not a measurement of this change.
 
 A separate instrumented run of `python3 -B "$D/diagnose.py" 316 ARM 0` timed the send-post loop only, from the end of receive posting through the last send post. Mean per-rank posting time was 156.9 µs for `base-phases` and 148.4 µs for `shift-phases`. These are single diagnostic runs including priming, not adoption evidence. The paired loopback view case favored rotation in all seven rounds, but unrelated CPU activity reached 98% in one observation. Leave this candidate unmerged pending a new complete controlled comparison.
 
-## Paired results
+### Original paired results
 
 Times are median [min, max] in microseconds per operation over seven rounds. The ratio is the median of paired candidate/baseline times. The primary case is row 0. A win requires paired time ratio median <= 0.99, >=6/7 wins; secondary medians <=1.05; no correctness, allocation or host gate failures. No performance conclusion overrides a failed correctness or noise check.
 
@@ -21,7 +43,7 @@ Times are median [min, max] in microseconds per operation over seven rounds. The
 
 [All samples](transpose-316.csv) include the maximum-rank duration of the fixed loop divided by its call count, host utilization fractions and a separate rank-0 phase sample after each loop. Phase samples are not additive across ranks. `ip` times a forward/backward cycle and divides by two. `view` is P2P, `all` is Alltoallv. FFT controls use serial RustFFT except `fftw`, which uses FFTW Estimate with one thread. `overlap` enables the out-of-place callback. Inputs are scalar-extra complex doubles on cubic grids. Grid 1 uses `[P]`, `[2]` to `[0]`, identity or `[2,0,1]` destination. Grid 2 uses `[4,4]`, `[1,2]` to `[0,2]`, destination `[1,2,0]`. FFT uses the planner's routes. Each rank checks transpose results against Alltoallv and FFT errors below 1e-10. The allocation suite observed two Rust request-vector allocations per P2P call and zero for Alltoallv.
 
-## Reproduction
+### Original reproduction
 
 - Base `832ea6d737ca612e69a11076fd9472e33be3609c`, candidate `1b3d3753245d03d173683c29050d45ed20172ef6`. Release binaries (SHA-256) `8595a030c23bd86ed5e3a667882c64a2cf59bf6c1c106f192d8450f962dd4b64` and `baced4fc471f67096f01e7f519977ecaa8fa00d75c56840de1d074f09124eaed`.
 - Host shimanto, Intel Xeon Gold 6226R, Linux x86-64, Rust 1.100.1, Open MPI 5.0.10. Single node only. One rank per core on CPUs 16–31, observer on CPUs 0–15. OB1 with self and shared memory or TCP over `lo`. All thread budgets one. No evidence for a multi-node fabric.
