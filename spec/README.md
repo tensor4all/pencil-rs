@@ -40,14 +40,16 @@ Lean extracted the Rust implementation or proved that it satisfies the contract.
 | `pencil-array` API | Spec module and contract |
 |---|---|
 | `Pencil`, `partition_range`, local storage | `Distribution` defines unique ownership and the public floor and column-major rules. [`ArrayOps`](lean/PencilSpec/Spec/ArrayOps.lean) maps `ValidExtra` indices bijectively to flat slots, first axis fastest. |
-| `get_global`, `local_grid`, external views | `ArrayOps` ties local lookup and physical iteration to the same spatial order, independent of empty extra axes. It checks coordinate lengths, exact slice length and write-through behavior. |
+| `get_global`, `local_grid`, external views | `ArrayOps.PublicLocalAccess` ties lookup and grid iteration to one spatial order, independent of empty extra axes. `mutableView_readback` proves lookup sees a write to the corresponding backing slot. |
 | `ManyPencilArray` | `ArrayOps.ManyStep` distinguishes valid, writing and poisoned storage. A complete overwrite can recover a poisoned buffer. Successful writes preserve the inactive tail. |
 | `pointwise2`, `pointwise3`, `pointwise_many`, including views and in-place forms | `ArrayOps` specifies validation order, input indices, atomic validation failure and pure callback results. Only RHS operands may broadcast in place. |
 | Local and distributed transposes, spatial remap | `Transpose`, `P2pTransposeContract`, `Protocol` and `Remap` specify value preservation, communication safety and affine indexing. |
 | Agreement, gather and reductions | `Collectives` and `CollectiveOperationContract` cover preflight, partition invariance and gather. `ArrayOps` separates the scaled MAX/SUM norm used by `l2_norm` and `norm_by` from the rank-ordered fold of mapped partials in `map_reduce*`. |
 
-`ArrayOps` assumes representable sizes and successful allocation. It models
-norm edge precedence separately from the exact finite norm. A NaN component
+`ArrayOps` assumes representable sizes and successful allocation. Its uniform
+preflight model excludes rank-local errors such as `AllocationFailed` on one
+rank and `CollectivePreconditionFailed` on its peers. It models norm edge
+precedence separately from the exact finite norm. A NaN component
 wins over an infinite magnitude, including infinity from complex `hypot`.
 Rounding, overflow in the final multiplication (for example, two `f64::MAX`
 values), and overflow when converting the result to `f32` are outside the

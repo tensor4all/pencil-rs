@@ -453,10 +453,34 @@ theorem remote_valid_point :
   exact absurd (bad.1.2.2 0).1 (by decide)
 
 theorem external_view : ExternalViewLenContract 2 [3] 6 true ∧
-    ¬ ExternalViewLenContract 2 [3] 7 true ∧
-    MutableViewWrite (fun _ : Fin 2 => 0) (fun j => if j = 1 then 9 else 0) 1 9 := by
-  refine ⟨⟨fun _ => rfl, fun _ => rfl⟩, fun h => absurd (h.mp rfl) (by decide), ?_⟩
-  funext j; fin_cases j <;> rfl
+    ¬ ExternalViewLenContract 2 [3] 7 true :=
+  ⟨⟨fun _ => rfl, fun _ => rfl⟩, fun h => absurd (h.mp rfl) (by decide)⟩
+
+theorem shared_order : ∃ L lookup,
+    PublicLocalAccess (shape := []) (Equiv.refl _) physical L (fun _ => 7) lookup
+      (fun _ => 2) (fun _ _ => 7) (some fun _ _ => 7) ∧
+    ¬ PublicLocalAccess (Equiv.swap 0 1) physical L (fun _ => 7) lookup
+      (fun _ => 2) (fun _ _ => 7) (some fun _ _ => 7) := by
+  obtain ⟨L, slots, ⟨lookup, reads, _⟩, _⟩ := lookup_owned_and_remote
+  exact ⟨L, lookup, ⟨spatial_order, slots, reads, grid_duplicate_values.1⟩,
+    fun bad => wrong_spatial_order bad.spatial⟩
+
+theorem view_write_slot :
+    let p : Point square originRank [] := ⟨((squarePoint 0 1).val, []),
+      (squarePoint 0 1).property, .nil⟩
+    ∃ L : LocalStorageLayout (Point square originRank []) 4 [].prod,
+      MutableViewWrite L p (fun _ => 0) (fun j => if j.val = 2 then 9 else 0) 9 ∧
+      ¬ MutableViewWrite L p (fun _ => 0) (fun _ => 0) 9 := by
+  intro p
+  obtain ⟨L, slots⟩ := factoredLayout_exists physical []
+  have hs : L.slot p = (⟨2, by decide⟩ : Fin (4 * [].prod)) := Fin.ext (slots p)
+  refine ⟨L, ?_, ?_⟩
+  · rw [MutableViewWrite, hs]
+    funext j; fin_cases j <;> rfl
+  · intro h
+    have bad := congrFun h (L.slot p)
+    rw [Function.update_self] at bad
+    contradiction
 
 variable {N M k : ℕ} (R : ManyRegistry N M k) (i : Fin k) (b : Buffer R ℕ)
 
@@ -479,6 +503,18 @@ theorem write_lifecycle :
 
 theorem cannot_commit_poison : ¬ ManyStep R (.write .commitInPlaceWrite i (fun _ => 7))
     .ok (.poisoned, b) (.valid i, b) := many_poisoned_rejects_commit R b i _ _ _
+
+theorem poison_access (out t) :
+    ManyStep R .intoStorage .ok (.poisoned, b) (.poisoned, b) ∧
+    ¬ ManyStep R .intoParts out (.poisoned, b) t ∧
+    ¬ ManyStep R .activePencil out (.poisoned, b) t := by
+  refine ⟨.intoStorage trivial, ?_, ?_⟩ <;> intro step <;> cases step
+
+theorem layout_failure (a : Fin k) :
+    ManyStep R .findLayoutFail .preflightError (.valid a, b) (.valid a, b) ∧
+    ∀ t, ManyStep R .findLayoutFail .preflightError (.valid a, b) t → t = (.valid a, b) := by
+  refine ⟨.findLayoutFail trivial, ?_⟩
+  intro t step; cases step; rfl
 
 theorem corrupted_tail (j : Fin R.storageLen) (hj : R.activeLen i ≤ j.val) :
     ¬ ManyStep R (.write .overwriteWith i (fun _ => 1)) .ok
@@ -531,6 +567,19 @@ theorem concrete_tail :
   have h : 4 ≤ registry.storageLen := registry.activeLen_le 0
   exact corrupted_tail registry 1 ⟨2, by omega⟩ (le_refl 2)
 
+theorem failed_overwrite_tail :
+    let failed := fun after => ManyStep registry (.overwriteWithErrOrUnwind 1) .errorOrUnwind
+      (.valid 0, fun _ => 0) (.poisoned, after)
+    failed (fun j => if j.val < 2 then 1 else 0) ∧ ¬ failed (fun _ => 1) := by
+  intro failed
+  have h : 4 ≤ registry.storageLen := registry.activeLen_le 0
+  constructor
+  · refine .failedOverwrite trivial ?_
+    intro j hj; exact ite_eq_right (not_lt.mpr hj)
+  · intro step
+    cases step with
+    | failedOverwrite _ tail => exact Nat.one_ne_zero (tail ⟨2, by omega⟩ (le_refl 2))
+
 private def operand (id : ℕ) (shape : List ℕ) : Operand 2 1 :=
   ⟨⟨id, square, Equiv.refl _⟩, shape⟩
 
@@ -566,6 +615,21 @@ theorem pointwise_values :
   · intro g _ e he
     cases he with | cons _ _ => rfl
 
+private def inPlaceSum (v : ℕ) : Prop :=
+  PointwiseContract (A := fun _ : Fin 1 => ℕ) .two .layoutsFirst (fun _ => operand 0 [])
+    (operand 0 []) (some (operand 0 [])) originRank (fun _ _ _ => 3)
+    (fun old xs => old.getD 0 + xs 0) (fun _ _ => 5) (fun _ _ => v) none
+
+theorem old_left_value : inPlaceSum 8 ∧ ¬ inPlaceSum 3 := by
+  constructor
+  · refine ⟨.twoInPlace, ?_, ?_, by decide, fun _ => ⟨?_, .nil⟩, fun _ _ _ _ => rfl⟩
+    · intro l h; cases h; exact ⟨⟨rfl, rfl, rfl, rfl, rfl⟩, rfl⟩
+    · simp [validationError, List.finRange_succ, SameLayout, operand]; rfl
+    · exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+  · intro h
+    have bad : 3 = 8 := h.2.2.2.2.2 _ (squarePoint 0 0).property [] .nil
+    contradiction
+
 theorem invalid_layout_preserves_output :
     ¬ PointwiseContract (A := fun _ : Fin 1 => ℕ) .many (.perInput 0) (fun _ => operand 1 [2])
       (operand 0 [2]) none originRank (fun _ _ _ => 1) (fun _ xs => xs 0)
@@ -587,11 +651,20 @@ theorem norm_preflight :
   exact ⟨⟨by simp, fun _ => rfl⟩, fun h => by cases h.2 0⟩
 
 theorem finite_norm :
-    finiteNorm (fun _ : Unit => 1) [[()], []] = 1 ∧
-    finiteNorm (fun _ : Unit => 1) [[()], []] ≠ 0 := by
+    let valid := fun zero edge (value : ℝ) =>
+      NormContract (Err := Unit) (.ok ()) ⟨false, false, zero⟩ (fun _ : Unit => 1) [[()], []]
+        (fun _ => .ok (edge, some value))
+    valid false .finitePos 1 ∧ ¬ valid false .finitePos 0 ∧ ¬ valid true .zero 0 := by
+  intro valid
   have h : normSq (fun _ : Unit => 1) [[()], []] = 1 := by
     simp [normSq, foldShards, foldMonoid]
-  simp [finiteNorm, h]
+  refine ⟨⟨fun _ _ _ => by simp [h], fun _ => ?_⟩, ?_, ?_⟩
+  · simp [normEdge, finiteNorm, h]; rfl
+  · intro bad
+    have heq := bad.2 0
+    simp [normEdge, finiteNorm, h, Except.map] at heq
+  · intro bad
+    exact one_ne_zero (h.symm.trans ((bad.1 rfl rfl rfl).mp rfl))
 
 theorem rank_ordered_map :
     MapReduceContract (Err := Unit) (.ok ()) (fun x => [x]) (· ++ ·) [] [[1], [2]]
@@ -629,7 +702,8 @@ open Lean in
     ``idle_peer_success,
     ``no_early_callback,
     ``extra_digits, ``spatial_order, ``wrong_spatial_order, ``grid_duplicate_values,
-    ``lookup_owned_and_remote, ``remote_valid_point, ``external_view,
+    ``lookup_owned_and_remote, ``remote_valid_point, ``external_view, ``shared_order,
+    ``view_write_slot, ``poison_access, ``layout_failure, ``failed_overwrite_tail, ``old_left_value,
     ``overwrite_after_poison, ``write_lifecycle, ``cannot_commit_poison, ``corrupted_tail,
     ``concrete_tail, ``broadcast_empty, ``left_cannot_broadcast, ``pointwise_priority,
     ``indexed_rhs, ``pointwise_values,

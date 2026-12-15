@@ -121,8 +121,28 @@ def LocalGridContract (S : Spatial P c ≃ Fin len) (axisLengths : Fin N → ℕ
 def ExternalViewLenContract (localLen : ℕ) (extraShape : List ℕ) (actualLen : ℕ)
     (success : Bool) : Prop := success = true ↔ actualLen = localLen * extraShape.prod
 
-def MutableViewWrite (before after : Fin len → α) (slot : Fin len) (v : α) : Prop :=
-  after = Function.update before slot v
+/-- Lookup slots and grid entries share one spatial order, even for empty payloads. -/
+structure PublicLocalAccess (perm : Equiv.Perm (Fin N)) (S : Spatial P c ≃ Fin len)
+    (L : LocalStorageLayout (Point P c shape) len shape.prod)
+    (buf : Fin (len * shape.prod) → α) (lookup : (Fin N → ℕ) → List ℕ → Option α)
+    (axisLengths : Fin N → ℕ) (axes : Fin N → ℕ → β)
+    (grid : Option (Fin len → Fin N → β)) : Prop where
+  spatial : PublicSpatialLayoutContract perm S
+  slots : StorageFactorization S L
+  reads : LocalLookupContract L buf lookup
+  entries : LocalGridContract S axisLengths axes grid
+
+def MutableViewWrite (L : LocalStorageLayout (Point P c shape) len shape.prod)
+    (p : Point P c shape) (before after : Fin (len * shape.prod) → α) (v : α) : Prop :=
+  after = Function.update before (L.slot p) v
+
+theorem mutableView_readback {L : LocalStorageLayout (Point P c shape) len shape.prod}
+    {p before after v lookup} (write : MutableViewWrite (α := α) L p before after v)
+    (read : LocalLookupContract L after lookup) : lookup p.val.1 p.val.2 = some v := by
+  apply (read _ _ _).mpr
+  refine ⟨p.property, ?_⟩
+  rw [write]
+  exact (Function.update_self (L.slot p) v before).symm
 
 end Local
 
@@ -392,8 +412,9 @@ theorem realNorm_homogeneous (c : ℝ) (rs : List (List ℝ)) :
   rw [NNReal.coe_mul, NNReal.coe_pow, Real.coe_toNNReal _ (abs_nonneg c), sq_abs]
   exact mul_pow c x 2
 
-/-- The agreed preflight error is a parameter, so a failed collective cannot
-report a local numerical result on any rank. -/
+/-- This models a uniform preflight outcome under successful allocation.
+Rank-local failures such as `AllocationFailed` on one rank and
+`CollectivePreconditionFailed` on its peers are outside this contract. -/
 def CollectiveResult {Err : Type} (preflight : Except Err Unit) (answer : β)
     (result : Fin k → Except Err β) : Prop :=
   ∀ r, result r = preflight.map (fun _ => answer)
