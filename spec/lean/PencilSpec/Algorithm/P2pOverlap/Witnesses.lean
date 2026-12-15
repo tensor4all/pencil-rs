@@ -106,9 +106,14 @@ theorem posts (recv : Bool) : PrefixPath recv (.active (allAt (.waitRecv Finset.
   have b := earlySweep (allAt (.postRecv {2})) (fun r => .postRecv r (some 1)) a (by decide)
   have c := earlySweep (allAt (.postRecv ∅)) (fun r => .postRecv r (some 2)) b (by decide)
   have d := earlySweep (allAt (.postSend Finset.univ)) (fun r => .postRecv r none) c (by decide)
-  have e := earlySweep (allAt (.postSend {1,2})) (fun r => .postSend r (some 0)) d (by decide)
-  have f := earlySweep (allAt (.postSend {2})) (fun r => .postSend r (some 1)) e (by decide)
-  have g := earlySweep (allAt (.postSend ∅)) (fun r => .postSend r (some 2)) f (by decide)
+  have e := earlySweep (fun r => .postSend {r+1,r+2}) (fun r => .postSend r (some r)) d (by
+    simp only [allAt, choices, visit, dite_eq_left Finset.univ_nonempty, ite_true,
+      List.mem_singleton, Prod.mk.injEq, Action.postSend.injEq, Phase.postSend.injEq]
+    decide +kernel)
+  have f := earlySweep (fun r => .postSend {r+2}) (fun r => .postSend r (some (r+1))) e (by
+    simp [choices, visit]; decide +kernel)
+  have g := earlySweep (allAt (.postSend ∅)) (fun r => .postSend r (some (r+2))) f (by
+    simp [allAt, choices, visit]; decide +kernel)
   exact earlySweep _ (fun r => .postSend r none) g (by decide)
 
 theorem receives : PrefixPath true (.active (allAt (.waitRecv ∅))) := by
@@ -129,17 +134,18 @@ theorem finish_schedule (f : Fin 3 → Callback) : (protocol full).Reachable (.d
   have a := sweep (allAt .run) (fun r => .waitRecv r none) (prefix_reachable receives) (by decide)
   have b := sweep (fun i => .waitSend (f i) Finset.univ) (fun i => .run i (f i)) a (by
     intro r; simp [choices, allAt, full, outgoing, edges]; cases f r <;> simp)
-  have send (xs ys : Finset (Fin 3)) (j : Fin 3) (left : xs.Nonempty)
-      (peer : xs.min' left = j) (rest : xs.erase j = ys)
-      (prev : (protocol full).Reachable (.active (fun i => .waitSend (f i) xs))) :
-      (protocol full).Reachable (.active (fun i => .waitSend (f i) ys)) := by
-    apply sweep _ (fun r => .waitSend r (some j)) prev
+  have send (xs ys : Fin 3 → Finset (Fin 3)) (j : Fin 3 → Fin 3)
+      (left : ∀ i, (xs i).Nonempty) (peer : ∀ i, sendPeer i (xs i) (left i) = j i)
+      (rest : ∀ i, (xs i).erase (j i) = ys i)
+      (prev : (protocol full).Reachable (.active (fun i => .waitSend (f i) (xs i)))) :
+      (protocol full).Reachable (.active (fun i => .waitSend (f i) (ys i))) := by
+    apply sweep _ (fun r => .waitSend r (some (j r))) prev
     intro r
-    simp only [choices, visit, dite_eq_left left, peer, rest, partialSweep]
+    simp only [choices, visit, dite_eq_left (left r), peer, rest, partialSweep]
     split_ifs <;> simp_all [requests, incoming, full, edges]
-  have c := send _ {1,2} 0 (by decide) (by decide) (by decide) b
-  have d := send _ {2} 1 (by decide) (by decide) (by decide) c
-  have e := send _ ∅ 2 (by decide) (by decide) (by decide) d
+  have c := send (fun _ => Finset.univ) (fun r => {r+1,r+2}) id (by decide) (by decide +kernel) (by decide +kernel) b
+  have d := send (fun r => {r+1,r+2}) (fun r => {r+2}) (· + 1) (by decide) (by decide +kernel) (by decide +kernel) c
+  have e := send (fun r => {r+2}) (fun _ => ∅) (· + 2) (by decide) (by decide +kernel) (by decide +kernel) d
   have done := sweep (fun i => .barrier (f i)) (fun r => .waitSend r none) e (by
     intro r; simp [choices, visit])
   exact (protocol full).advance done ⟨.status, by simp [successors, atBarrier]; rfl⟩

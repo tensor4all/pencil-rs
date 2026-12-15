@@ -54,11 +54,11 @@ theorem localWork_decreases {a : Ranks n} {r : Fin n} {q : Phase n} {e : Action 
   | postSend left =>
       rw [hphase] at h
       change (e, q) ∈ visit left (fun _ => true) (.postSend r) .postSend
-        (.waitRecv (incoming p r)) at h
+        (.waitRecv (incoming p r)) (sendPeer r left) at h
       by_cases hn : left.Nonempty
       · simp [visit, hn] at h
         rcases h with ⟨_, rfl⟩
-        have hcard := Finset.card_erase_lt_of_mem (Finset.min'_mem left hn)
+        have hcard := Finset.card_erase_lt_of_mem (sendPeer_mem r hn)
         simp only [localWork]
         omega
       · simp [visit, hn] at h
@@ -93,13 +93,13 @@ theorem localWork_decreases {a : Ranks n} {r : Fin n} {q : Phase n} {e : Action 
   | waitSend o left =>
       rw [hphase] at h
       change (e, q) ∈ visit left (fun d => decide (r ∈ (requests p d (a d)).completedRecv))
-        (.waitSend r) (.waitSend o) (.barrier o) at h
+        (.waitSend r) (.waitSend o) (.barrier o) (sendPeer r left) at h
       by_cases hn : left.Nonempty
-      · let peer := left.min' hn
+      · let peer := sendPeer r left hn
         by_cases hr : r ∈ (requests p peer (a peer)).completedRecv
         · simp [visit, hn, peer, hr] at h
           rcases h with ⟨_, rfl⟩
-          have hcard := Finset.card_erase_lt_of_mem (Finset.min'_mem left hn)
+          have hcard := Finset.card_erase_lt_of_mem (sendPeer_mem r hn)
           simp only [localWork]
           omega
         · simp [visit, hn, peer, hr] at h
@@ -161,8 +161,8 @@ theorem waitSend_choice (a : Ranks n) (r : Fin n)
     (noWaitRecv : ∀ i l, a i ≠ .waitRecv l) :
     choices p a r (.waitSend o left) ≠ [] := by
   by_cases hn : left.Nonempty
-  · let peer := left.min' hn
-    have hleft : peer ∈ left := Finset.min'_mem left hn
+  · let peer := sendPeer r left hn
+    have hleft : peer ∈ left := sendPeer_mem r hn
     have hsubset : left ⊆ outgoing p r := by
       have hv := valid r
       rw [hphase] at hv

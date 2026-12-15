@@ -51,9 +51,9 @@ inductive Edge (m : Fault) : Snapshot 3 → Snapshot 3 → Prop where
   | drain {x : Snapshot 3} (i : Fin 3) (h : m = .m7 ∨ (m = .m7b ∧ (x i).cb ≠ none))
       (atWait : (x i).pc = .waitSend)
       (left : Finset (Fin 3)) (rem : left = outgoing full i \ (x i).req.completedSend)
-      (ne : left.Nonempty) (ready : i ∈ (x (left.min' ne)).req.completedRecv) :
+      (ne : left.Nonempty) (ready : i ∈ (x (sendPeer i left ne)).req.completedRecv) :
       Edge m x (Function.update x i { x i with req := { (x i).req with
-        completedSend := insert (left.min' ne) (x i).req.completedSend } })
+        completedSend := insert (sendPeer i left ne) (x i).req.completedSend } })
   | toCallback {x : Snapshot 3} (i : Fin 3) (atWait : (x i).pc = .waitSend)
       (h : (m = .m7 ∧ (x i).req.completedSend = outgoing full i) ∨
         (m = .m7b ∧ (x i).cb = none)) : Edge m x (jump x i .run)

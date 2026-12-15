@@ -1,5 +1,6 @@
 import PencilSpec.Spec.P2pTransposeContract
 import Mathlib.Data.Finset.Max
+import Mathlib.Algebra.Group.Fin.Basic
 
 /-! Synchronous overlap protocol from `Impl/P2pOverlapProtocol.tla`.
 The active phase stores only the peers still to visit. Earlier phases have
@@ -85,23 +86,57 @@ inductive Action (n : ℕ) where
   | terminated
   deriving DecidableEq
 
+/-- Choose the first remaining peer in the rotation starting at the sender.
+`Fin` addition is modulo the subcommunicator size. -/
+def sendPeer (r : Fin n) (left : Finset (Fin n)) (h : left.Nonempty) : Fin n :=
+  r + (left.image (· - r)).min' (h.image _)
+
+theorem sendPeer_mem (r : Fin n) {left : Finset (Fin n)} (h : left.Nonempty) :
+    sendPeer r left h ∈ left := by
+  let : NeZero n := ⟨Nat.ne_of_gt (Nat.zero_lt_of_lt r.isLt)⟩
+  obtain ⟨i, hi, eq⟩ := Finset.mem_image.mp ((left.image (· - r)).min'_mem (h.image _))
+  unfold sendPeer
+  rw [← eq, add_sub_cancel]
+  exact hi
+
+theorem sendPeer_first (r : Fin n) {left : Finset (Fin n)} (h : left.Nonempty)
+    {i : Fin n} (hi : i ∈ left) : sendPeer r left h - r ≤ i - r := by
+  let : NeZero n := ⟨Nat.ne_of_gt (Nat.zero_lt_of_lt r.isLt)⟩
+  unfold sendPeer
+  rw [add_sub_cancel_left]
+  exact Finset.min'_le _ _ (Finset.mem_image_of_mem _ hi)
+
+/-- Filtering the rotated steps to active edges still selects each outgoing
+peer exactly once, including for sparse and non-power-of-two groups. -/
+theorem sends_once (r i : Fin n) :
+    (∃! step : Fin n, r + step = i ∧ r + step ∈ outgoing p r) ↔ p.edge r i = true := by
+  let : NeZero n := ⟨Nat.ne_of_gt (Nat.zero_lt_of_lt r.isLt)⟩
+  constructor
+  · rintro ⟨step, ⟨eq, h⟩, _⟩
+    simpa [outgoing, eq] using h
+  · intro active
+    refine ⟨i - r, by simp [add_sub_cancel, outgoing, active], ?_⟩
+    intro step h
+    rw [← h.1, add_sub_cancel_left]
+
 /-- A blocked head request cannot be skipped in favor of a later peer. -/
 def visit (left : Finset (Fin n)) (ready : Fin n → Bool)
     (label : Option (Fin n) → Action n) (stay : Finset (Fin n) → Phase n)
-    (advance : Phase n) : List (Action n × Phase n) :=
+    (advance : Phase n) (pick : left.Nonempty → Fin n := left.min') : List (Action n × Phase n) :=
   if h : left.Nonempty then
-    let peer := left.min' h
+    let peer := pick h
     if ready peer then [(label (some peer), stay (left.erase peer))] else []
   else [(label none, advance)]
 
 def choices (a : Ranks n) (r : Fin n) : Phase n → List (Action n × Phase n)
   | .postRecv left => visit left (fun _ => true) (.postRecv r) .postRecv (.postSend (outgoing p r))
   | .postSend left => visit left (fun _ => true) (.postSend r) .postSend (.waitRecv (incoming p r))
+      (sendPeer r left)
   | .waitRecv left => visit left (fun s => decide (r ∈ (requests p s (a s)).postedSend))
       (.waitRecv r) .waitRecv .run
   | .run => [Callback.ok, .err, .panic].map fun o => (.run r o, .waitSend o (outgoing p r))
   | .waitSend o left => visit left (fun d => decide (r ∈ (requests p d (a d)).completedRecv))
-      (.waitSend r) (.waitSend o) (.barrier o)
+      (.waitSend r) (.waitSend o) (.barrier o) (sendPeer r left)
   | .barrier _ => []
 
 def successors : Machine n → List (Action n × Machine n)
