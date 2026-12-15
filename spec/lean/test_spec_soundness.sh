@@ -465,6 +465,22 @@ theorem shared_order : ∃ L lookup,
   exact ⟨L, lookup, ⟨spatial_order, slots, reads, grid_duplicate_values.1⟩,
     fun bad => wrong_spatial_order bad.spatial⟩
 
+theorem wrong_grid_order :
+    let swapped := physical.trans (Equiv.swap 1 2)
+    let entries := fun i => (swapped.symm i).val
+    LocalGridContract swapped (fun _ => 2) (fun _ j => j) (some entries) ∧
+    ∃ L lookup, StorageFactorization (shape := []) physical L ∧
+      LocalLookupContract L (fun _ => 7) lookup ∧
+      ¬ PublicLocalAccess (Equiv.refl _) physical L (fun _ => 7) lookup
+        (fun _ => 2) (fun _ j => j) (some entries) := by
+  intro swapped entries
+  obtain ⟨L, slots, ⟨lookup, reads, _⟩, _⟩ := lookup_owned_and_remote
+  refine ⟨⟨iff_of_false (by simp) (fun h => h rfl), by intro _ h; cases h; intros; rfl⟩,
+    L, lookup, slots, reads, ?_⟩
+  intro bad
+  have impossible : 0 = 1 := bad.entries.2 entries rfl 1 0
+  contradiction
+
 theorem view_write_slot :
     let p : Point square originRank [] := ⟨((squarePoint 0 1).val, []),
       (squarePoint 0 1).property, .nil⟩
@@ -509,6 +525,12 @@ theorem poison_access (out t) :
     ¬ ManyStep R .intoParts out (.poisoned, b) t ∧
     ¬ ManyStep R .activePencil out (.poisoned, b) t := by
   refine ⟨.intoStorage trivial, ?_, ?_⟩ <;> intro step <;> cases step
+
+theorem writing_excludes_access (t : Many R ℕ) :
+    ¬ ManyStep R .intoStorage .ok (.writing i, b) t ∧
+    ¬ ManyStep R .findLayoutFail .preflightError (.writing i, b) t ∧
+    ¬ ManyStep R (.overwriteWithErrOrUnwind i) .errorOrUnwind (.writing i, b) t := by
+  refine ⟨?_, ?_, ?_⟩ <;> intro step <;> cases step <;> assumption
 
 theorem layout_failure (a : Fin k) :
     ManyStep R .findLayoutFail .preflightError (.valid a, b) (.valid a, b) ∧
@@ -652,19 +674,23 @@ theorem norm_preflight :
 
 theorem finite_norm :
     let valid := fun zero edge (value : ℝ) =>
-      NormContract (Err := Unit) (.ok ()) ⟨false, false, zero⟩ (fun _ : Unit => 1) [[()], []]
+      NormContract (Err := Unit) (.ok ()) ⟨false, false, zero⟩ realSquare [[2], []]
         (fun _ => .ok (edge, some value))
-    valid false .finitePos 1 ∧ ¬ valid false .finitePos 0 ∧ ¬ valid true .zero 0 := by
+    valid false .finitePos 2 ∧ ¬ valid false .finitePos 4 ∧ ¬ valid true .zero 0 := by
   intro valid
-  have h : normSq (fun _ : Unit => 1) [[()], []] = 1 := by
+  have h : normSq realSquare [[2], []] = realSquare 2 := by
     simp [normSq, foldShards, foldMonoid]
-  refine ⟨⟨fun _ _ _ => by simp [h], fun _ => ?_⟩, ?_, ?_⟩
-  · simp [normEdge, finiteNorm, h]; rfl
+  have hn : finiteNorm realSquare [[2], []] = 2 := by
+    rw [finiteNorm, h]; exact Real.sqrt_sq (by norm_num)
+  have nz : normSq realSquare [[2], []] ≠ 0 := by
+    intro hz; simp [finiteNorm, hz] at hn
+  refine ⟨⟨fun _ _ _ => by simp [nz], fun _ => ?_⟩, ?_, ?_⟩
+  · simp [normEdge, hn]; rfl
   · intro bad
     have heq := bad.2 0
-    simp [normEdge, finiteNorm, h, Except.map] at heq
+    norm_num [normEdge, hn, Except.map] at heq
   · intro bad
-    exact one_ne_zero (h.symm.trans ((bad.1 rfl rfl rfl).mp rfl))
+    exact nz ((bad.1 rfl rfl rfl).mp rfl)
 
 theorem rank_ordered_map :
     MapReduceContract (Err := Unit) (.ok ()) (fun x => [x]) (· ++ ·) [] [[1], [2]]
@@ -703,7 +729,8 @@ open Lean in
     ``no_early_callback,
     ``extra_digits, ``spatial_order, ``wrong_spatial_order, ``grid_duplicate_values,
     ``lookup_owned_and_remote, ``remote_valid_point, ``external_view, ``shared_order,
-    ``view_write_slot, ``poison_access, ``layout_failure, ``failed_overwrite_tail, ``old_left_value,
+    ``wrong_grid_order, ``view_write_slot, ``poison_access, ``writing_excludes_access,
+    ``layout_failure, ``failed_overwrite_tail, ``old_left_value,
     ``overwrite_after_poison, ``write_lifecycle, ``cannot_commit_poison, ``corrupted_tail,
     ``concrete_tail, ``broadcast_empty, ``left_cannot_broadcast, ``pointwise_priority,
     ``indexed_rhs, ``pointwise_values,
