@@ -113,6 +113,8 @@ pub struct MpiFftRunOptions {
     /// Local transitions and transitions without a following FFT stay
     /// sequential. The complex-to-real boundary waits until after the
     /// collective spectrum check, so it does not overlap.
+    /// Each callback exchange adds a final status all-reduce after the sends
+    /// drain. For small messages its latency can outweigh the overlap benefit.
     pub overlap: bool,
 }
 

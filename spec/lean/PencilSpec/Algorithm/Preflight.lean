@@ -57,7 +57,7 @@ ranks. The last column names the prior agreement that fixes the count.
 | `collectives.rs` `prepare_layout` via `agree_descriptor` and `collective_descriptor` | readiness MIN, then MIN and MAX over `u32` words | the header's expected descriptor length |
 | `collectives.rs` `prepare_map_reduce_many` via `collective_descriptor` | fixed MAX over 4 `u64` words for readiness and length, then descriptor agreement | the header fixes input count, not descriptor length; the fixed MAX explicitly agrees lengths |
 | `transpose.rs` `agree_descriptor_words` | one MAX over `[chunk, !chunk]` per `WORD_CHUNK` chunk; plan construction first agrees descriptor readiness with `collective_valid` | the header's descriptor length word |
-| `point_to_point_transpose.rs` `agree_preflight_and_reservation` | one MIN over two `i32` flags | constant |
+| `point_to_point_transpose.rs` `agree_preflight_and_reservation` | one MAX over the paired final descriptor chunk and two failure flags | agreed length fixes the final chunk and the positions of the two flags |
 
 Out of scope here: `topology.rs`'s constructor MIN/MAX, which agrees the process
 grid before any topology exists, and `pencil-fft`'s private copy of
@@ -421,5 +421,54 @@ theorem agreeWords_refines_collectiveAgree (H : R.Nonempty) {n : ℕ} (CHUNK : �
 theorem collectiveValid_refines_collectiveAllValid (H : R.Nonempty) (flags : ι → Bool) :
     PencilSpec.Spec.Collectives.CollectiveAllValid R flags (collectiveValid H flags) :=
   collectiveValid_iff H flags
+
+/-! ## P2P final-chunk agreement
+
+With the same nonempty descriptor length on every rank, all full prefix
+chunks precede one final MAX. The two additional lanes reduce failure bits,
+not equality flags: all ranks failing is still a failure. -/
+
+def flagPass (H : R.Nonempty) (ok : ι → Bool) : Bool :=
+  decide ((R.sup' H fun r => indicator (!ok r)) = 0)
+
+theorem flagPass_eq (H : R.Nonempty) (ok : ι → Bool) :
+    flagPass H ok = collectiveValid H ok := by
+  apply Bool.eq_iff_iff.mpr
+  rw [collectiveValid_iff, flagPass, decide_eq_true_eq]
+  constructor
+  · intro zero r hr
+    have le := Finset.le_sup' (fun i => indicator (!ok i)) hr
+    rw [zero] at le
+    cases h : ok r <;> simp [h, indicator] at le ⊢
+  · intro h
+    exact Finset.sup'_eq_of_forall H _ fun r hr => by simp [indicator, h r hr]
+
+def pairedChunks (H : R.Nonempty) {n : ℕ} (word : ι → Fin n → ℕ) : Prop :=
+  ∀ s ∈ chunkTrace 64 n, ∀ i ∈ s,
+    complement 64 (R.sup' H fun r => complement 64 (word r i)) = R.sup' H fun r => word r i
+
+theorem pairedChunks_eq (H : R.Nonempty) {n : ℕ} (word : ι → Fin n → ℕ)
+    (bound : ∀ r ∈ R, ∀ i, word r i < 2 ^ 64) :
+    pairedChunks H word ↔ ∀ r ∈ R, ∀ t ∈ R, word r = word t := by
+  have eq : pairedChunks H word ↔ agreeWords H 64 word := by
+    unfold pairedChunks agreeWords chunkAgrees
+    refine forall_congr' fun s => forall_congr' fun _ => forall_congr' fun i => forall_congr' fun _ => ?_
+    rw [complement_max_eq_min 64 H (fun r => word r i) (fun r hr => bound r hr i)]
+  rw [eq, agreeWords_iff_all_eq H 64 (by decide)]
+  exact forall_congr' fun _ => forall_congr' fun _ => forall_congr' fun _ =>
+    forall_congr' fun _ => funext_iff.symm
+
+/-- The last reduction contains all remaining words, even when the last chunk
+is full. Its payload length including the two flags is in `[4,130]`. -/
+theorem tail_shape (n : ℕ) (h : 0 < n) :
+    let pre := (n - 1) / 64 * 64
+    let tail := n - pre
+    pre + tail = n ∧ 1 ≤ tail ∧ tail ≤ 64 ∧
+    (chunkTrace 64 n).length = pre / 64 + 1 ∧
+    ∀ i : Fin n, (i.val < pre ↔ i.val / 64 < pre / 64) ∧
+      (pre ≤ i.val ↔ i ∈ chunkSet 64 n (pre / 64)) := by
+  simp only [chunkTrace_length, chunkCount, mem_chunkSet]
+  refine ⟨by omega, by omega, by omega, by omega, fun i => ?_⟩
+  omega
 
 end PencilSpec.Algorithm.Preflight

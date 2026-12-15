@@ -484,6 +484,75 @@ fn pack_and_unpack_match_elementwise_reference() {
 }
 
 #[test]
+fn clipped_strips_preserve_neighbors_batches_and_skipped_slots() {
+    let local = [2..13, 3..8, 1..14];
+    let len = 11 * 5 * 13;
+    for perm in all_permutations::<3>() {
+        let shape = perm.permute([11, 5, 13]);
+        let layout = LocalLayout {
+            local_ranges: &local,
+            shape_memory: shape,
+            permutation: &perm,
+            local_len: len,
+        };
+        for depth in [0, 1, 3, 4, 7, 8, 9] {
+            let region = [3..10, 4..7, 2..2 + depth];
+            let offsets = reference_region_offsets(&local, &shape, &perm, &region);
+            let peer = PeerMetadata {
+                peer_rank: 0,
+                peer_coordinate: 0,
+                send_region: region.clone(),
+                receive_region: region,
+                send_spatial_len: offsets.len(),
+                receive_spatial_len: offsets.len(),
+                send_spatial_displacement: 0,
+                receive_spatial_displacement: 0,
+            };
+            for batch in [0, 1, 3] {
+                let source: Vec<_> = (0..batch * len).collect();
+                let payload_len = batch * offsets.len();
+                for skip in [None, Some(0)] {
+                    let mut packed = vec![usize::MAX; payload_len];
+                    let mut expected = packed.clone();
+                    let mut storage = vec![usize::MAX; batch * len + 7];
+                    let mut restored = storage.clone();
+                    let received: Vec<_> = (0..payload_len).collect();
+                    if skip.is_none() {
+                        for b in 0..batch {
+                            for (i, &offset) in offsets.iter().enumerate() {
+                                let slot = b * offsets.len() + i;
+                                expected[slot] = source[b * len + offset];
+                                restored[b * len + offset] = received[slot];
+                            }
+                        }
+                    }
+                    let peers = std::slice::from_ref(&peer);
+                    pack_source_regions_skipping(
+                        peers,
+                        skip,
+                        &layout,
+                        &source,
+                        &mut packed,
+                        payload_len,
+                        batch,
+                    );
+                    unpack_destination_regions_skipping(
+                        peers,
+                        skip,
+                        &layout,
+                        &mut storage,
+                        &received,
+                        batch,
+                    );
+                    assert_eq!(packed, expected);
+                    assert_eq!(storage, restored);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn self_region_copy_matches_elementwise_reference() {
     let local_ranges: [Range<usize>; 3] = [1..4, 2..6, 0..3];
     let logical_shape: [usize; 3] =

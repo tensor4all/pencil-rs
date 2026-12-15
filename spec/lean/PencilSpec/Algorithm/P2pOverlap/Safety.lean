@@ -1,4 +1,5 @@
 import PencilSpec.Algorithm.P2pOverlap.WellFormed
+import PencilSpec.Algorithm.Preflight
 
 namespace PencilSpec.Algorithm.P2pOverlap.Safety
 
@@ -10,7 +11,7 @@ variable {n : ℕ} (p : Plan n)
 theorem passed_iff : passed p = true ↔ Admitted (input p) := by
   simp [passed, Admitted, input]
 
-/-- The two bits of the MIN reduction are tested in order. -/
+/-- Preflight failures take precedence over reservation failures. -/
 def abortOutcome (i : Fin n) : Outcome :=
   if (List.finRange n).all p.preflight then
     if p.reserved i then .peerReserveErr else .localReserveErr
@@ -20,6 +21,51 @@ theorem preflight_precedence (i : Fin n) : abortOutcome p i = failure (input p) 
   simp only [abortOutcome, PencilSpec.Spec.P2pTransposeContract.failure, input, List.all_eq_true, List.mem_finRange, true_implies]
   by_cases h : ∀ x, p.preflight x = true <;> simp [h]
   rfl
+
+section Fused
+
+open PencilSpec.Algorithm.Preflight
+variable [NeZero n]
+
+/-- Agreement on the descriptor is independent of the two failure lanes.
+On agreement, the flags select the original post-check state. -/
+theorem fused_preflight {k : ℕ} (words : Fin n → Fin k → ℕ)
+    (bound : ∀ r i, words r i < 2 ^ 64) :
+    let ranks := (Finset.univ : Finset (Fin n))
+    let H : ranks.Nonempty := Finset.univ_nonempty
+    let valid := flagPass H p.preflight
+    let reserved := flagPass H (input p).reserve
+    (valid = true ↔ ∀ r, p.preflight r = true) ∧
+    (reserved = true ↔ Admitted (input p)) ∧
+    (pairedChunks H words ↔ ∀ r t, words r = words t) ∧
+    (if valid && reserved then Machine.active (first p) else .rejected) = afterCheck p := by
+  intro ranks H valid reserved
+  have hv : valid = true ↔ ∀ r, p.preflight r = true := by
+    simp [valid, flagPass_eq, collectiveValid_iff, ranks]
+  have hr : reserved = true ↔ Admitted (input p) := by
+    simp [reserved, flagPass_eq, collectiveValid_iff, ranks, Admitted, input]
+  refine ⟨hv, hr, ?_, ?_⟩
+  · simpa [ranks] using pairedChunks_eq H words (fun r _ => bound r)
+  · have eq : (valid && reserved) = passed p := by
+      apply Bool.eq_iff_iff.mpr
+      rw [Bool.and_eq_true_iff, hv, hr, passed_iff]
+      exact ⟨And.right, fun h => ⟨fun r => (h r).1, h⟩⟩
+    rw [eq, afterCheck]
+
+/-- A mismatch takes precedence even if validation or reservation also failed. -/
+theorem fused_outcome {k : ℕ} (words : Fin n → Fin k → ℕ)
+    (bound : ∀ r i, words r i < 2 ^ 64)
+    [Decidable (pairedChunks (R := Finset.univ) Finset.univ_nonempty words)] :
+    let H : (Finset.univ : Finset (Fin n)).Nonempty := Finset.univ_nonempty
+    (if pairedChunks H words then
+       some (if flagPass H p.preflight && flagPass H (input p).reserve then
+         Machine.active (first p) else .rejected)
+     else none) = if ∀ r t, words r = words t then some (afterCheck p) else none := by
+  obtain ⟨_, _, agree, flags⟩ := fused_preflight p words bound
+  intro H
+  simp only [flags, agree]
+
+end Fused
 
 /-- The status reduction chooses 2 for panic, 1 for error, 0 for success. -/
 def status : Callback → ℕ
