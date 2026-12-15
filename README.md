@@ -160,13 +160,13 @@ processes. `r2rn_with_engine` and `dhtn_with_engine` accept an FFTW provider on
 the same terms as the Fourier families: native DCT, DST, and Hartley stages run
 on `tenferro-fft`'s `fftw` backend.
 
-The distributed backend is pinned by git revision (`tenferro-fft`,
-`tenferro-cpu`, `tenferro-tensor` at `11e3c90`) because the published
-`tenferro-fft` 0.13.0 lacks the in-place C2C entry points, the borrowed-view
-1-axis executor, and native `fftw` R2R/DHT that this crate needs. `pencil-fft`
-with `distributed` therefore cannot be published until tenferro 0.14 is
-available; re-check that prerequisite (A4) before the first publication. The
-`local-fft` CI job checks three dependency trees: `--no-default-features`
+The distributed backend pins `tenferro-fft`, `tenferro-cpu`, and
+`tenferro-tensor` to git revision `094f1b9`. The crates.io release 0.14.0 lacks
+[the fix for scratch reuse on length-one axes](https://github.com/tensor4all/tenferro-rs/pull/3122).
+Before publishing `pencil-fft`, replace the git pin with a compatible release
+as described in [RELEASING.md](RELEASING.md).
+
+The `local-fft` CI job checks three dependency trees: `--no-default-features`
 resolves no `tenferro-*` package and no MPI, `--features fftw` is a weak feature
 that alone resolves no `tenferro-*` package and no MPI, and
 `--features system,fftw` resolves `tenferro-fft` with its `fftw` feature.

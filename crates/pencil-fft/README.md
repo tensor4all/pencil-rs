@@ -12,7 +12,7 @@ transform kernel nor a native FFTW binding of its own.
   R2C, C2R, DCT/DST-I-IV, and DHT APIs are `tenferro-fft`'s.
 - `system`: selects rsmpi-rt 0.9.0's system backend and implies `distributed`
   (adds MPI, `pencil-array`, and the optional `tenferro-fft`, `tenferro-cpu` and
-  `tenferro-tensor` git dependencies pinned at revision `11e3c90`). Requires
+  `tenferro-tensor` git dependencies pinned at revision `094f1b9`). Requires
   native MPI headers, `mpicc`, and libclang; use the same MPI implementation to
   build and run. See
   [Choosing the MPI backend](https://github.com/tensor4all/pencil-rs#choosing-the-mpi-backend);
@@ -28,11 +28,9 @@ transform kernel nor a native FFTW binding of its own.
   `Fftw::load` loads both precisions up front, and a load or planning failure is
   an error, not a silent CPU fallback.
 
-The published `tenferro-fft` 0.13.0 lacks the in-place C2C entry points, the
-borrowed-view 1-axis executor, and native `fftw` R2R/DHT that this crate needs,
-so `distributed` cannot be published until tenferro 0.14 is available; a git
-revision is unpublishable on crates.io. Re-check that prerequisite (A4) before
-the first publication.
+The git pin includes [the fix for scratch reuse on length-one axes](https://github.com/tensor4all/tenferro-rs/pull/3122)
+that `tenferro-fft` 0.14.0 on crates.io lacks. Publishing `pencil-fft` requires
+a compatible registry release. See [RELEASING.md](../../RELEASING.md).
 
 ## Distributed transforms
 
