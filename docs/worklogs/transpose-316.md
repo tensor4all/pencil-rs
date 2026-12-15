@@ -1,5 +1,25 @@
 # Transpose experiment #316
 
+## Integrated baseline after #323 and #325
+
+**INCONCLUSIVE.** Keep the draft on hold. Seven of 84 arm observations failed the CPU guard, including both arms of the primary case in round 6. Peak utilization in a guard window reached 96.97% on one measured CPU. Independently of that failure, rotation won only five of seven primary pairs. The rule requires at least six wins and a median paired ratio at most 0.99. The two losses were not in the flagged primary pair. These observations do not establish a speedup.
+
+The new baseline includes packed self transfers, striped packing and fused preflight. We ran one complete comparison after waiting for 60 consecutive quiet seconds. We reused the previous six cases, ordering, driver, affinity, and predeclared gates. We did not omit any pair or combine results across baselines. All rank-local correctness checks passed. Case IDs refer to the original table below.
+
+| ID | Baseline µs, median [min, max] | Candidate µs, median [min, max] | Paired median ratio | Wins |
+|---|---:|---:|---:|---:|
+| 0 | 514.61 [512.04, 521.79] | 506.94 [500.82, 527.80] | 0.98492 | 5/7 |
+| 1 | 492.89 [491.10, 504.21] | 483.39 [480.53, 485.15] | 0.97848 | 7/7 |
+| 2 | 199.10 [193.72, 202.21] | 195.90 [193.04, 198.26] | 0.97628 | 5/7 |
+| 3 | 182.61 [181.16, 185.86] | 181.15 [176.07, 183.63] | 0.98308 | 6/7 |
+| 4 | 239.42 [235.90, 240.50] | 239.32 [238.22, 240.32] | 1.00304 | 3/7 |
+| 5 | 1842.05 [1824.59, 1886.22] | 1820.81 [1818.55, 1827.27] | 0.98927 | 7/7 |
+
+[All 84 samples](transpose-316-ec8df70.csv) include the idle checks before and after each arm. On shimanto, set `D=/media/shared/kosuke/irflex-build/pencil-256/dev-ec8df70` and use `taskset -c 0-15 python3 -B "$D/experiment.py" 316 base shift` in a fresh copy of the evidence directory. `results/316-manifest.json` pins the driver and settings. Both crates were rebuilt in isolated targets. The primary loopback case also had a separate diagnostic run per arm with only the posting loop instrumented (`python3 -B "$D/diagnostic/diagnose.py" 316 ARM 0`). Mean posting time over 962 calls per rank including priming was 154.34 µs for `base` and 146.52 µs for `shift`. These diagnostics do not override the paired result.
+
+- Base `ec8df70dadad3454cec80237f3f21b96536beb4f`, SHA-256 `4d98f471130d39734c63435ebf0fd0559b42600712cb76a8f03b2f18d86b2956`.
+- Candidate `cf8219a9a2ba7e5e4d58822db8d5a0cbd41b5488`, SHA-256 `fdecab984a16fb6203a86da8ed23828668b222a1cc9ab08cac21147c8e590827`.
+
 ## Complete repeat after #324
 
 **INCONCLUSIVE**. 7 of 84 host observations failed. The shared-memory view, in-place and FFT controls encountered host interference. The primary TCP pairs favored rotation, but the whole comparison remains inconclusive. Keep the draft unmerged. Both paths now skip MPI self requests after #324.
