@@ -63,7 +63,7 @@ Scale checks to the change; `.github/workflows/ci.yml` and
   `*_timing_overlap*.rs`, `*_no_alloc.rs`, `legacy_*_compat.rs`) over adding
   parallel ones.
 
-## Release, PRs, and worklogs
+## Releases and PRs
 
 - Follow [RELEASING.md](RELEASING.md) for packaging/publication. An actual
   `cargo publish` requires explicit user confirmation (dry-runs do not).
@@ -72,6 +72,6 @@ Scale checks to the change; `.github/workflows/ci.yml` and
   commands/results. Merging requires an independent review and all six required
   checks green on the current PR head.
 - Keep `README.md` and affected crate READMEs in sync with public API/feature
-  changes in the same branch. Record nontrivial multi-phase changes, design
-  choices, or measurements (with command, environment, and versions) in
-  `docs/worklogs/<theme>.md`; small fixes need none.
+  changes in the same branch. Record nontrivial design decisions and multi-phase
+  changes in the PR description. For measurements, include the command,
+  environment, and versions.

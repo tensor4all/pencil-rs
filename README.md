@@ -933,8 +933,9 @@ all topologies and arrays before MPI finalizes.
 
 ## Compatibility notes for the audit refactors
 
-See the crate READMEs for migration guidance and the Git history for the
-original design decisions and verification results for #161-#204.
+See the crate READMEs for migration guidance. The
+[archived audit record](https://github.com/tensor4all/pencil-rs/blob/c63c5ac7eb864625d3f65a15e16e75f5bf0b1308/docs/worklogs/audit-161-204.md)
+documents the design decisions and verification results for #161-#204.
 
 Within #161-#204, only three removals are source-breaking: `pencil-array` removes
 `AxisPermutation::position_of` (use `inverse_position`) and the never-produced

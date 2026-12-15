@@ -65,8 +65,8 @@ The proofs assume that callbacks terminate and transport is faithful.
 required theorem statements independently of their proofs. Both families retain
 four execution witnesses and eleven contract-breaking traces in total. Lean
 does not automatically search for new counterexamples as TLC did. The
-[migration record](https://github.com/tensor4all/pencil-rs/blob/c63c5ac7eb864625d3f65a15e16e75f5bf0b1308/docs/worklogs/protocol%2Dmigration.md) links to the last
-revision that compared the eight finite graphs.
+[migration record](https://github.com/tensor4all/pencil-rs/blob/c63c5ac7eb864625d3f65a15e16e75f5bf0b1308/docs/worklogs/protocol-migration.md)
+links to the last revision that compared the eight finite graphs.
 
 [`Algorithm/CollectiveProtocol/`](lean/PencilSpec/Algorithm/CollectiveProtocol/) models
 blocking collectives as joint actions. It preserves the common header and chunk
