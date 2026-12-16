@@ -15,6 +15,7 @@ import PencilSpec.Spec.Transpose
 import PencilSpec.Spec.Collectives
 import PencilSpec.Spec.ArrayOps
 import PencilSpec.Spec.IoPersistence
+import PencilSpec.Spec.IoSession
 import PencilSpec.Spec.Protocol
 import PencilSpec.Spec.Fft
 import PencilSpec.Spec.R2cNd
@@ -937,6 +938,371 @@ theorem metadata_mixed :
 
 end Persistence
 
+section Sessions
+open PencilSpec.Spec.IoSession
+
+private def oldRec : Rec := { value := 7, spatialRank := 1 }
+private def newRec : Rec := { value := 9, spatialRank := 1 }
+private def logOne : MpiNamedStore := { committed := [("a", oldRec)] }
+private def broken : MpiNamedStore := { logOne with incompleteTail := true }
+private def clean := SessionPhase.open_ .append logOne
+private abbrev mpi := MpiSessionStep PublicMpiMaxRecords
+
+theorem flat_key : ValidKey 2 "é" ∧ ¬ ValidKey 1 "é" ∧
+    ValidKey PublicNamedKeyMax "a/b" ∧ ¬ ValidKey PublicNamedKeyMax "" ∧
+    ¬ ValidKey PublicNamedKeyMax "a\x00b" := by
+  unfold ValidKey; decide
+
+theorem prefix_read :
+    MpiOpen 2 .read broken ∧ ¬ MpiOpen 2 .append broken ∧
+    Readable 2 false broken "a" oldRec ∧
+    MpiSessionStep 2 (.data (.read "a" 0)) (.data (.readOk 7))
+      (.open_ .read broken) (.open_ .read broken) ∧
+    Catalog 2 true broken (.error .invalidTail) ∧ Catalog 2 false broken (.error .invalidTail) ∧
+    appendError 2 true broken "b" = some .invalidTail ∧
+    appendError 2 false broken "b" = some .invalidTail := by
+  have valid : ValidKey PublicNamedKeyMax "a" := by unfold ValidKey; decide
+  refine ⟨⟨by simp [broken, logOne], ?_, rfl⟩, fun h => absurd h.2.2 (by decide),
+    ⟨rfl, List.mem_cons_self⟩, .data (.readOk (r := oldRec) valid ⟨rfl, List.mem_cons_self⟩),
+    rfl, rfl, rfl, rfl⟩
+  simpa [broken, logOne] using valid
+
+theorem bounded_scan :
+    let empty : MpiNamedStore := { committed := [] }
+    let trailing := { logOne with trailingBytesAfterLimit := true }
+    PublicMpiMaxRecords = 65536 ∧ PublicNamedKeyMax = 1024 ∧
+    ScanError.catalogDatasetCount.sizeLimitTag = some "catalog dataset count" ∧
+    ScanError.sessionRecords.sizeLimitTag = some "session records" ∧
+    Catalog 1 true empty (.ok []) ∧ Catalog 1 false empty (.error .invalidTail) ∧
+    scanError 1 .openRead trailing = some .catalogDatasetCount ∧
+    scanError 1 .sessionCatalog broken = some .catalogDatasetCount ∧
+    scanError 1 .openAppend broken = some .catalogDatasetCount ∧
+    scanError 1 .sessionRead (appendRecord logOne "b" newRec) = some .catalogDatasetCount ∧
+    scanError 1 .pathRead (appendRecord logOne "b" newRec) = none ∧
+    scanError 1 .pathCatalog trailing = some .catalogDatasetCount ∧
+    scanError 1 .pathRead trailing = none ∧
+    appendError 1 false trailing "b" = some .invalidTail ∧
+    appendError 1 false logOne "b" = none ∧
+    appendError 1 true logOne "a" = some .duplicateName ∧
+    appendError 1 true logOne "b" = some .sessionRecords := by
+  intro empty trailing
+  repeat' first | rfl | constructor
+
+theorem flush_retry : mpi (.data .flush) (.data .flushErr) clean clean ∧
+    mpi (.data .flush) (.data .flushOk) clean clean ∧
+    ¬ mpi (.data .flush) (.data .flushErr) clean (.poisoned logOne) := by
+  refine ⟨.data .flushErr, .data .flushOk, ?_⟩
+  intro step; cases step with | data h => cases h
+
+theorem mpi_reset :
+    mpi (.data (.read "a" 3)) (.data (.normalReadErr 3)) clean clean ∧
+    mpi (.data (.read "a" 3)) (.data (.cleanupResetErr (some 3))) clean (.poisoned logOne) ∧
+    ¬ mpi (.data (.read "a" 3)) (.data (.cleanupResetErr (some 3))) clean clean ∧
+    ¬ mpi (.data (.read "a" 3)) (.data (.cleanupResetErr (some 7))) clean (.poisoned logOne) ∧
+    ¬ (mpiSystem PublicMpiMaxRecords).Allowed (.poisoned logOne) clean := by
+  refine ⟨.data .normalReadErr, .data (.resetRead (r := oldRec) ?_ ⟨rfl, List.mem_cons_self⟩),
+    ?_, ?_, poisoned_never_reopens _ _ _ _ _⟩
+  · unfold ValidKey; decide
+  all_goals intro step; cases step with | data h => cases h
+
+private def writeB := Operation.data (MpiOp.write "b" newRec)
+private def extended := appendRecord logOne "b" newRec
+
+theorem uncertain_append :
+    mpi writeB (.data .preMutationWriteErr) clean clean ∧
+    mpi writeB (.data .writeCommit) clean (.open_ .append extended) ∧
+    mpi writeB (.data .postMutationWriteErr) clean (.poisoned logOne) ∧
+    mpi writeB (.data .postMutationWriteErr) clean (.poisoned extended) ∧
+    mpi writeB (.data (.cleanupResetErr none)) clean (.poisoned broken) ∧
+    ¬ mpi writeB (.data .postMutationWriteErr) clean (.poisoned (appendRecord logOne "c" newRec)) ∧
+    ¬ mpi writeB (.data .writeCommit) (.poisoned logOne) (.open_ .append extended) := by
+  have ready : CanAppend PublicMpiMaxRecords .append logOne "b" := by
+    unfold CanAppend ValidKey; decide
+  refine ⟨.data (.preMutationWriteErr ready), .data (.writeCommit ready),
+    .data (.writeFailure ready (.inl rfl) (.inl rfl)),
+    .data (.writeFailure ready (.inl rfl) (.inr (.inr rfl))),
+    .data (.writeFailure ready (.inr rfl) (.inr (.inl rfl))), ?_,
+    poisoned_rejects_data_ops _ _ _ _ _⟩
+  intro step
+  cases step with
+  | data h =>
+    cases h with
+    | writeFailure _ _ possible => revert possible; unfold UncertainAppend; decide
+
+theorem mpi_no_overwrite :
+    mpi (.data (.write "a" newRec)) (.data (.preflightOrLimitOrDupReject .duplicateName)) clean clean ∧
+    ¬ mpi (.data (.write "a" newRec)) (.data .writeCommit) clean
+      (.open_ .append (appendRecord logOne "a" newRec)) := by
+  refine ⟨.data (.rejected (by decide) (by unfold ValidKey; decide) rfl), ?_⟩
+  intro step
+  cases step with
+  | data h => cases h with | writeCommit ready => exact absurd ready.2.2 (by decide)
+
+theorem mpi_open_modes :
+    let fresh : MpiNamedStore := { committed := [] }
+    (mpiSystem 1).init (.open_ .create fresh) ∧
+    ¬ (mpiSystem 1).init (.open_ .create logOne) ∧
+    ¬ (mpiSystem 1).init (.open_ .read { logOne with trailingBytesAfterLimit := true }) ∧
+    ¬ (mpiSystem 1).init (.open_ .append broken) := by
+  intro fresh
+  refine ⟨⟨_, _, ⟨by simp [fresh], by simp [fresh], rfl⟩, rfl⟩, ?_, ?_, ?_⟩
+  all_goals
+    rintro ⟨m, s, h, eq⟩
+    cases eq
+    exact absurd h.2.2 (by decide)
+
+theorem mpi_permissions :
+    Catalog 1 true logOne (.ok [("a", 1, 0, 0)]) ∧
+    ¬ Catalog 1 true logOne (.ok []) ∧
+    ¬ mpi writeB (.data .writeCommit) (.open_ .read logOne) (.open_ .read extended) ∧
+    ¬ mpi writeB (.data .writeCommit) (.open_ .append broken)
+        (.open_ .append (appendRecord broken "b" newRec)) ∧
+    ¬ mpi (.data .flush) (.data .flushOk) (.closed logOne) (.closed logOne) := by
+  refine ⟨rfl, (by intro h; cases h), ?_, ?_, (by intro h; cases h)⟩
+  · intro step
+    cases step with | data h => cases h with | writeCommit ready => exact ready.1 rfl
+  · intro step
+    cases step with | data h => cases h with | writeCommit ready => exact absurd ready.2.2 (by decide)
+
+theorem mpi_shutdown :
+    mpi .close .closePreflightErr (.poisoned logOne) (.poisoned logOne) ∧
+    mpi .close .closeOk (.poisoned logOne) (.closed logOne) ∧
+    mpi .close .closePreflightErr (.closed logOne) (.closed logOne) ∧
+    mpi .close .closeIdempotent (.closed logOne) (.closed logOne) ∧
+    mpi .drop .dropClosed (.closed logOne) (.closed logOne) ∧
+    mpi .drop .dropActive clean .aborted ∧ ¬ mpi .drop .dropActive clean (.closed logOne) ∧
+    (mpiSystem PublicMpiMaxRecords).Reachable .aborted ∧
+    ¬ (mpiSystem PublicMpiMaxRecords).next .aborted .aborted := by
+  have init : MpiOpen PublicMpiMaxRecords .append logOne := by
+    refine ⟨by simp [logOne], ?_, rfl⟩
+    simp [logOne]; unfold ValidKey; decide
+  obtain ⟨drop, _, _, reaches⟩ := abort_routes _ (MpiEffect PublicMpiMaxRecords) init
+  exact ⟨.closePreflightErr (by intro h; cases h), .closeOk .poisoned,
+    .closePreflightErr (by intro h; cases h), .closeIdempotent,
+    .dropClosed, drop.2, (by intro step; cases step), reaches, aborted_terminal _ _ _⟩
+
+private def collective : PencilSpec.Spec.IoSession.Options := ⟨.collective, [("k", "v")]⟩
+private def independent : PencilSpec.Spec.IoSession.Options := ⟨.independent, []⟩
+private def emptyTree : Hdf5Store := ⟨0, []⟩
+private def groupA : Link := ⟨["a"], .group 1⟩
+private def treeA := emptyTree.insert groupA
+private def leaf : Link := ⟨["a", "b"], .committedDataset 2 oldRec⟩
+private def treeAB := treeA.insert leaf
+private def incomplete := treeA.insert ⟨["a", "b"], .incompleteDatasetLeaf 2⟩
+private abbrev h5 := Hdf5SessionStep PublicHdf5PathLimits PublicHdf5TreeLimits collective
+private abbrev inspect := InspectTree PublicHdf5PathLimits PublicHdf5TreeLimits
+
+theorem options_and_identity :
+    MpiOptions collective collective ∧ ¬ MpiOptions collective independent ∧
+    Hdf5Options collective independent ∧ Hdf5Options collective { collective with transfer := .independent } ∧
+    ¬ Hdf5Options collective ⟨.collective, [("k", "other")]⟩ ∧
+    IdentityCheck .mpi false (some .idExhausted) ∧
+    IdentityCheck .hdf5 false (some (.invalid "open identity exhausted")) ∧
+    ¬ IdentityCheck .mpi false none := by
+  unfold MpiOptions Hdf5Options IdentityCheck; decide
+
+theorem public_tree_limits :
+    PublicHdf5PathLimits.depth = 32 ∧ PublicHdf5PathLimits.componentBytes = 255 ∧
+    PublicHdf5PathLimits.pathBytes = 4096 ∧ PublicHdf5TreeLimits.objects = 65536 ∧
+    PublicHdf5TreeLimits.bytes = 16777216 := ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+theorem path_rules :
+    ValidPath PublicHdf5PathLimits ["a", "é"] ∧
+    ¬ ValidPath PublicHdf5PathLimits ["a", ".."] ∧
+    ¬ ValidPath PublicHdf5PathLimits ["", "a"] ∧
+    ¬ ValidPath PublicHdf5PathLimits ["a", "."] ∧
+    ¬ ValidPath PublicHdf5PathLimits ["a\x00"] ∧
+    ¬ ValidPath ⟨2, 1, 4⟩ ["a", "é"] ∧
+    ¬ ValidPath ⟨1, 2, 4⟩ ["a", "é"] ∧
+    ¬ ValidPath ⟨2, 2, 3⟩ ["a", "é"] ∧
+    ¬ HasParent emptyTree ["a", "b"] := by
+  simp only [ValidPath, ValidKey, List.forall_mem_cons, List.not_mem_nil, false_implies,
+    implies_true, and_true, HasParent, emptyTree, exists_const_iff, and_false, or_false]
+  repeat' first | decide | constructor
+
+theorem graph_rejection :
+    let aliasTree := treeA.insert ⟨["second"], .group 1⟩
+    let cycleTree := treeA.insert ⟨["a", "back"], .group 0⟩
+    HasParent cycleTree ["a", "back"] ∧
+    ¬ inspect aliasTree ∧ ¬ inspect cycleTree ∧ ¬ inspect incomplete ∧
+    Hdf5Open PublicHdf5PathLimits PublicHdf5TreeLimits .read incomplete ∧
+    ¬ Hdf5Open PublicHdf5PathLimits PublicHdf5TreeLimits .append incomplete := by
+  intro aliasTree cycleTree
+  have bad : ¬ inspect incomplete := fun h => h.2.2.2.2 _
+    (show (⟨["a", "b"], .incompleteDatasetLeaf 2⟩ : Link) ∈ incomplete.links from
+      List.mem_cons_of_mem _ List.mem_cons_self) |>.2.2 2 rfl
+  exact ⟨.inr ⟨1, List.mem_cons_self⟩, fun h => absurd h.1 (by decide),
+    fun h => absurd h.1 (by decide), bad, trivial, bad⟩
+
+private theorem validTree : InspectTree PublicHdf5PathLimits ⟨3, 12⟩ treeAB := by
+  refine ⟨by decide, by decide, by decide, by decide, ?_⟩
+  intro l hl
+  change l ∈ [groupA, leaf] at hl
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
+  rcases hl with rfl | rfl
+  · refine ⟨?_, .inl rfl, fun _ h => by cases h⟩
+    simp only [groupA, ValidPath, ValidKey, List.forall_mem_cons]; decide
+  · refine ⟨?_, .inr ⟨1, List.mem_cons_self⟩, fun _ h => by cases h⟩
+    simp only [leaf, ValidPath, ValidKey, List.forall_mem_cons]; decide
+
+theorem tree_bounds :
+    InspectTree PublicHdf5PathLimits ⟨3, 12⟩ treeAB ∧
+    ¬ InspectTree PublicHdf5PathLimits ⟨2, 12⟩ treeAB ∧
+    ¬ InspectTree PublicHdf5PathLimits ⟨3, 11⟩ treeAB ∧
+    Hdf5Catalog treeAB [(["a", "b"], 1, 0, 0)] ∧ ¬ Hdf5Catalog treeAB [] := by
+  refine ⟨validTree, fun h => absurd h.2.2.1 (by decide),
+    fun h => absurd h.2.2.2.1 (by decide), List.Perm.refl _, ?_⟩
+  intro h; exact Nat.zero_ne_one h.length_eq
+
+private theorem freshLeaf : Fresh PublicHdf5PathLimits .create treeA leaf := by
+  refine ⟨by decide, ?_, .inr ⟨1, List.mem_cons_self⟩, by decide, by decide⟩
+  exact (validTree.2.2.2.2 leaf (List.mem_cons_of_mem _ List.mem_cons_self)).1
+
+private def put := Operation.data (Hdf5Op.writeDataset ["a", "b"] 2 oldRec independent)
+
+theorem hdf5_insert :
+    h5 (.data (.createGroup ["a"] 1)) (.data .inserted) (.open_ .create emptyTree)
+      (.open_ .create treeA) ∧
+    h5 put (.data .inserted) (.open_ .create treeA) (.open_ .create treeAB) ∧
+    h5 (.data (.read ["a", "b"] 0 collective)) (.data (.readOk 7))
+      (.open_ .create treeAB) (.open_ .create treeAB) ∧
+    Hdf5SessionStep PublicHdf5PathLimits ⟨1, 0⟩ collective put (.data .inserted)
+      (.open_ .create treeA) (.open_ .create treeAB) ∧
+    ¬ Fresh PublicHdf5PathLimits .create treeAB ⟨["a", "b"], .committedDataset 3 newRec⟩ := by
+  have ready : Fresh PublicHdf5PathLimits .create emptyTree groupA :=
+    ⟨by decide, (validTree.2.2.2.2 _ List.mem_cons_self).1, .inl rfl, by decide, by decide⟩
+  have entry := validTree.2.2.2.2 leaf (List.mem_cons_of_mem _ List.mem_cons_self)
+  exact ⟨.data (.inserted .group ready), .data (.inserted (.dataset (.inl rfl)) freshLeaf),
+    .data (.readOk (r := oldRec) (i := 2) (.inr rfl) entry.1 entry.2.1
+      (List.mem_cons_of_mem _ List.mem_cons_self)),
+    .data (.inserted (.dataset (.inl rfl)) freshLeaf), fun h => h.2.2.2.1 (by decide)⟩
+
+theorem hdf5_inspection_scope :
+    let opened := SessionPhase.open_ .read incomplete
+    h5 (.data .catalog) (.data .inspectionErr) opened opened ∧
+    ¬ h5 (.data .catalog) (.data (.catalog [])) opened opened ∧
+    h5 (.data (.read ["a", "b"] 5 independent)) (.data (.readErr 5)) opened opened ∧
+    ¬ h5 (.data (.read ["a", "b"] 5 independent)) (.data (.readErr 0)) opened opened ∧
+    ¬ h5 put (.data .inserted) (.open_ .read treeA) (.open_ .read treeAB) := by
+  dsimp only
+  have bad : ¬ inspect incomplete := graph_rejection.2.2.2.1
+  refine ⟨.data (.inspectionErr bad), ?_, .data .readErr, ?_, ?_⟩
+  · intro step; cases step with | data h => cases h with | catalog valid _ => exact bad valid
+  · intro step; cases step with | data h => cases h
+  · intro step; cases step with | data h => cases h with | inserted _ ready => exact ready.1 rfl
+
+theorem hdf5_failure :
+    let start := SessionPhase.open_ .create treeA
+    h5 put (.data .preMutationErr) start start ∧
+    h5 put (.data .postMutationErr) start (.poisoned treeA) ∧
+    h5 put (.data .postMutationErr) start (.poisoned incomplete) ∧
+    h5 put (.data .postMutationErr) start (.poisoned treeAB) ∧
+    ¬ h5 put (.data .postMutationErr) start (.poisoned emptyTree) ∧
+    ¬ h5 put (.data .inserted) (.poisoned treeA) (.open_ .create treeAB) := by
+  intro start
+  have ready : Insertion collective (.writeDataset ["a", "b"] 2 oldRec independent) leaf :=
+    .dataset (.inl rfl)
+  refine ⟨.data .preMutationErr, .data (.postMutationErr ready freshLeaf (.inl rfl)),
+    .data (.postMutationErr ready freshLeaf (.inr (.inr ⟨2, oldRec, rfl, rfl⟩))),
+    .data (.postMutationErr ready freshLeaf (.inr (.inl rfl))), ?_,
+    poisoned_rejects_data_ops _ _ _ _ _⟩
+  intro step
+  have kept := hdf5_committed_monotone PublicHdf5PathLimits PublicHdf5TreeLimits collective
+    (Relation.ReflTransGen.single (show (hdf5System PublicHdf5PathLimits PublicHdf5TreeLimits
+      collective).next start (.poisoned emptyTree) from ⟨_, _, step⟩))
+    (a := treeA) (b := emptyTree) rfl rfl
+  exact List.not_mem_nil (kept.2.subset (show groupA ∈ treeA.links from List.mem_cons_self))
+
+theorem hdf5_no_unrelated_insert :
+    ¬ h5 put (.data .postMutationErr) (.open_ .create treeA)
+      (.poisoned (treeA.insert ⟨["other"], .committedDataset 2 oldRec⟩)) ∧
+    ¬ h5 (.data (.createGroup ["a"] 1)) (.data .postMutationErr) (.open_ .create emptyTree)
+      (.poisoned (emptyTree.insert ⟨["a"], .incompleteDatasetLeaf 1⟩)) := by
+  constructor
+  · intro step
+    cases step with | data h =>
+      cases h with | postMutationErr kind _ possible =>
+        cases kind
+        rcases possible with same | added | ⟨_, _, _, added⟩
+        · exact absurd same (by decide)
+        · exact absurd added (by decide)
+        · have bad : [["a"], ["other"]] = [["a"], ["a", "b"]] :=
+            congrArg (fun s => s.links.map Link.path) added
+          exact absurd bad (by decide)
+  · intro step
+    cases step with | data h =>
+      cases h with | postMutationErr kind _ possible =>
+        cases kind
+        rcases possible with same | added | ⟨_, _, eq, _⟩
+        · exact absurd same (by decide)
+        · exact absurd added (by decide)
+        · cases eq
+
+theorem hdf5_shutdown :
+    let sys := hdf5System PublicHdf5PathLimits PublicHdf5TreeLimits collective
+    sys.Reachable .aborted ∧ ¬ sys.next .aborted .aborted ∧
+    ¬ sys.Allowed (.poisoned treeA) (.open_ .append treeA) ∧
+    h5 .close .closeUnrecoverable (.open_ .create emptyTree) .aborted ∧
+    h5 .nativeCleanup .opUnrecoverable (.open_ .create emptyTree) .aborted ∧
+    h5 .drop .dropActive (.poisoned treeA) .aborted ∧
+    ¬ h5 .drop .dropActive (.poisoned treeA) (.closed treeA) ∧
+    h5 .close .closeIdempotent (.closed treeA) (.closed treeA) := by
+  intro sys
+  have start : Hdf5Open PublicHdf5PathLimits PublicHdf5TreeLimits .create emptyTree := rfl
+  obtain ⟨_, close, cleanup, reaches⟩ := abort_routes _ (Hdf5Effect _ _ collective) start
+  exact ⟨reaches, aborted_terminal _ _ _, poisoned_never_reopens _ _ _ _ _, close.2,
+    cleanup.2, .dropActive .poisoned, (by intro step; cases step), .closeIdempotent⟩
+
+private def member : Member 2 1 := ⟨⟨0, square, Equiv.refl _⟩, 3, [2], 8⟩
+
+private def badMembers (r : Fin 2) (i : Fin 3) : Member 2 1 :=
+  if r = 0 ∧ i = 2 then { member with localLen := 4 }
+  else if r = 1 ∧ i = 1 then { member with extra := [1, 2] } else member
+
+theorem collection_first_error :
+    CollectionCheck (fun _ : Fin 2 => 3) badMembers (.incompatible 1) ∧
+    ¬ CollectionCheck (fun _ : Fin 2 => 3) badMembers (.incompatible 2) ∧
+    ¬ CollectionCheck (fun _ : Fin 2 => 3) badMembers (.combined [2, 3]) := by
+  have bad : ¬ Compatible 3 member (badMembers 1 1) :=
+    fun h => absurd h.2.2.1 (by decide)
+  simp only [CollectionCheck, show 0 < 3 by decide, ↓reduceDIte]
+  refine ⟨⟨1, rfl, fun h => bad (h 1), ?_⟩, ?_, fun h => bad (h.1 1 1)⟩
+  · intro j hj r
+    have eq : j = 0 := Fin.ext (by change j.val < 1 at hj; omega)
+    subst j; fin_cases r <;> exact ⟨rfl, ⟨rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl⟩
+  · rintro ⟨j, hj, _, prior⟩
+    exact bad (prior 1 (by change 1 < j.val; omega) 1)
+
+theorem collection_shape :
+    CollectionCheck (fun _ : Fin 1 => 3) (fun _ (_ : Fin 3) => member) (.combined [2, 3]) ∧
+    ¬ CollectionCheck (fun _ : Fin 1 => 3) (fun _ (_ : Fin 3) => member) (.combined [3, 2]) ∧
+    CollectionCheck (N := 2) (M := 1) (count := 0) (fun _ : Fin 1 => 3)
+      (fun _ => Fin.elim0) .empty ∧
+    ¬ CollectionCheck (fun _ : Fin 1 => 4) (fun _ (_ : Fin 1) => member) (.combined [2, 1]) := by
+  simp [CollectionCheck, Compatible, member, PencilSpec.Spec.ArrayOps.SameLayout]
+
+theorem collection_atomic :
+    let before := fun i : Fin 2 => [i.val]
+    let changed := fun _ : Fin 2 => [0]
+    CollectionRead (Err := Unit) before changed (.ok changed) ∧
+    CollectionRead before before (.error 4) ∧ ¬ CollectionRead before changed (.error 4) := by
+  intro before changed
+  refine ⟨rfl, fun _ _ => rfl, ?_⟩
+  intro h
+  exact absurd (congrFun (h 4 rfl) 1) (by decide)
+
+theorem named_collection :
+    NamedCollection .create "a/b" 3 none (some [("a/b", 3)]) ∧
+    NamedCollection .append "b" 2 (some [("a", 1)]) (some [("a", 1), ("b", 2)]) ∧
+    NamedCollection .read "a" 1 (some [("a", 1)]) (some [("a", 1)]) ∧
+    ¬ NamedCollection .append "a" 2 (some [("a", 1)]) (some [("a", 2)]) ∧
+    ¬ NamedCollection .append "a" 2 (some [("a", 1)]) (some [("a", 1), ("a", 2)]) ∧
+    ¬ NamedCollection .create "a" 2 (some [("a", 1)]) (some [("a", 2)]) := by
+  simp [NamedCollection, ValidKey, PublicNamedKeyMax]
+  decide
+
+end Sessions
+
 /-! ## Audit that all tests above use only standard Lean axioms (no sorryAx) -/
 
 open Lean in
@@ -975,7 +1341,13 @@ open Lean in
     ``scalar_widths, ``retired_widths, ``named_prefix, ``zero_first, ``reversed_axes,
     ``commit_errors, ``short_chunked_prefix, ``cross_grid, ``serial_shape,
     ``chunked_no_repartition, ``raw_components, ``raw_column_major, ``filter_values, ``publication,
-    ``descriptor_boundary, ``key_errors, ``byte_boundary, ``combined_limit, ``metadata_mixed
+    ``descriptor_boundary, ``key_errors, ``byte_boundary, ``combined_limit, ``metadata_mixed,
+    ``flat_key, ``prefix_read, ``bounded_scan, ``flush_retry, ``mpi_reset,
+    ``uncertain_append, ``mpi_no_overwrite, ``mpi_open_modes, ``mpi_permissions, ``mpi_shutdown,
+    ``options_and_identity, ``public_tree_limits, ``path_rules, ``graph_rejection, ``tree_bounds,
+    ``validTree, ``freshLeaf, ``hdf5_insert, ``hdf5_inspection_scope, ``hdf5_failure,
+    ``hdf5_no_unrelated_insert, ``hdf5_shutdown,
+    ``collection_first_error, ``collection_shape, ``collection_atomic, ``named_collection
   ]
   for n in names do
     if !env.contains n then

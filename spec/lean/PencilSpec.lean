@@ -7,6 +7,7 @@ import PencilSpec.Spec.Transpose
 import PencilSpec.Spec.Collectives
 import PencilSpec.Spec.ArrayOps
 import PencilSpec.Spec.IoPersistence
+import PencilSpec.Spec.IoSession
 import PencilSpec.Spec.FftApi
 import PencilSpec.Spec.P2pTransposeContract
 import PencilSpec.Spec.CollectiveOperationContract
