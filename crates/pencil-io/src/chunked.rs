@@ -30,8 +30,8 @@ fn put(b: &mut Vec<u8>, n: usize) {
     b.extend_from_slice(&(n as u64).to_le_bytes());
 }
 fn word(b: &[u8], i: usize) -> Result<usize, IoError> {
-    let v = b.get(i * 8..i * 8 + 8).ok_or_else(invalid)?;
-    usize::try_from(u64::from_le_bytes(v.try_into().unwrap())).map_err(|_| invalid())
+    let v = crate::mpi_protocol_kernel::read_u64_le(b, i * 8).ok_or_else(invalid)?;
+    usize::try_from(v).map_err(|_| invalid())
 }
 fn product(v: &[usize]) -> Result<usize, IoError> {
     if v.contains(&0) {
