@@ -1737,18 +1737,121 @@ theorem execution_prefix :
     ¬ FailureAt calls 1 batch batch failure ∧
     ¬ FailureAt calls 1 batch { afterFailure with member := fun _ _ => doneMember } failure ∧
     ¬ FailureAt calls 1 batch afterFailure (fun _ => .peerExecution 1) := by
-  refine ⟨.fail canRun ⟨⟨0, .stage, rfl⟩, ?_⟩, ?_, ?_, ?_⟩
-  · intro r
-    refine ⟨?_, .inr ⟨rfl, .inr (.inl ⟨rfl, workspace_reuse.1⟩)⟩, ?_⟩
-    · intro j hj
-      have eq : j = 0 := Fin.ext (by change j.val < 1 at hj; omega)
-      subst j; exact ⟨rfl, by intro h; cases h⟩
-    · intro j hj
-      have eq : j = 2 := Fin.ext (by change 1 < j.val at hj; change _ = 2; omega)
-      subst j; rfl
-  · intro h; exact absurd (h.2 0 |>.1 0 (by decide)).1 (by decide)
-  · intro h; exact absurd ((h.2 0).2.2 2 (by decide)) (by decide)
+  refine ⟨.fail canRun ⟨⟨0, .stage, rfl⟩, fun _ => ⟨?_, ?_⟩,
+    .inr fun _ => .inr ⟨rfl, .inr (.inl ⟨rfl, workspace_reuse.1⟩)⟩⟩, ?_, ?_, ?_⟩
+  · intro j hj
+    have eq : j = 0 := Fin.ext (by change j.val < 1 at hj; omega)
+    subst j; exact ⟨rfl, by intro h; cases h⟩
+  · intro j hj
+    have eq : j = 2 := Fin.ext (by change 1 < j.val at hj; change _ = 2; omega)
+    subst j; rfl
+  · intro h; exact absurd (h.2.1 0 |>.1 0 (by decide)).1 (by decide)
+  · intro h; exact absurd ((h.2.1 0).2 2 (by decide)) (by decide)
   · rintro ⟨⟨_, _, eq⟩, _⟩; cases eq
+
+private def ipCalls : PencilSpec.Spec.DistributedFft.Collection 2 3 ℕ := { calls with run := ip }
+private def ipDone : Batch 2 3 ℕ :=
+  ⟨fun _ i => if i = 0 then { doneMember with carrier := .active .inverse } else initialMember,
+    fun _ => workspace⟩
+private def oopDone : Batch 2 3 ℕ :=
+  ⟨fun _ i => if i = 0 then doneMember else initialMember, fun _ => workspace⟩
+private def written (b : Batch 2 3 ℕ) : Batch 2 3 ℕ :=
+  { b with member := fun r i => if i = 1 then doneMember else b.member r i }
+private def unready : Fin 2 → CollectionError := fun _ => .member 1 .otherPreflight
+
+/-- #358: member 1 fails before its transaction, on every rank, after member 0
+committed. In place the carriers stay active. Changing member 1 or naming a
+preflight error other than `otherPreflight` is still rejected. -/
+theorem member_before_transaction :
+    CollectionStep ipCalls (.fail 1) (.rejected unready) (.running batch) (.returned ipDone) ∧
+    CollectionStep calls (.fail 1) (.rejected unready) (.running batch) (.returned oopDone) ∧
+    ¬ FailureAt ipCalls 1 batch (written ipDone) unready ∧
+    ¬ FailureAt calls 1 batch (written oopDone) unready ∧
+    ¬ FailureAt ipCalls 1 batch ipDone (fun _ => .member 1 .workspaceMismatch) := by
+  have head (c : PencilSpec.Spec.DistributedFft.Collection 2 3 ℕ) (after : Batch 2 3 ℕ)
+      (done : ∀ r, after.member r 0 = Completed c.run initialMember 10)
+      (kinds : ∀ r i, c.kinds r i = .sameType) (expected : ∀ r i, c.expected r i = 10) (r) :
+      ∀ i < (1 : Fin 3), after.member r i = Completed c.run (batch.member r i) (c.expected r i) ∧
+        c.kinds r i ≠ .complexToReal false := by
+    intro i hi
+    have eq : i = 0 := Fin.ext (by change i.val < 1 at hi; omega)
+    subst i
+    rw [kinds, expected]
+    exact ⟨done r, by intro h; cases h⟩
+  have tail (after : Batch 2 3 ℕ) (r) (same : after.member r 2 = initialMember) :
+      ∀ i > (1 : Fin 3), after.member r i = batch.member r i := by
+    intro i hi
+    have eq : i = 2 := Fin.ext (by change 1 < i.val at hi; change _ = 2; omega)
+    subst i; exact same
+  have canRunIp : Prepared ipCalls batch := by
+    refine ⟨?_, fun _ => rfl, fun _ _ => ?_⟩
+    · simp [entryError, ipCalls, calls, headers, ip, oop, overlapUnsupported]
+    · rfl
+  refine ⟨.fail canRunIp ⟨⟨0, _, rfl⟩, fun r => ⟨head ipCalls ipDone (fun _ => rfl)
+      (fun _ _ => rfl) (fun _ _ => rfl) r, tail ipDone r rfl⟩,
+      .inl fun _ => ⟨_, rfl, rfl, .inr rfl, rfl⟩⟩,
+    .fail canRun ⟨⟨0, _, rfl⟩, fun r => ⟨head calls oopDone (fun _ => rfl)
+      (fun _ _ => rfl) (fun _ _ => rfl) r, tail oopDone r rfl⟩,
+      .inl fun _ => ⟨_, rfl, rfl, .inr rfl, rfl⟩⟩, ?_, ?_, ?_⟩
+  · intro h
+    rcases h.2.2 with pre | failed
+    · obtain ⟨-, -, -, -, same⟩ := pre 0
+      exact absurd (congrArg Prod.fst same) (by decide)
+    rcases failed 0 with ⟨-, -, rc⟩ | ⟨op, -⟩
+    · exact absurd rc.2.2.2.2.2.2.2.1 (by decide)
+    · exact absurd op (by decide)
+  · intro h
+    rcases h.2.2 with pre | failed
+    · obtain ⟨-, -, -, -, same⟩ := pre 0
+      exact absurd (congrArg Prod.fst same) (by decide)
+    rcases failed 0 with ⟨ip, -⟩ | ⟨-, ⟨e, -⟩ | ⟨e, -⟩ | ⟨e, -⟩⟩
+    · exact absurd ip (by decide)
+    · exact absurd e (by decide)
+    · exact absurd e (by decide)
+    · exact absurd e (by decide)
+  · intro h
+    rcases h.2.2 with pre | failed
+    · obtain ⟨e, he, -, err, -⟩ := pre 0
+      obtain ⟨-, rfl⟩ := CollectionError.member.inj he
+      revert err
+      decide
+    rcases failed 0 with ⟨-, -, rc⟩ | ⟨op, -⟩
+    · exact absurd rc.2.2.2.2.2.2.2.1 (by decide)
+    · exact absurd op (by decide)
+
+private def mixedIp : Batch 2 3 ℕ :=
+  { ipDone with member := fun r i =>
+      if r = 0 ∧ i = 1 then { initialMember with carrier := .poisoned } else ipDone.member r i }
+private def mixedErrors : Fin 2 → CollectionError :=
+  fun r => if r = 0 then .member 1 .stage else .member 1 .otherPreflight
+
+/-- #358: rank 0's poisoned member 1 and rank 1's pre-transaction failure each
+satisfy their own predicate, and the prefix and suffix hold, but Rust agrees
+both failures across ranks, so `FailureAt` rejects the mix. -/
+theorem mixed_member_outcome :
+    (∀ r, (∀ i < (1 : Fin 3), mixedIp.member r i = Completed ip (batch.member r i) 10 ∧
+        ipCalls.kinds r i ≠ .complexToReal false) ∧
+      ∀ i > (1 : Fin 3), mixedIp.member r i = batch.member r i) ∧
+    FailedMember ip .sameType 10 1 initialMember (mixedIp.member 0 1) workspace workspace
+      (mixedErrors 0) ∧
+    PreTransactionFailure ip .sameType 10 1 initialMember (mixedIp.member 1 1) workspace workspace
+      (mixedErrors 1) ∧
+    ¬ FailureAt ipCalls 1 batch mixedIp mixedErrors := by
+  refine ⟨fun r => ⟨fun i hi => ?_, fun i hi => ?_⟩,
+    .inl ⟨rfl, ⟨_, rfl⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+    ⟨_, rfl, rfl, .inr rfl, rfl⟩, fun h => ?_⟩
+  · have eq : i = 0 := Fin.ext (by change i.val < 1 at hi; omega)
+    subst i
+    fin_cases r <;> exact ⟨rfl, by intro h; cases h⟩
+  · have eq : i = 2 := Fin.ext (by change 1 < i.val at hi; change _ = 2; omega)
+    subst i
+    fin_cases r <;> rfl
+  rcases h.2.2 with pre | failed
+  · obtain ⟨-, -, -, -, same⟩ := pre 0
+    exact absurd (congrArg Prod.fst same) (by decide)
+  rcases failed 1 with ⟨-, -, rc⟩ | ⟨op, -⟩
+  · exact absurd rc.2.2.2.2.2.2.2.1 (by decide)
+  · exact absurd op (by decide)
 
 end Distributed
 
@@ -1805,7 +1908,8 @@ open Lean in
     ``rank_failures, ``owner_rejection, ``preflight_order, ``misplaced_real_axis,
     ``invalid_spectrum, ``endpoint_planes,
     ``count_rejection, ``single_spectrum, ``entry_precedence,
-    ``collection_dc, ``canRun, ``member_panic, ``member_preflight, ``execution_prefix
+    ``collection_dc, ``canRun, ``member_panic, ``member_preflight, ``execution_prefix,
+    ``member_before_transaction, ``mixed_member_outcome
   ]
   for n in names do
     if !env.contains n then

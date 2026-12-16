@@ -1,8 +1,9 @@
 import PencilSpec.Algorithm.FftCollectionProtocol.Safety
 
-/-! The nine protocol mutations of #339. Each starts from a state the concrete
-model reaches, takes the real step with one targeted edit, and shows that the
-specification rejects the edited step. Two ranks, two members, one transition. -/
+/-! The ten protocol mutations of #339 and #358. Each starts from a state the
+concrete model reaches, takes the real step with one targeted edit, and shows
+that the specification rejects the edited step. Two ranks, two members, one
+transition. -/
 namespace PencilSpec.Algorithm.FftCollectionProtocol.Mutations
 
 open PencilSpec.Spec.DistributedFft PencilSpec.Spec.Protocol
@@ -40,7 +41,8 @@ def setup (calls : Fin 2 → RankCall) (coll : (calls 0).collection = true)
     (bounded : ∀ r, (calls r).Bounded) (wf : ∀ r, (calls r).WellFormed)
     (count : (calls 0).sources = 2) (checks : Fin 2 → Fin 2 → Option Error)
     (faults : Fin 2 → Faults 2 ℕ) : Setup 2 2 ℕ :=
-  ⟨calls, 0, coll, bounded, wf, count, checks, fun _ => .sameType, 1, faults, fun _ _ => 1⟩
+  ⟨calls, 0, coll, bounded, wf, count, checks, fun _ => .sameType, 1, faults, fun _ _ => 1,
+    fun _ _ => true⟩
 
 theorem call_bounded (ip ov : Bool) (method : Method) : (call ip ov method).Bounded := by
   simp [RankCall.Bounded, call, desc]
@@ -91,7 +93,7 @@ theorem reject_two {n : ℕ} [NeZero n] {α : Type} {c : Collection n 2 α} {B B
     exact notDone eq
   · fin_cases k
     · exact first errors bad
-    · exact notDone ((bad.2 ρ).1 0 (by decide)).1
+    · exact notDone ((bad.2.1 ρ).1 0 (by decide)).1
 
 /-! ## Collection mutations -/
 
@@ -157,8 +159,10 @@ theorem m_skip_inner_agreement :
     cases out <;> simp [RunContract, ipJob, single, member, Completed, ApiDir.flip,
       PencilSpec.Spec.Transpose.PreflightFailurePreservesState] at h0 h1
   · refine reject_two 0 (by decide) fun errors bad => ?_
-    obtain ⟨-, failed, -⟩ := bad.2 1
-    rcases failed with ⟨-, -, rc⟩ | ⟨ip, -⟩
+    rcases bad.2.2 with pre | failed
+    · obtain ⟨-, -, -, -, same⟩ := pre 1
+      exact absurd (congrArg Prod.fst same) (by decide)
+    rcases failed 1 with ⟨-, -, rc⟩ | ⟨ip, -⟩
     · obtain ⟨-, -, -, -, -, -, -, carrier, -⟩ := rc
       exact absurd carrier (by decide)
     · exact absurd ip (by decide)
@@ -188,7 +192,7 @@ theorem m_generic_execute_member_skip_agreement :
     funext r
     fin_cases r <;> rfl
   · refine reject_two 0 (by decide) fun errors bad => ?_
-    exact absurd ((bad.2 1).2.2 1 (by decide)) (by decide)
+    exact absurd ((bad.2.1 1).2 1 (by decide)) (by decide)
 
 theorem failedMember_usable {α : Type} {run : Run} {kind : Execution} {expected : α} {index : ℕ}
     {x y : Member α} {ws next : Workspace} {error : CollectionError}
@@ -209,12 +213,16 @@ theorem m_panic_collective_recovery :
         (view (.returned ((batch oopWs).update 0 y next) (.rejected fun _ => .member 0 .peerPanicked))) := by
   refine ⟨reach_executing s4 _ (fun _ => rfl) (fun r => by fin_cases r <;> decide)
     (fun r i => by fin_cases r <;> fin_cases i <;> decide), _, _, _, rfl,
-    ⟨_, .panic (by decide) (.inr ⟨_, _, _, rfl⟩)⟩, fun h => ?_⟩
+    ⟨_, .panic (by decide) (fun _ => rfl) (.inr ⟨_, _, _, rfl⟩)⟩, fun h => ?_⟩
   rcases running_returned h with done | ⟨k, errors, bad⟩
   · obtain ⟨-, -, -, -, -, -, -, -, usable⟩ := done 0 0
     revert usable; decide
-  · have usable := failedMember_usable (bad.2 0).2.1
-    revert usable; decide
+  · rcases bad.2.2 with pre | failed
+    · obtain ⟨-, -, -, -, same⟩ := pre 0
+      have work := (Prod.mk.inj same).2
+      revert work; decide
+    · have usable := failedMember_usable (failed 0)
+      revert usable; decide
 
 def mismatchCalls : Fin 2 → RankCall :=
   fun r => if r = 0 then call false false .pointToPoint else call false false .allToAllv
@@ -321,8 +329,72 @@ theorem m_fail_mutates_suffix :
         (view (.returned (touchSuffix ((batch oopWs).update 0 y next)) (.rejected errors))) := by
   refine ⟨reach_executing s9 _ (fun _ => rfl) (fun r => by fin_cases r <;> decide)
     (fun r i => by fin_cases r <;> fin_cases i <;> decide), _, _, _, _, rfl,
-    .fail (by decide) rfl (by decide) rfl, ?_⟩
+    .fail (by decide) (fun _ => rfl) rfl (by decide) rfl, ?_⟩
   refine reject_two 0 (by decide) fun errors bad => ?_
-  exact absurd ((bad.2 0).2.2 1 (by decide)) (by decide)
+  exact absurd ((bad.2.1 0).2 1 (by decide)) (by decide)
+
+/-! ## The inner descriptor re-agreement (#358) -/
+
+/-- In place, rank 1's allocation fails when member 1 re-agrees the descriptor. -/
+def s10 : Setup 2 2 ℕ :=
+  { uniform true false accept fun _ => quiet with reagreed := fun i r => !(i == 1 && r == 1) }
+
+/-- Member 0 has completed on every rank. -/
+def afterFirst : CBatch 2 2 ℕ :=
+  (batch ipWs).update 0 (fun _ => Completed s10.run member 1) (batch ipWs).work
+
+def reagreeErrors : Fin 2 → CollectionError := fun _ => .member 1 .otherPreflight
+
+theorem reach_afterFirst : (system s10).Reachable (.executing (batch ipWs) afterFirst 1) :=
+  (system s10).advance (reach_executing s10 _ (fun _ => rfl) (fun r => by fin_cases r <;> decide)
+    (fun r i => by fin_cases r <;> fin_cases i <;> decide))
+    ⟨_, .member (k := 0) (by decide) (fun _ => rfl) rfl rfl⟩
+
+/-- The real path: member 1 returns `.member 1 .otherPreflight` on every rank with
+its in-place carriers still active, and the specification takes the step. -/
+theorem w_reagree_failure :
+    (system s10).Reachable (.returned afterFirst (.rejected reagreeErrors)) ∧
+    (∀ r, afterFirst.member r 1 = member ∧ (afterFirst.member r 1).carrier = .active .forward ∧
+      afterFirst.work r = ipWs) ∧
+    CollectionStep s10.spec (.fail 1) (.rejected reagreeErrors)
+      (view (.executing (batch ipWs) afterFirst 1)) (view (.returned afterFirst (.rejected reagreeErrors))) := by
+  have step : Move s10 (.step (.fail 1) (.rejected reagreeErrors))
+      (.executing (batch ipWs) afterFirst 1) (.returned afterFirst (.rejected reagreeErrors)) :=
+    .unready (by decide) (by decide) rfl
+  exact ⟨(system s10).advance reach_afterFirst ⟨_, step⟩, fun r => by fin_cases r <;> decide,
+    fftCollection_perRank_labelled_refines s10 reach_afterFirst step⟩
+
+/-- Rank 0 runs member 1 while rank 1 returns its allocation failure. -/
+def raced : CBatch 2 2 ℕ :=
+  afterFirst.update 1 (fun r => if r = 0 then Completed s10.run member 1 else member) afterFirst.work
+
+/-- Without `collective_valid` around the readiness of `collective_descriptor_ref`,
+rank 1 returns `PreparationFailed` while rank 0 runs member 1 and reports
+`PeerExecution`. No in-place failure leaves one rank's member committed. -/
+theorem m_reagree_without_agreement :
+    (system s10).Reachable (.executing (batch ipWs) afterFirst 1) ∧
+    memberResult 1 false (fun r : Fin 2 => if r = 1 then some .otherPreflight else none) =
+      some (fun r => if r = 1 then .member 1 .otherPreflight else .peerExecution 1) ∧
+    ¬ (collectionSystem s10.spec).Allowed (view (.executing (batch ipWs) afterFirst 1))
+      (view (.returned raced (.rejected fun r => if r = 1 then .member 1 .otherPreflight
+        else .peerExecution 1))) := by
+  refine ⟨reach_afterFirst, ?_, fun h => ?_⟩
+  · have bad : ¬ ∀ r : Fin 2, (if r = 1 then some Error.otherPreflight else none) = none :=
+      fun h => by simpa using h 1
+    simp only [memberResult, bad, ↓reduceIte, Option.some.injEq]
+    funext r
+    fin_cases r <;> rfl
+  rcases running_returned h with done | ⟨k, errors, bad⟩
+  · obtain ⟨-, -, -, -, -, -, -, eq, -⟩ := done 1 1
+    exact absurd eq (by decide)
+  · fin_cases k
+    · exact absurd ((bad.2.1 0).2 1 (by decide)) (by decide)
+    · rcases bad.2.2 with pre | failed
+      · obtain ⟨-, -, -, -, same⟩ := pre 0
+        exact absurd (congrArg Prod.fst same) (by decide)
+      rcases failed 0 with ⟨-, -, rc⟩ | ⟨op, -⟩
+      · obtain ⟨-, -, -, -, -, -, -, carrier, -⟩ := rc
+        exact absurd carrier (by decide)
+      · exact absurd op (by decide)
 
 end PencilSpec.Algorithm.FftCollectionProtocol.Mutations

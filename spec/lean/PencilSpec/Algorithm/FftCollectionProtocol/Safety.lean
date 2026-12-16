@@ -309,7 +309,7 @@ theorem reachable_inv {a : Machine n m α} (h : (system s).Reachable a) : Inv s 
   | begin =>
     exact ⟨checking_prepared s inv, inv.2.1, Nat.zero_le _, rfl,
       fun r j hj => absurd hj (Nat.not_lt_zero _), fun r j _ => rfl⟩
-  | @member b0 b k out failure y next h ran ok =>
+  | @member b0 b k out failure y next h _ ran ok =>
     obtain ⟨prep, usable, -, work, before, after⟩ := inv
     have success := results_none (memberResult_none.mp ok)
     subst success
@@ -339,14 +339,18 @@ theorem reachable_inv {a : Machine n m α} (h : (system s).Reachable a) : Inv s 
     · have ne : j ≠ ⟨k, h⟩ := fun e => by subst e; simp at hj
       simp only [CBatch.update, ne, ite_false]
       exact after r j (by omega)
-  | fail h ran calm bad =>
-    rename_i out _ _ _ _
+  | @fail _ _ _ out _ _ _ _ h _ ran calm bad =>
     obtain ⟨-, eq⟩ := memberResult_some bad
     have ne : out ≠ .success := by
       rintro rfl
       simp [memberResult, Reply.results] at bad
     intro r i
     rw [eq, results_some ne]
+    simp
+  | unready h bad label =>
+    obtain ⟨-, eq⟩ := memberResult_some label
+    intro r i
+    rw [eq]
     simp
   | panic | finish => trivial
 
@@ -382,7 +386,7 @@ theorem fftCollection_perRank_labelled_refines {l : Label n m} {a b : Machine n 
     · obtain ⟨r, hr⟩ := some
       exact ⟨r, by rwa [← pre_spec s usable]⟩
   | begin => exact .begin (checking_prepared s inv)
-  | @fail b0 b k out failure y next errors h ran calm bad =>
+  | @fail b0 b k out failure y next errors h _ ran calm bad =>
     obtain ⟨prep, usable, -, work, before, after⟩ := inv
     have ne : out ≠ .success := by
       rintro rfl
@@ -396,10 +400,13 @@ theorem fftCollection_perRank_labelled_refines {l : Label n m} {a b : Machine n 
     have column : b.column ⟨k, h⟩ = b0.column ⟨k, h⟩ := column_eq s h
       ⟨prep, usable, h.le, work, before, after⟩
     refine CollectionStep.fail (k := ⟨k, h⟩) (errors := errors) prep
-      ⟨⟨0, outcomeError out, by rw [eq]⟩, fun r => ⟨fun i hi => ?_, ?_, fun i hi => ?_⟩⟩
+      ⟨⟨0, outcomeError out, by rw [eq]⟩, fun r => ⟨fun i hi => ?_, fun i hi => ?_⟩, .inr fun r => ?_⟩
     · have ne : i ≠ ⟨k, h⟩ := fun e => by subst e; exact lt_irrefl _ hi
       simp only [CBatch.abs, CBatch.update, ne, ite_false]
       exact before r i hi
+    · have ne : i ≠ ⟨k, h⟩ := fun e => by subst e; exact lt_irrefl _ hi
+      simp only [CBatch.abs, CBatch.update, ne, ite_false]
+      exact after r i hi.le
     · have rc := c.2.1 r
       rw [column, work] at rc
       simp only [CBatch.abs, CBatch.update, ite_true]
@@ -421,10 +428,17 @@ theorem fftCollection_perRank_labelled_refines {l : Label n m} {a b : Machine n 
         · exact .inr ⟨ip, .inr (.inl ⟨rfl, rc⟩)⟩
         · exact .inl ⟨ip, ⟨_, rfl⟩, rc⟩
       · exact absurd o calm
-    · have ne : i ≠ ⟨k, h⟩ := fun e => by subst e; exact lt_irrefl _ hi
-      simp only [CBatch.abs, CBatch.update, ne, ite_false]
-      exact after r i hi.le
-  | panic h ran =>
+  | @unready b0 b k errors h bad label =>
+    obtain ⟨prep, usable, -, work, before, after⟩ := inv
+    obtain ⟨-, eq⟩ := memberResult_some label
+    refine CollectionStep.fail (k := ⟨k, h⟩) prep ⟨⟨0, .otherPreflight, by rw [eq]⟩,
+      fun r => ⟨fun i hi => before r i hi, fun i hi => after r i hi.le⟩, .inl fun r => ?_⟩
+    have same : b.member r ⟨k, h⟩ = b0.member r ⟨k, h⟩ := after r _ le_rfl
+    simp only [CBatch.abs, same, work]
+    rw [eq]
+    exact ⟨_, rfl, Ws.abs_usable (usable r),
+      .inr (resource_structural _ (prepared_err s prep r ⟨k, h⟩)), rfl⟩
+  | panic h _ ran =>
     exact CollectionStep.panic (k := ⟨_, h⟩) inv.1 fun r i hi => (inv.2.2.2.2.1 r i hi).2
   | finish =>
     obtain ⟨prep, usable, -, work, before, -⟩ := inv
@@ -484,16 +498,21 @@ theorem collection_enabled {a : Machine n m α} (reach : (system s).Reachable a)
       exact ⟨_, ⟨_, .begin⟩, fun eq => by cases eq⟩
   | executing b0 b k =>
     by_cases h : k < m
-    · cases hr : (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work with
+    · by_cases agreed : ∀ r, s.reagreed ⟨k, h⟩ r = true
+      swap
+      · cases mr : memberResult k false (fun (_ : Fin n) => some Error.otherPreflight) with
+        | none => exact absurd (memberResult_none.mp mr 0) (by simp)
+        | some errors => exact ⟨_, ⟨_, .unready h agreed mr⟩, fun eq => by cases eq⟩
+      cases hr : (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work with
       | rejected errors => exact (invoke_not_rejected (executing_passed s h inv) errors hr).elim
-      | unwound o => exact ⟨_, ⟨_, .panic h (.inl ⟨o, hr⟩)⟩, fun eq => by cases eq⟩
+      | unwound o => exact ⟨_, ⟨_, .panic h agreed (.inl ⟨o, hr⟩)⟩, fun eq => by cases eq⟩
       | done out failure y next =>
         by_cases ov : out = .oopOverlapPanic
         · subst ov
-          exact ⟨_, ⟨_, .panic h (.inr ⟨_, _, _, hr⟩)⟩, fun eq => by cases eq⟩
+          exact ⟨_, ⟨_, .panic h agreed (.inr ⟨_, _, _, hr⟩)⟩, fun eq => by cases eq⟩
         · cases mr : memberResult k false (Reply.results (.done out failure y next)) with
-          | none => exact ⟨_, ⟨_, .member h hr mr⟩, fun eq => by injection eq with _ _ hk; omega⟩
-          | some errors => exact ⟨_, ⟨_, .fail h hr ov mr⟩, fun eq => by cases eq⟩
+          | none => exact ⟨_, ⟨_, .member h agreed hr mr⟩, fun eq => by injection eq with _ _ hk; omega⟩
+          | some errors => exact ⟨_, ⟨_, .fail h agreed hr ov mr⟩, fun eq => by cases eq⟩
     · obtain rfl : k = m := by have := inv.2.2.1; omega
       exact ⟨_, ⟨_, .finish⟩, fun eq => by cases eq⟩
   | returned | aborted => exact absurd trivial busy
@@ -539,11 +558,12 @@ theorem fftCollection_safety_and_progress :
   intro b0 b k h errors t reach step
   have inv := reachable_inv s reach
   cases step with
-  | fail _ ran calm bad =>
+  | fail _ _ ran calm bad =>
     refine ⟨_, rfl, fun r i hi => ?_⟩
     have ne : i ≠ ⟨k, h⟩ := fun e => by subst e; simp at hi
     simp only [CBatch.update, ne, ite_false]
     exact inv.2.2.2.2.2 r i hi.le
+  | unready => exact ⟨_, rfl, fun r i hi => inv.2.2.2.2.2 r i hi.le⟩
 
 end Collection
 

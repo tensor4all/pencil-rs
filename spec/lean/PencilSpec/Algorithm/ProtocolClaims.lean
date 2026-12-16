@@ -646,6 +646,23 @@ theorem m_fail_mutates_suffix :
         (view (.returned (touchSuffix ((batch oopWs).update 0 y next)) (.rejected errors))) :=
   PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_fail_mutates_suffix
 
+theorem w_reagree_failure :
+    (system s10).Reachable (.returned afterFirst (.rejected reagreeErrors)) ∧
+    (∀ r, afterFirst.member r 1 = member ∧ (afterFirst.member r 1).carrier = .active .forward ∧
+      afterFirst.work r = ipWs) ∧
+    CollectionStep s10.spec (.fail 1) (.rejected reagreeErrors)
+      (view (.executing (batch ipWs) afterFirst 1)) (view (.returned afterFirst (.rejected reagreeErrors))) :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.w_reagree_failure
+
+theorem m_reagree_without_agreement :
+    (system s10).Reachable (.executing (batch ipWs) afterFirst 1) ∧
+    memberResult 1 false (fun r : Fin 2 => if r = 1 then some .otherPreflight else none) =
+      some (fun r => if r = 1 then .member 1 .otherPreflight else .peerExecution 1) ∧
+    ¬ (collectionSystem s10.spec).Allowed (view (.executing (batch ipWs) afterFirst 1))
+      (view (.returned raced (.rejected fun r => if r = 1 then .member 1 .otherPreflight
+        else .peerExecution 1))) :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_reagree_without_agreement
+
 end Mutations
 end Fft
 end PencilSpec.Algorithm.ProtocolClaims
