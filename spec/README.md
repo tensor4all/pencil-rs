@@ -78,6 +78,30 @@ The model does not parse wire magic bytes, simulate filesystem crashes or prove
 native library behavior. It assumes valid distributions, file layouts and
 scalar codecs. Persistent handle lifetimes are separate from these checks.
 
+### `pencil-io` sessions, catalogs and collections
+
+[`IoSession`](lean/PencilSpec/Spec/IoSession.lean) models MPI and HDF5 calls
+with separate stores and labelled data operations. The shared `Step` relation
+specifies close, drop and unrecoverable cleanup. Labels distinguish a repeated
+close or benign drop from an idle step. The `Protocol.System` projection
+forgets labels. `aborted` has no outgoing operation. A poisoned handle permits
+only close or drop. The committed prefix survives every non-aborted path.
+
+| Public behavior | `IoSession` contract |
+|---|---|
+| MPI `read_named`, `write_named`, `flush` | `MpiSessionStep` distinguishes retryable errors from failed byte-view reset or uncertain writes. A read publishes only on success. A failed append can leave no change, an incomplete tail or the attempted record. |
+| MPI open and catalog | `scanError` bounds session scans and path catalogs at 65,536 records. Any remaining byte there takes priority over a broken tail. Single-call reads and appends do not use that bound. Reads can use a committed prefix. Append and catalog require a clean tail. Only the path catalog rejects an empty log. |
+| HDF5 `create_group`, `write`, `read` | `Hdf5SessionStep` requires a normalized relative path and an existing parent. An uncertain insertion can affect only the attempted path. A failed dataset creation may leave an incomplete leaf. |
+| HDF5 `catalog`, `open_append` | `InspectTree` rejects repeated identities (aliases and cycles), unknown objects and incomplete leaves. Individual reads follow the requested path by object identity, including aliases. The 65,536-object limit includes the root. The 16 MiB budget counts full paths, shape words and provenance. Neither `open_read` nor an individual write performs this recursive check. |
+| Options and identity | `MpiOptions` fixes the opening transfer mode and hints. `Hdf5Options` permits a different transfer mode and empty or matching hints. `IdentityCheck` distinguishes the two exhaustion errors. |
+| MPI and HDF5 collections | `CollectionCheck` rejects zero members, selects the first incompatible index across ranks and appends the count as the last extra axis. `CollectionRead` preserves every destination on error. `NamedCollection` uses flat keys and forbids replacement. |
+
+The model starts after file identity, root and common descriptor checks.
+It assumes external serialization and uses abstract values for payloads.
+It tracks metadata sizes, not native object addresses or an exact traversal
+order. It does not model process crashes, native resource ownership or
+progress of a collective. Fail-stop is a terminal observation, not recovery.
+
 ### `PencilSpec.Algorithm.*` (concrete algorithms refining `Spec`)
 
 | Path | Covers |
