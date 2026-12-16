@@ -413,6 +413,8 @@ and includes the second call after a mixed header rejection.
 | [`lean/PencilSpec/Impl/FftRouteKernelRefinement.lean`](lean/PencilSpec/Impl/FftRouteKernelRefinement.lean) | Panic-freedom on 32- and 64-bit `usize`, exact `Ok`/`Err` results and slice post-states, and refinement into `Spec.FftApi` (`resolveAxis`, `resolveAxes`, `halfSpectrumLen`), `Algorithm.DistributedFftRoute` (`moveToFrontPerm`, `routeStep`, `foldDims`), `Algorithm.SpectrumValidation` (`parseBoundaryEndpointLayout`, `chunkBatches`), `Algorithm.Preflight.chunkCount` and `Algorithm.FftCollectionProtocol.Model.operationWord` |
 | [`lean/PencilSpec/Impl/SchemaKernel.lean`](lean/PencilSpec/Impl/SchemaKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-io/src/schema_kernel.rs`](../crates/pencil-io/src/schema_kernel.rs) (`commit_state`, `rank_in_range`, `combined_rank_in_range`, `same_extents`, `check_writer_grid`, `native_axis_slot`); guarded by [`SchemaKernel.sha256`](lean/PencilSpec/Impl/SchemaKernel.sha256) |
 | [`lean/PencilSpec/Impl/SchemaKernelRefinement.lean`](lean/PencilSpec/Impl/SchemaKernelRefinement.lean) | Panic-freedom on 32- and 64-bit `usize` and exact results of the six schema kernels: the commit-marker partition against `Spec.IoPersistence.CommitContract`, the combined rank bound, extent equality, the MPI v1 `Overflow`/`Invalid` and HDF5 writer-grid rules (`Algorithm.IoFormat.checkedPrefix`, `ZeroFirstCheckedProductSpec`), and the reversed logical-axis bijection behind `Algorithm.IoFormat.mpiSubarrayDims` and HDF5 dataspaces |
+| [`lean/PencilSpec/Impl/TransposeKernel.lean`](lean/PencilSpec/Impl/TransposeKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-array/src/transpose_kernel.rs`](../crates/pencil-array/src/transpose_kernel.rs) (`validate_axes`, `invert_permutation`, `validate_decomposition_rank`, `complete_axes`, `single_changed_axis`, `intersect_ranges`, `region_spatial_len`, `peer_scaled`, `checked_mpi_count`, `checked_partition_count`, `plan_descriptor_len`, `validate_region_offsets`, `build_region_walk`, `advance_region_outer`, `local_transpose_offsets`); guarded against drift by [`TransposeKernel.sha256`](lean/PencilSpec/Impl/TransposeKernel.sha256) |
+| [`lean/PencilSpec/Impl/TransposeKernelRefinement.lean`](lean/PencilSpec/Impl/TransposeKernelRefinement.lean) | Panic-freedom, exact `Ok` values and `Err` variants, and mutable-slice post-states of the transpose kernels, refined into permutation bijectivity, `Algorithm.TransposeDistributed.Region` (`inter`, `size`), `Spec.IoPersistence.ZeroFirstCheckedProductSpec`, `Algorithm.RegionWalk` (`regionWalk`, `advanceOuter`, `Preflight`) and `Algorithm.Transpose` (`Layout.off`, `localIndex`) |
 
 ## Trust Boundaries and Unverified Assumptions
 
@@ -430,7 +432,13 @@ The following remain outside the formal proof boundary:
   `PencilSpec.Impl.LayoutKernel` and refined in
   `PencilSpec.Impl.LayoutKernelRefinement` (`LayoutKernel.sha256`); the
   wrappers in `checked.rs`, `geometry.rs`, `pointwise.rs`, `grid.rs` and
-  `collectives.rs` that map its errors are reviewed, not proven. CI checks manifests,
+  `collectives.rs` that map its errors are reviewed, not proven.
+  `crates/pencil-array/src/transpose_kernel.rs` is extracted into
+  `PencilSpec.Impl.TransposeKernel` and refined in
+  `PencilSpec.Impl.TransposeKernelRefinement` (`TransposeKernel.sha256`); the
+  wrappers in `axis.rs`, `decomposition.rs`, `transpose.rs` and
+  `local_transpose.rs` that convert ranges and map its errors are reviewed,
+  not proven. CI checks manifests,
   Aeneas banners and workflow paths; it does not re-run Charon or Aeneas, so
   extraction authenticity rests on review of `aeneas_kernels.tsv` and a local
   `./spec/lean/extract_aeneas.sh --check` with the pinned toolchain.

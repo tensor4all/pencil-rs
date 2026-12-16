@@ -1,4 +1,8 @@
-use crate::{AxisError, SpatialAxis, axis::validated_axes};
+use crate::{
+    AxisError, SpatialAxis,
+    axis::validated_axes,
+    transpose_kernel::{self, TransposeKernelError},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// An ordered mapping from topology axes to distributed spatial axes.
@@ -9,11 +13,15 @@ pub struct Decomposition<const N: usize, const M: usize> {
 impl<const N: usize, const M: usize> Decomposition<N, M> {
     /// Validates an ordered set of `M` distinct spatial axes in `0..N`.
     pub fn new(axes: [usize; M]) -> Result<Self, AxisError> {
-        if M == 0 || M > N {
-            return Err(AxisError::InvalidDecompositionRank {
-                spatial_dimensions: N,
-                topology_dimensions: M,
-            });
+        match transpose_kernel::validate_decomposition_rank(N, M) {
+            Ok(()) => {}
+            Err(TransposeKernelError::InvalidDecompositionRank) => {
+                return Err(AxisError::InvalidDecompositionRank {
+                    spatial_dimensions: N,
+                    topology_dimensions: M,
+                });
+            }
+            Err(_) => unreachable!("the rank check reports only an invalid rank"),
         }
         Ok(Self {
             axes: validated_axes::<N, M>(axes)?,
@@ -46,9 +54,9 @@ fn complete_axes<const N: usize, const M: usize>(
     default: usize,
 ) -> [usize; N] {
     let mut completed = [default; N];
-    for (axis, value) in axes.into_iter().zip(values) {
-        completed[axis] = value;
-    }
+    let Ok(()) = transpose_kernel::complete_axes(&axes, &values, default, &mut completed) else {
+        unreachable!("decomposition axes are validated below N")
+    };
     completed
 }
 

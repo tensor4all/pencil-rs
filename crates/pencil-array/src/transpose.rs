@@ -17,10 +17,10 @@ use thiserror::Error;
 
 use crate::{
     ArrayError, AxisPermutation, ExtraShape, ManyPencilArray, Pencil, PencilArrayView,
-    PencilArrayViewMut,
-    checked::{checked_product, local_storage_len},
-    geometry::column_major_offset,
+    PencilArrayViewMut, SpatialAxis,
+    checked::local_storage_len,
     preflight::{WORD_CHUNK, agree_header, expand_for_max},
+    transpose_kernel::{self, AxisRange, TransposeKernelError},
 };
 
 pub(crate) use crate::preflight::agree_preflight;
@@ -673,15 +673,11 @@ fn single_changed_axis<const N: usize, const M: usize>(
     source: &Pencil<N, M>,
     destination: &Pencil<N, M>,
 ) -> Option<usize> {
-    let mut changed = None;
-    for axis in 0..M {
-        if source.decomposition()[axis] != destination.decomposition()[axis] {
-            if changed.is_some() {
-                return None;
-            }
-            changed = Some(axis);
-        }
-    }
+    let source_axes = source.decomposition().map(SpatialAxis::index);
+    let destination_axes = destination.decomposition().map(SpatialAxis::index);
+    let Ok(changed) = transpose_kernel::single_changed_axis(&source_axes, &destination_axes) else {
+        unreachable!("both decompositions have M axes")
+    };
     changed
 }
 
@@ -755,58 +751,55 @@ fn build_peer_metadata<const N: usize, const M: usize>(
     Ok(peers)
 }
 
+fn axis_ranges<const N: usize>(ranges: &[Range<usize>; N]) -> [AxisRange; N] {
+    std::array::from_fn(|axis| AxisRange {
+        start: ranges[axis].start,
+        end: ranges[axis].end,
+    })
+}
+
+fn kernel_error(error: TransposeKernelError) -> TransposeError {
+    match error {
+        TransposeKernelError::CountOverflow => TransposeError::CountOverflow,
+        TransposeKernelError::PreparationFailed => TransposeError::PreparationFailed,
+        TransposeKernelError::OutOfBounds { .. }
+        | TransposeKernelError::Duplicate { .. }
+        | TransposeKernelError::InvalidDecompositionRank
+        | TransposeKernelError::LengthMismatch => {
+            unreachable!("transpose wrappers pass N-axis slices and no axis lists")
+        }
+    }
+}
+
 fn intersect_ranges<const N: usize>(
     left: &[Range<usize>; N],
     right: &[Range<usize>; N],
 ) -> [Range<usize>; N] {
-    std::array::from_fn(|axis| {
-        let start = left[axis].start.max(right[axis].start);
-        let end = left[axis].end.min(right[axis].end);
-        if start < end {
-            start..end
-        } else {
-            start..start
-        }
-    })
+    let mut out = [AxisRange { start: 0, end: 0 }; N];
+    let Ok(()) =
+        transpose_kernel::intersect_ranges(&axis_ranges(left), &axis_ranges(right), &mut out)
+    else {
+        unreachable!("all three regions have N axes")
+    };
+    out.map(|range| range.start..range.end)
 }
 
 fn region_spatial_len<const N: usize>(region: &[Range<usize>; N]) -> Result<usize, TransposeError> {
-    let mut shape = [0usize; N];
-    for axis in 0..N {
-        shape[axis] = region[axis]
-            .end
-            .checked_sub(region[axis].start)
-            .ok_or(TransposeError::PreparationFailed)?;
-    }
-    checked_product(&shape).map_err(|_| TransposeError::PreparationFailed)
+    transpose_kernel::region_spatial_len(&axis_ranges(region)).map_err(kernel_error)
 }
 
 fn peer_scaled<const N: usize>(
     peer: &PeerMetadata<N>,
     batch: usize,
 ) -> Result<(usize, usize, usize, usize), TransposeError> {
-    let send_count = peer
-        .send_spatial_len
-        .checked_mul(batch)
-        .ok_or(TransposeError::CountOverflow)?;
-    let receive_count = peer
-        .receive_spatial_len
-        .checked_mul(batch)
-        .ok_or(TransposeError::CountOverflow)?;
-    let send_displacement = peer
-        .send_spatial_displacement
-        .checked_mul(batch)
-        .ok_or(TransposeError::CountOverflow)?;
-    let receive_displacement = peer
-        .receive_spatial_displacement
-        .checked_mul(batch)
-        .ok_or(TransposeError::CountOverflow)?;
-    Ok((
-        send_count,
-        receive_count,
-        send_displacement,
-        receive_displacement,
-    ))
+    transpose_kernel::peer_scaled(
+        peer.send_spatial_len,
+        peer.receive_spatial_len,
+        peer.send_spatial_displacement,
+        peer.receive_spatial_displacement,
+        batch,
+    )
+    .map_err(kernel_error)
 }
 
 fn workspace_requirements_for_peers<const N: usize>(
@@ -885,14 +878,15 @@ fn checked_count(
     displacement: usize,
     mode: CommunicationMode,
 ) -> Result<Count, TransposeError> {
-    let count_as_mpi = Count::try_from(count).map_err(|_| TransposeError::CountOverflow)?;
-    if mode == CommunicationMode::AllToAllv {
-        Count::try_from(displacement).map_err(|_| TransposeError::CountOverflow)?;
-    }
-    count
-        .checked_add(displacement)
-        .ok_or(TransposeError::CountOverflow)?;
-    Ok(count_as_mpi)
+    let count = transpose_kernel::checked_mpi_count(
+        count,
+        displacement,
+        mode == CommunicationMode::AllToAllv,
+        Count::MAX as usize,
+    )
+    .map_err(kernel_error)?;
+    // The kernel bounded `count` by `Count::MAX`.
+    Ok(count as Count)
 }
 
 fn checked_partition_count(
@@ -901,14 +895,16 @@ fn checked_partition_count(
     total: usize,
     mode: CommunicationMode,
 ) -> Result<Count, TransposeError> {
-    let count_as_mpi = checked_count(count, displacement, mode)?;
-    let end = count
-        .checked_add(displacement)
-        .ok_or(TransposeError::CountOverflow)?;
-    if end > total {
-        return Err(TransposeError::PreparationFailed);
-    }
-    Ok(count_as_mpi)
+    let count = transpose_kernel::checked_partition_count(
+        count,
+        displacement,
+        total,
+        mode == CommunicationMode::AllToAllv,
+        Count::MAX as usize,
+    )
+    .map_err(kernel_error)?;
+    // The kernel bounded `count` by `Count::MAX`.
+    Ok(count as Count)
 }
 
 fn zero_fill(values: &mut Vec<Count>, len: usize) -> Result<(), TransposeError> {
@@ -931,41 +927,16 @@ fn validate_region_offsets<const N: usize>(
     region: &[Range<usize>; N],
     extra_count: usize,
 ) -> Result<(), TransposeError> {
-    if extra_count == 0 {
-        return Ok(());
-    }
-    if region_spatial_len(region)? == 0 {
-        return Ok(());
-    }
-
-    let mut last_local = [0usize; N];
-    for axis in 0..N {
-        let local = &local_ranges[axis];
-        let requested = &region[axis];
-        if requested.start < local.start || requested.end > local.end {
-            return Err(TransposeError::PreparationFailed);
-        }
-        last_local[axis] = requested
-            .end
-            .checked_sub(1)
-            .and_then(|last| last.checked_sub(local.start))
-            .ok_or(TransposeError::PreparationFailed)?;
-    }
-
-    let last_memory = permutation.permute(last_local);
-    let max_spatial = column_major_offset(local_shape_memory, &last_memory)
-        .map_err(|_| TransposeError::PreparationFailed)?;
-    if max_spatial >= local_len {
-        return Err(TransposeError::PreparationFailed);
-    }
-    let max_offset = (extra_count - 1)
-        .checked_mul(local_len)
-        .and_then(|extra_offset| extra_offset.checked_add(max_spatial))
-        .ok_or(TransposeError::PreparationFailed)?;
-    if max_offset >= storage_len {
-        return Err(TransposeError::PreparationFailed);
-    }
-    Ok(())
+    transpose_kernel::validate_region_offsets(
+        &axis_ranges(local_ranges),
+        local_shape_memory,
+        &permutation.axes().map(SpatialAxis::index),
+        local_len,
+        storage_len,
+        &axis_ranges(region),
+        extra_count,
+    )
+    .map_err(kernel_error)
 }
 
 // The pack and unpack walks no longer map elements individually; this unused
@@ -1040,71 +1011,25 @@ fn region_walk<const N: usize>(
     layout: &LocalLayout<'_, N>,
     region: &[Range<usize>; N],
 ) -> Result<RegionWalk<N>, TransposeError> {
-    // The pencil publishes the local length as the checked product of the
-    // memory shape, so these partial products cannot overflow.
     let mut stride = [0usize; N];
-    let mut running = 1usize;
-    for position in 0..N {
-        let axis = layout.permutation.axes()[position].index();
-        stride[axis] = running;
-        running *= layout.shape_memory[position];
-    }
-
     let mut extent = [0usize; N];
-    let mut start = 0usize;
-    let mut offset_span = 0usize;
-    let mut outer_len = 1usize;
-    let mut run_len = 0usize;
-    let mut run_stride = 0usize;
-    for axis in 0..N {
-        let local = &layout.local_ranges[axis];
-        let requested = &region[axis];
-        if requested.start < local.start || requested.end > local.end {
-            return Err(TransposeError::PreparationFailed);
-        }
-        let length = requested
-            .end
-            .checked_sub(requested.start)
-            .ok_or(TransposeError::PreparationFailed)?;
-        // Callers skip empty regions, so a zero extent here breaks preflight.
-        if length == 0 {
-            return Err(TransposeError::PreparationFailed);
-        }
-        extent[axis] = length;
-        start = start
-            .checked_add(
-                (requested.start - local.start)
-                    .checked_mul(stride[axis])
-                    .ok_or(TransposeError::PreparationFailed)?,
-            )
-            .ok_or(TransposeError::PreparationFailed)?;
-        offset_span = offset_span
-            .checked_add(
-                (length - 1)
-                    .checked_mul(stride[axis])
-                    .ok_or(TransposeError::PreparationFailed)?,
-            )
-            .ok_or(TransposeError::PreparationFailed)?;
-        if axis == 0 {
-            run_len = length;
-            run_stride = stride[axis];
-        } else {
-            outer_len = outer_len
-                .checked_mul(length)
-                .ok_or(TransposeError::PreparationFailed)?;
-        }
-    }
-
+    let summary = transpose_kernel::build_region_walk(
+        &axis_ranges(layout.local_ranges),
+        &layout.shape_memory,
+        &layout.permutation.axes().map(SpatialAxis::index),
+        &axis_ranges(region),
+        &mut stride,
+        &mut extent,
+    )
+    .map_err(kernel_error)?;
     Ok(RegionWalk {
-        start,
+        start: summary.start,
         stride,
         extent,
-        outer_len,
-        run_len,
-        run_stride,
-        max_offset: start
-            .checked_add(offset_span)
-            .ok_or(TransposeError::PreparationFailed)?,
+        outer_len: summary.outer_len,
+        run_len: summary.run_len,
+        run_stride: summary.run_stride,
+        max_offset: summary.max_offset,
     })
 }
 
@@ -1118,25 +1043,18 @@ fn region_walk<const N: usize>(
 /// `max_offset` (that axis contributes `0 * stride` to the span), so the
 /// add-first form can overflow `usize` even though every visited offset is
 /// inside the region.
+#[inline]
 fn advance_region<const N: usize>(
     walk: &RegionWalk<N>,
     counter: &mut [usize; N],
     offset: &mut usize,
 ) {
-    for ((counter, extent), stride) in counter
-        .iter_mut()
-        .skip(1)
-        .zip(walk.extent.iter().skip(1))
-        .zip(walk.stride.iter().skip(1))
-    {
-        if *counter + 1 < *extent {
-            *counter += 1;
-            *offset += *stride;
-            return;
-        }
-        *offset -= *counter * *stride;
-        *counter = 0;
-    }
+    let Ok(next) =
+        transpose_kernel::advance_region_outer(&walk.extent, &walk.stride, counter, *offset)
+    else {
+        unreachable!("region walk preflight bounds every visited offset")
+    };
+    *offset = next;
 }
 
 /// The `expect` messages of the shared send/receive region transfer.
@@ -1583,12 +1501,11 @@ pub(crate) fn copy_self_region<T: Copy, const N: usize, const M: usize>(
 }
 
 fn plan_descriptor_len<const N: usize, const M: usize>() -> Result<usize, ()> {
-    let topology_words = M.checked_mul(4).ok_or(())?;
-    let spatial_words = N.checked_mul(4).ok_or(())?;
-    6usize
-        .checked_add(topology_words)
-        .and_then(|value| value.checked_add(spatial_words))
-        .ok_or(())
+    match transpose_kernel::plan_descriptor_len(N, M) {
+        Ok(len) => Ok(len),
+        Err(TransposeKernelError::CountOverflow) => Err(()),
+        Err(_) => unreachable!("the descriptor length reports only count overflow"),
+    }
 }
 
 fn build_plan_descriptor<const N: usize, const M: usize>(
