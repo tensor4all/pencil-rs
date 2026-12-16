@@ -1,0 +1,2 @@
+b7c9154a2520efc4828220f9e91d49d65e8e98513656cde3e751b3636e5b851b  crates/pencil-array/src/spatial_remap_kernel.rs
+54ca7daaeceed74291dca75f166b15a173adc1c4c89684ea0a6746eb67c2d276  spec/lean/PencilSpec/Impl/SpatialRemapKernel.lean

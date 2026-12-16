@@ -18,7 +18,6 @@ use thiserror::Error;
 
 use crate::{
     ExtraShape, MpiTopology, Pencil, TopologyError,
-    checked::checked_product,
     checked_partition::{
         CheckedPartition, CheckedPartitionMut, DatatypePartition, DatatypePartitionMut,
     },
@@ -27,6 +26,7 @@ use crate::{
     scalar_kernel::{
         AffineKernelError, affine_coordinate_axis, partition_owner as kernel_partition_owner,
     },
+    spatial_remap_kernel::{self, SpatialRemapKernelError, sign_word},
 };
 
 const DESCRIPTOR_SCHEMA: u64 = 2;
@@ -412,12 +412,15 @@ fn count_of(value: usize) -> Result<Count, SpatialRemapError> {
     Count::try_from(value).map_err(|_| SpatialRemapError::MpiCountOverflow)
 }
 
-fn index_of(value: Count) -> Result<usize, SpatialRemapError> {
-    usize::try_from(value).map_err(|_| SpatialRemapError::MpiCountOverflow)
-}
-
-fn sign_word(sign: i8) -> u64 {
-    u64::from(sign.to_le_bytes()[0])
+fn kernel_error(err: SpatialRemapKernelError) -> SpatialRemapError {
+    match err {
+        SpatialRemapKernelError::StructuralInconsistency => {
+            SpatialRemapError::StructuralInconsistency
+        }
+        SpatialRemapKernelError::SizeOverflow => SpatialRemapError::SizeOverflow,
+        SpatialRemapKernelError::MpiCountOverflow => SpatialRemapError::MpiCountOverflow,
+        SpatialRemapKernelError::UnsupportedDatatype => SpatialRemapError::UnsupportedDatatype,
+    }
 }
 
 fn agree_stage<C, V>(comm: &C, local: Result<V, SpatialRemapError>) -> Result<V, SpatialRemapError>
@@ -754,22 +757,14 @@ fn local_logical_coordinate<const N: usize, const M: usize>(
     pencil: &Pencil<N, M>,
     logical_linear: usize,
 ) -> Result<[usize; N], SpatialRemapError> {
-    if logical_linear >= pencil.local_len() {
-        return Err(SpatialRemapError::StructuralInconsistency);
-    }
-    let shape = pencil.local_shape_logical();
-    let mut remainder = logical_linear;
     let mut local = [0usize; N];
-    for axis in 0..N {
-        if shape[axis] == 0 {
-            return Err(SpatialRemapError::StructuralInconsistency);
-        }
-        local[axis] = remainder % shape[axis];
-        remainder /= shape[axis];
-    }
-    if remainder != 0 {
-        return Err(SpatialRemapError::StructuralInconsistency);
-    }
+    spatial_remap_kernel::decode_local_logical(
+        logical_linear,
+        pencil.local_len(),
+        &pencil.local_shape_logical(),
+        &mut local,
+    )
+    .map_err(kernel_error)?;
     Ok(local)
 }
 
@@ -824,15 +819,8 @@ fn prefix_displacements(
     stage: &'static str,
 ) -> Result<(Vec<Count>, usize), SpatialRemapError> {
     let mut displacements = filled_vec(counts.len(), 0 as Count, stage)?;
-    let mut total = 0usize;
-    for (peer, count) in counts.iter().copied().enumerate() {
-        let count_usize = index_of(count)?;
-        displacements[peer] = count_of(total)?;
-        total = total
-            .checked_add(count_usize)
-            .ok_or(SpatialRemapError::SizeOverflow)?;
-    }
-    validate_partition_layout(counts, &displacements, total)?;
+    let total = spatial_remap_kernel::prefix_displacements(counts, &mut displacements)
+        .map_err(kernel_error)?;
     Ok((displacements, total))
 }
 
@@ -898,39 +886,30 @@ fn global_coordinate<const N: usize, const M: usize>(
     pencil: &Pencil<N, M>,
     global_index: u64,
 ) -> Option<[usize; N]> {
-    let mut remainder = usize::try_from(global_index).ok()?;
-    if remainder >= pencil.global_len() {
-        return None;
-    }
     let mut global = [0usize; N];
-    for (coordinate, &extent) in global.iter_mut().zip(pencil.global_shape()) {
-        if extent == 0 {
-            return None;
-        }
-        *coordinate = remainder % extent;
-        remainder /= extent;
-    }
-    (remainder == 0).then_some(global)
+    spatial_remap_kernel::decode_global_coordinate(
+        global_index,
+        pencil.global_len(),
+        pencil.global_shape(),
+        &mut global,
+    )
+    .ok()?;
+    Some(global)
 }
 
 fn local_source_offset<const N: usize, const M: usize>(
     pencil: &Pencil<N, M>,
     global: [usize; N],
 ) -> Option<usize> {
-    let mut local = [0usize; N];
-    for axis in 0..N {
-        let range = &pencil.local_ranges()[axis];
-        if !range.contains(&global[axis]) {
-            return None;
-        }
-        local[axis] = global[axis] - range.start;
-    }
-    let mut memory = [0usize; N];
-    for (position, axis) in pencil.permutation().axes().iter().enumerate() {
-        memory[position] = local[axis.index()];
-    }
-    let shape = pencil.local_shape_memory();
-    column_major_offset(&shape[..], &memory[..]).ok()
+    let ranges = pencil.local_ranges();
+    spatial_remap_kernel::local_source_offset(
+        &global,
+        &ranges.each_ref().map(|range| range.start),
+        &ranges.each_ref().map(|range| range.end),
+        &pencil.permutation().axes().map(|axis| axis.index()),
+        &pencil.local_shape_memory(),
+    )
+    .ok()
 }
 
 fn payload_layout<T>(
@@ -942,45 +921,19 @@ fn payload_layout<T>(
     extra_count: usize,
     communicator_size: usize,
 ) -> Result<PayloadLayout, SpatialRemapError> {
-    if routes.counts.len() != communicator_size
-        || routes.displacements.len() != communicator_size
-        || request_receive_counts.len() != communicator_size
-        || request_receive_displacements.len() != communicator_size
-        || routes.entries.len() != destination_spatial_len
-        || size_of::<T>() == 0
-    {
-        return Err(if size_of::<T>() == 0 {
-            SpatialRemapError::UnsupportedDatatype
-        } else {
-            SpatialRemapError::StructuralInconsistency
-        });
-    }
-    validate_partition_layout(&routes.counts, &routes.displacements, routes.entries.len())?;
-    let source_request_total = validate_partition_layout(
+    let (send_len, receive_len) = spatial_remap_kernel::validate_payload_layout(
         request_receive_counts,
         request_receive_displacements,
+        &routes.counts,
+        &routes.displacements,
+        routes.entries.len(),
         source_spatial_len,
-    )?;
-    if source_request_total != source_spatial_len {
-        return Err(SpatialRemapError::StructuralInconsistency);
-    }
-
-    let send_len = source_spatial_len
-        .checked_mul(extra_count)
-        .ok_or(SpatialRemapError::SizeOverflow)?;
-    let receive_len = destination_spatial_len
-        .checked_mul(extra_count)
-        .ok_or(SpatialRemapError::SizeOverflow)?;
-    send_len
-        .checked_mul(size_of::<T>())
-        .ok_or(SpatialRemapError::SizeOverflow)?;
-    receive_len
-        .checked_mul(size_of::<T>())
-        .ok_or(SpatialRemapError::SizeOverflow)?;
-    checked_product(&[source_spatial_len, extra_count, size_of::<T>()])
-        .map_err(|_| SpatialRemapError::SizeOverflow)?;
-    checked_product(&[destination_spatial_len, extra_count, size_of::<T>()])
-        .map_err(|_| SpatialRemapError::SizeOverflow)?;
+        destination_spatial_len,
+        extra_count,
+        size_of::<T>(),
+        communicator_size,
+    )
+    .map_err(kernel_error)?;
 
     let mut send_counts = filled_vec(communicator_size, 0 as Count, "payload send counts")?;
     let mut send_displacements =
@@ -991,27 +944,20 @@ fn payload_layout<T>(
         0 as Count,
         "payload receive displacements",
     )?;
-    let scaled = |count: usize, displacement: usize| -> Result<(Count, Count), SpatialRemapError> {
-        let elements = count
-            .checked_mul(extra_count)
-            .ok_or(SpatialRemapError::SizeOverflow)?;
-        let offset = displacement
-            .checked_mul(extra_count)
-            .ok_or(SpatialRemapError::SizeOverflow)?;
-        Ok((count_of(elements)?, count_of(offset)?))
-    };
-    for peer in 0..communicator_size {
-        let incoming = index_of(request_receive_counts[peer])?;
-        let incoming_displacement = index_of(request_receive_displacements[peer])?;
-        let outgoing = index_of(routes.counts[peer])?;
-        let outgoing_displacement = index_of(routes.displacements[peer])?;
-
-        (send_counts[peer], send_displacements[peer]) = scaled(incoming, incoming_displacement)?;
-        (receive_counts[peer], receive_displacements[peer]) =
-            scaled(outgoing, outgoing_displacement)?;
-    }
-    validate_partition_layout(&send_counts, &send_displacements, send_len)?;
-    validate_partition_layout(&receive_counts, &receive_displacements, receive_len)?;
+    spatial_remap_kernel::fill_scaled_payload_layout(
+        request_receive_counts,
+        request_receive_displacements,
+        &routes.counts,
+        &routes.displacements,
+        extra_count,
+        send_len,
+        receive_len,
+        &mut send_counts,
+        &mut send_displacements,
+        &mut receive_counts,
+        &mut receive_displacements,
+    )
+    .map_err(kernel_error)?;
     Ok(PayloadLayout {
         send_counts,
         send_displacements,
@@ -1020,35 +966,6 @@ fn payload_layout<T>(
         send_len,
         receive_len,
     })
-}
-
-fn validate_partition_layout(
-    counts: &[Count],
-    displacements: &[Count],
-    logical_len: usize,
-) -> Result<usize, SpatialRemapError> {
-    if counts.len() != displacements.len() {
-        return Err(SpatialRemapError::StructuralInconsistency);
-    }
-    let mut next = 0usize;
-    for (&count, &displacement) in counts.iter().zip(displacements) {
-        let count = index_of(count)?;
-        let displacement = index_of(displacement)?;
-        if displacement != next {
-            return Err(SpatialRemapError::StructuralInconsistency);
-        }
-        let end = displacement
-            .checked_add(count)
-            .ok_or(SpatialRemapError::SizeOverflow)?;
-        if end > logical_len {
-            return Err(SpatialRemapError::StructuralInconsistency);
-        }
-        next = end;
-    }
-    if next != logical_len {
-        return Err(SpatialRemapError::StructuralInconsistency);
-    }
-    Ok(next)
 }
 
 fn allocate_payload_buffers<T: Copy>(

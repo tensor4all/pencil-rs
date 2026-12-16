@@ -330,6 +330,7 @@ mod preflight_kernel;
 mod protocol_tests;
 mod scalar_kernel;
 mod spatial_remap;
+mod spatial_remap_kernel;
 mod topology;
 mod transpose;
 mod transpose_kernel;
