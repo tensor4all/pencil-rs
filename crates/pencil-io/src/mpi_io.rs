@@ -10,6 +10,7 @@ use crate::ffi;
 use pencil_array::{Pencil, PencilArrayView, PencilArrayViewMut, SpatialAxis};
 
 use crate::format::{IoElement, ReadTarget, element_count, pack_view};
+use crate::mpi_protocol_kernel::{self, MpiProtocolKernelError};
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::schema_kernel::{CommitStateKernel, WriterGridError, same_extents};
 use crate::{
@@ -1911,26 +1912,27 @@ pub(crate) struct V1Fields {
 
 impl V1Fields {
     pub(crate) fn read(prefix: &[u8; HEADER_PREFIX_BYTES]) -> Self {
+        let fields = mpi_protocol_kernel::read_v1_prefix_fields(prefix);
         Self {
-            header_len: get_u64(prefix, 16),
-            n: get_u64(prefix, 32),
-            type_code: get_u64(prefix, 40),
-            width: get_u64(prefix, 48),
-            extra_rank: get_u64(prefix, 56),
-            payload_offset: get_u64(prefix, 64),
-            payload_bytes: get_u64(prefix, 72),
-            grid_rank: get_u64(prefix, 80),
+            header_len: fields.header_len,
+            n: fields.n,
+            type_code: fields.type_code,
+            width: fields.width,
+            extra_rank: fields.extra_rank,
+            payload_offset: fields.payload_offset,
+            payload_bytes: fields.payload_bytes,
+            grid_rank: fields.grid_rank,
         }
     }
 
     pub(crate) fn check_identity(prefix: &[u8; HEADER_PREFIX_BYTES]) -> Result<(), V1HeaderDefect> {
-        if &prefix[0..8] != MAGIC {
-            return Err(Invalid("magic"));
+        match mpi_protocol_kernel::check_v1_magic_and_version(prefix) {
+            Ok(()) => {}
+            Err(MpiProtocolKernelError::InvalidMagic) => return Err(Invalid("magic")),
+            Err(MpiProtocolKernelError::InvalidVersion) => return Err(Invalid("version")),
+            Err(_) => unreachable!("the v1 identity check reports only magic or version"),
         }
-        if get_u64(prefix, 8) != FORMAT_VERSION {
-            return Err(Invalid("version"));
-        }
-        match crate::schema_kernel::commit_state(get_u64(prefix, COMMIT_OFFSET as usize)) {
+        match crate::schema_kernel::commit_state(mpi_protocol_kernel::read_v1_commit_word(prefix)) {
             CommitStateKernel::Complete => Ok(()),
             CommitStateKernel::Incomplete => Err(Incomplete),
             CommitStateKernel::Invalid => Err(Invalid("commit marker")),
@@ -1942,14 +1944,14 @@ impl V1Fields {
     }
 
     pub(crate) fn expected_header_len(&self) -> Result<u64, V1HeaderDefect> {
-        self.n
-            .checked_add(self.extra_rank)
-            .and_then(|count| count.checked_add(self.grid_rank))
-            .and_then(|count| count.checked_add(self.n))
-            .ok_or(Invalid("header dimensions"))?
-            .checked_mul(8)
-            .and_then(|bytes| bytes.checked_add(HEADER_PREFIX_BYTES as u64))
-            .ok_or(Invalid("header length"))
+        match mpi_protocol_kernel::v1_expected_header_len(self.n, self.extra_rank, self.grid_rank) {
+            Ok(len) => Ok(len),
+            Err(MpiProtocolKernelError::InvalidHeaderDimensions) => {
+                Err(Invalid("header dimensions"))
+            }
+            Err(MpiProtocolKernelError::InvalidHeaderLength) => Err(Invalid("header length")),
+            Err(_) => unreachable!("the expected header length reports only its two overflows"),
+        }
     }
 
     pub(crate) fn scalar_type(&self) -> Result<ScalarType, V1HeaderDefect> {
@@ -1969,7 +1971,7 @@ impl V1Fields {
     }
 
     pub(crate) fn check_reserved(prefix: &[u8; HEADER_PREFIX_BYTES]) -> Result<(), V1HeaderDefect> {
-        (get_u64(prefix, 88) == 0)
+        mpi_protocol_kernel::check_v1_reserved(prefix)
             .then_some(())
             .ok_or(Invalid("reserved field"))
     }
@@ -2025,7 +2027,7 @@ fn check_payload_tail(
     payload_bytes: u64,
     file_size: u64,
 ) -> Result<(), V1HeaderDefect> {
-    (payload_offset.checked_add(payload_bytes) == Some(file_size))
+    mpi_protocol_kernel::check_payload_tail(payload_offset, payload_bytes, file_size)
         .then_some(())
         .ok_or(PayloadTail)
 }
@@ -2100,14 +2102,12 @@ pub(crate) fn v1_header_len(
     // The declared length is a structural bound on the file, so the catalog
     // decides it before the full header read: a truncated header keeps the
     // bounds defect even when its type is also invalid.
-    let declared = fields.header_len;
-    let Ok(hl) = usize::try_from(declared) else {
-        return Err(Invalid("header"));
-    };
-    if !(HEADER_PREFIX_BYTES..=MAX_HEADER_BYTES).contains(&hl) || declared > file_size {
-        return Err(Invalid("header length"));
+    match mpi_protocol_kernel::v1_declared_header_len(fields.header_len, file_size) {
+        Ok(hl) => Ok(hl),
+        Err(MpiProtocolKernelError::InvalidHeader) => Err(Invalid("header")),
+        Err(MpiProtocolKernelError::InvalidHeaderLength) => Err(Invalid("header length")),
+        Err(_) => unreachable!("the declared header length reports only its two defects"),
     }
-    Ok(hl)
 }
 
 /// Reads the fixed fields and checks the v1 identity on one prefix.
@@ -2125,15 +2125,9 @@ pub(crate) fn decode_v1_catalog(
 }
 
 fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
-    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-fn get_u64(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(
-        bytes[offset..offset + 8]
-            .try_into()
-            .expect("eight-byte header field"),
-    )
+    let Ok(()) = mpi_protocol_kernel::write_u64_le(bytes, offset, value) else {
+        unreachable!("eight-byte header field")
+    };
 }
 
 pub(crate) fn valid_dimensions(values: &[u64]) -> bool {
@@ -2147,9 +2141,6 @@ pub(crate) fn is_permutation(values: &[u64], n: usize) -> bool {
 /// Checks one rank's local payload bytes against the native MPI count limit.
 /// Test-only overrides can lower the limit but never raise the production one.
 pub(crate) fn checked_local_byte_count(elements: usize, width: usize) -> Result<usize, IoError> {
-    let bytes = elements.checked_mul(width).ok_or(IoError::SizeLimit {
-        what: MPI_LOCAL_BYTE_LIMIT_WHAT,
-    })?;
     #[cfg(test)]
     let limit = LOCAL_BYTE_LIMIT_OVERRIDE.with(|override_limit| {
         override_limit
@@ -2158,12 +2149,21 @@ pub(crate) fn checked_local_byte_count(elements: usize, width: usize) -> Result<
     });
     #[cfg(not(test))]
     let limit = c_int::MAX as usize;
-    if bytes > limit {
-        return Err(IoError::SizeLimit {
+    match mpi_protocol_kernel::checked_local_byte_count(elements, width, limit) {
+        Ok(bytes) => Ok(bytes),
+        Err(MpiProtocolKernelError::LocalByteLimit) => Err(IoError::SizeLimit {
             what: MPI_LOCAL_BYTE_LIMIT_WHAT,
-        });
+        }),
+        Err(_) => unreachable!("the local byte count reports only its limit"),
     }
-    Ok(bytes)
+}
+
+fn mpi_c_int(value: usize, what: &'static str) -> Result<c_int, IoError> {
+    match mpi_protocol_kernel::checked_mpi_c_int(value) {
+        Ok(value) => Ok(value),
+        Err(MpiProtocolKernelError::IntOverflow) => Err(IoError::SizeLimit { what }),
+        Err(_) => unreachable!("the c_int check reports only an overflow"),
+    }
 }
 
 #[cfg(test)]
@@ -2225,18 +2225,15 @@ pub(crate) fn build_layout<const N: usize>(
     width: usize,
 ) -> Result<MpiLayout, IoError> {
     let local_bytes = checked_local_byte_count(local_elements, width)?;
-    let rank = extra
-        .len()
-        .checked_add(N)
-        .and_then(|rank| rank.checked_add(1))
-        .ok_or(IoError::SizeLimit {
-            what: "MPI datatype rank",
-        })?;
-    if rank == 0 || rank > MAX_PROTOCOL_RANK {
-        return Err(IoError::SizeLimit {
-            what: "MPI datatype rank",
-        });
-    }
+    let rank = match mpi_protocol_kernel::mpi_subarray_rank(N, extra.len()) {
+        Ok(rank) => rank,
+        Err(MpiProtocolKernelError::RankLimit) => {
+            return Err(IoError::SizeLimit {
+                what: "MPI datatype rank",
+            });
+        }
+        Err(_) => unreachable!("the subarray rank reports only its limit"),
+    };
     let reserve = rank
         .checked_mul(std::mem::size_of::<c_int>())
         .ok_or(IoError::SizeLimit {
@@ -2260,40 +2257,20 @@ pub(crate) fn build_layout<const N: usize>(
     // the element width; the global/local extents and spatial starts follow
     // the same order.
     for axis in crate::format::native_axes(global, extra) {
-        global_dims.push(
-            c_int::try_from(axis.extent).map_err(|_| IoError::SizeLimit {
-                what: "MPI global dimension",
-            })?,
-        );
+        global_dims.push(mpi_c_int(axis.extent, "MPI global dimension")?);
         match axis.spatial {
             Some(spatial) => {
-                local_dims.push(c_int::try_from(local_shape[spatial]).map_err(|_| {
-                    IoError::SizeLimit {
-                        what: "MPI local dimension",
-                    }
-                })?);
-                starts.push(c_int::try_from(ranges[spatial].start).map_err(|_| {
-                    IoError::SizeLimit {
-                        what: "MPI subarray start",
-                    }
-                })?);
+                local_dims.push(mpi_c_int(local_shape[spatial], "MPI local dimension")?);
+                starts.push(mpi_c_int(ranges[spatial].start, "MPI subarray start")?);
             }
             None => {
-                local_dims.push(
-                    c_int::try_from(axis.extent).map_err(|_| IoError::SizeLimit {
-                        what: "MPI local dimension",
-                    })?,
-                );
+                local_dims.push(mpi_c_int(axis.extent, "MPI local dimension")?);
                 starts.push(0);
             }
         }
     }
-    global_dims.push(c_int::try_from(width).map_err(|_| IoError::SizeLimit {
-        what: "MPI element width",
-    })?);
-    local_dims.push(c_int::try_from(width).map_err(|_| IoError::SizeLimit {
-        what: "MPI element width",
-    })?);
+    global_dims.push(mpi_c_int(width, "MPI element width")?);
+    local_dims.push(mpi_c_int(width, "MPI element width")?);
     starts.push(0);
     let global_extra_empty = extra.contains(&0);
     Ok(MpiLayout {

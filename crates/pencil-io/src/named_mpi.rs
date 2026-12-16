@@ -25,12 +25,15 @@ use crate::mpi_io::{
     create_subarray_datatype, duplicate_comm, finish_resources, mpi_preparation_error_with,
     open_file_collective, path_cstring, read_payload_error, write_root_bytes,
 };
+use crate::mpi_protocol_kernel::{
+    self, NamedRecordCheck, NamedRecordScalar, decode_named_report, encode_named_report,
+    named_record_layout,
+};
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::{
     COMMIT_MARKER, IoError, MAX_NAME, MAX_PROTOCOL_RANK, NamedIoError, ScalarType, valid_name_bytes,
 };
 
-const MAGIC: &[u8; 8] = b"PIONAM04";
 const RECORD_MAGIC: &[u8; 8] = b"PIOREC04";
 const VERSION: u64 = 4;
 const CONTAINER_BYTES: usize = 32;
@@ -43,9 +46,7 @@ const OP_APPEND_OPTIONS: u64 = 52;
 const OP_READ_OPTIONS: u64 = 53;
 
 fn u64at(b: &[u8], p: usize) -> Option<u64> {
-    b.get(p..p + 8)
-        .and_then(|x| x.try_into().ok())
-        .map(u64::from_le_bytes)
+    mpi_protocol_kernel::read_u64_le(b, p)
 }
 fn put(out: &mut Vec<u8>, x: u64) {
     out.extend_from_slice(&x.to_le_bytes());
@@ -247,7 +248,6 @@ pub(crate) fn scan_path_for_test(
     Ok(scan)
 }
 const CATALOG_CHUNK_BYTES: usize = 1 << 30;
-const REPORT_BYTES: usize = 40;
 
 const STATUS_CONTAINER_HEADER: u64 = 1;
 const STATUS_CONTAINER_SIZE: u64 = 2;
@@ -347,19 +347,6 @@ struct RecordFields<'a> {
     extra: &'a [usize],
 }
 
-/// Validates the declared spatial/extra ranks and the metadata length implied
-/// by them before either path allocates its dimensions.
-fn record_layout(spatial: usize, extra_rank: usize, metadata_len: usize) -> Option<usize> {
-    if spatial == 0 || spatial > MAX_PROTOCOL_RANK || extra_rank > MAX_PROTOCOL_RANK {
-        return None;
-    }
-    let rank = spatial.checked_add(extra_rank)?;
-    if rank > MAX_PROTOCOL_RANK || metadata_len != 16usize.checked_add(rank.checked_mul(8)?)? {
-        return None;
-    }
-    Some(rank)
-}
-
 /// Returns the payload byte count of an accepted record, or `None` when the
 /// record is rejected.
 ///
@@ -368,16 +355,14 @@ fn record_layout(spatial: usize, extra_rank: usize, metadata_len: usize) -> Opti
 /// product, the scalar code/width pair, and a declared `payload` equal to
 /// `elements * width`.
 fn accept_record(fields: RecordFields<'_>) -> Option<usize> {
-    match check_record(fields)? {
-        (bytes, true) => Some(bytes),
-        (_, false) => None,
-    }
+    let check = check_record(fields)?;
+    (check.scalar == NamedRecordScalar::Supported).then_some(check.payload_bytes)
 }
 
-/// Returns the payload byte count of a structurally valid record and whether
-/// this version reads its scalar. A retired scalar must keep its historical
-/// width, so a retired code never hides other damage.
-fn check_record(fields: RecordFields<'_>) -> Option<(usize, bool)> {
+/// Checks a structurally valid record and whether this version reads its
+/// scalar. A retired scalar must keep its historical width, so a retired code
+/// never hides other damage.
+fn check_record(fields: RecordFields<'_>) -> Option<NamedRecordCheck> {
     let RecordFields {
         name,
         typ,
@@ -387,23 +372,22 @@ fn check_record(fields: RecordFields<'_>) -> Option<(usize, bool)> {
         global,
         extra,
     } = fields;
-    record_layout(global.len(), extra.len(), metadata_len)?;
-    if !valid_name_bytes(name) {
-        return None;
-    }
-    let elements = global
-        .iter()
-        .chain(extra)
-        .try_fold(1usize, |product, &dim| product.checked_mul(dim))?;
-    let supported = ScalarType::decode(typ, width as u64).is_some();
-    if !supported && crate::format::retired_scalar_width(typ) != Some(width) {
-        return None;
-    }
-    let bytes = elements.checked_mul(width)?;
-    if payload.is_some_and(|declared| declared != bytes) {
-        return None;
-    }
-    Some((bytes, supported))
+    let scalar_status = if ScalarType::decode(typ, width as u64).is_some() {
+        Some(NamedRecordScalar::Supported)
+    } else if crate::format::retired_scalar_width(typ) == Some(width) {
+        Some(NamedRecordScalar::Retired)
+    } else {
+        None
+    };
+    mpi_protocol_kernel::check_named_record(
+        width,
+        metadata_len,
+        payload,
+        global,
+        extra,
+        valid_name_bytes(name),
+        scalar_status,
+    )
 }
 
 /// Rank zero scans metadata with independent reads. Payload bytes never enter
@@ -418,11 +402,7 @@ fn scan_root(
     }
     let mut header = [0u8; CONTAINER_BYTES];
     root_read(file, 0, &mut header)?;
-    if &header[..8] != MAGIC
-        || u64at(&header, 8) != Some(VERSION)
-        || u64at(&header, 16) != Some(CONTAINER_BYTES as u64)
-        || u64at(&header, 24) != Some(0)
-    {
+    if !mpi_protocol_kernel::valid_named_container_header(&header) {
         return Err(STATUS_CONTAINER_HEADER);
     }
     let mut p = CONTAINER_BYTES;
@@ -437,41 +417,17 @@ fn scan_root(
         }
         let mut rh = [0u8; RECORD_HEADER_BYTES];
         root_read(file, p, &mut rh)?;
-        if &rh[..8] != RECORD_MAGIC || u64at(&rh, 8) != Some(VERSION) || u64at(&rh, 64) != Some(0) {
+        let Some(record_header) = mpi_protocol_kernel::parse_named_record_header(&rh, p, size)
+        else {
             break;
-        }
-        let nl = match u64at(&rh, 16).and_then(|x| usize::try_from(x).ok()) {
-            Some(x) if x > 0 && x <= MAX_NAME => x,
-            _ => break,
         };
-        let ml = match u64at(&rh, 24).and_then(|x| usize::try_from(x).ok()) {
-            Some(x) if x <= crate::MAX_HEADER_BYTES => x,
-            _ => break,
-        };
-        let payload = match u64at(&rh, 32).and_then(|x| usize::try_from(x).ok()) {
-            Some(x) => x,
-            _ => break,
-        };
-        let total = match u64at(&rh, 40).and_then(|x| usize::try_from(x).ok()) {
-            Some(x) => x,
-            _ => break,
-        };
-        let end = match p.checked_add(total) {
-            Some(x) if x <= size && i64::try_from(x).is_ok() => x,
-            _ => break,
-        };
-        let minimum = RECORD_HEADER_BYTES
-            .checked_add(nl)
-            .and_then(|x| x.checked_add(ml))
-            .and_then(|x| x.checked_add(payload))
-            .and_then(|x| x.checked_add(8));
-        if minimum != Some(total) {
-            break;
-        }
-        let body_len = match nl.checked_add(ml) {
-            Some(x) => x,
-            None => break,
-        };
+        let (nl, ml, payload, end, body_len) = (
+            record_header.name_len,
+            record_header.metadata_len,
+            record_header.payload_len,
+            record_header.end_offset,
+            record_header.body_len,
+        );
         let mut body = Vec::new();
         let body_allocated = body.try_reserve_exact(body_len).is_ok();
         #[cfg(test)]
@@ -494,7 +450,7 @@ fn scan_root(
             Some(x) if x <= MAX_PROTOCOL_RANK => x,
             _ => break,
         };
-        let rank = match record_layout(nr, er, ml) {
+        let rank = match named_record_layout(nr, er, ml) {
             Some(rank) => rank,
             None => break,
         };
@@ -531,7 +487,7 @@ fn scan_root(
             global: &dims[..nr],
             extra: &dims[nr..],
         };
-        let Some((_, supported)) = check_record(fields) else {
+        let Some(NamedRecordCheck { scalar, .. }) = check_record(fields) else {
             break;
         };
         let mut marker = [0u8; 8];
@@ -541,7 +497,7 @@ fn scan_root(
         }
         // A committed, otherwise valid record whose scalar this version no
         // longer reads is a named failure, not a broken tail.
-        if !supported {
+        if scalar == NamedRecordScalar::Retired {
             return Err(STATUS_UNSUPPORTED_SCALAR | typ);
         }
         let mut extra = Vec::new();
@@ -644,7 +600,7 @@ fn decode_catalog(bytes: &[u8], count: usize, tail: usize, size: usize) -> Optio
         let extra_rank = usize::try_from(catalog_word(bytes, &mut at)?).ok()?;
         let payload_offset = usize::try_from(catalog_word(bytes, &mut at)?).ok()?;
         let metadata_len = 16usize.checked_add(spatial.checked_add(extra_rank)?.checked_mul(8)?)?;
-        let rank = record_layout(spatial, extra_rank, metadata_len)?;
+        let rank = named_record_layout(spatial, extra_rank, metadata_len)?;
         let name = catalog_slice(bytes, &mut at, name_len)?;
         // Offset accounting stays structural: it decides where the next record
         // starts, not whether this one is accepted.
@@ -714,29 +670,6 @@ pub(crate) fn decode_catalog_for_test(
     size: usize,
 ) -> Option<Vec<Rec>> {
     decode_catalog(bytes, count, tail, size)
-}
-
-fn encode_report(
-    status: u64,
-    catalog_len: u64,
-    count: u64,
-    tail: u64,
-    size: u64,
-) -> [u8; REPORT_BYTES] {
-    let mut report = [0u8; REPORT_BYTES];
-    for (index, value) in [status, catalog_len, count, tail, size]
-        .into_iter()
-        .enumerate()
-    {
-        report[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
-    }
-    report
-}
-
-fn report_fields(report: &[u8; REPORT_BYTES]) -> [u64; 5] {
-    std::array::from_fn(|index| {
-        u64::from_le_bytes(report[index * 8..index * 8 + 8].try_into().unwrap())
-    })
 }
 
 fn failure_status(status: u64) -> Option<NamedIoError> {
@@ -823,7 +756,7 @@ pub(crate) fn scan_file_bounded<C: CommunicatorCollectives>(
     }
     let size = usize::try_from(local_size).ok();
 
-    let mut report = encode_report(0, 0, 0, 0, 0);
+    let mut report = encode_named_report([0; 5]);
     let mut root_catalog: Option<Vec<u8>> = None;
     let mut root_records: Option<Vec<Rec>> = None;
     if comm.rank() == 0 {
@@ -835,17 +768,17 @@ pub(crate) fn scan_file_bounded<C: CommunicatorCollectives>(
         };
         match outcome {
             Ok((records, tail, catalog)) => {
-                report = encode_report(
+                report = encode_named_report([
                     0,
                     catalog.len() as u64,
                     records.len() as u64,
                     tail as u64,
                     size.unwrap() as u64,
-                );
+                ]);
                 root_catalog = Some(catalog);
                 root_records = Some(records);
             }
-            Err(status) => report = encode_report(status, 0, 0, 0, 0),
+            Err(status) => report = encode_named_report([status, 0, 0, 0, 0]),
         }
     }
     let report_code = ffi::bcast_bytes(comm.as_raw(), 0, &mut report);
@@ -863,7 +796,7 @@ pub(crate) fn scan_file_bounded<C: CommunicatorCollectives>(
         "named catalog report broadcast",
     )?;
 
-    let fields = report_fields(&report);
+    let fields = decode_named_report(&report);
     let status = fields[0];
     if status != 0 {
         if let Some(error) = failure_status(status) {
@@ -1091,11 +1024,7 @@ fn record<T: IoElement, const N: usize, const M: usize>(
 }
 
 fn container_header() -> [u8; CONTAINER_BYTES] {
-    let mut h = [0; CONTAINER_BYTES];
-    h[..8].copy_from_slice(MAGIC);
-    h[8..16].copy_from_slice(&VERSION.to_le_bytes());
-    h[16..24].copy_from_slice(&(CONTAINER_BYTES as u64).to_le_bytes());
-    h
+    mpi_protocol_kernel::named_container_header()
 }
 
 /// Creates an exclusive v4 named container and collectively writes its first record.

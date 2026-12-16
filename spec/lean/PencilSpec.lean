@@ -60,3 +60,5 @@ import PencilSpec.Impl.TransposeKernel
 import PencilSpec.Impl.TransposeKernelRefinement
 import PencilSpec.Impl.SpatialRemapKernel
 import PencilSpec.Impl.SpatialRemapKernelRefinement
+import PencilSpec.Impl.MpiProtocolKernel
+import PencilSpec.Impl.MpiProtocolKernelRefinement

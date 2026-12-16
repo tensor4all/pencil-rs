@@ -129,6 +129,8 @@ mod index_decode_kernel;
 #[cfg(feature = "mpi")]
 mod mpi_io;
 #[cfg(feature = "mpi")]
+mod mpi_protocol_kernel;
+#[cfg(feature = "mpi")]
 mod named_mpi;
 #[cfg(feature = "mpi")]
 mod options;

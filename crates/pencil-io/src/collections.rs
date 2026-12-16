@@ -79,20 +79,10 @@ fn header(
     Ok(())
 }
 
-/// Which counts one collection payload check holds to `word_max`.
-///
-/// The public wrappers name their operation explicitly, so the check never
-/// classifies an opcode: adding a named or read operation cannot silently miss
-/// its limit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PayloadKind {
-    /// A named record keeps every wire prefix and the final payload bytes.
-    Named,
-    /// An anonymous writer keeps the final element and byte counts.
-    Write,
-    /// An anonymous reader keeps only the `u64` global count.
-    Read,
-}
+// The public wrappers name their operation explicitly, so the check never
+// classifies an opcode: adding a named or read operation cannot silently miss
+// its limit.
+use crate::mpi_protocol_kernel::{GlobalPayloadKind as PayloadKind, MpiProtocolKernelError};
 
 /// Checks the wire-order global element prefix and the writer-representation
 /// global payload bytes of one collection payload.
@@ -113,34 +103,22 @@ fn check_mpi_global_payload(
     width: usize,
     word_max: u64,
 ) -> Result<(), IoError> {
-    let named = kind == PayloadKind::Named;
-    let mut elements = 1u64;
-    for &extent in global.iter().chain(combined_extra) {
-        elements = elements
-            .checked_mul(extent as u64)
-            .ok_or(IoError::SizeLimit {
-                what: "global element count",
-            })?;
-        if named && elements > word_max {
-            return Err(IoError::SizeLimit {
-                what: "global element count",
-            });
-        }
-    }
-    let bytes = elements
-        .checked_mul(width as u64)
-        .ok_or(IoError::SizeLimit {
+    match crate::mpi_protocol_kernel::check_mpi_global_payload(
+        kind,
+        global,
+        combined_extra,
+        width,
+        word_max,
+    ) {
+        Ok(()) => Ok(()),
+        Err(MpiProtocolKernelError::GlobalElementLimit) => Err(IoError::SizeLimit {
+            what: "global element count",
+        }),
+        Err(MpiProtocolKernelError::GlobalPayloadLimit) => Err(IoError::SizeLimit {
             what: "global payload bytes",
-        })?;
-    if kind == PayloadKind::Read {
-        return Ok(());
+        }),
+        Err(_) => unreachable!("the global payload check reports only its two limits"),
     }
-    if elements > word_max || bytes > word_max {
-        return Err(IoError::SizeLimit {
-            what: "global payload bytes",
-        });
-    }
-    Ok(())
 }
 
 fn prepare_metadata<'a, T: IoElement + 'a, const N: usize, const M: usize>(
