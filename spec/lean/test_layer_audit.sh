@@ -15,7 +15,8 @@ trap 'rm -rf -- "$tmp"' EXIT
 new_case() {
   local dir="$tmp/$1"
   mkdir -p "$dir/.lake/build/lib/lean"
-  cp -R PencilSpec PencilSpec.lean audit_layers.py verify_lean.sh lakefile.toml lake-manifest.json lean-toolchain "$dir/"
+  cp -R PencilSpec PencilSpec.lean audit_layers.py verify_lean.sh aeneas_kernels.tsv aeneas_registry.py \
+    lakefile.toml lake-manifest.json lean-toolchain "$dir/"
   # Share pre-built external packages (Mathlib, Batteries, ...) without mutating
   # the caller's .lake/build directory: copy only PencilSpec's own small .lake/build.
   ln -s "$PACKAGES_DIR" "$dir/.lake/packages"
@@ -407,12 +408,48 @@ printf '\nimport PencilSpec.Impl.DiscrParent.Child\nimport PencilSpec.Impl.Discr
 expect_rejected forged_discriminant_child_module "$case_dir" \
   'declaration outside module namespace in PencilSpec.Impl.DiscrParent:' 'instForgedChildDiscr'
 
-# 27. Omitting the Rust entry from `ScalarKernel.sha256` must be rejected by the manifest check.
-mock_repo="$tmp/omitted_manifest_entry"
-mkdir -p "$mock_repo/crates/pencil-array/src" "$mock_repo/spec/lean/PencilSpec/Impl"
-cp ../../crates/pencil-array/src/scalar_kernel.rs "$mock_repo/crates/pencil-array/src/scalar_kernel.rs"
-cp PencilSpec/Impl/ScalarKernel.lean "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.lean"
-cp verify_lean.sh "$mock_repo/spec/lean/verify_lean.sh"
+# Lean-free mock repository holding the registry, its helper scripts, the
+# Formal Spec workflow and every registered kernel's Rust, Lean and manifest files.
+new_mock_repo() {
+  local repo="$tmp/$1" path rust_rel lean_rel hash_rel
+  mkdir -p "$repo/spec/lean" "$repo/.github/workflows"
+  cp aeneas_kernels.tsv aeneas_registry.py check_aeneas_manifests.sh verify_lean.sh "$repo/spec/lean/"
+  cp ../../.github/workflows/formal-spec.yml "$repo/.github/workflows/"
+  while IFS=$'\t' read -r _ rust_rel _ lean_rel hash_rel; do
+    for path in "$rust_rel" "$lean_rel" "$hash_rel"; do
+      mkdir -p "$repo/$(dirname -- "$path")"
+      cp "../../$path" "$repo/$path"
+    done
+  done < <(python3 -B aeneas_registry.py rows)
+  printf '%s' "$repo"
+}
+
+expect_manifest_rejected() {
+  local name=$1 repo=$2 diagnostic=$3
+  if "$repo/spec/lean/check_aeneas_manifests.sh" >"$tmp/$name.out" 2>&1; then
+    printf 'check_aeneas_manifests.sh accepted mutation %s\n' "$name" >&2
+    exit 1
+  fi
+  if ! grep -F -- "$diagnostic" "$tmp/$name.out" >/dev/null; then
+    printf 'mutation %s failed with unexpected diagnostic:\n' "$name" >&2
+    tail -30 "$tmp/$name.out" >&2
+    exit 1
+  fi
+  printf '%s: rejected (%s)\n' "$name" "$diagnostic"
+}
+
+# The unmutated mock repository must pass, so each rejection below is caused by its mutation.
+mock_repo=$(new_mock_repo clean_manifests)
+if ! "$mock_repo/spec/lean/check_aeneas_manifests.sh" >"$tmp/clean_manifests.out" 2>&1; then
+  printf 'clean mock repository was rejected:\n' >&2
+  tail -30 "$tmp/clean_manifests.out" >&2
+  exit 1
+fi
+printf 'clean_manifests: accepted\n'
+
+# 27. Omitting the Rust entry from `ScalarKernel.sha256` must be rejected by
+# verify_lean.sh's manifest step, with no hash or workflow skip switch.
+mock_repo=$(new_mock_repo omitted_manifest_entry)
 grep 'ScalarKernel\.lean' PencilSpec/Impl/ScalarKernel.sha256 > "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.sha256"
 if (cd "$mock_repo/spec/lean" && SKIP_LAYER_MUTATIONS=1 bash verify_lean.sh) >"$tmp/omitted_manifest_entry.out" 2>&1; then
   printf 'verify_lean.sh accepted ScalarKernel.sha256 with omitted Rust entry\n' >&2
@@ -424,6 +461,88 @@ if ! grep -F 'Rust/Lean Aeneas extraction manifest mismatch' "$tmp/omitted_manif
   exit 1
 fi
 printf 'omitted_manifest_entry: rejected (Rust/Lean Aeneas extraction manifest mismatch)\n'
+
+# 27a. A tampered manifest digest must be rejected.
+mock_repo=$(new_mock_repo tampered_manifest_entry)
+sed -i '1s/^[0-9a-f]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' \
+  "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.sha256"
+expect_manifest_rejected tampered_manifest_entry "$mock_repo" 'Rust/Lean Aeneas extraction manifest mismatch'
+
+# 27b. An `Impl/*.sha256` that no registry row owns must be rejected.
+mock_repo=$(new_mock_repo orphan_manifest)
+cp PencilSpec/Impl/ScalarKernel.sha256 "$mock_repo/spec/lean/PencilSpec/Impl/Orphan.sha256"
+expect_manifest_rejected orphan_manifest "$mock_repo" \
+  'unregistered manifest spec/lean/PencilSpec/Impl/Orphan.sha256'
+
+# 27c. A second registered kernel passes; deleting its registry row and its
+# `.sha256` together must still be caught through the Aeneas banner.
+mock_repo=$(new_mock_repo second_kernel)
+cp ../../crates/pencil-array/src/scalar_kernel.rs "$mock_repo/crates/pencil-array/src/ghost_kernel.rs"
+cp PencilSpec/Impl/ScalarKernel.lean "$mock_repo/spec/lean/PencilSpec/Impl/GhostKernel.lean"
+(cd "$mock_repo" && sha256sum crates/pencil-array/src/ghost_kernel.rs spec/lean/PencilSpec/Impl/GhostKernel.lean \
+  > spec/lean/PencilSpec/Impl/GhostKernel.sha256)
+printf 'ghost_kernel\tcrates/pencil-array/src/ghost_kernel.rs\n' >> "$mock_repo/spec/lean/aeneas_kernels.tsv"
+sed -i "s|^\( *\)- 'crates/pencil-array/src/scalar_kernel.rs'|&\n\1- 'crates/pencil-array/src/ghost_kernel.rs'|" \
+  "$mock_repo/.github/workflows/formal-spec.yml"
+if ! "$mock_repo/spec/lean/check_aeneas_manifests.sh" >"$tmp/second_kernel.out" 2>&1; then
+  printf 'two registered kernels were rejected:\n' >&2
+  tail -30 "$tmp/second_kernel.out" >&2
+  exit 1
+fi
+printf 'second_kernel: accepted\n'
+awk 'index($0, "- '\''crates/pencil-array/src/ghost_kernel.rs'\''") == 0 || ++n != 2' \
+  "$mock_repo/.github/workflows/formal-spec.yml" > "$tmp/formal-spec.yml"
+cp "$tmp/formal-spec.yml" "$mock_repo/.github/workflows/formal-spec.yml"
+expect_manifest_rejected workflow_path_missing "$mock_repo" \
+  'crates/pencil-array/src/ghost_kernel.rs is registered in aeneas_kernels.tsv but missing from the pull_request: paths'
+cp aeneas_kernels.tsv "$mock_repo/spec/lean/aeneas_kernels.tsv"
+rm "$mock_repo/spec/lean/PencilSpec/Impl/GhostKernel.sha256"
+expect_manifest_rejected deleted_row_and_manifest "$mock_repo" \
+  'unregistered Aeneas-generated file spec/lean/PencilSpec/Impl/GhostKernel.lean'
+
+# 27d. A registered file without the Aeneas banner must be rejected even when its manifest matches.
+mock_repo=$(new_mock_repo bannerless_registered)
+sed -i 1d "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.lean"
+(cd "$mock_repo" && sha256sum crates/pencil-array/src/scalar_kernel.rs spec/lean/PencilSpec/Impl/ScalarKernel.lean \
+  > spec/lean/PencilSpec/Impl/ScalarKernel.sha256)
+expect_manifest_rejected bannerless_registered "$mock_repo" \
+  'spec/lean/PencilSpec/Impl/ScalarKernel.lean is registered for scalar_kernel but lacks the Aeneas banner'
+
+# 27f. Malformed registries must be rejected by the checker, and by
+# verify_lean.sh's Step A even with SKIP_RUST_HASH_CHECK=1.
+bad_registry() {
+  local name=$1 content=$2 diagnostic=$3 repo
+  repo=$(new_mock_repo "$name")
+  printf '%b' "$content" > "$repo/spec/lean/aeneas_kernels.tsv"
+  expect_manifest_rejected "$name" "$repo" "$diagnostic"
+  if (cd "$repo/spec/lean" && SKIP_LAYER_MUTATIONS=1 SKIP_RUST_HASH_CHECK=1 bash verify_lean.sh) \
+    >"$tmp/$name.verify.out" 2>&1 || ! grep -F -- "$diagnostic" "$tmp/$name.verify.out" >/dev/null; then
+    printf 'verify_lean.sh Step A did not reject registry %s:\n' "$name" >&2
+    tail -30 "$tmp/$name.verify.out" >&2
+    exit 1
+  fi
+}
+rust='crates/pencil-array/src/scalar_kernel.rs'
+bad_registry registry_empty '' 'registry is empty'
+bad_registry registry_crlf "scalar_kernel\\t$rust\\r\\n" 'CR characters are not allowed'
+bad_registry registry_blank_line "scalar_kernel\\t$rust\\n\\n" 'line 2: expected exactly 2 tab-separated columns, found 1'
+bad_registry registry_one_column 'scalar_kernel\n' 'line 1: expected exactly 2 tab-separated columns, found 1'
+bad_registry registry_three_columns "scalar_kernel\\t$rust\\tScalarKernel\\n" \
+  'line 1: expected exactly 2 tab-separated columns, found 3'
+bad_registry registry_space_separated "scalar_kernel $rust\\n" 'line 1: expected exactly 2 tab-separated columns, found 1'
+bad_registry registry_bad_crate_name "Scalar_kernel\\t$rust\\n" "crate_name 'Scalar_kernel' does not match"
+bad_registry registry_dotdot "scalar_kernel\\tcrates/pencil-array/../pencil-array/src/scalar_kernel.rs\\n" \
+  'is not a canonical crates/.../*.rs path'
+bad_registry registry_absolute "scalar_kernel\\t/$rust\\n" 'is not a canonical crates/.../*.rs path'
+bad_registry registry_outside_crates 'scalar_kernel\tspec/lean/scalar_kernel.rs\n' 'is not a canonical crates/.../*.rs path'
+bad_registry registry_not_rust 'scalar_kernel\tcrates/pencil-array/src/scalar_kernel.lean\n' \
+  'is not a canonical crates/.../*.rs path'
+bad_registry registry_duplicate_crate_name "scalar_kernel\\t$rust\\nscalar_kernel\\tcrates/pencil-array/src/other.rs\\n" \
+  "line 2: duplicate crate_name 'scalar_kernel'"
+bad_registry registry_duplicate_rust_rel "scalar_kernel\\t$rust\\nother_kernel\\t$rust\\n" \
+  "line 2: duplicate rust_rel '$rust'"
+bad_registry registry_duplicate_lean_module "scalar_kernel\\t$rust\\nscalar__kernel\\tcrates/pencil-array/src/other.rs\\n" \
+  "line 2: duplicate lean_module 'ScalarKernel'"
 
 # 28. Command macro in a non-extracted `Impl/` module emitting a local enum and
 # a `Discriminant` instance under `PencilSpec.Spec.Fft` with identical ranges must be rejected.
@@ -444,6 +563,34 @@ LEAN
 printf '\nimport PencilSpec.Impl.MacroForgedDiscr\n' >> "$case_dir/PencilSpec.lean"
 expect_rejected forged_macro_discriminant_in_impl "$case_dir" \
   'declaration outside module namespace in PencilSpec.Impl.MacroForgedDiscr:' 'PencilSpec.Spec.Fft.forgedDiscrInst'
+
+# 29. An inherited AENEAS_EXTRACTED_MODULES naming an unregistered module must
+# not extend the discriminant exception; Step A overwrites it from the registry.
+case_dir=$(new_case forged_extracted_modules_env)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/ForgedEnv.lean" <<'LEAN'
+import Aeneas
+namespace PencilSpec.Impl.ForgedEnv
+@[discriminant isize]
+inductive Tag where | a
+end PencilSpec.Impl.ForgedEnv
+LEAN
+printf '\nimport PencilSpec.Impl.ForgedEnv\n' >> "$case_dir/PencilSpec.lean"
+export AENEAS_EXTRACTED_MODULES=$'PencilSpec.Impl.ScalarKernel\nPencilSpec.Impl.ForgedEnv'
+expect_rejected forged_extracted_modules_env "$case_dir" \
+  'declaration outside module namespace in PencilSpec.Impl.ForgedEnv:'
+unset AENEAS_EXTRACTED_MODULES
+
+# 30. A registered Aeneas module that PencilSpec.lean does not import must be rejected.
+case_dir=$(new_case unimported_registered_kernel)
+mkdir -p "$case_dir/PencilSpec/Impl"
+cat > "$case_dir/PencilSpec/Impl/UnimportedKernel.lean" <<'LEAN'
+namespace PencilSpec.Impl.UnimportedKernel
+end PencilSpec.Impl.UnimportedKernel
+LEAN
+printf 'unimported_kernel\tcrates/pencil-array/src/unimported_kernel.rs\n' >> "$case_dir/aeneas_kernels.tsv"
+expect_rejected unimported_registered_kernel "$case_dir" \
+  'registered Aeneas module PencilSpec.Impl.UnimportedKernel is not reachable from PencilSpec.lean'
 
 # These edits preserve the layer graph. The independent theorem statements
 # must reject both a missing witness and a stronger liveness premise.
