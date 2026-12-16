@@ -151,6 +151,10 @@ A single in-place panic describes local poisoning only. It need not return.
 | [`lean/PencilSpec/Algorithm/ArrayLayout.lean`](lean/PencilSpec/Algorithm/ArrayLayout.lean) | Floor-rule partitioning (`floorPartition1D`, `Balanced`, `PublicFloorRule`), column-major offsets (`PublicColMajorContract`), route conservation |
 | [`lean/PencilSpec/Algorithm/ArrayOps.lean`](lean/PencilSpec/Algorithm/ArrayOps.lean) | Pointwise strides and validation, the local grid odometer, `ManyPencilArray` write guards, and scaled and streaming norms |
 | [`lean/PencilSpec/Algorithm/IoFormat.lean`](lean/PencilSpec/Algorithm/IoFormat.lean) | Logical packing, physical decoding, MPI byte placement, scalar classification, HDF5 metadata agreement and collection preflight |
+| [`lean/PencilSpec/Algorithm/IoSession/NamedScan.lean`](lean/PencilSpec/Algorithm/IoSession/NamedScan.lean) | Named MPI record acceptance, bounded container scan, catalog encoding and the broadcast scan trace |
+| [`lean/PencilSpec/Algorithm/IoSession/Hdf5TreeWalk.lean`](lean/PencilSpec/Algorithm/IoSession/Hdf5TreeWalk.lean) | HDF5 path checks, leaf metadata reads, and the depth-first tree walk with its identity set and limits |
+| [`lean/PencilSpec/Algorithm/IoSession/Protocol.lean`](lean/PencilSpec/Algorithm/IoSession/Protocol.lean) | Session opening, entry gates, operation exits and the in-flight call machine refining `Spec.IoSession` |
+| [`lean/PencilSpec/Algorithm/IoSession/Mutations.lean`](lean/PencilSpec/Algorithm/IoSession/Mutations.lean) | Five session mutations and three positive witnesses |
 | [`lean/PencilSpec/Algorithm/SpatialRemap.lean`](lean/PencilSpec/Algorithm/SpatialRemap.lean) | Affine remap (`i128` bounds, residue reduction), binary-search ownership, checked peer slots, and value preservation refining `Spec.Remap` |
 | [`lean/PencilSpec/Algorithm/Transpose.lean`](lean/PencilSpec/Algorithm/Transpose.lean) | Local transpose value-level correctness (`LocalTransposePlan::execute_views`) refining `Spec.Transpose` |
 | [`lean/PencilSpec/Algorithm/TransposeBuffer.lean`](lean/PencilSpec/Algorithm/TransposeBuffer.lean) | Packed peer buffer slot bijection and disjoint segments |
@@ -219,6 +223,60 @@ empty-rank bounds, permutation limits, scalar table lookups, v4 retirement,
 named retired widths, collection ordering, limit scope and below-limit
 acceptance. A separate theorem rejects empty collections before key checks.
 The 125 Spec-only checks are unchanged.
+
+### I/O session refinements
+
+`Algorithm.IoSession.NamedScan` models the named MPI container by the fields
+that native reads return. A failed read differs from a successful read of
+malformed metadata. `scanRoot` checks the record limit before the tail, and
+the commit marker before scalar support, so an uncommitted retired record is
+a tail. It returns the exact tail offset. After a successful scan,
+`decodeCatalog` inverts `encodeCatalog` whenever encoding succeeds.
+`scanFileBounded_collective_count` gives the same collective trace of
+`7 + 2 * chunks` calls on every rank.
+
+`Algorithm.IoSession.Hdf5TreeWalk` walks the agreed tree depth-first. Object
+identities are local to each rank. The walk returns ok, a returning error or
+fail-stop. A rejection is an error unless closing an open ancestor fails. A
+failed leaf cleanup is always fail-stop. `inspectTree_refines_spec` projects
+a successful walk to the `Spec.IoSession` store. It assumes that native
+enumeration lists each path once, together with its parent group. The walk's
+own parent check implies the second half, but this is not proved here.
+Aliases remain possible inputs, and the walk rejects them.
+
+`Algorithm.IoSession.Protocol` takes native faults as inputs. A fault is
+supplied only for a call that runs. Opening returns an error, fail-stop, or a
+session that satisfies the opening predicate for its mode. Separate theorems
+fix which failures are fail-stop and when a unanimous open error stays an
+error. A scan result enters the MPI store through `Index`, which takes the
+record names as decoded strings and the payload abstraction as given. The
+scanner already rejects names that are not UTF-8.
+
+Each data call ends in one exit class, which the call relation fixes before
+the machine publishes it. A primary error is reported before a cleanup error.
+The intermediate milestones mark the sequence of agreement gates. They do
+not count native calls. The model gives every rank the same phase and either
+all ranks succeed or none does. Only the native error codes differ by rank.
+The refinement is a state simulation of `mpiSystem` and `hdf5System`. Weak
+fairness for the active call alone is enough for it to return.
+
+During an MPI session the store is the abstract one fixed at opening. The
+Rust code rescans the file for the session catalog, the write duplicate
+check and the read lookup. The model assumes those rescans agree with the
+store. It takes `Catalog`, `CanAppend` and `Readable` as preconditions, so a
+regression inside those rescans is not caught here. The HDF5 catalog is
+derived from `inspectTree`.
+
+`ProtocolClaims.IoSession` restates the opening, fail-stop, error priority,
+simulation, labelled step, entry gate, poison, monotonicity and progress
+theorems. Four of the five mutations change one line of a model function:
+the read exit skips the poison bit on a reset failure, the HDF5 group exit
+clears the poison bit after a failed flush, the tree walk omits the identity
+set, and the scan accepts a tail after the record limit. Each runs from a
+reachable state and the specification rejects the result. The fifth, drop
+treated as close, is a fact about the specification alone. The three
+positive witnesses cover a scan reset that allows a retry, a reset failure in
+`finish_operation` that poisons, and a `NotFound` read that allows a retry.
 
 ### Protocol proofs
 

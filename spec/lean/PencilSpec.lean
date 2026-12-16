@@ -15,6 +15,10 @@ import PencilSpec.Spec.CollectiveOperationContract
 import PencilSpec.Algorithm.ArrayLayout
 import PencilSpec.Algorithm.ArrayOps
 import PencilSpec.Algorithm.IoFormat
+import PencilSpec.Algorithm.IoSession.NamedScan
+import PencilSpec.Algorithm.IoSession.Hdf5TreeWalk
+import PencilSpec.Algorithm.IoSession.Protocol
+import PencilSpec.Algorithm.IoSession.Mutations
 import PencilSpec.Algorithm.SpatialRemap
 import PencilSpec.Algorithm.Transpose
 import PencilSpec.Algorithm.TransposeBuffer
