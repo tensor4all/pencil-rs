@@ -1,0 +1,1 @@
+scalar_kernel	crates/pencil-array/src/scalar_kernel.rs

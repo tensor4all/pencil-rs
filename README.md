@@ -900,9 +900,11 @@ six required checks (`local-fft`, `rust`, `msrv`, `serial-hdf5`, `downstream-com
 and `mpi-io-openmpi4`), and branches up to date with `main` (strict). Required
 approvals are 0. `ci.yml` defines all six required checks. Separately,
 [Formal Spec](.github/workflows/formal-spec.yml) runs the non-required
-`lean-proofs` check when `spec/**`, `crates/pencil-array/src/scalar_kernel.rs`,
-or the workflow itself changes, and on manual dispatch. The [Lean proofs](spec/README.md)
-add no Rust build prerequisites.
+`lean-proofs` check when `spec/**`, a registered Aeneas kernel source listed in
+[`spec/lean/aeneas_kernels.tsv`](spec/lean/aeneas_kernels.tsv), or the workflow
+itself changes, and on manual dispatch. The required `rust` check runs
+`./spec/lean/check_aeneas_manifests.sh`, which needs no Lean toolchain. The
+[Lean proofs](spec/README.md) add no Rust build prerequisites.
 
 Merging also requires an independent review and confirmation that all six
 required checks passed on the pull request head. The ruleset does not enforce

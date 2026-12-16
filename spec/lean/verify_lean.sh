@@ -3,16 +3,14 @@ set -euo pipefail
 
 CDPATH='' cd -- "$(dirname -- "$0")"
 
+# Step A (always): the registry alone defines which modules are Aeneas output.
+# Any inherited AENEAS_EXTRACTED_MODULES is overwritten.
+AENEAS_EXTRACTED_MODULES="$(python3 -B aeneas_registry.py modules)"
+export AENEAS_EXTRACTED_MODULES
+
+# Step B: Rust/Lean manifests, banners, orphans and workflow paths.
 if [[ "${SKIP_RUST_HASH_CHECK:-0}" != 1 ]]; then
-  if [[ ! -f PencilSpec/Impl/ScalarKernel.sha256 ]]; then
-    echo "error: missing PencilSpec/Impl/ScalarKernel.sha256; run ./extract_aeneas.sh" >&2
-    exit 1
-  fi
-  EXPECTED_MANIFEST="$(cd ../.. && sha256sum crates/pencil-array/src/scalar_kernel.rs spec/lean/PencilSpec/Impl/ScalarKernel.lean)"
-  if ! diff -u <(printf '%s\n' "$EXPECTED_MANIFEST") PencilSpec/Impl/ScalarKernel.sha256 >/dev/null; then
-    echo "error: Rust/Lean Aeneas extraction manifest mismatch; re-run ./spec/lean/extract_aeneas.sh" >&2
-    exit 1
-  fi
+  ./check_aeneas_manifests.sh
 fi
 
 python3 -B audit_layers.py PencilSpec
@@ -44,6 +42,8 @@ while IFS= read -r -d '' path; do
 done < <(find . -path './.lake' -prune -o -name '*.lean' -print0)
 wait "$!"
 
+# Step C: the Lean environment audit below; registered modules must be
+# reachable from PencilSpec.lean and only they get the discriminant exception.
 echo "Auditing every declaration and module import edge in PencilSpec..."
 EXPECTED_PATHS="$EXPECTED_PATHS" lake env lean --stdin <<'LEAN'
 import PencilSpec
@@ -58,7 +58,13 @@ open Lean
   let allowed : Std.HashSet Name :=
     Std.HashSet.ofList [``propext, ``Classical.choice, ``Quot.sound]
   let aeneasExtractedModules : Std.HashSet Name :=
-    Std.HashSet.ofList [`PencilSpec.Impl.ScalarKernel]
+    Std.HashSet.ofList (((← IO.getEnv "AENEAS_EXTRACTED_MODULES").getD "").splitOn "\n"
+      |>.filter (!·.isEmpty) |>.map String.toName)
+  if aeneasExtractedModules.isEmpty then
+    throwError "AENEAS_EXTRACTED_MODULES is empty"
+  for registered in aeneasExtractedModules do
+    if !env.header.moduleNames.contains registered then
+      throwError "registered Aeneas module {registered} is not reachable from PencilSpec.lean"
   let expected := ((← IO.getEnv "EXPECTED_PATHS").getD "").splitOn "\n" |>.filter (!·.isEmpty)
   let mut audited : Std.HashSet String := {}
   let mut checked : Nat := 0

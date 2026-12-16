@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Local-only extraction script: runs pinned Charon + Aeneas on
-# `crates/pencil-array/src/scalar_kernel.rs` to regenerate
-# `spec/lean/PencilSpec/Impl/ScalarKernel.lean` and `ScalarKernel.sha256`.
+# Local-only extraction script: runs pinned Charon (f981ec142c425fd41aa6b1087112af0cb55c9409)
+# and Aeneas (b89ab1eb38812ae8d668fae9974bbb92ca3eb37f) on every kernel registered in
+# `spec/lean/aeneas_kernels.tsv` to regenerate `spec/lean/PencilSpec/Impl/<LeanModule>.lean`
+# and its canonical two-line `<LeanModule>.sha256` manifest.
 #
 # Usage:
-#   ./extract_aeneas.sh [--check] [--aeneas-dir <dir>]
+#   ./extract_aeneas.sh [--check] [--target <crate_name>] [--aeneas-dir <dir>]
+#
+#   --check   Compare fresh output with the committed files instead of writing.
+#   --target  Process only the registered kernel <crate_name> (default: all).
 #
 # Environment variables:
 #   AENEAS_DIR  Directory containing both `charon` and `aeneas` binaries
@@ -16,14 +20,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH='' cd -- "$SCRIPT_DIR/../.." && pwd)"
-RUST_REL="crates/pencil-array/src/scalar_kernel.rs"
-LEAN_REL="spec/lean/PencilSpec/Impl/ScalarKernel.lean"
-HASH_REL="spec/lean/PencilSpec/Impl/ScalarKernel.sha256"
-RUST_SRC="$REPO_ROOT/$RUST_REL"
-LEAN_OUT="$REPO_ROOT/$LEAN_REL"
-HASH_OUT="$REPO_ROOT/$HASH_REL"
 
 CHECK_MODE=0
+TARGET=""
 AENEAS_DIR="${AENEAS_DIR:-}"
 
 while [[ $# -gt 0 ]]; do
@@ -32,13 +31,18 @@ while [[ $# -gt 0 ]]; do
       CHECK_MODE=1
       shift
       ;;
+    --target)
+      [[ $# -ge 2 ]] || { echo "error: --target requires an argument" >&2; exit 2; }
+      TARGET="$2"
+      shift 2
+      ;;
     --aeneas-dir)
       [[ $# -ge 2 ]] || { echo "error: --aeneas-dir requires an argument" >&2; exit 2; }
       AENEAS_DIR="$2"
       shift 2
       ;;
     -h|--help)
-      sed -n '4,17p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '4,/^$/p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -47,6 +51,12 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+ROWS="$(python3 -B "$SCRIPT_DIR/aeneas_registry.py" rows)"
+if [[ -n "$TARGET" ]]; then
+  ROWS="$(awk -F '\t' -v t="$TARGET" '$1 == t' <<<"$ROWS")"
+  [[ -n "$ROWS" ]] || { echo "error: --target $TARGET is not registered in spec/lean/aeneas_kernels.tsv" >&2; exit 2; }
+fi
 
 if [[ -n "$AENEAS_DIR" ]]; then
   CHARON_BIN="${CHARON_BIN:-$AENEAS_DIR/charon}"
@@ -64,47 +74,55 @@ command -v "$AENEAS_BIN" >/dev/null 2>&1 || {
   echo "error: aeneas not found ($AENEAS_BIN). Set --aeneas-dir or AENEAS_BIN." >&2
   exit 1
 }
-[[ -f "$RUST_SRC" ]] || {
-  echo "error: Rust source not found: $RUST_SRC" >&2
-  exit 1
-}
 
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pencil-aeneas-extract.XXXXXX")"
-trap 'rm -rf -- "$WORK_DIR"' EXIT
+WORK_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/pencil-aeneas-extract.XXXXXX")"
+trap 'rm -rf -- "$WORK_ROOT"' EXIT
 
-# Snapshot the Rust input before invoking Charon so extraction and digest
-# generation always operate on the exact same bytes (no TOCTOU race).
-SNAP_SRC="$WORK_DIR/scalar_kernel.rs"
-cp "$RUST_SRC" "$SNAP_SRC"
-SNAP_SHA="$(sha256sum "$SNAP_SRC" | awk '{print $1}')"
+extract_one() {
+  local crate_name=$1 rust_rel=$2 lean_module=$3 lean_rel=$4 hash_rel=$5
+  local rust_src="$REPO_ROOT/$rust_rel" lean_out="$REPO_ROOT/$lean_rel" hash_out="$REPO_ROOT/$hash_rel"
+  local work_dir="$WORK_ROOT/$crate_name"
+  mkdir "$work_dir"
 
-LLBC_FILE="$WORK_DIR/scalar_kernel.llbc"
-GEN_FILE="$WORK_DIR/ScalarKernel.lean"
+  [[ -f "$rust_src" ]] || {
+    echo "error: Rust source not found: $rust_src" >&2
+    exit 1
+  }
 
-"$CHARON_BIN" rustc \
-  --preset=aeneas \
-  --dest-file "$LLBC_FILE" \
-  -- \
-  --edition=2024 \
-  --crate-name=scalar_kernel \
-  --crate-type=lib \
-  "$SNAP_SRC"
+  # Snapshot the Rust input before invoking Charon so extraction and digest
+  # generation always operate on the exact same bytes (no TOCTOU race).
+  local snap_src="$work_dir/$crate_name.rs"
+  cp "$rust_src" "$snap_src"
+  local snap_sha
+  snap_sha="$(sha256sum "$snap_src" | awk '{print $1}')"
 
-"$AENEAS_BIN" \
-  -backend lean \
-  -use-lean-modules false \
-  -namespace PencilSpec.Impl.ScalarKernel \
-  -dest "$WORK_DIR" \
-  "$LLBC_FILE"
+  local llbc_file="$work_dir/$crate_name.llbc"
+  local gen_file="$work_dir/$lean_module.lean"
 
-[[ -f "$GEN_FILE" ]] || {
-  echo "error: expected Aeneas output missing: $GEN_FILE" >&2
-  exit 1
-}
+  "$CHARON_BIN" rustc \
+    --preset=aeneas \
+    --dest-file "$llbc_file" \
+    -- \
+    --edition=2024 \
+    --crate-name="$crate_name" \
+    --crate-type=lib \
+    "$snap_src"
 
-# Normalize temporary snapshot path in Aeneas docstrings so extraction is
-# byte-for-byte deterministic across machines and worktree paths.
-python3 - "$GEN_FILE" "$SNAP_SRC" "$RUST_REL" <<'PY'
+  "$AENEAS_BIN" \
+    -backend lean \
+    -use-lean-modules false \
+    -namespace "PencilSpec.Impl.$lean_module" \
+    -dest "$work_dir" \
+    "$llbc_file"
+
+  [[ -f "$gen_file" ]] || {
+    echo "error: expected Aeneas output missing: $gen_file" >&2
+    exit 1
+  }
+
+  # Normalize temporary snapshot path in Aeneas docstrings so extraction is
+  # byte-for-byte deterministic across machines and worktree paths.
+  python3 - "$gen_file" "$snap_src" "$rust_rel" <<'PY'
 import pathlib, sys
 gen_path, snap_abs, rust_rel = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 text = gen_path.read_text(encoding="utf-8")
@@ -112,30 +130,35 @@ text = text.replace(snap_abs, rust_rel)
 gen_path.write_text(text, encoding="utf-8")
 PY
 
-GEN_SHA="$(sha256sum "$GEN_FILE" | awk '{print $1}')"
-MANIFEST_FILE="$WORK_DIR/ScalarKernel.sha256"
-printf '%s  %s\n%s  %s\n' "$SNAP_SHA" "$RUST_REL" "$GEN_SHA" "$LEAN_REL" > "$MANIFEST_FILE"
+  local gen_sha manifest_file="$work_dir/$lean_module.sha256"
+  gen_sha="$(sha256sum "$gen_file" | awk '{print $1}')"
+  printf '%s  %s\n%s  %s\n' "$snap_sha" "$rust_rel" "$gen_sha" "$lean_rel" > "$manifest_file"
 
-check_live_unchanged() {
-  local live_sha
-  live_sha="$(sha256sum "$RUST_SRC" | awk '{print $1}')"
-  if [[ "$live_sha" != "$SNAP_SHA" ]]; then
-    echo "error: $RUST_REL changed during extraction; re-run $0 on a quiet working tree" >&2
-    exit 1
+  check_live_unchanged() {
+    local live_sha
+    live_sha="$(sha256sum "$rust_src" | awk '{print $1}')"
+    if [[ "$live_sha" != "$snap_sha" ]]; then
+      echo "error: $rust_rel changed during extraction; re-run $0 on a quiet working tree" >&2
+      exit 1
+    fi
+  }
+
+  check_live_unchanged
+
+  if [[ "$CHECK_MODE" == 1 ]]; then
+    diff -u "$lean_out" "$gen_file"
+    diff -u "$hash_out" "$manifest_file"
+    check_live_unchanged
+    echo "Aeneas extraction check passed: $lean_rel matches $rust_rel."
+  else
+    mkdir -p "$(dirname -- "$lean_out")"
+    cp "$gen_file" "$lean_out"
+    cp "$manifest_file" "$hash_out"
+    check_live_unchanged
+    echo "Extracted $lean_rel and updated $hash_rel."
   fi
 }
 
-check_live_unchanged
-
-if [[ "$CHECK_MODE" == 1 ]]; then
-  diff -u "$LEAN_OUT" "$GEN_FILE"
-  diff -u "$HASH_OUT" "$MANIFEST_FILE"
-  check_live_unchanged
-  echo "Aeneas extraction check passed: $LEAN_REL matches $RUST_REL."
-else
-  mkdir -p "$(dirname -- "$LEAN_OUT")"
-  cp "$GEN_FILE" "$LEAN_OUT"
-  cp "$MANIFEST_FILE" "$HASH_OUT"
-  check_live_unchanged
-  echo "Extracted $LEAN_REL and updated $HASH_REL."
-fi
+while IFS=$'\t' read -r crate_name rust_rel lean_module lean_rel hash_rel; do
+  extract_one "$crate_name" "$rust_rel" "$lean_module" "$lean_rel" "$hash_rel" </dev/null
+done <<<"$ROWS"

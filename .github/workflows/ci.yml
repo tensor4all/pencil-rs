@@ -200,6 +200,9 @@ jobs:
       - name: Verify workspace metadata
         run: cargo metadata --no-deps --format-version 1
 
+      - name: Check Aeneas extraction manifests
+        run: ./spec/lean/check_aeneas_manifests.sh
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 

@@ -330,7 +330,10 @@ The following remain outside the formal proof boundary:
   `partition_owner`) is mechanically extracted by Charon and Aeneas into
   `PencilSpec.Impl.ScalarKernel` and proven equivalent to `Algorithm/` and
   `Spec/` in `PencilSpec.Impl.ScalarKernelRefinement` (drift is caught by
-  `ScalarKernel.sha256` in `verify_lean.sh`). Remaining Rust modules in
+  `ScalarKernel.sha256` in `check_aeneas_manifests.sh`). CI checks manifests,
+  Aeneas banners and workflow paths; it does not re-run Charon or Aeneas, so
+  extraction authenticity rests on review of `aeneas_kernels.tsv` and a local
+  `./spec/lean/extract_aeneas.sh --check` with the pinned toolchain. Remaining Rust modules in
   `crates/pencil-array` and `crates/pencil-fft` (wrapper error mapping,
   packed exchanges, preflight/collectives, and FFT orchestration) remain
   hand-modeled in `Algorithm/` and verified by review and tests.
@@ -352,7 +355,8 @@ The following remain outside the formal proof boundary:
 
 Lean 4 (uses `leanprover/lean4:v4.36.0`, `mathlib v4.36.0`, and pinned
 `AeneasVerif/aeneas` Lean runtime without needing Charon or Aeneas binaries in
-CI; checks the canonical two-file `ScalarKernel.sha256` manifest, runs
+CI; validates the Aeneas kernel registry `aeneas_kernels.tsv`, runs
+`check_aeneas_manifests.sh` (see below), runs
 comment-aware `audit_layers.py`, builds `PencilSpec` failing on any `sorry`
 warning, runs isolated layer, namespace, discriminant-instance, manifest,
 protocol and `sorry` audit cases in `test_layer_audit.sh`, runs two-sided `Spec`-only
@@ -366,15 +370,40 @@ lake exe cache get
 ./verify_lean.sh
 ```
 
-Local regeneration and drift check after editing
-`crates/pencil-array/src/scalar_kernel.rs` (requires Charon and Aeneas binaries
-from the pinned `AeneasVerif/aeneas` release):
+### Aeneas kernel registry
+
+[`lean/aeneas_kernels.tsv`](lean/aeneas_kernels.tsv) lists every extracted
+kernel, one `crate_name<TAB>rust_rel` line each, for example
+`scalar_kernel<TAB>crates/pencil-array/src/scalar_kernel.rs`. `crate_name`
+matches `^[a-z][a-z0-9_]*$` and `rust_rel` is a `crates/.../*.rs` path. The
+Lean names follow Aeneas's file-name rule: drop each `_` and uppercase the
+first character and each character after a `_` run, so `scalar_kernel` gives
+`lean_module` `ScalarKernel`, `PencilSpec/Impl/ScalarKernel.lean`, namespace
+`PencilSpec.Impl.ScalarKernel` and manifest `PencilSpec/Impl/ScalarKernel.sha256`.
+[`lean/aeneas_registry.py`](lean/aeneas_registry.py) is the one parser for the
+registry and rejects duplicate `crate_name`, `rust_rel` or `lean_module`.
+
+`./spec/lean/check_aeneas_manifests.sh` needs no Lean toolchain and runs in the
+required `rust` CI job and in `verify_lean.sh`. It checks, in order, the
+registry schema; that each manifest equals `sha256sum <rust_rel> <lean_rel>`;
+that each registered `.lean` starts with the Aeneas banner and that every
+bannered `.lean` and every `.sha256` under `PencilSpec/` is registered; and
+that both `paths:` lists of `formal-spec.yml` contain each `rust_rel`.
+`verify_lean.sh` gives the `@[discriminant]` instance exception only to the
+registered modules and requires each one to be imported by `PencilSpec.lean`.
+
+To add a kernel, add its row, extend both `paths:` lists in
+`formal-spec.yml`, import the module from `PencilSpec.lean`, and extract it.
+Local regeneration and drift check (requires Charon `f981ec14` and Aeneas
+`b89ab1eb` binaries from the pinned `AeneasVerif/aeneas` release; `--target`
+limits the run to one registered `crate_name`):
 
 ```sh
 ./spec/lean/extract_aeneas.sh --aeneas-dir /path/to/aeneas
 ./spec/lean/extract_aeneas.sh --check --aeneas-dir /path/to/aeneas
+./spec/lean/extract_aeneas.sh --check --target scalar_kernel --aeneas-dir /path/to/aeneas
 ```
 
 CI runs `lean-proofs` in [`.github/workflows/formal-spec.yml`](../.github/workflows/formal-spec.yml)
-on changes to `spec/**`, `crates/pencil-array/src/scalar_kernel.rs`, or the
-workflow file itself, plus manual dispatch.
+on changes to `spec/**`, any registered `rust_rel`, or the workflow file
+itself, plus manual dispatch.

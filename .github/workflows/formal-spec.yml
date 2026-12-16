@@ -4,11 +4,13 @@ on:
   push:
     paths:
       - 'spec/**'
+      # Every rust_rel in spec/lean/aeneas_kernels.tsv (checked by check_aeneas_manifests.sh).
       - 'crates/pencil-array/src/scalar_kernel.rs'
       - '.github/workflows/formal-spec.yml'
   pull_request:
     paths:
       - 'spec/**'
+      # Every rust_rel in spec/lean/aeneas_kernels.tsv (checked by check_aeneas_manifests.sh).
       - 'crates/pencil-array/src/scalar_kernel.rs'
       - '.github/workflows/formal-spec.yml'
   workflow_dispatch:
