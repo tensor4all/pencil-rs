@@ -165,6 +165,9 @@ A single in-place panic describes local poisoning only. It need not return.
 | [`lean/PencilSpec/Algorithm/Reductions/R2rViaC2c.lean`](lean/PencilSpec/Algorithm/Reductions/R2rViaC2c.lean) | All 8 R2R transforms via symmetric/antisymmetric embedding + complex forward DFT |
 | [`lean/PencilSpec/Algorithm/Preflight.lean`](lean/PencilSpec/Algorithm/Preflight.lean) | Complemented MAX, fixed header and chunked descriptor agreement, and preflight flags refining `Spec.Collectives` |
 | [`lean/PencilSpec/Algorithm/Collectives.lean`](lean/PencilSpec/Algorithm/Collectives.lean) | `gather` metadata and unpack, checked signed sums (with grouping-sensitive overflow counterexample), and ordered extrema / Boolean reductions refining `Spec.Collectives` |
+| [`lean/PencilSpec/Algorithm/DistributedFftRoute.lean`](lean/PencilSpec/Algorithm/DistributedFftRoute.lean) | Route planner (`moveToFrontPerm`, `buildRouteOrdered`), identity/local/distributed transitions, the R2C and C2R real-boundary split, the folded local view, and route execution refining `Spec.DistributedFft.globalTransform` |
+| [`lean/PencilSpec/Algorithm/SpectrumValidation.lean`](lean/PencilSpec/Algorithm/SpectrumValidation.lean) | C2R endpoint layout and walk, the chunked two-pass MAX/SUM reduction and its collective trace, and acceptance refining `Spec.DistributedFft.SpectrumAccepted` |
+| [`lean/PencilSpec/Algorithm/FftCollectionProtocol/`](lean/PencilSpec/Algorithm/FftCollectionProtocol/) | Header and descriptor words, single-run transactions, the collection protocol, its refinement of `Spec.DistributedFft`, progress, and nine mutations |
 
 ### Array operation refinements
 
@@ -277,6 +280,50 @@ reachable state and the specification rejects the result. The fifth, drop
 treated as close, is a fact about the specification alone. The three
 positive witnesses cover a scan reset that allows a retry, a reset failure in
 `finish_operation` that poisons, and a `NotFound` read that allows a retry.
+### Distributed FFT refinements
+
+`Algorithm.DistributedFftRoute` follows `build_route_ordered`. Each stage
+replaces the decomposed slot of its axis with the previous axis, and moves the
+axis to the front of the permutation when requested. A transition is the
+identity, a local transpose on the same box or an exact `DecompChange`, and
+the last two reuse the existing transpose refinements. For R2C the only
+real-data redistribution is the first transition. For C2R the real output
+copies the last complex layout. `executeRoute_refines_distributedFft` shows
+that running one 1-D transform per route axis, in reverse for the inverse,
+equals `globalTransform` for every transform family. Values are logical
+fields here. Each stage uses the Spec 1-D operator with its own scale, which
+follows the `stage_options` comment rather than the tenferro source. The
+storage form of `DistributedFftPreservesGlobal` is not proved.
+
+`Algorithm.SpectrumValidation` counts each owned constrained endpoint once
+per transverse coordinate and batch in each of the MAX and SUM passes. The
+reduction runs `2 * ceil(B / 1024) + 1` collectives on every rank, including a
+rank with an empty shard. Acceptance matches `SpectrumAccepted` for the
+global plane statistics. Values are exact reals with explicit finite flags,
+so IEEE rounding and overflow of scaled sums are not modeled.
+
+`Algorithm.FftCollectionProtocol` connects the five-word header to
+`Preflight.agreeHeader_complement_iff` and proves that the packed operation
+word, the collection counts and the descriptor fix what the ranks compare.
+A single run satisfies `RunContract` on every rank with one shared outcome.
+While a call is in flight the caller sees the old carrier, and the final
+state is published once. The collection machine refines `collectionSystem`
+with the exact per-rank error labels. Under weak fairness it completes or
+aborts. Collectives run in lock step, and each call's faults are inputs fixed
+when the call begins. The route is reduced to one committing stage, then
+transition and stage pairs, then the C2R check and the final write. Preflight
+uses the Spec order of checks. The C2R verdict is an agreed input that
+`SpectrumValidation` justifies separately. Reusing a poisoned workspace in
+place is a caller obligation.
+
+`ProtocolClaims.Fft` restates the word lemmas, the single-run contract, the
+collection refinement, the safety and progress bundle, and the nine
+mutations: execution before every preflight, skipped inner agreement (single
+run and collection), a generic member callback without agreement, recovery
+after a panic, the wrong variant for a descriptor mismatch, an early carrier
+commit, an invalid spectrum that publishes the destination, reuse of an
+unusable workspace, and a failure that changes later members. Each runs from
+a reachable state and the specification rejects the result.
 
 ### Protocol proofs
 
