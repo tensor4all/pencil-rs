@@ -54,3 +54,5 @@ import PencilSpec.Impl.LayoutKernel
 import PencilSpec.Impl.LayoutKernelRefinement
 import PencilSpec.Impl.FftRouteKernel
 import PencilSpec.Impl.FftRouteKernelRefinement
+import PencilSpec.Impl.SchemaKernel
+import PencilSpec.Impl.SchemaKernelRefinement

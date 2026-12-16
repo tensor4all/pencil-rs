@@ -135,6 +135,8 @@ mod options;
 #[cfg(feature = "mpi")]
 mod raw;
 mod scalar_code_kernel;
+#[cfg(any(feature = "mpi", feature = "hdf5"))]
+mod schema_kernel;
 #[cfg(feature = "hdf5")]
 mod serial_hdf5;
 #[cfg(feature = "mpi")]
@@ -327,21 +329,12 @@ pub enum NamedIoError {
     Io(#[from] IoError),
 }
 
-/// The on-file format version used by both backends.
 #[cfg(any(feature = "mpi", feature = "hdf5"))]
-const FORMAT_VERSION: u64 = 4;
+use schema_kernel::{COMMIT_MARKER, FORMAT_VERSION, INCOMPLETE_MARKER};
 
 /// The I/O protocol namespace; array and FFT operation namespaces are unrelated.
 #[cfg(feature = "mpi")]
 const IO_NAMESPACE: u64 = 0x494f_0000;
-
-/// Commit marker written only after payload and flush success.
-#[cfg(any(feature = "mpi", feature = "hdf5"))]
-const COMMIT_MARKER: u64 = 0x434f_4d4d_4954_5445;
-
-/// Initial marker value.  It is deliberately not accepted by readers.
-#[cfg(any(feature = "mpi", feature = "hdf5"))]
-const INCOMPLETE_MARKER: u64 = 0x494e_434f_4d50_4c45;
 
 /// Maximum descriptor/header size accepted before any file-controlled allocation.
 #[cfg(feature = "mpi")]
@@ -353,6 +346,9 @@ const MAX_DESCRIPTOR_BYTES: usize = 64 * 1024;
 
 #[cfg(any(feature = "mpi", feature = "hdf5"))]
 pub(crate) use format_kernel::MAX_PROTOCOL_RANK;
+// Each standalone kernel keeps its own copy of the limit; they must agree.
+#[cfg(any(feature = "mpi", feature = "hdf5"))]
+const _: () = assert!(MAX_PROTOCOL_RANK == schema_kernel::MAX_PROTOCOL_RANK);
 
 #[cfg(feature = "mpi")]
 pub(crate) const MAX_NAME: usize = 1024;
