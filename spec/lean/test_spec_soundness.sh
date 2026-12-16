@@ -1739,7 +1739,7 @@ theorem execution_prefix :
     ¬ FailureAt calls 1 batch afterFailure (fun _ => .peerExecution 1) := by
   refine ⟨.fail canRun ⟨⟨0, .stage, rfl⟩, ?_⟩, ?_, ?_, ?_⟩
   · intro r
-    refine ⟨?_, .inr ⟨rfl, .inr (.inl ⟨rfl, workspace_reuse.1⟩)⟩, ?_⟩
+    refine ⟨?_, .inr (.inl ⟨rfl, .inr (.inl ⟨rfl, workspace_reuse.1⟩)⟩), ?_⟩
     · intro j hj
       have eq : j = 0 := Fin.ext (by change j.val < 1 at hj; omega)
       subst j; exact ⟨rfl, by intro h; cases h⟩
@@ -1749,6 +1749,70 @@ theorem execution_prefix :
   · intro h; exact absurd (h.2 0 |>.1 0 (by decide)).1 (by decide)
   · intro h; exact absurd ((h.2 0).2.2 2 (by decide)) (by decide)
   · rintro ⟨⟨_, _, eq⟩, _⟩; cases eq
+
+private def ipCalls : PencilSpec.Spec.DistributedFft.Collection 2 3 ℕ := { calls with run := ip }
+private def ipDone : Batch 2 3 ℕ :=
+  ⟨fun _ i => if i = 0 then { doneMember with carrier := .active .inverse } else initialMember,
+    fun _ => workspace⟩
+private def oopDone : Batch 2 3 ℕ :=
+  ⟨fun _ i => if i = 0 then doneMember else initialMember, fun _ => workspace⟩
+private def written (b : Batch 2 3 ℕ) : Batch 2 3 ℕ :=
+  { b with member := fun r i => if i = 1 then doneMember else b.member r i }
+private def unready : Fin 2 → CollectionError := fun _ => .member 1 .otherPreflight
+
+/-- #358: member 1 fails before its transaction, on every rank, after member 0
+committed. In place the carriers stay active. Changing member 1 or naming a
+preflight error other than `otherPreflight` is still rejected. -/
+theorem member_before_transaction :
+    CollectionStep ipCalls (.fail 1) (.rejected unready) (.running batch) (.returned ipDone) ∧
+    CollectionStep calls (.fail 1) (.rejected unready) (.running batch) (.returned oopDone) ∧
+    ¬ FailureAt ipCalls 1 batch (written ipDone) unready ∧
+    ¬ FailureAt calls 1 batch (written oopDone) unready ∧
+    ¬ FailureAt ipCalls 1 batch ipDone (fun _ => .member 1 .workspaceMismatch) := by
+  have head (c : PencilSpec.Spec.DistributedFft.Collection 2 3 ℕ) (after : Batch 2 3 ℕ)
+      (done : ∀ r, after.member r 0 = Completed c.run initialMember 10)
+      (kinds : ∀ r i, c.kinds r i = .sameType) (expected : ∀ r i, c.expected r i = 10) (r) :
+      ∀ i < (1 : Fin 3), after.member r i = Completed c.run (batch.member r i) (c.expected r i) ∧
+        c.kinds r i ≠ .complexToReal false := by
+    intro i hi
+    have eq : i = 0 := Fin.ext (by change i.val < 1 at hi; omega)
+    subst i
+    rw [kinds, expected]
+    exact ⟨done r, by intro h; cases h⟩
+  have tail (after : Batch 2 3 ℕ) (r) (same : after.member r 2 = initialMember) :
+      ∀ i > (1 : Fin 3), after.member r i = batch.member r i := by
+    intro i hi
+    have eq : i = 2 := Fin.ext (by change 1 < i.val at hi; change _ = 2; omega)
+    subst i; exact same
+  have canRunIp : Prepared ipCalls batch := by
+    refine ⟨?_, fun _ => rfl, fun _ _ => ?_⟩
+    · simp [entryError, ipCalls, calls, headers, ip, oop, overlapUnsupported]
+    · rfl
+  refine ⟨.fail canRunIp ⟨⟨0, _, rfl⟩, fun r => ⟨head ipCalls ipDone (fun _ => rfl)
+      (fun _ _ => rfl) (fun _ _ => rfl) r, .inr (.inr ⟨_, rfl, rfl, .inr rfl, rfl⟩),
+      tail ipDone r rfl⟩⟩,
+    .fail canRun ⟨⟨0, _, rfl⟩, fun r => ⟨head calls oopDone (fun _ => rfl)
+      (fun _ _ => rfl) (fun _ _ => rfl) r, .inr (.inr ⟨_, rfl, rfl, .inr rfl, rfl⟩),
+      tail oopDone r rfl⟩⟩, ?_, ?_, ?_⟩
+  · intro h
+    rcases (h.2 0).2.1 with ⟨-, -, rc⟩ | ⟨op, -⟩ | ⟨-, -, -, -, same⟩
+    · exact absurd rc.2.2.2.2.2.2.2.1 (by decide)
+    · exact absurd op (by decide)
+    · exact absurd (congrArg Prod.fst same) (by decide)
+  · intro h
+    rcases (h.2 0).2.1 with ⟨ip, -⟩ | ⟨-, ⟨e, -⟩ | ⟨e, -⟩ | ⟨e, -⟩⟩ | ⟨-, -, -, -, same⟩
+    · exact absurd ip (by decide)
+    · exact absurd e (by decide)
+    · exact absurd e (by decide)
+    · exact absurd e (by decide)
+    · exact absurd (congrArg Prod.fst same) (by decide)
+  · intro h
+    rcases (h.2 0).2.1 with ⟨-, -, rc⟩ | ⟨op, -⟩ | ⟨e, he, -, err, -⟩
+    · exact absurd rc.2.2.2.2.2.2.2.1 (by decide)
+    · exact absurd op (by decide)
+    · obtain ⟨-, rfl⟩ := CollectionError.member.inj he
+      revert err
+      decide
 
 end Distributed
 
@@ -1805,7 +1869,8 @@ open Lean in
     ``rank_failures, ``owner_rejection, ``preflight_order, ``misplaced_real_axis,
     ``invalid_spectrum, ``endpoint_planes,
     ``count_rejection, ``single_spectrum, ``entry_precedence,
-    ``collection_dc, ``canRun, ``member_panic, ``member_preflight, ``execution_prefix
+    ``collection_dc, ``canRun, ``member_panic, ``member_preflight, ``execution_prefix,
+    ``member_before_transaction
   ]
   for n in names do
     if !env.contains n then

@@ -132,7 +132,7 @@ runs the forward real transform.
 | `*_with_engine`, overlap and timing | `EngineAgreement` requires serial CPU engines with equal providers, FFTW planning modes and thread counts. Overlap requires out-of-place point-to-point execution. `TimingContract` uses each rank's own measurements only on success. |
 | Endpoint checks | `ExecutionFor` checks DC and even-length Nyquist planes separately per batch after the normalized transverse inverse. Runtime finiteness and tolerance inputs are explicit. `InvalidSpectrum` preserves the destination and permits scratch reuse. |
 | Workspaces and in-place carriers | `RunContract` preserves every resource on preflight rejection. An ordinary out-of-place stage error may change the destination. An overlap panic invalidates the workspace. Only same-type plans support in-place runs. Failure during execution poisons the carrier on every rank. |
-| Collections | `entryError` checks header, independent counts, emptiness, descriptor and overlap before `FirstRejected` selects a member. `FailureAt` keeps the completed prefix, applies the single-member contract at the failing index and preserves the untouched suffix. A member panic reaches terminal `aborted`. |
+| Collections | `entryError` checks header, independent counts, emptiness, descriptor and overlap before `FirstRejected` selects a member. `FailureAt` keeps the completed prefix, applies the single-member contract at the failing index and preserves the untouched suffix. A member can also fail before its transaction starts, in place or out of place, with its carrier, destination and workspace unchanged; in a `Prepared` batch its error is `otherPreflight` (`prepared_member_preflightErr`). A member panic reaches terminal `aborted`. |
 
 The route specifies legal layouts, not the planner's exact choice. Resource
 checks treat payloads as opaque values and take expected results as inputs.
@@ -167,7 +167,7 @@ A single in-place panic describes local poisoning only. It need not return.
 | [`lean/PencilSpec/Algorithm/Collectives.lean`](lean/PencilSpec/Algorithm/Collectives.lean) | `gather` metadata and unpack, checked signed sums (with grouping-sensitive overflow counterexample), and ordered extrema / Boolean reductions refining `Spec.Collectives` |
 | [`lean/PencilSpec/Algorithm/DistributedFftRoute.lean`](lean/PencilSpec/Algorithm/DistributedFftRoute.lean) | Route planner (`moveToFrontPerm`, `buildRouteOrdered`), identity/local/distributed transitions, the R2C and C2R real-boundary split, the folded local view, and route execution refining `Spec.DistributedFft.globalTransform` |
 | [`lean/PencilSpec/Algorithm/SpectrumValidation.lean`](lean/PencilSpec/Algorithm/SpectrumValidation.lean) | C2R endpoint layout and walk, the chunked two-pass MAX/SUM reduction and its collective trace, and acceptance refining `Spec.DistributedFft.SpectrumAccepted` |
-| [`lean/PencilSpec/Algorithm/FftCollectionProtocol/`](lean/PencilSpec/Algorithm/FftCollectionProtocol/) | Header and descriptor words, single-run transactions, the collection protocol, its refinement of `Spec.DistributedFft`, progress, and nine mutations |
+| [`lean/PencilSpec/Algorithm/FftCollectionProtocol/`](lean/PencilSpec/Algorithm/FftCollectionProtocol/) | Header and descriptor words, single-run transactions, the collection protocol, its refinement of `Spec.DistributedFft`, progress, and ten mutations |
 
 ### Array operation refinements
 
@@ -197,7 +197,7 @@ modeled. This module adds four positive witnesses (a three-cycle with duplicate
 coordinates, invalid commit and recovery, mixed infinity and NaN, and infinite
 `hypot` with finite components), one reachable tail counterexample and a
 witness distinguishing stage-error activation from a complete overwrite.
-The separate Spec-only suite has 125 checks.
+The separate Spec-only suite has 126 checks.
 
 ### I/O format refinements
 
@@ -225,7 +225,7 @@ Ten concrete checks cover a 64-bit prefix overflow, a permutation round-trip,
 empty-rank bounds, permutation limits, scalar table lookups, v4 retirement,
 named retired widths, collection ordering, limit scope and below-limit
 acceptance. A separate theorem rejects empty collections before key checks.
-The 125 Spec-only checks are unchanged.
+The 126 Spec-only checks are unchanged.
 
 ### I/O session refinements
 
@@ -342,9 +342,12 @@ Limits of the protocol model:
   reported when several checks fail at once. `DescriptorAgrees` is word-list
   equality. The C2R verdict is an agreed input that `SpectrumValidation`
   justifies separately.
-- A member's inner descriptor re-agreement is not modeled. In Rust an
-  allocation failure there returns before the carrier is poisoned, which the
-  Spec's in-place `FailedMember` rejects (#358).
+- A member's inner `begin_run` re-agreement is modeled only by each rank's
+  allocation result (`Setup.reagreed`). Any failure is agreed, so every rank
+  reports `.member k .otherPreflight`, the specification's name for Rust's
+  `PreparationFailed`, with member `k` and the workspace unchanged (#358). A
+  descriptor mismatch at that point is excluded because entry already agreed
+  the descriptor.
 - An out-of-place local panic outside an overlapped transition is not a panic
   source. The `written` flag is unconstrained because the Spec allows any
   destination after an out-of-place stage error.
@@ -353,13 +356,15 @@ Limits of the protocol model:
 
 `ProtocolClaims.Fft` restates the word lemmas, the single-run contract and
 ordering theorems, the collection refinement, the safety and progress bundle,
-and the nine mutations: execution before every preflight, skipped inner
+and the ten mutations: execution before every preflight, skipped inner
 agreement (single run and collection), a generic member callback without
 agreement, recovery after a panic, the wrong variant for a descriptor
 mismatch, an early carrier commit, an invalid spectrum that publishes the
-destination, reuse of an unusable workspace, and a failure that changes later
-members. Each runs from a reachable state and the specification rejects the
-result.
+destination, reuse of an unusable workspace, a failure that changes later
+members, and a rank-local readiness in a member's re-agreement. Each runs from
+a reachable state and the specification rejects the result. The witness
+`w_reagree_failure` reaches an in-place re-agreement failure with every
+carrier still active, and the specification accepts that step.
 
 ### Protocol proofs
 

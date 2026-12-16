@@ -1001,6 +1001,9 @@ structure Setup (n m : ℕ) (α : Type) [NeZero n] where
   transitions : ℕ
   faults : Fin m → Faults n α
   expected : Fin n → Fin m → α
+  /-- Whether a rank's allocation succeeds when member `k`'s inner `begin_run`
+  re-agrees the descriptor (`collective_descriptor_ref`, `distributed.rs:745-790`). -/
+  reagreed : Fin m → Fin n → Bool
 
 namespace Setup
 variable [NeZero n] (s : Setup n m α)
@@ -1072,17 +1075,25 @@ inductive Move : Label n m → Machine n m α → Machine n m α → Prop where
       (bad : memberResult i true (fun r => s.pre b r ⟨i, h⟩) = some errors) :
       Move (.step .enter (.rejected errors)) (.checking b i) (.returned b (.rejected errors))
   | begin {b} : Move (.step .enter .accepted) (.checking b m) (.executing b b 0)
-  | member {b0 b k out failure y next} (h : k < m)
+  | member {b0 b k out failure y next} (h : k < m) (agreed : ∀ r, s.reagreed ⟨k, h⟩ r = true)
       (ran : (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work = .done out failure y next)
       (ok : memberResult k false (Reply.results (.done out failure y next)) = none) :
       Move .internal (.executing b0 b k) (.executing b0 (b.update ⟨k, h⟩ y next) (k + 1))
-  | fail {b0 b k out failure y next errors} (h : k < m)
+  | fail {b0 b k out failure y next errors} (h : k < m) (agreed : ∀ r, s.reagreed ⟨k, h⟩ r = true)
       (ran : (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work = .done out failure y next)
       (calm : out ≠ .oopOverlapPanic)
       (bad : memberResult k false (Reply.results (.done out failure y next)) = some errors) :
       Move (.step (.fail ⟨k, h⟩) (.rejected errors)) (.executing b0 b k)
         (.returned (b.update ⟨k, h⟩ y next) (.rejected errors))
-  | panic {b0 b k} (h : k < m)
+  /-- Member `k`'s inner `begin_run` re-agrees the descriptor before the run's
+  preflight and before an in-place carrier is poisoned (`unified.rs:1620-1635`,
+  `same_type.rs:520-533`). `collective_valid` agrees one rank's allocation
+  failure, so every rank hands `PreparationFailed` (`otherPreflight`) to
+  `member_result` with its arrays and workspace untouched. -/
+  | unready {b0 b k errors} (h : k < m) (bad : ¬ ∀ r, s.reagreed ⟨k, h⟩ r = true)
+      (label : memberResult k false (fun _ => some .otherPreflight) = some errors) :
+      Move (.step (.fail ⟨k, h⟩) (.rejected errors)) (.executing b0 b k) (.returned b (.rejected errors))
+  | panic {b0 b k} (h : k < m) (agreed : ∀ r, s.reagreed ⟨k, h⟩ r = true)
       (ran : (∃ o, (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work = .unwound o) ∨
         ∃ failure y next, (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work =
           .done .oopOverlapPanic failure y next) :
