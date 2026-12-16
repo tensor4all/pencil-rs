@@ -11,6 +11,7 @@ use pencil_array::{Pencil, PencilArrayView, PencilArrayViewMut, SpatialAxis};
 
 use crate::format::{IoElement, ReadTarget, element_count, pack_view};
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
+use crate::schema_kernel::{CommitStateKernel, WriterGridError, same_extents};
 use crate::{
     COMMIT_MARKER, DatasetInfo, FORMAT_VERSION, INCOMPLETE_MARKER, IO_NAMESPACE, IoError,
     MAX_DESCRIPTOR_BYTES, MAX_HEADER_BYTES, MAX_PROTOCOL_RANK, OP_READ_MPI, OP_WRITE_MPI,
@@ -1929,17 +1930,15 @@ impl V1Fields {
         if get_u64(prefix, 8) != FORMAT_VERSION {
             return Err(Invalid("version"));
         }
-        match get_u64(prefix, COMMIT_OFFSET as usize) {
-            COMMIT_MARKER => Ok(()),
-            INCOMPLETE_MARKER => Err(Incomplete),
-            _ => Err(Invalid("commit marker")),
+        match crate::schema_kernel::commit_state(get_u64(prefix, COMMIT_OFFSET as usize)) {
+            CommitStateKernel::Complete => Ok(()),
+            CommitStateKernel::Incomplete => Err(Incomplete),
+            CommitStateKernel::Invalid => Err(Invalid("commit marker")),
         }
     }
 
     pub(crate) fn metadata_rank_is_bounded(&self) -> bool {
-        self.n
-            .checked_add(self.extra_rank)
-            .is_some_and(|rank| rank <= MAX_PROTOCOL_RANK as u64)
+        crate::schema_kernel::combined_rank_in_range(self.n, self.extra_rank)
     }
 
     pub(crate) fn expected_header_len(&self) -> Result<u64, V1HeaderDefect> {
@@ -2031,25 +2030,11 @@ fn check_payload_tail(
         .ok_or(PayloadTail)
 }
 
-fn same_extents(stored: &[u64], expected: &[usize]) -> bool {
-    stored.len() == expected.len()
-        && stored
-            .iter()
-            .zip(expected)
-            .all(|(&stored, &expected)| stored == expected as u64)
-}
-
 fn check_writer_grid(writer_grid: &[u64], global_len: usize) -> Result<(), V1HeaderDefect> {
-    if writer_grid
-        .iter()
-        .try_fold(1u64, |product, &extent| product.checked_mul(extent))
-        .is_none()
-    {
-        return Err(WriterGridOverflow);
-    }
-    (valid_extents(writer_grid) && writer_grid.len() <= global_len)
-        .then_some(())
-        .ok_or(Invalid("header metadata"))
+    crate::schema_kernel::check_writer_grid(writer_grid, global_len).map_err(|err| match err {
+        WriterGridError::Overflow => WriterGridOverflow,
+        WriterGridError::Invalid => Invalid("header metadata"),
+    })
 }
 
 fn check_payload(
@@ -2153,10 +2138,6 @@ fn get_u64(bytes: &[u8], offset: usize) -> u64 {
 
 pub(crate) fn valid_dimensions(values: &[u64]) -> bool {
     crate::format_kernel::valid_shape(values)
-}
-
-pub(crate) fn valid_extents(values: &[u64]) -> bool {
-    valid_dimensions(values) && values.iter().copied().all(|value| value > 0)
 }
 
 pub(crate) fn is_permutation(values: &[u64], n: usize) -> bool {

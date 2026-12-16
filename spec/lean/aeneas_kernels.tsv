@@ -5,3 +5,4 @@ format_kernel	crates/pencil-io/src/format_kernel.rs
 index_decode_kernel	crates/pencil-io/src/index_decode_kernel.rs
 layout_kernel	crates/pencil-array/src/layout_kernel.rs
 fft_route_kernel	crates/pencil-fft/src/route_kernel.rs
+schema_kernel	crates/pencil-io/src/schema_kernel.rs

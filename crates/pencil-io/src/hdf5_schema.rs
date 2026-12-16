@@ -8,7 +8,8 @@ use std::ffi::CStr;
 
 use hdf5_metno_sys::h5i::hid_t;
 
-use crate::{COMMIT_MARKER, FORMAT_VERSION, INCOMPLETE_MARKER, MAX_PROTOCOL_RANK};
+use crate::schema_kernel::{CommitStateKernel, commit_state};
+use crate::{FORMAT_VERSION, INCOMPLETE_MARKER, MAX_PROTOCOL_RANK};
 
 pub(crate) const ATTR_VERSION: &CStr = c"pencil_io_version";
 pub(crate) const ATTR_COMMIT: &CStr = c"pencil_io_commit";
@@ -162,7 +163,7 @@ impl<'a> Metadata<'a> {
             Slot::None => true,
             Slot::Scalar(expected) => read.iter().copied().eq(std::iter::once(*expected)),
             Slot::Values(expected) => read.iter().copied().eq(expected.iter().copied()),
-            Slot::Shape(expected) => read.iter().copied().eq(expected.iter().map(|&v| v as u64)),
+            Slot::Shape(expected) => crate::schema_kernel::same_extents(read, expected),
         }
     }
 }
@@ -193,44 +194,13 @@ pub(crate) fn scalar_spec(code: u64) -> Option<ScalarSpec> {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CommitState {
-    Complete,
-    Incomplete,
-    Invalid,
-}
-
-pub(crate) fn commit_state(value: u64) -> CommitState {
-    match value {
-        COMMIT_MARKER => CommitState::Complete,
-        INCOMPLETE_MARKER => CommitState::Incomplete,
-        _ => CommitState::Invalid,
-    }
-}
-
-pub(crate) fn rank_in_range(rank: u64) -> bool {
-    rank <= MAX_PROTOCOL_RANK as u64
-}
-
-pub(crate) fn combined_rank_in_range(rank: u64, extra_rank: u64) -> bool {
-    rank.checked_add(extra_rank).is_some_and(rank_in_range)
-}
-
-/// Checks a bounded positive writer process grid.
-pub(crate) fn valid_writer_grid(grid: &[u64], spatial_rank: usize) -> bool {
-    !grid.is_empty()
-        && grid.len() <= spatial_rank
-        && grid.iter().all(|&value| value > 0)
-        && crate::format_kernel::valid_shape(grid)
-}
-
 /// Writer provenance: a bounded positive grid and an axis permutation.
 pub(crate) fn valid_writer_provenance(
     grid: &[u64],
     permutation: &[u64],
     spatial_rank: usize,
 ) -> bool {
-    valid_writer_grid(grid, spatial_rank)
+    crate::schema_kernel::check_writer_grid(grid, spatial_rank).is_ok()
         && crate::format_kernel::is_permutation(permutation, spatial_rank)
 }
 
@@ -279,9 +249,9 @@ pub(crate) fn metadata_acceptance(
 ) -> Result<(), MetadataIssue> {
     if let Some(value) = commit {
         match commit_state(value) {
-            CommitState::Complete => {}
-            CommitState::Incomplete => return Err(MetadataIssue::Incomplete),
-            CommitState::Invalid => return Err(MetadataIssue::InvalidCommit),
+            CommitStateKernel::Complete => {}
+            CommitStateKernel::Incomplete => return Err(MetadataIssue::Incomplete),
+            CommitStateKernel::Invalid => return Err(MetadataIssue::InvalidCommit),
         }
     }
     let Some(shape) = shape else {
@@ -303,9 +273,10 @@ pub(crate) fn metadata_acceptance(
             .is_some();
     let rule_ok = crate::format_kernel::valid_shape(shape.global)
         && match shape.rule {
-            ShapeRule::Bytes => {
-                combined_rank_in_range(shape.global.len() as u64, shape.extra.len() as u64)
-            }
+            ShapeRule::Bytes => crate::schema_kernel::combined_rank_in_range(
+                shape.global.len() as u64,
+                shape.extra.len() as u64,
+            ),
             ShapeRule::Expected | ShapeRule::Global | ShapeRule::BytesFromWidth => true,
         };
     if !bytes_ok

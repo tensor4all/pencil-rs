@@ -15,14 +15,14 @@ use crate::ffi;
 use crate::ffi::hdf5 as native;
 use crate::format::{IoElement, ReadTarget, pack_view};
 use crate::hdf5_schema::{
-    ATTR_COMMIT, Attribute, Metadata, MetadataIssue, ShapeMetadata, ShapeRule,
-    combined_rank_in_range, metadata_acceptance, rank_in_range,
+    ATTR_COMMIT, Attribute, Metadata, MetadataIssue, ShapeMetadata, ShapeRule, metadata_acceptance,
 };
 use crate::mpi_io::{
     CommGuard, abort_unrecoverable, agree_phase, close_agreed, collective_state,
     descriptor_agreement, duplicate_comm, first_error2, post_marker_cleanup, post_read_cleanup,
     try_u64_values,
 };
+use crate::schema_kernel::{combined_rank_in_range, rank_in_range};
 use crate::{
     COMMIT_MARKER, IoError, MAX_NAME, MAX_PROTOCOL_RANK, NamedIoError, OP_APPEND_HDF5_NAMED,
     OP_READ_HDF5, OP_READ_HDF5_NAMED, OP_WRITE_HDF5, OP_WRITE_HDF5_NAMED, valid_name_bytes,

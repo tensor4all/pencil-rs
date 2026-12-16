@@ -411,6 +411,8 @@ and includes the second call after a mixed header rejection.
 | [`lean/PencilSpec/Impl/LayoutKernelRefinement.lean`](lean/PencilSpec/Impl/LayoutKernelRefinement.lean) | Panic-freedom, exact `Ok` values and `Err` variants, and mutable-slice post-states of the six layout kernels, refined into `Algorithm.ArrayLayout.colMajorOffset`, `Algorithm.ArrayOps` (`extraStrides`, `validateExtents`, `broadcastLinearRust`, `advanceMemoryIndices`) and the zero-stride `Algorithm.RegionWalk.advanceOuter` |
 | [`lean/PencilSpec/Impl/FftRouteKernel.lean`](lean/PencilSpec/Impl/FftRouteKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-fft/src/route_kernel.rs`](../crates/pencil-fft/src/route_kernel.rs) (axis resolution, `half_spectrum_len`, `operation_word`, `move_to_front_perm`, `route_step_decomp`, `fold_dims`/`fold_strides`/`fold_len`, endpoint chunks, `parse_boundary_endpoint_layout`); guarded by [`FftRouteKernel.sha256`](lean/PencilSpec/Impl/FftRouteKernel.sha256) |
 | [`lean/PencilSpec/Impl/FftRouteKernelRefinement.lean`](lean/PencilSpec/Impl/FftRouteKernelRefinement.lean) | Panic-freedom on 32- and 64-bit `usize`, exact `Ok`/`Err` results and slice post-states, and refinement into `Spec.FftApi` (`resolveAxis`, `resolveAxes`, `halfSpectrumLen`), `Algorithm.DistributedFftRoute` (`moveToFrontPerm`, `routeStep`, `foldDims`), `Algorithm.SpectrumValidation` (`parseBoundaryEndpointLayout`, `chunkBatches`), `Algorithm.Preflight.chunkCount` and `Algorithm.FftCollectionProtocol.Model.operationWord` |
+| [`lean/PencilSpec/Impl/SchemaKernel.lean`](lean/PencilSpec/Impl/SchemaKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-io/src/schema_kernel.rs`](../crates/pencil-io/src/schema_kernel.rs) (`commit_state`, `rank_in_range`, `combined_rank_in_range`, `same_extents`, `check_writer_grid`, `native_axis_slot`); guarded by [`SchemaKernel.sha256`](lean/PencilSpec/Impl/SchemaKernel.sha256) |
+| [`lean/PencilSpec/Impl/SchemaKernelRefinement.lean`](lean/PencilSpec/Impl/SchemaKernelRefinement.lean) | Panic-freedom on 32- and 64-bit `usize` and exact results of the six schema kernels: the commit-marker partition against `Spec.IoPersistence.CommitContract`, the combined rank bound, extent equality, the MPI v1 `Overflow`/`Invalid` and HDF5 writer-grid rules (`Algorithm.IoFormat.checkedPrefix`, `ZeroFirstCheckedProductSpec`), and the reversed logical-axis bijection behind `Algorithm.IoFormat.mpiSubarrayDims` and HDF5 dataspaces |
 
 ## Trust Boundaries and Unverified Assumptions
 
@@ -441,7 +443,9 @@ The following remain outside the formal proof boundary:
   hand-modeled in `Algorithm/` and verified by review and tests.
 - **`pencil-io` format kernels**: `scalar_code_kernel.rs`, `format_kernel.rs` and
   `index_decode_kernel.rs` are extracted the same way and refined in
-  `PencilSpec.Impl.FormatKernelRefinement`. The `pencil-io` wrappers that map
+  `PencilSpec.Impl.FormatKernelRefinement`; `schema_kernel.rs` (commit marker,
+  rank bounds, extents, writer grid, reversed axes) is refined in
+  `PencilSpec.Impl.SchemaKernelRefinement`. The `pencil-io` wrappers that map
   kernel errors to `IoError`, and the MPI and HDF5 calls around them, remain
   covered by review and tests.
 - **`pencil-fft` route kernel**: `route_kernel.rs` is extracted the same way and

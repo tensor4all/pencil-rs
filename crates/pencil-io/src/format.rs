@@ -264,25 +264,29 @@ pub(crate) struct NativeAxis<T> {
 /// The in-memory payload is column-major, so logical axis 0 varies fastest,
 /// while MPI subarrays and HDF5 dataspaces list the fastest axis last. Every
 /// backend therefore describes the same payload by walking the reversed
-/// logical axes; this is the one place that rule lives, and each caller only
-/// converts `extent` to `c_int`/`hsize_t`.
+/// logical axes; `schema_kernel::native_axis_slot` is the one place that rule
+/// lives, and each caller only converts `extent` to `c_int`/`hsize_t`.
 #[cfg(any(feature = "mpi", feature = "hdf5"))]
 pub(crate) fn native_axes<'a, T: Copy + 'a>(
     global: &'a [T],
     extra: &'a [T],
 ) -> impl Iterator<Item = NativeAxis<T>> + 'a {
-    let spatial = global.len();
-    (0..spatial + extra.len())
-        .rev()
-        .map(move |index| NativeAxis {
-            extent: if index < spatial {
-                global[index]
-            } else {
-                extra[index - spatial]
+    use crate::schema_kernel::{NativeAxisSlot, native_axis_slot};
+    (0..global.len() + extra.len()).map(move |native_pos| {
+        match native_axis_slot(global.len(), extra.len(), native_pos) {
+            Some(NativeAxisSlot::Spatial { axis }) => NativeAxis {
+                extent: global[axis],
+                #[cfg(feature = "mpi")]
+                spatial: Some(axis),
             },
-            #[cfg(feature = "mpi")]
-            spatial: (index < spatial).then_some(index),
-        })
+            Some(NativeAxisSlot::Extra { axis }) => NativeAxis {
+                extent: extra[axis],
+                #[cfg(feature = "mpi")]
+                spatial: None,
+            },
+            None => unreachable!("native position is below the total rank of two slices"),
+        }
+    })
 }
 
 #[cfg(feature = "mpi")]

@@ -946,10 +946,12 @@ fn extra_axis_reversal_is_shared() {
     const TREE: &str = include_str!("../src/hdf5_io/session/tree.rs");
     const CATALOG: &str = include_str!("../src/catalog.rs");
     const FORMAT: &str = include_str!("../src/format.rs");
+    const KERNEL: &str = include_str!("../src/schema_kernel.rs");
 
     // #175: the MPI subarray, parallel HDF5 dataspace, serial HDF5 dataspace,
     // catalog and session catalog order the logical axes through the same
-    // helper instead of each reversing the extra axes themselves.
+    // helper instead of each reversing the extra axes themselves. The helper
+    // delegates the reversal to the extracted schema kernel (#354).
     for (file, src) in [
         ("mpi_io.rs", MPI),
         ("hdf5_io.rs", HDF5),
@@ -966,8 +968,13 @@ fn extra_axis_reversal_is_shared() {
         }
     }
     assert!(
-        FORMAT.contains("rev()"),
-        "format.rs must own the reversed logical-axis order"
+        KERNEL.contains("pub fn native_axis_slot("),
+        "schema_kernel.rs must own the reversed logical-axis mapping"
+    );
+    let native_axes = without_line_comments(item(&top_level_fns(FORMAT), "native_axes"));
+    assert!(
+        native_axes.contains("native_axis_slot(") && !native_axes.contains("rev()"),
+        "format.rs::native_axes must delegate the reversal to native_axis_slot"
     );
 }
 
