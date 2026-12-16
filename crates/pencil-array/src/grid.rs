@@ -1,6 +1,6 @@
 use std::{iter::FusedIterator, ops::Range};
 
-use crate::{LocalGridError, Pencil};
+use crate::{LocalGridError, Pencil, layout_kernel};
 
 /// Borrowed global coordinate axes for one pencil's local spatial domain.
 ///
@@ -120,6 +120,8 @@ pub struct LocalGridIter<'a, C, const N: usize> {
 impl<'a, C, const N: usize> Iterator for LocalGridIter<'a, C, N> {
     type Item = [&'a C; N];
 
+    // Without the hint LLVM can outline `next` once the kernel step is inlined, a call per item.
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 {
             return None;
@@ -150,14 +152,14 @@ impl<C, const N: usize> FusedIterator for LocalGridIter<'_, C, N> {}
 
 impl<'a, C, const N: usize> LocalGridIter<'a, C, N> {
     fn advance_memory_indices(&mut self) {
-        for position in 0..N {
-            if self.memory_indices[position] < self.memory_shape[position] - 1 {
-                self.memory_indices[position] += 1;
-                return;
-            }
-            self.memory_indices[position] = 0;
+        let Ok(wrapped) =
+            layout_kernel::advance_memory_indices(&self.memory_shape, &mut self.memory_indices)
+        else {
+            unreachable!("a non-empty grid keeps every memory index inside a positive extent")
+        };
+        if wrapped {
+            debug_assert_eq!(self.remaining, 0);
         }
-        debug_assert_eq!(self.remaining, 0);
     }
 }
 

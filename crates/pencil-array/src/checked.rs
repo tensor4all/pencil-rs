@@ -1,13 +1,14 @@
-use crate::{ArrayError, GeometryError};
+use crate::{
+    ArrayError, GeometryError,
+    layout_kernel::{self, LayoutKernelError},
+};
 
 pub(crate) fn checked_product(values: &[usize]) -> Result<usize, GeometryError> {
-    if values.contains(&0) {
-        return Ok(0);
+    match layout_kernel::checked_product(values) {
+        Ok(product) => Ok(product),
+        Err(LayoutKernelError::SizeOverflow) => Err(GeometryError::SizeOverflow),
+        Err(_) => unreachable!("checked_product only reports SizeOverflow"),
     }
-
-    values.iter().try_fold(1usize, |acc, &value| {
-        acc.checked_mul(value).ok_or(GeometryError::SizeOverflow)
-    })
 }
 
 pub(crate) fn local_storage_len(

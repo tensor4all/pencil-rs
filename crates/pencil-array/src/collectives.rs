@@ -36,6 +36,7 @@ use crate::{
     CollectiveError, ExtraShape, Pencil, PencilArray, PencilArrayView,
     checked::checked_product,
     error::ArrayError,
+    layout_kernel::{self, LayoutKernelError},
     preflight::{agree_header, agree_preflight},
     transpose::collective_valid,
     view::LocalArrayLayout,
@@ -1397,14 +1398,12 @@ fn strides_or_empty(dims: &[usize], skip: bool) -> Result<Vec<usize>, Collective
 
 fn strides_for_dims(dims: &[usize]) -> Result<Vec<usize>, CollectiveError> {
     let mut out = reserved_vec(dims.len())?;
-    let mut stride: usize = 1;
-    for &dim in dims {
-        out.push(stride);
-        stride = stride
-            .checked_mul(dim)
-            .ok_or(CollectiveError::CountOverflow)?;
+    out.resize(dims.len(), 0);
+    match layout_kernel::write_strides(dims, &mut out) {
+        Ok(()) => Ok(out),
+        Err(LayoutKernelError::SizeOverflow) => Err(CollectiveError::CountOverflow),
+        Err(_) => unreachable!("out was resized to dims.len()"),
     }
-    Ok(out)
 }
 
 fn for_each_triple<A, B, D, F, const N: usize, const M: usize>(

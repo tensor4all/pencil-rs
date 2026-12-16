@@ -10,6 +10,7 @@ on:
       - 'crates/pencil-io/src/scalar_code_kernel.rs'
       - 'crates/pencil-io/src/format_kernel.rs'
       - 'crates/pencil-io/src/index_decode_kernel.rs'
+      - 'crates/pencil-array/src/layout_kernel.rs'
       - '.github/workflows/formal-spec.yml'
   pull_request:
     paths:
@@ -20,6 +21,7 @@ on:
       - 'crates/pencil-io/src/scalar_code_kernel.rs'
       - 'crates/pencil-io/src/format_kernel.rs'
       - 'crates/pencil-io/src/index_decode_kernel.rs'
+      - 'crates/pencil-array/src/layout_kernel.rs'
       - '.github/workflows/formal-spec.yml'
   workflow_dispatch:
 

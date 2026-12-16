@@ -1,5 +1,7 @@
 use crate::{
-    ArrayError, PencilArray, PencilArrayView, PencilArrayViewMut, checked::checked_product,
+    ArrayError, PencilArray, PencilArrayView, PencilArrayViewMut,
+    checked::checked_product,
+    layout_kernel::{self, LayoutKernelError},
 };
 use thiserror::Error;
 
@@ -133,16 +135,15 @@ fn try_vec<T>(len: usize) -> Result<Vec<T>, ArrayError> {
 
 fn strides(dims: &[usize]) -> Result<Vec<usize>, PointwiseError> {
     let mut out = try_vec(dims.len())?;
-    let mut stride = 1usize;
-    for &extent in dims {
-        out.push(stride);
-        stride = stride
-            .checked_mul(extent)
-            .ok_or(ArrayError::AllocationFailed {
-                required: usize::MAX,
-            })?;
+    out.resize(dims.len(), 0);
+    match layout_kernel::write_strides(dims, &mut out) {
+        Ok(()) => Ok(out),
+        Err(LayoutKernelError::SizeOverflow) => Err(ArrayError::AllocationFailed {
+            required: usize::MAX,
+        }
+        .into()),
+        Err(_) => unreachable!("out was resized to dims.len()"),
     }
-    Ok(out)
 }
 
 /// Repeats the two-input checks in their historical order so shape errors keep
@@ -168,22 +169,22 @@ fn validate_two_inputs<A, B, const N: usize, const M: usize>(
 
 /// Validates one input's extra dimensions against the output dimensions.
 fn validate_extents(input: &[usize], output: &[usize]) -> Result<(), PointwiseError> {
-    if input.len() != output.len() {
-        return Err(PointwiseError::ExtraRankMismatch {
-            expected: output.len(),
-            actual: input.len(),
-        });
-    }
-    for (axis, (&extent, &output_extent)) in input.iter().zip(output).enumerate() {
-        if extent != output_extent && extent != 1 {
-            return Err(PointwiseError::ExtraExtentMismatch {
-                axis,
-                output: output_extent,
-                input: extent,
-            });
+    match layout_kernel::validate_extents(input, output) {
+        Ok(()) => Ok(()),
+        Err(LayoutKernelError::RankMismatch { expected, actual }) => {
+            Err(PointwiseError::ExtraRankMismatch { expected, actual })
         }
+        Err(LayoutKernelError::ExtentMismatch {
+            axis,
+            output,
+            input,
+        }) => Err(PointwiseError::ExtraExtentMismatch {
+            axis,
+            output,
+            input,
+        }),
+        Err(_) => unreachable!("validate_extents reports only rank and extent errors"),
     }
-    Ok(())
 }
 
 fn broadcast_linear(
@@ -193,16 +194,14 @@ fn broadcast_linear(
     strides: &[usize],
     output_strides: &[usize],
 ) -> usize {
-    output_dims
-        .iter()
-        .enumerate()
-        .map(|(axis, &extent)| {
-            let index = (out / output_strides[axis]) % extent;
-            if dims[axis] == 1 { 0 } else { index }
-        })
-        .zip(strides)
-        .map(|(i, s)| i * s)
-        .sum()
+    let Ok(index) =
+        layout_kernel::broadcast_linear_index(out, output_dims, dims, strides, output_strides)
+    else {
+        unreachable!(
+            "validated broadcast plans have matching ranks, positive extents and in-range indices"
+        )
+    };
+    index
 }
 
 fn for_each_output_point(
