@@ -1,10 +1,11 @@
+import PencilSpec.Algorithm.ArrayOps
 import PencilSpec.Algorithm.P2pOverlap.Progress
 import PencilSpec.Algorithm.P2pOverlap.Mutations
 import PencilSpec.Algorithm.CollectiveProtocol.Progress
 import PencilSpec.Algorithm.CollectiveProtocol.Mutations
 
-/-! Independently stated proof obligations for the eight TLC configurations.
-The right sides must still typecheck without extra hypotheses. -/
+/-! Independently stated protocol obligations. The right sides must still
+typecheck without extra hypotheses. -/
 namespace PencilSpec.Algorithm.ProtocolClaims
 
 open PencilSpec.Spec.Protocol
@@ -203,4 +204,62 @@ theorem bad_traces (f : Mutations.Fault) :
   | m4 => exact Mutations.m4
 
 end Collective
+
+namespace ManyGuard
+open PencilSpec.Spec.ArrayOps PencilSpec.Algorithm.ArrayOps
+
+variable {N M k : ℕ} {α : Type} (R : ManyRegistry N M k)
+
+theorem construction (r : RegistryInput N M k) (active cap len required : ℕ)
+    (ok : validateRegistryRust r active cap len = .ok required) :
+    active < k ∧ required ≤ cap ∧ len = required ∧
+    len = Finset.univ.sup (fun i => r.localLen i * r.extra.prod) ∧
+    ∀ i, r.localLen i * r.extra.prod ≤ len :=
+  validateRegistryRust_exact_len r active cap len required ok
+
+theorem rejected_storage (r : RegistryInput N M k) (active cap : ℕ) (xs : List α)
+    {e} (err : validateRegistryRust r active cap xs.length = .error e) :
+    fromVecPreserving r active cap xs = (.error e, xs) := fromVecPreserving_error r active cap xs err
+
+theorem guard_state {s : Concrete R α} (h : (rustMany R).Reachable s)
+    (active : s.activeGuard.isSome = true) : s.raw = .poisoned := by
+  obtain ⟨⟨i, b⟩, eq⟩ := Option.isSome_iff_exists.mp active
+  exact (rustMany_invariant R h i b eq).1
+
+theorem simulation : (rustMany R (α := α)).Refines (manySystem R) (absManyState R) :=
+  rustMany_refines_spec R
+
+theorem labelled {s t : Concrete R α} {op out} (reach : (rustMany R).Reachable s)
+    (step : RustManyStep R (some (op, out)) s t) :
+    ManyStep R op out (absManyState R s) (absManyState R t) := rustMany_labelled R reach step
+
+theorem internal_write {s t : Concrete R α} (reach : (rustMany R).Reachable s)
+    (step : RustManyStep R none s t) : absManyState R s = absManyState R t :=
+  rustMany_labelled R reach step
+
+theorem invalid_commit_and_recovery (i : Fin k) (b : Buffer R α) :
+    let start : Concrete R α := ⟨.valid i, none, b⟩
+    let guard : Concrete R α := ⟨.poisoned, some (i, b), b⟩
+    let failed : Concrete R α := ⟨.poisoned, none, b⟩
+    (rustMany R).init start ∧ (rustMany R).next start guard ∧
+      RustManyStep R (some (.abortOrUnwindInPlaceWrite, .errorOrUnwind)) guard failed ∧
+      (rustMany R).next failed start := guard_witness R i b
+
+theorem bad_tail {i : Fin k} (j : Fin R.storageLen) (tail : R.activeLen i ≤ j.val) :
+    let before := fun _ : Fin R.storageLen => 0
+    let after := Function.update before j 1
+    ¬ ManyStep R (.write .commitInPlaceWrite i (takeActive R i after)) .ok
+      (.writing i, before) (.valid i, after) := unrestricted_storage_breaks_tail R j tail
+
+theorem concrete_bad_tail :
+    ∃ j : Fin tailRegistry.storageLen,
+      let b := fun _ : Fin tailRegistry.storageLen => 0
+      let changed := Function.update b j 1
+      (rustMany tailRegistry).Reachable ⟨.poisoned, some (0, b), b⟩ ∧
+      ¬ RustManyStep tailRegistry none ⟨.poisoned, some (0, b), b⟩
+        ⟨.poisoned, some (0, b), changed⟩ ∧
+      ¬ ManyStep tailRegistry (.write .commitInPlaceWrite 0 (takeActive tailRegistry 0 changed)) .ok
+        (.writing 0, b) (.valid 0, changed) := reachable_bad_tail
+
+end ManyGuard
 end PencilSpec.Algorithm.ProtocolClaims

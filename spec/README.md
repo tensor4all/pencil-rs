@@ -149,6 +149,7 @@ A single in-place panic describes local poisoning only. It need not return.
 | Path | Covers |
 |---|---|
 | [`lean/PencilSpec/Algorithm/ArrayLayout.lean`](lean/PencilSpec/Algorithm/ArrayLayout.lean) | Floor-rule partitioning (`floorPartition1D`, `Balanced`, `PublicFloorRule`), column-major offsets (`PublicColMajorContract`), route conservation |
+| [`lean/PencilSpec/Algorithm/ArrayOps.lean`](lean/PencilSpec/Algorithm/ArrayOps.lean) | Pointwise strides and validation, the local grid odometer, `ManyPencilArray` write guards, and scaled and streaming norms |
 | [`lean/PencilSpec/Algorithm/SpatialRemap.lean`](lean/PencilSpec/Algorithm/SpatialRemap.lean) | Affine remap (`i128` bounds, residue reduction), binary-search ownership, checked peer slots, and value preservation refining `Spec.Remap` |
 | [`lean/PencilSpec/Algorithm/Transpose.lean`](lean/PencilSpec/Algorithm/Transpose.lean) | Local transpose value-level correctness (`LocalTransposePlan::execute_views`) refining `Spec.Transpose` |
 | [`lean/PencilSpec/Algorithm/TransposeBuffer.lean`](lean/PencilSpec/Algorithm/TransposeBuffer.lean) | Packed peer buffer slot bijection and disjoint segments |
@@ -159,6 +160,34 @@ A single in-place panic describes local poisoning only. It need not return.
 | [`lean/PencilSpec/Algorithm/Reductions/R2rViaC2c.lean`](lean/PencilSpec/Algorithm/Reductions/R2rViaC2c.lean) | All 8 R2R transforms via symmetric/antisymmetric embedding + complex forward DFT |
 | [`lean/PencilSpec/Algorithm/Preflight.lean`](lean/PencilSpec/Algorithm/Preflight.lean) | Complemented MAX, fixed header and chunked descriptor agreement, and preflight flags refining `Spec.Collectives` |
 | [`lean/PencilSpec/Algorithm/Collectives.lean`](lean/PencilSpec/Algorithm/Collectives.lean) | `gather` metadata and unpack, checked signed sums (with grouping-sensitive overflow counterexample), and ordered extrema / Boolean reductions refining `Spec.Collectives` |
+
+### Array operation refinements
+
+`Algorithm.ArrayOps` proves that the stride-based broadcast loop reads the
+same column-major slot as the logical broadcast, including singleton axes.
+Zero extra extents skip stride construction. Zero spatial length returns only
+after planning. The grid proof uses `advanceOuter` and the inverse permutation
+to relate each iterator step to the owning pencil, including the final step
+that leaves its counters unchanged.
+
+`ProtocolClaims.ManyGuard` checks constructor length and storage preservation,
+guard invariants, labelled transitions and state simulation. The guard target
+and snapshot are proof data, not Rust fields. The proof assumes callers write
+only the target prefix and commit its index when in range. A successful writer
+must supply the promised values. FFT stage-error recovery activates the layout
+without promising correct prefix values. The counterexample changes one tail
+slot on a reachable guard and shows why unrestricted writes do not refine the
+public contract.
+
+The norm proofs use exact nonnegative reals. NaN, infinity or zero, and finite
+positive results take 1, 2 and 3 reduction-body collectives respectively.
+The single-view preflight adds 5. `zip_norm_by` adds 8 for totals of 9, 10 or
+11. The variable-arity preflight of `norm_many_by` is separate. IEEE rounding
+and final multiplication overflow, such as for two `f64::MAX` values, are not
+modeled. This module adds four positive witnesses (a three-cycle with duplicate
+coordinates, invalid commit and recovery, mixed infinity and NaN, and infinite
+`hypot` with finite components) and one reachable tail counterexample. The
+separate Spec-only suite has 125 checks.
 
 ### Protocol proofs
 

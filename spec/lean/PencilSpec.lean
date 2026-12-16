@@ -13,6 +13,7 @@ import PencilSpec.Spec.DistributedFft
 import PencilSpec.Spec.P2pTransposeContract
 import PencilSpec.Spec.CollectiveOperationContract
 import PencilSpec.Algorithm.ArrayLayout
+import PencilSpec.Algorithm.ArrayOps
 import PencilSpec.Algorithm.SpatialRemap
 import PencilSpec.Algorithm.Transpose
 import PencilSpec.Algorithm.TransposeBuffer
