@@ -28,6 +28,7 @@ use super::{
     build_transitions, collective_descriptor, execute_transition_timed, initialized_vec,
     pencil_column, record_fft_timing, registered_pencils, zero_complex,
 };
+use crate::route_kernel::{self, RouteKernelError};
 use crate::{Complex, FftReal};
 
 const OPERATION_PLAN: u64 = 138;
@@ -121,7 +122,7 @@ pub struct MpiFftRunOptions {
 impl MpiFftRunOptions {
     // Agree the flags in the header without copying the plan descriptor.
     fn operation_word(self, operation: u32) -> u64 {
-        u64::from(operation) | (u64::from(self.timing) << 32) | (u64::from(self.overlap) << 33)
+        route_kernel::operation_word(operation, self.timing, self.overlap)
     }
 
     /// Rejects the run options this call cannot honour.
@@ -391,36 +392,24 @@ impl Fold {
             .permutation()
             .inverse_position(spatial)
             .map_err(|_| invalid())?;
-        let memory = pencil.local_shape_memory();
-        let product = |extents: &[usize]| {
-            extents
-                .iter()
-                .try_fold(1usize, |product, &extent| product.checked_mul(extent))
-        };
-        let leading = product(&memory[..position]).ok_or_else(invalid)?;
-        let trailing = product(&memory[position + 1..])
-            .and_then(|product| product.checked_mul(extra_count))
-            .ok_or_else(invalid)?;
-        Ok(Self {
-            dims: [leading, memory[position], trailing],
-        })
+        match route_kernel::fold_dims(&pencil.local_shape_memory(), position, extra_count) {
+            Ok(dims) => Ok(Self { dims }),
+            Err(_) => Err(invalid()),
+        }
     }
 
     fn strides(self) -> Result<[isize; 3], MpiFftError> {
-        let to_isize = |v: usize| isize::try_from(v).map_err(|_| FftError::PreparationFailed);
-        let [leading, line, _] = self.dims;
-        let leading = to_isize(leading)?;
-        let block = leading
-            .checked_mul(to_isize(line)?)
-            .ok_or(FftError::PreparationFailed)?;
-        Ok([1, leading, block])
+        match route_kernel::fold_strides(self.dims) {
+            Ok(strides) => Ok(strides),
+            Err(_) => Err(FftError::PreparationFailed.into()),
+        }
     }
 
     fn len(self) -> Result<usize, MpiFftError> {
-        self.dims
-            .iter()
-            .try_fold(1usize, |product, &extent| product.checked_mul(extent))
-            .ok_or_else(|| FftError::PreparationFailed.into())
+        match route_kernel::fold_len(self.dims) {
+            Ok(len) => Ok(len),
+            Err(_) => Err(FftError::PreparationFailed.into()),
+        }
     }
 
     fn is_empty(self) -> bool {
@@ -797,7 +786,7 @@ fn resolve_request<const N: usize>(
                 .iter()
                 .zip(&listed)
                 .any(|(&length, &axis)| length != global_shape[axis])
-                || n / 2 + 1 != global_shape[axis]
+                || route_kernel::half_spectrum_len(n) != global_shape[axis]
             {
                 return Err(padded());
             }
@@ -821,30 +810,16 @@ fn resolve_request<const N: usize>(
 /// in ascending order, and extra axes are never selected because an index of
 /// `N` or beyond is rejected. The result keeps the listed order.
 fn resolve_axes<const N: usize>(axes: &[isize]) -> Result<Vec<usize>, MpiFftError> {
-    if axes.is_empty() {
-        return Ok((0..N).collect());
-    }
-    let mut mask = [false; N];
-    let mut listed = Vec::with_capacity(axes.len());
-    for &axis in axes {
-        let resolved = if axis < 0 {
-            isize::try_from(N)
-                .ok()
-                .and_then(|rank| rank.checked_add(axis))
-                .filter(|&resolved| resolved >= 0)
-                .and_then(|resolved| usize::try_from(resolved).ok())
-        } else {
-            usize::try_from(axis).ok()
-        };
-        let Some(resolved) = resolved.filter(|&resolved| resolved < N) else {
-            return Err(MpiFftError::InvalidAxes { axis });
-        };
-        if std::mem::replace(&mut mask[resolved], true) {
-            return Err(MpiFftError::DuplicateAxes { axis: resolved });
+    let mut seen = [false; N];
+    let mut listed = vec![0; if axes.is_empty() { N } else { axes.len() }];
+    match route_kernel::resolve_axes_into(N, axes, &mut seen, &mut listed) {
+        Ok(_) => Ok(listed),
+        Err(RouteKernelError::InvalidAxis { axis }) => Err(MpiFftError::InvalidAxes { axis }),
+        Err(RouteKernelError::DuplicateAxis { axis }) => Err(MpiFftError::DuplicateAxes { axis }),
+        Err(RouteKernelError::PreparationFailed | RouteKernelError::LengthMismatch) => {
+            unreachable!("resolve_axes_into only rejects axes on sized buffers")
         }
-        listed.push(resolved);
     }
-    Ok(listed)
 }
 
 fn descriptor_len<const N: usize, const M: usize>(extra_shape: &ExtraShape) -> Option<usize> {
@@ -1117,7 +1092,7 @@ fn build_route<const N: usize, const M: usize>(
                 .chain(transverse(Some(axis)))
                 .collect();
             let mut complex_shape = global_shape;
-            complex_shape[axis] = n / 2 + 1;
+            complex_shape[axis] = route_kernel::half_spectrum_len(n);
             let real_route = build_route_ordered(
                 Ok(Arc::clone(&input)),
                 topology,

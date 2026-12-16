@@ -409,6 +409,8 @@ and includes the second call after a mixed header rejection.
 | [`lean/PencilSpec/Impl/FormatKernelRefinement.lean`](lean/PencilSpec/Impl/FormatKernelRefinement.lean) | Panic-freedom on 32- and 64-bit `usize`, exact `Ok`/`Err` results and slice post-states, and refinement of the three `pencil-io` kernels into `Algorithm.IoFormat` (`elementCountImpl`, `isPermutationImpl`, `supported`/`retired`), `Algorithm.ArrayLayout.colMajorDecode`, and `Spec.IoPersistence` (`ZeroFirstCheckedProductSpec`, `PublicScalarCodes`) |
 | [`lean/PencilSpec/Impl/LayoutKernel.lean`](lean/PencilSpec/Impl/LayoutKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-array/src/layout_kernel.rs`](../crates/pencil-array/src/layout_kernel.rs) (`checked_product`, `column_major_offset`, `write_strides`, `validate_extents`, `broadcast_linear_index`, `advance_memory_indices`); guarded against drift by [`LayoutKernel.sha256`](lean/PencilSpec/Impl/LayoutKernel.sha256) |
 | [`lean/PencilSpec/Impl/LayoutKernelRefinement.lean`](lean/PencilSpec/Impl/LayoutKernelRefinement.lean) | Panic-freedom, exact `Ok` values and `Err` variants, and mutable-slice post-states of the six layout kernels, refined into `Algorithm.ArrayLayout.colMajorOffset`, `Algorithm.ArrayOps` (`extraStrides`, `validateExtents`, `broadcastLinearRust`, `advanceMemoryIndices`) and the zero-stride `Algorithm.RegionWalk.advanceOuter` |
+| [`lean/PencilSpec/Impl/FftRouteKernel.lean`](lean/PencilSpec/Impl/FftRouteKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-fft/src/route_kernel.rs`](../crates/pencil-fft/src/route_kernel.rs) (axis resolution, `half_spectrum_len`, `operation_word`, `move_to_front_perm`, `route_step_decomp`, `fold_dims`/`fold_strides`/`fold_len`, endpoint chunks, `parse_boundary_endpoint_layout`); guarded by [`FftRouteKernel.sha256`](lean/PencilSpec/Impl/FftRouteKernel.sha256) |
+| [`lean/PencilSpec/Impl/FftRouteKernelRefinement.lean`](lean/PencilSpec/Impl/FftRouteKernelRefinement.lean) | Panic-freedom on 32- and 64-bit `usize`, exact `Ok`/`Err` results and slice post-states, and refinement into `Spec.FftApi` (`resolveAxis`, `resolveAxes`, `halfSpectrumLen`), `Algorithm.DistributedFftRoute` (`moveToFrontPerm`, `routeStep`, `foldDims`), `Algorithm.SpectrumValidation` (`parseBoundaryEndpointLayout`, chunks) and `Algorithm.FftCollectionProtocol.Model.operationWord` |
 
 ## Trust Boundaries and Unverified Assumptions
 
@@ -442,6 +444,11 @@ The following remain outside the formal proof boundary:
   `PencilSpec.Impl.FormatKernelRefinement`. The `pencil-io` wrappers that map
   kernel errors to `IoError`, and the MPI and HDF5 calls around them, remain
   covered by review and tests.
+- **`pencil-fft` route kernel**: `route_kernel.rs` is extracted the same way and
+  refined in `PencilSpec.Impl.FftRouteKernelRefinement`. The wrappers in
+  `distributed.rs` and `distributed/unified*.rs` that map kernel errors, the
+  route's `Pencil` reconfiguration, and `agree_header` remain covered by review
+  and tests.
 - **Charon and Aeneas translation soundness**: `Impl/` proofs trust Charon's
   Rust MIR extraction and Aeneas's Lean 4 semantics (`Aeneas.Std`).
 - **MPI runtime and transport**: The protocol proofs assume exact collective

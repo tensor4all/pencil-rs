@@ -107,6 +107,8 @@ impl<R: FftReal> R2rScalar for Complex<R> {
 
 #[cfg(feature = "distributed")]
 mod distributed;
+#[cfg(feature = "distributed")]
+mod route_kernel;
 
 #[cfg(feature = "distributed")]
 pub use distributed::{

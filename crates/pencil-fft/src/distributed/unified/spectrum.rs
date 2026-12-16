@@ -1,16 +1,11 @@
 //! Finite DC and even-length Nyquist planes, checked per extra-shape batch.
 
 use crate::distributed::{FftError, collective_valid, initialized_vec};
+use crate::route_kernel::{
+    self, BoundaryEndpointLayoutKernel, ENDPOINT_BATCH_CHUNK, endpoint_chunk_count,
+};
 use crate::{Complex, FftReal};
 use mpi::collective::{CommunicatorCollectives, SystemOperation};
-
-/// Extra-shape batches fused into one endpoint statistics reduction.
-///
-/// Each statistics buffer holds at most this many batches per rank, and
-/// endpoint validation runs one MAX and one SUM reduction per chunk. For `B`
-/// batches that is `2 * B.div_ceil(ENDPOINT_BATCH_CHUNK)` all-reduces instead
-/// of two per batch.
-const ENDPOINT_BATCH_CHUNK: usize = 1024;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,12 +45,11 @@ fn force_endpoint_allocation_failure(slot: usize) {
     ENDPOINT_ALLOCATION_FAILURE.with(|failure| failure.set(Some(slot)));
 }
 
-fn endpoint_chunk_count(batch_count: usize) -> usize {
-    batch_count.div_ceil(ENDPOINT_BATCH_CHUNK)
-}
-
 fn endpoint_chunk_len(batch_count: usize, chunk_start: usize) -> usize {
-    (batch_count - chunk_start).min(ENDPOINT_BATCH_CHUNK)
+    let Ok(len) = route_kernel::endpoint_chunk_len(batch_count, chunk_start) else {
+        unreachable!("validated chunk_start <= batch_count")
+    };
+    len
 }
 
 /// Allocate local statistics, global maxima, and global sums before execution.
@@ -238,15 +232,6 @@ impl EndpointStatistics {
     }
 }
 
-struct BoundaryEndpointLayout {
-    complex_len: usize,
-    axis_end: usize,
-    line_block: usize,
-    outer_count: usize,
-    batch_count: usize,
-    plane_count: usize,
-}
-
 fn parse_boundary_endpoint_layout(
     values_len: usize,
     local_len: usize,
@@ -254,36 +239,18 @@ fn parse_boundary_endpoint_layout(
     global_axis_start: usize,
     stride: usize,
     real_len: usize,
-) -> Result<Option<BoundaryEndpointLayout>, FftError> {
-    if values_len == 0 {
-        return Ok(None);
+) -> Result<Option<BoundaryEndpointLayoutKernel>, FftError> {
+    match route_kernel::parse_boundary_endpoint_layout(
+        values_len,
+        local_len,
+        local_axis_len,
+        global_axis_start,
+        stride,
+        real_len,
+    ) {
+        Ok(layout) => Ok(layout),
+        Err(_) => Err(FftError::PreparationFailed),
     }
-    if local_len == 0
-        || local_axis_len == 0
-        || stride == 0
-        || real_len == 0
-        || !values_len.is_multiple_of(local_len)
-    {
-        return Err(FftError::PreparationFailed);
-    }
-    let complex_len = real_len / 2 + 1;
-    let axis_end = global_axis_start
-        .checked_add(local_axis_len)
-        .ok_or(FftError::PreparationFailed)?;
-    let line_block = local_axis_len
-        .checked_mul(stride)
-        .ok_or(FftError::PreparationFailed)?;
-    if axis_end > complex_len || line_block == 0 || !local_len.is_multiple_of(line_block) {
-        return Err(FftError::PreparationFailed);
-    }
-    Ok(Some(BoundaryEndpointLayout {
-        complex_len,
-        axis_end,
-        line_block,
-        outer_count: local_len / line_block,
-        batch_count: values_len / local_len,
-        plane_count: if real_len.is_multiple_of(2) { 2 } else { 1 },
-    }))
 }
 
 pub(super) fn validate_boundary_endpoint_layout(
