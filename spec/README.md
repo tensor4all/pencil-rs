@@ -165,6 +165,9 @@ A single in-place panic describes local poisoning only. It need not return.
 | [`lean/PencilSpec/Algorithm/Reductions/R2rViaC2c.lean`](lean/PencilSpec/Algorithm/Reductions/R2rViaC2c.lean) | All 8 R2R transforms via symmetric/antisymmetric embedding + complex forward DFT |
 | [`lean/PencilSpec/Algorithm/Preflight.lean`](lean/PencilSpec/Algorithm/Preflight.lean) | Complemented MAX, fixed header and chunked descriptor agreement, and preflight flags refining `Spec.Collectives` |
 | [`lean/PencilSpec/Algorithm/Collectives.lean`](lean/PencilSpec/Algorithm/Collectives.lean) | `gather` metadata and unpack, checked signed sums (with grouping-sensitive overflow counterexample), and ordered extrema / Boolean reductions refining `Spec.Collectives` |
+| [`lean/PencilSpec/Algorithm/DistributedFftRoute.lean`](lean/PencilSpec/Algorithm/DistributedFftRoute.lean) | Route planner (`moveToFrontPerm`, `buildRouteOrdered`), identity/local/distributed transitions, the R2C and C2R real-boundary split, the folded local view, and route execution refining `Spec.DistributedFft.globalTransform` |
+| [`lean/PencilSpec/Algorithm/SpectrumValidation.lean`](lean/PencilSpec/Algorithm/SpectrumValidation.lean) | C2R endpoint layout and walk, the chunked two-pass MAX/SUM reduction and its collective trace, and acceptance refining `Spec.DistributedFft.SpectrumAccepted` |
+| [`lean/PencilSpec/Algorithm/FftCollectionProtocol/`](lean/PencilSpec/Algorithm/FftCollectionProtocol/) | Header and descriptor words, single-run transactions, the collection protocol, its refinement of `Spec.DistributedFft`, progress, and nine mutations |
 
 ### Array operation refinements
 
@@ -277,6 +280,86 @@ reachable state and the specification rejects the result. The fifth, drop
 treated as close, is a fact about the specification alone. The three
 positive witnesses cover a scan reset that allows a retry, a reset failure in
 `finish_operation` that poisons, and a `NotFound` read that allows a retry.
+### Distributed FFT refinements
+
+`Algorithm.DistributedFftRoute` follows `build_route_ordered`. Each stage
+replaces the decomposed slot of its axis with the previous axis, and moves the
+axis to the front of the permutation when requested. A transition is the
+identity, a local transpose on the same box or an exact `DecompChange`, and
+the last two reuse the existing transpose refinements. `planRoute_exact` fixes
+the axis order: same-type axes ascend, R2C runs the real axis first and then
+the ascending transverse axes, and C2R runs the descending transverse axes and
+then the real axis. For R2C the only real-data redistribution is the first
+transition. For C2R the real output copies the last complex layout.
+`stageFold_line_exact` ties the folded line to the stage axis's memory
+position. `executeRoute_refines_distributedFft` shows that running one 1-D
+transform per route axis, in reverse for the inverse, equals
+`globalTransform` for every transform family.
+
+Limits: values are logical fields, and no kernel runs over the fold. Each
+stage uses the Spec 1-D operator with its own scale, which follows the
+`stage_options` comment rather than the tenferro source. `ValidRoute` is
+covered only through `StageOrder` and per-stage locality, and the storage form
+of `DistributedFftPreservesGlobal` is not proved. The choice of the free axis
+is pinned only by a concrete witness.
+
+`Algorithm.SpectrumValidation` counts each owned constrained endpoint once
+per transverse coordinate and batch in each of the MAX and SUM passes, at its
+exact offset. The reduction runs `2 * ceil(B / 1024) + 1` collectives on every
+rank, including a rank with an empty shard. Acceptance matches
+`SpectrumAccepted` for the reduced plane statistics, and a non-finite
+tolerance rejects whenever a batch exists. `rankWalks_cover_plane` shows that
+the reduced statistics are those of the whole endpoint plane when the ranks'
+owned points partition it, and `rankWalks_boundaryStatistics` connects them to
+`BoundaryStatistics`. The partition and the placement of values in each rank's
+buffer are hypotheses; the partition is derived only for a split of the
+reduced axis. Values are exact reals with explicit finite flags, so IEEE
+rounding, overflow of scaled sums and Rust's zero-scale guard are not modeled.
+Per-rank error variants of `check_spectrum` are not modeled.
+
+`Algorithm.FftCollectionProtocol` connects the five-word header to
+`Preflight.agreeHeader_complement_iff` and proves that the packed operation
+word, the collection counts and the descriptor fix what the ranks compare.
+A single run satisfies `RunContract` on every rank with one shared outcome. A
+stage error still commits that stage's layout on every rank, a stage fault
+never yields success, a deferred local error is reported before the C2R
+verdict, and an agreed transition error takes priority over a deferred one.
+While a call is in flight the caller sees the old carrier, and the final
+state is published once. The collection machine refines `collectionSystem`
+with the exact per-rank error labels. Under weak fairness it completes or
+aborts.
+
+Limits of the protocol model:
+- Collectives run in lock step, and each call's faults are inputs fixed when
+  the call begins. Progress therefore shows that no gate blocks in the model,
+  not that MPI delivers.
+- The route is one committing stage, then transition and stage pairs, then
+  the C2R check and the final write. In Rust the final write happens inside
+  the last, possibly overlapped, transition. The staged R2C path's second
+  committing stage, `copy_into` and the C2R staging tail are folded in.
+  Layouts are gate indices.
+- Preflight uses the Spec order of checks, so a different variant may be
+  reported when several checks fail at once. `DescriptorAgrees` is word-list
+  equality. The C2R verdict is an agreed input that `SpectrumValidation`
+  justifies separately.
+- A member's inner descriptor re-agreement is not modeled. In Rust an
+  allocation failure there returns before the carrier is poisoned, which the
+  Spec's in-place `FailedMember` rejects (#358).
+- An out-of-place local panic outside an overlapped transition is not a panic
+  source. The `written` flag is unconstrained because the Spec allows any
+  destination after an out-of-place stage error.
+- Reusing a poisoned workspace in place is the caller obligation `Obliged`.
+  Timing reports and peer behaviour after `abort(86)` are not modeled.
+
+`ProtocolClaims.Fft` restates the word lemmas, the single-run contract and
+ordering theorems, the collection refinement, the safety and progress bundle,
+and the nine mutations: execution before every preflight, skipped inner
+agreement (single run and collection), a generic member callback without
+agreement, recovery after a panic, the wrong variant for a descriptor
+mismatch, an early carrier commit, an invalid spectrum that publishes the
+destination, reuse of an unusable workspace, and a failure that changes later
+members. Each runs from a reachable state and the specification rejects the
+result.
 
 ### Protocol proofs
 

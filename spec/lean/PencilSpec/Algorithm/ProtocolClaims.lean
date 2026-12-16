@@ -4,6 +4,7 @@ import PencilSpec.Algorithm.P2pOverlap.Mutations
 import PencilSpec.Algorithm.CollectiveProtocol.Progress
 import PencilSpec.Algorithm.CollectiveProtocol.Mutations
 import PencilSpec.Algorithm.IoSession.Mutations
+import PencilSpec.Algorithm.FftCollectionProtocol.Mutations
 
 /-! Independently stated protocol obligations. The right sides must still
 typecheck without extra hypotheses. -/
@@ -443,4 +444,208 @@ theorem mutations (opts : Options) :
     Mutations.m_scan_tail_before_limit.1, Mutations.m_scan_tail_before_limit.2.1⟩
 
 end IoSession
+namespace Fft
+open PencilSpec.Spec.DistributedFft PencilSpec.Spec.Protocol
+open PencilSpec.Algorithm.FftCollectionProtocol.Model PencilSpec.Algorithm.FftCollectionProtocol.Safety
+
+variable {n m : ℕ} {α : Type}
+
+theorem operationWord_injective {a b : BitVec 32} {t t' o o' : Bool}
+    (h : operationWord a t o = operationWord b t' o') : a = b ∧ t = t' ∧ o = o' :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Model.operationWord_injective h
+
+theorem collectionHeader_fixes_counts {a b : RankCall} (ha : a.collection = true)
+    (ba : a.Bounded) (bb : b.Bounded) (h : a.headerWords = b.headerWords) :
+    a.opWord = b.opWord ∧ b.collection = true ∧ a.sources = b.sources ∧
+      a.destinations = b.destinations ∧ a.family = b.family :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Model.collectionHeader_fixes_counts ha ba bb h
+
+theorem agreed_iff [NeZero n] (w : Fin n → Fin 5 → ℕ) (bound : ∀ r i, w r i < 2 ^ 64) :
+    Agreed w ↔ ∀ r, w r = w 0 :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Model.agreed_iff w bound
+
+theorem descriptor_fixes_transposeMethod {d e : DescriptorFields}
+    (shape : d.shape.length = e.shape.length) (grid : d.grid.length = e.grid.length)
+    (axes : d.axes.length = e.axes.length) (h : d.words = e.words) : d.method = e.method :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Model.descriptor_fixes_transposeMethod shape grid axes h
+
+theorem halt_synced (j : Job n α) (w : Fin n → Bool) : j.halt ≠ .desync w :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Model.halt_synced j w
+
+theorem invoke_contract [NeZero n] (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
+    (structural : ∀ r, j.structural r = none ∨ j.structural r = some .otherPreflight)
+    (usable : ∀ r, (ws r).poisoned = false) : Contract j x ws (j.invoke x ws) :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Model.invoke_contract j x ws structural usable
+
+theorem invoke_rejects_poisoned (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
+    (op : j.run.inPlace = false) {r : Fin n} (poisoned : (ws r).poisoned = true) :
+    ∃ errors, j.invoke x ws = .rejected errors :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Model.invoke_rejects_poisoned j x ws op poisoned
+
+theorem runValidate_uniform_after_begin [NeZero n] {calls : Fin n → RankCall}
+    (coll : (calls 0).collection = true) (bounded : ∀ r, (calls r).Bounded)
+    (wf : ∀ r, (calls r).WellFormed) (header : Agreed fun s => (calls s).headerWords)
+    (plan : Agreed fun s => (calls s).planWords) (descriptor : DescriptorAgrees calls) (r : Fin n) :
+    overlapUnsupported (calls r).inPlace (calls r).overlap (calls r).desc.method =
+      overlapUnsupported (calls 0).inPlace (calls 0).overlap (calls 0).desc.method :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Safety.runValidate_uniform_after_begin coll bounded wf header plan descriptor r
+
+theorem runner_refines_carrier [NeZero n] (r : Fin n) :
+    (runner (n := n) (α := α)).Refines carrierSystem fun s => inFlightCarrier s r :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Safety.runner_refines_carrier r
+
+theorem inFlight_hides_poison {x : Fin n → Member α} {ws : Fin n → Ws} {j : Job n α} {l : ℕ}
+    (reach : runner.Reachable (.busy x ws j l)) (ip : j.run.inPlace = true) (r : Fin n) :
+    physicalCarrier (.busy x ws j l) r = .poisoned ∧
+      inFlightCarrier (.busy x ws j l) r = .active j.run.dir :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Safety.inFlight_hides_poison reach ip r
+
+theorem halt_stage_fault (j : Job n α) {i : ℕ} {c o : Bool} {r : Fin n} {e : ℕ}
+    (hi : (route j.kind j.transitions)[i]? = some (.stage c o)) (fault : j.faults.stage r i = some e) :
+    j.halt ≠ .success :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Model.halt_stage_fault j hi fault
+
+theorem halt_deferred_before_verdict (j : Job n α) {i : ℕ} {c o : Bool} {r : Fin n} {e : ℕ}
+    (hi : (route j.kind j.transitions)[i]? = some (.stage c o)) (fault : j.faults.stage r i = some e)
+    (before : Gate.check ∉ (route j.kind j.transitions).take i) :
+    (∃ codes w, j.halt = .failed codes w) ∨ ∃ o site w, j.halt = .overlapPanic o site w :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Model.halt_deferred_before_verdict j hi fault before
+
+section Walk
+variable {f : Faults n α} {ov rej : Bool}
+
+theorem stage_error_activates_layout {p : ℕ} {o : Bool} (a : Acc n)
+    (clean : ∀ r, a.firstError r = none) {r : Fin n} {e : ℕ} (fault : f.stage r p = some e) :
+    (a.stage f p true o).firstError r = some e ∧ (∀ s, (a.stage f p true o).layout s = some p) ∧
+      ∀ gs : List Gate, (∀ c o, Gate.stage c o ∈ gs → c = false) → ∀ w,
+        walk f ov rej (p + 1) gs (a.stage f p true o) ≠ .desync w :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Model.stage_error_activates_layout a clean fault
+
+theorem walk_transition_priority {p : ℕ} {gs : List Gate} {a : Acc n} {codes : Fin n → ℕ}
+    (sync : a.synced = true) (calm : f.panicAt ov p = none) (bad : f.transition p = some codes) :
+    walk f ov rej p (.transition :: gs) a = .failed codes a.written :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Model.walk_transition_priority sync calm bad
+
+end Walk
+
+section Collection
+variable [NeZero n] (s : Setup n m α)
+
+theorem fftCollection_refines_spec : (system s).Refines (collectionSystem s.spec) view :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Safety.fftCollection_refines_spec s
+
+theorem fftCollection_perRank_labelled_refines {l : Label n m} {a b : Machine n m α}
+    (reach : (system s).Reachable a) (step : Move s l a b) :
+    Simulates s l (view a) (view b) :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Safety.fftCollection_perRank_labelled_refines s reach step
+
+theorem fftCollection_safety_and_progress :
+    (∀ a, (system s).Reachable a → ¬ done a → (system s).Enabled a) ∧
+    (∀ x : ℕ → Machine n m α, (system s).Trace x → (system s).Fair x →
+      ∃ i, ∀ j ≥ i, done (x j)) ∧
+    (∀ t, ¬ (system s).next .aborted t) ∧
+    (∀ {b0 b : CBatch n m α} {k : ℕ} (h : k < m) {errors t},
+      (system s).Reachable (.executing b0 b k) →
+      Move s (.step (.fail ⟨k, h⟩) (.rejected errors)) (.executing b0 b k) t →
+      ∃ b', t = .returned b' (.rejected errors) ∧ ∀ r (i : Fin m), k < i.val →
+        b'.member r i = b0.member r i) ∧
+    (∀ {b : CBatch n m α} {errors}, (system s).Reachable (.returned b (.rejected errors)) →
+      ∀ r i, errors r ≠ .peerExecution i) ∧
+    (∀ x : ℕ → Runner n α, runner.Trace x → runner.Fair x →
+      ∀ i xs ws j l, x i = .busy xs ws j l → ∃ k ≥ i, ∃ y next, x k = .idle y next) ∧
+    (∀ (xs : Fin n → Member α) (j : Job n α) (o : Fin n) t, ¬ runner.next (.unwound xs j o) t) ∧
+    (∀ {a b : Runner n α} (r : Fin n) (d : ApiDir), runner.Reachable a → runner.Allowed a b →
+      inFlightCarrier a r = .poisoned → inFlightCarrier b r ≠ .active d) ∧
+    (∀ (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) (site : Site) (r : Fin n),
+      j.run.inPlace = false →
+      ∃ errors, j.invoke x (Function.update ws r ((ws r).poison site)) = .rejected errors) :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Safety.fftCollection_safety_and_progress s
+
+end Collection
+
+section Mutations
+open PencilSpec.Algorithm.FftCollectionProtocol.Mutations
+
+theorem m_exec_before_all_preflight :
+    (system s1).Reachable (.checking (batch oopWs) 1) ∧
+    ∃ f y next errors, (s1.job 0).invoke ((batch oopWs).column 0) (batch oopWs).work =
+        .done .success f y next ∧
+      memberResult 1 true (fun r => s1.pre ((batch oopWs).update 0 y next) r 1) = some errors ∧
+      ¬ (collectionSystem s1.spec).Allowed (view (.checking (batch oopWs) 1))
+        (view (.returned ((batch oopWs).update 0 y next) (.rejected errors))) :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_exec_before_all_preflight
+
+theorem m_skip_inner_agreement :
+    (¬ ∃ out, ∀ r, RunContract ipJob.run ipJob.kind (ipJob.expected r) out member
+      (skipped ipJob (fun _ => member) (fun _ => ipWs) r) ipWs.abs ipWs.abs) ∧
+    (system s2).Reachable (.executing (batch ipWs) (batch ipWs) 0) ∧
+    ¬ (collectionSystem s2.spec).Allowed (view (.executing (batch ipWs) (batch ipWs) 0))
+      (view (.returned ((batch ipWs).update 0
+        (skipped (s2.job 0) ((batch ipWs).column 0) (batch ipWs).work) (batch ipWs).work)
+        (.rejected fun _ => .member 0 .stage))) :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_skip_inner_agreement
+
+theorem m_generic_execute_member_skip_agreement :
+    (system s3).Reachable (.executing (batch oopWs) (batch oopWs) 0) ∧
+    memberResult 0 false mixed =
+      some (fun r => if r = 0 then .member 0 .stage else .peerExecution 0) ∧
+    ¬ (collectionSystem s3.spec).Allowed (view (.executing (batch oopWs) (batch oopWs) 0))
+      (view (.returned diverged (.rejected fun _ => .member 0 .stage))) :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_generic_execute_member_skip_agreement
+
+theorem m_panic_collective_recovery :
+    (system s4).Reachable (.executing (batch oopWs) (batch oopWs) 0) ∧
+    ∃ f y next, (s4.job 0).invoke ((batch oopWs).column 0) (batch oopWs).work =
+        .done .oopOverlapPanic f y next ∧
+      (system s4).next (.executing (batch oopWs) (batch oopWs) 0) .aborted ∧
+      ¬ (collectionSystem s4.spec).Allowed (view (.executing (batch oopWs) (batch oopWs) 0))
+        (view (.returned ((batch oopWs).update 0 y next) (.rejected fun _ => .member 0 .peerPanicked))) :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_panic_collective_recovery
+
+theorem m_descriptor_mismatch_wrong_variant :
+    (system s5).Reachable (.ready (batch oopWs)) ∧
+    (∀ r, entryAt s5.calls r = some .headerMismatch) ∧
+    (system s5).next (.ready (batch oopWs)) (.returned (batch oopWs) (.rejected fun _ => .headerMismatch)) ∧
+    ¬ CollectionStep s5.spec .enter (.rejected fun _ => .descriptor) (view (.ready (batch oopWs)))
+      (view (.returned (batch oopWs) (.rejected fun _ => .descriptor))) :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_descriptor_mismatch_wrong_variant
+
+theorem m_early_carrier_commit :
+    (runner (n := 2) (α := ℕ)).Reachable (.idle (fun _ => member) fun _ => ipWs) ∧
+    ∃ f y, ipJob.invoke (fun _ => member) (fun _ => ipWs) = .done .ipExecErr f y (fun _ => ipWs) ∧
+      (∀ r, (y r).carrier = .poisoned) ∧
+      ∀ r, ¬ RunContract ipJob.run ipJob.kind (ipJob.expected r) .ipExecErr member
+        { y r with carrier := ApiDir.forward.flip |> .active } ipWs.abs ipWs.abs :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_early_carrier_commit
+
+theorem m_invalid_spectrum_publishes_dst :
+    (runner (n := 2) (α := ℕ)).Reachable (.idle (fun _ => member) fun _ => oopWs) ∧
+    ∃ f, c2rJob.invoke (fun _ => member) (fun _ => oopWs) =
+        .done .invalidSpectrum f (fun _ => member) (fun _ => oopWs) ∧
+      ∀ r, ¬ RunContract c2rJob.run c2rJob.kind (c2rJob.expected r) .invalidSpectrum member
+        { member with dst := c2rJob.faults.leftover r } oopWs.abs oopWs.abs :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_invalid_spectrum_publishes_dst
+
+theorem m_reuse_unusable_workspace_single_run :
+    (runner (n := 2) (α := ℕ)).Reachable (.idle (fun _ => member) fun _ => poisonedWs) ∧
+    ¬ Obliged reuseJob (fun _ => poisonedWs) ∧
+    (∃ f y next, reuseJob.invoke (fun _ => member) (fun _ => poisonedWs) = .done .success f y next) ∧
+    (∀ out y next r, ¬ RunContract reuseJob.run reuseJob.kind (reuseJob.expected r) out member y
+      poisonedWs.abs next) ∧
+    ∃ errors, (single false false .sameType quiet).invoke (fun _ => member) (fun _ => poisonedWs) =
+      .rejected errors :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_reuse_unusable_workspace_single_run
+
+theorem m_fail_mutates_suffix :
+    (system s9).Reachable (.executing (batch oopWs) (batch oopWs) 0) ∧
+    ∃ f y next errors, (s9.job 0).invoke ((batch oopWs).column 0) (batch oopWs).work =
+        .done .oopStageErr f y next ∧
+      Move s9 (.step (.fail 0) (.rejected errors)) (.executing (batch oopWs) (batch oopWs) 0)
+        (.returned ((batch oopWs).update 0 y next) (.rejected errors)) ∧
+      ¬ (collectionSystem s9.spec).Allowed (view (.executing (batch oopWs) (batch oopWs) 0))
+        (view (.returned (touchSuffix ((batch oopWs).update 0 y next)) (.rejected errors))) :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_fail_mutates_suffix
+
+end Mutations
+end Fft
 end PencilSpec.Algorithm.ProtocolClaims
