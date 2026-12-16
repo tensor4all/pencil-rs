@@ -524,6 +524,7 @@ bad_registry() {
 }
 rust='crates/pencil-array/src/scalar_kernel.rs'
 bad_registry registry_empty '' 'registry is empty'
+bad_registry registry_crlf "scalar_kernel\\t$rust\\r\\n" 'CR characters are not allowed'
 bad_registry registry_blank_line "scalar_kernel\\t$rust\\n\\n" 'line 2: expected exactly 2 tab-separated columns, found 1'
 bad_registry registry_one_column 'scalar_kernel\n' 'line 1: expected exactly 2 tab-separated columns, found 1'
 bad_registry registry_three_columns "scalar_kernel\\t$rust\\tScalarKernel\\n" \

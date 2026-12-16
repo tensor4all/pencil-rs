@@ -381,7 +381,8 @@ first character and each character after a `_` run, so `scalar_kernel` gives
 `lean_module` `ScalarKernel`, `PencilSpec/Impl/ScalarKernel.lean`, namespace
 `PencilSpec.Impl.ScalarKernel` and manifest `PencilSpec/Impl/ScalarKernel.sha256`.
 [`lean/aeneas_registry.py`](lean/aeneas_registry.py) is the one parser for the
-registry and rejects duplicate `crate_name`, `rust_rel` or `lean_module`.
+registry. It rejects duplicate `crate_name`, `rust_rel` or `lean_module`,
+blank lines, CR characters and non-UTF-8 input.
 
 `./spec/lean/check_aeneas_manifests.sh` needs no Lean toolchain and runs in the
 required `rust` CI job and in `verify_lean.sh`. It checks, in order, the
@@ -391,6 +392,9 @@ bannered `.lean` and every `.sha256` under `PencilSpec/` is registered; and
 that both `paths:` lists of `formal-spec.yml` contain each `rust_rel`.
 `verify_lean.sh` gives the `@[discriminant]` instance exception only to the
 registered modules and requires each one to be imported by `PencilSpec.lean`.
+`SKIP_RUST_HASH_CHECK=1` skips the checker inside `verify_lean.sh` only. The
+registry schema is still validated, and the `rust` CI job always runs the
+checker.
 
 To add a kernel, add its row, extend both `paths:` lists in
 `formal-spec.yml`, import the module from `PencilSpec.lean`, and extract it.

@@ -33,6 +33,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --target)
       [[ $# -ge 2 ]] || { echo "error: --target requires an argument" >&2; exit 2; }
+      [[ -n "$2" ]] || { echo "error: --target requires a non-empty crate_name" >&2; exit 2; }
       TARGET="$2"
       shift 2
       ;;

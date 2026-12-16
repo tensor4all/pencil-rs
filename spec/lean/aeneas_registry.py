@@ -46,15 +46,27 @@ def camel_case(name: str) -> str:
     return "".join(out)
 
 
+def read_utf8(path: Path) -> str:
+    # Bytes, not text mode: text mode would silently turn CRLF into LF.
+    if not path.is_file():
+        raise SystemExit(f"error: missing {path.name}")
+    try:
+        return path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as err:
+        raise SystemExit(f"error: {path.name} is not UTF-8: {err}")
+
+
 def load() -> list[tuple[str, str, str, str, str]]:
     def fail(msg: str) -> SystemExit:
         return SystemExit(f"error: {REGISTRY.name}: {msg}")
 
     if not REGISTRY.is_file():
         raise fail("missing registry file")
-    text = REGISTRY.read_text(encoding="utf-8")
+    text = read_utf8(REGISTRY)
     if not text:
         raise fail("registry is empty")
+    if "\r" in text:
+        raise fail("CR characters are not allowed")
     lines = text.removesuffix("\n").split("\n")
     rows, seen = [], {}
     for lineno, line in enumerate(lines, 1):
@@ -79,23 +91,26 @@ def load() -> list[tuple[str, str, str, str, str]]:
 def workflow_paths() -> dict[str, set[str]]:
     """Line-based scan of `on: {push,pull_request}: paths:` list items."""
     found: dict[str, set[str]] = {"push": set(), "pull_request": set()}
-    in_on, event, event_indent, paths_indent = False, None, 0, None
-    for raw in WORKFLOW.read_text(encoding="utf-8").splitlines():
+    in_on, event, event_indent, paths_indent, child_indent = False, None, 0, None, None
+    for raw in read_utf8(WORKFLOW).split("\n"):
         text = raw.strip()
         if not text or text.startswith("#"):
             continue
         indent = len(raw) - len(raw.lstrip(" "))
         if indent == 0:
-            in_on, event, paths_indent = text == "on:", None, None
+            in_on, event, paths_indent, child_indent = text == "on:", None, None, None
             continue
         if not in_on:
             continue
+        if child_indent is None:
+            child_indent = indent
         if paths_indent is not None and indent <= paths_indent:
             paths_indent = None
         if event is not None and indent <= event_indent:
             event = None
         if event is None:
-            if text[:-1] in found and text.endswith(":"):
+            # Only direct children of `on:` name events.
+            if indent == child_indent and text[:-1] in found and text.endswith(":"):
                 event, event_indent = text[:-1], indent
         elif paths_indent is None:
             if text == "paths:":
