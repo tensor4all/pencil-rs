@@ -150,6 +150,7 @@ A single in-place panic describes local poisoning only. It need not return.
 |---|---|
 | [`lean/PencilSpec/Algorithm/ArrayLayout.lean`](lean/PencilSpec/Algorithm/ArrayLayout.lean) | Floor-rule partitioning (`floorPartition1D`, `Balanced`, `PublicFloorRule`), column-major offsets (`PublicColMajorContract`), route conservation |
 | [`lean/PencilSpec/Algorithm/ArrayOps.lean`](lean/PencilSpec/Algorithm/ArrayOps.lean) | Pointwise strides and validation, the local grid odometer, `ManyPencilArray` write guards, and scaled and streaming norms |
+| [`lean/PencilSpec/Algorithm/IoFormat.lean`](lean/PencilSpec/Algorithm/IoFormat.lean) | Logical packing, physical decoding, MPI byte placement, scalar classification, HDF5 metadata agreement and collection preflight |
 | [`lean/PencilSpec/Algorithm/SpatialRemap.lean`](lean/PencilSpec/Algorithm/SpatialRemap.lean) | Affine remap (`i128` bounds, residue reduction), binary-search ownership, checked peer slots, and value preservation refining `Spec.Remap` |
 | [`lean/PencilSpec/Algorithm/Transpose.lean`](lean/PencilSpec/Algorithm/Transpose.lean) | Local transpose value-level correctness (`LocalTransposePlan::execute_views`) refining `Spec.Transpose` |
 | [`lean/PencilSpec/Algorithm/TransposeBuffer.lean`](lean/PencilSpec/Algorithm/TransposeBuffer.lean) | Packed peer buffer slot bijection and disjoint segments |
@@ -190,6 +191,34 @@ coordinates, invalid commit and recovery, mixed infinity and NaN, and infinite
 `hypot` with finite components), one reachable tail counterexample and a
 witness distinguishing stage-error activation from a complete overwrite.
 The separate Spec-only suite has 125 checks.
+
+### I/O format refinements
+
+`Algorithm.IoFormat` models a scalar as a value with a fixed-width, invertible
+byte codec. For IEEE data the value represents the bit pattern, including
+NaN payloads. The proofs assume this codec law rather than proving native
+floating-point conversions. `packView_at_logical_coord` and
+`decodeInto_inverts_packView` track each byte and logical value through
+independent memory permutations. Collection members occupy consecutive
+physical blocks along the last extra axis.
+
+`mpi_write_placement` connects local packing to the global byte image.
+`mpiIo_roundTrip_refines_spec` reads that image with a different distribution
+and proves logical value preservation. It assumes faithful transfer, not a
+particular process grid or MPI size limit. `mpiLayout_validated` separately
+checks the integer bounds required for execution, even on empty ranks.
+
+The collection model takes local compatibility results and individual gate
+outcomes as inputs. It computes the first bad index across ranks and the
+combined MPI byte limit before staging. It distinguishes named and anonymous
+control checks and publishes read results only after validation and cleanup.
+The HDF5 metadata proof uses MIN and MAX of rank-local success indicators.
+
+Ten concrete checks cover a 64-bit prefix overflow, a permutation round-trip,
+empty-rank bounds, permutation limits, scalar table lookups, v4 retirement,
+named retired widths, collection ordering, limit scope and below-limit
+acceptance. A separate theorem rejects empty collections before key checks.
+The 125 Spec-only checks are unchanged.
 
 ### Protocol proofs
 
