@@ -560,11 +560,7 @@ def memberError (b : Batch n m α) (i : Fin m) (rank : Fin n) : CollectionError 
   | none => .peerPreflight i.val
 
 /-- In-place failure poisons every rank. A rank whose out-of-place member
-returned successfully reports the peer's failure, not its own. A member can
-also fail before its transaction starts, in place or out of place, with its
-own preflight error and the member and workspace unchanged; in a `Prepared`
-batch that error is `otherPreflight` (`prepared_member_preflightErr`), as for a
-failed descriptor re-agreement in Rust's inner `begin_run`. -/
+returned successfully reports the peer's failure, not its own. -/
 def FailedMember (run : Run) (kind : Execution) (expected : α) (index : ℕ)
     (x y : Member α) (ws next : Workspace) (error : CollectionError) : Prop :=
   (run.inPlace = true ∧ (∃ e, error = .member index e) ∧
@@ -572,16 +568,27 @@ def FailedMember (run : Run) (kind : Execution) (expected : α) (index : ℕ)
   (run.inPlace = false ∧ (
     (error = .member index .invalidSpectrum ∧ RunContract run kind expected .invalidSpectrum x y ws next) ∨
     (error = .member index .stage ∧ RunContract run kind expected .oopStageErr x y ws next) ∨
-    (error = .peerExecution index ∧ RunContract run kind expected .success x y ws next))) ∨
-  (∃ e, error = .member index e ∧ RunContract run kind expected (.preflightErr e) x y ws next)
+    (error = .peerExecution index ∧ RunContract run kind expected .success x y ws next)))
 
+/-- A member fails before its transaction starts, in place or out of place,
+with its own preflight error and the member and workspace unchanged. In a
+`Prepared` batch that error is `otherPreflight` (`prepared_member_preflightErr`),
+as for a failed descriptor re-agreement in Rust's inner `begin_run`. -/
+def PreTransactionFailure (run : Run) (kind : Execution) (expected : α) (index : ℕ)
+    (x y : Member α) (ws next : Workspace) (error : CollectionError) : Prop :=
+  ∃ e, error = .member index e ∧ RunContract run kind expected (.preflightErr e) x y ws next
+
+/-- Member `k` fails the same way on every rank: either every rank fails before
+its transaction, or every rank takes a `FailedMember` outcome. -/
 def FailureAt (k : Fin m) (before after : Batch n m α) (errors : Fin n → CollectionError) : Prop :=
   (∃ rank e, errors rank = .member k.val e) ∧
-  ∀ r, (∀ i < k, after.member r i = Completed c.run (before.member r i) (c.expected r i) ∧
+  (∀ r, (∀ i < k, after.member r i = Completed c.run (before.member r i) (c.expected r i) ∧
       c.kinds r i ≠ .complexToReal false) ∧
-    FailedMember c.run (c.kinds r k) (c.expected r k) k.val (before.member r k)
-      (after.member r k) (before.work r) (after.work r) (errors r) ∧
-    ∀ i > k, after.member r i = before.member r i
+    ∀ i > k, after.member r i = before.member r i) ∧
+  ((∀ r, PreTransactionFailure c.run (c.kinds r k) (c.expected r k) k.val (before.member r k)
+      (after.member r k) (before.work r) (after.work r) (errors r)) ∨
+    ∀ r, FailedMember c.run (c.kinds r k) (c.expected r k) k.val (before.member r k)
+      (after.member r k) (before.work r) (after.work r) (errors r))
 
 inductive CollectionStep : CollectionOp m → CollectionOutcome n →
     CollectionState n m α → CollectionState n m α → Prop where
@@ -600,15 +607,15 @@ inductive CollectionStep : CollectionOp m → CollectionOutcome n →
   | panic {b k} (ok : Prepared c b) (prior : ∀ r, ∀ i < k, c.kinds r i ≠ .complexToReal false) :
       CollectionStep (.panic k) .aborted (.running b) .aborted
 
-/-- A member of a `Prepared` batch passed its preflight, so its preflight
-failure during execution is `otherPreflight` and changes nothing. -/
+/-- A member of a `Prepared` batch passed its preflight, so its failure before
+the transaction is `otherPreflight` and changes nothing. -/
 theorem prepared_member_preflightErr {b : Batch n m α} (ok : Prepared c b) (r : Fin n)
-    (k : Fin m) {e : Error} {y : Member α} {next : Workspace}
-    (h : RunContract c.run (c.kinds r k) (c.expected r k) (.preflightErr e) (b.member r k) y
-      (b.work r) next) :
-    e = .otherPreflight ∧ y = b.member r k ∧ next = b.work r := by
+    (k : Fin m) {error : CollectionError} {y : Member α} {next : Workspace}
+    (h : PreTransactionFailure c.run (c.kinds r k) (c.expected r k) k.val (b.member r k) y
+      (b.work r) next error) :
+    error = .member k.val .otherPreflight ∧ y = b.member r k ∧ next = b.work r := by
   have pass := ok.2.2 r k
-  obtain ⟨-, err, same⟩ := h
+  obtain ⟨e, rfl, -, err, same⟩ := h
   obtain ⟨rfl, rfl⟩ := Prod.mk.inj same
   unfold preflight resourceError at pass
   unfold resourceError at err

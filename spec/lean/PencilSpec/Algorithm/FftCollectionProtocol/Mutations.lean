@@ -93,7 +93,7 @@ theorem reject_two {n : ℕ} [NeZero n] {α : Type} {c : Collection n 2 α} {B B
     exact notDone eq
   · fin_cases k
     · exact first errors bad
-    · exact notDone ((bad.2 ρ).1 0 (by decide)).1
+    · exact notDone ((bad.2.1 ρ).1 0 (by decide)).1
 
 /-! ## Collection mutations -/
 
@@ -159,12 +159,13 @@ theorem m_skip_inner_agreement :
     cases out <;> simp [RunContract, ipJob, single, member, Completed, ApiDir.flip,
       PencilSpec.Spec.Transpose.PreflightFailurePreservesState] at h0 h1
   · refine reject_two 0 (by decide) fun errors bad => ?_
-    obtain ⟨-, failed, -⟩ := bad.2 1
-    rcases failed with ⟨-, -, rc⟩ | ⟨ip, -⟩ | ⟨-, -, -, -, same⟩
+    rcases bad.2.2 with pre | failed
+    · obtain ⟨-, -, -, -, same⟩ := pre 1
+      exact absurd (congrArg Prod.fst same) (by decide)
+    rcases failed 1 with ⟨-, -, rc⟩ | ⟨ip, -⟩
     · obtain ⟨-, -, -, -, -, -, -, carrier, -⟩ := rc
       exact absurd carrier (by decide)
     · exact absurd ip (by decide)
-    · exact absurd (congrArg Prod.fst same) (by decide)
 
 /-- A generic callback that is `Ok` on rank 1 and `Err` on rank 0. -/
 def mixed : Fin 2 → Option Error := fun r => if r = 0 then some .stage else none
@@ -191,18 +192,13 @@ theorem m_generic_execute_member_skip_agreement :
     funext r
     fin_cases r <;> rfl
   · refine reject_two 0 (by decide) fun errors bad => ?_
-    exact absurd ((bad.2 1).2.2 1 (by decide)) (by decide)
+    exact absurd ((bad.2.1 1).2 1 (by decide)) (by decide)
 
 theorem failedMember_usable {α : Type} {run : Run} {kind : Execution} {expected : α} {index : ℕ}
     {x y : Member α} {ws next : Workspace} {error : CollectionError}
     (h : FailedMember run kind expected index x y ws next error) : next.state = .usable := by
-  rcases h with ⟨-, -, rc⟩ | ⟨-, ⟨-, rc⟩ | ⟨-, rc⟩ | ⟨-, rc⟩⟩ | ⟨-, -, usable, -, same⟩
-  · exact rc.2.2.2.2.2.2.2.2
-  · exact rc.2.2.2.2.2.2.2.2
-  · exact rc.2.2.2.2.2.2.2.2
-  · exact rc.2.2.2.2.2.2.2.2
-  · rw [(Prod.mk.inj same).2]
-    exact usable
+  rcases h with ⟨-, -, rc⟩ | ⟨-, ⟨-, rc⟩ | ⟨-, rc⟩ | ⟨-, rc⟩⟩ <;>
+    exact rc.2.2.2.2.2.2.2.2
 
 def s4 : Setup 2 2 ℕ := uniform false true accept fun i => if i = 0 then overlapFault else quiet
 
@@ -221,8 +217,12 @@ theorem m_panic_collective_recovery :
   rcases running_returned h with done | ⟨k, errors, bad⟩
   · obtain ⟨-, -, -, -, -, -, -, -, usable⟩ := done 0 0
     revert usable; decide
-  · have usable := failedMember_usable (bad.2 0).2.1
-    revert usable; decide
+  · rcases bad.2.2 with pre | failed
+    · obtain ⟨-, -, -, -, same⟩ := pre 0
+      have work := (Prod.mk.inj same).2
+      revert work; decide
+    · have usable := failedMember_usable (failed 0)
+      revert usable; decide
 
 def mismatchCalls : Fin 2 → RankCall :=
   fun r => if r = 0 then call false false .pointToPoint else call false false .allToAllv
@@ -331,7 +331,7 @@ theorem m_fail_mutates_suffix :
     (fun r i => by fin_cases r <;> fin_cases i <;> decide), _, _, _, _, rfl,
     .fail (by decide) (fun _ => rfl) rfl (by decide) rfl, ?_⟩
   refine reject_two 0 (by decide) fun errors bad => ?_
-  exact absurd ((bad.2 0).2.2 1 (by decide)) (by decide)
+  exact absurd ((bad.2.1 0).2 1 (by decide)) (by decide)
 
 /-! ## The inner descriptor re-agreement (#358) -/
 
@@ -388,11 +388,13 @@ theorem m_reagree_without_agreement :
   · obtain ⟨-, -, -, -, -, -, -, eq, -⟩ := done 1 1
     exact absurd eq (by decide)
   · fin_cases k
-    · exact absurd ((bad.2 0).2.2 1 (by decide)) (by decide)
-    · rcases (bad.2 0).2.1 with ⟨-, -, rc⟩ | ⟨op, -⟩ | ⟨-, -, -, -, same⟩
+    · exact absurd ((bad.2.1 0).2 1 (by decide)) (by decide)
+    · rcases bad.2.2 with pre | failed
+      · obtain ⟨-, -, -, -, same⟩ := pre 0
+        exact absurd (congrArg Prod.fst same) (by decide)
+      rcases failed 0 with ⟨-, -, rc⟩ | ⟨op, -⟩
       · obtain ⟨-, -, -, -, -, -, -, carrier, -⟩ := rc
         exact absurd carrier (by decide)
       · exact absurd op (by decide)
-      · exact absurd (congrArg Prod.fst same) (by decide)
 
 end PencilSpec.Algorithm.FftCollectionProtocol.Mutations

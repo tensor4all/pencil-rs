@@ -132,7 +132,7 @@ runs the forward real transform.
 | `*_with_engine`, overlap and timing | `EngineAgreement` requires serial CPU engines with equal providers, FFTW planning modes and thread counts. Overlap requires out-of-place point-to-point execution. `TimingContract` uses each rank's own measurements only on success. |
 | Endpoint checks | `ExecutionFor` checks DC and even-length Nyquist planes separately per batch after the normalized transverse inverse. Runtime finiteness and tolerance inputs are explicit. `InvalidSpectrum` preserves the destination and permits scratch reuse. |
 | Workspaces and in-place carriers | `RunContract` preserves every resource on preflight rejection. An ordinary out-of-place stage error may change the destination. An overlap panic invalidates the workspace. Only same-type plans support in-place runs. Failure during execution poisons the carrier on every rank. |
-| Collections | `entryError` checks header, independent counts, emptiness, descriptor and overlap before `FirstRejected` selects a member. `FailureAt` keeps the completed prefix, applies the single-member contract at the failing index and preserves the untouched suffix. A member can also fail before its transaction starts, in place or out of place, with its carrier, destination and workspace unchanged; in a `Prepared` batch its error is `otherPreflight` (`prepared_member_preflightErr`). A member panic reaches terminal `aborted`. |
+| Collections | `entryError` checks header, independent counts, emptiness, descriptor and overlap before `FirstRejected` selects a member. `FailureAt` keeps the completed prefix, applies the single-member contract at the failing index and preserves the untouched suffix. A member can also fail before its transaction starts (`PreTransactionFailure`), in place or out of place, with its carrier, destination and workspace unchanged; in a `Prepared` batch its error is `otherPreflight` (`prepared_member_preflightErr`). The failing member fails the same way on every rank: either every rank fails before its transaction or every rank takes a `FailedMember` outcome, so an in-place failure never leaves one rank poisoned and another active. A member panic reaches terminal `aborted`. |
 
 The route specifies legal layouts, not the planner's exact choice. Resource
 checks treat payloads as opaque values and take expected results as inputs.
@@ -197,7 +197,7 @@ modeled. This module adds four positive witnesses (a three-cycle with duplicate
 coordinates, invalid commit and recovery, mixed infinity and NaN, and infinite
 `hypot` with finite components), one reachable tail counterexample and a
 witness distinguishing stage-error activation from a complete overwrite.
-The separate Spec-only suite has 126 checks.
+The separate Spec-only suite has 127 checks.
 
 ### I/O format refinements
 
@@ -225,7 +225,7 @@ Ten concrete checks cover a 64-bit prefix overflow, a permutation round-trip,
 empty-rank bounds, permutation limits, scalar table lookups, v4 retirement,
 named retired widths, collection ordering, limit scope and below-limit
 acceptance. A separate theorem rejects empty collections before key checks.
-The 126 Spec-only checks are unchanged.
+The 127 Spec-only checks are unchanged.
 
 ### I/O session refinements
 

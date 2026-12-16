@@ -400,10 +400,13 @@ theorem fftCollection_perRank_labelled_refines {l : Label n m} {a b : Machine n 
     have column : b.column ⟨k, h⟩ = b0.column ⟨k, h⟩ := column_eq s h
       ⟨prep, usable, h.le, work, before, after⟩
     refine CollectionStep.fail (k := ⟨k, h⟩) (errors := errors) prep
-      ⟨⟨0, outcomeError out, by rw [eq]⟩, fun r => ⟨fun i hi => ?_, ?_, fun i hi => ?_⟩⟩
+      ⟨⟨0, outcomeError out, by rw [eq]⟩, fun r => ⟨fun i hi => ?_, fun i hi => ?_⟩, .inr fun r => ?_⟩
     · have ne : i ≠ ⟨k, h⟩ := fun e => by subst e; exact lt_irrefl _ hi
       simp only [CBatch.abs, CBatch.update, ne, ite_false]
       exact before r i hi
+    · have ne : i ≠ ⟨k, h⟩ := fun e => by subst e; exact lt_irrefl _ hi
+      simp only [CBatch.abs, CBatch.update, ne, ite_false]
+      exact after r i hi.le
     · have rc := c.2.1 r
       rw [column, work] at rc
       simp only [CBatch.abs, CBatch.update, ite_true]
@@ -418,26 +421,23 @@ theorem fftCollection_perRank_labelled_refines {l : Label n m} {a b : Machine n 
           · have := ((resource_none rc.2.1).2.1 ip).1
             simp only [Setup.job] at kind this
             simp [kind] at this
-        exact .inr (.inl ⟨op, .inl ⟨rfl, rc⟩⟩)
+        exact .inr ⟨op, .inl ⟨rfl, rc⟩⟩
       · subst o
         unfold Job.failedOutcome at rc ⊢
         cases ip : s.run.inPlace <;> simp only [Setup.job, ip] at rc ⊢
-        · exact .inr (.inl ⟨ip, .inr (.inl ⟨rfl, rc⟩)⟩)
+        · exact .inr ⟨ip, .inr (.inl ⟨rfl, rc⟩)⟩
         · exact .inl ⟨ip, ⟨_, rfl⟩, rc⟩
       · exact absurd o calm
-    · have ne : i ≠ ⟨k, h⟩ := fun e => by subst e; exact lt_irrefl _ hi
-      simp only [CBatch.abs, CBatch.update, ne, ite_false]
-      exact after r i hi.le
   | @unready b0 b k errors h bad label =>
     obtain ⟨prep, usable, -, work, before, after⟩ := inv
     obtain ⟨-, eq⟩ := memberResult_some label
     refine CollectionStep.fail (k := ⟨k, h⟩) prep ⟨⟨0, .otherPreflight, by rw [eq]⟩,
-      fun r => ⟨fun i hi => before r i hi, ?_, fun i hi => after r i hi.le⟩⟩
+      fun r => ⟨fun i hi => before r i hi, fun i hi => after r i hi.le⟩, .inl fun r => ?_⟩
     have same : b.member r ⟨k, h⟩ = b0.member r ⟨k, h⟩ := after r _ le_rfl
     simp only [CBatch.abs, same, work]
     rw [eq]
-    exact .inr (.inr ⟨_, rfl, Ws.abs_usable (usable r),
-      .inr (resource_structural _ (prepared_err s prep r ⟨k, h⟩)), rfl⟩)
+    exact ⟨_, rfl, Ws.abs_usable (usable r),
+      .inr (resource_structural _ (prepared_err s prep r ⟨k, h⟩)), rfl⟩
   | panic h _ ran =>
     exact CollectionStep.panic (k := ⟨_, h⟩) inv.1 fun r i hi => (inv.2.2.2.2.1 r i hi).2
   | finish =>
