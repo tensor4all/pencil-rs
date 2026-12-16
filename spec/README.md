@@ -102,6 +102,28 @@ It tracks metadata sizes, not native object addresses or an exact traversal
 order. It does not model process crashes, native resource ownership or
 progress of a collective. Fail-stop is a terminal observation, not recovery.
 
+### `pencil-fft` distributed transforms
+
+[`DistributedFft`](lean/PencilSpec/Spec/DistributedFft.lean) separates the exact
+mathematical transform from execution and resource state. A standalone
+`irfftn` plan runs the backward transform in `forward_into`. Its `inverse_into`
+runs the forward real transform.
+
+| Public behavior | Spec contract |
+|---|---|
+| `fftn`, `rfftn`, `irfftn`, `r2rn`, `dhtn` | `ValidPlan` requires positive extents, canonical input and resolved spatial axes. `ValidRequest` binds the real axis, explicit C2R lengths and R2R kinds to the request. `ValidRoute` requires each stage axis to be local. |
+| `forward_into`, `inverse_into` | `DistributedFftPreservesGlobal` relates owned values through abstract storage bijections to `globalTransform` for each extra index. R2C transforms the real axis first. C2R applies transverse inverses first. `scale_by_axis` factors normalization using logical lengths, including the DCT/DST composition factors. |
+| `*_with_engine`, overlap and timing | `EngineAgreement` requires serial CPU engines with equal providers, FFTW planning modes and thread counts. Overlap requires out-of-place point-to-point execution. `TimingContract` uses each rank's own measurements only on success. |
+| Endpoint checks | `ExecutionFor` checks DC and even-length Nyquist planes separately per batch after the normalized transverse inverse. Runtime finiteness and tolerance inputs are explicit. `InvalidSpectrum` preserves the destination and permits scratch reuse. |
+| Workspaces and in-place carriers | `RunContract` preserves every resource on preflight rejection. An ordinary out-of-place stage error may change the destination. An overlap panic invalidates the workspace. Only same-type plans support in-place runs. Failure during execution poisons the carrier on every rank. |
+| Collections | `entryError` checks header, independent counts, emptiness, descriptor and overlap before `FirstRejected` selects a member. `FailureAt` keeps the completed prefix, applies the single-member contract at the failing index and preserves the untouched suffix. A member panic reaches terminal `aborted`. |
+
+The route specifies legal layouts, not the planner's exact choice. Resource
+checks treat payloads as opaque values and take expected results as inputs.
+`SingleRun` instantiates those results with the exact transform. No timing
+magnitudes, IEEE rounding, allocation counts or MPI progress are proved.
+A single in-place panic describes local poisoning only. It need not return.
+
 ### `PencilSpec.Algorithm.*` (concrete algorithms refining `Spec`)
 
 | Path | Covers |

@@ -1,0 +1,598 @@
+import PencilSpec.Spec.Distribution
+import PencilSpec.Spec.ArrayOps
+import PencilSpec.Spec.Transpose
+import PencilSpec.Spec.Protocol
+import PencilSpec.Spec.Fft
+import PencilSpec.Spec.R2cNd
+import PencilSpec.Spec.FftApi
+
+/-! Exact transforms, distributed value preservation and the observable state of
+single and collection calls. API direction refers to the plan's endpoints. -/
+namespace PencilSpec.Spec.DistributedFft
+
+open PencilSpec.Spec.Distribution PencilSpec.Spec.Fft PencilSpec.Spec.FftApi
+open PencilSpec.Spec.R2cNd PencilSpec.Spec.ArrayOps
+
+variable {N M n m : ℕ} {α : Type}
+
+inductive ApiDir where
+  | forward | inverse
+  deriving DecidableEq
+
+def ApiDir.flip : ApiDir → ApiDir
+  | .forward => .inverse
+  | .inverse => .forward
+
+inductive MathDir where
+  | forward | backward
+  deriving DecidableEq
+
+inductive Transform (N : ℕ) where
+  | c2c (norm : FftNorm)
+  | r2c (axis : Fin N) (norm : FftNorm)
+  | c2r (axis : Fin N) (norm : FftNorm)
+  | r2r (kind : Fin N → R2rKind) (norm : R2rNorm)
+  | dht (norm : R2rNorm)
+
+def Transform.direction (t : Transform N) (d : ApiDir) : MathDir :=
+  match t, d with
+  | .c2r .., .forward => .backward
+  | .c2r .., .inverse => .forward
+  | _, .forward => .forward
+  | _, .inverse => .backward
+
+def Transform.realAxis : Transform N → Option (Fin N)
+  | .r2c a _ | .c2r a _ => some a
+  | _ => none
+
+abbrev Coord (N : ℕ) := Fin N → ℕ
+abbrev Field (N : ℕ) := Coord N → ℂ
+
+/-- `full` always uses the logical real length, never the stored half extent. -/
+structure Plan (N : ℕ) where
+  full : Coord N
+  axes : List (Fin N)
+  distinct : axes.Nodup
+  nonempty : axes ≠ []
+  transform : Transform N
+  extra : List ℕ
+
+def Plan.endpoint (p : Plan N) (dir : ApiDir) : Coord N :=
+  match p.transform.realAxis, p.transform.direction dir with
+  | some a, .backward => Function.update p.full a (halfSpectrumLen (p.full a))
+  | _, _ => p.full
+
+theorem fft_scale_product (norm : FftNorm) (xs : List ℕ) :
+    norm.forwardScale xs.prod = (xs.map norm.forwardScale).prod ∧
+    norm.backwardScale xs.prod = (xs.map norm.backwardScale).prod := by
+  induction xs with
+  | nil => cases norm <;> simp [FftNorm.forwardScale, FftNorm.backwardScale]
+  | cons a as ih =>
+    rw [List.prod_cons, List.map_cons, List.map_cons, List.prod_cons, List.prod_cons, ← ih.1, ← ih.2]
+    cases norm <;> simp [FftNorm.forwardScale, FftNorm.backwardScale, mul_comm]
+
+theorem r2r_scale_product (norm : R2rNorm) (xs : List ℕ) :
+    norm.scale xs.prod = (xs.map norm.scale).prod := by
+  induction xs with
+  | nil => cases norm <;> simp [R2rNorm.scale]
+  | cons a as ih =>
+    rw [List.prod_cons, List.map_cons, List.prod_cons, ← ih]
+    cases norm <;> simp [R2rNorm.scale, mul_comm]
+
+def effectiveKind (d : ApiDir) (k : R2rKind) :=
+  match d with | .forward => k | .inverse => k.backwardKind
+
+def Plan.factor (p : Plan N) (axis : Fin N) : ℕ :=
+  match p.transform with
+  | .r2r kind _ => (kind axis).normalizationFactor (p.full axis)
+  | _ => p.full axis
+
+noncomputable def Plan.scale (p : Plan N) (dir : ApiDir) : ℝ :=
+  let total := (p.axes.map p.factor).prod
+  match p.transform with
+  | .r2r _ norm | .dht norm => norm.scale total
+  | .c2c norm | .r2c _ norm | .c2r _ norm =>
+    match p.transform.direction dir with
+    | .forward => norm.forwardScale total
+    | .backward => norm.backwardScale total
+
+theorem scale_by_axis (p : Plan N) (d : ApiDir) :
+    p.scale d = (p.axes.map fun a => match p.transform with
+      | .r2r _ norm | .dht norm => norm.scale (p.factor a)
+      | .c2c norm | .r2c _ norm | .c2r _ norm => match p.transform.direction d with
+        | .forward => norm.forwardScale (p.factor a)
+        | .backward => norm.backwardScale (p.factor a)).prod := by
+  unfold Plan.scale
+  cases ht : p.transform <;> cases d <;>
+    simp only [Transform.direction, (fft_scale_product _ _).1, (fft_scale_product _ _).2,
+      r2r_scale_product, List.map_map, Function.comp_def]
+
+noncomputable def fourierKernel (d : MathDir) (shape : Coord N) (a : Fin N) (j k : ℕ) : ℂ :=
+  match d with
+  | .forward => dftKernel (shape a) j k
+  | .backward => starRingEnd ℂ (dftKernel (shape a) j k)
+
+/-- A half-spectrum line is computed before any complex transverse stage. -/
+noncomputable def r2cNd (p : Plan N) (a : Fin N) (x : Coord N → ℝ) : Field N :=
+  applyAxisList p.full p.axes.dropLast (fourierKernel .forward p.full) fun g =>
+    r2c (p.full a) (fun j => x (Function.update g a j)) (g a)
+
+noncomputable def transverseInverse (p : Plan N) (x : Field N) : Field N :=
+  applyAxisList p.full p.axes.dropLast (fourierKernel .backward p.full) x
+
+/-- Do not project onto the real line until after the transverse inverse. -/
+noncomputable def c2rNd (p : Plan N) (a : Fin N) (x : Field N) (g : Coord N) : ℝ :=
+  c2r (p.full a) (fun k => transverseInverse p x (Function.update g a k)) (g a)
+
+/-- Real endpoints are embedded in ℂ. Real-to-real kernels also act on the
+imaginary part of a complex input. The DHT coefficient is `cos + sin`. -/
+noncomputable def globalTransform (p : Plan N) (d : ApiDir) (x : Field N) (g : Coord N) : ℂ :=
+  let direction := p.transform.direction d
+  (p.scale d : ℂ) * match p.transform with
+    | .c2c _ => applyAxisList p.full p.axes (fourierKernel direction p.full) x g
+    | .r2c a _ | .c2r a _ => match direction with
+      | .forward => r2cNd p a (fun i => (x i).re) g
+      | .backward => (c2rNd p a x g : ℂ)
+    | .r2r kind _ => applyAxisList p.full p.axes
+        (fun a j k => ↑(r2rCoeff (effectiveKind d (kind a)) (p.full a) j k)) x g
+    | .dht _ => applyAxisList p.full p.axes (fun a j k =>
+        let z := dftKernel (p.full a) j k
+        ((z.re - z.im : ℝ) : ℂ)) x g
+
+/-! ## Requests and legal distributed routes -/
+
+inductive Error where
+  | invalidDimensions | zeroGlobalExtent | invalidInputLayout | invalidAxes | invalidShape
+  | invalidKinds | unsupported | workspaceMismatch | invalidCarrierState | invalidSpectrum
+  | stage | peerPanicked | otherPreflight
+  deriving DecidableEq
+
+def Canonical (input : Layout N M) : Prop :=
+  input.perm = Equiv.refl _ ∧ ∀ t, (input.dist.decomp t).val = N - M + t.val
+
+/-- Classify shape errors after axis resolution. A valid explicit shape for a
+standalone C2R plan must restore the real length in the last position. -/
+def c2rShapeError (input : Coord N) (axes : List (Fin N)) (request : Option (List ℕ)) :
+    Option Error :=
+  match request, axes.getLast? with
+  | some lengths, some a =>
+    let real := lengths.getLast?.getD 0
+    if lengths.length ≠ axes.length ∨ real = 0 then some .invalidShape
+    else if lengths.dropLast ≠ axes.dropLast.map input ∨ halfSpectrumLen real ≠ input a
+      then some .unsupported else none
+  | _, _ => some .invalidShape
+
+def ValidRequest (p : Plan N) (listed : List ℤ) (shape : Option (List ℕ))
+    (kinds : List R2rKind) : Prop :=
+  resolveAxes N listed = some p.axes ∧ match p.transform with
+    | .r2c a _ => RfftnRequestValid N (p.endpoint .forward) listed shape a (p.endpoint .inverse)
+    | .c2r a _ => IrfftnRequestValid N (p.endpoint .forward) listed shape a (p.endpoint .inverse)
+    | .r2r kind _ => shape = none ∧ (kinds.length = 1 ∨ kinds.length = p.axes.length) ∧
+      (∀ i : Fin p.axes.length, kinds[if kinds.length = 1 then 0 else i.val]? = some (kind p.axes[i])) ∧
+      ∀ a ∈ p.axes, (kind a).ValidLen (p.full a)
+    | .c2c _ | .dht _ => shape = none
+
+def ValidPlan (p : Plan N) (input : Layout N M) : Prop :=
+  0 < M ∧ M < N ∧ (∀ a, 0 < p.full a) ∧ (∀ t, 0 < input.dist.grid t) ∧ Canonical input ∧
+  input.dist.globalShape = p.endpoint .forward ∧
+  ∃ listed shape kinds, ValidRequest p listed shape kinds
+
+/-- A stage transforms one full local line. A route can change distribution
+between stages, but cannot split the axis currently being transformed. -/
+structure Stage (N M : ℕ) where
+  axis : Fin N
+  layout : Layout N M
+
+def StageOrder (p : Plan N) (axes : List (Fin N)) : Prop :=
+  axes.Perm p.axes ∧ match p.transform with
+    | .r2c a _ => axes.head? = some a
+    | .c2r a _ => axes.getLast? = some a
+    | _ => True
+
+def ValidRoute (p : Plan N) (input output : Layout N M) (stages : List (Stage N M)) : Prop :=
+  ValidPlan p input ∧ output.dist.globalShape = p.endpoint .inverse ∧
+  output.topoId = input.topoId ∧ output.dist.grid = input.dist.grid ∧
+  StageOrder p (stages.map Stage.axis) ∧
+  (∀ stage ∈ stages, stage.layout.topoId = input.topoId ∧
+    stage.layout.dist.grid = input.dist.grid ∧
+    (∀ t, stage.layout.dist.decomp t ≠ stage.axis) ∧
+    stage.layout.dist.globalShape = (match p.transform with
+      | .r2c .. => p.endpoint .inverse
+      | _ => p.endpoint .forward)) ∧
+  ∃ last, stages.getLast? = some last ∧ last.layout.dist.decomp = output.dist.decomp ∧
+    last.layout.perm = output.perm
+
+/-- A local slot exists only for an owned point. `extra` stays identical at
+both endpoints, independent of the number of redistribution stages. -/
+structure Storage (P : PencilDist N M) (extra : List ℕ) where
+  len : (Fin M → ℕ) → ℕ
+  layout : ∀ c, LocalStorageLayout (Point P c extra) (len c) extra.prod
+  buf : ∀ c, Fin (len c * extra.prod) → ℂ
+
+def Represents {P : PencilDist N M} {extra : List ℕ} (data : Storage P extra)
+    (global : Fin extra.prod → Field N) : Prop :=
+  ∀ c (i : Point P c extra), data.buf c ((data.layout c).slot i) =
+    global (extraEquiv extra ⟨i.val.2, i.property.2⟩) i.val.1
+
+/-- Every logical field can be placed in a fixed choice of legal slot maps,
+including on empty ranks. No particular storage order is needed here. -/
+theorem storage_exists (P : PencilDist N M) (extra : List ℕ) (x : Fin extra.prod → Field N) :
+    ∃ data : Storage P extra, Represents data x := by
+  classical
+  let encode (c : Fin M → ℕ) (g : Spatial P c) : ∀ i, Fin (P.globalShape i) :=
+    fun i => ⟨g.val i, g.property.2.1 i⟩
+  have inj (c) : Function.Injective (encode c) := by
+    intro g h eq
+    exact Subtype.ext (funext fun i => congrArg Fin.val (congrFun eq i))
+  let spatialFinite (c) : Fintype (Spatial P c) := Fintype.ofInjective _ (inj c)
+  choose layout _ using fun c => factoredLayout_exists (Fintype.equivFin (Spatial P c)) extra
+  let value (c) (i : Point P c extra) := x (extraEquiv extra ⟨i.val.2, i.property.2⟩) i.val.1
+  refine ⟨⟨fun c => Fintype.card (Spatial P c), layout,
+    fun c j => value c ((layout c).slot.symm j)⟩, ?_⟩
+  intro c i
+  change value c ((layout c).slot.symm ((layout c).slot i)) = value c i
+  rw [Equiv.symm_apply_apply]
+
+def DistributedFftPreservesGlobal (p : Plan N) (input output : Layout N M)
+    (stages : List (Stage N M)) (d : ApiDir)
+    (src : Storage (if d = .forward then input.dist else output.dist) p.extra)
+    (dst : Storage (if d = .forward then output.dist else input.dist) p.extra) : Prop :=
+  ValidRoute p input output stages ∧ ∃ x, Represents src x ∧
+    (p.transform.realAxis ≠ none → p.transform.direction d = .forward →
+      ∀ e g, (∀ a, g a < p.full a) → (x e g).im = 0) ∧
+    Represents dst (fun e => globalTransform p d (x e))
+
+/-! ## Planning, options and the C2R validation boundary -/
+
+noncomputable def inputError (input : Layout N M) : Option Error := by
+  classical
+  exact if M = 0 ∨ N ≤ M then some .invalidDimensions
+    else if ∃ a, input.dist.globalShape a = 0 then some .zeroGlobalExtent
+    else if ¬ Canonical input then some .invalidInputLayout else none
+
+noncomputable def r2rError (full : Coord N) (axes : List (Fin N)) (shape : Option (List ℕ))
+    (kinds : List R2rKind) : Option Error := by
+  classical
+  let pairs := axes.zip (if kinds.length = 1 then List.replicate axes.length (kinds.headD .dctI)
+    else kinds)
+  exact if shape.isSome then some .unsupported
+    else if kinds.length ≠ 1 ∧ kinds.length ≠ axes.length then some .invalidKinds
+    else if ∀ pair ∈ pairs, pair.2.ValidLen (full pair.1) then none else some .invalidShape
+
+inductive Provider where
+  | cpu
+  | fftw (measure : Bool) (threads : ℕ) (positive : 0 < threads)
+
+structure Engine where
+  cpuThreads : ℕ
+  provider : Provider
+
+def EngineAgreement [NeZero n] (engines : Fin n → Engine) : Prop :=
+  (∀ r, (engines r).cpuThreads = 1) ∧ ∀ r, (engines r).provider = (engines 0).provider
+
+inductive Method where
+  | pointToPoint | allToAllv
+  deriving DecidableEq
+
+def overlapUnsupported (inPlace overlap : Bool) (method : Method) : Bool :=
+  overlap && (inPlace || method != .pointToPoint)
+
+def OverlapContract (inPlace overlap : Bool) (method : Method) (error : Option Error) : Prop :=
+  error = if overlapUnsupported inPlace overlap method then some .unsupported else none
+
+/-- Rank-local observations, not a reduction. Successful runs with or without
+instrumentation and overlap have the same required values. -/
+def TimingContract (timing success : Bool) (localTimes : Fin n → ℕ)
+    (report : Fin n → Option ℕ) (actual expected : α) : Prop :=
+  (success = true → actual = expected) ∧
+  ∀ r, report r = if timing && success then some (localTimes r) else none
+
+/-- Exact finite statistics of one endpoint plane. `finite` records the
+runtime checks on components, tolerances and reduction results separately. -/
+structure Plane where
+  finite : Bool
+  maxIm : ℝ
+  normRe : ℝ
+  normIm : ℝ
+
+def SpectrumAccepted (realLen batches : ℕ) (absTol relTol : ℝ)
+    (planes : Fin batches → ℕ → Plane) : Prop :=
+  ∀ b k, IsConstrainedEndpoint realLen k →
+    let stats := planes b k
+    stats.finite = true ∧ SpectrumPlaneAccepted absTol relTol stats.maxIm stats.normRe stats.normIm
+
+/-- Logical values on the complex side of the boundary, after the normalized
+transverse inverse stages but before the real-axis projection. -/
+noncomputable def boundaryValues (p : Plan N) (norm : FftNorm) (x : Field N) (g : Coord N) : ℂ :=
+  ↑(norm.backwardScale (p.axes.dropLast.map p.full).prod) * transverseInverse p x g
+
+/-! ## Single-call transactions -/
+
+inductive CarrierState where
+  | active (dir : ApiDir) | poisoned
+  deriving DecidableEq
+
+inductive WorkspaceState where
+  | usable | unusable
+  deriving DecidableEq
+
+structure Workspace where
+  owner : ℕ
+  inPlaceOnly : Bool
+  state : WorkspaceState
+  scratch : ℕ
+  deriving DecidableEq
+
+structure Member (α : Type) where
+  src : α
+  dst : α
+  carrierOwner : ℕ
+  carrier : CarrierState
+  deriving DecidableEq
+
+structure Run where
+  plan : ℕ
+  dir : ApiDir
+  inPlace : Bool
+  method : Method
+  overlap : Bool
+  deriving DecidableEq
+
+def OwnershipContract (run : Run) (x : Member α) (ws : Workspace) : Prop :=
+  ws.owner = run.plan ∧ ws.state = .usable ∧
+    (if run.inPlace then x.carrierOwner = run.plan else ws.inPlaceOnly = false)
+
+/-- The same-type carrier stores its current payload in `dst`; `src` is an
+immutable out-of-place input. Plan identity is fixed by the run parameter. -/
+def resourceError (run : Run) (sameType : Bool) (x : Member α) (ws : Workspace) : Option Error := by
+  letI : Decidable (OwnershipContract run x ws) := by
+    unfold OwnershipContract
+    split <;> infer_instance
+  exact if run.inPlace && !sameType then some .unsupported
+    else if overlapUnsupported run.inPlace run.overlap run.method then some .unsupported
+    else if ¬ OwnershipContract run x ws then some .workspaceMismatch
+    else if run.inPlace && x.carrier != .active run.dir then some .invalidCarrierState else none
+
+inductive Execution where
+  | sameType | realToComplex | complexToReal (accepted : Bool)
+  deriving DecidableEq
+
+inductive RunOutcome where
+  | preflightErr (error : Error)
+  | success | invalidSpectrum | oopStageErr | oopOverlapPanic | ipExecErr | ipPanic
+  deriving DecidableEq
+
+def Completed (run : Run) (before : Member α) (expected : α) : Member α :=
+  { before with dst := expected, carrier := if run.inPlace then .active run.dir.flip else before.carrier }
+
+/-- Ordinary stage failure permits partial output. Only an overlap panic
+invalidates the workspace. `ipPanic` describes the local unwind only, not an
+MPI return or any promise of progress. -/
+def RunContract (run : Run) (kind : Execution) (expected : α) (outcome : RunOutcome)
+    (x y : Member α) (ws next : Workspace) : Prop :=
+  let err := resourceError run (kind == .sameType) x ws
+  match outcome with
+  | .preflightErr e => (err = some e ∨ (err = none ∧ e = .otherPreflight)) ∧
+      Transpose.PreflightFailurePreservesState (x, ws) (y, next)
+  | _ => err = none ∧ y.src = x.src ∧ y.carrierOwner = x.carrierOwner ∧
+      next.owner = ws.owner ∧ next.inPlaceOnly = ws.inPlaceOnly ∧
+      match outcome with
+      | .success => kind ≠ .complexToReal false ∧ y = Completed run x expected ∧ next.state = .usable
+      | .invalidSpectrum => kind = .complexToReal false ∧ y = x ∧ next.state = .usable
+      | .oopStageErr => run.inPlace = false ∧ y.carrier = x.carrier ∧ next.state = .usable
+      | .oopOverlapPanic => run.inPlace = false ∧ run.overlap = true ∧ y.carrier = x.carrier ∧
+          next.state = .unusable
+      | .ipExecErr => run.inPlace = true ∧ y.carrier = .poisoned ∧ next.state = .usable
+      | .ipPanic => run.inPlace = true ∧ y.carrier = .poisoned
+      | .preflightErr _ => False
+
+/-- An asymmetric stage error still poisons all carriers. Each rank retains
+its own diagnostic. A panic inside an overlap callback unwinds locally;
+peers return `PeerPanicked` and the workspace is not reusable. -/
+inductive RankFailure where
+  | localError (code : ℕ) | unwind | peerPanicked
+  deriving DecidableEq
+
+def AgreedFailure [NeZero n] (run : Run) (kind : Execution) (expected : Fin n → α)
+    (out : RunOutcome) (failure : Fin n → RankFailure) (x y : Fin n → Member α)
+    (ws next : Fin n → Workspace) : Prop :=
+  (∀ r, RunContract run kind (expected r) out (x r) (y r) (ws r) (next r)) ∧
+  match out with
+  | .ipExecErr => ∀ r, ∃ code, failure r = .localError code
+  | .oopOverlapPanic => (∃ r, failure r = .unwind) ∧
+      ∀ r, failure r = .unwind ∨ failure r = .peerPanicked
+  | _ => False
+
+def carrierSystem : Protocol.System CarrierState where
+  init c := c = .active .forward
+  next c t := ∃ d, c = .active d ∧ (t = .active d.flip ∨ t = .poisoned)
+
+theorem poisoned_never_recovers (dir) : ¬ carrierSystem.Allowed .poisoned (.active dir) := by
+  rintro (⟨_, h, _⟩ | h) <;> cases h
+
+theorem poisoned_run_rejected {run : Run} {kind : Execution} {expected : α}
+    {outcome} {x y : Member α} {ws next} (ip : run.inPlace = true) (poison : x.carrier = .poisoned)
+    (step : RunContract run kind expected outcome x y ws next) : y = x ∧ next = ws := by
+  have blocked : resourceError run (kind == .sameType) x ws ≠ none := by
+    simp only [resourceError, ip, poison]; split_ifs <;> simp_all
+  cases outcome <;> simp only [RunContract] at step
+  · exact Prod.mk.inj step.2
+  all_goals exact (blocked step.1).elim
+
+theorem unusable_rejected (run : Run) (x : Member α) (ws : Workspace)
+    (dead : ws.state = .unusable) : ¬ OwnershipContract run x ws := by
+  intro h
+  have := h.2.1
+  rw [dead] at this
+  contradiction
+
+/-- The flags refer to the post-transverse values and their reductions. Only
+DC and a present even Nyquist plane are inspected in each extra batch. -/
+def BoundaryStatistics (p : Plan N) (a : Fin N) (norm : FftNorm)
+    (input : Fin p.extra.prod → Field N) (planes : Fin p.extra.prod → ℕ → Plane) : Prop :=
+  ∀ b k, IsConstrainedEndpoint (p.full a) k → (planes b k).finite = true →
+    ∃ points : Finset (Coord N),
+      (∀ g, g ∈ points ↔ g a = k ∧ ∀ i, g i < p.full i) ∧
+      let z := boundaryValues p norm (input b)
+      let stats := planes b k
+      (∀ g ∈ points, |(z g).im| ≤ stats.maxIm) ∧
+      (∃ g ∈ points, |(z g).im| = stats.maxIm) ∧
+      stats.normRe = Real.sqrt (∑ g ∈ points, (z g).re ^ 2) ∧
+      stats.normIm = Real.sqrt (∑ g ∈ points, (z g).im ^ 2)
+
+def ExecutionFor (p : Plan N) (dir : ApiDir) (input : Fin p.extra.prod → Field N)
+    (absTol relTol : ℝ) (planes : Fin p.extra.prod → ℕ → Plane) (kind : Execution) : Prop :=
+  match p.transform with
+  | .c2r a norm | .r2c a norm =>
+    match p.transform.direction dir with
+    | .forward => kind = .realToComplex
+    | .backward => BoundaryStatistics p a norm input planes ∧
+      ∃ accepted, kind = .complexToReal accepted ∧
+        (accepted = true ↔ SpectrumAccepted (p.full a) p.extra.prod absTol relTol planes)
+  | _ => kind = .sameType
+
+/-- Attach a transaction to the concrete transform of the immutable input
+(or to the old carrier payload for an in-place call). -/
+def SingleRun (p : Plan N) (run : Run) (absTol relTol : ℝ)
+    (planes : Fin p.extra.prod → ℕ → Plane) (outcome : RunOutcome)
+    (x y : Member (Fin p.extra.prod → Field N)) (ws next : Workspace) : Prop :=
+  let input := if run.inPlace then x.dst else x.src
+  ∃ kind, ExecutionFor p run.dir input absTol relTol planes kind ∧
+    RunContract run kind (fun e => globalTransform p run.dir (input e)) outcome x y ws next
+
+/-! ## Collection entry, execution and fail-stop -/
+
+inductive Call where
+  | single | collection
+  deriving DecidableEq
+
+structure Header where
+  call : Call
+  operation : ℕ
+  family : ℕ
+  srcCount : ℕ
+  dstCount : ℕ
+  deriving DecidableEq
+
+theorem single_collection_disjoint (a b : Header) (ha : a.call = .single)
+    (hb : b.call = .collection) : a ≠ b := by
+  intro eq; rw [eq, hb] at ha; contradiction
+
+inductive Descriptor where
+  | agreed | mismatch | preparationError
+  deriving DecidableEq
+
+inductive CollectionError where
+  | headerMismatch | countMismatch | empty | descriptor
+  | member (index : ℕ) (error : Error)
+  | peerPreflight (index : ℕ) | peerExecution (index : ℕ)
+  deriving DecidableEq
+
+/-- Header equality covers operation, family and both counts. The complete
+plan descriptor is compared only after the count and empty checks. -/
+def entryError [NeZero n] (headers : Fin n → Header) (descriptor : Descriptor)
+    (run : Run) : Option CollectionError :=
+  let first := headers 0
+  if first.call ≠ .collection ∨ ∃ r, headers r ≠ first then some .headerMismatch
+  else if first.srcCount ≠ first.dstCount then some .countMismatch
+  else if first.srcCount = 0 then some .empty
+  else match descriptor with
+    | .mismatch => some .headerMismatch
+    | .preparationError => some .descriptor
+    | .agreed => if overlapUnsupported run.inPlace run.overlap run.method
+        then some (.member 0 .unsupported) else none
+
+structure Batch (n m : ℕ) (α : Type) where
+  member : Fin n → Fin m → Member α
+  work : Fin n → Workspace
+
+inductive CollectionState (n m : ℕ) (α : Type) where
+  | ready (data : Batch n m α)
+  | running (data : Batch n m α)
+  | returned (data : Batch n m α)
+  | aborted
+
+inductive CollectionOp (m : ℕ) where
+  | enter | execute | fail (index : Fin m) | panic (index : Fin m)
+
+inductive CollectionOutcome (n : ℕ) where
+  | accepted | success | rejected (errors : Fin n → CollectionError) | aborted
+
+structure Collection (n m : ℕ) (α : Type) [NeZero n] where
+  run : Run
+  headers : Fin n → Header
+  count : (headers 0).srcCount = m
+  descriptor : Descriptor
+  checks : Fin n → Fin m → Option Error
+  kinds : Fin n → Fin m → Execution
+  expected : Fin n → Fin m → α
+
+section BatchRun
+variable [NeZero n] (c : Collection n m α)
+
+def preflight (b : Batch n m α) (r : Fin n) (i : Fin m) : Option Error :=
+  (resourceError c.run (c.kinds r i == .sameType) (b.member r i) (b.work r)).or (c.checks r i)
+
+def Prepared (b : Batch n m α) : Prop :=
+  entryError c.headers c.descriptor c.run = none ∧ ∀ r i, preflight c b r i = none
+
+def FirstRejected (b : Batch n m α) (i : Fin m) : Prop :=
+  (∀ j < i, ∀ r, preflight c b r j = none) ∧ ∃ r, preflight c b r i ≠ none
+
+def memberError (b : Batch n m α) (i : Fin m) (rank : Fin n) : CollectionError :=
+  match preflight c b rank i with
+  | some e => .member i.val e
+  | none => .peerPreflight i.val
+
+/-- In-place failure poisons every rank. A rank whose out-of-place member
+returned successfully reports the peer's failure, not its own. -/
+def FailedMember (run : Run) (kind : Execution) (expected : α) (index : ℕ)
+    (x y : Member α) (ws next : Workspace) (error : CollectionError) : Prop :=
+  (run.inPlace = true ∧ (∃ e, error = .member index e) ∧
+    RunContract run kind expected .ipExecErr x y ws next) ∨
+  (run.inPlace = false ∧ (
+    (error = .member index .invalidSpectrum ∧ RunContract run kind expected .invalidSpectrum x y ws next) ∨
+    (error = .member index .stage ∧ RunContract run kind expected .oopStageErr x y ws next) ∨
+    (error = .peerExecution index ∧ RunContract run kind expected .success x y ws next)))
+
+def FailureAt (k : Fin m) (before after : Batch n m α) (errors : Fin n → CollectionError) : Prop :=
+  (∃ rank e, errors rank = .member k.val e) ∧
+  ∀ r, (∀ i < k, after.member r i = Completed c.run (before.member r i) (c.expected r i) ∧
+      c.kinds r i ≠ .complexToReal false) ∧
+    FailedMember c.run (c.kinds r k) (c.expected r k) k.val (before.member r k)
+      (after.member r k) (before.work r) (after.work r) (errors r) ∧
+    ∀ i > k, after.member r i = before.member r i
+
+inductive CollectionStep : CollectionOp m → CollectionOutcome n →
+    CollectionState n m α → CollectionState n m α → Prop where
+  | entryFailure {b e} (bad : entryError c.headers c.descriptor c.run = some e) :
+      CollectionStep .enter (.rejected (fun _ => e)) (.ready b) (.returned b)
+  | memberFailure {b i} (ok : entryError c.headers c.descriptor c.run = none)
+      (bad : FirstRejected c b i) :
+      CollectionStep .enter (.rejected (memberError c b i)) (.ready b) (.returned b)
+  | begin {b} (ok : Prepared c b) : CollectionStep .enter .accepted (.ready b) (.running b)
+  | success {b b'} (ok : Prepared c b) (done : ∀ r i,
+      RunContract c.run (c.kinds r i) (c.expected r i) .success (b.member r i)
+        (b'.member r i) (b.work r) (b'.work r)) :
+      CollectionStep .execute .success (.running b) (.returned b')
+  | fail {b b' k errors} (ok : Prepared c b) (bad : FailureAt c k b b' errors) :
+      CollectionStep (.fail k) (.rejected errors) (.running b) (.returned b')
+  | panic {b k} (ok : Prepared c b) (prior : ∀ r, ∀ i < k, c.kinds r i ≠ .complexToReal false) :
+      CollectionStep (.panic k) .aborted (.running b) .aborted
+
+def collectionSystem : Protocol.System (CollectionState n m α) where
+  init s := ∃ b, s = .ready b
+  next s t := ∃ op out, CollectionStep c op out s t
+
+theorem aborted_terminal (t) : ¬ (collectionSystem c).next .aborted t := by
+  rintro ⟨_, _, step⟩; cases step
+
+theorem panic_reachable (b : Batch n m α) (ok : Prepared c b) (k : Fin m)
+    (prior : ∀ r, ∀ i < k, c.kinds r i ≠ .complexToReal false) :
+    (collectionSystem c).Reachable .aborted := by
+  have start : (collectionSystem c).Reachable (.ready b) := (collectionSystem c).initial ⟨b, rfl⟩
+  have running := (collectionSystem c).advance start ⟨_, _, .begin ok⟩
+  exact (collectionSystem c).advance running ⟨_, _, .panic (k := k) ok prior⟩
+
+end BatchRun
+end PencilSpec.Spec.DistributedFft
