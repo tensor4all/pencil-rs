@@ -85,7 +85,7 @@ pub(super) fn prepare_boundary<R: FftReal, const N: usize, const M: usize>(
     let fold = Fold::new(pencil.as_ref(), axis, extra_count)?;
     let [leading, line, trailing] = complex.fold.dims;
     if parts.route.stages[index].axis != axis
-        || line != n / 2 + 1
+        || line != crate::route_kernel::half_spectrum_len(n)
         || fold.dims != [leading, n, trailing]
         || pencil.decomposition() != complex.output.decomposition()
         || pencil.permutation() != complex.output.permutation()

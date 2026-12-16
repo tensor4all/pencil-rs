@@ -20,7 +20,7 @@ use pencil_array::{
 };
 use thiserror::Error;
 
-use crate::{Complex, FftReal};
+use crate::{Complex, FftReal, route_kernel};
 
 const DESCRIPTOR_SCHEMA: u64 = 5;
 const INVALID_WORD: u64 = u64::MAX;
@@ -390,32 +390,20 @@ fn build_route_ordered<const N: usize, const M: usize>(
         for (index, &axis) in axes.iter().enumerate() {
             let source = Arc::clone(&current);
             let mut decomposition = current.decomposition().map(SpatialAxis::index);
-            let is_distributed = if let Some(slot) = decomposition.iter().position(|&a| a == axis) {
-                let previous_local = if index == 0 {
-                    (0..N)
-                        .find(|candidate| !decomposition.contains(candidate))
-                        .ok_or(FftError::PreparationFailed)?
-                } else {
-                    axes[index - 1]
+            let previous = if index == 0 { 0 } else { axes[index - 1] };
+            let is_distributed =
+                match route_kernel::route_step_decomp(N, index, axis, previous, &mut decomposition)
+                {
+                    Ok(is_distributed) => is_distributed,
+                    Err(_) => return Err(FftError::PreparationFailed),
                 };
-                if decomposition.contains(&previous_local) {
-                    return Err(FftError::PreparationFailed);
-                }
-                decomposition[slot] = previous_local;
-                true
-            } else {
-                false
-            };
             let permutation = if permute_dims {
+                let previous_axes = current.permutation().axes().map(SpatialAxis::index);
                 let mut next_axes = [0; N];
-                next_axes[0] = axis;
-                let mut position = 1;
-                for old_axis in current.permutation().axes().map(SpatialAxis::index) {
-                    if old_axis != axis {
-                        next_axes[position] = old_axis;
-                        position += 1;
-                    }
-                }
+                let Ok(()) = route_kernel::move_to_front_perm(&previous_axes, axis, &mut next_axes)
+                else {
+                    unreachable!("a stage axis below N occurs once in a permutation")
+                };
                 AxisPermutation::new(next_axes)
                     .map_err(PencilError::InvalidPermutation)
                     .map_err(FftError::Pencil)?
