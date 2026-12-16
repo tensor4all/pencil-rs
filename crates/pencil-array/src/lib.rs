@@ -323,6 +323,7 @@ mod pencil;
 mod point_to_point_transpose;
 mod pointwise;
 mod preflight;
+mod preflight_kernel;
 #[cfg(test)]
 #[path = "tests/protocol.rs"]
 mod protocol_tests;

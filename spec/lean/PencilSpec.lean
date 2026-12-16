@@ -44,3 +44,5 @@ import PencilSpec.Algorithm.ProtocolClaims
 
 import PencilSpec.Impl.ScalarKernel
 import PencilSpec.Impl.ScalarKernelRefinement
+import PencilSpec.Impl.PreflightKernel
+import PencilSpec.Impl.PreflightKernelRefinement

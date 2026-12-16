@@ -2,7 +2,7 @@
 
 use mpi::collective::{CommunicatorCollectives, SystemOperation};
 
-use crate::{MpiTopology, transpose::collective_valid};
+use crate::{MpiTopology, preflight_kernel, transpose::collective_valid};
 
 /// Words in the fixed header agreed before any variable-length metadata.
 pub(crate) const HEADER_WORDS: usize = 5;
@@ -11,24 +11,22 @@ pub(crate) const HEADER_WORDS: usize = 5;
 pub(crate) const WORD_CHUNK: usize = 64;
 
 /// Writes `[values, !values]` into `paired` for one max all-reduce.
+/// `paired` holds exactly `2 * values.len()` words.
 pub(crate) fn expand_for_max(values: &[u64], paired: &mut [u64]) {
-    let (top, bottom) = paired.split_at_mut(values.len());
-    top.copy_from_slice(values);
-    for (destination, &value) in bottom.iter_mut().zip(values) {
-        *destination = !value;
-    }
+    let Ok(()) = preflight_kernel::expand_for_max(values, paired) else {
+        unreachable!("validated preflight buffer lengths")
+    };
 }
 
 /// Splits a max-reduced `[values, !values]` buffer into global min and max.
 ///
 /// Each complemented word's maximum is the complement of the original word's
-/// minimum, so the second half recovers the minimum exactly.
+/// minimum, so the second half recovers the minimum exactly. `minimum` and
+/// `maximum` have equal length and `reduced` exactly twice that.
 pub(crate) fn split_min_max(reduced: &[u64], minimum: &mut [u64], maximum: &mut [u64]) {
-    let (top, bottom) = reduced.split_at(reduced.len() / 2);
-    maximum.copy_from_slice(top);
-    for (destination, &value) in minimum.iter_mut().zip(bottom) {
-        *destination = !value;
-    }
+    let Ok(()) = preflight_kernel::split_min_max(reduced, minimum, maximum) else {
+        unreachable!("validated preflight buffer lengths")
+    };
 }
 
 /// Agrees one fixed five-word header across `comm`.
