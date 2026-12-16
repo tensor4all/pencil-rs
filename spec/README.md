@@ -120,7 +120,11 @@ runs the forward real transform.
 
 The route specifies legal layouts, not the planner's exact choice. Resource
 checks treat payloads as opaque values and take expected results as inputs.
-`SingleRun` instantiates those results with the exact transform. No timing
+`SingleRun` and `CollectionValues` require a valid transform request and
+compute the expected result for each input. An unusable workspace is outside the caller contract.
+Rust does not promise to detect its reuse. For out-of-place preflight, owner
+identity precedes layout and extra-shape checks, which in turn precede the
+check for an in-place-only workspace. No timing
 magnitudes, IEEE rounding, allocation counts or MPI progress are proved.
 A single in-place panic describes local poisoning only. It need not return.
 

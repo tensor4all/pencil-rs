@@ -172,10 +172,12 @@ def ValidRequest (p : Plan N) (listed : List ℤ) (shape : Option (List ℕ))
       ∀ a ∈ p.axes, (kind a).ValidLen (p.full a)
     | .c2c _ | .dht _ => shape = none
 
+def ValidTransform (p : Plan N) : Prop :=
+  (∀ a, 0 < p.full a) ∧ (∃ listed shape kinds, ValidRequest p listed shape kinds)
+
 def ValidPlan (p : Plan N) (input : Layout N M) : Prop :=
-  0 < M ∧ M < N ∧ (∀ a, 0 < p.full a) ∧ (∀ t, 0 < input.dist.grid t) ∧ Canonical input ∧
-  input.dist.globalShape = p.endpoint .forward ∧
-  ∃ listed shape kinds, ValidRequest p listed shape kinds
+  0 < M ∧ M < N ∧ (∀ t, 0 < input.dist.grid t) ∧ Canonical input ∧
+  input.dist.globalShape = p.endpoint .forward ∧ ValidTransform p
 
 /-- A stage transforms one full local line. A route can change distribution
 between stages, but cannot split the axis currently being transformed. -/
@@ -339,19 +341,19 @@ structure Run where
   deriving DecidableEq
 
 def OwnershipContract (run : Run) (x : Member α) (ws : Workspace) : Prop :=
-  ws.owner = run.plan ∧ ws.state = .usable ∧
-    (if run.inPlace then x.carrierOwner = run.plan else ws.inPlaceOnly = false)
+  ws.owner = run.plan ∧ (run.inPlace = true → x.carrierOwner = run.plan)
 
 /-- The same-type carrier stores its current payload in `dst`; `src` is an
 immutable out-of-place input. Plan identity is fixed by the run parameter. -/
-def resourceError (run : Run) (sameType : Bool) (x : Member α) (ws : Workspace) : Option Error := by
-  letI : Decidable (OwnershipContract run x ws) := by
-    unfold OwnershipContract
-    split <;> infer_instance
+def resourceError (run : Run) (sameType : Bool) (x : Member α) (ws : Workspace)
+    (structural : Option Error := none) : Option Error := by
+  letI : Decidable (OwnershipContract run x ws) := by unfold OwnershipContract; infer_instance
   exact if run.inPlace && !sameType then some .unsupported
     else if overlapUnsupported run.inPlace run.overlap run.method then some .unsupported
     else if ¬ OwnershipContract run x ws then some .workspaceMismatch
-    else if run.inPlace && x.carrier != .active run.dir then some .invalidCarrierState else none
+    else if run.inPlace && x.carrier != .active run.dir then some .invalidCarrierState
+    else if structural.isSome then structural
+    else if !run.inPlace && ws.inPlaceOnly then some .workspaceMismatch else none
 
 inductive Execution where
   | sameType | realToComplex | complexToReal (accepted : Bool)
@@ -371,8 +373,9 @@ MPI return or any promise of progress. -/
 def RunContract (run : Run) (kind : Execution) (expected : α) (outcome : RunOutcome)
     (x y : Member α) (ws next : Workspace) : Prop :=
   let err := resourceError run (kind == .sameType) x ws
-  match outcome with
-  | .preflightErr e => (err = some e ∨ (err = none ∧ e = .otherPreflight)) ∧
+  ws.state = .usable ∧ match outcome with
+  | .preflightErr e => (err = some e ∨
+      resourceError run (kind == .sameType) x ws (some .otherPreflight) = some e) ∧
       Transpose.PreflightFailurePreservesState (x, ws) (y, next)
   | _ => err = none ∧ y.src = x.src ∧ y.carrierOwner = x.carrierOwner ∧
       next.owner = ws.owner ∧ next.inPlaceOnly = ws.inPlaceOnly ∧
@@ -415,16 +418,17 @@ theorem poisoned_run_rejected {run : Run} {kind : Execution} {expected : α}
     (step : RunContract run kind expected outcome x y ws next) : y = x ∧ next = ws := by
   have blocked : resourceError run (kind == .sameType) x ws ≠ none := by
     simp only [resourceError, ip, poison]; split_ifs <;> simp_all
-  cases outcome <;> simp only [RunContract] at step
+  replace step := step.2
+  cases outcome <;> simp only at step
   · exact Prod.mk.inj step.2
   all_goals exact (blocked step.1).elim
 
-theorem unusable_rejected (run : Run) (x : Member α) (ws : Workspace)
-    (dead : ws.state = .unusable) : ¬ OwnershipContract run x ws := by
+/-- A caller obligation, not a promise that Rust detects a dead workspace. -/
+theorem unusable_outside_contract (run : Run) (kind : Execution) (expected : α)
+    (outcome x y) (ws next : Workspace) (dead : ws.state = .unusable) :
+    ¬ RunContract run kind expected outcome x y ws next := by
   intro h
-  have := h.2.1
-  rw [dead] at this
-  contradiction
+  exact WorkspaceState.noConfusion (dead.symm.trans h.1)
 
 /-- The flags refer to the post-transverse values and their reductions. Only
 DC and a present even Nyquist plane are inspected in each extra batch. -/
@@ -457,7 +461,7 @@ def SingleRun (p : Plan N) (run : Run) (absTol relTol : ℝ)
     (planes : Fin p.extra.prod → ℕ → Plane) (outcome : RunOutcome)
     (x y : Member (Fin p.extra.prod → Field N)) (ws next : Workspace) : Prop :=
   let input := if run.inPlace then x.dst else x.src
-  ∃ kind, ExecutionFor p run.dir input absTol relTol planes kind ∧
+  ValidTransform p ∧ ∃ kind, ExecutionFor p run.dir input absTol relTol planes kind ∧
     RunContract run kind (fun e => globalTransform p run.dir (input e)) outcome x y ws next
 
 /-! ## Collection entry, execution and fail-stop -/
@@ -527,14 +531,25 @@ structure Collection (n m : ℕ) (α : Type) [NeZero n] where
   kinds : Fin n → Fin m → Execution
   expected : Fin n → Fin m → α
 
+/-- Instantiate the resource protocol with the same exact logical fields as
+`SingleRun`. Each rank observes its projection of the same global result. -/
+def CollectionValues [NeZero n] (p : Plan N) (c : Collection n m α)
+    (input : Fin m → Fin p.extra.prod → Field N)
+    (project : Fin n → (Fin p.extra.prod → Field N) → α)
+    (absTol relTol : ℝ) (planes : Fin m → Fin p.extra.prod → ℕ → Plane) : Prop :=
+  ValidTransform p ∧ ∀ r i,
+    ExecutionFor p c.run.dir (input i) absTol relTol (planes i) (c.kinds r i) ∧
+    c.expected r i = project r (fun e => globalTransform p c.run.dir (input i e))
+
 section BatchRun
 variable [NeZero n] (c : Collection n m α)
 
 def preflight (b : Batch n m α) (r : Fin n) (i : Fin m) : Option Error :=
-  (resourceError c.run (c.kinds r i == .sameType) (b.member r i) (b.work r)).or (c.checks r i)
+  resourceError c.run (c.kinds r i == .sameType) (b.member r i) (b.work r) (c.checks r i)
 
 def Prepared (b : Batch n m α) : Prop :=
-  entryError c.headers c.descriptor c.run = none ∧ ∀ r i, preflight c b r i = none
+  entryError c.headers c.descriptor c.run = none ∧ (∀ r, (b.work r).state = .usable) ∧
+  ∀ r i, preflight c b r i = none
 
 def FirstRejected (b : Batch n m α) (i : Fin m) : Prop :=
   (∀ j < i, ∀ r, preflight c b r j = none) ∧ ∃ r, preflight c b r i ≠ none
@@ -581,7 +596,7 @@ inductive CollectionStep : CollectionOp m → CollectionOutcome n →
       CollectionStep (.panic k) .aborted (.running b) .aborted
 
 def collectionSystem : Protocol.System (CollectionState n m α) where
-  init s := ∃ b, s = .ready b
+  init s := ∃ b, s = .ready b ∧ ∀ r, (b.work r).state = .usable
   next s t := ∃ op out, CollectionStep c op out s t
 
 theorem aborted_terminal (t) : ¬ (collectionSystem c).next .aborted t := by
@@ -590,7 +605,8 @@ theorem aborted_terminal (t) : ¬ (collectionSystem c).next .aborted t := by
 theorem panic_reachable (b : Batch n m α) (ok : Prepared c b) (k : Fin m)
     (prior : ∀ r, ∀ i < k, c.kinds r i ≠ .complexToReal false) :
     (collectionSystem c).Reachable .aborted := by
-  have start : (collectionSystem c).Reachable (.ready b) := (collectionSystem c).initial ⟨b, rfl⟩
+  have start : (collectionSystem c).Reachable (.ready b) :=
+    (collectionSystem c).initial ⟨b, rfl, ok.2.1⟩
   have running := (collectionSystem c).advance start ⟨_, _, .begin ok⟩
   exact (collectionSystem c).advance running ⟨_, _, .panic (k := k) ok prior⟩
 

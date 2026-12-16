@@ -1350,9 +1350,8 @@ private def route (perm : Equiv.Perm (Fin 2)) : List (Stage 2 1) :=
   [⟨0, sourceLayout⟩, ⟨1, targetLayout perm⟩]
 
 private theorem legal_route (perm) : ValidRoute fftPlan sourceLayout (targetLayout perm) (route perm) := by
-  refine ⟨⟨by decide, by decide, fun _ => Nat.zero_lt_succ _, fun _ => Nat.zero_lt_succ _,
-    ⟨rfl, ?_⟩, rfl,
-    [], none, [], resolveAxes_empty 2, rfl⟩, rfl, rfl, rfl, ⟨List.Perm.refl _, trivial⟩, ?_,
+  refine ⟨⟨by decide, by decide, fun _ => Nat.zero_lt_succ _, ⟨rfl, ?_⟩,
+    rfl, fun _ => Nat.zero_lt_succ _, [], none, [], resolveAxes_empty 2, rfl⟩, rfl, rfl, rfl, ⟨List.Perm.refl _, trivial⟩, ?_,
     ⟨⟨1, targetLayout perm⟩, rfl, rfl, rfl⟩⟩
   · intro i; fin_cases i; rfl
   · intro stage h
@@ -1535,6 +1534,24 @@ theorem owner_rejection :
   simp [resourceError, overlapUnsupported, OwnershipContract, RunContract, PreflightFailurePreservesState,
     ip, oop, initialMember, workspace, scratch, poisonedMember]
 
+theorem preflight_order :
+    let only := { workspace with inPlaceOnly := true }
+    resourceError oop true initialMember only (some .invalidInputLayout) = some .invalidInputLayout ∧
+    resourceError oop true initialMember { only with owner := 1 } (some .invalidInputLayout) =
+      some .workspaceMismatch ∧
+    RunContract oop .sameType 10 (.preflightErr .otherPreflight) initialMember initialMember only only ∧
+    ¬ RunContract oop .sameType 10 (.preflightErr .workspaceMismatch) initialMember initialMember dead dead := by
+  exact ⟨rfl, rfl, ⟨rfl, .inr rfl, rfl⟩, unusable_outside_contract _ _ _ _ _ _ _ _ rfl⟩
+
+theorem misplaced_real_axis :
+    let p := { fftPlan with transform := .r2c 0 .backward }
+    ∀ planes x y ws next, ¬ SingleRun p oop 0 0 planes .success x y ws next := by
+  intro p planes x y ws next h
+  obtain ⟨listed, shape, _, resolved, _, axes, _, eq, last, _⟩ := h.1.2
+  rw [resolved] at eq
+  cases Option.some.inj eq
+  exact Fin.zero_ne_one last
+
 theorem invalid_spectrum :
     RunContract oop (.complexToReal false) 10 .invalidSpectrum initialMember initialMember
       workspace scratch ∧
@@ -1587,7 +1604,14 @@ theorem single_spectrum :
     have := (h ⟨0, by decide⟩ 0 (.inl ⟨by decide, rfl⟩)).2
     norm_num [SpectrumPlaneAccepted, badPlane] at this
   constructor
-  · refine ⟨.complexToReal false, ⟨?_, false, rfl, iff_of_false (by decide) rejected⟩, ?_⟩
+  · have valid : ValidTransform p := by
+      refine ⟨fun _ => Nat.zero_lt_succ _, [0], some [1], [], rfl, [0], [1],
+        by decide, rfl, rfl, rfl, rfl, ?_, ?_⟩
+      · intro i hi
+        have eq : i = 0 := by change i < 1 at hi; omega
+        subst i; exact ⟨Nat.zero_lt_succ _, rfl⟩
+      · intro a; fin_cases a <;> rfl
+    refine ⟨valid, .complexToReal false, ⟨?_, false, rfl, iff_of_false (by decide) rejected⟩, ?_⟩
     · intro b k hk _
       obtain ⟨_, rfl⟩ := (odd_gt_one_only_dc 1 k (by decide)).mp hk
       refine ⟨{fun _ => 0}, ?_, ?_⟩
@@ -1599,10 +1623,10 @@ theorem single_spectrum :
       · simp [boundaryValues, p, data, oop, badPlane, FftNorm.backwardScale, transverseInverse,
           PencilSpec.Spec.R2cNd.applyAxisList]
     · simp [RunContract, resourceError, overlapUnsupported, OwnershipContract, oop, workspace, scratch]
-  · rintro ⟨kind, ⟨_, accepted, rfl, ha⟩, ok⟩
+  · rintro ⟨_, kind, ⟨_, accepted, rfl, ha⟩, ok⟩
     have hf : accepted = false := Bool.eq_false_iff.mpr (fun h => rejected (ha.mp h))
     subst accepted
-    exact ok.2.2.2.2.2.1 rfl
+    exact ok.2.2.2.2.2.2.1 rfl
 
 theorem entry_precedence :
     entryError (headers 0 1) .mismatch oop = some .countMismatch ∧
@@ -1616,13 +1640,28 @@ theorem entry_precedence :
 
 private def calls : PencilSpec.Spec.DistributedFft.Collection 2 3 ℕ :=
   ⟨oop, headers 3 3, rfl, .agreed, fun _ _ => none, fun _ _ => .sameType, fun _ _ => 10⟩
+theorem collection_dc :
+    let c : PencilSpec.Spec.DistributedFft.Collection 2 3 ℂ :=
+      ⟨oop, headers 3 3, rfl, .agreed, fun _ _ => none, fun _ _ => .sameType, fun _ _ => 4⟩
+    let project := fun (_ : Fin 2) (field : Fin fftPlan.extra.prod → PencilSpec.Spec.DistributedFft.Field 2) =>
+      field ⟨0, by decide⟩ (fun _ => 0)
+    let values := fun config => CollectionValues fftPlan config (fun _ _ _ => 1) project
+      0 0 (fun _ _ _ => zeroPlane)
+    values c ∧ ¬ values { c with expected := fun _ _ => 1 } := by
+  intro c project values
+  have valid : ValidTransform fftPlan := (legal_route (Equiv.refl _)).1.2.2.2.2.2
+  refine ⟨⟨valid, fun _ _ => ⟨rfl, two_layouts.2.2.symm⟩⟩, ?_⟩
+  intro h
+  have bad : (1 : ℂ) = 4 := (h.2 0 0).2.trans two_layouts.2.2
+  norm_num at bad
+
 private def batch : Batch 2 3 ℕ := ⟨fun _ _ => initialMember, fun _ => workspace⟩
 private def afterFailure : Batch 2 3 ℕ :=
   ⟨fun _ i => if i = 2 then initialMember else doneMember, fun _ => scratch⟩
 private def failure : Fin 2 → CollectionError := fun _ => .member 1 .stage
 
 private theorem canRun : Prepared calls batch := by
-  refine ⟨?_, fun _ _ => ?_⟩
+  refine ⟨?_, fun _ => rfl, fun _ _ => ?_⟩
   · simp [entryError, calls, headers, oop, overlapUnsupported]
   · rfl
 
@@ -1645,7 +1684,7 @@ theorem member_preflight :
     fin_cases i <;> fin_cases r <;> first | rfl | contradiction
   have eq : errors = memberError rejected batch 2 := by funext r; fin_cases r <;> rfl
   rw [eq]
-  exact ⟨.memberFailure canRun.1 first, (by intro h; cases h.2 1 2)⟩
+  exact ⟨.memberFailure canRun.1 first, (by intro h; cases h.2.2 1 2)⟩
 
 theorem execution_prefix :
     CollectionStep calls (.fail 1) (.rejected failure) (.running batch) (.returned afterFailure) ∧
@@ -1716,9 +1755,10 @@ open Lean in
     ``legal_route, ``two_layouts, ``illegal_route, ``real_direction, ``real_shapes,
     ``real_dc, ``real_boundary, ``r2r_factors, ``dht_and_r2r_values, ``invalid_plan,
     ``engine_options, ``local_times, ``workspace_reuse, ``carrier_poison,
-    ``rank_failures, ``owner_rejection, ``invalid_spectrum, ``endpoint_planes,
+    ``rank_failures, ``owner_rejection, ``preflight_order, ``misplaced_real_axis,
+    ``invalid_spectrum, ``endpoint_planes,
     ``count_rejection, ``single_spectrum, ``entry_precedence,
-    ``canRun, ``member_panic, ``member_preflight, ``execution_prefix
+    ``collection_dc, ``canRun, ``member_panic, ``member_preflight, ``execution_prefix
   ]
   for n in names do
     if !env.contains n then
