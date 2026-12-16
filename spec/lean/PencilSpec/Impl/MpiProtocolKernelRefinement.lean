@@ -22,9 +22,11 @@ result. `wordAt bytes o` is the little-endian `u64` stored at byte `o`.
   version bytes, payload tail against `Spec.IoPersistence.MpiFileContract`).
 - MPI subarray limits: `mpi_subarray_limits_refines_ioFormat`, the guards of
   `Algorithm.IoFormat.buildMpiLayout`.
-- Named MPI records: `named_record_refines_namedScan` (`NamedScan.recordLayout`,
-  `checkRecord`, `acceptRecord`, `validHeader`, and the `scanRoot_terminates` progress bound),
-  with `named_scalar_status_bridge` to `FormatKernelRefinement.scalar_tables_refines_public`.
+- Named MPI records: `named_record_refines_namedScan` bundles `NamedScan.recordLayout`,
+  `checkRecord` (64-bit `usize` only), the scalar bridge `named_scalar_status_bridge` to
+  `FormatKernelRefinement.scalar_tables_refines_public`, and the `scanRoot_terminates`
+  progress bound. `check_named_record_refines_acceptRecord` (64-bit `usize` only) and
+  `parse_named_record_header_refines_validHeader` are separate theorems.
 - Collection payload limits: `check_mpi_global_payload_refines_spec` and the 64-bit overflow
   witness `check_mpi_global_payload_overflow_witness`.
 -/
@@ -1256,8 +1258,8 @@ theorem mpi_subarray_limits_refines_ioFormat (limit : Std.Usize)
 /-- The named MPI record checks refine `Algorithm.IoSession.NamedScan`: the layout rule
 `recordLayout`; on a 64-bit `usize`, `checkRecord` (with `none` as the declared payload for
 `decode_catalog`) under the caller's name check and the scalar status that
-`named_scalar_status_bridge` derives from the Phase 2 tables; the header rule `validHeader`;
-and the progress bound behind `scanRoot_terminates`. -/
+`named_scalar_status_bridge` derives from the Phase 2 tables; and the progress bound behind
+`scanRoot_terminates`. `acceptRecord` and `validHeader` are separate theorems. -/
 theorem named_record_refines_namedScan :
     (∀ spatial extra_rank metadata_len : Std.Usize,
       ∃ r, named_record_layout spatial extra_rank metadata_len = ok r ∧
