@@ -716,7 +716,10 @@ theorem scalar_widths :
     PublicScalarDecoder .mpiV1 12 16 true .decode ∧
     ¬ PublicScalarDecoder .mpiV1 12 8 true .decode ∧
     PublicScalarDecoder .mpiV1 99 4 true .invalidFile ∧
-    PublicScalarDecoder .serialHdf5 99 4 true .metadataMismatch := by
+    PublicScalarDecoder .serialHdf5 99 4 true .metadataMismatch ∧
+    PublicScalarDecoder .parallelHdf5 99 4 true .metadataMismatch ∧
+    ¬ PublicScalarDecoder .parallelHdf5 99 4 true .invalidFile ∧
+    PublicScalarDecoder .chunked 99 4 true .invalidFile := by
   unfold PublicScalarDecoder ScalarDecoderContract; decide
 
 theorem retired_widths :
@@ -752,22 +755,42 @@ theorem reversed_axes :
   exact ⟨hdf5_axis_reversal (dims := [2, 3]) (coords := [1, 0]) (offset := extraColMajor [2, 3])
     (fun _ _ => rfl) (.cons (by decide) (.cons (by decide) .nil)), by decide⟩
 
+theorem competing_defects :
+    PublicHeaderDecision .mpiV1 1 1 .incomplete .incompleteFile ∧
+    ¬ PublicHeaderDecision .mpiV1 1 1 .incomplete .unsupportedScalar ∧
+    PublicHeaderDecision .mpiV1 1 1 .invalid .invalidFile ∧
+    PublicHeaderDecision .chunked 1 1 .incomplete .unsupportedScalar ∧
+    PublicHeaderDecision .chunked 5 4 .incomplete .invalidFile ∧
+    PublicHeaderDecision .parallelHdf5 1 1 .incomplete .unsupportedScalar ∧
+    PublicHeaderDecision .serialHdf5 1 1 .incomplete .unsupportedScalar ∧
+    PublicHeaderDecision .serialHdf5 5 4 .incomplete .incompleteFile ∧
+    PublicHeaderDecision .parallelHdf5 99 4 .invalid .metadataMismatch ∧
+    PublicHeaderDecision .namedMpi 1 1 .incomplete .stopAtTail ∧
+    PublicHeaderDecision .namedMpi 1 1 .committed .unsupportedScalar := by
+  unfold PublicHeaderDecision PublicScalarDecoder ScalarDecoderContract
+  decide
+
 theorem commit_errors :
     MpiFileContract none .incomplete (some .incompleteFile) ∧
     CommitContract .parallelHdf5 .incomplete (some .incompleteFile) ∧
     CommitContract .serialHdf5 .invalid (some .invalidFile) ∧
     CommitContract .mpiV1Catalog .incomplete (some .malformedHeader) ∧
     CommitContract .strictNamedTail .incomplete (some .invalidTail) ∧
+    CommitContract .strictNamedTail .invalid (some .invalidTail) ∧
+    CommitContract .mpiV1Catalog .invalid (some .malformedHeader) ∧
+    ¬ CommitContract .mpiV1Catalog .invalid (some .invalidFile) ∧
     MpiFileContract (some .trailingBytes) .committed (some .invalidFile) ∧
-    MpiFileContract (some .truncatedHeader) .invalid (some .invalidFile) ∧
+    MpiFileContract (some .shortPrefix) .incomplete (some .invalidFile) ∧
+    MpiFileContract (some .truncatedHeader) .incomplete (some .incompleteFile) ∧
+    ¬ MpiFileContract (some .truncatedHeader) .incomplete (some .invalidFile) ∧
     MpiFileContract (some .truncatedPayload) .incomplete (some .incompleteFile) ∧
     ¬ MpiFileContract (some .truncatedPayload) .committed none ∧
     ¬ CommitContract .mpiV1 .invalid (some .incompleteFile) := by
   unfold MpiFileContract CommitContract; decide
 
 theorem short_chunked_prefix :
-    PublicChunkedFile 95 (some .truncatedHeader) .invalid (some .collectivePrecondition) ∧
-    ¬ PublicChunkedFile 95 (some .truncatedHeader) .invalid (some .invalidFile) ∧
+    PublicChunkedFile 95 (some .shortPrefix) .invalid (some .collectivePrecondition) ∧
+    ¬ PublicChunkedFile 95 (some .shortPrefix) .invalid (some .invalidFile) ∧
     PublicChunkedFile 96 (some .truncatedHeader) .invalid (some .invalidFile) ∧
     PublicChunkedFile 96 none .incomplete (some .invalidFile) ∧
     PublicChunkedFile 96 none .committed none := by
@@ -824,6 +847,25 @@ theorem chunked_no_repartition :
   · intro h; exact Nat.zero_ne_one (congrArg (fun a => a.rankCoord 0 0) h.1)
   · intro h; exact Fin.zero_ne_one (congrArg (fun a => a.perm 0) h.1)
   · intro h; exact absurd (congrArg List.head? (h.2 1)) (by decide)
+
+theorem chunked_layout_errors :
+    let src := fun r : Fin 2 => List.replicate 18 r.val
+    let moved := { chunks with rankCoord := fun r _ => 1 - r.val }
+    let changed := { chunks with decomp := reader.decomp }
+    ChunkedReadContract chunks chunks true src src none ∧
+    ChunkedReadContract chunks chunks false src src (some .invalidFile) ∧
+    ChunkedReadContract chunks moved true src src (some .invalidFile) ∧
+    ChunkedReadContract chunks { chunks with grid := fun _ => 3 } true src src (some .invalidFile) ∧
+    ChunkedReadContract chunks changed true src src (some .collectivePrecondition) ∧
+    ¬ ChunkedReadContract chunks changed true src src none ∧
+    ¬ ChunkedReadContract chunks changed true src src (some .invalidFile) := by
+  intro src moved changed
+  have ne : chunks ≠ changed := fun h => cross_grid.2.1 (congrArg (fun a => a.decomp 0) h)
+  have remap : chunks.rankCoord ≠ moved.rankCoord :=
+    fun h => Nat.zero_ne_one (congrFun (congrFun h 0) 0)
+  have grid : chunks.grid ≠ (fun _ => 3) := fun h => absurd (congrFun h 0) (by decide)
+  simp [ChunkedReadContract, ChunkedPersistenceContract, remap, ne, grid,
+    show changed.grid = chunks.grid from rfl, show changed.rankCoord = chunks.rankCoord from rfl]
 
 theorem raw_components :
     let raw := RawReadContract [] 1 .big 2 2 id [99, 2, 1, 4, 3, 88]
@@ -894,15 +936,19 @@ theorem descriptor_boundary :
 theorem key_errors :
     let sizes := fun r : Fin 2 => if r = 0 then [65] else [65, 66]
     let bytes := fun r : Fin 2 => if r = 0 then [65] else [66]
-    KeyAgreement (.namedMpi .single) sizes
+    KeyAgreement (.flatName .single) sizes
       (fun _ => .rejectBefore .fileOpen .collectiveDescriptorMismatch) ∧
-    KeyAgreement (.namedMpi .single) bytes
+    KeyAgreement (.flatName .session) sizes
+      (fun _ => .rejectBefore .memberAccess .collectiveDescriptorMismatch) ∧
+    ¬ KeyAgreement (.flatName .session) sizes
+      (fun _ => .rejectBefore .memberAccess .collectivePrecondition) ∧
+    KeyAgreement (.flatName .single) bytes
       (fun _ => .rejectBefore .fileOpen .collectivePrecondition) ∧
-    ¬ KeyAgreement (.namedMpi .single) bytes
+    ¬ KeyAgreement (.flatName .single) bytes
       (fun _ => .rejectBefore .fileOpen .collectiveDescriptorMismatch) ∧
     KeyAgreement .hdf5Group sizes
       (fun _ => .rejectBefore .memberAccess .collectivePrecondition) ∧
-    KeyAgreement (.namedMpi .session) (fun _ : Fin 2 => [65]) (fun _ => .proceed) := by
+    KeyAgreement (.flatName .session) (fun _ : Fin 2 => [65]) (fun _ => .proceed) := by
   simp [KeyAgreement, Agrees, CollectiveAgree, Fin.forall_fin_two, Access.boundary]
 
 theorem byte_boundary :
@@ -919,7 +965,7 @@ theorem byte_boundary :
   simp [PublicPayloadByteLimit, PayloadByteLimitContract, MpiPayload.localBytes, PublicMpiByteLimit]
 
 theorem combined_limit :
-    let payload := fun r : Fin 2 => MpiPayload.collection (if r = 0 then [] else [6, 5])
+    let payload := fun r : Fin 2 => MpiPayload.collection 2 (if r = 0 then 0 else 6)
     let rejected := Gate.rejectBefore .packingOrStaging .sizeLimit
     PayloadByteLimitContract 10 payload (fun _ => rejected) ∧
     ¬ PayloadByteLimitContract 10 payload (fun r => if r = 0 then .proceed else rejected) := by
@@ -1742,7 +1788,8 @@ open Lean in
     ``invalid_layout_preserves_output, ``norm_precedence, ``norm_preflight, ``finite_norm,
     ``rank_ordered_map,
     ``scalar_widths, ``retired_widths, ``named_prefix, ``zero_first, ``reversed_axes,
-    ``commit_errors, ``short_chunked_prefix, ``cross_grid, ``serial_shape,
+    ``competing_defects, ``commit_errors, ``short_chunked_prefix, ``cross_grid, ``serial_shape,
+    ``chunked_layout_errors,
     ``chunked_no_repartition, ``raw_components, ``raw_column_major, ``filter_values, ``publication,
     ``descriptor_boundary, ``key_errors, ``byte_boundary, ``combined_limit, ``metadata_mixed,
     ``flat_key, ``prefix_read, ``bounded_scan, ``flush_retry, ``mpi_reset,

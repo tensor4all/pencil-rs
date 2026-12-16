@@ -74,6 +74,22 @@ not guarantee that a later transfer or close succeeds.
 | Collective preflight | `DescriptorAgreement` assumes successful descriptor construction, size checks and allocation. `KeyAgreement` separates named key byte length from content and HDF5 session group paths. `MixedHdf5MetadataContract` preserves local errors only when all ranks fail. |
 | MPI payload size | `PayloadByteLimitContract` checks every rank before packing or staging. The limit is `2^31 - 1` bytes per local payload, combined for collections and per record for sessions. It excludes HDF5 and metadata-only catalogs. |
 
+`PublicHeaderDecision` compares scalar and commit errors after identifying
+the format and version. MPI v1 checks the commit marker first. A short fixed
+prefix is invalid, but an incomplete marker in a complete prefix takes priority
+over later truncation. Chunked MPI and v4 HDF5 check retired scalar codes
+first. `PublicScalarDecoder` describes dataset reads, not catalog inspection.
+An unknown type gives a malformed type in an MPI v1 catalog and a collective
+precondition failure in a parallel HDF5 catalog.
+
+`ChunkedReadContract` separates header reconstruction errors, including a
+wrong grid or rank map, from a later writer-layout disagreement. The former
+return `InvalidFile`, the latter `CollectivePrecondition`. For flat named MPI
+and HDF5 single-dataset calls, descriptor agreement precedes key agreement.
+MPI session calls validate the key before the view descriptor. Named collection
+wrappers check the key after the collection header and before the combined
+descriptor. The MPI collection byte check uses equal local member lengths.
+
 The model does not parse wire magic bytes, simulate filesystem crashes or prove
 native library behavior. It assumes valid distributions, file layouts and
 scalar codecs. Persistent handle lifetimes are separate from these checks.

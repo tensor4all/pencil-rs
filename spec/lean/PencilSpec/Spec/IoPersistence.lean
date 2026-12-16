@@ -22,13 +22,16 @@ inductive ScalarStatus where
 
 /-- A scanner may stop without rejecting records it already accepted. -/
 inductive ScalarOutcome where
-  | decode | unsupportedScalar | invalidFile | metadataMismatch | stopAtTail
+  | decode | unsupportedScalar | invalidFile | incompleteFile | metadataMismatch | stopAtTail
   deriving DecidableEq
 
+/-- Scalar check for dataset reads, not catalog inspection. `namedRecordValid`
+includes the commit and other record metadata only for the named MPI scanner.
+Use `PublicHeaderDecision` for competing scalar and marker errors. -/
 def ScalarDecoderContract (fmt : Format) (status : Code → Width → ScalarStatus)
-    (code : Code) (width : Width) (metadataAndCommitValid : Bool)
+    (code : Code) (width : Width) (namedRecordValid : Bool)
     (outcome : ScalarOutcome) : Prop :=
-  outcome = if fmt = .namedMpi ∧ metadataAndCommitValid = false then .stopAtTail
+  outcome = if fmt = .namedMpi ∧ namedRecordValid = false then .stopAtTail
     else match status code width with
       | .supported => .decode
       | .retired => .unsupportedScalar
@@ -53,9 +56,9 @@ def PublicScalarCodes (fmt : Format) (code width : ℕ) : ScalarStatus :=
   | 8 => retired 8
   | _ => .unknown
 
-def PublicScalarDecoder (fmt : Format) (code width : ℕ) (metadataAndCommitValid : Bool)
+def PublicScalarDecoder (fmt : Format) (code width : ℕ) (namedRecordValid : Bool)
     (outcome : ScalarOutcome) : Prop :=
-  ScalarDecoderContract fmt (PublicScalarCodes fmt) code width metadataAndCommitValid outcome
+  ScalarDecoderContract fmt (PublicScalarCodes fmt) code width namedRecordValid outcome
 
 /-- A stopped scan still exposes the earlier records for named reads. Strict
 catalog and append operations check the tail separately. -/
@@ -65,7 +68,7 @@ def NamedScanContract (accepted : List α) (record : α) (outcome : ScalarOutcom
   | .decode => visible = .ok (accepted ++ [record])
   | .stopAtTail => visible = .ok accepted
   | .unsupportedScalar => visible = .error .unsupportedScalar
-  | .invalidFile | .metadataMismatch => False
+  | .invalidFile | .incompleteFile | .metadataMismatch => False
 
 /-! ## Counts and physical axes -/
 
@@ -94,6 +97,20 @@ inductive Marker where
   | committed | incomplete | invalid
   deriving DecidableEq
 
+/-- After format/version identification and with otherwise matching metadata,
+MPI v1 checks the marker before the type. Chunked and HDF5 readers check the
+type first. Named MPI stops at a broken record before reporting retirement. -/
+def PublicHeaderDecision (fmt : Format) (code width : ℕ) (marker : Marker)
+    (outcome : ScalarOutcome) : Prop :=
+  let scalar := PublicScalarDecoder fmt code width (marker == .committed)
+  match fmt, marker with
+  | .namedMpi, _ | _, .committed => scalar outcome
+  | .mpiV1, .incomplete => outcome = .incompleteFile
+  | .mpiV1, .invalid => outcome = .invalidFile
+  | _, _ => if PublicScalarCodes fmt code width = .supported then
+      outcome = if fmt ≠ .chunked ∧ marker = .incomplete then .incompleteFile else .invalidFile
+    else scalar outcome
+
 inductive Failure where
   | invalidFile | incompleteFile | malformedHeader | invalidTail
   | collectivePrecondition | collectiveDescriptorMismatch | sizeLimit | metadataMismatch
@@ -113,14 +130,14 @@ def CommitContract (reader : Reader) (marker : Marker) (outcome : Option Failure
     | _, .invalid => some .invalidFile
 
 inductive FileDefect where
-  | truncatedHeader | truncatedPayload | malformed | trailingBytes
+  | shortPrefix | truncatedHeader | truncatedPayload | malformed | trailingBytes
 
 /-- A short header prefix cannot supply a marker. For defects after that
 prefix the v1 reader checks the marker before the payload extent. -/
 def MpiFileContract (defect : Option FileDefect) (marker : Marker)
     (outcome : Option Failure) : Prop :=
   match defect, marker with
-  | some .truncatedHeader, _ => outcome = some .invalidFile
+  | some .shortPrefix, _ => outcome = some .invalidFile
   | some _, .committed => outcome = some .invalidFile
   | _, _ => CommitContract .mpiV1 marker outcome
 
@@ -183,6 +200,17 @@ readback preserves rank-local order. It cannot redistribute the payload. -/
 def ChunkedPersistenceContract (writer reader : ChunkedLayout N M ranks)
     (src dst : Fin ranks → List α) : Prop :=
   writer = reader ∧ ∀ r, dst r = src r
+
+/-- The scanner reconstructs the header using the reader's communicator.
+Grid or rank-map disagreement invalidates that reconstruction. A different
+requested layout is a later agreement error, before payload publication. -/
+def ChunkedReadContract (writer reader : ChunkedLayout N M ranks) (headerValid : Bool)
+    (src dst : Fin ranks → List α) (error : Option Failure) : Prop := by
+  classical
+  exact if !headerValid ∨ writer.grid ≠ reader.grid ∨ writer.rankCoord ≠ reader.rankCoord then
+    error = some .invalidFile
+  else if writer ≠ reader then error = some .collectivePrecondition
+  else error = none ∧ ChunkedPersistenceContract writer reader src dst
 
 inductive ByteOrder where
   | little | big
@@ -247,18 +275,18 @@ def DescriptorAgreement (access : Access) (descriptor : Fin ranks → α)
   (Agrees descriptor → ∀ r, result r = .proceed) ∧
   (¬ Agrees descriptor → ∀ r, result r = .rejectBefore access.boundary .collectiveDescriptorMismatch)
 
-/-- The member name is already valid on every rank. MPI compares the byte
-length as a primary field before comparing the actual bytes. The separate
-HDF5 session group-path check maps *any* disagreement to a precondition error. -/
+/-- MPI and parallel HDF5 flat names share byte-length and content checks.
+This gate assumes valid names. The HDF5 session group-path check maps any
+disagreement to a precondition error instead. -/
 inductive SecondaryKey where
-  | namedMpi (access : Access)
+  | flatName (access : Access)
   | hdf5Group
 
 def KeyAgreement (kind : SecondaryKey) (key : Fin ranks → List UInt8)
     (result : Fin ranks → Gate) : Prop :=
-  let access := match kind with | .namedMpi a => a | .hdf5Group => Access.session
+  let access := match kind with | .flatName a => a | .hdf5Group => Access.session
   let lengthMismatch := match kind with
-    | .namedMpi _ => ¬ Agrees (fun r => (key r).length)
+    | .flatName _ => ¬ Agrees (fun r => (key r).length)
     | .hdf5Group => False
   (lengthMismatch → ∀ r, result r = .rejectBefore access.boundary .collectiveDescriptorMismatch) ∧
   (¬ lengthMismatch → Agrees key → ∀ r, result r = .proceed) ∧
@@ -272,12 +300,12 @@ inductive MpiPayload where
   | named (bytes : ℕ)
   | raw (bytes : ℕ)
   | chunked (bytes : ℕ)
-  | collection (memberBytes : List ℕ)
+  | collection (count memberBytes : ℕ)
   | sessionRecord (bytes : ℕ)
 
 def MpiPayload.localBytes : MpiPayload → ℕ
   | .single n | .named n | .raw n | .chunked n | .sessionRecord n => n
-  | .collection ns => ns.sum
+  | .collection count bytes => count * bytes
 
 def PayloadByteLimitContract (limit : ℕ) (payload : Fin ranks → MpiPayload)
     (result : Fin ranks → Gate) : Prop :=
