@@ -1149,37 +1149,45 @@ fn shape_and_permutation_predicates_are_shared() {
     const MPI: &str = include_str!("../src/mpi_io.rs");
     const SCHEMA: &str = include_str!("../src/hdf5_schema.rs");
     const FORMAT: &str = include_str!("../src/format.rs");
+    const KERNEL: &str = include_str!("../src/format_kernel.rs");
 
-    // #188: one non-empty, product-fits-u64 shape predicate in the unchanged
-    // feature-independent module; the MPI v1 reader and the HDF5 metadata
-    // readers must not each carry their own copy.
-    let shape = ".try_fold(1u64, |product, value| product.checked_mul(value))";
-    let shapes: usize = [MPI, SCHEMA, FORMAT]
-        .iter()
-        .map(|src| src.matches(shape).count())
-        .sum();
-    assert_eq!(
-        shapes, 1,
-        "the global-shape acceptance predicate must be defined once, found {shapes} copies"
-    );
-    assert!(
-        FORMAT.contains(shape),
-        "the shared shape predicate belongs in format.rs"
-    );
-
-    // The axis-permutation rule is likewise one implementation.
-    let permutations: usize = [MPI, SCHEMA, FORMAT]
-        .iter()
-        .map(|src| src.matches("seen[index] = true").count())
-        .sum();
-    assert_eq!(
-        permutations, 1,
-        "the axis-permutation acceptance predicate must be defined once, found {permutations} copies"
-    );
-    assert!(
-        FORMAT.contains("seen[index] = true"),
-        "the shared permutation predicate belongs in format.rs"
-    );
+    // #188: one zero-first, product-fits-u64 shape predicate and one
+    // axis-permutation predicate, both in the extracted `format_kernel.rs`;
+    // the MPI v1 reader and the HDF5 metadata readers must not each carry
+    // their own copy.
+    for (body, what) in [
+        ("product.checked_mul(values[axis])", "shape product"),
+        (
+            ".try_fold(1u64, |product, value| product.checked_mul(value))",
+            "shape product",
+        ),
+        ("seen[index] = true", "axis permutation"),
+    ] {
+        let copies: usize = [MPI, SCHEMA, FORMAT]
+            .iter()
+            .map(|src| src.matches(body).count())
+            .sum();
+        assert_eq!(
+            copies, 0,
+            "the {what} predicate belongs in format_kernel.rs, found {copies} copies elsewhere"
+        );
+    }
+    for body in ["product.checked_mul(values[axis])", "seen[index] = true"] {
+        assert_eq!(
+            KERNEL.matches(body).count(),
+            1,
+            "format_kernel.rs must define `{body}` exactly once"
+        );
+    }
+    for (file, src) in [("mpi_io.rs", MPI), ("hdf5_schema.rs", SCHEMA)] {
+        for call in [
+            "format_kernel::valid_shape(",
+            "format_kernel::is_permutation(",
+            "format_kernel::element_count_u64_two(",
+        ] {
+            assert!(src.contains(call), "{file} must delegate to `{call}`");
+        }
+    }
 }
 
 #[test]

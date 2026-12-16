@@ -319,14 +319,17 @@ fn shape_acceptance_is_zero_first_like_the_element_count() {
     // earlier partial product can overflow. Without a zero, the same extents
     // still overflow u64 and stay rejected.
     assert!(
-        valid_shape(&[1u64 << 32, 1u64 << 32, 0]),
+        crate::format_kernel::valid_shape(&[1u64 << 32, 1u64 << 32, 0]),
         "a zero global extent after an overflowing partial product must be accepted"
     );
     assert!(
-        !valid_shape(&[1u64 << 32, 1u64 << 32]),
+        !crate::format_kernel::valid_shape(&[1u64 << 32, 1u64 << 32]),
         "a global shape without a zero extent must keep the overflow rejection"
     );
-    assert!(!valid_shape(&[]), "an empty global shape stays invalid");
+    assert!(
+        !crate::format_kernel::valid_shape(&[]),
+        "an empty global shape stays invalid"
+    );
 }
 
 // A 2^32 global extent has no `usize` representation on a 32-bit target, so

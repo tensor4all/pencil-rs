@@ -221,7 +221,7 @@ pub(crate) fn valid_writer_grid(grid: &[u64], spatial_rank: usize) -> bool {
     !grid.is_empty()
         && grid.len() <= spatial_rank
         && grid.iter().all(|&value| value > 0)
-        && crate::format::valid_shape(grid)
+        && crate::format_kernel::valid_shape(grid)
 }
 
 /// Writer provenance: a bounded positive grid and an axis permutation.
@@ -231,7 +231,7 @@ pub(crate) fn valid_writer_provenance(
     spatial_rank: usize,
 ) -> bool {
     valid_writer_grid(grid, spatial_rank)
-        && crate::format::is_permutation(permutation, spatial_rank)
+        && crate::format_kernel::is_permutation(permutation, spatial_rank)
 }
 
 /// Which extra shape/overflow rule a reader applies to stored metadata.
@@ -295,14 +295,13 @@ pub(crate) fn metadata_acceptance(
         ShapeRule::Bytes | ShapeRule::BytesFromWidth => Some(shape.width),
         ShapeRule::Expected | ShapeRule::Global => None,
     };
-    let dims = || shape.global.iter().chain(shape.extra).copied();
     // A zero extent makes the element count zero, so an empty payload is legal
     // even when an earlier partial product would overflow.
     let bytes_ok = width == Some(0)
-        || crate::format::element_count_u64(dims())
+        || crate::format_kernel::element_count_u64_two(shape.global, shape.extra)
             .and_then(|elements| width.map_or(Some(elements), |width| elements.checked_mul(width)))
             .is_some();
-    let rule_ok = crate::format::valid_shape(shape.global)
+    let rule_ok = crate::format_kernel::valid_shape(shape.global)
         && match shape.rule {
             ShapeRule::Bytes => {
                 combined_rank_in_range(shape.global.len() as u64, shape.extra.len() as u64)

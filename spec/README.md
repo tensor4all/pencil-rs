@@ -403,6 +403,10 @@ and includes the second call after a mixed header rejection.
 | [`lean/PencilSpec/Impl/ScalarKernelRefinement.lean`](lean/PencilSpec/Impl/ScalarKernelRefinement.lean) | Panic-freedom, overflow-freedom, error completeness, and exact refinement of all four extracted Rust scalar kernels into `Algorithm.ArrayLayout`, `Algorithm.SpatialRemap`, `Spec.Distribution`, and `Spec.Remap` |
 | [`lean/PencilSpec/Impl/PreflightKernel.lean`](lean/PencilSpec/Impl/PreflightKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-array/src/preflight_kernel.rs`](../crates/pencil-array/src/preflight_kernel.rs) (`expand_for_max`, `split_min_max`), guarded by [`PreflightKernel.sha256`](lean/PencilSpec/Impl/PreflightKernel.sha256) |
 | [`lean/PencilSpec/Impl/PreflightKernelRefinement.lean`](lean/PencilSpec/Impl/PreflightKernelRefinement.lean) | Exact `Ok` contents and unchanged-buffer `LengthMismatch` for both kernels, and `agree_header`'s expand, MAX, split path refining `Algorithm.Preflight` and `Spec.Collectives.CollectiveAgree` |
+| [`lean/PencilSpec/Impl/ScalarCodeKernel.lean`](lean/PencilSpec/Impl/ScalarCodeKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-io/src/scalar_code_kernel.rs`](../crates/pencil-io/src/scalar_code_kernel.rs) (`scalar_width`); guarded by [`ScalarCodeKernel.sha256`](lean/PencilSpec/Impl/ScalarCodeKernel.sha256) |
+| [`lean/PencilSpec/Impl/FormatKernel.lean`](lean/PencilSpec/Impl/FormatKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-io/src/format_kernel.rs`](../crates/pencil-io/src/format_kernel.rs) (`element_count`, `element_count_u64_two`, `valid_shape`, `is_permutation`, `retired_scalar_width`); guarded by [`FormatKernel.sha256`](lean/PencilSpec/Impl/FormatKernel.sha256) |
+| [`lean/PencilSpec/Impl/IndexDecodeKernel.lean`](lean/PencilSpec/Impl/IndexDecodeKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-io/src/index_decode_kernel.rs`](../crates/pencil-io/src/index_decode_kernel.rs) (`set_indices_column_major`); guarded by [`IndexDecodeKernel.sha256`](lean/PencilSpec/Impl/IndexDecodeKernel.sha256) |
+| [`lean/PencilSpec/Impl/FormatKernelRefinement.lean`](lean/PencilSpec/Impl/FormatKernelRefinement.lean) | Panic-freedom on 32- and 64-bit `usize`, exact `Ok`/`Err` results and slice post-states, and refinement of the three `pencil-io` kernels into `Algorithm.IoFormat` (`elementCountImpl`, `isPermutationImpl`, `supported`/`retired`), `Algorithm.ArrayLayout.colMajorDecode`, and `Spec.IoPersistence` (`ZeroFirstCheckedProductSpec`, `PublicScalarCodes`) |
 
 ## Trust Boundaries and Unverified Assumptions
 
@@ -426,6 +430,11 @@ The following remain outside the formal proof boundary:
   `crates/pencil-array` and `crates/pencil-fft` (wrapper error mapping,
   packed exchanges, preflight/collectives, and FFT orchestration) remain
   hand-modeled in `Algorithm/` and verified by review and tests.
+- **`pencil-io` format kernels**: `scalar_code_kernel.rs`, `format_kernel.rs` and
+  `index_decode_kernel.rs` are extracted the same way and refined in
+  `PencilSpec.Impl.FormatKernelRefinement`. The `pencil-io` wrappers that map
+  kernel errors to `IoError`, and the MPI and HDF5 calls around them, remain
+  covered by review and tests.
 - **Charon and Aeneas translation soundness**: `Impl/` proofs trust Charon's
   Rust MIR extraction and Aeneas's Lean 4 semantics (`Aeneas.Std`).
 - **MPI runtime and transport**: The protocol proofs assume exact collective

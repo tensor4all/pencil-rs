@@ -1880,13 +1880,13 @@ impl Header {
         // The reader applies the writer's zero-first element rule: a zero
         // extent anywhere makes the payload empty before any partial product
         // can overflow.
-        let expected_payload = crate::format::element_count_u64(
-            global.iter().chain(extra).map(|&extent| extent as u64),
-        )
-        .and_then(|elements| elements.checked_mul(width as u64))
-        .ok_or(IoError::SizeLimit {
-            what: "expected payload",
-        })?;
+        // `same_extents` made the stored u64 extents equal the view's.
+        let expected_payload =
+            crate::format_kernel::element_count_u64_two(&self.global, &self.extra)
+                .and_then(|elements| elements.checked_mul(width as u64))
+                .ok_or(IoError::SizeLimit {
+                    what: "expected payload",
+                })?;
         if expected_payload != self.payload_bytes {
             return Err(IoError::MetadataMismatch {
                 field: "payload size",
@@ -2060,8 +2060,8 @@ fn check_payload(
 ) -> Result<(), V1HeaderDefect> {
     // The zero-first element rule: a zero extent anywhere makes the payload
     // empty before any partial product can overflow.
-    let elements = crate::format::element_count_u64(global.iter().chain(extra).copied())
-        .ok_or(PayloadElements)?;
+    let elements =
+        crate::format_kernel::element_count_u64_two(global, extra).ok_or(PayloadElements)?;
     let bytes = elements
         .checked_mul(width)
         .ok_or(Invalid("payload bytes"))?;
@@ -2152,7 +2152,7 @@ fn get_u64(bytes: &[u8], offset: usize) -> u64 {
 }
 
 pub(crate) fn valid_dimensions(values: &[u64]) -> bool {
-    crate::format::valid_shape(values)
+    crate::format_kernel::valid_shape(values)
 }
 
 pub(crate) fn valid_extents(values: &[u64]) -> bool {
@@ -2160,7 +2160,7 @@ pub(crate) fn valid_extents(values: &[u64]) -> bool {
 }
 
 pub(crate) fn is_permutation(values: &[u64], n: usize) -> bool {
-    crate::format::is_permutation(values, n)
+    crate::format_kernel::is_permutation(values, n)
 }
 
 /// Checks one rank's local payload bytes against the native MPI count limit.

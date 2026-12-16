@@ -56,7 +56,7 @@ pub trait IoElement: sealed::Sealed + Copy + 'static {
 ///
 /// A published file keeps its type code forever, so these values never change
 /// and are never renumbered. The retired codes `1, 2, 3, 4, 6, 8` named scalars
-/// this version no longer reads: see [`RETIRED_SCALAR_CODES`].
+/// this version no longer reads: see `format_kernel::retired_scalar_width`.
 pub(crate) mod code {
     pub(crate) const I32: u64 = 5;
     pub(crate) const I64: u64 = 7;
@@ -66,16 +66,12 @@ pub(crate) mod code {
     pub(crate) const COMPLEX_F64: u64 = 12;
 }
 
-/// Codes and widths of the scalars the supported set was narrowed away from:
-/// `i8`, `u8`, `i16`, `u16`, `u32`, `u64`.
+/// True when `code` names a scalar this version no longer reads: `i8`, `u8`,
+/// `i16`, `u16`, `u32`, `u64`.
 ///
 /// A reader that meets one reports [`crate::IoError::UnsupportedScalar`] rather
 /// than a malformed-file error, because the metadata is intact and only the
 /// scalar is gone.
-#[cfg(any(feature = "mpi", feature = "hdf5"))]
-const RETIRED_SCALAR_CODES: [(u64, usize); 6] = [(1, 1), (2, 1), (3, 2), (4, 2), (6, 4), (8, 8)];
-
-/// True when `code` names a scalar this version no longer reads.
 #[cfg(any(feature = "mpi", feature = "hdf5"))]
 pub(crate) fn is_retired_scalar_code(code: u64) -> bool {
     retired_scalar_width(code).is_some()
@@ -84,13 +80,11 @@ pub(crate) fn is_retired_scalar_code(code: u64) -> bool {
 /// The width a retired `code` was stored with.
 #[cfg(any(feature = "mpi", feature = "hdf5"))]
 pub(crate) fn retired_scalar_width(code: u64) -> Option<usize> {
-    RETIRED_SCALAR_CODES
-        .iter()
-        .find(|&&(retired, _)| retired == code)
-        .map(|&(_, width)| width)
+    crate::format_kernel::retired_scalar_width(code)
 }
 
 /// One row of the stable scalar code/width table.
+#[cfg(any(feature = "mpi", feature = "hdf5"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ScalarShape {
     /// Stable on-file type code.
@@ -104,43 +98,44 @@ pub(crate) struct ScalarShape {
 
 /// The stable code/width table for the six supported scalar representations.
 ///
-/// `IoElement`, the MPI catalog decoder and the HDF5 scalar selection all read
-/// this one table, so the code/width pair a writer stores is the pair both
-/// readers accept, and a new scalar is added in one place.
+/// Every width comes from `scalar_code_kernel::scalar_width`, which
+/// `IoElement::WIDTH` also reads, so the code/width pair a writer stores is the
+/// pair the MPI catalog decoder and the HDF5 scalar selection accept.
+#[cfg(any(feature = "mpi", feature = "hdf5"))]
 pub(crate) const SCALARS: [ScalarShape; 6] = [
     ScalarShape {
         code: code::I32,
-        width: 4,
+        width: table_width(code::I32),
         #[cfg(feature = "hdf5")]
         complex: false,
     },
     ScalarShape {
         code: code::I64,
-        width: 8,
+        width: table_width(code::I64),
         #[cfg(feature = "hdf5")]
         complex: false,
     },
     ScalarShape {
         code: code::F32,
-        width: 4,
+        width: table_width(code::F32),
         #[cfg(feature = "hdf5")]
         complex: false,
     },
     ScalarShape {
         code: code::F64,
-        width: 8,
+        width: table_width(code::F64),
         #[cfg(feature = "hdf5")]
         complex: false,
     },
     ScalarShape {
         code: code::COMPLEX_F32,
-        width: 8,
+        width: table_width(code::COMPLEX_F32),
         #[cfg(feature = "hdf5")]
         complex: true,
     },
     ScalarShape {
         code: code::COMPLEX_F64,
-        width: 16,
+        width: table_width(code::COMPLEX_F64),
         #[cfg(feature = "hdf5")]
         complex: true,
     },
@@ -154,18 +149,14 @@ pub(crate) fn scalar_shape(code: u64) -> Option<&'static ScalarShape> {
 
 /// The canonical width of one supported code.
 ///
-/// A `const` function so [`IoElement::WIDTH`] derives from the table instead of
-/// restating it; a table row added without a matching implementation, or the
-/// reverse, fails to compile.
+/// A `const` function so [`IoElement::WIDTH`] derives from the kernel table
+/// instead of restating it; an implementation whose code the table lacks fails
+/// to compile.
 const fn table_width(code: u64) -> usize {
-    let mut index = 0;
-    while index < SCALARS.len() {
-        if SCALARS[index].code == code {
-            return SCALARS[index].width;
-        }
-        index += 1;
+    match crate::scalar_code_kernel::scalar_width(code) {
+        Some(width) => width,
+        None => panic!("scalar code is missing from the shared table"),
     }
-    panic!("scalar code is missing from the shared table")
 }
 
 macro_rules! impl_primitive {
@@ -250,70 +241,11 @@ fn canonical_dims_with<const N: usize>(
 
 #[cfg(any(feature = "mpi", feature = "hdf5"))]
 pub(crate) fn element_count(dims: &[usize]) -> Result<usize, IoError> {
-    // Zero-first, like `ExtraShape::new`: a zero extent anywhere makes the
-    // count zero, so an empty payload is accepted even when the remaining
-    // extents would overflow a partial product.
-    if dims.contains(&0) {
-        return Ok(0);
-    }
-    dims.iter().try_fold(1usize, |product, &extent| {
-        product.checked_mul(extent).ok_or(IoError::SizeLimit {
+    crate::format_kernel::element_count(dims).map_err(|err| match err {
+        crate::format_kernel::FormatKernelError::SizeOverflow => IoError::SizeLimit {
             what: "element count",
-        })
+        },
     })
-}
-
-/// The non-empty-shape acceptance predicate shared by the MPI v1 header and the
-/// HDF5 metadata readers: `values` is non-empty, and either it contains a zero
-/// extent or its product fits `u64`.
-#[cfg(any(feature = "mpi", feature = "hdf5"))]
-pub(crate) fn valid_shape(values: &[u64]) -> bool {
-    // Zero-first, like `element_count_u64`: a zero extent makes the product
-    // zero before an earlier partial product can overflow.
-    !values.is_empty()
-        && (values.contains(&0)
-            || values
-                .iter()
-                .copied()
-                .try_fold(1u64, |product, value| product.checked_mul(value))
-                .is_some())
-}
-
-/// The zero-first element count of wire-order extents.
-///
-/// A zero extent yields zero wherever it appears, and a nonzero product that
-/// would overflow yields `None`; the MPI v1 header and the HDF5 metadata
-/// readers share this rule.
-#[cfg(any(feature = "mpi", feature = "hdf5"))]
-pub(crate) fn element_count_u64(mut dims: impl Iterator<Item = u64> + Clone) -> Option<u64> {
-    if dims.clone().any(|extent| extent == 0) {
-        return Some(0);
-    }
-    dims.try_fold(1u64, |product, extent| product.checked_mul(extent))
-}
-
-/// The axis-permutation acceptance predicate shared by the MPI v1 header and
-/// the HDF5 metadata readers: `values` is a permutation of `0..n`.
-#[cfg(any(feature = "mpi", feature = "hdf5"))]
-pub(crate) fn is_permutation(values: &[u64], n: usize) -> bool {
-    if values.len() != n {
-        return false;
-    }
-    // The protocol bounds every rank array by `MAX_PROTOCOL_RANK`.
-    let mut seen = [false; crate::MAX_PROTOCOL_RANK];
-    let Some(seen) = seen.get_mut(..n) else {
-        return false;
-    };
-    for &value in values {
-        let Ok(index) = usize::try_from(value) else {
-            return false;
-        };
-        if index >= n || seen[index] {
-            return false;
-        }
-        seen[index] = true;
-    }
-    true
 }
 
 /// One logical axis as a native C-order backend sees it.
@@ -745,11 +677,10 @@ thread_local! {
 
 #[cfg(feature = "mpi")]
 fn set_indices_column_major(flat: usize, dims: &[usize], indices: &mut [usize]) {
-    let mut remaining = flat;
-    for axis in 0..dims.len() {
-        indices[axis] = remaining % dims[axis];
-        remaining /= dims[axis];
-    }
+    // Callers decode only below a nonzero product of `dims`, into `dims.len()` slots.
+    let Ok(()) = crate::index_decode_kernel::set_indices_column_major(flat, dims, indices) else {
+        unreachable!("validated non-zero decode dimensions")
+    };
 }
 
 // Unit tests live in `format/tests/mod.rs` so this module keeps production

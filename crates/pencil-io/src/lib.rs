@@ -120,8 +120,12 @@ mod chunked;
 #[cfg(feature = "mpi")]
 mod collections;
 mod format;
+#[cfg(any(feature = "mpi", feature = "hdf5"))]
+mod format_kernel;
 #[cfg(feature = "hdf5")]
 mod hdf5_schema;
+#[cfg(feature = "mpi")]
+mod index_decode_kernel;
 #[cfg(feature = "mpi")]
 mod mpi_io;
 #[cfg(feature = "mpi")]
@@ -130,6 +134,7 @@ mod named_mpi;
 mod options;
 #[cfg(feature = "mpi")]
 mod raw;
+mod scalar_code_kernel;
 #[cfg(feature = "hdf5")]
 mod serial_hdf5;
 #[cfg(feature = "mpi")]
@@ -346,9 +351,8 @@ const MAX_HEADER_BYTES: usize = 1024 * 1024;
 #[cfg(feature = "mpi")]
 const MAX_DESCRIPTOR_BYTES: usize = 64 * 1024;
 
-/// MPI count and HDF5 dimensions use this conservative protocol limit.
 #[cfg(any(feature = "mpi", feature = "hdf5"))]
-const MAX_PROTOCOL_RANK: usize = 1024;
+pub(crate) use format_kernel::MAX_PROTOCOL_RANK;
 
 #[cfg(feature = "mpi")]
 pub(crate) const MAX_NAME: usize = 1024;
