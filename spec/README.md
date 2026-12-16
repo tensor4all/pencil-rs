@@ -174,20 +174,22 @@ that leaves its counters unchanged.
 guard invariants, labelled transitions and state simulation. The guard target
 and snapshot are proof data, not Rust fields. The proof assumes callers write
 only the target prefix and commit its index when in range. A successful writer
-must supply the promised values. FFT stage-error recovery activates the layout
-without promising correct prefix values. The counterexample changes one tail
-slot on a reachable guard and shows why unrestricted writes do not refine the
-public contract.
+must supply the promised values. The distinct `activateOnStageError` event
+activates the FFT layout without promising correct prefix values. The
+counterexample changes one tail slot on a reachable guard and shows why
+unrestricted writes do not refine the public contract.
 
-The norm proofs use exact nonnegative reals. NaN, infinity or zero, and finite
+`exactL2Norm_eq_finiteNorm` connects the exact nonnegative real result to
+`Spec.ArrayOps.finiteNorm`. NaN, infinity or zero, and finite
 positive results take 1, 2 and 3 reduction-body collectives respectively.
 The single-view preflight adds 5. `zip_norm_by` adds 8 for totals of 9, 10 or
 11. The variable-arity preflight of `norm_many_by` is separate. IEEE rounding
 and final multiplication overflow, such as for two `f64::MAX` values, are not
 modeled. This module adds four positive witnesses (a three-cycle with duplicate
 coordinates, invalid commit and recovery, mixed infinity and NaN, and infinite
-`hypot` with finite components) and one reachable tail counterexample. The
-separate Spec-only suite has 125 checks.
+`hypot` with finite components), one reachable tail counterexample and a
+witness distinguishing stage-error activation from a complete overwrite.
+The separate Spec-only suite has 125 checks.
 
 ### Protocol proofs
 

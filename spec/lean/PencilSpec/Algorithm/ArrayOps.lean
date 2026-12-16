@@ -158,6 +158,20 @@ theorem validateTwoInputs_refines_spec (inputs : Fin 2 → Operand N M) (output)
   · split <;> rename_i f <;>
       change validateExtents none (inputs 1).extra output.extra = _ at f <;> rw [f] <;> rfl
 
+/-- In place, Rust passes the destination as its own left input. The public
+contract counts only the RHS, which alone can broadcast. -/
+theorem validateTwoInPlace_refines_spec (left right : Operand N M) :
+    validateTwoInputs (fun i => if i = 0 then left else right) left =
+      validationError .layoutsFirst (fun _ : Fin 1 => right) left := by
+  have self : SameLayout left.layout left.layout := ⟨rfl, rfl, rfl, rfl, rfl⟩
+  have valid : validateExtents none left.extra left.extra = none := by
+    rw [validateExtents_ok, BroadcastCompatible, List.forall₂_iff_get]
+    exact ⟨rfl, fun _ _ _ => .inl rfl⟩
+  classical
+  by_cases h : SameLayout right.layout left.layout <;>
+    simp [validateTwoInputs, validationError, self, valid, List.finRange_succ, h]
+  rfl
+
 theorem validateIndexed_refines_spec (base : ℕ) (inputs : Fin k → Operand N M) (output) :
     validateIndexed base inputs output = validationError (.perInput base) inputs output := by
   classical
@@ -430,6 +444,16 @@ noncomputable def spatialOrder (valid : P.Valid c) :=
   Equiv.ofBijective (spatialSlot P c) (spatial_bijective P c valid)
 
 include hc in
+theorem axisLengthMismatch (axes : Fin N → List α)
+    (bad : validateAxisLengths P.globalShape axes = false) :
+    LocalGridContract (spatialOrder P c hc) (fun a => (axes a).length)
+      (fun a j => (axes a)[j]?) none := by
+  have mismatch : (fun a => (axes a).length) ≠ P.toPencilDist.globalShape := by
+    intro same
+    exact (of_decide_eq_false bad) (fun a => congrFun same a)
+  exact ⟨⟨fun _ => mismatch, fun _ => rfl⟩, by simp⟩
+
+include hc in
 theorem localGridIter_refines_spec (axes : Fin N → List α)
     (ok : validateAxisLengths P.globalShape axes = true) :
     let layout := P.layout c
@@ -584,43 +608,46 @@ private theorem written_of_tail {i : Fin k} {b b' : Buffer R α} (h : Tail R i b
   · rfl
   · exact h j (by omega)
 
-/-- `complete` exposes the writer's promised values. The FFT stage-error path
-activates a layout but promises no particular values in its active prefix. -/
-inductive Overwrite (i : Fin k) (α : Type) where
-  | complete (values : Fin (R.activeLen i) → α)
-  | activateOnStageError
+/-- A failed FFT stage can still publish its layout. This is a distinct event,
+not a way to satisfy a caller's request for a specific set of values. -/
+inductive GuardLabel (α : Type) where
+  | internal
+  | call (event : ManyOp R α × ManyOutcome)
+  | activateOnStageError (target : Fin k)
 
-def Publication (i : Fin k) (write : Overwrite R i α) (b : Buffer R α) : Prop :=
-  match write with
-  | .complete xs => takeActive R i b = xs
-  | .activateOnStageError => True
+def projectLabel (after : Concrete R α) : GuardLabel R α → Option (ManyOp R α × ManyOutcome)
+  | .internal => none
+  | .call event => some event
+  | .activateOnStageError i => some (.write .overwriteWith i (takeActive R i after.buf), .ok)
 
-/-- `none` labels a guard-internal storage write. The target is ghost data
+/-- `internal` labels a guard-internal storage write. The target is ghost data
 chosen by the caller before borrowing the guard. The commit index is a raw
 natural supplied at commit time. Only an in-range index must equal the target. -/
-inductive RustManyStep : Option (ManyOp R α × ManyOutcome) → Concrete R α → Concrete R α → Prop where
+inductive RustManyStep : GuardLabel R α → Concrete R α → Concrete R α → Prop where
   | activeViewMut {i b b'} (h : Tail R i b b') :
-      RustManyStep (some (.write .activeViewMut i (takeActive R i b'), .ok))
+      RustManyStep (.call (.write .activeViewMut i (takeActive R i b'), .ok))
         ⟨.valid i, none, b⟩ ⟨.valid i, none, b'⟩
-  | findLayoutFail {raw b} : RustManyStep (some (.findLayoutFail, .preflightError))
+  | findLayoutFail {raw b} : RustManyStep (.call (.findLayoutFail, .preflightError))
       ⟨raw, none, b⟩ ⟨raw, none, b⟩
-  | overwrite {raw i b b'} (write : Overwrite R i α) (complete : Publication R i write b')
-      (h : Tail R i b b') : RustManyStep (some (.write .overwriteWith i (takeActive R i b'), .ok))
+  | overwrite {raw i b b' values} (complete : takeActive R i b' = values)
+      (h : Tail R i b b') : RustManyStep (.call (.write .overwriteWith i values, .ok))
+        ⟨raw, none, b⟩ ⟨.valid i, none, b'⟩
+  | activate {raw i b b'} (h : Tail R i b b') : RustManyStep (.activateOnStageError i)
         ⟨raw, none, b⟩ ⟨.valid i, none, b'⟩
   | writerFailure {raw i b b'} (h : Tail R i b b') :
-      RustManyStep (some (.overwriteWithErrOrUnwind i, .errorOrUnwind))
+      RustManyStep (.call (.overwriteWithErrOrUnwind i, .errorOrUnwind))
         ⟨raw, none, b⟩ ⟨.poisoned, none, b'⟩
-  | beginWrite {a i b} : RustManyStep (some (.beginInPlaceWrite i, .ok))
+  | beginWrite {a i b} : RustManyStep (.call (.beginInPlaceWrite i, .ok))
       ⟨.valid a, none, b⟩ ⟨.poisoned, some (i, b), b⟩
   | storageMut {i snapshot b b'} (within : Tail R i b b') :
-      RustManyStep none ⟨.poisoned, some (i, snapshot), b⟩ ⟨.poisoned, some (i, snapshot), b'⟩
+      RustManyStep .internal ⟨.poisoned, some (i, snapshot), b⟩ ⟨.poisoned, some (i, snapshot), b'⟩
   | guardCommit {i snapshot b} (idx : ℕ) (valid : idx < k) (target : (⟨idx, valid⟩ : Fin k) = i) :
-      RustManyStep (some (.write .commitInPlaceWrite i (takeActive R i b), .ok))
+      RustManyStep (.call (.write .commitInPlaceWrite i (takeActive R i b), .ok))
         ⟨.poisoned, some (i, snapshot), b⟩ ⟨.valid ⟨idx, valid⟩, none, b⟩
   | invalidCommit {i snapshot b} (idx : ℕ) (invalid : k ≤ idx) :
-      RustManyStep (some (.abortOrUnwindInPlaceWrite, .errorOrUnwind))
+      RustManyStep (.call (.abortOrUnwindInPlaceWrite, .errorOrUnwind))
         ⟨.poisoned, some (i, snapshot), b⟩ ⟨.poisoned, none, b⟩
-  | guardDrop {i snapshot b} : RustManyStep (some (.abortOrUnwindInPlaceWrite, .errorOrUnwind))
+  | guardDrop {i snapshot b} : RustManyStep (.call (.abortOrUnwindInPlaceWrite, .errorOrUnwind))
       ⟨.poisoned, some (i, snapshot), b⟩ ⟨.poisoned, none, b⟩
 
 def rustMany : System (Concrete R α) where
@@ -642,14 +669,17 @@ theorem rustMany_invariant {s : Concrete R α} (h : (rustMany R).Reachable s) : 
 
 theorem rustMany_labelled {s t : Concrete R α} {label}
     (reach : (rustMany R).Reachable s) (step : RustManyStep R label s t) :
-    match label with
+    match projectLabel R t label with
     | none => absManyState R s = absManyState R t
     | some (op, out) => ManyStep R op out (absManyState R s) (absManyState R t) := by
   have inv := rustMany_invariant R reach
   cases step with
   | activeViewMut h => exact ManyStep.write rfl (written_of_tail R h)
   | findLayoutFail => exact ManyStep.findLayoutFail (by cases ‹RustLayoutState k› <;> trivial)
-  | overwrite _ _ h => exact ManyStep.write (by cases ‹RustLayoutState k› <;> trivial) (written_of_tail R h)
+  | overwrite complete h =>
+    cases complete
+    exact ManyStep.write (by cases ‹RustLayoutState k› <;> trivial) (written_of_tail R h)
+  | activate h => exact ManyStep.write (by cases ‹RustLayoutState k› <;> trivial) (written_of_tail R h)
   | writerFailure h => exact ManyStep.failedOverwrite (by cases ‹RustLayoutState k› <;> trivial) h
   | beginWrite => exact ManyStep.beginWrite
   | storageMut => rfl
@@ -663,9 +693,12 @@ theorem rustMany_refines_spec : (rustMany R (α := α)).Refines (manySystem R) (
   simulate := by
     rintro s t reach ⟨label, step⟩
     have h := rustMany_labelled R reach step
-    match label with
-    | none => exact Or.inr h
-    | some (op, out) => exact Or.inl ⟨op, out, h⟩
+    cases eq : projectLabel R t label with
+    | none => rw [eq] at h; exact Or.inr h
+    | some event =>
+      obtain ⟨op, out⟩ := event
+      rw [eq] at h
+      exact Or.inl ⟨op, out, h⟩
 
 theorem unrestricted_storage_breaks_tail {i : Fin k} (j : Fin R.storageLen)
     (tail : R.activeLen i ≤ j.val) :
@@ -682,19 +715,16 @@ theorem guard_witness (i : Fin k) (b : Buffer R α) :
     let guard : Concrete R α := ⟨.poisoned, some (i, b), b⟩
     let failed : Concrete R α := ⟨.poisoned, none, b⟩
     (rustMany R).init start ∧ (rustMany R).next start guard ∧
-      RustManyStep R (some (.abortOrUnwindInPlaceWrite, .errorOrUnwind)) guard failed ∧
+      RustManyStep R (.call (.abortOrUnwindInPlaceWrite, .errorOrUnwind)) guard failed ∧
       (rustMany R).next failed start := by
   exact ⟨⟨i, b, rfl⟩, ⟨_, .beginWrite⟩, .invalidCommit k le_rfl,
-    ⟨_, .overwrite (.complete (takeActive R i b)) rfl (fun _ _ => rfl)⟩⟩
+    ⟨_, .overwrite rfl (fun _ _ => rfl)⟩⟩
 
 theorem complete_overwrite {raw : RustLayoutState k} {i : Fin k} {before after : Buffer R α}
-    (values : Fin (R.activeLen i) → α) (written : Publication R i (.complete values) after)
-    (tail : Tail R i before after) :
-    RustManyStep R (some (.write .overwriteWith i values, .ok))
-      ⟨raw, none, before⟩ ⟨.valid i, none, after⟩ := by
-  change takeActive R i after = values at written
-  subst values
-  exact .overwrite (.complete _) rfl tail
+    {values : Fin (R.activeLen i) → α}
+    (step : RustManyStep R (.call (.write .overwriteWith i values, .ok))
+      ⟨raw, none, before⟩ ⟨.valid i, none, after⟩) : takeActive R i after = values := by
+  cases step with | overwrite complete _ => exact complete
 
 /-- Splitting the singleton axis leaves rank zero empty. Splitting the other
 axis instead gives it one element and hence a real inactive tail. -/
@@ -723,12 +753,26 @@ noncomputable def tailRegistry : ManyRegistry 2 1 2 where
     simp only [Transpose.Layout.localLen, Fin.prod_univ_two, List.prod_nil, mul_one]
     rcases show i = 0 ∨ i = 1 by omega with rfl | rfl <;> decide
 
+theorem stage_error_not_complete :
+    let b := fun _ : Fin tailRegistry.storageLen => 0
+    let s : Concrete tailRegistry ℕ := ⟨.valid 0, none, b⟩
+    let t : Concrete tailRegistry ℕ := ⟨.valid 1, none, b⟩
+    RustManyStep tailRegistry (.activateOnStageError 1) s t ∧
+    ¬ RustManyStep tailRegistry (.call (.write .overwriteWith 1 (fun _ => 1), .ok)) s t := by
+  intro b s t
+  have positive : 0 < tailRegistry.activeLen 1 := by
+    simp only [ManyRegistry.activeLen, tailRegistry, Transpose.Layout.localLen,
+      Fin.prod_univ_two, List.prod_nil, mul_one]; decide
+  refine ⟨.activate (fun _ _ => rfl), ?_⟩
+  intro step
+  exact Nat.zero_ne_one (congrFun (complete_overwrite tailRegistry step) ⟨0, positive⟩)
+
 theorem reachable_bad_tail :
     ∃ j : Fin tailRegistry.storageLen,
       let before := fun _ : Fin tailRegistry.storageLen => 0
       let after := Function.update before j 1
       (rustMany tailRegistry).Reachable ⟨.poisoned, some (0, before), before⟩ ∧
-      ¬ RustManyStep tailRegistry none ⟨.poisoned, some (0, before), before⟩
+      ¬ RustManyStep tailRegistry .internal ⟨.poisoned, some (0, before), before⟩
         ⟨.poisoned, some (0, before), after⟩ ∧
       ¬ ManyStep tailRegistry (.write .commitInPlaceWrite 0 (takeActive tailRegistry 0 after)) .ok
         (.writing 0, before) (.valid 0, after) := by
@@ -1094,6 +1138,19 @@ theorem normState_finish_eq_exact (finite : ∀ r ∈ R, ∀ x ∈ shards r, x.I
   intro r hr
   obtain ⟨scale, eq⟩ := normState_push_finite_invariant _ (finite r hr)
   rw [scale, NormMag.value, mul_left_comm, rescale _ _ nz, mul_comm, eq]
+
+theorem exactL2Norm_eq_finiteNorm :
+    (exactL2Norm R (magnitudes ∘ shards) : ℝ) =
+      finiteNorm (fun x => x.mag.value ^ 2) (R.toList.map shards) := by
+  classical
+  unfold exactL2Norm finiteNorm normSq
+  rw [Real.coe_sqrt, PencilSpec.Spec.Collectives.foldShards_eq_foldMonoid _ _ add_assoc add_zero,
+    PencilSpec.Spec.Collectives.foldMonoid, ← List.sum_eq_foldl, List.sum_flatten]
+  have eq := List.sum_toFinset (fun r => ((magnitudes (shards r)).map (· ^ 2)).sum) R.nodup_toList
+  rw [Finset.toList_toFinset] at eq
+  simp only [Function.comp_apply]
+  rw [eq]
+  simp only [List.map_map, Function.comp_def, magnitudes]
 
 end Norms
 end PencilSpec.Algorithm.ArrayOps

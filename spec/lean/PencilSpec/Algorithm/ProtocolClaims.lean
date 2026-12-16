@@ -230,11 +230,22 @@ theorem simulation : (rustMany R (α := α)).Refines (manySystem R) (absManyStat
   rustMany_refines_spec R
 
 theorem labelled {s t : Concrete R α} {op out} (reach : (rustMany R).Reachable s)
-    (step : RustManyStep R (some (op, out)) s t) :
+    (step : RustManyStep R (.call (op, out)) s t) :
     ManyStep R op out (absManyState R s) (absManyState R t) := rustMany_labelled R reach step
 
+theorem complete {raw : RustLayoutState k} {i : Fin k} {before after : Buffer R α}
+    {values : Fin (R.activeLen i) → α}
+    (step : RustManyStep R (.call (.write .overwriteWith i values, .ok))
+      ⟨raw, none, before⟩ ⟨.valid i, none, after⟩) : takeActive R i after = values :=
+  complete_overwrite R step
+
+theorem stage_failure {s t : Concrete R α} {i} (reach : (rustMany R).Reachable s)
+    (step : RustManyStep R (.activateOnStageError i) s t) :
+    ManyStep R (.write .overwriteWith i (takeActive R i t.buf)) .ok
+      (absManyState R s) (absManyState R t) := rustMany_labelled R reach step
+
 theorem internal_write {s t : Concrete R α} (reach : (rustMany R).Reachable s)
-    (step : RustManyStep R none s t) : absManyState R s = absManyState R t :=
+    (step : RustManyStep R .internal s t) : absManyState R s = absManyState R t :=
   rustMany_labelled R reach step
 
 theorem invalid_commit_and_recovery (i : Fin k) (b : Buffer R α) :
@@ -242,7 +253,7 @@ theorem invalid_commit_and_recovery (i : Fin k) (b : Buffer R α) :
     let guard : Concrete R α := ⟨.poisoned, some (i, b), b⟩
     let failed : Concrete R α := ⟨.poisoned, none, b⟩
     (rustMany R).init start ∧ (rustMany R).next start guard ∧
-      RustManyStep R (some (.abortOrUnwindInPlaceWrite, .errorOrUnwind)) guard failed ∧
+      RustManyStep R (.call (.abortOrUnwindInPlaceWrite, .errorOrUnwind)) guard failed ∧
       (rustMany R).next failed start := guard_witness R i b
 
 theorem bad_tail {i : Fin k} (j : Fin R.storageLen) (tail : R.activeLen i ≤ j.val) :
@@ -251,12 +262,20 @@ theorem bad_tail {i : Fin k} (j : Fin R.storageLen) (tail : R.activeLen i ≤ j.
     ¬ ManyStep R (.write .commitInPlaceWrite i (takeActive R i after)) .ok
       (.writing i, before) (.valid i, after) := unrestricted_storage_breaks_tail R j tail
 
+theorem stage_error_preserves_layout_only :
+    let b := fun _ : Fin tailRegistry.storageLen => 0
+    let s : Concrete tailRegistry ℕ := ⟨.valid 0, none, b⟩
+    let t : Concrete tailRegistry ℕ := ⟨.valid 1, none, b⟩
+    RustManyStep tailRegistry (.activateOnStageError 1) s t ∧
+    ¬ RustManyStep tailRegistry (.call (.write .overwriteWith 1 (fun _ => 1), .ok)) s t :=
+  stage_error_not_complete
+
 theorem concrete_bad_tail :
     ∃ j : Fin tailRegistry.storageLen,
       let b := fun _ : Fin tailRegistry.storageLen => 0
       let changed := Function.update b j 1
       (rustMany tailRegistry).Reachable ⟨.poisoned, some (0, b), b⟩ ∧
-      ¬ RustManyStep tailRegistry none ⟨.poisoned, some (0, b), b⟩
+      ¬ RustManyStep tailRegistry .internal ⟨.poisoned, some (0, b), b⟩
         ⟨.poisoned, some (0, b), changed⟩ ∧
       ¬ ManyStep tailRegistry (.write .commitInPlaceWrite 0 (takeActive tailRegistry 0 changed)) .ok
         (.writing 0, b) (.valid 0, changed) := reachable_bad_tail
