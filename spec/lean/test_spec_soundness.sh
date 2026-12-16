@@ -962,7 +962,8 @@ theorem prefix_read :
     appendError 2 true broken "b" = some .invalidTail ∧
     appendError 2 false broken "b" = some .invalidTail := by
   have valid : ValidKey PublicNamedKeyMax "a" := by unfold ValidKey; decide
-  refine ⟨⟨by simp [broken, logOne], ?_, rfl⟩, fun h => absurd h.2.2 (by decide),
+  refine ⟨⟨by simp [broken, logOne], by simp [broken, logOne], ?_, rfl⟩,
+    fun h => absurd h.2.2.2 (by decide),
     ⟨rfl, List.mem_cons_self⟩, .data (.readOk (r := oldRec) valid ⟨rfl, List.mem_cons_self⟩),
     rfl, rfl, rfl, rfl⟩
   simpa [broken, logOne] using valid
@@ -1043,13 +1044,15 @@ theorem mpi_open_modes :
     (mpiSystem 1).init (.open_ .create fresh) ∧
     ¬ (mpiSystem 1).init (.open_ .create logOne) ∧
     ¬ (mpiSystem 1).init (.open_ .read { logOne with trailingBytesAfterLimit := true }) ∧
+    ¬ MpiOpen 2 .read { logOne with trailingBytesAfterLimit := true } ∧
     ¬ (mpiSystem 1).init (.open_ .append broken) := by
   intro fresh
-  refine ⟨⟨_, _, ⟨by simp [fresh], by simp [fresh], rfl⟩, rfl⟩, ?_, ?_, ?_⟩
+  refine ⟨⟨_, _, ⟨by simp [fresh], by simp [fresh], by simp [fresh], rfl⟩, rfl⟩, ?_, ?_,
+    fun h => absurd (h.1 rfl) (by decide), ?_⟩
   all_goals
     rintro ⟨m, s, h, eq⟩
     cases eq
-    exact absurd h.2.2 (by decide)
+    exact absurd h.2.2.2 (by decide)
 
 theorem mpi_permissions :
     Catalog 1 true logOne (.ok [("a", 1, 0, 0)]) ∧
@@ -1074,7 +1077,7 @@ theorem mpi_shutdown :
     (mpiSystem PublicMpiMaxRecords).Reachable .aborted ∧
     ¬ (mpiSystem PublicMpiMaxRecords).next .aborted .aborted := by
   have init : MpiOpen PublicMpiMaxRecords .append logOne := by
-    refine ⟨by simp [logOne], ?_, rfl⟩
+    refine ⟨by simp [logOne], by simp [logOne], ?_, rfl⟩
     simp [logOne]; unfold ValidKey; decide
   obtain ⟨drop, _, _, reaches⟩ := abort_routes _ (MpiEffect PublicMpiMaxRecords) init
   exact ⟨.closePreflightErr (by intro h; cases h), .closeOk .poisoned,
@@ -1130,7 +1133,7 @@ theorem graph_rejection :
   intro aliasTree cycleTree
   have bad : ¬ inspect incomplete := fun h => h.2.2.2.2 _
     (show (⟨["a", "b"], .incompleteDatasetLeaf 2⟩ : Link) ∈ incomplete.links from
-      List.mem_cons_of_mem _ List.mem_cons_self) |>.2.2 2 rfl
+      List.mem_cons_of_mem _ List.mem_cons_self) |>.2.2 2 |>.1 rfl
   exact ⟨.inr ⟨1, List.mem_cons_self⟩, fun h => absurd h.1 (by decide),
     fun h => absurd h.1 (by decide), bad, trivial, bad⟩
 
@@ -1140,9 +1143,9 @@ private theorem validTree : InspectTree PublicHdf5PathLimits ⟨3, 12⟩ treeAB 
   change l ∈ [groupA, leaf] at hl
   simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
   rcases hl with rfl | rfl
-  · refine ⟨?_, .inl rfl, fun _ h => by cases h⟩
+  · refine ⟨?_, .inl rfl, fun _ => ⟨(by intro h; cases h), (by intro h; cases h)⟩⟩
     simp only [groupA, ValidPath, ValidKey, List.forall_mem_cons]; decide
-  · refine ⟨?_, .inr ⟨1, List.mem_cons_self⟩, fun _ h => by cases h⟩
+  · refine ⟨?_, .inr ⟨1, List.mem_cons_self⟩, fun _ => ⟨(by intro h; cases h), (by intro h; cases h)⟩⟩
     simp only [leaf, ValidPath, ValidKey, List.forall_mem_cons]; decide
 
 theorem tree_bounds :
@@ -1173,9 +1176,33 @@ theorem hdf5_insert :
     ⟨by decide, (validTree.2.2.2.2 _ List.mem_cons_self).1, .inl rfl, by decide, by decide⟩
   have entry := validTree.2.2.2.2 leaf (List.mem_cons_of_mem _ List.mem_cons_self)
   exact ⟨.data (.inserted .group ready), .data (.inserted (.dataset (.inl rfl)) freshLeaf),
-    .data (.readOk (r := oldRec) (i := 2) (.inr rfl) entry.1 entry.2.1
-      (List.mem_cons_of_mem _ List.mem_cons_self)),
+    .data (.readOk (r := oldRec) (i := 2) (.inr rfl) entry.1 (by decide)),
     .data (.inserted (.dataset (.inl rfl)) freshLeaf), fun h => h.2.2.2.1 (by decide)⟩
+
+theorem read_alias_not_orphan :
+    let aliases := treeAB.insert ⟨["s"], .group 1⟩
+    let orphan : Hdf5Store := ⟨0, [⟨["x", "y"], .group 1⟩,
+      ⟨["x", "y", "z"], .committedDataset 2 oldRec⟩]⟩
+    let path := ["x", "y", "z"]
+    ¬ inspect aliases ∧
+    h5 (.data (.read ["s", "b"] 0 collective)) (.data (.readOk 7))
+      (.open_ .read aliases) (.open_ .read aliases) ∧
+    resolve orphan path = none ∧
+    ∀ value, ¬ h5 (.data (.read path 0 collective)) (.data (.readOk value))
+      (.open_ .read orphan) (.open_ .read orphan) := by
+  intro aliases orphan path
+  have missing : resolve orphan path = none := by decide
+  refine ⟨fun h => absurd h.1 (by decide),
+    .data (.readOk (r := oldRec) (i := 2) (.inr rfl) ?_ (by decide)), missing, ?_⟩
+  · simp only [ValidPath, ValidKey, List.forall_mem_cons]; decide
+  · intro value step
+    cases step with | data h =>
+      cases h with | readOk _ _ found => rw [missing] at found; contradiction
+
+theorem unknown_object :
+    ¬ inspect (emptyTree.insert ⟨["other"], .unknown 1⟩) := by
+  intro h
+  exact (h.2.2.2.2 _ List.mem_cons_self).2.2 1 |>.2 rfl
 
 theorem hdf5_inspection_scope :
     let opened := SessionPhase.open_ .read incomplete
@@ -1345,7 +1372,8 @@ open Lean in
     ``flat_key, ``prefix_read, ``bounded_scan, ``flush_retry, ``mpi_reset,
     ``uncertain_append, ``mpi_no_overwrite, ``mpi_open_modes, ``mpi_permissions, ``mpi_shutdown,
     ``options_and_identity, ``public_tree_limits, ``path_rules, ``graph_rejection, ``tree_bounds,
-    ``validTree, ``freshLeaf, ``hdf5_insert, ``hdf5_inspection_scope, ``hdf5_failure,
+    ``validTree, ``freshLeaf, ``hdf5_insert, ``read_alias_not_orphan, ``unknown_object,
+    ``hdf5_inspection_scope, ``hdf5_failure,
     ``hdf5_no_unrelated_insert, ``hdf5_shutdown,
     ``collection_first_error, ``collection_shape, ``collection_atomic, ``named_collection
   ]

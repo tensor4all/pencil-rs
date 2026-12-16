@@ -178,7 +178,7 @@ def scanError (limit : ℕ) (action : Scan) (s : MpiNamedStore) : Option ScanErr
   let tail := s.incompleteTail || s.trailingBytesAfterLimit
   let bounded := action != .pathRead && action != .pathAppend
   let strict := action != .openRead && action != .sessionRead && action != .pathRead
-  if bounded && (s.trailingBytesAfterLimit || n > limit || (n == limit && tail)) then
+  if bounded && (n > limit || (n == limit && tail)) then
     some .catalogDatasetCount
   else if (strict && tail) || (action == .pathCatalog && n == 0) then some .invalidTail
   else none
@@ -189,6 +189,7 @@ def appendError (limit : ℕ) (session : Bool) (s : MpiNamedStore) (key : String
     else if session && s.committed.length == limit then some .sessionRecords else none
 
 def MpiOpen (limit : ℕ) (m : OpenMode) (s : MpiNamedStore) : Prop :=
+  (s.trailingBytesAfterLimit = true → s.committed.length = limit) ∧
   (s.committed.map Prod.fst).Nodup ∧
   (∀ entry ∈ s.committed, ValidKey PublicNamedKeyMax entry.1) ∧
   match m with
@@ -301,10 +302,11 @@ inductive Node where
   | group (id : ObjId)
   | committedDataset (id : ObjId) (record : Rec)
   | incompleteDatasetLeaf (id : ObjId)
+  | unknown (id : ObjId)
   deriving DecidableEq
 
 def Node.id : Node → ObjId
-  | .group i | .committedDataset i _ | .incompleteDatasetLeaf i => i
+  | .group i | .committedDataset i _ | .incompleteDatasetLeaf i | .unknown i => i
 
 /-- A link's source is the group at `path.dropLast`. Its target may be any
 object, including the root or an ancestor. Root identity is local to the file. -/
@@ -323,6 +325,23 @@ def Hdf5Store.ids (s : Hdf5Store) := s.root :: s.links.map (fun l => l.target.id
 def HasParent (s : Hdf5Store) (path : Path) : Prop :=
   path.dropLast = [] ∨ ∃ id, ⟨path.dropLast, .group id⟩ ∈ s.links
 
+/-- Resolve the source group of a stored link. A group can have more than one
+name on a read-only handle. The empty path identifies the root. -/
+def parentId (s : Hdf5Store) (l : Link) : Option ObjId :=
+  let parent := l.path.dropLast
+  if parent.isEmpty then some s.root else
+    match s.links.find? (fun e => e.path == parent) with
+    | some ⟨_, .group id⟩ => some id
+    | _ => none
+
+/-- Follow each requested component from the root by object identity. Unlike
+catalog inspection, this does not visit unrelated links or reject aliases. -/
+def resolve (s : Hdf5Store) (path : Path) : Option Node :=
+  path.foldlM (fun node component => match node with
+    | .group id => (s.links.find? fun l =>
+        parentId s l == some id && l.path.getLast? == some component).map Link.target
+    | _ => none) (.group s.root)
+
 def Link.cost (link : Link) : ℕ :=
   (String.intercalate "/" link.path).utf8ByteSize + match link.target with
     | .committedDataset _ r => (r.spatialRank + r.extraRank) * 8 + r.provenanceBytes
@@ -340,7 +359,7 @@ def InspectTree (paths : PathLimits) (limits : TreeLimits) (s : Hdf5Store) : Pro
   s.ids.Nodup ∧ (s.links.map Link.path).Nodup ∧ s.ids.length ≤ limits.objects ∧
   (s.links.map Link.cost).sum ≤ limits.bytes ∧
   ∀ l ∈ s.links, ValidPath paths l.path ∧ HasParent s l.path ∧
-    ∀ id, l.target ≠ .incompleteDatasetLeaf id
+    ∀ id, l.target ≠ .incompleteDatasetLeaf id ∧ l.target ≠ .unknown id
 
 /-- The store already contains a validated root group. Read-only opening does
 not recursively inspect its descendants. -/
@@ -392,8 +411,7 @@ inductive Hdf5Effect (paths : PathLimits) (limits : TreeLimits) (opening : Optio
       (possible : UncertainInsert s l t) :
       Hdf5Effect paths limits opening op .postMutationErr m s (.poisoned t)
   | readOk {path b opts m s i r} (allowed : Hdf5Options opening opts)
-      (valid : ValidPath paths path) (parent : HasParent s path)
-      (found : ⟨path, .committedDataset i r⟩ ∈ s.links) :
+      (valid : ValidPath paths path) (found : resolve s path = some (.committedDataset i r)) :
       Hdf5Effect paths limits opening (.read path b opts) (.readOk r.value) m s (.open_ m s)
   | readErr {path b opts m s} :
       Hdf5Effect paths limits opening (.read path b opts) (.readErr b) m s (.open_ m s)
