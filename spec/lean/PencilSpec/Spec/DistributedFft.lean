@@ -369,13 +369,20 @@ def Completed (run : Run) (before : Member α) (expected : α) : Member α :=
 
 /-- Ordinary stage failure permits partial output. Only an overlap panic
 invalidates the workspace. `ipPanic` describes the local unwind only, not an
-MPI return or any promise of progress. -/
+MPI return or any promise of progress.
+
+A preflight rejection reports either the first failing check in
+`resourceError`'s order or `otherPreflight`, the Spec's name for Rust's
+`PreparationFailed`. `otherPreflight` is accepted whatever the resource checks
+say, because `begin_run` re-agrees the execution descriptor before any of them
+and reports a failed allocation there as `PreparationFailed` (#371); a
+structural failure, which `resourceError` orders after ownership and carrier
+state, is covered too. Either way the member and workspace are unchanged. -/
 def RunContract (run : Run) (kind : Execution) (expected : α) (outcome : RunOutcome)
     (x y : Member α) (ws next : Workspace) : Prop :=
   let err := resourceError run (kind == .sameType) x ws
   ws.state = .usable ∧ match outcome with
-  | .preflightErr e => (err = some e ∨
-      resourceError run (kind == .sameType) x ws (some .otherPreflight) = some e) ∧
+  | .preflightErr e => (err = some e ∨ e = .otherPreflight) ∧
       Transpose.PreflightFailurePreservesState (x, ws) (y, next)
   | _ => err = none ∧ y.src = x.src ∧ y.carrierOwner = x.carrierOwner ∧
       next.owner = ws.owner ∧ next.inPlaceOnly = ws.inPlaceOnly ∧

@@ -436,8 +436,7 @@ theorem fftCollection_perRank_labelled_refines {l : Label n m} {a b : Machine n 
     have same : b.member r ⟨k, h⟩ = b0.member r ⟨k, h⟩ := after r _ le_rfl
     simp only [CBatch.abs, same, work]
     rw [eq]
-    exact ⟨_, rfl, Ws.abs_usable (usable r),
-      .inr (resource_structural _ (prepared_err s prep r ⟨k, h⟩)), rfl⟩
+    exact ⟨_, rfl, Ws.abs_usable (usable r), .inr rfl, rfl⟩
   | panic h _ ran =>
     exact CollectionStep.panic (k := ⟨_, h⟩) inv.1 fun r i hi => (inv.2.2.2.2.1 r i hi).2
   | finish =>

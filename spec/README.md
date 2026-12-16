@@ -339,7 +339,11 @@ Limits of the protocol model:
   committing stage, `copy_into` and the C2R staging tail are folded in.
   Layouts are gate indices.
 - Preflight uses the Spec order of checks, so a different variant may be
-  reported when several checks fail at once. `DescriptorAgrees` is word-list
+  reported when several checks fail at once. For a standalone run,
+  `RunContract` accepts `otherPreflight` (Rust's `PreparationFailed`) whatever
+  the resource checks say, because `begin_run` re-agrees the execution
+  descriptor before them (#371); the model does not generate that failure for
+  a standalone run. `DescriptorAgrees` is word-list
   equality. The C2R verdict is an agreed input that `SpectrumValidation`
   justifies separately.
 - A member's inner `begin_run` re-agreement is modeled only by each rank's

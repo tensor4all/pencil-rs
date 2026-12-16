@@ -785,8 +785,10 @@ theorem resource_none {s : Option Error} (h : resourceError run sk x ws s = none
     simpa using (not_or.mp h2).1
   · simpa [op] using h6
 
-theorem resource_structural (e : Error) (h : resourceError run sk x ws none = none) :
-    resourceError run sk x ws (some e) = some e := by
+/-- A structural error either loses to an earlier resource check, whose error
+the unstructured call reports too, or is reported itself. -/
+theorem resource_structural_or {s e : Error} (h : resourceError run sk x ws (some s) = some e) :
+    resourceError run sk x ws = some e ∨ e = s := by
   unfold resourceError at h ⊢
   split_ifs at h ⊢ <;> simp_all
 
@@ -885,11 +887,11 @@ theorem invoke_contract [NeZero n] (j : Job n α) (x : Fin n → Member α) (ws 
     simp only [pre_usable j x (usable r)]
     rcases structural r with hs | hs <;> rw [hs]
     · cases hr : resourceError j.run (j.kind == .sameType) (x r) (ws r).abs none with
-      | none => exact .inr (resource_structural _ hr)
+      | none => exact .inr rfl
       | some e => exact .inl rfl
     · cases hr : resourceError j.run (j.kind == .sameType) (x r) (ws r).abs (some .otherPreflight) with
       | none => exact (resource_some _ hr).elim
-      | some e => exact .inr rfl
+      | some e => exact resource_structural_or hr
 
 /-- Reusing an `unusable` workspace in place is a caller obligation: the in-place
 preflight (`same_type.rs:747-775`) never reads either intermediate. -/

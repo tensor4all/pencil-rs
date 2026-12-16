@@ -1589,6 +1589,26 @@ theorem preflight_order :
     ¬ RunContract oop .sameType 10 (.preflightErr .workspaceMismatch) initialMember initialMember dead dead := by
   exact ⟨rfl, rfl, ⟨rfl, .inr rfl, rfl⟩, unusable_outside_contract _ _ _ _ _ _ _ _ rfl⟩
 
+/-- `begin_run` re-agrees the execution descriptor before any resource check, so
+a failed allocation there is reported as `PreparationFailed` even when the
+carrier or ownership check would also fail (#371). The contract accepts
+`otherPreflight` in both cases, but only with the member and workspace
+unchanged, and still rejects a variant that is neither `otherPreflight` nor the
+first failing resource check. -/
+theorem preparation_failed_before_resources :
+    let foreign := { initialMember with carrierOwner := 0 }
+    RunContract ip .sameType 10 (.preflightErr .otherPreflight)
+      poisonedMember poisonedMember workspace workspace ∧
+    RunContract ip .sameType 10 (.preflightErr .otherPreflight) foreign foreign workspace workspace ∧
+    ¬ RunContract ip .sameType 10 (.preflightErr .otherPreflight)
+      poisonedMember poisonedMember workspace scratch ∧
+    ¬ RunContract ip .sameType 10 (.preflightErr .workspaceMismatch)
+      poisonedMember poisonedMember workspace workspace := by
+  intro foreign
+  refine ⟨⟨rfl, .inr rfl, rfl⟩, ⟨rfl, .inr rfl, rfl⟩, ?_, ?_⟩ <;>
+    simp [RunContract, resourceError, overlapUnsupported, OwnershipContract,
+      PreflightFailurePreservesState, ip, oop, initialMember, workspace, scratch, poisonedMember]
+
 theorem misplaced_real_axis :
     let p := { fftPlan with transform := .r2c 0 .backward }
     ∀ planes x y ws next, ¬ SingleRun p oop 0 0 planes .success x y ws next := by
