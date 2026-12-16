@@ -401,11 +401,13 @@ and includes the second call after a mixed header rejection.
 |---|---|
 | [`lean/PencilSpec/Impl/ScalarKernel.lean`](lean/PencilSpec/Impl/ScalarKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-array/src/scalar_kernel.rs`](../crates/pencil-array/src/scalar_kernel.rs) (`partition_range_bounds`, `rem_euclid_pos`, `affine_coordinate_axis`, `partition_owner`) with zero custom axioms; guarded against drift by [`ScalarKernel.sha256`](lean/PencilSpec/Impl/ScalarKernel.sha256) |
 | [`lean/PencilSpec/Impl/ScalarKernelRefinement.lean`](lean/PencilSpec/Impl/ScalarKernelRefinement.lean) | Panic-freedom, overflow-freedom, error completeness, and exact refinement of all four extracted Rust scalar kernels into `Algorithm.ArrayLayout`, `Algorithm.SpatialRemap`, `Spec.Distribution`, and `Spec.Remap` |
+| [`lean/PencilSpec/Impl/PreflightKernel.lean`](lean/PencilSpec/Impl/PreflightKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-array/src/preflight_kernel.rs`](../crates/pencil-array/src/preflight_kernel.rs) (`expand_for_max`, `split_min_max`), guarded by [`PreflightKernel.sha256`](lean/PencilSpec/Impl/PreflightKernel.sha256) |
+| [`lean/PencilSpec/Impl/PreflightKernelRefinement.lean`](lean/PencilSpec/Impl/PreflightKernelRefinement.lean) | Exact `Ok` contents and unchanged-buffer `LengthMismatch` for both kernels, and `agree_header`'s expand, MAX, split path refining `Algorithm.Preflight` and `Spec.Collectives.CollectiveAgree` |
 
 ## Trust Boundaries and Unverified Assumptions
 
 The formal proofs verify mathematical contracts, protocol models, and the
-Aeneas-extracted scalar kernels in `crates/pencil-array/src/scalar_kernel.rs`.
+Aeneas-extracted kernels registered in `spec/lean/aeneas_kernels.tsv`.
 The following remain outside the formal proof boundary:
 
 - **Rust-to-Lean correspondence**: `crates/pencil-array/src/scalar_kernel.rs`
@@ -416,7 +418,11 @@ The following remain outside the formal proof boundary:
   `ScalarKernel.sha256` in `check_aeneas_manifests.sh`). CI checks manifests,
   Aeneas banners and workflow paths; it does not re-run Charon or Aeneas, so
   extraction authenticity rests on review of `aeneas_kernels.tsv` and a local
-  `./spec/lean/extract_aeneas.sh --check` with the pinned toolchain. Remaining Rust modules in
+  `./spec/lean/extract_aeneas.sh --check` with the pinned toolchain.
+  `crates/pencil-array/src/preflight_kernel.rs` (`expand_for_max`,
+  `split_min_max`) is extracted the same way into `PencilSpec.Impl.PreflightKernel`
+  and refined in `PencilSpec.Impl.PreflightKernelRefinement`; `agree_header`'s
+  MPI all-reduce stays outside, modeled as an elementwise MAX. Remaining Rust modules in
   `crates/pencil-array` and `crates/pencil-fft` (wrapper error mapping,
   packed exchanges, preflight/collectives, and FFT orchestration) remain
   hand-modeled in `Algorithm/` and verified by review and tests.

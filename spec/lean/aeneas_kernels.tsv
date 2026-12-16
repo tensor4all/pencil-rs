@@ -1,1 +1,2 @@
 scalar_kernel	crates/pencil-array/src/scalar_kernel.rs
+preflight_kernel	crates/pencil-array/src/preflight_kernel.rs
