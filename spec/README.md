@@ -228,37 +228,55 @@ The 125 Spec-only checks are unchanged.
 
 `Algorithm.IoSession.NamedScan` models the named MPI container by the fields
 that native reads return. A failed read differs from a successful read of
-malformed metadata. `scanRoot` checks the record limit before the tail. It
-returns the exact tail offset. After a successful scan, `decodeCatalog`
-inverts `encodeCatalog` whenever encoding succeeds. `scanFileBounded_collective_count` gives the same
-collective trace of `7 + 2 * chunks` calls on every rank.
+malformed metadata. `scanRoot` checks the record limit before the tail, and
+the commit marker before scalar support, so an uncommitted retired record is
+a tail. It returns the exact tail offset. After a successful scan,
+`decodeCatalog` inverts `encodeCatalog` whenever encoding succeeds.
+`scanFileBounded_collective_count` gives the same collective trace of
+`7 + 2 * chunks` calls on every rank.
 
 `Algorithm.IoSession.Hdf5TreeWalk` walks the agreed tree depth-first. Object
 identities are local to each rank. The walk returns ok, a returning error or
-fail-stop. `inspectTree_refines_spec` projects a successful walk to the
-`Spec.IoSession` store. It assumes that native enumeration lists each path once,
-together with its parent group. Aliases remain possible inputs, and the walk
-rejects them.
+fail-stop. A rejection is an error unless closing an open ancestor fails. A
+failed leaf cleanup is always fail-stop. `inspectTree_refines_spec` projects
+a successful walk to the `Spec.IoSession` store. It assumes that native
+enumeration lists each path once, together with its parent group. The walk's
+own parent check implies the second half, but this is not proved here.
+Aliases remain possible inputs, and the walk rejects them.
 
-`Algorithm.IoSession.Protocol` takes native faults as inputs. Opening returns
-an error, fail-stop, or a session that satisfies the opening predicate for
-its mode. A scan result enters the MPI store through `Index`. `Index` assumes
-that the record names decode as UTF-8 and that the payload abstraction is
-given. Each data call ends in one exit class, which the call relation fixes
-before the machine publishes it. The intermediate milestones mark the
-sequence of agreement gates. They do not count native calls. Every rank has
-the same phase. Rank errors may differ, but either all ranks succeed or none
-does. The refinement is a state simulation of `mpiSystem` and `hdf5System`.
-Weak fairness for the active call alone is enough for it to return.
+`Algorithm.IoSession.Protocol` takes native faults as inputs. A fault is
+supplied only for a call that runs. Opening returns an error, fail-stop, or a
+session that satisfies the opening predicate for its mode. Separate theorems
+fix which failures are fail-stop and when a unanimous open error stays an
+error. A scan result enters the MPI store through `Index`, which takes the
+record names as decoded strings and the payload abstraction as given. The
+scanner already rejects names that are not UTF-8.
 
-`ProtocolClaims.IoSession` restates the opening, simulation, labelled step,
-entry gate, poison, monotonicity and progress theorems. The five mutations
-skip the poison bit on a read reset failure, clear the HDF5 poison bit after
-a failed flush, treat drop as close, omit the tree identity set, and accept a
-tail after the record limit. Each starts from a reachable state and is
-rejected by the specification. The three positive witnesses cover a scan
-reset that allows a retry, a reset failure in `finish_operation` that
-poisons, and a `NotFound` read that allows a retry.
+Each data call ends in one exit class, which the call relation fixes before
+the machine publishes it. A primary error is reported before a cleanup error.
+The intermediate milestones mark the sequence of agreement gates. They do
+not count native calls. The model gives every rank the same phase and either
+all ranks succeed or none does. Only the native error codes differ by rank.
+The refinement is a state simulation of `mpiSystem` and `hdf5System`. Weak
+fairness for the active call alone is enough for it to return.
+
+During an MPI session the store is the abstract one fixed at opening. The
+Rust code rescans the file for the session catalog, the write duplicate
+check and the read lookup. The model assumes those rescans agree with the
+store. It takes `Catalog`, `CanAppend` and `Readable` as preconditions, so a
+regression inside those rescans is not caught here. The HDF5 catalog is
+derived from `inspectTree`.
+
+`ProtocolClaims.IoSession` restates the opening, fail-stop, error priority,
+simulation, labelled step, entry gate, poison, monotonicity and progress
+theorems. Four of the five mutations change one line of a model function:
+the read exit skips the poison bit on a reset failure, the HDF5 group exit
+clears the poison bit after a failed flush, the tree walk omits the identity
+set, and the scan accepts a tail after the record limit. Each runs from a
+reachable state and the specification rejects the result. The fifth, drop
+treated as close, is a fact about the specification alone. The three
+positive witnesses cover a scan reset that allows a retry, a reset failure in
+`finish_operation` that poisons, and a `NotFound` read that allows a retry.
 
 ### Protocol proofs
 

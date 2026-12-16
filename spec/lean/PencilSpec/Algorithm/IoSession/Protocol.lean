@@ -65,14 +65,63 @@ def mpiNativeOpen (f : Native n) (setup : Result Unit) : Result Unit :=
     | .err => Result.close .err f.infoDropFailed
     | _ => result
 
+/-- A failed FAPL creation leaves no list to close and no info to drop. -/
 def hdf5NativeOpen (f : Native n) (hints : Bool) (setup : Result Unit) : Result Unit :=
   (duplicateComm f).bind fun _ =>
-    let access := if f.faplOk then Result.ok () else .err
-    let prepare := if hints then withInfo f.info f.infoDropFailed access else access
-    let opened := Result.close (prepare.bind fun _ => acquire f.file) f.faplCloseFailed
+    let info := if hints then withInfo f.info f.infoDropFailed (.ok ()) else .ok ()
+    let opened := if f.faplOk then Result.close (info.bind fun _ => acquire f.file) f.faplCloseFailed
+      else .err
     let root := (acquire f.namespaceOpen).bind fun _ =>
       Result.close (if f.setupOk then .ok () else .err) f.namespaceCloseFailed
     finishOpen f opened (root.bind fun _ => setup)
+
+omit [NeZero n] in
+theorem duplicateComm_fail_stop (f : Native n)
+    (stop : f.installFailed = true ∨ f.restoreFailed = true ∨ ∃ r, f.duplicate r = .wrapperAbort) :
+    duplicateComm f = .aborted := by
+  rcases stop with s | s | ⟨r, s⟩
+  · simp [duplicateComm, s]
+  · simp [duplicateComm, s]
+  · have : acquire f.duplicate = .aborted := by
+      have opened : ¬ ∀ r, f.duplicate r = .opened := fun all => by simp [all r] at s
+      have failed : ¬ ∀ r, f.duplicate r = .failed := fun all => by simp [all r] at s
+      simp only [acquire, opened, failed, ite_false]
+    simp [duplicateComm, this]
+
+private theorem files_failed {f : Native n} (files : ∀ r, f.file r = .failed) : acquire f.file = .err := by
+  have opened : ¬ ∀ r, f.file r = .opened := fun all => by simpa [files 0] using all 0
+  rw [acquire, ite_eq_right opened, ite_eq_left files]
+
+omit [NeZero n] in
+theorem mpiNativeOpen_fail_stop (f : Native n) (setup : Result Unit)
+    (stop : f.info = .wrapperAbort ∨ (f.info = .opened ∧ duplicateComm f = .aborted)) :
+    mpiNativeOpen f setup = .aborted := by
+  rcases stop with h | ⟨h, d⟩
+  · simp [mpiNativeOpen, h]
+  · simp [mpiNativeOpen, h, d, Result.bind]
+
+/-- A unanimous returning open error stays an error only while every
+cleanup succeeds. -/
+theorem mpiNativeOpen_file_error (f : Native n) (setup : Result Unit) (info : f.info = .opened)
+    (dup : duplicateComm f = .ok ()) (files : ∀ r, f.file r = .failed) :
+    mpiNativeOpen f setup = if f.commFreeFailed || f.infoDropFailed then .aborted else .err := by
+  cases hc : f.commFreeFailed <;> cases hi : f.infoDropFailed <;>
+    simp [mpiNativeOpen, info, dup, Result.bind, files_failed files, finishOpen, Result.close, hc, hi]
+
+omit [NeZero n] in
+theorem hdf5NativeOpen_fail_stop (f : Native n) (hints : Bool) (setup : Result Unit)
+    (stop : duplicateComm f = .aborted ∨
+      (duplicateComm f = .ok () ∧ f.faplOk = true ∧ hints = true ∧ f.info = .wrapperAbort)) :
+    hdf5NativeOpen f hints setup = .aborted := by
+  rcases stop with d | ⟨d, fapl, h, info⟩
+  · simp [hdf5NativeOpen, d, Result.bind]
+  · simp [hdf5NativeOpen, d, Result.bind, fapl, h, info, withInfo, Result.close, finishOpen]
+
+omit [NeZero n] in
+theorem hdf5NativeOpen_fapl_error (f : Native n) (hints : Bool) (setup : Result Unit)
+    (dup : duplicateComm f = .ok ()) (fapl : f.faplOk = false) :
+    hdf5NativeOpen f hints setup = if f.commFreeFailed then .aborted else .err := by
+  simp [hdf5NativeOpen, dup, Result.bind, fapl, finishOpen, Result.close]
 
 /-- The payload is opaque. The supplied name decodes the scanner's UTF-8
 bytes, not a replacement name. -/
@@ -328,6 +377,13 @@ def Finish.result (f : Finish) : RankOutcome :=
   else if f.resetFailed then .error (if f.markerAttempted then .commitUncertain else .cleanup)
   else .ok
 
+/-- The primary error is reported before any cleanup error. -/
+theorem finish_result_priority (f : Finish) (returns : f.typeFreeFailed = false) :
+    (f.primaryFailed = true → f.result = .error .primary) ∧
+    (f.primaryFailed = false → f.resetFailed = true →
+      f.result = .error (if f.markerAttempted then .commitUncertain else .cleanup)) := by
+  constructor <;> intros <;> simp_all [Finish.result]
+
 /-- These are observations, not arbitrary requested store replacements. -/
 inductive WriteImage where
   | unchanged | incomplete | committed
@@ -373,6 +429,14 @@ def readExit (m : OpenMode) (s : MpiNamedStore) (key : String) (before value : �
     .error (if primary then .primary else .cleanup), .poisoned s⟩
   else if primary || finalFailed then ⟨op, .data (.normalReadErr before), .error .primary, .open_ m s⟩
   else ⟨op, .data (.readOk value), .ok, .open_ m s⟩
+
+/-- `result?` precedes `cleanup?`: a reset failure poisons but keeps the
+primary read error. -/
+theorem read_result_priority (m : OpenMode) (s : MpiNamedStore) (key : String)
+    (before value : ℕ) (finalFailed : Bool) :
+    (readExit m s key before value true true false finalFailed).result = .error .primary ∧
+    (readExit m s key before value true true false finalFailed).phase = .poisoned s := by
+  simp [readExit]
 
 /-- A preflight/scan error never reaches `finish_operation`. Only an agreed
 successful datatype acquisition may reach the mutation and marker phases. -/
@@ -466,17 +530,22 @@ def hdf5ReadExit (m : OpenMode) (s : Hdf5Store) (p : Path) (b value : ℕ)
   else if lastOk then ⟨op, .data (.readOk value), .ok, .open_ m s⟩
   else ⟨op, .data (.readErr b), .error .primary, .open_ m s⟩
 
+/-- A failed group flush leaves the inserted link in a poisoned session. -/
+def hdf5GroupExit (m : OpenMode) (s : Hdf5Store) (p : Path) (i : ObjId) (opened : Result Unit)
+    (closeFailed flushFailed : Bool) : Hdf5Exit :=
+  if closeFailed ∨ opened = .aborted then fatal
+  else if opened = .err then
+    ⟨.data (.createGroup p i), .data .postMutationErr, .error .primary, .poisoned s⟩
+  else if flushFailed then ⟨.data (.createGroup p i), .data .postMutationErr,
+    .error .primary, .poisoned (s.insert ⟨p, .group i⟩)⟩
+  else ⟨.data (.createGroup p i), .data .inserted, .ok, .open_ m (s.insert ⟨p, .group i⟩)⟩
+
 inductive Hdf5Call (n : ℕ) [NeZero n] (opening : PencilSpec.Spec.IoSession.Options)
     (m : OpenMode) (s : Hdf5Store) : Hdf5Exit → Prop where
   | reject (op) : Hdf5Call n opening m s ⟨.data op, .data .preMutationErr, .error .preflight, .open_ m s⟩
   | group (p i) (fresh : Fresh PublicHdf5PathLimits m s ⟨p, .group i⟩)
       (handles : Fin n → Handle) (closeFailed flushFailed : Bool) : Hdf5Call n opening m s
-      (if closeFailed ∨ acquire handles = .aborted then fatal
-       else if acquire handles = .err then
-         ⟨.data (.createGroup p i), .data .postMutationErr, .error .primary, .poisoned s⟩
-       else if flushFailed then ⟨.data (.createGroup p i), .data .postMutationErr,
-         .error .primary, .poisoned (s.insert ⟨p, .group i⟩)⟩
-       else ⟨.data (.createGroup p i), .data .inserted, .ok, .open_ m (s.insert ⟨p, .group i⟩)⟩)
+      (hdf5GroupExit m s p i (acquire handles) closeFailed flushFailed)
   | write (p i r o started failed image faults) (hints : Hdf5Options opening o)
       (fresh : Fresh PublicHdf5PathLimits m s ⟨p, .committedDataset i r⟩) :
       Hdf5Call n opening m s (hdf5WriteExit m s p i r o started failed image faults)
@@ -496,7 +565,7 @@ private theorem hdf5_effect {opts m s exit} (call : Hdf5Call n opts m s exit) :
   | reject => exact .data .preMutationErr
   | mixed => exact .opUnrecoverable
   | group p i fresh =>
-    split_ifs
+    unfold hdf5GroupExit; split_ifs
     · exact .opUnrecoverable
     · exact .data (.postMutationErr .group fresh (.inl rfl))
     · exact .data (.postMutationErr .group fresh (.inr (.inl rfl)))
@@ -581,6 +650,11 @@ abbrev Effect (D A S : Type) := D → A → OpenMode → S → SessionPhase S �
 
 def Sound (calls : Calls D A S) (effect : Effect D A S) :=
   ∀ {m s e}, calls m s e → Step effect e.op e.out (.open_ m s) e.phase
+
+/-- A closed or poisoned session admits only close and drop calls. -/
+theorem nonOpen_invocations {calls : Calls D A S} {s : S} {e : Exit D A S}
+    (h : Invoke calls (.closed s) e ∨ Invoke calls (.poisoned s) e) : e.op = .close ∨ e.op = .drop := by
+  rcases h with h | h <;> cases h <;> first | (split_ifs <;> simp) | simp
 
 private theorem invocation {calls : Calls D A S} {effect : Effect D A S} (sound : Sound calls effect)
     {p e} (h : Invoke calls p e) : Step effect e.op e.out p e.phase := by

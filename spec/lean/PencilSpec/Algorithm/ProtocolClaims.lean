@@ -333,15 +333,46 @@ theorem mpi_nonOpen (s : MpiNamedStore) (op : MpiOp) :
     entry .mpi true (.closed s) = (some .closed, .closed s) ∧
     entry .mpi true (.poisoned s) = (some .poisoned, .poisoned s) ∧
     (¬ ∃ out t, MpiSessionStep PublicMpiMaxRecords (.data op) out (.closed s) t) ∧
-    (¬ ∃ out t, MpiSessionStep PublicMpiMaxRecords (.data op) out (.poisoned s) t) :=
-  mpiSession_nonOpen_entry_rejected s op
+    (¬ ∃ out t, MpiSessionStep PublicMpiMaxRecords (.data op) out (.poisoned s) t) ∧
+    ∀ e, Invoke (MpiCall n) (.closed s) e ∨ Invoke (MpiCall n) (.poisoned s) e →
+      e.op = .close ∨ e.op = .drop :=
+  let ⟨a, b, c, d⟩ := mpiSession_nonOpen_entry_rejected s op
+  ⟨a, b, c, d, fun _ h => nonOpen_invocations h⟩
 
 theorem hdf5_nonOpen (opts : Options) (s : Hdf5Store) (op : Hdf5Op) :
     entry .hdf5 true (.closed s) = (some .closedOrPoisoned, .closed s) ∧
     entry .hdf5 true (.poisoned s) = (some .closedOrPoisoned, .poisoned s) ∧
     (¬ ∃ out t, Hdf5SessionStep PublicHdf5PathLimits PublicHdf5TreeLimits opts (.data op) out (.closed s) t) ∧
-    (¬ ∃ out t, Hdf5SessionStep PublicHdf5PathLimits PublicHdf5TreeLimits opts (.data op) out (.poisoned s) t) :=
-  hdf5Session_nonOpen_entry_rejected opts s op
+    (¬ ∃ out t, Hdf5SessionStep PublicHdf5PathLimits PublicHdf5TreeLimits opts (.data op) out (.poisoned s) t) ∧
+    ∀ e, Invoke (Hdf5Call n opts) (.closed s) e ∨ Invoke (Hdf5Call n opts) (.poisoned s) e →
+      e.op = .close ∨ e.op = .drop :=
+  let ⟨a, b, c, d⟩ := hdf5Session_nonOpen_entry_rejected opts s op
+  ⟨a, b, c, d, fun _ h => nonOpen_invocations h⟩
+
+theorem open_fail_stop (f : Native n) (hints : Bool) (setup : Result Unit) :
+    ((f.installFailed = true ∨ f.restoreFailed = true ∨ ∃ r, f.duplicate r = .wrapperAbort) →
+      duplicateComm f = .aborted) ∧
+    (f.info = .wrapperAbort ∨ (f.info = .opened ∧ duplicateComm f = .aborted) →
+      mpiNativeOpen f setup = .aborted) ∧
+    (f.info = .opened → duplicateComm f = .ok () → (∀ r, f.file r = .failed) →
+      mpiNativeOpen f setup = if f.commFreeFailed || f.infoDropFailed then .aborted else .err) ∧
+    (duplicateComm f = .aborted ∨
+      (duplicateComm f = .ok () ∧ f.faplOk = true ∧ hints = true ∧ f.info = .wrapperAbort) →
+      hdf5NativeOpen f hints setup = .aborted) ∧
+    (duplicateComm f = .ok () → f.faplOk = false →
+      hdf5NativeOpen f hints setup = if f.commFreeFailed then .aborted else .err) :=
+  ⟨duplicateComm_fail_stop f, mpiNativeOpen_fail_stop f setup, mpiNativeOpen_file_error f setup,
+    hdf5NativeOpen_fail_stop f hints setup, hdf5NativeOpen_fapl_error f hints setup⟩
+
+theorem error_priority (f : Finish) (returns : f.typeFreeFailed = false) (m : OpenMode)
+    (s : MpiNamedStore) (key : String) (before value : ℕ) (finalFailed : Bool) :
+    (f.primaryFailed = true → f.result = .error .primary) ∧
+    (f.primaryFailed = false → f.resetFailed = true →
+      f.result = .error (if f.markerAttempted then .commitUncertain else .cleanup)) ∧
+    (readExit m s key before value true true false finalFailed).result = .error .primary ∧
+    (readExit m s key before value true true false finalFailed).phase = .poisoned s :=
+  ⟨(finish_result_priority f returns).1, (finish_result_priority f returns).2,
+    read_result_priority m s key before value finalFailed⟩
 
 theorem mpi_write_poison (m : OpenMode) (s : MpiNamedStore) (key : String) (r : Rec) (f : Finish)
     (image : WriteImage) (returns : f.typeFreeFailed = false) :
@@ -391,12 +422,13 @@ theorem witnesses (m : OpenMode) (s : MpiNamedStore) (op : MpiOp) (key : String)
     Mutations.read_not_found_retries m b⟩
 
 theorem mutations (opts : Options) :
-    ¬ MpiSessionStep PublicMpiMaxRecords (Mutations.mutantReadExit .read Mutations.readable "a" 0).op
-      (Mutations.mutantReadExit .read Mutations.readable "a" 0).out (.open_ .read Mutations.readable)
-      (Mutations.mutantReadExit .read Mutations.readable "a" 0).phase ∧
-    ¬ Hdf5SessionStep PublicHdf5PathLimits PublicHdf5TreeLimits opts (Mutations.flushFailedExit true).op
-      (Mutations.flushFailedExit true).out (.open_ .create Mutations.emptyTree)
-      (Mutations.flushFailedExit true).phase ∧
+    ¬ MpiSessionStep PublicMpiMaxRecords
+      (Mutations.readExitNoPoison .read Mutations.readable "a" 0 7 false true false false).op
+      (Mutations.readExitNoPoison .read Mutations.readable "a" 0 7 false true false false).out
+      (.open_ .read Mutations.readable)
+      (Mutations.readExitNoPoison .read Mutations.readable "a" 0 7 false true false false).phase ∧
+    ¬ Hdf5SessionStep PublicHdf5PathLimits PublicHdf5TreeLimits opts Mutations.flushCleared.op
+      Mutations.flushCleared.out (.open_ .create Mutations.emptyTree) Mutations.flushCleared.phase ∧
     (¬ ∃ out, MpiSessionStep PublicMpiMaxRecords .drop out (.open_ .read Mutations.readable)
       (.closed Mutations.readable)) ∧
     inspectTree PublicHdf5TreeLimits Mutations.aliased = .err ∧
@@ -405,7 +437,7 @@ theorem mutations (opts : Options) :
     NamedScan.scanRoot Mutations.shortTail 1 = .error .recordLimit ∧
     Mutations.scanTailFirst Mutations.shortTail 1 32 [] = .ok ([⟨Mutations.oneField, 129⟩], 145) :=
   ⟨(Mutations.m_mpi_read_cleanup_no_poison (n := 1)).2.2.2.2,
-    (Mutations.m_hdf5_clear_poison_on_flush_err (n := 1) opts).2.2,
+    (Mutations.m_hdf5_clear_poison_on_flush_err (n := 1) opts).2.2.2,
     (Mutations.m_drop_implicit_close _ _ Mutations.readable_initial.1).2.2,
     Mutations.m_tree_walk_no_seen.1, Mutations.m_tree_walk_no_seen.2.1, Mutations.m_tree_walk_no_seen.2.2,
     Mutations.m_scan_tail_before_limit.1, Mutations.m_scan_tail_before_limit.2.1⟩

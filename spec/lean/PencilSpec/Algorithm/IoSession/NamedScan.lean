@@ -284,6 +284,18 @@ private theorem prefix_error {c : Container} {n p seen status}
     rw [scan, ite_eq_left room, step]
     simp [failed, Except.map]
 
+private theorem prefix_ok {c : Container} {n p seen rs q}
+    (reach : Prefix c n p seen) (left : ℕ) (ok : scan c left p seen = .ok (rs, q)) :
+    ∃ pre, scanRoot c (n + left) = .ok (pre ++ rs, q) := by
+  induction reach generalizing left rs with
+  | start size read valid => exact ⟨[], by simpa [scanRoot, read, valid, not_lt.mpr size]⟩
+  | @next n p seen r q' _ step ih =>
+    rw [Nat.succ_add]
+    have room : p < c.size := by have := advance_valid step; omega
+    obtain ⟨pre, eq⟩ := ih (left + 1) (rs := r :: rs)
+      (by rw [scan, ite_eq_left room, step]; simp [ok, Except.map])
+    exact ⟨pre ++ [r], by rw [← Nat.add_assoc] at eq; simpa using eq⟩
+
 theorem scanRoot_limit_precedes_tail {c : Container} {limit p seen}
     (reach : Prefix c limit p seen) (more : p < c.size) : scanRoot c limit = .error .recordLimit :=
   prefix_error reach 0 (by simp [scan, more])
@@ -302,6 +314,25 @@ theorem scanRoot_retired_scalar_not_tail {c : Container} {n p seen limit bytes}
   apply prefix_error reach (left + 1)
   have more : p < c.size := by omega
   simp [scan, more, inspect, not_lt.mpr long, valid, header, body, fresh, check, marker, commit]
+
+/-- The commit marker is checked before support: an uncommitted retired
+record ends the scan as a tail instead of failing. -/
+theorem scanRoot_uncommitted_retired_is_tail {c : Container} {n p seen limit bytes}
+    (reach : Prefix c n p seen) (room : n < limit) (long : 72 ≤ c.size - p)
+    (valid : validHeader c.size p (c.atOffset p))
+    (header : (c.atOffset p).headerRead = true) (body : (c.atOffset p).bodyRead = true)
+    (fresh : (c.atOffset p).fields.name ∉ seen)
+    (check : checkRecord (c.atOffset p).fields (c.atOffset p).metadataLen
+      (some (c.atOffset p).payload) = some (bytes, false))
+    (marker : (c.atOffset p).markerRead = true) (uncommitted : (c.atOffset p).committed = false) :
+    ∃ rs, scanRoot c limit = .ok (rs, p) := by
+  obtain ⟨left, eq⟩ := Nat.exists_eq_add_of_le room
+  rw [eq, Nat.succ_add]
+  have more : p < c.size := by omega
+  obtain ⟨pre, ok⟩ := prefix_ok reach (left + 1) (rs := []) (q := p)
+    (by simp [scan, more, inspect, not_lt.mpr long, valid, header, body, fresh, check, marker,
+      uncommitted])
+  exact ⟨pre ++ [], ok⟩
 
 /-! ## Catalog wire encoding -/
 

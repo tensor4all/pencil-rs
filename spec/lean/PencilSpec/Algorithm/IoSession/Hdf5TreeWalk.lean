@@ -223,6 +223,36 @@ private theorem no_success (reach : Reaches lim s front t) (rest : List (Event n
   | err => simp only [unwind, Result.close]; split_ifs <;> simp
   | aborted => simp
 
+/-- A returning rejection unwinds the open ancestors. It stays an ordinary
+error unless closing one of them fails. -/
+theorem walkDfs_error_unwinds (reach : Reaches lim s front t) (rest : List (Event n)) {e : Event n}
+    (bad : tick lim t e = .err) :
+    walkDfs lim s (front ++ e :: rest) = if t.stack.any Prod.snd then .aborted else .err := by
+  rw [walkDfs_append reach, walkDfs, bad, unwind, Result.close]
+
+theorem walkDfs_fail_stop (reach : Reaches lim s front t) (rest : List (Event n)) {e : Event n}
+    (stop : tick lim t e = .aborted) : walkDfs lim s (front ++ e :: rest) = .aborted := by
+  rw [walkDfs_append reach, walkDfs, stop]
+
+/-- The link passes every check before the leaf is opened. -/
+def Admitted (lim : TreeLimits) (t : Cursor n) (v : Visit n) : Prop :=
+  v.agreed = true ∧ v.hard = true ∧ validPathImpl v.path = true ∧ v.path.dropLast = parentPath t ∧
+  t.used + (String.intercalate "/" v.path).utf8ByteSize ≤ lim.bytes ∧ ¬ missingFresh t v ∧
+  (t.seen 0).length < lim.objects
+
+/-- A failed attribute, type or compound cleanup in an admitted leaf is
+fail-stop, never a returning error. -/
+theorem walkDfs_leaf_cleanup_fail_stop (reach : Reaches lim s front t) (rest : List (Event n))
+    {l : Leaf} (kind : v.kind = .dataset l) (ok : Admitted lim t v)
+    (opened : acquire v.opened = .ok ())
+    (cleanup : l.attrCloseFailed || l.typeCloseFailed || l.spaceCloseFailed ||
+      l.freeMemoryFailed || l.compoundCloseFailed) :
+    walkDfs lim s (front ++ .enter v :: rest) = .aborted := by
+  obtain ⟨agreed, hard, path, parent, bytes, fresh, room⟩ := ok
+  apply walkDfs_fail_stop reach
+  simp [tick, enter, agreed, hard, path, parent, bytes, fresh, room, kind, opened, Result.bind,
+    readLeafMetadata, cleanup]
+
 theorem walkDfs_rejects_alias_or_cycle (reach : Reaches lim s front t) (rest : List (Event n))
     (repeatId : missingFresh t v) (u : Cursor n) :
     walkDfs lim s (front ++ .enter v :: rest) ≠ .ok u := by

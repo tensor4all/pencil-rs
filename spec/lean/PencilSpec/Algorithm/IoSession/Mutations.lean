@@ -23,12 +23,19 @@ theorem readable_initial : MpiOpen PublicMpiMaxRecords .read readable ∧
   simp only [readable, List.mem_singleton, forall_eq]
   exact key_a
 
-def mutantReadExit (m : OpenMode) (s : MpiNamedStore) (key : String) (before : ℕ) : MpiExit :=
-  ⟨.data (.read key before), .data (.cleanupResetErr (some before)), .error .cleanup, .open_ m s⟩
+/-- `readExit` with the reset failure published as open instead of poisoned. -/
+def readExitNoPoison (m : OpenMode) (s : MpiNamedStore) (key : String) (before value : ℕ)
+    (primary reset free finalFailed : Bool) : MpiExit :=
+  let op := Operation.data (MpiOp.read key before)
+  if free then fatal
+  else if reset then ⟨op, .data (.cleanupResetErr (some before)),
+    .error (if primary then .primary else .cleanup), .open_ m s⟩
+  else if primary || finalFailed then ⟨op, .data (.normalReadErr before), .error .primary, .open_ m s⟩
+  else ⟨op, .data (.readOk value), .ok, .open_ m s⟩
 
 theorem m_mpi_read_cleanup_no_poison [NeZero n] :
     let real := readExit .read readable "a" 0 stored.value false true false false
-    let bad := mutantReadExit .read readable "a" 0
+    let bad := readExitNoPoison .read readable "a" 0 stored.value false true false false
     MpiOpen PublicMpiMaxRecords .read readable ∧
       MpiCall n .read readable real ∧ real.phase = .poisoned readable ∧
       bad.out = real.out ∧
@@ -48,20 +55,28 @@ theorem group_fresh : Fresh PublicHdf5PathLimits .create emptyTree ⟨groupPath,
   refine ⟨by decide, ?_, .inl rfl, by simp [emptyTree], by simp [emptyTree, Hdf5Store.ids, Node.id]⟩
   exact (validPathImpl_iff _).mp (by decide)
 
-def flushFailedExit (clearPoison : Bool) : Hdf5Exit :=
-  ⟨.data (.createGroup groupPath 1), .data .postMutationErr, .error .primary,
-    if clearPoison then .open_ .create (emptyTree.insert ⟨groupPath, .group 1⟩)
-    else .poisoned (emptyTree.insert ⟨groupPath, .group 1⟩)⟩
+/-- `hdf5GroupExit` with the poison bit cleared after a failed flush. -/
+def groupExitClearOnFlush (m : OpenMode) (s : Hdf5Store) (p : Path) (i : ObjId) (opened : Result Unit)
+    (closeFailed flushFailed : Bool) : Hdf5Exit :=
+  if closeFailed ∨ opened = .aborted then fatal
+  else if opened = .err then
+    ⟨.data (.createGroup p i), .data .postMutationErr, .error .primary, .poisoned s⟩
+  else if flushFailed then ⟨.data (.createGroup p i), .data .postMutationErr,
+    .error .primary, .open_ m (s.insert ⟨p, .group i⟩)⟩
+  else ⟨.data (.createGroup p i), .data .inserted, .ok, .open_ m (s.insert ⟨p, .group i⟩)⟩
+
+def flushFailed : Hdf5Exit := hdf5GroupExit .create emptyTree groupPath 1 (.ok ()) false true
+def flushCleared : Hdf5Exit := groupExitClearOnFlush .create emptyTree groupPath 1 (.ok ()) false true
 
 theorem m_hdf5_clear_poison_on_flush_err [NeZero n] (opts : PencilSpec.Spec.IoSession.Options) :
     Hdf5Open PublicHdf5PathLimits PublicHdf5TreeLimits .create emptyTree ∧
-      Hdf5Call n opts .create emptyTree (flushFailedExit false) ∧
-      ¬ Hdf5SessionStep PublicHdf5PathLimits PublicHdf5TreeLimits opts (flushFailedExit true).op
-        (flushFailedExit true).out (.open_ .create emptyTree) (flushFailedExit true).phase := by
-  refine ⟨rfl, ?_, ?_⟩
+      Hdf5Call n opts .create emptyTree flushFailed ∧ flushCleared.out = flushFailed.out ∧
+      ¬ Hdf5SessionStep PublicHdf5PathLimits PublicHdf5TreeLimits opts flushCleared.op
+        flushCleared.out (.open_ .create emptyTree) flushCleared.phase := by
+  refine ⟨rfl, ?_, rfl, ?_⟩
   · have call := Hdf5Call.group (n := n) (opening := opts) groupPath 1 group_fresh
       (fun _ => .opened) false true
-    simpa [acquire, flushFailedExit] using call
+    simpa [acquire, flushFailed] using call
   · intro h; cases h with | data h => cases h
 
 /-! ## Dropping an active session as if it were closed -/
