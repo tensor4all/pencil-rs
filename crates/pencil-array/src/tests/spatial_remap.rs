@@ -1,8 +1,17 @@
 use super::{
     OwnerRoutes, RequestRoute, SpatialRemapError, SpatialRemapPlan, affine_coordinate,
-    partition_owner, payload_layout, receive_layout, validate_partition_layout,
+    kernel_error, partition_owner, payload_layout, receive_layout,
 };
 use mpi::Count;
+
+fn validate_partition_layout(
+    counts: &[Count],
+    displacements: &[Count],
+    logical_len: usize,
+) -> Result<usize, SpatialRemapError> {
+    crate::spatial_remap_kernel::validate_partition_layout(counts, displacements, logical_len)
+        .map_err(kernel_error)
+}
 
 fn memory_offset_to_logical<const N: usize, const M: usize>(
     pencil: &crate::Pencil<N, M>,
