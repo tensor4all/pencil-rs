@@ -376,15 +376,17 @@ def route (kind : Execution) (transitions : ℕ) : List Gate :=
   .stage true false :: ((List.replicate transitions [Gate.transition, .stage false false]).flatten ++
     ((match kind with | .complexToReal _ => [Gate.check] | _ => []) ++ [.stage false true]))
 
-/-- The per-rank state the walk accumulates. -/
+/-- The per-rank state the walk accumulates. `layout` is the gate whose layout the
+intermediate has active; `none` is the layout an earlier call left, never one this
+route commits. -/
 structure Acc (n : ℕ) where
   firstError : Fin n → Option ℕ
-  layout : Fin n → ℕ
+  layout : Fin n → Option ℕ
   written : Fin n → Bool
 
 namespace Acc
 
-def start : Acc n := ⟨fun _ => none, fun _ => 0, fun _ => false⟩
+def start : Acc n := ⟨fun _ => none, fun _ => none, fun _ => false⟩
 
 def failed (a : Acc n) : Bool := decide (∃ r, (a.firstError r).isSome)
 
@@ -401,7 +403,7 @@ def stage (a : Acc n) (f : Faults n α) (p : ℕ) (commit output : Bool) : Acc n
   firstError r := match a.firstError r with
     | some e => some e
     | none => f.stage r p
-  layout r := if commit && (a.firstError r).isNone then p else a.layout r
+  layout r := if commit && (a.firstError r).isNone then some p else a.layout r
   written r := a.written r || (output && (a.firstError r).isNone)
 
 end Acc
@@ -431,7 +433,7 @@ def walk (f : Faults n α) (overlapped rejected : Bool) : ℕ → List Gate → 
       if a.synced then
         match f.transition p with
         | some codes => .failed codes a.written
-        | none => walk f overlapped rejected (p + 1) gs { a with layout := fun _ => p }
+        | none => walk f overlapped rejected (p + 1) gs { a with layout := fun _ => some p }
       else .desync a.written
   | p, .check :: gs, a =>
     if a.failed then .failed a.codes a.written
@@ -618,6 +620,21 @@ theorem walk_synced {p : ℕ} {gs : List Gate} {a : Acc n} (sync : a.synced = tr
         · simp
         · exact ih sync tail
 
+/-- `write_stage_and_commit_layout` (`unified.rs:1610-1629`): from any earlier
+layouts, a committing stage leaves every rank on that stage's layout, including
+a rank whose stage fails there, and every later transition still runs on agreed
+layouts. -/
+theorem stage_error_activates_layout {p : ℕ} {o : Bool} (a : Acc n)
+    (clean : ∀ r, a.firstError r = none) {r : Fin n} {e : ℕ} (fault : f.stage r p = some e) :
+    (a.stage f p true o).firstError r = some e ∧ (∀ s, (a.stage f p true o).layout s = some p) ∧
+      ∀ gs : List Gate, (∀ c o, Gate.stage c o ∈ gs → c = false) → ∀ w,
+        walk f ov rej (p + 1) gs (a.stage f p true o) ≠ .desync w := by
+  have layout (s : Fin n) : (a.stage f p true o).layout s = some p := by simp [Acc.stage, clean]
+  refine ⟨by simp [Acc.stage, clean, fault], layout, fun gs later w => walk_synced ?_ later w⟩
+  simp [Acc.synced, layout]
+
+/-- The start layout is none of the route's, so this fails unless the first stage
+commits on every rank, failing ones included. -/
 theorem halt_synced (j : Job n α) (w : Fin n → Bool) : j.halt ≠ .desync w := by
   unfold Job.halt route
   simp only [walk]
@@ -629,10 +646,125 @@ theorem halt_synced (j : Job n α) (w : Fin n → Bool) : j.halt ≠ .desync w :
   · split at mem <;> simp at mem
   · simp at mem; exact mem.1
 
+/-- A recorded local error is reported: the call neither succeeds nor reaches the
+spectrum verdict. -/
+theorem walk_failed {p : ℕ} {gs : List Gate} {a : Acc n} (failed : a.failed = true) :
+    walk f ov rej p gs a ≠ .success ∧ walk f ov rej p gs a ≠ .invalidSpectrum := by
+  have keep (b : Acc n) (q : ℕ) (c o : Bool) (h : b.failed = true) : (b.stage f q c o).failed = true := by
+    simp only [Acc.failed, decide_eq_true_eq] at h ⊢
+    obtain ⟨r, hr⟩ := h
+    refine ⟨r, ?_⟩
+    simp only [Acc.stage]
+    split <;> simp_all
+  induction gs generalizing p a with
+  | nil => simp [walk, failed]
+  | cons g gs ih =>
+    cases g with
+    | stage c o => exact ih (keep a p c o failed)
+    | transition =>
+      simp only [walk]
+      split
+      · simp
+      · split
+        · split
+          · simp
+          · exact ih (by simpa [Acc.failed] using failed)
+        · simp
+    | check => simp [walk, failed]
+
+/-- A stage fault on a reached stage makes the call fail. Unless the spectrum
+check comes first, it is reported ahead of the verdict, as `check_spectrum` runs
+`StageOutcome::agree` before reducing the spectrum (`real.rs:248-292`). -/
+theorem walk_stage_fault {p i : ℕ} {gs : List Gate} {a : Acc n} {c o : Bool} {r : Fin n} {e : ℕ}
+    (hi : gs[i]? = some (.stage c o)) (fault : f.stage r (p + i) = some e) :
+    walk f ov rej p gs a ≠ .success ∧
+      (Gate.check ∉ gs.take i → walk f ov rej p gs a ≠ .invalidSpectrum) := by
+  induction gs generalizing p a i with
+  | nil => simp at hi
+  | cons g gs ih =>
+    cases i with
+    | zero =>
+      simp only [List.getElem?_cons_zero, Option.some.injEq] at hi
+      subst hi
+      have failed : (a.stage f p c o).failed = true := by
+        simp only [Acc.failed, decide_eq_true_eq]
+        refine ⟨r, ?_⟩
+        simp only [Acc.stage]
+        split <;> simp_all
+      have h := walk_failed (f := f) (ov := ov) (rej := rej) (p := p + 1) (gs := gs) failed
+      exact ⟨h.1, fun _ => h.2⟩
+    | succ i =>
+      simp only [List.getElem?_cons_succ] at hi
+      rw [show p + (i + 1) = (p + 1) + i by omega] at fault
+      cases g with
+      | stage c' o' =>
+        have h := ih (a := a.stage f p c' o') hi fault
+        exact ⟨h.1, fun nc => h.2 (by simpa using nc)⟩
+      | transition =>
+        simp only [walk]
+        split
+        · simp
+        · split
+          · split
+            · simp
+            · have h := ih (a := { a with layout := fun _ => some p }) hi fault
+              exact ⟨h.1, fun nc => h.2 (by simpa using nc)⟩
+          · simp
+      | check =>
+        refine ⟨?_, fun nc => absurd (by simp) nc⟩
+        simp only [walk]
+        split
+        · simp
+        · split
+          · simp
+          · exact (ih hi fault).1
+
+/-- An agreed transition error returns at once with its own per-rank variants,
+ahead of any deferred local stage error (`same_type.rs:507-516, 547-555`). -/
+theorem walk_transition_priority {p : ℕ} {gs : List Gate} {a : Acc n} {codes : Fin n → ℕ}
+    (sync : a.synced = true) (calm : f.panicAt ov p = none) (bad : f.transition p = some codes) :
+    walk f ov rej p (.transition :: gs) a = .failed codes a.written := by
+  simp [walk, calm, sync, bad]
+
 theorem check_mem_route (j : Job n α) (c2r : ∃ accepted, j.kind = .complexToReal accepted) :
     Gate.check ∈ route j.kind j.transitions := by
   obtain ⟨_, h⟩ := c2r
   simp [route, h]
+
+/-- A stage fault on any stage the route reaches makes the call fail. -/
+theorem halt_stage_fault (j : Job n α) {i : ℕ} {c o : Bool} {r : Fin n} {e : ℕ}
+    (hi : (route j.kind j.transitions)[i]? = some (.stage c o)) (fault : j.faults.stage r i = some e) :
+    j.halt ≠ .success :=
+  (walk_stage_fault hi (by simpa using fault)).1
+
+/-- A local error at a stage before the C2R check is reported as a failure even
+when the spectrum would be rejected. -/
+theorem halt_deferred_before_verdict (j : Job n α) {i : ℕ} {c o : Bool} {r : Fin n} {e : ℕ}
+    (hi : (route j.kind j.transitions)[i]? = some (.stage c o)) (fault : j.faults.stage r i = some e)
+    (before : Gate.check ∉ (route j.kind j.transitions).take i) :
+    (∃ codes w, j.halt = .failed codes w) ∨ ∃ o site w, j.halt = .overlapPanic o site w := by
+  have h := walk_stage_fault (f := j.faults) (ov := j.run.overlap)
+    (rej := decide (j.kind = .complexToReal false)) (p := 0) (a := .start) hi (by rwa [Nat.zero_add])
+  have synced := halt_synced j
+  unfold Job.halt at synced ⊢
+  generalize walk _ _ _ _ _ _ = halt at h synced
+  cases halt with
+  | success => exact absurd rfl h.1
+  | invalidSpectrum => exact absurd rfl (h.2 before)
+  | failed codes w => exact .inl ⟨codes, w, rfl⟩
+  | desync w => exact absurd rfl (synced w)
+  | overlapPanic o site w => exact .inr ⟨o, site, w, rfl⟩
+
+/-- The first transition's error wins over every deferred stage error of the
+first stage, whatever the ranks' stage faults. -/
+theorem halt_transition_priority (j : Job n α) (more : 0 < j.transitions) {codes : Fin n → ℕ}
+    (calm : j.faults.panicAt j.run.overlap 1 = none) (bad : j.faults.transition 1 = some codes) :
+    ∃ w, j.halt = .failed codes w := by
+  obtain ⟨t, ht⟩ := Nat.exists_eq_add_of_lt more
+  unfold Job.halt route
+  rw [ht, Nat.zero_add, List.replicate_succ, List.flatten_cons]
+  exact ⟨_, walk_transition_priority (p := 1) (a := Acc.start.stage j.faults 0 true false)
+    (by simp [Acc.synced, Acc.stage, Acc.start]) calm bad⟩
 
 end Walk
 

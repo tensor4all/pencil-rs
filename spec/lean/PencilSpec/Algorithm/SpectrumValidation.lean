@@ -11,7 +11,7 @@ Refines `Spec.DistributedFft.SpectrumAccepted` with the concrete check of
 - `parseBoundaryEndpointLayout` / `forEachBoundaryEndpointOffset` mirror
   `parse_boundary_endpoint_layout` / `for_each_boundary_endpoint_offset`. A
   successful walk visits each owned constrained endpoint bin exactly once per
-  batch and transverse coordinate and no other bin
+  batch and transverse coordinate, at its own offset, and nothing else
   (`forEachBoundaryEndpointOffset_nonempty_exact`); an empty buffer visits
   nothing (`forEachBoundaryEndpointOffset_empty_shard`).
 - `reduceEndpointChunks` / `accepted` mirror `reduce_chunks` / `accepted`:
@@ -22,7 +22,14 @@ Refines `Spec.DistributedFft.SpectrumAccepted` with the concrete check of
   statistics (`reduceEndpointChunks_accepted_iff`), because the max-scaled sums
   decide the same inequality as the unscaled norms
   (`scaledEndpoint_iff_global_spec`). `global_accepts_local_rejects` shows the
-  reduction must be global.
+  reduction must be global, and `accepted_false_of_tol_nonfinite` that a
+  non-finite tolerance rejects whenever `B > 0`.
+- `rankWalks_cover_plane`: when the ranks' owned points partition each
+  constrained global plane (a distribution hypothesis, `Partitions`), the
+  reduced statistics are those of the whole plane. `axisSplit_cover_plane`
+  derives the partition from reduced-axis ranges that partition
+  `[0, real_len / 2 + 1)`, and `rankWalks_boundaryStatistics` concludes
+  `Spec.DistributedFft.BoundaryStatistics`.
 - `checkSpectrum` adds the two entry agreements of `check_spectrum` (stage
   outcome, then `batch_count * local_len = data.len()` and the slice layout).
   `checkSpectrum_agreed` gives its `2 * ⌈B / 1024⌉ + 3` collectives and its
@@ -37,7 +44,8 @@ Values are exact reals with an explicit `finite` flag, as in
 `Spec.DistributedFft.Plane`. Nothing here is a claim about IEEE rounding: the
 maxima, scaled sums and square roots are exact, so the Rust `is_finite` checks
 on reduced maxima and sums always pass in the model, and overflow of a scaled
-sum is out of scope. Lengths are unbounded naturals; every Rust `checked_*`
+sum is out of scope. For the same reason Rust's `scale != 0` guard is
+redundant here (`x / 0 = 0` in Lean), whereas in Rust it avoids `NaN`. Lengths are unbounded naturals; every Rust `checked_*`
 overflow in the parser coincides with a bound check failing here, and the walk's
 offsets stay below `values_len` (`forEachBoundaryEndpointOffset_nonempty_exact`),
 so the walk's overflow branches are unreachable.
@@ -309,18 +317,23 @@ theorem forEach_eq_candidates {valuesLen localLen localAxisLen gas stride realLe
   simp only [List.all_eq_true, decide_eq_true_eq]
   exact ite_eq_left_of_eq_true _ _ (eq_true hlt)
 
-/-- A parsed layout makes the walk return `Ok` after visiting, once each and in
-increasing offset order, exactly the owned constrained endpoint bins of every
-batch slice and transverse coordinate `(outer, inner)`; constrained bins outside
+/-- A parsed layout tiles the buffer into `batchCount` slices of `outerCount`
+line blocks of `localAxisLen * stride` values, and the walk returns `Ok` after
+visiting, once each and in increasing offset order, exactly the owned
+constrained endpoint bins of every batch slice and transverse coordinate
+`(outer, inner)`, each at its own offset; constrained bins outside
 `[globalAxisStart, globalAxisStart + localAxisLen)` are never visited. -/
 theorem forEachBoundaryEndpointOffset_nonempty_exact
     {valuesLen localLen localAxisLen gas stride realLen : ℕ} {l : Layout}
     (h : parseBoundaryEndpointLayout valuesLen localLen localAxisLen gas stride realLen
       = .ok (some l)) :
     let walk := forEachBoundaryEndpointOffset valuesLen localLen localAxisLen gas stride realLen
-    walk.2 = true ∧ walk.1.Pairwise (fun a b => a.offset < b.offset) ∧
+    walk.2 = true ∧ l.batchCount * localLen = valuesLen ∧ l.outerCount * l.lineBlock = localLen ∧
+      l.lineBlock = localAxisLen * stride ∧ walk.1.Pairwise (fun a b => a.offset < b.offset) ∧
       (∀ v ∈ walk.1, v.offset < valuesLen ∧ IsConstrainedEndpoint realLen v.k ∧
-        gas ≤ v.k ∧ v.k < gas + localAxisLen ∧ v.plane = planeOfBin v.k) ∧
+        gas ≤ v.k ∧ v.k < gas + localAxisLen ∧ v.plane = planeOfBin v.k ∧
+        ∃ batch < l.batchCount, ∃ outer < l.outerCount, ∃ inner < stride,
+          v.offset = batch * localLen + (outer * l.lineBlock + (v.k - gas) * stride + inner)) ∧
       ∀ batch < l.batchCount, ∀ outer < l.outerCount, ∀ inner < stride, ∀ k,
         IsConstrainedEndpoint realLen k →
           walk.1.count ⟨batch * localLen + (outer * l.lineBlock + (k - gas) * stride + inner), k,
@@ -330,18 +343,21 @@ theorem forEachBoundaryEndpointOffset_nonempty_exact
     fun _ hv => candidateVisits_lt h hv
   have hwalk := forEach_eq_candidates h
   have hpair := candidateVisits_pairwise hf
-  obtain ⟨-, -, -, -, hr, -, -, -, rfl⟩ := parse_eq_some h
-  have hmem : ∀ v ∈ candidateVisits localLen gas stride
-      (layoutOf valuesLen localLen localAxisLen gas stride realLen),
+  obtain ⟨-, -, -, -, hr, hvm, -, -, rfl⟩ := parse_eq_some h
+  let L := layoutOf valuesLen localLen localAxisLen gas stride realLen
+  have hmem : ∀ v ∈ candidateVisits localLen gas stride L,
       v.offset < valuesLen ∧ IsConstrainedEndpoint realLen v.k ∧
-        gas ≤ v.k ∧ v.k < gas + localAxisLen ∧ v.plane = planeOfBin v.k := by
+        gas ≤ v.k ∧ v.k < gas + localAxisLen ∧ v.plane = planeOfBin v.k ∧
+        ∃ batch < L.batchCount, ∃ outer < L.outerCount, ∃ inner < stride,
+          v.offset = batch * localLen + (outer * L.lineBlock + (v.k - gas) * stride + inner) := by
     intro v hv
     refine ⟨hlt _ hv, ?_⟩
-    obtain ⟨batch, -, outer, -, plane, hp, inner, -, h1, h2, rfl⟩ := mem_candidateVisits.1 hv
+    obtain ⟨batch, hb, outer, ho, plane, hp, inner, hi, h1, h2, rfl⟩ := mem_candidateVisits.1 hv
     exact ⟨(isConstrainedEndpoint_iff hr).2 ⟨plane, hp, rfl⟩, h1, h2,
-      (planeOfBin_endpointBin hr hp).symm⟩
+      (planeOfBin_endpointBin hr hp).symm, batch, hb, outer, ho, inner, hi, rfl⟩
   rw [hwalk]
-  refine ⟨rfl, hpair, hmem, fun batch hb outer ho inner hi k hk => ?_⟩
+  refine ⟨rfl, Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero hvm), hf.localEq.symm, rfl, hpair, hmem,
+    fun batch hb outer ho inner hi k hk => ?_⟩
   split_ifs with hown
   · obtain ⟨plane, hp, rfl⟩ := (isConstrainedEndpoint_iff hr).1 hk
     rw [planeOfBin_endpointBin hr hp]
@@ -654,6 +670,15 @@ theorem reduceEndpointChunks_accepted_iff {walk : Walk ι} {B realLen : ℕ} {ab
       have hok := (scaledEndpoint_iff_global_spec H habs.le hrel walk true b _).2 hk
       rwa [planeOfBin_endpointBin hreal hp] at hok
 
+/-- A non-finite prepared tolerance rejects on every rank as soon as there is a
+batch to check; `B = 0` checks nothing and accepts, as in Rust. -/
+theorem accepted_false_of_tol_nonfinite (walk : Walk ι) {B : ℕ} (realLen : ℕ) (absTol relTol : ℝ)
+    (hB : 0 < B) : accepted H walk B realLen absTol relTol false = false := by
+  refine collectiveValid_all_false H _ fun r _ => ?_
+  have h := mt (reduceEndpointChunks_invalid_eq_false H walk B realLen absTol relTol false r).1
+  simp only [Bool.not_eq_false] at h
+  rw [h fun hall => by simpa [batchOk] using (hall 0 hB).2, Bool.not_true]
+
 /-- Rank 0 reports `i`, rank 1 reports `200`, at DC of the only batch. -/
 noncomputable def witnessWalk : Walk (Fin 2) := fun r _ =>
   [⟨0, if r = 0 then ⟨true, 0, 1⟩ else ⟨true, 200, 0⟩⟩]
@@ -702,11 +727,14 @@ def prepared (B line realLen : ℕ) (x : RankInput) : Bool :=
   decide (B * x.localLen = x.dataLen) &&
     (parseBoundaryEndpointLayout x.localLen x.localLen line 0 x.stride realLen).isOk
 
-/-- The `walk` closure: the endpoint visits of batch `b`'s slice as
-`(plane, value)`. -/
-def checkWalk (line realLen : ℕ) (x : RankInput) (b : ℕ) : List Entry :=
-  (forEachBoundaryEndpointOffset x.localLen x.localLen line 0 x.stride realLen).1.map fun v =>
-    ⟨v.plane, x.data (b * x.localLen + v.offset)⟩
+/-- The endpoint visits of batch `b`'s slice as `(plane, value)`, for a rank
+owning `[gas, gas + localAxisLen)` of the reduced axis. -/
+def sliceWalk (localAxisLen gas realLen : ℕ) (x : RankInput) (b : ℕ) : List Entry :=
+  (forEachBoundaryEndpointOffset x.localLen x.localLen localAxisLen gas x.stride realLen).1.map
+    fun v => ⟨v.plane, x.data (b * x.localLen + v.offset)⟩
+
+/-- The `walk` closure of `check_spectrum`, which owns the whole reduced axis. -/
+def checkWalk (line realLen : ℕ) (x : RankInput) : ℕ → List Entry := sliceWalk line 0 realLen x
 
 inductive Failure where
   | stage | preparation | invalidSpectrum
@@ -787,7 +815,7 @@ theorem forEachBoundaryEndpointOffset_empty_shard {inputs : ι → RankInput}
   refine ⟨hparse, hwalk, ?_, fun b => ?_, (checkSpectrum_agreed H r hstage hprep).1,
     (reduceEndpointChunks_collective_trace H (fun _ _ => []) B realLen absTol relTol tolFinite r).2⟩
   · simp [prepared, hlen, hdata, hparse, Except.isOk, Except.toBool]
-  · simp [checkWalk, hlen, hwalk]
+  · simp [checkWalk, sliceWalk, hlen, hwalk]
 
 /-! ## Visit coverage of `check_spectrum` -/
 
@@ -863,7 +891,7 @@ theorem forEach_slices {localLen A gas stride realLen B : ℕ} {l : Layout}
 /-- `check_spectrum` covers the whole reduced axis (`global_axis_start = 0`,
 `local_axis_len = real_len / 2 + 1`): every batch, transverse coordinate and
 constrained bin is visited once in the MAX pass, once in the SUM pass, hence
-twice in total, and no other point is visited. -/
+twice in total, and every visit is a constrained bin at its own offset. -/
 theorem checkSpectrum_full_axis_coverage {B realLen : ℕ} {x : RankInput}
     (hlen : 0 < x.localLen) (hprep : prepared B (realLen / 2 + 1) realLen x = true)
     {b outer inner k : ℕ} (hb : b < B)
@@ -874,7 +902,9 @@ theorem checkSpectrum_full_axis_coverage {B realLen : ℕ} {x : RankInput}
       ⟨b * x.localLen + (outer * ((realLen / 2 + 1) * x.stride) + k * x.stride + inner), k,
         planeOfBin k⟩
     t.count (.max, v) = 1 ∧ t.count (.sum, v) = 1 ∧ (t.map Prod.snd).count v = 2 ∧
-      ∀ e ∈ t, IsConstrainedEndpoint realLen e.2.k := by
+      ∀ e ∈ t, IsConstrainedEndpoint realLen e.2.k ∧ e.2.plane = planeOfBin e.2.k ∧
+        ∃ b' < B, ∃ o < x.localLen / ((realLen / 2 + 1) * x.stride), ∃ i < x.stride,
+          e.2.offset = b' * x.localLen + (o * ((realLen / 2 + 1) * x.stride) + e.2.k * x.stride + i) := by
   intro t v
   have hB : 0 < B := by omega
   have hok := (Bool.and_eq_true_iff.1 hprep).2
@@ -892,7 +922,7 @@ theorem checkSpectrum_full_axis_coverage {B realLen : ℕ} {x : RankInput}
       (forEachBoundaryEndpointOffset (B * x.localLen) x.localLen (realLen / 2 + 1) 0 x.stride
         realLen).1.count w := fun p w => by
     rw [checkVisitTrace_count, forEach_slices hl hB]
-  obtain ⟨-, -, hmem, hexact⟩ := forEachBoundaryEndpointOffset_nonempty_exact (parse_mul hl hB)
+  obtain ⟨-, -, -, -, -, hmem, hexact⟩ := forEachBoundaryEndpointOffset_nonempty_exact (parse_mul hl hB)
   have hv : (forEachBoundaryEndpointOffset (B * x.localLen) x.localLen (realLen / 2 + 1) 0 x.stride
       realLen).1.count v = 1 := by
     have hkle : k < realLen / 2 + 1 := by unfold IsConstrainedEndpoint at hk; omega
@@ -902,7 +932,20 @@ theorem checkSpectrum_full_axis_coverage {B realLen : ℕ} {x : RankInput}
   intro e he
   have hpos := List.count_pos_iff.2 he
   rw [show e = (e.1, e.2) from rfl, hcount] at hpos
-  exact (hmem e.2 (List.count_pos_iff.1 hpos)).2.1
+  obtain ⟨-, hc, -, -, hpl, b', hb', o, ho, i, hi, hoff⟩ := hmem e.2 (List.count_pos_iff.1 hpos)
+  simp only [layoutOf, Nat.mul_div_cancel _ hlen, Nat.sub_zero] at hb' ho hoff
+  exact ⟨hc, hpl, b', hb', o, ho, i, hi, hoff⟩
+
+/-- `check_spectrum`'s own layout (the whole reduced axis, any transverse
+layout that tiles the slice) is prepared, so the hypotheses of
+`checkSpectrum_full_axis_coverage` hold in production. -/
+theorem prepared_full_axis {B realLen : ℕ} {x : RankInput} (hdata : B * x.localLen = x.dataLen)
+    (hlen : 0 < x.localLen) (hs : 0 < x.stride) (hr : 0 < realLen)
+    (hdvd : (realLen / 2 + 1) * x.stride ∣ x.localLen) :
+    prepared B (realLen / 2 + 1) realLen x = true := by
+  have hm := Nat.mod_eq_zero_of_dvd hdvd
+  simp [prepared, hdata, parseBoundaryEndpointLayout, hm, Except.isOk, Except.toBool,
+    Nat.pos_iff_ne_zero.1 hlen, Nat.pos_iff_ne_zero.1 hs, Nat.pos_iff_ne_zero.1 hr]
 
 /-- `B = 0` or `local_len = 0`: nothing is visited. -/
 theorem checkVisitTrace_eq_nil {line realLen B localLen stride : ℕ} (h : B = 0 ∨ localLen = 0) :
@@ -915,5 +958,358 @@ theorem checkVisitTrace_eq_nil {line realLen B localLen stride : ℕ} (h : B = 0
 MAX pass and again by the SUM pass. -/
 theorem checkVisitTrace_witness :
     checkVisitTrace 1 1 1 1 1 = [(.max, ⟨0, 0, 0⟩), (.sum, ⟨0, 0, 0⟩)] := by decide
+
+/-! ## The ranks' walks cover the global endpoint plane -/
+
+section Cover
+
+variable {T : Type} [DecidableEq T]
+
+/-- Every point of `S` occurs in exactly one rank's list, once, and no other
+point occurs. -/
+def Partitions (pts : ι → List T) (S : Finset T) : Prop :=
+  ∀ t, ∑ r ∈ R, (pts r).count t = if t ∈ S then 1 else 0
+
+theorem foldr_max_cases (l : List ℝ) : l.foldr max 0 = 0 ∨ ∃ x ∈ l, l.foldr max 0 = x := by
+  induction l with
+  | nil => simp
+  | cons a l ih =>
+    rw [List.foldr_cons]
+    rcases le_total a (l.foldr max 0) with h | h
+    · rw [max_eq_right h]
+      rcases ih with h0 | ⟨x, hx, hx'⟩
+      · exact Or.inl h0
+      · exact Or.inr ⟨x, List.mem_cons_of_mem _ hx, hx'⟩
+    · exact Or.inr ⟨a, List.mem_cons_self, max_eq_left h⟩
+
+theorem sum_map_eq_sum_count (l : List T) (h : T → ℝ) {U : Finset T} (hU : ∀ t ∈ l, t ∈ U) :
+    (l.map h).sum = ∑ t ∈ U, (l.count t : ℝ) * h t := by
+  rw [Finset.sum_list_map_count]
+  simp only [nsmul_eq_mul]
+  exact Finset.sum_subset (fun t ht => hU t (List.mem_toFinset.1 ht)) fun t _ ht => by
+    simp [List.count_eq_zero.2 (fun hm => ht (List.mem_toFinset.2 hm))]
+
+/-- A partition turns the SUM all-reduce of per-rank list sums into one sum over
+the plane. -/
+theorem partition_sum {pts : ι → List T} {S : Finset T} (hp : Partitions (R := R) pts S)
+    (h : T → ℝ) : ∑ r ∈ R, ((pts r).map h).sum = ∑ t ∈ S, h t := by
+  let U := S ∪ R.biUnion fun r => (pts r).toFinset
+  have hU : ∀ r ∈ R, ∀ t ∈ pts r, t ∈ U := fun r hr t ht =>
+    Finset.mem_union_right _ (Finset.mem_biUnion.2 ⟨r, hr, List.mem_toFinset.2 ht⟩)
+  rw [Finset.sum_congr rfl fun r hr => sum_map_eq_sum_count (pts r) h (hU r hr), Finset.sum_comm]
+  unfold Partitions at hp
+  simp only [← Finset.sum_mul, ← Nat.cast_sum, hp]
+  simp only [Nat.cast_ite, Nat.cast_one, Nat.cast_zero, ite_mul, one_mul, zero_mul]
+  rw [Finset.sum_ite_mem, Finset.union_inter_cancel_left]
+
+theorem partition_mem {pts : ι → List T} {S : Finset T} (hp : Partitions (R := R) pts S) {t : T} :
+    t ∈ S ↔ ∃ r ∈ R, t ∈ pts r := by
+  constructor
+  · intro ht
+    have h1 := hp t
+    simp only [ht, ↓reduceIte] at h1
+    obtain ⟨r, hr, hc⟩ := Finset.exists_ne_zero_of_sum_ne_zero (h1 ▸ one_ne_zero)
+    exact ⟨r, hr, List.count_pos_iff.1 (Nat.pos_of_ne_zero hc)⟩
+  · rintro ⟨r, hr, ht⟩
+    by_contra hS
+    have h1 := hp t
+    simp only [hS, ↓reduceIte] at h1
+    have := Finset.single_le_sum (f := fun r => (pts r).count t) (fun _ _ => Nat.zero_le _) hr
+    have := List.count_pos_iff.2 ht
+    omega
+
+/-- A partition turns the MAX all-reduce of per-rank maxima (each from `0`) into
+the maximum over the plane, attained when the plane is nonempty. -/
+theorem partition_max {pts : ι → List T} {S : Finset T} (hp : Partitions (R := R) pts S)
+    (h : T → ℝ) (hnn : ∀ t, 0 ≤ h t) :
+    (∀ t ∈ S, h t ≤ R.sup' H fun r => ((pts r).map h).foldr max 0) ∧
+      (S.Nonempty → ∃ t ∈ S, h t = R.sup' H fun r => ((pts r).map h).foldr max 0) := by
+  refine ⟨fun t ht => ?_, fun ⟨t₀, ht₀⟩ => ?_⟩
+  · obtain ⟨r, hr, htr⟩ := (partition_mem hp).1 ht
+    exact (le_foldr_max (List.mem_map_of_mem htr)).trans
+      (Finset.le_sup' (fun r => ((pts r).map h).foldr max 0) hr)
+  · obtain ⟨r, hr, hmax⟩ := Finset.exists_mem_eq_sup' H fun r => ((pts r).map h).foldr max 0
+    rw [hmax]
+    rcases foldr_max_cases ((pts r).map h) with h0 | ⟨x, hx, hx'⟩
+    · rw [h0]
+      refine ⟨t₀, ht₀, le_antisymm ?_ (hnn t₀)⟩
+      have := (le_foldr_max (List.mem_map_of_mem ((partition_mem hp).1 ht₀).choose_spec.2)).trans
+        (Finset.le_sup' (fun r => ((pts r).map h).foldr max 0) ((partition_mem hp).1 ht₀).choose_spec.1)
+      rwa [hmax, h0] at this
+    · obtain ⟨t, ht, rfl⟩ := List.mem_map.1 hx
+      exact ⟨t, (partition_mem hp).2 ⟨r, hr, ht⟩, hx'.symm⟩
+
+/-- The points a rank visits at bin `k`: every transverse `(outer, inner)`,
+mapped to a global point by `tr`, when the rank owns `k`. -/
+def ownedPoints (localAxisLen gas outerCount stride : ℕ) (tr : ℕ → ℕ → T) (k : ℕ) : List T :=
+  if gas ≤ k ∧ k < gas + localAxisLen then
+    (List.range outerCount).flatMap fun o => (List.range stride).map (tr o)
+  else []
+
+theorem endpointBin_planeOfBin {realLen k : ℕ} (hk : IsConstrainedEndpoint realLen k) :
+    planeOfBin k < planeCount realLen ∧ endpointBin (realLen / 2 + 1) (planeOfBin k) = k := by
+  have hr : 0 < realLen := by unfold IsConstrainedEndpoint at hk; omega
+  obtain ⟨q, hq, rfl⟩ := (isConstrainedEndpoint_iff hr).1 hk
+  rw [planeOfBin_endpointBin hr hq]
+  exact ⟨hq, rfl⟩
+
+theorem flatMap_range_ite {α : Type} (n q₀ : ℕ) (f : ℕ → List α) :
+    (List.range n).flatMap (fun q => if q = q₀ then f q else []) = if q₀ < n then f q₀ else [] := by
+  induction n with
+  | zero => simp
+  | succ n ih =>
+    rw [List.range_succ, List.flatMap_append, ih, List.flatMap_singleton]
+    by_cases h : n = q₀
+    · subst h; simp
+    · by_cases h' : q₀ < n
+      · simp [h, h', show q₀ < n + 1 by omega]
+      · simp [h, h', show ¬ q₀ < n + 1 by omega]
+
+omit [DecidableEq T] in
+/-- The values one rank reports for plane `planeOfBin k` are its owned points'
+values, in walk order. -/
+theorem sliceWalk_plane_values {x : RankInput} {A gas realLen k b : ℕ} {l : Layout}
+    (tr : ℕ → ℕ → T) (val : T → Value)
+    (h : parseBoundaryEndpointLayout x.localLen x.localLen A gas x.stride realLen = .ok (some l))
+    (hk : IsConstrainedEndpoint realLen k)
+    (hdata : gas ≤ k → k < gas + A → ∀ o < x.localLen / (A * x.stride), ∀ i < x.stride,
+      x.data (b * x.localLen + (o * (A * x.stride) + (k - gas) * x.stride + i)) = val (tr o i)) :
+    ((sliceWalk A gas realLen x b).filter fun e => e.plane = planeOfBin k).map (·.value) =
+      (ownedPoints A gas (x.localLen / (A * x.stride)) x.stride tr k).map val := by
+  obtain ⟨hq, hbin⟩ := endpointBin_planeOfBin hk
+  rw [sliceWalk, forEach_eq_candidates h]
+  obtain ⟨-, hl, -, -, -, -, -, -, rfl⟩ := parse_eq_some h
+  simp only [candidateVisits, sliceVisits, outerVisits, layoutOf, Nat.div_self hl, List.range_one,
+    List.flatMap_singleton, zero_mul, zero_add, List.map_flatMap, List.filter_flatMap]
+  unfold ownedPoints
+  split_ifs with hown
+  · rw [List.map_flatMap]
+    refine List.flatMap_congr fun o ho => ?_
+    rw [List.map_map, List.flatMap_congr (g := fun q =>
+      if q = planeOfBin k then (List.range x.stride).map (val ∘ tr o) else []), flatMap_range_ite]
+    · simp only [hq, ↓reduceIte]
+    intro q _
+    by_cases hqk : q = planeOfBin k
+    · subst hqk
+      have hc : ¬(k < gas ∨ gas + A ≤ k) := by omega
+      simp only [hbin, hc, ↓reduceIte, List.map_map, List.filter_map, Function.comp_def, decide_true, List.filter_true]
+      refine List.map_congr_left fun i hi => ?_
+      exact hdata hown.1 hown.2 o (List.mem_range.1 ho) i (List.mem_range.1 hi)
+    · split_ifs <;> simp [List.filter_map, Function.comp_def, hqk]
+  · simp only [List.map_nil, List.flatMap_eq_nil_iff, List.mem_range]
+    intro o _ q _
+    by_cases hqk : q = planeOfBin k
+    · subst hqk
+      have hc : k < gas ∨ gas + A ≤ k := by omega
+      simp [hbin, hc]
+    · split_ifs <;> simp [List.filter_map, Function.comp_def, hqk]
+
+omit [DecidableEq T] in
+theorem finiteAt_of_plane_values {es : List Entry} {p : ℕ} {pts : List T} {val : T → Value}
+    (hfin : ∀ t, (val t).finite = true)
+    (h : ((es.filter fun e => e.plane = p).map (·.value)) = pts.map val) : finiteAt es p = pts.map val := by
+  rw [← h, finiteAt]
+  have : ∀ e ∈ es.filter (fun e => e.plane = p), e.value.finite = true := by
+    intro e he
+    have : e.value ∈ pts.map val := h ▸ List.mem_map_of_mem he
+    obtain ⟨t, -, ht⟩ := List.mem_map.1 this
+    exact ht ▸ hfin t
+  rw [show es.filter (fun e => decide (e.plane = p ∧ e.value.finite = true)) =
+      (es.filter fun e => e.plane = p).filter (·.value.finite) by
+    rw [List.filter_filter]
+    congr 1
+    funext e
+    cases e.value.finite <;> simp, List.filter_eq_self.2 this]
+
+/-- Rank `r` owns `[gas r, gas r + A r)` of the reduced axis and maps its
+transverse coordinate `(outer, inner)` at bin `k` to the global point
+`tr r k outer inner`; `hdata` says its buffer holds the global value `val b` of
+that point. If, for every constrained bin `k`, the ranks' owned points
+partition the global plane `S k` (`hpart`), then the reduced statistics of
+`reduce_chunks` are exactly the statistics of `val b` over `S k`: the MAX
+all-reduce bounds and attains `|im|`, and the SUM all-reduces are the global
+norms. The partition is a hypothesis about the distribution, not proved here. -/
+theorem rankWalks_cover_plane (inputs : ι → RankInput) (A gas : ι → ℕ) (realLen : ℕ)
+    (tr : ι → ℕ → ℕ → ℕ → T) (S : ℕ → Finset T) (val : ℕ → T → Value) (tolFinite : Bool)
+    (hparse : ∀ r ∈ R, ∃ l, parseBoundaryEndpointLayout (inputs r).localLen (inputs r).localLen
+      (A r) (gas r) (inputs r).stride realLen = .ok (some l))
+    (hdata : ∀ r ∈ R, ∀ b k, IsConstrainedEndpoint realLen k → gas r ≤ k → k < gas r + A r →
+      ∀ o < (inputs r).localLen / (A r * (inputs r).stride), ∀ i < (inputs r).stride,
+        (inputs r).data (b * (inputs r).localLen +
+          (o * (A r * (inputs r).stride) + (k - gas r) * (inputs r).stride + i)) = val b (tr r k o i))
+    (hpart : ∀ k, IsConstrainedEndpoint realLen k → Partitions (R := R) (fun r =>
+      ownedPoints (A r) (gas r) ((inputs r).localLen / (A r * (inputs r).stride)) (inputs r).stride
+        (tr r k) k) (S k))
+    {b k : ℕ} (hk : IsConstrainedEndpoint realLen k) (hfin : ∀ t, (val b t).finite = true) :
+    let stats := globalPlane H (fun r => sliceWalk (A r) (gas r) realLen (inputs r)) tolFinite b k
+    (∀ t ∈ S k, |(val b t).im| ≤ stats.maxIm) ∧
+      ((S k).Nonempty → ∃ t ∈ S k, |(val b t).im| = stats.maxIm) ∧
+      stats.normRe = √(∑ t ∈ S k, (val b t).re ^ 2) ∧
+      stats.normIm = √(∑ t ∈ S k, (val b t).im ^ 2) := by
+  intro stats
+  have hfa : ∀ r ∈ R, finiteAt (sliceWalk (A r) (gas r) realLen (inputs r) b) (planeOfBin k) =
+      (ownedPoints (A r) (gas r) ((inputs r).localLen / (A r * (inputs r).stride)) (inputs r).stride
+        (tr r k) k).map (val b) := fun r hr =>
+    finiteAt_of_plane_values hfin <| sliceWalk_plane_values (tr r k) (val b)
+      (hparse r hr).choose_spec hk fun h1 h2 => hdata r hr b k hk h1 h2
+  have hmax : stats.maxIm = R.sup' H fun r => ((ownedPoints (A r) (gas r)
+      ((inputs r).localLen / (A r * (inputs r).stride)) (inputs r).stride (tr r k) k).map
+        fun t => |(val b t).im|).foldr max 0 := by
+    simp only [stats, globalPlane, globalMaxIm, localMaxIm]
+    exact Finset.sup'_congr H rfl fun r hr => by rw [hfa r hr, List.map_map]; rfl
+  have hsum : ∀ f : Value → ℝ, sumSq (R := R) f (fun r => sliceWalk (A r) (gas r) realLen (inputs r))
+      b (planeOfBin k) = ∑ t ∈ S k, f (val b t) ^ 2 := fun f => by
+    rw [sumSq, ← partition_sum (hpart k hk) fun t => f (val b t) ^ 2]
+    exact Finset.sum_congr rfl fun r hr => by rw [hfa r hr, List.map_map]; rfl
+  obtain ⟨h1, h2⟩ := partition_max H (hpart k hk) (fun t => |(val b t).im|) fun t => abs_nonneg _
+  refine ⟨hmax ▸ h1, hmax ▸ h2, ?_, ?_⟩
+  · simp only [stats, globalPlane, hsum]
+  · simp only [stats, globalPlane, hsum]
+
+/-- The ranks' reduced-axis ranges partition `[0, real_len / 2 + 1)` and they
+share one transverse layout (`outerCount = oc`, `stride = s`), as in the Rust
+partial-axis test. Then each constrained bin's plane, the points
+`(k, outer, inner)`, is partitioned by the ranks' owned points. -/
+theorem axisSplit_partitions (inputs : ι → RankInput) (A gas : ι → ℕ) {realLen oc s k : ℕ}
+    (hoc : ∀ r ∈ R, (inputs r).localLen / (A r * (inputs r).stride) = oc)
+    (hs : ∀ r ∈ R, (inputs r).stride = s)
+    (hax : ∀ k < realLen / 2 + 1, (R.filter fun r => gas r ≤ k ∧ k < gas r + A r).card = 1)
+    (hk : IsConstrainedEndpoint realLen k) :
+    Partitions (R := R) (fun r => ownedPoints (A r) (gas r)
+      ((inputs r).localLen / (A r * (inputs r).stride)) (inputs r).stride (fun o i => (k, o, i)) k)
+      ({k} ×ˢ (Finset.range oc ×ˢ Finset.range s)) := by
+  intro t
+  have hkl : k < realLen / 2 + 1 := by unfold IsConstrainedEndpoint at hk; omega
+  let L := (List.range oc).flatMap fun o => (List.range s).map fun i => (k, o, i)
+  have hL : L.count t = if t ∈ {k} ×ˢ (Finset.range oc ×ˢ Finset.range s) then 1 else 0 := by
+    have hmem : t ∈ L ↔ t ∈ {k} ×ˢ (Finset.range oc ×ˢ Finset.range s) := by
+      obtain ⟨k', o, i⟩ := t
+      simp only [L, List.mem_flatMap, List.mem_range, List.mem_map, Prod.mk.injEq, Finset.mem_product,
+        Finset.mem_singleton, Finset.mem_range]
+      constructor
+      · rintro ⟨o', ho, i', hi, rfl, rfl, rfl⟩
+        exact ⟨rfl, ho, hi⟩
+      · rintro ⟨rfl, ho, hi⟩
+        exact ⟨o, ho, i, hi, rfl, rfl, rfl⟩
+    have hnd : L.Nodup := by
+      have : L = (List.range oc ×ˢ List.range s).map (Prod.mk k) := by
+        show _ = List.map (Prod.mk k) (List.product _ _)
+        rw [List.product, List.map_flatMap]
+        simp [L, List.map_map, Function.comp_def]
+      rw [this]
+      exact (List.Nodup.product List.nodup_range List.nodup_range).map (Prod.mk_right_injective k)
+    split_ifs with h
+    · exact List.count_eq_one_of_mem hnd (hmem.2 h)
+    · exact List.count_eq_zero.2 fun h' => h (hmem.1 h')
+  rw [Finset.sum_congr rfl fun r hr => show (ownedPoints (A r) (gas r)
+      ((inputs r).localLen / (A r * (inputs r).stride)) (inputs r).stride (fun o i => (k, o, i)) k).count t
+      = if gas r ≤ k ∧ k < gas r + A r then L.count t else 0 by
+    unfold ownedPoints
+    rw [hoc r hr, hs r hr]
+    split_ifs <;> simp [L]]
+  rw [Finset.sum_ite, Finset.sum_const, Finset.sum_const_zero, hax k hkl, one_smul, add_zero, hL]
+
+/-- `rankWalks_cover_plane` for ranks that split the reduced axis: the reduced
+statistics of bin `k` are those of all `oc * s` transverse points of the bin. -/
+theorem axisSplit_cover_plane (inputs : ι → RankInput) (A gas : ι → ℕ) {realLen oc s : ℕ}
+    (val : ℕ → ℕ × ℕ × ℕ → Value) (tolFinite : Bool)
+    (hoc : ∀ r ∈ R, (inputs r).localLen / (A r * (inputs r).stride) = oc)
+    (hs : ∀ r ∈ R, (inputs r).stride = s)
+    (hax : ∀ k < realLen / 2 + 1, (R.filter fun r => gas r ≤ k ∧ k < gas r + A r).card = 1)
+    (hparse : ∀ r ∈ R, ∃ l, parseBoundaryEndpointLayout (inputs r).localLen (inputs r).localLen
+      (A r) (gas r) (inputs r).stride realLen = .ok (some l))
+    (hdata : ∀ r ∈ R, ∀ b k, IsConstrainedEndpoint realLen k → gas r ≤ k → k < gas r + A r →
+      ∀ o < (inputs r).localLen / (A r * (inputs r).stride), ∀ i < (inputs r).stride,
+        (inputs r).data (b * (inputs r).localLen +
+          (o * (A r * (inputs r).stride) + (k - gas r) * (inputs r).stride + i)) = val b (k, o, i))
+    {b k : ℕ} (hk : IsConstrainedEndpoint realLen k) (hfin : ∀ t, (val b t).finite = true) :
+    let stats := globalPlane H (fun r => sliceWalk (A r) (gas r) realLen (inputs r)) tolFinite b k
+    (∀ o < oc, ∀ i < s, |(val b (k, o, i)).im| ≤ stats.maxIm) ∧
+      (0 < oc → 0 < s → ∃ o < oc, ∃ i < s, |(val b (k, o, i)).im| = stats.maxIm) ∧
+      stats.normRe = √(∑ o ∈ Finset.range oc, ∑ i ∈ Finset.range s, (val b (k, o, i)).re ^ 2) ∧
+      stats.normIm = √(∑ o ∈ Finset.range oc, ∑ i ∈ Finset.range s, (val b (k, o, i)).im ^ 2) := by
+  obtain ⟨h1, h2, h3, h4⟩ := rankWalks_cover_plane H inputs A gas realLen (fun _ k o i => (k, o, i))
+    (fun k => {k} ×ˢ (Finset.range oc ×ˢ Finset.range s)) val tolFinite hparse hdata
+    (fun _ hk => axisSplit_partitions inputs A gas hoc hs hax hk) hk hfin
+  refine ⟨fun o ho i hi => h1 _ (by simp [ho, hi]), fun hoc hs => ?_, ?_, ?_⟩
+  · obtain ⟨⟨k', o, i⟩, ht, he⟩ := h2 ⟨(k, 0, 0), by simp [hoc, hs]⟩
+    simp only [Finset.mem_product, Finset.mem_singleton, Finset.mem_range] at ht
+    obtain ⟨rfl, ho, hi⟩ := ht
+    exact ⟨o, ho, i, hi, he⟩
+  · rw [h3, Finset.sum_product, Finset.sum_singleton, Finset.sum_product]
+  · rw [h4, Finset.sum_product, Finset.sum_singleton, Finset.sum_product]
+
+/-- The two-rank split of the Rust partial-axis test satisfies the axis
+partition hypothesis. -/
+theorem axisSplit_witness :
+    ∀ k < 6 / 2 + 1, (Finset.univ.filter fun r : Fin 2 => ![0, 2] r ≤ k ∧ k < ![0, 2] r + ![2, 2] r).card = 1 := by
+  decide
+
+/-- The hypotheses of `axisSplit_cover_plane` hold for the two-rank split of
+`real_len = 6` (rank 0 owns DC, rank 1 Nyquist, every value `i`): both
+constrained bins reduce to `max |im| = 1` and `‖im‖ = √2`, although each rank
+sees only one of them. -/
+theorem axisSplit_cover_witness :
+    let inputs : Fin 2 → RankInput := fun _ => ⟨true, fun _ => ⟨true, 0, 1⟩, 4, 4, 2⟩
+    let gas : Fin 2 → ℕ := ![0, 2]
+    ∀ k, IsConstrainedEndpoint 6 k →
+      (globalPlane (R := Finset.univ) Finset.univ_nonempty
+        (fun r => sliceWalk 2 (gas r) 6 (inputs r)) true 0 k).maxIm = 1 ∧
+      (globalPlane (R := Finset.univ) Finset.univ_nonempty
+        (fun r => sliceWalk 2 (gas r) 6 (inputs r)) true 0 k).normIm = √2 := by
+  intro inputs gas k hk
+  obtain ⟨-, h2, -, h4⟩ := axisSplit_cover_plane (R := Finset.univ) Finset.univ_nonempty inputs
+    (fun _ => 2) gas (realLen := 6) (oc := 1) (s := 2) (fun _ _ => ⟨true, 0, 1⟩) true
+    (fun _ _ => by decide) (fun _ _ => rfl) (by decide)
+    (fun r _ => ⟨layoutOf 4 4 2 (gas r) 2 6, by fin_cases r <;> decide⟩)
+    (fun _ _ _ _ _ _ _ _ _ _ _ => rfl) (b := 0) hk fun _ => rfl
+  obtain ⟨o, -, i, -, he⟩ := h2 one_pos two_pos
+  refine ⟨by simpa using he.symm, ?_⟩
+  rw [h4]
+  norm_num
+
+/-- The Spec's global plane of bin `k` on axis `a`. -/
+def planePoints {N : ℕ} (full : Coord N) (a : Fin N) (k : ℕ) : Finset (Coord N) :=
+  (Fintype.piFinset fun i => Finset.range (full i)).filter fun g => g a = k
+
+/-- Refinement of `Spec.DistributedFft.BoundaryStatistics`: when the ranks'
+buffers hold the post-transverse boundary values (`hval`, `hdata`) and their
+owned points partition every constrained global plane (`hpart`), the reduced
+statistics of `reduce_chunks` are the Spec's per-plane statistics, so
+`reduceEndpointChunks_accepted_iff` decides `SpectrumAccepted` of the Spec's
+planes. -/
+theorem rankWalks_boundaryStatistics {N : ℕ} (p : Plan N) (a : Fin N) (norm : FftNorm)
+    (input : Fin p.extra.prod → Field N) (inputs : ι → RankInput) (A gas : ι → ℕ)
+    (tr : ι → ℕ → ℕ → ℕ → Coord N) (val : ℕ → Coord N → Value) (tolFinite : Bool)
+    (hfull : ∀ i, 0 < p.full i)
+    (hval : ∀ (b : Fin p.extra.prod) g,
+      val b g = ⟨true, (boundaryValues p norm (input b) g).re, (boundaryValues p norm (input b) g).im⟩)
+    (hparse : ∀ r ∈ R, ∃ l, parseBoundaryEndpointLayout (inputs r).localLen (inputs r).localLen
+      (A r) (gas r) (inputs r).stride (p.full a) = .ok (some l))
+    (hdata : ∀ r ∈ R, ∀ b k, IsConstrainedEndpoint (p.full a) k → gas r ≤ k → k < gas r + A r →
+      ∀ o < (inputs r).localLen / (A r * (inputs r).stride), ∀ i < (inputs r).stride,
+        (inputs r).data (b * (inputs r).localLen +
+          (o * (A r * (inputs r).stride) + (k - gas r) * (inputs r).stride + i)) = val b (tr r k o i))
+    (hpart : ∀ k, IsConstrainedEndpoint (p.full a) k → Partitions (R := R) (fun r =>
+      ownedPoints (A r) (gas r) ((inputs r).localLen / (A r * (inputs r).stride)) (inputs r).stride
+        (tr r k) k) (planePoints p.full a k)) :
+    BoundaryStatistics p a norm input fun b k =>
+      globalPlane H (fun r => sliceWalk (A r) (gas r) (p.full a) (inputs r)) tolFinite b k := by
+  intro b k hk _
+  obtain ⟨h1, h2, h3, h4⟩ := rankWalks_cover_plane H inputs A gas (p.full a) tr (planePoints p.full a)
+    val tolFinite hparse hdata hpart (b := b.val) hk fun t => by rw [hval]
+  have hka : k < p.full a := by unfold IsConstrainedEndpoint at hk; omega
+  have hmem : ∀ g, g ∈ planePoints p.full a k ↔ g a = k ∧ ∀ i, g i < p.full i := fun g => by
+    simp [planePoints, Fintype.mem_piFinset, and_comm]
+  have hne : (planePoints p.full a k).Nonempty :=
+    ⟨fun i => if i = a then k else 0, (hmem _).2 ⟨by simp, fun i => by split_ifs with h <;> simp [h, hka, hfull]⟩⟩
+  refine ⟨planePoints p.full a k, hmem, fun g hg => ?_, ?_, ?_, ?_⟩
+  · simpa [hval] using h1 g hg
+  · obtain ⟨g, hg, he⟩ := h2 hne
+    exact ⟨g, hg, by simpa [hval] using he⟩
+  · simpa [hval] using h3
+  · simpa [hval] using h4
+
+end Cover
 
 end PencilSpec.Algorithm.SpectrumValidation

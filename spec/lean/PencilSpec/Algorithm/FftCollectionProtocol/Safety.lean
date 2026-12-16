@@ -93,14 +93,6 @@ theorem runner_refines_carrier [NeZero n] (r : Fin n) :
       · simp only [hr, ↓reduceIte]; exact .inr rfl
     | finish obliged h => exact done_carrier h obliged r
 
-/-- In flight, Rust's in-place carrier is `Poisoned` while the caller still sees
-its snapshot. -/
-theorem inFlight_hides_poison (x : Fin n → Member α) (ws : Fin n → Ws) (j : Job n α) (l : ℕ)
-    (r : Fin n) (ip : j.run.inPlace = true) :
-    physicalCarrier (.busy x ws j l) r = .poisoned ∧
-      inFlightCarrier (.busy x ws j l) r = (x r).carrier := by
-  simp [physicalCarrier, inFlightCarrier, ip]
-
 theorem runner_poisoned_never_reopens [NeZero n] {a b : Runner n α} (reach : runner.Reachable a)
     (step : runner.Allowed a b) {r : Fin n} (poisoned : inFlightCarrier a r = .poisoned)
     (d : ApiDir) : inFlightCarrier b r ≠ .active d := by
@@ -123,6 +115,19 @@ theorem runner_busy {a : Runner n α} (h : runner.Reachable a) : BusyInv a := by
     | advance => exact inv
     | _ => trivial
 
+/-- In every reachable in-place call in flight, Rust's carrier is `Poisoned` while
+the caller-visible snapshot stutters on `.active dir`: the agreed preflight let
+the call start only from that state. The `Poisoned` half holds by the definition
+of `physicalCarrier`; the `.active` half rests on the preflight. -/
+theorem inFlight_hides_poison {x : Fin n → Member α} {ws : Fin n → Ws} {j : Job n α} {l : ℕ}
+    (reach : runner.Reachable (.busy x ws j l)) (ip : j.run.inPlace = true) (r : Fin n) :
+    physicalCarrier (.busy x ws j l) r = .poisoned ∧
+      inFlightCarrier (.busy x ws j l) r = .active j.run.dir := by
+  obtain ⟨-, _, _, _, _, h⟩ := runner_busy reach
+  have ok := invoke_passed (fun e eq => by rw [h] at eq; cases eq) r
+  exact ⟨by simp [physicalCarrier, ip],
+    ((resource_none (pre_passed j ok).1).2.1 ip).2⟩
+
 theorem busy_enabled {x : Fin n → Member α} {ws : Fin n → Ws} {j : Job n α} {l : ℕ}
     (inv : BusyInv (.busy x ws j l)) : runner.Enabled (.busy x ws j l) := by
   cases l with
@@ -135,7 +140,10 @@ theorem busy_enabled {x : Fin n → Member α} {ws : Fin n → Ws} {j : Job n α
     simp at this
 
 /-- Weak fairness of the active call alone returns it, whatever the caller does
-next. The standalone in-place panic is `unwound`, which has no successor. -/
+next. The standalone in-place panic is `unwound`, which has no successor. This
+holds by construction: a busy call is a countdown over its route gates with a
+reply fixed at `start`, so it shows only that no gate blocks in the model, not
+that MPI delivers. -/
 theorem runner_active_returns {x : ℕ → Runner n α} (trace : runner.Trace x) (fair : runner.Fair x)
     (i : ℕ) {xs : Fin n → Member α} {ws : Fin n → Ws} {j : Job n α} {l : ℕ}
     (atCall : x i = .busy xs ws j l) : ∃ k ≥ i, ∃ y next, x k = .idle y next := by
@@ -499,7 +507,9 @@ theorem collection_terminates : (system s).Terminates done measure Nat.lt := by
 
 /-- Deadlock freedom and weak-fair completion or abort of a collection, with its
 fail-stop and suffix guarantees; weak-fair return of an active standalone call
-(the standalone in-place panic is `unwound` and excluded); and the poison rules. -/
+(the standalone in-place panic is `unwound` and excluded); and the poison rules.
+The absence of `PeerExecution` holds by construction, since a concrete member
+reply carries one outcome for every rank. -/
 theorem fftCollection_safety_and_progress :
     (∀ a, (system s).Reachable a → ¬ done a → (system s).Enabled a) ∧
     (∀ x : ℕ → Machine n m α, (system s).Trace x → (system s).Fair x →

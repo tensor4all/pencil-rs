@@ -772,6 +772,34 @@ theorem foldedView_offset_eq (L : Transpose.Layout N) (p : Fin N) (extraCount : 
   · rw [Transpose.Layout.off_eq_finColMajor_mem, Transpose.Layout.localLen_eq_memProd]
     exact h3
 
+/-- `Fold::new` folds at `permutation.inverse_position(axis)`, the stage axis's
+memory position. -/
+def stageFold (L : Transpose.Layout N) (axis : Fin N) (extraCount : ℕ) : ℕ × ℕ × ℕ :=
+  foldDims L.memExt (L.perm.symm axis) extraCount
+
+/-- On every rank of an executed stage, the fold line is the full global extent of
+the stage axis and the line index `k` is the stage-axis coordinate itself. -/
+theorem stageFold_line_exact [NeZero N] {pd : Bool} {s : RouteStage N M} {PS PD : Pencil N M}
+    (h : StageValid pd s) (hr : Realizes s PS PD) (c : Fin M → ℕ) (extraCount : ℕ)
+    (g : Fin N → ℕ) (hg : (PD.layout c).inBox g) (e : ℕ) (he : e < extraCount) :
+    let L := PD.layout c
+    let d := stageFold L s.axis extraCount
+    d.2.1 = PD.globalShape s.axis ∧ L.memIdx g (L.perm.symm s.axis) = g s.axis ∧
+      0 < d.1 * d.2.1 * d.2.2 ∧ ∃ inner outer, inner < d.1 ∧ outer < d.2.2 ∧
+        (outer * d.2.1 + g s.axis) * d.1 + inner = e * L.localLen + L.off g := by
+  intro L d
+  have hloc : ∀ t, PD.dec t ≠ s.axis := by rw [hr.output_dec]; exact h.isLocal
+  have hlo := Pencil.box_lo_of_notMem PD c s.axis hloc
+  have hhi := Pencil.box_hi_of_notMem PD c s.axis hloc
+  have hline : d.2.1 = PD.globalShape s.axis := by
+    simp [d, stageFold, foldDims, L, Transpose.Layout.memExt, Transpose.Layout.ext, Pencil.layout,
+      TransposeDistributed.Region.layout, hlo, hhi]
+  have hk : L.memIdx g (L.perm.symm s.axis) = g s.axis := by
+    simp [L, Transpose.Layout.memIdx, Pencil.layout, TransposeDistributed.Region.layout, hlo]
+  obtain ⟨hpos, hin, -, hout, heq⟩ := foldedView_offset_eq L (L.perm.symm s.axis) extraCount g hg e he
+  rw [hk] at heq
+  exact ⟨hline, hk, hpos, _, _, hin, hout, heq⟩
+
 /-! ## Executing a route on the logical field -/
 
 open PencilSpec.Spec.DistributedFft (MathDir Field Coord fourierKernel r2cNd c2rNd
@@ -935,6 +963,39 @@ theorem planRoute_stageOrder {p : Plan N} {listed : List ℤ} {shape : Option (L
     simp only [orientationOf, routeAxes]
     exact ((List.reverse_perm _).append_right _).trans ((hD.append_right _).trans (by rw [hsplit]))
   | _ => exact ⟨transverse_perm_none _ p.distinct, trivial⟩
+
+theorem transverse_sorted (resolved : List (Fin N)) (real : Option (Fin N)) :
+    (transverse resolved real).Pairwise (· < ·) :=
+  (List.pairwise_lt_finRange N).filter _
+
+/-- The exact stage order of `build_route`, which fixes the output layout: ascending
+for same-type plans, `[real] ++ ascending transverse` for R2C, and
+`descending transverse ++ [real]` for standalone C2R. -/
+theorem planRoute_exact {p : Plan N} {listed : List ℤ} {shape : Option (List ℕ)}
+    {kinds : List R2rKind} (hreq : ValidRequest p listed shape kinds) :
+    match p.transform with
+    | .r2c r _ => ∃ T, planRoute p = r :: T ∧ T.Perm p.axes.dropLast ∧ T.Pairwise (· < ·)
+    | .c2r r _ => ∃ T, planRoute p = T ++ [r] ∧ T.Perm p.axes.dropLast ∧ T.Pairwise (· > ·)
+    | _ => (planRoute p).Perm p.axes ∧ (planRoute p).Pairwise (· < ·) := by
+  have hreal := realAxis_eq_getLast hreq
+  have hD := transverse_perm_dropLast p.axes p.nonempty p.distinct
+  unfold planRoute
+  cases ht : p.transform with
+  | r2c r norm =>
+    obtain rfl := hreal r (by simp [ht, Transform.realAxis])
+    exact ⟨_, rfl, hD, transverse_sorted _ _⟩
+  | c2r r norm =>
+    obtain rfl := hreal r (by simp [ht, Transform.realAxis])
+    exact ⟨_, rfl, (List.reverse_perm _).trans hD,
+      List.pairwise_reverse.mpr (transverse_sorted _ _)⟩
+  | _ => exact ⟨transverse_perm_none _ p.distinct, transverse_sorted _ _⟩
+
+/-- Listed axes `[2, 0, 3, 1]` of `N = 4`: real axis `1`. -/
+theorem routeAxes_witness :
+    routeAxes ([2, 0, 3, 1] : List (Fin 4)) (by simp) none = [0, 1, 2, 3] ∧
+    routeAxes ([2, 0, 3, 1] : List (Fin 4)) (by simp) (some .r2c) = [1, 0, 2, 3] ∧
+    routeAxes ([2, 0, 3, 1] : List (Fin 4)) (by simp) (some .c2r) = [3, 2, 0, 1] := by
+  decide
 
 /-- The per-axis stage factors multiply to the plan's scale, including the
 inverse R2R stages that run `backwardKind` (`normalizationFactor_backwardKind`). -/
