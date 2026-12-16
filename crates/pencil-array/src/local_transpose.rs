@@ -3,10 +3,10 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::{
-    ArrayError, ManyPencilArray, Pencil, PencilArrayView, PencilArrayViewMut,
+    ArrayError, ManyPencilArray, Pencil, PencilArrayView, PencilArrayViewMut, SpatialAxis,
     checked::{check_storage_len, local_storage_len},
-    geometry::column_major_offset,
     transpose::TransposeWorkspace,
+    transpose_kernel,
 };
 
 #[derive(Debug, Error)]
@@ -232,36 +232,23 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
         Ok(local_storage_len(self.source.local_len(), extra_count).map_err(ArrayError::from)?)
     }
 
+    #[inline]
     fn logical_offsets(&self, linear: usize) -> (usize, usize) {
         let (source, destination) = (self.source.as_ref(), self.destination.as_ref());
-        let local_len = source.local_len();
-        let spatial_linear = linear % local_len;
-        let extra_linear = linear / local_len;
-        let mut spatial_indices = [0; N];
-        let mut remainder = spatial_linear;
-        let logical_shape = source.local_shape_logical();
-
-        for axis in 0..N {
-            let extent = logical_shape[axis];
-            spatial_indices[axis] = remainder % extent;
-            remainder /= extent;
-        }
-
-        let source_memory_indices = source.permutation().permute(spatial_indices);
-        let destination_memory_indices = destination.permutation().permute(spatial_indices);
-        let source_spatial_offset =
-            column_major_offset(&source.local_shape_memory(), &source_memory_indices)
-                .expect("permuted local index lies inside the source memory shape");
-        let destination_spatial_offset = column_major_offset(
+        let mut scratch_logical = [0usize; N];
+        let Ok(offsets) = transpose_kernel::local_transpose_offsets(
+            linear,
+            source.local_len(),
+            &source.local_shape_logical(),
+            &source.permutation().axes().map(SpatialAxis::index),
+            &destination.permutation().axes().map(SpatialAxis::index),
+            &source.local_shape_memory(),
             &destination.local_shape_memory(),
-            &destination_memory_indices,
-        )
-        .expect("permuted local index lies inside the destination memory shape");
-
-        (
-            extra_linear * source.local_len() + source_spatial_offset,
-            extra_linear * destination.local_len() + destination_spatial_offset,
-        )
+            &mut scratch_logical,
+        ) else {
+            unreachable!("same-distribution layouts decode every linear index in range")
+        };
+        offsets
     }
 }
 

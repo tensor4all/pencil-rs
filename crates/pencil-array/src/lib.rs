@@ -332,6 +332,7 @@ mod scalar_kernel;
 mod spatial_remap;
 mod topology;
 mod transpose;
+mod transpose_kernel;
 mod view;
 
 pub use alltoallv_transpose::AllToAllvTransposePlan;

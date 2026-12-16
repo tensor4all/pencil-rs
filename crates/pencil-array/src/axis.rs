@@ -1,4 +1,7 @@
-use crate::AxisError;
+use crate::{
+    AxisError,
+    transpose_kernel::{self, TransposeKernelError},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 /// A validated zero-based spatial-axis index.
@@ -37,19 +40,24 @@ pub(crate) fn validated_axes<const N: usize, const K: usize>(
     axes: [usize; K],
 ) -> Result<[SpatialAxis; K], AxisError> {
     let mut seen = [false; N];
-    for &axis in &axes {
-        if axis >= N {
-            return Err(AxisError::OutOfBounds {
-                axis,
-                dimensions: N,
-            });
-        }
-        if seen[axis] {
-            return Err(AxisError::Duplicate { axis });
-        }
-        seen[axis] = true;
-    }
+    transpose_kernel::validate_axes(N, &axes, &mut seen).map_err(axis_error::<N>)?;
     Ok(std::array::from_fn(|position| SpatialAxis(axes[position])))
+}
+
+fn axis_error<const N: usize>(error: TransposeKernelError) -> AxisError {
+    match error {
+        TransposeKernelError::OutOfBounds { axis } => AxisError::OutOfBounds {
+            axis,
+            dimensions: N,
+        },
+        TransposeKernelError::Duplicate { axis } => AxisError::Duplicate { axis },
+        TransposeKernelError::InvalidDecompositionRank
+        | TransposeKernelError::CountOverflow
+        | TransposeKernelError::PreparationFailed
+        | TransposeKernelError::LengthMismatch => {
+            unreachable!("axis validation reports only out-of-bounds and duplicate axes")
+        }
+    }
 }
 
 impl<const N: usize> AxisPermutation<N> {
@@ -57,14 +65,13 @@ impl<const N: usize> AxisPermutation<N> {
     ///
     /// Duplicate indices and indices outside `0..N` are rejected.
     pub fn new(axes: [usize; N]) -> Result<Self, AxisError> {
-        let axes_in_memory_order = validated_axes::<N, N>(axes)?;
+        let mut seen = [false; N];
         let mut logical_to_memory = [0; N];
-        for (memory_position, axis) in axes_in_memory_order.iter().copied().enumerate() {
-            logical_to_memory[axis.index()] = memory_position;
-        }
+        transpose_kernel::invert_permutation(&axes, &mut seen, &mut logical_to_memory)
+            .map_err(axis_error::<N>)?;
 
         Ok(Self {
-            axes_in_memory_order,
+            axes_in_memory_order: std::array::from_fn(|position| SpatialAxis(axes[position])),
             logical_to_memory,
         })
     }

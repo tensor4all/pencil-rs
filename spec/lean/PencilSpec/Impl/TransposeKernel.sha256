@@ -1,0 +1,2 @@
+0058fcac09bf6d5d828026e064566ed5332592bcbfdf9ef49d82d57ed17090d4  crates/pencil-array/src/transpose_kernel.rs
+26e47e35bc41e243089cf70501613a50b5701309e0b595c74f8e04c4df7ecd94  spec/lean/PencilSpec/Impl/TransposeKernel.lean

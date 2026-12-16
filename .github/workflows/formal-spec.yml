@@ -13,6 +13,7 @@ on:
       - 'crates/pencil-array/src/layout_kernel.rs'
       - 'crates/pencil-fft/src/route_kernel.rs'
       - 'crates/pencil-io/src/schema_kernel.rs'
+      - 'crates/pencil-array/src/transpose_kernel.rs'
       - '.github/workflows/formal-spec.yml'
   pull_request:
     paths:
@@ -26,6 +27,7 @@ on:
       - 'crates/pencil-array/src/layout_kernel.rs'
       - 'crates/pencil-fft/src/route_kernel.rs'
       - 'crates/pencil-io/src/schema_kernel.rs'
+      - 'crates/pencil-array/src/transpose_kernel.rs'
       - '.github/workflows/formal-spec.yml'
   workflow_dispatch:
 
