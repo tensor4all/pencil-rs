@@ -317,6 +317,7 @@ mod error;
 mod extra_shape;
 mod geometry;
 mod grid;
+mod layout_kernel;
 mod local_transpose;
 mod many;
 mod pencil;

@@ -407,6 +407,8 @@ and includes the second call after a mixed header rejection.
 | [`lean/PencilSpec/Impl/FormatKernel.lean`](lean/PencilSpec/Impl/FormatKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-io/src/format_kernel.rs`](../crates/pencil-io/src/format_kernel.rs) (`element_count`, `element_count_u64_two`, `valid_shape`, `is_permutation`, `retired_scalar_width`); guarded by [`FormatKernel.sha256`](lean/PencilSpec/Impl/FormatKernel.sha256) |
 | [`lean/PencilSpec/Impl/IndexDecodeKernel.lean`](lean/PencilSpec/Impl/IndexDecodeKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-io/src/index_decode_kernel.rs`](../crates/pencil-io/src/index_decode_kernel.rs) (`set_indices_column_major`); guarded by [`IndexDecodeKernel.sha256`](lean/PencilSpec/Impl/IndexDecodeKernel.sha256) |
 | [`lean/PencilSpec/Impl/FormatKernelRefinement.lean`](lean/PencilSpec/Impl/FormatKernelRefinement.lean) | Panic-freedom on 32- and 64-bit `usize`, exact `Ok`/`Err` results and slice post-states, and refinement of the three `pencil-io` kernels into `Algorithm.IoFormat` (`elementCountImpl`, `isPermutationImpl`, `supported`/`retired`), `Algorithm.ArrayLayout.colMajorDecode`, and `Spec.IoPersistence` (`ZeroFirstCheckedProductSpec`, `PublicScalarCodes`) |
+| [`lean/PencilSpec/Impl/LayoutKernel.lean`](lean/PencilSpec/Impl/LayoutKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-array/src/layout_kernel.rs`](../crates/pencil-array/src/layout_kernel.rs) (`checked_product`, `column_major_offset`, `write_strides`, `validate_extents`, `broadcast_linear_index`, `advance_memory_indices`); guarded against drift by [`LayoutKernel.sha256`](lean/PencilSpec/Impl/LayoutKernel.sha256) |
+| [`lean/PencilSpec/Impl/LayoutKernelRefinement.lean`](lean/PencilSpec/Impl/LayoutKernelRefinement.lean) | Panic-freedom, exact `Ok` values and `Err` variants, and mutable-slice post-states of the six layout kernels, refined into `Algorithm.ArrayLayout.colMajorOffset`, `Algorithm.ArrayOps` (`extraStrides`, `validateExtents`, `broadcastLinearRust`, `advanceMemoryIndices`) and the zero-stride `Algorithm.RegionWalk.advanceOuter` |
 
 ## Trust Boundaries and Unverified Assumptions
 
@@ -419,7 +421,12 @@ The following remain outside the formal proof boundary:
   `partition_owner`) is mechanically extracted by Charon and Aeneas into
   `PencilSpec.Impl.ScalarKernel` and proven equivalent to `Algorithm/` and
   `Spec/` in `PencilSpec.Impl.ScalarKernelRefinement` (drift is caught by
-  `ScalarKernel.sha256` in `check_aeneas_manifests.sh`). CI checks manifests,
+  `ScalarKernel.sha256` in `check_aeneas_manifests.sh`).
+  `crates/pencil-array/src/layout_kernel.rs` is extracted the same way into
+  `PencilSpec.Impl.LayoutKernel` and refined in
+  `PencilSpec.Impl.LayoutKernelRefinement` (`LayoutKernel.sha256`); the
+  wrappers in `checked.rs`, `geometry.rs`, `pointwise.rs`, `grid.rs` and
+  `collectives.rs` that map its errors are reviewed, not proven. CI checks manifests,
   Aeneas banners and workflow paths; it does not re-run Charon or Aeneas, so
   extraction authenticity rests on review of `aeneas_kernels.tsv` and a local
   `./spec/lean/extract_aeneas.sh --check` with the pinned toolchain.

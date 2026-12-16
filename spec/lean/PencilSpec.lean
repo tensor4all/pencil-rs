@@ -50,3 +50,5 @@ import PencilSpec.Impl.ScalarCodeKernel
 import PencilSpec.Impl.FormatKernel
 import PencilSpec.Impl.IndexDecodeKernel
 import PencilSpec.Impl.FormatKernelRefinement
+import PencilSpec.Impl.LayoutKernel
+import PencilSpec.Impl.LayoutKernelRefinement

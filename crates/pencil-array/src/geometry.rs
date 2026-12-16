@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use crate::{
     GeometryError, SpatialAxis,
+    layout_kernel::{self, LayoutKernelError},
     scalar_kernel::{PartitionKernelError, partition_range_bounds},
 };
 
@@ -64,36 +65,26 @@ pub(crate) fn column_major_offset(
     shape: &[usize],
     indices: &[usize],
 ) -> Result<usize, GeometryError> {
-    if shape.len() != indices.len() {
-        return Err(GeometryError::RankMismatch {
-            shape_rank: shape.len(),
-            index_rank: indices.len(),
-        });
-    }
-    let mut offset = 0usize;
-    let mut stride = 1usize;
-    for (axis, (&extent, &index)) in shape.iter().zip(indices).enumerate() {
-        if index >= extent {
-            return Err(GeometryError::LocalIndexOutOfBounds {
-                axis,
-                index,
-                extent,
-            });
+    match layout_kernel::column_major_offset(shape, indices) {
+        Ok(offset) => Ok(offset),
+        Err(LayoutKernelError::RankMismatch { expected, actual }) => {
+            Err(GeometryError::RankMismatch {
+                shape_rank: expected,
+                index_rank: actual,
+            })
         }
-        offset = offset
-            .checked_add(
-                index
-                    .checked_mul(stride)
-                    .ok_or(GeometryError::SizeOverflow)?,
-            )
-            .ok_or(GeometryError::SizeOverflow)?;
-        if axis + 1 < shape.len() {
-            stride = stride
-                .checked_mul(extent)
-                .ok_or(GeometryError::SizeOverflow)?;
-        }
+        Err(LayoutKernelError::IndexOutOfBounds {
+            axis,
+            index,
+            extent,
+        }) => Err(GeometryError::LocalIndexOutOfBounds {
+            axis,
+            index,
+            extent,
+        }),
+        Err(LayoutKernelError::SizeOverflow) => Err(GeometryError::SizeOverflow),
+        Err(_) => unreachable!("column_major_offset reports only rank, bounds and overflow errors"),
     }
-    Ok(offset)
 }
 
 #[cfg(test)]
