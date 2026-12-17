@@ -23,6 +23,10 @@ pub enum RouteKernelError {
     PreparationFailed,
     /// A caller buffer has the wrong length.
     LengthMismatch,
+    /// `actual` R2R kinds are neither one nor one per listed axis.
+    InvalidKinds { axes: usize, actual: usize },
+    /// A resolved axis is outside the caller's per-axis buffer.
+    InvalidAxisIndex,
 }
 
 /// The fields of a valid C2R boundary endpoint layout.
@@ -65,6 +69,72 @@ fn clear_flags(flags: &mut [bool]) {
         flags[index] = false;
         index += 1;
     }
+}
+
+fn clear_option_usize(out: &mut [Option<usize>]) {
+    let mut index = 0;
+    while index < out.len() {
+        // Pinned Aeneas extracts `out[index] = None` as a `()` write.
+        out[index].take();
+        index += 1;
+    }
+}
+
+// Requires every listed axis to be below `out.len()`.
+fn bind_kind_indices(listed_axes: &[usize], single: bool, out: &mut [Option<usize>]) {
+    let mut index = 0;
+    while index < listed_axes.len() {
+        out[listed_axes[index]] = Some(if single { 0 } else { index });
+        index += 1;
+    }
+}
+
+// Requires every listed axis to be below `out.len()`.
+fn set_listed_flags(listed_axes: &[usize], out: &mut [bool]) {
+    let mut index = 0;
+    while index < listed_axes.len() {
+        out[listed_axes[index]] = true;
+        index += 1;
+    }
+}
+
+/// Writes, for each axis, the index into the R2R kind list that applies to
+/// it: `0` for one shared kind, the listed position otherwise, `None` for an
+/// axis that is not listed.
+///
+/// `out_kind_index` is unchanged on `Err`.
+pub fn assign_r2r_kind_indices(
+    listed_axes: &[usize],
+    kinds_len: usize,
+    out_kind_index: &mut [Option<usize>],
+) -> Result<(), RouteKernelError> {
+    if kinds_len != 1 && kinds_len != listed_axes.len() {
+        return Err(RouteKernelError::InvalidKinds {
+            axes: listed_axes.len(),
+            actual: kinds_len,
+        });
+    }
+    if !all_below(listed_axes, out_kind_index.len()) {
+        return Err(RouteKernelError::InvalidAxisIndex);
+    }
+    clear_option_usize(out_kind_index);
+    bind_kind_indices(listed_axes, kinds_len == 1, out_kind_index);
+    Ok(())
+}
+
+/// Flags exactly the listed axes of a DHT request.
+///
+/// `out_selected` is unchanged on `Err`.
+pub fn assign_dht_axes(
+    listed_axes: &[usize],
+    out_selected: &mut [bool],
+) -> Result<(), RouteKernelError> {
+    if !all_below(listed_axes, out_selected.len()) {
+        return Err(RouteKernelError::InvalidAxisIndex);
+    }
+    clear_flags(out_selected);
+    set_listed_flags(listed_axes, out_selected);
+    Ok(())
 }
 
 fn fill_identity(out: &mut [usize]) {

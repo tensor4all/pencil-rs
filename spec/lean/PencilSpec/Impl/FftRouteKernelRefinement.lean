@@ -4,13 +4,14 @@ import PencilSpec.Spec.DistributedFft
 import PencilSpec.Algorithm.DistributedFftRoute
 import PencilSpec.Algorithm.SpectrumValidation
 import PencilSpec.Algorithm.FftCollectionProtocol.Model
+import PencilSpec.Algorithm.R2rRequest
 import PencilSpec.Impl.FftRouteKernel
 
 /-!
 # Rust-to-Algorithm-to-Spec refinement for `crates/pencil-fft/src/route_kernel.rs`
 
 Connects the Aeneas extraction `PencilSpec.Impl.FftRouteKernel` to `Spec.FftApi`,
-`Algorithm.DistributedFftRoute`, `Algorithm.SpectrumValidation` and
+`Algorithm.DistributedFftRoute`, `Algorithm.SpectrumValidation`, `Algorithm.R2rRequest` and
 `Algorithm.FftCollectionProtocol.Model`. Every theorem holds for 32-bit and 64-bit `usize`
 and proves the outer Aeneas `ok` (no panic, no overflow) with exact results and slice
 post-states:
@@ -33,6 +34,11 @@ post-states:
 - `parse_boundary_endpoint_layout_refines_spec`: exactly
   `Algorithm.SpectrumValidation.parseBoundaryEndpointLayout`; `_err_iff`, `_empty` and `_sound`
   spell out the error cases and the successful layout.
+- `assign_r2r_kind_indices_spec` / `assign_dht_axes_spec`: `InvalidKinds`, then
+  `InvalidAxisIndex`, with the output unchanged, or the exact per-axis kind index and flag.
+  `assign_r2r_kind_indices_refines_r2rRequest` and `assign_dht_axes_refines_dhtRequest` compose
+  them with `Algorithm.R2rRequest.r2rRequestValidate` (the `bindKinds` kind of every axis) and
+  `dhtRequestValidate`; `checkedProd_eq_checkedFoldLen` ties `fold_len` to its `checkedFoldLen`.
 -/
 
 namespace PencilSpec.Impl.FftRouteKernelRefinement
@@ -1417,6 +1423,14 @@ theorem fold_len_spec (dims : Array Std.Usize 3#usize) :
       obtain ⟨hle2, hn, -⟩ := habc
       simp [hle2, hn]
 
+/-- `fold_len_spec`'s checked product is `Algorithm.R2rRequest.checkedFoldLen`, the
+`Fold::len` failure that `r2rRequest_and_prepare_refines_r2rError` excludes. -/
+theorem checkedProd_eq_checkedFoldLen (a b c : ℕ) (ha : a ≤ Usize.max) :
+    checkedProd 1 [a, b, c] = PencilSpec.Algorithm.R2rRequest.checkedFoldLen Usize.max (a, b, c) := by
+  simp only [checkedProd, Nat.one_mul, ha, ↓reduceIte,
+    PencilSpec.Algorithm.R2rRequest.checkedFoldLen]
+  by_cases h1 : a * b ≤ Usize.max <;> by_cases h2 : a * b * c ≤ Usize.max <;> simp [h1, h2]
+
 theorem fold_len_zero_iff (dims : Array Std.Usize 3#usize) (len : Std.Usize)
     (h : fold_len dims = ok (.Ok len)) :
     len.val = 0 ↔ ∃ x ∈ dims.val, x.val = 0 := by
@@ -1640,5 +1654,352 @@ theorem parse_boundary_endpoint_layout_sound (values_len local_len local_axis_le
       rw [hmatch.2.2.2.2.2]
       simp [PencilSpec.Algorithm.SpectrumValidation.layoutOf,
         PencilSpec.Algorithm.SpectrumValidation.planeCount, Nat.dvd_iff_mod_eq_zero]
+
+/-! ## R2R kind indices and DHT axes -/
+
+/-- The values of a slice of optional `usize` kind indices. -/
+abbrev kvals (s : Slice (Option Std.Usize)) : List (Option ℕ) := s.val.map (Option.map (·.val))
+
+private lemma clear_option_usize_spec (out : Slice (Option Std.Usize)) :
+    clear_option_usize out ⦃ s => s.val = List.replicate out.val.length none ⦄ := by
+  unfold clear_option_usize clear_option_usize_loop
+  apply loop.spec_decr_nat
+    (measure := fun st : Slice (Option Std.Usize) × Std.Usize => out.val.length - st.2.val)
+    (inv := fun st => st.2.val ≤ out.val.length ∧ st.1.val.length = out.val.length ∧
+      st.1.val = List.replicate st.2.val none ++ out.val.drop st.2.val)
+  · rintro ⟨s, i⟩ ⟨hi, hl, hs⟩
+    dsimp only at hi hl hs ⊢
+    unfold clear_option_usize_loop.body
+    by_cases hlt : i.val < s.val.length
+    · have hlt' : i < Slice.len s := by simpa using hlt
+      simp only [hlt', ↓reduceIte]
+      apply WP.spec_bind (Slice.index_mut_usize_spec s i hlt)
+      rintro ⟨o, back⟩ ⟨-, hback⟩
+      simp only [core.option.Option.take]
+      apply WP.spec_bind (Usize.add_spec (x := i) (y := 1#usize)
+        (by have := Slice.length_ineq s; simp; omega))
+      intro i1 hi1
+      simp only [WP.spec_ok, hback]
+      have hi1' : i1.val = i.val + 1 := by simpa using hi1
+      refine ⟨⟨by omega, by simp [hl], ?_⟩, by omega⟩
+      have h := set_append_drop (List.replicate i.val (none : Option Std.Usize)) out.val none
+        (by simp; omega)
+      simp only [List.length_replicate] at h
+      rw [Slice.set_val_eq, hs, h, hi1', List.replicate_succ']
+      simp
+    · have hge : ¬ i < Slice.len s := by simpa using hlt
+      simp only [hge, ↓reduceIte, WP.spec_ok]
+      have hi' : i.val = out.val.length := by omega
+      rw [hs, hi', List.drop_of_length_le (by simp), List.append_nil]
+  · exact ⟨by simp, by simp, by simp⟩
+
+private lemma bind_kind_indices_spec (listed : Slice Std.Usize) (single : Bool)
+    (out : Slice (Option Std.Usize)) (hin : ∀ a ∈ vals listed, a < out.length) :
+    bind_kind_indices listed single out ⦃ s => s.length = out.length ∧
+      ((vals listed).Nodup → ∀ j (hj : j < listed.length),
+        (kvals s)[(vals listed)[j]'(by simpa using hj)]? = some (some (if single then 0 else j))) ∧
+      ∀ a, a ∉ vals listed → (kvals s)[a]? = (kvals out)[a]? ⦄ := by
+  unfold bind_kind_indices bind_kind_indices_loop
+  apply loop.spec_decr_nat
+    (measure := fun st : Slice (Option Std.Usize) × Std.Usize => listed.length - st.2.val)
+    (inv := fun st => st.2.val ≤ listed.length ∧ st.1.length = out.length ∧
+      ((vals listed).Nodup → ∀ j (hj : j < listed.length), j < st.2.val →
+        (kvals st.1)[(vals listed)[j]'(by simpa using hj)]? = some (some (if single then 0 else j))) ∧
+      ∀ a, a ∉ (vals listed).take st.2.val → (kvals st.1)[a]? = (kvals out)[a]?)
+  · rintro ⟨s, i⟩ ⟨hi, hl, hset, hrest⟩
+    dsimp only at hi hl hset hrest ⊢
+    unfold bind_kind_indices_loop.body
+    have hmax := Slice.length_ineq listed
+    by_cases hlt : i.val < listed.length
+    · simp only [show i < Slice.len listed by simpa using hlt, ↓reduceIte]
+      obtain ⟨v, hvok, hvv⟩ : ∃ v : Std.Usize,
+          (if single then ok 0#usize else ok i : Result Std.Usize) = ok v ∧
+            v.val = if single then 0 else i.val := by
+        cases single <;> simp
+      rw [hvok, bind_ok]
+      apply WP.spec_bind (Slice.index_usize_spec listed i hlt)
+      intro x hx
+      have hxv : x.val = (vals listed)[i.val]'(by simpa using hlt) := by simp [hx]
+      have hxo : x.val < out.length := hin _ (by rw [hxv]; exact List.getElem_mem _)
+      apply WP.spec_bind (Slice.update_spec s x _ (by rw [hl]; exact hxo))
+      intro s1 hs1
+      apply WP.spec_bind (Usize.add_spec (x := i) (y := 1#usize) (by simp at hlt ⊢; omega))
+      intro i1 hi1
+      simp only [WP.spec_ok]
+      have hi1' : i1.val = i.val + 1 := by simpa using hi1
+      have htake := vals_take_succ listed i.val x hlt hx
+      have hkv : kvals s1 = (kvals s).set x.val (some (if single then 0 else i.val)) := by
+        rw [hs1, kvals, Slice.set_val_eq, List.map_set, Option.map_some, hvv]
+      refine ⟨⟨by omega, by simp [hs1, hl], ?_, ?_⟩, by omega⟩
+      · intro hnd j hj hji1
+        rw [hkv, List.getElem?_set]
+        by_cases hji : j = i.val
+        · subst hji
+          simp [← hxv, hl, hxo]
+        · have hne : (vals listed)[j]'(by simpa using hj) ≠ x.val := by
+            rw [hxv]
+            intro h
+            exact hji ((hnd.getElem_inj_iff).mp h)
+          simp only [Ne.symm hne, ↓reduceIte]
+          exact hset hnd j hj (by omega)
+      · intro a ha
+        rw [hi1', htake] at ha
+        have hax : a ≠ x.val := fun h => ha (by simp [h])
+        rw [hkv, List.getElem?_set, ite_eq_right (Ne.symm hax)]
+        exact hrest a (fun h => ha (List.mem_append_left _ h))
+    · simp only [show ¬ i < Slice.len listed by simpa using hlt, ↓reduceIte, WP.spec_ok]
+      have hi' : i.val = listed.length := by omega
+      refine ⟨hl, fun hnd j hj => hset hnd j hj (by omega), fun a ha => hrest a ?_⟩
+      rwa [hi', ← vals_length, List.take_length]
+  · exact ⟨by simp, rfl, fun _ j _ hj => absurd hj (by simp), fun a _ => rfl⟩
+
+private lemma set_listed_flags_spec (listed : Slice Std.Usize) (out : Slice Bool)
+    (hin : ∀ a ∈ vals listed, a < out.length) (hout : out.val = List.replicate out.length false) :
+    set_listed_flags listed out ⦃ s =>
+      s.val = (List.range out.length).map (fun a => decide (a ∈ vals listed)) ⦄ := by
+  unfold set_listed_flags set_listed_flags_loop
+  apply loop.spec_decr_nat
+    (measure := fun st : Slice Bool × Std.Usize => listed.length - st.2.val)
+    (inv := fun st => st.2.val ≤ listed.length ∧
+      st.1.val = (List.range out.length).map (fun a => decide (a ∈ (vals listed).take st.2.val)))
+  · rintro ⟨s, i⟩ ⟨hi, hs⟩
+    dsimp only at hi hs ⊢
+    unfold set_listed_flags_loop.body
+    have hmax := Slice.length_ineq listed
+    by_cases hlt : i.val < listed.length
+    · simp only [show i < Slice.len listed by simpa using hlt, ↓reduceIte]
+      apply WP.spec_bind (Slice.index_usize_spec listed i hlt)
+      intro x hx
+      have htake := vals_take_succ listed i.val x hlt hx
+      have hxo : x.val < out.length := hin _ (List.mem_of_mem_take
+        (by rw [htake]; simp : x.val ∈ (vals listed).take (i.val + 1)))
+      apply WP.spec_bind (Slice.update_spec s x true (by
+        have : s.length = out.length := by simp [Slice.length, hs]
+        omega))
+      intro s1 hs1
+      apply WP.spec_bind (Usize.add_spec (x := i) (y := 1#usize) (by simp at hlt ⊢; omega))
+      intro i1 hi1
+      simp only [WP.spec_ok]
+      have hi1' : i1.val = i.val + 1 := by simpa using hi1
+      refine ⟨⟨by omega, ?_⟩, by omega⟩
+      rw [hs1, Slice.set_val_eq, hs, hi1', htake]
+      apply List.ext_getElem (by simp)
+      intro n h1 h2
+      simp only [List.getElem_set, List.getElem_map, List.getElem_range, List.mem_append,
+        List.mem_singleton]
+      by_cases hn : x.val = n
+      · simp [hn]
+      · simp [hn, Ne.symm hn]
+    · simp only [show ¬ i < Slice.len listed by simpa using hlt, ↓reduceIte, WP.spec_ok]
+      have hi' : i.val = listed.length := by omega
+      rw [hs, hi', ← vals_length, List.take_length]
+  · refine ⟨by simp, ?_⟩
+    rw [hout]
+    apply List.ext_getElem (by simp)
+    intro n h1 h2
+    simp
+
+/-- `assign_r2r_kind_indices` on all inputs: `InvalidKinds` first, then `InvalidAxisIndex`, both
+with `out_kind_index` unchanged; on `Ok` every listed axis at position `j` takes index `0` for
+one shared kind and `j` otherwise, and every other axis `None`. -/
+theorem assign_r2r_kind_indices_spec (listed : Slice Std.Usize) (kinds_len : Std.Usize)
+    (out : Slice (Option Std.Usize)) :
+    ∃ r out', assign_r2r_kind_indices listed kinds_len out = ok (r, out') ∧
+      if kinds_len.val ≠ 1 ∧ kinds_len.val ≠ listed.length then
+        r = .Err (.InvalidKinds (Slice.len listed) kinds_len) ∧ out' = out
+      else if ∃ a ∈ vals listed, out.length ≤ a then r = .Err .InvalidAxisIndex ∧ out' = out
+      else r = .Ok () ∧ out'.length = out.length ∧ ((vals listed).Nodup →
+        (∀ j (hj : j < listed.length), (kvals out')[(vals listed)[j]'(by simpa using hj)]? =
+          some (some (if kinds_len.val = 1 then 0 else j))) ∧
+        ∀ a < out.length, a ∉ vals listed → (kvals out')[a]? = some none) := by
+  apply wp_spec_to_exists2
+  unfold assign_r2r_kind_indices
+  have body : ∀ (single : Bool), (single = true ↔ kinds_len.val = 1) →
+      (do
+        let b ← all_below listed (Slice.len out)
+        if b then
+          let out1 ← clear_option_usize out
+          let out2 ← bind_kind_indices listed single out1
+          ok (core.result.Result.Ok (), out2)
+        else ok (core.result.Result.Err RouteKernelError.InvalidAxisIndex, out)) ⦃ v =>
+        if ∃ a ∈ vals listed, out.length ≤ a then v.1 = .Err .InvalidAxisIndex ∧ v.2 = out
+        else v.1 = .Ok () ∧ v.2.length = out.length ∧ ((vals listed).Nodup →
+          (∀ j (hj : j < listed.length), (kvals v.2)[(vals listed)[j]'(by simpa using hj)]? =
+            some (some (if kinds_len.val = 1 then 0 else j))) ∧
+          ∀ a < out.length, a ∉ vals listed → (kvals v.2)[a]? = some none) ⦄ := by
+    intro single hsingle
+    apply WP.spec_bind (all_below_spec listed (Slice.len out))
+    intro b hb
+    by_cases hall : ∀ a ∈ vals listed, a < out.length
+    · have hb' : b = true := hb.2 (by simpa using hall)
+      have hex : ¬ ∃ a ∈ vals listed, out.length ≤ a := by
+        rintro ⟨a, ha, hle⟩
+        exact absurd (hall a ha) (by omega)
+      simp only [hb', ↓reduceIte, hex]
+      apply WP.spec_bind (clear_option_usize_spec out)
+      intro s hs
+      have hsl : s.length = out.length := by simp [Slice.length, hs]
+      apply WP.spec_bind (bind_kind_indices_spec listed single s (by rw [hsl]; exact hall))
+      rintro s2 ⟨hl2, hset, hrest⟩
+      simp only [WP.spec_ok]
+      refine ⟨trivial, by rw [hl2, hsl], fun hnd => ⟨fun j hj => ?_, fun a ha hna => ?_⟩⟩
+      · rw [hset hnd j hj]
+        by_cases h1 : single = true
+        · simp [h1, hsingle.1 h1]
+        · simp [h1, mt hsingle.2 h1]
+      · rw [hrest a hna, kvals, hs, List.map_replicate]
+        simp [show a < out.val.length from ha]
+    · have hb' : b = false := by
+        cases b
+        · rfl
+        · exact absurd (fun a ha => by simpa using (hb.1 rfl) a ha) hall
+      have hex : ∃ a ∈ vals listed, out.length ≤ a := by
+        push Not at hall
+        obtain ⟨a, ha, hle⟩ := hall
+        exact ⟨a, ha, hle⟩
+      simp only [hb', Bool.false_eq_true, ↓reduceIte, hex, WP.spec_ok, and_self]
+  by_cases h1 : kinds_len.val = 1
+  · have hb : ¬ (kinds_len != 1#usize) = true := by rw [usize_bne_iff]; simpa using h1
+    have hc : ¬ (kinds_len.val ≠ 1 ∧ kinds_len.val ≠ listed.length) := by omega
+    simp only [hb, Bool.false_eq_true, ↓reduceIte, hc]
+    exact body _ (by simp [UScalar.eq_equiv, h1])
+  · have hb : (kinds_len != 1#usize) = true := by rw [usize_bne_iff]; simpa using h1
+    simp only [hb, ↓reduceIte]
+    by_cases h2 : kinds_len.val = listed.length
+    · have hb2 : ¬ (kinds_len != Slice.len listed) = true := by
+        rw [usize_bne_iff]; simpa using h2
+      have hc : ¬ (kinds_len.val ≠ 1 ∧ kinds_len.val ≠ listed.length) := by omega
+      simp only [hb2, Bool.false_eq_true, ↓reduceIte, hc]
+      exact body _ (by simp [h1])
+    · have hb2 : (kinds_len != Slice.len listed) = true := by rw [usize_bne_iff]; simpa using h2
+      simp only [hb2, ↓reduceIte, WP.spec_ok, ne_eq, h1, not_false_eq_true, h2, and_self]
+
+
+/-- `assign_dht_axes` on all inputs: `InvalidAxisIndex` with `out_selected` unchanged, or
+exactly the listed axes flagged. -/
+theorem assign_dht_axes_spec (listed : Slice Std.Usize) (out : Slice Bool) :
+    ∃ r out', assign_dht_axes listed out = ok (r, out') ∧
+      if ∃ a ∈ vals listed, out.length ≤ a then r = .Err .InvalidAxisIndex ∧ out' = out
+      else r = .Ok () ∧
+        out'.val = (List.range out.length).map (fun a => decide (a ∈ vals listed)) := by
+  apply wp_spec_to_exists2
+  unfold assign_dht_axes
+  apply WP.spec_bind (all_below_spec listed (Slice.len out))
+  intro b hb
+  by_cases hall : ∀ a ∈ vals listed, a < out.length
+  · have hb' : b = true := hb.2 (by simpa using hall)
+    have hex : ¬ ∃ a ∈ vals listed, out.length ≤ a := by
+      rintro ⟨a, ha, hle⟩
+      exact absurd (hall a ha) (by omega)
+    simp only [hb', ↓reduceIte, hex]
+    apply WP.spec_bind (clear_flags_spec out)
+    intro s hs
+    have hsl : s.length = out.length := by simp [Slice.length, hs]
+    apply WP.spec_bind (set_listed_flags_spec listed s (by rw [hsl]; exact hall)
+      (by rw [hs, hsl]))
+    intro s2 hs2
+    simp only [WP.spec_ok]
+    exact ⟨trivial, by rw [hs2, hsl]⟩
+  · have hb' : b = false := by
+      cases b
+      · rfl
+      · exact absurd (fun a ha => by simpa using (hb.1 rfl) a ha) hall
+    have hex : ∃ a ∈ vals listed, out.length ≤ a := by
+      push Not at hall
+      obtain ⟨a, ha, hle⟩ := hall
+      exact ⟨a, ha, hle⟩
+    simp only [hb', Bool.false_eq_true, ↓reduceIte, hex, WP.spec_ok, and_self]
+
+private lemma vals_resolved {N : ℕ} {listed : Slice Std.Usize} {resolved : List (Fin N)}
+    (hl : vals listed = resolved.map (·.val)) (hnd : resolved.Nodup) :
+    (vals listed).Nodup ∧ listed.length = resolved.length ∧ ∀ a ∈ vals listed, a < N := by
+  refine ⟨hl ▸ hnd.map Fin.val_injective, by rw [← vals_length, hl, List.length_map], ?_⟩
+  intro a ha
+  rw [hl] at ha
+  obtain ⟨x, -, rfl⟩ := List.mem_map.1 ha
+  exact x.isLt
+
+/-- With resolved axes and no shape, the kernel plus `r2r_request`'s `kinds[index]` lookup is
+`Algorithm.R2rRequest.r2rRequestValidate`: `InvalidKinds` exactly when it rejects the kind count
+(`out_kind_index` unchanged), and otherwise index `0` for one shared kind and `j` at listed
+position `j`, `None` elsewhere, so every axis gets the kind
+`Algorithm.DistributedFftRoute.bindKinds` binds to it. -/
+theorem assign_r2r_kind_indices_refines_r2rRequest {N : ℕ} (rawAxes : List ℤ)
+    (kinds : List PencilSpec.Spec.Fft.R2rKind) (resolved : List (Fin N)) (listed : Slice Std.Usize)
+    (kinds_len : Std.Usize) (out : Slice (Option Std.Usize))
+    (hres : PencilSpec.Spec.FftApi.resolveAxes N rawAxes = some resolved)
+    (hl : vals listed = resolved.map (·.val)) (hk : kinds_len.val = kinds.length)
+    (hN : out.length = N) :
+    ∃ r out', assign_r2r_kind_indices listed kinds_len out = ok (r, out') ∧
+      match PencilSpec.Algorithm.R2rRequest.r2rRequestValidate N rawAxes none kinds with
+      | .error e => e = .invalidKinds ∧
+          r = .Err (.InvalidKinds (Slice.len listed) kinds_len) ∧ out' = out
+      | .ok (_, bound) => r = .Ok () ∧ out'.length = N ∧
+          (∀ j (hj : j < listed.length), (kvals out')[(vals listed)[j]'(by simpa using hj)]? =
+            some (some (if kinds_len.val = 1 then 0 else j))) ∧
+          (∀ a < N, a ∉ vals listed → (kvals out')[a]? = some none) ∧
+          ∀ a : Fin N, (((kvals out')[a.val]?).getD none).bind (kinds[·]?) = bound a := by
+  have hnd := PencilSpec.Spec.FftApi.resolveAxes_nodup N rawAxes resolved hres
+  obtain ⟨hlnd, hlen, hin⟩ := vals_resolved hl hnd
+  obtain ⟨r, out', he, hs⟩ := assign_r2r_kind_indices_spec listed kinds_len out
+  refine ⟨r, out', he, ?_⟩
+  have hex : ¬ ∃ a ∈ vals listed, out.length ≤ a := by
+    rintro ⟨a, ha, hle⟩
+    exact absurd (hin a ha) (by omega)
+  unfold PencilSpec.Algorithm.R2rRequest.r2rRequestValidate
+  simp only [Option.isSome_none, Bool.false_eq_true, ↓reduceIte, hres]
+  by_cases hbad : kinds.length ≠ 1 ∧ kinds.length ≠ resolved.length
+  · have hbad' : kinds_len.val ≠ 1 ∧ kinds_len.val ≠ listed.length := by omega
+    rw [ite_eq_left hbad'] at hs
+    rw [ite_eq_left hbad]
+    exact ⟨rfl, hs⟩
+  · have hgood : ¬ (kinds_len.val ≠ 1 ∧ kinds_len.val ≠ listed.length) := by omega
+    rw [ite_eq_right hgood, ite_eq_right hex] at hs
+    obtain ⟨hr, hol, hcontent⟩ := hs
+    obtain ⟨hset, hrest⟩ := hcontent hlnd
+    rw [ite_eq_right hbad]
+    refine ⟨hr, hol.trans hN, hset, fun a ha hna => hrest a (hN ▸ ha) hna, fun a => ?_⟩
+    have hlen' : kinds.length = 1 ∨ kinds.length = resolved.length := by omega
+    by_cases ha : a ∈ resolved
+    · obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp ha
+      have hj' : j < listed.length := by omega
+      have hv : (vals listed)[j]'(by simpa using hj') = resolved[j].val := by simp [hl]
+      rw [PencilSpec.Algorithm.R2rRequest.bindKinds_getElem resolved hnd kinds hlen' j hj, ← hv,
+        hset j hj', hk]
+      rfl
+    · have hna : a.val ∉ vals listed := by
+        rw [hl]
+        intro h
+        obtain ⟨b, hb, hba⟩ := List.mem_map.1 h
+        exact ha (Fin.ext hba ▸ hb)
+      rw [hrest a.val (hN ▸ a.isLt) hna]
+      simp only [Option.getD_some, Option.bind_none,
+        PencilSpec.Algorithm.DistributedFftRoute.bindKinds]
+      rw [List.idxOf?_eq_none_iff.mpr ha, Option.bind_none]
+
+/-- With resolved axes and no shape, `assign_dht_axes` succeeds and flags exactly the axes
+`Algorithm.R2rRequest.dhtRequestValidate` selects. -/
+theorem assign_dht_axes_refines_dhtRequest {N : ℕ} (rawAxes : List ℤ) (resolved : List (Fin N))
+    (listed : Slice Std.Usize) (out : Slice Bool)
+    (hres : PencilSpec.Spec.FftApi.resolveAxes N rawAxes = some resolved)
+    (hl : vals listed = resolved.map (·.val)) (hN : out.length = N) :
+    ∃ out', assign_dht_axes listed out = ok (.Ok (), out') ∧
+      (∀ a < out.length, out'.val[a]? = some true ↔ a ∈ vals listed) ∧
+      ∃ sel, PencilSpec.Algorithm.R2rRequest.dhtRequestValidate N rawAxes none = .ok sel ∧
+        ∀ a : Fin N, out'.val[a.val]? = some (sel a) := by
+  have hnd := PencilSpec.Spec.FftApi.resolveAxes_nodup N rawAxes resolved hres
+  obtain ⟨-, -, hin⟩ := vals_resolved hl hnd
+  obtain ⟨r, out', he, hs⟩ := assign_dht_axes_spec listed out
+  have hex : ¬ ∃ a ∈ vals listed, out.length ≤ a := by
+    rintro ⟨a, ha, hle⟩
+    exact absurd (hin a ha) (by omega)
+  simp only [hex, ↓reduceIte] at hs
+  obtain ⟨rfl, hv⟩ := hs
+  refine ⟨out', he, fun a ha => by simp [hv, ha], fun a => decide (a ∈ resolved), ?_, fun a => ?_⟩
+  · simp [PencilSpec.Algorithm.R2rRequest.dhtRequestValidate, hres]
+  · have hmem : a.val ∈ vals listed ↔ a ∈ resolved := by
+      rw [hl, List.mem_map]
+      exact ⟨fun ⟨b, hb, hba⟩ => Fin.ext hba ▸ hb, fun h => ⟨a, h, rfl⟩⟩
+    simp only [hv, hN, List.getElem?_map, List.getElem?_range a.isLt, Option.map_some, hmem]
 
 end PencilSpec.Impl.FftRouteKernelRefinement

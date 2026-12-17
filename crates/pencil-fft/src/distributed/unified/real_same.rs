@@ -11,6 +11,7 @@ use super::{
     resolve_axes,
 };
 use crate::R2rScalar;
+use crate::route_kernel::{self, RouteKernelError};
 use tenferro_tensor::TensorScalar;
 
 impl<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usize>
@@ -169,29 +170,33 @@ fn r2r_request<T: R2rScalar, const N: usize>(
     options: &R2rnOptions,
 ) -> Result<Request<N>, MpiFftError> {
     let listed = selected::<N>(options.shape.as_deref(), &options.axes)?;
-    if options.kinds.len() != 1 && options.kinds.len() != listed.len() {
-        return Err(MpiFftError::InvalidKinds {
-            axes: listed.len(),
-            actual: options.kinds.len(),
-        });
+    let mut kind_index = [None; N];
+    match route_kernel::assign_r2r_kind_indices(&listed, options.kinds.len(), &mut kind_index) {
+        Ok(()) => {}
+        Err(RouteKernelError::InvalidKinds { axes, actual }) => {
+            return Err(MpiFftError::InvalidKinds { axes, actual });
+        }
+        Err(
+            RouteKernelError::InvalidAxis { .. }
+            | RouteKernelError::DuplicateAxis { .. }
+            | RouteKernelError::PreparationFailed
+            | RouteKernelError::LengthMismatch
+            | RouteKernelError::InvalidAxisIndex,
+        ) => unreachable!("resolved axes lie below N"),
     }
-    let mut axes = [None; N];
-    for (axis, kind) in listed
-        .into_iter()
-        .zip(options.kinds.iter().copied().cycle())
-    {
-        axes[axis] = Some(R2rOp::R2r(kind));
-    }
+    let axes = kind_index.map(|index| index.map(|index| R2rOp::R2r(options.kinds[index])));
     Ok(real_same_request::<T, N>(axes, options.norm))
 }
 
 fn dht_request<T: R2rScalar, const N: usize>(
     options: &DhtnOptions,
 ) -> Result<Request<N>, MpiFftError> {
-    let mut axes = [None; N];
-    for axis in selected::<N>(options.shape.as_deref(), &options.axes)? {
-        axes[axis] = Some(R2rOp::Dht);
-    }
+    let listed = selected::<N>(options.shape.as_deref(), &options.axes)?;
+    let mut flags = [false; N];
+    let Ok(()) = route_kernel::assign_dht_axes(&listed, &mut flags) else {
+        unreachable!("resolved axes lie below N");
+    };
+    let axes = flags.map(|selected| selected.then_some(R2rOp::Dht));
     Ok(real_same_request::<T, N>(axes, options.norm))
 }
 
