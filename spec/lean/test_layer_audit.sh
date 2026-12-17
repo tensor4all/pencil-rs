@@ -8,8 +8,8 @@ CDPATH='' cd -- "$(dirname -- "$0")"
 }
 
 # Not realpath: macOS 12 lacks it.
-PACKAGES_DIR=$(cd -- .lake/packages && pwd -P)
-BUILD_DIR=$(cd -- .lake/build && pwd -P)
+PACKAGES_DIR=$(CDPATH='' cd -- .lake/packages && pwd -P)
+BUILD_DIR=$(CDPATH='' cd -- .lake/build && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/pencil-layer-audit.XXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 
