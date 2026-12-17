@@ -1,7 +1,8 @@
 //! Little-endian wire words, the named MPI report and container headers, the
 //! MPI v1 header checks and subarray limits, the named MPI record layout,
-//! header and acceptance rules, and the MPI collection payload limits of
-//! `pencil-io`.
+//! header and acceptance rules, the MPI collection payload limits, the chunked
+//! MPI (`PNCHUNK4`) framing and offsets, and the raw MPI payload bounds and
+//! big-endian component swap of `pencil-io`.
 //!
 //! Standalone (no external crates, no `#[cfg]`) so Charon and Aeneas extract
 //! it into `spec/lean/PencilSpec/Impl/MpiProtocolKernel.lean`.
@@ -19,6 +20,12 @@ pub enum MpiProtocolKernelError {
     GlobalElementLimit,
     GlobalPayloadLimit,
     OutOfBounds,
+    InvalidChunkedMetadata,
+    RawGlobalPayload,
+    RawPayloadEnd,
+    RawOffset,
+    InvalidComponentWidth,
+    LengthNotMultiple,
 }
 
 /// The fixed fields of an MPI v1 header prefix, before validation.
@@ -482,4 +489,389 @@ pub fn check_mpi_global_payload(
             }
         }
     }
+}
+
+// Chunked MPI (`PNCHUNK4`) framing and raw MPI payload checks.
+
+pub const CHUNKED_MAGIC: [u8; 8] = *b"PNCHUNK4";
+pub const CHUNKED_VERSION: u64 = 4;
+pub const CHUNKED_PREFIX_BYTES: usize = 96;
+
+/// The chunked header length and the payload end offset.
+#[derive(Clone, Copy)]
+pub struct ChunkedHeaderGeometry {
+    pub header_len: usize,
+    pub end: usize,
+}
+
+/// The raw payload start as an `MPI_Offset` and its end.
+#[derive(Clone, Copy)]
+pub struct RawPayloadBounds {
+    pub offset: i64,
+    pub end: u64,
+}
+
+fn has_zero_usize(values: &[usize]) -> bool {
+    let mut axis = 0;
+    while axis < values.len() {
+        if values[axis] == 0 {
+            return true;
+        }
+        axis += 1;
+    }
+    false
+}
+
+/// A zero extent makes the product zero, even after an overflowing prefix.
+fn product_zero_first_usize(values: &[usize]) -> Option<usize> {
+    if has_zero_usize(values) {
+        return Some(0);
+    }
+    checked_product(1, values)
+}
+
+fn axes_distinct_in_range(axes: &[usize], n: usize) -> bool {
+    let mut seen = [false; MAX_PROTOCOL_RANK];
+    let mut i = 0;
+    while i < axes.len() {
+        let axis = axes[i];
+        if axis >= n || axis >= MAX_PROTOCOL_RANK || seen[axis] {
+            return false;
+        }
+        seen[axis] = true;
+        i += 1;
+    }
+    true
+}
+
+// Callers keep `start + width <= bytes.len()`.
+fn reverse_one_chunk(bytes: &mut [u8], start: usize, width: usize) {
+    let mut low = start;
+    let mut high = start + width;
+    while high - low > 1 {
+        high -= 1;
+        bytes.swap(low, high);
+        low += 1;
+    }
+}
+
+/// Checks the identity and declared length of a chunked prefix and returns that
+/// length.
+// Pinned Aeneas does not model `RangeInclusive::contains`.
+#[allow(clippy::manual_range_contains)]
+pub fn chunked_validate_prefix(
+    prefix: &[u8],
+    file_size: usize,
+) -> Result<usize, MpiProtocolKernelError> {
+    if prefix.len() != CHUNKED_PREFIX_BYTES
+        || le_word(prefix, 0) != u64::from_le_bytes(CHUNKED_MAGIC)
+        || le_word(prefix, 8) != CHUNKED_VERSION
+    {
+        return Err(MpiProtocolKernelError::InvalidChunkedMetadata);
+    }
+    let len = le_word(prefix, 16);
+    if len > usize::MAX as u64
+        || len < CHUNKED_PREFIX_BYTES as u64
+        || len > MAX_HEADER_BYTES
+        || len > file_size as u64
+    {
+        return Err(MpiProtocolKernelError::InvalidChunkedMetadata);
+    }
+    Ok(len as usize)
+}
+
+/// Checks the identity, header length and file size words of a full chunked
+/// header and returns its `(type_code, width)` words.
+pub fn chunked_parse_scalar_header(
+    bytes: &[u8],
+    file_size: usize,
+) -> Result<(u64, u64), MpiProtocolKernelError> {
+    if bytes.len() < CHUNKED_PREFIX_BYTES
+        || le_word(bytes, 0) != u64::from_le_bytes(CHUNKED_MAGIC)
+        || le_word(bytes, 8) != CHUNKED_VERSION
+        || le_word(bytes, 16) != bytes.len() as u64
+        || le_word(bytes, 24) != file_size as u64
+    {
+        return Err(MpiProtocolKernelError::InvalidChunkedMetadata);
+    }
+    let type_code = le_word(bytes, 32);
+    let width = le_word(bytes, 40);
+    if type_code > usize::MAX as u64 || width > usize::MAX as u64 {
+        return Err(MpiProtocolKernelError::InvalidChunkedMetadata);
+    }
+    Ok((type_code, width))
+}
+
+/// Reads the spatial, extra and grid ranks. The caller decodes the scalar type
+/// first, so a retired type wins over a rank above the limit.
+pub fn chunked_parse_ranks(bytes: &[u8]) -> Result<(usize, usize, usize), MpiProtocolKernelError> {
+    if bytes.len() < CHUNKED_PREFIX_BYTES {
+        return Err(MpiProtocolKernelError::InvalidChunkedMetadata);
+    }
+    let n = le_word(bytes, 48);
+    let e = le_word(bytes, 56);
+    let m = le_word(bytes, 64);
+    let limit = MAX_PROTOCOL_RANK as u64;
+    if n > limit || e > limit || m > limit {
+        return Err(MpiProtocolKernelError::InvalidChunkedMetadata);
+    }
+    Ok((n as usize, e as usize, m as usize))
+}
+
+/// The dataset shape, process grid, decomposition and permutation rules, and
+/// a grid product equal to the communicator size.
+fn chunked_layout_valid(
+    global: &[usize],
+    extra: &[usize],
+    grid: &[usize],
+    decomp: &[usize],
+    perm: &[usize],
+    ranks: usize,
+) -> bool {
+    let n = global.len();
+    let m = grid.len();
+    if n == 0 || n > MAX_PROTOCOL_RANK || extra.len() > MAX_PROTOCOL_RANK - n || m == 0 || m > n {
+        return false;
+    }
+    if decomp.len() != m || perm.len() != n || has_zero_usize(global) || has_zero_usize(grid) {
+        return false;
+    }
+    match checked_product(1, grid) {
+        Some(product) => {
+            product == ranks && axes_distinct_in_range(decomp, n) && axes_distinct_in_range(perm, n)
+        }
+        None => false,
+    }
+}
+
+/// Twelve fixed words, the shape, grid and axis words, and one record of
+/// coordinates, ranges, count and offset per rank, at most 1 MiB.
+// Callers keep `n, e, m <= 1024`, so only the rank records can overflow.
+// Pinned Aeneas does not model `?` on `Option`.
+#[allow(clippy::question_mark)]
+fn chunked_header_len(n: usize, e: usize, m: usize, ranks: usize) -> Option<usize> {
+    let records = match ranks.checked_mul(m + 2 * n + 2) {
+        Some(records) => records,
+        None => return None,
+    };
+    let words = match (12 + 2 * n + e + 2 * m).checked_add(records) {
+        Some(words) => words,
+        None => return None,
+    };
+    let len = match words.checked_mul(8) {
+        Some(len) => len,
+        None => return None,
+    };
+    if len as u64 > MAX_HEADER_BYTES {
+        return None;
+    }
+    Some(len)
+}
+
+/// The payload end, within `i64`. The global product is checked before a zero
+/// extra extent can hide its overflow.
+// Pinned Aeneas does not model `?` on `Option`.
+#[allow(clippy::question_mark)]
+fn chunked_payload_end(
+    header_len: usize,
+    global: &[usize],
+    extra: &[usize],
+    width: usize,
+) -> Option<usize> {
+    let global_elements = match checked_product(1, global) {
+        Some(elements) => elements,
+        None => return None,
+    };
+    let extra_elements = match product_zero_first_usize(extra) {
+        Some(elements) => elements,
+        None => return None,
+    };
+    let total = match global_elements.checked_mul(extra_elements) {
+        Some(total) => total,
+        None => return None,
+    };
+    let total = match total.checked_mul(width) {
+        Some(total) => total,
+        None => return None,
+    };
+    let end = match header_len.checked_add(total) {
+        Some(end) => end,
+        None => return None,
+    };
+    if end as u64 > i64::MAX as u64 {
+        return None;
+    }
+    Some(end)
+}
+
+/// Validates the layout and sizes the header and payload. The caller compares
+/// the grid with the communicator's Cartesian layout: equal products do not
+/// imply equal grids.
+#[allow(clippy::too_many_arguments)]
+pub fn chunked_header_geometry(
+    global: &[usize],
+    extra: &[usize],
+    grid: &[usize],
+    decomp: &[usize],
+    perm: &[usize],
+    ranks: usize,
+    width: usize,
+) -> Result<ChunkedHeaderGeometry, MpiProtocolKernelError> {
+    if !chunked_layout_valid(global, extra, grid, decomp, perm, ranks) {
+        return Err(MpiProtocolKernelError::InvalidChunkedMetadata);
+    }
+    let header_len = match chunked_header_len(global.len(), extra.len(), grid.len(), ranks) {
+        Some(len) => len,
+        None => return Err(MpiProtocolKernelError::InvalidChunkedMetadata),
+    };
+    match chunked_payload_end(header_len, global, extra, width) {
+        Some(end) => Ok(ChunkedHeaderGeometry { header_len, end }),
+        None => Err(MpiProtocolKernelError::InvalidChunkedMetadata),
+    }
+}
+
+/// The next rank's payload offset.
+pub fn chunked_rank_step(
+    offset: usize,
+    count: usize,
+    width: usize,
+) -> Result<usize, MpiProtocolKernelError> {
+    let bytes = count
+        .checked_mul(width)
+        .ok_or(MpiProtocolKernelError::InvalidChunkedMetadata)?;
+    offset
+        .checked_add(bytes)
+        .ok_or(MpiProtocolKernelError::InvalidChunkedMetadata)
+}
+
+/// The raw payload bytes, then its end, start and end against `i64`.
+pub fn raw_payload_bounds(
+    global_elements: usize,
+    extra_elements: usize,
+    width: usize,
+    byte_offset: u64,
+) -> Result<RawPayloadBounds, MpiProtocolKernelError> {
+    let payload = match (global_elements as u64).checked_mul(extra_elements as u64) {
+        Some(elements) => match elements.checked_mul(width as u64) {
+            Some(payload) => payload,
+            None => return Err(MpiProtocolKernelError::RawGlobalPayload),
+        },
+        None => return Err(MpiProtocolKernelError::RawGlobalPayload),
+    };
+    let end = match byte_offset.checked_add(payload) {
+        Some(end) => end,
+        None => return Err(MpiProtocolKernelError::RawPayloadEnd),
+    };
+    if byte_offset > i64::MAX as u64 {
+        return Err(MpiProtocolKernelError::RawOffset);
+    }
+    if end > i64::MAX as u64 {
+        return Err(MpiProtocolKernelError::RawPayloadEnd);
+    }
+    Ok(RawPayloadBounds {
+        offset: byte_offset as i64,
+        end,
+    })
+}
+
+pub fn raw_file_size_sufficient(file_size: i64, end: u64) -> bool {
+    file_size >= 0 && file_size as u64 >= end
+}
+
+/// The width of one real component: half of a complex scalar.
+pub fn raw_component_width(type_code: u64, width: usize) -> Result<usize, MpiProtocolKernelError> {
+    if width == 0 {
+        return Err(MpiProtocolKernelError::InvalidComponentWidth);
+    }
+    if type_code == 11 || type_code == 12 {
+        if !width.is_multiple_of(2) {
+            return Err(MpiProtocolKernelError::InvalidComponentWidth);
+        }
+        return Ok(width / 2);
+    }
+    Ok(width)
+}
+
+// Callers keep `start + 4 <= bytes.len()`. Constant offsets with the last byte
+// read first let the optimizer drop the other bounds checks.
+fn reverse4(bytes: &mut [u8], start: usize) {
+    let b3 = bytes[start + 3];
+    let b0 = bytes[start];
+    let b1 = bytes[start + 1];
+    let b2 = bytes[start + 2];
+    bytes[start + 3] = b0;
+    bytes[start] = b3;
+    bytes[start + 1] = b2;
+    bytes[start + 2] = b1;
+}
+
+// Callers keep `start + 8 <= bytes.len()`; the last byte goes first, as in
+// `reverse4`.
+fn reverse8(bytes: &mut [u8], start: usize) {
+    let b7 = bytes[start + 7];
+    let b0 = bytes[start];
+    let b1 = bytes[start + 1];
+    let b2 = bytes[start + 2];
+    let b3 = bytes[start + 3];
+    let b4 = bytes[start + 4];
+    let b5 = bytes[start + 5];
+    let b6 = bytes[start + 6];
+    bytes[start + 7] = b0;
+    bytes[start] = b7;
+    bytes[start + 1] = b6;
+    bytes[start + 2] = b5;
+    bytes[start + 3] = b4;
+    bytes[start + 4] = b3;
+    bytes[start + 5] = b2;
+    bytes[start + 6] = b1;
+}
+
+// Callers keep `bytes.len()` a multiple of 4.
+fn reverse_chunks4(bytes: &mut [u8]) {
+    let mut start = 0;
+    while start < bytes.len() {
+        reverse4(bytes, start);
+        start += 4;
+    }
+}
+
+// Callers keep `bytes.len()` a multiple of 8.
+fn reverse_chunks8(bytes: &mut [u8]) {
+    let mut start = 0;
+    while start < bytes.len() {
+        reverse8(bytes, start);
+        start += 8;
+    }
+}
+
+// Callers keep `0 < width` and `bytes.len()` a multiple of `width`.
+fn reverse_chunks(bytes: &mut [u8], width: usize) {
+    let mut start = 0;
+    while start < bytes.len() {
+        reverse_one_chunk(bytes, start, width);
+        start += width;
+    }
+}
+
+/// Reverses the bytes of each `component_width` chunk. Leaves `bytes` unchanged
+/// on error.
+pub fn swap_component_endianness(
+    bytes: &mut [u8],
+    component_width: usize,
+) -> Result<(), MpiProtocolKernelError> {
+    if component_width == 0 {
+        return Err(MpiProtocolKernelError::InvalidComponentWidth);
+    }
+    if !bytes.len().is_multiple_of(component_width) {
+        return Err(MpiProtocolKernelError::LengthNotMultiple);
+    }
+    // Every `f32` and `f64` component, real or complex, takes a fixed-width path.
+    if component_width == 8 {
+        reverse_chunks8(bytes);
+    } else if component_width == 4 {
+        reverse_chunks4(bytes);
+    } else {
+        reverse_chunks(bytes, component_width);
+    }
+    Ok(())
 }

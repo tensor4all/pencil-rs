@@ -15,6 +15,7 @@ import PencilSpec.Spec.CollectiveOperationContract
 import PencilSpec.Algorithm.ArrayLayout
 import PencilSpec.Algorithm.ArrayOps
 import PencilSpec.Algorithm.IoFormat
+import PencilSpec.Algorithm.IoChunkedRaw
 import PencilSpec.Algorithm.IoSession.NamedScan
 import PencilSpec.Algorithm.IoSession.Hdf5TreeWalk
 import PencilSpec.Algorithm.IoSession.Protocol
@@ -66,3 +67,4 @@ import PencilSpec.Impl.MpiProtocolKernel
 import PencilSpec.Impl.MpiProtocolKernelRefinement
 import PencilSpec.Impl.ArrayControlKernel
 import PencilSpec.Impl.ArrayControlKernelRefinement
+import PencilSpec.Impl.ChunkedRawRefinement

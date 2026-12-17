@@ -5,6 +5,7 @@ use crate::mpi_io::{
     create_subarray_datatype, descriptor_agreement, duplicate_comm, finish_resources,
     mpi_preparation_error, open_guarded, path_cstring, read_payload, read_payload_error,
 };
+use crate::mpi_protocol_kernel::{self, MpiProtocolKernelError};
 use crate::options::{InfoGuard, RawByteOrder, RawReadOptions, agree_options};
 use crate::{IoError, OP_READ_RAW_MPI, ffi};
 use mpi::traits::Communicator;
@@ -87,24 +88,19 @@ fn read_raw_inner<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
             T::WIDTH,
         )?;
         let path = path_cstring(path.as_ref())?;
-        let payload = (element_count(global)? as u64)
-            .checked_mul(element_count(extra)? as u64)
-            .and_then(|n| n.checked_mul(T::WIDTH as u64))
-            .ok_or(IoError::SizeLimit {
-                what: "raw global payload",
-            })?;
-        let end = options
-            .offset
-            .checked_add(payload)
-            .ok_or(IoError::SizeLimit {
-                what: "raw payload end",
-            })?;
-        let offset = ffi::MPI_Offset::try_from(options.offset)
-            .map_err(|_| IoError::SizeLimit { what: "raw offset" })?;
-        ffi::MPI_Offset::try_from(end).map_err(|_| IoError::SizeLimit {
-            what: "raw payload end",
-        })?;
-        Ok::<_, IoError>((path, layout, offset, end, local_bytes))
+        let what = match mpi_protocol_kernel::raw_payload_bounds(
+            element_count(global)?,
+            element_count(extra)?,
+            T::WIDTH,
+            options.offset,
+        ) {
+            Ok(bounds) => return Ok((path, layout, bounds.offset, bounds.end, local_bytes)),
+            Err(MpiProtocolKernelError::RawGlobalPayload) => "raw global payload",
+            Err(MpiProtocolKernelError::RawPayloadEnd) => "raw payload end",
+            Err(MpiProtocolKernelError::RawOffset) => "raw offset",
+            Err(_) => unreachable!("the raw payload bounds report only their three limits"),
+        };
+        Err(IoError::SizeLimit { what })
     })();
     if let Err(agreement) =
         agree_mpi_preparation(comm, preparation.as_ref().err(), "raw preparation")
@@ -129,7 +125,7 @@ fn read_raw_inner<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
                 operation: "MPI_File_get_size",
                 code,
             })?;
-            if !u64::try_from(size).is_ok_and(|n| n >= end) {
+            if !mpi_protocol_kernel::raw_file_size_sufficient(size, end) {
                 return Err(IoError::InvalidFile {
                     reason: "truncated raw payload",
                 });
@@ -170,14 +166,12 @@ fn read_raw_inner<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
         // Existing v1 decoding is little endian, not native endian. Reverse each
         // real component independently; never reverse a whole complex number.
         if options.endian.effective() == RawByteOrder::Big {
-            let width = if matches!(T::CODE, 11 | 12) {
-                T::WIDTH / 2
-            } else {
-                T::WIDTH
+            let Ok(width) = mpi_protocol_kernel::raw_component_width(T::CODE, T::WIDTH) else {
+                unreachable!("every scalar width is positive and a complex width is even")
             };
-            for component in staging.chunks_exact_mut(width) {
-                component.reverse();
-            }
+            let Ok(()) = mpi_protocol_kernel::swap_component_endianness(&mut staging, width) else {
+                unreachable!("the staging length is a multiple of the scalar width")
+            };
         }
         let plan_result = prepare_physical_decode(&view, &staging);
         if let Err(e) = agree_phase(comm, plan_result.is_ok(), "raw physical values") {
