@@ -141,6 +141,14 @@ noncomputable def globalTransform (p : Plan N) (d : ApiDir) (x : Field N) (g : C
 
 /-! ## Requests and legal distributed routes -/
 
+/-- Rust's preflight errors read as follows. `unsupported` is `MpiFftError::Unsupported`
+from `run.validate`; the Spec's static in-place gate has no Rust error because such a call
+does not typecheck. `workspaceMismatch` is
+`FftError::WorkspaceMismatch` from the owner check or a missing intermediate.
+`invalidCarrierState` is `MpiFftError::InvalidCarrierState`; `.active dir` means the carrier
+state and its active layout are both the `dir` endpoint. `otherPreflight` covers
+`PreparationFailed`, `CollectiveDescriptorMismatch`, a peer's `CollectivePreconditionFailed`,
+the layout, extra-shape and buffer-length errors, and array errors. -/
 inductive Error where
   | invalidDimensions | zeroGlobalExtent | invalidInputLayout | invalidAxes | invalidShape
   | invalidKinds | unsupported | workspaceMismatch | invalidCarrierState | invalidSpectrum
@@ -345,8 +353,9 @@ def OwnershipContract (run : Run) (x : Member α) (ws : Workspace) : Prop :=
 
 /-- The same-type carrier stores its current payload in `dst`; `src` is an
 immutable out-of-place input. Plan identity is fixed by the run parameter.
-`descriptorReady = false` is a failed descriptor re-agreement, which `begin_run`
-reports as `otherPreflight` before the run options and the resource checks.
+`descriptorReady = false` is any failure of `begin_run`'s `agree_execution_descriptor_ref`:
+a header or descriptor-word mismatch, or a failed readiness agreement. It is agreed, so every
+rank reports `otherPreflight` before the run options and the resource checks.
 In-place execution of other plans does not typecheck, so that gate comes first. -/
 def resourceError (run : Run) (sameType : Bool) (x : Member α) (ws : Workspace)
     (structural : Option Error := none) (descriptorReady : Bool := true) : Option Error := by
