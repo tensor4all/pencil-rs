@@ -8,19 +8,17 @@ use crate::mpi_io::{
     agree_phase, checked_local_byte_count, descriptor_agreement, duplicate_comm, finish_resources,
     mpi_preparation_error, open_guarded, path_cstring, root_read_broadcast, write_root_bytes,
 };
-use crate::options::{InfoGuard, agree_options};
-use crate::{
-    DatasetInfo, IoElement, IoError, MAX_HEADER_BYTES, MAX_PROTOCOL_RANK, MpiIoMode, MpiIoOptions,
-    ScalarType, ffi,
+use crate::mpi_protocol_kernel::{
+    CHUNKED_MAGIC, CHUNKED_PREFIX_BYTES, CHUNKED_VERSION, chunked_header_geometry,
+    chunked_parse_ranks, chunked_parse_scalar_header, chunked_rank_step, chunked_validate_prefix,
 };
+use crate::options::{InfoGuard, agree_options};
+use crate::{DatasetInfo, IoElement, IoError, MpiIoMode, MpiIoOptions, ScalarType, ffi};
 use mpi::{topology::CartesianCommunicator, traits::*};
 use pencil_array::{PencilArrayView, PencilArrayViewMut, partition_range};
 use std::path::Path;
 
-const MAGIC: &[u8; 8] = b"PNCHUNK4";
-const VERSION: u64 = 4;
 const NAMESPACE: u64 = 0x504e43484e4b0003;
-const PREFIX: usize = 96;
 fn invalid() -> IoError {
     IoError::InvalidFile {
         reason: "invalid chunked metadata or writer layout mismatch (repartition unsupported)",
@@ -55,7 +53,7 @@ fn prepared<T>(c: &CartesianCommunicator, r: Result<T, IoError>) -> Result<T, Io
 }
 // The common two five-u64 reductions are always first, on the original comm.
 fn entry(c: &CartesianCommunicator, op: u64) -> Result<(), IoError> {
-    let h = [NAMESPACE, op, VERSION, 0, 1];
+    let h = [NAMESPACE, op, CHUNKED_VERSION, 0, 1];
     crate::options::agree_values(c, &h)
 }
 
@@ -78,19 +76,9 @@ fn header(
     perm: &[usize],
 ) -> Result<Header, IoError> {
     let (n, e, m, ranks) = (global.len(), extra.len(), grid.len(), c.size() as usize);
-    if n == 0
-        || n > MAX_PROTOCOL_RANK
-        || n.checked_add(e).ok_or_else(invalid)? > MAX_PROTOCOL_RANK
-        || m == 0
-        || m > n
-        || decomp.len() != m
-        || perm.len() != n
-        || global.contains(&0)
-        || grid.contains(&0)
-        || product(grid)? != ranks
-    {
-        return Err(invalid());
-    }
+    let geometry = chunked_header_geometry(global, extra, grid, decomp, perm, ranks, typ.width())
+        .map_err(|_| invalid())?;
+    let (len, end) = (geometry.header_len, geometry.end);
     let layout = c.get_layout();
     if layout
         .dims
@@ -100,38 +88,11 @@ fn header(
     {
         return Err(invalid());
     }
-    for axes in [decomp, perm] {
-        for (i, &a) in axes.iter().enumerate() {
-            if a >= n || axes[..i].contains(&a) {
-                return Err(invalid());
-            }
-        }
-    }
-    let record = m
-        .checked_add(n.checked_mul(2).ok_or_else(invalid)?)
-        .and_then(|x| x.checked_add(2))
-        .ok_or_else(invalid)?;
-    let words = 12usize
-        .checked_add(n * 2)
-        .and_then(|x| x.checked_add(e))
-        .and_then(|x| x.checked_add(m * 2))
-        .and_then(|x| x.checked_add(ranks.checked_mul(record)?))
-        .ok_or_else(invalid)?;
-    let len = words.checked_mul(8).ok_or_else(invalid)?;
-    if len > MAX_HEADER_BYTES {
-        return Err(invalid());
-    }
-    let total = product(global)?
-        .checked_mul(product(extra)?)
-        .and_then(|x| x.checked_mul(typ.width()))
-        .ok_or_else(invalid)?;
-    let end = len.checked_add(total).ok_or_else(invalid)?;
-    i64::try_from(end).map_err(|_| invalid())?;
     let mut b = buffer(len)?;
     b.clear();
-    b.extend_from_slice(MAGIC);
+    b.extend_from_slice(&CHUNKED_MAGIC);
     for v in [
-        VERSION as usize,
+        CHUNKED_VERSION as usize,
         len,
         end,
         typ.code() as usize,
@@ -178,9 +139,7 @@ fn header(
         put(&mut b, offset);
         counts.push(count);
         offsets.push(offset);
-        offset = offset
-            .checked_add(count.checked_mul(typ.width()).ok_or_else(invalid)?)
-            .ok_or_else(invalid)?;
+        offset = chunked_rank_step(offset, count, typ.width()).map_err(|_| invalid())?;
     }
     if offset != end || b.len() != len {
         return Err(invalid());
@@ -204,15 +163,7 @@ fn header(
     })
 }
 fn parse(c: &CartesianCommunicator, b: &[u8], size: usize) -> Result<Header, IoError> {
-    if b.len() < PREFIX
-        || &b[..8] != MAGIC
-        || word(b, 1)? != VERSION as usize
-        || word(b, 2)? != b.len()
-        || word(b, 3)? != size
-    {
-        return Err(invalid());
-    }
-    let (type_code, width) = (word(b, 4)? as u64, word(b, 5)? as u64);
+    let (type_code, width) = chunked_parse_scalar_header(b, size).map_err(|_| invalid())?;
     let typ = ScalarType::decode(type_code, width).ok_or_else(|| {
         if crate::format::is_retired_scalar_code(type_code) {
             IoError::UnsupportedScalar { code: type_code }
@@ -220,10 +171,7 @@ fn parse(c: &CartesianCommunicator, b: &[u8], size: usize) -> Result<Header, IoE
             invalid()
         }
     })?;
-    let (n, e, m) = (word(b, 6)?, word(b, 7)?, word(b, 8)?);
-    if n > MAX_PROTOCOL_RANK || e > MAX_PROTOCOL_RANK || m > MAX_PROTOCOL_RANK {
-        return Err(invalid());
-    }
+    let (n, e, m) = chunked_parse_ranks(b).map_err(|_| invalid())?;
     let mut pos = 12;
     let mut take = |len| -> Result<Vec<usize>, IoError> {
         let v = (pos..pos + len).map(|i| word(b, i)).collect();
@@ -254,20 +202,10 @@ fn scan(c: &CartesianCommunicator, f: ffi::MPI_File) -> Result<Header, IoError> 
             .map_err(|_| invalid())
             .and_then(|x| usize::try_from(x).map_err(|_| invalid())),
     )?;
-    let prefix = metadata(c, f, 0, PREFIX)?;
+    let prefix = metadata(c, f, 0, CHUNKED_PREFIX_BYTES)?;
     let len = prepared(
         c,
-        (|| {
-            let n = word(&prefix, 2)?;
-            if &prefix[..8] != MAGIC
-                || word(&prefix, 1)? != VERSION as usize
-                || !(PREFIX..=MAX_HEADER_BYTES).contains(&n)
-                || n > size
-            {
-                return Err(invalid());
-            }
-            Ok(n)
-        })(),
+        chunked_validate_prefix(&prefix, size).map_err(|_| invalid()),
     )?;
     let b = metadata(c, f, 0, len)?;
     prepared(c, parse(c, &b, size))
@@ -514,7 +452,7 @@ pub(crate) mod tests {
             let calls = ffi::AT_CALLS.with(|x| x.get());
             assert_eq!(&calls[..4], &[0, 0, 2, 0]);
             let expected = if c.rank() == 0 {
-                PREFIX + word(&std::fs::read(&path).unwrap(), 2).unwrap()
+                CHUNKED_PREFIX_BYTES + word(&std::fs::read(&path).unwrap(), 2).unwrap()
             } else {
                 0
             };

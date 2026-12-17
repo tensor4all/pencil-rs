@@ -152,6 +152,7 @@ A single in-place panic describes local poisoning only. It need not return.
 | [`lean/PencilSpec/Algorithm/ArrayLayout.lean`](lean/PencilSpec/Algorithm/ArrayLayout.lean) | Floor-rule partitioning (`floorPartition1D`, `Balanced`, `PublicFloorRule`), column-major offsets (`PublicColMajorContract`), route conservation |
 | [`lean/PencilSpec/Algorithm/ArrayOps.lean`](lean/PencilSpec/Algorithm/ArrayOps.lean) | Pointwise strides and validation, the local grid odometer, `ManyPencilArray` write guards, and scaled and streaming norms |
 | [`lean/PencilSpec/Algorithm/IoFormat.lean`](lean/PencilSpec/Algorithm/IoFormat.lean) | Logical packing, physical decoding, MPI byte placement, scalar classification, HDF5 metadata agreement and collection preflight |
+| [`lean/PencilSpec/Algorithm/IoChunkedRaw.lean`](lean/PencilSpec/Algorithm/IoChunkedRaw.lean) | Chunked MPI (`PNCHUNK4`) header size, rank counts and offsets, the scan and read model refining `ChunkedFileContract` and `ChunkedReadContract`, and raw MPI bounds, big-endian component reversal and decoding refining `RawReadContract` |
 | [`lean/PencilSpec/Algorithm/IoSession/NamedScan.lean`](lean/PencilSpec/Algorithm/IoSession/NamedScan.lean) | Named MPI record acceptance, bounded container scan, catalog encoding and the broadcast scan trace |
 | [`lean/PencilSpec/Algorithm/IoSession/Hdf5TreeWalk.lean`](lean/PencilSpec/Algorithm/IoSession/Hdf5TreeWalk.lean) | HDF5 path checks, leaf metadata reads, and the depth-first tree walk with its identity set and limits |
 | [`lean/PencilSpec/Algorithm/IoSession/Protocol.lean`](lean/PencilSpec/Algorithm/IoSession/Protocol.lean) | Session opening, entry gates, operation exits and the in-flight call machine refining `Spec.IoSession` |
@@ -229,6 +230,19 @@ empty-rank bounds, permutation limits, scalar table lookups, v4 retirement,
 named retired widths, collection ordering, limit scope and below-limit
 acceptance. A separate theorem rejects empty collections before key checks.
 This module adds no Spec-only checks.
+
+`Algorithm.IoChunkedRaw` models `chunked.rs` and `raw.rs`.
+`chunked_offsets_disjoint_and_cover` shows that, over a bijective rank map onto
+the Cartesian grid, the rank intervals start after the header, are pairwise
+disjoint, hold `global.prod * extra.prod` elements and end at the payload end.
+`chunkedLayoutWords_inj` shows that equal header words mean an equal layout and
+commit word, so `chunked_scan_and_read_refines_spec` can derive the chunked file
+and read contracts from the byte comparisons in `scan` and `read_inner`. The scan
+model takes the framing checks and the stored layout as inputs and assumes a
+supported scalar type equal to the reader's. `rawRead_refines_spec` decodes each
+logical element from the file bytes, reversing each component of a big-endian
+file. It reads the whole logical payload and assumes a faithful MPI subarray
+transfer of each rank's part.
 
 ### I/O session refinements
 
@@ -433,10 +447,11 @@ and includes the second call after a mixed header rejection.
 | [`lean/PencilSpec/Impl/TransposeKernelRefinement.lean`](lean/PencilSpec/Impl/TransposeKernelRefinement.lean) | Panic-freedom, exact `Ok` values and `Err` variants, and mutable-slice post-states of the transpose kernels, refined into permutation bijectivity, `Algorithm.TransposeDistributed.Region` (`inter`, `size`), `Spec.IoPersistence.ZeroFirstCheckedProductSpec`, `Algorithm.RegionWalk` (`regionWalk`, `advanceOuter`, `Preflight`) and `Algorithm.Transpose` (`Layout.off`, `localIndex`) |
 | [`lean/PencilSpec/Impl/SpatialRemapKernel.lean`](lean/PencilSpec/Impl/SpatialRemapKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-array/src/spatial_remap_kernel.rs`](../crates/pencil-array/src/spatial_remap_kernel.rs) (`sign_word`, `decode_local_logical`, `decode_global_coordinate`, `local_source_offset`, `prefix_displacements`, `validate_partition_layout`, `validate_payload_layout`, `fill_scaled_payload_layout`); guarded against drift by [`SpatialRemapKernel.sha256`](lean/PencilSpec/Impl/SpatialRemapKernel.sha256) |
 | [`lean/PencilSpec/Impl/SpatialRemapKernelRefinement.lean`](lean/PencilSpec/Impl/SpatialRemapKernelRefinement.lean) | Panic-freedom on 32- and 64-bit `usize`, exact `Ok` values, `Err` variants and mutable-slice post-states of the spatial remap kernels, refined into `Algorithm.ArrayLayout` (`colMajorDecode`, `colMajorOffset`), `Algorithm.Transpose.Layout.off` and `Algorithm.SpatialRemap.SpatialRemapRouting.ValidPartition` for the request and scaled payload partitions |
-| [`lean/PencilSpec/Impl/MpiProtocolKernel.lean`](lean/PencilSpec/Impl/MpiProtocolKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-io/src/mpi_protocol_kernel.rs`](../crates/pencil-io/src/mpi_protocol_kernel.rs) (little-endian `u64` codecs, named MPI report and container headers, MPI v1 prefix, length, tail and subarray-limit checks, named record layout, header parse and acceptance, collection global payload limits); guarded by [`MpiProtocolKernel.sha256`](lean/PencilSpec/Impl/MpiProtocolKernel.sha256) |
+| [`lean/PencilSpec/Impl/MpiProtocolKernel.lean`](lean/PencilSpec/Impl/MpiProtocolKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-io/src/mpi_protocol_kernel.rs`](../crates/pencil-io/src/mpi_protocol_kernel.rs) (little-endian `u64` codecs, named MPI report and container headers, MPI v1 prefix, length, tail and subarray-limit checks, named record layout, header parse and acceptance, collection global payload limits, chunked MPI prefix, header and rank words, header geometry and rank step, raw MPI payload bounds, file size, component width and big-endian swap); guarded by [`MpiProtocolKernel.sha256`](lean/PencilSpec/Impl/MpiProtocolKernel.sha256) |
 | [`lean/PencilSpec/Impl/MpiProtocolKernelRefinement.lean`](lean/PencilSpec/Impl/MpiProtocolKernelRefinement.lean) | Panic-freedom on 32- and 64-bit `usize` and exact results of the MPI protocol kernel: `u64` and report round trips, the named container header, the MPI v1 header checks against `Spec.IoPersistence.MpiFileContract`, the subarray limits as the guards of `Algorithm.IoFormat.buildMpiLayout`, the named record rules against `Algorithm.IoSession.NamedScan` (`recordLayout`, `validHeader`, the `scanRoot_terminates` progress bound, and `checkRecord`/`acceptRecord` on 64-bit `usize`; the exact 32-bit behaviour is in `check_named_record_spec`) with the scalar bridge to `FormatKernelRefinement.scalar_tables_refines_public`, and the collection payload limits over `Algorithm.IoFormat.checkedPrefix` |
 | [`lean/PencilSpec/Impl/ArrayControlKernel.lean`](lean/PencilSpec/Impl/ArrayControlKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-array/src/array_control_kernel.rs`](../crates/pencil-array/src/array_control_kernel.rs) (topology grid, coordinate and axis validation, non-finite flag merge and sum resolution); guarded by [`ArrayControlKernel.sha256`](lean/PencilSpec/Impl/ArrayControlKernel.sha256) |
 | [`lean/PencilSpec/Impl/ArrayControlKernelRefinement.lean`](lean/PencilSpec/Impl/ArrayControlKernelRefinement.lean) | Panic-freedom on 32- and 64-bit `usize`, exact results and unchanged output slices on every error, `validate_grid`'s error precedence composed with `LayoutKernel.checked_product` (the extent-conversion overflow is unreachable), first-axis coordinate errors with in-box outputs, the flag merge as a monoid refining `ArrayOps.NonFiniteFlags`/`reduceFlags`, and the sum outcome refining `Algorithm.FloatCollectives.sumComponentResolve` |
+| [`lean/PencilSpec/Impl/ChunkedRawRefinement.lean`](lean/PencilSpec/Impl/ChunkedRawRefinement.lean) | Panic-freedom on 32- and 64-bit `usize` and exact results of the chunked and raw MPI functions of the MPI protocol kernel: the `PNCHUNK4` prefix, header and rank words with the retired-scalar precedence of `chunked.rs::parse`, the header geometry against `Algorithm.IoChunkedRaw.chunkedHeaderBytes` and `chunked_offsets_disjoint_and_cover`, the rank step, the raw payload bounds with their exact error priority, the file size and component width checks composed into `Spec.IoPersistence.RawReadContract`, and the big-endian swap against `Algorithm.IoChunkedRaw.reverseChunks` (errors leave the bytes unchanged) |
 
 ## Trust Boundaries and Unverified Assumptions
 
@@ -481,7 +496,10 @@ The following remain outside the formal proof boundary:
   rank bounds, extents, writer grid, reversed axes) is refined in
   `PencilSpec.Impl.SchemaKernelRefinement`; `mpi_protocol_kernel.rs` (wire words,
   MPI v1 and named MPI headers, named record acceptance, MPI subarray and
-  collection limits) is refined in `PencilSpec.Impl.MpiProtocolKernelRefinement`.
+  collection limits) is refined in `PencilSpec.Impl.MpiProtocolKernelRefinement`,
+  and its chunked and raw MPI checks in `PencilSpec.Impl.ChunkedRawRefinement`.
+  The chunked rank loop, the communicator's Cartesian layout comparison and the
+  `partition_range` calls stay in `chunked.rs`.
   The `pencil-io` wrappers that map
   kernel errors to `IoError`, and the MPI and HDF5 calls around them, remain
   covered by review and tests.
