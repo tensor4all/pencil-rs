@@ -12,6 +12,11 @@ BUILD_DIR=$(realpath -- .lake/build)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/pencil-layer-audit.XXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 
+# macOS has shasum instead of sha256sum; both print `<digest>  <path>`.
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi
+}
+
 new_case() {
   local dir="$tmp/$1"
   mkdir -p "$dir/.lake/build/lib/lean"
@@ -464,8 +469,10 @@ printf 'omitted_manifest_entry: rejected (Rust/Lean Aeneas extraction manifest m
 
 # 27a. A tampered manifest digest must be rejected.
 mock_repo=$(new_mock_repo tampered_manifest_entry)
-sed -i '1s/^[0-9a-f]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' \
-  "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.sha256"
+# No `sed -i` in this file: GNU and BSD sed disagree on its argument.
+sed '1s/^[0-9a-f]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' \
+  "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.sha256" > "$tmp/ScalarKernel.sha256"
+cp "$tmp/ScalarKernel.sha256" "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.sha256"
 expect_manifest_rejected tampered_manifest_entry "$mock_repo" 'Rust/Lean Aeneas extraction manifest mismatch'
 
 # 27b. An `Impl/*.sha256` that no registry row owns must be rejected.
@@ -479,11 +486,13 @@ expect_manifest_rejected orphan_manifest "$mock_repo" \
 mock_repo=$(new_mock_repo second_kernel)
 cp ../../crates/pencil-array/src/scalar_kernel.rs "$mock_repo/crates/pencil-array/src/ghost_kernel.rs"
 cp PencilSpec/Impl/ScalarKernel.lean "$mock_repo/spec/lean/PencilSpec/Impl/GhostKernel.lean"
-(cd "$mock_repo" && sha256sum crates/pencil-array/src/ghost_kernel.rs spec/lean/PencilSpec/Impl/GhostKernel.lean \
+(cd "$mock_repo" && sha256 crates/pencil-array/src/ghost_kernel.rs spec/lean/PencilSpec/Impl/GhostKernel.lean \
   > spec/lean/PencilSpec/Impl/GhostKernel.sha256)
 printf 'ghost_kernel\tcrates/pencil-array/src/ghost_kernel.rs\n' >> "$mock_repo/spec/lean/aeneas_kernels.tsv"
-sed -i "s|^\( *\)- 'crates/pencil-array/src/scalar_kernel.rs'|&\n\1- 'crates/pencil-array/src/ghost_kernel.rs'|" \
-  "$mock_repo/.github/workflows/formal-spec.yml"
+awk '{ print } index($0, "- '\''crates/pencil-array/src/scalar_kernel.rs'\''") {
+  sub(/- .*/, "- '\''crates/pencil-array/src/ghost_kernel.rs'\''"); print }' \
+  "$mock_repo/.github/workflows/formal-spec.yml" > "$tmp/formal-spec.yml"
+cp "$tmp/formal-spec.yml" "$mock_repo/.github/workflows/formal-spec.yml"
 if ! "$mock_repo/spec/lean/check_aeneas_manifests.sh" >"$tmp/second_kernel.out" 2>&1; then
   printf 'two registered kernels were rejected:\n' >&2
   tail -30 "$tmp/second_kernel.out" >&2
@@ -502,8 +511,9 @@ expect_manifest_rejected deleted_row_and_manifest "$mock_repo" \
 
 # 27d. A registered file without the Aeneas banner must be rejected even when its manifest matches.
 mock_repo=$(new_mock_repo bannerless_registered)
-sed -i 1d "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.lean"
-(cd "$mock_repo" && sha256sum crates/pencil-array/src/scalar_kernel.rs spec/lean/PencilSpec/Impl/ScalarKernel.lean \
+sed 1d "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.lean" > "$tmp/ScalarKernel.lean"
+cp "$tmp/ScalarKernel.lean" "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.lean"
+(cd "$mock_repo" && sha256 crates/pencil-array/src/scalar_kernel.rs spec/lean/PencilSpec/Impl/ScalarKernel.lean \
   > spec/lean/PencilSpec/Impl/ScalarKernel.sha256)
 expect_manifest_rejected bannerless_registered "$mock_repo" \
   'spec/lean/PencilSpec/Impl/ScalarKernel.lean is registered for scalar_kernel but lacks the Aeneas banner'

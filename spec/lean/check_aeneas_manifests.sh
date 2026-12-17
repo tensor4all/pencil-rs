@@ -4,7 +4,7 @@ set -euo pipefail
 # Lean-free consistency check for the Aeneas kernels in spec/lean/aeneas_kernels.tsv.
 # In order:
 #   1. registry schema (aeneas_registry.py);
-#   2. per kernel, `sha256sum <rust_rel> <lean_rel>` equals <hash_rel> byte for byte;
+#   2. per kernel, the SHA-256 digests of <rust_rel> and <lean_rel> equal <hash_rel> byte for byte;
 #   3. every registered .lean starts with the Aeneas banner, every bannered
 #      .lean and every .sha256 under spec/lean/PencilSpec is registered;
 #   4. formal-spec.yml push and pull_request paths list every rust_rel.
@@ -20,18 +20,23 @@ fail() {
   exit 1
 }
 
+# macOS has shasum instead of sha256sum; both print `<digest>  <path>`.
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi
+}
+
 rows="$(python3 -B spec/lean/aeneas_registry.py rows)"
 
-declare -A registered=()
+# Newline-separated, not an associative array: macOS ships bash 3.2.
+registered=$'\n'
 while IFS=$'\t' read -r crate_name rust_rel _ lean_rel hash_rel; do
   for path in "$rust_rel" "$lean_rel" "$hash_rel"; do
     [[ -f "$path" ]] || fail "$crate_name: missing $path; run ./spec/lean/extract_aeneas.sh --target $crate_name"
   done
-  if ! cmp -s <(sha256sum "$rust_rel" "$lean_rel") "$hash_rel"; then
+  if ! cmp -s <(sha256 "$rust_rel" "$lean_rel") "$hash_rel"; then
     fail "Rust/Lean Aeneas extraction manifest mismatch in $hash_rel; re-run ./spec/lean/extract_aeneas.sh --target $crate_name"
   fi
-  registered[$lean_rel]=1
-  registered[$hash_rel]=1
+  registered+="$lean_rel"$'\n'"$hash_rel"$'\n'
 done <<<"$rows"
 
 while IFS=$'\t' read -r crate_name _ _ lean_rel _; do
@@ -45,9 +50,9 @@ while IFS= read -r -d '' path; do
             kind="Aeneas-generated file" ;;
     *) kind="manifest" ;;
   esac
-  [[ -n "${registered[$path]:-}" ]] || fail "unregistered $kind $path; add its kernel to spec/lean/aeneas_kernels.tsv"
+  [[ "$registered" == *$'\n'"$path"$'\n'* ]] || fail "unregistered $kind $path; add its kernel to spec/lean/aeneas_kernels.tsv"
 done < <(find spec/lean/PencilSpec \( -name '*.lean' -o -name '*.sha256' \) -print0)
 
 python3 -B spec/lean/aeneas_registry.py check-workflow
 
-echo "Aeneas manifests consistent: $(wc -l <<<"$rows") registered kernel(s)."
+echo "Aeneas manifests consistent: $(wc -l <<<"$rows" | tr -d ' ') registered kernel(s)."

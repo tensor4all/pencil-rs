@@ -86,3 +86,46 @@ jobs:
 
       - name: Build and audit Lean 4 proofs
         run: ./spec/lean/verify_lean.sh
+
+  # The verification scripts must run on macOS's own bash 3.2 and BSD tools (#384).
+  lean-proofs-macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      ELAN_VERSION: v4.5.0
+      ELAN_SHA256: 168e74a381e01c4d6d322f04dc72ab08fec416cbfb3aaa7805f209231f61acf6
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Cache Mathlib oleans
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/mathlib
+          key: mathlib-cache-${{ hashFiles('spec/lean/lake-manifest.json') }}
+          restore-keys: |
+            mathlib-cache-
+
+      - name: Install pinned elan and Lean toolchain
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/elan.tar.gz" \
+            "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-aarch64-apple-darwin.tar.gz"
+          echo "${ELAN_SHA256}  $RUNNER_TEMP/elan.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/elan-init"
+          tar -xzf "$RUNNER_TEMP/elan.tar.gz" -C "$RUNNER_TEMP/elan-init"
+          "$RUNNER_TEMP/elan-init/elan-init" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat spec/lean/lean-toolchain)"
+          (cd spec/lean && "$HOME/.elan/bin/lean" --version)
+
+      - name: Fetch Mathlib prebuilt cache
+        working-directory: spec/lean
+        run: lake exe cache get
+
+      - name: Build and audit Lean 4 proofs with the system shell and tools
+        run: |
+          # Drop Homebrew from PATH so bash, sed, awk and friends are the macOS ones.
+          export PATH="$HOME/.elan/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          bash -c '[[ "${BASH_VERSINFO[0]}" == 3 ]]' || { bash --version; exit 1; }
+          ./spec/lean/verify_lean.sh
