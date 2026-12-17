@@ -482,6 +482,25 @@ theorem invoke_rejects_poisoned (j : Job n α) (x : Fin n → Member α) (ws : F
     ∃ errors, j.invoke x ws = .rejected errors :=
   PencilSpec.Algorithm.FftCollectionProtocol.Model.invoke_rejects_poisoned j x ws op poisoned
 
+theorem invoke_descriptor_unready (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
+    (static : j.static = false) (bad : ¬ ∀ r, j.descriptorReady r = true) :
+    j.invoke x ws = .rejected fun _ => .otherPreflight :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Model.invoke_descriptor_unready j x ws static bad
+
+theorem invoke_descriptor_unready_contract (j : Job n α) (x : Fin n → Member α)
+    (ws : Fin n → Ws) (static : j.static = false) (bad : ¬ ∀ r, j.descriptorReady r = true)
+    (usable : ∀ r, (ws r).poisoned = false) :
+    ∃ errors, j.invoke x ws = .rejected errors ∧ ∀ r, errors r = .otherPreflight ∧
+      RunContract j.run j.kind (j.expected r) (.preflightErr (errors r)) (x r) (x r) (ws r).abs
+        (ws r).abs :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Model.invoke_descriptor_unready_contract j x ws static
+    bad usable
+
+theorem invoke_ready_rejection (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
+    (ready : ∀ r, j.descriptorReady r = true) (bad : ¬ ∀ r, j.pre x ws r = none) :
+    j.invoke x ws = .rejected fun r => (j.pre x ws r).getD .otherPreflight :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Model.invoke_ready_rejection j x ws ready bad
+
 theorem runValidate_uniform_after_begin [NeZero n] {calls : Fin n → RankCall}
     (coll : (calls 0).collection = true) (bounded : ∀ r, (calls r).Bounded)
     (wf : ∀ r, (calls r).WellFormed) (header : Agreed fun s => (calls s).headerWords)
@@ -538,6 +557,19 @@ theorem fftCollection_perRank_labelled_refines {l : Label n m} {a b : Machine n 
     (reach : (system s).Reachable a) (step : Move s l a b) :
     Simulates s l (view a) (view b) :=
   PencilSpec.Algorithm.FftCollectionProtocol.Safety.fftCollection_perRank_labelled_refines s reach step
+
+theorem executing_invoke_rejected_iff {b0 b : CBatch n m α} {k : ℕ} (h : k < m)
+    (reach : (system s).Reachable (.executing b0 b k)) (errors : Fin n → Error) :
+    (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work = .rejected errors ↔
+      (¬ ∀ r, s.reagreed ⟨k, h⟩ r = true) ∧ errors = fun _ => .otherPreflight :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Safety.executing_invoke_rejected_iff s h reach errors
+
+theorem executing_readiness_pinned {b0 b : CBatch n m α} {k : ℕ} (h : k < m)
+    (reach : (system s).Reachable (.executing b0 b k)) {l : Label n m} {t : Machine n m α}
+    (step : Move s l (.executing b0 b k) t) :
+    (¬ ∀ r, s.reagreed ⟨k, h⟩ r = true) ↔
+      t = .returned b (.rejected fun _ => .member k .otherPreflight) :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Safety.executing_readiness_pinned s h reach step
 
 theorem fftCollection_safety_and_progress :
     (∀ a, (system s).Reachable a → ¬ done a → (system s).Enabled a) ∧
@@ -662,6 +694,20 @@ theorem m_reagree_without_agreement :
       (view (.returned raced (.rejected fun r => if r = 1 then .member 1 .otherPreflight
         else .peerExecution 1))) :=
   PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_reagree_without_agreement
+
+theorem w_standalone_descriptor_preempts_resource :
+    (runner (n := 2) (α := ℕ)).Reachable (.idle (fun _ => member) fun _ => wrongOwnerWs) ∧
+    (inverseJob true false).invoke (fun _ => member) (fun _ => wrongOwnerWs) =
+      .rejected (fun _ => .otherPreflight) ∧
+    Contract (inverseJob true false) (fun _ => member) (fun _ => wrongOwnerWs)
+      ((inverseJob true false).invoke (fun _ => member) (fun _ => wrongOwnerWs)) ∧
+    (inverseJob true true).invoke (fun _ => member) (fun _ => wrongOwnerWs) =
+      .rejected (fun _ => .unsupported) ∧
+    (inverseJob false true).invoke (fun _ => member) (fun _ => wrongOwnerWs) =
+      .rejected (fun _ => .workspaceMismatch) ∧
+    (inverseJob false true).invoke (fun _ => member) (fun _ => ipWs) =
+      .rejected fun _ => .invalidCarrierState :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.w_standalone_descriptor_preempts_resource
 
 end Mutations
 end Fft

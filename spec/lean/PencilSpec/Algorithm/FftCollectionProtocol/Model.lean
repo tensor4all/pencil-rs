@@ -302,7 +302,7 @@ theorem entryAt_eq_entryError [NeZero n] {calls : Fin n → RankCall}
 
 /-! ## One single run
 
-`begin_run` (`unified.rs:1645-1660`) agrees the descriptor, validates the run
+`begin_run` (`unified.rs:1625-1640`) agrees the descriptor, validates the run
 options and agrees the local preflight. The route then walks its gates in lock
 step. A local stage error is deferred (`StageOutcome`, `unified.rs:1662-1742`):
 the failing rank skips its later local stages but still joins every transition.
@@ -441,7 +441,8 @@ def walk (f : Faults n α) (overlapped rejected : Bool) : ℕ → List Gate → 
     else walk f overlapped rejected (p + 1) gs a
 
 /-- One invocation. `structural` is a rank's layout, extent or buffer-length
-preflight failure, which the specification reports as `otherPreflight`. -/
+preflight failure, which the specification reports as `otherPreflight`.
+`descriptorReady` is a rank's allocation result in `collective_descriptor_ref`. -/
 structure Job (n : ℕ) (α : Type) where
   run : Run
   kind : Execution
@@ -449,6 +450,7 @@ structure Job (n : ℕ) (α : Type) where
   structural : Fin n → Option Error
   faults : Faults n α
   expected : Fin n → α
+  descriptorReady : Fin n → Bool := fun _ => true
 
 inductive Reply (n : ℕ) (α : Type) where
   | rejected (errors : Fin n → Error)
@@ -495,10 +497,15 @@ def halt (j : Job n α) : Halt n :=
   walk j.faults j.run.overlap (decide (j.kind = .complexToReal false)) 0
     (route j.kind j.transitions) .start
 
+/-- In-place execution of a plan that is not same-type does not typecheck. -/
+def static (j : Job n α) : Bool := j.run.inPlace && !(j.kind == .sameType)
+
 /-- `execute_into`, `execute_in_place` and `execute_real` (`same_type.rs:488-557`,
-`real.rs:672-703`). -/
+`real.rs:715-740`). `begin_run` (`unified.rs:1625-1640`) agrees the descriptor,
+whose readiness `collective_valid` agrees, before `run.validate` and the preflight. -/
 def invoke (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) : Reply n α :=
-  if ∀ r, j.pre x ws r = none then
+  if j.static = false ∧ ¬ ∀ r, j.descriptorReady r = true then .rejected fun _ => .otherPreflight
+  else if ∀ r, j.pre x ws r = none then
     match j.ipPanic with
     | some o => .unwound o
     | none => j.publish x ws j.halt
@@ -777,7 +784,7 @@ theorem resource_none {s : Option Error} (h : resourceError run sk x ws s = none
     s = none ∧ (run.inPlace = true → sk = true ∧ x.carrier = .active run.dir) ∧
       (run.overlap = true → run.inPlace = false) ∧ (run.inPlace = false → ws.inPlaceOnly = false) := by
   unfold resourceError at h
-  split_ifs at h with h1 h2 h3 h4 h5 h6 <;> try (exfalso; simp_all; done)
+  split_ifs at h with h1 h0 h2 h3 h4 h5 h6 <;> try (exfalso; simp_all; done)
   refine ⟨by simpa using h5, fun ip => ?_, fun ov => ?_, fun op => ?_⟩
   · simp only [ip, Bool.true_and, Bool.not_eq_eq_eq_not, Bool.not_true] at h1 h4
     exact ⟨by simpa using h1, by simpa using h4⟩
@@ -785,10 +792,15 @@ theorem resource_none {s : Option Error} (h : resourceError run sk x ws s = none
     simpa using (not_or.mp h2).1
   · simpa [op] using h6
 
-theorem resource_structural (e : Error) (h : resourceError run sk x ws none = none) :
-    resourceError run sk x ws (some e) = some e := by
-  unfold resourceError at h ⊢
-  split_ifs at h ⊢ <;> simp_all
+theorem resource_unready {s : Option Error} (static : (run.inPlace && !sk) = false) :
+    resourceError run sk x ws s false = some .otherPreflight := by
+  unfold resourceError
+  split_ifs <;> simp_all
+
+theorem resource_static {s : Option Error} (h : resourceError run sk x ws s = none) :
+    (run.inPlace && !sk) = false := by
+  unfold resourceError at h
+  split_ifs at h with h1 <;> simp_all
 
 theorem resource_some (e : Error) : resourceError run sk x ws (some e) ≠ none := by
   unfold resourceError
@@ -834,7 +846,8 @@ theorem invoke_contract [NeZero n] (j : Job n α) (x : Fin n → Member α) (ws 
     (usable : ∀ r, (ws r).poisoned = false) : Contract j x ws (j.invoke x ws) := by
   have st (r : Fin n) := Ws.abs_usable (usable r)
   unfold Job.invoke
-  split_ifs with ok
+  split_ifs with unready ok
+  · exact fun r => ⟨st r, .inr (resource_unready unready.1), rfl⟩
   · have err (r : Fin n) := (pre_passed j (ok r)).1
     have facts (r : Fin n) := resource_none (err r)
     generalize hp : j.ipPanic = po
@@ -885,11 +898,11 @@ theorem invoke_contract [NeZero n] (j : Job n α) (x : Fin n → Member α) (ws 
     simp only [pre_usable j x (usable r)]
     rcases structural r with hs | hs <;> rw [hs]
     · cases hr : resourceError j.run (j.kind == .sameType) (x r) (ws r).abs none with
-      | none => exact .inr (resource_structural _ hr)
+      | none => exact .inr (resource_unready (resource_static hr))
       | some e => exact .inl rfl
     · cases hr : resourceError j.run (j.kind == .sameType) (x r) (ws r).abs (some .otherPreflight) with
       | none => exact (resource_some _ hr).elim
-      | some e => exact .inr rfl
+      | some e => exact resource_structural_subsumed hr
 
 /-- Reusing an `unusable` workspace in place is a caller obligation: the in-place
 preflight (`same_type.rs:747-775`) never reads either intermediate. -/
@@ -906,11 +919,11 @@ theorem invoke_passed {j : Job n α} {x : Fin n → Member α} {ws : Fin n → W
     (h : ∀ errors, j.invoke x ws ≠ .rejected errors) : ∀ r, j.pre x ws r = none := by
   intro r
   by_contra bad
-  apply h (fun r => (j.pre x ws r).getD .otherPreflight)
-  unfold Job.invoke
-  split_ifs with all
-  · exact absurd (all r) bad
-  · rfl
+  unfold Job.invoke at h
+  split_ifs at h with unready all
+  · exact h _ rfl
+  · exact bad (all r)
+  · exact h _ rfl
 
 /-- Any call that passes its agreed preflight meets the contract. -/
 theorem passed_contract [NeZero n] {j : Job n α} {x : Fin n → Member α} {ws : Fin n → Ws}
@@ -926,11 +939,37 @@ theorem invoke_rejects_poisoned (j : Job n α) (x : Fin n → Member α) (ws : F
     ∃ errors, j.invoke x ws = .rejected errors := by
   have bad : j.pre x ws r ≠ none := by
     unfold Job.pre; split <;> simp [op, poisoned]
-  refine ⟨fun r => (j.pre x ws r).getD .otherPreflight, ?_⟩
   unfold Job.invoke
-  split_ifs with all
+  split_ifs with unready all
+  · exact ⟨_, rfl⟩
   · exact absurd (all r) bad
-  · rfl
+  · exact ⟨_, rfl⟩
+
+/-- A failed descriptor re-agreement on any rank rejects the run on every rank
+with `otherPreflight`, whatever the members, workspaces and structural checks. -/
+theorem invoke_descriptor_unready (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
+    (static : j.static = false) (bad : ¬ ∀ r, j.descriptorReady r = true) :
+    j.invoke x ws = .rejected fun _ => .otherPreflight := by
+  unfold Job.invoke
+  simp [static, bad]
+
+/-- The specification accepts that rejection ahead of every resource error. -/
+theorem invoke_descriptor_unready_contract (j : Job n α) (x : Fin n → Member α)
+    (ws : Fin n → Ws) (static : j.static = false) (bad : ¬ ∀ r, j.descriptorReady r = true)
+    (usable : ∀ r, (ws r).poisoned = false) :
+    ∃ errors, j.invoke x ws = .rejected errors ∧ ∀ r, errors r = .otherPreflight ∧
+      RunContract j.run j.kind (j.expected r) (.preflightErr (errors r)) (x r) (x r) (ws r).abs
+        (ws r).abs :=
+  ⟨_, invoke_descriptor_unready j x ws static bad, fun r =>
+    ⟨rfl, Ws.abs_usable (usable r), .inr (resource_unready static), rfl⟩⟩
+
+/-- With every descriptor ready, a rejected run reports each rank's own preflight
+error, not `otherPreflight`. -/
+theorem invoke_ready_rejection (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
+    (ready : ∀ r, j.descriptorReady r = true) (bad : ¬ ∀ r, j.pre x ws r = none) :
+    j.invoke x ws = .rejected fun r => (j.pre x ws r).getD .otherPreflight := by
+  unfold Job.invoke
+  simp [ready, bad]
 
 /-! ## The standalone call sequence -/
 
@@ -1002,7 +1041,7 @@ structure Setup (n m : ℕ) (α : Type) [NeZero n] where
   faults : Fin m → Faults n α
   expected : Fin n → Fin m → α
   /-- Whether a rank's allocation succeeds when member `k`'s inner `begin_run`
-  re-agrees the descriptor (`collective_descriptor_ref`, `distributed.rs:745-790`). -/
+  re-agrees the descriptor (`collective_descriptor_ref`, `distributed.rs:744-787`). -/
   reagreed : Fin m → Fin n → Bool
 
 namespace Setup
@@ -1021,7 +1060,8 @@ def spec : Collection n m α where
 
 /-- Member `k` runs the checked single call with the collection's shared workspace. -/
 def job (k : Fin m) : Job n α :=
-  ⟨s.run, s.kind k, s.transitions, fun r => s.checks r k, s.faults k, fun r => s.expected r k⟩
+  ⟨s.run, s.kind k, s.transitions, fun r => s.checks r k, s.faults k, fun r => s.expected r k,
+    s.reagreed k⟩
 
 def pre (b : CBatch n m α) (r : Fin n) (i : Fin m) : Option Error :=
   (s.job i).pre (b.column i) b.work r
@@ -1063,8 +1103,9 @@ inductive Label (n m : ℕ) where
 section Collection
 variable [NeZero n] (s : Setup n m α)
 
-/-- Entry, the preflight loop of every member, then sequential execution. A
-member panic aborts the communicator (`execute_member`, `collections.rs:120-146`). -/
+/-- Entry, the preflight loop of every member, then sequential execution. Each
+member step takes the shape of the checked single call's reply. A member panic
+aborts the communicator (`execute_member`, `collections.rs:120-146`). -/
 inductive Move : Label n m → Machine n m α → Machine n m α → Prop where
   | refuse {b} {errors : Fin n → CollectionError} (bad : ∀ r, entryAt s.calls r = some (errors r)) :
       Move (.step .enter (.rejected errors)) (.ready b) (.returned b (.rejected errors))
@@ -1075,25 +1116,27 @@ inductive Move : Label n m → Machine n m α → Machine n m α → Prop where
       (bad : memberResult i true (fun r => s.pre b r ⟨i, h⟩) = some errors) :
       Move (.step .enter (.rejected errors)) (.checking b i) (.returned b (.rejected errors))
   | begin {b} : Move (.step .enter .accepted) (.checking b m) (.executing b b 0)
-  | member {b0 b k out failure y next} (h : k < m) (agreed : ∀ r, s.reagreed ⟨k, h⟩ r = true)
+  | member {b0 b k out failure y next} (h : k < m)
       (ran : (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work = .done out failure y next)
       (ok : memberResult k false (Reply.results (.done out failure y next)) = none) :
       Move .internal (.executing b0 b k) (.executing b0 (b.update ⟨k, h⟩ y next) (k + 1))
-  | fail {b0 b k out failure y next errors} (h : k < m) (agreed : ∀ r, s.reagreed ⟨k, h⟩ r = true)
+  | fail {b0 b k out failure y next errors} (h : k < m)
       (ran : (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work = .done out failure y next)
       (calm : out ≠ .oopOverlapPanic)
       (bad : memberResult k false (Reply.results (.done out failure y next)) = some errors) :
       Move (.step (.fail ⟨k, h⟩) (.rejected errors)) (.executing b0 b k)
         (.returned (b.update ⟨k, h⟩ y next) (.rejected errors))
   /-- Member `k`'s inner `begin_run` re-agrees the descriptor before the run's
-  preflight and before an in-place carrier is poisoned (`unified.rs:1620-1635`,
+  preflight and before an in-place carrier is poisoned (`unified.rs:1625-1640`,
   `same_type.rs:520-533`). `collective_valid` agrees one rank's allocation
   failure, so every rank hands `PreparationFailed` (`otherPreflight`) to
-  `member_result` with its arrays and workspace untouched. -/
-  | unready {b0 b k errors} (h : k < m) (bad : ¬ ∀ r, s.reagreed ⟨k, h⟩ r = true)
-      (label : memberResult k false (fun _ => some .otherPreflight) = some errors) :
+  `member_result` with its arrays and workspace untouched
+  (`executing_invoke_rejected_iff`). -/
+  | unready {b0 b k e errors} (h : k < m)
+      (ran : (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work = .rejected e)
+      (label : memberResult k false (fun r => some (e r)) = some errors) :
       Move (.step (.fail ⟨k, h⟩) (.rejected errors)) (.executing b0 b k) (.returned b (.rejected errors))
-  | panic {b0 b k} (h : k < m) (agreed : ∀ r, s.reagreed ⟨k, h⟩ r = true)
+  | panic {b0 b k} (h : k < m)
       (ran : (∃ o, (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work = .unwound o) ∨
         ∃ failure y next, (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work =
           .done .oopOverlapPanic failure y next) :
