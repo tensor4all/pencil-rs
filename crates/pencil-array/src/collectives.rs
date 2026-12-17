@@ -34,6 +34,7 @@ use num_complex::{Complex32, Complex64};
 
 use crate::{
     CollectiveError, ExtraShape, Pencil, PencilArray, PencilArrayView,
+    array_control_kernel::{SumNonFiniteOutcome, merge_nonfinite_flags, resolve_sum_nonfinite},
     checked::checked_product,
     error::ArrayError,
     layout_kernel::{self, LayoutKernelError},
@@ -954,7 +955,7 @@ where
     for_each_many(inputs, &mut plan, &mut refs, |values| {
         let value = f(values);
         local = U::local_extreme(&[local, value], minimum);
-        flags = merge_flags(flags, value.nonfinite_flags());
+        flags = merge_nonfinite_flags(flags, value.nonfinite_flags());
     });
     Ok(finish_extreme(
         communicator,
@@ -2031,7 +2032,7 @@ fn accumulate_mapped_sum<T: SupportedScalar>(
     flags: &mut [u32; 6],
     value: T,
 ) {
-    *flags = merge_flags(*flags, value.nonfinite_flags());
+    *flags = merge_nonfinite_flags(*flags, value.nonfinite_flags());
     // local_sum([sum, value]) is one checked step; sum starts at +0.0 and
     // never becomes -0.0, so the leading +0.0 leaves non-NaN partials unchanged.
     if let Ok(sum) = local.as_ref() {
@@ -2058,7 +2059,7 @@ where
     for value in layout.as_slice() {
         let mapped = f(value);
         local = U::local_extreme(&[local, mapped], minimum);
-        flags = merge_flags(flags, mapped.nonfinite_flags());
+        flags = merge_nonfinite_flags(flags, mapped.nonfinite_flags());
     }
     Ok(finish_extreme(
         communicator,
@@ -2152,7 +2153,7 @@ struct NormState {
 
 impl NormState {
     fn push<T: SupportedScalar>(&mut self, value: T) {
-        self.flags = merge_flags(self.flags, value.nonfinite_flags());
+        self.flags = merge_nonfinite_flags(self.flags, value.nonfinite_flags());
         let a = value.norm_abs();
         if a.is_infinite() {
             self.scale = f64::INFINITY;
@@ -2475,28 +2476,18 @@ where
     T: SupportedScalar,
 {
     values.into_iter().fold([0u32; 6], |flags, value| {
-        merge_flags(flags, value.nonfinite_flags())
+        merge_nonfinite_flags(flags, value.nonfinite_flags())
     })
-}
-
-fn merge_flags(mut left: [u32; 6], right: [u32; 6]) -> [u32; 6] {
-    for index in 0..left.len() {
-        left[index] = left[index].max(right[index]);
-    }
-    left
 }
 
 macro_rules! impl_float_nonfinite_helpers {
     ($ty:ty, $complex:ty, $sum_component:ident, $complex_flags:ident) => {
         fn $sum_component(value: $ty, nan: u32, positive: u32, negative: u32) -> $ty {
-            if nan != 0 || (positive != 0 && negative != 0) {
-                <$ty>::NAN
-            } else if positive != 0 {
-                <$ty>::INFINITY
-            } else if negative != 0 {
-                <$ty>::NEG_INFINITY
-            } else {
-                value
+            match resolve_sum_nonfinite(nan, positive, negative) {
+                SumNonFiniteOutcome::UseReduced => value,
+                SumNonFiniteOutcome::PosInf => <$ty>::INFINITY,
+                SumNonFiniteOutcome::NegInf => <$ty>::NEG_INFINITY,
+                SumNonFiniteOutcome::Nan => <$ty>::NAN,
             }
         }
 

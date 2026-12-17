@@ -3,7 +3,12 @@ use std::{fmt, sync::Arc};
 use mpi::collective::{CommunicatorCollectives, SystemOperation};
 use mpi::topology::{CartesianCommunicator, Communicator, IntoTopology};
 
-use crate::{GeometryError, TopologyError, checked::checked_product, preflight::agree_preflight};
+use crate::{
+    GeometryError, TopologyError,
+    array_control_kernel::{self, ArrayControlKernelError},
+    checked::checked_product,
+    preflight::agree_preflight,
+};
 
 /// An owned Cartesian MPI topology and its one-dimensional axis communicators.
 ///
@@ -49,26 +54,16 @@ impl<const M: usize> MpiTopology<M> {
         comm: &C,
         process_grid: [usize; M],
     ) -> Result<[i32; M], TopologyError> {
-        for (axis, extent) in process_grid.iter().copied().enumerate() {
-            if extent == 0 {
-                return Err(TopologyError::ZeroExtent { axis });
-            }
-        }
-
+        array_control_kernel::validate_grid_nonzero(&process_grid).map_err(control_error)?;
         let grid_size = checked_product(&process_grid)?;
-        let communicator_size = usize::try_from(comm.size())
-            .map_err(|_| TopologyError::Geometry(GeometryError::CountOverflow))?;
-        if grid_size != communicator_size {
-            return Err(TopologyError::CommunicatorSizeMismatch {
-                grid_size,
-                communicator_size,
-            });
-        }
-
         let mut dims = [0i32; M];
-        for (slot, extent) in dims.iter_mut().zip(process_grid) {
-            *slot = i32::try_from(extent).map_err(|_| GeometryError::CountOverflow)?;
-        }
+        array_control_kernel::validate_grid_dims_against_comm(
+            &process_grid,
+            grid_size,
+            comm.size(),
+            &mut dims,
+        )
+        .map_err(control_error)?;
         Ok(dims)
     }
 
@@ -151,19 +146,8 @@ impl<const M: usize> MpiTopology<M> {
     /// Maps valid zero-based Cartesian coordinates to a communicator rank.
     pub fn rank_at(&self, coords: [usize; M]) -> Result<i32, TopologyError> {
         let mut mpi_coords = [0i32; M];
-        for axis in 0..M {
-            let coordinate = coords[axis];
-            let extent = self.process_grid[axis];
-            if coordinate >= extent {
-                return Err(TopologyError::CoordinateOutOfBounds {
-                    axis,
-                    coordinate,
-                    extent,
-                });
-            }
-            mpi_coords[axis] =
-                i32::try_from(coordinate).map_err(|_| GeometryError::CountOverflow)?;
-        }
+        array_control_kernel::validate_rank_coords(&self.process_grid, &coords, &mut mpi_coords)
+            .map_err(control_error)?;
 
         // SAFETY: `mpi_coords` has exactly M entries, matching the communicator
         // dimensionality, and every coordinate was checked against its extent.
@@ -172,12 +156,7 @@ impl<const M: usize> MpiTopology<M> {
 
     /// Returns the number of processes in the one-dimensional communicator for an axis.
     pub fn subcommunicator_size(&self, topology_axis: usize) -> Result<usize, TopologyError> {
-        if topology_axis >= M {
-            return Err(TopologyError::AxisOutOfBounds {
-                axis: topology_axis,
-                dimensions: M,
-            });
-        }
+        array_control_kernel::validate_subcomm_axis(topology_axis, M).map_err(control_error)?;
         let communicator = self.subcommunicator(topology_axis);
         usize::try_from(communicator.size()).map_err(|_| GeometryError::CountOverflow.into())
     }
@@ -293,6 +272,35 @@ impl<const M: usize> fmt::Debug for MpiTopology<M> {
             .field("rank", &self.rank())
             .field("size", &self.size())
             .finish_non_exhaustive()
+    }
+}
+
+fn control_error(error: ArrayControlKernelError) -> TopologyError {
+    match error {
+        ArrayControlKernelError::ZeroExtent { axis } => TopologyError::ZeroExtent { axis },
+        ArrayControlKernelError::CountOverflow => GeometryError::CountOverflow.into(),
+        ArrayControlKernelError::CommunicatorSizeMismatch {
+            grid_size,
+            communicator_size,
+        } => TopologyError::CommunicatorSizeMismatch {
+            grid_size,
+            communicator_size,
+        },
+        ArrayControlKernelError::CoordinateOutOfBounds {
+            axis,
+            coordinate,
+            extent,
+        } => TopologyError::CoordinateOutOfBounds {
+            axis,
+            coordinate,
+            extent,
+        },
+        ArrayControlKernelError::AxisOutOfBounds { axis, dimensions } => {
+            TopologyError::AxisOutOfBounds { axis, dimensions }
+        }
+        ArrayControlKernelError::LengthMismatch => {
+            unreachable!("topology passes [_; M] slices of equal length")
+        }
     }
 }
 
