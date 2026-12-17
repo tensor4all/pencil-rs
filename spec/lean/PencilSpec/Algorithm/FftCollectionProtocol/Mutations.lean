@@ -3,7 +3,7 @@ import PencilSpec.Algorithm.FftCollectionProtocol.Safety
 /-! The ten protocol mutations of #339 and #358. Each starts from a state the
 concrete model reaches, takes the real step with one targeted edit, and shows
 that the specification rejects the edited step. Two ranks, two members, one
-transition. -/
+transition. Two witnesses show steps the specification accepts. -/
 namespace PencilSpec.Algorithm.FftCollectionProtocol.Mutations
 
 open PencilSpec.Spec.DistributedFft PencilSpec.Spec.Protocol
@@ -35,7 +35,7 @@ def stageFault : Faults 2 ℕ := { quiet with stage := fun r p => if r = 0 ∧ p
 def overlapFault : Faults 2 ℕ := { quiet with overlapPanic := some (0, 1, .intermediate) }
 
 def single (ip ov : Bool) (kind : Execution) (f : Faults 2 ℕ) : Job 2 ℕ :=
-  ⟨⟨0, .forward, ip, .pointToPoint, ov⟩, kind, 1, fun _ => none, f, fun _ => 1⟩
+  ⟨⟨0, .forward, ip, .pointToPoint, ov⟩, kind, 1, fun _ => none, f, fun _ => 1, fun _ => true⟩
 
 def setup (calls : Fin 2 → RankCall) (coll : (calls 0).collection = true)
     (bounded : ∀ r, (calls r).Bounded) (wf : ∀ r, (calls r).WellFormed)
@@ -213,7 +213,7 @@ theorem m_panic_collective_recovery :
         (view (.returned ((batch oopWs).update 0 y next) (.rejected fun _ => .member 0 .peerPanicked))) := by
   refine ⟨reach_executing s4 _ (fun _ => rfl) (fun r => by fin_cases r <;> decide)
     (fun r i => by fin_cases r <;> fin_cases i <;> decide), _, _, _, rfl,
-    ⟨_, .panic (by decide) (fun _ => rfl) (.inr ⟨_, _, _, rfl⟩)⟩, fun h => ?_⟩
+    ⟨_, .panic (by decide) (.inr ⟨_, _, _, rfl⟩)⟩, fun h => ?_⟩
   rcases running_returned h with done | ⟨k, errors, bad⟩
   · obtain ⟨-, -, -, -, -, -, -, -, usable⟩ := done 0 0
     revert usable; decide
@@ -329,7 +329,7 @@ theorem m_fail_mutates_suffix :
         (view (.returned (touchSuffix ((batch oopWs).update 0 y next)) (.rejected errors))) := by
   refine ⟨reach_executing s9 _ (fun _ => rfl) (fun r => by fin_cases r <;> decide)
     (fun r i => by fin_cases r <;> fin_cases i <;> decide), _, _, _, _, rfl,
-    .fail (by decide) (fun _ => rfl) rfl (by decide) rfl, ?_⟩
+    .fail (by decide) rfl (by decide) rfl, ?_⟩
   refine reject_two 0 (by decide) fun errors bad => ?_
   exact absurd ((bad.2.1 0).2 1 (by decide)) (by decide)
 
@@ -348,7 +348,7 @@ def reagreeErrors : Fin 2 → CollectionError := fun _ => .member 1 .otherPrefli
 theorem reach_afterFirst : (system s10).Reachable (.executing (batch ipWs) afterFirst 1) :=
   (system s10).advance (reach_executing s10 _ (fun _ => rfl) (fun r => by fin_cases r <;> decide)
     (fun r i => by fin_cases r <;> fin_cases i <;> decide))
-    ⟨_, .member (k := 0) (by decide) (fun _ => rfl) rfl rfl⟩
+    ⟨_, .member (k := 0) (by decide) rfl rfl⟩
 
 /-- The real path: member 1 returns `.member 1 .otherPreflight` on every rank with
 its in-place carriers still active, and the specification takes the step. -/
@@ -360,7 +360,7 @@ theorem w_reagree_failure :
       (view (.executing (batch ipWs) afterFirst 1)) (view (.returned afterFirst (.rejected reagreeErrors))) := by
   have step : Move s10 (.step (.fail 1) (.rejected reagreeErrors))
       (.executing (batch ipWs) afterFirst 1) (.returned afterFirst (.rejected reagreeErrors)) :=
-    .unready (by decide) (by decide) rfl
+    .unready (by decide) rfl rfl
   exact ⟨(system s10).advance reach_afterFirst ⟨_, step⟩, fun r => by fin_cases r <;> decide,
     fftCollection_perRank_labelled_refines s10 reach_afterFirst step⟩
 
@@ -396,5 +396,35 @@ theorem m_reagree_without_agreement :
       · obtain ⟨-, -, -, -, -, -, -, carrier, -⟩ := rc
         exact absurd carrier (by decide)
       · exact absurd op (by decide)
+
+/-! ## A standalone descriptor re-agreement failure (#371) -/
+
+/-- A workspace that plan `1` owns, used by a run of plan `0`. -/
+def wrongOwnerWs : Ws := ⟨1, none, none, 0⟩
+
+/-- An in-place inverse run on a carrier still in the forward state. Unless
+`ready`, rank 1's allocation fails when `begin_run` re-agrees the descriptor. -/
+def inverseJob (ov ready : Bool) : Job 2 ℕ :=
+  { single true ov .sameType quiet with
+    run := ⟨0, .inverse, true, .pointToPoint, ov⟩, descriptorReady := fun r => ready || r == 0 }
+
+/-- Rust returns `PreparationFailed` from the descriptor re-agreement before
+`run.validate` and the resource preflight. With an unsupported overlap, a foreign
+workspace and a carrier in the wrong state, the unready call is rejected with
+`otherPreflight` and the specification accepts it. The ready call keeps the Spec
+order `unsupported`, `workspaceMismatch`, `invalidCarrierState`. -/
+theorem w_standalone_descriptor_preempts_resource :
+    (runner (n := 2) (α := ℕ)).Reachable (.idle (fun _ => member) fun _ => wrongOwnerWs) ∧
+    (inverseJob true false).invoke (fun _ => member) (fun _ => wrongOwnerWs) =
+      .rejected (fun _ => .otherPreflight) ∧
+    Contract (inverseJob true false) (fun _ => member) (fun _ => wrongOwnerWs)
+      ((inverseJob true false).invoke (fun _ => member) (fun _ => wrongOwnerWs)) ∧
+    (inverseJob true true).invoke (fun _ => member) (fun _ => wrongOwnerWs) =
+      .rejected (fun _ => .unsupported) ∧
+    (inverseJob false true).invoke (fun _ => member) (fun _ => wrongOwnerWs) =
+      .rejected (fun _ => .workspaceMismatch) ∧
+    (inverseJob false true).invoke (fun _ => member) (fun _ => ipWs) =
+      .rejected fun _ => .invalidCarrierState :=
+  ⟨idle_reachable _ rfl, rfl, invoke_contract _ _ _ (fun _ => .inl rfl) (fun _ => rfl), rfl, rfl, rfl⟩
 
 end PencilSpec.Algorithm.FftCollectionProtocol.Mutations

@@ -131,7 +131,7 @@ runs the forward real transform.
 | `forward_into`, `inverse_into` | `DistributedFftPreservesGlobal` relates owned values through abstract storage bijections to `globalTransform` for each extra index. R2C transforms the real axis first. C2R applies transverse inverses first. `scale_by_axis` factors normalization using logical lengths, including the DCT/DST composition factors. |
 | `*_with_engine`, overlap and timing | `EngineAgreement` requires serial CPU engines with equal providers, FFTW planning modes and thread counts. Overlap requires out-of-place point-to-point execution. `TimingContract` uses each rank's own measurements only on success. |
 | Endpoint checks | `ExecutionFor` checks DC and even-length Nyquist planes separately per batch after the normalized transverse inverse. Runtime finiteness and tolerance inputs are explicit. `InvalidSpectrum` preserves the destination and permits scratch reuse. |
-| Workspaces and in-place carriers | `RunContract` preserves every resource on preflight rejection. An ordinary out-of-place stage error may change the destination. An overlap panic invalidates the workspace. Only same-type plans support in-place runs. Failure during execution poisons the carrier on every rank. |
+| Workspaces and in-place carriers | `RunContract` preserves every resource on preflight rejection. A failed descriptor re-agreement may report `otherPreflight` ahead of every resource check except the static in-place gate (`resourceError`'s `descriptorReady`). An ordinary out-of-place stage error may change the destination. An overlap panic invalidates the workspace. Only same-type plans support in-place runs. Failure during execution poisons the carrier on every rank. |
 | Collections | `entryError` checks header, independent counts, emptiness, descriptor and overlap before `FirstRejected` selects a member. `FailureAt` keeps the completed prefix, applies the single-member contract at the failing index and preserves the untouched suffix. A member can also fail before its transaction starts (`PreTransactionFailure`), in place or out of place, with its carrier, destination and workspace unchanged; in a `Prepared` batch its error is `otherPreflight` (`prepared_member_preflightErr`). The failing member fails the same way on every rank: either every rank fails before its transaction or every rank takes a `FailedMember` outcome, so an in-place failure never leaves one rank poisoned and another active. A member panic reaches terminal `aborted`. |
 
 The route specifies legal layouts, not the planner's exact choice. Resource
@@ -140,7 +140,8 @@ checks treat payloads as opaque values and take expected results as inputs.
 compute the expected result for each input. An unusable workspace is outside the caller contract.
 Rust does not promise to detect its reuse. For out-of-place preflight, owner
 identity precedes layout and extra-shape checks, which in turn precede the
-check for an in-place-only workspace. No timing
+check for an in-place-only workspace. With the descriptor ready, a structural
+error is still reported as itself. No timing
 magnitudes, IEEE rounding, allocation counts or MPI progress are proved.
 A single in-place panic describes local poisoning only. It need not return.
 
@@ -169,7 +170,7 @@ A single in-place panic describes local poisoning only. It need not return.
 | [`lean/PencilSpec/Algorithm/DistributedFftRoute.lean`](lean/PencilSpec/Algorithm/DistributedFftRoute.lean) | Route planner (`moveToFrontPerm`, `buildRouteOrdered`), identity/local/distributed transitions, the R2C and C2R real-boundary split, the folded local view, and route execution refining `Spec.DistributedFft.globalTransform` |
 | [`lean/PencilSpec/Algorithm/SpectrumValidation.lean`](lean/PencilSpec/Algorithm/SpectrumValidation.lean) | C2R endpoint layout and walk, the chunked two-pass MAX/SUM reduction and its collective trace, and acceptance refining `Spec.DistributedFft.SpectrumAccepted` |
 | [`lean/PencilSpec/Algorithm/R2rRequest.lean`](lean/PencilSpec/Algorithm/R2rRequest.lean) | R2R/DHT request validation, kind binding, and the `R2rStages::prepare` length loop with `tenferro-fft`'s `checked_logical_dft_len` refining `Spec.DistributedFft.r2rError` |
-| [`lean/PencilSpec/Algorithm/FftCollectionProtocol/`](lean/PencilSpec/Algorithm/FftCollectionProtocol/) | Header and descriptor words, single-run transactions, the collection protocol, its refinement of `Spec.DistributedFft`, progress, and ten mutations |
+| [`lean/PencilSpec/Algorithm/FftCollectionProtocol/`](lean/PencilSpec/Algorithm/FftCollectionProtocol/) | Header and descriptor words, single-run transactions, the collection protocol, its refinement of `Spec.DistributedFft`, progress, ten mutations and two witnesses |
 
 ### Array operation refinements
 
@@ -199,7 +200,7 @@ modeled. This module adds four positive witnesses (a three-cycle with duplicate
 coordinates, invalid commit and recovery, mixed infinity and NaN, and infinite
 `hypot` with finite components), one reachable tail counterexample and a
 witness distinguishing stage-error activation from a complete overwrite.
-The separate Spec-only suite has 127 checks.
+The separate Spec-only suite has 128 checks.
 
 ### I/O format refinements
 
@@ -227,7 +228,7 @@ Ten concrete checks cover a 64-bit prefix overflow, a permutation round-trip,
 empty-rank bounds, permutation limits, scalar table lookups, v4 retirement,
 named retired widths, collection ordering, limit scope and below-limit
 acceptance. A separate theorem rejects empty collections before key checks.
-The 127 Spec-only checks are unchanged.
+This module adds no Spec-only checks.
 
 ### I/O session refinements
 
@@ -340,16 +341,17 @@ Limits of the protocol model:
   the last, possibly overlapped, transition. The staged R2C path's second
   committing stage, `copy_into` and the C2R staging tail are folded in.
   Layouts are gate indices.
-- Preflight uses the Spec order of checks, so a different variant may be
-  reported when several checks fail at once. `DescriptorAgrees` is word-list
-  equality. The C2R verdict is an agreed input that `SpectrumValidation`
-  justifies separately.
+- The local preflight uses the Spec order of checks, so a different variant
+  may be reported when several of its checks fail at once. A failed descriptor
+  re-agreement (`Job.descriptorReady`) is reported before them, as in
+  `begin_run` (#371). `DescriptorAgrees` is word-list equality. The C2R
+  verdict is an agreed input that `SpectrumValidation` justifies separately.
 - A member's inner `begin_run` re-agreement is modeled only by each rank's
-  allocation result (`Setup.reagreed`). Any failure is agreed, so every rank
-  reports `.member k .otherPreflight`, the specification's name for Rust's
-  `PreparationFailed`, with member `k` and the workspace unchanged (#358). A
-  descriptor mismatch at that point is excluded because entry already agreed
-  the descriptor.
+  allocation result (`Setup.reagreed`, the member job's `descriptorReady`).
+  Any failure is agreed, so every rank reports `.member k .otherPreflight`,
+  the specification's name for Rust's `PreparationFailed`, with member `k` and
+  the workspace unchanged (#358). A descriptor mismatch at that point is
+  excluded because entry already agreed the descriptor.
 - An out-of-place local panic outside an overlapped transition is not a panic
   source. The `written` flag is unconstrained because the Spec allows any
   destination after an out-of-place stage error.
@@ -367,6 +369,13 @@ members, and a rank-local readiness in a member's re-agreement. Each runs from
 a reachable state and the specification rejects the result. The witness
 `w_reagree_failure` reaches an in-place re-agreement failure with every
 carrier still active, and the specification accepts that step.
+`w_standalone_descriptor_preempts_resource` runs a standalone call whose
+overlap, workspace owner and carrier state all fail: unready, it returns
+`otherPreflight` under `RunContract`; ready, it keeps `unsupported`,
+`workspaceMismatch`, `invalidCarrierState`. `invoke_descriptor_unready`,
+`invoke_descriptor_unready_contract` and `invoke_ready_rejection` fix the
+single call's rejection, and `executing_invoke_rejected_iff` and
+`executing_readiness_pinned` fix a member step on its readiness.
 
 ### Protocol proofs
 

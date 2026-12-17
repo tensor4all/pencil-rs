@@ -344,11 +344,15 @@ def OwnershipContract (run : Run) (x : Member α) (ws : Workspace) : Prop :=
   ws.owner = run.plan ∧ (run.inPlace = true → x.carrierOwner = run.plan)
 
 /-- The same-type carrier stores its current payload in `dst`; `src` is an
-immutable out-of-place input. Plan identity is fixed by the run parameter. -/
+immutable out-of-place input. Plan identity is fixed by the run parameter.
+`descriptorReady = false` is a failed descriptor re-agreement, which `begin_run`
+reports as `otherPreflight` before the run options and the resource checks.
+In-place execution of other plans does not typecheck, so that gate comes first. -/
 def resourceError (run : Run) (sameType : Bool) (x : Member α) (ws : Workspace)
-    (structural : Option Error := none) : Option Error := by
+    (structural : Option Error := none) (descriptorReady : Bool := true) : Option Error := by
   letI : Decidable (OwnershipContract run x ws) := by unfold OwnershipContract; infer_instance
   exact if run.inPlace && !sameType then some .unsupported
+    else if !descriptorReady then some .otherPreflight
     else if overlapUnsupported run.inPlace run.overlap run.method then some .unsupported
     else if ¬ OwnershipContract run x ws then some .workspaceMismatch
     else if run.inPlace && x.carrier != .active run.dir then some .invalidCarrierState
@@ -367,7 +371,9 @@ inductive RunOutcome where
 def Completed (run : Run) (before : Member α) (expected : α) : Member α :=
   { before with dst := expected, carrier := if run.inPlace then .active run.dir.flip else before.carrier }
 
-/-- Ordinary stage failure permits partial output. Only an overlap panic
+/-- A failed descriptor re-agreement may preempt every resource check except the
+static in-place gate (`resource_structural_subsumed` covers a structural error).
+Ordinary stage failure permits partial output. Only an overlap panic
 invalidates the workspace. `ipPanic` describes the local unwind only, not an
 MPI return or any promise of progress. -/
 def RunContract (run : Run) (kind : Execution) (expected : α) (outcome : RunOutcome)
@@ -375,7 +381,7 @@ def RunContract (run : Run) (kind : Execution) (expected : α) (outcome : RunOut
   let err := resourceError run (kind == .sameType) x ws
   ws.state = .usable ∧ match outcome with
   | .preflightErr e => (err = some e ∨
-      resourceError run (kind == .sameType) x ws (some .otherPreflight) = some e) ∧
+      resourceError run (kind == .sameType) x ws none false = some e) ∧
       Transpose.PreflightFailurePreservesState (x, ws) (y, next)
   | _ => err = none ∧ y.src = x.src ∧ y.carrierOwner = x.carrierOwner ∧
       next.owner = ws.owner ∧ next.inPlaceOnly = ws.inPlaceOnly ∧
@@ -409,6 +415,15 @@ def AgreedFailure [NeZero n] (run : Run) (kind : Execution) (expected : Fin n �
 def carrierSystem : Protocol.System CarrierState where
   init c := c = .active .forward
   next c t := ∃ d, c = .active d ∧ (t = .active d.flip ∨ t = .poisoned)
+
+/-- The widened disjunct of `RunContract` still admits every result of a
+structural `otherPreflight`. -/
+theorem resource_structural_subsumed {run : Run} {sameType : Bool} {x : Member α}
+    {ws : Workspace} {e : Error}
+    (h : resourceError run sameType x ws (some .otherPreflight) = some e) :
+    resourceError run sameType x ws = some e ∨ resourceError run sameType x ws none false = some e := by
+  unfold resourceError at h ⊢
+  split_ifs at h ⊢ <;> simp_all
 
 theorem poisoned_never_recovers (dir) : ¬ carrierSystem.Allowed .poisoned (.active dir) := by
   rintro (⟨_, h, _⟩ | h) <;> cases h
@@ -620,7 +635,7 @@ theorem prepared_member_preflightErr {b : Batch n m α} (ok : Prepared c b) (r :
   unfold preflight resourceError at pass
   unfold resourceError at err
   refine ⟨?_, rfl, rfl⟩
-  split_ifs at pass err <;> simp_all
+  rcases err with err | err <;> split_ifs at pass err <;> simp_all
 
 def collectionSystem : Protocol.System (CollectionState n m α) where
   init s := ∃ b, s = .ready b ∧ ∀ r, (b.work r).state = .usable

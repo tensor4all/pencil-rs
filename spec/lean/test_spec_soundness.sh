@@ -1589,6 +1589,43 @@ theorem preflight_order :
     ¬ RunContract oop .sameType 10 (.preflightErr .workspaceMismatch) initialMember initialMember dead dead := by
   exact ⟨rfl, rfl, ⟨rfl, .inr rfl, rfl⟩, unusable_outside_contract _ _ _ _ _ _ _ _ rfl⟩
 
+private def badMember := { poisonedMember with carrierOwner := 0 }
+private def overlapIp : Run := { ip with overlap := true }
+
+/-- #371: a failed descriptor re-agreement (`descriptorReady = false`) reports
+`otherPreflight` ahead of the overlap, ownership and carrier checks, but never for
+an in-place run of a plan that is not same-type, and changes nothing. With the
+descriptor ready, the resource order and a structural error are unchanged. -/
+theorem pre_resource_preparation_failed :
+    resourceError ip true { initialMember with carrierOwner := 0 } workspace none false =
+      some .otherPreflight ∧
+    resourceError ip true poisonedMember workspace none false = some .otherPreflight ∧
+    resourceError overlapIp true badMember workspace none false = some .otherPreflight ∧
+    resourceError ip false initialMember workspace none false = some .unsupported ∧
+    resourceError overlapIp true badMember workspace (descriptorReady := true) = some .unsupported ∧
+    resourceError ip true badMember workspace (descriptorReady := true) = some .workspaceMismatch ∧
+    resourceError oop true initialMember workspace (some .invalidInputLayout)
+      (descriptorReady := true) = some .invalidInputLayout ∧
+    RunContract overlapIp .sameType 10 (.preflightErr .otherPreflight) badMember badMember
+      workspace workspace ∧
+    RunContract overlapIp .sameType 10 (.preflightErr .unsupported) badMember badMember
+      workspace workspace ∧
+    ¬ RunContract overlapIp .sameType 10 (.preflightErr .workspaceMismatch) badMember badMember
+      workspace workspace ∧
+    ¬ RunContract ip .sameType 10 (.preflightErr .invalidCarrierState) badMember badMember
+      workspace workspace ∧
+    ¬ RunContract ip .sameType 10 (.preflightErr .otherPreflight) poisonedMember initialMember
+      workspace workspace ∧
+    ¬ RunContract ip .sameType 10 (.preflightErr .otherPreflight) poisonedMember poisonedMember
+      workspace scratch ∧
+    ¬ RunContract ip .sameType 10 (.preflightErr .otherPreflight) poisonedMember poisonedMember
+      dead dead ∧
+    ¬ RunContract ip .realToComplex 10 (.preflightErr .otherPreflight) initialMember initialMember
+      workspace workspace := by
+  simp [resourceError, overlapUnsupported, OwnershipContract, RunContract,
+    PreflightFailurePreservesState, ip, oop, overlapIp, initialMember, poisonedMember, badMember,
+    workspace, scratch, dead]
+
 theorem misplaced_real_axis :
     let p := { fftPlan with transform := .r2c 0 .backward }
     ∀ planes x y ws next, ¬ SingleRun p oop 0 0 planes .success x y ws next := by
@@ -1760,14 +1797,17 @@ private def written (b : Batch 2 3 ℕ) : Batch 2 3 ℕ :=
 private def unready : Fin 2 → CollectionError := fun _ => .member 1 .otherPreflight
 
 /-- #358: member 1 fails before its transaction, on every rank, after member 0
-committed. In place the carriers stay active. Changing member 1 or naming a
-preflight error other than `otherPreflight` is still rejected. -/
+committed. In place the carriers stay active. Changing member 1 or the workspace,
+in place or out of place, or naming a preflight error other than `otherPreflight`
+is still rejected. -/
 theorem member_before_transaction :
     CollectionStep ipCalls (.fail 1) (.rejected unready) (.running batch) (.returned ipDone) ∧
     CollectionStep calls (.fail 1) (.rejected unready) (.running batch) (.returned oopDone) ∧
     ¬ FailureAt ipCalls 1 batch (written ipDone) unready ∧
     ¬ FailureAt calls 1 batch (written oopDone) unready ∧
-    ¬ FailureAt ipCalls 1 batch ipDone (fun _ => .member 1 .workspaceMismatch) := by
+    ¬ FailureAt ipCalls 1 batch ipDone (fun _ => .member 1 .workspaceMismatch) ∧
+    ¬ FailureAt ipCalls 1 batch { ipDone with work := fun _ => scratch } unready ∧
+    ¬ FailureAt calls 1 batch { oopDone with work := fun _ => scratch } unready := by
   have head (c : PencilSpec.Spec.DistributedFft.Collection 2 3 ℕ) (after : Batch 2 3 ℕ)
       (done : ∀ r, after.member r 0 = Completed c.run initialMember 10)
       (kinds : ∀ r i, c.kinds r i = .sameType) (expected : ∀ r i, c.expected r i = 10) (r) :
@@ -1792,7 +1832,7 @@ theorem member_before_transaction :
       .inl fun _ => ⟨_, rfl, rfl, .inr rfl, rfl⟩⟩,
     .fail canRun ⟨⟨0, _, rfl⟩, fun r => ⟨head calls oopDone (fun _ => rfl)
       (fun _ _ => rfl) (fun _ _ => rfl) r, tail oopDone r rfl⟩,
-      .inl fun _ => ⟨_, rfl, rfl, .inr rfl, rfl⟩⟩, ?_, ?_, ?_⟩
+      .inl fun _ => ⟨_, rfl, rfl, .inr rfl, rfl⟩⟩, ?_, ?_, ?_, ?_, ?_⟩
   · intro h
     rcases h.2.2 with pre | failed
     · obtain ⟨-, -, -, -, same⟩ := pre 0
@@ -1818,6 +1858,22 @@ theorem member_before_transaction :
     rcases failed 0 with ⟨-, -, rc⟩ | ⟨op, -⟩
     · exact absurd rc.2.2.2.2.2.2.2.1 (by decide)
     · exact absurd op (by decide)
+  · intro h
+    rcases h.2.2 with pre | failed
+    · obtain ⟨-, -, -, -, same⟩ := pre 0
+      exact absurd (congrArg Prod.snd same) (by decide)
+    rcases failed 0 with ⟨-, -, rc⟩ | ⟨op, -⟩
+    · exact absurd rc.2.2.2.2.2.2.2.1 (by decide)
+    · exact absurd op (by decide)
+  · intro h
+    rcases h.2.2 with pre | failed
+    · obtain ⟨-, -, -, -, same⟩ := pre 0
+      exact absurd (congrArg Prod.snd same) (by decide)
+    rcases failed 0 with ⟨ip, -⟩ | ⟨-, ⟨e, -⟩ | ⟨e, -⟩ | ⟨e, -⟩⟩
+    · exact absurd ip (by decide)
+    · exact absurd e (by decide)
+    · exact absurd e (by decide)
+    · exact absurd e (by decide)
 
 private def mixedIp : Batch 2 3 ℕ :=
   { ipDone with member := fun r i =>
@@ -1905,7 +1961,8 @@ open Lean in
     ``legal_route, ``two_layouts, ``illegal_route, ``real_direction, ``real_shapes,
     ``real_dc, ``real_boundary, ``r2r_factors, ``dht_and_r2r_values, ``invalid_plan,
     ``engine_options, ``local_times, ``workspace_reuse, ``carrier_poison,
-    ``rank_failures, ``owner_rejection, ``preflight_order, ``misplaced_real_axis,
+    ``rank_failures, ``owner_rejection, ``preflight_order, ``pre_resource_preparation_failed,
+    ``misplaced_real_axis,
     ``invalid_spectrum, ``endpoint_planes,
     ``count_rejection, ``single_spectrum, ``entry_precedence,
     ``collection_dc, ``canRun, ``member_panic, ``member_preflight, ``execution_prefix,
