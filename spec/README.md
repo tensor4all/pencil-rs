@@ -139,9 +139,18 @@ checks treat payloads as opaque values and take expected results as inputs.
 `SingleRun` and `CollectionValues` require a valid transform request and
 compute the expected result for each input. An unusable workspace is outside the caller contract.
 Rust does not promise to detect its reuse. For out-of-place preflight, owner
-identity precedes layout and extra-shape checks, which in turn precede the
-check for an in-place-only workspace. With the descriptor ready, a structural
-error is still reported as itself. No timing
+identity precedes layout and extra-shape checks, which precede the check for
+an in-place-only workspace. Collections and `Job.pre` pin this order through
+their structural input. A standalone `RunContract` has no structural input, so
+when both fail it admits `workspaceMismatch` as well as Rust's structural
+error (`otherPreflight`). With the descriptor ready, a structural error is
+still reported as itself. Rust's later workspace checks (intermediate and
+staging extra shape, transpose lengths, active layouts, spectrum buffers) and
+the in-place carrier extra-shape and layout checks cannot fail for a usable
+workspace and carrier allocated from the same plan, so they are not modeled. After
+an overlap panic the intermediate is poisoned and its check returns an array
+error (`otherPreflight`), but that workspace is outside the contract. The Rust to
+Spec error mapping is documented on `Spec.DistributedFft.Error`. No timing
 magnitudes, IEEE rounding, allocation counts or MPI progress are proved.
 A single in-place panic describes local poisoning only. It need not return.
 
@@ -356,11 +365,21 @@ Limits of the protocol model:
   the last, possibly overlapped, transition. The staged R2C path's second
   committing stage, `copy_into` and the C2R staging tail are folded in.
   Layouts are gate indices.
-- The local preflight uses the Spec order of checks, so a different variant
-  may be reported when several of its checks fail at once. A failed descriptor
-  re-agreement (`Job.descriptorReady`) is reported before them, as in
-  `begin_run` (#371). `DescriptorAgrees` is word-list equality. The C2R
-  verdict is an agreed input that `SpectrumValidation` justifies separately.
+- The local preflight follows Rust's order for every check a public call can
+  fail, and a failed descriptor re-agreement (`Job.descriptorReady`) is
+  reported before them, as in `begin_run` (#371). `DescriptorAgrees` is
+  word-list equality. The C2R verdict is an agreed input that
+  `SpectrumValidation` justifies separately.
+- A standalone call whose ranks pass different operations, run options or plan
+  descriptors fails before `run.validate`. A header mismatch returns
+  `CollectiveDescriptorMismatch` on every rank. With equal headers, differing
+  descriptor words return it too, unless a rank's readiness allocation fails
+  first and every rank returns `PreparationFailed`. The Spec reads both as
+  `otherPreflight`, which the `descriptorReady = false` disjunct of
+  `RunContract` admits on each rank.
+  `Job` carries one `run` per call, so the model assumes the ranks agree.
+  `RunContract` is per rank: that a failed re-agreement makes every rank report
+  `otherPreflight` is fixed by `invoke_descriptor_unready`, not by the Spec.
 - A member's inner `begin_run` re-agreement is modeled only by each rank's
   allocation result (`Setup.reagreed`, the member job's `descriptorReady`).
   Any failure is agreed, so every rank reports `.member k .otherPreflight`,
