@@ -88,12 +88,13 @@ jobs:
         run: ./spec/lean/verify_lean.sh
 
   # The verification scripts must run on macOS's own bash 3.2 and BSD tools (#384).
+  # Intel, not arm64: `import PencilSpec` peaks near 7.7 GB and the arm64 runner has 7 GB.
   lean-proofs-macos:
-    runs-on: macos-15
-    timeout-minutes: 60
+    runs-on: macos-15-intel
+    timeout-minutes: 90
     env:
       ELAN_VERSION: v4.5.0
-      ELAN_SHA256: 168e74a381e01c4d6d322f04dc72ab08fec416cbfb3aaa7805f209231f61acf6
+      ELAN_SHA256: bc2d0b6e303237480fe03080469f758748775a3f84d84c979e6ecce0517f425e
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -110,7 +111,7 @@ jobs:
         run: |
           set -euo pipefail
           curl -fsSL -o "$RUNNER_TEMP/elan.tar.gz" \
-            "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-aarch64-apple-darwin.tar.gz"
+            "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-x86_64-apple-darwin.tar.gz"
           echo "${ELAN_SHA256}  $RUNNER_TEMP/elan.tar.gz" | shasum -a 256 -c -
           mkdir -p "$RUNNER_TEMP/elan-init"
           tar -xzf "$RUNNER_TEMP/elan.tar.gz" -C "$RUNNER_TEMP/elan-init"
