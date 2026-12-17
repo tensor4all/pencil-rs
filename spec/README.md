@@ -618,4 +618,6 @@ limits the run to one registered `crate_name`):
 
 CI runs `lean-proofs` in [`.github/workflows/formal-spec.yml`](../.github/workflows/formal-spec.yml)
 on changes to `spec/**`, any registered `rust_rel`, or the workflow file
-itself, plus manual dispatch.
+itself, plus manual dispatch. `lean-proofs-macos` runs `verify_lean.sh` on
+macOS with the system bash 3.2 and BSD tools, so the scripts need neither GNU
+userland nor bash 4. Where `sha256sum` is missing they use `shasum -a 256`.

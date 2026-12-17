@@ -76,6 +76,11 @@ command -v "$AENEAS_BIN" >/dev/null 2>&1 || {
   exit 1
 }
 
+# macOS has shasum instead of sha256sum; both print `<digest>  <path>`.
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi
+}
+
 WORK_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/pencil-aeneas-extract.XXXXXX")"
 trap 'rm -rf -- "$WORK_ROOT"' EXIT
 
@@ -95,7 +100,7 @@ extract_one() {
   local snap_src="$work_dir/$crate_name.rs"
   cp "$rust_src" "$snap_src"
   local snap_sha
-  snap_sha="$(sha256sum "$snap_src" | awk '{print $1}')"
+  snap_sha="$(sha256 "$snap_src" | awk '{print $1}')"
 
   local llbc_file="$work_dir/$crate_name.llbc"
   local gen_file="$work_dir/$lean_module.lean"
@@ -132,12 +137,12 @@ gen_path.write_text(text, encoding="utf-8")
 PY
 
   local gen_sha manifest_file="$work_dir/$lean_module.sha256"
-  gen_sha="$(sha256sum "$gen_file" | awk '{print $1}')"
+  gen_sha="$(sha256 "$gen_file" | awk '{print $1}')"
   printf '%s  %s\n%s  %s\n' "$snap_sha" "$rust_rel" "$gen_sha" "$lean_rel" > "$manifest_file"
 
   check_live_unchanged() {
     local live_sha
-    live_sha="$(sha256sum "$rust_src" | awk '{print $1}')"
+    live_sha="$(sha256 "$rust_src" | awk '{print $1}')"
     if [[ "$live_sha" != "$snap_sha" ]]; then
       echo "error: $rust_rel changed during extraction; re-run $0 on a quiet working tree" >&2
       exit 1

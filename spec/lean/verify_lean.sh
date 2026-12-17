@@ -17,7 +17,8 @@ python3 -B audit_layers.py PencilSpec
 
 echo "Building PencilSpec..."
 BUILD_LOG="$(mktemp "${TMPDIR:-/tmp}/pencil-lean-build.XXXXXX")"
-trap 'rm -f -- "$BUILD_LOG"' EXIT
+LEAN_PATHS="$(mktemp "${TMPDIR:-/tmp}/pencil-lean-paths.XXXXXX")"
+trap 'rm -f -- "$BUILD_LOG" "$LEAN_PATHS"' EXIT
 lake build 2>&1 | tee "$BUILD_LOG"
 if grep -Eq "declaration uses ['\`]sorry['\`]" "$BUILD_LOG"; then
   echo "error: Lean build reported declaration uses sorry" >&2
@@ -31,6 +32,8 @@ fi
 
 # Plain identifier paths only, so each maps to exactly one Lean module name.
 # NUL-separated so a newline inside a file name cannot split one path into two.
+# A file, not a process substitution, so `set -e` sees a failing `find` on bash 3.2.
+find . -path './.lake' -prune -o -name '*.lean' -print0 > "$LEAN_PATHS"
 EXPECTED_PATHS=""
 while IFS= read -r -d '' path; do
   path=${path#./}
@@ -39,8 +42,7 @@ while IFS= read -r -d '' path; do
     exit 1
   fi
   EXPECTED_PATHS+="$path"$'\n'
-done < <(find . -path './.lake' -prune -o -name '*.lean' -print0)
-wait "$!"
+done < "$LEAN_PATHS"
 
 # Step C: the Lean environment audit below; registered modules must be
 # reachable from PencilSpec.lean and only they get the discriminant exception.
