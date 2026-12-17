@@ -18,7 +18,10 @@ use hdf5_metno_sys::{h5a, h5d, h5e, h5f, h5i::hid_t, h5p::H5P_DEFAULT, h5s::H5S_
 use crate::hdf5_schema::{
     Attribute, Metadata, MetadataIssue, ShapeMetadata, ShapeRule, metadata_acceptance,
 };
+use crate::serial_layout_kernel::{self, SerialLayoutKernelError};
 use crate::{COMMIT_MARKER, IoElement, IoError, MAX_PROTOCOL_RANK, format::element_count};
+
+const _: () = assert!(serial_layout_kernel::SERIAL_MAX_RANK == H5S_MAX_RANK as usize);
 
 const GROUP: &str = "pencil_io_v4";
 const DATASET: &str = "/pencil_io_v4/data";
@@ -214,33 +217,33 @@ fn layout<T: IoElement>(
     extra: &[usize],
     len: usize,
 ) -> Result<(Vec<usize>, usize), IoError> {
-    if global.is_empty()
-        || global
-            .len()
-            .checked_add(extra.len())
-            .is_none_or(|rank| rank > H5S_MAX_RANK as usize)
-    {
+    if serial_layout_kernel::validate_serial_rank(global.len(), extra.len()).is_err() {
         return Err(IoError::InvalidInput("HDF5 logical rank must be 1..=32"));
     }
     let global_elements = element_count(global)?;
     let elements = if global_elements == 0 || extra.contains(&0) {
         0
     } else {
-        global_elements
-            .checked_mul(element_count(extra)?)
-            .ok_or(IoError::SizeLimit {
+        let Ok(elements) =
+            serial_layout_kernel::checked_combined_elements(global_elements, element_count(extra)?)
+        else {
+            return Err(IoError::SizeLimit {
                 what: "global element count",
-            })?
+            });
+        };
+        elements
     };
-    if elements != len {
-        return Err(IoError::InvalidInput("slice length does not match shape"));
-    }
-    let bytes = len
-        .checked_mul(T::WIDTH)
-        .filter(|&bytes| bytes <= isize::MAX as usize)
-        .ok_or(IoError::SizeLimit {
-            what: "serial payload bytes",
-        })?;
+    let bytes = match serial_layout_kernel::validate_serial_payload_bytes(elements, len, T::WIDTH) {
+        Ok(bytes) => bytes,
+        Err(SerialLayoutKernelError::SliceLengthMismatch) => {
+            return Err(IoError::InvalidInput("slice length does not match shape"));
+        }
+        Err(_) => {
+            return Err(IoError::SizeLimit {
+                what: "serial payload bytes",
+            });
+        }
+    };
     // The native C-order dataspace reverses every logical column-major axis.
     let native = crate::format::native_axes(global, extra)
         .map(|axis| axis.extent)

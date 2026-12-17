@@ -26,7 +26,10 @@ use crate::mpi_io::{
     open_file_collective, path_cstring, read_payload_error, write_root_bytes,
 };
 use crate::mpi_protocol_kernel::{
-    self, NamedRecordCheck, NamedRecordScalar, decode_named_report, encode_named_report,
+    self, NamedFailureKind, NamedRecordCheck, NamedRecordScalar, STATUS_ALLOCATION,
+    STATUS_CATALOG_BYTES, STATUS_CATALOG_ENCODING, STATUS_CONTAINER_HEADER, STATUS_CONTAINER_SIZE,
+    STATUS_DIMENSIONS_ALLOCATION, STATUS_INDEX_ALLOCATION, STATUS_METADATA_READ,
+    STATUS_RECORD_LIMIT, STATUS_UNSUPPORTED_SCALAR, decode_named_report, encode_named_report,
     named_record_layout,
 };
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
@@ -248,20 +251,6 @@ pub(crate) fn scan_path_for_test(
     Ok(scan)
 }
 const CATALOG_CHUNK_BYTES: usize = 1 << 30;
-
-const STATUS_CONTAINER_HEADER: u64 = 1;
-const STATUS_CONTAINER_SIZE: u64 = 2;
-const STATUS_RECORD_LIMIT: u64 = 3;
-const STATUS_METADATA_READ: u64 = 4;
-const STATUS_ALLOCATION: u64 = 5;
-const STATUS_DIMENSIONS_ALLOCATION: u64 = 6;
-const STATUS_INDEX_ALLOCATION: u64 = 7;
-const STATUS_CATALOG_BYTES: u64 = 8;
-const STATUS_CATALOG_ENCODING: u64 = 9;
-
-/// Status of a record whose scalar type code this version no longer reads; the
-/// low 32 bits carry the code so the failure names it.
-const STATUS_UNSUPPORTED_SCALAR: u64 = 1 << 32;
 
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -534,20 +523,16 @@ fn scan_root(
 fn encode_catalog(records: &[Rec]) -> Result<Vec<u8>, u64> {
     let mut catalog_len = 0u64;
     for record in records {
-        let rank = record
-            .global
-            .len()
-            .checked_add(record.extra.len())
-            .ok_or(STATUS_CATALOG_BYTES)?;
-        let fields = 48u64
-            .checked_add(record.name.len() as u64)
-            .and_then(|x| x.checked_add((rank as u64).checked_mul(8)?))
-            .ok_or(STATUS_CATALOG_BYTES)?;
-        catalog_len = catalog_len
-            .checked_add(fields)
-            .ok_or(STATUS_CATALOG_BYTES)?;
+        catalog_len = mpi_protocol_kernel::named_catalog_add_entry_len(
+            catalog_len,
+            record.name.len(),
+            record.global.len(),
+            record.extra.len(),
+        )
+        .map_err(|_| STATUS_CATALOG_BYTES)?;
     }
-    let catalog_len = usize::try_from(catalog_len).map_err(|_| STATUS_CATALOG_BYTES)?;
+    let catalog_len = mpi_protocol_kernel::checked_catalog_len_usize(catalog_len)
+        .map_err(|_| STATUS_CATALOG_BYTES)?;
     let mut out = Vec::new();
     let prepared = out.try_reserve_exact(catalog_len).is_ok();
     #[cfg(test)]
@@ -673,41 +658,46 @@ pub(crate) fn decode_catalog_for_test(
 }
 
 fn failure_status(status: u64) -> Option<NamedIoError> {
-    if status & STATUS_UNSUPPORTED_SCALAR == STATUS_UNSUPPORTED_SCALAR {
-        return Some(NamedIoError::Io(IoError::UnsupportedScalar {
-            code: status & u32::MAX as u64,
-        }));
-    }
-    Some(match status {
-        STATUS_CONTAINER_HEADER => NamedIoError::Io(IoError::InvalidFile {
-            reason: "named container header",
-        }),
-        STATUS_CONTAINER_SIZE => NamedIoError::Io(IoError::SizeLimit {
-            what: "container size",
-        }),
-        STATUS_RECORD_LIMIT => NamedIoError::Io(IoError::SizeLimit {
-            what: "catalog dataset count",
-        }),
-        STATUS_METADATA_READ => NamedIoError::Io(IoError::CollectivePrecondition {
-            phase: "named metadata read",
-        }),
-        STATUS_ALLOCATION => NamedIoError::Io(IoError::CollectivePrecondition {
-            phase: "named allocation",
-        }),
-        STATUS_DIMENSIONS_ALLOCATION => NamedIoError::Io(IoError::CollectivePrecondition {
-            phase: "named dimensions allocation",
-        }),
-        STATUS_INDEX_ALLOCATION => NamedIoError::Io(IoError::CollectivePrecondition {
-            phase: "named record index allocation",
-        }),
-        STATUS_CATALOG_BYTES => NamedIoError::Io(IoError::SizeLimit {
-            what: "named catalog bytes",
-        }),
-        STATUS_CATALOG_ENCODING => NamedIoError::Io(IoError::CollectivePrecondition {
-            phase: "named catalog encoding",
-        }),
-        _ => return None,
-    })
+    Some(
+        match mpi_protocol_kernel::decode_named_failure_status(status)? {
+            NamedFailureKind::UnsupportedScalar { code } => {
+                NamedIoError::Io(IoError::UnsupportedScalar { code })
+            }
+            NamedFailureKind::ContainerHeader => NamedIoError::Io(IoError::InvalidFile {
+                reason: "named container header",
+            }),
+            NamedFailureKind::ContainerSize => NamedIoError::Io(IoError::SizeLimit {
+                what: "container size",
+            }),
+            NamedFailureKind::RecordLimit => NamedIoError::Io(IoError::SizeLimit {
+                what: "catalog dataset count",
+            }),
+            NamedFailureKind::MetadataRead => NamedIoError::Io(IoError::CollectivePrecondition {
+                phase: "named metadata read",
+            }),
+            NamedFailureKind::Allocation => NamedIoError::Io(IoError::CollectivePrecondition {
+                phase: "named allocation",
+            }),
+            NamedFailureKind::DimensionsAllocation => {
+                NamedIoError::Io(IoError::CollectivePrecondition {
+                    phase: "named dimensions allocation",
+                })
+            }
+            NamedFailureKind::IndexAllocation => {
+                NamedIoError::Io(IoError::CollectivePrecondition {
+                    phase: "named record index allocation",
+                })
+            }
+            NamedFailureKind::CatalogBytes => NamedIoError::Io(IoError::SizeLimit {
+                what: "named catalog bytes",
+            }),
+            NamedFailureKind::CatalogEncoding => {
+                NamedIoError::Io(IoError::CollectivePrecondition {
+                    phase: "named catalog encoding",
+                })
+            }
+        },
+    )
 }
 
 /// Scan only fixed headers, names, metadata, and commit markers. Rank zero

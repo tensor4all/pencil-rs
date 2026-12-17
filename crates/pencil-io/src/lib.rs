@@ -141,12 +141,16 @@ mod scalar_code_kernel;
 mod schema_kernel;
 #[cfg(feature = "hdf5")]
 mod serial_hdf5;
+#[cfg(feature = "hdf5")]
+mod serial_layout_kernel;
 #[cfg(feature = "mpi")]
 mod session_id;
 
 #[cfg(feature = "mpi")]
 mod ffi;
 
+#[cfg(feature = "parallel-hdf5")]
+mod hdf5_control_kernel;
 #[cfg(feature = "parallel-hdf5")]
 mod hdf5_io;
 #[cfg(feature = "parallel-hdf5")]
@@ -356,11 +360,11 @@ const _: () = assert!(MAX_PROTOCOL_RANK == schema_kernel::MAX_PROTOCOL_RANK);
 pub(crate) const MAX_NAME: usize = 1024;
 
 #[cfg(feature = "mpi")]
+const _: () = assert!(MAX_NAME as u64 == mpi_protocol_kernel::MAX_NAME);
+
+#[cfg(feature = "mpi")]
 pub(crate) fn valid_name_bytes(bytes: &[u8]) -> bool {
-    !bytes.is_empty()
-        && bytes.len() <= MAX_NAME
-        && !bytes.contains(&0)
-        && std::str::from_utf8(bytes).is_ok()
+    mpi_protocol_kernel::valid_named_key_structure(bytes) && std::str::from_utf8(bytes).is_ok()
 }
 
 #[cfg(feature = "mpi")]

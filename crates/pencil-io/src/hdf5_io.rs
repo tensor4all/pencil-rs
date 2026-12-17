@@ -14,6 +14,7 @@ use crate::catalog::{DatasetInfo, ScalarType};
 use crate::ffi;
 use crate::ffi::hdf5 as native;
 use crate::format::{IoElement, ReadTarget, pack_view};
+use crate::hdf5_control_kernel;
 use crate::hdf5_schema::{
     ATTR_COMMIT, Attribute, Metadata, MetadataIssue, ShapeMetadata, ShapeRule, metadata_acceptance,
 };
@@ -969,6 +970,9 @@ pub(crate) fn validate_options(
     agree_filter_capability(comm, settings)
 }
 
+const _: () =
+    assert!(hdf5_control_kernel::HDF5_MAX_RANK == hdf5_metno_sys::h5s::H5S_MAX_RANK as usize);
+
 /// Applies the shared control rules and agrees the resulting controls.
 ///
 /// Collections call this at their old outer position, before staging; it never
@@ -983,31 +987,28 @@ pub(crate) fn validate_controls(
     if !settings.explicit {
         return Ok(());
     }
-    let mut extra = [0u64; crate::MAX_PROTOCOL_RANK + 5];
-    let filtered = settings.shuffle || settings.deflate.is_some();
-    let valid = if let Some(chunks) = settings.chunks {
-        let bytes = chunks
-            .iter()
-            .try_fold(width as u64, |n, &x| n.checked_mul(x as u64));
-        chunks.len() == rank
-            && chunks.len() <= hdf5_metno_sys::h5s::H5S_MAX_RANK as usize
-            && chunks.iter().all(|&x| x > 0 && x <= u32::MAX as usize)
-            && bytes.is_some_and(|n| n < (1u64 << 32))
-    } else {
-        true
-    } && (!filtered || settings.chunks.is_some())
-        && settings.deflate.is_none_or(|level| level <= 9)
-        && !(filtered && !settings.collective && settings.chunks.is_some());
-    agree_phase(comm, valid, "HDF5 filter/chunk validation")?;
     let chunks = settings.chunks.unwrap_or(&[]);
-    extra[0] = 2;
-    extra[1] = u64::from(settings.shuffle);
-    extra[2] = settings.deflate.map_or(0, |level| u64::from(level) + 1);
-    extra[3] = chunks.len() as u64;
-    for (dst, &x) in extra[4..].iter_mut().zip(chunks) {
-        *dst = x as u64;
-    }
-    let len = chunks.len() + 4;
+    let valid = hdf5_control_kernel::validate_hdf5_controls(
+        settings.chunks.is_some(),
+        chunks,
+        rank,
+        width,
+        settings.shuffle,
+        settings.deflate.is_some(),
+        settings.deflate.unwrap_or(0),
+        settings.collective,
+    );
+    agree_phase(comm, valid, "HDF5 filter/chunk validation")?;
+    let mut extra = [0u64; crate::MAX_PROTOCOL_RANK + 5];
+    let Ok(len) = hdf5_control_kernel::encode_hdf5_control_words(
+        chunks,
+        settings.shuffle,
+        settings.deflate.is_some(),
+        settings.deflate.unwrap_or(0),
+        &mut extra,
+    ) else {
+        unreachable!("validated chunks fit the control words");
+    };
     crate::options::agree_controls(
         comm,
         if settings.collective {

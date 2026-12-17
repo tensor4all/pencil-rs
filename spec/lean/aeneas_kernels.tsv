@@ -10,3 +10,5 @@ transpose_kernel	crates/pencil-array/src/transpose_kernel.rs
 spatial_remap_kernel	crates/pencil-array/src/spatial_remap_kernel.rs
 mpi_protocol_kernel	crates/pencil-io/src/mpi_protocol_kernel.rs
 array_control_kernel	crates/pencil-array/src/array_control_kernel.rs
+serial_layout_kernel	crates/pencil-io/src/serial_layout_kernel.rs
+hdf5_control_kernel	crates/pencil-io/src/hdf5_control_kernel.rs

@@ -1,8 +1,9 @@
 //! Little-endian wire words, the named MPI report and container headers, the
 //! MPI v1 header checks and subarray limits, the named MPI record layout,
 //! header and acceptance rules, the MPI collection payload limits, the chunked
-//! MPI (`PNCHUNK4`) framing and offsets, and the raw MPI payload bounds and
-//! big-endian component swap of `pencil-io`.
+//! MPI (`PNCHUNK4`) framing and offsets, the raw MPI payload bounds and
+//! big-endian component swap, the MPI-IO options descriptor and hint rules, and
+//! the named MPI key, catalog length and failure status rules of `pencil-io`.
 //!
 //! Standalone (no external crates, no `#[cfg]`) so Charon and Aeneas extract
 //! it into `spec/lean/PencilSpec/Impl/MpiProtocolKernel.lean`.
@@ -26,6 +27,8 @@ pub enum MpiProtocolKernelError {
     RawOffset,
     InvalidComponentWidth,
     LengthNotMultiple,
+    DescriptorSizeLimit,
+    CatalogBytesLimit,
 }
 
 /// The fixed fields of an MPI v1 header prefix, before validation.
@@ -85,7 +88,7 @@ const V1_PREFIX_BYTES: u64 = 96;
 const NAMED_CONTAINER_BYTES: u64 = 32;
 const NAMED_RECORD_HEADER_BYTES: u64 = 72;
 const MAX_HEADER_BYTES: u64 = 1024 * 1024;
-const MAX_NAME: u64 = 1024;
+pub const MAX_NAME: u64 = 1024;
 const MAX_PROTOCOL_RANK: usize = 1024;
 
 // Callers keep `offset + 8 <= bytes.len()`. Indexing the last byte first lets
@@ -874,4 +877,185 @@ pub fn swap_component_endianness(
         reverse_chunks(bytes, component_width);
     }
     Ok(())
+}
+
+// MPI-IO options descriptors and the named MPI key, catalog and status rules.
+
+pub const MAX_OPTIONS_DESCRIPTOR_BYTES: usize = 64 * 1024;
+
+pub const STATUS_CONTAINER_HEADER: u64 = 1;
+pub const STATUS_CONTAINER_SIZE: u64 = 2;
+pub const STATUS_RECORD_LIMIT: u64 = 3;
+pub const STATUS_METADATA_READ: u64 = 4;
+pub const STATUS_ALLOCATION: u64 = 5;
+pub const STATUS_DIMENSIONS_ALLOCATION: u64 = 6;
+pub const STATUS_INDEX_ALLOCATION: u64 = 7;
+pub const STATUS_CATALOG_BYTES: u64 = 8;
+pub const STATUS_CATALOG_ENCODING: u64 = 9;
+/// Status of a record whose scalar type code this version no longer reads; the
+/// low 32 bits carry the code so the failure names it.
+pub const STATUS_UNSUPPORTED_SCALAR: u64 = 1 << 32;
+
+/// A decoded named scan failure status.
+#[derive(Clone, Copy)]
+pub enum NamedFailureKind {
+    UnsupportedScalar { code: u64 },
+    ContainerHeader,
+    ContainerSize,
+    RecordLimit,
+    MetadataRead,
+    Allocation,
+    DimensionsAllocation,
+    IndexAllocation,
+    CatalogBytes,
+    CatalogEncoding,
+}
+
+fn contains_nul_u8(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Byte-lexicographic `left < right`, the order of Rust `str`.
+fn bytes_lex_lt(left: &[u8], right: &[u8]) -> bool {
+    let mut i = 0;
+    while i < left.len() && i < right.len() {
+        if left[i] != right[i] {
+            return left[i] < right[i];
+        }
+        i += 1;
+    }
+    left.len() < right.len()
+}
+
+/// The mode and hint-count words plus one word per `extra` value.
+pub fn options_descriptor_base_size(extra_len: usize) -> Result<usize, MpiProtocolKernelError> {
+    let words = match extra_len.checked_mul(8) {
+        Some(words) => words,
+        None => return Err(MpiProtocolKernelError::DescriptorSizeLimit),
+    };
+    match words.checked_add(16) {
+        Some(size) => {
+            if size <= MAX_OPTIONS_DESCRIPTOR_BYTES {
+                Ok(size)
+            } else {
+                Err(MpiProtocolKernelError::DescriptorSizeLimit)
+            }
+        }
+        None => Err(MpiProtocolKernelError::DescriptorSizeLimit),
+    }
+}
+
+/// Adds one hint's two length words and its key and value bytes.
+pub fn options_descriptor_add_hint(
+    current: usize,
+    key_len: usize,
+    val_len: usize,
+) -> Result<usize, MpiProtocolKernelError> {
+    let size = match current.checked_add(16) {
+        Some(size) => size,
+        None => return Err(MpiProtocolKernelError::DescriptorSizeLimit),
+    };
+    let size = match size.checked_add(key_len) {
+        Some(size) => size,
+        None => return Err(MpiProtocolKernelError::DescriptorSizeLimit),
+    };
+    match size.checked_add(val_len) {
+        Some(size) => {
+            if size <= MAX_OPTIONS_DESCRIPTOR_BYTES {
+                Ok(size)
+            } else {
+                Err(MpiProtocolKernelError::DescriptorSizeLimit)
+            }
+        }
+        None => Err(MpiProtocolKernelError::DescriptorSizeLimit),
+    }
+}
+
+/// A non-empty key and value below the native limits, without NUL, and a key
+/// strictly after the previous one.
+pub fn valid_mpi_hint_bytes(
+    key: &[u8],
+    value: &[u8],
+    max_key: usize,
+    max_val: usize,
+    has_prev: bool,
+    prev_key: &[u8],
+) -> bool {
+    !key.is_empty()
+        && !value.is_empty()
+        && key.len() < max_key
+        && value.len() < max_val
+        && !contains_nul_u8(key)
+        && !contains_nul_u8(value)
+        && (!has_prev || bytes_lex_lt(prev_key, key))
+}
+
+/// The length and NUL rules of a dataset name; the caller checks UTF-8.
+pub fn valid_named_key_structure(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && (bytes.len() as u64) <= MAX_NAME && !contains_nul_u8(bytes)
+}
+
+/// Adds one catalog entry: six words, the name, and one word per axis.
+pub fn named_catalog_add_entry_len(
+    current: u64,
+    name_len: usize,
+    global_len: usize,
+    extra_len: usize,
+) -> Result<u64, MpiProtocolKernelError> {
+    let rank = match global_len.checked_add(extra_len) {
+        Some(rank) => rank,
+        None => return Err(MpiProtocolKernelError::CatalogBytesLimit),
+    };
+    let fields = match 48u64.checked_add(name_len as u64) {
+        Some(fields) => fields,
+        None => return Err(MpiProtocolKernelError::CatalogBytesLimit),
+    };
+    let words = match (rank as u64).checked_mul(8) {
+        Some(words) => words,
+        None => return Err(MpiProtocolKernelError::CatalogBytesLimit),
+    };
+    let fields = match fields.checked_add(words) {
+        Some(fields) => fields,
+        None => return Err(MpiProtocolKernelError::CatalogBytesLimit),
+    };
+    match current.checked_add(fields) {
+        Some(total) => Ok(total),
+        None => Err(MpiProtocolKernelError::CatalogBytesLimit),
+    }
+}
+
+pub fn checked_catalog_len_usize(total: u64) -> Result<usize, MpiProtocolKernelError> {
+    if total > usize::MAX as u64 {
+        return Err(MpiProtocolKernelError::CatalogBytesLimit);
+    }
+    Ok(total as usize)
+}
+
+/// Bit 32 marks an unsupported scalar whose code is the low 32 bits; the
+/// other failures are the exact values `1..=9`.
+pub fn decode_named_failure_status(status: u64) -> Option<NamedFailureKind> {
+    if status & STATUS_UNSUPPORTED_SCALAR == STATUS_UNSUPPORTED_SCALAR {
+        return Some(NamedFailureKind::UnsupportedScalar {
+            code: status & u32::MAX as u64,
+        });
+    }
+    match status {
+        STATUS_CONTAINER_HEADER => Some(NamedFailureKind::ContainerHeader),
+        STATUS_CONTAINER_SIZE => Some(NamedFailureKind::ContainerSize),
+        STATUS_RECORD_LIMIT => Some(NamedFailureKind::RecordLimit),
+        STATUS_METADATA_READ => Some(NamedFailureKind::MetadataRead),
+        STATUS_ALLOCATION => Some(NamedFailureKind::Allocation),
+        STATUS_DIMENSIONS_ALLOCATION => Some(NamedFailureKind::DimensionsAllocation),
+        STATUS_INDEX_ALLOCATION => Some(NamedFailureKind::IndexAllocation),
+        STATUS_CATALOG_BYTES => Some(NamedFailureKind::CatalogBytes),
+        STATUS_CATALOG_ENCODING => Some(NamedFailureKind::CatalogEncoding),
+        _ => None,
+    }
 }

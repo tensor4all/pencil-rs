@@ -1,6 +1,9 @@
 use crate::mpi_io::{abort_unrecoverable, agree_phase};
-use crate::{IoError, ffi};
+use crate::{IoError, ffi, mpi_protocol_kernel};
 use mpi::collective::{CommunicatorCollectives, SystemOperation};
+
+const _: () =
+    assert!(crate::MAX_DESCRIPTOR_BYTES == mpi_protocol_kernel::MAX_OPTIONS_DESCRIPTOR_BYTES);
 
 /// Payload calls only; all ranks must still participate in metadata and cleanup.
 #[non_exhaustive]
@@ -121,18 +124,14 @@ pub(crate) fn agree_controls<C: CommunicatorCollectives>(
 ) -> Result<(), IoError> {
     let descriptor = (|| {
         let mut bytes = Vec::new();
-        let size = hints
-            .iter()
-            .try_fold(16 + extra.len() * 8, |n, (k, v)| {
-                n.checked_add(16 + k.len() + v.len())
-            })
-            .ok_or(IoError::SizeLimit {
-                what: "options descriptor",
-            })?;
-        if size > crate::MAX_DESCRIPTOR_BYTES {
-            return Err(IoError::SizeLimit {
-                what: "options descriptor",
-            });
+        let limit = |_| IoError::SizeLimit {
+            what: "options descriptor",
+        };
+        let mut size =
+            mpi_protocol_kernel::options_descriptor_base_size(extra.len()).map_err(limit)?;
+        for (key, value) in hints {
+            size = mpi_protocol_kernel::options_descriptor_add_hint(size, key.len(), value.len())
+                .map_err(limit)?;
         }
         bytes
             .try_reserve_exact(size)
@@ -143,14 +142,19 @@ pub(crate) fn agree_controls<C: CommunicatorCollectives>(
             bytes.extend_from_slice(&x.to_le_bytes());
         }
         for (i, (key, value)) in hints.iter().enumerate() {
-            if key.is_empty()
-                || value.is_empty()
-                || key.len() >= mpi::ffi::MPI_MAX_INFO_KEY as usize
-                || value.len() >= mpi::ffi::MPI_MAX_INFO_VAL as usize
-                || key.contains('\0')
-                || value.contains('\0')
-                || (i > 0 && hints[i - 1].0 >= *key)
-            {
+            let prev = if i > 0 {
+                hints[i - 1].0.as_bytes()
+            } else {
+                b""
+            };
+            if !mpi_protocol_kernel::valid_mpi_hint_bytes(
+                key.as_bytes(),
+                value.as_bytes(),
+                mpi::ffi::MPI_MAX_INFO_KEY as usize,
+                mpi::ffi::MPI_MAX_INFO_VAL as usize,
+                i > 0,
+                prev,
+            ) {
                 return Err(IoError::InvalidInput("invalid or duplicate MPI hint"));
             }
             for s in [key, value] {
