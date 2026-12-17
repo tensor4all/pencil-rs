@@ -238,8 +238,9 @@ disjoint, hold `global.prod * extra.prod` elements and end at the payload end.
 `chunkedLayoutWords_inj` shows that equal header words mean an equal layout and
 commit word, so `chunked_scan_and_read_refines_spec` can derive the chunked file
 and read contracts from the byte comparisons in `scan` and `read_inner`. The scan
-model takes the framing checks and the stored layout as inputs and assumes a
-supported scalar type equal to the reader's. `rawRead_refines_spec` decodes each
+model takes the framing checks (the prefix, scalar and rank words, and the stored
+layout's geometry, partition, rank-step and end checks) and the stored layout as
+inputs, and assumes a supported scalar type equal to the reader's. `rawRead_refines_spec` decodes each
 logical element from the file bytes, reversing each component of a big-endian
 file. It reads the whole logical payload and assumes a faithful MPI subarray
 transfer of each rank's part.

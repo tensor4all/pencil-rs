@@ -318,9 +318,11 @@ theorem chunkedLayoutWords_inj (A B : ChunkedLayout N M ranks) (a b : ℕ) :
   simp only [ChunkedLayout.mk.injEq]
   exact ⟨List.ofFn_inj.1 hg, hx, List.ofFn_inj.1 hgrid, flatten_ofFn_inj _ _ hc, hd', hp'⟩
 
-/-- What `chunked.rs::scan` sees of a file: its byte count, whether its prefix and its length,
-file-size, scalar and rank words pass `chunked_validate_prefix`, `chunked_parse_scalar_header`
-and `chunked_parse_ranks` (`framingOk`), the layout its header encodes and its commit word. -/
+/-- What `chunked.rs::scan` sees of a file: its byte count, whether every framing check passes
+(`framingOk`), the layout its header encodes and its commit word. `framingOk` covers the prefix,
+length, file-size, scalar and rank words (`chunked_validate_prefix`, `chunked_parse_scalar_header`,
+`chunked_parse_ranks`) and the stored layout's own checks in `chunked.rs::header`: the geometry,
+each `partition_range`, each rank step and `offset == end`. -/
 structure ChunkedFileView (N M ranks : ℕ) where
   available : ℕ
   framingOk : Bool
