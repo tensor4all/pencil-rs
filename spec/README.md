@@ -165,6 +165,7 @@ A single in-place panic describes local poisoning only. It need not return.
 | [`lean/PencilSpec/Algorithm/Reductions/R2rViaC2c.lean`](lean/PencilSpec/Algorithm/Reductions/R2rViaC2c.lean) | All 8 R2R transforms via symmetric/antisymmetric embedding + complex forward DFT |
 | [`lean/PencilSpec/Algorithm/Preflight.lean`](lean/PencilSpec/Algorithm/Preflight.lean) | Complemented MAX, fixed header and chunked descriptor agreement, and preflight flags refining `Spec.Collectives` |
 | [`lean/PencilSpec/Algorithm/Collectives.lean`](lean/PencilSpec/Algorithm/Collectives.lean) | `gather` metadata and unpack, checked signed sums (with grouping-sensitive overflow counterexample), and ordered extrema / Boolean reductions refining `Spec.Collectives` |
+| [`lean/PencilSpec/Algorithm/FloatCollectives.lean`](lean/PencilSpec/Algorithm/FloatCollectives.lean) | Floating-point `sum` non-finite resolution (`sumComponentResolve` precedence, partition-invariant flags and forced `re`/`im` outcomes over `ArrayOps.reduceFlags`) and `min`/`max` empty and NaN resolution with partition-invariant exact extrema; algorithmic only, since `Spec.Collectives` excludes float sums |
 | [`lean/PencilSpec/Algorithm/DistributedFftRoute.lean`](lean/PencilSpec/Algorithm/DistributedFftRoute.lean) | Route planner (`moveToFrontPerm`, `buildRouteOrdered`), identity/local/distributed transitions, the R2C and C2R real-boundary split, the folded local view, and route execution refining `Spec.DistributedFft.globalTransform` |
 | [`lean/PencilSpec/Algorithm/SpectrumValidation.lean`](lean/PencilSpec/Algorithm/SpectrumValidation.lean) | C2R endpoint layout and walk, the chunked two-pass MAX/SUM reduction and its collective trace, and acceptance refining `Spec.DistributedFft.SpectrumAccepted` |
 | [`lean/PencilSpec/Algorithm/R2rRequest.lean`](lean/PencilSpec/Algorithm/R2rRequest.lean) | R2R/DHT request validation, kind binding, and the `R2rStages::prepare` length loop with `tenferro-fft`'s `checked_logical_dft_len` refining `Spec.DistributedFft.r2rError` |
@@ -425,6 +426,8 @@ and includes the second call after a mixed header rejection.
 | [`lean/PencilSpec/Impl/SpatialRemapKernelRefinement.lean`](lean/PencilSpec/Impl/SpatialRemapKernelRefinement.lean) | Panic-freedom on 32- and 64-bit `usize`, exact `Ok` values, `Err` variants and mutable-slice post-states of the spatial remap kernels, refined into `Algorithm.ArrayLayout` (`colMajorDecode`, `colMajorOffset`), `Algorithm.Transpose.Layout.off` and `Algorithm.SpatialRemap.SpatialRemapRouting.ValidPartition` for the request and scaled payload partitions |
 | [`lean/PencilSpec/Impl/MpiProtocolKernel.lean`](lean/PencilSpec/Impl/MpiProtocolKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-io/src/mpi_protocol_kernel.rs`](../crates/pencil-io/src/mpi_protocol_kernel.rs) (little-endian `u64` codecs, named MPI report and container headers, MPI v1 prefix, length, tail and subarray-limit checks, named record layout, header parse and acceptance, collection global payload limits); guarded by [`MpiProtocolKernel.sha256`](lean/PencilSpec/Impl/MpiProtocolKernel.sha256) |
 | [`lean/PencilSpec/Impl/MpiProtocolKernelRefinement.lean`](lean/PencilSpec/Impl/MpiProtocolKernelRefinement.lean) | Panic-freedom on 32- and 64-bit `usize` and exact results of the MPI protocol kernel: `u64` and report round trips, the named container header, the MPI v1 header checks against `Spec.IoPersistence.MpiFileContract`, the subarray limits as the guards of `Algorithm.IoFormat.buildMpiLayout`, the named record rules against `Algorithm.IoSession.NamedScan` (`recordLayout`, `validHeader`, the `scanRoot_terminates` progress bound, and `checkRecord`/`acceptRecord` on 64-bit `usize`; the exact 32-bit behaviour is in `check_named_record_spec`) with the scalar bridge to `FormatKernelRefinement.scalar_tables_refines_public`, and the collection payload limits over `Algorithm.IoFormat.checkedPrefix` |
+| [`lean/PencilSpec/Impl/ArrayControlKernel.lean`](lean/PencilSpec/Impl/ArrayControlKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-array/src/array_control_kernel.rs`](../crates/pencil-array/src/array_control_kernel.rs) (topology grid, coordinate and axis validation, non-finite flag merge and sum resolution); guarded by [`ArrayControlKernel.sha256`](lean/PencilSpec/Impl/ArrayControlKernel.sha256) |
+| [`lean/PencilSpec/Impl/ArrayControlKernelRefinement.lean`](lean/PencilSpec/Impl/ArrayControlKernelRefinement.lean) | Panic-freedom on 32- and 64-bit `usize`, exact results and unchanged output slices on every error, `validate_grid`'s error precedence composed with `LayoutKernel.checked_product` (the extent-conversion overflow is unreachable), first-axis coordinate errors with in-box outputs, the flag merge as a monoid refining `ArrayOps.NonFiniteFlags`/`reduceFlags`, and the sum outcome refining `Algorithm.FloatCollectives.sumComponentResolve` |
 
 ## Trust Boundaries and Unverified Assumptions
 
@@ -473,6 +476,11 @@ The following remain outside the formal proof boundary:
   The `pencil-io` wrappers that map
   kernel errors to `IoError`, and the MPI and HDF5 calls around them, remain
   covered by review and tests.
+- **`pencil-array` control kernel**: `array_control_kernel.rs` is extracted the
+  same way and refined in `PencilSpec.Impl.ArrayControlKernelRefinement`. The
+  `topology.rs` and `collectives.rs` wrappers that map its errors, build IEEE
+  values from its outcomes and run the MPI reductions remain covered by review
+  and tests.
 - **`pencil-fft` route kernel**: `route_kernel.rs` is extracted the same way and
   refined in `PencilSpec.Impl.FftRouteKernelRefinement`. The wrappers in
   `distributed.rs` and `distributed/unified*.rs` that map kernel errors, the

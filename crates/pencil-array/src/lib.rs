@@ -308,6 +308,7 @@
 // ponytail: rustdoc checks API restrictions; snapshots only if exact diagnostics become a contract.
 mod alltoallv_transpose;
 mod array;
+mod array_control_kernel;
 mod axis;
 mod checked;
 mod checked_partition;

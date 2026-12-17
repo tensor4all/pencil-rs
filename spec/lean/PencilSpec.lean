@@ -38,6 +38,7 @@ import PencilSpec.Algorithm.FftCollectionProtocol.Model
 import PencilSpec.Algorithm.FftCollectionProtocol.Safety
 import PencilSpec.Algorithm.FftCollectionProtocol.Mutations
 import PencilSpec.Algorithm.Collectives
+import PencilSpec.Algorithm.FloatCollectives
 import PencilSpec.Algorithm.P2pOverlap.Observation
 import PencilSpec.Algorithm.P2pOverlap.Progress
 import PencilSpec.Algorithm.P2pOverlap.Mutations
@@ -63,3 +64,5 @@ import PencilSpec.Impl.SpatialRemapKernel
 import PencilSpec.Impl.SpatialRemapKernelRefinement
 import PencilSpec.Impl.MpiProtocolKernel
 import PencilSpec.Impl.MpiProtocolKernelRefinement
+import PencilSpec.Impl.ArrayControlKernel
+import PencilSpec.Impl.ArrayControlKernelRefinement

@@ -16,6 +16,7 @@ on:
       - 'crates/pencil-array/src/transpose_kernel.rs'
       - 'crates/pencil-array/src/spatial_remap_kernel.rs'
       - 'crates/pencil-io/src/mpi_protocol_kernel.rs'
+      - 'crates/pencil-array/src/array_control_kernel.rs'
       - '.github/workflows/formal-spec.yml'
   pull_request:
     paths:
@@ -32,6 +33,7 @@ on:
       - 'crates/pencil-array/src/transpose_kernel.rs'
       - 'crates/pencil-array/src/spatial_remap_kernel.rs'
       - 'crates/pencil-io/src/mpi_protocol_kernel.rs'
+      - 'crates/pencil-array/src/array_control_kernel.rs'
       - '.github/workflows/formal-spec.yml'
   workflow_dispatch:
 
