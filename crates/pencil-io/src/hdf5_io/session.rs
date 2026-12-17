@@ -27,9 +27,8 @@ fn test_post_op(comm: &CartesianCommunicator, phase: u8) -> Result<(), IoError> 
 }
 
 const TREE: &[u8] = b"/pencil_io_tree_v4\0";
-const MAX_DEPTH: usize = 32;
-const MAX_PATH: usize = 4096;
 const MAX_COMPONENT: usize = 255;
+const _: () = assert!(MAX_COMPONENT == crate::hdf5_control_kernel::MAX_HDF5_COMPONENT);
 const MAX_OBJECTS: usize = 65_536;
 const MAX_TREE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -98,13 +97,7 @@ fn entry_header(comm: &CartesianCommunicator, op: u64) -> Result<(), IoError> {
 }
 
 fn valid_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= MAX_PATH
-        && !path.as_bytes().contains(&0)
-        && path.split('/').count() <= MAX_DEPTH
-        && path
-            .split('/')
-            .all(|c| !c.is_empty() && c != "." && c != ".." && c.len() <= MAX_COMPONENT)
+    crate::hdf5_control_kernel::valid_hdf5_path_bytes(path.as_bytes())
 }
 
 impl<'c> Hdf5FileSession<'c> {
