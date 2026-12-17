@@ -7,8 +7,9 @@ CDPATH='' cd -- "$(dirname -- "$0")"
   exit 1
 }
 
-PACKAGES_DIR=$(realpath -- .lake/packages)
-BUILD_DIR=$(realpath -- .lake/build)
+# Not realpath: macOS 12 lacks it.
+PACKAGES_DIR=$(cd -- .lake/packages && pwd -P)
+BUILD_DIR=$(cd -- .lake/build && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/pencil-layer-audit.XXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 
@@ -480,6 +481,13 @@ mock_repo=$(new_mock_repo orphan_manifest)
 cp PencilSpec/Impl/ScalarKernel.sha256 "$mock_repo/spec/lean/PencilSpec/Impl/Orphan.sha256"
 expect_manifest_rejected orphan_manifest "$mock_repo" \
   'unregistered manifest spec/lean/PencilSpec/Impl/Orphan.sha256'
+
+# 27b'. A manifest whose name joins two registered paths with a newline must be rejected.
+mock_repo=$(new_mock_repo newline_joined_manifest)
+joined=spec/lean/PencilSpec/Impl/ScalarKernel.lean$'\n'spec/lean/PencilSpec/Impl/ScalarKernel.sha256
+mkdir -p "$(dirname -- "$mock_repo/$joined")"
+cp PencilSpec/Impl/ScalarKernel.sha256 "$mock_repo/$joined"
+expect_manifest_rejected newline_joined_manifest "$mock_repo" 'unregistered manifest spec/lean/PencilSpec/Impl/ScalarKernel.lean'
 
 # 27c. A second registered kernel passes; deleting its registry row and its
 # `.sha256` together must still be caught through the Aeneas banner.

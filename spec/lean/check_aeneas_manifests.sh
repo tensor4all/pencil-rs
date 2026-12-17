@@ -50,7 +50,8 @@ while IFS= read -r -d '' path; do
             kind="Aeneas-generated file" ;;
     *) kind="manifest" ;;
   esac
-  [[ "$registered" == *$'\n'"$path"$'\n'* ]] || fail "unregistered $kind $path; add its kernel to spec/lean/aeneas_kernels.tsv"
+  # A path containing a newline could span two registered entries.
+  [[ "$path" != *$'\n'* && "$registered" == *$'\n'"$path"$'\n'* ]] || fail "unregistered $kind $path; add its kernel to spec/lean/aeneas_kernels.tsv"
 done < <(find spec/lean/PencilSpec \( -name '*.lean' -o -name '*.sha256' \) -print0)
 
 python3 -B spec/lean/aeneas_registry.py check-workflow
