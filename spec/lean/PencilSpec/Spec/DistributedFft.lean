@@ -141,9 +141,10 @@ noncomputable def globalTransform (p : Plan N) (d : ApiDir) (x : Field N) (g : C
 
 /-! ## Requests and legal distributed routes -/
 
-/-- Rust's preflight errors read as follows. `unsupported` is `MpiFftError::Unsupported`
-from `run.validate`; the Spec's static in-place gate has no Rust error because such a call
-does not typecheck. `workspaceMismatch` is
+/-- Rust's preflight errors read as follows. In a run, `unsupported` is
+`MpiFftError::Unsupported` from `run.validate`; at plan construction it is also an
+unsupported request such as an R2R shape (`r2rError`). The Spec's static in-place gate has
+no Rust error because such a call does not typecheck. `workspaceMismatch` is
 `FftError::WorkspaceMismatch` from the owner check or a missing intermediate.
 `invalidCarrierState` is `MpiFftError::InvalidCarrierState`; `.active dir` means the carrier
 state and its active layout are both the `dir` endpoint. `otherPreflight` covers

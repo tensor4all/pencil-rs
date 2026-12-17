@@ -146,8 +146,10 @@ when both fail it admits `workspaceMismatch` as well as Rust's structural
 error (`otherPreflight`). With the descriptor ready, a structural error is
 still reported as itself. Rust's later workspace checks (intermediate and
 staging extra shape, transpose lengths, active layouts, spectrum buffers) and
-the in-place carrier extra-shape and layout checks cannot fail for a workspace
-and carrier allocated from the same plan, so they are not modeled. The Rust to
+the in-place carrier extra-shape and layout checks cannot fail for a usable
+workspace and carrier allocated from the same plan, so they are not modeled. After
+an overlap panic the intermediate is poisoned and its check returns an array
+error (`otherPreflight`), but that workspace is outside the contract. The Rust to
 Spec error mapping is documented on `Spec.DistributedFft.Error`. No timing
 magnitudes, IEEE rounding, allocation counts or MPI progress are proved.
 A single in-place panic describes local poisoning only. It need not return.
@@ -369,9 +371,12 @@ Limits of the protocol model:
   word-list equality. The C2R verdict is an agreed input that
   `SpectrumValidation` justifies separately.
 - A standalone call whose ranks pass different operations, run options or plan
-  descriptors returns `CollectiveDescriptorMismatch` on every rank before
-  `run.validate`. The Spec reads it as `otherPreflight`, which the
-  `descriptorReady = false` disjunct of `RunContract` admits on each rank.
+  descriptors fails before `run.validate`. A header mismatch returns
+  `CollectiveDescriptorMismatch` on every rank. With equal headers, differing
+  descriptor words return it too, unless a rank's readiness allocation fails
+  first and every rank returns `PreparationFailed`. The Spec reads both as
+  `otherPreflight`, which the `descriptorReady = false` disjunct of
+  `RunContract` admits on each rank.
   `Job` carries one `run` per call, so the model assumes the ranks agree.
   `RunContract` is per rank: that a failed re-agreement makes every rank report
   `otherPreflight` is fixed by `invoke_descriptor_unready`, not by the Spec.
