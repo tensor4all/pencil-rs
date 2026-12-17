@@ -88,7 +88,8 @@ jobs:
         run: ./spec/lean/verify_lean.sh
 
   # The verification scripts must run on macOS's own bash 3.2 and BSD tools (#384).
-  # Intel, not arm64: `import PencilSpec` peaks near 7.7 GB and the arm64 runner has 7 GB.
+  # Intel (14 GB), not arm64 (7 GB): `import PencilSpec` peaks at 7.7 GB RSS on Linux,
+  # and on arm64 each layer-audit case took about 8 minutes, so the job timed out.
   lean-proofs-macos:
     runs-on: macos-15-intel
     timeout-minutes: 90
