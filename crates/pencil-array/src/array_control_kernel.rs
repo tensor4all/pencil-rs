@@ -153,7 +153,6 @@ pub fn validate_subcomm_axis(
 pub fn merge_nonfinite_flags(mut left: [u32; 6], right: [u32; 6]) -> [u32; 6] {
     let mut index = 0;
     while index < 6 {
-        // A select, not a conditional store, so LLVM emits a vector max.
         left[index] = if left[index] >= right[index] {
             left[index]
         } else {

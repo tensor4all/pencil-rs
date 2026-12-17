@@ -419,7 +419,7 @@ def validate_subcomm_axis
   else ok (core.result.Result.Ok ())
 
 /-- [array_control_kernel::merge_nonfinite_flags]: loop body 0:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 155:4-163:5
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 155:4-162:5
     Visibility: public -/
 @[rust_loop_body]
 def merge_nonfinite_flags_loop.body
@@ -441,7 +441,7 @@ def merge_nonfinite_flags_loop.body
   else ok (done left)
 
 /-- [array_control_kernel::merge_nonfinite_flags]: loop 0:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 155:4-163:5
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 155:4-162:5
     Visibility: public -/
 @[rust_loop]
 def merge_nonfinite_flags_loop
@@ -454,7 +454,7 @@ def merge_nonfinite_flags_loop
     (left, index)
 
 /-- [array_control_kernel::merge_nonfinite_flags]:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 153:0-165:1
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 153:0-164:1
     Visibility: public -/
 @[reducible]
 def merge_nonfinite_flags
@@ -464,7 +464,7 @@ def merge_nonfinite_flags
   merge_nonfinite_flags_loop left right 0#usize
 
 /-- [array_control_kernel::resolve_sum_nonfinite]:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 169:0-179:1
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 168:0-178:1
     Visibility: public -/
 def resolve_sum_nonfinite
   (nan : Std.U32) (positive : Std.U32) (negative : Std.U32) :
