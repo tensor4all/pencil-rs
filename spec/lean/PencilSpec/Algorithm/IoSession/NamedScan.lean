@@ -151,9 +151,6 @@ def Decision.toCatalogScalarOutcome : Decision → Option CatalogScalarOutcome
   | .stop => some .invalidTail
   | .fail _ => none
 
-theorem Decision.toCatalogScalarOutcome_stop :
-    Decision.stop.toCatalogScalarOutcome = some .invalidTail := rfl
-
 def inspect (c : Container) (seen : List Bytes) (p : ℕ) : Decision :=
   let a := c.atOffset p
   if c.size - p < 72 then .stop

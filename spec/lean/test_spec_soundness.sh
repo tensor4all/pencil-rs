@@ -2170,12 +2170,51 @@ private theorem options_local_error_precedence :
     OptionsControlInput.localError ⟨some 1, true, false, 0, true⟩ = some .invalidInput := by
   decide
 
+private def embeddedNulCatalogPaths : Fin 2 → CatalogPathInput :=
+  fun r => if r.val = 0 then ⟨1, some [97]⟩ else ⟨1, some [97, 0, 98]⟩
+
+private theorem embedded_nul_catalog_path_asymmetry :
+    CatalogPathAgreementContract embeddedNulCatalogPaths
+      (fun r => if r.val = 0 then .rejectBefore .fileOpen .collectiveDescriptorMismatch
+        else .rejectBefore .fileOpen .invalidPath) ∧
+    ¬ CatalogPathAgreementContract embeddedNulCatalogPaths
+      (fun _ => .rejectBefore .fileOpen .invalidPath) := by
+  constructor
+  · intro r
+    fin_cases r <;> simp [catalogPathGate, embeddedNulCatalogPaths,
+      CatalogPathInput.valid, Agrees, CollectiveAgree, PublicPerRankDescriptorMax]
+  · intro hall
+    have h0 := hall 0
+    simp [catalogPathGate, embeddedNulCatalogPaths, CatalogPathInput.valid,
+      Agrees, CollectiveAgree, PublicPerRankDescriptorMax] at h0
+
+private def optionsLengthMismatch : Fin 2 → OptionsControlInput Nat :=
+  fun r => if r.val = 0 then ⟨some 1, true, true, 0, true⟩ else ⟨some 2, true, true, 0, true⟩
+
+private theorem options_length_stage_rejects :
+    OptionsControlAgreementContract optionsLengthMismatch
+      (fun _ => .rejectBefore .fileOpen .collectiveDescriptorMismatch) := by
+  intro r
+  fin_cases r <;> simp [optionsControlGate, optionsLengthMismatch, OptionsControlInput.localError,
+    Agrees, CollectiveAgree, PublicPerRankDescriptorMax]
+
+private def optionsTotalLimitExceeded : Fin 1025 → OptionsControlInput Nat :=
+  fun _ => ⟨some 65536, true, true, 0, true⟩
+
+private theorem options_total_limit_rejects :
+    OptionsControlAgreementContract optionsTotalLimitExceeded
+      (fun _ => .rejectBefore .fileOpen .sizeLimit) := by
+  intro r
+  simp [optionsControlGate, optionsTotalLimitExceeded, OptionsControlInput.localError,
+    Agrees, CollectiveAgree, PublicPerRankDescriptorMax, PublicTotalDescriptorMax]
+
 theorem pre_agreement_descriptor_gates :
     Gate.proceed.toPreAgreement = some .proceed ∧
     (Gate.rejectBefore .fileOpen .invalidFile).toPreAgreement = none ∧
     CatalogPathInput.valid ⟨1, none⟩ = false ∧
     CatalogPathInput.valid ⟨1, some []⟩ = false ∧
     CatalogPathInput.valid ⟨1, some [97]⟩ = true ∧
+    CatalogPathInput.valid ⟨1, some [97, 0, 98]⟩ = false ∧
     PublicPerRankDescriptorMax = 65536 ∧ PublicTotalDescriptorMax = 67108864 ∧
     PublicAgreementChunkBytes = 512 ∧ 1613 * 41605 = PublicTotalDescriptorMax + 1 ∧
     1025 * 65536 = 67174400 ∧
@@ -2200,20 +2239,32 @@ theorem pre_agreement_descriptor_gates :
     CatalogPathAgreementContract largeCatalogPath (fun _ => .proceed) ∧
     CatalogPathAgreementContract mismatchedCatalogPaths
       (fun _ => .rejectBefore .fileOpen .collectiveDescriptorMismatch) ∧
+    CatalogPathAgreementContract embeddedNulCatalogPaths
+      (fun r => if r.val = 0 then .rejectBefore .fileOpen .collectiveDescriptorMismatch
+        else .rejectBefore .fileOpen .invalidPath) ∧
+    ¬ CatalogPathAgreementContract embeddedNulCatalogPaths
+      (fun _ => .rejectBefore .fileOpen .invalidPath) ∧
     ¬ ChunkedByteAgreement (catalogPathValues mismatchedCatalogPaths) ∧
     (ChunkedByteAgreement (catalogPathValues mismatchedCatalogPaths) ↔
       Agrees (catalogPathValues mismatchedCatalogPaths)) ∧
     OptionsControlInput.localError ⟨none, false, false, 0, true⟩ = some .sizeLimit ∧
     OptionsControlInput.localError ⟨some 1, false, false, 0, true⟩ = some .allocationFailed ∧
-    OptionsControlInput.localError ⟨some 1, true, false, 0, true⟩ = some .invalidInput := by
-  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+    OptionsControlInput.localError ⟨some 1, true, false, 0, true⟩ = some .invalidInput ∧
+    PrimaryDescriptorInput.localError ⟨7, true, false, 65537, 0, true⟩ = some .invalidPath ∧
+    OptionsControlAgreementContract optionsLengthMismatch
+      (fun _ => .rejectBefore .fileOpen .collectiveDescriptorMismatch) ∧
+    OptionsControlAgreementContract optionsTotalLimitExceeded
+      (fun _ => .rejectBefore .fileOpen .sizeLimit) := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
     primary_agreement_reduction, mixed_primary_preflight, heterogeneous_primary_errors,
     primary_gather_reservation_failure, mixed_options_preflight, exact_descriptor_limits_pass,
     total_descriptor_limit_rejects, primary_1025_rank_total_limit_rejects,
     large_catalog_path_has_no_total_cap, mismatched_catalog_paths_rejected.1,
+    embedded_nul_catalog_path_asymmetry.1, embedded_nul_catalog_path_asymmetry.2,
     mismatched_catalog_paths_rejected.2.1, mismatched_catalog_paths_rejected.2.2,
     options_local_error_precedence.1, options_local_error_precedence.2.1,
-    options_local_error_precedence.2.2⟩
+    options_local_error_precedence.2.2, rfl, options_length_stage_rejects,
+    options_total_limit_rejects⟩
 
 theorem catalog_scalar_contracts :
     (CatalogScalarContract .mpiV1 5 4 true .accept ∧

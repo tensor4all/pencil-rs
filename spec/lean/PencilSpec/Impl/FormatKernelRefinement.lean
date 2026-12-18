@@ -658,22 +658,45 @@ theorem scalar_tables_refines_public :
   · rw [← scalarStatus_refines_spec, scalarStatusImpl, ← hwv, ← hrv]
     cases r <;> rfl
 
+private def kernelScalarStatus (fmt : Format) (width : ℕ)
+    (w r : Option Std.Usize) : ScalarStatus :=
+  if w.map (·.val) = some width then .supported
+  else match r with
+    | some historical =>
+      if fmt = .namedMpi ∧ width ≠ historical.val then .unknown else .retired
+    | none => .unknown
+
+private def kernelCatalogScalarOutcome (kind : CatalogKind) (width : ℕ)
+    (namedRecordValid : Bool) (w r : Option Std.Usize) : CatalogScalarOutcome :=
+  if (kind = .namedMpiPath ∨ kind = .namedMpiSession) ∧ namedRecordValid = false then
+    .invalidTail
+  else match kernelScalarStatus kind.format width w r with
+    | .supported => .accept
+    | .retired => .unsupportedScalar
+    | .unknown => match kind with
+      | .mpiV1 => .malformedType
+      | .chunked => .invalidFile
+      | .namedMpiPath | .namedMpiSession => .invalidTail
+      | .parallelHdf5 | .hdf5Session => .collectivePrecondition
+
 theorem scalar_tables_refine_catalog_contract (code : Std.U64) :
     ∃ w r, scalar_width code = ok w ∧ retired_scalar_width code = ok r ∧
       (∀ (fmt : Format) (width : ℕ),
-        (if w.map (·.val) = some width then ScalarStatus.supported
-          else match r with
-            | some historical =>
-              if fmt = .namedMpi ∧ width ≠ historical.val then .unknown else .retired
-            | none => .unknown) = PublicScalarCodes fmt code.val width) ∧
+        kernelScalarStatus fmt width w r = PublicScalarCodes fmt code.val width) ∧
       (∀ kind width namedRecordValid,
         CatalogScalarContract kind code.val width namedRecordValid
-          (catalogScalarOutcome kind code.val width namedRecordValid)) := by
+          (kernelCatalogScalarOutcome kind width namedRecordValid w r)) := by
   obtain ⟨all, _⟩ := scalar_tables_refines_public
   obtain ⟨w, r, hw, hr, _, _, _, classification⟩ := all code
-  exact ⟨w, r, hw, hr, classification,
-    fun kind width namedRecordValid =>
-      scalarStatus_refines_catalog_contract kind code.val width namedRecordValid⟩
+  refine ⟨w, r, hw, hr, ?_, ?_⟩
+  · intro fmt width
+    exact classification fmt width
+  · intro kind width namedRecordValid
+    have hstatus : kernelScalarStatus kind.format width w r =
+        PublicScalarCodes kind.format code.val width := classification kind.format width
+    unfold CatalogScalarContract kernelCatalogScalarOutcome
+    rw [← hstatus]
+    rfl
 
 /-! ## Column-major index decoding -/
 
