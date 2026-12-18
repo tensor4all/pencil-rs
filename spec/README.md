@@ -364,9 +364,12 @@ standalone bridge maps `RankCall.standaloneHeader` and the wire operation word
 to `StandaloneHeader`, then maps header, readiness and descriptor failures to
 `standaloneEntryError`. `standaloneEntryAt_fixes_run` proves that agreed
 single-call words pin every rank's run when the encoded lengths fit in `u64`.
-`Job.withEntry`, `Reply.toStandalone` and `Reply.postStates` connect that entry
-gate to `CheckedStandaloneCall`. A single run satisfies `RunContract` on every
-rank with one shared outcome. A stage error still commits that stage's layout
+`Job.withEntry`, `Reply.toStandalone` and `Reply.postStates` connect entry
+acceptance and rejection to `CheckedStandaloneCall`. Under its single-call,
+well-formedness and `u64` length-bound hypotheses,
+`invoke_withEntry_checkedStandaloneCall` establishes that contract whether or
+not entry succeeds, assuming allowed structural inputs and usable workspaces. A single run satisfies `RunContract` on every rank with
+one shared outcome. A stage error still commits that stage's layout
 on every rank, a stage fault never yields success, a deferred local error is
 reported before the C2R verdict, and an agreed transition error takes priority
 over a deferred one. While a call is in flight the caller sees the old carrier,
@@ -393,9 +396,17 @@ Limits of the protocol model:
   standalone multi-rank contract. It pins each local preflight error, reports
   `otherPreflight` on peers without a local error, and rejects structural inputs
   outside `none` and `otherPreflight`. `CheckedStandaloneCall` requires an
-  injective operation encoding and consistent single-call headers. The protocol
+  injective operation encoding and, when entry succeeds, consistent single-call
+  headers. The protocol
   bridge proves these conditions for well-formed single calls with `u64`-bounded
-  encoded lengths. The static in-place type gate still takes precedence.
+  encoded lengths. Plain `Job.invoke` carries one run, so it assumes rank
+  agreement. `Job.withEntry` uses rank 0's run even when entry fails; its
+  rank-wise agreement is proved only when `standaloneEntryAt calls = none`.
+  The static in-place type gate still takes precedence.
+- Descriptor readiness allocation precedes the descriptor min/max comparison.
+  A readiness allocation failure (`PreparationFailed`) therefore preempts a
+  descriptor mismatch (`CollectiveDescriptorMismatch`); both map to
+  `otherPreflight` in the Spec.
 - A member's inner `begin_run` re-agreement is modeled only by each rank's
   allocation result (`Setup.reagreed`, the member job's `descriptorReady`).
   Any failure is agreed, so every rank reports `.member k .otherPreflight`,

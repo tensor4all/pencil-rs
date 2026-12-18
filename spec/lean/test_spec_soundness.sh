@@ -1714,6 +1714,25 @@ theorem checked_standalone_fft_preflight :
       (fun _ : Fin 2 => 10) noStandaloneStructural (.completed .success)
       standaloneWitnessMembers standaloneWitnessOutputs standaloneWitnessWorkspaces
       standaloneWitnessWorkspaces ∧
+    standaloneEntryError standaloneWitnessHeaders .mismatch = some .otherPreflight ∧
+    resourceError oop true (standaloneWitnessMembers 0) (asymmetricStandaloneWorkspaces 0) =
+      some .workspaceMismatch ∧
+    standalonePreflightErrors oop .sameType standaloneWitnessMembers asymmetricStandaloneWorkspaces
+      noStandaloneStructural false = some (fun _ => .otherPreflight) ∧
+    ¬ CheckedStandaloneCall standaloneWitnessEncode standaloneWitnessHeaders .mismatch oop .sameType
+      (fun _ : Fin 2 => 10) noStandaloneStructural
+      (.preflightRejected asymmetricStandaloneErrors) standaloneWitnessMembers
+      standaloneWitnessMembers asymmetricStandaloneWorkspaces asymmetricStandaloneWorkspaces ∧
+    ¬ CheckedStandaloneCall standaloneWitnessEncode standaloneWitnessHeaders .mismatch oop .sameType
+      (fun _ : Fin 2 => 10) noStandaloneStructural (.completed .success)
+      standaloneWitnessMembers standaloneWitnessOutputs asymmetricStandaloneWorkspaces
+      asymmetricStandaloneWorkspaces ∧
+    ¬ CheckedStandaloneRun ip .sameType (fun _ : Fin 2 => 10) noStandaloneStructural true
+      (.completed .ipPanic) (fun _ => initialMember) (fun _ => poisonedMember)
+      (fun _ => workspace) (fun _ => workspace) ∧
+    ¬ CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10) noStandaloneStructural true
+      (.completed (.preflightErr .otherPreflight)) standaloneWitnessMembers
+      standaloneWitnessMembers standaloneWitnessWorkspaces standaloneWitnessWorkspaces ∧
     standaloneEntryError inconsistentStandaloneHeaders .agreed = some .otherPreflight ∧
     ¬ CheckedStandaloneCall constantStandaloneEncode standaloneWitnessHeaders .agreed oop .sameType
       (fun _ : Fin 2 => 10) noStandaloneStructural (.completed .success)
@@ -1773,8 +1792,18 @@ theorem checked_standalone_fft_preflight :
     · intro _
       exact ⟨rfl, ⟨false, rfl⟩⟩
     · simpa [hGoodEntry] using hGoodRun
+  have hMismatchEntry : standaloneEntryError standaloneWitnessHeaders .mismatch =
+      some .otherPreflight := by
+    simp [standaloneEntryError, standaloneWitnessHeaders, standaloneWitnessHeader]
+  have hMismatchLocal : resourceError oop true (standaloneWitnessMembers 0)
+      (asymmetricStandaloneWorkspaces 0) = some .workspaceMismatch := by
+    decide
+  have hMismatchPreflight : standalonePreflightErrors oop .sameType standaloneWitnessMembers
+      asymmetricStandaloneWorkspaces noStandaloneStructural false = some (fun _ => .otherPreflight) := by
+    decide
   refine ⟨hAsymmetric, hAsymChecked, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, hDeadReject,
-    hInvalidStructural, hUnwindChecked, hGoodEntry, hGoodCall, ?_, ?_, ?_⟩
+    hInvalidStructural, hUnwindChecked, hGoodEntry, hGoodCall, hMismatchEntry, hMismatchLocal,
+    hMismatchPreflight, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · unfold RunContract
     refine ⟨rfl, Or.inl ?_, ?_⟩
     · simp [resourceError, OwnershipContract, overlapUnsupported,
@@ -1806,6 +1835,21 @@ theorem checked_standalone_fft_preflight :
   · simpa using hPrecedence.1
   · simpa using hPrecedence.2.1
   · simpa using hPrecedence.2.2
+  · intro h
+    have hrun := h.2.2
+    simp [CheckedStandaloneRun, hMismatchEntry, hMismatchPreflight] at hrun
+    rcases hrun with ⟨_, _, ⟨herrors, _⟩⟩
+    have h0 := congrFun herrors 0
+    simp [asymmetricStandaloneErrors] at h0
+  · intro h
+    have hrun := h.2.2
+    simp [CheckedStandaloneRun, hMismatchEntry, hMismatchPreflight] at hrun
+  · intro h
+    have hrun := h.2.2
+    simp [unwindStandalone_no_preflight] at hrun
+  · intro h
+    have hrun := h.2.2
+    simp [standaloneWitness_no_preflight] at hrun
   · simp [standaloneEntryError, inconsistentStandaloneHeaders, standaloneWitnessHeader]
   · intro h
     have hbad : ¬ StandaloneOpEncodeInjective constantStandaloneEncode := by

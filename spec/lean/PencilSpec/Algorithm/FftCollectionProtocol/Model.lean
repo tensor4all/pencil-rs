@@ -1264,7 +1264,6 @@ theorem invoke_withEntry_checkedStandaloneCall [NeZero n] (j : Job n α)
     (bounded : ∀ r, (calls r).desc.shape.length < 2 ^ 64 ∧
       (calls r).desc.grid.length < 2 ^ 64 ∧ (calls r).desc.words.length < 2 ^ 64)
     (wellFormed : ∀ r, (calls r).WellFormed)
-    (entered : standaloneEntryAt calls = none)
     (structural : ∀ r, j.structural r = none ∨ j.structural r = some .otherPreflight)
     (usable : ∀ r, (ws r).poisoned = false) :
     let job := Job.withEntry j calls
@@ -1273,24 +1272,46 @@ theorem invoke_withEntry_checkedStandaloneCall [NeZero n] (j : Job n α)
     CheckedStandaloneCall standaloneWireEncode (fun r => (calls r).standaloneHeader)
       (specDescriptor calls) job.run job.kind job.expected job.structural reply.toStandalone x states.1
       (fun r => (ws r).abs) states.2 ∧
-      ∀ r, (calls r).run j.run.plan = job.run := by
+      (standaloneEntryAt calls = none →
+        ∀ r, (calls r).run j.run.plan = job.run) := by
   let job := Job.withEntry j calls
   let reply := job.invoke x ws
   let states := reply.postStates x ws
-  have callReady : ∀ r, (calls r).ready = true := by
-    intro r
-    by_contra hnot
-    have hnotAll : ¬ ∀ s, (calls s).ready = true := by
-      intro hall
-      exact hnot (hall r)
-    have hfail : standaloneEntryAt calls = some .otherPreflight := by
-      simp [standaloneEntryAt, single, hnotAll]
-    rw [hfail] at entered
-    cases entered
-  have headerEntry : standaloneEntryError (fun r => (calls r).standaloneHeader)
-      (specDescriptor calls) = none := by
-    rw [← standaloneEntryAt_eq_standaloneEntryError calls single bounded]
-    exact entered
+  have entryBridge := standaloneEntryAt_eq_standaloneEntryError calls single bounded
+  have jobReadyIff : (∀ r, job.descriptorReady r = true) ↔
+      standaloneEntryError (fun r => (calls r).standaloneHeader) (specDescriptor calls) = none := by
+    constructor
+    · intro h
+      have h0 : (calls 0).ready = true ∧ decide (standaloneEntryAt calls = none) = true := by
+        simpa [job, Job.withEntry, Bool.and_eq_true_iff] using h 0
+      have hentered : decide (standaloneEntryAt calls = none) = true := h0.2
+      have hentered' : standaloneEntryAt calls = none := of_decide_eq_true hentered
+      simpa only [entryBridge] using hentered'
+    · intro hentry r
+      have hentered : standaloneEntryAt calls = none := by
+        rw [entryBridge]
+        exact hentry
+      have hready : (calls r).ready = true := by
+        by_contra hnot
+        have hnotAll : ¬ ∀ s, (calls s).ready = true := by
+          intro hall
+          exact hnot (hall r)
+        have hfail : standaloneEntryAt calls = some .otherPreflight := by
+          simp [standaloneEntryAt, single, hnotAll]
+        rw [hfail] at hentered
+        cases hentered
+      simp [job, Job.withEntry, hready, hentered]
+  have descriptorReadyEq : decide (∀ r, job.descriptorReady r = true) =
+      decide (standaloneEntryError (fun r => (calls r).standaloneHeader)
+        (specDescriptor calls) = none) := by
+    by_cases hready : ∀ r, job.descriptorReady r = true
+    · have hentry := jobReadyIff.mp hready
+      simp [hready, hentry]
+    · have hentry : ¬ standaloneEntryError
+          (fun r => (calls r).standaloneHeader) (specDescriptor calls) = none := by
+        intro h
+        exact hready (jobReadyIff.mpr h)
+      simp [hready, hentry]
   have hdir : job.run.dir = (calls 0).dir := by rfl
   have hip : job.run.inPlace = (calls 0).inPlace := by rfl
   have hov : job.run.overlap = (calls 0).overlap := by rfl
@@ -1306,9 +1327,6 @@ theorem invoke_withEntry_checkedStandaloneCall [NeZero n] (j : Job n α)
       have hword' := hword
       rw [← hdir, ← hip, ← hov] at hword'
       exact hword'
-  have jobReady : ∀ r, job.descriptorReady r = true := by
-    intro r
-    simp [job, Job.withEntry, entered, callReady r]
   have runChecked := invoke_checkedStandaloneRun job x ws structural usable
   have callChecked : CheckedStandaloneCall standaloneWireEncode
       (fun r => (calls r).standaloneHeader) (specDescriptor calls) job.run job.kind job.expected
@@ -1316,13 +1334,18 @@ theorem invoke_withEntry_checkedStandaloneCall [NeZero n] (j : Job n α)
     refine ⟨standaloneWireEncode_injective, ?_, ?_⟩
     · intro _
       exact headerRun
-    · simpa [job, reply, states, Job.withEntry, callReady, entered, headerEntry] using runChecked
+    · have runChecked' : CheckedStandaloneRun job.run job.kind job.expected job.structural
+          (decide (standaloneEntryError (fun r => (calls r).standaloneHeader)
+            (specDescriptor calls) = none)) reply.toStandalone x states.1
+          (fun r => (ws r).abs) states.2 := by
+        simpa only [reply, states, descriptorReadyEq] using runChecked
+      simpa only [reply, states] using runChecked'
   refine ⟨?_, ?_⟩
   · simpa [job, reply, states] using callChecked
-  · intro r
+  · intro entered r
+    have runAgreement := standaloneEntryAt_fixes_run calls j.run.plan single bounded wellFormed entered r
     calc
-      (calls r).run j.run.plan = (calls 0).run j.run.plan :=
-        standaloneEntryAt_fixes_run calls j.run.plan single bounded wellFormed entered r
+      (calls r).run j.run.plan = (calls 0).run j.run.plan := runAgreement
       _ = job.run := rfl
 
 /-! ## The standalone call sequence -/
