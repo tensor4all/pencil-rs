@@ -658,6 +658,23 @@ theorem scalar_tables_refines_public :
   · rw [← scalarStatus_refines_spec, scalarStatusImpl, ← hwv, ← hrv]
     cases r <;> rfl
 
+theorem scalar_tables_refine_catalog_contract (code : Std.U64) :
+    ∃ w r, scalar_width code = ok w ∧ retired_scalar_width code = ok r ∧
+      (∀ (fmt : Format) (width : ℕ),
+        (if w.map (·.val) = some width then ScalarStatus.supported
+          else match r with
+            | some historical =>
+              if fmt = .namedMpi ∧ width ≠ historical.val then .unknown else .retired
+            | none => .unknown) = PublicScalarCodes fmt code.val width) ∧
+      (∀ kind width namedRecordValid,
+        CatalogScalarContract kind code.val width namedRecordValid
+          (catalogScalarOutcome kind code.val width namedRecordValid)) := by
+  obtain ⟨all, _⟩ := scalar_tables_refines_public
+  obtain ⟨w, r, hw, hr, _, _, _, classification⟩ := all code
+  exact ⟨w, r, hw, hr, classification,
+    fun kind width namedRecordValid =>
+      scalarStatus_refines_catalog_contract kind code.val width namedRecordValid⟩
+
 /-! ## Column-major index decoding -/
 
 private lemma take_succ_set {l : List ℕ} {a : ℕ} (v : ℕ) (h : a < l.length) :

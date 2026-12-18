@@ -1911,6 +1911,353 @@ theorem mixed_member_outcome :
 
 end Distributed
 
+open PencilSpec.Spec.IoPersistence PencilSpec.Spec.Collectives
+
+/-! ## pencil-io pre-agreement and catalog scalar contracts -/
+
+private def primaryAgreed : Fin 2 → PrimaryDescriptorInput Nat :=
+  fun _ => ⟨7, true, true, 104, 9, true⟩
+
+private theorem primary_agreement_reduction :
+    DescriptorAgreement .single (fun r => (primaryAgreed r).payload) (fun _ => .proceed) := by
+  have hOp : Agrees (fun r => (primaryAgreed r).operation) := by
+    simp [Agrees, CollectiveAgree, primaryAgreed]
+  have hValid : ∀ r, (primaryAgreed r).osBytesOk = true ∧ (primaryAgreed r).hasNoNul = true := by
+    intro r; simp [primaryAgreed]
+  have hLen : Agrees (fun r => (primaryAgreed r).byteLen) ∧
+      ∀ r, (primaryAgreed r).byteLen ≤ PublicPerRankDescriptorMax := by
+    constructor
+    · simp [Agrees, CollectiveAgree, primaryAgreed]
+    · intro r; simp [primaryAgreed, PublicPerRankDescriptorMax]
+  have hTotal : 2 * (primaryAgreed 0).byteLen ≤ PublicTotalDescriptorMax := by decide
+  have hAlloc : ∀ r, (primaryAgreed r).gatherAllocOk = true := by intro r; rfl
+  have reduction := fullDescriptorAgreement_reduces_to_descriptorAgreement
+    .single primaryAgreed (fun _ => .proceed) hOp hValid hLen hTotal hAlloc
+  apply reduction.mp
+  refine ⟨fun _ => .proceed, ?_, ?_⟩
+  · intro r
+    simp [fullDescriptorGate, primaryAgreed, PrimaryDescriptorInput.localError,
+      PrimaryDescriptorInput.header, Agrees, CollectiveAgree,
+      PublicPerRankDescriptorMax, PublicTotalDescriptorMax]
+  · intro r; rfl
+
+private def mixedPrimary : Fin 2 → PrimaryDescriptorInput Nat := fun r =>
+  if r.val = 0 then ⟨7, true, true, 104, 9, true⟩ else ⟨7, true, false, 104, 9, true⟩
+
+private theorem mixed_primary_preflight :
+    FullDescriptorAgreementContract .single mixedPrimary
+      (fun r => if r.val = 0 then .rejectBefore .fileOpen .collectiveDescriptorMismatch
+        else .rejectBefore .fileOpen .invalidPath) := by
+  intro r
+  fin_cases r <;> simp [fullDescriptorGate, mixedPrimary, PrimaryDescriptorInput.localError,
+    PrimaryDescriptorInput.header, Agrees, CollectiveAgree, Access.boundary,
+    PublicPerRankDescriptorMax]
+
+private def heterogeneousPrimary : Fin 2 → PrimaryDescriptorInput Nat := fun r =>
+  if r.val = 0 then ⟨7, false, true, 104, 9, true⟩ else ⟨7, true, true, 65537, 9, true⟩
+
+private theorem heterogeneous_primary_errors :
+    FullDescriptorAgreementContract .single heterogeneousPrimary
+      (fun r => if r.val = 0 then .rejectBefore .fileOpen .invalidPath
+        else .rejectBefore .fileOpen .sizeLimit) := by
+  intro r
+  fin_cases r <;> simp [fullDescriptorGate, heterogeneousPrimary, PrimaryDescriptorInput.localError,
+    PrimaryDescriptorInput.header, Agrees, CollectiveAgree, Access.boundary,
+    PublicPerRankDescriptorMax]
+
+private def allocationFailurePrimary : Fin 2 → PrimaryDescriptorInput Nat := fun r =>
+  if r.val = 0 then ⟨7, true, true, 104, 9, true⟩ else ⟨7, true, true, 104, 9, false⟩
+
+private theorem primary_gather_reservation_failure :
+    FullDescriptorAgreementContract .single allocationFailurePrimary
+      (fun r => if r.val = 0 then .rejectBefore .fileOpen .collectivePrecondition
+        else .rejectBefore .fileOpen .allocationFailed) := by
+  intro r
+  fin_cases r <;> simp [fullDescriptorGate, allocationFailurePrimary,
+    PrimaryDescriptorInput.localError, PrimaryDescriptorInput.header, Agrees, CollectiveAgree,
+    Access.boundary, PublicPerRankDescriptorMax, PublicTotalDescriptorMax]
+
+private def mixedOptions : Fin 2 → OptionsControlInput Nat := fun r =>
+  if r.val = 0 then ⟨some 1, true, true, 3, true⟩ else ⟨none, true, true, 3, true⟩
+
+private theorem mixed_options_preflight :
+    OptionsControlAgreementContract mixedOptions
+      (fun r => if r.val = 0 then .rejectBefore .fileOpen .collectivePrecondition
+        else .rejectBefore .fileOpen .sizeLimit) := by
+  intro r
+  fin_cases r <;> simp [optionsControlGate, mixedOptions, OptionsControlInput.localError,
+    PublicPerRankDescriptorMax]
+
+private def mismatchPathBytes : List UInt8 := List.replicate 520 97
+private def mismatchPathBytes' : List UInt8 :=
+  List.replicate 515 97 ++ (98 : UInt8) :: List.replicate 4 97
+private def mismatchedCatalogPaths : Fin 2 → CatalogPathInput :=
+  Fin.cases ⟨1, some mismatchPathBytes⟩ (fun _ => ⟨1, some mismatchPathBytes'⟩)
+
+private theorem mismatched_catalog_paths_rejected :
+    CatalogPathAgreementContract mismatchedCatalogPaths
+      (fun _ => .rejectBefore .fileOpen .collectiveDescriptorMismatch) ∧
+    ¬ ChunkedByteAgreement (catalogPathValues mismatchedCatalogPaths) ∧
+    (ChunkedByteAgreement (catalogPathValues mismatchedCatalogPaths) ↔
+      Agrees (catalogPathValues mismatchedCatalogPaths)) := by
+  have bytesNe : mismatchPathBytes ≠ mismatchPathBytes' := by
+    have absent : (98 : UInt8) ∉ mismatchPathBytes := by
+      change (98 : UInt8) ∉ List.replicate 520 97
+      simp only [List.mem_replicate]
+      norm_num
+    have present : (98 : UInt8) ∈ mismatchPathBytes' := by
+      change (98 : UInt8) ∈ List.replicate 515 97 ++ (98 : UInt8) :: List.replicate 4 97
+      exact List.mem_append_right _ List.mem_cons_self
+    intro equal
+    have presentBase : (98 : UInt8) ∈ mismatchPathBytes :=
+      Eq.mp (congrArg (fun xs : List UInt8 => (98 : UInt8) ∈ xs) equal).symm present
+    exact absent presentBase
+  have input0 : mismatchedCatalogPaths 0 = ⟨1, some mismatchPathBytes⟩ := rfl
+  have input1 : mismatchedCatalogPaths 1 = ⟨1, some mismatchPathBytes'⟩ := rfl
+  have length0 : mismatchPathBytes.length = 520 := by
+    simp only [mismatchPathBytes, List.length_replicate]
+  have length1 : mismatchPathBytes'.length = 520 := by
+    change (List.replicate 515 97 ++ (98 : UInt8) :: List.replicate 4 97).length = 520
+    simp only [List.length_append, List.length_cons, List.length_replicate]
+  have noMem0 : (0 : UInt8) ∉ mismatchPathBytes := by
+    change (0 : UInt8) ∉ List.replicate 520 97
+    simp only [List.mem_replicate]
+    norm_num
+  have noMem1 : (0 : UInt8) ∉ mismatchPathBytes' := by
+    change (0 : UInt8) ∉ List.replicate 515 97 ++ (98 : UInt8) :: List.replicate 4 97
+    simp only [List.mem_append, List.mem_replicate, List.mem_cons]
+    norm_num
+  have noNul0 : mismatchPathBytes.contains 0 = false := by
+    cases h : mismatchPathBytes.contains 0 with
+    | false => rfl
+    | true => exact False.elim (noMem0 (List.contains_iff_mem.mp h))
+  have noNul1 : mismatchPathBytes'.contains 0 = false := by
+    cases h : mismatchPathBytes'.contains 0 with
+    | false => rfl
+    | true => exact False.elim (noMem1 (List.contains_iff_mem.mp h))
+  have nonempty0 : mismatchPathBytes ≠ [] := by
+    intro h
+    have := congrArg List.length h
+    rw [length0] at this
+    simp at this
+  have nonempty1 : mismatchPathBytes' ≠ [] := by
+    intro h
+    have := congrArg List.length h
+    rw [length1] at this
+    simp at this
+  have noAgree : ¬ Agrees (catalogPathValues mismatchedCatalogPaths) := by
+    intro h
+    have pairwise : ∀ r s, catalogPathValues mismatchedCatalogPaths r =
+        catalogPathValues mismatchedCatalogPaths s := by
+      simpa [Agrees, CollectiveAgree] using h
+    have different := pairwise 0 1
+    change mismatchPathBytes = mismatchPathBytes' at different
+    exact bytesNe different
+  have noChunk : ¬ ChunkedByteAgreement (catalogPathValues mismatchedCatalogPaths) :=
+    fun h => noAgree ((chunkedByteAgrees_iff_agrees _).mp h)
+  have ops : Agrees (fun r => (mismatchedCatalogPaths r).operation) := by
+    apply (show Agrees (fun r => (mismatchedCatalogPaths r).operation) ↔
+      ∀ r s, (mismatchedCatalogPaths r).operation = (mismatchedCatalogPaths s).operation from
+      by simp [Agrees, CollectiveAgree]).2
+    intro r s
+    fin_cases r <;> fin_cases s <;> simp [input0, input1]
+  have valid : ∀ r, (mismatchedCatalogPaths r).valid = true := by
+    intro r
+    fin_cases r
+    · change (!mismatchPathBytes.isEmpty &&
+        mismatchPathBytes.length ≤ PublicPerRankDescriptorMax &&
+        !mismatchPathBytes.contains 0) = true
+      rw [List.isEmpty_eq_false_iff.mpr nonempty0, length0, noNul0]
+      norm_num [PublicPerRankDescriptorMax]
+    · change (!mismatchPathBytes'.isEmpty &&
+        mismatchPathBytes'.length ≤ PublicPerRankDescriptorMax &&
+        !mismatchPathBytes'.contains 0) = true
+      rw [List.isEmpty_eq_false_iff.mpr nonempty1, length1, noNul1]
+      norm_num [PublicPerRankDescriptorMax]
+  have lengths : Agrees (fun r => (catalogPathValues mismatchedCatalogPaths r).length) := by
+    apply (show Agrees (fun r => (catalogPathValues mismatchedCatalogPaths r).length) ↔
+      ∀ r s, (catalogPathValues mismatchedCatalogPaths r).length =
+        (catalogPathValues mismatchedCatalogPaths s).length from
+      by simp [Agrees, CollectiveAgree]).2
+    intro r s
+    fin_cases r <;> fin_cases s <;> simp [catalogPathValues, input0, input1, length0, length1]
+  refine ⟨?_, noChunk, chunkedByteAgrees_iff_agrees _⟩
+  intro r
+  change .rejectBefore .fileOpen .collectiveDescriptorMismatch =
+    catalogPathGate mismatchedCatalogPaths r
+  have pathGate : catalogPathGate mismatchedCatalogPaths r =
+      .rejectBefore .fileOpen .collectiveDescriptorMismatch := by
+    simp [catalogPathGate, ops, valid, lengths, noChunk]
+  exact pathGate.symm
+
+private def exactLimitPrimary : Fin 1024 → PrimaryDescriptorInput Nat :=
+  fun _ => ⟨7, true, true, 65536, 9, true⟩
+
+private theorem exact_descriptor_limits_pass :
+    FullDescriptorAgreementContract .single exactLimitPrimary (fun _ => .proceed) := by
+  intro r
+  simp [fullDescriptorGate, exactLimitPrimary, PrimaryDescriptorInput.localError,
+    PrimaryDescriptorInput.header, Agrees, CollectiveAgree, PublicPerRankDescriptorMax,
+    PublicTotalDescriptorMax]
+
+private def totalLimitExceededPrimary : Fin 1613 → PrimaryDescriptorInput Nat :=
+  fun _ => ⟨7, true, true, 41605, 9, true⟩
+
+private theorem total_descriptor_limit_rejects :
+    FullDescriptorAgreementContract .single totalLimitExceededPrimary
+      (fun _ => .rejectBefore .fileOpen .sizeLimit) := by
+  intro r
+  simp [fullDescriptorGate, totalLimitExceededPrimary, PrimaryDescriptorInput.localError,
+    PrimaryDescriptorInput.header, Agrees, CollectiveAgree, Access.boundary,
+    PublicPerRankDescriptorMax, PublicTotalDescriptorMax]
+
+private def primary1025Ranks : Fin 1025 → PrimaryDescriptorInput Nat :=
+  fun _ => ⟨7, true, true, 65536, 9, true⟩
+
+private theorem primary_1025_rank_total_limit_rejects :
+    FullDescriptorAgreementContract .single primary1025Ranks
+      (fun _ => .rejectBefore .fileOpen .sizeLimit) := by
+  intro r
+  simp [fullDescriptorGate, primary1025Ranks, PrimaryDescriptorInput.localError,
+    PrimaryDescriptorInput.header, Agrees, CollectiveAgree, Access.boundary,
+    PublicPerRankDescriptorMax, PublicTotalDescriptorMax]
+
+private def largePathBytes : List UInt8 := List.replicate 65536 97
+private def largeCatalogPath : Fin 1025 → CatalogPathInput :=
+  fun _ => ⟨1, some largePathBytes⟩
+
+private theorem large_path_is_valid :
+    CatalogPathInput.valid ⟨1, some largePathBytes⟩ = true := by
+  have pathLength : largePathBytes.length = 65536 := by
+    simp only [largePathBytes, List.length_replicate]
+  have pathNonempty : largePathBytes ≠ [] := by
+    intro h
+    have hlen := congrArg List.length h
+    rw [pathLength] at hlen
+    simp at hlen
+  have noNul : largePathBytes.contains 0 = false := by
+    have noZero : (0 : UInt8) ∉ largePathBytes := by
+      change (0 : UInt8) ∉ List.replicate 65536 97
+      simp only [List.mem_replicate]
+      norm_num
+    cases h : largePathBytes.contains 0 with
+    | false => rfl
+    | true => exact False.elim (noZero (List.contains_iff_mem.mp h))
+  change (!largePathBytes.isEmpty && largePathBytes.length ≤ PublicPerRankDescriptorMax &&
+    !largePathBytes.contains 0) = true
+  rw [List.isEmpty_eq_false_iff.mpr pathNonempty, pathLength, noNul]
+  norm_num [PublicPerRankDescriptorMax]
+
+private theorem large_catalog_path_has_no_total_cap :
+    CatalogPathAgreementContract largeCatalogPath (fun _ => .proceed) := by
+  have ops : Agrees (fun r => (largeCatalogPath r).operation) := by
+    simp [Agrees, CollectiveAgree, largeCatalogPath]
+  have valid : ∀ r, (largeCatalogPath r).valid = true := by
+    intro r
+    simpa [largeCatalogPath] using large_path_is_valid
+  have lengths : Agrees (fun r => (catalogPathValues largeCatalogPath r).length) := by
+    simp [Agrees, CollectiveAgree, catalogPathValues, largeCatalogPath]
+  have bytes : Agrees (catalogPathValues largeCatalogPath) := by
+    simp [Agrees, CollectiveAgree, catalogPathValues, largeCatalogPath]
+  have chunks : ChunkedByteAgreement (catalogPathValues largeCatalogPath) :=
+    (chunkedByteAgrees_iff_agrees _).2 bytes
+  intro r
+  simp [catalogPathGate, ops, valid, lengths, chunks]
+
+private theorem options_local_error_precedence :
+    OptionsControlInput.localError ⟨none, false, false, 0, true⟩ = some .sizeLimit ∧
+    OptionsControlInput.localError ⟨some 1, false, false, 0, true⟩ = some .allocationFailed ∧
+    OptionsControlInput.localError ⟨some 1, true, false, 0, true⟩ = some .invalidInput := by
+  decide
+
+theorem pre_agreement_descriptor_gates :
+    Gate.proceed.toPreAgreement = some .proceed ∧
+    (Gate.rejectBefore .fileOpen .invalidFile).toPreAgreement = none ∧
+    CatalogPathInput.valid ⟨1, none⟩ = false ∧
+    CatalogPathInput.valid ⟨1, some []⟩ = false ∧
+    CatalogPathInput.valid ⟨1, some [97]⟩ = true ∧
+    PublicPerRankDescriptorMax = 65536 ∧ PublicTotalDescriptorMax = 67108864 ∧
+    PublicAgreementChunkBytes = 512 ∧ 1613 * 41605 = PublicTotalDescriptorMax + 1 ∧
+    1025 * 65536 = 67174400 ∧
+    DescriptorAgreement .single (fun r => (primaryAgreed r).payload) (fun _ => .proceed) ∧
+    FullDescriptorAgreementContract .single mixedPrimary
+      (fun r => if r.val = 0 then .rejectBefore .fileOpen .collectiveDescriptorMismatch
+        else .rejectBefore .fileOpen .invalidPath) ∧
+    FullDescriptorAgreementContract .single heterogeneousPrimary
+      (fun r => if r.val = 0 then .rejectBefore .fileOpen .invalidPath
+        else .rejectBefore .fileOpen .sizeLimit) ∧
+    FullDescriptorAgreementContract .single allocationFailurePrimary
+      (fun r => if r.val = 0 then .rejectBefore .fileOpen .collectivePrecondition
+        else .rejectBefore .fileOpen .allocationFailed) ∧
+    OptionsControlAgreementContract mixedOptions
+      (fun r => if r.val = 0 then .rejectBefore .fileOpen .collectivePrecondition
+        else .rejectBefore .fileOpen .sizeLimit) ∧
+    FullDescriptorAgreementContract .single exactLimitPrimary (fun _ => .proceed) ∧
+    FullDescriptorAgreementContract .single totalLimitExceededPrimary
+      (fun _ => .rejectBefore .fileOpen .sizeLimit) ∧
+    FullDescriptorAgreementContract .single primary1025Ranks
+      (fun _ => .rejectBefore .fileOpen .sizeLimit) ∧
+    CatalogPathAgreementContract largeCatalogPath (fun _ => .proceed) ∧
+    CatalogPathAgreementContract mismatchedCatalogPaths
+      (fun _ => .rejectBefore .fileOpen .collectiveDescriptorMismatch) ∧
+    ¬ ChunkedByteAgreement (catalogPathValues mismatchedCatalogPaths) ∧
+    (ChunkedByteAgreement (catalogPathValues mismatchedCatalogPaths) ↔
+      Agrees (catalogPathValues mismatchedCatalogPaths)) ∧
+    OptionsControlInput.localError ⟨none, false, false, 0, true⟩ = some .sizeLimit ∧
+    OptionsControlInput.localError ⟨some 1, false, false, 0, true⟩ = some .allocationFailed ∧
+    OptionsControlInput.localError ⟨some 1, true, false, 0, true⟩ = some .invalidInput := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+    primary_agreement_reduction, mixed_primary_preflight, heterogeneous_primary_errors,
+    primary_gather_reservation_failure, mixed_options_preflight, exact_descriptor_limits_pass,
+    total_descriptor_limit_rejects, primary_1025_rank_total_limit_rejects,
+    large_catalog_path_has_no_total_cap, mismatched_catalog_paths_rejected.1,
+    mismatched_catalog_paths_rejected.2.1, mismatched_catalog_paths_rejected.2.2,
+    options_local_error_precedence.1, options_local_error_precedence.2.1,
+    options_local_error_precedence.2.2⟩
+
+theorem catalog_scalar_contracts :
+    (CatalogScalarContract .mpiV1 5 4 true .accept ∧
+     CatalogScalarContract .chunked 5 4 true .accept ∧
+     CatalogScalarContract .namedMpiPath 5 4 true .accept ∧
+     CatalogScalarContract .namedMpiSession 5 4 true .accept ∧
+     CatalogScalarContract .parallelHdf5 5 4 true .accept ∧
+     CatalogScalarContract .hdf5Session 5 4 true .accept) ∧
+    (CatalogScalarContract .mpiV1 1 1 true .unsupportedScalar ∧
+     CatalogScalarContract .chunked 1 1 true .unsupportedScalar ∧
+     CatalogScalarContract .namedMpiPath 1 1 true .unsupportedScalar ∧
+     CatalogScalarContract .namedMpiSession 1 1 true .unsupportedScalar ∧
+     CatalogScalarContract .parallelHdf5 1 1 true .unsupportedScalar ∧
+     CatalogScalarContract .hdf5Session 1 1 true .unsupportedScalar) ∧
+    (let cap := 2 ^ 64 - 1
+     NamedCatalogRecordContract .namedMpiPath cap true true [] [97] [cap, 2, 0] []
+       40 0 1 1 true .invalidTail ∧
+     NamedCatalogRecordContract .namedMpiPath cap true true [] [97] [0, cap, 2] []
+       40 0 1 1 true .unsupportedScalar ∧
+     NamedCatalogRecordContract .namedMpiSession cap true true [[97]] [97] [1] []
+       24 1 1 1 true .invalidTail ∧
+     NamedCatalogRecordContract .namedMpiPath cap true true [] [97] [1] []
+       24 1 1 1 true .unsupportedScalar ∧
+     NamedCatalogRecordContract .namedMpiPath cap true true [] [97] [1] []
+       24 2 1 2 true .invalidTail ∧
+     NamedCatalogRecordContract .namedMpiPath cap true true [] [97] [1] []
+       24 0 1 1 true .invalidTail ∧
+     NamedCatalogRecordContract .namedMpiPath cap true true [] [97] [1] []
+       24 1 1 1 false .invalidTail) ∧
+    CatalogScalarContract .mpiV1 0 4 true .malformedType ∧
+    PublicScalarDecoder .mpiV1 0 4 false .invalidFile ∧
+    CatalogScalarContract .namedMpiPath 0 4 true .invalidTail ∧
+    CatalogScalarContract .namedMpiSession 0 4 true .invalidTail ∧
+    PublicScalarDecoder .namedMpi 0 4 true .stopAtTail ∧
+    CatalogScalarContract .parallelHdf5 0 4 true .collectivePrecondition ∧
+    CatalogScalarContract .hdf5Session 0 4 true .collectivePrecondition ∧
+    PublicScalarDecoder .parallelHdf5 0 4 false .metadataMismatch ∧
+    CatalogScalarContract .chunked 0 4 true .invalidFile ∧
+    PublicScalarDecoder .chunked 0 4 false .invalidFile := by
+  norm_num [CatalogScalarContract, CatalogKind.format, PublicScalarCodes,
+    PublicScalarDecoder, ScalarDecoderContract, NamedCatalogRecordContract,
+    namedCatalogRecordValid, checkedPrefixProduct, PublicPerRankDescriptorMax,
+    PublicTotalDescriptorMax]
+
 /-! ## Audit that all tests above use only standard Lean axioms (no sorryAx) -/
 
 open Lean in
@@ -1966,7 +2313,8 @@ open Lean in
     ``invalid_spectrum, ``endpoint_planes,
     ``count_rejection, ``single_spectrum, ``entry_precedence,
     ``collection_dc, ``canRun, ``member_panic, ``member_preflight, ``execution_prefix,
-    ``member_before_transaction, ``mixed_member_outcome
+    ``member_before_transaction, ``mixed_member_outcome,
+    ``pre_agreement_descriptor_gates, ``catalog_scalar_contracts
   ]
   for n in names do
     if !env.contains n then

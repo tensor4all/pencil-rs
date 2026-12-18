@@ -416,6 +416,18 @@ the key and value bytes. -/
 def optionsDescriptorSize (extraLen : ℕ) (hints : List (ℕ × ℕ)) : ℕ :=
   16 + 8 * extraLen + (hints.map fun kv => 16 + kv.1 + kv.2).sum
 
+def optionsControlSize (extraLen : ℕ) (hints : List (ℕ × ℕ)) : Option ℕ :=
+  let size := optionsDescriptorSize extraLen hints
+  if size ≤ maxOptionsDescriptorBytes then some size else none
+
+def optionsControlInput (extraLen : ℕ) (hints : List (ℕ × ℕ))
+    (localAllocOk hintsValidAndSorted : Bool) (payload : α) (gatherAllocOk : Bool) :
+    OptionsControlInput α :=
+  ⟨optionsControlSize extraLen hints, localAllocOk, hintsValidAndSorted, payload, gatherAllocOk⟩
+
+theorem maxOptionsDescriptorBytes_eq_public :
+    maxOptionsDescriptorBytes = PublicPerRankDescriptorMax := rfl
+
 /-- One hint: a non-empty key and value below the native limits `maxKey` and `maxVal`, without
 NUL, and a key byte-lexicographically after the previous one. -/
 def mpiHintValid (maxKey maxVal : ℕ) (prev : Option Bytes) (key value : Bytes) : Bool :=

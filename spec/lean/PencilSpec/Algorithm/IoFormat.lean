@@ -21,6 +21,16 @@ def checkedPrefix (cap : ℕ) : ℕ → List ℕ → Option ℕ
   | acc, [] => some acc
   | acc, d :: ds => if acc * d ≤ cap then checkedPrefix cap (acc * d) ds else none
 
+theorem checkedPrefix_refines_checkedPrefixProduct (cap acc : ℕ) (dims : List ℕ) :
+    checkedPrefix cap acc dims = checkedPrefixProduct cap acc dims := by
+  induction dims generalizing acc with
+  | nil => rfl
+  | cons d ds ih =>
+    simp only [checkedPrefix, checkedPrefixProduct]
+    split
+    · exact ih (acc * d)
+    · rfl
+
 def elementCountImpl (cap : ℕ) (dims : List ℕ) :=
   if 0 ∈ dims then some 0 else checkedPrefix cap 1 dims
 
@@ -621,6 +631,25 @@ theorem scalarStatus_refines_spec (fmt : Format) (code width : ℕ) :
     rename_i code
   · rfl
   all_goals simp [scalarStatusImpl, PublicScalarCodes, supported, retired, List.lookup_cons, eq_comm]
+
+def catalogScalarOutcome (kind : CatalogKind) (code width : ℕ) (namedRecordValid : Bool) :
+    CatalogScalarOutcome :=
+  if (kind = .namedMpiPath ∨ kind = .namedMpiSession) ∧ namedRecordValid = false then
+    .invalidTail
+  else match scalarStatusImpl kind.format code width with
+    | .supported => .accept
+    | .retired => .unsupportedScalar
+    | .unknown => match kind with
+      | .mpiV1 => .malformedType
+      | .chunked => .invalidFile
+      | .namedMpiPath | .namedMpiSession => .invalidTail
+      | .parallelHdf5 | .hdf5Session => .collectivePrecondition
+
+theorem scalarStatus_refines_catalog_contract (kind : CatalogKind) (code width : ℕ)
+    (namedRecordValid : Bool) :
+    CatalogScalarContract kind code width namedRecordValid
+      (catalogScalarOutcome kind code width namedRecordValid) := by
+  cases kind <;> simp [CatalogScalarContract, catalogScalarOutcome, scalarStatus_refines_spec] <;> rfl
 
 def hdf5Retired (version code : ℕ) := version == 4 && (retired.lookup code).isSome
 
