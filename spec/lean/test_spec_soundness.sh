@@ -1381,7 +1381,7 @@ theorem named_collection :
 end Sessions
 
 section Distributed
-open PencilSpec.Spec.DistributedFft PencilSpec.Spec.ArrayOps PencilSpec.Spec.Fft
+open PencilSpec.Spec.DistributedFft PencilSpec.Spec.ArrayOps PencilSpec.Spec.Fft PencilSpec.Spec.Transpose
 
 private def fftPlan : Plan 2 :=
   ⟨fun _ => 2, [0, 1], by decide, by decide, .c2c .backward, [2]⟩
@@ -1484,6 +1484,27 @@ theorem r2r_factors :
   · norm_num [Plan.scale, p, fftPlan, Plan.factor, R2rKind.normalizationFactor, R2rNorm.scale]
   · norm_num [Plan.scale, p, fftPlan, Plan.factor, R2rKind.normalizationFactor, R2rNorm.scale]
   · intro h; exact dct1_rejects_len_one (h.2.2.2.2 0 List.mem_cons_self)
+
+theorem r2r_representable_factor :
+    R2rKind.normalizationFactor .dctI 5 = 8 ∧
+    R2rKind.normalizationFactor .dstI 3 = 8 ∧
+    R2rKind.normalizationFactor .dctII 4 = 8 ∧
+    r2rErrorBounded 8 (fun _ : Fin 1 => 5) [0] none [.dctI] = none ∧
+    r2rErrorBounded 9 (fun _ : Fin 1 => 5) [0] none [.dctI] = none ∧
+    r2rErrorBounded 7 (fun _ : Fin 1 => 5) [0] none [.dctI] = some .invalidShape ∧
+    r2rError (fun _ : Fin 1 => 5) [0] none [.dctI] = none ∧
+    r2rErrorBounded 8 (fun _ : Fin 1 => 3) [0] none [.dstI] = none ∧
+    r2rErrorBounded 9 (fun _ : Fin 1 => 3) [0] none [.dstI] = none ∧
+    r2rErrorBounded 7 (fun _ : Fin 1 => 3) [0] none [.dstI] = some .invalidShape ∧
+    r2rError (fun _ : Fin 1 => 3) [0] none [.dstI] = none ∧
+    r2rErrorBounded 8 (fun _ : Fin 1 => 4) [0] none [.dctII] = none ∧
+    r2rErrorBounded 9 (fun _ : Fin 1 => 4) [0] none [.dctII] = none ∧
+    r2rErrorBounded 7 (fun _ : Fin 1 => 4) [0] none [.dctII] = some .invalidShape ∧
+    r2rError (fun _ : Fin 1 => 4) [0] none [.dctII] = none ∧
+    r2rErrorBounded 8 (fun _ : Fin 2 => 4) [0, 1] none [.dctII] = none ∧
+    r2rErrorBounded 8 (fun i : Fin 2 => if i = 0 then 5 else 3) [0, 1] none [.dctI, .dstI] = none := by
+  norm_num [r2rErrorBounded, r2rError, R2rKind.ValidLen, R2rKind.normalizationFactor,
+    List.replicate_succ]
 
 private def oop : Run := ⟨3, .forward, false, .pointToPoint, false⟩
 private def ip : Run := { oop with inPlace := true }
@@ -1591,6 +1612,217 @@ theorem preflight_order :
     RunContract oop .sameType 10 (.preflightErr .otherPreflight) initialMember initialMember only only ∧
     ¬ RunContract oop .sameType 10 (.preflightErr .workspaceMismatch) initialMember initialMember dead dead := by
   exact ⟨rfl, rfl, ⟨rfl, .inr rfl, rfl⟩, unusable_outside_contract _ _ _ _ _ _ _ _ rfl⟩
+
+private def asymmetricStandaloneMembers : Fin 2 → Member ℕ := fun _ => initialMember
+private def asymmetricStandaloneWorkspaces : Fin 2 → Workspace := fun r =>
+  if r = 0 then { workspace with owner := 4 } else workspace
+private def noStandaloneStructural : Fin 2 → Option Error := fun _ => none
+private def asymmetricStandaloneErrors : Fin 2 → Error := fun r =>
+  if r = 0 then .workspaceMismatch else .otherPreflight
+private def mutatedStandaloneMembers : Fin 2 → Member ℕ := fun r =>
+  if r = 0 then initialMember else { initialMember with dst := 99 }
+private def structuralPrecedenceWorkspace : Fin 2 → Workspace := fun r =>
+  if r = 0 then { workspace with inPlaceOnly := true } else workspace
+private def structuralPrecedence : Fin 2 → Option Error := fun r =>
+  if r = 0 then some .otherPreflight else none
+private def overlapPrecedenceRun : Run := { oop with overlap := true, method := .allToAllv }
+
+private def standaloneWitnessEncode (dir : ApiDir) (inPlace timing overlap : Bool) : ℕ :=
+  (if dir = .inverse then 8 else 0) + (if inPlace then 4 else 0) +
+    (if timing then 2 else 0) + (if overlap then 1 else 0)
+
+private theorem standaloneWitnessEncode_injective : StandaloneOpEncodeInjective standaloneWitnessEncode := by
+  intro d1 i1 t1 o1 d2 i2 t2 o2 h
+  cases d1 <;> cases d2 <;> cases i1 <;> cases i2 <;>
+    cases t1 <;> cases t2 <;> cases o1 <;> cases o2 <;>
+    simp [standaloneWitnessEncode] at h ⊢
+
+private def standaloneWitnessHeader : StandaloneHeader :=
+  ⟨.single, standaloneWitnessEncode .forward false false false, 2, 2, 0⟩
+private def standaloneWitnessHeaders : Fin 2 → StandaloneHeader := fun _ => standaloneWitnessHeader
+private def standaloneWitnessMembers : Fin 2 → Member ℕ := fun _ => initialMember
+private def standaloneWitnessOutputs : Fin 2 → Member ℕ := fun _ => Completed oop initialMember 10
+private def standaloneWitnessWorkspaces : Fin 2 → Workspace := fun _ => workspace
+private def inconsistentStandaloneHeaders : Fin 2 → StandaloneHeader := fun r =>
+  if r = 0 then standaloneWitnessHeader
+  else { standaloneWitnessHeader with operation := standaloneWitnessHeader.operation + 1 }
+private def constantStandaloneEncode (_ : ApiDir) (_ _ _ : Bool) : ℕ := 0
+private def inconsistentStandaloneRun : Run := { oop with dir := .inverse }
+private def unwoundStandaloneOutputs : Fin 2 → Member ℕ := fun r =>
+  if r = 0 then { initialMember with carrier := .poisoned }
+  else { initialMember with dst := 99 }
+private def unwoundStandaloneWorkspaces : Fin 2 → Workspace := fun r =>
+  if r = 0 then workspace else dead
+
+private theorem asymmetricStandalone_preflight_errors :
+    standalonePreflightErrors oop .sameType asymmetricStandaloneMembers
+      asymmetricStandaloneWorkspaces noStandaloneStructural true = some asymmetricStandaloneErrors := by
+  decide
+
+private theorem unwindStandalone_no_preflight :
+    standalonePreflightErrors ip .sameType (fun _ : Fin 2 => initialMember)
+      (fun _ => workspace) noStandaloneStructural true = none := by
+  decide
+
+private theorem standaloneWitness_entry :
+    standaloneEntryError standaloneWitnessHeaders .agreed = none := by
+  simp [standaloneEntryError, standaloneWitnessHeaders, standaloneWitnessHeader]
+
+private theorem standaloneWitness_no_preflight :
+    standalonePreflightErrors oop .sameType standaloneWitnessMembers
+      standaloneWitnessWorkspaces noStandaloneStructural true = none := by
+  decide
+
+theorem checked_standalone_fft_preflight :
+    standalonePreflightErrors oop .sameType asymmetricStandaloneMembers
+      asymmetricStandaloneWorkspaces noStandaloneStructural true = some asymmetricStandaloneErrors ∧
+    CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10) noStandaloneStructural true
+      (.preflightRejected asymmetricStandaloneErrors) asymmetricStandaloneMembers
+      asymmetricStandaloneMembers asymmetricStandaloneWorkspaces asymmetricStandaloneWorkspaces ∧
+    RunContract oop .sameType 10 (.preflightErr .workspaceMismatch) initialMember initialMember
+      (asymmetricStandaloneWorkspaces 0) (asymmetricStandaloneWorkspaces 0) ∧
+    RunContract oop .sameType 10 (.preflightErr .otherPreflight) initialMember initialMember
+      (asymmetricStandaloneWorkspaces 0) (asymmetricStandaloneWorkspaces 0) ∧
+    ¬ CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10) noStandaloneStructural true
+      (.preflightRejected (fun _ => .workspaceMismatch)) asymmetricStandaloneMembers
+      asymmetricStandaloneMembers asymmetricStandaloneWorkspaces asymmetricStandaloneWorkspaces ∧
+    ¬ CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10) noStandaloneStructural true
+      (.preflightRejected (fun _ => .otherPreflight)) asymmetricStandaloneMembers
+      asymmetricStandaloneMembers asymmetricStandaloneWorkspaces asymmetricStandaloneWorkspaces ∧
+    ¬ CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10) noStandaloneStructural true
+      (.preflightRejected asymmetricStandaloneErrors) asymmetricStandaloneMembers
+      mutatedStandaloneMembers asymmetricStandaloneWorkspaces asymmetricStandaloneWorkspaces ∧
+    (standalonePreflightErrors oop .sameType (fun _ : Fin 2 => initialMember)
+      structuralPrecedenceWorkspace structuralPrecedence true).map (fun errs => errs 0) =
+        some .otherPreflight ∧
+    resourceError oop true initialMember (structuralPrecedenceWorkspace 0) none true =
+      some .workspaceMismatch ∧
+    (standalonePreflightErrors overlapPrecedenceRun .sameType
+      (fun _ : Fin 2 => initialMember) structuralPrecedenceWorkspace structuralPrecedence true).map
+      (fun errs => errs 0) = some .unsupported ∧
+    ¬ CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10) noStandaloneStructural true
+      (.completed .success) asymmetricStandaloneMembers asymmetricStandaloneMembers
+      (fun _ => dead) (fun _ => dead) ∧
+    ¬ CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10)
+      (fun _ => some .invalidShape) true (.completed .success) asymmetricStandaloneMembers
+      asymmetricStandaloneMembers asymmetricStandaloneWorkspaces asymmetricStandaloneWorkspaces ∧
+    CheckedStandaloneRun ip .sameType (fun _ : Fin 2 => 10) noStandaloneStructural true
+      (.unwound 0) (fun _ => initialMember) unwoundStandaloneOutputs
+      (fun _ => workspace) unwoundStandaloneWorkspaces ∧
+    standaloneEntryError standaloneWitnessHeaders .agreed = none ∧
+    CheckedStandaloneCall standaloneWitnessEncode standaloneWitnessHeaders .agreed oop .sameType
+      (fun _ : Fin 2 => 10) noStandaloneStructural (.completed .success)
+      standaloneWitnessMembers standaloneWitnessOutputs standaloneWitnessWorkspaces
+      standaloneWitnessWorkspaces ∧
+    standaloneEntryError inconsistentStandaloneHeaders .agreed = some .otherPreflight ∧
+    ¬ CheckedStandaloneCall constantStandaloneEncode standaloneWitnessHeaders .agreed oop .sameType
+      (fun _ : Fin 2 => 10) noStandaloneStructural (.completed .success)
+      standaloneWitnessMembers standaloneWitnessOutputs standaloneWitnessWorkspaces
+      standaloneWitnessWorkspaces ∧
+    ¬ CheckedStandaloneCall standaloneWitnessEncode standaloneWitnessHeaders .agreed
+      inconsistentStandaloneRun .sameType (fun _ : Fin 2 => 10) noStandaloneStructural
+      (.completed .success) standaloneWitnessMembers standaloneWitnessOutputs
+      standaloneWitnessWorkspaces standaloneWitnessWorkspaces := by
+  have hAsymmetric := asymmetricStandalone_preflight_errors
+  have hAsymChecked : CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10)
+      noStandaloneStructural true (.preflightRejected asymmetricStandaloneErrors)
+      asymmetricStandaloneMembers asymmetricStandaloneMembers asymmetricStandaloneWorkspaces
+      asymmetricStandaloneWorkspaces := by
+    simp [CheckedStandaloneRun, hAsymmetric, PreflightFailurePreservesState,
+      asymmetricStandaloneMembers, asymmetricStandaloneWorkspaces, noStandaloneStructural,
+      workspace]
+  have hUnwindChecked : CheckedStandaloneRun ip .sameType (fun _ : Fin 2 => 10)
+      noStandaloneStructural true (.unwound 0) (fun _ => initialMember)
+      unwoundStandaloneOutputs (fun _ => workspace) unwoundStandaloneWorkspaces := by
+    unfold CheckedStandaloneRun
+    rw [unwindStandalone_no_preflight]
+    constructor
+    · intro r; simp [workspace]
+    · constructor
+      · intro r; exact Or.inl rfl
+      · simp [RunContract, resourceError, OwnershipContract, overlapUnsupported,
+          unwoundStandaloneOutputs, unwoundStandaloneWorkspaces, ip, oop, initialMember, workspace]
+  have hGoodEntry := standaloneWitness_entry
+  have hGoodRun : CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10)
+      noStandaloneStructural true (.completed .success) standaloneWitnessMembers
+      standaloneWitnessOutputs standaloneWitnessWorkspaces standaloneWitnessWorkspaces := by
+    unfold CheckedStandaloneRun
+    rw [standaloneWitness_no_preflight]
+    constructor
+    · intro r; simp [standaloneWitnessWorkspaces, workspace]
+    · constructor
+      · intro r; exact Or.inl rfl
+      · simp [RunContract, resourceError, OwnershipContract, overlapUnsupported,
+          standaloneWitnessMembers, standaloneWitnessOutputs, standaloneWitnessWorkspaces,
+          oop, initialMember, workspace, Completed]
+  have hDeadReject := checkedStandaloneRun_unusable_rejected oop .sameType
+    (fun _ : Fin 2 => 10) noStandaloneStructural true (.completed .success)
+    asymmetricStandaloneMembers asymmetricStandaloneMembers (fun _ => dead) (fun _ => dead) 0 rfl
+  have hInvalidStructural := checkedStandaloneRun_invalid_structural_rejected oop .sameType
+    (fun _ : Fin 2 => 10) (fun _ => some .invalidShape) true (.completed .success)
+    asymmetricStandaloneMembers asymmetricStandaloneMembers asymmetricStandaloneWorkspaces
+    asymmetricStandaloneWorkspaces 0 ⟨by decide, by decide⟩
+  have hPrecedence := checkedStandaloneRun_pins_structural_before_inPlaceOnly oop
+    overlapPrecedenceRun .sameType 0 (fun _ : Fin 2 => initialMember)
+    structuralPrecedenceWorkspace structuralPrecedence rfl rfl rfl rfl rfl (by decide)
+  have hGoodCall : CheckedStandaloneCall standaloneWitnessEncode standaloneWitnessHeaders .agreed
+      oop .sameType (fun _ : Fin 2 => 10) noStandaloneStructural (.completed .success)
+      standaloneWitnessMembers standaloneWitnessOutputs standaloneWitnessWorkspaces
+      standaloneWitnessWorkspaces := by
+    refine ⟨standaloneWitnessEncode_injective, ?_, ?_⟩
+    · intro _
+      exact ⟨rfl, ⟨false, rfl⟩⟩
+    · simpa [hGoodEntry] using hGoodRun
+  refine ⟨hAsymmetric, hAsymChecked, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, hDeadReject,
+    hInvalidStructural, hUnwindChecked, hGoodEntry, hGoodCall, ?_, ?_, ?_⟩
+  · unfold RunContract
+    refine ⟨rfl, Or.inl ?_, ?_⟩
+    · simp [resourceError, OwnershipContract, overlapUnsupported,
+        asymmetricStandaloneWorkspaces, oop, initialMember, workspace]
+    · rfl
+  · unfold RunContract
+    refine ⟨rfl, Or.inr ?_, ?_⟩
+    · simp [resourceError, oop]
+    · rfl
+  · intro h
+    simp [CheckedStandaloneRun, hAsymmetric] at h
+    rcases h with ⟨_, _, ⟨herrors, _⟩⟩
+    have h1 := congrFun herrors 1
+    simp [asymmetricStandaloneErrors] at h1
+  · intro h
+    simp [CheckedStandaloneRun, hAsymmetric] at h
+    rcases h with ⟨_, _, ⟨herrors, _⟩⟩
+    have h0 := congrFun herrors 0
+    simp [asymmetricStandaloneErrors] at h0
+  · intro h
+    simp only [CheckedStandaloneRun, hAsymmetric] at h
+    rcases h with ⟨_, _, ⟨_, hpreserves⟩⟩
+    have h1 := hpreserves 1
+    unfold PreflightFailurePreservesState at h1
+    change (mutatedStandaloneMembers 1, asymmetricStandaloneWorkspaces 1) =
+      (asymmetricStandaloneMembers 1, asymmetricStandaloneWorkspaces 1) at h1
+    have hdst := congrArg (fun p : Member ℕ × Workspace => p.1.dst) h1
+    norm_num [mutatedStandaloneMembers, asymmetricStandaloneMembers, initialMember] at hdst
+  · simpa using hPrecedence.1
+  · simpa using hPrecedence.2.1
+  · simpa using hPrecedence.2.2
+  · simp [standaloneEntryError, inconsistentStandaloneHeaders, standaloneWitnessHeader]
+  · intro h
+    have hbad : ¬ StandaloneOpEncodeInjective constantStandaloneEncode := by
+      intro henc
+      have hcode := henc .forward false false false .inverse false false false rfl
+      exact (by decide : ApiDir.forward ≠ ApiDir.inverse) hcode.1
+    exact hbad h.1
+  · intro h
+    have hconsistent := h.2.1 hGoodEntry
+    rcases hconsistent with ⟨_, ⟨timing, hoperation⟩⟩
+    have hencoded : standaloneWitnessEncode .forward false false false =
+        standaloneWitnessEncode .inverse false timing false := by
+      simpa [standaloneWitnessHeaders, standaloneWitnessHeader,
+        inconsistentStandaloneRun, oop] using hoperation
+    have hflags := standaloneWitnessEncode_injective .forward false false false
+      .inverse false timing false hencoded
+    exact (by decide : ApiDir.forward ≠ ApiDir.inverse) hflags.1
 
 private def badMember := { poisonedMember with carrierOwner := 0 }
 private def overlapIp : Run := { ip with overlap := true }
@@ -2595,7 +2827,8 @@ open Lean in
     ``hdf5_no_unrelated_insert, ``hdf5_shutdown,
     ``collection_first_error, ``collection_shape, ``collection_atomic, ``named_collection,
     ``legal_route, ``two_layouts, ``illegal_route, ``real_direction, ``real_shapes,
-    ``real_dc, ``real_boundary, ``r2r_factors, ``dht_and_r2r_values, ``invalid_plan,
+    ``real_dc, ``real_boundary, ``r2r_factors, ``r2r_representable_factor,
+    ``dht_and_r2r_values, ``invalid_plan, ``checked_standalone_fft_preflight,
     ``engine_options, ``local_times, ``workspace_reuse, ``carrier_poison,
     ``rank_failures, ``owner_rejection, ``preflight_order, ``pre_resource_preparation_failed,
     ``misplaced_real_axis,

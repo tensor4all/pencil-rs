@@ -31,7 +31,7 @@ Later preparation steps (the workspace allocation and the backend dry runs) are 
 namespace PencilSpec.Algorithm.R2rRequest
 
 open PencilSpec.Spec.Fft PencilSpec.Spec.FftApi
-open PencilSpec.Spec.DistributedFft (Error Coord r2rError)
+open PencilSpec.Spec.DistributedFft (Error Coord r2rError r2rErrorBounded)
 open PencilSpec.Algorithm.DistributedFftRoute (bindKinds)
 
 variable {N : ℕ}
@@ -207,6 +207,27 @@ private lemma pairs_valid_iff (full : Coord N) (listed : List (Fin N)) (hnd : li
       simp [hk, hi]
     · rfl
 
+private lemma pairs_valid_bounded_iff (usizeMax : ℕ) (full : Coord N)
+    (listed : List (Fin N)) (hnd : listed.Nodup) (kinds : List R2rKind)
+    (hlen : kinds.length = 1 ∨ kinds.length = listed.length) :
+    (∀ pair ∈ listed.zip (if kinds.length = 1 then
+        List.replicate listed.length (kinds.headD .dctI) else kinds),
+        pair.2.ValidLen (full pair.1) ∧
+          pair.2.normalizationFactor (full pair.1) ≤ usizeMax) ↔
+      ∀ a ∈ listed, ∃ k, bindKinds listed kinds a = some k ∧
+        k.ValidLen (full a) ∧ k.normalizationFactor (full a) ≤ usizeMax := by
+  apply zip_forall_iff listed _ _
+    (fun a k => k.ValidLen (full a) ∧ k.normalizationFactor (full a) ≤ usizeMax)
+  · split_ifs with h
+    · simp
+    · exact hlen.resolve_left h
+  · intro i hi
+    rw [bindKinds_getElem listed hnd kinds hlen i hi]
+    split_ifs with h
+    · obtain ⟨k, hk⟩ := List.length_eq_one_iff.mp h
+      simp [hk, hi]
+    · rfl
+
 theorem r2rRequest_and_prepare_refines_r2rError (usizeMax : ℕ) (full : Coord N)
     (rawAxes : List ℤ) (shape : Option (List ℕ)) (kinds : List R2rKind)
     (resolved : List (Fin N)) (stages : List (Fin N × ℕ × ℕ × ℕ))
@@ -281,6 +302,96 @@ theorem r2rRequest_and_prepare_refines_r2rError (usizeMax : ℕ) (full : Coord N
     obtain ⟨h1, h2⟩ := h
     subst h1 h2
     exact ⟨rfl, bindKinds_getElem resolved hnd kinds hlen⟩
+
+theorem r2rRequest_and_prepare_refines_r2rErrorBounded (usizeMax : ℕ) (full : Coord N)
+    (rawAxes : List ℤ) (shape : Option (List ℕ)) (kinds : List R2rKind)
+    (resolved : List (Fin N)) (stages : List (Fin N × ℕ × ℕ × ℕ))
+    (hres : resolveAxes N rawAxes = some resolved)
+    (hperm : (stages.map Prod.fst).Perm resolved)
+    (hline : ∀ s ∈ stages, s.2.2.1 = full s.1)
+    (hfold : ∀ s ∈ stages, checkedFoldLen usizeMax s.2 ≠ none) :
+    r2rOutcome N usizeMax rawAxes shape kinds stages =
+        r2rErrorBounded usizeMax full resolved shape kinds ∧
+      ∀ listed bound, r2rRequestValidate N rawAxes shape kinds = .ok (listed, bound) →
+        listed = resolved ∧ ∀ i (hi : i < resolved.length),
+          bound resolved[i] = kinds[if kinds.length = 1 then 0 else i]? := by
+  have hnd := resolveAxes_nodup N rawAxes resolved hres
+  by_cases hshape : shape.isSome
+  · refine ⟨by simp [r2rOutcome, r2rRequestValidate, r2rErrorBounded, hshape], ?_⟩
+    intro listed bound h
+    simp [r2rRequestValidate, hshape] at h
+  by_cases hk : kinds.length ≠ 1 ∧ kinds.length ≠ resolved.length
+  · refine ⟨by simp [r2rOutcome, r2rRequestValidate, r2rErrorBounded, hshape, hres, hk], ?_⟩
+    intro listed bound h
+    simp [r2rRequestValidate, hshape, hres, hk] at h
+  have hlen : kinds.length = 1 ∨ kinds.length = resolved.length := by tauto
+  have hreq : r2rRequestValidate N rawAxes shape kinds = .ok (resolved, bindKinds resolved kinds) := by
+    simp [r2rRequestValidate, hshape, hres, hk]
+  refine ⟨?_, ?_⟩
+  · rw [r2rOutcome, hreq]
+    dsimp only
+    rw [r2rPrepareValidate_of_fold _ _ fun x hx => by
+      obtain ⟨s, hs, rfl⟩ := List.mem_map.1 hx
+      exact hfold s hs]
+    have hiff : (∀ s ∈ stages.map (fun s => (s.2, bindKinds resolved kinds s.1)),
+        opAccepts usizeMax s.2 s.1.2.1 = true) ↔
+        ∀ a ∈ resolved, ∃ k, bindKinds resolved kinds a = some k ∧
+          k.ValidLen (full a) ∧ k.normalizationFactor (full a) ≤ usizeMax := by
+      simp only [List.mem_map, forall_exists_index, and_imp, forall_apply_eq_imp_iff₂]
+      have hmem : ∀ a, a ∈ resolved ↔ ∃ s ∈ stages, s.1 = a := fun a => by
+        rw [← hperm.mem_iff]; simp
+      have hbound : ∀ a ∈ resolved, ∃ k ∈ kinds, bindKinds resolved kinds a = some k := by
+        intro a ha
+        obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp ha
+        rw [bindKinds_getElem resolved hnd kinds hlen i hi]
+        have : (if kinds.length = 1 then 0 else i) < kinds.length := by
+          split_ifs with h
+          · omega
+          · omega
+        exact ⟨_, List.getElem_mem this, List.getElem?_eq_getElem this⟩
+      have hacc : ∀ a ∈ resolved,
+          (opAccepts usizeMax (bindKinds resolved kinds a) (full a) = true ↔
+            ∃ k, bindKinds resolved kinds a = some k ∧ k.ValidLen (full a) ∧
+              k.normalizationFactor (full a) ≤ usizeMax) := by
+        intro a ha
+        obtain ⟨k, hkm, hb⟩ := hbound a ha
+        rw [hb, opAccepts, checkedLogicalDftLen_isSome_iff]
+        constructor
+        · intro h
+          exact ⟨k, rfl, h.1, h.2⟩
+        · rintro ⟨k', hbind, hvalid, hrep⟩
+          have heq : k = k' := Option.some.inj hbind
+          subst k'
+          exact ⟨hvalid, hrep⟩
+      constructor
+      · intro h a ha
+        obtain ⟨s, hs, rfl⟩ := (hmem a).1 ha
+        rw [← hacc _ ha, ← hline s hs]
+        exact h s hs
+      · intro h s hs
+        have ha : s.1 ∈ resolved := (hmem _).2 ⟨s, hs, rfl⟩
+        rw [hline s hs, hacc _ ha]
+        exact h _ ha
+    have hAB := hiff.trans (pairs_valid_bounded_iff usizeMax full resolved hnd kinds hlen).symm
+    simp only [r2rErrorBounded, hshape, hk, Bool.false_eq_true, ↓reduceIte]
+    by_cases hA : ∀ s ∈ stages.map (fun s => (s.2, bindKinds resolved kinds s.1)),
+        opAccepts usizeMax s.2 s.1.2.1 = true
+    · rw [ite_eq_left hA, ite_eq_left (hAB.1 hA)]
+      rfl
+    · rw [ite_eq_right hA, ite_eq_right (mt hAB.2 hA)]
+      rfl
+  · intro listed bound h
+    rw [hreq] at h
+    simp only [Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨h1, h2⟩ := h
+    subst h1 h2
+    exact ⟨rfl, bindKinds_getElem resolved hnd kinds hlen⟩
+
+theorem r2rPrepareValidate_fold_failure_precedes_later_invalid_shape :
+    r2rPrepareValidate 7 [((3, 3, 1), some .dctII), ((1, 4, 1), some .dctII)] = some .foldLen ∧
+    r2rPrepareValidate 7 [((1, 4, 1), some .dctII)] = some .invalidShape ∧
+    checkedFoldLen 7 (1, 4, 1) ≠ none ∧ opAccepts 7 (some .dctII) 4 = false := by
+  decide
 
 /-- Same-type plans route over a permutation of the resolved axes. -/
 theorem sameType_stage_axes_perm {M : ℕ} [NeZero N] (hMN : M < N)

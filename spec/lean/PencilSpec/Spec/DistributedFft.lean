@@ -270,6 +270,40 @@ noncomputable def r2rError (full : Coord N) (axes : List (Fin N)) (shape : Optio
     else if kinds.length ≠ 1 ∧ kinds.length ≠ axes.length then some .invalidKinds
     else if ∀ pair ∈ pairs, pair.2.ValidLen (full pair.1) then none else some .invalidShape
 
+/-- `R2rStages::prepare` also rejects a logical DFT length that does not fit `usize`. -/
+noncomputable def r2rErrorBounded (usizeMax : ℕ) (full : Coord N) (axes : List (Fin N))
+    (shape : Option (List ℕ)) (kinds : List R2rKind) : Option Error := by
+  classical
+  let pairs := axes.zip (if kinds.length = 1 then List.replicate axes.length (kinds.headD .dctI)
+    else kinds)
+  exact if shape.isSome then some .unsupported
+    else if kinds.length ≠ 1 ∧ kinds.length ≠ axes.length then some .invalidKinds
+    else if ∀ pair ∈ pairs,
+      pair.2.ValidLen (full pair.1) ∧ pair.2.normalizationFactor (full pair.1) ≤ usizeMax
+      then none else some .invalidShape
+
+theorem r2rErrorBounded_eq_r2rError_of_representable (usizeMax : ℕ) (full : Coord N)
+    (axes : List (Fin N)) (shape : Option (List ℕ)) (kinds : List R2rKind)
+    (hrep : ∀ pair ∈ axes.zip (if kinds.length = 1 then
+      List.replicate axes.length (kinds.head?.getD .dctI) else kinds),
+      pair.2.normalizationFactor (full pair.1) ≤ usizeMax) :
+    r2rErrorBounded usizeMax full axes shape kinds = r2rError full axes shape kinds := by
+  classical
+  have hvalid :
+      (∀ a b, (a, b) ∈ axes.zip (if kinds.length = 1 then
+          List.replicate axes.length (kinds.head?.getD .dctI) else kinds) →
+        b.ValidLen (full a) ∧ b.normalizationFactor (full a) ≤ usizeMax) ↔
+      (∀ a b, (a, b) ∈ axes.zip (if kinds.length = 1 then
+          List.replicate axes.length (kinds.head?.getD .dctI) else kinds) →
+        b.ValidLen (full a)) := by
+    constructor
+    · intro h a b hp
+      exact (h a b hp).1
+    · intro h a b hp
+      exact ⟨h a b hp, hrep (a, b) hp⟩
+  unfold r2rErrorBounded r2rError
+  simp [hvalid]
+
 inductive Provider where
   | cpu
   | fftw (measure : Bool) (threads : ℕ) (positive : 0 < threads)
@@ -378,6 +412,11 @@ inductive RunOutcome where
   | success | invalidSpectrum | oopStageErr | oopOverlapPanic | ipExecErr | ipPanic
   deriving DecidableEq
 
+inductive StandaloneOutcome (n : ℕ) where
+  | preflightRejected (errors : Fin n → Error)
+  | unwound (origin : Fin n)
+  | completed (out : RunOutcome)
+
 def Completed (run : Run) (before : Member α) (expected : α) : Member α :=
   { before with dst := expected, carrier := if run.inPlace then .active run.dir.flip else before.carrier }
 
@@ -404,6 +443,40 @@ def RunContract (run : Run) (kind : Execution) (expected : α) (outcome : RunOut
       | .ipExecErr => run.inPlace = true ∧ y.carrier = .poisoned ∧ next.state = .usable
       | .ipPanic => run.inPlace = true ∧ y.carrier = .poisoned
       | .preflightErr _ => False
+
+/-- The agreed standalone preflight retains each rank's diagnostic and the
+origin of an unwind. A descriptor failure maps to `otherPreflight` on peers
+whose local check passed. -/
+def standalonePreflightErrors (run : Run) (kind : Execution) (x : Fin n → Member α)
+    (ws : Fin n → Workspace) (structural : Fin n → Option Error) (descriptorReady : Bool) :
+    Option (Fin n → Error) :=
+  let loc := fun r => resourceError run (kind == .sameType) (x r) (ws r)
+    (structural r) descriptorReady
+  if ∀ r, loc r = none then none
+  else some fun r => (loc r).getD .otherPreflight
+
+def CheckedStandaloneRun [NeZero n] (run : Run) (kind : Execution)
+    (expected : Fin n → α) (structural : Fin n → Option Error) (descriptorReady : Bool)
+    (outcome : StandaloneOutcome n) (x y : Fin n → Member α)
+    (ws next : Fin n → Workspace) : Prop :=
+  (∀ r, (ws r).state = .usable) ∧
+  (∀ r, structural r = none ∨ structural r = some .otherPreflight) ∧
+  match outcome with
+  | .preflightRejected actual =>
+      match standalonePreflightErrors run kind x ws structural descriptorReady with
+      | some errs =>
+          actual = errs ∧ ∀ r, Transpose.PreflightFailurePreservesState (x r, ws r) (y r, next r)
+      | none => False
+  | .unwound o =>
+      match standalonePreflightErrors run kind x ws structural descriptorReady with
+      | none => RunContract run kind (expected o) .ipPanic (x o) (y o) (ws o) (next o)
+      | some _ => False
+  | .completed out =>
+      match standalonePreflightErrors run kind x ws structural descriptorReady with
+      | none =>
+          (∀ e, out ≠ .preflightErr e) ∧ out ≠ .ipPanic ∧
+            ∀ r, RunContract run kind (expected r) out (x r) (y r) (ws r) (next r)
+      | some _ => False
 
 /-- An asymmetric stage error still poisons all carriers. Each rank retains
 its own diagnostic. A panic inside an overlap callback unwinds locally;
@@ -434,6 +507,215 @@ theorem resource_structural_subsumed {run : Run} {sameType : Bool} {x : Member �
     resourceError run sameType x ws = some e ∨ resourceError run sameType x ws none false = some e := by
   unfold resourceError at h ⊢
   split_ifs at h ⊢ <;> simp_all
+
+private theorem standalonePreflightErrors_apply {run : Run} {kind : Execution}
+    {x : Fin n → Member α} {ws : Fin n → Workspace} {structural : Fin n → Option Error}
+    {descriptorReady : Bool} {errs : Fin n → Error}
+    (h : standalonePreflightErrors run kind x ws structural descriptorReady = some errs)
+    (r : Fin n) : errs r =
+      (resourceError run (kind == .sameType) (x r) (ws r) (structural r) descriptorReady).getD
+        .otherPreflight := by
+  dsimp [standalonePreflightErrors] at h
+  by_cases hall : ∀ s, resourceError run (kind == .sameType) (x s) (ws s)
+      (structural s) descriptorReady = none
+  · simp [hall] at h
+  · have hfun : (fun s =>
+        (resourceError run (kind == .sameType) (x s) (ws s) (structural s) descriptorReady).getD
+          .otherPreflight) = errs := by
+      simpa [hall] using h
+    exact (congrFun hfun r).symm
+
+private theorem resourceError_none_implies_nonstatic {run : Run} {sameType : Bool}
+    {x : Member α} {ws : Workspace} {structural : Option Error} {descriptorReady : Bool}
+    (h : resourceError run sameType x ws structural descriptorReady = none) :
+    (run.inPlace && !sameType) = false := by
+  unfold resourceError at h
+  split_ifs at h with hstatic <;> simp_all
+
+private theorem resourceError_unready_exact {run : Run} {sameType : Bool}
+    {x : Member α} {ws : Workspace} {structural : Option Error}
+    (h : (run.inPlace && !sameType) = false) :
+    resourceError run sameType x ws structural false = some .otherPreflight := by
+  unfold resourceError
+  split_ifs <;> simp_all
+
+private theorem resourceError_structural_isSome {run : Run} {sameType : Bool}
+    {x : Member α} {ws : Workspace} {e : Error} {ready : Bool} :
+    (resourceError run sameType x ws (some e) ready).isSome = true := by
+  unfold resourceError
+  split_ifs <;> simp_all
+
+private theorem resourceError_structural_subsumed_ready {run : Run} {sameType : Bool}
+    {x : Member α} {ws : Workspace} {e : Error} {ready : Bool}
+    (h : resourceError run sameType x ws (some .otherPreflight) ready = some e) :
+    resourceError run sameType x ws = some e ∨
+      resourceError run sameType x ws none false = some e := by
+  cases ready with
+  | false => cases hip : run.inPlace <;> cases hsk : sameType <;> simp_all [resourceError]
+  | true => exact resource_structural_subsumed h
+
+theorem checkedStandaloneRun_refines_runContract [NeZero n]
+    (run : Run) (kind : Execution) (expected : Fin n → α)
+    (structural : Fin n → Option Error) (descriptorReady : Bool)
+    (outcome : StandaloneOutcome n) (x y : Fin n → Member α)
+    (ws next : Fin n → Workspace)
+    (h : CheckedStandaloneRun run kind expected structural descriptorReady outcome x y ws next) :
+    (∀ errors, outcome = .preflightRejected errors →
+      ∀ r, RunContract run kind (expected r) (.preflightErr (errors r))
+        (x r) (y r) (ws r) (next r)) ∧
+    (∀ origin, outcome = .unwound origin →
+      RunContract run kind (expected origin) .ipPanic (x origin) (y origin) (ws origin) (next origin)) ∧
+    (∀ out, outcome = .completed out →
+      ∀ r, RunContract run kind (expected r) out (x r) (y r) (ws r) (next r)) := by
+  revert h
+  cases outcome with
+  | preflightRejected actual =>
+    intro h
+    simp [CheckedStandaloneRun] at h
+    rcases h with ⟨husable, hstructural, hcontract⟩
+    constructor
+    · intro errors heq
+      have hactual : actual = errors := by injection heq
+      subst errors
+      cases hpre : standalonePreflightErrors run kind x ws structural descriptorReady with
+      | none => simp only [hpre] at hcontract
+      | some errs =>
+        simp only [hpre] at hcontract
+        rcases hcontract with ⟨herrors, hpersistent⟩
+        intro r
+        rw [herrors]
+        refine ⟨husable r, ?_, hpersistent r⟩
+        have hvalue := standalonePreflightErrors_apply hpre r
+        cases herror : resourceError run (kind == .sameType) (x r) (ws r)
+            (structural r) descriptorReady with
+        | some e =>
+          have hcode : errs r = e := by simpa [herror] using hvalue
+          have hreported : resourceError run (kind == .sameType) (x r) (ws r)
+              (structural r) descriptorReady = some (errs r) := by simpa [hcode] using herror
+          rcases hstructural r with hnone | hother
+          · cases descriptorReady with
+            | false => right; simpa [hnone] using hreported
+            | true => left; simpa [hnone] using hreported
+          · exact resourceError_structural_subsumed_ready (by simpa [hother] using hreported)
+        | none =>
+          have hcode : errs r = .otherPreflight := by simpa [herror] using hvalue
+          rcases hstructural r with hnone | hother
+          · right
+            have hstatic := resourceError_none_implies_nonstatic (by simpa [hnone] using herror)
+            simpa [hcode] using
+              (resourceError_unready_exact (run := run) (sameType := kind == .sameType)
+                (x := x r) (ws := ws r) (structural := none) hstatic)
+          · have hsome := resourceError_structural_isSome
+              (run := run) (sameType := kind == .sameType) (x := x r) (ws := ws r)
+              (e := .otherPreflight) (ready := descriptorReady)
+            rw [hother] at herror
+            rw [herror] at hsome
+            cases hsome
+    · constructor
+      · intro origin heq
+        cases heq
+      · intro out heq
+        cases heq
+  | unwound origin =>
+    intro h
+    simp [CheckedStandaloneRun] at h
+    rcases h with ⟨husable, hstructural, hcontract⟩
+    constructor
+    · intro errors heq
+      cases heq
+    · constructor
+      · intro o heq
+        have horigin : origin = o := by injection heq
+        subst o
+        cases hpre : standalonePreflightErrors run kind x ws structural descriptorReady with
+        | none => simpa only [hpre] using hcontract
+        | some errs => simp only [hpre] at hcontract
+      · intro out heq
+        cases heq
+  | completed result =>
+    intro h
+    simp [CheckedStandaloneRun] at h
+    rcases h with ⟨husable, hstructural, hcontract⟩
+    constructor
+    · intro errors heq
+      cases heq
+    · constructor
+      · intro origin heq
+        cases heq
+      · intro out heq
+        have hout : result = out := by injection heq
+        subst out
+        cases hpre : standalonePreflightErrors run kind x ws structural descriptorReady with
+        | none =>
+          simp only [hpre] at hcontract
+          exact hcontract.2.2
+        | some errs => simp only [hpre] at hcontract
+
+theorem checkedStandaloneRun_unusable_rejected [NeZero n]
+    (run : Run) (kind : Execution) (expected : Fin n → α)
+    (structural : Fin n → Option Error) (descriptorReady : Bool)
+    (outcome : StandaloneOutcome n) (x y : Fin n → Member α)
+    (ws next : Fin n → Workspace) (r : Fin n)
+    (hunusable : (ws r).state = .unusable) :
+    ¬ CheckedStandaloneRun run kind expected structural descriptorReady outcome x y ws next := by
+  intro h
+  exact WorkspaceState.noConfusion (hunusable.symm.trans (h.1 r))
+
+theorem checkedStandaloneRun_invalid_structural_rejected [NeZero n]
+    (run : Run) (kind : Execution) (expected : Fin n → α)
+    (structural : Fin n → Option Error) (descriptorReady : Bool)
+    (outcome : StandaloneOutcome n) (x y : Fin n → Member α)
+    (ws next : Fin n → Workspace) (r : Fin n)
+    (hinvalid : structural r ≠ none ∧ structural r ≠ some .otherPreflight) :
+    ¬ CheckedStandaloneRun run kind expected structural descriptorReady outcome x y ws next := by
+  intro h
+  rcases h.2.1 r with hnone | hother
+  · exact hinvalid.1 hnone
+  · exact hinvalid.2 hother
+
+theorem checkedStandaloneRun_pins_structural_before_inPlaceOnly
+    [NeZero n] (run overlapRun : Run) (kind : Execution) (r : Fin n)
+    (x : Fin n → Member α) (ws : Fin n → Workspace) (structural : Fin n → Option Error)
+    (hOut : run.inPlace = false) (hNoOverlap : run.overlap = false)
+    (hOwner : (ws r).owner = run.plan) (hInPlaceOnly : (ws r).inPlaceOnly = true)
+    (hStructural : structural r = some .otherPreflight)
+    (hOverlap : overlapUnsupported overlapRun.inPlace overlapRun.overlap overlapRun.method = true) :
+    (standalonePreflightErrors run kind x ws structural true).map (fun errs => errs r) =
+        some .otherPreflight ∧
+    resourceError run (kind == .sameType) (x r) (ws r) none true = some .workspaceMismatch ∧
+    (standalonePreflightErrors overlapRun kind x ws structural true).map
+      (fun errs => errs r) = some .unsupported := by
+  have hLocal : resourceError run (kind == .sameType) (x r) (ws r)
+      (structural r) true = some .otherPreflight := by
+    simp [resourceError, OwnershipContract, overlapUnsupported, hOut, hNoOverlap,
+      hOwner, hStructural]
+  have hLate : resourceError run (kind == .sameType) (x r) (ws r) none true =
+      some .workspaceMismatch := by
+    simp [resourceError, OwnershipContract, overlapUnsupported, hOut, hNoOverlap,
+      hOwner, hInPlaceOnly]
+  have hOverlapLocal : resourceError overlapRun (kind == .sameType) (x r) (ws r)
+      (structural r) true = some .unsupported := by
+    unfold resourceError
+    by_cases hStatic : overlapRun.inPlace && !(kind == .sameType)
+    · simp [hStatic]
+    · simp [hStatic, hOverlap]
+  have hMap (run' : Run) (e : Error)
+      (hloc : resourceError run' (kind == .sameType) (x r) (ws r) (structural r) true = some e) :
+      (standalonePreflightErrors run' kind x ws structural true).map
+        (fun errs => errs r) = some e := by
+    have hnot : ¬ ∀ s, resourceError run' (kind == .sameType) (x s) (ws s)
+        (structural s) true = none := by
+      intro hall
+      have h := hall r
+      rw [hloc] at h
+      cases h
+    unfold standalonePreflightErrors
+    by_cases hall : ∀ s, resourceError run' (kind == .sameType) (x s) (ws s)
+        (structural s) true = none
+    · exact (hnot hall).elim
+    · simp [hall, hloc]
+  exact ⟨hMap run .otherPreflight hLocal, hLate,
+    hMap overlapRun .unsupported hOverlapLocal⟩
 
 theorem poisoned_never_recovers (dir) : ¬ carrierSystem.Allowed .poisoned (.active dir) := by
   rintro (⟨_, h, _⟩ | h) <;> cases h
@@ -510,6 +792,65 @@ theorem single_collection_disjoint (a b : Header) (ha : a.call = .single)
 inductive Descriptor where
   | agreed | mismatch | preparationError
   deriving DecidableEq
+
+structure StandaloneHeader where
+  call : Call
+  operation : ℕ
+  spatialRank : ℕ
+  topologyRank : ℕ
+  descriptorLen : ℕ
+  deriving DecidableEq
+
+theorem StandaloneHeader.ext {a b : StandaloneHeader} (hcall : a.call = b.call)
+    (hoperation : a.operation = b.operation) (hspatial : a.spatialRank = b.spatialRank)
+    (htopology : a.topologyRank = b.topologyRank) (hdescriptor : a.descriptorLen = b.descriptorLen) :
+    a = b := by
+  cases a
+  cases b
+  simp_all
+
+/-- The single-call entry agreement completes before `run.validate`. -/
+def standaloneEntryError [NeZero n] (headers : Fin n → StandaloneHeader)
+    (descriptor : Descriptor) : Option Error :=
+  let first := headers 0
+  if first.call != .single ∨ ∃ r, headers r != first then some .otherPreflight
+  else match descriptor with
+    | .agreed => none
+    | .mismatch | .preparationError => some .otherPreflight
+
+/-- The operation word must identify direction and all three run flags. -/
+def StandaloneOpEncodeInjective (encode : ApiDir → Bool → Bool → Bool → ℕ) : Prop :=
+  ∀ d1 i1 t1 o1 d2 i2 t2 o2,
+    encode d1 i1 t1 o1 = encode d2 i2 t2 o2 →
+      d1 = d2 ∧ i1 = i2 ∧ t1 = t2 ∧ o1 = o2
+
+def StandaloneHeaderConsistent (encode : ApiDir → Bool → Bool → Bool → ℕ)
+    (hdr : StandaloneHeader) (run : Run) : Prop :=
+  hdr.call = .single ∧
+    ∃ timing : Bool, hdr.operation = encode run.dir run.inPlace timing run.overlap
+
+theorem standaloneHeaderConsistent_pins_run
+    {encode : ApiDir → Bool → Bool → Bool → ℕ}
+    (hInj : StandaloneOpEncodeInjective encode)
+    {hdr : StandaloneHeader} {run1 run2 : Run}
+    (h1 : StandaloneHeaderConsistent encode hdr run1)
+    (h2 : StandaloneHeaderConsistent encode hdr run2) :
+    run1.dir = run2.dir ∧ run1.inPlace = run2.inPlace ∧ run1.overlap = run2.overlap := by
+  rcases h1 with ⟨_, ⟨t1, h1⟩⟩
+  rcases h2 with ⟨_, ⟨t2, h2⟩⟩
+  obtain ⟨hdir, hip, _, hov⟩ := hInj _ _ t1 _ _ _ t2 _ (h1.symm.trans h2)
+  exact ⟨hdir, hip, hov⟩
+
+def CheckedStandaloneCall [NeZero n] (encode : ApiDir → Bool → Bool → Bool → ℕ)
+    (headers : Fin n → StandaloneHeader) (descriptor : Descriptor) (run : Run)
+    (kind : Execution) (expected : Fin n → α) (structural : Fin n → Option Error)
+    (outcome : StandaloneOutcome n) (x y : Fin n → Member α)
+    (ws next : Fin n → Workspace) : Prop :=
+  StandaloneOpEncodeInjective encode ∧
+  (standaloneEntryError headers descriptor = none →
+    StandaloneHeaderConsistent encode (headers 0) run) ∧
+  CheckedStandaloneRun run kind expected structural
+    (decide (standaloneEntryError headers descriptor = none)) outcome x y ws next
 
 inductive CollectionError where
   | headerMismatch | countMismatch | empty | descriptor
