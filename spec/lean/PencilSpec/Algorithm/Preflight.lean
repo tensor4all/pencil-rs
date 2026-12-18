@@ -603,25 +603,6 @@ theorem collectivePreflight_all_ok_or_all_err {k : Nat} {Hdr Desc Err alpha : Ty
     rw [hHeader hheader r]
     rfl
 
-theorem asymmetricCollective_uniform_ok {k : Nat} {Err beta : Type}
-    {agreed : Fin k → Except Err Unit} {answer : beta}
-    {result : Fin k → Except Err beta}
-    (h : (∀ r s, (agreed r).isOk = (agreed s).isOk) ∧
-      ∀ r, result r = (agreed r).map (fun _ => answer)) :
-    (∀ r s, (result r).isOk = (result s).isOk) ∧
-      (∀ r, (agreed r).isOk = true → result r = .ok answer) := by
-  constructor
-  · intro r s
-    have hstatus := h.1 r s
-    rw [h.2 r, h.2 s]
-    cases hr : agreed r <;> cases hs : agreed s <;>
-      simp [Except.isOk, Except.toBool, Except.map, hr, hs] at hstatus ⊢
-  · intro r hok
-    rw [h.2 r]
-    cases hresult : agreed r with
-    | error error => simp [Except.isOk, Except.toBool, hresult] at hok
-    | ok value => rfl
-
 theorem collectivePreflight_reduces_to_uniform {k : Nat} {Err beta : Type}
     {preflight : Except Err Unit} {answer : beta}
     {agreed : Fin k → Except Err Unit} {result : Fin k → Except Err beta}

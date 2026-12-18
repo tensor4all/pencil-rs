@@ -517,7 +517,7 @@ The following remain outside the formal proof boundary:
   and refined in `PencilSpec.Impl.PreflightKernelRefinement`; `agree_header`'s
   MPI all-reduce stays outside, modeled as an elementwise MAX. `Spec.ArrayConstruction`
   covers constructor and query validation order, while its Impl bridges prove selected
-  kernel success paths and projections. Rust wrappers and native MPI calls remain
+  kernel behaviors, including error paths and projections. Rust wrappers and native MPI calls remain
   reviewed, not fully refined. Remaining Rust modules in `crates/pencil-array` and
   `crates/pencil-fft` (packed exchanges, preflight/collectives, and FFT orchestration)
   remain hand-modeled in `Algorithm/` and verified by review and tests.
@@ -542,8 +542,8 @@ The following remain outside the formal proof boundary:
   covered by review and tests.
 - **`pencil-array` control kernel**: `array_control_kernel.rs` is extracted the
   same way and refined in `PencilSpec.Impl.ArrayControlKernelRefinement`. The
-  topology-grid, rank-coordinate and subcommunicator-axis success paths now have
-  bridges to `Spec.ArrayConstruction`. `MpiTopology::new`'s collective checks are
+  topology-grid, rank-coordinate and subcommunicator-axis behavior, including
+  errors and precedence, now has bridges to `Spec.ArrayConstruction`. `MpiTopology::new`'s collective checks are
   modeled through the pre-FFI process-grid agreement. `MPI_Dims_create`,
   `MPI_Comm_dup`, `MPI_Cart_create`, post-FFI sanity checks, and the MPI reductions
   themselves remain outside the proofs.

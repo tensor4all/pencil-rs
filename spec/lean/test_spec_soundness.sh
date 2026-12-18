@@ -2437,7 +2437,8 @@ private def threeCycle : Equiv.Perm (Fin 3) :=
   | .error _ => Equiv.refl _
 
 theorem axis_and_decomposition_priority :
-    (firstAxisError 3 [0, 0, 9] = some (.duplicate 0) ∧
+    (validateSpatialAxis 2 2 = .error (.outOfBounds 2 2) ∧
+      firstAxisError 3 [0, 0, 9] = some (.duplicate 0) ∧
       firstAxisError 3 [3, 0, 0] = some (.outOfBounds 3 3)) ∧
     (permute threeCycle (fun axis => axis.val + 10) 0 = 12 ∧
       permute threeCycle (fun axis => axis.val + 10) 1 = 10 ∧
@@ -2447,6 +2448,8 @@ theorem axis_and_decomposition_priority :
     validateDecomposition 2 3 [9, 0, 0] (by decide) =
       .error (.invalidDecompositionRank 2 3) ∧
     (validateDecomposition 3 3 [2, 0, 1] (by decide)).isOk = true ∧
+    completeProcessGrid (fun _ : Fin 1 => (0 : Fin 2)) (fun _ => 4) 1 = 1 ∧
+    completeProcessCoords (fun _ : Fin 1 => (0 : Fin 2)) (fun _ => 4) 1 = 0 ∧
     validateExtraShape 5 [5, 2, 0] = some 0 ∧ validateExtraShape 5 [5, 2] = none := by
   decide
 
@@ -2491,8 +2494,11 @@ theorem topology_construction_order :
     TopologyNewError.toPublic .dimCountOverflow = .countOverflow ∧
     TopologyNewError.toPublic (.localGrid .countOverflow) = .countOverflow ∧
     subcommunicatorSizeOutcome 2 3 2 = .error (.axisOutOfBounds 2 2) ∧
-    validateRankCoords 2 [2] [2] (by decide) =
+    subcommunicatorSizeOutcome 2 (-1) 2 = .error (.axisOutOfBounds 2 2) ∧
+    validateRankCoords 1 [2] [2] (by decide) =
       some (.coordinateOutOfBounds 0 2 2) ∧
+    validateRankCoords 1 [2, 2] [0, 2] (by decide) =
+      some (.coordinateOutOfBounds 1 2 2) ∧
     validateRankCoords 2 [4, 1] [3, 1] (by decide) = some .countOverflow ∧
     rankAtOutcome 10 [2] [1] (fun _ => 42) = .ok 42 := by
   classical
@@ -2509,6 +2515,9 @@ example :
   validateRankCoords_output_length_counterexample
 
 theorem pencil_construction_order :
+    validatePencilNew 5 2 3 [0, 9] [0, 0, 9] (by decide) (by decide) =
+      some (.invalidDimensionRelation 2 3) ∧
+    validatePencilNew 100 2 2 [4, 6] [1, 0] (by decide) (by decide) = none ∧
     validatePencilNew 5 3 1 [5, 2, 0] [0] (by decide) (by decide) =
       some (.zeroGlobalExtent 2) ∧
     validatePencilNew 5 2 1 [5, 2] [2] (by decide) (by decide) =
@@ -2521,6 +2530,10 @@ theorem pencil_construction_order :
       oneDimensionalDecomposition [0] (by decide)).map (fun ranges => ranges 0) = .ok (0, 0) ∧
     (pencilRangesAtOutcome 10 1 1 (fun _ => 3) [2] (by decide)
       oneDimensionalDecomposition [1] (by decide)).map (fun ranges => ranges 0) = .ok (1, 3) ∧
+    (pencilRangesAtOutcome 10 2 1 (fun axis => if axis.val = 0 then 3 else 7)
+      [2] (by decide) (show { f : Fin 1 → Fin 2 // Function.Injective f } from
+        ⟨fun _ => (0 : Fin 2), fun _ _ _ => Subsingleton.elim _ _⟩) [0] (by decide)).map
+      (fun ranges => ranges 1) = .ok (0, 7) ∧
     pencilRangesAtOutcome 10 1 1 (fun _ => 3) [2] (by decide)
       oneDimensionalDecomposition [2] (by decide) =
         .error (.topology (.coordinateOutOfBounds 0 2 2)) ∧

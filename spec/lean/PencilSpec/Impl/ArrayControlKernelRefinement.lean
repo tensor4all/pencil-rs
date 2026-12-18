@@ -935,8 +935,6 @@ theorem validate_rank_coords_spec_refines_array_construction
     2147483647 (vals g) (vals coords) out.length hGridLen hOutLen]
   exact validate_rank_coords_refines_array_construction g coords out result hrun
 
-/-! ## `validate_subcomm_axis` -/
-
 theorem rank_coords_output_length_counterexample :
     let g : Slice Std.Usize := Slice.from [2#usize] one_le_usize_max
     let coords : Slice Std.Usize := Slice.from [2#usize] one_le_usize_max
@@ -952,6 +950,8 @@ theorem rank_coords_output_length_counterexample :
     simp [g, coords, out]
   · decide
   · decide
+
+/-! ## `validate_subcomm_axis` -/
 
 theorem validate_subcomm_axis_spec (axis dimensions : Std.Usize) :
     validate_subcomm_axis axis dimensions =

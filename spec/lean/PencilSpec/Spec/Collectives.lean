@@ -163,7 +163,7 @@ def GatherPreservesValues {N M : ℕ} {α : Type}
 
 /-- Local failures keep their own error. A successful peer reports `peerError`
 when any participating rank rejects the preflight. -/
-def agreePreflightWithPeer {iota Err alpha : Type} [DecidableEq iota] (R : Finset iota)
+def agreePreflightWithPeer {iota Err alpha : Type} (R : Finset iota)
     (peerError : Err) (localRes : iota → Except Err alpha) (r : iota) : Except Err alpha :=
   if ∀ s ∈ R, (localRes s).isOk = true then localRes r
   else match localRes r with

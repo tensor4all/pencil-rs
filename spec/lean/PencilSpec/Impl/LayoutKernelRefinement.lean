@@ -2,7 +2,6 @@ import Aeneas
 import PencilSpec.Spec.Distribution
 import PencilSpec.Spec.ArrayOps
 import PencilSpec.Spec.ArrayConstruction
-import PencilSpec.Spec.IoPersistence
 import PencilSpec.Algorithm.ArrayLayout
 import PencilSpec.Algorithm.RegionWalk
 import PencilSpec.Algorithm.ArrayOps
@@ -181,7 +180,6 @@ theorem checked_product_refines_spec (values : Slice Std.Usize) :
   · simp only [hz, decide_false, Bool.false_eq_true, ↓reduceIte]
     exact checked_product_loop_spec values 1#usize 0#usize hz (by simp)
 
-/-- Zero-first: a zero entry short-circuits to `Ok 0` before any multiplication. -/
 theorem checked_product_refines_array_construction (values : Slice Std.Usize) :
     ∃ result, checked_product values = ok result ∧
       match result with
@@ -211,6 +209,7 @@ theorem checked_product_refines_array_construction (values : Slice Std.Usize) :
     simp [PencilSpec.Spec.ArrayConstruction.validateExtraShape, hnonzero,
       Nat.not_le_of_gt hoverflow, herr]
 
+/-- Zero-first: a zero entry short-circuits to `Ok 0` before any multiplication. -/
 theorem checked_product_zero_first (values : Slice Std.Usize) (hz : 0 ∈ vals values) :
     checked_product values = ok (.Ok 0#usize) := by
   obtain ⟨r, hr, hspec⟩ := checked_product_refines_spec values
