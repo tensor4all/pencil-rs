@@ -92,7 +92,7 @@ jobs:
   # and on arm64 each layer-audit case took about 8 minutes, so the job timed out.
   lean-proofs-macos:
     runs-on: macos-15-intel
-    timeout-minutes: 90
+    timeout-minutes: 150
     env:
       ELAN_VERSION: v4.5.0
       ELAN_SHA256: bc2d0b6e303237480fe03080469f758748775a3f84d84c979e6ecce0517f425e
