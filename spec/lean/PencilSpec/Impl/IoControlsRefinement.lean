@@ -1108,6 +1108,22 @@ theorem options_descriptor_size_bounded (extra_len : Std.Usize)
     · omega
     · rfl
 
+theorem options_descriptor_size_refines_preAgreement (extra_len : Std.Usize)
+    (hints : List (Std.Usize × Std.Usize)) :
+    ∃ r, descriptorSize extra_len hints = ok r ∧
+      resultVal (·.val) r =
+        match optionsControlSize extra_len.val (hints.map fun h => (h.1.val, h.2.val)) with
+        | some size => .Ok size
+        | none => .Err .DescriptorSizeLimit := by
+  obtain ⟨r, hr, hvalue⟩ := options_descriptor_size_bounded extra_len hints
+  refine ⟨r, hr, ?_⟩
+  rw [hvalue]
+  unfold optionsControlSize
+  rw [maxOptionsDescriptorBytes_eq_public]
+  dsimp only
+  let size := optionsDescriptorSize extra_len.val (hints.map fun h => (h.1.val, h.2.val))
+  by_cases fits : size ≤ PublicPerRankDescriptorMax <;> simp [size, fits]
+
 def prevBytes (has_prev : Bool) (prev_key : Slice Std.U8) : Option Bytes :=
   if has_prev then some (toBytes prev_key) else none
 
