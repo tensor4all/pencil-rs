@@ -159,4 +159,106 @@ def GatherPreservesValues {N M : ℕ} {α : Type}
     ∀ c, P.Owns c g →
       ∀ e < extra, gathered g e = srcBuf c (srcSlot c g e)
 
+/-! ## Asymmetric local preflight and staged agreement -/
+
+/-- Local failures keep their own error. A successful peer reports `peerError`
+when any participating rank rejects the preflight. -/
+def agreePreflightWithPeer {iota Err alpha : Type} [DecidableEq iota] (R : Finset iota)
+    (peerError : Err) (localRes : iota → Except Err alpha) (r : iota) : Except Err alpha :=
+  if ∀ s ∈ R, (localRes s).isOk = true then localRes r
+  else match localRes r with
+    | .error e => .error e
+    | .ok _ => .error peerError
+
+def AsymmetricPreflightContract {k : Nat} {Err alpha : Type} (peerError : Err)
+    (localRes : Fin k → Except Err alpha) (agreed : Fin k → Except Err alpha) : Prop :=
+  (CollectiveAllValid Finset.univ (fun r => (localRes r).isOk) true →
+    ∀ r, agreed r = localRes r) ∧
+  (CollectiveAllValid Finset.univ (fun r => (localRes r).isOk) false →
+    ∀ r, agreed r = match localRes r with
+      | .error e => .error e
+      | .ok _ => .error peerError)
+
+def CollectivePreflightContract {k : Nat} {Hdr Desc Err alpha : Type}
+    (mismatchError preparationError peerError : Err)
+    (header : Fin k → Hdr) (descReady : Fin k → Bool) (desc : Fin k → Desc)
+    (localRes : Fin k → Except Err alpha) (agreed : Fin k → Except Err alpha) : Prop :=
+  (¬ CollectiveAgree Finset.univ header true →
+    ∀ r, agreed r = .error mismatchError) ∧
+  (CollectiveAgree Finset.univ header true →
+    CollectiveAllValid Finset.univ descReady false →
+      ∀ r, agreed r = .error preparationError) ∧
+  (CollectiveAgree Finset.univ header true →
+    CollectiveAllValid Finset.univ descReady true →
+      ¬ CollectiveAgree Finset.univ desc true →
+        ∀ r, agreed r = .error mismatchError) ∧
+  (CollectiveAgree Finset.univ header true →
+    CollectiveAllValid Finset.univ descReady true →
+      CollectiveAgree Finset.univ desc true →
+        AsymmetricPreflightContract peerError localRes agreed)
+
+def P2pExecutionPreflightContract {k : Nat} {Hdr Desc Err alpha : Type}
+    (mismatchError preparationError localReserveError peerError : Err)
+    (header : Fin k → Hdr) (descReady : Fin k → Bool) (desc : Fin k → Desc)
+    (localRes : Fin k → Except Err alpha) (reserved : Fin k → Bool)
+    (agreed : Fin k → Except Err alpha) : Prop :=
+  let stage4Res : Fin k → Except Err alpha := fun r =>
+    match localRes r with
+    | .error e => .error e
+    | .ok v => if reserved r then .ok v else .error localReserveError
+  (¬ CollectiveAgree Finset.univ header true →
+    ∀ r, agreed r = .error mismatchError) ∧
+  (CollectiveAgree Finset.univ header true →
+    CollectiveAllValid Finset.univ descReady false →
+      ∀ r, agreed r = .error preparationError) ∧
+  (CollectiveAgree Finset.univ header true →
+    CollectiveAllValid Finset.univ descReady true →
+      ¬ CollectiveAgree Finset.univ desc true →
+        ∀ r, agreed r = .error mismatchError) ∧
+  (CollectiveAgree Finset.univ header true →
+    CollectiveAllValid Finset.univ descReady true →
+      CollectiveAgree Finset.univ desc true →
+        CollectiveAllValid Finset.univ (fun r => (localRes r).isOk) false →
+          AsymmetricPreflightContract peerError localRes agreed) ∧
+  (CollectiveAgree Finset.univ header true →
+    CollectiveAllValid Finset.univ descReady true →
+    CollectiveAgree Finset.univ desc true →
+    CollectiveAllValid Finset.univ (fun r => (localRes r).isOk) true →
+      AsymmetricPreflightContract peerError stage4Res agreed)
+
+def PreflightPreservesStateOnError {k : Nat} {Err alpha State : Type}
+    (agreed : Fin k → Except Err alpha) (before after : Fin k → State) : Prop :=
+  ∀ r, (agreed r).isOk = false → after r = before r
+
+theorem agreePreflightWithPeer_at (ι Err alpha : Type) [DecidableEq ι] (R : Finset ι)
+    (peerError : Err) (localRes : ι → Except Err alpha) (r : ι) (_hr : r ∈ R)
+    (hvalid : CollectiveAllValid R (fun s => (localRes s).isOk) true) :
+    agreePreflightWithPeer R peerError localRes r = localRes r := by
+  have hall : ∀ s ∈ R, (localRes s).isOk = true := hvalid.mp rfl
+  unfold agreePreflightWithPeer
+  rw [ite_eq_left hall]
+
+theorem agreePreflightWithPeer_at_failure (ι Err alpha : Type) [DecidableEq ι]
+    (R : Finset ι) (peerError : Err) (localRes : ι → Except Err alpha) (r : ι) (_hr : r ∈ R)
+    (hinvalid : CollectiveAllValid R (fun s => (localRes s).isOk) false) :
+    agreePreflightWithPeer R peerError localRes r =
+      match localRes r with
+      | .error e => .error e
+      | .ok _ => .error peerError := by
+  have hnot : ¬ ∀ s ∈ R, (localRes s).isOk = true := by
+    intro hall
+    exact Bool.noConfusion (hinvalid.mpr hall)
+  unfold agreePreflightWithPeer
+  rw [ite_eq_right hnot]
+
+theorem agreePreflightWithPeer_satisfies_contract {k : Nat} {Err alpha : Type}
+    [DecidableEq (Fin k)] (peerError : Err) (localRes : Fin k → Except Err alpha) :
+    AsymmetricPreflightContract peerError localRes
+      (fun r => agreePreflightWithPeer Finset.univ peerError localRes r) := by
+  constructor
+  · intro hvalid r
+    exact agreePreflightWithPeer_at _ _ _ _ _ _ r (Finset.mem_univ r) hvalid
+  · intro hinvalid r
+    exact agreePreflightWithPeer_at_failure _ _ _ _ _ _ r (Finset.mem_univ r) hinvalid
+
 end PencilSpec.Spec.Collectives
