@@ -1,6 +1,7 @@
 import Aeneas
 import PencilSpec.Spec.Distribution
 import PencilSpec.Spec.ArrayOps
+import PencilSpec.Spec.ArrayConstruction
 import PencilSpec.Algorithm.ArrayLayout
 import PencilSpec.Algorithm.RegionWalk
 import PencilSpec.Algorithm.ArrayOps
@@ -178,6 +179,35 @@ theorem checked_product_refines_spec (values : Slice Std.Usize) :
     simp [this]
   · simp only [hz, decide_false, Bool.false_eq_true, ↓reduceIte]
     exact checked_product_loop_spec values 1#usize 0#usize hz (by simp)
+
+theorem checked_product_refines_array_construction (values : Slice Std.Usize) :
+    ∃ result, checked_product values = ok result ∧
+      match result with
+      | .Ok product =>
+          PencilSpec.Spec.ArrayConstruction.validateExtraShape Usize.max (vals values) =
+            some product.val
+      | .Err error =>
+          PencilSpec.Spec.ArrayConstruction.validateExtraShape Usize.max (vals values) = none ∧
+            error = .SizeOverflow := by
+  obtain ⟨result, hresult, hspec⟩ := checked_product_refines_spec values
+  refine ⟨result, hresult, ?_⟩
+  cases result with
+  | Ok product =>
+    obtain ⟨hfits, hproduct⟩ := hspec
+    unfold PencilSpec.Spec.ArrayConstruction.validateExtraShape
+    by_cases hzero : 0 ∈ vals values
+    · have hprodZero : (vals values).prod = 0 := List.prod_eq_zero hzero
+      have hvalueZero : product.val = 0 := by omega
+      simp [hzero, hvalueZero]
+    · simp [hzero, hfits, hproduct]
+  | Err error =>
+    obtain ⟨hoverflow, herr⟩ := hspec
+    have hnonzero : 0 ∉ vals values := by
+      intro hzero
+      have hprodZero : (vals values).prod = 0 := List.prod_eq_zero hzero
+      omega
+    simp [PencilSpec.Spec.ArrayConstruction.validateExtraShape, hnonzero,
+      Nat.not_le_of_gt hoverflow, herr]
 
 /-- Zero-first: a zero entry short-circuits to `Ok 0` before any multiplication. -/
 theorem checked_product_zero_first (values : Slice Std.Usize) (hz : 0 ∈ vals values) :

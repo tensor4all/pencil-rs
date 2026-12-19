@@ -14,6 +14,7 @@ import PencilSpec.Spec.Remap
 import PencilSpec.Spec.Transpose
 import PencilSpec.Spec.Collectives
 import PencilSpec.Spec.ArrayOps
+import PencilSpec.Spec.ArrayConstruction
 import PencilSpec.Spec.IoPersistence
 import PencilSpec.Spec.IoSession
 import PencilSpec.Spec.DistributedFft
@@ -34,6 +35,8 @@ open PencilSpec.Spec.Distribution
 open PencilSpec.Spec.Remap
 open PencilSpec.Spec.Transpose
 open PencilSpec.Spec.Collectives
+open PencilSpec.Spec.ArrayOps
+open PencilSpec.Spec.ArrayConstruction
 open PencilSpec.Spec.FftApi
 
 /-! ## Side 1: Alternative valid implementations (Spec is not over-specified) -/
@@ -2309,6 +2312,241 @@ theorem catalog_scalar_contracts :
     namedCatalogRecordValid, checkedPrefixProduct, PublicPerRankDescriptorMax,
     PublicTotalDescriptorMax]
 
+private def twoRankLocal : Fin 2 → Except String Nat := fun rank =>
+  if rank.val = 0 then .error "rank-local" else .ok 5
+
+private def twoRankAgreed : Fin 2 → Except String Nat := fun rank =>
+  agreePreflightWithPeer Finset.univ "peer" twoRankLocal rank
+
+private def allRanksFail : Fin 2 → Except String Nat := fun rank =>
+  .error (if rank.val = 0 then "zero" else "one")
+
+private def allRanksFailAgreed : Fin 2 → Except String Nat := fun rank =>
+  agreePreflightWithPeer Finset.univ "peer" allRanksFail rank
+
+private def clobberedAllRanks : Fin 2 → Except String Nat := fun _ => .error "peer"
+
+private def mixedCollectiveGate : Fin 2 → Except String Unit := fun rank =>
+  if rank.val = 0 then .ok () else .error "peer"
+
+private def mixedCollectiveResult : Fin 2 → Except String Nat := fun rank =>
+  if rank.val = 0 then .ok 7 else .error "peer"
+
+private def preparationHeader : Fin 2 → Nat := fun _ => 9
+private def preparationReady : Fin 2 → Bool := fun _ => false
+private def preparationDescriptor : Fin 2 → Nat := fun _ => 1
+private def preparationOutcome : Fin 2 → Except String Unit := fun _ => .error "preparation"
+
+private def mismatchHeader : Fin 2 → Nat := fun rank => rank.val
+private def mismatchOutcome : Fin 2 → Except String Unit := fun _ => .error "mismatch"
+
+private theorem uniform_preparation_preflight :
+    CollectivePreflightContract "mismatch" "preparation" "peer"
+      preparationHeader preparationReady preparationDescriptor
+      (fun _ => Except.ok ()) preparationOutcome := by
+  classical
+  simp [CollectivePreflightContract, CollectiveAgree, CollectiveAllValid,
+    preparationHeader, preparationReady, preparationDescriptor, preparationOutcome]
+
+private theorem uniform_descriptor_mismatch_preflight :
+    CollectivePreflightContract "mismatch" "preparation" "peer"
+      mismatchHeader (fun _ => true) (fun _ => 1)
+      (fun _ => Except.ok ()) mismatchOutcome := by
+  classical
+  simp [CollectivePreflightContract, CollectiveAgree, CollectiveAllValid,
+    mismatchHeader, mismatchOutcome]
+
+theorem asymmetric_preflight :
+    AsymmetricPreflightContract "peer" twoRankLocal twoRankAgreed ∧
+    twoRankAgreed 0 = .error "rank-local" ∧ twoRankAgreed 1 = .error "peer" ∧
+    AsymmetricPreflightContract "peer" allRanksFail allRanksFailAgreed ∧
+    CollectivePreflightContract "mismatch" "preparation" "peer"
+      preparationHeader preparationReady preparationDescriptor (fun _ => .ok ()) preparationOutcome ∧
+    CollectivePreflightContract "mismatch" "preparation" "peer"
+      mismatchHeader (fun _ => true) (fun _ => 1) (fun _ => .ok ()) mismatchOutcome ∧
+    AsymmetricNormContract
+      ⟨false, false, true⟩ (fun _ : Nat => (0 : NNReal)) [[]]
+      (fun _ => (Except.ok () : Except String Unit))
+      (fun _ => (Except.ok (.zero, some 0) : Except String (NormEdge × Option Real))) ∧
+    AsymmetricMapReduceContract (fun x : Nat => x) (· + ·) 0 [[2, 3], []]
+      (fun _ => (Except.ok () : Except String Unit))
+      (fun _ => (Except.ok 5 : Except String Nat)) ∧
+    ¬ AsymmetricCollectiveResult mixedCollectiveGate 7 mixedCollectiveResult ∧
+    ¬ AsymmetricPreflightContract "peer" allRanksFail clobberedAllRanks ∧
+    ¬ PreflightPreservesStateOnError twoRankAgreed (fun r => r.val) (fun _ => 99) := by
+  constructor
+  · exact agreePreflightWithPeer_satisfies_contract "peer" twoRankLocal
+  · constructor
+    · decide
+    · constructor
+      · decide
+      · constructor
+        · exact agreePreflightWithPeer_satisfies_contract "peer" allRanksFail
+        · constructor
+          · exact uniform_preparation_preflight
+          · constructor
+            · exact uniform_descriptor_mismatch_preflight
+            · constructor
+              · simp [AsymmetricNormContract, AsymmetricCollectiveResult, normEdge, normSq,
+                  foldShards, foldMonoid, Except.map]
+              · constructor
+                · simp [AsymmetricMapReduceContract, AsymmetricCollectiveResult,
+                    foldShards, foldMonoid, Except.map]
+                · constructor
+                  · intro h
+                    have hstatus := h.1 0 1
+                    simp [mixedCollectiveGate, Except.isOk, Except.toBool] at hstatus
+                  · constructor
+                    · intro h
+                      classical
+                      have hinvalid : CollectiveAllValid Finset.univ
+                          (fun r => (allRanksFail r).isOk) false := by
+                        simp [CollectiveAllValid, allRanksFail, Except.isOk, Except.toBool]
+                      have hzero := h.2 hinvalid 0
+                      simp [allRanksFail, clobberedAllRanks] at hzero
+                    · intro h
+                      have herror : (twoRankAgreed 0).isOk = false := by
+                        have hnotAll : ¬ ∀ r, (twoRankLocal r).isOk = true := by
+                          intro hall
+                          have h := hall 0
+                          simp [twoRankLocal, Except.isOk, Except.toBool] at h
+                        have hinvalid : CollectiveAllValid Finset.univ
+                            (fun r => (twoRankLocal r).isOk) false := by
+                          constructor
+                          · intro h
+                            cases h
+                          · intro hall
+                            exact False.elim (hnotAll fun r => hall r (Finset.mem_univ r))
+                        have hresult :=
+                          (agreePreflightWithPeer_satisfies_contract "peer" twoRankLocal).2
+                            hinvalid 0
+                        have hresult' : twoRankAgreed 0 = .error "rank-local" := by
+                          simpa [twoRankAgreed, twoRankLocal] using hresult
+                        rw [hresult']
+                        rfl
+                      have hstate := h 0 herror
+                      change 99 = 0 at hstate
+                      omega
+
+def oneDimensionalDecomposition : { f : Fin 1 → Fin 1 // Function.Injective f } :=
+  ⟨fun _ => 0, fun _ _ _ => Subsingleton.elim _ _⟩
+
+private def threeCycle : Equiv.Perm (Fin 3) :=
+  match validatePermutation 3 [2, 0, 1] (by decide) with
+  | .ok permutation => permutation
+  | .error _ => Equiv.refl _
+
+theorem axis_and_decomposition_priority :
+    (validateSpatialAxis 2 2 = .error (.outOfBounds 2 2) ∧
+      firstAxisError 3 [0, 0, 9] = some (.duplicate 0) ∧
+      firstAxisError 3 [3, 0, 0] = some (.outOfBounds 3 3)) ∧
+    (permute threeCycle (fun axis => axis.val + 10) 0 = 12 ∧
+      permute threeCycle (fun axis => axis.val + 10) 1 = 10 ∧
+      permute threeCycle (fun axis => axis.val + 10) 2 = 11) ∧
+    inversePosition threeCycle 0 = 1 ∧ inversePosition threeCycle 1 = 2 ∧
+    inversePosition threeCycle 2 = 0 ∧
+    validateDecomposition 2 3 [9, 0, 0] (by decide) =
+      .error (.invalidDecompositionRank 2 3) ∧
+    (validateDecomposition 3 3 [2, 0, 1] (by decide)).isOk = true ∧
+    completeProcessGrid (fun _ : Fin 1 => (0 : Fin 2)) (fun _ => 4) 1 = 1 ∧
+    completeProcessCoords (fun _ : Fin 1 => (0 : Fin 2)) (fun _ => 4) 1 = 0 ∧
+    validateExtraShape 5 [5, 2, 0] = some 0 ∧ validateExtraShape 5 [5, 2] = none := by
+  decide
+
+private def topoDifferentDimensions : Fin 2 → Nat := fun rank =>
+  if rank.val = 0 then 1 else 2
+
+private def topoDifferentDimensionGrids : Fin 2 → List Nat := fun rank =>
+  if rank.val = 0 then [1] else [1, 1]
+
+private def topoGridFailure : Fin 2 → List Nat := fun rank =>
+  if rank.val = 0 then [0] else [1]
+
+private def topoInconsistentGrids : Fin 2 → List Nat := fun rank =>
+  if rank.val = 0 then [1, 2] else [2, 1]
+
+noncomputable def topoStageOne := topologyNewOutcome (ranks := 2) 100 10 true
+  (fun _ => 1) 1 (fun _ => [1]) (by intro _; rfl)
+
+noncomputable def topoStageTwo := topologyNewOutcome (ranks := 2) 100 10 false
+  topoDifferentDimensions 1 topoDifferentDimensionGrids (by intro r; fin_cases r <;> rfl)
+
+noncomputable def topoStageThree := topologyNewOutcome (ranks := 2) 100 10 false
+  (fun _ => 0) 1 (fun _ => []) (by intro _; rfl)
+
+noncomputable def topoStageFour := topologyNewOutcome (ranks := 2) 100 0 false
+  (fun _ => 1) 1 (fun _ => [1]) (by intro _; rfl)
+
+noncomputable def topoStageFive := topologyNewOutcome (ranks := 2) 100 10 false
+  (fun _ => 1) 1 topoGridFailure (by intro r; fin_cases r <;> rfl)
+
+noncomputable def topoStageSix := topologyNewOutcome (ranks := 2) 100 10 false
+  (fun _ => 2) 2 topoInconsistentGrids (by intro r; fin_cases r <;> rfl)
+
+theorem topology_construction_order :
+    (∀ r, topoStageOne r = .error .interCommunicatorUnsupported) ∧
+    (∀ r, topoStageTwo r = .error .inconsistentDimensions) ∧
+    (∀ r, topoStageThree r = .error .zeroDimensions) ∧
+    (∀ r, topoStageFour r = .error .dimCountOverflow) ∧
+    topoStageFive 0 = .error (.localGrid (.zeroExtent 0)) ∧
+    topoStageFive 1 = .error .collectivePreconditionFailed ∧
+    (∀ r, topoStageSix r = .error .inconsistentProcessGrid) ∧
+    TopologyNewError.toPublic .dimCountOverflow = .countOverflow ∧
+    TopologyNewError.toPublic (.localGrid .countOverflow) = .countOverflow ∧
+    subcommunicatorSizeOutcome 2 3 2 = .error (.axisOutOfBounds 2 2) ∧
+    subcommunicatorSizeOutcome 2 (-1) 2 = .error (.axisOutOfBounds 2 2) ∧
+    validateRankCoords 1 [2] [2] (by decide) =
+      some (.coordinateOutOfBounds 0 2 2) ∧
+    validateRankCoords 1 [2, 2] [0, 2] (by decide) =
+      some (.coordinateOutOfBounds 1 2 2) ∧
+    validateRankCoords 2 [4, 1] [3, 1] (by decide) = some .countOverflow ∧
+    rankAtOutcome 10 [2] [1] (fun _ => 42) = .ok 42 := by
+  classical
+  simp [topoStageOne, topoStageTwo, topoStageThree, topoStageFour, topoStageFive, topoStageSix,
+    topologyNewOutcome, topoDifferentDimensions, topoGridFailure,
+    topoInconsistentGrids, CollectiveAgree, CollectiveAllValid, validateGridLocal,
+    firstZeroAxis, TopologyNewError.toPublic, subcommunicatorSizeOutcome,
+    validateRankCoords, validateRankCoordsAux, rankAtOutcome]
+
+example :
+    validateRankCoords 2147483647 [2] [2] (by decide) =
+      some (.coordinateOutOfBounds 0 2 2) ∧
+    validateRankCoordsWithOutputLength 2147483647 [2] [2] 0 = some .lengthMismatch :=
+  validateRankCoords_output_length_counterexample
+
+theorem pencil_construction_order :
+    validatePencilNew 5 2 3 [0, 9] [0, 0, 9] (by decide) (by decide) =
+      some (.invalidDimensionRelation 2 3) ∧
+    validatePencilNew 100 2 2 [4, 6] [1, 0] (by decide) (by decide) = none ∧
+    validatePencilNew 5 3 1 [5, 2, 0] [0] (by decide) (by decide) =
+      some (.zeroGlobalExtent 2) ∧
+    validatePencilNew 5 2 1 [5, 2] [2] (by decide) (by decide) =
+      some .sizeOverflow ∧
+    validatePencilNew 5 2 1 [5, 1] [2] (by decide) (by decide) =
+      some (.invalidDecomposition (.outOfBounds 2 2)) ∧
+    (validateDecomposition 2 2 [1, 0] (by decide)).isOk = true ∧
+    defaultDecomposition 4 2 = [2, 3] ∧
+    (pencilRangesAtOutcome 10 1 1 (fun _ => 1) [2] (by decide)
+      oneDimensionalDecomposition [0] (by decide)).map (fun ranges => ranges 0) = .ok (0, 0) ∧
+    (pencilRangesAtOutcome 10 1 1 (fun _ => 3) [2] (by decide)
+      oneDimensionalDecomposition [1] (by decide)).map (fun ranges => ranges 0) = .ok (1, 3) ∧
+    (pencilRangesAtOutcome 10 2 1 (fun axis => if axis.val = 0 then 3 else 7)
+      [2] (by decide) (show { f : Fin 1 → Fin 2 // Function.Injective f } from
+        ⟨fun _ => (0 : Fin 2), fun _ _ _ => Subsingleton.elim _ _⟩) [0] (by decide)).map
+      (fun ranges => ranges 1) = .ok (0, 7) ∧
+    pencilRangesAtOutcome 10 1 1 (fun _ => 3) [2] (by decide)
+      oneDimensionalDecomposition [2] (by decide) =
+        .error (.topology (.coordinateOutOfBounds 0 2 2)) ∧
+    pencilNewPermutedOutcome 100 10 2 1 [4, 6] [0] (by decide) (by decide)
+      [1] [0] (by decide) (by decide) = none ∧
+    pencilNewOutcome 100 10 2 1 [4, 6] [0] (by decide) (by decide)
+      [1] [0] (by decide) (by decide) = none ∧
+    pencilNewDefaultOutcome 100 10 2 1 [4, 6] (by decide)
+      [1] [0] (by decide) (by decide) = none ∧
+    pencilReconfiguredOutcome 100 10 2 1 [4, 6] [0] (by decide) (by decide)
+      [1] [0] (by decide) (by decide) = none := by
+  decide
+
 /-! ## Audit that all tests above use only standard Lean axioms (no sorryAx) -/
 
 open Lean in
@@ -2365,7 +2603,9 @@ open Lean in
     ``count_rejection, ``single_spectrum, ``entry_precedence,
     ``collection_dc, ``canRun, ``member_panic, ``member_preflight, ``execution_prefix,
     ``member_before_transaction, ``mixed_member_outcome,
-    ``pre_agreement_descriptor_gates, ``catalog_scalar_contracts
+    ``pre_agreement_descriptor_gates, ``catalog_scalar_contracts,
+    ``asymmetric_preflight, ``axis_and_decomposition_priority,
+    ``topology_construction_order, ``pencil_construction_order
   ]
   for n in names do
     if !env.contains n then

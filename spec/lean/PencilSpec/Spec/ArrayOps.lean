@@ -444,4 +444,50 @@ def MapReduceContract {Err : Type} (preflight : Except Err Unit) (f : α → β)
     (result : Fin shards.length → Except Err β) : Prop :=
   CollectiveResult preflight (foldShards op neutral (shards.map (List.map f))) result
 
+/-! ## Asymmetric collective results -/
+
+def AsymmetricCollectiveResult {k : Nat} {Err beta : Type}
+    (agreed : Fin k → Except Err Unit) (answer : beta)
+    (result : Fin k → Except Err beta) : Prop :=
+  (∀ r s, (agreed r).isOk = (agreed s).isOk) ∧
+  ∀ r, result r = (agreed r).map (fun _ => answer)
+
+def AsymmetricNormContract {Err alpha : Type}
+    (flags : NormEdgeInput) (sq : alpha → NNReal) (shards : List (List alpha))
+    (agreed : Fin shards.length → Except Err Unit)
+    (result : Fin shards.length → Except Err (NormEdge × Option Real)) : Prop :=
+  let edge := normEdge flags
+  let value := match edge with
+    | .zero => some 0
+    | .finitePos => some (finiteNorm sq shards)
+    | _ => none
+  ((∀ r, agreed r = .ok ()) → flags.hasNaN = false → flags.hasInfAbs = false →
+    (flags.allZeroOrEmpty = true ↔ normSq sq shards = 0)) ∧
+  AsymmetricCollectiveResult agreed (edge, value) result
+
+def AsymmetricMapReduceContract {Err alpha beta : Type}
+    (f : alpha → beta) (op : beta → beta → beta) (neutral : beta) (shards : List (List alpha))
+    (agreed : Fin shards.length → Except Err Unit)
+    (result : Fin shards.length → Except Err beta) : Prop :=
+  AsymmetricCollectiveResult agreed
+    (foldShards op neutral (shards.map (List.map f))) result
+
+theorem asymmetricCollective_uniform_ok {k : Nat} {Err beta : Type}
+    {agreed : Fin k → Except Err Unit} {answer : beta}
+    {result : Fin k → Except Err beta}
+    (h : AsymmetricCollectiveResult agreed answer result) :
+    (∀ r s, (result r).isOk = (result s).isOk) ∧
+      (∀ r, (agreed r).isOk = true → result r = .ok answer) := by
+  constructor
+  · intro r s
+    have hsame := h.1 r s
+    rw [h.2 r, h.2 s]
+    cases hr : agreed r <;> cases hs : agreed s <;>
+      simp [Except.isOk, Except.toBool, Except.map, hr, hs] at hsame ⊢
+  · intro r hok
+    rw [h.2 r]
+    cases hres : agreed r with
+    | error e => simp [Except.isOk, Except.toBool, hres] at hok
+    | ok u => rfl
+
 end PencilSpec.Spec.ArrayOps

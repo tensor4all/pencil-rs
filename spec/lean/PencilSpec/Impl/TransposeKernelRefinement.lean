@@ -1,5 +1,6 @@
 import Aeneas
 import PencilSpec.Spec.IoPersistence
+import PencilSpec.Spec.ArrayConstruction
 import PencilSpec.Algorithm.ArrayLayout
 import PencilSpec.Algorithm.Transpose
 import PencilSpec.Algorithm.TransposeDistributed
@@ -54,6 +55,19 @@ def ends (s : Slice AxisRange) : List ℕ := s.val.map (·.«end».val)
 the index where `mark_axes` stops. -/
 def firstBadAxis (n : ℕ) (axes : List ℕ) : Option ℕ :=
   (List.range axes.length).find? (fun i => decide (n ≤ axes[i]! ∨ axes[i]! ∈ axes.take i))
+
+def validateAxesErrorToSpec (dimensions : ℕ) : TransposeKernelError →
+    Option PencilSpec.Spec.ArrayConstruction.AxisValidationError
+  | .OutOfBounds axis => some (.outOfBounds axis.val dimensions)
+  | .Duplicate axis => some (.duplicate axis.val)
+  | _ => none
+
+def validateAxesResultToSpec (dimensions : ℕ)
+    (result : core.result.Result Unit TransposeKernelError) :
+    Option PencilSpec.Spec.ArrayConstruction.AxisValidationError :=
+  match result with
+  | .Ok _ => none
+  | .Err error => validateAxesErrorToSpec dimensions error
 
 /-- The first index of `axes` that is not below `bound`: where `axes_below` stops. -/
 def firstAxisNotBelow (bound : ℕ) (axes : List ℕ) : Option ℕ :=
@@ -149,6 +163,22 @@ private lemma pa_fba_none_iff (n : ℕ) (l : List ℕ) :
     obtain ⟨j, hj, he⟩ := List.mem_take_iff_getElem.1 hm
     have := (List.Nodup.getElem_inj_iff hnd).1 he
     omega
+
+private lemma pa_bad_take_eq (n : ℕ) (axes : List ℕ) (k i : ℕ) (hik : i < k) :
+    pa_bad n (axes.take k) i = pa_bad n axes i := by
+  simp only [pa_bad, List.getElem!_take_of_lt k i axes hik,
+    List.take_take, Nat.min_eq_left (Nat.le_of_lt hik)]
+
+private lemma pa_fba_take_none (n : ℕ) (axes : List ℕ) (k : ℕ)
+    (hk : k < axes.length) (hgood : ∀ i, i < k → ¬ pa_bad n axes i) :
+    firstBadAxis n (axes.take k) = none := by
+  have hkLenTake : (axes.take k).length = k := by
+    simp [List.length_take, Nat.min_eq_left (Nat.le_of_lt hk)]
+  apply pa_fba_none
+  intro i hi
+  have hik : i < k := by rw [hkLenTake] at hi; exact hi
+  rw [pa_bad_take_eq n axes k i hik]
+  exact hgood i hik
 
 private def pa_va_post (dims : Std.Usize) (axes : Slice Std.Usize) :
     core.result.Result Unit TransposeKernelError × Slice Bool → Prop
@@ -381,6 +411,68 @@ theorem validate_axes_refines_nodup (dims : Std.Usize) (axes : Slice Std.Usize)
   obtain ⟨⟨r, seen'⟩, hr, hp⟩ := pa_wp_spec_to_exists (pa_validate_axes_spec dims axes seen h)
   exact ⟨r, seen', hr, pa_va_post_ok dims axes r seen' hp⟩
 
+theorem validate_axes_exact_refines_array_construction (dims : Std.Usize)
+    (axes : Slice Std.Usize) (seen : Slice Bool) (h : seen.length = dims.val) :
+    ∃ r seen', validate_axes dims axes seen = ok (r, seen') ∧
+      ((∃ u, r = .Ok u) ↔
+        PencilSpec.Spec.ArrayConstruction.firstAxisError dims.val (vals axes) = none) ∧
+      PencilSpec.Spec.ArrayConstruction.firstAxisError dims.val (vals axes) =
+        validateAxesResultToSpec dims.val r ∧
+      (match firstBadAxis dims.val (vals axes) with
+      | none => r = .Ok () ∧ ∀ i < dims.val, seen'.val[i]! = decide (i ∈ vals axes)
+      | some k =>
+        (∃ a : Std.Usize, axes.val[k]? = some a ∧
+          r = .Err (if dims.val ≤ a.val then .OutOfBounds a else .Duplicate a)) ∧
+        ∀ i < dims.val, seen'.val[i]! = decide (i ∈ (vals axes).take k)) := by
+  obtain ⟨r, seen', hExact, hLen, hScan⟩ := validate_axes_exact dims axes seen h
+  obtain ⟨other, seenOther, hOther, hAccept⟩ := validate_axes_refines_nodup dims axes seen h
+  have hpair : (r, seen') = (other, seenOther) := Result.ok_injective (hExact.symm.trans hOther)
+  have hr : r = other := congrArg Prod.fst hpair
+  have hSpec := PencilSpec.Spec.ArrayConstruction.firstAxisError_none_iff dims.val (vals axes)
+  have hExactOutcome :
+      PencilSpec.Spec.ArrayConstruction.firstAxisError dims.val (vals axes) =
+        validateAxesResultToSpec dims.val r := by
+    cases hbadAxis : firstBadAxis dims.val (vals axes) with
+    | none =>
+        have hprops := (pa_fba_none_iff dims.val (vals axes)).1 hbadAxis
+        have hSpecNone := hSpec.2 hprops
+        have hScanNone := hScan
+        simp [hbadAxis] at hScanNone
+        rcases hScanNone with ⟨hok, _⟩
+        rw [hSpecNone, hok]
+        rfl
+    | some index =>
+        have hScanSome := hScan
+        simp [hbadAxis] at hScanSome
+        obtain ⟨⟨axis, hAxisAt, hKernelError⟩, _⟩ := hScanSome
+        have hfirst : firstBadAxis dims.val (vals axes) = some index := hbadAxis
+        unfold firstBadAxis at hfirst
+        rw [List.find?_range_eq_some] at hfirst
+        obtain ⟨hBadAt, hIndex, hGoodBefore⟩ := hfirst
+        have hIndexVal : index < (vals axes).length := by simpa using hIndex
+        have hIndexSlice : index < axes.length := by simpa [pa_vals_length] using hIndexVal
+        have hbad : pa_bad dims.val (vals axes) index := by simpa [pa_bad] using hBadAt
+        have hgood : ∀ i, i < index → ¬ pa_bad dims.val (vals axes) i := by
+          intro i hi
+          simpa [pa_bad] using hGoodBefore i hi
+        have hprefixNone := pa_fba_take_none dims.val (vals axes) index hIndexVal hgood
+        have hprefixProps := (pa_fba_none_iff dims.val ((vals axes).take index)).1 hprefixNone
+        have hSpecBad := PencilSpec.Spec.ArrayConstruction.firstAxisError_eq_at_bad_index
+          dims.val (vals axes) index hIndexVal hprefixProps.1 hprefixProps.2 hbad
+        have hvalsAxis : (vals axes)[index]! = axis.val := by
+          have hvalsGet := pa_vals_get! axes index hIndexSlice
+          have haxisGet : axes.val[index]'hIndexSlice = axis := by
+            have hoption := hAxisAt
+            rw [List.getElem?_eq_getElem hIndexSlice] at hoption
+            exact Option.some.inj hoption
+          rw [hvalsGet, haxisGet]
+        rw [hSpecBad, hKernelError]
+        by_cases hbound : dims.val ≤ axis.val <;>
+          simp [validateAxesResultToSpec, validateAxesErrorToSpec, hvalsAxis, hbound]
+  refine ⟨r, seen', hExact, ?_, hExactOutcome, hScan⟩
+  rw [hSpec]
+  simpa [hr] using hAccept
+
 theorem invert_permutation_length_mismatch (axes : Slice Std.Usize) (seen : Slice Bool)
     (inverse : Slice Std.Usize) (h : seen.length ≠ axes.length ∨ inverse.length ≠ axes.length) :
     invert_permutation axes seen inverse = ok (.Err .LengthMismatch, seen, inverse) := by
@@ -457,6 +549,29 @@ theorem invert_permutation_bijection (axes : Slice Std.Usize) (seen : Slice Bool
     refine ⟨hi, ?_, fun ⟨_, h⟩ => absurd h (by simp)⟩
     rw [← hiff]
 
+theorem invert_permutation_bijection_refines_array_construction (axes : Slice Std.Usize)
+    (seen : Slice Bool) (inverse : Slice Std.Usize)
+    (hSeen : seen.length = axes.length) (hInverse : inverse.length = axes.length) :
+    ∃ r seen' inverse', invert_permutation axes seen inverse = ok (r, seen', inverse') ∧
+      inverse'.length = axes.length ∧
+      ((∃ u, r = .Ok u) ↔
+        (PencilSpec.Spec.ArrayConstruction.validatePermutation axes.length (vals axes)
+          (by simp [pa_vals_length])).isOk = true) ∧
+      ((∃ u, r = .Ok u) →
+        (∀ position < axes.length,
+          (vals inverse')[(vals axes)[position]!]! = position) ∧
+        (∀ axis < axes.length,
+          (vals axes)[(vals inverse')[axis]!]! = axis)) := by
+  obtain ⟨r, seen', inverse', hrun, hlen, haccept, hinverse⟩ :=
+    invert_permutation_bijection axes seen inverse hSeen hInverse
+  have hSpecValid :
+      (PencilSpec.Spec.ArrayConstruction.validatePermutation axes.length (vals axes)
+        (by simp [pa_vals_length])).isOk = true ↔
+        (∀ axis ∈ vals axes, axis < axes.length) ∧ (vals axes).Nodup := by
+    rw [PencilSpec.Spec.ArrayConstruction.validatePermutation_isOk_iff,
+      PencilSpec.Spec.ArrayConstruction.firstAxisError_none_iff]
+  exact ⟨r, seen', inverse', hrun, hlen, haccept.trans hSpecValid.symm, hinverse⟩
+
 theorem validate_decomposition_rank_spec (n m : Std.Usize) :
     validate_decomposition_rank n m =
       ok (if m.val = 0 ∨ n.val < m.val then .Err .InvalidDecompositionRank else .Ok ()) := by
@@ -466,6 +581,14 @@ theorem validate_decomposition_rank_spec (n m : Std.Usize) :
     simp [this]
   · have : m ≠ 0#usize := fun e => h0 (by simp [e])
     by_cases hlt : n.val < m.val <;> simp [this, h0, hlt]
+
+theorem validate_decomposition_rank_refines_array_construction (n m : Std.Usize) :
+    validate_decomposition_rank n m = ok
+      (if (PencilSpec.Spec.ArrayConstruction.validateDecompositionRank n.val m.val).isSome
+        then .Err .InvalidDecompositionRank else .Ok ()) := by
+  rw [validate_decomposition_rank_spec]
+  by_cases hbad : m.val = 0 ∨ n.val < m.val <;>
+    simp [PencilSpec.Spec.ArrayConstruction.validateDecompositionRank, hbad]
 
 /-! ### `complete_axes` -/
 
@@ -702,23 +825,67 @@ theorem complete_axes_refines_spec (axes values : Slice Std.Usize) (d : Std.Usiz
       (∀ a < out.length, a ∉ vals axes → (vals out')[a]! = d.val) := by
   obtain ⟨o, h1, h2⟩ := complete_axes_exact axes values d out h hb
   have hl : (vals o).length = out.length := by rw [h2, pa_foldl_set_length]; simp
+  rw [pa_vals_length] at hl
   have hfst : ((vals axes).zip (vals values)).map Prod.fst = vals axes :=
     List.map_fst_zip (by simp [h])
-  refine ⟨o, h1, by simpa using hl, fun i hi => ?_, fun a ha hna => ?_⟩
-  · have hi' : i < (vals axes).length := by simpa using hi
+  refine ⟨o, h1, hl, fun i hi => ?_, fun a ha hna => ?_⟩
+  · have hi' : i < (vals axes).length := by rw [pa_vals_length]; exact hi
     have hiv : i < (vals values).length := by rw [pa_vals_length]; omega
     have hmem : ((vals axes)[i], (vals values)[i]) ∈ (vals axes).zip (vals values) := by
       have := List.getElem_mem (l := (vals axes).zip (vals values)) (n := i)
         (by rw [List.length_zip]; omega)
-      simpa using this
+      rw [← List.getElem_zip (l := vals axes) (l' := vals values)
+        (h := by rw [List.length_zip]; omega)]
+      exact this
     rw [h2, getElem!_pos (vals axes) i hi', getElem!_pos (vals values) i hiv,
       List.getElem!_eq_getElem?_getD,
       pa_foldl_set_mem _ _ (by rw [hfst]; exact hinj) _ _ hmem
-        (by simpa using hb _ (List.getElem_mem hi'))]
+        (by rw [List.length_replicate]; exact hb _ (List.getElem_mem hi'))]
     rfl
   · rw [h2, List.getElem!_eq_getElem?_getD,
       pa_foldl_set_not_mem _ _ _ (by rw [hfst]; exact hna)]
     simp [ha]
+
+theorem complete_axes_refines_array_construction (axes values : Slice Std.Usize)
+    (default : Std.Usize) (out : Slice Std.Usize)
+    (hLen : axes.length = values.length)
+    (hBound : ∀ axis ∈ vals axes, axis < out.length) (hNodup : (vals axes).Nodup) :
+    let decomp : Fin axes.length → Fin out.length := fun t =>
+      ⟨(vals axes)[t.val]'(by simp), hBound _ (List.getElem_mem (by simp))⟩
+    let coordsAt : Fin axes.length → Nat := fun t =>
+      (vals values)[t.val]'(by rw [pa_vals_length, ← hLen]; exact t.isLt)
+    ∃ output, complete_axes axes values default out = ok (.Ok (), output) ∧
+      output.length = out.length ∧
+      ∀ t, (vals output)[(decomp t).val]! =
+        PencilSpec.Spec.ArrayConstruction.completeProcessCoords decomp coordsAt (decomp t) := by
+  let decomp : Fin axes.length → Fin out.length := fun t =>
+    ⟨(vals axes)[t.val]'(by simp), hBound _ (List.getElem_mem (by simp))⟩
+  let coordsAt : Fin axes.length → Nat := fun t =>
+    (vals values)[t.val]'(by rw [pa_vals_length, ← hLen]; exact t.isLt)
+  have hdecompInjective : Function.Injective decomp := by
+    intro i j hij
+    apply Fin.ext
+    have hvalues : (vals axes)[i.val]'(by simp) =
+        (vals axes)[j.val]'(by simp) := congrArg Fin.val hij
+    exact (List.Nodup.getElem_inj_iff hNodup).1 hvalues
+  obtain ⟨output, hrun, houtLen, hvalues, _⟩ :=
+    complete_axes_refines_spec axes values default out hLen hBound hNodup
+  refine ⟨output, hrun, houtLen, fun t => ?_⟩
+  have haxis : (decomp t).val = (vals axes)[t.val]! := by
+    dsimp [decomp]
+    exact (getElem!_pos (vals axes) t.val (by simp)).symm
+  have hwritten := hvalues t.val (by simp)
+  have hcoords : coordsAt t = (vals values)[t.val]! := by
+    dsimp [coordsAt]
+    exact (getElem!_pos (vals values) t.val
+      (by rw [pa_vals_length, ← hLen]; exact t.isLt)).symm
+  calc
+    (vals output)[(decomp t).val]! = (vals output)[(vals axes)[t.val]!]! := by rw [haxis]
+    _ = (vals values)[t.val]! := hwritten
+    _ = coordsAt t := hcoords.symm
+    _ = PencilSpec.Spec.ArrayConstruction.completeProcessCoords decomp coordsAt (decomp t) :=
+      (PencilSpec.Spec.ArrayConstruction.completeProcessCoords_on_decomposed_axis
+        decomp hdecompInjective coordsAt t).symm
 
 /-! ### `single_changed_axis` -/
 

@@ -6,6 +6,7 @@ import PencilSpec.Spec.Remap
 import PencilSpec.Spec.Transpose
 import PencilSpec.Spec.Collectives
 import PencilSpec.Spec.ArrayOps
+import PencilSpec.Spec.ArrayConstruction
 import PencilSpec.Spec.IoPersistence
 import PencilSpec.Spec.IoSession
 import PencilSpec.Spec.FftApi
