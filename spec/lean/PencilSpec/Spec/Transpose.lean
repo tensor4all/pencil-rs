@@ -212,6 +212,7 @@ inductive TransposePreflightError where
   | collectiveDescriptorMismatch
   | preparationFailed
   | collectivePreconditionFailed
+  /-- Models `TransposeError::Array(ArrayError::Poisoned)`. -/
   | poisoned
   | sourceLayoutMismatch
   | destinationLayoutMismatch
@@ -448,7 +449,10 @@ theorem workspaceRequirements_totals_above_countMax (usizeMax countMax : Nat)
   · simp [workspaceRequirementsSpec, List.foldlM_cons, workspaceRequirementsStep,
       scaledSegmentValid, hUsize, hDouble, two_mul]
 
-/-- Execution checks initialized lengths, never spare vector capacity. -/
+/-- Models the local preflight for a constructed plan satisfying
+`WellFormedPlanPeers`. The caller derives `batch = srcExtra.prod ≤ usizeMax`
+from `ExtraShape`. Array construction and its storage-length checks are outside
+this model. -/
 def transposeViewsLocalPreflight (usizeMax countMax : Nat) (mode : TransportMode)
     (peers : List PlanPeerDescriptor)
     (planSourceId planDestId srcLayoutId dstLayoutId : Nat)
@@ -466,7 +470,13 @@ def transposeViewsLocalPreflight (usizeMax countMax : Nat) (mode : TransportMode
         else if !countsAllocOk then .error .preparationFailed
         else .ok req
 
-/-- The registration check precedes workspace checks in `prepare_in_place`. -/
+/-- The registration check precedes workspace checks in `prepare_in_place`.
+Models this preflight for a constructed plan satisfying `WellFormedPlanPeers`.
+`ManyPencilArray::from_vec` and `from_elem` establish a non-poisoned state,
+`active_index < pencils.len()`, and registered storage lengths with checked
+`local_len * batch ≤ usizeMax`. The `.poisoned` result represents
+`TransposeError::Array(ArrayError::Poisoned)`. Errors from `local_storage_len`
+projected through `TransposeError::Array` are not modeled. -/
 def transposeInPlaceLocalPreflight (usizeMax countMax : Nat) (mode : TransportMode)
     (peers : List PlanPeerDescriptor)
     (planSourceId activeLayoutId : Nat)
@@ -710,8 +720,7 @@ def TransposeTimingContract {k : Nat} (mode : TransportMode)
     (observations r).timing = none) /\
   (∀ r, (observations r).timedCall = false → (observations r).timing = none) /\
   (∀ r, (observations r).timing.isSome = true →
-    (observations r).result = .ok () /\ (observations r).execValid = true /\
-    (observations r).validForMode mode) /\
+    (observations r).execValid = true /\ (observations r).validForMode mode) /\
   ((∀ r, (observations r).timedCall = true) →
     (∀ r, (observations r).execValid = true) →
       (∀ r, (observations r).result = .ok () /\ (observations r).timing.isSome = true)) /\
