@@ -1,6 +1,7 @@
 import Aeneas
 import PencilSpec.Spec.IoPersistence
 import PencilSpec.Spec.ArrayConstruction
+import PencilSpec.Spec.Transpose
 import PencilSpec.Algorithm.ArrayLayout
 import PencilSpec.Algorithm.Transpose
 import PencilSpec.Algorithm.TransposeDistributed
@@ -4407,5 +4408,626 @@ theorem validate_region_offsets_complete {N : ℕ} (local_ranges : Slice AxisRan
   obtain ⟨res, hres, -, h2⟩ := pe_wp_exists (pe_main L r local_ranges local_shape_memory perm_axes
     local_len storage_len region extra_count)
   rw [hres, (h2 ⟨hls, hle, hrs, hre, hperm, hshape, hpre⟩ hx).2 hmax hll hstore]
+
+/-! ## Transport limits and verified execution peers -/
+
+theorem checked_mpi_count_refines_scaledSegmentValid (count displacement countMax : Std.Usize)
+    (mode : PencilSpec.Spec.Transpose.TransportMode) :
+    checked_mpi_count count displacement (mode = .allToAllv) countMax =
+      ok (if PencilSpec.Spec.Transpose.scaledSegmentValid Usize.max countMax.val mode
+          count.val displacement.val 1 then .Ok count else .Err .CountOverflow) := by
+  rw [checked_mpi_count_spec]
+  have hCount := pb_usize_val_le_max count
+  have hDisplacement := pb_usize_val_le_max displacement
+  let overflow := countMax.val < count.val ∨
+    (decide (mode = .allToAllv) = true ∧ countMax.val < displacement.val) ∨
+    Usize.max < count.val + displacement.val
+  have hOverflow : overflow ↔
+      ¬ PencilSpec.Spec.Transpose.scaledSegmentValid Usize.max countMax.val mode
+        count.val displacement.val 1 = true := by
+    cases mode <;>
+      simp [overflow, PencilSpec.Spec.Transpose.scaledSegmentValid,
+        hCount, hDisplacement] <;> omega
+  change ok (if overflow then core.result.Result.Err TransposeKernelError.CountOverflow
+      else core.result.Result.Ok count) =
+    ok (if PencilSpec.Spec.Transpose.scaledSegmentValid Usize.max countMax.val mode
+      count.val displacement.val 1 then core.result.Result.Ok count
+      else core.result.Result.Err TransposeKernelError.CountOverflow)
+  by_cases hvalid : PencilSpec.Spec.Transpose.scaledSegmentValid Usize.max countMax.val mode
+      count.val displacement.val 1 = true
+  · have hNoOverflow : ¬ overflow := fun hover => (hOverflow.mp hover) hvalid
+    simp [overflow, hvalid, hNoOverflow]
+  · have hOverflowTrue : overflow := hOverflow.mpr hvalid
+    simp [overflow, hvalid, hOverflowTrue]
+
+theorem checked_partition_count_refines_scaledSegmentValid
+    (count displacement total countMax : Std.Usize)
+    (mode : PencilSpec.Spec.Transpose.TransportMode) :
+    checked_partition_count count displacement total (mode = .allToAllv) countMax =
+      ok (if PencilSpec.Spec.Transpose.scaledSegmentValid Usize.max countMax.val mode
+          count.val displacement.val 1 then
+          if count.val + displacement.val ≤ total.val then .Ok count else .Err .PreparationFailed
+        else .Err .CountOverflow) := by
+  rw [checked_partition_count_spec]
+  have hCount := pb_usize_val_le_max count
+  have hDisplacement := pb_usize_val_le_max displacement
+  let overflow := countMax.val < count.val ∨
+    (decide (mode = .allToAllv) = true ∧ countMax.val < displacement.val) ∨
+    Usize.max < count.val + displacement.val
+  have hOverflow : overflow ↔
+      ¬ PencilSpec.Spec.Transpose.scaledSegmentValid Usize.max countMax.val mode
+        count.val displacement.val 1 = true := by
+    cases mode <;>
+      simp [overflow, PencilSpec.Spec.Transpose.scaledSegmentValid,
+        hCount, hDisplacement] <;> omega
+  change ok (if overflow then core.result.Result.Err TransposeKernelError.CountOverflow else
+      if total.val < count.val + displacement.val then
+        core.result.Result.Err TransposeKernelError.PreparationFailed
+      else core.result.Result.Ok count) =
+    ok (if PencilSpec.Spec.Transpose.scaledSegmentValid Usize.max countMax.val mode
+      count.val displacement.val 1 then
+      if count.val + displacement.val ≤ total.val then core.result.Result.Ok count
+      else core.result.Result.Err TransposeKernelError.PreparationFailed
+    else core.result.Result.Err TransposeKernelError.CountOverflow)
+  by_cases hvalid : PencilSpec.Spec.Transpose.scaledSegmentValid Usize.max countMax.val mode
+      count.val displacement.val 1 = true
+  · have hNoOverflow : ¬ overflow := fun hover => (hOverflow.mp hover) hvalid
+    by_cases hTotal : count.val + displacement.val ≤ total.val
+    · simp [overflow, hvalid, hNoOverflow, hTotal]
+    · have hTotal' : total.val < count.val + displacement.val := by omega
+      simp [overflow, hvalid, hNoOverflow, hTotal, hTotal']
+  · have hOverflowTrue : overflow := hOverflow.mpr hvalid
+    simp [overflow, hvalid, hOverflowTrue]
+
+theorem peer_scaled_refines_scaledSegmentValid
+    (sendLen recvLen sendDisp recvDisp batch countMax : Std.Usize)
+    (mode : PencilSpec.Spec.Transpose.TransportMode) :
+    ∃ scaled, peer_scaled sendLen recvLen sendDisp recvDisp batch = ok scaled ∧
+      (∀ error, scaled = .Err error → error = .CountOverflow) ∧
+      (∀ sendCount recvCount sendDisplacement recvDisplacement,
+        scaled = .Ok (sendCount, recvCount, sendDisplacement, recvDisplacement) →
+          sendCount.val = sendLen.val * batch.val ∧
+          recvCount.val = recvLen.val * batch.val ∧
+          sendDisplacement.val = sendDisp.val * batch.val ∧
+          recvDisplacement.val = recvDisp.val * batch.val) ∧
+      (PencilSpec.Spec.Transpose.scaledSegmentValid Usize.max countMax.val mode
+          sendLen.val sendDisp.val batch.val = true →
+       PencilSpec.Spec.Transpose.scaledSegmentValid Usize.max countMax.val mode
+          recvLen.val recvDisp.val batch.val = true →
+        ∃ sendCount recvCount sendDisplacement recvDisplacement,
+          scaled = .Ok (sendCount, recvCount, sendDisplacement, recvDisplacement) ∧
+          sendCount.val = sendLen.val * batch.val ∧
+          recvCount.val = recvLen.val * batch.val ∧
+          sendDisplacement.val = sendDisp.val * batch.val ∧
+          recvDisplacement.val = recvDisp.val * batch.val) := by
+  obtain ⟨scaled, hrun, hok, hvalues, herr⟩ :=
+    peer_scaled_spec sendLen recvLen sendDisp recvDisp batch
+  refine ⟨scaled, hrun, ?_, ?_, ?_⟩
+  · exact herr
+  · intro sendCount recvCount sendDisplacement recvDisplacement hscaled
+    exact hvalues sendCount recvCount sendDisplacement recvDisplacement hscaled
+  · intro hSend hRecv
+    have hSendProducts :
+        sendLen.val * batch.val ≤ Usize.max ∧ sendDisp.val * batch.val ≤ Usize.max := by
+      have hprop := of_decide_eq_true (by simpa [PencilSpec.Spec.Transpose.scaledSegmentValid]
+        using hSend)
+      exact ⟨hprop.1, hprop.2.1⟩
+    have hRecvProducts :
+        recvLen.val * batch.val ≤ Usize.max ∧ recvDisp.val * batch.val ≤ Usize.max := by
+      have hprop := of_decide_eq_true (by simpa [PencilSpec.Spec.Transpose.scaledSegmentValid]
+        using hRecv)
+      exact ⟨hprop.1, hprop.2.1⟩
+    obtain ⟨scaledTuple, hscaled⟩ := hok.mpr
+      ⟨hSendProducts.1, hRecvProducts.1, hSendProducts.2, hRecvProducts.2⟩
+    rcases scaledTuple with ⟨sendCount, recvCount, sendDisplacement, recvDisplacement⟩
+    refine ⟨sendCount, recvCount, sendDisplacement, recvDisplacement, hscaled, ?_⟩
+    exact hvalues sendCount recvCount sendDisplacement recvDisplacement hscaled
+
+theorem checked_partition_count_refines_prefixConsistent
+    (segments : List PencilSpec.Spec.Transpose.PeerSpatialSegment)
+    (i : Nat) (hi : i < segments.length) (batch : Nat)
+    (countMax : Std.Usize) (mode : PencilSpec.Spec.Transpose.TransportMode)
+    (sendCount sendDisplacement sendTotal recvCount recvDisplacement recvTotal : Std.Usize)
+    (hPrefix : PencilSpec.Spec.Transpose.PrefixConsistentPeers segments)
+    (hSendCount : sendCount.val = (segments[i]'hi).sendSpatialLen * batch)
+    (hSendDisplacement : sendDisplacement.val = (segments[i]'hi).sendSpatialDisp * batch)
+    (hSendTotal : sendTotal.val =
+      (segments.map PencilSpec.Spec.Transpose.PeerSpatialSegment.sendSpatialLen).sum * batch)
+    (hSendValid : PencilSpec.Spec.Transpose.scaledSegmentValid Usize.max countMax.val mode
+      sendCount.val sendDisplacement.val 1 = true)
+    (hRecvCount : recvCount.val = (segments[i]'hi).recvSpatialLen * batch)
+    (hRecvDisplacement : recvDisplacement.val = (segments[i]'hi).recvSpatialDisp * batch)
+    (hRecvTotal : recvTotal.val =
+      (segments.map PencilSpec.Spec.Transpose.PeerSpatialSegment.recvSpatialLen).sum * batch)
+    (hRecvValid : PencilSpec.Spec.Transpose.scaledSegmentValid Usize.max countMax.val mode
+      recvCount.val recvDisplacement.val 1 = true) :
+    checked_partition_count sendCount sendDisplacement sendTotal (mode = .allToAllv) countMax =
+      ok (.Ok sendCount) /\
+    checked_partition_count recvCount recvDisplacement recvTotal (mode = .allToAllv) countMax =
+      ok (.Ok recvCount) := by
+  have hBounds := PencilSpec.Spec.Transpose.prefixConsistent_implies_partition_bounds hPrefix
+  have hSendEnd : sendCount.val + sendDisplacement.val ≤ sendTotal.val := by
+    calc
+      sendCount.val + sendDisplacement.val =
+          (segments[i]'hi).sendSpatialLen * batch +
+            (segments[i]'hi).sendSpatialDisp * batch := by rw [hSendCount, hSendDisplacement]
+      _ = ((segments[i]'hi).sendSpatialDisp + (segments[i]'hi).sendSpatialLen) * batch := by
+        rw [Nat.add_mul]
+        omega
+      _ ≤ (segments.map PencilSpec.Spec.Transpose.PeerSpatialSegment.sendSpatialLen).sum * batch :=
+        Nat.mul_le_mul_right batch (hBounds.1 i hi)
+      _ = sendTotal.val := hSendTotal.symm
+  have hRecvEnd : recvCount.val + recvDisplacement.val ≤ recvTotal.val := by
+    calc
+      recvCount.val + recvDisplacement.val =
+          (segments[i]'hi).recvSpatialLen * batch +
+            (segments[i]'hi).recvSpatialDisp * batch := by rw [hRecvCount, hRecvDisplacement]
+      _ = ((segments[i]'hi).recvSpatialDisp + (segments[i]'hi).recvSpatialLen) * batch := by
+        rw [Nat.add_mul]
+        omega
+      _ ≤ (segments.map PencilSpec.Spec.Transpose.PeerSpatialSegment.recvSpatialLen).sum * batch :=
+        Nat.mul_le_mul_right batch (hBounds.2 i hi)
+      _ = recvTotal.val := hRecvTotal.symm
+  constructor
+  · simpa [hSendValid, hSendEnd] using
+      checked_partition_count_refines_scaledSegmentValid sendCount sendDisplacement sendTotal
+        countMax mode
+  · simpa [hRecvValid, hRecvEnd] using
+      checked_partition_count_refines_scaledSegmentValid recvCount recvDisplacement recvTotal
+        countMax mode
+
+structure ImplRegionLayout where
+  localRanges : Slice AxisRange
+  localShapeMemory : Slice Std.Usize
+  permAxes : Slice Std.Usize
+  localLen : Std.Usize
+  storageLen : Std.Usize
+
+structure ImplPeerInput where
+  peerRank : Std.Usize
+  peerCoord : Std.Usize
+  sendSpatialLen : Std.Usize
+  recvSpatialLen : Std.Usize
+  sendSpatialDisp : Std.Usize
+  recvSpatialDisp : Std.Usize
+  sendRegion : Slice AxisRange
+  recvRegion : Slice AxisRange
+
+def ImplPeerInput.segment (peer : ImplPeerInput) :
+    PencilSpec.Spec.Transpose.PeerSpatialSegment :=
+  ⟨peer.sendSpatialLen.val, peer.recvSpatialLen.val,
+    peer.sendSpatialDisp.val, peer.recvSpatialDisp.val⟩
+
+private theorem sum_map_mul_right_impl (values : List Nat) (batch : Nat) :
+    (values.map (· * batch)).sum = values.sum * batch := by
+  induction values with
+  | nil => simp
+  | cons value values ih => simp [ih, Nat.add_mul]
+
+theorem implPeerInput_segment_refines_peer_scaled (peer : ImplPeerInput)
+    (batch : Nat) (extraCount : Std.Usize) (hBatch : extraCount.val = batch) :
+    ∃ scaled, peer_scaled peer.sendSpatialLen peer.recvSpatialLen peer.sendSpatialDisp
+      peer.recvSpatialDisp extraCount = ok scaled ∧
+      (∀ sendCount recvCount sendDisplacement recvDisplacement,
+        scaled = .Ok (sendCount, recvCount, sendDisplacement, recvDisplacement) →
+          sendCount.val = peer.segment.sendSpatialLen * batch ∧
+          recvCount.val = peer.segment.recvSpatialLen * batch ∧
+          sendDisplacement.val = peer.segment.sendSpatialDisp * batch ∧
+          recvDisplacement.val = peer.segment.recvSpatialDisp * batch) := by
+  obtain ⟨scaled, hrun, -, hvalues, -⟩ :=
+    peer_scaled_spec peer.sendSpatialLen peer.recvSpatialLen peer.sendSpatialDisp
+      peer.recvSpatialDisp extraCount
+  refine ⟨scaled, hrun, ?_⟩
+  intro sendCount recvCount sendDisplacement recvDisplacement hscaled
+  obtain ⟨hSend, hRecv, hSendDisp, hRecvDisp⟩ :=
+    hvalues sendCount recvCount sendDisplacement recvDisplacement hscaled
+  exact ⟨by simpa [ImplPeerInput.segment, hBatch] using hSend,
+    by simpa [ImplPeerInput.segment, hBatch] using hRecv,
+    by simpa [ImplPeerInput.segment, hBatch] using hSendDisp,
+    by simpa [ImplPeerInput.segment, hBatch] using hRecvDisp⟩
+
+def regionLenMatches (region : Slice AxisRange) (expected : Std.Usize) : Bool :=
+  match Aeneas.Std.Result.match (region_spatial_len region) with
+  | Aeneas.Std.MatchResult.ok (.Ok actual) => actual == expected
+  | Aeneas.Std.MatchResult.ok (.Err _) => false
+  | Aeneas.Std.MatchResult.vis _ _ => false
+  | Aeneas.Std.MatchResult.div => false
+
+def regionOffsetsValid (layout : ImplRegionLayout) (region : Slice AxisRange)
+    (extraCount : Std.Usize) : Bool :=
+  match Aeneas.Std.Result.match
+      (validate_region_offsets layout.localRanges layout.localShapeMemory layout.permAxes
+        layout.localLen layout.storageLen region extraCount) with
+  | Aeneas.Std.MatchResult.ok (.Ok ()) => true
+  | Aeneas.Std.MatchResult.ok (.Err _) => false
+  | Aeneas.Std.MatchResult.vis _ _ => false
+  | Aeneas.Std.MatchResult.div => false
+
+theorem regionLenMatches_exact (region : Slice AxisRange) (expected : Std.Usize) :
+    regionLenMatches region expected = true ↔
+      region_spatial_len region = ok (.Ok expected) := by
+  cases h : region_spatial_len region with
+  | ret result =>
+    cases result with
+    | Ok actual => simp [regionLenMatches, h]
+    | Err error => simp [regionLenMatches, h]
+  | vis effect continuation => simp [regionLenMatches, h]
+  | div => simp [regionLenMatches, h]
+
+theorem regionOffsetsValid_exact (layout : ImplRegionLayout)
+    (region : Slice AxisRange) (extraCount : Std.Usize) :
+    regionOffsetsValid layout region extraCount = true ↔
+      validate_region_offsets layout.localRanges layout.localShapeMemory layout.permAxes
+        layout.localLen layout.storageLen region extraCount = ok (.Ok ()) := by
+  cases h : validate_region_offsets layout.localRanges layout.localShapeMemory layout.permAxes
+      layout.localLen layout.storageLen region extraCount with
+  | ret result =>
+    cases result with
+    | Ok _ => simp [regionOffsetsValid, h]
+    | Err error => simp [regionOffsetsValid, h]
+  | vis effect continuation => simp [regionOffsetsValid, h]
+  | div => simp [regionOffsetsValid, h]
+
+/-- The send proof follows `intersect_ranges(local_ranges, peer_ranges)` before
+checking the returned region against the same local layout. -/
+theorem plan_peer_send_region_checks_succeed
+    (sourceLayout : ImplRegionLayout) (peerRanges intersectionBuffer region : Slice AxisRange)
+    (extraCount sendSpatialLen : Std.Usize)
+    (_hIntersection : intersect_ranges sourceLayout.localRanges peerRanges intersectionBuffer =
+      ok (.Ok (), region))
+    (hLength : region_spatial_len region = ok (.Ok sendSpatialLen))
+    (hOffsets : validate_region_offsets sourceLayout.localRanges sourceLayout.localShapeMemory
+      sourceLayout.permAxes sourceLayout.localLen sourceLayout.storageLen region extraCount =
+        ok (.Ok ())) :
+    regionLenMatches region sendSpatialLen = true /\
+    regionOffsetsValid sourceLayout region extraCount = true := by
+  exact ⟨(regionLenMatches_exact region sendSpatialLen).2 hLength,
+    (regionOffsetsValid_exact sourceLayout region extraCount).2 hOffsets⟩
+
+/-- The receive proof follows `intersect_ranges(peer_ranges, local_ranges)` and
+checks the returned region against the destination layout. -/
+theorem plan_peer_recv_region_checks_succeed
+    (destinationLayout : ImplRegionLayout) (peerRanges intersectionBuffer region : Slice AxisRange)
+    (extraCount recvSpatialLen : Std.Usize)
+    (_hIntersection : intersect_ranges peerRanges destinationLayout.localRanges
+      intersectionBuffer = ok (.Ok (), region))
+    (hLength : region_spatial_len region = ok (.Ok recvSpatialLen))
+    (hOffsets : validate_region_offsets destinationLayout.localRanges
+      destinationLayout.localShapeMemory destinationLayout.permAxes destinationLayout.localLen
+      destinationLayout.storageLen region extraCount = ok (.Ok ())) :
+    regionLenMatches region recvSpatialLen = true /\
+    regionOffsetsValid destinationLayout region extraCount = true := by
+  exact ⟨(regionLenMatches_exact region recvSpatialLen).2 hLength,
+    (regionOffsetsValid_exact destinationLayout region extraCount).2 hOffsets⟩
+
+def mkVerifiedPlanPeer (sourceLayout destinationLayout : ImplRegionLayout)
+    (extraCount : Std.Usize) (peer : ImplPeerInput) :
+    PencilSpec.Spec.Transpose.PlanPeerDescriptor :=
+  { peerRank := peer.peerRank.val
+    peerCoord := peer.peerCoord.val
+    seg := peer.segment
+    regionBoundsOk :=
+      regionLenMatches peer.sendRegion peer.sendSpatialLen &&
+      regionLenMatches peer.recvRegion peer.recvSpatialLen &&
+      regionOffsetsValid sourceLayout peer.sendRegion extraCount &&
+      regionOffsetsValid destinationLayout peer.recvRegion extraCount }
+
+theorem mkVerifiedPlanPeer_regionBoundsOk
+    (sourceLayout destinationLayout : ImplRegionLayout) (extraCount : Std.Usize)
+    (peer : ImplPeerInput)
+    (hSend : regionLenMatches peer.sendRegion peer.sendSpatialLen = true /\
+      regionOffsetsValid sourceLayout peer.sendRegion extraCount = true)
+    (hRecv : regionLenMatches peer.recvRegion peer.recvSpatialLen = true /\
+      regionOffsetsValid destinationLayout peer.recvRegion extraCount = true) :
+    (mkVerifiedPlanPeer sourceLayout destinationLayout extraCount peer).regionBoundsOk = true := by
+  simp [mkVerifiedPlanPeer, hSend.1, hSend.2, hRecv.1, hRecv.2]
+
+theorem mkVerifiedPlanPeer_rejects_mismatched_stored_len
+    (sourceLayout destinationLayout : ImplRegionLayout) (extraCount : Std.Usize)
+    (peer : ImplPeerInput) (actualLen : Std.Usize)
+    (hLength : region_spatial_len peer.sendRegion = ok (.Ok actualLen))
+    (hMismatch : actualLen ≠ peer.sendSpatialLen) :
+    (mkVerifiedPlanPeer sourceLayout destinationLayout extraCount peer).regionBoundsOk = false := by
+  have hNotMatch : regionLenMatches peer.sendRegion peer.sendSpatialLen ≠ true := by
+    intro hmatch
+    have hresult := (regionLenMatches_exact peer.sendRegion peer.sendSpatialLen).1 hmatch
+    rw [hLength] at hresult
+    have hinner := Result.ok_injective hresult
+    cases hinner
+    exact hMismatch rfl
+  cases hsend : regionLenMatches peer.sendRegion peer.sendSpatialLen with
+  | false => simp [mkVerifiedPlanPeer, hsend]
+  | true => exact False.elim (hNotMatch hsend)
+
+/-- The constructed-plan bridge is conditional on the exact execution metadata:
+all peers share one batch and the two initialized storage lengths. -/
+theorem verifiedPlanPeers_satisfy_execution_guards
+    (axisExtent localCoord batch sourceLen destinationLen : Nat)
+    (extraCount : Std.Usize) (sourceLayout destinationLayout : ImplRegionLayout)
+    (peers : List ImplPeerInput)
+    (hBatch : extraCount.val = batch)
+    (hSrcStorage : sourceLayout.storageLen.val = sourceLen)
+    (hDstStorage : destinationLayout.storageLen.val = destinationLen)
+    (hSrcLen : sourceLen = sourceLayout.localLen.val * batch)
+    (hDstLen : destinationLen = destinationLayout.localLen.val * batch)
+    (hPeerCount : peers.length = axisExtent) (hLocalCoord : localCoord < axisExtent)
+    (hRanksNodup : (peers.map (fun peer => peer.peerRank.val)).Nodup)
+    (hRanksBound : ∀ peer ∈ peers, peer.peerRank.val < peers.length)
+    (hCoordsNodup : (peers.map (fun peer => peer.peerCoord.val)).Nodup)
+    (hCoordsBound : ∀ peer ∈ peers, peer.peerCoord.val < axisExtent)
+    (hPrefix : PencilSpec.Spec.Transpose.PrefixConsistentPeers
+      (peers.map ImplPeerInput.segment))
+    (hSendTotal : (peers.map (fun peer => peer.sendSpatialLen.val)).sum = sourceLayout.localLen.val)
+    (hRecvTotal : (peers.map (fun peer => peer.recvSpatialLen.val)).sum =
+      destinationLayout.localLen.val)
+    (hSendLength : ∀ peer ∈ peers,
+      region_spatial_len peer.sendRegion = ok (.Ok peer.sendSpatialLen))
+    (hRecvLength : ∀ peer ∈ peers,
+      region_spatial_len peer.recvRegion = ok (.Ok peer.recvSpatialLen))
+    (hSendOffsets : ∀ peer ∈ peers,
+      validate_region_offsets sourceLayout.localRanges sourceLayout.localShapeMemory
+        sourceLayout.permAxes sourceLayout.localLen sourceLayout.storageLen peer.sendRegion
+        extraCount = ok (.Ok ()))
+    (hRecvOffsets : ∀ peer ∈ peers,
+      validate_region_offsets destinationLayout.localRanges destinationLayout.localShapeMemory
+        destinationLayout.permAxes destinationLayout.localLen destinationLayout.storageLen
+        peer.recvRegion extraCount = ok (.Ok ())) :
+    PencilSpec.Spec.Transpose.WellFormedPlanPeers axisExtent sourceLayout.localLen.val
+      destinationLayout.localLen.val localCoord
+      (peers.map (mkVerifiedPlanPeer sourceLayout destinationLayout extraCount)) /\
+    sourceLayout.storageLen.val =
+      (peers.map (fun peer => peer.sendSpatialLen.val * batch)).sum /\
+    destinationLayout.storageLen.val =
+      (peers.map (fun peer => peer.recvSpatialLen.val * batch)).sum /\
+    (∀ peer ∈ peers,
+      ∃ scaled, peer_scaled peer.sendSpatialLen peer.recvSpatialLen peer.sendSpatialDisp
+        peer.recvSpatialDisp extraCount = ok scaled ∧
+        (∀ sendCount recvCount sendDisplacement recvDisplacement,
+          scaled = .Ok (sendCount, recvCount, sendDisplacement, recvDisplacement) →
+            sendCount.val = peer.segment.sendSpatialLen * batch ∧
+            recvCount.val = peer.segment.recvSpatialLen * batch ∧
+            sendDisplacement.val = peer.segment.sendSpatialDisp * batch ∧
+            recvDisplacement.val = peer.segment.recvSpatialDisp * batch)) := by
+  have hRegions : ∀ peer ∈ peers,
+      (mkVerifiedPlanPeer sourceLayout destinationLayout extraCount peer).regionBoundsOk = true := by
+    intro peer hpeer
+    have hSendChecks : regionLenMatches peer.sendRegion peer.sendSpatialLen = true /\
+        regionOffsetsValid sourceLayout peer.sendRegion extraCount = true :=
+      ⟨(regionLenMatches_exact peer.sendRegion peer.sendSpatialLen).2 (hSendLength peer hpeer),
+        (regionOffsetsValid_exact sourceLayout peer.sendRegion extraCount).2
+          (hSendOffsets peer hpeer)⟩
+    have hRecvChecks : regionLenMatches peer.recvRegion peer.recvSpatialLen = true /\
+        regionOffsetsValid destinationLayout peer.recvRegion extraCount = true :=
+      ⟨(regionLenMatches_exact peer.recvRegion peer.recvSpatialLen).2 (hRecvLength peer hpeer),
+        (regionOffsetsValid_exact destinationLayout peer.recvRegion extraCount).2
+          (hRecvOffsets peer hpeer)⟩
+    exact mkVerifiedPlanPeer_regionBoundsOk sourceLayout destinationLayout extraCount peer
+      hSendChecks hRecvChecks
+  have hSegmentMap :
+      (peers.map (mkVerifiedPlanPeer sourceLayout destinationLayout extraCount)).map
+        PencilSpec.Spec.Transpose.PlanPeerDescriptor.seg =
+        peers.map ImplPeerInput.segment := by
+    simp [mkVerifiedPlanPeer, ImplPeerInput.segment, List.map_map, Function.comp_def]
+  have hWF : PencilSpec.Spec.Transpose.WellFormedPlanPeers axisExtent
+      sourceLayout.localLen.val destinationLayout.localLen.val localCoord
+      (peers.map (mkVerifiedPlanPeer sourceLayout destinationLayout extraCount)) := by
+    refine ⟨by simp [hPeerCount], hLocalCoord, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · rw [hSegmentMap]
+      exact hPrefix
+    · simpa [List.map_map, Function.comp_def, mkVerifiedPlanPeer] using hRanksNodup
+    · intro descriptor hdescriptor
+      rcases List.mem_map.mp hdescriptor with ⟨peer, hpeer, rfl⟩
+      simpa [mkVerifiedPlanPeer] using hRanksBound peer hpeer
+    · simpa [List.map_map, Function.comp_def, mkVerifiedPlanPeer] using hCoordsNodup
+    · intro descriptor hdescriptor
+      rcases List.mem_map.mp hdescriptor with ⟨peer, hpeer, rfl⟩
+      simpa [mkVerifiedPlanPeer] using hCoordsBound peer hpeer
+    · simpa [List.map_map, Function.comp_def, ImplPeerInput.segment,
+        mkVerifiedPlanPeer] using hSendTotal
+    · simpa [List.map_map, Function.comp_def, ImplPeerInput.segment,
+        mkVerifiedPlanPeer] using hRecvTotal
+    · intro descriptor hdescriptor
+      rcases List.mem_map.mp hdescriptor with ⟨peer, hpeer, rfl⟩
+      exact hRegions peer hpeer
+  have hSendScale :
+      (peers.map (fun peer => peer.sendSpatialLen.val * batch)).sum =
+        (peers.map (fun peer => peer.sendSpatialLen.val)).sum * batch := by
+    simpa only [List.map_map, Function.comp_def] using
+      sum_map_mul_right_impl (peers.map (fun peer => peer.sendSpatialLen.val)) batch
+  have hRecvScale :
+      (peers.map (fun peer => peer.recvSpatialLen.val * batch)).sum =
+        (peers.map (fun peer => peer.recvSpatialLen.val)).sum * batch := by
+    simpa only [List.map_map, Function.comp_def] using
+      sum_map_mul_right_impl (peers.map (fun peer => peer.recvSpatialLen.val)) batch
+  have hSourceStorage : sourceLayout.storageLen.val =
+      (peers.map (fun peer => peer.sendSpatialLen.val * batch)).sum := by
+    calc
+      sourceLayout.storageLen.val = sourceLen := hSrcStorage
+      _ = sourceLayout.localLen.val * batch := hSrcLen
+      _ = (peers.map (fun peer => peer.sendSpatialLen.val)).sum * batch := by
+        rw [← hSendTotal]
+      _ = (peers.map (fun peer => peer.sendSpatialLen.val * batch)).sum := hSendScale.symm
+  have hDestinationStorage : destinationLayout.storageLen.val =
+      (peers.map (fun peer => peer.recvSpatialLen.val * batch)).sum := by
+    calc
+      destinationLayout.storageLen.val = destinationLen := hDstStorage
+      _ = destinationLayout.localLen.val * batch := hDstLen
+      _ = (peers.map (fun peer => peer.recvSpatialLen.val)).sum * batch := by
+        rw [← hRecvTotal]
+      _ = (peers.map (fun peer => peer.recvSpatialLen.val * batch)).sum := hRecvScale.symm
+  have hPeerScaled : ∀ peer ∈ peers,
+      ∃ scaled, peer_scaled peer.sendSpatialLen peer.recvSpatialLen peer.sendSpatialDisp
+        peer.recvSpatialDisp extraCount = ok scaled ∧
+        (∀ sendCount recvCount sendDisplacement recvDisplacement,
+          scaled = .Ok (sendCount, recvCount, sendDisplacement, recvDisplacement) →
+            sendCount.val = peer.segment.sendSpatialLen * batch ∧
+            recvCount.val = peer.segment.recvSpatialLen * batch ∧
+            sendDisplacement.val = peer.segment.sendSpatialDisp * batch ∧
+            recvDisplacement.val = peer.segment.recvSpatialDisp * batch) := by
+    intro peer _hpeer
+    exact implPeerInput_segment_refines_peer_scaled peer batch extraCount hBatch
+  exact ⟨hWF, hSourceStorage, hDestinationStorage, hPeerScaled⟩
+
+private lemma one_le_usize_max : 1 ≤ Usize.max := by
+  have h := Usize.cMax_bound_concrete.1
+  omega
+
+private def singletonAxisRange (start finish : Std.Usize) : Slice AxisRange :=
+  Slice.from [⟨start, finish⟩] (by simp; exact one_le_usize_max)
+
+private theorem singleton_unit_region_spatial_len (start finish : Std.Usize)
+    (hgap : finish.val = start.val + 1) :
+    region_spatial_len (singletonAxisRange start finish) = ok (.Ok 1#usize) := by
+  let logical : PencilSpec.Algorithm.TransposeDistributed.Region 1 :=
+    ⟨fun _ => start.val, fun _ => finish.val⟩
+  have hstarts : starts (singletonAxisRange start finish) = List.ofFn logical.lo := by
+    simp [starts, singletonAxisRange, logical]
+  have hends : ends (singletonAxisRange start finish) = List.ofFn logical.hi := by
+    simp [ends, singletonAxisRange, logical]
+  have hle : ∀ axis, logical.lo axis ≤ logical.hi axis := by
+    intro axis
+    fin_cases axis
+    simp [logical]
+    omega
+  obtain ⟨res, hrun, hproduct, -, -⟩ :=
+    region_spatial_len_refines_spec (singletonAxisRange start finish) logical
+      hstarts hends hle
+  have hExtent : logical.ext 0 = 1 := by
+    simp [logical, PencilSpec.Algorithm.TransposeDistributed.Region.ext, hgap]
+  have hoption :
+      (match res with
+       | .Ok value => some value.val
+       | .Err _ => none) = some 1 := by
+    simpa [PencilSpec.Spec.IoPersistence.ZeroFirstCheckedProductSpec,
+      hExtent, one_le_usize_max] using hproduct
+  cases hres : res with
+  | Ok value =>
+    have hval : value.val = 1 := by simpa [hres] using hoption
+    have hvalue : value = 1#usize := UScalar.eq_of_val_eq (by simpa using hval)
+    calc
+      region_spatial_len (singletonAxisRange start finish) = ok res := hrun
+      _ = ok (.Ok (1#usize)) := by rw [hres, hvalue]
+  | Err error => simp [hres] at hoption
+
+private def outOfBoxSourceLayout : ImplRegionLayout :=
+  { localRanges := singletonAxisRange 0#usize 1#usize
+    localShapeMemory := Slice.from [1#usize] (by simp; exact one_le_usize_max)
+    permAxes := Slice.from [0#usize] (by simp; exact one_le_usize_max)
+    localLen := 1#usize
+    storageLen := 1#usize }
+
+private def outOfBoxPeer : ImplPeerInput :=
+  { peerRank := 0#usize
+    peerCoord := 0#usize
+    sendSpatialLen := 1#usize
+    recvSpatialLen := 1#usize
+    sendSpatialDisp := 0#usize
+    recvSpatialDisp := 0#usize
+    sendRegion := singletonAxisRange 1#usize 2#usize
+    recvRegion := singletonAxisRange 0#usize 1#usize }
+
+private theorem out_of_box_region_inside_wp :
+    region_inside outOfBoxSourceLayout.localRanges outOfBoxPeer.sendRegion
+      ⦃ fun result => result = .Err .PreparationFailed ⦄ := by
+  change region_inside (singletonAxisRange 0#usize 1#usize)
+      (singletonAxisRange 1#usize 2#usize) ⦃ fun result => result = .Err .PreparationFailed ⦄
+  unfold region_inside region_inside_loop
+  apply loop.spec_decr_nat
+    (measure := fun j : Std.Usize => 1 - j.val)
+    (inv := fun j : Std.Usize => j.val = 0)
+  · intro j hj
+    unfold region_inside_loop.body
+    have hj0 : j = 0#usize := UScalar.eq_of_val_eq (by simpa using hj)
+    have hlt : j < Slice.len (singletonAxisRange 1#usize 2#usize) := by
+      simp [hj0, singletonAxisRange]
+    simp only [hlt, ↓reduceIte]
+    apply WP.spec_bind (Slice.index_usize_spec
+      (singletonAxisRange 0#usize 1#usize) j (by simp [hj0, singletonAxisRange]))
+    rintro localRange rfl
+    apply WP.spec_bind (Slice.index_usize_spec
+      (singletonAxisRange 1#usize 2#usize) j (by simp [hj0, singletonAxisRange]))
+    rintro requested rfl
+    simp [hj0, singletonAxisRange]
+  · simp
+
+private theorem out_of_box_region_inside_exact :
+    region_inside outOfBoxSourceLayout.localRanges outOfBoxPeer.sendRegion =
+      ok (.Err .PreparationFailed) := by
+  obtain ⟨result, hrun, hpost⟩ := pe_wp_exists out_of_box_region_inside_wp
+  rw [hpost] at hrun
+  exact hrun
+
+private theorem out_of_box_send_offsets_rejected :
+    validate_region_offsets outOfBoxSourceLayout.localRanges
+      outOfBoxSourceLayout.localShapeMemory outOfBoxSourceLayout.permAxes
+      outOfBoxSourceLayout.localLen outOfBoxSourceLayout.storageLen
+      outOfBoxPeer.sendRegion 1#usize = ok (.Err .PreparationFailed) := by
+  have hlength : outOfBoxSourceLayout.localRanges.length = outOfBoxPeer.sendRegion.length := by
+    simp [outOfBoxSourceLayout, outOfBoxPeer, singletonAxisRange]
+  have hshape : outOfBoxSourceLayout.localShapeMemory.length = outOfBoxPeer.sendRegion.length := by
+    simp [outOfBoxSourceLayout, outOfBoxPeer, singletonAxisRange]
+  have hperm : outOfBoxSourceLayout.permAxes.length = outOfBoxPeer.sendRegion.length := by
+    simp [outOfBoxSourceLayout, outOfBoxPeer, singletonAxisRange]
+  have hspatial : region_spatial_len outOfBoxPeer.sendRegion = ok (.Ok 1#usize) := by
+    apply singleton_unit_region_spatial_len
+    norm_num
+  unfold validate_region_offsets
+  simp only [bne_iff_ne, ne_eq, pe_len_eq, hlength, hshape, hperm,
+    hspatial, out_of_box_region_inside_exact, bind_ok,
+    core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual]
+  simp
+
+theorem mkVerifiedPlanPeer_batch_zero_vs_one_out_of_box :
+    (mkVerifiedPlanPeer outOfBoxSourceLayout outOfBoxSourceLayout 0#usize outOfBoxPeer).regionBoundsOk = true /\
+    regionOffsetsValid outOfBoxSourceLayout outOfBoxPeer.sendRegion 1#usize = false /\
+    (mkVerifiedPlanPeer outOfBoxSourceLayout outOfBoxSourceLayout 1#usize outOfBoxPeer).regionBoundsOk =
+      false := by
+  have hSendSpatial : region_spatial_len outOfBoxPeer.sendRegion = ok (.Ok 1#usize) := by
+    unfold outOfBoxPeer
+    exact singleton_unit_region_spatial_len 1#usize 2#usize (by decide)
+  have hRecvSpatial : region_spatial_len outOfBoxPeer.recvRegion = ok (.Ok 1#usize) := by
+    unfold outOfBoxPeer
+    exact singleton_unit_region_spatial_len 0#usize 1#usize (by decide)
+  have hSendLen := (regionLenMatches_exact outOfBoxPeer.sendRegion 1#usize).2 hSendSpatial
+  have hRecvLen := (regionLenMatches_exact outOfBoxPeer.recvRegion 1#usize).2 hRecvSpatial
+  have hSendOffsetZero : validate_region_offsets outOfBoxSourceLayout.localRanges
+      outOfBoxSourceLayout.localShapeMemory outOfBoxSourceLayout.permAxes
+      outOfBoxSourceLayout.localLen outOfBoxSourceLayout.storageLen outOfBoxPeer.sendRegion
+      0#usize = ok (.Ok ()) := by
+    apply validate_region_offsets_extra_zero
+    all_goals simp [outOfBoxSourceLayout, outOfBoxPeer, singletonAxisRange]
+  have hRecvOffsetZero : validate_region_offsets outOfBoxSourceLayout.localRanges
+      outOfBoxSourceLayout.localShapeMemory outOfBoxSourceLayout.permAxes
+      outOfBoxSourceLayout.localLen outOfBoxSourceLayout.storageLen outOfBoxPeer.recvRegion
+      0#usize = ok (.Ok ()) := by
+    apply validate_region_offsets_extra_zero
+    all_goals simp [outOfBoxSourceLayout, outOfBoxPeer, singletonAxisRange]
+  have hSendOffsetZeroBool :=
+    (regionOffsetsValid_exact outOfBoxSourceLayout outOfBoxPeer.sendRegion 0#usize).2
+      hSendOffsetZero
+  have hRecvOffsetZeroBool :=
+    (regionOffsetsValid_exact outOfBoxSourceLayout outOfBoxPeer.recvRegion 0#usize).2
+      hRecvOffsetZero
+  have hAtZero := mkVerifiedPlanPeer_regionBoundsOk outOfBoxSourceLayout
+    outOfBoxSourceLayout 0#usize outOfBoxPeer
+    ⟨hSendLen, hSendOffsetZeroBool⟩ ⟨hRecvLen, hRecvOffsetZeroBool⟩
+  have hSendOffsetOne : regionOffsetsValid outOfBoxSourceLayout outOfBoxPeer.sendRegion
+      1#usize = false := by
+    cases hvalid : regionOffsetsValid outOfBoxSourceLayout outOfBoxPeer.sendRegion 1#usize with
+    | false => rfl
+    | true =>
+      have hok := (regionOffsetsValid_exact outOfBoxSourceLayout outOfBoxPeer.sendRegion
+        1#usize).1 hvalid
+      rw [out_of_box_send_offsets_rejected] at hok
+      have hinner := Result.ok_injective hok
+      cases hinner
+  refine ⟨hAtZero, hSendOffsetOne, ?_⟩
+  change (regionLenMatches outOfBoxPeer.sendRegion 1#usize &&
+    regionLenMatches outOfBoxPeer.recvRegion 1#usize &&
+    regionOffsetsValid outOfBoxSourceLayout outOfBoxPeer.sendRegion 1#usize &&
+    regionOffsetsValid outOfBoxSourceLayout outOfBoxPeer.recvRegion 1#usize) = false
+  rw [hSendLen, hRecvLen, hSendOffsetOne]
+  simp
 
 end PencilSpec.Impl.TransposeKernelRefinement
