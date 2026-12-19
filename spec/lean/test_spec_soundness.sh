@@ -2823,6 +2823,471 @@ theorem pencil_construction_order :
       [1] [0] (by decide) (by decide) = none := by
   decide
 
+private def transposeThreePeers : List PeerSpatialSegment :=
+  [⟨3, 3, 0, 0⟩, ⟨3, 3, 3, 3⟩, ⟨1, 1, 6, 6⟩]
+
+private def transposeLargeTotalPeers : List PeerSpatialSegment :=
+  [⟨3, 3, 0, 0⟩, ⟨3, 3, 3, 3⟩]
+
+private def transposeGoodPeers : List PlanPeerDescriptor :=
+  [⟨0, 0, ⟨1, 1, 0, 0⟩, true⟩, ⟨1, 1, ⟨1, 1, 1, 1⟩, true⟩]
+
+private def transposeBadRankPeers : List PlanPeerDescriptor :=
+  [⟨2, 0, ⟨1, 1, 0, 0⟩, true⟩, ⟨1, 1, ⟨1, 1, 1, 1⟩, true⟩]
+
+private def transposeBadRegionPeers : List PlanPeerDescriptor :=
+  [⟨0, 0, ⟨1, 1, 0, 0⟩, false⟩, ⟨1, 1, ⟨1, 1, 1, 1⟩, true⟩]
+
+private def transposeWorkspacePeers : List PlanPeerDescriptor :=
+  [⟨0, 0, ⟨2, 1, 0, 0⟩, true⟩]
+
+private def transposeOverflowPeers : List PlanPeerDescriptor :=
+  [⟨0, 0, ⟨4, 1, 0, 0⟩, true⟩]
+
+private def transposeShortWorkspace : WorkspaceLengths := ⟨1, 100, 1, 100⟩
+private def transposeEnoughWorkspace : WorkspaceLengths := ⟨2, 100, 1, 100⟩
+
+private def transposeGoodWfpPostCounts : Prop :=
+  (∀ p ∈ transposeGoodPeers,
+    p.peerRank < transposeGoodPeers.length ∧ p.peerCoord < 2) ∧
+  (∃ p ∈ transposeGoodPeers, p.peerCoord = 0) ∧
+  (∀ p ∈ transposeGoodPeers,
+    scaledSegmentValid 7 3 .allToAllv p.seg.sendSpatialLen p.seg.sendSpatialDisp 1 = true ∧
+    scaledSegmentValid 7 3 .allToAllv p.seg.recvSpatialLen p.seg.recvSpatialDisp 1 = true ∧
+    p.seg.sendSpatialLen + p.seg.sendSpatialDisp ≤ 2 ∧
+    p.seg.recvSpatialLen + p.seg.recvSpatialDisp ≤ 2) ∧
+  2 = 2 ∧ 2 = 2 ∧
+  (transposeGoodPeers.map (fun p => p.seg.sendSpatialLen)).sum = 2 ∧
+  (transposeGoodPeers.map (fun p => p.seg.recvSpatialLen)).sum = 2 ∧
+  (∀ p ∈ transposeGoodPeers, p.regionBoundsOk = true)
+
+private def transposeCountAndWorkspaceChecks : Prop :=
+  scaledSegmentValid 7 3 .allToAllv 2 6 1 = false ∧
+  scaledSegmentValid 7 3 .pointToPoint 2 6 1 = false ∧
+  scaledSegmentValid 7 3 .allToAllv 99 99 0 = true ∧
+  workspaceRequirementsSpec 7 3 .pointToPoint transposeThreePeers 1 = some (7, 7) ∧
+  workspaceRequirementsSpec 7 3 .allToAllv transposeThreePeers 1 = none ∧
+  workspaceRequirementsSpec 7 3 .pointToPoint transposeLargeTotalPeers 1 = some (6, 6) ∧
+  workspaceRequirementsSpec 7 3 .allToAllv transposeLargeTotalPeers 1 = some (6, 6) ∧
+  3 < 6 ∧
+  (¬ WorkspaceSufficient (2, 1) transposeShortWorkspace) ∧
+  transposeShortWorkspace.sendCap ≥ 2 ∧ transposeShortWorkspace.recvCap ≥ 1 ∧
+  transposeViewsLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
+    10 20 11 21 [1] [2] 1 transposeShortWorkspace false =
+      .error .sourceLayoutMismatch ∧
+  transposeViewsLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
+    10 20 10 21 [1] [2] 1 transposeShortWorkspace false =
+      .error .destinationLayoutMismatch ∧
+  transposeViewsLocalPreflight 7 3 .allToAllv transposeOverflowPeers
+    10 20 10 20 [1] [2] 1 transposeShortWorkspace false =
+      .error .extraShapeMismatch ∧
+  transposeViewsLocalPreflight 7 3 .allToAllv transposeOverflowPeers
+    10 20 10 20 [1] [1] 1 transposeShortWorkspace false =
+      .error .countOverflow ∧
+  transposeViewsLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
+    10 20 10 20 [1] [1] 1 transposeShortWorkspace false =
+      .error (.workspaceTooSmall 2 1 1 1) ∧
+  transposeViewsLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
+    10 20 10 20 [1] [1] 1 transposeEnoughWorkspace false =
+      .error .preparationFailed ∧
+  transposeInPlaceLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
+    10 10 true false 1 transposeShortWorkspace false = .error .poisoned ∧
+  transposeInPlaceLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
+    10 10 false false 1 transposeShortWorkspace false =
+      .error .destinationLayoutMismatch ∧
+  transposeInPlaceLocalPreflight 7 3 .allToAllv transposeOverflowPeers
+    10 10 false true 1 transposeShortWorkspace false =
+      .error .countOverflow ∧
+  transposeInPlaceLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
+    10 10 false true 1 transposeShortWorkspace false =
+      .error (.workspaceTooSmall 2 1 1 1) ∧
+  transposeInPlaceLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
+    10 10 false true 1 transposeEnoughWorkspace false =
+      .error .preparationFailed
+
+private def transposeMismatchHeader (r : Fin 2) : Nat := r.val
+private def transposeCommonHeader (_r : Fin 2) : Nat := 19
+private def transposeCommonDescriptor (_r : Fin 2) : List Nat := [4]
+private def transposeMismatchLocal (r : Fin 2) : Except TransposePreflightError Unit :=
+  if r.val = 0 then .error .sourceLayoutMismatch else .ok ()
+private def transposeMismatchReserved (_r : Fin 2) : Bool := false
+private def transposeMismatchAgreed (_r : Fin 2) : Except TransposePreflightError Unit :=
+  .error .collectiveDescriptorMismatch
+
+private def transposeStage4Local := transposeMismatchLocal
+private def transposeStage4Reserved := transposeMismatchReserved
+private def transposeStage4Agreed (r : Fin 2) : Except TransposePreflightError Unit :=
+  agreePreflightWithPeer Finset.univ .collectivePreconditionFailed transposeStage4Local r
+
+private def transposeStage4Input : PencilSpec.Spec.P2pTransposeContract.Input 2 where
+  preflight := fun r => (transposeStage4Local r).isOk
+  reserve := fun r => (transposeStage4Local r).isOk && transposeStage4Reserved r
+  receives := fun _ => false
+  sends := fun _ => false
+
+private def transposeStage5Local (_r : Fin 2) : Except TransposePreflightError Unit := .ok ()
+private def transposeStage5Reserved (r : Fin 2) : Bool := r.val = 1
+private def transposeStage5Selected (r : Fin 2) : Except TransposePreflightError Unit :=
+  match transposeStage5Local r with
+  | .error error => .error error
+  | .ok value => if transposeStage5Reserved r then .ok value else .error .preparationFailed
+private def transposeStage5Agreed (r : Fin 2) : Except TransposePreflightError Unit :=
+  agreePreflightWithPeer Finset.univ .collectivePreconditionFailed transposeStage5Selected r
+
+private def transposeStage5Input : PencilSpec.Spec.P2pTransposeContract.Input 2 where
+  preflight := fun r => (transposeStage5Local r).isOk
+  reserve := fun r => (transposeStage5Local r).isOk && transposeStage5Reserved r
+  receives := fun _ => false
+  sends := fun _ => false
+
+private def transposeAllPassLocal (_r : Fin 2) : Except TransposePreflightError Unit := .ok ()
+private def transposeAllReserved (_r : Fin 2) : Bool := true
+private def transposeAllPassSelected (r : Fin 2) : Except TransposePreflightError Unit :=
+  match transposeAllPassLocal r with
+  | .error error => .error error
+  | .ok value => if transposeAllReserved r then .ok value else .error .preparationFailed
+private def transposeAllPass (r : Fin 2) : Except TransposePreflightError Unit :=
+  agreePreflightWithPeer Finset.univ .collectivePreconditionFailed transposeAllPassSelected r
+
+private def transposeAllToAllvMismatchContract : Prop :=
+  AllToAllvExecutionPreflightContract transposeMismatchHeader transposeCommonDescriptor
+    transposeMismatchLocal transposeMismatchAgreed
+
+private def transposeP2pMismatchContract : Prop :=
+  PointToPointExecutionPreflightContract transposeMismatchHeader transposeCommonDescriptor
+    transposeMismatchLocal transposeMismatchReserved transposeMismatchAgreed
+
+private def transposeStage4Contract : Prop :=
+  PointToPointExecutionPreflightContract transposeCommonHeader transposeCommonDescriptor
+    transposeStage4Local transposeStage4Reserved transposeStage4Agreed
+
+private def transposeStage5Contract : Prop :=
+  PointToPointExecutionPreflightContract transposeCommonHeader transposeCommonDescriptor
+    transposeStage5Local transposeStage5Reserved transposeStage5Agreed
+
+private def transposeAllPassContract : Prop :=
+  PointToPointExecutionPreflightContract transposeCommonHeader transposeCommonDescriptor
+    transposeAllPassLocal transposeAllReserved transposeAllPass
+
+private theorem transposeMismatchHeader_not_agree :
+    ¬ CollectiveAgree Finset.univ transposeMismatchHeader true := by
+  intro h
+  have h01 := h.mp rfl (0 : Fin 2) (Finset.mem_univ _) (1 : Fin 2) (Finset.mem_univ _)
+  norm_num [transposeMismatchHeader] at h01
+
+private theorem transposeCommonHeader_agrees :
+    CollectiveAgree Finset.univ transposeCommonHeader true := by
+  simp [CollectiveAgree, transposeCommonHeader]
+
+private theorem transposeCommonDescriptor_agrees :
+    CollectiveAgree Finset.univ transposeCommonDescriptor true := by
+  simp [CollectiveAgree, transposeCommonDescriptor]
+
+private theorem transposeReady_false_impossible :
+    ¬ CollectiveAllValid Finset.univ (fun _ : Fin 2 => true) false := by
+  simp [CollectiveAllValid]
+
+private theorem transposeStage4Local_not_all_valid :
+    ¬ ∀ r : Fin 2, (transposeStage4Local r).isOk = true := by
+  intro h
+  have h0 := h (0 : Fin 2)
+  simp [transposeStage4Local, transposeMismatchLocal, Except.isOk, Except.toBool] at h0
+
+private theorem transposeStage5Local_valid :
+    CollectiveAllValid Finset.univ (fun r => (transposeStage5Local r).isOk) true := by
+  simp [CollectiveAllValid, transposeStage5Local, Except.isOk, Except.toBool]
+
+private theorem transposeStage4_asymmetric :
+    AsymmetricPreflightContract .collectivePreconditionFailed
+      transposeStage4Local transposeStage4Agreed := by
+  unfold transposeStage4Agreed
+  exact agreePreflightWithPeer_satisfies_contract (k := 2)
+    .collectivePreconditionFailed transposeStage4Local
+
+private theorem transposeStage5_asymmetric :
+    AsymmetricPreflightContract .collectivePreconditionFailed
+      (fun r => match transposeStage5Local r with
+        | .error error => .error error
+        | .ok value => if transposeStage5Reserved r then .ok value else .error .preparationFailed)
+      transposeStage5Agreed := by
+  unfold transposeStage5Agreed transposeStage5Selected
+  exact agreePreflightWithPeer_satisfies_contract (k := 2)
+    .collectivePreconditionFailed (fun r => match transposeStage5Local r with
+      | .error error => .error error
+      | .ok value => if transposeStage5Reserved r then .ok value else .error .preparationFailed)
+
+private theorem transposeAllPass_asymmetric :
+    AsymmetricPreflightContract .collectivePreconditionFailed
+      (fun r => match transposeAllPassLocal r with
+        | .error error => .error error
+        | .ok value => if transposeAllReserved r then .ok value else .error .preparationFailed)
+      transposeAllPass := by
+  unfold transposeAllPass transposeAllPassSelected
+  exact agreePreflightWithPeer_satisfies_contract (k := 2)
+    .collectivePreconditionFailed (fun r => match transposeAllPassLocal r with
+      | .error error => .error error
+      | .ok value => if transposeAllReserved r then .ok value else .error .preparationFailed)
+
+private theorem transposeAllToAllvMismatchContract_proof :
+    transposeAllToAllvMismatchContract := by
+  unfold transposeAllToAllvMismatchContract AllToAllvExecutionPreflightContract
+  unfold PencilSpec.Spec.Collectives.CollectivePreflightContract
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro _ r
+    rfl
+  · intro hHeader _ r
+    exact False.elim (transposeMismatchHeader_not_agree hHeader)
+  · intro hHeader _ _ r
+    exact False.elim (transposeMismatchHeader_not_agree hHeader)
+  · intro hHeader _ _
+    exact False.elim (transposeMismatchHeader_not_agree hHeader)
+
+private theorem transposeP2pMismatchContract_proof : transposeP2pMismatchContract := by
+  unfold transposeP2pMismatchContract PointToPointExecutionPreflightContract
+  unfold PencilSpec.Spec.Collectives.P2pExecutionPreflightContract
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro _ r
+    rfl
+  · intro hHeader _ r
+    exact False.elim (transposeMismatchHeader_not_agree hHeader)
+  · intro hHeader _ _ r
+    exact False.elim (transposeMismatchHeader_not_agree hHeader)
+  · intro hHeader _ _ _
+    exact False.elim (transposeMismatchHeader_not_agree hHeader)
+  · intro hHeader _ _ _
+    exact False.elim (transposeMismatchHeader_not_agree hHeader)
+
+private theorem transposeStage4Contract_proof : transposeStage4Contract := by
+  unfold transposeStage4Contract PointToPointExecutionPreflightContract
+  unfold PencilSpec.Spec.Collectives.P2pExecutionPreflightContract
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro hNotHeader r
+    exact False.elim (hNotHeader transposeCommonHeader_agrees)
+  · intro _ hNotReady r
+    exact False.elim (transposeReady_false_impossible hNotReady)
+  · intro _ _ hNotDesc r
+    exact False.elim (hNotDesc transposeCommonDescriptor_agrees)
+  · intro _ _ _ hInvalid
+    exact transposeStage4_asymmetric
+  · intro _ _ _ hValid
+    have hAll := hValid.mp rfl
+    exact False.elim (transposeStage4Local_not_all_valid
+      (fun r => hAll r (Finset.mem_univ r)))
+
+private theorem transposeStage5Contract_proof : transposeStage5Contract := by
+  unfold transposeStage5Contract PointToPointExecutionPreflightContract
+  unfold PencilSpec.Spec.Collectives.P2pExecutionPreflightContract
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro hNotHeader r
+    exact False.elim (hNotHeader transposeCommonHeader_agrees)
+  · intro _ hNotReady r
+    exact False.elim (transposeReady_false_impossible hNotReady)
+  · intro _ _ hNotDesc r
+    exact False.elim (hNotDesc transposeCommonDescriptor_agrees)
+  · intro _ _ _ hInvalid
+    have hAll := transposeStage5Local_valid.mp rfl
+    cases hInvalid.mpr hAll
+  · intro _ _ _ hValid
+    exact transposeStage5_asymmetric
+
+private theorem transposeAllPassContract_proof : transposeAllPassContract := by
+  unfold transposeAllPassContract PointToPointExecutionPreflightContract
+  unfold PencilSpec.Spec.Collectives.P2pExecutionPreflightContract
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro hNotHeader r
+    exact False.elim (hNotHeader transposeCommonHeader_agrees)
+  · intro _ hNotReady r
+    exact False.elim (transposeReady_false_impossible hNotReady)
+  · intro _ _ hNotDesc r
+    exact False.elim (hNotDesc transposeCommonDescriptor_agrees)
+  · intro _ _ _ hInvalid
+    have hAll : ∀ r ∈ Finset.univ, (transposeAllPassLocal r).isOk = true := by
+      intro r hr
+      simp [transposeAllPassLocal, Except.isOk, Except.toBool]
+    cases hInvalid.mpr hAll
+  · intro _ _ _ hValid
+    exact transposeAllPass_asymmetric
+
+private def transposeP2pPreflightChecks : Prop :=
+  (transposeMismatchHeader 0 ≠ transposeMismatchHeader 1) ∧
+  (transposeMismatchLocal 0 = .error .sourceLayoutMismatch) ∧
+  (transposeMismatchReserved 0 = false) ∧
+  (∀ r : Fin 2, transposeMismatchAgreed r = .error .collectiveDescriptorMismatch) ∧
+  transposeAllToAllvMismatchContract ∧ transposeP2pMismatchContract ∧
+  transposeStage4Contract ∧ transposeStage5Contract ∧
+  (p2pExecutionPreflightResult transposeStage4Local transposeStage4Reserved 0 =
+    .error .sourceLayoutMismatch) ∧
+  (p2pExecutionPreflightResult transposeStage4Local transposeStage4Reserved 1 =
+    .error .collectivePreconditionFailed) ∧
+  (PencilSpec.Spec.P2pTransposeContract.failure transposeStage4Input 0 = .localPreflightErr) ∧
+  (PencilSpec.Spec.P2pTransposeContract.failure transposeStage4Input 1 = .peerPreflightErr) ∧
+  (p2pOutcomeToError .sourceLayoutMismatch
+    (PencilSpec.Spec.P2pTransposeContract.failure transposeStage4Input 0) =
+      some .sourceLayoutMismatch) ∧
+  (p2pOutcomeToError .preparationFailed
+    (PencilSpec.Spec.P2pTransposeContract.failure transposeStage4Input 1) =
+      some .collectivePreconditionFailed) ∧
+  (p2pExecutionPreflightResult transposeStage5Local transposeStage5Reserved 0 =
+    .error .preparationFailed) ∧
+  (p2pExecutionPreflightResult transposeStage5Local transposeStage5Reserved 1 =
+    .error .collectivePreconditionFailed) ∧
+  (PencilSpec.Spec.P2pTransposeContract.failure transposeStage5Input 0 = .localReserveErr) ∧
+  (PencilSpec.Spec.P2pTransposeContract.failure transposeStage5Input 1 = .peerReserveErr) ∧
+  (p2pOutcomeToError .preparationFailed
+    (PencilSpec.Spec.P2pTransposeContract.failure transposeStage5Input 0) =
+      some .preparationFailed) ∧
+  (p2pOutcomeToError .preparationFailed
+    (PencilSpec.Spec.P2pTransposeContract.failure transposeStage5Input 1) =
+      some .collectivePreconditionFailed) ∧
+  transposeAllPassContract ∧
+  (∀ r : Fin 2, transposeAllPass r = .ok ()) ∧
+  (¬ ∀ r : Fin 2, transposeAllPass r = .error .preparationFailed)
+
+private theorem transposeThreePeers_prefix : PrefixConsistentPeers transposeThreePeers := by
+  intro i hi
+  have hi3 : i < 3 := by simpa [transposeThreePeers] using hi
+  interval_cases i <;> simp [transposeThreePeers]
+
+theorem transpose_count_and_workspace_limits :
+    transposeCountAndWorkspaceChecks ∧
+    PrefixConsistentPeers transposeThreePeers ∧
+    WellFormedPlanPeers 2 2 2 0 transposeGoodPeers ∧
+    transposeGoodWfpPostCounts ∧
+    (∀ p ∈ transposeBadRankPeers, p.peerCoord < 2) ∧
+    ¬ WellFormedPlanPeers 2 2 2 0 transposeBadRankPeers ∧
+    ¬ WellFormedPlanPeers 2 2 2 0 transposeBadRegionPeers ∧
+    transposeP2pPreflightChecks := by
+  have hGoodWf : WellFormedPlanPeers 2 2 2 0 transposeGoodPeers := by
+    unfold WellFormedPlanPeers
+    refine ⟨by simp [transposeGoodPeers], by decide, ?_, by decide, ?_, by decide,
+      ?_, by decide, by decide, ?_⟩
+    · intro i hi
+      have hi2 : i < 2 := by simpa [transposeGoodPeers] using hi
+      interval_cases i <;> simp [transposeGoodPeers]
+    · intro p hp
+      simp [transposeGoodPeers] at hp
+      rcases hp with rfl | rfl <;> decide
+    · intro p hp
+      simp [transposeGoodPeers] at hp
+      rcases hp with rfl | rfl <;> decide
+    · intro p hp
+      simp [transposeGoodPeers] at hp
+      rcases hp with rfl | rfl <;> decide
+  have hGoodReq : workspaceRequirementsSpec 7 3 .allToAllv
+      (transposeGoodPeers.map PlanPeerDescriptor.seg) 1 = some (2, 2) := by decide
+  have hPost := wellFormedPlanPeers_discharges_postCountsChecks
+    7 3 2 2 2 0 1 2 2 2 2 .allToAllv transposeGoodPeers hGoodWf
+    (by decide) (by decide) hGoodReq
+  have hExpectedPost : transposeGoodWfpPostCounts := by
+    simpa [transposeGoodWfpPostCounts, transposeGoodPeers] using hPost
+  have hBadRank : ¬ WellFormedPlanPeers 2 2 2 0 transposeBadRankPeers := by
+    intro hWF
+    rcases hWF with ⟨_, _, _, _, hRankBound, _, _, _, _, _⟩
+    have hbad := hRankBound ⟨2, 0, ⟨1, 1, 0, 0⟩, true⟩ (by simp [transposeBadRankPeers])
+    norm_num [transposeBadRankPeers] at hbad
+  have hBadRegion : ¬ WellFormedPlanPeers 2 2 2 0 transposeBadRegionPeers := by
+    intro hWF
+    rcases hWF with ⟨_, _, _, _, _, _, _, _, _, hRegion⟩
+    have hbad := hRegion ⟨0, 0, ⟨1, 1, 0, 0⟩, false⟩ (by simp [transposeBadRegionPeers])
+    norm_num at hbad
+  have hCountChecks : transposeCountAndWorkspaceChecks := by
+    unfold transposeCountAndWorkspaceChecks
+    decide
+  have hP2pChecks : transposeP2pPreflightChecks := by
+    unfold transposeP2pPreflightChecks
+    refine ⟨by decide, by decide, by decide, by decide,
+      transposeAllToAllvMismatchContract_proof, transposeP2pMismatchContract_proof,
+      transposeStage4Contract_proof, transposeStage5Contract_proof,
+      ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
+      transposeAllPassContract_proof, ?_, ?_⟩
+    all_goals decide
+  exact ⟨hCountChecks, transposeThreePeers_prefix, hGoodWf, hExpectedPost,
+    by decide, hBadRank, hBadRegion, hP2pChecks⟩
+
+private def transposeTimedFieldsAllToAllv (rank : Fin 2) : TransposeTimingFields :=
+  { pack := if rank.val = 0 then 2 else 5
+    postReceive := 0
+    receiveWait := 0
+    collectiveWait := 3
+    unpack := 4
+    sendWait := 0
+    total := if rank.val = 0 then 9 else 12 }
+
+private def transposeTimedAllToAllv (rank : Fin 2) : TransposeTimingObs :=
+  { timedCall := true
+    operationWord := 20
+    execValid := true
+    preflightRejected := false
+    result := .ok ()
+    stateBefore := 3
+    stateAfter := 4
+    timing := some (transposeTimedFieldsAllToAllv rank) }
+
+private def transposeUntimedAllToAllv (_rank : Fin 2) : TransposeTimingObs :=
+  { timedCall := false
+    operationWord := 19
+    execValid := true
+    preflightRejected := false
+    result := .ok ()
+    stateBefore := 3
+    stateAfter := 4
+    timing := none }
+
+private def transposeMixedTiming (rank : Fin 2) : TransposeTimingObs :=
+  { timedCall := rank.val = 0
+    operationWord := if rank.val = 0 then 20 else 19
+    execValid := true
+    preflightRejected := false
+    result := .error .collectiveDescriptorMismatch
+    stateBefore := 3
+    stateAfter := 3
+    timing := none }
+
+private def transposeFailedTiming (_rank : Fin 2) : TransposeTimingObs :=
+  { timedCall := true
+    operationWord := 20
+    execValid := false
+    preflightRejected := true
+    result := .error (.workspaceTooSmall 4 1 2 0)
+    stateBefore := 3
+    stateAfter := 3
+    timing := none }
+
+private def transposeTimedFieldsP2p (rank : Fin 2) : TransposeTimingFields :=
+  { pack := if rank.val = 0 then 2 else 6
+    postReceive := 3
+    receiveWait := 4
+    collectiveWait := 0
+    unpack := 5
+    sendWait := 7
+    total := if rank.val = 0 then 21 else 25 }
+
+private def transposeTimedP2p (rank : Fin 2) : TransposeTimingObs :=
+  { timedCall := true
+    operationWord := 30
+    execValid := true
+    preflightRejected := false
+    result := .ok ()
+    stateBefore := 3
+    stateAfter := 4
+    timing := some (transposeTimedFieldsP2p rank) }
+
+theorem transpose_timing_observations :
+    TransposeTimingContract .allToAllv 19 20 transposeTimedAllToAllv ∧
+    (transposeTimedFieldsAllToAllv 0).pack ≠ (transposeTimedFieldsAllToAllv 1).pack ∧
+    TransposeTimingContract .allToAllv 19 20 transposeUntimedAllToAllv ∧
+    TransposeTimingContract .allToAllv 19 20 transposeMixedTiming ∧
+    (∀ r : Fin 2, (transposeMixedTiming r).result = .error .collectiveDescriptorMismatch ∧
+      (transposeMixedTiming r).stateAfter = (transposeMixedTiming r).stateBefore ∧
+      (transposeMixedTiming r).timing = none) ∧
+    TransposeTimingContract .allToAllv 19 20 transposeFailedTiming ∧
+    TransposeTimingContract .pointToPoint 29 30 transposeTimedP2p ∧
+    (transposeTimedFieldsP2p 0).pack ≠ (transposeTimedFieldsP2p 1).pack := by
+  simp [TransposeTimingContract, TransposeTimingObs.validForMode,
+    transposeTimedFieldsAllToAllv, transposeTimedAllToAllv, transposeUntimedAllToAllv,
+    transposeMixedTiming, transposeFailedTiming, transposeTimedFieldsP2p,
+    transposeTimedP2p, Except.isOk, Except.toBool]
+
 /-! ## Audit that all tests above use only standard Lean axioms (no sorryAx) -/
 
 open Lean in
@@ -2882,7 +3347,8 @@ open Lean in
     ``member_before_transaction, ``mixed_member_outcome,
     ``pre_agreement_descriptor_gates, ``catalog_scalar_contracts,
     ``asymmetric_preflight, ``axis_and_decomposition_priority,
-    ``topology_construction_order, ``pencil_construction_order
+    ``topology_construction_order, ``pencil_construction_order,
+    ``transpose_count_and_workspace_limits, ``transpose_timing_observations
   ]
   for n in names do
     if !env.contains n then
