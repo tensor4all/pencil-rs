@@ -136,7 +136,7 @@ runs the forward real transform.
 | `forward_into`, `inverse_into` | `DistributedFftPreservesGlobal` relates owned values through abstract storage bijections to `globalTransform` for each extra index. R2C transforms the real axis first. C2R applies transverse inverses first. `scale_by_axis` factors normalization using logical lengths, including the DCT/DST composition factors. |
 | `*_with_engine`, overlap and timing | `EngineAgreement` requires serial CPU engines with equal providers, FFTW planning modes and thread counts. Overlap requires out-of-place point-to-point execution. `TimingContract` uses each rank's own measurements only on success. |
 | Endpoint checks | `ExecutionFor` checks DC and even-length Nyquist planes separately per batch after the normalized transverse inverse. Runtime finiteness and tolerance inputs are explicit. `InvalidSpectrum` preserves the destination and permits scratch reuse. |
-| Workspaces and in-place carriers | `RunContract` preserves every resource on preflight rejection. A failed descriptor re-agreement may report `otherPreflight` ahead of every resource check except the static in-place gate (`resourceError`'s `descriptorReady`). An ordinary out-of-place stage error may change the destination. An overlap panic invalidates the workspace. Only same-type plans support in-place runs. Failure during execution poisons the carrier on every rank. |
+| Workspaces and in-place carriers | `RunContract` preserves every resource on preflight rejection. `CheckedStandaloneRun` pins rank-asymmetric preflight errors, agreed descriptor failures, and origin-only unwinds without changing `RunContract`. An ordinary out-of-place stage error may change the destination. An overlap panic invalidates the workspace. Only same-type plans support in-place runs. Failure during execution poisons the carrier on every rank. |
 | Collections | `entryError` checks header, independent counts, emptiness, descriptor and overlap before `FirstRejected` selects a member. `FailureAt` keeps the completed prefix, applies the single-member contract at the failing index and preserves the untouched suffix. A member can also fail before its transaction starts (`PreTransactionFailure`), in place or out of place, with its carrier, destination and workspace unchanged; in a `Prepared` batch its error is `otherPreflight` (`prepared_member_preflightErr`). The failing member fails the same way on every rank: either every rank fails before its transaction or every rank takes a `FailedMember` outcome, so an in-place failure never leaves one rank poisoned and another active. A member panic reaches terminal `aborted`. |
 
 The route specifies legal layouts, not the planner's exact choice. Resource
@@ -146,10 +146,17 @@ compute the expected result for each input. An unusable workspace is outside the
 Rust does not promise to detect its reuse. For out-of-place preflight, owner
 identity precedes layout and extra-shape checks, which precede the check for
 an in-place-only workspace. Collections and `Job.pre` pin this order through
-their structural input. A standalone `RunContract` has no structural input, so
-when both fail it admits `workspaceMismatch` as well as Rust's structural
-error (`otherPreflight`). With the descriptor ready, a structural error is
-still reported as itself. Rust's later workspace checks (intermediate and
+their structural input. `RunContract` remains per rank and retains its original
+`descriptorReady = false` disjunct. On its own, it cannot distinguish a rank's
+local structural error from an agreed descriptor rejection.
+`CheckedStandaloneRun` adds the multi-rank contract. It reports each rank's
+local error and maps peers with no local error to `otherPreflight`. An agreed
+unready descriptor rejects all ranks uniformly when the static in-place gate
+passes. Structural errors are restricted to `none` or `otherPreflight`.
+`CheckedStandaloneCall` adds the single-call header contract. It requires an
+injective operation encoding and pins direction, in-place mode and overlap to
+the agreed header. The algorithm model bridges the wire header and readiness
+gates to these Spec contracts. Rust's later workspace checks (intermediate and
 staging extra shape, transpose lengths, active layouts, spectrum buffers) and
 the in-place carrier extra-shape and layout checks cannot fail for a usable
 workspace and carrier allocated from the same plan, so they are not modeled. After
@@ -185,8 +192,8 @@ A single in-place panic describes local poisoning only. It need not return.
 | [`lean/PencilSpec/Algorithm/FloatCollectives.lean`](lean/PencilSpec/Algorithm/FloatCollectives.lean) | Floating-point `sum` non-finite resolution (`sumComponentResolve` precedence, partition-invariant flags and forced `re`/`im` outcomes over `ArrayOps.reduceFlags`) and `min`/`max` empty and NaN resolution with partition-invariant exact extrema; algorithmic only, since `Spec.Collectives` excludes float sums |
 | [`lean/PencilSpec/Algorithm/DistributedFftRoute.lean`](lean/PencilSpec/Algorithm/DistributedFftRoute.lean) | Route planner (`moveToFrontPerm`, `buildRouteOrdered`), identity/local/distributed transitions, the R2C and C2R real-boundary split, the folded local view, and route execution refining `Spec.DistributedFft.globalTransform` |
 | [`lean/PencilSpec/Algorithm/SpectrumValidation.lean`](lean/PencilSpec/Algorithm/SpectrumValidation.lean) | C2R endpoint layout and walk, the chunked two-pass MAX/SUM reduction and its collective trace, and acceptance refining `Spec.DistributedFft.SpectrumAccepted` |
-| [`lean/PencilSpec/Algorithm/R2rRequest.lean`](lean/PencilSpec/Algorithm/R2rRequest.lean) | R2R/DHT request validation, kind binding, and the `R2rStages::prepare` length loop with `tenferro-fft`'s `checked_logical_dft_len` refining `Spec.DistributedFft.r2rError` |
-| [`lean/PencilSpec/Algorithm/FftCollectionProtocol/`](lean/PencilSpec/Algorithm/FftCollectionProtocol/) | Header and descriptor words, single-run transactions, the collection protocol, its refinement of `Spec.DistributedFft`, progress, ten mutations and two witnesses |
+| [`lean/PencilSpec/Algorithm/R2rRequest.lean`](lean/PencilSpec/Algorithm/R2rRequest.lean) | R2R/DHT request validation, kind binding, and the `R2rStages::prepare` length loop refining `r2rErrorBounded`, including the precedence of an earlier `Fold::len` failure over a later invalid logical length |
+| [`lean/PencilSpec/Algorithm/FftCollectionProtocol/`](lean/PencilSpec/Algorithm/FftCollectionProtocol/) | Header and descriptor words, the standalone wire-header bridge to `CheckedStandaloneCall`, single-run transactions refining `CheckedStandaloneRun`, the collection protocol, progress, ten mutations and two witnesses |
 
 ### Array operation refinements
 
@@ -216,7 +223,7 @@ modeled. This module adds four positive witnesses (a three-cycle with duplicate
 coordinates, invalid commit and recovery, mixed infinity and NaN, and infinite
 `hypot` with finite components), one reachable tail counterexample and a
 witness distinguishing stage-error activation from a complete overwrite.
-The separate Spec-only suite has 134 checks.
+The separate Spec-only suite has 136 checks.
 
 ### I/O format refinements
 
@@ -352,15 +359,23 @@ Per-rank error variants of `check_spectrum` are not modeled.
 
 `Algorithm.FftCollectionProtocol` connects the five-word header to
 `Preflight.agreeHeader_complement_iff` and proves that the packed operation
-word, the collection counts and the descriptor fix what the ranks compare.
-A single run satisfies `RunContract` on every rank with one shared outcome. A
-stage error still commits that stage's layout on every rank, a stage fault
-never yields success, a deferred local error is reported before the C2R
-verdict, and an agreed transition error takes priority over a deferred one.
-While a call is in flight the caller sees the old carrier, and the final
-state is published once. The collection machine refines `collectionSystem`
-with the exact per-rank error labels. Under weak fairness it completes or
-aborts.
+word, collection counts and descriptor fix what the ranks compare. Its
+standalone bridge maps `RankCall.standaloneHeader` and the wire operation word
+to `StandaloneHeader`, then maps header, readiness and descriptor failures to
+`standaloneEntryError`. `standaloneEntryAt_fixes_run` proves that agreed
+single-call words pin every rank's run when the encoded lengths fit in `u64`.
+`Job.withEntry`, `Reply.toStandalone` and `Reply.postStates` connect entry
+acceptance and rejection to `CheckedStandaloneCall`. Under its single-call,
+well-formedness and `u64` length-bound hypotheses,
+`invoke_withEntry_checkedStandaloneCall` establishes that contract whether or
+not entry succeeds, assuming allowed structural inputs and usable workspaces. A single run satisfies `RunContract` on every rank with
+one shared outcome. A stage error still commits that stage's layout
+on every rank, a stage fault never yields success, a deferred local error is
+reported before the C2R verdict, and an agreed transition error takes priority
+over a deferred one. While a call is in flight the caller sees the old carrier,
+and the final state is published once. The collection machine refines
+`collectionSystem` with the exact per-rank error labels. Under weak fairness it
+completes or aborts.
 
 Limits of the protocol model:
 - Collectives run in lock step, and each call's faults are inputs fixed when
@@ -376,16 +391,22 @@ Limits of the protocol model:
   reported before them, as in `begin_run` (#371). `DescriptorAgrees` is
   word-list equality. The C2R verdict is an agreed input that
   `SpectrumValidation` justifies separately.
-- A standalone call whose ranks pass different operations, run options or plan
-  descriptors fails before `run.validate`. A header mismatch returns
-  `CollectiveDescriptorMismatch` on every rank. With equal headers, differing
-  descriptor words return it too, unless a rank's readiness allocation fails
-  first and every rank returns `PreparationFailed`. The Spec reads both as
-  `otherPreflight`, which the `descriptorReady = false` disjunct of
-  `RunContract` admits on each rank.
-  `Job` carries one `run` per call, so the model assumes the ranks agree.
-  `RunContract` is per rank: that a failed re-agreement makes every rank report
-  `otherPreflight` is fixed by `invoke_descriptor_unready`, not by the Spec.
+- `RunContract` remains per rank and retains its original
+  `descriptorReady = false` over-approximation. `CheckedStandaloneRun` adds the
+  standalone multi-rank contract. It pins each local preflight error, reports
+  `otherPreflight` on peers without a local error, and rejects structural inputs
+  outside `none` and `otherPreflight`. `CheckedStandaloneCall` requires an
+  injective operation encoding and, when entry succeeds, consistent single-call
+  headers. The protocol
+  bridge proves these conditions for well-formed single calls with `u64`-bounded
+  encoded lengths. Plain `Job.invoke` carries one run, so it assumes rank
+  agreement. `Job.withEntry` uses rank 0's run even when entry fails; its
+  rank-wise agreement is proved only when `standaloneEntryAt calls = none`.
+  The static in-place type gate still takes precedence.
+- Descriptor readiness allocation precedes the descriptor min/max comparison.
+  A readiness allocation failure (`PreparationFailed`) therefore preempts a
+  descriptor mismatch (`CollectiveDescriptorMismatch`); both map to
+  `otherPreflight` in the Spec.
 - A member's inner `begin_run` re-agreement is modeled only by each rank's
   allocation result (`Setup.reagreed`, the member job's `descriptorReady`).
   Any failure is agreed, so every rank reports `.member k .otherPreflight`,
