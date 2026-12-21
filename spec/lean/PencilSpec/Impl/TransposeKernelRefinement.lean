@@ -5968,7 +5968,10 @@ theorem build_fused_transpose_plan_total (local_len : Std.Usize)
 layouts over the same non-empty box fitting `usize`, the extracted Rust kernel succeeds,
 computes `Algorithm.Transpose.fuseAxes Ls Ld` and `fusedSrcUnitAxis`, guarantees
 `dst_strides[0] = 1` and `src_unit_axis = some u` with `src_strides[u] = 1` whenever the
-fused rank is non-zero, and visits `(Ls.off g, Ld.off g)` for every in-box coordinate `g`. -/
+fused rank is non-zero, and its mathematical offset enumeration `fusedOffsetPairs`
+visits `(Ls.off g, Ld.off g)` for every in-box coordinate `g`. (The Rust copy loops
+`FusedPlan::copy` / `copy_leading_contiguous` / `copy_tiled_general` /
+`copy_2d_oblivious_clone` themselves remain outside Aeneas extraction.) -/
 theorem build_fused_transpose_plan_refines_spec {N : ℕ} (local_len : Std.Usize)
     (logical_shape src_mem_shape src_perm dst_mem_shape dst_perm
       src_logical_strides dst_logical_strides extents src_strides dst_strides : Slice Std.Usize)

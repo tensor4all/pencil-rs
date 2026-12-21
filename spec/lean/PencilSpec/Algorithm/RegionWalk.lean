@@ -557,11 +557,133 @@ end Tiles
 /-! ## Cache-oblivious 2D divide-and-conquer region transfers
 
 Production `copy_region_payload` (`transpose.rs:1200-1317`) and
-`copy_region_between` (`transpose.rs:1570-1654`) replace fixed strip tiling with
-recursive halving `copy_2d_oblivious`. Every recursive split partitions `[lo, hi)`
-disjointly and exhaustively, and every base-case visit `(r, c)` computes the exact
-same `(storage, payload)` or `(src_storage, dst_storage)` pair as `regionWalk`. -/
+`copy_region_between` (`transpose.rs:1571-1678`) replace fixed strip tiling with
+recursive halving `copy_2d_oblivious_with` (`RECURSION_BASE = 16`). Below we
+model the full recursive visitation order (`obliviousVisit`), prove it visits
+every `(r, c) ∈ [r0, r0 + dr) × [c0, c0 + dc)` exactly once (`obliviousVisit_perm`,
+`obliviousVisit_nodup`, `obliviousVisit_mem_iff`), and prove that every
+`Strided2d` construction in `copy_region_payload` and `copy_region_between`
+yields the exact `(storage, payload)` or `(src_storage, dst_storage)` offset
+pair of `payloadCopy` / `betweenCopy`. -/
 section Oblivious2D
+
+/-- Row-major coordinate list of the rectangle `[r0, r0 + dr) × [c0, c0 + dc)`. -/
+def rectCoords (r0 dr c0 dc : ℕ) : List (ℕ × ℕ) :=
+  (List.range dr).flatMap fun i => (List.range dc).map fun j => (r0 + i, c0 + j)
+
+/-- Exact recursive visitation order of `copy_2d_oblivious_with` (`RECURSION_BASE = 16`). -/
+def obliviousVisit (r0 dr c0 dc : ℕ) : List (ℕ × ℕ) :=
+  if dr ≤ 16 ∧ dc ≤ 16 then
+    rectCoords r0 dr c0 dc
+  else if dr ≥ dc then
+    let mid := dr / 2
+    obliviousVisit r0 mid c0 dc ++ obliviousVisit (r0 + mid) (dr - mid) c0 dc
+  else
+    let mid := dc / 2
+    obliviousVisit r0 dr c0 mid ++ obliviousVisit r0 dr (c0 + mid) (dc - mid)
+termination_by dr + dc
+decreasing_by all_goals omega
+
+/-- Exact `(src_offset, dst_offset)` formula evaluated for each `(r, c)` in the
+base case of `copy_2d_oblivious_with` for a `Strided2d` descriptor. -/
+def strided2dOffsets (srcBase dstBase srcColStride dstRowStride r c : ℕ) : ℕ × ℕ :=
+  (srcBase + r + c * srcColStride, dstBase + r * dstRowStride + c)
+
+theorem rectCoords_row_split (r0 dr1 dr2 c0 dc : ℕ) :
+    rectCoords r0 (dr1 + dr2) c0 dc =
+      rectCoords r0 dr1 c0 dc ++ rectCoords (r0 + dr1) dr2 c0 dc := by
+  unfold rectCoords
+  rw [List.range_add (n := dr1) (m := dr2), List.flatMap_append, List.flatMap_map]
+  simp only [← Nat.add_assoc]
+
+theorem rectCoords_col_split_perm (r0 dr c0 dc1 dc2 : ℕ) :
+    (rectCoords r0 dr c0 dc1 ++ rectCoords r0 dr (c0 + dc1) dc2).Perm
+      (rectCoords r0 dr c0 (dc1 + dc2)) := by
+  induction dr generalizing r0 with
+  | zero => simp [rectCoords]
+  | succ dr ih =>
+    have h1 := rectCoords_row_split r0 1 dr c0 dc1
+    have h2 := rectCoords_row_split r0 1 dr (c0 + dc1) dc2
+    have h3 := rectCoords_row_split r0 1 dr c0 (dc1 + dc2)
+    rw [Nat.add_comm 1 dr] at h1 h2 h3
+    rw [h1, h2, h3]
+    have hrow : rectCoords r0 1 c0 dc1 ++ rectCoords r0 1 (c0 + dc1) dc2 =
+        rectCoords r0 1 c0 (dc1 + dc2) := by
+      unfold rectCoords
+      simp only [List.range_one, List.flatMap_cons, List.flatMap_nil, List.append_nil,
+        Nat.add_zero, List.range_add (n := dc1) (m := dc2), List.map_append, List.map_map,
+        Function.comp_def, ← Nat.add_assoc]
+    have hswap :
+        ((rectCoords r0 1 c0 dc1 ++ rectCoords (r0 + 1) dr c0 dc1) ++
+          (rectCoords r0 1 (c0 + dc1) dc2 ++ rectCoords (r0 + 1) dr (c0 + dc1) dc2)).Perm
+          ((rectCoords r0 1 c0 dc1 ++ rectCoords r0 1 (c0 + dc1) dc2) ++
+            (rectCoords (r0 + 1) dr c0 dc1 ++ rectCoords (r0 + 1) dr (c0 + dc1) dc2)) := by
+      simp only [List.append_assoc]
+      refine List.Perm.append_left _ ?_
+      rw [← List.append_assoc (rectCoords (r0 + 1) dr c0 dc1),
+        ← List.append_assoc (rectCoords r0 1 (c0 + dc1) dc2)]
+      exact List.Perm.append_right _ List.perm_append_comm
+    rw [hrow] at hswap
+    exact hswap.trans (List.Perm.append_left _ (ih (r0 + 1)))
+
+/-- Full recursive completeness: `obliviousVisit` is a permutation of the
+row-major rectangle `[r0, r0 + dr) × [c0, c0 + dc)`. -/
+theorem obliviousVisit_perm (r0 dr c0 dc : ℕ) :
+    (obliviousVisit r0 dr c0 dc).Perm (rectCoords r0 dr c0 dc) := by
+  unfold obliviousVisit
+  split_ifs with hbase hge
+  · exact List.Perm.refl _
+  · have h1 := obliviousVisit_perm r0 (dr / 2) c0 dc
+    have h2 := obliviousVisit_perm (r0 + dr / 2) (dr - dr / 2) c0 dc
+    have hsum : dr / 2 + (dr - dr / 2) = dr := by omega
+    conv_rhs => rw [← hsum, rectCoords_row_split]
+    exact h1.append h2
+  · have h1 := obliviousVisit_perm r0 dr c0 (dc / 2)
+    have h2 := obliviousVisit_perm r0 dr (c0 + dc / 2) (dc - dc / 2)
+    have hsum : dc / 2 + (dc - dc / 2) = dc := by omega
+    conv_rhs => rw [← hsum]
+    exact (h1.append h2).trans (rectCoords_col_split_perm r0 dr c0 (dc / 2) (dc - dc / 2))
+termination_by dr + dc
+decreasing_by all_goals omega
+
+theorem rectCoords_mem_iff (r0 dr c0 dc r c : ℕ) :
+    (r, c) ∈ rectCoords r0 dr c0 dc ↔ r0 ≤ r ∧ r < r0 + dr ∧ c0 ≤ c ∧ c < c0 + dc := by
+  unfold rectCoords
+  simp only [List.mem_flatMap, List.mem_range, List.mem_map, Prod.mk.injEq]
+  constructor
+  · rintro ⟨i, hi, j, hj, rfl, rfl⟩
+    omega
+  · intro ⟨hr1, hr2, hc1, hc2⟩
+    exact ⟨r - r0, by omega, c - c0, by omega, by omega, by omega⟩
+
+theorem rectCoords_nodup (r0 dr c0 dc : ℕ) : (rectCoords r0 dr c0 dc).Nodup := by
+  induction dr generalizing r0 with
+  | zero => simp [rectCoords]
+  | succ dr ih =>
+    have hsplit := rectCoords_row_split r0 1 dr c0 dc
+    rw [Nat.add_comm 1 dr] at hsplit
+    rw [hsplit, List.nodup_append]
+    refine ⟨?_, ih (r0 + 1), ?_⟩
+    · unfold rectCoords
+      simp only [List.range_one, List.flatMap_cons, List.flatMap_nil, List.append_nil,
+        Nat.add_zero]
+      exact List.nodup_range.map (fun a b h => by
+        have := (Prod.mk.inj h).2; omega)
+    · intro p hp1 q hp2 heq
+      subst heq
+      rcases p with ⟨r, c⟩
+      rw [rectCoords_mem_iff] at hp1 hp2
+      omega
+
+/-- Every coordinate in `[r0, r0 + dr) × [c0, c0 + dc)` is visited by
+`obliviousVisit`, and no out-of-range coordinate is visited. -/
+theorem obliviousVisit_mem_iff (r0 dr c0 dc r c : ℕ) :
+    (r, c) ∈ obliviousVisit r0 dr c0 dc ↔ r0 ≤ r ∧ r < r0 + dr ∧ c0 ≤ c ∧ c < c0 + dc :=
+  (obliviousVisit_perm r0 dr c0 dc).mem_iff.trans (rectCoords_mem_iff r0 dr c0 dc r c)
+
+/-- `obliviousVisit` visits every coordinate at most once (no duplicate writes). -/
+theorem obliviousVisit_nodup (r0 dr c0 dc : ℕ) : (obliviousVisit r0 dr c0 dc).Nodup :=
+  (obliviousVisit_perm r0 dr c0 dc).nodup_iff.mpr (rectCoords_nodup r0 dr c0 dc)
 
 /-- Recursive halving at `mid = lo + (hi - lo) / 2` partitions a non-singleton
 range `[lo, hi)` into two strictly smaller, disjoint, exhaustive subranges. -/
@@ -735,6 +857,36 @@ theorem oblivious_between_3d_offsets {Ls Ld : Layout 3} {r : Region 3}
     simp only [srcOff, dstOff, hone.1, hone.2, Nat.mul_one]
   · rw [show (regionWalk Ls r).runStride = Ls.stride 0 from rfl,
       show (regionWalk Ld r).runStride = Ld.stride 0 from rfl, hsrc, hdst]
+
+/-- Exact verification of all four `Strided2d` constructions in 3D
+`copy_region_between` (`transpose.rs:1589-1658`) against `betweenCopy`. -/
+theorem oblivious_between_3d_strided2d_offsets {Ls Ld : Layout 3} {r : Region 3}
+    (hs : Preflight Ls r) (hd : Preflight Ld r)
+    {x y z : ℕ} (hx : x < r.ext 0) (hy : y < r.ext 1) (hz : z < r.ext 2) :
+    let p := z * r.ext 1 + y
+    (Ls.stride 0 = 1 → Ld.stride 1 = 1 →
+      strided2dOffsets (Ls.off r.lo + z * Ls.stride 2) (Ld.off r.lo + z * Ld.stride 2)
+        (Ls.stride 1) (Ld.stride 0) x y = betweenCopy (regionWalk Ls r) (regionWalk Ld r) p x) ∧
+    (Ld.stride 0 = 1 → Ls.stride 1 = 1 →
+      strided2dOffsets (Ls.off r.lo + z * Ls.stride 2) (Ld.off r.lo + z * Ld.stride 2)
+        (Ls.stride 0) (Ld.stride 1) y x = betweenCopy (regionWalk Ls r) (regionWalk Ld r) p x) ∧
+    (Ls.stride 0 = 1 → Ld.stride 2 = 1 →
+      strided2dOffsets (Ls.off r.lo + y * Ls.stride 1) (Ld.off r.lo + y * Ld.stride 1)
+        (Ls.stride 2) (Ld.stride 0) x z = betweenCopy (regionWalk Ls r) (regionWalk Ld r) p x) ∧
+    (Ld.stride 0 = 1 → Ls.stride 2 = 1 →
+      strided2dOffsets (Ls.off r.lo + y * Ls.stride 1) (Ld.off r.lo + y * Ld.stride 1)
+        (Ls.stride 0) (Ld.stride 2) z x = betweenCopy (regionWalk Ls r) (regionWalk Ld r) p x) := by
+  intro p
+  have hbase := oblivious_between_3d_offsets hs hd hx hy hz
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro hs0 hd1
+    rw [hbase]; simp only [strided2dOffsets, hs0, hd1, Nat.mul_one, Prod.mk.injEq]; omega
+  · intro hd0 hs1
+    rw [hbase]; simp only [strided2dOffsets, hd0, hs1, Nat.mul_one, Prod.mk.injEq]; omega
+  · intro hs0 hd2
+    rw [hbase]; simp only [strided2dOffsets, hs0, hd2, Nat.mul_one, Prod.mk.injEq]; omega
+  · intro hd0 hs2
+    rw [hbase]; simp only [strided2dOffsets, hd0, hs2, Nat.mul_one, Prod.mk.injEq]; omega
 
 end Oblivious2D
 

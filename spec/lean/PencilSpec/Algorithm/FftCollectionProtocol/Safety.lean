@@ -361,13 +361,29 @@ theorem invoke_not_rejected {j : Job n α} {x : Fin n → Member α} {ws : Fin n
   · generalize j.halt = halt
     cases halt <;> simp [Job.publish]
 
+/-- Collection entry acceptance (`entryError = none`) implies `specDescriptor s.calls = .agreed`,
+so every member job's `descriptorAgreed` flag is derived as `true` (not assumed). -/
+theorem executing_descriptorAgreed {b0 b : CBatch n m α} {k : ℕ}
+    (inv : Inv s (.executing b0 b k)) (i : Fin m) :
+    (s.job i).descriptorAgreed = true := by
+  have he := inv.1.1
+  cases hdesc : specDescriptor s.calls with
+  | agreed => simp [Setup.job, hdesc]
+  | mismatch =>
+    simp only [entryError, Setup.spec, hdesc] at he
+    split_ifs at he
+  | preparationError =>
+    simp only [entryError, Setup.spec, hdesc] at he
+    split_ifs at he
+
 /-- In a reachable execution step every member passed preflight and the collection
-already agreed the plan descriptor, while `begin_run` performs no heap allocation;
-therefore member `k`'s inner checked call never rejects. -/
+already agreed the plan descriptor (`executing_descriptorAgreed`), while `begin_run`
+performs no heap allocation; therefore member `k`'s inner checked call never rejects. -/
 theorem executing_invoke_not_rejected {b0 b : CBatch n m α} {k : ℕ} (h : k < m)
     (reach : (system s).Reachable (.executing b0 b k)) (errors : Fin n → Error) :
     (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work ≠ .rejected errors :=
-  invoke_not_rejected rfl (executing_passed s h (reachable_inv s reach)) errors
+  invoke_not_rejected (executing_descriptorAgreed s (reachable_inv s reach) ⟨k, h⟩)
+    (executing_passed s h (reachable_inv s reach)) errors
 
 /-- An internal step stutters; a labelled step is that specification step. -/
 def Simulates : Label n m → CollectionState n m α → CollectionState n m α → Prop

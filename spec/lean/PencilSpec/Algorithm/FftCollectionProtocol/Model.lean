@@ -171,6 +171,10 @@ def standaloneHeader (c : RankCall) : StandaloneHeader :=
 
 def run (c : RankCall) (plan : ℕ) : Run := ⟨plan, c.dir, c.inPlace, c.desc.method, c.overlap⟩
 
+/-- `run.validate` as evaluated locally by rank `c` inside `begin_run`. -/
+def validateErr (c : RankCall) : Option Error :=
+  if overlapUnsupported c.inPlace c.overlap c.desc.method then some .unsupported else none
+
 /-- `usize` counts and the const generics `N` and `M` fit in a `u64`. -/
 def Bounded (c : RankCall) : Prop :=
   c.sources < 2 ^ 64 ∧ c.destinations < 2 ^ 64 ∧ c.desc.shape.length < 2 ^ 64 ∧
@@ -400,6 +404,19 @@ theorem fusedDescriptorAndPreflight_spec [NeZero n] {len : ℕ} (hlen : 0 < len)
           univ.sup' univ_nonempty fun q => word q i)) :=
       fun h => hdesc (hdescIff.mp h)
     rw [ite_eq_left hbad, ite_eq_left hdesc]
+
+/-- One-line mutation of `fusedDescriptorAndPreflight` that omits the chunked
+descriptor-word comparison (`prefixOk ∧ tailOk`) and proceeds directly to
+`validateErr` and the fused preflight flag. -/
+def fusedDescriptorAndPreflightNoDescCheck [NeZero n] {len : ℕ} (_hlen : 0 < len)
+    (_word : Fin n → Fin len → ℕ) (validateErr : Fin n → Option Error)
+    (preflightErr : Fin n → Option Error) (r : Fin n) : Option Error :=
+  let localErr (q : Fin n) : Option Error :=
+    if (validateErr q).isNone then preflightErr q else none
+  let reducedFlag : ℕ := univ.sup' univ_nonempty fun q => indicator (localErr q).isSome
+  match validateErr r with
+  | some e => some e
+  | none => if reducedFlag ≠ 0 then some ((localErr r).getD .otherPreflight) else none
 
 /-- `begin` then `begin_collection`'s `run.validate` (`collections.rs:72-108`,
 `unified/collections.rs:41-59`), as seen by rank `r`. `agree_execution_descriptor_ref`
@@ -1436,7 +1453,7 @@ theorem invoke_withEntry_checkedStandaloneCall [NeZero n] (j : Job n α)
   let reply := job.invoke x ws
   let states := reply.postStates x ws
   have entryBridge := standaloneEntryAt_eq_standaloneEntryError calls single bounded
-  have descriptorReadyEq : job.descriptorAgreed =
+  have descriptorAgreedEq : job.descriptorAgreed =
       decide (standaloneEntryError (fun r => (calls r).standaloneHeader)
         (specDescriptor calls) = none) := by
     simp [job, Job.withEntry, entryBridge]
@@ -1466,7 +1483,7 @@ theorem invoke_withEntry_checkedStandaloneCall [NeZero n] (j : Job n α)
           (decide (standaloneEntryError (fun r => (calls r).standaloneHeader)
             (specDescriptor calls) = none)) reply.toStandalone x states.1
           (fun r => (ws r).abs) states.2 := by
-        simpa only [reply, states, descriptorReadyEq] using runChecked
+        simpa only [reply, states, descriptorAgreedEq] using runChecked
       simpa only [reply, states] using runChecked'
   refine ⟨?_, ?_⟩
   · simpa [job, reply, states] using callChecked
@@ -1475,6 +1492,133 @@ theorem invoke_withEntry_checkedStandaloneCall [NeZero n] (j : Job n α)
     calc
       (calls r).run j.run.plan = (calls 0).run j.run.plan := runAgreement
       _ = job.run := rfl
+
+/-- Direct bridge from `fusedDescriptorAndPreflight` over the actual
+`RankCall.desc.words` to `(Job.withEntry j calls).invoke`, proving
+`validateAgreed` from `planWords` + descriptor agreement and showing exact
+equivalence of preflight acceptance and per-rank rejection outcomes. -/
+theorem fusedDescriptorAndPreflight_eq_withEntry_invoke [NeZero n]
+    (j : Job n α) (calls : Fin n → RankCall) (x : Fin n → Member α) (ws : Fin n → Ws)
+    (single : (calls 0).collection = false)
+    (bounded : ∀ r, (calls r).desc.shape.length < 2 ^ 64 ∧
+      (calls r).desc.grid.length < 2 ^ 64 ∧ (calls r).desc.words.length < 2 ^ 64)
+    (wellFormed : ∀ r, (calls r).WellFormed)
+    (plan : Agreed fun r => (calls r).planWords)
+    (hnonempty : 0 < (calls 0).desc.words.length)
+    (hwordBound : ∀ q (i : Fin (calls 0).desc.words.length),
+      (calls q).desc.words[i.val]'(by
+        have hEq : (calls q).desc.words.length = (calls 0).desc.words.length :=
+          congrArg StandaloneHeader.descriptorLen
+            (standalonePlanWords_agree_headers calls bounded plan q)
+        rw [hEq]; exact i.isLt) < 2 ^ 64)
+    (hstatic : (Job.withEntry j calls).static = false) :
+    let j' := Job.withEntry j calls
+    let word : Fin n → Fin (calls 0).desc.words.length → ℕ := fun q i =>
+      (calls q).desc.words[i.val]'(by
+        have hEq : (calls q).desc.words.length = (calls 0).desc.words.length :=
+          congrArg StandaloneHeader.descriptorLen
+            (standalonePlanWords_agree_headers calls bounded plan q)
+        rw [hEq]; exact i.isLt)
+    let out := fusedDescriptorAndPreflight hnonempty word
+      (fun q => (calls q).validateErr) (fun q => j'.pre x ws q)
+    (∀ r, out r = none ↔ ∀ errs, j'.invoke x ws ≠ .rejected errs) ∧
+    (∀ r e, out r = some e ↔ ∃ errs, j'.invoke x ws = .rejected errs ∧ errs r = e) := by
+  intro j' word out
+  have hlen : ∀ q, (calls q).desc.words.length = (calls 0).desc.words.length := fun q =>
+    congrArg StandaloneHeader.descriptorLen
+      (standalonePlanWords_agree_headers calls bounded plan q)
+  have hwordEq_iff : (∀ q, word q = word 0) ↔ DescriptorAgrees calls := by
+    constructor
+    · intro h q
+      apply List.ext_getElem (hlen q)
+      intro i hi1 hi2
+      exact congrFun (h q) ⟨i, hi2⟩
+    · intro h q
+      funext i
+      have hq := h q
+      simp [word, hq]
+  have hvalAgreed : (∀ q, word q = word 0) →
+      ∀ q, (calls q).validateErr = (calls 0).validateErr := by
+    intro hw q
+    have hdesc : DescriptorAgrees calls := hwordEq_iff.mp hw
+    have hentered : standaloneEntryAt calls = none := by
+      simp [standaloneEntryAt, single, plan, hdesc]
+    have hrun := standaloneEntryAt_fixes_run calls j.run.plan single bounded wellFormed hentered q
+    have hip : (calls q).inPlace = (calls 0).inPlace := congrArg Run.inPlace hrun
+    have hov : (calls q).overlap = (calls 0).overlap := congrArg Run.overlap hrun
+    have hmeth : (calls q).desc.method = (calls 0).desc.method := congrArg Run.method hrun
+    simp [RankCall.validateErr, hip, hov, hmeth]
+  have hspec (r : Fin n) : out r =
+      if ¬ ∀ q, word q = word 0 then some .otherPreflight
+      else match (calls r).validateErr with
+        | some e => some e
+        | none =>
+          if ∀ q, j'.pre x ws q = none then none
+          else some ((j'.pre x ws r).getD .otherPreflight) :=
+    fusedDescriptorAndPreflight_spec hnonempty word hwordBound
+      (fun q => (calls q).validateErr) hvalAgreed (fun q => j'.pre x ws q) r
+  have hnotRej (hagr : j'.descriptorAgreed = true) (hpre : ∀ q, j'.pre x ws q = none) :
+      ∀ errs, j'.invoke x ws ≠ .rejected errs := by
+    intro errs
+    unfold Job.invoke
+    simp only [hagr, hpre, Bool.true_eq_false, and_false, ↓reduceIte]
+    cases j'.ipPanic with
+    | some o => simp
+    | none =>
+      generalize j'.halt = h
+      cases h <;> simp [Job.publish]
+  by_cases hdesc : DescriptorAgrees calls
+  · have hw : ∀ q, word q = word 0 := hwordEq_iff.mpr hdesc
+    have hentered : standaloneEntryAt calls = none := by
+      simp [standaloneEntryAt, single, plan, hdesc]
+    have hagr : j'.descriptorAgreed = true := by simp [j', Job.withEntry, hentered]
+    cases hov : overlapUnsupported (calls 0).inPlace (calls 0).overlap (calls 0).desc.method with
+    | true =>
+      have hout (r : Fin n) : out r = some .unsupported := by
+        rw [hspec r, ite_eq_right (not_not.mpr hw), hvalAgreed hw r]
+        simp [RankCall.validateErr, hov]
+      have hpreUnsup (q : Fin n) : j'.pre x ws q = some .unsupported := by
+        have hst : (j'.run.inPlace && !(j'.kind == .sameType)) = false := hstatic
+        have hov' : overlapUnsupported j'.run.inPlace j'.run.overlap j'.run.method = true := hov
+        unfold Job.pre resourceError
+        simp [hst, hov']
+      have hinv : j'.invoke x ws = .rejected (fun _ => .unsupported) := by
+        unfold Job.invoke
+        simp [hagr, hpreUnsup]
+      refine ⟨fun r => ?_, fun r e => ?_⟩
+      · simp [hout r, hinv]
+      · simp [hout r, hinv]
+    | false =>
+      have hvalNone (r : Fin n) : (calls r).validateErr = none := by
+        rw [hvalAgreed hw r]
+        simp [RankCall.validateErr, hov]
+      by_cases hpre : ∀ q, j'.pre x ws q = none
+      · have hout (r : Fin n) : out r = none := by
+          rw [hspec r, ite_eq_right (not_not.mpr hw), hvalNone r, ite_eq_left hpre]
+        refine ⟨fun r => ?_, fun r e => ?_⟩
+        · simp [hout r, hnotRej hagr hpre]
+        · simp [hout r, hnotRej hagr hpre]
+      · have hout (r : Fin n) : out r = some ((j'.pre x ws r).getD .otherPreflight) := by
+          rw [hspec r, ite_eq_right (not_not.mpr hw), hvalNone r, ite_eq_right hpre]
+        have hinv : j'.invoke x ws = .rejected (fun q => (j'.pre x ws q).getD .otherPreflight) := by
+          unfold Job.invoke
+          simp [hagr, hpre]
+        refine ⟨fun r => ?_, fun r e => ?_⟩
+        · simp [hout r, hinv]
+        · simp [hout r, hinv, eq_comm]
+  · have hnw : ¬ ∀ q, word q = word 0 := fun h => hdesc (hwordEq_iff.mp h)
+    have hbad : standaloneEntryAt calls = some .otherPreflight := by
+      simp [standaloneEntryAt, single, plan, hdesc]
+    have hagr : j'.descriptorAgreed = false := by simp [j', Job.withEntry, hbad]
+    have hst : j'.static = false := hstatic
+    have hout (r : Fin n) : out r = some .otherPreflight := by
+      rw [hspec r, ite_eq_left hnw]
+    have hinv : j'.invoke x ws = .rejected (fun _ => .otherPreflight) := by
+      unfold Job.invoke
+      simp [hst, hagr]
+    refine ⟨fun r => ?_, fun r e => ?_⟩
+    · simp [hout r, hinv]
+    · simp [hout r, hinv]
 
 /-! ## The standalone call sequence -/
 
@@ -1563,18 +1707,18 @@ def spec : Collection n m α where
   expected := s.expected
 
 /-- Member `k` runs the checked single call with the collection's shared workspace.
-Its descriptor was already agreed at collection entry and `begin_run` performs no
-heap allocation, so `descriptorAgreed = true`. -/
+Its `descriptorAgreed` flag is derived from `specDescriptor s.calls` (proved
+`true` from collection entry acceptance in `Safety.executing_descriptorAgreed`). -/
 def job (k : Fin m) : Job n α :=
   ⟨s.run, s.kind k, s.transitions, fun r => s.checks r k, s.faults k, fun r => s.expected r k,
-    true⟩
+    decide (specDescriptor s.calls = .agreed)⟩
 
 def pre (b : CBatch n m α) (r : Fin n) (i : Fin m) : Option Error :=
   (s.job i).pre (b.column i) b.work r
 
 end Setup
 
-/-- `member_result` (`collections.rs:105-118`): one MIN over the local outcome. A
+/-- `member_result` (`collections.rs:110-123`): one MIN over the local outcome. A
 rank that succeeded reports its peer's failure. -/
 def memberResult (index : ℕ) (preflight : Bool) (results : Fin n → Option Error) :
     Option (Fin n → CollectionError) :=

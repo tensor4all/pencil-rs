@@ -692,14 +692,15 @@ theorem w_standalone_descriptor_preempts_resource :
   PencilSpec.Algorithm.FftCollectionProtocol.Mutations.w_standalone_descriptor_preempts_resource
 
 theorem m_fused_without_descriptor_check :
-    standaloneEntryAt (standaloneInverseCalls true false) = some .otherPreflight ∧
+    (∀ r, standaloneInverseFused r = some .otherPreflight) ∧
     (inverseJob true false).invoke (fun _ => member) (fun _ => wrongOwnerWs) =
       .rejected (fun _ => .otherPreflight) ∧
+    (∀ r, standaloneInverseFusedNoDesc r = some .unsupported) ∧
     ¬ CheckedStandaloneCall standaloneWireEncode
         (fun r => (standaloneInverseCalls true false r).standaloneHeader)
         (specDescriptor (standaloneInverseCalls true false))
         (inverseJob true false).run .sameType (inverseJob true false).expected (fun _ => none)
-        (.preflightRejected fun _ => .unsupported)
+        (.preflightRejected fun r => (standaloneInverseFusedNoDesc r).getD .otherPreflight)
         (fun _ => member) (fun _ => member) (fun _ => wrongOwnerWs.abs) (fun _ => wrongOwnerWs.abs) :=
   PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_fused_without_descriptor_check
 

@@ -33,9 +33,10 @@ offset and writes every destination slot exactly once.
   `localTransposeAt`, which writes every destination slot once
   (`localDstIndex_bijective`) and preserves values (`localTranspose_value`).
   `fuseAxes` preserves the exact multiset/bijection of `(Ls.off g, Ld.off g)`
-  pairs (`fuseAxes_offset_pairs_eq`), guarantees `dstStride = 1` on axis `0`
-  (`fuseAxes_head_dstStride_one`), and guarantees a unique source unit-stride
-  axis whenever the fused plan is non-empty (`fuseAxes_exists_srcStride_one`).
+  pairs (`fuseAxes_offsetPairs_eq`), guarantees `dstStride = 1` on axis `0`
+  (`fuseAxes_head_dstStride_one`), and guarantees the existence of a source
+  unit-stride axis whenever the fused plan is non-empty
+  (`fuseAxes_exists_srcStride_one`).
 
 This module knows nothing about any Rust crate, MPI, or FFT backend.
 -/
@@ -1399,8 +1400,8 @@ theorem fuseAxes_head_dstStride_one {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox
   simpa [hEq] using hhead
 
 /-- Whenever the fused plan is non-empty, some fused axis has `srcStride = 1`.
-This formally proves that the fallback `copy_odometer` branch in
-`LocalTransposePlan` is unreachable for every valid non-empty layout. -/
+This formally justifies `LocalTransposePlan`'s `unreachable!` on
+`src_unit_axis = None` for every valid non-empty dense layout. -/
 theorem fuseAxes_exists_srcStride_one {N : ℕ} (Ls Ld : Layout N)
     (hpos : 0 < Ls.localLen) (hne : fuseAxes Ls Ld ≠ []) :
     ∃ a ∈ fuseAxes Ls Ld, a.srcStride = 1 := by

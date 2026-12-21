@@ -11,8 +11,10 @@ open PencilSpec.Algorithm.FftCollectionProtocol.Model PencilSpec.Algorithm.FftCo
 
 /-! ## Fixtures -/
 
+/-- Representative abstract descriptor fixture (`scalarWidth = 8` for `f64`,
+abstract revision tag `0`). -/
 def desc (method : Method) : DescriptorFields :=
-  ⟨[4, 4], [2], [], 16, [1, 1], (1, 1), 0, 0, 0, method, false, [0, 0, 0], 0⟩
+  ⟨[4, 4], [2], [], 8, [1, 1], (1, 1), 0, 0, 0, method, false, [0, 0, 0], 0⟩
 
 def call (ip ov : Bool) (method : Method) : RankCall :=
   ⟨true, .forward, ip, false, ov, 1, 2, 2, desc method⟩
@@ -398,21 +400,62 @@ theorem w_standalone_descriptor_preempts_resource :
       .rejected fun _ => .invalidCarrierState :=
   ⟨idle_reachable _ rfl, rfl, invoke_contract _ _ _ (fun _ => .inl rfl) (fun _ => rfl), rfl, rfl, rfl⟩
 
-/-- Omitting the descriptor-word check in `agree_execution_descriptor_and_preflight`
-lets `run.validate` (`unsupported`) leak ahead of `CollectiveDescriptorMismatch`
-(`otherPreflight`) on mismatched descriptors, which `CheckedStandaloneCall`
-rejects. -/
+/-- Non-emptiness proof for the descriptor word list of `standaloneInverseCalls true false`. -/
+theorem standaloneInverseWordLen : 0 < (standaloneInverseCalls true false 0).desc.words.length := by
+  decide
+
+/-- Actual descriptor words of `standaloneInverseCalls true false` indexed by `Fin len`. -/
+def standaloneInverseWords (q : Fin 2)
+    (i : Fin (standaloneInverseCalls true false 0).desc.words.length) : ℕ :=
+  (standaloneInverseCalls true false q).desc.words[i.val]'(by fin_cases q <;> exact i.isLt)
+
+/-- Real `fusedDescriptorAndPreflight` evaluated on `standaloneInverseCalls true false`. -/
+def standaloneInverseFused (r : Fin 2) : Option Error :=
+  fusedDescriptorAndPreflight standaloneInverseWordLen standaloneInverseWords
+    (fun q => (standaloneInverseCalls true false q).validateErr)
+    (fun q => (inverseJob true false).pre (fun _ => member) (fun _ => wrongOwnerWs) q) r
+
+/-- One-line mutation `fusedDescriptorAndPreflightNoDescCheck` evaluated on the exact
+same `standaloneInverseCalls true false` descriptor words and preflight inputs. -/
+def standaloneInverseFusedNoDesc (r : Fin 2) : Option Error :=
+  fusedDescriptorAndPreflightNoDescCheck standaloneInverseWordLen standaloneInverseWords
+    (fun q => (standaloneInverseCalls true false q).validateErr)
+    (fun q => (inverseJob true false).pre (fun _ => member) (fun _ => wrongOwnerWs) q) r
+
+/-- Omitting the descriptor-word check in `fusedDescriptorAndPreflight`
+(`fusedDescriptorAndPreflightNoDescCheck`) actually produces `some .unsupported`
+on `standaloneInverseCalls true false` (while real `fusedDescriptorAndPreflight`
+and `(inverseJob true false).invoke` produce `otherPreflight`), and
+`CheckedStandaloneCall` rejects that mutated outcome. -/
 theorem m_fused_without_descriptor_check :
-    standaloneEntryAt (standaloneInverseCalls true false) = some .otherPreflight ∧
+    (∀ r, standaloneInverseFused r = some .otherPreflight) ∧
     (inverseJob true false).invoke (fun _ => member) (fun _ => wrongOwnerWs) =
       .rejected (fun _ => .otherPreflight) ∧
+    (∀ r, standaloneInverseFusedNoDesc r = some .unsupported) ∧
     ¬ CheckedStandaloneCall standaloneWireEncode
         (fun r => (standaloneInverseCalls true false r).standaloneHeader)
         (specDescriptor (standaloneInverseCalls true false))
         (inverseJob true false).run .sameType (inverseJob true false).expected (fun _ => none)
-        (.preflightRejected fun _ => .unsupported)
+        (.preflightRejected fun r => (standaloneInverseFusedNoDesc r).getD .otherPreflight)
         (fun _ => member) (fun _ => member) (fun _ => wrongOwnerWs.abs) (fun _ => wrongOwnerWs.abs) := by
-  refine ⟨by decide, rfl, fun h => ?_⟩
+  have hreal : ∀ r, standaloneInverseFused r = some .otherPreflight := by
+    intro r
+    have hplan : Agreed fun q => (standaloneInverseCalls true false q).planWords := by
+      refine (agreed_iff _ fun s => (standaloneInverseCalls true false s).planWords_lt).2 fun q => ?_
+      fin_cases q <;> rfl
+    have hbridge := fusedDescriptorAndPreflight_eq_withEntry_invoke
+      { single true true .sameType quiet with run := ⟨0, .inverse, true, .pointToPoint, true⟩ }
+      (standaloneInverseCalls true false) (fun _ => member) (fun _ => wrongOwnerWs)
+      rfl (fun q => by fin_cases q <;> decide) (fun q => by fin_cases q <;> rfl)
+      hplan standaloneInverseWordLen
+      (fun q i => by
+        fin_cases q <;> fin_cases i <;>
+          simp [standaloneInverseCalls, desc, DescriptorFields.words, methodWord]) rfl
+    exact (hbridge.2 r .otherPreflight).2 ⟨fun _ => .otherPreflight, rfl, rfl⟩
+  have hmut : ∀ r, standaloneInverseFusedNoDesc r = some .unsupported := by
+    intro r
+    fin_cases r <;> decide
+  refine ⟨hreal, rfl, hmut, fun h => ?_⟩
   have hrun := h.2.2.2.2
   have hspec : standaloneEntryError
       (fun r => (standaloneInverseCalls true false r).standaloneHeader)
@@ -425,6 +468,7 @@ theorem m_fused_without_descriptor_check :
     decide
   rw [hpre] at hrun
   have h0 := congrFun hrun.1 0
+  rw [hmut 0] at h0
   cases h0
 
 end PencilSpec.Algorithm.FftCollectionProtocol.Mutations

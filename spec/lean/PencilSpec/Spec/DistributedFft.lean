@@ -940,7 +940,8 @@ def FailedMember (run : Run) (kind : Execution) (expected : α) (index : ℕ)
 /-- A member fails before its transaction starts, in place or out of place,
 with its own preflight error and the member and workspace unchanged. In a
 `Prepared` batch that error is `otherPreflight` (`prepared_member_preflightErr`),
-as for a failed descriptor re-agreement in Rust's inner `begin_run`. -/
+retained as a conservative Spec over-approximation (Rust's allocation-free inner
+`begin_run` never fails descriptor re-agreement once collection entry succeeds). -/
 def PreTransactionFailure (run : Run) (kind : Execution) (expected : α) (index : ℕ)
     (x y : Member α) (ws next : Workspace) (error : CollectionError) : Prop :=
   ∃ e, error = .member index e ∧ RunContract run kind expected (.preflightErr e) x y ws next
