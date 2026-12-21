@@ -916,7 +916,6 @@ fn check_stage(a: Fold, a_len: usize, b: Fold, b_len: usize) -> Result<(), MpiFf
     Ok(())
 }
 
-/// Runs one folded stage out of place on the plan's local backend.
 /// Runs one folded stage from `source` into `destination` on the plan's local
 /// backend by copying into `destination` and running the warmed in-place kernel.
 fn stage_into<R: FftReal, const N: usize, const M: usize>(
@@ -935,7 +934,7 @@ where
         return Ok(());
     }
     destination.copy_from_slice(source);
-    stage_in_place(exec, stage, direction, norm, destination)
+    run_stage_in_place(exec, stage, direction, norm, destination)
 }
 
 /// Runs one folded stage in place on the plan's local backend.
@@ -953,6 +952,19 @@ where
     if stage.fold.is_empty() {
         return Ok(());
     }
+    run_stage_in_place(exec, stage, direction, norm, data)
+}
+
+fn run_stage_in_place<R: FftReal, const N: usize, const M: usize>(
+    exec: &LocalExec,
+    stage: &UnifiedStage<N, M>,
+    direction: RunDirection,
+    norm: FftNorm,
+    data: &mut [Complex<R>],
+) -> Result<(), MpiFftError>
+where
+    Complex<R>: TensorScalar,
+{
     let options = stage_options(norm);
     let view = TypedTensorViewMut::from_slice(stage.fold.dims, stage.fold.strides()?, 0, data)
         .map_err(map_backend)?;

@@ -1503,6 +1503,7 @@ fn copy_region_between<T: Copy, const N: usize>(
     }
     debug_assert_eq!(source_walk.outer_len, destination_walk.outer_len);
     debug_assert_eq!(source_walk.run_len, destination_walk.run_len);
+    debug_assert_eq!(source_walk.extent, destination_walk.extent);
     const TILE: usize = 32;
     if N == 3 {
         let nx = source_walk.run_len;

@@ -353,8 +353,8 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
     ///
     /// This operation is process-local and noncollective: it does not
     /// communicate with or require any other MPI rank. A panic from `T::clone`
-    /// leaves `source` unchanged, but may leave the separate destination
-    /// partially written.
+    /// or `T::clone_from` leaves `source` unchanged, but may leave the separate
+    /// destination partially written.
     pub fn execute_views<T: Clone>(
         &self,
         source: PencilArrayView<'_, T, N, M>,
