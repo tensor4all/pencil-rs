@@ -22,7 +22,7 @@ use thiserror::Error;
 
 use super::{
     DistributedLayout, FftError, StageTransition, TransformTiming, Transition, TransposeMethod,
-    agree_execution_descriptor_ref, agree_plan_header, agree_result, build_route_ordered,
+    agree_execution_descriptor_and_preflight, agree_plan_header, agree_result, build_route_ordered,
     build_transitions, collective_descriptor, execute_transition_timed, initialized_vec,
     pencil_column, record_fft_timing, registered_pencils, zero_complex,
 };
@@ -1612,13 +1612,13 @@ fn begin_run<const N: usize, const M: usize>(
     run: MpiFftRunOptions,
     preflight: impl FnOnce() -> Result<(), MpiFftError>,
 ) -> Result<(), MpiFftError> {
-    agree_execution_descriptor_ref::<N, M>(
+    agree_execution_descriptor_and_preflight::<MpiFftError, N, M>(
         communicator,
         run.operation_word(direction.operation(in_place)),
         &core.descriptor,
-    )?;
-    run.validate(in_place, core.layout.transpose_method)?;
-    agree_result(communicator, preflight())
+        || run.validate(in_place, core.layout.transpose_method),
+        preflight,
+    )
 }
 
 /// Collects the first local stage failure while every collective step still runs.

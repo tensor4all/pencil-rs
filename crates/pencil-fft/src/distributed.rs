@@ -703,13 +703,107 @@ fn agree_plan_header<const N: usize, const M: usize>(
     Ok(())
 }
 
+const WORD_CHUNK: usize = 64;
+
+fn agree_descriptor_chunks<C: CommunicatorCollectives>(comm: &C, words: &[u64]) -> bool {
+    let mut equal = true;
+    for chunk in words.chunks(WORD_CHUNK) {
+        let len = chunk.len();
+        let mut paired = [0u64; 2 * WORD_CHUNK];
+        let mut reduced = [0u64; 2 * WORD_CHUNK];
+        let (top, bottom) = paired[..2 * len].split_at_mut(len);
+        top.copy_from_slice(chunk);
+        for (destination, &value) in bottom.iter_mut().zip(chunk.iter()) {
+            *destination = !value;
+        }
+        comm.all_reduce_into(
+            &paired[..2 * len],
+            &mut reduced[..2 * len],
+            SystemOperation::max(),
+        );
+        let (maximum, complemented_minimum) = reduced[..2 * len].split_at(len);
+        equal &= maximum
+            .iter()
+            .zip(complemented_minimum)
+            .all(|(&maximum, &complemented_minimum)| maximum == !complemented_minimum);
+    }
+    equal
+}
+
 fn agree_execution_descriptor_ref<const N: usize, const M: usize>(
     communicator: &mpi::topology::CartesianCommunicator,
     operation: u64,
     descriptor: &[u64],
 ) -> Result<(), FftError> {
     agree_plan_header::<N, M>(communicator, operation, Some(descriptor.len()))?;
-    collective_descriptor_ref(communicator, Some(descriptor), Some(descriptor.len()))
+    if !agree_descriptor_chunks(communicator, descriptor) {
+        return Err(FftError::CollectiveDescriptorMismatch);
+    }
+    Ok(())
+}
+
+/// Agrees the execution descriptor, validates run options, and agrees local
+/// preflight while fusing the final descriptor chunk and preflight failure bit
+/// into one stack-allocated MAX all-reduce.
+///
+/// Precedence is unchanged: descriptor mismatch wins over option validation,
+/// which wins over local/peer preflight errors.
+fn agree_execution_descriptor_and_preflight<E, const N: usize, const M: usize>(
+    communicator: &mpi::topology::CartesianCommunicator,
+    operation: u64,
+    descriptor: &[u64],
+    validate: impl FnOnce() -> Result<(), E>,
+    preflight: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E>
+where
+    E: From<FftError>,
+{
+    agree_plan_header::<N, M>(communicator, operation, Some(descriptor.len()))?;
+    if descriptor.is_empty() {
+        validate()?;
+        return agree_result(communicator, preflight());
+    }
+    let prefix = (descriptor.len() - 1) / WORD_CHUNK * WORD_CHUNK;
+    let prefix_equal = agree_descriptor_chunks(communicator, &descriptor[..prefix]);
+    let tail = &descriptor[prefix..];
+    let tail_len = tail.len();
+
+    let validated = validate();
+    let local = if validated.is_ok() {
+        preflight()
+    } else {
+        Ok(())
+    };
+    let count = 2 * tail_len + 1;
+    let mut wire = [0u64; 2 * WORD_CHUNK + 1];
+    let mut reduced = [0u64; 2 * WORD_CHUNK + 1];
+    wire[0] = u64::from(local.is_err());
+    let (top, bottom) = wire[1..count].split_at_mut(tail_len);
+    top.copy_from_slice(tail);
+    for (destination, &value) in bottom.iter_mut().zip(tail.iter()) {
+        *destination = !value;
+    }
+    communicator.all_reduce_into(
+        &wire[..count],
+        &mut reduced[..count],
+        SystemOperation::max(),
+    );
+    let (maximum, complemented_minimum) = reduced[1..count].split_at(tail_len);
+    if !prefix_equal
+        || maximum
+            .iter()
+            .zip(complemented_minimum)
+            .any(|(&max_word, &comp_min)| max_word != !comp_min)
+    {
+        return Err(E::from(FftError::CollectiveDescriptorMismatch));
+    }
+    validated?;
+    if reduced[0] != 0 {
+        return Err(local
+            .err()
+            .unwrap_or_else(|| E::from(FftError::CollectivePreconditionFailed)));
+    }
+    Ok(())
 }
 
 fn collective_valid<C: CommunicatorCollectives>(comm: &C, valid: bool) -> bool {
