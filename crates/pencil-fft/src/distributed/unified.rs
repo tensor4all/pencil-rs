@@ -18,7 +18,7 @@ use tenferro_fft::{FftExecutor, FftNorm, FftOptions, FftnOptions, R2rNorm};
 #[cfg(feature = "fftw")]
 use tenferro_fft::{Fftw, FftwPlanning};
 use tenferro_tensor::{
-    Dest, ErrorKind, TensorScalar, TypedTensorView, TypedTensorViewMut, TypedTensorWrite,
+    ErrorKind, TensorScalar, TypedTensorViewMut, TypedTensorWrite,
 };
 use thiserror::Error;
 
@@ -919,6 +919,8 @@ fn check_stage(a: Fold, a_len: usize, b: Fold, b_len: usize) -> Result<(), MpiFf
 }
 
 /// Runs one folded stage out of place on the plan's local backend.
+/// Runs one folded stage from `source` into `destination` on the plan's local
+/// backend by copying into `destination` and running the warmed in-place kernel.
 fn stage_into<R: FftReal, const N: usize, const M: usize>(
     exec: &LocalExec,
     stage: &UnifiedStage<N, M>,
@@ -934,18 +936,8 @@ where
     if stage.fold.is_empty() {
         return Ok(());
     }
-    let options = stage_options(norm);
-    let view = TypedTensorView::from_slice(stage.fold.dims, stage.fold.strides()?, 0, source)
-        .map_err(map_backend)?;
-    let target =
-        TypedTensorViewMut::from_slice(stage.fold.dims, stage.fold.strides()?, 0, destination)
-            .map_err(map_backend)?;
-    let write = Dest::overwrite(TypedTensorWrite::from_view(target).into_tensor_write());
-    exec.with(|executor, engine| match direction {
-        RunDirection::Forward => executor.fft_into(&view, &options, engine, write),
-        RunDirection::Inverse => executor.ifft_into(&view, &options, engine, write),
-    })
-    .map_err(map_backend)
+    destination.copy_from_slice(source);
+    stage_in_place(exec, stage, direction, norm, destination)
 }
 
 /// Runs one folded stage in place on the plan's local backend.
@@ -999,32 +991,12 @@ where
         return Ok(Vec::new());
     }
     let mut buffer = initialized_vec(required, zero_complex::<R>())?;
-    let mut destination = initialized_vec(required, zero_complex::<R>())?;
     for direction in [RunDirection::Forward, RunDirection::Inverse] {
         for (index, stage) in stages.iter().enumerate() {
             if boundary != Some(index) {
                 let len = stage.fold.len()?;
                 stage_in_place(exec, stage, direction, norm, &mut buffer[..len])?;
             }
-        }
-    }
-    // The last stage (when it is not the real boundary) is the only complex
-    // `_into` call: forward writes the destination, and inverse reads the
-    // caller's input. Both use this stage's fold and options.
-    if let Some(last) = stages.len().checked_sub(1)
-        && boundary != Some(last)
-    {
-        let stage = &stages[last];
-        let len = stage.fold.len()?;
-        for direction in [RunDirection::Forward, RunDirection::Inverse] {
-            stage_into(
-                exec,
-                stage,
-                direction,
-                norm,
-                &buffer[..len],
-                &mut destination[..len],
-            )?;
         }
     }
     Ok(buffer)
