@@ -23,8 +23,9 @@ use thiserror::Error;
 use super::{
     DistributedLayout, FftError, StageTransition, TransformTiming, Transition, TransposeMethod,
     agree_execution_descriptor_and_preflight, agree_plan_header, agree_result, build_route_ordered,
-    build_transitions, collective_descriptor, execute_transition_timed, initialized_vec,
-    pencil_column, record_fft_timing, registered_pencils, zero_complex,
+    build_transitions, collective_descriptor, execute_transition_timed,
+    execute_transition_views_timed, initialized_vec, pencil_column, record_fft_timing,
+    registered_pencils, zero_complex,
 };
 use crate::route_kernel::{self, RouteKernelError};
 use crate::{Complex, FftReal};
@@ -1727,6 +1728,30 @@ fn run_transition<T: Equivalence + Copy + Clone, const N: usize, const M: usize>
     execute_transition_timed(
         transition,
         intermediate,
+        workspace,
+        report,
+        slot.unwrap_or(0),
+    )
+    .map_err(MpiFftError::from)
+}
+
+/// Runs one route transition directly from `intermediate` into `dst`, avoiding
+/// an extra full-volume copy into or out of `intermediate` and enabling direct
+/// self-region transfer on out-of-place endpoints.
+fn run_transition_into<T: Equivalence + Copy + Clone, const N: usize, const M: usize>(
+    outcome: &mut StageOutcome<N>,
+    transition: &Transition<N, M>,
+    intermediate: &ManyPencilArray<T, N, M>,
+    dst: &mut PencilArray<T, N, M>,
+    workspace: &mut TransposeWorkspace<T>,
+    slot: Option<usize>,
+) -> Result<(), MpiFftError> {
+    let source = intermediate.active_view().map_err(map_array)?;
+    let report = slot.and(outcome.timing());
+    execute_transition_views_timed(
+        transition,
+        source,
+        dst.view_mut(),
         workspace,
         report,
         slot.unwrap_or(0),

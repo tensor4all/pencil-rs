@@ -665,6 +665,67 @@ fn execute_transition_timed<T: Equivalence + Copy + Clone, const N: usize, const
     result
 }
 
+fn execute_transition_views_timed<T: Equivalence + Copy + Clone, const N: usize, const M: usize>(
+    transition: &Transition<N, M>,
+    source: pencil_array::PencilArrayView<'_, T, N, M>,
+    mut destination: pencil_array::PencilArrayViewMut<'_, T, N, M>,
+    workspace: &mut TransposeWorkspace<T>,
+    mut report: Option<&mut TransformTiming<N>>,
+    stage_index: usize,
+) -> Result<(), FftError> {
+    let started = report.as_ref().map(|_| Instant::now());
+    let result = match transition {
+        Transition::Identity => {
+            destination.as_mut_slice().copy_from_slice(source.as_slice());
+            Ok(None)
+        }
+        Transition::Local(plan) => {
+            plan.execute_views(source, destination)
+                .expect("local transition was preflighted");
+            Ok(None)
+        }
+        Transition::AllToAllv(plan) => {
+            if report.is_some() {
+                plan.execute_views_with_timing(source, destination, workspace)
+                    .map(Some)
+                    .map_err(FftError::Transpose)
+            } else {
+                plan.execute_views(source, destination, workspace)
+                    .map(|_| None)
+                    .map_err(FftError::Transpose)
+            }
+        }
+        Transition::PointToPoint(plan) => {
+            if report.is_some() {
+                plan.execute_views_with_timing(source, destination, workspace)
+                    .map(Some)
+                    .map_err(FftError::Transpose)
+            } else {
+                plan.execute_views(source, destination, workspace)
+                    .map(|_| None)
+                    .map_err(FftError::Transpose)
+            }
+        }
+    };
+    if let (Some(timing), Ok(Some(phases))) = (report.as_deref_mut(), result.as_ref()) {
+        timing.stages[stage_index].communication.pack += phases.pack;
+        timing.stages[stage_index].communication.post_receive += phases.post_receive;
+        timing.stages[stage_index].communication.receive_wait += phases.receive_wait;
+        timing.stages[stage_index].communication.collective_wait += phases.collective_wait;
+        timing.stages[stage_index].communication.unpack += phases.unpack;
+        timing.stages[stage_index].communication.send_wait += phases.send_wait;
+        timing.stages[stage_index].communication.total += phases.total;
+    }
+    let result = result.map(|_| ());
+    if let (Some(timing), Some(started)) = (report, started) {
+        timing.stages[stage_index].transpose += started.elapsed();
+        timing.stages[stage_index].transition_calls += 1;
+        timing.stages[stage_index].total =
+            timing.stages[stage_index].fft + timing.stages[stage_index].transpose;
+    }
+    result
+}
+
 fn agree_header<C: CommunicatorCollectives>(comm: &C, header: [u64; HEADER_WORDS]) -> bool {
     let mut paired = [0u64; 2 * HEADER_WORDS];
     let mut reduced = [0u64; 2 * HEADER_WORDS];

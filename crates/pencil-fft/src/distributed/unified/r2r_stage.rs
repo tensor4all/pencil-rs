@@ -105,14 +105,12 @@ impl R2rStages {
         if let Some((fold, op)) = stages.clone().last() {
             let len = fold.len()?;
             let mut destination = initialized_vec(len, T::zero())?;
-            if stages.clone().nth(1).is_some() {
-                op.run(
-                    exec,
-                    fold,
-                    norm,
-                    StageBuffers::Split(&buffer[..len], &mut destination),
-                )?;
-            }
+            op.run(
+                exec,
+                fold,
+                norm,
+                StageBuffers::Split(&buffer[..len], &mut destination),
+            )?;
             op.for_direction(RunDirection::Inverse).run(
                 exec,
                 fold,

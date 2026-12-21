@@ -2,8 +2,8 @@ use super::{
     CarrierState, FftError, MpiFftError, MpiFftInPlaceArray, MpiFftPlan, MpiFftRunOptions,
     MpiFftRunReport, MpiFftWorkspace, RunDirection, StageOutcome, Transition, UnifiedCore,
     begin_run, collections, copy_into, copy_out, initialized_vec, map_array,
-    preflight_out_of_place, run_transition, run_transition_and_stage, stage_in_place, stage_into,
-    validate_transpose_lengths, write_stage_and_commit_layout,
+    preflight_out_of_place, run_transition, run_transition_and_stage, run_transition_into,
+    stage_in_place, stage_into, validate_transpose_lengths, write_stage_and_commit_layout,
 };
 use crate::distributed::CollectionError;
 use crate::{Complex, FftReal, R2rScalar};
@@ -572,6 +572,18 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
             .as_mut()
             .expect("the agreed out-of-place preflight requires an intermediate");
         let transpose = &mut ws.transpose;
+        let last = core.stages.len() - 1;
+        if last == 0 && matches!(core.initial_transition.forward, Transition::Identity) {
+            outcome.stage(0, || {
+                self.stage(
+                    0,
+                    RunDirection::Forward,
+                    StageBuffers::Split(src.as_slice(), dst.as_mut_slice()),
+                )
+            });
+            return Ok(());
+        }
+
         outcome.local(|| copy_into(intermediate, &core.stages[0].input, src.as_slice()));
 
         if !matches!(core.initial_transition.forward, Transition::Identity) {
@@ -588,28 +600,47 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
             outcome.stage(0, || self.stage_on(0, RunDirection::Forward, intermediate));
         }
 
-        let last = core.stages.len() - 1;
         for (index, step) in core.transitions.iter().enumerate() {
             let next = index + 1;
-            run_transition_and_stage(
-                outcome,
-                &step.forward,
-                intermediate,
-                transpose,
-                Some(index),
-                next,
-                |source| {
-                    if next == last {
-                        self.stage(
-                            last,
-                            RunDirection::Forward,
-                            StageBuffers::Split(source, dst.as_mut_slice()),
-                        )
-                    } else {
-                        self.stage(next, RunDirection::Forward, StageBuffers::InPlace(source))
-                    }
-                },
-            )?;
+            let overlapped_p2p =
+                outcome.overlap && matches!(step.forward, Transition::PointToPoint(_));
+            if next == last && !overlapped_p2p {
+                run_transition_into(
+                    outcome,
+                    &step.forward,
+                    intermediate,
+                    dst,
+                    transpose,
+                    Some(index),
+                )?;
+                outcome.stage(last, || {
+                    self.stage(
+                        last,
+                        RunDirection::Forward,
+                        StageBuffers::InPlace(dst.as_mut_slice()),
+                    )
+                });
+            } else {
+                run_transition_and_stage(
+                    outcome,
+                    &step.forward,
+                    intermediate,
+                    transpose,
+                    Some(index),
+                    next,
+                    |source| {
+                        if next == last {
+                            self.stage(
+                                last,
+                                RunDirection::Forward,
+                                StageBuffers::Split(source, dst.as_mut_slice()),
+                            )
+                        } else {
+                            self.stage(next, RunDirection::Forward, StageBuffers::InPlace(source))
+                        }
+                    },
+                )?;
+            }
         }
         if last == 0 {
             outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
@@ -633,6 +664,19 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
             .expect("the agreed out-of-place preflight requires an intermediate");
         let transpose = &mut ws.transpose;
         let last = core.stages.len() - 1;
+        let has_initial_backward =
+            !matches!(core.initial_transition.backward, Transition::Identity);
+        if last == 0 && !has_initial_backward {
+            outcome.stage(0, || {
+                self.stage(
+                    0,
+                    RunDirection::Inverse,
+                    StageBuffers::Split(src.as_slice(), dst.as_mut_slice()),
+                )
+            });
+            return Ok(());
+        }
+
         let stage = &core.stages[last];
         outcome.stage(last, || {
             write_stage_and_commit_layout(intermediate, &stage.output, |target| {
@@ -644,27 +688,46 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
             })
         });
 
+        let mut wrote_dst = false;
         for index in (0..core.transitions.len()).rev() {
-            run_transition_and_stage(
-                outcome,
-                &core.transitions[index].backward,
-                intermediate,
-                transpose,
-                Some(index),
-                index,
-                |data| self.stage(index, RunDirection::Inverse, StageBuffers::InPlace(data)),
-            )?;
+            let step = &core.transitions[index].backward;
+            let overlapped_p2p = outcome.overlap && matches!(step, Transition::PointToPoint(_));
+            if index == 0 && !has_initial_backward && !overlapped_p2p {
+                run_transition_into(outcome, step, intermediate, dst, transpose, Some(index))?;
+                outcome.stage(0, || {
+                    self.stage(
+                        0,
+                        RunDirection::Inverse,
+                        StageBuffers::InPlace(dst.as_mut_slice()),
+                    )
+                });
+                wrote_dst = true;
+            } else {
+                run_transition_and_stage(
+                    outcome,
+                    step,
+                    intermediate,
+                    transpose,
+                    Some(index),
+                    index,
+                    |data| self.stage(index, RunDirection::Inverse, StageBuffers::InPlace(data)),
+                )?;
+            }
         }
-        if !matches!(core.initial_transition.backward, Transition::Identity) {
-            run_transition(
+        if has_initial_backward {
+            run_transition_into(
                 outcome,
                 &core.initial_transition.backward,
                 intermediate,
+                dst,
                 transpose,
                 core.initial_slot(),
             )?;
+            wrote_dst = true;
         }
-        outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
+        if !wrote_dst {
+            outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
+        }
         Ok(())
     }
 

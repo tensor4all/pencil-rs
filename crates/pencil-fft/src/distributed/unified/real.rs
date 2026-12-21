@@ -31,7 +31,7 @@ use super::{
     Orientation, RealBoundary, RealStaging, RequestedBoundary, RouteParts, RunDirection,
     StageOutcome, UnifiedCore, UnifiedStage, begin_run, build_fft_core, check_stage, collections,
     copy_into, copy_out, map_array, map_backend, preflight_out_of_place, run_transition,
-    run_transition_and_stage, stage_in_place, stage_into, stage_options,
+    run_transition_and_stage, run_transition_into, stage_in_place, stage_into, stage_options,
     validate_transpose_lengths, warm_complex_stages, write_stage_and_commit_layout,
 };
 use crate::distributed::CollectionError;
@@ -364,7 +364,21 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         }
         for (index, step) in self.transitions.iter().enumerate() {
             let stage = &self.stages[index + 1];
-            if index + 1 == last {
+            let overlapped_p2p =
+                outcome.overlap && matches!(step.forward, Transition::PointToPoint(_));
+            if index + 1 == last && !overlapped_p2p {
+                run_transition_into(
+                    outcome,
+                    &step.forward,
+                    intermediate,
+                    dst,
+                    transpose,
+                    Some(index),
+                )?;
+                outcome.stage(last, || {
+                    stage_in_place(exec, stage, RunDirection::Forward, norm, dst.as_mut_slice())
+                });
+            } else if index + 1 == last {
                 run_transition_and_stage(
                     outcome,
                     &step.forward,
@@ -501,14 +515,14 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                         |target| irfft_folded(exec, boundary.fold, real.fold, norm, source, target),
                     )
                 });
-                run_transition(
+                run_transition_into(
                     outcome,
                     &self.initial_transition.backward,
-                    &mut staging.intermediate,
+                    &staging.intermediate,
+                    dst,
                     &mut staging.transpose,
                     None,
                 )?;
-                outcome.local(|| copy_out(&staging.intermediate, dst.as_mut_slice()));
             }
         }
         Ok(())
@@ -622,32 +636,64 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let exec = &self.exec;
         let norm = self.fft_norm();
         let last = self.stages.len() - 1;
+        let has_initial_backward =
+            !matches!(self.initial_transition.backward, Transition::Identity);
         let boundary = &self.stages[last];
+        if last == 0 && !has_initial_backward {
+            outcome.stage(0, || {
+                rfft_folded(
+                    exec,
+                    real.fold,
+                    boundary.fold,
+                    norm,
+                    src.as_slice(),
+                    dst.as_mut_slice(),
+                )
+            });
+            return Ok(());
+        }
         outcome.stage(last, || {
             write_stage_and_commit_layout(intermediate, &boundary.output, |target| {
                 rfft_folded(exec, real.fold, boundary.fold, norm, src.as_slice(), target)
             })
         });
+        let mut wrote_dst = false;
         for index in (0..self.transitions.len()).rev() {
+            let step = &self.transitions[index].backward;
             let stage = &self.stages[index];
-            run_transition_and_stage(
-                outcome,
-                &self.transitions[index].backward,
-                intermediate,
-                transpose,
-                Some(index),
-                index,
-                |data| stage_in_place(exec, stage, RunDirection::Forward, norm, data),
-            )?;
+            let overlapped_p2p = outcome.overlap && matches!(step, Transition::PointToPoint(_));
+            if index == 0 && !has_initial_backward && !overlapped_p2p {
+                run_transition_into(outcome, step, intermediate, dst, transpose, Some(index))?;
+                outcome.stage(0, || {
+                    stage_in_place(exec, stage, RunDirection::Forward, norm, dst.as_mut_slice())
+                });
+                wrote_dst = true;
+            } else {
+                run_transition_and_stage(
+                    outcome,
+                    step,
+                    intermediate,
+                    transpose,
+                    Some(index),
+                    index,
+                    |data| stage_in_place(exec, stage, RunDirection::Forward, norm, data),
+                )?;
+            }
         }
-        run_transition(
-            outcome,
-            &self.initial_transition.backward,
-            intermediate,
-            transpose,
-            None,
-        )?;
-        outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
+        if has_initial_backward {
+            run_transition_into(
+                outcome,
+                &self.initial_transition.backward,
+                intermediate,
+                dst,
+                transpose,
+                None,
+            )?;
+            wrote_dst = true;
+        }
+        if !wrote_dst {
+            outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
+        }
         Ok(())
     }
 }
