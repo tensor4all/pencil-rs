@@ -60,6 +60,7 @@ where
     if plan.spatial == 0 {
         return Ok(());
     }
+    let spatial = plan.spatial;
     let ls = left.as_slice();
     let rs = right.as_slice();
     let os = output.as_mut_slice();
@@ -67,7 +68,15 @@ where
         &plan,
         &[left_strides, right_strides],
         &mut [0; 2],
-        |i, k, bases| os[i] = f(&ls[bases[0] + k], &rs[bases[1] + k]),
+        os,
+        &mut (),
+        |(), bases| {
+            (
+                &ls[bases[0]..bases[0] + spatial],
+                &rs[bases[1]..bases[1] + spatial],
+            )
+        },
+        |(), out, &(l, r), k| *out = f(&l[k], &r[k]),
     );
     Ok(())
 }
@@ -119,13 +128,50 @@ where
     if plan.spatial == 0 {
         return Ok(());
     }
+    let spatial = plan.spatial;
     let rs = right.as_slice();
     let os = left.as_mut_slice();
-    for_each_output_point(&plan, &[right_strides], &mut [0], |i, k, bases| {
-        os[i] = f(&os[i], &rs[bases[0] + k]);
-    });
+    for_each_output_point(
+        &plan,
+        &[right_strides],
+        &mut [0],
+        os,
+        &mut (),
+        |(), bases| &rs[bases[0]..bases[0] + spatial],
+        |(), out, r, k| *out = f(out, &r[k]),
+    );
     Ok(())
 }
+
+const INLINE_DIMS: usize = 8;
+
+/// Extra dimensions or strides stored inline for common ranks and spilled to
+/// the heap for higher ranks, avoiding per-call allocations on the hot path.
+#[derive(Debug)]
+enum SmallDims {
+    Inline {
+        data: [usize; INLINE_DIMS],
+        len: usize,
+    },
+    Heap(Vec<usize>),
+}
+
+impl SmallDims {
+    fn empty() -> Self {
+        Self::Inline {
+            data: [0; INLINE_DIMS],
+            len: 0,
+        }
+    }
+
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Inline { data, len } => &data[..*len],
+            Self::Heap(values) => values.as_slice(),
+        }
+    }
+}
+
 fn try_vec<T>(len: usize) -> Result<Vec<T>, ArrayError> {
     let mut out = Vec::new();
     out.try_reserve_exact(len)
@@ -133,17 +179,25 @@ fn try_vec<T>(len: usize) -> Result<Vec<T>, ArrayError> {
     Ok(out)
 }
 
-fn strides(dims: &[usize]) -> Result<Vec<usize>, PointwiseError> {
+fn strides(dims: &[usize]) -> Result<SmallDims, PointwiseError> {
+    let map_err = |error| match error {
+        LayoutKernelError::SizeOverflow => PointwiseError::from(ArrayError::AllocationFailed {
+            required: usize::MAX,
+        }),
+        _ => unreachable!("output slice matches dims.len()"),
+    };
+    if dims.len() <= INLINE_DIMS {
+        let mut data = [0usize; INLINE_DIMS];
+        layout_kernel::write_strides(dims, &mut data[..dims.len()]).map_err(map_err)?;
+        return Ok(SmallDims::Inline {
+            data,
+            len: dims.len(),
+        });
+    }
     let mut out = try_vec(dims.len())?;
     out.resize(dims.len(), 0);
-    match layout_kernel::write_strides(dims, &mut out) {
-        Ok(()) => Ok(out),
-        Err(LayoutKernelError::SizeOverflow) => Err(ArrayError::AllocationFailed {
-            required: usize::MAX,
-        }
-        .into()),
-        Err(_) => unreachable!("out was resized to dims.len()"),
-    }
+    layout_kernel::write_strides(dims, &mut out).map_err(map_err)?;
+    Ok(SmallDims::Heap(out))
 }
 
 /// Repeats the two-input checks in their historical order so shape errors keep
@@ -204,19 +258,33 @@ fn broadcast_linear(
     index
 }
 
-fn for_each_output_point(
+#[inline]
+fn for_each_output_point<U, S, B>(
     plan: &OutputPlan,
     inputs: &[InputStrides],
     bases: &mut [usize],
-    mut visit: impl FnMut(usize, usize, &[usize]),
+    output: &mut [U],
+    state: &mut S,
+    mut prepare_block: impl FnMut(&mut S, &[usize]) -> B,
+    mut visit: impl FnMut(&mut S, &mut U, &B, usize),
 ) {
     assert_eq!(bases.len(), inputs.len());
-    for n in 0..plan.extra_count {
+    assert_eq!(output.len(), plan.spatial * plan.extra_count);
+    for (n, out_block) in output.chunks_exact_mut(plan.spatial).enumerate() {
         for ((dims, strides), base) in inputs.iter().zip(bases.iter_mut()) {
-            *base = broadcast_linear(n, &plan.dims, dims, strides, &plan.strides) * plan.spatial;
+            *base = broadcast_linear(
+                n,
+                plan.dims.as_slice(),
+                dims.as_slice(),
+                strides.as_slice(),
+                plan.strides.as_slice(),
+            ) * plan.spatial;
         }
+        let block = prepare_block(state, bases);
+        // Keep the explicit spatial range loop pinned by array_refactor_contracts.
+        #[allow(clippy::needless_range_loop)]
         for k in 0..plan.spatial {
-            visit(n * plan.spatial + k, k, bases);
+            visit(state, &mut out_block[k], &block, k);
         }
     }
 }
@@ -240,13 +308,65 @@ pub enum MultiInputError {
     Array(#[from] ArrayError),
 }
 
-fn copy_dims(dims: &[usize]) -> Result<Vec<usize>, ArrayError> {
+fn copy_dims(dims: &[usize]) -> Result<SmallDims, ArrayError> {
+    if dims.len() <= INLINE_DIMS {
+        let mut data = [0usize; INLINE_DIMS];
+        data[..dims.len()].copy_from_slice(dims);
+        return Ok(SmallDims::Inline {
+            data,
+            len: dims.len(),
+        });
+    }
     let mut out = try_vec(dims.len())?;
     out.extend_from_slice(dims);
-    Ok(out)
+    Ok(SmallDims::Heap(out))
 }
 
-type InputStrides = (Vec<usize>, Vec<usize>);
+type InputStrides = (SmallDims, SmallDims);
+
+const INLINE_INPUTS: usize = 4;
+
+/// Small inline list for common `pointwise_many` input counts, falling back to
+/// `Vec` for larger input slices. Transient stack-only value, never stored in
+/// collections.
+#[allow(clippy::large_enum_variant)]
+enum SmallInputs {
+    Inline {
+        data: [InputStrides; INLINE_INPUTS],
+        len: usize,
+    },
+    Heap(Vec<InputStrides>),
+}
+
+impl SmallInputs {
+    fn new(capacity: usize) -> Result<Self, ArrayError> {
+        if capacity <= INLINE_INPUTS {
+            Ok(Self::Inline {
+                data: std::array::from_fn(|_| (SmallDims::empty(), SmallDims::empty())),
+                len: 0,
+            })
+        } else {
+            Ok(Self::Heap(try_vec(capacity)?))
+        }
+    }
+
+    fn push(&mut self, value: InputStrides) {
+        match self {
+            Self::Inline { data, len } => {
+                data[*len] = value;
+                *len += 1;
+            }
+            Self::Heap(values) => values.push(value),
+        }
+    }
+
+    fn as_slice(&self) -> &[InputStrides] {
+        match self {
+            Self::Inline { data, len } => &data[..*len],
+            Self::Heap(values) => values.as_slice(),
+        }
+    }
+}
 
 /// The output side of a broadcast pointwise operation.
 ///
@@ -255,8 +375,8 @@ type InputStrides = (Vec<usize>, Vec<usize>);
 /// and returns its broadcast mapping.
 #[derive(Debug)]
 struct OutputPlan {
-    dims: Vec<usize>,
-    strides: Vec<usize>,
+    dims: SmallDims,
+    strides: SmallDims,
     spatial: usize,
     extra_count: usize,
 }
@@ -277,7 +397,7 @@ impl OutputPlan {
         let dims = copy_dims(output_dimensions)?;
         let first_dims = copy_dims(first.extra_shape().dimensions())?;
         let spatial = output_pencil.local_len();
-        let extra_count = checked_product(&dims).map_err(ArrayError::from)?;
+        let extra_count = checked_product(dims.as_slice()).map_err(ArrayError::from)?;
         spatial
             .checked_mul(extra_count)
             .ok_or(ArrayError::AllocationFailed {
@@ -286,9 +406,9 @@ impl OutputPlan {
         // No element is visited for an empty extra shape, so the stride
         // products may overflow without affecting the operation.
         let (strides, first_strides) = if extra_count == 0 {
-            (Vec::new(), Vec::new())
+            (SmallDims::empty(), SmallDims::empty())
         } else {
-            (strides(&dims)?, strides(&first_dims)?)
+            (strides(dims.as_slice())?, strides(first_dims.as_slice())?)
         };
         Ok((
             Self {
@@ -312,12 +432,12 @@ impl OutputPlan {
             return Err(PointwiseError::IncompatiblePencils);
         }
         let dimensions = input.extra_shape().dimensions();
-        validate_extents(dimensions, &self.dims)?;
+        validate_extents(dimensions, self.dims.as_slice())?;
         let dims = copy_dims(dimensions)?;
         let strides = if self.extra_count == 0 {
-            Vec::new()
+            SmallDims::empty()
         } else {
-            strides(&dims)?
+            strides(dims.as_slice())?
         };
         Ok((dims, strides))
     }
@@ -326,7 +446,7 @@ impl OutputPlan {
 fn many_plan<A, U, const N: usize, const M: usize>(
     inputs: &[PencilArrayView<'_, A, N, M>],
     output: &PencilArrayViewMut<'_, U, N, M>,
-) -> Result<(OutputPlan, Vec<InputStrides>), MultiInputError> {
+) -> Result<(OutputPlan, SmallInputs), MultiInputError> {
     if inputs.is_empty() {
         return Err(MultiInputError::EmptyInputs);
     }
@@ -336,7 +456,7 @@ fn many_plan<A, U, const N: usize, const M: usize>(
         output.extra_shape().dimensions(),
     )
     .map_err(|source| MultiInputError::Input { index: 0, source })?;
-    let mut strides = try_vec(inputs.len())?;
+    let mut strides = SmallInputs::new(inputs.len())?;
     strides.push(first_strides);
     for (index, input) in inputs.iter().enumerate().skip(1) {
         strides.push(
@@ -355,25 +475,24 @@ fn owned_views<'a, A, const N: usize, const M: usize>(
     Ok(views)
 }
 
+struct ManyScratch<'a, A> {
+    blocks: Vec<&'a [A]>,
+    refs: Vec<&'a A>,
+    base_offsets: Vec<usize>,
+}
+
 fn many_scratch<'a, A, const N: usize, const M: usize>(
     inputs: &'a [PencilArrayView<'_, A, N, M>],
-) -> Result<(Vec<&'a A>, Vec<usize>), MultiInputError> {
+) -> Result<ManyScratch<'a, A>, MultiInputError> {
+    let blocks = try_vec(inputs.len())?;
     let refs = try_vec(inputs.len())?;
     let mut base_offsets = try_vec(inputs.len())?;
     base_offsets.resize(inputs.len(), 0);
-    Ok((refs, base_offsets))
-}
-
-fn fill_refs<'a, A, const N: usize, const M: usize>(
-    refs: &mut Vec<&'a A>,
-    inputs: &'a [PencilArrayView<'_, A, N, M>],
-    bases: &[usize],
-    k: usize,
-) {
-    refs.clear();
-    for (input, offset) in inputs.iter().zip(bases) {
-        refs.push(&input.as_slice()[offset + k]);
-    }
+    Ok(ManyScratch {
+        blocks,
+        refs,
+        base_offsets,
+    })
 }
 
 /// Applies a closure to each point of a non-empty homogeneous input slice.
@@ -393,12 +512,98 @@ where
     if plan.spatial == 0 {
         return Ok(());
     }
-    let (mut refs, mut base_offsets) = many_scratch(inputs)?;
+    let spatial = plan.spatial;
+    let strides = input_strides.as_slice();
     let os = output.as_mut_slice();
-    for_each_output_point(&plan, &input_strides, &mut base_offsets, |i, k, bases| {
-        fill_refs(&mut refs, inputs, bases, k);
-        os[i] = f(&refs);
-    });
+    match inputs {
+        [i0] => {
+            let s0 = i0.as_slice();
+            for_each_output_point(
+                &plan,
+                strides,
+                &mut [0; 1],
+                os,
+                &mut (),
+                |(), b| &s0[b[0]..b[0] + spatial],
+                |(), out, b0, k| *out = f(&[&b0[k]]),
+            );
+        }
+        [i0, i1] => {
+            let (s0, s1) = (i0.as_slice(), i1.as_slice());
+            for_each_output_point(
+                &plan,
+                strides,
+                &mut [0; 2],
+                os,
+                &mut (),
+                |(), b| (&s0[b[0]..b[0] + spatial], &s1[b[1]..b[1] + spatial]),
+                |(), out, &(b0, b1), k| *out = f(&[&b0[k], &b1[k]]),
+            );
+        }
+        [i0, i1, i2] => {
+            let (s0, s1, s2) = (i0.as_slice(), i1.as_slice(), i2.as_slice());
+            for_each_output_point(
+                &plan,
+                strides,
+                &mut [0; 3],
+                os,
+                &mut (),
+                |(), b| {
+                    (
+                        &s0[b[0]..b[0] + spatial],
+                        &s1[b[1]..b[1] + spatial],
+                        &s2[b[2]..b[2] + spatial],
+                    )
+                },
+                |(), out, &(b0, b1, b2), k| *out = f(&[&b0[k], &b1[k], &b2[k]]),
+            );
+        }
+        [i0, i1, i2, i3] => {
+            let (s0, s1, s2, s3) = (i0.as_slice(), i1.as_slice(), i2.as_slice(), i3.as_slice());
+            for_each_output_point(
+                &plan,
+                strides,
+                &mut [0; 4],
+                os,
+                &mut (),
+                |(), b| {
+                    (
+                        &s0[b[0]..b[0] + spatial],
+                        &s1[b[1]..b[1] + spatial],
+                        &s2[b[2]..b[2] + spatial],
+                        &s3[b[3]..b[3] + spatial],
+                    )
+                },
+                |(), out, &(b0, b1, b2, b3), k| *out = f(&[&b0[k], &b1[k], &b2[k], &b3[k]]),
+            );
+        }
+        _ => {
+            let mut scratch = many_scratch(inputs)?;
+            let mut state = (scratch.blocks, scratch.refs);
+            for_each_output_point(
+                &plan,
+                strides,
+                &mut scratch.base_offsets,
+                os,
+                &mut state,
+                |(blocks, refs), bases| {
+                    blocks.clear();
+                    refs.clear();
+                    for (input, &base) in inputs.iter().zip(bases) {
+                        let slice = &input.as_slice()[base..base + spatial];
+                        blocks.push(slice);
+                        refs.push(&slice[0]);
+                    }
+                },
+                |(blocks, refs), out, &(), k| {
+                    for (slot, slice) in refs.iter_mut().zip(blocks.iter()) {
+                        *slot = &slice[k];
+                    }
+                    *out = f(refs);
+                },
+            );
+        }
+    }
     Ok(())
 }
 
@@ -433,12 +638,98 @@ where
     if plan.spatial == 0 {
         return Ok(());
     }
-    let (mut refs, mut base_offsets) = many_scratch(inputs)?;
+    let spatial = plan.spatial;
+    let strides = input_strides.as_slice();
     let os = left.as_mut_slice();
-    for_each_output_point(&plan, &input_strides, &mut base_offsets, |i, k, bases| {
-        fill_refs(&mut refs, inputs, bases, k);
-        os[i] = f(&os[i], &refs);
-    });
+    match inputs {
+        [i0] => {
+            let s0 = i0.as_slice();
+            for_each_output_point(
+                &plan,
+                strides,
+                &mut [0; 1],
+                os,
+                &mut (),
+                |(), b| &s0[b[0]..b[0] + spatial],
+                |(), out, b0, k| *out = f(out, &[&b0[k]]),
+            );
+        }
+        [i0, i1] => {
+            let (s0, s1) = (i0.as_slice(), i1.as_slice());
+            for_each_output_point(
+                &plan,
+                strides,
+                &mut [0; 2],
+                os,
+                &mut (),
+                |(), b| (&s0[b[0]..b[0] + spatial], &s1[b[1]..b[1] + spatial]),
+                |(), out, &(b0, b1), k| *out = f(out, &[&b0[k], &b1[k]]),
+            );
+        }
+        [i0, i1, i2] => {
+            let (s0, s1, s2) = (i0.as_slice(), i1.as_slice(), i2.as_slice());
+            for_each_output_point(
+                &plan,
+                strides,
+                &mut [0; 3],
+                os,
+                &mut (),
+                |(), b| {
+                    (
+                        &s0[b[0]..b[0] + spatial],
+                        &s1[b[1]..b[1] + spatial],
+                        &s2[b[2]..b[2] + spatial],
+                    )
+                },
+                |(), out, &(b0, b1, b2), k| *out = f(out, &[&b0[k], &b1[k], &b2[k]]),
+            );
+        }
+        [i0, i1, i2, i3] => {
+            let (s0, s1, s2, s3) = (i0.as_slice(), i1.as_slice(), i2.as_slice(), i3.as_slice());
+            for_each_output_point(
+                &plan,
+                strides,
+                &mut [0; 4],
+                os,
+                &mut (),
+                |(), b| {
+                    (
+                        &s0[b[0]..b[0] + spatial],
+                        &s1[b[1]..b[1] + spatial],
+                        &s2[b[2]..b[2] + spatial],
+                        &s3[b[3]..b[3] + spatial],
+                    )
+                },
+                |(), out, &(b0, b1, b2, b3), k| *out = f(out, &[&b0[k], &b1[k], &b2[k], &b3[k]]),
+            );
+        }
+        _ => {
+            let mut scratch = many_scratch(inputs)?;
+            let mut state = (scratch.blocks, scratch.refs);
+            for_each_output_point(
+                &plan,
+                strides,
+                &mut scratch.base_offsets,
+                os,
+                &mut state,
+                |(blocks, refs), bases| {
+                    blocks.clear();
+                    refs.clear();
+                    for (input, &base) in inputs.iter().zip(bases) {
+                        let slice = &input.as_slice()[base..base + spatial];
+                        blocks.push(slice);
+                        refs.push(&slice[0]);
+                    }
+                },
+                |(blocks, refs), out, &(), k| {
+                    for (slot, slice) in refs.iter_mut().zip(blocks.iter()) {
+                        *slot = &slice[k];
+                    }
+                    *out = f(out, refs);
+                },
+            );
+        }
+    }
     Ok(())
 }
 
@@ -479,6 +770,7 @@ where
     if plan.spatial == 0 {
         return Ok(());
     }
+    let spatial = plan.spatial;
     let (as_, bs_, cs_, os) = (
         a.as_slice(),
         b.as_slice(),
@@ -489,7 +781,16 @@ where
         &plan,
         &[a_strides, b_strides, c_strides],
         &mut [0; 3],
-        |i, k, bases| os[i] = f(&as_[bases[0] + k], &bs_[bases[1] + k], &cs_[bases[2] + k]),
+        os,
+        &mut (),
+        |(), b| {
+            (
+                &as_[b[0]..b[0] + spatial],
+                &bs_[b[1]..b[1] + spatial],
+                &cs_[b[2]..b[2] + spatial],
+            )
+        },
+        |(), out, &(a, b, c), k| *out = f(&a[k], &b[k], &c[k]),
     );
     Ok(())
 }
@@ -526,6 +827,7 @@ where
     if plan.spatial == 0 {
         return Ok(());
     }
+    let spatial = plan.spatial;
     let bs = b.as_slice();
     let cs = c.as_slice();
     let os = left.as_mut_slice();
@@ -533,9 +835,10 @@ where
         &plan,
         &[b_strides, c_strides],
         &mut [0; 2],
-        |i, k, bases| {
-            os[i] = f(&os[i], &bs[bases[0] + k], &cs[bases[1] + k]);
-        },
+        os,
+        &mut (),
+        |(), b| (&bs[b[0]..b[0] + spatial], &cs[b[1]..b[1] + spatial]),
+        |(), out, &(b, c), k| *out = f(out, &b[k], &c[k]),
     );
     Ok(())
 }
