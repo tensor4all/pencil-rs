@@ -1800,28 +1800,67 @@ fn append_usizes(descriptor: &mut Vec<u64>, values: &[usize]) {
     descriptor.extend(values.iter().copied().map(|value| value as u64));
 }
 
-pub(crate) fn agree_execute_descriptor<C, T, const N: usize, const M: usize>(
+/// Agrees the execution descriptor and local preflight result while fusing the
+/// final descriptor chunk with the preflight failure bit into one MAX reduction
+/// (matching the point-to-point transport's protocol).
+///
+/// Descriptor mismatch always takes priority over preflight failure, and a
+/// rank-local preflight error wins locally over `CollectivePreconditionFailed`.
+pub(crate) fn agree_execute_descriptor_and_preflight<C, T, R, const N: usize, const M: usize>(
     plan: &TransposePlanCore<N, M>,
     communicator: &C,
     source_extra_shape: &ExtraShape,
     destination_extra_shape: &ExtraShape,
     operation: u64,
-) -> Result<(), TransposeError>
+    preflight: impl FnOnce() -> Result<R, TransposeError>,
+) -> Result<R, TransposeError>
 where
     C: CommunicatorCollectives,
     T: Equivalence,
 {
-    let (_, words) = checked_execute_words::<_, T, N, M>(
+    let (len, mut words) = checked_execute_words::<_, T, N, M>(
         plan,
         communicator,
         source_extra_shape,
         destination_extra_shape,
         operation,
     )?;
-    if !agree_descriptor_words(communicator, words) {
+    // Every execution descriptor has at least the fixed schema/operation words.
+    // Leave one non-empty tail chunk (1..=WORD_CHUNK) to fuse with preflight.
+    let prefix = (len - 1) / WORD_CHUNK * WORD_CHUNK;
+    let prefix_equal = agree_descriptor_words(communicator, words.by_ref().take(prefix));
+    let mut tail = [0u64; WORD_CHUNK];
+    let tail_len = len - prefix;
+    for (slot, word) in tail[..tail_len].iter_mut().zip(words) {
+        *slot = word;
+    }
+
+    let local = preflight();
+    let count = 2 * tail_len + 1;
+    let mut wire = [0u64; 2 * WORD_CHUNK + 1];
+    let mut reduced = [0u64; 2 * WORD_CHUNK + 1];
+    wire[0] = u64::from(local.is_err());
+    expand_for_max(&tail[..tail_len], &mut wire[1..count]);
+    communicator.all_reduce_into(
+        &wire[..count],
+        &mut reduced[..count],
+        SystemOperation::max(),
+    );
+    let (maximum, complemented_minimum) = reduced[1..count].split_at(tail_len);
+    if !prefix_equal
+        || maximum
+            .iter()
+            .zip(complemented_minimum)
+            .any(|(&max_word, &comp_min)| max_word != !comp_min)
+    {
         return Err(TransposeError::CollectiveDescriptorMismatch);
     }
-    Ok(())
+    if reduced[0] != 0 {
+        return Err(local
+            .err()
+            .unwrap_or(TransposeError::CollectivePreconditionFailed));
+    }
+    local
 }
 
 /// Only a matching fixed header permits variable-sized reductions.
