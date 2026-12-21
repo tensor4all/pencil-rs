@@ -773,7 +773,8 @@ def failedMember (run : Run) (x : Member α) (leftover : α) (written : Bool) : 
 namespace Job
 
 /-- The local preflight. The out-of-place preflight reads the active layout of
-both intermediates last (`unified.rs:1561`, `real.rs:695`). -/
+both intermediates last (`unified.rs::preflight_out_of_place`,
+`real.rs::preflight_real`). -/
 def pre (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) (r : Fin n) : Option Error :=
   match resourceError j.run (j.kind == .sameType) (x r) (ws r).abs (j.structural r) with
   | some e => some e
