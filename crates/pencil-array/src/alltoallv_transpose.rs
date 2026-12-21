@@ -10,8 +10,8 @@ use crate::{
     checked_partition::{CheckedPartition, CheckedPartitionMut},
     transpose::{
         CommunicationMode, PreparedExchange, TransposeError, TransposePlanCore, TransposeWorkspace,
-        TransposeWorkspaceRequirements, agree_execute_descriptor_and_preflight, finish_in_place,
-        pack_source, prepare_in_place, timed, timed_total, unpack_destination,
+        TransposeWorkspaceRequirements, agree_execute_descriptor_and_preflight, copy_self_region,
+        finish_in_place, pack_source, prepare_in_place, timed, timed_total, unpack_destination,
     },
 };
 
@@ -218,10 +218,11 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
             },
         )?;
         let extra_count = source.extra_shape().element_count();
+        let self_peer = self.core.self_peer();
         timed(timing.as_mut().map(|t| &mut t.pack), || {
             pack_source(
                 self.core.peers(),
-                None,
+                Some(self_peer.peer_coordinate),
                 self.core.source().as_ref(),
                 source.as_slice(),
                 &mut workspace.send_buffer[..prepared.requirements.send_len],
@@ -235,10 +236,18 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         timed(timing.as_mut().map(|t| &mut t.unpack), || {
             unpack_destination(
                 self.core.peers(),
-                None,
+                Some(self_peer.peer_coordinate),
                 self.core.destination().as_ref(),
                 destination.as_mut_slice(),
                 &workspace.receive_buffer[..prepared.requirements.receive_len],
+                extra_count,
+            );
+            copy_self_region(
+                self_peer,
+                self.core.source().as_ref(),
+                source.as_slice(),
+                self.core.destination().as_ref(),
+                destination.as_mut_slice(),
                 extra_count,
             );
         });

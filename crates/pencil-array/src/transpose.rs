@@ -623,6 +623,20 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
                 extra_count,
             )?;
         }
+        if self.mode == CommunicationMode::AllToAllv {
+            let self_rank = usize::try_from(self.self_peer().peer_rank)
+                .map_err(|_| TransposeError::PreparationFailed)?;
+            if self_rank >= prepared.counts.send_counts.len()
+                || self_rank >= prepared.counts.receive_counts.len()
+            {
+                return Err(TransposeError::PreparationFailed);
+            }
+            // Self-peer data is copied locally (`copy_self_region` for views,
+            // or unpacked directly from `send_buffer` for in-place) rather than
+            // round-tripped through `MPI_Alltoallv`.
+            prepared.counts.send_counts[self_rank] = 0;
+            prepared.counts.receive_counts[self_rank] = 0;
+        }
         prepared.counts.validated = Some(ValidatedExchangeKey {
             extra_count,
             source_len,
@@ -1586,10 +1600,7 @@ pub(crate) fn unpack_in_place<T: Copy, const N: usize, const M: usize>(
     receive: &[T],
     extra_count: usize,
 ) {
-    let packed_self = match plan.mode {
-        CommunicationMode::AllToAllv => None,
-        CommunicationMode::PointToPoint => Some((plan.self_peer().peer_coordinate, send)),
-    };
+    let packed_self = Some((plan.self_peer().peer_coordinate, send));
     transfer_region_regions::<T, N, false>(
         plan.peers(),
         None,
