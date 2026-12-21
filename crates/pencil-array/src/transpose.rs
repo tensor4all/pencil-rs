@@ -247,6 +247,14 @@ pub struct TransposeWorkspace<T> {
     pub(crate) receive_buffer: Vec<T>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ValidatedExchangeKey {
+    extra_count: usize,
+    source_len: usize,
+    destination_len: usize,
+    requirements: TransposeWorkspaceRequirements,
+}
+
 /// Per-peer counts, indexed by subcommunicator rank. Displacements are filled
 /// only for Alltoallv; point-to-point uses `PeerMetadata`'s `usize` values.
 #[derive(Debug, Default)]
@@ -255,12 +263,14 @@ pub(crate) struct ExchangeCounts {
     pub(crate) send_displacements: Vec<Count>,
     pub(crate) receive_counts: Vec<Count>,
     pub(crate) receive_displacements: Vec<Count>,
+    validated: Option<ValidatedExchangeKey>,
 }
 
 impl ExchangeCounts {
     /// Zeroes `peer_count` entries of each vector, allocating only when the
     /// capacity is short.
     fn reset(&mut self, peer_count: usize, mode: CommunicationMode) -> Result<(), TransposeError> {
+        self.validated = None;
         let displacement_count = if mode == CommunicationMode::AllToAllv {
             peer_count
         } else {
@@ -514,6 +524,40 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         destination_len: usize,
         workspace: &TransposeWorkspace<T>,
     ) -> Result<PreparedExchange<'_>, TransposeError> {
+        let extra_count = extra_shape.element_count();
+        let counts = take(&mut *self.counts.lock().unwrap_or_else(PoisonError::into_inner));
+        if let Some(cached) = counts.validated
+            && cached.extra_count == extra_count
+            && cached.source_len == source_len
+            && cached.destination_len == destination_len
+        {
+            let prepared = PreparedExchange {
+                requirements: cached.requirements,
+                counts,
+                home: &self.counts,
+            };
+            if workspace.send_buffer.len() < cached.requirements.send_len
+                || workspace.receive_buffer.len() < cached.requirements.receive_len
+            {
+                return Err(TransposeError::WorkspaceTooSmall {
+                    send_required: cached.requirements.send_len,
+                    send_len: workspace.send_buffer.len(),
+                    receive_required: cached.requirements.receive_len,
+                    receive_len: workspace.receive_buffer.len(),
+                });
+            }
+            return Ok(prepared);
+        }
+
+        // An error return drops `prepared`, which hands the storage back.
+        let mut prepared = PreparedExchange {
+            requirements: TransposeWorkspaceRequirements {
+                send_len: 0,
+                receive_len: 0,
+            },
+            counts,
+            home: &self.counts,
+        };
         let requirements = self.workspace_requirements(extra_shape)?;
         if workspace.send_buffer.len() < requirements.send_len
             || workspace.receive_buffer.len() < requirements.receive_len
@@ -525,16 +569,10 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
                 receive_len: workspace.receive_buffer.len(),
             });
         }
-
-        // An error return drops `prepared`, which hands the storage back.
-        let mut prepared = PreparedExchange {
-            requirements,
-            counts: take(&mut *self.counts.lock().unwrap_or_else(PoisonError::into_inner)),
-            home: &self.counts,
-        };
+        prepared.requirements = requirements;
         prepare_exchange_counts(
             &self.peers,
-            extra_shape.element_count(),
+            extra_count,
             self.source.topology().process_grid()[self.changed_topology_axis],
             self.mode,
             &mut prepared.counts,
@@ -571,7 +609,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
                 self.source.local_len(),
                 source_len,
                 &peer.send_region,
-                extra_shape.element_count(),
+                extra_count,
             )?;
             validate_region_offsets(
                 self.destination.local_ranges(),
@@ -580,9 +618,15 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
                 self.destination.local_len(),
                 destination_len,
                 &peer.receive_region,
-                extra_shape.element_count(),
+                extra_count,
             )?;
         }
+        prepared.counts.validated = Some(ValidatedExchangeKey {
+            extra_count,
+            source_len,
+            destination_len,
+            requirements,
+        });
         Ok(prepared)
     }
 }
@@ -842,6 +886,7 @@ fn prepare_exchange_counts<const N: usize>(
         send_displacements,
         receive_counts,
         receive_displacements,
+        validated: _,
     } = counts;
 
     for peer in peers {
