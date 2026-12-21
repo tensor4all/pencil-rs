@@ -110,7 +110,7 @@ theorem descriptor_fixes_transposeMethod {d e : DescriptorFields}
 
 /-! ## Collection entry -/
 
-/-- `agree_header` (`distributed.rs:680-696`): one MAX over `[header, !header]`,
+/-- `distributed.rs::agree_header`: one MAX over `[header, !header]`,
 then every maximum must equal the complement of the complemented maximum. -/
 def Agreed [NeZero n] (w : Fin n → Fin 5 → ℕ) : Prop :=
   ∀ i, univ.sup' univ_nonempty (fun r => w r i) =
@@ -133,9 +133,9 @@ theorem agreed_iff [NeZero n] (w : Fin n → Fin 5 → ℕ) (bound : ∀ r i, w 
 
 /-- One rank's call. `collection = false` is a single call arriving at the same
 10-word MAX with its plan header. Execution descriptor agreement
-(`agree_execution_descriptor_ref` / `agree_execution_descriptor_and_preflight`,
-`distributed.rs:708-807`) uses stack-allocated 64-word complemented-MAX chunks
-and never allocates on the execution path. -/
+(`distributed.rs::agree_execution_descriptor_ref` and
+`distributed.rs::agree_execution_descriptor_and_preflight`) uses stack-allocated
+64-word complemented-MAX chunks and never allocates on the execution path. -/
 structure RankCall where
   collection : Bool
   dir : ApiDir
@@ -152,7 +152,7 @@ namespace RankCall
 def opWord (c : RankCall) : ℕ :=
   (operationWord (opcode c.collection c.inPlace c.dir) c.timing c.overlap).toNat
 
-/-- `agree_plan_header` (`distributed.rs:698-717`) with the descriptor length. -/
+/-- `distributed.rs::agree_plan_header` with the descriptor length. -/
 def planWords (c : RankCall) : Fin 5 → ℕ :=
   ![5, c.opWord, countWord c.desc.shape.length, countWord c.desc.grid.length,
     countWord c.desc.words.length]
@@ -228,7 +228,7 @@ theorem collectionHeader_fixes_counts {a b : RankCall} (ha : a.collection = true
   exact ⟨op, hb, countWord_inj ba.1 bb.1 (word 2), countWord_inj ba.2.1 bb.2.1 (word 3),
     BitVec.eq_of_toNat_eq (word 4)⟩
 
-/-- `agree_descriptor_chunks` (`distributed.rs:708-731`) compares descriptor
+/-- `distributed.rs::agree_descriptor_chunks` compares descriptor
 words in stack-allocated 64-word complemented-MAX chunks. Through
 `Preflight.pairedChunks_eq`, all chunks agree iff every rank holds the same
 descriptor words. -/
@@ -259,7 +259,7 @@ theorem descriptorAgrees_iff_pairedChunks [NeZero n] (calls : Fin n → RankCall
     have hrt : (calls r).desc.words = (calls t).desc.words := (h r).trans (h t).symm
     simp only [hrt]
 
-/-- Exact model of `agree_execution_descriptor_and_preflight` (`distributed.rs:751-807`)
+/-- Exact model of `distributed.rs::agree_execution_descriptor_and_preflight`
 for a non-empty descriptor of length `len > 0` after `agree_plan_header` passes:
 prefix chunks run `agree_descriptor_chunks`, `validate` and conditional `preflight`
 run locally, and the final tail chunk is fused with `wire[0] = u64::from(local.is_err())`
@@ -432,15 +432,15 @@ def entryAt [NeZero n] (calls : Fin n → RankCall) (r : Fin n) : Option Collect
   else none
 
 /-- The descriptor outcome `entryError` reads: the second header then the
-chunked descriptor words, in `agree_execution_descriptor_ref`'s order
-(`distributed.rs:733-743`). Execution-path agreement never allocates. -/
+chunked descriptor words, in `distributed.rs::agree_execution_descriptor_ref`'s
+order. Execution-path agreement never allocates. -/
 def specDescriptor [NeZero n] (calls : Fin n → RankCall) : Descriptor :=
   if ¬ Agreed fun s => (calls s).planWords then .mismatch
   else if ¬ DescriptorAgrees calls then .mismatch
   else .agreed
 
-/-- The standalone `agree_execution_descriptor_and_preflight` descriptor-entry check
-(`distributed.rs:751-799`). -/
+/-- The standalone `distributed.rs::agree_execution_descriptor_and_preflight`
+descriptor-entry check. -/
 def standaloneEntryAt [NeZero n] (calls : Fin n → RankCall) : Option Error :=
   if (calls 0).collection then some .otherPreflight
   else if ¬ Agreed fun r => (calls r).planWords then some .otherPreflight
@@ -593,9 +593,9 @@ theorem entryAt_eq_entryError [NeZero n] {calls : Fin n → RankCall}
 
 /-! ## One single run
 
-`begin_run` (`unified.rs:1625-1640`) agrees the descriptor, validates the run
+`unified.rs::begin_run` agrees the descriptor, validates the run
 options and agrees the local preflight. The route then walks its gates in lock
-step. A local stage error is deferred (`StageOutcome`, `unified.rs:1662-1742`):
+step. A local stage error is deferred (`unified.rs::StageOutcome`):
 the failing rank skips its later local stages but still joins every transition.
 A transition error is agreed by the transport and returns at once, ahead of any
 deferred stage error. -/
@@ -688,8 +688,8 @@ def peerCode : ℕ := 0
 
 def codes (a : Acc n) (r : Fin n) : ℕ := (a.firstError r).getD peerCode
 
-/-- `StageOutcome::stage` skips a stage after the first error. A stage that runs
-commits its layout even when it fails (`unified.rs:1610-1629`). -/
+/-- `unified.rs::StageOutcome::stage` skips a stage after the first error. A stage
+that runs commits its layout even when it fails. -/
 def stage (a : Acc n) (f : Faults n α) (p : ℕ) (commit output : Bool) : Acc n where
   firstError r := match a.firstError r with
     | some e => some e
@@ -939,7 +939,7 @@ theorem walk_synced {p : ℕ} {gs : List Gate} {a : Acc n} (sync : a.synced = tr
         · simp
         · exact ih sync tail
 
-/-- `write_stage_and_commit_layout` (`unified.rs:1610-1629`): from any earlier
+/-- `unified.rs::write_stage_and_commit_layout`: from any earlier
 layouts, a committing stage leaves every rank on that stage's layout, including
 a rank whose stage fails there, and every later transition still runs on agreed
 layouts. -/
@@ -1718,7 +1718,7 @@ def pre (b : CBatch n m α) (r : Fin n) (i : Fin m) : Option Error :=
 
 end Setup
 
-/-- `member_result` (`collections.rs:110-123`): one MIN over the local outcome. A
+/-- `collections.rs::member_result`: one MIN over the local outcome. A
 rank that succeeded reports its peer's failure. -/
 def memberResult (index : ℕ) (preflight : Bool) (results : Fin n → Option Error) :
     Option (Fin n → CollectionError) :=
@@ -1755,7 +1755,7 @@ variable [NeZero n] (s : Setup n m α)
 
 /-- Entry, the preflight loop of every member, then sequential execution. Each
 member step takes the shape of the checked single call's reply. A member panic
-aborts the communicator (`execute_member`, `collections.rs:120-146`). -/
+aborts the communicator (`collections.rs::execute_member`). -/
 inductive Move : Label n m → Machine n m α → Machine n m α → Prop where
   | refuse {b} {errors : Fin n → CollectionError} (bad : ∀ r, entryAt s.calls r = some (errors r)) :
       Move (.step .enter (.rejected errors)) (.ready b) (.returned b (.rejected errors))

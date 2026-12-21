@@ -682,9 +682,11 @@ where
     }
 }
 
-/// Tests 64-word chunk boundaries, multi-chunk first/last word mismatches,
+/// Tests 64-word chunk-boundary descriptor lengths (`63, 64, 65, 128, 129`)
+/// through public C2C plans with norm-word and extra-extent mismatches,
 /// descriptor-over-resource and descriptor-over-overlap precedence, collection
-/// start mismatch, and recovery on the new stack-chunked FFT descriptor path.
+/// start mismatch, and clean recovery. Direct flips at word `0` and `len - 1`
+/// are covered separately by `distributed::agreement_tests::fft_fused_descriptor_chunk_boundaries_and_precedence`.
 fn chunk_boundary_descriptor_cases(world: &mpi::topology::SimpleCommunicator) {
     let ranks = usize::try_from(world.size()).expect("MPI size fits usize");
     if ranks < 2 {

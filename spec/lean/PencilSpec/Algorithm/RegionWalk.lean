@@ -556,11 +556,11 @@ end Tiles
 
 /-! ## Cache-oblivious 2D divide-and-conquer region transfers
 
-Production `copy_region_payload` (`transpose.rs:1200-1317`) and
-`copy_region_between` (`transpose.rs:1571-1678`) replace fixed strip tiling with
-recursive halving `copy_2d_oblivious_with` (`RECURSION_BASE = 16`). Below we
-model the full recursive visitation order (`obliviousVisit`), prove it visits
-every `(r, c) ∈ [r0, r0 + dr) × [c0, c0 + dc)` exactly once (`obliviousVisit_perm`,
+Production `transpose.rs::copy_region_payload` and `transpose.rs::copy_region_between`
+replace fixed strip tiling with recursive halving `copy_2d_oblivious_copy`
+(via `copy_2d_oblivious_with`, `RECURSION_BASE = 16`). Below we model the full
+recursive visitation order (`obliviousVisit`), prove it visits every
+`(r, c) ∈ [r0, r0 + dr) × [c0, c0 + dc)` exactly once (`obliviousVisit_perm`,
 `obliviousVisit_nodup`, `obliviousVisit_mem_iff`), and prove that every
 `Strided2d` construction in `copy_region_payload` and `copy_region_between`
 yields the exact `(storage, payload)` or `(src_storage, dst_storage)` offset
@@ -698,7 +698,7 @@ theorem obliviousSplit_partition (lo hi : ℕ) (h : lo + 1 < hi) :
   refine ⟨h1, h2, fun i => ?_⟩
   omega
 
-/-- 3D payload `copy_2d_oblivious` with `stride[1] = 1` visits the exact same
+/-- 3D payload `copy_2d_oblivious_copy` with `stride[1] = 1` visits the exact same
 `(storage, payload)` index pair as `payloadCopy (regionWalk L r)` in both
 packing (`true`) and unpacking (`false`) directions. -/
 theorem oblivious_payload_3d_stride1_offsets {L : Layout 3} {r : Region 3}
@@ -752,7 +752,7 @@ theorem oblivious_payload_3d_stride1_offsets {L : Layout 3} {r : Region 3}
     change (p * r.ext 0 + x, srcPack) = (srcUnpack, dstUnpack)
     rw [hslot, hsrcUnpack, hdstUnpack]
 
-/-- 3D payload `copy_2d_oblivious` with `stride[2] = 1` matches `payloadCopy`. -/
+/-- 3D payload `copy_2d_oblivious_copy` with `stride[2] = 1` matches `payloadCopy`. -/
 theorem oblivious_payload_3d_stride2_offsets {L : Layout 3} {r : Region 3}
     (h : Preflight L r) (unit : L.stride 2 = 1)
     {x y z : ℕ} (hx : x < r.ext 0) (hy : y < r.ext 1) (hz : z < r.ext 2) :
@@ -782,7 +782,7 @@ theorem oblivious_payload_3d_stride2_offsets {L : Layout 3} {r : Region 3}
   · simpa only [p, hst, hpl] using hstrip.2.1
   · simpa only [p, hst, hpl, hsu, hdu] using hstrip.2.2
 
-/-- 2D payload `copy_2d_oblivious` with `stride[1] = 1` matches `payloadCopy`. -/
+/-- 2D payload `copy_2d_oblivious_copy` with `stride[1] = 1` matches `payloadCopy`. -/
 theorem oblivious_payload_2d_stride1_offsets {L : Layout 2} {r : Region 2}
     (unit : L.stride 1 = 1)
     {x y : ℕ} (hy : y < r.ext 1) :
@@ -814,7 +814,7 @@ theorem oblivious_payload_2d_stride1_offsets {L : Layout 2} {r : Region 2}
     change (dstPack, srcPack) = (srcUnpack, dstUnpack)
     rw [hsu, hdu]
 
-/-- All four 3D `copy_region_between` `copy_2d_oblivious` paths visit the exact
+/-- All four 3D `copy_region_between` `copy_2d_oblivious_copy` paths visit the exact
 `(src_storage, dst_storage)` offset pair of `betweenCopy`. -/
 theorem oblivious_between_3d_offsets {Ls Ld : Layout 3} {r : Region 3}
     (hs : Preflight Ls r) (hd : Preflight Ld r)
@@ -859,7 +859,7 @@ theorem oblivious_between_3d_offsets {Ls Ld : Layout 3} {r : Region 3}
       show (regionWalk Ld r).runStride = Ld.stride 0 from rfl, hsrc, hdst]
 
 /-- Exact verification of all four `Strided2d` constructions in 3D
-`copy_region_between` (`transpose.rs:1589-1658`) against `betweenCopy`. -/
+`transpose.rs::copy_region_between` against `betweenCopy`. -/
 theorem oblivious_between_3d_strided2d_offsets {Ls Ld : Layout 3} {r : Region 3}
     (hs : Preflight Ls r) (hd : Preflight Ld r)
     {x y z : ℕ} (hx : x < r.ext 0) (hy : y < r.ext 1) (hz : z < r.ext 2) :

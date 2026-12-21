@@ -3265,8 +3265,8 @@ fn alltoallv_transpose_integration() {
             .same_layout(giant_destination.as_ref())
     );
     assert!(giant_p2p_array.active_view().unwrap().is_empty());
-    // Exercise ExchangeCounts cache transitions on a single plan:
-    // hit (2) -> miss (3) -> hit (3) -> cache-hit WorkspaceTooSmall -> hit (2),
+    // Exercise ExchangeCounts cache transitions on a single plan (prior call used extra_count=0):
+    // miss (2) -> hit (2) -> miss (3) -> hit (3) -> cache-hit WorkspaceTooSmall -> miss (2) -> hit (2),
     // checking every output against independent global-coordinate expected values.
     for extra_count in [2usize, 2, 3, 3] {
         let extra = ExtraShape::new([extra_count, 1]).unwrap();

@@ -398,8 +398,10 @@ Limits of the protocol model:
   `agree_execution_descriptor_and_preflight`'s fused tail+preflight MAX
   (`fusedDescriptorAndPreflight_spec` via `Preflight.tail_shape` and
   `fusedDescriptorAndPreflight_eq_withEntry_invoke` on `RankCall.desc.words`,
-  deriving `validateAgreed` from agreed `planWords` and descriptor words). The C2R
-  verdict is an agreed input that `SpectrumValidation` justifies separately.
+  which covers standalone calls with `collection = false`, `static = false`,
+  and a non-empty descriptor, deriving `validateAgreed` from agreed `planWords`
+  and descriptor words). The C2R verdict is an agreed input that
+  `SpectrumValidation` justifies separately.
 - `RunContract` remains per rank and retains its original
   `descriptorReady = false` over-approximation. `CheckedStandaloneRun` adds the
   standalone multi-rank contract. It pins each local preflight error, reports

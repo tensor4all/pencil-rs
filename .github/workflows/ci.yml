@@ -286,6 +286,16 @@ jobs:
             cargo test -p pencil-io --features system,parallel-hdf5 --lib --profile ci --locked \
               tests::mpi_payload_limit_precedes_allocation -- \
               --exact --ignored --nocapture --test-threads=1
+          run_one timeout --kill-after=5s 240s \
+            mpiexec --oversubscribe -n 2 \
+            cargo test -p pencil-array --features system --lib --profile ci --locked \
+              point_to_point_transpose::tests::fused_descriptor_and_failure_precedence -- \
+              --exact --ignored --nocapture --test-threads=1
+          run_one timeout --kill-after=5s 240s \
+            mpiexec --oversubscribe -n 2 \
+            cargo test -p pencil-fft --features system --lib --profile ci --locked \
+              distributed::agreement_tests::fft_fused_descriptor_chunk_boundaries_and_precedence -- \
+              --exact --ignored --nocapture --test-threads=1
           for n in 1 4 6; do
             run_one timeout --kill-after=5s 240s \
               mpiexec --oversubscribe -n "$n" \

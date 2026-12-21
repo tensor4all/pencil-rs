@@ -1200,10 +1200,15 @@ fn distributed_oblivious_copies_use_copy_not_clone_from() {
 
     let src: Vec<PanicOnCloneFrom> = (0..len).map(PanicOnCloneFrom).collect();
     let mut payload = vec![PanicOnCloneFrom(usize::MAX); len];
+    let mut roundtrip = vec![PanicOnCloneFrom(usize::MAX); len];
     let mut unpacked = vec![PanicOnCloneFrom(usize::MAX); len];
     let mut direct = vec![PanicOnCloneFrom(usize::MAX); len];
 
+    // Exercises recursive pack (`w_src`), recursive unpack (`w_src`),
+    // contiguous unpack (`w_dst`), and recursive self-copy (`w_src -> w_dst`).
     copy_region_payload::<_, 3, true>(&w_src, &src, &mut payload);
+    copy_region_payload::<_, 3, false>(&w_src, &payload, &mut roundtrip);
+    assert_eq!(roundtrip, src);
     copy_region_payload::<_, 3, false>(&w_dst, &payload, &mut unpacked);
     copy_region_between(&w_src, &w_dst, &src, &mut direct);
     assert_eq!(direct, unpacked);
@@ -1214,6 +1219,8 @@ fn exchange_counts_reset_invalidates_cached_key() {
     let mut counts = ExchangeCounts::default();
     let peers = count_test_peers(&[(2, 0), (3, 2)]);
     prepare_exchange_counts(&peers, 2, 2, CommunicationMode::AllToAllv, &mut counts).unwrap();
+    let prior_send = counts.send_counts.clone();
+    let prior_receive = counts.receive_counts.clone();
     let cached_key = ValidatedExchangeKey {
         extra_count: 2,
         source_len: 10,
@@ -1238,6 +1245,8 @@ fn exchange_counts_reset_invalidates_cached_key() {
         .is_err()
     );
     assert_eq!(counts.validated, Some(cached_key));
+    assert_eq!(counts.send_counts, prior_send);
+    assert_eq!(counts.receive_counts, prior_receive);
 
     // Post-reset failure (peer coordinate 1 >= coordinate_extent 1) must clear
     // `validated` automatically without requiring a manual reset.
