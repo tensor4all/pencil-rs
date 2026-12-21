@@ -1118,39 +1118,127 @@ fn copy_region_payload<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bo
     if walk.run_len == 0 {
         return;
     }
-    // Group neighboring z planes so the strided x walk reuses each storage
-    // cache line before moving on. Four complex doubles fill a 64-byte line.
-    const STRIP: usize = 4;
-    if N == 3 && walk.run_stride > 1 && walk.stride[2] == 1 && walk.extent[2] >= STRIP {
-        let plane = walk.run_len * walk.extent[1];
-        for z in (0..walk.extent[2]).step_by(STRIP) {
-            let width = STRIP.min(walk.extent[2] - z);
-            for y in 0..walk.extent[1] {
-                let row = z * plane + y * walk.run_len;
-                let storage = walk.start + z + y * walk.stride[1];
-                for x in 0..walk.run_len {
-                    let offset = storage + x * walk.run_stride;
-                    if PAYLOAD_IS_DESTINATION {
-                        copy_run(
-                            &mut destination[row + x..],
-                            plane,
-                            &source[offset..],
-                            1,
-                            width,
-                        );
-                    } else {
-                        copy_run(
-                            &mut destination[offset..],
-                            1,
-                            &source[row + x..],
-                            plane,
-                            width,
-                        );
+    const TILE: usize = 32;
+    if walk.run_stride > 1 {
+        if N == 3 && walk.stride[1] == 1 {
+            let nx = walk.run_len;
+            let ny = walk.extent[1];
+            let nz = walk.extent[2];
+            let plane = nx * ny;
+            let sz = walk.stride[2];
+            let sx = walk.run_stride;
+            for z in 0..nz {
+                let p_base = z * plane;
+                let s_base = walk.start + z * sz;
+                if PAYLOAD_IS_DESTINATION {
+                    for y0 in (0..ny).step_by(TILE) {
+                        let y_end = (y0 + TILE).min(ny);
+                        for x0 in (0..nx).step_by(TILE) {
+                            let x_end = (x0 + TILE).min(nx);
+                            for y in y0..y_end {
+                                let p_row = p_base + y * nx;
+                                let s_y = s_base + y;
+                                for x in x0..x_end {
+                                    destination[p_row + x] = source[s_y + x * sx];
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for x0 in (0..nx).step_by(TILE) {
+                        let x_end = (x0 + TILE).min(nx);
+                        for y0 in (0..ny).step_by(TILE) {
+                            let y_end = (y0 + TILE).min(ny);
+                            for x in x0..x_end {
+                                let s_col = s_base + x * sx;
+                                let p_x = p_base + x;
+                                for y in y0..y_end {
+                                    destination[s_col + y] = source[p_x + y * nx];
+                                }
+                            }
+                        }
                     }
                 }
             }
+            return;
         }
-        return;
+        if N == 3 && walk.stride[2] == 1 {
+            let nx = walk.run_len;
+            let ny = walk.extent[1];
+            let nz = walk.extent[2];
+            let plane = nx * ny;
+            let sy = walk.stride[1];
+            let sx = walk.run_stride;
+            for y in 0..ny {
+                let p_y = y * nx;
+                let s_y = walk.start + y * sy;
+                if PAYLOAD_IS_DESTINATION {
+                    for z0 in (0..nz).step_by(TILE) {
+                        let z_end = (z0 + TILE).min(nz);
+                        for x0 in (0..nx).step_by(TILE) {
+                            let x_end = (x0 + TILE).min(nx);
+                            for z in z0..z_end {
+                                let p_row = z * plane + p_y;
+                                let s_z = s_y + z;
+                                for x in x0..x_end {
+                                    destination[p_row + x] = source[s_z + x * sx];
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for x0 in (0..nx).step_by(TILE) {
+                        let x_end = (x0 + TILE).min(nx);
+                        for z0 in (0..nz).step_by(TILE) {
+                            let z_end = (z0 + TILE).min(nz);
+                            for x in x0..x_end {
+                                let s_col = s_y + x * sx;
+                                let p_x = p_y + x;
+                                for z in z0..z_end {
+                                    destination[s_col + z] = source[z * plane + p_x];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if N == 2 && walk.stride[1] == 1 {
+            let nx = walk.run_len;
+            let ny = walk.extent[1];
+            let sx = walk.run_stride;
+            let s_base = walk.start;
+            if PAYLOAD_IS_DESTINATION {
+                for y0 in (0..ny).step_by(TILE) {
+                    let y_end = (y0 + TILE).min(ny);
+                    for x0 in (0..nx).step_by(TILE) {
+                        let x_end = (x0 + TILE).min(nx);
+                        for y in y0..y_end {
+                            let p_row = y * nx;
+                            let s_y = s_base + y;
+                            for x in x0..x_end {
+                                destination[p_row + x] = source[s_y + x * sx];
+                            }
+                        }
+                    }
+                }
+            } else {
+                for x0 in (0..nx).step_by(TILE) {
+                    let x_end = (x0 + TILE).min(nx);
+                    for y0 in (0..ny).step_by(TILE) {
+                        let y_end = (y0 + TILE).min(ny);
+                        for x in x0..x_end {
+                            let s_col = s_base + x * sx;
+                            for y in y0..y_end {
+                                destination[s_col + y] = source[y * nx + x];
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
     }
     let mut counter = [0usize; N];
     let mut storage_offset = walk.start;
