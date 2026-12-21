@@ -100,7 +100,15 @@ crate::protocol_tests::pin_protocol! {
 }
 
 mod sealed {
-    pub trait Scalar {}
+    use super::CollectiveError;
+
+    pub trait Scalar: Sized {
+        fn accumulate_mapped_sum(
+            local: &mut Result<Self, CollectiveError>,
+            flags: &mut [u32; 6],
+            value: Self,
+        );
+    }
     pub trait Ordered {}
     pub trait NormOutput {}
     pub trait Truth {}
@@ -272,7 +280,21 @@ pub trait TruthValue: sealed::Truth + Copy + 'static {
 
 macro_rules! impl_integer_scalar {
     ($($ty:ty),+ $(,)?) => {$(
-        impl sealed::Scalar for $ty {}
+        impl sealed::Scalar for $ty {
+            #[inline]
+            fn accumulate_mapped_sum(
+                local: &mut Result<Self, CollectiveError>,
+                _flags: &mut [u32; 6],
+                value: Self,
+            ) {
+                if let Ok(sum) = local {
+                    match sum.checked_add(value) {
+                        Some(next) => *sum = next,
+                        None => *local = Err(CollectiveError::IntegerOverflow),
+                    }
+                }
+            }
+        }
         impl sealed::Ordered for $ty {}
         impl sealed::Truth for $ty {}
 
@@ -356,7 +378,25 @@ macro_rules! impl_integer_scalar {
 
 macro_rules! impl_float_scalar {
     ($ty:ty, $norm:ty, $sum_component:ident) => {
-        impl sealed::Scalar for $ty {}
+        impl sealed::Scalar for $ty {
+            #[inline]
+            fn accumulate_mapped_sum(
+                local: &mut Result<Self, CollectiveError>,
+                flags: &mut [u32; 6],
+                value: Self,
+            ) {
+                if !value.is_finite() {
+                    flags[0] |= u32::from(value.is_nan());
+                    flags[1] |= u32::from(value.is_infinite() && value.is_sign_positive());
+                    flags[2] |= u32::from(value.is_infinite() && value.is_sign_negative());
+                }
+                if let Ok(sum) = local {
+                    // `local` starts at +0.0 and never becomes -0.0, so direct
+                    // addition matches `0.0 + sum + value` bit-for-bit.
+                    *sum += value;
+                }
+            }
+        }
         impl sealed::Ordered for $ty {}
         impl sealed::Truth for $ty {}
 
@@ -462,7 +502,21 @@ macro_rules! impl_float_scalar {
 
 macro_rules! impl_complex_scalar {
     ($ty:ty, $norm:ty, $sum_component:ident, $flags:ident) => {
-        impl sealed::Scalar for $ty {}
+        impl sealed::Scalar for $ty {
+            #[inline]
+            fn accumulate_mapped_sum(
+                local: &mut Result<Self, CollectiveError>,
+                flags: &mut [u32; 6],
+                value: Self,
+            ) {
+                if !value.re.is_finite() || !value.im.is_finite() {
+                    *flags = merge_nonfinite_flags(*flags, $flags(value));
+                }
+                if let Ok(sum) = local {
+                    *sum += value;
+                }
+            }
+        }
         impl sealed::Truth for $ty {}
         impl SupportedScalar for $ty {
             type Norm = $norm;
@@ -1614,7 +1668,8 @@ fn for_each_many<'v, T, F, const N: usize, const M: usize>(
 ) where
     F: FnMut(&[&T]),
 {
-    if p.spatial == 0 {
+    let spatial = p.spatial;
+    if spatial == 0 {
         return;
     }
     for linear in 0..p.extra {
@@ -1626,16 +1681,50 @@ fn for_each_many<'v, T, F, const N: usize, const M: usize>(
             let x = (linear / p.output_strides[axis]) % p.shape[axis];
             for (q, input) in inputs.iter().enumerate() {
                 if input.extra_shape().dimensions()[axis] != 1 {
-                    p.offsets[q] += x * p.strides[q][axis] * p.spatial;
+                    p.offsets[q] += x * p.strides[q][axis] * spatial;
                 }
             }
         }
-        for k in 0..p.spatial {
-            refs.clear();
-            for (offset, input) in p.offsets.iter().zip(inputs) {
-                refs.push(&input.as_slice()[offset + k]);
+        match inputs {
+            [i0] => {
+                let b0 = &i0.as_slice()[p.offsets[0]..p.offsets[0] + spatial];
+                for v0 in b0 {
+                    f(&[v0]);
+                }
             }
-            f(refs);
+            [i0, i1] => {
+                let b0 = &i0.as_slice()[p.offsets[0]..p.offsets[0] + spatial];
+                let b1 = &i1.as_slice()[p.offsets[1]..p.offsets[1] + spatial];
+                for (v0, v1) in b0.iter().zip(b1) {
+                    f(&[v0, v1]);
+                }
+            }
+            [i0, i1, i2] => {
+                let b0 = &i0.as_slice()[p.offsets[0]..p.offsets[0] + spatial];
+                let b1 = &i1.as_slice()[p.offsets[1]..p.offsets[1] + spatial];
+                let b2 = &i2.as_slice()[p.offsets[2]..p.offsets[2] + spatial];
+                for k in 0..spatial {
+                    f(&[&b0[k], &b1[k], &b2[k]]);
+                }
+            }
+            [i0, i1, i2, i3] => {
+                let b0 = &i0.as_slice()[p.offsets[0]..p.offsets[0] + spatial];
+                let b1 = &i1.as_slice()[p.offsets[1]..p.offsets[1] + spatial];
+                let b2 = &i2.as_slice()[p.offsets[2]..p.offsets[2] + spatial];
+                let b3 = &i3.as_slice()[p.offsets[3]..p.offsets[3] + spatial];
+                for k in 0..spatial {
+                    f(&[&b0[k], &b1[k], &b2[k], &b3[k]]);
+                }
+            }
+            _ => {
+                for k in 0..spatial {
+                    refs.clear();
+                    for (offset, input) in p.offsets.iter().zip(inputs) {
+                        refs.push(&input.as_slice()[offset + k]);
+                    }
+                    f(refs);
+                }
+            }
         }
     }
 }
@@ -1890,8 +1979,10 @@ fn for_each_pair<A, B, F, const N: usize, const M: usize>(
                 ri += index * plan.right_strides[axis];
             }
         }
-        for k in 0..plan.spatial {
-            f(&ls[li * plan.spatial + k], &rs[ri * plan.spatial + k]);
+        let lb = &ls[li * plan.spatial..(li + 1) * plan.spatial];
+        let rb = &rs[ri * plan.spatial..(ri + 1) * plan.spatial];
+        for (a, b) in lb.iter().zip(rb) {
+            f(a, b);
         }
     }
 }
@@ -2027,17 +2118,13 @@ where
 
 /// Folds one mapped value into a running checked sum and merges its non-finite
 /// flags. Additions stop after the first failure, but flags keep updating.
+#[inline]
 fn accumulate_mapped_sum<T: SupportedScalar>(
     local: &mut Result<T, CollectiveError>,
     flags: &mut [u32; 6],
     value: T,
 ) {
-    *flags = merge_nonfinite_flags(*flags, value.nonfinite_flags());
-    // local_sum([sum, value]) is one checked step; sum starts at +0.0 and
-    // never becomes -0.0, so the leading +0.0 leaves non-NaN partials unchanged.
-    if let Ok(sum) = local.as_ref() {
-        *local = T::local_sum(&[*sum, value]);
-    }
+    T::accumulate_mapped_sum(local, flags, value);
 }
 
 fn mapped_extreme_layout<L, T, U, F, const N: usize, const M: usize>(
