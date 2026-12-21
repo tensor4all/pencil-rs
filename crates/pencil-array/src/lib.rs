@@ -336,7 +336,7 @@ mod topology;
 mod transpose;
 // `local_transpose_offsets` is kept in this Aeneas-extracted kernel as the
 // reference oracle verified by `local_transpose::tests`.
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 mod transpose_kernel;
 mod view;
 

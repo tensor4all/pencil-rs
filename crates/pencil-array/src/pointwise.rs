@@ -495,6 +495,30 @@ fn many_scratch<'a, A, const N: usize, const M: usize>(
     })
 }
 
+fn for_each_many_fixed<const K: usize, A, U, const N: usize, const M: usize>(
+    plan: &OutputPlan,
+    strides: &[InputStrides],
+    inputs: &[PencilArrayView<'_, A, N, M>; K],
+    output: &mut [U],
+    mut visit_point: impl FnMut(&mut U, &[&A; K]),
+) {
+    let spatial = plan.spatial;
+    let slices: [&[A]; K] = std::array::from_fn(|i| inputs[i].as_slice());
+    let mut bases = [0usize; K];
+    for_each_output_point(
+        plan,
+        strides,
+        &mut bases,
+        output,
+        &mut (),
+        |(), b| std::array::from_fn::<&[A], K, _>(|i| &slices[i][b[i]..b[i] + spatial]),
+        |(), out, blocks, k| {
+            let refs: [&A; K] = std::array::from_fn(|i| &blocks[i][k]);
+            visit_point(out, &refs);
+        },
+    );
+}
+
 /// Applies a closure to each point of a non-empty homogeneous input slice.
 /// Inputs may broadcast singleton extra dimensions; the output is caller-provided.
 /// All validation completes before callbacks run, so validation errors leave
@@ -515,94 +539,39 @@ where
     let spatial = plan.spatial;
     let strides = input_strides.as_slice();
     let os = output.as_mut_slice();
-    match inputs {
-        [i0] => {
-            let s0 = i0.as_slice();
-            for_each_output_point(
-                &plan,
-                strides,
-                &mut [0; 1],
-                os,
-                &mut (),
-                |(), b| &s0[b[0]..b[0] + spatial],
-                |(), out, b0, k| *out = f(&[&b0[k]]),
-            );
-        }
-        [i0, i1] => {
-            let (s0, s1) = (i0.as_slice(), i1.as_slice());
-            for_each_output_point(
-                &plan,
-                strides,
-                &mut [0; 2],
-                os,
-                &mut (),
-                |(), b| (&s0[b[0]..b[0] + spatial], &s1[b[1]..b[1] + spatial]),
-                |(), out, &(b0, b1), k| *out = f(&[&b0[k], &b1[k]]),
-            );
-        }
-        [i0, i1, i2] => {
-            let (s0, s1, s2) = (i0.as_slice(), i1.as_slice(), i2.as_slice());
-            for_each_output_point(
-                &plan,
-                strides,
-                &mut [0; 3],
-                os,
-                &mut (),
-                |(), b| {
-                    (
-                        &s0[b[0]..b[0] + spatial],
-                        &s1[b[1]..b[1] + spatial],
-                        &s2[b[2]..b[2] + spatial],
-                    )
-                },
-                |(), out, &(b0, b1, b2), k| *out = f(&[&b0[k], &b1[k], &b2[k]]),
-            );
-        }
-        [i0, i1, i2, i3] => {
-            let (s0, s1, s2, s3) = (i0.as_slice(), i1.as_slice(), i2.as_slice(), i3.as_slice());
-            for_each_output_point(
-                &plan,
-                strides,
-                &mut [0; 4],
-                os,
-                &mut (),
-                |(), b| {
-                    (
-                        &s0[b[0]..b[0] + spatial],
-                        &s1[b[1]..b[1] + spatial],
-                        &s2[b[2]..b[2] + spatial],
-                        &s3[b[3]..b[3] + spatial],
-                    )
-                },
-                |(), out, &(b0, b1, b2, b3), k| *out = f(&[&b0[k], &b1[k], &b2[k], &b3[k]]),
-            );
-        }
-        _ => {
-            let mut scratch = many_scratch(inputs)?;
-            let mut state = (scratch.blocks, scratch.refs);
-            for_each_output_point(
-                &plan,
-                strides,
-                &mut scratch.base_offsets,
-                os,
-                &mut state,
-                |(blocks, refs), bases| {
-                    blocks.clear();
-                    refs.clear();
-                    for (input, &base) in inputs.iter().zip(bases) {
-                        let slice = &input.as_slice()[base..base + spatial];
-                        blocks.push(slice);
-                        refs.push(&slice[0]);
-                    }
-                },
-                |(blocks, refs), out, &(), k| {
-                    for (slot, slice) in refs.iter_mut().zip(blocks.iter()) {
-                        *slot = &slice[k];
-                    }
-                    *out = f(refs);
-                },
-            );
-        }
+    if let Ok(arr) = <&[PencilArrayView<'_, A, N, M>; 1]>::try_from(inputs) {
+        for_each_many_fixed(&plan, strides, arr, os, |out, refs| *out = f(refs));
+    } else if let Ok(arr) = <&[PencilArrayView<'_, A, N, M>; 2]>::try_from(inputs) {
+        for_each_many_fixed(&plan, strides, arr, os, |out, refs| *out = f(refs));
+    } else if let Ok(arr) = <&[PencilArrayView<'_, A, N, M>; 3]>::try_from(inputs) {
+        for_each_many_fixed(&plan, strides, arr, os, |out, refs| *out = f(refs));
+    } else if let Ok(arr) = <&[PencilArrayView<'_, A, N, M>; 4]>::try_from(inputs) {
+        for_each_many_fixed(&plan, strides, arr, os, |out, refs| *out = f(refs));
+    } else {
+        let mut scratch = many_scratch(inputs)?;
+        let mut state = (scratch.blocks, scratch.refs);
+        for_each_output_point(
+            &plan,
+            strides,
+            &mut scratch.base_offsets,
+            os,
+            &mut state,
+            |(blocks, refs), bases| {
+                blocks.clear();
+                refs.clear();
+                for (input, &base) in inputs.iter().zip(bases) {
+                    let slice = &input.as_slice()[base..base + spatial];
+                    blocks.push(slice);
+                    refs.push(&slice[0]);
+                }
+            },
+            |(blocks, refs), out, &(), k| {
+                for (slot, slice) in refs.iter_mut().zip(blocks.iter()) {
+                    *slot = &slice[k];
+                }
+                *out = f(refs);
+            },
+        );
     }
     Ok(())
 }
@@ -641,94 +610,39 @@ where
     let spatial = plan.spatial;
     let strides = input_strides.as_slice();
     let os = left.as_mut_slice();
-    match inputs {
-        [i0] => {
-            let s0 = i0.as_slice();
-            for_each_output_point(
-                &plan,
-                strides,
-                &mut [0; 1],
-                os,
-                &mut (),
-                |(), b| &s0[b[0]..b[0] + spatial],
-                |(), out, b0, k| *out = f(out, &[&b0[k]]),
-            );
-        }
-        [i0, i1] => {
-            let (s0, s1) = (i0.as_slice(), i1.as_slice());
-            for_each_output_point(
-                &plan,
-                strides,
-                &mut [0; 2],
-                os,
-                &mut (),
-                |(), b| (&s0[b[0]..b[0] + spatial], &s1[b[1]..b[1] + spatial]),
-                |(), out, &(b0, b1), k| *out = f(out, &[&b0[k], &b1[k]]),
-            );
-        }
-        [i0, i1, i2] => {
-            let (s0, s1, s2) = (i0.as_slice(), i1.as_slice(), i2.as_slice());
-            for_each_output_point(
-                &plan,
-                strides,
-                &mut [0; 3],
-                os,
-                &mut (),
-                |(), b| {
-                    (
-                        &s0[b[0]..b[0] + spatial],
-                        &s1[b[1]..b[1] + spatial],
-                        &s2[b[2]..b[2] + spatial],
-                    )
-                },
-                |(), out, &(b0, b1, b2), k| *out = f(out, &[&b0[k], &b1[k], &b2[k]]),
-            );
-        }
-        [i0, i1, i2, i3] => {
-            let (s0, s1, s2, s3) = (i0.as_slice(), i1.as_slice(), i2.as_slice(), i3.as_slice());
-            for_each_output_point(
-                &plan,
-                strides,
-                &mut [0; 4],
-                os,
-                &mut (),
-                |(), b| {
-                    (
-                        &s0[b[0]..b[0] + spatial],
-                        &s1[b[1]..b[1] + spatial],
-                        &s2[b[2]..b[2] + spatial],
-                        &s3[b[3]..b[3] + spatial],
-                    )
-                },
-                |(), out, &(b0, b1, b2, b3), k| *out = f(out, &[&b0[k], &b1[k], &b2[k], &b3[k]]),
-            );
-        }
-        _ => {
-            let mut scratch = many_scratch(inputs)?;
-            let mut state = (scratch.blocks, scratch.refs);
-            for_each_output_point(
-                &plan,
-                strides,
-                &mut scratch.base_offsets,
-                os,
-                &mut state,
-                |(blocks, refs), bases| {
-                    blocks.clear();
-                    refs.clear();
-                    for (input, &base) in inputs.iter().zip(bases) {
-                        let slice = &input.as_slice()[base..base + spatial];
-                        blocks.push(slice);
-                        refs.push(&slice[0]);
-                    }
-                },
-                |(blocks, refs), out, &(), k| {
-                    for (slot, slice) in refs.iter_mut().zip(blocks.iter()) {
-                        *slot = &slice[k];
-                    }
-                    *out = f(out, refs);
-                },
-            );
-        }
+    if let Ok(arr) = <&[PencilArrayView<'_, A, N, M>; 1]>::try_from(inputs) {
+        for_each_many_fixed(&plan, strides, arr, os, |out, refs| *out = f(out, refs));
+    } else if let Ok(arr) = <&[PencilArrayView<'_, A, N, M>; 2]>::try_from(inputs) {
+        for_each_many_fixed(&plan, strides, arr, os, |out, refs| *out = f(out, refs));
+    } else if let Ok(arr) = <&[PencilArrayView<'_, A, N, M>; 3]>::try_from(inputs) {
+        for_each_many_fixed(&plan, strides, arr, os, |out, refs| *out = f(out, refs));
+    } else if let Ok(arr) = <&[PencilArrayView<'_, A, N, M>; 4]>::try_from(inputs) {
+        for_each_many_fixed(&plan, strides, arr, os, |out, refs| *out = f(out, refs));
+    } else {
+        let mut scratch = many_scratch(inputs)?;
+        let mut state = (scratch.blocks, scratch.refs);
+        for_each_output_point(
+            &plan,
+            strides,
+            &mut scratch.base_offsets,
+            os,
+            &mut state,
+            |(blocks, refs), bases| {
+                blocks.clear();
+                refs.clear();
+                for (input, &base) in inputs.iter().zip(bases) {
+                    let slice = &input.as_slice()[base..base + spatial];
+                    blocks.push(slice);
+                    refs.push(&slice[0]);
+                }
+            },
+            |(blocks, refs), out, &(), k| {
+                for (slot, slice) in refs.iter_mut().zip(blocks.iter()) {
+                    *slot = &slice[k];
+                }
+                *out = f(out, refs);
+            },
+        );
     }
     Ok(())
 }

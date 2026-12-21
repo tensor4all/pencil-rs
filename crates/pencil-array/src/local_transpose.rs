@@ -5,12 +5,8 @@ use thiserror::Error;
 use crate::{
     ArrayError, ManyPencilArray, Pencil, PencilArrayView, PencilArrayViewMut,
     checked::{check_storage_len, local_storage_len},
-    transpose::TransposeWorkspace,
+    transpose::{Strided2d, TransposeWorkspace, copy_2d_oblivious},
 };
-
-// Recursion cutoff for the cache-oblivious 2D transpose; amortizes call
-// overhead without encoding any hardware-specific cache size.
-const RECURSION_BASE: usize = 16;
 
 #[derive(Debug, Error)]
 /// Errors returned by a local transpose operation.
@@ -161,16 +157,16 @@ impl<const N: usize> FusedPlan<N> {
             let cols = self.extents[0];
             let rows = self.extents[1];
             let desc = Strided2d {
-                s_base: 0,
-                d_base: 0,
-                s_col_stride: rows,
-                d_row_stride: cols,
+                src_base: 0,
+                dst_base: 0,
+                src_col_stride: rows,
+                dst_row_stride: cols,
             };
             for (s_blk, d_blk) in src
                 .chunks_exact(self.local_len)
                 .zip(dst.chunks_exact_mut(self.local_len))
             {
-                transpose_2d_oblivious(s_blk, d_blk, desc, 0..rows, 0..cols);
+                copy_2d_oblivious(s_blk, d_blk, desc, 0..rows, 0..cols);
             }
             return;
         }
@@ -186,24 +182,16 @@ impl<const N: usize> FusedPlan<N> {
             return;
         }
 
-        if self.dst_strides[0] == 1
-            && let Some(src_unit) = self.src_unit_axis
-            && src_unit > 0
-        {
-            for (s_blk, d_blk) in src
-                .chunks_exact(self.local_len)
-                .zip(dst.chunks_exact_mut(self.local_len))
-            {
-                self.copy_tiled_general(s_blk, d_blk, src_unit);
-            }
-            return;
-        }
-
+        let Some(src_unit) = self.src_unit_axis else {
+            unreachable!("every non-empty dense permutation has a unit-stride source axis");
+        };
+        debug_assert_eq!(self.dst_strides[0], 1);
+        debug_assert!(src_unit > 0);
         for (s_blk, d_blk) in src
             .chunks_exact(self.local_len)
             .zip(dst.chunks_exact_mut(self.local_len))
         {
-            self.copy_odometer(s_blk, d_blk);
+            self.copy_tiled_general(s_blk, d_blk, src_unit);
         }
     }
 
@@ -243,12 +231,12 @@ impl<const N: usize> FusedPlan<N> {
         let mut d_base = 0usize;
         loop {
             let desc = Strided2d {
-                s_base,
-                d_base,
-                s_col_stride,
-                d_row_stride,
+                src_base: s_base,
+                dst_base: d_base,
+                src_col_stride: s_col_stride,
+                dst_row_stride: d_row_stride,
             };
-            transpose_2d_oblivious(src, dst, desc, 0..rows, 0..cols);
+            copy_2d_oblivious(src, dst, desc, 0..rows, 0..cols);
 
             let mut advanced = false;
             for axis in 1..self.rank {
@@ -270,69 +258,6 @@ impl<const N: usize> FusedPlan<N> {
                 break;
             }
         }
-    }
-
-    fn copy_odometer<T: Clone>(&self, src: &[T], dst: &mut [T]) {
-        let mut counter = [0usize; N];
-        let mut s_off = 0usize;
-        let mut d_off = 0usize;
-        loop {
-            dst[d_off].clone_from(&src[s_off]);
-            let mut advanced = false;
-            for axis in 0..self.rank {
-                if counter[axis] + 1 < self.extents[axis] {
-                    counter[axis] += 1;
-                    s_off += self.src_strides[axis];
-                    d_off += self.dst_strides[axis];
-                    advanced = true;
-                    break;
-                }
-                s_off -= counter[axis] * self.src_strides[axis];
-                d_off -= counter[axis] * self.dst_strides[axis];
-                counter[axis] = 0;
-            }
-            if !advanced {
-                break;
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Strided2d {
-    s_base: usize,
-    d_base: usize,
-    s_col_stride: usize,
-    d_row_stride: usize,
-}
-
-fn transpose_2d_oblivious<T: Clone>(
-    src: &[T],
-    dst: &mut [T],
-    desc: Strided2d,
-    rows: std::ops::Range<usize>,
-    cols: std::ops::Range<usize>,
-) {
-    let dr = rows.end - rows.start;
-    let dc = cols.end - cols.start;
-    if dr <= RECURSION_BASE && dc <= RECURSION_BASE {
-        for r in rows {
-            let d_row = desc.d_base + r * desc.d_row_stride;
-            let s_r = desc.s_base + r;
-            for c in cols.clone() {
-                dst[d_row + c].clone_from(&src[s_r + c * desc.s_col_stride]);
-            }
-        }
-        return;
-    }
-    if dr >= dc {
-        let mid = rows.start + dr / 2;
-        transpose_2d_oblivious(src, dst, desc, rows.start..mid, cols.clone());
-        transpose_2d_oblivious(src, dst, desc, mid..rows.end, cols);
-    } else {
-        let mid = cols.start + dc / 2;
-        transpose_2d_oblivious(src, dst, desc, rows.clone(), cols.start..mid);
-        transpose_2d_oblivious(src, dst, desc, rows, mid..cols.end);
     }
 }
 

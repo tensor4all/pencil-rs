@@ -504,15 +504,15 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
     }
 }
 
-struct Agreement {
-    extra_count: usize,
+pub(crate) struct Agreement {
+    pub(crate) extra_count: usize,
     prefix_equal: bool,
     tail: [u64; WORD_CHUNK],
     len: usize,
 }
 
 impl Agreement {
-    fn begin<C: CommunicatorCollectives>(
+    pub(crate) fn begin<C: CommunicatorCollectives>(
         comm: &C,
         extra_count: usize,
         len: usize,
@@ -540,7 +540,11 @@ impl Agreement {
 /// A descriptor mismatch always wins. Otherwise a local preflight error wins
 /// locally and skips reservation. `peer_error` is returned when a
 /// peer failed; `local_reservation_error` when this rank could not reserve.
-fn agree_preflight_and_reservation<C: CommunicatorCollectives, T, E: From<TransposeError>>(
+pub(crate) fn agree_preflight_and_reservation<
+    C: CommunicatorCollectives,
+    T,
+    E: From<TransposeError>,
+>(
     comm: &C,
     agreement: &Agreement,
     local: Result<T, E>,

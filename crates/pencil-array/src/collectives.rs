@@ -386,13 +386,16 @@ macro_rules! impl_float_scalar {
                 value: Self,
             ) {
                 if !value.is_finite() {
+                    // `|=` on 0/1 flags matches `merge_nonfinite_flags`'s max.
                     flags[0] |= u32::from(value.is_nan());
                     flags[1] |= u32::from(value.is_infinite() && value.is_sign_positive());
                     flags[2] |= u32::from(value.is_infinite() && value.is_sign_negative());
                 }
                 if let Ok(sum) = local {
-                    // `local` starts at +0.0 and never becomes -0.0, so direct
-                    // addition matches `0.0 + sum + value` bit-for-bit.
+                    // `local` starts at +0.0 and never becomes -0.0 under
+                    // round-to-nearest-even, so direct addition matches
+                    // `0.0 + sum + value` for all non-NaN partial sums; final
+                    // NaN/Inf outcomes are reconstructed from `flags`.
                     *sum += value;
                 }
             }

@@ -1148,23 +1148,24 @@ fn copy_run<T: Copy>(
 }
 
 #[derive(Clone, Copy)]
-struct StridedCopy2d {
-    src_base: usize,
-    dst_base: usize,
-    src_col_stride: usize,
-    dst_row_stride: usize,
+pub(crate) struct Strided2d {
+    pub(crate) src_base: usize,
+    pub(crate) dst_base: usize,
+    pub(crate) src_col_stride: usize,
+    pub(crate) dst_row_stride: usize,
 }
 
 /// Cache-oblivious recursive 2D transpose where `src` is contiguous along
 /// `rows` and `dst` is contiguous along `cols`. Uses divide-and-conquer rather
 /// than architecture-specific cache tile constants.
-fn copy_2d_oblivious<T: Copy>(
+pub(crate) fn copy_2d_oblivious<T: Clone>(
     src: &[T],
     dst: &mut [T],
-    desc: StridedCopy2d,
+    desc: Strided2d,
     rows: Range<usize>,
     cols: Range<usize>,
 ) {
+    // Amortizes recursive call overhead without encoding any hardware cache size.
     const RECURSION_BASE: usize = 16;
     let dr = rows.end - rows.start;
     let dc = cols.end - cols.start;
@@ -1173,7 +1174,7 @@ fn copy_2d_oblivious<T: Copy>(
             let d_row = desc.dst_base + r * desc.dst_row_stride;
             let s_r = desc.src_base + r;
             for c in cols.clone() {
-                dst[d_row + c] = src[s_r + c * desc.src_col_stride];
+                dst[d_row + c].clone_from(&src[s_r + c * desc.src_col_stride]);
             }
         }
         return;
@@ -1218,7 +1219,7 @@ fn copy_region_payload<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bo
                     copy_2d_oblivious(
                         source,
                         destination,
-                        StridedCopy2d {
+                        Strided2d {
                             src_base: s_base,
                             dst_base: p_base,
                             src_col_stride: walk.run_stride,
@@ -1231,7 +1232,7 @@ fn copy_region_payload<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bo
                     copy_2d_oblivious(
                         source,
                         destination,
-                        StridedCopy2d {
+                        Strided2d {
                             src_base: p_base,
                             dst_base: s_base,
                             src_col_stride: nx,
@@ -1256,7 +1257,7 @@ fn copy_region_payload<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bo
                     copy_2d_oblivious(
                         source,
                         destination,
-                        StridedCopy2d {
+                        Strided2d {
                             src_base: s_base,
                             dst_base: p_base,
                             src_col_stride: walk.run_stride,
@@ -1269,7 +1270,7 @@ fn copy_region_payload<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bo
                     copy_2d_oblivious(
                         source,
                         destination,
-                        StridedCopy2d {
+                        Strided2d {
                             src_base: p_base,
                             dst_base: s_base,
                             src_col_stride: plane,
@@ -1289,7 +1290,7 @@ fn copy_region_payload<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bo
                 copy_2d_oblivious(
                     source,
                     destination,
-                    StridedCopy2d {
+                    Strided2d {
                         src_base: walk.start,
                         dst_base: 0,
                         src_col_stride: walk.run_stride,
@@ -1302,7 +1303,7 @@ fn copy_region_payload<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bo
                 copy_2d_oblivious(
                     source,
                     destination,
-                    StridedCopy2d {
+                    Strided2d {
                         src_base: 0,
                         dst_base: walk.start,
                         src_col_stride: nx,
@@ -1579,7 +1580,7 @@ fn copy_region_between<T: Copy, const N: usize>(
     debug_assert_eq!(source_walk.outer_len, destination_walk.outer_len);
     debug_assert_eq!(source_walk.run_len, destination_walk.run_len);
     debug_assert_eq!(source_walk.extent, destination_walk.extent);
-    if N == 3 {
+    if N == 3 && !(source_walk.run_stride == 1 && destination_walk.run_stride == 1) {
         let nx = source_walk.run_len;
         let ny = source_walk.extent[1];
         let nz = source_walk.extent[2];
@@ -1588,7 +1589,7 @@ fn copy_region_between<T: Copy, const N: usize>(
                 copy_2d_oblivious(
                     source_storage,
                     destination_storage,
-                    StridedCopy2d {
+                    Strided2d {
                         src_base: source_walk.start + z * source_walk.stride[2],
                         dst_base: destination_walk.start + z * destination_walk.stride[2],
                         src_col_stride: source_walk.stride[1],
@@ -1605,7 +1606,7 @@ fn copy_region_between<T: Copy, const N: usize>(
                 copy_2d_oblivious(
                     source_storage,
                     destination_storage,
-                    StridedCopy2d {
+                    Strided2d {
                         src_base: source_walk.start + z * source_walk.stride[2],
                         dst_base: destination_walk.start + z * destination_walk.stride[2],
                         src_col_stride: source_walk.run_stride,
@@ -1622,7 +1623,7 @@ fn copy_region_between<T: Copy, const N: usize>(
                 copy_2d_oblivious(
                     source_storage,
                     destination_storage,
-                    StridedCopy2d {
+                    Strided2d {
                         src_base: source_walk.start + y * source_walk.stride[1],
                         dst_base: destination_walk.start + y * destination_walk.stride[1],
                         src_col_stride: source_walk.stride[2],
@@ -1639,7 +1640,7 @@ fn copy_region_between<T: Copy, const N: usize>(
                 copy_2d_oblivious(
                     source_storage,
                     destination_storage,
-                    StridedCopy2d {
+                    Strided2d {
                         src_base: source_walk.start + y * source_walk.stride[1],
                         dst_base: destination_walk.start + y * destination_walk.stride[1],
                         src_col_stride: source_walk.run_stride,
@@ -1800,9 +1801,9 @@ fn append_usizes(descriptor: &mut Vec<u64>, values: &[usize]) {
     descriptor.extend(values.iter().copied().map(|value| value as u64));
 }
 
-/// Agrees the execution descriptor and local preflight result while fusing the
-/// final descriptor chunk with the preflight failure bit into one MAX reduction
-/// (matching the point-to-point transport's protocol).
+/// Agrees the execution descriptor and local preflight result by reusing the
+/// shared chunked complemented-MAX agreement (`Agreement::begin` and
+/// `agree_preflight_and_reservation` with `reserved = true`).
 ///
 /// Descriptor mismatch always takes priority over preflight failure, and a
 /// rank-local preflight error wins locally over `CollectivePreconditionFailed`.
@@ -1818,49 +1819,27 @@ where
     C: CommunicatorCollectives,
     T: Equivalence,
 {
-    let (len, mut words) = checked_execute_words::<_, T, N, M>(
+    let (len, words) = checked_execute_words::<_, T, N, M>(
         plan,
         communicator,
         source_extra_shape,
         destination_extra_shape,
         operation,
     )?;
-    // Every execution descriptor has at least the fixed schema/operation words.
-    // Leave one non-empty tail chunk (1..=WORD_CHUNK) to fuse with preflight.
-    let prefix = (len - 1) / WORD_CHUNK * WORD_CHUNK;
-    let prefix_equal = agree_descriptor_words(communicator, words.by_ref().take(prefix));
-    let mut tail = [0u64; WORD_CHUNK];
-    let tail_len = len - prefix;
-    for (slot, word) in tail[..tail_len].iter_mut().zip(words) {
-        *slot = word;
-    }
-
-    let local = preflight();
-    let count = 2 * tail_len + 1;
-    let mut wire = [0u64; 2 * WORD_CHUNK + 1];
-    let mut reduced = [0u64; 2 * WORD_CHUNK + 1];
-    wire[0] = u64::from(local.is_err());
-    expand_for_max(&tail[..tail_len], &mut wire[1..count]);
-    communicator.all_reduce_into(
-        &wire[..count],
-        &mut reduced[..count],
-        SystemOperation::max(),
+    let agreement = crate::point_to_point_transpose::Agreement::begin(
+        communicator,
+        source_extra_shape.element_count(),
+        len,
+        words,
     );
-    let (maximum, complemented_minimum) = reduced[1..count].split_at(tail_len);
-    if !prefix_equal
-        || maximum
-            .iter()
-            .zip(complemented_minimum)
-            .any(|(&max_word, &comp_min)| max_word != !comp_min)
-    {
-        return Err(TransposeError::CollectiveDescriptorMismatch);
-    }
-    if reduced[0] != 0 {
-        return Err(local
-            .err()
-            .unwrap_or(TransposeError::CollectivePreconditionFailed));
-    }
-    local
+    crate::point_to_point_transpose::agree_preflight_and_reservation(
+        communicator,
+        &agreement,
+        preflight(),
+        true,
+        TransposeError::CollectivePreconditionFailed,
+        TransposeError::PreparationFailed,
+    )
 }
 
 /// Only a matching fixed header permits variable-sized reductions.
