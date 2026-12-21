@@ -388,8 +388,9 @@ def OwnershipContract (run : Run) (x : Member α) (ws : Workspace) : Prop :=
 
 /-- The same-type carrier stores its current payload in `dst`; `src` is an
 immutable out-of-place input. Plan identity is fixed by the run parameter.
-`descriptorReady = false` is any failure of `begin_run`'s `agree_execution_descriptor_ref`:
-a header or descriptor-word mismatch, or a failed readiness agreement. It is agreed, so every
+`descriptorReady = false` is any failure of `begin_run`'s execution descriptor
+agreement (`agree_execution_descriptor_and_preflight`: a plan-header or
+chunked complemented-MAX descriptor-word mismatch). It is agreed, so every
 rank reports `otherPreflight` before the run options and the resource checks.
 In-place execution of other plans does not typecheck, so that gate comes first. -/
 def resourceError (run : Run) (sameType : Bool) (x : Member α) (ws : Workspace)
@@ -420,7 +421,7 @@ inductive StandaloneOutcome (n : ℕ) where
 def Completed (run : Run) (before : Member α) (expected : α) : Member α :=
   { before with dst := expected, carrier := if run.inPlace then .active run.dir.flip else before.carrier }
 
-/-- A failed descriptor re-agreement may preempt every resource check except the
+/-- A failed descriptor agreement may preempt every resource check except the
 static in-place gate (`resource_structural_subsumed` covers a structural error).
 Ordinary stage failure permits partial output. Only an overlap panic
 invalidates the workspace. `ipPanic` describes the local unwind only, not an

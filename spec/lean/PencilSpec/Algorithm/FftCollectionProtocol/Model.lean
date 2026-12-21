@@ -132,8 +132,10 @@ theorem agreed_iff [NeZero n] (w : Fin n → Fin 5 → ℕ) (bound : ∀ r i, w 
     exact (bridge.2 (fun r _ s _ => (h r).trans (h s).symm) i).symm
 
 /-- One rank's call. `collection = false` is a single call arriving at the same
-10-word MAX with its plan header. `ready` is the readiness of
-`collective_descriptor_ref` (`distributed.rs:745-766`). -/
+10-word MAX with its plan header. Execution descriptor agreement
+(`agree_execution_descriptor_ref` / `agree_execution_descriptor_and_preflight`,
+`distributed.rs:708-807`) uses stack-allocated 64-word complemented-MAX chunks
+and never allocates on the execution path. -/
 structure RankCall where
   collection : Bool
   dir : ApiDir
@@ -143,7 +145,6 @@ structure RankCall where
   family : BitVec 64
   sources : ℕ
   destinations : ℕ
-  ready : Bool
   desc : DescriptorFields
 
 namespace RankCall
@@ -223,40 +224,209 @@ theorem collectionHeader_fixes_counts {a b : RankCall} (ha : a.collection = true
   exact ⟨op, hb, countWord_inj ba.1 bb.1 (word 2), countWord_inj ba.2.1 bb.2.1 (word 3),
     BitVec.eq_of_toNat_eq (word 4)⟩
 
-/-- `collective_descriptor_ref`'s MIN/MAX comparison, read per word through
-`Preflight.inf'_eq_sup'_iff`: every rank holds the same descriptor. -/
+/-- `agree_descriptor_chunks` (`distributed.rs:708-731`) compares descriptor
+words in stack-allocated 64-word complemented-MAX chunks. Through
+`Preflight.pairedChunks_eq`, all chunks agree iff every rank holds the same
+descriptor words. -/
 def DescriptorAgrees [NeZero n] (calls : Fin n → RankCall) : Prop :=
   ∀ s, (calls s).desc.words = (calls 0).desc.words
 
 instance [NeZero n] (calls : Fin n → RankCall) : Decidable (DescriptorAgrees calls) := by
   unfold DescriptorAgrees; infer_instance
 
-/-- `begin` then `begin_collection`'s `run.validate` (`collections.rs:71-103`,
-`unified/collections.rs:41-59`), as seen by rank `r`. -/
+/-- Bridge between `DescriptorAgrees` and `agree_descriptor_chunks`
+(`Preflight.pairedChunks` with chunk width 64) after `agree_plan_header` fixes
+the descriptor word length `len`. -/
+theorem descriptorAgrees_iff_pairedChunks [NeZero n] (calls : Fin n → RankCall) (len : ℕ)
+    (hlen : ∀ r, (calls r).desc.words.length = len)
+    (bound : ∀ r (i : Fin len), (calls r).desc.words[i.val]'(by rw [hlen r]; exact i.isLt) < 2 ^ 64) :
+    pairedChunks (univ_nonempty (α := Fin n))
+      (fun r (i : Fin len) => (calls r).desc.words[i.val]'(by rw [hlen r]; exact i.isLt)) ↔
+      DescriptorAgrees calls := by
+  rw [pairedChunks_eq (univ_nonempty (α := Fin n)) _ (fun r _ i => bound r i)]
+  constructor
+  · intro h s
+    apply List.ext_getElem (by rw [hlen s, hlen 0])
+    intro i hi1 hi2
+    have hEq := congrFun (h s (mem_univ _) 0 (mem_univ _)) ⟨i, by rw [← hlen s]; exact hi1⟩
+    exact hEq
+  · intro h r _ t _
+    funext i
+    have hrt : (calls r).desc.words = (calls t).desc.words := (h r).trans (h t).symm
+    simp only [hrt]
+
+/-- Exact model of `agree_execution_descriptor_and_preflight` (`distributed.rs:751-807`)
+for a non-empty descriptor of length `len > 0` after `agree_plan_header` passes:
+prefix chunks run `agree_descriptor_chunks`, `validate` and conditional `preflight`
+run locally, and the final tail chunk is fused with `wire[0] = u64::from(local.is_err())`
+into one stack-allocated MAX all-reduce.
+
+Precedence is preserved verbatim: prefix or tail descriptor mismatch returns
+`otherPreflight` ahead of `validate` (`unsupported`) and `preflight` (`localErr` /
+`otherPreflight`). -/
+def fusedDescriptorAndPreflight [NeZero n] {len : ℕ} (_hlen : 0 < len)
+    (word : Fin n → Fin len → ℕ) (validateErr : Fin n → Option Error)
+    (preflightErr : Fin n → Option Error) (r : Fin n) : Option Error :=
+  let pre := (len - 1) / 64 * 64
+  let prefixOk := ∀ (s : Finset (Fin len)), s ∈ (chunkTrace 64 len).take (pre / 64) →
+    ∀ i ∈ s, complement 64 (univ.sup' univ_nonempty fun q => complement 64 (word q i)) =
+      univ.sup' univ_nonempty fun q => word q i
+  let tailOk := ∀ i ∈ chunkSet 64 len (pre / 64),
+    complement 64 (univ.sup' univ_nonempty fun q => complement 64 (word q i)) =
+      univ.sup' univ_nonempty fun q => word q i
+  let localErr (q : Fin n) : Option Error :=
+    if (validateErr q).isNone then preflightErr q else none
+  let reducedFlag : ℕ := univ.sup' univ_nonempty fun q => indicator (localErr q).isSome
+  if ¬ (prefixOk ∧ tailOk) then some .otherPreflight
+  else match validateErr r with
+    | some e => some e
+    | none => if reducedFlag ≠ 0 then some ((localErr r).getD .otherPreflight) else none
+
+theorem fusedDescriptorAndPreflight_spec [NeZero n] {len : ℕ} (hlen : 0 < len)
+    (word : Fin n → Fin len → ℕ)
+    (bound : ∀ q (i : Fin len), word q i < 2 ^ 64)
+    (validateErr : Fin n → Option Error)
+    (validateAgreed : (∀ q, word q = word 0) → ∀ q, validateErr q = validateErr 0)
+    (preflightErr : Fin n → Option Error) (r : Fin n) :
+    fusedDescriptorAndPreflight hlen word validateErr preflightErr r =
+      if ¬ ∀ q, word q = word 0 then some .otherPreflight
+      else match validateErr r with
+        | some e => some e
+        | none =>
+          if ∀ q, preflightErr q = none then none
+          else some ((preflightErr r).getD .otherPreflight) := by
+  have ht := tail_shape len hlen
+  set pre := (len - 1) / 64 * 64
+  have htraceLen : (chunkTrace 64 len).length = pre / 64 + 1 := ht.2.2.2.1
+  have hchunks :
+      ((∀ s ∈ (chunkTrace 64 len).take (pre / 64),
+          ∀ i ∈ s, complement 64 (univ.sup' univ_nonempty fun q => complement 64 (word q i)) =
+            univ.sup' univ_nonempty fun q => word q i) ∧
+       (∀ i ∈ chunkSet 64 len (pre / 64),
+          complement 64 (univ.sup' univ_nonempty fun q => complement 64 (word q i)) =
+            univ.sup' univ_nonempty fun q => word q i)) ↔
+        pairedChunks (univ_nonempty (α := Fin n)) word := by
+    have hlt : pre / 64 < (chunkTrace 64 len).length := by omega
+    have htraceEq : chunkTrace 64 len =
+        (chunkTrace 64 len).take (pre / 64) ++ [chunkSet 64 len (pre / 64)] := by
+      have hlast := List.take_succ_eq_append_getElem hlt
+      have hfull : (chunkTrace 64 len).take (pre / 64 + 1) = chunkTrace 64 len :=
+        List.take_of_length_le (by omega)
+      rw [hfull] at hlast
+      rw [hlast]
+      congr 1; congr 1
+      simp [chunkTrace]
+    unfold pairedChunks
+    conv_rhs => rw [htraceEq]
+    constructor
+    · rintro ⟨hp, htail⟩ s hs
+      simp only [List.mem_append, List.mem_singleton] at hs
+      rcases hs with hs | rfl
+      · exact hp s hs
+      · exact htail
+    · intro h
+      exact ⟨fun s hs => h s (List.mem_append_left _ hs),
+        h _ (List.mem_append_right _ (List.mem_singleton_self _))⟩
+  have hpairEq : pairedChunks (univ_nonempty (α := Fin n)) word ↔ ∀ q, word q = word 0 := by
+    rw [pairedChunks_eq (univ_nonempty (α := Fin n)) word (fun q _ i => bound q i)]
+    exact ⟨fun h q => h q (mem_univ _) 0 (mem_univ _), fun h q _ t _ => (h q).trans (h t).symm⟩
+  have hdescIff :
+      ((∀ s ∈ (chunkTrace 64 len).take (pre / 64),
+          ∀ i ∈ s, complement 64 (univ.sup' univ_nonempty fun q => complement 64 (word q i)) =
+            univ.sup' univ_nonempty fun q => word q i) ∧
+       (∀ i ∈ chunkSet 64 len (pre / 64),
+          complement 64 (univ.sup' univ_nonempty fun q => complement 64 (word q i)) =
+            univ.sup' univ_nonempty fun q => word q i)) ↔ ∀ q, word q = word 0 :=
+    hchunks.trans hpairEq
+  have hsupZero : ∀ (p : Fin n → Bool),
+      (univ.sup' (univ_nonempty (α := Fin n)) fun q => indicator (p q)) = 0 ↔
+        ∀ q, p q = false := by
+    intro p
+    constructor
+    · intro hz q
+      have hle : indicator (p q) ≤ 0 := hz ▸ Finset.le_sup' (fun q => indicator (p q)) (mem_univ q)
+      cases hpq : p q <;> simp [indicator, hpq] at hle ⊢
+    · intro hall
+      apply Nat.le_zero.mp
+      exact Finset.sup'_le _ _ fun q _ => by simp [indicator, hall q]
+  unfold fusedDescriptorAndPreflight
+  change (if ¬ ((∀ s ∈ (chunkTrace 64 len).take (pre / 64),
+      ∀ i ∈ s, complement 64 (univ.sup' univ_nonempty fun q => complement 64 (word q i)) =
+        univ.sup' univ_nonempty fun q => word q i) ∧
+    (∀ i ∈ chunkSet 64 len (pre / 64),
+      complement 64 (univ.sup' univ_nonempty fun q => complement 64 (word q i)) =
+        univ.sup' univ_nonempty fun q => word q i)) then some .otherPreflight
+    else match validateErr r with
+      | some e => some e
+      | none =>
+        if (univ.sup' univ_nonempty fun q =>
+            indicator (if (validateErr q).isNone then preflightErr q else none).isSome) ≠ 0 then
+          some ((if (validateErr r).isNone then preflightErr r else none).getD .otherPreflight)
+        else none) = _
+  by_cases hdesc : ∀ q, word q = word 0
+  · have hok := hdescIff.mpr hdesc
+    rw [ite_eq_right (not_not.mpr hok), ite_eq_right (not_not.mpr hdesc)]
+    have hval := validateAgreed hdesc
+    cases hv : validateErr r with
+    | some e => rfl
+    | none =>
+      have hvAll : ∀ q, validateErr q = none := fun q =>
+        (hval q).trans ((hval r).symm.trans hv)
+      have hflag :
+          (univ.sup' (univ_nonempty (α := Fin n)) fun q =>
+            indicator (if (validateErr q).isNone then preflightErr q else none).isSome) = 0 ↔
+            ∀ q, preflightErr q = none := by
+        rw [hsupZero]
+        constructor
+        · intro h q
+          have hq := h q
+          simp only [hvAll q, Option.isNone_none, ↓reduceIte, Option.isSome_eq_false_iff,
+            Option.isNone_iff_eq_none] at hq
+          exact hq
+        · intro h q
+          simp [hvAll q, h q]
+      by_cases hp : ∀ q, preflightErr q = none
+      · rw [ite_eq_right (not_not.mpr (hflag.mpr hp)), ite_eq_left hp]
+      · have hne : (univ.sup' (univ_nonempty (α := Fin n)) fun q =>
+            indicator (if (validateErr q).isNone then preflightErr q else none).isSome) ≠ 0 :=
+          fun hz => hp (hflag.mp hz)
+        rw [ite_eq_left hne, ite_eq_right hp]
+        simp
+  · have hbad : ¬ ((∀ s ∈ (chunkTrace 64 len).take (pre / 64),
+        ∀ i ∈ s, complement 64 (univ.sup' univ_nonempty fun q => complement 64 (word q i)) =
+          univ.sup' univ_nonempty fun q => word q i) ∧
+      (∀ i ∈ chunkSet 64 len (pre / 64),
+        complement 64 (univ.sup' univ_nonempty fun q => complement 64 (word q i)) =
+          univ.sup' univ_nonempty fun q => word q i)) :=
+      fun h => hdesc (hdescIff.mp h)
+    rw [ite_eq_left hbad, ite_eq_left hdesc]
+
+/-- `begin` then `begin_collection`'s `run.validate` (`collections.rs:72-108`,
+`unified/collections.rs:41-59`), as seen by rank `r`. `agree_execution_descriptor_ref`
+uses stack-allocated 64-word complemented-MAX chunks and never allocates. -/
 def entryAt [NeZero n] (calls : Fin n → RankCall) (r : Fin n) : Option CollectionError :=
   let c := calls r
   if ¬ Agreed fun s => (calls s).headerWords then some .headerMismatch
   else if c.sources ≠ c.destinations then some .countMismatch
   else if c.sources = 0 then some .empty
   else if ¬ Agreed fun s => (calls s).planWords then some .headerMismatch
-  else if ¬ ∀ s, (calls s).ready = true then some .descriptor
   else if ¬ DescriptorAgrees calls then some .headerMismatch
   else if overlapUnsupported c.inPlace c.overlap c.desc.method then some (.member 0 .unsupported)
   else none
 
-/-- The descriptor outcome `entryError` reads: the second header, readiness, then
-the words, in `agree_execution_descriptor_ref`'s order (`distributed.rs:719-726`). -/
+/-- The descriptor outcome `entryError` reads: the second header then the
+chunked descriptor words, in `agree_execution_descriptor_ref`'s order
+(`distributed.rs:733-743`). Execution-path agreement never allocates. -/
 def specDescriptor [NeZero n] (calls : Fin n → RankCall) : Descriptor :=
   if ¬ Agreed fun s => (calls s).planWords then .mismatch
-  else if ¬ ∀ s, (calls s).ready = true then .preparationError
   else if ¬ DescriptorAgrees calls then .mismatch
   else .agreed
 
-/-- The standalone `agree_execution_descriptor_ref` entry sequence. -/
+/-- The standalone `agree_execution_descriptor_and_preflight` descriptor-entry check
+(`distributed.rs:751-799`). -/
 def standaloneEntryAt [NeZero n] (calls : Fin n → RankCall) : Option Error :=
   if (calls 0).collection then some .otherPreflight
   else if ¬ Agreed fun r => (calls r).planWords then some .otherPreflight
-  else if ¬ ∀ r, (calls r).ready = true then some .otherPreflight
   else if ¬ DescriptorAgrees calls then some .otherPreflight
   else none
 
@@ -294,17 +464,14 @@ theorem standaloneEntryAt_eq_standaloneEntryError [NeZero n] (calls : Fin n → 
     standaloneEntryAt calls =
       standaloneEntryError (fun r => (calls r).standaloneHeader) (specDescriptor calls) := by
   by_cases hplan : Agreed fun r => (calls r).planWords
-  · by_cases hready : ∀ r, (calls r).ready = true
-    · by_cases hdesc : DescriptorAgrees calls
-      · have headers := standalonePlanWords_agree_headers calls bounded hplan
-        have first : (calls 0).standaloneHeader.call = .single := by
-          simp [RankCall.standaloneHeader, RankCall.header, single]
-        simp [standaloneEntryAt, specDescriptor, standaloneEntryError, single,
-          hplan, hready, hdesc, first, headers]
-      · simp [standaloneEntryAt, specDescriptor, standaloneEntryError, single,
-          hplan, hready, hdesc]
+  · by_cases hdesc : DescriptorAgrees calls
+    · have headers := standalonePlanWords_agree_headers calls bounded hplan
+      have first : (calls 0).standaloneHeader.call = .single := by
+        simp [RankCall.standaloneHeader, RankCall.header, single]
+      simp [standaloneEntryAt, specDescriptor, standaloneEntryError, single,
+        hplan, hdesc, first, headers]
     · simp [standaloneEntryAt, specDescriptor, standaloneEntryError, single,
-        hplan, hready]
+        hplan, hdesc]
   · simp [standaloneEntryAt, specDescriptor, standaloneEntryError, single, hplan]
 
 private def RankCall.withCollectionFields (c : RankCall) (family : BitVec 64)
@@ -327,12 +494,9 @@ theorem standaloneEntryAt_fixes_run [NeZero n] (calls : Fin n → RankCall) (pla
   have hplan : Agreed fun r => (calls r).planWords := by
     by_contra hnot
     simp [standaloneEntryAt, single, hnot] at entered
-  have hready : ∀ r, (calls r).ready = true := by
-    by_contra hnot
-    simp [standaloneEntryAt, single, hplan, hnot] at entered
   have hdesc : DescriptorAgrees calls := by
     by_contra hnot
-    simp [standaloneEntryAt, single, hplan, hready, hnot] at entered
+    simp [standaloneEntryAt, single, hplan, hnot] at entered
   have words := (agreed_iff _ fun s => (calls s).planWords_lt).1 hplan
   intro r
   have hwords := words r
@@ -398,13 +562,11 @@ theorem entryAt_eq_entryError [NeZero n] {calls : Fin n → RankCall}
     · simp [empty]
     by_cases planned : Agreed fun s => (calls s).planWords
     swap; · simp [count, empty, planned]
-    by_cases ready : ∀ s, (calls s).ready = true
-    swap; · simp [count, empty, planned, ready]
     by_cases same : DescriptorAgrees calls
-    swap; · simp [count, empty, planned, ready, same]
+    swap; · simp [count, empty, planned, same]
     have v := validate_inputs_agree coll bounded wf h planned same r
-    simp only [count, empty, planned, ready, same, RankCall.run, v.1, v.2.1, v.2.2, not_true,
-      ite_false, implies_true]
+    simp only [count, empty, planned, same, RankCall.run, v.1, v.2.1, v.2.2, not_true,
+      ite_false]
     rfl
   · have mixed : ∃ s, (calls s).header ≠ (calls 0).header := by
       by_contra all
@@ -554,7 +716,8 @@ def walk (f : Faults n α) (overlapped rejected : Bool) : ℕ → List Gate → 
 
 /-- One invocation. `structural` is a rank's layout, extent or buffer-length
 preflight failure, which the specification reports as `otherPreflight`.
-`descriptorReady` is a rank's allocation result in `collective_descriptor_ref`. -/
+`descriptorAgreed` is whether `begin_run`'s plan-header and chunked
+complemented-MAX descriptor comparison matched across every rank. -/
 structure Job (n : ℕ) (α : Type) where
   run : Run
   kind : Execution
@@ -562,7 +725,7 @@ structure Job (n : ℕ) (α : Type) where
   structural : Fin n → Option Error
   faults : Faults n α
   expected : Fin n → α
-  descriptorReady : Fin n → Bool := fun _ => true
+  descriptorAgreed : Bool := true
 
 inductive Reply (n : ℕ) (α : Type) where
   | rejected (errors : Fin n → Error)
@@ -627,10 +790,12 @@ def halt (j : Job n α) : Halt n :=
 def static (j : Job n α) : Bool := j.run.inPlace && !(j.kind == .sameType)
 
 /-- `execute_into`, `execute_in_place` and `execute_real` (`same_type.rs:488-557`,
-`real.rs:715-740`). `begin_run` (`unified.rs:1625-1640`) agrees the descriptor,
-whose readiness `collective_valid` agrees, before `run.validate` and the preflight. -/
+`real.rs:715-740`). `begin_run` (`unified.rs:1607-1622`) fuses the final
+descriptor chunk with the preflight flag in `agree_execution_descriptor_and_preflight`,
+preserving precedence: descriptor mismatch wins over `run.validate`, which wins
+over local/peer preflight errors. -/
 def invoke (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) : Reply n α :=
-  if j.static = false ∧ ¬ ∀ r, j.descriptorReady r = true then .rejected fun _ => .otherPreflight
+  if j.static = false ∧ j.descriptorAgreed = false then .rejected fun _ => .otherPreflight
   else if ∀ r, j.pre x ws r = none then
     match j.ipPanic with
     | some o => .unwound o
@@ -639,7 +804,7 @@ def invoke (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) : Reply 
 
 def withEntry [NeZero n] (j : Job n α) (calls : Fin n → RankCall) : Job n α :=
   ⟨(calls 0).run j.run.plan, j.kind, j.transitions, j.structural, j.faults, j.expected,
-    fun r => (calls r).ready && decide (standaloneEntryAt calls = none)⟩
+    decide (standaloneEntryAt calls = none)⟩
 
 end Job
 
@@ -1075,38 +1240,38 @@ theorem invoke_rejects_poisoned (j : Job n α) (x : Fin n → Member α) (ws : F
   · exact absurd (all r) bad
   · exact ⟨_, rfl⟩
 
-/-- A failed descriptor re-agreement on any rank rejects the run on every rank
-with `otherPreflight`, whatever the members, workspaces and structural checks. -/
-theorem invoke_descriptor_unready (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
-    (static : j.static = false) (bad : ¬ ∀ r, j.descriptorReady r = true) :
+/-- A descriptor mismatch rejects the run on every rank with `otherPreflight`,
+whatever the members, workspaces and structural checks. -/
+theorem invoke_descriptor_mismatch (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
+    (static : j.static = false) (bad : j.descriptorAgreed = false) :
     j.invoke x ws = .rejected fun _ => .otherPreflight := by
   unfold Job.invoke
   simp [static, bad]
 
 /-- The specification accepts that rejection ahead of every resource error. -/
-theorem invoke_descriptor_unready_contract (j : Job n α) (x : Fin n → Member α)
-    (ws : Fin n → Ws) (static : j.static = false) (bad : ¬ ∀ r, j.descriptorReady r = true)
+theorem invoke_descriptor_mismatch_contract (j : Job n α) (x : Fin n → Member α)
+    (ws : Fin n → Ws) (static : j.static = false) (bad : j.descriptorAgreed = false)
     (usable : ∀ r, (ws r).poisoned = false) :
     ∃ errors, j.invoke x ws = .rejected errors ∧ ∀ r, errors r = .otherPreflight ∧
       RunContract j.run j.kind (j.expected r) (.preflightErr (errors r)) (x r) (x r) (ws r).abs
         (ws r).abs :=
-  ⟨_, invoke_descriptor_unready j x ws static bad, fun r =>
+  ⟨_, invoke_descriptor_mismatch j x ws static bad, fun r =>
     ⟨rfl, Ws.abs_usable (usable r), .inr (resource_unready static), rfl⟩⟩
 
-/-- With every descriptor ready, a rejected run reports each rank's own preflight
+/-- With matching descriptors, a rejected run reports each rank's own preflight
 error, not `otherPreflight`. -/
-theorem invoke_ready_rejection (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
-    (ready : ∀ r, j.descriptorReady r = true) (bad : ¬ ∀ r, j.pre x ws r = none) :
+theorem invoke_agreed_rejection (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
+    (agreed : j.descriptorAgreed = true) (bad : ¬ ∀ r, j.pre x ws r = none) :
     j.invoke x ws = .rejected fun r => (j.pre x ws r).getD .otherPreflight := by
   unfold Job.invoke
-  simp [ready, bad]
+  simp [agreed, bad]
 
 theorem invoke_checkedStandaloneRun [NeZero n] (j : Job n α) (x : Fin n → Member α)
     (ws : Fin n → Ws)
     (structural : ∀ r, j.structural r = none ∨ j.structural r = some .otherPreflight)
     (usable : ∀ r, (ws r).poisoned = false) :
     CheckedStandaloneRun j.run j.kind j.expected j.structural
-      (decide (∀ r, j.descriptorReady r = true)) (j.invoke x ws).toStandalone x
+      j.descriptorAgreed (j.invoke x ws).toStandalone x
       ((j.invoke x ws).postStates x ws).1 (fun r => (ws r).abs)
       ((j.invoke x ws).postStates x ws).2 := by
   have usableWorkspace (r : Fin n) : (ws r).abs.state = .usable := Ws.abs_usable (usable r)
@@ -1118,16 +1283,16 @@ theorem invoke_checkedStandaloneRun [NeZero n] (j : Job n α) (x : Fin n → Mem
     | false =>
       have hstaticBool : (j.run.inPlace && !(j.kind == .sameType)) = false := by
         simpa [Job.static] using hstatic
-      by_cases hready : ∀ r, j.descriptorReady r = true
-      · have hreadyBool : decide (∀ r, j.descriptorReady r = true) = true := by simp [hready]
+      cases hagreed : j.descriptorAgreed with
+      | true =>
         have hbad : ¬ ∀ r, j.pre x ws r = none := by
           intro hpass
           cases hp : j.ipPanic with
-          | some o => simp [Job.invoke, hstatic, hready, hpass, hp] at hrun
+          | some o => simp [Job.invoke, hstatic, hagreed, hpass, hp] at hrun
           | none =>
             cases hh : j.halt <;>
-              simp [Job.invoke, Job.publish, hstatic, hready, hpass, hp, hh] at hrun
-        have hReply := invoke_ready_rejection j x ws hready hbad
+              simp [Job.invoke, Job.publish, hstatic, hagreed, hpass, hp, hh] at hrun
+        have hReply := invoke_agreed_rejection j x ws hagreed hbad
         have hEq : errors = fun r => (j.pre x ws r).getD .otherPreflight := by
           have hReplyEq := hrun.symm.trans hReply
           injection hReplyEq with hEq
@@ -1138,37 +1303,30 @@ theorem invoke_checkedStandaloneRun [NeZero n] (j : Job n α) (x : Fin n → Mem
           intro r
           rw [pre_usable j x (usable r)]
           exact hnone r
-        have hnotReady : ¬ ∀ r, resourceError j.run (j.kind == .sameType) (x r) (ws r).abs
-            (j.structural r) (decide (∀ s, j.descriptorReady s = true)) = none := by
-          simpa [hreadyBool] using hnot
         have hErrors : standalonePreflightErrors j.run j.kind x
-            (fun r => (ws r).abs) j.structural (decide (∀ r, j.descriptorReady r = true)) =
-              some errors := by
+            (fun r => (ws r).abs) j.structural true = some errors := by
           dsimp [standalonePreflightErrors]
           by_cases hall : ∀ r, resourceError j.run (j.kind == .sameType) (x r) (ws r).abs
-              (j.structural r) (decide (∀ s, j.descriptorReady s = true)) = none
-          · exact (hnotReady hall).elim
+              (j.structural r) true = none
+          · exact (hnot hall).elim
           · simp [hall]
             funext r
-            rw [hEq, hreadyBool]
+            rw [hEq]
             change (resourceError j.run (j.kind == .sameType) (x r) (ws r).abs
               (j.structural r) true).getD .otherPreflight = (j.pre x ws r).getD .otherPreflight
             rw [pre_usable j x (usable r)]
         simp [Reply.toStandalone, Reply.postStates,
           PencilSpec.Spec.Transpose.PreflightFailurePreservesState, hErrors]
-      · have hreadyBool : decide (∀ r, j.descriptorReady r = true) = false := by
-          by_cases hall : ∀ r, j.descriptorReady r = true
-          · exact (hready hall).elim
-          · simp [hall]
-        have hReply := invoke_descriptor_unready j x ws hstatic hready
+      | false =>
+        have hReply := invoke_descriptor_mismatch j x ws hstatic hagreed
         have hEq : errors = fun _ => Error.otherPreflight := by
           have hReplyEq := hrun.symm.trans hReply
           injection hReplyEq with hEq
         subst errors
         have hErrors : standalonePreflightErrors j.run j.kind x
-            (fun r => (ws r).abs) j.structural (decide (∀ r, j.descriptorReady r = true)) =
+            (fun r => (ws r).abs) j.structural false =
               some (fun _ => Error.otherPreflight) := by
-          simp [standalonePreflightErrors, resourceError, hstaticBool, hreadyBool]
+          simp [standalonePreflightErrors, resourceError, hstaticBool]
         simp [Reply.toStandalone, Reply.postStates,
           PencilSpec.Spec.Transpose.PreflightFailurePreservesState, hErrors]
     | true =>
@@ -1181,7 +1339,7 @@ theorem invoke_checkedStandaloneRun [NeZero n] (j : Job n α) (x : Fin n → Mem
         injection hReplyEq with hEq
       subst errors
       have hErrors : standalonePreflightErrors j.run j.kind x
-          (fun r => (ws r).abs) j.structural (decide (∀ r, j.descriptorReady r = true)) =
+          (fun r => (ws r).abs) j.structural j.descriptorAgreed =
             some (fun _ => Error.unsupported) := by
         simp [standalonePreflightErrors, resourceError, hstaticBool]
       simp [Reply.toStandalone, Reply.postStates,
@@ -1195,20 +1353,20 @@ theorem invoke_checkedStandaloneRun [NeZero n] (j : Job n α) (x : Fin n → Mem
     have hstaticBool : (j.run.inPlace && !(j.kind == .sameType)) = false :=
       resource_static (pre_passed j (hpass 0)).1
     have hstatic : j.static = false := by simpa [Job.static] using hstaticBool
-    have hready : ∀ r, j.descriptorReady r = true := by
-      by_contra hbad
-      have hreject := invoke_descriptor_unready j x ws hstatic hbad
-      rw [hrun] at hreject
-      cases hreject
-    have hreadyBool : decide (∀ r, j.descriptorReady r = true) = true := by simp [hready]
+    have hagreed : j.descriptorAgreed = true := by
+      cases h : j.descriptorAgreed
+      · have hreject := invoke_descriptor_mismatch j x ws hstatic h
+        rw [hrun] at hreject
+        cases hreject
+      · rfl
     have hErrors : standalonePreflightErrors j.run j.kind x
-        (fun r => (ws r).abs) j.structural (decide (∀ r, j.descriptorReady r = true)) = none := by
+        (fun r => (ws r).abs) j.structural j.descriptorAgreed = none := by
       have hnone : ∀ r, resourceError j.run (j.kind == .sameType) (x r) (ws r).abs
           (j.structural r) true = none := by
         intro r
         have hp := pre_passed j (hpass r)
         simpa [hp.2.2] using hp.1
-      simp [standalonePreflightErrors, hreadyBool, hnone]
+      simp [standalonePreflightErrors, hagreed, hnone]
     have hRunContract : RunContract j.run j.kind (j.expected origin) .ipPanic
         (x origin) { x origin with carrier := .poisoned } (ws origin).abs (ws origin).abs := by
       simpa [Contract, hrun] using hContract
@@ -1224,20 +1382,20 @@ theorem invoke_checkedStandaloneRun [NeZero n] (j : Job n α) (x : Fin n → Mem
     have hstaticBool : (j.run.inPlace && !(j.kind == .sameType)) = false :=
       resource_static (pre_passed j (hpass 0)).1
     have hstatic : j.static = false := by simpa [Job.static] using hstaticBool
-    have hready : ∀ r, j.descriptorReady r = true := by
-      by_contra hbad
-      have hreject := invoke_descriptor_unready j x ws hstatic hbad
-      rw [hrun] at hreject
-      cases hreject
-    have hreadyBool : decide (∀ r, j.descriptorReady r = true) = true := by simp [hready]
+    have hagreed : j.descriptorAgreed = true := by
+      cases h : j.descriptorAgreed
+      · have hreject := invoke_descriptor_mismatch j x ws hstatic h
+        rw [hrun] at hreject
+        cases hreject
+      · rfl
     have hErrors : standalonePreflightErrors j.run j.kind x
-        (fun r => (ws r).abs) j.structural (decide (∀ r, j.descriptorReady r = true)) = none := by
+        (fun r => (ws r).abs) j.structural j.descriptorAgreed = none := by
       have hnone : ∀ r, resourceError j.run (j.kind == .sameType) (x r) (ws r).abs
           (j.structural r) true = none := by
         intro r
         have hp := pre_passed j (hpass r)
         simpa [hp.2.2] using hp.1
-      simp [standalonePreflightErrors, hreadyBool, hnone]
+      simp [standalonePreflightErrors, hagreed, hnone]
     have hContractDone := by simpa [Contract, hrun] using hContract
     have hDoneContract : out ≠ .ipPanic ∧
         (∀ r, RunContract j.run j.kind (j.expected r) out (x r) (y r) (ws r).abs (next r).abs) :=
@@ -1245,9 +1403,9 @@ theorem invoke_checkedStandaloneRun [NeZero n] (j : Job n α) (x : Fin n → Mem
     have hPanicNone : j.ipPanic = none := by
       cases hp : j.ipPanic with
       | none => rfl
-      | some o => simp [Job.invoke, hstatic, hready, hpass, hp] at hrun
+      | some o => simp [Job.invoke, hstatic, hagreed, hpass, hp] at hrun
     have hPublish : j.publish x ws j.halt = .done out failure y next := by
-      simpa [Job.invoke, hstatic, hready, hpass, hPanicNone] using hrun
+      simpa [Job.invoke, hstatic, hagreed, hpass, hPanicNone] using hrun
     have hNotPreflight : ∀ e, out ≠ .preflightErr e := by
       intro e he
       cases hhalt : j.halt <;> cases hip : j.run.inPlace <;>
@@ -1278,40 +1436,10 @@ theorem invoke_withEntry_checkedStandaloneCall [NeZero n] (j : Job n α)
   let reply := job.invoke x ws
   let states := reply.postStates x ws
   have entryBridge := standaloneEntryAt_eq_standaloneEntryError calls single bounded
-  have jobReadyIff : (∀ r, job.descriptorReady r = true) ↔
-      standaloneEntryError (fun r => (calls r).standaloneHeader) (specDescriptor calls) = none := by
-    constructor
-    · intro h
-      have h0 : (calls 0).ready = true ∧ decide (standaloneEntryAt calls = none) = true := by
-        simpa [job, Job.withEntry, Bool.and_eq_true_iff] using h 0
-      have hentered : decide (standaloneEntryAt calls = none) = true := h0.2
-      have hentered' : standaloneEntryAt calls = none := of_decide_eq_true hentered
-      simpa only [entryBridge] using hentered'
-    · intro hentry r
-      have hentered : standaloneEntryAt calls = none := by
-        rw [entryBridge]
-        exact hentry
-      have hready : (calls r).ready = true := by
-        by_contra hnot
-        have hnotAll : ¬ ∀ s, (calls s).ready = true := by
-          intro hall
-          exact hnot (hall r)
-        have hfail : standaloneEntryAt calls = some .otherPreflight := by
-          simp [standaloneEntryAt, single, hnotAll]
-        rw [hfail] at hentered
-        cases hentered
-      simp [job, Job.withEntry, hready, hentered]
-  have descriptorReadyEq : decide (∀ r, job.descriptorReady r = true) =
+  have descriptorReadyEq : job.descriptorAgreed =
       decide (standaloneEntryError (fun r => (calls r).standaloneHeader)
         (specDescriptor calls) = none) := by
-    by_cases hready : ∀ r, job.descriptorReady r = true
-    · have hentry := jobReadyIff.mp hready
-      simp [hready, hentry]
-    · have hentry : ¬ standaloneEntryError
-          (fun r => (calls r).standaloneHeader) (specDescriptor calls) = none := by
-        intro h
-        exact hready (jobReadyIff.mpr h)
-      simp [hready, hentry]
+    simp [job, Job.withEntry, entryBridge]
   have hdir : job.run.dir = (calls 0).dir := by rfl
   have hip : job.run.inPlace = (calls 0).inPlace := by rfl
   have hov : job.run.overlap = (calls 0).overlap := by rfl
@@ -1404,7 +1532,9 @@ end CBatch
 
 /-- The agreed collection of `run_into` and `run_in_place`
 (`unified/collections.rs:85-162`). Every member uses the same execution kind on
-every rank; for C2R that is the agreed spectrum verdict. -/
+every rank; for C2R that is the agreed spectrum verdict. Once collection entry
+agrees the plan descriptor, each member's allocation-free inner `begin_run`
+always agrees on that same descriptor. -/
 structure Setup (n m : ℕ) (α : Type) [NeZero n] where
   calls : Fin n → RankCall
   plan : ℕ
@@ -1417,9 +1547,6 @@ structure Setup (n m : ℕ) (α : Type) [NeZero n] where
   transitions : ℕ
   faults : Fin m → Faults n α
   expected : Fin n → Fin m → α
-  /-- Whether a rank's allocation succeeds when member `k`'s inner `begin_run`
-  re-agrees the descriptor (`collective_descriptor_ref`, `distributed.rs:744-787`). -/
-  reagreed : Fin m → Fin n → Bool
 
 namespace Setup
 variable [NeZero n] (s : Setup n m α)
@@ -1435,10 +1562,12 @@ def spec : Collection n m α where
   kinds _ := s.kind
   expected := s.expected
 
-/-- Member `k` runs the checked single call with the collection's shared workspace. -/
+/-- Member `k` runs the checked single call with the collection's shared workspace.
+Its descriptor was already agreed at collection entry and `begin_run` performs no
+heap allocation, so `descriptorAgreed = true`. -/
 def job (k : Fin m) : Job n α :=
   ⟨s.run, s.kind k, s.transitions, fun r => s.checks r k, s.faults k, fun r => s.expected r k,
-    s.reagreed k⟩
+    true⟩
 
 def pre (b : CBatch n m α) (r : Fin n) (i : Fin m) : Option Error :=
   (s.job i).pre (b.column i) b.work r
@@ -1503,16 +1632,6 @@ inductive Move : Label n m → Machine n m α → Machine n m α → Prop where
       (bad : memberResult k false (Reply.results (.done out failure y next)) = some errors) :
       Move (.step (.fail ⟨k, h⟩) (.rejected errors)) (.executing b0 b k)
         (.returned (b.update ⟨k, h⟩ y next) (.rejected errors))
-  /-- Member `k`'s inner `begin_run` re-agrees the descriptor before the run's
-  preflight and before an in-place carrier is poisoned (`unified.rs:1625-1640`,
-  `same_type.rs:520-533`). `collective_valid` agrees one rank's allocation
-  failure, so every rank hands `PreparationFailed` (`otherPreflight`) to
-  `member_result` with its arrays and workspace untouched
-  (`executing_invoke_rejected_iff`). -/
-  | unready {b0 b k e errors} (h : k < m)
-      (ran : (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work = .rejected e)
-      (label : memberResult k false (fun r => some (e r)) = some errors) :
-      Move (.step (.fail ⟨k, h⟩) (.rejected errors)) (.executing b0 b k) (.returned b (.rejected errors))
   | panic {b0 b k} (h : k < m)
       (ran : (∃ o, (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work = .unwound o) ∨
         ∃ failure y next, (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work =

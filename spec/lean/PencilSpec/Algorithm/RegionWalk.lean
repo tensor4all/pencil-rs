@@ -479,11 +479,12 @@ theorem storage_inj (h : Preflight L r) {p i p' i' : ℕ} (hp : p < (regionWalk 
 
 end Copy
 
-/-! ## Three-dimensional payload tiles
+/-! ## Three-dimensional payload tiles (historical strip model)
 
-For a contiguous third storage axis, visit a strip of adjacent `z` values
-at each `(x,y)` before moving to the next lane. The logical payload stays
-column-major. The bound on `z` clips the last strip. -/
+For a contiguous third storage axis, visiting a strip of adjacent `z` values at
+each `(x,y)` keeps the logical payload column-major. Production
+`copy_region_payload` and `copy_region_between` in `transpose.rs` now use the
+cache-oblivious 2D divide-and-conquer paths formalized in `Oblivious2D` below. -/
 section Tiles
 
 variable {L : Layout 3} {r : Region 3} {width : ℕ}
@@ -552,6 +553,190 @@ theorem strip_decode (h : Preflight L r) (k : ℕ) (hk : k < r.size) :
   exact ⟨hp, Nat.mod_lt _ (h.ext_pos 1), hx, eq⟩
 
 end Tiles
+
+/-! ## Cache-oblivious 2D divide-and-conquer region transfers
+
+Production `copy_region_payload` (`transpose.rs:1200-1317`) and
+`copy_region_between` (`transpose.rs:1570-1654`) replace fixed strip tiling with
+recursive halving `copy_2d_oblivious`. Every recursive split partitions `[lo, hi)`
+disjointly and exhaustively, and every base-case visit `(r, c)` computes the exact
+same `(storage, payload)` or `(src_storage, dst_storage)` pair as `regionWalk`. -/
+section Oblivious2D
+
+/-- Recursive halving at `mid = lo + (hi - lo) / 2` partitions a non-singleton
+range `[lo, hi)` into two strictly smaller, disjoint, exhaustive subranges. -/
+theorem obliviousSplit_partition (lo hi : ℕ) (h : lo + 1 < hi) :
+    let mid := lo + (hi - lo) / 2
+    lo < mid ∧ mid < hi ∧
+    ∀ i, (lo ≤ i ∧ i < hi) ↔ ((lo ≤ i ∧ i < mid) ∨ (mid ≤ i ∧ i < hi)) ∧
+      ¬ ((lo ≤ i ∧ i < mid) ∧ (mid ≤ i ∧ i < hi)) := by
+  intro mid
+  have h1 : lo < mid := by unfold mid; omega
+  have h2 : mid < hi := by unfold mid; omega
+  refine ⟨h1, h2, fun i => ?_⟩
+  omega
+
+/-- 3D payload `copy_2d_oblivious` with `stride[1] = 1` visits the exact same
+`(storage, payload)` index pair as `payloadCopy (regionWalk L r)` in both
+packing (`true`) and unpacking (`false`) directions. -/
+theorem oblivious_payload_3d_stride1_offsets {L : Layout 3} {r : Region 3}
+    (h : Preflight L r) (unit : L.stride 1 = 1)
+    {x y z : ℕ} (hx : x < r.ext 0) (hy : y < r.ext 1) (hz : z < r.ext 2) :
+    let p := z * r.ext 1 + y
+    let plane := r.ext 0 * r.ext 1
+    let pBase := z * plane
+    let sBase := L.off r.lo + z * L.stride 2
+    let srcPack := sBase + y + x * L.stride 0
+    let dstPack := pBase + y * r.ext 0 + x
+    let srcUnpack := pBase + x + y * r.ext 0
+    let dstUnpack := sBase + x * L.stride 0 + y
+    payloadCopy (regionWalk L r) true p x = (srcPack, dstPack) ∧
+    payloadCopy (regionWalk L r) false p x = (srcUnpack, dstUnpack) := by
+  intro p plane pBase sBase srcPack dstPack srcUnpack dstUnpack
+  have hp : p < (regionWalk L r).outerLen := by
+    rw [Walk.outerLen, Fin.prod_univ_two]
+    change z * r.ext 1 + y < r.ext 1 * r.ext 2
+    rw [Nat.mul_comm (r.ext 1)]
+    exact lt_of_lt_of_le (Nat.add_lt_add_left hy _) (by
+      rw [← Nat.succ_mul]; exact Nat.mul_le_mul_right _ hz)
+  have coord := (regionWalk L r).cursorAt_counter p hp
+  have cy : ((regionWalk L r).cursorAt p).counter 0 = y := by
+    rw [coord]; change (z * r.ext 1 + y) % r.ext 1 = y
+    rw [Nat.mul_comm z, Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt hy]
+  have cz : ((regionWalk L r).cursorAt p).counter 1 = z := by
+    rw [coord]; change ((z * r.ext 1 + y) / r.ext 1) % r.ext 2 = z
+    rw [Nat.mul_comm z, Nat.mul_add_div (h.ext_pos 1), Nat.div_eq_of_lt hy,
+      Nat.add_zero, Nat.mod_eq_of_lt hz]
+  have hoff : ((regionWalk L r).cursorAt p).offset + x * L.stride 0 = srcPack := by
+    rw [((regionWalk L r).cursorAt_spec p hp).2.2, Fin.sum_univ_two, cy, cz]
+    change L.off r.lo + (y * L.stride 1 + z * L.stride 2) + x * L.stride 0 = srcPack
+    rw [unit, Nat.mul_one]
+    unfold srcPack sBase
+    omega
+  have hslot : p * r.ext 0 + x = dstPack := by
+    unfold dstPack pBase plane p
+    rw [Nat.add_mul, Nat.mul_comm (z * r.ext 1), Nat.mul_left_comm]
+  have hsrcUnpack : srcUnpack = dstPack := by
+    unfold srcUnpack dstPack; omega
+  have hdstUnpack : dstUnpack = srcPack := by
+    unfold dstUnpack srcPack; omega
+  constructor
+  · simp only [payloadCopy, runIndex_eq, payloadStart_eq, ↓reduceIte]
+    rw [show (regionWalk L r).runStride = L.stride 0 from rfl, hoff]
+    change (srcPack, p * r.ext 0 + x) = (srcPack, dstPack)
+    rw [hslot]
+  · simp only [payloadCopy, runIndex_eq, payloadStart_eq, Bool.false_eq_true, ↓reduceIte]
+    rw [show (regionWalk L r).runStride = L.stride 0 from rfl, hoff]
+    change (p * r.ext 0 + x, srcPack) = (srcUnpack, dstUnpack)
+    rw [hslot, hsrcUnpack, hdstUnpack]
+
+/-- 3D payload `copy_2d_oblivious` with `stride[2] = 1` matches `payloadCopy`. -/
+theorem oblivious_payload_3d_stride2_offsets {L : Layout 3} {r : Region 3}
+    (h : Preflight L r) (unit : L.stride 2 = 1)
+    {x y z : ℕ} (hx : x < r.ext 0) (hy : y < r.ext 1) (hz : z < r.ext 2) :
+    let p := z * r.ext 1 + y
+    let plane := r.ext 0 * r.ext 1
+    let pBase := y * r.ext 0
+    let sBase := L.off r.lo + y * L.stride 1
+    let srcPack := sBase + z + x * L.stride 0
+    let dstPack := pBase + z * plane + x
+    let srcUnpack := pBase + x + z * plane
+    let dstUnpack := sBase + x * L.stride 0 + z
+    payloadCopy (regionWalk L r) true p x = (srcPack, dstPack) ∧
+    payloadCopy (regionWalk L r) false p x = (srcUnpack, dstUnpack) := by
+  intro p plane pBase sBase srcPack dstPack srcUnpack dstUnpack
+  have hstrip := strip_offsets (width := 1) h unit z 0 y x
+    (by simp; omega) hy hx
+  simp only [Nat.mul_one, Nat.add_zero] at hstrip
+  have hst : L.off r.lo + y * L.stride 1 + x * L.stride 0 + z = srcPack := by
+    unfold srcPack sBase; omega
+  have hpl : (z * r.ext 1 + y) * r.ext 0 + x = dstPack := by
+    unfold dstPack pBase plane
+    rw [Nat.add_mul, Nat.mul_comm (z * r.ext 1), Nat.mul_left_comm]
+    omega
+  have hsu : srcUnpack = dstPack := by unfold srcUnpack dstPack; omega
+  have hdu : dstUnpack = srcPack := by unfold dstUnpack srcPack; omega
+  refine ⟨?_, ?_⟩
+  · simpa only [p, hst, hpl] using hstrip.2.1
+  · simpa only [p, hst, hpl, hsu, hdu] using hstrip.2.2
+
+/-- 2D payload `copy_2d_oblivious` with `stride[1] = 1` matches `payloadCopy`. -/
+theorem oblivious_payload_2d_stride1_offsets {L : Layout 2} {r : Region 2}
+    (unit : L.stride 1 = 1)
+    {x y : ℕ} (hy : y < r.ext 1) :
+    let srcPack := L.off r.lo + y + x * L.stride 0
+    let dstPack := y * r.ext 0 + x
+    let srcUnpack := x + y * r.ext 0
+    let dstUnpack := L.off r.lo + x * L.stride 0 + y
+    payloadCopy (regionWalk L r) true y x = (srcPack, dstPack) ∧
+    payloadCopy (regionWalk L r) false y x = (srcUnpack, dstUnpack) := by
+  intro srcPack dstPack srcUnpack dstUnpack
+  have hp : y < (regionWalk L r).outerLen := by
+    rw [Walk.outerLen, Fin.prod_univ_one]
+    exact hy
+  have coord := (regionWalk L r).cursorAt_counter y hp
+  have cy : ((regionWalk L r).cursorAt y).counter 0 = y := by
+    rw [coord]; change y % r.ext 1 = y; exact Nat.mod_eq_of_lt hy
+  have hoff : ((regionWalk L r).cursorAt y).offset + x * L.stride 0 = srcPack := by
+    rw [((regionWalk L r).cursorAt_spec y hp).2.2, Fin.sum_univ_one, cy]
+    change L.off r.lo + y * L.stride 1 + x * L.stride 0 = srcPack
+    rw [unit, Nat.mul_one]
+  have hsu : srcUnpack = dstPack := by unfold srcUnpack dstPack; omega
+  have hdu : dstUnpack = srcPack := by unfold dstUnpack srcPack; omega
+  constructor
+  · simp only [payloadCopy, runIndex_eq, payloadStart_eq, ↓reduceIte]
+    rw [show (regionWalk L r).runStride = L.stride 0 from rfl, hoff]
+    rfl
+  · simp only [payloadCopy, runIndex_eq, payloadStart_eq, Bool.false_eq_true, ↓reduceIte]
+    rw [show (regionWalk L r).runStride = L.stride 0 from rfl, hoff]
+    change (dstPack, srcPack) = (srcUnpack, dstUnpack)
+    rw [hsu, hdu]
+
+/-- All four 3D `copy_region_between` `copy_2d_oblivious` paths visit the exact
+`(src_storage, dst_storage)` offset pair of `betweenCopy`. -/
+theorem oblivious_between_3d_offsets {Ls Ld : Layout 3} {r : Region 3}
+    (hs : Preflight Ls r) (hd : Preflight Ld r)
+    {x y z : ℕ} (hx : x < r.ext 0) (hy : y < r.ext 1) (hz : z < r.ext 2) :
+    let p := z * r.ext 1 + y
+    let srcOff := Ls.off r.lo + x * Ls.stride 0 + y * Ls.stride 1 + z * Ls.stride 2
+    let dstOff := Ld.off r.lo + x * Ld.stride 0 + y * Ld.stride 1 + z * Ld.stride 2
+    betweenCopy (regionWalk Ls r) (regionWalk Ld r) p x = (srcOff, dstOff) := by
+  intro p srcOff dstOff
+  have hp : p < (regionWalk Ls r).outerLen := by
+    rw [Walk.outerLen, Fin.prod_univ_two]
+    change z * r.ext 1 + y < r.ext 1 * r.ext 2
+    rw [Nat.mul_comm (r.ext 1)]
+    exact lt_of_lt_of_le (Nat.add_lt_add_left hy _) (by
+      rw [← Nat.succ_mul]; exact Nat.mul_le_mul_right _ hz)
+  have hpD : p < (regionWalk Ld r).outerLen := hp
+  have calcOff (L : Layout 3) (hL : Preflight L r) (hpL : p < (regionWalk L r).outerLen) :
+      ((regionWalk L r).cursorAt p).offset + x * L.stride 0 =
+        L.off r.lo + x * L.stride 0 + y * L.stride 1 + z * L.stride 2 := by
+    have coord := (regionWalk L r).cursorAt_counter p hpL
+    have cy : ((regionWalk L r).cursorAt p).counter 0 = y := by
+      rw [coord]; change (z * r.ext 1 + y) % r.ext 1 = y
+      rw [Nat.mul_comm z, Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt hy]
+    have cz : ((regionWalk L r).cursorAt p).counter 1 = z := by
+      rw [coord]; change ((z * r.ext 1 + y) / r.ext 1) % r.ext 2 = z
+      rw [Nat.mul_comm z, Nat.mul_add_div (hL.ext_pos 1), Nat.div_eq_of_lt hy,
+        Nat.add_zero, Nat.mod_eq_of_lt hz]
+    rw [((regionWalk L r).cursorAt_spec p hpL).2.2, Fin.sum_univ_two, cy, cz]
+    change L.off r.lo + (y * L.stride 1 + z * L.stride 2) + x * L.stride 0 = _
+    omega
+  unfold betweenCopy
+  have hsrc := calcOff Ls hs hp
+  have hdst := calcOff Ld hd hpD
+  split
+  · next hone =>
+    change Ls.stride 0 = 1 ∧ Ld.stride 0 = 1 at hone
+    rw [hone.1, Nat.mul_one] at hsrc
+    rw [hone.2, Nat.mul_one] at hdst
+    rw [hsrc, hdst]
+    simp only [srcOff, dstOff, hone.1, hone.2, Nat.mul_one]
+  · rw [show (regionWalk Ls r).runStride = Ls.stride 0 from rfl,
+      show (regionWalk Ld r).runStride = Ld.stride 0 from rfl, hsrc, hdst]
+
+end Oblivious2D
 
 section Between
 

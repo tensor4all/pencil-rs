@@ -482,24 +482,24 @@ theorem invoke_rejects_poisoned (j : Job n α) (x : Fin n → Member α) (ws : F
     ∃ errors, j.invoke x ws = .rejected errors :=
   PencilSpec.Algorithm.FftCollectionProtocol.Model.invoke_rejects_poisoned j x ws op poisoned
 
-theorem invoke_descriptor_unready (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
-    (static : j.static = false) (bad : ¬ ∀ r, j.descriptorReady r = true) :
+theorem invoke_descriptor_mismatch (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
+    (static : j.static = false) (bad : j.descriptorAgreed = false) :
     j.invoke x ws = .rejected fun _ => .otherPreflight :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Model.invoke_descriptor_unready j x ws static bad
+  PencilSpec.Algorithm.FftCollectionProtocol.Model.invoke_descriptor_mismatch j x ws static bad
 
-theorem invoke_descriptor_unready_contract (j : Job n α) (x : Fin n → Member α)
-    (ws : Fin n → Ws) (static : j.static = false) (bad : ¬ ∀ r, j.descriptorReady r = true)
+theorem invoke_descriptor_mismatch_contract (j : Job n α) (x : Fin n → Member α)
+    (ws : Fin n → Ws) (static : j.static = false) (bad : j.descriptorAgreed = false)
     (usable : ∀ r, (ws r).poisoned = false) :
     ∃ errors, j.invoke x ws = .rejected errors ∧ ∀ r, errors r = .otherPreflight ∧
       RunContract j.run j.kind (j.expected r) (.preflightErr (errors r)) (x r) (x r) (ws r).abs
         (ws r).abs :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Model.invoke_descriptor_unready_contract j x ws static
+  PencilSpec.Algorithm.FftCollectionProtocol.Model.invoke_descriptor_mismatch_contract j x ws static
     bad usable
 
-theorem invoke_ready_rejection (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
-    (ready : ∀ r, j.descriptorReady r = true) (bad : ¬ ∀ r, j.pre x ws r = none) :
+theorem invoke_agreed_rejection (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
+    (agreed : j.descriptorAgreed = true) (bad : ¬ ∀ r, j.pre x ws r = none) :
     j.invoke x ws = .rejected fun r => (j.pre x ws r).getD .otherPreflight :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Model.invoke_ready_rejection j x ws ready bad
+  PencilSpec.Algorithm.FftCollectionProtocol.Model.invoke_agreed_rejection j x ws agreed bad
 
 theorem runValidate_uniform_after_begin [NeZero n] {calls : Fin n → RankCall}
     (coll : (calls 0).collection = true) (bounded : ∀ r, (calls r).Bounded)
@@ -558,18 +558,10 @@ theorem fftCollection_perRank_labelled_refines {l : Label n m} {a b : Machine n 
     Simulates s l (view a) (view b) :=
   PencilSpec.Algorithm.FftCollectionProtocol.Safety.fftCollection_perRank_labelled_refines s reach step
 
-theorem executing_invoke_rejected_iff {b0 b : CBatch n m α} {k : ℕ} (h : k < m)
+theorem executing_invoke_not_rejected {b0 b : CBatch n m α} {k : ℕ} (h : k < m)
     (reach : (system s).Reachable (.executing b0 b k)) (errors : Fin n → Error) :
-    (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work = .rejected errors ↔
-      (¬ ∀ r, s.reagreed ⟨k, h⟩ r = true) ∧ errors = fun _ => .otherPreflight :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Safety.executing_invoke_rejected_iff s h reach errors
-
-theorem executing_readiness_pinned {b0 b : CBatch n m α} {k : ℕ} (h : k < m)
-    (reach : (system s).Reachable (.executing b0 b k)) {l : Label n m} {t : Machine n m α}
-    (step : Move s l (.executing b0 b k) t) :
-    (¬ ∀ r, s.reagreed ⟨k, h⟩ r = true) ↔
-      t = .returned b (.rejected fun _ => .member k .otherPreflight) :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Safety.executing_readiness_pinned s h reach step
+    (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work ≠ .rejected errors :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Safety.executing_invoke_not_rejected s h reach errors
 
 theorem fftCollection_safety_and_progress :
     (∀ a, (system s).Reachable a → ¬ done a → (system s).Enabled a) ∧
@@ -678,22 +670,12 @@ theorem m_fail_mutates_suffix :
         (view (.returned (touchSuffix ((batch oopWs).update 0 y next)) (.rejected errors))) :=
   PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_fail_mutates_suffix
 
-theorem w_reagree_failure :
-    (system s10).Reachable (.returned afterFirst (.rejected reagreeErrors)) ∧
-    (∀ r, afterFirst.member r 1 = member ∧ (afterFirst.member r 1).carrier = .active .forward ∧
-      afterFirst.work r = ipWs) ∧
-    CollectionStep s10.spec (.fail 1) (.rejected reagreeErrors)
-      (view (.executing (batch ipWs) afterFirst 1)) (view (.returned afterFirst (.rejected reagreeErrors))) :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.w_reagree_failure
-
-theorem m_reagree_without_agreement :
+theorem w_collection_member_descriptor_infallible :
     (system s10).Reachable (.executing (batch ipWs) afterFirst 1) ∧
-    memberResult 1 false (fun r : Fin 2 => if r = 1 then some .otherPreflight else none) =
-      some (fun r => if r = 1 then .member 1 .otherPreflight else .peerExecution 1) ∧
-    ¬ (collectionSystem s10.spec).Allowed (view (.executing (batch ipWs) afterFirst 1))
-      (view (.returned raced (.rejected fun r => if r = 1 then .member 1 .otherPreflight
-        else .peerExecution 1))) :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_reagree_without_agreement
+    (∀ errors, (s10.job 1).invoke (afterFirst.column 1) afterFirst.work ≠ .rejected errors) ∧
+    (system s10).Reachable (.returned
+      (afterFirst.update 1 (fun _ => Completed s10.run member 1) afterFirst.work) .success) :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.w_collection_member_descriptor_infallible
 
 theorem w_standalone_descriptor_preempts_resource :
     (runner (n := 2) (α := ℕ)).Reachable (.idle (fun _ => member) fun _ => wrongOwnerWs) ∧
@@ -708,6 +690,18 @@ theorem w_standalone_descriptor_preempts_resource :
     (inverseJob false true).invoke (fun _ => member) (fun _ => ipWs) =
       .rejected fun _ => .invalidCarrierState :=
   PencilSpec.Algorithm.FftCollectionProtocol.Mutations.w_standalone_descriptor_preempts_resource
+
+theorem m_fused_without_descriptor_check :
+    standaloneEntryAt (standaloneInverseCalls true false) = some .otherPreflight ∧
+    (inverseJob true false).invoke (fun _ => member) (fun _ => wrongOwnerWs) =
+      .rejected (fun _ => .otherPreflight) ∧
+    ¬ CheckedStandaloneCall standaloneWireEncode
+        (fun r => (standaloneInverseCalls true false r).standaloneHeader)
+        (specDescriptor (standaloneInverseCalls true false))
+        (inverseJob true false).run .sameType (inverseJob true false).expected (fun _ => none)
+        (.preflightRejected fun _ => .unsupported)
+        (fun _ => member) (fun _ => member) (fun _ => wrongOwnerWs.abs) (fun _ => wrongOwnerWs.abs) :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_fused_without_descriptor_check
 
 end Mutations
 end Fft
