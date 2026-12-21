@@ -3266,17 +3266,16 @@ fn alltoallv_transpose_integration() {
     );
     assert!(giant_p2p_array.active_view().unwrap().is_empty());
     // Exercise ExchangeCounts cache transitions on a single plan:
-    // hit (2) -> miss (3) -> hit (3) -> cache-hit WorkspaceTooSmall -> hit (2).
+    // hit (2) -> miss (3) -> hit (3) -> cache-hit WorkspaceTooSmall -> hit (2),
+    // checking every output against independent global-coordinate expected values.
     for extra_count in [2usize, 2, 3, 3] {
-        let extra = ExtraShape::new([extra_count]).unwrap();
-        let src = PencilArray::from_vec(
+        let extra = ExtraShape::new([extra_count, 1]).unwrap();
+        let src = fill_2d(
             Arc::clone(&inplace_source_pencil),
             extra.clone(),
-            (0..inplace_source_pencil.local_len() * extra_count)
-                .map(|i| (rank as u64) * 10_000 + i as u64)
-                .collect(),
-        )
-        .unwrap();
+            0_u64,
+            value_2d_u64,
+        );
         let mut dst = PencilArray::from_elem(
             Arc::clone(&inplace_destination_pencil),
             extra.clone(),
@@ -3287,6 +3286,7 @@ fn alltoallv_transpose_integration() {
         inplace_plan
             .execute_views(src.view(), dst.view_mut(), &mut ws)
             .unwrap();
+        check_2d(&dst, value_2d_u64);
         if extra_count == 3 {
             // Immediately hit the cached key (extra_count=3) with a short workspace.
             let mut short_ws = AllToAllvTransposeWorkspace::from_vecs(Vec::new(), Vec::new());
@@ -3300,17 +3300,15 @@ fn alltoallv_transpose_integration() {
         }
     }
     // Switching back from extra_count=3 to extra_count=2 after a cache-hit error
-    // must recompute cleanly and match the expected output.
+    // must recompute cleanly and match independent expected values on both runs.
     {
-        let extra2 = ExtraShape::new([2]).unwrap();
-        let src2 = PencilArray::from_vec(
+        let extra2 = ExtraShape::new([2, 1]).unwrap();
+        let src2 = fill_2d(
             Arc::clone(&inplace_source_pencil),
             extra2.clone(),
-            (0..inplace_source_pencil.local_len() * 2)
-                .map(|i| (rank as u64) * 10_000 + i as u64 + 7)
-                .collect(),
-        )
-        .unwrap();
+            0_u64,
+            value_2d_u64,
+        );
         let mut dst2_a = PencilArray::from_elem(
             Arc::clone(&inplace_destination_pencil),
             extra2.clone(),
@@ -3327,10 +3325,11 @@ fn alltoallv_transpose_integration() {
         inplace_plan
             .execute_views(src2.view(), dst2_a.view_mut(), &mut ws2)
             .unwrap();
+        check_2d(&dst2_a, value_2d_u64);
         inplace_plan
             .execute_views(src2.view(), dst2_b.view_mut(), &mut ws2)
             .unwrap();
-        assert_eq!(dst2_a.as_slice(), dst2_b.as_slice());
+        check_2d(&dst2_b, value_2d_u64);
     }
     world.barrier();
 }

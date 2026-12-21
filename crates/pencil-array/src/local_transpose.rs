@@ -5,7 +5,7 @@ use thiserror::Error;
 use crate::{
     ArrayError, ManyPencilArray, Pencil, PencilArrayView, PencilArrayViewMut,
     checked::{check_storage_len, local_storage_len},
-    transpose::{Strided2d, TransposeWorkspace, copy_2d_oblivious},
+    transpose::{Strided2d, TransposeWorkspace, copy_2d_oblivious_clone},
 };
 
 #[derive(Debug, Error)]
@@ -135,7 +135,7 @@ impl<const N: usize> FusedPlan<N> {
                 .chunks_exact(self.local_len)
                 .zip(dst.chunks_exact_mut(self.local_len))
             {
-                copy_2d_oblivious(s_blk, d_blk, desc, 0..rows, 0..cols);
+                copy_2d_oblivious_clone(s_blk, d_blk, desc, 0..rows, 0..cols);
             }
             return;
         }
@@ -205,7 +205,7 @@ impl<const N: usize> FusedPlan<N> {
                 src_col_stride: s_col_stride,
                 dst_row_stride: d_row_stride,
             };
-            copy_2d_oblivious(src, dst, desc, 0..rows, 0..cols);
+            copy_2d_oblivious_clone(src, dst, desc, 0..rows, 0..cols);
 
             let mut advanced = false;
             for axis in 1..self.rank {
@@ -500,5 +500,30 @@ mod tests {
                 assert_matches_kernel([3, 4, 5, 2], src_perm, dst_perm, extra);
             }
         }
+    }
+
+    #[test]
+    fn fused_plan_matches_kernel_across_degenerate_and_low_rank_shapes() {
+        for extra in [0, 1, 3] {
+            assert_matches_kernel([], [], [], extra);
+            for shape in [[0], [1], [7], [35]] {
+                assert_matches_kernel(shape, [0], [0], extra);
+            }
+            assert_matches_kernel([1, 1, 1], [0, 1, 2], [2, 0, 1], extra);
+            assert_matches_kernel([1, 1, 1, 1], [3, 1, 0, 2], [1, 2, 3, 0], extra);
+        }
+
+        // Large non-zero extent paired with a zero extent has local_len == 0 and
+        // must build cleanly without overflow or touching storage.
+        let giant_zero_shape = [usize::MAX / 2, 0, 17];
+        let src_perm = [0, 1, 2];
+        let dst_perm = [2, 0, 1];
+        let src_mem = std::array::from_fn(|p| giant_zero_shape[src_perm[p]]);
+        let dst_mem = std::array::from_fn(|p| giant_zero_shape[dst_perm[p]]);
+        let plan = FusedPlan::from_parts(0, giant_zero_shape, src_mem, src_perm, dst_mem, dst_perm);
+        assert_eq!(plan.rank, 0);
+        assert_eq!(plan.src_unit_axis, None);
+        let mut dst: [usize; 0] = [];
+        plan.copy(&[], &mut dst, 0);
     }
 }

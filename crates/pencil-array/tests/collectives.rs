@@ -641,6 +641,50 @@ fn run_mapped_reduction_tests<C: CommunicatorCollectives>(
             && c_many.im.is_infinite()
             && c_many.im.is_sign_negative(),
     );
+    // Overflow + opposite-signed infinity yields (NaN, NaN) under plain IEEE
+    // addition, so getting (-inf, +inf) proves both real and imaginary nonfinite
+    // flags are tracked independently.
+    let overflow_then_inf = |k: usize| match k {
+        0 | 1 => Complex64::new(f64::MAX, -f64::MAX),
+        2 => Complex64::new(f64::NEG_INFINITY, f64::INFINITY),
+        _ => Complex64::new(0.0, 0.0),
+    };
+    let c_sum_calls = Cell::new(0usize);
+    let c_sum = sum_by(&array.view(), |_| {
+        let k = c_sum_calls.get();
+        c_sum_calls.set(k + 1);
+        overflow_then_inf(k)
+    })
+    .unwrap();
+    check_all(
+        communicator,
+        c_sum == Complex64::new(f64::NEG_INFINITY, f64::INFINITY)
+            && c_sum_calls.get() == local_input_count,
+    );
+    let c_zip_calls = Cell::new(0usize);
+    let c_zip = pencil_array::zip_sum_by(&array.view(), &array.view(), |_, _| {
+        let k = c_zip_calls.get();
+        c_zip_calls.set(k + 1);
+        overflow_then_inf(k)
+    })
+    .unwrap();
+    check_all(
+        communicator,
+        c_zip == Complex64::new(f64::NEG_INFINITY, f64::INFINITY)
+            && c_zip_calls.get() == local_input_count,
+    );
+    let c_many_calls = Cell::new(0usize);
+    let c_many_flag = sum_many_by(cart, &[array.view(), array.view()], |_| {
+        let k = c_many_calls.get();
+        c_many_calls.set(k + 1);
+        overflow_then_inf(k)
+    })
+    .unwrap();
+    check_all(
+        communicator,
+        c_many_flag == Complex64::new(f64::NEG_INFINITY, f64::INFINITY)
+            && c_many_calls.get() == local_input_count,
+    );
 
     // NaN wins over infinity in the norm policy.
     let calls = Cell::new(0usize);

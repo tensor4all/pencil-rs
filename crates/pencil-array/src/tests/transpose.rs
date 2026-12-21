@@ -1108,8 +1108,8 @@ fn copy_2d_oblivious_recursive_extents_match_reference() {
         AxisPermutation::new([0, 1, 2]).unwrap().permute(thin_shape),
     );
     let (p1, m1) = (
-        AxisPermutation::new([1, 0, 2]).unwrap(),
-        AxisPermutation::new([1, 0, 2]).unwrap().permute(thin_shape),
+        AxisPermutation::new([0, 2, 1]).unwrap(),
+        AxisPermutation::new([0, 2, 1]).unwrap().permute(thin_shape),
     );
     let w0 = region_walk(
         &LocalLayout {
@@ -1131,10 +1131,82 @@ fn copy_2d_oblivious_recursive_extents_match_reference() {
         &thin_ranges,
     )
     .unwrap();
-    let src_thin: Vec<usize> = (1..=thin_len).collect();
+    assert_eq!(w0.run_stride, 1);
+    assert_eq!(w1.run_stride, 1);
+    let mut src_thin = vec![0usize; thin_len];
+    for y in 0..19 {
+        for z in 0..18 {
+            let mem = p0.permute([0, y, z]);
+            let off = column_major_offset(&m0, &mem).unwrap();
+            src_thin[off] = y * 100 + z + 1;
+        }
+    }
     let mut dst_thin = vec![0usize; thin_len];
     copy_region_between(&w0, &w1, &src_thin, &mut dst_thin);
-    assert_eq!(dst_thin, src_thin);
+    for y in 0..19 {
+        for z in 0..18 {
+            let mem = p1.permute([0, y, z]);
+            let off = column_major_offset(&m1, &mem).unwrap();
+            assert_eq!(dst_thin[off], y * 100 + z + 1);
+        }
+    }
+}
+
+#[test]
+fn distributed_oblivious_copies_use_copy_not_clone_from() {
+    #[derive(Copy, Debug, PartialEq, Eq)]
+    struct PanicOnCloneFrom(usize);
+
+    #[allow(clippy::non_canonical_clone_impl)]
+    impl Clone for PanicOnCloneFrom {
+        fn clone(&self) -> Self {
+            *self
+        }
+
+        fn clone_from(&mut self, _source: &Self) {
+            panic!("distributed copy must not invoke Clone::clone_from");
+        }
+    }
+
+    let shape = [17usize, 17, 17];
+    let ranges = [0..17, 0..17, 0..17];
+    let len = 17 * 17 * 17;
+    let p_src = AxisPermutation::new([1, 0, 2]).unwrap();
+    let p_dst = AxisPermutation::new([0, 2, 1]).unwrap();
+    let m_src = p_src.permute(shape);
+    let m_dst = p_dst.permute(shape);
+    let w_src = region_walk(
+        &LocalLayout {
+            local_ranges: &ranges,
+            shape_memory: m_src,
+            permutation: &p_src,
+            local_len: len,
+        },
+        &ranges,
+    )
+    .unwrap();
+    let w_dst = region_walk(
+        &LocalLayout {
+            local_ranges: &ranges,
+            shape_memory: m_dst,
+            permutation: &p_dst,
+            local_len: len,
+        },
+        &ranges,
+    )
+    .unwrap();
+    assert!(w_src.run_stride > 1 && w_src.stride[1] == 1);
+    assert_eq!(w_dst.run_stride, 1);
+
+    let src: Vec<PanicOnCloneFrom> = (0..len).map(PanicOnCloneFrom).collect();
+    let mut payload = vec![PanicOnCloneFrom(usize::MAX); len];
+    let mut unpacked = vec![PanicOnCloneFrom(usize::MAX); len];
+    let mut direct = vec![PanicOnCloneFrom(usize::MAX); len];
+
+    copy_region_payload::<_, 3, true>(&w_src, &src, &mut payload);
+    copy_region_payload::<_, 3, false>(&w_dst, &payload, &mut unpacked);
+    copy_region_between(&w_src, &w_dst, &src, &mut direct);
+    assert_eq!(direct, unpacked);
 }
 
 #[test]
@@ -1142,7 +1214,7 @@ fn exchange_counts_reset_invalidates_cached_key() {
     let mut counts = ExchangeCounts::default();
     let peers = count_test_peers(&[(2, 0), (3, 2)]);
     prepare_exchange_counts(&peers, 2, 2, CommunicationMode::AllToAllv, &mut counts).unwrap();
-    counts.validated = Some(ValidatedExchangeKey {
+    let cached_key = ValidatedExchangeKey {
         extra_count: 2,
         source_len: 10,
         destination_len: 10,
@@ -1150,8 +1222,11 @@ fn exchange_counts_reset_invalidates_cached_key() {
             send_len: 10,
             receive_len: 10,
         },
-    });
-    // Recomputing counts must clear `validated` before writing new counts.
+    };
+    counts.validated = Some(cached_key);
+
+    // Pre-reset failure (overflow in workspace_requirements_for_peers) leaves prior
+    // counts and validated key intact.
     assert!(
         prepare_exchange_counts(
             &peers,
@@ -1162,8 +1237,12 @@ fn exchange_counts_reset_invalidates_cached_key() {
         )
         .is_err()
     );
-    counts
-        .reset(peers.len(), CommunicationMode::AllToAllv)
-        .unwrap();
+    assert_eq!(counts.validated, Some(cached_key));
+
+    // Post-reset failure (peer coordinate 1 >= coordinate_extent 1) must clear
+    // `validated` automatically without requiring a manual reset.
+    assert!(
+        prepare_exchange_counts(&peers, 2, 1, CommunicationMode::AllToAllv, &mut counts,).is_err()
+    );
     assert_eq!(counts.validated, None);
 }

@@ -747,36 +747,36 @@ fn chunk_boundary_descriptor_cases(world: &mpi::topology::SimpleCommunicator) {
 
         let run = MpiFftRunOptions::default();
 
-        // 1. First-chunk-only mismatch (same descriptor length, different norm word in chunk 0).
-        let first_err = if rank == 0 {
+        // 1. Norm-word mismatch (same descriptor length, different FftNorm word at index e+11).
+        let norm_err = if rank == 0 {
             plan_b.forward_into(&src_a, &mut dst_a, &mut ws_b, &run)
         } else {
             plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
         };
         assert!(
             matches!(
-                first_err,
+                norm_err,
                 Err(pencil_fft::MpiFftError::Fft(
                     pencil_fft::FftError::CollectiveDescriptorMismatch
                 ))
             ),
-            "extra_rank={extra_rank}: first-chunk mismatch returned {first_err:?}"
+            "extra_rank={extra_rank}: norm-word mismatch returned {norm_err:?}"
         );
 
-        // 2. Last-chunk-only mismatch (same descriptor length, final extra extent word differs).
-        let tail_err = if rank == 0 {
+        // 2. Extra-extent mismatch (same descriptor length, final extra extent word at index e+3 differs).
+        let extra_err = if rank == 0 {
             plan_tail_diff.forward_into(&src_tail, &mut dst_tail, &mut ws_tail, &run)
         } else {
             plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
         };
         assert!(
             matches!(
-                tail_err,
+                extra_err,
                 Err(pencil_fft::MpiFftError::Fft(
                     pencil_fft::FftError::CollectiveDescriptorMismatch
                 ))
             ),
-            "extra_rank={extra_rank}: tail-chunk mismatch returned {tail_err:?}"
+            "extra_rank={extra_rank}: extra-extent mismatch returned {extra_err:?}"
         );
 
         // 3. Descriptor mismatch + local workspace mismatch: descriptor mismatch wins.
@@ -813,7 +813,7 @@ fn chunk_boundary_descriptor_cases(world: &mpi::topology::SimpleCommunicator) {
             "extra_rank={extra_rank}: descriptor+overlap conflict returned {overlap_conflict:?}"
         );
 
-        // 5. Collection start mismatch on tail chunk -> CollectionError::HeaderMismatch.
+        // 5. Collection start mismatch on extra-extent word -> CollectionError::HeaderMismatch.
         let coll_err = if rank == 0 {
             plan_tail_diff.forward_many_into(
                 std::slice::from_ref(&src_tail),

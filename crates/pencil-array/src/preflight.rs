@@ -89,6 +89,112 @@ pub(crate) fn agree_preflight<C: CommunicatorCollectives, T, E>(
     }
 }
 
+/// Returns whether every rank supplied the same `words`, with one MAX over
+/// `[chunk, !chunk]` per `WORD_CHUNK` words. Every rank must supply the same
+/// word count, agreed by a fixed header first; a mismatch never shortens the
+/// collective sequence.
+pub(crate) fn agree_descriptor_words<C: CommunicatorCollectives>(
+    comm: &C,
+    mut words: impl Iterator<Item = u64>,
+) -> bool {
+    let mut equal = true;
+    loop {
+        let mut chunk = [0u64; WORD_CHUNK];
+        let mut len = 0;
+        for word in words.by_ref().take(WORD_CHUNK) {
+            chunk[len] = word;
+            len += 1;
+        }
+        if len == 0 {
+            return equal;
+        }
+        let mut paired = [0u64; 2 * WORD_CHUNK];
+        let mut reduced = [0u64; 2 * WORD_CHUNK];
+        expand_for_max(&chunk[..len], &mut paired[..2 * len]);
+        comm.all_reduce_into(
+            &paired[..2 * len],
+            &mut reduced[..2 * len],
+            SystemOperation::max(),
+        );
+        // The second half is the complement of the global minimum.
+        let (maximum, complemented_minimum) = reduced[..2 * len].split_at(len);
+        equal &= maximum
+            .iter()
+            .zip(complemented_minimum)
+            .all(|(&maximum, &complemented_minimum)| maximum == !complemented_minimum);
+    }
+}
+
+/// Holds the agreed prefix verdict and final stack-buffered descriptor chunk so
+/// the last chunk can be fused with local preflight failure bits in one MAX.
+pub(crate) struct DescriptorAgreement {
+    prefix_equal: bool,
+    tail: [u64; WORD_CHUNK],
+    len: usize,
+}
+
+impl DescriptorAgreement {
+    /// Agrees all prefix chunks of a non-empty descriptor of length `len` and
+    /// retains the final non-empty chunk (1..=`WORD_CHUNK` words) for fusion.
+    pub(crate) fn begin<C: CommunicatorCollectives>(
+        comm: &C,
+        len: usize,
+        mut words: impl Iterator<Item = u64>,
+    ) -> Self {
+        debug_assert!(len > 0);
+        // Leave one complete chunk pending even for an exact multiple of 64.
+        let prefix = (len - 1) / WORD_CHUNK * WORD_CHUNK;
+        let prefix_equal = agree_descriptor_words(comm, words.by_ref().take(prefix));
+        let mut tail = [0u64; WORD_CHUNK];
+        for (slot, word) in tail.iter_mut().zip(words) {
+            *slot = word;
+        }
+        Self {
+            prefix_equal,
+            tail,
+            len: len - prefix,
+        }
+    }
+
+    pub(crate) fn prefix_equal(&self) -> bool {
+        self.prefix_equal
+    }
+
+    pub(crate) fn tail(&self) -> &[u64] {
+        &self.tail[..self.len]
+    }
+}
+
+/// Compares the final descriptor chunk and reduces one preflight failure bit in
+/// the same MAX all-reduce.
+///
+/// Descriptor mismatch always wins over preflight failure, and a local
+/// preflight error wins locally over `peer_error`.
+pub(crate) fn agree_descriptor_and_preflight<C: CommunicatorCollectives, T, E>(
+    comm: &C,
+    agreement: &DescriptorAgreement,
+    local: Result<T, E>,
+    mismatch_error: E,
+    peer_error: E,
+) -> Result<T, E> {
+    let tail = agreement.tail();
+    let len = tail.len();
+    let count = 2 * len + 1;
+    let mut wire = [0u64; 2 * WORD_CHUNK + 1];
+    let mut result = [0u64; 2 * WORD_CHUNK + 1];
+    wire[0] = u64::from(local.is_err());
+    expand_for_max(tail, &mut wire[1..count]);
+    comm.all_reduce_into(&wire[..count], &mut result[..count], SystemOperation::max());
+    let (max, inverted_min) = result[1..count].split_at(len);
+    if !agreement.prefix_equal() || max.iter().zip(inverted_min).any(|(&a, &b)| a != !b) {
+        return Err(mismatch_error);
+    }
+    if result[0] != 0 {
+        return Err(local.err().unwrap_or(peer_error));
+    }
+    local
+}
+
 /// Returns whether every rank accepted its local precondition.
 ///
 /// This performs one reduction on the topology's Cartesian communicator. Every

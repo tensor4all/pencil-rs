@@ -34,13 +34,12 @@ use mpi::{collective::SystemOperation, datatype::Equivalence, request::scope, tr
 
 use crate::{
     ExtraShape, ManyPencilArray, Pencil, PencilArrayView, PencilArrayViewMut,
-    preflight::{WORD_CHUNK, expand_for_max},
+    preflight::{DescriptorAgreement, WORD_CHUNK, expand_for_max},
     transpose::{
         CommunicationMode, OverlapError, POINT_TO_POINT_RESERVED_TAG, PreparedExchange,
         TransposeError, TransposePlanCore, TransposeTiming, TransposeWorkspace,
-        TransposeWorkspaceRequirements, agree_descriptor_words, checked_execute_words,
-        copy_self_region, finish_in_place, pack_source, prepare_in_place, timed, timed_total,
-        unpack_destination, unpack_in_place,
+        TransposeWorkspaceRequirements, checked_execute_words, copy_self_region, finish_in_place,
+        pack_source, prepare_in_place, timed, timed_total, unpack_destination, unpack_in_place,
     },
 };
 
@@ -504,33 +503,21 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
     }
 }
 
-pub(crate) struct Agreement {
-    pub(crate) extra_count: usize,
-    prefix_equal: bool,
-    tail: [u64; WORD_CHUNK],
-    len: usize,
+struct Agreement {
+    extra_count: usize,
+    descriptor: DescriptorAgreement,
 }
 
 impl Agreement {
-    pub(crate) fn begin<C: CommunicatorCollectives>(
+    fn begin<C: CommunicatorCollectives>(
         comm: &C,
         extra_count: usize,
         len: usize,
-        mut words: impl Iterator<Item = u64>,
+        words: impl Iterator<Item = u64>,
     ) -> Self {
-        // Every execution descriptor starts with schema and operation words.
-        // Leave one complete chunk pending even for an exact multiple of 64.
-        let prefix = (len - 1) / WORD_CHUNK * WORD_CHUNK;
-        let prefix_equal = agree_descriptor_words(comm, words.by_ref().take(prefix));
-        let mut tail = [0; WORD_CHUNK];
-        for (i, word) in words.enumerate() {
-            tail[i] = word;
-        }
         Self {
             extra_count,
-            prefix_equal,
-            tail,
-            len: len - prefix,
+            descriptor: DescriptorAgreement::begin(comm, len, words),
         }
     }
 }
@@ -538,15 +525,11 @@ impl Agreement {
 /// Compare the last chunk and reduce two failure bits in the same MAX.
 ///
 /// A descriptor mismatch always wins. Otherwise a local preflight error wins
-/// locally and skips reservation. `peer_error` is returned when a
-/// peer failed; `local_reservation_error` when this rank could not reserve.
-pub(crate) fn agree_preflight_and_reservation<
-    C: CommunicatorCollectives,
-    T,
-    E: From<TransposeError>,
->(
+/// locally and skips reservation. `peer_error` is returned when a peer failed;
+/// `local_reservation_error` when this rank could not reserve.
+fn agree_preflight_and_reservation<C: CommunicatorCollectives, T, E: From<TransposeError>>(
     comm: &C,
-    agreement: &Agreement,
+    agreement: &DescriptorAgreement,
     local: Result<T, E>,
     reserved: bool,
     peer_error: E,
@@ -554,16 +537,17 @@ pub(crate) fn agree_preflight_and_reservation<
 ) -> Result<T, E> {
     let preflight_ok = local.is_ok();
     let reservation_ok = preflight_ok && reserved;
-    let len = agreement.len;
+    let tail = agreement.tail();
+    let len = tail.len();
     let count = 2 * len + 2;
     let mut wire = [0u64; 2 * WORD_CHUNK + 2];
     let mut result = [0u64; 2 * WORD_CHUNK + 2];
     wire[0] = u64::from(!preflight_ok);
     wire[1] = u64::from(!reservation_ok);
-    expand_for_max(&agreement.tail[..len], &mut wire[2..count]);
+    expand_for_max(tail, &mut wire[2..count]);
     comm.all_reduce_into(&wire[..count], &mut result[..count], SystemOperation::max());
     let (max, inverted_min) = result[2..count].split_at(len);
-    if !agreement.prefix_equal || max.iter().zip(inverted_min).any(|(&a, &b)| a != !b) {
+    if !agreement.prefix_equal() || max.iter().zip(inverted_min).any(|(&a, &b)| a != !b) {
         return Err(TransposeError::CollectiveDescriptorMismatch.into());
     }
     if result[0] != 0 {
@@ -619,7 +603,7 @@ where
         let reserved = reserved && !FAIL_RESERVATION.replace(false);
         let prepared = agree_preflight_and_reservation(
             plan.source().topology().cartesian(),
-            agreement,
+            &agreement.descriptor,
             preflight,
             reserved,
             peer_error,

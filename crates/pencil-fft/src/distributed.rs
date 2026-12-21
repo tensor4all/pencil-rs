@@ -892,3 +892,185 @@ fn initialized_vec<T: Clone>(length: usize, value: T) -> Result<Vec<T>, FftError
 fn zero_complex<R: FftReal>() -> Complex<R> {
     Complex::new(R::zero(), R::zero())
 }
+
+#[cfg(test)]
+mod agreement_tests {
+    use mpi::topology::Communicator;
+
+    use super::*;
+
+    #[test]
+    #[ignore = "run in an isolated MPI test process with at least two ranks"]
+    fn fft_fused_descriptor_chunk_boundaries_and_precedence() {
+        let universe = mpi::initialize().unwrap();
+        let world = universe.world();
+        let ranks = world.size() as usize;
+        assert!(ranks >= 2);
+        let root = world.rank() == 0;
+        let topology = MpiTopology::<1>::new(&world, [ranks]).unwrap();
+        let comm = topology.communicator();
+        let op = 0x5445_5354_u64;
+
+        // Empty descriptor falls back cleanly to validate + agree_result.
+        assert!(agree_execution_descriptor_ref::<2, 1>(comm, op, &[]).is_ok());
+        assert!(
+            agree_execution_descriptor_and_preflight::<MpiFftError, 2, 1>(
+                comm,
+                op,
+                &[],
+                || Ok(()),
+                || Ok(()),
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            agree_execution_descriptor_and_preflight::<MpiFftError, 2, 1>(
+                comm,
+                op,
+                &[],
+                || Err(MpiFftError::Unsupported("bad")),
+                || Err(FftError::WorkspaceMismatch.into()),
+            ),
+            Err(MpiFftError::Unsupported(_))
+        ));
+        assert!(matches!(
+            agree_execution_descriptor_and_preflight::<MpiFftError, 2, 1>(
+                comm,
+                op,
+                &[],
+                || Ok(()),
+                || if root {
+                    Err(FftError::WorkspaceMismatch.into())
+                } else {
+                    Ok(())
+                },
+            ),
+            Err(MpiFftError::Fft(e)) if (root && matches!(e, FftError::WorkspaceMismatch))
+                || (!root && matches!(e, FftError::CollectivePreconditionFailed))
+        ));
+
+        for len in [
+            1usize,
+            WORD_CHUNK - 1,
+            WORD_CHUNK,
+            WORD_CHUNK + 1,
+            2 * WORD_CHUNK,
+            2 * WORD_CHUNK + 1,
+        ] {
+            let make_words = |bad_word: Option<usize>| -> Vec<u64> {
+                (0..len)
+                    .map(|i| {
+                        if root && Some(i) == bad_word {
+                            0
+                        } else {
+                            u64::MAX - (i as u64)
+                        }
+                    })
+                    .collect()
+            };
+
+            // Flipping word 0 (first chunk) and word len - 1 (exact tail, including
+            // the 1-word tail at len = 65 and 129) must always report mismatch and
+            // preempt both validate and preflight errors.
+            for bad in [0usize, len - 1] {
+                let words = make_words(Some(bad));
+                assert!(matches!(
+                    agree_execution_descriptor_ref::<2, 1>(comm, op, &words),
+                    Err(FftError::CollectiveDescriptorMismatch)
+                ));
+                assert!(matches!(
+                    agree_execution_descriptor_and_preflight::<MpiFftError, 2, 1>(
+                        comm,
+                        op,
+                        &words,
+                        || Ok(()),
+                        || Ok(()),
+                    ),
+                    Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch))
+                ));
+                assert!(matches!(
+                    agree_execution_descriptor_and_preflight::<MpiFftError, 2, 1>(
+                        comm,
+                        op,
+                        &words,
+                        || Err(MpiFftError::Unsupported("overlap")),
+                        || Err(FftError::WorkspaceMismatch.into()),
+                    ),
+                    Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch))
+                ));
+                assert!(matches!(
+                    agree_execution_descriptor_and_preflight::<MpiFftError, 2, 1>(
+                        comm,
+                        op,
+                        &words,
+                        || Ok(()),
+                        || if root {
+                            Err(FftError::WorkspaceMismatch.into())
+                        } else {
+                            Ok(())
+                        },
+                    ),
+                    Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch))
+                ));
+            }
+
+            let matching = make_words(None);
+            assert!(agree_execution_descriptor_ref::<2, 1>(comm, op, &matching).is_ok());
+
+            // Agreed descriptor + validate error -> validate wins without invoking preflight.
+            let mut preflight_called = false;
+            assert!(matches!(
+                agree_execution_descriptor_and_preflight::<MpiFftError, 2, 1>(
+                    comm,
+                    op,
+                    &matching,
+                    || Err(MpiFftError::Unsupported("overlap")),
+                    || {
+                        preflight_called = true;
+                        Err(FftError::WorkspaceMismatch.into())
+                    },
+                ),
+                Err(MpiFftError::Unsupported(_))
+            ));
+            assert!(!preflight_called);
+
+            // Agreed descriptor + asymmetric local preflight error -> local error vs peer error.
+            let preflight_res = agree_execution_descriptor_and_preflight::<MpiFftError, 2, 1>(
+                comm,
+                op,
+                &matching,
+                || Ok(()),
+                || {
+                    if root {
+                        Err(FftError::WorkspaceMismatch.into())
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            if root {
+                assert!(matches!(
+                    preflight_res,
+                    Err(MpiFftError::Fft(FftError::WorkspaceMismatch))
+                ));
+            } else {
+                assert!(matches!(
+                    preflight_res,
+                    Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed))
+                ));
+            }
+
+            // Clean success.
+            assert!(
+                agree_execution_descriptor_and_preflight::<MpiFftError, 2, 1>(
+                    comm,
+                    op,
+                    &matching,
+                    || Ok(()),
+                    || Ok(()),
+                )
+                .is_ok()
+            );
+        }
+    }
+}
