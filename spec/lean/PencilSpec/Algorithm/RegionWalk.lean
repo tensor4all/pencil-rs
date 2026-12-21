@@ -858,8 +858,9 @@ theorem oblivious_between_3d_offsets {Ls Ld : Layout 3} {r : Region 3}
   · rw [show (regionWalk Ls r).runStride = Ls.stride 0 from rfl,
       show (regionWalk Ld r).runStride = Ld.stride 0 from rfl, hsrc, hdst]
 
-/-- Exact verification of all four `Strided2d` constructions in 3D
-`transpose.rs::copy_region_between` against `betweenCopy`. -/
+/-- Exact verification of all six `Strided2d` constructions in 3D
+`transpose.rs::copy_region_between` (unified over all six distinct unit-stride
+axis pairs `(0,1), (1,0), (0,2), (2,0), (1,2), (2,1)`) against `betweenCopy`. -/
 theorem oblivious_between_3d_strided2d_offsets {Ls Ld : Layout 3} {r : Region 3}
     (hs : Preflight Ls r) (hd : Preflight Ld r)
     {x y z : ℕ} (hx : x < r.ext 0) (hy : y < r.ext 1) (hz : z < r.ext 2) :
@@ -875,10 +876,16 @@ theorem oblivious_between_3d_strided2d_offsets {Ls Ld : Layout 3} {r : Region 3}
         (Ls.stride 2) (Ld.stride 0) x z = betweenCopy (regionWalk Ls r) (regionWalk Ld r) p x) ∧
     (Ld.stride 0 = 1 → Ls.stride 2 = 1 →
       strided2dOffsets (Ls.off r.lo + y * Ls.stride 1) (Ld.off r.lo + y * Ld.stride 1)
-        (Ls.stride 0) (Ld.stride 2) z x = betweenCopy (regionWalk Ls r) (regionWalk Ld r) p x) := by
+        (Ls.stride 0) (Ld.stride 2) z x = betweenCopy (regionWalk Ls r) (regionWalk Ld r) p x) ∧
+    (Ls.stride 1 = 1 → Ld.stride 2 = 1 →
+      strided2dOffsets (Ls.off r.lo + x * Ls.stride 0) (Ld.off r.lo + x * Ld.stride 0)
+        (Ls.stride 2) (Ld.stride 1) y z = betweenCopy (regionWalk Ls r) (regionWalk Ld r) p x) ∧
+    (Ls.stride 2 = 1 → Ld.stride 1 = 1 →
+      strided2dOffsets (Ls.off r.lo + x * Ls.stride 0) (Ld.off r.lo + x * Ld.stride 0)
+        (Ls.stride 1) (Ld.stride 2) z y = betweenCopy (regionWalk Ls r) (regionWalk Ld r) p x) := by
   intro p
   have hbase := oblivious_between_3d_offsets hs hd hx hy hz
-  refine ⟨?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro hs0 hd1
     rw [hbase]; simp only [strided2dOffsets, hs0, hd1, Nat.mul_one, Prod.mk.injEq]; omega
   · intro hd0 hs1
@@ -887,6 +894,10 @@ theorem oblivious_between_3d_strided2d_offsets {Ls Ld : Layout 3} {r : Region 3}
     rw [hbase]; simp only [strided2dOffsets, hs0, hd2, Nat.mul_one, Prod.mk.injEq]; omega
   · intro hd0 hs2
     rw [hbase]; simp only [strided2dOffsets, hd0, hs2, Nat.mul_one, Prod.mk.injEq]; omega
+  · intro hs1 hd2
+    rw [hbase]; simp only [strided2dOffsets, hs1, hd2, Nat.mul_one]
+  · intro hs2 hd1
+    rw [hbase]; simp only [strided2dOffsets, hs2, hd1, Nat.mul_one, Prod.mk.injEq]; omega
 
 end Oblivious2D
 
@@ -924,6 +935,86 @@ theorem betweenCopy_coord (hs : Preflight Ls r) (hd : Preflight Ld r) {g : Fin (
   rw [betweenCopy_eq hs hd _ _ hp hi, hk, Region.payloadCoord_payload r g hg]
 
 end Between
+
+/-! ## Wire-axis permutation invariance (`permuted_region_walk` / `choose_wire_permutation`)
+
+Production `transpose.rs::permuted_region_walk` packs and unpacks each peer
+rectangle in an agreed wire axis order `w` chosen from `(source.permutation(),
+destination.permutation())` by `choose_wire_permutation`. Re-indexing both
+layouts and the shared rectangle by `w` preserves storage offsets, preflight
+validity, and elementwise pack/unpack round-trip, while ensuring `runStride = 1`
+(contiguous `memcpy`) on the side matching `w`. -/
+section WirePermutation
+
+/-- Re-indexes a layout's logical axes by wire permutation `w`: wire axis `k`
+denotes logical axis `w k`, and memory position `m` holds wire axis
+`w.symm (L.perm m)`. -/
+def permuteLayout {N : ℕ} (w : Equiv.Perm (Fin N)) (L : Layout N) : Layout N where
+  lo k := L.lo (w k)
+  hi k := L.hi (w k)
+  perm := L.perm.trans w.symm
+
+/-- Re-indexes a region's logical axes by wire permutation `w`. -/
+def permuteRegion {N : ℕ} (w : Equiv.Perm (Fin N)) (r : Region N) : Region N where
+  lo k := r.lo (w k)
+  hi k := r.hi (w k)
+
+/-- Re-indexing by `w` leaves every logical coordinate's storage offset unchanged. -/
+theorem permuteLayout_off {N : ℕ} (w : Equiv.Perm (Fin N)) (L : Layout N) (g : Fin N → ℕ) :
+    (permuteLayout w L).off (g ∘ w) = L.off g := by
+  rw [Layout.off_eq_finColMajor_mem, Layout.off_eq_finColMajor_mem]
+  have hExt : (permuteLayout w L).memExt = L.memExt := by
+    funext p; simp [Layout.memExt, Layout.ext, permuteLayout]
+  have hIdx : (permuteLayout w L).memIdx (g ∘ w) = L.memIdx g := by
+    funext p; simp [Layout.memIdx, permuteLayout]
+  rw [hExt, hIdx]
+
+/-- Re-indexing by `w` preserves `Preflight`. -/
+theorem Preflight.permute {N : ℕ} (w : Equiv.Perm (Fin N)) {L : Layout N} {r : Region N}
+    (h : Preflight L r) : Preflight (permuteLayout w L) (permuteRegion w r) where
+  lo_le k := h.lo_le (w k)
+  hi_le k := h.hi_le (w k)
+  nonempty k := h.nonempty (w k)
+
+/-- Membership in `r.toSet` transfers to `g ∘ w ∈ (permuteRegion w r).toSet`. -/
+theorem mem_permuteRegion_toSet {N : ℕ} (w : Equiv.Perm (Fin N)) {r : Region N}
+    {g : Fin N → ℕ} (hg : g ∈ r.toSet) : (g ∘ w) ∈ (permuteRegion w r).toSet :=
+  fun k => hg (w k)
+
+/-- Choosing `w = L.perm` makes wire axis `0` unit-stride (`runStride = 1`, contiguous `memcpy`). -/
+theorem permuteLayout_self_stride_zero {n : ℕ} (L : Layout (n + 1)) :
+    (permuteLayout L.perm L).stride 0 = 1 := by
+  have hperm : (permuteLayout L.perm L).perm = Equiv.refl (Fin (n + 1)) := by
+    ext p; simp [permuteLayout]
+  have h0 : (permuteLayout L.perm L).stride ((permuteLayout L.perm L).perm 0) =
+      ∏ q ∈ Finset.univ.filter (fun q : Fin (n + 1) => q < 0), (permuteLayout L.perm L).memExt q :=
+    Layout.stride_perm (permuteLayout L.perm L) 0
+  rw [hperm] at h0
+  simpa using h0
+
+/-- For any agreed wire permutation `w` and any logical point `g ∈ r.toSet`,
+packing via `regionWalk (permuteLayout w Ls) (permuteRegion w r)` writes
+`Ls.off g` to payload slot `s`, and unpacking via `regionWalk (permuteLayout w Ld)
+(permuteRegion w r)` reads that exact payload slot `s` and writes `Ld.off g`. -/
+theorem permuted_pack_unpack_roundtrip {n : ℕ} (w : Equiv.Perm (Fin (n + 1)))
+    {Ls Ld : Layout (n + 1)} {r : Region (n + 1)}
+    (hs : Preflight Ls r) (hd : Preflight Ld r) {g : Fin (n + 1) → ℕ} (hg : g ∈ r.toSet) :
+    let rw := permuteRegion w r
+    let ws := regionWalk (permuteLayout w Ls) rw
+    let wd := regionWalk (permuteLayout w Ld) rw
+    let s := rw.payload (g ∘ w)
+    payloadCopy ws true (s / ws.runLen) (s % ws.runLen) = (Ls.off g, s) ∧
+    payloadCopy wd false (s / wd.runLen) (s % wd.runLen) = (s, Ld.off g) := by
+  intro rw ws wd s
+  have hgw : g ∘ w ∈ rw.toSet := mem_permuteRegion_toSet w hg
+  have hps : Preflight (permuteLayout w Ls) rw := hs.permute w
+  have hpd : Preflight (permuteLayout w Ld) rw := hd.permute w
+  constructor
+  · rw [payloadCopy_pack_coord hps hgw, permuteLayout_off]
+  · rw [payloadCopy_unpack_swap, payloadCopy_pack_coord hpd hgw, permuteLayout_off]
+    rfl
+
+end WirePermutation
 
 /-! ## The walks of a distributed transpose -/
 
