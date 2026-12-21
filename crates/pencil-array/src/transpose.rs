@@ -1503,6 +1503,108 @@ fn copy_region_between<T: Copy, const N: usize>(
     }
     debug_assert_eq!(source_walk.outer_len, destination_walk.outer_len);
     debug_assert_eq!(source_walk.run_len, destination_walk.run_len);
+    const TILE: usize = 32;
+    if N == 3 {
+        let nx = source_walk.run_len;
+        let ny = source_walk.extent[1];
+        let nz = source_walk.extent[2];
+        if source_walk.run_stride == 1 && destination_walk.stride[1] == 1 {
+            let sy = source_walk.stride[1];
+            let sz = source_walk.stride[2];
+            let dx = destination_walk.run_stride;
+            let dz = destination_walk.stride[2];
+            for z in 0..nz {
+                let s_base = source_walk.start + z * sz;
+                let d_base = destination_walk.start + z * dz;
+                for x0 in (0..nx).step_by(TILE) {
+                    let x_end = (x0 + TILE).min(nx);
+                    for y0 in (0..ny).step_by(TILE) {
+                        let y_end = (y0 + TILE).min(ny);
+                        for x in x0..x_end {
+                            let d_col = d_base + x * dx;
+                            let s_x = s_base + x;
+                            for y in y0..y_end {
+                                destination_storage[d_col + y] = source_storage[s_x + y * sy];
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if destination_walk.run_stride == 1 && source_walk.stride[1] == 1 {
+            let sx = source_walk.run_stride;
+            let sz = source_walk.stride[2];
+            let dy = destination_walk.stride[1];
+            let dz = destination_walk.stride[2];
+            for z in 0..nz {
+                let s_base = source_walk.start + z * sz;
+                let d_base = destination_walk.start + z * dz;
+                for y0 in (0..ny).step_by(TILE) {
+                    let y_end = (y0 + TILE).min(ny);
+                    for x0 in (0..nx).step_by(TILE) {
+                        let x_end = (x0 + TILE).min(nx);
+                        for y in y0..y_end {
+                            let d_row = d_base + y * dy;
+                            let s_y = s_base + y;
+                            for x in x0..x_end {
+                                destination_storage[d_row + x] = source_storage[s_y + x * sx];
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if source_walk.run_stride == 1 && destination_walk.stride[2] == 1 {
+            let sy = source_walk.stride[1];
+            let sz = source_walk.stride[2];
+            let dx = destination_walk.run_stride;
+            let dy = destination_walk.stride[1];
+            for y in 0..ny {
+                let s_y = source_walk.start + y * sy;
+                let d_y = destination_walk.start + y * dy;
+                for x0 in (0..nx).step_by(TILE) {
+                    let x_end = (x0 + TILE).min(nx);
+                    for z0 in (0..nz).step_by(TILE) {
+                        let z_end = (z0 + TILE).min(nz);
+                        for x in x0..x_end {
+                            let d_col = d_y + x * dx;
+                            let s_x = s_y + x;
+                            for z in z0..z_end {
+                                destination_storage[d_col + z] = source_storage[s_x + z * sz];
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if destination_walk.run_stride == 1 && source_walk.stride[2] == 1 {
+            let sx = source_walk.run_stride;
+            let sy = source_walk.stride[1];
+            let dy = destination_walk.stride[1];
+            let dz = destination_walk.stride[2];
+            for y in 0..ny {
+                let s_y = source_walk.start + y * sy;
+                let d_y = destination_walk.start + y * dy;
+                for z0 in (0..nz).step_by(TILE) {
+                    let z_end = (z0 + TILE).min(nz);
+                    for x0 in (0..nx).step_by(TILE) {
+                        let x_end = (x0 + TILE).min(nx);
+                        for z in z0..z_end {
+                            let d_row = d_y + z * dz;
+                            let s_z = s_y + z;
+                            for x in x0..x_end {
+                                destination_storage[d_row + x] = source_storage[s_z + x * sx];
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
     let mut source_counter = [0usize; N];
     let mut destination_counter = [0usize; N];
     let mut source_offset = source_walk.start;
