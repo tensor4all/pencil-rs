@@ -3,11 +3,12 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::{
-    ArrayError, ManyPencilArray, Pencil, PencilArrayView, PencilArrayViewMut, SpatialAxis,
+    ArrayError, ManyPencilArray, Pencil, PencilArrayView, PencilArrayViewMut,
     checked::{check_storage_len, local_storage_len},
     transpose::TransposeWorkspace,
-    transpose_kernel,
 };
+
+const TRANSPOSE_TILE: usize = 32;
 
 #[derive(Debug, Error)]
 /// Errors returned by a local transpose operation.
@@ -43,11 +44,280 @@ pub enum LocalTransposeError {
     Array(#[from] ArrayError),
 }
 
+/// Precomputed, allocation-free axis-fused plan for permuting one local spatial block.
+#[derive(Debug)]
+struct FusedPlan<const N: usize> {
+    local_len: usize,
+    rank: usize,
+    extents: [usize; N],
+    src_strides: [usize; N],
+    dst_strides: [usize; N],
+    src_unit_axis: Option<usize>,
+}
+
+impl<const N: usize> FusedPlan<N> {
+    fn new<const M: usize>(source: &Pencil<N, M>, destination: &Pencil<N, M>) -> Self {
+        let src_perm = source.permutation().axes().map(crate::SpatialAxis::index);
+        let dst_perm = destination
+            .permutation()
+            .axes()
+            .map(crate::SpatialAxis::index);
+        Self::from_parts(
+            source.local_len(),
+            source.local_shape_logical(),
+            source.local_shape_memory(),
+            src_perm,
+            destination.local_shape_memory(),
+            dst_perm,
+        )
+    }
+
+    fn from_parts(
+        local_len: usize,
+        logical_shape: [usize; N],
+        src_mem_shape: [usize; N],
+        src_perm: [usize; N],
+        dst_mem_shape: [usize; N],
+        dst_perm: [usize; N],
+    ) -> Self {
+        if local_len == 0 {
+            return Self {
+                local_len: 0,
+                rank: 0,
+                extents: [1; N],
+                src_strides: [0; N],
+                dst_strides: [0; N],
+                src_unit_axis: None,
+            };
+        }
+
+        let mut src_logical_strides = [0usize; N];
+        let mut stride = 1usize;
+        for pos in 0..N {
+            src_logical_strides[src_perm[pos]] = stride;
+            stride *= src_mem_shape[pos];
+        }
+
+        let mut dst_logical_strides = [0usize; N];
+        let mut stride = 1usize;
+        for pos in 0..N {
+            dst_logical_strides[dst_perm[pos]] = stride;
+            stride *= dst_mem_shape[pos];
+        }
+
+        let mut extents = [1usize; N];
+        let mut src_strides = [0usize; N];
+        let mut dst_strides = [0usize; N];
+        let mut rank = 0usize;
+
+        for axis in dst_perm {
+            let ext = logical_shape[axis];
+            if ext == 1 {
+                continue;
+            }
+            let ss = src_logical_strides[axis];
+            let ds = dst_logical_strides[axis];
+            if rank > 0
+                && ss == src_strides[rank - 1] * extents[rank - 1]
+                && ds == dst_strides[rank - 1] * extents[rank - 1]
+            {
+                extents[rank - 1] *= ext;
+            } else {
+                extents[rank] = ext;
+                src_strides[rank] = ss;
+                dst_strides[rank] = ds;
+                rank += 1;
+            }
+        }
+
+        let src_unit_axis = (0..rank).find(|&k| src_strides[k] == 1);
+        Self {
+            local_len,
+            rank,
+            extents,
+            src_strides,
+            dst_strides,
+            src_unit_axis,
+        }
+    }
+
+    fn copy<T: Clone>(&self, src: &[T], dst: &mut [T], required: usize) {
+        if required == 0 || self.local_len == 0 {
+            return;
+        }
+        let src = &src[..required];
+        let dst = &mut dst[..required];
+
+        if self.rank == 0
+            || (self.rank == 1 && self.src_strides[0] == 1 && self.dst_strides[0] == 1)
+        {
+            dst.clone_from_slice(src);
+            return;
+        }
+
+        if self.rank == 2 && self.dst_strides[0] == 1 && self.src_strides[1] == 1 {
+            let cols = self.extents[0];
+            let rows = self.extents[1];
+            for (s_blk, d_blk) in src
+                .chunks_exact(self.local_len)
+                .zip(dst.chunks_exact_mut(self.local_len))
+            {
+                transpose_2d_tiled(s_blk, d_blk, rows, cols);
+            }
+            return;
+        }
+
+        if self.dst_strides[0] == 1 && self.src_strides[0] == 1 {
+            let run = self.extents[0];
+            for (s_blk, d_blk) in src
+                .chunks_exact(self.local_len)
+                .zip(dst.chunks_exact_mut(self.local_len))
+            {
+                self.copy_leading_contiguous(s_blk, d_blk, run);
+            }
+            return;
+        }
+
+        if self.dst_strides[0] == 1
+            && let Some(src_unit) = self.src_unit_axis
+            && src_unit > 0
+        {
+            for (s_blk, d_blk) in src
+                .chunks_exact(self.local_len)
+                .zip(dst.chunks_exact_mut(self.local_len))
+            {
+                self.copy_tiled_general(s_blk, d_blk, src_unit);
+            }
+            return;
+        }
+
+        for (s_blk, d_blk) in src
+            .chunks_exact(self.local_len)
+            .zip(dst.chunks_exact_mut(self.local_len))
+        {
+            self.copy_odometer(s_blk, d_blk);
+        }
+    }
+
+    fn copy_leading_contiguous<T: Clone>(&self, src: &[T], dst: &mut [T], run: usize) {
+        let mut counter = [0usize; N];
+        let mut s_off = 0usize;
+        let mut d_off = 0usize;
+        loop {
+            dst[d_off..d_off + run].clone_from_slice(&src[s_off..s_off + run]);
+            let mut advanced = false;
+            for axis in 1..self.rank {
+                if counter[axis] + 1 < self.extents[axis] {
+                    counter[axis] += 1;
+                    s_off += self.src_strides[axis];
+                    d_off += self.dst_strides[axis];
+                    advanced = true;
+                    break;
+                }
+                s_off -= counter[axis] * self.src_strides[axis];
+                d_off -= counter[axis] * self.dst_strides[axis];
+                counter[axis] = 0;
+            }
+            if !advanced {
+                break;
+            }
+        }
+    }
+
+    fn copy_tiled_general<T: Clone>(&self, src: &[T], dst: &mut [T], src_unit: usize) {
+        let cols = self.extents[0];
+        let s_col_stride = self.src_strides[0];
+        let rows = self.extents[src_unit];
+        let d_row_stride = self.dst_strides[src_unit];
+
+        let mut counter = [0usize; N];
+        let mut s_base = 0usize;
+        let mut d_base = 0usize;
+        loop {
+            for r0 in (0..rows).step_by(TRANSPOSE_TILE) {
+                let r_end = (r0 + TRANSPOSE_TILE).min(rows);
+                for c0 in (0..cols).step_by(TRANSPOSE_TILE) {
+                    let c_end = (c0 + TRANSPOSE_TILE).min(cols);
+                    for r in r0..r_end {
+                        let d_row = d_base + r * d_row_stride;
+                        let s_r = s_base + r;
+                        for c in c0..c_end {
+                            dst[d_row + c].clone_from(&src[s_r + c * s_col_stride]);
+                        }
+                    }
+                }
+            }
+
+            let mut advanced = false;
+            for axis in 1..self.rank {
+                if axis == src_unit {
+                    continue;
+                }
+                if counter[axis] + 1 < self.extents[axis] {
+                    counter[axis] += 1;
+                    s_base += self.src_strides[axis];
+                    d_base += self.dst_strides[axis];
+                    advanced = true;
+                    break;
+                }
+                s_base -= counter[axis] * self.src_strides[axis];
+                d_base -= counter[axis] * self.dst_strides[axis];
+                counter[axis] = 0;
+            }
+            if !advanced {
+                break;
+            }
+        }
+    }
+
+    fn copy_odometer<T: Clone>(&self, src: &[T], dst: &mut [T]) {
+        let mut counter = [0usize; N];
+        let mut s_off = 0usize;
+        let mut d_off = 0usize;
+        loop {
+            dst[d_off].clone_from(&src[s_off]);
+            let mut advanced = false;
+            for axis in 0..self.rank {
+                if counter[axis] + 1 < self.extents[axis] {
+                    counter[axis] += 1;
+                    s_off += self.src_strides[axis];
+                    d_off += self.dst_strides[axis];
+                    advanced = true;
+                    break;
+                }
+                s_off -= counter[axis] * self.src_strides[axis];
+                d_off -= counter[axis] * self.dst_strides[axis];
+                counter[axis] = 0;
+            }
+            if !advanced {
+                break;
+            }
+        }
+    }
+}
+
+#[inline]
+fn transpose_2d_tiled<T: Clone>(src: &[T], dst: &mut [T], rows: usize, cols: usize) {
+    for r0 in (0..rows).step_by(TRANSPOSE_TILE) {
+        let r_end = (r0 + TRANSPOSE_TILE).min(rows);
+        for c0 in (0..cols).step_by(TRANSPOSE_TILE) {
+            let c_end = (c0 + TRANSPOSE_TILE).min(cols);
+            for r in r0..r_end {
+                let d_row = r * cols;
+                for c in c0..c_end {
+                    dst[d_row + c].clone_from(&src[c * rows + r]);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 /// A process-local permutation between two compatible pencil layouts.
 pub struct LocalTransposePlan<const N: usize, const M: usize> {
     source: Arc<Pencil<N, M>>,
     destination: Arc<Pencil<N, M>>,
+    plan: FusedPlan<N>,
 }
 
 impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
@@ -65,9 +335,11 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
             return Err(LocalTransposeError::IncompatibleDistribution);
         }
 
+        let plan = FusedPlan::new(source.as_ref(), destination.as_ref());
         Ok(Self {
             source,
             destination,
+            plan,
         })
     }
 
@@ -102,13 +374,8 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
         check_storage_len(required, source.len())?;
         check_storage_len(required, destination.len())?;
 
-        // ponytail: the element-wise path is the baseline; optimize only after measurement.
-        let source_storage = source.as_slice();
-        let destination_storage = destination.as_mut_slice();
-        for linear in 0..required {
-            let (source_offset, destination_offset) = self.logical_offsets(linear);
-            destination_storage[destination_offset] = source_storage[source_offset].clone();
-        }
+        self.plan
+            .copy(source.as_slice(), destination.as_mut_slice(), required);
 
         Ok(())
     }
@@ -149,9 +416,7 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
             let source = array.active_view()?;
             check_storage_len(required, source.len())?;
             scratch.clear();
-            for value in source.as_slice() {
-                scratch.push(value.clone());
-            }
+            scratch.extend_from_slice(source.as_slice());
         }
 
         self.write_staged_in_place(array, destination_index, required, &scratch[..required])
@@ -177,10 +442,7 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
         {
             let source = array.active_view()?;
             check_storage_len(required, source.len())?;
-            let send = &mut workspace.send_buffer[..required];
-            for (slot, value) in send.iter_mut().zip(source.as_slice()) {
-                slot.clone_from(value);
-            }
+            workspace.send_buffer[..required].clone_from_slice(source.as_slice());
         }
 
         self.write_staged_in_place(
@@ -205,10 +467,7 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
     ) -> Result<(), LocalTransposeError> {
         let mut guard = array.begin_in_place_write()?;
         let storage = guard.storage_mut();
-        for linear in 0..required {
-            let (source_offset, destination_offset) = self.logical_offsets(linear);
-            storage[destination_offset].clone_from(&staged[source_offset]);
-        }
+        self.plan.copy(staged, storage, required);
         guard.commit(destination_index)?;
         Ok(())
     }
@@ -231,25 +490,6 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
     fn required_len(&self, extra_count: usize) -> Result<usize, LocalTransposeError> {
         Ok(local_storage_len(self.source.local_len(), extra_count).map_err(ArrayError::from)?)
     }
-
-    #[inline]
-    fn logical_offsets(&self, linear: usize) -> (usize, usize) {
-        let (source, destination) = (self.source.as_ref(), self.destination.as_ref());
-        let mut scratch_logical = [0usize; N];
-        let Ok(offsets) = transpose_kernel::local_transpose_offsets(
-            linear,
-            source.local_len(),
-            &source.local_shape_logical(),
-            &source.permutation().axes().map(SpatialAxis::index),
-            &destination.permutation().axes().map(SpatialAxis::index),
-            &source.local_shape_memory(),
-            &destination.local_shape_memory(),
-            &mut scratch_logical,
-        ) else {
-            unreachable!("same-distribution layouts decode every linear index in range")
-        };
-        offsets
-    }
 }
 
 fn require_scratch(required: usize, actual: usize) -> Result<(), LocalTransposeError> {
@@ -257,4 +497,90 @@ fn require_scratch(required: usize, actual: usize) -> Result<(), LocalTransposeE
         return Err(LocalTransposeError::ScratchTooSmall { required, actual });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transpose_kernel;
+
+    fn assert_matches_kernel<const N: usize>(
+        logical_shape: [usize; N],
+        src_perm: [usize; N],
+        dst_perm: [usize; N],
+        extra_count: usize,
+    ) {
+        let local_len: usize = logical_shape.iter().product();
+        let required = local_len * extra_count;
+        let src: Vec<usize> = (0..required).map(|i| i * 3 + 7).collect();
+        let mut expected = vec![usize::MAX; required];
+        let src_mem_shape: [usize; N] = std::array::from_fn(|p| logical_shape[src_perm[p]]);
+        let dst_mem_shape: [usize; N] = std::array::from_fn(|p| logical_shape[dst_perm[p]]);
+        let mut scratch = [0usize; N];
+        for linear in 0..required {
+            let Ok((s_off, d_off)) = transpose_kernel::local_transpose_offsets(
+                linear,
+                local_len,
+                &logical_shape,
+                &src_perm,
+                &dst_perm,
+                &src_mem_shape,
+                &dst_mem_shape,
+                &mut scratch,
+            ) else {
+                panic!("valid kernel offsets");
+            };
+            expected[d_off] = src[s_off];
+        }
+
+        let plan = FusedPlan::from_parts(
+            local_len,
+            logical_shape,
+            src_mem_shape,
+            src_perm,
+            dst_mem_shape,
+            dst_perm,
+        );
+        let mut actual = vec![usize::MAX; required];
+        plan.copy(&src, &mut actual, required);
+        assert_eq!(
+            actual, expected,
+            "mismatch for shape={logical_shape:?} src_perm={src_perm:?} dst_perm={dst_perm:?} extra={extra_count}"
+        );
+    }
+
+    #[test]
+    fn fused_plan_matches_kernel_across_3d_permutations_and_shapes() {
+        let perms = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for shape in [[5, 7, 3], [33, 35, 3], [1, 5, 1], [5, 1, 7], [0, 4, 3]] {
+            for &src_perm in &perms {
+                for &dst_perm in &perms {
+                    for extra in [0, 1, 3] {
+                        assert_matches_kernel(shape, src_perm, dst_perm, extra);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_plan_matches_kernel_across_4d_permutations() {
+        for (src_perm, dst_perm) in [
+            ([0, 1, 2, 3], [2, 0, 3, 1]),
+            ([0, 1, 2, 3], [0, 3, 1, 2]),
+            ([1, 3, 0, 2], [3, 2, 1, 0]),
+            ([0, 1, 2, 3], [0, 1, 2, 3]),
+        ] {
+            for extra in [0, 1, 2] {
+                assert_matches_kernel([3, 4, 5, 2], src_perm, dst_perm, extra);
+            }
+        }
+    }
 }
