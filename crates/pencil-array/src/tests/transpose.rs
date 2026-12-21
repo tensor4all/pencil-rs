@@ -1212,6 +1212,45 @@ fn distributed_oblivious_copies_use_copy_not_clone_from() {
     copy_region_payload::<_, 3, false>(&w_dst, &payload, &mut unpacked);
     copy_region_between(&w_src, &w_dst, &src, &mut direct);
     assert_eq!(direct, unpacked);
+
+    // Also cover the (1, 2) and (2, 1) 3D oblivious `copy_region_between`
+    // pairs where neither source nor destination is unit-stride along axis 0.
+    let p_y = AxisPermutation::new([1, 2, 0]).unwrap();
+    let p_z = AxisPermutation::new([2, 0, 1]).unwrap();
+    let m_y = p_y.permute(shape);
+    let m_z = p_z.permute(shape);
+    let w_y = region_walk(
+        &LocalLayout {
+            local_ranges: &ranges,
+            shape_memory: m_y,
+            permutation: &p_y,
+            local_len: len,
+        },
+        &ranges,
+    )
+    .unwrap();
+    let w_z = region_walk(
+        &LocalLayout {
+            local_ranges: &ranges,
+            shape_memory: m_z,
+            permutation: &p_z,
+            local_len: len,
+        },
+        &ranges,
+    )
+    .unwrap();
+    assert!(w_y.run_stride > 1 && w_y.stride[1] == 1);
+    assert!(w_z.run_stride > 1 && w_z.stride[2] == 1);
+
+    let mut direct_yz = vec![PanicOnCloneFrom(usize::MAX); len];
+    let mut direct_zy = vec![PanicOnCloneFrom(usize::MAX); len];
+    copy_region_between(&w_y, &w_z, &src, &mut direct_yz);
+    copy_region_payload::<_, 3, true>(&w_y, &src, &mut payload);
+    copy_region_payload::<_, 3, false>(&w_z, &payload, &mut unpacked);
+    assert_eq!(direct_yz, unpacked);
+
+    copy_region_between(&w_z, &w_y, &direct_yz, &mut direct_zy);
+    assert_eq!(direct_zy, src);
 }
 
 #[test]

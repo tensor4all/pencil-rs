@@ -1626,73 +1626,42 @@ fn copy_region_between<T: Copy, const N: usize>(
     debug_assert_eq!(source_walk.run_len, destination_walk.run_len);
     debug_assert_eq!(source_walk.extent, destination_walk.extent);
     if N == 3 && !(source_walk.run_stride == 1 && destination_walk.run_stride == 1) {
-        let nx = source_walk.run_len;
-        let ny = source_walk.extent[1];
-        let nz = source_walk.extent[2];
-        if source_walk.run_stride == 1 && destination_walk.stride[1] == 1 {
-            for z in 0..nz {
+        let pair = if source_walk.run_stride == 1 && destination_walk.stride[1] == 1 {
+            Some((0, 1))
+        } else if destination_walk.run_stride == 1 && source_walk.stride[1] == 1 {
+            Some((1, 0))
+        } else if source_walk.run_stride == 1 && destination_walk.stride[2] == 1 {
+            Some((0, 2))
+        } else if destination_walk.run_stride == 1 && source_walk.stride[2] == 1 {
+            Some((2, 0))
+        } else if source_walk.stride[1] == 1 && destination_walk.stride[2] == 1 {
+            Some((1, 2))
+        } else if source_walk.stride[2] == 1 && destination_walk.stride[1] == 1 {
+            Some((2, 1))
+        } else {
+            None
+        };
+        if let Some((s_axis, d_axis)) = pair {
+            let o_axis = 3 - s_axis - d_axis;
+            let o_extent = source_walk.extent[o_axis];
+            let s_extent = source_walk.extent[s_axis];
+            let d_extent = source_walk.extent[d_axis];
+            let o_src_stride = source_walk.stride[o_axis];
+            let o_dst_stride = destination_walk.stride[o_axis];
+            let src_col_stride = source_walk.stride[d_axis];
+            let dst_row_stride = destination_walk.stride[s_axis];
+            for o in 0..o_extent {
                 copy_2d_oblivious_copy(
                     source_storage,
                     destination_storage,
                     Strided2d {
-                        src_base: source_walk.start + z * source_walk.stride[2],
-                        dst_base: destination_walk.start + z * destination_walk.stride[2],
-                        src_col_stride: source_walk.stride[1],
-                        dst_row_stride: destination_walk.run_stride,
+                        src_base: source_walk.start + o * o_src_stride,
+                        dst_base: destination_walk.start + o * o_dst_stride,
+                        src_col_stride,
+                        dst_row_stride,
                     },
-                    0..nx,
-                    0..ny,
-                );
-            }
-            return;
-        }
-        if destination_walk.run_stride == 1 && source_walk.stride[1] == 1 {
-            for z in 0..nz {
-                copy_2d_oblivious_copy(
-                    source_storage,
-                    destination_storage,
-                    Strided2d {
-                        src_base: source_walk.start + z * source_walk.stride[2],
-                        dst_base: destination_walk.start + z * destination_walk.stride[2],
-                        src_col_stride: source_walk.run_stride,
-                        dst_row_stride: destination_walk.stride[1],
-                    },
-                    0..ny,
-                    0..nx,
-                );
-            }
-            return;
-        }
-        if source_walk.run_stride == 1 && destination_walk.stride[2] == 1 {
-            for y in 0..ny {
-                copy_2d_oblivious_copy(
-                    source_storage,
-                    destination_storage,
-                    Strided2d {
-                        src_base: source_walk.start + y * source_walk.stride[1],
-                        dst_base: destination_walk.start + y * destination_walk.stride[1],
-                        src_col_stride: source_walk.stride[2],
-                        dst_row_stride: destination_walk.run_stride,
-                    },
-                    0..nx,
-                    0..nz,
-                );
-            }
-            return;
-        }
-        if destination_walk.run_stride == 1 && source_walk.stride[2] == 1 {
-            for y in 0..ny {
-                copy_2d_oblivious_copy(
-                    source_storage,
-                    destination_storage,
-                    Strided2d {
-                        src_base: source_walk.start + y * source_walk.stride[1],
-                        dst_base: destination_walk.start + y * destination_walk.stride[1],
-                        src_col_stride: source_walk.run_stride,
-                        dst_row_stride: destination_walk.stride[2],
-                    },
-                    0..nz,
-                    0..nx,
+                    0..s_extent,
+                    0..d_extent,
                 );
             }
             return;
