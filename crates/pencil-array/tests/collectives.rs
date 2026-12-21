@@ -602,6 +602,46 @@ fn run_mapped_reduction_tests<C: CommunicatorCollectives>(
         result == Ok(f64::INFINITY) && calls.get() == local_input_count,
     );
 
+    // Signed zero: starting at +0.0 yields +0.0 bits even when every mapped value is -0.0.
+    let cart = array.pencil().topology().communicator();
+    let neg_zero = sum_by(&array.view(), |_| -0.0_f64).unwrap();
+    check_all(communicator, neg_zero.to_bits() == 0.0_f64.to_bits());
+    let zip_neg_zero =
+        pencil_array::zip_sum_by(&array.view(), &array.view(), |_, _| -0.0_f64).unwrap();
+    check_all(communicator, zip_neg_zero.to_bits() == 0.0_f64.to_bits());
+    let many_neg_zero = sum_many_by(cart, &[array.view(), array.view()], |_| -0.0_f64).unwrap();
+    check_all(communicator, many_neg_zero.to_bits() == 0.0_f64.to_bits());
+
+    // Complex mapped sum tracks real and imaginary nonfinite flags independently.
+    let c_calls = Cell::new(0usize);
+    let complex_res = pencil_array::zip_sum_by(&array.view(), &array.view(), |_, _| {
+        let k = c_calls.get();
+        c_calls.set(k + 1);
+        match k {
+            0 => Complex64::new(f64::NAN, f64::INFINITY),
+            1 => Complex64::new(1.0, 2.0),
+            _ => Complex64::new(0.0, 0.0),
+        }
+    })
+    .unwrap();
+    check_all(
+        communicator,
+        complex_res.re.is_nan()
+            && complex_res.im.is_infinite()
+            && complex_res.im.is_sign_positive()
+            && c_calls.get() == local_input_count,
+    );
+    let c_many = sum_many_by(cart, &[array.view()], |_| {
+        Complex64::new(-0.0_f64, f64::NEG_INFINITY)
+    })
+    .unwrap();
+    check_all(
+        communicator,
+        c_many.re.to_bits() == 0.0_f64.to_bits()
+            && c_many.im.is_infinite()
+            && c_many.im.is_sign_negative(),
+    );
+
     // NaN wins over infinity in the norm policy.
     let calls = Cell::new(0usize);
     let result = norm_by(&array.view(), |_| {

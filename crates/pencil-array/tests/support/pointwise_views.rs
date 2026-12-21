@@ -287,4 +287,90 @@ pub fn run<C: Communicator>(world: &C) {
     assert!(matches!(error, MultiInputError::Input { index: 1, .. }));
     assert_eq!(inplace_calls.get(), 0);
     assert!(inplace_sentinel.as_slice().iter().all(|x| *x == 88));
+
+    // Exercise inline/heap boundaries: extra_rank = 8 (inline) vs 9 (heap) and
+    // inputs = 4 (inline/fixed-K) vs 5 (heap fallback), including 9th-axis
+    // broadcast and 5th-input validation error atomicity.
+    for extra_rank in [8usize, 9] {
+        let mut out_dims = vec![1usize; extra_rank];
+        out_dims[extra_rank - 1] = 2;
+        let bcast_dims = vec![1usize; extra_rank];
+        let out_shape = ExtraShape::new(out_dims).unwrap();
+        let bcast_shape = ExtraShape::new(bcast_dims).unwrap();
+        let out_len = 2 * spatial;
+        let full_inputs: Vec<_> = (0..5i32)
+            .map(|idx| {
+                if idx == 4 {
+                    array(
+                        Arc::clone(&pencil),
+                        bcast_shape.clone(),
+                        (0..spatial).map(|k| 1000 + k as i32).collect(),
+                    )
+                } else {
+                    array(
+                        Arc::clone(&pencil),
+                        out_shape.clone(),
+                        (0..out_len).map(|k| (idx + 1) * 100 + k as i32).collect(),
+                    )
+                }
+            })
+            .collect();
+        let views5: Vec<_> = full_inputs.iter().map(PencilArray::view).collect();
+        for count in [4usize, 5] {
+            let mut out = array(Arc::clone(&pencil), out_shape.clone(), vec![0; out_len]);
+            pointwise_many_views(&views5[..count], out.view_mut(), |xs| {
+                xs.iter().map(|v| **v).sum()
+            })
+            .unwrap();
+            let mut ip = array(
+                Arc::clone(&pencil),
+                out_shape.clone(),
+                (0..out_len).map(|k| k as i32 + 5).collect(),
+            );
+            pointwise_many_in_place_views(ip.view_mut(), &views5[..count], |left, xs| {
+                *left + xs.iter().map(|v| **v).sum::<i32>()
+            })
+            .unwrap();
+            for k in 0..out_len {
+                let mut expected: i32 = (0..count.min(4))
+                    .map(|idx| (idx as i32 + 1) * 100 + k as i32)
+                    .sum();
+                if count == 5 {
+                    expected += 1000 + (k % spatial) as i32;
+                }
+                assert_eq!(out.as_slice()[k], expected);
+                assert_eq!(ip.as_slice()[k], expected + k as i32 + 5);
+            }
+        }
+        // Fifth-input extent mismatch must report index 4 without mutating output.
+        let mut bad_dims = vec![1usize; extra_rank];
+        bad_dims[extra_rank - 1] = 3;
+        let bad5 = array(
+            Arc::clone(&pencil),
+            ExtraShape::new(bad_dims).unwrap(),
+            vec![1; 3 * spatial],
+        );
+        let bad_views = [
+            full_inputs[0].view(),
+            full_inputs[1].view(),
+            full_inputs[2].view(),
+            full_inputs[3].view(),
+            bad5.view(),
+        ];
+        let mut sentinel_out = array(Arc::clone(&pencil), out_shape.clone(), vec![55; out_len]);
+        let err = pointwise_many_views(&bad_views, sentinel_out.view_mut(), |_| {
+            panic!("invalid 5th input must not invoke callback")
+        })
+        .unwrap_err();
+        assert!(matches!(err, MultiInputError::Input { index: 4, .. }));
+        assert!(sentinel_out.as_slice().iter().all(|&x| x == 55));
+
+        let mut sentinel_ip = array(Arc::clone(&pencil), out_shape, vec![66; out_len]);
+        let err = pointwise_many_in_place_views(sentinel_ip.view_mut(), &bad_views, |_, _| {
+            panic!("invalid 5th input must not invoke callback")
+        })
+        .unwrap_err();
+        assert!(matches!(err, MultiInputError::Input { index: 4, .. }));
+        assert!(sentinel_ip.as_slice().iter().all(|&x| x == 66));
+    }
 }
