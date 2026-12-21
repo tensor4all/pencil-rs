@@ -333,6 +333,7 @@ pub(crate) struct TransposePlanCore<const N: usize, const M: usize> {
     source: Arc<Pencil<N, M>>,
     destination: Arc<Pencil<N, M>>,
     changed_topology_axis: usize,
+    wire_perm: [usize; N],
     peers: Vec<PeerMetadata<N>>,
     // Sized for `peers` at construction. Each preflight moves the storage into
     // its `PreparedExchange`, which refills it and hands it back on drop, so
@@ -434,10 +435,12 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
             TransposeError::CollectivePreconditionFailed,
         )?;
 
+        let wire_perm = choose_wire_permutation(source.permutation(), destination.permutation());
         Ok(Self {
             source,
             destination,
             changed_topology_axis,
+            wire_perm,
             peers,
             counts: Mutex::new(counts),
             descriptor,
@@ -455,6 +458,10 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
 
     pub(crate) fn peers(&self) -> &[PeerMetadata<N>] {
         &self.peers
+    }
+
+    pub(crate) fn wire_perm(&self) -> &[usize; N] {
+        &self.wire_perm
     }
 
     pub(crate) fn self_peer(&self) -> &PeerMetadata<N> {
@@ -1068,6 +1075,61 @@ struct RegionWalk<const N: usize> {
     max_offset: usize,
 }
 
+/// Selects the axis order of packed peer payloads from the agreed source and
+/// destination permutations. Using `source` makes packing contiguous `memcpy`
+/// on every rank; for 3D cyclic-reverse pairs where `destination`'s contiguous
+/// axis is `source`'s outermost axis while `source`'s contiguous axis is
+/// `destination`'s middle axis, using `destination` instead makes unpacking
+/// contiguous `memcpy` and keeps the pack transpose adjacent-axis (small stride).
+fn choose_wire_permutation<const N: usize>(
+    source: &AxisPermutation<N>,
+    destination: &AxisPermutation<N>,
+) -> [usize; N] {
+    let src = source.axes().map(SpatialAxis::index);
+    let dst = destination.axes().map(SpatialAxis::index);
+    if N == 3 && dst[0] == src[2] && src[0] == dst[1] {
+        dst
+    } else {
+        src
+    }
+}
+
+fn permuted_region_walk<const N: usize>(
+    layout: &LocalLayout<'_, N>,
+    region: &[Range<usize>; N],
+    wire_perm: &[usize; N],
+) -> Result<RegionWalk<N>, TransposeError> {
+    let mut wire_inv = [0usize; N];
+    for (wire_axis, &logical_axis) in wire_perm.iter().enumerate() {
+        wire_inv[logical_axis] = wire_axis;
+    }
+    let local_ranges: [Range<usize>; N] =
+        std::array::from_fn(|k| layout.local_ranges[wire_perm[k]].clone());
+    let region_w: [Range<usize>; N] = std::array::from_fn(|k| region[wire_perm[k]].clone());
+    let perm_w: [usize; N] =
+        std::array::from_fn(|m| wire_inv[layout.permutation.axes()[m].index()]);
+    let mut stride = [0usize; N];
+    let mut extent = [0usize; N];
+    let summary = transpose_kernel::build_region_walk(
+        &axis_ranges(&local_ranges),
+        &layout.shape_memory,
+        &perm_w,
+        &axis_ranges(&region_w),
+        &mut stride,
+        &mut extent,
+    )
+    .map_err(kernel_error)?;
+    Ok(RegionWalk {
+        start: summary.start,
+        stride,
+        extent,
+        outer_len: summary.outer_len,
+        run_len: summary.run_len,
+        run_stride: summary.run_stride,
+        max_offset: summary.max_offset,
+    })
+}
+
 fn region_walk<const N: usize>(
     layout: &LocalLayout<'_, N>,
     region: &[Range<usize>; N],
@@ -1402,6 +1464,7 @@ fn transfer_region_regions<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION
     skip_peer_coordinate: Option<usize>,
     packed_self: Option<(usize, &[T])>,
     layout: &LocalLayout<'_, N>,
+    wire_perm: &[usize; N],
     extra_count: usize,
     source: &[T],
     destination: &mut [T],
@@ -1436,7 +1499,7 @@ fn transfer_region_regions<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION
             }
             _ => (source, displacement),
         };
-        let storage_walk = region_walk(layout, region).expect(messages.region);
+        let storage_walk = permuted_region_walk(layout, region, wire_perm).expect(messages.region);
         debug_assert_eq!(storage_walk.outer_len * storage_walk.run_len, spatial_len);
         let max_offset = (extra_count - 1)
             .checked_mul(layout.local_len)
@@ -1481,6 +1544,7 @@ fn pack_source_regions_skipping<T: Copy, const N: usize>(
     peers: &[PeerMetadata<N>],
     skip_peer_coordinate: Option<usize>,
     layout: &LocalLayout<'_, N>,
+    wire_perm: &[usize; N],
     source_storage: &[T],
     send_buffer: &mut [T],
     send_len: usize,
@@ -1492,6 +1556,7 @@ fn pack_source_regions_skipping<T: Copy, const N: usize>(
         skip_peer_coordinate,
         None,
         layout,
+        wire_perm,
         extra_count,
         source_storage,
         send_buffer,
@@ -1507,10 +1572,12 @@ fn pack_source_regions<T: Copy, const N: usize>(
     send_len: usize,
     extra_count: usize,
 ) {
+    let identity = std::array::from_fn(|i| i);
     pack_source_regions_skipping(
         peers,
         None,
         layout,
+        &identity,
         source_storage,
         send_buffer,
         send_len,
@@ -1519,18 +1586,18 @@ fn pack_source_regions<T: Copy, const N: usize>(
 }
 
 pub(crate) fn pack_source<T: Copy, const N: usize, const M: usize>(
-    peers: &[PeerMetadata<N>],
+    plan: &TransposePlanCore<N, M>,
     skip_peer_coordinate: Option<usize>,
-    source_pencil: &Pencil<N, M>,
     source_storage: &[T],
     send_buffer: &mut [T],
     send_len: usize,
     extra_count: usize,
 ) {
     pack_source_regions_skipping(
-        peers,
+        plan.peers(),
         skip_peer_coordinate,
-        &LocalLayout::new(source_pencil),
+        &LocalLayout::new(plan.source()),
+        plan.wire_perm(),
         source_storage,
         send_buffer,
         send_len,
@@ -1542,6 +1609,7 @@ fn unpack_destination_regions_skipping<T: Copy, const N: usize>(
     peers: &[PeerMetadata<N>],
     skip_peer_coordinate: Option<usize>,
     layout: &LocalLayout<'_, N>,
+    wire_perm: &[usize; N],
     destination_storage: &mut [T],
     receive_buffer: &[T],
     extra_count: usize,
@@ -1551,6 +1619,7 @@ fn unpack_destination_regions_skipping<T: Copy, const N: usize>(
         skip_peer_coordinate,
         None,
         layout,
+        wire_perm,
         extra_count,
         receive_buffer,
         destination_storage,
@@ -1565,10 +1634,12 @@ fn unpack_destination_regions<T: Copy, const N: usize>(
     receive_buffer: &[T],
     extra_count: usize,
 ) {
+    let identity = std::array::from_fn(|i| i);
     unpack_destination_regions_skipping(
         peers,
         None,
         layout,
+        &identity,
         destination_storage,
         receive_buffer,
         extra_count,
@@ -1576,17 +1647,17 @@ fn unpack_destination_regions<T: Copy, const N: usize>(
 }
 
 pub(crate) fn unpack_destination<T: Copy, const N: usize, const M: usize>(
-    peers: &[PeerMetadata<N>],
+    plan: &TransposePlanCore<N, M>,
     skip_peer_coordinate: Option<usize>,
-    destination_pencil: &Pencil<N, M>,
     destination_storage: &mut [T],
     receive_buffer: &[T],
     extra_count: usize,
 ) {
     unpack_destination_regions_skipping(
-        peers,
+        plan.peers(),
         skip_peer_coordinate,
-        &LocalLayout::new(destination_pencil),
+        &LocalLayout::new(plan.destination()),
+        plan.wire_perm(),
         destination_storage,
         receive_buffer,
         extra_count,
@@ -1606,6 +1677,7 @@ pub(crate) fn unpack_in_place<T: Copy, const N: usize, const M: usize>(
         None,
         packed_self,
         &LocalLayout::new(plan.destination()),
+        plan.wire_perm(),
         extra_count,
         receive,
         destination,

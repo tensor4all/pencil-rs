@@ -221,9 +221,8 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         let self_peer = self.core.self_peer();
         timed(timing.as_mut().map(|t| &mut t.pack), || {
             pack_source(
-                self.core.peers(),
+                &self.core,
                 Some(self_peer.peer_coordinate),
-                self.core.source().as_ref(),
                 source.as_slice(),
                 &mut workspace.send_buffer[..prepared.requirements.send_len],
                 prepared.requirements.send_len,
@@ -235,9 +234,8 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         });
         timed(timing.as_mut().map(|t| &mut t.unpack), || {
             unpack_destination(
-                self.core.peers(),
+                &self.core,
                 Some(self_peer.peer_coordinate),
-                self.core.destination().as_ref(),
                 destination.as_mut_slice(),
                 &workspace.receive_buffer[..prepared.requirements.receive_len],
                 extra_count,
@@ -282,9 +280,8 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
                 .active_view()
                 .expect("collective in-place preflight validated the active source");
             pack_source(
-                self.core.peers(),
+                &self.core,
                 None,
-                self.core.source().as_ref(),
                 source.as_slice(),
                 &mut workspace.send_buffer[..prepared.exchange.requirements.send_len],
                 prepared.exchange.requirements.send_len,
