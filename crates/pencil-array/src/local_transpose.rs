@@ -78,64 +78,33 @@ impl<const N: usize> FusedPlan<N> {
         dst_mem_shape: [usize; N],
         dst_perm: [usize; N],
     ) -> Self {
-        if local_len == 0 {
-            return Self {
-                local_len: 0,
-                rank: 0,
-                extents: [1; N],
-                src_strides: [0; N],
-                dst_strides: [0; N],
-                src_unit_axis: None,
-            };
-        }
-
         let mut src_logical_strides = [0usize; N];
-        let mut stride = 1usize;
-        for pos in 0..N {
-            src_logical_strides[src_perm[pos]] = stride;
-            stride *= src_mem_shape[pos];
-        }
-
         let mut dst_logical_strides = [0usize; N];
-        let mut stride = 1usize;
-        for pos in 0..N {
-            dst_logical_strides[dst_perm[pos]] = stride;
-            stride *= dst_mem_shape[pos];
-        }
-
         let mut extents = [1usize; N];
         let mut src_strides = [0usize; N];
         let mut dst_strides = [0usize; N];
-        let mut rank = 0usize;
-
-        for axis in dst_perm {
-            let ext = logical_shape[axis];
-            if ext == 1 {
-                continue;
-            }
-            let ss = src_logical_strides[axis];
-            let ds = dst_logical_strides[axis];
-            if rank > 0
-                && ss == src_strides[rank - 1] * extents[rank - 1]
-                && ds == dst_strides[rank - 1] * extents[rank - 1]
-            {
-                extents[rank - 1] *= ext;
-            } else {
-                extents[rank] = ext;
-                src_strides[rank] = ss;
-                dst_strides[rank] = ds;
-                rank += 1;
-            }
-        }
-
-        let src_unit_axis = (0..rank).find(|&k| src_strides[k] == 1);
+        let Ok(summary) = crate::transpose_kernel::build_fused_transpose_plan(
+            local_len,
+            &logical_shape,
+            &src_mem_shape,
+            &src_perm,
+            &dst_mem_shape,
+            &dst_perm,
+            &mut src_logical_strides,
+            &mut dst_logical_strides,
+            &mut extents,
+            &mut src_strides,
+            &mut dst_strides,
+        ) else {
+            unreachable!("validated pencil layouts produce a representable fused transpose plan");
+        };
         Self {
             local_len,
-            rank,
+            rank: summary.rank,
             extents,
             src_strides,
             dst_strides,
-            src_unit_axis,
+            src_unit_axis: summary.src_unit_axis,
         }
     }
 

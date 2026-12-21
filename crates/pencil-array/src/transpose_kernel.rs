@@ -30,6 +30,14 @@ pub struct RegionWalkSummary {
     pub max_offset: usize,
 }
 
+/// Summary of an axis-fused local transpose plan; fused extents and strides
+/// go to the caller's output slices.
+#[derive(Clone, Copy)]
+pub struct FusedPlanSummary {
+    pub rank: usize,
+    pub src_unit_axis: Option<usize>,
+}
+
 /// Failure modes shared by every transpose kernel.
 #[derive(Clone, Copy)]
 pub enum TransposeKernelError {
@@ -786,4 +794,155 @@ fn permuted_offset(
         pos += 1;
     }
     Ok(offset)
+}
+
+/// Computes the axis-fused local transpose plan from validated layout shapes
+/// and permutations.
+///
+/// Writes `rank` fused entries into `extents[..rank]`, `src_strides[..rank]`,
+/// and `dst_strides[..rank]`. Skips extent-1 axes and merges adjacent axes
+/// whose source and destination strides both match `prev_stride * prev_extent`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_fused_transpose_plan(
+    local_len: usize,
+    logical_shape: &[usize],
+    src_mem_shape: &[usize],
+    src_perm: &[usize],
+    dst_mem_shape: &[usize],
+    dst_perm: &[usize],
+    src_logical_strides: &mut [usize],
+    dst_logical_strides: &mut [usize],
+    extents: &mut [usize],
+    src_strides: &mut [usize],
+    dst_strides: &mut [usize],
+) -> Result<FusedPlanSummary, TransposeKernelError> {
+    let n = logical_shape.len();
+    if src_mem_shape.len() != n
+        || src_perm.len() != n
+        || dst_mem_shape.len() != n
+        || dst_perm.len() != n
+        || src_logical_strides.len() != n
+        || dst_logical_strides.len() != n
+        || extents.len() != n
+        || src_strides.len() != n
+        || dst_strides.len() != n
+    {
+        return Err(TransposeKernelError::LengthMismatch);
+    }
+    if local_len == 0 {
+        return Ok(FusedPlanSummary {
+            rank: 0,
+            src_unit_axis: None,
+        });
+    }
+    write_logical_strides(src_mem_shape, src_perm, src_logical_strides)?;
+    write_logical_strides(dst_mem_shape, dst_perm, dst_logical_strides)?;
+    let rank = fuse_transpose_axes(
+        logical_shape,
+        dst_perm,
+        src_logical_strides,
+        dst_logical_strides,
+        extents,
+        src_strides,
+        dst_strides,
+    )?;
+    let src_unit_axis = find_unit_stride(src_strides, rank);
+    Ok(FusedPlanSummary {
+        rank,
+        src_unit_axis,
+    })
+}
+
+fn write_logical_strides(
+    mem_shape: &[usize],
+    perm: &[usize],
+    out: &mut [usize],
+) -> Result<(), TransposeKernelError> {
+    let n = perm.len();
+    let mut stride = 1usize;
+    let mut pos = 0usize;
+    while pos < n {
+        let axis = perm[pos];
+        if axis >= n {
+            return Err(TransposeKernelError::PreparationFailed);
+        }
+        out[axis] = stride;
+        if pos + 1 < n {
+            stride = match stride.checked_mul(mem_shape[pos]) {
+                Some(next) => next,
+                None => return Err(TransposeKernelError::PreparationFailed),
+            };
+        }
+        pos += 1;
+    }
+    Ok(())
+}
+
+fn fuse_transpose_axes(
+    logical_shape: &[usize],
+    dst_perm: &[usize],
+    src_logical_strides: &[usize],
+    dst_logical_strides: &[usize],
+    extents: &mut [usize],
+    src_strides: &mut [usize],
+    dst_strides: &mut [usize],
+) -> Result<usize, TransposeKernelError> {
+    let n = dst_perm.len();
+    let mut rank = 0usize;
+    let mut pos = 0usize;
+    while pos < n {
+        let axis = dst_perm[pos];
+        if axis >= n {
+            return Err(TransposeKernelError::PreparationFailed);
+        }
+        let ext = logical_shape[axis];
+        if ext == 0 {
+            return Err(TransposeKernelError::PreparationFailed);
+        }
+        if ext > 1 {
+            let ss = src_logical_strides[axis];
+            let ds = dst_logical_strides[axis];
+            if rank > 0 {
+                let prev = rank - 1;
+                let prev_ext = extents[prev];
+                let expected_ss = match src_strides[prev].checked_mul(prev_ext) {
+                    Some(v) => v,
+                    None => return Err(TransposeKernelError::PreparationFailed),
+                };
+                let expected_ds = match dst_strides[prev].checked_mul(prev_ext) {
+                    Some(v) => v,
+                    None => return Err(TransposeKernelError::PreparationFailed),
+                };
+                if ss == expected_ss && ds == expected_ds {
+                    extents[prev] = match prev_ext.checked_mul(ext) {
+                        Some(v) => v,
+                        None => return Err(TransposeKernelError::PreparationFailed),
+                    };
+                } else {
+                    extents[rank] = ext;
+                    src_strides[rank] = ss;
+                    dst_strides[rank] = ds;
+                    rank += 1;
+                }
+            } else {
+                extents[rank] = ext;
+                src_strides[rank] = ss;
+                dst_strides[rank] = ds;
+                rank += 1;
+            }
+        }
+        pos += 1;
+    }
+    Ok(rank)
+}
+
+fn find_unit_stride(strides: &[usize], rank: usize) -> Option<usize> {
+    let mut k = 0usize;
+    while k < rank && k < strides.len() {
+        if strides[k] == 1 {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
 }
