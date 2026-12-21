@@ -1840,23 +1840,23 @@ fn for_each_many_sum<'v, T, U, F, const N: usize, const M: usize>(
         match inputs {
             [i0] => {
                 let b0 = &i0.as_slice()[p.offsets[0]..p.offsets[0] + spatial];
-                let mut c0 = b0.chunks_exact(4);
-                for a0 in c0.by_ref() {
+                let (c0, r0) = b0.as_chunks::<4>();
+                for a0 in c0 {
                     sealed::SumAccumulator::push4(
                         acc,
                         [f(&[&a0[0]]), f(&[&a0[1]]), f(&[&a0[2]]), f(&[&a0[3]])],
                     );
                 }
-                for v0 in c0.remainder() {
+                for v0 in r0 {
                     sealed::SumAccumulator::push(acc, f(&[v0]));
                 }
             }
             [i0, i1] => {
                 let b0 = &i0.as_slice()[p.offsets[0]..p.offsets[0] + spatial];
                 let b1 = &i1.as_slice()[p.offsets[1]..p.offsets[1] + spatial];
-                let mut c0 = b0.chunks_exact(4);
-                let mut c1 = b1.chunks_exact(4);
-                for (a0, a1) in c0.by_ref().zip(c1.by_ref()) {
+                let (c0, r0) = b0.as_chunks::<4>();
+                let (c1, r1) = b1.as_chunks::<4>();
+                for (a0, a1) in c0.iter().zip(c1) {
                     sealed::SumAccumulator::push4(
                         acc,
                         [
@@ -1867,7 +1867,7 @@ fn for_each_many_sum<'v, T, U, F, const N: usize, const M: usize>(
                         ],
                     );
                 }
-                for (v0, v1) in c0.remainder().iter().zip(c1.remainder()) {
+                for (v0, v1) in r0.iter().zip(r1) {
                     sealed::SumAccumulator::push(acc, f(&[v0, v1]));
                 }
             }
@@ -1875,10 +1875,10 @@ fn for_each_many_sum<'v, T, U, F, const N: usize, const M: usize>(
                 let b0 = &i0.as_slice()[p.offsets[0]..p.offsets[0] + spatial];
                 let b1 = &i1.as_slice()[p.offsets[1]..p.offsets[1] + spatial];
                 let b2 = &i2.as_slice()[p.offsets[2]..p.offsets[2] + spatial];
-                let mut c0 = b0.chunks_exact(4);
-                let mut c1 = b1.chunks_exact(4);
-                let mut c2 = b2.chunks_exact(4);
-                for ((a0, a1), a2) in c0.by_ref().zip(c1.by_ref()).zip(c2.by_ref()) {
+                let (c0, r0) = b0.as_chunks::<4>();
+                let (c1, r1) = b1.as_chunks::<4>();
+                let (c2, r2) = b2.as_chunks::<4>();
+                for ((a0, a1), a2) in c0.iter().zip(c1).zip(c2) {
                     sealed::SumAccumulator::push4(
                         acc,
                         [
@@ -1889,12 +1889,7 @@ fn for_each_many_sum<'v, T, U, F, const N: usize, const M: usize>(
                         ],
                     );
                 }
-                for ((v0, v1), v2) in c0
-                    .remainder()
-                    .iter()
-                    .zip(c1.remainder())
-                    .zip(c2.remainder())
-                {
+                for ((v0, v1), v2) in r0.iter().zip(r1).zip(r2) {
                     sealed::SumAccumulator::push(acc, f(&[v0, v1, v2]));
                 }
             }
@@ -1903,16 +1898,11 @@ fn for_each_many_sum<'v, T, U, F, const N: usize, const M: usize>(
                 let b1 = &i1.as_slice()[p.offsets[1]..p.offsets[1] + spatial];
                 let b2 = &i2.as_slice()[p.offsets[2]..p.offsets[2] + spatial];
                 let b3 = &i3.as_slice()[p.offsets[3]..p.offsets[3] + spatial];
-                let mut c0 = b0.chunks_exact(4);
-                let mut c1 = b1.chunks_exact(4);
-                let mut c2 = b2.chunks_exact(4);
-                let mut c3 = b3.chunks_exact(4);
-                for (((a0, a1), a2), a3) in c0
-                    .by_ref()
-                    .zip(c1.by_ref())
-                    .zip(c2.by_ref())
-                    .zip(c3.by_ref())
-                {
+                let (c0, r0) = b0.as_chunks::<4>();
+                let (c1, r1) = b1.as_chunks::<4>();
+                let (c2, r2) = b2.as_chunks::<4>();
+                let (c3, r3) = b3.as_chunks::<4>();
+                for (((a0, a1), a2), a3) in c0.iter().zip(c1).zip(c2).zip(c3) {
                     sealed::SumAccumulator::push4(
                         acc,
                         [
@@ -1923,13 +1913,7 @@ fn for_each_many_sum<'v, T, U, F, const N: usize, const M: usize>(
                         ],
                     );
                 }
-                for (((v0, v1), v2), v3) in c0
-                    .remainder()
-                    .iter()
-                    .zip(c1.remainder())
-                    .zip(c2.remainder())
-                    .zip(c3.remainder())
-                {
+                for (((v0, v1), v2), v3) in r0.iter().zip(r1).zip(r2).zip(r3) {
                     sealed::SumAccumulator::push(acc, f(&[v0, v1, v2, v3]));
                 }
             }
@@ -2234,9 +2218,9 @@ fn for_each_pair_sum<A, B, U, F, const N: usize, const M: usize>(
         }
         let lb = &ls[li * plan.spatial..(li + 1) * plan.spatial];
         let rb = &rs[ri * plan.spatial..(ri + 1) * plan.spatial];
-        let mut lc = lb.chunks_exact(4);
-        let mut rc = rb.chunks_exact(4);
-        for (la, ra) in lc.by_ref().zip(rc.by_ref()) {
+        let (lc, lr) = lb.as_chunks::<4>();
+        let (rc, rr) = rb.as_chunks::<4>();
+        for (la, ra) in lc.iter().zip(rc) {
             let v = [
                 f(&la[0], &ra[0]),
                 f(&la[1], &ra[1]),
@@ -2245,7 +2229,7 @@ fn for_each_pair_sum<A, B, U, F, const N: usize, const M: usize>(
             ];
             sealed::SumAccumulator::push4(acc, v);
         }
-        for (a, b) in lc.remainder().iter().zip(rc.remainder()) {
+        for (a, b) in lr.iter().zip(rr) {
             sealed::SumAccumulator::push(acc, f(a, b));
         }
     }
@@ -2262,11 +2246,11 @@ where
     prepare_layout::<L, T, T, N, M>(layout, operation, 0, type_name::<()>())?;
     let communicator = layout.pencil().topology().communicator();
     let mut acc = <T::SumAcc as sealed::SumAccumulator<T>>::new();
-    let mut chunks = layout.as_slice().chunks_exact(4);
-    for chunk in chunks.by_ref() {
-        sealed::SumAccumulator::push4(&mut acc, [chunk[0], chunk[1], chunk[2], chunk[3]]);
+    let (chunks, remainder) = layout.as_slice().as_chunks::<4>();
+    for &chunk in chunks {
+        sealed::SumAccumulator::push4(&mut acc, chunk);
     }
-    for &value in chunks.remainder() {
+    for &value in remainder {
         sealed::SumAccumulator::push(&mut acc, value);
     }
     let (local, local_flags) = sealed::SumAccumulator::finish(acc);
@@ -2381,12 +2365,12 @@ where
     let communicator = layout.pencil().topology().communicator();
     let mut partials = U::prepare_collective_sum(communicator)?;
     let mut acc = <U::SumAcc as sealed::SumAccumulator<U>>::new();
-    let mut chunks = layout.as_slice().chunks_exact(4);
-    for chunk in chunks.by_ref() {
+    let (chunks, remainder) = layout.as_slice().as_chunks::<4>();
+    for chunk in chunks {
         let v = [f(&chunk[0]), f(&chunk[1]), f(&chunk[2]), f(&chunk[3])];
         sealed::SumAccumulator::push4(&mut acc, v);
     }
-    for value in chunks.remainder() {
+    for value in remainder {
         sealed::SumAccumulator::push(&mut acc, f(value));
     }
     let (local, flags) = sealed::SumAccumulator::finish(acc);

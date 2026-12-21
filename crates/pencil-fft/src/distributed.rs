@@ -676,7 +676,9 @@ fn execute_transition_views_timed<T: Equivalence + Copy + Clone, const N: usize,
     let started = report.as_ref().map(|_| Instant::now());
     let result = match transition {
         Transition::Identity => {
-            destination.as_mut_slice().copy_from_slice(source.as_slice());
+            destination
+                .as_mut_slice()
+                .copy_from_slice(source.as_slice());
             Ok(None)
         }
         Transition::Local(plan) => {

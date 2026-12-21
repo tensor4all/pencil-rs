@@ -1462,6 +1462,7 @@ fn copy_region_payload<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bo
 /// Transfers one direction of a checked exchange, selecting the peer's send or
 /// receive region and displacement. `PAYLOAD_IS_DESTINATION` selects packing
 /// (storage to payload) or unpacking (payload to storage) at compile time.
+#[allow(clippy::too_many_arguments)]
 fn transfer_region_regions<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bool>(
     peers: &[PeerMetadata<N>],
     skip_peer_coordinate: Option<usize>,
@@ -1543,6 +1544,7 @@ fn transfer_region_regions<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pack_source_regions_skipping<T: Copy, const N: usize>(
     peers: &[PeerMetadata<N>],
     skip_peer_coordinate: Option<usize>,
