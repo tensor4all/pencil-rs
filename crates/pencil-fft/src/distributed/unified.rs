@@ -17,9 +17,7 @@ use tenferro_cpu::CpuEngine;
 use tenferro_fft::{FftExecutor, FftNorm, FftOptions, FftnOptions, R2rNorm};
 #[cfg(feature = "fftw")]
 use tenferro_fft::{Fftw, FftwPlanning};
-use tenferro_tensor::{
-    ErrorKind, TensorScalar, TypedTensorViewMut, TypedTensorWrite,
-};
+use tenferro_tensor::{ErrorKind, TensorScalar, TypedTensorViewMut, TypedTensorWrite};
 use thiserror::Error;
 
 use super::{
