@@ -335,6 +335,7 @@ pub(crate) struct TransposePlanCore<const N: usize, const M: usize> {
     changed_topology_axis: usize,
     wire_perm: [usize; N],
     peers: Vec<PeerMetadata<N>>,
+    self_peer_index: usize,
     // Sized for `peers` at construction. Each preflight moves the storage into
     // its `PreparedExchange`, which refills it and hands it back on drop, so
     // executions do not allocate and nothing stays locked while MPI runs user
@@ -425,12 +426,17 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
             validate_plan_layout(&source, &destination),
             TransposeError::CollectivePreconditionFailed,
         )?;
-        let (peers, counts) = agree_preflight(
+        let (peers, self_peer_index, counts) = agree_preflight(
             communicator,
             build_peer_metadata(&source, &destination, changed_topology_axis).and_then(|peers| {
                 let mut counts = ExchangeCounts::default();
                 counts.reset(peers.len(), mode)?;
-                Ok((peers, counts))
+                let self_coordinate = source.topology().local_coords()[changed_topology_axis];
+                let self_peer_index = peers
+                    .iter()
+                    .position(|peer| peer.peer_coordinate == self_coordinate)
+                    .ok_or(TransposeError::PreparationFailed)?;
+                Ok((peers, self_peer_index, counts))
             }),
             TransposeError::CollectivePreconditionFailed,
         )?;
@@ -442,6 +448,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
             changed_topology_axis,
             wire_perm,
             peers,
+            self_peer_index,
             counts: Mutex::new(counts),
             descriptor,
             mode,
@@ -465,11 +472,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
     }
 
     pub(crate) fn self_peer(&self) -> &PeerMetadata<N> {
-        let coordinate = self.source.topology().local_coords()[self.changed_topology_axis];
-        self.peers
-            .iter()
-            .find(|peer| peer.peer_coordinate == coordinate)
-            .expect("peer metadata contains the calling rank")
+        &self.peers[self.self_peer_index]
     }
 
     pub(crate) fn changed_topology_axis(&self) -> usize {
@@ -1938,12 +1941,26 @@ pub(crate) fn checked_execute_words<
 ) -> Result<(usize, impl Iterator<Item = u64> + 'a), TransposeError> {
     let descriptor =
         execute_descriptor::<T, N, M>(plan, source_extra_shape, destination_extra_shape, operation);
-    let len = descriptor.clone().count();
+    let len = execute_descriptor_len::<T, N, M>(plan, source_extra_shape, destination_extra_shape);
+    debug_assert_eq!(len, descriptor.clone().count());
     let header = [DESCRIPTOR_SCHEMA, operation, N as u64, M as u64, len as u64];
     if !agree_header(communicator, header) {
         return Err(TransposeError::CollectiveDescriptorMismatch);
     }
     Ok((len, descriptor))
+}
+
+fn execute_descriptor_len<T: Equivalence, const N: usize, const M: usize>(
+    plan: &TransposePlanCore<N, M>,
+    source_extra_shape: &ExtraShape,
+    destination_extra_shape: &ExtraShape,
+) -> usize {
+    4 + plan.descriptor.len()
+        + (1 + source_extra_shape.dimensions().len())
+        + (1 + destination_extra_shape.dimensions().len())
+        + 2
+        + (1 + type_name::<T>().len().div_ceil(8))
+        + (1 + type_name::<<T as Equivalence>::Out>().len().div_ceil(8))
 }
 
 /// The execution descriptor words, generated without allocating.
