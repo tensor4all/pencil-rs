@@ -81,8 +81,11 @@ def layout (r : Region N) (perm : Equiv.Perm (Fin N)) : Layout N where
   hi := r.hi
   perm := perm
 
-/-- The payload slot of a coordinate inside the region: `copy_region_payload`'s
-payload order, logical column-major with axis `0` fastest. -/
+/-- The logical-order reference payload slot of a coordinate inside the region
+(column-major with axis `0` fastest). Production wire buffers may permute the
+axis order by an agreed wire permutation `w`, bridged in
+`RegionWalk.permuted_pack_unpack_exchange_loop` and
+`RegionWalk.permuted_packed_self_loop`. -/
 def payload (r : Region N) (g : Fin N → ℕ) : ℕ := finColMajor r.ext (fun a => g a - r.lo a)
 
 /-- The coordinate a payload slot decodes to, inside the region's box. -/

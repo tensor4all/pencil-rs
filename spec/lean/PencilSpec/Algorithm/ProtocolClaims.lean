@@ -520,15 +520,27 @@ theorem inFlight_hides_poison {x : Fin n → Member α} {ws : Fin n → Ws} {j :
   PencilSpec.Algorithm.FftCollectionProtocol.Safety.inFlight_hides_poison reach ip r
 
 theorem halt_stage_fault (j : Job n α) {i : ℕ} {c o : Bool} {r : Fin n} {e : ℕ}
-    (hi : (route j.kind j.transitions)[i]? = some (.stage c o)) (fault : j.faults.stage r i = some e) :
+    (hi : j.route[i]? = some (.stage c o)) (fault : j.faults.stage r i = some e) :
     j.halt ≠ .success :=
   PencilSpec.Algorithm.FftCollectionProtocol.Model.halt_stage_fault j hi fault
 
 theorem halt_deferred_before_verdict (j : Job n α) {i : ℕ} {c o : Bool} {r : Fin n} {e : ℕ}
-    (hi : (route j.kind j.transitions)[i]? = some (.stage c o)) (fault : j.faults.stage r i = some e)
-    (before : Gate.check ∉ (route j.kind j.transitions).take i) :
+    (hi : j.route[i]? = some (.stage c o)) (fault : j.faults.stage r i = some e)
+    (before : Gate.check ∉ j.route.take i) :
     (∃ codes w, j.halt = .failed codes w) ∨ ∃ o site w, j.halt = .overlapPanic o site w :=
   PencilSpec.Algorithm.FftCollectionProtocol.Model.halt_deferred_before_verdict j hi fault before
+
+theorem directFinalTransition_writes_dst_after_stage_fault (j : Job n α)
+    (oop : j.run.inPlace = false)
+    (notOvP2p : (j.run.overlap && j.run.method == .pointToPoint) = false)
+    (notC2r : ∀ acc, j.kind ≠ .complexToReal acc)
+    (more : 0 < j.transitions)
+    (noPanic : ∀ q, j.faults.panicAt j.run.overlap q = none)
+    (noTrans : ∀ q, j.faults.transition q = none)
+    {r0 : Fin n} {e : ℕ} (fault : j.faults.stage r0 0 = some e) :
+    ∃ codes w, j.halt = .failed codes w ∧ ∀ r, w r = true :=
+  PencilSpec.Algorithm.FftCollectionProtocol.Model.directFinalTransition_writes_dst_after_stage_fault
+    j oop notOvP2p notC2r more noPanic noTrans fault
 
 section Walk
 variable {f : Faults n α} {ov rej : Bool}
@@ -540,9 +552,10 @@ theorem stage_error_activates_layout {p : ℕ} {o : Bool} (a : Acc n)
         walk f ov rej (p + 1) gs (a.stage f p true o) ≠ .desync w :=
   PencilSpec.Algorithm.FftCollectionProtocol.Model.stage_error_activates_layout a clean fault
 
-theorem walk_transition_priority {p : ℕ} {gs : List Gate} {a : Acc n} {codes : Fin n → ℕ}
+theorem walk_transition_priority {p : ℕ} {out : Bool} {gs : List Gate} {a : Acc n}
+    {codes : Fin n → ℕ}
     (sync : a.synced = true) (calm : f.panicAt ov p = none) (bad : f.transition p = some codes) :
-    walk f ov rej p (.transition :: gs) a = .failed codes a.written :=
+    walk f ov rej p (.transition out :: gs) a = .failed codes (fun r => a.written r || out) :=
   PencilSpec.Algorithm.FftCollectionProtocol.Model.walk_transition_priority sync calm bad
 
 end Walk

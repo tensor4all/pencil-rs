@@ -186,7 +186,7 @@ A single in-place panic describes local poisoning only. It need not return.
 | [`lean/PencilSpec/Algorithm/TransposeBuffer.lean`](lean/PencilSpec/Algorithm/TransposeBuffer.lean) | Packed peer buffer slot bijection and disjoint segments |
 | [`lean/PencilSpec/Algorithm/TransposeDistributed.lean`](lean/PencilSpec/Algorithm/TransposeDistributed.lean) | Distributed transpose region agreement, `Pencil.toPencilDist`, and unique destination writers |
 | [`lean/PencilSpec/Algorithm/TransposeExchange.lean`](lean/PencilSpec/Algorithm/TransposeExchange.lean) | Flat send/exchange/unpack and `skip_self` value preservation refining `Spec.Transpose` |
-| [`lean/PencilSpec/Algorithm/RegionWalk.lean`](lean/PencilSpec/Algorithm/RegionWalk.lean) | Contiguous/strided loop cursor, lane-to-storage correspondence, cache-oblivious 2D divide-and-conquer (`copy_2d_oblivious_with`) recursive `List.Perm` visitation completeness (`obliviousVisit_perm`, `obliviousVisit_nodup`, `obliviousVisit_mem_iff`), all six 3D `copy_region_between` `Strided2d` paths (`oblivious_between_3d_strided2d_offsets`), and wire-axis permutation invariance (`permuteLayout_off`, `permuteLayout_self_stride_zero`, `permuted_pack_unpack_roundtrip`) |
+| [`lean/PencilSpec/Algorithm/RegionWalk.lean`](lean/PencilSpec/Algorithm/RegionWalk.lean) | Contiguous/strided loop cursor, lane-to-storage correspondence, cache-oblivious 2D divide-and-conquer (`copy_2d_oblivious_with`) recursive `List.Perm` visitation completeness (`obliviousVisit_perm`, `obliviousVisit_nodup`, `obliviousVisit_mem_iff`), all six 3D `copy_region_between` `Strided2d` paths (`oblivious_between_3d_strided2d_offsets`), and wire-axis permutation invariance (`permuteLayout_off`, `permuteLayout_self_stride_zero`, `permuteRegion_size`, `permuted_pack_unpack_roundtrip`, `permuted_pack_unpack_exchange_loop`, `permuted_packed_self_loop`) |
 | [`lean/PencilSpec/Algorithm/Reductions/DhtViaC2c.lean`](lean/PencilSpec/Algorithm/Reductions/DhtViaC2c.lean) | DHT via complex forward DFT + mirror extraction |
 | [`lean/PencilSpec/Algorithm/Reductions/R2rViaC2c.lean`](lean/PencilSpec/Algorithm/Reductions/R2rViaC2c.lean) | All 8 R2R transforms via symmetric/antisymmetric embedding + complex forward DFT |
 | [`lean/PencilSpec/Algorithm/Preflight.lean`](lean/PencilSpec/Algorithm/Preflight.lean) | Complemented MAX, fixed header and chunked descriptor agreement, and preflight flags refining `Spec.Collectives` |
@@ -386,10 +386,16 @@ Limits of the protocol model:
   the call begins. Progress therefore shows that no gate blocks in the model,
   not that MPI delivers.
 - The route is one committing stage, then transition and stage pairs, then
-  the C2R check and the final write. In Rust the final write happens inside
-  the last, possibly overlapped, transition. The staged R2C path's second
-  committing stage, `copy_into` and the C2R staging tail are folded in.
-  Layouts are gate indices.
+  the C2R check and the final write. For out-of-place same-type and R2C runs
+  with `transitions > 0` that are not overlapped P2P (`directFinalTransition`),
+  the final transition is `Gate.transition true` (`run_transition_into`),
+  writing `dst` directly on every rank even when an earlier stage recorded a
+  deferred error (`directFinalTransition_writes_dst_after_stage_fault`). For
+  C2R runs, every transition before `Gate.check` is `Gate.transition false`, so
+  `InvalidSpectrum` preserves `dst`; any staged C2R real tail after
+  `check_spectrum` agrees is folded into the final post-check write. The staged
+  R2C path's second committing stage and `copy_into` are folded in. Layouts are
+  gate indices.
 - The local preflight follows Rust's order for every check a public call can
   fail, and a failed descriptor agreement (`Job.descriptorAgreed = false`) is
   reported before them, as in `begin_run` (#371). `DescriptorAgrees` is
@@ -424,8 +430,9 @@ Limits of the protocol model:
   `entryError = none` in `executing_descriptorAgreed`), so a collection member's
   inner `begin_run` never rejects (`executing_invoke_not_rejected`).
 - An out-of-place local panic outside an overlapped transition is not a panic
-  source. The `written` flag is unconstrained because the Spec allows any
-  destination after an out-of-place stage error.
+  source. The Spec leaves `dst` unconstrained after an out-of-place stage error,
+  while `Model.walk` tracks `written` faithfully for both `.stage _ true` and
+  direct-to-destination `Gate.transition true` (`run_transition_into`).
 - Reusing a poisoned workspace in place is the caller obligation `Obliged`.
   Timing reports and peer behaviour after `abort(86)` are not modeled.
 
