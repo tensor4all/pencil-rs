@@ -157,8 +157,8 @@ unready descriptor rejects all ranks uniformly when the static in-place gate
 passes. Structural errors are restricted to `none` or `otherPreflight`.
 `CheckedStandaloneCall` adds the single-call header contract. It requires an
 injective operation encoding and pins direction, in-place mode and overlap to
-the agreed header. The algorithm model bridges the wire header and readiness
-gates to these Spec contracts. Rust's later workspace checks (intermediate and
+the agreed header. The algorithm model bridges the wire header and descriptor
+agreement gates to these Spec contracts. Rust's later workspace checks (intermediate and
 staging extra shape, transpose lengths, active layouts, spectrum buffers) and
 the in-place carrier extra-shape and layout checks cannot fail for a usable
 workspace and carrier allocated from the same plan, so they are not modeled. After
@@ -182,11 +182,11 @@ A single in-place panic describes local poisoning only. It need not return.
 | [`lean/PencilSpec/Algorithm/IoSession/Protocol.lean`](lean/PencilSpec/Algorithm/IoSession/Protocol.lean) | Session opening, entry gates, operation exits and the in-flight call machine refining `Spec.IoSession` |
 | [`lean/PencilSpec/Algorithm/IoSession/Mutations.lean`](lean/PencilSpec/Algorithm/IoSession/Mutations.lean) | Five session mutations and three positive witnesses |
 | [`lean/PencilSpec/Algorithm/SpatialRemap.lean`](lean/PencilSpec/Algorithm/SpatialRemap.lean) | Affine remap (`i128` bounds, residue reduction), binary-search ownership, checked peer slots, and value preservation refining `Spec.Remap` |
-| [`lean/PencilSpec/Algorithm/Transpose.lean`](lean/PencilSpec/Algorithm/Transpose.lean) | Local transpose value-level correctness (`LocalTransposePlan::execute_views`) refining `Spec.Transpose` |
+| [`lean/PencilSpec/Algorithm/Transpose.lean`](lean/PencilSpec/Algorithm/Transpose.lean) | Local transpose value-level correctness (`LocalTransposePlan::execute_views`) and axis-fused plan (`FusedPlan`: `fuseAxes`, `fuseAxes_offsetPairs_eq`, `fuseAxes_offsetPairs_getElem`, `fuseAxes_head_dstStride_one`, `fuseAxes_exists_srcStride_one`, `fusedSrcUnitAxis_isSome`) refining `Spec.Transpose` |
 | [`lean/PencilSpec/Algorithm/TransposeBuffer.lean`](lean/PencilSpec/Algorithm/TransposeBuffer.lean) | Packed peer buffer slot bijection and disjoint segments |
 | [`lean/PencilSpec/Algorithm/TransposeDistributed.lean`](lean/PencilSpec/Algorithm/TransposeDistributed.lean) | Distributed transpose region agreement, `Pencil.toPencilDist`, and unique destination writers |
 | [`lean/PencilSpec/Algorithm/TransposeExchange.lean`](lean/PencilSpec/Algorithm/TransposeExchange.lean) | Flat send/exchange/unpack and `skip_self` value preservation refining `Spec.Transpose` |
-| [`lean/PencilSpec/Algorithm/RegionWalk.lean`](lean/PencilSpec/Algorithm/RegionWalk.lean) | Contiguous/strided loop cursor and lane-to-storage correspondence |
+| [`lean/PencilSpec/Algorithm/RegionWalk.lean`](lean/PencilSpec/Algorithm/RegionWalk.lean) | Contiguous/strided loop cursor, lane-to-storage correspondence, and cache-oblivious 2D divide-and-conquer (`copy_2d_oblivious_with`) recursive `List.Perm` visitation completeness (`obliviousVisit_perm`, `obliviousVisit_nodup`, `obliviousVisit_mem_iff`) and per-path `Strided2d` offset correspondence |
 | [`lean/PencilSpec/Algorithm/Reductions/DhtViaC2c.lean`](lean/PencilSpec/Algorithm/Reductions/DhtViaC2c.lean) | DHT via complex forward DFT + mirror extraction |
 | [`lean/PencilSpec/Algorithm/Reductions/R2rViaC2c.lean`](lean/PencilSpec/Algorithm/Reductions/R2rViaC2c.lean) | All 8 R2R transforms via symmetric/antisymmetric embedding + complex forward DFT |
 | [`lean/PencilSpec/Algorithm/Preflight.lean`](lean/PencilSpec/Algorithm/Preflight.lean) | Complemented MAX, fixed header and chunked descriptor agreement, and preflight flags refining `Spec.Collectives` |
@@ -195,7 +195,7 @@ A single in-place panic describes local poisoning only. It need not return.
 | [`lean/PencilSpec/Algorithm/DistributedFftRoute.lean`](lean/PencilSpec/Algorithm/DistributedFftRoute.lean) | Route planner (`moveToFrontPerm`, `buildRouteOrdered`), identity/local/distributed transitions, the R2C and C2R real-boundary split, the folded local view, and route execution refining `Spec.DistributedFft.globalTransform` |
 | [`lean/PencilSpec/Algorithm/SpectrumValidation.lean`](lean/PencilSpec/Algorithm/SpectrumValidation.lean) | C2R endpoint layout and walk, the chunked two-pass MAX/SUM reduction and its collective trace, and acceptance refining `Spec.DistributedFft.SpectrumAccepted` |
 | [`lean/PencilSpec/Algorithm/R2rRequest.lean`](lean/PencilSpec/Algorithm/R2rRequest.lean) | R2R/DHT request validation, kind binding, and the `R2rStages::prepare` length loop refining `r2rErrorBounded`, including the precedence of an earlier `Fold::len` failure over a later invalid logical length |
-| [`lean/PencilSpec/Algorithm/FftCollectionProtocol/`](lean/PencilSpec/Algorithm/FftCollectionProtocol/) | Header and descriptor words, the standalone wire-header bridge to `CheckedStandaloneCall`, single-run transactions refining `CheckedStandaloneRun`, the collection protocol, progress, ten mutations and two witnesses |
+| [`lean/PencilSpec/Algorithm/FftCollectionProtocol/`](lean/PencilSpec/Algorithm/FftCollectionProtocol/) | Header and descriptor words, chunked complemented-MAX (`Preflight.pairedChunks_eq`) and fused tail+preflight agreement (`fusedDescriptorAndPreflight_spec`, bridged directly to `Job.withEntry.invoke` via `fusedDescriptorAndPreflight_eq_withEntry_invoke`), the standalone wire-header bridge to `CheckedStandaloneCall`, single-run transactions refining `CheckedStandaloneRun`, the collection protocol, progress, ten mutations and two witnesses |
 
 ### Array operation refinements
 
@@ -363,8 +363,10 @@ Per-rank error variants of `check_spectrum` are not modeled.
 `Preflight.agreeHeader_complement_iff` and proves that the packed operation
 word, collection counts and descriptor fix what the ranks compare. Its
 standalone bridge maps `RankCall.standaloneHeader` and the wire operation word
-to `StandaloneHeader`, then maps header, readiness and descriptor failures to
-`standaloneEntryError`. `standaloneEntryAt_fixes_run` proves that agreed
+to `StandaloneHeader`, then maps header and chunked descriptor failures to
+`standaloneEntryError` (and connects `fusedDescriptorAndPreflight` over actual
+`RankCall.desc.words` to `(Job.withEntry j calls).invoke` in
+`fusedDescriptorAndPreflight_eq_withEntry_invoke`). `standaloneEntryAt_fixes_run` proves that agreed
 single-call words pin every rank's run when the encoded lengths fit in `u64`.
 `Job.withEntry`, `Reply.toStandalone` and `Reply.postStates` connect entry
 acceptance and rejection to `CheckedStandaloneCall`. Under its single-call,
@@ -389,9 +391,16 @@ Limits of the protocol model:
   committing stage, `copy_into` and the C2R staging tail are folded in.
   Layouts are gate indices.
 - The local preflight follows Rust's order for every check a public call can
-  fail, and a failed descriptor re-agreement (`Job.descriptorReady`) is
+  fail, and a failed descriptor agreement (`Job.descriptorAgreed = false`) is
   reported before them, as in `begin_run` (#371). `DescriptorAgrees` is
-  word-list equality. The C2R verdict is an agreed input that
+  word-list equality, bridged to `agree_descriptor_chunks`'s 64-word
+  complemented-MAX chunks (`descriptorAgrees_iff_pairedChunks`) and
+  `agree_execution_descriptor_and_preflight`'s fused tail+preflight MAX
+  (`fusedDescriptorAndPreflight_spec` via `Preflight.tail_shape` and
+  `fusedDescriptorAndPreflight_eq_withEntry_invoke` on `RankCall.desc.words`,
+  which covers standalone calls with `collection = false`, `static = false`,
+  and a non-empty descriptor, deriving `validateAgreed` from agreed `planWords`
+  and descriptor words). The C2R verdict is an agreed input that
   `SpectrumValidation` justifies separately.
 - `RunContract` remains per rank and retains its original
   `descriptorReady = false` over-approximation. `CheckedStandaloneRun` adds the
@@ -405,16 +414,15 @@ Limits of the protocol model:
   agreement. `Job.withEntry` uses rank 0's run even when entry fails; its
   rank-wise agreement is proved only when `standaloneEntryAt calls = none`.
   The static in-place type gate still takes precedence.
-- Descriptor readiness allocation precedes the descriptor min/max comparison.
-  A readiness allocation failure (`PreparationFailed`) therefore preempts a
-  descriptor mismatch (`CollectiveDescriptorMismatch`); both map to
-  `otherPreflight` in the Spec.
-- A member's inner `begin_run` re-agreement is modeled only by each rank's
-  allocation result (`Setup.reagreed`, the member job's `descriptorReady`).
-  Any failure is agreed, so every rank reports `.member k .otherPreflight`,
-  the specification's name for Rust's `PreparationFailed`, with member `k` and
-  the workspace unchanged (#358). A descriptor mismatch at that point is
-  excluded because entry already agreed the descriptor.
+- Execution-path descriptor agreement (`agree_execution_descriptor_ref` and
+  `agree_execution_descriptor_and_preflight`) uses stack-allocated 64-word
+  complemented-MAX chunks with zero heap allocation, so `PreparationFailed`
+  allocation failure is unreachable during execution.
+- Because collection entry already agreed the plan header and descriptor chunks
+  and `begin_run` performs no heap allocation, `Setup.job` derives
+  `descriptorAgreed` from `specDescriptor s.calls = .agreed` (proved `true` from
+  `entryError = none` in `executing_descriptorAgreed`), so a collection member's
+  inner `begin_run` never rejects (`executing_invoke_not_rejected`).
 - An out-of-place local panic outside an overlapped transition is not a panic
   source. The `written` flag is unconstrained because the Spec allows any
   destination after an out-of-place stage error.
@@ -428,17 +436,20 @@ agreement (single run and collection), a generic member callback without
 agreement, recovery after a panic, the wrong variant for a descriptor
 mismatch, an early carrier commit, an invalid spectrum that publishes the
 destination, reuse of an unusable workspace, a failure that changes later
-members, and a rank-local readiness in a member's re-agreement. Each runs from
+members, and omitting the descriptor-word check in the fused standalone
+tail+preflight MAX (`m_fused_without_descriptor_check`). Each runs from
 a reachable state and the specification rejects the result. The witness
-`w_reagree_failure` reaches an in-place re-agreement failure with every
-carrier still active, and the specification accepts that step.
-`w_standalone_descriptor_preempts_resource` runs a standalone call whose
-overlap, workspace owner and carrier state all fail: unready, it returns
-`otherPreflight` under `RunContract`; ready, it keeps `unsupported`,
-`workspaceMismatch`, `invalidCarrierState`. `invoke_descriptor_unready`,
-`invoke_descriptor_unready_contract` and `invoke_ready_rejection` fix the
-single call's rejection, and `executing_invoke_rejected_iff` and
-`executing_readiness_pinned` fix a member step on its readiness.
+`w_collection_member_descriptor_infallible` reaches member 1 after member 0
+completes and proves that its allocation-free inner `begin_run` never rejects
+and completes cleanly. `w_standalone_descriptor_preempts_resource` runs a
+standalone call through `Job.withEntry` whose overlap, workspace owner and
+carrier state all fail: with mismatched descriptors, it returns
+`otherPreflight` under `RunContract`; with matching descriptors, it keeps
+`unsupported`, `workspaceMismatch`, `invalidCarrierState`.
+`invoke_descriptor_mismatch`, `invoke_descriptor_mismatch_contract` and
+`invoke_agreed_rejection` fix the single call's rejection, and
+`executing_invoke_not_rejected` pins the infallibility of a collection member's
+inner descriptor check.
 
 ### Protocol proofs
 
@@ -492,8 +503,8 @@ and includes the second call after a mixed header rejection.
 | [`lean/PencilSpec/Impl/FftRouteKernelRefinement.lean`](lean/PencilSpec/Impl/FftRouteKernelRefinement.lean) | Panic-freedom on 32- and 64-bit `usize`, exact `Ok`/`Err` results and slice post-states, and refinement into `Spec.FftApi` (`resolveAxis`, `resolveAxes`, `halfSpectrumLen`), `Algorithm.DistributedFftRoute` (`moveToFrontPerm`, `routeStep`, `foldDims`), `Algorithm.SpectrumValidation` (`parseBoundaryEndpointLayout`, `chunkBatches`), `Algorithm.R2rRequest` (`r2rRequestValidate`, `dhtRequestValidate`, `checkedFoldLen`), `Algorithm.Preflight.chunkCount` and `Algorithm.FftCollectionProtocol.Model.operationWord` |
 | [`lean/PencilSpec/Impl/SchemaKernel.lean`](lean/PencilSpec/Impl/SchemaKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-io/src/schema_kernel.rs`](../crates/pencil-io/src/schema_kernel.rs) (`commit_state`, `rank_in_range`, `combined_rank_in_range`, `same_extents`, `check_writer_grid`, `native_axis_slot`); guarded by [`SchemaKernel.sha256`](lean/PencilSpec/Impl/SchemaKernel.sha256) |
 | [`lean/PencilSpec/Impl/SchemaKernelRefinement.lean`](lean/PencilSpec/Impl/SchemaKernelRefinement.lean) | Panic-freedom on 32- and 64-bit `usize` and exact results of the six schema kernels: the commit-marker partition against `Spec.IoPersistence.CommitContract`, the combined rank bound, extent equality, the MPI v1 `Overflow`/`Invalid` and HDF5 writer-grid rules (`Algorithm.IoFormat.checkedPrefix`, `Spec.IoPersistence.ZeroFirstCheckedProductSpec`), and the reversed logical-axis bijection behind `Algorithm.IoFormat.mpiSubarrayDims` and HDF5 dataspaces |
-| [`lean/PencilSpec/Impl/TransposeKernel.lean`](lean/PencilSpec/Impl/TransposeKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-array/src/transpose_kernel.rs`](../crates/pencil-array/src/transpose_kernel.rs) (`validate_axes`, `invert_permutation`, `validate_decomposition_rank`, `complete_axes`, `single_changed_axis`, `intersect_ranges`, `region_spatial_len`, `peer_scaled`, `checked_mpi_count`, `checked_partition_count`, `plan_descriptor_len`, `validate_region_offsets`, `build_region_walk`, `advance_region_outer`, `local_transpose_offsets`); guarded against drift by [`TransposeKernel.sha256`](lean/PencilSpec/Impl/TransposeKernel.sha256) |
-| [`lean/PencilSpec/Impl/TransposeKernelRefinement.lean`](lean/PencilSpec/Impl/TransposeKernelRefinement.lean) | Panic-freedom, exact `Ok` values and `Err` variants, and mutable-slice post-states of the transpose kernels, refined into permutation bijectivity, `Algorithm.TransposeDistributed.Region` (`inter`, `size`), `Spec.IoPersistence.ZeroFirstCheckedProductSpec`, `Algorithm.RegionWalk` (`regionWalk`, `advanceOuter`, `Preflight`) and `Algorithm.Transpose` (`Layout.off`, `localIndex`); count and partition checks bridge to `Spec.Transpose.scaledSegmentValid` and `prefixConsistent_implies_partition_bounds`. `regionLenMatches` and `regionOffsetsValid` use `Aeneas.Std.Result.match`. Constructed-peer checks assume rank, coordinate and prefix metadata plus successful per-region length and offset checks. They derive workspace totals from initialized storage lengths and link each segment's count and displacement fields to `peer_scaled` at the shared batch. They do not prove `build_peer_metadata` or that its regions came from the high-level `intersect_ranges` calls. Other bridges cover stored-length mismatch, batch-zero out-of-box behavior, permutation inversion, decomposition rank and axis completion, and the exact first axis error from `Spec.ArrayConstruction.firstAxisError` |
+| [`lean/PencilSpec/Impl/TransposeKernel.lean`](lean/PencilSpec/Impl/TransposeKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-array/src/transpose_kernel.rs`](../crates/pencil-array/src/transpose_kernel.rs) (`validate_axes`, `invert_permutation`, `validate_decomposition_rank`, `complete_axes`, `single_changed_axis`, `intersect_ranges`, `region_spatial_len`, `peer_scaled`, `checked_mpi_count`, `checked_partition_count`, `plan_descriptor_len`, `validate_region_offsets`, `build_region_walk`, `advance_region_outer`, `local_transpose_offsets`, `build_fused_transpose_plan`); guarded against drift by [`TransposeKernel.sha256`](lean/PencilSpec/Impl/TransposeKernel.sha256) |
+| [`lean/PencilSpec/Impl/TransposeKernelRefinement.lean`](lean/PencilSpec/Impl/TransposeKernelRefinement.lean) | Panic-freedom, exact `Ok` values and `Err` variants, and mutable-slice post-states of the transpose kernels, refined into permutation bijectivity, `Algorithm.TransposeDistributed.Region` (`inter`, `size`), `Spec.IoPersistence.ZeroFirstCheckedProductSpec`, `Algorithm.RegionWalk` (`regionWalk`, `advanceOuter`, `Preflight`) and `Algorithm.Transpose` (`Layout.off`, `localIndex`, and `build_fused_transpose_plan` into `fuseAxes`, `fusedSrcUnitAxis`, `dst_strides[0] = 1`, `src_unit_axis.isSome`, and `fusedOffsetPairs`); count and partition checks bridge to `Spec.Transpose.scaledSegmentValid` and `prefixConsistent_implies_partition_bounds`. `regionLenMatches` and `regionOffsetsValid` use `Aeneas.Std.Result.match`. Constructed-peer checks assume rank, coordinate and prefix metadata plus successful per-region length and offset checks. They derive workspace totals from initialized storage lengths and link each segment's count and displacement fields to `peer_scaled` at the shared batch. They do not prove `build_peer_metadata` or that its regions came from the high-level `intersect_ranges` calls. Other bridges cover stored-length mismatch, batch-zero out-of-box behavior, permutation inversion, decomposition rank and axis completion, and the exact first axis error from `Spec.ArrayConstruction.firstAxisError` |
 | [`lean/PencilSpec/Impl/SpatialRemapKernel.lean`](lean/PencilSpec/Impl/SpatialRemapKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-array/src/spatial_remap_kernel.rs`](../crates/pencil-array/src/spatial_remap_kernel.rs) (`sign_word`, `decode_local_logical`, `decode_global_coordinate`, `local_source_offset`, `prefix_displacements`, `validate_partition_layout`, `validate_payload_layout`, `fill_scaled_payload_layout`); guarded against drift by [`SpatialRemapKernel.sha256`](lean/PencilSpec/Impl/SpatialRemapKernel.sha256) |
 | [`lean/PencilSpec/Impl/SpatialRemapKernelRefinement.lean`](lean/PencilSpec/Impl/SpatialRemapKernelRefinement.lean) | Panic-freedom on 32- and 64-bit `usize`, exact `Ok` values, `Err` variants and mutable-slice post-states of the spatial remap kernels, refined into `Algorithm.ArrayLayout` (`colMajorDecode`, `colMajorOffset`), `Algorithm.Transpose.Layout.off` and `Algorithm.SpatialRemap.SpatialRemapRouting.ValidPartition` for the request and scaled payload partitions |
 | [`lean/PencilSpec/Impl/MpiProtocolKernel.lean`](lean/PencilSpec/Impl/MpiProtocolKernel.lean) | Verbatim Aeneas extraction of [`crates/pencil-io/src/mpi_protocol_kernel.rs`](../crates/pencil-io/src/mpi_protocol_kernel.rs) (little-endian `u64` codecs, named MPI report and container headers, MPI v1 prefix, length, tail and subarray-limit checks, named record layout, header parse and acceptance, collection global payload limits, chunked MPI prefix, header and rank words, header geometry and rank step, raw MPI payload bounds, file size, component width and big-endian swap, MPI-IO options descriptor size and hint rules, named key structure, catalog entry lengths and failure status decoding); guarded by [`MpiProtocolKernel.sha256`](lean/PencilSpec/Impl/MpiProtocolKernel.sha256) |
@@ -526,8 +537,9 @@ The following remain outside the formal proof boundary:
   `PencilSpec.Impl.TransposeKernel` and refined in
   `PencilSpec.Impl.TransposeKernelRefinement` (`TransposeKernel.sha256`); the
   wrappers in `axis.rs`, `decomposition.rs`, `transpose.rs` and
-  `local_transpose.rs` that convert ranges and map its errors are reviewed,
-  not proven. `crates/pencil-array/src/spatial_remap_kernel.rs` is extracted
+  `local_transpose.rs` that convert ranges, map kernel errors, and execute the
+  copy loops (`FusedPlan::copy`, `copy_leading_contiguous`,
+  `copy_tiled_general`, `copy_2d_oblivious_clone`) are reviewed, not proven. `crates/pencil-array/src/spatial_remap_kernel.rs` is extracted
   into `PencilSpec.Impl.SpatialRemapKernel` and refined in
   `PencilSpec.Impl.SpatialRemapKernelRefinement` (`SpatialRemapKernel.sha256`);
   the `spatial_remap.rs` wrappers that build its slices from `Pencil`, map its

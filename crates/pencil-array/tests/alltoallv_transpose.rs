@@ -3265,5 +3265,72 @@ fn alltoallv_transpose_integration() {
             .same_layout(giant_destination.as_ref())
     );
     assert!(giant_p2p_array.active_view().unwrap().is_empty());
+    // Exercise ExchangeCounts cache transitions on a single plan (prior call used extra_count=0):
+    // miss (2) -> hit (2) -> miss (3) + cache-hit WorkspaceTooSmall
+    // -> hit (3) + cache-hit WorkspaceTooSmall -> miss (2) -> hit (2),
+    // checking every output against independent global-coordinate expected values.
+    for extra_count in [2usize, 2, 3, 3] {
+        let extra = ExtraShape::new([extra_count, 1]).unwrap();
+        let src = fill_2d(
+            Arc::clone(&inplace_source_pencil),
+            extra.clone(),
+            0_u64,
+            value_2d_u64,
+        );
+        let mut dst = PencilArray::from_elem(
+            Arc::clone(&inplace_destination_pencil),
+            extra.clone(),
+            0_u64,
+        )
+        .unwrap();
+        let mut ws = workspace_for(&inplace_plan, &extra, 0_u64);
+        inplace_plan
+            .execute_views(src.view(), dst.view_mut(), &mut ws)
+            .unwrap();
+        check_2d(&dst, value_2d_u64);
+        if extra_count == 3 {
+            // Immediately hit the cached key (extra_count=3) with a short workspace.
+            let mut short_ws = AllToAllvTransposeWorkspace::from_vecs(Vec::new(), Vec::new());
+            let err = inplace_plan
+                .execute_views(src.view(), dst.view_mut(), &mut short_ws)
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                pencil_array::TransposeError::WorkspaceTooSmall { .. }
+            ));
+        }
+    }
+    // Switching back from extra_count=3 to extra_count=2 after a cache-hit error
+    // must recompute cleanly and match independent expected values on both runs.
+    {
+        let extra2 = ExtraShape::new([2, 1]).unwrap();
+        let src2 = fill_2d(
+            Arc::clone(&inplace_source_pencil),
+            extra2.clone(),
+            0_u64,
+            value_2d_u64,
+        );
+        let mut dst2_a = PencilArray::from_elem(
+            Arc::clone(&inplace_destination_pencil),
+            extra2.clone(),
+            0_u64,
+        )
+        .unwrap();
+        let mut dst2_b = PencilArray::from_elem(
+            Arc::clone(&inplace_destination_pencil),
+            extra2.clone(),
+            0_u64,
+        )
+        .unwrap();
+        let mut ws2 = workspace_for(&inplace_plan, &extra2, 0_u64);
+        inplace_plan
+            .execute_views(src2.view(), dst2_a.view_mut(), &mut ws2)
+            .unwrap();
+        check_2d(&dst2_a, value_2d_u64);
+        inplace_plan
+            .execute_views(src2.view(), dst2_b.view_mut(), &mut ws2)
+            .unwrap();
+        check_2d(&dst2_b, value_2d_u64);
+    }
     world.barrier();
 }

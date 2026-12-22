@@ -682,6 +682,167 @@ where
     }
 }
 
+/// Tests 64-word chunk-boundary descriptor lengths (`63, 64, 65, 128, 129`)
+/// through public C2C plans with norm-word and extra-extent mismatches,
+/// descriptor-over-resource and descriptor-over-overlap precedence, collection
+/// start mismatch, and clean recovery. Direct flips at word `0` and `len - 1`
+/// are covered separately by `distributed::agreement_tests::fft_fused_descriptor_chunk_boundaries_and_precedence`.
+fn chunk_boundary_descriptor_cases(world: &mpi::topology::SimpleCommunicator) {
+    let ranks = usize::try_from(world.size()).expect("MPI size fits usize");
+    if ranks < 2 {
+        return;
+    }
+    let rank = world.rank();
+    let topology = MpiTopology::<1>::new(world, [ranks]).expect("one-dimensional grid");
+    let shape = [2, ranks];
+    let layout = DistributedLayout::default();
+    let zero = Complex::new(0.0_f64, 0.0);
+
+    // For N=2, M=1, descriptor length is 2*2 + 1 + extra_rank + 13 = extra_rank + 18.
+    // extra_rank in {45, 46, 47, 110, 111} hits descriptor lengths {63, 64, 65, 128, 129}.
+    for extra_rank in [45usize, 46, 47, 110, 111] {
+        let extra = ExtraShape::new(vec![1usize; extra_rank]).expect("ones extra shape");
+        let plan_a = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+            Pencil::new_default(Arc::clone(&topology), shape).expect("input"),
+            extra.clone(),
+            &FftnOptions::default().norm(FftNorm::Backward),
+            layout,
+        )
+        .expect("plan A");
+        let plan_b = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+            Pencil::new_default(Arc::clone(&topology), shape).expect("input"),
+            extra.clone(),
+            &FftnOptions::default().norm(FftNorm::Forward),
+            layout,
+        )
+        .expect("plan B");
+        let mut last_diff_dims = vec![1usize; extra_rank];
+        last_diff_dims[extra_rank - 1] = 2;
+        let extra_last_diff = ExtraShape::new(last_diff_dims).expect("last-dim extra shape");
+        let plan_tail_diff = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+            Pencil::new_default(Arc::clone(&topology), shape).expect("input"),
+            extra_last_diff.clone(),
+            &FftnOptions::default().norm(FftNorm::Backward),
+            layout,
+        )
+        .expect("plan tail diff");
+
+        let src_a = PencilArray::from_elem(plan_a.input_pencil().clone(), extra.clone(), zero)
+            .expect("src_a");
+        let mut dst_a = PencilArray::from_elem(plan_a.output_pencil().clone(), extra.clone(), zero)
+            .expect("dst_a");
+        let mut ws_a = plan_a.allocate_workspace().expect("ws_a");
+        let mut ws_b = plan_b.allocate_workspace().expect("ws_b");
+        let src_tail = PencilArray::from_elem(
+            plan_tail_diff.input_pencil().clone(),
+            extra_last_diff.clone(),
+            zero,
+        )
+        .expect("src_tail");
+        let mut dst_tail = PencilArray::from_elem(
+            plan_tail_diff.output_pencil().clone(),
+            extra_last_diff.clone(),
+            zero,
+        )
+        .expect("dst_tail");
+        let mut ws_tail = plan_tail_diff.allocate_workspace().expect("ws_tail");
+
+        let run = MpiFftRunOptions::default();
+
+        // 1. Norm-word mismatch (same descriptor length, different FftNorm word at index e+11).
+        let norm_err = if rank == 0 {
+            plan_b.forward_into(&src_a, &mut dst_a, &mut ws_b, &run)
+        } else {
+            plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
+        };
+        assert!(
+            matches!(
+                norm_err,
+                Err(pencil_fft::MpiFftError::Fft(
+                    pencil_fft::FftError::CollectiveDescriptorMismatch
+                ))
+            ),
+            "extra_rank={extra_rank}: norm-word mismatch returned {norm_err:?}"
+        );
+
+        // 2. Extra-extent mismatch (same descriptor length, final extra extent word at index e+3 differs).
+        let extra_err = if rank == 0 {
+            plan_tail_diff.forward_into(&src_tail, &mut dst_tail, &mut ws_tail, &run)
+        } else {
+            plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
+        };
+        assert!(
+            matches!(
+                extra_err,
+                Err(pencil_fft::MpiFftError::Fft(
+                    pencil_fft::FftError::CollectiveDescriptorMismatch
+                ))
+            ),
+            "extra_rank={extra_rank}: extra-extent mismatch returned {extra_err:?}"
+        );
+
+        // 3. Descriptor mismatch + local workspace mismatch: descriptor mismatch wins.
+        let ws_conflict = if rank == 0 {
+            plan_b.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
+        } else {
+            plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
+        };
+        assert!(
+            matches!(
+                ws_conflict,
+                Err(pencil_fft::MpiFftError::Fft(
+                    pencil_fft::FftError::CollectiveDescriptorMismatch
+                ))
+            ),
+            "extra_rank={extra_rank}: descriptor+workspace conflict returned {ws_conflict:?}"
+        );
+
+        // 4. Descriptor mismatch + unsupported overlap (AllToAllv): descriptor mismatch wins.
+        let mut overlap_run = MpiFftRunOptions::default();
+        overlap_run.overlap = true;
+        let overlap_conflict = if rank == 0 {
+            plan_b.forward_into(&src_a, &mut dst_a, &mut ws_b, &overlap_run)
+        } else {
+            plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &overlap_run)
+        };
+        assert!(
+            matches!(
+                overlap_conflict,
+                Err(pencil_fft::MpiFftError::Fft(
+                    pencil_fft::FftError::CollectiveDescriptorMismatch
+                ))
+            ),
+            "extra_rank={extra_rank}: descriptor+overlap conflict returned {overlap_conflict:?}"
+        );
+
+        // 5. Collection start mismatch on extra-extent word -> CollectionError::HeaderMismatch.
+        let coll_err = if rank == 0 {
+            plan_tail_diff.forward_many_into(
+                std::slice::from_ref(&src_tail),
+                std::slice::from_mut(&mut dst_tail),
+                &mut ws_tail,
+                &run,
+            )
+        } else {
+            plan_a.forward_many_into(
+                std::slice::from_ref(&src_a),
+                std::slice::from_mut(&mut dst_a),
+                &mut ws_a,
+                &run,
+            )
+        };
+        assert!(
+            matches!(coll_err, Err(pencil_fft::CollectionError::HeaderMismatch)),
+            "extra_rank={extra_rank}: collection mismatch returned {coll_err:?}"
+        );
+
+        // 6. Clean recovery: same plan and workspace succeed immediately afterwards.
+        plan_a
+            .forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
+            .expect("plan A recovers cleanly after descriptor rejections");
+    }
+}
+
 /// Runs the direct-DFT matrix, one MPI binary per invocation.
 #[test]
 fn distributed_unified_c2c_one_mpi_binary() {
@@ -690,6 +851,7 @@ fn distributed_unified_c2c_one_mpi_binary() {
     {
         cases::<f64>(&world);
         cases::<f32>(&world);
+        chunk_boundary_descriptor_cases(&world);
     }
     drop(universe);
 }

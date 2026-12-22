@@ -26,7 +26,9 @@ pub enum CollectionError<E> {
     /// Ranks disagree on operation, family, counts, or complete plan descriptor.
     #[error("collection headers or plan descriptors differ across ranks")]
     HeaderMismatch,
-    /// The shared plan descriptor could not be prepared or agreed.
+    /// A non-mismatch descriptor agreement error (retained for compatibility;
+    /// execution descriptor agreement is allocation-free and reports
+    /// [`Self::HeaderMismatch`] on disagreement).
     #[error("collection descriptor agreement failed: {error}")]
     Descriptor {
         /// The existing descriptor agreement error.

@@ -11,11 +11,13 @@ open PencilSpec.Algorithm.FftCollectionProtocol.Model PencilSpec.Algorithm.FftCo
 
 /-! ## Fixtures -/
 
+/-- Representative abstract descriptor fixture (`scalarWidth = 8` for `f64`,
+abstract revision tag `0`). -/
 def desc (method : Method) : DescriptorFields :=
-  ⟨[4, 4], [2], [], 16, [1, 1], (1, 1), 0, 0, 0, method, false, [0, 0, 0], 0⟩
+  ⟨[4, 4], [2], [], 8, [1, 1], (1, 1), 0, 0, 0, method, false, [0, 0, 0], 0⟩
 
 def call (ip ov : Bool) (method : Method) : RankCall :=
-  ⟨true, .forward, ip, false, ov, 1, 2, 2, true, desc method⟩
+  ⟨true, .forward, ip, false, ov, 1, 2, 2, desc method⟩
 
 def member : Member ℕ := ⟨0, 0, 0, .active .forward⟩
 
@@ -35,14 +37,13 @@ def stageFault : Faults 2 ℕ := { quiet with stage := fun r p => if r = 0 ∧ p
 def overlapFault : Faults 2 ℕ := { quiet with overlapPanic := some (0, 1, .intermediate) }
 
 def single (ip ov : Bool) (kind : Execution) (f : Faults 2 ℕ) : Job 2 ℕ :=
-  ⟨⟨0, .forward, ip, .pointToPoint, ov⟩, kind, 1, fun _ => none, f, fun _ => 1, fun _ => true⟩
+  ⟨⟨0, .forward, ip, .pointToPoint, ov⟩, kind, 1, fun _ => none, f, fun _ => 1, true⟩
 
 def setup (calls : Fin 2 → RankCall) (coll : (calls 0).collection = true)
     (bounded : ∀ r, (calls r).Bounded) (wf : ∀ r, (calls r).WellFormed)
     (count : (calls 0).sources = 2) (checks : Fin 2 → Fin 2 → Option Error)
     (faults : Fin 2 → Faults 2 ℕ) : Setup 2 2 ℕ :=
-  ⟨calls, 0, coll, bounded, wf, count, checks, fun _ => .sameType, 1, faults, fun _ _ => 1,
-    fun _ _ => true⟩
+  ⟨calls, 0, coll, bounded, wf, count, checks, fun _ => .sameType, 1, faults, fun _ _ => 1⟩
 
 theorem call_bounded (ip ov : Bool) (method : Method) : (call ip ov method).Bounded := by
   simp [RankCall.Bounded, call, desc]
@@ -333,86 +334,58 @@ theorem m_fail_mutates_suffix :
   refine reject_two 0 (by decide) fun errors bad => ?_
   exact absurd ((bad.2.1 0).2 1 (by decide)) (by decide)
 
-/-! ## The inner descriptor re-agreement (#358) -/
+/-! ## Allocation-free collection inner `begin_run` & fused standalone descriptor agreement -/
 
-/-- In place, rank 1's allocation fails when member 1 re-agrees the descriptor. -/
-def s10 : Setup 2 2 ℕ :=
-  { uniform true false accept fun _ => quiet with reagreed := fun i r => !(i == 1 && r == 1) }
+def s10 : Setup 2 2 ℕ := uniform true false accept fun _ => quiet
 
 /-- Member 0 has completed on every rank. -/
 def afterFirst : CBatch 2 2 ℕ :=
   (batch ipWs).update 0 (fun _ => Completed s10.run member 1) (batch ipWs).work
-
-def reagreeErrors : Fin 2 → CollectionError := fun _ => .member 1 .otherPreflight
 
 theorem reach_afterFirst : (system s10).Reachable (.executing (batch ipWs) afterFirst 1) :=
   (system s10).advance (reach_executing s10 _ (fun _ => rfl) (fun r => by fin_cases r <;> decide)
     (fun r i => by fin_cases r <;> fin_cases i <;> decide))
     ⟨_, .member (k := 0) (by decide) rfl rfl⟩
 
-/-- The real path: member 1 returns `.member 1 .otherPreflight` on every rank with
-its in-place carriers still active, and the specification takes the step. -/
-theorem w_reagree_failure :
-    (system s10).Reachable (.returned afterFirst (.rejected reagreeErrors)) ∧
-    (∀ r, afterFirst.member r 1 = member ∧ (afterFirst.member r 1).carrier = .active .forward ∧
-      afterFirst.work r = ipWs) ∧
-    CollectionStep s10.spec (.fail 1) (.rejected reagreeErrors)
-      (view (.executing (batch ipWs) afterFirst 1)) (view (.returned afterFirst (.rejected reagreeErrors))) := by
-  have step : Move s10 (.step (.fail 1) (.rejected reagreeErrors))
-      (.executing (batch ipWs) afterFirst 1) (.returned afterFirst (.rejected reagreeErrors)) :=
-    .unready (by decide) rfl rfl
-  exact ⟨(system s10).advance reach_afterFirst ⟨_, step⟩, fun r => by fin_cases r <;> decide,
-    fftCollection_perRank_labelled_refines s10 reach_afterFirst step⟩
-
-/-- Rank 0 runs member 1 while rank 1 returns its allocation failure. -/
-def raced : CBatch 2 2 ℕ :=
-  afterFirst.update 1 (fun r => if r = 0 then Completed s10.run member 1 else member) afterFirst.work
-
-/-- Without `collective_valid` around the readiness of `collective_descriptor_ref`,
-rank 1 returns `PreparationFailed` while rank 0 runs member 1 and reports
-`PeerExecution`. No in-place failure leaves one rank's member committed. -/
-theorem m_reagree_without_agreement :
+/-- Once collection entry agrees the plan descriptor and all member preflights
+pass, member 1's allocation-free inner `begin_run` never rejects and advances
+cleanly to completion. -/
+theorem w_collection_member_descriptor_infallible :
     (system s10).Reachable (.executing (batch ipWs) afterFirst 1) ∧
-    memberResult 1 false (fun r : Fin 2 => if r = 1 then some .otherPreflight else none) =
-      some (fun r => if r = 1 then .member 1 .otherPreflight else .peerExecution 1) ∧
-    ¬ (collectionSystem s10.spec).Allowed (view (.executing (batch ipWs) afterFirst 1))
-      (view (.returned raced (.rejected fun r => if r = 1 then .member 1 .otherPreflight
-        else .peerExecution 1))) := by
-  refine ⟨reach_afterFirst, ?_, fun h => ?_⟩
-  · have bad : ¬ ∀ r : Fin 2, (if r = 1 then some Error.otherPreflight else none) = none :=
-      fun h => by simpa using h 1
-    simp only [memberResult, bad, ↓reduceIte, Option.some.injEq]
-    funext r
-    fin_cases r <;> rfl
-  rcases running_returned h with done | ⟨k, errors, bad⟩
-  · obtain ⟨-, -, -, -, -, -, -, eq, -⟩ := done 1 1
-    exact absurd eq (by decide)
-  · fin_cases k
-    · exact absurd ((bad.2.1 0).2 1 (by decide)) (by decide)
-    · rcases bad.2.2 with pre | failed
-      · obtain ⟨-, -, -, -, same⟩ := pre 0
-        exact absurd (congrArg Prod.fst same) (by decide)
-      rcases failed 0 with ⟨-, -, rc⟩ | ⟨op, -⟩
-      · obtain ⟨-, -, -, -, -, -, -, carrier, -⟩ := rc
-        exact absurd carrier (by decide)
-      · exact absurd op (by decide)
+    (∀ errors, (s10.job 1).invoke (afterFirst.column 1) afterFirst.work ≠ .rejected errors) ∧
+    (system s10).Reachable (.returned
+      (afterFirst.update 1 (fun _ => Completed s10.run member 1) afterFirst.work) .success) := by
+  have c2 : (system s10).Reachable
+      (.executing (batch ipWs)
+        (afterFirst.update 1 (fun _ => Completed s10.run member 1) afterFirst.work) 2) :=
+    (system s10).advance reach_afterFirst ⟨_, .member (k := 1) (by decide) rfl rfl⟩
+  have c3 := (system s10).advance c2 ⟨_, .finish⟩
+  exact ⟨reach_afterFirst, executing_invoke_not_rejected s10 (by decide) reach_afterFirst, c3⟩
 
-/-! ## A standalone descriptor re-agreement failure (#371) -/
+/-! ## Standalone fused descriptor + preflight agreement (`begin_run`) -/
 
 /-- A workspace that plan `1` owns, used by a run of plan `0`. -/
 def wrongOwnerWs : Ws := ⟨1, none, none, 0⟩
 
-/-- An in-place inverse run on a carrier still in the forward state. Unless
-`ready`, rank 1's allocation fails when `begin_run` re-agrees the descriptor. -/
-def inverseJob (ov ready : Bool) : Job 2 ℕ :=
-  { single true ov .sameType quiet with
-    run := ⟨0, .inverse, true, .pointToPoint, ov⟩, descriptorReady := fun r => ready || r == 0 }
+/-- Standalone inverse calls: when `matched = false`, rank 1 passes an `allToAllv`
+plan descriptor while rank 0 passes `pointToPoint` (same length, different method
+word in the chunked complemented-MAX comparison). -/
+def standaloneInverseCalls (ov matched : Bool) : Fin 2 → RankCall :=
+  fun r =>
+    ⟨false, .inverse, true, false, ov, 0, 0, 0,
+      desc (if matched || r == 0 then .pointToPoint else .allToAllv)⟩
 
-/-- Rust returns `PreparationFailed` from the descriptor re-agreement before
-`run.validate` and the resource preflight. With an unsupported overlap, a foreign
-workspace and a carrier in the wrong state, the unready call is rejected with
-`otherPreflight` and the specification accepts it. The ready call keeps the Spec
-order `unsupported`, `workspaceMismatch`, `invalidCarrierState`. -/
+/-- Standalone inverse job wired through `Job.withEntry` on `standaloneInverseCalls`. -/
+def inverseJob (ov matched : Bool) : Job 2 ℕ :=
+  Job.withEntry
+    { single true ov .sameType quiet with run := ⟨0, .inverse, true, .pointToPoint, ov⟩ }
+    (standaloneInverseCalls ov matched)
+
+/-- In `agree_execution_descriptor_and_preflight`, a descriptor-word mismatch in
+the chunked complemented-MAX reduction preempts `run.validate` (`unsupported`) and
+all resource checks (`workspaceMismatch`, `invalidCarrierState`), returning
+`otherPreflight` on every rank. When descriptors match, the exact Spec order
+`unsupported`, `workspaceMismatch`, `invalidCarrierState` is preserved. -/
 theorem w_standalone_descriptor_preempts_resource :
     (runner (n := 2) (α := ℕ)).Reachable (.idle (fun _ => member) fun _ => wrongOwnerWs) ∧
     (inverseJob true false).invoke (fun _ => member) (fun _ => wrongOwnerWs) =
@@ -426,5 +399,76 @@ theorem w_standalone_descriptor_preempts_resource :
     (inverseJob false true).invoke (fun _ => member) (fun _ => ipWs) =
       .rejected fun _ => .invalidCarrierState :=
   ⟨idle_reachable _ rfl, rfl, invoke_contract _ _ _ (fun _ => .inl rfl) (fun _ => rfl), rfl, rfl, rfl⟩
+
+/-- Non-emptiness proof for the descriptor word list of `standaloneInverseCalls true false`. -/
+theorem standaloneInverseWordLen : 0 < (standaloneInverseCalls true false 0).desc.words.length := by
+  decide
+
+/-- Actual descriptor words of `standaloneInverseCalls true false` indexed by `Fin len`. -/
+def standaloneInverseWords (q : Fin 2)
+    (i : Fin (standaloneInverseCalls true false 0).desc.words.length) : ℕ :=
+  (standaloneInverseCalls true false q).desc.words[i.val]'(by fin_cases q <;> exact i.isLt)
+
+/-- Real `fusedDescriptorAndPreflight` evaluated on `standaloneInverseCalls true false`. -/
+def standaloneInverseFused (r : Fin 2) : Option Error :=
+  fusedDescriptorAndPreflight standaloneInverseWordLen standaloneInverseWords
+    (fun q => (standaloneInverseCalls true false q).validateErr)
+    (fun q => (inverseJob true false).pre (fun _ => member) (fun _ => wrongOwnerWs) q) r
+
+/-- One-line mutation `fusedDescriptorAndPreflightNoDescCheck` evaluated on the exact
+same `standaloneInverseCalls true false` descriptor words and preflight inputs. -/
+def standaloneInverseFusedNoDesc (r : Fin 2) : Option Error :=
+  fusedDescriptorAndPreflightNoDescCheck standaloneInverseWordLen standaloneInverseWords
+    (fun q => (standaloneInverseCalls true false q).validateErr)
+    (fun q => (inverseJob true false).pre (fun _ => member) (fun _ => wrongOwnerWs) q) r
+
+/-- Omitting the descriptor-word check in `fusedDescriptorAndPreflight`
+(`fusedDescriptorAndPreflightNoDescCheck`) actually produces `some .unsupported`
+on `standaloneInverseCalls true false` (while real `fusedDescriptorAndPreflight`
+and `(inverseJob true false).invoke` produce `otherPreflight`), and
+`CheckedStandaloneCall` rejects that mutated outcome. -/
+theorem m_fused_without_descriptor_check :
+    (∀ r, standaloneInverseFused r = some .otherPreflight) ∧
+    (inverseJob true false).invoke (fun _ => member) (fun _ => wrongOwnerWs) =
+      .rejected (fun _ => .otherPreflight) ∧
+    (∀ r, standaloneInverseFusedNoDesc r = some .unsupported) ∧
+    ¬ CheckedStandaloneCall standaloneWireEncode
+        (fun r => (standaloneInverseCalls true false r).standaloneHeader)
+        (specDescriptor (standaloneInverseCalls true false))
+        (inverseJob true false).run .sameType (inverseJob true false).expected (fun _ => none)
+        (.preflightRejected fun r => (standaloneInverseFusedNoDesc r).getD .otherPreflight)
+        (fun _ => member) (fun _ => member) (fun _ => wrongOwnerWs.abs) (fun _ => wrongOwnerWs.abs) := by
+  have hreal : ∀ r, standaloneInverseFused r = some .otherPreflight := by
+    intro r
+    have hplan : Agreed fun q => (standaloneInverseCalls true false q).planWords := by
+      refine (agreed_iff _ fun s => (standaloneInverseCalls true false s).planWords_lt).2 fun q => ?_
+      fin_cases q <;> rfl
+    have hbridge := fusedDescriptorAndPreflight_eq_withEntry_invoke
+      { single true true .sameType quiet with run := ⟨0, .inverse, true, .pointToPoint, true⟩ }
+      (standaloneInverseCalls true false) (fun _ => member) (fun _ => wrongOwnerWs)
+      rfl (fun q => by fin_cases q <;> decide) (fun q => by fin_cases q <;> rfl)
+      hplan standaloneInverseWordLen
+      (fun q i => by
+        fin_cases q <;> fin_cases i <;>
+          simp [standaloneInverseCalls, desc, DescriptorFields.words, methodWord]) rfl
+    exact (hbridge.2 r .otherPreflight).2 ⟨fun _ => .otherPreflight, rfl, rfl⟩
+  have hmut : ∀ r, standaloneInverseFusedNoDesc r = some .unsupported := by
+    intro r
+    fin_cases r <;> decide
+  refine ⟨hreal, rfl, hmut, fun h => ?_⟩
+  have hrun := h.2.2.2.2
+  have hspec : standaloneEntryError
+      (fun r => (standaloneInverseCalls true false r).standaloneHeader)
+      (specDescriptor (standaloneInverseCalls true false)) = some .otherPreflight := by
+    decide
+  simp only [hspec, reduceCtorEq, decide_false] at hrun
+  have hpre : standalonePreflightErrors (inverseJob true false).run .sameType
+      (fun _ : Fin 2 => member) (fun _ : Fin 2 => wrongOwnerWs.abs)
+      (fun _ : Fin 2 => none) false = some (fun _ : Fin 2 => .otherPreflight) := by
+    decide
+  rw [hpre] at hrun
+  have h0 := congrFun hrun.1 0
+  rw [hmut 0] at h0
+  cases h0
 
 end PencilSpec.Algorithm.FftCollectionProtocol.Mutations

@@ -354,8 +354,8 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     ///
     /// Returns [`CollectionError::HeaderMismatch`] when the ranks disagree on
     /// the operation, the family, the count, the plan descriptor or the run
-    /// options, [`CollectionError::Descriptor`] when the descriptor itself could
-    /// not be agreed, [`CollectionError::Empty`] for an empty collection,
+    /// options, [`CollectionError::Descriptor`] if descriptor agreement reports
+    /// a non-mismatch error, [`CollectionError::Empty`] for an empty collection,
     /// [`CollectionError::CountMismatch`] for unequal source and destination
     /// counts, and [`CollectionError::Member`] carrying the zero-based index and
     /// the unchanged [`MpiFftError`] this rank returned. Unsupported run

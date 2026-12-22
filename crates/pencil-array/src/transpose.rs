@@ -19,7 +19,9 @@ use crate::{
     ArrayError, AxisPermutation, ExtraShape, ManyPencilArray, Pencil, PencilArrayView,
     PencilArrayViewMut, SpatialAxis,
     checked::local_storage_len,
-    preflight::{WORD_CHUNK, agree_header, expand_for_max},
+    preflight::{
+        DescriptorAgreement, agree_descriptor_and_preflight, agree_descriptor_words, agree_header,
+    },
     transpose_kernel::{self, AxisRange, TransposeKernelError},
 };
 
@@ -247,6 +249,14 @@ pub struct TransposeWorkspace<T> {
     pub(crate) receive_buffer: Vec<T>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ValidatedExchangeKey {
+    extra_count: usize,
+    source_len: usize,
+    destination_len: usize,
+    requirements: TransposeWorkspaceRequirements,
+}
+
 /// Per-peer counts, indexed by subcommunicator rank. Displacements are filled
 /// only for Alltoallv; point-to-point uses `PeerMetadata`'s `usize` values.
 #[derive(Debug, Default)]
@@ -255,12 +265,14 @@ pub(crate) struct ExchangeCounts {
     pub(crate) send_displacements: Vec<Count>,
     pub(crate) receive_counts: Vec<Count>,
     pub(crate) receive_displacements: Vec<Count>,
+    validated: Option<ValidatedExchangeKey>,
 }
 
 impl ExchangeCounts {
     /// Zeroes `peer_count` entries of each vector, allocating only when the
     /// capacity is short.
     fn reset(&mut self, peer_count: usize, mode: CommunicationMode) -> Result<(), TransposeError> {
+        self.validated = None;
         let displacement_count = if mode == CommunicationMode::AllToAllv {
             peer_count
         } else {
@@ -514,6 +526,40 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         destination_len: usize,
         workspace: &TransposeWorkspace<T>,
     ) -> Result<PreparedExchange<'_>, TransposeError> {
+        let extra_count = extra_shape.element_count();
+        let counts = take(&mut *self.counts.lock().unwrap_or_else(PoisonError::into_inner));
+        if let Some(cached) = counts.validated
+            && cached.extra_count == extra_count
+            && cached.source_len == source_len
+            && cached.destination_len == destination_len
+        {
+            let prepared = PreparedExchange {
+                requirements: cached.requirements,
+                counts,
+                home: &self.counts,
+            };
+            if workspace.send_buffer.len() < cached.requirements.send_len
+                || workspace.receive_buffer.len() < cached.requirements.receive_len
+            {
+                return Err(TransposeError::WorkspaceTooSmall {
+                    send_required: cached.requirements.send_len,
+                    send_len: workspace.send_buffer.len(),
+                    receive_required: cached.requirements.receive_len,
+                    receive_len: workspace.receive_buffer.len(),
+                });
+            }
+            return Ok(prepared);
+        }
+
+        // An error return drops `prepared`, which hands the storage back.
+        let mut prepared = PreparedExchange {
+            requirements: TransposeWorkspaceRequirements {
+                send_len: 0,
+                receive_len: 0,
+            },
+            counts,
+            home: &self.counts,
+        };
         let requirements = self.workspace_requirements(extra_shape)?;
         if workspace.send_buffer.len() < requirements.send_len
             || workspace.receive_buffer.len() < requirements.receive_len
@@ -525,16 +571,10 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
                 receive_len: workspace.receive_buffer.len(),
             });
         }
-
-        // An error return drops `prepared`, which hands the storage back.
-        let mut prepared = PreparedExchange {
-            requirements,
-            counts: take(&mut *self.counts.lock().unwrap_or_else(PoisonError::into_inner)),
-            home: &self.counts,
-        };
+        prepared.requirements = requirements;
         prepare_exchange_counts(
             &self.peers,
-            extra_shape.element_count(),
+            extra_count,
             self.source.topology().process_grid()[self.changed_topology_axis],
             self.mode,
             &mut prepared.counts,
@@ -571,7 +611,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
                 self.source.local_len(),
                 source_len,
                 &peer.send_region,
-                extra_shape.element_count(),
+                extra_count,
             )?;
             validate_region_offsets(
                 self.destination.local_ranges(),
@@ -580,9 +620,15 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
                 self.destination.local_len(),
                 destination_len,
                 &peer.receive_region,
-                extra_shape.element_count(),
+                extra_count,
             )?;
         }
+        prepared.counts.validated = Some(ValidatedExchangeKey {
+            extra_count,
+            source_len,
+            destination_len,
+            requirements,
+        });
         Ok(prepared)
     }
 }
@@ -842,6 +888,7 @@ fn prepare_exchange_counts<const N: usize>(
         send_displacements,
         receive_counts,
         receive_displacements,
+        validated: _,
     } = counts;
 
     for peer in peers {
@@ -1102,6 +1149,81 @@ fn copy_run<T: Copy>(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Strided2d {
+    pub(crate) src_base: usize,
+    pub(crate) dst_base: usize,
+    pub(crate) src_col_stride: usize,
+    pub(crate) dst_row_stride: usize,
+}
+
+/// Cache-oblivious recursive 2D transpose where `src` is contiguous along
+/// `rows` and `dst` is contiguous along `cols`, writing each element via
+/// `copy_elem`. Uses divide-and-conquer rather than architecture-specific cache
+/// tile constants.
+fn copy_2d_oblivious_with<T, F>(
+    src: &[T],
+    dst: &mut [T],
+    desc: Strided2d,
+    rows: Range<usize>,
+    cols: Range<usize>,
+    copy_elem: &mut F,
+) where
+    F: FnMut(&mut T, &T),
+{
+    // Amortizes recursive call overhead without encoding any hardware cache size.
+    const RECURSION_BASE: usize = 16;
+    let dr = rows.end - rows.start;
+    let dc = cols.end - cols.start;
+    if dr <= RECURSION_BASE && dc <= RECURSION_BASE {
+        for r in rows {
+            let d_row = desc.dst_base + r * desc.dst_row_stride;
+            let s_r = desc.src_base + r;
+            for c in cols.clone() {
+                copy_elem(&mut dst[d_row + c], &src[s_r + c * desc.src_col_stride]);
+            }
+        }
+        return;
+    }
+    if dr >= dc {
+        let mid = rows.start + dr / 2;
+        copy_2d_oblivious_with(src, dst, desc, rows.start..mid, cols.clone(), copy_elem);
+        copy_2d_oblivious_with(src, dst, desc, mid..rows.end, cols, copy_elem);
+    } else {
+        let mid = cols.start + dc / 2;
+        copy_2d_oblivious_with(src, dst, desc, rows.clone(), cols.start..mid, copy_elem);
+        copy_2d_oblivious_with(src, dst, desc, rows, mid..cols.end, copy_elem);
+    }
+}
+
+/// Cache-oblivious 2D transpose for `Copy` elements (distributed pack/unpack
+/// and self-region transfer), preserving plain bitwise assignment without
+/// invoking `Clone::clone_from`.
+fn copy_2d_oblivious_copy<T: Copy>(
+    src: &[T],
+    dst: &mut [T],
+    desc: Strided2d,
+    rows: Range<usize>,
+    cols: Range<usize>,
+) {
+    copy_2d_oblivious_with(src, dst, desc, rows, cols, &mut |dst_elem, src_elem| {
+        *dst_elem = *src_elem;
+    });
+}
+
+/// Cache-oblivious 2D transpose for `Clone` elements (process-local transpose).
+pub(crate) fn copy_2d_oblivious_clone<T: Clone>(
+    src: &[T],
+    dst: &mut [T],
+    desc: Strided2d,
+    rows: Range<usize>,
+    cols: Range<usize>,
+) {
+    copy_2d_oblivious_with(src, dst, desc, rows, cols, &mut |dst_elem, src_elem| {
+        dst_elem.clone_from(src_elem);
+    });
+}
+
 /// Copies one region between pencil storage and its contiguous logical
 /// column-major payload form.
 ///
@@ -1118,39 +1240,115 @@ fn copy_region_payload<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bo
     if walk.run_len == 0 {
         return;
     }
-    // Group neighboring z planes so the strided x walk reuses each storage
-    // cache line before moving on. Four complex doubles fill a 64-byte line.
-    const STRIP: usize = 4;
-    if N == 3 && walk.run_stride > 1 && walk.stride[2] == 1 && walk.extent[2] >= STRIP {
-        let plane = walk.run_len * walk.extent[1];
-        for z in (0..walk.extent[2]).step_by(STRIP) {
-            let width = STRIP.min(walk.extent[2] - z);
-            for y in 0..walk.extent[1] {
-                let row = z * plane + y * walk.run_len;
-                let storage = walk.start + z + y * walk.stride[1];
-                for x in 0..walk.run_len {
-                    let offset = storage + x * walk.run_stride;
-                    if PAYLOAD_IS_DESTINATION {
-                        copy_run(
-                            &mut destination[row + x..],
-                            plane,
-                            &source[offset..],
-                            1,
-                            width,
-                        );
-                    } else {
-                        copy_run(
-                            &mut destination[offset..],
-                            1,
-                            &source[row + x..],
-                            plane,
-                            width,
-                        );
-                    }
+    if walk.run_stride > 1 {
+        if N == 3 && walk.stride[1] == 1 {
+            let nx = walk.run_len;
+            let ny = walk.extent[1];
+            let nz = walk.extent[2];
+            let plane = nx * ny;
+            for z in 0..nz {
+                let p_base = z * plane;
+                let s_base = walk.start + z * walk.stride[2];
+                if PAYLOAD_IS_DESTINATION {
+                    copy_2d_oblivious_copy(
+                        source,
+                        destination,
+                        Strided2d {
+                            src_base: s_base,
+                            dst_base: p_base,
+                            src_col_stride: walk.run_stride,
+                            dst_row_stride: nx,
+                        },
+                        0..ny,
+                        0..nx,
+                    );
+                } else {
+                    copy_2d_oblivious_copy(
+                        source,
+                        destination,
+                        Strided2d {
+                            src_base: p_base,
+                            dst_base: s_base,
+                            src_col_stride: nx,
+                            dst_row_stride: walk.run_stride,
+                        },
+                        0..nx,
+                        0..ny,
+                    );
                 }
             }
+            return;
         }
-        return;
+        if N == 3 && walk.stride[2] == 1 {
+            let nx = walk.run_len;
+            let ny = walk.extent[1];
+            let nz = walk.extent[2];
+            let plane = nx * ny;
+            for y in 0..ny {
+                let p_base = y * nx;
+                let s_base = walk.start + y * walk.stride[1];
+                if PAYLOAD_IS_DESTINATION {
+                    copy_2d_oblivious_copy(
+                        source,
+                        destination,
+                        Strided2d {
+                            src_base: s_base,
+                            dst_base: p_base,
+                            src_col_stride: walk.run_stride,
+                            dst_row_stride: plane,
+                        },
+                        0..nz,
+                        0..nx,
+                    );
+                } else {
+                    copy_2d_oblivious_copy(
+                        source,
+                        destination,
+                        Strided2d {
+                            src_base: p_base,
+                            dst_base: s_base,
+                            src_col_stride: plane,
+                            dst_row_stride: walk.run_stride,
+                        },
+                        0..nx,
+                        0..nz,
+                    );
+                }
+            }
+            return;
+        }
+        if N == 2 && walk.stride[1] == 1 {
+            let nx = walk.run_len;
+            let ny = walk.extent[1];
+            if PAYLOAD_IS_DESTINATION {
+                copy_2d_oblivious_copy(
+                    source,
+                    destination,
+                    Strided2d {
+                        src_base: walk.start,
+                        dst_base: 0,
+                        src_col_stride: walk.run_stride,
+                        dst_row_stride: nx,
+                    },
+                    0..ny,
+                    0..nx,
+                );
+            } else {
+                copy_2d_oblivious_copy(
+                    source,
+                    destination,
+                    Strided2d {
+                        src_base: 0,
+                        dst_base: walk.start,
+                        src_col_stride: nx,
+                        dst_row_stride: walk.run_stride,
+                    },
+                    0..nx,
+                    0..ny,
+                );
+            }
+            return;
+        }
     }
     let mut counter = [0usize; N];
     let mut storage_offset = walk.start;
@@ -1415,6 +1613,80 @@ fn copy_region_between<T: Copy, const N: usize>(
     }
     debug_assert_eq!(source_walk.outer_len, destination_walk.outer_len);
     debug_assert_eq!(source_walk.run_len, destination_walk.run_len);
+    debug_assert_eq!(source_walk.extent, destination_walk.extent);
+    if N == 3 && !(source_walk.run_stride == 1 && destination_walk.run_stride == 1) {
+        let nx = source_walk.run_len;
+        let ny = source_walk.extent[1];
+        let nz = source_walk.extent[2];
+        if source_walk.run_stride == 1 && destination_walk.stride[1] == 1 {
+            for z in 0..nz {
+                copy_2d_oblivious_copy(
+                    source_storage,
+                    destination_storage,
+                    Strided2d {
+                        src_base: source_walk.start + z * source_walk.stride[2],
+                        dst_base: destination_walk.start + z * destination_walk.stride[2],
+                        src_col_stride: source_walk.stride[1],
+                        dst_row_stride: destination_walk.run_stride,
+                    },
+                    0..nx,
+                    0..ny,
+                );
+            }
+            return;
+        }
+        if destination_walk.run_stride == 1 && source_walk.stride[1] == 1 {
+            for z in 0..nz {
+                copy_2d_oblivious_copy(
+                    source_storage,
+                    destination_storage,
+                    Strided2d {
+                        src_base: source_walk.start + z * source_walk.stride[2],
+                        dst_base: destination_walk.start + z * destination_walk.stride[2],
+                        src_col_stride: source_walk.run_stride,
+                        dst_row_stride: destination_walk.stride[1],
+                    },
+                    0..ny,
+                    0..nx,
+                );
+            }
+            return;
+        }
+        if source_walk.run_stride == 1 && destination_walk.stride[2] == 1 {
+            for y in 0..ny {
+                copy_2d_oblivious_copy(
+                    source_storage,
+                    destination_storage,
+                    Strided2d {
+                        src_base: source_walk.start + y * source_walk.stride[1],
+                        dst_base: destination_walk.start + y * destination_walk.stride[1],
+                        src_col_stride: source_walk.stride[2],
+                        dst_row_stride: destination_walk.run_stride,
+                    },
+                    0..nx,
+                    0..nz,
+                );
+            }
+            return;
+        }
+        if destination_walk.run_stride == 1 && source_walk.stride[2] == 1 {
+            for y in 0..ny {
+                copy_2d_oblivious_copy(
+                    source_storage,
+                    destination_storage,
+                    Strided2d {
+                        src_base: source_walk.start + y * source_walk.stride[1],
+                        dst_base: destination_walk.start + y * destination_walk.stride[1],
+                        src_col_stride: source_walk.run_stride,
+                        dst_row_stride: destination_walk.stride[2],
+                    },
+                    0..nz,
+                    0..nx,
+                );
+            }
+            return;
+        }
+    }
     let mut source_counter = [0usize; N];
     let mut destination_counter = [0usize; N];
     let mut source_offset = source_walk.start;
@@ -1563,28 +1835,39 @@ fn append_usizes(descriptor: &mut Vec<u64>, values: &[usize]) {
     descriptor.extend(values.iter().copied().map(|value| value as u64));
 }
 
-pub(crate) fn agree_execute_descriptor<C, T, const N: usize, const M: usize>(
+/// Agrees the execution descriptor and local preflight result via the shared
+/// chunked complemented-MAX agreement in `preflight.rs` (`DescriptorAgreement`
+/// and `agree_descriptor_and_preflight`).
+///
+/// Descriptor mismatch always takes priority over preflight failure, and a
+/// rank-local preflight error wins locally over `CollectivePreconditionFailed`.
+pub(crate) fn agree_execute_descriptor_and_preflight<C, T, R, const N: usize, const M: usize>(
     plan: &TransposePlanCore<N, M>,
     communicator: &C,
     source_extra_shape: &ExtraShape,
     destination_extra_shape: &ExtraShape,
     operation: u64,
-) -> Result<(), TransposeError>
+    preflight: impl FnOnce() -> Result<R, TransposeError>,
+) -> Result<R, TransposeError>
 where
     C: CommunicatorCollectives,
     T: Equivalence,
 {
-    let (_, words) = checked_execute_words::<_, T, N, M>(
+    let (len, words) = checked_execute_words::<_, T, N, M>(
         plan,
         communicator,
         source_extra_shape,
         destination_extra_shape,
         operation,
     )?;
-    if !agree_descriptor_words(communicator, words) {
-        return Err(TransposeError::CollectiveDescriptorMismatch);
-    }
-    Ok(())
+    let agreement = DescriptorAgreement::begin(communicator, len, words);
+    agree_descriptor_and_preflight(
+        communicator,
+        &agreement,
+        preflight(),
+        TransposeError::CollectiveDescriptorMismatch,
+        TransposeError::CollectivePreconditionFailed,
+    )
 }
 
 /// Only a matching fixed header permits variable-sized reductions.
@@ -1648,42 +1931,6 @@ pub(crate) fn collective_valid<C: CommunicatorCollectives>(comm: &C, local_valid
     let mut result = 0i32;
     comm.all_reduce_into(&value, &mut result, SystemOperation::min());
     result != 0
-}
-
-/// Returns whether every rank supplied the same `words`, with one MAX over
-/// `[chunk, !chunk]` per `WORD_CHUNK` words. Every rank must supply the same
-/// word count, agreed by a fixed header first; a mismatch never shortens the
-/// collective sequence.
-pub(crate) fn agree_descriptor_words<C: CommunicatorCollectives>(
-    comm: &C,
-    mut words: impl Iterator<Item = u64>,
-) -> bool {
-    let mut equal = true;
-    loop {
-        let mut chunk = [0u64; WORD_CHUNK];
-        let mut len = 0;
-        for word in words.by_ref().take(WORD_CHUNK) {
-            chunk[len] = word;
-            len += 1;
-        }
-        if len == 0 {
-            return equal;
-        }
-        let mut paired = [0u64; 2 * WORD_CHUNK];
-        let mut reduced = [0u64; 2 * WORD_CHUNK];
-        expand_for_max(&chunk[..len], &mut paired[..2 * len]);
-        comm.all_reduce_into(
-            &paired[..2 * len],
-            &mut reduced[..2 * len],
-            SystemOperation::max(),
-        );
-        // The second half is the complement of the global minimum.
-        let (maximum, complemented_minimum) = reduced[..2 * len].split_at(len);
-        equal &= maximum
-            .iter()
-            .zip(complemented_minimum)
-            .all(|(&maximum, &complemented_minimum)| maximum == !complemented_minimum);
-    }
 }
 
 #[cfg(test)]

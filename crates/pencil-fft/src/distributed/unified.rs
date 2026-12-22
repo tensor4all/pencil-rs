@@ -17,14 +17,12 @@ use tenferro_cpu::CpuEngine;
 use tenferro_fft::{FftExecutor, FftNorm, FftOptions, FftnOptions, R2rNorm};
 #[cfg(feature = "fftw")]
 use tenferro_fft::{Fftw, FftwPlanning};
-use tenferro_tensor::{
-    Dest, ErrorKind, TensorScalar, TypedTensorView, TypedTensorViewMut, TypedTensorWrite,
-};
+use tenferro_tensor::{ErrorKind, TensorScalar, TypedTensorViewMut, TypedTensorWrite};
 use thiserror::Error;
 
 use super::{
     DistributedLayout, FftError, StageTransition, TransformTiming, Transition, TransposeMethod,
-    agree_execution_descriptor_ref, agree_plan_header, agree_result, build_route_ordered,
+    agree_execution_descriptor_and_preflight, agree_plan_header, agree_result, build_route_ordered,
     build_transitions, collective_descriptor, execute_transition_timed, initialized_vec,
     pencil_column, record_fft_timing, registered_pencils, zero_complex,
 };
@@ -918,7 +916,8 @@ fn check_stage(a: Fold, a_len: usize, b: Fold, b_len: usize) -> Result<(), MpiFf
     Ok(())
 }
 
-/// Runs one folded stage out of place on the plan's local backend.
+/// Runs one folded stage from `source` into `destination` on the plan's local
+/// backend by copying into `destination` and running the warmed in-place kernel.
 fn stage_into<R: FftReal, const N: usize, const M: usize>(
     exec: &LocalExec,
     stage: &UnifiedStage<N, M>,
@@ -934,18 +933,8 @@ where
     if stage.fold.is_empty() {
         return Ok(());
     }
-    let options = stage_options(norm);
-    let view = TypedTensorView::from_slice(stage.fold.dims, stage.fold.strides()?, 0, source)
-        .map_err(map_backend)?;
-    let target =
-        TypedTensorViewMut::from_slice(stage.fold.dims, stage.fold.strides()?, 0, destination)
-            .map_err(map_backend)?;
-    let write = Dest::overwrite(TypedTensorWrite::from_view(target).into_tensor_write());
-    exec.with(|executor, engine| match direction {
-        RunDirection::Forward => executor.fft_into(&view, &options, engine, write),
-        RunDirection::Inverse => executor.ifft_into(&view, &options, engine, write),
-    })
-    .map_err(map_backend)
+    destination.copy_from_slice(source);
+    run_stage_in_place(exec, stage, direction, norm, destination)
 }
 
 /// Runs one folded stage in place on the plan's local backend.
@@ -963,6 +952,19 @@ where
     if stage.fold.is_empty() {
         return Ok(());
     }
+    run_stage_in_place(exec, stage, direction, norm, data)
+}
+
+fn run_stage_in_place<R: FftReal, const N: usize, const M: usize>(
+    exec: &LocalExec,
+    stage: &UnifiedStage<N, M>,
+    direction: RunDirection,
+    norm: FftNorm,
+    data: &mut [Complex<R>],
+) -> Result<(), MpiFftError>
+where
+    Complex<R>: TensorScalar,
+{
     let options = stage_options(norm);
     let view = TypedTensorViewMut::from_slice(stage.fold.dims, stage.fold.strides()?, 0, data)
         .map_err(map_backend)?;
@@ -999,32 +1001,12 @@ where
         return Ok(Vec::new());
     }
     let mut buffer = initialized_vec(required, zero_complex::<R>())?;
-    let mut destination = initialized_vec(required, zero_complex::<R>())?;
     for direction in [RunDirection::Forward, RunDirection::Inverse] {
         for (index, stage) in stages.iter().enumerate() {
             if boundary != Some(index) {
                 let len = stage.fold.len()?;
                 stage_in_place(exec, stage, direction, norm, &mut buffer[..len])?;
             }
-        }
-    }
-    // The last stage (when it is not the real boundary) is the only complex
-    // `_into` call: forward writes the destination, and inverse reads the
-    // caller's input. Both use this stage's fold and options.
-    if let Some(last) = stages.len().checked_sub(1)
-        && boundary != Some(last)
-    {
-        let stage = &stages[last];
-        let len = stage.fold.len()?;
-        for direction in [RunDirection::Forward, RunDirection::Inverse] {
-            stage_into(
-                exec,
-                stage,
-                direction,
-                norm,
-                &buffer[..len],
-                &mut destination[..len],
-            )?;
         }
     }
     Ok(buffer)
@@ -1630,13 +1612,13 @@ fn begin_run<const N: usize, const M: usize>(
     run: MpiFftRunOptions,
     preflight: impl FnOnce() -> Result<(), MpiFftError>,
 ) -> Result<(), MpiFftError> {
-    agree_execution_descriptor_ref::<N, M>(
+    agree_execution_descriptor_and_preflight::<MpiFftError, N, M>(
         communicator,
         run.operation_word(direction.operation(in_place)),
         &core.descriptor,
-    )?;
-    run.validate(in_place, core.layout.transpose_method)?;
-    agree_result(communicator, preflight())
+        || run.validate(in_place, core.layout.transpose_method),
+        preflight,
+    )
 }
 
 /// Collects the first local stage failure while every collective step still runs.

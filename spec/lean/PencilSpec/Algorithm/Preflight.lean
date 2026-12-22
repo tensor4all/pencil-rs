@@ -56,12 +56,16 @@ ranks. The last column names the prior agreement that fixes the count.
 | `spatial_remap.rs` zero-sized `T` local return | no reduction; every rank returns a local `Err` | the agreed descriptor, which encodes `size_of::<T>()` and `type_name::<T>()` |
 | `collectives.rs` `prepare_layout` via `agree_descriptor` and `collective_descriptor` | readiness MIN, then MIN and MAX over `u32` words | the header's expected descriptor length |
 | `collectives.rs` `prepare_map_reduce_many` via `collective_descriptor` | fixed MAX over 4 `u64` words for readiness and length, then descriptor agreement | the header fixes input count, not descriptor length; the fixed MAX explicitly agrees lengths |
-| `transpose.rs` `agree_descriptor_words` | one MAX over `[chunk, !chunk]` per `WORD_CHUNK` chunk; plan construction first agrees descriptor readiness with `collective_valid` | the header's descriptor length word |
-| `point_to_point_transpose.rs` `agree_preflight_and_reservation` | one MAX over the paired final descriptor chunk and two failure flags | agreed length fixes the final chunk and the positions of the two flags |
+| `preflight.rs` `agree_descriptor_words` | one MAX over `[chunk, !chunk]` per `WORD_CHUNK` chunk; plan construction first agrees descriptor readiness with `collective_valid` | the header's descriptor length word |
+| `preflight.rs` `agree_descriptor_and_preflight` (used by `alltoallv_transpose.rs` via `transpose.rs::agree_execute_descriptor_and_preflight`) | one MAX over the paired final descriptor chunk and one preflight failure flag | agreed length fixes the final chunk and flag position |
+| `point_to_point_transpose.rs` `agree_preflight_and_reservation` (over `preflight.rs::DescriptorAgreement`) | one MAX over the paired final descriptor chunk and two failure flags | agreed length fixes the final chunk and the positions of the two flags |
 
 Out of scope here: `topology.rs`'s constructor MIN/MAX, which agrees the process
-grid before any topology exists, and `pencil-fft`'s private copy of
-`agree_header`.
+grid before any topology exists, and `pencil-fft`'s private copies of
+`agree_header`, `agree_execution_descriptor_ref` (stack-chunked complemented-MAX),
+and `agree_execution_descriptor_and_preflight` (paired final chunk plus one
+preflight failure flag, governed by the same `pairedChunks_eq` and `tail_shape`
+lemmas below).
 
 This module knows nothing about MPI ranks, communicators, or Rust: a rank is any
 element of a nonempty finset.

@@ -10,7 +10,7 @@ use crate::{
     checked_partition::{CheckedPartition, CheckedPartitionMut},
     transpose::{
         CommunicationMode, PreparedExchange, TransposeError, TransposePlanCore, TransposeWorkspace,
-        TransposeWorkspaceRequirements, agree_execute_descriptor, agree_preflight, finish_in_place,
+        TransposeWorkspaceRequirements, agree_execute_descriptor_and_preflight, finish_in_place,
         pack_source, prepare_in_place, timed, timed_total, unpack_destination,
     },
 };
@@ -206,19 +206,16 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         T: Equivalence + Copy,
     {
         let communicator = self.core.source().topology().cartesian();
-        agree_execute_descriptor::<_, T, N, M>(
+        let prepared = agree_execute_descriptor_and_preflight::<_, T, _, N, M>(
             &self.core,
             communicator,
             source.extra_shape(),
             destination.extra_shape(),
             operation,
-        )?;
-
-        let prepared = agree_preflight(
-            communicator,
-            self.core
-                .prepare_execution(&source, &destination, workspace),
-            TransposeError::CollectivePreconditionFailed,
+            || {
+                self.core
+                    .prepare_execution(&source, &destination, workspace)
+            },
         )?;
         let extra_count = source.extra_shape().element_count();
         timed(timing.as_mut().map(|t| &mut t.pack), || {
@@ -262,17 +259,13 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         T: Equivalence + Copy,
     {
         let communicator = self.core.source().topology().cartesian();
-        agree_execute_descriptor::<_, T, N, M>(
+        let prepared = agree_execute_descriptor_and_preflight::<_, T, _, N, M>(
             &self.core,
             communicator,
             array.extra_shape(),
             array.extra_shape(),
             operation,
-        )?;
-        let prepared = agree_preflight(
-            communicator,
-            prepare_in_place(&self.core, array, workspace),
-            TransposeError::CollectivePreconditionFailed,
+            || prepare_in_place(&self.core, array, workspace),
         )?;
         let extra_count = array.extra_shape().element_count();
         timed(timing.as_mut().map(|t| &mut t.pack), || {

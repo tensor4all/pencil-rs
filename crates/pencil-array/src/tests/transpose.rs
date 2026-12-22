@@ -1008,3 +1008,250 @@ fn checked_count_and_partition_count_boundaries() {
         assert_eq!(checked_partition_count(0, 0, 0, mode), Ok(0));
     }
 }
+
+#[test]
+fn copy_2d_oblivious_recursive_extents_match_reference() {
+    // Extents > 16 on all three axes force recursive divide-and-conquer
+    // splits across all 3D payload paths and all 3D self-region between paths.
+    let perms = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let local_ranges = [3..23, 5..24, 2..20];
+    let region = [5..22, 6..23, 3..20]; // extents [17, 17, 17] (> RECURSION_BASE=16)
+    let local_shape_logical = [20usize, 19, 18];
+    let local_len: usize = local_shape_logical.iter().product();
+    let region_len = region_spatial_len(&region).unwrap();
+
+    let make_layout = |perm_axes: [usize; 3]| {
+        let permutation = AxisPermutation::new(perm_axes).unwrap();
+        let shape_memory = permutation.permute(local_shape_logical);
+        (permutation, shape_memory)
+    };
+
+    for src_perm_axes in perms {
+        let (src_perm, src_mem) = make_layout(src_perm_axes);
+        let src_layout = LocalLayout {
+            local_ranges: &local_ranges,
+            shape_memory: src_mem,
+            permutation: &src_perm,
+            local_len,
+        };
+        let src_walk = region_walk(&src_layout, &region).unwrap();
+        let mut src_storage = vec![0usize; local_len];
+        for i0 in 0..local_shape_logical[0] {
+            for i1 in 0..local_shape_logical[1] {
+                for i2 in 0..local_shape_logical[2] {
+                    let mem = src_perm.permute([i0, i1, i2]);
+                    let off = column_major_offset(&src_mem, &mem).unwrap();
+                    src_storage[off] = i0 * 10_000 + i1 * 100 + i2 + 1;
+                }
+            }
+        }
+
+        // Pack into payload and compare every element against column-major region index.
+        let mut payload = vec![0usize; region_len];
+        copy_region_payload::<usize, 3, true>(&src_walk, &src_storage, &mut payload);
+        for (linear, &got) in payload.iter().enumerate() {
+            let g = column_major_region_index(&region, linear);
+            let l = [
+                g[0] - local_ranges[0].start,
+                g[1] - local_ranges[1].start,
+                g[2] - local_ranges[2].start,
+            ];
+            let expected = l[0] * 10_000 + l[1] * 100 + l[2] + 1;
+            assert_eq!(got, expected, "pack mismatch for perm {src_perm_axes:?}");
+        }
+
+        // Unpack into every destination permutation and compare copy_region_between too.
+        for dst_perm_axes in perms {
+            let (dst_perm, dst_mem) = make_layout(dst_perm_axes);
+            let dst_layout = LocalLayout {
+                local_ranges: &local_ranges,
+                shape_memory: dst_mem,
+                permutation: &dst_perm,
+                local_len,
+            };
+            let dst_walk = region_walk(&dst_layout, &region).unwrap();
+            let mut unpacked = vec![usize::MAX; local_len];
+            copy_region_payload::<usize, 3, false>(&dst_walk, &payload, &mut unpacked);
+            let mut direct = vec![usize::MAX; local_len];
+            copy_region_between(&src_walk, &dst_walk, &src_storage, &mut direct);
+            assert_eq!(
+                unpacked, direct,
+                "unpack vs between mismatch for {src_perm_axes:?} -> {dst_perm_axes:?}"
+            );
+            for linear in 0..region_len {
+                let g = column_major_region_index(&region, linear);
+                let l = [
+                    g[0] - local_ranges[0].start,
+                    g[1] - local_ranges[1].start,
+                    g[2] - local_ranges[2].start,
+                ];
+                let mem = dst_perm.permute(l);
+                let off = column_major_offset(&dst_mem, &mem).unwrap();
+                assert_eq!(direct[off], l[0] * 10_000 + l[1] * 100 + l[2] + 1);
+            }
+        }
+    }
+
+    // Extent-1 axis causing two unit strides hits the contiguous copy_run guard.
+    let thin_ranges = [0..1, 0..19, 0..18];
+    let thin_shape = [1usize, 19, 18];
+    let thin_len = 19 * 18;
+    let (p0, m0) = (
+        AxisPermutation::new([0, 1, 2]).unwrap(),
+        AxisPermutation::new([0, 1, 2]).unwrap().permute(thin_shape),
+    );
+    let (p1, m1) = (
+        AxisPermutation::new([0, 2, 1]).unwrap(),
+        AxisPermutation::new([0, 2, 1]).unwrap().permute(thin_shape),
+    );
+    let w0 = region_walk(
+        &LocalLayout {
+            local_ranges: &thin_ranges,
+            shape_memory: m0,
+            permutation: &p0,
+            local_len: thin_len,
+        },
+        &thin_ranges,
+    )
+    .unwrap();
+    let w1 = region_walk(
+        &LocalLayout {
+            local_ranges: &thin_ranges,
+            shape_memory: m1,
+            permutation: &p1,
+            local_len: thin_len,
+        },
+        &thin_ranges,
+    )
+    .unwrap();
+    assert_eq!(w0.run_stride, 1);
+    assert_eq!(w1.run_stride, 1);
+    let mut src_thin = vec![0usize; thin_len];
+    for y in 0..19 {
+        for z in 0..18 {
+            let mem = p0.permute([0, y, z]);
+            let off = column_major_offset(&m0, &mem).unwrap();
+            src_thin[off] = y * 100 + z + 1;
+        }
+    }
+    let mut dst_thin = vec![0usize; thin_len];
+    copy_region_between(&w0, &w1, &src_thin, &mut dst_thin);
+    for y in 0..19 {
+        for z in 0..18 {
+            let mem = p1.permute([0, y, z]);
+            let off = column_major_offset(&m1, &mem).unwrap();
+            assert_eq!(dst_thin[off], y * 100 + z + 1);
+        }
+    }
+}
+
+#[test]
+fn distributed_oblivious_copies_use_copy_not_clone_from() {
+    #[derive(Copy, Debug, PartialEq, Eq)]
+    struct PanicOnCloneFrom(usize);
+
+    #[allow(clippy::non_canonical_clone_impl)]
+    impl Clone for PanicOnCloneFrom {
+        fn clone(&self) -> Self {
+            *self
+        }
+
+        fn clone_from(&mut self, _source: &Self) {
+            panic!("distributed copy must not invoke Clone::clone_from");
+        }
+    }
+
+    let shape = [17usize, 17, 17];
+    let ranges = [0..17, 0..17, 0..17];
+    let len = 17 * 17 * 17;
+    let p_src = AxisPermutation::new([1, 0, 2]).unwrap();
+    let p_dst = AxisPermutation::new([0, 2, 1]).unwrap();
+    let m_src = p_src.permute(shape);
+    let m_dst = p_dst.permute(shape);
+    let w_src = region_walk(
+        &LocalLayout {
+            local_ranges: &ranges,
+            shape_memory: m_src,
+            permutation: &p_src,
+            local_len: len,
+        },
+        &ranges,
+    )
+    .unwrap();
+    let w_dst = region_walk(
+        &LocalLayout {
+            local_ranges: &ranges,
+            shape_memory: m_dst,
+            permutation: &p_dst,
+            local_len: len,
+        },
+        &ranges,
+    )
+    .unwrap();
+    assert!(w_src.run_stride > 1 && w_src.stride[1] == 1);
+    assert_eq!(w_dst.run_stride, 1);
+
+    let src: Vec<PanicOnCloneFrom> = (0..len).map(PanicOnCloneFrom).collect();
+    let mut payload = vec![PanicOnCloneFrom(usize::MAX); len];
+    let mut roundtrip = vec![PanicOnCloneFrom(usize::MAX); len];
+    let mut unpacked = vec![PanicOnCloneFrom(usize::MAX); len];
+    let mut direct = vec![PanicOnCloneFrom(usize::MAX); len];
+
+    // Exercises recursive pack (`w_src`), recursive unpack (`w_src`),
+    // contiguous unpack (`w_dst`), and recursive self-copy (`w_src -> w_dst`).
+    copy_region_payload::<_, 3, true>(&w_src, &src, &mut payload);
+    copy_region_payload::<_, 3, false>(&w_src, &payload, &mut roundtrip);
+    assert_eq!(roundtrip, src);
+    copy_region_payload::<_, 3, false>(&w_dst, &payload, &mut unpacked);
+    copy_region_between(&w_src, &w_dst, &src, &mut direct);
+    assert_eq!(direct, unpacked);
+}
+
+#[test]
+fn exchange_counts_reset_invalidates_cached_key() {
+    let mut counts = ExchangeCounts::default();
+    let peers = count_test_peers(&[(2, 0), (3, 2)]);
+    prepare_exchange_counts(&peers, 2, 2, CommunicationMode::AllToAllv, &mut counts).unwrap();
+    let prior_send = counts.send_counts.clone();
+    let prior_receive = counts.receive_counts.clone();
+    let cached_key = ValidatedExchangeKey {
+        extra_count: 2,
+        source_len: 10,
+        destination_len: 10,
+        requirements: TransposeWorkspaceRequirements {
+            send_len: 10,
+            receive_len: 10,
+        },
+    };
+    counts.validated = Some(cached_key);
+
+    // Pre-reset failure (overflow in workspace_requirements_for_peers) leaves prior
+    // counts and validated key intact.
+    assert!(
+        prepare_exchange_counts(
+            &peers,
+            usize::MAX,
+            2,
+            CommunicationMode::AllToAllv,
+            &mut counts,
+        )
+        .is_err()
+    );
+    assert_eq!(counts.validated, Some(cached_key));
+    assert_eq!(counts.send_counts, prior_send);
+    assert_eq!(counts.receive_counts, prior_receive);
+
+    // Post-reset failure (peer coordinate 1 >= coordinate_extent 1) must clear
+    // `validated` automatically without requiring a manual reset.
+    assert!(
+        prepare_exchange_counts(&peers, 2, 1, CommunicationMode::AllToAllv, &mut counts,).is_err()
+    );
+    assert_eq!(counts.validated, None);
+}

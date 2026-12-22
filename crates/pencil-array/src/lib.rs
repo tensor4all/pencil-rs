@@ -334,6 +334,9 @@ mod spatial_remap;
 mod spatial_remap_kernel;
 mod topology;
 mod transpose;
+// `local_transpose_offsets` is kept in this Aeneas-extracted kernel as the
+// reference oracle verified by `local_transpose::tests`.
+#[cfg_attr(not(test), allow(dead_code))]
 mod transpose_kernel;
 mod view;
 

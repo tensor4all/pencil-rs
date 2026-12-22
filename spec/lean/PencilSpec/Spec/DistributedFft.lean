@@ -388,8 +388,9 @@ def OwnershipContract (run : Run) (x : Member α) (ws : Workspace) : Prop :=
 
 /-- The same-type carrier stores its current payload in `dst`; `src` is an
 immutable out-of-place input. Plan identity is fixed by the run parameter.
-`descriptorReady = false` is any failure of `begin_run`'s `agree_execution_descriptor_ref`:
-a header or descriptor-word mismatch, or a failed readiness agreement. It is agreed, so every
+`descriptorReady = false` is any failure of `begin_run`'s execution descriptor
+agreement (`agree_execution_descriptor_and_preflight`: a plan-header or
+chunked complemented-MAX descriptor-word mismatch). It is agreed, so every
 rank reports `otherPreflight` before the run options and the resource checks.
 In-place execution of other plans does not typecheck, so that gate comes first. -/
 def resourceError (run : Run) (sameType : Bool) (x : Member α) (ws : Workspace)
@@ -420,7 +421,7 @@ inductive StandaloneOutcome (n : ℕ) where
 def Completed (run : Run) (before : Member α) (expected : α) : Member α :=
   { before with dst := expected, carrier := if run.inPlace then .active run.dir.flip else before.carrier }
 
-/-- A failed descriptor re-agreement may preempt every resource check except the
+/-- A failed descriptor agreement may preempt every resource check except the
 static in-place gate (`resource_structural_subsumed` covers a structural error).
 Ordinary stage failure permits partial output. Only an overlap panic
 invalidates the workspace. `ipPanic` describes the local unwind only, not an
@@ -939,7 +940,8 @@ def FailedMember (run : Run) (kind : Execution) (expected : α) (index : ℕ)
 /-- A member fails before its transaction starts, in place or out of place,
 with its own preflight error and the member and workspace unchanged. In a
 `Prepared` batch that error is `otherPreflight` (`prepared_member_preflightErr`),
-as for a failed descriptor re-agreement in Rust's inner `begin_run`. -/
+retained as a conservative Spec over-approximation (Rust's allocation-free inner
+`begin_run` never fails descriptor re-agreement once collection entry succeeds). -/
 def PreTransactionFailure (run : Run) (kind : Execution) (expected : α) (index : ℕ)
     (x y : Member α) (ws next : Workspace) (error : CollectionError) : Prop :=
   ∃ e, error = .member index e ∧ RunContract run kind expected (.preflightErr e) x y ws next
