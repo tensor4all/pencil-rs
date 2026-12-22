@@ -527,10 +527,12 @@ fn clipped_strips_preserve_neighbors_batches_and_skipped_slots() {
                         }
                     }
                     let peers = std::slice::from_ref(&peer);
+                    let identity = [0, 1, 2];
                     pack_source_regions_skipping(
                         peers,
                         skip,
                         &layout,
+                        &identity,
                         &source,
                         &mut packed,
                         payload_len,
@@ -540,6 +542,7 @@ fn clipped_strips_preserve_neighbors_batches_and_skipped_slots() {
                         peers,
                         skip,
                         &layout,
+                        &identity,
                         &mut storage,
                         &received,
                         batch,
@@ -1212,6 +1215,45 @@ fn distributed_oblivious_copies_use_copy_not_clone_from() {
     copy_region_payload::<_, 3, false>(&w_dst, &payload, &mut unpacked);
     copy_region_between(&w_src, &w_dst, &src, &mut direct);
     assert_eq!(direct, unpacked);
+
+    // Also cover the (1, 2) and (2, 1) 3D oblivious `copy_region_between`
+    // pairs where neither source nor destination is unit-stride along axis 0.
+    let p_y = AxisPermutation::new([1, 2, 0]).unwrap();
+    let p_z = AxisPermutation::new([2, 0, 1]).unwrap();
+    let m_y = p_y.permute(shape);
+    let m_z = p_z.permute(shape);
+    let w_y = region_walk(
+        &LocalLayout {
+            local_ranges: &ranges,
+            shape_memory: m_y,
+            permutation: &p_y,
+            local_len: len,
+        },
+        &ranges,
+    )
+    .unwrap();
+    let w_z = region_walk(
+        &LocalLayout {
+            local_ranges: &ranges,
+            shape_memory: m_z,
+            permutation: &p_z,
+            local_len: len,
+        },
+        &ranges,
+    )
+    .unwrap();
+    assert!(w_y.run_stride > 1 && w_y.stride[1] == 1);
+    assert!(w_z.run_stride > 1 && w_z.stride[2] == 1);
+
+    let mut direct_yz = vec![PanicOnCloneFrom(usize::MAX); len];
+    let mut direct_zy = vec![PanicOnCloneFrom(usize::MAX); len];
+    copy_region_between(&w_y, &w_z, &src, &mut direct_yz);
+    copy_region_payload::<_, 3, true>(&w_y, &src, &mut payload);
+    copy_region_payload::<_, 3, false>(&w_z, &payload, &mut unpacked);
+    assert_eq!(direct_yz, unpacked);
+
+    copy_region_between(&w_z, &w_y, &direct_yz, &mut direct_zy);
+    assert_eq!(direct_zy, src);
 }
 
 #[test]
@@ -1254,4 +1296,62 @@ fn exchange_counts_reset_invalidates_cached_key() {
         prepare_exchange_counts(&peers, 2, 1, CommunicationMode::AllToAllv, &mut counts,).is_err()
     );
     assert_eq!(counts.validated, None);
+}
+
+#[test]
+fn permuted_wire_order_matches_logical_transfer_across_all_3d_pairs() {
+    let perms = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let src_ranges = [2..9, 1..7, 3..11];
+    let dst_ranges = [0..8, 1..9, 2..10];
+    let region = [3..8, 2..6, 4..9];
+    let src_shape = [7, 6, 8];
+    let dst_shape = [8, 8, 8];
+    let src_len = 7 * 6 * 8;
+    let dst_len = 8 * 8 * 8;
+    let payload_len = 5 * 4 * 5;
+    let src_data: Vec<usize> = (1..=src_len).collect();
+
+    for sp in perms {
+        let p_src = AxisPermutation::new(sp).unwrap();
+        let src_layout = LocalLayout {
+            local_ranges: &src_ranges,
+            shape_memory: p_src.permute(src_shape),
+            permutation: &p_src,
+            local_len: src_len,
+        };
+        let w_src_logical = region_walk(&src_layout, &region).unwrap();
+        for dp in perms {
+            let p_dst = AxisPermutation::new(dp).unwrap();
+            let dst_layout = LocalLayout {
+                local_ranges: &dst_ranges,
+                shape_memory: p_dst.permute(dst_shape),
+                permutation: &p_dst,
+                local_len: dst_len,
+            };
+            let w_dst_logical = region_walk(&dst_layout, &region).unwrap();
+            let mut expected = vec![0usize; dst_len];
+            copy_region_between(&w_src_logical, &w_dst_logical, &src_data, &mut expected);
+
+            let wire_perm = choose_wire_permutation(&p_src, &p_dst);
+            let w_src = permuted_region_walk(&src_layout, &region, &wire_perm).unwrap();
+            let w_dst = permuted_region_walk(&dst_layout, &region, &wire_perm).unwrap();
+            // At least one endpoint must be contiguous (`run_stride == 1`) in wire order.
+            assert!(
+                w_src.run_stride == 1 || w_dst.run_stride == 1,
+                "expected contiguous pack or unpack for {sp:?} -> {dp:?}"
+            );
+            let mut payload = vec![usize::MAX; payload_len];
+            let mut actual = vec![0usize; dst_len];
+            copy_region_payload::<_, 3, true>(&w_src, &src_data, &mut payload);
+            copy_region_payload::<_, 3, false>(&w_dst, &payload, &mut actual);
+            assert_eq!(actual, expected, "mismatch for {sp:?} -> {dp:?}");
+        }
+    }
 }

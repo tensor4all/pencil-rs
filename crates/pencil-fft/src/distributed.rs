@@ -608,23 +608,43 @@ fn record_fft_timing<const N: usize>(
     }
 }
 
+enum TransitionTarget<'a, T, const N: usize, const M: usize> {
+    InPlace(&'a mut ManyPencilArray<T, N, M>),
+    Views(
+        pencil_array::PencilArrayView<'a, T, N, M>,
+        pencil_array::PencilArrayViewMut<'a, T, N, M>,
+    ),
+}
+
 fn execute_transition_timed<T: Equivalence + Copy + Clone, const N: usize, const M: usize>(
     transition: &Transition<N, M>,
-    intermediate: &mut ManyPencilArray<T, N, M>,
+    target: TransitionTarget<'_, T, N, M>,
     workspace: &mut TransposeWorkspace<T>,
     mut report: Option<&mut TransformTiming<N>>,
     stage_index: usize,
 ) -> Result<(), FftError> {
     let started = report.as_ref().map(|_| Instant::now());
-    let result = match transition {
-        Transition::Identity => Ok(None),
-        Transition::Local(plan) => {
+    let timed = report.is_some();
+    let result = match (transition, target) {
+        (Transition::Identity, TransitionTarget::InPlace(_)) => Ok(None),
+        (Transition::Identity, TransitionTarget::Views(source, mut destination)) => {
+            destination
+                .as_mut_slice()
+                .copy_from_slice(source.as_slice());
+            Ok(None)
+        }
+        (Transition::Local(plan), TransitionTarget::InPlace(intermediate)) => {
             plan.execute_in_place_with_transpose_workspace(intermediate, workspace)
                 .expect("local transition was preflighted");
             Ok(None)
         }
-        Transition::AllToAllv(plan) => {
-            if report.is_some() {
+        (Transition::Local(plan), TransitionTarget::Views(source, destination)) => {
+            plan.execute_views(source, destination)
+                .expect("local transition was preflighted");
+            Ok(None)
+        }
+        (Transition::AllToAllv(plan), TransitionTarget::InPlace(intermediate)) => {
+            if timed {
                 plan.execute_in_place_with_timing(intermediate, workspace)
                     .map(Some)
                     .map_err(FftError::Transpose)
@@ -634,13 +654,35 @@ fn execute_transition_timed<T: Equivalence + Copy + Clone, const N: usize, const
                     .map_err(FftError::Transpose)
             }
         }
-        Transition::PointToPoint(plan) => {
-            if report.is_some() {
+        (Transition::AllToAllv(plan), TransitionTarget::Views(source, destination)) => {
+            if timed {
+                plan.execute_views_with_timing(source, destination, workspace)
+                    .map(Some)
+                    .map_err(FftError::Transpose)
+            } else {
+                plan.execute_views(source, destination, workspace)
+                    .map(|_| None)
+                    .map_err(FftError::Transpose)
+            }
+        }
+        (Transition::PointToPoint(plan), TransitionTarget::InPlace(intermediate)) => {
+            if timed {
                 plan.execute_in_place_with_timing(intermediate, workspace)
                     .map(Some)
                     .map_err(FftError::Transpose)
             } else {
                 plan.execute_in_place(intermediate, workspace)
+                    .map(|_| None)
+                    .map_err(FftError::Transpose)
+            }
+        }
+        (Transition::PointToPoint(plan), TransitionTarget::Views(source, destination)) => {
+            if timed {
+                plan.execute_views_with_timing(source, destination, workspace)
+                    .map(Some)
+                    .map_err(FftError::Transpose)
+            } else {
+                plan.execute_views(source, destination, workspace)
                     .map(|_| None)
                     .map_err(FftError::Transpose)
             }

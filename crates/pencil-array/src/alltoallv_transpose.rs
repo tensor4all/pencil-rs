@@ -10,8 +10,8 @@ use crate::{
     checked_partition::{CheckedPartition, CheckedPartitionMut},
     transpose::{
         CommunicationMode, PreparedExchange, TransposeError, TransposePlanCore, TransposeWorkspace,
-        TransposeWorkspaceRequirements, agree_execute_descriptor_and_preflight, finish_in_place,
-        pack_source, prepare_in_place, timed, timed_total, unpack_destination,
+        TransposeWorkspaceRequirements, agree_execute_descriptor_and_preflight, copy_self_region,
+        finish_in_place, pack_source, prepare_in_place, timed, timed_total, unpack_destination,
     },
 };
 
@@ -218,11 +218,11 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
             },
         )?;
         let extra_count = source.extra_shape().element_count();
+        let self_peer = self.core.self_peer();
         timed(timing.as_mut().map(|t| &mut t.pack), || {
             pack_source(
-                self.core.peers(),
-                None,
-                self.core.source().as_ref(),
+                &self.core,
+                Some(self_peer.peer_coordinate),
                 source.as_slice(),
                 &mut workspace.send_buffer[..prepared.requirements.send_len],
                 prepared.requirements.send_len,
@@ -232,13 +232,22 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         timed(timing.as_mut().map(|t| &mut t.collective_wait), || {
             execute_exchange(&self.core, &prepared, workspace);
         });
+        // Out-of-place self-peer copies bypass MPI Alltoallv and are timed
+        // together with destination unpacking.
         timed(timing.as_mut().map(|t| &mut t.unpack), || {
             unpack_destination(
-                self.core.peers(),
-                None,
-                self.core.destination().as_ref(),
+                &self.core,
+                Some(self_peer.peer_coordinate),
                 destination.as_mut_slice(),
                 &workspace.receive_buffer[..prepared.requirements.receive_len],
+                extra_count,
+            );
+            copy_self_region(
+                self_peer,
+                self.core.source().as_ref(),
+                source.as_slice(),
+                self.core.destination().as_ref(),
+                destination.as_mut_slice(),
                 extra_count,
             );
         });
@@ -273,9 +282,8 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
                 .active_view()
                 .expect("collective in-place preflight validated the active source");
             pack_source(
-                self.core.peers(),
+                &self.core,
                 None,
-                self.core.source().as_ref(),
                 source.as_slice(),
                 &mut workspace.send_buffer[..prepared.exchange.requirements.send_len],
                 prepared.exchange.requirements.send_len,
@@ -285,6 +293,8 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         timed(timing.as_mut().map(|t| &mut t.collective_wait), || {
             execute_exchange(&self.core, &prepared.exchange, workspace);
         });
+        // In-place self-peer payloads are unpacked from the send buffer inside
+        // `finish_in_place` and timed together with destination unpacking.
         timed(timing.as_mut().map(|t| &mut t.unpack), || {
             finish_in_place(
                 &self.core,

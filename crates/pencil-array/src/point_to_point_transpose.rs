@@ -198,9 +198,8 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
             extra_count,
         );
         unpack_destination(
-            self.core.peers(),
+            &self.core,
             Some(self_peer.peer_coordinate),
-            self.core.destination().as_ref(),
             destination,
             receive_buffer,
             extra_count,
@@ -278,9 +277,8 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
             &agreement,
             |prepared, send_buffer| {
                 pack_source(
-                    self.core.peers(),
+                    &self.core,
                     Some(self.core.self_peer().peer_coordinate),
-                    self.core.source().as_ref(),
                     source.as_slice(),
                     send_buffer,
                     prepared.requirements.send_len,
@@ -341,9 +339,8 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
                     .begin_in_place_write()
                     .expect("in-place callback preflight validated active state");
                 pack_source(
-                    self.core.peers(),
+                    &self.core,
                     None,
-                    self.core.source().as_ref(),
                     guard.storage_mut(),
                     send_buffer,
                     prepared.requirements.send_len,
@@ -767,9 +764,8 @@ where
         TransposeError::PreparationFailed,
         |prepared, send_buffer| {
             pack_source(
-                plan.peers(),
+                plan,
                 skip_self_pack.then_some(plan.self_peer().peer_coordinate),
-                plan.source().as_ref(),
                 source_storage,
                 send_buffer,
                 prepared.requirements.send_len,

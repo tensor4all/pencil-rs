@@ -1089,16 +1089,22 @@ fn pack_payload<T: Copy, const N: usize, const M: usize>(
     source: &[T],
 ) {
     let extra_count = plan.extra_shape.element_count();
+    let src_local_len = plan.source.local_len();
     for peer in 0..plan.request_receive_counts.len() {
         let request_start = prepared_count(plan.request_receive_displacements[peer]);
         let request_count = prepared_count(plan.request_receive_counts[peer]);
+        if request_count == 0 {
+            continue;
+        }
         let payload_start = prepared_count(plan.payload.send_displacements[peer]);
+        let offsets = &plan.source_offsets[request_start..request_start + request_count];
         for extra in 0..extra_count {
-            let source_extra = extra * plan.source.local_len();
+            let source_extra = extra * src_local_len;
+            let src_block = &source[source_extra..source_extra + src_local_len];
             let payload_extra = payload_start + extra * request_count;
-            for index in 0..request_count {
-                plan.send_buffer[payload_extra + index] =
-                    source[source_extra + plan.source_offsets[request_start + index]];
+            let dst_block = &mut plan.send_buffer[payload_extra..payload_extra + request_count];
+            for (dst, &offset) in dst_block.iter_mut().zip(offsets) {
+                *dst = src_block[offset];
             }
         }
     }
@@ -1109,16 +1115,22 @@ fn unpack_payload<T: Copy, const N: usize, const M: usize>(
     destination: &mut [T],
 ) {
     let extra_count = plan.extra_shape.element_count();
+    let dst_local_len = plan.destination.local_len();
     for peer in 0..plan.request_send_counts.len() {
         let request_start = prepared_count(plan.request_send_displacements[peer]);
         let request_count = prepared_count(plan.request_send_counts[peer]);
+        if request_count == 0 {
+            continue;
+        }
         let payload_start = prepared_count(plan.payload.receive_displacements[peer]);
+        let offsets = &plan.destination_offsets[request_start..request_start + request_count];
         for extra in 0..extra_count {
-            let destination_extra = extra * plan.destination.local_len();
+            let destination_extra = extra * dst_local_len;
+            let dst_block = &mut destination[destination_extra..destination_extra + dst_local_len];
             let payload_extra = payload_start + extra * request_count;
-            for index in 0..request_count {
-                destination[destination_extra + plan.destination_offsets[request_start + index]] =
-                    plan.receive_buffer[payload_extra + index];
+            let src_block = &plan.receive_buffer[payload_extra..payload_extra + request_count];
+            for (&src, &offset) in src_block.iter().zip(offsets) {
+                dst_block[offset] = src;
             }
         }
     }

@@ -69,7 +69,8 @@ theorem sumComponentResolve_forced (a b : FloatSumVal) (nan posInf negInf : Bool
     sumComponentResolve a nan posInf negInf = sumComponentResolve b nan posInf negInf := by
   cases nan <;> cases posInf <;> cases negInf <;> simp_all [forced, sumComponentResolve]
 
-/-- The flags a rank computes from its local values (`values_nonfinite_flags`). -/
+/-- The flags a rank computes from its local values (`values_nonfinite_flags` and
+`SumAccumulator` / `FloatSumAcc::record_nonfinite_slow`). -/
 def localFlags {α : Type} (flagOf : α → NonFiniteFlags) (xs : List α) : NonFiniteFlags :=
   fun i => xs.any fun v => flagOf v i
 
