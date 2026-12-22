@@ -686,6 +686,200 @@ fn run_mapped_reduction_tests<C: CommunicatorCollectives>(
             && c_many_calls.get() == local_input_count,
     );
 
+    // Finite-cancellation inputs near MAX must not manufacture NaN/Inf via
+    // multi-lane intermediate overflow, and every sum API (global sum, sum_by,
+    // zip_sum_by, sum_many_by with 1 and 5 inputs, SupportedScalar::local_sum)
+    // must agree regardless of spatial block length (e.g. spatial=1, extra=8).
+    {
+        let _ = size;
+        let active_len_for = |pattern_len: usize| {
+            let tiny_pencil =
+                Pencil::new(Arc::clone(topology), *topology.process_grid(), [0, 1]).unwrap();
+            let extra = ExtraShape::new([pattern_len]).unwrap();
+            (tiny_pencil, extra)
+        };
+        let check_f64_pattern = |pattern: &[f64], expected: f64| {
+            let (tiny_pencil, extra) = active_len_for(pattern.len());
+            let mut arr =
+                PencilArray::from_elem(Arc::clone(&tiny_pencil), extra.clone(), 0.0_f64).unwrap();
+            if rank == 0 {
+                arr.as_mut_slice().copy_from_slice(pattern);
+            }
+            let s_global = global_sum(&arr.view()).unwrap();
+            let s_by = sum_by(&arr.view(), |x| *x).unwrap();
+            let s_zip = pencil_array::zip_sum_by(&arr.view(), &arr.view(), |x, _| *x).unwrap();
+            let s_many1 = sum_many_by(cart, &[arr.view()], |xs| *xs[0]).unwrap();
+            let s_many5 = sum_many_by(
+                cart,
+                &[arr.view(), arr.view(), arr.view(), arr.view(), arr.view()],
+                |xs| *xs[0],
+            )
+            .unwrap();
+            let s_local = pencil_array::SupportedScalar::local_sum(arr.as_slice()).unwrap();
+            check_all(
+                communicator,
+                s_global == expected
+                    && s_by == expected
+                    && s_zip == expected
+                    && s_many1 == expected
+                    && s_many5 == expected
+                    && (rank != 0 || s_local == expected),
+            );
+        };
+        let m64 = f64::MAX;
+        check_f64_pattern(&[m64, -m64, 0.0, 0.0, m64, -m64, 0.0, 0.0], 0.0);
+        check_f64_pattern(&[m64, 0.0, -m64, -m64], -m64);
+        check_f64_pattern(&[m64, -m64, 0.0, 0.0, m64], m64);
+        // Non-associative finite pattern across spatial=1, extra=8 verifies
+        // bit-identical grouping across every sum API and arity.
+        check_f64_pattern(&[1.0e16, 1.0, 0.5, 0.25, -1.0e16, 1.0, 0.5, 0.25], 3.5);
+
+        let check_f32_pattern = |pattern: &[f32], expected: f32| {
+            let (tiny_pencil, extra) = active_len_for(pattern.len());
+            let mut arr =
+                PencilArray::from_elem(Arc::clone(&tiny_pencil), extra.clone(), 0.0_f32).unwrap();
+            if rank == 0 {
+                arr.as_mut_slice().copy_from_slice(pattern);
+            }
+            let s_global = global_sum(&arr.view()).unwrap();
+            let s_by = sum_by(&arr.view(), |x| *x).unwrap();
+            let s_zip = pencil_array::zip_sum_by(&arr.view(), &arr.view(), |x, _| *x).unwrap();
+            let s_many1 = sum_many_by(cart, &[arr.view()], |xs| *xs[0]).unwrap();
+            let s_many5 = sum_many_by(
+                cart,
+                &[arr.view(), arr.view(), arr.view(), arr.view(), arr.view()],
+                |xs| *xs[0],
+            )
+            .unwrap();
+            let s_local = pencil_array::SupportedScalar::local_sum(arr.as_slice()).unwrap();
+            check_all(
+                communicator,
+                s_global == expected
+                    && s_by == expected
+                    && s_zip == expected
+                    && s_many1 == expected
+                    && s_many5 == expected
+                    && (rank != 0 || s_local == expected),
+            );
+        };
+        let m32 = f32::MAX;
+        check_f32_pattern(&[m32, -m32, 0.0, 0.0, m32, -m32, 0.0, 0.0], 0.0);
+        check_f32_pattern(&[m32, 0.0, -m32, -m32], -m32);
+        check_f32_pattern(&[m32, -m32, 0.0, 0.0, m32], m32);
+
+        let check_c64_pattern = |pattern: &[Complex64], expected: Complex64| {
+            let (tiny_pencil, extra) = active_len_for(pattern.len());
+            let mut arr = PencilArray::from_elem(
+                Arc::clone(&tiny_pencil),
+                extra.clone(),
+                Complex64::new(0.0, 0.0),
+            )
+            .unwrap();
+            if rank == 0 {
+                arr.as_mut_slice().copy_from_slice(pattern);
+            }
+            let s_global = global_sum(&arr.view()).unwrap();
+            let s_by = sum_by(&arr.view(), |x| *x).unwrap();
+            let s_zip = pencil_array::zip_sum_by(&arr.view(), &arr.view(), |x, _| *x).unwrap();
+            let s_many1 = sum_many_by(cart, &[arr.view()], |xs| *xs[0]).unwrap();
+            let s_many5 = sum_many_by(
+                cart,
+                &[arr.view(), arr.view(), arr.view(), arr.view(), arr.view()],
+                |xs| *xs[0],
+            )
+            .unwrap();
+            let s_local = pencil_array::SupportedScalar::local_sum(arr.as_slice()).unwrap();
+            check_all(
+                communicator,
+                s_global == expected
+                    && s_by == expected
+                    && s_zip == expected
+                    && s_many1 == expected
+                    && s_many5 == expected
+                    && (rank != 0 || s_local == expected),
+            );
+        };
+        check_c64_pattern(
+            &[
+                Complex64::new(m64, m64),
+                Complex64::new(-m64, 0.0),
+                Complex64::new(0.0, -m64),
+                Complex64::new(0.0, -m64),
+                Complex64::new(m64, m64),
+                Complex64::new(-m64, 0.0),
+                Complex64::new(0.0, 0.0),
+                Complex64::new(0.0, 0.0),
+            ],
+            Complex64::new(0.0, 0.0),
+        );
+        check_c64_pattern(
+            &[
+                Complex64::new(m64, m64),
+                Complex64::new(0.0, -m64),
+                Complex64::new(-m64, 0.0),
+                Complex64::new(-m64, 0.0),
+                Complex64::new(0.0, m64),
+            ],
+            Complex64::new(-m64, m64),
+        );
+
+        let check_c32_pattern = |pattern: &[Complex32], expected: Complex32| {
+            let (tiny_pencil, extra) = active_len_for(pattern.len());
+            let mut arr = PencilArray::from_elem(
+                Arc::clone(&tiny_pencil),
+                extra.clone(),
+                Complex32::new(0.0, 0.0),
+            )
+            .unwrap();
+            if rank == 0 {
+                arr.as_mut_slice().copy_from_slice(pattern);
+            }
+            let s_global = global_sum(&arr.view()).unwrap();
+            let s_by = sum_by(&arr.view(), |x| *x).unwrap();
+            let s_zip = pencil_array::zip_sum_by(&arr.view(), &arr.view(), |x, _| *x).unwrap();
+            let s_many1 = sum_many_by(cart, &[arr.view()], |xs| *xs[0]).unwrap();
+            let s_many5 = sum_many_by(
+                cart,
+                &[arr.view(), arr.view(), arr.view(), arr.view(), arr.view()],
+                |xs| *xs[0],
+            )
+            .unwrap();
+            let s_local = pencil_array::SupportedScalar::local_sum(arr.as_slice()).unwrap();
+            check_all(
+                communicator,
+                s_global == expected
+                    && s_by == expected
+                    && s_zip == expected
+                    && s_many1 == expected
+                    && s_many5 == expected
+                    && (rank != 0 || s_local == expected),
+            );
+        };
+        check_c32_pattern(
+            &[
+                Complex32::new(m32, m32),
+                Complex32::new(-m32, 0.0),
+                Complex32::new(0.0, -m32),
+                Complex32::new(0.0, -m32),
+                Complex32::new(m32, m32),
+                Complex32::new(-m32, 0.0),
+                Complex32::new(0.0, 0.0),
+                Complex32::new(0.0, 0.0),
+            ],
+            Complex32::new(0.0, 0.0),
+        );
+        check_c32_pattern(
+            &[
+                Complex32::new(m32, m32),
+                Complex32::new(0.0, -m32),
+                Complex32::new(-m32, 0.0),
+                Complex32::new(-m32, 0.0),
+                Complex32::new(0.0, m32),
+            ],
+            Complex32::new(-m32, m32),
+        );
+    }
+
     // NaN wins over infinity in the norm policy.
     let calls = Cell::new(0usize);
     let result = norm_by(&array.view(), |_| {

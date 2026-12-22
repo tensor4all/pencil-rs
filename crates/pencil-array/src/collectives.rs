@@ -5,9 +5,9 @@
 //! communicator, layout, callback type, and correct MPI [`Equivalence`]
 //! implementations. A callback is local code: it must not call MPI or panic.
 //! Mapped reductions (`sum_by`, `norm_by`, `min_by`, `max_by`, and their
-//! `zip_*` and `*_many_by` forms) fold each callback result immediately instead
-//! of storing mapped values, so their extra storage does not grow with the local
-//! length. All fallible preparation is agreed collectively before the first
+//! `zip_*` and `*_many_by` forms) fold callback results with fixed-size
+//! O(1) accumulator state (buffering at most four mapped values per sum
+//! accumulator), so their extra storage does not grow with the local length. All fallible preparation is agreed collectively before the first
 //! callback, and the callback runs once per local output position, even after a
 //! checked integer sum has overflowed.
 //!
@@ -121,12 +121,14 @@ mod sealed {
     pub struct FloatSumAcc<T> {
         pub(super) lanes: [T; 4],
         pub(super) flags: [u32; 6],
+        pub(super) buf: [T; 4],
+        pub(super) len: usize,
     }
 
     #[derive(Debug)]
     pub struct ComplexSumAcc<T> {
-        pub(super) lanes: [T; 4],
-        pub(super) flags: [u32; 6],
+        pub(super) re: FloatSumAcc<T>,
+        pub(super) im: FloatSumAcc<T>,
     }
 
     pub trait Scalar: Sized {
@@ -410,50 +412,86 @@ macro_rules! impl_integer_scalar {
 
 macro_rules! impl_float_scalar {
     ($ty:ty, $norm:ty, $sum_component:ident) => {
-        impl sealed::SumAccumulator<$ty> for FloatSumAcc<$ty> {
+        impl FloatSumAcc<$ty> {
             #[inline]
-            fn new() -> Self {
-                Self {
-                    lanes: [0.0; 4],
-                    flags: [0; 6],
-                }
-            }
-            #[inline]
-            fn push(&mut self, value: $ty) {
+            fn record_nonfinite(&mut self, value: $ty) {
                 if !value.is_finite() {
                     // `|=` on 0/1 flags matches `merge_nonfinite_flags`'s max.
                     self.flags[0] |= u32::from(value.is_nan());
                     self.flags[1] |= u32::from(value.is_infinite() && value.is_sign_positive());
                     self.flags[2] |= u32::from(value.is_infinite() && value.is_sign_negative());
                 }
-                self.lanes[0] += value;
+            }
+
+            #[inline]
+            fn push4_aligned(&mut self, values: [$ty; 4]) {
+                let n0 = self.lanes[0] + values[0];
+                let n1 = self.lanes[1] + values[1];
+                let n2 = self.lanes[2] + values[2];
+                let n3 = self.lanes[3] + values[3];
+                // Keep the loop invariant that `(lanes[0] + lanes[1]) + (lanes[2] + lanes[3])`
+                // stays finite unless the true sequential prefix itself becomes non-finite.
+                // On any intermediate overflow or non-finite input, collapse the pre-step
+                // lanes and fold the four values sequentially so cancellation matches
+                // sequential summation without re-invoking any callback.
+                if ((n0 + n1) + (n2 + n3)).is_finite() {
+                    self.lanes = [n0, n1, n2, n3];
+                } else {
+                    self.push4_slow(values);
+                }
+            }
+
+            #[cold]
+            #[inline(never)]
+            fn push4_slow(&mut self, values: [$ty; 4]) {
+                let mut sum = (self.lanes[0] + self.lanes[1]) + (self.lanes[2] + self.lanes[3]);
+                for value in values {
+                    self.record_nonfinite(value);
+                    sum += value;
+                }
+                self.lanes = [sum, 0.0, 0.0, 0.0];
+            }
+        }
+
+        impl sealed::SumAccumulator<$ty> for FloatSumAcc<$ty> {
+            #[inline]
+            fn new() -> Self {
+                Self {
+                    lanes: [0.0; 4],
+                    flags: [0; 6],
+                    buf: [0.0; 4],
+                    len: 0,
+                }
+            }
+            #[inline]
+            fn push(&mut self, value: $ty) {
+                self.buf[self.len] = value;
+                self.len += 1;
+                if self.len == 4 {
+                    self.len = 0;
+                    self.push4_aligned(self.buf);
+                }
             }
             #[inline]
             fn push4(&mut self, values: [$ty; 4]) {
-                self.lanes[0] += values[0];
-                self.lanes[1] += values[1];
-                self.lanes[2] += values[2];
-                self.lanes[3] += values[3];
-                // In IEEE-754, if any lane value is NaN or +/-Inf, their sum
-                // cannot be finite; only inspect individual flags on that rare path.
-                let check = (values[0] + values[1]) + (values[2] + values[3]);
-                if !check.is_finite() {
+                if self.len == 0 {
+                    self.push4_aligned(values);
+                } else {
                     for value in values {
-                        if !value.is_finite() {
-                            self.flags[0] |= u32::from(value.is_nan());
-                            self.flags[1] |=
-                                u32::from(value.is_infinite() && value.is_sign_positive());
-                            self.flags[2] |=
-                                u32::from(value.is_infinite() && value.is_sign_negative());
-                        }
+                        self.push(value);
                     }
                 }
             }
             #[inline]
-            fn finish(self) -> (Result<$ty, CollectiveError>, [u32; 6]) {
+            fn finish(mut self) -> (Result<$ty, CollectiveError>, [u32; 6]) {
                 // Every lane starts at +0.0 and never becomes -0.0 under
                 // round-to-nearest-even, so combining them preserves +0.0 bits.
-                let sum = (self.lanes[0] + self.lanes[1]) + (self.lanes[2] + self.lanes[3]);
+                let mut sum = (self.lanes[0] + self.lanes[1]) + (self.lanes[2] + self.lanes[3]);
+                for index in 0..self.len {
+                    let value = self.buf[index];
+                    self.record_nonfinite(value);
+                    sum += value;
+                }
                 (Ok(sum), self.flags)
             }
         }
@@ -471,7 +509,15 @@ macro_rules! impl_float_scalar {
             }
 
             fn local_sum(values: &[Self]) -> Result<Self, CollectiveError> {
-                Ok(values.iter().copied().fold(0.0, |sum, value| sum + value))
+                let mut acc = <Self::SumAcc as sealed::SumAccumulator<Self>>::new();
+                let (chunks, remainder) = values.as_chunks::<4>();
+                for &chunk in chunks {
+                    sealed::SumAccumulator::push4(&mut acc, chunk);
+                }
+                for &value in remainder {
+                    sealed::SumAccumulator::push(&mut acc, value);
+                }
+                sealed::SumAccumulator::finish(acc).0
             }
 
             fn collective_sum<C: CommunicatorCollectives>(
@@ -564,45 +610,52 @@ macro_rules! impl_float_scalar {
 }
 
 macro_rules! impl_complex_scalar {
-    ($ty:ty, $norm:ty, $sum_component:ident, $flags:ident) => {
-        impl sealed::SumAccumulator<$ty> for ComplexSumAcc<$ty> {
+    ($ty:ty, $real:ty, $norm:ty, $sum_component:ident, $flags:ident) => {
+        impl sealed::SumAccumulator<$ty> for ComplexSumAcc<$real> {
             #[inline]
             fn new() -> Self {
                 Self {
-                    lanes: [<$ty>::new(0.0, 0.0); 4],
-                    flags: [0; 6],
+                    re: <FloatSumAcc<$real> as sealed::SumAccumulator<$real>>::new(),
+                    im: <FloatSumAcc<$real> as sealed::SumAccumulator<$real>>::new(),
                 }
             }
             #[inline]
             fn push(&mut self, value: $ty) {
-                if !value.re.is_finite() || !value.im.is_finite() {
-                    self.flags = merge_nonfinite_flags(self.flags, $flags(value));
-                }
-                self.lanes[0] += value;
+                sealed::SumAccumulator::push(&mut self.re, value.re);
+                sealed::SumAccumulator::push(&mut self.im, value.im);
             }
             #[inline]
             fn push4(&mut self, values: [$ty; 4]) {
-                self.lanes[0] += values[0];
-                self.lanes[1] += values[1];
-                self.lanes[2] += values[2];
-                self.lanes[3] += values[3];
-                let check = (values[0] + values[1]) + (values[2] + values[3]);
-                if !check.re.is_finite() || !check.im.is_finite() {
-                    for value in values {
-                        if !value.re.is_finite() || !value.im.is_finite() {
-                            self.flags = merge_nonfinite_flags(self.flags, $flags(value));
-                        }
-                    }
-                }
+                sealed::SumAccumulator::push4(
+                    &mut self.re,
+                    [values[0].re, values[1].re, values[2].re, values[3].re],
+                );
+                sealed::SumAccumulator::push4(
+                    &mut self.im,
+                    [values[0].im, values[1].im, values[2].im, values[3].im],
+                );
             }
             #[inline]
             fn finish(self) -> (Result<$ty, CollectiveError>, [u32; 6]) {
-                let sum = (self.lanes[0] + self.lanes[1]) + (self.lanes[2] + self.lanes[3]);
-                (Ok(sum), self.flags)
+                let (re, re_flags) = sealed::SumAccumulator::finish(self.re);
+                let (im, im_flags) = sealed::SumAccumulator::finish(self.im);
+                let flags = [
+                    re_flags[0],
+                    re_flags[1],
+                    re_flags[2],
+                    im_flags[0],
+                    im_flags[1],
+                    im_flags[2],
+                ];
+                let sum = match (re, im) {
+                    (Ok(re), Ok(im)) => Ok(<$ty>::new(re, im)),
+                    (Err(error), _) | (_, Err(error)) => Err(error),
+                };
+                (sum, flags)
             }
         }
         impl sealed::Scalar for $ty {
-            type SumAcc = ComplexSumAcc<$ty>;
+            type SumAcc = ComplexSumAcc<$real>;
         }
         impl sealed::Truth for $ty {}
         impl SupportedScalar for $ty {
@@ -613,10 +666,15 @@ macro_rules! impl_complex_scalar {
             }
 
             fn local_sum(values: &[Self]) -> Result<Self, CollectiveError> {
-                Ok(values
-                    .iter()
-                    .copied()
-                    .fold(Self::zero(), |sum, value| sum + value))
+                let mut acc = <Self::SumAcc as sealed::SumAccumulator<Self>>::new();
+                let (chunks, remainder) = values.as_chunks::<4>();
+                for &chunk in chunks {
+                    sealed::SumAccumulator::push4(&mut acc, chunk);
+                }
+                for &value in remainder {
+                    sealed::SumAccumulator::push(&mut acc, value);
+                }
+                sealed::SumAccumulator::finish(acc).0
             }
 
             fn collective_sum<C: CommunicatorCollectives>(
@@ -663,8 +721,8 @@ macro_rules! impl_complex_scalar {
 impl_integer_scalar!(i32, i64);
 impl_float_scalar!(f32, f32, sum_component_f32);
 impl_float_scalar!(f64, f64, sum_component_f64);
-impl_complex_scalar!(Complex32, f32, sum_component_f32, complex_flags_f32);
-impl_complex_scalar!(Complex64, f64, sum_component_f64, complex_flags_f64);
+impl_complex_scalar!(Complex32, f32, f32, sum_component_f32, complex_flags_f32);
+impl_complex_scalar!(Complex64, f64, f64, sum_component_f64, complex_flags_f64);
 
 impl sealed::Truth for bool {}
 impl TruthValue for bool {
@@ -848,8 +906,8 @@ where
 /// Computes a checked global sum of mapped pairs.
 ///
 /// Traversal follows local column-major memory order (with broadcast dimensions
-/// revisited). Metadata costs O(extra-rank); mapped values are accumulated as
-/// they are produced and are not stored. Captured callback state cannot be
+/// revisited). Metadata costs O(extra-rank); mapped values are folded with O(1)
+/// fixed-size accumulator state (at most four buffered values). Captured callback state cannot be
 /// verified collectively; the callback must not panic or call MPI.
 pub fn zip_sum_by<A, B, U, F, const N: usize, const M: usize>(
     left: &PencilArrayView<'_, A, N, M>,
@@ -872,8 +930,8 @@ where
 /// Computes a scaled global L2 norm of mapped pairs.
 ///
 /// Traversal follows local column-major memory order (with broadcast dimensions
-/// revisited). Metadata costs O(extra-rank); mapped values are accumulated as
-/// they are produced and are not stored. Captured callback state cannot be
+/// revisited). Metadata costs O(extra-rank); mapped values are folded with O(1)
+/// fixed-size accumulator state (at most four buffered values). Captured callback state cannot be
 /// verified collectively; the callback must not panic or call MPI.
 pub fn zip_norm_by<A, B, U, F, const N: usize, const M: usize>(
     left: &PencilArrayView<'_, A, N, M>,

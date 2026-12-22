@@ -1057,33 +1057,34 @@ impl<'a, const N: usize> LocalLayout<'a, N> {
     }
 }
 
-/// Precomputed memory walk for one peer region.
+/// Precomputed memory walk for one peer region in a chosen axis order.
 ///
-/// The payload order is logical column-major order within the region, so the walk
-/// carries an odometer over axes 1..N and copies logical axis 0 as a run.
+/// The walk carries an odometer over axes 1..N of that order (logical order for
+/// `region_walk`, wire order for `permuted_region_walk`) and copies axis 0 as a run.
 struct RegionWalk<const N: usize> {
     /// Memory offset of the region's start corner inside one extra block.
     start: usize,
-    /// Memory stride of each global axis.
+    /// Memory stride of each walk axis.
     stride: [usize; N],
-    /// Region extent along each global axis.
+    /// Region extent along each walk axis.
     extent: [usize; N],
-    /// Number of odometer positions over logical axes 1..N.
+    /// Number of odometer positions over walk axes 1..N.
     outer_len: usize,
-    /// Number of elements along logical axis 0.
+    /// Number of elements along walk axis 0.
     run_len: usize,
-    /// Memory stride of logical axis 0.
+    /// Memory stride of walk axis 0.
     run_stride: usize,
     /// Largest memory offset the walk reaches inside one extra block.
     max_offset: usize,
 }
 
 /// Selects the axis order of packed peer payloads from the agreed source and
-/// destination permutations. Using `source` makes packing contiguous `memcpy`
-/// on every rank; for 3D cyclic-reverse pairs where `destination`'s contiguous
-/// axis is `source`'s outermost axis while `source`'s contiguous axis is
-/// `destination`'s middle axis, using `destination` instead makes unpacking
-/// contiguous `memcpy` and keeps the pack transpose adjacent-axis (small stride).
+/// destination permutations. Using `source` guarantees `run_stride == 1`
+/// (contiguous `memcpy`) during packing; for 3D pairs where `destination`'s
+/// contiguous axis is `source`'s outermost axis while `source`'s contiguous
+/// axis is `destination`'s middle axis, using `destination` instead guarantees
+/// contiguous `memcpy` during unpacking and steers packing onto the `stride[1] == 1`
+/// cache-oblivious 2D transpose path rather than `stride[2] == 1`.
 fn choose_wire_permutation<const N: usize>(
     source: &AxisPermutation<N>,
     destination: &AxisPermutation<N>,
@@ -1159,9 +1160,9 @@ fn region_walk<const N: usize>(
     })
 }
 
-/// Advances the odometer over the outer global axes to the next payload
-/// position. The payload order is logical column-major, so only the storage
-/// offset needs carrying.
+/// Advances the odometer over the outer walk axes to the next payload
+/// position. The payload order is column-major in the walk's axis order, so
+/// only the storage offset needs carrying.
 ///
 /// A wrapping axis first gives back the advance it already accumulated
 /// (`counter * stride`) rather than adding its stride and subtracting the whole
