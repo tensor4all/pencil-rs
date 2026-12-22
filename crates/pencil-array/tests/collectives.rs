@@ -689,8 +689,8 @@ fn run_mapped_reduction_tests<C: CommunicatorCollectives>(
     // Sequential left-to-right float/complex summation must match exact
     // sequential fold bit-for-bit across every sum API (`global_sum`, `sum_by`,
     // `zip_sum_by`, `sum_many_by` arities 1..=5, `SupportedScalar::local_sum`)
-    // and across spatial block lengths (`spatial=1` and `spatial=5`), including
-    // near-MAX cancellation and rounding-sensitive counterexamples.
+    // across `spatial=1` (all four float/complex types) and `spatial=5`
+    // (`f64`), including near-MAX cancellation and rounding-sensitive cases.
     {
         let _ = size;
         let grid = *topology.process_grid();
