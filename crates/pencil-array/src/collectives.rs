@@ -6,8 +6,8 @@
 //! implementations. A callback is local code: it must not call MPI or panic.
 //! Mapped reductions (`sum_by`, `norm_by`, `min_by`, `max_by`, and their
 //! `zip_*` and `*_many_by` forms) fold callback results with fixed-size
-//! O(1) accumulator state (buffering at most four mapped values per sum
-//! accumulator), so their extra storage does not grow with the local length. All fallible preparation is agreed collectively before the first
+//! O(1) accumulator state, so their extra storage does not grow with the local
+//! length. All fallible preparation is agreed collectively before the first
 //! callback, and the callback runs once per local output position, even after a
 //! checked integer sum has overflowed.
 //!
@@ -105,12 +105,6 @@ mod sealed {
     pub trait SumAccumulator<T>: Sized {
         fn new() -> Self;
         fn push(&mut self, value: T);
-        #[inline]
-        fn push4(&mut self, values: [T; 4]) {
-            for value in values {
-                self.push(value);
-            }
-        }
         fn finish(self) -> (Result<T, CollectiveError>, [u32; 6]);
     }
 
@@ -119,10 +113,8 @@ mod sealed {
 
     #[derive(Debug)]
     pub struct FloatSumAcc<T> {
-        pub(super) lanes: [T; 4],
+        pub(super) sum: T,
         pub(super) flags: [u32; 6],
-        pub(super) buf: [T; 4],
-        pub(super) len: usize,
     }
 
     #[derive(Debug)]
@@ -413,43 +405,15 @@ macro_rules! impl_integer_scalar {
 macro_rules! impl_float_scalar {
     ($ty:ty, $norm:ty, $sum_component:ident) => {
         impl FloatSumAcc<$ty> {
-            #[inline]
-            fn record_nonfinite(&mut self, value: $ty) {
-                if !value.is_finite() {
-                    // `|=` on 0/1 flags matches `merge_nonfinite_flags`'s max.
-                    self.flags[0] |= u32::from(value.is_nan());
-                    self.flags[1] |= u32::from(value.is_infinite() && value.is_sign_positive());
-                    self.flags[2] |= u32::from(value.is_infinite() && value.is_sign_negative());
-                }
-            }
-
-            #[inline]
-            fn push4_aligned(&mut self, values: [$ty; 4]) {
-                let n0 = self.lanes[0] + values[0];
-                let n1 = self.lanes[1] + values[1];
-                let n2 = self.lanes[2] + values[2];
-                let n3 = self.lanes[3] + values[3];
-                // Keep the loop invariant that `(lanes[0] + lanes[1]) + (lanes[2] + lanes[3])`
-                // stays finite unless the true sequential prefix itself becomes non-finite.
-                // On any intermediate overflow or non-finite input, collapse the pre-step
-                // lanes and fold the four values sequentially so cancellation matches
-                // sequential summation without re-invoking any callback.
-                if ((n0 + n1) + (n2 + n3)).is_finite() {
-                    self.lanes = [n0, n1, n2, n3];
-                } else {
-                    self.push4_slow(values);
-                }
-            }
-
             #[cold]
             #[inline(never)]
-            fn push4_slow(&mut self, values: [$ty; 4]) {
-                let mut sum = (self.lanes[0] + self.lanes[1]) + (self.lanes[2] + self.lanes[3]);
-                for value in values {
-                    self.record_nonfinite(value);
-                    sum += value;
+            fn record_nonfinite_slow(flags: &mut [u32; 6], value: $ty) {
+                if !value.is_finite() {
+                    // `|=` on 0/1 flags matches `merge_nonfinite_flags`'s max.
+                    flags[0] |= u32::from(value.is_nan());
+                    flags[1] |= u32::from(value.is_infinite() && value.is_sign_positive());
+                    flags[2] |= u32::from(value.is_infinite() && value.is_sign_negative());
                 }
-                self.lanes = [sum, 0.0, 0.0, 0.0];
             }
         }
 
@@ -457,42 +421,24 @@ macro_rules! impl_float_scalar {
             #[inline]
             fn new() -> Self {
                 Self {
-                    lanes: [0.0; 4],
+                    sum: 0.0,
                     flags: [0; 6],
-                    buf: [0.0; 4],
-                    len: 0,
                 }
             }
             #[inline]
             fn push(&mut self, value: $ty) {
-                self.buf[self.len] = value;
-                self.len += 1;
-                if self.len == 4 {
-                    self.len = 0;
-                    self.push4_aligned(self.buf);
+                let next = self.sum + value;
+                self.sum = next;
+                // In IEEE-754, `self.sum + value` can only be finite when both
+                // `self.sum` and `value` are finite, so non-finite input flags
+                // only need inspection on the cold path.
+                if !next.is_finite() {
+                    Self::record_nonfinite_slow(&mut self.flags, value);
                 }
             }
             #[inline]
-            fn push4(&mut self, values: [$ty; 4]) {
-                if self.len == 0 {
-                    self.push4_aligned(values);
-                } else {
-                    for value in values {
-                        self.push(value);
-                    }
-                }
-            }
-            #[inline]
-            fn finish(mut self) -> (Result<$ty, CollectiveError>, [u32; 6]) {
-                // Every lane starts at +0.0 and never becomes -0.0 under
-                // round-to-nearest-even, so combining them preserves +0.0 bits.
-                let mut sum = (self.lanes[0] + self.lanes[1]) + (self.lanes[2] + self.lanes[3]);
-                for index in 0..self.len {
-                    let value = self.buf[index];
-                    self.record_nonfinite(value);
-                    sum += value;
-                }
-                (Ok(sum), self.flags)
+            fn finish(self) -> (Result<$ty, CollectiveError>, [u32; 6]) {
+                (Ok(self.sum), self.flags)
             }
         }
         impl sealed::Scalar for $ty {
@@ -510,11 +456,7 @@ macro_rules! impl_float_scalar {
 
             fn local_sum(values: &[Self]) -> Result<Self, CollectiveError> {
                 let mut acc = <Self::SumAcc as sealed::SumAccumulator<Self>>::new();
-                let (chunks, remainder) = values.as_chunks::<4>();
-                for &chunk in chunks {
-                    sealed::SumAccumulator::push4(&mut acc, chunk);
-                }
-                for &value in remainder {
+                for &value in values {
                     sealed::SumAccumulator::push(&mut acc, value);
                 }
                 sealed::SumAccumulator::finish(acc).0
@@ -625,17 +567,6 @@ macro_rules! impl_complex_scalar {
                 sealed::SumAccumulator::push(&mut self.im, value.im);
             }
             #[inline]
-            fn push4(&mut self, values: [$ty; 4]) {
-                sealed::SumAccumulator::push4(
-                    &mut self.re,
-                    [values[0].re, values[1].re, values[2].re, values[3].re],
-                );
-                sealed::SumAccumulator::push4(
-                    &mut self.im,
-                    [values[0].im, values[1].im, values[2].im, values[3].im],
-                );
-            }
-            #[inline]
             fn finish(self) -> (Result<$ty, CollectiveError>, [u32; 6]) {
                 let (re, re_flags) = sealed::SumAccumulator::finish(self.re);
                 let (im, im_flags) = sealed::SumAccumulator::finish(self.im);
@@ -667,11 +598,7 @@ macro_rules! impl_complex_scalar {
 
             fn local_sum(values: &[Self]) -> Result<Self, CollectiveError> {
                 let mut acc = <Self::SumAcc as sealed::SumAccumulator<Self>>::new();
-                let (chunks, remainder) = values.as_chunks::<4>();
-                for &chunk in chunks {
-                    sealed::SumAccumulator::push4(&mut acc, chunk);
-                }
-                for &value in remainder {
+                for &value in values {
                     sealed::SumAccumulator::push(&mut acc, value);
                 }
                 sealed::SumAccumulator::finish(acc).0
@@ -907,8 +834,8 @@ where
 ///
 /// Traversal follows local column-major memory order (with broadcast dimensions
 /// revisited). Metadata costs O(extra-rank); mapped values are folded with O(1)
-/// fixed-size accumulator state (at most four buffered values). Captured callback state cannot be
-/// verified collectively; the callback must not panic or call MPI.
+/// fixed-size accumulator state. Captured callback state cannot be verified
+/// collectively; the callback must not panic or call MPI.
 pub fn zip_sum_by<A, B, U, F, const N: usize, const M: usize>(
     left: &PencilArrayView<'_, A, N, M>,
     right: &PencilArrayView<'_, B, N, M>,
@@ -922,7 +849,9 @@ where
     let plan = prepare_map_reduce2(left, right, U::zero(), type_name::<F>(), OP_ZIP_SUM_BY)?;
     let mut partials = U::prepare_collective_sum(communicator)?;
     let mut acc = <U::SumAcc as sealed::SumAccumulator<U>>::new();
-    for_each_pair_sum(left, right, &plan, &mut f, &mut acc);
+    for_each_pair(left, right, &plan, |a, b| {
+        sealed::SumAccumulator::push(&mut acc, f(a, b));
+    });
     let (local, flags) = sealed::SumAccumulator::finish(acc);
     finish_sum_prepared(communicator, local, flags, &mut partials)
 }
@@ -931,8 +860,8 @@ where
 ///
 /// Traversal follows local column-major memory order (with broadcast dimensions
 /// revisited). Metadata costs O(extra-rank); mapped values are folded with O(1)
-/// fixed-size accumulator state (at most four buffered values). Captured callback state cannot be
-/// verified collectively; the callback must not panic or call MPI.
+/// fixed-size accumulator state. Captured callback state cannot be verified
+/// collectively; the callback must not panic or call MPI.
 pub fn zip_norm_by<A, B, U, F, const N: usize, const M: usize>(
     left: &PencilArrayView<'_, A, N, M>,
     right: &PencilArrayView<'_, B, N, M>,
@@ -1064,7 +993,9 @@ where
     let mut partials = U::prepare_collective_sum(communicator)?;
     let mut refs = prepare_many_refs(communicator, inputs.len())?;
     let mut acc = <U::SumAcc as sealed::SumAccumulator<U>>::new();
-    for_each_many_sum(inputs, &mut plan, &mut refs, &mut f, &mut acc);
+    for_each_many(inputs, &mut plan, &mut refs, |values| {
+        sealed::SumAccumulator::push(&mut acc, f(values));
+    });
     let (local, flags) = sealed::SumAccumulator::finish(acc);
     finish_sum_prepared(communicator, local, flags, &mut partials)
 }
@@ -1870,124 +1801,6 @@ fn for_each_many<'v, T, F, const N: usize, const M: usize>(
     }
 }
 
-fn for_each_many_sum<'v, T, U, F, const N: usize, const M: usize>(
-    inputs: &'v [PencilArrayView<'v, T, N, M>],
-    p: &mut ManyPlan,
-    refs: &mut Vec<&'v T>,
-    f: &mut F,
-    acc: &mut U::SumAcc,
-) where
-    U: SupportedScalar,
-    F: FnMut(&[&T]) -> U,
-{
-    let spatial = p.spatial;
-    if spatial == 0 {
-        return;
-    }
-    for linear in 0..p.extra {
-        p.offsets.clear();
-        p.offsets.resize(inputs.len(), 0);
-        for axis in 0..p.shape.len() {
-            let x = (linear / p.output_strides[axis]) % p.shape[axis];
-            for (q, input) in inputs.iter().enumerate() {
-                if input.extra_shape().dimensions()[axis] != 1 {
-                    p.offsets[q] += x * p.strides[q][axis] * spatial;
-                }
-            }
-        }
-        match inputs {
-            [i0] => {
-                let b0 = &i0.as_slice()[p.offsets[0]..p.offsets[0] + spatial];
-                let (c0, r0) = b0.as_chunks::<4>();
-                for a0 in c0 {
-                    sealed::SumAccumulator::push4(
-                        acc,
-                        [f(&[&a0[0]]), f(&[&a0[1]]), f(&[&a0[2]]), f(&[&a0[3]])],
-                    );
-                }
-                for v0 in r0 {
-                    sealed::SumAccumulator::push(acc, f(&[v0]));
-                }
-            }
-            [i0, i1] => {
-                let b0 = &i0.as_slice()[p.offsets[0]..p.offsets[0] + spatial];
-                let b1 = &i1.as_slice()[p.offsets[1]..p.offsets[1] + spatial];
-                let (c0, r0) = b0.as_chunks::<4>();
-                let (c1, r1) = b1.as_chunks::<4>();
-                for (a0, a1) in c0.iter().zip(c1) {
-                    sealed::SumAccumulator::push4(
-                        acc,
-                        [
-                            f(&[&a0[0], &a1[0]]),
-                            f(&[&a0[1], &a1[1]]),
-                            f(&[&a0[2], &a1[2]]),
-                            f(&[&a0[3], &a1[3]]),
-                        ],
-                    );
-                }
-                for (v0, v1) in r0.iter().zip(r1) {
-                    sealed::SumAccumulator::push(acc, f(&[v0, v1]));
-                }
-            }
-            [i0, i1, i2] => {
-                let b0 = &i0.as_slice()[p.offsets[0]..p.offsets[0] + spatial];
-                let b1 = &i1.as_slice()[p.offsets[1]..p.offsets[1] + spatial];
-                let b2 = &i2.as_slice()[p.offsets[2]..p.offsets[2] + spatial];
-                let (c0, r0) = b0.as_chunks::<4>();
-                let (c1, r1) = b1.as_chunks::<4>();
-                let (c2, r2) = b2.as_chunks::<4>();
-                for ((a0, a1), a2) in c0.iter().zip(c1).zip(c2) {
-                    sealed::SumAccumulator::push4(
-                        acc,
-                        [
-                            f(&[&a0[0], &a1[0], &a2[0]]),
-                            f(&[&a0[1], &a1[1], &a2[1]]),
-                            f(&[&a0[2], &a1[2], &a2[2]]),
-                            f(&[&a0[3], &a1[3], &a2[3]]),
-                        ],
-                    );
-                }
-                for ((v0, v1), v2) in r0.iter().zip(r1).zip(r2) {
-                    sealed::SumAccumulator::push(acc, f(&[v0, v1, v2]));
-                }
-            }
-            [i0, i1, i2, i3] => {
-                let b0 = &i0.as_slice()[p.offsets[0]..p.offsets[0] + spatial];
-                let b1 = &i1.as_slice()[p.offsets[1]..p.offsets[1] + spatial];
-                let b2 = &i2.as_slice()[p.offsets[2]..p.offsets[2] + spatial];
-                let b3 = &i3.as_slice()[p.offsets[3]..p.offsets[3] + spatial];
-                let (c0, r0) = b0.as_chunks::<4>();
-                let (c1, r1) = b1.as_chunks::<4>();
-                let (c2, r2) = b2.as_chunks::<4>();
-                let (c3, r3) = b3.as_chunks::<4>();
-                for (((a0, a1), a2), a3) in c0.iter().zip(c1).zip(c2).zip(c3) {
-                    sealed::SumAccumulator::push4(
-                        acc,
-                        [
-                            f(&[&a0[0], &a1[0], &a2[0], &a3[0]]),
-                            f(&[&a0[1], &a1[1], &a2[1], &a3[1]]),
-                            f(&[&a0[2], &a1[2], &a2[2], &a3[2]]),
-                            f(&[&a0[3], &a1[3], &a2[3], &a3[3]]),
-                        ],
-                    );
-                }
-                for (((v0, v1), v2), v3) in r0.iter().zip(r1).zip(r2).zip(r3) {
-                    sealed::SumAccumulator::push(acc, f(&[v0, v1, v2, v3]));
-                }
-            }
-            _ => {
-                for k in 0..spatial {
-                    refs.clear();
-                    for (offset, input) in p.offsets.iter().zip(inputs) {
-                        refs.push(&input.as_slice()[offset + k]);
-                    }
-                    sealed::SumAccumulator::push(acc, f(refs));
-                }
-            }
-        }
-    }
-}
-
 fn communicator_size<C: CommunicatorCollectives>(
     communicator: &C,
 ) -> Result<usize, CollectiveError> {
@@ -2246,53 +2059,6 @@ fn for_each_pair<A, B, F, const N: usize, const M: usize>(
     }
 }
 
-fn for_each_pair_sum<A, B, U, F, const N: usize, const M: usize>(
-    left: &PencilArrayView<'_, A, N, M>,
-    right: &PencilArrayView<'_, B, N, M>,
-    plan: &MapPlan,
-    f: &mut F,
-    acc: &mut U::SumAcc,
-) where
-    U: SupportedScalar,
-    F: FnMut(&A, &B) -> U,
-{
-    let ls = left.as_slice();
-    let rs = right.as_slice();
-    if plan.count == 0 {
-        return;
-    }
-    let extra = plan.count / plan.spatial;
-    for linear in 0..extra {
-        let mut li = 0;
-        let mut ri = 0;
-        for axis in 0..plan.shape.len() {
-            let index = (linear / plan.output_strides[axis]) % plan.shape[axis];
-            if left.extra_shape().dimensions()[axis] != 1 {
-                li += index * plan.left_strides[axis];
-            }
-            if right.extra_shape().dimensions()[axis] != 1 {
-                ri += index * plan.right_strides[axis];
-            }
-        }
-        let lb = &ls[li * plan.spatial..(li + 1) * plan.spatial];
-        let rb = &rs[ri * plan.spatial..(ri + 1) * plan.spatial];
-        let (lc, lr) = lb.as_chunks::<4>();
-        let (rc, rr) = rb.as_chunks::<4>();
-        for (la, ra) in lc.iter().zip(rc) {
-            let v = [
-                f(&la[0], &ra[0]),
-                f(&la[1], &ra[1]),
-                f(&la[2], &ra[2]),
-                f(&la[3], &ra[3]),
-            ];
-            sealed::SumAccumulator::push4(acc, v);
-        }
-        for (a, b) in lr.iter().zip(rr) {
-            sealed::SumAccumulator::push(acc, f(a, b));
-        }
-    }
-}
-
 fn sum_layout<L, T, const N: usize, const M: usize>(
     layout: &L,
     operation: u64,
@@ -2304,11 +2070,7 @@ where
     prepare_layout::<L, T, T, N, M>(layout, operation, 0, type_name::<()>())?;
     let communicator = layout.pencil().topology().communicator();
     let mut acc = <T::SumAcc as sealed::SumAccumulator<T>>::new();
-    let (chunks, remainder) = layout.as_slice().as_chunks::<4>();
-    for &chunk in chunks {
-        sealed::SumAccumulator::push4(&mut acc, chunk);
-    }
-    for &value in remainder {
+    for &value in layout.as_slice() {
         sealed::SumAccumulator::push(&mut acc, value);
     }
     let (local, local_flags) = sealed::SumAccumulator::finish(acc);
@@ -2423,12 +2185,7 @@ where
     let communicator = layout.pencil().topology().communicator();
     let mut partials = U::prepare_collective_sum(communicator)?;
     let mut acc = <U::SumAcc as sealed::SumAccumulator<U>>::new();
-    let (chunks, remainder) = layout.as_slice().as_chunks::<4>();
-    for chunk in chunks {
-        let v = [f(&chunk[0]), f(&chunk[1]), f(&chunk[2]), f(&chunk[3])];
-        sealed::SumAccumulator::push4(&mut acc, v);
-    }
-    for value in remainder {
+    for value in layout.as_slice() {
         sealed::SumAccumulator::push(&mut acc, f(value));
     }
     let (local, flags) = sealed::SumAccumulator::finish(acc);

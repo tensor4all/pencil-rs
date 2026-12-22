@@ -232,6 +232,8 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         timed(timing.as_mut().map(|t| &mut t.collective_wait), || {
             execute_exchange(&self.core, &prepared, workspace);
         });
+        // Out-of-place self-peer copies bypass MPI Alltoallv and are timed
+        // together with destination unpacking.
         timed(timing.as_mut().map(|t| &mut t.unpack), || {
             unpack_destination(
                 &self.core,
@@ -291,6 +293,8 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         timed(timing.as_mut().map(|t| &mut t.collective_wait), || {
             execute_exchange(&self.core, &prepared.exchange, workspace);
         });
+        // In-place self-peer payloads are unpacked from the send buffer inside
+        // `finish_in_place` and timed together with destination unpacking.
         timed(timing.as_mut().map(|t| &mut t.unpack), || {
             finish_in_place(
                 &self.core,

@@ -1304,8 +1304,9 @@ pub(crate) fn copy_2d_oblivious_clone<T: Clone>(
     });
 }
 
-/// Copies one region between pencil storage and its contiguous logical
-/// column-major payload form.
+/// Copies one region between pencil storage and its contiguous payload form in
+/// `walk`'s axis order (wire-permuted when constructed by `permuted_region_walk`
+/// for `transfer_region_regions`, or logical column-major for `region_walk`).
 ///
 /// The payload is a packed run per odometer position, so it needs no second
 /// walk: its offset starts at zero and advances by `run_len`. The storage side
