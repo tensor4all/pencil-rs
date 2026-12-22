@@ -22,7 +22,10 @@ are `Fin n`, reached through `Fin.succ`.
 - `payloadCopy` is lane `i` of run `p` of `copy_region_payload` in either direction, with its
   `payload_offset` (`payloadStart`), and `betweenCopy` the same lane of `copy_region_between`.
   Each spells the contiguous `copy_from_slice` and the strided loop separately. `sendWalk` and
-  `recvWalk` are the `storage_walk`s of `transfer_region_regions`.
+  `recvWalk` are the logical-order walks (`copy_self_region_regions` uses them for both
+  out-of-place `AllToAllvTransposePlan` and `PointToPointTransposePlan` self-peer copies);
+  production wire transfers (`transfer_region_regions`) use `permutedSendWalk` and
+  `permutedRecvWalk` (`permuted_region_walk`) under an agreed wire axis permutation `w`.
 
 The proofs.
 

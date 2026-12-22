@@ -37,13 +37,14 @@ def stageFault : Faults 2 ℕ := { quiet with stage := fun r p => if r = 0 ∧ p
 def overlapFault : Faults 2 ℕ := { quiet with overlapPanic := some (0, 1, .intermediate) }
 
 def single (ip ov : Bool) (kind : Execution) (f : Faults 2 ℕ) : Job 2 ℕ :=
-  ⟨⟨0, .forward, ip, .pointToPoint, ov⟩, kind, 1, fun _ => none, f, fun _ => 1, true⟩
+  ⟨⟨0, .forward, ip, .pointToPoint, ov⟩, kind, 1, fun _ => none, f, fun _ => 1, true, !ip && !ov⟩
 
 def setup (calls : Fin 2 → RankCall) (coll : (calls 0).collection = true)
     (bounded : ∀ r, (calls r).Bounded) (wf : ∀ r, (calls r).WellFormed)
     (count : (calls 0).sources = 2) (checks : Fin 2 → Fin 2 → Option Error)
     (faults : Fin 2 → Faults 2 ℕ) : Setup 2 2 ℕ :=
-  ⟨calls, 0, coll, bounded, wf, count, checks, fun _ => .sameType, 1, faults, fun _ _ => 1⟩
+  ⟨calls, 0, coll, bounded, wf, count, checks, fun _ => .sameType, 1, faults, fun _ _ => 1,
+    !(calls 0).inPlace && !(calls 0).overlap⟩
 
 theorem call_bounded (ip ov : Bool) (method : Method) : (call ip ov method).Bounded := by
   simp [RankCall.Bounded, call, desc]

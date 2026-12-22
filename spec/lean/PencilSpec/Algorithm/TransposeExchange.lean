@@ -41,9 +41,11 @@ open Finset
 
 /-- Logical-order reference model of `pack_source_regions`: the value the sender `cS`
 writes into its flat send buffer at the slot of peer `k`, trailing index `e` and
-logical payload slot `s`. Production `pack_source_regions` uses an agreed wire
-axis permutation `w` (preserving slice lengths and round-trip indices via
-`RegionWalk.permuted_pack_unpack_exchange_loop` and `permuted_packed_self_loop`). -/
+logical payload slot `s`. Production `pack_source` (`pack_source_regions_skipping`)
+uses an agreed wire axis permutation `w` (preserving slice lengths and round-trip
+indices via `RegionWalk.permuted_pack_unpack_exchange_loop` and
+`permuted_packed_self_loop`), while the `#[cfg(test)]` `pack_source_regions`
+helper uses identity wire order. -/
 def packValue {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M) (cS : Fin M → ℕ)
     (extra : ℕ) (k : Fin (PS.parts t)) (e : Fin extra)
     (s : Fin (sendSize PS PD t cS k)) (src : (Fin M → ℕ) → ℕ → α) : α :=

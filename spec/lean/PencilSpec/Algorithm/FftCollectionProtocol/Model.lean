@@ -653,26 +653,24 @@ structure Faults (n : ℕ) (α : Type) where
 
 /-- A local stage, which may go through `write_stage_and_commit_layout` and may
 write the caller's destination; a collective transition (with `output = true`
-when `run_transition_into` writes directly into `dst`); or the C2R check. -/
+when a succeeding `run_transition_into` writes directly into `dst`); or the C2R
+check. -/
 inductive Gate where
   | stage (commit output : Bool)
   | transition (output : Bool := false)
   | check
   deriving DecidableEq
 
-/-- Whether an out-of-place non-C2R run takes the direct-to-destination final
-transition (`run_transition_into`, `same_type.rs:607-617, 695-718`,
-`real.rs:369-382, 665-684`): out-of-place and not an overlapped P2P transition. -/
-def directFinalTransition (run : Run) : Bool :=
-  !run.inPlace && !(run.overlap && run.method == .pointToPoint)
-
 /-- The first stage writes the intermediate and commits its layout; each
 transition is followed by an in-place stage; C2R checks the spectrum before its
-boundary stage (and any staged real tail) writes `dst` (`real.rs:425-525`);
-for same-type and R2C runs with `transitions > 0` and `directFinal = true`,
-the final transition writes directly into `dst` via `run_transition_into` even
-after an earlier deferred stage error (`same_type.rs:607-617, 695-718`,
-`real.rs:369-382, 665-684`). -/
+boundary stage (and any staged real tail) writes `dst` (`real.rs:425-525`).
+For same-type and R2C runs with `transitions > 0`, `directFinal` is supplied by
+the concrete route (`Job.directFinal`): `true` when the actual final transition
+runs via `run_transition_into` (any non-overlapped-P2P final transition,
+including `Identity`/`Local`/`AllToAllv`/non-overlapped `PointToPoint`, or a
+reverse non-`Identity` `initial_transition.backward`, `same_type.rs:605-617,
+693-726`, `real.rs:367-382, 663-692`), and `false` when it writes to
+`intermediate` instead. -/
 def route (kind : Execution) (transitions : ℕ) (directFinal : Bool := false) : List Gate :=
   match kind with
   | .complexToReal _ =>
@@ -739,15 +737,14 @@ def walk (f : Faults n α) (overlapped rejected : Bool) : ℕ → List Gate → 
   | p, .stage c o :: gs, a => walk f overlapped rejected (p + 1) gs (a.stage f p c o)
   | p, .transition out :: gs, a =>
     match f.panicAt overlapped p with
-    | some (o, site) => .overlapPanic o site (fun r => a.written r || out)
+    | some (o, site) => .overlapPanic o site a.written
     | none =>
       if a.synced then
-        let written' := fun r => a.written r || out
         match f.transition p with
-        | some codes => .failed codes written'
+        | some codes => .failed codes a.written
         | none =>
           walk f overlapped rejected (p + 1) gs
-            { a with layout := fun _ => some p, written := written' }
+            { a with layout := fun _ => some p, written := fun r => a.written r || out }
       else .desync a.written
   | p, .check :: gs, a =>
     if a.failed then .failed a.codes a.written
@@ -757,7 +754,10 @@ def walk (f : Faults n α) (overlapped rejected : Bool) : ℕ → List Gate → 
 /-- One invocation. `structural` is a rank's layout, extent or buffer-length
 preflight failure, which the specification reports as `otherPreflight`.
 `descriptorAgreed` is whether `begin_run`'s plan-header and chunked
-complemented-MAX descriptor comparison matched across every rank. -/
+complemented-MAX descriptor comparison matched across every rank.
+`directFinal` is a route-level property of the concrete plan (not inferred from
+`Run.method` alone): `true` when an out-of-place non-C2R plan runs its final
+transition directly into `dst` via `run_transition_into`. -/
 structure Job (n : ℕ) (α : Type) where
   run : Run
   kind : Execution
@@ -766,6 +766,7 @@ structure Job (n : ℕ) (α : Type) where
   faults : Faults n α
   expected : Fin n → α
   descriptorAgreed : Bool := true
+  directFinal : Bool := false
 
 inductive Reply (n : ℕ) (α : Type) where
   | rejected (errors : Fin n → Error)
@@ -824,7 +825,7 @@ def publish (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) : Halt 
 def ipPanic (j : Job n α) : Option (Fin n) := if j.run.inPlace then j.faults.ipPanic else none
 
 def route (j : Job n α) : List Gate :=
-  Model.route j.kind j.transitions (directFinalTransition j.run)
+  Model.route j.kind j.transitions j.directFinal
 
 def halt (j : Job n α) : Halt n :=
   walk j.faults j.run.overlap (decide (j.kind = .complexToReal false)) 0
@@ -848,7 +849,7 @@ def invoke (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) : Reply 
 
 def withEntry [NeZero n] (j : Job n α) (calls : Fin n → RankCall) : Job n α :=
   ⟨(calls 0).run j.run.plan, j.kind, j.transitions, j.structural, j.faults, j.expected,
-    decide (standaloneEntryAt calls = none)⟩
+    decide (standaloneEntryAt calls = none), j.directFinal⟩
 
 end Job
 
@@ -1083,11 +1084,14 @@ theorem walk_stage_fault {p i : ℕ} {gs : List Gate} {a : Acc n} {c o : Bool} {
           · exact (ih hi fault).1
 
 /-- An agreed transition error returns at once with its own per-rank variants,
-ahead of any deferred local stage error (`same_type.rs:507-516, 547-555`). -/
+ahead of any deferred local stage error (`same_type.rs:507-516, 547-555`), and
+preserves `a.written` because transport preflight and reservation failures agree
+before mutating the destination (`alltoallv_transpose.rs:209-220`,
+`point_to_point_transpose.rs:591-611`). -/
 theorem walk_transition_priority {p : ℕ} {out : Bool} {gs : List Gate} {a : Acc n}
     {codes : Fin n → ℕ}
     (sync : a.synced = true) (calm : f.panicAt ov p = none) (bad : f.transition p = some codes) :
-    walk f ov rej p (.transition out :: gs) a = .failed codes (fun r => a.written r || out) := by
+    walk f ov rej p (.transition out :: gs) a = .failed codes a.written := by
   simp [walk, calm, sync, bad]
 
 theorem check_mem_route (j : Job n α) (c2r : ∃ accepted, j.kind = .complexToReal accepted) :
@@ -1209,13 +1213,13 @@ private theorem walk_direct_transition_sets_written {p : ℕ} {gs : List Gate} {
     | check => exact absurd List.mem_cons_self noCheck
 
 /-- Direct-to-destination final transition (`run_transition_into`,
-`same_type.rs:607-617, 695-718`, `real.rs:369-382, 665-684`): an out-of-place
-non-C2R run with `transitions > 0` that is not an overlapped P2P transition
-writes `dst` on every rank even when stage 0 recorded a deferred local error,
+`same_type.rs:605-617, 693-726`, `real.rs:367-382, 663-692`): when the concrete
+non-C2R route executes its final transition directly into `dst`
+(`j.directFinal = true`, `transitions > 0`) and that transition succeeds, `dst`
+is written on every rank even when stage 0 recorded a deferred local error,
 while still reporting `.failed`. -/
 theorem directFinalTransition_writes_dst_after_stage_fault (j : Job n α)
-    (oop : j.run.inPlace = false)
-    (notOvP2p : (j.run.overlap && j.run.method == .pointToPoint) = false)
+    (hdirect : j.directFinal = true)
     (notC2r : ∀ acc, j.kind ≠ .complexToReal acc)
     (more : 0 < j.transitions)
     (noPanic : ∀ q, j.faults.panicAt j.run.overlap q = none)
@@ -1223,15 +1227,13 @@ theorem directFinalTransition_writes_dst_after_stage_fault (j : Job n α)
     {r0 : Fin n} {e : ℕ} (fault : j.faults.stage r0 0 = some e) :
     ∃ codes w, j.halt = .failed codes w ∧ ∀ r, w r = true := by
   obtain ⟨t, ht⟩ := Nat.exists_eq_add_of_lt more
-  have hdir : directFinalTransition j.run = true := by
-    simp [directFinalTransition, oop, notOvP2p]
   have hsync : (Acc.start.stage j.faults 0 true false).synced = true := by
     simp [Acc.synced, Acc.stage, Acc.start]
   have hfail : (Acc.start.stage j.faults 0 true false).failed = true := by
     simp only [Acc.failed, decide_eq_true_eq]
     exact ⟨r0, by simp [Acc.stage, Acc.start, fault]⟩
   unfold Job.halt Job.route Model.route
-  rw [ht, Nat.zero_add, hdir]
+  rw [ht, Nat.zero_add, hdirect]
   cases hk : j.kind with
   | complexToReal acc => exact absurd hk (notC2r acc)
   | sameType | realToComplex =>
@@ -1250,6 +1252,23 @@ theorem directFinalTransition_writes_dst_after_stage_fault (j : Job n α)
       rcases mem with ⟨l, ⟨-, rfl⟩, mem⟩
       simp at mem
     · simp
+
+/-- When a direct-to-destination final transition (`j.directFinal = true`) fails
+before writing `dst` (e.g. descriptor, preflight, or P2P request-reservation
+failure), `written` remains `false` on every rank. -/
+theorem directFinalTransition_failure_preserves_written (j : Job n α)
+    (hdirect : j.directFinal = true)
+    (notC2r : ∀ acc, j.kind ≠ .complexToReal acc)
+    (one : j.transitions = 1) {codes : Fin n → ℕ}
+    (calm : j.faults.panicAt j.run.overlap 1 = none)
+    (bad : j.faults.transition 1 = some codes) :
+    j.halt = .failed codes (fun _ => false) := by
+  unfold Job.halt Job.route Model.route
+  rw [one, hdirect]
+  cases hk : j.kind with
+  | complexToReal acc => exact absurd hk (notC2r acc)
+  | sameType | realToComplex =>
+    simp [walk, Acc.synced, Acc.stage, Acc.start, calm, bad]
 
 end Walk
 
@@ -1857,6 +1876,7 @@ structure Setup (n m : ℕ) (α : Type) [NeZero n] where
   transitions : ℕ
   faults : Fin m → Faults n α
   expected : Fin n → Fin m → α
+  directFinal : Bool := false
 
 namespace Setup
 variable [NeZero n] (s : Setup n m α)
@@ -1877,7 +1897,7 @@ Its `descriptorAgreed` flag is derived from `specDescriptor s.calls` (proved
 `true` from collection entry acceptance in `Safety.executing_descriptorAgreed`). -/
 def job (k : Fin m) : Job n α :=
   ⟨s.run, s.kind k, s.transitions, fun r => s.checks r k, s.faults k, fun r => s.expected r k,
-    decide (specDescriptor s.calls = .agreed)⟩
+    decide (specDescriptor s.calls = .agreed), s.directFinal⟩
 
 def pre (b : CBatch n m α) (r : Fin n) (i : Fin m) : Option Error :=
   (s.job i).pre (b.column i) b.work r
