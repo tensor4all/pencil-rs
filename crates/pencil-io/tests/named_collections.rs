@@ -80,6 +80,7 @@ macro_rules! check_option_cycle {
     }};
 }
 
+#[cfg(feature = "parallel-hdf5")]
 fn h5_count3_tag(member: usize, e0: usize, e1: usize, x: usize, y: usize, z: usize) -> i32 {
     (((((member * 7 + e1) * 4 + e0) * 5 + z) * 3 + y) * 2 + x) as i32
 }
