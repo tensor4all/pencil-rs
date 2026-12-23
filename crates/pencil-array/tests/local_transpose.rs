@@ -296,77 +296,78 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
         Err(LocalTransposeError::IncompatibleDistribution),
     ));
 
+    let check_views_err = |src: &PencilArray<u64, 2, 1>,
+                           dst_pencil: &Arc<Pencil<2, 1>>,
+                           dst_extra: ExtraShape,
+                           fill: u64,
+                           expect: fn(&LocalTransposeError) -> bool| {
+        let mut dst = PencilArray::from_elem(Arc::clone(dst_pencil), dst_extra, fill).unwrap();
+        let before = dst.as_slice().to_vec();
+        assert!(expect(
+            &plan_2d
+                .execute_views(src.view(), dst.view_mut())
+                .unwrap_err()
+        ));
+        assert_eq!(dst.as_slice(), before.as_slice());
+    };
     let wrong_source =
         PencilArray::from_elem(Arc::clone(&destination_2d), extra.clone(), 11_u64).unwrap();
-    let mut mismatch_destination =
-        PencilArray::from_elem(Arc::clone(&destination_2d), extra.clone(), 17_u64).unwrap();
-    let mismatch_before = mismatch_destination.as_slice().to_vec();
-    assert!(matches!(
-        plan_2d.execute_views(wrong_source.view(), mismatch_destination.view_mut()),
-        Err(LocalTransposeError::SourceLayoutMismatch),
-    ));
-    assert_eq!(mismatch_destination.as_slice(), mismatch_before.as_slice());
-
-    let wrong_destination =
-        PencilArray::from_elem(Arc::clone(&source_2d), extra.clone(), 23_u64).unwrap();
-    let mut wrong_destination = wrong_destination;
-    let wrong_destination_before = wrong_destination.as_slice().to_vec();
-    assert!(matches!(
-        plan_2d.execute_views(source.view(), wrong_destination.view_mut()),
-        Err(LocalTransposeError::DestinationLayoutMismatch),
-    ));
-    assert_eq!(
-        wrong_destination.as_slice(),
-        wrong_destination_before.as_slice()
-    );
-
-    let same_count_shape = ExtraShape::new([6]).unwrap();
-    let mut same_count_destination =
-        PencilArray::from_elem(Arc::clone(&destination_2d), same_count_shape, 29_u64).unwrap();
-    let same_count_before = same_count_destination.as_slice().to_vec();
-    assert!(matches!(
-        plan_2d.execute_views(source.view(), same_count_destination.view_mut()),
-        Err(LocalTransposeError::ExtraShapeMismatch),
-    ));
-    assert_eq!(
-        same_count_destination.as_slice(),
-        same_count_before.as_slice()
+    check_views_err(&wrong_source, &destination_2d, extra.clone(), 17, |e| {
+        matches!(e, LocalTransposeError::SourceLayoutMismatch)
+    });
+    check_views_err(&source, &source_2d, extra.clone(), 23, |e| {
+        matches!(e, LocalTransposeError::DestinationLayoutMismatch)
+    });
+    check_views_err(
+        &source,
+        &destination_2d,
+        ExtraShape::new([6]).unwrap(),
+        29,
+        |e| matches!(e, LocalTransposeError::ExtraShapeMismatch),
     );
     assert_eq!(source.as_slice(), source_before.as_slice());
 
-    let zero_extra = ExtraShape::new([2, 0]).unwrap();
-    let zero_source =
-        PencilArray::<u8, 2, 1>::from_elem(Arc::clone(&source_2d), zero_extra.clone(), 0).unwrap();
-    let mut zero_destination =
-        PencilArray::<u8, 2, 1>::from_elem(Arc::clone(&destination_2d), zero_extra.clone(), 0)
+    // Zero-extra views and in-place for normal and huge pencils.
+    let check_zero_extra = |src_p: &Arc<Pencil<2, 1>>,
+                            dst_p: &Arc<Pencil<2, 1>>,
+                            zero_ex: &ExtraShape,
+                            push_scratch: bool| {
+        let z_plan = LocalTransposePlan::new(Arc::clone(src_p), Arc::clone(dst_p)).unwrap();
+        let z_src =
+            PencilArray::<u8, 2, 1>::from_vec(Arc::clone(src_p), zero_ex.clone(), Vec::new())
+                .unwrap();
+        let mut z_dst =
+            PencilArray::<u8, 2, 1>::from_vec(Arc::clone(dst_p), zero_ex.clone(), Vec::new())
+                .unwrap();
+        z_plan
+            .execute_views(z_src.view(), z_dst.view_mut())
             .unwrap();
-    LocalTransposePlan::new(Arc::clone(&source_2d), Arc::clone(&destination_2d))
-        .unwrap()
-        .execute_views(zero_source.view(), zero_destination.view_mut())
-        .unwrap();
-    assert!(zero_source.is_empty());
-    assert!(zero_destination.is_empty());
+        assert!(z_src.is_empty() && z_dst.is_empty());
 
-    let mut zero_many = ManyPencilArray::from_elem(
-        vec![Arc::clone(&source_2d), Arc::clone(&destination_2d)],
-        0,
-        zero_extra,
-        0_u8,
-    )
-    .unwrap();
-    let mut zero_scratch = Vec::with_capacity(1);
-    zero_scratch.push(99);
-    let zero_scratch_ptr = zero_scratch.as_ptr();
-    let zero_scratch_capacity = zero_scratch.capacity();
-    LocalTransposePlan::new(Arc::clone(&source_2d), Arc::clone(&destination_2d))
-        .unwrap()
-        .execute_in_place(&mut zero_many, &mut zero_scratch)
+        let mut z_many = ManyPencilArray::from_vec(
+            vec![Arc::clone(src_p), Arc::clone(dst_p)],
+            0,
+            zero_ex.clone(),
+            Vec::<u8>::new(),
+        )
         .unwrap();
-    assert_active_layout(&zero_many, &destination_2d);
-    assert!(zero_many.active_view().unwrap().is_empty());
-    assert!(zero_scratch.is_empty());
-    assert_eq!(zero_scratch.as_ptr(), zero_scratch_ptr);
-    assert_eq!(zero_scratch.capacity(), zero_scratch_capacity);
+        let mut z_scratch = if push_scratch { vec![99] } else { Vec::new() };
+        let (ptr, cap) = (z_scratch.as_ptr(), z_scratch.capacity());
+        z_plan
+            .execute_in_place(&mut z_many, &mut z_scratch)
+            .unwrap();
+        assert_active_layout(&z_many, dst_p);
+        assert!(z_many.active_view().unwrap().is_empty());
+        assert!(z_scratch.is_empty());
+        assert_eq!((z_scratch.as_ptr(), z_scratch.capacity()), (ptr, cap));
+    };
+
+    check_zero_extra(
+        &source_2d,
+        &destination_2d,
+        &ExtraShape::new([2, 0]).unwrap(),
+        true,
+    );
 
     let huge_pencil = Pencil::<2, 1>::new(Arc::clone(&topology_1d), [usize::MAX, 1], [0]).unwrap();
     let huge_destination_pencil = huge_pencil
@@ -393,48 +394,12 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
         ),
         Err(ArrayError::Geometry(GeometryError::SizeOverflow)),
     ));
-
-    let huge_zero_extra = ExtraShape::new([5, 0]).unwrap();
-    let huge_zero_source = PencilArray::<u8, 2, 1>::from_vec(
-        Arc::clone(&huge_pencil),
-        huge_zero_extra.clone(),
-        Vec::new(),
-    )
-    .unwrap();
-    let mut huge_zero_destination = PencilArray::<u8, 2, 1>::from_vec(
-        Arc::clone(&huge_destination_pencil),
-        huge_zero_extra.clone(),
-        Vec::new(),
-    )
-    .unwrap();
-    let huge_zero_plan = LocalTransposePlan::new(
-        Arc::clone(&huge_pencil),
-        Arc::clone(&huge_destination_pencil),
-    )
-    .unwrap();
-    huge_zero_plan
-        .execute_views(huge_zero_source.view(), huge_zero_destination.view_mut())
-        .unwrap();
-    assert!(huge_zero_source.is_empty());
-    assert!(huge_zero_destination.is_empty());
-
-    let mut huge_zero_many = ManyPencilArray::from_vec(
-        vec![
-            Arc::clone(&huge_pencil),
-            Arc::clone(&huge_destination_pencil),
-        ],
-        0,
-        huge_zero_extra,
-        Vec::<u8>::new(),
-    )
-    .unwrap();
-    let mut huge_zero_scratch = Vec::new();
-    huge_zero_plan
-        .execute_in_place(&mut huge_zero_many, &mut huge_zero_scratch)
-        .unwrap();
-    assert_active_layout(&huge_zero_many, &huge_destination_pencil);
-    assert!(huge_zero_many.active_view().unwrap().is_empty());
-    assert!(huge_zero_scratch.is_empty());
+    check_zero_extra(
+        &huge_pencil,
+        &huge_destination_pencil,
+        &ExtraShape::new([5, 0]).unwrap(),
+        false,
+    );
 
     let mut source_3d_array =
         PencilArray::from_elem(Arc::clone(&source_3d), ExtraShape::scalar(), 0_u64).unwrap();

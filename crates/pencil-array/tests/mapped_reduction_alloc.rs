@@ -355,10 +355,7 @@ fn run_calls(
     size: usize,
     inputs: &Inputs,
 ) -> Vec<CallResult> {
-    let x = &inputs.x;
-    let y = &inputs.y;
-    let xi = &inputs.xi;
-    let yi = &inputs.yi;
+    let (x, y, xi, yi) = (&inputs.x, &inputs.y, &inputs.xi, &inputs.yi);
     let n = x.len();
     let expected_sum = (size * n) as f64;
     let expected_norm = expected_sum.sqrt();
@@ -366,151 +363,71 @@ fn run_calls(
     let norm_ok = |result: &Result<f64, CollectiveError>, calls: usize| {
         matches!(result, Ok(value) if (*value / expected_norm - 1.0).abs() < 1.0e-12) && calls == n
     };
+    let eq_sum = |r: &Result<f64, CollectiveError>, c: usize| *r == Ok(expected_sum) && c == n;
+    let eq_ext = |r: &Result<Option<f64>, CollectiveError>, c: usize| *r == Ok(Some(1.0)) && c == n;
+    let eq_int =
+        |r: &Result<i64, CollectiveError>, c: usize| *r == Ok(expected_integer_sum) && c == n;
     let mut results = Vec::with_capacity(13);
 
-    push_call(
-        &mut results,
-        "sum_by f64",
-        |calls| {
-            sum_by(&x.view(), |value| {
-                bump(calls);
-                *value
-            })
-        },
-        |result, calls| *result == Ok(expected_sum) && calls == n,
-    );
-    push_call(
-        &mut results,
-        "norm_by f64",
-        |calls| {
-            norm_by(&x.view(), |value| {
-                bump(calls);
-                *value
-            })
-        },
-        norm_ok,
-    );
-    push_call(
-        &mut results,
-        "min_by f64",
-        |calls| {
-            min_by(&x.view(), |value| {
-                bump(calls);
-                *value
-            })
-        },
-        |result, calls| *result == Ok(Some(1.0)) && calls == n,
-    );
-    push_call(
-        &mut results,
-        "max_by f64",
-        |calls| {
-            max_by(&x.view(), |value| {
-                bump(calls);
-                *value
-            })
-        },
-        |result, calls| *result == Ok(Some(1.0)) && calls == n,
-    );
-    push_call(
-        &mut results,
-        "zip_sum_by f64",
-        |calls| {
-            zip_sum_by(&x.view(), &y.view(), |left, right| {
-                bump(calls);
-                left * right
-            })
-        },
-        |result, calls| *result == Ok(expected_sum) && calls == n,
-    );
-    push_call(
-        &mut results,
-        "zip_norm_by f64",
-        |calls| {
-            zip_norm_by(&x.view(), &y.view(), |left, right| {
-                bump(calls);
-                left * right
-            })
-        },
-        norm_ok,
-    );
-    push_call(
-        &mut results,
-        "sum_many_by f64",
-        |calls| {
-            sum_many_by(communicator, &[x.view(), y.view()], |values| {
-                bump(calls);
-                values[0] * values[1]
-            })
-        },
-        |result, calls| *result == Ok(expected_sum) && calls == n,
-    );
-    push_call(
-        &mut results,
-        "norm_many_by f64",
-        |calls| {
-            norm_many_by(communicator, &[x.view(), y.view()], |values| {
-                bump(calls);
-                values[0] * values[1]
-            })
-        },
-        norm_ok,
-    );
-    push_call(
-        &mut results,
-        "min_many_by f64",
-        |calls| {
-            min_many_by(communicator, &[x.view(), y.view()], |values| {
-                bump(calls);
-                values[0] * values[1]
-            })
-        },
-        |result, calls| *result == Ok(Some(1.0)) && calls == n,
-    );
-    push_call(
-        &mut results,
-        "max_many_by f64",
-        |calls| {
-            max_many_by(communicator, &[x.view(), y.view()], |values| {
-                bump(calls);
-                values[0] * values[1]
-            })
-        },
-        |result, calls| *result == Ok(Some(1.0)) && calls == n,
-    );
-    push_call(
-        &mut results,
-        "sum_by i64",
-        |calls| {
-            sum_by(&xi.view(), |value| {
-                bump(calls);
-                *value
-            })
-        },
-        |result, calls| *result == Ok(expected_integer_sum) && calls == n,
-    );
-    push_call(
-        &mut results,
-        "zip_sum_by i64",
-        |calls| {
-            zip_sum_by(&xi.view(), &yi.view(), |left, right| {
-                bump(calls);
-                left * right
-            })
-        },
-        |result, calls| *result == Ok(expected_integer_sum) && calls == n,
-    );
-    push_call(
-        &mut results,
-        "sum_many_by i64",
-        |calls| {
-            sum_many_by(communicator, &[xi.view(), yi.view()], |values| {
-                bump(calls);
-                values[0] * values[1]
-            })
-        },
-        |result, calls| *result == Ok(expected_integer_sum) && calls == n,
-    );
+    macro_rules! add_single {
+        ($name:literal, $func:ident, $arr:expr, $check:expr) => {
+            push_call(
+                &mut results,
+                $name,
+                |calls| {
+                    $func(&$arr.view(), |v| {
+                        bump(calls);
+                        *v
+                    })
+                },
+                $check,
+            );
+        };
+    }
+    macro_rules! add_zip {
+        ($name:literal, $func:ident, $a:expr, $b:expr, $check:expr) => {
+            push_call(
+                &mut results,
+                $name,
+                |calls| {
+                    $func(&$a.view(), &$b.view(), |l, r| {
+                        bump(calls);
+                        l * r
+                    })
+                },
+                $check,
+            );
+        };
+    }
+    macro_rules! add_many {
+        ($name:literal, $func:ident, $a:expr, $b:expr, $check:expr) => {
+            push_call(
+                &mut results,
+                $name,
+                |calls| {
+                    $func(communicator, &[$a.view(), $b.view()], |vs| {
+                        bump(calls);
+                        vs[0] * vs[1]
+                    })
+                },
+                $check,
+            );
+        };
+    }
+
+    add_single!("sum_by f64", sum_by, x, eq_sum);
+    add_single!("norm_by f64", norm_by, x, norm_ok);
+    add_single!("min_by f64", min_by, x, eq_ext);
+    add_single!("max_by f64", max_by, x, eq_ext);
+    add_zip!("zip_sum_by f64", zip_sum_by, x, y, eq_sum);
+    add_zip!("zip_norm_by f64", zip_norm_by, x, y, norm_ok);
+    add_many!("sum_many_by f64", sum_many_by, x, y, eq_sum);
+    add_many!("norm_many_by f64", norm_many_by, x, y, norm_ok);
+    add_many!("min_many_by f64", min_many_by, x, y, eq_ext);
+    add_many!("max_many_by f64", max_many_by, x, y, eq_ext);
+    add_single!("sum_by i64", sum_by, xi, eq_int);
+    add_zip!("zip_sum_by i64", zip_sum_by, xi, yi, eq_int);
+    add_many!("sum_many_by i64", sum_many_by, xi, yi, eq_int);
 
     results
 }

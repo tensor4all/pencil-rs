@@ -174,6 +174,35 @@ fn profiled_alltoallv_and_callback_regression() {
             assert_eq!(source.as_slice(), source_before);
         }
     }
+    fn assert_short_overlap<E>(rank: i32, result: Result<(), pencil_array::OverlapError<E>>) {
+        if rank == 0 {
+            assert!(matches!(
+                result,
+                Err(pencil_array::OverlapError::Transpose(
+                    pencil_array::TransposeError::WorkspaceTooSmall { .. }
+                ))
+            ));
+        } else {
+            assert!(matches!(
+                result,
+                Err(pencil_array::OverlapError::CollectivePreconditionFailed)
+            ));
+        }
+    }
+    fn assert_panic_overlap<E>(
+        rank: i32,
+        result: std::thread::Result<Result<(), pencil_array::OverlapError<E>>>,
+    ) {
+        if rank == 0 {
+            assert!(result.is_err());
+        } else {
+            assert!(matches!(
+                result,
+                Ok(Err(pencil_array::OverlapError::PeerPanicked))
+            ));
+        }
+    }
+
     let before = destination.as_slice().to_vec();
     let mut short = TransposeWorkspace::from_vecs(Vec::new(), Vec::new());
     let mut calls = 0;
@@ -190,19 +219,7 @@ fn profiled_alltoallv_and_callback_regression() {
             Ok::<_, ()>(())
         },
     );
-    if rank == 0 {
-        assert!(matches!(
-            result,
-            Err(pencil_array::OverlapError::Transpose(
-                pencil_array::TransposeError::WorkspaceTooSmall { .. }
-            ))
-        ));
-    } else {
-        assert!(matches!(
-            result,
-            Err(pencil_array::OverlapError::CollectivePreconditionFailed)
-        ));
-    }
+    assert_short_overlap(rank, result);
     assert_eq!(calls, 0);
     assert_eq!(destination.as_slice(), before);
     assert_eq!(source.as_slice(), source_before);
@@ -235,14 +252,7 @@ fn profiled_alltoallv_and_callback_regression() {
             },
         )
     }));
-    if rank == 0 {
-        assert!(result.is_err());
-    } else {
-        assert!(matches!(
-            result,
-            Ok(Err(pencil_array::OverlapError::PeerPanicked))
-        ));
-    }
+    assert_panic_overlap(rank, result);
     world.barrier();
 
     // The request scopes are drained on failure: the same plan and workspace recover.
@@ -288,19 +298,7 @@ fn profiled_alltoallv_and_callback_regression() {
             Ok::<_, ()>(())
         },
     );
-    if rank == 0 {
-        assert!(matches!(
-            result,
-            Err(pencil_array::OverlapError::Transpose(
-                pencil_array::TransposeError::WorkspaceTooSmall { .. }
-            ))
-        ));
-    } else {
-        assert!(matches!(
-            result,
-            Err(pencil_array::OverlapError::CollectivePreconditionFailed)
-        ));
-    }
+    assert_short_overlap(rank, result);
     assert_eq!(calls, 0);
     assert!(
         in_place
@@ -354,14 +352,7 @@ fn profiled_alltoallv_and_callback_regression() {
             }
         })
     }));
-    if rank == 0 {
-        assert!(result.is_err());
-    } else {
-        assert!(matches!(
-            result,
-            Ok(Err(pencil_array::OverlapError::PeerPanicked))
-        ));
-    }
+    assert_panic_overlap(rank, result);
     assert!(matches!(
         in_place.active_pencil(),
         Err(pencil_array::ArrayError::Poisoned)
