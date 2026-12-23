@@ -620,14 +620,9 @@ where
     for sign in signs {
         descriptor.push(sign_word(*sign));
     }
-    for offset in offsets {
-        let bytes = offset.to_le_bytes();
-        let mut low = [0u8; 8];
-        let mut high = [0u8; 8];
-        low.copy_from_slice(&bytes[..8]);
-        high.copy_from_slice(&bytes[8..]);
-        descriptor.push(u64::from_le_bytes(low));
-        descriptor.push(u64::from_le_bytes(high));
+    for &offset in offsets {
+        let bits = offset as u128;
+        descriptor.extend([bits as u64, (bits >> 64) as u64]);
     }
     push_usize(&mut descriptor, size_of::<T>())?;
     push_usize(&mut descriptor, align_of::<T>())?;

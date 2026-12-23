@@ -72,53 +72,51 @@ pub(crate) enum CommunicationMode {
 }
 
 impl CommunicationMode {
-    pub(crate) fn new_operation(self) -> u64 {
+    const fn pick(self, alltoallv: u64, p2p: u64) -> u64 {
         match self {
-            Self::AllToAllv => OPERATION_ALLTOALLV_NEW,
-            Self::PointToPoint => OPERATION_POINT_TO_POINT_NEW,
+            Self::AllToAllv => alltoallv,
+            Self::PointToPoint => p2p,
         }
+    }
+
+    pub(crate) fn new_operation(self) -> u64 {
+        self.pick(OPERATION_ALLTOALLV_NEW, OPERATION_POINT_TO_POINT_NEW)
     }
 
     pub(crate) fn views_operation(self) -> u64 {
-        match self {
-            Self::AllToAllv => OPERATION_ALLTOALLV_VIEWS,
-            Self::PointToPoint => OPERATION_POINT_TO_POINT_VIEWS,
-        }
+        self.pick(OPERATION_ALLTOALLV_VIEWS, OPERATION_POINT_TO_POINT_VIEWS)
     }
 
     pub(crate) fn in_place_operation(self) -> u64 {
-        match self {
-            Self::AllToAllv => OPERATION_ALLTOALLV_IN_PLACE,
-            Self::PointToPoint => OPERATION_POINT_TO_POINT_IN_PLACE,
-        }
+        self.pick(
+            OPERATION_ALLTOALLV_IN_PLACE,
+            OPERATION_POINT_TO_POINT_IN_PLACE,
+        )
     }
 
     pub(crate) fn timed_views_operation(self) -> u64 {
-        match self {
-            Self::PointToPoint => OPERATION_POINT_TO_POINT_TIMED_VIEWS,
-            Self::AllToAllv => OPERATION_ALLTOALLV_TIMED_VIEWS,
-        }
+        self.pick(
+            OPERATION_ALLTOALLV_TIMED_VIEWS,
+            OPERATION_POINT_TO_POINT_TIMED_VIEWS,
+        )
     }
 
     pub(crate) fn timed_in_place_operation(self) -> u64 {
-        match self {
-            Self::PointToPoint => OPERATION_POINT_TO_POINT_TIMED_IN_PLACE,
-            Self::AllToAllv => OPERATION_ALLTOALLV_TIMED_IN_PLACE,
-        }
+        self.pick(
+            OPERATION_ALLTOALLV_TIMED_IN_PLACE,
+            OPERATION_POINT_TO_POINT_TIMED_IN_PLACE,
+        )
     }
 
     pub(crate) fn callback_operation(self) -> u64 {
-        match self {
-            Self::PointToPoint => OPERATION_POINT_TO_POINT_CALLBACK,
-            Self::AllToAllv => OPERATION_ALLTOALLV_VIEWS,
-        }
+        self.pick(OPERATION_ALLTOALLV_VIEWS, OPERATION_POINT_TO_POINT_CALLBACK)
     }
 
     pub(crate) fn callback_in_place_operation(self) -> u64 {
-        match self {
-            Self::PointToPoint => OPERATION_POINT_TO_POINT_CALLBACK_IN_PLACE,
-            Self::AllToAllv => OPERATION_ALLTOALLV_IN_PLACE,
-        }
+        self.pick(
+            OPERATION_ALLTOALLV_IN_PLACE,
+            OPERATION_POINT_TO_POINT_CALLBACK_IN_PLACE,
+        )
     }
 }
 
@@ -1098,27 +1096,19 @@ fn choose_wire_permutation<const N: usize>(
     }
 }
 
-fn permuted_region_walk<const N: usize>(
-    layout: &LocalLayout<'_, N>,
+fn build_walk<const N: usize>(
+    local_ranges: &[Range<usize>; N],
+    shape_memory: &[usize; N],
+    perm_indices: &[usize; N],
     region: &[Range<usize>; N],
-    wire_perm: &[usize; N],
 ) -> Result<RegionWalk<N>, TransposeError> {
-    let mut wire_inv = [0usize; N];
-    for (wire_axis, &logical_axis) in wire_perm.iter().enumerate() {
-        wire_inv[logical_axis] = wire_axis;
-    }
-    let local_ranges: [Range<usize>; N] =
-        std::array::from_fn(|k| layout.local_ranges[wire_perm[k]].clone());
-    let region_w: [Range<usize>; N] = std::array::from_fn(|k| region[wire_perm[k]].clone());
-    let perm_w: [usize; N] =
-        std::array::from_fn(|m| wire_inv[layout.permutation.axes()[m].index()]);
     let mut stride = [0usize; N];
     let mut extent = [0usize; N];
     let summary = transpose_kernel::build_region_walk(
-        &axis_ranges(&local_ranges),
-        &layout.shape_memory,
-        &perm_w,
-        &axis_ranges(&region_w),
+        &axis_ranges(local_ranges),
+        shape_memory,
+        perm_indices,
+        &axis_ranges(region),
         &mut stride,
         &mut extent,
     )
@@ -1134,30 +1124,33 @@ fn permuted_region_walk<const N: usize>(
     })
 }
 
+fn permuted_region_walk<const N: usize>(
+    layout: &LocalLayout<'_, N>,
+    region: &[Range<usize>; N],
+    wire_perm: &[usize; N],
+) -> Result<RegionWalk<N>, TransposeError> {
+    let mut wire_inv = [0usize; N];
+    for (wire_axis, &logical_axis) in wire_perm.iter().enumerate() {
+        wire_inv[logical_axis] = wire_axis;
+    }
+    let local_ranges: [Range<usize>; N] =
+        std::array::from_fn(|k| layout.local_ranges[wire_perm[k]].clone());
+    let region_w: [Range<usize>; N] = std::array::from_fn(|k| region[wire_perm[k]].clone());
+    let perm_w: [usize; N] =
+        std::array::from_fn(|m| wire_inv[layout.permutation.axes()[m].index()]);
+    build_walk(&local_ranges, &layout.shape_memory, &perm_w, &region_w)
+}
+
 fn region_walk<const N: usize>(
     layout: &LocalLayout<'_, N>,
     region: &[Range<usize>; N],
 ) -> Result<RegionWalk<N>, TransposeError> {
-    let mut stride = [0usize; N];
-    let mut extent = [0usize; N];
-    let summary = transpose_kernel::build_region_walk(
-        &axis_ranges(layout.local_ranges),
+    build_walk(
+        layout.local_ranges,
         &layout.shape_memory,
         &layout.permutation.axes().map(SpatialAxis::index),
-        &axis_ranges(region),
-        &mut stride,
-        &mut extent,
+        region,
     )
-    .map_err(kernel_error)?;
-    Ok(RegionWalk {
-        start: summary.start,
-        stride,
-        extent,
-        outer_len: summary.outer_len,
-        run_len: summary.run_len,
-        run_stride: summary.run_stride,
-        max_offset: summary.max_offset,
-    })
 }
 
 /// Advances the odometer over the outer walk axes to the next payload
@@ -1322,111 +1315,46 @@ fn copy_region_payload<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bo
         return;
     }
     if walk.run_stride > 1 {
-        if N == 3 && walk.stride[1] == 1 {
-            let nx = walk.run_len;
+        let nx = walk.run_len;
+        let oblivious = if N == 3 && walk.stride[1] == 1 {
             let ny = walk.extent[1];
-            let nz = walk.extent[2];
-            let plane = nx * ny;
-            for z in 0..nz {
-                let p_base = z * plane;
-                let s_base = walk.start + z * walk.stride[2];
-                if PAYLOAD_IS_DESTINATION {
-                    copy_2d_oblivious_copy(
-                        source,
-                        destination,
+            Some((walk.extent[2], nx * ny, walk.stride[2], nx, ny))
+        } else if N == 3 && walk.stride[2] == 1 {
+            let ny = walk.extent[1];
+            Some((ny, nx, walk.stride[1], nx * ny, walk.extent[2]))
+        } else if N == 2 && walk.stride[1] == 1 {
+            Some((1, 0, 0, nx, walk.extent[1]))
+        } else {
+            None
+        };
+        if let Some((outer, p_step, s_step, p_stride, m)) = oblivious {
+            for o in 0..outer {
+                let p_base = o * p_step;
+                let s_base = walk.start + o * s_step;
+                let (desc, rows, cols) = if PAYLOAD_IS_DESTINATION {
+                    (
                         Strided2d {
                             src_base: s_base,
                             dst_base: p_base,
                             src_col_stride: walk.run_stride,
-                            dst_row_stride: nx,
+                            dst_row_stride: p_stride,
                         },
-                        0..ny,
+                        0..m,
                         0..nx,
-                    );
+                    )
                 } else {
-                    copy_2d_oblivious_copy(
-                        source,
-                        destination,
+                    (
                         Strided2d {
                             src_base: p_base,
                             dst_base: s_base,
-                            src_col_stride: nx,
+                            src_col_stride: p_stride,
                             dst_row_stride: walk.run_stride,
                         },
                         0..nx,
-                        0..ny,
-                    );
-                }
-            }
-            return;
-        }
-        if N == 3 && walk.stride[2] == 1 {
-            let nx = walk.run_len;
-            let ny = walk.extent[1];
-            let nz = walk.extent[2];
-            let plane = nx * ny;
-            for y in 0..ny {
-                let p_base = y * nx;
-                let s_base = walk.start + y * walk.stride[1];
-                if PAYLOAD_IS_DESTINATION {
-                    copy_2d_oblivious_copy(
-                        source,
-                        destination,
-                        Strided2d {
-                            src_base: s_base,
-                            dst_base: p_base,
-                            src_col_stride: walk.run_stride,
-                            dst_row_stride: plane,
-                        },
-                        0..nz,
-                        0..nx,
-                    );
-                } else {
-                    copy_2d_oblivious_copy(
-                        source,
-                        destination,
-                        Strided2d {
-                            src_base: p_base,
-                            dst_base: s_base,
-                            src_col_stride: plane,
-                            dst_row_stride: walk.run_stride,
-                        },
-                        0..nx,
-                        0..nz,
-                    );
-                }
-            }
-            return;
-        }
-        if N == 2 && walk.stride[1] == 1 {
-            let nx = walk.run_len;
-            let ny = walk.extent[1];
-            if PAYLOAD_IS_DESTINATION {
-                copy_2d_oblivious_copy(
-                    source,
-                    destination,
-                    Strided2d {
-                        src_base: walk.start,
-                        dst_base: 0,
-                        src_col_stride: walk.run_stride,
-                        dst_row_stride: nx,
-                    },
-                    0..ny,
-                    0..nx,
-                );
-            } else {
-                copy_2d_oblivious_copy(
-                    source,
-                    destination,
-                    Strided2d {
-                        src_base: 0,
-                        dst_base: walk.start,
-                        src_col_stride: nx,
-                        dst_row_stride: walk.run_stride,
-                    },
-                    0..nx,
-                    0..ny,
-                );
+                        0..m,
+                    )
+                };
+                copy_2d_oblivious_copy(source, destination, desc, rows, cols);
             }
             return;
         }
@@ -1705,21 +1633,18 @@ fn copy_region_between<T: Copy, const N: usize>(
     debug_assert_eq!(source_walk.run_len, destination_walk.run_len);
     debug_assert_eq!(source_walk.extent, destination_walk.extent);
     if N == 3 && !(source_walk.run_stride == 1 && destination_walk.run_stride == 1) {
-        let pair = if source_walk.run_stride == 1 && destination_walk.stride[1] == 1 {
-            Some((0, 1))
-        } else if destination_walk.run_stride == 1 && source_walk.stride[1] == 1 {
-            Some((1, 0))
-        } else if source_walk.run_stride == 1 && destination_walk.stride[2] == 1 {
-            Some((0, 2))
-        } else if destination_walk.run_stride == 1 && source_walk.stride[2] == 1 {
-            Some((2, 0))
-        } else if source_walk.stride[1] == 1 && destination_walk.stride[2] == 1 {
-            Some((1, 2))
-        } else if source_walk.stride[2] == 1 && destination_walk.stride[1] == 1 {
-            Some((2, 1))
-        } else {
-            None
+        let axis_stride = |walk: &RegionWalk<N>, axis: usize| {
+            if axis == 0 {
+                walk.run_stride
+            } else {
+                walk.stride[axis]
+            }
         };
+        let pair = [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)]
+            .into_iter()
+            .find(|&(s, d)| {
+                axis_stride(source_walk, s) == 1 && axis_stride(destination_walk, d) == 1
+            });
         if let Some((s_axis, d_axis)) = pair {
             let o_axis = 3 - s_axis - d_axis;
             let o_extent = source_walk.extent[o_axis];

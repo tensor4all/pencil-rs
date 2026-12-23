@@ -92,6 +92,76 @@ pub(crate) trait LocalArrayLayout<T, const N: usize, const M: usize> {
     }
 }
 
+macro_rules! impl_layout_shared {
+    () => {
+        /// Returns the undistributed extra dimensions following the spatial dimensions.
+        pub fn extra_shape(&self) -> &ExtraShape {
+            $crate::view::LocalArrayLayout::extra_shape(self)
+        }
+
+        /// Returns the local spatial shape in logical-axis order.
+        pub fn local_spatial_shape(&self) -> [usize; N] {
+            $crate::view::LocalArrayLayout::local_spatial_shape(self)
+        }
+
+        /// Returns the local spatial shape in memory-axis order.
+        pub fn local_spatial_memory_shape(&self) -> [usize; N] {
+            $crate::view::LocalArrayLayout::local_spatial_memory_shape(self)
+        }
+
+        /// Returns `[spatial..., extra...]` in logical-axis order.
+        pub fn logical_shape(&self) -> Vec<usize> {
+            $crate::view::LocalArrayLayout::logical_shape(self)
+        }
+
+        /// Returns `[permuted spatial..., extra...]` in column-major memory order.
+        pub fn memory_shape(&self) -> Vec<usize> {
+            $crate::view::LocalArrayLayout::memory_shape(self)
+        }
+
+        /// Returns the number of elements in the local buffer.
+        pub fn len(&self) -> usize {
+            self.storage.len()
+        }
+
+        /// Returns whether the local buffer has no elements.
+        pub fn is_empty(&self) -> bool {
+            self.storage.is_empty()
+        }
+
+        /// Returns a shared reference at local logical indices, or `None` if invalid.
+        pub fn get_local(
+            &self,
+            extra_indices: &[usize],
+            spatial_indices: [usize; N],
+        ) -> Option<&T> {
+            $crate::view::LocalArrayLayout::get_local(self, extra_indices, spatial_indices)
+        }
+
+        /// Returns a shared reference at locally owned global spatial indices.
+        ///
+        /// Global indices owned by another rank, outside the global shape, or
+        /// outside this rank's local range return `None`. This accessor is local
+        /// and performs no MPI operation.
+        pub fn get_global(
+            &self,
+            extra_indices: &[usize],
+            global_spatial_indices: [usize; N],
+        ) -> Option<&T> {
+            $crate::view::LocalArrayLayout::get_global(self, extra_indices, global_spatial_indices)
+        }
+
+        /// Borrows caller-provided global coordinate axes for this local grid.
+        pub fn local_grid<'c, C>(
+            &self,
+            coordinates: [&'c [C]; N],
+        ) -> Result<LocalGrid<'c, C, N>, LocalGridError> {
+            $crate::view::LocalArrayLayout::local_grid(self, coordinates)
+        }
+    };
+}
+pub(crate) use impl_layout_shared;
+
 macro_rules! impl_view_shared {
     ($view:ident) => {
         impl<'a, T, const N: usize, const M: usize> $view<'a, T, N, M> {
@@ -100,70 +170,7 @@ macro_rules! impl_view_shared {
                 LocalArrayLayout::pencil(self)
             }
 
-            /// Returns the view's extra shape.
-            pub fn extra_shape(&self) -> &ExtraShape {
-                LocalArrayLayout::extra_shape(self)
-            }
-
-            /// Returns the local spatial shape in logical-axis order.
-            pub fn local_spatial_shape(&self) -> [usize; N] {
-                LocalArrayLayout::local_spatial_shape(self)
-            }
-
-            /// Returns the local spatial shape in memory-axis order.
-            pub fn local_spatial_memory_shape(&self) -> [usize; N] {
-                LocalArrayLayout::local_spatial_memory_shape(self)
-            }
-
-            /// Returns `[spatial..., extra...]` in logical-axis order.
-            pub fn logical_shape(&self) -> Vec<usize> {
-                LocalArrayLayout::logical_shape(self)
-            }
-
-            /// Returns `[permuted spatial..., extra...]` in column-major memory order.
-            pub fn memory_shape(&self) -> Vec<usize> {
-                LocalArrayLayout::memory_shape(self)
-            }
-
-            /// Returns the number of elements in the borrowed buffer.
-            pub fn len(&self) -> usize {
-                self.storage.len()
-            }
-
-            /// Returns whether the borrowed buffer has no elements.
-            pub fn is_empty(&self) -> bool {
-                self.storage.is_empty()
-            }
-
-            /// Returns an element at local logical indices, or `None` if invalid.
-            pub fn get_local(
-                &self,
-                extra_indices: &[usize],
-                spatial_indices: [usize; N],
-            ) -> Option<&T> {
-                LocalArrayLayout::get_local(self, extra_indices, spatial_indices)
-            }
-
-            /// Returns a shared reference at locally owned global spatial indices.
-            ///
-            /// Global indices owned by another rank, outside the global shape, or
-            /// outside this rank's local range return `None`. This accessor is local
-            /// and performs no MPI operation.
-            pub fn get_global(
-                &self,
-                extra_indices: &[usize],
-                global_spatial_indices: [usize; N],
-            ) -> Option<&T> {
-                LocalArrayLayout::get_global(self, extra_indices, global_spatial_indices)
-            }
-
-            /// Borrows caller-provided global coordinate axes for this view's local grid.
-            pub fn local_grid<'c, C>(
-                &self,
-                coordinates: [&'c [C]; N],
-            ) -> Result<LocalGrid<'c, C, N>, LocalGridError> {
-                LocalArrayLayout::local_grid(self, coordinates)
-            }
+            impl_layout_shared!();
         }
 
         impl<T, const N: usize, const M: usize> LocalArrayLayout<T, N, M> for $view<'_, T, N, M> {
