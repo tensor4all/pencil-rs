@@ -14,6 +14,76 @@ use pencil_io::{
 mod support;
 use support::{all_ranks as all_ranks_ok, root_image};
 
+fn views_mut<const N: usize, const M: usize>(
+    arrays: &mut [PencilArray<i32, N, M>],
+) -> Vec<pencil_array::PencilArrayViewMut<'_, i32, N, M>> {
+    arrays.iter_mut().map(|a| a.view_mut()).collect()
+}
+
+fn assert_eq_slices<const N: usize, const M: usize>(
+    dest: &[PencilArray<i32, N, M>],
+    source: &[PencilArray<i32, N, M>],
+) {
+    for (actual, expected) in dest.iter().zip(source) {
+        assert_eq!(actual.as_slice(), expected.as_slice());
+    }
+}
+
+fn assert_rejected_write_then_recover(
+    world: &mpi::topology::SimpleCommunicator,
+    path: &std::path::Path,
+    comm: &mpi::topology::CartesianCommunicator,
+    views: &[pencil_array::PencilArrayView<'_, i32, 2, 2>],
+    options: &MpiIoOptions,
+    rejected: Result<(), CollectionIoError>,
+) {
+    assert!(rejected.is_err());
+    world.barrier();
+    assert!(!path.exists());
+    world.barrier();
+    write_mpi_named_collection(path, "good", comm, views, options).unwrap();
+}
+
+macro_rules! check_option_cycle {
+    ($world:expr, $path:expr, $label:literal, $sentinel:expr, $comm:expr, $views:expr, $source:expr, $dest:expr,
+     $bad_w:expr, $good_w:expr, $bad_r:expr, $good_r:expr, $write:ident, $append:ident, $read:ident) => {{
+        assert_invalid_option_error(
+            $world.rank(),
+            concat!($label, " write"),
+            $write($path, "bad", $comm, $views, $bad_w),
+        );
+        $world.barrier();
+        assert!(!$path.exists());
+        $world.barrier();
+        $write($path, "first", $comm, $views, $good_w).unwrap();
+        assert_invalid_option_error(
+            $world.rank(),
+            concat!($label, " append"),
+            $append($path, "bad", $comm, $views, $bad_w),
+        );
+        $append($path, "second", $comm, $views, $good_w).unwrap();
+        for a in $dest.iter_mut() {
+            a.as_mut_slice().fill($sentinel);
+        }
+        assert_invalid_option_error(
+            $world.rank(),
+            concat!($label, " read"),
+            $read($path, "second", $comm, &mut views_mut($dest), $bad_r),
+        );
+        assert!(
+            $dest
+                .iter()
+                .all(|a| a.as_slice().iter().all(|x| *x == $sentinel))
+        );
+        $read($path, "second", $comm, &mut views_mut($dest), $good_r).unwrap();
+        assert_eq_slices($dest, $source);
+    }};
+}
+
+fn h5_count3_tag(member: usize, e0: usize, e1: usize, x: usize, y: usize, z: usize) -> i32 {
+    (((((member * 7 + e1) * 4 + e0) * 5 + z) * 3 + y) * 2 + x) as i32
+}
+
 #[test]
 fn named_collections_mpi_roundtrip_append_and_collective_validation() {
     let universe = mpi::initialize().unwrap();
@@ -49,20 +119,25 @@ fn named_collections_mpi_roundtrip_append_and_collective_validation() {
     write_mpi_named_collection(&path, "first", comm, &views, &options).unwrap();
     append_mpi_named_collection(&path, "second", comm, &views, &options).unwrap();
     let empty_path = dir.join("empty.pio");
-    assert!(write_mpi_named_collection(&empty_path, "empty", comm, &views[..0], &options).is_err());
-    world.barrier();
-    assert!(!empty_path.exists());
-    write_mpi_named_collection(&empty_path, "empty", comm, &views, &options).unwrap();
+    assert_rejected_write_then_recover(
+        &world,
+        &empty_path,
+        comm,
+        &views,
+        &options,
+        write_mpi_named_collection(&empty_path, "empty", comm, &views[..0], &options),
+    );
     if world.size() > 1 {
         let n = if world.rank() == 0 { 1 } else { 2 };
         let count_bad = dir.join("count-bad.pio");
-        assert!(
-            write_mpi_named_collection(&count_bad, "bad", comm, &views[..n], &options).is_err()
+        assert_rejected_write_then_recover(
+            &world,
+            &count_bad,
+            comm,
+            &views,
+            &options,
+            write_mpi_named_collection(&count_bad, "bad", comm, &views[..n], &options),
         );
-        world.barrier();
-        assert!(!count_bad.exists());
-        world.barrier();
-        write_mpi_named_collection(&count_bad, "good", comm, &views, &options).unwrap();
     }
     let bad = PencilArray::from_elem(
         pencil.clone(),
@@ -71,35 +146,27 @@ fn named_collections_mpi_roundtrip_append_and_collective_validation() {
     )
     .unwrap();
     let member_bad = dir.join("member-bad.pio");
-    assert!(
+    assert_rejected_write_then_recover(
+        &world,
+        &member_bad,
+        comm,
+        &views,
+        &options,
         write_mpi_named_collection(
             &member_bad,
             "bad",
             comm,
             &[source[0].view(), bad.view()],
-            &options
-        )
-        .is_err()
+            &options,
+        ),
     );
-    world.barrier();
-    assert!(!member_bad.exists());
-    world.barrier();
-    write_mpi_named_collection(&member_bad, "good", comm, &views, &options).unwrap();
 
     let mut dest: Vec<_> = (0..2)
         .map(|_| PencilArray::from_elem(pencil.clone(), ExtraShape::new([2]).unwrap(), -7))
         .collect::<Result<_, _>>()
         .unwrap();
-    read_mpi_named_collection(
-        &path,
-        "second",
-        comm,
-        &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
-        &options,
-    )
-    .unwrap();
-    assert_eq!(dest[0].as_slice(), source[0].as_slice());
-    assert_eq!(dest[1].as_slice(), source[1].as_slice());
+    read_mpi_named_collection(&path, "second", comm, &mut views_mut(&mut dest), &options).unwrap();
+    assert_eq_slices(&dest, &source);
 
     let legacy = dir.join("collection-options.pio");
     let independent = MpiIoOptions::default().mode(pencil_io::MpiIoMode::Independent);
@@ -110,24 +177,16 @@ fn named_collections_mpi_roundtrip_append_and_collective_validation() {
     pencil_io::read_mpi_collection_with_options(
         &legacy,
         comm,
-        &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
+        &mut views_mut(&mut dest),
         &independent,
     )
     .unwrap();
-    for (actual, expected) in dest.iter().zip(&source) {
-        assert_eq!(actual.as_slice(), expected.as_slice());
-    }
+    assert_eq_slices(&dest, &source);
 
     let before: Vec<_> = dest.iter().map(|a| a.as_slice().to_vec()).collect();
     assert!(
-        read_mpi_named_collection(
-            &path,
-            "missing",
-            comm,
-            &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
-            &options,
-        )
-        .is_err()
+        read_mpi_named_collection(&path, "missing", comm, &mut views_mut(&mut dest), &options)
+            .is_err()
     );
     assert!(dest.iter().zip(before).all(|(a, b)| a.as_slice() == b));
 
@@ -151,20 +210,20 @@ fn named_collections_mpi_roundtrip_append_and_collective_validation() {
     // Name disagreement and operation disagreement must not create or mutate a file.
     if world.size() > 1 {
         let mismatch = dir.join("name-mismatch.pio");
-        assert!(
+        assert_rejected_write_then_recover(
+            &world,
+            &mismatch,
+            comm,
+            &views,
+            &options,
             write_mpi_named_collection(
                 &mismatch,
                 format!("name-{}", world.rank()),
                 comm,
                 &views,
                 &options,
-            )
-            .is_err()
+            ),
         );
-        world.barrier();
-        assert!(!mismatch.exists());
-        world.barrier();
-        write_mpi_named_collection(&mismatch, "retry", comm, &views, &options).unwrap();
 
         let controls = dir.join("controls-mismatch.pio");
         let mixed = if world.rank() == 0 {
@@ -172,11 +231,14 @@ fn named_collections_mpi_roundtrip_append_and_collective_validation() {
         } else {
             MpiIoOptions::default().hint("cb_buffer_size", "2097152")
         };
-        assert!(write_mpi_named_collection(&controls, "mixed", comm, &views, &mixed).is_err());
-        world.barrier();
-        assert!(!controls.exists());
-        world.barrier();
-        write_mpi_named_collection(&controls, "retry", comm, &views, &options).unwrap();
+        assert_rejected_write_then_recover(
+            &world,
+            &controls,
+            comm,
+            &views,
+            &options,
+            write_mpi_named_collection(&controls, "mixed", comm, &views, &mixed),
+        );
 
         let opcode = dir.join("opcode-mismatch.pio");
         let result = if world.rank() == 0 {
@@ -184,58 +246,30 @@ fn named_collections_mpi_roundtrip_append_and_collective_validation() {
         } else {
             append_mpi_named_collection(&opcode, "x", comm, &views, &options)
         };
-        assert!(result.is_err());
-        world.barrier();
-        assert!(!opcode.exists());
-        world.barrier();
-        write_mpi_named_collection(&opcode, "retry", comm, &views, &options).unwrap();
+        assert_rejected_write_then_recover(&world, &opcode, comm, &views, &options, result);
     }
 
     // An invalid option keeps the collection-level `Io` variant (not
     // `Named`) on every named-collection entry point; a valid retry succeeds.
     let bad = MpiIoOptions::default().hint("", "bad");
     let option_path = dir.join("option-variant.pio");
-    assert_invalid_option_error(
-        world.rank(),
-        "mpi named collection write",
-        write_mpi_named_collection(&option_path, "bad", comm, &views, &bad),
-    );
-    world.barrier();
-    assert!(!option_path.exists());
-    world.barrier();
-    write_mpi_named_collection(&option_path, "first", comm, &views, &options).unwrap();
-    assert_invalid_option_error(
-        world.rank(),
-        "mpi named collection append",
-        append_mpi_named_collection(&option_path, "bad", comm, &views, &bad),
-    );
-    append_mpi_named_collection(&option_path, "second", comm, &views, &options).unwrap();
-    for a in &mut dest {
-        a.as_mut_slice().fill(-4);
-    }
-    assert_invalid_option_error(
-        world.rank(),
-        "mpi named collection read",
-        read_mpi_named_collection(
-            &option_path,
-            "second",
-            comm,
-            &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
-            &bad,
-        ),
-    );
-    assert!(dest.iter().all(|a| a.as_slice().iter().all(|x| *x == -4)));
-    read_mpi_named_collection(
+    check_option_cycle!(
+        world,
         &option_path,
-        "second",
+        "mpi named collection",
+        -4,
         comm,
-        &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
+        &views,
+        &source,
+        &mut dest,
+        &bad,
         &options,
-    )
-    .unwrap();
-    for (actual, expected) in dest.iter().zip(&source) {
-        assert_eq!(actual.as_slice(), expected.as_slice());
-    }
+        &bad,
+        &options,
+        write_mpi_named_collection,
+        append_mpi_named_collection,
+        read_mpi_named_collection
+    );
 
     // COUNT=3 with an asymmetric extra [2,4]: the combined extra is [2,4,3],
     // every member is one outermost raw block, and the reader can use another
@@ -373,10 +407,7 @@ fn named_collections_mpi_roundtrip_append_and_collective_validation() {
         &asym_path,
         "asym",
         reader_pencil.topology().communicator(),
-        &mut asym_read
-            .iter_mut()
-            .map(|a| a.view_mut())
-            .collect::<Vec<_>>(),
+        &mut views_mut(&mut asym_read),
         &options,
     );
     for (member, a) in asym_read.iter().enumerate() {
@@ -418,31 +449,16 @@ fn named_collections_mpi_roundtrip_append_and_collective_validation() {
         for member in &mut dest {
             member.as_mut_slice().fill(-8);
         }
-        pencil_io::read_hdf5_collection_with_options(
-            &legacy,
-            comm,
-            &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
-            &ro,
-        )
-        .unwrap();
-        for (actual, expected) in dest.iter().zip(&source) {
-            assert_eq!(actual.as_slice(), expected.as_slice());
-        }
+        pencil_io::read_hdf5_collection_with_options(&legacy, comm, &mut views_mut(&mut dest), &ro)
+            .unwrap();
+        assert_eq_slices(&dest, &source);
         write_hdf5_named_collection(&hpath, "first", comm, &views, &wo).unwrap();
         append_hdf5_named_collection(&hpath, "second", comm, &views, &wo).unwrap();
         for a in &mut dest {
             a.as_mut_slice().fill(-9);
         }
-        read_hdf5_named_collection(
-            &hpath,
-            "second",
-            comm,
-            &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
-            &ro,
-        )
-        .unwrap();
-        assert_eq!(dest[0].as_slice(), source[0].as_slice());
-        assert_eq!(dest[1].as_slice(), source[1].as_slice());
+        read_hdf5_named_collection(&hpath, "second", comm, &mut views_mut(&mut dest), &ro).unwrap();
+        assert_eq_slices(&dest, &source);
 
         // Collection members are stored as one dataset and can be read with a
         // different process grid and axis permutation.
@@ -461,7 +477,7 @@ fn named_collections_mpi_roundtrip_append_and_collective_validation() {
             &hpath,
             "first",
             reader_p.topology().communicator(),
-            &mut changed.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
+            &mut views_mut(&mut changed),
             &ro,
         )
         .unwrap();
@@ -516,13 +532,14 @@ fn named_collections_mpi_roundtrip_append_and_collective_validation() {
                     for z in 0..ranges[2].len() {
                         for y in 0..ranges[1].len() {
                             for x in 0..ranges[0].len() {
-                                let tag =
-                                    (((((member * 7 + e1) * 4 + e0) * 5 + ranges[2].start + z) * 3
-                                        + ranges[1].start
-                                        + y)
-                                        * 2
-                                        + ranges[0].start
-                                        + x) as i32;
+                                let tag = h5_count3_tag(
+                                    member,
+                                    e0,
+                                    e1,
+                                    ranges[0].start + x,
+                                    ranges[1].start + y,
+                                    ranges[2].start + z,
+                                );
                                 if let Some(slot) = view.get_local_mut(&[e0, e1], [x, y, z]) {
                                     *slot = tag;
                                 } else {
@@ -643,10 +660,7 @@ fn named_collections_mpi_roundtrip_append_and_collective_validation() {
             &h5_path,
             "asym3",
             reader_comm,
-            &mut reader_members
-                .iter_mut()
-                .map(|a| a.view_mut())
-                .collect::<Vec<_>>(),
+            &mut views_mut(&mut reader_members),
             &Hdf5ReadOptions::default(),
         );
         assert!(
@@ -661,13 +675,14 @@ fn named_collections_mpi_roundtrip_append_and_collective_validation() {
                     for z in 0..ranges[2].len() {
                         for y in 0..ranges[1].len() {
                             for x in 0..ranges[0].len() {
-                                let tag =
-                                    (((((member * 7 + e1) * 4 + e0) * 5 + ranges[2].start + z) * 3
-                                        + ranges[1].start
-                                        + y)
-                                        * 2
-                                        + ranges[0].start
-                                        + x) as i32;
+                                let tag = h5_count3_tag(
+                                    member,
+                                    e0,
+                                    e1,
+                                    ranges[0].start + x,
+                                    ranges[1].start + y,
+                                    ranges[2].start + z,
+                                );
                                 values_ok &= a.view().get_local(&[e0, e1], [x, y, z]) == Some(&tag);
                             }
                         }
@@ -683,47 +698,23 @@ fn named_collections_mpi_roundtrip_append_and_collective_validation() {
         let hbad_write = Hdf5WriteOptions::default().hint("", "bad");
         let hbad_read = Hdf5ReadOptions::default().hint("", "bad");
         let hoption = dir.join("option-variant.h5");
-        assert_invalid_option_error(
-            world.rank(),
-            "hdf5 named collection write",
-            write_hdf5_named_collection(&hoption, "bad", comm, &views, &hbad_write),
-        );
-        world.barrier();
-        assert!(!hoption.exists());
-        world.barrier();
-        write_hdf5_named_collection(&hoption, "first", comm, &views, &wo).unwrap();
-        assert_invalid_option_error(
-            world.rank(),
-            "hdf5 named collection append",
-            append_hdf5_named_collection(&hoption, "bad", comm, &views, &hbad_write),
-        );
-        append_hdf5_named_collection(&hoption, "second", comm, &views, &wo).unwrap();
-        for a in &mut dest {
-            a.as_mut_slice().fill(-10);
-        }
-        assert_invalid_option_error(
-            world.rank(),
-            "hdf5 named collection read",
-            read_hdf5_named_collection(
-                &hoption,
-                "second",
-                comm,
-                &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
-                &hbad_read,
-            ),
-        );
-        assert!(dest.iter().all(|a| a.as_slice().iter().all(|x| *x == -10)));
-        read_hdf5_named_collection(
+        check_option_cycle!(
+            world,
             &hoption,
-            "second",
+            "hdf5 named collection",
+            -10,
             comm,
-            &mut dest.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
+            &views,
+            &source,
+            &mut dest,
+            &hbad_write,
+            &wo,
+            &hbad_read,
             &ro,
-        )
-        .unwrap();
-        for (actual, expected) in dest.iter().zip(&source) {
-            assert_eq!(actual.as_slice(), expected.as_slice());
-        }
+            write_hdf5_named_collection,
+            append_hdf5_named_collection,
+            read_hdf5_named_collection
+        );
     }
 
     support::cleanup_owned_temp_dir(&world, &dir);

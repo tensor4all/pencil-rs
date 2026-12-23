@@ -284,6 +284,20 @@ fn persistent_native_hierarchy_and_protocol() {
     assert!(session.catalog().is_err());
     drop(session);
 
+    let assert_session_open_err =
+        |opened: Result<Hdf5FileSession<'_>, Hdf5SessionError>,
+         label: &str,
+         pred: &dyn Fn(&Hdf5SessionError) -> bool| {
+            let (ok, detail) = match opened {
+                Ok(mut session) => {
+                    let closed = session.close().is_ok();
+                    (false, format!("Ok(session) closed={closed}"))
+                }
+                Err(error) => (pred(&error), format!("{error:?}")),
+            };
+            assert!(all_ranks_ok(&world, ok), "{label}: {detail}");
+        };
+
     // Old tree roots fail at root kind checking; a v4 root with an old leaf
     // version is lazy for open_read and fails in the catalog scalar metadata.
     // Every version uses its own copy of the normal v4 file.
@@ -303,21 +317,17 @@ fn persistent_native_hierarchy_and_protocol() {
             } else {
                 Hdf5FileSession::open_read(&old_tree_root, comm, &MpiIoOptions::default())
             };
-            let (open_ok, open_err, close_ok) = match opened {
-                Ok(mut session) => (true, None, session.close().is_ok()),
-                Err(error) => (false, Some(error), true),
-            };
-            let expected = !open_ok
-                && matches!(
-                    open_err.as_ref(),
-                    Some(Hdf5SessionError::Io(IoError::CollectivePrecondition {
-                        phase: "session hard link and object kind"
-                    }))
-                )
-                && close_ok;
-            assert!(
-                all_ranks_ok(&world, expected),
-                "old tree root v{version} append={append}: open_ok={open_ok} err={open_err:?} close={close_ok}"
+            assert_session_open_err(
+                opened,
+                &format!("old tree root v{version} append={append}"),
+                &|e| {
+                    matches!(
+                        e,
+                        Hdf5SessionError::Io(IoError::CollectivePrecondition {
+                            phase: "session hard link and object kind"
+                        })
+                    )
+                },
             );
         }
     }
@@ -360,28 +370,21 @@ fn persistent_native_hierarchy_and_protocol() {
         let close_ok = leaf_session
             .as_mut()
             .is_none_or(|session| session.close().is_ok());
-        let all_ok = all_ranks_ok(&world, catalog_ok && close_ok);
         assert!(
-            all_ok,
+            all_ranks_ok(&world, catalog_ok && close_ok),
             "old tree leaf v{version} catalog/close: open_ok={open_ok} catalog={old_leaf_catalog:?} close_ok={close_ok}"
         );
-        let old_leaf_append =
-            Hdf5FileSession::open_append(&old_tree_leaf, comm, &MpiIoOptions::default());
-        let (append_ok, append_err, append_close) = match old_leaf_append {
-            Ok(mut session) => (true, None, session.close().is_ok()),
-            Err(error) => (false, Some(error), true),
-        };
-        let append_expected = !append_ok
-            && matches!(
-                append_err.as_ref(),
-                Some(Hdf5SessionError::Io(IoError::CollectivePrecondition {
-                    phase: "session catalog scalar metadata"
-                }))
-            )
-            && append_close;
-        assert!(
-            all_ranks_ok(&world, append_expected),
-            "old tree leaf v{version} open_append: open_ok={append_ok} err={append_err:?} close={append_close}"
+        assert_session_open_err(
+            Hdf5FileSession::open_append(&old_tree_leaf, comm, &MpiIoOptions::default()),
+            &format!("old tree leaf v{version} open_append"),
+            &|e| {
+                matches!(
+                    e,
+                    Hdf5SessionError::Io(IoError::CollectivePrecondition {
+                        phase: "session catalog scalar metadata"
+                    })
+                )
+            },
         );
     }
     support::root_status(&world, || {
@@ -615,80 +618,50 @@ fn persistent_native_hierarchy_and_protocol() {
     // native call. The old tree bound rejected the 4097-byte name early.
     let invalid_hint = MpiIoOptions::default().hint("", "x");
     let long_external = std::path::PathBuf::from("h".repeat(4097));
-    let long_external_result = Hdf5FileSession::create(&long_external, comm, &invalid_hint);
-    let long_external_detail = match &long_external_result {
-        Ok(_) => "Ok(session)".to_owned(),
-        Err(error) => format!("{error:?}"),
-    };
-    let long_external_passed_path = matches!(
-        &long_external_result,
-        Err(Hdf5SessionError::Io(IoError::InvalidInput(
-            "invalid or duplicate MPI hint"
-        )))
+    assert_session_open_err(
+        Hdf5FileSession::create(&long_external, comm, &invalid_hint),
+        "4097-byte external HDF5 session path must pass path preflight and reach the hint check",
+        &|e| {
+            matches!(
+                e,
+                Hdf5SessionError::Io(IoError::InvalidInput("invalid or duplicate MPI hint"))
+            )
+        },
     );
-    let long_external_all_ok = all_ranks_ok(&world, long_external_passed_path);
-    assert!(
-        long_external_all_ok,
-        "4097-byte external HDF5 session path must pass path preflight and reach the hint check: {long_external_detail}"
-    );
-    if let Ok(mut session) = long_external_result {
-        session.close().unwrap();
-    }
 
-    // #189: the external file path passed to `Hdf5FileSession::open` keeps the
-    // session descriptor rule. A rank-dependent name is the descriptor
-    // agreement phase on every rank, decided before any native open.
     if world.size() > 1 {
         let mixed_external = directory.join(if world.rank() == 0 {
             "mixed-a.h5"
         } else {
             "mixed-b.h5"
         });
-        let mixed_result = Hdf5FileSession::create(&mixed_external, comm, &invalid_hint);
-        let mixed_detail = match &mixed_result {
-            Ok(_) => "Ok(session)".to_owned(),
-            Err(error) => format!("{error:?}"),
-        };
-        let mixed_ok = matches!(
-            &mixed_result,
-            Err(Hdf5SessionError::Io(IoError::CollectivePrecondition {
-                phase: "session descriptor agreement"
-            }))
+        assert_session_open_err(
+            Hdf5FileSession::create(&mixed_external, comm, &invalid_hint),
+            "rank-dependent external HDF5 session path must fail the session descriptor agreement",
+            &|e| {
+                matches!(
+                    e,
+                    Hdf5SessionError::Io(IoError::CollectivePrecondition {
+                        phase: "session descriptor agreement"
+                    })
+                )
+            },
         );
-        assert!(
-            all_ranks_ok(&world, mixed_ok),
-            "rank-dependent external HDF5 session path must fail the session descriptor \
-             agreement, got {mixed_detail}"
-        );
-        if let Ok(mut session) = mixed_result {
-            session.close().unwrap();
-        }
     }
 
-    // #189: an over-bound external name is the descriptor bound phase on every
-    // rank; it is not `InvalidPath` and not the member-path phase. The
-    // deliberately invalid hint would be the next error, so reaching it would
-    // prove the bound was skipped.
     let oversized_path = std::path::PathBuf::from("h".repeat(64 * 1024 + 1));
-    let oversized_result = Hdf5FileSession::create(&oversized_path, comm, &invalid_hint);
-    let oversized_detail = match &oversized_result {
-        Ok(_) => "Ok(session)".to_owned(),
-        Err(error) => format!("{error:?}"),
-    };
-    let oversized_ok = matches!(
-        &oversized_result,
-        Err(Hdf5SessionError::Io(IoError::CollectivePrecondition {
-            phase: "session descriptor bound"
-        }))
+    assert_session_open_err(
+        Hdf5FileSession::create(&oversized_path, comm, &invalid_hint),
+        "64 KiB + 1 external HDF5 session path must fail the session descriptor bound",
+        &|e| {
+            matches!(
+                e,
+                Hdf5SessionError::Io(IoError::CollectivePrecondition {
+                    phase: "session descriptor bound"
+                })
+            )
+        },
     );
-    assert!(
-        all_ranks_ok(&world, oversized_ok),
-        "64 KiB + 1 external HDF5 session path must fail the session descriptor \
-         bound, got {oversized_detail}"
-    );
-    if let Ok(mut session) = oversized_result {
-        session.close().unwrap();
-    }
     // The tree API has no collection writer: a combined-extra array is the
     // documented representation. Member stays the outermost native block.
     let combined_path = directory.join("combined-extra.h5");

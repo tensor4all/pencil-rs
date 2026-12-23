@@ -199,45 +199,37 @@ fn issue143_rank33_cases<
         &format!("write={rank32_write:?} read={rank32_read:?}"),
     );
 
-    let default_path = directory.join("issue143-rank33-default.h5");
-    reset_file(world, &default_path);
-    let result = write_hdf5(&default_path, rank33_source.view());
-    world.barrier();
-    let absent = if world.rank() == 0 {
-        default_path
-            .try_exists()
-            .map(|exists| !exists)
-            .unwrap_or(false)
-    } else {
-        true
+    let mut check_rank33_write = |file: &str, label: &str, opts: Option<&Hdf5WriteOptions>| {
+        let p = directory.join(file);
+        reset_file(world, &p);
+        let result = match opts {
+            Some(opts) => write_hdf5_with_options(&p, rank33_source.view(), opts),
+            None => write_hdf5(&p, rank33_source.view()),
+        };
+        world.barrier();
+        let absent = if world.rank() == 0 {
+            p.try_exists().map(|exists| !exists).unwrap_or(false)
+        } else {
+            true
+        };
+        record_issue143(
+            world,
+            &mut failures,
+            label,
+            matches!(&result, Err(IoError::SizeLimit { what: "HDF5 rank" })) && absent,
+            &format!("{result:?} file_absent={absent}"),
+        );
     };
-    record_issue143(
-        world,
-        &mut failures,
+    check_rank33_write(
+        "issue143-rank33-default.h5",
         "rank33_default_write_preflight_no_file",
-        matches!(&result, Err(IoError::SizeLimit { what: "HDF5 rank" })) && absent,
-        &format!("{result:?} file_absent={absent}"),
+        None,
     );
-
-    let unchunked_path = directory.join("issue143-rank33-unchunked.h5");
-    reset_file(world, &unchunked_path);
     let unchunked = Hdf5WriteOptions::default().mode(MpiIoMode::Collective);
-    let result = write_hdf5_with_options(&unchunked_path, rank33_source.view(), &unchunked);
-    world.barrier();
-    let absent = if world.rank() == 0 {
-        unchunked_path
-            .try_exists()
-            .map(|exists| !exists)
-            .unwrap_or(false)
-    } else {
-        true
-    };
-    record_issue143(
-        world,
-        &mut failures,
+    check_rank33_write(
+        "issue143-rank33-unchunked.h5",
         "rank33_unchunked_write_preflight_no_file",
-        matches!(&result, Err(IoError::SizeLimit { what: "HDF5 rank" })) && absent,
-        &format!("{result:?} file_absent={absent}"),
+        Some(&unchunked),
     );
 
     let read_path = directory.join("issue143-rank33-read.h5");
@@ -871,56 +863,79 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
     ));
     world.barrier();
 
-    prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
-        h5(dataset.delete_attr("pencil_io_width"))
-    });
-    assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::MetadataMismatch {
-                field: "missing HDF5 attribute"
-            }
-        )
-    });
-
-    prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
-        h5(dataset.delete_attr("pencil_io_type"))?;
-        let attr = h5(dataset.new_attr::<u32>().create("pencil_io_type"))?;
-        h5(attr.as_writer().write_scalar(&5u32))
-    });
-    assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::MetadataMismatch {
-                field: "HDF5 attribute type or shape"
-            }
-        )
-    });
-
-    prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
-        replace_u64_attr(dataset, "pencil_io_width", &[4, 4])
-    });
-    assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::MetadataMismatch {
-                field: "HDF5 attribute type or shape"
-            }
-        )
-    });
-
-    for version in [1u64, 2, 3] {
-        prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
-            replace_u64_attr(dataset, "pencil_io_version", &[version])
-        });
-        assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
+    let mismatch = |field: &'static str| move |error: &IoError| matches!(error, IoError::MetadataMismatch { field: found } if *found == field);
+    let check_leaf = |mutate: fn(&hdf5_metno::Dataset) -> Result<(), String>,
+                      expected: &dyn Fn(&IoError) -> bool,
+                      dst: &mut PencilArray<i32, 2, 2>| {
+        prepare_leaf_case(&world, &baseline_path, &case_path, mutate);
+        assert_hdf5_failure(&world, &case_path, dst, expected);
+    };
+    check_leaf(
+        |d| h5(d.delete_attr("pencil_io_width")),
+        &mismatch("missing HDF5 attribute"),
+        &mut destination,
+    );
+    check_leaf(
+        |d| {
+            h5(d.delete_attr("pencil_io_type"))?;
+            let attr = h5(d.new_attr::<u32>().create("pencil_io_type"))?;
+            h5(attr.as_writer().write_scalar(&5u32))
+        },
+        &mismatch("HDF5 attribute type or shape"),
+        &mut destination,
+    );
+    check_leaf(
+        |d| replace_u64_attr(d, "pencil_io_width", &[4, 4]),
+        &mismatch("HDF5 attribute type or shape"),
+        &mut destination,
+    );
+    check_leaf(
+        |d| replace_u64_attr(d, "pencil_io_commit", &[7]),
+        &|e| {
             matches!(
-                error,
-                IoError::MetadataMismatch {
-                    field: "version, rank, or type"
+                e,
+                IoError::InvalidFile {
+                    reason: "HDF5 commit marker"
                 }
             )
+        },
+        &mut destination,
+    );
+    check_leaf(
+        |d| replace_u64_attr(d, "pencil_io_commit", &[INCOMPLETE_MARKER]),
+        &|e| matches!(e, IoError::IncompleteFile),
+        &mut destination,
+    );
+    // #180: invalid scalar descriptor remains primary when also uncommitted.
+    check_leaf(
+        |d| {
+            replace_u64_attr(d, "pencil_io_commit", &[INCOMPLETE_MARKER])?;
+            replace_u64_attr(d, "pencil_io_type", &[99])
+        },
+        &mismatch("version, rank, or type"),
+        &mut destination,
+    );
+    check_leaf(
+        |d| replace_u64_attr(d, "pencil_io_global_shape", &[4, 4]),
+        &mismatch("shape or writer provenance"),
+        &mut destination,
+    );
+    check_leaf(
+        |d| replace_u64_attr(d, "pencil_io_writer_grid", &[1, 1, 1]),
+        &mismatch("shape or writer provenance"),
+        &mut destination,
+    );
+
+    for version in [1u64, 2, 3] {
+        prepare_leaf_case(&world, &baseline_path, &case_path, |d| {
+            replace_u64_attr(d, "pencil_io_version", &[version])
         });
+        assert_hdf5_failure(
+            &world,
+            &case_path,
+            &mut destination,
+            mismatch("version, rank, or type"),
+        );
         let catalog = read_hdf5_catalog(&case_path, catalog_topology.communicator());
         let catalog_ok = matches!(
             &catalog,
@@ -928,9 +943,8 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
                 phase: "HDF5 catalog metadata"
             }))
         );
-        let catalog_all_ok = all_ranks(&world, catalog_ok);
         assert!(
-            catalog_all_ok,
+            all_ranks(&world, catalog_ok),
             "old leaf version {version} catalog: {catalog:?}"
         );
     }
@@ -954,8 +968,8 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
     // longer reads, so both paths name the code instead of calling the file
     // malformed, and the destination stays untouched.
     for code in [1u64, 2, 3, 4, 6, 8] {
-        prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
-            replace_u64_attr(dataset, "pencil_io_type", &[code])
+        prepare_leaf_case(&world, &baseline_path, &case_path, |d| {
+            replace_u64_attr(d, "pencil_io_type", &[code])
         });
         assert_hdf5_failure(
             &world,
@@ -981,30 +995,22 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
         .enumerate()
     {
         let old_path = directory.join(format!("old-namespace-{}.h5", index + 1));
-        root_status(&world, || {
-            std::fs::copy(&baseline_path, &old_path).map_err(|e| e.to_string())?;
-            let file = h5(File::open_rw(&old_path))?;
+        prepare_case(&world, &baseline_path, &old_path, |p| {
+            let file = h5(File::open_rw(p))?;
             file.relink("pencil_io_v4", group)
                 .map_err(|e| e.to_string())?;
             h5(file.close())
         });
-        world.barrier();
         destination.as_mut_slice().fill(-111);
-        let before = destination.as_slice().to_vec();
-        let read = read_hdf5(&old_path, destination.view_mut());
-        let read_ok = matches!(
-            &read,
-            Err(IoError::Native {
-                operation: "HDF5 group open",
-                ..
-            })
-        );
-        let unchanged = destination.as_slice() == before.as_slice();
-        let read_all_ok = all_ranks(&world, read_ok && unchanged);
-        assert!(
-            read_all_ok,
-            "old namespace {group} read: read_ok={read_ok} unchanged={unchanged} result={read:?}"
-        );
+        assert_hdf5_failure(&world, &old_path, &mut destination, |error| {
+            matches!(
+                error,
+                IoError::Native {
+                    operation: "HDF5 group open",
+                    ..
+                }
+            )
+        });
         let catalog = read_hdf5_catalog(&old_path, catalog_topology.communicator());
         let catalog_ok = matches!(
             &catalog,
@@ -1012,112 +1018,22 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
                 phase: "HDF5 catalog recognized group"
             }))
         );
-        let catalog_all_ok = all_ranks(&world, catalog_ok);
-        assert!(catalog_all_ok, "old namespace {group} catalog: {catalog:?}");
+        assert!(
+            all_ranks(&world, catalog_ok),
+            "old namespace {group} catalog: {catalog:?}"
+        );
         world.barrier();
     }
 
-    prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
-        replace_u64_attr(dataset, "pencil_io_commit", &[7])
-    });
-    assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::InvalidFile {
-                reason: "HDF5 commit marker"
-            }
-        )
-    });
-
-    prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
-        replace_u64_attr(dataset, "pencil_io_commit", &[INCOMPLETE_MARKER])
-    });
-    assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
-        matches!(error, IoError::IncompleteFile)
-    });
-
-    // #180: an invalid scalar descriptor remains primary when the same file is
-    // also uncommitted. The commit marker is checked by the same gate, but the
-    // scalar metadata failure is the scalar-priority error on every rank.
-    prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
-        replace_u64_attr(dataset, "pencil_io_commit", &[INCOMPLETE_MARKER])?;
-        replace_u64_attr(dataset, "pencil_io_type", &[99])
-    });
-    assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::MetadataMismatch {
-                field: "version, rank, or type"
-            }
-        )
-    });
-
-    prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
-        replace_u64_attr(dataset, "pencil_io_global_shape", &[4, 4])
-    });
-    assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::MetadataMismatch {
-                field: "shape or writer provenance"
-            }
-        )
-    });
-
-    // The writer grid rank may not exceed the spatial rank.
-    prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
-        replace_u64_attr(dataset, "pencil_io_writer_grid", &[1, 1, 1])
-    });
-    assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::MetadataMismatch {
-                field: "shape or writer provenance"
-            }
-        )
-    });
-
-    prepare_case(&world, &baseline_path, &case_path, |case| {
-        recreate_dataset(
-            case,
-            size,
-            &[2, 5, 4],
-            DatasetKind::F64,
-            5,
-            4,
-            &[2],
-            &[4, 5],
-        )
-    });
-    assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::MetadataMismatch {
-                field: "dataset datatype"
-            }
-        )
-    });
-
-    prepare_case(&world, &baseline_path, &case_path, |case| {
-        recreate_dataset(
-            case,
-            size,
-            &[2, 5, 3],
-            DatasetKind::I32,
-            5,
-            4,
-            &[2],
-            &[4, 5],
-        )
-    });
-    assert_hdf5_failure(&world, &case_path, &mut destination, |error| {
-        matches!(
-            error,
-            IoError::MetadataMismatch {
-                field: "dataset dimensions"
-            }
-        )
-    });
+    for (shape, kind, field) in [
+        ([2, 5, 4], DatasetKind::F64, "dataset datatype"),
+        ([2, 5, 3], DatasetKind::I32, "dataset dimensions"),
+    ] {
+        prepare_case(&world, &baseline_path, &case_path, |case| {
+            recreate_dataset(case, size, &shape, kind, 5, 4, &[2], &[4, 5])
+        });
+        assert_hdf5_failure(&world, &case_path, &mut destination, mismatch(field));
+    }
 
     read_hdf5(&baseline_path, destination.view_mut()).unwrap();
     assert_i32_values(&destination);

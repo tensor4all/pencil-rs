@@ -445,42 +445,22 @@ fn mpi_file_session_lifecycle_and_collective_errors() {
         }))) => true,
         Err(_) => false,
     };
-    for (index, magic) in [b"PIONAM01", b"PIONAM02", b"PIONAM03"]
-        .into_iter()
-        .enumerate()
-    {
+    for (label, offset, patch) in [
+        ("old container magic 1", 0usize, *b"PIONAM01"),
+        ("old container magic 2", 0, *b"PIONAM02"),
+        ("old container magic 3", 0, *b"PIONAM03"),
+        ("old container version 1", 8, 1u64.to_le_bytes()),
+        ("old container version 2", 8, 2u64.to_le_bytes()),
+        ("old container version 3", 8, 3u64.to_le_bytes()),
+    ] {
         let mut bytes = header_image.clone();
-        bytes[..8].copy_from_slice(magic);
+        bytes[offset..offset + 8].copy_from_slice(&patch);
         install_header(&bytes);
         let read_open = header_rejected(MpiFileSession::open_read(comm, &header_path, &options));
         let append_open =
             header_rejected(MpiFileSession::open_append(comm, &header_path, &options));
-        assert!(
-            all_ranks_ok(&world, read_open),
-            "old container magic {} open_read",
-            index + 1
-        );
-        assert!(
-            all_ranks_ok(&world, append_open),
-            "old container magic {} open_append",
-            index + 1
-        );
-    }
-    for version in [1u64, 2, 3] {
-        let mut bytes = header_image.clone();
-        bytes[8..16].copy_from_slice(&version.to_le_bytes());
-        install_header(&bytes);
-        let read_open = header_rejected(MpiFileSession::open_read(comm, &header_path, &options));
-        let append_open =
-            header_rejected(MpiFileSession::open_append(comm, &header_path, &options));
-        assert!(
-            all_ranks_ok(&world, read_open),
-            "old container version {version} open_read"
-        );
-        assert!(
-            all_ranks_ok(&world, append_open),
-            "old container version {version} open_append"
-        );
+        assert!(all_ranks_ok(&world, read_open), "{label} open_read");
+        assert!(all_ranks_ok(&world, append_open), "{label} open_append");
     }
 
     // The 32-byte v4 container opens with an empty session catalog; the strict

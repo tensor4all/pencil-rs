@@ -780,6 +780,12 @@ fn serial_hdf5_contract() {
     rejected(&base, &[2, 4], &[2, 3], &mut [0i64; 48]);
 
     let bad = dir.join("bad.h5");
+    let mutate_bad = |src: &Path, f: &dyn Fn(&File)| {
+        fs::copy(src, &bad).unwrap();
+        let file = File::open_rw(&bad).unwrap();
+        f(&file);
+        file.close().unwrap();
+    };
     for (name, values) in [
         ("version", &[1][..]),
         ("version", &[2][..]),
@@ -801,15 +807,14 @@ fn serial_hdf5_contract() {
         ("writer_permutation", &[0, 2][..]),
         ("writer_permutation", &[0][..]),
     ] {
-        fs::copy(&base, &bad).unwrap();
-        let file = File::open_rw(&bad).unwrap();
-        attribute(
-            &file.dataset(DATA).unwrap(),
-            &format!("pencil_io_{name}"),
-            &[values.len()],
-            values,
-        );
-        file.close().unwrap();
+        mutate_bad(&base, &|file| {
+            attribute(
+                &file.dataset(DATA).unwrap(),
+                &format!("pencil_io_{name}"),
+                &[values.len()],
+                values,
+            );
+        });
         let error = rejected(&bad, &[2, 4], &[2, 3], &mut destination);
         match name {
             "commit" if values[0] == 0 => assert!(matches!(error, IoError::InvalidFile { .. })),
@@ -826,15 +831,14 @@ fn serial_hdf5_contract() {
         }
     }
     for code in [1u64, 2, 3, 4, 6] {
-        fs::copy(&base, &bad).unwrap();
-        let file = File::open_rw(&bad).unwrap();
-        attribute(
-            &file.dataset(DATA).unwrap(),
-            "pencil_io_type",
-            &[1],
-            &[code],
-        );
-        file.close().unwrap();
+        mutate_bad(&base, &|file| {
+            attribute(
+                &file.dataset(DATA).unwrap(),
+                "pencil_io_type",
+                &[1],
+                &[code],
+            );
+        });
         let error = rejected(&bad, &[2, 4], &[2, 3], &mut destination);
         assert!(
             matches!(error, IoError::UnsupportedScalar { code: found } if found == code),
@@ -842,51 +846,44 @@ fn serial_hdf5_contract() {
         );
     }
     // Only a v4 header states v4 codes; another version stays a mismatch.
-    fs::copy(&base, &bad).unwrap();
-    let file = File::open_rw(&bad).unwrap();
-    attribute(&file.dataset(DATA).unwrap(), "pencil_io_type", &[1], &[2]);
-    attribute(
-        &file.dataset(DATA).unwrap(),
-        "pencil_io_version",
-        &[1],
-        &[3],
-    );
-    file.close().unwrap();
+    mutate_bad(&base, &|file| {
+        let ds = file.dataset(DATA).unwrap();
+        attribute(&ds, "pencil_io_type", &[1], &[2]);
+        attribute(&ds, "pencil_io_version", &[1], &[3]);
+    });
     let error = rejected(&bad, &[2, 4], &[2, 3], &mut destination);
     assert!(
         matches!(error, IoError::MetadataMismatch { .. }),
         "retired code in a v3 header: {error}"
     );
     for case in ["missing", "rank2", "oversized", "u32", "datatype", "shape"] {
-        fs::copy(&base, &bad).unwrap();
-        let file = File::open_rw(&bad).unwrap();
-        let dataset = file.dataset(DATA).unwrap();
-        match case {
-            "missing" => dataset.delete_attr("pencil_io_width").unwrap(),
-            "rank2" => attribute(&dataset, "pencil_io_global_shape", &[1, 2], &[2u64, 4]),
-            "oversized" => attribute(&dataset, "pencil_io_writer_grid", &[1025], &[1u64; 1025]),
-            "u32" => attribute(&dataset, "pencil_io_type", &[1], &[10u32]),
-            _ => {
-                file.unlink(DATA).unwrap();
-                let replacement = if case == "datatype" {
-                    file.new_dataset::<u64>()
-                        .shape([3, 2, 4, 2])
-                        .create(DATA)
-                        .unwrap()
-                } else {
-                    file.new_dataset::<f64>()
-                        .shape([2, 3, 4, 2])
-                        .create(DATA)
-                        .unwrap()
-                };
-                for name in dataset.attr_names().unwrap() {
-                    let values = dataset.attr(&name).unwrap().read_raw::<u64>().unwrap();
-                    attribute(&replacement, &name, &[values.len()], &values);
+        mutate_bad(&base, &|file| {
+            let dataset = file.dataset(DATA).unwrap();
+            match case {
+                "missing" => dataset.delete_attr("pencil_io_width").unwrap(),
+                "rank2" => attribute(&dataset, "pencil_io_global_shape", &[1, 2], &[2u64, 4]),
+                "oversized" => attribute(&dataset, "pencil_io_writer_grid", &[1025], &[1u64; 1025]),
+                "u32" => attribute(&dataset, "pencil_io_type", &[1], &[10u32]),
+                _ => {
+                    file.unlink(DATA).unwrap();
+                    let replacement = if case == "datatype" {
+                        file.new_dataset::<u64>()
+                            .shape([3, 2, 4, 2])
+                            .create(DATA)
+                            .unwrap()
+                    } else {
+                        file.new_dataset::<f64>()
+                            .shape([2, 3, 4, 2])
+                            .create(DATA)
+                            .unwrap()
+                    };
+                    for name in dataset.attr_names().unwrap() {
+                        let values = dataset.attr(&name).unwrap().read_raw::<u64>().unwrap();
+                        attribute(&replacement, &name, &[values.len()], &values);
+                    }
                 }
             }
-        }
-        drop(dataset);
-        file.close().unwrap();
+        });
         let error = rejected(&bad, &[2, 4], &[2, 3], &mut destination);
         assert!(
             matches!(error, IoError::MetadataMismatch { .. }),
@@ -895,28 +892,25 @@ fn serial_hdf5_contract() {
     }
     // A file carrying only the legacy v1 namespace is rejected, never
     // reinterpreted as a v4 payload.
-    fs::copy(&base, &bad).unwrap();
-    let file = File::open_rw(&bad).unwrap();
-    file.unlink(DATA).unwrap();
-    let legacy = file.create_group("pencil_io_v1").unwrap();
-    legacy
-        .new_dataset::<f64>()
-        .shape([2, 3, 2, 4])
-        .create("data")
-        .unwrap();
-    drop(legacy);
-    file.close().unwrap();
+    mutate_bad(&base, &|file| {
+        file.unlink(DATA).unwrap();
+        let legacy = file.create_group("pencil_io_v1").unwrap();
+        legacy
+            .new_dataset::<f64>()
+            .shape([2, 3, 2, 4])
+            .create("data")
+            .unwrap();
+    });
     rejected(&bad, &[2, 4], &[2, 3], &mut destination);
 
-    fs::copy(dir.join("10-0.h5"), &bad).unwrap();
-    let file = File::open_rw(&bad).unwrap();
-    attribute(
-        &file.dataset(DATA).unwrap(),
-        "pencil_io_extra_shape",
-        &[0],
-        &[] as &[u64],
-    );
-    file.close().unwrap();
+    mutate_bad(&dir.join("10-0.h5"), &|file| {
+        attribute(
+            &file.dataset(DATA).unwrap(),
+            "pencil_io_extra_shape",
+            &[0],
+            &[] as &[u64],
+        );
+    });
     rejected(&bad, &[2, 4], &[], &mut [nan; 8]);
     fs::remove_dir_all(&dir).unwrap();
 }

@@ -155,81 +155,112 @@ fn descriptor_rejected<C: CommunicatorCollectives>(
     assert_eq!(all, 1, "all ranks must reject the descriptor");
 }
 
+macro_rules! check_named_mismatches {
+    (
+        $world:expr, $directory:expr, $source:expr, $prefix:literal,
+        $wopt:ty, $ropt:ty, $cases:expr, $chunk_case:expr, $legacy_case:expr,
+        $write_legacy:ident, $write_opts:ident,
+        $append_legacy:ident, $append_opts:ident,
+        $read_legacy:ident, $read_opts:ident
+        $(, chunk_mut: $chunk_fn:expr)?
+    ) => {{
+        use pencil_io::*;
+        let matched = <$wopt>::default()
+            .mode(MpiIoMode::Independent)
+            .hint("access", "write");
+        let read_matched = <$ropt>::default()
+            .mode(MpiIoMode::Independent)
+            .hint("access", "write");
+        let mut destination = array($world, [1, $world.size() as usize], -888);
+        let second = array($world, [$world.size() as usize, 1], 19);
+        // The guard is collective; one-rank runs still exercise matched recovery below.
+        for case in 0..$cases {
+            let path = $directory.join(format!("{}-{case}", $prefix));
+            let mut differing = <$wopt>::default();
+            let mut read_differing = <$ropt>::default();
+            if $world.rank() != 0 {
+                match case {
+                    0 => {
+                        differing = differing.mode(MpiIoMode::Independent);
+                        read_differing = read_differing.mode(MpiIoMode::Independent);
+                    }
+                    1 => {
+                        differing = differing.hint("access", "write");
+                        read_differing = read_differing.hint("access", "write");
+                    }
+                    $(2 => differing = ($chunk_fn)(differing),)?
+                    // Keep defaults: only API selection differs in the legacy case.
+                    _ => {}
+                }
+            }
+            let legacy = case == $legacy_case && $world.rank() == 0;
+            if $world.size() > 1 {
+                let result = if legacy {
+                    $write_legacy(&path, "one", $source.view())
+                } else {
+                    $write_opts(&path, "one", $source.view(), &differing)
+                };
+                descriptor_rejected($world, result);
+                assert!(!path.exists(), "mismatch must precede file creation");
+            }
+            $write_opts(&path, "one", $source.view(), &matched).unwrap();
+            if $world.size() > 1 {
+                let before = std::fs::read(&path).unwrap();
+                let result = if legacy {
+                    $append_legacy(&path, "two", second.view())
+                } else {
+                    $append_opts(&path, "two", second.view(), &differing)
+                };
+                descriptor_rejected($world, result);
+                assert_eq!(
+                    std::fs::read(&path).unwrap(),
+                    before,
+                    "failed append changed the original file"
+                );
+                if Some(case) != $chunk_case {
+                    destination.as_mut_slice().fill(-888);
+                    let result = if legacy {
+                        $read_legacy(&path, "one", destination.view_mut())
+                    } else {
+                        $read_opts(&path, "one", destination.view_mut(), &read_differing)
+                    };
+                    descriptor_rejected($world, result);
+                    assert!(destination.as_slice().iter().all(|&x| x == -888));
+                }
+            }
+            $read_opts(&path, "one", destination.view_mut(), &read_matched).unwrap();
+            assert!(destination.as_slice().iter().all(|&x| x == 7));
+            $append_opts(&path, "two", second.view(), &matched).unwrap();
+            $read_opts(&path, "two", destination.view_mut(), &read_matched).unwrap();
+            assert!(destination.as_slice().iter().all(|&x| x == 19));
+            $read_opts(&path, "one", destination.view_mut(), &read_matched).unwrap();
+            assert!(destination.as_slice().iter().all(|&x| x == 7));
+        }
+    }};
+}
+
 fn named_mpi_mismatches<C: CommunicatorCollectives>(
     world: &C,
     directory: &std::path::Path,
     source: &PencilArray<i32, 2, 2>,
 ) {
-    use pencil_io::*;
-
-    let matched = MpiIoOptions::default()
-        .mode(MpiIoMode::Independent)
-        .hint("access", "write");
-    let read_matched = MpiIoOptions::default()
-        .mode(MpiIoMode::Independent)
-        .hint("access", "write");
-    let mut destination = array(world, [1, world.size() as usize], -888);
-    let second = array(world, [world.size() as usize, 1], 19);
-    // The guard is collective; one-rank runs still exercise matched recovery below.
-    for case in 0..3 {
-        let path = directory.join(format!("named-mpi-mismatch-{case}"));
-        let mut differing = MpiIoOptions::default();
-        let mut read_differing = MpiIoOptions::default();
-        if world.rank() != 0 {
-            match case {
-                0 => {
-                    differing = differing.mode(MpiIoMode::Independent);
-                    read_differing = read_differing.mode(MpiIoMode::Independent);
-                }
-                1 => {
-                    differing = differing.hint("access", "write");
-                    read_differing = read_differing.hint("access", "write");
-                }
-                // Keep defaults: only API selection differs in the legacy case.
-                _ => {}
-            }
-        }
-        let legacy = case == 2 && world.rank() == 0;
-        if world.size() > 1 {
-            let result = if legacy {
-                write_mpi_named(&path, "one", source.view())
-            } else {
-                write_mpi_named_with_options(&path, "one", source.view(), &differing)
-            };
-            descriptor_rejected(world, result);
-            assert!(!path.exists(), "mismatch must precede file creation");
-        }
-        write_mpi_named_with_options(&path, "one", source.view(), &matched).unwrap();
-        if world.size() > 1 {
-            let before = std::fs::read(&path).unwrap();
-            let result = if legacy {
-                append_mpi_named(&path, "two", second.view())
-            } else {
-                append_mpi_named_with_options(&path, "two", second.view(), &differing)
-            };
-            descriptor_rejected(world, result);
-            assert_eq!(
-                std::fs::read(&path).unwrap(),
-                before,
-                "failed append changed the original file"
-            );
-            destination.as_mut_slice().fill(-888);
-            let result = if legacy {
-                read_mpi_named(&path, "one", destination.view_mut())
-            } else {
-                read_mpi_named_with_options(&path, "one", destination.view_mut(), &read_differing)
-            };
-            descriptor_rejected(world, result);
-            assert!(destination.as_slice().iter().all(|&x| x == -888));
-        }
-        read_mpi_named_with_options(&path, "one", destination.view_mut(), &read_matched).unwrap();
-        assert!(destination.as_slice().iter().all(|&x| x == 7));
-        append_mpi_named_with_options(&path, "two", second.view(), &matched).unwrap();
-        read_mpi_named_with_options(&path, "two", destination.view_mut(), &read_matched).unwrap();
-        assert!(destination.as_slice().iter().all(|&x| x == 19));
-        read_mpi_named_with_options(&path, "one", destination.view_mut(), &read_matched).unwrap();
-        assert!(destination.as_slice().iter().all(|&x| x == 7));
-    }
+    check_named_mismatches!(
+        world,
+        directory,
+        source,
+        "named-mpi-mismatch",
+        MpiIoOptions,
+        MpiIoOptions,
+        3,
+        None::<usize>,
+        2,
+        write_mpi_named,
+        write_mpi_named_with_options,
+        append_mpi_named,
+        append_mpi_named_with_options,
+        read_mpi_named,
+        read_mpi_named_with_options
+    );
 }
 
 #[cfg(feature = "parallel-hdf5")]
@@ -238,85 +269,14 @@ fn named_hdf5_mismatches<C: CommunicatorCollectives>(
     directory: &std::path::Path,
     source: &PencilArray<i32, 2, 2>,
 ) {
-    use pencil_io::*;
-
-    let matched = Hdf5WriteOptions::default()
-        .mode(MpiIoMode::Independent)
-        .hint("access", "write");
-    let read_matched = Hdf5ReadOptions::default()
-        .mode(MpiIoMode::Independent)
-        .hint("access", "write");
-    let mut destination = array(world, [1, world.size() as usize], -888);
-    let second = array(world, [world.size() as usize, 1], 19);
-    // The guard is collective; one-rank runs still exercise matched recovery below.
-    for case in 0..4 {
-        let path = directory.join(format!("named-hdf5-mismatch-{case}"));
-        let mut differing = Hdf5WriteOptions::default();
-        let mut read_differing = Hdf5ReadOptions::default();
-        if world.rank() != 0 {
-            match case {
-                0 => {
-                    differing = differing.mode(MpiIoMode::Independent);
-                    read_differing = read_differing.mode(MpiIoMode::Independent);
-                }
-                1 => {
-                    differing = differing.hint("access", "write");
-                    read_differing = read_differing.hint("access", "write");
-                }
-                2 => differing = differing.chunks(vec![1, 1]),
-                // Keep defaults: only API selection differs in the legacy case.
-                _ => {}
-            }
-        }
-        let legacy = case == 3 && world.rank() == 0;
-        if world.size() > 1 {
-            let result = if legacy {
-                write_hdf5_named(&path, "one", source.view())
-            } else {
-                write_hdf5_named_with_options(&path, "one", source.view(), &differing)
-            };
-            descriptor_rejected(world, result);
-            assert!(!path.exists(), "mismatch must precede file creation");
-        }
-        write_hdf5_named_with_options(&path, "one", source.view(), &matched).unwrap();
-        if world.size() > 1 {
-            let before = std::fs::read(&path).unwrap();
-            let result = if legacy {
-                append_hdf5_named(&path, "two", second.view())
-            } else {
-                append_hdf5_named_with_options(&path, "two", second.view(), &differing)
-            };
-            descriptor_rejected(world, result);
-            assert_eq!(
-                std::fs::read(&path).unwrap(),
-                before,
-                "failed append changed the original file"
-            );
-            // Chunk layout is a write-only option.
-            if case != 2 {
-                destination.as_mut_slice().fill(-888);
-                let result = if legacy {
-                    read_hdf5_named(&path, "one", destination.view_mut())
-                } else {
-                    read_hdf5_named_with_options(
-                        &path,
-                        "one",
-                        destination.view_mut(),
-                        &read_differing,
-                    )
-                };
-                descriptor_rejected(world, result);
-                assert!(destination.as_slice().iter().all(|&x| x == -888));
-            }
-        }
-        read_hdf5_named_with_options(&path, "one", destination.view_mut(), &read_matched).unwrap();
-        assert!(destination.as_slice().iter().all(|&x| x == 7));
-        append_hdf5_named_with_options(&path, "two", second.view(), &matched).unwrap();
-        read_hdf5_named_with_options(&path, "two", destination.view_mut(), &read_matched).unwrap();
-        assert!(destination.as_slice().iter().all(|&x| x == 19));
-        read_hdf5_named_with_options(&path, "one", destination.view_mut(), &read_matched).unwrap();
-        assert!(destination.as_slice().iter().all(|&x| x == 7));
-    }
+    check_named_mismatches!(
+        world, directory, source, "named-hdf5-mismatch",
+        Hdf5WriteOptions, Hdf5ReadOptions, 4, Some(2usize), 3,
+        write_hdf5_named, write_hdf5_named_with_options,
+        append_hdf5_named, append_hdf5_named_with_options,
+        read_hdf5_named, read_hdf5_named_with_options,
+        chunk_mut: |opts: Hdf5WriteOptions| opts.chunks(vec![1, 1])
+    );
 }
 
 #[test]

@@ -366,183 +366,130 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
 
     let invalid = |reason: &'static str| move |error: &IoError| matches!(error, IoError::InvalidFile { reason: found } if *found == reason);
     let mismatch = |field: &'static str| move |error: &IoError| matches!(error, IoError::MetadataMismatch { field: found } if *found == field);
+    let check = |mutate: fn(&mut Vec<u8>) -> Result<(), String>,
+                 expected: fn(&IoError) -> bool,
+                 dst: &mut PencilArray<i32, 2, 2>| {
+        prepare_case(&world, &baseline_path, &case_path, mutate);
+        assert_mpi_failure(&world, &case_path, dst, expected);
+    };
+    let check_reason = |mutate: fn(&mut Vec<u8>) -> Result<(), String>,
+                        reason: &'static str,
+                        dst: &mut PencilArray<i32, 2, 2>| {
+        prepare_case(&world, &baseline_path, &case_path, mutate);
+        assert_mpi_failure(&world, &case_path, dst, invalid(reason));
+    };
+    let check_mismatch = |mutate: fn(&mut Vec<u8>) -> Result<(), String>,
+                          field: &'static str,
+                          dst: &mut PencilArray<i32, 2, 2>| {
+        prepare_case(&world, &baseline_path, &case_path, mutate);
+        assert_mpi_failure(&world, &case_path, dst, mismatch(field));
+    };
 
-    prepare_case(&world, &baseline_path, &case_path, |bytes| {
-        bytes[0] = b'X';
-        Ok(())
-    });
-    assert_mpi_failure(&world, &case_path, &mut destination, invalid("magic"));
-
-    prepare_case(&world, &baseline_path, &case_path, |bytes| {
-        patch_u64(bytes, 8, 2)
-    });
-    assert_mpi_failure(&world, &case_path, &mut destination, invalid("version"));
-
-    prepare_case(&world, &baseline_path, &case_path, |bytes| {
-        patch_u64(bytes, 40, 99)
-    });
-    assert_mpi_failure(
-        &world,
-        &case_path,
+    // An empty writer grid must not preempt the type check in the prefix, the
+    // reserved field must stay zero, writer grid provenance must stay positive
+    // with rank <= spatial rank, and a declared payload defect precedes short
+    // file length while type mismatch precedes physical truncation.
+    check_reason(
+        |b| {
+            b[0] = b'X';
+            Ok(())
+        },
+        "magic",
         &mut destination,
-        invalid("type descriptor"),
     );
-
-    // An empty writer grid must not preempt the type check in the prefix.
-    prepare_case(&world, &baseline_path, &case_path, |bytes| {
-        bytes.drain(112..136);
-        patch_u64(bytes, 16, 128)?;
-        patch_u64(bytes, 40, 99)?;
-        patch_u64(bytes, 56, 0)?;
-        patch_u64(bytes, 64, 128)?;
-        patch_u64(bytes, 80, 0)
-    });
-    assert_mpi_failure(
-        &world,
-        &case_path,
+    check_reason(|b| patch_u64(b, 8, 2), "version", &mut destination);
+    check_reason(
+        |b| patch_u64(b, 40, 99),
+        "type descriptor",
         &mut destination,
-        invalid("type descriptor"),
     );
-
-    // The reserved header field must be zero.
-    prepare_case(&world, &baseline_path, &case_path, |bytes| {
-        patch_u64(bytes, 88, 1)
-    });
-    assert_mpi_failure(
-        &world,
-        &case_path,
+    check_reason(
+        |b| {
+            b.drain(112..136);
+            patch_u64(b, 16, 128)?;
+            patch_u64(b, 40, 99)?;
+            patch_u64(b, 56, 0)?;
+            patch_u64(b, 64, 128)?;
+            patch_u64(b, 80, 0)
+        },
+        "type descriptor",
         &mut destination,
-        invalid("reserved field"),
     );
-
-    // The first writer-grid dimension is provenance metadata and must stay a
-    // positive extent even though it is not a reader-layout requirement.
-    prepare_case(&world, &baseline_path, &case_path, |bytes| {
-        patch_u64(bytes, 120, 0)
-    });
-    assert_mpi_failure(
-        &world,
-        &case_path,
+    check_reason(|b| patch_u64(b, 88, 1), "reserved field", &mut destination);
+    check_reason(
+        |b| patch_u64(b, 120, 0),
+        "header metadata",
         &mut destination,
-        invalid("header metadata"),
     );
-
-    // The writer grid rank may not exceed the spatial rank.
-    prepare_case(&world, &baseline_path, &case_path, |bytes| {
-        patch_u64(bytes, 80, 3)?;
-        bytes.splice(136..136, 1u64.to_le_bytes());
-        patch_u64(bytes, 16, 160)?;
-        patch_u64(bytes, 64, 160)
-    });
-    assert_mpi_failure(&world, &case_path, &mut destination, invalid("rank bound"));
-
-    // A valid header with a different logical extent is a metadata mismatch.
-    prepare_case(&world, &baseline_path, &case_path, |bytes| {
-        patch_u64(bytes, 96, 3)?;
-        patch_u64(bytes, 72, 2 * 3 * 5 * 4)?;
-        bytes.truncate(152 + 2 * 3 * 5 * 4);
-        Ok(())
-    });
-    assert_mpi_failure(
-        &world,
-        &case_path,
+    check_reason(
+        |b| {
+            patch_u64(b, 80, 3)?;
+            b.splice(136..136, 1u64.to_le_bytes());
+            patch_u64(b, 16, 160)?;
+            patch_u64(b, 64, 160)
+        },
+        "rank bound",
         &mut destination,
-        mismatch("global shape"),
     );
-
-    // A different-type view and a physically short payload can be present at
-    // the same time. The header stays structurally consistent (f32 code 9 with
-    // the same 4-byte width and payload extent as the stored i32 data), so only
-    // the actual file is truncated. The reader compares the logical view with
-    // the committed header before it reports the file-length defect, so the
-    // type mismatch remains primary.
-    prepare_case(&world, &baseline_path, &case_path, |bytes| {
-        patch_u64(bytes, 40, 9)?;
-        bytes.truncate(bytes.len() - 4);
-        Ok(())
-    });
-    assert_mpi_failure(
-        &world,
-        &case_path,
+    check_mismatch(
+        |b| {
+            patch_u64(b, 96, 3)?;
+            patch_u64(b, 72, 2 * 3 * 5 * 4)?;
+            b.truncate(152 + 2 * 3 * 5 * 4);
+            Ok(())
+        },
+        "global shape",
         &mut destination,
-        mismatch("type or rank"),
     );
-
-    // A declared payload length that disagrees with the declared shape is a
-    // structural header defect. It must stay `InvalidFile { reason: "payload
-    // bytes" }` even though the file is also short; the view comparison and
-    // the actual-file length are later checks.
-    prepare_case(&world, &baseline_path, &case_path, |bytes| {
-        patch_u64(bytes, 72, 164)?;
-        bytes.truncate(bytes.len() - 4);
-        Ok(())
-    });
-    assert_mpi_failure(
-        &world,
-        &case_path,
+    check_mismatch(
+        |b| {
+            patch_u64(b, 40, 9)?;
+            b.truncate(b.len() - 4);
+            Ok(())
+        },
+        "type or rank",
         &mut destination,
-        invalid("payload bytes"),
     );
-
-    prepare_case(&world, &baseline_path, &case_path, |bytes| {
-        patch_u64(bytes, 24, 7)
-    });
-    assert_mpi_failure(
-        &world,
-        &case_path,
+    check_reason(
+        |b| {
+            patch_u64(b, 72, 164)?;
+            b.truncate(b.len() - 4);
+            Ok(())
+        },
+        "payload bytes",
         &mut destination,
-        invalid("commit marker"),
     );
-
-    prepare_case(&world, &baseline_path, &case_path, |bytes| {
-        patch_u64(bytes, 24, 0x494e_434f_4d50_4c45)
-    });
-    assert_mpi_failure(&world, &case_path, &mut destination, |error| {
-        matches!(error, IoError::IncompleteFile)
-    });
-
-    prepare_case(&world, &baseline_path, &case_path, |bytes| {
-        bytes.truncate(8);
-        Ok(())
-    });
-    assert_mpi_failure(
-        &world,
-        &case_path,
+    check_reason(|b| patch_u64(b, 24, 7), "commit marker", &mut destination);
+    check(
+        |b| patch_u64(b, 24, 0x494e_434f_4d50_4c45),
+        |e| matches!(e, IoError::IncompleteFile),
         &mut destination,
-        invalid("short header"),
     );
-
-    prepare_case(&world, &baseline_path, &case_path, |bytes| {
-        bytes.pop();
-        Ok(())
-    });
-    assert_mpi_failure(
-        &world,
-        &case_path,
+    check_reason(
+        |b| {
+            b.truncate(8);
+            Ok(())
+        },
+        "short header",
         &mut destination,
-        invalid("trailing or truncated payload"),
     );
-
-    prepare_case(&world, &baseline_path, &case_path, |bytes| {
-        bytes.push(0);
-        Ok(())
-    });
-    assert_mpi_failure(
-        &world,
-        &case_path,
+    check_reason(
+        |b| {
+            b.pop();
+            Ok(())
+        },
+        "trailing or truncated payload",
         &mut destination,
-        invalid("trailing or truncated payload"),
     );
-
-    prepare_case(&world, &baseline_path, &case_path, |bytes| {
-        patch_u64(bytes, 40, 9)
-    });
-    assert_mpi_failure(
-        &world,
-        &case_path,
+    check_reason(
+        |b| {
+            b.push(0);
+            Ok(())
+        },
+        "trailing or truncated payload",
         &mut destination,
-        mismatch("type or rank"),
     );
+    check_mismatch(|b| patch_u64(b, 40, 9), "type or rank", &mut destination);
 
     // A retired scalar code is intact metadata about a type this version no
     // longer reads, so it names the code instead of reporting a type mismatch.

@@ -600,51 +600,62 @@ fn catalog_integration() {
 
     // A v4 image with only the container magic or only the version regressed to
     // an older value is a typed header rejection, never a payload error.
-    for (index, magic) in [b"PIONAM01", b"PIONAM02", b"PIONAM03"]
-        .into_iter()
-        .enumerate()
-    {
-        let path = dir.join(format!("named-old-magic-{}.pio", index + 1));
+    for (file, label, offset, patch) in [
+        (
+            "named-old-magic-1.pio",
+            "old container magic 0",
+            0usize,
+            *b"PIONAM01",
+        ),
+        (
+            "named-old-magic-2.pio",
+            "old container magic 1",
+            0,
+            *b"PIONAM02",
+        ),
+        (
+            "named-old-magic-3.pio",
+            "old container magic 2",
+            0,
+            *b"PIONAM03",
+        ),
+        (
+            "named-old-version-1.pio",
+            "old container version 1",
+            8,
+            1u64.to_le_bytes(),
+        ),
+        (
+            "named-old-version-2.pio",
+            "old container version 2",
+            8,
+            2u64.to_le_bytes(),
+        ),
+        (
+            "named-old-version-3.pio",
+            "old container version 3",
+            8,
+            3u64.to_le_bytes(),
+        ),
+    ] {
+        let path = dir.join(file);
         root_status(comm, || {
             let mut bytes = std::fs::read(&named).map_err(|error| error.to_string())?;
             let header = bytes
-                .get_mut(..8)
+                .get_mut(offset..offset + 8)
                 .ok_or_else(|| "short named image".to_owned())?;
-            header.copy_from_slice(magic);
+            header.copy_from_slice(&patch);
             std::fs::write(&path, &bytes).map_err(|error| error.to_string())
         });
         comm.barrier();
         let got = read_mpi_named_catalog(&path, comm);
-        let ok = match &got {
-            Err(CatalogError::Io(IoError::InvalidFile { reason })) => {
-                *reason == "named container header"
-            }
-            _ => false,
-        };
-        assert!(all_ranks(comm, ok), "old container magic {index}: {got:?}");
-    }
-    for version in [1u64, 2, 3] {
-        let path = dir.join(format!("named-old-version-{version}.pio"));
-        root_status(comm, || {
-            let mut bytes = std::fs::read(&named).map_err(|error| error.to_string())?;
-            let header = bytes
-                .get_mut(8..16)
-                .ok_or_else(|| "short named image".to_owned())?;
-            header.copy_from_slice(&version.to_le_bytes());
-            std::fs::write(&path, &bytes).map_err(|error| error.to_string())
-        });
-        comm.barrier();
-        let got = read_mpi_named_catalog(&path, comm);
-        let ok = match &got {
-            Err(CatalogError::Io(IoError::InvalidFile { reason })) => {
-                *reason == "named container header"
-            }
-            _ => false,
-        };
-        assert!(
-            all_ranks(comm, ok),
-            "old container version {version}: {got:?}"
+        let ok = matches!(
+            &got,
+            Err(CatalogError::Io(IoError::InvalidFile {
+                reason: "named container header"
+            }))
         );
+        assert!(all_ranks(comm, ok), "{label}: {got:?}");
     }
 
     // A committed v1 prefix followed by garbage is rejected by the strict catalog.
@@ -744,37 +755,37 @@ fn catalog_integration() {
     // descriptor and the payload offset. Collect every case so one run shows
     // the whole precedence contract.
     let mut precedence_failures = Vec::new();
+    let mut check_precedence = |file: &str, label: &str, bytes: &[u8], expected: &'static str| {
+        let path = dir.join(file);
+        barrier_file(comm, &path, bytes);
+        let result = read_mpi_catalog(&path, comm);
+        if !matches!(&result, Err(CatalogError::Malformed(reason)) if *reason == expected) {
+            precedence_failures.push(format!(
+                "{label}: expected Malformed({expected:?}), got {result:?}"
+            ));
+        }
+    };
     let mut truncated_bad_identity = native_fixture_grid(&[1], 9, 4);
     truncated_bad_identity.truncate(V1_PREFIX_BYTES);
     truncated_bad_identity[..8].copy_from_slice(b"BROKEN!!");
     assert!(u64_at(&truncated_bad_identity, 16) > V1_PREFIX_BYTES as u64);
-    let truncated_bad_identity_path = dir.join("truncated-header-bad-identity.pio");
-    barrier_file(comm, &truncated_bad_identity_path, &truncated_bad_identity);
-    let truncated_identity_result = read_mpi_catalog(&truncated_bad_identity_path, comm);
-    if !matches!(
-        &truncated_identity_result,
-        Err(CatalogError::Malformed("header"))
-    ) {
-        precedence_failures.push(format!(
-            "an invalid identity must dominate a truncated header: {truncated_identity_result:?}"
-        ));
-    }
+    check_precedence(
+        "truncated-header-bad-identity.pio",
+        "an invalid identity must dominate a truncated header",
+        &truncated_bad_identity,
+        "header",
+    );
 
     let mut oversized_bad_identity = native_fixture_grid(&[1], 9, 4);
     oversized_bad_identity[8..16].copy_from_slice(&3u64.to_le_bytes());
     oversized_bad_identity[16..24].copy_from_slice(&((1024 * 1024 + 1) as u64).to_le_bytes());
     assert!(u64_at(&oversized_bad_identity, 16) > oversized_bad_identity.len() as u64);
-    let oversized_bad_identity_path = dir.join("oversized-header-bad-identity.pio");
-    barrier_file(comm, &oversized_bad_identity_path, &oversized_bad_identity);
-    let oversized_identity_result = read_mpi_catalog(&oversized_bad_identity_path, comm);
-    if !matches!(
-        &oversized_identity_result,
-        Err(CatalogError::Malformed("header"))
-    ) {
-        precedence_failures.push(format!(
-            "an invalid identity must dominate an oversized header: {oversized_identity_result:?}"
-        ));
-    }
+    check_precedence(
+        "oversized-header-bad-identity.pio",
+        "an invalid identity must dominate an oversized header",
+        &oversized_bad_identity,
+        "header",
+    );
 
     let zero_grid_bad_type = native_fixture_grid(&[], 999, 4);
     assert_eq!(
@@ -782,32 +793,22 @@ fn catalog_integration() {
         0,
         "the fixture must have no writer grid axes"
     );
-    let zero_grid_bad_type_path = dir.join("zero-grid-bad-type.pio");
-    barrier_file(comm, &zero_grid_bad_type_path, &zero_grid_bad_type);
-    let zero_grid_type_result = read_mpi_catalog(&zero_grid_bad_type_path, comm);
-    if !matches!(
-        &zero_grid_type_result,
-        Err(CatalogError::Malformed("header bounds"))
-    ) {
-        precedence_failures.push(format!(
-            "grid_rank=0 must dominate an invalid type: {zero_grid_type_result:?}"
-        ));
-    }
+    check_precedence(
+        "zero-grid-bad-type.pio",
+        "grid_rank=0 must dominate an invalid type",
+        &zero_grid_bad_type,
+        "header bounds",
+    );
 
     let mut zero_grid_bad_offset = native_fixture_grid(&[], 9, 4);
     let header_len = u64_at(&zero_grid_bad_offset, 16);
     zero_grid_bad_offset[64..72].copy_from_slice(&(header_len + 8).to_le_bytes());
-    let zero_grid_bad_offset_path = dir.join("zero-grid-bad-offset.pio");
-    barrier_file(comm, &zero_grid_bad_offset_path, &zero_grid_bad_offset);
-    let zero_grid_offset_result = read_mpi_catalog(&zero_grid_bad_offset_path, comm);
-    if !matches!(
-        &zero_grid_offset_result,
-        Err(CatalogError::Malformed("header bounds"))
-    ) {
-        precedence_failures.push(format!(
-            "grid_rank=0 must dominate an invalid payload offset: {zero_grid_offset_result:?}"
-        ));
-    }
+    check_precedence(
+        "zero-grid-bad-offset.pio",
+        "grid_rank=0 must dominate an invalid payload offset",
+        &zero_grid_bad_offset,
+        "header bounds",
+    );
     // #163: the shared array validation must keep origin/dev's catalog order
     // as well: writer-grid overflow, then payload-element overflow, then the
     // combined shape/grid/permutation rejection. A generic array defect must
@@ -866,14 +867,12 @@ fn catalog_integration() {
         ),
     ];
     for (label, bytes, expected) in array_cases {
-        let path = dir.join(format!("array-precedence-{}.pio", label.replace(' ', "-")));
-        barrier_file(comm, &path, &bytes);
-        let result = read_mpi_catalog(&path, comm);
-        if !matches!(&result, Err(CatalogError::Malformed(reason)) if *reason == expected) {
-            precedence_failures.push(format!(
-                "{label}: expected Malformed({expected:?}), got {result:?}"
-            ));
-        }
+        check_precedence(
+            &format!("array-precedence-{}.pio", label.replace(' ', "-")),
+            label,
+            &bytes,
+            expected,
+        );
     }
     assert!(
         precedence_failures.is_empty(),
@@ -1040,6 +1039,20 @@ fn write_hdf_scalar_named<T: pencil_io::IoElement + Clone>(
 }
 
 #[cfg(feature = "parallel-hdf5")]
+fn with_h5_rw(
+    comm: &mpi::topology::CartesianCommunicator,
+    path: &Path,
+    mutate: impl FnOnce(&hdf5_metno::File) -> Result<(), String>,
+) {
+    root_status(comm, || {
+        let f = hdf5_metno::File::open_rw(path).map_err(|e| e.to_string())?;
+        mutate(&f)?;
+        f.close().map_err(|e| e.to_string())
+    });
+    comm.barrier();
+}
+
+#[cfg(feature = "parallel-hdf5")]
 fn hdf_cases<C: Communicator>(
     _world: &C,
     comm: &mpi::topology::CartesianCommunicator,
@@ -1070,16 +1083,16 @@ fn hdf_cases<C: Communicator>(
             write_hdf5(&bad, a.view()).unwrap();
         }
         comm.barrier();
-        root_status(comm, || {
-            let f = hdf5_metno::File::open_rw(&bad).map_err(|e| e.to_string())?;
+        with_h5_rw(comm, &bad, |f| {
             let dataset = if named {
                 let group = f.group("pencil_io_named_v4").map_err(|e| e.to_string())?;
                 let members = group.member_names().map_err(|e| e.to_string())?;
                 if members.len() != 1 {
                     return Err("named member count".to_owned());
                 }
-                let member = members.first().ok_or_else(|| "named member".to_owned())?;
-                group.dataset(member.as_str()).map_err(|e| e.to_string())?
+                group
+                    .dataset(members[0].as_str())
+                    .map_err(|e| e.to_string())?
             } else {
                 f.dataset("/pencil_io_v4/data").map_err(|e| e.to_string())?
             };
@@ -1091,10 +1104,8 @@ fn hdf_cases<C: Communicator>(
                 .shape([3usize])
                 .create("pencil_io_writer_grid")
                 .and_then(|attr| attr.write_raw(&[1u64, 1, 1]))
-                .map_err(|e| e.to_string())?;
-            f.close().map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())
         });
-        comm.barrier();
         assert!(read_hdf5_catalog(&bad, comm).is_err());
     }
 
@@ -1107,12 +1118,8 @@ fn hdf_cases<C: Communicator>(
     comm.barrier();
     for (label, external) in [("soft", false), ("external", true)] {
         let bad = dir.join(format!("linked-{label}.h5"));
-        // Keep a valid writer-generated named dataset as the target of the
-        // legacy link; rejection must be because the link is followed, not
-        // because its target has no metadata.
         write_hdf5_named(&bad, "data", a.view()).unwrap();
-        root_status(comm, || {
-            let f = hdf5_metno::File::open_rw(&bad).map_err(|e| e.to_string())?;
+        with_h5_rw(comm, &bad, |f| {
             f.create_group("pencil_io_v4").map_err(|e| e.to_string())?;
             if external {
                 f.link_external(
@@ -1122,24 +1129,31 @@ fn hdf_cases<C: Communicator>(
                     "/pencil_io_v4/data",
                     "pencil_io_v4/data",
                 )
-                .map_err(|e| e.to_string())?;
             } else {
                 f.link_soft("/pencil_io_named_v4/64617461", "pencil_io_v4/data")
-                    .map_err(|e| e.to_string())?;
             }
-            f.close().map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())
         });
-        comm.barrier();
         assert!(read_hdf5_catalog(&bad, comm).is_err());
     }
 
     // Every link kind is rejected at both the legacy and named namespace roots
     // and leaves. A valid namespace elsewhere must not mask a bad one.
     for named_ns in [false, true] {
-        let ns = if named_ns {
-            "pencil_io_named_v4"
+        let (ns, target_dataset, target_group, target_file) = if named_ns {
+            (
+                "pencil_io_named_v4",
+                "/pencil_io_v4/data",
+                "/pencil_io_v4",
+                &leaf_target,
+            )
         } else {
-            "pencil_io_v4"
+            (
+                "pencil_io_v4",
+                "/pencil_io_named_v4/64617461",
+                "/pencil_io_named_v4",
+                &named_target,
+            )
         };
         for kind in [
             "soft-leaf",
@@ -1150,74 +1164,38 @@ fn hdf_cases<C: Communicator>(
             "hard-dataset-root",
         ] {
             let bad = dir.join(format!(
-                "malicious-{}-{}.h5",
-                if named_ns { "named" } else { "legacy" },
-                kind
+                "malicious-{}-{kind}.h5",
+                if named_ns { "named" } else { "legacy" }
             ));
-            // Populate the opposite namespace through the real writer, so
-            // every link target is a valid dataset/group with both attrs.
             if named_ns {
                 write_hdf5(&bad, a.view()).unwrap();
             } else {
                 write_hdf5_named(&bad, "data", a.view()).unwrap();
             }
-            let target_dataset = if named_ns {
-                "/pencil_io_v4/data"
-            } else {
-                "/pencil_io_named_v4/64617461"
-            };
-            let target_group = if named_ns {
-                "/pencil_io_v4"
-            } else {
-                "/pencil_io_named_v4"
-            };
-            let target_file = if named_ns {
-                &leaf_target
-            } else {
-                &named_target
-            };
-            root_status(comm, || {
-                let f = hdf5_metno::File::open_rw(&bad).map_err(|e| e.to_string())?;
+            with_h5_rw(comm, &bad, |f| {
+                let target_path = target_file
+                    .to_str()
+                    .ok_or_else(|| "target path".to_owned())?;
                 match kind {
                     "soft-leaf" => {
                         f.create_group(ns).map_err(|e| e.to_string())?;
                         f.link_soft(target_dataset, &format!("{ns}/data"))
-                            .map_err(|e| e.to_string())?;
                     }
                     "external-leaf" => {
                         f.create_group(ns).map_err(|e| e.to_string())?;
-                        f.link_external(
-                            target_file
-                                .to_str()
-                                .ok_or_else(|| "target path".to_owned())?,
-                            target_dataset,
-                            &format!("{ns}/data"),
-                        )
-                        .map_err(|e| e.to_string())?;
+                        f.link_external(target_path, target_dataset, &format!("{ns}/data"))
                     }
                     "hard-group-leaf" => {
                         f.create_group(ns).map_err(|e| e.to_string())?;
                         f.link_hard(target_group, &format!("{ns}/data"))
-                            .map_err(|e| e.to_string())?;
                     }
-                    "soft-root" => f.link_soft(target_group, ns).map_err(|e| e.to_string())?,
-                    "external-root" => f
-                        .link_external(
-                            target_file
-                                .to_str()
-                                .ok_or_else(|| "target path".to_owned())?,
-                            target_group,
-                            ns,
-                        )
-                        .map_err(|e| e.to_string())?,
-                    "hard-dataset-root" => {
-                        f.link_hard(target_dataset, ns).map_err(|e| e.to_string())?
-                    }
+                    "soft-root" => f.link_soft(target_group, ns),
+                    "external-root" => f.link_external(target_path, target_group, ns),
+                    "hard-dataset-root" => f.link_hard(target_dataset, ns),
                     _ => unreachable!(),
-                };
-                f.close().map_err(|e| e.to_string())
+                }
+                .map_err(|e| e.to_string())
             });
-            comm.barrier();
             assert!(read_hdf5_catalog(&bad, comm).is_err());
         }
     }
@@ -1233,12 +1211,9 @@ fn hdf_cases<C: Communicator>(
         } else {
             write_hdf5(&bad, a.view()).unwrap();
         }
-        root_status(comm, || {
-            let f = hdf5_metno::File::open_rw(&bad).map_err(|e| e.to_string())?;
-            f.link_soft("/missing", bad_ns).map_err(|e| e.to_string())?;
-            f.close().map_err(|e| e.to_string())
+        with_h5_rw(comm, &bad, |f| {
+            f.link_soft("/missing", bad_ns).map_err(|e| e.to_string())
         });
-        comm.barrier();
         assert!(read_hdf5_catalog(&bad, comm).is_err());
     }
     // A structurally valid HDF5 container without Pencil metadata is rejected
@@ -1296,21 +1271,16 @@ fn hdf_cases<C: Communicator>(
                 ] {
                     let f = hdf5_metno::File::open(file).map_err(|e| e.to_string())?;
                     let d = f.dataset(dataset).map_err(|e| e.to_string())?;
-                    let code = d
-                        .attr("pencil_io_type")
-                        .map_err(|e| e.to_string())?
-                        .read_scalar::<u64>()
-                        .map_err(|e| e.to_string())?;
-                    if code != $code.code() {
-                        return Err(format!("scalar type {code}"));
+                    let read_u64 = |attr: &str| {
+                        d.attr(attr)
+                            .and_then(|a| a.read_scalar::<u64>())
+                            .map_err(|e| e.to_string())
+                    };
+                    if read_u64("pencil_io_type")? != $code.code() {
+                        return Err("scalar type".to_owned());
                     }
-                    let width = d
-                        .attr("pencil_io_width")
-                        .map_err(|e| e.to_string())?
-                        .read_scalar::<u64>()
-                        .map_err(|e| e.to_string())?;
-                    if width != $code.width() as u64 {
-                        return Err(format!("scalar width {width}"));
+                    if read_u64("pencil_io_width")? != $code.width() as u64 {
+                        return Err("scalar width".to_owned());
                     }
                     drop(d);
                     f.close().map_err(|e| e.to_string())?;
@@ -1333,21 +1303,13 @@ fn hdf_cases<C: Communicator>(
     ] {
         let bad = dir.join(format!("bad-{label}.h5"));
         write_hdf5(&bad, a.view()).unwrap();
-        root_status(comm, || {
-            let f = hdf5_metno::File::open_rw(&bad).map_err(|e| e.to_string())?;
-            let d = f
-                .group("/pencil_io_v4")
-                .map_err(|e| e.to_string())?
-                .dataset("data")
-                .map_err(|e| e.to_string())?;
-            d.attr(attr)
-                .map_err(|e| e.to_string())?
-                .as_writer()
-                .write_raw(&[value])
-                .map_err(|e| e.to_string())?;
-            f.close().map_err(|e| e.to_string())
+        with_h5_rw(comm, &bad, |f| {
+            f.group("/pencil_io_v4")
+                .and_then(|g| g.dataset("data"))
+                .and_then(|d| d.attr(attr))
+                .and_then(|a| a.as_writer().write_raw(&[value]))
+                .map_err(|e| e.to_string())
         });
-        comm.barrier();
         assert!(read_hdf5_catalog(&bad, comm).is_err());
     }
 
@@ -1369,8 +1331,7 @@ fn hdf_cases<C: Communicator>(
     let corrupt = dir.join("named-corrupt.h5");
     write_hdf5_named(&corrupt, "first", a.view()).unwrap();
     append_hdf5_named(&corrupt, "second", a.view()).unwrap();
-    root_status(comm, || {
-        let f = hdf5_metno::File::open_rw(&corrupt).map_err(|e| e.to_string())?;
+    with_h5_rw(comm, &corrupt, |f| {
         let g = f.group("/pencil_io_named_v4").map_err(|e| e.to_string())?;
         let mut names = g.member_names().map_err(|e| e.to_string())?;
         names.sort();
@@ -1378,13 +1339,9 @@ fn hdf_cases<C: Communicator>(
             .dataset(names.last().ok_or_else(|| "named member".to_owned())?)
             .map_err(|e| e.to_string())?;
         d.attr("pencil_io_commit")
-            .map_err(|e| e.to_string())?
-            .as_writer()
-            .write_raw(&[0u64])
-            .map_err(|e| e.to_string())?;
-        f.close().map_err(|e| e.to_string())
+            .and_then(|a| a.as_writer().write_raw(&[0u64]))
+            .map_err(|e| e.to_string())
     });
-    comm.barrier();
     assert!(read_hdf5_catalog(&corrupt, comm).is_err());
 }
 

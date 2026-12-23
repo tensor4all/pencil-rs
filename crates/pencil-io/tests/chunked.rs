@@ -396,52 +396,44 @@ fn chunked() {
     trailing.push(0);
     replace(c, &p, &trailing);
     assert!(read_mpi_chunked(&p, dst.view_mut(), &opts).is_err());
-    replace_checked(c, &p, &b);
     // A retired scalar code is intact metadata about a type this version no
-    // longer reads, so it reports the code instead of a malformed header. The
-    // fixture is `i64`, so code 8 (`u64`, also 8 bytes) makes an otherwise
-    // valid file.
-    let mut retired = b.clone();
-    retired[4 * 8..5 * 8].copy_from_slice(&8u64.to_le_bytes());
-    replace_checked(c, &p, &retired);
-    let read = read_mpi_chunked(&p, dst.view_mut(), &opts);
-    let read_ok = matches!(&read, Err(IoError::UnsupportedScalar { code: 8 }))
-        && dst.as_slice().iter().all(|&x| x == 99);
-    assert!(agreed(c, read_ok), "retired code chunked read: {read:?}");
-    let catalog = read_mpi_chunked_catalog(&p, c, &opts);
-    assert!(
-        agreed(
-            c,
-            matches!(&catalog, Err(IoError::UnsupportedScalar { code: 8 }))
+    // longer reads, so it reports the code instead of a malformed header (code
+    // 8 is 8 bytes, matching i64); old version and old magic are rejected
+    // independently, with destination unchanged.
+    for (label, offset, patch, check_err) in [
+        (
+            "retired code",
+            32usize,
+            8u64.to_le_bytes(),
+            (|e: &IoError| matches!(e, IoError::UnsupportedScalar { code: 8 }))
+                as fn(&IoError) -> bool,
         ),
-        "retired code chunked catalog: {catalog:?}"
-    );
-    // The new magic with an old version and the old magic with the new version
-    // are rejected independently, with the destination and data unchanged.
-    let mut old_version = b.clone();
-    old_version[8..16].copy_from_slice(&3u64.to_le_bytes());
-    replace_checked(c, &p, &old_version);
-    let read = read_mpi_chunked(&p, dst.view_mut(), &opts);
-    let read_ok = matches!(&read, Err(IoError::InvalidFile { .. }))
-        && dst.as_slice().iter().all(|&x| x == 99);
-    assert!(agreed(c, read_ok), "old version chunked read");
-    let catalog = read_mpi_chunked_catalog(&p, c, &opts);
-    assert!(
-        agreed(c, matches!(&catalog, Err(IoError::InvalidFile { .. }))),
-        "old version chunked catalog"
-    );
-    let mut old_magic = b.clone();
-    old_magic[..8].copy_from_slice(b"PNCHUNK3");
-    replace_checked(c, &p, &old_magic);
-    let read = read_mpi_chunked(&p, dst.view_mut(), &opts);
-    let read_ok = matches!(&read, Err(IoError::InvalidFile { .. }))
-        && dst.as_slice().iter().all(|&x| x == 99);
-    assert!(agreed(c, read_ok), "old magic chunked read");
-    let catalog = read_mpi_chunked_catalog(&p, c, &opts);
-    assert!(
-        agreed(c, matches!(&catalog, Err(IoError::InvalidFile { .. }))),
-        "old magic chunked catalog"
-    );
+        (
+            "old version",
+            8,
+            3u64.to_le_bytes(),
+            (|e: &IoError| matches!(e, IoError::InvalidFile { .. })) as fn(&IoError) -> bool,
+        ),
+        (
+            "old magic",
+            0,
+            *b"PNCHUNK3",
+            (|e: &IoError| matches!(e, IoError::InvalidFile { .. })) as fn(&IoError) -> bool,
+        ),
+    ] {
+        let mut patched = b.clone();
+        patched[offset..offset + 8].copy_from_slice(&patch);
+        replace_checked(c, &p, &patched);
+        let read = read_mpi_chunked(&p, dst.view_mut(), &opts);
+        let read_ok =
+            read.as_ref().err().is_some_and(check_err) && dst.as_slice().iter().all(|&x| x == 99);
+        assert!(agreed(c, read_ok), "{label} chunked read: {read:?}");
+        let catalog = read_mpi_chunked_catalog(&p, c, &opts);
+        assert!(
+            agreed(c, catalog.as_ref().err().is_some_and(check_err)),
+            "{label} chunked catalog: {catalog:?}"
+        );
+    }
     replace_checked(c, &p, &b);
     // A different payload type and a different memory permutation are separate
     // rejections.

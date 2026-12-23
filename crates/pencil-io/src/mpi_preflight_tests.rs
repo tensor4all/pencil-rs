@@ -507,6 +507,99 @@ fn positive_controls(rig: &Rig<'_>) {
     );
 }
 
+fn assert_rejected_write<E>(
+    rig: &Rig<'_>,
+    path: &Path,
+    label: &str,
+    expected: impl Fn(&E) -> bool,
+    op: impl FnOnce() -> Result<(), E>,
+) {
+    reset_file(rig.world, path);
+    let result = rejected(rig.world, label, op, expected);
+    all_ranks(rig.world, result.is_err(), &format!("{label} rejected"));
+    all_ranks(rig.world, !path.exists(), &format!("{label} path absent"));
+}
+
+fn assert_rejected_read<E>(
+    rig: &Rig<'_>,
+    pencil: &Arc<Pencil<2, 1>>,
+    label: &str,
+    expected: impl Fn(&E) -> bool,
+    op: impl FnOnce(&mut PencilArray<f64, 2, 1>) -> Result<(), E>,
+) {
+    let mut destination =
+        PencilArray::from_elem(Arc::clone(pencil), ExtraShape::scalar(), -7.0).unwrap();
+    let before = destination.as_slice().to_vec();
+    let result = rejected(rig.world, label, || op(&mut destination), expected);
+    all_ranks(rig.world, result.is_err(), &format!("{label} rejected"));
+    all_ranks(
+        rig.world,
+        destination.as_slice() == before.as_slice(),
+        &format!("{label} destination unchanged"),
+    );
+}
+
+fn assert_boundary_roundtrip<E>(
+    rig: &Rig<'_>,
+    path: &Path,
+    pencil: &Arc<Pencil<2, 1>>,
+    label: &str,
+    write_op: impl FnOnce(&Path) -> Result<(), E>,
+    read_op: impl FnOnce(&Path, &mut PencilArray<f64, 2, 1>) -> Result<(), E>,
+) {
+    reset_file(rig.world, path);
+    all_ranks(rig.world, write_op(path).is_ok(), &format!("{label} write"));
+    let mut destination =
+        PencilArray::from_elem(Arc::clone(pencil), ExtraShape::scalar(), -7.0).unwrap();
+    all_ranks(
+        rig.world,
+        read_op(path, &mut destination).is_ok(),
+        &format!("{label} read"),
+    );
+    all_ranks(
+        rig.world,
+        destination.as_slice() == rig.boundary.as_slice(),
+        &format!("{label} values"),
+    );
+}
+
+fn assert_injected_write<E>(
+    rig: &Rig<'_>,
+    path: &Path,
+    label: &str,
+    op: impl FnOnce() -> Result<(), E>,
+    check_err: impl FnOnce(&Result<(), E>) -> bool,
+) {
+    reset_file(rig.world, path);
+    let (result, snapshot) = inject_boundary(rig, op);
+    assert_injected_allocation(rig, label, &snapshot, rig.boundary_bytes);
+    all_ranks(rig.world, check_err(&result), &format!("{label} error"));
+    all_ranks(rig.world, !path.exists(), &format!("{label} path absent"));
+}
+
+fn assert_injected_read<E>(
+    rig: &Rig<'_>,
+    pencil: &Arc<Pencil<2, 1>>,
+    label: &str,
+    op: impl FnOnce(&mut PencilArray<f64, 2, 1>) -> Result<(), E>,
+    check_err: impl FnOnce(&Result<(), E>) -> bool,
+) -> ([usize; 6], [usize; 5]) {
+    let mut destination =
+        PencilArray::from_elem(Arc::clone(pencil), ExtraShape::scalar(), -7.0).unwrap();
+    let before = destination.as_slice().to_vec();
+    let payload_before = crate::ffi::test_payload_calls();
+    let at_before = crate::ffi::test_at_calls();
+    let (result, snapshot) = inject_boundary(rig, || op(&mut destination));
+    assert_injected_allocation(rig, label, &snapshot, rig.boundary_bytes);
+    all_ranks(rig.world, check_err(&result), &format!("{label} error"));
+    all_ranks(
+        rig.world,
+        destination.as_slice() == before.as_slice(),
+        &format!("{label} destination unchanged"),
+    );
+    (payload_before, at_before)
+}
+
 fn normal_checks(rig: &Rig<'_>) {
     let _limit = LocalByteLimitGuard::new(TEST_LIMIT);
     let main_path = rig.directory.join("main-normal.pio");
@@ -515,118 +608,56 @@ fn normal_checks(rig: &Rig<'_>) {
         let path = rig
             .directory
             .join(format!("rejected-normal-write-{index}.pio"));
-        reset_file(rig.world, &path);
-        let result = rejected(
-            rig.world,
-            "normal write options",
-            || crate::write_mpi_with_options(&path, rig.main.view(), options),
-            is_local_limit,
-        );
-        all_ranks(rig.world, result.is_err(), "normal write options rejected");
-        all_ranks(
-            rig.world,
-            !path.exists(),
-            "normal write options path absent",
-        );
+        assert_rejected_write(rig, &path, "normal write options", is_local_limit, || {
+            crate::write_mpi_with_options(&path, rig.main.view(), options)
+        });
     }
     let path = rig.directory.join("rejected-normal-write.pio");
-    reset_file(rig.world, &path);
-    let result = rejected(
-        rig.world,
-        "normal write",
-        || crate::write_mpi(&path, rig.main.view()),
-        is_local_limit,
-    );
-    all_ranks(rig.world, result.is_err(), "normal write rejected");
-    all_ranks(rig.world, !path.exists(), "normal write path absent");
+    assert_rejected_write(rig, &path, "normal write", is_local_limit, || {
+        crate::write_mpi(&path, rig.main.view())
+    });
 
     let pencil = Pencil::<2, 1>::new(rig.topology.clone(), rig.main_shape, [0]).unwrap();
-    let mut destination =
-        PencilArray::from_elem(pencil.clone(), ExtraShape::scalar(), -7.0).unwrap();
-    let before = destination.as_slice().to_vec();
-    let result = rejected(
-        rig.world,
-        "normal read",
-        || crate::read_mpi(&main_path, destination.view_mut()),
-        is_local_limit,
-    );
-    all_ranks(rig.world, result.is_err(), "normal read rejected");
-    all_ranks(
-        rig.world,
-        destination.as_slice() == before.as_slice(),
-        "normal read destination unchanged",
-    );
+    assert_rejected_read(rig, &pencil, "normal read", is_local_limit, |dst| {
+        crate::read_mpi(&main_path, dst.view_mut())
+    });
     for (index, options) in modes().iter().enumerate() {
-        let mut destination =
-            PencilArray::from_elem(pencil.clone(), ExtraShape::scalar(), -7.0).unwrap();
-        let before = destination.as_slice().to_vec();
-        let result = rejected(
-            rig.world,
+        assert_rejected_read(
+            rig,
+            &pencil,
             &format!("normal read options {index}"),
-            || crate::read_mpi_with_options(&main_path, destination.view_mut(), options),
             is_local_limit,
-        );
-        all_ranks(rig.world, result.is_err(), "normal read options rejected");
-        all_ranks(
-            rig.world,
-            destination.as_slice() == before.as_slice(),
-            "normal read options destination unchanged",
+            |dst| crate::read_mpi_with_options(&main_path, dst.view_mut(), options),
         );
     }
 
     let boundary_path = rig.directory.join("boundary-normal.pio");
-    reset_file(rig.world, &boundary_path);
-    all_ranks(
-        rig.world,
-        crate::write_mpi(&boundary_path, rig.boundary.view()).is_ok(),
-        "normal boundary write",
-    );
     let boundary_pencil =
         Pencil::<2, 1>::new(rig.topology.clone(), rig.boundary_shape, [0]).unwrap();
-    let mut destination =
-        PencilArray::from_elem(boundary_pencil.clone(), ExtraShape::scalar(), -7.0).unwrap();
-    let boundary_read = crate::read_mpi(&boundary_path, destination.view_mut());
-    all_ranks(rig.world, boundary_read.is_ok(), "normal boundary read");
-    all_ranks(
-        rig.world,
-        destination.as_slice() == rig.boundary.as_slice(),
-        "normal boundary values",
+    assert_boundary_roundtrip(
+        rig,
+        &boundary_path,
+        &boundary_pencil,
+        "normal boundary",
+        |p| crate::write_mpi(p, rig.boundary.view()),
+        |p, dst| crate::read_mpi(p, dst.view_mut()),
     );
 
     let injected_path = rig.directory.join("injected-normal-write.pio");
-    reset_file(rig.world, &injected_path);
-    let (result, snapshot) = inject_boundary(rig, || {
-        crate::write_mpi(&injected_path, rig.boundary.view())
-    });
-    assert_injected_allocation(rig, "normal write pack", &snapshot, rig.boundary_bytes);
-    all_ranks(
-        rig.world,
-        injected_variant(rig, &result),
-        "normal write pack failure variants",
-    );
-    all_ranks(
-        rig.world,
-        !injected_path.exists(),
-        "normal write pack failure path absent",
+    assert_injected_write(
+        rig,
+        &injected_path,
+        "normal write pack",
+        || crate::write_mpi(&injected_path, rig.boundary.view()),
+        |result| injected_variant(rig, result),
     );
 
-    let mut destination =
-        PencilArray::from_elem(boundary_pencil, ExtraShape::scalar(), -7.0).unwrap();
-    let before = destination.as_slice().to_vec();
-    let payload_calls = crate::ffi::test_payload_calls();
-    let (result, snapshot) = inject_boundary(rig, || {
-        crate::read_mpi(&boundary_path, destination.view_mut())
-    });
-    assert_injected_allocation(rig, "normal read staging", &snapshot, rig.boundary_bytes);
-    all_ranks(
-        rig.world,
-        injected_variant(rig, &result),
-        "normal read staging failure variants",
-    );
-    all_ranks(
-        rig.world,
-        destination.as_slice() == before.as_slice(),
-        "normal read staging destination unchanged",
+    let (payload_calls, _) = assert_injected_read(
+        rig,
+        &boundary_pencil,
+        "normal read staging",
+        |dst| crate::read_mpi(&boundary_path, dst.view_mut()),
+        |result| injected_variant(rig, result),
     );
     all_ranks(
         rig.world,
@@ -681,62 +712,37 @@ fn named_checks(rig: &Rig<'_>) {
     let base_bytes = support::root_read(rig.world, &base_path);
 
     let created = rig.directory.join("named-rejected-create.pio");
-    reset_file(rig.world, &created);
-    let result = rejected(
-        rig.world,
-        "named create",
-        || crate::write_mpi_named(&created, "big", rig.main.view()),
-        is_named_limit,
-    );
-    all_ranks(rig.world, result.is_err(), "named create rejected");
-    all_ranks(rig.world, !created.exists(), "named create path absent");
+    assert_rejected_write(rig, &created, "named create", is_named_limit, || {
+        crate::write_mpi_named(&created, "big", rig.main.view())
+    });
     for (index, options) in modes().iter().enumerate() {
         let path = rig
             .directory
             .join(format!("named-rejected-create-{index}.pio"));
-        reset_file(rig.world, &path);
-        let result = rejected(
-            rig.world,
-            "named create options",
-            || crate::write_mpi_named_with_options(&path, "big", rig.main.view(), options),
-            is_named_limit,
-        );
-        all_ranks(rig.world, result.is_err(), "named create options rejected");
-        all_ranks(
-            rig.world,
-            !path.exists(),
-            "named create options path absent",
-        );
+        assert_rejected_write(rig, &path, "named create options", is_named_limit, || {
+            crate::write_mpi_named_with_options(&path, "big", rig.main.view(), options)
+        });
     }
 
-    let result = rejected(
-        rig.world,
-        "named append",
-        || crate::append_mpi_named(&base_path, "big", rig.main.view()),
-        is_named_limit,
-    );
-    all_ranks(rig.world, result.is_err(), "named append rejected");
-    all_ranks(
-        rig.world,
-        support::root_read(rig.world, &base_path) == base_bytes,
-        "named append file unchanged",
-    );
-    for (index, options) in modes().iter().enumerate() {
-        let result = rejected(
-            rig.world,
-            &format!("named append options {index}"),
-            || crate::append_mpi_named_with_options(&base_path, "big", rig.main.view(), options),
-            is_named_limit,
-        );
-        all_ranks(
-            rig.world,
-            result.is_err(),
-            &format!("named append options {index} rejected"),
-        );
+    let check_append_rejected = |label: &str, op: Box<dyn FnOnce() -> Result<(), NamedIoError>>| {
+        let result = rejected(rig.world, label, op, is_named_limit);
+        all_ranks(rig.world, result.is_err(), &format!("{label} rejected"));
         all_ranks(
             rig.world,
             support::root_read(rig.world, &base_path) == base_bytes,
-            "named append options file unchanged",
+            &format!("{label} file unchanged"),
+        );
+    };
+    check_append_rejected(
+        "named append",
+        Box::new(|| crate::append_mpi_named(&base_path, "big", rig.main.view())),
+    );
+    for (index, options) in modes().iter().enumerate() {
+        check_append_rejected(
+            &format!("named append options {index}"),
+            Box::new(|| {
+                crate::append_mpi_named_with_options(&base_path, "big", rig.main.view(), options)
+            }),
         );
     }
     all_ranks(
@@ -769,113 +775,66 @@ fn named_checks(rig: &Rig<'_>) {
             && destination.as_slice() == rig.main.as_slice(),
         "named main fixture read",
     );
-    let before = destination.as_slice().to_vec();
-    let result = rejected(
-        rig.world,
-        "named read",
-        || crate::read_mpi_named(&named_main_path, "main", destination.view_mut()),
-        is_named_limit,
-    );
-    all_ranks(rig.world, result.is_err(), "named read rejected");
-    all_ranks(
-        rig.world,
-        destination.as_slice() == before.as_slice(),
-        "named read destination unchanged",
-    );
+    assert_rejected_read(rig, &pencil, "named read", is_named_limit, |dst| {
+        crate::read_mpi_named(&named_main_path, "main", dst.view_mut())
+    });
     for (index, options) in modes().iter().enumerate() {
-        let mut destination =
-            PencilArray::from_elem(pencil.clone(), ExtraShape::scalar(), -7.0).unwrap();
-        let before = destination.as_slice().to_vec();
-        let result = rejected(
-            rig.world,
+        assert_rejected_read(
+            rig,
+            &pencil,
             &format!("named read options {index}"),
-            || {
+            is_named_limit,
+            |dst| {
                 crate::read_mpi_named_with_options(
                     &named_main_path,
                     "main",
-                    destination.view_mut(),
+                    dst.view_mut(),
                     options,
                 )
             },
-            is_named_limit,
-        );
-        all_ranks(
-            rig.world,
-            result.is_err(),
-            &format!("named read options {index} rejected"),
-        );
-        all_ranks(
-            rig.world,
-            destination.as_slice() == before.as_slice(),
-            "named read options destination unchanged",
         );
     }
 
     let boundary_path = rig.directory.join("named-boundary.pio");
-    reset_file(rig.world, &boundary_path);
-    all_ranks(
-        rig.world,
-        crate::write_mpi_named(&boundary_path, "boundary", rig.boundary.view()).is_ok(),
-        "named boundary write",
-    );
     let boundary_pencil =
         Pencil::<2, 1>::new(rig.topology.clone(), rig.boundary_shape, [0]).unwrap();
-    let mut destination =
-        PencilArray::from_elem(boundary_pencil.clone(), ExtraShape::scalar(), -7.0).unwrap();
-    all_ranks(
-        rig.world,
-        crate::read_mpi_named(&boundary_path, "boundary", destination.view_mut()).is_ok(),
-        "named boundary read",
-    );
-    all_ranks(
-        rig.world,
-        destination.as_slice() == rig.boundary.as_slice(),
-        "named boundary values",
+    assert_boundary_roundtrip(
+        rig,
+        &boundary_path,
+        &boundary_pencil,
+        "named boundary",
+        |p| crate::write_mpi_named(p, "boundary", rig.boundary.view()),
+        |p, dst| crate::read_mpi_named(p, "boundary", dst.view_mut()),
     );
 
     let injected_path = rig.directory.join("named-injected.pio");
-    reset_file(rig.world, &injected_path);
-    let (result, snapshot) = inject_boundary(rig, || {
-        crate::write_mpi_named(&injected_path, "injected", rig.boundary.view())
-    });
-    assert_injected_allocation(rig, "named write pack", &snapshot, rig.boundary_bytes);
-    all_ranks(
-        rig.world,
-        matches!(
-            &result,
-            Err(NamedIoError::Io(IoError::CollectivePrecondition {
-                phase: "named payload packing"
-            }))
-        ),
-        "named write pack agreement error",
+    assert_injected_write(
+        rig,
+        &injected_path,
+        "named write pack",
+        || crate::write_mpi_named(&injected_path, "injected", rig.boundary.view()),
+        |result| {
+            matches!(
+                result,
+                Err(NamedIoError::Io(IoError::CollectivePrecondition {
+                    phase: "named payload packing"
+                }))
+            )
+        },
     );
-    all_ranks(
-        rig.world,
-        !injected_path.exists(),
-        "named write pack path absent",
-    );
-
-    let mut destination =
-        PencilArray::from_elem(boundary_pencil, ExtraShape::scalar(), -7.0).unwrap();
-    let before = destination.as_slice().to_vec();
-    let (result, snapshot) = inject_boundary(rig, || {
-        crate::read_mpi_named(&boundary_path, "boundary", destination.view_mut())
-    });
-    assert_injected_allocation(rig, "named read allocation", &snapshot, rig.boundary_bytes);
-    all_ranks(
-        rig.world,
-        matches!(
-            &result,
-            Err(NamedIoError::Io(IoError::CollectivePrecondition {
-                phase: "named allocation"
-            }))
-        ),
-        "named read allocation agreement error",
-    );
-    all_ranks(
-        rig.world,
-        destination.as_slice() == before.as_slice(),
-        "named read allocation destination unchanged",
+    assert_injected_read(
+        rig,
+        &boundary_pencil,
+        "named read allocation",
+        |dst| crate::read_mpi_named(&boundary_path, "boundary", dst.view_mut()),
+        |result| {
+            matches!(
+                result,
+                Err(NamedIoError::Io(IoError::CollectivePrecondition {
+                    phase: "named allocation"
+                }))
+            )
+        },
     );
 }
 
@@ -1167,114 +1126,116 @@ fn catalog_fault_checks(rig: &Rig<'_>) {
         crate::ffi::FAIL_INDEPENDENT_READ.with(|current| current.set(0));
     }
 
-    for (fault, phase) in [
-        (
-            crate::named_mpi::ScanFault::BodyAllocation,
-            "named allocation",
-        ),
-        (
-            crate::named_mpi::ScanFault::DimensionsAllocation,
-            "named dimensions allocation",
-        ),
-        (
-            crate::named_mpi::ScanFault::IndexAllocation,
-            "named record index allocation",
-        ),
-        (
-            crate::named_mpi::ScanFault::EncodeAllocation,
-            "named catalog encoding",
-        ),
-    ] {
-        if rank == 0 {
+    let run_scan_fault = |target_rank: i32,
+                          fault: crate::named_mpi::ScanFault,
+                          label: &str,
+                          phase: &'static str,
+                          allreduces: usize,
+                          broadcasts: usize| {
+        if rank == target_rank {
             crate::named_mpi::set_scan_fault(fault);
         }
         expect_scan_error(
             rig,
             &path,
-            &format!("scan root allocation {phase}"),
+            label,
             |error| named_phase(error, phase),
+            allreduces,
+            broadcasts,
+        );
+        crate::named_mpi::set_scan_fault(crate::named_mpi::ScanFault::None);
+    };
+    let report_rank = if rig.world.size() > 1 { last } else { 0 };
+    for (target_rank, fault, label, phase, allreduces, broadcasts) in [
+        (
+            0,
+            crate::named_mpi::ScanFault::BodyAllocation,
+            "scan root allocation named allocation",
+            "named allocation",
             4,
             1,
-        );
-        crate::named_mpi::set_scan_fault(crate::named_mpi::ScanFault::None);
-    }
-
-    if rank == 0 {
-        crate::named_mpi::set_scan_fault(crate::named_mpi::ScanFault::ReportBroadcast);
-    }
-    expect_scan_error(
-        rig,
-        &path,
-        "scan report broadcast failure",
-        |error| named_phase(error, "named catalog report broadcast"),
-        4,
-        1,
-    );
-    crate::named_mpi::set_scan_fault(crate::named_mpi::ScanFault::None);
-
-    let report_rank = if rig.world.size() > 1 { last } else { 0 };
-    if rank == report_rank {
-        crate::named_mpi::set_scan_fault(crate::named_mpi::ScanFault::ReportValidation);
-    }
-    expect_scan_error(
-        rig,
-        &path,
-        "scan report validation failure",
-        |error| named_phase(error, "named catalog preparation"),
-        5,
-        1,
-    );
-    crate::named_mpi::set_scan_fault(crate::named_mpi::ScanFault::None);
-
-    if rig.world.size() > 1 {
-        if rank == last {
-            crate::named_mpi::set_scan_fault(crate::named_mpi::ScanFault::ReceiveAllocation);
-        }
-        expect_scan_error(
-            rig,
-            &path,
-            "scan receive allocation failure",
-            |error| named_phase(error, "named catalog preparation"),
+        ),
+        (
+            0,
+            crate::named_mpi::ScanFault::DimensionsAllocation,
+            "scan root allocation named dimensions allocation",
+            "named dimensions allocation",
+            4,
+            1,
+        ),
+        (
+            0,
+            crate::named_mpi::ScanFault::IndexAllocation,
+            "scan root allocation named record index allocation",
+            "named record index allocation",
+            4,
+            1,
+        ),
+        (
+            0,
+            crate::named_mpi::ScanFault::EncodeAllocation,
+            "scan root allocation named catalog encoding",
+            "named catalog encoding",
+            4,
+            1,
+        ),
+        (
+            0,
+            crate::named_mpi::ScanFault::ReportBroadcast,
+            "scan report broadcast failure",
+            "named catalog report broadcast",
+            4,
+            1,
+        ),
+        (
+            report_rank,
+            crate::named_mpi::ScanFault::ReportValidation,
+            "scan report validation failure",
+            "named catalog preparation",
             5,
             1,
-        );
-        crate::named_mpi::set_scan_fault(crate::named_mpi::ScanFault::None);
-
-        if rank == last {
-            crate::named_mpi::set_scan_fault(crate::named_mpi::ScanFault::Decode);
-        }
-        expect_scan_error(
-            rig,
-            &path,
-            "scan decode failure",
-            |error| named_phase(error, "named catalog decode"),
-            7,
-            2,
-        );
-        crate::named_mpi::set_scan_fault(crate::named_mpi::ScanFault::None);
+        ),
+    ] {
+        run_scan_fault(target_rank, fault, label, phase, allreduces, broadcasts);
     }
 
-    let short = rig.directory.join("scan-short-container.pio");
-    write_raw_named(rig, &short, &raw_container_header()[..8]);
-    expect_scan_error(
-        rig,
-        &short,
-        "scan short container",
-        named_invalid_container,
-        4,
-        1,
-    );
+    if rig.world.size() > 1 {
+        for (fault, label, phase, allreduces, broadcasts) in [
+            (
+                crate::named_mpi::ScanFault::ReceiveAllocation,
+                "scan receive allocation failure",
+                "named catalog preparation",
+                5,
+                1,
+            ),
+            (
+                crate::named_mpi::ScanFault::Decode,
+                "scan decode failure",
+                "named catalog decode",
+                7,
+                2,
+            ),
+        ] {
+            run_scan_fault(last, fault, label, phase, allreduces, broadcasts);
+        }
+    }
 
-    let bad_header = rig.directory.join("scan-bad-container.pio");
-    write_raw_named(rig, &bad_header, &[0u8; 32]);
-    expect_scan_error(
-        rig,
-        &bad_header,
-        "scan bad container",
-        named_invalid_container,
-        4,
-        1,
-    );
+    for (file, bytes, label) in [
+        (
+            "scan-short-container.pio",
+            &raw_container_header()[..8],
+            "scan short container",
+        ),
+        (
+            "scan-bad-container.pio",
+            &[0u8; 32][..],
+            "scan bad container",
+        ),
+    ] {
+        let bad = rig.directory.join(file);
+        write_raw_named(rig, &bad, bytes);
+        expect_scan_error(rig, &bad, label, named_invalid_container, 4, 1);
+    }
 
     all_ranks(
         rig.world,
@@ -1466,41 +1427,17 @@ fn raw_checks(rig: &Rig<'_>) {
 
     let _limit = LocalByteLimitGuard::new(TEST_LIMIT);
     let pencil = Pencil::<2, 1>::new(rig.topology.clone(), rig.main_shape, [0]).unwrap();
-    let mut destination =
-        PencilArray::from_elem(pencil.clone(), ExtraShape::scalar(), -7.0).unwrap();
-    let before = destination.as_slice().to_vec();
-    let result = rejected(
-        rig.world,
-        "raw read",
-        || crate::read_mpi_raw(&main_raw, destination.view_mut(), RawReadOptions::default()),
-        is_local_limit,
-    );
-    all_ranks(rig.world, result.is_err(), "raw read rejected");
-    all_ranks(
-        rig.world,
-        destination.as_slice() == before.as_slice(),
-        "raw read destination unchanged",
-    );
+    assert_rejected_read(rig, &pencil, "raw read", is_local_limit, |dst| {
+        crate::read_mpi_raw(&main_raw, dst.view_mut(), RawReadOptions::default())
+    });
     for (index, options) in modes().iter().enumerate() {
-        let mut destination =
-            PencilArray::from_elem(pencil.clone(), ExtraShape::scalar(), -7.0).unwrap();
-        let before = destination.as_slice().to_vec();
         let read_options = RawReadOptions::default().mode(options.mode);
-        let result = rejected(
-            rig.world,
-            "raw read options",
-            || crate::read_mpi_raw(&main_raw, destination.view_mut(), read_options),
+        assert_rejected_read(
+            rig,
+            &pencil,
+            &format!("raw read options {index}"),
             is_local_limit,
-        );
-        all_ranks(
-            rig.world,
-            result.is_err(),
-            &format!("raw read options {index} rejected"),
-        );
-        all_ranks(
-            rig.world,
-            destination.as_slice() == before.as_slice(),
-            "raw read options destination unchanged",
+            |dst| crate::read_mpi_raw(&main_raw, dst.view_mut(), read_options),
         );
     }
 
@@ -1524,27 +1461,12 @@ fn raw_checks(rig: &Rig<'_>) {
         "raw boundary values",
     );
 
-    let mut destination =
-        PencilArray::from_elem(boundary_pencil.clone(), ExtraShape::scalar(), -7.0).unwrap();
-    let before = destination.as_slice().to_vec();
-    let payload_calls = crate::ffi::test_payload_calls();
-    let (result, snapshot) = inject_boundary(rig, || {
-        crate::read_mpi_raw(
-            &boundary_raw,
-            destination.view_mut(),
-            RawReadOptions::default(),
-        )
-    });
-    assert_injected_allocation(rig, "raw staging", &snapshot, rig.boundary_bytes);
-    all_ranks(
-        rig.world,
-        injected_variant(rig, &result),
-        "raw staging failure variants",
-    );
-    all_ranks(
-        rig.world,
-        destination.as_slice() == before.as_slice(),
-        "raw staging destination unchanged",
+    let (payload_calls, _) = assert_injected_read(
+        rig,
+        &boundary_pencil,
+        "raw staging",
+        |dst| crate::read_mpi_raw(&boundary_raw, dst.view_mut(), RawReadOptions::default()),
+        |result| injected_variant(rig, result),
     );
     all_ranks(
         rig.world,
@@ -1570,58 +1492,22 @@ fn chunked_checks(rig: &Rig<'_>) {
         let path = rig
             .directory
             .join(format!("rejected-chunked-write-{index}.pio"));
-        reset_file(rig.world, &path);
-        let result = rejected(
-            rig.world,
-            "chunked write",
-            || crate::write_mpi_chunked(&path, rig.main.view(), options),
-            is_local_limit,
-        );
-        all_ranks(rig.world, result.is_err(), "chunked write rejected");
-        all_ranks(rig.world, !path.exists(), "chunked write path absent");
+        assert_rejected_write(rig, &path, "chunked write", is_local_limit, || {
+            crate::write_mpi_chunked(&path, rig.main.view(), options)
+        });
     }
 
     let pencil = Pencil::<2, 1>::new(rig.topology.clone(), rig.main_shape, [0]).unwrap();
-    let mut destination =
-        PencilArray::from_elem(pencil.clone(), ExtraShape::scalar(), -7.0).unwrap();
-    let before = destination.as_slice().to_vec();
-    let result = rejected(
-        rig.world,
-        "chunked read",
-        || {
-            crate::read_mpi_chunked(
-                &main_chunked,
-                destination.view_mut(),
-                &MpiIoOptions::default(),
-            )
-        },
-        is_local_limit,
-    );
-    all_ranks(rig.world, result.is_err(), "chunked read rejected");
-    all_ranks(
-        rig.world,
-        destination.as_slice() == before.as_slice(),
-        "chunked read destination unchanged",
-    );
+    assert_rejected_read(rig, &pencil, "chunked read", is_local_limit, |dst| {
+        crate::read_mpi_chunked(&main_chunked, dst.view_mut(), &MpiIoOptions::default())
+    });
     for (index, options) in modes().iter().enumerate() {
-        let mut destination =
-            PencilArray::from_elem(pencil.clone(), ExtraShape::scalar(), -7.0).unwrap();
-        let before = destination.as_slice().to_vec();
-        let result = rejected(
-            rig.world,
-            "chunked read options",
-            || crate::read_mpi_chunked(&main_chunked, destination.view_mut(), options),
+        assert_rejected_read(
+            rig,
+            &pencil,
+            &format!("chunked read options {index}"),
             is_local_limit,
-        );
-        all_ranks(
-            rig.world,
-            result.is_err(),
-            &format!("chunked read options {index} rejected"),
-        );
-        all_ranks(
-            rig.world,
-            destination.as_slice() == before.as_slice(),
-            "chunked read options destination unchanged",
+            |dst| crate::read_mpi_chunked(&main_chunked, dst.view_mut(), options),
         );
     }
 
@@ -1629,69 +1515,38 @@ fn chunked_checks(rig: &Rig<'_>) {
         Pencil::<2, 1>::new(rig.topology.clone(), rig.boundary_shape, [0]).unwrap();
     for (index, options) in modes().iter().enumerate() {
         let path = rig.directory.join(format!("boundary-chunked-{index}.pio"));
-        reset_file(rig.world, &path);
-        all_ranks(
-            rig.world,
-            crate::write_mpi_chunked(&path, rig.boundary.view(), options).is_ok(),
-            "chunked boundary write",
-        );
-        let mut destination =
-            PencilArray::from_elem(boundary_pencil.clone(), ExtraShape::scalar(), -7.0).unwrap();
-        all_ranks(
-            rig.world,
-            crate::read_mpi_chunked(&path, destination.view_mut(), options).is_ok(),
-            "chunked boundary read",
-        );
-        all_ranks(
-            rig.world,
-            destination.as_slice() == rig.boundary.as_slice(),
-            "chunked boundary values",
+        assert_boundary_roundtrip(
+            rig,
+            &path,
+            &boundary_pencil,
+            "chunked boundary",
+            |p| crate::write_mpi_chunked(p, rig.boundary.view(), options),
+            |p, dst| crate::read_mpi_chunked(p, dst.view_mut(), options),
         );
     }
 
     let injected_path = rig.directory.join("injected-chunked-write.pio");
-    reset_file(rig.world, &injected_path);
-    let (result, snapshot) = inject_boundary(rig, || {
-        crate::write_mpi_chunked(
-            &injected_path,
-            rig.boundary.view(),
-            &MpiIoOptions::default(),
-        )
-    });
-    assert_injected_allocation(rig, "chunked write buffer", &snapshot, rig.boundary_bytes);
-    all_ranks(
-        rig.world,
-        injected_variant(rig, &result),
-        "chunked write buffer failure variants",
-    );
-    all_ranks(
-        rig.world,
-        !injected_path.exists(),
-        "chunked write buffer path absent",
+    assert_injected_write(
+        rig,
+        &injected_path,
+        "chunked write buffer",
+        || {
+            crate::write_mpi_chunked(
+                &injected_path,
+                rig.boundary.view(),
+                &MpiIoOptions::default(),
+            )
+        },
+        |result| injected_variant(rig, result),
     );
 
     let boundary_chunked = rig.directory.join("boundary-chunked-0.pio");
-    let mut destination =
-        PencilArray::from_elem(boundary_pencil, ExtraShape::scalar(), -7.0).unwrap();
-    let before = destination.as_slice().to_vec();
-    let at_calls = crate::ffi::test_at_calls();
-    let (result, snapshot) = inject_boundary(rig, || {
-        crate::read_mpi_chunked(
-            &boundary_chunked,
-            destination.view_mut(),
-            &MpiIoOptions::default(),
-        )
-    });
-    assert_injected_allocation(rig, "chunked read buffer", &snapshot, rig.boundary_bytes);
-    all_ranks(
-        rig.world,
-        injected_variant(rig, &result),
-        "chunked read buffer failure variants",
-    );
-    all_ranks(
-        rig.world,
-        destination.as_slice() == before.as_slice(),
-        "chunked read buffer destination unchanged",
+    let (_, at_calls) = assert_injected_read(
+        rig,
+        &boundary_pencil,
+        "chunked read buffer",
+        |dst| crate::read_mpi_chunked(&boundary_chunked, dst.view_mut(), &MpiIoOptions::default()),
+        |result| injected_variant(rig, result),
     );
     all_ranks(
         rig.world,
@@ -1905,6 +1760,32 @@ fn collection_checks(rig: &Rig<'_>) {
         );
     }
 
+    fn check_boundary_read<F>(
+        rig: &Rig<'_>,
+        boundary_shape: [usize; 2],
+        boundary0: &PencilArray<f64, 2, 1>,
+        boundary1: &PencilArray<f64, 2, 1>,
+        label: &str,
+        read_op: F,
+    ) where
+        F: FnOnce(
+            &mut [pencil_array::PencilArrayViewMut<'_, f64, 2, 1>; 2],
+        ) -> Result<(), CollectionIoError>,
+    {
+        let mut d0 = array_for(rig.topology, boundary_shape, -7.0);
+        let mut d1 = array_for(rig.topology, boundary_shape, -7.0);
+        let mut views = [d0.view_mut(), d1.view_mut()];
+        all_ranks(
+            rig.world,
+            read_op(&mut views).is_ok(),
+            &format!("{label} read"),
+        );
+        all_ranks(
+            rig.world,
+            d0.as_slice() == boundary0.as_slice() && d1.as_slice() == boundary1.as_slice(),
+            &format!("{label} values"),
+        );
+    }
     for (index, options) in modes().iter().enumerate() {
         let path = rig
             .directory
@@ -1912,106 +1793,88 @@ fn collection_checks(rig: &Rig<'_>) {
         reset_file(rig.world, &path);
         all_ranks(
             rig.world,
-            {
-                let views = [boundary0.view(), boundary1.view()];
-                crate::write_mpi_collection_with_options(&path, comm, &views, options).is_ok()
-            },
+            crate::write_mpi_collection_with_options(
+                &path,
+                comm,
+                &[boundary0.view(), boundary1.view()],
+                options,
+            )
+            .is_ok(),
             "collection boundary write",
         );
-        let mut d0 = array_for(rig.topology, boundary_shape, -7.0);
-        let mut d1 = array_for(rig.topology, boundary_shape, -7.0);
-        all_ranks(
-            rig.world,
-            {
-                let mut views = [d0.view_mut(), d1.view_mut()];
-                crate::read_mpi_collection_with_options(&path, comm, &mut views, options).is_ok()
-            },
-            "collection boundary read",
+        check_boundary_read(
+            rig,
+            boundary_shape,
+            &boundary0,
+            &boundary1,
+            "collection boundary",
+            |v| crate::read_mpi_collection_with_options(&path, comm, v, options),
         );
-        all_ranks(
-            rig.world,
-            d0.as_slice() == boundary0.as_slice() && d1.as_slice() == boundary1.as_slice(),
-            "collection boundary values",
-        );
-    }
 
-    for (index, options) in modes().iter().enumerate() {
-        let path = rig
+        let named = rig
             .directory
             .join(format!("boundary-named-collection-{index}.pio"));
-        reset_file(rig.world, &path);
+        reset_file(rig.world, &named);
         all_ranks(
             rig.world,
-            {
-                let views = [boundary0.view(), boundary1.view()];
-                crate::write_mpi_named_collection(&path, "boundary", comm, &views, options).is_ok()
-            },
+            crate::write_mpi_named_collection(
+                &named,
+                "boundary",
+                comm,
+                &[boundary0.view(), boundary1.view()],
+                options,
+            )
+            .is_ok(),
             "named collection boundary write",
         );
-        let mut d0 = array_for(rig.topology, boundary_shape, -7.0);
-        let mut d1 = array_for(rig.topology, boundary_shape, -7.0);
-        all_ranks(
-            rig.world,
-            {
-                let mut views = [d0.view_mut(), d1.view_mut()];
-                crate::read_mpi_named_collection(&path, "boundary", comm, &mut views, options)
-                    .is_ok()
-            },
-            "named collection boundary read",
+        check_boundary_read(
+            rig,
+            boundary_shape,
+            &boundary0,
+            &boundary1,
+            "named collection boundary",
+            |v| crate::read_mpi_named_collection(&named, "boundary", comm, v, options),
         );
         all_ranks(
             rig.world,
-            d0.as_slice() == boundary0.as_slice() && d1.as_slice() == boundary1.as_slice(),
-            "named collection boundary values",
-        );
-        all_ranks(
-            rig.world,
-            {
-                let views = [boundary0.view(), boundary1.view()];
-                crate::append_mpi_named_collection(&path, "appended", comm, &views, options).is_ok()
-            },
+            crate::append_mpi_named_collection(
+                &named,
+                "appended",
+                comm,
+                &[boundary0.view(), boundary1.view()],
+                options,
+            )
+            .is_ok(),
             "named collection boundary append",
         );
-        let mut d0 = array_for(rig.topology, boundary_shape, -7.0);
-        let mut d1 = array_for(rig.topology, boundary_shape, -7.0);
-        all_ranks(
-            rig.world,
-            {
-                let mut views = [d0.view_mut(), d1.view_mut()];
-                crate::read_mpi_named_collection(&path, "appended", comm, &mut views, options)
-                    .is_ok()
-            },
-            "named collection boundary append read",
-        );
-        all_ranks(
-            rig.world,
-            d0.as_slice() == boundary0.as_slice() && d1.as_slice() == boundary1.as_slice(),
-            "named collection boundary append values",
+        check_boundary_read(
+            rig,
+            boundary_shape,
+            &boundary0,
+            &boundary1,
+            "named collection boundary append",
+            |v| crate::read_mpi_named_collection(&named, "appended", comm, v, options),
         );
     }
 
-    let injected_path = rig.directory.join("injected-collection.pio");
-    reset_file(rig.world, &injected_path);
-    let (result, snapshot) = inject_boundary(rig, || {
-        let views = [boundary0.view(), boundary1.view()];
-        crate::write_mpi_collection(&injected_path, comm, &views)
-    });
-    assert_injected_allocation(rig, "collection staging", &snapshot, rig.boundary_bytes);
-    all_ranks(
-        rig.world,
-        match (&result, rig.world.rank() == 0) {
+    let collection_injected_variant =
+        |result: &Result<(), CollectionIoError>| match (result, rig.world.rank() == 0) {
             (Err(CollectionIoError::Io(IoError::AllocationFailed { requested })), true) => {
                 *requested == rig.boundary_bytes
             }
             (Err(CollectionIoError::Io(IoError::CollectivePrecondition { .. })), false) => true,
             _ => false,
+        };
+    let injected_path = rig.directory.join("injected-collection.pio");
+    assert_injected_write(
+        rig,
+        &injected_path,
+        "collection staging",
+        || {
+            let views = [boundary0.view(), boundary1.view()];
+            crate::write_mpi_collection(&injected_path, comm, &views)
         },
-        "collection staging failure variants",
-    );
-    all_ranks(
-        rig.world,
-        !injected_path.exists(),
-        "collection staging path absent",
+        collection_injected_variant,
     );
 
     let boundary_collection_path = rig.directory.join("boundary-collection-0.pio");
@@ -2032,13 +1895,7 @@ fn collection_checks(rig: &Rig<'_>) {
     );
     all_ranks(
         rig.world,
-        match (&result, rig.world.rank() == 0) {
-            (Err(CollectionIoError::Io(IoError::AllocationFailed { requested })), true) => {
-                *requested == rig.boundary_bytes
-            }
-            (Err(CollectionIoError::Io(IoError::CollectivePrecondition { .. })), false) => true,
-            _ => false,
-        },
+        collection_injected_variant(&result),
         "collection read staging failure variants",
     );
     all_ranks(
@@ -2053,6 +1910,36 @@ fn collection_checks(rig: &Rig<'_>) {
     );
 }
 
+fn session_rejected_ok(rig: &Rig<'_>, op: impl FnOnce() -> Result<(), MpiSessionError>) -> bool {
+    let file_calls = crate::ffi::FILE_CALLS.with(Cell::get);
+    let at_calls = crate::ffi::test_at_calls();
+    let payload_calls = crate::ffi::test_payload_calls();
+    let probe = ProbeGuard::new(PROBE_THRESHOLD, None);
+    let error = op();
+    let snapshot = probe.finish();
+    let local_ok = error.as_ref().err().is_some_and(is_session_limit)
+        && snapshot.matching == 0
+        && !snapshot.reached
+        && file_calls == crate::ffi::FILE_CALLS.with(Cell::get)
+        && at_calls == crate::ffi::test_at_calls()
+        && payload_calls == crate::ffi::test_payload_calls();
+    collective_and(rig.world, local_ok)
+}
+
+fn session_injected_local_ok(
+    rig: &Rig<'_>,
+    op: impl FnOnce() -> Result<(), MpiSessionError>,
+) -> bool {
+    let (error, snapshot) = inject_boundary(rig, op);
+    injected_allocation_ok(rig, &snapshot, rig.boundary_bytes)
+        && matches!(
+            &error,
+            Err(MpiSessionError::Named(NamedIoError::Io(
+                IoError::CollectivePrecondition { .. }
+            )))
+        )
+}
+
 fn session_checks(rig: &Rig<'_>) {
     let _limit = LocalByteLimitGuard::new(TEST_LIMIT);
     let size = rig.world.size() as usize;
@@ -2065,134 +1952,87 @@ fn session_checks(rig: &Rig<'_>) {
         reset_file(rig.world, &path);
         let options = MpiIoOptions::default().mode(mode);
         let mut failures: Vec<&'static str> = Vec::new();
+        let check = |failures: &mut Vec<&'static str>, label: &'static str, ok: bool| {
+            if !collective_and(rig.world, ok) {
+                failures.push(label);
+            }
+        };
         match MpiFileSession::create(rig.topology.communicator(), &path, &options) {
             Ok(mut session) => {
-                if !collective_and(rig.world, session.write_named("base", small.view()).is_ok()) {
-                    failures.push("session base write");
-                }
-
-                let file_calls = crate::ffi::FILE_CALLS.with(Cell::get);
-                let at_calls = crate::ffi::test_at_calls();
-                let payload_calls = crate::ffi::test_payload_calls();
-                let probe = ProbeGuard::new(PROBE_THRESHOLD, None);
-                let error = session.write_named("big", rig.main.view());
-                let snapshot = probe.finish();
-                let local_ok = error.as_ref().err().is_some_and(is_session_limit)
-                    && snapshot.matching == 0
-                    && !snapshot.reached
-                    && file_calls == crate::ffi::FILE_CALLS.with(Cell::get)
-                    && at_calls == crate::ffi::test_at_calls()
-                    && payload_calls == crate::ffi::test_payload_calls();
-                if !collective_and(rig.world, local_ok) {
+                check(
+                    &mut failures,
+                    "session base write",
+                    session.write_named("base", small.view()).is_ok(),
+                );
+                if !session_rejected_ok(rig, || session.write_named("big", rig.main.view())) {
                     failures.push("session rejected write");
                 }
-
-                if !collective_and(
-                    rig.world,
+                check(
+                    &mut failures,
+                    "session main fixture write",
                     unlimited(|| session.write_named("main", rig.main.view())).is_ok(),
-                ) {
-                    failures.push("session main fixture write");
-                }
+                );
                 let mut main_destination = array_for(rig.topology, rig.main_shape, -7.0);
                 let main_read =
                     unlimited(|| session.read_named("main", main_destination.view_mut()));
-                if !collective_and(
-                    rig.world,
+                check(
+                    &mut failures,
+                    "session main fixture read",
                     main_read.is_ok() && main_destination.as_slice() == rig.main.as_slice(),
-                ) {
-                    failures.push("session main fixture read");
-                }
+                );
                 let before = main_destination.as_slice().to_vec();
-                let file_calls = crate::ffi::FILE_CALLS.with(Cell::get);
-                let at_calls = crate::ffi::test_at_calls();
-                let payload_calls = crate::ffi::test_payload_calls();
-                let probe = ProbeGuard::new(PROBE_THRESHOLD, None);
-                let error = session.read_named("main", main_destination.view_mut());
-                let snapshot = probe.finish();
-                let local_ok = error.as_ref().err().is_some_and(is_session_limit)
-                    && snapshot.matching == 0
-                    && !snapshot.reached
-                    && main_destination.as_slice() == before.as_slice()
-                    && file_calls == crate::ffi::FILE_CALLS.with(Cell::get)
-                    && at_calls == crate::ffi::test_at_calls()
-                    && payload_calls == crate::ffi::test_payload_calls();
-                if !collective_and(rig.world, local_ok) {
+                let read_rej_ok = session_rejected_ok(rig, || {
+                    session.read_named("main", main_destination.view_mut())
+                }) && collective_and(
+                    rig.world,
+                    main_destination.as_slice() == before.as_slice(),
+                );
+                if !read_rej_ok {
                     failures.push("session rejected read");
                 }
 
-                if !collective_and(
-                    rig.world,
+                check(
+                    &mut failures,
+                    "session boundary write",
                     session.write_named("boundary", rig.boundary.view()).is_ok(),
-                ) {
-                    failures.push("session boundary write");
-                }
+                );
                 let mut destination =
                     PencilArray::from_elem(boundary_pencil.clone(), ExtraShape::scalar(), -7.0)
                         .unwrap();
                 let boundary_read = session.read_named("boundary", destination.view_mut());
-                if !collective_and(
-                    rig.world,
+                check(
+                    &mut failures,
+                    "session boundary read",
                     boundary_read.is_ok() && destination.as_slice() == rig.boundary.as_slice(),
-                ) {
-                    failures.push("session boundary read");
-                }
+                );
 
-                let (error, snapshot) =
-                    inject_boundary(rig, || session.write_named("injected", rig.boundary.view()));
-                let injected_ok = injected_allocation_ok(rig, &snapshot, rig.boundary_bytes);
-                if !collective_and(
-                    rig.world,
-                    injected_ok
-                        && matches!(
-                            &error,
-                            Err(MpiSessionError::Named(NamedIoError::Io(
-                                IoError::CollectivePrecondition { .. }
-                            )))
-                        ),
-                ) {
-                    failures.push("session write allocation failure");
-                }
+                let write_inj = session_injected_local_ok(rig, || {
+                    session.write_named("injected", rig.boundary.view())
+                });
+                check(&mut failures, "session write allocation failure", write_inj);
 
                 let mut destination =
                     PencilArray::from_elem(boundary_pencil.clone(), ExtraShape::scalar(), -7.0)
                         .unwrap();
                 let before = destination.as_slice().to_vec();
-                let (error, snapshot) = inject_boundary(rig, || {
+                let read_inj = session_injected_local_ok(rig, || {
                     session.read_named("boundary", destination.view_mut())
-                });
-                let injected_ok = injected_allocation_ok(rig, &snapshot, rig.boundary_bytes);
-                if !collective_and(
-                    rig.world,
-                    injected_ok
-                        && matches!(
-                            &error,
-                            Err(MpiSessionError::Named(NamedIoError::Io(
-                                IoError::CollectivePrecondition { .. }
-                            )))
-                        )
-                        && destination.as_slice() == before.as_slice(),
-                ) {
-                    failures.push("session read allocation failure");
-                }
+                }) && destination.as_slice() == before.as_slice();
+                check(&mut failures, "session read allocation failure", read_inj);
 
-                if !collective_and(
-                    rig.world,
+                check(
+                    &mut failures,
+                    "session reuse write",
                     session.write_named("after", small.view()).is_ok(),
-                ) {
-                    failures.push("session reuse write");
-                }
+                );
                 let mut destination = array_for(rig.topology, [size, 512], -7.0);
                 let after_read = session.read_named("after", destination.view_mut());
-                if !collective_and(
-                    rig.world,
+                check(
+                    &mut failures,
+                    "session reuse read",
                     after_read.is_ok() && destination.as_slice() == small.as_slice(),
-                ) {
-                    failures.push("session reuse read");
-                }
-
-                if !collective_and(rig.world, session.close().is_ok()) {
-                    failures.push("session close");
-                }
+                );
+                check(&mut failures, "session close", session.close().is_ok());
             }
             Err(_) => failures.push("session create"),
         }

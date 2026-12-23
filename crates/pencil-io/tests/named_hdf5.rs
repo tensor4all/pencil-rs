@@ -215,42 +215,24 @@ fn named_hdf5_matrix() {
         {
             return Err("B payload/shape".into());
         }
-        if ds
-            .attr("pencil_io_type")
-            .map_err(|e| e.to_string())?
-            .read_scalar::<u64>()
-            .map_err(|e| e.to_string())?
-            != 10
-        {
+        let attr_u64 = |dataset: &hdf5_metno::Dataset, name: &str| {
+            dataset
+                .attr(name)
+                .and_then(|a| a.read_scalar::<u64>())
+                .map_err(|e| e.to_string())
+        };
+        if attr_u64(&ds, "pencil_io_type")? != 10 {
             return Err("B dtype metadata".into());
         }
-        if ds
-            .attr("pencil_io_width")
-            .map_err(|e| e.to_string())?
-            .read_scalar::<u64>()
-            .map_err(|e| e.to_string())?
-            != 8
-        {
+        if attr_u64(&ds, "pencil_io_width")? != 8 {
             return Err("B width metadata".into());
         }
         let a_ds = group.dataset("41").map_err(|e| e.to_string())?;
         for dataset in [&a_ds, &ds] {
-            if dataset
-                .attr("pencil_io_commit")
-                .map_err(|e| e.to_string())?
-                .read_scalar::<u64>()
-                .map_err(|e| e.to_string())?
-                != 0x434f_4d4d_4954_5445
-            {
+            if attr_u64(dataset, "pencil_io_commit")? != 0x434f_4d4d_4954_5445 {
                 return Err("commit metadata".to_owned());
             }
-            if dataset
-                .attr("pencil_io_version")
-                .map_err(|e| e.to_string())?
-                .read_scalar::<u64>()
-                .map_err(|e| e.to_string())?
-                != 4
-            {
+            if attr_u64(dataset, "pencil_io_version")? != 4 {
                 return Err("version metadata".to_owned());
             }
         }
