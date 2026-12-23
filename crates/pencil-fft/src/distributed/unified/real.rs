@@ -19,9 +19,10 @@ use pencil_array::{
     ExtraShape, ManyPencilArray, Pencil, PencilArray, PencilArrayView, TransposeWorkspace,
 };
 use tenferro_cpu::CpuEngine;
-use tenferro_fft::{FftNorm, FftnOptions};
+use tenferro_fft::{FftExecutor, FftNorm, FftnOptions};
 use tenferro_tensor::{Dest, TensorScalar, TypedTensorView, TypedTensorViewMut, TypedTensorWrite};
 
+use super::same_type::{self, StageBuffers};
 use super::spectrum::{
     EndpointStatistics, endpoint_tolerances, for_each_boundary_endpoint_ref, normalization_depth,
     validate_boundary_endpoint_layout,
@@ -30,9 +31,9 @@ use super::{
     Fold, LocalExec, MpiFftError, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace,
     Orientation, RealBoundary, RealStaging, RequestedBoundary, RouteParts, RunDirection,
     StageOutcome, UnifiedCore, UnifiedStage, begin_run, build_fft_core, check_stage, collections,
-    copy_into, copy_out, map_array, map_backend, preflight_out_of_place, run_transition,
-    run_transition_and_stage, run_transition_into, stage_in_place, stage_into, stage_options,
-    validate_transpose_lengths, warm_complex_stages, write_stage_and_commit_layout,
+    copy_into, map_array, map_backend, preflight_out_of_place, run_transition,
+    run_transition_and_stage, run_transition_into, stage_options, validate_transpose_lengths,
+    warm_complex_stages, write_stage_and_commit_layout,
 };
 use crate::distributed::CollectionError;
 use crate::distributed::{
@@ -128,6 +129,33 @@ pub(super) fn prepare_boundary<R: FftReal, const N: usize, const M: usize>(
     })
 }
 
+fn run_folded_into<S: TensorScalar, D: TensorScalar>(
+    exec: &LocalExec,
+    src_fold: Fold,
+    dst_fold: Fold,
+    is_empty: bool,
+    source: &[S],
+    destination: &mut [D],
+    op: impl FnOnce(
+        &mut FftExecutor,
+        &TypedTensorView<'_, S>,
+        &mut CpuEngine,
+        Dest<tenferro_tensor::TensorWrite<'_>>,
+    ) -> tenferro_tensor::Result<()>,
+) -> Result<(), MpiFftError> {
+    check_stage(src_fold, source.len(), dst_fold, destination.len())?;
+    if is_empty {
+        return Ok(());
+    }
+    let view = TypedTensorView::from_slice(src_fold.dims, src_fold.strides()?, 0, source)
+        .map_err(map_backend)?;
+    let target = TypedTensorViewMut::from_slice(dst_fold.dims, dst_fold.strides()?, 0, destination)
+        .map_err(map_backend)?;
+    let write = Dest::overwrite(TypedTensorWrite::from_view(target).into_tensor_write());
+    exec.with(|executor, engine| op(executor, &view, engine, write))
+        .map_err(map_backend)
+}
+
 fn rfft_folded<R: FftReal + TensorScalar>(
     exec: &LocalExec,
     real: Fold,
@@ -139,18 +167,16 @@ fn rfft_folded<R: FftReal + TensorScalar>(
 where
     Complex<R>: TensorScalar,
 {
-    check_stage(real, source.len(), complex, destination.len())?;
-    if complex.is_empty() {
-        return Ok(());
-    }
     let options = stage_options(norm);
-    let view =
-        TypedTensorView::from_slice(real.dims, real.strides()?, 0, source).map_err(map_backend)?;
-    let target = TypedTensorViewMut::from_slice(complex.dims, complex.strides()?, 0, destination)
-        .map_err(map_backend)?;
-    let write = Dest::overwrite(TypedTensorWrite::from_view(target).into_tensor_write());
-    exec.with(|executor, engine| executor.rfft_into(&view, &options, engine, write))
-        .map_err(map_backend)
+    run_folded_into(
+        exec,
+        real,
+        complex,
+        complex.is_empty(),
+        source,
+        destination,
+        |executor, view, engine, write| executor.rfft_into(view, &options, engine, write),
+    )
 }
 
 fn irfft_folded<R: FftReal + TensorScalar>(
@@ -164,18 +190,16 @@ fn irfft_folded<R: FftReal + TensorScalar>(
 where
     Complex<R>: TensorScalar,
 {
-    check_stage(complex, source.len(), real, destination.len())?;
-    if complex.is_empty() {
-        return Ok(());
-    }
     let options = stage_options(norm).n(Some(real.dims[1]));
-    let view = TypedTensorView::from_slice(complex.dims, complex.strides()?, 0, source)
-        .map_err(map_backend)?;
-    let target = TypedTensorViewMut::from_slice(real.dims, real.strides()?, 0, destination)
-        .map_err(map_backend)?;
-    let write = Dest::overwrite(TypedTensorWrite::from_view(target).into_tensor_write());
-    exec.with(|executor, engine| executor.irfft_into(&view, &options, engine, write))
-        .map_err(map_backend)
+    run_folded_into(
+        exec,
+        complex,
+        real,
+        complex.is_empty(),
+        source,
+        destination,
+        |executor, view, engine, write| executor.irfft_into(view, &options, engine, write),
+    )
 }
 
 /// Primes the backend's plan and schedule caches and scratch pool with the
@@ -362,54 +386,15 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             // nothing is staged, so the boundary reads the caller's slice.
             None => outcome.stage(0, || run_boundary(src.as_slice())),
         }
-        for (index, step) in self.transitions.iter().enumerate() {
-            let stage = &self.stages[index + 1];
-            let overlapped_p2p =
-                outcome.overlap && matches!(step.forward, Transition::PointToPoint(_));
-            if index + 1 == last && !overlapped_p2p {
-                run_transition_into(
-                    outcome,
-                    &step.forward,
-                    intermediate,
-                    dst,
-                    transpose,
-                    Some(index),
-                )?;
-                outcome.stage(last, || {
-                    stage_in_place(exec, stage, RunDirection::Forward, norm, dst.as_mut_slice())
-                });
-            } else if index + 1 == last {
-                run_transition_and_stage(
-                    outcome,
-                    &step.forward,
-                    intermediate,
-                    transpose,
-                    Some(index),
-                    last,
-                    |source| {
-                        stage_into(
-                            exec,
-                            stage,
-                            RunDirection::Forward,
-                            norm,
-                            source,
-                            dst.as_mut_slice(),
-                        )
-                    },
-                )?;
-            } else {
-                run_transition_and_stage(
-                    outcome,
-                    &step.forward,
-                    intermediate,
-                    transpose,
-                    Some(index),
-                    index + 1,
-                    |data| stage_in_place(exec, stage, RunDirection::Forward, norm, data),
-                )?;
-            }
-        }
-        Ok(())
+        self.run_forward_tail(
+            outcome,
+            intermediate,
+            dst,
+            transpose,
+            |stage_index, buffers| {
+                same_type::c2c(self, stage_index, RunDirection::Forward, buffers)
+            },
+        )
     }
 
     /// R2C `inverse_into`: the complex stages back to front, the spectrum
@@ -445,13 +430,11 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             let stage = &self.stages[last];
             outcome.stage(last, || {
                 write_stage_and_commit_layout(intermediate, &stage.output, |target| {
-                    stage_into(
-                        exec,
-                        stage,
+                    same_type::c2c(
+                        self,
+                        last,
                         RunDirection::Inverse,
-                        norm,
-                        src.as_slice(),
-                        target,
+                        StageBuffers::Split(src.as_slice(), target),
                     )
                 })
             });
@@ -460,7 +443,6 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                 // side, whose inverse transform follows the spectrum check, so
                 // it has no local stage to overlap with.
                 if index > 0 {
-                    let stage = &self.stages[index];
                     run_transition_and_stage(
                         outcome,
                         &self.transitions[index].backward,
@@ -468,7 +450,14 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                         transpose,
                         Some(index),
                         index,
-                        |data| stage_in_place(exec, stage, RunDirection::Inverse, norm, data),
+                        |data| {
+                            same_type::c2c(
+                                self,
+                                index,
+                                RunDirection::Inverse,
+                                StageBuffers::InPlace(data),
+                            )
+                        },
                     )?;
                 } else {
                     run_transition(
@@ -565,7 +554,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                 transpose,
                 None,
                 0,
-                |data| stage_in_place(exec, &self.stages[0], RunDirection::Inverse, norm, data),
+                |data| same_type::c2c(self, 0, RunDirection::Inverse, StageBuffers::InPlace(data)),
             )?;
         } else {
             // The only stage is the boundary, which follows the spectrum check.
@@ -581,7 +570,6 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             // The last transition lands on the boundary's complex side, whose
             // transform follows the spectrum check.
             if index + 1 < last {
-                let stage = &self.stages[index + 1];
                 run_transition_and_stage(
                     outcome,
                     &step.forward,
@@ -589,7 +577,14 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                     transpose,
                     Some(index),
                     index + 1,
-                    |data| stage_in_place(exec, stage, RunDirection::Inverse, norm, data),
+                    |data| {
+                        same_type::c2c(
+                            self,
+                            index + 1,
+                            RunDirection::Inverse,
+                            StageBuffers::InPlace(data),
+                        )
+                    },
                 )?;
             } else {
                 run_transition(outcome, &step.forward, intermediate, transpose, Some(index))?;
@@ -625,76 +620,36 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         Complex<R>: Equivalence + TensorScalar,
     {
         let real = self.real();
-        let MpiFftWorkspace {
-            intermediate,
-            transpose,
-            ..
-        } = ws;
-        let intermediate = intermediate
+        let intermediate = ws
+            .intermediate
             .as_mut()
             .expect("the agreed out-of-place preflight requires an intermediate");
-        let exec = &self.exec;
-        let norm = self.fft_norm();
         let last = self.stages.len() - 1;
-        let has_initial_backward =
-            !matches!(self.initial_transition.backward, Transition::Identity);
         let boundary = &self.stages[last];
-        if last == 0 && !has_initial_backward {
-            outcome.stage(0, || {
+        self.run_reverse_out_of_place(
+            outcome,
+            intermediate,
+            dst,
+            &mut ws.transpose,
+            |target| {
                 rfft_folded(
-                    exec,
+                    &self.exec,
                     real.fold,
                     boundary.fold,
-                    norm,
+                    self.fft_norm(),
                     src.as_slice(),
-                    dst.as_mut_slice(),
+                    target,
                 )
-            });
-            return Ok(());
-        }
-        outcome.stage(last, || {
-            write_stage_and_commit_layout(intermediate, &boundary.output, |target| {
-                rfft_folded(exec, real.fold, boundary.fold, norm, src.as_slice(), target)
-            })
-        });
-        let mut wrote_dst = false;
-        for index in (0..self.transitions.len()).rev() {
-            let step = &self.transitions[index].backward;
-            let stage = &self.stages[index];
-            let overlapped_p2p = outcome.overlap && matches!(step, Transition::PointToPoint(_));
-            if index == 0 && !has_initial_backward && !overlapped_p2p {
-                run_transition_into(outcome, step, intermediate, dst, transpose, Some(index))?;
-                outcome.stage(0, || {
-                    stage_in_place(exec, stage, RunDirection::Forward, norm, dst.as_mut_slice())
-                });
-                wrote_dst = true;
-            } else {
-                run_transition_and_stage(
-                    outcome,
-                    step,
-                    intermediate,
-                    transpose,
-                    Some(index),
+            },
+            |index, data| {
+                same_type::c2c(
+                    self,
                     index,
-                    |data| stage_in_place(exec, stage, RunDirection::Forward, norm, data),
-                )?;
-            }
-        }
-        if has_initial_backward {
-            run_transition_into(
-                outcome,
-                &self.initial_transition.backward,
-                intermediate,
-                dst,
-                transpose,
-                None,
-            )?;
-            wrote_dst = true;
-        }
-        if !wrote_dst {
-            outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
-        }
-        Ok(())
+                    RunDirection::Forward,
+                    StageBuffers::InPlace(data),
+                )
+            },
+        )
     }
 }
 
@@ -790,13 +745,8 @@ fn real_workspace<R: FftReal, const N: usize, const M: usize>(
 ) -> Result<RealWorkspace<R, N, M>, MpiFftError> {
     let real = core.real();
     let extra = &core.extra_shape;
-    let intermediate =
-        ManyPencilArray::from_elem(core.pencils()?, 0, extra.clone(), zero_complex::<R>())
-            .map_err(map_array)?;
-    let transpose = TransposeWorkspace::from_vecs(
-        initialized_vec(core.transpose_send_len, zero_complex::<R>())?,
-        initialized_vec(core.transpose_receive_len, zero_complex::<R>())?,
-    );
+    let intermediate = core.empty_array(zero_complex::<R>())?;
+    let transpose = core.transpose_workspace(zero_complex::<R>())?;
     let staging = if core.real_staging() {
         let pencils = registered_pencils([core.input_pencil(), &real.pencil].into_iter())?;
         Some(RealStaging {
@@ -825,25 +775,28 @@ fn real_workspace<R: FftReal, const N: usize, const M: usize>(
     })
 }
 
-fn build_real<R: FftReal + TensorScalar, const N: usize, const M: usize>(
-    input: Arc<Pencil<N, M>>,
-    extra: ExtraShape,
-    options: &FftnOptions,
-    layout: DistributedLayout,
-    orientation: Orientation,
-    engine: Result<CpuEngine, MpiFftError>,
-) -> Result<UnifiedCore<N, M>, MpiFftError>
-where
-    Complex<R>: TensorScalar,
-{
-    build_fft_core::<R, N, M>(
-        input,
-        extra,
-        options,
-        layout,
-        Some(orientation),
-        engine,
-        warm_real::<R, N, M>,
+fn execute_real_many<A, B, R: FftReal, const N: usize, const M: usize>(
+    core: &Arc<UnifiedCore<N, M>>,
+    family: u64,
+    direction: RunDirection,
+    sources: &[PencilArray<A, N, M>],
+    destinations: &mut [PencilArray<B, N, M>],
+    workspace: &mut RealWorkspace<R, N, M>,
+    run: &MpiFftRunOptions,
+    body: RealBody<A, B, R, N, M>,
+) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
+    let mut state = (destinations, workspace);
+    collections::run_members(
+        core,
+        family,
+        direction,
+        false,
+        sources.len(),
+        state.0.len(),
+        *run,
+        &mut state,
+        |i, (d, ws)| preflight_real(core, direction, &sources[i], &d[i], ws),
+        |i, (d, ws)| execute_real(core, direction, &sources[i], &mut d[i], ws, *run, body),
     )
 }
 
@@ -962,8 +915,16 @@ where
         layout: DistributedLayout,
         engine: Result<CpuEngine, MpiFftError>,
     ) -> Result<Self, MpiFftError> {
-        build_real::<R, N, M>(input, extra, options, layout, Orientation::R2c, engine)
-            .map(Self::from_core)
+        build_fft_core::<R, N, M>(
+            input,
+            extra,
+            options,
+            layout,
+            Some(Orientation::R2c),
+            engine,
+            warm_real::<R, N, M>,
+        )
+        .map(Self::from_core)
     }
 
     /// Allocates a zero-initialized workspace for this plan.
@@ -1059,7 +1020,7 @@ where
         workspace: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
         run: &MpiFftRunOptions,
     ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-        collections::run_into(
+        execute_real_many(
             &self.core,
             collections::FAMILY_R2C,
             RunDirection::Forward,
@@ -1067,16 +1028,7 @@ where
             destinations,
             workspace,
             run,
-            |source, destination, workspace| {
-                preflight_real(
-                    &self.core,
-                    RunDirection::Forward,
-                    source,
-                    destination,
-                    workspace,
-                )
-            },
-            |source, destination, workspace| self.forward_into(source, destination, workspace, run),
+            UnifiedCore::r2c_forward::<R>,
         )
     }
 
@@ -1098,7 +1050,7 @@ where
         workspace: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
         run: &MpiFftRunOptions,
     ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-        collections::run_into(
+        execute_real_many(
             &self.core,
             collections::FAMILY_R2C,
             RunDirection::Inverse,
@@ -1106,16 +1058,7 @@ where
             destinations,
             workspace,
             run,
-            |source, destination, workspace| {
-                preflight_real(
-                    &self.core,
-                    RunDirection::Inverse,
-                    source,
-                    destination,
-                    workspace,
-                )
-            },
-            |source, destination, workspace| self.inverse_into(source, destination, workspace, run),
+            UnifiedCore::r2c_inverse::<R>,
         )
     }
 }
@@ -1239,8 +1182,16 @@ where
         layout: DistributedLayout,
         engine: Result<CpuEngine, MpiFftError>,
     ) -> Result<Self, MpiFftError> {
-        build_real::<R, N, M>(input, extra, options, layout, Orientation::C2r, engine)
-            .map(Self::from_core)
+        build_fft_core::<R, N, M>(
+            input,
+            extra,
+            options,
+            layout,
+            Some(Orientation::C2r),
+            engine,
+            warm_real::<R, N, M>,
+        )
+        .map(Self::from_core)
     }
 
     /// Allocates a zero-initialized workspace for this plan.
@@ -1335,7 +1286,7 @@ where
         workspace: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
         run: &MpiFftRunOptions,
     ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-        collections::run_into(
+        execute_real_many(
             &self.core,
             collections::FAMILY_C2R,
             RunDirection::Forward,
@@ -1343,16 +1294,7 @@ where
             destinations,
             workspace,
             run,
-            |source, destination, workspace| {
-                preflight_real(
-                    &self.core,
-                    RunDirection::Forward,
-                    source,
-                    destination,
-                    workspace,
-                )
-            },
-            |source, destination, workspace| self.forward_into(source, destination, workspace, run),
+            UnifiedCore::c2r_forward::<R>,
         )
     }
 
@@ -1371,7 +1313,7 @@ where
         workspace: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
         run: &MpiFftRunOptions,
     ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-        collections::run_into(
+        execute_real_many(
             &self.core,
             collections::FAMILY_C2R,
             RunDirection::Inverse,
@@ -1379,16 +1321,7 @@ where
             destinations,
             workspace,
             run,
-            |source, destination, workspace| {
-                preflight_real(
-                    &self.core,
-                    RunDirection::Inverse,
-                    source,
-                    destination,
-                    workspace,
-                )
-            },
-            |source, destination, workspace| self.inverse_into(source, destination, workspace, run),
+            UnifiedCore::c2r_inverse::<R>,
         )
     }
 }

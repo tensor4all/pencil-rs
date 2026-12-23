@@ -240,17 +240,15 @@ fn parse_boundary_endpoint_layout(
     stride: usize,
     real_len: usize,
 ) -> Result<Option<BoundaryEndpointLayoutKernel>, FftError> {
-    match route_kernel::parse_boundary_endpoint_layout(
+    route_kernel::parse_boundary_endpoint_layout(
         values_len,
         local_len,
         local_axis_len,
         global_axis_start,
         stride,
         real_len,
-    ) {
-        Ok(layout) => Ok(layout),
-        Err(_) => Err(FftError::PreparationFailed),
-    }
+    )
+    .map_err(|_| FftError::PreparationFailed)
 }
 
 pub(super) fn validate_boundary_endpoint_layout(
@@ -272,17 +270,17 @@ pub(super) fn validate_boundary_endpoint_layout(
     .map(|_| ())
 }
 
-fn for_each_boundary_endpoint_offset(
-    values_len: usize,
+pub(super) fn for_each_boundary_endpoint_ref<R: FftReal>(
+    values: &[Complex<R>],
     local_len: usize,
     local_axis_len: usize,
     global_axis_start: usize,
     stride: usize,
     real_len: usize,
-    mut visit: impl FnMut(usize, usize, usize),
+    mut visit: impl FnMut(usize, usize, usize, &Complex<R>),
 ) -> Result<(), FftError> {
     let Some(layout) = parse_boundary_endpoint_layout(
-        values_len,
+        values.len(),
         local_len,
         local_axis_len,
         global_axis_start,
@@ -317,34 +315,14 @@ fn for_each_boundary_endpoint_offset(
                 for inner in 0..stride {
                     let offset = plane_base
                         .checked_add(inner)
-                        .filter(|&offset| offset < values_len)
+                        .filter(|&offset| offset < values.len())
                         .ok_or(FftError::PreparationFailed)?;
-                    visit(offset, k, plane);
+                    visit(offset, k, plane, &values[offset]);
                 }
             }
         }
     }
     Ok(())
-}
-
-pub(super) fn for_each_boundary_endpoint_ref<R: FftReal>(
-    values: &[Complex<R>],
-    local_len: usize,
-    local_axis_len: usize,
-    global_axis_start: usize,
-    stride: usize,
-    real_len: usize,
-    mut visit: impl FnMut(usize, usize, usize, &Complex<R>),
-) -> Result<(), FftError> {
-    for_each_boundary_endpoint_offset(
-        values.len(),
-        local_len,
-        local_axis_len,
-        global_axis_start,
-        stride,
-        real_len,
-        |offset, k, plane| visit(offset, k, plane, &values[offset]),
-    )
 }
 
 /// The relative and the normalized absolute endpoint tolerances of a C2R

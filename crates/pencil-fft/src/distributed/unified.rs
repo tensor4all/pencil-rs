@@ -24,7 +24,7 @@ use super::{
     DistributedLayout, FftError, StageTransition, TransformTiming, Transition, TransitionTarget,
     TransposeMethod, agree_execution_descriptor_and_preflight, agree_plan_header, agree_result,
     build_route_ordered, build_transitions, collective_descriptor, execute_transition_timed,
-    initialized_vec, pencil_column, record_fft_timing, registered_pencils, zero_complex,
+    initialized_vec, pencil_column, registered_pencils, zero_complex,
 };
 use crate::route_kernel::{self, RouteKernelError};
 use crate::{Complex, FftReal};
@@ -916,55 +916,35 @@ fn check_stage(a: Fold, a_len: usize, b: Fold, b_len: usize) -> Result<(), MpiFf
     Ok(())
 }
 
-/// Runs one folded stage from `source` into `destination` on the plan's local
-/// backend by copying into `destination` and running the warmed in-place kernel.
-fn stage_into<R: FftReal, const N: usize, const M: usize>(
+/// Runs one folded complex stage on the plan's local backend, copying from
+/// `source` into `destination` first when given split buffers.
+fn run_c2c_stage<R: FftReal, const N: usize, const M: usize>(
     exec: &LocalExec,
     stage: &UnifiedStage<N, M>,
     direction: RunDirection,
     norm: FftNorm,
-    source: &[Complex<R>],
-    destination: &mut [Complex<R>],
+    buffers: same_type::StageBuffers<'_, Complex<R>>,
 ) -> Result<(), MpiFftError>
 where
     Complex<R>: TensorScalar,
 {
-    check_stage(stage.fold, source.len(), stage.fold, destination.len())?;
-    if stage.fold.is_empty() {
-        return Ok(());
-    }
-    destination.copy_from_slice(source);
-    run_stage_in_place(exec, stage, direction, norm, destination)
-}
-
-/// Runs one folded stage in place on the plan's local backend.
-fn stage_in_place<R: FftReal, const N: usize, const M: usize>(
-    exec: &LocalExec,
-    stage: &UnifiedStage<N, M>,
-    direction: RunDirection,
-    norm: FftNorm,
-    data: &mut [Complex<R>],
-) -> Result<(), MpiFftError>
-where
-    Complex<R>: TensorScalar,
-{
-    check_stage(stage.fold, data.len(), stage.fold, data.len())?;
-    if stage.fold.is_empty() {
-        return Ok(());
-    }
-    run_stage_in_place(exec, stage, direction, norm, data)
-}
-
-fn run_stage_in_place<R: FftReal, const N: usize, const M: usize>(
-    exec: &LocalExec,
-    stage: &UnifiedStage<N, M>,
-    direction: RunDirection,
-    norm: FftNorm,
-    data: &mut [Complex<R>],
-) -> Result<(), MpiFftError>
-where
-    Complex<R>: TensorScalar,
-{
+    let data = match buffers {
+        same_type::StageBuffers::Split(source, destination) => {
+            check_stage(stage.fold, source.len(), stage.fold, destination.len())?;
+            if stage.fold.is_empty() {
+                return Ok(());
+            }
+            destination.copy_from_slice(source);
+            destination
+        }
+        same_type::StageBuffers::InPlace(data) => {
+            check_stage(stage.fold, data.len(), stage.fold, data.len())?;
+            if stage.fold.is_empty() {
+                return Ok(());
+            }
+            data
+        }
+    };
     let options = stage_options(norm);
     let view = TypedTensorViewMut::from_slice(stage.fold.dims, stage.fold.strides()?, 0, data)
         .map_err(map_backend)?;
@@ -1005,23 +985,140 @@ where
         for (index, stage) in stages.iter().enumerate() {
             if boundary != Some(index) {
                 let len = stage.fold.len()?;
-                stage_in_place(exec, stage, direction, norm, &mut buffer[..len])?;
+                run_c2c_stage(
+                    exec,
+                    stage,
+                    direction,
+                    norm,
+                    same_type::StageBuffers::InPlace(&mut buffer[..len]),
+                )?;
             }
         }
     }
     Ok(buffer)
 }
 
-fn warm_stages<R: FftReal, const N: usize, const M: usize>(
-    exec: &LocalExec,
-    stages: &[UnifiedStage<N, M>],
-    norm: FftNorm,
-) -> Result<(), MpiFftError>
-where
-    Complex<R>: TensorScalar,
-{
-    let _ = warm_complex_stages::<R, N, M>(exec, stages, None, norm)?;
-    Ok(())
+impl<const N: usize, const M: usize> UnifiedCore<N, M> {
+    fn empty_array<T: Clone>(&self, zero: T) -> Result<ManyPencilArray<T, N, M>, MpiFftError> {
+        ManyPencilArray::from_elem(self.pencils()?, 0, self.extra_shape.clone(), zero)
+            .map_err(map_array)
+    }
+
+    fn transpose_workspace<T: Clone>(&self, zero: T) -> Result<TransposeWorkspace<T>, MpiFftError> {
+        Ok(TransposeWorkspace::from_vecs(
+            initialized_vec(self.transpose_send_len, zero.clone())?,
+            initialized_vec(self.transpose_receive_len, zero)?,
+        ))
+    }
+
+    /// Runs the forward transition chain after stage 0, writing the final stage
+    /// directly into `dst` whenever the final transition is not an overlapped
+    /// point-to-point exchange.
+    fn run_forward_tail<T: Equivalence + Copy>(
+        &self,
+        outcome: &mut StageOutcome<N>,
+        intermediate: &mut ManyPencilArray<T, N, M>,
+        dst: &mut PencilArray<T, N, M>,
+        transpose: &mut TransposeWorkspace<T>,
+        run_stage: impl Fn(usize, same_type::StageBuffers<'_, T>) -> Result<(), MpiFftError>,
+    ) -> Result<(), MpiFftError> {
+        let last = self.stages.len() - 1;
+        for (index, step) in self.transitions.iter().enumerate() {
+            let next = index + 1;
+            let overlapped_p2p =
+                outcome.overlap && matches!(step.forward, Transition::PointToPoint(_));
+            if next == last && !overlapped_p2p {
+                run_transition_into(
+                    outcome,
+                    &step.forward,
+                    intermediate,
+                    dst,
+                    transpose,
+                    Some(index),
+                )?;
+                outcome.stage(last, || {
+                    run_stage(last, same_type::StageBuffers::InPlace(dst.as_mut_slice()))
+                });
+            } else {
+                run_transition_and_stage(
+                    outcome,
+                    &step.forward,
+                    intermediate,
+                    transpose,
+                    Some(index),
+                    next,
+                    |source| {
+                        let buffers = if next == last {
+                            same_type::StageBuffers::Split(source, dst.as_mut_slice())
+                        } else {
+                            same_type::StageBuffers::InPlace(source)
+                        };
+                        run_stage(next, buffers)
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs a reverse out-of-place pipeline from stage `last` back to `dst`,
+    /// writing the final transition directly into `dst` when allowed.
+    fn run_reverse_out_of_place<T: Equivalence + Copy>(
+        &self,
+        outcome: &mut StageOutcome<N>,
+        intermediate: &mut ManyPencilArray<T, N, M>,
+        dst: &mut PencilArray<T, N, M>,
+        transpose: &mut TransposeWorkspace<T>,
+        first_stage: impl Fn(&mut [T]) -> Result<(), MpiFftError>,
+        rest_stage: impl Fn(usize, &mut [T]) -> Result<(), MpiFftError>,
+    ) -> Result<(), MpiFftError> {
+        let last = self.stages.len() - 1;
+        let has_initial_backward =
+            !matches!(self.initial_transition.backward, Transition::Identity);
+        if last == 0 && !has_initial_backward {
+            outcome.stage(0, || first_stage(dst.as_mut_slice()));
+            return Ok(());
+        }
+        let stage = &self.stages[last];
+        outcome.stage(last, || {
+            write_stage_and_commit_layout(intermediate, &stage.output, &first_stage)
+        });
+        let mut wrote_dst = false;
+        for index in (0..self.transitions.len()).rev() {
+            let step = &self.transitions[index].backward;
+            let overlapped_p2p = outcome.overlap && matches!(step, Transition::PointToPoint(_));
+            if index == 0 && !has_initial_backward && !overlapped_p2p {
+                run_transition_into(outcome, step, intermediate, dst, transpose, Some(index))?;
+                outcome.stage(0, || rest_stage(0, dst.as_mut_slice()));
+                wrote_dst = true;
+            } else {
+                run_transition_and_stage(
+                    outcome,
+                    step,
+                    intermediate,
+                    transpose,
+                    Some(index),
+                    index,
+                    |data| rest_stage(index, data),
+                )?;
+            }
+        }
+        if has_initial_backward {
+            run_transition_into(
+                outcome,
+                &self.initial_transition.backward,
+                intermediate,
+                dst,
+                transpose,
+                self.initial_slot(),
+            )?;
+            wrote_dst = true;
+        }
+        if !wrote_dst {
+            outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
+        }
+        Ok(())
+    }
 }
 
 /// The agreed route of one plan, before its local stages are prepared.
@@ -1441,7 +1538,9 @@ where
             layout,
             None,
             engine,
-            |exec, stages, _, norm| warm_stages::<R, N, M>(exec, stages, norm),
+            |exec, stages, _, norm| {
+                warm_complex_stages::<R, N, M>(exec, stages, None, norm).map(|_| ())
+            },
         )
         .map(|core| Self::from_core(core).with_stage(same_type::c2c::<R, N, M>))
     }
@@ -1665,10 +1764,12 @@ impl<const N: usize> StageOutcome<N> {
     fn stage(&mut self, index: usize, step: impl FnOnce() -> Result<(), MpiFftError>) {
         let started = self.timing.as_ref().map(|_| Instant::now());
         self.local(step);
-        let Some(started) = started else {
-            return;
-        };
-        record_fft_timing(self.timing(), index, started);
+        if let (Some(started), Some(timing)) = (started, self.timing()) {
+            let stage = &mut timing.stages[index];
+            stage.fft = started.elapsed();
+            stage.fft_calls += 1;
+            stage.total = stage.fft + stage.transpose;
+        }
     }
 
     fn record(&mut self, result: Result<(), MpiFftError>) {
