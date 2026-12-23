@@ -1,4 +1,5 @@
 use super::*;
+use mpi::topology::Communicator;
 
 #[cfg(test)]
 #[test]
@@ -55,15 +56,6 @@ pub(crate) fn test_native_cleanup_child(
         s.close().unwrap();
     }
     panic!("native cleanup failure must fail-stop");
-}
-
-#[cfg(test)]
-fn test_skew_view(file: ffi::MPI_File, info: ffi::MPI_Info) {
-    assert_eq!(
-        ffi::file_set_view_with_info(file, 7, ffi::byte_datatype(), info),
-        ffi::MPI_SUCCESS as i32
-    );
-    assert_eq!(ffi::test_file_byte_offsets(file), [7, 8]);
 }
 
 // Called from the existing single-MPI-initialization private aggregation test.

@@ -19,7 +19,10 @@ use crate::hdf5_schema::{
     Attribute, Metadata, MetadataIssue, ShapeMetadata, ShapeRule, metadata_acceptance,
 };
 use crate::serial_layout_kernel::{self, SerialLayoutKernelError};
-use crate::{COMMIT_MARKER, IoElement, IoError, MAX_PROTOCOL_RANK, format::element_count};
+use crate::{
+    COMMIT_MARKER, IoElement, IoError, MAX_PROTOCOL_RANK,
+    format::{element_count, try_vec_cap},
+};
 
 const _: () = assert!(serial_layout_kernel::SERIAL_MAX_RANK == H5S_MAX_RANK as usize);
 
@@ -48,7 +51,7 @@ pub fn write_hdf5_serial<P: AsRef<Path>, T: IoElement>(
     values: &[T],
 ) -> Result<(), IoError> {
     let (shape, bytes) = layout::<T>(global_shape, extra_shape, values.len())?;
-    let mut packed = buffer(bytes)?;
+    let mut packed = try_vec_cap(bytes)?;
     for &value in values {
         value.encode_le(&mut packed);
     }
@@ -159,7 +162,7 @@ pub fn read_hdf5_serial<P: AsRef<Path>, T: IoElement>(
     destination: &mut [T],
 ) -> Result<(), IoError> {
     let (shape, bytes) = layout::<T>(global_shape, extra_shape, destination.len())?;
-    let mut packed = buffer(bytes)?;
+    let mut packed = try_vec_cap(bytes)?;
     packed.resize(bytes, 0);
     hdf5_metno::sync::sync(|| {
         let file = open_file(path, false)?;
@@ -249,14 +252,6 @@ fn layout<T: IoElement>(
         .map(|axis| axis.extent)
         .collect();
     Ok((native, bytes))
-}
-
-fn buffer(bytes: usize) -> Result<Vec<u8>, IoError> {
-    let mut result = Vec::new();
-    result
-        .try_reserve_exact(bytes)
-        .map_err(|_| IoError::AllocationFailed { requested: bytes })?;
-    Ok(result)
 }
 
 fn native_error(operation: &'static str) -> IoError {

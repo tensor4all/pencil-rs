@@ -325,7 +325,7 @@ impl<'c> MpiFileSession<'c> {
     ) -> Result<&'n str, MpiSessionError> {
         self.begin(op)?;
         let name = name.as_ref();
-        name_bytes(self.comm, name)?;
+        agree_name(self.comm, name)?;
         self.view_preflight(pencil, extra, T::CODE, T::WIDTH, op)?;
         Ok(name)
     }

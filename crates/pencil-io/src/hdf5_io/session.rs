@@ -15,18 +15,17 @@ pub(crate) use tests::native_contracts;
 thread_local! { static SESSION_FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
 #[cfg(test)]
 fn test_post_op(comm: &CartesianCommunicator, phase: u8) -> Result<(), IoError> {
-    let inject = SESSION_FAULT.with(|f| f.get() == phase);
-    let error = if inject && comm.rank() == 0 {
-        Some(IoError::CommitUncertain {
+    crate::mpi_io::post_cleanup_gate(
+        comm,
+        SESSION_FAULT.with(|f| f.get() == phase),
+        IoError::CommitUncertain {
             stage: "test session operation cleanup",
-        })
-    } else {
-        None
-    };
-    crate::mpi_io::aggregate_cleanup_result(comm, error).map_or(Ok(()), Err)
+        },
+        None,
+    )
 }
 
-const TREE: &[u8] = b"/pencil_io_tree_v4\0";
+const TREE: &CStr = c"/pencil_io_tree_v4";
 const MAX_COMPONENT: usize = 255;
 const _: () = assert!(MAX_COMPONENT == crate::hdf5_control_kernel::MAX_HDF5_COMPONENT);
 const MAX_OBJECTS: usize = 65_536;
@@ -178,7 +177,7 @@ impl<'c> Hdf5FileSession<'c> {
         let setup = if mode == 1 {
             collective_handle_phase(
                 comm,
-                native::group_create(file, cstr(TREE)),
+                native::group_create(file, TREE),
                 "session namespace create",
             )
             .map(|group| close_group(comm, group))
@@ -237,10 +236,10 @@ impl<'c> Hdf5FileSession<'c> {
     }
     fn root(&self) -> Result<native::Hid, Hdf5SessionError> {
         let file = self.file.ok_or(Hdf5SessionError::Invalid("closed"))?;
-        check_kind(self.comm, file, cstr(TREE), native::LinkObjectType::Group)?;
+        check_kind(self.comm, file, TREE, native::LinkObjectType::Group)?;
         Ok(collective_handle_phase(
             self.comm,
-            native::group_open(file, cstr(TREE)),
+            native::group_open(file, TREE),
             "session root open",
         )?)
     }

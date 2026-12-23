@@ -100,7 +100,11 @@ where
     P: AsRef<Path>,
     T: IoElement,
 {
-    hdf5_io::read_hdf5_inner_options(path, view, options.settings())
+    hdf5_io::read_hdf5_target(
+        path,
+        crate::format::ReadTarget::Single(view),
+        options.settings(),
+    )
 }
 /// Create a dataset using explicit native HDF5 controls.
 ///
@@ -116,5 +120,5 @@ where
     P: AsRef<Path>,
     T: IoElement,
 {
-    hdf5_io::write_hdf5_target_options(path, view, options.settings())
+    hdf5_io::write_hdf5_target(path, view, options.settings())
 }

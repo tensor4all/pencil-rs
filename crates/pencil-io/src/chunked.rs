@@ -3,10 +3,12 @@
 //! opcodes are unchanged. Reads require exactly the writer's grid, rank
 //! mapping, decomposition and permutation. Files are create-exclusive;
 //! concurrent access is unsupported.
+use crate::format::{try_vec_cap, try_vec_zeroed};
 use crate::mpi_io::{
-    FileOpenMode, aggregate_cleanup_result, agree_file_error_handler, agree_mpi_preparation,
-    agree_phase, checked_local_byte_count, descriptor_agreement, duplicate_comm, finish_resources,
-    mpi_preparation_error, open_guarded, path_cstring, root_read_broadcast, write_root_bytes,
+    FileOpenMode, agree_file_error_handler, agree_mpi_preparation, agree_phase,
+    checked_local_byte_count, descriptor_agreement, duplicate_comm, finish_resources,
+    mpi_preparation_error, open_guarded, path_cstring, post_cleanup_gate, root_read_broadcast,
+    write_root_bytes,
 };
 use crate::mpi_protocol_kernel::{
     CHUNKED_MAGIC, CHUNKED_PREFIX_BYTES, CHUNKED_VERSION, chunked_header_geometry,
@@ -37,13 +39,6 @@ fn product(v: &[usize]) -> Result<usize, IoError> {
     }
     v.iter()
         .try_fold(1usize, |a, &b| a.checked_mul(b).ok_or_else(invalid))
-}
-fn buffer(n: usize) -> Result<Vec<u8>, IoError> {
-    let mut b = Vec::new();
-    b.try_reserve_exact(n)
-        .map_err(|_| IoError::AllocationFailed { requested: n })?;
-    b.resize(n, 0);
-    Ok(b)
 }
 fn prepared<T>(c: &CartesianCommunicator, r: Result<T, IoError>) -> Result<T, IoError> {
     if let Err(e) = agree_phase(c, r.is_ok(), "chunked preparation") {
@@ -88,8 +83,7 @@ fn header(
     {
         return Err(invalid());
     }
-    let mut b = buffer(len)?;
-    b.clear();
+    let mut b = try_vec_cap(len)?;
     b.extend_from_slice(&CHUNKED_MAGIC);
     for v in [
         CHUNKED_VERSION as usize,
@@ -191,7 +185,7 @@ fn metadata(
     off: usize,
     n: usize,
 ) -> Result<Vec<u8>, IoError> {
-    let mut b = prepared(c, buffer(n))?;
+    let mut b = prepared(c, try_vec_zeroed(n))?;
     root_read_broadcast(c, f, off as i64, &mut b, "chunked metadata read", None)?;
     Ok(b)
 }
@@ -229,22 +223,20 @@ fn with_file<T>(
     } else {
         FileOpenMode::Read
     };
-    let (file, dup) = open_guarded(c, dup, &p, mode, info.raw)?;
+    let (file, dup) = open_guarded(c, dup, &p, mode, Some(info.raw), None)?;
     let result = agree_file_error_handler(c, file.raw, "chunked file handler", |_| None)
         .and_then(|()| action(file.raw));
     finish_resources(c, dup, file, None);
     drop(info);
-    let fault = if inject && c.rank() == 0 {
-        Some(IoError::Native {
+    post_cleanup_gate(
+        c,
+        inject,
+        IoError::Native {
             operation: "chunked post-cleanup test",
             code: -1,
-        })
-    } else {
-        None
-    };
-    if let Some(e) = aggregate_cleanup_result(c, fault.or_else(|| result.as_ref().err().cloned())) {
-        return Err(e);
-    }
+        },
+        result.as_ref().err().cloned(),
+    )?;
     result
 }
 fn view_header<T: IoElement, const N: usize, const M: usize>(
@@ -306,8 +298,7 @@ pub fn write_mpi_chunked<P: AsRef<Path>, T: IoElement, const N: usize, const M: 
     let payload = prepared(
         c,
         (|| {
-            let mut b = buffer(n)?;
-            b.clear();
+            let mut b = try_vec_cap(n)?;
             for &v in view.as_slice() {
                 v.encode_le(&mut b);
             }
@@ -381,7 +372,7 @@ fn read_inner<T: IoElement, const N: usize, const M: usize>(
     let packed = with_file(c, path, options, false, inject, |f| {
         let found = scan(c, f)?;
         agree_phase(c, found.bytes == h.bytes, "chunked writer layout")?;
-        let mut b = prepared(c, buffer(n))?;
+        let mut b = prepared(c, try_vec_zeroed(n))?;
         agree_phase(
             c,
             matches!(ffi::file_read_at(f,h.offsets[rank] as i64,&mut b,options.mode==MpiIoMode::Collective),Ok(n) if n==b.len()),

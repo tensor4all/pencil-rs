@@ -297,71 +297,33 @@ pub(crate) fn comm_free(comm: &mut ffi::MPI_Comm) -> i32 {
     code
 }
 
-pub(crate) fn file_create_readwrite(
-    comm: MPI_Comm,
-    path: &CStr,
-    info: MPI_Info,
-) -> Result<MPI_File, i32> {
-    file_open_mode(comm, path, 3, info)
-}
-
-pub(crate) fn file_create(comm: MPI_Comm, path: &CStr) -> Result<MPI_File, i32> {
-    file_open_mode(comm, path, 3, unsafe { ffi::RSMPI_INFO_NULL })
-}
-
 pub(crate) fn file_open(
     comm: ffi::MPI_Comm,
     path: &CStr,
-    write: bool,
+    mode: crate::mpi_io::FileOpenMode,
+    info: Option<MPI_Info>,
 ) -> Result<ffi::MPI_File, i32> {
-    file_open_mode(comm, path, if write { 1 } else { 0 }, unsafe {
-        ffi::RSMPI_INFO_NULL
-    })
-}
-
-pub(crate) fn file_open_with_info(
-    comm: ffi::MPI_Comm,
-    path: &CStr,
-    write: bool,
-    info: MPI_Info,
-) -> Result<ffi::MPI_File, i32> {
-    file_open_mode(comm, path, if write { 1 } else { 0 }, info)
-}
-
-/// Open an existing file for read/write without creating or truncating it.
-pub(crate) fn file_open_update(comm: ffi::MPI_Comm, path: &CStr) -> Result<ffi::MPI_File, i32> {
-    file_open_mode(comm, path, 2, unsafe { ffi::RSMPI_INFO_NULL })
-}
-
-pub(crate) fn file_open_update_with_info(
-    comm: ffi::MPI_Comm,
-    path: &CStr,
-    info: MPI_Info,
-) -> Result<ffi::MPI_File, i32> {
-    file_open_mode(comm, path, 2, info)
-}
-
-fn file_open_mode(
-    comm: ffi::MPI_Comm,
-    path: &CStr,
-    mode: i32,
-    info: MPI_Info,
-) -> Result<ffi::MPI_File, i32> {
+    use crate::mpi_io::FileOpenMode;
+    let info = info.unwrap_or_else(info_null);
     // SAFETY: `path` is NUL-terminated for the duration of MPI_File_open,
     // `comm` is live, and all ranks enter the same collective call.
     unsafe {
         let mut file = ffi::RSMPI_FILE_NULL;
-        let mode = match mode {
-            1 => (ffi::MPI_MODE_WRONLY | ffi::MPI_MODE_CREATE | ffi::MPI_MODE_EXCL) as c_int,
-            2 => (ffi::MPI_MODE_RDWR) as c_int,
-            3 => (ffi::MPI_MODE_RDWR | ffi::MPI_MODE_CREATE | ffi::MPI_MODE_EXCL) as c_int,
-            _ => ffi::MPI_MODE_RDONLY as c_int,
+        let flags = match mode {
+            FileOpenMode::Write => {
+                (ffi::MPI_MODE_WRONLY | ffi::MPI_MODE_CREATE | ffi::MPI_MODE_EXCL) as c_int
+            }
+            FileOpenMode::Update => ffi::MPI_MODE_RDWR as c_int,
+            FileOpenMode::Create => {
+                (ffi::MPI_MODE_RDWR | ffi::MPI_MODE_CREATE | ffi::MPI_MODE_EXCL) as c_int
+            }
+            FileOpenMode::Read => ffi::MPI_MODE_RDONLY as c_int,
         };
         #[cfg(test)]
         inspect_info_argument(info, 0);
         #[cfg(test)]
         bump(&FILE_CALLS, 0);
-        let code = ffi::MPI_File_open(comm, path.as_ptr(), mode, info, &mut file);
+        let code = ffi::MPI_File_open(comm, path.as_ptr(), flags, info, &mut file);
         if code == ffi::MPI_SUCCESS as c_int && file != ffi::RSMPI_FILE_NULL {
             Ok(file)
         } else {
@@ -848,22 +810,18 @@ pub(crate) mod hdf5 {
 
     pub(crate) type Hid = hid_t;
 
-    fn hdf5_invalid(id: Hid) -> bool {
-        id < 0
-    }
-
     fn owned(id: Hid) -> Result<Hid, i32> {
-        if hdf5_invalid(id) {
-            Err(id as i32)
-        } else {
-            Ok(id)
-        }
+        if id < 0 { Err(id as i32) } else { Ok(id) }
     }
 
-    pub(crate) fn fapl_create() -> Result<Hid, i32> {
+    fn tribool(code: i32) -> Result<bool, i32> {
+        if code < 0 { Err(code) } else { Ok(code > 0) }
+    }
+
+    pub(crate) fn plist_create(class: Hid) -> Result<Hid, i32> {
         hdf5_metno::sync::sync(|| {
-            // SAFETY: the global file-access property-list class is live.
-            unsafe { owned(h5::h5p::H5Pcreate(*hdf5_metno::globals::H5P_FILE_ACCESS)) }
+            // SAFETY: callers supply a live predefined property-list class.
+            unsafe { owned(h5::h5p::H5Pcreate(class)) }
         })
     }
 
@@ -880,7 +838,7 @@ pub(crate) mod hdf5 {
         })
     }
 
-    pub(crate) fn file_open(fapl: Hid, path: &CStr, write: bool) -> Result<Hid, i32> {
+    pub(crate) fn file_open(fapl: Hid, path: &CStr, write: bool, update: bool) -> Result<Hid, i32> {
         #[cfg(test)]
         super::bump(&super::HDF_FILE_CALLS, 0);
         hdf5_metno::sync::sync(|| {
@@ -888,26 +846,19 @@ pub(crate) mod hdf5 {
             // `fapl` and `path` remain live for this collective call. The
             // caller closes the FAPL only after every rank returns.
             unsafe {
-                let flags = if write {
-                    h5::h5f::H5F_ACC_EXCL
+                owned(if update {
+                    h5::h5f::H5Fopen(path.as_ptr(), h5::h5f::H5F_ACC_RDWR, fapl)
+                } else if write {
+                    h5::h5f::H5Fcreate(
+                        path.as_ptr(),
+                        h5::h5f::H5F_ACC_EXCL,
+                        h5::h5p::H5P_DEFAULT,
+                        fapl,
+                    )
                 } else {
-                    h5::h5f::H5F_ACC_RDONLY
-                };
-                owned(if write {
-                    h5::h5f::H5Fcreate(path.as_ptr(), flags, h5::h5p::H5P_DEFAULT, fapl)
-                } else {
-                    h5::h5f::H5Fopen(path.as_ptr(), flags, fapl)
+                    h5::h5f::H5Fopen(path.as_ptr(), h5::h5f::H5F_ACC_RDONLY, fapl)
                 })
             }
-        })
-    }
-
-    pub(crate) fn file_open_update(fapl: Hid, path: &CStr) -> Result<Hid, i32> {
-        #[cfg(test)]
-        super::bump(&super::HDF_FILE_CALLS, 0);
-        hdf5_metno::sync::sync(|| {
-            // SAFETY: HDF5 is serialized; fapl and path are live for this call.
-            unsafe { owned(h5::h5f::H5Fopen(path.as_ptr(), h5::h5f::H5F_ACC_RDWR, fapl)) }
         })
     }
 
@@ -960,12 +911,6 @@ pub(crate) mod hdf5 {
         })
     }
 
-    pub(crate) fn dcpl_create() -> Result<Hid, i32> {
-        hdf5_metno::sync::sync(|| unsafe {
-            owned(h5::h5p::H5Pcreate(*hdf5_metno::globals::H5P_DATASET_CREATE))
-        })
-    }
-
     pub(crate) fn dcpl_set_chunk(dcpl: Hid, dims: &[hsize_t]) -> i32 {
         let rank = match c_int::try_from(dims.len()) {
             Ok(v) => v,
@@ -1002,12 +947,11 @@ pub(crate) mod hdf5 {
         hdf5_metno::sync::sync(|| {
             // SAFETY: group and name are live for this metadata query.
             unsafe {
-                let result = h5::h5l::H5Lexists(group, name.as_ptr(), h5::h5p::H5P_DEFAULT);
-                if result < 0 {
-                    Err(result as i32)
-                } else {
-                    Ok(result > 0)
-                }
+                tribool(h5::h5l::H5Lexists(
+                    group,
+                    name.as_ptr(),
+                    h5::h5p::H5P_DEFAULT,
+                ))
             }
         })
     }
@@ -1303,14 +1247,14 @@ pub(crate) mod hdf5 {
                     let member_type = h5::h5t::H5Tget_member_type(type_id, index);
                     let valid = actual_name == expected_name
                         && h5::h5t::H5Tget_member_offset(type_id, index) == expected_offset
-                        && !hdf5_invalid(member_type)
+                        && member_type >= 0
                         && expected_scalar_width == h5::h5t::H5Tget_size(member_type)
                         && h5::h5t::H5Tequal(member_type, expected_scalar) > 0;
                     let free_code = h5::h5::H5free_memory(name.cast());
                     if free_code < 0 {
                         super::abort_fail_stop(abort_comm);
                     }
-                    if !hdf5_invalid(member_type) {
+                    if member_type >= 0 {
                         let close_code = h5::h5t::H5Tclose(member_type);
                         if close_code < 0 {
                             super::abort_fail_stop(abort_comm);
@@ -1328,14 +1272,7 @@ pub(crate) mod hdf5 {
     pub(crate) fn attr_exists(obj: Hid, name: &CStr) -> Result<bool, i32> {
         hdf5_metno::sync::sync(|| {
             // SAFETY: obj/name are live and valid for this query.
-            unsafe {
-                let result = h5::h5a::H5Aexists(obj, name.as_ptr());
-                if result < 0 {
-                    Err(result as i32)
-                } else {
-                    Ok(result > 0)
-                }
-            }
+            unsafe { tribool(h5::h5a::H5Aexists(obj, name.as_ptr())) }
         })
     }
 
@@ -1475,14 +1412,8 @@ pub(crate) mod hdf5 {
                 let mut dims = Vec::new();
                 dims.try_reserve_exact(rank).map_err(|_| -1)?;
                 dims.resize(rank, 0);
-                let mut maxdims = Vec::new();
-                maxdims.try_reserve_exact(rank).map_err(|_| -1)?;
-                maxdims.resize(rank, 0);
-                let actual = h5::h5s::H5Sget_simple_extent_dims(
-                    space,
-                    dims.as_mut_ptr(),
-                    maxdims.as_mut_ptr(),
-                );
+                let actual =
+                    h5::h5s::H5Sget_simple_extent_dims(space, dims.as_mut_ptr(), ptr::null_mut());
                 if actual < 0 { Err(actual) } else { Ok(dims) }
             }
         })

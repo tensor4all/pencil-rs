@@ -1,4 +1,4 @@
-use crate::format::ReadTarget;
+use crate::format::{ReadTarget, try_vec_cap};
 use crate::mpi_io::{
     MPI_LOCAL_BYTE_LIMIT_WHAT, agree_mpi_preparation, agree_phase, build_layout,
     checked_local_byte_count, descriptor_agreement, mpi_preparation_error,
@@ -170,11 +170,7 @@ fn prepare_metadata<'a, T: IoElement + 'a, const N: usize, const M: usize>(
                 what: "collection rank",
             });
         }
-        let mut dims = Vec::new();
-        dims.try_reserve_exact(n)
-            .map_err(|_| IoError::AllocationFailed {
-                requested: n * std::mem::size_of::<usize>(),
-            })?;
+        let mut dims = try_vec_cap(n)?;
         dims.extend_from_slice(extra.dimensions());
         dims.push(count);
         if let Some(kind) = preflight {
@@ -223,23 +219,33 @@ fn prepare_metadata<'a, T: IoElement + 'a, const N: usize, const M: usize>(
     Ok(dims)
 }
 
-fn prepare<'a, T: IoElement + 'a, const N: usize, const M: usize>(
+fn prepare<T: IoElement, const N: usize, const M: usize>(
     comm: &CartesianCommunicator,
     path: &Path,
     operation: u64,
     preflight: Option<PayloadKind>,
-    count: usize,
-    members: impl Iterator<Item = (&'a Pencil<N, M>, &'a ExtraShape, &'a [T])> + Clone,
+    views: &[PencilArrayView<'_, T, N, M>],
 ) -> Result<PencilArray<T, N, M>, CollectionIoError> {
-    let all = members.clone();
-    let (first, _, data) = members.clone().next().expect("nonempty collection");
-    let dims = prepare_metadata(comm, path, operation, preflight, count, members)?;
+    let first = views.first().expect("nonempty collection");
+    let dims = prepare_metadata(
+        comm,
+        path,
+        operation,
+        preflight,
+        views.len(),
+        views
+            .iter()
+            .map(|v| (v.pencil(), v.extra_shape(), v.as_slice())),
+    )?;
     #[cfg(test)]
     STAGING_CALLS.with(|calls| calls.set(calls.get() + 1));
     let staged = (|| {
-        let len = data.len().checked_mul(count).ok_or(IoError::SizeLimit {
-            what: "collection storage",
-        })?;
+        let len = first
+            .len()
+            .checked_mul(views.len())
+            .ok_or(IoError::SizeLimit {
+                what: "collection storage",
+            })?;
         let bytes = len.checked_mul(T::WIDTH).ok_or(IoError::SizeLimit {
             what: "collection storage",
         })?;
@@ -249,20 +255,20 @@ fn prepare<'a, T: IoElement + 'a, const N: usize, const M: usize>(
             .map_err(|_| IoError::AllocationFailed { requested: bytes })?;
         // The index is used only by the per-member allocation fault check.
         #[cfg_attr(not(test), allow(clippy::unused_enumerate_index))]
-        for (_index, (_, _, values)) in all.enumerate() {
+        for (_index, view) in views.iter().enumerate() {
             #[cfg(test)]
             if STAGING_FAILURE.with(|failure| failure.get() == Some(_index)) {
                 return Err(IoError::AllocationFailed { requested: bytes });
             }
-            storage.extend_from_slice(values);
+            storage.extend_from_slice(view.as_slice());
         }
         let extra =
             ExtraShape::new(dims).map_err(|_| IoError::InvalidInput("collection extra shape"))?;
         let pencil = Pencil::new_permuted(
-            first.topology().clone(),
-            *first.global_shape(),
-            std::array::from_fn(|i| first.decomposition()[i].index()),
-            first.permutation().clone(),
+            first.pencil().topology().clone(),
+            *first.pencil().global_shape(),
+            std::array::from_fn(|i| first.pencil().decomposition()[i].index()),
+            first.pencil().permutation().clone(),
         )
         .map_err(|_| IoError::InvalidInput("collection pencil"))?;
         PencilArray::from_vec(pencil, extra, storage)
@@ -314,10 +320,7 @@ fn prepare_read<'a, 'b, T: IoElement, const N: usize, const M: usize>(
         if STAGING_FAILURE.with(|failure| failure.get().is_some()) {
             return Err(IoError::AllocationFailed { requested: bytes });
         }
-        let mut staging = Vec::new();
-        staging
-            .try_reserve_exact(bytes)
-            .map_err(|_| IoError::AllocationFailed { requested: bytes })?;
+        let staging = try_vec_cap(bytes)?;
         Ok::<_, IoError>((len, staging))
     })();
     if let Err(e) = agree_phase(comm, staged.is_ok(), "collection staging allocation") {
@@ -340,10 +343,7 @@ fn mpi_write<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
         path.as_ref(),
         operation,
         Some(PayloadKind::Write),
-        views.len(),
-        views
-            .iter()
-            .map(|v| (v.pencil(), v.extra_shape(), v.as_slice())),
+        views,
     )?;
     crate::mpi_io::write_mpi_target(path, array.view(), options)?;
     Ok(())
@@ -440,24 +440,6 @@ pub fn read_mpi_collection_with_options<
     mpi_read(path, comm, views, Some(options), MPI_READ_OPTIONS)
 }
 
-fn named_prepare<T: IoElement, const N: usize, const M: usize>(
-    comm: &CartesianCommunicator,
-    path: &Path,
-    operation: u64,
-    preflight: Option<PayloadKind>,
-    views: &[PencilArrayView<'_, T, N, M>],
-) -> Result<PencilArray<T, N, M>, CollectionIoError> {
-    prepare(
-        comm,
-        path,
-        operation,
-        preflight,
-        views.len(),
-        views
-            .iter()
-            .map(|v| (v.pencil(), v.extra_shape(), v.as_slice())),
-    )
-}
 /// The prelude shared by the named collection wrappers.
 ///
 /// The header, the name agreement and the options agreement happen in this
@@ -493,7 +475,7 @@ fn named_write_collection<
     append: bool,
 ) -> Result<(), CollectionIoError> {
     named_header(comm, operation, views.len(), name.as_ref(), o)?;
-    let a = named_prepare(
+    let a = prepare(
         comm,
         path.as_ref(),
         operation,
@@ -579,6 +561,22 @@ pub fn read_mpi_named_collection<
 }
 
 #[cfg(feature = "parallel-hdf5")]
+fn hdf5_named_prelude(
+    comm: &CartesianCommunicator,
+    operation: u64,
+    count: usize,
+    name: &str,
+    settings: crate::hdf5_io::Hdf5Settings<'_>,
+    rank: usize,
+    width: usize,
+) -> Result<(), CollectionIoError> {
+    header(comm, operation, count)?;
+    agree_name(comm, name)?;
+    crate::hdf5_io::validate_controls(comm, settings, rank, width)?;
+    Ok(())
+}
+
+#[cfg(feature = "parallel-hdf5")]
 fn hdf5_write<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
     path: P,
     comm: &CartesianCommunicator,
@@ -587,27 +585,15 @@ fn hdf5_write<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
     settings: Option<&crate::hdf5_options::Hdf5WriteOptions>,
 ) -> Result<(), CollectionIoError> {
     header(comm, operation, views.len())?;
-    let a = prepare(
-        comm,
-        path.as_ref(),
-        operation,
-        None,
-        views.len(),
-        views
-            .iter()
-            .map(|v| (v.pencil(), v.extra_shape(), v.as_slice())),
+    let a = prepare(comm, path.as_ref(), operation, None, views)?;
+    crate::hdf5_io::write_hdf5_target(
+        path,
+        a.view(),
+        crate::hdf5_io::Hdf5Settings {
+            agreement: crate::hdf5_io::Agreement::Descriptor,
+            ..settings.map_or_else(Default::default, |o| o.settings())
+        },
     )?;
-    match settings {
-        Some(o) => crate::hdf5_io::write_hdf5_target_options(
-            path,
-            a.view(),
-            crate::hdf5_io::Hdf5Settings {
-                agreement: crate::hdf5_io::Agreement::Descriptor,
-                ..o.settings()
-            },
-        )?,
-        None => crate::hdf5_io::write_hdf5_target(path, a.view())?,
-    }
     Ok(())
 }
 
@@ -621,16 +607,17 @@ fn hdf5_read<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
     settings: Option<&crate::hdf5_options::Hdf5ReadOptions>,
     named: Option<&str>,
 ) -> Result<(), CollectionIoError> {
-    header(comm, operation, views.len())?;
-    if let Some(name) = named {
-        agree_name(comm, name)?;
-    }
     if let (Some(name), Some(o)) = (named, settings) {
-        let first = views.first().expect("nonempty collection");
-        crate::hdf5_io::validate_controls(
+        let extra_len = views
+            .first()
+            .map_or(0, |v| v.extra_shape().dimensions().len());
+        hdf5_named_prelude(
             comm,
+            operation,
+            views.len(),
+            name,
             o.settings(),
-            N + first.extra_shape().dimensions().len() + 1,
+            N + extra_len + 1,
             T::WIDTH,
         )?;
         let target = prepare_read(comm, path.as_ref(), operation, None, views)?;
@@ -645,22 +632,19 @@ fn hdf5_read<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
             73,
         )?;
     } else {
-        let target = prepare_read(comm, path.as_ref(), operation, None, views)?;
-        match settings {
-            Some(o) => crate::hdf5_io::read_hdf5_target_options(
-                path,
-                target,
-                crate::hdf5_io::Hdf5Settings {
-                    agreement: crate::hdf5_io::Agreement::Descriptor,
-                    ..o.settings()
-                },
-            )?,
-            None => crate::hdf5_io::read_hdf5_target(
-                path,
-                target,
-                crate::hdf5_io::Agreement::Descriptor,
-            )?,
+        header(comm, operation, views.len())?;
+        if let Some(name) = named {
+            agree_name(comm, name)?;
         }
+        let target = prepare_read(comm, path.as_ref(), operation, None, views)?;
+        crate::hdf5_io::read_hdf5_target(
+            path,
+            target,
+            crate::hdf5_io::Hdf5Settings {
+                agreement: crate::hdf5_io::Agreement::Descriptor,
+                ..settings.map_or_else(Default::default, |o| o.settings())
+            },
+        )?;
     }
     Ok(())
 }
@@ -676,16 +660,19 @@ fn hdf5_named_write<P: AsRef<Path>, S: AsRef<str>, T: IoElement, const N: usize,
     o: &crate::hdf5_options::Hdf5WriteOptions,
     append: bool,
 ) -> Result<(), CollectionIoError> {
-    header(comm, operation, views.len())?;
-    agree_name(comm, name.as_ref())?;
-    let first = views.first().expect("nonempty collection");
-    crate::hdf5_io::validate_controls(
+    let extra_len = views
+        .first()
+        .map_or(0, |v| v.extra_shape().dimensions().len());
+    hdf5_named_prelude(
         comm,
+        operation,
+        views.len(),
+        name.as_ref(),
         o.settings(),
-        N + first.extra_shape().dimensions().len() + 1,
+        N + extra_len + 1,
         T::WIDTH,
     )?;
-    let a = named_prepare(comm, path.as_ref(), operation, None, views)?;
+    let a = prepare(comm, path.as_ref(), operation, None, views)?;
     let settings = crate::hdf5_io::Hdf5Settings {
         agreement: crate::hdf5_io::Agreement::DescriptorAndOptions,
         ..o.settings()
