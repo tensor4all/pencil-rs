@@ -6,6 +6,7 @@ import PencilSpec.Algorithm.ArrayOps
 import PencilSpec.Algorithm.FloatCollectives
 import PencilSpec.Impl.ArrayControlKernel
 import PencilSpec.Impl.LayoutKernelRefinement
+import PencilSpec.Impl.RefinementCommon
 
 /-!
 # Refinement of the Aeneas-extracted `array_control_kernel.rs`
@@ -33,62 +34,8 @@ namespace PencilSpec.Impl.ArrayControlKernelRefinement
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Impl.ArrayControlKernel
 open PencilSpec.Impl.LayoutKernelRefinement (vals vals_length vals_get checked_product_refines_spec)
-
-/-! ## Helpers -/
-
-private lemma wp_spec_to_exists {α : Type} {m : Result α} {P : α → Prop} (h : m ⦃ P ⦄) :
-    ∃ v, m = ok v ∧ P v := by
-  cases hm : m with
-  | ret v =>
-    rw [hm] at h
-    exact ⟨v, rfl, (WP.spec_ok v).1 h⟩
-  | vis e k =>
-    rw [hm, WP.spec_vis] at h
-    exact False.elim h
-  | div =>
-    rw [hm, WP.spec_div] at h
-    exact False.elim h
-
-private lemma usize_max_ge : 2147483647 < Usize.max := by
-  simp only [Usize.max, Usize.numBits, UScalarTy.Usize_numBits_eq]
-  cases System.Platform.numBits_eq with
-  | inl h => rw [h]; norm_num
-  | inr h => rw [h]; norm_num
-
-private lemma i32_max_usize : (IScalar.hcast .Usize core.num.I32.MAX : Std.Usize).val = 2147483647 := by
-  have h := IScalar.hcast_inBounds_spec (tgt_ty := .Usize) core.num.I32.MAX
-    ⟨by simp [core.num.I32.MAX, I32.rMax], by
-      have := usize_max_ge
-      rw [UScalar.max_USize_eq]
-      simp [core.num.I32.MAX, I32.rMax]; omega⟩
-  simp only [lift, WP.spec_ok] at h
-  have h2 : ((IScalar.hcast .Usize core.num.I32.MAX : Std.Usize).val : ℤ) = 2147483647 := by
-    rw [h]; simp [core.num.I32.MAX, I32.rMax]
-  omega
-
-private lemma hcast_usize_i32 (x : Std.Usize) (hx : x.val ≤ 2147483647) :
-    (UScalar.hcast .I32 x : Std.I32).val = x.val := by
-  have h := UScalar.hcast_inBounds_spec (tgt_ty := .I32) x
-    (by rw [IScalar.max_IScalarTy_I32_eq, I32.max_eq]; omega)
-  simpa [lift, WP.spec_ok] using h
-
-private lemma hcast_i32_usize (c : Std.I32) (hc : 0 ≤ c.val) :
-    (IScalar.hcast .Usize c : Std.Usize).val = c.val.toNat := by
-  have hb := c.hBounds
-  have h := IScalar.hcast_inBounds_spec (tgt_ty := .Usize) c
-    ⟨hc, by have := usize_max_ge; rw [UScalar.max_USize_eq]; scalar_tac⟩
-  simp only [lift, WP.spec_ok] at h
-  omega
-
-private lemma slice_len_le (s : Slice Std.Usize) : s.length ≤ Usize.max := Slice.length_ineq s
-
-private theorem getElem!_set_eq {α : Type} [Inhabited α] (l : List α) (i j : ℕ) (x : α)
-    (hi : i < l.length) : (l.set i x)[j]! = if i = j then x else l[j]! := by
-  simp only [List.getElem!_eq_getElem?_getD, List.getElem?_set, hi, ↓reduceIte]
-  split <;> rfl
-
-private lemma getElem!_eq {α : Type} [Inhabited α] (l : List α) (i : ℕ) (h : i < l.length) :
-    l[i] = l[i]! := by simp [getElem!_pos l i h]
+open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists usize_max_gt_i32_max i32_max_usize
+  hcast_usize_i32 hcast_i32_usize slice_len_le_max getElem!_set_eq getElem_eq_getElem!)
 
 /-! ## `validate_grid_nonzero` -/
 
@@ -111,14 +58,14 @@ theorem validate_grid_nonzero_spec (g : Slice Std.Usize) :
       simp only [hlt, ↓reduceIte]
       apply WP.spec_bind (Slice.index_usize_spec g j hlt')
       rintro x rfl
-      rw [getElem!_eq _ _ hlt']
+      rw [getElem_eq_getElem! _ _ hlt']
       by_cases hz : g.val[j.val]! = 0#usize
       · simp only [hz, ↓reduceIte, WP.spec_ok]
         exact ⟨j, by trivial, hlt', by simp [hz], hpre⟩
       · simp only [hz, ↓reduceIte]
         have hz' : g.val[j.val]!.val ≠ 0 := fun h => hz (UScalar.eq_of_val_eq (by simpa using h))
         apply WP.spec_bind (Usize.add_spec (x := j) (y := 1#usize)
-          (by have := slice_len_le g; simp; omega))
+          (by have := slice_len_le_max g; simp; omega))
         intro j1 hj1
         simp only [WP.spec_ok]
         have hj1' : j1.val = j.val + 1 := by simpa using hj1
@@ -147,7 +94,7 @@ private lemma check_grid_extents_i32_spec (g : Slice Std.Usize) :
       simp only [hlt, ↓reduceIte]
       apply WP.spec_bind (Slice.index_usize_spec g j hlt')
       rintro x rfl
-      rw [getElem!_eq _ _ hlt']
+      rw [getElem_eq_getElem! _ _ hlt']
       simp only [lift, bind_ok]
       by_cases hbig : 2147483647 < g.val[j.val]!.val
       · have : g.val[j.val]! > IScalar.hcast .Usize core.num.I32.MAX := by
@@ -158,7 +105,7 @@ private lemma check_grid_extents_i32_spec (g : Slice Std.Usize) :
           rw [gt_iff_lt, UScalar.lt_equiv, i32_max_usize]; exact hbig
         simp only [this, ↓reduceIte]
         apply WP.spec_bind (Usize.add_spec (x := j) (y := 1#usize)
-          (by have := slice_len_le g; simp; omega))
+          (by have := slice_len_le_max g; simp; omega))
         intro j1 hj1
         simp only [WP.spec_ok]
         have hj1' : j1.val = j.val + 1 := by simpa using hj1
@@ -192,11 +139,11 @@ private lemma write_dims_loop_spec (g : Slice Std.Usize) (out : Slice Std.I32)
       apply WP.spec_bind (Slice.update_spec o j _ (by omega))
       rintro o1 rfl
       apply WP.spec_bind (Usize.add_spec (x := j) (y := 1#usize)
-        (by have := slice_len_le g; simp; omega))
+        (by have := slice_len_le_max g; simp; omega))
       intro j1 hj1
       simp only [WP.spec_ok]
       have hj1' : j1.val = j.val + 1 := by simpa using hj1
-      have hcast := hcast_usize_i32 (g.val[j.val]) (by rw [getElem!_eq _ _ hlt']; exact hsmall _ hlt')
+      have hcast := hcast_usize_i32 (g.val[j.val]) (by rw [getElem_eq_getElem! _ _ hlt']; exact hsmall _ hlt')
       have hjo : j.val < o.val.length := by
         have h1 : o.length = g.length := hol
         simp only [Slice.length] at h1 hlt'; omega
@@ -208,14 +155,14 @@ private lemma write_dims_loop_spec (g : Slice Std.Usize) (out : Slice Std.I32)
         exact hpre k hk
       · rw [getElem!_set_eq _ _ _ _ hjo]
         simp only [↓reduceIte]
-        rw [hcast, getElem!_eq _ _ hlt']
+        rw [hcast, getElem_eq_getElem! _ _ hlt']
     · have hge : g.length ≤ j.val := by simpa using hlt
       simp only [hlt, ↓reduceIte, WP.spec_ok]
       apply List.ext_getElem (by simp [Slice.length] at hol ⊢; omega)
       intro k h1 h2
       simp only [List.getElem_map]
       have := hpre k (by simp [Slice.length] at hge h2; omega)
-      rw [getElem!_eq _ _ (by simpa using h1), getElem!_eq _ _ (by simpa using h2)]
+      rw [getElem_eq_getElem! _ _ (by simpa using h1), getElem_eq_getElem! _ _ (by simpa using h2)]
       exact this
   · exact ⟨by simp, by simp [Slice.length] at hlen ⊢; omega, fun k hk => by simp at hk⟩
 
@@ -292,21 +239,21 @@ theorem validate_grid_dims_against_comm_err_unchanged (g : Slice Std.Usize) (gs 
 
 private lemma getElem!_mem_vals (g : Slice Std.Usize) (j : ℕ) (hj : j < g.length) :
     g.val[j]!.val ∈ vals g := by
-  rw [← getElem!_eq _ _ hj]
+  rw [← getElem_eq_getElem! _ _ hj]
   exact List.mem_map_of_mem (List.getElem_mem hj)
 
 private lemma mem_vals (g : Slice Std.Usize) (d : ℕ) (hd : d ∈ vals g) :
     ∃ j < g.length, g.val[j]!.val = d := by
   obtain ⟨x, hx, rfl⟩ := List.mem_map.1 hd
   obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.1 hx
-  exact ⟨j, hj, by rw [← getElem!_eq _ _ hj]⟩
+  exact ⟨j, hj, by rw [← getElem_eq_getElem! _ _ hj]⟩
 
 private lemma vals_get! (s : Slice Std.Usize) (i : ℕ) (hi : i < s.length) :
     (vals s)[i]! = s.val[i]!.val := by
   have hiVals : i < (vals s).length := by simpa [vals_length] using hi
   rw [getElem!_pos (vals s) i hiVals]
   rw [vals_get s i hiVals]
-  rw [getElem!_eq _ _ hi]
+  rw [getElem_eq_getElem! _ _ hi]
 
 /-- With positive extents, every extent divides and so is at most the grid size. -/
 theorem extent_le_of_prod (l : List ℕ) (hpos : ∀ d ∈ l, 0 < d) (d : ℕ) (hd : d ∈ l) :
@@ -478,7 +425,7 @@ theorem validate_grid_refines_array_construction (g : Slice Std.Usize)
     have hzeroVal : (vals g)[axis.val]! = 0 := by
       rw [getElem!_pos (vals g) axis.val hzeroIndex]
       rw [vals_get g axis.val hzeroIndex]
-      rw [getElem!_eq _ _ haxis]
+      rw [getElem_eq_getElem! _ _ haxis]
       exact hzeroAt
     have hbeforeVal : ∀ j, j < axis.val → (vals g)[j]! ≠ 0 := by
       intro j hj hvalue
@@ -487,7 +434,7 @@ theorem validate_grid_refines_array_construction (g : Slice Std.Usize)
       have hget : (vals g)[j]! = g.val[j]!.val := by
         rw [getElem!_pos (vals g) j hjVal]
         rw [vals_get g j hjVal]
-        rw [getElem!_eq _ _ hjG]
+        rw [getElem_eq_getElem! _ _ hjG]
       apply hbefore j hj
       rw [← hget]
       exact hvalue
@@ -541,7 +488,7 @@ theorem validate_grid_refines_array_construction (g : Slice Std.Usize)
     simp [hok]
 
 private lemma one_le_usize_max : [()].length ≤ Usize.max := by
-  have := usize_max_ge; simp; omega
+  have := usize_max_gt_i32_max; simp; omega
 
 /-- The standalone kernel still rejects an extent above `i32::MAX` when `grid_size` is not the
 grid product. -/
@@ -662,7 +609,7 @@ private lemma check_rank_coords_valid_spec (g coords : Slice Std.Usize)
       rintro x rfl
       apply WP.spec_bind (Slice.index_usize_spec g j hlg')
       rintro y rfl
-      rw [getElem!_eq _ _ hlt', getElem!_eq _ _ hlg']
+      rw [getElem_eq_getElem! _ _ hlt', getElem_eq_getElem! _ _ hlg']
       by_cases hoob : g.val[j.val]!.val ≤ coords.val[j.val]!.val
       · have : coords.val[j.val]! ≥ g.val[j.val]! := by rw [ge_iff_le, UScalar.le_equiv]; exact hoob
         simp only [this, ↓reduceIte, WP.spec_ok]
@@ -681,7 +628,7 @@ private lemma check_rank_coords_valid_spec (g coords : Slice Std.Usize)
             rw [gt_iff_lt, UScalar.lt_equiv, i32_max_usize]; exact hbig
           simp only [this, ↓reduceIte]
           apply WP.spec_bind (Usize.add_spec (x := j) (y := 1#usize)
-            (by have := slice_len_le coords; simp; omega))
+            (by have := slice_len_le_max coords; simp; omega))
           intro j1 hj1
           simp only [WP.spec_ok]
           have hj1' : j1.val = j.val + 1 := by simpa using hj1
@@ -777,7 +724,7 @@ theorem validate_rank_coords_refines_spec (g coords : Slice Std.Usize) (out : Sl
         have := congrArg (fun l => l[j]?) hpost.2
         simpa [List.getElem?_map, List.getElem?_eq_getElem (by simpa using hj),
           List.getElem?_eq_getElem hj'] using this
-      rw [← getElem!_eq _ _ (by simpa using hj), hv, getElem!_eq _ _ hj']
+      rw [← getElem_eq_getElem! _ _ (by simpa using hj), hv, getElem_eq_getElem! _ _ hj']
       exact ⟨by omega, by have := (h2 j hj').1; omega⟩
     · obtain ⟨a, -, -, -, rfl⟩ := hpost; cases hok
 
@@ -847,11 +794,11 @@ theorem validate_rank_coords_refines_array_construction
             coords.val[i]!.val := by
           rw [vals_get coords i (by simpa [vals_length] using hiC)]
           congr 1
-          exact getElem!_eq _ _ (by simpa using hiC)
+          exact getElem_eq_getElem! _ _ (by simpa using hiC)
         have hgridVal : (vals g)[i]'hi = g.val[i]!.val := by
           rw [vals_get g i (by simpa [vals_length] using hiG)]
           congr 1
-          exact getElem!_eq _ _ (by simpa using hiG)
+          exact getElem_eq_getElem! _ _ (by simpa using hiG)
         rw [hcoordVal, hgridVal]
         exact hcoord
       have hnone := PencilSpec.Spec.ArrayConstruction.validateRankCoords_none_of_bounds
@@ -992,7 +939,7 @@ private lemma flags_ext (a b : Flags) (h : ∀ i < 6, a.val[i]!.val = b.val[i]!.
   intro i h1 h2
   have hi : i < 6 := by rwa [flags_len] at h1
   apply UScalar.eq_of_val_eq
-  rw [getElem!_eq _ _ h1, getElem!_eq _ _ h2]
+  rw [getElem_eq_getElem! _ _ h1, getElem_eq_getElem! _ _ h2]
   exact h i hi
 
 private lemma merge_loop_spec (l r : Flags) :
@@ -1016,7 +963,7 @@ private lemma merge_loop_spec (l r : Flags) :
       rintro x rfl
       apply WP.spec_bind (Array.index_usize_spec r k hkr)
       rintro y rfl
-      rw [getElem!_eq _ _ hkm, getElem!_eq _ _ hkr, hrest k.val le_rfl]
+      rw [getElem_eq_getElem! _ _ hkm, getElem_eq_getElem! _ _ hkr, hrest k.val le_rfl]
       apply WP.spec_bind (Pₘ := fun z : Std.U32 => z.val = max l.val[k.val]!.val r.val[k.val]!.val)
       · by_cases hc : l.val[k.val]! ≥ r.val[k.val]!
         · have hc' : r.val[k.val]!.val ≤ l.val[k.val]!.val := hc
@@ -1029,7 +976,7 @@ private lemma merge_loop_spec (l r : Flags) :
       apply WP.spec_bind (Array.update_spec m k z (by rw [Std.Array.length, flags_len]; omega))
       rintro m1 rfl
       apply WP.spec_bind (Usize.add_spec (x := k) (y := 1#usize)
-        (by have := usize_max_ge; simp; omega))
+        (by have := usize_max_gt_i32_max; simp; omega))
       intro k1 hk1
       have hk1' : k1.val = k.val + 1 := by simpa using hk1
       simp only [WP.spec_ok]

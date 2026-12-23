@@ -4,6 +4,7 @@ import PencilSpec.Spec.Remap
 import PencilSpec.Algorithm.ArrayLayout
 import PencilSpec.Algorithm.SpatialRemap
 import PencilSpec.Impl.ScalarKernel
+import PencilSpec.Impl.RefinementCommon
 
 /-!
 # End-to-end Rust-to-Algorithm-to-Spec refinement for `scalar_kernel.rs`
@@ -34,33 +35,9 @@ open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Algorithm.ArrayLayout
 open PencilSpec.Algorithm.SpatialRemap
 open PencilSpec.Impl.ScalarKernel
+open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists usize_val_le_max usize_val_le_u64_max)
 
 /-! ## WP and platform-width helpers -/
-
-private lemma wp_spec_to_exists {α : Type} {m : Result α} {P : α → Prop} (h : m ⦃ P ⦄) :
-    ∃ v, m = ok v ∧ P v := by
-  cases hm : m with
-  | ret v =>
-    rw [hm] at h
-    exact ⟨v, rfl, (WP.spec_ok v).1 h⟩
-  | vis e k =>
-    rw [hm, WP.spec_vis] at h
-    exact False.elim h
-  | div =>
-    rw [hm, WP.spec_div] at h
-    exact False.elim h
-
-private lemma usize_val_le_max (x : Std.Usize) : x.val ≤ Usize.max := by
-  have h : x.val < 2 ^ System.Platform.numBits := x.hBounds
-  simp only [Usize.max, Usize.numBits, UScalarTy.Usize_numBits_eq]
-  omega
-
-private lemma usize_val_le_u64_max (x : Std.Usize) : x.val ≤ U64.max := by
-  have h1 : x.val < 2 ^ System.Platform.numBits := x.hBounds
-  simp only [U64.max, U64.numBits, UScalarTy.U64_numBits_eq]
-  cases System.Platform.numBits_eq with
-  | inl h32 => rw [h32] at h1; omega
-  | inr h64 => rw [h64] at h1; omega
 
 private lemma usize_val_le_u128_max (x : Std.Usize) : x.val ≤ UScalar.max .U128 := by
   have h := usize_val_le_u64_max x

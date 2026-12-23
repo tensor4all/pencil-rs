@@ -10,6 +10,7 @@ import PencilSpec.Impl.MpiProtocolKernel
 import PencilSpec.Impl.MpiProtocolKernelRefinement
 import PencilSpec.Impl.FormatKernel
 import PencilSpec.Impl.FormatKernelRefinement
+import PencilSpec.Impl.RefinementCommon
 
 /-!
 # Rust-to-Algorithm-to-Spec refinement for the I/O control checks
@@ -52,35 +53,10 @@ open PencilSpec.Algorithm.IoControls PencilSpec.Algorithm.IoSession PencilSpec.A
 open PencilSpec.Impl.SerialLayoutKernel PencilSpec.Impl.Hdf5ControlKernel
 open PencilSpec.Impl.MpiProtocolKernel
 open PencilSpec.Impl.MpiProtocolKernelRefinement (resultVal)
+open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists eq_ok_of_spec cast_u64_val
+  usize_max_ge isize_max_toNat_le_usize_max hcast_isize_max_toNat)
 
 def toBytes (s : Slice Std.U8) : Bytes := s.val.map fun b => UInt8.ofNat b.val
-
-private theorem wp_spec_to_exists {α : Type} {m : Result α} {P : α → Prop} (h : m ⦃ P ⦄) :
-    ∃ v, m = ok v ∧ P v := by
-  cases hm : m with
-  | ret v =>
-    rw [hm] at h
-    exact ⟨v, rfl, (WP.spec_ok v).1 h⟩
-  | vis e k =>
-    rw [hm, WP.spec_vis] at h
-    exact False.elim h
-  | div =>
-    rw [hm, WP.spec_div] at h
-    exact False.elim h
-
-private theorem cast_u64_val (x : Std.Usize) : (UScalar.cast .U64 x).val = x.val := by
-  rw [UScalar.cast_val_eq]
-  apply Nat.mod_eq_of_lt
-  have h1 : x.val < 2 ^ System.Platform.numBits := x.hBounds
-  cases System.Platform.numBits_eq with
-  | inl h => rw [h] at h1; simp; omega
-  | inr h => rw [h] at h1; simp; omega
-
-private theorem usize_max_ge : 2 ^ 32 - 1 ≤ Usize.max := by
-  rw [show Usize.max = 2 ^ System.Platform.numBits - 1 by simp [Usize.max, Usize.numBits]]
-  cases System.Platform.numBits_eq with
-  | inl h => rw [h]
-  | inr h => rw [h]; norm_num
 
 private theorem toBytes_length (s : Slice Std.U8) : (toBytes s).length = s.length := by
   simp [toBytes]
@@ -94,35 +70,6 @@ private theorem ofNat_inj (b c : Std.U8) : UInt8.ofNat b.val = UInt8.ofNat c.val
   simp
 
 /-! ## Serial HDF5 layout -/
-
-private theorem serial_isize_max_le : Isize.max.toNat ≤ Usize.max := by
-  have h : Usize.max = 2 ^ System.Platform.numBits - 1 := by simp [Usize.max, Usize.numBits]
-  simp only [Isize.max, Isize.numBits, IScalarTy.Isize_numBits_eq, h]
-  cases System.Platform.numBits_eq with
-  | inl h => rw [h]; norm_num
-  | inr h => rw [h]; norm_num
-
-private theorem serial_hcast_isize_max :
-    (IScalar.hcast .Usize core.num.Isize.MAX : Std.Usize).val = Isize.max.toNat := by
-  have hnn : (0 : Int) ≤ Isize.max := by
-    simp only [Isize.max, Isize.numBits, IScalarTy.Isize_numBits_eq]
-    cases System.Platform.numBits_eq with
-    | inl h => rw [h]; norm_num
-    | inr h => rw [h]; norm_num
-  have hlt : Isize.max < (Usize.max : Int) := by
-    simp only [Isize.max, Usize.max, Isize.numBits, Usize.numBits, IScalarTy.Isize_numBits_eq,
-      UScalarTy.Usize_numBits_eq]
-    cases System.Platform.numBits_eq with
-    | inl h => rw [h]; norm_num
-    | inr h => rw [h]; norm_num
-  have h := IScalar.hcast_inBounds_spec (tgt_ty := .Usize) core.num.Isize.MAX
-    ⟨by simpa [core.num.Isize.MAX] using hnn, by simp [core.num.Isize.MAX]; scalar_tac⟩
-  simp only [lift, WP.spec_ok] at h
-  have hlt' : Isize.max < 2 ^ System.Platform.numBits := by
-    have : (Usize.max : Int) = 2 ^ System.Platform.numBits - 1 := by
-      simp [Usize.max, Usize.numBits]
-    omega
-  simp [core.num.Isize.MAX, Int.emod_eq_of_lt hnn hlt']
 
 theorem validate_serial_rank_spec (global_rank extra_rank : Std.Usize) :
     validate_serial_rank global_rank extra_rank =
@@ -187,12 +134,12 @@ theorem validate_serial_payload_bytes_spec (elements len width : Std.Usize) :
     cases hc : elements.checked_mul width with
     | none =>
       rw [hc] at hm
-      have := serial_isize_max_le
+      have := isize_max_toNat_le_usize_max
       exact ⟨_, rfl, Or.inr ⟨by simp, by omega, rfl⟩⟩
     | some b =>
       rw [hc] at hm
       obtain ⟨-, hb, -⟩ := hm
-      have hi := serial_hcast_isize_max
+      have hi := hcast_isize_max_toNat
       dsimp only
 
       by_cases hle : elements.val * width.val ≤ Isize.max.toNat
@@ -687,11 +634,6 @@ private theorem pathk_contains_nul_spec (bytes : Slice Std.U8) :
   obtain ⟨v, hv, rfl⟩ := wp_spec_to_exists h
   exact hv
 
-private theorem pathk_of_spec {α : Type} {m : Result α} {v : α} (h : m ⦃ r => r = v ⦄) :
-    m = ok v := by
-  obtain ⟨w, hw, rfl⟩ := wp_spec_to_exists h
-  exact hw
-
 private theorem pathk_drop_cons (s : Slice Std.U8) (i : ℕ) (hi : i < s.length) :
     (toBytes s).drop i = UInt8.ofNat (s.val[i]'hi).val :: (toBytes s).drop (i + 1) := by
   rw [List.drop_eq_getElem_cons (by rw [toBytes_length]; exact hi)]
@@ -707,7 +649,7 @@ private theorem pathk_is_dot_spec (bytes : Slice Std.U8) (start len : Std.Usize)
     simp
   have hmax := Slice.length_ineq bytes
   have hl : bytes.length = bytes.val.length := rfl
-  apply pathk_of_spec
+  apply eq_ok_of_spec
   unfold is_dot_or_dotdot
   by_cases h1 : len = 1#usize
   · have h1' : len.val = 1 := by simp [h1]
@@ -798,7 +740,7 @@ private theorem pathk_components_spec (path : Slice Std.U8) :
   have hlen := toBytes_length path
   have hdepth : MAX_HDF5_DEPTH.val = 32 := by simp [MAX_HDF5_DEPTH]
   have hmax32 := usize_max_ge
-  apply pathk_of_spec
+  apply eq_ok_of_spec
   unfold valid_hdf5_components valid_hdf5_components_loop
   apply loop.spec_decr_nat
     (measure := fun st : Std.Usize × Std.Usize × Std.Usize => path.length - st.2.2.val)

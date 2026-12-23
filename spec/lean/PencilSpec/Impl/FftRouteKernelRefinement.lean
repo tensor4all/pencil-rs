@@ -6,6 +6,7 @@ import PencilSpec.Algorithm.SpectrumValidation
 import PencilSpec.Algorithm.FftCollectionProtocol.Model
 import PencilSpec.Algorithm.R2rRequest
 import PencilSpec.Impl.FftRouteKernel
+import PencilSpec.Impl.RefinementCommon
 
 /-!
 # Rust-to-Algorithm-to-Spec refinement for `crates/pencil-fft/src/route_kernel.rs`
@@ -45,6 +46,9 @@ namespace PencilSpec.Impl.FftRouteKernelRefinement
 
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Impl.FftRouteKernel
+open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists wp_spec_to_exists2
+  isize_max_lt_usize_max isize_max_nonneg hcast_isize_usize hcast_isize_max hcast_usize_isize
+  usize_bne_iff usize_eq_zero_iff)
 
 /-! ## Helpers -/
 
@@ -53,48 +57,6 @@ abbrev vals (s : Slice Std.Usize) : List ℕ := s.val.map (·.val)
 
 /-- The values of a `usize` array. -/
 abbrev avals {n : Std.Usize} (s : Std.Array Std.Usize n) : List ℕ := s.val.map (·.val)
-
-private lemma wp_spec_to_exists {α : Type} {m : Result α} {P : α → Prop} (h : m ⦃ P ⦄) :
-    ∃ v, m = ok v ∧ P v := by
-  cases hm : m with
-  | ret v =>
-    rw [hm] at h
-    exact ⟨v, rfl, (WP.spec_ok v).1 h⟩
-  | vis e k =>
-    rw [hm, WP.spec_vis] at h
-    exact False.elim h
-  | div =>
-    rw [hm, WP.spec_div] at h
-    exact False.elim h
-
-private lemma isize_max_lt_usize_max : Isize.max < (Usize.max : Int) := by
-  simp only [Isize.max, Usize.max, Isize.numBits, Usize.numBits, IScalarTy.Isize_numBits_eq,
-    UScalarTy.Usize_numBits_eq]
-  cases System.Platform.numBits_eq with
-  | inl h => rw [h]; norm_num
-  | inr h => rw [h]; norm_num
-
-private lemma isize_max_nonneg : (0 : Int) ≤ Isize.max := by
-  simp only [Isize.max, Isize.numBits, IScalarTy.Isize_numBits_eq]
-  cases System.Platform.numBits_eq with
-  | inl h => rw [h]; norm_num
-  | inr h => rw [h]; norm_num
-
-private lemma hcast_isize_usize (x : Std.Isize) (hx : 0 ≤ x.val) :
-    ((IScalar.hcast .Usize x : Std.Usize).val : Int) = x.val := by
-  have h := IScalar.hcast_inBounds_spec (tgt_ty := .Usize) x
-    ⟨hx, by have := x.hBounds; have := isize_max_lt_usize_max; scalar_tac⟩
-  simpa [lift, WP.spec_ok] using h
-
-private lemma hcast_isize_max :
-    ((IScalar.hcast .Usize core.num.Isize.MAX : Std.Usize).val : Int) = Isize.max := by
-  rw [hcast_isize_usize _ (by simpa [core.num.Isize.MAX] using isize_max_nonneg)]
-  simp [core.num.Isize.MAX]
-
-private lemma hcast_usize_isize (x : Std.Usize) (hx : (x.val : Int) ≤ Isize.max) :
-    (UScalar.hcast .Isize x : Std.Isize).val = x.val := by
-  have h := UScalar.hcast_inBounds_spec (tgt_ty := .Isize) x (by rw [IScalar.max_ISize_eq]; exact hx)
-  simpa [lift, WP.spec_ok] using h
 
 private lemma platform : ∃ B : Int, Isize.max = B - 1 ∧ Isize.min = -B ∧
     (Usize.max : Int) = 2 * B - 1 ∧ (2 : Int) ^ (IScalarTy.Isize.numBits - 1) = B ∧
@@ -409,9 +371,6 @@ private lemma resolve_listed_spec (rank : Std.Usize) (axes : Slice Std.Isize)
     rw [hseen]
     simp
 
-private lemma usize_bne_iff (x y : Std.Usize) : (x != y) = true ↔ x.val ≠ y.val := by
-  rw [bne_iff_ne, ne_eq, UScalar.eq_equiv]
-
 theorem resolve_axes_into_length_mismatch (rank : Std.Usize) (axes : Slice Std.Isize)
     (seen : Slice Bool) (out : Slice Std.Usize)
     (h : ¬ (seen.length = rank.val ∧
@@ -602,14 +561,6 @@ theorem resolve_axes_into_refines_spec (rank : Std.Usize) (axes : Slice Std.Isiz
 
 /-! ## Route step -/
 
-private lemma usize_bne_iff_b (x y : Std.Usize) : (x != y) = true ↔ x.val ≠ y.val := by
-  simp [UScalar.eq_equiv]
-
-private lemma wp_spec_to_exists2 {α β : Type} {m : Result (α × β)} {P : α → β → Prop}
-    (h : m ⦃ v => P v.1 v.2 ⦄) : ∃ a b, m = ok (a, b) ∧ P a b := by
-  obtain ⟨⟨a, b⟩, hm, hp⟩ := wp_spec_to_exists h
-  exact ⟨a, b, hm, hp⟩
-
 private lemma vals_take_succ (s : Slice Std.Usize) (i : ℕ) (x : Std.Usize) (h : i < s.length)
     (hx : x = s.val[i]) : (vals s).take (i + 1) = (vals s).take i ++ [x.val] := by
   rw [List.take_add_one, List.getElem?_eq_getElem (by simpa using h), List.getElem_map, hx]
@@ -696,7 +647,7 @@ private lemma copy_others_spec (prev out : Slice Std.Usize) (axis : Std.Usize)
       rw [htake, List.filter_append] at hsub
       by_cases hxa : x.val = axis.val
       · have hb : (x != axis) = false := by
-          rw [← Bool.not_eq_true, usize_bne_iff_b]; exact not_not.2 hxa
+          rw [← Bool.not_eq_true, usize_bne_iff]; exact not_not.2 hxa
         have hf1 : List.filter (fun y => decide (y ≠ axis.val)) [x.val] = [] := by simp [hxa]
         simp only [hb, Bool.false_eq_true, ↓reduceIte, bind_ok]
         apply WP.spec_bind (Usize.add_spec (x := i) (y := 1#usize) (by simp at hlt ⊢; omega))
@@ -706,7 +657,7 @@ private lemma copy_others_spec (prev out : Slice Std.Usize) (axis : Std.Usize)
         refine ⟨⟨by omega, ho, ?_, ?_⟩, by omega⟩
         · rw [hi1', htake, List.filter_append, hf1, List.append_nil]; exact hp
         · rw [hi1', htake, List.filter_append, hf1, List.append_nil]; exact htk
-      · have hb : (x != axis) = true := (usize_bne_iff_b _ _).2 hxa
+      · have hb : (x != axis) = true := (usize_bne_iff _ _).2 hxa
         simp only [hb, ↓reduceIte]
         have hf1 : List.filter (fun y => decide (y ≠ axis.val)) [x.val] = [x.val] := by simp [hxa]
         have hpl : p.val < o.length := by
@@ -758,13 +709,13 @@ theorem move_to_front_perm_spec (prev out : Slice Std.Usize) (axis : Std.Usize) 
   unfold move_to_front_perm
   by_cases hl : prev.length = out.length
   · have hb : (Slice.len prev != Slice.len out) = false := by
-      rw [← Bool.not_eq_true, usize_bne_iff_b]; simpa using hl
+      rw [← Bool.not_eq_true, usize_bne_iff]; simpa using hl
     simp only [hb, Bool.false_eq_true, ↓reduceIte]
     apply WP.spec_bind (count_occurrences_spec prev axis)
     intro c hc
     by_cases h1 : (vals prev).count axis.val = 1
     · have hb1 : (c != 1#usize) = false := by
-        rw [← Bool.not_eq_true, usize_bne_iff_b]; simp [hc, h1]
+        rw [← Bool.not_eq_true, usize_bne_iff]; simp [hc, h1]
       simp only [hb1, Bool.false_eq_true, ↓reduceIte]
       have hpos : 0 < out.length := by
         have := List.count_le_length (a := axis.val) (l := vals prev)
@@ -780,10 +731,10 @@ theorem move_to_front_perm_spec (prev out : Slice Std.Usize) (axis : Std.Usize) 
       intro o2 ho2
       simp only [WP.spec_ok]
       simp [hl, h1, ho2]
-    · have hb1 : (c != 1#usize) = true := by rw [usize_bne_iff_b]; simpa [hc] using h1
+    · have hb1 : (c != 1#usize) = true := by rw [usize_bne_iff]; simpa [hc] using h1
       simp only [hb1, ↓reduceIte, WP.spec_ok]
       simp [hl, h1]
-  · have hb : (Slice.len prev != Slice.len out) = true := by rw [usize_bne_iff_b]; simpa using hl
+  · have hb : (Slice.len prev != Slice.len out) = true := by rw [usize_bne_iff]; simpa using hl
     simp only [hb, ↓reduceIte, WP.spec_ok]
     simp [hl]
 
@@ -1498,11 +1449,6 @@ theorem endpoint_chunk_caller_safe (B : ℕ) (hB : B ≤ Usize.max) (c : ℕ)
     PencilSpec.Algorithm.SpectrumValidation.chunkBatches, List.length_range', and_true] at hc ⊢
   omega
 
-private lemma usize_eq_zero_iff' (x : Std.Usize) : x = 0#usize ↔ x.val = 0 := by
-  constructor
-  · rintro rfl; rfl
-  · intro h; exact UScalar.eq_of_val_eq (by simpa using h)
-
 private lemma parse_alg_error_iff (v l a g s r : ℕ) (hl : l ≤ Usize.max) (hr : r ≤ Usize.max)
     (hmax : 2 ≤ Usize.max) :
     PencilSpec.Algorithm.SpectrumValidation.parseBoundaryEndpointLayout v l a g s r = .error () ↔
@@ -1533,7 +1479,7 @@ theorem parse_boundary_endpoint_layout_refines_spec (values_len local_len local_
   have hlb : local_len.val ≤ Usize.max := by scalar_tac
   apply wp_spec_to_exists
   unfold parse_boundary_endpoint_layout
-  simp only [usize_eq_zero_iff', PencilSpec.Algorithm.SpectrumValidation.parseBoundaryEndpointLayout]
+  simp only [usize_eq_zero_iff, PencilSpec.Algorithm.SpectrumValidation.parseBoundaryEndpointLayout]
   by_cases hv : values_len.val = 0
   · simp [hv]
   by_cases hl0 : local_len.val = 0

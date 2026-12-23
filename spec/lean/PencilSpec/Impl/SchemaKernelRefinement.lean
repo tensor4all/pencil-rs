@@ -2,6 +2,7 @@ import Aeneas
 import PencilSpec.Spec.IoPersistence
 import PencilSpec.Algorithm.IoFormat
 import PencilSpec.Impl.SchemaKernel
+import PencilSpec.Impl.RefinementCommon
 
 /-!
 # Rust-to-Algorithm-to-Spec refinement for the `pencil-io` schema kernel
@@ -25,53 +26,8 @@ namespace PencilSpec.Impl.SchemaKernelRefinement
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Spec.IoPersistence PencilSpec.Algorithm.IoFormat
 open PencilSpec.Impl.SchemaKernel
-
-/-! ## WP helpers -/
-
-private lemma wp_spec_to_exists {α : Type} {m : Result α} {P : α → Prop} (h : m ⦃ P ⦄) :
-    ∃ v, m = ok v ∧ P v := by
-  cases hm : m with
-  | ret v =>
-    rw [hm] at h
-    exact ⟨v, rfl, (WP.spec_ok v).1 h⟩
-  | vis e k =>
-    rw [hm, WP.spec_vis] at h
-    exact False.elim h
-  | div =>
-    rw [hm, WP.spec_div] at h
-    exact False.elim h
-
-private lemma lift_wp {α : Type} (x : α) : lift x ⦃ y => x = y ⦄ := by
-  simp [lift, WP.spec_ok]
-
-private lemma u64_max_pos : 0 < U64.max := by
-  simp only [U64.max, U64.numBits, UScalarTy.U64_numBits_eq]; norm_num
-
-private lemma u64_max_eq : U64.max = 2 ^ 64 - 1 := by
-  simp [U64.max, U64.numBits]
-
-private lemma u64_val_le_max (x : Std.U64) : x.val ≤ U64.max := by
-  have h : x.val < 2 ^ 64 := by simpa using x.hBounds
-  simp only [U64.max, U64.numBits, UScalarTy.U64_numBits_eq]
-  omega
-
-private lemma usize_lt_two_pow_64 (x : Std.Usize) : x.val < 2 ^ 64 := by
-  have h1 : x.val < 2 ^ System.Platform.numBits := x.hBounds
-  cases System.Platform.numBits_eq with
-  | inl h32 => rw [h32] at h1; omega
-  | inr h64 => rw [h64] at h1; omega
-
-private lemma usize_val_le_max (x : Std.Usize) : x.val ≤ Usize.max := by
-  have h : x.val < 2 ^ System.Platform.numBits := x.hBounds
-  simp only [Usize.max, Usize.numBits, UScalarTy.Usize_numBits_eq]
-  omega
-
-private lemma cast_u64_val (x : Std.Usize) : (UScalar.cast .U64 x).val = x.val := by
-  rw [UScalar.cast_val_eq]
-  exact Nat.mod_eq_of_lt (by simpa using usize_lt_two_pow_64 x)
-
-private lemma u64_eq_iff (x y : Std.U64) : x = y ↔ x.val = y.val :=
-  ⟨fun h => h ▸ rfl, fun h => UScalar.eq_of_val_eq h⟩
+open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists lift_wp u64_max_pos u64_max_eq
+  u64_val_le_max usize_lt_two_pow_64 usize_val_le_max cast_u64_val u64_eq_iff)
 
 /-! ## Commit marker -/
 

@@ -2,6 +2,7 @@ import Aeneas
 import PencilSpec.Algorithm.Preflight
 import PencilSpec.Spec.Collectives
 import PencilSpec.Impl.PreflightKernel
+import PencilSpec.Impl.RefinementCommon
 
 /-!
 # End-to-end Rust-to-Algorithm-to-Spec refinement for `preflight_kernel.rs`
@@ -35,19 +36,7 @@ namespace PencilSpec.Impl.PreflightKernelRefinement
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Algorithm.Preflight
 open PencilSpec.Impl.PreflightKernel
-
-private lemma wp_spec_to_exists {α : Type} {m : Result α} {P : α → Prop} (h : m ⦃ P ⦄) :
-    ∃ v, m = ok v ∧ P v := by
-  cases hm : m with
-  | ret v =>
-    rw [hm] at h
-    exact ⟨v, rfl, (WP.spec_ok v).1 h⟩
-  | vis e k =>
-    rw [hm, WP.spec_vis] at h
-    exact False.elim h
-  | div =>
-    rw [hm, WP.spec_div] at h
-    exact False.elim h
+open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists getElem_eq_getElem!)
 
 /-- Rust's `!x` on a `u64` is the arithmetic `complement 64` of `Algorithm.Preflight`. -/
 theorem u64_not_val (x : Std.U64) : (~~~x).val = complement 64 x.val := by
@@ -65,10 +54,6 @@ private lemma set_getElem! (s : Slice Std.U64) (i : Std.Usize) (x : Std.U64) (j 
   by_cases hj : j = i.val
   · subst hj; simp [h]
   · simp [hj, Ne.symm hj]
-
-private lemma getElem_eq_getElem! (s : Slice Std.U64) (i : ℕ) (h : i < s.val.length) :
-    s.val[i] = s.val[i]! := by
-  simp [getElem!_pos s.val i h]
 
 private lemma half_max :
     ∃ half : Std.Usize, core.num.Usize.MAX / 2#usize = ok half ∧ half.val = Usize.max / 2 := by
@@ -123,7 +108,7 @@ private lemma expand_for_max_loop_spec (values paired : Slice Std.U64) (len : St
       have hb1 : k.val < p.length := by simp only [Slice.length]; omega
       have hb2 : k2.val < p1.length := by simp only [Slice.length]; omega
       have hv! : v = values.val[k.val]! := by
-        rw [hv]; exact getElem_eq_getElem! values k.val (by omega)
+        rw [hv]; exact getElem_eq_getElem! values.val k.val (by omega)
       refine ⟨⟨?_, by omega, ?_⟩, by omega⟩
       · rw [hp2]; simpa using hp1len
       · intro j hj
@@ -239,9 +224,9 @@ private lemma split_min_max_loop_spec (reduced minimum maximum : Slice Std.U64) 
       have hbmx : k.val < mx.length := by simp only [Slice.length]; omega
       have hbmn : k.val < mn.length := by simp only [Slice.length]; omega
       have hv! : v = reduced.val[k.val]! := by
-        rw [hv]; exact getElem_eq_getElem! reduced k.val (by omega)
+        rw [hv]; exact getElem_eq_getElem! reduced.val k.val (by omega)
       have hw! : w = reduced.val[minimum.val.length + k.val]! := by
-        rw [hw, getElem_eq_getElem! reduced k2.val (by omega),
+        rw [hw, getElem_eq_getElem! reduced.val k2.val (by omega),
           show k2.val = minimum.val.length + k.val by omega]
       refine ⟨⟨by rw [hmn1]; simpa using hmn, by rw [hmx1]; simpa using hmx, by omega, ?_⟩,
         by omega⟩
@@ -341,7 +326,7 @@ private lemma slice_eq_iff (a b : Slice Std.U64) (n : ℕ) (ha : a.length = n) (
     simp only [Slice.length] at ha hb
     apply List.ext_getElem (by omega)
     intro i h1 h2
-    rw [getElem_eq_getElem! a i h1, getElem_eq_getElem! b i h2]
+    rw [getElem_eq_getElem! a.val i h1, getElem_eq_getElem! b.val i h2]
     exact UScalar.eq_of_val_eq (h i (by omega))
 
 /-- `agree_header`'s word path from end to end. Every rank runs `expand_for_max`
