@@ -43,6 +43,10 @@ fn pointwise(p: &Arc<Pencil<2, 1>>) {
             }
         }
     }
+    let mut owned_out = array(p, &[2, 3], -1);
+    pointwise2(&a, &b, &mut owned_out, |x, y| x + y + scalar).unwrap();
+    assert_eq!(owned_out.as_slice(), out.as_slice());
+
     let before = out.as_slice().to_vec();
     let bad = array(p, &[2, 2], 1);
     assert!(pointwise2(&a, &bad, &mut out, |_, _| { panic!("invalid callback") }).is_err());

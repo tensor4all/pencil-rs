@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use mpi::traits::*;
-use pencil_array::{AxisPermutation, ExtraShape, LocalGrid, MpiTopology, Pencil, PencilArray};
+use pencil_array::{
+    AxisPermutation, ExtraShape, LocalGrid, MpiTopology, Pencil, PencilArray, PencilArrayView,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 struct Coordinate(usize);
@@ -206,13 +208,126 @@ fn global_access_and_local_grid_are_local_and_follow_memory_order() {
         assert!(sparse_array.get_global(&[], [0, 0]).is_none());
     }
 
+    let topology2 = MpiTopology::<2>::new(&world, grid2).unwrap();
+    for c0 in 0..grid2[0] {
+        for c1 in 0..grid2[1] {
+            assert_eq!(
+                topology2.rank_at([c0, c1]).unwrap(),
+                i32::try_from(c0 * grid2[1] + c1).unwrap(),
+                "Cartesian rank/coordinate enumeration must remain unchanged"
+            );
+        }
+    }
+
+    let global3 = [5, 3 * grid2[1], 4 * grid2[0]];
     let pencil3 = Pencil::<3, 2>::new_permuted(
-        Arc::clone(&MpiTopology::<2>::new(&world, grid2).unwrap()),
-        [5, 3 * grid2[1], 4 * grid2[0]],
+        Arc::clone(&topology2),
+        global3,
         [2, 0],
         AxisPermutation::new([2, 0, 1]).unwrap(),
     )
     .unwrap();
+    let local3 = pencil3.local_shape_logical();
+    let local3_spatial_len = local3[0] * local3[1] * local3[2];
+    let extra3 = ExtraShape::new([2, 3]).unwrap();
+    let memory3_shape = vec![local3[2], local3[0], local3[1], 2, 3];
+    let logical3_shape = vec![local3[0], local3[1], local3[2], 2, 3];
+    let array3 = PencilArray::from_vec(
+        Arc::clone(&pencil3),
+        extra3.clone(),
+        (0..local3_spatial_len * 6).collect::<Vec<usize>>(),
+    )
+    .unwrap();
+    assert_eq!(array3.memory_shape(), memory3_shape);
+    assert_eq!(array3.logical_shape(), logical3_shape);
+    let view3 = PencilArrayView::from_slice(pencil3.as_ref(), &extra3, array3.as_slice()).unwrap();
+    assert_eq!(view3.memory_shape(), memory3_shape);
+    assert_eq!(view3.logical_shape(), logical3_shape);
+    let ranges3 = pencil3.local_ranges();
+    for e1 in 0..3 {
+        for e0 in 0..2 {
+            for x in 0..local3[0] {
+                for y in 0..local3[1] {
+                    for z in 0..local3[2] {
+                        let offset = z
+                            + local3[2] * (x + local3[0] * y)
+                            + local3_spatial_len * (e0 + 2 * e1);
+                        let global = [
+                            ranges3[0].start + x,
+                            ranges3[1].start + y,
+                            ranges3[2].start + z,
+                        ];
+                        assert_eq!(array3.get_local(&[e0, e1], [x, y, z]), Some(&offset));
+                        assert_eq!(array3.get_global(&[e0, e1], global), Some(&offset));
+                        assert_eq!(view3.get_local(&[e0, e1], [x, y, z]), Some(&offset));
+                    }
+                }
+            }
+        }
+    }
+
+    // Cyclic [2, 0, 1] 3D gather distinguishes forward and inverse permutations.
+    let mut logical3 = PencilArray::from_elem(Arc::clone(&pencil3), extra3, 0_i32).unwrap();
+    for e1 in 0..3 {
+        for e0 in 0..2 {
+            for x in 0..local3[0] {
+                for y in 0..local3[1] {
+                    for z in 0..local3[2] {
+                        let gx = ranges3[0].start + x;
+                        let gy = ranges3[1].start + y;
+                        let gz = ranges3[2].start + z;
+                        *logical3.get_local_mut(&[e0, e1], [x, y, z]).unwrap() =
+                            ((e1 * 2 + e0) * 100_000 + gx * 1_000 + gy * 100 + gz) as i32;
+                    }
+                }
+            }
+        }
+    }
+    let gathered3 = pencil_array::gather(&logical3.view(), 0).unwrap();
+    if topology2.rank() == 0 {
+        let expected = (0..3)
+            .flat_map(|e1| {
+                (0..2).flat_map(move |e0| {
+                    (0..global3[2]).flat_map(move |gz| {
+                        (0..global3[1]).flat_map(move |gy| {
+                            (0..global3[0]).map(move |gx| {
+                                ((e1 * 2 + e0) * 100_000 + gx * 1_000 + gy * 100 + gz) as i32
+                            })
+                        })
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(gathered3.as_deref(), Some(expected.as_slice()));
+    } else {
+        assert!(gathered3.is_none());
+    }
+
+    let sparse3 = Pencil::<3, 2>::new_permuted(
+        Arc::clone(&topology2),
+        [3, 1, 7],
+        [1, 2],
+        AxisPermutation::new([2, 0, 1]).unwrap(),
+    )
+    .unwrap();
+    if world_size > 1 && topology2.local_coords()[0] == 0 {
+        assert_eq!(
+            sparse3.local_len(),
+            0,
+            "floor partition must retain empty ranks"
+        );
+    }
+    let empty3 = PencilArray::<u8, 3, 2>::from_elem(
+        Arc::clone(&sparse3),
+        ExtraShape::new([2, 0, usize::MAX]).unwrap(),
+        0,
+    )
+    .unwrap();
+    assert!(empty3.is_empty());
+    assert_eq!(
+        empty3.memory_shape(),
+        [sparse3.local_shape_memory().as_slice(), &[2, 0, usize::MAX]].concat()
+    );
     let axes3 = coordinates(*pencil3.global_shape());
     let axes3_refs = std::array::from_fn(|axis| axes3[axis].as_slice());
     let grid3 = pencil3.local_grid(axes3_refs).unwrap();

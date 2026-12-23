@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
+use mpi::collective::{CommunicatorCollectives, SystemOperation};
 use mpi::topology::Communicator;
 use pencil_array::{
     AxisPermutation, ExtraShape, MpiTopology, MultiInputError, Pencil, PencilArray, PointwiseError,
-    pointwise_many_in_place_views, pointwise_many_views, pointwise3_in_place_views,
-    pointwise3_views,
+    map_reduce_many, pointwise_many, pointwise_many_in_place_views, pointwise_many_views,
+    pointwise3_in_place_views, pointwise3_views,
 };
 
 #[derive(Debug, PartialEq)]
@@ -177,6 +178,110 @@ pub fn run<C: Communicator>(world: &C) {
             );
         }
     }
+
+    // Dedicated nonempty [2 * size, 3] pencil covering 2-input broadcast paths
+    // (#116, #117, #199) with collision-free base-100 weights on every rank.
+    let pencil_nonempty = Pencil::<2, 1>::new_permuted(
+        Arc::clone(&topology),
+        [2 * size, 3],
+        [0],
+        AxisPermutation::new([1, 0]).unwrap(),
+    )
+    .unwrap();
+    let local_x = pencil_nonempty.local_ranges()[0].clone();
+    assert_eq!(pencil_nonempty.local_len(), 6);
+    let fill_nonempty = |dims: [usize; 2]| -> Vec<i64> {
+        let mut values = vec![0; dims[0] * dims[1] * 6];
+        for e0 in 0..dims[0] {
+            for e1 in 0..dims[1] {
+                let extra_linear = e0 + dims[0] * e1;
+                for x in 0..2usize {
+                    for y in 0..3usize {
+                        values[extra_linear * 6 + y + 3 * x] =
+                            (e0 * 1_000_000 + e1 * 10_000 + (local_x.start + x) * 100 + y) as i64;
+                    }
+                }
+            }
+        }
+        values
+    };
+    let a2 = array(
+        Arc::clone(&pencil_nonempty),
+        ExtraShape::new([1, 3]).unwrap(),
+        fill_nonempty([1, 3]),
+    );
+    let b2 = array(
+        Arc::clone(&pencil_nonempty),
+        ExtraShape::new([2, 1]).unwrap(),
+        fill_nonempty([2, 1]),
+    );
+    let mut owned_many2 = array(
+        Arc::clone(&pencil_nonempty),
+        output_shape.clone(),
+        vec![0i64; 36],
+    );
+    pointwise_many(&[&a2, &b2], &mut owned_many2, |xs| *xs[0] + *xs[1]).unwrap();
+    for e0 in 0..2usize {
+        for e1 in 0..3usize {
+            for x in 0..2usize {
+                for y in 0..3usize {
+                    let gx = local_x.start + x;
+                    let a_val = (e1 * 10_000 + gx * 100 + y) as i64;
+                    let b_val = (e0 * 1_000_000 + gx * 100 + y) as i64;
+                    assert_eq!(
+                        owned_many2.get_local(&[e0, e1], [x, y]),
+                        Some(&(a_val + b_val))
+                    );
+                }
+            }
+        }
+    }
+
+    let mut many_ip2 = array(
+        Arc::clone(&pencil_nonempty),
+        output_shape.clone(),
+        fill_nonempty([2, 3]),
+    );
+    let mut calls = 0usize;
+    pointwise_many_in_place_views(many_ip2.view_mut(), &[a2.view(), b2.view()], |left, xs| {
+        calls += 1;
+        *left + *xs[0] + *xs[1]
+    })
+    .unwrap();
+    assert_eq!(calls, 36);
+    for e0 in 0..2usize {
+        for e1 in 0..3usize {
+            for x in 0..2usize {
+                for y in 0..3usize {
+                    let gx = local_x.start + x;
+                    let a_val = (e1 * 10_000 + gx * 100 + y) as i64;
+                    let b_val = (e0 * 1_000_000 + gx * 100 + y) as i64;
+                    let left_val = (e0 * 1_000_000 + e1 * 10_000 + gx * 100 + y) as i64;
+                    assert_eq!(
+                        many_ip2.get_local(&[e0, e1], [x, y]),
+                        Some(&(left_val + a_val + b_val))
+                    );
+                }
+            }
+        }
+    }
+
+    let mapped = map_reduce_many(
+        topology.communicator(),
+        &[a2.view(), b2.view()],
+        0i64,
+        |xs| *xs[0] + *xs[1],
+        |left, right| left + right,
+    )
+    .unwrap();
+    let local_expected: i64 = owned_many2.as_slice().iter().sum();
+    let mut global_expected = 0i64;
+    topology.communicator().all_reduce_into(
+        &local_expected,
+        &mut global_expected,
+        SystemOperation::sum(),
+    );
+    assert_eq!(mapped, global_expected);
 
     // Non-Clone heterogeneous in-place typed-three input.
     let mut na =
