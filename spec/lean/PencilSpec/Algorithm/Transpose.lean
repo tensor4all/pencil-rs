@@ -1027,31 +1027,24 @@ theorem fuseAxes_offsetPairs_getElem {N : ℕ} (Ls Ld : Layout N) (hbox : SameBo
         simp only [hdrop, rawOffsetPairs, hidx_eq]
         exact hget''
       rw [hget_final, hget_rest]
+      have hsplitSum : ∀ (f : Fin N → ℕ),
+          (∑ p : Fin N, if k + 1 ≤ p.val then f p else 0) + f pk =
+          ∑ p : Fin N, if k ≤ p.val then f p else 0 := by
+        intro f
+        symm
+        rw [← Finset.add_sum_erase _ _ (Finset.mem_univ pk), Nat.add_comm]
+        congr 1
+        · rw [← Finset.add_sum_erase (f := fun p : Fin N => if k + 1 ≤ p.val then f p else 0)
+            _ (Finset.mem_univ pk)]
+          simp only [pk, show ¬ k + 1 ≤ k by omega, ↓reduceIte, Nat.zero_add]
+          refine Finset.sum_congr rfl fun p hp => ?_
+          have hne : p.val ≠ k := fun h => Finset.ne_of_mem_erase hp (Fin.ext h)
+          by_cases hge : k ≤ p.val <;> simp [hge, show k + 1 ≤ p.val ↔ k ≤ p.val by omega]
+        · simp [pk]
       ext <;> dsimp
-      · symm
-        rw [← Finset.add_sum_erase _ _ (Finset.mem_univ pk), Nat.add_comm]
-        congr 1
-        · rw [← Finset.add_sum_erase (f := fun p : Fin N => if k + 1 ≤ p.val then
-              (g (Ld.perm p) - Ls.lo (Ld.perm p)) * Ls.stride (Ld.perm p) else 0) _ (Finset.mem_univ pk)]
-          simp only [pk, show ¬ k + 1 ≤ k by omega, ↓reduceIte, Nat.zero_add]
-          refine Finset.sum_congr rfl fun p hp => ?_
-          have hne : p.val ≠ k := fun h => Finset.ne_of_mem_erase hp (Fin.ext h)
-          by_cases hge : k ≤ p.val
-          · simp [hge, show k + 1 ≤ p.val by omega]
-          · simp [hge, show ¬ k + 1 ≤ p.val by omega]
-        · simp [pk, c]
-      · symm
-        rw [← Finset.add_sum_erase _ _ (Finset.mem_univ pk), Nat.add_comm]
-        congr 1
-        · rw [← Finset.add_sum_erase (f := fun p : Fin N => if k + 1 ≤ p.val then
-              (g (Ld.perm p) - Ld.lo (Ld.perm p)) * Ld.stride (Ld.perm p) else 0) _ (Finset.mem_univ pk)]
-          simp only [pk, show ¬ k + 1 ≤ k by omega, ↓reduceIte, Nat.zero_add]
-          refine Finset.sum_congr rfl fun p hp => ?_
-          have hne : p.val ≠ k := fun h => Finset.ne_of_mem_erase hp (Fin.ext h)
-          by_cases hge : k ≤ p.val
-          · simp [hge, show k + 1 ≤ p.val by omega]
-          · simp [hge, show ¬ k + 1 ≤ p.val by omega]
-        · simp [pk, c, hbox.1 (Ld.perm pk)]
+      · exact hsplitSum (fun p => (g (Ld.perm p) - Ls.lo (Ld.perm p)) * Ls.stride (Ld.perm p))
+      · simpa [c, hbox.1 (Ld.perm pk)] using
+          hsplitSum (fun p => (g (Ld.perm p) - Ld.lo (Ld.perm p)) * Ld.stride (Ld.perm p))
   obtain ⟨hlt0, hget0⟩ := hgen 0 (Nat.zero_le N)
   have hidx0 : (∑ p : Fin N, if 0 ≤ p.val then
       Ld.memIdx g p * ∏ q ∈ Finset.univ.filter (fun q : Fin N => 0 ≤ q.val ∧ q < p), Ld.memExt q
@@ -1229,20 +1222,61 @@ theorem fuseStep_inserts_srcStride_one {acc : List FusedAxis}
     simp only [hneq, false_and, ↓reduceIte]
     exact ⟨⟨ext, 1, ds⟩, by simp, rfl⟩
 
+private lemma reverse_cons_eq {α : Type*} {xs : List α} {x : α} {ys : List α}
+    (h : xs.reverse = x :: ys) : xs = ys.reverse ++ [x] := by
+  simpa [List.reverse_cons] using congrArg List.reverse h
+
+private lemma fuseStep_srcStride_pos {acc : List FusedAxis} {ext ss ds : ℕ}
+    (hacc : ∀ a ∈ acc, 0 < a.srcStride) (hss : 0 < ss) :
+    ∀ a ∈ fuseStep acc ext ss ds, 0 < a.srcStride := by
+  unfold fuseStep
+  by_cases hle : ext ≤ 1
+  · simp only [hle, ↓reduceIte]; exact hacc
+  · simp only [hle, ↓reduceIte]
+    cases hrev : acc.reverse with
+    | nil => intro a ha; simp only [List.mem_singleton] at ha; subst ha; exact hss
+    | cons last revInit =>
+      have haccEq := reverse_cons_eq hrev
+      by_cases hm : ss = last.srcStride * last.ext ∧ ds = last.dstStride * last.ext
+      · simp only [hm.1, hm.2, and_self, ↓reduceIte]
+        intro a ha; simp only [List.mem_append, List.mem_singleton] at ha
+        rcases ha with ha | rfl
+        · exact hacc a (by rw [haccEq]; exact List.mem_append_left _ ha)
+        · exact hacc last (by rw [haccEq]; simp)
+      · simp only [hm, ↓reduceIte]
+        intro a ha; simp only [List.mem_append, List.mem_singleton] at ha
+        rcases ha with ha | rfl
+        · exact hacc a ha
+        · exact hss
+
+private lemma fuseStep_foldl_empty (xs : List (ℕ × ℕ × ℕ)) (hxs : ∀ t ∈ xs, t.1 ≤ 1) :
+    xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) [] = [] := by
+  induction xs with
+  | nil => rfl
+  | cons t xs ih =>
+    simp only [List.foldl_cons, fuseStep, hxs t (List.mem_cons_self ..), ↓reduceIte]
+    exact ih (fun u hu => hxs u (List.mem_cons_of_mem _ hu))
+
+private lemma fuseStep_foldl_ext_gt_one (xs : List (ℕ × ℕ × ℕ)) (acc : List FusedAxis)
+    (hacc : ∀ a ∈ acc, 1 < a.ext) :
+    ∀ a ∈ xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) acc, 1 < a.ext := by
+  induction xs generalizing acc with
+  | nil => exact hacc
+  | cons t xs ih => exact ih _ (fuseStep_ext_gt_one hacc)
+
+private lemma fuseStep_foldl_srcStride_pos (xs : List (ℕ × ℕ × ℕ)) (acc : List FusedAxis)
+    (hacc : ∀ a ∈ acc, 0 < a.srcStride) (hxs : ∀ t ∈ xs, 0 < t.2.1) :
+    ∀ a ∈ xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) acc, 0 < a.srcStride := by
+  induction xs generalizing acc with
+  | nil => exact hacc
+  | cons t xs ih =>
+    exact ih _ (fuseStep_srcStride_pos hacc (hxs t (List.mem_cons_self ..)))
+      (fun u hu => hxs u (List.mem_cons_of_mem _ hu))
+
 /-- Every fused axis has extent strictly greater than `1`. -/
 theorem fuseAxes_ext_gt_one {N : ℕ} (Ls Ld : Layout N) :
-    ∀ a ∈ fuseAxes Ls Ld, 1 < a.ext := by
-  unfold fuseAxes
-  have go : ∀ (xs : List (ℕ × ℕ × ℕ)) (acc : List FusedAxis),
-      (∀ a ∈ acc, 1 < a.ext) →
-      ∀ a ∈ xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) acc, 1 < a.ext := by
-    intro xs
-    induction xs with
-    | nil => intro acc hacc; exact hacc
-    | cons t xs ih =>
-      intro acc hacc
-      exact ih _ (fuseStep_ext_gt_one hacc)
-  exact go _ [] (by simp)
+    ∀ a ∈ fuseAxes Ls Ld, 1 < a.ext :=
+  fuseStep_foldl_ext_gt_one _ [] (by simp)
 
 /-- The product of the fused extents equals `Ls.localLen`. -/
 theorem fuseAxes_prod {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld)
@@ -1263,10 +1297,7 @@ theorem fuseAxes_prod {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld)
         fuseStep_prod acc (hxs t (List.mem_cons_self ..)), Nat.mul_assoc]
   unfold fuseAxes
   rw [go _ [] (by
-    intro t ht
-    simp only [rawAxisTriples, List.mem_ofFn] at ht
-    rcases ht with ⟨p, rfl⟩
-    exact hext _)]
+    intro t ht; simp only [rawAxisTriples, List.mem_ofFn] at ht; rcases ht with ⟨p, rfl⟩; exact hext _)]
   simp only [List.map_nil, List.prod_nil, Nat.one_mul, rawAxisTriples, List.map_ofFn,
     List.prod_ofFn, Function.comp_def]
   have hEq : (∏ p : Fin N, Ls.ext (Ld.perm p)) = ∏ p : Fin N, Ld.memExt p :=
@@ -1279,45 +1310,8 @@ theorem fuseAxes_srcStride_pos {N : ℕ} (Ls Ld : Layout N) (hpos : 0 < Ls.local
   have hext : ∀ a : Fin N, 0 < Ls.ext a := Layout.ext_pos Ls hpos
   have hstridePos : ∀ a : Fin N, 0 < Ls.stride a := fun a =>
     Nat.pos_of_ne_zero (Finset.prod_ne_zero_iff.mpr fun q _ => Nat.ne_of_gt (hext (Ls.perm q)))
-  have go : ∀ (xs : List (ℕ × ℕ × ℕ)) (acc : List FusedAxis),
-      (∀ a ∈ acc, 0 < a.srcStride) → (∀ t ∈ xs, 0 < t.2.1) →
-      ∀ a ∈ xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) acc, 0 < a.srcStride := by
-    intro xs
-    induction xs with
-    | nil => intro acc hacc _; exact hacc
-    | cons t xs ih =>
-      intro acc hacc hxs
-      refine ih _ ?_ (fun u hu => hxs u (List.mem_cons_of_mem _ hu))
-      unfold fuseStep
-      by_cases hle : t.1 ≤ 1
-      · simp only [hle, ↓reduceIte]; exact hacc
-      · simp only [hle, ↓reduceIte]
-        cases hrev : acc.reverse with
-        | nil =>
-          intro a ha; simp only [List.mem_singleton] at ha; subst ha
-          exact hxs t (List.mem_cons_self ..)
-        | cons last revInit =>
-          have haccEq : acc = revInit.reverse ++ [last] := by
-            have := congrArg List.reverse hrev
-            simpa [List.reverse_cons] using this
-          by_cases hm : t.2.1 = last.srcStride * last.ext ∧ t.2.2 = last.dstStride * last.ext
-          · simp only [hm.1, hm.2, and_self, ↓reduceIte]
-            intro a ha
-            simp only [List.mem_append, List.mem_singleton] at ha
-            rcases ha with ha | rfl
-            · exact hacc a (by rw [haccEq]; exact List.mem_append_left _ ha)
-            · exact hacc last (by rw [haccEq]; simp)
-          · simp only [hm, ↓reduceIte]
-            intro a ha
-            simp only [List.mem_append, List.mem_singleton] at ha
-            rcases ha with ha | rfl
-            · exact hacc a ha
-            · exact hxs t (List.mem_cons_self ..)
-  exact go _ [] (by simp) (by
-    intro t ht
-    simp only [rawAxisTriples, List.mem_ofFn] at ht
-    rcases ht with ⟨p, rfl⟩
-    exact hstridePos _)
+  exact fuseStep_foldl_srcStride_pos _ [] (by simp) (by
+    intro t ht; simp only [rawAxisTriples, List.mem_ofFn] at ht; rcases ht with ⟨p, rfl⟩; exact hstridePos _)
 
 /-- If the fused plan is non-empty, its leading axis (`index 0`) has
 `dstStride = 1`. -/
@@ -1325,15 +1319,6 @@ theorem fuseAxes_head_dstStride_one {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox
     (hpos : 0 < Ls.localLen) (hne : fuseAxes Ls Ld ≠ []) :
     ((fuseAxes Ls Ld).head hne).dstStride = 1 := by
   have hext : ∀ a : Fin N, 0 < Ls.ext a := Layout.ext_pos Ls hpos
-  have hStepEmpty : ∀ (xs : List (ℕ × ℕ × ℕ)),
-      (∀ t ∈ xs, t.1 ≤ 1) →
-      xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) [] = [] := by
-    intro xs hxs
-    induction xs with
-    | nil => rfl
-    | cons t xs ih =>
-      simp only [List.foldl_cons, fuseStep, hxs t (List.mem_cons_self ..), ↓reduceIte]
-      exact ih (fun u hu => hxs u (List.mem_cons_of_mem _ hu))
   have hFoldHead : ∀ (xs : List (ℕ × ℕ × ℕ)) (acc : List FusedAxis) (h0 : acc ≠ []),
       ∃ hne' : xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) acc ≠ [],
         ((xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) acc).head hne').dstStride =
@@ -1349,44 +1334,30 @@ theorem fuseAxes_head_dstStride_one {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox
   have hexists : ∃ p : Fin N, 1 < Ls.ext (Ld.perm p) := by
     by_contra hall
     push Not at hall
-    have : fuseAxes Ls Ld = [] := hStepEmpty (rawAxisTriples Ls Ld) (by
-      intro t ht
-      simp only [rawAxisTriples, List.mem_ofFn] at ht
-      rcases ht with ⟨p, rfl⟩
-      exact hall p)
-    exact hne this
+    exact hne (fuseStep_foldl_empty (rawAxisTriples Ls Ld) fun t ht => by
+      simp only [rawAxisTriples, List.mem_ofFn] at ht; rcases ht with ⟨p, rfl⟩; exact hall p)
   let p0 : Fin N := Fin.find (p := fun p : Fin N => 1 < Ls.ext (Ld.perm p)) hexists
   have hp0_gt : 1 < Ls.ext (Ld.perm p0) := Fin.find_spec hexists
-  have hp0_min : ∀ q : Fin N, q < p0 → Ls.ext (Ld.perm q) = 1 := by
-    intro q hq
-    have hnot : ¬ (1 < Ls.ext (Ld.perm q)) := Fin.find_min hexists hq
-    have hgt0 := hext (Ld.perm q)
-    omega
+  have hp0_min : ∀ q : Fin N, q < p0 → Ls.ext (Ld.perm q) = 1 := fun q hq => by
+    have := Fin.find_min hexists hq; have := hext (Ld.perm q); omega
   have hdStride1 : Ld.stride (Ld.perm p0) = 1 := by
     rw [Layout.stride_perm]
     refine Finset.prod_eq_one fun q hq => ?_
     simp only [Finset.mem_filter, Finset.mem_univ, true_and] at hq
-    rw [Layout.memExt, ← hbox.ext_eq]
-    exact hp0_min q hq
+    rw [Layout.memExt, ← hbox.ext_eq]; exact hp0_min q hq
   have hlen : (rawAxisTriples Ls Ld).length = N := by simp [rawAxisTriples]
   have hsplit := (List.take_append_drop p0.val (rawAxisTriples Ls Ld)).symm
   have hdrop : (rawAxisTriples Ls Ld).drop p0.val =
       (Ls.ext (Ld.perm p0), Ls.stride (Ld.perm p0), Ld.stride (Ld.perm p0)) ::
         (rawAxisTriples Ls Ld).drop (p0.val + 1) := by
-    rw [List.drop_eq_getElem_cons (by omega)]
-    congr 1
-    simp [rawAxisTriples]
+    rw [List.drop_eq_getElem_cons (by omega)]; congr 1; simp [rawAxisTriples]
   have htakeEmpty : ((rawAxisTriples Ls Ld).take p0.val).foldl
-      (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) [] = [] := by
-    refine hStepEmpty _ fun t ht => ?_
-    obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp ht
-    rw [List.length_take] at hi
-    have hi' : i < N := by omega
-    have hi_p0 : i < p0.val := by omega
-    rw [List.getElem_take]
-    simp only [rawAxisTriples, List.getElem_ofFn]
-    have h1 := hp0_min ⟨i, hi'⟩ hi_p0
-    omega
+      (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) [] = [] :=
+    fuseStep_foldl_empty _ fun t ht => by
+      obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp ht
+      rw [List.length_take] at hi; rw [List.getElem_take]
+      simp only [rawAxisTriples, List.getElem_ofFn]
+      have h1 := hp0_min ⟨i, by omega⟩ (show i < p0.val by omega); omega
   have hEq : fuseAxes Ls Ld =
       ((rawAxisTriples Ls Ld).drop (p0.val + 1)).foldl
         (fun acc t => fuseStep acc t.1 t.2.1 t.2.2)
@@ -1411,29 +1382,13 @@ theorem fuseAxes_exists_srcStride_one {N : ℕ} (Ls Ld : Layout N)
   have hexists : ∃ p : Fin N, 1 < Ls.ext (Ls.perm p) := by
     by_contra hall
     push Not at hall
-    have hStepEmpty : ∀ (xs : List (ℕ × ℕ × ℕ)),
-        (∀ t ∈ xs, t.1 ≤ 1) →
-        xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) [] = [] := by
-      intro xs hxs
-      induction xs with
-      | nil => rfl
-      | cons t xs ih =>
-        simp only [List.foldl_cons, fuseStep, hxs t (List.mem_cons_self ..), ↓reduceIte]
-        exact ih (fun u hu => hxs u (List.mem_cons_of_mem _ hu))
-    have : fuseAxes Ls Ld = [] := hStepEmpty (rawAxisTriples Ls Ld) (by
-      intro t ht
-      simp only [rawAxisTriples, List.mem_ofFn] at ht
-      rcases ht with ⟨p, rfl⟩
-      have := hall (Ls.perm.symm (Ld.perm p))
-      simpa using this)
-    exact hne this
+    exact hne (fuseStep_foldl_empty (rawAxisTriples Ls Ld) fun t ht => by
+      simp only [rawAxisTriples, List.mem_ofFn] at ht; rcases ht with ⟨p, rfl⟩
+      simpa using hall (Ls.perm.symm (Ld.perm p)))
   let q0 : Fin N := Fin.find (p := fun p : Fin N => 1 < Ls.ext (Ls.perm p)) hexists
   have hq0_gt : 1 < Ls.ext (Ls.perm q0) := Fin.find_spec hexists
-  have hq0_min : ∀ r : Fin N, r < q0 → Ls.ext (Ls.perm r) = 1 := by
-    intro r hr
-    have hnot : ¬ (1 < Ls.ext (Ls.perm r)) := Fin.find_min hexists hr
-    have hgt0 := hext (Ls.perm r)
-    omega
+  have hq0_min : ∀ r : Fin N, r < q0 → Ls.ext (Ls.perm r) = 1 := fun r hr => by
+    have := Fin.find_min hexists hr; have := hext (Ls.perm r); omega
   have hsStride1 : Ls.stride (Ls.perm q0) = 1 := by
     rw [Layout.stride_perm]
     refine Finset.prod_eq_one fun r hr => ?_
@@ -1446,43 +1401,8 @@ theorem fuseAxes_exists_srcStride_one {N : ℕ} (Ls Ld : Layout N)
   have hdrop : (rawAxisTriples Ls Ld).drop pTarget.val =
       (Ls.ext (Ls.perm q0), 1, Ld.stride (Ls.perm q0)) ::
         (rawAxisTriples Ls Ld).drop (pTarget.val + 1) := by
-    rw [List.drop_eq_getElem_cons (by omega)]
-    congr 1
+    rw [List.drop_eq_getElem_cons (by omega)]; congr 1
     simp [rawAxisTriples, hpTarget_eq, hsStride1]
-  have hPrefixGt : ∀ (xs : List (ℕ × ℕ × ℕ)) (acc : List FusedAxis),
-      (∀ a ∈ acc, 1 < a.ext) →
-      ∀ a ∈ xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) acc, 1 < a.ext := by
-    intro xs; induction xs with
-    | nil => intro acc h; exact h
-    | cons t xs ih => intro acc h; exact ih _ (fuseStep_ext_gt_one h)
-  have hPrefixPos : ∀ (xs : List (ℕ × ℕ × ℕ)) (acc : List FusedAxis),
-      (∀ a ∈ acc, 0 < a.srcStride) → (∀ t ∈ xs, 0 < t.2.1) →
-      ∀ a ∈ xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) acc, 0 < a.srcStride := by
-    intro xs; induction xs with
-    | nil => intro acc h _; exact h
-    | cons t xs ih =>
-      intro acc h hxs
-      refine ih _ ?_ (fun u hu => hxs u (List.mem_cons_of_mem _ hu))
-      unfold fuseStep
-      by_cases hle : t.1 ≤ 1
-      · simp only [hle, ↓reduceIte]; exact h
-      · simp only [hle, ↓reduceIte]
-        cases hrev : acc.reverse with
-        | nil => intro a ha; simp at ha; subst ha; exact hxs t (List.mem_cons_self ..)
-        | cons last revInit =>
-          have haccEq : acc = revInit.reverse ++ [last] := by
-            have := congrArg List.reverse hrev; simpa [List.reverse_cons] using this
-          by_cases hm : t.2.1 = last.srcStride * last.ext ∧ t.2.2 = last.dstStride * last.ext
-          · simp only [hm.1, hm.2, and_self, ↓reduceIte]
-            intro a ha; simp only [List.mem_append, List.mem_singleton] at ha
-            rcases ha with ha | rfl
-            · exact h a (by rw [haccEq]; exact List.mem_append_left _ ha)
-            · exact h last (by rw [haccEq]; simp)
-          · simp only [hm, ↓reduceIte]
-            intro a ha; simp only [List.mem_append, List.mem_singleton] at ha
-            rcases ha with ha | rfl
-            · exact h a ha
-            · exact hxs t (List.mem_cons_self ..)
   have hFoldPres : ∀ (xs : List (ℕ × ℕ × ℕ)) (acc : List FusedAxis),
       (∃ a ∈ acc, a.srcStride = 1) →
       ∃ a ∈ xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) acc, a.srcStride = 1 := by
@@ -1491,15 +1411,11 @@ theorem fuseAxes_exists_srcStride_one {N : ℕ} (Ls Ld : Layout N)
     | cons t xs ih => intro acc h; exact ih _ (fuseStep_preserves_srcStride_mem h _ _ _)
   unfold fuseAxes
   rw [hsplit, List.foldl_append, hdrop, List.foldl_cons]
-  let accBefore := ((rawAxisTriples Ls Ld).take pTarget.val).foldl
-    (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) []
-  have hgtB : ∀ a ∈ accBefore, 1 < a.ext := hPrefixGt _ [] (by simp)
-  have hposB : ∀ a ∈ accBefore, 0 < a.srcStride := hPrefixPos _ [] (by simp) (by
-    intro t ht
-    have hm := List.mem_of_mem_take ht
-    simp only [rawAxisTriples, List.mem_ofFn] at hm
-    rcases hm with ⟨p, rfl⟩
-    exact hstridePos _)
+  have hgtB := fuseStep_foldl_ext_gt_one ((rawAxisTriples Ls Ld).take pTarget.val) [] (by simp)
+  have hposB := fuseStep_foldl_srcStride_pos ((rawAxisTriples Ls Ld).take pTarget.val) [] (by simp)
+    (fun t ht => by
+      have hm := List.mem_of_mem_take ht
+      simp only [rawAxisTriples, List.mem_ofFn] at hm; rcases hm with ⟨p, rfl⟩; exact hstridePos _)
   exact hFoldPres _ _ (fuseStep_inserts_srcStride_one hgtB hposB hq0_gt)
 
 /-- `fusedSrcUnitAxis` succeeds (`isSome = true`) whenever `fuseAxes Ls Ld` is

@@ -574,83 +574,57 @@ theorem checkedStandaloneRun_refines_runContract [NeZero n]
     intro h
     simp [CheckedStandaloneRun] at h
     rcases h with ⟨husable, hstructural, hcontract⟩
-    constructor
-    · intro errors heq
-      have hactual : actual = errors := by injection heq
-      subst errors
-      cases hpre : standalonePreflightErrors run kind x ws structural descriptorReady with
-      | none => simp only [hpre] at hcontract
-      | some errs =>
-        simp only [hpre] at hcontract
-        rcases hcontract with ⟨herrors, hpersistent⟩
-        intro r
-        rw [herrors]
-        refine ⟨husable r, ?_, hpersistent r⟩
-        have hvalue := standalonePreflightErrors_apply hpre r
-        cases herror : resourceError run (kind == .sameType) (x r) (ws r)
-            (structural r) descriptorReady with
-        | some e =>
-          have hcode : errs r = e := by simpa [herror] using hvalue
-          have hreported : resourceError run (kind == .sameType) (x r) (ws r)
-              (structural r) descriptorReady = some (errs r) := by simpa [hcode] using herror
-          rcases hstructural r with hnone | hother
-          · cases descriptorReady with
-            | false => right; simpa [hnone] using hreported
-            | true => left; simpa [hnone] using hreported
-          · exact resourceError_structural_subsumed_ready (by simpa [hother] using hreported)
-        | none =>
-          have hcode : errs r = .otherPreflight := by simpa [herror] using hvalue
-          rcases hstructural r with hnone | hother
-          · right
-            have hstatic := resourceError_none_implies_nonstatic (by simpa [hnone] using herror)
-            simpa [hcode] using
-              (resourceError_unready_exact (run := run) (sameType := kind == .sameType)
-                (x := x r) (ws := ws r) (structural := none) hstatic)
-          · have hsome := resourceError_structural_isSome
-              (run := run) (sameType := kind == .sameType) (x := x r) (ws := ws r)
-              (e := .otherPreflight) (ready := descriptorReady)
-            rw [hother] at herror
-            rw [herror] at hsome
-            cases hsome
-    · constructor
-      · intro origin heq
-        cases heq
-      · intro out heq
-        cases heq
+    refine ⟨?_, fun _ heq => (by cases heq), fun _ heq => (by cases heq)⟩
+    rintro errors ⟨⟩
+    cases hpre : standalonePreflightErrors run kind x ws structural descriptorReady with
+    | none => simp only [hpre] at hcontract
+    | some errs =>
+      simp only [hpre] at hcontract
+      rcases hcontract with ⟨herrors, hpersistent⟩
+      intro r
+      rw [herrors]
+      refine ⟨husable r, ?_, hpersistent r⟩
+      have hvalue := standalonePreflightErrors_apply hpre r
+      cases herror : resourceError run (kind == .sameType) (x r) (ws r)
+          (structural r) descriptorReady with
+      | some e =>
+        have hreported : resourceError run (kind == .sameType) (x r) (ws r)
+            (structural r) descriptorReady = some (errs r) := by
+          simpa [show errs r = e by simpa [herror] using hvalue] using herror
+        rcases hstructural r with hnone | hother
+        · cases descriptorReady
+          · right; simpa [hnone] using hreported
+          · left; simpa [hnone] using hreported
+        · exact resourceError_structural_subsumed_ready (by simpa [hother] using hreported)
+      | none =>
+        have hcode : errs r = .otherPreflight := by simpa [herror] using hvalue
+        rcases hstructural r with hnone | hother
+        · right
+          have hstatic := resourceError_none_implies_nonstatic (by simpa [hnone] using herror)
+          simpa [hcode] using (resourceError_unready_exact (run := run)
+            (sameType := kind == .sameType) (x := x r) (ws := ws r) (structural := none) hstatic)
+        · have hsome := resourceError_structural_isSome (run := run)
+            (sameType := kind == .sameType) (x := x r) (ws := ws r) (e := .otherPreflight)
+            (ready := descriptorReady)
+          rw [hother] at herror; rw [herror] at hsome; cases hsome
   | unwound origin =>
     intro h
     simp [CheckedStandaloneRun] at h
-    rcases h with ⟨husable, hstructural, hcontract⟩
-    constructor
-    · intro errors heq
-      cases heq
-    · constructor
-      · intro o heq
-        have horigin : origin = o := by injection heq
-        subst o
-        cases hpre : standalonePreflightErrors run kind x ws structural descriptorReady with
-        | none => simpa only [hpre] using hcontract
-        | some errs => simp only [hpre] at hcontract
-      · intro out heq
-        cases heq
+    rcases h with ⟨_, _, hcontract⟩
+    refine ⟨fun _ heq => (by cases heq), ?_, fun _ heq => (by cases heq)⟩
+    rintro o ⟨⟩
+    cases hpre : standalonePreflightErrors run kind x ws structural descriptorReady with
+    | none => simp only [hpre] at hcontract; exact hcontract
+    | some _ => simp only [hpre] at hcontract
   | completed result =>
     intro h
     simp [CheckedStandaloneRun] at h
-    rcases h with ⟨husable, hstructural, hcontract⟩
-    constructor
-    · intro errors heq
-      cases heq
-    · constructor
-      · intro origin heq
-        cases heq
-      · intro out heq
-        have hout : result = out := by injection heq
-        subst out
-        cases hpre : standalonePreflightErrors run kind x ws structural descriptorReady with
-        | none =>
-          simp only [hpre] at hcontract
-          exact hcontract.2.2
-        | some errs => simp only [hpre] at hcontract
+    rcases h with ⟨_, _, hcontract⟩
+    refine ⟨fun _ heq => (by cases heq), fun _ heq => (by cases heq), ?_⟩
+    rintro out ⟨⟩
+    cases hpre : standalonePreflightErrors run kind x ws structural descriptorReady with
+    | none => simp only [hpre] at hcontract; exact hcontract.2.2
+    | some _ => simp only [hpre] at hcontract
 
 theorem checkedStandaloneRun_unusable_rejected [NeZero n]
     (run : Run) (kind : Execution) (expected : Fin n → α)

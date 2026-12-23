@@ -518,6 +518,25 @@ noncomputable def skipSelfDstBuf {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t
   else
     fallback
 
+private theorem transpose_refines_spec_core {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
+    (h : DecompChange PS PD t) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α)
+    (dst : (Fin M → ℕ) → ℕ → α)
+    (hslot : ∀ {g cs cd} (e : ℕ), (∀ a, g a < PS.globalShape a) → PS.Owns g cs → PD.Owns g cd →
+      e < extra → g ∈ (recvRegion PS PD t cd (cs t)).toSet →
+      dstSlot PD cd e g < (PD.layout cd).localLen * extra →
+      dst cd (dstSlot PD cd e g) = src cs (e * (PS.layout cs).localLen + (PS.layout cs).off g)) :
+    PencilSpec.Spec.Transpose.DistributedTransposePreservesValues
+      PS.toPencilDist PD.toPencilDist
+      (fun c g e => e * (PS.layout c).localLen + (PS.layout c).off g)
+      (fun c g e => dstSlot PD c e g) src dst extra := by
+  refine ⟨h.shape, fun g hg cs cd hcs hcd e he => ?_⟩
+  have hS : PS.Owns g cs := (Pencil.toPencilDist_owns_iff PS cs g).mp hcs
+  have hD : PD.Owns g cd := (Pencil.toPencilDist_owns_iff PD cd g).mp hcd
+  have hj : g ∈ (recvRegion PS PD t cd (cs t)).toSet := by
+    rw [recvRegion, Region.mem_inter_iff]
+    exact ⟨by rw [← owner_eq_update PS PD t h hg hS hD]; exact hS.2, hD.2⟩
+  exact hslot e hg hS hD he hj (dstSlot_lt PD cd hD.2 he)
+
 /-- Full distributed transpose unpack satisfies `Spec.Transpose.DistributedTransposePreservesValues`. -/
 theorem distributedTranspose_refines_spec {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
     (h : DecompChange PS PD t) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α) (fallback : α) :
@@ -525,29 +544,14 @@ theorem distributedTranspose_refines_spec {N M : ℕ} {α : Type} (PS PD : Penci
       PS.toPencilDist PD.toPencilDist
       (fun c g e => e * (PS.layout c).localLen + (PS.layout c).off g)
       (fun c g e => dstSlot PD c e g)
-      src
-      (distributedDstBuf PS PD t h extra src fallback)
-      extra := by
-  refine ⟨h.shape, ?_⟩
-  intro g hg cs cd hcs hcd e he
-  have hS : PS.Owns g cs := (Pencil.toPencilDist_owns_iff PS cs g).mp hcs
-  have hD : PD.Owns g cd := (Pencil.toPencilDist_owns_iff PD cd g).mp hcd
-  have hlt : dstSlot PD cd e g < (PD.layout cd).localLen * extra :=
-    dstSlot_lt PD cd hD.2 he
-  have hcs_t : cs t < PS.parts t := hS.1 t
-  have hj : g ∈ (recvRegion PS PD t cd (cs t)).toSet := by
-    rw [recvRegion, Region.mem_inter_iff]
-    refine ⟨?_, hD.2⟩
-    have heq := owner_eq_update PS PD t h hg hS hD
-    rw [← heq]
-    exact hS.2
-  have hpair := distributedTranspose_slot_value PS PD t h extra src hg hS hD ⟨e, he⟩
-    ⟨cs t, hcs_t⟩ hj hlt
-  unfold distributedDstBuf
-  rw [dite_eq_left hD.1, dite_eq_left hlt]
-  exact (unpackSlot_congr_writer PS PD t cd (valid_of_change h hD.1 t) extra src
-    hpair.1 (unpackWriter_spec PS PD t h cd hD.1 extra (dstSlot PD cd e g) hlt).1 hj).trans
-    hpair.2
+      src (distributedDstBuf PS PD t h extra src fallback) extra :=
+  transpose_refines_spec_core PS PD t h extra src _ fun e hg hS hD he hj hlt => by
+    have hpair := distributedTranspose_slot_value PS PD t h extra src hg hS hD ⟨e, he⟩
+      ⟨_, hS.1 t⟩ hj hlt
+    unfold distributedDstBuf
+    rw [dite_eq_left hD.1, dite_eq_left hlt]
+    exact (unpackSlot_congr_writer PS PD t _ (valid_of_change h hD.1 t) extra src hpair.1
+      (unpackWriter_spec PS PD t h _ hD.1 extra _ hlt).1 hj).trans hpair.2
 
 /-- The `skip_self` transpose path satisfies `Spec.Transpose.DistributedTransposePreservesValues`. -/
 theorem skipSelf_refines_spec {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
@@ -556,28 +560,12 @@ theorem skipSelf_refines_spec {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : 
       PS.toPencilDist PD.toPencilDist
       (fun c g e => e * (PS.layout c).localLen + (PS.layout c).off g)
       (fun c g e => dstSlot PD c e g)
-      src
-      (skipSelfDstBuf PS PD t h extra src fallback)
-      extra := by
-  refine ⟨h.shape, ?_⟩
-  intro g hg cs cd hcs hcd e he
-  have hS : PS.Owns g cs := (Pencil.toPencilDist_owns_iff PS cs g).mp hcs
-  have hD : PD.Owns g cd := (Pencil.toPencilDist_owns_iff PD cd g).mp hcd
-  have hlt : dstSlot PD cd e g < (PD.layout cd).localLen * extra :=
-    dstSlot_lt PD cd hD.2 he
-  have hcs_t : cs t < PS.parts t := hS.1 t
-  have hj : g ∈ (recvRegion PS PD t cd (cs t)).toSet := by
-    rw [recvRegion, Region.mem_inter_iff]
-    refine ⟨?_, hD.2⟩
-    have heq := owner_eq_update PS PD t h hg hS hD
-    rw [← heq]
-    exact hS.2
-  have hpair := skipSelf_slot_value PS PD t h extra src hg hS hD ⟨e, he⟩
-    ⟨cs t, hcs_t⟩ hj hlt
-  unfold skipSelfDstBuf
-  rw [dite_eq_left hD.1, dite_eq_left hlt]
-  exact (skipSelfAt_congr_writer PS PD t cd (valid_of_change h hD.1 t) extra src
-    hpair.1 (unpackWriter_spec PS PD t h cd hD.1 extra (dstSlot PD cd e g) hlt).1 hj).trans
-    hpair.2
+      src (skipSelfDstBuf PS PD t h extra src fallback) extra :=
+  transpose_refines_spec_core PS PD t h extra src _ fun e hg hS hD he hj hlt => by
+    have hpair := skipSelf_slot_value PS PD t h extra src hg hS hD ⟨e, he⟩ ⟨_, hS.1 t⟩ hj hlt
+    unfold skipSelfDstBuf
+    rw [dite_eq_left hD.1, dite_eq_left hlt]
+    exact (skipSelfAt_congr_writer PS PD t _ (valid_of_change h hD.1 t) extra src hpair.1
+      (unpackWriter_spec PS PD t h _ hD.1 extra _ hlt).1 hj).trans hpair.2
 
 end PencilSpec.Algorithm.TransposeExchange

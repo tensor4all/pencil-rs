@@ -892,19 +892,8 @@ theorem oblivious_between_3d_strided2d_offsets {Ls Ld : Layout 3} {r : Region 3}
         (Ls.stride 1) (Ld.stride 2) z y = betweenCopy (regionWalk Ls r) (regionWalk Ld r) p x) := by
   intro p
   have hbase := oblivious_between_3d_offsets hs hd hx hy hz
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro hs0 hd1
-    rw [hbase]; simp only [strided2dOffsets, hs0, hd1, Nat.mul_one, Prod.mk.injEq]; omega
-  · intro hd0 hs1
-    rw [hbase]; simp only [strided2dOffsets, hd0, hs1, Nat.mul_one, Prod.mk.injEq]; omega
-  · intro hs0 hd2
-    rw [hbase]; simp only [strided2dOffsets, hs0, hd2, Nat.mul_one, Prod.mk.injEq]; omega
-  · intro hd0 hs2
-    rw [hbase]; simp only [strided2dOffsets, hd0, hs2, Nat.mul_one, Prod.mk.injEq]; omega
-  · intro hs1 hd2
-    rw [hbase]; simp only [strided2dOffsets, hs1, hd2, Nat.mul_one]
-  · intro hs2 hd1
-    rw [hbase]; simp only [strided2dOffsets, hs2, hd1, Nat.mul_one, Prod.mk.injEq]; omega
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+    (intro h1 h2; rw [hbase]; simp only [strided2dOffsets, h1, h2, Nat.mul_one, Prod.mk.injEq]) <;> omega
 
 end Oblivious2D
 

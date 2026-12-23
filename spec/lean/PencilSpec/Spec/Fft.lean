@@ -149,7 +149,7 @@ private lemma exp_ofReal_mul_I_im (θ : ℝ) :
     Complex.I_re, Complex.I_im]
   ring
 
-private lemma sum_exp_two_pi_div (N : ℕ) (hN : 0 < N) (d : ℤ) :
+lemma sum_exp_two_pi_div (N : ℕ) (hN : 0 < N) (d : ℤ) :
     ∑ k ∈ Finset.range N,
         Complex.exp (((2 * Real.pi * (d : ℝ) * (k : ℝ) / (N : ℝ) : ℝ) : ℂ) * Complex.I) =
       if (N : ℤ) ∣ d then (N : ℂ) else 0 := by
@@ -745,6 +745,28 @@ private lemma r2r_kernel_dctIII_dctII (n j m : ℕ) (hn : 1 ≤ n) (hj : j < n) 
     have hiff : ((j : ℤ) - (m : ℤ) = 0) ↔ j = m := by omega
     simp only [hne2, hiff, ↓reduceIte, add_zero]
 
+private lemma r2r_kernel_iv_eval (n j m : ℕ) (hn : 1 ≤ n) (hj : j < n) (hm : m < n) :
+    (2 * ∑ k ∈ Finset.range n,
+        Real.cos (Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) =
+      if j = m then ((2 * n : ℕ) : ℝ) else 0) ∧
+    (2 * ∑ k ∈ Finset.range n,
+        Real.cos (Real.pi * (((j : ℤ) + (m : ℤ) + 1 : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) = 0) := by
+  have h1 := two_mul_sum_cos_half_small n (by omega) ((j : ℤ) - (m : ℤ)) (by omega) (by omega)
+  have h2 := two_mul_sum_cos_half_small n (by omega) ((j : ℤ) + (m : ℤ) + 1) (by omega) (by omega)
+  have hne2 : ((j : ℤ) + (m : ℤ) + 1) ≠ 0 := by omega
+  have hiff : ((j : ℤ) - (m : ℤ) = 0) ↔ j = m := by omega
+  simp only [hne2, hiff, ↓reduceIte] at h1 h2
+  exact ⟨h1, h2⟩
+
+private lemma r2r_iv_angle (n j m k : ℕ) :
+    (Real.pi * ((j : ℝ) + 1 / 2) * ((k : ℝ) + 1 / 2) / (n : ℝ) -
+      Real.pi * ((k : ℝ) + 1 / 2) * ((m : ℝ) + 1 / 2) / (n : ℝ) =
+        Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) ∧
+    (Real.pi * ((j : ℝ) + 1 / 2) * ((k : ℝ) + 1 / 2) / (n : ℝ) +
+      Real.pi * ((k : ℝ) + 1 / 2) * ((m : ℝ) + 1 / 2) / (n : ℝ) =
+        Real.pi * (((j : ℤ) + (m : ℤ) + 1 : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) := by
+  constructor <;> (push_cast; ring)
+
 private lemma r2r_kernel_dctIV (n j m : ℕ) (hn : 1 ≤ n) (hj : j < n) (hm : m < n) :
     ∑ k ∈ Finset.range n, r2rCoeff .dctIV n j k * r2rCoeff .dctIV n k m =
       if j = m then ((2 * n : ℕ) : ℝ) else 0 := by
@@ -756,25 +778,9 @@ private lemma r2r_kernel_dctIV (n j m : ℕ) (hn : 1 ≤ n) (hj : j < n) (hm : m
             Real.cos (Real.pi * (((j : ℤ) + (m : ℤ) + 1 : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) := by
     rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_add_distrib]
     refine Finset.sum_congr rfl fun k _ => ?_
-    simp only [r2rCoeff]
-    rw [two_cos_mul_cos]
-    have hsub :
-        Real.pi * ((j : ℝ) + 1 / 2) * ((k : ℝ) + 1 / 2) / (n : ℝ) -
-          Real.pi * ((k : ℝ) + 1 / 2) * ((m : ℝ) + 1 / 2) / (n : ℝ) =
-            Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ) := by
-      push_cast; ring
-    have hadd :
-        Real.pi * ((j : ℝ) + 1 / 2) * ((k : ℝ) + 1 / 2) / (n : ℝ) +
-          Real.pi * ((k : ℝ) + 1 / 2) * ((m : ℝ) + 1 / 2) / (n : ℝ) =
-            Real.pi * (((j : ℤ) + (m : ℤ) + 1 : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ) := by
-      push_cast; ring
-    rw [hsub, hadd]
-  rw [hsum,
-      two_mul_sum_cos_half_small n (by omega) ((j : ℤ) - (m : ℤ)) (by omega) (by omega),
-      two_mul_sum_cos_half_small n (by omega) ((j : ℤ) + (m : ℤ) + 1) (by omega) (by omega)]
-  have hne2 : ((j : ℤ) + (m : ℤ) + 1) ≠ 0 := by omega
-  have hiff : ((j : ℤ) - (m : ℤ) = 0) ↔ j = m := by omega
-  simp only [hne2, hiff, ↓reduceIte, add_zero]
+    simp only [r2rCoeff]; rw [two_cos_mul_cos, (r2r_iv_angle n j m k).1, (r2r_iv_angle n j m k).2]
+  obtain ⟨h1, h2⟩ := r2r_kernel_iv_eval n j m hn hj hm
+  rw [hsum, h1, h2, add_zero]
 
 private lemma r2r_kernel_dstIV (n j m : ℕ) (hn : 1 ≤ n) (hj : j < n) (hm : m < n) :
     ∑ k ∈ Finset.range n, r2rCoeff .dstIV n j k * r2rCoeff .dstIV n k m =
@@ -787,25 +793,9 @@ private lemma r2r_kernel_dstIV (n j m : ℕ) (hn : 1 ≤ n) (hj : j < n) (hm : m
             Real.cos (Real.pi * (((j : ℤ) + (m : ℤ) + 1 : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) := by
     rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_sub_distrib]
     refine Finset.sum_congr rfl fun k _ => ?_
-    simp only [r2rCoeff]
-    rw [two_sin_mul_sin]
-    have hsub :
-        Real.pi * ((j : ℝ) + 1 / 2) * ((k : ℝ) + 1 / 2) / (n : ℝ) -
-          Real.pi * ((k : ℝ) + 1 / 2) * ((m : ℝ) + 1 / 2) / (n : ℝ) =
-            Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ) := by
-      push_cast; ring
-    have hadd :
-        Real.pi * ((j : ℝ) + 1 / 2) * ((k : ℝ) + 1 / 2) / (n : ℝ) +
-          Real.pi * ((k : ℝ) + 1 / 2) * ((m : ℝ) + 1 / 2) / (n : ℝ) =
-            Real.pi * (((j : ℤ) + (m : ℤ) + 1 : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ) := by
-      push_cast; ring
-    rw [hsub, hadd]
-  rw [hsum,
-      two_mul_sum_cos_half_small n (by omega) ((j : ℤ) - (m : ℤ)) (by omega) (by omega),
-      two_mul_sum_cos_half_small n (by omega) ((j : ℤ) + (m : ℤ) + 1) (by omega) (by omega)]
-  have hne2 : ((j : ℤ) + (m : ℤ) + 1) ≠ 0 := by omega
-  have hiff : ((j : ℤ) - (m : ℤ) = 0) ↔ j = m := by omega
-  simp only [hne2, hiff, ↓reduceIte, sub_zero]
+    simp only [r2rCoeff]; rw [two_sin_mul_sin, (r2r_iv_angle n j m k).1, (r2r_iv_angle n j m k).2]
+  obtain ⟨h1, h2⟩ := r2r_kernel_iv_eval n j m hn hj hm
+  rw [hsum, h1, h2, sub_zero]
 
 private lemma r2r_kernel_dstII_dstIII (n j m : ℕ) (hn : 1 ≤ n) (hj : j < n) (hm : m < n) :
     ∑ k ∈ Finset.range n, r2rCoeff .dstII n j k * r2rCoeff .dstIII n k m =

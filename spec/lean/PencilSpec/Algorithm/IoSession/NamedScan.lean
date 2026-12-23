@@ -313,60 +313,6 @@ private theorem checkRecord_some_namedValid (f : Fields) (headerFramed : Bool)
     hwidth, hproductSpec, hproductLe, hproductPayload]
   exact hDimsAppend
 
-private theorem named_contract_invalid (kind : CatalogKind)
-    (hkind : kind = .namedMpiPath ∨ kind = .namedMpiSession)
-    (headerFramed nameValid : Bool) (seen : List Bytes) (name : Bytes)
-    (global extra : List ℕ) (metadata payload code width : ℕ) (committed : Bool)
-    (hvalid : namedCatalogRecordValid wordMax headerFramed nameValid seen name global extra
-      metadata payload code width committed = false) :
-    NamedCatalogRecordContract kind wordMax headerFramed nameValid seen name global extra
-      metadata payload code width committed .invalidTail := by
-  rcases hkind with hkind | hkind <;> subst kind <;>
-    simp [NamedCatalogRecordContract, CatalogScalarContract, hvalid]
-
-private theorem named_contract_unknown (kind : CatalogKind)
-    (hkind : kind = .namedMpiPath ∨ kind = .namedMpiSession)
-    (headerFramed nameValid : Bool) (seen : List Bytes) (name : Bytes)
-    (global extra : List ℕ) (metadata payload code width : ℕ) (committed : Bool)
-    (hstatus : scalarStatusImpl .namedMpi code width = .unknown) :
-    NamedCatalogRecordContract kind wordMax headerFramed nameValid seen name global extra
-      metadata payload code width committed .invalidTail := by
-  have hspec : PublicScalarCodes .namedMpi code width = .unknown := by
-    rw [← scalarStatus_refines_spec]
-    exact hstatus
-  rcases hkind with hkind | hkind <;> subst kind <;>
-    simp [NamedCatalogRecordContract, CatalogScalarContract, CatalogKind.format, hspec]
-
-private theorem named_contract_supported (kind : CatalogKind)
-    (hkind : kind = .namedMpiPath ∨ kind = .namedMpiSession)
-    (headerFramed nameValid : Bool) (seen : List Bytes) (name : Bytes)
-    (global extra : List ℕ) (metadata payload code width : ℕ) (committed : Bool)
-    (hvalid : namedCatalogRecordValid wordMax headerFramed nameValid seen name global extra
-      metadata payload code width committed = true)
-    (hstatus : scalarStatusImpl .namedMpi code width = .supported) :
-    NamedCatalogRecordContract kind wordMax headerFramed nameValid seen name global extra
-      metadata payload code width committed .accept := by
-  have hspec : PublicScalarCodes .namedMpi code width = .supported := by
-    rw [← scalarStatus_refines_spec]
-    exact hstatus
-  rcases hkind with hkind | hkind <;> subst kind <;>
-    simp [NamedCatalogRecordContract, CatalogScalarContract, CatalogKind.format, hvalid, hspec]
-
-private theorem named_contract_retired (kind : CatalogKind)
-    (hkind : kind = .namedMpiPath ∨ kind = .namedMpiSession)
-    (headerFramed nameValid : Bool) (seen : List Bytes) (name : Bytes)
-    (global extra : List ℕ) (metadata payload code width : ℕ) (committed : Bool)
-    (hvalid : namedCatalogRecordValid wordMax headerFramed nameValid seen name global extra
-      metadata payload code width committed = true)
-    (hstatus : scalarStatusImpl .namedMpi code width = .retired) :
-    NamedCatalogRecordContract kind wordMax headerFramed nameValid seen name global extra
-      metadata payload code width committed .unsupportedScalar := by
-  have hspec : PublicScalarCodes .namedMpi code width = .retired := by
-    rw [← scalarStatus_refines_spec]
-    exact hstatus
-  rcases hkind with hkind | hkind <;> subst kind <;>
-    simp [NamedCatalogRecordContract, CatalogScalarContract, CatalogKind.format, hvalid, hspec]
-
 private theorem validHeader_has_room {size p : ℕ} {a : Candidate}
     (h : validHeader size p a) : 72 ≤ size - p := by
   obtain ⟨_, _, _, _, _, hfits, _, htotal⟩ := h
@@ -385,123 +331,75 @@ theorem inspect_refines_namedCatalogRecordContract (kind : CatalogKind)
         (c.atOffset p).fields.typ (c.atOffset p).fields.width (c.atOffset p).committed o := by
   rcases hread with ⟨hheaderRead, hbodyRead, hmarkerRead⟩
   generalize ha : c.atOffset p = a at *
-  unfold inspect
-  rw [ha]
-  dsimp only
-  by_cases hshort : c.size - p < 72
-  · have hnot : ¬ validHeader c.size p a := by
-      intro hvalid
-      have hroom := validHeader_has_room hvalid
-      omega
-    have hframeFalse : decide (validHeader c.size p a) = false := by
-      cases hdec : decide (validHeader c.size p a) <;> simp_all
-    have hrecord : namedCatalogRecordValid wordMax (decide (validHeader c.size p a))
+  have hInv : namedCatalogRecordValid wordMax (decide (validHeader c.size p a))
+      (validName a.fields.name) seen a.fields.name a.fields.global a.fields.extra a.metadataLen
+      a.payload a.fields.typ a.fields.width a.committed = false →
+      NamedCatalogRecordContract kind wordMax (decide (validHeader c.size p a))
         (validName a.fields.name) seen a.fields.name a.fields.global a.fields.extra a.metadataLen
-        a.payload a.fields.typ a.fields.width a.committed = false := by
-      simp [namedCatalogRecordValid, hframeFalse]
-    refine ⟨.invalidTail, ?_, named_contract_invalid kind hkind
-      (decide (validHeader c.size p a)) (validName a.fields.name) seen a.fields.name
-      a.fields.global a.fields.extra a.metadataLen a.payload a.fields.typ a.fields.width
-      a.committed hrecord⟩
-    simp [hshort, Decision.toCatalogScalarOutcome]
+        a.payload a.fields.typ a.fields.width a.committed .invalidTail := by
+    intro hv; rcases hkind with rfl | rfl <;> simp [NamedCatalogRecordContract, CatalogScalarContract, hv]
+  unfold inspect; rw [ha]; dsimp only
+  by_cases hshort : c.size - p < 72
+  · have hnot : ¬ validHeader c.size p a := fun hv => by have := validHeader_has_room hv; omega
+    exact ⟨.invalidTail, by simp [hshort, Decision.toCatalogScalarOutcome],
+      hInv (by simp [namedCatalogRecordValid, hnot])⟩
   · by_cases hvalid : validHeader c.size p a
     · have hframeTrue : decide (validHeader c.size p a) = true := decide_eq_true_eq.mpr hvalid
       by_cases hdup : a.fields.name ∈ seen
-      · have hrecord : namedCatalogRecordValid wordMax (decide (validHeader c.size p a))
-            (validName a.fields.name) seen a.fields.name a.fields.global a.fields.extra
-            a.metadataLen a.payload a.fields.typ a.fields.width a.committed = false := by
-          simp [namedCatalogRecordValid, hframeTrue, hdup]
-        refine ⟨.invalidTail, ?_, named_contract_invalid kind hkind
-          (decide (validHeader c.size p a)) (validName a.fields.name) seen a.fields.name
-          a.fields.global a.fields.extra a.metadataLen a.payload a.fields.typ a.fields.width
-          a.committed hrecord⟩
-        simp [hshort, hheaderRead, hvalid, hbodyRead, hdup, Decision.toCatalogScalarOutcome]
+      · exact ⟨.invalidTail,
+          by simp [hshort, hheaderRead, hvalid, hbodyRead, hdup, Decision.toCatalogScalarOutcome],
+          hInv (by simp [namedCatalogRecordValid, hframeTrue, hdup])⟩
       · cases hcheck : checkRecord a.fields a.metadataLen (some a.payload) with
         | none =>
-          have hcontract : NamedCatalogRecordContract kind wordMax
-              (decide (validHeader c.size p a)) (validName a.fields.name) seen a.fields.name
-              a.fields.global a.fields.extra a.metadataLen a.payload a.fields.typ a.fields.width
-              a.committed .invalidTail := by
-            have hbad := checkRecord_none_invalid_or_unknown a.fields
-              (decide (validHeader c.size p a)) seen a.metadataLen a.payload a.committed hcheck
-            rcases hbad with hbad | hunknown
-            · exact named_contract_invalid kind hkind (decide (validHeader c.size p a))
-                (validName a.fields.name) seen a.fields.name a.fields.global a.fields.extra
-                a.metadataLen a.payload a.fields.typ a.fields.width a.committed hbad
-            · exact named_contract_unknown kind hkind (decide (validHeader c.size p a))
-                (validName a.fields.name) seen a.fields.name a.fields.global a.fields.extra
-                a.metadataLen a.payload a.fields.typ a.fields.width a.committed hunknown
-          refine ⟨.invalidTail, ?_, hcontract⟩
-          simp [hshort, hheaderRead, hvalid, hbodyRead, hdup, Decision.toCatalogScalarOutcome]
+          refine ⟨.invalidTail,
+            by simp [hshort, hheaderRead, hvalid, hbodyRead, hdup, Decision.toCatalogScalarOutcome], ?_⟩
+          rcases checkRecord_none_invalid_or_unknown a.fields (decide (validHeader c.size p a))
+              seen a.metadataLen a.payload a.committed hcheck with hbad | hunknown
+          · exact hInv hbad
+          · have hspec : PublicScalarCodes .namedMpi a.fields.typ a.fields.width = .unknown :=
+              (scalarStatus_refines_spec .namedMpi _ _).symm.trans hunknown
+            rcases hkind with rfl | rfl <;>
+              simp [NamedCatalogRecordContract, CatalogScalarContract, CatalogKind.format, hspec]
         | some pair =>
           obtain ⟨bytes, supported⟩ := pair
           cases hcommit : a.committed with
           | false =>
-            have hrecord : namedCatalogRecordValid wordMax (decide (validHeader c.size p a))
-                (validName a.fields.name) seen a.fields.name a.fields.global a.fields.extra
-                a.metadataLen a.payload a.fields.typ a.fields.width a.committed = false := by
-              simp [namedCatalogRecordValid, hframeTrue, hcommit]
-            have hrecordFalse : namedCatalogRecordValid wordMax (decide (validHeader c.size p a))
-                (validName a.fields.name) seen a.fields.name a.fields.global a.fields.extra
-                a.metadataLen a.payload a.fields.typ a.fields.width false = false := by
-              simpa [hcommit] using hrecord
-            refine ⟨.invalidTail, ?_, named_contract_invalid kind hkind
-              (decide (validHeader c.size p a)) (validName a.fields.name) seen a.fields.name
-              a.fields.global a.fields.extra a.metadataLen a.payload a.fields.typ a.fields.width
-              false hrecordFalse⟩
-            simp [hshort, hheaderRead, hvalid, hbodyRead, hdup, hmarkerRead,
-              Decision.toCatalogScalarOutcome]
+            exact ⟨.invalidTail,
+              by simp [hshort, hheaderRead, hvalid, hbodyRead, hdup, hmarkerRead,
+                Decision.toCatalogScalarOutcome],
+              by simpa [hcommit] using hInv (by simp [namedCatalogRecordValid, hframeTrue, hcommit])⟩
           | true =>
-            have hrecord : namedCatalogRecordValid wordMax (decide (validHeader c.size p a))
-                (validName a.fields.name) seen a.fields.name a.fields.global a.fields.extra
-                a.metadataLen a.payload a.fields.typ a.fields.width true = true := by
+            have hrecord := by
               simpa [hcommit] using checkRecord_some_namedValid a.fields
                 (decide (validHeader c.size p a)) seen a.metadataLen a.payload bytes supported
                 a.committed hframeTrue hcommit hdup hcheck
             obtain ⟨_, _, _, _, _, ⟨_, _, _, _, _, hknown, hsupported⟩⟩ :=
               checkRecord_some_facts a.fields a.metadataLen a.payload bytes supported hcheck
+            have hstatus_spec : ∀ st, scalarStatusImpl .namedMpi a.fields.typ a.fields.width = st →
+                PublicScalarCodes .namedMpi a.fields.typ a.fields.width = st :=
+              fun st hs => (scalarStatus_refines_spec .namedMpi _ _).symm.trans hs
             cases hs : supported with
             | true =>
-              have hbool : (scalarStatusImpl .namedMpi a.fields.typ a.fields.width == .supported) = true := by
-                rw [← hsupported]
-                exact hs
-              have hstatus : scalarStatusImpl .namedMpi a.fields.typ a.fields.width = .supported := by
-                cases hstatus : scalarStatusImpl .namedMpi a.fields.typ a.fields.width with
-                | supported => rfl
-                | retired => simp [hstatus] at hbool
-                | unknown => simp [hstatus] at hbool
-              refine ⟨.accept, ?_, named_contract_supported kind hkind
-                (decide (validHeader c.size p a)) (validName a.fields.name) seen a.fields.name
-                a.fields.global a.fields.extra a.metadataLen a.payload a.fields.typ a.fields.width
-                true hrecord hstatus⟩
-              simp [hshort, hheaderRead, hvalid, hbodyRead, hdup, hmarkerRead,
-                Decision.toCatalogScalarOutcome]
+              have hst : PublicScalarCodes .namedMpi a.fields.typ a.fields.width = .supported :=
+                hstatus_spec _ (by cases h : scalarStatusImpl .namedMpi a.fields.typ a.fields.width <;>
+                  simp_all)
+              refine ⟨.accept, by simp [hshort, hheaderRead, hvalid, hbodyRead, hdup, hmarkerRead,
+                Decision.toCatalogScalarOutcome], ?_⟩
+              rcases hkind with rfl | rfl <;>
+                simp [NamedCatalogRecordContract, CatalogScalarContract, CatalogKind.format,
+                  hrecord, hst]
             | false =>
-              have hbool : (scalarStatusImpl .namedMpi a.fields.typ a.fields.width == .supported) = false := by
-                rw [← hsupported]
-                exact hs
-              have hstatus : scalarStatusImpl .namedMpi a.fields.typ a.fields.width = .retired := by
-                cases hstatus : scalarStatusImpl .namedMpi a.fields.typ a.fields.width with
-                | supported => simp [hstatus] at hbool
-                | retired => rfl
-                | unknown => exact False.elim (hknown (by simp [hstatus]))
-              refine ⟨.unsupportedScalar, ?_, named_contract_retired kind hkind
-                (decide (validHeader c.size p a)) (validName a.fields.name) seen a.fields.name
-                a.fields.global a.fields.extra a.metadataLen a.payload a.fields.typ a.fields.width
-                true hrecord hstatus⟩
-              simp [hshort, hheaderRead, hvalid, hbodyRead, hdup, hmarkerRead,
-                Decision.toCatalogScalarOutcome]
-    · have hframeFalse : decide (validHeader c.size p a) = false := by
-        cases hdec : decide (validHeader c.size p a) <;> simp_all
-      have hrecord : namedCatalogRecordValid wordMax (decide (validHeader c.size p a))
-          (validName a.fields.name) seen a.fields.name a.fields.global a.fields.extra a.metadataLen
-          a.payload a.fields.typ a.fields.width a.committed = false := by
-        simp [namedCatalogRecordValid, hframeFalse]
-      refine ⟨.invalidTail, ?_, named_contract_invalid kind hkind
-        (decide (validHeader c.size p a)) (validName a.fields.name) seen a.fields.name
-        a.fields.global a.fields.extra a.metadataLen a.payload a.fields.typ a.fields.width
-        a.committed hrecord⟩
-      simp [hshort, hheaderRead, hvalid, Decision.toCatalogScalarOutcome]
+              have hst : PublicScalarCodes .namedMpi a.fields.typ a.fields.width = .retired :=
+                hstatus_spec _ (by cases h : scalarStatusImpl .namedMpi a.fields.typ a.fields.width <;>
+                  simp_all)
+              refine ⟨.unsupportedScalar, by simp [hshort, hheaderRead, hvalid, hbodyRead, hdup,
+                hmarkerRead, Decision.toCatalogScalarOutcome], ?_⟩
+              rcases hkind with rfl | rfl <;>
+                simp [NamedCatalogRecordContract, CatalogScalarContract, CatalogKind.format,
+                  hrecord, hst]
+    · exact ⟨.invalidTail,
+        by simp [hshort, hheaderRead, hvalid, Decision.toCatalogScalarOutcome],
+        hInv (by simp [namedCatalogRecordValid, hvalid])⟩
 
 def scan (c : Container) : ℕ → ℕ → List Bytes → Except ScanStatus (List Record × ℕ)
   | 0, p, _ => if p < c.size then .error .recordLimit else .ok ([], p)

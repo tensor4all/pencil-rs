@@ -657,85 +657,48 @@ theorem p2p_flagPass_refines_p2pExecutionPreflight {k : Nat} [NeZero k]
   classical
   unfold PencilSpec.Spec.Collectives.P2pExecutionPreflightContract
   dsimp only
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
-  · intro hheader r
-    simp [p2pFlagPassOutcome, hheader]
-  · intro hheader hready r
-    have hreadyNot : ¬ CollectiveAllValid Finset.univ descReady true := by
-      intro hall
-      exact Bool.noConfusion (hready.mpr (hall.mp rfl))
-    simp [p2pFlagPassOutcome, hheader, hreadyNot]
-  · intro hheader hready hdesc r
-    simp [p2pFlagPassOutcome, hheader, hready, hdesc]
+  refine ⟨fun hheader r => by simp [p2pFlagPassOutcome, hheader],
+    fun hheader hready r => by
+      have hreadyNot : ¬ CollectiveAllValid Finset.univ descReady true :=
+        fun hall => Bool.noConfusion (hready.mpr (hall.mp rfl))
+      simp [p2pFlagPassOutcome, hheader, hreadyNot],
+    fun hheader hready hdesc r => by simp [p2pFlagPassOutcome, hheader, hready, hdesc], ?_, ?_⟩
   · intro hheader hready hdesc hlocal
-    have hflag := flagPass_false_of_collectiveAllValid_false
-      (fun s => (localRes s).isOk) hlocal
-    change PencilSpec.Spec.Collectives.AsymmetricPreflightContract peerError localRes
-      (p2pFlagPassOutcome mismatchError preparationError localReserveError peerError
-        header descReady desc localRes reserved)
+    have hflag := flagPass_false_of_collectiveAllValid_false (fun s => (localRes s).isOk) hlocal
+    change PencilSpec.Spec.Collectives.AsymmetricPreflightContract peerError localRes _
     rw [show p2pFlagPassOutcome mismatchError preparationError localReserveError peerError
         header descReady desc localRes reserved =
-        (fun r => agreePreflightWithPeer Finset.univ peerError localRes r) by
-          funext r
-          simp [p2pFlagPassOutcome, hheader, hready, hdesc, hflag]]
+        agreePreflightWithPeer Finset.univ peerError localRes by
+      funext r; simp [p2pFlagPassOutcome, hheader, hready, hdesc, hflag]]
     exact PencilSpec.Spec.Collectives.agreePreflightWithPeer_satisfies_contract peerError localRes
   · intro hheader hready hdesc hlocal
-    have hflag : flagPass (Finset.univ_nonempty (α := Fin k))
-        (fun s => (localRes s).isOk) = true :=
-      (flagPass_eq_collectiveAllValid (fun s => (localRes s).isOk)).mpr hlocal
+    have hflag := (flagPass_eq_collectiveAllValid (fun s => (localRes s).isOk)).mpr hlocal
     let stage4 := p2pReservationResult localReserveError localRes reserved
-    have hstageOk : ∀ s, (stage4 s).isOk = ((localRes s).isOk && reserved s) := by
-      intro s
+    have hflags : (fun s => (localRes s).isOk && reserved s) = (fun s => (stage4 s).isOk) := by
+      funext s
       cases hres : localRes s <;> cases hreserved : reserved s <;>
         simp [stage4, p2pReservationResult, hres, hreserved, Except.isOk, Except.toBool]
-    have hstageAgreement :
-        (fun r => if flagPass (Finset.univ_nonempty (α := Fin k))
-            (fun s => (localRes s).isOk && reserved s) then stage4 r
-          else match stage4 r with
-            | .error e => .error e
-            | .ok _ => .error peerError) =
-          (fun r => agreePreflightWithPeer Finset.univ peerError stage4 r) := by
-      funext r
-      have hflags : (fun s => (localRes s).isOk && reserved s) =
-          (fun s => (stage4 s).isOk) := by
-        funext s
-        exact (hstageOk s).symm
-      rw [hflags]
-      unfold agreePreflightWithPeer
-      cases hpass : flagPass (Finset.univ_nonempty (α := Fin k))
-          (fun s => (stage4 s).isOk) with
-      | true =>
-        have hvalid := (flagPass_eq_collectiveAllValid (fun s => (stage4 s).isOk)).mp hpass
-        have hall : ∀ s, (stage4 s).isOk = true :=
-          fun s => hvalid.mp rfl s (Finset.mem_univ s)
-        simp [hall]
-      | false =>
-        have hnot : ¬ ∀ s, (stage4 s).isOk = true := by
-          intro hall
-          have hvalid : CollectiveAllValid Finset.univ (fun s => (stage4 s).isOk) true := by
-            constructor
-            · intro _ t _
-              exact hall t
-            · intro _
-              rfl
-          have htrue := (flagPass_eq_collectiveAllValid (fun s => (stage4 s).isOk)).mpr hvalid
-          rw [hpass] at htrue
-          cases htrue
-        simp [hnot]
-        rfl
-    change PencilSpec.Spec.Collectives.AsymmetricPreflightContract peerError stage4
-      (p2pFlagPassOutcome mismatchError preparationError localReserveError peerError
-        header descReady desc localRes reserved)
+    change PencilSpec.Spec.Collectives.AsymmetricPreflightContract peerError stage4 _
     rw [show p2pFlagPassOutcome mismatchError preparationError localReserveError peerError
         header descReady desc localRes reserved =
-        (fun r => if flagPass (Finset.univ_nonempty (α := Fin k))
-            (fun s => (localRes s).isOk && reserved s) then stage4 r
-          else match stage4 r with
-            | .error e => .error e
-            | .ok _ => .error peerError) by
-          funext r
-          simp [p2pFlagPassOutcome, hheader, hready, hdesc, hflag, stage4]]
-    rw [hstageAgreement]
+        agreePreflightWithPeer Finset.univ peerError stage4 by
+      funext r
+      simp only [p2pFlagPassOutcome, hheader, hready, hdesc, hflag, ↓reduceIte, stage4, hflags,
+        agreePreflightWithPeer]
+      cases hpass : flagPass (Finset.univ_nonempty (α := Fin k)) (fun s => (stage4 s).isOk) with
+      | true =>
+        have hall : ∀ s, (stage4 s).isOk = true := fun s =>
+          ((flagPass_eq_collectiveAllValid (fun s => (stage4 s).isOk)).mp hpass).mp rfl
+            s (Finset.mem_univ s)
+        simp [stage4] at hall ⊢
+        simp [hall]
+      | false =>
+        have hnot : ¬ ∀ s, (stage4 s).isOk = true := fun hall => by
+          have htrue := (flagPass_eq_collectiveAllValid (fun s => (stage4 s).isOk)).mpr
+            ⟨fun _ t _ => hall t, fun _ => rfl⟩
+          rw [hpass] at htrue; cases htrue
+        dsimp only [stage4] at hnot
+        simp [hnot]; rfl]
     exact PencilSpec.Spec.Collectives.agreePreflightWithPeer_satisfies_contract peerError stage4
 
 def pairedChunks (H : R.Nonempty) {n : ℕ} (word : ι → Fin n → ℕ) : Prop :=
