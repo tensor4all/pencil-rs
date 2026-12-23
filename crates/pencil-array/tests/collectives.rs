@@ -714,16 +714,21 @@ fn run_mapped_reduction_tests<C: CommunicatorCollectives>(
             let cart = topology.communicator();
             let v = arr.view();
             let want = to_bits(expected);
-            let many_ok = (1..=5).all(|arity| {
+            // Execute every collective unconditionally on all ranks (no short-circuiting).
+            let s_global = to_bits(global_sum(&v).unwrap());
+            let s_by = to_bits(sum_by(&v, |x| *x).unwrap());
+            let s_zip = to_bits(pencil_array::zip_sum_by(&v, &v, |x, _| *x).unwrap());
+            let mut many_ok = true;
+            for arity in 1..=5 {
                 let views: Vec<_> = (0..arity).map(|_| arr.view()).collect();
-                to_bits(sum_many_by(cart, &views, |xs| *xs[0]).unwrap()) == want
-            });
+                many_ok &= to_bits(sum_many_by(cart, &views, |xs| *xs[0]).unwrap()) == want;
+            }
             let s_local = SupportedScalar::local_sum(arr.as_slice()).unwrap();
             check_all(
                 communicator,
-                to_bits(global_sum(&v).unwrap()) == want
-                    && to_bits(sum_by(&v, |x| *x).unwrap()) == want
-                    && to_bits(pencil_array::zip_sum_by(&v, &v, |x, _| *x).unwrap()) == want
+                s_global == want
+                    && s_by == want
+                    && s_zip == want
                     && many_ok
                     && (rank != 0 || to_bits(s_local) == want),
             );

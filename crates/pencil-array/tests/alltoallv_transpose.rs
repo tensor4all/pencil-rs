@@ -337,26 +337,45 @@ where
 }
 
 fn check_forward_reverse_forward<P, T, const N: usize, const M: usize>(
-    forward: &P,
-    reverse: &P,
+    (forward, reverse): (&P, &P),
     array: &mut ManyPencilArray<T, N, M>,
-    workspace: &mut AllToAllvTransposeWorkspace<T>,
-    source_pencil: &Pencil<N, M>,
-    destination_pencil: &Pencil<N, M>,
+    (fwd_ws, rev_ws): (
+        &mut AllToAllvTransposeWorkspace<T>,
+        &mut AllToAllvTransposeWorkspace<T>,
+    ),
+    (source_pencil, destination_pencil): (&Pencil<N, M>, &Pencil<N, M>),
     (source_before, destination_expected): (&[T], &[T]),
 ) where
     P: TransposePlanExt<N, M>,
     T: Equivalence + Copy + PartialEq + Debug,
 {
-    for (plan, pencil, payload) in [
-        (forward, destination_pencil, destination_expected),
-        (reverse, source_pencil, source_before),
-        (forward, destination_pencil, destination_expected),
-    ] {
-        plan.exec_in_place(array, workspace).unwrap();
-        assert!(array.active_pencil().unwrap().same_layout(pencil));
-        assert_eq!(array.active_view().unwrap().as_slice(), payload);
-    }
+    forward.exec_in_place(array, fwd_ws).unwrap();
+    assert!(
+        array
+            .active_pencil()
+            .unwrap()
+            .same_layout(destination_pencil)
+    );
+    assert_eq!(
+        array.active_view().unwrap().as_slice(),
+        destination_expected
+    );
+
+    reverse.exec_in_place(array, rev_ws).unwrap();
+    assert!(array.active_pencil().unwrap().same_layout(source_pencil));
+    assert_eq!(array.active_view().unwrap().as_slice(), source_before);
+
+    forward.exec_in_place(array, fwd_ws).unwrap();
+    assert!(
+        array
+            .active_pencil()
+            .unwrap()
+            .same_layout(destination_pencil)
+    );
+    assert_eq!(
+        array.active_view().unwrap().as_slice(),
+        destination_expected
+    );
 }
 
 fn check_plan_in_place_and_roundtrip<P, T, const N: usize, const M: usize>(
@@ -383,18 +402,17 @@ fn check_plan_in_place_and_roundtrip<P, T, const N: usize, const M: usize>(
         source,
         tail_fill,
     );
-    let mut in_place_ws = max_workspace(fwd_req, rev_req, ws_fill);
+    // Use each direction's exact minimum workspace (preserving empty send/recv buffers).
+    let mut fwd_ws = workspace_from(fwd_req, ws_fill);
+    let mut rev_ws = workspace_from(rev_req, ws_fill);
     check_forward_reverse_forward(
-        forward,
-        &reverse,
+        (forward, &reverse),
         &mut in_place,
-        &mut in_place_ws,
-        source_pencil.as_ref(),
-        destination_pencil.as_ref(),
+        (&mut fwd_ws, &mut rev_ws),
+        (source_pencil.as_ref(), destination_pencil.as_ref()),
         (source_before, destination.as_slice()),
     );
 
-    let mut rev_ws = max_workspace(fwd_req, rev_req, ws_fill);
     let mut roundtrip =
         PencilArray::from_elem(Arc::clone(source_pencil), extra.clone(), ws_fill).unwrap();
     reverse
@@ -1218,8 +1236,19 @@ fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<Mpi
     };
     assert_eq!(type_res.is_ok(), size == 1);
 
-    // Direction mismatch on rank 0, then recover on the same array and workspace.
-    let mut dir_arr = make_array();
+    // Direction mismatch on rank 0 (with a valid reverse-direction active layout on rank 0),
+    // then recover on the same workspace and non-rank-0 array.
+    let mut dir_arr = if rank == 0 {
+        many_2d_with_value(
+            Arc::clone(&source_pencil),
+            Arc::clone(&destination_pencil),
+            1,
+            extra.clone(),
+            705_u64,
+        )
+    } else {
+        make_array()
+    };
     let dir_before = dir_arr.active_view().unwrap().as_slice().to_vec();
     let mut dir_ws = max_workspace(req, rev_req, u64::MAX);
     let dir_ws_before = format!("{dir_ws:?}");
@@ -1228,23 +1257,35 @@ fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<Mpi
     } else {
         plan.exec_in_place(&mut dir_arr, &mut dir_ws)
     };
-    assert!(dir_res.is_err());
-    assert!(
-        dir_arr
-            .active_pencil()
-            .unwrap()
-            .same_layout(source_pencil.as_ref())
-    );
-    assert_eq!(
-        dir_arr.active_view().unwrap().as_slice(),
-        dir_before.as_slice()
-    );
-    assert_eq!(format!("{dir_ws:?}"), dir_ws_before);
-    plan.exec_in_place(&mut dir_arr, &mut dir_ws).unwrap();
-    assert_eq!(
-        dir_arr.active_view().unwrap().as_slice(),
-        expected.as_slice()
-    );
+    if size == 1 {
+        assert!(dir_res.is_ok());
+    } else {
+        assert!(dir_res.is_err());
+        let expected_layout = if rank == 0 {
+            destination_pencil.as_ref()
+        } else {
+            source_pencil.as_ref()
+        };
+        assert!(
+            dir_arr
+                .active_pencil()
+                .unwrap()
+                .same_layout(expected_layout)
+        );
+        assert_eq!(
+            dir_arr.active_view().unwrap().as_slice(),
+            dir_before.as_slice()
+        );
+        assert_eq!(format!("{dir_ws:?}"), dir_ws_before);
+        if rank == 0 {
+            dir_arr = make_array();
+        }
+        plan.exec_in_place(&mut dir_arr, &mut dir_ws).unwrap();
+        assert_eq!(
+            dir_arr.active_view().unwrap().as_slice(),
+            expected.as_slice()
+        );
+    }
 
     // Operation code isolation against every other plan/method entry point.
     let check_mixed_op =
@@ -1256,8 +1297,18 @@ fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<Mpi
                 rank0()
             } else {
                 let mut arr = make_array();
+                let before = arr.active_view().unwrap().as_slice().to_vec();
                 let mut ws = full_ws();
-                plan.exec_in_place(&mut arr, &mut ws)
+                let res = plan.exec_in_place(&mut arr, &mut ws);
+                if size > 1 {
+                    assert!(
+                        arr.active_pencil()
+                            .unwrap()
+                            .same_layout(source_pencil.as_ref())
+                    );
+                    assert_eq!(arr.active_view().unwrap().as_slice(), before.as_slice());
+                }
+                res
             };
             assert_eq!(res.is_ok(), size == 1);
         };
@@ -1269,13 +1320,23 @@ fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<Mpi
         let mut dst =
             PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 706_u64)
                 .unwrap();
+        let before = dst.as_slice().to_vec();
         let mut ws = workspace_for(&all_plan, &extra, 0_u64);
-        all_plan.execute_views(source.view(), dst.view_mut(), &mut ws)
+        let res = all_plan.execute_views(source.view(), dst.view_mut(), &mut ws);
+        if size > 1 {
+            assert_eq!(dst.as_slice(), before.as_slice());
+        }
+        res
     });
     check_mixed_op(!P::IS_P2P, &mut || {
         let mut arr = make_array();
+        let before = arr.active_view().unwrap().as_slice().to_vec();
         let mut ws = workspace_for(&all_plan, &extra, 0_u64);
-        all_plan.execute_in_place(&mut arr, &mut ws)
+        let res = all_plan.execute_in_place(&mut arr, &mut ws);
+        if size > 1 {
+            assert_eq!(arr.active_view().unwrap().as_slice(), before.as_slice());
+        }
+        res
     });
     check_mixed_op(false, &mut || {
         PointToPointTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
@@ -1285,13 +1346,23 @@ fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<Mpi
         let mut dst =
             PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 707_u64)
                 .unwrap();
+        let before = dst.as_slice().to_vec();
         let mut ws = workspace_for(&p2p_plan, &extra, 0_u64);
-        p2p_plan.execute_views(source.view(), dst.view_mut(), &mut ws)
+        let res = p2p_plan.execute_views(source.view(), dst.view_mut(), &mut ws);
+        if size > 1 {
+            assert_eq!(dst.as_slice(), before.as_slice());
+        }
+        res
     });
     check_mixed_op(P::IS_P2P, &mut || {
         let mut arr = make_array();
+        let before = arr.active_view().unwrap().as_slice().to_vec();
         let mut ws = workspace_for(&p2p_plan, &extra, 0_u64);
-        p2p_plan.execute_in_place(&mut arr, &mut ws)
+        let res = p2p_plan.execute_in_place(&mut arr, &mut ws);
+        if size > 1 {
+            assert_eq!(arr.active_view().unwrap().as_slice(), before.as_slice());
+        }
+        res
     });
 
     // Zero extra elements complete the collective and commit the layout.

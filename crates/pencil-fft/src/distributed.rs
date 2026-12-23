@@ -8,6 +8,7 @@ use std::{
 };
 
 use mpi::{
+    Count,
     collective::{CommunicatorCollectives, SystemOperation},
     datatype::Equivalence,
 };
@@ -823,7 +824,7 @@ fn collective_descriptor<C: CommunicatorCollectives>(
 ) -> Result<Vec<u64>, FftError> {
     let ready = matches!(
         (descriptor.as_deref(), expected_len),
-        (Some(words), Some(len)) if words.len() == len
+        (Some(words), Some(len)) if words.len() == len && Count::try_from(len).is_ok()
     );
     if !collective_valid(comm, ready) {
         return Err(FftError::PreparationFailed);
