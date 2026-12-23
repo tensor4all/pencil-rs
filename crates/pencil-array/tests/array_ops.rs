@@ -8,13 +8,18 @@ fn array<T: Clone>(p: &Arc<Pencil<2, 1>>, dims: &[usize], value: T) -> PencilArr
 }
 
 fn pointwise(p: &Arc<Pencil<2, 1>>) {
+    let n = p.local_len();
     let mut a = array(p, &[1, 3], 0i64);
     let mut b = array(p, &[2, 1], 0i64);
-    for (i, v) in a.as_mut_slice().iter_mut().enumerate() {
-        *v = i as i64;
+    for e1 in 0..3 {
+        for k in 0..n {
+            a.as_mut_slice()[e1 * n + k] = (e1 * 2 * n + k) as i64;
+        }
     }
-    for (i, v) in b.as_mut_slice().iter_mut().enumerate() {
-        *v = 100 + i as i64;
+    for e0 in 0..2 {
+        for k in 0..n {
+            b.as_mut_slice()[e0 * n + k] = 100 + (e0 * 6 * n + k) as i64;
+        }
     }
     let mut out = array(p, &[2, 3], -1);
     let mut calls = 0;
@@ -27,7 +32,6 @@ fn pointwise(p: &Arc<Pencil<2, 1>>) {
     })
     .unwrap();
     assert_eq!(calls, out.len());
-    let n = p.local_len();
     for e1 in 0..3 {
         for e0 in 0..2 {
             let batch = e0 + 2 * e1;

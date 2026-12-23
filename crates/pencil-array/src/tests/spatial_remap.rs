@@ -73,7 +73,7 @@ fn affine_mapping_handles_full_width_offsets_and_signs() {
 }
 
 #[test]
-fn floor_partition_owner_matches_small_partition_scan() {
+fn partition_owner_wrapper_values_and_errors() {
     assert_eq!(partition_owner(0, 2, 4).unwrap(), 1);
     assert_eq!(partition_owner(1, 2, 4).unwrap(), 3);
     assert_eq!(partition_owner(5, 10, 3).unwrap(), 1);
