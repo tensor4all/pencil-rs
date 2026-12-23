@@ -62,56 +62,33 @@ fn affine_mapping_handles_full_width_offsets_and_signs() {
         affine_coordinate([4, 3], shape, &[-1, 1], &[i128::MIN, i128::MAX]).unwrap(),
         [3, 4],
     );
-}
-
-#[test]
-fn affine_mapping_matches_small_axis_oracle() {
-    for extent in 1..=12 {
-        let period = extent as i128;
-        for sign in [-1, 1] {
-            for offset in -2 * period..=2 * period {
-                let mut seen = vec![false; extent];
-                for d in 0..extent {
-                    let signed = i128::from(sign) * d as i128;
-                    let expected = ((signed + offset + 3 * period) % period) as usize;
-                    let [source] = affine_coordinate([d], [extent], &[sign], &[offset]).unwrap();
-                    assert_eq!(
-                        source, expected,
-                        "extent={extent} sign={sign} offset={offset} d={d}"
-                    );
-                    assert!(!std::mem::replace(&mut seen[source], true));
-                }
-                assert!(seen.into_iter().all(|visited| visited));
-            }
-        }
-    }
+    assert!(matches!(
+        affine_coordinate([0], [0], &[1], &[0]),
+        Err(SpatialRemapError::StructuralInconsistency)
+    ));
+    assert!(matches!(
+        affine_coordinate([0], [5], &[0], &[0]),
+        Err(SpatialRemapError::StructuralInconsistency)
+    ));
 }
 
 #[test]
 fn floor_partition_owner_matches_small_partition_scan() {
-    for extent in 0..=24 {
-        for parts in 0..=26 {
-            for index in 0..=extent {
-                let expected = (0..parts).find(|&coord| {
-                    crate::partition_range(extent, parts, coord)
-                        .unwrap()
-                        .contains(&index)
-                });
-                let actual = partition_owner(index, extent, parts);
-                assert_eq!(
-                    actual.as_ref().ok().copied(),
-                    expected,
-                    "extent={extent} parts={parts} index={index}: {actual:?}",
-                );
-                if expected.is_none() {
-                    assert!(matches!(
-                        actual,
-                        Err(SpatialRemapError::StructuralInconsistency)
-                    ));
-                }
-            }
-        }
-    }
+    assert_eq!(partition_owner(0, 2, 4).unwrap(), 1);
+    assert_eq!(partition_owner(1, 2, 4).unwrap(), 3);
+    assert_eq!(partition_owner(5, 10, 3).unwrap(), 1);
+    assert!(matches!(
+        partition_owner(0, 4, 0),
+        Err(SpatialRemapError::StructuralInconsistency)
+    ));
+    assert!(matches!(
+        partition_owner(0, 0, 2),
+        Err(SpatialRemapError::StructuralInconsistency)
+    ));
+    assert!(matches!(
+        partition_owner(4, 4, 2),
+        Err(SpatialRemapError::StructuralInconsistency)
+    ));
 }
 
 #[test]

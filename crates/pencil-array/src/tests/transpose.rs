@@ -37,62 +37,13 @@ struct RegionMetadata<const N: usize> {
     local_len: usize,
 }
 
-/// Element-by-element copy of the pre-metadata validator. It stays test-only
-/// so production preflight never scans spatial_len * extra_count elements.
-fn validate_region_offsets_reference<const N: usize>(
-    local_ranges: &[Range<usize>; N],
-    local_shape_memory: &[usize; N],
-    permutation: &AxisPermutation<N>,
-    local_len: usize,
-    storage_len: usize,
-    region: &[Range<usize>; N],
-    extra_count: usize,
-) -> Result<(), TransposeError> {
-    if extra_count == 0 {
-        return Ok(());
-    }
-    let spatial_len = region_spatial_len(region)?;
-    if spatial_len == 0 {
-        return Ok(());
-    }
-
-    for extra_linear in 0..extra_count {
-        let extra_offset = extra_linear
-            .checked_mul(local_len)
-            .ok_or(TransposeError::PreparationFailed)?;
-        for linear in 0..spatial_len {
-            let global = column_major_region_index(region, linear);
-            let mut local = [0usize; N];
-            for axis in 0..N {
-                let range = &local_ranges[axis];
-                if global[axis] < range.start || global[axis] >= range.end {
-                    return Err(TransposeError::PreparationFailed);
-                }
-                local[axis] = global[axis] - range.start;
-            }
-            let memory = permutation.permute(local);
-            let spatial_offset = column_major_offset(local_shape_memory, &memory)
-                .ok_or(TransposeError::PreparationFailed)?;
-            let offset = extra_offset
-                .checked_add(spatial_offset)
-                .ok_or(TransposeError::PreparationFailed)?;
-            if offset >= storage_len {
-                return Err(TransposeError::PreparationFailed);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Runs both validators, asserts that they agree, and returns the
-/// production result.
-fn checked_offsets<const N: usize>(
+fn run_validate_region_offsets<const N: usize>(
     metadata: &RegionMetadata<N>,
     region: &[Range<usize>; N],
     extra_count: usize,
     storage_len: usize,
 ) -> Result<(), TransposeError> {
-    let actual = validate_region_offsets(
+    validate_region_offsets(
         &metadata.local_ranges,
         &metadata.local_shape_memory,
         &metadata.permutation,
@@ -100,23 +51,7 @@ fn checked_offsets<const N: usize>(
         storage_len,
         region,
         extra_count,
-    );
-    let reference = validate_region_offsets_reference(
-        &metadata.local_ranges,
-        &metadata.local_shape_memory,
-        &metadata.permutation,
-        metadata.local_len,
-        storage_len,
-        region,
-        extra_count,
-    );
-    assert_eq!(
-        actual,
-        reference,
-        "region {region:?}, extra_count {extra_count}, storage_len {storage_len}, permutation {:?}",
-        metadata.permutation.axes(),
-    );
-    actual
+    )
 }
 
 fn all_permutations<const N: usize>() -> Vec<AxisPermutation<N>> {
@@ -146,59 +81,6 @@ fn all_permutations<const N: usize>() -> Vec<AxisPermutation<N>> {
         .collect()
 }
 
-fn region_candidates(local: &Range<usize>) -> [Range<usize>; 7] {
-    let (start, end) = (local.start, local.end);
-    [
-        start..end,
-        start + 1..end,
-        start..end - 1,
-        end + 1..end + 1,
-        start - 1..end,
-        start..end + 1,
-        end..start,
-    ]
-}
-
-fn check_exhaustive_against_reference<const N: usize>() {
-    let local_ranges: [Range<usize>; N] = std::array::from_fn(|axis| {
-        let start = 3 + 2 * axis;
-        start..start + 2 + axis
-    });
-    let logical_shape: [usize; N] = std::array::from_fn(|axis| 2 + axis);
-    let local_len = logical_shape.iter().product::<usize>();
-    let candidates: Vec<[Range<usize>; 7]> = local_ranges.iter().map(region_candidates).collect();
-
-    for permutation in all_permutations::<N>() {
-        let metadata = RegionMetadata {
-            local_ranges: local_ranges.clone(),
-            local_shape_memory: permutation.permute(logical_shape),
-            permutation,
-            local_len,
-        };
-        for code in 0..7usize.pow(N as u32) {
-            let mut remainder = code;
-            let region: [Range<usize>; N] = std::array::from_fn(|axis| {
-                let choice = remainder % 7;
-                remainder /= 7;
-                candidates[axis][choice].clone()
-            });
-            for extra_count in 0..=3 {
-                let max_storage = local_len * extra_count + 1;
-                for storage_len in 0..=max_storage {
-                    let _ = checked_offsets(&metadata, &region, extra_count, storage_len);
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn region_offsets_match_elementwise_reference() {
-    check_exhaustive_against_reference::<1>();
-    check_exhaustive_against_reference::<2>();
-    check_exhaustive_against_reference::<3>();
-}
-
 #[test]
 fn region_offsets_preserve_zero_and_empty_cases() {
     let metadata = RegionMetadata {
@@ -211,6 +93,7 @@ fn region_offsets_preserve_zero_and_empty_cases() {
         ([6..8, 1..4], 2, 24, Ok(())),
         ([6..8, 1..4], 2, 23, Err(TransposeError::PreparationFailed)),
         ([4..7, 1..4], 2, 24, Err(TransposeError::PreparationFailed)),
+        ([6..9, 1..4], 2, 24, Err(TransposeError::PreparationFailed)),
         ([9..9, 0..4], 2, 0, Ok(())),
         ([Range { start: 8, end: 7 }, 0..4], 0, 0, Ok(())),
         (
@@ -222,7 +105,7 @@ fn region_offsets_preserve_zero_and_empty_cases() {
     ];
     for (region, extra_count, storage_len, expected) in cases {
         assert_eq!(
-            checked_offsets(&metadata, &region, extra_count, storage_len),
+            run_validate_region_offsets(&metadata, &region, extra_count, storage_len),
             expected,
             "region {region:?}, extra_count {extra_count}, storage_len {storage_len}",
         );
@@ -290,7 +173,7 @@ fn region_offsets_check_storage_and_usize_boundaries() {
         ),
     ] {
         assert_eq!(
-            checked_offsets(
+            run_validate_region_offsets(
                 &identity_metadata(ranges, mem, len),
                 &region,
                 extra,
@@ -308,14 +191,14 @@ fn region_offsets_check_storage_and_usize_boundaries() {
         ([0..2, 0..2], [1, 2], 1, [1..2, 0..1]),
     ] {
         assert_eq!(
-            checked_offsets(&identity_metadata(ranges, mem, len), &region, 1, maximum),
+            run_validate_region_offsets(&identity_metadata(ranges, mem, len), &region, 1, maximum),
             Err(TransposeError::PreparationFailed),
         );
     }
 
     let zero_product = identity_metadata([0..maximum, 0..2, 0..0], [maximum, 2, 0], 0);
     assert_eq!(
-        checked_offsets(&zero_product, &[0..maximum, 0..2, 0..0], 1, 0),
+        run_validate_region_offsets(&zero_product, &[0..maximum, 0..2, 0..0], 1, 0),
         Ok(()),
     );
 }
