@@ -38,61 +38,39 @@ trait TestValue:
     fn tolerance() -> (f64, f64);
 }
 
-impl TestValue for f32 {
-    fn from_parts(real: f64, _imaginary: f64) -> Self {
-        real as f32
-    }
-
-    fn parts(value: Self) -> Complex<f64> {
-        Complex::new(value as f64, 0.0)
-    }
-
-    fn tolerance() -> (f64, f64) {
-        (3e-4, 3e-5)
-    }
+macro_rules! impl_test_value {
+    (real $t:ty => $tol:expr) => {
+        impl TestValue for $t {
+            fn from_parts(real: f64, _: f64) -> Self {
+                real as $t
+            }
+            fn parts(value: Self) -> Complex<f64> {
+                Complex::new(value as f64, 0.0)
+            }
+            fn tolerance() -> (f64, f64) {
+                $tol
+            }
+        }
+    };
+    (complex $t:ty => $tol:expr) => {
+        impl TestValue for Complex<$t> {
+            fn from_parts(real: f64, imag: f64) -> Self {
+                Complex::new(real as $t, imag as $t)
+            }
+            fn parts(value: Self) -> Complex<f64> {
+                Complex::new(value.re as f64, value.im as f64)
+            }
+            fn tolerance() -> (f64, f64) {
+                $tol
+            }
+        }
+    };
 }
 
-impl TestValue for f64 {
-    fn from_parts(real: f64, _imaginary: f64) -> Self {
-        real
-    }
-
-    fn parts(value: Self) -> Complex<f64> {
-        Complex::new(value, 0.0)
-    }
-
-    fn tolerance() -> (f64, f64) {
-        (2e-10, 2e-12)
-    }
-}
-
-impl TestValue for Complex<f32> {
-    fn from_parts(real: f64, imaginary: f64) -> Self {
-        Complex::new(real as f32, imaginary as f32)
-    }
-
-    fn parts(value: Self) -> Complex<f64> {
-        Complex::new(value.re as f64, value.im as f64)
-    }
-
-    fn tolerance() -> (f64, f64) {
-        (4e-4, 4e-5)
-    }
-}
-
-impl TestValue for Complex<f64> {
-    fn from_parts(real: f64, imaginary: f64) -> Self {
-        Complex::new(real, imaginary)
-    }
-
-    fn parts(value: Self) -> Complex<f64> {
-        value
-    }
-
-    fn tolerance() -> (f64, f64) {
-        (2e-10, 2e-12)
-    }
-}
+impl_test_value!(real f32 => (3e-4, 3e-5));
+impl_test_value!(real f64 => (2e-10, 2e-12));
+impl_test_value!(complex f32 => (4e-4, 4e-5));
+impl_test_value!(complex f64 => (2e-10, 2e-12));
 
 /// The kind an inverse route applies for a forward kind.
 fn paired_kind(kind: R2rKind) -> R2rKind {

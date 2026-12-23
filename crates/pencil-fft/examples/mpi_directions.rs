@@ -140,17 +140,55 @@ mod checks {
             }
         }
     }
+    fn arr_zero<T: Clone>(
+        pencil: &Arc<Pencil<3, 1>>,
+        extra: &ExtraShape,
+        zero: T,
+    ) -> PencilArray<T, 3, 1> {
+        PencilArray::from_elem(Arc::clone(pencil), extra.clone(), zero).unwrap()
+    }
+    fn fill_real<R: Real>(array: &mut PencilArray<R, 3, 1>, s: [usize; 3]) {
+        for e in 0..2 {
+            for (i, x) in values(s, e, false, true).into_iter().enumerate() {
+                if let Some(slot) = array.get_global_mut(&[e], coord(s, i)) {
+                    *slot = R::cast(x.re);
+                }
+            }
+        }
+    }
+    fn check_real<R: Real>(case: &str, array: &PencilArray<R, 3, 1>, s: [usize; 3], scale: f64) {
+        check_complex::<R>(
+            case,
+            s,
+            &|e| {
+                values(s, e, false, true)
+                    .into_iter()
+                    .map(|x| C::new(x.re * scale, 0.))
+                    .collect()
+            },
+            |e, i| {
+                array
+                    .get_global(&[e], i)
+                    .map(|&v| Complex::new(v, R::cast(0.)))
+            },
+        );
+    }
     fn real<R: Real>(top: &Arc<MpiTopology<1>>, layout: DistributedLayout)
     where
         Complex<R>: Equivalence + TensorScalar,
     {
-        // The real axis is the last spatial axis, so its half spectrum is the
-        // last axis of the reduced shape.
         let s = [3, 2, 4];
         let reduced = [s[0], s[1], s[2] / 2 + 1];
         let selected = [true; 3];
         let extra = ExtraShape::new([2]).unwrap();
         let run = MpiFftRunOptions::default();
+        let zero_c = Complex::new(R::cast(0.), R::cast(0.));
+        let half_spec = |e: usize, div: f64| -> Vec<C> {
+            let full = direct(values(s, e, false, true), s, selected, false);
+            (0..reduced.iter().product::<usize>())
+                .map(|i| full[index(s, coord(reduced, i))] / div)
+                .collect()
+        };
         for norm in [FftNorm::Backward, FftNorm::Forward, FftNorm::Ortho] {
             let (forward_divisor, inverse_scale) = scales(norm, lengths(s, selected));
             let r2c = MpiFftPlan::<R, Complex<R>, 3, 1>::rfftn(
@@ -160,54 +198,23 @@ mod checks {
                 layout,
             )
             .unwrap();
-            let mut input =
-                PencilArray::from_elem(r2c.input_pencil().clone(), extra.clone(), R::cast(0.))
-                    .unwrap();
-            for e in 0..2 {
-                for (i, x) in values(s, e, false, true).into_iter().enumerate() {
-                    if let Some(slot) = input.get_global_mut(&[e], coord(s, i)) {
-                        *slot = R::cast(x.re);
-                    }
-                }
-            }
-            let mut spectrum = PencilArray::from_elem(
-                r2c.output_pencil().clone(),
-                extra.clone(),
-                Complex::new(R::cast(0.), R::cast(0.)),
-            )
-            .unwrap();
+            let mut input = arr_zero(r2c.input_pencil(), &extra, R::cast(0.));
+            fill_real(&mut input, s);
+            let mut spectrum = arr_zero(r2c.output_pencil(), &extra, zero_c);
             let mut ws = r2c.allocate_workspace().unwrap();
             r2c.forward_into(&input, &mut spectrum, &mut ws, &run)
                 .unwrap();
             check_complex::<R>(
                 &format!("r2c forward {norm:?}"),
                 reduced,
-                &|e| {
-                    let full = direct(values(s, e, false, true), s, selected, false);
-                    (0..reduced.iter().product::<usize>())
-                        .map(|i| full[index(s, coord(reduced, i))] / forward_divisor)
-                        .collect()
-                },
+                &|e| half_spec(e, forward_divisor),
                 |e, i| spectrum.get_global(&[e], i).copied(),
             );
-            // The same plan's inverse carries the positive sign and the norm.
-            let mut restored =
-                PencilArray::from_elem(r2c.input_pencil().clone(), extra.clone(), R::cast(0.))
-                    .unwrap();
+            let mut restored = arr_zero(r2c.input_pencil(), &extra, R::cast(0.));
             r2c.inverse_into(&spectrum, &mut restored, &mut ws, &run)
                 .unwrap();
-            for e in 0..2 {
-                for (i, x) in values(s, e, false, true).into_iter().enumerate() {
-                    if let Some(slot) = restored.get_global(&[e], coord(s, i)) {
-                        near(
-                            &format!("r2c inverse {norm:?}"),
-                            Complex::new(*slot, R::cast(0.)),
-                            C::new(x.re, 0.),
-                        );
-                    }
-                }
-            }
-            // A standalone complex-to-real plan on the exact spectrum.
+            check_real(&format!("r2c inverse {norm:?}"), &restored, s, 1.0);
+
             let c2r = MpiFftPlan::<Complex<R>, R, 3, 1>::irfftn(
                 Pencil::new_default(Arc::clone(top), reduced).unwrap(),
                 extra.clone(),
@@ -215,36 +222,12 @@ mod checks {
                 layout,
             )
             .unwrap();
-            let mut half = PencilArray::from_elem(
-                c2r.input_pencil().clone(),
-                extra.clone(),
-                Complex::new(R::cast(0.), R::cast(0.)),
-            )
-            .unwrap();
-            // The exact half spectrum of the real signal: a genuine spectrum, so
-            // the DC and Nyquist bins satisfy the plan's constraint.
-            fill_complex(&mut half, reduced, &|e| {
-                let full = direct(values(s, e, false, true), s, selected, false);
-                (0..reduced.iter().product::<usize>())
-                    .map(|i| full[index(s, coord(reduced, i))])
-                    .collect()
-            });
-            let mut output =
-                PencilArray::from_elem(c2r.output_pencil().clone(), extra.clone(), R::cast(0.))
-                    .unwrap();
+            let mut half = arr_zero(c2r.input_pencil(), &extra, zero_c);
+            fill_complex(&mut half, reduced, &|e| half_spec(e, 1.0));
+            let mut output = arr_zero(c2r.output_pencil(), &extra, R::cast(0.));
             let mut ws = c2r.allocate_workspace().unwrap();
             c2r.forward_into(&half, &mut output, &mut ws, &run).unwrap();
-            for e in 0..2 {
-                for (i, x) in values(s, e, false, true).into_iter().enumerate() {
-                    if let Some(slot) = output.get_global(&[e], coord(s, i)) {
-                        near(
-                            &format!("c2r forward {norm:?}"),
-                            Complex::new(*slot, R::cast(0.)),
-                            C::new(x.re * inverse_scale, 0.),
-                        );
-                    }
-                }
-            }
+            check_real(&format!("c2r forward {norm:?}"), &output, s, inverse_scale);
         }
     }
     fn complex<R: Real>(top: &Arc<MpiTopology<1>>, layout: DistributedLayout)
@@ -254,6 +237,7 @@ mod checks {
         let s = [2, 3, 4];
         let extra = ExtraShape::new([2]).unwrap();
         let run = MpiFftRunOptions::default();
+        let zero_c = Complex::new(R::cast(0.), R::cast(0.));
         for (axes, selected) in [
             (vec![], [true; 3]),
             (vec![2, 0], [true, false, true]),
@@ -270,43 +254,27 @@ mod checks {
                     layout,
                 )
                 .unwrap();
-                let mut input = PencilArray::from_elem(
-                    plan.input_pencil().clone(),
-                    extra.clone(),
-                    Complex::new(R::cast(0.), R::cast(0.)),
-                )
-                .unwrap();
+                let mut input = arr_zero(plan.input_pencil(), &extra, zero_c);
                 fill_complex(&mut input, s, &|e| values(s, e, false, false));
                 let before = input.as_slice().to_vec();
-                let mut output = PencilArray::from_elem(
-                    plan.output_pencil().clone(),
-                    extra.clone(),
-                    Complex::new(R::cast(0.), R::cast(0.)),
-                )
-                .unwrap();
+                let mut output = arr_zero(plan.output_pencil(), &extra, zero_c);
                 let mut ws = plan.allocate_workspace().unwrap();
                 plan.forward_into(&input, &mut output, &mut ws, &run)
                     .unwrap();
                 assert_eq!(input.as_slice(), before);
+                let fwd_want = |e: usize| {
+                    direct(values(s, e, false, false), s, selected, false)
+                        .into_iter()
+                        .map(|x| x / forward_divisor)
+                        .collect()
+                };
                 check_complex::<R>(
                     &format!("c2c forward {norm:?} axes={axes:?}"),
                     s,
-                    &|e| {
-                        direct(values(s, e, false, false), s, selected, false)
-                            .into_iter()
-                            .map(|x| x / forward_divisor)
-                            .collect()
-                    },
+                    &fwd_want,
                     |e, i| output.get_global(&[e], i).copied(),
                 );
-                // The same plan's inverse carries the positive sign and the
-                // normalization, so a forward/inverse pair is the identity.
-                let mut restored = PencilArray::from_elem(
-                    plan.input_pencil().clone(),
-                    extra.clone(),
-                    Complex::new(R::cast(0.), R::cast(0.)),
-                )
-                .unwrap();
+                let mut restored = arr_zero(plan.input_pencil(), &extra, zero_c);
                 plan.inverse_into(&output, &mut restored, &mut ws, &run)
                     .unwrap();
                 check_complex::<R>(
@@ -315,23 +283,11 @@ mod checks {
                     &|e| values(s, e, false, false),
                     |e, i| restored.get_global(&[e], i).copied(),
                 );
-                // The inverse of the exact unnormalized spectrum returns the
-                // input scaled by the inverse factor of this norm.
-                let mut exact = PencilArray::from_elem(
-                    plan.output_pencil().clone(),
-                    extra.clone(),
-                    Complex::new(R::cast(0.), R::cast(0.)),
-                )
-                .unwrap();
+                let mut exact = arr_zero(plan.output_pencil(), &extra, zero_c);
                 fill_complex(&mut exact, s, &|e| {
                     direct(values(s, e, false, false), s, selected, false)
                 });
-                let mut backward = PencilArray::from_elem(
-                    plan.input_pencil().clone(),
-                    extra.clone(),
-                    Complex::new(R::cast(0.), R::cast(0.)),
-                )
-                .unwrap();
+                let mut backward = arr_zero(plan.input_pencil(), &extra, zero_c);
                 plan.inverse_into(&exact, &mut backward, &mut ws, &run)
                     .unwrap();
                 check_complex::<R>(
@@ -345,7 +301,6 @@ mod checks {
                     },
                     |e, i| backward.get_global(&[e], i).copied(),
                 );
-                // In place: the carrier follows the same route and numbers.
                 let mut carrier = plan.allocate_in_place().unwrap();
                 carrier
                     .view_mut()
@@ -359,12 +314,7 @@ mod checks {
                 check_complex::<R>(
                     &format!("c2c in place forward {norm:?} axes={axes:?}"),
                     s,
-                    &|e| {
-                        direct(values(s, e, false, false), s, selected, false)
-                            .into_iter()
-                            .map(|x| x / forward_divisor)
-                            .collect()
-                    },
+                    &fwd_want,
                     |e, i| view.get_global(&[e], i).copied(),
                 );
                 plan.inverse_in_place(&mut carrier, &mut in_place, &run)

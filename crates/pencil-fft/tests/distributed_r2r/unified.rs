@@ -201,29 +201,35 @@ fn exercise<T: TestValue, const N: usize, const M: usize>(
 
     let mut carrier = plan.allocate_in_place().unwrap();
     let mut in_place = plan.allocate_in_place_workspace().unwrap();
-    fill_view(&mut carrier.view_mut().unwrap(), input);
-    plan.forward_in_place(&mut carrier, &mut in_place, &run)
-        .unwrap();
-    let actual = carrier.view().unwrap();
-    assert!(actual.pencil().same_layout(plan.output_pencil()));
-    check_slice(actual.as_slice(), actual.pencil(), &extra, &forward, case);
-    plan.inverse_in_place(&mut carrier, &mut in_place, &run)
-        .unwrap();
-    let actual = carrier.view().unwrap();
-    assert!(actual.pencil().same_layout(plan.input_pencil()));
-    let expected: Vec<_> = input
-        .iter()
-        .map(|value| *value * round_trip_scale)
-        .collect();
-    check_slice(actual.as_slice(), actual.pencil(), &extra, &expected, case);
-
-    // Timing: the same walk reports one FFT phase per route stage and leaves
-    // the numerics alone, out of place and in place.
+    let expected: Vec<_> = input.iter().map(|v| *v * round_trip_scale).collect();
     let mut timed_run = MpiFftRunOptions::default();
     timed_run.timing = true;
+    for opts in [run, timed_run] {
+        fill_view(&mut carrier.view_mut().unwrap(), input);
+        let fwd = plan
+            .forward_in_place(&mut carrier, &mut in_place, &opts)
+            .unwrap();
+        let actual = carrier.view().unwrap();
+        assert!(actual.pencil().same_layout(plan.output_pencil()));
+        check_slice(actual.as_slice(), actual.pencil(), &extra, &forward, case);
+        let inv = plan
+            .inverse_in_place(&mut carrier, &mut in_place, &opts)
+            .unwrap();
+        let actual = carrier.view().unwrap();
+        assert!(actual.pencil().same_layout(plan.input_pencil()));
+        check_slice(actual.as_slice(), actual.pencil(), &extra, &expected, case);
+        if opts.timing {
+            assert_timing(&fwd, stages, initial, &format!("{case} forward in place"));
+            assert_timing(&inv, stages, initial, &format!("{case} inverse in place"));
+        }
+    }
+
+    // Timed and (for point-to-point routes) overlapped out-of-place runs.
     let mut timed_dst =
         PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), zero).unwrap();
-    let report = plan
+    let mut timed_restored =
+        PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero).unwrap();
+    let fwd = plan
         .forward_into(&src, &mut timed_dst, &mut ws, &timed_run)
         .unwrap();
     check_slice(
@@ -233,76 +239,37 @@ fn exercise<T: TestValue, const N: usize, const M: usize>(
         &forward,
         case,
     );
-    assert_timing(&report, stages, initial, &format!("{case} forward"));
-    let mut timed_restored =
-        PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero).unwrap();
-    let report = plan
+    assert_timing(&fwd, stages, initial, &format!("{case} forward"));
+    let inv = plan
         .inverse_into(&timed_dst, &mut timed_restored, &mut ws, &timed_run)
         .unwrap();
-    assert_timing(&report, stages, initial, &format!("{case} inverse"));
-    fill_view(&mut carrier.view_mut().unwrap(), input);
-    let report = plan
-        .forward_in_place(&mut carrier, &mut in_place, &timed_run)
-        .unwrap();
-    assert_timing(
-        &report,
-        stages,
-        initial,
-        &format!("{case} forward in place"),
-    );
-    let actual = carrier.view().unwrap();
-    check_slice(actual.as_slice(), actual.pencil(), &extra, &forward, case);
-    let report = plan
-        .inverse_in_place(&mut carrier, &mut in_place, &timed_run)
-        .unwrap();
-    assert_timing(
-        &report,
-        stages,
-        initial,
-        &format!("{case} inverse in place"),
-    );
-    let actual = carrier.view().unwrap();
-    check_slice(actual.as_slice(), actual.pencil(), &extra, &expected, case);
+    assert_timing(&inv, stages, initial, &format!("{case} inverse"));
 
-    // Overlap: a point-to-point route computes the same result with each local
-    // stage inside the transition that precedes it, in both directions.
     if overlaps(layout) {
-        let mut overlap_run = MpiFftRunOptions::default();
-        overlap_run.timing = true;
+        let mut overlap_run = timed_run;
         overlap_run.overlap = true;
         let mut overlapped =
             PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), zero).unwrap();
-        let report = plan
+        let fwd = plan
             .forward_into(&src, &mut overlapped, &mut ws, &overlap_run)
             .unwrap();
         assert_eq!(
             overlapped.as_slice(),
             timed_dst.as_slice(),
-            "{case}: overlap changed the forward numerics"
+            "{case}: overlap forward"
         );
-        assert_timing(
-            &report,
-            stages,
-            initial,
-            &format!("{case} overlapped forward"),
-        );
+        assert_timing(&fwd, stages, initial, &format!("{case} overlapped forward"));
         let mut overlapped_back =
             PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero).unwrap();
-        let report = plan
+        let inv = plan
             .inverse_into(&overlapped, &mut overlapped_back, &mut ws, &overlap_run)
             .unwrap();
         assert_eq!(
             overlapped_back.as_slice(),
             timed_restored.as_slice(),
-            "{case}: overlap changed the inverse numerics"
+            "{case}: overlap inverse"
         );
-        assert_timing(
-            &report,
-            stages,
-            initial,
-            &format!("{case} overlapped inverse"),
-        );
-        // An overlapped in-place run is rejected before the carrier changes.
+        assert_timing(&inv, stages, initial, &format!("{case} overlapped inverse"));
         let mut in_place_run = MpiFftRunOptions::default();
         in_place_run.overlap = true;
         fill_view(&mut carrier.view_mut().unwrap(), input);
@@ -317,7 +284,7 @@ fn exercise<T: TestValue, const N: usize, const M: usize>(
         assert_eq!(
             carrier.view().unwrap().as_slice(),
             before.as_slice(),
-            "{case}: the rejected in-place run wrote its carrier"
+            "{case}: rejected in-place run wrote its carrier"
         );
     }
 }

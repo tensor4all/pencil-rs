@@ -285,9 +285,6 @@ fn distributed_unified_no_alloc_one_mpi_binary() {
             scalar,
             DistributedLayout::default(),
         );
-        // Logical rank 9 on the same transport as the shapes above, so the two
-        // counts are comparable: the transport metadata is not shape-dependent,
-        // but a point-to-point plan is, so its own pair is measured separately.
         let (first_rank_nine, _, steady_rank_nine) = counts(
             &world,
             "rank 9",
@@ -301,32 +298,29 @@ fn distributed_unified_no_alloc_one_mpi_binary() {
             "rank 9 point-to-point",
             grid,
             [4, 4, 4],
-            rank_nine.clone(),
+            rank_nine,
             DistributedLayout {
                 transpose_method: TransposeMethod::PointToPoint,
                 permute_dims: false,
             },
         );
 
-        // The caller's first execution allocates exactly like the steady state.
-        assert_eq!(first_32, steady_32, "32^3 first and steady counts differ");
-        assert_eq!(first_64, steady_64, "64^3 first and steady counts differ");
-        assert_eq!(
-            first_rank_nine, steady_rank_nine,
-            "rank-nine first and steady counts differ"
-        );
-        assert_eq!(
-            first_point_to_point, steady_point_to_point,
-            "point-to-point first and steady counts differ"
-        );
-        // Nothing scales with the transformed shape or with the logical rank.
-        assert_eq!(
-            steady_32, steady_64,
-            "the steady-state count depends on the transformed shape"
-        );
+        for (label, first, steady) in [
+            ("32^3", first_32, steady_32),
+            ("64^3", first_64, steady_64),
+            ("rank-nine", first_rank_nine, steady_rank_nine),
+            (
+                "point-to-point",
+                first_point_to_point,
+                steady_point_to_point,
+            ),
+        ] {
+            assert_eq!(first, steady, "{label} first and steady counts differ");
+        }
+        assert_eq!(steady_32, steady_64, "steady-state count depends on shape");
         assert_eq!(
             steady_64, steady_rank_nine,
-            "the steady-state count depends on the logical rank"
+            "steady-state count depends on rank"
         );
         real_cases(&world);
         for dht in [false, true] {
