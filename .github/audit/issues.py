@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Extract and file periodic audit candidates. Uses only the standard library.
+"""Extract and file periodic audit candidates.
 
 extract: pull the candidate JSON block out of an audit report and validate it.
-file:    match candidates against existing issues, deduplicate, apply the cap, and file
-         them as GitHub issues. Only this script writes to GitHub (the LLM gets no write access).
+file:    match candidates against existing issues, deduplicate, apply the cap, and file.
 """
 
 import json
@@ -11,7 +10,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 
 START_FENCE = "```json"
 END_FENCE = "```"
@@ -38,11 +36,6 @@ def _text(obj, key, *, max_len=None, single_line=False):
 
 
 def split_blocks(text):
-    """Return each block from a ```json line to the next ``` line.
-
-    Triple backticks in the middle of a line (e.g. inside a JSON string) are ignored.
-    Unclosed blocks are discarded.
-    """
     blocks = []
     current = None
     for line in text.splitlines():
@@ -137,10 +130,6 @@ def overlaps(a, b):
 
 
 def split_related_closed(numbers, states):
-    """Split into numbers to cite in the body and dropped (number, reason) pairs.
-
-    Only closed-as-completed issues are cited, so the body never makes a false claim.
-    """
     keep, dropped = [], []
     for number in numbers:
         state, reason = states.get(number, (None, None))
@@ -177,39 +166,19 @@ def build_body(candidate, kind, env, related):
 
 
 def create_issue(title, body):
-    with tempfile.NamedTemporaryFile(
-        "w", suffix=".md", delete=False, encoding="utf-8"
-    ) as f:
-        f.write(body)
-        body_file = f.name
-    try:
-        proc = subprocess.run(
-            [
-                "gh",
-                "issue",
-                "create",
-                "--label",
-                "audit",
-                "--title",
-                title,
-                "--body-file",
-                body_file,
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    finally:
-        os.unlink(body_file)
+    proc = subprocess.run(
+        ["gh", "issue", "create", "--label", "audit", "--title", title, "--body-file", "-"],
+        input=body,
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
     url = proc.stdout.strip().splitlines()
     return url[-1] if url else "(unknown URL)"
 
 
 def existing_issues(repo):
-    """Return existing audit issues as `title -> number` and `number -> (state, state_reason)`.
-
-    Pull requests are excluded. Exit without filing if the list cannot be fetched.
-    """
     try:
         proc = subprocess.run(
             [
@@ -221,6 +190,7 @@ def existing_issues(repo):
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
         )
     except (OSError, subprocess.CalledProcessError) as e:
         fail(f"cannot fetch existing audit issues: {e}")
@@ -229,7 +199,6 @@ def existing_issues(repo):
     index = 0
     titles = {}
     states = {}
-    # `gh api --paginate` prints one JSON array per page, back to back.
     while True:
         while index < len(text) and text[index].isspace():
             index += 1
@@ -253,17 +222,22 @@ def existing_issues(repo):
     return titles, states
 
 
+def _skipped_line(kind, title, reason):
+    return f"({kind}): {title} — {reason}"
+
+
+def _dropped_line(title, number, reason):
+    return f"#{number} ({reason}) — {title}"
+
+
 def write_summary(filed, skipped, excluded):
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary:
         return
     lines = ["## Filing results", ""]
     lines += [f"- Filed ({kind}): {url} — {title}" for kind, title, url in filed]
-    lines += [f"- Skipped ({kind}): {title} — {reason}" for kind, title, reason in skipped]
-    lines += [
-        f"- Dropped from related_closed: #{number} ({reason}) — {title}"
-        for title, number, reason in excluded
-    ]
+    lines += [f"- Skipped {_skipped_line(*item)}" for item in skipped]
+    lines += [f"- Dropped from related_closed: {_dropped_line(*item)}" for item in excluded]
     with open(summary, "a", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
 
@@ -290,9 +264,11 @@ def file_issues(directory):
     excluded = []
     try:
         existing, existing_states = existing_issues(env["GH_REPO"])
-        # Locations of filed candidates (one entry each), per kind.
         filed_locations = {kind: [] for kind in KINDS}
         for kind in KINDS:
+            def skip(title, reason):
+                skipped.append((kind, title, reason))
+
             path = os.path.join(directory, f"candidates-{kind}.json")
             if not os.path.exists(path):
                 continue
@@ -313,20 +289,15 @@ def file_issues(directory):
                 try:
                     candidate = validate_candidate(item)
                 except SystemExit as e:
-                    skipped.append((kind, "(unknown title)", str(e)))
+                    skip("(unknown title)", str(e))
                     continue
                 number = existing.get(candidate["title"])
                 if number is not None:
-                    # Treat an existing issue as filed: count it and remember its locations,
-                    # so a rerun keeps the cap and deduplication intact.
                     count += 1
                     filed_locations[kind].extend(candidate["locations"])
                     ref = number if isinstance(number, str) else f"#{number}"
-                    skipped.append(
-                        (kind, candidate["title"], f"an issue with the same title already exists ({ref})")
-                    )
+                    skip(candidate["title"], f"an issue with the same title already exists ({ref})")
                     continue
-                # No deduplication within a kind; compare only against filed candidates of other kinds.
                 filed_elsewhere = [
                     other
                     for other_kind, locations in filed_locations.items()
@@ -342,22 +313,13 @@ def file_issues(directory):
                     None,
                 )
                 if duplicate is not None:
-                    skipped.append(
-                        (
-                            kind,
-                            candidate["title"],
-                            f"same location as a filed candidate of another kind ({duplicate})",
-                        )
+                    skip(
+                        candidate["title"],
+                        f"same location as a filed candidate of another kind ({duplicate})",
                     )
                     continue
                 if count >= MAX_ISSUES_PER_KIND:
-                    skipped.append(
-                        (
-                            kind,
-                            candidate["title"],
-                            f"cap of {MAX_ISSUES_PER_KIND} issues per kind",
-                        )
-                    )
+                    skip(candidate["title"], f"cap of {MAX_ISSUES_PER_KIND} issues per kind")
                     continue
                 count += 1
                 related, dropped = split_related_closed(
@@ -372,14 +334,13 @@ def file_issues(directory):
                 print(f"filed: {url} — {candidate['title']}")
                 filed.append((kind, candidate["title"], url))
                 filed_locations[kind].extend(candidate["locations"])
-                # Update the lookup so the same title is not filed twice in one run.
                 existing[candidate["title"]] = url
     finally:
-        for kind, title, reason in skipped:
-            print(f"skipped ({kind}): {title} — {reason}")
+        for item in skipped:
+            print(f"skipped {_skipped_line(*item)}")
         print(f"filed {len(filed)}, skipped {len(skipped)}")
-        for title, number, reason in excluded:
-            print(f"dropped from related_closed: #{number} ({reason}) — {title}")
+        for item in excluded:
+            print(f"dropped from related_closed: {_dropped_line(*item)}")
         write_summary(filed, skipped, excluded)
 
 
