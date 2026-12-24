@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{cell::Cell, fmt, sync::Arc};
 
 use mpi::collective::{CommunicatorCollectives, SystemOperation};
 use mpi::topology::Communicator;
@@ -9,7 +9,13 @@ use pencil_array::{
 };
 
 #[derive(Debug, PartialEq)]
-struct NonClone(u64);
+pub struct NonClone(pub u64);
+
+impl fmt::Display for NonClone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 fn array<T>(pencil: Arc<Pencil<2, 1>>, shape: ExtraShape, values: Vec<T>) -> PencilArray<T, 2, 1> {
     PencilArray::from_vec(pencil, shape, values).unwrap()
@@ -150,17 +156,6 @@ pub fn run<C: Communicator>(world: &C) {
     );
     pointwise3_in_place_views(typed_ip.view_mut(), b.view(), c.view(), |x, y, z| x + y + z)
         .unwrap();
-    for e in 0..6 {
-        for k in 0..spatial {
-            assert_eq!(
-                typed_ip.as_slice()[e * spatial + k],
-                1107 + (e % 2) as i64 + 2 * k as i64
-            );
-        }
-    }
-
-    // The in-place many API's output shape is the left input's shape, so use
-    // the already-expanded output as the destination for this direct view call.
     let mut many_ip = array(
         Arc::clone(&pencil),
         output_shape.clone(),
@@ -171,11 +166,10 @@ pub fn run<C: Communicator>(world: &C) {
     })
     .unwrap();
     for e in 0..6 {
+        let ip_val = 1107 + (e % 2) as i64;
         for k in 0..spatial {
-            assert_eq!(
-                many_ip.as_slice()[e * spatial + k],
-                7 + 100 + (e % 2) as i64 + k as i64 + 1_000 + k as i64
-            );
+            assert_eq!(typed_ip.as_slice()[e * spatial + k], ip_val + 2 * k as i64);
+            assert_eq!(many_ip.as_slice()[e * spatial + k], ip_val + 2 * k as i64);
         }
     }
 
@@ -221,21 +215,25 @@ pub fn run<C: Communicator>(world: &C) {
         vec![0i64; 36],
     );
     pointwise_many(&[&a2, &b2], &mut owned_many2, |xs| *xs[0] + *xs[1]).unwrap();
-    for e0 in 0..2usize {
-        for e1 in 0..3usize {
-            for x in 0..2usize {
-                for y in 0..3usize {
-                    let gx = local_x.start + x;
-                    let a_val = (e1 * 10_000 + gx * 100 + y) as i64;
-                    let b_val = (e0 * 1_000_000 + gx * 100 + y) as i64;
-                    assert_eq!(
-                        owned_many2.get_local(&[e0, e1], [x, y]),
-                        Some(&(a_val + b_val))
-                    );
+    let check_nonempty = |arr: &PencilArray<i64, 2, 1>, scale_left: i64| {
+        for e0 in 0..2usize {
+            for e1 in 0..3usize {
+                for x in 0..2usize {
+                    for y in 0..3usize {
+                        let gx = local_x.start + x;
+                        let a_val = (e1 * 10_000 + gx * 100 + y) as i64;
+                        let b_val = (e0 * 1_000_000 + gx * 100 + y) as i64;
+                        let left_val = (e0 * 1_000_000 + e1 * 10_000 + gx * 100 + y) as i64;
+                        assert_eq!(
+                            arr.get_local(&[e0, e1], [x, y]),
+                            Some(&(scale_left * left_val + a_val + b_val))
+                        );
+                    }
                 }
             }
         }
-    }
+    };
+    check_nonempty(&owned_many2, 0);
 
     let mut many_ip2 = array(
         Arc::clone(&pencil_nonempty),
@@ -249,22 +247,7 @@ pub fn run<C: Communicator>(world: &C) {
     })
     .unwrap();
     assert_eq!(calls, 36);
-    for e0 in 0..2usize {
-        for e1 in 0..3usize {
-            for x in 0..2usize {
-                for y in 0..3usize {
-                    let gx = local_x.start + x;
-                    let a_val = (e1 * 10_000 + gx * 100 + y) as i64;
-                    let b_val = (e0 * 1_000_000 + gx * 100 + y) as i64;
-                    let left_val = (e0 * 1_000_000 + e1 * 10_000 + gx * 100 + y) as i64;
-                    assert_eq!(
-                        many_ip2.get_local(&[e0, e1], [x, y]),
-                        Some(&(left_val + a_val + b_val))
-                    );
-                }
-            }
-        }
-    }
+    check_nonempty(&many_ip2, 1);
 
     let mapped = map_reduce_many(
         topology.communicator(),
@@ -332,66 +315,58 @@ pub fn run<C: Communicator>(world: &C) {
         Err(MultiInputError::EmptyInputs)
     ));
 
-    // Last-input validation is atomic for typed-three output and in-place APIs.
     let bad = array(
         Arc::clone(&pencil),
         ExtraShape::new([4, 3]).unwrap(),
         vec![9; 12 * spatial],
     );
-    let mut sentinel = array(
-        Arc::clone(&pencil),
-        output_shape.clone(),
-        vec![77; 6 * spatial],
-    );
-    let output_calls = std::cell::Cell::new(0);
-    let error = pointwise3_views(
-        a.view(),
-        b.view(),
-        bad.view(),
-        sentinel.view_mut(),
-        |x, y, z| {
-            output_calls.set(output_calls.get() + 1);
-            x + y + z
-        },
-    )
-    .unwrap_err();
-    if let MultiInputError::Input { source, .. } = error.clone() {
-        match_pointwise_error(source);
-    }
-    assert!(matches!(error, MultiInputError::Input { index: 2, .. }));
-    assert_eq!(output_calls.get(), 0);
-    assert!(sentinel.as_slice().iter().all(|x| *x == 77));
-
-    let mut inplace_sentinel = array(Arc::clone(&pencil), output_shape, vec![88; 6 * spatial]);
-    let inplace_calls = std::cell::Cell::new(0);
-    let error = pointwise3_in_place_views(
-        inplace_sentinel.view_mut(),
-        b.view(),
-        bad.view(),
-        |x, y, z| {
-            inplace_calls.set(inplace_calls.get() + 1);
+    let check_bad_input = |expected_idx: usize,
+                           fill: i64,
+                           run: &mut dyn FnMut(
+        &mut PencilArray<i64, 2, 1>,
+        &Cell<usize>,
+    ) -> MultiInputError| {
+        let mut sentinel = array(
+            Arc::clone(&pencil),
+            output_shape.clone(),
+            vec![fill; 6 * spatial],
+        );
+        let calls = Cell::new(0);
+        let error = run(&mut sentinel, &calls);
+        if let MultiInputError::Input { source, .. } = error.clone() {
+            match_pointwise_error(source);
+        }
+        assert!(matches!(error, MultiInputError::Input { index, .. } if index == expected_idx));
+        assert_eq!(calls.get(), 0);
+        assert!(sentinel.as_slice().iter().all(|&x| x == fill));
+    };
+    check_bad_input(2, 77, &mut |sentinel, calls| {
+        pointwise3_views(
+            a.view(),
+            b.view(),
+            bad.view(),
+            sentinel.view_mut(),
+            |x, y, z| {
+                calls.set(calls.get() + 1);
+                x + y + z
+            },
+        )
+        .unwrap_err()
+    });
+    check_bad_input(2, 88, &mut |sentinel, calls| {
+        pointwise3_in_place_views(sentinel.view_mut(), b.view(), bad.view(), |x, y, z| {
+            calls.set(calls.get() + 1);
             *x + *y + *z
-        },
-    )
-    .unwrap_err();
-    if let MultiInputError::Input { source, .. } = error.clone() {
-        match_pointwise_error(source);
-    }
-    assert!(matches!(error, MultiInputError::Input { index: 2, .. }));
-    assert_eq!(inplace_calls.get(), 0);
-    assert!(inplace_sentinel.as_slice().iter().all(|x| *x == 88));
-    let error = pointwise_many_in_place_views(
-        inplace_sentinel.view_mut(),
-        &[b.view(), bad.view()],
-        |x, _| {
-            inplace_calls.set(inplace_calls.get() + 1);
+        })
+        .unwrap_err()
+    });
+    check_bad_input(1, 88, &mut |sentinel, calls| {
+        pointwise_many_in_place_views(sentinel.view_mut(), &[b.view(), bad.view()], |x, _| {
+            calls.set(calls.get() + 1);
             *x
-        },
-    )
-    .unwrap_err();
-    assert!(matches!(error, MultiInputError::Input { index: 1, .. }));
-    assert_eq!(inplace_calls.get(), 0);
-    assert!(inplace_sentinel.as_slice().iter().all(|x| *x == 88));
+        })
+        .unwrap_err()
+    });
 
     // Exercise inline/heap boundaries: extra_rank = 8 (inline) vs 9 (heap) and
     // inputs = 4 (inline/fixed-K) vs 5 (heap fallback), including 9th-axis

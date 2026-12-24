@@ -115,18 +115,19 @@ fn views_validate_storage_and_expose_permuted_local_layout() {
         }
         values
     };
+    let buf_meta = |v: &Vec<i32>| (v.as_ptr(), v.len(), v.capacity());
+    let assert_buf_unchanged = |v: &Vec<i32>, before: &[i32], meta: (*const i32, usize, usize)| {
+        assert_eq!(v.as_slice(), before);
+        assert_eq!(buf_meta(v), meta);
+    };
     let tail = [0xfeed_i32, 0xcafe_i32, 0xbeef_i32];
     let mut send = Vec::with_capacity(32);
     send.resize(12, 0);
     send.extend_from_slice(&tail);
-    let send_ptr = send.as_ptr();
-    let send_len = send.len();
-    let send_capacity = send.capacity();
+    let send_meta = buf_meta(&send);
     let receive = vec![0x1234_i32, 0x5678_i32];
     let receive_before = receive.clone();
-    let receive_ptr = receive.as_ptr();
-    let receive_len = receive.len();
-    let receive_capacity = receive.capacity();
+    let receive_meta = buf_meta(&receive);
     let mut workspace = TransposeWorkspace::from_vecs(send, receive);
     transpose_plan
         .execute_in_place_with_transpose_workspace(&mut many, &mut workspace)
@@ -155,16 +156,8 @@ fn views_validate_storage_and_expose_permuted_local_layout() {
     let expected_staged: Vec<_> = (0..12).collect();
     assert_eq!(&workspace.send_buffer[..12], expected_staged.as_slice());
     assert_eq!(&workspace.send_buffer[12..], &tail);
-    assert_eq!(workspace.send_buffer.as_ptr(), send_ptr);
-    assert_eq!(workspace.send_buffer.len(), send_len);
-    assert_eq!(workspace.send_buffer.capacity(), send_capacity);
-    assert_eq!(
-        workspace.receive_buffer.as_slice(),
-        receive_before.as_slice()
-    );
-    assert_eq!(workspace.receive_buffer.as_ptr(), receive_ptr);
-    assert_eq!(workspace.receive_buffer.len(), receive_len);
-    assert_eq!(workspace.receive_buffer.capacity(), receive_capacity);
+    assert_eq!(buf_meta(&workspace.send_buffer), send_meta);
+    assert_buf_unchanged(&workspace.receive_buffer, &receive_before, receive_meta);
 
     let mut short_many = ManyPencilArray::from_vec(
         vec![Arc::clone(&pencil), Arc::clone(&destination)],
@@ -177,12 +170,10 @@ fn views_validate_storage_and_expose_permuted_local_layout() {
     let mut short_send = Vec::with_capacity(12);
     short_send.resize(11, 0);
     let short_send_before = short_send.clone();
-    let short_send_ptr = short_send.as_ptr();
-    let short_send_capacity = short_send.capacity();
+    let short_send_meta = buf_meta(&short_send);
     let short_receive = vec![0x9abc_i32, 0xdef0_i32];
     let short_receive_before = short_receive.clone();
-    let short_receive_ptr = short_receive.as_ptr();
-    let short_receive_capacity = short_receive.capacity();
+    let short_receive_meta = buf_meta(&short_receive);
     let mut short_workspace = TransposeWorkspace::from_vecs(short_send, short_receive);
     assert!(matches!(
         transpose_plan
@@ -199,20 +190,15 @@ fn views_validate_storage_and_expose_permuted_local_layout() {
             .same_layout(pencil.as_ref())
     );
     assert_eq!(short_many.active_view().unwrap().as_slice(), short_values);
-    assert_eq!(
-        short_workspace.send_buffer.as_slice(),
-        short_send_before.as_slice()
+    assert_buf_unchanged(
+        &short_workspace.send_buffer,
+        &short_send_before,
+        short_send_meta,
     );
-    assert_eq!(short_workspace.send_buffer.as_ptr(), short_send_ptr);
-    assert_eq!(short_workspace.send_buffer.capacity(), short_send_capacity);
-    assert_eq!(
-        short_workspace.receive_buffer.as_slice(),
-        short_receive_before.as_slice()
-    );
-    assert_eq!(short_workspace.receive_buffer.as_ptr(), short_receive_ptr);
-    assert_eq!(
-        short_workspace.receive_buffer.capacity(),
-        short_receive_capacity
+    assert_buf_unchanged(
+        &short_workspace.receive_buffer,
+        &short_receive_before,
+        short_receive_meta,
     );
 
     check_callback_schedule(&topology);
@@ -352,49 +338,30 @@ fn check_send_order(topology: &Arc<MpiTopology<2>>, shape: [usize; 3]) {
 }
 
 fn check_callback_schedule(topology: &Arc<MpiTopology<1>>) {
-    let callback_source_pencil = Pencil::<2, 1>::new(Arc::clone(topology), [2, 3], [0]).unwrap();
-    let callback_destination_pencil = Pencil::<2, 1>::new_permuted(
+    let src = Pencil::<2, 1>::new(Arc::clone(topology), [2, 3], [0]).unwrap();
+    let dst = Pencil::<2, 1>::new_permuted(
         Arc::clone(topology),
         [2, 3],
         [1],
         AxisPermutation::new([1, 0]).unwrap(),
     )
     .unwrap();
-    let callback_plan = PointToPointTransposePlan::new(
-        Arc::clone(&callback_source_pencil),
-        Arc::clone(&callback_destination_pencil),
+    let extra = ExtraShape::new([2]).unwrap();
+    let plan = PointToPointTransposePlan::new(Arc::clone(&src), Arc::clone(&dst)).unwrap();
+    let req = plan.workspace_requirements(&extra).unwrap();
+    let mut ws = TransposeWorkspace::from_vecs(vec![0; req.send_len], vec![0; req.receive_len]);
+    let src_buf = vec![0_i32; src.local_len() * 2];
+    let mut dst_buf = vec![0_i32; dst.local_len() * 2];
+    test_trace_start();
+    plan.execute_views_with_callback(
+        PencilArrayView::new(&src, &extra, &src_buf).unwrap(),
+        PencilArrayViewMut::new(&dst, &extra, &mut dst_buf).unwrap(),
+        &mut ws,
+        |_values| {
+            test_trace_event("callback");
+            Ok::<_, ()>(())
+        },
     )
     .unwrap();
-    let callback_requirements = callback_plan
-        .workspace_requirements(&ExtraShape::new([2]).unwrap())
-        .unwrap();
-    let mut callback_workspace = TransposeWorkspace::from_vecs(
-        vec![0; callback_requirements.send_len],
-        vec![0; callback_requirements.receive_len],
-    );
-    let callback_source = vec![0_i32; callback_source_pencil.local_len() * 2];
-    let mut callback_destination = vec![0_i32; callback_destination_pencil.local_len() * 2];
-    test_trace_start();
-    callback_plan
-        .execute_views_with_callback(
-            PencilArrayView::new(
-                &callback_source_pencil,
-                &ExtraShape::new([2]).unwrap(),
-                &callback_source,
-            )
-            .unwrap(),
-            PencilArrayViewMut::new(
-                &callback_destination_pencil,
-                &ExtraShape::new([2]).unwrap(),
-                &mut callback_destination,
-            )
-            .unwrap(),
-            &mut callback_workspace,
-            |_values| {
-                test_trace_event("callback");
-                Ok::<_, ()>(())
-            },
-        )
-        .unwrap();
     assert_eq!(test_trace_finish(), ["unpack", "callback", "send_wait"]);
 }

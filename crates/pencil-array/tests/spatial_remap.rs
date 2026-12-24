@@ -1,11 +1,17 @@
+#[path = "support/alloc.rs"]
+mod alloc;
+#[path = "support/alloc_atomic.rs"]
+mod alloc_atomic;
+
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
     fmt::Debug,
+    marker::PhantomData,
     mem::offset_of,
     sync::Arc,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
+use alloc_atomic::{AtomicOrdinal, fail_nth_allocation, measured};
 use mpi::{
     Count,
     datatype::{Datatype, Equivalence, UncommittedDatatype, UserDatatype},
@@ -18,115 +24,8 @@ use pencil_array::{
     SpatialRemapError, SpatialRemapPlan, all_ranks_succeeded,
 };
 
-struct CountingAllocator;
-
-static TRACK_ALLOCATIONS: AtomicBool = AtomicBool::new(false);
-static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-static ALLOC_ZEROED_CALLS: AtomicUsize = AtomicUsize::new(0);
-static REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-static ALLOCATION_ORDINAL: AtomicUsize = AtomicUsize::new(0);
-static FAIL_AT_ORDINAL: AtomicUsize = AtomicUsize::new(0);
-static ALLOCATION_FAILURE_HIT: AtomicBool = AtomicBool::new(false);
-
-fn count_allocation(counter: &AtomicUsize) -> bool {
-    if !TRACK_ALLOCATIONS.load(Ordering::SeqCst) {
-        return false;
-    }
-    counter.fetch_add(1, Ordering::SeqCst);
-    let ordinal = ALLOCATION_ORDINAL.fetch_add(1, Ordering::SeqCst) + 1;
-    if FAIL_AT_ORDINAL
-        .compare_exchange(ordinal, 0, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
-    {
-        ALLOCATION_FAILURE_HIT.store(true, Ordering::SeqCst);
-        true
-    } else {
-        false
-    }
-}
-
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
-
-// SAFETY: every operation delegates to the matching System allocator method.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if count_allocation(&ALLOC_CALLS) {
-            return std::ptr::null_mut();
-        }
-        // SAFETY: forwarded unchanged to the system allocator.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if count_allocation(&ALLOC_ZEROED_CALLS) {
-            return std::ptr::null_mut();
-        }
-        // SAFETY: forwarded unchanged to the system allocator.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        // SAFETY: forwarded unchanged to the system allocator.
-        unsafe { System.dealloc(pointer, layout) }
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        if count_allocation(&REALLOC_CALLS) {
-            return std::ptr::null_mut();
-        }
-        // SAFETY: forwarded unchanged to the system allocator.
-        unsafe { System.realloc(pointer, layout, size) }
-    }
-}
-
-struct AllocationTracking;
-
-impl Drop for AllocationTracking {
-    fn drop(&mut self) {
-        TRACK_ALLOCATIONS.store(false, Ordering::SeqCst);
-        FAIL_AT_ORDINAL.store(0, Ordering::SeqCst);
-    }
-}
-
-fn run_tracked<T>(fail_ordinal: usize, operation: impl FnOnce() -> T) -> T {
-    ALLOC_CALLS.store(0, Ordering::SeqCst);
-    ALLOC_ZEROED_CALLS.store(0, Ordering::SeqCst);
-    REALLOC_CALLS.store(0, Ordering::SeqCst);
-    ALLOCATION_ORDINAL.store(0, Ordering::SeqCst);
-    FAIL_AT_ORDINAL.store(fail_ordinal, Ordering::SeqCst);
-    ALLOCATION_FAILURE_HIT.store(false, Ordering::SeqCst);
-    TRACK_ALLOCATIONS.store(true, Ordering::SeqCst);
-    let tracking = AllocationTracking;
-    let result = operation();
-    drop(tracking);
-    result
-}
-
-fn measured<T>(operation: impl FnOnce() -> T) -> (T, [usize; 3]) {
-    let result = run_tracked(0, operation);
-    (
-        result,
-        [
-            ALLOC_CALLS.load(Ordering::SeqCst),
-            ALLOC_ZEROED_CALLS.load(Ordering::SeqCst),
-            REALLOC_CALLS.load(Ordering::SeqCst),
-        ],
-    )
-}
-
-fn fail_nth_allocation<T>(
-    ordinal: usize,
-    fail_here: bool,
-    operation: impl FnOnce() -> T,
-) -> (T, usize, bool) {
-    let result = run_tracked(if fail_here { ordinal } else { 0 }, operation);
-    (
-        result,
-        ALLOCATION_ORDINAL.load(Ordering::SeqCst),
-        ALLOCATION_FAILURE_HIT.load(Ordering::SeqCst),
-    )
-}
+static ALLOCATOR: alloc::CountingAllocator<AtomicOrdinal> = alloc::CountingAllocator(PhantomData);
 
 static EQUIVALENCE_CALLS: AtomicUsize = AtomicUsize::new(0);
 static CLONE_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -308,20 +207,24 @@ fn affine_oracle<const N: usize>(
     })
 }
 
+fn filled<T: Copy>(len: usize, value: T) -> Vec<T> {
+    (0..len).map(|_| value).collect()
+}
+
 fn make_values<T, const N: usize, const M: usize>(
     pencil: &Pencil<N, M>,
     extra_count: usize,
     value: impl Fn(usize, usize) -> T,
 ) -> Vec<T> {
-    let length = pencil.local_len() * extra_count;
-    let mut values = Vec::with_capacity(length);
-    for extra in 0..extra_count {
-        for spatial in 0..pencil.local_len() {
-            let global = local_global(pencil, spatial);
-            values.push(value(extra, global_linear(global, *pencil.global_shape())));
-        }
-    }
-    values
+    (0..extra_count)
+        .flat_map(|extra| {
+            (0..pencil.local_len()).map(move |spatial| {
+                let global = local_global(pencil, spatial);
+                (extra, global_linear(global, *pencil.global_shape()))
+            })
+        })
+        .map(|(e, g)| value(e, g))
+        .collect()
 }
 
 fn assert_oracle<T, const N: usize, const M: usize>(
@@ -366,10 +269,9 @@ fn run_case<T>(
     )
     .unwrap();
     let source_data = make_values(source, extra.element_count(), value);
+    let dst_len = destination.local_len() * extra.element_count();
     let initial = value(999, 999);
-    let mut destination_data = std::iter::repeat_with(|| initial)
-        .take(destination.local_len() * extra.element_count())
-        .collect::<Vec<_>>();
+    let mut destination_data = filled(dst_len, initial);
     let mut plan = SpatialRemapPlan::prepare(
         Arc::clone(source),
         Arc::clone(&destination),
@@ -382,18 +284,23 @@ fn run_case<T>(
     let source_before = source_data.to_vec();
     EQUIVALENCE_CALLS.store(0, Ordering::SeqCst);
     CLONE_CALLS.store(0, Ordering::SeqCst);
-    let source_view = PencilArrayView::from_slice(source, &extra, &source_data).unwrap();
-    let destination_view =
-        PencilArrayViewMut::from_slice_mut(&destination, &extra, &mut destination_data).unwrap();
-
-    if measure_first_apply {
-        let (result, counts) = measured(|| plan.apply_views(source_view, destination_view));
+    let apply_measured = |plan: &mut SpatialRemapPlan<T, 3, 2>, src: &[T], dst: &mut [T]| {
+        let sv = PencilArrayView::from_slice(source, &extra, src).unwrap();
+        let dv = PencilArrayViewMut::from_slice_mut(&destination, &extra, dst).unwrap();
+        let (result, counts) = measured(|| plan.apply_views(sv, dv));
         result.unwrap();
-        assert_eq!(counts, [0, 0, 0], "first apply allocated");
+        assert_eq!(counts, [0, 0, 0], "apply allocated");
         assert_eq!(CLONE_CALLS.load(Ordering::SeqCst), 0);
         assert_eq!(EQUIVALENCE_CALLS.load(Ordering::SeqCst), 0);
+    };
+
+    if measure_first_apply {
+        apply_measured(&mut plan, &source_data, &mut destination_data);
     } else {
-        plan.apply_views(source_view, destination_view).unwrap();
+        let sv = PencilArrayView::from_slice(source, &extra, &source_data).unwrap();
+        let dv = PencilArrayViewMut::from_slice_mut(&destination, &extra, &mut destination_data)
+            .unwrap();
+        plan.apply_views(sv, dv).unwrap();
     }
     assert_eq!(source_data, source_before);
     assert_oracle(
@@ -406,27 +313,15 @@ fn run_case<T>(
     );
 
     if measure_first_apply {
-        let mut repeated = std::iter::repeat_with(|| initial)
-            .take(destination.local_len() * extra.element_count())
-            .collect::<Vec<_>>();
-        let repeated_source_data = make_values(source, extra.element_count(), |extra, global| {
-            value(extra + 1000, global)
-        });
-        let source_view =
-            PencilArrayView::from_slice(source, &extra, &repeated_source_data).unwrap();
-        let destination_view =
-            PencilArrayViewMut::from_slice_mut(&destination, &extra, &mut repeated).unwrap();
-        let (result, counts) = measured(|| plan.apply_views(source_view, destination_view));
-        result.unwrap();
-        assert_eq!(counts, [0, 0, 0], "repeated apply allocated");
-        assert_eq!(CLONE_CALLS.load(Ordering::SeqCst), 0);
-        assert_eq!(EQUIVALENCE_CALLS.load(Ordering::SeqCst), 0);
+        let mut repeated = filled(dst_len, initial);
+        let repeated_src = make_values(source, extra.element_count(), |e, g| value(e + 1000, g));
+        apply_measured(&mut plan, &repeated_src, &mut repeated);
         assert_oracle(
             &destination,
             extra.element_count(),
             signs,
             offsets,
-            |extra, global| value(extra + 1000, global),
+            |e, g| value(e + 1000, g),
             &repeated,
         );
         assert_ne!(
@@ -539,9 +434,7 @@ fn spatial_remap_collective_contract_and_oracles() {
     )
     .unwrap();
     let recovered_source = make_values(&source, extra.element_count(), probe_value);
-    let mut recovered_destination = std::iter::repeat_with(|| Probe(0))
-        .take(recovered_source.len())
-        .collect::<Vec<_>>();
+    let mut recovered_destination = filled(recovered_source.len(), Probe(0));
     let source_view = PencilArrayView::from_slice(&source, &extra, &recovered_source).unwrap();
     let destination_view =
         PencilArrayViewMut::from_slice_mut(&source, &extra, &mut recovered_destination).unwrap();
@@ -557,86 +450,83 @@ fn spatial_remap_collective_contract_and_oracles() {
         &recovered_destination,
     );
 
-    run_case(
-        &topology,
-        &source,
-        [0, 1],
-        [0, 1, 2],
-        extra.clone(),
-        [1, 1, 1],
-        [0, 0, 0],
-        probe_value,
-        true,
+    macro_rules! cases {
+        ($(($src:expr, $decomp:expr, $perm:expr, $ex:expr, $signs:expr, $off:expr, $val:expr, $m:expr)),+ $(,)?) => {
+            $(run_case(&topology, $src, $decomp, $perm, $ex, $signs, $off, $val, $m);)+
+        };
+    }
+    cases!(
+        (
+            &source,
+            [0, 1],
+            [0, 1, 2],
+            extra.clone(),
+            [1, 1, 1],
+            [0, 0, 0],
+            probe_value,
+            true
+        ),
+        (
+            &source,
+            [2, 1],
+            [1, 2, 0],
+            extra.clone(),
+            [1, -1, 1],
+            [2, -4, 7],
+            i32_value,
+            false
+        ),
+        (
+            &source,
+            [1, 0],
+            [0, 2, 1],
+            extra.clone(),
+            [-1, 1, -1],
+            [i128::MIN, i128::MAX, i128::MIN],
+            f32_value,
+            false
+        ),
+        (
+            &source,
+            [1, 0],
+            [2, 1, 0],
+            extra.clone(),
+            [1, -1, -1],
+            [i128::MAX, -1, 3],
+            f64_value,
+            false
+        ),
+        (
+            &source,
+            [2, 1],
+            [1, 0, 2],
+            extra.clone(),
+            [-1, -1, 1],
+            [i128::MIN, 1, i128::MAX],
+            complex32_value,
+            false
+        ),
+        (
+            &source,
+            [1, 0],
+            [2, 0, 1],
+            extra.clone(),
+            [1, 1, -1],
+            [0, i128::MAX, i128::MIN],
+            complex64_value,
+            false
+        ),
+        (
+            &source,
+            [2, 1],
+            [2, 1, 0],
+            ExtraShape::new([2, 0]).unwrap(),
+            [-1, 1, 1],
+            [i128::MAX, i128::MIN, 5],
+            i32_value,
+            false
+        ),
     );
-    run_case(
-        &topology,
-        &source,
-        [2, 1],
-        [1, 2, 0],
-        extra.clone(),
-        [1, -1, 1],
-        [2, -4, 7],
-        i32_value,
-        false,
-    );
-    run_case(
-        &topology,
-        &source,
-        [1, 0],
-        [0, 2, 1],
-        extra.clone(),
-        [-1, 1, -1],
-        [i128::MIN, i128::MAX, i128::MIN],
-        f32_value,
-        false,
-    );
-    run_case(
-        &topology,
-        &source,
-        [1, 0],
-        [2, 1, 0],
-        extra.clone(),
-        [1, -1, -1],
-        [i128::MAX, -1, 3],
-        f64_value,
-        false,
-    );
-    run_case(
-        &topology,
-        &source,
-        [2, 1],
-        [1, 0, 2],
-        extra.clone(),
-        [-1, -1, 1],
-        [i128::MIN, 1, i128::MAX],
-        complex32_value,
-        false,
-    );
-    run_case(
-        &topology,
-        &source,
-        [1, 0],
-        [2, 0, 1],
-        extra.clone(),
-        [1, 1, -1],
-        [0, i128::MAX, i128::MIN],
-        complex64_value,
-        false,
-    );
-
-    // A zero-product extra shape still follows the same route and collective path.
-    run_case(
-        &topology,
-        &source,
-        [2, 1],
-        [2, 1, 0],
-        ExtraShape::new([2, 0]).unwrap(),
-        [-1, 1, 1],
-        [i128::MAX, i128::MIN, 5],
-        i32_value,
-        false,
-    );
-    // Most ranks own no spatial values for this positive global shape.
     let tiny = Pencil::<3, 2>::new_permuted(
         Arc::clone(&topology),
         [1, 1, 1],
@@ -644,8 +534,7 @@ fn spatial_remap_collective_contract_and_oracles() {
         AxisPermutation::identity(),
     )
     .unwrap();
-    run_case(
-        &topology,
+    cases!((
         &tiny,
         [2, 1],
         [1, 2, 0],
@@ -653,8 +542,8 @@ fn spatial_remap_collective_contract_and_oracles() {
         [-1, 1, -1],
         [i128::MIN, i128::MAX, -1],
         i32_value,
-        false,
-    );
+        false
+    ));
 
     let split_source = Pencil::<3, 2>::new_permuted(
         Arc::clone(&topology),
@@ -689,8 +578,7 @@ fn spatial_remap_collective_contract_and_oracles() {
             assert!(split_destination.local_len() > 0);
         }
     }
-    run_case(
-        &topology,
+    cases!((
         &split_source,
         [2, 1],
         [1, 2, 0],
@@ -698,8 +586,8 @@ fn spatial_remap_collective_contract_and_oracles() {
         [1; 3],
         [0; 3],
         i32_value,
-        false,
-    );
+        false
+    ));
 
     assert!(offset_of!(PaddedProbe, value) > std::mem::size_of::<u8>());
     let padded_destination = Pencil::<3, 2>::new_permuted(
@@ -718,15 +606,10 @@ fn spatial_remap_collective_contract_and_oracles() {
     .unwrap();
     let padded_extra = ExtraShape::new([2, 3]).unwrap();
     let padded_initial = padded_probe_value(999, 999);
-    let mut padded_destination_data = std::iter::repeat_with(|| padded_initial)
-        .take(padded_destination.local_len() * padded_extra.element_count())
-        .collect::<Vec<_>>();
-    let mut padded_repeated = std::iter::repeat_with(|| padded_initial)
-        .take(padded_destination.local_len() * padded_extra.element_count())
-        .collect::<Vec<_>>();
-    let mut padded_failed_data = std::iter::repeat_with(|| padded_initial)
-        .take(padded_destination.local_len() * padded_extra.element_count())
-        .collect::<Vec<_>>();
+    let padded_len = padded_destination.local_len() * padded_extra.element_count();
+    let mut padded_destination_data = filled(padded_len, padded_initial);
+    let mut padded_repeated = filled(padded_len, padded_initial);
+    let mut padded_failed_data = filled(padded_len, padded_initial);
     let padded_source_data = make_values(&source, padded_extra.element_count(), padded_probe_value);
     let padded_source_fields = padded_fields(&padded_source_data);
     reset_probe_counters();
@@ -741,76 +624,64 @@ fn spatial_remap_collective_contract_and_oracles() {
     .unwrap();
     assert_probe_counters([1, 0, 1, 1, 0]);
 
-    let source_view =
-        PencilArrayView::from_slice(&source, &padded_extra, &padded_source_data).unwrap();
-    let destination_view = PencilArrayViewMut::from_slice_mut(
-        &padded_destination,
-        &padded_extra,
+    let run_padded_ok = |plan: &mut SpatialRemapPlan<PaddedProbe, 3, 2>,
+                         src: &[PaddedProbe],
+                         dst: &mut [PaddedProbe],
+                         offset: usize,
+                         track: bool| {
+        let sv = PencilArrayView::from_slice(&source, &padded_extra, src).unwrap();
+        let dv =
+            PencilArrayViewMut::from_slice_mut(&padded_destination, &padded_extra, dst).unwrap();
+        if track {
+            let (res, allocs) = measured(|| plan.apply_views(sv, dv));
+            res.unwrap();
+            assert_eq!(allocs, [0, 0, 0]);
+        } else {
+            plan.apply_views(sv, dv).unwrap();
+        }
+        assert_oracle(
+            &padded_destination,
+            padded_extra.element_count(),
+            [-1, 1, -1],
+            [3, -4, 7],
+            |e, g| padded_probe_value(e + offset, g),
+            dst,
+        );
+    };
+    run_padded_ok(
+        &mut padded_plan,
+        &padded_source_data,
         &mut padded_destination_data,
-    )
-    .unwrap();
-    let (first_apply, first_apply_allocations) =
-        measured(|| padded_plan.apply_views(source_view, destination_view));
-    first_apply.unwrap();
-    assert_eq!(first_apply_allocations, [0, 0, 0]);
+        0,
+        true,
+    );
     assert_probe_counters([1, 0, 1, 1, 0]);
-    assert_oracle(
-        &padded_destination,
-        padded_extra.element_count(),
-        [-1, 1, -1],
-        [3, -4, 7],
-        padded_probe_value,
-        &padded_destination_data,
-    );
 
-    let changed_padded_source =
-        make_values(&source, padded_extra.element_count(), |extra, global| {
-            padded_probe_value(extra + 1000, global)
-        });
+    let changed_padded_source = make_values(&source, padded_extra.element_count(), |e, g| {
+        padded_probe_value(e + 1000, g)
+    });
     let changed_padded_source_fields = padded_fields(&changed_padded_source);
-    let source_view =
-        PencilArrayView::from_slice(&source, &padded_extra, &changed_padded_source).unwrap();
-    let destination_view = PencilArrayViewMut::from_slice_mut(
-        &padded_destination,
-        &padded_extra,
+    run_padded_ok(
+        &mut padded_plan,
+        &changed_padded_source,
         &mut padded_repeated,
-    )
-    .unwrap();
-    let (repeated_apply, repeated_apply_allocations) =
-        measured(|| padded_plan.apply_views(source_view, destination_view));
-    repeated_apply.unwrap();
-    assert_eq!(repeated_apply_allocations, [0, 0, 0]);
-    assert_ne!(padded_repeated, padded_destination_data);
-    assert_oracle(
-        &padded_destination,
-        padded_extra.element_count(),
-        [-1, 1, -1],
-        [3, -4, 7],
-        |extra, global| padded_probe_value(extra + 1000, global),
-        &padded_repeated,
+        1000,
+        true,
     );
+    assert_ne!(padded_repeated, padded_destination_data);
 
     let repeated_fields_before = padded_fields(&padded_repeated);
     let failed_fields_before = padded_fields(&padded_failed_data);
     let source_view =
         PencilArrayView::from_slice(&source, &padded_extra, &changed_padded_source).unwrap();
     let (failed_apply, failed_apply_allocations) = measured(|| {
-        let destination_view = if rank == 0 {
-            PencilArrayViewMut::from_slice_mut(
-                &padded_wrong_destination,
-                &padded_extra,
-                &mut padded_failed_data,
-            )
-            .unwrap()
+        let (dst_p, dst_buf) = if rank == 0 {
+            (&padded_wrong_destination, &mut padded_failed_data)
         } else {
-            PencilArrayViewMut::from_slice_mut(
-                &padded_destination,
-                &padded_extra,
-                &mut padded_repeated,
-            )
-            .unwrap()
+            (&padded_destination, &mut padded_repeated)
         };
-        padded_plan.apply_views(source_view, destination_view)
+        let dv = PencilArrayViewMut::from_slice_mut(dst_p, &padded_extra, dst_buf).unwrap();
+        padded_plan.apply_views(source_view, dv)
     });
     assert_eq!(failed_apply_allocations, [0, 0, 0]);
     mismatch_result(failed_apply, rank, SpatialRemapError::LayoutMismatch);
@@ -823,24 +694,12 @@ fn spatial_remap_collective_contract_and_oracles() {
     );
     assert_probe_counters([1, 0, 1, 1, 0]);
 
-    let source_view =
-        PencilArrayView::from_slice(&source, &padded_extra, &changed_padded_source).unwrap();
-    let destination_view = PencilArrayViewMut::from_slice_mut(
-        &padded_destination,
-        &padded_extra,
+    run_padded_ok(
+        &mut padded_plan,
+        &changed_padded_source,
         &mut padded_repeated,
-    )
-    .unwrap();
-    padded_plan
-        .apply_views(source_view, destination_view)
-        .unwrap();
-    assert_oracle(
-        &padded_destination,
-        padded_extra.element_count(),
-        [-1, 1, -1],
-        [3, -4, 7],
-        |extra, global| padded_probe_value(extra + 1000, global),
-        &padded_repeated,
+        1000,
+        false,
     );
     assert_probe_counters([1, 0, 1, 1, 0]);
 

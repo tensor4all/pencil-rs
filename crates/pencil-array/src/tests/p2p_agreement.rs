@@ -16,7 +16,7 @@ fn fused_descriptor_and_failure_precedence() {
         2 * WORD_CHUNK,
         2 * WORD_CHUNK + 1,
     ] {
-        let check_p2p = |bad_word: Option<usize>, invalid: bool, reserved: bool| {
+        let begin = |bad_word: Option<usize>| {
             let words = (0..len).map(|i| {
                 if root && Some(i) == bad_word {
                     0
@@ -26,37 +26,30 @@ fn fused_descriptor_and_failure_precedence() {
             });
             let agreement = DescriptorAgreement::begin(&world, len, words);
             assert_eq!(agreement.tail().len(), (len - 1) % WORD_CHUNK + 1);
+            agreement
+        };
+        let local_status = |invalid: bool| {
+            if invalid {
+                Err(TransposeError::SourceLayoutMismatch)
+            } else {
+                Ok(())
+            }
+        };
+        let check_p2p = |bad_word: Option<usize>, invalid: bool, reserved: bool| {
             agree_preflight_and_reservation(
                 &world,
-                &agreement,
-                if invalid {
-                    Err(TransposeError::SourceLayoutMismatch)
-                } else {
-                    Ok(())
-                },
+                &begin(bad_word),
+                local_status(invalid),
                 reserved,
                 TransposeError::CollectivePreconditionFailed,
                 TransposeError::PreparationFailed,
             )
         };
         let check_a2a = |bad_word: Option<usize>, invalid: bool| {
-            let words = (0..len).map(|i| {
-                if root && Some(i) == bad_word {
-                    0
-                } else {
-                    u64::MAX
-                }
-            });
-            let agreement = DescriptorAgreement::begin(&world, len, words);
-            assert_eq!(agreement.tail().len(), (len - 1) % WORD_CHUNK + 1);
             agree_descriptor_and_preflight(
                 &world,
-                &agreement,
-                if invalid {
-                    Err(TransposeError::SourceLayoutMismatch)
-                } else {
-                    Ok(())
-                },
+                &begin(bad_word),
+                local_status(invalid),
                 TransposeError::CollectiveDescriptorMismatch,
                 TransposeError::CollectivePreconditionFailed,
             )

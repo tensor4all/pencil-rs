@@ -1,3 +1,6 @@
+#[path = "support/mpi_check.rs"]
+mod mpi_check;
+
 use mpi::topology::Communicator;
 use num_complex::Complex64;
 use pencil_array::*;
@@ -52,32 +55,7 @@ fn pointwise(p: &Arc<Pencil<2, 1>>) {
     assert_eq!(owned_out.as_slice(), out.as_slice());
 
     let before = out.as_slice().to_vec();
-    let bad = array(p, &[2, 2], 1);
-    assert!(pointwise2(&a, &bad, &mut out, |_, _| { panic!("invalid callback") }).is_err());
-    assert_eq!(out.as_slice(), before);
     let other = Pencil::new(p.topology().clone(), *p.global_shape(), [0]).unwrap();
-    let bad = array(&other, &[2, 1], 1);
-    assert!(pointwise2(&a, &bad, &mut out, |_, _| panic!("layout callback")).is_err());
-    assert_eq!(out.as_slice(), before);
-    struct NonClone(i64);
-    let mut nc = PencilArray::from_vec(
-        p.clone(),
-        ExtraShape::new([2, 3]).unwrap(),
-        (0..out.len()).map(|_| NonClone(1)).collect(),
-    )
-    .unwrap();
-    pointwise2_in_place(&mut nc, &b, |x, y| NonClone(x.0 + y)).unwrap();
-    assert!(nc.as_slice().iter().all(|v| v.0 >= 101));
-    pointwise2_in_place_views(nc.view_mut(), b.view(), |x, y| NonClone(x.0 - y)).unwrap();
-    assert!(nc.as_slice().iter().all(|v| v.0 == 1));
-    let bad_rank = array(p, &[1], 1);
-    assert!(
-        pointwise2(&a, &bad_rank, &mut out, |_, _| panic!(
-            "extra rank callback"
-        ))
-        .is_err()
-    );
-    assert_eq!(out.as_slice(), before);
     let topology = MpiTopology::<1>::new(
         p.topology().communicator(),
         [p.topology().communicator().size() as usize],
@@ -90,17 +68,28 @@ fn pointwise(p: &Arc<Pencil<2, 1>>) {
         AxisPermutation::new([1, 0]).unwrap(),
     )
     .unwrap();
-    let bad_topology = array(&different, &[2, 1], 1);
-    assert!(
-        pointwise2(&a, &bad_topology, &mut out, |_, _| panic!(
-            "topology callback"
-        ))
-        .is_err()
-    );
-    assert_eq!(out.as_slice(), before);
-    let empty = array(p, &[0], 1);
-    let singleton = array(p, &[1], 1);
-    let mut empty_out = array(p, &[0], 9);
+    for bad in [
+        array(p, &[2, 2], 1),
+        array(&other, &[2, 1], 1),
+        array(p, &[1], 1),
+        array(&different, &[2, 1], 1),
+    ] {
+        assert!(pointwise2(&a, &bad, &mut out, |_, _| panic!("rejected callback")).is_err());
+        assert_eq!(out.as_slice(), before);
+    }
+    struct NonClone(i64);
+    let mut nc = PencilArray::from_vec(
+        p.clone(),
+        ExtraShape::new([2, 3]).unwrap(),
+        (0..out.len()).map(|_| NonClone(1)).collect(),
+    )
+    .unwrap();
+    pointwise2_in_place(&mut nc, &b, |x, y| NonClone(x.0 + y)).unwrap();
+    assert!(nc.as_slice().iter().all(|v| v.0 >= 101));
+    pointwise2_in_place_views(nc.view_mut(), b.view(), |x, y| NonClone(x.0 - y)).unwrap();
+    assert!(nc.as_slice().iter().all(|v| v.0 == 1));
+    let (empty, singleton, mut empty_out) =
+        (array(p, &[0], 1), array(p, &[1], 1), array(p, &[0], 9));
     pointwise2(&empty, &singleton, &mut empty_out, |_, _| {
         panic!("empty callback")
     })
@@ -314,84 +303,122 @@ fn empty_overflow_shapes(p: &Arc<Pencil<2, 1>>) {
     }
 }
 
-// Broadcast count and stride overflows are agreed before any callback runs.
-// Rank-local allocation failures for prepared integer partials are covered by
-// tests/mapped_reduction_alloc.rs.
-fn preparation_failures(topology: &Arc<MpiTopology<1>>) {
+fn preparation_failures(topology: &Arc<MpiTopology<1>>, size: usize) {
     let p = Pencil::<2, 1>::new(topology.clone(), [1, 1], [0]).unwrap();
     let make = |dims: &[usize]| {
         let extra = ExtraShape::new(dims).unwrap();
-        let len = extra.element_count() * p.local_len();
-        PencilArray::from_vec(p.clone(), extra, vec![(); len]).unwrap()
+        PencilArray::from_vec(
+            p.clone(),
+            extra.clone(),
+            vec![(); extra.element_count() * p.local_len()],
+        )
+        .unwrap()
     };
-    let huge = make(&[usize::MAX, 1]);
-    let two = make(&[1, 2]);
+    let (huge, two, small) = (make(&[usize::MAX, 1]), make(&[1, 2]), make(&[1]));
     assert!(
         map_reduce2(
             &huge.view(),
             &two.view(),
             0i64,
-            |_, _| panic!("overflow callback"),
+            |_, _| panic!(),
             |x, y| x + y
         )
         .is_err()
     );
-    assert!(
-        zip_sum_by(&huge.view(), &two.view(), |_, _| -> f64 {
-            panic!("overflow callback")
-        })
-        .is_err()
-    );
-    assert!(
-        zip_norm_by(&huge.view(), &two.view(), |_, _| -> f64 {
-            panic!("overflow callback")
-        })
-        .is_err()
-    );
-    let small = make(&[1]);
+    assert!(zip_sum_by(&huge.view(), &two.view(), |_, _| -> f64 { panic!() }).is_err());
+    assert!(zip_norm_by(&huge.view(), &two.view(), |_, _| -> f64 { panic!() }).is_err());
     assert_eq!(
         zip_sum_by(&small.view(), &small.view(), |_, _| 1i64).unwrap(),
         1
     );
+
+    let no_inputs: [PencilArrayView<'_, i64, 2, 1>; 0] = [];
+    let empty_many = map_reduce_many(
+        topology.communicator(),
+        &no_inputs,
+        0i64,
+        |_| 0i64,
+        |l, r| l + r,
+    );
+
+    let pencil = Pencil::<2, 1>::new_permuted(
+        Arc::clone(topology),
+        [2 * size, 3],
+        [0],
+        AxisPermutation::new([1, 0]).unwrap(),
+    )
+    .unwrap();
+    let permuted = pencil
+        .with_permutation(AxisPermutation::new([0, 1]).unwrap())
+        .unwrap();
+    let extra = ExtraShape::new([2]).unwrap();
+    let short_err = ArrayError::StorageLengthMismatch {
+        required: 12,
+        actual: 11,
+    };
+    let huge_extra = ExtraShape::new([usize::MAX / 2 + 1]).unwrap();
+    let overflow = ArrayError::Geometry(GeometryError::SizeOverflow);
+    let local_ok = empty_many == Err(CollectiveError::CollectivePreconditionFailed)
+        && PencilArrayView::from_slice(&pencil, &extra, &[0i64; 11]).unwrap_err() == short_err
+        && PencilArray::<i64, 2, 1>::from_vec(Arc::clone(&pencil), extra.clone(), vec![0i64; 11])
+            .unwrap_err()
+            == short_err
+        && ManyPencilArray::<i64, 2, 1>::from_vec(
+            vec![Arc::clone(&pencil), Arc::clone(&permuted)],
+            0,
+            extra,
+            vec![0i64; 11],
+        )
+        .unwrap_err()
+            == short_err
+        && PencilArrayView::from_slice(&pencil, &huge_extra, &[] as &[i64]).unwrap_err()
+            == overflow
+        && PencilArray::<i64, 2, 1>::from_vec(Arc::clone(&pencil), huge_extra.clone(), Vec::new())
+            .unwrap_err()
+            == overflow
+        && ManyPencilArray::<i64, 2, 1>::from_vec(
+            vec![Arc::clone(&pencil), Arc::clone(&permuted)],
+            0,
+            huge_extra,
+            Vec::new(),
+        )
+        .unwrap_err()
+            == overflow;
+    mpi_check::check_all(topology.communicator(), local_ok);
 }
 
-// Two-input validation must keep its historical error precedence: layouts are
-// checked before extents, and the left input reports before the right. The
-// in-place destination is its own output, so its extents are always valid;
-// there the layout check still wins over an invalid right extent.
 fn pointwise_two_input_error_precedence(p: &Arc<Pencil<2, 1>>) {
     let other = Pencil::new(p.topology().clone(), *p.global_shape(), [0]).unwrap();
-    let check_views = |left: &PencilArray<i64, 2, 1>,
-                       right: &PencilArray<i64, 2, 1>,
-                       expected: PointwiseError| {
+    let check = |in_place: bool,
+                 left: &PencilArray<i64, 2, 1>,
+                 right: &PencilArray<i64, 2, 1>,
+                 expected: PointwiseError| {
         let mut out = array(p, &[2, 3], -1i64);
         let calls = Cell::new(0);
-        let error = pointwise2_views(left.view(), right.view(), out.view_mut(), |_, _| {
-            calls.set(calls.get() + 1);
-            0
-        })
+        let err = if in_place {
+            pointwise2_in_place_views(out.view_mut(), right.view(), |_, _| {
+                calls.set(calls.get() + 1);
+                0
+            })
+        } else {
+            pointwise2_views(left.view(), right.view(), out.view_mut(), |_, _| {
+                calls.set(calls.get() + 1);
+                0
+            })
+        }
         .unwrap_err();
-        assert_eq!((error, calls.get()), (expected, 0));
-        assert!(out.as_slice().iter().all(|&value| value == -1));
+        assert_eq!((err, calls.get()), (expected, 0));
+        assert!(out.as_slice().iter().all(|&v| v == -1));
     };
-    let check_in_place = |right: &PencilArray<i64, 2, 1>, expected: PointwiseError| {
-        let mut dst = array(p, &[2, 3], -1i64);
-        let calls = Cell::new(0);
-        let error = pointwise2_in_place_views(dst.view_mut(), right.view(), |_, _| {
-            calls.set(calls.get() + 1);
-            0
-        })
-        .unwrap_err();
-        assert_eq!((error, calls.get()), (expected, 0));
-        assert!(dst.as_slice().iter().all(|&value| value == -1));
-    };
-
-    check_views(
+    let dummy = array(p, &[2, 3], 0);
+    check(
+        false,
         &array(p, &[2, 2], 1),
         &array(&other, &[2, 3], 2),
         PointwiseError::IncompatiblePencils,
     );
-    check_views(
+    check(
+        false,
         &array(p, &[2], 1),
         &array(p, &[2, 2], 2),
         PointwiseError::ExtraRankMismatch {
@@ -399,11 +426,15 @@ fn pointwise_two_input_error_precedence(p: &Arc<Pencil<2, 1>>) {
             actual: 1,
         },
     );
-    check_in_place(
+    check(
+        true,
+        &dummy,
         &array(&other, &[2, 2], 2),
         PointwiseError::IncompatiblePencils,
     );
-    check_in_place(
+    check(
+        true,
+        &dummy,
         &array(p, &[2, 2], 2),
         PointwiseError::ExtraExtentMismatch {
             axis: 1,
@@ -419,7 +450,7 @@ fn array_ops() {
     let world = universe.world();
     let size = world.size() as usize;
     let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
-    preparation_failures(&topology);
+    preparation_failures(&topology, size);
     for shape in [[size * 2 + 1, 3], [1, 1]] {
         let p = Pencil::new_permuted(
             topology.clone(),
