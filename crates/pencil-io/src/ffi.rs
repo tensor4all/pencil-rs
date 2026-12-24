@@ -12,144 +12,6 @@ use std::ptr;
 
 use mpi::ffi;
 
-#[cfg(test)]
-mod test_hooks {
-    use super::*;
-    use std::{cell::Cell, os::raw::c_char, thread::LocalKey};
-
-    thread_local! {
-        pub(crate) static DUPLICATE_CALLS: Cell<usize> = const { Cell::new(0) };
-        pub(crate) static AT_CALLS: Cell<[usize; 5]> = const { Cell::new([0; 5]) };
-        pub(crate) static FILE_CALLS: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
-        pub(crate) static FAIL_FILE_SYNC: Cell<bool> = const { Cell::new(false) };
-        pub(crate) static FAIL_BYTE_RESET: Cell<usize> = const { Cell::new(0) };
-        pub(crate) static FAIL_SESSION_CLEANUP: Cell<u8> = const { Cell::new(0) };
-        pub(crate) static FAIL_GET_SIZE: Cell<u8> = const { Cell::new(0) };
-        pub(crate) static FAIL_INDEPENDENT_READ: Cell<u8> = const { Cell::new(0) };
-        pub(super) static PAYLOAD_CALLS: Cell<[usize; 6]> = const { Cell::new([0; 6]) };
-        static INFO_ARGUMENTS: Cell<[i64; 3]> = const { Cell::new([-1; 3]) };
-    }
-
-    pub(super) const GET_SIZE_ERROR: u8 = 1;
-    pub(super) const GET_SIZE_PLUS_ONE: u8 = 3;
-
-    pub(super) fn take_post_call_byte_reset_fault() -> bool {
-        FAIL_BYTE_RESET.with(|f| {
-            let remaining = f.get();
-            f.set(remaining.saturating_sub(1));
-            remaining == 1
-        })
-    }
-
-    #[cfg(feature = "parallel-hdf5")]
-    thread_local! {
-        pub(crate) static FILTER_CAPABILITIES: Cell<Option<u32>> = const { Cell::new(None) };
-        pub(crate) static HDF_FILE_CALLS: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
-        pub(crate) static FAIL_XFER_MODE: Cell<bool> = const { Cell::new(false) };
-    }
-
-    pub(super) fn bump<const N: usize>(calls: &'static LocalKey<Cell<[usize; N]>>, index: usize) {
-        calls.with(|c| {
-            let mut n = c.get();
-            n[index] += 1;
-            c.set(n);
-        });
-    }
-
-    pub(super) fn record_at(write: bool, collective: bool, len: usize) {
-        AT_CALLS.with(|c| {
-            let mut n = c.get();
-            n[usize::from(!write) * 2 + usize::from(!collective)] += 1;
-            if !write {
-                n[4] += len;
-            }
-            c.set(n);
-        });
-    }
-
-    pub(super) fn cleanup_fault(stage: u8, name: &str, code: i32) -> i32 {
-        if FAIL_SESSION_CLEANUP.with(|f| f.get() == stage) {
-            eprintln!("{name} fault after native cleanup");
-            ffi::MPI_ERR_OTHER as i32
-        } else {
-            code
-        }
-    }
-
-    pub(super) fn inspect_info_argument(info: ffi::MPI_Info, index: usize) {
-        let mut value = -1;
-        // SAFETY: `info` is the live argument passed immediately to the native call;
-        // `MPI_Info_get` writes at most the fixed buffer length including NUL.
-        unsafe {
-            if info != ffi::RSMPI_INFO_NULL {
-                let mut bytes = [0 as c_char; 64];
-                let mut flag = 0;
-                assert_eq!(
-                    ffi::MPI_Info_get(
-                        info,
-                        c"cb_buffer_size".as_ptr(),
-                        63,
-                        bytes.as_mut_ptr(),
-                        &mut flag
-                    ),
-                    ffi::MPI_SUCCESS as i32
-                );
-                if flag != 0 {
-                    value = CStr::from_ptr(bytes.as_ptr())
-                        .to_str()
-                        .unwrap()
-                        .parse()
-                        .unwrap();
-                }
-            }
-        }
-        INFO_ARGUMENTS.with(|c| {
-            let mut args = c.get();
-            args[index] = value;
-            c.set(args);
-        });
-    }
-
-    pub(crate) fn test_at_calls() -> [usize; 5] {
-        AT_CALLS.with(Cell::get)
-    }
-    pub(crate) fn test_payload_calls() -> [usize; 6] {
-        PAYLOAD_CALLS.with(Cell::get)
-    }
-    pub(crate) fn test_info_arguments() -> [i64; 3] {
-        INFO_ARGUMENTS.with(Cell::get)
-    }
-
-    pub(crate) fn test_file_byte_offsets(file: MPI_File) -> [i64; 2] {
-        // SAFETY: test supplies a retained live file; both outputs are writable.
-        unsafe {
-            let mut offsets = [0; 2];
-            for (i, offset) in offsets.iter_mut().enumerate() {
-                assert_eq!(
-                    ffi::MPI_File_get_byte_offset(file, i as i64, offset),
-                    ffi::MPI_SUCCESS as i32
-                );
-            }
-            offsets
-        }
-    }
-
-    pub(crate) fn test_comm_errhandler_token(comm: ffi::MPI_Comm) -> Result<i32, i32> {
-        let mut handler = comm_get_errhandler(comm)?;
-        // SAFETY: `handler` is the live value returned by `MPI_Comm_get_errhandler`.
-        let token = unsafe { ffi::RSMPI_Errhandler_c2f(handler) };
-        let code = errhandler_free(&mut handler);
-        if code == ffi::MPI_SUCCESS as c_int {
-            Ok(token)
-        } else {
-            Err(code)
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) use test_hooks::*;
-
 pub(crate) use mpi::ffi::{
     MPI_Comm, MPI_Datatype, MPI_Errhandler, MPI_File, MPI_Info, MPI_Offset, MPI_SUCCESS,
 };
@@ -1163,6 +1025,144 @@ pub(crate) mod hdf5 {
                     h5d::H5Dread(dataset, mem_type, mem_space, file_space, xfer, p)
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) use test_hooks::*;
+
+#[cfg(test)]
+mod test_hooks {
+    use super::*;
+    use std::{cell::Cell, os::raw::c_char, thread::LocalKey};
+
+    thread_local! {
+        pub(crate) static DUPLICATE_CALLS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static AT_CALLS: Cell<[usize; 5]> = const { Cell::new([0; 5]) };
+        pub(crate) static FILE_CALLS: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
+        pub(crate) static FAIL_FILE_SYNC: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static FAIL_BYTE_RESET: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static FAIL_SESSION_CLEANUP: Cell<u8> = const { Cell::new(0) };
+        pub(crate) static FAIL_GET_SIZE: Cell<u8> = const { Cell::new(0) };
+        pub(crate) static FAIL_INDEPENDENT_READ: Cell<u8> = const { Cell::new(0) };
+        pub(super) static PAYLOAD_CALLS: Cell<[usize; 6]> = const { Cell::new([0; 6]) };
+        static INFO_ARGUMENTS: Cell<[i64; 3]> = const { Cell::new([-1; 3]) };
+    }
+
+    pub(super) const GET_SIZE_ERROR: u8 = 1;
+    pub(super) const GET_SIZE_PLUS_ONE: u8 = 3;
+
+    pub(super) fn take_post_call_byte_reset_fault() -> bool {
+        FAIL_BYTE_RESET.with(|f| {
+            let remaining = f.get();
+            f.set(remaining.saturating_sub(1));
+            remaining == 1
+        })
+    }
+
+    #[cfg(feature = "parallel-hdf5")]
+    thread_local! {
+        pub(crate) static FILTER_CAPABILITIES: Cell<Option<u32>> = const { Cell::new(None) };
+        pub(crate) static HDF_FILE_CALLS: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
+        pub(crate) static FAIL_XFER_MODE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn bump<const N: usize>(calls: &'static LocalKey<Cell<[usize; N]>>, index: usize) {
+        calls.with(|c| {
+            let mut n = c.get();
+            n[index] += 1;
+            c.set(n);
+        });
+    }
+
+    pub(super) fn record_at(write: bool, collective: bool, len: usize) {
+        AT_CALLS.with(|c| {
+            let mut n = c.get();
+            n[usize::from(!write) * 2 + usize::from(!collective)] += 1;
+            if !write {
+                n[4] += len;
+            }
+            c.set(n);
+        });
+    }
+
+    pub(super) fn cleanup_fault(stage: u8, name: &str, code: i32) -> i32 {
+        if FAIL_SESSION_CLEANUP.with(|f| f.get() == stage) {
+            eprintln!("{name} fault after native cleanup");
+            ffi::MPI_ERR_OTHER as i32
+        } else {
+            code
+        }
+    }
+
+    pub(super) fn inspect_info_argument(info: ffi::MPI_Info, index: usize) {
+        let mut value = -1;
+        // SAFETY: `info` is the live argument passed immediately to the native call;
+        // `MPI_Info_get` writes at most the fixed buffer length including NUL.
+        unsafe {
+            if info != ffi::RSMPI_INFO_NULL {
+                let mut bytes = [0 as c_char; 64];
+                let mut flag = 0;
+                assert_eq!(
+                    ffi::MPI_Info_get(
+                        info,
+                        c"cb_buffer_size".as_ptr(),
+                        63,
+                        bytes.as_mut_ptr(),
+                        &mut flag
+                    ),
+                    ffi::MPI_SUCCESS as i32
+                );
+                if flag != 0 {
+                    value = CStr::from_ptr(bytes.as_ptr())
+                        .to_str()
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                }
+            }
+        }
+        INFO_ARGUMENTS.with(|c| {
+            let mut args = c.get();
+            args[index] = value;
+            c.set(args);
+        });
+    }
+
+    pub(crate) fn test_at_calls() -> [usize; 5] {
+        AT_CALLS.with(Cell::get)
+    }
+    pub(crate) fn test_payload_calls() -> [usize; 6] {
+        PAYLOAD_CALLS.with(Cell::get)
+    }
+    pub(crate) fn test_info_arguments() -> [i64; 3] {
+        INFO_ARGUMENTS.with(Cell::get)
+    }
+
+    pub(crate) fn test_file_byte_offsets(file: MPI_File) -> [i64; 2] {
+        // SAFETY: test supplies a retained live file; both outputs are writable.
+        unsafe {
+            let mut offsets = [0; 2];
+            for (i, offset) in offsets.iter_mut().enumerate() {
+                assert_eq!(
+                    ffi::MPI_File_get_byte_offset(file, i as i64, offset),
+                    ffi::MPI_SUCCESS as i32
+                );
+            }
+            offsets
+        }
+    }
+
+    pub(crate) fn test_comm_errhandler_token(comm: ffi::MPI_Comm) -> Result<i32, i32> {
+        let mut handler = comm_get_errhandler(comm)?;
+        // SAFETY: `handler` is the live value returned by `MPI_Comm_get_errhandler`.
+        let token = unsafe { ffi::RSMPI_Errhandler_c2f(handler) };
+        let code = errhandler_free(&mut handler);
+        if code == ffi::MPI_SUCCESS as c_int {
+            Ok(token)
+        } else {
+            Err(code)
         }
     }
 }
