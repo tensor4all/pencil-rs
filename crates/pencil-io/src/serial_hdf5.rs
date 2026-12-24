@@ -13,10 +13,10 @@ use hdf5_metno::{
     Attribute as Hdf5Attribute, Dataset, Dataspace, Datatype, File, globals::H5E_FILE,
     plist::FileAccess,
 };
-use hdf5_metno_sys::{h5a, h5d, h5e, h5f, h5i::hid_t, h5p::H5P_DEFAULT, h5s::H5S_MAX_RANK, h5t};
+use hdf5_metno_sys::{h5d, h5e, h5f, h5i::hid_t, h5p::H5P_DEFAULT, h5s::H5S_MAX_RANK};
 
 use crate::hdf5_schema::{
-    Attribute, Metadata, MetadataIssue, ShapeMetadata, ShapeRule, metadata_acceptance,
+    self, Attribute, Metadata, MetadataIssue, ShapeMetadata, ShapeRule, metadata_acceptance,
 };
 use crate::serial_layout_kernel::{self, SerialLayoutKernelError};
 use crate::{
@@ -376,63 +376,30 @@ fn current_error_is_file_lock() -> bool {
 // These helpers are private and always run under hdf5_metno's reentrant lock,
 // including when the installed serial HDF5 library was built without thread safety.
 fn datatype<T: IoElement>() -> Result<Datatype, IoError> {
-    let spec = crate::hdf5_schema::scalar_spec(T::CODE).expect("IoElement is sealed");
-    // SAFETY: predefined scalar IDs are initialized by globals; both constructors
-    // return a new owned datatype, immediately transferred to an RAII handle.
-    let datatype: Datatype = native(
-        unsafe {
-            hdf5_metno::from_id(if spec.complex {
-                h5t::H5Tcreate(h5t::H5T_class_t::H5T_COMPOUND, spec.width)
-            } else {
-                h5t::H5Tcopy(spec.base)
-            })
-        },
-        "HDF5 serial datatype create",
-    )?;
-    if spec.complex {
-        for (name, offset) in [(c"r", 0), (c"i", spec.width / 2)] {
-            // SAFETY: live compound/scalar IDs; the two fields exactly fill the
-            // compound, with static NUL-terminated names and no padding.
-            if unsafe { h5t::H5Tinsert(datatype.id(), name.as_ptr(), offset, spec.base) } < 0 {
-                return Err(IoError::Native {
-                    operation: "HDF5 serial complex datatype",
-                    code: -1,
-                });
-            }
-        }
-    }
-    Ok(datatype)
-}
-
-fn attribute_datatype() -> Result<Datatype, IoError> {
-    // v4 header attributes are always `u64`, whatever the payload scalar set is.
-    // SAFETY: `H5T_STD_U64LE` is a predefined scalar ID initialized by globals;
-    // `H5Tcopy` returns a new owned datatype for the RAII handle.
+    let id = hdf5_schema::type_from_kind_with(T::CODE, T::WIDTH, || {})
+        .map_err(|(op, _)| native_error(op))?;
+    // SAFETY: `type_from_kind_with` returned a newly owned datatype identifier.
     native(
-        unsafe { hdf5_metno::from_id(h5t::H5Tcopy(*hdf5_metno::globals::H5T_STD_U64LE)) },
-        "HDF5 serial attribute datatype",
+        unsafe { hdf5_metno::from_id(id) },
+        "HDF5 serial datatype create",
     )
 }
 
 fn write_attribute(dataset: &Dataset, name: &CStr, values: &[u64]) -> Result<(), IoError> {
-    let datatype = attribute_datatype()?;
     let space = native(
         Dataspace::try_new([values.len()]),
         "HDF5 serial attribute space",
     )?;
-    // SAFETY: live dataset/type/space, validated static attribute name, default
-    // property lists. from_id takes ownership of the newly created attribute.
+    let id = hdf5_schema::attr_create(
+        dataset.id(),
+        name,
+        *hdf5_metno::globals::H5T_STD_U64LE,
+        space.id(),
+    )
+    .map_err(|_| native_error("HDF5 serial attribute create"))?;
+    // SAFETY: `attr_create` returned a newly created owned attribute handle.
     let attribute: Hdf5Attribute = native(
-        unsafe {
-            hdf5_metno::from_id(h5a::H5Acreate2(
-                dataset.id(),
-                name.as_ptr(),
-                datatype.id(),
-                space.id(),
-                H5P_DEFAULT,
-                H5P_DEFAULT,
-            ))
-        },
+        unsafe { hdf5_metno::from_id(id) },
         "HDF5 serial attribute create",
     )?;
     native(attribute.write_raw(values), "HDF5 serial attribute write")
@@ -442,31 +409,10 @@ fn write_attribute(dataset: &Dataset, name: &CStr, values: &[u64]) -> Result<(),
 // must use checked conversion, especially on 32-bit hosts, before allocating
 // or passing a native dataspace to H5Dread/H5Aread.
 fn native_shape(space: &Dataspace) -> Result<Vec<usize>, IoError> {
-    // SAFETY: live dataspace. Query rank before providing a fixed-size output;
-    // the same HDF5 lock remains held throughout both calls.
-    let rank = unsafe { hdf5_metno_sys::h5s::H5Sget_simple_extent_ndims(space.id()) };
-    if !(0..=H5S_MAX_RANK as i32).contains(&rank) {
-        return Err(IoError::InvalidFile {
-            reason: "HDF5 native rank",
-        });
-    }
-    let mut dims = [0; H5S_MAX_RANK as usize];
-    // SAFETY: dims has room for every validated axis; maxdims is optional.
-    if unsafe {
-        hdf5_metno_sys::h5s::H5Sget_simple_extent_dims(
-            space.id(),
-            dims.as_mut_ptr(),
-            std::ptr::null_mut(),
-        )
-    } != rank
-    {
-        return Err(IoError::InvalidFile {
-            reason: "HDF5 native dimensions",
-        });
-    }
-    dims[..rank as usize]
-        .iter()
-        .map(|&dim| {
+    hdf5_schema::space_shape(space.id())
+        .map_err(|(reason, _)| IoError::InvalidFile { reason })?
+        .into_iter()
+        .map(|dim| {
             usize::try_from(dim).map_err(|_| IoError::SizeLimit {
                 what: "HDF5 native dimension",
             })
@@ -496,7 +442,9 @@ fn read_attribute(
     };
     if len > MAX_PROTOCOL_RANK
         || expected_len.is_some_and(|expected| len != expected)
-        || native(attribute.dtype(), "HDF5 serial attribute type")? != attribute_datatype()?
+        || !hdf5_schema::header_attribute_type_matches(
+            native(attribute.dtype(), "HDF5 serial attribute type")?.id(),
+        )
     {
         return Err(malformed());
     }
@@ -551,20 +499,15 @@ fn validate_metadata<T: IoElement>(
         });
     }
     let stored_extra = if !Attribute::ExtraShape.present(extra.len()) {
-        // SAFETY: live dataset and static NUL-terminated attribute name.
-        match unsafe { h5a::H5Aexists(dataset.id(), Attribute::ExtraShape.name().as_ptr()) } {
-            0 => {}
-            code if code < 0 => {
-                return Err(IoError::Native {
-                    operation: "HDF5 serial attribute exists",
-                    code: i64::from(code),
-                });
+        if hdf5_schema::attr_exists(dataset.id(), Attribute::ExtraShape.name()).map_err(|code| {
+            IoError::Native {
+                operation: "HDF5 serial attribute exists",
+                code: i64::from(code),
             }
-            _ => {
-                return Err(IoError::MetadataMismatch {
-                    field: "extra shape",
-                });
-            }
+        })? {
+            return Err(IoError::MetadataMismatch {
+                field: "extra shape",
+            });
         }
         Vec::new()
     } else {

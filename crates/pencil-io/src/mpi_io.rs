@@ -325,23 +325,21 @@ where
         .checked_add(header.payload_bytes)
         .expect("validated file size does not overflow");
 
-    let duplicate = duplicate_comm(comm)?;
-    let (file, duplicate) = open_io_file(
+    let result = NativeFileScope::open_mpi(
         comm,
-        duplicate,
         &path_c,
         FileOpenMode::Write,
         native_info,
         "MPI-IO file error-handler setup",
-    )?;
-    let mut datatype = None;
-    let result = (|| -> Result<(), IoError> {
-        if write_root_bytes(comm, file.raw, 0, &header.bytes, "MPI-IO header write").is_err() {
+    )?
+    .run(info, |scope| {
+        let raw = scope.file();
+        if write_root_bytes(comm, raw, 0, &header.bytes, "MPI-IO header write").is_err() {
             return Err(IoError::WriteIncomplete {
                 stage: "header write",
             });
         }
-        let header_flush = ffi::file_sync(file.raw).checked_success();
+        let header_flush = ffi::file_sync(raw).checked_success();
         if let Err(agreement) = agree_phase(comm, header_flush.is_ok(), "MPI-IO header flush") {
             return Err(header_flush
                 .err()
@@ -350,18 +348,16 @@ where
                 })
                 .unwrap_or(agreement));
         }
-        let (native, filetype) =
-            create_subarray_datatype(comm, &layout, || IoError::WriteIncomplete {
-                stage: "byte-subarray preparation",
-            })?;
-        datatype = native;
+        let filetype = scope.subarray(&layout, || IoError::WriteIncomplete {
+            stage: "byte-subarray preparation",
+        })?;
         // Explicit-offset MPI-IO offsets are expressed in the current view's
         // etypes. The shared helper restores the byte view before writing the
         // marker at header byte 24.
         let mut marker_attempted = false;
         write_payload_and_commit(
             comm,
-            file.raw,
+            raw,
             native_info,
             mode,
             header_offset,
@@ -380,10 +376,8 @@ where
             &mut marker_attempted,
         )
         .map_err(write_payload_error)
-    })();
+    });
 
-    finish_resources(comm, duplicate, file, datatype);
-    drop(info);
     result?;
     post_marker_cleanup(comm, inject_post_cleanup_failure)
 }
@@ -516,18 +510,16 @@ where
     let native_info = info.as_ref().map_or_else(ffi::info_null, |i| i.raw);
     reserve_agreed(comm, &mut staging, staging_len, "read preparation")?;
 
-    let duplicate = duplicate_comm(comm)?;
-    let (file, duplicate) = open_io_file(
+    let plan_result = NativeFileScope::open_mpi(
         comm,
-        duplicate,
         &path_c,
         FileOpenMode::Read,
         native_info,
         "MPI-IO file setup",
-    )?;
-    let mut datatype = None;
-    let plan_result = (|| {
-        let file_size_result = ffi::file_get_size(file.raw);
+    )?
+    .run(info, |scope| {
+        let (raw, dup_raw) = (scope.file(), scope.comm_raw());
+        let file_size_result = ffi::file_get_size(raw);
         let size_ok =
             matches!(file_size_result, Ok(size) if size >= 0 && u64::try_from(size).is_ok());
         if let Err(agreement) = agree_phase(comm, size_ok, "MPI-IO file size") {
@@ -555,14 +547,14 @@ where
         let mut prefix = [0u8; HEADER_PREFIX_BYTES];
         root_read_broadcast(
             comm,
-            file.raw,
+            raw,
             0,
             &mut prefix,
             "MPI-IO header prefix read",
             Some((
                 "MPI-IO header prefix broadcast",
                 "MPI_Bcast(header prefix)",
-                duplicate.raw,
+                dup_raw,
             )),
         )?;
 
@@ -586,14 +578,14 @@ where
         reserve_agreed(comm, &mut full_header, header_len, "header allocation")?;
         root_read_broadcast(
             comm,
-            file.raw,
+            raw,
             0,
             &mut full_header,
             "MPI-IO complete header read",
             Some((
                 "MPI-IO complete header broadcast",
                 "MPI_Bcast(header)",
-                duplicate.raw,
+                dup_raw,
             )),
         )?;
 
@@ -616,14 +608,12 @@ where
         let header = header_result.expect("header metadata agreement established");
         let header_offset = to_offset(header.payload_offset)?;
 
-        let (native, filetype) =
-            create_subarray_datatype(comm, &layout, || IoError::CollectivePrecondition {
-                phase: "MPI byte-subarray preparation",
-            })?;
-        datatype = native;
+        let filetype = scope.subarray(&layout, || IoError::CollectivePrecondition {
+            phase: "MPI byte-subarray preparation",
+        })?;
         read_payload(
             comm,
-            file.raw,
+            raw,
             native_info,
             mode,
             header_offset,
@@ -644,10 +634,8 @@ where
             return Err(plan_result.err().unwrap_or(agreement));
         }
         Ok(plan_result.expect("read physical staging agreement established"))
-    })();
+    });
 
-    finish_resources(comm, duplicate, file, datatype);
-    drop(info);
     let plan = plan_result?;
     post_read_cleanup(comm, inject_post_cleanup_failure)?;
     target.commit(plan, &staging);
@@ -839,33 +827,109 @@ pub(crate) fn open_guarded(
     }
 }
 
-/// Opens and configures one native file for the single-call MPI-IO paths.
-fn open_io_file(
-    comm: &mpi::topology::CartesianCommunicator,
+/// Collective MPI file scope ensuring `type_free -> file_close -> comm_free`
+/// teardown on normal return without running collective MPI calls during unwind.
+pub(crate) struct NativeFileScope<'c> {
+    comm: &'c mpi::topology::CartesianCommunicator,
     duplicate: CommGuard,
-    path: &std::ffi::CStr,
-    mode: FileOpenMode,
-    info: ffi::MPI_Info,
-    handler_phase: &'static str,
-) -> Result<(FileGuard, CommGuard), IoError> {
-    let (file, duplicate) = open_guarded(
-        comm,
-        duplicate,
-        path,
-        mode,
-        Some(info),
-        Some("MPI-IO file open"),
-    )?;
-    if let Err(error) = agree_file_error_handler(comm, file.raw, handler_phase, |code| {
-        Some(IoError::Mpi {
-            operation: "MPI_File_set_errhandler",
-            code,
-        })
-    }) {
-        finish_resources(comm, duplicate, file, None);
-        return Err(error);
+    file: FileGuard,
+    pub(crate) datatype: Option<DatatypeGuard>,
+}
+
+impl<'c> NativeFileScope<'c> {
+    fn open_mpi(
+        comm: &'c mpi::topology::CartesianCommunicator,
+        path: &std::ffi::CStr,
+        mode: FileOpenMode,
+        info: ffi::MPI_Info,
+        handler_phase: &'static str,
+    ) -> Result<Self, IoError> {
+        Self::open(
+            comm,
+            path,
+            mode,
+            Some(info),
+            Some("MPI-IO file open"),
+            handler_phase,
+            true,
+        )
     }
-    Ok((file, duplicate))
+
+    pub(crate) fn open(
+        comm: &'c mpi::topology::CartesianCommunicator,
+        path: &std::ffi::CStr,
+        mode: FileOpenMode,
+        info: Option<ffi::MPI_Info>,
+        open_phase: Option<&'static str>,
+        handler_phase: &'static str,
+        expose_handler_code: bool,
+    ) -> Result<Self, IoError> {
+        let (file, duplicate) =
+            open_guarded(comm, duplicate_comm(comm)?, path, mode, info, open_phase)?;
+        Self::from_open(comm, duplicate, file, handler_phase, expose_handler_code)
+    }
+
+    pub(crate) fn from_open(
+        comm: &'c mpi::topology::CartesianCommunicator,
+        duplicate: CommGuard,
+        file: FileGuard,
+        handler_phase: &'static str,
+        expose_handler_code: bool,
+    ) -> Result<Self, IoError> {
+        if let Err(err) = agree_file_error_handler(comm, file.raw, handler_phase, |code| {
+            expose_handler_code.then_some(IoError::Mpi {
+                operation: "MPI_File_set_errhandler",
+                code,
+            })
+        }) {
+            finish_resources(comm, duplicate, file, None);
+            return Err(err);
+        }
+        Ok(Self {
+            comm,
+            duplicate,
+            file,
+            datatype: None,
+        })
+    }
+
+    pub(crate) fn file(&self) -> ffi::MPI_File {
+        self.file.raw
+    }
+
+    pub(crate) fn comm_raw(&self) -> ffi::MPI_Comm {
+        self.duplicate.raw
+    }
+
+    pub(crate) fn subarray(
+        &mut self,
+        layout: &MpiLayout,
+        failure: impl FnOnce() -> IoError,
+    ) -> Result<ffi::MPI_Datatype, IoError> {
+        let (native, filetype) = create_subarray_datatype(self.comm, layout, failure)?;
+        self.datatype = native;
+        Ok(filetype)
+    }
+
+    pub(crate) fn run<R>(mut self, info: Option<InfoGuard>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let out = f(&mut self);
+        finish_resources(self.comm, self.duplicate, self.file, self.datatype);
+        drop(info);
+        out
+    }
+
+    pub(crate) fn init_into_parts<E>(
+        self,
+        f: impl FnOnce(ffi::MPI_File) -> Result<(), E>,
+    ) -> Result<(CommGuard, FileGuard), E> {
+        match f(self.file.raw) {
+            Ok(()) => Ok((self.duplicate, self.file)),
+            Err(err) => {
+                finish_resources(self.comm, self.duplicate, self.file, self.datatype);
+                Err(err)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
