@@ -349,13 +349,8 @@ fn mpi_write<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
     operation: u64,
 ) -> Result<(), CollectionIoError> {
     header(comm, operation, views.len())?;
-    let array = prepare(
-        comm,
-        path.as_ref(),
-        operation,
-        Some(PayloadKind::Write),
-        views,
-    )?;
+    let path = path.as_ref();
+    let array = prepare(comm, path, operation, Some(PayloadKind::Write), views)?;
     crate::mpi_io::write_mpi_target(path, array.view(), options)?;
     Ok(())
 }
@@ -394,13 +389,8 @@ fn mpi_read<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
     operation: u64,
 ) -> Result<(), CollectionIoError> {
     header(comm, operation, views.len())?;
-    let target = prepare_read(
-        comm,
-        path.as_ref(),
-        operation,
-        Some(PayloadKind::Read),
-        views,
-    )?;
+    let path = path.as_ref();
+    let target = prepare_read(comm, path, operation, Some(PayloadKind::Read), views)?;
     crate::mpi_io::read_mpi_target(path, target, options)?;
     Ok(())
 }
@@ -463,8 +453,9 @@ fn named_write_collection<
     operation: u64,
     append: bool,
 ) -> Result<(), CollectionIoError> {
-    let (path, name) = (path.as_ref(), name.as_ref());
+    let name = name.as_ref();
     named_header(comm, operation, views.len(), name, o)?;
+    let path = path.as_ref();
     let a = prepare(comm, path, operation, Some(PayloadKind::Named), views)?;
     crate::named_mpi::write_named_target(path, name, a.view(), append, o)?;
     Ok(())
@@ -483,8 +474,9 @@ fn named_read_collection<
     views: &mut [PencilArrayViewMut<'_, T, N, M>],
     o: &MpiIoOptions,
 ) -> Result<(), CollectionIoError> {
-    let (path, name) = (path.as_ref(), name.as_ref());
+    let name = name.as_ref();
     named_header(comm, MPI_NAMED_READ_OPTIONS, views.len(), name, o)?;
+    let path = path.as_ref();
     let target = prepare_read(
         comm,
         path,
@@ -562,7 +554,8 @@ fn hdf5_write<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
     settings: Option<&crate::hdf5_options::Hdf5WriteOptions>,
 ) -> Result<(), CollectionIoError> {
     header(comm, operation, views.len())?;
-    let a = prepare(comm, path.as_ref(), operation, None, views)?;
+    let path = path.as_ref();
+    let a = prepare(comm, path, operation, None, views)?;
     crate::hdf5_io::write_hdf5_target(
         path,
         a.view(),
@@ -580,7 +573,8 @@ fn hdf5_read<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
     settings: Option<&crate::hdf5_options::Hdf5ReadOptions>,
 ) -> Result<(), CollectionIoError> {
     header(comm, operation, views.len())?;
-    let target = prepare_read(comm, path.as_ref(), operation, None, views)?;
+    let path = path.as_ref();
+    let target = prepare_read(comm, path, operation, None, views)?;
     crate::hdf5_io::read_hdf5_target(
         path,
         target,
@@ -597,7 +591,7 @@ fn hdf5_named_read<P: AsRef<Path>, S: AsRef<str>, T: IoElement, const N: usize, 
     views: &mut [PencilArrayViewMut<'_, T, N, M>],
     o: &crate::hdf5_options::Hdf5ReadOptions,
 ) -> Result<(), CollectionIoError> {
-    let (path, name) = (path.as_ref(), name.as_ref());
+    let name = name.as_ref();
     let extra_len = views
         .first()
         .map_or(0, |v| v.extra_shape().dimensions().len());
@@ -610,6 +604,7 @@ fn hdf5_named_read<P: AsRef<Path>, S: AsRef<str>, T: IoElement, const N: usize, 
         o.settings(),
         T::WIDTH,
     )?;
+    let path = path.as_ref();
     let target = prepare_read(comm, path, HDF5_NAMED_READ_OPTIONS, None, views)?;
     crate::hdf5_io::read_named_with_options(path, name, target, settings, 73)?;
     Ok(())
@@ -625,7 +620,7 @@ fn hdf5_named_write<P: AsRef<Path>, S: AsRef<str>, T: IoElement, const N: usize,
     o: &crate::hdf5_options::Hdf5WriteOptions,
     append: bool,
 ) -> Result<(), CollectionIoError> {
-    let (path, name) = (path.as_ref(), name.as_ref());
+    let name = name.as_ref();
     let extra_len = views
         .first()
         .map_or(0, |v| v.extra_shape().dimensions().len());
@@ -638,6 +633,7 @@ fn hdf5_named_write<P: AsRef<Path>, S: AsRef<str>, T: IoElement, const N: usize,
         o.settings(),
         T::WIDTH,
     )?;
+    let path = path.as_ref();
     let a = prepare(comm, path, operation, None, views)?;
     if append {
         crate::hdf5_io::append_hdf5_named_with_options_inner(path, name, a.view(), settings)?;
