@@ -16,7 +16,7 @@ use hdf5_metno::{
 use hdf5_metno_sys::{h5d, h5e, h5f, h5i::hid_t, h5p::H5P_DEFAULT, h5s::H5S_MAX_RANK};
 
 use crate::hdf5_schema::{
-    self, Attribute, Metadata, MetadataIssue, ShapeMetadata, ShapeRule, metadata_acceptance,
+    self, Attribute, Metadata, ShapeMetadata, ShapeRule, accept_commit, metadata_acceptance,
 };
 use crate::serial_layout_kernel::{self, SerialLayoutKernelError};
 use crate::{
@@ -431,9 +431,6 @@ fn read_attribute(
     name: &CStr,
     expected_len: Option<usize>,
 ) -> Result<Vec<u64>, IoError> {
-    let malformed = || IoError::MetadataMismatch {
-        field: "HDF5 attribute type or shape",
-    };
     let attribute = dataset
         .attr(name.to_str().expect("HDF5 attribute name is ASCII"))
         .map_err(|_| IoError::MetadataMismatch {
@@ -441,16 +438,17 @@ fn read_attribute(
         })?;
     let space = native(attribute.space(), "HDF5 serial attribute space")?;
     let shape = native_shape(&space)?;
-    let len = match shape.as_slice() {
-        [] if space.is_scalar() => 1,
-        [len] => *len,
-        _ => return Err(malformed()),
-    };
-    if len > MAX_PROTOCOL_RANK
-        || expected_len.is_some_and(|expected| len != expected)
-        || native(attribute.dtype(), "HDF5 serial attribute type")? != attribute_datatype()?
-    {
-        return Err(malformed());
+    hdf5_schema::attribute_length(
+        &shape,
+        || space.is_scalar(),
+        expected_len,
+        MAX_PROTOCOL_RANK,
+        Ok,
+    )?;
+    if native(attribute.dtype(), "HDF5 serial attribute type")? != attribute_datatype()? {
+        return Err(IoError::MetadataMismatch {
+            field: "HDF5 attribute type or shape",
+        });
     }
     native(attribute.read_raw::<u64>(), "HDF5 serial attribute read")
 }
@@ -476,45 +474,20 @@ fn validate_metadata<T: IoElement>(
         )
     };
     let scalar = |attribute: Attribute| read(attribute).map(|values| values[0]);
-    let version_ok = metadata.matches(Attribute::Version, &[scalar(Attribute::Version)?]);
+    let version = read(Attribute::Version)?;
     let stored_type = scalar(Attribute::TypeCode)?;
-    // A retired code in a v4 header is intact metadata about a scalar this
-    // version no longer reads, so it is reported before the mismatch check.
-    if version_ok && crate::format::is_retired_scalar_code(stored_type) {
-        return Err(IoError::UnsupportedScalar { code: stored_type });
-    }
-    if !version_ok
-        || !metadata.matches(Attribute::Rank, &[scalar(Attribute::Rank)?])
-        || !metadata.matches(Attribute::TypeCode, &[stored_type])
-        || !metadata.matches(Attribute::Width, &[scalar(Attribute::Width)?])
-        || !metadata.matches(Attribute::ExtraRank, &[scalar(Attribute::ExtraRank)?])
+    if !metadata.check_retired_scalar(&version, stored_type)?
+        || !metadata.matches_scalar(Attribute::Rank, scalar(Attribute::Rank)?)
+        || !metadata.matches_scalar(Attribute::TypeCode, stored_type)
+        || !metadata.matches_scalar(Attribute::Width, scalar(Attribute::Width)?)
+        || !metadata.matches_scalar(Attribute::ExtraRank, scalar(Attribute::ExtraRank)?)
     {
         return Err(IoError::MetadataMismatch {
             field: "version, rank, or type",
         });
     }
-    if let Err(issue) = metadata_acceptance(&metadata, Some(scalar(Attribute::Commit)?), None) {
-        return Err(match issue {
-            MetadataIssue::Incomplete => IoError::IncompleteFile,
-            MetadataIssue::InvalidCommit => IoError::InvalidFile {
-                reason: "HDF5 commit marker",
-            },
-            MetadataIssue::Shape => unreachable!("shape was not checked"),
-        });
-    }
-    let stored_extra = if !Attribute::ExtraShape.present(extra.len()) {
-        if hdf5_schema::attr_exists(dataset.id(), Attribute::ExtraShape.name()).map_err(|code| {
-            IoError::Native {
-                operation: "HDF5 serial attribute exists",
-                code: i64::from(code),
-            }
-        })? {
-            return Err(IoError::MetadataMismatch {
-                field: "extra shape",
-            });
-        }
-        Vec::new()
-    } else {
+    accept_commit(scalar(Attribute::Commit)?)?;
+    let stored_extra = if Attribute::ExtraShape.present(extra.len()) {
         let values = read(Attribute::ExtraShape)?;
         if !metadata.matches(Attribute::ExtraShape, &values) {
             return Err(IoError::MetadataMismatch {
@@ -522,30 +495,30 @@ fn validate_metadata<T: IoElement>(
             });
         }
         values
+    } else if hdf5_schema::attr_exists(dataset.id(), Attribute::ExtraShape.name()).map_err(
+        |code| IoError::Native {
+            operation: "HDF5 serial attribute exists",
+            code: i64::from(code),
+        },
+    )? {
+        return Err(IoError::MetadataMismatch {
+            field: "extra shape",
+        });
+    } else {
+        Vec::new()
     };
-    let stored_global = read(Attribute::GlobalShape)?;
-    let grid = read(Attribute::WriterGrid)?;
-    let perm = read(Attribute::WriterPermutation)?;
-    if metadata_acceptance(
+    metadata_acceptance(
         &metadata,
-        None,
-        Some(ShapeMetadata {
+        ShapeMetadata {
             extra: &stored_extra,
-            global: &stored_global,
-            grid: &grid,
-            permutation: &perm,
+            global: &read(Attribute::GlobalShape)?,
+            grid: &read(Attribute::WriterGrid)?,
+            permutation: &read(Attribute::WriterPermutation)?,
             spatial_rank: global.len(),
             width: T::WIDTH as u64,
-            rule: ShapeRule::Expected,
-        }),
+            rule: ShapeRule::Elements,
+        },
     )
-    .is_err()
-    {
-        return Err(IoError::MetadataMismatch {
-            field: "shape or writer provenance",
-        });
-    }
-    Ok(())
 }
 
 #[cfg(test)]

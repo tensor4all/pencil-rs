@@ -426,6 +426,10 @@ fn agreement_checks(world: &SimpleCommunicator) {
         ),
         IoError::AllocationFailed { requested: 7 }
     ));
+    assert!(matches!(
+        mpi_preparation_error(None, IoError::CollectivePrecondition { phase: "local" }),
+        IoError::CollectivePrecondition { phase: "local" }
+    ));
 
     let global_limit = if world.rank() == 0 {
         Some(IoError::SizeLimit {
@@ -1359,7 +1363,9 @@ fn catalog_contract_checks(rig: &Rig<'_>) {
 // Codec-level checks: a round trip and every rejected structural field. These
 // do not need MPI; they run inside the single MPI test entry point.
 fn catalog_codec_checks() {
-    use crate::named_mpi::{Rec, decode_catalog_for_test, encode_catalog_for_test};
+    use crate::named_mpi::{
+        Rec, decode_catalog as decode_catalog_for_test, encode_catalog as encode_catalog_for_test,
+    };
     let record = Rec {
         name: b"x".to_vec(),
         typ: crate::ScalarType::F64.code(),

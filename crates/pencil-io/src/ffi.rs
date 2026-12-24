@@ -16,6 +16,12 @@ pub(crate) use mpi::ffi::{
     MPI_Comm, MPI_Datatype, MPI_Errhandler, MPI_File, MPI_Info, MPI_Offset, MPI_SUCCESS,
 };
 
+fn require_cleanup(ok: bool, abort_comm: ffi::MPI_Comm) {
+    if !ok {
+        abort_fail_stop(abort_comm);
+    }
+}
+
 pub(crate) fn info_from_hints<I, K, V>(hints: I, abort_comm: MPI_Comm) -> Result<MPI_Info, i32>
 where
     I: IntoIterator<Item = (K, V)>,
@@ -28,11 +34,11 @@ where
         let mut info = ffi::RSMPI_INFO_NULL;
         let code = ffi::MPI_Info_create(&mut info);
         if code != ffi::MPI_SUCCESS as c_int {
-            if info != ffi::RSMPI_INFO_NULL
-                && ffi::MPI_Info_free(&mut info) != ffi::MPI_SUCCESS as c_int
-            {
-                abort_fail_stop(abort_comm);
-            }
+            require_cleanup(
+                info == ffi::RSMPI_INFO_NULL
+                    || ffi::MPI_Info_free(&mut info) == ffi::MPI_SUCCESS as c_int,
+                abort_comm,
+            );
             return Err(code);
         }
         for (key, value) in hints {
@@ -53,9 +59,10 @@ where
                 ffi::MPI_Info_set(info, k.as_ptr().cast(), v.as_ptr().cast())
             };
             if code != ffi::MPI_SUCCESS as c_int {
-                if ffi::MPI_Info_free(&mut info) != ffi::MPI_SUCCESS as c_int {
-                    abort_fail_stop(abort_comm);
-                }
+                require_cleanup(
+                    ffi::MPI_Info_free(&mut info) == ffi::MPI_SUCCESS as c_int,
+                    abort_comm,
+                );
                 return Err(code);
             }
         }
@@ -198,9 +205,7 @@ pub(crate) fn file_open(
         if code == ffi::MPI_SUCCESS as c_int && file != ffi::RSMPI_FILE_NULL {
             Ok(file)
         } else {
-            if file != ffi::RSMPI_FILE_NULL {
-                abort_fail_stop(comm);
-            }
+            require_cleanup(file == ffi::RSMPI_FILE_NULL, comm);
             Err(code)
         }
     }
@@ -462,18 +467,19 @@ pub(crate) fn type_create_subarray(
             &mut datatype,
         );
         if code != ffi::MPI_SUCCESS as c_int || datatype == ffi::RSMPI_DATATYPE_NULL {
-            if datatype != ffi::RSMPI_DATATYPE_NULL
-                && ffi::MPI_Type_free(&mut datatype) != ffi::MPI_SUCCESS as c_int
-            {
-                abort_fail_stop(abort_comm);
-            }
+            require_cleanup(
+                datatype == ffi::RSMPI_DATATYPE_NULL
+                    || ffi::MPI_Type_free(&mut datatype) == ffi::MPI_SUCCESS as c_int,
+                abort_comm,
+            );
             return Err(code);
         }
         let commit_code = ffi::MPI_Type_commit(&mut datatype);
         if commit_code != ffi::MPI_SUCCESS as c_int {
-            if ffi::MPI_Type_free(&mut datatype) != ffi::MPI_SUCCESS as c_int {
-                abort_fail_stop(abort_comm);
-            }
+            require_cleanup(
+                ffi::MPI_Type_free(&mut datatype) == ffi::MPI_SUCCESS as c_int,
+                abort_comm,
+            );
             return Err(commit_code);
         }
         Ok(datatype)
@@ -543,6 +549,10 @@ pub(crate) mod hdf5 {
         if code < 0 { Err(code) } else { Ok(code > 0) }
     }
 
+    fn close_or_abort(code: i32, abort_comm: ffi::MPI_Comm) {
+        super::require_cleanup(code >= 0, abort_comm);
+    }
+
     macro_rules! h5 {
         ($body:expr) => {
             hdf5_metno::sync::sync(|| $body)
@@ -598,13 +608,13 @@ pub(crate) mod hdf5 {
         }))
     }
 
-    pub(crate) fn dataspace_chunked(dims: &[hsize_t], chunks: &[usize]) -> Result<Hid, i32> {
+    pub(crate) fn dataspace_chunked(dims: &[hsize_t], chunks: &[hsize_t]) -> Result<Hid, i32> {
         let mut max = [0 as hsize_t; crate::MAX_PROTOCOL_RANK];
         if dims.len() != chunks.len() || dims.len() > max.len() {
             return Err(-1);
         }
         for ((dst, &dim), &chunk) in max.iter_mut().zip(dims).zip(chunks) {
-            *dst = dim.max(chunk as hsize_t);
+            *dst = dim.max(chunk);
         }
         // SAFETY: dimensions and maxima have checked equal rank accommodating chunks.
         h5!(owned(unsafe {
@@ -835,11 +845,9 @@ pub(crate) mod hdf5 {
                         && member_type >= 0
                         && half == h5t::H5Tget_size(member_type)
                         && h5t::H5Tequal(member_type, spec.base) > 0;
-                    if h5::H5free_memory(name.cast()) < 0 {
-                        super::abort_fail_stop(abort_comm);
-                    }
-                    if member_type >= 0 && h5t::H5Tclose(member_type) < 0 {
-                        super::abort_fail_stop(abort_comm);
+                    close_or_abort(h5::H5free_memory(name.cast()), abort_comm);
+                    if member_type >= 0 {
+                        close_or_abort(h5t::H5Tclose(member_type), abort_comm);
                     }
                     if !valid {
                         return Ok(false);
@@ -871,9 +879,7 @@ pub(crate) mod hdf5 {
                 if valid {
                     Ok(datatype)
                 } else {
-                    if h5t::H5Tclose(datatype) < 0 {
-                        super::abort_fail_stop(abort_comm);
-                    }
+                    close_or_abort(h5t::H5Tclose(datatype), abort_comm);
                     Err(-1)
                 }
             }
@@ -939,9 +945,7 @@ pub(crate) mod hdf5 {
                     },
                 );
                 if code < 0 {
-                    if h5p::H5Pclose(id) < 0 {
-                        super::abort_fail_stop(abort_comm);
-                    }
+                    close_or_abort(h5p::H5Pclose(id), abort_comm);
                     Err(code)
                 } else {
                     Ok(id)

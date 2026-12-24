@@ -33,27 +33,15 @@ const MAX_TREE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Errors specific to persistent HDF5 sessions; legacy error enums are unchanged.
 #[non_exhaustive]
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Hdf5SessionError {
     /// Validation, collective agreement or native I/O failure.
-    Io(IoError),
+    #[error(transparent)]
+    Io(#[from] IoError),
     /// Invalid lifecycle state or operation.
+    #[error("invalid HDF5 session operation: {0}")]
     Invalid(&'static str),
 }
-impl From<IoError> for Hdf5SessionError {
-    fn from(error: IoError) -> Self {
-        Self::Io(error)
-    }
-}
-impl std::fmt::Display for Hdf5SessionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(e) => e.fmt(f),
-            Self::Invalid(what) => write!(f, "invalid HDF5 session operation: {what}"),
-        }
-    }
-}
-impl std::error::Error for Hdf5SessionError {}
 
 /// A native parallel HDF5 file and duplicated communicator retained across calls.
 ///
@@ -139,13 +127,7 @@ impl<'c> Hdf5FileSession<'c> {
         let mut state = [id, mode, 0, 0];
         comm.process_at_rank(0).broadcast_into(&mut state);
         agree_phase(comm, state == [id, mode, 0, 0], "session open state")?;
-        let path = path_cstring(
-            path,
-            comm,
-            "session file path",
-            crate::MAX_DESCRIPTOR_BYTES,
-            false,
-        )?;
+        let path = path_cstring(path, comm, "session file path", false)?;
         crate::options::agree_controls(comm, options.mode, &options.hints, &[])?;
         let mut hints = Vec::new();
         agree_phase(

@@ -5,9 +5,9 @@
 //! concurrent access is unsupported.
 use crate::format::{try_vec_cap, try_vec_zeroed};
 use crate::mpi_io::{
-    FileOpenMode, NativeFileScope, agree_mpi_preparation, agree_phase, checked_local_byte_count,
-    descriptor_agreement, mpi_preparation_error, path_cstring, post_cleanup_gate,
-    root_read_broadcast, write_root_bytes,
+    FileOpenMode, NativeFileScope, agree_local, agree_phase, agree_prepared,
+    checked_local_byte_count, descriptor_agreement, path_cstring, post_cleanup_gate,
+    root_read_broadcast, sync_agreed, write_root_bytes,
 };
 use crate::mpi_protocol_kernel::{
     CHUNKED_MAGIC, CHUNKED_PREFIX_BYTES, CHUNKED_VERSION, chunked_header_geometry,
@@ -25,8 +25,10 @@ fn invalid() -> IoError {
         reason: "invalid chunked metadata or writer layout mismatch (repartition unsupported)",
     }
 }
-fn put(b: &mut Vec<u8>, n: usize) {
-    b.extend_from_slice(&(n as u64).to_le_bytes());
+fn put_all(b: &mut Vec<u8>, xs: impl IntoIterator<Item = usize>) {
+    for n in xs {
+        b.extend_from_slice(&(n as u64).to_le_bytes());
+    }
 }
 fn word(b: &[u8], i: usize) -> Result<usize, IoError> {
     let v = crate::mpi_protocol_kernel::read_u64_le(b, i * 8).ok_or_else(invalid)?;
@@ -40,10 +42,7 @@ fn product(v: &[usize]) -> Result<usize, IoError> {
         .try_fold(1usize, |a, &b| a.checked_mul(b).ok_or_else(invalid))
 }
 fn prepared<T>(c: &CartesianCommunicator, r: Result<T, IoError>) -> Result<T, IoError> {
-    if let Err(e) = agree_phase(c, r.is_ok(), "chunked preparation") {
-        return Err(r.err().unwrap_or(e));
-    }
-    r
+    agree_local(c, r, "chunked preparation")
 }
 // The common two five-u64 reductions are always first, on the original comm.
 fn entry(c: &CartesianCommunicator, op: u64) -> Result<(), IoError> {
@@ -84,26 +83,29 @@ fn header(
     }
     let mut b = try_vec_cap(len)?;
     b.extend_from_slice(&CHUNKED_MAGIC);
-    for v in [
-        CHUNKED_VERSION as usize,
-        len,
-        end,
-        typ.code() as usize,
-        typ.width(),
-        n,
-        e,
-        m,
-        ranks,
-        1,
-        0,
-    ] {
-        put(&mut b, v);
-    }
-    for v in [global, extra, grid, decomp, perm] {
-        for &x in v {
-            put(&mut b, x);
-        }
-    }
+    put_all(
+        &mut b,
+        [
+            CHUNKED_VERSION as usize,
+            len,
+            end,
+            typ.code() as usize,
+            typ.width(),
+            n,
+            e,
+            m,
+            ranks,
+            1,
+            0,
+        ],
+    );
+    put_all(
+        &mut b,
+        [global, extra, grid, decomp, perm]
+            .into_iter()
+            .flatten()
+            .copied(),
+    );
     let mut offsets = Vec::new();
     let mut counts = Vec::new();
     offsets.try_reserve_exact(ranks).map_err(|_| invalid())?;
@@ -114,9 +116,7 @@ fn header(
         if coords.len() != m {
             return Err(invalid());
         }
-        for &x in &coords {
-            put(&mut b, x as usize);
-        }
+        put_all(&mut b, coords.iter().map(|&x| x as usize));
         let mut count = product(extra)?;
         for (axis, &g) in global.iter().enumerate() {
             let range = if let Some(j) = decomp.iter().position(|&a| a == axis) {
@@ -124,12 +124,10 @@ fn header(
             } else {
                 0..g
             };
-            put(&mut b, range.start);
-            put(&mut b, range.end);
+            put_all(&mut b, [range.start, range.end]);
             count = count.checked_mul(range.len()).ok_or_else(invalid)?;
         }
-        put(&mut b, count);
-        put(&mut b, offset);
+        put_all(&mut b, [count, offset]);
         counts.push(count);
         offsets.push(offset);
         offset = chunked_rank_step(offset, count, typ.width()).map_err(|_| invalid())?;
@@ -138,9 +136,7 @@ fn header(
         return Err(invalid());
     }
     let mut provenance = Vec::new();
-    for &x in grid.iter().chain(perm) {
-        put(&mut provenance, x);
-    }
+    put_all(&mut provenance, grid.iter().chain(perm).copied());
     Ok(Header {
         bytes: b,
         offsets,
@@ -192,8 +188,9 @@ fn scan(c: &CartesianCommunicator, f: ffi::MPI_File) -> Result<Header, IoError> 
     let size = prepared(
         c,
         ffi::file_get_size(f)
-            .map_err(|_| invalid())
-            .and_then(|x| usize::try_from(x).map_err(|_| invalid())),
+            .ok()
+            .and_then(|x| usize::try_from(x).ok())
+            .ok_or_else(invalid),
     )?;
     let prefix = metadata(c, f, 0, CHUNKED_PREFIX_BYTES)?;
     let len = prepared(
@@ -224,6 +221,7 @@ fn with_file<T>(
     let result = NativeFileScope::open_raw(c, &p, mode, Some(info.raw), None)?.run_with_handler(
         Some(info),
         "chunked file handler",
+        false,
         |scope| action(scope.file()),
     );
     post_cleanup_gate(
@@ -247,27 +245,26 @@ fn view_header<T: IoElement, const N: usize, const M: usize>(
 ) -> Result<(Header, usize), IoError> {
     descriptor_agreement(c, path, op, pencil, extra, T::CODE, T::WIDTH)?;
     crate::options::agree_decomposition(pencil)?;
-    let prepared = (|| {
-        let bytes = checked_local_byte_count(local_elements, T::WIDTH)?;
-        let h = header(
-            c,
-            ScalarType::decode(T::CODE, T::WIDTH as u64).ok_or_else(invalid)?,
-            pencil.global_shape(),
-            extra,
-            pencil.topology().process_grid(),
-            &pencil.decomposition().map(|a| a.index()),
-            &pencil.permutation().axes().map(|a| a.index()),
-        )?;
-        if local_elements != h.counts[c.rank() as usize] {
-            return Err(invalid());
-        }
-        Ok((h, bytes))
-    })();
-    if let Err(agreement) = agree_mpi_preparation(c, prepared.as_ref().err(), "chunked preparation")
-    {
-        return Err(mpi_preparation_error(prepared.err(), agreement));
-    }
-    prepared
+    agree_prepared(
+        c,
+        (|| {
+            let bytes = checked_local_byte_count(local_elements, T::WIDTH)?;
+            let h = header(
+                c,
+                ScalarType::decode(T::CODE, T::WIDTH as u64).ok_or_else(invalid)?,
+                pencil.global_shape(),
+                extra,
+                pencil.topology().process_grid(),
+                &pencil.decomposition().map(|a| a.index()),
+                &pencil.permutation().axes().map(|a| a.index()),
+            )?;
+            if local_elements != h.counts[c.rank() as usize] {
+                return Err(invalid());
+            }
+            Ok((h, bytes))
+        })(),
+        "chunked preparation",
+    )
 }
 /// Write canonical little-endian elements in each rank's physical slice order.
 /// Options are mandatory; existing files are never replaced. Metadata is bounded
@@ -312,11 +309,7 @@ pub fn write_mpi_chunked<P: AsRef<Path>, T: IoElement, const N: usize, const M: 
             matches!(ffi::file_write_at(f,h.offsets[rank] as i64,&payload,options.mode==MpiIoMode::Collective),Ok(n) if n==payload.len()),
             "chunked payload write",
         )?;
-        agree_phase(
-            c,
-            ffi::file_sync(f) == ffi::MPI_SUCCESS as i32,
-            "chunked payload sync",
-        )?;
+        sync_agreed(c, f, "chunked payload sync")?;
         agree_phase(
             c,
             matches!(ffi::file_get_size(f),Ok(n) if n==h.end as i64),
@@ -328,12 +321,7 @@ pub fn write_mpi_chunked<P: AsRef<Path>, T: IoElement, const N: usize, const M: 
                 stage: "chunked commit",
             }
         })?;
-        agree_phase(
-            c,
-            ffi::file_sync(f) == ffi::MPI_SUCCESS as i32,
-            "chunked commit sync",
-        )
-        .map_err(|_| IoError::CommitUncertain {
+        sync_agreed(c, f, "chunked commit sync").map_err(|_| IoError::CommitUncertain {
             stage: "chunked commit sync",
         })
     })

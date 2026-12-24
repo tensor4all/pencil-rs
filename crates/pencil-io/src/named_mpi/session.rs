@@ -3,10 +3,7 @@
 //! The session agreement header word is the shared named `VERSION` (now 4);
 //! its namespace and opcodes are unchanged.
 use super::*;
-use crate::format::prepare_physical_decode;
-use crate::mpi_io::{
-    CommGuard, FileGuard, FileOpenMode, ReadPhases, WritePhases, abort_unrecoverable, close_agreed,
-};
+use crate::mpi_io::{CommGuard, FileGuard, FileOpenMode, abort_unrecoverable, close_agreed};
 use crate::{CatalogError, DatasetInfo};
 use mpi::topology::CartesianCommunicator;
 
@@ -205,11 +202,7 @@ impl<'c> MpiFileSession<'c> {
                             0,
                             &crate::mpi_protocol_kernel::named_container_header(),
                         )?;
-                        agree_phase(
-                            comm,
-                            ffi::file_sync(raw) == ffi::MPI_SUCCESS as i32,
-                            "session empty header flush",
-                        )?;
+                        crate::mpi_io::sync_agreed(comm, raw, "session empty header flush")?;
                     } else {
                         #[cfg(test)]
                         if SKEW_OPEN_VIEW.with(|f| f.replace(false)) {
@@ -217,8 +210,8 @@ impl<'c> MpiFileSession<'c> {
                         }
                         reset_byte_view(comm, raw, info.raw)?;
                         let (_, tail, size) = scan_file_bounded(comm, raw, MAX_RECORDS)?;
-                        if op == OPEN_APPEND && tail != size {
-                            return Err(NamedIoError::InvalidTail.into());
+                        if op == OPEN_APPEND {
+                            ensure_complete_tail(tail, size)?;
                         }
                     }
                     Ok(())
@@ -349,39 +342,16 @@ impl<'c> MpiFileSession<'c> {
             return Err(MpiSessionError::ReadOnly);
         }
         let comm = self.comm;
-        let layout = crate::mpi_io::prepared_layout(
-            comm,
-            view.pencil().global_shape(),
-            view.extra_shape().dimensions(),
-            &view.local_spatial_shape(),
-            view.pencil().local_ranges(),
-            view.len(),
-            T::WIDTH,
-            "session write layout",
-        )
-        .map_err(NamedIoError::Io)?;
-        let packed = prepared(comm, pack_view(&view), "session payload packing")?;
+        let (layout, packed) = prepare_write_payload(&SESSION_PROFILE, comm, &view)?;
         // Keep the injected reset fault scoped to this write, not its catalog scan.
         #[cfg(test)]
         let deferred_view_fault = ffi::FAIL_BYTE_RESET.with(|fault| fault.replace(0));
         let scan = self.scan();
         #[cfg(test)]
         ffi::FAIL_BYTE_RESET.with(|fault| fault.set(deferred_view_fault));
-        let (records, tail, size) = scan?;
-        if tail != size {
-            return Err(NamedIoError::InvalidTail.into());
-        }
-        if records.iter().any(|r| r.name == name.as_bytes()) {
-            return Err(NamedIoError::DuplicateName.into());
-        }
-        if records.len() == MAX_RECORDS {
-            return Err(IoError::SizeLimit {
-                what: "session records",
-            }
-            .into());
-        }
+        let tail = check_append_target(scan?, name, Some(MAX_RECORDS))?;
         let (head, end) =
-            record(comm, name, &view, tail, "session record preparation").map_err(|error| {
+            record(comm, name, &view, tail, SESSION_PROFILE.record_prep).map_err(|error| {
                 match error {
                     NamedIoError::Io(error @ IoError::CollectivePrecondition { .. }) => {
                         MpiSessionError::Io(error)
@@ -389,33 +359,19 @@ impl<'c> MpiFileSession<'c> {
                     error => MpiSessionError::Named(error),
                 }
             })?;
-        let file = self.file();
-        let mut datatype = None;
-        let mut mutated = false;
-        let mut marker_attempted = false;
+        let (mut datatype, mut mutated, mut marker_attempted) = (None, false, false);
         let result = append_record(
+            &SESSION_PROFILE,
             comm,
-            RecordAppend {
-                file,
-                info: self.info_raw(),
-                mode: self.options.mode,
-                layout: &layout,
-                datatype_phase: "session write datatype",
-                container_header: None,
-                offset: tail,
-                head: &head,
-                header_flush_phase: "session header flush",
-                packed: &packed,
-                end,
-                phases: WritePhases {
-                    payload_view: "session write view",
-                    payload_write: "session payload write",
-                    payload_flush: "session payload flush",
-                    marker_view: "session byte view reset",
-                    marker_write: "named metadata write",
-                    marker_flush: "session marker flush",
-                },
-            },
+            self.file(),
+            self.info_raw(),
+            self.options.mode,
+            &layout,
+            None,
+            tail,
+            &head,
+            &packed,
+            end,
             &mut datatype,
             &mut mutated,
             &mut marker_attempted,
@@ -429,7 +385,7 @@ impl<'c> MpiFileSession<'c> {
             result,
             cleanup,
             marker_attempted,
-            "session append or operation cleanup",
+            SESSION_PROFILE.commit_uncertain,
         )
     }
     /// Read a committed record, committing only after operation cleanup/agreement.
@@ -437,84 +393,48 @@ impl<'c> MpiFileSession<'c> {
     pub fn read_named<T: IoElement, const N: usize, const M: usize>(
         &mut self,
         name: impl AsRef<str>,
-        mut view: PencilArrayViewMut<'_, T, N, M>,
+        view: PencilArrayViewMut<'_, T, N, M>,
     ) -> Result<(), MpiSessionError> {
-        let name = self.begin_record::<T, N, M>(
-            &name,
-            view.pencil(),
-            view.extra_shape().dimensions(),
-            READ,
-        )?;
+        let target = ReadTarget::Single(view);
+        let name = self.begin_record::<T, N, M>(&name, target.pencil(), target.extra(), READ)?;
         let comm = self.comm;
-        let layout = crate::mpi_io::prepared_layout(
-            comm,
-            view.pencil().global_shape(),
-            view.extra_shape().dimensions(),
-            &view.local_spatial_shape(),
-            view.pencil().local_ranges(),
-            view.len(),
-            T::WIDTH,
-            "session read layout",
-        )
-        .map_err(NamedIoError::Io)?;
-        let size = prepared(
-            comm,
-            view.len().checked_mul(T::WIDTH).ok_or(IoError::SizeLimit {
-                what: "session read buffer",
-            }),
-            "session read size",
-        )?;
         let mut packed = Vec::new();
-        allocate(comm, &mut packed, size)?;
+        let layout = prepare_read_target::<T, N, M>(&SESSION_PROFILE, comm, &target, &mut packed)?;
         let (records, _, _) = self.scan()?;
-        let record = records
-            .iter()
-            .find(|r| r.name == name.as_bytes())
-            .ok_or(NamedIoError::NotFound)?;
-        agree_phase(
+        let payload_offset = find_matching_record::<T>(
             comm,
-            record.typ == T::CODE
-                && record.width == T::WIDTH
-                && record.global == view.pencil().global_shape()
-                && record.extra == view.extra_shape().dimensions(),
-            "session read metadata",
+            &records,
+            name,
+            target.pencil().global_shape(),
+            target.extra(),
+            SESSION_PROFILE.read_metadata,
         )?;
-        let file = self.file();
         let mut datatype = None;
         let result = read_record_payload(
+            &SESSION_PROFILE,
             comm,
-            RecordRead {
-                file,
-                info: self.info_raw(),
-                mode: self.options.mode,
-                layout: &layout,
-                datatype_phase: "session read datatype",
-                payload_offset: record.payload_offset,
-                staging_phase: "session physical staging",
-                phases: ReadPhases {
-                    view: "session read view",
-                    payload: "session payload read",
-                },
-            },
+            self.file(),
+            self.info_raw(),
+            self.options.mode,
+            &layout,
+            payload_offset,
             &mut packed,
             &mut datatype,
-            |packed| prepare_physical_decode(&view, packed),
+            |packed| target.prepare(packed),
         )
         .map_err(MpiSessionError::from);
         let cleanup = self.finish_operation(datatype);
         let plan = result?;
         cleanup?;
         agree_phase(comm, true, "session read commit")?;
-        plan.decode_into(&packed, view.as_mut_slice());
+        target.commit(plan, &packed);
         Ok(())
     }
     /// Strict metadata-only inspection on the retained native file handle.
     pub fn catalog(&mut self) -> Result<Vec<DatasetInfo>, MpiSessionError> {
         self.begin(CATALOG)?;
         let (records, tail, size) = self.scan()?;
-        if tail != size {
-            return Err(NamedIoError::InvalidTail.into());
-        }
+        ensure_complete_tail(tail, size)?;
         let mut out = Vec::new();
         agree_phase(
             self.comm,
@@ -533,12 +453,11 @@ impl<'c> MpiFileSession<'c> {
     /// A failed explicit flush is retryable and does not poison the session.
     pub fn flush(&mut self) -> Result<(), MpiSessionError> {
         self.begin(FLUSH)?;
-        let result = agree_phase(
+        Ok(crate::mpi_io::sync_agreed(
             self.comm,
-            ffi::file_sync(self.file()) == ffi::MPI_SUCCESS as i32,
+            self.file(),
             "session flush",
-        );
-        Ok(result?)
+        )?)
     }
     /// Explicit collective close, also valid for poisoned or already closed sessions.
     /// A preflight mismatch leaves the handle intact so this call can be retried.
