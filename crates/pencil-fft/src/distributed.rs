@@ -132,21 +132,12 @@ impl<'a, const N: usize> IntoIterator for &'a StageTimings<N> {
 /// Entries follow selected-axis order. A transition between route stages `i`
 /// and `i + 1` is assigned to slot `i`. See [`StageTiming::transpose`] for
 /// the initial transition and real endpoints.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TransformTiming<const N: usize> {
     /// One entry for each executed route stage, in route order.
     pub stages: StageTimings<N>,
     /// Wall-clock duration of the complete call.
     pub total: Duration,
-}
-
-impl<const N: usize> Default for TransformTiming<N> {
-    fn default() -> Self {
-        Self {
-            stages: StageTimings::default(),
-            total: Duration::ZERO,
-        }
-    }
 }
 
 /// Errors returned by the feature-gated distributed FFT APIs.

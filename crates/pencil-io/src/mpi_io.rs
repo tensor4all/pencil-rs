@@ -10,7 +10,7 @@ use crate::ffi;
 use pencil_array::{Pencil, PencilArrayView, PencilArrayViewMut, SpatialAxis};
 
 use crate::format::{IoElement, ReadTarget, element_count, pack_view, try_vec_cap, try_vec_zeroed};
-use crate::mpi_protocol_kernel::{self, MpiProtocolKernelError};
+use crate::mpi_protocol_kernel::{self, MpiProtocolKernelError, write_u64_le};
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::schema_kernel::{CommitStateKernel, WriterGridError, same_extents};
 use crate::{
@@ -1629,18 +1629,23 @@ impl Header {
 
     fn encode_into(&mut self) {
         self.bytes[0..8].copy_from_slice(MAGIC);
-        put_u64(&mut self.bytes, 8, FORMAT_VERSION);
         let header_len = self.bytes.len() as u64;
-        put_u64(&mut self.bytes, 16, header_len);
-        put_u64(&mut self.bytes, 24, INCOMPLETE_MARKER);
-        put_u64(&mut self.bytes, 32, self.n as u64);
-        put_u64(&mut self.bytes, 40, self.type_code);
-        put_u64(&mut self.bytes, 48, self.width as u64);
-        put_u64(&mut self.bytes, 56, self.extra.len() as u64);
-        put_u64(&mut self.bytes, 64, self.payload_offset);
-        put_u64(&mut self.bytes, 72, self.payload_bytes);
-        put_u64(&mut self.bytes, 80, self.writer_grid.len() as u64);
-        put_u64(&mut self.bytes, 88, 0);
+        for (offset, value) in [
+            (8, FORMAT_VERSION),
+            (16, header_len),
+            (24, INCOMPLETE_MARKER),
+            (32, self.n as u64),
+            (40, self.type_code),
+            (48, self.width as u64),
+            (56, self.extra.len() as u64),
+            (64, self.payload_offset),
+            (72, self.payload_bytes),
+            (80, self.writer_grid.len() as u64),
+            (88, 0),
+        ] {
+            write_u64_le(&mut self.bytes, offset, value)
+                .unwrap_or_else(|_| unreachable!("eight-byte header field"));
+        }
         let mut offset = HEADER_PREFIX_BYTES;
         for values in [
             &self.global,
@@ -1649,7 +1654,8 @@ impl Header {
             &self.writer_permutation,
         ] {
             for &value in values.as_slice() {
-                put_u64(&mut self.bytes, offset, value);
+                write_u64_le(&mut self.bytes, offset, value)
+                    .unwrap_or_else(|_| unreachable!("eight-byte header field"));
                 offset += 8;
             }
         }
@@ -1660,7 +1666,8 @@ impl Header {
         bytes: &[u8; HEADER_PREFIX_BYTES],
         catalog: bool,
     ) -> Result<V1Fields, V1HeaderDefect> {
-        let fields = v1_prefix_fields(bytes)?;
+        let fields = V1Fields::read(bytes);
+        V1Fields::check_identity(bytes)?;
         // The catalog rejects an empty spatial rank or writer grid in the same
         // header-bound stage as the other rank limits; the single-file reader
         // instead bounds the writer grid by the spatial rank. Both stay before
@@ -1712,7 +1719,13 @@ impl Header {
         // The catalog keeps its tail check before the header arrays, as the
         // reader did before the view comparison existed.
         if let Some(file_size) = file_size {
-            check_payload_tail(fields.payload_offset, fields.payload_bytes, file_size)?;
+            mpi_protocol_kernel::check_payload_tail(
+                fields.payload_offset,
+                fields.payload_bytes,
+                file_size,
+            )
+            .then_some(())
+            .ok_or(PayloadTail)?;
         }
         let arrays = fields.read_arrays(&bytes[HEADER_PREFIX_BYTES..])?;
         let n = arrays.global.len();
@@ -1764,13 +1777,14 @@ impl Header {
         // so only a non-empty zero-free global shape can overflow on its own.
         // That pure product defect is the payload-element shape rejection, not
         // the generic metadata one.
-        let global_overflow =
-            !self.global.is_empty() && !self.global.contains(&0) && !valid_dimensions(&self.global);
+        let global_overflow = !self.global.is_empty()
+            && !self.global.contains(&0)
+            && !crate::format_kernel::valid_shape(&self.global);
         if matches!(payload, Err(PayloadElements)) || global_overflow {
             return Err(PayloadElements);
         }
-        if !valid_dimensions(&self.global)
-            || !is_permutation(&self.writer_permutation, self.n)
+        if !crate::format_kernel::valid_shape(&self.global)
+            || !crate::format_kernel::is_permutation(&self.writer_permutation, self.n)
             || grid.is_err()
             || payload.is_err()
         {
@@ -1783,11 +1797,11 @@ impl Header {
     /// the view, so a view mismatch stays primary for a header whose declared
     /// payload also disagrees with its shape.
     fn validate_arrays(&self) -> Result<(), V1HeaderDefect> {
-        if !valid_dimensions(&self.global) {
+        if !crate::format_kernel::valid_shape(&self.global) {
             return Err(Invalid("header metadata"));
         }
         check_writer_grid(&self.writer_grid, self.global.len())?;
-        if !is_permutation(&self.writer_permutation, self.n) {
+        if !crate::format_kernel::is_permutation(&self.writer_permutation, self.n) {
             return Err(Invalid("header metadata"));
         }
         check_payload(
@@ -1802,7 +1816,9 @@ impl Header {
     /// defect. The reader checks this after its view comparison, so a view
     /// mismatch stays primary when both defects are present.
     fn check_payload_extent(&self, file_size: u64) -> Result<(), V1HeaderDefect> {
-        check_payload_tail(self.payload_offset, self.payload_bytes, file_size)
+        mpi_protocol_kernel::check_payload_tail(self.payload_offset, self.payload_bytes, file_size)
+            .then_some(())
+            .ok_or(PayloadTail)
     }
 
     fn decode_catalog(bytes: &[u8], file_size: u64) -> Result<DatasetInfo, V1HeaderDefect> {
@@ -1984,16 +2000,6 @@ pub(crate) struct V1Arrays {
     pub(crate) writer_permutation: Vec<u64>,
 }
 
-fn check_payload_tail(
-    payload_offset: u64,
-    payload_bytes: u64,
-    file_size: u64,
-) -> Result<(), V1HeaderDefect> {
-    mpi_protocol_kernel::check_payload_tail(payload_offset, payload_bytes, file_size)
-        .then_some(())
-        .ok_or(PayloadTail)
-}
-
 fn check_writer_grid(writer_grid: &[u64], global_len: usize) -> Result<(), V1HeaderDefect> {
     crate::schema_kernel::check_writer_grid(writer_grid, global_len).map_err(|err| match err {
         WriterGridError::Overflow => WriterGridOverflow,
@@ -2060,7 +2066,8 @@ pub(crate) fn v1_header_len(
 ) -> Result<usize, V1HeaderDefect> {
     // Identity dominates the declared length, as in the original catalog: a
     // broken magic, version, or commit marker is `header`, not a bounds defect.
-    let fields = v1_prefix_fields(prefix).map_err(|_| Invalid("header"))?;
+    let fields = V1Fields::read(prefix);
+    V1Fields::check_identity(prefix).map_err(|_| Invalid("header"))?;
     // The declared length is a structural bound on the file, so the catalog
     // decides it before the full header read: a truncated header keeps the
     // bounds defect even when its type is also invalid.
@@ -2072,32 +2079,11 @@ pub(crate) fn v1_header_len(
     }
 }
 
-/// Reads the fixed fields and checks the v1 identity on one prefix.
-fn v1_prefix_fields(prefix: &[u8; HEADER_PREFIX_BYTES]) -> Result<V1Fields, V1HeaderDefect> {
-    let fields = V1Fields::read(prefix);
-    V1Fields::check_identity(prefix)?;
-    Ok(fields)
-}
-
 pub(crate) fn decode_v1_catalog(
     bytes: &[u8],
     file_size: u64,
 ) -> Result<DatasetInfo, V1HeaderDefect> {
     Header::decode_catalog(bytes, file_size)
-}
-
-fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
-    let Ok(()) = mpi_protocol_kernel::write_u64_le(bytes, offset, value) else {
-        unreachable!("eight-byte header field")
-    };
-}
-
-pub(crate) fn valid_dimensions(values: &[u64]) -> bool {
-    crate::format_kernel::valid_shape(values)
-}
-
-pub(crate) fn is_permutation(values: &[u64], n: usize) -> bool {
-    crate::format_kernel::is_permutation(values, n)
 }
 
 /// Checks one rank's local payload bytes against the native MPI count limit.
@@ -2400,7 +2386,8 @@ mod tests {
             header[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
         }
         assert!(Header::decode(&header).is_ok());
-        put_u64(&mut header, 88, 1);
+        write_u64_le(&mut header, 88, 1)
+            .unwrap_or_else(|_| unreachable!("eight-byte header field"));
         assert!(matches!(
             Header::decode(&header),
             Err(IoError::InvalidFile {

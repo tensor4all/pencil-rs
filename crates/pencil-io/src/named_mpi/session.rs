@@ -194,24 +194,30 @@ impl<'c> MpiFileSession<'c> {
             },
             Some(&info),
         )?;
+        let raw = file.raw;
         // No Session exists yet: constructor failures clean up acquired resources,
         // rather than invoking the open-session Drop fail-stop contract.
         let result = (|| -> Result<(), MpiSessionError> {
-            agree_file_error_handler(comm, file, "session file error handler", |_| None)?;
+            agree_file_error_handler(comm, raw, "session file error handler", |_| None)?;
             if op == CREATE {
-                write_metadata(comm, file, 0, &container_header())?;
+                write_metadata(
+                    comm,
+                    raw,
+                    0,
+                    &crate::mpi_protocol_kernel::named_container_header(),
+                )?;
                 agree_phase(
                     comm,
-                    ffi::file_sync(file) == ffi::MPI_SUCCESS as i32,
+                    ffi::file_sync(raw) == ffi::MPI_SUCCESS as i32,
                     "session empty header flush",
                 )?;
             } else {
                 #[cfg(test)]
                 if SKEW_OPEN_VIEW.with(|f| f.replace(false)) {
-                    test_skew_view(file, info.raw);
+                    test_skew_view(raw, info.raw);
                 }
-                reset_byte_view(comm, file, info.raw)?;
-                let (_, tail, size) = scan_file_bounded(comm, file, MAX_RECORDS)?;
+                reset_byte_view(comm, raw, info.raw)?;
+                let (_, tail, size) = scan_file_bounded(comm, raw, MAX_RECORDS)?;
                 if op == OPEN_APPEND && tail != size {
                     return Err(NamedIoError::InvalidTail.into());
                 }
@@ -219,12 +225,12 @@ impl<'c> MpiFileSession<'c> {
             Ok(())
         })();
         if let Err(e) = result {
-            finish_resources(comm, duplicate, FileGuard { raw: file }, None);
+            finish_resources(comm, duplicate, file, None);
             return Err(e);
         }
         Ok(Self {
             comm,
-            resources: Some((duplicate, FileGuard { raw: file })),
+            resources: Some((duplicate, file)),
             info: Some(info),
             options: options.clone(),
             fixed_options: options.clone(),

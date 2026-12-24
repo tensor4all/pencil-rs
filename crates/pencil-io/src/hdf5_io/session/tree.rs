@@ -106,7 +106,7 @@ impl Hdf5FileSession<'_> {
                     path,
                     &mut resources,
                 );
-                data::finish_session(self.comm, resources);
+                crate::hdf5_io::close_hdf5_resources(self.comm, &mut resources);
                 let info = result?;
                 *bytes +=
                     (info.global_shape.len() + info.extra_shape.len()) * 8 + info.provenance.len();

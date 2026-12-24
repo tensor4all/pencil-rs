@@ -448,10 +448,12 @@ fn resolves_static_and_dll_global_id_abis() {
     }
 }
 
-const GROUP: &str = "/pencil_io_v4";
+include!("support/commit.rs");
+#[path = "support/hdf5_protocol.rs"]
+mod hdf5_protocol;
+use hdf5_protocol::{GROUP, LEGACY_GROUP, native_dims as native_cm_dims};
+
 const DATA: &str = "/pencil_io_v4/data";
-const LEGACY_GROUP: &str = "/pencil_io_v1";
-const COMMIT: u64 = 0x434f_4d4d_4954_5445;
 
 fn bytes<T: IoElement>(values: &[T]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -472,14 +474,6 @@ fn attribute<T: H5Type>(dataset: &Dataset, name: &str, shape: &[usize], values: 
         .unwrap()
         .write_raw(values)
         .unwrap();
-}
-
-fn logical_cm_dims(global: &[usize], extra: &[usize]) -> Vec<usize> {
-    global.iter().chain(extra).copied().collect()
-}
-
-fn native_cm_dims(global: &[usize], extra: &[usize]) -> Vec<usize> {
-    logical_cm_dims(global, extra).into_iter().rev().collect()
 }
 
 fn attr_u64(dataset: &Dataset, name: &str) -> Vec<u64> {

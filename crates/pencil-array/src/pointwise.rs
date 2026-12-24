@@ -248,14 +248,12 @@ fn broadcast_linear(
     strides: &[usize],
     output_strides: &[usize],
 ) -> usize {
-    let Ok(index) =
-        layout_kernel::broadcast_linear_index(out, output_dims, dims, strides, output_strides)
-    else {
-        unreachable!(
-            "validated broadcast plans have matching ranks, positive extents and in-range indices"
-        )
-    };
-    index
+    layout_kernel::broadcast_linear_index(out, output_dims, dims, strides, output_strides)
+        .unwrap_or_else(|_| {
+            unreachable!(
+                "validated broadcast plans have matching ranks, positive extents and in-range indices"
+            )
+        })
 }
 
 #[inline]
@@ -281,10 +279,8 @@ fn for_each_output_point<U, S, B>(
             ) * plan.spatial;
         }
         let block = prepare_block(state, bases);
-        // Keep the explicit spatial range loop pinned by array_refactor_contracts.
-        #[allow(clippy::needless_range_loop)]
-        for k in 0..plan.spatial {
-            visit(state, &mut out_block[k], &block, k);
+        for (k, slot) in out_block.iter_mut().enumerate() {
+            visit(state, slot, &block, k);
         }
     }
 }

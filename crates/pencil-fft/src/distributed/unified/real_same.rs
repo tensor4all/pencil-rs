@@ -176,13 +176,7 @@ fn r2r_request<T: R2rScalar, const N: usize>(
         Err(RouteKernelError::InvalidKinds { axes, actual }) => {
             return Err(MpiFftError::InvalidKinds { axes, actual });
         }
-        Err(
-            RouteKernelError::InvalidAxis { .. }
-            | RouteKernelError::DuplicateAxis { .. }
-            | RouteKernelError::PreparationFailed
-            | RouteKernelError::LengthMismatch
-            | RouteKernelError::InvalidAxisIndex,
-        ) => unreachable!("resolved axes lie below N"),
+        Err(_) => unreachable!("resolved axes lie below N"),
     }
     let axes = kind_index.map(|index| index.map(|index| R2rOp::R2r(options.kinds[index])));
     Ok(real_same_request::<T, N>(axes, options.norm))

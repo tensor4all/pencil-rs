@@ -332,6 +332,7 @@ theorem chunked_parse_scalar_precedes_ranks (bytes : Slice Std.U8) (size : Std.U
 
 /-! ## Header geometry -/
 
+@[local step]
 private theorem has_zero_usize_spec (values : Slice Std.Usize) :
     has_zero_usize values ⦃ b => b = decide (0 ∈ values.val.map (·.val)) ⦄ := by
   unfold has_zero_usize has_zero_usize_loop
@@ -358,6 +359,7 @@ private theorem has_zero_usize_spec (values : Slice Std.Usize) :
       simp [hz]
   · exact ⟨by simp, by simp⟩
 
+@[local step]
 private theorem checked_product_spec (start : Std.Usize) (values : Slice Std.Usize) :
     checked_product start values ⦃ r =>
       r.map (·.val) = checkedPrefix Usize.max start.val (values.val.map (·.val)) ⦄ := by
@@ -420,6 +422,7 @@ private theorem elementCount_eq (l : List ℕ) :
   · simp only [h, ite_false]
     exact checkedPrefix_one l h
 
+@[local step]
 private theorem product_zero_first_spec (values : Slice Std.Usize) :
     product_zero_first_usize values ⦃ r =>
       r.map (·.val) = elementCountImpl Usize.max (values.val.map (·.val)) ⦄ := by
@@ -443,6 +446,7 @@ private theorem not_nodup_of_mem_take {l : List ℕ} {i : ℕ} (hi : i < l.lengt
   rw [List.take_add_one, List.getElem?_eq_getElem hi, Option.toList_some] at hs
   exact (List.nodup_append.1 hs).2.2 _ hm _ (List.mem_singleton_self _) rfl
 
+@[local step]
 private theorem axes_distinct_in_range_spec (axes : Slice Std.Usize) (n : Std.Usize) :
     axes_distinct_in_range axes n ⦃ b => b = axesDistinctSpec (axes.val.map (·.val)) n.val ⦄ := by
   unfold axes_distinct_in_range axes_distinct_in_range_loop
@@ -531,28 +535,6 @@ private theorem axes_distinct_in_range_spec (axes : Slice Std.Usize) (n : Std.Us
     have h0 : (0#usize).val = 0 := rfl
     simp only [Array.repeat_val, h1024, h0, List.getElem!_eq_getElem?_getD, List.getElem?_replicate,
       ite_eq_left hk, Option.getD_some, List.take_zero, List.not_mem_nil, decide_false]
-
-@[local step]
-private theorem has_zero_usize_step (values : Slice Std.Usize) :
-    has_zero_usize values ⦃ b => b = decide (0 ∈ values.val.map (·.val)) ⦄ :=
-  has_zero_usize_spec values
-
-@[local step]
-private theorem checked_product_step (start : Std.Usize) (values : Slice Std.Usize) :
-    checked_product start values ⦃ r =>
-      r.map (·.val) = checkedPrefix Usize.max start.val (values.val.map (·.val)) ⦄ :=
-  checked_product_spec start values
-
-@[local step]
-private theorem axes_distinct_step (axes : Slice Std.Usize) (n : Std.Usize) :
-    axes_distinct_in_range axes n ⦃ b => b = axesDistinctSpec (axes.val.map (·.val)) n.val ⦄ :=
-  axes_distinct_in_range_spec axes n
-
-@[local step]
-private theorem product_zero_first_step (values : Slice Std.Usize) :
-    product_zero_first_usize values ⦃ r =>
-      r.map (·.val) = elementCountImpl Usize.max (values.val.map (·.val)) ⦄ :=
-  product_zero_first_spec values
 
 /-- The layout rules of `chunked_layout_valid`: `n = global.length` spatial axes with
 `0 < n`, `n + e ≤ 1024`, a grid of `0 < m ≤ n` positive extents whose product is the

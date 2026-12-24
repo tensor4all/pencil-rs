@@ -1008,32 +1008,6 @@ fn validate_region_offsets<const N: usize>(
     .map_err(kernel_error)
 }
 
-// The pack and unpack walks no longer map elements individually; this unused
-// test-only row-major helper is retained for its original isolated contract.
-#[cfg(test)]
-#[allow(dead_code)]
-fn region_index<const N: usize>(
-    region: &[Range<usize>; N],
-    mut linear: usize,
-) -> Result<[usize; N], TransposeError> {
-    let mut shape = [0usize; N];
-    for axis in 0..N {
-        shape[axis] = region[axis]
-            .end
-            .checked_sub(region[axis].start)
-            .ok_or(TransposeError::PreparationFailed)?;
-    }
-    let mut index = [0usize; N];
-    for axis in (0..N).rev() {
-        if shape[axis] == 0 {
-            return Err(TransposeError::PreparationFailed);
-        }
-        index[axis] = region[axis].start + linear % shape[axis];
-        linear /= shape[axis];
-    }
-    Ok(index)
-}
-
 /// The local pencil metadata that the region walk needs. It is a plain slice
 /// of the pencil's published layout so that the walk can be compared against an
 /// elementwise reference without an MPI topology.

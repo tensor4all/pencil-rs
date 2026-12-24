@@ -25,7 +25,7 @@ use crate::{
 mod support {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mod.rs"));
 }
-use support::{cleanup_owned_temp_dir, owned_temp_dir, reset_file};
+use support::{all_ranks as all_ranks_ok, cleanup_owned_temp_dir, owned_temp_dir, reset_file};
 
 #[path = "tests/raw_wire_fixture.rs"]
 mod raw_wire_fixture;
@@ -221,15 +221,8 @@ fn is_collection_limit(error: &CollectionIoError) -> bool {
     matches!(error, CollectionIoError::Io(inner) if is_local_limit(inner))
 }
 
-fn collective_and<C: CommunicatorCollectives>(world: &C, local_ok: bool) -> bool {
-    let local = i32::from(local_ok);
-    let mut all = 0;
-    world.all_reduce_into(&local, &mut all, SystemOperation::min());
-    all == 1
-}
-
 fn all_ranks<C: CommunicatorCollectives>(world: &C, local_ok: bool, what: &str) {
-    assert!(collective_and(world, local_ok), "{what}");
+    assert!(all_ranks_ok(world, local_ok), "{what}");
 }
 
 fn all_sum<C: CommunicatorCollectives>(world: &C, value: u64) -> u64 {
@@ -923,7 +916,10 @@ fn scan_counts_checks(rig: &Rig<'_>) {
     assert_eq!((empty.tail, empty.size), (32, 32), "empty scan tail/size");
 }
 
-const COMMIT_WORD: u64 = 0x434f_4d4d_4954_5445;
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/support/commit.rs"
+));
 
 fn raw_named_container(records: &[Vec<u8>]) -> Vec<u8> {
     let mut out = raw_container_header().to_vec();
@@ -1309,7 +1305,7 @@ fn catalog_fault_checks(rig: &Rig<'_>) {
 // T5: scanner-level recovery contract for duplicate names, uncommitted
 // records, and the record-count limit before a short tail.
 fn catalog_contract_checks(rig: &Rig<'_>) {
-    let first = raw_single_dim_record(b"dup", 0, COMMIT_WORD);
+    let first = raw_single_dim_record(b"dup", 0, COMMIT);
     let duplicate = rig.directory.join("scan-duplicate.pio");
     write_raw_named(
         rig,
@@ -1331,8 +1327,8 @@ fn catalog_contract_checks(rig: &Rig<'_>) {
     assert_eq!(scanned.tail, 32, "uncommitted tail");
 
     let mut limited = raw_named_container(&[
-        raw_single_dim_record(b"one", 0, COMMIT_WORD),
-        raw_single_dim_record(b"two", 0, COMMIT_WORD),
+        raw_single_dim_record(b"one", 0, COMMIT),
+        raw_single_dim_record(b"two", 0, COMMIT),
     ]);
     limited.push(0);
     let limited_path = rig.directory.join("scan-record-limit.pio");
@@ -1923,7 +1919,7 @@ fn session_rejected_ok(rig: &Rig<'_>, op: impl FnOnce() -> Result<(), MpiSession
         && file_calls == crate::ffi::FILE_CALLS.with(Cell::get)
         && at_calls == crate::ffi::test_at_calls()
         && payload_calls == crate::ffi::test_payload_calls();
-    collective_and(rig.world, local_ok)
+    all_ranks_ok(rig.world, local_ok)
 }
 
 fn session_injected_local_ok(
@@ -1953,7 +1949,7 @@ fn session_checks(rig: &Rig<'_>) {
         let options = MpiIoOptions::default().mode(mode);
         let mut failures: Vec<&'static str> = Vec::new();
         let check = |failures: &mut Vec<&'static str>, label: &'static str, ok: bool| {
-            if !collective_and(rig.world, ok) {
+            if !all_ranks_ok(rig.world, ok) {
                 failures.push(label);
             }
         };
@@ -1981,12 +1977,10 @@ fn session_checks(rig: &Rig<'_>) {
                     main_read.is_ok() && main_destination.as_slice() == rig.main.as_slice(),
                 );
                 let before = main_destination.as_slice().to_vec();
-                let read_rej_ok = session_rejected_ok(rig, || {
-                    session.read_named("main", main_destination.view_mut())
-                }) && collective_and(
-                    rig.world,
-                    main_destination.as_slice() == before.as_slice(),
-                );
+                let read_rej_ok =
+                    session_rejected_ok(rig, || {
+                        session.read_named("main", main_destination.view_mut())
+                    }) && all_ranks_ok(rig.world, main_destination.as_slice() == before.as_slice());
                 if !read_rej_ok {
                     failures.push("session rejected read");
                 }

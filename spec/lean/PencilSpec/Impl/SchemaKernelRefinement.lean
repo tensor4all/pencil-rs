@@ -27,7 +27,7 @@ open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Spec.IoPersistence PencilSpec.Algorithm.IoFormat
 open PencilSpec.Impl.SchemaKernel
 open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists lift_wp u64_max_pos u64_max_eq
-  u64_val_le_max usize_lt_two_pow_64 usize_val_le_max cast_u64_val u64_eq_iff)
+  cast_u64_val u64_eq_iff)
 
 /-! ## Commit marker -/
 

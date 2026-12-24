@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(test)]
 #[test]
 fn float_codec_preserves_ieee_bits() {
     assert_eq!(

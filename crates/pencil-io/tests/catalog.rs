@@ -46,6 +46,8 @@ fn u64_at(b: &[u8], p: usize) -> u64 {
     u64::from_le_bytes(b[p..p + 8].try_into().unwrap())
 }
 
+include!("support/commit.rs");
+
 // Keep these fixtures independent of the array writers: catalog decoding must
 // be tested against the on-disk codes, not only against Rust type dispatch.
 fn v1_fixture(
@@ -63,7 +65,7 @@ fn v1_fixture(
     for (p, x) in [
         (8, 4),
         (16, header_len as u64),
-        (24, COMMIT_WORD),
+        (24, COMMIT),
         (32, global.len() as u64),
         (40, code),
         (48, width as u64),
@@ -160,7 +162,6 @@ fn named_fixture(code: u64, width: usize) -> Vec<u8> {
 }
 
 const NAMED_KEY_BYTES: usize = 1_018;
-const COMMIT_WORD: u64 = 0x434f_4d4d_4954_5445;
 
 // Raw named-v4 fixture: 1-D global extent 1 (8-byte payload), keys are a
 // 1,018-byte common prefix plus six digits. Independent of the production
@@ -191,7 +192,7 @@ fn raw_named_record(index: usize) -> Vec<u8> {
     out.extend_from_slice(&0u64.to_le_bytes());
     out.extend_from_slice(&1u64.to_le_bytes());
     out.extend_from_slice(&0u64.to_le_bytes());
-    out.extend_from_slice(&COMMIT_WORD.to_le_bytes());
+    out.extend_from_slice(&COMMIT.to_le_bytes());
     out
 }
 
@@ -210,15 +211,6 @@ fn raw_named_records(count: usize) -> Vec<u8> {
     out.reserve(count * 1_136);
     for index in 0..count {
         out.extend_from_slice(&raw_named_record(index));
-    }
-    out
-}
-
-fn raw_empty_named_container() -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(b"PIONAM04");
-    for value in [4u64, 32, 0] {
-        out.extend_from_slice(&value.to_le_bytes());
     }
     out
 }
@@ -951,7 +943,7 @@ fn catalog_integration() {
     // valid empty session catalog.
     let empty_named = dir.join("named-empty.pio");
     root_status(comm, || {
-        std::fs::write(&empty_named, raw_empty_named_container()).map_err(|error| error.to_string())
+        std::fs::write(&empty_named, named_container(&[])).map_err(|error| error.to_string())
     });
     comm.barrier();
     let strict_empty = read_mpi_named_catalog(&empty_named, comm);
@@ -1021,21 +1013,15 @@ fn write_hdf_scalar<T: pencil_io::IoElement + Clone>(
     path: &Path,
     a: &PencilArray<f32, 2, 2>,
     value: T,
+    named: bool,
 ) {
     let x = PencilArray::from_elem(a.pencil().clone(), ExtraShape::new([3, 2]).unwrap(), value)
         .unwrap();
-    pencil_io::write_hdf5(path, x.view()).unwrap();
-}
-
-#[cfg(feature = "parallel-hdf5")]
-fn write_hdf_scalar_named<T: pencil_io::IoElement + Clone>(
-    path: &Path,
-    a: &PencilArray<f32, 2, 2>,
-    value: T,
-) {
-    let x = PencilArray::from_elem(a.pencil().clone(), ExtraShape::new([3, 2]).unwrap(), value)
-        .unwrap();
-    pencil_io::write_hdf5_named(path, "data", x.view()).unwrap();
+    if named {
+        pencil_io::write_hdf5_named(path, "data", x.view()).unwrap();
+    } else {
+        pencil_io::write_hdf5(path, x.view()).unwrap();
+    }
 }
 
 #[cfg(feature = "parallel-hdf5")]
@@ -1253,9 +1239,9 @@ fn hdf_cases<C: Communicator>(
     macro_rules! hdf_scalar {
         ($code:expr, $value:expr) => {{
             let path = dir.join(format!("scalar-{}.h5", $code.code()));
-            write_hdf_scalar(&path, a, $value);
+            write_hdf_scalar(&path, a, $value, false);
             let named_path = dir.join(format!("scalar-named-{}.h5", $code.code()));
-            write_hdf_scalar_named(&named_path, a, $value);
+            write_hdf_scalar(&named_path, a, $value, true);
             let got = read_hdf5_catalog(&path, comm).unwrap();
             let named_got = read_hdf5_catalog(&named_path, comm).unwrap();
             assert_eq!(got[0].scalar_type(), $code);

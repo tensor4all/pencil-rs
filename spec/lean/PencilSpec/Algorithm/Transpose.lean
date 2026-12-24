@@ -764,6 +764,10 @@ theorem fusedOffsetPairs_coalesce (e1 e2 s1 d1 : ℕ) :
     ext <;> dsimp <;> rw [Nat.add_mul] <;>
       simp [Nat.mul_comm, Nat.mul_left_comm]
 
+private lemma reverse_cons_eq {α : Type*} {xs : List α} {x : α} {ys : List α}
+    (h : xs.reverse = x :: ys) : xs = ys.reverse ++ [x] := by
+  simpa [List.reverse_cons] using congrArg List.reverse h
+
 /-- One `fuseStep` appends `(ext, ss, ds)` while preserving the exact list of
 `(srcOffset, dstOffset)` pairs for any positive extent `ext > 0`. -/
 theorem fusedOffsetPairs_fuseStep (acc : List FusedAxis) {ext ss ds : ℕ} (hext : 0 < ext) :
@@ -786,9 +790,7 @@ theorem fusedOffsetPairs_fuseStep (acc : List FusedAxis) {ext ss ds : ℕ} (hext
       | nil => rfl
       | cons a l ih => simp [ih]
     | cons last revInit =>
-      have hacc : acc = revInit.reverse ++ [last] := by
-        have := congrArg List.reverse hrev
-        simpa [List.reverse_cons] using this
+      have hacc := reverse_cons_eq hrev
       by_cases hmatch : ss = last.srcStride * last.ext ∧ ds = last.dstStride * last.ext
       · rcases hmatch with ⟨hss, hds⟩
         simp only [hss, hds, and_self, ↓reduceIte]
@@ -1078,9 +1080,7 @@ theorem fuseStep_ext_gt_one {acc : List FusedAxis} {ext ss ds : ℕ}
       simp only [List.mem_singleton] at ha
       subst ha; exact hext
     | cons last revInit =>
-      have haccEq : acc = revInit.reverse ++ [last] := by
-        have := congrArg List.reverse hrev
-        simpa [List.reverse_cons] using this
+      have haccEq := reverse_cons_eq hrev
       have hlast : 1 < last.ext := hacc last (by rw [haccEq]; simp)
       by_cases hm : ss = last.srcStride * last.ext ∧ ds = last.dstStride * last.ext
       · simp only [hm.1, hm.2, and_self, ↓reduceIte]
@@ -1108,9 +1108,7 @@ theorem fuseStep_prod (acc : List FusedAxis) {ext ss ds : ℕ} (hext : 0 < ext) 
       have hacc : acc = [] := List.reverse_eq_nil_iff.mp hrev
       subst hacc; simp
     | cons last revInit =>
-      have hacc : acc = revInit.reverse ++ [last] := by
-        have := congrArg List.reverse hrev
-        simpa [List.reverse_cons] using this
+      have hacc := reverse_cons_eq hrev
       by_cases hm : ss = last.srcStride * last.ext ∧ ds = last.dstStride * last.ext
       · simp only [hm.1, hm.2, and_self, ↓reduceIte]
         rw [hacc]; simp [List.map_append, List.prod_append, Nat.mul_assoc]
@@ -1148,9 +1146,7 @@ theorem fuseStep_preserves_head_strides {acc : List FusedAxis} (hne : acc ≠ []
     cases hrev : acc.reverse with
     | nil => exact absurd (List.reverse_eq_nil_iff.mp hrev) hne
     | cons last revInit =>
-      have hacc : acc = revInit.reverse ++ [last] := by
-        have := congrArg List.reverse hrev
-        simpa [List.reverse_cons] using this
+      have hacc := reverse_cons_eq hrev
       by_cases hm : ss = last.srcStride * last.ext ∧ ds = last.dstStride * last.ext
       · simp only [hm.1, hm.2, and_self, ↓reduceIte]
         have hheadEq : ∀ (p : List FusedAxis), acc = p ++ [last] →
@@ -1187,9 +1183,7 @@ theorem fuseStep_preserves_srcStride_mem {acc : List FusedAxis} {s : ℕ}
     | nil =>
       rw [List.reverse_eq_nil_iff.mp hrev] at ha; cases ha
     | cons last revInit =>
-      have hacc : acc = revInit.reverse ++ [last] := by
-        have := congrArg List.reverse hrev
-        simpa [List.reverse_cons] using this
+      have hacc := reverse_cons_eq hrev
       by_cases hm : ss = last.srcStride * last.ext ∧ ds = last.dstStride * last.ext
       · simp only [hm.1, hm.2, and_self, ↓reduceIte]
         rw [hacc] at ha
@@ -1210,9 +1204,7 @@ theorem fuseStep_inserts_srcStride_one {acc : List FusedAxis}
   cases hrev : acc.reverse with
   | nil => exact ⟨⟨ext, 1, ds⟩, by simp, rfl⟩
   | cons last revInit =>
-    have hacc : acc = revInit.reverse ++ [last] := by
-      have := congrArg List.reverse hrev
-      simpa [List.reverse_cons] using this
+    have hacc := reverse_cons_eq hrev
     have hlastExt : 1 < last.ext := hgt last (by rw [hacc]; simp)
     have hlastPos : 0 < last.srcStride := hpos last (by rw [hacc]; simp)
     have hneq : (1 : ℕ) ≠ last.srcStride * last.ext := by
@@ -1221,10 +1213,6 @@ theorem fuseStep_inserts_srcStride_one {acc : List FusedAxis}
       omega
     simp only [hneq, false_and, ↓reduceIte]
     exact ⟨⟨ext, 1, ds⟩, by simp, rfl⟩
-
-private lemma reverse_cons_eq {α : Type*} {xs : List α} {x : α} {ys : List α}
-    (h : xs.reverse = x :: ys) : xs = ys.reverse ++ [x] := by
-  simpa [List.reverse_cons] using congrArg List.reverse h
 
 private lemma fuseStep_srcStride_pos {acc : List FusedAxis} {ext ss ds : ℕ}
     (hacc : ∀ a ∈ acc, 0 < a.srcStride) (hss : 0 < ss) :

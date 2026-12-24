@@ -39,8 +39,7 @@ open PencilSpec.Spec.IoPersistence PencilSpec.Algorithm.IoFormat PencilSpec.Algo
 open PencilSpec.Impl.MpiProtocolKernel
 open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists eq_ok_of_spec getElem!_set_eq
   ite_taken ite_not_taken u64_bne_iff u64_max_eq usize_max_eq u64_eq_iff cast_to_usize_val
-  cast_u64_val i64_max_val usize_val_le_max usize_max_le usize_max_ge lift_wp u64_val_le
-  usize_lt_two_pow_64)
+  cast_u64_val i64_max_val usize_val_le_max usize_max_le usize_max_ge lift_wp u64_val_le)
 
 /-! ## Little-endian wire words -/
 
