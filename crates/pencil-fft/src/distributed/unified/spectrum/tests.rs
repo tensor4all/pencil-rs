@@ -32,13 +32,21 @@ fn endpoint_visit_matches_full_scan_for_owners_and_edge_shapes() {
             .collect();
         let mut actual = original.clone();
         let mut actual_visits = Vec::new();
-        for_each_boundary_endpoint_ref(
-            &original,
+        let layout = parse_boundary_endpoint_layout(
+            original.len(),
             local_len,
             local_axis_len,
             global_start,
             stride,
             real_len,
+        )
+        .unwrap();
+        for_each_boundary_endpoint_ref(
+            &original,
+            layout,
+            local_len,
+            global_start,
+            stride,
             |offset, global_k, plane, value| {
                 actual_visits.push((offset, global_k, plane));
                 assert_eq!(value, &original[offset]);

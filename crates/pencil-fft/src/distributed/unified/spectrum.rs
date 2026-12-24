@@ -71,7 +71,30 @@ fn endpoint_chunk_buffers(length: usize) -> Result<[Vec<[f64; 4]>; 3], FftError>
     Ok(buffers)
 }
 
-/// Scratch for both reductions, allocated once with the real workspace.
+fn fill_chunk_stats<R: FftReal, W: FnMut(&[Complex<R>], &mut dyn FnMut(usize, Complex<R>))>(
+    data: &[Complex<R>],
+    local_len: usize,
+    chunk_start: usize,
+    local: &mut [[f64; 4]],
+    walk: &mut W,
+    bad: &mut bool,
+    mut on_point: impl FnMut(usize, &mut [f64; 4], usize, f64, f64),
+) {
+    local.fill([0.0_f64; 4]);
+    for (offset, dst) in local.iter_mut().enumerate() {
+        let start = (chunk_start + offset)
+            .checked_mul(local_len)
+            .expect("validated boundary batch offset");
+        walk(&data[start..start + local_len], &mut |slot, value| {
+            let (re, im): (f64, f64) = (value.re.into(), value.im.into());
+            if re.is_finite() && im.is_finite() {
+                on_point(offset, dst, slot, re, im);
+            } else {
+                *bad = true;
+            }
+        });
+    }
+}
 pub(super) struct EndpointStatistics {
     plane_count: usize,
     relative: f64,
@@ -124,8 +147,8 @@ impl EndpointStatistics {
         let plane_count = self.plane_count;
         let relative = self.relative;
         let absolute = self.absolute;
+        let mut bad = false;
         let Self {
-            invalid,
             local: local_stats,
             maxima: global_maxima,
             sums: global_sums,
@@ -138,27 +161,18 @@ impl EndpointStatistics {
             let maxima = &mut global_maxima[..chunk];
             let sums = &mut global_sums[..chunk];
 
-            let visit_batch =
-                |walk: &mut W, batch: usize, visit: &mut dyn FnMut(usize, Complex<R>)| {
-                    let start = batch
-                        .checked_mul(local_len)
-                        .expect("validated boundary batch offset");
-                    walk(&data[start..start + local_len], visit);
-                };
-
-            local.fill([0.0_f64; 4]);
-            for (batch_max, batch) in local.iter_mut().zip(chunk_start..chunk_start + chunk) {
-                visit_batch(&mut walk, batch, &mut |slot, value| {
-                    let re = value.re.into();
-                    let im = value.im.into();
-                    if !re.is_finite() || !im.is_finite() {
-                        *invalid = true;
-                        return;
-                    }
+            fill_chunk_stats(
+                data,
+                local_len,
+                chunk_start,
+                local,
+                &mut walk,
+                &mut bad,
+                |_, batch_max, slot, re, im| {
                     batch_max[slot] = batch_max[slot].max(re.abs().max(im.abs()));
                     batch_max[slot + 1] = batch_max[slot + 1].max(im.abs());
-                });
-            }
+                },
+            );
             #[cfg(test)]
             record_endpoint_reduction(EndpointReductionEvent::MaxReduction {
                 elements: 4 * chunk,
@@ -169,24 +183,22 @@ impl EndpointStatistics {
                 SystemOperation::max(),
             );
 
-            local.fill([0.0_f64; 4]);
-            for (batch, (local_sum, global_max)) in local.iter_mut().zip(maxima.iter()).enumerate()
-            {
-                visit_batch(&mut walk, chunk_start + batch, &mut |slot, value| {
-                    let re = value.re.into();
-                    let im = value.im.into();
-                    if !re.is_finite() || !im.is_finite() {
-                        return;
-                    }
-                    let scale = global_max[slot];
+            fill_chunk_stats(
+                data,
+                local_len,
+                chunk_start,
+                local,
+                &mut walk,
+                &mut bad,
+                |batch, local_sum, slot, re, im| {
+                    let scale = maxima[batch][slot];
                     if scale != 0.0 && scale.is_finite() {
-                        let normalized_re = re / scale;
-                        let normalized_im = im / scale;
-                        local_sum[slot] += normalized_re * normalized_re;
-                        local_sum[slot + 1] += normalized_im * normalized_im;
+                        let (nr, ni) = (re / scale, im / scale);
+                        local_sum[slot] += nr * nr;
+                        local_sum[slot + 1] += ni * ni;
                     }
-                });
-            }
+                },
+            );
             #[cfg(test)]
             record_endpoint_reduction(EndpointReductionEvent::SumReduction {
                 elements: 4 * chunk,
@@ -197,31 +209,24 @@ impl EndpointStatistics {
                 SystemOperation::sum(),
             );
 
-            for batch in 0..chunk {
-                let global_max = maxima[batch];
-                let global_sum = sums[batch];
-                if global_max[..plane_count * 2]
+            for (gmax, gsum) in maxima.iter().zip(sums.iter()) {
+                let finite = gmax[..plane_count * 2]
                     .iter()
-                    .any(|value| !value.is_finite())
-                    || global_sum[..plane_count * 2]
-                        .iter()
-                        .any(|value| !value.is_finite())
-                    || !relative.is_finite()
-                    || !absolute.is_finite()
-                {
-                    *invalid = true;
-                }
-                for plane in 0..plane_count {
+                    .chain(&gsum[..plane_count * 2])
+                    .all(|v| v.is_finite())
+                    && relative.is_finite()
+                    && absolute.is_finite();
+                let ok = (0..plane_count).all(|plane| {
                     let slot = plane * 2;
-                    let absolute_ok = global_max[slot + 1] <= absolute;
-                    let relative_ok =
-                        global_sum[slot + 1].sqrt() <= relative * global_sum[slot].sqrt();
-                    if !(absolute_ok || relative_ok) {
-                        *invalid = true;
-                    }
+                    gmax[slot + 1] <= absolute
+                        || gsum[slot + 1].sqrt() <= relative * gsum[slot].sqrt()
+                });
+                if !(finite && ok) {
+                    bad = true;
                 }
             }
         }
+        self.invalid |= bad;
     }
 
     /// Returns whether every rank accepted the spectrum.
@@ -232,7 +237,7 @@ impl EndpointStatistics {
     }
 }
 
-fn parse_boundary_endpoint_layout(
+pub(super) fn parse_boundary_endpoint_layout(
     values_len: usize,
     local_len: usize,
     local_axis_len: usize,
@@ -251,43 +256,15 @@ fn parse_boundary_endpoint_layout(
     .map_err(|_| FftError::PreparationFailed)
 }
 
-pub(super) fn validate_boundary_endpoint_layout(
-    values_len: usize,
-    local_len: usize,
-    local_axis_len: usize,
-    global_axis_start: usize,
-    stride: usize,
-    real_len: usize,
-) -> Result<(), FftError> {
-    parse_boundary_endpoint_layout(
-        values_len,
-        local_len,
-        local_axis_len,
-        global_axis_start,
-        stride,
-        real_len,
-    )
-    .map(|_| ())
-}
-
 pub(super) fn for_each_boundary_endpoint_ref<R: FftReal>(
     values: &[Complex<R>],
+    layout: Option<BoundaryEndpointLayoutKernel>,
     local_len: usize,
-    local_axis_len: usize,
     global_axis_start: usize,
     stride: usize,
-    real_len: usize,
     mut visit: impl FnMut(usize, usize, usize, &Complex<R>),
 ) -> Result<(), FftError> {
-    let Some(layout) = parse_boundary_endpoint_layout(
-        values.len(),
-        local_len,
-        local_axis_len,
-        global_axis_start,
-        stride,
-        real_len,
-    )?
-    else {
+    let Some(layout) = layout else {
         return Ok(());
     };
     for batch in 0..layout.batch_count {
