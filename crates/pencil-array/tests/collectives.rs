@@ -527,13 +527,12 @@ fn run_mapped_reduction_tests<C: CommunicatorCollectives>(
     );
 
     let cart = array.pencil().topology().communicator();
-    for val in [
-        sum_by(&array.view(), |_| -0.0_f64).unwrap(),
+    let check_pos_zero = |val: f64| check_all(communicator, val.to_bits() == 0.0_f64.to_bits());
+    check_pos_zero(sum_by(&array.view(), |_| -0.0_f64).unwrap());
+    check_pos_zero(
         pencil_array::zip_sum_by(&array.view(), &array.view(), |_, _| -0.0_f64).unwrap(),
-        sum_many_by(cart, &[array.view(), array.view()], |_| -0.0_f64).unwrap(),
-    ] {
-        check_all(communicator, val.to_bits() == 0.0_f64.to_bits());
-    }
+    );
+    check_pos_zero(sum_many_by(cart, &[array.view(), array.view()], |_| -0.0_f64).unwrap());
 
     check_counted!(
         local_input_count,
