@@ -38,8 +38,8 @@ use crate::{
     transpose::{
         CommunicationMode, OverlapError, POINT_TO_POINT_RESERVED_TAG, PreparedExchange,
         TransposeError, TransposePlanCore, TransposeTiming, TransposeWorkspace,
-        TransposeWorkspaceRequirements, checked_execute_words, copy_self_region, finish_in_place,
-        pack_source, prepare_in_place, timed, timed_total, unpack_destination, unpack_in_place,
+        TransposeWorkspaceRequirements, active_source_slice, impl_transpose_plan_api, timed,
+        timed_total,
     },
 };
 
@@ -93,122 +93,9 @@ pub struct PointToPointTransposePlan<const N: usize, const M: usize> {
     core: TransposePlanCore<N, M>,
 }
 
+impl_transpose_plan_api!(PointToPointTransposePlan, CommunicationMode::PointToPoint);
+
 impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
-    /// Collectively validates and constructs a point-to-point transpose plan.
-    ///
-    /// All ranks must call this method in the same order on the same source
-    /// communicator context. It validates the same topology, global-shape, and
-    /// exactly-one-decomposition-change contract as Alltoallv before returning.
-    pub fn new(
-        source: Arc<Pencil<N, M>>,
-        destination: Arc<Pencil<N, M>>,
-    ) -> Result<Self, TransposeError> {
-        Ok(Self {
-            core: TransposePlanCore::new(source, destination, CommunicationMode::PointToPoint)?,
-        })
-    }
-
-    /// Returns the initialized workspace lengths required for `extra_shape`.
-    ///
-    /// This method is noncollective and does not call MPI or allocate storage.
-    /// The result is local to the calling rank; use initialized workspace
-    /// `len` values at least as large as the returned send and receive lengths.
-    /// Each peer message count is checked against `mpi::Count`; segment ends and
-    /// total lengths use checked `usize` arithmetic. The returned lengths may
-    /// exceed `mpi::Count::MAX`.
-    pub fn workspace_requirements(
-        &self,
-        extra_shape: &ExtraShape,
-    ) -> Result<TransposeWorkspaceRequirements, TransposeError> {
-        self.core.workspace_requirements(extra_shape)
-    }
-
-    /// Executes the transpose with all receives posted before all sends.
-    ///
-    /// Every rank must call this method in the same order on the same source
-    /// communicator context, with the same `T` and a correct `Equivalence`
-    /// implementation. The source is preserved and the destination receives the
-    /// transposed physical buffer on success. Ordinary descriptor or preflight
-    /// errors are returned on all ranks before packing or posting any request;
-    /// the source, destination, and workspace are unchanged on those paths.
-    /// Workspace vectors are used only through initialized prefixes and are
-    /// never resized or reallocated. Each peer message count must fit
-    /// `mpi::Count`. Displacements, segment ends, and total lengths use checked
-    /// `usize` arithmetic, and every segment must lie within its required
-    /// initialized prefix. These displacements, segment ends, and total lengths
-    /// need not fit `mpi::Count`. The source and destination views must have
-    /// exactly equal extra shapes. All requests
-    /// are waited before this method returns; the fixed `0x5054` tag must not be
-    /// used for another unfinished transpose on the same topology context.
-    /// After a request is posted, MPI failure, arbitrary panic, or process loss
-    /// does not guarantee a recovered `Result` or unchanged destination.
-    pub fn execute_views<T>(
-        &self,
-        source: PencilArrayView<'_, T, N, M>,
-        destination: PencilArrayViewMut<'_, T, N, M>,
-        workspace: &mut TransposeWorkspace<T>,
-    ) -> Result<(), TransposeError>
-    where
-        T: Equivalence + Copy,
-    {
-        self.execute_views_impl(
-            source,
-            destination,
-            workspace,
-            CommunicationMode::PointToPoint.views_operation(),
-            None,
-        )
-    }
-
-    /// Executes `execute_views` and returns wall-clock timings for its local phases.
-    pub fn execute_views_with_timing<T>(
-        &self,
-        source: PencilArrayView<'_, T, N, M>,
-        destination: PencilArrayViewMut<'_, T, N, M>,
-        workspace: &mut TransposeWorkspace<T>,
-    ) -> Result<TransposeTiming, TransposeError>
-    where
-        T: Equivalence + Copy,
-    {
-        timed_total(|timing| {
-            self.execute_views_impl(
-                source,
-                destination,
-                workspace,
-                CommunicationMode::PointToPoint.timed_views_operation(),
-                timing,
-            )
-        })
-    }
-
-    fn copy_self_and_unpack<T: Copy>(
-        &self,
-        source: &[T],
-        destination: &mut [T],
-        receive_buffer: &[T],
-        extra_count: usize,
-    ) {
-        let self_peer = &self.core.peers[self.core.self_peer_index];
-        copy_self_region(
-            self_peer,
-            self.core.source.as_ref(),
-            source,
-            self.core.destination.as_ref(),
-            destination,
-            extra_count,
-        );
-        unpack_destination(
-            &self.core,
-            Some(self_peer.peer_coordinate),
-            destination,
-            receive_buffer,
-            extra_count,
-        );
-    }
-
-    /// Execution body shared by [`Self::execute_views`] and its timed variant.
-    /// The operation word keeps their operation IDs distinct; a `None` timing
-    /// sink leaves every clock unread.
     fn execute_views_impl<T>(
         &self,
         source: PencilArrayView<'_, T, N, M>,
@@ -220,9 +107,11 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
     where
         T: Equivalence + Copy,
     {
-        let agreement =
-            self.begin_agreement::<T>(source.extra_shape(), destination.extra_shape(), operation)?;
-
+        let agreement = self.core.begin_execute_agreement::<T>(
+            source.extra_shape(),
+            destination.extra_shape(),
+            operation,
+        )?;
         let extra_count = source.extra_shape().element_count();
         let prepared = execute_point_to_point_exchange(
             &self.core,
@@ -230,19 +119,18 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
             self.core
                 .prepare_execution(&source, &destination, workspace),
             workspace,
-            &agreement,
+            (&agreement, extra_count),
             timing.as_deref_mut(),
             true,
         )?;
-
-        timed(timing.as_mut().map(|t| &mut t.unpack), || {
-            self.copy_self_and_unpack(
-                source.as_slice(),
-                destination.as_mut_slice(),
-                &workspace.receive_buffer[..prepared.requirements.receive_len],
-                extra_count,
-            );
-        });
+        self.core.timed_unpack_views(
+            source.as_slice(),
+            destination.as_mut_slice(),
+            &prepared,
+            workspace,
+            extra_count,
+            timing,
+        );
         Ok(())
     }
 
@@ -262,7 +150,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         F: FnOnce(&mut [T]) -> Result<(), E>,
         E: std::fmt::Debug,
     {
-        let agreement = self.begin_agreement::<T>(
+        let agreement = self.core.begin_execute_agreement::<T>(
             source.extra_shape(),
             destination.extra_shape(),
             CommunicationMode::PointToPoint.callback_operation(),
@@ -274,11 +162,10 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
                 .prepare_execution(&source, &destination, workspace)
                 .map_err(OverlapError::Transpose),
             workspace,
-            &agreement,
+            (&agreement, extra_count),
             |prepared, send_buffer| {
-                pack_source(
-                    &self.core,
-                    Some(self.core.peers[self.core.self_peer_index].peer_coordinate),
+                self.core.pack_source(
+                    true,
                     source.as_slice(),
                     send_buffer,
                     prepared.requirements.send_len,
@@ -286,7 +173,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
                 );
             },
             |_, receive_buffer| {
-                self.copy_self_and_unpack(
+                self.core.unpack_views(
                     source.as_slice(),
                     destination.as_mut_slice(),
                     receive_buffer,
@@ -317,26 +204,28 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         F: FnOnce(&mut [T]) -> Result<(), E>,
         E: std::fmt::Debug,
     {
-        let agreement = self.begin_agreement::<T>(
+        let agreement = self.core.begin_execute_agreement::<T>(
             array.extra_shape(),
             array.extra_shape(),
             CommunicationMode::PointToPoint.callback_in_place_operation(),
         )?;
         let extra_count = array.extra_shape().element_count();
-        let preflight = prepare_in_place(&self.core, array, workspace).map_err(OverlapError::from);
+        let preflight = self
+            .core
+            .prepare_in_place(array, workspace)
+            .map_err(OverlapError::from);
         let pending = PendingInPlace(std::cell::RefCell::new(None));
         let prepared = execute_point_to_point_exchange_callback(
             &self.core,
             preflight,
             workspace,
-            &agreement,
+            (&agreement, extra_count),
             |prepared, send_buffer| {
                 let mut g = array
                     .begin_in_place_write()
                     .expect("in-place callback preflight validated active state");
-                pack_source(
-                    &self.core,
-                    None,
+                self.core.pack_source(
+                    false,
                     g.storage_mut(),
                     send_buffer,
                     prepared.requirements.send_len,
@@ -348,7 +237,8 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
                 let mut g = pending.0.borrow_mut();
                 let dst = &mut g.as_mut().expect("packing created guard").storage_mut()
                     [..receive_buffer.len()];
-                unpack_in_place(&self.core, dst, send_buffer, receive_buffer, extra_count);
+                self.core
+                    .unpack_in_place(dst, send_buffer, receive_buffer, extra_count);
                 #[cfg(test)]
                 test_trace_event("unpack");
                 callback(dst)
@@ -362,60 +252,6 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
             .map_err(|e| OverlapError::Transpose(e.into()))
     }
 
-    /// Executes the transpose by replacing the active layout in shared storage.
-    ///
-    /// The count and buffer limits of [`Self::execute_views`] also apply.
-    ///
-    /// Every rank must call this method in the same order on the same source
-    /// communicator context with the same `T` and a correct `Equivalence`
-    /// implementation. The active layout must match the plan's source, the
-    /// destination must be registered in the array, and the extra shape must be
-    /// identical on every rank. Descriptor and ordinary preflight errors are
-    /// agreed before packing or posting any request, leaving the array state,
-    /// active data, and workspace unchanged. On success, the source remains
-    /// valid through packing and communication; after the request scope has
-    /// ended, the array is marked `Poisoned`, the destination prefix is
-    /// unpacked, and the destination layout is committed. Any unused storage
-    /// tail is preserved. MPI failures, arbitrary panics, and process loss do
-    /// not guarantee a recovered `Result` or unchanged storage.
-    pub fn execute_in_place<T>(
-        &self,
-        array: &mut ManyPencilArray<T, N, M>,
-        workspace: &mut TransposeWorkspace<T>,
-    ) -> Result<(), TransposeError>
-    where
-        T: Equivalence + Copy,
-    {
-        self.execute_in_place_impl(
-            array,
-            workspace,
-            CommunicationMode::PointToPoint.in_place_operation(),
-            None,
-        )
-    }
-
-    /// Executes the in-place transpose and reports local phase timings.
-    pub fn execute_in_place_with_timing<T>(
-        &self,
-        array: &mut ManyPencilArray<T, N, M>,
-        workspace: &mut TransposeWorkspace<T>,
-    ) -> Result<TransposeTiming, TransposeError>
-    where
-        T: Equivalence + Copy,
-    {
-        timed_total(|timing| {
-            self.execute_in_place_impl(
-                array,
-                workspace,
-                CommunicationMode::PointToPoint.timed_in_place_operation(),
-                timing,
-            )
-        })
-    }
-
-    /// Execution body shared by [`Self::execute_in_place`] and its timed
-    /// variant. The operation word keeps their operation IDs distinct; a `None`
-    /// timing sink leaves every clock unread.
     fn execute_in_place_impl<T>(
         &self,
         array: &mut ManyPencilArray<T, N, M>,
@@ -426,56 +262,26 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
     where
         T: Equivalence + Copy,
     {
-        let agreement =
-            self.begin_agreement::<T>(array.extra_shape(), array.extra_shape(), operation)?;
+        let agreement = self.core.begin_execute_agreement::<T>(
+            array.extra_shape(),
+            array.extra_shape(),
+            operation,
+        )?;
         let extra_count = array.extra_shape().element_count();
-        let preflight = prepare_in_place(&self.core, array, workspace);
+        let preflight = self.core.prepare_in_place(array, workspace);
         let prepared = execute_point_to_point_exchange(
             &self.core,
-            || {
-                array
-                    .active_view()
-                    .expect("preflight validated source")
-                    .storage
-            },
+            || active_source_slice(array),
             preflight,
             workspace,
-            &agreement,
+            (&agreement, extra_count),
             timing.as_deref_mut(),
             false,
         )?;
-        timed(timing.as_mut().map(|t| &mut t.unpack), || {
-            finish_in_place(
-                &self.core,
-                array,
-                prepared.destination_index,
-                &prepared.exchange,
-                workspace,
-                extra_count,
-            );
-        });
+        self.core
+            .timed_finish_in_place(array, &prepared, workspace, timing);
         Ok(())
     }
-
-    fn begin_agreement<T: Equivalence>(
-        &self,
-        source: &ExtraShape,
-        destination: &ExtraShape,
-        operation: u64,
-    ) -> Result<Agreement, TransposeError> {
-        let comm = self.core.source.topology().cartesian();
-        let (len, words) =
-            checked_execute_words::<_, T, N, M>(&self.core, comm, source, destination, operation)?;
-        Ok(Agreement {
-            extra_count: source.element_count(),
-            descriptor: DescriptorAgreement::begin(comm, len, words),
-        })
-    }
-}
-
-struct Agreement {
-    extra_count: usize,
-    descriptor: DescriptorAgreement,
 }
 
 struct PendingInPlace<'a, T, const N: usize, const M: usize>(
@@ -521,7 +327,7 @@ fn execute_point_to_point_exchange_core<'p, S, T, E, R, P, A, const N: usize, co
     plan: &'p TransposePlanCore<N, M>,
     preflight: Result<S, E>,
     workspace: &mut TransposeWorkspace<T>,
-    agreement: &Agreement,
+    (descriptor, extra_count): (&DescriptorAgreement, usize),
     peer_error: E,
     local_reservation_error: E,
     pack: P,
@@ -535,7 +341,6 @@ where
     A: FnOnce(&[T], &[T]) -> R,
     E: From<TransposeError>,
 {
-    let extra_count = agreement.extra_count;
     let local = &plan.peers[plan.self_peer_index];
     let self_coordinate = local.peer_coordinate;
     scope(|send_scope| {
@@ -557,7 +362,7 @@ where
         let reserved = reserved && !FAIL_RESERVATION.replace(false);
         let prepared = agree_preflight_and_reservation(
             plan.source.topology().cartesian(),
-            &agreement.descriptor,
+            descriptor,
             preflight,
             reserved,
             peer_error,
@@ -654,7 +459,7 @@ fn execute_point_to_point_exchange_callback<'p, S, T, P, F, E, const N: usize, c
     plan: &'p TransposePlanCore<N, M>,
     preflight: Result<S, OverlapError<E>>,
     workspace: &mut TransposeWorkspace<T>,
-    agreement: &Agreement,
+    agreement: (&DescriptorAgreement, usize),
     pack: P,
     callback: F,
 ) -> Result<S, OverlapError<E>>
@@ -706,7 +511,7 @@ fn execute_point_to_point_exchange<'p, 'a, S, T, const N: usize, const M: usize>
     source_storage: impl FnOnce() -> &'a [T],
     preflight: Result<S, TransposeError>,
     workspace: &mut TransposeWorkspace<T>,
-    agreement: &Agreement,
+    agreement: (&DescriptorAgreement, usize),
     timing: Option<&mut TransposeTiming>,
     skip_self_pack: bool,
 ) -> Result<S, TransposeError>
@@ -714,6 +519,7 @@ where
     S: AsRef<PreparedExchange<'p>>,
     T: Equivalence + Copy + 'a,
 {
+    let extra_count = agreement.1;
     let (prepared, ()) = execute_point_to_point_exchange_core(
         plan,
         preflight,
@@ -722,13 +528,12 @@ where
         TransposeError::CollectivePreconditionFailed,
         TransposeError::PreparationFailed,
         |prepared, send_buffer| {
-            pack_source(
-                plan,
-                skip_self_pack.then_some(plan.peers[plan.self_peer_index].peer_coordinate),
+            plan.pack_source(
+                skip_self_pack,
                 source_storage(),
                 send_buffer,
                 prepared.requirements.send_len,
-                agreement.extra_count,
+                extra_count,
             );
         },
         |_, _| (),

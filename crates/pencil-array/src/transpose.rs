@@ -620,6 +620,206 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         prepared.counts.validated = Some(key);
         Ok(prepared)
     }
+    pub(crate) fn prepare_in_place<T>(
+        &self,
+        array: &ManyPencilArray<T, N, M>,
+        workspace: &TransposeWorkspace<T>,
+    ) -> Result<PreparedInPlace<'_>, TransposeError>
+    where
+        T: Equivalence + Copy,
+    {
+        let source_index = array.active_index().map_err(TransposeError::from)?;
+        let active_source = array
+            .pencils()
+            .get(source_index)
+            .ok_or(TransposeError::SourceLayoutMismatch)?;
+        if !active_source.same_layout(self.source.as_ref()) {
+            return Err(TransposeError::SourceLayoutMismatch);
+        }
+        let destination_index = array
+            .find_layout(self.destination.as_ref())
+            .ok_or(TransposeError::DestinationLayoutMismatch)?;
+        let extra_count = array.extra_shape().element_count();
+        let source_len = local_storage_len(active_source.local_len(), extra_count)
+            .map_err(|error| TransposeError::Array(ArrayError::from(error)))?;
+        let destination_pencil = array
+            .pencils()
+            .get(destination_index)
+            .ok_or(TransposeError::DestinationLayoutMismatch)?;
+        let destination_len = local_storage_len(destination_pencil.local_len(), extra_count)
+            .map_err(|error| TransposeError::Array(ArrayError::from(error)))?;
+        let exchange =
+            self.prepare_common(array.extra_shape(), source_len, destination_len, workspace)?;
+        Ok(PreparedInPlace {
+            destination_index,
+            exchange,
+        })
+    }
+
+    pub(crate) fn pack_source<T: Copy>(
+        &self,
+        skip_self: bool,
+        source_storage: &[T],
+        send_buffer: &mut [T],
+        send_len: usize,
+        extra_count: usize,
+    ) {
+        debug_assert_eq!(send_buffer.len(), send_len);
+        transfer_region_regions::<T, N, true>(
+            &self.peers,
+            skip_self.then_some(self.peers[self.self_peer_index].peer_coordinate),
+            None,
+            &LocalLayout::new(&self.source),
+            &self.wire_perm,
+            extra_count,
+            source_storage,
+            send_buffer,
+        );
+    }
+
+    pub(crate) fn unpack_views<T: Copy>(
+        &self,
+        source: &[T],
+        destination: &mut [T],
+        receive_buffer: &[T],
+        extra_count: usize,
+    ) {
+        let self_peer = &self.peers[self.self_peer_index];
+        copy_self_region_regions(
+            &LocalLayout::new(&self.source),
+            &self_peer.send_region,
+            source,
+            &LocalLayout::new(&self.destination),
+            &self_peer.receive_region,
+            destination,
+            extra_count,
+        );
+        transfer_region_regions::<T, N, false>(
+            &self.peers,
+            Some(self_peer.peer_coordinate),
+            None,
+            &LocalLayout::new(&self.destination),
+            &self.wire_perm,
+            extra_count,
+            receive_buffer,
+            destination,
+        );
+    }
+
+    pub(crate) fn timed_unpack_views<T: Copy>(
+        &self,
+        source: &[T],
+        destination: &mut [T],
+        exchange: &PreparedExchange<'_>,
+        workspace: &TransposeWorkspace<T>,
+        extra_count: usize,
+        timing: Option<&mut TransposeTiming>,
+    ) {
+        timed(timing.map(|t| &mut t.unpack), || {
+            self.unpack_views(
+                source,
+                destination,
+                &workspace.receive_buffer[..exchange.requirements.receive_len],
+                extra_count,
+            );
+        });
+    }
+
+    pub(crate) fn unpack_in_place<T: Copy>(
+        &self,
+        destination: &mut [T],
+        send: &[T],
+        receive: &[T],
+        extra_count: usize,
+    ) {
+        let packed_self = Some((self.peers[self.self_peer_index].peer_coordinate, send));
+        transfer_region_regions::<T, N, false>(
+            &self.peers,
+            None,
+            packed_self,
+            &LocalLayout::new(&self.destination),
+            &self.wire_perm,
+            extra_count,
+            receive,
+            destination,
+        );
+    }
+
+    pub(crate) fn timed_finish_in_place<T: Copy>(
+        &self,
+        array: &mut ManyPencilArray<T, N, M>,
+        prepared: &PreparedInPlace<'_>,
+        workspace: &TransposeWorkspace<T>,
+        timing: Option<&mut TransposeTiming>,
+    ) {
+        let extra_count = array.extra_shape().element_count();
+        let req = prepared.exchange.requirements;
+        timed(timing.map(|t| &mut t.unpack), || {
+            let mut guard = array
+                .begin_in_place_write()
+                .expect("collective in-place preflight validated the active state");
+            self.unpack_in_place(
+                &mut guard.storage_mut()[..req.receive_len],
+                &workspace.send_buffer[..req.send_len],
+                &workspace.receive_buffer[..req.receive_len],
+                extra_count,
+            );
+            guard
+                .commit(prepared.destination_index)
+                .expect("collective in-place preflight validated the destination layout");
+        });
+    }
+
+    pub(crate) fn begin_execute_agreement<T: Equivalence>(
+        &self,
+        source_extra_shape: &ExtraShape,
+        destination_extra_shape: &ExtraShape,
+        operation: u64,
+    ) -> Result<DescriptorAgreement, TransposeError> {
+        let communicator = self.source.topology().cartesian();
+        let descriptor = execute_descriptor::<T, N, M>(
+            self,
+            source_extra_shape,
+            destination_extra_shape,
+            operation,
+        );
+        let len = descriptor.clone().count();
+        let header = [DESCRIPTOR_SCHEMA, operation, N as u64, M as u64, len as u64];
+        if !agree_header(communicator, header) {
+            return Err(TransposeError::CollectiveDescriptorMismatch);
+        }
+        Ok(DescriptorAgreement::begin(communicator, len, descriptor))
+    }
+
+    pub(crate) fn agree_execute_preflight<T: Equivalence, R>(
+        &self,
+        source_extra_shape: &ExtraShape,
+        destination_extra_shape: &ExtraShape,
+        operation: u64,
+        preflight: impl FnOnce() -> Result<R, TransposeError>,
+    ) -> Result<R, TransposeError> {
+        let agreement = self.begin_execute_agreement::<T>(
+            source_extra_shape,
+            destination_extra_shape,
+            operation,
+        )?;
+        agree_descriptor_and_preflight(
+            self.source.topology().cartesian(),
+            &agreement,
+            preflight(),
+            TransposeError::CollectiveDescriptorMismatch,
+            TransposeError::CollectivePreconditionFailed,
+        )
+    }
+}
+
+pub(crate) fn active_source_slice<T, const N: usize, const M: usize>(
+    array: &ManyPencilArray<T, N, M>,
+) -> &[T] {
+    array
+        .active_view()
+        .expect("collective in-place preflight validated the active source")
+        .storage
 }
 
 fn ensure_workspace<T>(
@@ -637,64 +837,136 @@ fn ensure_workspace<T>(
     Ok(())
 }
 
-pub(crate) fn prepare_in_place<'p, T, const N: usize, const M: usize>(
-    plan: &'p TransposePlanCore<N, M>,
-    array: &ManyPencilArray<T, N, M>,
-    workspace: &TransposeWorkspace<T>,
-) -> Result<PreparedInPlace<'p>, TransposeError>
-where
-    T: Equivalence + Copy,
-{
-    let source_index = array.active_index().map_err(TransposeError::from)?;
-    let active_source = array
-        .pencils()
-        .get(source_index)
-        .ok_or(TransposeError::SourceLayoutMismatch)?;
-    if !active_source.same_layout(plan.source.as_ref()) {
-        return Err(TransposeError::SourceLayoutMismatch);
-    }
-    let destination_index = array
-        .find_layout(plan.destination.as_ref())
-        .ok_or(TransposeError::DestinationLayoutMismatch)?;
-    let extra_count = array.extra_shape().element_count();
-    let source_len = local_storage_len(active_source.local_len(), extra_count)
-        .map_err(|error| TransposeError::Array(ArrayError::from(error)))?;
-    let destination_pencil = array
-        .pencils()
-        .get(destination_index)
-        .ok_or(TransposeError::DestinationLayoutMismatch)?;
-    let destination_len = local_storage_len(destination_pencil.local_len(), extra_count)
-        .map_err(|error| TransposeError::Array(ArrayError::from(error)))?;
-    let exchange =
-        plan.prepare_common(array.extra_shape(), source_len, destination_len, workspace)?;
-    Ok(PreparedInPlace {
-        destination_index,
-        exchange,
-    })
-}
+macro_rules! impl_transpose_plan_api {
+    ($plan:ident, $mode:expr) => {
+        impl<const N: usize, const M: usize> $plan<N, M> {
+            /// Collectively validates and constructs a distributed transpose plan.
+            ///
+            /// All ranks must call this method in the same order on the same
+            /// source communicator context. It performs fixed-header and exact
+            /// descriptor agreement before entering any changed-axis
+            /// subcommunicator and rejects unchanged decompositions rather than
+            /// silently selecting the local transpose API. Header, descriptor,
+            /// and layout failures return before payload communication.
+            pub fn new(
+                source: Arc<Pencil<N, M>>,
+                destination: Arc<Pencil<N, M>>,
+            ) -> Result<Self, TransposeError> {
+                Ok(Self {
+                    core: TransposePlanCore::new(source, destination, $mode)?,
+                })
+            }
 
-pub(crate) fn finish_in_place<T: Copy, const N: usize, const M: usize>(
-    plan: &TransposePlanCore<N, M>,
-    array: &mut ManyPencilArray<T, N, M>,
-    destination_index: usize,
-    exchange: &PreparedExchange<'_>,
-    workspace: &TransposeWorkspace<T>,
-    extra_count: usize,
-) {
-    let mut guard = array
-        .begin_in_place_write()
-        .expect("collective in-place preflight validated the active state");
-    unpack_in_place(
-        plan,
-        &mut guard.storage_mut()[..exchange.requirements.receive_len],
-        &workspace.send_buffer[..exchange.requirements.send_len],
-        &workspace.receive_buffer[..exchange.requirements.receive_len],
-        extra_count,
-    );
-    guard
-        .commit(destination_index)
-        .expect("collective in-place preflight validated the destination layout");
+            /// Returns the initialized workspace lengths required for `extra_shape`.
+            ///
+            /// This method is noncollective and does not call MPI or allocate
+            /// storage. The result is local to the calling rank because peer
+            /// partitions can differ in length. Required MPI values are checked
+            /// against `mpi::Count`, while segment ends and total lengths use
+            /// checked `usize` arithmetic and may exceed `mpi::Count::MAX`.
+            pub fn workspace_requirements(
+                &self,
+                extra_shape: &ExtraShape,
+            ) -> Result<TransposeWorkspaceRequirements, TransposeError> {
+                self.core.workspace_requirements(extra_shape)
+            }
+
+            /// Executes the out-of-place transpose after a whole-source-topology
+            /// collective preflight.
+            ///
+            /// Every rank must call this method in the same order on the same
+            /// source communicator context, with the same `T` and a correct
+            /// `Equivalence` implementation. The source is never written, and
+            /// ordinary descriptor or preflight errors return on all ranks
+            /// before packing, payload communication, or destination writes, leaving
+            /// destination and workspace unchanged. Workspace vectors are
+            /// checked by initialized `len`, never resized or reallocated, and
+            /// source and destination views must match this plan's layouts with
+            /// equal extra shapes.
+            pub fn execute_views<T>(
+                &self,
+                source: PencilArrayView<'_, T, N, M>,
+                destination: PencilArrayViewMut<'_, T, N, M>,
+                workspace: &mut TransposeWorkspace<T>,
+            ) -> Result<(), TransposeError>
+            where
+                T: Equivalence + Copy,
+            {
+                self.execute_views_impl(
+                    source,
+                    destination,
+                    workspace,
+                    $mode.views_operation(),
+                    None,
+                )
+            }
+
+            /// Executes [`Self::execute_views`] and returns local phase wall-clock timings.
+            pub fn execute_views_with_timing<T>(
+                &self,
+                source: PencilArrayView<'_, T, N, M>,
+                destination: PencilArrayViewMut<'_, T, N, M>,
+                workspace: &mut TransposeWorkspace<T>,
+            ) -> Result<TransposeTiming, TransposeError>
+            where
+                T: Equivalence + Copy,
+            {
+                timed_total(|timing| {
+                    self.execute_views_impl(
+                        source,
+                        destination,
+                        workspace,
+                        $mode.timed_views_operation(),
+                        timing,
+                    )
+                })
+            }
+
+            /// Executes the transpose by replacing the active layout in shared storage.
+            ///
+            /// The count and buffer limits of [`Self::execute_views`] also
+            /// apply. Every rank must call this method in the same order on the
+            /// same source communicator context with the same `T` and a correct
+            /// `Equivalence` implementation. The active layout must match the
+            /// plan's source and the destination must be registered. Ordinary
+            /// descriptor or preflight errors leave the array state, contents,
+            /// and workspace unchanged; on success, after communication
+            /// completes, the array is marked `Poisoned`, unpacked into its
+            /// destination prefix while preserving any unused storage tail, and
+            /// committed.
+            pub fn execute_in_place<T>(
+                &self,
+                array: &mut ManyPencilArray<T, N, M>,
+                workspace: &mut TransposeWorkspace<T>,
+            ) -> Result<(), TransposeError>
+            where
+                T: Equivalence + Copy,
+            {
+                self.execute_in_place_impl(array, workspace, $mode.in_place_operation(), None)
+            }
+
+            /// Executes [`Self::execute_in_place`] and returns local phase wall-clock timings.
+            pub fn execute_in_place_with_timing<T>(
+                &self,
+                array: &mut ManyPencilArray<T, N, M>,
+                workspace: &mut TransposeWorkspace<T>,
+            ) -> Result<TransposeTiming, TransposeError>
+            where
+                T: Equivalence + Copy,
+            {
+                timed_total(|timing| {
+                    self.execute_in_place_impl(
+                        array,
+                        workspace,
+                        $mode.timed_in_place_operation(),
+                        timing,
+                    )
+                })
+            }
+        }
+    };
 }
+pub(crate) use impl_transpose_plan_api;
 
 /// Runs one local execution phase, recording its wall-clock duration in `sink`.
 /// Without a sink the clock is not read at all.
@@ -1120,34 +1392,6 @@ fn advance_region<const N: usize>(
     *offset = next;
 }
 
-/// The `expect` messages of the shared send/receive region transfer.
-struct RegionMessages {
-    region: &'static str,
-    offset: &'static str,
-    displacement: &'static str,
-    segment: &'static str,
-    payload: &'static str,
-    index: &'static str,
-}
-
-const SEND_REGION_MESSAGES: RegionMessages = RegionMessages {
-    region: "checked exchange preflight validated send region",
-    offset: "checked exchange preflight validated source offset",
-    displacement: "checked exchange preflight validated send displacement",
-    segment: "checked exchange preflight validated send segment",
-    payload: "checked exchange preflight validated send payload",
-    index: "checked exchange preflight validated send index",
-};
-
-const RECEIVE_REGION_MESSAGES: RegionMessages = RegionMessages {
-    region: "checked exchange preflight validated receive region",
-    offset: "checked exchange preflight validated destination offset",
-    displacement: "checked exchange preflight validated receive displacement",
-    segment: "checked exchange preflight validated receive segment",
-    payload: "checked exchange preflight validated receive payload",
-    index: "checked exchange preflight validated receive index",
-};
-
 #[inline]
 fn copy_run<T: Copy>(
     destination: &mut [T],
@@ -1240,95 +1484,126 @@ pub(crate) fn copy_2d_oblivious_clone<T: Clone>(
     });
 }
 
-/// Copies one region between pencil storage and its contiguous payload form in
-/// `walk`'s axis order (wire-permuted via `permuted_region_walk`, or logical
-/// column-major when called with the identity wire permutation in tests).
-///
-/// The payload is a packed run per odometer position, so it needs no second
-/// walk: its offset starts at zero and advances by `run_len`. The storage side
-/// starts at `walk.start` inside the storage slice. `PAYLOAD_IS_DESTINATION`
-/// selects packing (storage to payload) or unpacking (payload to storage) at
-/// compile time, so the per-run direction test disappears from the loop.
 fn copy_region_payload<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bool>(
     walk: &RegionWalk<N>,
     source: &[T],
     destination: &mut [T],
 ) {
-    if walk.run_len == 0 {
+    if PAYLOAD_IS_DESTINATION {
+        copy_region::<T, N, false, true>(walk, walk, source, destination);
+    } else {
+        copy_region::<T, N, true, false>(walk, walk, source, destination);
+    }
+}
+
+fn copy_region_between<T: Copy, const N: usize>(
+    source_walk: &RegionWalk<N>,
+    destination_walk: &RegionWalk<N>,
+    source: &[T],
+    destination: &mut [T],
+) {
+    copy_region::<T, N, false, false>(source_walk, destination_walk, source, destination);
+}
+
+fn copy_region<T: Copy, const N: usize, const SRC_PACKED: bool, const DST_PACKED: bool>(
+    source_walk: &RegionWalk<N>,
+    destination_walk: &RegionWalk<N>,
+    source: &[T],
+    destination: &mut [T],
+) {
+    if source_walk.run_len == 0 {
         return;
     }
-    if walk.run_stride > 1 {
-        let nx = walk.run_len;
-        let oblivious = if N == 3 && walk.stride[1] == 1 {
-            let ny = walk.extent[1];
-            Some((walk.extent[2], nx * ny, walk.stride[2], nx, ny))
-        } else if N == 3 && walk.stride[2] == 1 {
-            let ny = walk.extent[1];
-            Some((ny, nx, walk.stride[1], nx * ny, walk.extent[2]))
-        } else if N == 2 && walk.stride[1] == 1 {
-            Some((1, 0, 0, nx, walk.extent[1]))
-        } else {
-            None
+    if !SRC_PACKED && !DST_PACKED {
+        debug_assert_eq!(source_walk.outer_len, destination_walk.outer_len);
+        debug_assert_eq!(source_walk.run_len, destination_walk.run_len);
+        debug_assert_eq!(source_walk.extent, destination_walk.extent);
+    }
+    let run_len = source_walk.run_len;
+    let src_run_stride = if SRC_PACKED {
+        1
+    } else {
+        source_walk.run_stride
+    };
+    let dst_run_stride = if DST_PACKED {
+        1
+    } else {
+        destination_walk.run_stride
+    };
+    if (N == 2 || N == 3) && !(src_run_stride == 1 && dst_run_stride == 1) {
+        let e = source_walk.extent.as_slice();
+        let ext = [e[0], e[1], if N == 3 { e[2] } else { 1 }];
+        let strides = |w: &RegionWalk<N>, packed: bool| {
+            if packed {
+                [1, run_len, if N == 3 { run_len * e[1] } else { 0 }]
+            } else {
+                let s = w.stride.as_slice();
+                [w.run_stride, s[1], if N == 3 { s[2] } else { 0 }]
+            }
         };
-        if let Some((outer, p_step, s_step, p_stride, m)) = oblivious {
-            for o in 0..outer {
-                let p_base = o * p_step;
-                let s_base = walk.start + o * s_step;
-                let (desc, rows, cols) = if PAYLOAD_IS_DESTINATION {
-                    (
-                        Strided2d {
-                            src_base: s_base,
-                            dst_base: p_base,
-                            src_col_stride: walk.run_stride,
-                            dst_row_stride: p_stride,
-                        },
-                        0..m,
-                        0..nx,
-                    )
-                } else {
-                    (
-                        Strided2d {
-                            src_base: p_base,
-                            dst_base: s_base,
-                            src_col_stride: p_stride,
-                            dst_row_stride: walk.run_stride,
-                        },
-                        0..nx,
-                        0..m,
-                    )
-                };
-                copy_2d_oblivious_copy(source, destination, desc, rows, cols);
+        let s_strides = strides(source_walk, SRC_PACKED);
+        let d_strides = strides(destination_walk, DST_PACKED);
+        if let Some((s, d)) = [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)]
+            .into_iter()
+            .find(|&(s, d)| s_strides[s] == 1 && d_strides[d] == 1)
+        {
+            let o = 3 - s - d;
+            let s_start = if SRC_PACKED { 0 } else { source_walk.start };
+            let d_start = if DST_PACKED {
+                0
+            } else {
+                destination_walk.start
+            };
+            for idx in 0..ext[o] {
+                copy_2d_oblivious_copy(
+                    source,
+                    destination,
+                    Strided2d {
+                        src_base: s_start + idx * s_strides[o],
+                        dst_base: d_start + idx * d_strides[o],
+                        src_col_stride: s_strides[d],
+                        dst_row_stride: d_strides[s],
+                    },
+                    0..ext[s],
+                    0..ext[d],
+                );
             }
             return;
         }
     }
-    let mut counter = [0usize; N];
-    let mut storage_offset = walk.start;
-    let mut payload_offset = 0usize;
-    for position in 0..walk.outer_len {
-        let payload_end = payload_offset + walk.run_len;
-        if PAYLOAD_IS_DESTINATION {
-            copy_run(
-                &mut destination[payload_offset..payload_end],
-                1,
-                &source[storage_offset..],
-                walk.run_stride,
-                walk.run_len,
-            );
-        } else {
-            copy_run(
-                &mut destination[storage_offset..],
-                walk.run_stride,
-                &source[payload_offset..payload_end],
-                1,
-                walk.run_len,
-            );
-        }
-        payload_offset = payload_end;
-        if position + 1 == walk.outer_len {
+    let mut source_counter = [0usize; N];
+    let mut destination_counter = [0usize; N];
+    let mut source_offset = if SRC_PACKED { 0 } else { source_walk.start };
+    let mut destination_offset = if DST_PACKED {
+        0
+    } else {
+        destination_walk.start
+    };
+    for position in 0..source_walk.outer_len {
+        copy_run(
+            &mut destination[destination_offset..],
+            dst_run_stride,
+            &source[source_offset..],
+            src_run_stride,
+            run_len,
+        );
+        if position + 1 == source_walk.outer_len {
             break;
         }
-        advance_region(walk, &mut counter, &mut storage_offset);
+        if SRC_PACKED {
+            source_offset += run_len;
+        } else {
+            advance_region(source_walk, &mut source_counter, &mut source_offset);
+        }
+        if DST_PACKED {
+            destination_offset += run_len;
+        } else {
+            advance_region(
+                destination_walk,
+                &mut destination_counter,
+                &mut destination_offset,
+            );
+        }
     }
 }
 
@@ -1349,20 +1624,23 @@ fn transfer_region_regions<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION
     if extra_count == 0 {
         return;
     }
+    let msg = if PAYLOAD_IS_DESTINATION {
+        "checked exchange preflight validated send transfer"
+    } else {
+        "checked exchange preflight validated receive transfer"
+    };
     for peer in peers {
-        let (region, spatial_len, displacement, messages) = if PAYLOAD_IS_DESTINATION {
+        let (region, spatial_len, displacement) = if PAYLOAD_IS_DESTINATION {
             (
                 &peer.send_region,
                 peer.send_spatial_len,
                 peer.send_spatial_displacement,
-                &SEND_REGION_MESSAGES,
             )
         } else {
             (
                 &peer.receive_region,
                 peer.receive_spatial_len,
                 peer.receive_spatial_displacement,
-                &RECEIVE_REGION_MESSAGES,
             )
         };
         if skip_peer_coordinate == Some(peer.peer_coordinate) || spatial_len == 0 {
@@ -1376,30 +1654,21 @@ fn transfer_region_regions<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION
             }
             _ => (source, displacement),
         };
-        let storage_walk = permuted_region_walk(layout, region, wire_perm).expect(messages.region);
+        let storage_walk = permuted_region_walk(layout, region, wire_perm).expect(msg);
         debug_assert_eq!(storage_walk.outer_len * storage_walk.run_len, spatial_len);
         let max_offset = (extra_count - 1)
             .checked_mul(layout.local_len)
             .and_then(|extra_offset| extra_offset.checked_add(storage_walk.max_offset))
-            .unwrap_or_else(|| panic!("{}", messages.offset));
+            .expect(msg);
         debug_assert!(max_offset < layout.local_len.saturating_mul(extra_count));
-        let segment_start = displacement
-            .checked_mul(extra_count)
-            .unwrap_or_else(|| panic!("{}", messages.displacement));
+        let segment_start = displacement.checked_mul(extra_count).expect(msg);
         for extra_linear in 0..extra_count {
-            let storage_offset = extra_linear
-                .checked_mul(layout.local_len)
-                .unwrap_or_else(|| panic!("{}", messages.offset));
-            let payload_offset = segment_start
-                .checked_add(
-                    extra_linear
-                        .checked_mul(spatial_len)
-                        .unwrap_or_else(|| panic!("{}", messages.segment)),
-                )
-                .unwrap_or_else(|| panic!("{}", messages.payload));
-            let payload_end = payload_offset
-                .checked_add(spatial_len)
-                .unwrap_or_else(|| panic!("{}", messages.index));
+            let storage_offset = extra_linear.checked_mul(layout.local_len).expect(msg);
+            let payload_offset = extra_linear
+                .checked_mul(spatial_len)
+                .and_then(|off| segment_start.checked_add(off))
+                .expect(msg);
+            let payload_end = payload_offset.checked_add(spatial_len).expect(msg);
             if PAYLOAD_IS_DESTINATION {
                 copy_region_payload::<T, N, true>(
                     &storage_walk,
@@ -1414,227 +1683,6 @@ fn transfer_region_regions<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION
                 );
             }
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn pack_source_regions_skipping<T: Copy, const N: usize>(
-    peers: &[PeerMetadata<N>],
-    skip_peer_coordinate: Option<usize>,
-    layout: &LocalLayout<'_, N>,
-    wire_perm: &[usize; N],
-    source_storage: &[T],
-    send_buffer: &mut [T],
-    send_len: usize,
-    extra_count: usize,
-) {
-    debug_assert_eq!(send_buffer.len(), send_len);
-    transfer_region_regions::<T, N, true>(
-        peers,
-        skip_peer_coordinate,
-        None,
-        layout,
-        wire_perm,
-        extra_count,
-        source_storage,
-        send_buffer,
-    );
-}
-
-#[cfg(test)]
-fn pack_source_regions<T: Copy, const N: usize>(
-    peers: &[PeerMetadata<N>],
-    layout: &LocalLayout<'_, N>,
-    source_storage: &[T],
-    send_buffer: &mut [T],
-    send_len: usize,
-    extra_count: usize,
-) {
-    let identity = std::array::from_fn(|i| i);
-    pack_source_regions_skipping(
-        peers,
-        None,
-        layout,
-        &identity,
-        source_storage,
-        send_buffer,
-        send_len,
-        extra_count,
-    );
-}
-
-pub(crate) fn pack_source<T: Copy, const N: usize, const M: usize>(
-    plan: &TransposePlanCore<N, M>,
-    skip_peer_coordinate: Option<usize>,
-    source_storage: &[T],
-    send_buffer: &mut [T],
-    send_len: usize,
-    extra_count: usize,
-) {
-    pack_source_regions_skipping(
-        &plan.peers,
-        skip_peer_coordinate,
-        &LocalLayout::new(&plan.source),
-        &plan.wire_perm,
-        source_storage,
-        send_buffer,
-        send_len,
-        extra_count,
-    );
-}
-
-fn unpack_destination_regions_skipping<T: Copy, const N: usize>(
-    peers: &[PeerMetadata<N>],
-    skip_peer_coordinate: Option<usize>,
-    layout: &LocalLayout<'_, N>,
-    wire_perm: &[usize; N],
-    destination_storage: &mut [T],
-    receive_buffer: &[T],
-    extra_count: usize,
-) {
-    transfer_region_regions::<T, N, false>(
-        peers,
-        skip_peer_coordinate,
-        None,
-        layout,
-        wire_perm,
-        extra_count,
-        receive_buffer,
-        destination_storage,
-    );
-}
-
-#[cfg(test)]
-fn unpack_destination_regions<T: Copy, const N: usize>(
-    peers: &[PeerMetadata<N>],
-    layout: &LocalLayout<'_, N>,
-    destination_storage: &mut [T],
-    receive_buffer: &[T],
-    extra_count: usize,
-) {
-    let identity = std::array::from_fn(|i| i);
-    unpack_destination_regions_skipping(
-        peers,
-        None,
-        layout,
-        &identity,
-        destination_storage,
-        receive_buffer,
-        extra_count,
-    );
-}
-
-pub(crate) fn unpack_destination<T: Copy, const N: usize, const M: usize>(
-    plan: &TransposePlanCore<N, M>,
-    skip_peer_coordinate: Option<usize>,
-    destination_storage: &mut [T],
-    receive_buffer: &[T],
-    extra_count: usize,
-) {
-    unpack_destination_regions_skipping(
-        &plan.peers,
-        skip_peer_coordinate,
-        &LocalLayout::new(&plan.destination),
-        &plan.wire_perm,
-        destination_storage,
-        receive_buffer,
-        extra_count,
-    );
-}
-
-pub(crate) fn unpack_in_place<T: Copy, const N: usize, const M: usize>(
-    plan: &TransposePlanCore<N, M>,
-    destination: &mut [T],
-    send: &[T],
-    receive: &[T],
-    extra_count: usize,
-) {
-    let packed_self = Some((plan.peers[plan.self_peer_index].peer_coordinate, send));
-    transfer_region_regions::<T, N, false>(
-        &plan.peers,
-        None,
-        packed_self,
-        &LocalLayout::new(&plan.destination),
-        &plan.wire_perm,
-        extra_count,
-        receive,
-        destination,
-    );
-}
-
-/// Copies one region between two pencil layouts in logical column-major order.
-fn copy_region_between<T: Copy, const N: usize>(
-    source_walk: &RegionWalk<N>,
-    destination_walk: &RegionWalk<N>,
-    source_storage: &[T],
-    destination_storage: &mut [T],
-) {
-    if source_walk.run_len == 0 {
-        return;
-    }
-    debug_assert_eq!(source_walk.outer_len, destination_walk.outer_len);
-    debug_assert_eq!(source_walk.run_len, destination_walk.run_len);
-    debug_assert_eq!(source_walk.extent, destination_walk.extent);
-    if N == 3 && !(source_walk.run_stride == 1 && destination_walk.run_stride == 1) {
-        let axis_stride = |walk: &RegionWalk<N>, axis: usize| {
-            if axis == 0 {
-                walk.run_stride
-            } else {
-                walk.stride[axis]
-            }
-        };
-        let pair = [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)]
-            .into_iter()
-            .find(|&(s, d)| {
-                axis_stride(source_walk, s) == 1 && axis_stride(destination_walk, d) == 1
-            });
-        if let Some((s_axis, d_axis)) = pair {
-            let o_axis = 3 - s_axis - d_axis;
-            let o_extent = source_walk.extent[o_axis];
-            let s_extent = source_walk.extent[s_axis];
-            let d_extent = source_walk.extent[d_axis];
-            let o_src_stride = source_walk.stride[o_axis];
-            let o_dst_stride = destination_walk.stride[o_axis];
-            let src_col_stride = source_walk.stride[d_axis];
-            let dst_row_stride = destination_walk.stride[s_axis];
-            for o in 0..o_extent {
-                copy_2d_oblivious_copy(
-                    source_storage,
-                    destination_storage,
-                    Strided2d {
-                        src_base: source_walk.start + o * o_src_stride,
-                        dst_base: destination_walk.start + o * o_dst_stride,
-                        src_col_stride,
-                        dst_row_stride,
-                    },
-                    0..s_extent,
-                    0..d_extent,
-                );
-            }
-            return;
-        }
-    }
-    let mut source_counter = [0usize; N];
-    let mut destination_counter = [0usize; N];
-    let mut source_offset = source_walk.start;
-    let mut destination_offset = destination_walk.start;
-    for position in 0..source_walk.outer_len {
-        copy_run(
-            &mut destination_storage[destination_offset..],
-            destination_walk.run_stride,
-            &source_storage[source_offset..],
-            source_walk.run_stride,
-            source_walk.run_len,
-        );
-        if position + 1 == source_walk.outer_len {
-            break;
-        }
-        advance_region(source_walk, &mut source_counter, &mut source_offset);
-        advance_region(
-            destination_walk,
-            &mut destination_counter,
-            &mut destination_offset,
-        );
     }
 }
 
@@ -1680,25 +1728,6 @@ fn copy_self_region_regions<T: Copy, const N: usize>(
     }
 }
 
-pub(crate) fn copy_self_region<T: Copy, const N: usize, const M: usize>(
-    peer: &PeerMetadata<N>,
-    source_pencil: &Pencil<N, M>,
-    source_storage: &[T],
-    destination_pencil: &Pencil<N, M>,
-    destination_storage: &mut [T],
-    extra_count: usize,
-) {
-    copy_self_region_regions(
-        &LocalLayout::new(source_pencil),
-        &peer.send_region,
-        source_storage,
-        &LocalLayout::new(destination_pencil),
-        &peer.receive_region,
-        destination_storage,
-        extra_count,
-    );
-}
-
 fn plan_descriptor_len<const N: usize, const M: usize>() -> Result<usize, ()> {
     transpose_kernel::plan_descriptor_len(N, M).map_err(|_| ())
 }
@@ -1731,65 +1760,6 @@ fn build_plan_descriptor<const N: usize, const M: usize>(
         out.extend(p.permutation().axes().iter().map(|a| a.index() as u64));
     }
     (out.len() == len).then_some(out).ok_or(())
-}
-
-/// Agrees the execution descriptor and local preflight result via the shared
-/// chunked complemented-MAX agreement in `preflight.rs` (`DescriptorAgreement`
-/// and `agree_descriptor_and_preflight`).
-///
-/// Descriptor mismatch always takes priority over preflight failure, and a
-/// rank-local preflight error wins locally over `CollectivePreconditionFailed`.
-pub(crate) fn agree_execute_descriptor_and_preflight<C, T, R, const N: usize, const M: usize>(
-    plan: &TransposePlanCore<N, M>,
-    communicator: &C,
-    source_extra_shape: &ExtraShape,
-    destination_extra_shape: &ExtraShape,
-    operation: u64,
-    preflight: impl FnOnce() -> Result<R, TransposeError>,
-) -> Result<R, TransposeError>
-where
-    C: CommunicatorCollectives,
-    T: Equivalence,
-{
-    let (len, words) = checked_execute_words::<_, T, N, M>(
-        plan,
-        communicator,
-        source_extra_shape,
-        destination_extra_shape,
-        operation,
-    )?;
-    let agreement = DescriptorAgreement::begin(communicator, len, words);
-    agree_descriptor_and_preflight(
-        communicator,
-        &agreement,
-        preflight(),
-        TransposeError::CollectiveDescriptorMismatch,
-        TransposeError::CollectivePreconditionFailed,
-    )
-}
-
-/// Only a matching fixed header permits variable-sized reductions.
-pub(crate) fn checked_execute_words<
-    'a,
-    C: CommunicatorCollectives,
-    T: Equivalence,
-    const N: usize,
-    const M: usize,
->(
-    plan: &'a TransposePlanCore<N, M>,
-    communicator: &C,
-    source_extra_shape: &'a ExtraShape,
-    destination_extra_shape: &'a ExtraShape,
-    operation: u64,
-) -> Result<(usize, impl Iterator<Item = u64> + 'a), TransposeError> {
-    let descriptor =
-        execute_descriptor::<T, N, M>(plan, source_extra_shape, destination_extra_shape, operation);
-    let len = descriptor.clone().count();
-    let header = [DESCRIPTOR_SCHEMA, operation, N as u64, M as u64, len as u64];
-    if !agree_header(communicator, header) {
-        return Err(TransposeError::CollectiveDescriptorMismatch);
-    }
-    Ok((len, descriptor))
 }
 
 /// The execution descriptor words, generated without allocating.

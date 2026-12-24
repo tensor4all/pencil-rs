@@ -326,13 +326,15 @@ fn pack_and_unpack_match_elementwise_reference() {
                     }
                 }
             }
-            pack_source_regions(
+            transfer_region_regions::<_, 3, true>(
                 &peers,
+                None,
+                None,
                 &layout,
+                &[0, 1, 2],
+                extra_count,
                 &source,
                 &mut send_buffer,
-                send_len,
-                extra_count,
             );
             assert_eq!(
                 send_buffer,
@@ -367,7 +369,16 @@ fn pack_and_unpack_match_elementwise_reference() {
                     }
                 }
             }
-            unpack_destination_regions(&peers, &layout, &mut storage, &receive_buffer, extra_count);
+            transfer_region_regions::<_, 3, false>(
+                &peers,
+                None,
+                None,
+                &layout,
+                &[0, 1, 2],
+                extra_count,
+                &receive_buffer,
+                &mut storage,
+            );
             assert_eq!(
                 storage,
                 expected_storage,
@@ -423,24 +434,25 @@ fn clipped_strips_preserve_neighbors_batches_and_skipped_slots() {
                     }
                     let peers = std::slice::from_ref(&peer);
                     let identity = [0, 1, 2];
-                    pack_source_regions_skipping(
+                    transfer_region_regions::<_, 3, true>(
                         peers,
                         skip,
+                        None,
                         &layout,
                         &identity,
+                        batch,
                         &source,
                         &mut packed,
-                        payload_len,
-                        batch,
                     );
-                    unpack_destination_regions_skipping(
+                    transfer_region_regions::<_, 3, false>(
                         peers,
                         skip,
+                        None,
                         &layout,
                         &identity,
-                        &mut storage,
-                        &received,
                         batch,
+                        &received,
+                        &mut storage,
                     );
                     assert_eq!(packed, expected);
                     assert_eq!(storage, restored);
@@ -555,7 +567,16 @@ fn region_walk_wraps_length_one_axis_without_overflow() {
     };
     let storage = vec![(); huge];
     let mut send_buffer = vec![(); 2];
-    pack_source_regions(&[peer], &layout, &storage, &mut send_buffer, 2, 1);
+    transfer_region_regions::<_, 3, true>(
+        &[peer],
+        None,
+        None,
+        &layout,
+        &[0, 1, 2],
+        1,
+        &storage,
+        &mut send_buffer,
+    );
 }
 
 /// One-dimensional peers whose send and receive segments are identical.
@@ -946,7 +967,6 @@ fn copy_2d_oblivious_recursive_extents_match_reference() {
             );
         }
 
-        // Unpack into every destination permutation and compare copy_region_between too.
         for dst_perm in &perms {
             let dst_mem = dst_perm.permute(local_shape_logical);
             let dst_walk = make_3d_walk(&local_ranges, local_shape_logical, dst_perm, &region);
@@ -996,6 +1016,40 @@ fn copy_2d_oblivious_recursive_extents_match_reference() {
             );
         }
     }
+
+    let r2 = [0..19, 0..23];
+    let (p2_id, p2_tr) = (
+        AxisPermutation::identity(),
+        AxisPermutation::new([1, 0]).unwrap(),
+    );
+    let w2_id = region_walk(
+        &LocalLayout {
+            local_ranges: &r2,
+            shape_memory: [19, 23],
+            permutation: &p2_id,
+            local_len: 19 * 23,
+        },
+        &r2,
+    )
+    .unwrap();
+    let w2_tr = region_walk(
+        &LocalLayout {
+            local_ranges: &r2,
+            shape_memory: [23, 19],
+            permutation: &p2_tr,
+            local_len: 19 * 23,
+        },
+        &r2,
+    )
+    .unwrap();
+    let src2: Vec<usize> = (1..=19 * 23).collect();
+    let (mut packed2, mut unpacked2, mut between2) =
+        (vec![0; 19 * 23], vec![0; 19 * 23], vec![0; 19 * 23]);
+    copy_region_payload::<usize, 2, true>(&w2_tr, &src2, &mut packed2);
+    copy_region_payload::<usize, 2, false>(&w2_tr, &packed2, &mut unpacked2);
+    copy_region_between(&w2_tr, &w2_id, &src2, &mut between2);
+    assert_eq!(unpacked2, src2);
+    assert_eq!(between2, packed2);
 }
 
 #[test]
@@ -1051,7 +1105,6 @@ fn distributed_oblivious_copies_use_copy_not_clone_from() {
     copy_region_between(&w_src, &w_dst, &src, &mut direct);
     assert_eq!(direct, unpacked);
 
-    // Also cover the (1, 2) and (2, 1) 3D oblivious `copy_region_between` pairs.
     let mut direct_yz = vec![PanicOnCloneFrom(usize::MAX); len];
     let mut direct_zy = vec![PanicOnCloneFrom(usize::MAX); len];
     copy_region_between(&w_y, &w_z, &src, &mut direct_yz);

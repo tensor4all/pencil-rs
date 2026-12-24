@@ -10,8 +10,8 @@ use crate::{
     checked_partition::{CheckedPartition, CheckedPartitionMut},
     transpose::{
         CommunicationMode, PreparedExchange, TransposeError, TransposePlanCore, TransposeWorkspace,
-        TransposeWorkspaceRequirements, agree_execute_descriptor_and_preflight, copy_self_region,
-        finish_in_place, pack_source, prepare_in_place, timed, timed_total, unpack_destination,
+        TransposeWorkspaceRequirements, active_source_slice, impl_transpose_plan_api, timed,
+        timed_total,
     },
 };
 
@@ -49,151 +49,9 @@ pub struct AllToAllvTransposePlan<const N: usize, const M: usize> {
     core: TransposePlanCore<N, M>,
 }
 
+impl_transpose_plan_api!(AllToAllvTransposePlan, CommunicationMode::AllToAllv);
+
 impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
-    /// Collectively validates and constructs an Alltoallv transpose plan.
-    ///
-    /// All ranks must call this method in the same order on the same source
-    /// communicator context. It performs fixed-header and exact descriptor
-    /// agreement before entering any changed-axis subcommunicator. It rejects
-    /// an unchanged decomposition rather than silently selecting the local
-    /// transpose API. Header, descriptor, and layout failures return before
-    /// payload communication; no rank-local early return may skip the required
-    /// collective protocol.
-    pub fn new(
-        source: Arc<Pencil<N, M>>,
-        destination: Arc<Pencil<N, M>>,
-    ) -> Result<Self, TransposeError> {
-        Ok(Self {
-            core: TransposePlanCore::new(source, destination, CommunicationMode::AllToAllv)?,
-        })
-    }
-
-    /// Returns the initialized workspace lengths required for `extra_shape`.
-    ///
-    /// This method is noncollective and does not call MPI or allocate the
-    /// returned storage. The result is local to the calling rank because peer
-    /// partitions can have different lengths. It includes all peer segments,
-    /// checks each count and displacement against `mpi::Count`, and computes
-    /// segment ends and total lengths with checked `usize` arithmetic. The
-    /// returned lengths may exceed `mpi::Count::MAX`.
-    pub fn workspace_requirements(
-        &self,
-        extra_shape: &ExtraShape,
-    ) -> Result<TransposeWorkspaceRequirements, TransposeError> {
-        self.core.workspace_requirements(extra_shape)
-    }
-
-    /// Executes the transpose after a whole-source-topology collective
-    /// preflight through one `MPI_Alltoallv`.
-    ///
-    /// Every rank must call this method in the same order on the same source
-    /// communicator context, with the same `T` and a correct `Equivalence`
-    /// implementation. The source is never written. Ordinary descriptor or
-    /// preflight errors are returned on all ranks before packing,
-    /// communication, or destination writes, so the destination and workspace
-    /// remain unchanged on those paths. Workspace initialized lengths are
-    /// checked by `len`; only required prefixes are used and no vector is
-    /// resized or reallocated. Each peer count and displacement must fit
-    /// `mpi::Count`. Segment ends and total lengths use checked `usize`
-    /// arithmetic, and every segment must lie within its required initialized
-    /// prefix. Segment ends and total lengths need not fit `mpi::Count`. After
-    /// the `MPI_Alltoallv` call starts, an MPI failure, arbitrary panic, or
-    /// process loss does not guarantee that a `Result` is recovered or that the
-    /// destination is unchanged. The source and destination views must use the
-    /// layouts held by this plan and have exactly equal extra shapes.
-    pub fn execute_views<T>(
-        &self,
-        source: PencilArrayView<'_, T, N, M>,
-        destination: PencilArrayViewMut<'_, T, N, M>,
-        workspace: &mut TransposeWorkspace<T>,
-    ) -> Result<(), TransposeError>
-    where
-        T: Equivalence + Copy,
-    {
-        self.execute_views_impl(
-            source,
-            destination,
-            workspace,
-            CommunicationMode::AllToAllv.views_operation(),
-            None,
-        )
-    }
-
-    /// Executes the transpose and returns local pack, collective wait, unpack,
-    /// and total wall-clock timings.
-    pub fn execute_views_with_timing<T>(
-        &self,
-        source: PencilArrayView<'_, T, N, M>,
-        destination: PencilArrayViewMut<'_, T, N, M>,
-        workspace: &mut TransposeWorkspace<T>,
-    ) -> Result<TransposeTiming, TransposeError>
-    where
-        T: Equivalence + Copy,
-    {
-        timed_total(|timing| {
-            self.execute_views_impl(
-                source,
-                destination,
-                workspace,
-                CommunicationMode::AllToAllv.timed_views_operation(),
-                timing,
-            )
-        })
-    }
-
-    /// Executes the transpose by replacing the active layout in shared storage.
-    ///
-    /// The count and buffer limits of [`Self::execute_views`] also apply.
-    ///
-    /// Every rank must call this method in the same order on the same source
-    /// communicator context, with the same `T` and a correct `Equivalence`
-    /// implementation. The active layout must match the plan's source and the
-    /// destination must be registered. Ordinary descriptor or preflight errors
-    /// leave the array state, contents, and workspace unchanged. The array
-    /// remains valid with its source layout through pack and communication;
-    /// only after communication completes is it poisoned, then its destination
-    /// prefix is unpacked and committed. A successful operation therefore
-    /// replaces the active source; it does not preserve source contents. MPI
-    /// failures, arbitrary panics, and process loss do not guarantee that a
-    /// `Result` is recovered or that storage is unchanged.
-    pub fn execute_in_place<T>(
-        &self,
-        array: &mut ManyPencilArray<T, N, M>,
-        workspace: &mut TransposeWorkspace<T>,
-    ) -> Result<(), TransposeError>
-    where
-        T: Equivalence + Copy,
-    {
-        self.execute_in_place_impl(
-            array,
-            workspace,
-            CommunicationMode::AllToAllv.in_place_operation(),
-            None,
-        )
-    }
-
-    /// Executes the in-place transpose and returns local phase timings.
-    pub fn execute_in_place_with_timing<T>(
-        &self,
-        array: &mut ManyPencilArray<T, N, M>,
-        workspace: &mut TransposeWorkspace<T>,
-    ) -> Result<TransposeTiming, TransposeError>
-    where
-        T: Equivalence + Copy,
-    {
-        timed_total(|timing| {
-            self.execute_in_place_impl(
-                array,
-                workspace,
-                CommunicationMode::AllToAllv.timed_in_place_operation(),
-                timing,
-            )
-        })
-    }
-
-    /// Execution body shared by [`Self::execute_views`] and its timed variant.
-    /// The operation word keeps their operation IDs distinct; a `None` timing
-    /// sink leaves every clock unread.
     fn execute_views_impl<T>(
         &self,
         source: PencilArrayView<'_, T, N, M>,
@@ -205,10 +63,7 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
     where
         T: Equivalence + Copy,
     {
-        let communicator = self.core.source.topology().cartesian();
-        let prepared = agree_execute_descriptor_and_preflight::<_, T, _, N, M>(
-            &self.core,
-            communicator,
+        let prepared = self.core.agree_execute_preflight::<T, _>(
             source.extra_shape(),
             destination.extra_shape(),
             operation,
@@ -218,45 +73,30 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
             },
         )?;
         let extra_count = source.extra_shape().element_count();
-        let self_peer = &self.core.peers[self.core.self_peer_index];
+        let send_len = prepared.requirements.send_len;
         timed(timing.as_mut().map(|t| &mut t.pack), || {
-            pack_source(
-                &self.core,
-                Some(self_peer.peer_coordinate),
+            self.core.pack_source(
+                true,
                 source.as_slice(),
-                &mut workspace.send_buffer[..prepared.requirements.send_len],
-                prepared.requirements.send_len,
+                &mut workspace.send_buffer[..send_len],
+                send_len,
                 extra_count,
             );
         });
         timed(timing.as_mut().map(|t| &mut t.collective_wait), || {
             execute_exchange(&self.core, &prepared, workspace);
         });
-        // Out-of-place self-peer copies bypass MPI Alltoallv and are timed
-        // together with destination unpacking.
-        timed(timing.as_mut().map(|t| &mut t.unpack), || {
-            unpack_destination(
-                &self.core,
-                Some(self_peer.peer_coordinate),
-                destination.as_mut_slice(),
-                &workspace.receive_buffer[..prepared.requirements.receive_len],
-                extra_count,
-            );
-            copy_self_region(
-                self_peer,
-                self.core.source.as_ref(),
-                source.as_slice(),
-                self.core.destination.as_ref(),
-                destination.as_mut_slice(),
-                extra_count,
-            );
-        });
+        self.core.timed_unpack_views(
+            source.as_slice(),
+            destination.as_mut_slice(),
+            &prepared,
+            workspace,
+            extra_count,
+            timing,
+        );
         Ok(())
     }
 
-    /// Execution body shared by [`Self::execute_in_place`] and its timed
-    /// variant. The operation word keeps their operation IDs distinct; a `None`
-    /// timing sink leaves every clock unread.
     fn execute_in_place_impl<T>(
         &self,
         array: &mut ManyPencilArray<T, N, M>,
@@ -267,44 +107,28 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
     where
         T: Equivalence + Copy,
     {
-        let communicator = self.core.source.topology().cartesian();
-        let prepared = agree_execute_descriptor_and_preflight::<_, T, _, N, M>(
-            &self.core,
-            communicator,
+        let prepared = self.core.agree_execute_preflight::<T, _>(
             array.extra_shape(),
             array.extra_shape(),
             operation,
-            || prepare_in_place(&self.core, array, workspace),
+            || self.core.prepare_in_place(array, workspace),
         )?;
         let extra_count = array.extra_shape().element_count();
+        let send_len = prepared.exchange.requirements.send_len;
         timed(timing.as_mut().map(|t| &mut t.pack), || {
-            let source = array
-                .active_view()
-                .expect("collective in-place preflight validated the active source");
-            pack_source(
-                &self.core,
-                None,
-                source.as_slice(),
-                &mut workspace.send_buffer[..prepared.exchange.requirements.send_len],
-                prepared.exchange.requirements.send_len,
+            self.core.pack_source(
+                false,
+                active_source_slice(array),
+                &mut workspace.send_buffer[..send_len],
+                send_len,
                 extra_count,
             );
         });
         timed(timing.as_mut().map(|t| &mut t.collective_wait), || {
             execute_exchange(&self.core, &prepared.exchange, workspace);
         });
-        // In-place self-peer payloads are unpacked from the send buffer inside
-        // `finish_in_place` and timed together with destination unpacking.
-        timed(timing.as_mut().map(|t| &mut t.unpack), || {
-            finish_in_place(
-                &self.core,
-                array,
-                prepared.destination_index,
-                &prepared.exchange,
-                workspace,
-                extra_count,
-            );
-        });
+        self.core
+            .timed_finish_in_place(array, &prepared, workspace, timing);
         Ok(())
     }
 }
