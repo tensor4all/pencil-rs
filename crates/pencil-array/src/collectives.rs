@@ -18,7 +18,7 @@
 //! `i32::MAX`.
 
 use std::{
-    any::type_name,
+    any::{type_name, type_name_of_val},
     mem::{align_of, size_of},
     ops::Range,
 };
@@ -650,9 +650,9 @@ where
 ///
 /// NaN produces NaN and any infinity produces positive infinity.
 ///
-/// The callback-free form invokes no user code and folds local values with the
-/// same one-pass scaled accumulator as [`norm_by`], avoiding avoidable
-/// intermediate squares of the original values.
+/// The callback-free form invokes no user code. The implementation combines a
+/// global maximum absolute value with a globally reduced sum of scaled squares;
+/// it does not form avoidable intermediate squares of the original values.
 pub fn l2_norm<T, const N: usize, const M: usize>(
     view: &PencilArrayView<'_, T, N, M>,
 ) -> Result<T::Norm, CollectiveError>
@@ -660,11 +660,25 @@ where
     T: SupportedScalar,
 {
     let global_count = prepare_layout::<T, T::Norm, N, M>(view, OP_L2_NORM, 0, type_name::<()>())?;
-    let mut state = NormState::default();
-    for &value in view.as_slice() {
-        state.push(value);
-    }
-    Ok(state.finish(view.pencil().topology().communicator(), global_count))
+    let values = view.as_slice();
+    let (flags, max) = values.iter().fold(([0u32; 6], 0.0_f64), |(f, m), &v| {
+        (
+            merge_nonfinite_flags(f, v.nonfinite_flags()),
+            m.max(v.norm_abs()),
+        )
+    });
+    Ok(finish_scaled_norm(
+        view.pencil().topology().communicator(),
+        flags,
+        max,
+        global_count,
+        |g| {
+            values.iter().fold(0.0_f64, |s, &v| {
+                let r = v.norm_abs() / g;
+                s + r * r
+            })
+        },
+    ))
 }
 
 /// Computes global any using the fixed scalar truth rule.
@@ -693,12 +707,20 @@ where
 /// order beyond the local column-major storage order.
 pub fn any_by<T, F, const N: usize, const M: usize>(
     view: &PencilArrayView<'_, T, N, M>,
-    predicate: F,
+    mut predicate: F,
 ) -> Result<bool, CollectiveError>
 where
     F: FnMut(&T) -> bool,
 {
-    by_truth_layout(view, OP_ANY_BY, true, false, type_name::<F>(), predicate)
+    let wrapper = |value: &T| predicate(value);
+    by_truth_layout(
+        view,
+        OP_ANY_BY,
+        true,
+        false,
+        type_name_of_val(&wrapper),
+        wrapper,
+    )
 }
 
 /// Computes global all after applying `predicate` once to every local value.
@@ -707,12 +729,20 @@ where
 /// order beyond the local column-major storage order.
 pub fn all_by<T, F, const N: usize, const M: usize>(
     view: &PencilArrayView<'_, T, N, M>,
-    predicate: F,
+    mut predicate: F,
 ) -> Result<bool, CollectiveError>
 where
     F: FnMut(&T) -> bool,
 {
-    by_truth_layout(view, OP_ALL_BY, false, false, type_name::<F>(), predicate)
+    let wrapper = |value: &T| predicate(value);
+    by_truth_layout(
+        view,
+        OP_ALL_BY,
+        false,
+        false,
+        type_name_of_val(&wrapper),
+        wrapper,
+    )
 }
 
 /// Computes a global sum after invoking `f` once per local input value.
@@ -733,8 +763,9 @@ where
     sum.finish(comm)
 }
 
-/// Computes a global L2 norm after invoking `f` once per local input value,
-/// using the same one-pass scaled sum of squares as [`l2_norm`].
+/// Computes a global L2 norm after invoking `f` once per local input value.
+/// Uses a one-pass scaled sum of squares, so the last bits can differ from
+/// [`l2_norm`].
 pub fn norm_by<T, U, F, const N: usize, const M: usize>(
     view: &PencilArrayView<'_, T, N, M>,
     mut f: F,
@@ -1986,29 +2017,44 @@ impl NormState {
         communicator: &C,
         global_count: usize,
     ) -> R {
-        let flags = collective_flags(communicator, self.flags);
-        if flags[0] != 0 || flags[3] != 0 {
-            return R::from_f64(f64::NAN);
-        }
-        let mut global_scale = 0.0_f64;
-        communicator.all_reduce_into(&self.scale, &mut global_scale, SystemOperation::max());
-        if flags[1] != 0
-            || flags[2] != 0
-            || flags[4] != 0
-            || flags[5] != 0
-            || global_scale.is_infinite()
-        {
-            return R::from_f64(f64::INFINITY);
-        }
-        if global_scale == 0.0 || global_count == 0 {
-            return R::from_f64(0.0);
-        }
-        let ratio = self.scale / global_scale;
-        let local_scaled = (self.ssq * ratio) * ratio;
-        let mut global_ssq = 0.0_f64;
-        communicator.all_reduce_into(&local_scaled, &mut global_ssq, SystemOperation::sum());
-        R::from_f64(global_scale * global_ssq.sqrt())
+        finish_scaled_norm(communicator, self.flags, self.scale, global_count, |g| {
+            let r = self.scale / g;
+            (self.ssq * r) * r
+        })
     }
+}
+
+fn finish_scaled_norm<R: NormOutput, C: CommunicatorCollectives>(
+    communicator: &C,
+    local_flags: [u32; 6],
+    local_scale: f64,
+    global_count: usize,
+    local_scaled: impl FnOnce(f64) -> f64,
+) -> R {
+    let flags = collective_flags(communicator, local_flags);
+    if flags[0] != 0 || flags[3] != 0 {
+        return R::from_f64(f64::NAN);
+    }
+    let mut global_scale = 0.0_f64;
+    communicator.all_reduce_into(&local_scale, &mut global_scale, SystemOperation::max());
+    if flags[1] != 0
+        || flags[2] != 0
+        || flags[4] != 0
+        || flags[5] != 0
+        || global_scale.is_infinite()
+    {
+        return R::from_f64(f64::INFINITY);
+    }
+    if global_scale == 0.0 || global_count == 0 {
+        return R::from_f64(0.0);
+    }
+    let mut global_ssq = 0.0_f64;
+    communicator.all_reduce_into(
+        &local_scaled(global_scale),
+        &mut global_ssq,
+        SystemOperation::sum(),
+    );
+    R::from_f64(global_scale * global_ssq.sqrt())
 }
 
 fn prepare_layout<T, U, const N: usize, const M: usize>(
