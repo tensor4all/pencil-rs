@@ -200,6 +200,7 @@ pub(crate) fn scalar_spec(code: u64) -> Option<ScalarSpec> {
 pub(crate) fn type_from_kind_with(
     code: u64,
     width: usize,
+    pack: bool,
     on_close_err: impl FnOnce(),
 ) -> Result<hid_t, (&'static str, i32)> {
     let create_err = "HDF5 serial datatype create";
@@ -222,10 +223,18 @@ pub(crate) fn type_from_kind_with(
             if compound < 0 {
                 return Err((create_err, compound as i32));
             }
-            let real = h5t::H5Tinsert(compound, c"r".as_ptr().cast(), 0, spec.base);
-            let imag = h5t::H5Tinsert(compound, c"i".as_ptr().cast(), width / 2, spec.base);
-            let pack = h5t::H5Tpack(compound);
-            if let Some(err) = [real, imag, pack].into_iter().find(|&c| c < 0) {
+            let err = match h5t::H5Tinsert(compound, c"r".as_ptr().cast(), 0, spec.base) {
+                c if c < 0 => Some(c),
+                _ => match h5t::H5Tinsert(compound, c"i".as_ptr().cast(), width / 2, spec.base) {
+                    c if c < 0 => Some(c),
+                    _ if pack => {
+                        let c = h5t::H5Tpack(compound);
+                        (c < 0).then_some(c)
+                    }
+                    _ => None,
+                },
+            };
+            if let Some(err) = err {
                 if h5t::H5Tclose(compound) < 0 {
                     on_close_err();
                 }
@@ -236,15 +245,11 @@ pub(crate) fn type_from_kind_with(
     })
 }
 
-/// True when `type_id` is the v4 header attribute scalar, `H5T_STD_U64LE`.
-pub(crate) fn header_attribute_type_matches(type_id: hid_t) -> bool {
+pub(crate) fn copy_u64_type() -> Result<hid_t, i32> {
     hdf5_metno::sync::sync(|| {
-        // SAFETY: `type_id` is live; every query only reads the datatype.
-        unsafe {
-            h5t::H5Tget_class(type_id) == h5t::H5T_class_t::H5T_INTEGER
-                && h5t::H5Tget_size(type_id) == 8
-                && h5t::H5Tequal(type_id, *hdf5_metno::globals::H5T_STD_U64LE) > 0
-        }
+        // SAFETY: `H5T_STD_U64LE` is initialized by globals; `H5Tcopy` returns a new owned handle.
+        let id = unsafe { h5t::H5Tcopy(*hdf5_metno::globals::H5T_STD_U64LE) };
+        if id < 0 { Err(id as i32) } else { Ok(id) }
     })
 }
 

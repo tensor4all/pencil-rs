@@ -376,7 +376,7 @@ fn current_error_is_file_lock() -> bool {
 // These helpers are private and always run under hdf5_metno's reentrant lock,
 // including when the installed serial HDF5 library was built without thread safety.
 fn datatype<T: IoElement>() -> Result<Datatype, IoError> {
-    let id = hdf5_schema::type_from_kind_with(T::CODE, T::WIDTH, || {})
+    let id = hdf5_schema::type_from_kind_with(T::CODE, T::WIDTH, false, || {})
         .map_err(|(op, _)| native_error(op))?;
     // SAFETY: `type_from_kind_with` returned a newly owned datatype identifier.
     native(
@@ -385,18 +385,24 @@ fn datatype<T: IoElement>() -> Result<Datatype, IoError> {
     )
 }
 
+fn attribute_datatype() -> Result<Datatype, IoError> {
+    let id =
+        hdf5_schema::copy_u64_type().map_err(|_| native_error("HDF5 serial attribute datatype"))?;
+    // SAFETY: `copy_u64_type` returned a newly owned datatype identifier.
+    native(
+        unsafe { hdf5_metno::from_id(id) },
+        "HDF5 serial attribute datatype",
+    )
+}
+
 fn write_attribute(dataset: &Dataset, name: &CStr, values: &[u64]) -> Result<(), IoError> {
+    let datatype = attribute_datatype()?;
     let space = native(
         Dataspace::try_new([values.len()]),
         "HDF5 serial attribute space",
     )?;
-    let id = hdf5_schema::attr_create(
-        dataset.id(),
-        name,
-        *hdf5_metno::globals::H5T_STD_U64LE,
-        space.id(),
-    )
-    .map_err(|_| native_error("HDF5 serial attribute create"))?;
+    let id = hdf5_schema::attr_create(dataset.id(), name, datatype.id(), space.id())
+        .map_err(|_| native_error("HDF5 serial attribute create"))?;
     // SAFETY: `attr_create` returned a newly created owned attribute handle.
     let attribute: Hdf5Attribute = native(
         unsafe { hdf5_metno::from_id(id) },
@@ -442,9 +448,7 @@ fn read_attribute(
     };
     if len > MAX_PROTOCOL_RANK
         || expected_len.is_some_and(|expected| len != expected)
-        || !hdf5_schema::header_attribute_type_matches(
-            native(attribute.dtype(), "HDF5 serial attribute type")?.id(),
-        )
+        || native(attribute.dtype(), "HDF5 serial attribute type")? != attribute_datatype()?
     {
         return Err(malformed());
     }

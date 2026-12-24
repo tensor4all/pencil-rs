@@ -844,29 +844,32 @@ impl<'c> NativeFileScope<'c> {
         info: ffi::MPI_Info,
         handler_phase: &'static str,
     ) -> Result<Self, IoError> {
-        Self::open(
+        let (file, duplicate) = open_guarded(
             comm,
+            duplicate_comm(comm)?,
             path,
             mode,
             Some(info),
             Some("MPI-IO file open"),
-            handler_phase,
-            true,
-        )
+        )?;
+        Self::from_open(comm, duplicate, file, handler_phase, true)
     }
 
-    pub(crate) fn open(
+    pub(crate) fn open_raw(
         comm: &'c mpi::topology::CartesianCommunicator,
         path: &std::ffi::CStr,
         mode: FileOpenMode,
         info: Option<ffi::MPI_Info>,
         open_phase: Option<&'static str>,
-        handler_phase: &'static str,
-        expose_handler_code: bool,
     ) -> Result<Self, IoError> {
         let (file, duplicate) =
             open_guarded(comm, duplicate_comm(comm)?, path, mode, info, open_phase)?;
-        Self::from_open(comm, duplicate, file, handler_phase, expose_handler_code)
+        Ok(Self {
+            comm,
+            duplicate,
+            file,
+            datatype: None,
+        })
     }
 
     pub(crate) fn from_open(
@@ -916,6 +919,18 @@ impl<'c> NativeFileScope<'c> {
         finish_resources(self.comm, self.duplicate, self.file, self.datatype);
         drop(info);
         out
+    }
+
+    pub(crate) fn run_with_handler<T, E: From<IoError>>(
+        self,
+        info: Option<InfoGuard>,
+        handler_phase: &'static str,
+        f: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.run(info, |scope| {
+            agree_file_error_handler(scope.comm, scope.file.raw, handler_phase, |_| None)?;
+            f(scope)
+        })
     }
 
     pub(crate) fn init_into_parts<E>(

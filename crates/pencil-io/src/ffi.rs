@@ -665,7 +665,7 @@ pub(crate) mod hdf5 {
 
     #[cfg(test)]
     pub(crate) use super::test_hooks::FAIL_XFER_MODE;
-    pub(crate) use crate::hdf5_schema::{attr_create, attr_exists, header_attribute_type_matches};
+    pub(crate) use crate::hdf5_schema::{attr_create, attr_exists};
 
     pub(crate) type Hid = hid_t;
 
@@ -776,8 +776,10 @@ pub(crate) mod hdf5 {
         width: usize,
         abort_comm: ffi::MPI_Comm,
     ) -> Result<Hid, i32> {
-        crate::hdf5_schema::type_from_kind_with(code, width, || super::abort_fail_stop(abort_comm))
-            .map_err(|(_, code)| code)
+        crate::hdf5_schema::type_from_kind_with(code, width, true, || {
+            super::abort_fail_stop(abort_comm)
+        })
+        .map_err(|(_, code)| code)
     }
 
     pub(crate) fn filter_info(filter: h5z::H5Z_filter_t) -> Result<u32, i32> {
@@ -928,6 +930,15 @@ pub(crate) mod hdf5 {
         pub(crate) fn type_close(type_id: &mut Hid) -> i32 {
             // SAFETY: `type_id` points to a live datatype identifier owned here.
             unsafe { h5t::H5Tclose(*type_id) }
+        }
+
+        pub(crate) fn header_attribute_type_matches(type_id: Hid) -> bool {
+            // SAFETY: `type_id` is live; every query only reads the datatype.
+            unsafe {
+                h5t::H5Tget_class(type_id) == h5t::H5T_class_t::H5T_INTEGER
+                    && h5t::H5Tget_size(type_id) == 8
+                    && h5t::H5Tequal(type_id, *hdf5_metno::globals::H5T_STD_U64LE) > 0
+            }
         }
 
         pub(crate) fn type_matches(type_id: Hid, code: u64, width: usize, abort_comm: ffi::MPI_Comm) -> Result<bool, i32> {

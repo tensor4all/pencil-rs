@@ -221,16 +221,11 @@ fn with_file<T>(
     } else {
         FileOpenMode::Read
     };
-    let result = NativeFileScope::open(
-        c,
-        &p,
-        mode,
-        Some(info.raw),
-        None,
+    let result = NativeFileScope::open_raw(c, &p, mode, Some(info.raw), None)?.run_with_handler(
+        Some(info),
         "chunked file handler",
-        false,
-    )?
-    .run(Some(info), |scope| action(scope.file()));
+        |scope| action(scope.file()),
+    );
     post_cleanup_gate(
         c,
         inject,

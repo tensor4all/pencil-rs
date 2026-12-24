@@ -113,14 +113,12 @@ fn open_named<'c>(
     mode: FileOpenMode,
     info: Option<&InfoGuard>,
 ) -> Result<NativeFileScope<'c>, NamedIoError> {
-    Ok(NativeFileScope::open(
+    Ok(NativeFileScope::open_raw(
         comm,
         p,
         mode,
         info.map(|i| i.raw),
         Some("named file open"),
-        "named file error-handler setup",
-        false,
     )?)
 }
 
@@ -202,24 +200,28 @@ pub(crate) fn scan_path_for_test(
     path: &Path,
     max_records: usize,
 ) -> Result<TestScan, NamedIoError> {
-    open_named(comm, &path_cstring(path)?, FileOpenMode::Read, None)?.run(None, |scope| {
-        let (allreduces, broadcasts) = test_scan_collectives();
-        let at_calls = ffi::test_at_calls();
-        let scanned = scan_file_bounded(comm, scope.file(), max_records);
-        let (allreduces_after, broadcasts_after) = test_scan_collectives();
-        let at_calls_after = ffi::test_at_calls();
-        Ok(TestScan {
-            scanned: scanned.map(|(records, tail, size)| TestScanned {
-                records,
-                tail,
-                size,
-            }),
-            allreduces: allreduces_after - allreduces,
-            broadcasts: broadcasts_after - broadcasts,
-            independent_reads: at_calls_after[3] - at_calls[3],
-            collective_reads: at_calls_after[2] - at_calls[2],
-        })
-    })
+    open_named(comm, &path_cstring(path)?, FileOpenMode::Read, None)?.run_with_handler(
+        None,
+        "named file error-handler setup",
+        |scope| {
+            let (allreduces, broadcasts) = test_scan_collectives();
+            let at_calls = ffi::test_at_calls();
+            let scanned = scan_file_bounded(comm, scope.file(), max_records);
+            let (allreduces_after, broadcasts_after) = test_scan_collectives();
+            let at_calls_after = ffi::test_at_calls();
+            Ok(TestScan {
+                scanned: scanned.map(|(records, tail, size)| TestScanned {
+                    records,
+                    tail,
+                    size,
+                }),
+                allreduces: allreduces_after - allreduces,
+                broadcasts: broadcasts_after - broadcasts,
+                independent_reads: at_calls_after[3] - at_calls[3],
+                collective_reads: at_calls_after[2] - at_calls[2],
+            })
+        },
+    )
 }
 const CATALOG_CHUNK_BYTES: usize = 1 << 30;
 
@@ -1189,55 +1191,59 @@ fn write_named<T: IoElement, const N: usize, const M: usize>(
     let mut mutated = false;
     let mut marker_attempted = false;
     let header = (!append).then(mpi_protocol_kernel::named_container_header);
-    let result = open_named(comm, &pc, mode, info.as_ref())?.run(info, |scope| {
-        let raw = scope.file();
-        let offset = if append {
-            let (records, tail, size) = scan_file(comm, raw)?;
-            if tail != size {
-                return Err(NamedIoError::InvalidTail);
-            }
-            if records.iter().any(|r| r.name == name.as_bytes()) {
-                return Err(NamedIoError::DuplicateName);
-            }
-            size
-        } else {
-            CONTAINER_BYTES
-        };
-        let end = offset
-            .checked_add(record_len)
-            .filter(|&n| i64::try_from(n).is_ok())
-            .ok_or(IoError::SizeLimit {
-                what: "named container",
-            })?;
-        append_record(
-            comm,
-            RecordAppend {
-                file: raw,
-                info: native_info,
-                mode: options.map_or(MpiIoMode::Collective, |o| o.mode),
-                layout: &layout,
-                datatype_phase: "named datatype",
-                container_header: header.as_ref().map(|header| header.as_slice()),
-                offset,
-                head: &head,
-                header_flush_phase: "named header flush",
-                packed: &packed,
-                end,
-                phases: crate::mpi_io::WritePhases {
-                    payload_view: "named payload view",
-                    payload_write: "named payload write",
-                    payload_flush: "named payload flush",
-                    marker_view: "named marker view",
-                    marker_write: "named metadata write",
-                    marker_flush: "named marker flush",
+    let result = open_named(comm, &pc, mode, info.as_ref())?.run_with_handler(
+        info,
+        "named file error-handler setup",
+        |scope| {
+            let raw = scope.file();
+            let offset = if append {
+                let (records, tail, size) = scan_file(comm, raw)?;
+                if tail != size {
+                    return Err(NamedIoError::InvalidTail);
+                }
+                if records.iter().any(|r| r.name == name.as_bytes()) {
+                    return Err(NamedIoError::DuplicateName);
+                }
+                size
+            } else {
+                CONTAINER_BYTES
+            };
+            let end = offset
+                .checked_add(record_len)
+                .filter(|&n| i64::try_from(n).is_ok())
+                .ok_or(IoError::SizeLimit {
+                    what: "named container",
+                })?;
+            append_record(
+                comm,
+                RecordAppend {
+                    file: raw,
+                    info: native_info,
+                    mode: options.map_or(MpiIoMode::Collective, |o| o.mode),
+                    layout: &layout,
+                    datatype_phase: "named datatype",
+                    container_header: header.as_ref().map(|header| header.as_slice()),
+                    offset,
+                    head: &head,
+                    header_flush_phase: "named header flush",
+                    packed: &packed,
+                    end,
+                    phases: crate::mpi_io::WritePhases {
+                        payload_view: "named payload view",
+                        payload_write: "named payload write",
+                        payload_flush: "named payload flush",
+                        marker_view: "named marker view",
+                        marker_write: "named metadata write",
+                        marker_flush: "named marker flush",
+                    },
                 },
-            },
-            &mut scope.datatype,
-            &mut mutated,
-            &mut marker_attempted,
-        )?;
-        Ok(())
-    });
+                &mut scope.datatype,
+                &mut mutated,
+                &mut marker_attempted,
+            )?;
+            Ok(())
+        },
+    );
     let cleanup = post_cleanup_gate(
         comm,
         inject_post_cleanup_failure,
@@ -1496,44 +1502,48 @@ fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
         .map(|options| InfoGuard::new(comm, options))
         .transpose()?;
     let native_info = info.as_ref().map_or_else(ffi::info_null, |i| i.raw);
-    let result = open_named(comm, &pc, FileOpenMode::Read, info.as_ref())?.run(info, |scope| {
-        let raw = scope.file();
-        let (records, _, _) = scan_file(comm, raw)?;
-        let record = records
-            .iter()
-            .find(|r| r.name == name.as_bytes())
-            .ok_or(NamedIoError::NotFound)?;
-        if record.typ != T::CODE
-            || record.width != T::WIDTH
-            || record.global != target.pencil().global_shape()
-            || record.extra != target.extra()
-        {
-            return Err(IoError::MetadataMismatch {
-                field: "named record",
+    let result = open_named(comm, &pc, FileOpenMode::Read, info.as_ref())?.run_with_handler(
+        info,
+        "named file error-handler setup",
+        |scope| {
+            let raw = scope.file();
+            let (records, _, _) = scan_file(comm, raw)?;
+            let record = records
+                .iter()
+                .find(|r| r.name == name.as_bytes())
+                .ok_or(NamedIoError::NotFound)?;
+            if record.typ != T::CODE
+                || record.width != T::WIDTH
+                || record.global != target.pencil().global_shape()
+                || record.extra != target.extra()
+            {
+                return Err(IoError::MetadataMismatch {
+                    field: "named record",
+                }
+                .into());
             }
-            .into());
-        }
-        read_record_payload(
-            comm,
-            RecordRead {
-                file: raw,
-                info: native_info,
-                mode: options.map_or(MpiIoMode::Collective, |o| o.mode),
-                layout: &layout,
-                datatype_phase: "named read datatype",
-                payload_offset: record.payload_offset,
-                staging_phase: "named physical staging",
-                phases: crate::mpi_io::ReadPhases {
-                    view: "named read view",
-                    payload: "named payload read",
+            read_record_payload(
+                comm,
+                RecordRead {
+                    file: raw,
+                    info: native_info,
+                    mode: options.map_or(MpiIoMode::Collective, |o| o.mode),
+                    layout: &layout,
+                    datatype_phase: "named read datatype",
+                    payload_offset: record.payload_offset,
+                    staging_phase: "named physical staging",
+                    phases: crate::mpi_io::ReadPhases {
+                        view: "named read view",
+                        payload: "named payload read",
+                    },
                 },
-            },
-            &mut packed,
-            &mut scope.datatype,
-            |packed| target.prepare(packed),
-        )
-        .map_err(NamedIoError::from)
-    });
+                &mut packed,
+                &mut scope.datatype,
+                |packed| target.prepare(packed),
+            )
+            .map_err(NamedIoError::from)
+        },
+    );
     let cleanup = post_cleanup_gate(
         comm,
         crate::mpi_io::post_cleanup_failure_injected(inject_post_cleanup_failure),
