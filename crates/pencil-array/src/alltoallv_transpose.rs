@@ -205,7 +205,7 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
     where
         T: Equivalence + Copy,
     {
-        let communicator = self.core.source().topology().cartesian();
+        let communicator = self.core.source.topology().cartesian();
         let prepared = agree_execute_descriptor_and_preflight::<_, T, _, N, M>(
             &self.core,
             communicator,
@@ -218,7 +218,7 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
             },
         )?;
         let extra_count = source.extra_shape().element_count();
-        let self_peer = self.core.self_peer();
+        let self_peer = &self.core.peers[self.core.self_peer_index];
         timed(timing.as_mut().map(|t| &mut t.pack), || {
             pack_source(
                 &self.core,
@@ -244,9 +244,9 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
             );
             copy_self_region(
                 self_peer,
-                self.core.source().as_ref(),
+                self.core.source.as_ref(),
                 source.as_slice(),
-                self.core.destination().as_ref(),
+                self.core.destination.as_ref(),
                 destination.as_mut_slice(),
                 extra_count,
             );
@@ -267,7 +267,7 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
     where
         T: Equivalence + Copy,
     {
-        let communicator = self.core.source().topology().cartesian();
+        let communicator = self.core.source.topology().cartesian();
         let prepared = agree_execute_descriptor_and_preflight::<_, T, _, N, M>(
             &self.core,
             communicator,
@@ -317,9 +317,9 @@ fn execute_exchange<T, const N: usize, const M: usize>(
     T: Equivalence + Copy,
 {
     let subcommunicator = plan
-        .source()
+        .source
         .topology()
-        .subcommunicator(plan.changed_topology_axis());
+        .subcommunicator(plan.changed_topology_axis);
     let (send_len, receive_len) = (
         prepared.requirements.send_len,
         prepared.requirements.receive_len,

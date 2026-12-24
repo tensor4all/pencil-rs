@@ -184,12 +184,18 @@ impl<const N: usize, const M: usize> Pencil<N, M> {
         )
     }
 
+    fn map_config(
+        &self,
+        f: impl FnOnce(&mut PencilConfig<N, M>),
+    ) -> Result<Arc<Self>, PencilError> {
+        let mut config = PencilConfig::from(self);
+        f(&mut config);
+        self.reconfigured(config)
+    }
+
     /// Derives a pencil with a different ordered decomposition.
     pub fn with_decomposition(&self, decomposition: [usize; M]) -> Result<Arc<Self>, PencilError> {
-        self.reconfigured(PencilConfig {
-            decomposition,
-            ..PencilConfig::from(self)
-        })
+        self.map_config(|c| c.decomposition = decomposition)
     }
 
     /// Derives a pencil with a different memory-axis permutation.
@@ -197,18 +203,12 @@ impl<const N: usize, const M: usize> Pencil<N, M> {
         &self,
         permutation: AxisPermutation<N>,
     ) -> Result<Arc<Self>, PencilError> {
-        self.reconfigured(PencilConfig {
-            permutation,
-            ..PencilConfig::from(self)
-        })
+        self.map_config(|c| c.permutation = permutation)
     }
 
     /// Derives a pencil with a different global spatial shape.
     pub fn with_global_shape(&self, global_shape: [usize; N]) -> Result<Arc<Self>, PencilError> {
-        self.reconfigured(PencilConfig {
-            global_shape,
-            ..PencilConfig::from(self)
-        })
+        self.map_config(|c| c.global_shape = global_shape)
     }
 
     /// Derives a pencil by replacing all configurable layout values at once.

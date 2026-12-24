@@ -164,40 +164,47 @@ impl<const N: usize> FusedPlan<N> {
         }
     }
 
+    #[inline]
+    fn advance_odometer(
+        &self,
+        counter: &mut [usize; N],
+        s_off: &mut usize,
+        d_off: &mut usize,
+        skip: Option<usize>,
+    ) -> bool {
+        for axis in 1..self.rank {
+            if skip == Some(axis) {
+                continue;
+            }
+            if counter[axis] + 1 < self.extents[axis] {
+                counter[axis] += 1;
+                *s_off += self.src_strides[axis];
+                *d_off += self.dst_strides[axis];
+                return true;
+            }
+            *s_off -= counter[axis] * self.src_strides[axis];
+            *d_off -= counter[axis] * self.dst_strides[axis];
+            counter[axis] = 0;
+        }
+        false
+    }
+
     fn copy_leading_contiguous<T: Clone>(&self, src: &[T], dst: &mut [T], run: usize) {
         let mut counter = [0usize; N];
         let mut s_off = 0usize;
         let mut d_off = 0usize;
         loop {
             dst[d_off..d_off + run].clone_from_slice(&src[s_off..s_off + run]);
-            let mut advanced = false;
-            for axis in 1..self.rank {
-                if counter[axis] + 1 < self.extents[axis] {
-                    counter[axis] += 1;
-                    s_off += self.src_strides[axis];
-                    d_off += self.dst_strides[axis];
-                    advanced = true;
-                    break;
-                }
-                s_off -= counter[axis] * self.src_strides[axis];
-                d_off -= counter[axis] * self.dst_strides[axis];
-                counter[axis] = 0;
-            }
-            if !advanced {
+            if !self.advance_odometer(&mut counter, &mut s_off, &mut d_off, None) {
                 break;
             }
         }
     }
 
     fn copy_tiled_general<T: Clone>(&self, src: &[T], dst: &mut [T], src_unit: usize) {
-        let cols = self.extents[0];
-        let s_col_stride = self.src_strides[0];
-        let rows = self.extents[src_unit];
-        let d_row_stride = self.dst_strides[src_unit];
-
-        let mut counter = [0usize; N];
-        let mut s_base = 0usize;
-        let mut d_base = 0usize;
+        let (cols, s_col_stride) = (self.extents[0], self.src_strides[0]);
+        let (rows, d_row_stride) = (self.extents[src_unit], self.dst_strides[src_unit]);
+        let (mut counter, mut s_base, mut d_base) = ([0usize; N], 0usize, 0usize);
         loop {
             let desc = Strided2d {
                 src_base: s_base,
@@ -206,24 +213,7 @@ impl<const N: usize> FusedPlan<N> {
                 dst_row_stride: d_row_stride,
             };
             copy_2d_oblivious_clone(src, dst, desc, 0..rows, 0..cols);
-
-            let mut advanced = false;
-            for axis in 1..self.rank {
-                if axis == src_unit {
-                    continue;
-                }
-                if counter[axis] + 1 < self.extents[axis] {
-                    counter[axis] += 1;
-                    s_base += self.src_strides[axis];
-                    d_base += self.dst_strides[axis];
-                    advanced = true;
-                    break;
-                }
-                s_base -= counter[axis] * self.src_strides[axis];
-                d_base -= counter[axis] * self.dst_strides[axis];
-                counter[axis] = 0;
-            }
-            if !advanced {
+            if !self.advance_odometer(&mut counter, &mut s_base, &mut d_base, Some(src_unit)) {
                 break;
             }
         }

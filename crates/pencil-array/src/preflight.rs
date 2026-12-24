@@ -29,6 +29,21 @@ pub(crate) fn split_min_max(reduced: &[u64], minimum: &mut [u64], maximum: &mut 
     };
 }
 
+fn reduce_max_with_prefix<C: CommunicatorCollectives, const CAP: usize>(
+    comm: &C,
+    prefix: &[u64],
+    values: &[u64],
+    result: &mut [u64; CAP],
+) -> bool {
+    let count = prefix.len() + 2 * values.len();
+    let mut wire = [0u64; CAP];
+    wire[..prefix.len()].copy_from_slice(prefix);
+    expand_for_max(values, &mut wire[prefix.len()..count]);
+    comm.all_reduce_into(&wire[..count], &mut result[..count], SystemOperation::max());
+    let (max, inv_min) = result[prefix.len()..count].split_at(values.len());
+    max.iter().zip(inv_min).all(|(&a, &b)| a == !b)
+}
+
 /// Agrees one fixed five-word header across `comm`.
 ///
 /// This fixed exchange is shared by the crate's transpose, spatial-remap, and
@@ -41,14 +56,7 @@ pub(crate) fn agree_header<C: CommunicatorCollectives>(
     comm: &C,
     header: [u64; HEADER_WORDS],
 ) -> bool {
-    let mut paired = [0u64; 2 * HEADER_WORDS];
-    let mut reduced = [0u64; 2 * HEADER_WORDS];
-    expand_for_max(&header, &mut paired);
-    comm.all_reduce_into(&paired[..], &mut reduced[..], SystemOperation::max());
-    let mut minimum = [0u64; HEADER_WORDS];
-    let mut maximum = [0u64; HEADER_WORDS];
-    split_min_max(&reduced, &mut minimum, &mut maximum);
-    minimum == maximum
+    reduce_max_with_prefix(comm, &[], &header, &mut [0u64; 2 * HEADER_WORDS])
 }
 
 /// Agrees `words` across `comm` with one MIN and one MAX all-reduce per
@@ -100,28 +108,17 @@ pub(crate) fn agree_descriptor_words<C: CommunicatorCollectives>(
     let mut equal = true;
     loop {
         let mut chunk = [0u64; WORD_CHUNK];
-        let mut len = 0;
-        for word in words.by_ref().take(WORD_CHUNK) {
-            chunk[len] = word;
-            len += 1;
-        }
+        let len = chunk
+            .iter_mut()
+            .zip(words.by_ref())
+            .fold(0, |n, (slot, w)| {
+                *slot = w;
+                n + 1
+            });
         if len == 0 {
             return equal;
         }
-        let mut paired = [0u64; 2 * WORD_CHUNK];
-        let mut reduced = [0u64; 2 * WORD_CHUNK];
-        expand_for_max(&chunk[..len], &mut paired[..2 * len]);
-        comm.all_reduce_into(
-            &paired[..2 * len],
-            &mut reduced[..2 * len],
-            SystemOperation::max(),
-        );
-        // The second half is the complement of the global minimum.
-        let (maximum, complemented_minimum) = reduced[..2 * len].split_at(len);
-        equal &= maximum
-            .iter()
-            .zip(complemented_minimum)
-            .all(|(&maximum, &complemented_minimum)| maximum == !complemented_minimum);
+        equal &= reduce_max_with_prefix(comm, &[], &chunk[..len], &mut [0u64; 2 * WORD_CHUNK]);
     }
 }
 
@@ -165,6 +162,17 @@ impl DescriptorAgreement {
     }
 }
 
+pub(crate) fn agree_descriptor_and_bits<C: CommunicatorCollectives, const BITS: usize>(
+    comm: &C,
+    agreement: &DescriptorAgreement,
+    bits: [u64; BITS],
+) -> Option<[u64; BITS]> {
+    debug_assert!(BITS <= 2);
+    let mut result = [0u64; 2 * WORD_CHUNK + 2];
+    let tail_equal = reduce_max_with_prefix(comm, &bits, agreement.tail(), &mut result);
+    (agreement.prefix_equal() && tail_equal).then(|| std::array::from_fn(|i| result[i]))
+}
+
 /// Compares the final descriptor chunk and reduces one preflight failure bit in
 /// the same MAX all-reduce.
 ///
@@ -177,19 +185,9 @@ pub(crate) fn agree_descriptor_and_preflight<C: CommunicatorCollectives, T, E>(
     mismatch_error: E,
     peer_error: E,
 ) -> Result<T, E> {
-    let tail = agreement.tail();
-    let len = tail.len();
-    let count = 2 * len + 1;
-    let mut wire = [0u64; 2 * WORD_CHUNK + 1];
-    let mut result = [0u64; 2 * WORD_CHUNK + 1];
-    wire[0] = u64::from(local.is_err());
-    expand_for_max(tail, &mut wire[1..count]);
-    comm.all_reduce_into(&wire[..count], &mut result[..count], SystemOperation::max());
-    let (max, inverted_min) = result[1..count].split_at(len);
-    if !agreement.prefix_equal() || max.iter().zip(inverted_min).any(|(&a, &b)| a != !b) {
-        return Err(mismatch_error);
-    }
-    if result[0] != 0 {
+    let [failed] = agree_descriptor_and_bits(comm, agreement, [u64::from(local.is_err())])
+        .ok_or(mismatch_error)?;
+    if failed != 0 {
         return Err(local.err().unwrap_or(peer_error));
     }
     local

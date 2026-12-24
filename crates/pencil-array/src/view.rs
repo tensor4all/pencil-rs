@@ -1,6 +1,6 @@
 use crate::{
     ArrayError, ExtraShape, GeometryError, LocalGrid, LocalGridError, Pencil,
-    checked::{check_storage_len, local_storage_len},
+    checked::{check_storage_len, pencil_storage_len},
     geometry::column_major_offset,
 };
 
@@ -18,17 +18,19 @@ pub(crate) trait LocalArrayLayout<T, const N: usize, const M: usize> {
     }
 
     fn logical_shape(&self) -> Vec<usize> {
-        let mut shape = Vec::with_capacity(self.extra_shape().dimensions().len() + N);
-        shape.extend_from_slice(&self.local_spatial_shape());
-        shape.extend_from_slice(self.extra_shape().dimensions());
-        shape
+        [
+            &self.local_spatial_shape()[..],
+            self.extra_shape().dimensions(),
+        ]
+        .concat()
     }
 
     fn memory_shape(&self) -> Vec<usize> {
-        let mut shape = Vec::with_capacity(self.extra_shape().dimensions().len() + N);
-        shape.extend_from_slice(&self.local_spatial_memory_shape());
-        shape.extend_from_slice(self.extra_shape().dimensions());
-        shape
+        [
+            &self.local_spatial_memory_shape()[..],
+            self.extra_shape().dimensions(),
+        ]
+        .concat()
     }
 
     fn local_offset(
@@ -82,13 +84,6 @@ pub(crate) trait LocalArrayLayout<T, const N: usize, const M: usize> {
     ) -> Option<&T> {
         let offset = self.global_offset(extra_indices, global_spatial_indices)?;
         self.as_slice().get(offset)
-    }
-
-    fn local_grid<'a, C>(
-        &self,
-        coordinates: [&'a [C]; N],
-    ) -> Result<LocalGrid<'a, C, N>, LocalGridError> {
-        self.pencil().local_grid(coordinates)
     }
 }
 
@@ -156,11 +151,49 @@ macro_rules! impl_layout_shared {
             &self,
             coordinates: [&'c [C]; N],
         ) -> Result<LocalGrid<'c, C, N>, LocalGridError> {
-            $crate::view::LocalArrayLayout::local_grid(self, coordinates)
+            $crate::view::LocalArrayLayout::pencil(self).local_grid(coordinates)
         }
     };
 }
 pub(crate) use impl_layout_shared;
+
+macro_rules! impl_layout_mut_shared {
+    () => {
+        /// Returns an exclusive borrow of the local column-major buffer.
+        pub fn as_mut_slice(&mut self) -> &mut [T] {
+            &mut self.storage[..]
+        }
+
+        /// Returns a mutable reference at local logical indices, or `None` if invalid.
+        pub fn get_local_mut(
+            &mut self,
+            extra_indices: &[usize],
+            spatial_indices: [usize; N],
+        ) -> Option<&mut T> {
+            let offset =
+                $crate::view::LocalArrayLayout::local_offset(self, extra_indices, spatial_indices)
+                    .ok()?;
+            self.storage.get_mut(offset)
+        }
+
+        /// Returns a mutable reference at locally owned global spatial indices.
+        ///
+        /// The lookup is local-only and performs no MPI operation.
+        pub fn get_global_mut(
+            &mut self,
+            extra_indices: &[usize],
+            global_spatial_indices: [usize; N],
+        ) -> Option<&mut T> {
+            let offset = $crate::view::LocalArrayLayout::global_offset(
+                self,
+                extra_indices,
+                global_spatial_indices,
+            )?;
+            self.storage.get_mut(offset)
+        }
+    };
+}
+pub(crate) use impl_layout_mut_shared;
 
 macro_rules! impl_view_shared {
     ($view:ident) => {
@@ -168,6 +201,11 @@ macro_rules! impl_view_shared {
             /// Returns the view's pencil layout.
             pub fn pencil(&self) -> &Pencil<N, M> {
                 LocalArrayLayout::pencil(self)
+            }
+
+            /// Returns a shared borrow of the column-major buffer.
+            pub fn as_slice(&self) -> &[T] {
+                LocalArrayLayout::as_slice(self)
             }
 
             impl_layout_shared!();
@@ -194,7 +232,7 @@ macro_rules! impl_view_shared {
 pub struct PencilArrayView<'a, T, const N: usize, const M: usize> {
     pencil: &'a Pencil<N, M>,
     extra_shape: &'a ExtraShape,
-    storage: &'a [T],
+    pub(crate) storage: &'a [T],
 }
 
 impl<'a, T, const N: usize, const M: usize> PencilArrayView<'a, T, N, M> {
@@ -223,17 +261,12 @@ impl<'a, T, const N: usize, const M: usize> PencilArrayView<'a, T, N, M> {
         extra_shape: &'a ExtraShape,
         storage: &'a [T],
     ) -> Result<Self, ArrayError> {
-        validate_storage_len(pencil, extra_shape, storage.len())?;
+        check_storage_len(pencil_storage_len(pencil, extra_shape)?, storage.len())?;
         Ok(Self {
             pencil,
             extra_shape,
             storage,
         })
-    }
-
-    /// Returns the borrowed column-major buffer.
-    pub fn as_slice(&self) -> &[T] {
-        LocalArrayLayout::as_slice(self)
     }
 }
 
@@ -274,17 +307,12 @@ impl<'a, T, const N: usize, const M: usize> PencilArrayViewMut<'a, T, N, M> {
         extra_shape: &'a ExtraShape,
         storage: &'a mut [T],
     ) -> Result<Self, ArrayError> {
-        validate_storage_len(pencil, extra_shape, storage.len())?;
+        check_storage_len(pencil_storage_len(pencil, extra_shape)?, storage.len())?;
         Ok(Self {
             pencil,
             extra_shape,
             storage,
         })
-    }
-
-    /// Returns a shared borrow of the column-major buffer.
-    pub fn as_slice(&self) -> &[T] {
-        LocalArrayLayout::as_slice(self)
     }
 
     /// Reborrows this view immutably, wrapping the existing fields.
@@ -296,45 +324,10 @@ impl<'a, T, const N: usize, const M: usize> PencilArrayViewMut<'a, T, N, M> {
         }
     }
 
-    /// Returns an exclusive borrow of the column-major buffer.
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        self.storage
-    }
-
-    /// Returns a mutable element at local logical indices, or `None` if invalid.
-    pub fn get_local_mut(
-        &mut self,
-        extra_indices: &[usize],
-        spatial_indices: [usize; N],
-    ) -> Option<&mut T> {
-        let offset = LocalArrayLayout::local_offset(self, extra_indices, spatial_indices).ok()?;
-        self.storage.get_mut(offset)
-    }
-
-    /// Returns a mutable reference at locally owned global spatial indices.
-    ///
-    /// The lookup is local-only and performs no MPI operation.
-    pub fn get_global_mut(
-        &mut self,
-        extra_indices: &[usize],
-        global_spatial_indices: [usize; N],
-    ) -> Option<&mut T> {
-        let offset = LocalArrayLayout::global_offset(self, extra_indices, global_spatial_indices)?;
-        self.storage.get_mut(offset)
-    }
+    impl_layout_mut_shared!();
 }
 
 impl_view_shared!(PencilArrayViewMut);
-
-fn validate_storage_len<const N: usize, const M: usize>(
-    pencil: &Pencil<N, M>,
-    extra_shape: &ExtraShape,
-    actual: usize,
-) -> Result<(), ArrayError> {
-    let required = local_storage_len(pencil.local_len(), extra_shape.element_count())?;
-    check_storage_len(required, actual)?;
-    Ok(())
-}
 
 #[cfg(test)]
 #[path = "tests/view.rs"]

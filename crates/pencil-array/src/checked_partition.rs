@@ -33,85 +33,98 @@ fn assert_partition_bounds(len: usize, counts: &[Count], displacements: &[Count]
     }
 }
 
-pub(crate) struct CheckedPartition<'a, T> {
-    buffer: &'a [T],
-    counts: &'a [Count],
-    displacements: &'a [Count],
+pub(crate) trait SliceBorrow {
+    type Elem;
+    fn as_slice(&self) -> &[Self::Elem];
 }
 
-impl<'a, T> CheckedPartition<'a, T> {
-    pub(crate) fn new(buffer: &'a [T], counts: &'a [Count], displacements: &'a [Count]) -> Self {
-        assert_partition_bounds(buffer.len(), counts, displacements);
+impl<T> SliceBorrow for &[T] {
+    type Elem = T;
+    fn as_slice(&self) -> &[T] {
+        self
+    }
+}
+
+impl<T> SliceBorrow for &mut [T] {
+    type Elem = T;
+    fn as_slice(&self) -> &[T] {
+        self
+    }
+}
+
+// Deliberately omits rsmpi `Collection` and `Buffer`, whose `count()` converts
+// the aggregate buffer length to `mpi::Count` even when each peer segment fits.
+pub(crate) struct PartitionBase<'a, B, D = ()> {
+    buffer: B,
+    counts: &'a [Count],
+    displacements: &'a [Count],
+    datatype: D,
+}
+
+pub(crate) type CheckedPartition<'a, T> = PartitionBase<'a, &'a [T]>;
+pub(crate) type CheckedPartitionMut<'a, T> = PartitionBase<'a, &'a mut [T]>;
+pub(crate) type DatatypePartition<'a, T> = PartitionBase<'a, &'a [T], &'a UserDatatype>;
+pub(crate) type DatatypePartitionMut<'a, T> = PartitionBase<'a, &'a mut [T], &'a UserDatatype>;
+
+impl<'a, B: SliceBorrow> PartitionBase<'a, B> {
+    pub(crate) fn new(buffer: B, counts: &'a [Count], displacements: &'a [Count]) -> Self {
+        assert_partition_bounds(buffer.as_slice().len(), counts, displacements);
         Self {
             buffer,
             counts,
             displacements,
+            datatype: (),
         }
     }
 }
 
-macro_rules! impl_partitioned {
-    ($($partition:ident),+ $(,)?) => {
-        $(
-            impl<T> Partitioned for $partition<'_, T> {
-                fn counts(&self) -> &[Count] {
-                    self.counts
-                }
-
-                fn displs(&self) -> &[Count] {
-                    self.displacements
-                }
-            }
-        )+
-    };
+impl<'a, B: SliceBorrow> PartitionBase<'a, B, &'a UserDatatype> {
+    /// Builds a partition over `buffer` using a validated `datatype`.
+    ///
+    /// # Safety
+    ///
+    /// `datatype` must be committed and describe exactly one `B::Elem`:
+    ///
+    /// - its extent equals `size_of::<B::Elem>()`,
+    /// - its true lower bound and true extent are nonnegative and lie within
+    ///   one `B::Elem`,
+    /// - a typemap touched by count `c` at displacement `d` stays inside the
+    ///   initialized prefix of `buffer`; every segment end was checked as
+    ///   `usize` against `buffer.len()`, so `d + c <= buffer.len()` suffices
+    ///   when the extent is `size_of::<B::Elem>()`,
+    /// - `B::Elem` has a correct unsafe `Equivalence` implementation, and
+    ///   receive buffers are exclusively borrowed for the whole exchange.
+    pub(crate) unsafe fn new(
+        buffer: B,
+        counts: &'a [Count],
+        displacements: &'a [Count],
+        datatype: &'a UserDatatype,
+    ) -> Self {
+        assert_partition_bounds(buffer.as_slice().len(), counts, displacements);
+        Self {
+            buffer,
+            counts,
+            displacements,
+            datatype,
+        }
+    }
 }
 
-impl_partitioned!(
-    CheckedPartition,
-    CheckedPartitionMut,
-    DatatypePartition,
-    DatatypePartitionMut,
-);
+impl<B, D> Partitioned for PartitionBase<'_, B, D> {
+    fn counts(&self) -> &[Count] {
+        self.counts
+    }
+
+    fn displs(&self) -> &[Count] {
+        self.displacements
+    }
+}
 
 // SAFETY: the initialized slice supplies its own pointer and remains shared
 // for this partition's lifetime; every segment was checked against its length.
 unsafe impl<T: Equivalence> Pointer for CheckedPartition<'_, T> {
     fn pointer(&self) -> *const c_void {
         <[T] as Pointer>::pointer(self.buffer)
-    }
-}
-
-// SAFETY: the datatype comes from the same T slice that supplies the pointer.
-// Correct Equivalence has rsmpi's slice layout contract, including array stride
-// and a typemap that does not read uninitialized padding.
-unsafe impl<T: Equivalence> AsDatatype for CheckedPartition<'_, T> {
-    type Out = <T as Equivalence>::Out;
-
-    fn as_datatype(&self) -> Self::Out {
-        <[T] as AsDatatype>::as_datatype(self.buffer)
-    }
-}
-
-impl<T: Equivalence> PartitionedBuffer for CheckedPartition<'_, T> {}
-
-pub(crate) struct CheckedPartitionMut<'a, T> {
-    buffer: &'a mut [T],
-    counts: &'a [Count],
-    displacements: &'a [Count],
-}
-
-impl<'a, T> CheckedPartitionMut<'a, T> {
-    pub(crate) fn new(
-        buffer: &'a mut [T],
-        counts: &'a [Count],
-        displacements: &'a [Count],
-    ) -> Self {
-        assert_partition_bounds(buffer.len(), counts, displacements);
-        Self {
-            buffer,
-            counts,
-            displacements,
-        }
     }
 }
 
@@ -123,62 +136,17 @@ unsafe impl<T: Equivalence> PointerMut for CheckedPartitionMut<'_, T> {
     }
 }
 
-// SAFETY: the datatype comes from the same exclusively borrowed T slice.
+// SAFETY: the datatype comes from the same T slice that supplies the pointer.
 // Correct Equivalence has rsmpi's slice layout contract, including array stride
 // and a typemap that does not read uninitialized padding.
-unsafe impl<T: Equivalence> AsDatatype for CheckedPartitionMut<'_, T> {
-    type Out = <T as Equivalence>::Out;
+unsafe impl<B: SliceBorrow> AsDatatype for PartitionBase<'_, B>
+where
+    B::Elem: Equivalence,
+{
+    type Out = <B::Elem as Equivalence>::Out;
 
     fn as_datatype(&self) -> Self::Out {
-        <[T] as AsDatatype>::as_datatype(self.buffer)
-    }
-}
-
-impl<T: Equivalence> PartitionedBufferMut for CheckedPartitionMut<'_, T> {}
-
-/// A checked send partition carrying an already validated payload datatype.
-///
-/// MPI interprets displacements in units of the datatype extent, so the
-/// adapter needs the datatype itself rather than only the buffer element type.
-/// It deliberately implements neither `Collection` nor `Buffer`: the total
-/// buffer length must not be converted to `mpi::Count`.
-pub(crate) struct DatatypePartition<'a, T> {
-    buffer: &'a [T],
-    counts: &'a [Count],
-    displacements: &'a [Count],
-    datatype: &'a UserDatatype,
-}
-
-impl<'a, T> DatatypePartition<'a, T> {
-    /// Builds a send partition over `buffer` using a validated `datatype`.
-    ///
-    /// # Safety
-    ///
-    /// `datatype` must be committed and describe exactly one `T`:
-    ///
-    /// - its extent equals `size_of::<T>()`,
-    /// - its true lower bound and true extent are nonnegative and lie within
-    ///   one `T`,
-    /// - a typemap touched by count `c` at displacement `d` stays inside the
-    ///   initialized prefix of `buffer`; every segment end was checked as
-    ///   `usize` against `buffer.len()`, so `d + c <= buffer.len()` suffices
-    ///   when the extent is `size_of::<T>()`.
-    ///
-    /// `T` must have a correct unsafe `Equivalence` implementation, so that
-    /// the typemap neither reads uninitialized padding nor misdescribes `T`.
-    pub(crate) unsafe fn new(
-        buffer: &'a [T],
-        counts: &'a [Count],
-        displacements: &'a [Count],
-        datatype: &'a UserDatatype,
-    ) -> Self {
-        assert_partition_bounds(buffer.len(), counts, displacements);
-        Self {
-            buffer,
-            counts,
-            displacements,
-            datatype,
-        }
+        <[B::Elem] as AsDatatype>::as_datatype(self.buffer.as_slice())
     }
 }
 
@@ -190,51 +158,6 @@ unsafe impl<T> Pointer for DatatypePartition<'_, T> {
     }
 }
 
-// SAFETY: the constructor requires `datatype` to describe exactly one `T` for
-// the same buffer, so the borrowed handle and pointer agree.
-unsafe impl<'a, T> AsDatatype for DatatypePartition<'a, T> {
-    type Out = DatatypeRef<'a>;
-
-    fn as_datatype(&self) -> Self::Out {
-        self.datatype.as_ref()
-    }
-}
-
-impl<T> PartitionedBuffer for DatatypePartition<'_, T> {}
-
-/// A checked receive partition carrying an already validated payload datatype.
-///
-/// See [`DatatypePartition`] for the datatype contract.
-pub(crate) struct DatatypePartitionMut<'a, T> {
-    buffer: &'a mut [T],
-    counts: &'a [Count],
-    displacements: &'a [Count],
-    datatype: &'a UserDatatype,
-}
-
-impl<'a, T> DatatypePartitionMut<'a, T> {
-    /// Builds a receive partition over `buffer` using a validated `datatype`.
-    ///
-    /// # Safety
-    ///
-    /// The requirements are those of [`DatatypePartition::new`], plus that
-    /// `buffer` is exclusively borrowed for the whole exchange.
-    pub(crate) unsafe fn new(
-        buffer: &'a mut [T],
-        counts: &'a [Count],
-        displacements: &'a [Count],
-        datatype: &'a UserDatatype,
-    ) -> Self {
-        assert_partition_bounds(buffer.len(), counts, displacements);
-        Self {
-            buffer,
-            counts,
-            displacements,
-            datatype,
-        }
-    }
-}
-
 // SAFETY: the initialized slice is exclusively borrowed for this partition's
 // lifetime; every segment was checked against its length.
 unsafe impl<T> PointerMut for DatatypePartitionMut<'_, T> {
@@ -243,9 +166,9 @@ unsafe impl<T> PointerMut for DatatypePartitionMut<'_, T> {
     }
 }
 
-// SAFETY: the constructor requires `datatype` to describe exactly one `T` for
-// the same buffer, so the borrowed handle and pointer agree.
-unsafe impl<'a, T> AsDatatype for DatatypePartitionMut<'a, T> {
+// SAFETY: the constructor requires `datatype` to describe exactly one element
+// for the same buffer, so the borrowed handle and pointer agree.
+unsafe impl<'a, B> AsDatatype for PartitionBase<'a, B, &'a UserDatatype> {
     type Out = DatatypeRef<'a>;
 
     fn as_datatype(&self) -> Self::Out {
@@ -253,7 +176,8 @@ unsafe impl<'a, T> AsDatatype for DatatypePartitionMut<'a, T> {
     }
 }
 
-impl<T> PartitionedBufferMut for DatatypePartitionMut<'_, T> {}
+impl<B, D> PartitionedBuffer for PartitionBase<'_, B, D> where Self: Pointer + AsDatatype {}
+impl<B, D> PartitionedBufferMut for PartitionBase<'_, B, D> where Self: PointerMut + AsDatatype {}
 
 #[cfg(test)]
 mod tests {

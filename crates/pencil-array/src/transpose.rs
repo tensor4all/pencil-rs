@@ -252,7 +252,6 @@ struct ValidatedExchangeKey {
     extra_count: usize,
     source_len: usize,
     destination_len: usize,
-    requirements: TransposeWorkspaceRequirements,
 }
 
 /// Per-peer counts, indexed by subcommunicator rank. Displacements are filled
@@ -328,12 +327,12 @@ pub struct TransposeWorkspaceRequirements {
 /// public transport wrappers own their communication protocol.
 #[derive(Debug)]
 pub(crate) struct TransposePlanCore<const N: usize, const M: usize> {
-    source: Arc<Pencil<N, M>>,
-    destination: Arc<Pencil<N, M>>,
-    changed_topology_axis: usize,
-    wire_perm: [usize; N],
-    peers: Vec<PeerMetadata<N>>,
-    self_peer_index: usize,
+    pub(crate) source: Arc<Pencil<N, M>>,
+    pub(crate) destination: Arc<Pencil<N, M>>,
+    pub(crate) changed_topology_axis: usize,
+    pub(crate) wire_perm: [usize; N],
+    pub(crate) peers: Vec<PeerMetadata<N>>,
+    pub(crate) self_peer_index: usize,
     // Sized for `peers` at construction. Each preflight moves the storage into
     // its `PreparedExchange`, which refills it and hands it back on drop, so
     // executions do not allocate and nothing stays locked while MPI runs user
@@ -371,10 +370,22 @@ impl Drop for PreparedExchange<'_> {
     }
 }
 
+impl<'a> AsRef<Self> for PreparedExchange<'a> {
+    fn as_ref(&self) -> &Self {
+        self
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PreparedInPlace<'a> {
     pub(crate) destination_index: usize,
     pub(crate) exchange: PreparedExchange<'a>,
+}
+
+impl<'a> AsRef<PreparedExchange<'a>> for PreparedInPlace<'a> {
+    fn as_ref(&self) -> &PreparedExchange<'a> {
+        &self.exchange
+    }
 }
 
 impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
@@ -393,11 +404,13 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         mode: CommunicationMode,
     ) -> Result<Self, TransposeError> {
         let communicator = source.topology().cartesian();
+        let changed_axis = single_changed_axis(&source, &destination);
+        let sentinel = changed_axis.map_or(INVALID_AXIS, |axis| axis as u64);
         let expected_len = plan_descriptor_len::<N, M>();
         let operation = mode.new_operation();
-        let descriptor_result = expected_len
-            .ok()
-            .and_then(|_| build_plan_descriptor(&source, &destination, operation).ok());
+        let descriptor_result = expected_len.ok().and_then(|len| {
+            build_plan_descriptor(len, &source, &destination, operation, sentinel).ok()
+        });
         let descriptor_len_word = expected_len.map_or(INVALID_AXIS, |len| len as u64);
         let header = [
             DESCRIPTOR_SCHEMA,
@@ -419,9 +432,16 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
             return Err(TransposeError::CollectiveDescriptorMismatch);
         }
 
+        let layout = if !source.same_topology(&destination) {
+            Err(TransposeError::IncompatibleTopology)
+        } else if source.global_shape() != destination.global_shape() {
+            Err(TransposeError::IncompatibleGlobalShape)
+        } else {
+            changed_axis.ok_or(TransposeError::UnsupportedDecompositionChange)
+        };
         let changed_topology_axis = agree_preflight(
             communicator,
-            validate_plan_layout(&source, &destination),
+            layout,
             TransposeError::CollectivePreconditionFailed,
         )?;
         let (peers, self_peer_index, counts) = agree_preflight(
@@ -451,30 +471,6 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
             descriptor,
             mode,
         })
-    }
-
-    pub(crate) fn source(&self) -> &Arc<Pencil<N, M>> {
-        &self.source
-    }
-
-    pub(crate) fn destination(&self) -> &Arc<Pencil<N, M>> {
-        &self.destination
-    }
-
-    pub(crate) fn peers(&self) -> &[PeerMetadata<N>] {
-        &self.peers
-    }
-
-    pub(crate) fn wire_perm(&self) -> &[usize; N] {
-        &self.wire_perm
-    }
-
-    pub(crate) fn self_peer(&self) -> &PeerMetadata<N> {
-        &self.peers[self.self_peer_index]
-    }
-
-    pub(crate) fn changed_topology_axis(&self) -> usize {
-        self.changed_topology_axis
     }
 
     pub(crate) fn request_counts(&self, prepared: &PreparedExchange<'_>) -> (usize, usize) {
@@ -535,27 +531,23 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         workspace: &TransposeWorkspace<T>,
     ) -> Result<PreparedExchange<'_>, TransposeError> {
         let extra_count = extra_shape.element_count();
+        let key = ValidatedExchangeKey {
+            extra_count,
+            source_len,
+            destination_len,
+        };
         let counts = take(&mut *self.counts.lock().unwrap_or_else(PoisonError::into_inner));
-        if let Some(cached) = counts.validated
-            && cached.extra_count == extra_count
-            && cached.source_len == source_len
-            && cached.destination_len == destination_len
-        {
+        if counts.validated == Some(key) {
+            let requirements = TransposeWorkspaceRequirements {
+                send_len: source_len,
+                receive_len: destination_len,
+            };
             let prepared = PreparedExchange {
-                requirements: cached.requirements,
+                requirements,
                 counts,
                 home: &self.counts,
             };
-            if workspace.send_buffer.len() < cached.requirements.send_len
-                || workspace.receive_buffer.len() < cached.requirements.receive_len
-            {
-                return Err(TransposeError::WorkspaceTooSmall {
-                    send_required: cached.requirements.send_len,
-                    send_len: workspace.send_buffer.len(),
-                    receive_required: cached.requirements.receive_len,
-                    receive_len: workspace.receive_buffer.len(),
-                });
-            }
+            ensure_workspace(requirements, workspace)?;
             return Ok(prepared);
         }
 
@@ -569,22 +561,14 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
             home: &self.counts,
         };
         let requirements = self.workspace_requirements(extra_shape)?;
-        if workspace.send_buffer.len() < requirements.send_len
-            || workspace.receive_buffer.len() < requirements.receive_len
-        {
-            return Err(TransposeError::WorkspaceTooSmall {
-                send_required: requirements.send_len,
-                send_len: workspace.send_buffer.len(),
-                receive_required: requirements.receive_len,
-                receive_len: workspace.receive_buffer.len(),
-            });
-        }
+        ensure_workspace(requirements, workspace)?;
         prepared.requirements = requirements;
         prepare_exchange_counts(
             &self.peers,
             extra_count,
             self.source.topology().process_grid()[self.changed_topology_axis],
             self.mode,
+            Some(requirements),
             &mut prepared.counts,
         )?;
         if requirements.send_len != source_len || requirements.receive_len != destination_len {
@@ -594,65 +578,63 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
             (prepared.counts.send_counts.as_slice(), source_len),
             (prepared.counts.receive_counts.as_slice(), destination_len),
         ] {
-            let total = counts.iter().try_fold(0usize, |total, &count| {
-                let count =
-                    usize::try_from(count).map_err(|_| TransposeError::PreparationFailed)?;
-                total
-                    .checked_add(count)
-                    .ok_or(TransposeError::PreparationFailed)
-            })?;
-            if total != expected_len {
+            let total = counts
+                .iter()
+                .try_fold(0usize, |acc, &c| usize::try_from(c).ok()?.checked_add(acc));
+            if total != Some(expected_len) {
                 return Err(TransposeError::PreparationFailed);
             }
         }
 
+        let check_offsets = |pencil: &Pencil<N, M>, len, region| {
+            validate_region_offsets(
+                pencil.local_ranges(),
+                &pencil.local_shape_memory(),
+                pencil.permutation(),
+                pencil.local_len(),
+                len,
+                region,
+                extra_count,
+            )
+        };
         for peer in &self.peers {
-            let send_len = region_spatial_len(&peer.send_region)?;
-            let receive_len = region_spatial_len(&peer.receive_region)?;
-            if send_len != peer.send_spatial_len || receive_len != peer.receive_spatial_len {
+            if region_spatial_len(&peer.send_region)? != peer.send_spatial_len
+                || region_spatial_len(&peer.receive_region)? != peer.receive_spatial_len
+            {
                 return Err(TransposeError::PreparationFailed);
             }
-            validate_region_offsets(
-                self.source.local_ranges(),
-                &self.source.local_shape_memory(),
-                self.source.permutation(),
-                self.source.local_len(),
-                source_len,
-                &peer.send_region,
-                extra_count,
-            )?;
-            validate_region_offsets(
-                self.destination.local_ranges(),
-                &self.destination.local_shape_memory(),
-                self.destination.permutation(),
-                self.destination.local_len(),
-                destination_len,
-                &peer.receive_region,
-                extra_count,
-            )?;
+            check_offsets(&self.source, source_len, &peer.send_region)?;
+            check_offsets(&self.destination, destination_len, &peer.receive_region)?;
         }
         if self.mode == CommunicationMode::AllToAllv {
-            let self_rank = usize::try_from(self.self_peer().peer_rank)
+            let self_rank = usize::try_from(self.peers[self.self_peer_index].peer_rank)
                 .map_err(|_| TransposeError::PreparationFailed)?;
             if self_rank >= prepared.counts.send_counts.len()
                 || self_rank >= prepared.counts.receive_counts.len()
             {
                 return Err(TransposeError::PreparationFailed);
             }
-            // Self-peer data is copied locally (`copy_self_region` for views,
-            // or unpacked directly from `send_buffer` for in-place) rather than
-            // round-tripped through `MPI_Alltoallv`.
             prepared.counts.send_counts[self_rank] = 0;
             prepared.counts.receive_counts[self_rank] = 0;
         }
-        prepared.counts.validated = Some(ValidatedExchangeKey {
-            extra_count,
-            source_len,
-            destination_len,
-            requirements,
-        });
+        prepared.counts.validated = Some(key);
         Ok(prepared)
     }
+}
+
+fn ensure_workspace<T>(
+    req: TransposeWorkspaceRequirements,
+    ws: &TransposeWorkspace<T>,
+) -> Result<(), TransposeError> {
+    if ws.send_buffer.len() < req.send_len || ws.receive_buffer.len() < req.receive_len {
+        return Err(TransposeError::WorkspaceTooSmall {
+            send_required: req.send_len,
+            send_len: ws.send_buffer.len(),
+            receive_required: req.receive_len,
+            receive_len: ws.receive_buffer.len(),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn prepare_in_place<'p, T, const N: usize, const M: usize>(
@@ -747,19 +729,6 @@ fn single_changed_axis<const N: usize, const M: usize>(
         unreachable!("both decompositions have M axes")
     };
     changed
-}
-
-fn validate_plan_layout<const N: usize, const M: usize>(
-    source: &Pencil<N, M>,
-    destination: &Pencil<N, M>,
-) -> Result<usize, TransposeError> {
-    if !source.same_topology(destination) {
-        return Err(TransposeError::IncompatibleTopology);
-    }
-    if source.global_shape() != destination.global_shape() {
-        return Err(TransposeError::IncompatibleGlobalShape);
-    }
-    single_changed_axis(source, destination).ok_or(TransposeError::UnsupportedDecompositionChange)
 }
 
 fn build_peer_metadata<const N: usize, const M: usize>(
@@ -900,9 +869,13 @@ fn prepare_exchange_counts<const N: usize>(
     batch: usize,
     coordinate_extent: usize,
     mode: CommunicationMode,
+    requirements: Option<TransposeWorkspaceRequirements>,
     counts: &mut ExchangeCounts,
 ) -> Result<(), TransposeError> {
-    let requirements = workspace_requirements_for_peers(peers, batch, mode)?;
+    let requirements = match requirements {
+        Some(req) => req,
+        None => workspace_requirements_for_peers(peers, batch, mode)?,
+    };
     let peer_count = peers.len();
     counts.reset(peer_count, mode)?;
     let ExchangeCounts {
@@ -924,10 +897,6 @@ fn prepare_exchange_counts<const N: usize>(
 
         send_counts[index] =
             checked_partition_count(send_count, send_displacement, requirements.send_len, mode)?;
-        if mode == CommunicationMode::AllToAllv {
-            send_displacements[index] =
-                Count::try_from(send_displacement).map_err(|_| TransposeError::CountOverflow)?;
-        }
         receive_counts[index] = checked_partition_count(
             receive_count,
             receive_displacement,
@@ -935,6 +904,8 @@ fn prepare_exchange_counts<const N: usize>(
             mode,
         )?;
         if mode == CommunicationMode::AllToAllv {
+            send_displacements[index] =
+                Count::try_from(send_displacement).map_err(|_| TransposeError::CountOverflow)?;
             receive_displacements[index] =
                 Count::try_from(receive_displacement).map_err(|_| TransposeError::CountOverflow)?;
         }
@@ -942,20 +913,21 @@ fn prepare_exchange_counts<const N: usize>(
     Ok(())
 }
 
+fn finish_mpi_count(res: Result<usize, TransposeKernelError>) -> Result<Count, TransposeError> {
+    Count::try_from(res.map_err(kernel_error)?).map_err(|_| TransposeError::CountOverflow)
+}
+
 fn checked_count(
     count: usize,
     displacement: usize,
     mode: CommunicationMode,
 ) -> Result<Count, TransposeError> {
-    let count = transpose_kernel::checked_mpi_count(
+    finish_mpi_count(transpose_kernel::checked_mpi_count(
         count,
         displacement,
         mode == CommunicationMode::AllToAllv,
         Count::MAX as usize,
-    )
-    .map_err(kernel_error)?;
-    // The kernel bounded `count` by `Count::MAX`.
-    Ok(count as Count)
+    ))
 }
 
 fn checked_partition_count(
@@ -964,16 +936,13 @@ fn checked_partition_count(
     total: usize,
     mode: CommunicationMode,
 ) -> Result<Count, TransposeError> {
-    let count = transpose_kernel::checked_partition_count(
+    finish_mpi_count(transpose_kernel::checked_partition_count(
         count,
         displacement,
         total,
         mode == CommunicationMode::AllToAllv,
         Count::MAX as usize,
-    )
-    .map_err(kernel_error)?;
-    // The kernel bounded `count` by `Count::MAX`.
-    Ok(count as Count)
+    ))
 }
 
 fn zero_fill(values: &mut Vec<Count>, len: usize) -> Result<(), TransposeError> {
@@ -1503,10 +1472,10 @@ pub(crate) fn pack_source<T: Copy, const N: usize, const M: usize>(
     extra_count: usize,
 ) {
     pack_source_regions_skipping(
-        plan.peers(),
+        &plan.peers,
         skip_peer_coordinate,
-        &LocalLayout::new(plan.source()),
-        plan.wire_perm(),
+        &LocalLayout::new(&plan.source),
+        &plan.wire_perm,
         source_storage,
         send_buffer,
         send_len,
@@ -1563,10 +1532,10 @@ pub(crate) fn unpack_destination<T: Copy, const N: usize, const M: usize>(
     extra_count: usize,
 ) {
     unpack_destination_regions_skipping(
-        plan.peers(),
+        &plan.peers,
         skip_peer_coordinate,
-        &LocalLayout::new(plan.destination()),
-        plan.wire_perm(),
+        &LocalLayout::new(&plan.destination),
+        &plan.wire_perm,
         destination_storage,
         receive_buffer,
         extra_count,
@@ -1580,13 +1549,13 @@ pub(crate) fn unpack_in_place<T: Copy, const N: usize, const M: usize>(
     receive: &[T],
     extra_count: usize,
 ) {
-    let packed_self = Some((plan.self_peer().peer_coordinate, send));
+    let packed_self = Some((plan.peers[plan.self_peer_index].peer_coordinate, send));
     transfer_region_regions::<T, N, false>(
-        plan.peers(),
+        &plan.peers,
         None,
         packed_self,
-        &LocalLayout::new(plan.destination()),
-        plan.wire_perm(),
+        &LocalLayout::new(&plan.destination),
+        &plan.wire_perm,
         extra_count,
         receive,
         destination,
@@ -1731,66 +1700,37 @@ pub(crate) fn copy_self_region<T: Copy, const N: usize, const M: usize>(
 }
 
 fn plan_descriptor_len<const N: usize, const M: usize>() -> Result<usize, ()> {
-    match transpose_kernel::plan_descriptor_len(N, M) {
-        Ok(len) => Ok(len),
-        Err(TransposeKernelError::CountOverflow) => Err(()),
-        Err(_) => unreachable!("the descriptor length reports only count overflow"),
-    }
+    transpose_kernel::plan_descriptor_len(N, M).map_err(|_| ())
 }
 
 fn build_plan_descriptor<const N: usize, const M: usize>(
+    len: usize,
     source: &Pencil<N, M>,
     destination: &Pencil<N, M>,
     operation: u64,
+    sentinel: u64,
 ) -> Result<Vec<u64>, ()> {
-    let len = plan_descriptor_len::<N, M>()?;
-    let mut descriptor = Vec::new();
-    descriptor.try_reserve_exact(len).map_err(|_| ())?;
-    descriptor.push(DESCRIPTOR_SCHEMA);
-    descriptor.push(LAYOUT_COLUMN_MAJOR);
-    descriptor.push(operation);
-    descriptor.push(N as u64);
-    descriptor.push(M as u64);
-    descriptor.push(changed_axis_sentinel(source, destination));
-    append_usizes(&mut descriptor, source.topology().process_grid());
-    append_usizes(&mut descriptor, destination.topology().process_grid());
-    append_pencil_values(&mut descriptor, source);
-    append_pencil_values(&mut descriptor, destination);
-    if descriptor.len() != len {
-        return Err(());
+    let mut out = crate::checked::try_reserve_vec(len, |_| ())?;
+    out.extend([
+        DESCRIPTOR_SCHEMA,
+        LAYOUT_COLUMN_MAJOR,
+        operation,
+        N as u64,
+        M as u64,
+        sentinel,
+    ]);
+    for grid in [
+        source.topology().process_grid(),
+        destination.topology().process_grid(),
+    ] {
+        out.extend(grid.iter().map(|&v| v as u64));
     }
-    Ok(descriptor)
-}
-
-fn append_pencil_values<const N: usize, const M: usize>(
-    descriptor: &mut Vec<u64>,
-    pencil: &Pencil<N, M>,
-) {
-    append_usizes(descriptor, pencil.global_shape());
-    descriptor.extend(
-        pencil
-            .decomposition()
-            .iter()
-            .map(|axis| axis.index() as u64),
-    );
-    descriptor.extend(
-        pencil
-            .permutation()
-            .axes()
-            .iter()
-            .map(|axis| axis.index() as u64),
-    );
-}
-
-fn changed_axis_sentinel<const N: usize, const M: usize>(
-    source: &Pencil<N, M>,
-    destination: &Pencil<N, M>,
-) -> u64 {
-    single_changed_axis(source, destination).map_or(INVALID_AXIS, |axis| axis as u64)
-}
-
-fn append_usizes(descriptor: &mut Vec<u64>, values: &[usize]) {
-    descriptor.extend(values.iter().copied().map(|value| value as u64));
+    for p in [source, destination] {
+        out.extend(p.global_shape().iter().map(|&v| v as u64));
+        out.extend(p.decomposition().iter().map(|a| a.index() as u64));
+        out.extend(p.permutation().axes().iter().map(|a| a.index() as u64));
+    }
+    (out.len() == len).then_some(out).ok_or(())
 }
 
 /// Agrees the execution descriptor and local preflight result via the shared
@@ -1844,26 +1784,12 @@ pub(crate) fn checked_execute_words<
 ) -> Result<(usize, impl Iterator<Item = u64> + 'a), TransposeError> {
     let descriptor =
         execute_descriptor::<T, N, M>(plan, source_extra_shape, destination_extra_shape, operation);
-    let len = execute_descriptor_len::<T, N, M>(plan, source_extra_shape, destination_extra_shape);
-    debug_assert_eq!(len, descriptor.clone().count());
+    let len = descriptor.clone().count();
     let header = [DESCRIPTOR_SCHEMA, operation, N as u64, M as u64, len as u64];
     if !agree_header(communicator, header) {
         return Err(TransposeError::CollectiveDescriptorMismatch);
     }
     Ok((len, descriptor))
-}
-
-fn execute_descriptor_len<T: Equivalence, const N: usize, const M: usize>(
-    plan: &TransposePlanCore<N, M>,
-    source_extra_shape: &ExtraShape,
-    destination_extra_shape: &ExtraShape,
-) -> usize {
-    4 + plan.descriptor.len()
-        + (1 + source_extra_shape.dimensions().len())
-        + (1 + destination_extra_shape.dimensions().len())
-        + 2
-        + (1 + type_name::<T>().len().div_ceil(8))
-        + (1 + type_name::<<T as Equivalence>::Out>().len().div_ceil(8))
 }
 
 /// The execution descriptor words, generated without allocating.
