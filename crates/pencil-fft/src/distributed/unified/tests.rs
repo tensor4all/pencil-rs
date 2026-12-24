@@ -151,10 +151,7 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
             } else {
                 options.clone().norm(FftNorm::Ortho)
             };
-            assert!(matches!(
-                new_plan(&topology, &differing_norm),
-                Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch))
-            ));
+            assert_descriptor_mismatch(new_plan(&topology, &differing_norm));
         }
         // The plan's private engine retains without a cap, so pooled scratch
         // above the backend's 100 MiB default is never dropped on release.
@@ -166,18 +163,14 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
             "the plan engine's retention cap stays unlimited"
         );
 
-        let source = PencilArray::from_elem(
-            plan.input_pencil().clone(),
-            extra.clone(),
+        let zero = Complex::new(0.0, 0.0);
+        let source = elem_array(
+            plan.input_pencil(),
+            &extra,
             Complex::new(1.0, 0.0),
-        )
-        .expect("source");
-        let mut destination = PencilArray::from_elem(
-            plan.output_pencil().clone(),
-            extra.clone(),
-            Complex::new(0.0, 0.0),
-        )
-        .expect("destination");
+            "source",
+        );
+        let mut destination = elem_array(plan.output_pencil(), &extra, zero, "destination");
         let mut workspace = plan.allocate_workspace().expect("workspace");
 
         // Mismatched run options are agreed before any payload, so the call
@@ -191,10 +184,12 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
                 } else {
                     MpiFftRunOptions { timing, overlap }
                 };
-                match plan.forward_into(&source, &mut destination, &mut workspace, &differing) {
-                    Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch)) => {}
-                    other => panic!("unexpected mismatched-run-option result: {other:?}"),
-                }
+                assert_descriptor_mismatch(plan.forward_into(
+                    &source,
+                    &mut destination,
+                    &mut workspace,
+                    &differing,
+                ));
                 assert_eq!(destination.as_slice(), original);
             }
         }
@@ -209,32 +204,20 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         inject_stage_and_expect(rank, "injected in-place forward", || {
             plan.forward_in_place(&mut carrier, &mut workspace, &run)
         });
-        assert!(
-            carrier.view().is_err(),
-            "the carrier is poisoned on every rank"
-        );
+        assert_carrier_poisoned(&carrier);
         assert!(matches!(
             plan.forward_in_place(&mut carrier, &mut workspace, &run),
             Err(MpiFftError::InvalidCarrierState)
         ));
 
-        inject_stage_and_expect(rank, "injected out-of-place forward", || {
+        inject_and_recover(rank, "injected out-of-place forward", || {
             plan.forward_into(&source, &mut destination, &mut workspace, &run)
         });
-        plan.forward_into(&source, &mut destination, &mut workspace, &run)
-            .expect("a failed run leaves the plan and workspace usable");
 
-        let mut restored = PencilArray::from_elem(
-            plan.input_pencil().clone(),
-            extra.clone(),
-            Complex::new(0.0, 0.0),
-        )
-        .expect("restored");
-        inject_stage_and_expect(rank, "injected out-of-place inverse", || {
+        let mut restored = elem_array(plan.input_pencil(), &extra, zero, "restored");
+        inject_and_recover(rank, "injected out-of-place inverse", || {
             plan.inverse_into(&destination, &mut restored, &mut workspace, &run)
         });
-        plan.inverse_into(&destination, &mut restored, &mut workspace, &run)
-            .expect("a failed inverse leaves the plan and workspace usable");
 
         let mut reversed = plan.allocate_in_place().expect("carrier");
         plan.forward_in_place(&mut reversed, &mut workspace, &run)
@@ -242,10 +225,7 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         inject_stage_and_expect(rank, "injected in-place inverse", || {
             plan.inverse_in_place(&mut reversed, &mut workspace, &run)
         });
-        assert!(
-            reversed.view().is_err(),
-            "the carrier is poisoned on every rank"
-        );
+        assert_carrier_poisoned(&reversed);
 
         // An in-place workspace has no intermediate, so an out-of-place call is
         // rejected on every rank before any payload moves.
@@ -332,18 +312,18 @@ fn overlap_runs_the_next_stage_inside_the_transport(
     // would be writing.
     let alltoallv =
         plan_of(two_axis, Vec::new(), DistributedLayout::default()).expect("collective plan");
-    let source = PencilArray::from_elem(
-        alltoallv.input_pencil().clone(),
-        extra.clone(),
+    let source = elem_array(
+        alltoallv.input_pencil(),
+        &extra,
         Complex::new(1.5, -2.5),
-    )
-    .expect("source");
-    let mut destination = PencilArray::from_elem(
-        alltoallv.output_pencil().clone(),
-        extra.clone(),
+        "source",
+    );
+    let mut destination = elem_array(
+        alltoallv.output_pencil(),
+        &extra,
         Complex::new(9.0, 9.0),
-    )
-    .expect("destination");
+        "destination",
+    );
     let untouched = destination.as_slice().to_vec();
     let mut workspace = alltoallv.allocate_workspace().expect("workspace");
     match alltoallv.forward_into(&source, &mut destination, &mut workspace, &run) {
@@ -380,16 +360,10 @@ fn overlap_runs_the_next_stage_inside_the_transport(
     // failure, and the transition still commits its layout on every rank, so the
     // next overlapped run works instead of failing the transport preflight.
     let one = plan_of(one_axis, vec![1], point_to_point).expect("point-to-point plan");
-    let source = PencilArray::from_elem(
-        one.input_pencil().clone(),
-        extra.clone(),
-        Complex::new(0.5, 1.5),
-    )
-    .expect("source");
+    let source = elem_array(one.input_pencil(), &extra, Complex::new(0.5, 1.5), "source");
     let original = source.as_slice().to_vec();
     let zero = Complex::new(0.0, 0.0);
-    let mut expected =
-        PencilArray::from_elem(one.output_pencil().clone(), extra.clone(), zero).expect("expected");
+    let mut expected = elem_array(one.output_pencil(), &extra, zero, "expected");
     let mut workspace = one.allocate_workspace().expect("workspace");
     let plain = MpiFftRunOptions {
         timing: true,
@@ -403,13 +377,11 @@ fn overlap_runs_the_next_stage_inside_the_transport(
         .forward_into(&source, &mut expected, &mut workspace, &plain)
         .expect("the plan runs without overlap");
     let plain_timing = report.timing.expect("the plain run is timed");
-    let mut failed =
-        PencilArray::from_elem(one.output_pencil().clone(), extra.clone(), zero).expect("failed");
+    let mut failed = elem_array(one.output_pencil(), &extra, zero, "failed");
     inject_stage_and_expect(rank, "overlapped stage failure", || {
         one.forward_into(&source, &mut failed, &mut workspace, &timed_overlap)
     });
-    let mut overlapped = PencilArray::from_elem(one.output_pencil().clone(), extra.clone(), zero)
-        .expect("overlapped");
+    let mut overlapped = elem_array(one.output_pencil(), &extra, zero, "overlapped");
     let report = one
         .forward_into(&source, &mut overlapped, &mut workspace, &timed_overlap)
         .expect("a failed overlapped run leaves the plan and workspace usable");
@@ -450,9 +422,7 @@ fn overlap_runs_the_next_stage_inside_the_transport(
     // peer returns the typed peer error instead of entering the next collective.
     if ranks > 1 {
         let mut workspace = one.allocate_workspace().expect("workspace");
-        let mut panicking =
-            PencilArray::from_elem(one.output_pencil().clone(), extra.clone(), zero)
-                .expect("panicking destination");
+        let mut panicking = elem_array(one.output_pencil(), &extra, zero, "panicking destination");
         if rank == 0 {
             inject_overlap_panic();
         }
@@ -472,8 +442,7 @@ fn overlap_runs_the_next_stage_inside_the_transport(
         // transition left no unfinished request behind.
         let fresh = plan_of(one_axis, vec![1], point_to_point).expect("fresh plan");
         let mut workspace = fresh.allocate_workspace().expect("fresh workspace");
-        let mut again = PencilArray::from_elem(fresh.output_pencil().clone(), extra.clone(), zero)
-            .expect("fresh destination");
+        let mut again = elem_array(fresh.output_pencil(), &extra, zero, "fresh destination");
         fresh
             .forward_into(&source, &mut again, &mut workspace, &run)
             .expect("a fresh overlapped plan runs after the panic");
@@ -503,34 +472,30 @@ fn collections_are_indexed(topology: &Arc<MpiTopology<1>>, rank: i32, ranks: usi
     .expect("point-to-point plan");
     let run = MpiFftRunOptions::default();
     let mut workspace = plan.allocate_workspace().expect("workspace");
+    let zero = Complex::new(0.0, 0.0);
     let sources = (0..MEMBERS)
         .map(|member| {
-            PencilArray::from_elem(
-                plan.input_pencil().clone(),
-                extra.clone(),
+            elem_array(
+                plan.input_pencil(),
+                &extra,
                 Complex::new(member as f64 + 1.0, 0.0),
+                "source",
             )
-            .expect("source")
         })
         .collect::<Vec<_>>();
     let mut destinations = (0..MEMBERS)
-        .map(|_| {
-            PencilArray::from_elem(
-                plan.output_pencil().clone(),
-                extra.clone(),
-                Complex::new(0.0, 0.0),
-            )
-            .expect("destination")
-        })
+        .map(|_| elem_array(plan.output_pencil(), &extra, zero, "destination"))
         .collect::<Vec<_>>();
 
     // Rank 0 enters the single call while its peers enter the collection. The
     // distinct operation word rejects the mixed call instead of half running it.
     if ranks > 1 {
         if rank == 0 {
-            assert!(matches!(
-                plan.forward_into(&sources[0], &mut destinations[0], &mut workspace, &run),
-                Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch))
+            assert_descriptor_mismatch(plan.forward_into(
+                &sources[0],
+                &mut destinations[0],
+                &mut workspace,
+                &run,
             ));
         } else {
             assert!(matches!(
@@ -540,10 +505,7 @@ fn collections_are_indexed(topology: &Arc<MpiTopology<1>>, rank: i32, ranks: usi
         }
         for destination in &destinations {
             assert!(
-                destination
-                    .as_slice()
-                    .iter()
-                    .all(|value| value == &Complex::new(0.0, 0.0)),
+                destination.as_slice().iter().all(|value| value == &zero),
                 "a rejected mixed call writes nothing"
             );
         }
@@ -551,18 +513,13 @@ fn collections_are_indexed(topology: &Arc<MpiTopology<1>>, rank: i32, ranks: usi
 
     // Only rank 0 rejects the second member's extra shape. Both sides report
     // the same index, and the arrays stay untouched.
-    let rejected = PencilArray::from_elem(
-        plan.output_pencil().clone(),
-        ExtraShape::new(vec![3]).expect("extra"),
+    let rejected = elem_array(
+        plan.output_pencil(),
+        &ExtraShape::new(vec![3]).expect("extra"),
         Complex::new(7.0, 0.0),
-    )
-    .expect("rejected member");
-    let member = PencilArray::from_elem(
-        plan.output_pencil().clone(),
-        extra.clone(),
-        Complex::new(0.0, 0.0),
-    )
-    .expect("member");
+        "rejected member",
+    );
+    let member = elem_array(plan.output_pencil(), &extra, zero, "member");
     let good = if rank == 0 {
         std::mem::replace(&mut destinations[1], rejected)
     } else {
@@ -585,22 +542,15 @@ fn collections_are_indexed(topology: &Arc<MpiTopology<1>>, rank: i32, ranks: usi
 
     // The in-place collection commits the members before the injected failure,
     // poisons the failing one, and leaves the later one untouched.
-    let mut carriers = (0..MEMBERS)
-        .map(|_| plan.allocate_in_place().expect("carrier"))
-        .collect::<Vec<_>>();
-    for (member, carrier) in carriers.iter_mut().enumerate() {
-        let mut view = carrier.view_mut().expect("input view");
-        for value in view.as_mut_slice().iter_mut() {
-            *value = Complex::new(member as f64 + 1.0, 0.0);
-        }
-    }
-    let mut reference = plan.allocate_in_place().expect("carrier");
-    {
-        let mut view = reference.view_mut().expect("input view");
-        for value in view.as_mut_slice().iter_mut() {
-            *value = Complex::new(1.0, 0.0);
-        }
-    }
+    let fill_carrier = |val: Complex<f64>| {
+        let mut c = plan.allocate_in_place().expect("carrier");
+        c.view_mut().expect("input view").as_mut_slice().fill(val);
+        c
+    };
+    let mut carriers: Vec<_> = (0..MEMBERS)
+        .map(|m| fill_carrier(Complex::new(m as f64 + 1.0, 0.0)))
+        .collect();
+    let mut reference = fill_carrier(Complex::new(1.0, 0.0));
     let mut in_place_workspace = plan.allocate_in_place_workspace().expect("workspace");
     plan.forward_in_place(&mut reference, &mut in_place_workspace, &run)
         .expect("single reference run");
@@ -619,10 +569,7 @@ fn collections_are_indexed(topology: &Arc<MpiTopology<1>>, rank: i32, ranks: usi
         reference.view().expect("reference view").as_slice(),
         "the member before the failure is committed"
     );
-    assert!(
-        carriers[1].view().is_err(),
-        "the failing member stays poisoned on every rank"
-    );
+    assert_carrier_poisoned(&carriers[1]);
     assert_eq!(
         carriers[2].view().expect("untouched view").as_slice(),
         last_before.as_slice(),
@@ -672,19 +619,39 @@ fn real_same_failures_are_agreed(topology: &Arc<MpiTopology<1>>, rank: i32) {
         inject_stage_and_expect(rank, "real-same stage", || {
             plan.forward_in_place(&mut carrier, &mut ws, &run)
         });
-        assert!(matches!(
-            carrier.view(),
-            Err(MpiFftError::InvalidCarrierState)
-        ));
+        assert_carrier_poisoned(&carrier);
         let mut fresh = plan.allocate_in_place().unwrap();
         plan.forward_in_place(&mut fresh, &mut ws, &run).unwrap();
         inject_stage_and_expect(rank, "real-same inverse", || {
             plan.inverse_in_place(&mut fresh, &mut ws, &run)
         });
-        assert!(matches!(
-            fresh.view(),
-            Err(MpiFftError::InvalidCarrierState)
-        ));
+        assert_carrier_poisoned(&fresh);
+    }
+}
+
+fn elem_array<T: Clone, const N: usize, const M: usize>(
+    pencil: &Arc<Pencil<N, M>>,
+    extra: &ExtraShape,
+    value: T,
+    label: &str,
+) -> PencilArray<T, N, M> {
+    PencilArray::from_elem(Arc::clone(pencil), extra.clone(), value).expect(label)
+}
+
+fn assert_carrier_poisoned<T, const N: usize, const M: usize>(
+    carrier: &MpiFftInPlaceArray<T, N, M>,
+) {
+    assert!(
+        matches!(carrier.view(), Err(MpiFftError::InvalidCarrierState)),
+        "the carrier is poisoned on every rank"
+    );
+}
+
+fn assert_descriptor_mismatch<T>(result: Result<T, MpiFftError>) {
+    match result {
+        Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch)) => {}
+        Err(error) => panic!("expected descriptor mismatch, got Err({error:?})"),
+        Ok(_) => panic!("expected descriptor mismatch, got Ok"),
     }
 }
 
@@ -697,6 +664,15 @@ fn inject_stage_and_expect<T: std::fmt::Debug>(
         inject_stage_failure();
     }
     expect_rank_zero_failure(op(), rank, case);
+}
+
+fn inject_and_recover<T: std::fmt::Debug>(
+    rank: i32,
+    case: &str,
+    mut op: impl FnMut() -> Result<T, MpiFftError>,
+) {
+    inject_stage_and_expect(rank, case, &mut op);
+    op().unwrap_or_else(|e| panic!("a failed {case} leaves the plan usable: {e:?}"));
 }
 
 /// Asserts the agreed outcome of a failure injected on rank 0 alone.
@@ -757,76 +733,60 @@ fn real_local_failures_are_agreed(topology: &Arc<MpiTopology<1>>, rank: i32) {
         .axes(vec![2])
         .shape(Some(vec![2 * ranks]));
 
-    for options in [FftnOptions::default(), full.clone()] {
+    let check_prep = |case: &str, op: &dyn Fn() -> Result<(), MpiFftError>| {
         if rank == 0 {
             inject_prepare_failure();
         }
-        if options.shape.is_none() {
-            expect_rank_zero_failure(r2c(&options).map(|_| ()), rank, "R2C preparation");
-        } else {
-            expect_rank_zero_failure(c2r(&options).map(|_| ()), rank, "C2R preparation");
-        }
-    }
+        expect_rank_zero_failure(op(), rank, case);
+    };
+    check_prep("R2C preparation", &|| {
+        r2c(&FftnOptions::default()).map(|_| ())
+    });
+    check_prep("C2R preparation", &|| c2r(&full).map(|_| ()));
+
+    let assert_ones = |arr: &PencilArray<f64, 3, 1>| {
+        assert!(arr.as_slice().iter().all(|v| (v - 1.0).abs() < 1e-12));
+    };
+    let zero = Complex::new(0.0, 0.0);
 
     let plan = r2c(&FftnOptions::default()).expect("R2C plan");
     let mut workspace = plan.allocate_workspace().expect("workspace");
-    let source =
-        PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), 1.0).expect("source");
-    let mut spectrum = PencilArray::from_elem(
-        plan.output_pencil().clone(),
-        extra.clone(),
-        Complex::new(0.0, 0.0),
-    )
-    .expect("spectrum");
-    let mut restored =
-        PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), 0.0).expect("restored");
+    let source = elem_array(plan.input_pencil(), &extra, 1.0, "source");
+    let mut spectrum = elem_array(plan.output_pencil(), &extra, zero, "spectrum");
+    let mut restored = elem_array(plan.input_pencil(), &extra, 0.0, "restored");
+    let nan = elem_array(
+        plan.output_pencil(),
+        &extra,
+        Complex::new(f64::NAN, 0.0),
+        "NaN spectrum",
+    );
     for _ in 0..2 {
-        inject_stage_and_expect(rank, "R2C forward", || {
+        inject_and_recover(rank, "R2C forward", || {
             plan.forward_into(&source, &mut spectrum, &mut workspace, &run)
         });
-        plan.forward_into(&source, &mut spectrum, &mut workspace, &run)
-            .expect("a failed R2C forward leaves the plan usable");
-        let nan = PencilArray::from_elem(
-            plan.output_pencil().clone(),
-            extra.clone(),
-            Complex::new(f64::NAN, 0.0),
-        )
-        .expect("NaN spectrum");
         assert!(matches!(
             plan.inverse_into(&nan, &mut restored, &mut workspace, &run),
             Err(MpiFftError::InvalidSpectrum)
         ));
-        inject_stage_and_expect(rank, "R2C inverse", || {
+        inject_and_recover(rank, "R2C inverse", || {
             plan.inverse_into(&spectrum, &mut restored, &mut workspace, &run)
         });
-        plan.inverse_into(&spectrum, &mut restored, &mut workspace, &run)
-            .expect("a failed R2C inverse leaves the plan usable");
-        assert!(restored.as_slice().iter().all(|v| (v - 1.0).abs() < 1e-12));
+        assert_ones(&restored);
     }
 
     for options in [full, only_real] {
         let plan = c2r(&options).expect("C2R plan");
         let mut workspace = plan.allocate_workspace().expect("workspace");
-        let mut real =
-            PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), 1.0).expect("real");
-        let mut half = PencilArray::from_elem(
-            plan.input_pencil().clone(),
-            extra.clone(),
-            Complex::new(0.0, 0.0),
-        )
-        .expect("half spectrum");
+        let mut real = elem_array(plan.output_pencil(), &extra, 1.0, "real");
+        let mut half = elem_array(plan.input_pencil(), &extra, zero, "half spectrum");
         plan.inverse_into(&real, &mut half, &mut workspace, &run)
             .expect("R2C direction of the C2R plan");
-        inject_stage_and_expect(rank, "C2R forward", || {
+        inject_and_recover(rank, "C2R forward", || {
             plan.forward_into(&half, &mut real, &mut workspace, &run)
         });
-        plan.forward_into(&half, &mut real, &mut workspace, &run)
-            .expect("a failed C2R forward leaves the plan usable");
-        assert!(real.as_slice().iter().all(|v| (v - 1.0).abs() < 1e-12));
-        inject_stage_and_expect(rank, "C2R inverse", || {
+        assert_ones(&real);
+        inject_and_recover(rank, "C2R inverse", || {
             plan.inverse_into(&real, &mut half, &mut workspace, &run)
         });
-        plan.inverse_into(&real, &mut half, &mut workspace, &run)
-            .expect("a failed C2R inverse leaves the plan usable");
     }
 }

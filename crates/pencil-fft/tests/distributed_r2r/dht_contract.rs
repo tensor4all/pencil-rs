@@ -2,7 +2,10 @@
 //! empty axis list, and every rejection, which is agreed across ranks and
 //! leaves caller data untouched.
 
-use super::{FftError, check_slice, dht_oracle, fill_slice, fill_view, value_tensor};
+use super::{
+    FftError, check_slice, dht_oracle, fill_slice, fill_view, mismatch::assert_descriptor_mismatch,
+    overlap, value_tensor,
+};
 use mpi::traits::*;
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::{
@@ -137,54 +140,38 @@ pub(super) fn negative_collective_cases(
         world.barrier();
 
         let foreign = hartley(SHAPE);
-        let assert_rank_state_mismatch = |result: Result<_, MpiFftError>| {
-            if rank == 0 {
-                assert!(matches!(
-                    result,
-                    Err(MpiFftError::Fft(FftError::WorkspaceMismatch))
-                ));
+        let mut foreign_carrier = foreign.allocate_in_place().unwrap();
+        let foreign_before = foreign_carrier.view().unwrap().as_slice().to_vec();
+        let mut foreign_workspace = foreign.allocate_in_place_workspace().unwrap();
+        for use_foreign_carrier in [true, false] {
+            let mut valid = plan.allocate_in_place().unwrap();
+            let valid_before = valid.view().unwrap().as_slice().to_vec();
+            let result = match (rank == 0, use_foreign_carrier) {
+                (true, true) => plan.forward_in_place(&mut foreign_carrier, &mut workspace, &run),
+                (true, false) => plan.forward_in_place(&mut valid, &mut foreign_workspace, &run),
+                (false, _) => plan.forward_in_place(&mut valid, &mut workspace, &run),
+            };
+            assert!(if rank == 0 {
+                matches!(result, Err(MpiFftError::Fft(FftError::WorkspaceMismatch)))
             } else {
-                assert!(matches!(
+                matches!(
                     result,
                     Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed))
-                ));
+                )
+            });
+            assert_eq!(valid.view().unwrap().as_slice(), valid_before.as_slice());
+            assert_eq!(
+                foreign_carrier.view().unwrap().as_slice(),
+                foreign_before.as_slice()
+            );
+            plan.forward_in_place(&mut valid, &mut workspace, &run)
+                .unwrap();
+            if use_foreign_carrier {
+                plan.inverse_in_place(&mut valid, &mut workspace, &run)
+                    .unwrap();
             }
-        };
-
-        let mut valid = plan.allocate_in_place().unwrap();
-        let mut foreign_carrier = foreign.allocate_in_place().unwrap();
-        let valid_before = valid.view().unwrap().as_slice().to_vec();
-        let foreign_before = foreign_carrier.view().unwrap().as_slice().to_vec();
-        let result = if rank == 0 {
-            plan.forward_in_place(&mut foreign_carrier, &mut workspace, &run)
-        } else {
-            plan.forward_in_place(&mut valid, &mut workspace, &run)
-        };
-        assert_rank_state_mismatch(result);
-        assert_eq!(valid.view().unwrap().as_slice(), valid_before.as_slice());
-        assert_eq!(
-            foreign_carrier.view().unwrap().as_slice(),
-            foreign_before.as_slice()
-        );
-        plan.forward_in_place(&mut valid, &mut workspace, &run)
-            .unwrap();
-        plan.inverse_in_place(&mut valid, &mut workspace, &run)
-            .unwrap();
-        world.barrier();
-
-        let mut valid = plan.allocate_in_place().unwrap();
-        let mut foreign_workspace = foreign.allocate_in_place_workspace().unwrap();
-        let valid_before = valid.view().unwrap().as_slice().to_vec();
-        let result = if rank == 0 {
-            plan.forward_in_place(&mut valid, &mut foreign_workspace, &run)
-        } else {
-            plan.forward_in_place(&mut valid, &mut workspace, &run)
-        };
-        assert_rank_state_mismatch(result);
-        assert_eq!(valid.view().unwrap().as_slice(), valid_before.as_slice());
-        plan.forward_in_place(&mut valid, &mut workspace, &run)
-            .unwrap();
-        world.barrier();
+            world.barrier();
+        }
 
         let source =
             PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), 1.0).unwrap();
@@ -192,16 +179,13 @@ pub(super) fn negative_collective_cases(
             PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), 2.0).unwrap();
         let mut out_of_place = plan.allocate_workspace().unwrap();
         if layout.transpose_method == TransposeMethod::AllToAllv {
-            let source_before = source.as_slice().to_vec();
-            let destination_before = destination.as_slice().to_vec();
-            let mut overlapped = MpiFftRunOptions::default();
-            overlapped.overlap = true;
-            assert!(matches!(
-                plan.forward_into(&source, &mut destination, &mut out_of_place, &overlapped),
-                Err(MpiFftError::Unsupported(_))
-            ));
-            assert_eq!(source.as_slice(), source_before.as_slice());
-            assert_eq!(destination.as_slice(), destination_before.as_slice());
+            overlap::assert_non_p2p_overlap_rejected(
+                &plan,
+                &source,
+                &mut destination,
+                &mut out_of_place,
+                "DHT AllToAllv overlap",
+            );
         }
         plan.forward_into(&source, &mut destination, &mut out_of_place, &run)
             .unwrap();
@@ -221,42 +205,43 @@ pub(super) fn negative_collective_cases(
                 .axes(vec![0, 1])
                 .kinds(vec![R2rKind::DctII]);
 
-            super::assert_descriptor_mismatch(if rank == 0 {
-                r2r(&base, SHAPE, layout)
-            } else {
-                MpiFftPlan::<f64, f64, 2, 1>::dhtn(
-                    Pencil::new_default(topology.clone(), SHAPE).unwrap(),
-                    extra.clone(),
-                    &DhtnOptions::default().axes(vec![0, 1]),
+            assert_descriptor_mismatch(
+                if rank == 0 {
+                    r2r(&base, SHAPE, layout)
+                } else {
+                    MpiFftPlan::<f64, f64, 2, 1>::dhtn(
+                        Pencil::new_default(topology.clone(), SHAPE).unwrap(),
+                        extra.clone(),
+                        &DhtnOptions::default().axes(vec![0, 1]),
+                        layout,
+                    )
+                    .map(|_| ())
+                },
+                "family",
+            );
+            let alt_layout = DistributedLayout {
+                permute_dims: !layout.permute_dims,
+                ..layout
+            };
+            for (what, peer_opts, peer_shape, peer_layout) in [
+                (
+                    "kind",
+                    base.clone().kinds(vec![R2rKind::DstI]),
+                    SHAPE,
                     layout,
-                )
-                .map(|_| ())
-            });
-            let kind = if rank == 0 {
-                R2rKind::DctII
-            } else {
-                R2rKind::DstI
-            };
-            super::assert_descriptor_mismatch(r2r(&base.clone().kinds(vec![kind]), SHAPE, layout));
-            let norm = if rank == 0 {
-                R2rNorm::None
-            } else {
-                R2rNorm::Inverse
-            };
-            super::assert_descriptor_mismatch(r2r(&base.clone().norm(norm), SHAPE, layout));
-            let axes = if rank == 0 { vec![0, 1] } else { vec![0] };
-            super::assert_descriptor_mismatch(r2r(&base.clone().axes(axes), SHAPE, layout));
-            let shape = if rank == 0 { SHAPE } else { [4, 3] };
-            super::assert_descriptor_mismatch(r2r(&base, shape, layout));
-            let strided = if rank == 0 {
-                layout
-            } else {
-                DistributedLayout {
-                    permute_dims: !layout.permute_dims,
-                    ..layout
-                }
-            };
-            super::assert_descriptor_mismatch(r2r(&base, SHAPE, strided));
+                ),
+                ("norm", base.clone().norm(R2rNorm::Inverse), SHAPE, layout),
+                ("axes", base.clone().axes(vec![0]), SHAPE, layout),
+                ("shape", base.clone(), [4, 3], layout),
+                ("strided", base.clone(), SHAPE, alt_layout),
+            ] {
+                let (opts, sh, lay) = if rank == 0 {
+                    (&base, SHAPE, layout)
+                } else {
+                    (&peer_opts, peer_shape, peer_layout)
+                };
+                assert_descriptor_mismatch(r2r(opts, sh, lay), what);
+            }
             world.barrier();
 
             let mut array = plan.allocate_in_place().unwrap();
@@ -273,7 +258,7 @@ pub(super) fn negative_collective_cases(
             } else {
                 plan.forward_in_place(&mut array, &mut in_place, &run)
             };
-            super::assert_descriptor_mismatch(result);
+            assert_descriptor_mismatch(result, "in-place direction");
             assert_eq!(array.view().unwrap().as_slice(), before.as_slice());
             world.barrier();
         }
