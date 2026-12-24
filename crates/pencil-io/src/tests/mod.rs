@@ -2,7 +2,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mpi::collective::{Root, SystemOperation};
+use mpi::collective::Root;
 use mpi::raw::AsRaw;
 use mpi::traits::{Communicator, CommunicatorCollectives};
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
@@ -154,151 +154,139 @@ fn session_and_named_write_errors_keep_pre_marker_primary_and_reads_are_atomic()
     let source = PencilArray::from_elem(pencil.clone(), ExtraShape::scalar(), 11i32).unwrap();
     let directory = owned_temp_dir(&world, "pencil-io-write-error-primary");
 
-    let named_path = directory.join("named-before-marker.pio");
-    crate::ffi::FAIL_BYTE_RESET.with(|fault| fault.set(if world.rank() == 0 { 1 } else { 0 }));
-    let named_result = super::write_mpi_named(&named_path, "data", source.view());
-    let named_primary = if world.rank() == 0 {
-        matches!(
-            &named_result,
-            Err(NamedIoError::Io(IoError::WriteIncomplete {
-                stage: "commit marker view"
-            }))
-        )
-    } else {
-        matches!(
-            &named_result,
-            Err(NamedIoError::Io(IoError::CollectivePrecondition {
-                phase: "named marker view"
-            }))
-        )
+    let is_root = world.rank() == 0;
+    let create_session = |file: &str| {
+        super::MpiFileSession::create(comm, directory.join(file), &super::MpiIoOptions::default())
+            .unwrap()
     };
-    every_rank(&world, || named_primary);
-
-    let session_path = directory.join("session-before-marker.pio");
-    let mut writer =
-        super::MpiFileSession::create(comm, &session_path, &super::MpiIoOptions::default())
-            .unwrap();
-    crate::ffi::FAIL_BYTE_RESET.with(|fault| fault.set(if world.rank() == 0 { 1 } else { 0 }));
-    let session_result = writer.write_named("data", source.view());
-    let session_primary = if world.rank() == 0 {
-        matches!(
-            &session_result,
-            Err(super::MpiSessionError::Io(IoError::WriteIncomplete {
-                stage: "commit marker view"
-            }))
-        )
-    } else {
-        matches!(
-            &session_result,
-            Err(super::MpiSessionError::Io(
-                IoError::CollectivePrecondition {
-                    phase: "session byte view reset"
+    let set_byte_reset = |step: usize| {
+        crate::ffi::FAIL_BYTE_RESET.with(|f| f.set(if is_root { step } else { 0 }));
+    };
+    let matches_rank_io =
+        |err: Option<&IoError>, root_ok: fn(&IoError) -> bool, peer_phase: &'static str| {
+            err.is_some_and(|e| {
+                if is_root {
+                    root_ok(e)
+                } else {
+                    matches!(e, IoError::CollectivePrecondition { phase } if *phase == peer_phase)
                 }
-            ))
-        )
-    };
-    every_rank(&world, || session_primary);
-    writer.close().unwrap();
-
-    let header_flush_path = directory.join("session-header-flush.pio");
-    let mut writer =
-        super::MpiFileSession::create(comm, &header_flush_path, &super::MpiIoOptions::default())
-            .unwrap();
-    crate::ffi::FAIL_FILE_SYNC.with(|fault| fault.set(world.rank() == 0));
-    let header_flush = writer.write_named("data", source.view());
-    let header_primary = matches!(
-        &header_flush,
-        Err(super::MpiSessionError::Io(
-            IoError::CollectivePrecondition {
-                phase: "session header flush"
+            })
+        };
+    fn named_io(r: &Result<(), NamedIoError>) -> Option<&IoError> {
+        match r {
+            Err(NamedIoError::Io(e)) => Some(e),
+            _ => None,
+        }
+    }
+    fn session_io(r: &Result<(), super::MpiSessionError>) -> Option<&IoError> {
+        match r {
+            Err(super::MpiSessionError::Io(e)) => Some(e),
+            _ => None,
+        }
+    }
+    let is_marker_view = |e: &IoError| {
+        matches!(
+            e,
+            IoError::WriteIncomplete {
+                stage: "commit marker view"
             }
-        ))
-    );
-    every_rank(&world, || header_primary);
-    writer.close().unwrap();
-
-    let named_marker_path = directory.join("named-marker-flush.pio");
-    FAIL_NEXT_MARKER_FLUSH.store(world.rank() == 0, Ordering::SeqCst);
-    let named_marker_flush = super::write_mpi_named(&named_marker_path, "data", source.view());
-    let named_fault_pending = FAIL_NEXT_MARKER_FLUSH.swap(false, Ordering::SeqCst);
-    let named_marker_primary = if world.rank() == 0 {
-        matches!(
-            &named_marker_flush,
-            Err(super::NamedIoError::Io(IoError::CommitUncertain {
-                stage: "commit marker flush"
-            }))
         )
-    } else {
+    };
+    let is_marker_flush = |e: &IoError| {
         matches!(
-            &named_marker_flush,
-            Err(super::NamedIoError::Io(IoError::CollectivePrecondition {
-                phase: "named marker flush"
-            }))
+            e,
+            IoError::CommitUncertain {
+                stage: "commit marker flush"
+            }
         )
     };
 
-    let session_marker_path = directory.join("session-marker-flush.pio");
-    let mut writer =
-        super::MpiFileSession::create(comm, &session_marker_path, &super::MpiIoOptions::default())
-            .unwrap();
-    FAIL_NEXT_MARKER_FLUSH.store(world.rank() == 0, Ordering::SeqCst);
+    set_byte_reset(1);
+    let named_result = super::write_mpi_named(
+        directory.join("named-before-marker.pio"),
+        "data",
+        source.view(),
+    );
+    every_rank(&world, || {
+        matches_rank_io(named_io(&named_result), is_marker_view, "named marker view")
+    });
+
+    let mut writer = create_session("session-before-marker.pio");
+    set_byte_reset(1);
+    let session_result = writer.write_named("data", source.view());
+    every_rank(&world, || {
+        matches_rank_io(
+            session_io(&session_result),
+            is_marker_view,
+            "session byte view reset",
+        )
+    });
+    writer.close().unwrap();
+
+    let mut writer = create_session("session-header-flush.pio");
+    crate::ffi::FAIL_FILE_SYNC.with(|fault| fault.set(is_root));
+    let header_flush = writer.write_named("data", source.view());
+    every_rank(&world, || {
+        matches!(
+            session_io(&header_flush),
+            Some(IoError::CollectivePrecondition {
+                phase: "session header flush"
+            })
+        )
+    });
+    writer.close().unwrap();
+
+    FAIL_NEXT_MARKER_FLUSH.store(is_root, Ordering::SeqCst);
+    let named_marker_flush = super::write_mpi_named(
+        directory.join("named-marker-flush.pio"),
+        "data",
+        source.view(),
+    );
+    let named_fault_pending = FAIL_NEXT_MARKER_FLUSH.swap(false, Ordering::SeqCst);
+
+    let mut writer = create_session("session-marker-flush.pio");
+    FAIL_NEXT_MARKER_FLUSH.store(is_root, Ordering::SeqCst);
     let session_marker_flush = writer.write_named("data", source.view());
     let session_fault_pending = FAIL_NEXT_MARKER_FLUSH.swap(false, Ordering::SeqCst);
     writer.close().unwrap();
-    let session_marker_primary = if world.rank() == 0 {
-        matches!(
-            &session_marker_flush,
-            Err(super::MpiSessionError::Io(IoError::CommitUncertain {
-                stage: "commit marker flush"
-            }))
-        )
-    } else {
-        matches!(
-            &session_marker_flush,
-            Err(super::MpiSessionError::Io(
-                IoError::CollectivePrecondition {
-                    phase: "session marker flush",
-                }
-            ))
-        )
-    };
 
-    let mut all_named_fault_consumed = 0;
-    world.all_reduce_into(
-        &i32::from(!named_fault_pending),
-        &mut all_named_fault_consumed,
-        SystemOperation::min(),
-    );
-    assert_eq!(
-        all_named_fault_consumed, 1,
+    assert!(
+        support::all_ranks(&world, !named_fault_pending),
         "named marker-flush fault wiring is not connected"
     );
-    let mut all_session_fault_consumed = 0;
-    world.all_reduce_into(
-        &i32::from(!session_fault_pending),
-        &mut all_session_fault_consumed,
-        SystemOperation::min(),
-    );
-    assert_eq!(
-        all_session_fault_consumed, 1,
+    assert!(
+        support::all_ranks(&world, !session_fault_pending),
         "session marker-flush fault wiring is not connected"
     );
-    every_rank(&world, || named_marker_primary);
-    every_rank(&world, || session_marker_primary);
+    every_rank(&world, || {
+        matches_rank_io(
+            named_io(&named_marker_flush),
+            is_marker_flush,
+            "named marker flush",
+        )
+    });
+    every_rank(&world, || {
+        matches_rank_io(
+            session_io(&session_marker_flush),
+            is_marker_flush,
+            "session marker flush",
+        )
+    });
 
     let post_commit_path = directory.join("session-post-commit-cleanup.pio");
     let mut writer =
         super::MpiFileSession::create(comm, &post_commit_path, &super::MpiIoOptions::default())
             .unwrap();
-    crate::ffi::FAIL_BYTE_RESET.with(|fault| fault.set(if world.rank() == 0 { 2 } else { 0 }));
+    set_byte_reset(2);
     let cleanup_error = writer.write_named("data", source.view());
-    let uncertain = matches!(
-        &cleanup_error,
-        Err(super::MpiSessionError::Io(IoError::CommitUncertain {
-            stage: "session append or operation cleanup"
-        }))
-    );
-    every_rank(&world, || uncertain);
+    every_rank(&world, || {
+        matches!(
+            session_io(&cleanup_error),
+            Some(IoError::CommitUncertain {
+                stage: "session append or operation cleanup"
+            })
+        )
+    });
     writer.close().unwrap();
     let mut reader =
         super::MpiFileSession::open_read(comm, &post_commit_path, &super::MpiIoOptions::default())
@@ -320,17 +308,16 @@ fn session_and_named_write_errors_keep_pre_marker_primary_and_reads_are_atomic()
     let mut destination = PencilArray::from_elem(pencil, ExtraShape::scalar(), -777i32).unwrap();
     let before = destination.as_slice().to_vec();
     let calls_before = crate::ffi::test_payload_calls();
-    crate::ffi::FAIL_BYTE_RESET.with(|fault| fault.set(if world.rank() == 0 { 2 } else { 0 }));
+    set_byte_reset(2);
     let read = reader.read_named("data", destination.view_mut());
-    let read_primary = matches!(
-        &read,
-        Err(super::MpiSessionError::Io(
-            IoError::CollectivePrecondition {
+    every_rank(&world, || {
+        matches!(
+            session_io(&read),
+            Some(IoError::CollectivePrecondition {
                 phase: "session byte view reset"
-            }
-        ))
-    );
-    every_rank(&world, || read_primary);
+            })
+        )
+    });
     every_rank(&world, || destination.as_slice() == before.as_slice());
     assert_eq!(
         crate::ffi::test_payload_calls()[2] - calls_before[2],
@@ -340,9 +327,7 @@ fn session_and_named_write_errors_keep_pre_marker_primary_and_reads_are_atomic()
     reader.close().unwrap();
 
     // #164: the raw payload view sits at the option byte offset, so the
-    // zero-displacement reset fault reaches MPI_File_set_view itself. The
-    // failing rank keeps IoError::Mpi; peers report the agreed phase, and the
-    // destination is unchanged on every rank.
+    // zero-displacement reset fault reaches MPI_File_set_view itself.
     let raw_pencil = source.pencil().clone();
     let raw_view_path = directory.join("raw-view-failure.bin");
     root_status(&world, || {
@@ -353,36 +338,41 @@ fn session_and_named_write_errors_keep_pre_marker_primary_and_reads_are_atomic()
     world.barrier();
     let mut raw_target = PencilArray::from_elem(raw_pencil, ExtraShape::scalar(), -1i32).unwrap();
     let raw_before = raw_target.as_slice().to_vec();
-    crate::ffi::FAIL_BYTE_RESET.with(|fault| fault.set(if world.rank() == 0 { 1 } else { 0 }));
+    set_byte_reset(1);
     let raw_view = super::read_mpi_raw(
         &raw_view_path,
         raw_target.view_mut(),
         super::RawReadOptions::default(),
     );
     crate::ffi::FAIL_BYTE_RESET.with(|fault| fault.set(0));
-    let raw_view_ok = if world.rank() == 0 {
-        matches!(
-            &raw_view,
-            Err(IoError::Mpi {
-                operation: "MPI_File_set_view",
-                ..
-            })
-        )
-    } else {
-        matches!(
-            &raw_view,
-            Err(IoError::CollectivePrecondition {
-                phase: "raw file view"
-            })
-        )
-    } && raw_target.as_slice() == raw_before.as_slice();
-    every_rank(&world, || raw_view_ok);
+    every_rank(&world, || {
+        matches_rank_io(
+            raw_view.as_ref().err(),
+            |e| {
+                matches!(
+                    e,
+                    IoError::Mpi {
+                        operation: "MPI_File_set_view",
+                        ..
+                    }
+                )
+            },
+            "raw file view",
+        ) && raw_target.as_slice() == raw_before.as_slice()
+    });
 
     cleanup_owned_temp_dir(&world, &directory);
 }
 
 mod support {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mod.rs"));
+}
+#[cfg(feature = "parallel-hdf5")]
+mod hdf5_fixtures {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/hdf5_fixtures.rs"
+    ));
 }
 use support::{cleanup_owned_temp_dir, owned_temp_dir, reset_file, root_status};
 
@@ -643,23 +633,36 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
         );
     }
 
+    let check_named_uncertain =
+        |destination: &mut PencilArray<i32, 2, 2>,
+         path: &std::path::Path,
+         write_ok: bool,
+         read_fail: &mut dyn FnMut(&mut PencilArray<i32, 2, 2>),
+         read_ok: &mut dyn FnMut(&mut PencilArray<i32, 2, 2>)| {
+            assert!(write_ok);
+            let before = destination.as_slice().to_vec();
+            keeps_errhandler(dest_comm, || read_fail(destination));
+            assert_eq!(destination.as_slice(), before);
+            read_ok(destination);
+            assert_i32_values(destination);
+            let _ = path;
+        };
+
     #[cfg(feature = "parallel-hdf5")]
     {
         let named_path = directory.join("named-uncertain.h5");
         reset_file(&world, &named_path);
         let result = crate::hdf5_io::write_named(&named_path, "A/温度", source.view(), true);
-        assert!(
+        check_named_uncertain(
+            &mut destination,
+            &named_path,
             result.is_err(),
-            "named HDF5 uncertainty must propagate collectively"
+            &mut |dst| {
+                crate::hdf5_io::read_named(&named_path, "A/温度", dst.view_mut(), true)
+                    .expect_err("named HDF5 post-cleanup failure");
+            },
+            &mut |dst| super::read_hdf5_named(&named_path, "A/温度", dst.view_mut()).unwrap(),
         );
-        let before = destination.as_slice().to_vec();
-        keeps_errhandler(dest_comm, || {
-            crate::hdf5_io::read_named(&named_path, "A/温度", destination.view_mut(), true)
-                .expect_err("named HDF5 post-cleanup failure");
-        });
-        assert_eq!(destination.as_slice(), before);
-        super::read_hdf5_named(&named_path, "A/温度", destination.view_mut()).unwrap();
-        assert_i32_values(&destination);
     }
 
     let named_path = directory.join("named-uncertain.pio");
@@ -674,115 +677,100 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
         false,
     )
     .expect_err("named post-marker uncertainty");
-    assert!(matches!(
-        named_error,
-        super::NamedIoError::Io(IoError::CommitUncertain { .. })
-    ));
-    let before = destination.as_slice().to_vec();
-    keeps_errhandler(dest_comm, || {
-        crate::named_mpi::read_named(&named_path, "A/温度", destination.view_mut(), true, None)
-            .expect_err("named post-cleanup failure");
-    });
-    assert_eq!(destination.as_slice(), before);
-    super::read_mpi_named(&named_path, "A/温度", destination.view_mut()).unwrap();
-    assert_i32_values(&destination);
+    check_named_uncertain(
+        &mut destination,
+        &named_path,
+        matches!(
+            named_error,
+            super::NamedIoError::Io(IoError::CommitUncertain { .. })
+        ),
+        &mut |dst| {
+            crate::named_mpi::read_named(&named_path, "A/温度", dst.view_mut(), true, None)
+                .expect_err("named post-cleanup failure");
+        },
+        &mut |dst| super::read_mpi_named(&named_path, "A/温度", dst.view_mut()).unwrap(),
+    );
 
     // Verify actual native dispatch, not merely option descriptors or numerics.
+    let assert_payload_delta =
+        |destination: &mut PencilArray<i32, 2, 2>,
+         slots: &[usize],
+         expected: &[usize],
+         op: &mut dyn FnMut(&mut PencilArray<i32, 2, 2>)| {
+            let counts = crate::ffi::test_payload_calls();
+            op(destination);
+            let after = crate::ffi::test_payload_calls();
+            let deltas: Vec<_> = slots.iter().map(|&i| after[i] - counts[i]).collect();
+            assert_eq!(deltas, expected);
+            assert_i32_values(destination);
+        };
     let controls = super::MpiIoOptions::default()
         .mode(super::MpiIoMode::Independent)
         .hint("cb_buffer_size", "2097152");
-    let counts = crate::ffi::test_payload_calls();
     let independent = directory.join("native-independent.pio");
-    super::write_mpi_with_options(&independent, source.view(), &controls).unwrap();
-    super::read_mpi_with_options(&independent, destination.view_mut(), &controls).unwrap();
-    let after = crate::ffi::test_payload_calls();
-    assert_eq!(&crate::ffi::test_info_arguments()[..2], &[2097152, 2097152]);
-    assert_eq!(
-        [
-            after[0] - counts[0],
-            after[1] - counts[1],
-            after[2] - counts[2],
-            after[3] - counts[3]
-        ],
-        [0, 1, 0, 1]
-    );
-    assert_i32_values(&destination);
+    assert_payload_delta(&mut destination, &[0, 1, 2, 3], &[0, 1, 0, 1], &mut |dst| {
+        super::write_mpi_with_options(&independent, source.view(), &controls).unwrap();
+        super::read_mpi_with_options(&independent, dst.view_mut(), &controls).unwrap();
+        assert_eq!(&crate::ffi::test_info_arguments()[..2], &[2097152, 2097152]);
+    });
     let named = directory.join("native-independent-named.pio");
-    let counts = crate::ffi::test_payload_calls();
-    super::write_mpi_named_with_options(&named, "first", source.view(), &controls).unwrap();
-    super::append_mpi_named_with_options(&named, "second", source.view(), &controls).unwrap();
-    super::read_mpi_named_with_options(&named, "second", destination.view_mut(), &controls)
-        .unwrap();
-    let after = crate::ffi::test_payload_calls();
-    assert_eq!(
-        [
-            after[0] - counts[0],
-            after[1] - counts[1],
-            after[2] - counts[2],
-            after[3] - counts[3]
-        ],
-        [0, 2, 0, 1]
-    );
-    assert_i32_values(&destination);
+    assert_payload_delta(&mut destination, &[0, 1, 2, 3], &[0, 2, 0, 1], &mut |dst| {
+        super::write_mpi_named_with_options(&named, "first", source.view(), &controls).unwrap();
+        super::append_mpi_named_with_options(&named, "second", source.view(), &controls).unwrap();
+        super::read_mpi_named_with_options(&named, "second", dst.view_mut(), &controls).unwrap();
+    });
     let mut offset = 0u64;
     if world.rank() == 0 {
         let bytes = std::fs::read(&independent).unwrap();
         offset = u64::from_le_bytes(bytes[64..72].try_into().unwrap());
     }
     world.process_at_rank(0).broadcast_into(&mut offset);
-    destination.as_mut_slice().fill(-999);
-    let raw_before = destination.as_slice().to_vec();
-    let counts = crate::ffi::test_payload_calls();
     let raw_controls = super::RawReadOptions::default()
         .mode(super::MpiIoMode::Independent)
         .byte_offset(offset)
         .byte_order(super::RawByteOrder::Little);
-    crate::raw::read_raw_with_post_cleanup_failure(
-        &independent,
-        destination.view_mut(),
-        raw_controls.clone(),
-    )
-    .expect_err("raw cleanup fault");
-    assert_eq!(destination.as_slice(), raw_before);
-    super::read_mpi_raw(&independent, destination.view_mut(), raw_controls).unwrap();
-    let after = crate::ffi::test_payload_calls();
-    assert_eq!([after[2] - counts[2], after[3] - counts[3]], [0, 2]);
-    assert_i32_values(&destination);
+    assert_payload_delta(&mut destination, &[2, 3], &[0, 2], &mut |dst| {
+        dst.as_mut_slice().fill(-999);
+        let raw_before = dst.as_slice().to_vec();
+        crate::raw::read_raw_with_post_cleanup_failure(
+            &independent,
+            dst.view_mut(),
+            raw_controls.clone(),
+        )
+        .expect_err("raw cleanup fault");
+        assert_eq!(dst.as_slice(), raw_before);
+        super::read_mpi_raw(&independent, dst.view_mut(), raw_controls.clone()).unwrap();
+    });
     #[cfg(feature = "parallel-hdf5")]
     {
-        let counts = crate::ffi::test_payload_calls();
         let path = directory.join("native-independent.h5");
-        super::write_hdf5_with_options(
-            &path,
-            source.view(),
-            &super::Hdf5WriteOptions::default()
-                .mode(super::MpiIoMode::Independent)
-                .hint("cb_buffer_size", "2097152"),
-        )
-        .unwrap();
-        super::read_hdf5_with_options(
-            &path,
-            destination.view_mut(),
-            &super::Hdf5ReadOptions::default()
-                .mode(super::MpiIoMode::Independent)
-                .hint("cb_buffer_size", "2097152"),
-        )
-        .unwrap();
-        let after = crate::ffi::test_payload_calls();
-        assert_eq!(crate::ffi::test_info_arguments()[2], 2097152);
-        assert_eq!([after[4] - counts[4], after[5] - counts[5]], [0, 2]);
-        assert_i32_values(&destination);
+        assert_payload_delta(&mut destination, &[4, 5], &[0, 2], &mut |dst| {
+            super::write_hdf5_with_options(
+                &path,
+                source.view(),
+                &super::Hdf5WriteOptions::default()
+                    .mode(super::MpiIoMode::Independent)
+                    .hint("cb_buffer_size", "2097152"),
+            )
+            .unwrap();
+            super::read_hdf5_with_options(
+                &path,
+                dst.view_mut(),
+                &super::Hdf5ReadOptions::default()
+                    .mode(super::MpiIoMode::Independent)
+                    .hint("cb_buffer_size", "2097152"),
+            )
+            .unwrap();
+            assert_eq!(crate::ffi::test_info_arguments()[2], 2097152);
+        });
         let named = directory.join("native-independent-named.h5");
         let write = super::Hdf5WriteOptions::default().mode(super::MpiIoMode::Independent);
         let read = super::Hdf5ReadOptions::default().mode(super::MpiIoMode::Independent);
-        let counts = crate::ffi::test_payload_calls();
-        super::write_hdf5_named_with_options(&named, "first", source.view(), &write).unwrap();
-        super::append_hdf5_named_with_options(&named, "second", source.view(), &write).unwrap();
-        super::read_hdf5_named_with_options(&named, "second", destination.view_mut(), &read)
-            .unwrap();
-        let after = crate::ffi::test_payload_calls();
-        assert_eq!([after[4] - counts[4], after[5] - counts[5]], [0, 3]);
-        assert_i32_values(&destination);
+        assert_payload_delta(&mut destination, &[4, 5], &[0, 3], &mut |dst| {
+            super::write_hdf5_named_with_options(&named, "first", source.view(), &write).unwrap();
+            super::append_hdf5_named_with_options(&named, "second", source.view(), &write).unwrap();
+            super::read_hdf5_named_with_options(&named, "second", dst.view_mut(), &read).unwrap();
+        });
     }
     // Every member is staged before any native read or destination copy.
     let comm = source.pencil().topology().communicator();
@@ -803,22 +791,20 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
         .collect();
     for index in 0..members.len() {
         poison_members(&mut members);
-        let before: Vec<_> = members.iter().map(|a| a.as_slice().to_vec()).collect();
+        let before = snapshot(&members);
         let calls = crate::ffi::test_payload_calls();
         crate::collections::STAGING_FAILURE.with(|f| f.set((world.rank() == 0).then_some(index)));
         let result = super::read_mpi_named_collection(
             &collection,
             "members",
             comm,
-            &mut members.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
+            &mut member_views(&mut members),
             &options,
         );
         crate::collections::STAGING_FAILURE.with(|f| f.set(None));
         assert!(result.is_err());
         assert_eq!(calls, crate::ffi::test_payload_calls());
-        for (member, saved) in members.iter().zip(before) {
-            assert_eq!(member.as_slice(), saved);
-        }
+        assert_members_unchanged(&members, &before);
     }
 
     // Collection controls are agreed after staging; the legacy MPI
@@ -1358,26 +1344,8 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
         super::write_hdf5_named(&named_target, "data", source.view()).unwrap();
         world.barrier();
         for named_ns in [false, true] {
-            let ns = if named_ns {
-                "pencil_io_named_v4"
-            } else {
-                "pencil_io_v4"
-            };
-            let target_group = if named_ns {
-                "/pencil_io_v4"
-            } else {
-                "/pencil_io_named_v4"
-            };
-            let target_dataset = if named_ns {
-                "/pencil_io_v4/data"
-            } else {
-                "/pencil_io_named_v4/64617461"
-            };
-            let target_file = if named_ns {
-                &legacy_target
-            } else {
-                &named_target
-            };
+            let (ns, target_group, target_dataset, target_file) =
+                hdf5_fixtures::hostile_link_target(named_ns, &legacy_target, &named_target);
             let leaf = if named_ns { "64617461" } else { "data" };
             for kind in [
                 "soft-root",
@@ -1392,49 +1360,22 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
                 } else {
                     super::write_hdf5_named(&path, "data", source.view()).unwrap();
                 }
-                root_status(&world, || {
-                    let file = hdf5_metno::File::open_rw(&path).map_err(|e| e.to_string())?;
-                    match kind {
-                        "soft-root" => file.link_soft(target_group, ns),
-                        "external-root" => file.link_external(
-                            target_file
-                                .to_str()
-                                .ok_or_else(|| "target path".to_owned())?,
-                            target_group,
-                            ns,
-                        ),
-                        "soft-leaf" => {
-                            file.create_group(ns).map_err(|e| e.to_string())?;
-                            file.link_soft(target_dataset, &format!("{ns}/{leaf}"))
-                        }
-                        "external-leaf" => {
-                            file.create_group(ns).map_err(|e| e.to_string())?;
-                            file.link_external(
-                                target_file
-                                    .to_str()
-                                    .ok_or_else(|| "target path".to_owned())?,
-                                target_dataset,
-                                &format!("{ns}/{leaf}"),
-                            )
-                        }
-                        "wrong-object-group" => {
-                            file.create_group(ns).map_err(|e| e.to_string())?;
-                            file.link_hard(target_group, &format!("{ns}/{leaf}"))
-                        }
-                        _ => unreachable!(),
-                    }
-                    .map_err(|e| e.to_string())?;
-                    file.close().map_err(|e| e.to_string())
+                hdf5_fixtures::with_h5_rw(&world, &path, |file| {
+                    hdf5_fixtures::install_hostile_link(
+                        file,
+                        ns,
+                        leaf,
+                        target_file,
+                        target_group,
+                        target_dataset,
+                        kind,
+                    )
                 });
-                world.barrier();
                 let before = crate::ffi::test_payload_calls();
                 let result = super::read_hdf5_catalog(&path, comm);
                 let after = crate::ffi::test_payload_calls();
-                let local_ok = i32::from(result.is_err() && before == after);
-                let mut all_ok = 0;
-                world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
-                assert_eq!(
-                    all_ok, 1,
+                assert!(
+                    support::all_ranks(&world, result.is_err() && before == after),
                     "{ns}/{kind} was accepted or read payload on some rank"
                 );
                 world.barrier();

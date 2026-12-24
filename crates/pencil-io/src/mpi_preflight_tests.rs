@@ -27,13 +27,35 @@ mod support {
 }
 use support::{all_ranks as all_ranks_ok, cleanup_owned_temp_dir, owned_temp_dir, reset_file};
 
-#[path = "tests/raw_wire_fixture.rs"]
-mod raw_wire_fixture;
-use self::raw_wire_fixture::raw_global_bytes;
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/support/wire_fixture.rs"
+));
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/support/commit.rs"
+));
 
-#[path = "tests/named_wire_fixture.rs"]
-mod named_wire_fixture;
-use self::named_wire_fixture::{raw_container_header, raw_single_dim_record};
+fn raw_global_bytes(shape: [usize; 2], base: f64) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(shape[0] * shape[1] * 8);
+    for y in 0..shape[1] {
+        for x in 0..shape[0] {
+            bytes.extend_from_slice(&(base + (x * 1000 + y) as f64).to_le_bytes());
+        }
+    }
+    bytes
+}
+
+fn raw_single_dim_record(name: &[u8], dimension: u64, marker: u64) -> Vec<u8> {
+    build_named_record(
+        name,
+        &[dimension],
+        &[],
+        crate::ScalarType::F64.code(),
+        8,
+        marker,
+    )
+}
 
 const MAIN_COLUMNS: usize = 16_384;
 const COLLECTION_COLUMNS: usize = 8_192;
@@ -51,8 +73,6 @@ struct Probe {
     matching: Cell<usize>,
     largest: Cell<usize>,
     inject_size: Cell<Option<usize>>,
-    injected: Cell<bool>,
-    reached: Cell<bool>,
     injected_size: Cell<Option<usize>>,
 }
 
@@ -64,8 +84,6 @@ impl Probe {
             matching: Cell::new(0),
             largest: Cell::new(0),
             inject_size: Cell::new(None),
-            injected: Cell::new(false),
-            reached: Cell::new(false),
             injected_size: Cell::new(None),
         }
     }
@@ -76,8 +94,6 @@ impl Probe {
         self.matching.set(0);
         self.largest.set(0);
         self.inject_size.set(inject_size);
-        self.injected.set(false);
-        self.reached.set(false);
         self.injected_size.set(None);
     }
 
@@ -91,9 +107,7 @@ impl Probe {
         if size > self.largest.get() {
             self.largest.set(size);
         }
-        if !self.injected.get() && self.inject_size.get() == Some(size) {
-            self.injected.set(true);
-            self.reached.set(true);
+        if self.injected_size.get().is_none() && self.inject_size.get() == Some(size) {
             self.injected_size.set(Some(size));
             return true;
         }
@@ -105,7 +119,6 @@ impl Probe {
         Snapshot {
             matching: self.matching.get(),
             largest: self.largest.get(),
-            reached: self.reached.get(),
             injected_size: self.injected_size.get(),
         }
     }
@@ -119,7 +132,6 @@ thread_local! {
 struct Snapshot {
     matching: usize,
     largest: usize,
-    reached: bool,
     injected_size: Option<usize>,
 }
 
@@ -151,22 +163,22 @@ impl Drop for ProbeGuard {
 
 struct ProbeAllocator;
 
+impl ProbeAllocator {
+    fn should_fail(size: usize) -> bool {
+        PROBE.try_with(|probe| probe.observe(size)).unwrap_or(false)
+    }
+}
+
 unsafe impl GlobalAlloc for ProbeAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let fail = PROBE
-            .try_with(|probe| probe.observe(layout.size()))
-            .unwrap_or(false);
-        if fail {
+        if Self::should_fail(layout.size()) {
             return std::ptr::null_mut();
         }
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let fail = PROBE
-            .try_with(|probe| probe.observe(layout.size()))
-            .unwrap_or(false);
-        if fail {
+        if Self::should_fail(layout.size()) {
             return std::ptr::null_mut();
         }
         unsafe { System.alloc_zeroed(layout) }
@@ -177,10 +189,7 @@ unsafe impl GlobalAlloc for ProbeAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let fail = PROBE
-            .try_with(|probe| probe.observe(new_size))
-            .unwrap_or(false);
-        if fail {
+        if Self::should_fail(new_size) {
             return std::ptr::null_mut();
         }
         unsafe { System.realloc(ptr, layout, new_size) }
@@ -265,12 +274,16 @@ fn array_for(
     array
 }
 
-fn write_raw_file(rig: &Rig<'_>, path: &Path, shape: [usize; 2], base: f64) {
+fn write_raw_named(rig: &Rig<'_>, path: &Path, bytes: &[u8]) {
     reset_file(rig.world, path);
     support::root_status(rig.world, || {
-        std::fs::write(path, raw_global_bytes(shape, base)).map_err(|error| error.to_string())
+        std::fs::write(path, bytes).map_err(|error| error.to_string())
     });
     rig.world.barrier();
+}
+
+fn write_raw_file(rig: &Rig<'_>, path: &Path, shape: [usize; 2], base: f64) {
+    write_raw_named(rig, path, &raw_global_bytes(shape, base));
 }
 
 fn rejected<C, E, F, P>(world: &C, label: &str, operation: F, expected: P) -> Result<(), E>
@@ -295,7 +308,7 @@ where
     );
     all_ranks(
         world,
-        !snapshot.reached,
+        snapshot.injected_size.is_none(),
         &format!("{label}: no allocation injection"),
     );
     all_ranks(
@@ -356,42 +369,42 @@ pub(crate) fn run() {
 }
 
 fn agreement_checks(world: &SimpleCommunicator) {
-    all_ranks(
-        world,
-        agree_mpi_preparation(world, None, "three-state test").is_ok(),
-        "three-state all-success",
-    );
-
-    let other = if world.rank() == 0 {
-        Some(IoError::AllocationFailed { requested: 1 })
-    } else {
-        None
-    };
-    let other = agree_mpi_preparation(world, other.as_ref(), "three-state other");
-    all_ranks(
-        world,
-        matches!(
-            other,
-            Err(IoError::CollectivePrecondition {
-                phase: "three-state other"
-            })
+    for (rank0_err, phase, label, check) in [
+        (
+            None,
+            "three-state test",
+            "three-state all-success",
+            (|r: &Result<(), IoError>| r.is_ok()) as fn(&Result<(), IoError>) -> bool,
         ),
-        "three-state one other error",
-    );
-
-    let size_limit = if world.rank() == 0 {
-        Some(IoError::SizeLimit {
-            what: MPI_LOCAL_BYTE_LIMIT_WHAT,
-        })
-    } else {
-        None
-    };
-    let size_limit = agree_mpi_preparation(world, size_limit.as_ref(), "three-state size");
-    all_ranks(
-        world,
-        matches!(&size_limit, Err(error) if is_local_limit(error)),
-        "three-state one size-limit error",
-    );
+        (
+            Some(IoError::AllocationFailed { requested: 1 }),
+            "three-state other",
+            "three-state one other error",
+            |r| {
+                matches!(
+                    r,
+                    Err(IoError::CollectivePrecondition {
+                        phase: "three-state other"
+                    })
+                )
+            },
+        ),
+        (
+            Some(IoError::SizeLimit {
+                what: MPI_LOCAL_BYTE_LIMIT_WHAT,
+            }),
+            "three-state size",
+            "three-state one size-limit error",
+            |r| matches!(r, Err(e) if is_local_limit(e)),
+        ),
+    ] {
+        let err = (world.rank() == 0).then_some(rank0_err).flatten();
+        all_ranks(
+            world,
+            check(&agree_mpi_preparation(world, err.as_ref(), phase)),
+            label,
+        );
+    }
 
     if world.size() > 1 {
         let mixed = match world.rank() {
@@ -404,41 +417,34 @@ fn agreement_checks(world: &SimpleCommunicator) {
         let mixed = agree_mpi_preparation(world, mixed.as_ref(), "three-state mixed");
         all_ranks(
             world,
-            matches!(&mixed, Err(error) if is_local_limit(error)),
+            matches!(&mixed, Err(e) if is_local_limit(e)),
             "three-state state 1 and 2 mix",
         );
     }
 
     let local = IoError::AllocationFailed { requested: 7 };
+    let local_phase = IoError::CollectivePrecondition { phase: "local" };
+    assert!(is_local_limit(&mpi_preparation_error(
+        Some(local.clone()),
+        IoError::SizeLimit {
+            what: MPI_LOCAL_BYTE_LIMIT_WHAT
+        }
+    )));
     assert!(matches!(
-        mpi_preparation_error(
-            Some(local.clone()),
-            IoError::SizeLimit {
-                what: MPI_LOCAL_BYTE_LIMIT_WHAT
-            }
-        ),
-        IoError::SizeLimit { what } if what == MPI_LOCAL_BYTE_LIMIT_WHAT
-    ));
-    assert!(matches!(
-        mpi_preparation_error(
-            Some(local.clone()),
-            IoError::CollectivePrecondition { phase: "local" }
-        ),
+        mpi_preparation_error(Some(local.clone()), local_phase.clone()),
         IoError::AllocationFailed { requested: 7 }
     ));
     assert!(matches!(
-        mpi_preparation_error(None, IoError::CollectivePrecondition { phase: "local" }),
+        mpi_preparation_error(None, local_phase),
         IoError::CollectivePrecondition { phase: "local" }
     ));
 
-    let global_limit = if world.rank() == 0 {
-        Some(IoError::SizeLimit {
+    let global_limit = match world.rank() {
+        0 => Some(IoError::SizeLimit {
             what: "global element count",
-        })
-    } else if world.size() > 1 && world.rank() == 1 {
-        Some(IoError::AllocationFailed { requested: 3 })
-    } else {
-        None
+        }),
+        1 if world.size() > 1 => Some(IoError::AllocationFailed { requested: 3 }),
+        _ => None,
     };
     let agreed = agree_mpi_preparation_with(
         world,
@@ -597,36 +603,64 @@ fn assert_injected_read<E>(
     (payload_before, at_before)
 }
 
+fn assert_rejected_write_modes<E>(
+    rig: &Rig<'_>,
+    stem: &str,
+    label: &str,
+    expected: impl Fn(&E) -> bool + Copy,
+    mut op: impl FnMut(&Path, &MpiIoOptions) -> Result<(), E>,
+) {
+    for (index, options) in modes().iter().enumerate() {
+        let path = rig.directory.join(format!("{stem}-{index}.pio"));
+        assert_rejected_write(rig, &path, label, expected, || op(&path, options));
+    }
+}
+
+fn assert_rejected_read_modes<E>(
+    rig: &Rig<'_>,
+    pencil: &Arc<Pencil<2, 1>>,
+    label: &str,
+    expected: impl Fn(&E) -> bool + Copy,
+    default_op: impl FnOnce(&mut PencilArray<f64, 2, 1>) -> Result<(), E>,
+    mut mode_op: impl FnMut(&mut PencilArray<f64, 2, 1>, &MpiIoOptions) -> Result<(), E>,
+) {
+    assert_rejected_read(rig, pencil, label, expected, default_op);
+    for (index, options) in modes().iter().enumerate() {
+        assert_rejected_read(
+            rig,
+            pencil,
+            &format!("{label} options {index}"),
+            expected,
+            |dst| mode_op(dst, options),
+        );
+    }
+}
+
 fn normal_checks(rig: &Rig<'_>) {
     let _limit = LocalByteLimitGuard::new(TEST_LIMIT);
     let main_path = rig.directory.join("main-normal.pio");
 
-    for (index, options) in modes().iter().enumerate() {
-        let path = rig
-            .directory
-            .join(format!("rejected-normal-write-{index}.pio"));
-        assert_rejected_write(rig, &path, "normal write options", is_local_limit, || {
-            crate::write_mpi_with_options(&path, rig.main.view(), options)
-        });
-    }
+    assert_rejected_write_modes(
+        rig,
+        "rejected-normal-write",
+        "normal write options",
+        is_local_limit,
+        |p, opt| crate::write_mpi_with_options(p, rig.main.view(), opt),
+    );
     let path = rig.directory.join("rejected-normal-write.pio");
     assert_rejected_write(rig, &path, "normal write", is_local_limit, || {
         crate::write_mpi(&path, rig.main.view())
     });
 
     let pencil = Pencil::<2, 1>::new(rig.topology.clone(), rig.main_shape, [0]).unwrap();
-    assert_rejected_read(rig, &pencil, "normal read", is_local_limit, |dst| {
-        crate::read_mpi(&main_path, dst.view_mut())
-    });
-    for (index, options) in modes().iter().enumerate() {
-        assert_rejected_read(
-            rig,
-            &pencil,
-            &format!("normal read options {index}"),
-            is_local_limit,
-            |dst| crate::read_mpi_with_options(&main_path, dst.view_mut(), options),
-        );
-    }
+    assert_rejected_read_modes(
+        rig,
+        &pencil,
+        "normal read",
+        is_local_limit,
+        |dst| crate::read_mpi(&main_path, dst.view_mut()),
+        |dst, opt| crate::read_mpi_with_options(&main_path, dst.view_mut(), opt),
+    );
 
     let boundary_path = rig.directory.join("boundary-normal.pio");
     let boundary_pencil =
@@ -674,9 +708,9 @@ fn inject_boundary<T>(rig: &Rig<'_>, operation: impl FnOnce() -> T) -> (T, Snaps
 
 fn injected_allocation_ok(rig: &Rig<'_>, snapshot: &Snapshot, bytes: usize) -> bool {
     if rig.world.rank() == 0 {
-        snapshot.reached && snapshot.injected_size == Some(bytes)
+        snapshot.injected_size == Some(bytes)
     } else {
-        !snapshot.reached
+        snapshot.injected_size.is_none()
     }
 }
 
@@ -712,14 +746,13 @@ fn named_checks(rig: &Rig<'_>) {
     assert_rejected_write(rig, &created, "named create", is_named_limit, || {
         crate::write_mpi_named(&created, "big", rig.main.view())
     });
-    for (index, options) in modes().iter().enumerate() {
-        let path = rig
-            .directory
-            .join(format!("named-rejected-create-{index}.pio"));
-        assert_rejected_write(rig, &path, "named create options", is_named_limit, || {
-            crate::write_mpi_named_with_options(&path, "big", rig.main.view(), options)
-        });
-    }
+    assert_rejected_write_modes(
+        rig,
+        "named-rejected-create",
+        "named create options",
+        is_named_limit,
+        |p, opt| crate::write_mpi_named_with_options(p, "big", rig.main.view(), opt),
+    );
 
     let check_append_rejected = |label: &str, op: Box<dyn FnOnce() -> Result<(), NamedIoError>>| {
         let result = rejected(rig.world, label, op, is_named_limit);
@@ -772,25 +805,16 @@ fn named_checks(rig: &Rig<'_>) {
             && destination.as_slice() == rig.main.as_slice(),
         "named main fixture read",
     );
-    assert_rejected_read(rig, &pencil, "named read", is_named_limit, |dst| {
-        crate::read_mpi_named(&named_main_path, "main", dst.view_mut())
-    });
-    for (index, options) in modes().iter().enumerate() {
-        assert_rejected_read(
-            rig,
-            &pencil,
-            &format!("named read options {index}"),
-            is_named_limit,
-            |dst| {
-                crate::read_mpi_named_with_options(
-                    &named_main_path,
-                    "main",
-                    dst.view_mut(),
-                    options,
-                )
-            },
-        );
-    }
+    assert_rejected_read_modes(
+        rig,
+        &pencil,
+        "named read",
+        is_named_limit,
+        |dst| crate::read_mpi_named(&named_main_path, "main", dst.view_mut()),
+        |dst, opt| {
+            crate::read_mpi_named_with_options(&named_main_path, "main", dst.view_mut(), opt)
+        },
+    );
 
     let boundary_path = rig.directory.join("named-boundary.pio");
     let boundary_pencil =
@@ -852,23 +876,22 @@ fn scan_counts_checks(rig: &Rig<'_>) {
         let mut offset = 32usize;
         for i in 0..count {
             let name = format!("scan-{i:03}");
-            let total = 72 + name.len() + metadata_len + payload + 8;
             let payload_offset = offset + 72 + name.len() + metadata_len;
-            expected.push((name, payload_offset));
-            offset = offset.checked_add(total).unwrap();
+            offset = payload_offset + payload + 8;
             let result = if i == 0 {
-                crate::write_mpi_named(&path, &expected[i].0, small.view())
+                crate::write_mpi_named(&path, &name, small.view())
             } else {
-                crate::append_mpi_named(&path, &expected[i].0, small.view())
+                crate::append_mpi_named(&path, &name, small.view())
             };
             assert!(result.is_ok(), "scan fixture record {i}: {result:?}");
+            expected.push((name, payload_offset));
         }
-        let probe =
-            crate::named_mpi::scan_path_for_test(rig.topology.communicator(), &path, usize::MAX)
-                .expect("direct scan");
-        assert_eq!(probe.allreduces, 7, "scan allreduces: {count} records");
-        assert_eq!(probe.broadcasts, 2, "scan broadcasts: {count} records");
-        assert_eq!(probe.collective_reads, 0, "scan collective reads");
+        let probe = scan_once(rig, &path);
+        assert_eq!(
+            (probe.allreduces, probe.broadcasts, probe.collective_reads),
+            (7, 2, 0),
+            "scan collectives: {count} records"
+        );
         let expected_reads = if rig.world.rank() == 0 {
             3 * count + 1
         } else {
@@ -879,66 +902,47 @@ fn scan_counts_checks(rig: &Rig<'_>) {
             "scan independent reads: {count} records"
         );
         let scan = probe.scanned.expect("direct scan success");
-        assert_eq!(scan.tail, offset, "scan tail: {count} records");
-        assert_eq!(scan.size, offset, "scan size: {count} records");
-        assert_eq!(scan.records.len(), count, "scan count");
+        assert_eq!(
+            (scan.tail, scan.size, scan.records.len()),
+            (offset, offset, count)
+        );
         for (record, (name, payload_offset)) in scan.records.iter().zip(&expected) {
-            assert_eq!(record.name, name.as_bytes(), "scan name");
-            assert_eq!(record.typ, crate::ScalarType::F64.code(), "scan type");
-            assert_eq!(record.width, std::mem::size_of::<f64>(), "scan width");
-            assert_eq!(record.global, vec![size, 1], "scan global shape");
-            assert!(record.extra.is_empty(), "scan extra shape");
             assert_eq!(
-                record.payload_offset, *payload_offset,
-                "scan payload offset"
+                (
+                    record.name.as_slice(),
+                    record.typ,
+                    record.width,
+                    record.global.as_slice(),
+                    record.extra.as_slice(),
+                    record.payload_offset
+                ),
+                (
+                    name.as_bytes(),
+                    crate::ScalarType::F64.code(),
+                    8,
+                    &[size, 1][..],
+                    &[][..],
+                    *payload_offset
+                ),
             );
         }
     }
 
     let empty_path = rig.directory.join("scan-counts-empty.pio");
-    reset_file(rig.world, &empty_path);
-    support::root_status(rig.world, || {
-        std::fs::write(&empty_path, raw_container_header()).map_err(|error| error.to_string())
-    });
-    rig.world.barrier();
-    let probe =
-        crate::named_mpi::scan_path_for_test(rig.topology.communicator(), &empty_path, usize::MAX)
-            .expect("empty direct scan");
+    write_raw_named(rig, &empty_path, &raw_container_header());
+    let probe = scan_once(rig, &empty_path);
     assert_eq!(
-        (probe.allreduces, probe.broadcasts),
-        (7, 2),
-        "empty scan collectives"
+        (
+            probe.allreduces,
+            probe.broadcasts,
+            probe.collective_reads,
+            probe.independent_reads
+        ),
+        (7, 2, 0, usize::from(rig.world.rank() == 0)),
+        "empty scan counts"
     );
-    let expected_reads = usize::from(rig.world.rank() == 0);
-    assert_eq!(
-        probe.independent_reads, expected_reads,
-        "empty scan independent reads"
-    );
-    assert_eq!(probe.collective_reads, 0, "empty scan collective reads");
     let empty = probe.scanned.expect("empty scan success");
-    assert!(empty.records.is_empty(), "empty scan records");
-    assert_eq!((empty.tail, empty.size), (32, 32), "empty scan tail/size");
-}
-
-include!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/support/commit.rs"
-));
-
-fn raw_named_container(records: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = raw_container_header().to_vec();
-    for record in records {
-        out.extend_from_slice(record);
-    }
-    out
-}
-
-fn write_raw_named(rig: &Rig<'_>, path: &Path, bytes: &[u8]) {
-    reset_file(rig.world, path);
-    support::root_status(rig.world, || {
-        std::fs::write(path, bytes).map_err(|error| error.to_string())
-    });
-    rig.world.barrier();
+    assert!(empty.records.is_empty() && (empty.tail, empty.size) == (32, 32));
 }
 
 fn small_1d_array(rig: &Rig<'_>) -> PencilArray<f64, 1, 1> {
@@ -1064,6 +1068,7 @@ fn expect_scan_error(
 // T3a: every preparation and recovery step fails on all ranks with the phase
 // documented for the fixed report.
 fn catalog_fault_checks(rig: &Rig<'_>) {
+    use crate::named_mpi::ScanFault;
     let array = small_1d_array(rig);
     let path = rig.directory.join("scan-fault.pio");
     reset_file(rig.world, &path);
@@ -1075,46 +1080,28 @@ fn catalog_fault_checks(rig: &Rig<'_>) {
     let rank = rig.world.rank();
     let last = rig.world.size() - 1;
 
-    crate::ffi::FAIL_GET_SIZE.with(|fault| fault.set(0));
-    if rank == 0 {
-        crate::ffi::FAIL_GET_SIZE.with(|fault| fault.set(1));
-    }
-    expect_scan_error(
-        rig,
-        &path,
-        "scan get-size error",
-        |error| named_phase(error, "MPI_File_get_size"),
-        1,
-        0,
-    );
-    crate::ffi::FAIL_GET_SIZE.with(|fault| fault.set(0));
-
+    let run_get_size =
+        |target: i32, val: u8, label: &str, ar: usize, check: fn(&NamedIoError) -> bool| {
+            crate::ffi::FAIL_GET_SIZE.with(|f| f.set(if rank == target { val } else { 0 }));
+            expect_scan_error(rig, &path, label, check, ar, 0);
+            crate::ffi::FAIL_GET_SIZE.with(|f| f.set(0));
+        };
+    run_get_size(0, 1, "scan get-size error", 1, |e| {
+        named_phase(e, "MPI_File_get_size")
+    });
     if rig.world.size() > 1 {
-        if rank == last {
-            crate::ffi::FAIL_GET_SIZE.with(|fault| fault.set(3));
-        }
-        expect_scan_error(
-            rig,
-            &path,
-            "scan size mismatch",
-            |error| {
-                matches!(
-                    error,
-                    NamedIoError::Io(IoError::InvalidFile {
-                        reason: "file size differs between ranks"
-                    })
-                )
-            },
-            3,
-            0,
-        );
-        crate::ffi::FAIL_GET_SIZE.with(|fault| fault.set(0));
+        run_get_size(last, 3, "scan size mismatch", 3, |e| {
+            matches!(
+                e,
+                NamedIoError::Io(IoError::InvalidFile {
+                    reason: "file size differs between ranks"
+                })
+            )
+        });
     }
 
     for (label, fault) in [("error", 1u8), ("short", 2)] {
-        if rank == 0 {
-            crate::ffi::FAIL_INDEPENDENT_READ.with(|current| current.set(fault));
-        }
+        crate::ffi::FAIL_INDEPENDENT_READ.with(|c| c.set(if rank == 0 { fault } else { 0 }));
         expect_scan_error(
             rig,
             &path,
@@ -1123,11 +1110,12 @@ fn catalog_fault_checks(rig: &Rig<'_>) {
             4,
             1,
         );
-        crate::ffi::FAIL_INDEPENDENT_READ.with(|current| current.set(0));
+        crate::ffi::FAIL_INDEPENDENT_READ.with(|c| c.set(0));
     }
 
     let run_scan_fault = |target_rank: i32,
-                          fault: crate::named_mpi::ScanFault,
+                          fault: ScanFault,
+                          target_path: &Path,
                           label: &str,
                           phase: &'static str,
                           allreduces: usize,
@@ -1137,19 +1125,19 @@ fn catalog_fault_checks(rig: &Rig<'_>) {
         }
         expect_scan_error(
             rig,
-            &path,
+            target_path,
             label,
-            |error| named_phase(error, phase),
+            |e| named_phase(e, phase),
             allreduces,
             broadcasts,
         );
-        crate::named_mpi::set_scan_fault(crate::named_mpi::ScanFault::None);
+        crate::named_mpi::set_scan_fault(ScanFault::None);
     };
     let report_rank = if rig.world.size() > 1 { last } else { 0 };
     for (target_rank, fault, label, phase, allreduces, broadcasts) in [
         (
             0,
-            crate::named_mpi::ScanFault::BodyAllocation,
+            ScanFault::BodyAllocation,
             "scan root allocation named allocation",
             "named allocation",
             4,
@@ -1157,7 +1145,7 @@ fn catalog_fault_checks(rig: &Rig<'_>) {
         ),
         (
             0,
-            crate::named_mpi::ScanFault::DimensionsAllocation,
+            ScanFault::DimensionsAllocation,
             "scan root allocation named dimensions allocation",
             "named dimensions allocation",
             4,
@@ -1165,7 +1153,7 @@ fn catalog_fault_checks(rig: &Rig<'_>) {
         ),
         (
             0,
-            crate::named_mpi::ScanFault::IndexAllocation,
+            ScanFault::IndexAllocation,
             "scan root allocation named record index allocation",
             "named record index allocation",
             4,
@@ -1173,7 +1161,7 @@ fn catalog_fault_checks(rig: &Rig<'_>) {
         ),
         (
             0,
-            crate::named_mpi::ScanFault::EncodeAllocation,
+            ScanFault::EncodeAllocation,
             "scan root allocation named catalog encoding",
             "named catalog encoding",
             4,
@@ -1181,7 +1169,7 @@ fn catalog_fault_checks(rig: &Rig<'_>) {
         ),
         (
             0,
-            crate::named_mpi::ScanFault::ReportBroadcast,
+            ScanFault::ReportBroadcast,
             "scan report broadcast failure",
             "named catalog report broadcast",
             4,
@@ -1189,34 +1177,42 @@ fn catalog_fault_checks(rig: &Rig<'_>) {
         ),
         (
             report_rank,
-            crate::named_mpi::ScanFault::ReportValidation,
+            ScanFault::ReportValidation,
             "scan report validation failure",
             "named catalog preparation",
             5,
             1,
         ),
     ] {
-        run_scan_fault(target_rank, fault, label, phase, allreduces, broadcasts);
+        run_scan_fault(
+            target_rank,
+            fault,
+            &path,
+            label,
+            phase,
+            allreduces,
+            broadcasts,
+        );
     }
 
     if rig.world.size() > 1 {
         for (fault, label, phase, allreduces, broadcasts) in [
             (
-                crate::named_mpi::ScanFault::ReceiveAllocation,
+                ScanFault::ReceiveAllocation,
                 "scan receive allocation failure",
                 "named catalog preparation",
                 5,
                 1,
             ),
             (
-                crate::named_mpi::ScanFault::Decode,
+                ScanFault::Decode,
                 "scan decode failure",
                 "named catalog decode",
                 7,
                 2,
             ),
         ] {
-            run_scan_fault(last, fault, label, phase, allreduces, broadcasts);
+            run_scan_fault(last, fault, &path, label, phase, allreduces, broadcasts);
         }
     }
 
@@ -1243,9 +1239,6 @@ fn catalog_fault_checks(rig: &Rig<'_>) {
         "scan faults leave file unchanged",
     );
 
-    // T3b: fail one rank after the second chunk broadcast completes. The scan
-    // must stop at that agreement (10 collectives for a three-chunk catalog).
-    let array = small_1d_array(rig);
     let chunks = rig.directory.join("scan-chunk-failure.pio");
     reset_file(rig.world, &chunks);
     assert!(
@@ -1253,41 +1246,33 @@ fn catalog_fault_checks(rig: &Rig<'_>) {
         "chunk failure fixture write"
     );
     crate::named_mpi::set_catalog_chunk_bytes(32);
-    if rank == last {
-        crate::named_mpi::set_scan_fault(crate::named_mpi::ScanFault::ChunkBroadcast(2));
-    }
-    expect_scan_error(
-        rig,
+    run_scan_fault(
+        last,
+        ScanFault::ChunkBroadcast(2),
         &chunks,
         "scan mid-chunk failure",
-        |error| named_phase(error, "named catalog broadcast"),
+        "named catalog broadcast",
         7,
         3,
     );
-    crate::named_mpi::set_scan_fault(crate::named_mpi::ScanFault::None);
 
     // A scanner error must not poison a session or prevent a retry.
     let options = MpiIoOptions::default().mode(MpiIoMode::Collective);
     match MpiFileSession::open_read(rig.topology.communicator(), &chunks, &options) {
         Ok(mut session) => {
             if rank == last {
-                crate::named_mpi::set_scan_fault(crate::named_mpi::ScanFault::ChunkBroadcast(2));
+                crate::named_mpi::set_scan_fault(ScanFault::ChunkBroadcast(2));
             }
             let failed = session.catalog();
-            let local_ok = matches!(
-                &failed,
-                Err(MpiSessionError::Named(NamedIoError::Io(
-                    IoError::CollectivePrecondition {
-                        phase: "named catalog broadcast"
-                    }
-                )))
+            crate::named_mpi::set_scan_fault(ScanFault::None);
+            all_ranks(
+                rig.world,
+                matches!(&failed, Err(MpiSessionError::Named(e)) if named_phase(e, "named catalog broadcast")),
+                "session catalog sees chunk failure",
             );
-            all_ranks(rig.world, local_ok, "session catalog sees chunk failure");
-            crate::named_mpi::set_scan_fault(crate::named_mpi::ScanFault::None);
-            let retried = session.catalog().map_err(|error| format!("{error:?}"));
-            let retried_ok = retried
-                .as_ref()
-                .is_ok_and(|catalog| catalog.len() == 1 && catalog[0].name() == Some("abcdefghi"));
+            let retried_ok = session
+                .catalog()
+                .is_ok_and(|c| c.len() == 1 && c[0].name() == Some("abcdefghi"));
             all_ranks(rig.world, retried_ok, "session catalog retries after fault");
             all_ranks(
                 rig.world,
@@ -1295,13 +1280,11 @@ fn catalog_fault_checks(rig: &Rig<'_>) {
                 "session catalog fault close",
             );
         }
-        Err(error) => {
-            all_ranks(
-                rig.world,
-                false,
-                &format!("session catalog fault open: {error:?}"),
-            );
-        }
+        Err(error) => all_ranks(
+            rig.world,
+            false,
+            &format!("session catalog fault open: {error:?}"),
+        ),
     }
     crate::named_mpi::set_catalog_chunk_bytes(1 << 30);
 }
@@ -1309,28 +1292,33 @@ fn catalog_fault_checks(rig: &Rig<'_>) {
 // T5: scanner-level recovery contract for duplicate names, uncommitted
 // records, and the record-count limit before a short tail.
 fn catalog_contract_checks(rig: &Rig<'_>) {
+    let write_and_scan = |file: &str, bytes: &[u8]| {
+        let path = rig.directory.join(file);
+        write_raw_named(rig, &path, bytes);
+        scan_once(rig, &path).scanned.expect(file)
+    };
+
     let first = raw_single_dim_record(b"dup", 0, COMMIT);
-    let duplicate = rig.directory.join("scan-duplicate.pio");
-    write_raw_named(
-        rig,
-        &duplicate,
-        &raw_named_container(&[first.clone(), first.clone()]),
+    let scanned = write_and_scan(
+        "scan-duplicate.pio",
+        &named_container(&[first.clone(), first.clone()]),
     );
-    let probe = scan_once(rig, &duplicate);
-    let scanned = probe.scanned.expect("duplicate prefix scan");
-    assert_eq!(scanned.records.len(), 1, "duplicate keeps committed prefix");
-    assert_eq!(scanned.tail, 32 + first.len(), "duplicate stops at tail");
-    assert_eq!(scanned.size, 32 + 2 * first.len(), "duplicate file size");
+    assert_eq!(
+        (scanned.records.len(), scanned.tail, scanned.size),
+        (1, 32 + first.len(), 32 + 2 * first.len()),
+        "duplicate prefix scan"
+    );
 
-    let uncommitted = rig.directory.join("scan-uncommitted.pio");
-    let bad_marker = raw_single_dim_record(b"bad", 0, 0);
-    write_raw_named(rig, &uncommitted, &raw_named_container(&[bad_marker]));
-    let probe = scan_once(rig, &uncommitted);
-    let scanned = probe.scanned.expect("uncommitted prefix scan");
-    assert!(scanned.records.is_empty(), "uncommitted record dropped");
-    assert_eq!(scanned.tail, 32, "uncommitted tail");
+    let scanned = write_and_scan(
+        "scan-uncommitted.pio",
+        &named_container(&[raw_single_dim_record(b"bad", 0, 0)]),
+    );
+    assert!(
+        scanned.records.is_empty() && scanned.tail == 32,
+        "uncommitted record dropped"
+    );
 
-    let mut limited = raw_named_container(&[
+    let mut limited = named_container(&[
         raw_single_dim_record(b"one", 0, COMMIT),
         raw_single_dim_record(b"two", 0, COMMIT),
     ]);
@@ -1339,25 +1327,20 @@ fn catalog_contract_checks(rig: &Rig<'_>) {
     write_raw_named(rig, &limited_path, &limited);
     let probe = crate::named_mpi::scan_path_for_test(rig.topology.communicator(), &limited_path, 2)
         .expect("limit scan protocol");
-    let local_ok = matches!(
-        &probe.scanned,
-        Err(NamedIoError::Io(IoError::SizeLimit {
-            what: "catalog dataset count"
-        }))
+    all_ranks(
+        rig.world,
+        matches!(
+            &probe.scanned,
+            Err(NamedIoError::Io(IoError::SizeLimit {
+                what: "catalog dataset count"
+            }))
+        ),
+        "record limit precedes short tail",
     );
-    all_ranks(rig.world, local_ok, "record limit precedes short tail");
-    let probe = scan_once(rig, &limited_path);
-    let scanned = probe.scanned.expect("unbounded short-tail scan");
-    assert_eq!(
-        scanned.records.len(),
-        2,
-        "unbounded scan keeps both records"
-    );
-    assert_eq!(
-        scanned.size - scanned.tail,
-        1,
-        "unbounded scan reports short tail"
-    );
+    let scanned = scan_once(rig, &limited_path)
+        .scanned
+        .expect("unbounded short-tail scan");
+    assert_eq!((scanned.records.len(), scanned.size - scanned.tail), (2, 1));
 }
 
 // Codec-level checks: a round trip and every rejected structural field. These
@@ -1374,36 +1357,50 @@ fn catalog_codec_checks() {
         extra: vec![4],
         payload_offset: 32 + 72 + 1 + 40,
     };
-    let payload = 2 * 3 * 4 * 8;
-    let tail = record.payload_offset + payload + 8;
+    let tail = record.payload_offset + 2 * 3 * 4 * 8 + 8;
     let size = tail;
     let encoded = encode_catalog_for_test(std::slice::from_ref(&record)).unwrap();
     assert_eq!(encoded.len(), 48 + 1 + 3 * 8, "codec encoded length");
     let decoded = decode_catalog_for_test(&encoded, 1, tail, size).expect("codec round trip");
     assert_eq!(decoded.len(), 1);
-    assert_eq!(decoded[0].name, record.name);
-    assert_eq!(decoded[0].typ, record.typ);
-    assert_eq!(decoded[0].width, record.width);
-    assert_eq!(decoded[0].global, record.global);
-    assert_eq!(decoded[0].extra, record.extra);
-    assert_eq!(decoded[0].payload_offset, record.payload_offset);
+    assert_eq!(
+        (
+            &decoded[0].name,
+            decoded[0].typ,
+            decoded[0].width,
+            &decoded[0].global,
+            &decoded[0].extra,
+            decoded[0].payload_offset
+        ),
+        (
+            &record.name,
+            record.typ,
+            record.width,
+            &record.global,
+            &record.extra,
+            record.payload_offset
+        ),
+    );
 
     assert!(encode_catalog_for_test(&[]).unwrap().is_empty());
-    assert_eq!(
+    assert!(
         decode_catalog_for_test(&[], 0, 32, 32)
             .expect("empty catalog")
-            .len(),
-        0
+            .is_empty()
     );
-    assert!(decode_catalog_for_test(&[], 0, 33, 33).is_none());
-    assert!(decode_catalog_for_test(&encoded, 2, tail, size).is_none());
-    assert!(decode_catalog_for_test(&encoded, 0, tail, size).is_none());
-    assert!(decode_catalog_for_test(&encoded, 1, tail + 1, size).is_none());
-    assert!(decode_catalog_for_test(&encoded, 1, tail, size - 1).is_none());
-    assert!(decode_catalog_for_test(&encoded[..encoded.len() - 1], 1, tail, size).is_none());
     let mut extra = encoded.clone();
     extra.push(0);
-    assert!(decode_catalog_for_test(&extra, 1, tail, size).is_none());
+    for (bytes, count, t, s) in [
+        (&[][..], 0, 33, 33),
+        (&encoded, 2, tail, size),
+        (&encoded, 0, tail, size),
+        (&encoded, 1, tail + 1, size),
+        (&encoded, 1, tail, size - 1),
+        (&encoded[..encoded.len() - 1], 1, tail, size),
+        (&extra, 1, tail, size),
+    ] {
+        assert!(decode_catalog_for_test(bytes, count, t, s).is_none());
+    }
     for (index, value) in [
         (0usize, 0u64),
         (0, u64::MAX),
@@ -1429,19 +1426,20 @@ fn raw_checks(rig: &Rig<'_>) {
 
     let _limit = LocalByteLimitGuard::new(TEST_LIMIT);
     let pencil = Pencil::<2, 1>::new(rig.topology.clone(), rig.main_shape, [0]).unwrap();
-    assert_rejected_read(rig, &pencil, "raw read", is_local_limit, |dst| {
-        crate::read_mpi_raw(&main_raw, dst.view_mut(), RawReadOptions::default())
-    });
-    for (index, options) in modes().iter().enumerate() {
-        let read_options = RawReadOptions::default().mode(options.mode);
-        assert_rejected_read(
-            rig,
-            &pencil,
-            &format!("raw read options {index}"),
-            is_local_limit,
-            |dst| crate::read_mpi_raw(&main_raw, dst.view_mut(), read_options),
-        );
-    }
+    assert_rejected_read_modes(
+        rig,
+        &pencil,
+        "raw read",
+        is_local_limit,
+        |dst| crate::read_mpi_raw(&main_raw, dst.view_mut(), RawReadOptions::default()),
+        |dst, opt| {
+            crate::read_mpi_raw(
+                &main_raw,
+                dst.view_mut(),
+                RawReadOptions::default().mode(opt.mode),
+            )
+        },
+    );
 
     let boundary_pencil =
         Pencil::<2, 1>::new(rig.topology.clone(), rig.boundary_shape, [0]).unwrap();
@@ -1490,28 +1488,23 @@ fn chunked_checks(rig: &Rig<'_>) {
     );
 
     let _limit = LocalByteLimitGuard::new(TEST_LIMIT);
-    for (index, options) in modes().iter().enumerate() {
-        let path = rig
-            .directory
-            .join(format!("rejected-chunked-write-{index}.pio"));
-        assert_rejected_write(rig, &path, "chunked write", is_local_limit, || {
-            crate::write_mpi_chunked(&path, rig.main.view(), options)
-        });
-    }
+    assert_rejected_write_modes(
+        rig,
+        "rejected-chunked-write",
+        "chunked write",
+        is_local_limit,
+        |p, opt| crate::write_mpi_chunked(p, rig.main.view(), opt),
+    );
 
     let pencil = Pencil::<2, 1>::new(rig.topology.clone(), rig.main_shape, [0]).unwrap();
-    assert_rejected_read(rig, &pencil, "chunked read", is_local_limit, |dst| {
-        crate::read_mpi_chunked(&main_chunked, dst.view_mut(), &MpiIoOptions::default())
-    });
-    for (index, options) in modes().iter().enumerate() {
-        assert_rejected_read(
-            rig,
-            &pencil,
-            &format!("chunked read options {index}"),
-            is_local_limit,
-            |dst| crate::read_mpi_chunked(&main_chunked, dst.view_mut(), options),
-        );
-    }
+    assert_rejected_read_modes(
+        rig,
+        &pencil,
+        "chunked read",
+        is_local_limit,
+        |dst| crate::read_mpi_chunked(&main_chunked, dst.view_mut(), &MpiIoOptions::default()),
+        |dst, opt| crate::read_mpi_chunked(&main_chunked, dst.view_mut(), opt),
+    );
 
     let boundary_pencil =
         Pencil::<2, 1>::new(rig.topology.clone(), rig.boundary_shape, [0]).unwrap();
@@ -1564,6 +1557,11 @@ fn chunked_checks(rig: &Rig<'_>) {
     );
 }
 
+#[cfg(feature = "parallel-hdf5")]
+type PairViews<'a> = [pencil_array::PencilArrayView<'a, f64, 2, 1>; 2];
+type PairViewsMut<'a> = [pencil_array::PencilArrayViewMut<'a, f64, 2, 1>; 2];
+type CollectionResult = Result<(), CollectionIoError>;
+
 fn collection_checks(rig: &Rig<'_>) {
     let size = rig.world.size() as usize;
     let main_shape = [size + 1, COLLECTION_COLUMNS];
@@ -1606,106 +1604,102 @@ fn collection_checks(rig: &Rig<'_>) {
     let named_main_bytes = support::root_read(rig.world, &named_main_path);
 
     let _limit = LocalByteLimitGuard::new(TEST_LIMIT);
-    let rejected_write = |path: PathBuf, label: &str, options: Option<&MpiIoOptions>| {
-        reset_file(rig.world, &path);
-        let staging_before = crate::collections::STAGING_CALLS.with(Cell::get);
-        let result = rejected(
-            rig.world,
-            label,
-            || {
-                let views = [main0.view(), main1.view()];
-                match options {
-                    Some(options) => {
-                        crate::write_mpi_collection_with_options(&path, comm, &views, options)
-                    }
-                    None => crate::write_mpi_collection(&path, comm, &views),
-                }
-            },
-            is_collection_limit,
-        );
-        all_ranks(rig.world, result.is_err(), label);
-        all_ranks(rig.world, !path.exists(), label);
-        all_ranks(
-            rig.world,
-            crate::collections::STAGING_CALLS.with(Cell::get) == staging_before,
-            "collection rejection does not stage",
-        );
-    };
+    let rejected_write =
+        |path: PathBuf,
+         label: &str,
+         check_staging: bool,
+         op: &mut dyn FnMut(&Path) -> Result<(), CollectionIoError>| {
+            if check_staging {
+                reset_file(rig.world, &path);
+            }
+            let staging_before = crate::collections::STAGING_CALLS.with(Cell::get);
+            let result = rejected(rig.world, label, || op(&path), is_collection_limit);
+            all_ranks(rig.world, result.is_err() && !path.exists(), label);
+            if check_staging {
+                all_ranks(
+                    rig.world,
+                    crate::collections::STAGING_CALLS.with(Cell::get) == staging_before,
+                    "collection rejection does not stage",
+                );
+            }
+        };
 
     rejected_write(
         rig.directory.join("rejected-collection.pio"),
         "collection write",
-        None,
+        true,
+        &mut |p| crate::write_mpi_collection(p, comm, &[main0.view(), main1.view()]),
     );
     for (index, options) in modes().iter().enumerate() {
         rejected_write(
             rig.directory
                 .join(format!("rejected-collection-{index}.pio")),
             "collection write options",
-            Some(options),
+            true,
+            &mut |p| {
+                crate::write_mpi_collection_with_options(
+                    p,
+                    comm,
+                    &[main0.view(), main1.view()],
+                    options,
+                )
+            },
         );
     }
 
-    let discarded = |path: PathBuf, label: &str, options: Option<&MpiIoOptions>| {
-        let mut d0 = array_for(rig.topology, main_shape, -7.0);
-        let mut d1 = array_for(rig.topology, main_shape, -7.0);
-        let before0 = d0.as_slice().to_vec();
-        let before1 = d1.as_slice().to_vec();
-        let staging_before = crate::collections::STAGING_CALLS.with(Cell::get);
-        let result = rejected(
-            rig.world,
-            label,
-            || {
-                let mut views = [d0.view_mut(), d1.view_mut()];
-                match options {
-                    Some(options) => {
-                        crate::read_mpi_collection_with_options(&path, comm, &mut views, options)
-                    }
-                    None => crate::read_mpi_collection(&path, comm, &mut views),
-                }
-            },
-            is_collection_limit,
-        );
-        all_ranks(rig.world, result.is_err(), label);
-        all_ranks(
-            rig.world,
-            d0.as_slice() == before0.as_slice() && d1.as_slice() == before1.as_slice(),
-            label,
-        );
-        all_ranks(
-            rig.world,
-            crate::collections::STAGING_CALLS.with(Cell::get) == staging_before,
-            "collection read rejection does not stage",
-        );
-    };
-    discarded(main_path.clone(), "collection read", None);
+    let check_rejected_read =
+        |label: &str,
+         check_staging: bool,
+         op: &mut dyn FnMut(&mut PairViewsMut<'_>) -> CollectionResult| {
+            let mut d0 = array_for(rig.topology, main_shape, -7.0);
+            let mut d1 = array_for(rig.topology, main_shape, -7.0);
+            let (before0, before1) = (d0.as_slice().to_vec(), d1.as_slice().to_vec());
+            let staging_before = crate::collections::STAGING_CALLS.with(Cell::get);
+            let result = rejected(
+                rig.world,
+                label,
+                || op(&mut [d0.view_mut(), d1.view_mut()]),
+                is_collection_limit,
+            );
+            all_ranks(
+                rig.world,
+                result.is_err() && d0.as_slice() == before0 && d1.as_slice() == before1,
+                label,
+            );
+            if check_staging {
+                all_ranks(
+                    rig.world,
+                    crate::collections::STAGING_CALLS.with(Cell::get) == staging_before,
+                    "collection read rejection does not stage",
+                );
+            }
+        };
+    check_rejected_read("collection read", true, &mut |v| {
+        crate::read_mpi_collection(&main_path, comm, v)
+    });
     for (index, options) in modes().iter().enumerate() {
-        discarded(
-            main_path.clone(),
+        check_rejected_read(
             &format!("collection read options {index}"),
-            Some(options),
+            true,
+            &mut |v| crate::read_mpi_collection_with_options(&main_path, comm, v, options),
         );
     }
 
-    let rejected_named = |path: PathBuf, label: &str, options: &MpiIoOptions| {
-        let result = rejected(
-            rig.world,
-            label,
-            || {
-                let views = [main0.view(), main1.view()];
-                crate::write_mpi_named_collection(&path, "big", comm, &views, options)
-            },
-            is_collection_limit,
-        );
-        all_ranks(rig.world, result.is_err(), label);
-        all_ranks(rig.world, !path.exists(), label);
-    };
     for (index, options) in modes().iter().enumerate() {
-        rejected_named(
+        rejected_write(
             rig.directory
                 .join(format!("rejected-named-collection-{index}.pio")),
             "named collection write",
-            options,
+            false,
+            &mut |p| {
+                crate::write_mpi_named_collection(
+                    p,
+                    "big",
+                    comm,
+                    &[main0.view(), main1.view()],
+                    options,
+                )
+            },
         );
     }
     for (index, options) in modes().iter().enumerate() {
@@ -1713,38 +1707,11 @@ fn collection_checks(rig: &Rig<'_>) {
             rig.world,
             "named collection append",
             || {
-                let views = [main0.view(), main1.view()];
-                crate::append_mpi_named_collection(&named_main_path, "big", comm, &views, options)
-            },
-            is_collection_limit,
-        );
-        all_ranks(
-            rig.world,
-            result.is_err(),
-            &format!("named append options {index}"),
-        );
-        all_ranks(
-            rig.world,
-            support::root_read(rig.world, &named_main_path) == named_main_bytes,
-            "named collection append file unchanged",
-        );
-    }
-
-    for (index, options) in modes().iter().enumerate() {
-        let mut d0 = array_for(rig.topology, main_shape, -7.0);
-        let mut d1 = array_for(rig.topology, main_shape, -7.0);
-        let before0 = d0.as_slice().to_vec();
-        let before1 = d1.as_slice().to_vec();
-        let result = rejected(
-            rig.world,
-            &format!("named collection read {index}"),
-            || {
-                let mut views = [d0.view_mut(), d1.view_mut()];
-                crate::read_mpi_named_collection(
+                crate::append_mpi_named_collection(
                     &named_main_path,
-                    "main",
+                    "big",
                     comm,
-                    &mut views,
+                    &[main0.view(), main1.view()],
                     options,
                 )
             },
@@ -1752,110 +1719,57 @@ fn collection_checks(rig: &Rig<'_>) {
         );
         all_ranks(
             rig.world,
-            result.is_err(),
-            &format!("named collection read {index} rejected"),
+            result.is_err() && support::root_read(rig.world, &named_main_path) == named_main_bytes,
+            &format!("named append options {index}"),
         );
-        all_ranks(
-            rig.world,
-            d0.as_slice() == before0.as_slice() && d1.as_slice() == before1.as_slice(),
-            "named collection read destination unchanged",
-        );
+    }
+    for (index, options) in modes().iter().enumerate() {
+        check_rejected_read(&format!("named collection read {index}"), false, &mut |v| {
+            crate::read_mpi_named_collection(&named_main_path, "main", comm, v, options)
+        });
     }
 
-    fn check_boundary_read<F>(
-        rig: &Rig<'_>,
-        boundary_shape: [usize; 2],
-        boundary0: &PencilArray<f64, 2, 1>,
-        boundary1: &PencilArray<f64, 2, 1>,
-        label: &str,
-        read_op: F,
-    ) where
-        F: FnOnce(
-            &mut [pencil_array::PencilArrayViewMut<'_, f64, 2, 1>; 2],
-        ) -> Result<(), CollectionIoError>,
-    {
-        let mut d0 = array_for(rig.topology, boundary_shape, -7.0);
-        let mut d1 = array_for(rig.topology, boundary_shape, -7.0);
-        let mut views = [d0.view_mut(), d1.view_mut()];
-        all_ranks(
-            rig.world,
-            read_op(&mut views).is_ok(),
-            &format!("{label} read"),
-        );
-        all_ranks(
-            rig.world,
-            d0.as_slice() == boundary0.as_slice() && d1.as_slice() == boundary1.as_slice(),
-            &format!("{label} values"),
-        );
-    }
+    let check_boundary_pair =
+        |label: &str,
+         write_ok: bool,
+         read_op: &mut dyn FnMut(&mut PairViewsMut<'_>) -> CollectionResult| {
+            all_ranks(rig.world, write_ok, &format!("{label} write"));
+            let mut d0 = array_for(rig.topology, boundary_shape, -7.0);
+            let mut d1 = array_for(rig.topology, boundary_shape, -7.0);
+            all_ranks(
+                rig.world,
+                read_op(&mut [d0.view_mut(), d1.view_mut()]).is_ok()
+                    && d0.as_slice() == boundary0.as_slice()
+                    && d1.as_slice() == boundary1.as_slice(),
+                label,
+            );
+        };
+    let bviews = || [boundary0.view(), boundary1.view()];
     for (index, options) in modes().iter().enumerate() {
         let path = rig
             .directory
             .join(format!("boundary-collection-{index}.pio"));
         reset_file(rig.world, &path);
-        all_ranks(
-            rig.world,
-            crate::write_mpi_collection_with_options(
-                &path,
-                comm,
-                &[boundary0.view(), boundary1.view()],
-                options,
-            )
-            .is_ok(),
-            "collection boundary write",
-        );
-        check_boundary_read(
-            rig,
-            boundary_shape,
-            &boundary0,
-            &boundary1,
+        check_boundary_pair(
             "collection boundary",
-            |v| crate::read_mpi_collection_with_options(&path, comm, v, options),
+            crate::write_mpi_collection_with_options(&path, comm, &bviews(), options).is_ok(),
+            &mut |v| crate::read_mpi_collection_with_options(&path, comm, v, options),
         );
 
         let named = rig
             .directory
             .join(format!("boundary-named-collection-{index}.pio"));
         reset_file(rig.world, &named);
-        all_ranks(
-            rig.world,
-            crate::write_mpi_named_collection(
-                &named,
-                "boundary",
-                comm,
-                &[boundary0.view(), boundary1.view()],
-                options,
-            )
-            .is_ok(),
-            "named collection boundary write",
-        );
-        check_boundary_read(
-            rig,
-            boundary_shape,
-            &boundary0,
-            &boundary1,
+        check_boundary_pair(
             "named collection boundary",
-            |v| crate::read_mpi_named_collection(&named, "boundary", comm, v, options),
+            crate::write_mpi_named_collection(&named, "boundary", comm, &bviews(), options).is_ok(),
+            &mut |v| crate::read_mpi_named_collection(&named, "boundary", comm, v, options),
         );
-        all_ranks(
-            rig.world,
-            crate::append_mpi_named_collection(
-                &named,
-                "appended",
-                comm,
-                &[boundary0.view(), boundary1.view()],
-                options,
-            )
-            .is_ok(),
+        check_boundary_pair(
             "named collection boundary append",
-        );
-        check_boundary_read(
-            rig,
-            boundary_shape,
-            &boundary0,
-            &boundary1,
-            "named collection boundary append",
-            |v| crate::read_mpi_named_collection(&named, "appended", comm, v, options),
+            crate::append_mpi_named_collection(&named, "appended", comm, &bviews(), options)
+                .is_ok(),
+            &mut |v| crate::read_mpi_named_collection(&named, "appended", comm, v, options),
         );
     }
 
@@ -1872,22 +1786,21 @@ fn collection_checks(rig: &Rig<'_>) {
         rig,
         &injected_path,
         "collection staging",
-        || {
-            let views = [boundary0.view(), boundary1.view()];
-            crate::write_mpi_collection(&injected_path, comm, &views)
-        },
+        || crate::write_mpi_collection(&injected_path, comm, &bviews()),
         collection_injected_variant,
     );
 
     let boundary_collection_path = rig.directory.join("boundary-collection-0.pio");
     let mut d0 = array_for(rig.topology, boundary_shape, -7.0);
     let mut d1 = array_for(rig.topology, boundary_shape, -7.0);
-    let before0 = d0.as_slice().to_vec();
-    let before1 = d1.as_slice().to_vec();
+    let (before0, before1) = (d0.as_slice().to_vec(), d1.as_slice().to_vec());
     let payload_calls = crate::ffi::test_payload_calls();
     let (result, snapshot) = inject_boundary(rig, || {
-        let mut views = [d0.view_mut(), d1.view_mut()];
-        crate::read_mpi_collection(&boundary_collection_path, comm, &mut views)
+        crate::read_mpi_collection(
+            &boundary_collection_path,
+            comm,
+            &mut [d0.view_mut(), d1.view_mut()],
+        )
     });
     assert_injected_allocation(
         rig,
@@ -1897,18 +1810,11 @@ fn collection_checks(rig: &Rig<'_>) {
     );
     all_ranks(
         rig.world,
-        collection_injected_variant(&result),
-        "collection read staging failure variants",
-    );
-    all_ranks(
-        rig.world,
-        d0.as_slice() == before0.as_slice() && d1.as_slice() == before1.as_slice(),
-        "collection read staging destination unchanged",
-    );
-    all_ranks(
-        rig.world,
-        payload_calls == crate::ffi::test_payload_calls(),
-        "collection read staging has no payload call",
+        collection_injected_variant(&result)
+            && d0.as_slice() == before0
+            && d1.as_slice() == before1
+            && payload_calls == crate::ffi::test_payload_calls(),
+        "collection read staging failure contract",
     );
 }
 
@@ -1921,7 +1827,7 @@ fn session_rejected_ok(rig: &Rig<'_>, op: impl FnOnce() -> Result<(), MpiSession
     let snapshot = probe.finish();
     let local_ok = error.as_ref().err().is_some_and(is_session_limit)
         && snapshot.matching == 0
-        && !snapshot.reached
+        && snapshot.injected_size.is_none()
         && file_calls == crate::ffi::FILE_CALLS.with(Cell::get)
         && at_calls == crate::ffi::test_at_calls()
         && payload_calls == crate::ffi::test_payload_calls();
@@ -1946,8 +1852,6 @@ fn session_checks(rig: &Rig<'_>) {
     let _limit = LocalByteLimitGuard::new(TEST_LIMIT);
     let size = rig.world.size() as usize;
     let small = array_for(rig.topology, [size, 512], 200.0);
-    let boundary_pencil =
-        Pencil::<2, 1>::new(rig.topology.clone(), rig.boundary_shape, [0]).unwrap();
 
     for mode in [MpiIoMode::Collective, MpiIoMode::Independent] {
         let path = rig.directory.join(format!("session-{mode:?}.pio"));
@@ -1974,20 +1878,17 @@ fn session_checks(rig: &Rig<'_>) {
                     "session main fixture write",
                     unlimited(|| session.write_named("main", rig.main.view())).is_ok(),
                 );
-                let mut main_destination = array_for(rig.topology, rig.main_shape, -7.0);
-                let main_read =
-                    unlimited(|| session.read_named("main", main_destination.view_mut()));
+                let mut main_dst = array_for(rig.topology, rig.main_shape, -7.0);
                 check(
                     &mut failures,
                     "session main fixture read",
-                    main_read.is_ok() && main_destination.as_slice() == rig.main.as_slice(),
+                    unlimited(|| session.read_named("main", main_dst.view_mut())).is_ok()
+                        && main_dst.as_slice() == rig.main.as_slice(),
                 );
-                let before = main_destination.as_slice().to_vec();
-                let read_rej_ok =
-                    session_rejected_ok(rig, || {
-                        session.read_named("main", main_destination.view_mut())
-                    }) && all_ranks_ok(rig.world, main_destination.as_slice() == before.as_slice());
-                if !read_rej_ok {
+                let before = main_dst.as_slice().to_vec();
+                if !(session_rejected_ok(rig, || session.read_named("main", main_dst.view_mut()))
+                    && all_ranks_ok(rig.world, main_dst.as_slice() == before))
+                {
                     failures.push("session rejected read");
                 }
 
@@ -1996,14 +1897,12 @@ fn session_checks(rig: &Rig<'_>) {
                     "session boundary write",
                     session.write_named("boundary", rig.boundary.view()).is_ok(),
                 );
-                let mut destination =
-                    PencilArray::from_elem(boundary_pencil.clone(), ExtraShape::scalar(), -7.0)
-                        .unwrap();
-                let boundary_read = session.read_named("boundary", destination.view_mut());
+                let mut dst = array_for(rig.topology, rig.boundary_shape, -7.0);
                 check(
                     &mut failures,
                     "session boundary read",
-                    boundary_read.is_ok() && destination.as_slice() == rig.boundary.as_slice(),
+                    session.read_named("boundary", dst.view_mut()).is_ok()
+                        && dst.as_slice() == rig.boundary.as_slice(),
                 );
 
                 let write_inj = session_injected_local_ok(rig, || {
@@ -2011,13 +1910,11 @@ fn session_checks(rig: &Rig<'_>) {
                 });
                 check(&mut failures, "session write allocation failure", write_inj);
 
-                let mut destination =
-                    PencilArray::from_elem(boundary_pencil.clone(), ExtraShape::scalar(), -7.0)
-                        .unwrap();
-                let before = destination.as_slice().to_vec();
+                let mut dst = array_for(rig.topology, rig.boundary_shape, -7.0);
+                let before = dst.as_slice().to_vec();
                 let read_inj = session_injected_local_ok(rig, || {
-                    session.read_named("boundary", destination.view_mut())
-                }) && destination.as_slice() == before.as_slice();
+                    session.read_named("boundary", dst.view_mut())
+                }) && dst.as_slice() == before;
                 check(&mut failures, "session read allocation failure", read_inj);
 
                 check(
@@ -2025,19 +1922,22 @@ fn session_checks(rig: &Rig<'_>) {
                     "session reuse write",
                     session.write_named("after", small.view()).is_ok(),
                 );
-                let mut destination = array_for(rig.topology, [size, 512], -7.0);
-                let after_read = session.read_named("after", destination.view_mut());
+                let mut dst = array_for(rig.topology, [size, 512], -7.0);
                 check(
                     &mut failures,
                     "session reuse read",
-                    after_read.is_ok() && destination.as_slice() == small.as_slice(),
+                    session.read_named("after", dst.view_mut()).is_ok()
+                        && dst.as_slice() == small.as_slice(),
                 );
                 check(&mut failures, "session close", session.close().is_ok());
             }
             Err(_) => failures.push("session create"),
         }
-        let total = all_sum(rig.world, failures.len() as u64);
-        assert_eq!(total, 0, "session {mode:?} local failures: {failures:?}");
+        assert_eq!(
+            all_sum(rig.world, failures.len() as u64),
+            0,
+            "session {mode:?} local failures: {failures:?}"
+        );
     }
 }
 
@@ -2057,15 +1957,9 @@ fn empty_checks(rig: &Rig<'_>) {
 
     let _limit = LocalByteLimitGuard::new(EMPTY_LIMIT);
     let path = rig.directory.join("rejected-empty.pio");
-    reset_file(rig.world, &path);
-    let result = rejected(
-        rig.world,
-        "empty rank write",
-        || crate::write_mpi(&path, empty.view()),
-        is_local_limit,
-    );
-    all_ranks(rig.world, result.is_err(), "empty rank write rejected");
-    all_ranks(rig.world, !path.exists(), "empty rank write path absent");
+    assert_rejected_write(rig, &path, "empty rank write", is_local_limit, || {
+        crate::write_mpi(&path, empty.view())
+    });
 }
 
 #[cfg(feature = "parallel-hdf5")]
@@ -2075,55 +1969,51 @@ fn hdf5_checks(rig: &Rig<'_>) {
     let a = array_for(rig.topology, [size, 128], 10.0);
     let b = array_for(rig.topology, [size, 128], 20.0);
     let comm = rig.topology.communicator();
-    let path = rig.directory.join("collection.h5");
-    reset_file(rig.world, &path);
-    all_ranks(
-        rig.world,
-        {
-            let views = [a.view(), b.view()];
-            crate::write_hdf5_collection(&path, comm, &views).is_ok()
-        },
-        "HDF5 collection is not subject to the MPI local byte limit",
-    );
-    let mut da = array_for(rig.topology, [size, 128], -1.0);
-    let mut db = array_for(rig.topology, [size, 128], -1.0);
-    all_ranks(
-        rig.world,
-        {
-            let mut views = [da.view_mut(), db.view_mut()];
-            crate::read_hdf5_collection(&path, comm, &mut views).is_ok()
-        },
-        "HDF5 collection read is not subject to the MPI local byte limit",
-    );
-    all_ranks(
-        rig.world,
-        da.as_slice() == a.as_slice() && db.as_slice() == b.as_slice(),
-        "HDF5 collection values",
-    );
 
-    let named_path = rig.directory.join("named-collection.h5");
-    reset_file(rig.world, &named_path);
-    let write_options = crate::Hdf5WriteOptions::default();
-    all_ranks(
-        rig.world,
-        {
-            let views = [a.view(), b.view()];
-            crate::write_hdf5_named_collection(&named_path, "named", comm, &views, &write_options)
-                .is_ok()
-        },
-        "named HDF5 collection is not subject to the MPI local byte limit",
+    let check_hdf5_roundtrip =
+        |file: &str,
+         label: &str,
+         check_values: bool,
+         write_op: &mut dyn FnMut(&Path, &PairViews<'_>) -> CollectionResult,
+         read_op: &mut dyn FnMut(&Path, &mut PairViewsMut<'_>) -> CollectionResult| {
+            let path = rig.directory.join(file);
+            reset_file(rig.world, &path);
+            all_ranks(
+                rig.world,
+                write_op(&path, &[a.view(), b.view()]).is_ok(),
+                label,
+            );
+            let mut da = array_for(rig.topology, [size, 128], -1.0);
+            let mut db = array_for(rig.topology, [size, 128], -1.0);
+            all_ranks(
+                rig.world,
+                read_op(&path, &mut [da.view_mut(), db.view_mut()]).is_ok(),
+                &format!("{label} read"),
+            );
+            if check_values {
+                all_ranks(
+                    rig.world,
+                    da.as_slice() == a.as_slice() && db.as_slice() == b.as_slice(),
+                    "HDF5 collection values",
+                );
+            }
+        };
+
+    check_hdf5_roundtrip(
+        "collection.h5",
+        "HDF5 collection is not subject to the MPI local byte limit",
+        true,
+        &mut |p, v| crate::write_hdf5_collection(p, comm, v),
+        &mut |p, v| crate::read_hdf5_collection(p, comm, v),
     );
+    let write_options = crate::Hdf5WriteOptions::default();
     let read_options = crate::Hdf5ReadOptions::default();
-    let mut da = array_for(rig.topology, [size, 128], -1.0);
-    let mut db = array_for(rig.topology, [size, 128], -1.0);
-    all_ranks(
-        rig.world,
-        {
-            let mut views = [da.view_mut(), db.view_mut()];
-            crate::read_hdf5_named_collection(&named_path, "named", comm, &mut views, &read_options)
-                .is_ok()
-        },
-        "named HDF5 collection read is not subject to the MPI local byte limit",
+    check_hdf5_roundtrip(
+        "named-collection.h5",
+        "named HDF5 collection is not subject to the MPI local byte limit",
+        false,
+        &mut |p, v| crate::write_hdf5_named_collection(p, "named", comm, v, &write_options),
+        &mut |p, v| crate::read_hdf5_named_collection(p, "named", comm, v, &read_options),
     );
 
     hdf5_filter_capability_checks(rig);
@@ -2140,18 +2030,20 @@ fn hdf5_filter_capability_checks(rig: &Rig<'_>) {
     let comm = rig.topology.communicator();
     let path = rig.directory.join("filter-capability-named.h5");
     reset_file(rig.world, &path);
-    // Named collections prepend the member index, so the combined rank is 3.
     let options = |shuffle: bool| {
-        let options = crate::Hdf5WriteOptions::default().chunks([1, 1, 1]);
+        let opt = crate::Hdf5WriteOptions::default().chunks([1, 1, 1]);
         if shuffle {
-            options.shuffle(true)
+            opt.shuffle(true)
         } else {
-            options.deflate(0)
+            opt.deflate(0)
         }
     };
-    let inject = |flags: Option<u32>| {
-        let flags = if rig.world.rank() == 0 { flags } else { None };
+    let with_injected = |op: &mut dyn FnMut() -> Result<(), CollectionIoError>| {
+        let flags = (rig.world.rank() == 0).then_some(0);
         crate::ffi::FILTER_CAPABILITIES.with(|f| f.set(flags));
+        let res = op();
+        crate::ffi::FILTER_CAPABILITIES.with(|f| f.set(None));
+        res
     };
     let capability_variant = |result: &Result<(), CollectionIoError>| {
         matches!(
@@ -2164,31 +2056,31 @@ fn hdf5_filter_capability_checks(rig: &Rig<'_>) {
         )
     };
 
-    inject(Some(0));
-    let write = {
-        let views = [a.view(), b.view()];
-        crate::write_hdf5_named_collection(&path, "filtered", comm, &views, &options(false))
-    };
-    inject(None);
+    let write = with_injected(&mut || {
+        crate::write_hdf5_named_collection(
+            &path,
+            "filtered",
+            comm,
+            &[a.view(), b.view()],
+            &options(false),
+        )
+    });
     all_ranks(
         rig.world,
-        capability_variant(&write),
-        "named HDF5 collection write keeps the named capability variant",
-    );
-    all_ranks(
-        rig.world,
-        !path.exists(),
-        "named HDF5 capability failure creates no file",
+        capability_variant(&write) && !path.exists(),
+        "named HDF5 collection write capability failure",
     );
 
-    // Member incompatibility is detected before the named layer's query.
     let mismatched = array_for(rig.topology, [size, 64], 50.0);
-    inject(Some(0));
-    let incompatible = {
-        let views = [a.view(), mismatched.view()];
-        crate::write_hdf5_named_collection(&path, "mixed", comm, &views, &options(true))
-    };
-    inject(None);
+    let incompatible = with_injected(&mut || {
+        crate::write_hdf5_named_collection(
+            &path,
+            "mixed",
+            comm,
+            &[a.view(), mismatched.view()],
+            &options(true),
+        )
+    });
     all_ranks(
         rig.world,
         matches!(incompatible, Err(CollectionIoError::Incompatible { .. })),
@@ -2197,65 +2089,58 @@ fn hdf5_filter_capability_checks(rig: &Rig<'_>) {
 
     all_ranks(
         rig.world,
-        {
-            let views = [a.view(), b.view()];
-            crate::write_hdf5_named_collection(&path, "filtered", comm, &views, &options(false))
-        }
+        crate::write_hdf5_named_collection(
+            &path,
+            "filtered",
+            comm,
+            &[a.view(), b.view()],
+            &options(false),
+        )
         .is_ok(),
         "valid filtered named HDF5 write recovers",
     );
-    inject(Some(0));
-    let append = {
-        let views = [a.view(), b.view()];
-        crate::append_hdf5_named_collection(&path, "filtered-append", comm, &views, &options(true))
-    };
-    inject(None);
+    let append = with_injected(&mut || {
+        crate::append_hdf5_named_collection(
+            &path,
+            "filtered-append",
+            comm,
+            &[a.view(), b.view()],
+            &options(true),
+        )
+    });
     all_ranks(
         rig.world,
         capability_variant(&append),
-        "named HDF5 collection append keeps the named capability variant",
+        "named HDF5 collection append capability variant",
     );
     all_ranks(
         rig.world,
-        {
-            let views = [a.view(), b.view()];
-            crate::append_hdf5_named_collection(
-                &path,
-                "filtered-append",
-                comm,
-                &views,
-                &options(true),
-            )
-        }
+        crate::append_hdf5_named_collection(
+            &path,
+            "filtered-append",
+            comm,
+            &[a.view(), b.view()],
+            &options(true),
+        )
         .is_ok(),
         "valid filtered named HDF5 append recovers",
     );
 
-    // Read controls carry no filter request, so the injected capability never
-    // participates and the filtered file still reads back.
     let mut da = array_for(rig.topology, [size, 128], -1.0);
     let mut db = array_for(rig.topology, [size, 128], -2.0);
-    inject(Some(0));
-    let read = {
-        let mut views = [da.view_mut(), db.view_mut()];
+    let read = with_injected(&mut || {
         crate::read_hdf5_named_collection(
             &path,
             "filtered",
             comm,
-            &mut views,
+            &mut [da.view_mut(), db.view_mut()],
             &crate::Hdf5ReadOptions::default(),
         )
-    };
-    inject(None);
+    });
     all_ranks(
         rig.world,
-        read.is_ok(),
-        "named HDF5 collection read skips the query",
-    );
-    all_ranks(
-        rig.world,
-        da.as_slice() == a.as_slice() && db.as_slice() == b.as_slice(),
-        "named HDF5 collection filtered values",
+        read.is_ok() && da.as_slice() == a.as_slice() && db.as_slice() == b.as_slice(),
+        "named HDF5 collection read skips query and matches filtered values",
     );
 }
 
@@ -2281,14 +2166,13 @@ fn metadata_allocation_failure(rig: &Rig<'_>) {
         (result, probe.finish())
     };
     let local_ok = if rig.world.rank() == 0 {
-        snapshot.reached
-            && snapshot.injected_size == Some(rank_request)
+        snapshot.injected_size == Some(rank_request)
             && matches!(
                 &result,
                 Err(IoError::AllocationFailed { requested }) if *requested == rank_request
             )
     } else {
-        !snapshot.reached && result.is_ok()
+        snapshot.injected_size.is_none() && result.is_ok()
     };
     all_ranks(rig.world, local_ok, "build_layout metadata injection");
     let agreement =

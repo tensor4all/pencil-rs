@@ -1,5 +1,20 @@
 use super::*;
 
+#[cfg(feature = "mpi")]
+fn pack_i32(values: impl IntoIterator<Item = i32>, count: usize, label: &str) -> Vec<u8> {
+    let mut packed = Vec::with_capacity(count * i32::WIDTH);
+    for value in values {
+        value.encode_le(&mut packed);
+    }
+    assert_eq!(packed.len(), count * i32::WIDTH, "{label}");
+    packed
+}
+
+#[cfg(feature = "mpi")]
+fn decode_i32_at(packed: &[u8], flat: usize) -> i32 {
+    i32::decode_le(&packed[flat * i32::WIDTH..][..i32::WIDTH])
+}
+
 #[test]
 fn float_codec_preserves_ieee_bits() {
     assert_eq!(
@@ -12,8 +27,10 @@ fn float_codec_preserves_ieee_bits() {
     ] {
         let mut bytes = Vec::new();
         f32::from_bits(bits).encode_le(&mut bytes);
-        assert_eq!(bytes, bits.to_le_bytes());
-        assert_eq!(f32::decode_le(&bytes).to_bits(), bits);
+        assert_eq!(
+            (bytes.as_slice(), f32::decode_le(&bytes).to_bits()),
+            (&bits.to_le_bytes()[..], bits)
+        );
     }
     for bits in [
         0,
@@ -26,12 +43,14 @@ fn float_codec_preserves_ieee_bits() {
     ] {
         let mut bytes = Vec::new();
         f64::from_bits(bits).encode_le(&mut bytes);
-        assert_eq!(bytes, bits.to_le_bytes());
-        assert_eq!(f64::decode_le(&bytes).to_bits(), bits);
+        assert_eq!(
+            (bytes.as_slice(), f64::decode_le(&bytes).to_bits()),
+            (&bits.to_le_bytes()[..], bits)
+        );
     }
 }
 
-#[cfg(all(test, feature = "mpi"))]
+#[cfg(feature = "mpi")]
 #[test]
 fn column_major_decode_uses_spatial_then_extra_prefix_strides() {
     // v4 canonical dims are [spatial..., extra...] column-major, so axis 0 is
@@ -42,28 +61,25 @@ fn column_major_decode_uses_spatial_then_extra_prefix_strides() {
     // with extents [3, 4, 2].
     let physical_spatial = [3usize, 4, 2];
     let elements = 144usize;
-    // Distinct digits per axis make every swapped or row-major stride visible.
     let tag = |x: usize, y: usize, z: usize, e0: usize, e1: usize| -> i32 {
         (x + 10 * y + 100 * z + 1000 * e0 + 10000 * e1) as i32
     };
 
     // Independent column-major payload: x is fastest, e1 outermost.
-    let mut packed = Vec::with_capacity(elements * i32::WIDTH);
-    for e1 in 0..extra[1] {
-        for e0 in 0..extra[0] {
-            for z in 0..logical_spatial[2] {
-                for y in 0..logical_spatial[1] {
-                    for x in 0..logical_spatial[0] {
-                        tag(x, y, z, e0, e1).encode_le(&mut packed);
-                    }
-                }
-            }
-        }
-    }
-    assert_eq!(
-        packed.len(),
-        elements * i32::WIDTH,
-        "CM_IO_V4_PHYSICAL_DECODE staging"
+    let coords = || {
+        (0..extra[1]).flat_map(move |e1| {
+            (0..extra[0]).flat_map(move |e0| {
+                (0..logical_spatial[2]).flat_map(move |z| {
+                    (0..logical_spatial[1])
+                        .flat_map(move |y| (0..logical_spatial[0]).map(move |x| (x, y, z, e0, e1)))
+                })
+            })
+        })
+    };
+    let packed = pack_i32(
+        coords().map(|(x, y, z, e0, e1)| tag(x, y, z, e0, e1)),
+        elements,
+        "CM_IO_V4_PHYSICAL_DECODE staging",
     );
 
     let plan = prepare_physical_decode_with::<i32, 3>(
@@ -78,48 +94,31 @@ fn column_major_decode_uses_spatial_then_extra_prefix_strides() {
     let mut destination = vec![i32::MIN; elements];
     plan.decode_into(&packed, &mut destination);
 
-    for e1 in 0..extra[1] {
-        for e0 in 0..extra[0] {
-            for x in 0..logical_spatial[0] {
-                for y in 0..logical_spatial[1] {
-                    for z in 0..logical_spatial[2] {
-                        // Logical column-major prefix strides from the canonical
-                        // [x, y, z, e0, e1] extents, computed here without any
-                        // production offset helper.
-                        let logical_offset = x + 2 * y + 6 * z + 24 * e0 + 48 * e1;
-                        // Physical order is [y, z, x, e0, e1] column-major.
-                        let physical_offset = y + 3 * z + 12 * x + 24 * e0 + 48 * e1;
-                        let expected =
-                            i32::decode_le(&packed[logical_offset * i32::WIDTH..][..i32::WIDTH]);
-                        assert_eq!(
-                            expected,
-                            tag(x, y, z, e0, e1),
-                            "CM_IO_V4_PHYSICAL_DECODE payload"
-                        );
-                        assert_eq!(
-                            destination[physical_offset], expected,
-                            "CM_IO_V4_PHYSICAL_DECODE x={x} y={y} z={z} e0={e0} e1={e1}: \
-                             logical offset {logical_offset} must land at physical offset \
-                             {physical_offset}"
-                        );
-                    }
-                }
-            }
-        }
+    for (x, y, z, e0, e1) in coords() {
+        // Logical column-major prefix strides from [x, y, z, e0, e1], without production offset helpers.
+        let logical_offset = x + 2 * y + 6 * z + 24 * e0 + 48 * e1;
+        // Physical order is [y, z, x, e0, e1] column-major.
+        let physical_offset = y + 3 * z + 12 * x + 24 * e0 + 48 * e1;
+        let expected = decode_i32_at(&packed, logical_offset);
+        assert_eq!(
+            expected,
+            tag(x, y, z, e0, e1),
+            "CM_IO_V4_PHYSICAL_DECODE payload"
+        );
+        assert_eq!(
+            destination[physical_offset], expected,
+            "CM_IO_V4_PHYSICAL_DECODE x={x} y={y} z={z} e0={e0} e1={e1}: \
+             logical offset {logical_offset} must land at physical offset {physical_offset}"
+        );
     }
 }
 
-#[cfg(all(test, feature = "mpi"))]
+#[cfg(feature = "mpi")]
 #[test]
 fn physical_decode_members_follow_the_combined_member_axis() {
     // v4 combined logical shape [x, y, member] = [2, 3, 2] column-major, read
-    // into the memory shape [y, x] of the [1, 0] permutation, split into two
-    // member slices: canonical flat x + 2*y + 6*member, memory flat y + 3*x.
-    let bytes = 12 * i32::WIDTH;
-    let mut packed = Vec::with_capacity(bytes);
-    for value in 0..12i32 {
-        value.encode_le(&mut packed);
-    }
+    // into memory shape [y, x] of [1, 0], split into two member slices.
+    let packed = pack_i32(0..12i32, 12, "CM_IO_V4_MEMBER_DECODE simple staging");
     let plan = prepare_physical_decode_with::<i32, 2>(&[2], &[2, 3], &[3, 2], [1, 0], 12, &packed)
         .expect("member decode plan");
 
@@ -127,48 +126,37 @@ fn physical_decode_members_follow_the_combined_member_axis() {
     let mut second = [-1i32; 6];
     plan.decode_into_members(&packed, [&mut first[..], &mut second[..]], 6);
 
-    for member in 0..2usize {
-        let storage = if member == 0 { &first } else { &second };
+    for (member, storage) in [&first, &second].into_iter().enumerate() {
         for x in 0..2usize {
             for y in 0..3usize {
-                let logical_flat = x + 2 * y + 6 * member;
                 assert_eq!(
                     storage[y + 3 * x],
-                    logical_flat as i32,
+                    (x + 2 * y + 6 * member) as i32,
                     "CM_IO_V4_MEMBER_DECODE member={member} x={x} y={y}"
                 );
             }
         }
     }
 
-    // A multi-extra collection keeps the member axis last: combined
-    // [x, y, e0, e1, member] = [2, 3, 3, 2, 4]. The member count (4) differs
-    // from both the first extra (3) and the first spatial extent (2), so neither
-    // the first extra nor logical_dims[0] can stand in for the member axis.
+    // Multi-extra collection keeps member axis last: combined [x, y, e0, e1, member] = [2, 3, 3, 2, 4].
     let extra = [3usize, 2, 4];
-    let elements = 144usize;
-    let per_member = 36usize;
+    let (elements, per_member) = (144usize, 36usize);
     let tag = |x: usize, y: usize, e0: usize, e1: usize, member: usize| -> i32 {
         (x + 10 * y + 100 * e0 + 1000 * e1 + 10000 * member) as i32
     };
-
-    // Independent column-major payload: x fastest, member outermost.
-    let mut packed = Vec::with_capacity(elements * i32::WIDTH);
-    for member in 0..extra[2] {
-        for e1 in 0..extra[1] {
-            for e0 in 0..extra[0] {
-                for y in 0..3usize {
-                    for x in 0..2usize {
-                        tag(x, y, e0, e1, member).encode_le(&mut packed);
-                    }
-                }
-            }
-        }
-    }
-    assert_eq!(
-        packed.len(),
-        elements * i32::WIDTH,
-        "CM_IO_V4_MEMBER_DECODE staging"
+    let coords = || {
+        (0..extra[2]).flat_map(move |member| {
+            (0..extra[1]).flat_map(move |e1| {
+                (0..extra[0]).flat_map(move |e0| {
+                    (0..3usize).flat_map(move |y| (0..2usize).map(move |x| (x, y, e0, e1, member)))
+                })
+            })
+        })
+    };
+    let packed = pack_i32(
+        coords().map(|(x, y, e0, e1, member)| tag(x, y, e0, e1, member)),
+        elements,
+        "CM_IO_V4_MEMBER_DECODE staging",
     );
 
     let plan =
@@ -181,31 +169,20 @@ fn physical_decode_members_follow_the_combined_member_axis() {
         per_member,
     );
 
-    for (member, storage) in members.iter().enumerate() {
-        for e1 in 0..extra[1] {
-            for e0 in 0..extra[0] {
-                for x in 0..2usize {
-                    for y in 0..3usize {
-                        let logical_flat = x + 2 * y + 6 * e0 + 18 * e1 + per_member * member;
-                        let expected =
-                            i32::decode_le(&packed[logical_flat * i32::WIDTH..][..i32::WIDTH]);
-                        assert_eq!(
-                            expected,
-                            tag(x, y, e0, e1, member),
-                            "CM_IO_V4_MEMBER_DECODE payload member={member} e0={e0} e1={e1}"
-                        );
-                        // Inside one member the memory order [y, x, e0, e1] is
-                        // column-major, so y is the fastest axis.
-                        let memory_flat = y + 3 * x + 6 * e0 + 18 * e1;
-                        assert_eq!(
-                            storage[memory_flat], expected,
-                            "CM_IO_V4_MEMBER_DECODE multi-extra member={member} x={x} y={y} \
-                             e0={e0} e1={e1}"
-                        );
-                    }
-                }
-            }
-        }
+    for (x, y, e0, e1, member) in coords() {
+        let logical_flat = x + 2 * y + 6 * e0 + 18 * e1 + per_member * member;
+        let expected = decode_i32_at(&packed, logical_flat);
+        assert_eq!(
+            expected,
+            tag(x, y, e0, e1, member),
+            "CM_IO_V4_MEMBER_DECODE payload member={member} e0={e0} e1={e1}"
+        );
+        // Inside one member the memory order [y, x, e0, e1] is column-major, so y is fastest.
+        let memory_flat = y + 3 * x + 6 * e0 + 18 * e1;
+        assert_eq!(
+            members[member][memory_flat], expected,
+            "CM_IO_V4_MEMBER_DECODE multi-extra member={member} x={x} y={y} e0={e0} e1={e1}"
+        );
     }
 }
 

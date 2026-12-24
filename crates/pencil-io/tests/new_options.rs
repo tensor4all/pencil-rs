@@ -1,6 +1,5 @@
 //! Option API coverage.  Keep this in one MPI test: MPI may only be initialized once.
 
-use mpi::collective::SystemOperation;
 use mpi::traits::*;
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_io::{
@@ -8,14 +7,24 @@ use pencil_io::{
     read_mpi_with_options, write_mpi_with_options,
 };
 
+#[cfg(feature = "parallel-hdf5")]
+#[allow(dead_code)]
+#[path = "support/hdf5_v4.rs"]
+mod hdf5_v4;
 mod support;
-use support::{cleanup_owned_temp_dir, owned_temp_dir, reset_file as reset, root_status};
+use support::{all_ranks, cleanup_owned_temp_dir, owned_temp_dir, reset_file as reset, root_write};
 
-fn root_write<C: CommunicatorCollectives>(world: &C, path: &std::path::Path, bytes: &[u8]) {
-    root_status(world, || {
-        std::fs::write(path, bytes).map_err(|error| error.to_string())
-    });
-    world.barrier();
+fn invalid_hints(include_long_key: bool) -> Vec<(String, String)> {
+    let mut cases = vec![
+        (String::new(), "x".to_owned()),
+        ("k\0".to_owned(), "x".to_owned()),
+        ("k".to_owned(), "x\0y".to_owned()),
+        ("k".to_owned(), "x".repeat(1025)),
+    ];
+    if include_long_key {
+        cases.push(("k".repeat(256), "x".to_owned()));
+    }
+    cases
 }
 
 fn array<C: Communicator>(world: &C, grid: [usize; 2], value: i32) -> PencilArray<i32, 2, 2> {
@@ -144,15 +153,35 @@ fn descriptor_rejected<C: CommunicatorCollectives>(
     world: &C,
     result: Result<(), pencil_io::NamedIoError>,
 ) {
-    let rejected = i32::from(matches!(
+    let ok = matches!(
         result,
         Err(pencil_io::NamedIoError::Io(
             pencil_io::IoError::CollectiveDescriptorMismatch
         ))
-    ));
-    let mut all = 0;
-    world.all_reduce_into(&rejected, &mut all, SystemOperation::min());
-    assert_eq!(all, 1, "all ranks must reject the descriptor");
+    );
+    assert!(all_ranks(world, ok), "all ranks must reject the descriptor");
+}
+
+macro_rules! check_read_option_mismatches {
+    ($world:expr, $path:expr, $dest:expr, $opt_ty:ty, $read_old:path, $read_opts:path) => {{
+        let differing = <$opt_ty>::default().mode(if $world.rank() == 0 {
+            MpiIoMode::Collective
+        } else {
+            MpiIoMode::Independent
+        });
+        assert!($read_opts($path, $dest.view_mut(), &differing).is_err());
+        $world.barrier();
+        let old_new = if $world.rank() == 0 {
+            $read_old($path, $dest.view_mut())
+        } else {
+            $read_opts($path, $dest.view_mut(), &<$opt_ty>::default())
+        };
+        assert!(old_new.is_err());
+        let hints =
+            <$opt_ty>::default().hint("access", if $world.rank() == 0 { "read" } else { "write" });
+        assert!($read_opts($path, $dest.view_mut(), &hints).is_err());
+        $read_opts($path, $dest.view_mut(), &<$opt_ty>::default()).unwrap();
+    }};
 }
 
 macro_rules! check_named_mismatches {
@@ -323,23 +352,14 @@ fn new_options_and_raw_contracts() {
         let mut wrong = PencilArray::from_elem(pencil, ExtraShape::scalar(), -888i32).unwrap();
         assert!(read_mpi_with_options(&path, wrong.view_mut(), &MpiIoOptions::default()).is_err());
         assert!(wrong.as_slice().iter().all(|&x| x == -888));
-        let differing = MpiIoOptions::default().mode(if world.rank() == 0 {
-            MpiIoMode::Collective
-        } else {
-            MpiIoMode::Independent
-        });
-        assert!(read_mpi_with_options(&path, destination.view_mut(), &differing).is_err());
-        world.barrier();
-        let old_new = if world.rank() == 0 {
-            read_mpi(&path, destination.view_mut())
-        } else {
-            read_mpi_with_options(&path, destination.view_mut(), &MpiIoOptions::default())
-        };
-        assert!(old_new.is_err());
-        let hints = MpiIoOptions::default()
-            .hint("access", if world.rank() == 0 { "read" } else { "write" });
-        assert!(read_mpi_with_options(&path, destination.view_mut(), &hints).is_err());
-        read_mpi_with_options(&path, destination.view_mut(), &MpiIoOptions::default()).unwrap();
+        check_read_option_mismatches!(
+            world,
+            &path,
+            destination,
+            MpiIoOptions,
+            read_mpi,
+            read_mpi_with_options
+        );
     }
 
     // Raw: prefix/trailer, big-endian scalar values, and a permuted distribution.
@@ -472,13 +492,7 @@ fn new_options_and_raw_contracts() {
     );
 
     // Invalid hints, including duplicate keys, fail before native creation.
-    for (key, value) in [
-        (String::new(), "x".to_owned()),
-        ("k\0".to_owned(), "x".to_owned()),
-        ("k".to_owned(), "x\0y".to_owned()),
-        ("k".to_owned(), "x".repeat(1025)),
-        ("k".repeat(256), "x".to_owned()),
-    ] {
+    for (key, value) in invalid_hints(true) {
         let options = RawReadOptions::default().hint(key, value);
         assert!(read_mpi_raw(&raw, raw_destination.view_mut(), options).is_err());
     }
@@ -523,36 +537,33 @@ fn hdf5_options<C: CommunicatorCollectives>(
         Hdf5ReadOptions, Hdf5WriteOptions, read_hdf5_with_options, write_hdf5_with_options,
     };
 
+    let inspect_chunks = |p: &std::path::Path, expected_chunks: &[usize], check_empty: bool| {
+        world.barrier();
+        support::root_status(world, || {
+            let file = File::open(p).map_err(|e| e.to_string())?;
+            let dataset = file
+                .dataset("/pencil_io_v4/data")
+                .map_err(|e| e.to_string())?;
+            if hdf5_v4::dataset_chunks(&dataset)?.as_deref() != Some(expected_chunks) {
+                return Err("unexpected chunk shape".to_owned());
+            }
+            if check_empty && hdf5_v4::native_shape(&dataset)?.0.first() != Some(&0) {
+                return Err("empty native extent".to_owned());
+            }
+            drop(dataset);
+            file.close().map_err(|e| e.to_string())
+        });
+        world.barrier();
+    };
+
     let path = directory.join("options.h5");
-    if world.rank() == 0 {
-        let _ = std::fs::remove_file(&path);
-    }
-    world.barrier();
+    reset(world, &path);
     let write_options = Hdf5WriteOptions::default()
         .chunks(vec![2, 2])
         .mode(MpiIoMode::Independent)
         .hint("fapl", "sec2");
     write_hdf5_with_options(&path, source.view(), &write_options).unwrap();
-    world.barrier();
-    root_status(world, || {
-        let file = File::open(&path).map_err(|e| e.to_string())?;
-        let dataset = file
-            .group("/pencil_io_v4")
-            .map_err(|e| e.to_string())?
-            .dataset("data")
-            .map_err(|e| e.to_string())?;
-        let chunk = dataset
-            .dcpl()
-            .map_err(|e| e.to_string())?
-            .get_chunk()
-            .map_err(|e| e.to_string())?;
-        if chunk != Some(vec![2, 2]) {
-            return Err(format!("default chunk {chunk:?}"));
-        }
-        drop(dataset);
-        file.close().map_err(|e| e.to_string())
-    });
-    world.barrier();
+    inspect_chunks(&path, &[2, 2], false);
 
     let mut destination = array(world, [1, world.size() as usize], -1);
     let read_options = Hdf5ReadOptions::default()
@@ -561,32 +572,17 @@ fn hdf5_options<C: CommunicatorCollectives>(
     read_hdf5_with_options(&path, destination.view_mut(), &read_options).unwrap();
     assert!(destination.as_slice().iter().all(|&x| x == 7));
 
-    // HDF5 options are collective descriptors too; recovery proves no communicator poisoning.
     if world.size() > 1 {
-        let differing = Hdf5ReadOptions::default().mode(if world.rank() == 0 {
-            MpiIoMode::Collective
-        } else {
-            MpiIoMode::Independent
-        });
-        assert!(read_hdf5_with_options(&path, destination.view_mut(), &differing).is_err());
-        world.barrier();
-        let old_new = if world.rank() == 0 {
-            pencil_io::read_hdf5(&path, destination.view_mut())
-        } else {
-            read_hdf5_with_options(&path, destination.view_mut(), &Hdf5ReadOptions::default())
-        };
-        assert!(old_new.is_err());
-        let hints = Hdf5ReadOptions::default()
-            .hint("access", if world.rank() == 0 { "read" } else { "write" });
-        assert!(read_hdf5_with_options(&path, destination.view_mut(), &hints).is_err());
-        read_hdf5_with_options(&path, destination.view_mut(), &Hdf5ReadOptions::default()).unwrap();
+        check_read_option_mismatches!(
+            world,
+            &path,
+            destination,
+            Hdf5ReadOptions,
+            pencil_io::read_hdf5,
+            read_hdf5_with_options
+        );
     }
-    for (key, value) in [
-        (String::new(), "x".to_owned()),
-        ("k\0".to_owned(), "x".to_owned()),
-        ("k".to_owned(), "x\0y".to_owned()),
-        ("k".to_owned(), "x".repeat(1025)),
-    ] {
+    for (key, value) in invalid_hints(false) {
         assert!(
             write_hdf5_with_options(
                 directory.join("bad.h5"),
@@ -604,7 +600,7 @@ fn hdf5_options<C: CommunicatorCollectives>(
         )
         .is_err()
     );
-    for chunks in [vec![0, 2], vec![u32::MAX as usize, 2]] {
+    for chunks in [vec![0, 2], vec![u32::MAX as usize, 2], Vec::new()] {
         assert!(
             write_hdf5_with_options(
                 directory.join("invalid-chunk.h5"),
@@ -660,32 +656,5 @@ fn hdf5_options<C: CommunicatorCollectives>(
         &Hdf5WriteOptions::default().chunks(vec![3, 8, 9]),
     )
     .unwrap();
-    world.barrier();
-    root_status(world, || {
-        let file = File::open(&empty_path).map_err(|e| e.to_string())?;
-        let dataset = file
-            .dataset("/pencil_io_v4/data")
-            .map_err(|e| e.to_string())?;
-        let chunk = dataset
-            .dcpl()
-            .map_err(|e| e.to_string())?
-            .get_chunk()
-            .map_err(|e| e.to_string())?;
-        if chunk != Some(vec![9, 8, 3]) {
-            return Err("empty chunk shape".to_owned());
-        }
-        if dataset.shape().first() != Some(&0) {
-            return Err("empty native extent".to_owned());
-        }
-        file.close().map_err(|e| e.to_string())
-    });
-    world.barrier();
-    assert!(
-        write_hdf5_with_options(
-            directory.join("bad-chunk.h5"),
-            source.view(),
-            &Hdf5WriteOptions::default().chunks(Vec::<usize>::new())
-        )
-        .is_err()
-    );
+    inspect_chunks(&empty_path, &[9, 8, 3], true);
 }

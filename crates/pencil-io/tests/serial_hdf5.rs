@@ -270,6 +270,36 @@ mod serial_lock_tests {
         }
     }
 
+    impl HeldChild {
+        fn finish(&mut self) {
+            let (status, output) = self.release_and_wait().unwrap();
+            assert!(status.success(), "holder child: {status}; {output}");
+        }
+    }
+
+    fn skip_with_holder(mut child: HeldChild, message: &str) {
+        eprintln!("{message}");
+        child.finish();
+    }
+
+    fn assert_serial_read_under_lock(path: &Path, expected: i64, panic_msg: &str) {
+        let mut actual = [0i64];
+        if let Err(error) = read_hdf5_serial(path, &[1], &[], &mut actual) {
+            assert!(
+                matches!(
+                    error,
+                    IoError::Native {
+                        operation: "HDF5 serial open" | "HDF5 serial file lock",
+                        ..
+                    }
+                ),
+                "unexpected read failure: {error:?}"
+            );
+            panic!("{panic_msg}: {error:?}");
+        }
+        assert_eq!(actual, [expected]);
+    }
+
     #[test]
     fn inherited_writer_fd_does_not_leave_a_lock_or_block_read() {
         let dir = TempDir::new();
@@ -292,34 +322,19 @@ mod serial_lock_tests {
         };
         eprintln!("writer child proof: {proof}");
         if has_target_fd(&path).unwrap_or(true) {
-            eprintln!("SKIP writer-lock fixture: parent still has a target fd after return");
-            let (status, output) = child.release_and_wait().unwrap();
-            assert!(status.success(), "holder child: {status}; {output}");
-            return;
+            return skip_with_holder(
+                child,
+                "SKIP writer-lock fixture: parent still has a target fd after return",
+            );
         }
         let before = exclusive_lock_held(&path).expect("independent flock probe");
         eprintln!("writer lock retained after return: {before}");
-        let mut actual = [0i64];
-        if let Err(error) = read_hdf5_serial(&path, &[1], &[], &mut actual) {
-            assert!(
-                matches!(
-                    error,
-                    IoError::Native {
-                        operation: "HDF5 serial open" | "HDF5 serial file lock",
-                        ..
-                    }
-                ),
-                "unexpected read failure with inherited target fd: {error:?}"
-            );
-            panic!("inherited writer descriptor blocked read: {error:?}");
-        }
-        assert_eq!(actual, [73i64]);
+        assert_serial_read_under_lock(&path, 73, "inherited writer descriptor blocked read");
         assert!(
             !exclusive_lock_held(&path).expect("independent flock probe after read"),
             "writer left an exclusive native lock after close/read"
         );
-        let (status, output) = child.release_and_wait().unwrap();
-        assert!(status.success(), "holder child: {status}; {output}");
+        child.finish();
     }
 
     #[test]
@@ -328,57 +343,45 @@ mod serial_lock_tests {
         let path = dir.0.join("external-writer.h5");
         write_hdf5_serial(&path, &[1], &[], &[91i64]).unwrap();
         let writer = File::open_rw(&path).unwrap();
-        let fd = match inheritable_fd(&path) {
-            Ok(Some(fd)) => fd,
+        let (mut child, proof) = match inheritable_fd(&path) {
+            Ok(Some(fd)) => match start_holder(fd, &path) {
+                Ok(holder) => holder,
+                Err(reason) => {
+                    let _ = writer.close();
+                    eprintln!("SKIP external-lock fixture: {reason}");
+                    return;
+                }
+            },
             other => {
                 let _ = writer.close();
                 eprintln!("SKIP external-lock fixture: target fd unavailable: {other:?}");
                 return;
             }
         };
-        let (mut child, proof) = match start_holder(fd, &path) {
-            Ok(holder) => holder,
-            Err(reason) => {
-                let _ = writer.close();
-                eprintln!("SKIP external-lock fixture: {reason}");
-                return;
-            }
-        };
         eprintln!("external writer child proof: {proof}");
         writer.close().unwrap();
         if has_target_fd(&path).unwrap_or(true) {
-            eprintln!("SKIP external-lock fixture: parent retained the HDF5 fd after close");
-            let (status, output) = child.release_and_wait().unwrap();
-            assert!(status.success(), "holder child: {status}; {output}");
-            return;
+            return skip_with_holder(
+                child,
+                "SKIP external-lock fixture: parent retained the HDF5 fd after close",
+            );
         }
         if !exclusive_lock_held(&path).expect("independent flock probe after close") {
-            eprintln!("SKIP external-lock fixture: child did not retain an exclusive lock");
-            let (status, output) = child.release_and_wait().unwrap();
-            assert!(status.success(), "holder child: {status}; {output}");
-            return;
-        }
-        let mut actual = [0i64];
-        if let Err(error) = read_hdf5_serial(&path, &[1], &[], &mut actual) {
-            assert!(
-                matches!(
-                    error,
-                    IoError::Native {
-                        operation: "HDF5 serial open" | "HDF5 serial file lock",
-                        ..
-                    }
-                ),
-                "unexpected read failure under a verified writer lock: {error:?}"
+            return skip_with_holder(
+                child,
+                "SKIP external-lock fixture: child did not retain an exclusive lock",
             );
-            panic!("reader rejected a valid file while external writer lock remained: {error:?}");
         }
-        assert_eq!(actual, [91]);
+        assert_serial_read_under_lock(
+            &path,
+            91,
+            "reader rejected a valid file while external writer lock remained",
+        );
         assert!(
             exclusive_lock_held(&path).unwrap(),
             "reader released another writer's lock"
         );
-        let (status, output) = child.release_and_wait().unwrap();
-        assert!(status.success(), "holder child: {status}; {output}");
+        child.finish();
     }
 
     #[test]
@@ -780,6 +783,10 @@ fn serial_hdf5_contract() {
         f(&file);
         file.close().unwrap();
     };
+    let mut reject_bad = |src: &Path, f: &dyn Fn(&File)| {
+        mutate_bad(src, f);
+        rejected(&bad, &[2, 4], &[2, 3], &mut destination)
+    };
     for (name, values) in [
         ("version", &[1][..]),
         ("version", &[2][..]),
@@ -787,6 +794,11 @@ fn serial_hdf5_contract() {
         ("commit", &[0x494e_434f_4d50_4c45][..]),
         ("commit", &[0][..]),
         ("n", &[1][..]),
+        ("type", &[1][..]),
+        ("type", &[2][..]),
+        ("type", &[3][..]),
+        ("type", &[4][..]),
+        ("type", &[6][..]),
         ("type", &[8][..]),
         ("width", &[4][..]),
         ("extra_rank", &[1][..]),
@@ -795,13 +807,12 @@ fn serial_hdf5_contract() {
         ("writer_grid", &[][..]),
         ("writer_grid", &[0][..]),
         ("writer_grid", &[u64::MAX, 2][..]),
-        // The writer grid rank may not exceed the spatial rank.
         ("writer_grid", &[1, 1, 1][..]),
         ("writer_permutation", &[0, 0][..]),
         ("writer_permutation", &[0, 2][..]),
         ("writer_permutation", &[0][..]),
     ] {
-        mutate_bad(&base, &|file| {
+        let error = reject_bad(&base, &|file| {
             attribute(
                 &file.dataset(DATA).unwrap(),
                 &format!("pencil_io_{name}"),
@@ -809,49 +820,25 @@ fn serial_hdf5_contract() {
                 values,
             );
         });
-        let error = rejected(&bad, &[2, 4], &[2, 3], &mut destination);
-        match name {
-            "commit" if values[0] == 0 => assert!(matches!(error, IoError::InvalidFile { .. })),
-            "commit" => assert!(matches!(error, IoError::IncompleteFile)),
-            // Code 8 named a scalar this version no longer reads.
-            "type" => assert!(
-                matches!(error, IoError::UnsupportedScalar { code: 8 }),
-                "{name}: {error}"
-            ),
-            _ => assert!(
-                matches!(error, IoError::MetadataMismatch { .. }),
-                "{name}: {error}"
-            ),
-        }
+        let expected = match name {
+            "commit" if values[0] == 0 => matches!(error, IoError::InvalidFile { .. }),
+            "commit" => matches!(error, IoError::IncompleteFile),
+            "type" => matches!(error, IoError::UnsupportedScalar { code } if code == values[0]),
+            _ => matches!(error, IoError::MetadataMismatch { .. }),
+        };
+        assert!(expected, "{name} ({values:?}): {error}");
     }
-    for code in [1u64, 2, 3, 4, 6] {
-        mutate_bad(&base, &|file| {
-            attribute(
-                &file.dataset(DATA).unwrap(),
-                "pencil_io_type",
-                &[1],
-                &[code],
-            );
-        });
-        let error = rejected(&bad, &[2, 4], &[2, 3], &mut destination);
-        assert!(
-            matches!(error, IoError::UnsupportedScalar { code: found } if found == code),
-            "retired serial code {code}: {error}"
-        );
-    }
-    // Only a v4 header states v4 codes; another version stays a mismatch.
-    mutate_bad(&base, &|file| {
+    let error = reject_bad(&base, &|file| {
         let ds = file.dataset(DATA).unwrap();
         attribute(&ds, "pencil_io_type", &[1], &[2]);
         attribute(&ds, "pencil_io_version", &[1], &[3]);
     });
-    let error = rejected(&bad, &[2, 4], &[2, 3], &mut destination);
     assert!(
         matches!(error, IoError::MetadataMismatch { .. }),
-        "retired code in a v3 header: {error}"
+        "retired code in v3: {error}"
     );
     for case in ["missing", "rank2", "oversized", "u32", "datatype", "shape"] {
-        mutate_bad(&base, &|file| {
+        let error = reject_bad(&base, &|file| {
             let dataset = file.dataset(DATA).unwrap();
             match case {
                 "missing" => dataset.delete_attr("pencil_io_width").unwrap(),
@@ -878,25 +865,20 @@ fn serial_hdf5_contract() {
                 }
             }
         });
-        let error = rejected(&bad, &[2, 4], &[2, 3], &mut destination);
         assert!(
             matches!(error, IoError::MetadataMismatch { .. }),
             "{case}: {error}"
         );
     }
-    // A file carrying only the legacy v1 namespace is rejected, never
-    // reinterpreted as a v4 payload.
-    mutate_bad(&base, &|file| {
+    let _ = reject_bad(&base, &|file| {
         file.unlink(DATA).unwrap();
-        let legacy = file.create_group("pencil_io_v1").unwrap();
-        legacy
+        file.create_group("pencil_io_v1")
+            .unwrap()
             .new_dataset::<f64>()
             .shape([2, 3, 2, 4])
             .create("data")
             .unwrap();
     });
-    rejected(&bad, &[2, 4], &[2, 3], &mut destination);
-
     mutate_bad(&dir.join("10-0.h5"), &|file| {
         attribute(
             &file.dataset(DATA).unwrap(),

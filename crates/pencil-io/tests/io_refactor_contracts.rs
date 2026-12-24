@@ -16,11 +16,19 @@
 mod support {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mod.rs"));
 }
+#[cfg(feature = "parallel-hdf5")]
+mod hdf5_fixtures {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/hdf5_fixtures.rs"
+    ));
+}
 
 #[cfg(feature = "parallel-hdf5")]
 mod hdf5_metadata_regressions {
     use std::path::Path;
 
+    use super::hdf5_fixtures::{edit_h5_file, h5, write_v4_attrs};
     use super::support::{cleanup_owned_temp_dir, owned_temp_dir, root_status};
     include!("support/commit.rs");
     use hdf5_metno::{Dataset, Extents, File};
@@ -31,21 +39,6 @@ mod hdf5_metadata_regressions {
         Hdf5FileSession, MpiFileSession, MpiIoOptions, MpiSessionError, ScalarType, read_hdf5,
         read_hdf5_catalog, read_hdf5_serial,
     };
-
-    fn h5<T>(result: hdf5_metno::Result<T>) -> Result<T, String> {
-        result.map_err(|error| error.to_string())
-    }
-
-    fn write_u64_attr(dataset: &Dataset, name: &str, values: &[u64]) -> Result<(), String> {
-        let _ = dataset.delete_attr(name);
-        if values.len() == 1 {
-            let attribute = h5(dataset.new_attr::<u64>().create(name))?;
-            h5(attribute.as_writer().write_scalar(&values[0]))
-        } else {
-            let attribute = h5(dataset.new_attr::<u64>().shape(values.len()).create(name))?;
-            h5(attribute.as_writer().write_raw(values))
-        }
-    }
 
     /// Creates a chunked f64 dataset through the native HDF5 API. Chunked
     /// storage is metadata-only until a chunk is written, and avoiding the
@@ -77,15 +70,19 @@ mod hdf5_metadata_regressions {
                     return Err("H5Pcreate".to_owned());
                 }
                 let chunk_code = h5p::H5Pset_chunk(dcpl, dims.len() as i32, chunks.as_ptr());
-                let did = h5d::H5Dcreate2(
-                    group.id(),
-                    name.as_ptr(),
-                    *hdf5_metno::globals::H5T_IEEE_F64LE,
-                    space,
-                    h5p::H5P_DEFAULT,
-                    dcpl,
-                    h5p::H5P_DEFAULT,
-                );
+                let did = if chunk_code < 0 {
+                    -1
+                } else {
+                    h5d::H5Dcreate2(
+                        group.id(),
+                        name.as_ptr(),
+                        *hdf5_metno::globals::H5T_IEEE_F64LE,
+                        space,
+                        h5p::H5P_DEFAULT,
+                        dcpl,
+                        h5p::H5P_DEFAULT,
+                    )
+                };
                 let _ = h5p::H5Pclose(dcpl);
                 let _ = h5s::H5Sclose(space);
                 if chunk_code < 0 || did < 0 {
@@ -117,22 +114,17 @@ mod hdf5_metadata_regressions {
         let dataset = create_chunked_f64_dataset(&group, dataset_name, &shape)?;
         let rank = global.len() as u64;
         let permutation: Vec<u64> = (0..rank).collect();
-        write_u64_attr(&dataset, "pencil_io_version", &[4])?;
-        write_u64_attr(&dataset, "pencil_io_commit", &[COMMIT])?;
-        write_u64_attr(&dataset, "pencil_io_n", &[rank])?;
-        write_u64_attr(&dataset, "pencil_io_type", &[ScalarType::F64.code()])?;
-        write_u64_attr(
+        write_v4_attrs(
             &dataset,
-            "pencil_io_width",
-            &[ScalarType::F64.width() as u64],
+            COMMIT,
+            rank,
+            ScalarType::F64.code(),
+            ScalarType::F64.width() as u64,
+            extra,
+            global,
+            grid,
+            &permutation,
         )?;
-        write_u64_attr(&dataset, "pencil_io_extra_rank", &[extra.len() as u64])?;
-        if !extra.is_empty() {
-            write_u64_attr(&dataset, "pencil_io_extra_shape", extra)?;
-        }
-        write_u64_attr(&dataset, "pencil_io_global_shape", global)?;
-        write_u64_attr(&dataset, "pencil_io_writer_grid", grid)?;
-        write_u64_attr(&dataset, "pencil_io_writer_permutation", &permutation)?;
         h5(file.flush())?;
         h5(file.close())
     }
@@ -146,17 +138,17 @@ mod hdf5_metadata_regressions {
         dataset_name: &str,
         attribute: &str,
     ) -> Result<(), String> {
-        let file = h5(File::open_rw(path))?;
-        let group = h5(file.group(group_name))?;
-        let dataset = h5(group.dataset(dataset_name))?;
-        let _ = dataset.delete_attr(attribute);
-        let null = h5(dataset
-            .new_attr::<u64>()
-            .shape(Extents::null())
-            .create(attribute))?;
-        drop(null);
-        h5(file.flush())?;
-        h5(file.close())
+        edit_h5_file(path, true, |file| {
+            let dataset = h5(file.group(group_name))?
+                .dataset(dataset_name)
+                .map_err(|e| e.to_string())?;
+            let _ = dataset.delete_attr(attribute);
+            let _null = h5(dataset
+                .new_attr::<u64>()
+                .shape(Extents::null())
+                .create(attribute))?;
+            Ok(())
+        })
     }
 
     /// Opens a session tree, catalogs it, and always closes it collectively
@@ -190,23 +182,20 @@ mod hdf5_metadata_regressions {
         ok == 1
     }
 
-    fn expect_accept<T, E: std::fmt::Debug>(
+    fn check_outcome<T: std::fmt::Debug, E: std::fmt::Debug>(
         failures: &mut Vec<String>,
+        accept: bool,
         label: &str,
         result: Result<T, E>,
     ) {
-        if let Err(error) = result {
-            failures.push(format!("{label}: expected acceptance, got {error:?}"));
-        }
-    }
-
-    fn expect_reject<T: std::fmt::Debug, E>(
-        failures: &mut Vec<String>,
-        label: &str,
-        result: Result<T, E>,
-    ) {
-        if let Ok(value) = result {
-            failures.push(format!("{label}: expected rejection, got {value:?}"));
+        match (accept, result) {
+            (true, Err(error)) => {
+                failures.push(format!("{label}: expected acceptance, got {error:?}"))
+            }
+            (false, Ok(value)) => {
+                failures.push(format!("{label}: expected rejection, got {value:?}"))
+            }
+            _ => {}
         }
     }
 
@@ -225,59 +214,55 @@ mod hdf5_metadata_regressions {
         let comm = topology.communicator();
         let pencil = || Pencil::<1, 1>::new(topology.clone(), [4], [0]).expect("1-D pencil");
         let path = directory.join("session-payload-variant.pio");
+        let record_err =
+            |failures: &mut Vec<String>, label: &str, res: Result<(), MpiSessionError>| -> bool {
+                if let Err(e) = res {
+                    failures.push(format!("{label}: {e:?}"));
+                    false
+                } else {
+                    true
+                }
+            };
 
-        let source =
-            PencilArray::from_elem(pencil(), ExtraShape::scalar(), 11i32).expect("source array");
-        let mut session = match MpiFileSession::create(comm, &path, &MpiIoOptions::default()) {
-            Ok(session) => session,
-            Err(error) => {
-                failures.push(format!("session create: {error:?}"));
-                return;
-            }
+        let source = PencilArray::from_elem(pencil(), ExtraShape::scalar(), 11i32).unwrap();
+        let Ok(mut session) = MpiFileSession::create(comm, &path, &MpiIoOptions::default())
+            .map_err(|e| failures.push(format!("session create: {e:?}")))
+        else {
+            return;
         };
-        let written = session.write_named("data", source.view());
-        let closed = session.close();
-        if let Err(error) = written {
-            failures.push(format!("session write: {error:?}"));
-        }
-        if let Err(error) = closed {
-            failures.push(format!("session close after write: {error:?}"));
+        let _ = record_err(
+            failures,
+            "session write",
+            session.write_named("data", source.view()),
+        );
+        if !record_err(failures, "session close after write", session.close()) {
             return;
         }
 
-        let large_buffer_hint =
-            MpiIoOptions::default().hint("cb_buffer_size", "1000000000000000000");
-        let mut reader = match MpiFileSession::open_read(comm, &path, &large_buffer_hint) {
-            Ok(session) => session,
-            Err(error) => {
-                failures.push(format!("session open for read: {error:?}"));
-                return;
-            }
+        let hint = MpiIoOptions::default().hint("cb_buffer_size", "1000000000000000000");
+        let Ok(mut reader) = MpiFileSession::open_read(comm, &path, &hint)
+            .map_err(|e| failures.push(format!("session open for read: {e:?}")))
+        else {
+            return;
         };
-        let mut target = PencilArray::from_elem(pencil(), ExtraShape::scalar(), -1i32)
-            .expect("destination array");
+        let mut target = PencilArray::from_elem(pencil(), ExtraShape::scalar(), -1i32).unwrap();
         let before = target.as_slice().to_vec();
         let read = reader.read_named("data", target.view_mut());
-        let closed = reader.close();
+        let _ = record_err(failures, "session close after read", reader.close());
         match read {
-            Ok(()) => {
-                if target.as_slice().iter().any(|&value| value != 11) {
-                    failures.push("successful session read published incorrect values".to_owned());
-                }
+            Ok(()) if target.as_slice().iter().any(|&v| v != 11) => {
+                failures.push("successful session read published incorrect values".to_owned());
             }
-            Err(MpiSessionError::Io(error)) => {
-                if target.as_slice() != before.as_slice() {
-                    failures.push(format!(
-                        "failed session read ({error:?}) modified its destination"
-                    ));
-                }
+            Ok(()) => {}
+            Err(MpiSessionError::Io(e)) if target.as_slice() != before => {
+                failures.push(format!(
+                    "failed session read ({e:?}) modified its destination"
+                ));
             }
-            Err(error) => failures.push(format!(
-                "session read error must retain the MpiSessionError::Io variant: {error:?}"
+            Err(MpiSessionError::Io(_)) => {}
+            Err(e) => failures.push(format!(
+                "session read error must retain the MpiSessionError::Io variant: {e:?}"
             )),
-        }
-        if let Err(error) = closed {
-            failures.push(format!("session close after read: {error:?}"));
         }
     }
 
@@ -290,231 +275,117 @@ mod hdf5_metadata_regressions {
         let directory = owned_temp_dir(&world, "pencil-io-metadata-regressions");
         let mut failures = Vec::new();
 
-        // Runs first: the #110 portable result contract shares this process's
-        // single MPI initialization, and collecting failures keeps the HDF5
-        // metadata regressions below executing.
         session_read_keeps_the_io_variant_or_publishes_values(&world, &directory, &mut failures);
 
         let topology = MpiTopology::<1>::new(&world, [size]).expect("1-D process grid");
         let comm = topology.communicator();
 
-        // #111 defect 1: global [2^32] and extra [2^32, 0]. The final element
-        // count is zero, but the combined global/extra product overflows u64
-        // before the trailing zero is reached. The dataset itself has zero
-        // elements, so only metadata is exercised.
-        let empty_path = directory.join("empty-after-overflow.h5");
-        let empty_tree = directory.join("empty-after-overflow-tree.h5");
-        root_status(&world, || {
-            write_fixture(
-                &empty_path,
-                "pencil_io_v4",
-                "data",
-                &[1u64 << 32, 0],
-                &[1u64 << 32],
-                &grid,
-            )?;
-            write_fixture(
-                &empty_tree,
-                "pencil_io_tree_v4",
-                "x",
-                &[1u64 << 32, 0],
-                &[1u64 << 32],
-                &grid,
-            )
-        });
-        world.barrier();
-        let mut serial_destination: [f64; 0] = [];
-        let serial_ok = root_ok(&world, || {
-            read_hdf5_serial(
-                &empty_path,
-                &[1usize << 32],
-                &[1usize << 32, 0],
-                &mut serial_destination,
-            )
-            .map_err(|error| {
-                eprintln!("serial empty-shape read error: {error:?}");
-                error.to_string()
-            })
-        });
-        if !serial_ok {
-            failures.push(
-                "serial read: trailing zero after overflowing extents was rejected".to_owned(),
+        let write_pair =
+            |stem: &str, extra: &[u64], global: &[u64], g: &[u64], null_attr: Option<&str>| {
+                let p = directory.join(format!("{stem}.h5"));
+                let t = directory.join(format!("{stem}-tree.h5"));
+                root_status(&world, || {
+                    write_fixture(&p, "pencil_io_v4", "data", extra, global, g)?;
+                    write_fixture(&t, "pencil_io_tree_v4", "x", extra, global, g)?;
+                    if let Some(attr) = null_attr {
+                        replace_with_null_dataspace(&p, "pencil_io_v4", "data", attr)?;
+                        replace_with_null_dataspace(&t, "pencil_io_tree_v4", "x", attr)?;
+                    }
+                    Ok(())
+                });
+                world.barrier();
+                (p, t)
+            };
+
+        for (stem, label, global_len, extra, fill_len, accept, null_attr) in [
+            (
+                "empty-after-overflow",
+                "trailing zero after overflowing extents",
+                1usize << 32,
+                &[1usize << 32, 0][..],
+                0usize,
+                true,
+                None,
+            ),
+            (
+                "empty-width-first",
+                "width-first empty shape",
+                1usize << 32,
+                &[1usize << 30, 0][..],
+                0,
+                true,
+                None,
+            ),
+            (
+                "null-extra-rank",
+                "H5S_NULL scalar attribute",
+                4,
+                &[][..],
+                4,
+                false,
+                Some("pencil_io_extra_rank"),
+            ),
+        ] {
+            let extra_u64: Vec<u64> = extra.iter().map(|&d| d as u64).collect();
+            let (p, t) = write_pair(stem, &extra_u64, &[global_len as u64], &grid, null_attr);
+            let mut serial_dst = vec![-1.0f64; fill_len];
+            let serial_matched = root_ok(&world, || {
+                match (
+                    accept,
+                    read_hdf5_serial(&p, &[global_len], extra, &mut serial_dst),
+                ) {
+                    (true, Ok(())) | (false, Err(_)) => Ok(()),
+                    (true, Err(e)) => Err(format!("serial {label}: {e:?}")),
+                    (false, Ok(())) => Err(format!("serial {label}: unexpectedly accepted")),
+                }
+            });
+            if !serial_matched {
+                failures.push(format!(
+                    "serial read: {label} was {}",
+                    if accept { "rejected" } else { "accepted" }
+                ));
+            }
+            let pencil = Pencil::<1, 1>::new(topology.clone(), [global_len], [0]).unwrap();
+            let mut parallel_dst =
+                PencilArray::from_elem(pencil, ExtraShape::new(extra).unwrap(), -1.0f64).unwrap();
+            check_outcome(
+                &mut failures,
+                accept,
+                &format!("parallel read: {label}"),
+                read_hdf5(&p, parallel_dst.view_mut()),
+            );
+            check_outcome(
+                &mut failures,
+                accept,
+                &format!("catalog: {label}"),
+                read_hdf5_catalog(&p, comm),
+            );
+            check_outcome(
+                &mut failures,
+                accept,
+                &format!("session catalog: {label}"),
+                session_catalog(&t, comm),
             );
         }
-        let pencil =
-            Pencil::<1, 1>::new(topology.clone(), [1usize << 32], [0]).expect("1-D pencil");
-        let mut parallel_destination = PencilArray::from_elem(
-            pencil.clone(),
-            ExtraShape::new([1usize << 32, 0]).unwrap(),
-            0.0f64,
-        )
-        .expect("zero-element destination");
-        expect_accept(
-            &mut failures,
-            "parallel read: trailing zero after overflowing extents",
-            read_hdf5(&empty_path, parallel_destination.view_mut()),
-        );
-        expect_accept(
-            &mut failures,
-            "catalog: trailing zero after overflowing extents",
-            read_hdf5_catalog(&empty_path, comm),
-        );
-        expect_accept(
-            &mut failures,
-            "session catalog: trailing zero after overflowing extents",
-            session_catalog(&empty_tree, comm),
-        );
 
-        // The session catalog historically started the byte product from the
-        // scalar width instead of one. With extra shape [2^30, 0] and global
-        // [2^32] the catalog accepts (the zero is reached before the width)
-        // but the session rejects (8 * 2^32 * 2^30 overflows before the zero).
-        // All four readers must accept the same empty data.
-        let width_path = directory.join("empty-width-first.h5");
-        let width_tree = directory.join("empty-width-first-tree.h5");
-        root_status(&world, || {
-            write_fixture(
-                &width_path,
-                "pencil_io_v4",
-                "data",
-                &[1u64 << 30, 0],
-                &[1u64 << 32],
-                &grid,
-            )?;
-            write_fixture(
-                &width_tree,
-                "pencil_io_tree_v4",
-                "x",
-                &[1u64 << 30, 0],
-                &[1u64 << 32],
-                &grid,
-            )
-        });
-        world.barrier();
-        let mut serial_destination: [f64; 0] = [];
-        let serial_ok = root_ok(&world, || {
-            read_hdf5_serial(
-                &width_path,
-                &[1usize << 32],
-                &[1usize << 30, 0],
-                &mut serial_destination,
-            )
-            .map_err(|error| {
-                eprintln!("serial width-first read error: {error:?}");
-                error.to_string()
-            })
-        });
-        if !serial_ok {
-            failures.push("serial read: width-first empty shape was rejected".to_owned());
-        }
-        let mut parallel_destination =
-            PencilArray::from_elem(pencil, ExtraShape::new([1usize << 30, 0]).unwrap(), 0.0f64)
-                .expect("zero-element destination");
-        expect_accept(
-            &mut failures,
-            "parallel read: width-first empty shape",
-            read_hdf5(&width_path, parallel_destination.view_mut()),
+        let (overflow_path, overflow_tree) = write_pair(
+            "nonzero-overflow",
+            &[],
+            &[1u64 << 32, 1u64 << 32],
+            &[1, 1],
+            None,
         );
-        expect_accept(
+        check_outcome(
             &mut failures,
-            "catalog: width-first empty shape",
-            read_hdf5_catalog(&width_path, comm),
-        );
-        expect_accept(
-            &mut failures,
-            "session catalog: width-first empty shape",
-            session_catalog(&width_tree, comm),
-        );
-
-        // The same acceptance rule must still reject a nonzero product that
-        // overflows u64. Catalog and session read metadata only; their stored
-        // dataset shape matches the overflowing metadata exactly.
-        let overflow_path = directory.join("nonzero-overflow.h5");
-        let overflow_tree = directory.join("nonzero-overflow-tree.h5");
-        root_status(&world, || {
-            write_fixture(
-                &overflow_path,
-                "pencil_io_v4",
-                "data",
-                &[],
-                &[1u64 << 32, 1u64 << 32],
-                &[1, 1],
-            )?;
-            write_fixture(
-                &overflow_tree,
-                "pencil_io_tree_v4",
-                "x",
-                &[],
-                &[1u64 << 32, 1u64 << 32],
-                &[1, 1],
-            )
-        });
-        world.barrier();
-        expect_reject(
-            &mut failures,
+            false,
             "catalog: nonzero product overflow",
             read_hdf5_catalog(&overflow_path, comm),
         );
-        expect_reject(
+        check_outcome(
             &mut failures,
+            false,
             "session catalog: nonzero product overflow",
             session_catalog(&overflow_tree, comm),
-        );
-
-        // #111 defect 2: the extra-rank attribute is a scalar zero on disk.
-        // Replacing it with an H5S_NULL dataspace of the same u64 type must be
-        // rejected by all four readers; only a scalar dataspace carries the
-        // one-element value.
-        let null_path = directory.join("null-extra-rank.h5");
-        let null_tree = directory.join("null-extra-rank-tree.h5");
-        root_status(&world, || {
-            write_fixture(&null_path, "pencil_io_v4", "data", &[], &[4], &grid)?;
-            replace_with_null_dataspace(
-                &null_path,
-                "pencil_io_v4",
-                "data",
-                "pencil_io_extra_rank",
-            )?;
-            write_fixture(&null_tree, "pencil_io_tree_v4", "x", &[], &[4], &grid)?;
-            replace_with_null_dataspace(
-                &null_tree,
-                "pencil_io_tree_v4",
-                "x",
-                "pencil_io_extra_rank",
-            )
-        });
-        world.barrier();
-        let mut serial_destination = [-1.0f64; 4];
-        let serial_rejected = root_ok(&world, || {
-            match read_hdf5_serial(&null_path, &[4], &[], &mut serial_destination) {
-                Ok(()) => Err("H5S_NULL scalar attribute was accepted".to_owned()),
-                Err(error) => {
-                    eprintln!("serial null-dataspace read rejected: {error:?}");
-                    Ok(())
-                }
-            }
-        });
-        if !serial_rejected {
-            failures.push("serial read: H5S_NULL scalar attribute was accepted".to_owned());
-        }
-        let pencil = Pencil::<1, 1>::new(topology.clone(), [4], [0]).expect("1-D pencil");
-        let mut parallel_destination =
-            PencilArray::from_elem(pencil, ExtraShape::scalar(), -1.0f64)
-                .expect("four-element destination");
-        expect_reject(
-            &mut failures,
-            "parallel read: H5S_NULL scalar attribute",
-            read_hdf5(&null_path, parallel_destination.view_mut()),
-        );
-        expect_reject(
-            &mut failures,
-            "catalog: H5S_NULL scalar attribute",
-            read_hdf5_catalog(&null_path, comm),
-        );
-        expect_reject(
-            &mut failures,
-            "session catalog: H5S_NULL scalar attribute",
-            session_catalog(&null_tree, comm),
         );
 
         cleanup_owned_temp_dir(&world, &directory);

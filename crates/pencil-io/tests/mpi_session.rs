@@ -1,7 +1,6 @@
 use std::{path::Path, process::Command, sync::Arc};
 
-use mpi::collective::{CommunicatorCollectives, SystemOperation};
-use mpi::traits::Communicator;
+use mpi::traits::{Communicator, CommunicatorCollectives};
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_io::{
     CatalogError, DatasetInfo, IoError, MpiFileSession, MpiIoOptions, MpiSessionError,
@@ -10,7 +9,8 @@ use pencil_io::{
 
 mod support;
 use support::{
-    all_ranks as all_ranks_ok, cleanup_owned_temp_dir, owned_temp_dir, root_bytes, root_status,
+    all_ranks as all_ranks_ok, cleanup_owned_temp_dir, owned_temp_dir,
+    root_image_status as session_root_bytes, root_write, u64_word,
 };
 
 const COMMIT_WORD: u64 = 0x434f_4d4d_4954_5445;
@@ -22,15 +22,6 @@ fn array(topology: &Arc<MpiTopology<2>>, value: i32) -> PencilArray<i32, 2, 2> {
 
 fn names(catalog: &[DatasetInfo]) -> Vec<&str> {
     catalog.iter().map(|d| d.name().unwrap()).collect()
-}
-
-fn session_root_bytes<C>(world: &C, path: &Path) -> Result<Vec<u8>, String>
-where
-    C: CommunicatorCollectives,
-{
-    root_bytes(world, || {
-        std::fs::read(path).map_err(|error| error.to_string())
-    })
 }
 
 // Run directly, outside mpiexec: this harness launches a fresh MPI child.
@@ -106,11 +97,12 @@ fn mpi_file_session_lifecycle_and_collective_errors() {
         -1i32,
     )
     .unwrap();
-    let agree = |ok: bool| {
-        let mut all_ok = 0;
-        world.all_reduce_into(&i32::from(ok), &mut all_ok, SystemOperation::min());
-        all_ok == 1
-    };
+    macro_rules! assert_all {
+        ($cond:expr $(, $($msg:tt)+)?) => {{
+            let ok = all_ranks_ok(&world, $cond);
+            assert!(ok $(, $($msg)+)?);
+        }};
+    }
     let p1_options = MpiIoOptions::default();
     let retry_source = array(&topology, 7);
     let empty_dir = owned_temp_dir(&world, "pencil-mpi-session-empty-wire");
@@ -121,8 +113,6 @@ fn mpi_file_session_lifecycle_and_collective_errors() {
     let after_reject = session_root_bytes(&world, &empty_path);
     let retry = empty_session.write_named("after-reject", retry_source.view());
     let closed = empty_session.close();
-    // Hold the post-fix observations without asserting while the rejected
-    // record may be the only committed prefix. They are checked after RED.
     let mut reopened = array(&topology, -1);
     let observation = match MpiFileSession::open_read(comm, &empty_path, &p1_options) {
         Ok(mut session) => {
@@ -137,75 +127,54 @@ fn mpi_file_session_lifecycle_and_collective_errors() {
         }
     };
     cleanup_owned_temp_dir(&world, &empty_dir);
-    if let Err(error) = &baseline {
-        panic!("session empty-wire baseline observation failed: {error}");
-    }
-    if let Err(error) = &after_reject {
-        panic!("session empty-wire byte observation failed: {error}");
-    }
-    let rejected_ok = agree(matches!(
-        &rejected,
-        Err(MpiSessionError::Named(NamedIoError::Io(
-            IoError::SizeLimit {
-                what: "global element count"
-            }
-        )))
-    ));
-    assert!(
-        rejected_ok,
-        "CM_NAMED_RECORD_PREFIX rank={} actual={:?} expected=SizeLimit",
-        world.rank(),
-        rejected
+    let baseline = baseline.expect("session empty-wire baseline observation");
+    let after_reject = after_reject.expect("session empty-wire byte observation");
+    assert_all!(
+        matches!(
+            &rejected,
+            Err(MpiSessionError::Named(NamedIoError::Io(
+                IoError::SizeLimit {
+                    what: "global element count"
+                }
+            )))
+        ),
+        "CM_NAMED_RECORD_PREFIX rank={} actual={rejected:?} expected=SizeLimit",
+        world.rank()
     );
-    let retry_ok = agree(retry.is_ok());
-    let closed_ok = agree(closed.is_ok());
-    let baseline_len_ok = agree(matches!(&baseline, Ok(bytes) if bytes.len() == 32));
-    let unchanged_ok = agree(matches!(
-        (&baseline, &after_reject),
-        (Ok(before), Ok(after)) if before == after
-    ));
-    let (observation_present, read_ok, values_ok, catalog_ok, observation_close_ok) =
-        match &observation {
-            Some((read, catalog, close)) => (
-                true,
-                read.is_ok(),
-                reopened.as_slice().iter().all(|&value| value == 7),
-                catalog.as_ref().is_ok_and(|records| {
-                    records.len() == 1 && records[0].name() == Some("after-reject")
-                }),
-                close.is_ok(),
-            ),
-            None => (false, false, false, false, false),
-        };
-    let observation_present_ok = agree(observation_present);
-    let read_ok = agree(read_ok);
-    let values_ok = agree(values_ok);
-    let catalog_ok = agree(catalog_ok);
-    let observation_close_ok = agree(observation_close_ok);
-    assert!(
-        retry_ok,
+    assert_all!(
+        retry.is_ok(),
         "session write after rejected empty record: {retry:?}"
     );
-    assert!(
-        closed_ok,
+    assert_all!(
+        closed.is_ok(),
         "session close after rejected empty record: {closed:?}"
     );
-    assert!(
-        baseline_len_ok,
-        "session create baseline is the 32-byte header: {baseline:?}"
+    assert_all!(
+        baseline.len() == 32,
+        "session create baseline is the 32-byte header"
     );
-    assert!(
-        unchanged_ok,
+    assert_all!(
+        baseline == after_reject,
         "rejected empty record must leave every byte unchanged"
     );
-    assert!(
-        observation_present_ok,
-        "rejected empty record prevented a fresh open"
-    );
-    assert!(read_ok, "reopened read: {observation:?}");
-    assert!(values_ok, "reopened values must be the known 7");
-    assert!(catalog_ok, "reopened catalog: {observation:?}");
-    assert!(observation_close_ok, "reopened close: {observation:?}");
+    let (obs_present, read_ok, values_ok, cat_ok, obs_close_ok) = match &observation {
+        Some((read, catalog, close)) => (
+            true,
+            read.is_ok(),
+            reopened.as_slice().iter().all(|&v| v == 7),
+            catalog
+                .as_ref()
+                .is_ok_and(|r| r.len() == 1 && r[0].name() == Some("after-reject")),
+            close.is_ok(),
+        ),
+        None => (false, false, false, false, false),
+    };
+    assert_all!(obs_present, "rejected empty record prevented a fresh open");
+    assert_all!(read_ok, "reopened read: {observation:?}");
+    assert_all!(values_ok, "reopened values must be the known 7");
+    assert_all!(cat_ok, "reopened catalog: {observation:?}");
+    assert_all!(obs_close_ok, "reopened close: {observation:?}");
+
     let control_dir = owned_temp_dir(&world, "pencil-mpi-session-empty-control");
     let control_path = control_dir.join("empty-wire-control.pio");
     let mut control_read = PencilArray::from_elem(
@@ -221,28 +190,26 @@ fn mpi_file_session_lifecycle_and_collective_errors() {
     let control_names = control_session.catalog();
     let control_close = control_session.close();
     cleanup_owned_temp_dir(&world, &control_dir);
-    let control_empty_ok = agree(matches!(&control_empty, Ok(catalog) if catalog.is_empty()));
-    let control_write_ok = agree(control_write.is_ok());
-    let control_load_ok = agree(control_load.is_ok());
-    let control_read_empty_ok = agree(control_read.as_slice().is_empty());
-    let control_names_ok = agree(
-        control_names
-            .as_ref()
-            .is_ok_and(|records| records.len() == 1 && records[0].name() == Some("control")),
+    assert_all!(
+        matches!(&control_empty, Ok(c) if c.is_empty()),
+        "empty session catalog: {control_empty:?}"
     );
-    let control_close_ok = agree(control_close.is_ok());
-    assert!(control_empty_ok, "empty session catalog: {control_empty:?}");
-    assert!(
-        control_write_ok,
+    assert_all!(
+        control_write.is_ok(),
         "legal zero-reached empty record: {control_write:?}"
     );
-    assert!(
-        control_load_ok,
+    assert_all!(
+        control_load.is_ok(),
         "legal empty record round trip: {control_load:?}"
     );
-    assert!(control_read_empty_ok);
-    assert!(control_names_ok, "control catalog: {control_names:?}");
-    assert!(control_close_ok, "control close: {control_close:?}");
+    assert_all!(control_read.as_slice().is_empty());
+    assert_all!(
+        control_names
+            .as_ref()
+            .is_ok_and(|r| r.len() == 1 && r[0].name() == Some("control")),
+        "control catalog: {control_names:?}"
+    );
+    assert_all!(control_close.is_ok(), "control close: {control_close:?}");
 
     let dir = owned_temp_dir(&world, "pencil-mpi-session");
     let path = dir.join("persistent.pio");
@@ -416,25 +383,16 @@ fn mpi_file_session_lifecycle_and_collective_errors() {
     }
     assert_eq!(at, wire.len());
 
-    // A v4 image with only the container magic or only the version regressed is
-    // a typed header rejection on open, and an unexpected handle is closed
-    // before the failure is asserted.
     let header_path = wire_dir.join("old-header.pio");
     let mut header_session = MpiFileSession::create(comm, &header_path, &options).unwrap();
     let header_write = header_session.write_named("first", source.view());
     let header_close = header_session.close();
-    assert!(
-        all_ranks_ok(&world, header_write.is_ok() && header_close.is_ok()),
+    assert_all!(
+        header_write.is_ok() && header_close.is_ok(),
         "session header fixture write/close: {header_write:?} {header_close:?}"
     );
     let header_image = session_root_bytes(&world, &header_path)
         .unwrap_or_else(|error| panic!("session header image observation failed: {error}"));
-    let install_header = |bytes: &[u8]| {
-        root_status(&world, || {
-            std::fs::write(&header_path, bytes).map_err(|error| error.to_string())
-        });
-        world.barrier();
-    };
     let header_rejected = |opened: Result<MpiFileSession<'_>, MpiSessionError>| match opened {
         Ok(mut session) => {
             let _ = session.close();
@@ -445,74 +403,67 @@ fn mpi_file_session_lifecycle_and_collective_errors() {
         }))) => true,
         Err(_) => false,
     };
-    for (label, offset, patch) in [
-        ("old container magic 1", 0usize, *b"PIONAM01"),
-        ("old container magic 2", 0, *b"PIONAM02"),
-        ("old container magic 3", 0, *b"PIONAM03"),
-        ("old container version 1", 8, 1u64.to_le_bytes()),
-        ("old container version 2", 8, 2u64.to_le_bytes()),
-        ("old container version 3", 8, 3u64.to_le_bytes()),
+    for (v, is_magic) in [
+        (1u64, true),
+        (2, true),
+        (3, true),
+        (1, false),
+        (2, false),
+        (3, false),
     ] {
         let mut bytes = header_image.clone();
-        bytes[offset..offset + 8].copy_from_slice(&patch);
-        install_header(&bytes);
-        let read_open = header_rejected(MpiFileSession::open_read(comm, &header_path, &options));
-        let append_open =
-            header_rejected(MpiFileSession::open_append(comm, &header_path, &options));
-        assert!(all_ranks_ok(&world, read_open), "{label} open_read");
-        assert!(all_ranks_ok(&world, append_open), "{label} open_append");
+        if is_magic {
+            bytes[..8].copy_from_slice(format!("PIONAM0{v}").as_bytes());
+        } else {
+            bytes[8..16].copy_from_slice(&v.to_le_bytes());
+        }
+        root_write(&world, &header_path, &bytes);
+        assert_all!(
+            header_rejected(MpiFileSession::open_read(comm, &header_path, &options)),
+            "old header {v}/{is_magic} open_read"
+        );
+        assert_all!(
+            header_rejected(MpiFileSession::open_append(comm, &header_path, &options)),
+            "old header {v}/{is_magic} open_append"
+        );
     }
 
-    // The 32-byte v4 container opens with an empty session catalog; the strict
-    // path catalog rejects the missing record, the path read reports NotFound
-    // without touching the destination, and the path append succeeds.
     let empty_path = wire_dir.join("empty-v4.pio");
     let mut empty_session = MpiFileSession::create(comm, &empty_path, &options).unwrap();
-    let empty_catalog = empty_session.catalog();
+    let empty_cat = empty_session.catalog();
     let empty_close = empty_session.close();
-    assert!(all_ranks_ok(
-        &world,
-        empty_catalog.is_ok_and(|records| records.is_empty()) && empty_close.is_ok()
-    ));
+    assert_all!(empty_cat.is_ok_and(|r| r.is_empty()) && empty_close.is_ok());
     let empty_header = session_root_bytes(&world, &empty_path)
         .unwrap_or_else(|error| panic!("session empty image observation failed: {error}"));
-    assert_eq!(empty_header.len(), 32);
-    assert_eq!(&empty_header[..8], b"PIONAM04");
     assert_eq!(
-        u64::from_le_bytes(empty_header[8..16].try_into().unwrap()),
-        4
+        (
+            empty_header.len(),
+            &empty_header[..8],
+            u64_word(&empty_header, 1)
+        ),
+        (32, &b"PIONAM04"[..], 4)
     );
-    let strict_empty = read_mpi_named_catalog(&empty_path, comm);
-    assert!(all_ranks_ok(
-        &world,
-        matches!(strict_empty, Err(CatalogError::InvalidTail))
+    assert_all!(matches!(
+        read_mpi_named_catalog(&empty_path, comm),
+        Err(CatalogError::InvalidTail)
     ));
-    let reopened_empty = MpiFileSession::open_read(comm, &empty_path, &options);
-    let reopened_empty_ok = match reopened_empty {
-        Ok(mut session) => {
-            let catalog = session.catalog();
-            let close = session.close();
-            catalog.is_ok_and(|records| records.is_empty()) && close.is_ok()
-        }
-        Err(_) => false,
-    };
-    assert!(all_ranks_ok(&world, reopened_empty_ok));
+    let reopened_empty_ok =
+        MpiFileSession::open_read(comm, &empty_path, &options).is_ok_and(|mut s| {
+            let cat = s.catalog();
+            let closed = s.close();
+            cat.is_ok_and(|r| r.is_empty()) && closed.is_ok()
+        });
+    assert_all!(reopened_empty_ok);
     let mut missing_dest = array(&topology, -5);
     let missing_before = missing_dest.as_slice().to_vec();
     let missing = read_mpi_named(&empty_path, "missing", missing_dest.view_mut());
-    assert!(all_ranks_ok(
-        &world,
-        matches!(missing, Err(NamedIoError::NotFound))
-            && missing_dest.as_slice() == missing_before.as_slice()
-    ));
-    let appended = append_mpi_named(&empty_path, "after-empty", source.view());
-    assert!(all_ranks_ok(&world, appended.is_ok()));
+    assert_all!(
+        matches!(missing, Err(NamedIoError::NotFound)) && missing_dest.as_slice() == missing_before
+    );
+    assert_all!(append_mpi_named(&empty_path, "after-empty", source.view()).is_ok());
     let mut after_empty = array(&topology, -6);
     let after_empty_read = read_mpi_named(&empty_path, "after-empty", after_empty.view_mut());
-    assert!(all_ranks_ok(
-        &world,
-        after_empty_read.is_ok() && after_empty.as_slice().iter().all(|&value| value == 11)
-    ));
+    assert_all!(after_empty_read.is_ok() && after_empty.as_slice().iter().all(|&v| v == 11));
     cleanup_owned_temp_dir(&world, &wire_dir);
 
     // A congruent context is accepted, including rank-local choices of context.

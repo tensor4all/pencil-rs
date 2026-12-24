@@ -11,7 +11,10 @@ use pencil_io::{
     write_hdf5_named, write_mpi_named,
 };
 
+#[path = "support/hdf5_fixtures.rs"]
+mod hdf5_fixtures;
 mod support;
+use hdf5_fixtures::{edit_h5_file, h5, replace_u64_attr};
 use support::{
     all_ranks, assert_i32, cleanup_owned_temp_dir, decomposition_array, decomposition_values_match,
     make_i32, mismatched_decomposition, owned_temp_dir, record_case, root_read,
@@ -204,57 +207,63 @@ fn named_hdf5_matrix() {
         "append B distinct dtype and shape",
         append_hdf5_named(&path, "B", b.view()).is_ok(),
     );
+    let edit_fenced = |p: &std::path::Path, f: &dyn Fn(&File) -> Result<(), String>| {
+        root_status(&world, || edit_h5_file(p, false, f)).unwrap();
+    };
+    let copy_and_edit_fenced =
+        |src: &std::path::Path, dst: &std::path::Path, f: &dyn Fn(&File) -> Result<(), String>| {
+            root_status(&world, || {
+                std::fs::copy(src, dst).map_err(|e| e.to_string())?;
+                edit_h5_file(dst, false, f)
+            })
+            .unwrap();
+        };
+    let read_unchanged =
+        |p: &std::path::Path,
+         key: &str,
+         dst: &mut PencilArray<i32, 2, 2>,
+         pred: &dyn Fn(&Result<(), NamedIoError>) -> bool| {
+            let before = dst.as_slice().to_vec();
+            let res = read_hdf5_named(p, key, dst.view_mut());
+            pred(&res) && dst.as_slice() == before
+        };
+
     root_status(&world, || {
-        let file = File::open(&path).map_err(|e| e.to_string())?;
-        let group = file
-            .group("/pencil_io_named_v4")
-            .map_err(|e| e.to_string())?;
-        let ds = group.dataset("42").map_err(|e| e.to_string())?;
-        if ds.shape() != [4, 3]
-            || ds.read_raw::<f64>().map_err(|e| e.to_string())? != vec![3.25; 12]
-        {
+        let file = h5(File::open(&path))?;
+        let group = h5(file.group("/pencil_io_named_v4"))?;
+        let ds = h5(group.dataset("42"))?;
+        if ds.shape() != [4, 3] || h5(ds.read_raw::<f64>())? != vec![3.25; 12] {
             return Err("B payload/shape".into());
         }
         let attr_u64 = |dataset: &hdf5_metno::Dataset, name: &str| {
-            dataset
-                .attr(name)
-                .and_then(|a| a.read_scalar::<u64>())
-                .map_err(|e| e.to_string())
+            h5(dataset.attr(name).and_then(|a| a.read_scalar::<u64>()))
         };
-        if attr_u64(&ds, "pencil_io_type")? != 10 {
-            return Err("B dtype metadata".into());
+        if attr_u64(&ds, "pencil_io_type")? != 10 || attr_u64(&ds, "pencil_io_width")? != 8 {
+            return Err("B dtype/width metadata".into());
         }
-        if attr_u64(&ds, "pencil_io_width")? != 8 {
-            return Err("B width metadata".into());
-        }
-        let a_ds = group.dataset("41").map_err(|e| e.to_string())?;
+        let a_ds = h5(group.dataset("41"))?;
         for dataset in [&a_ds, &ds] {
-            if attr_u64(dataset, "pencil_io_commit")? != 0x434f_4d4d_4954_5445 {
-                return Err("commit metadata".to_owned());
-            }
-            if attr_u64(dataset, "pencil_io_version")? != 4 {
-                return Err("version metadata".to_owned());
+            if attr_u64(dataset, "pencil_io_commit")? != 0x434f_4d4d_4954_5445
+                || attr_u64(dataset, "pencil_io_version")? != 4
+            {
+                return Err("commit/version metadata".to_owned());
             }
         }
         let expected_a: Vec<i32> = (0..2)
             .flat_map(|e| (0..5).flat_map(move |y| (0..4).map(move |x| e * 10_000 + x * 100 + y)))
             .collect();
-        if a_ds.shape() != [2, 5, 4]
-            || a_ds.read_raw::<i32>().map_err(|e| e.to_string())? != expected_a
-        {
+        if a_ds.shape() != [2, 5, 4] || h5(a_ds.read_raw::<i32>())? != expected_a {
             return Err("A payload after B append".into());
         }
-        if a_ds
+        if h5(a_ds
             .attr("pencil_io_original_name")
-            .map_err(|e| e.to_string())?
-            .read_scalar::<FixedUnicode<2>>()
-            .map_err(|e| e.to_string())?
-            .as_str()
+            .and_then(|a| a.read_scalar::<FixedUnicode<2>>()))?
+        .as_str()
             != "A"
         {
             return Err("A name metadata".into());
         }
-        file.close().map_err(|e| e.to_string())
+        h5(file.close())
     })
     .unwrap();
 
@@ -293,20 +302,12 @@ fn named_hdf5_matrix() {
     ));
     world.barrier();
     assert_eq!(std::fs::read(&path).unwrap(), before_duplicate);
-    root_status(&world, || {
-        let file = File::open_rw(&path).map_err(|e| e.to_string())?;
-        file.dataset("/pencil_io_named_v4/42")
-            .map_err(|e| e.to_string())?
-            .attr("pencil_io_commit")
-            .map_err(|e| e.to_string())?
-            .write_scalar(&0u64)
-            .map_err(|e| e.to_string())?;
-        file.close().map_err(|e| e.to_string())
-    })
-    .unwrap();
+    edit_fenced(&path, &|file| {
+        let ds = h5(file.dataset("/pencil_io_named_v4/42"))?;
+        replace_u64_attr(&ds, "pencil_io_commit", &[0])
+    });
     let before_b = br.as_slice().to_vec();
-    assert!(read_hdf5_named(&path, "B", br.view_mut()).is_err());
-    assert_eq!(br.as_slice(), before_b);
+    assert!(read_hdf5_named(&path, "B", br.view_mut()).is_err() && br.as_slice() == before_b);
     read_hdf5_named(&path, "A", ar.view_mut()).unwrap();
     assert_i32(&ar, 2);
 
@@ -314,61 +315,49 @@ fn named_hdf5_matrix() {
     for vector in [false, true] {
         let malformed_path = dir.join(format!("bad-name-{vector}.h5"));
         root_status(&world, || {
-            let file = File::create(&malformed_path).map_err(|e| e.to_string())?;
-            let group = file
-                .create_group("pencil_io_named_v4")
-                .map_err(|e| e.to_string())?;
-            let ds = group
+            let file = h5(File::create(&malformed_path))?;
+            let ds = h5(h5(file.create_group("pencil_io_named_v4"))?
                 .new_dataset::<i32>()
                 .shape([2, 5, 4])
-                .create("41")
-                .map_err(|e| e.to_string())?;
+                .create("41"))?;
+            let fixed = FixedUnicode::<2>::from_str("A").unwrap();
             if vector {
-                ds.new_attr::<FixedUnicode<2>>()
+                h5(ds
+                    .new_attr::<FixedUnicode<2>>()
                     .shape([2])
                     .create("pencil_io_original_name")
-                    .map_err(|e| e.to_string())?
-                    .write_raw(&[
-                        FixedUnicode::<2>::from_str("A").unwrap(),
-                        FixedUnicode::<2>::from_str("A").unwrap(),
-                    ])
-                    .map_err(|e| e.to_string())?;
+                    .and_then(|a| a.write_raw(&[fixed, fixed])))?;
             } else {
-                ds.new_attr::<hdf5_metno::types::VarLenUnicode>()
+                let vlu = hdf5_metno::types::VarLenUnicode::from_str("A").unwrap();
+                h5(ds
+                    .new_attr::<hdf5_metno::types::VarLenUnicode>()
                     .shape(())
                     .create("pencil_io_original_name")
-                    .map_err(|e| e.to_string())?
-                    .write_scalar(&hdf5_metno::types::VarLenUnicode::from_str("A").unwrap())
-                    .map_err(|e| e.to_string())?;
+                    .and_then(|a| a.write_scalar(&vlu)))?;
             }
-            file.close().map_err(|e| e.to_string())
+            drop(ds);
+            h5(file.close())
         })
         .unwrap();
-        let before = ar.as_slice().to_vec();
-        assert!(read_hdf5_named(&malformed_path, "A", ar.view_mut()).is_err());
-        assert_eq!(ar.as_slice(), before);
+        assert!(read_unchanged(
+            &malformed_path,
+            "A",
+            &mut ar,
+            &Result::is_err
+        ));
     }
 
-    let tamper = root_status(&world, || {
-        let file = File::open_rw(&path).map_err(|e| e.to_string())?;
-        let ds = file
-            .group("/pencil_io_named_v4")
-            .map_err(|e| e.to_string())?
-            .dataset("41")
-            .map_err(|e| e.to_string())?;
-        let attr = ds
-            .attr("pencil_io_original_name")
-            .map_err(|e| e.to_string())?;
-        attr.as_writer()
-            .write_scalar(&FixedUnicode::<2>::from_str("X").map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())
+    edit_fenced(&path, &|file| {
+        let ds = h5(file.dataset("/pencil_io_named_v4/41"))?;
+        let attr = h5(ds.attr("pencil_io_original_name"))?;
+        h5(attr
+            .as_writer()
+            .write_scalar(&FixedUnicode::<2>::from_str("X").unwrap()))
     });
-    tamper.unwrap();
-    let before = ar.as_slice().to_vec();
     check(
         &world,
         "tampered original name fails unchanged",
-        read_hdf5_named(&path, "A", ar.view_mut()).is_err() && ar.as_slice() == before,
+        read_unchanged(&path, "A", &mut ar, &Result::is_err),
     );
 
     // Old named roots and v4 roots with an old leaf version have distinct
@@ -381,92 +370,68 @@ fn named_hdf5_matrix() {
         PencilArray::from_elem(a.pencil().clone(), ExtraShape::new([2]).unwrap(), -1).unwrap();
     for version in 1..=3u64 {
         let old_root = dir.join(format!("old-named-root-v{version}.h5"));
-        root_status(&world, || {
-            std::fs::copy(&normal_named, &old_root).map_err(|e| e.to_string())?;
-            let file = File::open_rw(&old_root).map_err(|e| e.to_string())?;
-            file.relink("pencil_io_named_v4", &format!("pencil_io_named_v{version}"))
-                .map_err(|e| e.to_string())?;
-            file.close().map_err(|e| e.to_string())
-        })
-        .unwrap();
+        copy_and_edit_fenced(&normal_named, &old_root, &|file| {
+            h5(file.relink("pencil_io_named_v4", &format!("pencil_io_named_v{version}")))
+        });
         old_root_dest.as_mut_slice().fill(-1);
-        let before = old_root_dest.as_slice().to_vec();
-        let old_root_read = read_hdf5_named(&old_root, "A", old_root_dest.view_mut());
         check(
             &world,
-            &format!("old named root v{version} read: {old_root_read:?}"),
-            matches!(
-                &old_root_read,
-                Err(NamedIoError::Io(IoError::Native {
-                    operation: "HDF5 group open",
-                    ..
-                }))
-            ) && old_root_dest.as_slice() == before.as_slice(),
+            &format!("old named root v{version} read"),
+            read_unchanged(&old_root, "A", &mut old_root_dest, &|r| {
+                matches!(
+                    r,
+                    Err(NamedIoError::Io(IoError::Native {
+                        operation: "HDF5 group open",
+                        ..
+                    }))
+                )
+            }),
         );
-        let old_root_catalog = read_hdf5_catalog(&old_root, fixture_comm);
         check(
             &world,
-            &format!("old named root v{version} catalog: {old_root_catalog:?}"),
+            &format!("old named root v{version} catalog"),
             matches!(
-                &old_root_catalog,
+                read_hdf5_catalog(&old_root, fixture_comm),
                 Err(CatalogError::Io(IoError::CollectivePrecondition {
                     phase: "HDF5 catalog recognized group"
                 }))
             ),
         );
-        let old_root_append = append_hdf5_named(&old_root, "C", a.view());
         check(
             &world,
-            &format!("old named root v{version} append: {old_root_append:?}"),
+            &format!("old named root v{version} append"),
             matches!(
-                &old_root_append,
+                append_hdf5_named(&old_root, "C", a.view()),
                 Err(NamedIoError::Io(IoError::Native {
                     operation: "HDF5 named group open",
                     ..
                 }))
             ),
         );
-    }
 
-    for version in 1..=3u64 {
         let old_leaf = dir.join(format!("old-named-leaf-v{version}.h5"));
-        root_status(&world, || {
-            std::fs::copy(&normal_named, &old_leaf).map_err(|e| e.to_string())?;
-            let file = File::open_rw(&old_leaf).map_err(|e| e.to_string())?;
-            let dataset = file
-                .group("pencil_io_named_v4")
-                .and_then(|group| group.dataset("41"))
-                .map_err(|e| e.to_string())?;
-            dataset
-                .delete_attr("pencil_io_version")
-                .map_err(|e| e.to_string())?;
-            dataset
-                .new_attr::<u64>()
-                .create("pencil_io_version")
-                .and_then(|attr| attr.as_writer().write_scalar(&version))
-                .map_err(|e| e.to_string())?;
-            file.close().map_err(|e| e.to_string())
-        })
-        .unwrap();
+        copy_and_edit_fenced(&normal_named, &old_leaf, &|file| {
+            let ds = h5(file.dataset("pencil_io_named_v4/41"))?;
+            replace_u64_attr(&ds, "pencil_io_version", &[version])
+        });
         old_root_dest.as_mut_slice().fill(-1);
-        let before = old_root_dest.as_slice().to_vec();
-        let old_leaf_read = read_hdf5_named(&old_leaf, "A", old_root_dest.view_mut());
         check(
             &world,
-            &format!("old named leaf v{version} read: {old_leaf_read:?}"),
-            matches!(
-                &old_leaf_read,
-                Err(NamedIoError::Io(IoError::MetadataMismatch {
-                    field: "version, rank, or type"
-                }))
-            ) && old_root_dest.as_slice() == before.as_slice(),
+            &format!("old named leaf v{version} read"),
+            read_unchanged(&old_leaf, "A", &mut old_root_dest, &|r| {
+                matches!(
+                    r,
+                    Err(NamedIoError::Io(IoError::MetadataMismatch {
+                        field: "version, rank, or type"
+                    }))
+                )
+            }),
         );
-        let old_leaf_catalog = read_hdf5_catalog(&old_leaf, fixture_comm);
         check(
             &world,
-            &format!("old named leaf v{version} catalog: {old_leaf_catalog:?}"),
+            &format!("old named leaf v{version} catalog"),
             matches!(
-                &old_leaf_catalog,
+                read_hdf5_catalog(&old_leaf, fixture_comm),
                 Err(CatalogError::Io(IoError::CollectivePrecondition {
                     phase: "HDF5 catalog metadata"
                 }))

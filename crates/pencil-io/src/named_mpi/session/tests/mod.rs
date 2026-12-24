@@ -66,8 +66,13 @@ pub(crate) fn test_retained_native_handles(
     let options = MpiIoOptions::default();
     let path = directory.join("session-native.pio");
     let counts = || ffi::FILE_CALLS.with(std::cell::Cell::get);
+    let dup_count = || ffi::DUPLICATE_CALLS.with(std::cell::Cell::get);
+    let open_and_close = |target: &Path| {
+        let mut s = MpiFileSession::open_read(comm, target, &options).unwrap();
+        s.close().unwrap();
+    };
     let before = counts();
-    let duplicates = ffi::DUPLICATE_CALLS.with(std::cell::Cell::get);
+    let duplicates = dup_count();
     // A single invalid rank must reject before any duplicate or native open.
     for invalid in [
         String::new(),
@@ -81,27 +86,24 @@ pub(crate) fn test_retained_native_handles(
         };
         for op in [CREATE, OPEN_READ, OPEN_APPEND] {
             assert!(MpiFileSession::open_session(comm, candidate, &options, op).is_err());
-            assert_eq!(counts(), before);
-            assert_eq!(ffi::DUPLICATE_CALLS.with(std::cell::Cell::get), duplicates);
+            assert_eq!((counts(), dup_count()), (before, duplicates));
         }
     }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
         let raw_path = directory.join(std::ffi::OsStr::from_bytes(b"session-\xff.pio"));
-        let mut raw = MpiFileSession::create(comm, &raw_path, &options).unwrap();
-        raw.close().unwrap();
-        let mut raw = MpiFileSession::open_read(comm, &raw_path, &options).unwrap();
-        raw.close().unwrap();
+        MpiFileSession::create(comm, &raw_path, &options)
+            .unwrap()
+            .close()
+            .unwrap();
+        open_and_close(&raw_path);
     }
-    let before = counts();
-    let duplicates = ffi::DUPLICATE_CALLS.with(std::cell::Cell::get);
+    let (before, duplicates) = (counts(), dup_count());
     let mut s = MpiFileSession::create(comm, &path, &options).unwrap();
-    assert_eq!(counts()[0], before[0] + 1);
-    assert_eq!(counts()[1], before[1]);
     assert_eq!(
-        ffi::DUPLICATE_CALLS.with(std::cell::Cell::get),
-        duplicates + 1
+        (counts()[0], counts()[1], dup_count()),
+        (before[0] + 1, before[1], duplicates + 1)
     );
     test_skew_view(s.file(), s.info_raw());
     assert!(s.catalog().unwrap().is_empty());
@@ -117,27 +119,25 @@ pub(crate) fn test_retained_native_handles(
         test_skew_view(s.file(), s.info_raw());
         assert!(!s.catalog().unwrap().is_empty());
         assert_eq!(ffi::test_payload_calls(), payloads);
-        assert_eq!(counts()[0], before[0] + 1);
-        assert_eq!(counts()[1], before[1]);
+        assert_eq!((counts()[0], counts()[1]), (before[0] + 1, before[1]));
     }
     assert_eq!(
         counts()[2] - before[2],
         if source.is_empty() { 0 } else { 6 }
     );
     ffi::FAIL_FILE_SYNC.with(|f| f.set(comm.rank() == 0));
-    assert!(s.flush().is_err());
-    assert!(!s.poisoned);
+    assert!(s.flush().is_err() && !s.poisoned);
     s.flush().unwrap();
     assert_eq!(s.catalog().unwrap().len(), 3);
     s.read_named("first", destination.view_mut()).unwrap();
     assert_eq!(destination.as_slice(), source.as_slice());
     s.write_named("after-flush-retry", source.view()).unwrap();
     let no_payload = ffi::test_payload_calls();
-    assert!(s.write_named("first", source.view()).is_err());
-    assert!(s.write_named("", source.view()).is_err());
+    for bad in ["first", ""] {
+        assert!(s.write_named(bad, source.view()).is_err());
+    }
     assert!(s.read_named("missing", destination.view_mut()).is_err());
-    assert_eq!(ffi::test_payload_calls(), no_payload);
-    assert!(!s.poisoned);
+    assert_eq!((ffi::test_payload_calls(), s.poisoned), (no_payload, false));
     if comm.size() > 1 {
         s.options.mode = if comm.rank() == 0 {
             MpiIoMode::Independent
@@ -171,10 +171,11 @@ pub(crate) fn test_retained_native_handles(
     s.read_named("independent", destination.view_mut()).unwrap();
     assert_eq!(destination.as_slice(), source.as_slice());
     assert_eq!(&ffi::test_info_arguments()[..2], &[2097152, 2097152]);
-    assert_eq!(ffi::test_payload_calls()[0], payloads[0]);
-    assert_eq!(ffi::test_payload_calls()[1], payloads[1] + 1);
-    assert_eq!(ffi::test_payload_calls()[2], payloads[2]);
-    assert_eq!(ffi::test_payload_calls()[3], payloads[3] + 1);
+    let after = ffi::test_payload_calls();
+    assert_eq!(
+        std::array::from_fn::<_, 4, _>(|i| after[i] - payloads[i]),
+        [0, 1, 0, 1]
+    );
     s.close().unwrap();
 
     for op in [OPEN_READ, OPEN_APPEND] {
@@ -220,35 +221,24 @@ pub(crate) fn test_retained_native_handles(
     s.close().unwrap();
     let before = counts();
     assert!(MpiFileSession::open_append(comm, &path, &options).is_err());
-    assert_eq!(counts()[0], before[0] + 1);
-    assert_eq!(counts()[1], before[1] + 1);
+    assert_eq!((counts()[0], counts()[1]), (before[0] + 1, before[1] + 1));
 
     // Exhaustion is decided and broadcast by root, before any native open.
-    let saved = if comm.rank() == 0 {
-        NEXT_ID.swap(u64::MAX, Ordering::Relaxed)
-    } else {
-        0
-    };
+    let saved = (comm.rank() == 0).then(|| NEXT_ID.swap(u64::MAX, Ordering::Relaxed));
     let before = counts();
     assert!(matches!(
         MpiFileSession::open_read(comm, &path, &options),
         Err(MpiSessionError::IdExhausted)
     ));
     assert_eq!(counts(), before);
-    if comm.rank() == 0 {
+    if let Some(saved) = saved {
         NEXT_ID.store(saved, Ordering::Relaxed);
     }
-    let mut s = MpiFileSession::open_read(comm, &path, &options).unwrap();
-    s.close().unwrap();
-    let saved_nonroot = if comm.rank() != 0 {
-        NEXT_ID.swap(u64::MAX, Ordering::Relaxed)
-    } else {
-        0
-    };
-    let mut s = MpiFileSession::open_read(comm, &path, &options).unwrap();
-    s.close().unwrap();
-    if comm.rank() != 0 {
-        NEXT_ID.store(saved_nonroot, Ordering::Relaxed);
+    open_and_close(&path);
+    let saved_nonroot = (comm.rank() != 0).then(|| NEXT_ID.swap(u64::MAX, Ordering::Relaxed));
+    open_and_close(&path);
+    if let Some(saved) = saved_nonroot {
+        NEXT_ID.store(saved, Ordering::Relaxed);
     }
     if comm.rank() == 0 {
         println!("MPI_SESSION_NATIVE_CHECKS_OK");

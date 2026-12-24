@@ -1,44 +1,35 @@
 //! Portable-32 policy for [`check_mpi_global_payload`].
 //!
-//! These are pure unit tests: no MPI initialization, no allocation and no file
-//! access. A 32-bit host is simulated by passing `u32::MAX` as `word_max`
-//! (production passes `usize::MAX`, which is `u32::MAX` there). Every input
-//! extent is representable in a 32-bit `usize`; this is not a native 32-bit MPI
-//! measurement.
-//!
-//! Wire order is `[spatial..., extra..., count]`, matching
-//! `prepare_metadata`'s `first.global_shape()` followed by the combined
-//! `[extra..., count]` dims.
+//! Pure unit tests simulating a 32-bit host by passing `u32::MAX` as `word_max`
+//! (`usize::MAX` on 32-bit). Wire order is `[spatial..., extra..., count]`.
 
 use super::{PayloadKind, check_mpi_global_payload};
 use crate::IoError;
 
 const PORTABLE_32_WORD_MAX: u64 = u32::MAX as u64;
-
-const NAMED_OPS: [(&str, PayloadKind); 1] = [("named record", PayloadKind::Named)];
-
-const ANONYMOUS_OPS: [(&str, PayloadKind); 2] = [
+const ALL_OPS: [(&str, PayloadKind); 3] = [
     ("anonymous write", PayloadKind::Write),
     ("anonymous read", PayloadKind::Read),
+    ("named record", PayloadKind::Named),
 ];
 
-const ANONYMOUS_READ_OPS: [(&str, PayloadKind); 1] = [("anonymous read", PayloadKind::Read)];
-
-const ANONYMOUS_WRITE_OPS: [(&str, PayloadKind); 1] = [("anonymous write", PayloadKind::Write)];
-
-fn expect_ok(case: &str, result: Result<(), IoError>) {
-    if let Err(error) = result {
-        panic!("{case}: expected Ok, got Err({error:?})");
-    }
-}
-
-fn expect_size_limit(case: &str, result: Result<(), IoError>, what: &'static str) {
-    match result {
-        Ok(()) => panic!("{case}: expected IoError::SizeLimit {{ what: {what:?} }}, got Ok"),
-        Err(IoError::SizeLimit { what: actual }) => {
+fn expect_case(
+    case: &str,
+    operation: PayloadKind,
+    global: &[usize],
+    extra: &[usize],
+    width: usize,
+    word_max: u64,
+    expected_limit: Option<&'static str>,
+) {
+    let result = check_mpi_global_payload(operation, global, extra, width, word_max);
+    match (expected_limit, result) {
+        (None, Ok(())) => {}
+        (None, Err(error)) => panic!("{case}: expected Ok, got Err({error:?})"),
+        (Some(what), Err(IoError::SizeLimit { what: actual })) => {
             assert_eq!(actual, what, "{case}: unexpected SizeLimit what");
         }
-        Err(other) => {
+        (Some(what), other) => {
             panic!("{case}: expected IoError::SizeLimit {{ what: {what:?} }}, got {other:?}");
         }
     }
@@ -46,111 +37,83 @@ fn expect_size_limit(case: &str, result: Result<(), IoError>, what: &'static str
 
 #[test]
 fn named_mpi_rejects_word_overflow_before_zero() {
-    // Wire-order prefix 2 * 1 * 65536 * 32768 = 2^32 crosses the 32-bit usize
-    // word before the trailing zero extent is reached. The named record keeps
-    // the wire values as u64, but its scanner converts them to native `usize`
-    // and folds checked, so on a 32-bit host the intermediate product overflows
-    // before the zero. The zero must not hide the earlier overflow.
-    let global: &[usize] = &[2, 1];
-    let combined_extra: &[usize] = &[65536, 32768, 0, 2];
-    for (label, operation) in NAMED_OPS {
-        expect_size_limit(
+    // Prefix 2 * 1 * 65536 * 32768 = 2^32 crosses 32-bit usize before trailing zero;
+    // named scanner rejects it, while u64 anonymous wire prefix accepts the zero-extent payload.
+    for (label, op, limit) in [
+        (
+            "named record",
+            PayloadKind::Named,
+            Some("global element count"),
+        ),
+        ("anonymous write", PayloadKind::Write, None),
+        ("anonymous read", PayloadKind::Read, None),
+    ] {
+        expect_case(
             label,
-            check_mpi_global_payload(operation, global, combined_extra, 4, PORTABLE_32_WORD_MAX),
-            "global element count",
+            op,
+            &[2, 1],
+            &[65536, 32768, 0, 2],
+            4,
+            PORTABLE_32_WORD_MAX,
+            limit,
         );
-    }
-
-    // Contrast: the anonymous wire prefix is u64, so the same [.., 0, 2] shape
-    // is a legal zero-extent (empty) payload for every anonymous operation.
-    for (label, operation) in ANONYMOUS_OPS {
-        expect_ok(
-            label,
-            check_mpi_global_payload(operation, global, combined_extra, 4, PORTABLE_32_WORD_MAX),
-        );
-    }
-}
-
-fn expect_wide_shape(global: &[usize], extra: &[usize], width: usize, named_what: &'static str) {
-    let check =
-        |operation| check_mpi_global_payload(operation, global, extra, width, PORTABLE_32_WORD_MAX);
-    for (label, operation) in ANONYMOUS_READ_OPS {
-        expect_ok(label, check(operation));
-    }
-    for (label, operation) in ANONYMOUS_WRITE_OPS {
-        expect_size_limit(label, check(operation), "global payload bytes");
-    }
-    for (label, operation) in NAMED_OPS {
-        expect_size_limit(label, check(operation), named_what);
     }
 }
 
 #[test]
 fn anonymous_mpi_read_accepts_u64_global_payload() {
-    // 32768 * 32768 * 2 elements * 2 bytes = 2^32 payload bytes: it exceeds a
-    // 32-bit size_t but is a legal u64 payload. The reader's global
-    // representation is u64, so `word_max` is not a cap on the read global
-    // element count; local/rank limits are separate (four 2^30-byte chunks,
-    // each <= c_int). Writers and named records keep their own representation,
-    // so the same payload is still rejected as exceeding a 32-bit byte count.
-    expect_wide_shape(&[32768, 32768], &[2], 2, "global payload bytes");
-
-    // 32768 * 65536 * 2 elements = 2^32 elements: the reader keeps the u64
-    // global count and does not apply `word_max` to it (local/rank limits are
-    // separate), so the read is accepted and this is not a read-side
-    // element-count hole. Writers keep the 32-bit byte count and report the
-    // payload bytes. A named scanner converts the wire u64 extents to usize and
-    // its checked fold rejects them; the `SizeLimit` label asserted here is the
-    // collection preflight helper's contract, not the scanner's own label, and
-    // the scanner may first convert the payload bytes to usize, so it need not
-    // return the same label.
-    expect_wide_shape(&[32768, 65536], &[2], 1, "global element count");
+    // Reader keeps u64 global count (2^32 bytes and 2^32 elements accepted);
+    // 32-bit writer reports byte limit and named scanner reports byte or element limit.
+    for (global, width, named_what) in [
+        (&[32768usize, 32768][..], 2, "global payload bytes"),
+        (&[32768, 65536][..], 1, "global element count"),
+    ] {
+        for (label, op, limit) in [
+            ("anonymous read", PayloadKind::Read, None),
+            (
+                "anonymous write",
+                PayloadKind::Write,
+                Some("global payload bytes"),
+            ),
+            ("named record", PayloadKind::Named, Some(named_what)),
+        ] {
+            expect_case(label, op, global, &[2], width, PORTABLE_32_WORD_MAX, limit);
+        }
+    }
 }
 
 #[test]
 fn mpi_collection_preserves_wire_overflow_and_valid_empty() {
-    // A u64 fold that overflows mid-way stays an element-count error even
-    // though a later zero extent would make the mathematical product zero.
-    let overflowing: &[usize] = &[65536, 65536, 65536, 65536];
-    let zero_last: &[usize] = &[65536, 0];
-    for (label, operation) in ANONYMOUS_READ_OPS {
-        expect_size_limit(
+    // u64 fold overflowing mid-way stays an element-count error despite trailing zero.
+    expect_case(
+        "anonymous read",
+        PayloadKind::Read,
+        &[65536, 65536, 65536, 65536],
+        &[65536, 0],
+        1,
+        PORTABLE_32_WORD_MAX,
+        Some("global element count"),
+    );
+    // Leading zero extra extent makes payload validly empty for all operations.
+    for (label, op) in ALL_OPS {
+        expect_case(
             label,
-            check_mpi_global_payload(operation, overflowing, zero_last, 1, PORTABLE_32_WORD_MAX),
-            "global element count",
+            op,
+            &[2, 3],
+            &[0, 65536, 65536, 2],
+            4,
+            PORTABLE_32_WORD_MAX,
+            None,
         );
     }
-
-    // Reaching the zero first stays a valid empty payload for every operation.
-    // The zero is the first extra extent, not a spatial extent: a Pencil rejects
-    // zero spatial extents, so the spatial shape stays positive and the counted
-    // shape is constructible.
-    let empty_global: &[usize] = &[2, 3];
-    let empty_extra: &[usize] = &[0, 65536, 65536, 2];
-    for (label, operation) in ANONYMOUS_OPS.into_iter().chain(NAMED_OPS) {
-        expect_ok(
-            label,
-            check_mpi_global_payload(
-                operation,
-                empty_global,
-                empty_extra,
-                4,
-                PORTABLE_32_WORD_MAX,
-            ),
-        );
-    }
-
-    // 65536 * 65536 * 1073741824 elements = 2^62 is a legal u64 element count,
-    // but 2^62 * 4 bytes overflows u64: an anonymous read still rejects the
-    // global payload bytes. `u64::MAX` is the 64-bit production word limit, so
-    // the element-count bound does not mask the byte-product overflow.
-    let u64_elements: &[usize] = &[65536, 65536];
-    let u64_extra: &[usize] = &[1073741824];
-    for (label, operation) in ANONYMOUS_READ_OPS {
-        expect_size_limit(
-            label,
-            check_mpi_global_payload(operation, u64_elements, u64_extra, 4, u64::MAX),
-            "global payload bytes",
-        );
-    }
+    // 2^62 elements fit u64, but * 4 bytes overflows u64 even at 64-bit word_max.
+    expect_case(
+        "anonymous read",
+        PayloadKind::Read,
+        &[65536, 65536],
+        &[1073741824],
+        4,
+        u64::MAX,
+        Some("global payload bytes"),
+    );
 }

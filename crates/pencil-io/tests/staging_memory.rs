@@ -143,124 +143,111 @@ fn measure<T>(path: &'static str, operation: impl FnOnce() -> T) -> (T, Sample) 
 }
 
 fn allocator_self_check() {
+    let layout = |size: usize| Layout::from_size_align(size, 8).expect("layout");
+    let live = || LIVE_BYTES.load(Ordering::SeqCst);
+    let assert_live = |expected: usize, msg: &str| assert_eq!(live(), expected, "{msg}");
+    let check_ptr = |ptr: *mut u8, msg: &str| -> *mut u8 {
+        assert!(!ptr.is_null(), "{msg}");
+        black_box(ptr)
+    };
+
     // An allocation that stays alive across the measured windows, so the
     // measured baseline is not zero and a release is not silently absorbed.
     let retained = vec![0x51u8; 1024];
-    let before = LIVE_BYTES.load(Ordering::SeqCst);
+    let before = live();
     assert!(
         before >= retained.len(),
         "live bytes must already include a retained allocation"
     );
 
-    let layout = Layout::from_size_align(4096, 8).expect("layout");
-    let pointer = unsafe { ALLOCATOR.alloc(layout) };
-    assert!(!pointer.is_null(), "alloc returned null");
-    black_box(pointer);
-    assert_eq!(
-        LIVE_BYTES.load(Ordering::SeqCst),
-        before + 4096,
-        "alloc must add the requested size"
-    );
+    let l4k = layout(4096);
+    // SAFETY: `l4k` has non-zero size 4096 and valid power-of-two alignment.
+    let pointer = check_ptr(unsafe { ALLOCATOR.alloc(l4k) }, "alloc returned null");
+    assert_live(before + 4096, "alloc must add the requested size");
     assert!(
         PEAK_BYTES.load(Ordering::SeqCst) >= before + 4096,
         "alloc growth must reach the peak"
     );
 
-    let zero_layout = Layout::from_size_align(2048, 8).expect("layout");
-    let zeroed = unsafe { ALLOCATOR.alloc_zeroed(zero_layout) };
-    assert!(!zeroed.is_null(), "alloc_zeroed returned null");
-    black_box(zeroed);
-    assert_eq!(
-        LIVE_BYTES.load(Ordering::SeqCst),
+    let l2k = layout(2048);
+    let zeroed = check_ptr(
+        // SAFETY: `l2k` has non-zero size 2048 and valid alignment.
+        unsafe { ALLOCATOR.alloc_zeroed(l2k) },
+        "alloc_zeroed returned null",
+    );
+    assert_live(
         before + 4096 + 2048,
-        "alloc_zeroed must add the requested size"
+        "alloc_zeroed must add the requested size",
     );
 
-    let grown_layout = Layout::from_size_align(8192, 8).expect("layout");
-    let grown = unsafe { ALLOCATOR.realloc(pointer, layout, 8192) };
-    assert!(!grown.is_null(), "growing realloc returned null");
-    black_box(grown);
-    assert_eq!(
-        LIVE_BYTES.load(Ordering::SeqCst),
+    let l8k = layout(8192);
+    let grown = check_ptr(
+        // SAFETY: `pointer` was allocated by `ALLOCATOR` with `l4k`, and new size 8192 is non-zero.
+        unsafe { ALLOCATOR.realloc(pointer, l4k, 8192) },
+        "growing realloc returned null",
+    );
+    assert_live(
         before + 8192 + 2048,
-        "growing realloc must replace the old size with the new one"
+        "growing realloc must replace the old size with the new one",
     );
 
-    let shrunk_layout = Layout::from_size_align(512, 8).expect("layout");
-    let shrunk = unsafe { ALLOCATOR.realloc(grown, grown_layout, 512) };
-    assert!(!shrunk.is_null(), "shrinking realloc returned null");
-    black_box(shrunk);
-    assert_eq!(
-        LIVE_BYTES.load(Ordering::SeqCst),
+    let l512 = layout(512);
+    let shrunk = check_ptr(
+        // SAFETY: `grown` was returned by `ALLOCATOR.realloc` with matching layout `l8k`, and 512 > 0.
+        unsafe { ALLOCATOR.realloc(grown, l8k, 512) },
+        "shrinking realloc returned null",
+    );
+    assert_live(
         before + 512 + 2048,
-        "shrinking realloc must return the difference"
+        "shrinking realloc must return the difference",
     );
 
-    unsafe { ALLOCATOR.dealloc(shrunk, shrunk_layout) };
-    assert_eq!(
-        LIVE_BYTES.load(Ordering::SeqCst),
-        before + 2048,
-        "dealloc must subtract the released size"
-    );
-    unsafe { ALLOCATOR.dealloc(zeroed, zero_layout) };
-    assert_eq!(
-        LIVE_BYTES.load(Ordering::SeqCst),
-        before,
-        "the self-check must return to its own baseline"
-    );
+    // SAFETY: `shrunk` is currently live from `ALLOCATOR` with layout `l512`.
+    unsafe { ALLOCATOR.dealloc(shrunk, l512) };
+    assert_live(before + 2048, "dealloc must subtract the released size");
+    // SAFETY: `zeroed` is currently live from `ALLOCATOR` with layout `l2k`.
+    unsafe { ALLOCATOR.dealloc(zeroed, l2k) };
+    assert_live(before, "the self-check must return to its own baseline");
 
-    let large_layout = Layout::from_size_align(4096, 8).expect("large layout");
-    let small_layout = Layout::from_size_align(512, 8).expect("small layout");
-    let (allocated, large_sample) = measure("allocator_peak", || unsafe {
-        let large = ALLOCATOR.alloc(large_layout);
-        if large.is_null() {
-            return false;
+    let alloc_and_free = |l: Layout| {
+        // SAFETY: callers supply non-zero `l4k`/`l512` layouts and deallocate non-null pointers with the same `l`.
+        unsafe {
+            let p = ALLOCATOR.alloc(l);
+            if p.is_null() {
+                false
+            } else {
+                ALLOCATOR.dealloc(p, l);
+                true
+            }
         }
-        ALLOCATOR.dealloc(large, large_layout);
-
-        let small = ALLOCATOR.alloc(small_layout);
-        if small.is_null() {
-            return false;
-        }
-        ALLOCATOR.dealloc(small, small_layout);
-        true
+    };
+    let (allocated, large_sample) = measure("allocator_peak", || {
+        alloc_and_free(l4k) && alloc_and_free(l512)
     });
     assert!(allocated, "allocator peak self-check allocation failed");
     assert_eq!(
         large_sample.peak,
-        large_sample.baseline + large_layout.size(),
-        "peak must retain the largest allocation after it is freed"
+        large_sample.baseline + l4k.size(),
+        "peak must retain largest allocation"
     );
-    assert_eq!(
-        LIVE_BYTES.load(Ordering::SeqCst),
+    assert_live(
         large_sample.baseline,
-        "large and small allocations must be released"
+        "large and small allocations must be released",
     );
 
-    let (allocated, small_sample) = measure("allocator_peak_reset", || unsafe {
-        let small = ALLOCATOR.alloc(small_layout);
-        if small.is_null() {
-            return false;
-        }
-        ALLOCATOR.dealloc(small, small_layout);
-        true
-    });
+    let (allocated, small_sample) = measure("allocator_peak_reset", || alloc_and_free(l512));
     assert!(allocated, "allocator reset self-check allocation failed");
     assert_eq!(small_sample.baseline, large_sample.baseline);
     assert_eq!(
         small_sample.peak,
-        small_sample.baseline + small_layout.size(),
-        "the next measurement must reset the previous peak"
+        small_sample.baseline + l512.size(),
+        "next measurement must reset previous peak"
     );
     assert!(
         small_sample.peak < large_sample.peak,
-        "the second measurement must not retain the first measurement's peak"
+        "second measurement must not retain first peak"
     );
-    assert_eq!(
-        LIVE_BYTES.load(Ordering::SeqCst),
-        small_sample.baseline,
-        "live bytes must return to baseline after both measurements"
-    );
+    assert_live(small_sample.baseline, "live bytes must return to baseline");
     drop(retained);
 }
 
@@ -324,6 +311,19 @@ fn verify_identity_values(label: &str, array: &PencilArray<Complex<f64>, 2, 2>) 
     verify_at(label, array, identity_offset);
 }
 
+fn assert_complex_bits(actual: Complex<f64>, expected: Complex<f64>, label: &str, coords: &str) {
+    assert_eq!(
+        actual.re.to_bits(),
+        expected.re.to_bits(),
+        "{label}: real bits at {coords}"
+    );
+    assert_eq!(
+        actual.im.to_bits(),
+        expected.im.to_bits(),
+        "{label}: imaginary bits at {coords}"
+    );
+}
+
 fn verify_at(
     label: &str,
     array: &PencilArray<Complex<f64>, 2, 2>,
@@ -334,17 +334,11 @@ fn verify_at(
     for e in 0..EXTRA {
         for x in 0..SPATIAL[0] {
             for y in 0..SPATIAL[1] {
-                let expected = value_at(e, x, y);
-                let actual = storage[offset(e, x, y)];
-                assert_eq!(
-                    actual.re.to_bits(),
-                    expected.re.to_bits(),
-                    "{label}: real bits at e={e} x={x} y={y}"
-                );
-                assert_eq!(
-                    actual.im.to_bits(),
-                    expected.im.to_bits(),
-                    "{label}: imaginary bits at e={e} x={x} y={y}"
+                assert_complex_bits(
+                    storage[offset(e, x, y)],
+                    value_at(e, x, y),
+                    label,
+                    &format!("e={e} x={x} y={y}"),
                 );
             }
         }
@@ -363,17 +357,11 @@ fn verify_collection_values(label: &str, arrays: &[Array; MEMBERS]) {
         );
         for x in 0..SPATIAL[0] {
             for y in 0..SPATIAL[1] {
-                let expected = value_at(member, x, y);
-                let actual = storage[physical_offset(0, x, y)];
-                assert_eq!(
-                    actual.re.to_bits(),
-                    expected.re.to_bits(),
-                    "{label}: member {member} real bits at x={x} y={y}"
-                );
-                assert_eq!(
-                    actual.im.to_bits(),
-                    expected.im.to_bits(),
-                    "{label}: member {member} imaginary bits at x={x} y={y}"
+                assert_complex_bits(
+                    storage[physical_offset(0, x, y)],
+                    value_at(member, x, y),
+                    label,
+                    &format!("member {member} x={x} y={y}"),
                 );
             }
         }
@@ -579,45 +567,21 @@ fn staging_peak_is_one_payload() {
         .write_named("large", source.view())
         .expect("session MPI fixture");
 
-    #[cfg(feature = "parallel-hdf5")]
-    let hdf5_path = directory.join("staging.h5");
-    #[cfg(feature = "parallel-hdf5")]
-    write_hdf5(&hdf5_path, source.view()).expect("HDF5 fixture");
-
-    #[cfg(feature = "parallel-hdf5")]
-    let hdf5_read_options = Hdf5ReadOptions::default();
-    #[cfg(feature = "parallel-hdf5")]
-    let hdf5_session_path = directory.join("staging-session.h5");
-    #[cfg(feature = "parallel-hdf5")]
-    let mut hdf5_session =
-        Hdf5FileSession::create(&hdf5_session_path, comm, &MpiIoOptions::default())
-            .expect("HDF5 session");
-    #[cfg(feature = "parallel-hdf5")]
-    hdf5_session
-        .write("large", source.view(), &Hdf5WriteOptions::default())
-        .expect("session HDF5 fixture");
-
     // Collection fixtures: two members whose combined payload is one P, read
     // through a permuted destination.
     let member_extra = ExtraShape::new([1]).expect("member extra shape");
-    // Reuse the fixture pencils: the writer keeps `[0, 1]` and the single-view
-    // destination already uses the `[1, 0]` reader permutation.
-    let mut collection_sources: [Array; MEMBERS] = std::array::from_fn(|_| {
-        Array::from_elem(
-            Arc::clone(source.pencil()),
-            member_extra.clone(),
-            Complex::new(-1.0, -1.0),
-        )
-        .expect("collection source")
-    });
-    let mut collection_destinations: [Array; MEMBERS] = std::array::from_fn(|_| {
-        Array::from_elem(
-            Arc::clone(destination.pencil()),
-            member_extra.clone(),
-            Complex::new(-1.0, -1.0),
-        )
-        .expect("collection destination")
-    });
+    let make_collection = |pencil: &Arc<Pencil<2, 2>>| -> [Array; MEMBERS] {
+        std::array::from_fn(|_| {
+            Array::from_elem(
+                Arc::clone(pencil),
+                member_extra.clone(),
+                Complex::new(-1.0, -1.0),
+            )
+            .expect("collection array")
+        })
+    };
+    let mut collection_sources = make_collection(source.pencil());
+    let mut collection_destinations = make_collection(destination.pencil());
     for (member, array) in collection_sources.iter_mut().enumerate() {
         for x in 0..SPATIAL[0] {
             for y in 0..SPATIAL[1] {
@@ -626,175 +590,170 @@ fn staging_peak_is_one_payload() {
         }
     }
     assert_eq!(collection_sources[0].as_slice().len(), MEMBER_ELEMENTS);
+    let col_views = [collection_sources[0].view(), collection_sources[1].view()];
 
     let collection_path = directory.join("staging-collection.pio");
-    write_mpi_collection(
-        &collection_path,
-        comm,
-        &[collection_sources[0].view(), collection_sources[1].view()],
-    )
-    .expect("MPI collection fixture");
+    write_mpi_collection(&collection_path, comm, &col_views).expect("MPI collection fixture");
 
     let collection_options_path = directory.join("staging-collection-options.pio");
-    write_mpi_collection_with_options(
-        &collection_options_path,
-        comm,
-        &[collection_sources[0].view(), collection_sources[1].view()],
-        &options,
-    )
-    .expect("option MPI collection fixture");
+    write_mpi_collection_with_options(&collection_options_path, comm, &col_views, &options)
+        .expect("option MPI collection fixture");
 
     let collection_named_path = directory.join("staging-collection-named.pio");
     write_mpi_named_collection(
         &collection_named_path,
         "members",
         comm,
-        &[collection_sources[0].view(), collection_sources[1].view()],
+        &col_views,
         &options,
     )
     .expect("named MPI collection fixture");
 
     #[cfg(feature = "parallel-hdf5")]
-    let hdf5_write_options = Hdf5WriteOptions::default();
-    #[cfg(feature = "parallel-hdf5")]
-    let hdf5_collection_path = directory.join("staging-collection.h5");
-    #[cfg(feature = "parallel-hdf5")]
-    write_hdf5_collection(
-        &hdf5_collection_path,
-        comm,
-        &[collection_sources[0].view(), collection_sources[1].view()],
-    )
-    .expect("HDF5 collection fixture");
-    #[cfg(feature = "parallel-hdf5")]
-    let hdf5_collection_options_path = directory.join("staging-collection-options.h5");
-    #[cfg(feature = "parallel-hdf5")]
-    write_hdf5_collection_with_options(
-        &hdf5_collection_options_path,
-        comm,
-        &[collection_sources[0].view(), collection_sources[1].view()],
-        &hdf5_write_options,
-    )
-    .expect("option HDF5 collection fixture");
-    #[cfg(feature = "parallel-hdf5")]
-    let hdf5_collection_named_path = directory.join("staging-collection-named.h5");
-    #[cfg(feature = "parallel-hdf5")]
-    write_hdf5_named_collection(
-        &hdf5_collection_named_path,
-        "members",
-        comm,
-        &[collection_sources[0].view(), collection_sources[1].view()],
-        &hdf5_write_options,
-    )
-    .expect("named HDF5 collection fixture");
+    let (
+        hdf5_path,
+        hdf5_read_options,
+        mut hdf5_session,
+        hdf5_collection_path,
+        hdf5_collection_options_path,
+        hdf5_collection_named_path,
+    ) = {
+        let h_path = directory.join("staging.h5");
+        let h_write = Hdf5WriteOptions::default();
+        write_hdf5(&h_path, source.view()).expect("HDF5 fixture");
+        let mut h_sess = Hdf5FileSession::create(
+            directory.join("staging-session.h5"),
+            comm,
+            &MpiIoOptions::default(),
+        )
+        .expect("HDF5 session");
+        h_sess
+            .write("large", source.view(), &h_write)
+            .expect("session HDF5 fixture");
+        let hc_path = directory.join("staging-collection.h5");
+        write_hdf5_collection(&hc_path, comm, &col_views).expect("HDF5 collection fixture");
+        let hco_path = directory.join("staging-collection-options.h5");
+        write_hdf5_collection_with_options(&hco_path, comm, &col_views, &h_write)
+            .expect("option HDF5 collection fixture");
+        let hcn_path = directory.join("staging-collection-named.h5");
+        write_hdf5_named_collection(&hcn_path, "members", comm, &col_views, &h_write)
+            .expect("named HDF5 collection fixture");
+        (
+            h_path,
+            Hdf5ReadOptions::default(),
+            h_sess,
+            hc_path,
+            hco_path,
+            hcn_path,
+        )
+    };
 
     let mut samples: Vec<Sample> = Vec::new();
-
-    reset_destination(&mut destination);
-    measured(&mut samples, "mpi_io", || {
-        read_mpi(&mpi_path, destination.view_mut())
-    });
-    verify_values("read_mpi", &destination);
+    macro_rules! measure_single {
+        ($sample:literal, $verify_label:literal, $dst:ident, $verify_fn:ident, $op:expr) => {{
+            reset_destination(&mut $dst);
+            measured(&mut samples, $sample, || $op);
+            $verify_fn($verify_label, &$dst);
+        }};
+    }
+    macro_rules! measure_collection {
+        ($sample:literal, $verify_label:literal, |$views:ident| $op:expr) => {{
+            reset_collection(&mut collection_destinations);
+            measured(&mut samples, $sample, || {
+                let mut $views = member_views(&mut collection_destinations);
+                $op
+            });
+            verify_collection_values($verify_label, &collection_destinations);
+        }};
+    }
 
     let raw_options = RawReadOptions::default().byte_order(RawByteOrder::Big);
-    reset_destination(&mut destination);
-    measured(&mut samples, "mpi_raw", || {
+    measure_single!(
+        "mpi_io",
+        "read_mpi",
+        destination,
+        verify_values,
+        read_mpi(&mpi_path, destination.view_mut())
+    );
+    measure_single!(
+        "mpi_raw",
+        "read_mpi_raw",
+        destination,
+        verify_values,
         read_mpi_raw(&raw_path, destination.view_mut(), raw_options)
-    });
-    verify_values("read_mpi_raw", &destination);
-
-    reset_destination(&mut destination);
-    measured(&mut samples, "mpi_named", || {
+    );
+    measure_single!(
+        "mpi_named",
+        "read_mpi_named",
+        destination,
+        verify_values,
         read_mpi_named(&named_path, "large", destination.view_mut())
-    });
-    verify_values("read_mpi_named", &destination);
-
-    reset_destination(&mut destination);
-    measured(&mut samples, "mpi_session", || {
+    );
+    measure_single!(
+        "mpi_session",
+        "MpiFileSession::read_named",
+        destination,
+        verify_values,
         mpi_session.read_named("large", destination.view_mut())
-    });
-    verify_values("MpiFileSession::read_named", &destination);
-
-    reset_destination(&mut chunked_destination);
-    measured(&mut samples, "mpi_chunked", || {
+    );
+    measure_single!(
+        "mpi_chunked",
+        "read_mpi_chunked",
+        chunked_destination,
+        verify_identity_values,
         read_mpi_chunked(&chunked_path, chunked_destination.view_mut(), &options)
-    });
-    verify_identity_values("read_mpi_chunked", &chunked_destination);
+    );
 
-    reset_collection(&mut collection_destinations);
-    measured(&mut samples, "mpi_collection", || {
-        let mut views = member_views(&mut collection_destinations);
-        read_mpi_collection(&collection_path, comm, &mut views)
+    measure_collection!("mpi_collection", "read_mpi_collection", |v| {
+        read_mpi_collection(&collection_path, comm, &mut v)
     });
-    verify_collection_values("read_mpi_collection", &collection_destinations);
-
-    reset_collection(&mut collection_destinations);
-    measured(&mut samples, "mpi_collection_options", || {
-        let mut views = member_views(&mut collection_destinations);
-        read_mpi_collection_with_options(&collection_options_path, comm, &mut views, &options)
+    measure_collection!(
+        "mpi_collection_options",
+        "read_mpi_collection_with_options",
+        |v| read_mpi_collection_with_options(&collection_options_path, comm, &mut v, &options)
+    );
+    measure_collection!("mpi_named_collection", "read_mpi_named_collection", |v| {
+        read_mpi_named_collection(&collection_named_path, "members", comm, &mut v, &options)
     });
-    verify_collection_values("read_mpi_collection_with_options", &collection_destinations);
-
-    reset_collection(&mut collection_destinations);
-    measured(&mut samples, "mpi_named_collection", || {
-        let mut views = member_views(&mut collection_destinations);
-        read_mpi_named_collection(
-            &collection_named_path,
-            "members",
-            comm,
-            &mut views,
-            &options,
-        )
-    });
-    verify_collection_values("read_mpi_named_collection", &collection_destinations);
 
     #[cfg(feature = "parallel-hdf5")]
     {
-        reset_destination(&mut destination);
-        measured(&mut samples, "hdf5", || {
+        measure_single!(
+            "hdf5",
+            "read_hdf5",
+            destination,
+            verify_values,
             read_hdf5(&hdf5_path, destination.view_mut())
-        });
-        verify_values("read_hdf5", &destination);
-
-        reset_destination(&mut destination);
-        measured(&mut samples, "hdf5_session", || {
+        );
+        measure_single!(
+            "hdf5_session",
+            "Hdf5FileSession::read",
+            destination,
+            verify_values,
             hdf5_session.read("large", destination.view_mut(), &hdf5_read_options)
+        );
+        measure_collection!("hdf5_collection", "read_hdf5_collection", |v| {
+            read_hdf5_collection(&hdf5_collection_path, comm, &mut v)
         });
-        verify_values("Hdf5FileSession::read", &destination);
-
-        reset_collection(&mut collection_destinations);
-        measured(&mut samples, "hdf5_collection", || {
-            let mut views = member_views(&mut collection_destinations);
-            read_hdf5_collection(&hdf5_collection_path, comm, &mut views)
-        });
-        verify_collection_values("read_hdf5_collection", &collection_destinations);
-
-        reset_collection(&mut collection_destinations);
-        measured(&mut samples, "hdf5_collection_options", || {
-            let mut views = member_views(&mut collection_destinations);
-            read_hdf5_collection_with_options(
+        measure_collection!(
+            "hdf5_collection_options",
+            "read_hdf5_collection_with_options",
+            |v| read_hdf5_collection_with_options(
                 &hdf5_collection_options_path,
                 comm,
-                &mut views,
-                &hdf5_read_options,
+                &mut v,
+                &hdf5_read_options
             )
-        });
-        verify_collection_values(
-            "read_hdf5_collection_with_options",
-            &collection_destinations,
         );
-
-        reset_collection(&mut collection_destinations);
-        measured(&mut samples, "hdf5_named_collection", || {
-            let mut views = member_views(&mut collection_destinations);
+        measure_collection!("hdf5_named_collection", "read_hdf5_named_collection", |v| {
             read_hdf5_named_collection(
                 &hdf5_collection_named_path,
                 "members",
                 comm,
-                &mut views,
+                &mut v,
                 &hdf5_read_options,
             )
         });
-        verify_collection_values("read_hdf5_named_collection", &collection_destinations);
     }
 
     // Sessions close only after every measured read has returned.

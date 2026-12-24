@@ -18,41 +18,68 @@ pub(crate) fn all_ranks<C: CommunicatorCollectives>(world: &C, ok: bool) -> bool
 }
 
 #[allow(dead_code)]
+fn root_result<C, T, F>(world: &C, peer_err: &str, operation: F) -> Result<T, String>
+where
+    C: CommunicatorCollectives,
+    T: Default,
+    F: FnOnce() -> Result<T, String>,
+{
+    let local = if world.rank() == 0 {
+        operation()
+    } else {
+        Ok(T::default())
+    };
+    if !all_ranks(world, local.is_ok()) {
+        return Err(local.err().unwrap_or_else(|| peer_err.to_owned()));
+    }
+    Ok(local.unwrap_or_default())
+}
+
+#[allow(dead_code)]
 pub(crate) fn root_status<C, F>(world: &C, operation: F)
 where
     C: CommunicatorCollectives,
     F: FnOnce() -> Result<(), String>,
 {
-    let result = if world.rank() == 0 {
-        operation()
-    } else {
-        Ok(())
-    };
-    if !all_ranks(world, result.is_ok()) {
-        panic!(
-            "root operation failed: {}",
-            result.err().unwrap_or_default()
-        );
+    if let Err(error) = root_result(world, "", operation) {
+        panic!("root operation failed: {error}");
     }
 }
 
 #[allow(dead_code)]
-pub(crate) fn root_read<C>(world: &C, path: &Path) -> Vec<u8>
-where
-    C: CommunicatorCollectives,
-{
-    let result = if world.rank() == 0 {
+pub(crate) fn root_read_status<C: CommunicatorCollectives>(
+    world: &C,
+    path: &Path,
+) -> Result<Vec<u8>, String> {
+    root_result(world, "peer root read failed", || {
         std::fs::read(path).map_err(|error| error.to_string())
-    } else {
-        Ok(Vec::new())
-    };
-    if !all_ranks(world, result.is_ok()) {
-        panic!(
-            "root file read failed: {}",
-            result.err().unwrap_or_default()
-        );
-    }
-    result.unwrap_or_default()
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) fn root_read<C: CommunicatorCollectives>(world: &C, path: &Path) -> Vec<u8> {
+    root_read_status(world, path).unwrap_or_else(|error| panic!("root file read failed: {error}"))
+}
+
+#[allow(dead_code)]
+pub(crate) fn root_write<C: CommunicatorCollectives>(world: &C, path: &Path, bytes: &[u8]) {
+    root_status(world, || {
+        std::fs::write(path, bytes).map_err(|error| error.to_string())
+    });
+    world.barrier();
+}
+
+#[allow(dead_code)]
+pub(crate) fn root_try_exists<C: CommunicatorCollectives>(
+    world: &C,
+    path: &Path,
+) -> Result<bool, String> {
+    let local = root_result(world, "peer root existence observation failed", || {
+        path.try_exists().map_err(|error| error.to_string())
+    })?;
+    let mut exists = i32::from(local);
+    world.process_at_rank(0).broadcast_into(&mut exists);
+    Ok(exists != 0)
 }
 
 #[allow(dead_code)]
@@ -61,20 +88,12 @@ where
     C: CommunicatorCollectives,
     F: FnOnce() -> Result<Vec<u8>, String>,
 {
-    let prepared = if world.rank() == 0 {
+    let (mut bytes, mut len) = root_result(world, "peer root read failed", || {
         op().and_then(|bytes| {
             let len = i32::try_from(bytes.len()).map_err(|error| error.to_string())?;
             Ok((bytes, len))
         })
-    } else {
-        Ok((Vec::new(), 0))
-    };
-    if !all_ranks(world, prepared.is_ok()) {
-        return Err(prepared
-            .err()
-            .unwrap_or_else(|| "peer root read failed".to_owned()));
-    }
-    let (mut bytes, mut len) = prepared.unwrap_or_default();
+    })?;
     world.process_at_rank(0).broadcast_into(&mut len);
     bytes.resize(len as usize, 0);
     world.process_at_rank(0).broadcast_into(&mut bytes[..]);
@@ -82,14 +101,63 @@ where
 }
 
 #[allow(dead_code)]
-pub(crate) fn root_image<C>(world: &C, path: &Path) -> Vec<u8>
-where
-    C: CommunicatorCollectives,
-{
+pub(crate) fn root_image_status<C: CommunicatorCollectives>(
+    world: &C,
+    path: &Path,
+) -> Result<Vec<u8>, String> {
     root_bytes(world, || {
         std::fs::read(path).map_err(|error| error.to_string())
     })
-    .unwrap_or_else(|error| panic!("root image observation failed: {error}"))
+}
+
+#[allow(dead_code)]
+pub(crate) fn root_image<C: CommunicatorCollectives>(world: &C, path: &Path) -> Vec<u8> {
+    root_image_status(world, path)
+        .unwrap_or_else(|error| panic!("root image observation failed: {error}"))
+}
+
+#[allow(dead_code)]
+pub(crate) fn u64_word(bytes: &[u8], index: usize) -> u64 {
+    u64::from_le_bytes(bytes[index * 8..(index + 1) * 8].try_into().unwrap())
+}
+
+#[allow(dead_code)]
+pub(crate) fn put_u64_word(bytes: &mut [u8], index: usize, value: u64) {
+    bytes[index * 8..(index + 1) * 8].copy_from_slice(&value.to_le_bytes());
+}
+
+#[allow(dead_code)]
+pub(crate) fn views<T, const N: usize, const M: usize>(
+    arrays: &[PencilArray<T, N, M>],
+) -> Vec<PencilArrayView<'_, T, N, M>> {
+    arrays.iter().map(PencilArray::view).collect()
+}
+
+#[allow(dead_code)]
+pub(crate) fn views_mut<T, const N: usize, const M: usize>(
+    arrays: &mut [PencilArray<T, N, M>],
+) -> Vec<PencilArrayViewMut<'_, T, N, M>> {
+    arrays.iter_mut().map(PencilArray::view_mut).collect()
+}
+
+#[allow(dead_code)]
+pub(crate) fn assert_eq_slices<T: PartialEq + Debug, const N: usize, const M: usize>(
+    actual: &[PencilArray<T, N, M>],
+    expected: &[PencilArray<T, N, M>],
+) {
+    for (a, b) in actual.iter().zip(expected) {
+        assert_eq!(a.as_slice(), b.as_slice());
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn assert_eq_saved<T: PartialEq + Debug, const N: usize, const M: usize>(
+    actual: &[PencilArray<T, N, M>],
+    expected: &[Vec<T>],
+) {
+    for (a, b) in actual.iter().zip(expected) {
+        assert_eq!(a.as_slice(), b.as_slice());
+    }
 }
 
 #[allow(dead_code)]
@@ -442,33 +510,36 @@ where
     failures
 }
 
-pub(crate) fn owned_temp_dir<C>(world: &C, prefix: &str) -> PathBuf
+fn agree_broadcast_status<C, T, F>(world: &C, label: &str, op: F) -> T
 where
-    C: Communicator + CommunicatorCollectives,
+    C: CommunicatorCollectives,
+    T: Default,
+    F: FnOnce() -> Result<T, String>,
 {
-    let setup = if world.rank() == 0 {
-        create_unique_dir(prefix)
+    let res = if world.rank() == 0 {
+        op()
     } else {
-        Ok(String::new())
+        Ok(T::default())
     };
-    let mut status = i32::from(setup.is_ok());
+    let mut status = i32::from(res.is_ok());
     world.process_at_rank(0).broadcast_into(&mut status);
     let mut all_ok = 0;
     world.all_reduce_into(&status, &mut all_ok, SystemOperation::min());
     if all_ok != 1 {
         panic!(
-            "owned test directory setup failed: {}",
-            setup.err().unwrap_or_default()
+            "owned test directory {label} failed: {}",
+            res.err().unwrap_or_default()
         );
     }
+    res.unwrap_or_default()
+}
 
-    let mut path = if world.rank() == 0 {
-        setup
-            .expect("directory setup agreement established")
-            .into_bytes()
-    } else {
-        Vec::new()
-    };
+pub(crate) fn owned_temp_dir<C>(world: &C, prefix: &str) -> PathBuf
+where
+    C: Communicator + CommunicatorCollectives,
+{
+    let mut path =
+        agree_broadcast_status(world, "setup", || create_unique_dir(prefix)).into_bytes();
     let mut length = i32::try_from(path.len()).expect("temporary path fits MPI count");
     world.process_at_rank(0).broadcast_into(&mut length);
     path.resize(
@@ -484,21 +555,9 @@ where
     C: Communicator + CommunicatorCollectives,
 {
     world.barrier();
-    let cleanup = if world.rank() == 0 {
+    agree_broadcast_status(world, "cleanup", || {
         std::fs::remove_dir_all(path).map_err(|error| error.to_string())
-    } else {
-        Ok(())
-    };
-    let mut status = i32::from(cleanup.is_ok());
-    world.process_at_rank(0).broadcast_into(&mut status);
-    let mut all_ok = 0;
-    world.all_reduce_into(&status, &mut all_ok, SystemOperation::min());
-    if all_ok != 1 {
-        panic!(
-            "owned test directory cleanup failed: {}",
-            cleanup.err().unwrap_or_default()
-        );
-    }
+    });
     world.barrier();
 }
 
