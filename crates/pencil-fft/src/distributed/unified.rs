@@ -379,16 +379,20 @@ impl Fold {
     }
 
     fn strides(self) -> Result<[isize; 3], MpiFftError> {
-        route_kernel::fold_strides(self.dims).map_err(|_| FftError::PreparationFailed.into())
+        map_fold_err(route_kernel::fold_strides(self.dims))
     }
 
     fn len(self) -> Result<usize, MpiFftError> {
-        route_kernel::fold_len(self.dims).map_err(|_| FftError::PreparationFailed.into())
+        map_fold_err(route_kernel::fold_len(self.dims))
     }
 
     fn is_empty(self) -> bool {
         self.dims.contains(&0)
     }
+}
+
+fn map_fold_err<T>(result: Result<T, RouteKernelError>) -> Result<T, MpiFftError> {
+    result.map_err(|_| FftError::PreparationFailed.into())
 }
 
 struct UnifiedStage<const N: usize, const M: usize> {
@@ -910,21 +914,33 @@ where
 fn warm_stages<T: Clone, S>(
     stages: impl IntoIterator<Item = S> + Clone,
     zero: T,
-    mut check_fold: impl FnMut(&S) -> Result<Fold, MpiFftError>,
+    stage_first: bool,
+    mut check: impl FnMut(&S) -> Result<(), MpiFftError>,
+    fold_of: impl Fn(&S) -> Fold,
     mut run: impl FnMut(usize, &S, RunDirection, &mut [T]) -> Result<(), MpiFftError>,
 ) -> Result<Vec<T>, MpiFftError> {
     let mut required = 0usize;
     for stage in stages.clone() {
-        required = required.max(check_fold(&stage)?.len()?);
+        check(&stage)?;
+        required = required.max(fold_of(&stage).len()?);
     }
     if required == 0 {
         return Ok(Vec::new());
     }
     let mut buffer = initialized_vec(required, zero)?;
-    for direction in [RunDirection::Forward, RunDirection::Inverse] {
-        for (index, stage) in stages.clone().into_iter().enumerate() {
-            let len = check_fold(&stage)?.len()?;
-            run(index, &stage, direction, &mut buffer[..len])?;
+    if stage_first {
+        for (index, stage) in stages.into_iter().enumerate() {
+            let len = fold_of(&stage).len()?;
+            for direction in [RunDirection::Forward, RunDirection::Inverse] {
+                run(index, &stage, direction, &mut buffer[..len])?;
+            }
+        }
+    } else {
+        for direction in [RunDirection::Forward, RunDirection::Inverse] {
+            for (index, stage) in stages.clone().into_iter().enumerate() {
+                let len = fold_of(&stage).len()?;
+                run(index, &stage, direction, &mut buffer[..len])?;
+            }
         }
     }
     Ok(buffer)
@@ -945,7 +961,9 @@ where
     warm_stages(
         stages,
         zero_complex::<R>(),
-        |s| Ok(s.fold),
+        false,
+        |_| Ok(()),
+        |s| s.fold,
         |index, stage, direction, buf| {
             if boundary == Some(index) {
                 return Ok(());

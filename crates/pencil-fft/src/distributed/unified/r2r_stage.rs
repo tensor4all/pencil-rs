@@ -88,13 +88,15 @@ impl R2rStages {
         let buffer = warm_stages(
             stages.clone(),
             T::zero(),
+            true,
             |&(fold, op)| {
                 if let R2rOp::R2r(kind) = op {
                     kind.checked_logical_dft_len(fold.dims[1])
                         .ok_or(MpiFftError::InvalidShape)?;
                 }
-                Ok(fold)
+                Ok(())
             },
+            |&(fold, _)| fold,
             |_, &(fold, op), direction, buf| {
                 op.for_direction(direction)
                     .run(exec, fold, norm, StageBuffers::InPlace(buf))
