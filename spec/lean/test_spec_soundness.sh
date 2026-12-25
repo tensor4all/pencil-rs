@@ -39,6 +39,8 @@ open PencilSpec.Spec.ArrayOps
 open PencilSpec.Spec.ArrayConstruction
 open PencilSpec.Spec.FftApi
 
+@[simp] private def twoRank {α} (a b : α) (r : Fin 2) : α := if r.val = 0 then a else b
+
 /-! ## Side 1: Alternative valid implementations (Spec is not over-specified) -/
 
 /-- Alternative 1-D partition: remainder-first block distribution
@@ -222,22 +224,12 @@ theorem minMax_refines_collectiveAgree {ι : Type} (R : Finset ι) (H : R.Nonemp
     (f : ι → ℕ) :
     CollectiveAgree R f (decide (R.inf' H f = R.sup' H f)) := by
   rw [CollectiveAgree, decide_eq_true_eq]
-  constructor
-  · intro heq r₁ hr₁ r₂ hr₂
-    have hle₁ : R.inf' H f ≤ f r₁ := Finset.inf'_le f hr₁
-    have hge₁ : f r₁ ≤ R.sup' H f := Finset.le_sup' f hr₁
-    have hle₂ : R.inf' H f ≤ f r₂ := Finset.inf'_le f hr₂
-    have hge₂ : f r₂ ≤ R.sup' H f := Finset.le_sup' f hr₂
-    omega
-  · intro hall
-    have ⟨r₀, hr₀⟩ := H
-    have hinf : R.inf' H f = f r₀ := by
-      apply le_antisymm (Finset.inf'_le f hr₀)
-      exact Finset.le_inf' H f (fun r hr => le_of_eq (hall r₀ hr₀ r hr))
-    have hsup : R.sup' H f = f r₀ := by
-      apply le_antisymm _ (Finset.le_sup' f hr₀)
-      exact Finset.sup'_le H f (fun r hr => le_of_eq (hall r hr r₀ hr₀))
-    rw [hinf, hsup]
+  refine ⟨fun heq r₁ hr₁ r₂ hr₂ => ?_, fun hall => ?_⟩
+  · have := Finset.inf'_le f hr₁; have := Finset.le_sup' f hr₁
+    have := Finset.inf'_le f hr₂; have := Finset.le_sup' f hr₂; omega
+  · let ⟨r₀, hr₀⟩ := H
+    exact le_antisymm (Finset.inf'_le f hr₀) (Finset.le_inf' H f fun r hr => (hall r₀ hr₀ r hr).le)
+      |>.trans (le_antisymm (Finset.sup'_le H f fun r hr => (hall r hr r₀ hr₀).le) (Finset.le_sup' f hr₀)).symm
 
 /-! ## Side 2: Defective-implementation counterexamples (Spec is non-vacuous) -/
 
@@ -277,50 +269,27 @@ theorem resolveAxes_rejects_dup_and_oob :
 /-- Distributed transpose contract rejects global shape mismatch (e.g., length 2
 truncated to length 1). -/
 theorem transpose_shape_mismatch_rejected :
-    let part2 : Partition1D 2 1 := allOnRank0 2 1 (by decide)
-    let part1 : Partition1D 1 1 := allOnRank0 1 1 (by decide)
-    let PS : PencilDist 1 1 := {
-      globalShape := fun _ => 2
-      grid := fun _ => 1
-      decomp := fun _ => 0
-      decomp_inj := fun _ _ _ => Subsingleton.elim _ _
-      axisPart := fun _ => part2
-    }
-    let PD : PencilDist 1 1 := {
-      globalShape := fun _ => 1
-      grid := fun _ => 1
-      decomp := fun _ => 0
-      decomp_inj := fun _ _ _ => Subsingleton.elim _ _
-      axisPart := fun _ => part1
-    }
-    ¬ DistributedTransposePreservesValues PS PD
+    let mkDist (n : ℕ) : PencilDist 1 1 :=
+      ⟨fun _ => n, fun _ => 1, fun _ => 0, fun _ _ _ => Subsingleton.elim _ _,
+        fun _ => allOnRank0 n 1 (by decide)⟩
+    ¬ DistributedTransposePreservesValues (mkDist 2) (mkDist 1)
         (fun _ g _ => g 0) (fun _ g _ => g 0)
-        (fun _ i => i) (fun _ i => i) 1 := by
-  intro part2 part1 PS PD h
-  have h0 : (2 : ℕ) = 1 := congrFun h.1 0
-  omega
+        (fun _ i => i) (fun _ i => i) 1 :=
+  fun h => absurd (congrFun h.1 0) (by decide)
 
 /-- For non-ascending axes `[1, 0]` on a 2-D `[8, 6]` array, the real axis MUST
 be the last listed axis (`0`, giving output shape `[5, 6]`), and choosing axis
 `1` (`[8, 4]`) is rejected by `RfftnRequestValid`. -/
 theorem rfftn_non_ascending_axes_real_axis :
-    let inShape : Fin 2 → ℕ := fun a => if a.1 = 0 then 8 else 6
-    let goodOut : Fin 2 → ℕ := fun a => if a.1 = 0 then 5 else 6
-    let badOut : Fin 2 → ℕ := fun a => if a.1 = 0 then 8 else 4
+    let inShape : Fin 2 → ℕ := twoRank 8 6
+    let goodOut : Fin 2 → ℕ := twoRank 5 6
+    let badOut : Fin 2 → ℕ := twoRank 8 4
     RfftnRequestValid 2 inShape [1, 0] none ⟨0, by decide⟩ goodOut ∧
     ¬ RfftnRequestValid 2 inShape [1, 0] none ⟨1, by decide⟩ badOut := by
-  intro inShape goodOut badOut
-  constructor
-  · refine ⟨rfl, [⟨1, by decide⟩, ⟨0, by decide⟩], by decide, by decide, rfl, by decide, ?_⟩
-    intro a
-    fin_cases a <;> decide
-  · rintro ⟨_, resolved, hne, hres, hlast, _, _⟩
-    have hEq : resolved = [⟨1, by decide⟩, ⟨0, by decide⟩] := by
-      have hcalc : resolveAxes 2 [1, 0] = some [⟨1, by decide⟩, ⟨0, by decide⟩] := by decide
-      rw [hcalc] at hres
-      exact Option.some.inj hres.symm
-    subst hEq
-    simp at hlast
+  refine ⟨⟨rfl, [1, 0], by decide, by decide, rfl, by decide, fun a => by fin_cases a <;> decide⟩, ?_⟩
+  rintro ⟨_, resolved, _, hres, hlast, _, _⟩
+  cases Option.some.inj ((by decide : resolveAxes 2 [1, 0] = some [1, 0]).symm.trans hres)
+  simp at hlast
 
 section ProtocolContracts
 
@@ -1187,15 +1156,12 @@ theorem graph_rejection :
     fun h => absurd h.1 (by decide), bad, trivial, bad⟩
 
 private theorem validTree : InspectTree PublicHdf5PathLimits ⟨3, 12⟩ treeAB := by
-  refine ⟨by decide, by decide, by decide, by decide, ?_⟩
-  intro l hl
-  change l ∈ [groupA, leaf] at hl
-  simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
-  rcases hl with rfl | rfl
-  · refine ⟨?_, .inl rfl, fun _ => ⟨(by intro h; cases h), (by intro h; cases h)⟩⟩
-    simp only [groupA, ValidPath, ValidKey, List.forall_mem_cons]; decide
-  · refine ⟨?_, .inr ⟨1, List.mem_cons_self⟩, fun _ => ⟨(by intro h; cases h), (by intro h; cases h)⟩⟩
-    simp only [leaf, ValidPath, ValidKey, List.forall_mem_cons]; decide
+  refine ⟨by decide, by decide, by decide, by decide, fun l hl => ?_⟩
+  rcases (by simpa [treeAB, treeA, emptyTree, Hdf5Store.insert] using hl : l = groupA ∨ l = leaf) with rfl | rfl
+  · exact ⟨by simp only [groupA, ValidPath, ValidKey, List.forall_mem_cons]; decide,
+      .inl rfl, fun _ => ⟨(by intro h; cases h), (by intro h; cases h)⟩⟩
+  · exact ⟨by simp only [leaf, ValidPath, ValidKey, List.forall_mem_cons]; decide,
+      .inr ⟨1, List.mem_cons_self⟩, fun _ => ⟨(by intro h; cases h), (by intro h; cases h)⟩⟩
 
 theorem tree_bounds :
     InspectTree PublicHdf5PathLimits ⟨3, 12⟩ treeAB ∧
@@ -1613,17 +1579,12 @@ theorem preflight_order :
   exact ⟨rfl, rfl, ⟨rfl, .inr rfl, rfl⟩, unusable_outside_contract _ _ _ _ _ _ _ _ rfl⟩
 
 private def asymmetricStandaloneMembers : Fin 2 → Member ℕ := fun _ => initialMember
-private def asymmetricStandaloneWorkspaces : Fin 2 → Workspace := fun r =>
-  if r = 0 then { workspace with owner := 4 } else workspace
+private def asymmetricStandaloneWorkspaces : Fin 2 → Workspace := twoRank { workspace with owner := 4 } workspace
 private def noStandaloneStructural : Fin 2 → Option Error := fun _ => none
-private def asymmetricStandaloneErrors : Fin 2 → Error := fun r =>
-  if r = 0 then .workspaceMismatch else .otherPreflight
-private def mutatedStandaloneMembers : Fin 2 → Member ℕ := fun r =>
-  if r = 0 then initialMember else { initialMember with dst := 99 }
-private def structuralPrecedenceWorkspace : Fin 2 → Workspace := fun r =>
-  if r = 0 then { workspace with inPlaceOnly := true } else workspace
-private def structuralPrecedence : Fin 2 → Option Error := fun r =>
-  if r = 0 then some .otherPreflight else none
+private def asymmetricStandaloneErrors : Fin 2 → Error := twoRank .workspaceMismatch .otherPreflight
+private def mutatedStandaloneMembers : Fin 2 → Member ℕ := twoRank initialMember { initialMember with dst := 99 }
+private def structuralPrecedenceWorkspace : Fin 2 → Workspace := twoRank { workspace with inPlaceOnly := true } workspace
+private def structuralPrecedence : Fin 2 → Option Error := twoRank (some .otherPreflight) none
 private def overlapPrecedenceRun : Run := { oop with overlap := true, method := .allToAllv }
 
 private def standaloneWitnessEncode (dir : ApiDir) (inPlace timing overlap : Bool) : ℕ :=
@@ -1641,16 +1602,13 @@ private def standaloneWitnessHeader : StandaloneHeader :=
 private def standaloneWitnessHeaders : Fin 2 → StandaloneHeader := fun _ => standaloneWitnessHeader
 private def standaloneWitnessOutputs : Fin 2 → Member ℕ := fun _ => Completed oop initialMember 10
 private def standaloneWitnessWorkspaces : Fin 2 → Workspace := fun _ => workspace
-private def inconsistentStandaloneHeaders : Fin 2 → StandaloneHeader := fun r =>
-  if r = 0 then standaloneWitnessHeader
-  else { standaloneWitnessHeader with operation := standaloneWitnessHeader.operation + 1 }
+private def inconsistentStandaloneHeaders : Fin 2 → StandaloneHeader :=
+  twoRank standaloneWitnessHeader { standaloneWitnessHeader with operation := standaloneWitnessHeader.operation + 1 }
 private def constantStandaloneEncode (_ : ApiDir) (_ _ _ : Bool) : ℕ := 0
 private def inconsistentStandaloneRun : Run := { oop with dir := .inverse }
-private def unwoundStandaloneOutputs : Fin 2 → Member ℕ := fun r =>
-  if r = 0 then { initialMember with carrier := .poisoned }
-  else { initialMember with dst := 99 }
-private def unwoundStandaloneWorkspaces : Fin 2 → Workspace := fun r =>
-  if r = 0 then workspace else dead
+private def unwoundStandaloneOutputs : Fin 2 → Member ℕ :=
+  twoRank { initialMember with carrier := .poisoned } { initialMember with dst := 99 }
+private def unwoundStandaloneWorkspaces : Fin 2 → Workspace := twoRank workspace dead
 
 private theorem asymmetricStandalone_preflight_errors :
     standalonePreflightErrors oop .sameType asymmetricStandaloneMembers
@@ -1672,199 +1630,126 @@ private theorem standaloneWitness_no_preflight :
   decide
 
 theorem checked_standalone_fft_preflight :
-    standalonePreflightErrors oop .sameType asymmetricStandaloneMembers
-      asymmetricStandaloneWorkspaces noStandaloneStructural true = some asymmetricStandaloneErrors ∧
-    CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10) noStandaloneStructural true
-      (.preflightRejected asymmetricStandaloneErrors) asymmetricStandaloneMembers
-      asymmetricStandaloneMembers asymmetricStandaloneWorkspaces asymmetricStandaloneWorkspaces ∧
+    let exp : Fin 2 → ℕ := fun _ => 10
+    let asymM := asymmetricStandaloneMembers
+    let asymW := asymmetricStandaloneWorkspaces
+    let noStruct := noStandaloneStructural
+    let witH := standaloneWitnessHeaders
+    let witO := standaloneWitnessOutputs
+    let witW := standaloneWitnessWorkspaces
+    let runOop out m1 m2 w1 w2 := CheckedStandaloneRun oop .sameType exp noStruct true out m1 m2 w1 w2
+    let call enc hdr d r out m2 w :=
+      CheckedStandaloneCall enc hdr d r .sameType exp noStruct out asymM m2 w w
+    standalonePreflightErrors oop .sameType asymM asymW noStruct true =
+      some asymmetricStandaloneErrors ∧
+    runOop (.preflightRejected asymmetricStandaloneErrors) asymM asymM asymW asymW ∧
     RunContract oop .sameType 10 (.preflightErr .workspaceMismatch) initialMember initialMember
-      (asymmetricStandaloneWorkspaces 0) (asymmetricStandaloneWorkspaces 0) ∧
+      (asymW 0) (asymW 0) ∧
     RunContract oop .sameType 10 (.preflightErr .otherPreflight) initialMember initialMember
-      (asymmetricStandaloneWorkspaces 0) (asymmetricStandaloneWorkspaces 0) ∧
-    ¬ CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10) noStandaloneStructural true
-      (.preflightRejected (fun _ => .workspaceMismatch)) asymmetricStandaloneMembers
-      asymmetricStandaloneMembers asymmetricStandaloneWorkspaces asymmetricStandaloneWorkspaces ∧
-    ¬ CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10) noStandaloneStructural true
-      (.preflightRejected (fun _ => .otherPreflight)) asymmetricStandaloneMembers
-      asymmetricStandaloneMembers asymmetricStandaloneWorkspaces asymmetricStandaloneWorkspaces ∧
-    ¬ CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10) noStandaloneStructural true
-      (.preflightRejected asymmetricStandaloneErrors) asymmetricStandaloneMembers
-      mutatedStandaloneMembers asymmetricStandaloneWorkspaces asymmetricStandaloneWorkspaces ∧
+      (asymW 0) (asymW 0) ∧
+    ¬ runOop (.preflightRejected (fun _ => .workspaceMismatch)) asymM asymM asymW asymW ∧
+    ¬ runOop (.preflightRejected (fun _ => .otherPreflight)) asymM asymM asymW asymW ∧
+    ¬ runOop (.preflightRejected asymmetricStandaloneErrors) asymM mutatedStandaloneMembers asymW asymW ∧
     (standalonePreflightErrors oop .sameType (fun _ : Fin 2 => initialMember)
       structuralPrecedenceWorkspace structuralPrecedence true).map (fun errs => errs 0) =
         some .otherPreflight ∧
     resourceError oop true initialMember (structuralPrecedenceWorkspace 0) none true =
       some .workspaceMismatch ∧
-    (standalonePreflightErrors overlapPrecedenceRun .sameType
-      (fun _ : Fin 2 => initialMember) structuralPrecedenceWorkspace structuralPrecedence true).map
-      (fun errs => errs 0) = some .unsupported ∧
-    ¬ CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10) noStandaloneStructural true
-      (.completed .success) asymmetricStandaloneMembers asymmetricStandaloneMembers
-      (fun _ => dead) (fun _ => dead) ∧
-    ¬ CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10)
-      (fun _ => some .invalidShape) true (.completed .success) asymmetricStandaloneMembers
-      asymmetricStandaloneMembers asymmetricStandaloneWorkspaces asymmetricStandaloneWorkspaces ∧
-    CheckedStandaloneRun ip .sameType (fun _ : Fin 2 => 10) noStandaloneStructural true
-      (.unwound 0) (fun _ => initialMember) unwoundStandaloneOutputs
-      (fun _ => workspace) unwoundStandaloneWorkspaces ∧
-    standaloneEntryError standaloneWitnessHeaders .agreed = none ∧
-    CheckedStandaloneCall standaloneWitnessEncode standaloneWitnessHeaders .agreed oop .sameType
-      (fun _ : Fin 2 => 10) noStandaloneStructural (.completed .success)
-      asymmetricStandaloneMembers standaloneWitnessOutputs standaloneWitnessWorkspaces
-      standaloneWitnessWorkspaces ∧
-    standaloneEntryError standaloneWitnessHeaders .mismatch = some .otherPreflight ∧
-    resourceError oop true (asymmetricStandaloneMembers 0) (asymmetricStandaloneWorkspaces 0) =
-      some .workspaceMismatch ∧
-    standalonePreflightErrors oop .sameType asymmetricStandaloneMembers asymmetricStandaloneWorkspaces
-      noStandaloneStructural false = some (fun _ => .otherPreflight) ∧
-    ¬ CheckedStandaloneCall standaloneWitnessEncode standaloneWitnessHeaders .mismatch oop .sameType
-      (fun _ : Fin 2 => 10) noStandaloneStructural
-      (.preflightRejected asymmetricStandaloneErrors) asymmetricStandaloneMembers
-      asymmetricStandaloneMembers asymmetricStandaloneWorkspaces asymmetricStandaloneWorkspaces ∧
-    ¬ CheckedStandaloneCall standaloneWitnessEncode standaloneWitnessHeaders .mismatch oop .sameType
-      (fun _ : Fin 2 => 10) noStandaloneStructural (.completed .success)
-      asymmetricStandaloneMembers standaloneWitnessOutputs asymmetricStandaloneWorkspaces
-      asymmetricStandaloneWorkspaces ∧
-    ¬ CheckedStandaloneRun ip .sameType (fun _ : Fin 2 => 10) noStandaloneStructural true
-      (.completed .ipPanic) (fun _ => initialMember) (fun _ => poisonedMember)
-      (fun _ => workspace) (fun _ => workspace) ∧
-    ¬ CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10) noStandaloneStructural true
-      (.completed (.preflightErr .otherPreflight)) asymmetricStandaloneMembers
-      asymmetricStandaloneMembers standaloneWitnessWorkspaces standaloneWitnessWorkspaces ∧
+    (standalonePreflightErrors overlapPrecedenceRun .sameType (fun _ : Fin 2 => initialMember)
+      structuralPrecedenceWorkspace structuralPrecedence true).map (fun errs => errs 0) =
+        some .unsupported ∧
+    ¬ runOop (.completed .success) asymM asymM (fun _ => dead) (fun _ => dead) ∧
+    ¬ CheckedStandaloneRun oop .sameType exp (fun _ => some .invalidShape) true
+      (.completed .success) asymM asymM asymW asymW ∧
+    CheckedStandaloneRun ip .sameType exp noStruct true (.unwound 0)
+      (fun _ => initialMember) unwoundStandaloneOutputs (fun _ => workspace) unwoundStandaloneWorkspaces ∧
+    standaloneEntryError witH .agreed = none ∧
+    call standaloneWitnessEncode witH .agreed oop (.completed .success) witO witW ∧
+    standaloneEntryError witH .mismatch = some .otherPreflight ∧
+    resourceError oop true (asymM 0) (asymW 0) = some .workspaceMismatch ∧
+    standalonePreflightErrors oop .sameType asymM asymW noStruct false =
+      some (fun _ => .otherPreflight) ∧
+    ¬ call standaloneWitnessEncode witH .mismatch oop
+      (.preflightRejected asymmetricStandaloneErrors) asymM asymW ∧
+    ¬ call standaloneWitnessEncode witH .mismatch oop (.completed .success) witO asymW ∧
+    ¬ CheckedStandaloneRun ip .sameType exp noStruct true (.completed .ipPanic)
+      (fun _ => initialMember) (fun _ => poisonedMember) (fun _ => workspace) (fun _ => workspace) ∧
+    ¬ runOop (.completed (.preflightErr .otherPreflight)) asymM asymM witW witW ∧
     standaloneEntryError inconsistentStandaloneHeaders .agreed = some .otherPreflight ∧
-    ¬ CheckedStandaloneCall constantStandaloneEncode standaloneWitnessHeaders .agreed oop .sameType
-      (fun _ : Fin 2 => 10) noStandaloneStructural (.completed .success)
-      asymmetricStandaloneMembers standaloneWitnessOutputs standaloneWitnessWorkspaces
-      standaloneWitnessWorkspaces ∧
-    ¬ CheckedStandaloneCall standaloneWitnessEncode standaloneWitnessHeaders .agreed
-      inconsistentStandaloneRun .sameType (fun _ : Fin 2 => 10) noStandaloneStructural
-      (.completed .success) asymmetricStandaloneMembers standaloneWitnessOutputs
-      standaloneWitnessWorkspaces standaloneWitnessWorkspaces := by
-  have hAsymmetric := asymmetricStandalone_preflight_errors
+    ¬ call constantStandaloneEncode witH .agreed oop (.completed .success) witO witW ∧
+    ¬ call standaloneWitnessEncode witH .agreed inconsistentStandaloneRun
+      (.completed .success) witO witW := by
+  dsimp only
+  have hAsym := asymmetricStandalone_preflight_errors
   have hAsymChecked : CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10)
       noStandaloneStructural true (.preflightRejected asymmetricStandaloneErrors)
       asymmetricStandaloneMembers asymmetricStandaloneMembers asymmetricStandaloneWorkspaces
       asymmetricStandaloneWorkspaces := by
-    simp [CheckedStandaloneRun, hAsymmetric, PreflightFailurePreservesState,
-      asymmetricStandaloneMembers, asymmetricStandaloneWorkspaces, noStandaloneStructural,
-      workspace]
-  have hUnwindChecked : CheckedStandaloneRun ip .sameType (fun _ : Fin 2 => 10)
+    unfold CheckedStandaloneRun; rw [hAsym]
+    simp [PreflightFailurePreservesState, asymmetricStandaloneMembers,
+      asymmetricStandaloneWorkspaces, noStandaloneStructural, workspace]
+  have hUnwind : CheckedStandaloneRun ip .sameType (fun _ : Fin 2 => 10)
       noStandaloneStructural true (.unwound 0) (fun _ => initialMember)
       unwoundStandaloneOutputs (fun _ => workspace) unwoundStandaloneWorkspaces := by
-    unfold CheckedStandaloneRun
-    rw [unwindStandalone_no_preflight]
-    constructor
-    · intro r; simp [workspace]
-    · constructor
-      · intro r; exact Or.inl rfl
-      · simp [RunContract, resourceError, OwnershipContract, overlapUnsupported,
-          unwoundStandaloneOutputs, unwoundStandaloneWorkspaces, ip, oop, initialMember, workspace]
+    unfold CheckedStandaloneRun; rw [unwindStandalone_no_preflight]
+    refine ⟨fun _ => by simp [workspace], fun _ => .inl rfl, ?_⟩
+    simp [RunContract, resourceError, OwnershipContract, overlapUnsupported,
+      unwoundStandaloneOutputs, unwoundStandaloneWorkspaces, ip, oop, initialMember, workspace]
   have hGoodEntry := standaloneWitness_entry
   have hGoodRun : CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10)
       noStandaloneStructural true (.completed .success) asymmetricStandaloneMembers
       standaloneWitnessOutputs standaloneWitnessWorkspaces standaloneWitnessWorkspaces := by
-    unfold CheckedStandaloneRun
-    rw [standaloneWitness_no_preflight]
-    constructor
-    · intro r; simp [standaloneWitnessWorkspaces, workspace]
-    · constructor
-      · intro r; exact Or.inl rfl
-      · simp [RunContract, resourceError, OwnershipContract, overlapUnsupported,
-          asymmetricStandaloneMembers, standaloneWitnessOutputs, standaloneWitnessWorkspaces,
-          oop, initialMember, workspace, Completed]
-  have hDeadReject := checkedStandaloneRun_unusable_rejected oop .sameType
-    (fun _ : Fin 2 => 10) noStandaloneStructural true (.completed .success)
-    asymmetricStandaloneMembers asymmetricStandaloneMembers (fun _ => dead) (fun _ => dead) 0 rfl
-  have hInvalidStructural := checkedStandaloneRun_invalid_structural_rejected oop .sameType
+    unfold CheckedStandaloneRun; rw [standaloneWitness_no_preflight]
+    refine ⟨fun _ => by simp [standaloneWitnessWorkspaces, workspace], fun _ => .inl rfl, ?_⟩
+    simp [RunContract, resourceError, OwnershipContract, overlapUnsupported,
+      asymmetricStandaloneMembers, standaloneWitnessOutputs, standaloneWitnessWorkspaces,
+      oop, initialMember, workspace, Completed]
+  have hDead := checkedStandaloneRun_unusable_rejected oop .sameType (fun _ : Fin 2 => 10)
+    noStandaloneStructural true (.completed .success) asymmetricStandaloneMembers
+    asymmetricStandaloneMembers (fun _ => dead) (fun _ => dead) 0 rfl
+  have hBadStruct := checkedStandaloneRun_invalid_structural_rejected oop .sameType
     (fun _ : Fin 2 => 10) (fun _ => some .invalidShape) true (.completed .success)
     asymmetricStandaloneMembers asymmetricStandaloneMembers asymmetricStandaloneWorkspaces
     asymmetricStandaloneWorkspaces 0 ⟨by decide, by decide⟩
-  have hPrecedence := checkedStandaloneRun_pins_structural_before_inPlaceOnly oop
+  have hPrec := checkedStandaloneRun_pins_structural_before_inPlaceOnly oop
     overlapPrecedenceRun .sameType 0 (fun _ : Fin 2 => initialMember)
     structuralPrecedenceWorkspace structuralPrecedence rfl rfl rfl rfl rfl (by decide)
   have hGoodCall : CheckedStandaloneCall standaloneWitnessEncode standaloneWitnessHeaders .agreed
       oop .sameType (fun _ : Fin 2 => 10) noStandaloneStructural (.completed .success)
       asymmetricStandaloneMembers standaloneWitnessOutputs standaloneWitnessWorkspaces
-      standaloneWitnessWorkspaces := by
-    refine ⟨standaloneWitnessEncode_injective, ?_, ?_⟩
-    · intro _
-      exact ⟨rfl, ⟨false, rfl⟩⟩
-    · simpa [hGoodEntry] using hGoodRun
-  have hMismatchEntry : standaloneEntryError standaloneWitnessHeaders .mismatch =
-      some .otherPreflight := by
+      standaloneWitnessWorkspaces :=
+    ⟨standaloneWitnessEncode_injective, fun _ => ⟨rfl, ⟨false, rfl⟩⟩, by simpa [hGoodEntry] using hGoodRun⟩
+  have hMisEntry : standaloneEntryError standaloneWitnessHeaders .mismatch = some .otherPreflight := by
     simp [standaloneEntryError, standaloneWitnessHeaders, standaloneWitnessHeader]
-  have hMismatchLocal : resourceError oop true (asymmetricStandaloneMembers 0)
-      (asymmetricStandaloneWorkspaces 0) = some .workspaceMismatch := by
-    decide
-  have hMismatchPreflight : standalonePreflightErrors oop .sameType asymmetricStandaloneMembers
+  have hMisPref : standalonePreflightErrors oop .sameType asymmetricStandaloneMembers
       asymmetricStandaloneWorkspaces noStandaloneStructural false = some (fun _ => .otherPreflight) := by
     decide
-  refine ⟨hAsymmetric, hAsymChecked, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, hDeadReject,
-    hInvalidStructural, hUnwindChecked, hGoodEntry, hGoodCall, hMismatchEntry, hMismatchLocal,
-    hMismatchPreflight, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · unfold RunContract
-    refine ⟨rfl, Or.inl ?_, ?_⟩
-    · simp [resourceError, OwnershipContract, overlapUnsupported,
-        asymmetricStandaloneWorkspaces, oop, initialMember, workspace]
-    · rfl
-  · unfold RunContract
-    refine ⟨rfl, Or.inr ?_, ?_⟩
-    · simp [resourceError, oop]
-    · rfl
-  · intro h
-    simp [CheckedStandaloneRun, hAsymmetric] at h
-    rcases h with ⟨_, _, ⟨herrors, _⟩⟩
-    have h1 := congrFun herrors 1
-    simp [asymmetricStandaloneErrors] at h1
-  · intro h
-    simp [CheckedStandaloneRun, hAsymmetric] at h
-    rcases h with ⟨_, _, ⟨herrors, _⟩⟩
-    have h0 := congrFun herrors 0
-    simp [asymmetricStandaloneErrors] at h0
-  · intro h
-    simp only [CheckedStandaloneRun, hAsymmetric] at h
-    rcases h with ⟨_, _, ⟨_, hpreserves⟩⟩
-    have h1 := hpreserves 1
-    unfold PreflightFailurePreservesState at h1
-    change (mutatedStandaloneMembers 1, asymmetricStandaloneWorkspaces 1) =
-      (asymmetricStandaloneMembers 1, asymmetricStandaloneWorkspaces 1) at h1
-    have hdst := congrArg (fun p : Member ℕ × Workspace => p.1.dst) h1
-    norm_num [mutatedStandaloneMembers, asymmetricStandaloneMembers, initialMember] at hdst
-  · simpa using hPrecedence.1
-  · simpa using hPrecedence.2.1
-  · simpa using hPrecedence.2.2
-  · intro h
-    have hrun := h.2.2
-    simp [CheckedStandaloneRun, hMismatchEntry, hMismatchPreflight] at hrun
-    rcases hrun with ⟨_, _, ⟨herrors, _⟩⟩
-    have h0 := congrFun herrors 0
-    simp [asymmetricStandaloneErrors] at h0
-  · intro h
-    have hrun := h.2.2
-    simp [CheckedStandaloneRun, hMismatchEntry, hMismatchPreflight] at hrun
-  · intro h
-    have hrun := h.2.2
-    simp [unwindStandalone_no_preflight] at hrun
-  · intro h
-    have hrun := h.2.2
-    simp [standaloneWitness_no_preflight] at hrun
+  refine ⟨hAsym, hAsymChecked,
+    ⟨rfl, .inl (by simp [resourceError, OwnershipContract, overlapUnsupported, asymmetricStandaloneWorkspaces, oop, initialMember, workspace]), rfl⟩,
+    ⟨rfl, .inr (by simp [resourceError, oop]), rfl⟩,
+    ?_, ?_, ?_, by simpa using hPrec.1, by simpa using hPrec.2.1, by simpa using hPrec.2.2,
+    hDead, hBadStruct, hUnwind, hGoodEntry, hGoodCall, hMisEntry, by decide, hMisPref,
+    ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro h; simp [CheckedStandaloneRun, hAsym] at h
+    have h1 := congrFun h.2.2.1 1; simp [asymmetricStandaloneErrors] at h1
+  · intro h; simp [CheckedStandaloneRun, hAsym] at h
+    have h0 := congrFun h.2.2.1 0; simp [asymmetricStandaloneErrors] at h0
+  · intro h; simp only [CheckedStandaloneRun, hAsym] at h
+    have hdst := congrArg (fun p : Member ℕ × Workspace => p.1.dst) (h.2.2.2 1)
+    norm_num [PreflightFailurePreservesState, mutatedStandaloneMembers, asymmetricStandaloneMembers, initialMember] at hdst
+  · intro h; have hrun := h.2.2; simp [CheckedStandaloneRun, hMisEntry, hMisPref] at hrun
+    have h0 := congrFun hrun.2.2.1 0; simp [asymmetricStandaloneErrors] at h0
+  · intro h; have hrun := h.2.2; simp [CheckedStandaloneRun, hMisEntry, hMisPref] at hrun
+  · intro h; have hrun := h.2; simp [unwindStandalone_no_preflight] at hrun
+  · intro h; have hrun := h.2; simp [standaloneWitness_no_preflight] at hrun
   · simp [standaloneEntryError, inconsistentStandaloneHeaders, standaloneWitnessHeader]
+  · exact fun h => absurd (h.1 .forward false false false .inverse false false false rfl).1 (by decide)
   · intro h
-    have hbad : ¬ StandaloneOpEncodeInjective constantStandaloneEncode := by
-      intro henc
-      have hcode := henc .forward false false false .inverse false false false rfl
-      exact (by decide : ApiDir.forward ≠ ApiDir.inverse) hcode.1
-    exact hbad h.1
-  · intro h
-    have hconsistent := h.2.1 hGoodEntry
-    rcases hconsistent with ⟨_, ⟨timing, hoperation⟩⟩
-    have hencoded : standaloneWitnessEncode .forward false false false =
+    rcases h.2.1 hGoodEntry with ⟨_, timing, hop⟩
+    have henc : standaloneWitnessEncode .forward false false false =
         standaloneWitnessEncode .inverse false timing false := by
-      simpa [standaloneWitnessHeaders, standaloneWitnessHeader,
-        inconsistentStandaloneRun, oop] using hoperation
-    have hflags := standaloneWitnessEncode_injective .forward false false false
-      .inverse false timing false hencoded
-    exact (by decide : ApiDir.forward ≠ ApiDir.inverse) hflags.1
+      simpa [standaloneWitnessHeaders, standaloneWitnessHeader, inconsistentStandaloneRun, oop] using hop
+    exact absurd (standaloneWitnessEncode_injective _ _ _ _ _ _ _ _ henc).1 (by decide)
 
 private def badMember := { poisonedMember with carrierOwner := 0 }
 private def overlapIp : Run := { ip with overlap := true }
@@ -2089,74 +1974,47 @@ theorem member_before_transaction :
       (done : ∀ r, after.member r 0 = Completed c.run initialMember 10)
       (kinds : ∀ r i, c.kinds r i = .sameType) (expected : ∀ r i, c.expected r i = 10) (r) :
       ∀ i < (1 : Fin 3), after.member r i = Completed c.run (batch.member r i) (c.expected r i) ∧
-        c.kinds r i ≠ .complexToReal false := by
-    intro i hi
-    have eq : i = 0 := Fin.ext (by change i.val < 1 at hi; omega)
-    subst i
-    rw [kinds, expected]
-    exact ⟨done r, by intro h; cases h⟩
+        c.kinds r i ≠ .complexToReal false := fun i hi => by
+    obtain rfl : i = 0 := Fin.ext (by change i.val < 1 at hi; omega)
+    rw [kinds, expected]; exact ⟨done r, by intro h; cases h⟩
   have tail (after : Batch 2 3 ℕ) (r) (same : after.member r 2 = initialMember) :
-      ∀ i > (1 : Fin 3), after.member r i = batch.member r i := by
-    intro i hi
-    have eq : i = 2 := Fin.ext (by change 1 < i.val at hi; change _ = 2; omega)
-    subst i; exact same
-  have canRunIp : Prepared ipCalls batch := by
-    refine ⟨?_, fun _ => rfl, fun _ _ => ?_⟩
-    · simp [entryError, ipCalls, calls, headers, ip, oop, overlapUnsupported]
-    · rfl
-  refine ⟨.fail canRunIp ⟨⟨0, _, rfl⟩, fun r => ⟨head ipCalls ipDone (fun _ => rfl)
+      ∀ i > (1 : Fin 3), after.member r i = batch.member r i := fun i hi => by
+    obtain rfl : i = 2 := Fin.ext (by change 1 < i.val at hi; change _ = 2; omega)
+    exact same
+  have canRunIp : Prepared ipCalls batch :=
+    ⟨by simp [entryError, ipCalls, calls, headers, ip, oop, overlapUnsupported],
+      fun _ => rfl, fun _ _ => rfl⟩
+  have noIp {after errs}
+      (hpre : ¬ PreTransactionFailure ipCalls.run (ipCalls.kinds 0 1) (ipCalls.expected 0 1)
+        (1 : Fin 3).val (batch.member 0 1) (after.member 0 1) (batch.work 0) (after.work 0) (errs 0))
+      (hrc : (after.member 0 1).carrier ≠ .poisoned) : ¬ FailureAt ipCalls 1 batch after errs :=
+    fun h => h.2.2.elim (fun pre => hpre (pre 0)) fun failed =>
+      (failed 0).elim (fun ⟨_, _, rc⟩ => hrc rc.2.2.2.2.2.2.2.1) (fun ⟨op, _⟩ => Bool.noConfusion op)
+  have noOop {after}
+      (hpre : ¬ PreTransactionFailure calls.run (calls.kinds 0 1) (calls.expected 0 1)
+        (1 : Fin 3).val (batch.member 0 1) (after.member 0 1) (batch.work 0) (after.work 0) (unready 0)) :
+      ¬ FailureAt calls 1 batch after unready :=
+    fun h => h.2.2.elim (fun pre => hpre (pre 0)) fun failed => by
+      rcases failed 0 with ⟨hip, -⟩ | ⟨-, ⟨e, -⟩ | ⟨e, -⟩ | ⟨e, -⟩⟩
+      · exact Bool.noConfusion hip
+      all_goals exact absurd e (by decide)
+  exact ⟨.fail canRunIp ⟨⟨0, _, rfl⟩, fun r => ⟨head ipCalls ipDone (fun _ => rfl)
       (fun _ _ => rfl) (fun _ _ => rfl) r, tail ipDone r rfl⟩,
       .inl fun _ => ⟨_, rfl, rfl, .inr rfl, rfl⟩⟩,
     .fail canRun ⟨⟨0, _, rfl⟩, fun r => ⟨head calls oopDone (fun _ => rfl)
       (fun _ _ => rfl) (fun _ _ => rfl) r, tail oopDone r rfl⟩,
-      .inl fun _ => ⟨_, rfl, rfl, .inr rfl, rfl⟩⟩, ?_, ?_, ?_, ?_, ?_⟩
-  · intro h
-    rcases h.2.2 with pre | failed
-    · obtain ⟨-, -, -, -, same⟩ := pre 0
-      exact absurd (congrArg Prod.fst same) (by decide)
-    rcases failed 0 with ⟨-, -, rc⟩ | ⟨op, -⟩
-    · exact absurd rc.2.2.2.2.2.2.2.1 (by decide)
-    · exact absurd op (by decide)
-  · intro h
-    rcases h.2.2 with pre | failed
-    · obtain ⟨-, -, -, -, same⟩ := pre 0
-      exact absurd (congrArg Prod.fst same) (by decide)
-    rcases failed 0 with ⟨ip, -⟩ | ⟨-, ⟨e, -⟩ | ⟨e, -⟩ | ⟨e, -⟩⟩
-    · exact absurd ip (by decide)
-    · exact absurd e (by decide)
-    · exact absurd e (by decide)
-    · exact absurd e (by decide)
-  · intro h
-    rcases h.2.2 with pre | failed
-    · obtain ⟨e, he, -, err, -⟩ := pre 0
-      obtain ⟨-, rfl⟩ := CollectionError.member.inj he
-      revert err
-      decide
-    rcases failed 0 with ⟨-, -, rc⟩ | ⟨op, -⟩
-    · exact absurd rc.2.2.2.2.2.2.2.1 (by decide)
-    · exact absurd op (by decide)
-  · intro h
-    rcases h.2.2 with pre | failed
-    · obtain ⟨-, -, -, -, same⟩ := pre 0
-      exact absurd (congrArg Prod.snd same) (by decide)
-    rcases failed 0 with ⟨-, -, rc⟩ | ⟨op, -⟩
-    · exact absurd rc.2.2.2.2.2.2.2.1 (by decide)
-    · exact absurd op (by decide)
-  · intro h
-    rcases h.2.2 with pre | failed
-    · obtain ⟨-, -, -, -, same⟩ := pre 0
-      exact absurd (congrArg Prod.snd same) (by decide)
-    rcases failed 0 with ⟨ip, -⟩ | ⟨-, ⟨e, -⟩ | ⟨e, -⟩ | ⟨e, -⟩⟩
-    · exact absurd ip (by decide)
-    · exact absurd e (by decide)
-    · exact absurd e (by decide)
-    · exact absurd e (by decide)
+      .inl fun _ => ⟨_, rfl, rfl, .inr rfl, rfl⟩⟩,
+    noIp (fun ⟨_, _, _, _, s⟩ => absurd (congrArg Prod.fst s) (by decide)) (by decide),
+    noOop (fun ⟨_, _, _, _, s⟩ => absurd (congrArg Prod.fst s) (by decide)),
+    noIp (fun ⟨_, he, _, err, _⟩ => by
+      obtain ⟨-, rfl⟩ := CollectionError.member.inj he; exact absurd err (by decide)) (by decide),
+    noIp (fun ⟨_, _, _, _, s⟩ => absurd (congrArg Prod.snd s) (by decide)) (by decide),
+    noOop (fun ⟨_, _, _, _, s⟩ => absurd (congrArg Prod.snd s) (by decide))⟩
 
 private def mixedIp : Batch 2 3 ℕ :=
   { ipDone with member := fun r i =>
       if r = 0 ∧ i = 1 then { initialMember with carrier := .poisoned } else ipDone.member r i }
-private def mixedErrors : Fin 2 → CollectionError :=
-  fun r => if r = 0 then .member 1 .stage else .member 1 .otherPreflight
+private def mixedErrors : Fin 2 → CollectionError := twoRank (.member 1 .stage) (.member 1 .otherPreflight)
 
 /-- #358: rank 0's poisoned member 1 and rank 1's pre-transaction failure each
 satisfy their own predicate, and the prefix and suffix hold, but Rust agrees
@@ -2172,19 +2030,14 @@ theorem mixed_member_outcome :
     ¬ FailureAt ipCalls 1 batch mixedIp mixedErrors := by
   refine ⟨fun r => ⟨fun i hi => ?_, fun i hi => ?_⟩,
     .inl ⟨rfl, ⟨_, rfl⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
-    ⟨_, rfl, rfl, .inr rfl, rfl⟩, fun h => ?_⟩
-  · have eq : i = 0 := Fin.ext (by change i.val < 1 at hi; omega)
-    subst i
+    ⟨_, rfl, rfl, .inr rfl, rfl⟩,
+    fun h => h.2.2.elim (fun pre => let ⟨_, _, _, _, s⟩ := pre 0; absurd (congrArg Prod.fst s) (by decide))
+      fun failed => (failed 1).elim (fun ⟨_, _, rc⟩ => absurd rc.2.2.2.2.2.2.2.1 (by decide))
+        (fun ⟨op, _⟩ => Bool.noConfusion op)⟩
+  · obtain rfl : i = 0 := Fin.ext (by change i.val < 1 at hi; omega)
     fin_cases r <;> exact ⟨rfl, by intro h; cases h⟩
-  · have eq : i = 2 := Fin.ext (by change 1 < i.val at hi; change _ = 2; omega)
-    subst i
+  · obtain rfl : i = 2 := Fin.ext (by change 1 < i.val at hi; change _ = 2; omega)
     fin_cases r <;> rfl
-  rcases h.2.2 with pre | failed
-  · obtain ⟨-, -, -, -, same⟩ := pre 0
-    exact absurd (congrArg Prod.fst same) (by decide)
-  rcases failed 1 with ⟨-, -, rc⟩ | ⟨op, -⟩
-  · exact absurd rc.2.2.2.2.2.2.2.1 (by decide)
-  · exact absurd op (by decide)
 
 end Distributed
 
@@ -2192,8 +2045,7 @@ open PencilSpec.Spec.IoPersistence PencilSpec.Spec.Collectives
 
 /-! ## pencil-io pre-agreement and catalog scalar contracts -/
 
-private def primaryAgreed : Fin 2 → PrimaryDescriptorInput Nat :=
-  fun _ => ⟨7, true, true, 104, 9, true⟩
+private def primaryAgreed : Fin 2 → PrimaryDescriptorInput Nat := fun _ => ⟨7, true, true, 104, 9, true⟩
 
 private theorem primary_agreement_reduction :
     DescriptorAgreement .single (fun r => (primaryAgreed r).payload) (fun _ => .proceed) := by
@@ -2202,65 +2054,53 @@ private theorem primary_agreement_reduction :
   have hValid : ∀ r, (primaryAgreed r).osBytesOk = true ∧ (primaryAgreed r).hasNoNul = true := by
     intro r; simp [primaryAgreed]
   have hLen : Agrees (fun r => (primaryAgreed r).byteLen) ∧
-      ∀ r, (primaryAgreed r).byteLen ≤ PublicPerRankDescriptorMax := by
-    constructor
-    · simp [Agrees, CollectiveAgree, primaryAgreed]
-    · intro r; simp [primaryAgreed, PublicPerRankDescriptorMax]
-  have hTotal : 2 * (primaryAgreed 0).byteLen ≤ PublicTotalDescriptorMax := by decide
-  have hAlloc : ∀ r, (primaryAgreed r).gatherAllocOk = true := by intro r; rfl
-  have reduction := fullDescriptorAgreement_reduces_to_descriptorAgreement
-    .single primaryAgreed (fun _ => .proceed) hOp hValid hLen hTotal hAlloc
-  apply reduction.mp
-  refine ⟨fun _ => .proceed, ?_, ?_⟩
-  · intro r
+      ∀ r, (primaryAgreed r).byteLen ≤ PublicPerRankDescriptorMax :=
+    ⟨by simp [Agrees, CollectiveAgree, primaryAgreed],
+      fun r => by simp [primaryAgreed, PublicPerRankDescriptorMax]⟩
+  apply (fullDescriptorAgreement_reduces_to_descriptorAgreement .single primaryAgreed
+    (fun _ => .proceed) hOp hValid hLen (by decide) (fun _ => rfl)).mp
+  exact ⟨fun _ => .proceed, fun r => by
     simp [fullDescriptorGate, primaryAgreed, PrimaryDescriptorInput.localError,
       PrimaryDescriptorInput.header, Agrees, CollectiveAgree,
-      PublicPerRankDescriptorMax, PublicTotalDescriptorMax]
-  · intro r; rfl
+      PublicPerRankDescriptorMax, PublicTotalDescriptorMax], fun _ => rfl⟩
 
-private def mixedPrimary : Fin 2 → PrimaryDescriptorInput Nat := fun r =>
-  if r.val = 0 then ⟨7, true, true, 104, 9, true⟩ else ⟨7, true, false, 104, 9, true⟩
+private def mixedPrimary : Fin 2 → PrimaryDescriptorInput Nat :=
+  twoRank ⟨7, true, true, 104, 9, true⟩ ⟨7, true, false, 104, 9, true⟩
 
 private theorem mixed_primary_preflight :
     FullDescriptorAgreementContract .single mixedPrimary
-      (fun r => if r.val = 0 then .rejectBefore .fileOpen .collectiveDescriptorMismatch
-        else .rejectBefore .fileOpen .invalidPath) := by
+      (twoRank (.rejectBefore .fileOpen .collectiveDescriptorMismatch) (.rejectBefore .fileOpen .invalidPath)) := by
   intro r
   fin_cases r <;> simp [fullDescriptorGate, mixedPrimary, PrimaryDescriptorInput.localError,
-    PrimaryDescriptorInput.header, Agrees, CollectiveAgree, Access.boundary,
-    PublicPerRankDescriptorMax]
+    PrimaryDescriptorInput.header, Agrees, CollectiveAgree, Access.boundary, PublicPerRankDescriptorMax]
 
-private def heterogeneousPrimary : Fin 2 → PrimaryDescriptorInput Nat := fun r =>
-  if r.val = 0 then ⟨7, false, true, 104, 9, true⟩ else ⟨7, true, true, 65537, 9, true⟩
+private def heterogeneousPrimary : Fin 2 → PrimaryDescriptorInput Nat :=
+  twoRank ⟨7, false, true, 104, 9, true⟩ ⟨7, true, true, 65537, 9, true⟩
 
 private theorem heterogeneous_primary_errors :
     FullDescriptorAgreementContract .single heterogeneousPrimary
-      (fun r => if r.val = 0 then .rejectBefore .fileOpen .invalidPath
-        else .rejectBefore .fileOpen .sizeLimit) := by
+      (twoRank (.rejectBefore .fileOpen .invalidPath) (.rejectBefore .fileOpen .sizeLimit)) := by
   intro r
   fin_cases r <;> simp [fullDescriptorGate, heterogeneousPrimary, PrimaryDescriptorInput.localError,
-    PrimaryDescriptorInput.header, Agrees, CollectiveAgree, Access.boundary,
-    PublicPerRankDescriptorMax]
+    PrimaryDescriptorInput.header, Agrees, CollectiveAgree, Access.boundary, PublicPerRankDescriptorMax]
 
-private def allocationFailurePrimary : Fin 2 → PrimaryDescriptorInput Nat := fun r =>
-  if r.val = 0 then ⟨7, true, true, 104, 9, true⟩ else ⟨7, true, true, 104, 9, false⟩
+private def allocationFailurePrimary : Fin 2 → PrimaryDescriptorInput Nat :=
+  twoRank ⟨7, true, true, 104, 9, true⟩ ⟨7, true, true, 104, 9, false⟩
 
 private theorem primary_gather_reservation_failure :
     FullDescriptorAgreementContract .single allocationFailurePrimary
-      (fun r => if r.val = 0 then .rejectBefore .fileOpen .collectivePrecondition
-        else .rejectBefore .fileOpen .allocationFailed) := by
+      (twoRank (.rejectBefore .fileOpen .collectivePrecondition) (.rejectBefore .fileOpen .allocationFailed)) := by
   intro r
   fin_cases r <;> simp [fullDescriptorGate, allocationFailurePrimary,
     PrimaryDescriptorInput.localError, PrimaryDescriptorInput.header, Agrees, CollectiveAgree,
     Access.boundary, PublicPerRankDescriptorMax, PublicTotalDescriptorMax]
 
-private def mixedOptions : Fin 2 → OptionsControlInput Nat := fun r =>
-  if r.val = 0 then ⟨some 1, true, true, 3, true⟩ else ⟨none, true, true, 3, true⟩
+private def mixedOptions : Fin 2 → OptionsControlInput Nat :=
+  twoRank ⟨some 1, true, true, 3, true⟩ ⟨none, true, true, 3, true⟩
 
 private theorem mixed_options_preflight :
     OptionsControlAgreementContract mixedOptions
-      (fun r => if r.val = 0 then .rejectBefore .fileOpen .collectivePrecondition
-        else .rejectBefore .fileOpen .sizeLimit) := by
+      (twoRank (.rejectBefore .fileOpen .collectivePrecondition) (.rejectBefore .fileOpen .sizeLimit)) := by
   intro r
   fin_cases r <;> simp [optionsControlGate, mixedOptions, OptionsControlInput.localError,
     PublicPerRankDescriptorMax]
@@ -2288,38 +2128,26 @@ private theorem mismatched_catalog_paths_rejected :
     ¬ ChunkedByteAgreement (catalogPathValues mismatchedCatalogPaths) ∧
     (ChunkedByteAgreement (catalogPathValues mismatchedCatalogPaths) ↔
       Agrees (catalogPathValues mismatchedCatalogPaths)) := by
-  have bytesNe : mismatchPathBytes ≠ mismatchPathBytes' := by
-    intro eq
-    have hmem : (98 : UInt8) ∈ mismatchPathBytes := by
-      rw [eq]; exact List.mem_append_right _ List.mem_cons_self
-    simp only [mismatchPathBytes, List.mem_replicate] at hmem
-    norm_num at hmem
-  have length0 : mismatchPathBytes.length = 520 := by
-    simp only [mismatchPathBytes, List.length_replicate]
+  have bytesNe : mismatchPathBytes ≠ mismatchPathBytes' := fun eq => by
+    have hmem : (98 : UInt8) ∈ mismatchPathBytes := eq ▸ List.mem_append_right _ List.mem_cons_self
+    simp only [mismatchPathBytes, List.mem_replicate] at hmem; norm_num at hmem
+  have length0 : mismatchPathBytes.length = 520 := by simp only [mismatchPathBytes, List.length_replicate]
   have length1 : mismatchPathBytes'.length = 520 := by
     simp only [mismatchPathBytes', List.length_append, List.length_cons, List.length_replicate]
-  have noAgree : ¬ Agrees (catalogPathValues mismatchedCatalogPaths) := fun h =>
-    bytesNe (h.mp rfl 0 (Finset.mem_univ _) 1 (Finset.mem_univ _))
-  have noChunk : ¬ ChunkedByteAgreement (catalogPathValues mismatchedCatalogPaths) :=
-    fun h => noAgree ((chunkedByteAgrees_iff_agrees _).mp h)
+  have noChunk : ¬ ChunkedByteAgreement (catalogPathValues mismatchedCatalogPaths) := fun h =>
+    bytesNe (((chunkedByteAgrees_iff_agrees _).mp h).mp rfl 0 (Finset.mem_univ _) 1 (Finset.mem_univ _))
   have ops : Agrees (fun r => (mismatchedCatalogPaths r).operation) := by
-    simp only [Agrees, CollectiveAgree, true_iff]
-    intro r _ s _; fin_cases r <;> fin_cases s <;> rfl
-  have valid : ∀ r, (mismatchedCatalogPaths r).valid = true := by
-    intro r; fin_cases r
-    · exact replicate_bytes_valid mismatchPathBytes (by rw [length0]; decide)
-        (fun h => by simp [h] at length0)
+    simp only [Agrees, CollectiveAgree, true_iff]; intro r _ s _; fin_cases r <;> fin_cases s <;> rfl
+  have valid : ∀ r, (mismatchedCatalogPaths r).valid = true := fun r => by
+    fin_cases r
+    · exact replicate_bytes_valid _ (by rw [length0]; decide) (fun h => by simp [h] at length0)
         (by simp only [mismatchPathBytes, List.mem_replicate]; norm_num)
-    · exact replicate_bytes_valid mismatchPathBytes' (by rw [length1]; decide)
-        (fun h => by simp [h] at length1)
+    · exact replicate_bytes_valid _ (by rw [length1]; decide) (fun h => by simp [h] at length1)
         (by simp only [mismatchPathBytes', List.mem_append, List.mem_replicate, List.mem_cons]; norm_num)
   have lengths : Agrees (fun r => (catalogPathValues mismatchedCatalogPaths r).length) := by
     have hlen : ∀ r, (catalogPathValues mismatchedCatalogPaths r).length = 520 := fun r => by
-      fin_cases r
-      · exact length0
-      · exact length1
-    simp only [Agrees, CollectiveAgree, true_iff]
-    intro r _ s _; rw [hlen r, hlen s]
+      fin_cases r; exact length0; exact length1
+    simp only [Agrees, CollectiveAgree, true_iff]; intro r _ s _; rw [hlen r, hlen s]
   exact ⟨fun r => by simp [catalogPathGate, ops, valid, lengths, noChunk], noChunk,
     chunkedByteAgrees_iff_agrees _⟩
 
@@ -2391,25 +2219,20 @@ private theorem options_local_error_precedence :
   decide
 
 private def embeddedNulCatalogPaths : Fin 2 → CatalogPathInput :=
-  fun r => if r.val = 0 then ⟨1, some [97]⟩ else ⟨1, some [97, 0, 98]⟩
+  twoRank ⟨1, some [97]⟩ ⟨1, some [97, 0, 98]⟩
 
 private theorem embedded_nul_catalog_path_asymmetry :
     CatalogPathAgreementContract embeddedNulCatalogPaths
-      (fun r => if r.val = 0 then .rejectBefore .fileOpen .collectiveDescriptorMismatch
-        else .rejectBefore .fileOpen .invalidPath) ∧
+      (twoRank (.rejectBefore .fileOpen .collectiveDescriptorMismatch) (.rejectBefore .fileOpen .invalidPath)) ∧
     ¬ CatalogPathAgreementContract embeddedNulCatalogPaths
       (fun _ => .rejectBefore .fileOpen .invalidPath) := by
-  constructor
-  · intro r
-    fin_cases r <;> simp [catalogPathGate, embeddedNulCatalogPaths,
-      CatalogPathInput.valid, Agrees, CollectiveAgree, PublicPerRankDescriptorMax]
-  · intro hall
-    have h0 := hall 0
-    simp [catalogPathGate, embeddedNulCatalogPaths, CatalogPathInput.valid,
-      Agrees, CollectiveAgree, PublicPerRankDescriptorMax] at h0
+  refine ⟨fun r => by fin_cases r <;> simp [catalogPathGate, embeddedNulCatalogPaths,
+      CatalogPathInput.valid, Agrees, CollectiveAgree, PublicPerRankDescriptorMax],
+    fun hall => by have h0 := hall 0; simp [catalogPathGate, embeddedNulCatalogPaths,
+      CatalogPathInput.valid, Agrees, CollectiveAgree, PublicPerRankDescriptorMax] at h0⟩
 
 private def optionsLengthMismatch : Fin 2 → OptionsControlInput Nat :=
-  fun r => if r.val = 0 then ⟨some 1, true, true, 0, true⟩ else ⟨some 2, true, true, 0, true⟩
+  twoRank ⟨some 1, true, true, 0, true⟩ ⟨some 2, true, true, 0, true⟩
 
 private theorem options_length_stage_rejects :
     OptionsControlAgreementContract optionsLengthMismatch
@@ -2418,8 +2241,7 @@ private theorem options_length_stage_rejects :
   fin_cases r <;> simp [optionsControlGate, optionsLengthMismatch, OptionsControlInput.localError,
     Agrees, CollectiveAgree, PublicPerRankDescriptorMax]
 
-private def optionsTotalLimitExceeded : Fin 1025 → OptionsControlInput Nat :=
-  fun _ => ⟨some 65536, true, true, 0, true⟩
+private def optionsTotalLimitExceeded : Fin 1025 → OptionsControlInput Nat := fun _ => ⟨some 65536, true, true, 0, true⟩
 
 private theorem options_total_limit_rejects :
     OptionsControlAgreementContract optionsTotalLimitExceeded
@@ -2438,116 +2260,46 @@ theorem pre_agreement_descriptor_gates :
     PublicPerRankDescriptorMax = 65536 ∧ PublicTotalDescriptorMax = 67108864 ∧
     PublicAgreementChunkBytes = 512 ∧ 1613 * 41605 = PublicTotalDescriptorMax + 1 ∧
     1025 * 65536 = 67174400 ∧
-    DescriptorAgreement .single (fun r => (primaryAgreed r).payload) (fun _ => .proceed) ∧
-    FullDescriptorAgreementContract .single mixedPrimary
-      (fun r => if r.val = 0 then .rejectBefore .fileOpen .collectiveDescriptorMismatch
-        else .rejectBefore .fileOpen .invalidPath) ∧
-    FullDescriptorAgreementContract .single heterogeneousPrimary
-      (fun r => if r.val = 0 then .rejectBefore .fileOpen .invalidPath
-        else .rejectBefore .fileOpen .sizeLimit) ∧
-    FullDescriptorAgreementContract .single allocationFailurePrimary
-      (fun r => if r.val = 0 then .rejectBefore .fileOpen .collectivePrecondition
-        else .rejectBefore .fileOpen .allocationFailed) ∧
-    OptionsControlAgreementContract mixedOptions
-      (fun r => if r.val = 0 then .rejectBefore .fileOpen .collectivePrecondition
-        else .rejectBefore .fileOpen .sizeLimit) ∧
-    FullDescriptorAgreementContract .single exactLimitPrimary (fun _ => .proceed) ∧
-    FullDescriptorAgreementContract .single totalLimitExceededPrimary
-      (fun _ => .rejectBefore .fileOpen .sizeLimit) ∧
-    FullDescriptorAgreementContract .single primary1025Ranks
-      (fun _ => .rejectBefore .fileOpen .sizeLimit) ∧
-    CatalogPathAgreementContract largeCatalogPath (fun _ => .proceed) ∧
-    CatalogPathAgreementContract mismatchedCatalogPaths
-      (fun _ => .rejectBefore .fileOpen .collectiveDescriptorMismatch) ∧
-    CatalogPathAgreementContract embeddedNulCatalogPaths
-      (fun r => if r.val = 0 then .rejectBefore .fileOpen .collectiveDescriptorMismatch
-        else .rejectBefore .fileOpen .invalidPath) ∧
-    ¬ CatalogPathAgreementContract embeddedNulCatalogPaths
-      (fun _ => .rejectBefore .fileOpen .invalidPath) ∧
-    ¬ ChunkedByteAgreement (catalogPathValues mismatchedCatalogPaths) ∧
-    (ChunkedByteAgreement (catalogPathValues mismatchedCatalogPaths) ↔
-      Agrees (catalogPathValues mismatchedCatalogPaths)) ∧
-    OptionsControlInput.localError ⟨none, false, false, 0, true⟩ = some .sizeLimit ∧
-    OptionsControlInput.localError ⟨some 1, false, false, 0, true⟩ = some .allocationFailed ∧
-    OptionsControlInput.localError ⟨some 1, true, false, 0, true⟩ = some .invalidInput ∧
-    PrimaryDescriptorInput.localError ⟨7, true, false, 65537, 0, true⟩ = some .invalidPath ∧
-    OptionsControlAgreementContract optionsLengthMismatch
-      (fun _ => .rejectBefore .fileOpen .collectiveDescriptorMismatch) ∧
-    OptionsControlAgreementContract optionsTotalLimitExceeded
-      (fun _ => .rejectBefore .fileOpen .sizeLimit) := by
-  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-    primary_agreement_reduction, mixed_primary_preflight, heterogeneous_primary_errors,
-    primary_gather_reservation_failure, mixed_options_preflight, exact_descriptor_limits_pass,
-    total_descriptor_limit_rejects, primary_1025_rank_total_limit_rejects,
-    large_catalog_path_has_no_total_cap, mismatched_catalog_paths_rejected.1,
-    embedded_nul_catalog_path_asymmetry.1, embedded_nul_catalog_path_asymmetry.2,
-    mismatched_catalog_paths_rejected.2.1, mismatched_catalog_paths_rejected.2.2,
-    options_local_error_precedence.1, options_local_error_precedence.2.1,
-    options_local_error_precedence.2.2, rfl, options_length_stage_rejects,
-    options_total_limit_rejects⟩
+    PrimaryDescriptorInput.localError ⟨7, true, false, 65537, 0, true⟩ = some .invalidPath := by
+  decide
 
 theorem catalog_scalar_contracts :
-    (CatalogScalarContract .mpiV1 5 4 true .accept ∧
-     CatalogScalarContract .chunked 5 4 true .accept ∧
-     CatalogScalarContract .namedMpiPath 5 4 true .accept ∧
-     CatalogScalarContract .namedMpiSession 5 4 true .accept ∧
-     CatalogScalarContract .parallelHdf5 5 4 true .accept ∧
-     CatalogScalarContract .hdf5Session 5 4 true .accept) ∧
-    (CatalogScalarContract .mpiV1 1 1 true .unsupportedScalar ∧
-     CatalogScalarContract .chunked 1 1 true .unsupportedScalar ∧
-     CatalogScalarContract .namedMpiPath 1 1 true .unsupportedScalar ∧
-     CatalogScalarContract .namedMpiSession 1 1 true .unsupportedScalar ∧
-     CatalogScalarContract .parallelHdf5 1 1 true .unsupportedScalar ∧
-     CatalogScalarContract .hdf5Session 1 1 true .unsupportedScalar) ∧
+    (∀ k ∈ ([.mpiV1, .chunked, .namedMpiPath, .namedMpiSession, .parallelHdf5, .hdf5Session] : List CatalogKind),
+      CatalogScalarContract k 5 4 true .accept ∧
+      CatalogScalarContract k 1 1 true .unsupportedScalar ∧
+      CatalogScalarContract k 0 4 true
+        (match k with
+         | .mpiV1 => .malformedType
+         | .chunked => .invalidFile
+         | .namedMpiPath | .namedMpiSession => .invalidTail
+         | .parallelHdf5 | .hdf5Session => .collectivePrecondition)) ∧
     (let cap := 2 ^ 64 - 1
-     NamedCatalogRecordContract .namedMpiPath cap true true [] [97] [cap, 2, 0] []
-       40 0 1 1 true .invalidTail ∧
-     NamedCatalogRecordContract .namedMpiPath cap true true [] [97] [0, cap, 2] []
-       40 0 1 1 true .unsupportedScalar ∧
-     NamedCatalogRecordContract .namedMpiSession cap true true [[97]] [97] [1] []
-       24 1 1 1 true .invalidTail ∧
-     NamedCatalogRecordContract .namedMpiPath cap true true [] [97] [1] []
-       24 1 1 1 true .unsupportedScalar ∧
-     NamedCatalogRecordContract .namedMpiPath cap true true [] [97] [1] []
-       24 2 1 2 true .invalidTail ∧
-     NamedCatalogRecordContract .namedMpiPath cap true true [] [97] [1] []
-       24 0 1 1 true .invalidTail ∧
-     NamedCatalogRecordContract .namedMpiPath cap true true [] [97] [1] []
-       24 1 1 1 false .invalidTail) ∧
-    CatalogScalarContract .mpiV1 0 4 true .malformedType ∧
+     ∀ r ∈ ([(.namedMpiPath, [], [cap, 2, 0], 40, 0, 1, 1, true, .invalidTail),
+             (.namedMpiPath, [], [0, cap, 2], 40, 0, 1, 1, true, .unsupportedScalar),
+             (.namedMpiSession, [[97]], [1], 24, 1, 1, 1, true, .invalidTail),
+             (.namedMpiPath, [], [1], 24, 1, 1, 1, true, .unsupportedScalar),
+             (.namedMpiPath, [], [1], 24, 2, 1, 2, true, .invalidTail),
+             (.namedMpiPath, [], [1], 24, 0, 1, 1, true, .invalidTail),
+             (.namedMpiPath, [], [1], 24, 1, 1, 1, false, .invalidTail)] :
+       List (CatalogKind × List (List UInt8) × List Nat × Nat × Nat × Nat × Nat × Bool × CatalogScalarOutcome)),
+      NamedCatalogRecordContract r.1 cap true true r.2.1 [97] r.2.2.1 []
+        r.2.2.2.1 r.2.2.2.2.1 r.2.2.2.2.2.1 r.2.2.2.2.2.2.1 r.2.2.2.2.2.2.2.1 r.2.2.2.2.2.2.2.2) ∧
     PublicScalarDecoder .mpiV1 0 4 false .invalidFile ∧
-    CatalogScalarContract .namedMpiPath 0 4 true .invalidTail ∧
-    CatalogScalarContract .namedMpiSession 0 4 true .invalidTail ∧
     PublicScalarDecoder .namedMpi 0 4 true .stopAtTail ∧
-    CatalogScalarContract .parallelHdf5 0 4 true .collectivePrecondition ∧
-    CatalogScalarContract .hdf5Session 0 4 true .collectivePrecondition ∧
     PublicScalarDecoder .parallelHdf5 0 4 false .metadataMismatch ∧
-    CatalogScalarContract .chunked 0 4 true .invalidFile ∧
     PublicScalarDecoder .chunked 0 4 false .invalidFile := by
-  norm_num [CatalogScalarContract, CatalogKind.format, PublicScalarCodes,
+  norm_num [List.forall_mem_cons, CatalogScalarContract, CatalogKind.format, PublicScalarCodes,
     PublicScalarDecoder, ScalarDecoderContract, NamedCatalogRecordContract,
     namedCatalogRecordValid, checkedPrefixProduct, PublicPerRankDescriptorMax,
     PublicTotalDescriptorMax]
 
-private def twoRankLocal : Fin 2 → Except String Nat := fun rank =>
-  if rank.val = 0 then .error "rank-local" else .ok 5
-
-private def twoRankAgreed : Fin 2 → Except String Nat := fun rank =>
-  agreePreflightWithPeer Finset.univ "peer" twoRankLocal rank
-
-private def allRanksFail : Fin 2 → Except String Nat := fun rank =>
-  .error (if rank.val = 0 then "zero" else "one")
-
-private def allRanksFailAgreed : Fin 2 → Except String Nat := fun rank =>
-  agreePreflightWithPeer Finset.univ "peer" allRanksFail rank
-
+private def twoRankLocal : Fin 2 → Except String Nat := twoRank (.error "rank-local") (.ok 5)
+private def twoRankAgreed : Fin 2 → Except String Nat := agreePreflightWithPeer Finset.univ "peer" twoRankLocal
+private def allRanksFail : Fin 2 → Except String Nat := twoRank (.error "zero") (.error "one")
+private def allRanksFailAgreed : Fin 2 → Except String Nat := agreePreflightWithPeer Finset.univ "peer" allRanksFail
 private def clobberedAllRanks : Fin 2 → Except String Nat := fun _ => .error "peer"
-
-private def mixedCollectiveGate : Fin 2 → Except String Unit := fun rank =>
-  if rank.val = 0 then .ok () else .error "peer"
-
-private def mixedCollectiveResult : Fin 2 → Except String Nat := fun rank =>
-  if rank.val = 0 then .ok 7 else .error "peer"
+private def mixedCollectiveGate : Fin 2 → Except String Unit := twoRank (.ok ()) (.error "peer")
+private def mixedCollectiveResult : Fin 2 → Except String Nat := twoRank (.ok 7) (.error "peer")
 
 private def preparationHeader : Fin 2 → Nat := fun _ => 9
 private def preparationReady : Fin 2 → Bool := fun _ => false
@@ -2577,10 +2329,6 @@ theorem asymmetric_preflight :
     AsymmetricPreflightContract "peer" twoRankLocal twoRankAgreed ∧
     twoRankAgreed 0 = .error "rank-local" ∧ twoRankAgreed 1 = .error "peer" ∧
     AsymmetricPreflightContract "peer" allRanksFail allRanksFailAgreed ∧
-    CollectivePreflightContract "mismatch" "preparation" "peer"
-      preparationHeader preparationReady preparationDescriptor (fun _ => .ok ()) preparationOutcome ∧
-    CollectivePreflightContract "mismatch" "preparation" "peer"
-      mismatchHeader (fun _ => true) (fun _ => 1) (fun _ => .ok ()) mismatchOutcome ∧
     AsymmetricNormContract
       ⟨false, false, true⟩ (fun _ : Nat => (0 : NNReal)) [[]]
       (fun _ => (Except.ok () : Except String Unit))
@@ -2591,59 +2339,18 @@ theorem asymmetric_preflight :
     ¬ AsymmetricCollectiveResult mixedCollectiveGate 7 mixedCollectiveResult ∧
     ¬ AsymmetricPreflightContract "peer" allRanksFail clobberedAllRanks ∧
     ¬ PreflightPreservesStateOnError twoRankAgreed (fun r => r.val) (fun _ => 99) := by
-  constructor
-  · exact agreePreflightWithPeer_satisfies_contract "peer" twoRankLocal
-  · constructor
-    · decide
-    · constructor
-      · decide
-      · constructor
-        · exact agreePreflightWithPeer_satisfies_contract "peer" allRanksFail
-        · constructor
-          · exact uniform_preparation_preflight
-          · constructor
-            · exact uniform_descriptor_mismatch_preflight
-            · constructor
-              · simp [AsymmetricNormContract, AsymmetricCollectiveResult, normEdge, normSq,
-                  foldShards, foldMonoid, Except.map]
-              · constructor
-                · simp [AsymmetricMapReduceContract, AsymmetricCollectiveResult,
-                    foldShards, foldMonoid, Except.map]
-                · constructor
-                  · intro h
-                    have hstatus := h.1 0 1
-                    simp [mixedCollectiveGate, Except.isOk, Except.toBool] at hstatus
-                  · constructor
-                    · intro h
-                      classical
-                      have hinvalid : CollectiveAllValid Finset.univ
-                          (fun r => (allRanksFail r).isOk) false := by
-                        simp [CollectiveAllValid, allRanksFail, Except.isOk, Except.toBool]
-                      have hzero := h.2 hinvalid 0
-                      simp [allRanksFail, clobberedAllRanks] at hzero
-                    · intro h
-                      have herror : (twoRankAgreed 0).isOk = false := by
-                        have hnotAll : ¬ ∀ r, (twoRankLocal r).isOk = true := by
-                          intro hall
-                          have h := hall 0
-                          simp [twoRankLocal, Except.isOk, Except.toBool] at h
-                        have hinvalid : CollectiveAllValid Finset.univ
-                            (fun r => (twoRankLocal r).isOk) false := by
-                          constructor
-                          · intro h
-                            cases h
-                          · intro hall
-                            exact False.elim (hnotAll fun r => hall r (Finset.mem_univ r))
-                        have hresult :=
-                          (agreePreflightWithPeer_satisfies_contract "peer" twoRankLocal).2
-                            hinvalid 0
-                        have hresult' : twoRankAgreed 0 = .error "rank-local" := by
-                          simpa [twoRankAgreed, twoRankLocal] using hresult
-                        rw [hresult']
-                        rfl
-                      have hstate := h 0 herror
-                      change 99 = 0 at hstate
-                      omega
+  refine ⟨agreePreflightWithPeer_satisfies_contract "peer" twoRankLocal, by decide, by decide,
+    agreePreflightWithPeer_satisfies_contract "peer" allRanksFail,
+    by simp [AsymmetricNormContract, AsymmetricCollectiveResult, normEdge, normSq, foldShards, foldMonoid, Except.map],
+    by simp [AsymmetricMapReduceContract, AsymmetricCollectiveResult, foldShards, foldMonoid, Except.map],
+    fun h => by have hs := h.1 0 1; simp [mixedCollectiveGate, Except.isOk, Except.toBool] at hs,
+    fun h => ?_, fun h => ?_⟩
+  · classical
+    have hinv : CollectiveAllValid Finset.univ (fun r => (allRanksFail r).isOk) false := by
+      simp [CollectiveAllValid, allRanksFail, Except.isOk, Except.toBool]
+    have hzero := h.2 hinv 0
+    simp [allRanksFail, clobberedAllRanks] at hzero
+  · exact absurd (h 0 (by decide)) (by decide)
 
 def oneDimensionalDecomposition : { f : Fin 1 → Fin 1 // Function.Injective f } :=
   ⟨fun _ => 0, fun _ _ _ => Subsingleton.elim _ _⟩
@@ -2670,35 +2377,17 @@ theorem axis_and_decomposition_priority :
     validateExtraShape 5 [5, 2, 0] = some 0 ∧ validateExtraShape 5 [5, 2] = none := by
   decide
 
-private def topoDifferentDimensions : Fin 2 → Nat := fun rank =>
-  if rank.val = 0 then 1 else 2
+private def topoDifferentDimensions : Fin 2 → Nat := twoRank 1 2
+private def topoDifferentDimensionGrids : Fin 2 → List Nat := twoRank [1] [1, 1]
+private def topoGridFailure : Fin 2 → List Nat := twoRank [0] [1]
+private def topoInconsistentGrids : Fin 2 → List Nat := twoRank [1, 2] [2, 1]
 
-private def topoDifferentDimensionGrids : Fin 2 → List Nat := fun rank =>
-  if rank.val = 0 then [1] else [1, 1]
-
-private def topoGridFailure : Fin 2 → List Nat := fun rank =>
-  if rank.val = 0 then [0] else [1]
-
-private def topoInconsistentGrids : Fin 2 → List Nat := fun rank =>
-  if rank.val = 0 then [1, 2] else [2, 1]
-
-noncomputable def topoStageOne := topologyNewOutcome (ranks := 2) 100 10 true
-  (fun _ => 1) 1 (fun _ => [1]) (by intro _; rfl)
-
-noncomputable def topoStageTwo := topologyNewOutcome (ranks := 2) 100 10 false
-  topoDifferentDimensions 1 topoDifferentDimensionGrids (by intro r; fin_cases r <;> rfl)
-
-noncomputable def topoStageThree := topologyNewOutcome (ranks := 2) 100 10 false
-  (fun _ => 0) 1 (fun _ => []) (by intro _; rfl)
-
-noncomputable def topoStageFour := topologyNewOutcome (ranks := 2) 100 0 false
-  (fun _ => 1) 1 (fun _ => [1]) (by intro _; rfl)
-
-noncomputable def topoStageFive := topologyNewOutcome (ranks := 2) 100 10 false
-  (fun _ => 1) 1 topoGridFailure (by intro r; fin_cases r <;> rfl)
-
-noncomputable def topoStageSix := topologyNewOutcome (ranks := 2) 100 10 false
-  (fun _ => 2) 2 topoInconsistentGrids (by intro r; fin_cases r <;> rfl)
+noncomputable def topoStageOne := topologyNewOutcome (ranks := 2) 100 10 true (fun _ => 1) 1 (fun _ => [1]) (fun _ => rfl)
+noncomputable def topoStageTwo := topologyNewOutcome (ranks := 2) 100 10 false topoDifferentDimensions 1 topoDifferentDimensionGrids (by intro r; fin_cases r <;> rfl)
+noncomputable def topoStageThree := topologyNewOutcome (ranks := 2) 100 10 false (fun _ => 0) 1 (fun _ => []) (fun _ => rfl)
+noncomputable def topoStageFour := topologyNewOutcome (ranks := 2) 100 0 false (fun _ => 1) 1 (fun _ => [1]) (fun _ => rfl)
+noncomputable def topoStageFive := topologyNewOutcome (ranks := 2) 100 10 false (fun _ => 1) 1 topoGridFailure (by intro r; fin_cases r <;> rfl)
+noncomputable def topoStageSix := topologyNewOutcome (ranks := 2) 100 10 false (fun _ => 2) 2 topoInconsistentGrids (by intro r; fin_cases r <;> rfl)
 
 theorem topology_construction_order :
     (∀ r, topoStageOne r = .error .interCommunicatorUnsupported) ∧
@@ -2758,41 +2447,19 @@ theorem pencil_construction_order :
       [1] [0] (by decide) (by decide) = none := by
   decide
 
-private def transposeThreePeers : List PeerSpatialSegment :=
-  [⟨3, 3, 0, 0⟩, ⟨3, 3, 3, 3⟩, ⟨1, 1, 6, 6⟩]
+private def transposeThreePeers : List PeerSpatialSegment := [⟨3, 3, 0, 0⟩, ⟨3, 3, 3, 3⟩, ⟨1, 1, 6, 6⟩]
+private def transposeAsymmetricPeers : List PeerSpatialSegment := [⟨1, 2, 0, 0⟩, ⟨3, 1, 1, 2⟩]
+private def transposeReceiveOverflowPeers : List PeerSpatialSegment := [⟨1, 4, 0, 0⟩]
+private def transposeAccumulationOverflowPeers : List PeerSpatialSegment := [⟨3, 3, 0, 0⟩, ⟨3, 3, 0, 0⟩, ⟨3, 3, 0, 0⟩]
+private def transposeLargeTotalPeers : List PeerSpatialSegment := [⟨3, 3, 0, 0⟩, ⟨3, 3, 3, 3⟩]
 
-private def transposeAsymmetricPeers : List PeerSpatialSegment :=
-  [⟨1, 2, 0, 0⟩, ⟨3, 1, 1, 2⟩]
-
-private def transposeReceiveOverflowPeers : List PeerSpatialSegment :=
-  [⟨1, 4, 0, 0⟩]
-
-private def transposeAccumulationOverflowPeers : List PeerSpatialSegment :=
-  [⟨3, 3, 0, 0⟩, ⟨3, 3, 0, 0⟩, ⟨3, 3, 0, 0⟩]
-
-private def transposeLargeTotalPeers : List PeerSpatialSegment :=
-  [⟨3, 3, 0, 0⟩, ⟨3, 3, 3, 3⟩]
-
-private def transposeGoodPeers : List PlanPeerDescriptor :=
-  [⟨0, 0, ⟨1, 1, 0, 0⟩, true⟩, ⟨1, 1, ⟨1, 1, 1, 1⟩, true⟩]
-
-private def transposeBadRankPeers : List PlanPeerDescriptor :=
-  [⟨2, 0, ⟨1, 1, 0, 0⟩, true⟩, ⟨1, 1, ⟨1, 1, 1, 1⟩, true⟩]
-
-private def transposeDuplicateRankPeers : List PlanPeerDescriptor :=
-  [⟨0, 0, ⟨1, 1, 0, 0⟩, true⟩, ⟨0, 1, ⟨1, 1, 1, 1⟩, true⟩]
-
-private def transposeDuplicateCoordPeers : List PlanPeerDescriptor :=
-  [⟨0, 0, ⟨1, 1, 0, 0⟩, true⟩, ⟨1, 0, ⟨1, 1, 1, 1⟩, true⟩]
-
-private def transposeBadRegionPeers : List PlanPeerDescriptor :=
-  [⟨0, 0, ⟨1, 1, 0, 0⟩, false⟩, ⟨1, 1, ⟨1, 1, 1, 1⟩, true⟩]
-
-private def transposeWorkspacePeers : List PlanPeerDescriptor :=
-  [⟨0, 0, ⟨2, 1, 0, 0⟩, true⟩]
-
-private def transposeOverflowPeers : List PlanPeerDescriptor :=
-  [⟨0, 0, ⟨4, 1, 0, 0⟩, true⟩]
+private def transposeGoodPeers : List PlanPeerDescriptor := [⟨0, 0, ⟨1, 1, 0, 0⟩, true⟩, ⟨1, 1, ⟨1, 1, 1, 1⟩, true⟩]
+private def transposeBadRankPeers : List PlanPeerDescriptor := [⟨2, 0, ⟨1, 1, 0, 0⟩, true⟩, ⟨1, 1, ⟨1, 1, 1, 1⟩, true⟩]
+private def transposeDuplicateRankPeers : List PlanPeerDescriptor := [⟨0, 0, ⟨1, 1, 0, 0⟩, true⟩, ⟨0, 1, ⟨1, 1, 1, 1⟩, true⟩]
+private def transposeDuplicateCoordPeers : List PlanPeerDescriptor := [⟨0, 0, ⟨1, 1, 0, 0⟩, true⟩, ⟨1, 0, ⟨1, 1, 1, 1⟩, true⟩]
+private def transposeBadRegionPeers : List PlanPeerDescriptor := [⟨0, 0, ⟨1, 1, 0, 0⟩, false⟩, ⟨1, 1, ⟨1, 1, 1, 1⟩, true⟩]
+private def transposeWorkspacePeers : List PlanPeerDescriptor := [⟨0, 0, ⟨2, 1, 0, 0⟩, true⟩]
+private def transposeOverflowPeers : List PlanPeerDescriptor := [⟨0, 0, ⟨4, 1, 0, 0⟩, true⟩]
 
 private def transposeShortWorkspace : WorkspaceLengths := ⟨1, 100, 1, 100⟩
 private def transposeReceiveShortWorkspace : WorkspaceLengths := ⟨2, 100, 0, 100⟩
@@ -2812,6 +2479,13 @@ private def transposeGoodWfpPostCounts : Prop :=
   (∀ p ∈ transposeGoodPeers, p.regionBoundsOk = true)
 
 private def transposeCountAndWorkspaceChecks : Prop :=
+  let vPref p a b c d e f g w ok := transposeViewsLocalPreflight 7 3 .allToAllv p a b c d e f g w ok
+  let ipPref p a b c d e w ok := transposeInPlaceLocalPreflight 7 3 .allToAllv p a b c d e w ok
+  let wp := transposeWorkspacePeers
+  let op := transposeOverflowPeers
+  let sw := transposeShortWorkspace
+  let rw := transposeReceiveShortWorkspace
+  let ew := transposeEnoughWorkspace
   scaledSegmentValid 7 3 .allToAllv 2 6 1 = false ∧
   scaledSegmentValid 7 3 .pointToPoint 2 6 1 = false ∧
   scaledSegmentValid 7 3 .allToAllv 99 99 0 = true ∧
@@ -2821,138 +2495,93 @@ private def transposeCountAndWorkspaceChecks : Prop :=
   workspaceRequirementsSpec 7 3 .allToAllv transposeLargeTotalPeers 1 = some (6, 6) ∧
   workspaceRequirementsSpec 7 3 .allToAllv transposeReceiveOverflowPeers 1 = none ∧
   workspaceRequirementsSpec 7 3 .pointToPoint transposeAccumulationOverflowPeers 1 = none ∧
-  (¬ WorkspaceSufficient (2, 1) transposeShortWorkspace) ∧
-  transposeShortWorkspace.sendCap ≥ 2 ∧ transposeShortWorkspace.recvCap ≥ 1 ∧
-  (¬ WorkspaceSufficient (2, 1) transposeReceiveShortWorkspace) ∧
-  transposeViewsLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
-    10 20 11 21 [1] [2] 1 transposeShortWorkspace false =
-      .error .sourceLayoutMismatch ∧
-  transposeViewsLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
-    10 20 10 21 [1] [2] 1 transposeShortWorkspace false =
-      .error .destinationLayoutMismatch ∧
-  transposeViewsLocalPreflight 7 3 .allToAllv transposeOverflowPeers
-    10 20 10 20 [1] [2] 1 transposeShortWorkspace false =
-      .error .extraShapeMismatch ∧
-  transposeViewsLocalPreflight 7 3 .allToAllv transposeOverflowPeers
-    10 20 10 20 [1] [1] 1 transposeShortWorkspace false =
-      .error .countOverflow ∧
-  transposeViewsLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
-    10 20 10 20 [1] [1] 1 transposeShortWorkspace false =
-      .error (.workspaceTooSmall 2 1 1 1) ∧
-  transposeViewsLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
-    10 20 10 20 [1] [1] 1 transposeReceiveShortWorkspace false =
-      .error (.workspaceTooSmall 2 2 1 0) ∧
-  transposeViewsLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
-    10 20 10 20 [1] [1] 1 transposeEnoughWorkspace false =
-      .error .preparationFailed ∧
-  transposeViewsLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
-    10 20 10 20 [1] [1] 1 transposeEnoughWorkspace true = .ok (2, 1) ∧
-  transposeInPlaceLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
-    10 10 true false 1 transposeShortWorkspace false = .error .poisoned ∧
-  transposeInPlaceLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
-    10 11 true false 1 transposeShortWorkspace false = .error .poisoned ∧
-  transposeInPlaceLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
-    10 11 false false 1 transposeShortWorkspace false =
-      .error .sourceLayoutMismatch ∧
-  transposeInPlaceLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
-    10 10 false false 1 transposeShortWorkspace false =
-      .error .destinationLayoutMismatch ∧
-  transposeInPlaceLocalPreflight 7 3 .allToAllv transposeOverflowPeers
-    10 10 false true 1 transposeShortWorkspace false =
-      .error .countOverflow ∧
-  transposeInPlaceLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
-    10 10 false true 1 transposeShortWorkspace false =
-      .error (.workspaceTooSmall 2 1 1 1) ∧
-  transposeInPlaceLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
-    10 10 false true 1 transposeEnoughWorkspace false =
-      .error .preparationFailed ∧
-  transposeInPlaceLocalPreflight 7 3 .allToAllv transposeWorkspacePeers
-    10 10 false true 1 transposeEnoughWorkspace true = .ok (2, 1)
+  (¬ WorkspaceSufficient (2, 1) sw) ∧ sw.sendCap ≥ 2 ∧ sw.recvCap ≥ 1 ∧
+  (¬ WorkspaceSufficient (2, 1) rw) ∧
+  vPref wp 10 20 11 21 [1] [2] 1 sw false = .error .sourceLayoutMismatch ∧
+  vPref wp 10 20 10 21 [1] [2] 1 sw false = .error .destinationLayoutMismatch ∧
+  vPref op 10 20 10 20 [1] [2] 1 sw false = .error .extraShapeMismatch ∧
+  vPref op 10 20 10 20 [1] [1] 1 sw false = .error .countOverflow ∧
+  vPref wp 10 20 10 20 [1] [1] 1 sw false = .error (.workspaceTooSmall 2 1 1 1) ∧
+  vPref wp 10 20 10 20 [1] [1] 1 rw false = .error (.workspaceTooSmall 2 2 1 0) ∧
+  vPref wp 10 20 10 20 [1] [1] 1 ew false = .error .preparationFailed ∧
+  vPref wp 10 20 10 20 [1] [1] 1 ew true = .ok (2, 1) ∧
+  ipPref wp 10 10 true false 1 sw false = .error .poisoned ∧
+  ipPref wp 10 11 true false 1 sw false = .error .poisoned ∧
+  ipPref wp 10 11 false false 1 sw false = .error .sourceLayoutMismatch ∧
+  ipPref wp 10 10 false false 1 sw false = .error .destinationLayoutMismatch ∧
+  ipPref op 10 10 false true 1 sw false = .error .countOverflow ∧
+  ipPref wp 10 10 false true 1 sw false = .error (.workspaceTooSmall 2 1 1 1) ∧
+  ipPref wp 10 10 false true 1 ew false = .error .preparationFailed ∧
+  ipPref wp 10 10 false true 1 ew true = .ok (2, 1)
 
 private def transposeMismatchHeader (r : Fin 2) : Nat := r.val
 private def transposeCommonHeader (_r : Fin 2) : Nat := 19
 private def transposeCommonDescriptor (_r : Fin 2) : List Nat := [4]
-private def transposeMismatchLocal (r : Fin 2) : Except TransposePreflightError Unit :=
-  if r.val = 0 then .error .sourceLayoutMismatch else .ok ()
+private def transposeMismatchLocal : Fin 2 → Except TransposePreflightError Unit :=
+  twoRank (.error .sourceLayoutMismatch) (.ok ())
 private def transposeMismatchReserved (_r : Fin 2) : Bool := false
 private def transposeMismatchAgreed (_r : Fin 2) : Except TransposePreflightError Unit :=
   .error .collectiveDescriptorMismatch
 
+private abbrev transposeSelect (loc : Fin 2 → Except TransposePreflightError Unit)
+    (res : Fin 2 → Bool) : Fin 2 → Except TransposePreflightError Unit :=
+  fun r => match loc r with
+  | .error e => .error e
+  | .ok v => if res r then .ok v else .error .preparationFailed
+
+private def transposeP2pInput (loc : Fin 2 → Except TransposePreflightError Unit)
+    (res : Fin 2 → Bool) : PencilSpec.Spec.P2pTransposeContract.Input 2 :=
+  ⟨fun r => (loc r).isOk, fun r => (loc r).isOk && res r, fun _ => false, fun _ => false⟩
+
 private def transposeStage4Local := transposeMismatchLocal
 private def transposeStage4Reserved := transposeMismatchReserved
-private def transposeStage4Agreed (r : Fin 2) : Except TransposePreflightError Unit :=
-  agreePreflightWithPeer Finset.univ .collectivePreconditionFailed transposeStage4Local r
-
-private def transposeStage4Input : PencilSpec.Spec.P2pTransposeContract.Input 2 where
-  preflight := fun r => (transposeStage4Local r).isOk
-  reserve := fun r => (transposeStage4Local r).isOk && transposeStage4Reserved r
-  receives := fun _ => false
-  sends := fun _ => false
+private def transposeStage4Agreed : Fin 2 → Except TransposePreflightError Unit :=
+  agreePreflightWithPeer Finset.univ .collectivePreconditionFailed transposeStage4Local
+private def transposeStage4Input := transposeP2pInput transposeStage4Local transposeStage4Reserved
 
 private def transposeStage5Local (_r : Fin 2) : Except TransposePreflightError Unit := .ok ()
 private def transposeStage5Reserved (r : Fin 2) : Bool := r.val = 1
-private def transposeStage5Selected (r : Fin 2) : Except TransposePreflightError Unit :=
-  match transposeStage5Local r with
-  | .error error => .error error
-  | .ok value => if transposeStage5Reserved r then .ok value else .error .preparationFailed
-private def transposeStage5Agreed (r : Fin 2) : Except TransposePreflightError Unit :=
-  agreePreflightWithPeer Finset.univ .collectivePreconditionFailed transposeStage5Selected r
-
-private def transposeStage5Input : PencilSpec.Spec.P2pTransposeContract.Input 2 where
-  preflight := fun r => (transposeStage5Local r).isOk
-  reserve := fun r => (transposeStage5Local r).isOk && transposeStage5Reserved r
-  receives := fun _ => false
-  sends := fun _ => false
+private def transposeStage5Selected := transposeSelect transposeStage5Local transposeStage5Reserved
+private def transposeStage5Agreed : Fin 2 → Except TransposePreflightError Unit :=
+  agreePreflightWithPeer Finset.univ .collectivePreconditionFailed transposeStage5Selected
+private def transposeStage5Input := transposeP2pInput transposeStage5Local transposeStage5Reserved
 
 private def transposeAllReserved (_r : Fin 2) : Bool := true
-private def transposeAllPassSelected (r : Fin 2) : Except TransposePreflightError Unit :=
-  match transposeStage5Local r with
-  | .error error => .error error
-  | .ok value => if transposeAllReserved r then .ok value else .error .preparationFailed
-private def transposeAllPass (r : Fin 2) : Except TransposePreflightError Unit :=
-  agreePreflightWithPeer Finset.univ .collectivePreconditionFailed transposeAllPassSelected r
+private def transposeAllPassSelected := transposeSelect transposeStage5Local transposeAllReserved
+private def transposeAllPass : Fin 2 → Except TransposePreflightError Unit :=
+  agreePreflightWithPeer Finset.univ .collectivePreconditionFailed transposeAllPassSelected
 
 private def transposeAllToAllvMismatchContract : Prop :=
   AllToAllvExecutionPreflightContract transposeMismatchHeader transposeCommonDescriptor
     transposeMismatchLocal transposeMismatchAgreed
-
 private def transposeP2pMismatchContract : Prop :=
   PointToPointExecutionPreflightContract transposeMismatchHeader transposeCommonDescriptor
     transposeMismatchLocal transposeMismatchReserved transposeMismatchAgreed
-
 private def transposeStage4Contract : Prop :=
   PointToPointExecutionPreflightContract transposeCommonHeader transposeCommonDescriptor
     transposeStage4Local transposeStage4Reserved transposeStage4Agreed
-
 private def transposeStage5Contract : Prop :=
   PointToPointExecutionPreflightContract transposeCommonHeader transposeCommonDescriptor
     transposeStage5Local transposeStage5Reserved transposeStage5Agreed
-
 private def transposeAllPassContract : Prop :=
   PointToPointExecutionPreflightContract transposeCommonHeader transposeCommonDescriptor
     transposeStage5Local transposeAllReserved transposeAllPass
-
-private def transposeAllToAllvPeerAgreed (r : Fin 2) : Except TransposePreflightError Unit :=
-  agreePreflightWithPeer Finset.univ .collectivePreconditionFailed transposeMismatchLocal r
-
+private def transposeAllToAllvPeerAgreed : Fin 2 → Except TransposePreflightError Unit :=
+  agreePreflightWithPeer Finset.univ .collectivePreconditionFailed transposeMismatchLocal
 private def transposeAllToAllvPeerContract : Prop :=
   AllToAllvExecutionPreflightContract transposeCommonHeader transposeCommonDescriptor
     transposeMismatchLocal transposeAllToAllvPeerAgreed
-
-private def transposeUniformPreparationFailed (_r : Fin 2) :
-    Except TransposePreflightError Unit := .error .preparationFailed
-
+private def transposeUniformPreparationFailed (_r : Fin 2) : Except TransposePreflightError Unit :=
+  .error .preparationFailed
 private def transposeAllToAllvUniformPreparationRejected : Prop :=
   ¬ AllToAllvExecutionPreflightContract transposeCommonHeader transposeCommonDescriptor
     transposeStage5Local transposeUniformPreparationFailed
-
 private def transposeP2pUniformPreparationRejected : Prop :=
   ¬ PointToPointExecutionPreflightContract transposeCommonHeader transposeCommonDescriptor
     transposeStage5Local transposeAllReserved transposeUniformPreparationFailed
 
 private theorem transposeMismatchHeader_not_agree :
-    ¬ CollectiveAgree Finset.univ transposeMismatchHeader true := by
-  intro h
+    ¬ CollectiveAgree Finset.univ transposeMismatchHeader true := fun h => by
   have h01 := h.mp rfl (0 : Fin 2) (Finset.mem_univ _) (1 : Fin 2) (Finset.mem_univ _)
   norm_num [transposeMismatchHeader] at h01
 
@@ -2969,8 +2598,7 @@ private theorem transposeReady_false_impossible :
   simp [CollectiveAllValid]
 
 private theorem transposeStage4Local_not_all_valid :
-    ¬ ∀ r : Fin 2, (transposeStage4Local r).isOk = true := by
-  intro h
+    ¬ ∀ r : Fin 2, (transposeStage4Local r).isOk = true := fun h => by
   have h0 := h (0 : Fin 2)
   simp [transposeStage4Local, transposeMismatchLocal, Except.isOk, Except.toBool] at h0
 
@@ -2979,38 +2607,18 @@ private theorem transposeStage5Local_valid :
   simp [CollectiveAllValid, transposeStage5Local, Except.isOk, Except.toBool]
 
 private theorem transposeStage4_asymmetric :
-    AsymmetricPreflightContract .collectivePreconditionFailed
-      transposeStage4Local transposeStage4Agreed := by
-  unfold transposeStage4Agreed
-  exact agreePreflightWithPeer_satisfies_contract (k := 2)
-    .collectivePreconditionFailed transposeStage4Local
+    AsymmetricPreflightContract .collectivePreconditionFailed transposeStage4Local transposeStage4Agreed :=
+  agreePreflightWithPeer_satisfies_contract (k := 2) .collectivePreconditionFailed transposeStage4Local
 
 private theorem transposeStage5_asymmetric :
-    AsymmetricPreflightContract .collectivePreconditionFailed
-      (fun r => match transposeStage5Local r with
-        | .error error => .error error
-        | .ok value => if transposeStage5Reserved r then .ok value else .error .preparationFailed)
-      transposeStage5Agreed := by
-  unfold transposeStage5Agreed transposeStage5Selected
-  exact agreePreflightWithPeer_satisfies_contract (k := 2)
-    .collectivePreconditionFailed (fun r => match transposeStage5Local r with
-      | .error error => .error error
-      | .ok value => if transposeStage5Reserved r then .ok value else .error .preparationFailed)
+    AsymmetricPreflightContract .collectivePreconditionFailed transposeStage5Selected transposeStage5Agreed :=
+  agreePreflightWithPeer_satisfies_contract (k := 2) .collectivePreconditionFailed transposeStage5Selected
 
 private theorem transposeAllPass_asymmetric :
-    AsymmetricPreflightContract .collectivePreconditionFailed
-      (fun r => match transposeStage5Local r with
-        | .error error => .error error
-        | .ok value => if transposeAllReserved r then .ok value else .error .preparationFailed)
-      transposeAllPass := by
-  unfold transposeAllPass transposeAllPassSelected
-  exact agreePreflightWithPeer_satisfies_contract (k := 2)
-    .collectivePreconditionFailed (fun r => match transposeStage5Local r with
-      | .error error => .error error
-      | .ok value => if transposeAllReserved r then .ok value else .error .preparationFailed)
+    AsymmetricPreflightContract .collectivePreconditionFailed transposeAllPassSelected transposeAllPass :=
+  agreePreflightWithPeer_satisfies_contract (k := 2) .collectivePreconditionFailed transposeAllPassSelected
 
-private theorem transposeAllToAllvMismatchContract_proof :
-    transposeAllToAllvMismatchContract :=
+private theorem transposeAllToAllvMismatchContract_proof : transposeAllToAllvMismatchContract :=
   ⟨fun _ _ => rfl, fun h _ _ => absurd h transposeMismatchHeader_not_agree,
     fun h _ _ _ => absurd h transposeMismatchHeader_not_agree,
     fun h _ _ => absurd h transposeMismatchHeader_not_agree⟩
@@ -3022,70 +2630,56 @@ private theorem transposeP2pMismatchContract_proof : transposeP2pMismatchContrac
     fun h _ _ _ => absurd h transposeMismatchHeader_not_agree⟩
 
 private theorem transposeStage4Contract_proof : transposeStage4Contract :=
-  ⟨fun h _ => absurd transposeCommonHeader_agrees h,
-    fun _ h _ => absurd h transposeReady_false_impossible,
-    fun _ _ h _ => absurd transposeCommonDescriptor_agrees h,
-    fun _ _ _ _ => transposeStage4_asymmetric,
+  ⟨fun h _ => absurd transposeCommonHeader_agrees h, fun _ h _ => absurd h transposeReady_false_impossible,
+    fun _ _ h _ => absurd transposeCommonDescriptor_agrees h, fun _ _ _ _ => transposeStage4_asymmetric,
     fun _ _ _ hV => absurd (fun r => hV.mp rfl r (Finset.mem_univ r)) transposeStage4Local_not_all_valid⟩
 
 private theorem transposeStage5Contract_proof : transposeStage5Contract :=
-  ⟨fun h _ => absurd transposeCommonHeader_agrees h,
-    fun _ h _ => absurd h transposeReady_false_impossible,
+  ⟨fun h _ => absurd transposeCommonHeader_agrees h, fun _ h _ => absurd h transposeReady_false_impossible,
     fun _ _ h _ => absurd transposeCommonDescriptor_agrees h,
     fun _ _ _ hI => (by cases hI.mpr (transposeStage5Local_valid.mp rfl)),
-    fun _ _ _ _ => transposeStage5_asymmetric⟩
+    fun _ _ _ _ => by
+      convert transposeStage5_asymmetric using 1; funext r
+      unfold transposeStage5Selected transposeSelect; cases transposeStage5Local r <;> rfl⟩
 
 private theorem transposeAllPassContract_proof : transposeAllPassContract :=
-  ⟨fun h _ => absurd transposeCommonHeader_agrees h,
-    fun _ h _ => absurd h transposeReady_false_impossible,
+  ⟨fun h _ => absurd transposeCommonHeader_agrees h, fun _ h _ => absurd h transposeReady_false_impossible,
     fun _ _ h _ => absurd transposeCommonDescriptor_agrees h,
     fun _ _ _ hI => (by cases hI.mpr (fun _ _ => rfl)),
-    fun _ _ _ _ => transposeAllPass_asymmetric⟩
+    fun _ _ _ _ => by
+      convert transposeAllPass_asymmetric using 1; funext r
+      unfold transposeAllPassSelected transposeSelect; cases transposeStage5Local r <;> rfl⟩
 
 private def transposeP2pPreflightChecks : Prop :=
+  let p2pRes := p2pExecutionPreflightResult
+  let p2pFail := PencilSpec.Spec.P2pTransposeContract.failure
+  let toErr := p2pOutcomeToError
   (transposeMismatchHeader 0 ≠ transposeMismatchHeader 1) ∧
   (transposeMismatchLocal 0 = .error .sourceLayoutMismatch) ∧
   (transposeMismatchReserved 0 = false) ∧
   (∀ r : Fin 2, transposeMismatchAgreed r = .error .collectiveDescriptorMismatch) ∧
   transposeAllToAllvMismatchContract ∧ transposeP2pMismatchContract ∧
   transposeStage4Contract ∧ transposeStage5Contract ∧
-  (p2pExecutionPreflightResult transposeStage4Local transposeStage4Reserved 0 =
-    .error .sourceLayoutMismatch) ∧
-  (p2pExecutionPreflightResult transposeStage4Local transposeStage4Reserved 1 =
-    .error .collectivePreconditionFailed) ∧
-  (PencilSpec.Spec.P2pTransposeContract.failure transposeStage4Input 0 = .localPreflightErr) ∧
-  (PencilSpec.Spec.P2pTransposeContract.failure transposeStage4Input 1 = .peerPreflightErr) ∧
-  (p2pOutcomeToError .sourceLayoutMismatch
-    (PencilSpec.Spec.P2pTransposeContract.failure transposeStage4Input 0) =
-      some .sourceLayoutMismatch) ∧
-  (p2pOutcomeToError .preparationFailed
-    (PencilSpec.Spec.P2pTransposeContract.failure transposeStage4Input 1) =
-      some .collectivePreconditionFailed) ∧
-  (p2pExecutionPreflightResult transposeStage5Local transposeStage5Reserved 0 =
-    .error .preparationFailed) ∧
-  (p2pExecutionPreflightResult transposeStage5Local transposeStage5Reserved 1 =
-    .error .collectivePreconditionFailed) ∧
-  (PencilSpec.Spec.P2pTransposeContract.failure transposeStage5Input 0 = .localReserveErr) ∧
-  (PencilSpec.Spec.P2pTransposeContract.failure transposeStage5Input 1 = .peerReserveErr) ∧
-  (p2pOutcomeToError .preparationFailed
-    (PencilSpec.Spec.P2pTransposeContract.failure transposeStage5Input 0) =
-      some .preparationFailed) ∧
-  (p2pOutcomeToError .preparationFailed
-    (PencilSpec.Spec.P2pTransposeContract.failure transposeStage5Input 1) =
-      some .collectivePreconditionFailed) ∧
-  transposeAllPassContract ∧
-  transposeAllToAllvPeerContract ∧
-  transposeAllToAllvUniformPreparationRejected ∧
-  transposeP2pUniformPreparationRejected
+  (p2pRes transposeStage4Local transposeStage4Reserved 0 = .error .sourceLayoutMismatch) ∧
+  (p2pRes transposeStage4Local transposeStage4Reserved 1 = .error .collectivePreconditionFailed) ∧
+  (p2pFail transposeStage4Input 0 = .localPreflightErr) ∧
+  (p2pFail transposeStage4Input 1 = .peerPreflightErr) ∧
+  (toErr .sourceLayoutMismatch (p2pFail transposeStage4Input 0) = some .sourceLayoutMismatch) ∧
+  (toErr .preparationFailed (p2pFail transposeStage4Input 1) = some .collectivePreconditionFailed) ∧
+  (p2pRes transposeStage5Local transposeStage5Reserved 0 = .error .preparationFailed) ∧
+  (p2pRes transposeStage5Local transposeStage5Reserved 1 = .error .collectivePreconditionFailed) ∧
+  (p2pFail transposeStage5Input 0 = .localReserveErr) ∧
+  (p2pFail transposeStage5Input 1 = .peerReserveErr) ∧
+  (toErr .preparationFailed (p2pFail transposeStage5Input 0) = some .preparationFailed) ∧
+  (toErr .preparationFailed (p2pFail transposeStage5Input 1) = some .collectivePreconditionFailed) ∧
+  transposeAllPassContract ∧ transposeAllToAllvPeerContract ∧
+  transposeAllToAllvUniformPreparationRejected ∧ transposeP2pUniformPreparationRejected
 
-private theorem transposeThreePeers_prefix : PrefixConsistentPeers transposeThreePeers := by
-  intro i hi
+private theorem transposeThreePeers_prefix : PrefixConsistentPeers transposeThreePeers := fun i hi => by
   have hi3 : i < 3 := by simpa [transposeThreePeers] using hi
   interval_cases i <;> simp [transposeThreePeers]
 
-private theorem transposeAsymmetricPeers_prefix :
-    PrefixConsistentPeers transposeAsymmetricPeers := by
-  intro i hi
+private theorem transposeAsymmetricPeers_prefix : PrefixConsistentPeers transposeAsymmetricPeers := fun i hi => by
   have hi2 : i < 2 := by simpa [transposeAsymmetricPeers] using hi
   interval_cases i <;> simp [transposeAsymmetricPeers]
 
@@ -3108,8 +2702,7 @@ private theorem transposeP2pUniformPreparationRejected_proof :
   have h := (hContract.2.2.2.2 transposeCommonHeader_agrees (by simp [CollectiveAllValid])
     transposeCommonDescriptor_agrees
     (by simp [CollectiveAllValid, transposeStage5Local, Except.isOk, Except.toBool])).1
-    (by simp [CollectiveAllValid, transposeStage5Local,
-      transposeAllReserved, Except.isOk, Except.toBool]) 0
+    (by simp [CollectiveAllValid, transposeStage5Local, transposeAllReserved, Except.isOk, Except.toBool]) 0
   simp [transposeUniformPreparationFailed, transposeStage5Local, transposeAllReserved] at h
 
 theorem transpose_count_and_workspace_limits :
@@ -3128,132 +2721,68 @@ theorem transpose_count_and_workspace_limits :
     ¬ WellFormedPlanPeers 3 2 2 0 transposeGoodPeers ∧
     transposeP2pPreflightChecks := by
   have hGoodWf : WellFormedPlanPeers 2 2 2 0 transposeGoodPeers := by
-    unfold WellFormedPlanPeers
-    refine ⟨by simp [transposeGoodPeers], by decide, ?_, by decide, ?_, by decide,
-      ?_, by decide, by decide, ?_⟩
-    · intro i hi
-      have hi2 : i < 2 := by simpa [transposeGoodPeers] using hi
-      interval_cases i <;> simp [transposeGoodPeers]
-    · intro p hp
-      simp [transposeGoodPeers] at hp
-      rcases hp with rfl | rfl <;> decide
-    · intro p hp
-      simp [transposeGoodPeers] at hp
-      rcases hp with rfl | rfl <;> decide
-    · intro p hp
-      simp [transposeGoodPeers] at hp
-      rcases hp with rfl | rfl <;> decide
-  have hGoodReq : workspaceRequirementsSpec 7 3 .allToAllv
-      (transposeGoodPeers.map PlanPeerDescriptor.seg) 1 = some (2, 2) := by decide
-  have hPost := wellFormedPlanPeers_discharges_postCountsChecks
-    7 3 2 2 2 0 1 2 2 2 2 .allToAllv transposeGoodPeers hGoodWf
-    (by decide) (by decide) hGoodReq
-  have hExpectedPost : transposeGoodWfpPostCounts := by
-    simpa [transposeGoodWfpPostCounts, transposeGoodPeers] using hPost
-  have hBadRank : ¬ WellFormedPlanPeers 2 2 2 0 transposeBadRankPeers := by
-    intro hWF
-    rcases hWF with ⟨_, _, _, _, hRankBound, _, _, _, _, _⟩
-    have hbad := hRankBound ⟨2, 0, ⟨1, 1, 0, 0⟩, true⟩ (by simp [transposeBadRankPeers])
-    norm_num [transposeBadRankPeers] at hbad
-  have hBadRegion : ¬ WellFormedPlanPeers 2 2 2 0 transposeBadRegionPeers := by
-    intro hWF
-    rcases hWF with ⟨_, _, _, _, _, _, _, _, _, hRegion⟩
-    have hbad := hRegion ⟨0, 0, ⟨1, 1, 0, 0⟩, false⟩ (by simp [transposeBadRegionPeers])
-    norm_num at hbad
-  have hBadDuplicateRank :
-      ¬ WellFormedPlanPeers 2 2 2 0 transposeDuplicateRankPeers := by
-    intro hWF
-    rcases hWF with ⟨_, _, _, hRanksNodup, _, _, _, _, _, _⟩
-    norm_num [transposeDuplicateRankPeers] at hRanksNodup
-  have hBadDuplicateCoord :
-      ¬ WellFormedPlanPeers 2 2 2 0 transposeDuplicateCoordPeers := by
-    intro hWF
-    rcases hWF with ⟨_, _, _, _, _, hCoordsNodup, _, _, _, _⟩
-    norm_num [transposeDuplicateCoordPeers] at hCoordsNodup
-  have hBadLocalCoord : ¬ WellFormedPlanPeers 2 2 2 2 transposeGoodPeers := by
-    intro hWF
-    rcases hWF with ⟨_, hLocal, _, _, _, _, _, _, _, _⟩
-    norm_num at hLocal
-  have hBadSendTotal : ¬ WellFormedPlanPeers 2 3 2 0 transposeGoodPeers := by
-    intro hWF
-    rcases hWF with ⟨_, _, _, _, _, _, _, hSendTotal, _, _⟩
-    norm_num [transposeGoodPeers] at hSendTotal
-  have hBadPeerLength : ¬ WellFormedPlanPeers 3 2 2 0 transposeGoodPeers := by
-    intro hWF
-    rcases hWF with ⟨hLength, _, _, _, _, _, _, _, _, _⟩
-    norm_num [transposeGoodPeers] at hLength
-  have hCountChecks : transposeCountAndWorkspaceChecks := by
-    unfold transposeCountAndWorkspaceChecks
-    repeat' apply And.intro
-    all_goals decide
-  have hP2pChecks : transposeP2pPreflightChecks := by
-    unfold transposeP2pPreflightChecks
-    refine ⟨by decide, by decide, by decide, by decide,
-      transposeAllToAllvMismatchContract_proof, transposeP2pMismatchContract_proof,
-      transposeStage4Contract_proof, transposeStage5Contract_proof,
-      ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
-      transposeAllPassContract_proof, transposeAllToAllvPeerContract_proof,
-      transposeAllToAllvUniformPreparationRejected_proof,
-      transposeP2pUniformPreparationRejected_proof⟩
-    all_goals decide
-  exact ⟨hCountChecks, transposeThreePeers_prefix, transposeAsymmetricPeers_prefix,
-    hGoodWf, hExpectedPost, by decide, hBadRank, hBadRegion,
-    hBadDuplicateRank, hBadDuplicateCoord,
-    hBadLocalCoord, hBadSendTotal, hBadPeerLength, hP2pChecks⟩
+    refine ⟨by decide, by decide, fun i hi => ?_, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+    have hi2 : i < 2 := by simpa [transposeGoodPeers] using hi
+    interval_cases i <;> simp [transposeGoodPeers]
+  have hPost : transposeGoodWfpPostCounts := by
+    simpa [transposeGoodWfpPostCounts, transposeGoodPeers] using
+      wellFormedPlanPeers_discharges_postCountsChecks 7 3 2 2 2 0 1 2 2 2 2 .allToAllv
+        transposeGoodPeers hGoodWf (by decide) (by decide) (by decide)
+  exact ⟨by unfold transposeCountAndWorkspaceChecks; dsimp only; repeat' first | decide | apply And.intro,
+    transposeThreePeers_prefix, transposeAsymmetricPeers_prefix, hGoodWf, hPost, by decide,
+    fun h => absurd (h.2.2.2.2.1 _ (.head _)) (by decide),
+    fun h => absurd (h.2.2.2.2.2.2.2.2.2 _ (.head _)) (by decide),
+    fun h => absurd h.2.2.2.1 (by decide),
+    fun h => absurd h.2.2.2.2.2.1 (by decide),
+    fun h => absurd h.2.1 (by decide),
+    fun h => absurd h.2.2.2.2.2.2.2.1 (by decide),
+    fun h => absurd h.1 (by decide),
+    by unfold transposeP2pPreflightChecks; exact
+      ⟨by decide, by decide, by decide, by decide,
+       transposeAllToAllvMismatchContract_proof, transposeP2pMismatchContract_proof,
+       transposeStage4Contract_proof, transposeStage5Contract_proof,
+       by decide, by decide, by decide, by decide, by decide, by decide,
+       by decide, by decide, by decide, by decide, by decide, by decide,
+       transposeAllPassContract_proof, transposeAllToAllvPeerContract_proof,
+       transposeAllToAllvUniformPreparationRejected_proof,
+       transposeP2pUniformPreparationRejected_proof⟩⟩
 
-private def transposeTimedFieldsAllToAllv (rank : Fin 2) : TransposeTimingFields :=
-  ⟨if rank.val = 0 then 2 else 5, 0, 0, 3, 4, 0, if rank.val = 0 then 9 else 12⟩
-
-private def transposeTimedAllToAllv (rank : Fin 2) : TransposeTimingObs :=
-  ⟨true, 20, true, false, .ok (), 3, 4, some (transposeTimedFieldsAllToAllv rank)⟩
-
-private def transposeUntimedAllToAllv (_rank : Fin 2) : TransposeTimingObs :=
+private def transposeTimedFieldsAllToAllv (r : Fin 2) : TransposeTimingFields :=
+  ⟨twoRank 2 5 r, 0, 0, 3, 4, 0, twoRank 9 12 r⟩
+private def transposeTimedAllToAllv (r : Fin 2) : TransposeTimingObs :=
+  ⟨true, 20, true, false, .ok (), 3, 4, some (transposeTimedFieldsAllToAllv r)⟩
+private def transposeUntimedAllToAllv (_r : Fin 2) : TransposeTimingObs :=
   ⟨false, 19, true, false, .ok (), 3, 4, none⟩
-
-private def transposeMixedTiming (rank : Fin 2) : TransposeTimingObs :=
-  ⟨rank.val = 0, if rank.val = 0 then 20 else 19, true, false, .error .collectiveDescriptorMismatch, 3, 3, none⟩
-
-private def transposeFailedTiming (_rank : Fin 2) : TransposeTimingObs :=
+private def transposeMixedTiming (r : Fin 2) : TransposeTimingObs :=
+  ⟨r.val = 0, twoRank 20 19 r, true, false, .error .collectiveDescriptorMismatch, 3, 3, none⟩
+private def transposeFailedTiming (_r : Fin 2) : TransposeTimingObs :=
   ⟨true, 20, false, true, .error (.workspaceTooSmall 4 1 2 0), 3, 3, none⟩
-
-private def transposeFailedWithTiming (rank : Fin 2) : TransposeTimingObs :=
-  { transposeTimedAllToAllv rank with
-    execValid := rank.val = 0, result := .error .preparationFailed, stateAfter := 3,
-    timing := if rank.val = 0 then some (transposeTimedFieldsAllToAllv rank) else none }
-
-private def transposeNonzeroSendWait (rank : Fin 2) : TransposeTimingObs :=
-  { transposeTimedAllToAllv rank with
-    timing := some ({ transposeTimedFieldsAllToAllv rank with sendWait := 1 }) }
-
-private def transposeMixedMutatedState (rank : Fin 2) : TransposeTimingObs :=
-  { transposeMixedTiming rank with stateAfter := if rank.val = 0 then 4 else 3 }
-
-private def transposeUntimedSomeTiming (rank : Fin 2) : TransposeTimingObs :=
-  { transposeUntimedAllToAllv rank with
-    execValid := rank.val = 0,
-    result := if rank.val = 0 then .ok () else .error .sourceLayoutMismatch, stateAfter := 3,
-    timing := if rank.val = 0 then some (transposeTimedFieldsAllToAllv rank) else none }
-
-private def transposeRejectedMutatesState (rank : Fin 2) : TransposeTimingObs :=
-  { transposeFailedTiming rank with result := .error .preparationFailed, stateAfter := 4 }
-
-private def transposeSuccessfulInvalid (rank : Fin 2) : TransposeTimingObs :=
-  { transposeUntimedAllToAllv rank with execValid := false, stateAfter := 3 }
-
-private def transposeAllTimedOneFailed (rank : Fin 2) : TransposeTimingObs :=
-  { transposeTimedAllToAllv rank with
-    result := if rank.val = 0 then .ok () else .error .sourceLayoutMismatch, stateAfter := 3,
-    timing := if rank.val = 0 then some (transposeTimedFieldsAllToAllv rank) else none }
-
-private def transposeTimedFieldsP2p (rank : Fin 2) : TransposeTimingFields :=
-  ⟨if rank.val = 0 then 2 else 6, 3, 4, 0, 5, 7, if rank.val = 0 then 21 else 25⟩
-
-private def transposeTimedP2p (rank : Fin 2) : TransposeTimingObs :=
-  ⟨true, 30, true, false, .ok (), 3, 4, some (transposeTimedFieldsP2p rank)⟩
-
-private def transposeNonzeroCollectiveWait (rank : Fin 2) : TransposeTimingObs :=
-  { transposeTimedP2p rank with
-    timing := some ({ transposeTimedFieldsP2p rank with collectiveWait := 1 }) }
+private def transposeFailedWithTiming (r : Fin 2) : TransposeTimingObs :=
+  { transposeTimedAllToAllv r with
+    execValid := r.val = 0, result := .error .preparationFailed, stateAfter := 3,
+    timing := twoRank (some (transposeTimedFieldsAllToAllv r)) none r }
+private def transposeNonzeroSendWait (r : Fin 2) : TransposeTimingObs :=
+  { transposeTimedAllToAllv r with timing := some ({ transposeTimedFieldsAllToAllv r with sendWait := 1 }) }
+private def transposeMixedMutatedState (r : Fin 2) : TransposeTimingObs :=
+  { transposeMixedTiming r with stateAfter := twoRank 4 3 r }
+private def transposeUntimedSomeTiming (r : Fin 2) : TransposeTimingObs :=
+  { transposeUntimedAllToAllv r with
+    execValid := r.val = 0, result := twoRank (.ok ()) (.error .sourceLayoutMismatch) r,
+    stateAfter := 3, timing := twoRank (some (transposeTimedFieldsAllToAllv r)) none r }
+private def transposeRejectedMutatesState (r : Fin 2) : TransposeTimingObs :=
+  { transposeFailedTiming r with result := .error .preparationFailed, stateAfter := 4 }
+private def transposeSuccessfulInvalid (r : Fin 2) : TransposeTimingObs :=
+  { transposeUntimedAllToAllv r with execValid := false, stateAfter := 3 }
+private def transposeAllTimedOneFailed (r : Fin 2) : TransposeTimingObs :=
+  { transposeTimedAllToAllv r with
+    result := twoRank (.ok ()) (.error .sourceLayoutMismatch) r, stateAfter := 3,
+    timing := twoRank (some (transposeTimedFieldsAllToAllv r)) none r }
+private def transposeTimedFieldsP2p (r : Fin 2) : TransposeTimingFields :=
+  ⟨twoRank 2 6 r, 3, 4, 0, 5, 7, twoRank 21 25 r⟩
+private def transposeTimedP2p (r : Fin 2) : TransposeTimingObs :=
+  ⟨true, 30, true, false, .ok (), 3, 4, some (transposeTimedFieldsP2p r)⟩
+private def transposeNonzeroCollectiveWait (r : Fin 2) : TransposeTimingObs :=
+  { transposeTimedP2p r with timing := some ({ transposeTimedFieldsP2p r with collectiveWait := 1 }) }
 
 theorem transpose_timing_observations :
     TransposeTimingContract .allToAllv 19 20 transposeTimedAllToAllv ∧
@@ -3290,68 +2819,22 @@ open Lean in
   let env ← getEnv
   let allowed : Std.HashSet Name :=
     Std.HashSet.ofList [``propext, ``Classical.choice, ``Quot.sound]
-  let names : List Name := [
-    ``remFirstPartition1D,
-    ``remFirst_balanced,
-    ``remFirst_ne_publicFloor,
-    ``allOnRank0,
-    ``rowMajor2D,
-    ``minMax_refines_collectiveAgree,
-    ``overlap_fails_partition,
-    ``gap_fails_partition,
-    ``zero_sign_not_injective,
-    ``bad_spectrum_rejected,
-    ``resolveAxes_rejects_dup_and_oob,
-    ``transpose_shape_mismatch_rejected,
-    ``rfftn_non_ascending_axes_real_axis,
-    ``metadata_first_call,
-    ``rejected_retry,
-    ``no_retry_after_success,
-    ``idle_peer_success,
-    ``no_early_callback,
-    ``extra_digits, ``spatial_order, ``wrong_spatial_order, ``grid_duplicate_values,
-    ``lookup_owned_and_remote, ``remote_valid_point, ``external_view, ``shared_order,
-    ``wrong_grid_order, ``view_write_slot, ``poison_access, ``writing_excludes_access,
-    ``layout_failure, ``failed_overwrite_tail, ``old_left_value,
-    ``overwrite_after_poison, ``write_lifecycle, ``cannot_commit_poison, ``corrupted_tail,
-    ``concrete_tail, ``broadcast_empty, ``left_cannot_broadcast, ``pointwise_priority,
-    ``indexed_rhs, ``pointwise_values,
-    ``invalid_layout_preserves_output, ``norm_precedence, ``norm_preflight, ``finite_norm,
-    ``rank_ordered_map,
-    ``scalar_widths, ``retired_widths, ``named_prefix, ``zero_first, ``reversed_axes,
-    ``competing_defects, ``commit_errors, ``short_chunked_prefix, ``cross_grid, ``serial_shape,
-    ``chunked_layout_errors,
-    ``chunked_no_repartition, ``raw_components, ``raw_column_major, ``filter_values, ``publication,
-    ``descriptor_boundary, ``key_errors, ``byte_boundary, ``combined_limit, ``metadata_mixed,
-    ``flat_key, ``prefix_read, ``bounded_scan, ``flush_retry, ``mpi_reset,
-    ``uncertain_append, ``mpi_no_overwrite, ``mpi_open_modes, ``mpi_permissions, ``mpi_shutdown,
-    ``options_and_identity, ``public_tree_limits, ``path_rules, ``graph_rejection, ``tree_bounds,
-    ``validTree, ``freshLeaf, ``hdf5_insert, ``read_alias_not_orphan, ``unknown_object,
-    ``hdf5_inspection_scope, ``hdf5_failure,
-    ``hdf5_no_unrelated_insert, ``hdf5_shutdown,
-    ``collection_first_error, ``collection_shape, ``collection_atomic, ``named_collection,
-    ``legal_route, ``two_layouts, ``illegal_route, ``real_direction, ``real_shapes,
-    ``real_dc, ``real_boundary, ``r2r_factors, ``r2r_representable_factor,
-    ``dht_and_r2r_values, ``invalid_plan, ``checked_standalone_fft_preflight,
-    ``engine_options, ``local_times, ``workspace_reuse, ``carrier_poison,
-    ``rank_failures, ``owner_rejection, ``preflight_order, ``pre_resource_preparation_failed,
-    ``misplaced_real_axis,
-    ``invalid_spectrum, ``endpoint_planes,
-    ``count_rejection, ``single_spectrum, ``entry_precedence,
-    ``collection_dc, ``canRun, ``member_panic, ``member_preflight, ``execution_prefix,
-    ``member_before_transaction, ``mixed_member_outcome,
-    ``pre_agreement_descriptor_gates, ``catalog_scalar_contracts,
-    ``asymmetric_preflight, ``axis_and_decomposition_priority,
-    ``topology_construction_order, ``pencil_construction_order,
-    ``transpose_count_and_workspace_limits, ``transpose_timing_observations
-  ]
-  for n in names do
+  let mut thms : Array Name := #[]
+  for (declName, info) in env.constants.map₂.toList do
+    let userName := Lean.privateToUserName declName
+    if let .thmInfo _ := info then
+      if (`SpecSoundnessTests).isPrefixOf userName && (← findDeclarationRanges? declName).isSome then
+        thms := thms.push declName
+  if thms.size != 181 then
+    throwError "expected 181 SpecSoundnessTests theorems, found {thms.size}: {thms.map Lean.privateToUserName}"
+  let audited := #[``remFirstPartition1D, ``allOnRank0, ``rowMajor2D] ++ thms
+  for n in audited do
     if !env.contains n then
       throwError "missing test declaration {n}"
     for ax in ← collectAxioms n do
       if !allowed.contains ax then
         throwError "{n} uses nonstandard axiom {ax}"
-  IO.println s!"Two-sided Spec soundness tests passed ({names.length} witnesses/counterexamples; standard axioms only)."
+  IO.println s!"Two-sided Spec soundness tests passed ({audited.size} checks; standard axioms only)."
 
 end SpecSoundnessTests
 LEAN

@@ -30,6 +30,19 @@ new_case() {
   printf '%s' "$dir"
 }
 
+write_mod() {
+  local dir=$1 stem=$2 body=${3:--} add_import=${4:-1}
+  mkdir -p "$dir/PencilSpec/$(dirname -- "$stem")"
+  if [[ "$body" == - ]]; then
+    cat > "$dir/PencilSpec/$stem.lean"
+  else
+    printf '%s\n' "$body" > "$dir/PencilSpec/$stem.lean"
+  fi
+  if [[ "$add_import" == 1 ]]; then
+    printf '\nimport PencilSpec.%s\n' "${stem//\//.}" >> "$dir/PencilSpec.lean"
+  fi
+}
+
 expect_rejected() {
   local name=$1 dir=$2 diagnostic=$3 edge=${4:-}
   if (cd "$dir" && SKIP_LAYER_MUTATIONS=1 SKIP_RUST_HASH_CHECK=1 bash verify_lean.sh) >"$tmp/$name.out" 2>&1; then
@@ -44,22 +57,31 @@ expect_rejected() {
   printf '%s: rejected (%s)\n' "$name" "$diagnostic"
 }
 
-reject_module() {
-  local name=$1 rel=$2 imp=$3 diag=$4 edge=${5:-} dir
+reject_mod() {
+  local name=$1 stem=$2 add_import=$3 diag=$4 edge=$5 body=$6 dir
   dir=$(new_case "$name")
-  mkdir -p "$dir/PencilSpec/$(dirname -- "$rel")"
-  cat > "$dir/PencilSpec/$rel"
-  if [[ -n "$imp" ]]; then
-    printf '\nimport %s\n' "$imp" >> "$dir/PencilSpec.lean"
-  fi
+  write_mod "$dir" "$stem" "$body" "$add_import"
   expect_rejected "$name" "$dir" "$diag" "$edge"
+}
+
+reject_ns() {
+  local name=$1 stem=$2 diag=$3 edge=$4 hdr=$5 inside=$6 after=${7:-} ns
+  ns="PencilSpec.${stem//\//.}"
+  reject_mod "$name" "$stem" 1 "$diag" "$edge" \
+    "${hdr:+$hdr$'\n'}namespace $ns${inside:+$'\n'$inside}"$'\n'"end $ns${after:+$'\n'$after}"
+}
+
+reject_outside_ns() {
+  local name=$1 stem=$2 edge=$3 hdr=$4 inside=$5 after=${6:-}
+  reject_ns "$name" "$stem" "declaration outside module namespace in PencilSpec.${stem//\//.}:" \
+    "$edge" "$hdr" "$inside" "$after"
 }
 
 # 1. Valid forward wrappers (Algorithm -> Spec, Impl -> Algorithm), including
 # an interpolated string containing `'{'` char literal and non-interpolating
 # functions `id! "{"` and `Helper.s! "{"`, must pass.
 case_dir=$(new_case valid_wrappers)
-cat > "$case_dir/PencilSpec/Algorithm/SpecWrapper.lean" <<'LEAN'
+write_mod "$case_dir" Algorithm/SpecWrapper <<'LEAN'
 import PencilSpec.Spec.Fft
 namespace PencilSpec.Algorithm.SpecWrapper
 def id! (x : String) : String := x
@@ -73,13 +95,8 @@ def sampleNonInterp : String := id! "{"
 def sampleQualifiedS : String := Helper.s! "{"
 end PencilSpec.Algorithm.SpecWrapper
 LEAN
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/AlgorithmWrapper.lean" <<'LEAN'
-import PencilSpec.Algorithm.ArrayLayout
-namespace PencilSpec.Impl.AlgorithmWrapper
-end PencilSpec.Impl.AlgorithmWrapper
-LEAN
-printf '\nimport PencilSpec.Algorithm.SpecWrapper\nimport PencilSpec.Impl.AlgorithmWrapper\n' >> "$case_dir/PencilSpec.lean"
+write_mod "$case_dir" Impl/AlgorithmWrapper \
+  $'import PencilSpec.Algorithm.ArrayLayout\nnamespace PencilSpec.Impl.AlgorithmWrapper\nend PencilSpec.Impl.AlgorithmWrapper'
 if (cd "$case_dir" && SKIP_LAYER_MUTATIONS=1 SKIP_RUST_HASH_CHECK=1 bash verify_lean.sh) >"$tmp/valid_wrappers.out" 2>&1; then
   printf 'valid_wrappers: accepted by moduleData imports\n'
 else
@@ -88,203 +105,72 @@ else
   exit 1
 fi
 
-# 2. Direct reverse dependency: Spec -> Algorithm.
-reject_module spec_to_algorithm Spec/BadSpec.lean PencilSpec.Spec.BadSpec \
-  'transitive reverse layer dependency:' 'PencilSpec.Spec.BadSpec -> PencilSpec.Algorithm.ArrayLayout' <<'LEAN'
-import PencilSpec.Algorithm.ArrayLayout
-namespace PencilSpec.Spec.BadSpec
-end PencilSpec.Spec.BadSpec
-LEAN
+# 2-4. Reverse and transitive layer dependencies.
+reject_ns spec_to_algorithm Spec/BadSpec 'transitive reverse layer dependency:' \
+  'PencilSpec.Spec.BadSpec -> PencilSpec.Algorithm.ArrayLayout' 'import PencilSpec.Algorithm.ArrayLayout' ''
 
-# 3. Direct reverse dependency: Algorithm -> Impl.
 case_dir=$(new_case algorithm_to_impl)
-mkdir -p "$case_dir/PencilSpec/Impl"
-printf 'import PencilSpec.Algorithm.ArrayLayout\nnamespace PencilSpec.Impl.Stub\nend PencilSpec.Impl.Stub\n' > "$case_dir/PencilSpec/Impl/Stub.lean"
-printf 'import PencilSpec.Impl.Stub\nnamespace PencilSpec.Algorithm.BadAlgo\nend PencilSpec.Algorithm.BadAlgo\n' > "$case_dir/PencilSpec/Algorithm/BadAlgo.lean"
-printf '\nimport PencilSpec.Impl.Stub\nimport PencilSpec.Algorithm.BadAlgo\n' >> "$case_dir/PencilSpec.lean"
+write_mod "$case_dir" Impl/Stub $'import PencilSpec.Algorithm.ArrayLayout\nnamespace PencilSpec.Impl.Stub\nend PencilSpec.Impl.Stub'
+write_mod "$case_dir" Algorithm/BadAlgo $'import PencilSpec.Impl.Stub\nnamespace PencilSpec.Algorithm.BadAlgo\nend PencilSpec.Algorithm.BadAlgo'
 expect_rejected algorithm_to_impl "$case_dir" 'transitive reverse layer dependency:' \
   'PencilSpec.Algorithm.BadAlgo -> PencilSpec.Impl.Stub'
 
-# 4. Transitive reverse dependency: Spec -> Algorithm -> Impl.
 case_dir=$(new_case via_intermediary)
-mkdir -p "$case_dir/PencilSpec/Impl"
-printf 'import PencilSpec.Algorithm.ArrayLayout\nnamespace PencilSpec.Impl.Stub\nend PencilSpec.Impl.Stub\n' > "$case_dir/PencilSpec/Impl/Stub.lean"
-printf 'import PencilSpec.Impl.Stub\nnamespace PencilSpec.Algorithm.Bridge\nend PencilSpec.Algorithm.Bridge\n' > "$case_dir/PencilSpec/Algorithm/Bridge.lean"
-printf 'import PencilSpec.Algorithm.Bridge\nnamespace PencilSpec.Spec.Bridge\nend PencilSpec.Spec.Bridge\n' > "$case_dir/PencilSpec/Spec/Bridge.lean"
-printf '\nimport PencilSpec.Spec.Bridge\n' >> "$case_dir/PencilSpec.lean"
+write_mod "$case_dir" Impl/Stub $'import PencilSpec.Algorithm.ArrayLayout\nnamespace PencilSpec.Impl.Stub\nend PencilSpec.Impl.Stub' 0
+write_mod "$case_dir" Algorithm/Bridge $'import PencilSpec.Impl.Stub\nnamespace PencilSpec.Algorithm.Bridge\nend PencilSpec.Algorithm.Bridge' 0
+write_mod "$case_dir" Spec/Bridge $'import PencilSpec.Algorithm.Bridge\nnamespace PencilSpec.Spec.Bridge\nend PencilSpec.Spec.Bridge'
 expect_rejected via_intermediary "$case_dir" 'transitive Spec-to-Impl dependency:' \
   'PencilSpec.Spec.Bridge -> PencilSpec.Algorithm.Bridge -> PencilSpec.Impl.Stub'
 
-# 5. Unimported orphan module.
-reject_module orphan Impl/Orphan.lean '' \
-  'PencilSpec/Impl/Orphan.lean is not imported by PencilSpec.lean' <<'LEAN'
-namespace PencilSpec.Impl.Orphan
-end PencilSpec.Impl.Orphan
-LEAN
+# 5-8. Orphan, out-of-layer path, wrong namespace, and comment-only namespace.
+reject_mod orphan Impl/Orphan 0 'PencilSpec/Impl/Orphan.lean is not imported by PencilSpec.lean' '' \
+  $'namespace PencilSpec.Impl.Orphan\nend PencilSpec.Impl.Orphan'
+reject_mod out_of_layer Outside/Bad 0 'out-of-layer module path:' '' \
+  $'namespace PencilSpec.Outside.Bad\nend PencilSpec.Outside.Bad'
+reject_mod wrong_namespace Spec/BadNs 0 'out-of-layer namespace:' '' \
+  $'namespace PencilSpec\nend PencilSpec'
+reject_mod comment_only_namespace Impl/CommentNs 1 'out-of-layer namespace:' '' \
+  $'/-\nnamespace PencilSpec.Impl.CommentNs\n-/\ndef Rogue.x : Nat := 0'
 
-# 6. Out-of-layer directory.
-reject_module out_of_layer Outside/Bad.lean '' 'out-of-layer module path:' <<'LEAN'
-namespace PencilSpec.Outside.Bad
-end PencilSpec.Outside.Bad
-LEAN
+# 9-21. Out-of-namespace declarations, sorry/guard_msgs/metaprogramming checks, and forged aux lemmas.
+reject_outside_ns out_of_namespace_decl Impl/EscapedDecl 'Rogue.escaped' '' '' 'def Rogue.escaped : Nat := 0'
+reject_ns anonymous_example_sorry Impl/AnonSorry "forbidden 'sorry' or 'admit'" '' '' 'example : False := sorry'
+reject_outside_ns underscore_outside_namespace Impl/UnderscoreEscape 'Rogue._escaped' '' '' 'def Rogue._escaped : Nat := 0'
+reject_outside_ns fake_imported_eq_def Impl/FakeEqDef 'PencilSpec.Spec.Fft.injected.eq_def' \
+  'import PencilSpec.Spec.Fft' '' 'def PencilSpec.Spec.Fft.injected.eq_def : Nat := 0'
+reject_ns interpolated_sorry Impl/InterpSorry "forbidden 'sorry' or 'admit'" '' '' 'example : String := s!"{(sorry : Nat)}"'
 
-# 7. Wrong namespace.
-reject_module wrong_namespace Spec/BadNs.lean '' 'out-of-layer namespace:' <<'LEAN'
-namespace PencilSpec
-end PencilSpec
-LEAN
-
-# 8. Namespace only inside a comment must not pass.
-reject_module comment_only_namespace Impl/CommentNs.lean PencilSpec.Impl.CommentNs \
-  'out-of-layer namespace:' <<'LEAN'
-/-
-namespace PencilSpec.Impl.CommentNs
--/
-def Rogue.x : Nat := 0
-LEAN
-
-# 9. Declaration outside module namespace after closing valid namespace must be rejected by CoreM.
-reject_module out_of_namespace_decl Impl/EscapedDecl.lean PencilSpec.Impl.EscapedDecl \
-  'declaration outside module namespace in PencilSpec.Impl.EscapedDecl:' 'Rogue.escaped' <<'LEAN'
-namespace PencilSpec.Impl.EscapedDecl
-end PencilSpec.Impl.EscapedDecl
-def Rogue.escaped : Nat := 0
-LEAN
-
-# 10. Anonymous `example : False := sorry` must be rejected.
-reject_module anonymous_example_sorry Impl/AnonSorry.lean PencilSpec.Impl.AnonSorry \
-  "forbidden 'sorry' or 'admit'" <<'LEAN'
-namespace PencilSpec.Impl.AnonSorry
-example : False := sorry
-end PencilSpec.Impl.AnonSorry
-LEAN
-
-# 11. Underscore-prefixed declaration outside module namespace (`Rogue._escaped`) must be rejected.
-reject_module underscore_outside_namespace Impl/UnderscoreEscape.lean PencilSpec.Impl.UnderscoreEscape \
-  'declaration outside module namespace in PencilSpec.Impl.UnderscoreEscape:' 'Rogue._escaped' <<'LEAN'
-namespace PencilSpec.Impl.UnderscoreEscape
-end PencilSpec.Impl.UnderscoreEscape
-def Rogue._escaped : Nat := 0
-LEAN
-
-# 12. Forged `.eq_def` under an imported namespace (`PencilSpec.Spec.Fft.injected.eq_def`) must be rejected.
-reject_module fake_imported_eq_def Impl/FakeEqDef.lean PencilSpec.Impl.FakeEqDef \
-  'declaration outside module namespace in PencilSpec.Impl.FakeEqDef:' 'PencilSpec.Spec.Fft.injected.eq_def' <<'LEAN'
-import PencilSpec.Spec.Fft
-namespace PencilSpec.Impl.FakeEqDef
-end PencilSpec.Impl.FakeEqDef
-def PencilSpec.Spec.Fft.injected.eq_def : Nat := 0
-LEAN
-
-# 13. Anonymous `sorry` inside an interpolated string `s!"..."` must be rejected.
-reject_module interpolated_sorry Impl/InterpSorry.lean PencilSpec.Impl.InterpSorry \
-  "forbidden 'sorry' or 'admit'" <<'LEAN'
-namespace PencilSpec.Impl.InterpSorry
-example : String := s!"{(sorry : Nat)}"
-end PencilSpec.Impl.InterpSorry
-LEAN
-
-# 14. Build-warning backtick-sorry check catches anonymous `example` even without audit_layers.py.
 case_dir=$(new_case build_warning_sorry)
-mkdir -p "$case_dir/PencilSpec/Impl"
-printf 'namespace PencilSpec.Impl.WarnSorry\nexample : False := sorry\nend PencilSpec.Impl.WarnSorry\n' > "$case_dir/PencilSpec/Impl/WarnSorry.lean"
-printf '\nimport PencilSpec.Impl.WarnSorry\n' >> "$case_dir/PencilSpec.lean"
+write_mod "$case_dir" Impl/WarnSorry $'namespace PencilSpec.Impl.WarnSorry\nexample : False := sorry\nend PencilSpec.Impl.WarnSorry'
 printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' > "$case_dir/audit_layers.py"
 expect_rejected build_warning_sorry "$case_dir" "Lean build reported declaration uses sorry"
 
-# 15. Space-separated `s! "..."` with `'}'` char literal hiding `sorry` must be rejected.
-reject_module spaced_interp_char_sorry Impl/SpacedInterpSorry.lean PencilSpec.Impl.SpacedInterpSorry \
-  "forbidden 'sorry' or 'admit'" <<'LEAN'
-namespace PencilSpec.Impl.SpacedInterpSorry
-example : String := s! "{let _ := '}'; (sorry : Nat)}"
-end PencilSpec.Impl.SpacedInterpSorry
-LEAN
+reject_ns spaced_interp_char_sorry Impl/SpacedInterpSorry "forbidden 'sorry' or 'admit'" '' '' \
+  $'example : String := s! "{let _ := \'}\'; (sorry : Nat)}"'
+reject_ns guard_msgs_forbidden Impl/GuardMsgs "forbidden '#guard_msgs'" '' '' \
+  $'#guard_msgs (drop warning) in\nexample : Nat := 0'
+reject_outside_ns forged_eq_suffix Impl/ForgedEq 'PencilSpec.Spec.Fft.dft.eq_forged' \
+  'import PencilSpec.Spec.Fft' '' 'theorem PencilSpec.Spec.Fft.dft.eq_forged : True := trivial'
+reject_outside_ns forged_else_eq Impl/ForgedElseEq 'PencilSpec.Spec.Fft.dft.else_eq' \
+  'import PencilSpec.Spec.Fft' '' 'theorem PencilSpec.Spec.Fft.dft.else_eq : 0 = 0 := rfl'
+reject_outside_ns forged_congr_eq_with_range Impl/ForgedCongrEq 'PencilSpec.Spec.Fft.dft.congr_eq_987654' \
+  'import PencilSpec.Spec.Fft' '' 'theorem PencilSpec.Spec.Fft.dft.congr_eq_987654 : 0 = 0 := rfl'
+reject_outside_ns forged_sparse_else_eq_with_range Impl/ForgedSparseElseEq 'PencilSpec.Spec.Fft.dft._sparseCasesOn_999.else_eq' \
+  'import PencilSpec.Spec.Fft' '' 'theorem PencilSpec.Spec.Fft.dft._sparseCasesOn_999.else_eq : 0 = 0 := rfl'
+reject_ns comment_between_s_bang_and_quote Impl/CommentSBang "forbidden 'sorry' or 'admit'" '' '' \
+  'example : String := s! /- comment -/ "{(sorry : Nat)}"'
+reject_ns metaprogramming_add_decl Impl/MetaInject 'forbidden metaprogramming declaration hook' '' \
+  'import Lean' 'run_cmd Lean.Elab.Command.liftCoreM (pure ())'
 
-# 16. `#guard_msgs (drop warning)` attempting to silence warnings must be rejected.
-reject_module guard_msgs_forbidden Impl/GuardMsgs.lean PencilSpec.Impl.GuardMsgs \
-  "forbidden '#guard_msgs'" <<'LEAN'
-namespace PencilSpec.Impl.GuardMsgs
-#guard_msgs (drop warning) in
-example : Nat := 0
-end PencilSpec.Impl.GuardMsgs
-LEAN
+# 22-26. Root-level instance and Aeneas Discriminant exception boundaries.
+reject_outside_ns forged_root_instance_impl Impl/ForgedInst '' '' 'inductive Tag where | a' \
+  'instance : Inhabited PencilSpec.Impl.ForgedInst.Tag := ⟨.a⟩'
+reject_outside_ns forged_discriminant_in_algorithm Algorithm/ForgedDiscr '' 'import Aeneas' \
+  $'@[discriminant isize]\ninductive Tag where | a'
 
-# 17. Forged non-numeric `eq_forged` under an existing imported declaration must be rejected.
-reject_module forged_eq_suffix Impl/ForgedEq.lean PencilSpec.Impl.ForgedEq \
-  'declaration outside module namespace in PencilSpec.Impl.ForgedEq:' 'PencilSpec.Spec.Fft.dft.eq_forged' <<'LEAN'
-import PencilSpec.Spec.Fft
-namespace PencilSpec.Impl.ForgedEq
-end PencilSpec.Impl.ForgedEq
-theorem PencilSpec.Spec.Fft.dft.eq_forged : True := trivial
-LEAN
-
-# 18. Handwritten `else_eq` under an existing imported declaration (not under `_sparseCasesOn_<n>`) must be rejected.
-reject_module forged_else_eq Impl/ForgedElseEq.lean PencilSpec.Impl.ForgedElseEq \
-  'declaration outside module namespace in PencilSpec.Impl.ForgedElseEq:' 'PencilSpec.Spec.Fft.dft.else_eq' <<'LEAN'
-import PencilSpec.Spec.Fft
-namespace PencilSpec.Impl.ForgedElseEq
-end PencilSpec.Impl.ForgedElseEq
-theorem PencilSpec.Spec.Fft.dft.else_eq : 0 = 0 := rfl
-LEAN
-
-# 19. Handwritten `congr_eq_<digits>` and `_sparseCasesOn_<digits>.else_eq` have source ranges and must be rejected.
-reject_module forged_congr_eq_with_range Impl/ForgedCongrEq.lean PencilSpec.Impl.ForgedCongrEq \
-  'declaration outside module namespace in PencilSpec.Impl.ForgedCongrEq:' 'PencilSpec.Spec.Fft.dft.congr_eq_987654' <<'LEAN'
-import PencilSpec.Spec.Fft
-namespace PencilSpec.Impl.ForgedCongrEq
-end PencilSpec.Impl.ForgedCongrEq
-theorem PencilSpec.Spec.Fft.dft.congr_eq_987654 : 0 = 0 := rfl
-LEAN
-
-reject_module forged_sparse_else_eq_with_range Impl/ForgedSparseElseEq.lean PencilSpec.Impl.ForgedSparseElseEq \
-  'declaration outside module namespace in PencilSpec.Impl.ForgedSparseElseEq:' 'PencilSpec.Spec.Fft.dft._sparseCasesOn_999.else_eq' <<'LEAN'
-import PencilSpec.Spec.Fft
-namespace PencilSpec.Impl.ForgedSparseElseEq
-end PencilSpec.Impl.ForgedSparseElseEq
-theorem PencilSpec.Spec.Fft.dft._sparseCasesOn_999.else_eq : 0 = 0 := rfl
-LEAN
-
-# 20. Comment between `s!` and `"` hiding `sorry` must be rejected by audit_layers.py.
-reject_module comment_between_s_bang_and_quote Impl/CommentSBang.lean PencilSpec.Impl.CommentSBang \
-  "forbidden 'sorry' or 'admit'" <<'LEAN'
-namespace PencilSpec.Impl.CommentSBang
-example : String := s! /- comment -/ "{(sorry : Nat)}"
-end PencilSpec.Impl.CommentSBang
-LEAN
-
-# 21. Metaprogramming `run_cmd` / `addDecl` attempting to inject a sourceless declaration must be rejected.
-reject_module metaprogramming_add_decl Impl/MetaInject.lean PencilSpec.Impl.MetaInject \
-  "forbidden metaprogramming declaration hook" <<'LEAN'
-import Lean
-namespace PencilSpec.Impl.MetaInject
-run_cmd Lean.Elab.Command.liftCoreM (pure ())
-end PencilSpec.Impl.MetaInject
-LEAN
-
-# 22. Root-level non-Discriminant instance in `Impl/` must be rejected.
-reject_module forged_root_instance_impl Impl/ForgedInst.lean PencilSpec.Impl.ForgedInst \
-  'declaration outside module namespace in PencilSpec.Impl.ForgedInst:' <<'LEAN'
-namespace PencilSpec.Impl.ForgedInst
-inductive Tag where | a
-end PencilSpec.Impl.ForgedInst
-instance : Inhabited PencilSpec.Impl.ForgedInst.Tag := ⟨.a⟩
-LEAN
-
-# 23. Root-level `Aeneas.Std.Discriminant` instance in `Algorithm/` must be rejected.
-reject_module forged_discriminant_in_algorithm Algorithm/ForgedDiscr.lean PencilSpec.Algorithm.ForgedDiscr \
-  'declaration outside module namespace in PencilSpec.Algorithm.ForgedDiscr:' <<'LEAN'
-import Aeneas
-namespace PencilSpec.Algorithm.ForgedDiscr
-@[discriminant isize]
-inductive Tag where | a
-end PencilSpec.Algorithm.ForgedDiscr
-LEAN
-
-# 24. Root-level `Aeneas.Std.Discriminant` instance in `Impl/` targeting another module's type must be rejected.
 case_dir=$(new_case forged_discriminant_other_module)
-mkdir -p "$case_dir/PencilSpec/Impl"
-printf 'namespace PencilSpec.Impl.OtherEnum\ninductive Tag where | a\nend PencilSpec.Impl.OtherEnum\n' > "$case_dir/PencilSpec/Impl/OtherEnum.lean"
-cat > "$case_dir/PencilSpec/Impl/ForgedOtherDiscr.lean" <<'LEAN'
+write_mod "$case_dir" Impl/OtherEnum $'namespace PencilSpec.Impl.OtherEnum\ninductive Tag where | a\nend PencilSpec.Impl.OtherEnum'
+write_mod "$case_dir" Impl/ForgedOtherDiscr <<'LEAN'
 import Aeneas
 import PencilSpec.Impl.OtherEnum
 namespace PencilSpec.Impl.ForgedOtherDiscr
@@ -292,26 +178,17 @@ end PencilSpec.Impl.ForgedOtherDiscr
 instance instForgedOtherDiscr : Aeneas.Std.Discriminant PencilSpec.Impl.OtherEnum.Tag Aeneas.Std.Isize where
   read_discriminant _ := 0#isize
 LEAN
-printf '\nimport PencilSpec.Impl.OtherEnum\nimport PencilSpec.Impl.ForgedOtherDiscr\n' >> "$case_dir/PencilSpec.lean"
 expect_rejected forged_discriminant_other_module "$case_dir" \
   'declaration outside module namespace in PencilSpec.Impl.ForgedOtherDiscr:' 'instForgedOtherDiscr'
 
-# 25. Handwritten root `Aeneas.Std.Discriminant` instance for a LOCAL enum in `Impl/` must be rejected.
-reject_module forged_handwritten_local_discriminant Impl/HandwrittenLocalDiscr.lean PencilSpec.Impl.HandwrittenLocalDiscr \
-  'declaration outside module namespace in PencilSpec.Impl.HandwrittenLocalDiscr:' 'instHandwrittenLocalDiscr' <<'LEAN'
-import Aeneas
-namespace PencilSpec.Impl.HandwrittenLocalDiscr
-inductive Tag where | a
-end PencilSpec.Impl.HandwrittenLocalDiscr
-instance instHandwrittenLocalDiscr : Aeneas.Std.Discriminant PencilSpec.Impl.HandwrittenLocalDiscr.Tag Aeneas.Std.Isize where
-  read_discriminant _ := 0#isize
-LEAN
+reject_outside_ns forged_handwritten_local_discriminant Impl/HandwrittenLocalDiscr 'instHandwrittenLocalDiscr' \
+  'import Aeneas' 'inductive Tag where | a' \
+  $'instance instHandwrittenLocalDiscr : Aeneas.Std.Discriminant PencilSpec.Impl.HandwrittenLocalDiscr.Tag Aeneas.Std.Isize where\n  read_discriminant _ := 0#isize'
 
-# 26. Root `Aeneas.Std.Discriminant` instance in `Impl/Parent.lean` targeting a child module's enum must be rejected.
 case_dir=$(new_case forged_discriminant_child_module)
-mkdir -p "$case_dir/PencilSpec/Impl/DiscrParent"
-printf 'namespace PencilSpec.Impl.DiscrParent.Child\ninductive Tag where | a\nend PencilSpec.Impl.DiscrParent.Child\n' > "$case_dir/PencilSpec/Impl/DiscrParent/Child.lean"
-cat > "$case_dir/PencilSpec/Impl/DiscrParent.lean" <<'LEAN'
+write_mod "$case_dir" Impl/DiscrParent/Child \
+  $'namespace PencilSpec.Impl.DiscrParent.Child\ninductive Tag where | a\nend PencilSpec.Impl.DiscrParent.Child'
+write_mod "$case_dir" Impl/DiscrParent <<'LEAN'
 import Aeneas
 import PencilSpec.Impl.DiscrParent.Child
 namespace PencilSpec.Impl.DiscrParent
@@ -319,12 +196,10 @@ end PencilSpec.Impl.DiscrParent
 instance instForgedChildDiscr : Aeneas.Std.Discriminant PencilSpec.Impl.DiscrParent.Child.Tag Aeneas.Std.Isize where
   read_discriminant _ := 0#isize
 LEAN
-printf '\nimport PencilSpec.Impl.DiscrParent.Child\nimport PencilSpec.Impl.DiscrParent\n' >> "$case_dir/PencilSpec.lean"
 expect_rejected forged_discriminant_child_module "$case_dir" \
   'declaration outside module namespace in PencilSpec.Impl.DiscrParent:' 'instForgedChildDiscr'
 
-# Lean-free mock repository holding the registry, its helper scripts, the
-# Formal Spec workflow and every registered kernel's Rust, Lean and manifest files.
+# Lean-free mock repository holding the registry, helper scripts, workflow, and kernel files.
 new_mock_repo() {
   local repo="$tmp/$1" path rust_rel lean_rel hash_rel
   mkdir -p "$repo/spec/lean" "$repo/.github/workflows"
@@ -337,6 +212,16 @@ new_mock_repo() {
     done
   done < <(python3 -B aeneas_registry.py rows)
   printf '%s' "$repo"
+}
+
+expect_manifest_accepted() {
+  local name=$1 repo=$2 label=$3
+  if ! "$repo/spec/lean/check_aeneas_manifests.sh" >"$tmp/$name.out" 2>&1; then
+    printf '%s:\n' "$label" >&2
+    tail -30 "$tmp/$name.out" >&2
+    exit 1
+  fi
+  printf '%s: accepted\n' "$name"
 }
 
 expect_manifest_rejected() {
@@ -353,17 +238,10 @@ expect_manifest_rejected() {
   printf '%s: rejected (%s)\n' "$name" "$diagnostic"
 }
 
-# The unmutated mock repository must pass, so each rejection below is caused by its mutation.
 mock_repo=$(new_mock_repo clean_manifests)
-if ! "$mock_repo/spec/lean/check_aeneas_manifests.sh" >"$tmp/clean_manifests.out" 2>&1; then
-  printf 'clean mock repository was rejected:\n' >&2
-  tail -30 "$tmp/clean_manifests.out" >&2
-  exit 1
-fi
-printf 'clean_manifests: accepted\n'
+expect_manifest_accepted clean_manifests "$mock_repo" 'clean mock repository was rejected'
 
-# 27. Omitting the Rust entry from `ScalarKernel.sha256` must be rejected by
-# verify_lean.sh's manifest step, with no hash or workflow skip switch.
+# 27. Omitting the Rust entry from `ScalarKernel.sha256` must be rejected by verify_lean.sh Step B.
 mock_repo=$(new_mock_repo omitted_manifest_entry)
 grep 'ScalarKernel\.lean' PencilSpec/Impl/ScalarKernel.sha256 > "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.sha256"
 if (cd "$mock_repo/spec/lean" && SKIP_LAYER_MUTATIONS=1 bash verify_lean.sh) >"$tmp/omitted_manifest_entry.out" 2>&1; then
@@ -377,7 +255,7 @@ if ! grep -F 'Rust/Lean Aeneas extraction manifest mismatch' "$tmp/omitted_manif
 fi
 printf 'omitted_manifest_entry: rejected (Rust/Lean Aeneas extraction manifest mismatch)\n'
 
-# 27a. A tampered manifest digest must be rejected.
+# 27a-27d. Tampered digest, orphan manifest, newline-joined manifest, additional kernel, and banner check.
 mock_repo=$(new_mock_repo tampered_manifest_entry)
 # No `sed -i` in this file: GNU and BSD sed disagree on its argument.
 sed '1s/^[0-9a-f]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' \
@@ -385,21 +263,16 @@ sed '1s/^[0-9a-f]\{64\}/00000000000000000000000000000000000000000000000000000000
 cp "$tmp/ScalarKernel.sha256" "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.sha256"
 expect_manifest_rejected tampered_manifest_entry "$mock_repo" 'Rust/Lean Aeneas extraction manifest mismatch'
 
-# 27b. An `Impl/*.sha256` that no registry row owns must be rejected.
 mock_repo=$(new_mock_repo orphan_manifest)
 cp PencilSpec/Impl/ScalarKernel.sha256 "$mock_repo/spec/lean/PencilSpec/Impl/Orphan.sha256"
-expect_manifest_rejected orphan_manifest "$mock_repo" \
-  'unregistered manifest spec/lean/PencilSpec/Impl/Orphan.sha256'
+expect_manifest_rejected orphan_manifest "$mock_repo" 'unregistered manifest spec/lean/PencilSpec/Impl/Orphan.sha256'
 
-# 27b'. A manifest whose name joins two registered paths with a newline must be rejected.
 mock_repo=$(new_mock_repo newline_joined_manifest)
 joined=spec/lean/PencilSpec/Impl/ScalarKernel.lean$'\n'spec/lean/PencilSpec/Impl/ScalarKernel.sha256
 mkdir -p "$(dirname -- "$mock_repo/$joined")"
 cp PencilSpec/Impl/ScalarKernel.sha256 "$mock_repo/$joined"
 expect_manifest_rejected newline_joined_manifest "$mock_repo" 'unregistered manifest spec/lean/PencilSpec/Impl/ScalarKernel.lean'
 
-# 27c. A second registered kernel passes; deleting its registry row and its
-# `.sha256` together must still be caught through the Aeneas banner.
 mock_repo=$(new_mock_repo second_kernel)
 cp ../../crates/pencil-array/src/scalar_kernel.rs "$mock_repo/crates/pencil-array/src/ghost_kernel.rs"
 cp PencilSpec/Impl/ScalarKernel.lean "$mock_repo/spec/lean/PencilSpec/Impl/GhostKernel.lean"
@@ -410,12 +283,7 @@ awk '{ print } index($0, "- '\''crates/pencil-array/src/scalar_kernel.rs'\''") {
   sub(/- .*/, "- '\''crates/pencil-array/src/ghost_kernel.rs'\''"); print }' \
   "$mock_repo/.github/workflows/formal-spec.yml" > "$tmp/formal-spec.yml"
 cp "$tmp/formal-spec.yml" "$mock_repo/.github/workflows/formal-spec.yml"
-if ! "$mock_repo/spec/lean/check_aeneas_manifests.sh" >"$tmp/second_kernel.out" 2>&1; then
-  printf 'two registered kernels were rejected:\n' >&2
-  tail -30 "$tmp/second_kernel.out" >&2
-  exit 1
-fi
-printf 'second_kernel: accepted\n'
+expect_manifest_accepted second_kernel "$mock_repo" 'two registered kernels were rejected'
 awk 'index($0, "- '\''crates/pencil-array/src/ghost_kernel.rs'\''") == 0 || ++n != 2' \
   "$mock_repo/.github/workflows/formal-spec.yml" > "$tmp/formal-spec.yml"
 cp "$tmp/formal-spec.yml" "$mock_repo/.github/workflows/formal-spec.yml"
@@ -426,7 +294,6 @@ rm "$mock_repo/spec/lean/PencilSpec/Impl/GhostKernel.sha256"
 expect_manifest_rejected deleted_row_and_manifest "$mock_repo" \
   'unregistered Aeneas-generated file spec/lean/PencilSpec/Impl/GhostKernel.lean'
 
-# 27d. A registered file without the Aeneas banner must be rejected even when its manifest matches.
 mock_repo=$(new_mock_repo bannerless_registered)
 sed 1d "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.lean" > "$tmp/ScalarKernel.lean"
 cp "$tmp/ScalarKernel.lean" "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.lean"
@@ -435,8 +302,7 @@ cp "$tmp/ScalarKernel.lean" "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.l
 expect_manifest_rejected bannerless_registered "$mock_repo" \
   'spec/lean/PencilSpec/Impl/ScalarKernel.lean is registered for scalar_kernel but lacks the Aeneas banner'
 
-# 27f. Malformed registries must be rejected by the checker, and by
-# verify_lean.sh's Step A even with SKIP_RUST_HASH_CHECK=1.
+# 27f. Malformed registries must be rejected by both the checker and verify_lean.sh Step A.
 bad_registry() {
   local name=$1 content=$2 diagnostic=$3 repo
   repo=$(new_mock_repo "$name")
@@ -454,27 +320,20 @@ bad_registry registry_empty '' 'registry is empty'
 bad_registry registry_crlf "scalar_kernel\\t$rust\\r\\n" 'CR characters are not allowed'
 bad_registry registry_blank_line "scalar_kernel\\t$rust\\n\\n" 'line 2: expected exactly 2 tab-separated columns, found 1'
 bad_registry registry_one_column 'scalar_kernel\n' 'line 1: expected exactly 2 tab-separated columns, found 1'
-bad_registry registry_three_columns "scalar_kernel\\t$rust\\tScalarKernel\\n" \
-  'line 1: expected exactly 2 tab-separated columns, found 3'
+bad_registry registry_three_columns "scalar_kernel\\t$rust\\tScalarKernel\\n" 'line 1: expected exactly 2 tab-separated columns, found 3'
 bad_registry registry_space_separated "scalar_kernel $rust\\n" 'line 1: expected exactly 2 tab-separated columns, found 1'
 bad_registry registry_bad_crate_name "Scalar_kernel\\t$rust\\n" "crate_name 'Scalar_kernel' does not match"
-bad_registry registry_dotdot "scalar_kernel\\tcrates/pencil-array/../pencil-array/src/scalar_kernel.rs\\n" \
-  'is not a canonical crates/.../*.rs path'
+bad_registry registry_dotdot "scalar_kernel\\tcrates/pencil-array/../pencil-array/src/scalar_kernel.rs\\n" 'is not a canonical crates/.../*.rs path'
 bad_registry registry_absolute "scalar_kernel\\t/$rust\\n" 'is not a canonical crates/.../*.rs path'
 bad_registry registry_outside_crates 'scalar_kernel\tspec/lean/scalar_kernel.rs\n' 'is not a canonical crates/.../*.rs path'
-bad_registry registry_not_rust 'scalar_kernel\tcrates/pencil-array/src/scalar_kernel.lean\n' \
-  'is not a canonical crates/.../*.rs path'
-bad_registry registry_duplicate_crate_name "scalar_kernel\\t$rust\\nscalar_kernel\\tcrates/pencil-array/src/other.rs\\n" \
-  "line 2: duplicate crate_name 'scalar_kernel'"
-bad_registry registry_duplicate_rust_rel "scalar_kernel\\t$rust\\nother_kernel\\t$rust\\n" \
-  "line 2: duplicate rust_rel '$rust'"
-bad_registry registry_duplicate_lean_module "scalar_kernel\\t$rust\\nscalar__kernel\\tcrates/pencil-array/src/other.rs\\n" \
-  "line 2: duplicate lean_module 'ScalarKernel'"
+bad_registry registry_not_rust 'scalar_kernel\tcrates/pencil-array/src/scalar_kernel.lean\n' 'is not a canonical crates/.../*.rs path'
+bad_registry registry_duplicate_crate_name "scalar_kernel\\t$rust\\nscalar_kernel\\tcrates/pencil-array/src/other.rs\\n" "line 2: duplicate crate_name 'scalar_kernel'"
+bad_registry registry_duplicate_rust_rel "scalar_kernel\\t$rust\\nother_kernel\\t$rust\\n" "line 2: duplicate rust_rel '$rust'"
+bad_registry registry_duplicate_lean_module "scalar_kernel\\t$rust\\nscalar__kernel\\tcrates/pencil-array/src/other.rs\\n" "line 2: duplicate lean_module 'ScalarKernel'"
 
-# 28. Command macro in a non-extracted `Impl/` module emitting a local enum and
-# a `Discriminant` instance under `PencilSpec.Spec.Fft` with identical ranges must be rejected.
-reject_module forged_macro_discriminant_in_impl Impl/MacroForgedDiscr.lean PencilSpec.Impl.MacroForgedDiscr \
-  'declaration outside module namespace in PencilSpec.Impl.MacroForgedDiscr:' 'PencilSpec.Spec.Fft.forgedDiscrInst' <<'LEAN'
+# 28-30. Macro discriminant forgery, inherited AENEAS_EXTRACTED_MODULES override, and unimported registered kernel.
+case_dir=$(new_case forged_macro_discriminant_in_impl)
+write_mod "$case_dir" Impl/MacroForgedDiscr <<'LEAN'
 import Aeneas
 import PencilSpec.Spec.Fft
 namespace PencilSpec.Impl.MacroForgedDiscr
@@ -486,33 +345,22 @@ local macro "emit_forged_discr" t:ident i:ident : command => `(
 )
 emit_forged_discr PencilSpec.Impl.MacroForgedDiscr.LocalTag PencilSpec.Spec.Fft.forgedDiscrInst
 LEAN
+expect_rejected forged_macro_discriminant_in_impl "$case_dir" \
+  'declaration outside module namespace in PencilSpec.Impl.MacroForgedDiscr:' 'PencilSpec.Spec.Fft.forgedDiscrInst'
 
-# 29. An inherited AENEAS_EXTRACTED_MODULES naming an unregistered module must
-# not extend the discriminant exception; Step A overwrites it from the registry.
 export AENEAS_EXTRACTED_MODULES=$'PencilSpec.Impl.ScalarKernel\nPencilSpec.Impl.ForgedEnv'
-reject_module forged_extracted_modules_env Impl/ForgedEnv.lean PencilSpec.Impl.ForgedEnv \
-  'declaration outside module namespace in PencilSpec.Impl.ForgedEnv:' <<'LEAN'
-import Aeneas
-namespace PencilSpec.Impl.ForgedEnv
-@[discriminant isize]
-inductive Tag where | a
-end PencilSpec.Impl.ForgedEnv
-LEAN
+reject_outside_ns forged_extracted_modules_env Impl/ForgedEnv '' 'import Aeneas' \
+  $'@[discriminant isize]\ninductive Tag where | a'
 unset AENEAS_EXTRACTED_MODULES
 
-# 30. A registered Aeneas module that PencilSpec.lean does not import must be rejected.
 case_dir=$(new_case unimported_registered_kernel)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/UnimportedKernel.lean" <<'LEAN'
-namespace PencilSpec.Impl.UnimportedKernel
-end PencilSpec.Impl.UnimportedKernel
-LEAN
+write_mod "$case_dir" Impl/UnimportedKernel \
+  $'namespace PencilSpec.Impl.UnimportedKernel\nend PencilSpec.Impl.UnimportedKernel' 0
 printf 'unimported_kernel\tcrates/pencil-array/src/unimported_kernel.rs\n' >> "$case_dir/aeneas_kernels.tsv"
 expect_rejected unimported_registered_kernel "$case_dir" \
   'registered Aeneas module PencilSpec.Impl.UnimportedKernel is not reachable from PencilSpec.lean'
 
-# These edits preserve the layer graph. The independent theorem statements
-# must reject both a missing witness and a stronger liveness premise.
+# 31-33. Protocol statement mutations preserving the layer graph.
 protocol_case() {
   local dir
   dir=$(new_case "$1")
@@ -529,11 +377,9 @@ PY
 }
 
 protocol_case missing_witness Algorithm/P2pOverlap/Witnesses \
-  'theorem p2p_ok :' 'theorem dropped_ok :' \
-  'ProtocolClaims.lean:' 'Witnesses.p2p_ok'
+  'theorem p2p_ok :' 'theorem dropped_ok :' 'ProtocolClaims.lean:' 'Witnesses.p2p_ok'
 protocol_case extra_premise Algorithm/P2pOverlap/Progress \
-  'theorem eventually_done' 'theorem eventually_done (_extra : False)' \
-  'ProtocolClaims.lean:' 'Application type mismatch'
+  'theorem eventually_done' 'theorem eventually_done (_extra : False)' 'ProtocolClaims.lean:' 'Application type mismatch'
 protocol_case immediate_progress Spec/Protocol \
   '∀ i, ∃ j ≥ i, ¬ p.Enabled (x j) ∨ p.Moves (x j) (x (j+1))' \
   '∀ i, p.Enabled (x i) → p.Moves (x i) (x (i+1))' \
