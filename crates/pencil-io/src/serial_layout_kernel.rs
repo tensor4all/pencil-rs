@@ -14,18 +14,13 @@ pub fn validate_serial_rank(
     global_rank: usize,
     extra_rank: usize,
 ) -> Result<(), SerialLayoutKernelError> {
-    if global_rank == 0 {
-        return Err(SerialLayoutKernelError::InvalidRank);
-    }
-    match global_rank.checked_add(extra_rank) {
-        Some(rank) => {
-            if rank <= SERIAL_MAX_RANK {
-                Ok(())
-            } else {
-                Err(SerialLayoutKernelError::InvalidRank)
-            }
-        }
-        None => Err(SerialLayoutKernelError::InvalidRank),
+    if global_rank != 0
+        && global_rank <= SERIAL_MAX_RANK
+        && extra_rank <= SERIAL_MAX_RANK - global_rank
+    {
+        Ok(())
+    } else {
+        Err(SerialLayoutKernelError::InvalidRank)
     }
 }
 

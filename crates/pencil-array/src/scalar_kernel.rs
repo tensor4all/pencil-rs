@@ -8,7 +8,6 @@ pub enum PartitionKernelError {
 pub enum AffineKernelError {
     InvalidExtent,
     InvalidSign,
-    SizeOverflow,
 }
 
 /// Computes the half-open floor-rule range `(start, end)` owned by `coordinate` when
@@ -56,22 +55,15 @@ pub fn affine_coordinate_axis(
     if extent == 0 {
         return Err(AffineKernelError::InvalidExtent);
     }
-    let extent_i128 = extent as i128;
-    let destination_i128 = destination as i128;
+    let (e, d) = (extent as i128, destination as i128);
     let signed = if sign == 1 {
-        destination_i128
+        d
     } else if sign == -1 {
-        -destination_i128
+        -d
     } else {
         return Err(AffineKernelError::InvalidSign);
     };
-    let reduced_offset = rem_euclid_pos(offset, extent_i128)?;
-    let translated = match signed.checked_add(reduced_offset) {
-        Some(value) => value,
-        None => return Err(AffineKernelError::SizeOverflow),
-    };
-    let source = rem_euclid_pos(translated, extent_i128)?;
-    Ok(source as usize)
+    Ok(rem_euclid_pos(signed + rem_euclid_pos(offset, e)?, e)? as usize)
 }
 
 /// Finds the unique partition coordinate in `0..parts` whose floor-rule range contains `index`,

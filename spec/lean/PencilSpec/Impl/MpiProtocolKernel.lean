@@ -67,7 +67,7 @@ structure NamedRecordHeader where
   body_len : Std.Usize
 
 /-- [mpi_protocol_kernel::GlobalPayloadKind]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 48:0-52:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 47:0-51:1
     Visibility: public -/
 @[discriminant isize]
 inductive GlobalPayloadKind where
@@ -75,31 +75,8 @@ inductive GlobalPayloadKind where
 | Read : GlobalPayloadKind
 | Named : GlobalPayloadKind
 
-/-- [mpi_protocol_kernel::{impl core::clone::Clone for mpi_protocol_kernel::GlobalPayloadKind}::clone]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 47:9-47:14
-    Visibility: public -/
-def GlobalPayloadKind.Insts.CoreCloneClone.clone
-  (self : GlobalPayloadKind) : Result GlobalPayloadKind := do
-  ok self
-
-/-- Trait implementation: [mpi_protocol_kernel::{impl core::clone::Clone for mpi_protocol_kernel::GlobalPayloadKind}]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 47:9-47:14 -/
-@[reducible]
-def GlobalPayloadKind.Insts.CoreCloneClone : core.clone.Clone GlobalPayloadKind
-  := {
-  clone := GlobalPayloadKind.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [mpi_protocol_kernel::{impl core::marker::Copy for mpi_protocol_kernel::GlobalPayloadKind}]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 47:16-47:20 -/
-@[reducible]
-def GlobalPayloadKind.Insts.CoreMarkerCopy : core.marker.Copy GlobalPayloadKind
-  := {
-  cloneInst := GlobalPayloadKind.Insts.CoreCloneClone
-}
-
 /-- [mpi_protocol_kernel::NamedRecordScalar]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 55:0-58:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 54:0-57:1
     Visibility: public -/
 @[discriminant isize]
 inductive NamedRecordScalar where
@@ -107,67 +84,67 @@ inductive NamedRecordScalar where
 | Retired : NamedRecordScalar
 
 /-- [mpi_protocol_kernel::NamedRecordCheck]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 61:0-64:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 60:0-63:1
     Visibility: public -/
 structure NamedRecordCheck where
   payload_bytes : Std.Usize
   scalar : NamedRecordScalar
 
 /-- [mpi_protocol_kernel::V1_MAGIC]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 66:0-66:43
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 65:0-65:43
     Visibility: public -/
 @[global_simps, irreducible]
 def V1_MAGIC : Array Std.U8 8#usize :=
   Array.make 8#usize [ 80#u8, 69#u8, 78#u8, 67#u8, 73#u8, 76#u8, 73#u8, 79#u8 ]
 
 /-- [mpi_protocol_kernel::NAMED_MAGIC]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 67:0-67:42 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 66:0-66:42 -/
 @[global_simps, irreducible]
 def NAMED_MAGIC : Array Std.U8 8#usize :=
   Array.make 8#usize [ 80#u8, 73#u8, 79#u8, 78#u8, 65#u8, 77#u8, 48#u8, 52#u8 ]
 
 /-- [mpi_protocol_kernel::RECORD_MAGIC]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 68:0-68:47
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 67:0-67:47
     Visibility: public -/
 @[global_simps, irreducible]
 def RECORD_MAGIC : Array Std.U8 8#usize :=
   Array.make 8#usize [ 80#u8, 73#u8, 79#u8, 82#u8, 69#u8, 67#u8, 48#u8, 52#u8 ]
 
 /-- [mpi_protocol_kernel::FORMAT_VERSION]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 69:0-69:30 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 68:0-68:30 -/
 @[global_simps, irreducible] def FORMAT_VERSION : Std.U64 := 4#u64
 
 /-- [mpi_protocol_kernel::V1_PREFIX_BYTES]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 70:0-70:36
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 69:0-69:36
     Visibility: public -/
 @[global_simps, irreducible] def V1_PREFIX_BYTES : Std.U64 := 96#u64
 
 /-- [mpi_protocol_kernel::NAMED_CONTAINER_BYTES]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 71:0-71:42
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 70:0-70:42
     Visibility: public -/
 @[global_simps, irreducible] def NAMED_CONTAINER_BYTES : Std.U64 := 32#u64
 
 /-- [mpi_protocol_kernel::NAMED_RECORD_HEADER_BYTES]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 72:0-72:46
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 71:0-71:46
     Visibility: public -/
 @[global_simps, irreducible] def NAMED_RECORD_HEADER_BYTES : Std.U64 := 72#u64
 
 /-- [mpi_protocol_kernel::MAX_HEADER_BYTES]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 73:0-73:42 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 72:0-72:42 -/
 @[global_simps, irreducible]
 def MAX_HEADER_BYTES : Result Std.U64 := 1024#u64 * 1024#u64
 
 /-- [mpi_protocol_kernel::MAX_NAME]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 74:0-74:31
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 73:0-73:31
     Visibility: public -/
 @[global_simps, irreducible] def MAX_NAME : Std.U64 := 1024#u64
 
 /-- [mpi_protocol_kernel::MAX_PROTOCOL_RANK]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 75:0-75:38 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 74:0-74:38 -/
 @[global_simps, irreducible] def MAX_PROTOCOL_RANK : Std.Usize := 1024#usize
 
 /-- [mpi_protocol_kernel::le_word]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 79:0-91:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 78:0-90:1 -/
 def le_word (bytes : Slice Std.U8) (offset : Std.Usize) : Result Std.U64 := do
   let i ← offset + 7#usize
   let last ← Slice.index_usize bytes i
@@ -188,7 +165,7 @@ def le_word (bytes : Slice Std.U8) (offset : Std.Usize) : Result Std.U64 := do
     (Array.make 8#usize [ i1, i3, i5, i7, i9, i11, i13, last ]))
 
 /-- [mpi_protocol_kernel::put_word]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 95:0-105:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 94:0-104:1 -/
 def put_word
   (bytes : Slice Std.U8) (offset : Std.Usize) (value : Std.U64) :
   Result (Slice Std.U8)
@@ -219,7 +196,7 @@ def put_word
   Slice.update bytes7 i14 i13
 
 /-- [mpi_protocol_kernel::word_fits]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 107:0-109:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 106:0-108:1 -/
 def word_fits (bytes : Slice Std.U8) (offset : Std.Usize) : Result Bool := do
   let i := Slice.len bytes
   if offset <= i
@@ -229,7 +206,7 @@ def word_fits (bytes : Slice Std.U8) (offset : Std.Usize) : Result Bool := do
   else ok false
 
 /-- [mpi_protocol_kernel::read_u64_le]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 111:0-116:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 110:0-115:1
     Visibility: public -/
 def read_u64_le
   (bytes : Slice Std.U8) (offset : Std.Usize) : Result (Option Std.U64) := do
@@ -240,7 +217,7 @@ def read_u64_le
   else ok none
 
 /-- [mpi_protocol_kernel::write_u64_le]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 119:0-129:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 118:0-128:1
     Visibility: public -/
 def write_u64_le
   (bytes : Slice Std.U8) (offset : Std.Usize) (value : Std.U64) :
@@ -254,7 +231,7 @@ def write_u64_le
   else ok (core.result.Result.Err MpiProtocolKernelError.OutOfBounds, bytes)
 
 /-- [mpi_protocol_kernel::encode_named_report]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 131:0-139:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 130:0-138:1
     Visibility: public -/
 def encode_named_report
   (fields : Array Std.U64 5#usize) : Result (Array Std.U8 40#usize) := do
@@ -281,7 +258,7 @@ def encode_named_report
   ok (to_slice_mut_back4 s9)
 
 /-- [mpi_protocol_kernel::decode_named_report]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 141:0-149:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 140:0-148:1
     Visibility: public -/
 def decode_named_report
   (report : Array Std.U8 40#usize) : Result (Array Std.U64 5#usize) := do
@@ -298,7 +275,7 @@ def decode_named_report
   ok (Array.make 5#usize [ i, i1, i2, i3, i4 ])
 
 /-- [mpi_protocol_kernel::named_container_header]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 152:0-158:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 151:0-157:1
     Visibility: public -/
 def named_container_header : Result (Array Std.U8 32#usize) := do
   let header := Array.repeat 32#usize 0#u8
@@ -314,7 +291,7 @@ def named_container_header : Result (Array Std.U8 32#usize) := do
   ok (to_slice_mut_back2 s5)
 
 /-- [mpi_protocol_kernel::valid_named_container_header]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 160:0-165:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 159:0-164:1
     Visibility: public -/
 def valid_named_container_header
   (header : Array Std.U8 32#usize) : Result Bool := do
@@ -339,7 +316,7 @@ def valid_named_container_header
   else ok false
 
 /-- [mpi_protocol_kernel::check_v1_magic_and_version]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 167:0-175:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 166:0-174:1
     Visibility: public -/
 def check_v1_magic_and_version
   («prefix» : Array Std.U8 96#usize) :
@@ -358,7 +335,7 @@ def check_v1_magic_and_version
     else ok (core.result.Result.Ok ())
 
 /-- [mpi_protocol_kernel::read_v1_commit_word]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 177:0-179:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 176:0-178:1
     Visibility: public -/
 def read_v1_commit_word
   («prefix» : Array Std.U8 96#usize) : Result Std.U64 := do
@@ -366,7 +343,7 @@ def read_v1_commit_word
   le_word s 24#usize
 
 /-- [mpi_protocol_kernel::read_v1_prefix_fields]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 181:0-192:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 180:0-191:1
     Visibility: public -/
 def read_v1_prefix_fields
   («prefix» : Array Std.U8 96#usize) : Result V1PrefixFields := do
@@ -399,7 +376,7 @@ def read_v1_prefix_fields
     }
 
 /-- [mpi_protocol_kernel::check_v1_reserved]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 194:0-196:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 193:0-195:1
     Visibility: public -/
 def check_v1_reserved («prefix» : Array Std.U8 96#usize) : Result Bool := do
   let s ← lift (Array.to_slice «prefix»)
@@ -407,7 +384,7 @@ def check_v1_reserved («prefix» : Array Std.U8 96#usize) : Result Bool := do
   ok (i = 0#u64)
 
 /-- [mpi_protocol_kernel::v1_ranks_valid]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 198:0-209:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 197:0-208:1
     Visibility: public -/
 def v1_ranks_valid
   (n : Std.U64) (extra_rank : Std.U64) (grid_rank : Std.U64) (catalog : Bool) :
@@ -428,7 +405,7 @@ def v1_ranks_valid
       else ok (((i <= max) && (grid_rank <= max)) && (grid_rank <= n))
 
 /-- [mpi_protocol_kernel::v1_expected_header_len]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 212:0-237:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 211:0-236:1
     Visibility: public -/
 def v1_expected_header_len
   (n : Std.U64) (extra_rank : Std.U64) (grid_rank : Std.U64) :
@@ -465,7 +442,7 @@ def v1_expected_header_len
           | some bytes1 => ok (core.result.Result.Ok bytes1)
 
 /-- [mpi_protocol_kernel::v1_declared_header_len]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 243:0-254:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 242:0-253:1
     Visibility: public -/
 def v1_declared_header_len
   (declared : Std.U64) (file_size : Std.U64) :
@@ -492,7 +469,7 @@ def v1_declared_header_len
           ok (core.result.Result.Ok i2)
 
 /-- [mpi_protocol_kernel::check_payload_tail]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 257:0-262:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 256:0-261:1
     Visibility: public -/
 def check_payload_tail
   (payload_offset : Std.U64) (payload_bytes : Std.U64) (file_size : Std.U64) :
@@ -504,7 +481,7 @@ def check_payload_tail
   | some «end» => ok («end» = file_size)
 
 /-- [mpi_protocol_kernel::checked_local_byte_count]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 264:0-279:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 263:0-278:1
     Visibility: public -/
 def checked_local_byte_count
   (elements : Std.Usize) (width : Std.Usize) (limit : Std.Usize) :
@@ -519,7 +496,7 @@ def checked_local_byte_count
     else ok (core.result.Result.Ok bytes)
 
 /-- [mpi_protocol_kernel::mpi_subarray_rank]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 282:0-294:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 281:0-293:1
     Visibility: public -/
 def mpi_subarray_rank
   (spatial_rank : Std.Usize) (extra_rank : Std.Usize) :
@@ -535,7 +512,7 @@ def mpi_subarray_rank
          ok (core.result.Result.Ok i)
 
 /-- [mpi_protocol_kernel::checked_mpi_c_int]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 296:0-301:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 295:0-300:1
     Visibility: public -/
 def checked_mpi_c_int
   (value : Std.Usize) :
@@ -548,7 +525,7 @@ def checked_mpi_c_int
        ok (core.result.Result.Ok i1)
 
 /-- [mpi_protocol_kernel::named_record_layout]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 305:0-318:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 304:0-317:1
     Visibility: public -/
 def named_record_layout
   (spatial : Std.Usize) (extra_rank : Std.Usize) (metadata_len : Std.Usize) :
@@ -574,7 +551,7 @@ def named_record_layout
           else ok (some rank)
 
 /-- [mpi_protocol_kernel::parse_named_record_header]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 324:0-370:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 323:0-369:1
     Visibility: public -/
 def parse_named_record_header
   (rh : Array Std.U8 72#usize) (cursor : Std.Usize) (file_size : Std.Usize) :
@@ -655,7 +632,7 @@ def parse_named_record_header
                             })
 
 /-- [mpi_protocol_kernel::checked_product]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 377:4-385:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 376:4-384:1 -/
 @[rust_loop_body]
 def checked_product_loop.body
   (values : Slice Std.Usize) (product : Std.Usize) (axis : Std.Usize) :
@@ -673,7 +650,7 @@ def checked_product_loop.body
   else ok (done (some product))
 
 /-- [mpi_protocol_kernel::checked_product]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 377:4-385:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 376:4-384:1 -/
 @[rust_loop]
 def checked_product_loop
   (values : Slice Std.Usize) (product : Std.Usize) (axis : Std.Usize) :
@@ -684,7 +661,7 @@ def checked_product_loop
     (product, axis)
 
 /-- [mpi_protocol_kernel::checked_product]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 374:0-385:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 373:0-384:1 -/
 @[reducible]
 def checked_product
   (start : Std.Usize) (values : Slice Std.Usize) :
@@ -693,7 +670,7 @@ def checked_product
   checked_product_loop values start 0#usize
 
 /-- [mpi_protocol_kernel::check_named_record]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 392:0-431:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 391:0-430:1
     Visibility: public -/
 def check_named_record
   (width : Std.Usize) (metadata_len : Std.Usize)
@@ -736,7 +713,7 @@ def check_named_record
     else ok none
 
 /-- [mpi_protocol_kernel::checked_prefix_u64]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-450:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-449:1 -/
 @[rust_loop_body]
 def checked_prefix_u64_loop.body
   (values : Slice Std.Usize) (cap : Std.U64) (product : Std.U64)
@@ -759,7 +736,7 @@ def checked_prefix_u64_loop.body
   else ok (done (some product))
 
 /-- [mpi_protocol_kernel::checked_prefix_u64]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-450:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-449:1 -/
 @[rust_loop]
 def checked_prefix_u64_loop
   (values : Slice Std.Usize) (cap : Std.U64) (product : Std.U64)
@@ -772,7 +749,7 @@ def checked_prefix_u64_loop
     (product, axis)
 
 /-- [mpi_protocol_kernel::checked_prefix_u64]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 436:0-450:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 435:0-449:1 -/
 @[reducible]
 def checked_prefix_u64
   (start : Std.U64) (values : Slice Std.Usize) (cap : Std.U64) :
@@ -781,18 +758,18 @@ def checked_prefix_u64
   checked_prefix_u64_loop values cap start 0#usize
 
 /-- [mpi_protocol_kernel::check_mpi_global_payload]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 456:0-489:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 455:0-484:1
     Visibility: public -/
 def check_mpi_global_payload
   (kind : GlobalPayloadKind) (global : Slice Std.Usize)
   (combined_extra : Slice Std.Usize) (width : Std.Usize) (word_max : Std.U64) :
   Result (core.result.Result Unit MpiProtocolKernelError)
   := do
-  let cap ←
+  let (cap, enforce) ←
     match kind with
-    | GlobalPayloadKind.Write => ok core.num.U64.MAX
-    | GlobalPayloadKind.Read => ok core.num.U64.MAX
-    | GlobalPayloadKind.Named => ok word_max
+    | GlobalPayloadKind.Write => ok (core.num.U64.MAX, true)
+    | GlobalPayloadKind.Read => ok (core.num.U64.MAX, false)
+    | GlobalPayloadKind.Named => ok (word_max, true)
   let o ← checked_prefix_u64 1#u64 global cap
   match o with
   | none =>
@@ -809,8 +786,8 @@ def check_mpi_global_payload
       | none =>
         ok (core.result.Result.Err MpiProtocolKernelError.GlobalPayloadLimit)
       | some bytes =>
-        match kind with
-        | GlobalPayloadKind.Write =>
+        if enforce
+        then
           if elements1 > word_max
           then
             ok (core.result.Result.Err
@@ -821,52 +798,41 @@ def check_mpi_global_payload
               ok (core.result.Result.Err
                 MpiProtocolKernelError.GlobalPayloadLimit)
             else ok (core.result.Result.Ok ())
-        | GlobalPayloadKind.Read => ok (core.result.Result.Ok ())
-        | GlobalPayloadKind.Named =>
-          if elements1 > word_max
-          then
-            ok (core.result.Result.Err
-              MpiProtocolKernelError.GlobalPayloadLimit)
-          else
-            if bytes > word_max
-            then
-              ok (core.result.Result.Err
-                MpiProtocolKernelError.GlobalPayloadLimit)
-            else ok (core.result.Result.Ok ())
+        else ok (core.result.Result.Ok ())
 
 /-- [mpi_protocol_kernel::CHUNKED_MAGIC]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 493:0-493:48
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 488:0-488:48
     Visibility: public -/
 @[global_simps, irreducible]
 def CHUNKED_MAGIC : Array Std.U8 8#usize :=
   Array.make 8#usize [ 80#u8, 78#u8, 67#u8, 72#u8, 85#u8, 78#u8, 75#u8, 52#u8 ]
 
 /-- [mpi_protocol_kernel::CHUNKED_VERSION]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 494:0-494:35
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 489:0-489:35
     Visibility: public -/
 @[global_simps, irreducible] def CHUNKED_VERSION : Std.U64 := 4#u64
 
 /-- [mpi_protocol_kernel::CHUNKED_PREFIX_BYTES]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 495:0-495:43
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 490:0-490:43
     Visibility: public -/
 @[global_simps, irreducible] def CHUNKED_PREFIX_BYTES : Std.Usize := 96#usize
 
 /-- [mpi_protocol_kernel::ChunkedHeaderGeometry]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 498:0-501:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 493:0-496:1
     Visibility: public -/
 structure ChunkedHeaderGeometry where
   header_len : Std.Usize
   «end» : Std.Usize
 
 /-- [mpi_protocol_kernel::RawPayloadBounds]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 504:0-507:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 499:0-502:1
     Visibility: public -/
 structure RawPayloadBounds where
   offset : Std.I64
   «end» : Std.U64
 
 /-- [mpi_protocol_kernel::has_zero_usize]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 511:4-518:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 506:4-513:1 -/
 @[rust_loop_body]
 def has_zero_usize_loop.body
   (values : Slice Std.Usize) (axis : Std.Usize) :
@@ -883,7 +849,7 @@ def has_zero_usize_loop.body
   else ok (done false)
 
 /-- [mpi_protocol_kernel::has_zero_usize]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 511:4-518:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 506:4-513:1 -/
 @[rust_loop]
 def has_zero_usize_loop
   (values : Slice Std.Usize) (axis : Std.Usize) : Result Bool := do
@@ -892,13 +858,13 @@ def has_zero_usize_loop
     axis
 
 /-- [mpi_protocol_kernel::has_zero_usize]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 509:0-518:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 504:0-513:1 -/
 @[reducible]
 def has_zero_usize (values : Slice Std.Usize) : Result Bool := do
   has_zero_usize_loop values 0#usize
 
 /-- [mpi_protocol_kernel::product_zero_first_usize]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 521:0-526:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 516:0-521:1 -/
 def product_zero_first_usize
   (values : Slice Std.Usize) : Result (Option Std.Usize) := do
   let b ← has_zero_usize values
@@ -907,7 +873,7 @@ def product_zero_first_usize
   else checked_product 1#usize values
 
 /-- [mpi_protocol_kernel::axes_distinct_in_range]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 531:4-540:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 526:4-535:1 -/
 @[rust_loop_body]
 def axes_distinct_in_range_loop.body
   (axes : Slice Std.Usize) (n : Std.Usize) (seen : Array Bool 1024#usize)
@@ -934,7 +900,7 @@ def axes_distinct_in_range_loop.body
   else ok (done true)
 
 /-- [mpi_protocol_kernel::axes_distinct_in_range]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 531:4-540:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 526:4-535:1 -/
 @[rust_loop]
 def axes_distinct_in_range_loop
   (axes : Slice Std.Usize) (n : Std.Usize) (seen : Array Bool 1024#usize)
@@ -946,14 +912,14 @@ def axes_distinct_in_range_loop
     (seen, i)
 
 /-- [mpi_protocol_kernel::axes_distinct_in_range]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 528:0-540:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 523:0-535:1 -/
 def axes_distinct_in_range
   (axes : Slice Std.Usize) (n : Std.Usize) : Result Bool := do
   let seen := Array.repeat 1024#usize false
   axes_distinct_in_range_loop axes n seen 0#usize
 
 /-- [mpi_protocol_kernel::reverse_one_chunk]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 546:4-550:5 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 541:4-545:5 -/
 @[rust_loop_body]
 def reverse_one_chunk_loop.body
   (bytes : Slice Std.U8) (low : Std.Usize) (high : Std.Usize) :
@@ -970,7 +936,7 @@ def reverse_one_chunk_loop.body
   else ok (done bytes)
 
 /-- [mpi_protocol_kernel::reverse_one_chunk]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 546:4-550:5 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 541:4-545:5 -/
 @[rust_loop]
 def reverse_one_chunk_loop
   (bytes : Slice Std.U8) (low : Std.Usize) (high : Std.Usize) :
@@ -982,7 +948,7 @@ def reverse_one_chunk_loop
     (bytes, low, high)
 
 /-- [mpi_protocol_kernel::reverse_one_chunk]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 543:0-551:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 538:0-546:1 -/
 def reverse_one_chunk
   (bytes : Slice Std.U8) (start : Std.Usize) (width : Std.Usize) :
   Result (Slice Std.U8)
@@ -991,7 +957,7 @@ def reverse_one_chunk
   reverse_one_chunk_loop bytes start high
 
 /-- [mpi_protocol_kernel::chunked_validate_prefix]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 556:0-575:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 551:0-570:1
     Visibility: public -/
 def chunked_validate_prefix
   («prefix» : Slice Std.U8) (file_size : Std.Usize) :
@@ -1043,7 +1009,7 @@ def chunked_validate_prefix
                 ok (core.result.Result.Ok i8)
 
 /-- [mpi_protocol_kernel::chunked_parse_scalar_header]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 579:0-597:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 574:0-592:1
     Visibility: public -/
 def chunked_parse_scalar_header
   (bytes : Slice Std.U8) (file_size : Std.Usize) :
@@ -1097,7 +1063,7 @@ def chunked_parse_scalar_header
               else ok (core.result.Result.Ok (type_code, width))
 
 /-- [mpi_protocol_kernel::chunked_parse_ranks]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 601:0-613:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 596:0-608:1
     Visibility: public -/
 def chunked_parse_ranks
   (bytes : Slice Std.U8) :
@@ -1133,7 +1099,7 @@ def chunked_parse_ranks
           ok (core.result.Result.Ok (i1, i2, i3))
 
 /-- [mpi_protocol_kernel::chunked_layout_valid]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 617:0-639:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 612:0-634:1 -/
 def chunked_layout_valid
   (global : Slice Std.Usize) (extra : Slice Std.Usize) (grid : Slice Std.Usize)
   (decomp : Slice Std.Usize) (perm : Slice Std.Usize) (ranks : Std.Usize) :
@@ -1187,7 +1153,7 @@ def chunked_layout_valid
                       else ok false
 
 /-- [mpi_protocol_kernel::chunked_header_len]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 646:0-663:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 641:0-658:1 -/
 def chunked_header_len
   (n : Std.Usize) (e : Std.Usize) (m : Std.Usize) (ranks : Std.Usize) :
   Result (Option Std.Usize)
@@ -1218,7 +1184,7 @@ def chunked_header_len
         else ok o2
 
 /-- [mpi_protocol_kernel::chunked_payload_end]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 669:0-699:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 664:0-694:1 -/
 def chunked_payload_end
   (header_len : Std.Usize) (global : Slice Std.Usize) (extra : Slice Std.Usize)
   (width : Std.Usize) :
@@ -1251,7 +1217,7 @@ def chunked_payload_end
             else ok o4
 
 /-- [mpi_protocol_kernel::chunked_header_geometry]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 704:0-724:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 699:0-719:1
     Visibility: public -/
 def chunked_header_geometry
   (global : Slice Std.Usize) (extra : Slice Std.Usize) (grid : Slice Std.Usize)
@@ -1281,7 +1247,7 @@ def chunked_header_geometry
     ok (core.result.Result.Err MpiProtocolKernelError.InvalidChunkedMetadata)
 
 /-- [mpi_protocol_kernel::chunked_rank_step]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 727:0-738:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 722:0-733:1
     Visibility: public -/
 def chunked_rank_step
   (offset : Std.Usize) (count : Std.Usize) (width : Std.Usize) :
@@ -1300,7 +1266,7 @@ def chunked_rank_step
       Std.Usize (core.convert.FromSame MpiProtocolKernelError) residual
 
 /-- [mpi_protocol_kernel::raw_payload_bounds]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 741:0-768:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 736:0-763:1
     Visibility: public -/
 def raw_payload_bounds
   (global_elements : Std.Usize) (extra_elements : Std.Usize)
@@ -1336,7 +1302,7 @@ def raw_payload_bounds
             ok (core.result.Result.Ok { offset := i5, «end» })
 
 /-- [mpi_protocol_kernel::raw_file_size_sufficient]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 770:0-772:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 765:0-767:1
     Visibility: public -/
 def raw_file_size_sufficient
   (file_size : Std.I64) («end» : Std.U64) : Result Bool := do
@@ -1346,7 +1312,7 @@ def raw_file_size_sufficient
   else ok false
 
 /-- [mpi_protocol_kernel::raw_component_width]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 775:0-786:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 770:0-781:1
     Visibility: public -/
 def raw_component_width
   (type_code : Std.U64) (width : Std.Usize) :
@@ -1377,7 +1343,7 @@ def raw_component_width
       else ok (core.result.Result.Ok width)
 
 /-- [mpi_protocol_kernel::reverse4]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 790:0-799:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 785:0-794:1 -/
 def reverse4
   (bytes : Slice Std.U8) (start : Std.Usize) : Result (Slice Std.U8) := do
   let i ← start + 3#usize
@@ -1393,7 +1359,7 @@ def reverse4
   Slice.update bytes3 i2 b1
 
 /-- [mpi_protocol_kernel::reverse8]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 803:0-820:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 798:0-815:1 -/
 def reverse8
   (bytes : Slice Std.U8) (start : Std.Usize) : Result (Slice Std.U8) := do
   let i ← start + 7#usize
@@ -1421,7 +1387,7 @@ def reverse8
   Slice.update bytes7 i6 b1
 
 /-- [mpi_protocol_kernel::reverse_chunks4]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 825:4-828:5 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 820:4-823:5 -/
 @[rust_loop_body]
 def reverse_chunks4_loop.body
   (bytes : Slice Std.U8) (start : Std.Usize) :
@@ -1436,7 +1402,7 @@ def reverse_chunks4_loop.body
   else ok (done bytes)
 
 /-- [mpi_protocol_kernel::reverse_chunks4]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 825:4-828:5 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 820:4-823:5 -/
 @[rust_loop]
 def reverse_chunks4_loop
   (bytes : Slice Std.U8) (start : Std.Usize) : Result (Slice Std.U8) := do
@@ -1445,13 +1411,13 @@ def reverse_chunks4_loop
     (bytes, start)
 
 /-- [mpi_protocol_kernel::reverse_chunks4]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 823:0-829:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 818:0-824:1 -/
 @[reducible]
 def reverse_chunks4 (bytes : Slice Std.U8) : Result (Slice Std.U8) := do
   reverse_chunks4_loop bytes 0#usize
 
 /-- [mpi_protocol_kernel::reverse_chunks8]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 834:4-837:5 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 829:4-832:5 -/
 @[rust_loop_body]
 def reverse_chunks8_loop.body
   (bytes : Slice Std.U8) (start : Std.Usize) :
@@ -1466,7 +1432,7 @@ def reverse_chunks8_loop.body
   else ok (done bytes)
 
 /-- [mpi_protocol_kernel::reverse_chunks8]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 834:4-837:5 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 829:4-832:5 -/
 @[rust_loop]
 def reverse_chunks8_loop
   (bytes : Slice Std.U8) (start : Std.Usize) : Result (Slice Std.U8) := do
@@ -1475,13 +1441,13 @@ def reverse_chunks8_loop
     (bytes, start)
 
 /-- [mpi_protocol_kernel::reverse_chunks8]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 832:0-838:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 827:0-833:1 -/
 @[reducible]
 def reverse_chunks8 (bytes : Slice Std.U8) : Result (Slice Std.U8) := do
   reverse_chunks8_loop bytes 0#usize
 
 /-- [mpi_protocol_kernel::reverse_chunks]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 843:4-846:5 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 838:4-841:5 -/
 @[rust_loop_body]
 def reverse_chunks_loop.body
   (width : Std.Usize) (bytes : Slice Std.U8) (start : Std.Usize) :
@@ -1496,7 +1462,7 @@ def reverse_chunks_loop.body
   else ok (done bytes)
 
 /-- [mpi_protocol_kernel::reverse_chunks]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 843:4-846:5 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 838:4-841:5 -/
 @[rust_loop]
 def reverse_chunks_loop
   (bytes : Slice Std.U8) (width : Std.Usize) (start : Std.Usize) :
@@ -1507,14 +1473,14 @@ def reverse_chunks_loop
     (bytes, start)
 
 /-- [mpi_protocol_kernel::reverse_chunks]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 841:0-847:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 836:0-842:1 -/
 @[reducible]
 def reverse_chunks
   (bytes : Slice Std.U8) (width : Std.Usize) : Result (Slice Std.U8) := do
   reverse_chunks_loop bytes width 0#usize
 
 /-- [mpi_protocol_kernel::swap_component_endianness]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 850:0-869:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 845:0-864:1
     Visibility: public -/
 def swap_component_endianness
   (bytes : Slice Std.U8) (component_width : Std.Usize) :
@@ -1546,65 +1512,65 @@ def swap_component_endianness
         bytes)
 
 /-- [mpi_protocol_kernel::MAX_OPTIONS_DESCRIPTOR_BYTES]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 873:0-873:58
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 868:0-868:58
     Visibility: public -/
 @[global_simps, irreducible]
 def MAX_OPTIONS_DESCRIPTOR_BYTES : Result Std.Usize := 64#usize * 1024#usize
 
 /-- [mpi_protocol_kernel::STATUS_CONTAINER_HEADER]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 875:0-875:43
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 870:0-870:43
     Visibility: public -/
 @[global_simps, irreducible] def STATUS_CONTAINER_HEADER : Std.U64 := 1#u64
 
 /-- [mpi_protocol_kernel::STATUS_CONTAINER_SIZE]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 876:0-876:41
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 871:0-871:41
     Visibility: public -/
 @[global_simps, irreducible] def STATUS_CONTAINER_SIZE : Std.U64 := 2#u64
 
 /-- [mpi_protocol_kernel::STATUS_RECORD_LIMIT]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 877:0-877:39
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 872:0-872:39
     Visibility: public -/
 @[global_simps, irreducible] def STATUS_RECORD_LIMIT : Std.U64 := 3#u64
 
 /-- [mpi_protocol_kernel::STATUS_METADATA_READ]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 878:0-878:40
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 873:0-873:40
     Visibility: public -/
 @[global_simps, irreducible] def STATUS_METADATA_READ : Std.U64 := 4#u64
 
 /-- [mpi_protocol_kernel::STATUS_ALLOCATION]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 879:0-879:37
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 874:0-874:37
     Visibility: public -/
 @[global_simps, irreducible] def STATUS_ALLOCATION : Std.U64 := 5#u64
 
 /-- [mpi_protocol_kernel::STATUS_DIMENSIONS_ALLOCATION]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 880:0-880:48
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 875:0-875:48
     Visibility: public -/
 @[global_simps, irreducible]
 def STATUS_DIMENSIONS_ALLOCATION : Std.U64 := 6#u64
 
 /-- [mpi_protocol_kernel::STATUS_INDEX_ALLOCATION]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 881:0-881:43
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 876:0-876:43
     Visibility: public -/
 @[global_simps, irreducible] def STATUS_INDEX_ALLOCATION : Std.U64 := 7#u64
 
 /-- [mpi_protocol_kernel::STATUS_CATALOG_BYTES]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 882:0-882:40
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 877:0-877:40
     Visibility: public -/
 @[global_simps, irreducible] def STATUS_CATALOG_BYTES : Std.U64 := 8#u64
 
 /-- [mpi_protocol_kernel::STATUS_CATALOG_ENCODING]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 883:0-883:43
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 878:0-878:43
     Visibility: public -/
 @[global_simps, irreducible] def STATUS_CATALOG_ENCODING : Std.U64 := 9#u64
 
 /-- [mpi_protocol_kernel::STATUS_UNSUPPORTED_SCALAR]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 886:0-886:51
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 881:0-881:51
     Visibility: public -/
 @[global_simps, irreducible]
 def STATUS_UNSUPPORTED_SCALAR : Result Std.U64 := 1#u64 <<< 32#i32
 
 /-- [mpi_protocol_kernel::NamedFailureKind]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 889:0-900:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 884:0-895:1
     Visibility: public -/
 @[discriminant isize]
 inductive NamedFailureKind where
@@ -1620,7 +1586,7 @@ inductive NamedFailureKind where
 | CatalogEncoding : NamedFailureKind
 
 /-- [mpi_protocol_kernel::contains_nul_u8]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 904:4-911:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 899:4-906:1 -/
 @[rust_loop_body]
 def contains_nul_u8_loop.body
   (bytes : Slice Std.U8) (i : Std.Usize) :
@@ -1637,7 +1603,7 @@ def contains_nul_u8_loop.body
   else ok (done false)
 
 /-- [mpi_protocol_kernel::contains_nul_u8]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 904:4-911:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 899:4-906:1 -/
 @[rust_loop]
 def contains_nul_u8_loop
   (bytes : Slice Std.U8) (i : Std.Usize) : Result Bool := do
@@ -1646,13 +1612,13 @@ def contains_nul_u8_loop
     i
 
 /-- [mpi_protocol_kernel::contains_nul_u8]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 902:0-911:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 897:0-906:1 -/
 @[reducible]
 def contains_nul_u8 (bytes : Slice Std.U8) : Result Bool := do
   contains_nul_u8_loop bytes 0#usize
 
 /-- [mpi_protocol_kernel::bytes_lex_lt]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-923:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-918:1 -/
 @[rust_loop_body]
 def bytes_lex_lt_loop.body
   (left : Slice Std.U8) (right : Slice Std.U8) (i : Std.Usize) :
@@ -1678,7 +1644,7 @@ def bytes_lex_lt_loop.body
        ok (done (i2 < i3))
 
 /-- [mpi_protocol_kernel::bytes_lex_lt]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-923:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-918:1 -/
 @[rust_loop]
 def bytes_lex_lt_loop
   (left : Slice Std.U8) (right : Slice Std.U8) (i : Std.Usize) :
@@ -1689,14 +1655,14 @@ def bytes_lex_lt_loop
     i
 
 /-- [mpi_protocol_kernel::bytes_lex_lt]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 914:0-923:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 909:0-918:1 -/
 @[reducible]
 def bytes_lex_lt
   (left : Slice Std.U8) (right : Slice Std.U8) : Result Bool := do
   bytes_lex_lt_loop left right 0#usize
 
 /-- [mpi_protocol_kernel::options_descriptor_base_size]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 926:0-941:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 921:0-936:1
     Visibility: public -/
 def options_descriptor_base_size
   (extra_len : Std.Usize) :
@@ -1719,7 +1685,7 @@ def options_descriptor_base_size
         ok (core.result.Result.Err MpiProtocolKernelError.DescriptorSizeLimit)
 
 /-- [mpi_protocol_kernel::options_descriptor_add_hint]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 944:0-967:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 939:0-962:1
     Visibility: public -/
 def options_descriptor_add_hint
   (current : Std.Usize) (key_len : Std.Usize) (val_len : Std.Usize) :
@@ -1748,7 +1714,7 @@ def options_descriptor_add_hint
             MpiProtocolKernelError.DescriptorSizeLimit)
 
 /-- [mpi_protocol_kernel::valid_mpi_hint_bytes]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 971:0-986:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 966:0-981:1
     Visibility: public -/
 def valid_mpi_hint_bytes
   (key : Slice Std.U8) (value : Slice Std.U8) (max_key : Std.Usize)
@@ -1783,7 +1749,7 @@ def valid_mpi_hint_bytes
       else ok false
 
 /-- [mpi_protocol_kernel::valid_named_key_structure]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 989:0-991:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 984:0-986:1
     Visibility: public -/
 def valid_named_key_structure (bytes : Slice Std.U8) : Result Bool := do
   let b ← core.slice.Slice.is_empty bytes
@@ -1798,7 +1764,7 @@ def valid_named_key_structure (bytes : Slice Std.U8) : Result Bool := do
     else ok false
 
 /-- [mpi_protocol_kernel::named_catalog_add_entry_len]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 994:0-1020:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 989:0-1015:1
     Visibility: public -/
 def named_catalog_add_entry_len
   (current : Std.U64) (name_len : Std.Usize) (global_len : Std.Usize)
@@ -1835,7 +1801,7 @@ def named_catalog_add_entry_len
           | some total => ok (core.result.Result.Ok total)
 
 /-- [mpi_protocol_kernel::checked_catalog_len_usize]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1022:0-1027:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1017:0-1022:1
     Visibility: public -/
 def checked_catalog_len_usize
   (total : Std.U64) :
@@ -1849,7 +1815,7 @@ def checked_catalog_len_usize
     ok (core.result.Result.Ok i1)
 
 /-- [mpi_protocol_kernel::valid_named_catalog_report]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1029:0-1043:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1024:0-1038:1
     Visibility: public -/
 def valid_named_catalog_report
   (fields : Array Std.U64 5#usize) (size : Std.Usize) (max_records : Std.Usize)
@@ -1874,7 +1840,7 @@ def valid_named_catalog_report
       NAMED_CONTAINER_BYTES)) && (tail <= s)) && (i1 = s)) && (count <= i2))
 
 /-- [mpi_protocol_kernel::decode_named_failure_status]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1047:0-1065:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1042:0-1060:1
     Visibility: public -/
 def decode_named_failure_status
   (status : Std.U64) : Result (Option NamedFailureKind) := do

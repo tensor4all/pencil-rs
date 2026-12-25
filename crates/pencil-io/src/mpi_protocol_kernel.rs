@@ -44,7 +44,6 @@ pub struct NamedRecordHeader {
 }
 
 /// Which counts one collection payload check holds to `word_max`.
-#[derive(Clone, Copy)]
 pub enum GlobalPayloadKind {
     Write,
     Read,
@@ -460,9 +459,10 @@ pub fn check_mpi_global_payload(
     width: usize,
     word_max: u64,
 ) -> Result<(), MpiProtocolKernelError> {
-    let cap = match kind {
-        GlobalPayloadKind::Named => word_max,
-        GlobalPayloadKind::Write | GlobalPayloadKind::Read => u64::MAX,
+    let (cap, enforce) = match kind {
+        GlobalPayloadKind::Named => (word_max, true),
+        GlobalPayloadKind::Write => (u64::MAX, true),
+        GlobalPayloadKind::Read => (u64::MAX, false),
     };
     let elements = match checked_prefix_u64(1, global, cap) {
         Some(elements) => elements,
@@ -476,15 +476,10 @@ pub fn check_mpi_global_payload(
         Some(bytes) => bytes,
         None => return Err(MpiProtocolKernelError::GlobalPayloadLimit),
     };
-    match kind {
-        GlobalPayloadKind::Read => Ok(()),
-        GlobalPayloadKind::Write | GlobalPayloadKind::Named => {
-            if elements > word_max || bytes > word_max {
-                Err(MpiProtocolKernelError::GlobalPayloadLimit)
-            } else {
-                Ok(())
-            }
-        }
+    if enforce && (elements > word_max || bytes > word_max) {
+        Err(MpiProtocolKernelError::GlobalPayloadLimit)
+    } else {
+        Ok(())
     }
 }
 

@@ -614,22 +614,16 @@ theorem check_mpi_global_payload_refines_spec (kind : GlobalPayloadKind)
         width.val word_max.val) := by
   cases kind <;> unfold check_mpi_global_payload globalPayloadSpec <;> simp only [bind_ok]
   all_goals
-    refine' (prefix_pair global combined_extra _ _ _ _ (fun z => _)).trans _
-    rotate_right
-    · rfl
+    refine' (prefix_pair global combined_extra _ _ _ _ (fun z => _)).trans rfl
     have hchk := U64.checked_mul_bv_spec z (UScalar.cast .U64 width)
     rw [cast_u64_val, u64_max_eq] at hchk
     simp only [lift, bind_ok]
     cases h : z.checked_mul (UScalar.cast .U64 width) with
-    | none =>
-      rw [h] at hchk
-      simp only [hchk, ↓reduceIte]
+    | none => rw [h] at hchk; simp only [hchk, ↓reduceIte]
     | some bytes =>
-      rw [h] at hchk
-      obtain ⟨hle, hb, _⟩ := hchk
+      rw [h] at hchk; obtain ⟨hle, hb, _⟩ := hchk
       generalize z.val * width.val = m at hle hb ⊢
-      dsimp only
-      split_ifs <;> first | rfl | scalar_tac
+      dsimp only; split_ifs <;> first | rfl | scalar_tac
 
 /-- On a 64-bit `usize`, `[2^32, 2^32, 0]` overflows `u64` before its zero, so every kind
 rejects it, while the zero-first count of `FormatKernel.element_count_u64_two` is `0`. -/

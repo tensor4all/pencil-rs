@@ -34,25 +34,25 @@ inductive SerialLayoutKernelError where
 | SerialPayloadBytes : SerialLayoutKernelError
 
 /-- [serial_layout_kernel::validate_serial_rank]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 13:0-30:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 13:0-25:1
     Visibility: public -/
 def validate_serial_rank
   (global_rank : Std.Usize) (extra_rank : Std.Usize) :
   Result (core.result.Result Unit SerialLayoutKernelError)
   := do
-  if global_rank = 0#usize
-  then ok (core.result.Result.Err SerialLayoutKernelError.InvalidRank)
-  else
-    let o ← lift (Usize.checked_add global_rank extra_rank)
-    match o with
-    | none => ok (core.result.Result.Err SerialLayoutKernelError.InvalidRank)
-    | some rank =>
-      if rank <= SERIAL_MAX_RANK
+  if global_rank != 0#usize
+  then
+    if global_rank <= SERIAL_MAX_RANK
+    then
+      let i ← SERIAL_MAX_RANK - global_rank
+      if extra_rank <= i
       then ok (core.result.Result.Ok ())
       else ok (core.result.Result.Err SerialLayoutKernelError.InvalidRank)
+    else ok (core.result.Result.Err SerialLayoutKernelError.InvalidRank)
+  else ok (core.result.Result.Err SerialLayoutKernelError.InvalidRank)
 
 /-- [serial_layout_kernel::checked_combined_elements]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 32:0-39:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 27:0-34:1
     Visibility: public -/
 def checked_combined_elements
   (global_elements : Std.Usize) (extra_elements : Std.Usize) :
@@ -62,7 +62,7 @@ def checked_combined_elements
   core.option.Option.ok_or o SerialLayoutKernelError.GlobalElementLimit
 
 /-- [serial_layout_kernel::validate_serial_payload_bytes]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 42:0-60:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 37:0-55:1
     Visibility: public -/
 def validate_serial_payload_bytes
   (elements : Std.Usize) (len : Std.Usize) (width : Std.Usize) :

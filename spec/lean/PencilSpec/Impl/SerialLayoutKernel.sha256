@@ -1,2 +1,2 @@
-a5259bfc5c557b9ed61bac61a50f5ca94ab9da8f1df0953ebe281375a51d21ae  crates/pencil-io/src/serial_layout_kernel.rs
-2060527721c47449e7c0f09f634f4f211aa88fe2212b004ff50de042e344b5a1  spec/lean/PencilSpec/Impl/SerialLayoutKernel.lean
+71a3372d1de273457849ce86c5972e924c83e8d253d97b7c9ffaf59bb1cc9467  crates/pencil-io/src/serial_layout_kernel.rs
+c07f5f5ae76af44ea460721eac9e8f3ae025b7a1aa772c1b71405cafbbe97094  spec/lean/PencilSpec/Impl/SerialLayoutKernel.lean

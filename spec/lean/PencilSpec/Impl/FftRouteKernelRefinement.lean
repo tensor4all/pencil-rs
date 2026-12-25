@@ -37,75 +37,38 @@ private lemma platform : ∃ B : Int, Isize.max = B - 1 ∧ Isize.min = -B ∧
   | inl h => rw [h]; exact ⟨2 ^ 31, by norm_num⟩
   | inr h => rw [h]; exact ⟨2 ^ 63, by norm_num⟩
 
-private lemma isize_checked_add_ok (x y : Std.Isize)
-    (h : Isize.min ≤ x.val + y.val ∧ x.val + y.val ≤ Isize.max) :
-    ∃ z, Isize.checked_add x y = some z ∧ z.val = x.val + y.val := by
-  have hs := Isize.checked_add_bv_spec x y
-  simp only [Isize.checked_add] at *
-  split at hs
-  · next z hz => exact ⟨z, hz, hs.2.2.1⟩
-  · exact absurd h hs
-
 theorem resolve_axis_refines_spec (rank : Std.Usize) (axis : Std.Isize) :
     ∃ r, resolve_axis rank axis = ok r ∧
       r.map (·.val) = if Isize.max < rank.val ∧ axis.val < 0 then none
         else (PencilSpec.Spec.FftApi.resolveAxis rank.val axis.val).map (·.val) := by
-  obtain ⟨B, hImax, hImin, hUmax, hIb, hUb, hB⟩ := platform
+  obtain ⟨B, hImax, hImin, _, hIb, hUb, _⟩ := platform
   have hmax := hcast_isize_max
-  have hab := axis.hBounds
-  have hrb := rank.hBounds
-  rw [hIb] at hab
-  apply wp_spec_to_exists
-  have hrb' : (rank.val : Int) < 2 * B := by rw [← hUb]; exact_mod_cast hrb
-  unfold resolve_axis
+  have hab := axis.hBounds; rw [hIb] at hab
+  apply wp_spec_to_exists; unfold resolve_axis PencilSpec.Spec.FftApi.resolveAxis
   by_cases hneg : axis.val < 0
-  · have h0 : axis < 0#isize := by rw [IScalar.lt_equiv]; simpa using hneg
-    simp only [h0, ↓reduceIte, lift, bind_ok]
+  · simp only [show (axis < 0#isize) ↔ True by rw [IScalar.lt_equiv]; simpa using hneg, hneg,
+      ↓reduceIte, lift, bind_ok, and_true]
     by_cases hbig : Isize.max < rank.val
-    · have : rank > IScalar.hcast .Usize core.num.Isize.MAX := by
-        rw [gt_iff_lt, UScalar.lt_equiv]; omega
-      simp only [this, ↓reduceIte, hbig, hneg, and_self, WP.spec_ok, Option.map_none]
-    · have : ¬ rank > IScalar.hcast .Usize core.num.Isize.MAX := by
-        rw [gt_iff_lt, UScalar.lt_equiv]; omega
-      have hc := hcast_usize_isize rank (by omega)
-      obtain ⟨z, hz, hzv⟩ := isize_checked_add_ok (UScalar.hcast .Isize rank) axis
-        (by rw [hc]; constructor <;> omega)
-      rw [hc] at hzv
-      simp only [this, ↓reduceIte, hz, hbig, false_and, PencilSpec.Spec.FftApi.resolveAxis, hneg]
-      by_cases hzn : z.val < 0
-      · have : z < 0#isize := by rw [IScalar.lt_equiv]; simpa using hzn
-        simp only [this, ↓reduceIte, WP.spec_ok]
-        split <;> simp_all
-        omega
-      · have : ¬ z < 0#isize := by rw [IScalar.lt_equiv]; simpa using hzn
-        have hzc := hcast_isize_usize z (by omega)
-        by_cases hge : (rank.val : Int) ≤ z.val
-        · have : IScalar.hcast .Usize z ≥ rank := by
-            rw [ge_iff_le, UScalar.le_equiv]; omega
-          simp only [↓reduceIte, WP.spec_ok, *]
-          split <;> simp_all
-          omega
-        · have : ¬ IScalar.hcast .Usize z ≥ rank := by
-            rw [ge_iff_le, UScalar.le_equiv]; omega
-          simp only [↓reduceIte, WP.spec_ok, *]
-          split
-          · simp only [Option.map_some, Option.some.injEq]; omega
-          · omega
-  · have h0 : ¬ axis < 0#isize := by rw [IScalar.lt_equiv]; simpa using hneg
-    have hc := hcast_isize_usize axis (by omega)
-    simp only [h0, ↓reduceIte, lift, bind_ok, hneg, and_false,
-      PencilSpec.Spec.FftApi.resolveAxis]
+    · simp [show ¬ (rank <= IScalar.hcast .Usize core.num.Isize.MAX) by rw [UScalar.le_equiv]; omega, hbig]
+    · have hc := hcast_usize_isize rank (by omega)
+      simp only [show rank <= IScalar.hcast .Usize core.num.Isize.MAX by rw [UScalar.le_equiv]; omega,
+        hbig, ↓reduceIte]
+      wp_bind (Isize.add_spec (x := UScalar.hcast .Isize rank) (y := axis) (by rw [hc]; omega) (by rw [hc]; omega)) => z hz
+      rw [hc] at hz
+      by_cases hzn : 0 ≤ z.val
+      · have hzc := hcast_isize_usize z hzn
+        simp only [show z >= 0#isize by rw [ge_iff_le, IScalar.le_equiv]; simpa using hzn, ↓reduceIte, WP.spec_ok]
+        split <;> [ (simp only [Option.map_some, Option.some.injEq]; omega) ; omega ]
+      · simp only [show ¬ (z >= 0#isize) by rw [ge_iff_le, IScalar.le_equiv]; simpa using hzn, ↓reduceIte, WP.spec_ok]
+        split <;> [ omega ; rfl ]
+  · have hc := hcast_isize_usize axis (by omega)
+    simp only [show ¬ (axis < 0#isize) by rw [IScalar.lt_equiv]; simpa using hneg, hneg,
+      ↓reduceIte, lift, bind_ok, and_false]
     by_cases hlt : axis.val < rank.val
-    · have : IScalar.hcast .Usize axis < rank := by rw [UScalar.lt_equiv]; omega
-      simp only [this, ↓reduceIte, WP.spec_ok]
-      split
-      · simp only [Option.map_some, Option.some.injEq]; omega
-      · omega
-    · have : ¬ IScalar.hcast .Usize axis < rank := by rw [UScalar.lt_equiv]; omega
-      simp only [this, ↓reduceIte, WP.spec_ok]
-      split
-      · omega
-      · rfl
+    · simp only [show IScalar.hcast .Usize axis < rank by rw [UScalar.lt_equiv]; omega, ↓reduceIte, WP.spec_ok]
+      split <;> [ (simp only [Option.map_some, Option.some.injEq]; omega) ; omega ]
+    · simp only [show ¬ (IScalar.hcast .Usize axis < rank) by rw [UScalar.lt_equiv]; omega, ↓reduceIte, WP.spec_ok]
+      split <;> [ omega ; rfl ]
 
 /-! ## `half_spectrum_len`, `operation_word` -/
 
