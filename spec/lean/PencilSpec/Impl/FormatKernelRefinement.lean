@@ -34,89 +34,42 @@ open PencilSpec.Spec.IoPersistence
 open PencilSpec.Algorithm.ArrayLayout PencilSpec.Algorithm.IoFormat
 open PencilSpec.Impl.ScalarCodeKernel PencilSpec.Impl.FormatKernel
   PencilSpec.Impl.IndexDecodeKernel
-open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists lift_wp usize_max_pos u64_max_pos
-  usize_val_le_max u64_val_le_max usize_val_le_u64_max usize_eq_zero_iff u64_eq_zero_iff
-  prod_take_le_of_no_zero list_take_set)
+open PencilSpec.Impl.RefinementCommon
 
 /-! ## Zero scans -/
 
-private lemma contains_zero_spec (dims : Slice Std.Usize) :
-    contains_zero dims ⦃ b => b = decide (0 ∈ dims.val.map (·.val)) ⦄ := by
-  unfold contains_zero contains_zero_loop
-  apply loop.spec_decr_nat (measure := fun a : Std.Usize => dims.length - a.val)
-    (inv := fun a => a.val ≤ dims.length ∧ ∀ y ∈ dims.val.take a.val, y.val ≠ 0)
-  · rintro a ⟨ha, hpre⟩
-    unfold contains_zero_loop.body
-    by_cases hlt : a.val < dims.length
-    · have hlt' : a < Slice.len dims := by simpa using hlt
-      simp only [hlt', ↓reduceIte]
-      apply WP.spec_bind (Slice.index_usize_spec dims a hlt)
-      intro x hx
+private lemma take_nonzero_step {α : Type} {f : α → ℕ} {s : List α} {k : ℕ} {x : α}
+    (hk : k < s.length) (hpre : ∀ y ∈ s.take k, f y ≠ 0) (hx : x = s[k]) (hz : f x ≠ 0) :
+    ∀ y ∈ s.take (k + 1), f y ≠ 0 := by
+  rw [List.take_add_one, List.getElem?_eq_getElem hk]
+  intro y hy; rcases List.mem_append.1 hy with hy | hy
+  · exact hpre y hy
+  · simp only [Option.toList_some, List.mem_singleton] at hy; exact hy ▸ hx ▸ hz
+
+local macro "prove_contains_zero" fn:ident lp:ident bd:ident ziff:ident s:ident : tactic =>
+  `(tactic| (
+    wp_slice_loop $fn $lp body $bd
+      measure (fun a : Std.Usize => ($s).length - a.val)
+      inv (fun a => a.val ≤ ($s).length ∧ ∀ y ∈ ($s).val.take a.val, y.val ≠ 0)
+      as a ⟨ha, hpre⟩ if hlt | hge
+    · wp_idx $s a as x hx
       by_cases hz : x.val = 0
-      · simp only [(usize_eq_zero_iff x).2 hz, ↓reduceIte, WP.spec_ok]
-        symm
-        simp only [decide_eq_true_eq, List.mem_map]
-        exact ⟨x, hx ▸ List.getElem_mem hlt, hz⟩
-      · simp only [mt (usize_eq_zero_iff x).1 hz, ↓reduceIte]
-        apply WP.spec_bind (Usize.add_spec (x := a) (y := 1#usize)
-          (by have h1 := Slice.length_ineq dims; have h2 : a.val < dims.val.length := hlt; simp; omega))
-        intro a1 ha1
-        simp only [WP.spec_ok]
-        have ha1' : a1.val = a.val + 1 := by simpa using ha1
-        refine ⟨⟨by omega, ?_⟩, by omega⟩
-        rw [ha1', List.take_add_one, List.getElem?_eq_getElem hlt]
-        intro y hy
-        rcases List.mem_append.1 hy with hy | hy
-        · exact hpre y hy
-        · simp only [Option.toList_some, List.mem_singleton] at hy
-          exact hy ▸ hx ▸ hz
-    · have hge : ¬ a < Slice.len dims := by simpa using hlt
-      simp only [hge, ↓reduceIte, WP.spec_ok]
-      have hall : dims.val.take a.val = dims.val := List.take_of_length_le (by simp at *; omega)
-      rw [hall] at hpre
-      symm
-      simp only [decide_eq_false_iff_not, List.mem_map, not_exists, not_and]
-      exact fun y hy h => hpre y hy h
-  · exact ⟨by simp, by simp⟩
+      · simp only [($ziff x).2 hz, ↓reduceIte, WP.spec_ok]
+        exact (decide_eq_true (List.mem_map.2 ⟨x, hx ▸ List.getElem_mem hlt, hz⟩)).symm
+      · simp only [mt ($ziff x).1 hz, ↓reduceIte]
+        wp_step_i $s a as a1 ha1'
+        wp_ok ⟨⟨by omega, ha1' ▸ take_nonzero_step hlt hpre hx hz⟩, by omega⟩
+    · rw [slice_take_eq_self $s hge] at hpre
+      wp_ok (decide_eq_false fun h => by obtain ⟨y, hy, hy0⟩ := List.mem_map.1 h; exact hpre y hy hy0).symm))
+
+lemma contains_zero_spec (dims : Slice Std.Usize) :
+    contains_zero dims ⦃ b => b = decide (0 ∈ dims.val.map (·.val)) ⦄ := by
+  prove_contains_zero contains_zero contains_zero_loop contains_zero_loop.body usize_eq_zero_iff dims
 
 private lemma contains_zero_u64_spec (values : Slice Std.U64) :
     contains_zero_u64 values ⦃ b => b = decide (0 ∈ values.val.map (·.val)) ⦄ := by
-  unfold contains_zero_u64 contains_zero_u64_loop
-  apply loop.spec_decr_nat (measure := fun a : Std.Usize => values.length - a.val)
-    (inv := fun a => a.val ≤ values.length ∧ ∀ y ∈ values.val.take a.val, y.val ≠ 0)
-  · rintro a ⟨ha, hpre⟩
-    unfold contains_zero_u64_loop.body
-    by_cases hlt : a.val < values.length
-    · have hlt' : a < Slice.len values := by simpa using hlt
-      simp only [hlt', ↓reduceIte]
-      apply WP.spec_bind (Slice.index_usize_spec values a hlt)
-      intro x hx
-      by_cases hz : x.val = 0
-      · simp only [(u64_eq_zero_iff x).2 hz, ↓reduceIte, WP.spec_ok]
-        symm
-        simp only [decide_eq_true_eq, List.mem_map]
-        exact ⟨x, hx ▸ List.getElem_mem hlt, hz⟩
-      · simp only [mt (u64_eq_zero_iff x).1 hz, ↓reduceIte]
-        apply WP.spec_bind (Usize.add_spec (x := a) (y := 1#usize)
-          (by have h1 := Slice.length_ineq values; have h2 : a.val < values.val.length := hlt; simp; omega))
-        intro a1 ha1
-        simp only [WP.spec_ok]
-        have ha1' : a1.val = a.val + 1 := by simpa using ha1
-        refine ⟨⟨by omega, ?_⟩, by omega⟩
-        rw [ha1', List.take_add_one, List.getElem?_eq_getElem hlt]
-        intro y hy
-        rcases List.mem_append.1 hy with hy | hy
-        · exact hpre y hy
-        · simp only [Option.toList_some, List.mem_singleton] at hy
-          exact hy ▸ hx ▸ hz
-    · have hge : ¬ a < Slice.len values := by simpa using hlt
-      simp only [hge, ↓reduceIte, WP.spec_ok]
-      have hall : values.val.take a.val = values.val := List.take_of_length_le (by simp at *; omega)
-      rw [hall] at hpre
-      symm
-      simp only [decide_eq_false_iff_not, List.mem_map, not_exists, not_and]
-      exact fun y hy h => hpre y hy h
-  · exact ⟨by simp, by simp⟩
+  prove_contains_zero contains_zero_u64 contains_zero_u64_loop contains_zero_u64_loop.body
+    u64_eq_zero_iff values
 
 /-! ## Checked products -/
 
@@ -132,47 +85,21 @@ private lemma element_count_loop_spec (dims : Slice Std.Usize)
     element_count_loop dims product axis ⦃ r =>
       okVal r = if (dims.val.map (·.val)).prod ≤ Usize.max
         then some (dims.val.map (·.val)).prod else none ⦄ := by
-  unfold element_count_loop
-  apply loop.spec_decr_nat (measure := fun st : Std.Usize × Std.Usize => dims.length - st.2.val)
-    (inv := fun st => st.2.val ≤ dims.length ∧
+  wp_slice_loop' element_count_loop body element_count_loop.body
+    measure (fun st : Std.Usize × Std.Usize => dims.length - st.2.val)
+    inv (fun st => st.2.val ≤ dims.length ∧
       st.1.val = ((dims.val.map (·.val)).take st.2.val).prod)
-  · rintro ⟨p, a⟩ ⟨ha, hp⟩
-    dsimp only at ha hp ⊢
-    unfold element_count_loop.body
-    by_cases hlt : a.val < dims.length
-    · have hlt' : a < Slice.len dims := by simpa using hlt
-      simp only [hlt', ↓reduceIte]
-      apply WP.spec_bind (Slice.index_usize_spec dims a hlt)
-      intro x hx
-      apply WP.spec_bind (lift_wp _)
-      intro o ho
-      have hchk := Usize.checked_mul_bv_spec p x
-      rw [ho] at hchk
-      have hlen : a.val < (dims.val.map (·.val)).length := by simpa using hlt
-      have htake : ((dims.val.map (·.val)).take (a.val + 1)).prod = p.val * x.val := by
-        rw [List.prod_take_succ _ _ hlen, hp, List.getElem_map, hx]
-      cases o with
-      | none =>
-        simp only [WP.spec_ok, okVal]
-        have hover : Usize.max < (dims.val.map (·.val)).prod :=
-          lt_of_lt_of_le hchk (htake ▸ prod_take_le_of_no_zero _ hnz (a.val + 1))
-        simp [not_le.2 hover]
-      | some next =>
-        obtain ⟨_, hnext, _⟩ := hchk
-        apply WP.spec_bind (Usize.add_spec (x := a) (y := 1#usize)
-          (by have h1 := Slice.length_ineq dims; have h2 : a.val < dims.val.length := hlt
-              simp; omega))
-        intro a1 ha1
-        simp only [WP.spec_ok]
-        have ha1' : a1.val = a.val + 1 := by simpa using ha1
-        exact ⟨⟨by omega, by rw [ha1', htake, hnext]⟩, by omega⟩
-    · have hge : ¬ a < Slice.len dims := by simpa using hlt
-      simp only [hge, ↓reduceIte, WP.spec_ok, okVal]
-      have hall : (dims.val.map (·.val)).take a.val = dims.val.map (·.val) :=
-        List.take_of_length_le (by simp at *; omega)
-      rw [hall] at hp
-      have hle : (dims.val.map (·.val)).prod ≤ Usize.max := hp ▸ usize_val_le_max p
-      simp [hle, hp]
+    as ⟨p, a⟩ ⟨ha, hp⟩ if hlt | hge
+  · wp_idx dims a as x hx
+    have htake : ((dims.val.map (·.val)).take (a.val + 1)).prod = p.val * x.val := by
+      rw [List.prod_take_succ _ _ (by simpa using hlt), hp, List.getElem_map, hx]
+    wp_checked_mul hchk | next hnext
+    · have hover := lt_of_lt_of_le hchk (htake ▸ prod_take_le_of_no_zero _ hnz (a.val + 1))
+      wp_ok (by simp [okVal, not_le.2 hover])
+    · wp_step_i dims a as a1 ha1'
+      wp_ok ⟨⟨by omega, by rw [ha1', htake, hnext]⟩, by omega⟩
+  · rw [slice_map_take_eq_self dims _ hge] at hp
+    wp_ok (by simp [okVal, hp ▸ usize_val_le_max p, hp])
   · exact ⟨hax, hprod⟩
 
 theorem element_count_spec (dims : Slice Std.Usize) :
@@ -181,8 +108,7 @@ theorem element_count_spec (dims : Slice Std.Usize) :
   unfold ZeroFirstCheckedProductSpec at hspec
   rw [hspec]
   unfold element_count
-  apply WP.spec_bind (contains_zero_spec dims)
-  intro b hb
+  wp_bind (contains_zero_spec dims) => b hb
   by_cases hz : 0 ∈ dims.val.map (·.val)
   · simp [hb, hz, WP.spec_ok, okVal]
   · simp only [hb, hz, decide_false, Bool.false_eq_true, ↓reduceIte]
@@ -193,49 +119,22 @@ private lemma checked_product_u64_spec (values : Slice Std.U64)
     checked_product_u64 start values ⦃ r =>
       r.map (·.val) = if start.val * (values.val.map (·.val)).prod ≤ U64.max
         then some (start.val * (values.val.map (·.val)).prod) else none ⦄ := by
-  unfold checked_product_u64 checked_product_u64_loop
-  apply loop.spec_decr_nat (measure := fun st : Std.U64 × Std.Usize => values.length - st.2.val)
-    (inv := fun st => st.2.val ≤ values.length ∧
+  wp_slice_loop checked_product_u64 checked_product_u64_loop body checked_product_u64_loop.body
+    measure (fun st : Std.U64 × Std.Usize => values.length - st.2.val)
+    inv (fun st => st.2.val ≤ values.length ∧
       st.1.val = start.val * ((values.val.map (·.val)).take st.2.val).prod)
-  · rintro ⟨p, a⟩ ⟨ha, hp⟩
-    dsimp only at ha hp ⊢
-    unfold checked_product_u64_loop.body
-    by_cases hlt : a.val < values.length
-    · have hlt' : a < Slice.len values := by simpa using hlt
-      simp only [hlt', ↓reduceIte]
-      apply WP.spec_bind (Slice.index_usize_spec values a hlt)
-      intro x hx
-      apply WP.spec_bind (lift_wp _)
-      intro o ho
-      have hchk := U64.checked_mul_bv_spec p x
-      rw [ho] at hchk
-      have hlen : a.val < (values.val.map (·.val)).length := by simpa using hlt
-      have htake : start.val * ((values.val.map (·.val)).take (a.val + 1)).prod = p.val * x.val := by
-        rw [List.prod_take_succ _ _ hlen, hp, List.getElem_map, hx, mul_assoc]
-      cases o with
-      | none =>
-        simp only [WP.spec_ok, Option.map_none]
-        have hover : U64.max < start.val * (values.val.map (·.val)).prod :=
-          lt_of_lt_of_le hchk
-            (htake ▸ Nat.mul_le_mul_left _ (prod_take_le_of_no_zero _ hnz (a.val + 1)))
-        simp [not_le.2 hover]
-      | some next =>
-        obtain ⟨_, hnext, _⟩ := hchk
-        apply WP.spec_bind (Usize.add_spec (x := a) (y := 1#usize)
-          (by have h1 := Slice.length_ineq values; have h2 : a.val < values.val.length := hlt
-              simp; omega))
-        intro a1 ha1
-        simp only [WP.spec_ok]
-        have ha1' : a1.val = a.val + 1 := by simpa using ha1
-        exact ⟨⟨by omega, by rw [ha1', htake, hnext]⟩, by omega⟩
-    · have hge : ¬ a < Slice.len values := by simpa using hlt
-      simp only [hge, ↓reduceIte, WP.spec_ok, Option.map_some]
-      have hall : (values.val.map (·.val)).take a.val = values.val.map (·.val) :=
-        List.take_of_length_le (by simp at *; omega)
-      rw [hall] at hp
-      have hle : start.val * (values.val.map (·.val)).prod ≤ U64.max := hp ▸ u64_val_le_max p
-      simp [hle, hp]
-  · exact ⟨by simp, by simp⟩
+    as ⟨p, a⟩ ⟨ha, hp⟩ if hlt | hge
+  · wp_idx values a as x hx
+    have htake : start.val * ((values.val.map (·.val)).take (a.val + 1)).prod = p.val * x.val := by
+      rw [List.prod_take_succ _ _ (by simpa using hlt), hp, List.getElem_map, hx, mul_assoc]
+    wp_u64_checked_mul hchk | next hnext _hle
+    · have hover := lt_of_lt_of_le hchk
+        (htake ▸ Nat.mul_le_mul_left _ (prod_take_le_of_no_zero _ hnz (a.val + 1)))
+      wp_ok (by simp [not_le.2 hover])
+    · wp_step_i values a as a1 ha1'
+      wp_ok ⟨⟨by omega, by rw [ha1', htake, hnext]⟩, by omega⟩
+  · rw [slice_map_take_eq_self values _ hge] at hp
+    wp_ok (by simp [hp ▸ u64_val_le_max p, hp])
 
 theorem element_count_u64_two_spec (first second : Slice Std.U64) :
     element_count_u64_two first second ⦃ r =>
@@ -244,24 +143,21 @@ theorem element_count_u64_two_spec (first second : Slice Std.U64) :
   unfold ZeroFirstCheckedProductSpec at hspec
   rw [hspec, List.map_append, List.prod_append]
   unfold element_count_u64_two
-  apply WP.spec_bind (contains_zero_u64_spec first)
-  intro b1 hb1
+  wp_bind (contains_zero_u64_spec first) => b1 hb1
   by_cases hz1 : 0 ∈ first.val.map (·.val)
   · simp [hb1, hz1, WP.spec_ok]
   simp only [hb1, hz1, decide_false, Bool.false_eq_true, ↓reduceIte]
-  apply WP.spec_bind (contains_zero_u64_spec second)
-  intro b2 hb2
+  wp_bind (contains_zero_u64_spec second) => b2 hb2
   by_cases hz2 : 0 ∈ second.val.map (·.val)
   · simp [hb2, hz2, WP.spec_ok]
   simp only [hb2, hz1, hz2, decide_false, Bool.false_eq_true, ↓reduceIte, List.mem_append,
     or_self]
-  apply WP.spec_bind (checked_product_u64_spec first hz1 1#u64)
-  intro o ho
+  wp_bind (checked_product_u64_spec first hz1 1#u64) => o ho
   have hpos2 : 0 < (second.val.map (·.val)).prod :=
     List.prod_pos (fun a ha => Nat.pos_of_ne_zero fun h => hz2 (h ▸ ha))
   cases o with
   | none =>
-    simp only [WP.spec_ok]
+    wp_ok
     have hover : ¬ (first.val.map (·.val)).prod ≤ U64.max := by
       intro h; simp [h] at ho
     have : ¬ (first.val.map (·.val)).prod * (second.val.map (·.val)).prod ≤ U64.max :=
@@ -278,17 +174,14 @@ theorem valid_shape_spec (values : Slice Std.U64) :
     valid_shape values ⦃ b => (b = true ↔ values.val ≠ [] ∧
       ∃ n, ZeroFirstCheckedProductSpec U64.max (values.val.map (·.val)) (some n)) ⦄ := by
   unfold valid_shape
-  apply WP.spec_bind (core.slice.Slice.is_empty_spec values)
-  intro e he'
+  wp_bind (core.slice.Slice.is_empty_spec values) => e he'
   by_cases he : values.val = []
   · simp [he', he, WP.spec_ok]
   · have hl : ¬ values.length = 0 := by simpa using he
     simp only [he', hl, ↓reduceIte]
-    apply WP.spec_bind (lift_wp _)
-    intro s hs
-    apply WP.spec_bind (element_count_u64_two_spec values s)
-    intro o ho
-    simp only [WP.spec_ok]
+    wp_bind (lift_wp _) => s hs
+    wp_bind (element_count_u64_two_spec values s) => o ho
+    wp_ok
     have hs' : s.val = [] := by rw [← hs]; rfl
     rw [hs', List.append_nil] at ho
     have hsp := elementCountImpl_refines_spec u64_max_pos (values.val.map (·.val))
@@ -378,87 +271,52 @@ private lemma is_permutation_loop_spec (values : Slice Std.U64) (n : Std.Usize)
     (hn : n.val ≤ 1024) :
     is_permutation_loop values n (Array.repeat 1024#usize false) 0#usize ⦃ b =>
       (b = true ↔ (values.val.map (·.val)).Nodup ∧ ∀ x ∈ values.val.map (·.val), x < n.val) ⦄ := by
-  unfold is_permutation_loop
-  apply loop.spec_decr_nat
-    (measure := fun st : Array Bool 1024#usize × Std.Usize => values.length - st.2.val)
-    (inv := fun st => st.2.val ≤ values.length ∧
+  wp_slice_loop' is_permutation_loop body is_permutation_loop.body
+    measure (fun st : Array Bool 1024#usize × Std.Usize => values.length - st.2.val)
+    inv (fun st => st.2.val ≤ values.length ∧
       ((values.val.map (·.val)).take st.2.val).Nodup ∧
       (∀ x ∈ (values.val.map (·.val)).take st.2.val, x < n.val) ∧
       st.1.val = (List.range 1024).map
         (fun j => decide (j ∈ (values.val.map (·.val)).take st.2.val)))
-  · rintro ⟨seen, a⟩ ⟨ha, hnd, hlt_n, hseen⟩
-    dsimp only at ha hnd hlt_n hseen ⊢
-    unfold is_permutation_loop.body
-    by_cases hlt : a.val < values.length
-    · have hlt' : a < Slice.len values := by simpa using hlt
-      simp only [hlt', ↓reduceIte]
-      apply WP.spec_bind (Slice.index_usize_spec values a hlt)
-      intro x hx
-      apply WP.spec_bind (UScalar.cast_inBounds_spec .U64 n
-        (by have := usize_val_le_u64_max n; simpa [U64.max, UScalar.max, U64.numBits] using this))
-      intro i2 hi2
-      have hlenV : a.val < (values.val.map (·.val)).length := by simpa using hlt
-      have hVa : (values.val.map (·.val))[a.val] = x.val := by
-        rw [List.getElem_map, hx]
-      have hxV : x.val ∈ values.val.map (·.val) := hVa ▸ List.getElem_mem hlenV
-      have htake : (values.val.map (·.val)).take (a.val + 1) =
-          (values.val.map (·.val)).take a.val ++ [x.val] := by
-        rw [List.take_add_one, List.getElem?_eq_getElem hlenV, hVa]; rfl
-      by_cases hge : n.val ≤ x.val
-      · have hge' : x ≥ i2 := by show i2.val ≤ x.val; omega
-        simp only [hge', ↓reduceIte, WP.spec_ok, Bool.false_eq_true, false_iff, not_and]
-        exact fun _ hall => absurd (hall _ hxV) (by omega)
-      · have hge' : ¬ x ≥ i2 := by show ¬ i2.val ≤ x.val; omega
-        simp only [hge', ↓reduceIte]
-        have hxmax : x.val ≤ UScalar.max .Usize := by
-          have := usize_val_le_max n
-          rw [UScalar.max_USize_eq]; omega
-        apply WP.spec_bind (UScalar.cast_inBounds_spec .Usize x hxmax)
-        intro index hindex
-        have hseen_len : seen.val.length = 1024 := by rw [hseen]; simp
-        have hidx : index.val < seen.length := by
-          show index.val < seen.val.length
-          rw [hseen_len, hindex]; omega
-        apply WP.spec_bind (Array.index_usize_spec seen index hidx)
-        intro b hb
-        have hb' : b = decide (x.val ∈ (values.val.map (·.val)).take a.val) := by
-          rw [hb]
-          simp only [hseen, List.getElem_map, List.getElem_range, hindex]
-        by_cases hdup : x.val ∈ (values.val.map (·.val)).take a.val
-        · simp only [hb', hdup, decide_true, ↓reduceIte, WP.spec_ok, Bool.false_eq_true,
-            false_iff, not_and]
-          intro hnodup
-          have hsub := (hnodup.sublist (List.take_sublist (a.val + 1) _))
-          rw [htake, List.nodup_append] at hsub
-          exact absurd rfl (hsub.2.2 _ hdup _ (List.mem_singleton_self _))
-        · simp only [hb', hdup, decide_false, Bool.false_eq_true, ↓reduceIte]
-          apply WP.spec_bind (Array.update_spec seen index true hidx)
-          intro seen1 hseen1
-          apply WP.spec_bind (Usize.add_spec (x := a) (y := 1#usize)
-            (by have h1 := Slice.length_ineq values; have h2 : a.val < values.val.length := hlt
-                simp; omega))
-          intro a1 ha1
-          simp only [WP.spec_ok]
-          have ha1' : a1.val = a.val + 1 := by simpa using ha1
-          refine ⟨⟨by omega, ?_, ?_, ?_⟩, by omega⟩
-          · rw [ha1', htake, List.nodup_append]
-            exact ⟨hnd, List.nodup_singleton _, fun y hy z hz => by
-              rw [List.mem_singleton] at hz; subst hz; exact fun h => hdup (h ▸ hy)⟩
-          · rw [ha1', htake]
-            intro y hy
-            rcases List.mem_append.1 hy with hy | hy
-            · exact hlt_n y hy
-            · rw [List.mem_singleton] at hy; omega
-          · rw [hseen1, Array.set_val_eq, hseen, hindex, ha1', htake]
-            exact seen_set _ _
-    · have hge : ¬ a < Slice.len values := by simpa using hlt
-      simp only [hge, ↓reduceIte, WP.spec_ok, true_iff]
-      have hall : (values.val.map (·.val)).take a.val = values.val.map (·.val) :=
-        List.take_of_length_le (by simp at *; omega)
-      rw [hall] at hnd hlt_n
-      exact ⟨hnd, hlt_n⟩
-  · refine ⟨by simp, by simp, by simp, ?_⟩
-    simp [List.map_const']
+    as ⟨seen, a⟩ ⟨ha, hnd, hlt_n, hseen⟩ if hlt | hge
+  · wp_idx values a as x hx
+    wp_bind (UScalar.cast_inBounds_spec .U64 n (by
+      have := usize_val_le_u64_max n; simpa [U64.max, UScalar.max, U64.numBits] using this)) => i2 hi2
+    have hxV : x.val ∈ values.val.map (·.val) := List.mem_map.2 ⟨x, hx ▸ List.getElem_mem hlt, rfl⟩
+    have htake := hx ▸ slice_map_take_succ values (·.val) a.val hlt
+    by_cases hge : n.val ≤ x.val
+    · simp only [show x ≥ i2 by show i2.val ≤ x.val; omega, ↓reduceIte, WP.spec_ok,
+        Bool.false_eq_true, false_iff, not_and]
+      exact fun _ hall => absurd (hall _ hxV) (by omega)
+    · simp only [show ¬ x ≥ i2 by show ¬ i2.val ≤ x.val; omega, ↓reduceIte]
+      wp_bind (UScalar.cast_inBounds_spec .Usize x
+        (by have := usize_val_le_max n; rw [UScalar.max_USize_eq]; omega)) => index hindex
+      have hidx : index.val < seen.length := by
+        show index.val < seen.val.length; rw [hseen, hindex]; simp; omega
+      wp_bind (Array.index_usize_spec seen index hidx) => b hb
+      have hb' : b = decide (x.val ∈ (values.val.map (·.val)).take a.val) := by
+        simp [hb, hseen, hindex]
+      by_cases hdup : x.val ∈ (values.val.map (·.val)).take a.val
+      · simp only [hb', hdup, decide_true, ↓reduceIte, WP.spec_ok, Bool.false_eq_true, false_iff]
+        intro ⟨hnodup, _⟩
+        have hsub := hnodup.sublist (List.take_sublist (a.val + 1) _)
+        rw [htake, List.nodup_append] at hsub
+        exact hsub.2.2 _ hdup _ (List.mem_singleton_self _) rfl
+      · simp only [hb', hdup, decide_false, Bool.false_eq_true, ↓reduceIte]
+        wp_bind (Array.update_spec seen index true hidx) => seen1 hseen1
+        wp_step_i values a as a1 ha1'
+        wp_ok; refine ⟨⟨by omega, ?_, ?_, ?_⟩, by omega⟩
+        · rw [ha1', htake, List.nodup_append]
+          exact ⟨hnd, List.nodup_singleton _, fun y hy z hz => by
+            rw [List.mem_singleton] at hz; subst hz; exact fun h => hdup (h ▸ hy)⟩
+        · rw [ha1', htake]; intro y hy
+          rcases List.mem_append.1 hy with hy | hy
+          · exact hlt_n y hy
+          · rw [List.mem_singleton] at hy; omega
+        · rw [hseen1, Array.set_val_eq, hseen, hindex, ha1', htake]; exact seen_set _ _
+  · rw [slice_map_take_eq_self values _ hge] at hnd hlt_n
+    simp only [WP.spec_ok, true_iff]; exact ⟨hnd, hlt_n⟩
+  · exact ⟨by simp, by simp, by simp, by simp [List.map_const']⟩
 
 /-- `is_permutation values n` is exactly `Algorithm.IoFormat.isPermutationImpl`: it holds
 iff `n ≤ 1024`, `values.len() == n`, and `values` lists `0..n` without repetition. The
@@ -478,21 +336,14 @@ theorem is_permutation_refines_spec (values : Slice Std.U64) (n : Std.Usize) :
   · have hgt : ¬ n > 1024#usize := hn
     simp only [hgt, ↓reduceIte]
     by_cases hl : values.length = n.val
-    · have heq : Slice.len values = n := UScalar.eq_of_val_eq (by simp [hl])
-      simp only [heq, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+    · simp only [usize_bne_false (x := Slice.len values) (y := n) (by simpa using hl),
+        Bool.false_eq_true, ↓reduceIte]
       obtain ⟨b, hb, hP⟩ := wp_spec_to_exists (is_permutation_loop_spec values n (by omega))
-      rw [hb, Result.ok.injEq]
-      apply Bool.eq_iff_iff.2
-      rw [hP, hiff]
-      simp only [List.length_map]
-      constructor
-      · rintro ⟨h1, h2⟩; exact ⟨by omega, hl, h1, h2⟩
-      · rintro ⟨_, _, h1, h2⟩; exact ⟨h1, h2⟩
-    · have hne : Slice.len values ≠ n := fun h => hl (by rw [← h]; simp)
-      simp only [bne_iff_ne, ne_eq, hne, not_false_eq_true, ↓reduceIte, Result.ok.injEq]
-      symm
-      simp only [Bool.eq_false_iff, ne_eq, hiff, List.length_map]
-      exact fun h => hl h.2.1
+      rw [hb, Result.ok.injEq, Bool.eq_iff_iff, hP, hiff]
+      simp [hl]; omega
+    · simp only [usize_bne_true (x := Slice.len values) (y := n) (by simpa using hl),
+        ↓reduceIte, Result.ok.injEq]
+      exact (Bool.eq_false_iff.2 fun h => hl (by simpa using (hiff.1 h).2.1)).symm
 
 /-- `n = 0` accepts the empty list. -/
 theorem is_permutation_empty (values : Slice Std.U64) (h : values.val = []) :
@@ -518,42 +369,22 @@ theorem is_permutation_bounded (values : Slice Std.U64) (n : Std.Usize)
 
 /-! ## Scalar code tables -/
 
+private lemma beq_ne {c k : Std.U64} (n : ℕ) (h : c = k → False) (hk : k.val = n := by rfl) :
+    (c.val == n) = false := beq_false_of_ne (hk ▸ fun e => h (UScalar.eq_of_val_eq e))
+
 private lemma scalar_width_lookup (code : Std.U64) :
     ∃ w, scalar_width code = ok w ∧ w.map (·.val) = supported.lookup code.val := by
-  unfold scalar_width
-  split
-  all_goals try exact ⟨_, rfl, rfl⟩
+  unfold scalar_width; split; all_goals try exact ⟨_, rfl, rfl⟩
   rename_i h5 h7 h9 h10 h11 h12
-  have v : ∀ k : Std.U64, (code = k → False) → code.val ≠ k.val :=
-    fun k h e => h (UScalar.eq_of_val_eq e)
-  have c5 : code.val ≠ 5 := v _ h5
-  have c7 : code.val ≠ 7 := v _ h7
-  have c9 : code.val ≠ 9 := v _ h9
-  have c10 : code.val ≠ 10 := v _ h10
-  have c11 : code.val ≠ 11 := v _ h11
-  have c12 : code.val ≠ 12 := v _ h12
-  refine ⟨none, rfl, ?_⟩
-  simp only [supported, List.lookup, beq_false_of_ne c5, beq_false_of_ne c7,
-    beq_false_of_ne c9, beq_false_of_ne c10, beq_false_of_ne c11, beq_false_of_ne c12, Option.map_none]
+  exact ⟨none, rfl, by simp only [supported, List.lookup, beq_ne 5 h5, beq_ne 7 h7, beq_ne 9 h9,
+    beq_ne 10 h10, beq_ne 11 h11, beq_ne 12 h12, Option.map_none]⟩
 
 private lemma retired_scalar_width_lookup (code : Std.U64) :
     ∃ r, retired_scalar_width code = ok r ∧ r.map (·.val) = retired.lookup code.val := by
-  unfold retired_scalar_width
-  split
-  all_goals try exact ⟨_, rfl, rfl⟩
+  unfold retired_scalar_width; split; all_goals try exact ⟨_, rfl, rfl⟩
   rename_i h1 h2 h3 h4 h6 h8
-  have v : ∀ k : Std.U64, (code = k → False) → code.val ≠ k.val :=
-    fun k h e => h (UScalar.eq_of_val_eq e)
-  have c1 : code.val ≠ 1 := v _ h1
-  have c2 : code.val ≠ 2 := v _ h2
-  have c3 : code.val ≠ 3 := v _ h3
-  have c4 : code.val ≠ 4 := v _ h4
-  have c6 : code.val ≠ 6 := v _ h6
-  have c8 : code.val ≠ 8 := v _ h8
-  refine ⟨none, rfl, ?_⟩
-  simp only [retired, List.lookup, beq_false_of_ne c1, beq_false_of_ne c2,
-    beq_false_of_ne c3, beq_false_of_ne c4, beq_false_of_ne c6, beq_false_of_ne c8,
-    Option.map_none]
+  exact ⟨none, rfl, by simp only [retired, List.lookup, beq_ne 1 h1, beq_ne 2 h2, beq_ne 3 h3,
+    beq_ne 4 h4, beq_ne 6 h6, beq_ne 8 h8, Option.map_none]⟩
 
 private lemma mem_of_lookup {l : List (ℕ × ℕ)} {c v : ℕ} (h : l.lookup c = some v) :
     (c, v) ∈ l := by
@@ -647,46 +478,25 @@ private lemma decode_loop_spec (dims indices : Slice Std.Usize) (flat : Std.Usiz
     (hlen : indices.length = dims.length) (hpos : ∀ d ∈ dims.val, 0 < d.val) :
     set_indices_column_major_loop0_loop0 dims indices flat 0#usize ⦃ s =>
       s.val.map (·.val) = colMajorDecode (dims.val.map (·.val)) flat.val ⦄ := by
-  unfold set_indices_column_major_loop0_loop0
-  apply loop.spec_decr_nat
-    (measure := fun st : Slice Std.Usize × Std.Usize × Std.Usize => dims.length - st.2.2.val)
-    (inv := fun st => st.2.2.val ≤ dims.length ∧ st.1.length = dims.length ∧
+  wp_slice_loop' set_indices_column_major_loop0_loop0 body set_indices_column_major_loop0_loop0.body
+    measure (fun st : Slice Std.Usize × Std.Usize × Std.Usize => dims.length - st.2.2.val)
+    inv (fun st => st.2.2.val ≤ dims.length ∧ st.1.length = dims.length ∧
       colMajorDecode (dims.val.map (·.val)) flat.val =
         (st.1.val.map (·.val)).take st.2.2.val ++
           colMajorDecode ((dims.val.map (·.val)).drop st.2.2.val) st.2.1.val)
-  · rintro ⟨ind, rem, a⟩ ⟨ha, hl, hdec⟩
-    dsimp only at ha hl hdec ⊢
-    unfold set_indices_column_major_loop0_loop0.body
-    by_cases hlt : a.val < dims.length
-    · have hlt' : a < Slice.len dims := by simpa using hlt
-      simp only [hlt', ↓reduceIte]
-      apply WP.spec_bind (Slice.index_usize_spec dims a hlt)
-      intro d hd
-      have hdpos : 0 < d.val := hpos d (hd ▸ List.getElem_mem hlt)
-      apply WP.spec_bind (Usize.rem_spec rem (y := d) (by omega))
-      intro r hr
-      have hind : a.val < ind.length := by omega
-      apply WP.spec_bind (Slice.update_spec ind a r hind)
-      intro s hs
-      apply WP.spec_bind (Usize.div_spec rem (y := d) (by simp; omega))
-      intro q hq
-      apply WP.spec_bind (Usize.add_spec (x := a) (y := 1#usize)
-        (by have h1 := Slice.length_ineq dims; have h2 : a.val < dims.val.length := hlt
-            simp; omega))
-      intro a1 ha1
-      simp only [WP.spec_ok]
-      have ha1' : a1.val = a.val + 1 := by simpa using ha1
-      have hsv : s.val = ind.val.set a.val r := by rw [hs]; exact Slice.set_val_eq ind a r
-      have hlenV : a.val < (dims.val.map (·.val)).length := by simpa using hlt
-      refine ⟨⟨by omega, by simp [Slice.length, hsv]; omega, ?_⟩, by omega⟩
-      rw [hdec, ha1', hsv, List.map_set,
-        list_take_set _ _ _ (by simpa using hind), List.drop_eq_getElem_cons hlenV, colMajorDecode,
-        List.getElem_map, ← hd, hr, hq, List.append_assoc, List.singleton_append]
-    · have hge : ¬ a < Slice.len dims := by simpa using hlt
-      simp only [hge, ↓reduceIte, WP.spec_ok]
-      have hae : a.val = dims.length := by omega
-      rw [hdec, hae, List.take_of_length_le (by simp [Slice.length] at hl ⊢; omega),
-        List.drop_of_length_le (by simp), colMajorDecode, List.append_nil]
+    as ⟨ind, rem, a⟩ ⟨ha, hl, hdec⟩ if hlt | hge
+  · wp_idx dims a as d hd
+    have hdpos : 0 < d.val := hpos d (hd ▸ List.getElem_mem hlt)
+    wp_bind (Usize.rem_spec rem (y := d) (by omega)) => r hr
+    wp_bind (Slice.update_spec ind a r (by omega)) => s hs
+    wp_bind (Usize.div_spec rem (y := d) (by simp; omega)) => q hq
+    wp_step_i dims a as a1 ha1'
+    wp_ok; refine ⟨⟨by omega, by simp [hs, hl], ?_⟩, by omega⟩
+    rw [hdec, ha1', hs, slice_map_set, list_take_set _ _ _ (by simp [Slice.length] at hl hlt ⊢; omega),
+      slice_map_drop dims (·.val) a.val hlt, colMajorDecode, ← hd, hr, hq, List.append_assoc,
+      List.singleton_append]
+  · wp_ok (by rw [hdec, slice_map_take_eq_self ind _ (by omega),
+      slice_map_drop_eq_nil dims _ hge, colMajorDecode, List.append_nil])
   · exact ⟨by simp, hlen, by simp⟩
 
 /-- Outer zero scan: an `Err ZeroExtent` leaves `indices` unchanged; otherwise the decode
@@ -698,47 +508,22 @@ private lemma zero_scan_decode_spec (dims indices : Slice Std.Usize) (flat : Std
         r = (core.result.Result.Err IndexDecodeKernelError.ZeroExtent, indices)) ∧
       (0 ∉ dims.val.map (·.val) → r.1 = core.result.Result.Ok () ∧
         r.2.val.map (·.val) = colMajorDecode (dims.val.map (·.val)) flat.val) ⦄ := by
-  unfold set_indices_column_major_loop0
-  apply loop.spec_decr_nat (measure := fun a : Std.Usize => dims.length - a.val)
-    (inv := fun a => a.val ≤ dims.length ∧ ∀ y ∈ dims.val.take a.val, y.val ≠ 0)
-  · rintro a ⟨ha, hpre⟩
-    unfold set_indices_column_major_loop0.body
-    by_cases hlt : a.val < dims.length
-    · have hlt' : a < Slice.len dims := by simpa using hlt
-      simp only [hlt', ↓reduceIte]
-      apply WP.spec_bind (Slice.index_usize_spec dims a hlt)
-      intro x hx
-      by_cases hz : x.val = 0
-      · simp only [(usize_eq_zero_iff x).2 hz, ↓reduceIte, WP.spec_ok]
-        refine ⟨fun _ => trivial, fun hnz => absurd ?_ hnz⟩
-        exact List.mem_map.2 ⟨x, hx ▸ List.getElem_mem hlt, hz⟩
-      · simp only [mt (usize_eq_zero_iff x).1 hz, ↓reduceIte]
-        apply WP.spec_bind (Usize.add_spec (x := a) (y := 1#usize)
-          (by have h1 := Slice.length_ineq dims; have h2 : a.val < dims.val.length := hlt
-              simp; omega))
-        intro a1 ha1
-        simp only [WP.spec_ok]
-        have ha1' : a1.val = a.val + 1 := by simpa using ha1
-        refine ⟨⟨by omega, ?_⟩, by omega⟩
-        rw [ha1', List.take_add_one, List.getElem?_eq_getElem hlt]
-        intro y hy
-        rcases List.mem_append.1 hy with hy | hy
-        · exact hpre y hy
-        · simp only [Option.toList_some, List.mem_singleton] at hy
-          exact hy ▸ hx ▸ hz
-    · have hge : ¬ a < Slice.len dims := by simpa using hlt
-      simp only [hge, ↓reduceIte]
-      have hall : dims.val.take a.val = dims.val := List.take_of_length_le (by simp at *; omega)
-      rw [hall] at hpre
-      have hnz : 0 ∉ dims.val.map (·.val) := by
-        simp only [List.mem_map, not_exists, not_and]
-        exact fun y hy h => hpre y hy h
-      apply WP.spec_bind (decode_loop_spec dims indices flat hlen
-        (fun d hd => Nat.pos_of_ne_zero (hpre d hd)))
-      intro s hs
-      simp only [WP.spec_ok]
-      exact ⟨fun h => absurd h hnz, fun _ => ⟨trivial, hs⟩⟩
-  · exact ⟨by simp, by simp⟩
+  wp_slice_loop set_indices_column_major_loop0 body set_indices_column_major_loop0.body
+    measure (fun a : Std.Usize => dims.length - a.val)
+    inv (fun a => a.val ≤ dims.length ∧ ∀ y ∈ dims.val.take a.val, y.val ≠ 0)
+    as a ⟨ha, hpre⟩ if hlt | hge
+  · wp_idx dims a as x hx
+    by_cases hz : x.val = 0
+    · simp only [(usize_eq_zero_iff x).2 hz, ↓reduceIte, WP.spec_ok]
+      exact ⟨fun _ => trivial, fun hnz => absurd (List.mem_map.2 ⟨x, hx ▸ List.getElem_mem hlt, hz⟩) hnz⟩
+    · simp only [mt (usize_eq_zero_iff x).1 hz, ↓reduceIte]
+      wp_step_i dims a as a1 ha1'
+      wp_ok ⟨⟨by omega, ha1' ▸ take_nonzero_step hlt hpre hx hz⟩, by omega⟩
+  · rw [slice_take_eq_self dims hge] at hpre
+    have hnz : 0 ∉ dims.val.map (·.val) := fun h => by
+      obtain ⟨y, hy, hy0⟩ := List.mem_map.1 h; exact hpre y hy hy0
+    wp_bind (decode_loop_spec dims indices flat hlen fun d hd => Nat.pos_of_ne_zero (hpre d hd)) => s hs
+    wp_ok ⟨fun h => absurd h hnz, fun _ => ⟨rfl, hs⟩⟩
 
 /-- `set_indices_column_major` validates before writing: a length mismatch or a zero
 extent returns the matching `Err` with `indices` unchanged. With equal lengths and
@@ -760,17 +545,13 @@ theorem set_indices_column_major_refines_colMajorDecode
         indices'.val.map (·.val) = setIndicesColMajor (dims.val.map (·.val)) flat.val ∧
         (flat.val < (dims.val.map (·.val)).prod →
           colMajorOffset (dims.val.map (·.val)) (indices'.val.map (·.val)) = flat.val)) := by
-  refine ⟨fun hne => ?_, fun heq hz => ?_, fun heq hpos => ?_⟩
-  · have hne' : Slice.len dims ≠ Slice.len indices :=
-      fun h => hne (by simpa using congrArg UScalar.val h)
-    simp [set_indices_column_major, hne']
+  refine ⟨fun hne => by simp [set_indices_column_major, slice_len_ne_true hne],
+    fun heq hz => ?_, fun heq hpos => ?_⟩
   all_goals
-    have heq' : Slice.len dims = Slice.len indices := UScalar.eq_of_val_eq (by simpa using heq)
     obtain ⟨r, hr, hzero, hok⟩ :=
       wp_spec_to_exists (zero_scan_decode_spec dims indices flat heq.symm)
     have hcall : set_indices_column_major flat dims indices = ok r := by
-      simp only [set_indices_column_major, heq', bne_self_eq_false, Bool.false_eq_true,
-        ↓reduceIte, hr]
+      simp [set_indices_column_major, slice_len_eq_false heq, hr]
   · obtain ⟨d, hd, hd0⟩ := hz
     rw [hcall, hzero (List.mem_map.2 ⟨d, hd, hd0⟩)]
   · have hnz : 0 ∉ dims.val.map (·.val) := by

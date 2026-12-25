@@ -36,19 +36,12 @@ namespace PencilSpec.Impl.ChunkedRawRefinement
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Spec.IoPersistence PencilSpec.Algorithm.IoChunkedRaw PencilSpec.Algorithm.IoFormat
 open PencilSpec.Impl.MpiProtocolKernel PencilSpec.Impl.MpiProtocolKernelRefinement
-open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists usize_max_eq usize_max_ge usize_max_le
-  usize_val_le_max cast_u64_val i64_max_val u64_max_eq u64_bne_iff usize_bne_iff
-  getElem!_set_eq getElem_eq_getElem!)
+open PencilSpec.Impl.RefinementCommon
 
 /-! ## Scalar helpers -/
 
 private theorem i64_rmax_u64 : (I64.rMax % 18446744073709551616).toNat = 9223372036854775807 := by
   simp [I64.rMax]
-
-private theorem bmod_small_64 (x : ℕ) (h : x ≤ 9223372036854775807) :
-    (x : ℤ).bmod 18446744073709551616 = x := by
-  rw [Int.bmod_def, Int.emod_eq_of_lt (by omega) (by omega)]
-  split_ifs <;> omega
 
 /-! ## Rank step and raw payload checks -/
 
@@ -57,35 +50,15 @@ theorem chunked_rank_step_spec (offset count width : Std.Usize) :
       resultVal (·.val) r = if chunkedRankStep offset.val count.val width.val ≤ Usize.max
         then .Ok (chunkedRankStep offset.val count.val width.val)
         else .Err .InvalidChunkedMetadata := by
-  unfold chunked_rank_step chunkedRankStep
-  have hm := Usize.checked_mul_bv_spec count width
-  simp only [lift, bind_ok]
-  cases h : count.checked_mul width with
-  | none =>
-    rw [h] at hm
-    refine ⟨.Err .InvalidChunkedMetadata, by
-      simp [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual], ?_⟩
-    rw [ite_eq_right_iff.2 (fun h => absurd h (by nlinarith))]
-    rfl
-  | some b =>
-    rw [h] at hm
-    obtain ⟨_, hb, _⟩ := hm
-    have ha := Usize.checked_add_bv_spec offset b
-    cases h2 : offset.checked_add b with
-    | none =>
-      rw [h2] at ha
-      refine ⟨.Err .InvalidChunkedMetadata, by
-        simp [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, h2], ?_⟩
-      rw [ite_eq_right_iff.2 (fun h => absurd h (by omega))]
-      rfl
-    | some e =>
-      rw [h2] at ha
-      obtain ⟨_, he, _⟩ := ha
-      refine ⟨.Ok e, by
-        simp [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, h2], ?_⟩
-      rw [ite_eq_left (by omega)]
-      simp [resultVal]; omega
+  apply wp_spec_to_exists; unfold chunked_rank_step chunkedRankStep
+  wp_checked_mul' hm | b hb _hle
+  · simp [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok,
+      resultVal, show ¬ offset.val + count.val * width.val ≤ Usize.max by omega]
+  · simp only [core.option.Option.ok_or, bind_ok]; wp_try_ok b
+    wp_checked_add' ha | e he hle
+    · simp [WP.spec_ok, resultVal, show ¬ offset.val + count.val * width.val ≤ Usize.max by omega]
+    · simp [WP.spec_ok, resultVal, hb, he, show offset.val + count.val * width.val ≤ Usize.max by omega]
 
 def rawLimitError : RawLimit → MpiProtocolKernelError
   | .globalPayload => .RawGlobalPayload
@@ -103,14 +76,11 @@ theorem raw_payload_bounds_refines_spec (global_elements extra_elements width : 
             byte_offset.val with
         | .ok payloadEnd => .Ok ((byte_offset.val : ℤ), payloadEnd)
         | .error limit => .Err (rawLimitError limit) := by
-  apply wp_spec_to_exists
-  unfold raw_payload_bounds
-  step*
+  apply wp_spec_to_exists; unfold raw_payload_bounds rawPayloadBounds; step*
   all_goals
-    unfold rawPayloadBounds
     simp only [u64_max_eq] at *
     split_ifs <;> simp_all [resultVal, rawLimitError, i64_rmax_u64] <;>
-      first | omega | exact bmod_small_64 _ (by omega)
+      first | omega | exact bmod_small_pow 64 _ (by omega)
 
 theorem raw_file_size_sufficient_spec (file_size : Std.I64) (payload_end : Std.U64) :
     raw_file_size_sufficient file_size payload_end =
@@ -142,20 +112,12 @@ theorem raw_component_width_spec (type_code : Std.U64) (width : Std.Usize) :
 
 /-! ## Chunked framing words -/
 
-@[local step]
-private theorem le_word_step (bytes : Slice Std.U8) (o : Std.Usize) (h : o.val + 8 ≤ bytes.length) :
-    le_word bytes o ⦃ w => w.val = wordAt bytes.val o.val ⦄ := by
-  obtain ⟨w, hw, hv⟩ := le_word_spec bytes o h
-  rw [hw]; exact (WP.spec_ok w).2 hv
-
 /-- `b"PNCHUNK4"`. -/
 def chunkedMagic : List ℕ := [80, 78, 67, 72, 85, 78, 75, 52]
 
 private theorem chunked_magic_val :
     (core.num.U64.from_le_bytes CHUNKED_MAGIC).val = leValue chunkedMagic := by
-  rw [from_le_bytes_val]
-  unfold CHUNKED_MAGIC
-  rfl
+  rw [from_le_bytes_val]; unfold CHUNKED_MAGIC; rfl
 
 def toResult {α : Type} : Option α → core.result.Result α MpiProtocolKernelError
   | some a => .Ok a
@@ -167,23 +129,21 @@ private theorem chunked_prefix_eq : CHUNKED_PREFIX_BYTES = 96#usize := by
 private theorem chunked_version_eq : CHUNKED_VERSION = 4#u64 := by
   unfold CHUNKED_VERSION; rfl
 
-private theorem max_header_bytes_eq : MAX_HEADER_BYTES = ok 1048576#u64 := by
-  unfold MAX_HEADER_BYTES; rfl
-
-private theorem max_rank_val : MAX_PROTOCOL_RANK.val = 1024 := by unfold MAX_PROTOCOL_RANK; rfl
-
-private theorem mod_usize (x : ℕ) (h : x ≤ Usize.max) : x % 2 ^ System.Platform.numBits = x := by
-  apply Nat.mod_eq_of_lt
-  have := Nat.one_le_two_pow (n := System.Platform.numBits)
-  rw [usize_max_eq] at h
-  omega
-
 private theorem magic_lift :
     lift (core.num.U64.from_le_bytes CHUNKED_MAGIC) = ok (core.num.U64.from_le_bytes CHUNKED_MAGIC) :=
   rfl
 
-private theorem usize_max_cast : (UScalar.cast .U64 core.num.Usize.MAX).val = Usize.max := by
-  rw [cast_u64_val]; simp [core.num.Usize.MAX]
+local macro "chunked_parse_finish" spec:ident : tactic =>
+  `(tactic| (
+    try simp only [u64_bne_iff, usize_bne_iff, not_not, chunked_magic_val] at *
+    first
+    | scalar_tac
+    | (unfold $spec toResult
+       split_ifs <;> simp_all [resultVal, PublicChunkedPrefixBytes] <;>
+         first
+         | scalar_tac
+         | exact mod_usize_pow _ (by omega)
+         | (refine ⟨?_, ?_, ?_⟩ <;> exact mod_usize_pow _ (by omega)))))
 
 /-- The prefix check on natural numbers: the 96-byte prefix of `Spec.IoPersistence`, the
 `PNCHUNK4` magic, version 4, and a declared length of at least the prefix, at most 1 MiB and
@@ -197,22 +157,10 @@ def validatePrefixSpec (pfx : List Std.U8) (fileSize : ℕ) : Option ℕ :=
 theorem chunked_validate_prefix_refines_spec (pfx : Slice Std.U8) (file_size : Std.Usize) :
     ∃ r, chunked_validate_prefix pfx file_size = ok r ∧
       resultVal (·.val) r = toResult (validatePrefixSpec pfx.val file_size.val) := by
-  apply wp_spec_to_exists
-  unfold chunked_validate_prefix
+  apply wp_spec_to_exists; unfold chunked_validate_prefix
   simp only [max_header_bytes_eq, chunked_prefix_eq, chunked_version_eq, magic_lift, bind_ok]
-  have hM := usize_max_ge
-  have hf := usize_val_le_max file_size
-  have hmax := usize_max_cast
-  step*
-  all_goals
-    simp only [u64_bne_iff, usize_bne_iff, not_not, chunked_magic_val] at *
-    first
-    | scalar_tac
-    | (unfold validatePrefixSpec toResult
-       split_ifs <;> first
-         | (simp_all [resultVal, PublicChunkedPrefixBytes]; done)
-         | (simp_all [resultVal, PublicChunkedPrefixBytes]
-            first | scalar_tac | exact mod_usize _ (by omega)))
+  have := usize_max_ge; have := usize_val_le_max file_size; have := cast_u64_usize_max
+  step*; all_goals chunked_parse_finish validatePrefixSpec
 
 /-- The full-header identity check: at least the prefix, the magic and version, the length
 word equal to the header length and the size word equal to the file size, then the scalar code
@@ -227,22 +175,11 @@ theorem chunked_parse_scalar_header_refines_spec (bytes : Slice Std.U8) (file_si
     ∃ r, chunked_parse_scalar_header bytes file_size = ok r ∧
       resultVal (fun p => (p.1.val, p.2.val)) r =
         toResult (parseScalarHeaderSpec bytes.val file_size.val) := by
-  apply wp_spec_to_exists
-  unfold chunked_parse_scalar_header
+  apply wp_spec_to_exists; unfold chunked_parse_scalar_header
   simp only [chunked_prefix_eq, chunked_version_eq, magic_lift, bind_ok]
-  have hM := usize_max_ge
-  have hf := usize_val_le_max file_size
-  have hl := usize_val_le_max (Slice.len bytes)
-  have hmax := usize_max_cast
-  step*
-  all_goals
-    try simp only [u64_bne_iff, not_not, chunked_magic_val] at *
-    first
-    | scalar_tac
-    | (unfold parseScalarHeaderSpec toResult
-       split_ifs <;> first
-         | (simp_all [resultVal, PublicChunkedPrefixBytes]; done)
-         | (simp_all [resultVal, PublicChunkedPrefixBytes]; scalar_tac))
+  have := usize_max_ge; have := usize_val_le_max file_size
+  have := usize_val_le_max (Slice.len bytes); have := cast_u64_usize_max
+  step*; all_goals chunked_parse_finish parseScalarHeaderSpec
 
 /-- The rank words after the scalar check: each of `n`, `e` and `m` is at most 1024. -/
 def parseRanksSpec (bytes : List Std.U8) : Option (ℕ × ℕ × ℕ) :=
@@ -253,21 +190,10 @@ def parseRanksSpec (bytes : List Std.U8) : Option (ℕ × ℕ × ℕ) :=
 theorem chunked_parse_ranks_refines_spec (bytes : Slice Std.U8) :
     ∃ r, chunked_parse_ranks bytes = ok r ∧
       resultVal (fun p => (p.1.val, p.2.1.val, p.2.2.val)) r = toResult (parseRanksSpec bytes.val) := by
-  apply wp_spec_to_exists
-  unfold chunked_parse_ranks
-  simp only [chunked_prefix_eq]
-  have hM := usize_max_ge
-  have hr : (UScalar.cast .U64 MAX_PROTOCOL_RANK).val = 1024 := by
-    rw [cast_u64_val, max_rank_val]
-  step*
-  all_goals
-    first
-    | scalar_tac
-    | (unfold parseRanksSpec toResult
-       split_ifs <;> first
-         | (simp_all [resultVal, PublicChunkedPrefixBytes]; done)
-         | (simp_all [resultVal, PublicChunkedPrefixBytes]
-            first | scalar_tac | (refine ⟨?_, ?_, ?_⟩ <;> exact mod_usize _ (by omega))))
+  apply wp_spec_to_exists; unfold chunked_parse_ranks; simp only [chunked_prefix_eq]
+  have := usize_max_ge
+  have : (UScalar.cast .U64 MAX_PROTOCOL_RANK).val = 1024 := by rw [cast_u64_val, max_rank_val]
+  step*; all_goals chunked_parse_finish parseRanksSpec
 
 /-- `chunked.rs::parse` up to the rank words: the framing words, then the scalar status as
 `ScalarType::decode` and `is_retired_scalar_code` classify it (`Spec.IoPersistence.PublicScalarCodes`
@@ -335,61 +261,16 @@ theorem chunked_parse_scalar_precedes_ranks (bytes : Slice Std.U8) (size : Std.U
 @[local step]
 private theorem has_zero_usize_spec (values : Slice Std.Usize) :
     has_zero_usize values ⦃ b => b = decide (0 ∈ values.val.map (·.val)) ⦄ := by
-  unfold has_zero_usize has_zero_usize_loop
-  apply loop.spec_decr_nat (measure := fun a : Std.Usize => values.length - a.val)
-    (inv := fun a => a.val ≤ values.length ∧ 0 ∉ (values.val.map (·.val)).take a.val)
-  · intro a ⟨ha, hz⟩
-    unfold has_zero_usize_loop.body
-    step*
-    · -- found a zero
-      have hm : i1 ∈ values.val := by simp_all [List.getElem_mem]
-      have h0 : i1.val = 0 := by scalar_tac
-      have hmem : 0 ∈ values.val.map (·.val) := List.mem_map.2 ⟨i1, hm, h0⟩
-      simp [hmem]
-    · refine ⟨by scalar_tac, ?_, by scalar_tac⟩
-      rw [axis1_post, List.take_add_one]
-      simp only [List.mem_append, not_or]
-      refine ⟨hz, ?_⟩
-      simp only [List.getElem?_map, Option.toList]
-      rw [List.getElem?_eq_getElem (by scalar_tac)]
-      simp_all
-    · have hall : (values.val.map (·.val)).take a.val = values.val.map (·.val) :=
-        List.take_of_length_le (by simp; scalar_tac)
-      rw [hall] at hz
-      simp [hz]
-  · exact ⟨by simp, by simp⟩
+  have h : has_zero_usize values = FormatKernel.contains_zero values := by
+    unfold has_zero_usize has_zero_usize_loop has_zero_usize_loop.body
+      FormatKernel.contains_zero FormatKernel.contains_zero_loop FormatKernel.contains_zero_loop.body; rfl
+  simpa [h] using FormatKernelRefinement.contains_zero_spec values
 
 @[local step]
 private theorem checked_product_spec (start : Std.Usize) (values : Slice Std.Usize) :
     checked_product start values ⦃ r =>
       r.map (·.val) = checkedPrefix Usize.max start.val (values.val.map (·.val)) ⦄ := by
-  unfold checked_product checked_product_loop
-  apply loop.spec_decr_nat (measure := fun st : Std.Usize × Std.Usize => values.length - st.2.val)
-    (inv := fun st => st.2.val ≤ values.length ∧
-      checkedPrefix Usize.max start.val (values.val.map (·.val)) =
-        checkedPrefix Usize.max st.1.val ((values.val.map (·.val)).drop st.2.val))
-  · rintro ⟨p, a⟩ ⟨ha, hp⟩
-    unfold checked_product_loop.body
-    dsimp only at ha hp ⊢
-    have hlen : ∀ h : a.val < values.length, (values.val.map (·.val)).drop a.val =
-        (values.val[a.val]'h).val :: (values.val.map (·.val)).drop (a.val + 1) := by
-      intro h
-      rw [List.drop_eq_getElem_cons (by simpa using h), List.getElem_map]
-    step*
-    · rw [hp, hlen (by scalar_tac)]
-      simp only [checkedPrefix]
-      rw [ite_eq_right_iff.2 (fun h => by simp_all; omega)]
-      rfl
-    · refine ⟨by scalar_tac, ?_, by scalar_tac⟩
-      rw [hp, hlen (by scalar_tac)]
-      simp only [checkedPrefix]
-      rw [ite_eq_left (by simp_all)]
-      simp_all
-    · have hall : (values.val.map (·.val)).drop a.val = [] :=
-        List.drop_of_length_le (by simp; scalar_tac)
-      rw [hp, hall]
-      simp [checkedPrefix]
-  · exact ⟨by simp, by simp⟩
+  simpa [checked_product] using checked_product_loop_spec values start
 
 private theorem checkedPrefix_pos (cap : ℕ) {acc : ℕ} (fits : acc ≤ cap) (ds : List ℕ)
     (nz : 0 ∉ ds) :
@@ -427,8 +308,7 @@ private theorem product_zero_first_spec (values : Slice Std.Usize) :
     product_zero_first_usize values ⦃ r =>
       r.map (·.val) = elementCountImpl Usize.max (values.val.map (·.val)) ⦄ := by
   unfold product_zero_first_usize elementCountImpl
-  apply WP.spec_bind (has_zero_usize_spec values)
-  intro b hb
+  wp_bind (has_zero_usize_spec values) => b hb
   subst hb
   by_cases h : 0 ∈ values.val.map (·.val)
   · simp [h]
@@ -449,11 +329,10 @@ private theorem not_nodup_of_mem_take {l : List ℕ} {i : ℕ} (hi : i < l.lengt
 @[local step]
 private theorem axes_distinct_in_range_spec (axes : Slice Std.Usize) (n : Std.Usize) :
     axes_distinct_in_range axes n ⦃ b => b = axesDistinctSpec (axes.val.map (·.val)) n.val ⦄ := by
-  unfold axes_distinct_in_range axes_distinct_in_range_loop
   have hr := max_rank_val
-  apply loop.spec_decr_nat
-    (measure := fun st : Aeneas.Std.Array Bool 1024#usize × Std.Usize => axes.length - st.2.val)
-    (inv := fun st => st.2.val ≤ axes.length ∧
+  wp_loop axes_distinct_in_range axes_distinct_in_range_loop
+    measure (fun st : Aeneas.Std.Array Bool 1024#usize × Std.Usize => axes.length - st.2.val)
+    inv (fun st => st.2.val ≤ axes.length ∧
       axesDistinctSpec ((axes.val.map (·.val)).take st.2.val) n.val = true ∧
       ∀ k < 1024, st.1.val[k]! = decide (k ∈ (axes.val.map (·.val)).take st.2.val))
   · rintro ⟨seen, i⟩ ⟨hi, hd, hs⟩
@@ -668,46 +547,22 @@ private theorem chunked_payload_end_spec (header_len : Std.Usize) (global extra 
     chunked_payload_end header_len global extra width ⦃ r => r.map (·.val) =
       payloadEndSpec header_len.val (global.val.map (·.val)) (extra.val.map (·.val)) width.val ⦄ := by
   unfold chunked_payload_end payloadEndSpec
-  have hi := i64_max_val
-  have hM := usize_max_le
+  have hi := i64_max_val; have hM := usize_max_le
   step*
   · rw [checkedPrefix_one _ hg] at o_post
-    have hG := opt_none o_post ‹o = none›
-    rw [ite_eq_right (fun h => hG h.1)]; rfl
+    rw [ite_eq_right (fun h => opt_none o_post ‹o = none› h.1)]; rfl
   · rw [checkedPrefix_one _ hg] at o_post
-    obtain ⟨-, hG⟩ := opt_some o_post ‹o = some elements›
     obtain ⟨hE0, hE⟩ := elem_none o1_post ‹o1 = none›
     rw [ite_eq_right (fun h => by rcases h.2.1 with h' | h' <;> [exact hE0 h'; omega])]; rfl
   all_goals
     rw [checkedPrefix_one _ hg] at o_post
     obtain ⟨he, hG⟩ := opt_some o_post ‹o = some elements›
     obtain ⟨he1, hE⟩ := elem_some o1_post ‹o1 = some elements1›
-    subst_vars
-    simp only [he, he1, hE, true_and] at *
-  · rw [ite_eq_right (fun h => by omega)]; rfl
-  · obtain ⟨-, ht, -⟩ := o2_post
-    rw [ht] at o3_post
-    rw [ite_eq_right (fun h => by omega)]; rfl
-  · obtain ⟨-, ht, -⟩ := o2_post
-    obtain ⟨-, ht1, -⟩ := o3_post
-    rw [ht] at ht1
-    rw [ht1] at o4_post
-    rw [ite_eq_right (fun h => by omega)]; rfl
-  · obtain ⟨-, ht, -⟩ := o2_post
-    obtain ⟨-, ht1, -⟩ := o3_post
-    obtain ⟨-, hen, -⟩ := o4_post
-    rw [ht] at ht1
-    rw [ht1] at hen
-    simp only [gt_iff_lt, UScalar.lt_equiv, cast_u64_val] at *
-    rw [ite_eq_right (fun h => by omega)]; rfl
-  · obtain ⟨h2, ht, -⟩ := o2_post
-    obtain ⟨h3, ht1, -⟩ := o3_post
-    obtain ⟨h4, hen, -⟩ := o4_post
-    rw [ht] at ht1 h3
-    rw [ht1] at hen h4
-    simp only [gt_iff_lt, UScalar.lt_equiv, cast_u64_val, not_lt] at *
-    rw [ite_eq_left (by omega)]
-    simp only [Option.map_some, hen]
+    subst_vars; simp only [he, he1, hE, true_and, gt_iff_lt, UScalar.lt_equiv, cast_u64_val, not_lt] at *
+    try obtain ⟨h2, ht, -⟩ := o2_post
+    try obtain ⟨h3, ht1, -⟩ := o3_post
+    try obtain ⟨h4, hen, -⟩ := o4_post
+    simp_all
 
 /-- `chunked_header_geometry` on natural numbers: the layout rules, then a header of
 `Algorithm.IoChunkedRaw.chunkedHeaderBytes` within 1 MiB, then the payload end. The result is
@@ -726,42 +581,43 @@ theorem chunked_header_geometry_refines_algorithm (global extra grid decomp perm
         toResult (headerGeometrySpec (global.val.map (·.val)) (extra.val.map (·.val))
           (grid.val.map (·.val)) (decomp.val.map (·.val)) (perm.val.map (·.val)) ranks.val
           width.val) := by
-  apply wp_spec_to_exists
-  unfold chunked_header_geometry headerGeometrySpec
+  apply wp_spec_to_exists; unfold chunked_header_geometry headerGeometrySpec
   simp only [List.length_map]
-  apply WP.spec_bind (chunked_layout_valid_spec global extra grid decomp perm ranks)
-  intro b hb
+  wp_bind (chunked_layout_valid_spec global extra grid decomp perm ranks) => b hb
   by_cases hv : b = true
-  · have hL := hb.1 hv
-    have hl : (Slice.len global).val = global.val.length := Slice.len_val global
-    have he : (Slice.len extra).val = extra.val.length := Slice.len_val extra
-    have hm : (Slice.len grid).val = grid.val.length := Slice.len_val grid
-    obtain ⟨hn0, hne, hm0, hmn, -, -, hg0, -⟩ := hL
-    simp only [List.length_map] at hn0 hne hm0 hmn
-    simp only [hv, ↓reduceIte]
-    apply WP.spec_bind (chunked_header_len_spec _ _ _ ranks (by omega) (by omega) (by omega))
-    intro o ho
-    rw [hl, he, hm] at ho
+  · obtain ⟨hn0, hne, hm0, hmn, -, -, hg0, -⟩ := hb.1 hv
+    simp only [List.length_map] at hn0 hne hm0 hmn; simp only [hv, ↓reduceIte]
+    wp_bind (chunked_header_len_spec _ _ _ ranks (by simp; omega)
+      (by simp; omega) (by simp; omega)) => o ho
+    simp only [Slice.len_val] at ho
     cases o with
-    | none =>
-      simp only [WP.spec_ok]
-      have hbig := opt_none ho rfl
-      rw [ite_eq_right (fun h => hbig h.2)]
-      rfl
+    | none => wp_ok (by rw [ite_eq_right (fun h => opt_none ho rfl h.2)]; rfl)
     | some len =>
-      obtain ⟨hlen, hsmall⟩ := opt_some ho rfl
-      simp only
-      apply WP.spec_bind (chunked_payload_end_spec len global extra width hg0)
-      intro o1 ho1
-      rw [hlen] at ho1
-      rw [ite_eq_left ⟨hb.1 hv, hsmall⟩, ← ho1]
-      cases o1 with
-      | none => simp [WP.spec_ok, toResult, resultVal]
-      | some e => simp [WP.spec_ok, toResult, resultVal, hlen]
-  · have hL : ¬ layoutValidSpec _ _ _ _ _ _ := fun h => hv (hb.2 h)
-    simp only [hv, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    rw [ite_eq_right (fun h => hL h.1)]
-    rfl
+      obtain ⟨hlen, hsmall⟩ := opt_some ho rfl; simp only
+      wp_bind (chunked_payload_end_spec len global extra width hg0) => o1 ho1
+      rw [hlen] at ho1; rw [ite_eq_left ⟨hb.1 hv, hsmall⟩, ← ho1]
+      cases o1 <;> simp [WP.spec_ok, toResult, resultVal, hlen]
+  · simp only [hv, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    rw [ite_eq_right (fun h => hv (hb.2 h.1))]; rfl
+
+private theorem chunked_header_geometry_ok_iff (global extra grid decomp perm : Slice Std.Usize)
+    (ranks width : Std.Usize) (g : ChunkedHeaderGeometry)
+    (h : chunked_header_geometry global extra grid decomp perm ranks width = ok (.Ok g)) :
+    layoutValidSpec (global.val.map (·.val)) (extra.val.map (·.val)) (grid.val.map (·.val))
+        (decomp.val.map (·.val)) (perm.val.map (·.val)) ranks.val ∧
+      g.header_len.val = chunkedHeaderBytes global.val.length extra.val.length grid.val.length
+        ranks.val ∧ g.header_len.val ≤ 1048576 ∧
+      g.end.val = g.header_len.val + (global.val.map (·.val)).prod *
+        (extra.val.map (·.val)).prod * width.val ∧ g.end.val < 2 ^ 63 := by
+  obtain ⟨r, hr, hv⟩ := chunked_header_geometry_refines_algorithm global extra grid decomp perm
+    ranks width
+  rw [h, ok.injEq] at hr; subst hr
+  unfold headerGeometrySpec payloadEndSpec at hv; simp only [List.length_map] at hv
+  split_ifs at hv with h1 h2
+  · simp only [Option.map_some, toResult, resultVal, core.result.Result.Ok.injEq,
+      Prod.mk.injEq] at hv
+    exact ⟨h1.1, hv.1, hv.1 ▸ h1.2, by rw [hv.2, hv.1], by omega⟩
+  all_goals simp [toResult, resultVal] at hv
 
 /-- On success the header is exactly `chunkedHeaderBytes`, at most 1 MiB, and the payload
 end is `header_len + global.prod * extra.prod * width < 2^63`. -/
@@ -771,20 +627,8 @@ theorem chunked_header_geometry_ok (global extra grid decomp perm : Slice Std.Us
     g.header_len.val = chunkedHeaderBytes global.val.length extra.val.length grid.val.length
         ranks.val ∧ g.header_len.val ≤ 1048576 ∧
       g.end.val = g.header_len.val + (global.val.map (·.val)).prod *
-        (extra.val.map (·.val)).prod * width.val ∧ g.end.val < 2 ^ 63 := by
-  obtain ⟨r, hr, hv⟩ := chunked_header_geometry_refines_algorithm global extra grid decomp perm
-    ranks width
-  rw [h, ok.injEq] at hr
-  subst hr
-  unfold headerGeometrySpec payloadEndSpec at hv
-  simp only [List.length_map] at hv
-  split_ifs at hv with h1 h2
-  · simp only [Option.map_some, toResult, resultVal, core.result.Result.Ok.injEq,
-      Prod.mk.injEq] at hv
-    obtain ⟨e1, e2⟩ := hv
-    exact ⟨e1, e1 ▸ h1.2, by rw [e2, e1], by omega⟩
-  · simp [toResult, resultVal] at hv
-  · simp [toResult, resultVal] at hv
+        (extra.val.map (·.val)).prod * width.val ∧ g.end.val < 2 ^ 63 :=
+  (chunked_header_geometry_ok_iff global extra grid decomp perm ranks width g h).2
 
 /-- A global product above `usize` is rejected even when an extra extent is zero. -/
 theorem chunked_header_geometry_global_overflow_first
@@ -794,13 +638,10 @@ theorem chunked_header_geometry_global_overflow_first
       ok (.Err .InvalidChunkedMetadata) := by
   obtain ⟨r, hr, hv⟩ := chunked_header_geometry_refines_algorithm global extra grid decomp perm
     ranks width
-  rw [hr]
-  unfold headerGeometrySpec payloadEndSpec at hv
-  simp only [List.length_map] at hv
+  rw [hr]; unfold headerGeometrySpec payloadEndSpec at hv; simp only [List.length_map] at hv
   split_ifs at hv with h1 h2
   · omega
-  · rcases r with _ | e <;> simp_all [toResult, resultVal]
-  · rcases r with _ | e <;> simp_all [toResult, resultVal]
+  all_goals rcases r with _ | e <;> simp_all [toResult, resultVal]
 
 /-! ## Big-endian component swap -/
 
@@ -809,12 +650,12 @@ private theorem reverse_one_chunk_spec (bytes : Slice Std.U8) (start width : Std
     reverse_one_chunk bytes start width ⦃ out => out.length = bytes.length ∧
       ∀ j, out.val[j]! = if start.val ≤ j ∧ j < start.val + width.val
         then bytes.val[2 * start.val + width.val - 1 - j]! else bytes.val[j]! ⦄ := by
-  unfold reverse_one_chunk reverse_one_chunk_loop
+  unfold reverse_one_chunk
   have hmax := Slice.length_ineq bytes
   step*
-  apply loop.spec_decr_nat
-    (measure := fun st : Slice Std.U8 × Std.Usize × Std.Usize => st.2.2.val - st.2.1.val)
-    (inv := fun st => st.1.length = bytes.length ∧ start.val ≤ st.2.1.val ∧
+  wp_loop reverse_one_chunk_loop
+    measure (fun st : Slice Std.U8 × Std.Usize × Std.Usize => st.2.2.val - st.2.1.val)
+    inv (fun st => st.1.length = bytes.length ∧ start.val ≤ st.2.1.val ∧
       st.2.1.val ≤ st.2.2.val ∧ st.2.2.val ≤ start.val + width.val ∧
       st.2.1.val + st.2.2.val = 2 * start.val + width.val ∧
       ∀ j, st.1.val[j]! = if (start.val ≤ j ∧ j < st.2.1.val) ∨
@@ -912,8 +753,8 @@ private theorem chunk_loop_spec (chunk : Slice Std.U8 → Std.Usize → Result (
         ∀ j, out.val[j]! = if j < bytes.length
           then bytes.val[j / c.val * c.val + (c.val - 1 - j % c.val)]! else bytes.val[j]! ⦄ := by
   apply loop.spec_decr_nat
-    (measure := fun st : Slice Std.U8 × Std.Usize => bytes.length - st.2.val)
-    (inv := fun st => st.1.length = bytes.length ∧ st.2.val ≤ bytes.length ∧ c.val ∣ st.2.val ∧
+    («measure» := fun st : Slice Std.U8 × Std.Usize => bytes.length - st.2.val)
+    («inv» := fun st => st.1.length = bytes.length ∧ st.2.val ≤ bytes.length ∧ c.val ∣ st.2.val ∧
       ∀ j, st.1.val[j]! = if j < st.2.val
         then bytes.val[j / c.val * c.val + (c.val - 1 - j % c.val)]! else bytes.val[j]!)
   · rintro ⟨b, st⟩ ⟨hl, hle, hdiv, hj⟩
@@ -923,12 +764,10 @@ private theorem chunk_loop_spec (chunk : Slice Std.U8 → Std.Usize → Result (
     · have hlt' : st < Slice.len b := by scalar_tac
       have hfit : st.val + c.val ≤ bytes.length := chunk_fits hdiv hd hlt
       simp only [hlt', ↓reduceIte]
-      apply WP.spec_bind (hchunk b st (by rw [hl]; exact hfit))
-      intro b' ⟨hl', hj'⟩
+      wp_bind (hchunk b st (by rw [hl]; exact hfit)) => b' ⟨hl', hj'⟩
       have hmax := Slice.length_ineq bytes
-      apply WP.spec_bind (Usize.add_spec (x := st) (y := c) (by scalar_tac))
-      intro st' hst'
-      simp only [WP.spec_ok]
+      wp_bind (Usize.add_spec (x := st) (y := c) (by scalar_tac)) => st' hst'
+      wp_ok
       have hst'v : st'.val = st.val + c.val := by scalar_tac
       refine ⟨⟨by rw [hl', hl], by omega, by rw [hst'v]; exact Nat.dvd_add hdiv (dvd_refl _),
         fun j => ?_⟩, by omega⟩
@@ -949,33 +788,28 @@ private theorem chunk_loop_spec (chunk : Slice Std.U8 → Std.Usize → Result (
   · refine ⟨rfl, by simp, by simp, fun j => ?_⟩
     simp
 
+local macro "reverse_set_prep" fn:ident j:ident "[" posts:Lean.Parser.Tactic.simpLemma,* "]" : tactic =>
+  `(tactic| (
+    unfold $fn ChunkReversed
+    step* <;> try (subst_vars; simp only [Slice.set_length] at *; scalar_tac)
+    subst_vars; refine ⟨by simp, fun $j => ?_⟩
+    simp only [Slice.set_val_eq]
+    repeat rw [getElem!_set_eq _ _ _ _ (by (try simp only [List.length_set]); scalar_tac)]
+    simp only [$posts,*] at *
+    repeat rw [getElem_eq_getElem! _ _ (by scalar_tac)]))
+
 private theorem reverse4_spec (b : Slice Std.U8) (st : Std.Usize) (h : st.val + 4 ≤ b.length) :
     reverse4 b st ⦃ out => ChunkReversed b st.val 4 out ⦄ := by
-  have hl : st.val + 4 ≤ b.val.length := h
-  unfold reverse4 ChunkReversed
-  step* <;> try (subst_vars; simp only [Slice.set_length] at *; scalar_tac)
-  subst_vars
-  refine ⟨by simp, fun j => ?_⟩
-  simp only [Slice.set_val_eq]
-  repeat rw [getElem!_set_eq _ _ _ _ (by (try simp only [List.length_set]); scalar_tac)]
-  simp only [i_post, i1_post, i2_post] at *
-  repeat rw [getElem_eq_getElem! _ _ (by scalar_tac)]
+  have : st.val + 4 ≤ b.val.length := h
+  reverse_set_prep reverse4 j [i_post, i1_post, i2_post]
   split_ifs <;> first | omega | (congr 1; omega) | rfl
 
 private theorem reverse8_spec (b : Slice Std.U8) (st : Std.Usize) (h : st.val + 8 ≤ b.length) :
     reverse8 b st ⦃ out => ChunkReversed b st.val 8 out ⦄ := by
-  have hl : st.val + 8 ≤ b.val.length := h
-  unfold reverse8 ChunkReversed
-  step* <;> try (subst_vars; simp only [Slice.set_length] at *; scalar_tac)
-  subst_vars
-  refine ⟨by simp, fun j => ?_⟩
-  simp only [Slice.set_val_eq]
-  repeat rw [getElem!_set_eq _ _ _ _ (by (try simp only [List.length_set]); scalar_tac)]
-  simp only [i_post, i1_post, i2_post, i3_post, i4_post, i5_post, i6_post] at *
-  repeat rw [getElem_eq_getElem! _ _ (by scalar_tac)]
+  have : st.val + 8 ≤ b.val.length := h
+  reverse_set_prep reverse8 j [i_post, i1_post, i2_post, i3_post, i4_post, i5_post, i6_post]
   by_cases hin : st.val ≤ j ∧ j < st.val + 8
   · obtain ⟨k, rfl⟩ : ∃ k, j = st.val + k := ⟨j - st.val, by omega⟩
-    have hk : k < 8 := by omega
     rw [ite_eq_left hin]
     rcases (show k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 ∨ k = 6 ∨ k = 7 by omega) with
       rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
@@ -1086,19 +920,8 @@ theorem chunked_geometry_offsets_end (global extra grid decomp perm : Slice Std.
     (∀ r < ranks.val, g.header_len.val ≤ (chunkedRankOffsets g.header_len.val width.val counts)[r]!) ∧
       chunkedFinalOffset g.header_len.val width.val counts = g.end.val := by
   intro counts
-  obtain ⟨hh, -, he, -⟩ := chunked_header_geometry_ok global extra grid decomp perm ranks width g h
-  obtain ⟨r, hr, hv⟩ := chunked_header_geometry_refines_algorithm global extra grid decomp perm
-    ranks width
-  rw [h, ok.injEq] at hr
-  subst hr
-  have hL : layoutValidSpec (global.val.map (·.val)) (extra.val.map (·.val))
-      (grid.val.map (·.val)) (decomp.val.map (·.val)) (perm.val.map (·.val)) ranks.val := by
-    unfold headerGeometrySpec at hv
-    simp only [List.length_map] at hv
-    split_ifs at hv with hc
-    · exact hc.1
-    · simp [toResult, resultVal] at hv
-  obtain ⟨-, -, -, -, hdl, -, -, hg0, -, hnd, hdr, -⟩ := hL
+  obtain ⟨⟨-, -, -, -, hdl, -, -, hg0, -, hnd, hdr, -⟩, hh, -, he, -⟩ :=
+    chunked_header_geometry_ok_iff global extra grid decomp perm ranks width g h
   have main := chunked_offsets_disjoint_and_cover (global.val.map (·.val)) (extra.val.map (·.val))
     (grid.val.map (·.val)) (decomp.val.map (·.val)) ranks.val width.val g.header_len.val coords hg0
     (by simpa using hdl) hnd hdr (by simpa using hcoords) hinj (by simpa using hsurj)

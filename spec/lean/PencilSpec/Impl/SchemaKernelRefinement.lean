@@ -26,8 +26,7 @@ namespace PencilSpec.Impl.SchemaKernelRefinement
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Spec.IoPersistence PencilSpec.Algorithm.IoFormat
 open PencilSpec.Impl.SchemaKernel
-open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists lift_wp u64_max_pos u64_max_eq
-  cast_u64_val u64_eq_iff)
+open PencilSpec.Impl.RefinementCommon
 
 /-! ## Commit marker -/
 
@@ -54,24 +53,19 @@ theorem commit_state_exhaustive (value : Std.U64) :
     ∀ reader : Reader, ∃ s, commit_state value = ok s ∧
       (CommitContract reader (marker s) none ↔ value.val = 0x434f_4d4d_4954_5445) := by
   have hci : (0x434f_4d4d_4954_5445 : ℕ) ≠ 0x494e_434f_4d50_4c45 := by norm_num
+  have hok : ∀ s, (s = .Complete ↔ value.val = 0x434f_4d4d_4954_5445) →
+      ∀ reader : Reader, CommitContract reader (marker s) none ↔ value.val = 0x434f_4d4d_4954_5445 := by
+    intro s hs reader; cases reader <;> cases s <;> simp_all [CommitContract, marker]
   unfold commit_state
   by_cases hc : value.val = 0x434f_4d4d_4954_5445
-  · have hc' : value = COMMIT_MARKER := (u64_eq_iff _ _).2 (by rw [hc, commit_marker_val])
-    simp only [eq_true hc', ↓reduceIte]
-    refine ⟨by simp [hc], by simp [hc, hci], by simp [hc], fun reader => ⟨_, rfl, ?_⟩⟩
-    cases reader <;> simp [CommitContract, marker, hc]
-  · have hc' : value ≠ COMMIT_MARKER := fun h => hc (by rw [h, commit_marker_val])
-    simp only [eq_false hc', ↓reduceIte]
+  · simp only [eq_true ((u64_eq_iff value COMMIT_MARKER).2 (by rw [hc, commit_marker_val])), ↓reduceIte]
+    exact ⟨by simp [hc], by simp [hc, hci], by simp [hc], fun r => ⟨_, rfl, hok _ (by simp [hc]) r⟩⟩
+  · simp only [eq_false (fun h : value = COMMIT_MARKER => hc (by rw [h, commit_marker_val])), ↓reduceIte]
     by_cases hi : value.val = 0x494e_434f_4d50_4c45
-    · have hi' : value = INCOMPLETE_MARKER :=
-        (u64_eq_iff _ _).2 (by rw [hi, incomplete_marker_val])
-      simp only [eq_true hi', ↓reduceIte]
-      refine ⟨by simp [hc], by simp [hi], by simp [hi], fun reader => ⟨_, rfl, ?_⟩⟩
-      cases reader <;> simp [CommitContract, marker, hc]
-    · have hi' : value ≠ INCOMPLETE_MARKER := fun h => hi (by rw [h, incomplete_marker_val])
-      simp only [eq_false hi', ↓reduceIte]
-      refine ⟨by simp [hc], by simp [hi], by simp [hc, hi], fun reader => ⟨_, rfl, ?_⟩⟩
-      cases reader <;> simp [CommitContract, marker, hc]
+    · simp only [eq_true ((u64_eq_iff value INCOMPLETE_MARKER).2 (by rw [hi, incomplete_marker_val])), ↓reduceIte]
+      exact ⟨by simp [hc], by simp [hi], by simp [hi], fun r => ⟨_, rfl, hok _ (by simp [hc]) r⟩⟩
+    · simp only [eq_false (fun h : value = INCOMPLETE_MARKER => hi (by rw [h, incomplete_marker_val])), ↓reduceIte]
+      exact ⟨by simp [hc], by simp [hi], by simp [hc, hi], fun r => ⟨_, rfl, hok _ (by simp [hc]) r⟩⟩
 
 /-! ## Rank bounds -/
 
@@ -109,60 +103,36 @@ private lemma same_extents_loop_spec (stored : Slice Std.U64) (expected : Slice 
     (hlen : stored.length = expected.length) :
     same_extents_loop stored expected 0#usize ⦃ b =>
       b = decide (stored.val.map (·.val) = expected.val.map (·.val)) ⦄ := by
-  unfold same_extents_loop
-  apply loop.spec_decr_nat (measure := fun a : Std.Usize => stored.length - a.val)
-    (inv := fun a => a.val ≤ stored.length ∧
+  wp_slice_loop' same_extents_loop body same_extents_loop.body
+    measure (fun a : Std.Usize => stored.length - a.val)
+    inv (fun a => a.val ≤ stored.length ∧
       ∀ i (hi : i < a.val) (h1 : i < stored.length) (h2 : i < expected.length),
         stored.val[i].val = expected.val[i].val)
-  · rintro a ⟨ha, hpre⟩
-    unfold same_extents_loop.body
-    by_cases hlt : a.val < stored.length
-    · have hlt' : a < Slice.len stored := by simpa using hlt
-      have hlt2 : a.val < expected.length := hlen ▸ hlt
-      simp only [hlt', ↓reduceIte]
-      apply WP.spec_bind (Slice.index_usize_spec stored a hlt)
-      intro x hx
-      apply WP.spec_bind (Slice.index_usize_spec expected a hlt2)
-      intro y hy
-      apply WP.spec_bind (lift_wp _)
-      intro z hz
-      have hzv : z.val = y.val := by rw [← hz, cast_u64_val]
-      by_cases hne : x.val = z.val
-      · have : ¬ (x != z) = true := by simp [(u64_eq_iff x z).2 hne]
-        simp only [this, Bool.false_eq_true, ↓reduceIte]
-        apply WP.spec_bind (Usize.add_spec (x := a) (y := 1#usize)
-          (by have h1 := Slice.length_ineq stored; have h2 : a.val < stored.val.length := hlt
-              simp; omega))
-        intro a1 ha1
-        simp only [WP.spec_ok]
-        have ha1' : a1.val = a.val + 1 := by simpa using ha1
-        refine ⟨⟨by omega, fun i hi h1 h2 => ?_⟩, by omega⟩
-        rcases Nat.lt_succ_iff_lt_or_eq.1 (ha1' ▸ hi) with hi | hi
-        · exact hpre i hi h1 h2
-        · subst hi hx hy
-          rw [hne, hzv]
-      · have : (x != z) = true := by simp [(u64_eq_iff x z).not.2 hne]
-        simp only [this, ↓reduceIte, WP.spec_ok]
-        symm
-        simp only [decide_eq_false_iff_not]
-        intro heq
-        have hat := congrArg (fun l => l[a.val]?) heq
-        simp only [List.getElem?_map] at hat
-        rw [List.getElem?_eq_getElem hlt, List.getElem?_eq_getElem hlt2] at hat
-        simp only [Option.map_some, Option.some.injEq] at hat
-        subst hx hy
-        exact hne (by rw [hat, hzv])
-    · have hge : ¬ a < Slice.len stored := by simpa using hlt
-      simp only [hge, ↓reduceIte, WP.spec_ok]
-      symm
-      simp only [decide_eq_true_eq]
-      apply List.ext_getElem (by simp [hlen])
-      intro i h1 h2
-      simp only [List.getElem_map]
-      have h3 : stored.val.length = stored.length := rfl
-      have h4 : expected.val.length = expected.length := rfl
-      simp only [List.length_map] at h1 h2
-      exact hpre i (by omega) (by omega) (by omega)
+    as a ⟨ha, hpre⟩ if hlt | hge
+  · have hlt2 : a.val < expected.length := hlen ▸ hlt
+    wp_idx stored a as x hx
+    wp_idx expected a as y hy
+    wp_bind (lift_wp _) => z hz
+    have hzv : z.val = y.val := by rw [← hz, cast_u64_val]
+    by_cases hne : x.val = z.val
+    · simp only [u64_bne_false hne, Bool.false_eq_true, ↓reduceIte]
+      wp_step_i stored a as a1 ha1'
+      wp_ok; refine ⟨⟨by omega, fun i hi h1 h2 => ?_⟩, by omega⟩
+      rcases Nat.lt_succ_iff_lt_or_eq.1 (ha1' ▸ hi) with hi | hi
+      · exact hpre i hi h1 h2
+      · subst hi hx hy; rw [hne, hzv]
+    · simp only [u64_bne_true hne, ↓reduceIte, WP.spec_ok]
+      refine (decide_eq_false fun heq => hne ?_).symm
+      have hat := congrArg (·[a.val]?) heq
+      simp only [List.getElem?_map, List.getElem?_eq_getElem hlt,
+        List.getElem?_eq_getElem hlt2, Option.map_some, Option.some.injEq] at hat
+      subst hx hy; rw [hat, hzv]
+  · wp_ok
+    symm; simp only [decide_eq_true_eq]
+    apply List.ext_getElem (by simp [hlen])
+    intro i h1 h2
+    simp only [List.length_map, Slice.length] at h1 h2 hge
+    simpa using hpre i (by omega) h1 h2
   · exact ⟨by simp, fun i hi => absurd hi (by simp)⟩
 
 /-- `same_extents` holds exactly when the stored `u64` extents equal the expected `usize`
@@ -176,22 +146,10 @@ theorem same_extents_iff (stored : Slice Std.U64) (expected : Slice Std.Usize) :
       ok (decide (stored.val.map (·.val) = expected.val.map (·.val))) := by
     unfold same_extents
     by_cases hlen : stored.length = expected.length
-    · have hne : ¬ (Slice.len stored != Slice.len expected) = true := by
-        simp only [bne_iff_ne, ne_eq, Decidable.not_not]
-        exact UScalar.eq_of_val_eq (by simpa using hlen)
-      simp only [hne, Bool.false_eq_true, ↓reduceIte]
-      obtain ⟨v, hv, hP⟩ := wp_spec_to_exists (same_extents_loop_spec stored expected hlen)
-      rw [hv, hP]
-    · have hne : (Slice.len stored != Slice.len expected) = true := by
-        simp only [bne_iff_ne, ne_eq]
-        intro h
-        exact hlen (by simpa using congrArg UScalar.val h)
-      simp only [hne, ↓reduceIte]
-      congr 1
-      symm
-      simp only [decide_eq_false_iff_not]
-      intro h
-      exact hlen (by simpa using congrArg List.length h)
+    · obtain ⟨v, hv, hP⟩ := wp_spec_to_exists (same_extents_loop_spec stored expected hlen)
+      simp [slice_len_eq_false hlen, hv, hP]
+    · simp only [slice_len_ne_true hlen, ↓reduceIte, Result.ok.injEq]
+      exact (decide_eq_false fun e => hlen (by simpa using congrArg List.length e)).symm
   exact ⟨h, by rw [h]; simp⟩
 
 /-! ## Writer grid -/
@@ -199,92 +157,41 @@ theorem same_extents_iff (stored : Slice Std.U64) (expected : Slice Std.Usize) :
 private lemma left_product_fits_spec (values : Slice Std.U64) :
     left_product_fits values ⦃ b =>
       b = (checkedPrefix U64.max 1 (values.val.map (·.val))).isSome ⦄ := by
-  unfold left_product_fits left_product_fits_loop
-  apply loop.spec_decr_nat (measure := fun st : Std.U64 × Std.Usize => values.length - st.2.val)
-    (inv := fun st => st.2.val ≤ values.length ∧
+  wp_slice_loop left_product_fits left_product_fits_loop body left_product_fits_loop.body
+    measure (fun st : Std.U64 × Std.Usize => values.length - st.2.val)
+    inv (fun st => st.2.val ≤ values.length ∧
       checkedPrefix U64.max 1 (values.val.map (·.val)) =
         checkedPrefix U64.max st.1.val ((values.val.map (·.val)).drop st.2.val))
-  · rintro ⟨p, a⟩ ⟨ha, hp⟩
-    dsimp only at ha hp ⊢
-    unfold left_product_fits_loop.body
-    by_cases hlt : a.val < values.length
-    · have hlt' : a < Slice.len values := by simpa using hlt
-      simp only [hlt', ↓reduceIte]
-      apply WP.spec_bind (Slice.index_usize_spec values a hlt)
-      intro x hx
-      apply WP.spec_bind (lift_wp _)
-      intro o ho
-      have hchk := U64.checked_mul_bv_spec p x
-      rw [ho] at hchk
-      have hlen : a.val < (values.val.map (·.val)).length := by simpa using hlt
-      have hdrop : (values.val.map (·.val)).drop a.val =
-          x.val :: (values.val.map (·.val)).drop (a.val + 1) := by
-        rw [List.drop_eq_getElem_cons hlen, List.getElem_map, hx]
-      cases o with
-      | none =>
-        simp only [WP.spec_ok]
-        rw [hp, hdrop]
-        simp [checkedPrefix, not_le.2 hchk]
-      | some next =>
-        obtain ⟨hle, hnext, _⟩ := hchk
-        apply WP.spec_bind (Usize.add_spec (x := a) (y := 1#usize)
-          (by have h1 := Slice.length_ineq values; have h2 : a.val < values.val.length := hlt
-              simp; omega))
-        intro a1 ha1
-        simp only [WP.spec_ok]
-        have ha1' : a1.val = a.val + 1 := by simpa using ha1
-        refine ⟨⟨by omega, ?_⟩, by omega⟩
-        rw [hp, hdrop]
-        simp only [checkedPrefix, hle, ↓reduceIte]
-        rw [ha1', hnext]
-    · have hge : ¬ a < Slice.len values := by simpa using hlt
-      simp only [hge, ↓reduceIte, WP.spec_ok]
-      have hall : (values.val.map (·.val)).drop a.val = [] :=
-        List.drop_of_length_le (by simp at *; omega)
-      rw [hp, hall]
-      simp [checkedPrefix]
-  · exact ⟨by simp, by simp⟩
+    as ⟨p, a⟩ ⟨ha, hp⟩ if hlt | hge
+  · wp_idx values a as x hx
+    have hdrop := hx ▸ slice_map_drop values (·.val) a.val hlt
+    wp_u64_checked_mul hchk | next hnext hle
+    · wp_ok (by rw [hp, hdrop]; simp [checkedPrefix, not_le.2 hchk])
+    · wp_step_i values a as a1 ha1'
+      wp_ok ⟨⟨by omega, by rw [hp, hdrop]; simp [checkedPrefix, hle, ha1', hnext]⟩, by omega⟩
+  · wp_ok (by rw [hp, slice_map_drop_eq_nil values _ hge]; simp [checkedPrefix])
 
 private lemma all_positive_spec (values : Slice Std.U64) :
     all_positive values ⦃ b => b = decide (∀ v ∈ values.val.map (·.val), 0 < v) ⦄ := by
-  unfold all_positive all_positive_loop
-  apply loop.spec_decr_nat (measure := fun a : Std.Usize => values.length - a.val)
-    (inv := fun a => a.val ≤ values.length ∧ ∀ y ∈ values.val.take a.val, y.val ≠ 0)
-  · rintro a ⟨ha, hpre⟩
-    unfold all_positive_loop.body
-    by_cases hlt : a.val < values.length
-    · have hlt' : a < Slice.len values := by simpa using hlt
-      simp only [hlt', ↓reduceIte]
-      apply WP.spec_bind (Slice.index_usize_spec values a hlt)
-      intro x hx
-      by_cases hz : x.val = 0
-      · simp only [(u64_eq_iff x 0#u64).2 hz, ↓reduceIte, WP.spec_ok]
-        symm
-        simp only [decide_eq_false_iff_not, List.mem_map, not_forall]
-        exact ⟨x.val, ⟨x, hx ▸ List.getElem_mem hlt, rfl⟩, by omega⟩
-      · simp only [mt (u64_eq_iff x 0#u64).1 hz, ↓reduceIte]
-        apply WP.spec_bind (Usize.add_spec (x := a) (y := 1#usize)
-          (by have h1 := Slice.length_ineq values; have h2 : a.val < values.val.length := hlt
-              simp; omega))
-        intro a1 ha1
-        simp only [WP.spec_ok]
-        have ha1' : a1.val = a.val + 1 := by simpa using ha1
-        refine ⟨⟨by omega, ?_⟩, by omega⟩
-        rw [ha1', List.take_add_one, List.getElem?_eq_getElem hlt]
-        intro y hy
-        rcases List.mem_append.1 hy with hy | hy
-        · exact hpre y hy
-        · simp only [Option.toList_some, List.mem_singleton] at hy
-          exact hy ▸ hx ▸ hz
-    · have hge : ¬ a < Slice.len values := by simpa using hlt
-      simp only [hge, ↓reduceIte, WP.spec_ok]
-      have hall : values.val.take a.val = values.val := List.take_of_length_le (by simp at *; omega)
-      rw [hall] at hpre
-      symm
-      simp only [decide_eq_true_eq, List.mem_map]
-      rintro _ ⟨y, hy, rfl⟩
-      exact Nat.pos_of_ne_zero (hpre y hy)
-  · exact ⟨by simp, by simp⟩
+  wp_slice_loop all_positive all_positive_loop body all_positive_loop.body
+    measure (fun a : Std.Usize => values.length - a.val)
+    inv (fun a => a.val ≤ values.length ∧ ∀ y ∈ values.val.take a.val, y.val ≠ 0)
+    as a ⟨ha, hpre⟩ if hlt | hge
+  · wp_idx values a as x hx
+    by_cases hz : x.val = 0
+    · simp only [(u64_eq_zero_iff x).2 hz, ↓reduceIte, WP.spec_ok]
+      refine (decide_eq_false fun hall => ?_).symm
+      exact Nat.ne_of_gt (hall _ (List.mem_map.2 ⟨x, hx ▸ List.getElem_mem hlt, rfl⟩)) hz
+    · simp only [mt (u64_eq_zero_iff x).1 hz, ↓reduceIte]
+      wp_step_i values a as a1 ha1'
+      wp_ok; refine ⟨⟨by omega, ?_⟩, by omega⟩
+      rw [ha1', List.take_add_one, List.getElem?_eq_getElem hlt]
+      intro y hy; rcases List.mem_append.1 hy with hy | hy
+      · exact hpre y hy
+      · simp at hy; exact hy ▸ hx ▸ hz
+  · rw [slice_take_eq_self values hge] at hpre
+    wp_ok (decide_eq_true fun _ h => by
+      obtain ⟨y, hy, rfl⟩ := List.mem_map.1 h; exact Nat.pos_of_ne_zero (hpre y hy)).symm
 
 private lemma checkedPrefix_pos {g : List ℕ} (hz : 0 ∉ g) :
     checkedPrefix U64.max 1 g = if g.prod ≤ U64.max then some g.prod else none := by
@@ -299,37 +206,28 @@ private lemma check_writer_grid_spec (grid : Slice Std.U64) (spatial_rank : Std.
             ∀ v ∈ grid.val.map (·.val), 0 < v then .Ok () else .Err .Invalid)
       else .Err .Overflow ⦄ := by
   unfold check_writer_grid
-  apply WP.spec_bind (left_product_fits_spec grid)
-  intro b hb
+  wp_bind (left_product_fits_spec grid) => b hb
   cases hf : (checkedPrefix U64.max 1 (grid.val.map (·.val))).isSome
   · simp [hb, hf, WP.spec_ok]
   · simp only [hb, hf, ↓reduceIte]
-    apply WP.spec_bind (core.slice.Slice.is_empty_spec grid)
-    intro e he
+    wp_bind (core.slice.Slice.is_empty_spec grid) => e he
     by_cases hemp : grid.val = []
-    · have : e = true := by simpa [hemp] using he
-      simp [this, hemp, WP.spec_ok]
-    · have : e = false := by
-        cases e
-        · rfl
-        · have : grid.length = 0 := by simpa using he
-          exact absurd (List.eq_nil_of_length_eq_zero this) hemp
-      simp only [this, Bool.false_eq_true, ↓reduceIte]
+    · simp [show e = true by simpa [hemp] using he, hemp, WP.spec_ok]
+    · have hef : e = false := Bool.eq_false_iff.2 fun h =>
+        hemp (List.eq_nil_of_length_eq_zero (by simpa [h] using he))
+      simp only [hef, Bool.false_eq_true, ↓reduceIte]
       by_cases hr : grid.length ≤ spatial_rank.val
-      · have hgt : ¬ Slice.len grid > spatial_rank := by
-          simp only [gt_iff_lt, UScalar.lt_equiv, Slice.len_val, not_lt]; exact hr
-        simp only [hgt, ↓reduceIte]
-        apply WP.spec_bind (all_positive_spec grid)
-        intro p hp
+      · simp only [show ¬ Slice.len grid > spatial_rank by
+          simp [gt_iff_lt, UScalar.lt_equiv, not_lt]; exact hr, ↓reduceIte]
+        wp_bind (all_positive_spec grid) => p hp
         cases hpos : decide (∀ v ∈ grid.val.map (·.val), 0 < v)
-        · have : ¬ ∀ a ∈ grid.val, 0 < a.val := by simpa using hpos
-          simp [hp, this]
+        · simp [hp, show ¬ ∀ a ∈ grid.val, 0 < a.val by simpa using hpos]
         · have hc : grid.val ≠ [] ∧ grid.length ≤ spatial_rank.val ∧
               ∀ v ∈ grid.val.map (·.val), 0 < v := ⟨hemp, hr, of_decide_eq_true hpos⟩
           simp only [eq_true hc, ↓reduceIte, hp, hpos, WP.spec_ok]
       · have hgt : Slice.len grid > spatial_rank := by
           simp only [gt_iff_lt, UScalar.lt_equiv, Slice.len_val]; omega
-        simp [hgt, hr, WP.spec_ok]
+        simp [hgt, hr]
 
 /-- The writer-grid check refines both backends. MPI v1 (`mpi_io.rs`) reports `Overflow`
 exactly when the left-to-right checked `u64` product (`Algorithm.IoFormat.checkedPrefix`,
@@ -361,25 +259,18 @@ theorem check_writer_grid_refines_both_backends (grid : Slice Std.U64)
     unfold ZeroFirstCheckedProductSpec
     by_cases h : (grid.val.map (·.val)).prod ≤ U64.max <;> simp [hz, h]
   cases hf : (checkedPrefix U64.max 1 (grid.val.map (·.val))).isSome
-  · have hn : checkedPrefix U64.max 1 (grid.val.map (·.val)) = none := by
-      simpa using hf
+  · have hn : checkedPrefix U64.max 1 (grid.val.map (·.val)) = none := by simpa using hf
     refine ⟨by simp [hn], by simp, ?_⟩
     simp only [Bool.false_eq_true, ↓reduceIte, reduceCtorEq, false_iff, not_and]
-    intro _ _ hpos hz
-    simpa [hf] using (hzf hpos).1 hz
+    exact fun _ _ hpos hz => by simpa [hf] using (hzf hpos).1 hz
   · have hn : checkedPrefix U64.max 1 (grid.val.map (·.val)) ≠ none := by
       simpa [Option.isSome_iff_ne_none] using hf
     by_cases hc : grid.val ≠ [] ∧ grid.length ≤ spatial_rank.val ∧
         ∀ v ∈ grid.val.map (·.val), 0 < v
     · simp only [eq_true hc, ↓reduceIte]
-      refine ⟨by simp [hn], by simp, ?_⟩
-      simp only [true_iff]
-      exact ⟨hc.1, hc.2.1, hc.2.2, (hzf hc.2.2).2 hf⟩
+      exact ⟨by simp [hn], by simp, by simp only [true_iff]; exact ⟨hc.1, hc.2.1, hc.2.2, (hzf hc.2.2).2 hf⟩⟩
     · simp only [eq_false hc, ↓reduceIte]
-      refine ⟨by simp [hn], ?_, ?_⟩
-      · simp
-      simp only [reduceCtorEq, false_iff]
-      exact fun h => hc ⟨h.1, h.2.1, h.2.2.1⟩
+      exact ⟨by simp [hn], by simp, by simp only [reduceCtorEq, false_iff]; exact fun h => hc ⟨h.1, h.2.1, h.2.2.1⟩⟩
 
 /-! ## Reversed logical-axis mapping -/
 
@@ -402,37 +293,20 @@ private lemma native_axis_slot_spec (s e pos : Std.Usize) :
             | .Extra axis => axis.val < e.val) ∧
           logicalIndex s.val slot = s.val + e.val - 1 - pos.val ⦄ := by
   unfold native_axis_slot
-  apply WP.spec_bind (lift_wp _)
-  intro o ho
-  have hchk := Usize.checked_add_bv_spec s e
-  rw [ho] at hchk
-  cases o with
-  | none => simp [WP.spec_ok, hchk]
-  | some total =>
-    obtain ⟨hle, htot, _⟩ := hchk
-    by_cases hge : pos.val ≥ total.val
-    · have : pos ≥ total := by simpa using hge
-      simp only [this, ↓reduceIte, WP.spec_ok]
-      omega
-    · have : ¬ pos ≥ total := by simpa using hge
-      simp only [this, ↓reduceIte]
-      apply WP.spec_bind (Usize.sub_spec (x := total) (y := 1#usize) (by simp; omega))
-      intro i hi
-      apply WP.spec_bind (Usize.sub_spec (x := i) (y := pos) (by simp at hi; omega))
-      intro logical hl
-      have hi' : i.val = total.val - 1 := by simpa using hi.1
-      have hl' : logical.val = total.val - 1 - pos.val := by rw [hl.1, hi']
-      by_cases hsp : logical.val < s.val
-      · have : logical < s := by simpa using hsp
-        simp only [this, ↓reduceIte, WP.spec_ok, logicalIndex]
-        omega
-      · have : ¬ logical < s := by simpa using hsp
-        simp only [this, ↓reduceIte]
-        apply WP.spec_bind (Usize.sub_spec (x := logical) (y := s) (by omega))
-        intro a ha
-        simp only [WP.spec_ok, logicalIndex]
-        have ha' : a.val = logical.val - s.val := ha.1
-        omega
+  wp_checked_add' hchk | total htot hle
+  · simp [WP.spec_ok, hchk]
+  · by_cases hge : pos.val ≥ total.val
+    · simp only [show pos ≥ total by simpa using hge, ↓reduceIte, WP.spec_ok]; omega
+    · simp only [show ¬ pos ≥ total by simpa using hge, ↓reduceIte]
+      wp_bind (Usize.sub_spec (x := total) (y := 1#usize) (by simp; omega)) => i hi
+      wp_bind (Usize.sub_spec (x := i) (y := pos) (by simp at hi; omega)) => logical hl
+      have hl' : logical.val = total.val - 1 - pos.val := by
+        have : i.val = total.val - 1 := by simpa using hi.1
+        rw [hl.1, this]
+      wp_if_ult hsp | hsp
+      · simp only [WP.spec_ok, logicalIndex]; omega
+      · wp_bind (Usize.sub_spec (x := logical) (y := s) (by omega)) => a ha
+        simp only [WP.spec_ok, logicalIndex]; have := ha.1; omega
 
 /-- `native_axis_slot` is total. It returns `none` exactly when `spatial_rank + extra_rank`
 overflows `usize` or `native_pos` is out of range. Otherwise native position `p` maps to
@@ -451,35 +325,22 @@ theorem native_axis_slot_bijection_reverse {α : Type} (global extra : List α)
         slotExtent global extra slot = (global ++ extra).reverse[pos.val]?) ∧
     (∀ p q : Std.Usize, ∀ slot, native_axis_slot s e p = ok (some slot) →
       native_axis_slot s e q = ok (some slot) → p = q) := by
-  have hspec := native_axis_slot_spec s e
+  have hspec := fun p => wp_spec_to_exists (native_axis_slot_spec s e p)
   refine ⟨fun pos => ?_, fun hfit pos hpos => ?_, fun p q slot hp hq => ?_⟩
-  · obtain ⟨o, ho, hP⟩ := wp_spec_to_exists (hspec pos)
-    refine ⟨o, ho, ?_⟩
-    cases o with
-    | none => simpa using hP
-    | some slot => simp only [reduceCtorEq, false_iff, not_or, not_lt, not_le]; omega
-  · obtain ⟨o, ho, hP⟩ := wp_spec_to_exists (hspec pos)
+  · obtain ⟨o, ho, hP⟩ := hspec pos
+    exact ⟨o, ho, by cases o <;> [simpa using hP; (simp; omega)]⟩
+  · obtain ⟨o, ho, hP⟩ := hspec pos
     cases o with
     | none => dsimp only at hP; omega
     | some slot =>
       obtain ⟨_, _, hbound, hidx⟩ := hP
       refine ⟨slot, ho, hidx, by omega, ?_⟩
-      have hlen : pos.val < (global ++ extra).length := by simp; omega
-      rw [List.getElem?_reverse hlen, List.length_append, hs, he, ← hidx]
-      cases slot with
-      | Spatial axis =>
-        simp only [logicalIndex, slotExtent] at hbound ⊢
-        rw [List.getElem?_append_left (by omega)]
-      | Extra axis =>
-        simp only [logicalIndex, slotExtent] at hbound ⊢
-        rw [List.getElem?_append_right (by omega), hs, Nat.add_sub_cancel_left]
-  · obtain ⟨o, ho, hP⟩ := wp_spec_to_exists (hspec p)
-    obtain ⟨o', ho', hP'⟩ := wp_spec_to_exists (hspec q)
-    rw [hp, ok.injEq] at ho
-    rw [hq, ok.injEq] at ho'
-    subst ho ho'
-    obtain ⟨hp1, _, _, hpi⟩ := hP
-    obtain ⟨hq1, _, _, hqi⟩ := hP'
+      rw [List.getElem?_reverse (by simp; omega), List.length_append, hs, he, ← hidx]
+      cases slot <;> simp only [logicalIndex, slotExtent] at hbound ⊢
+      · rw [List.getElem?_append_left (by omega)]
+      · rw [List.getElem?_append_right (by omega), hs, Nat.add_sub_cancel_left]
+  · obtain ⟨_, ho, hP⟩ := hspec p; obtain ⟨_, ho', hP'⟩ := hspec q
+    rw [hp, ok.injEq] at ho; rw [hq, ok.injEq] at ho'; subst ho ho'
     exact UScalar.eq_of_val_eq (by omega)
 
 /-- On natural-number extents the native slots enumerate `mpiSubarrayDims global extra w`

@@ -479,4 +479,100 @@ scoped macro "wp_if_ult" hlt:ident hlt':ident "|" hge:ident : tactic =>
 scoped macro "wp_ok" t:(colGt term) : tactic => `(tactic| (apply (WP.spec_ok _).2; (try dsimp only); exact $t))
 scoped macro "wp_ok" : tactic => `(tactic| (apply (WP.spec_ok _).2; try dsimp only))
 
+lemma set_append_drop {α : Type} (acc l : List α) (x : α) (h : acc.length < l.length) :
+    (acc ++ l.drop acc.length).set acc.length x = acc ++ x :: l.drop (acc.length + 1) := by
+  rw [List.set_append_right _ _ (le_refl _), Nat.sub_self, List.drop_eq_getElem_cons h]; rfl
+
+lemma slice_map_take_succ {α β : Type} (s : Slice α) (f : α → β) (j : ℕ) (hj : j < s.length) :
+    (s.val.map f).take (j + 1) = (s.val.map f).take j ++ [f (s.val[j]'hj)] := by
+  rw [List.take_add_one, List.getElem?_eq_getElem (by simpa [Slice.length] using hj),
+    List.getElem_map]; rfl
+
+lemma slice_take_eq_self {α : Type} (s : Slice α) {n : ℕ} (h : s.length ≤ n) :
+    s.val.take n = s.val := List.take_of_length_le h
+
+lemma slice_map_take_eq_self {α β : Type} (s : Slice α) (f : α → β) {n : ℕ} (h : s.length ≤ n) :
+    (s.val.map f).take n = s.val.map f := List.take_of_length_le (by simpa [Slice.length] using h)
+
+lemma slice_map_drop_eq_nil {α β : Type} (s : Slice α) (f : α → β) {n : ℕ} (h : s.length ≤ n) :
+    (s.val.map f).drop n = [] := List.drop_of_length_le (by simpa [Slice.length] using h)
+
+lemma bmod_small_pow (n x : ℕ) (hx : 2 * x < 2 ^ n) : (x : ℤ).bmod (2 ^ n) = x := by
+  have hlt : (x : ℤ) < ((2 ^ n : ℕ) : ℤ) := by exact_mod_cast (show x < 2 ^ n by omega)
+  rw [Int.bmod_def, Int.emod_eq_of_lt (by omega) hlt]
+  split_ifs <;> omega
+
+lemma cast_u64_usize_max : (UScalar.cast .U64 core.num.Usize.MAX).val = Usize.max := by
+  rw [cast_u64_val]; rfl
+
+lemma mod_usize_pow (x : ℕ) (h : x ≤ Usize.max) : x % 2 ^ System.Platform.numBits = x := by
+  have := Nat.one_le_two_pow (n := System.Platform.numBits)
+  rw [usize_max_eq] at h; exact Nat.mod_eq_of_lt (by omega)
+
+lemma usize_eq_iff (x y : Std.Usize) : x = y ↔ x.val = y.val :=
+  ⟨fun h => h ▸ rfl, fun h => UScalar.eq_of_val_eq h⟩
+
+lemma u64_bne_true {x y : Std.U64} (h : x.val ≠ y.val) : (x != y) = true :=
+  (u64_bne_iff x y).2 h
+
+lemma u64_bne_false {x y : Std.U64} (h : x.val = y.val) : (x != y) = false := by
+  simp [(u64_eq_iff x y).2 h]
+
+lemma u64_checked_mul_cases {β : Type} (x y : Std.U64) (k : Option Std.U64 → Result β)
+    (P : β → Prop) (hn : U64.max < x.val * y.val → k none ⦃ P ⦄)
+    (hs : ∀ z : Std.U64, z.val = x.val * y.val → x.val * y.val ≤ U64.max → k (some z) ⦃ P ⦄) :
+    Std.bind (lift (U64.checked_mul x y)) k ⦃ P ⦄ := by
+  have hc := U64.checked_mul_bv_spec x y
+  apply WP.spec_bind (lift_spec _); rintro o rfl
+  cases ho : U64.checked_mul x y with
+  | none => rw [ho] at hc; exact hn hc
+  | some z => rw [ho] at hc; exact hs z hc.2.1 hc.1
+
+lemma u64_checked_add_cases {β : Type} (x y : Std.U64) (k : Option Std.U64 → Result β)
+    (P : β → Prop) (hn : U64.max < x.val + y.val → k none ⦃ P ⦄)
+    (hs : ∀ z : Std.U64, z.val = x.val + y.val → x.val + y.val ≤ U64.max → k (some z) ⦃ P ⦄) :
+    Std.bind (lift (U64.checked_add x y)) k ⦃ P ⦄ := by
+  have hc := U64.checked_add_bv_spec x y
+  apply WP.spec_bind (lift_spec _); rintro o rfl
+  cases ho : U64.checked_add x y with
+  | none => rw [ho] at hc; exact hn hc
+  | some z => rw [ho] at hc; exact hs z hc.2.1 hc.1
+
+scoped macro "wp_u64_checked_mul" hn:ident "|" z:ident hz:ident hle:ident : tactic =>
+  `(tactic| refine u64_checked_mul_cases _ _ _ _ (fun $hn => ?_) (fun $z $hz $hle => ?_))
+
+scoped macro "wp_u64_checked_add" hn:ident "|" z:ident hz:ident hle:ident : tactic =>
+  `(tactic| refine u64_checked_add_cases _ _ _ _ (fun $hn => ?_) (fun $z $hz $hle => ?_))
+
+scoped macro "wp_if_lt" hlt:ident "|" hge:ident : tactic =>
+  `(tactic| refine wp_if_slice_lt (fun _ $hlt => ?_) (fun _ $hge => ?_))
+
+scoped macro "wp_if_ult" hlt:ident "|" hge:ident : tactic =>
+  `(tactic| refine wp_if_usize_lt (fun _ $hlt => ?_) (fun _ $hge => ?_))
+
+scoped macro "wp_idx" s:term:max i:term:max "as" x:ident hx:ident : tactic =>
+  `(tactic| wp_bind (Slice.index_usize_spec $s $i (by first | assumption | (simp only [Slice.length] at *; omega))) => $x $hx)
+
+scoped macro "wp_upd" s:term:max i:term:max v:term:max "as" y:ident hy:ident : tactic =>
+  `(tactic| wp_bind (Slice.update_spec $s $i $v (by first | assumption | (simp only [Slice.length] at *; omega))) => $y $hy)
+
+scoped macro "wp_step_i" s:term:max i:term:max "as" j:ident hj:ident : tactic =>
+  `(tactic| wp_bind (add_one_spec $s $i (by first | assumption | (simp only [Slice.length] at *; omega))) => $j $hj)
+
+scoped macro "wp_slice_loop'" ids:ident+ "body" bodyId:ident
+    "measure" m:term:max "inv" iv:term:max "as" p:rintroPat+ "if" hlt:ident "|" hge:ident : tactic =>
+  `(tactic| (
+    wp_loop $ids* measure $m inv $iv
+    on_goal 1 => (rintro $p*; (try dsimp only at *); unfold $bodyId; wp_if_lt $hlt | $hge)))
+
+scoped macro "wp_slice_loop" ids:ident+ "body" bodyId:ident
+    "measure" m:term:max "inv" iv:term:max "as" p:rintroPat+ "if" hlt:ident "|" hge:ident : tactic =>
+  `(tactic| (
+    wp_slice_loop' $ids* body $bodyId measure $m inv $iv as $p* if $hlt | $hge
+    on_goal 3 => first | rfl | simp | refine ⟨by simp, by simp⟩ | refine ⟨by simp, by simp, by simp⟩))
+
+scoped macro "kernel_result_finish" "[" sims:Lean.Parser.Tactic.simpLemma,* "]" : tactic =>
+  `(tactic| (subst_vars; split_ifs <;> simp_all [$sims,*] <;>
+    first | omega | scalar_tac | exact mod_usize_pow _ (by omega)))
+
 end PencilSpec.Impl.RefinementCommon
