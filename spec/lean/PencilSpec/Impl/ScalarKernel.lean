@@ -19,73 +19,15 @@ set_option maxRecDepth 2048
 namespace PencilSpec.Impl.ScalarKernel
 
 /-- [scalar_kernel::PartitionKernelError]
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 9:0-14:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 3:0-6:1
     Visibility: public -/
 @[discriminant isize]
 inductive PartitionKernelError where
 | ZeroPartitions : PartitionKernelError
 | CoordinateOutOfBounds : PartitionKernelError
 
-/-- [scalar_kernel::{impl core::clone::Clone for scalar_kernel::PartitionKernelError}::clone]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 8:9-8:14
-    Visibility: public -/
-def PartitionKernelError.Insts.CoreCloneClone.clone
-  (self : PartitionKernelError) : Result PartitionKernelError := do
-  ok self
-
-/-- Trait implementation: [scalar_kernel::{impl core::clone::Clone for scalar_kernel::PartitionKernelError}]
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 8:9-8:14 -/
-@[reducible]
-def PartitionKernelError.Insts.CoreCloneClone : core.clone.Clone
-  PartitionKernelError := {
-  clone := PartitionKernelError.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [scalar_kernel::{impl core::marker::Copy for scalar_kernel::PartitionKernelError}]
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 8:16-8:20 -/
-@[reducible]
-def PartitionKernelError.Insts.CoreMarkerCopy : core.marker.Copy
-  PartitionKernelError := {
-  cloneInst := PartitionKernelError.Insts.CoreCloneClone
-}
-
-/-- [scalar_kernel::{impl core::cmp::PartialEq<scalar_kernel::PartitionKernelError> for scalar_kernel::PartitionKernelError}::eq]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 8:22-8:31
-    Visibility: public -/
-def PartitionKernelError.Insts.CoreCmpPartialEqPartitionKernelError.eq
-  (self : PartitionKernelError) (other : PartitionKernelError) :
-  Result Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- Trait implementation: [scalar_kernel::{impl core::cmp::PartialEq<scalar_kernel::PartitionKernelError> for scalar_kernel::PartitionKernelError}]
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 8:22-8:31 -/
-@[reducible]
-def PartitionKernelError.Insts.CoreCmpPartialEqPartitionKernelError :
-  core.cmp.PartialEq PartitionKernelError PartitionKernelError := {
-  eq := PartitionKernelError.Insts.CoreCmpPartialEqPartitionKernelError.eq
-}
-
-/-- Trait implementation: [scalar_kernel::{impl core::marker::StructuralPartialEq for scalar_kernel::PartitionKernelError}]
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 8:22-8:31 -/
-@[reducible]
-def PartitionKernelError.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq PartitionKernelError := {
-}
-
-/-- Trait implementation: [scalar_kernel::{impl core::cmp::Eq for scalar_kernel::PartitionKernelError}]
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 8:33-8:35 -/
-@[reducible]
-def PartitionKernelError.Insts.CoreCmpEq : core.cmp.Eq PartitionKernelError
-  := {
-  partialEqInst :=
-    PartitionKernelError.Insts.CoreCmpPartialEqPartitionKernelError
-}
-
 /-- [scalar_kernel::AffineKernelError]
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 18:0-25:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 8:0-12:1
     Visibility: public -/
 @[discriminant isize]
 inductive AffineKernelError where
@@ -93,62 +35,8 @@ inductive AffineKernelError where
 | InvalidSign : AffineKernelError
 | SizeOverflow : AffineKernelError
 
-/-- [scalar_kernel::{impl core::clone::Clone for scalar_kernel::AffineKernelError}::clone]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 17:9-17:14
-    Visibility: public -/
-def AffineKernelError.Insts.CoreCloneClone.clone
-  (self : AffineKernelError) : Result AffineKernelError := do
-  ok self
-
-/-- Trait implementation: [scalar_kernel::{impl core::clone::Clone for scalar_kernel::AffineKernelError}]
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 17:9-17:14 -/
-@[reducible]
-def AffineKernelError.Insts.CoreCloneClone : core.clone.Clone AffineKernelError
-  := {
-  clone := AffineKernelError.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [scalar_kernel::{impl core::marker::Copy for scalar_kernel::AffineKernelError}]
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 17:16-17:20 -/
-@[reducible]
-def AffineKernelError.Insts.CoreMarkerCopy : core.marker.Copy AffineKernelError
-  := {
-  cloneInst := AffineKernelError.Insts.CoreCloneClone
-}
-
-/-- [scalar_kernel::{impl core::cmp::PartialEq<scalar_kernel::AffineKernelError> for scalar_kernel::AffineKernelError}::eq]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 17:22-17:31
-    Visibility: public -/
-def AffineKernelError.Insts.CoreCmpPartialEqAffineKernelError.eq
-  (self : AffineKernelError) (other : AffineKernelError) : Result Bool := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- Trait implementation: [scalar_kernel::{impl core::cmp::PartialEq<scalar_kernel::AffineKernelError> for scalar_kernel::AffineKernelError}]
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 17:22-17:31 -/
-@[reducible]
-def AffineKernelError.Insts.CoreCmpPartialEqAffineKernelError :
-  core.cmp.PartialEq AffineKernelError AffineKernelError := {
-  eq := AffineKernelError.Insts.CoreCmpPartialEqAffineKernelError.eq
-}
-
-/-- Trait implementation: [scalar_kernel::{impl core::marker::StructuralPartialEq for scalar_kernel::AffineKernelError}]
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 17:22-17:31 -/
-@[reducible]
-def AffineKernelError.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq AffineKernelError := {
-}
-
-/-- Trait implementation: [scalar_kernel::{impl core::cmp::Eq for scalar_kernel::AffineKernelError}]
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 17:33-17:35 -/
-@[reducible]
-def AffineKernelError.Insts.CoreCmpEq : core.cmp.Eq AffineKernelError := {
-  partialEqInst := AffineKernelError.Insts.CoreCmpPartialEqAffineKernelError
-}
-
 /-- [scalar_kernel::partition_range_bounds]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 29:0-47:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 16:0-34:1
     Visibility: public -/
 def partition_range_bounds
   (length : Std.Usize) (parts : Std.Usize) (coordinate : Std.Usize) :
@@ -176,7 +64,7 @@ def partition_range_bounds
       ok (core.result.Result.Ok (start, «end»))
 
 /-- [scalar_kernel::rem_euclid_pos]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 55:0-61:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 40:0-46:1
     Visibility: public -/
 def rem_euclid_pos
   (value : Std.I128) (modulus : Std.I128) :
@@ -192,7 +80,7 @@ def rem_euclid_pos
     else ok (core.result.Result.Ok rem)
 
 /-- [scalar_kernel::affine_coordinate_axis]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 65:0-90:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 50:0-75:1
     Visibility: public -/
 def affine_coordinate_axis
   (destination : Std.Usize) (extent : Std.Usize) (sign : Std.I8)
@@ -253,7 +141,7 @@ def affine_coordinate_axis
       else ok (core.result.Result.Err AffineKernelError.InvalidSign)
 
 /-- [scalar_kernel::partition_owner]: loop body 0:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 1:0-119:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 1:0-104:1
     Visibility: public -/
 @[rust_loop_body]
 def partition_owner_loop.body
@@ -289,7 +177,7 @@ def partition_owner_loop.body
       PartitionKernelError.CoordinateOutOfBounds))
 
 /-- [scalar_kernel::partition_owner]: loop 0:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 1:0-119:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 1:0-104:1
     Visibility: public -/
 @[rust_loop]
 def partition_owner_loop
@@ -303,7 +191,7 @@ def partition_owner_loop
     (low, high)
 
 /-- [scalar_kernel::partition_owner]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 94:0-119:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 79:0-104:1
     Visibility: public -/
 def partition_owner
   (index : Std.Usize) (extent : Std.Usize) (parts : Std.Usize) :

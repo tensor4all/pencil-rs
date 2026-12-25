@@ -1,12 +1,7 @@
-//! The serial HDF5 logical rank, combined element count and payload byte
-//! checks of `pencil-io`.
-//!
-//! Standalone (no external crates, no `#[cfg]`) so Charon and Aeneas extract
-//! it into `spec/lean/PencilSpec/Impl/SerialLayoutKernel.lean`.
+//! Standalone serial HDF5 rank, element-count, and payload-byte kernels (`PencilSpec.Impl.SerialLayoutKernel`).
 
 pub const SERIAL_MAX_RANK: usize = 32;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SerialLayoutKernelError {
     InvalidRank,
     GlobalElementLimit,
@@ -43,8 +38,7 @@ pub fn checked_combined_elements(
         .ok_or(SerialLayoutKernelError::GlobalElementLimit)
 }
 
-/// The slice length must equal the element count, and its bytes must fit
-/// `isize`.
+/// The slice length must equal the element count, and its bytes must fit `isize`.
 pub fn validate_serial_payload_bytes(
     elements: usize,
     len: usize,

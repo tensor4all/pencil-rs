@@ -19,90 +19,34 @@ set_option maxRecDepth 2048
 namespace PencilSpec.Impl.Hdf5ControlKernel
 
 /-- [hdf5_control_kernel::HDF5_MAX_RANK]
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 7:0-7:36
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 3:0-3:36
     Visibility: public -/
 @[global_simps, irreducible] def HDF5_MAX_RANK : Std.Usize := 32#usize
 
 /-- [hdf5_control_kernel::MAX_HDF5_DEPTH]
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 8:0-8:37
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 4:0-4:37
     Visibility: public -/
 @[global_simps, irreducible] def MAX_HDF5_DEPTH : Std.Usize := 32#usize
 
 /-- [hdf5_control_kernel::MAX_HDF5_PATH]
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 9:0-9:38
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 5:0-5:38
     Visibility: public -/
 @[global_simps, irreducible] def MAX_HDF5_PATH : Std.Usize := 4096#usize
 
 /-- [hdf5_control_kernel::MAX_HDF5_COMPONENT]
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 10:0-10:42
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 6:0-6:42
     Visibility: public -/
 @[global_simps, irreducible] def MAX_HDF5_COMPONENT : Std.Usize := 255#usize
 
 /-- [hdf5_control_kernel::Hdf5ControlKernelError]
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 13:0-15:1
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 8:0-10:1
     Visibility: public -/
 @[discriminant isize]
 inductive Hdf5ControlKernelError where
 | OutputTooSmall : Hdf5ControlKernelError
 
-/-- [hdf5_control_kernel::{impl core::clone::Clone for hdf5_control_kernel::Hdf5ControlKernelError}::clone]:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 12:9-12:14
-    Visibility: public -/
-def Hdf5ControlKernelError.Insts.CoreCloneClone.clone
-  (self : Hdf5ControlKernelError) : Result Hdf5ControlKernelError := do
-  ok self
-
-/-- Trait implementation: [hdf5_control_kernel::{impl core::clone::Clone for hdf5_control_kernel::Hdf5ControlKernelError}]
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 12:9-12:14 -/
-@[reducible]
-def Hdf5ControlKernelError.Insts.CoreCloneClone : core.clone.Clone
-  Hdf5ControlKernelError := {
-  clone := Hdf5ControlKernelError.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [hdf5_control_kernel::{impl core::marker::Copy for hdf5_control_kernel::Hdf5ControlKernelError}]
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 12:16-12:20 -/
-@[reducible]
-def Hdf5ControlKernelError.Insts.CoreMarkerCopy : core.marker.Copy
-  Hdf5ControlKernelError := {
-  cloneInst := Hdf5ControlKernelError.Insts.CoreCloneClone
-}
-
-/-- [hdf5_control_kernel::{impl core::cmp::PartialEq<hdf5_control_kernel::Hdf5ControlKernelError> for hdf5_control_kernel::Hdf5ControlKernelError}::eq]:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 12:22-12:31
-    Visibility: public -/
-def Hdf5ControlKernelError.Insts.CoreCmpPartialEqHdf5ControlKernelError.eq
-  (self : Hdf5ControlKernelError) (other : Hdf5ControlKernelError) :
-  Result Bool
-  := do
-  ok true
-
-/-- Trait implementation: [hdf5_control_kernel::{impl core::cmp::PartialEq<hdf5_control_kernel::Hdf5ControlKernelError> for hdf5_control_kernel::Hdf5ControlKernelError}]
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 12:22-12:31 -/
-@[reducible]
-def Hdf5ControlKernelError.Insts.CoreCmpPartialEqHdf5ControlKernelError :
-  core.cmp.PartialEq Hdf5ControlKernelError Hdf5ControlKernelError := {
-  eq := Hdf5ControlKernelError.Insts.CoreCmpPartialEqHdf5ControlKernelError.eq
-}
-
-/-- Trait implementation: [hdf5_control_kernel::{impl core::marker::StructuralPartialEq for hdf5_control_kernel::Hdf5ControlKernelError}]
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 12:22-12:31 -/
-@[reducible]
-def Hdf5ControlKernelError.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq Hdf5ControlKernelError := {
-}
-
-/-- Trait implementation: [hdf5_control_kernel::{impl core::cmp::Eq for hdf5_control_kernel::Hdf5ControlKernelError}]
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 12:33-12:35 -/
-@[reducible]
-def Hdf5ControlKernelError.Insts.CoreCmpEq : core.cmp.Eq Hdf5ControlKernelError
-  := {
-  partialEqInst :=
-    Hdf5ControlKernelError.Insts.CoreCmpPartialEqHdf5ControlKernelError
-}
-
 /-- [hdf5_control_kernel::chunks_valid]: loop body 0:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 1:0-34:1 -/
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 1:0-29:1 -/
 @[rust_loop_body]
 def chunks_valid_loop.body
   (chunks : Slice Std.Usize) (bytes : Std.U64) (axis : Std.Usize) :
@@ -130,7 +74,7 @@ def chunks_valid_loop.body
        ok (done (bytes < i1))
 
 /-- [hdf5_control_kernel::chunks_valid]: loop 0:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 1:0-34:1 -/
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 1:0-29:1 -/
 @[rust_loop]
 def chunks_valid_loop
   (chunks : Slice Std.Usize) (bytes : Std.U64) (axis : Std.Usize) :
@@ -141,14 +85,14 @@ def chunks_valid_loop
     (bytes, axis)
 
 /-- [hdf5_control_kernel::chunks_valid]:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 19:0-34:1 -/
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 14:0-29:1 -/
 def chunks_valid
   (chunks : Slice Std.Usize) (width : Std.Usize) : Result Bool := do
   let bytes ← lift (UScalar.cast .U64 width)
   chunks_valid_loop chunks bytes 0#usize
 
 /-- [hdf5_control_kernel::contains_nul_u8]: loop body 0:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 38:4-45:1 -/
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 33:4-40:1 -/
 @[rust_loop_body]
 def contains_nul_u8_loop.body
   (bytes : Slice Std.U8) (i : Std.Usize) :
@@ -165,7 +109,7 @@ def contains_nul_u8_loop.body
   else ok (done false)
 
 /-- [hdf5_control_kernel::contains_nul_u8]: loop 0:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 38:4-45:1 -/
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 33:4-40:1 -/
 @[rust_loop]
 def contains_nul_u8_loop
   (bytes : Slice Std.U8) (i : Std.Usize) : Result Bool := do
@@ -174,13 +118,13 @@ def contains_nul_u8_loop
     i
 
 /-- [hdf5_control_kernel::contains_nul_u8]:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 36:0-45:1 -/
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 31:0-40:1 -/
 @[reducible]
 def contains_nul_u8 (bytes : Slice Std.U8) : Result Bool := do
   contains_nul_u8_loop bytes 0#usize
 
 /-- [hdf5_control_kernel::is_dot_or_dotdot]:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 48:0-51:1 -/
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 43:0-46:1 -/
 def is_dot_or_dotdot
   (bytes : Slice Std.U8) (start : Std.Usize) (len : Std.Usize) :
   Result Bool
@@ -213,7 +157,7 @@ def is_dot_or_dotdot
     else ok false
 
 /-- [hdf5_control_kernel::valid_component]:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 54:0-56:1 -/
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 49:0-51:1 -/
 def valid_component
   (bytes : Slice Std.U8) (start : Std.Usize) (len : Std.Usize) :
   Result Bool
@@ -227,7 +171,7 @@ def valid_component
   else ok false
 
 /-- [hdf5_control_kernel::valid_hdf5_components]: loop body 0:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 63:4-74:1 -/
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 58:4-69:1 -/
 @[rust_loop_body]
 def valid_hdf5_components_loop.body
   (path : Slice Std.U8) (components : Std.Usize) (start : Std.Usize)
@@ -260,7 +204,7 @@ def valid_hdf5_components_loop.body
     ok (done b)
 
 /-- [hdf5_control_kernel::valid_hdf5_components]: loop 0:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 63:4-74:1 -/
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 58:4-69:1 -/
 @[rust_loop]
 def valid_hdf5_components_loop
   (path : Slice Std.U8) (components : Std.Usize) (start : Std.Usize)
@@ -273,13 +217,13 @@ def valid_hdf5_components_loop
     (components, start, i)
 
 /-- [hdf5_control_kernel::valid_hdf5_components]:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 59:0-74:1 -/
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 54:0-69:1 -/
 @[reducible]
 def valid_hdf5_components (path : Slice Std.U8) : Result Bool := do
   valid_hdf5_components_loop path 1#usize 0#usize 0#usize
 
 /-- [hdf5_control_kernel::validate_hdf5_controls]:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 78:0-101:1
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 73:0-96:1
     Visibility: public -/
 def validate_hdf5_controls
   (has_chunks : Bool) (chunks : Slice Std.Usize) (rank : Std.Usize)
@@ -399,7 +343,7 @@ def validate_hdf5_controls
         ok (¬ has_chunks1)
 
 /-- [hdf5_control_kernel::encode_hdf5_control_words]: loop body 0:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 128:4-131:5
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 123:4-126:5
     Visibility: public -/
 @[rust_loop_body]
 def encode_hdf5_control_words_loop.body
@@ -418,7 +362,7 @@ def encode_hdf5_control_words_loop.body
   else ok (done out)
 
 /-- [hdf5_control_kernel::encode_hdf5_control_words]: loop 0:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 128:4-131:5
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 123:4-126:5
     Visibility: public -/
 @[rust_loop]
 def encode_hdf5_control_words_loop
@@ -431,7 +375,7 @@ def encode_hdf5_control_words_loop
     (out, axis)
 
 /-- [hdf5_control_kernel::encode_hdf5_control_words]:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 105:0-133:1
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 100:0-128:1
     Visibility: public -/
 def encode_hdf5_control_words
   (chunks : Slice Std.Usize) (shuffle : Bool) (has_deflate : Bool)
@@ -468,7 +412,7 @@ def encode_hdf5_control_words
       ok (core.result.Result.Ok len, out4)
 
 /-- [hdf5_control_kernel::valid_hdf5_path_bytes]:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 138:0-143:1
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 132:0-137:1
     Visibility: public -/
 def valid_hdf5_path_bytes (path : Slice Std.U8) : Result Bool := do
   let b ← core.slice.Slice.is_empty path

@@ -19,7 +19,7 @@ set_option maxRecDepth 2048
 namespace PencilSpec.Impl.ScalarCodeKernel
 
 /-- [scalar_code_kernel::scalar_width]:
-    Source: 'crates/pencil-io/src/scalar_code_kernel.rs', lines 7:0-17:1
+    Source: 'crates/pencil-io/src/scalar_code_kernel.rs', lines 4:0-14:1
     Visibility: public -/
 def scalar_width (code : Std.U64) : Result (Option Std.Usize) := do
   match code with

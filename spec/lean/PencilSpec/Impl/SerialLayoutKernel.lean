@@ -19,12 +19,12 @@ set_option maxRecDepth 2048
 namespace PencilSpec.Impl.SerialLayoutKernel
 
 /-- [serial_layout_kernel::SERIAL_MAX_RANK]
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 7:0-7:38
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 3:0-3:38
     Visibility: public -/
 @[global_simps, irreducible] def SERIAL_MAX_RANK : Std.Usize := 32#usize
 
 /-- [serial_layout_kernel::SerialLayoutKernelError]
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 10:0-15:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 5:0-10:1
     Visibility: public -/
 @[discriminant isize]
 inductive SerialLayoutKernelError where
@@ -33,67 +33,8 @@ inductive SerialLayoutKernelError where
 | SliceLengthMismatch : SerialLayoutKernelError
 | SerialPayloadBytes : SerialLayoutKernelError
 
-/-- [serial_layout_kernel::{impl core::clone::Clone for serial_layout_kernel::SerialLayoutKernelError}::clone]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 9:9-9:14
-    Visibility: public -/
-def SerialLayoutKernelError.Insts.CoreCloneClone.clone
-  (self : SerialLayoutKernelError) : Result SerialLayoutKernelError := do
-  ok self
-
-/-- Trait implementation: [serial_layout_kernel::{impl core::clone::Clone for serial_layout_kernel::SerialLayoutKernelError}]
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 9:9-9:14 -/
-@[reducible]
-def SerialLayoutKernelError.Insts.CoreCloneClone : core.clone.Clone
-  SerialLayoutKernelError := {
-  clone := SerialLayoutKernelError.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [serial_layout_kernel::{impl core::marker::Copy for serial_layout_kernel::SerialLayoutKernelError}]
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 9:16-9:20 -/
-@[reducible]
-def SerialLayoutKernelError.Insts.CoreMarkerCopy : core.marker.Copy
-  SerialLayoutKernelError := {
-  cloneInst := SerialLayoutKernelError.Insts.CoreCloneClone
-}
-
-/-- [serial_layout_kernel::{impl core::cmp::PartialEq<serial_layout_kernel::SerialLayoutKernelError> for serial_layout_kernel::SerialLayoutKernelError}::eq]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 9:22-9:31
-    Visibility: public -/
-def SerialLayoutKernelError.Insts.CoreCmpPartialEqSerialLayoutKernelError.eq
-  (self : SerialLayoutKernelError) (other : SerialLayoutKernelError) :
-  Result Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- Trait implementation: [serial_layout_kernel::{impl core::cmp::PartialEq<serial_layout_kernel::SerialLayoutKernelError> for serial_layout_kernel::SerialLayoutKernelError}]
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 9:22-9:31 -/
-@[reducible]
-def SerialLayoutKernelError.Insts.CoreCmpPartialEqSerialLayoutKernelError :
-  core.cmp.PartialEq SerialLayoutKernelError SerialLayoutKernelError := {
-  eq :=
-    SerialLayoutKernelError.Insts.CoreCmpPartialEqSerialLayoutKernelError.eq
-}
-
-/-- Trait implementation: [serial_layout_kernel::{impl core::marker::StructuralPartialEq for serial_layout_kernel::SerialLayoutKernelError}]
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 9:22-9:31 -/
-@[reducible]
-def SerialLayoutKernelError.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq SerialLayoutKernelError := {
-}
-
-/-- Trait implementation: [serial_layout_kernel::{impl core::cmp::Eq for serial_layout_kernel::SerialLayoutKernelError}]
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 9:33-9:35 -/
-@[reducible]
-def SerialLayoutKernelError.Insts.CoreCmpEq : core.cmp.Eq
-  SerialLayoutKernelError := {
-  partialEqInst :=
-    SerialLayoutKernelError.Insts.CoreCmpPartialEqSerialLayoutKernelError
-}
-
 /-- [serial_layout_kernel::validate_serial_rank]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 18:0-35:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 13:0-30:1
     Visibility: public -/
 def validate_serial_rank
   (global_rank : Std.Usize) (extra_rank : Std.Usize) :
@@ -111,7 +52,7 @@ def validate_serial_rank
       else ok (core.result.Result.Err SerialLayoutKernelError.InvalidRank)
 
 /-- [serial_layout_kernel::checked_combined_elements]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 37:0-44:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 32:0-39:1
     Visibility: public -/
 def checked_combined_elements
   (global_elements : Std.Usize) (extra_elements : Std.Usize) :
@@ -121,7 +62,7 @@ def checked_combined_elements
   core.option.Option.ok_or o SerialLayoutKernelError.GlobalElementLimit
 
 /-- [serial_layout_kernel::validate_serial_payload_bytes]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 48:0-66:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 42:0-60:1
     Visibility: public -/
 def validate_serial_payload_bytes
   (elements : Std.Usize) (len : Std.Usize) (width : Std.Usize) :

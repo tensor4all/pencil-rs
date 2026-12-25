@@ -19,29 +19,29 @@ set_option maxRecDepth 2048
 namespace PencilSpec.Impl.SchemaKernel
 
 /-- [schema_kernel::FORMAT_VERSION]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 9:0-9:34
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 4:0-4:34
     Visibility: public -/
 @[global_simps, irreducible] def FORMAT_VERSION : Std.U64 := 4#u64
 
 /-- [schema_kernel::COMMIT_MARKER]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 12:0-12:53
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 7:0-7:53
     Visibility: public -/
 @[global_simps, irreducible]
 def COMMIT_MARKER : Std.U64 := 4850180318039397445#u64
 
 /-- [schema_kernel::INCOMPLETE_MARKER]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 15:0-15:57
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 10:0-10:57
     Visibility: public -/
 @[global_simps, irreducible]
 def INCOMPLETE_MARKER : Std.U64 := 5282233420830755909#u64
 
 /-- [schema_kernel::MAX_PROTOCOL_RANK]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 18:0-18:42
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 13:0-13:42
     Visibility: public -/
 @[global_simps, irreducible] def MAX_PROTOCOL_RANK : Std.Usize := 1024#usize
 
 /-- [schema_kernel::CommitStateKernel]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 22:0-26:1
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 16:0-20:1
     Visibility: public -/
 @[discriminant isize]
 inductive CommitStateKernel where
@@ -49,153 +49,24 @@ inductive CommitStateKernel where
 | Incomplete : CommitStateKernel
 | Invalid : CommitStateKernel
 
-/-- [schema_kernel::{impl core::clone::Clone for schema_kernel::CommitStateKernel}::clone]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 21:9-21:14
-    Visibility: public -/
-def CommitStateKernel.Insts.CoreCloneClone.clone
-  (self : CommitStateKernel) : Result CommitStateKernel := do
-  ok self
-
-/-- Trait implementation: [schema_kernel::{impl core::clone::Clone for schema_kernel::CommitStateKernel}]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 21:9-21:14 -/
-@[reducible]
-def CommitStateKernel.Insts.CoreCloneClone : core.clone.Clone CommitStateKernel
-  := {
-  clone := CommitStateKernel.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [schema_kernel::{impl core::marker::Copy for schema_kernel::CommitStateKernel}]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 21:16-21:20 -/
-@[reducible]
-def CommitStateKernel.Insts.CoreMarkerCopy : core.marker.Copy CommitStateKernel
-  := {
-  cloneInst := CommitStateKernel.Insts.CoreCloneClone
-}
-
-/-- [schema_kernel::{impl core::cmp::PartialEq<schema_kernel::CommitStateKernel> for schema_kernel::CommitStateKernel}::eq]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 21:22-21:31
-    Visibility: public -/
-def CommitStateKernel.Insts.CoreCmpPartialEqCommitStateKernel.eq
-  (self : CommitStateKernel) (other : CommitStateKernel) : Result Bool := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- Trait implementation: [schema_kernel::{impl core::cmp::PartialEq<schema_kernel::CommitStateKernel> for schema_kernel::CommitStateKernel}]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 21:22-21:31 -/
-@[reducible]
-def CommitStateKernel.Insts.CoreCmpPartialEqCommitStateKernel :
-  core.cmp.PartialEq CommitStateKernel CommitStateKernel := {
-  eq := CommitStateKernel.Insts.CoreCmpPartialEqCommitStateKernel.eq
-}
-
-/-- Trait implementation: [schema_kernel::{impl core::marker::StructuralPartialEq for schema_kernel::CommitStateKernel}]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 21:22-21:31 -/
-@[reducible]
-def CommitStateKernel.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq CommitStateKernel := {
-}
-
-/-- Trait implementation: [schema_kernel::{impl core::cmp::Eq for schema_kernel::CommitStateKernel}]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 21:33-21:35 -/
-@[reducible]
-def CommitStateKernel.Insts.CoreCmpEq : core.cmp.Eq CommitStateKernel := {
-  partialEqInst := CommitStateKernel.Insts.CoreCmpPartialEqCommitStateKernel
-}
-
 /-- [schema_kernel::WriterGridError]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 30:0-35:1
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 22:0-25:1
     Visibility: public -/
 @[discriminant isize]
 inductive WriterGridError where
 | Overflow : WriterGridError
 | Invalid : WriterGridError
 
-/-- [schema_kernel::{impl core::clone::Clone for schema_kernel::WriterGridError}::clone]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 29:9-29:14
-    Visibility: public -/
-def WriterGridError.Insts.CoreCloneClone.clone
-  (self : WriterGridError) : Result WriterGridError := do
-  ok self
-
-/-- Trait implementation: [schema_kernel::{impl core::clone::Clone for schema_kernel::WriterGridError}]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 29:9-29:14 -/
-@[reducible]
-def WriterGridError.Insts.CoreCloneClone : core.clone.Clone WriterGridError
-  := {
-  clone := WriterGridError.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [schema_kernel::{impl core::marker::Copy for schema_kernel::WriterGridError}]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 29:16-29:20 -/
-@[reducible]
-def WriterGridError.Insts.CoreMarkerCopy : core.marker.Copy WriterGridError
-  := {
-  cloneInst := WriterGridError.Insts.CoreCloneClone
-}
-
-/-- [schema_kernel::{impl core::cmp::PartialEq<schema_kernel::WriterGridError> for schema_kernel::WriterGridError}::eq]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 29:22-29:31
-    Visibility: public -/
-def WriterGridError.Insts.CoreCmpPartialEqWriterGridError.eq
-  (self : WriterGridError) (other : WriterGridError) : Result Bool := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- Trait implementation: [schema_kernel::{impl core::cmp::PartialEq<schema_kernel::WriterGridError> for schema_kernel::WriterGridError}]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 29:22-29:31 -/
-@[reducible]
-def WriterGridError.Insts.CoreCmpPartialEqWriterGridError : core.cmp.PartialEq
-  WriterGridError WriterGridError := {
-  eq := WriterGridError.Insts.CoreCmpPartialEqWriterGridError.eq
-}
-
-/-- Trait implementation: [schema_kernel::{impl core::marker::StructuralPartialEq for schema_kernel::WriterGridError}]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 29:22-29:31 -/
-@[reducible]
-def WriterGridError.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq WriterGridError := {
-}
-
-/-- Trait implementation: [schema_kernel::{impl core::cmp::Eq for schema_kernel::WriterGridError}]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 29:33-29:35 -/
-@[reducible]
-def WriterGridError.Insts.CoreCmpEq : core.cmp.Eq WriterGridError := {
-  partialEqInst := WriterGridError.Insts.CoreCmpPartialEqWriterGridError
-}
-
 /-- [schema_kernel::NativeAxisSlot]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 40:0-43:1
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 28:0-31:1
     Visibility: public -/
 @[discriminant isize]
 inductive NativeAxisSlot where
 | Spatial : Std.Usize → NativeAxisSlot
 | Extra : Std.Usize → NativeAxisSlot
 
-/-- [schema_kernel::{impl core::clone::Clone for schema_kernel::NativeAxisSlot}::clone]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 39:9-39:14
-    Visibility: public -/
-def NativeAxisSlot.Insts.CoreCloneClone.clone
-  (self : NativeAxisSlot) : Result NativeAxisSlot := do
-  ok self
-
-/-- Trait implementation: [schema_kernel::{impl core::clone::Clone for schema_kernel::NativeAxisSlot}]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 39:9-39:14 -/
-@[reducible]
-def NativeAxisSlot.Insts.CoreCloneClone : core.clone.Clone NativeAxisSlot := {
-  clone := NativeAxisSlot.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [schema_kernel::{impl core::marker::Copy for schema_kernel::NativeAxisSlot}]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 39:16-39:20 -/
-@[reducible]
-def NativeAxisSlot.Insts.CoreMarkerCopy : core.marker.Copy NativeAxisSlot := {
-  cloneInst := NativeAxisSlot.Insts.CoreCloneClone
-}
-
 /-- [schema_kernel::commit_state]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 45:0-53:1
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 33:0-41:1
     Visibility: public -/
 def commit_state (value : Std.U64) : Result CommitStateKernel := do
   if value = COMMIT_MARKER
@@ -206,14 +77,14 @@ def commit_state (value : Std.U64) : Result CommitStateKernel := do
     else ok CommitStateKernel.Invalid
 
 /-- [schema_kernel::rank_in_range]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 55:0-57:1
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 43:0-45:1
     Visibility: public -/
 def rank_in_range (rank : Std.U64) : Result Bool := do
   let i ← lift (UScalar.cast .U64 MAX_PROTOCOL_RANK)
   ok (rank <= i)
 
 /-- [schema_kernel::combined_rank_in_range]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 61:0-66:1
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 48:0-53:1
     Visibility: public -/
 def combined_rank_in_range
   (rank : Std.U64) (extra_rank : Std.U64) : Result Bool := do
@@ -223,7 +94,7 @@ def combined_rank_in_range
   | some total => rank_in_range total
 
 /-- [schema_kernel::same_extents]: loop body 0:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 74:4-81:1
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 61:4-68:1
     Visibility: public -/
 @[rust_loop_body]
 def same_extents_loop.body
@@ -243,7 +114,7 @@ def same_extents_loop.body
   else ok (done true)
 
 /-- [schema_kernel::same_extents]: loop 0:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 74:4-81:1
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 61:4-68:1
     Visibility: public -/
 @[rust_loop]
 def same_extents_loop
@@ -255,7 +126,7 @@ def same_extents_loop
     axis
 
 /-- [schema_kernel::same_extents]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 69:0-81:1
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 56:0-68:1
     Visibility: public -/
 def same_extents
   (stored : Slice Std.U64) (expected : Slice Std.Usize) : Result Bool := do
@@ -266,7 +137,7 @@ def same_extents
   else same_extents_loop stored expected 0#usize
 
 /-- [schema_kernel::left_product_fits]: loop body 0:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 87:4-95:1 -/
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 74:4-82:1 -/
 @[rust_loop_body]
 def left_product_fits_loop.body
   (values : Slice Std.U64) (product : Std.U64) (axis : Std.Usize) :
@@ -284,7 +155,7 @@ def left_product_fits_loop.body
   else ok (done true)
 
 /-- [schema_kernel::left_product_fits]: loop 0:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 87:4-95:1 -/
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 74:4-82:1 -/
 @[rust_loop]
 def left_product_fits_loop
   (values : Slice Std.U64) (product : Std.U64) (axis : Std.Usize) :
@@ -296,13 +167,13 @@ def left_product_fits_loop
     (product, axis)
 
 /-- [schema_kernel::left_product_fits]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 84:0-95:1 -/
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 71:0-82:1 -/
 @[reducible]
 def left_product_fits (values : Slice Std.U64) : Result Bool := do
   left_product_fits_loop values 1#u64 0#usize
 
 /-- [schema_kernel::all_positive]: loop body 0:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 99:4-106:1 -/
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 86:4-93:1 -/
 @[rust_loop_body]
 def all_positive_loop.body
   (values : Slice Std.U64) (axis : Std.Usize) :
@@ -319,7 +190,7 @@ def all_positive_loop.body
   else ok (done true)
 
 /-- [schema_kernel::all_positive]: loop 0:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 99:4-106:1 -/
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 86:4-93:1 -/
 @[rust_loop]
 def all_positive_loop
   (values : Slice Std.U64) (axis : Std.Usize) : Result Bool := do
@@ -328,13 +199,13 @@ def all_positive_loop
     axis
 
 /-- [schema_kernel::all_positive]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 97:0-106:1 -/
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 84:0-93:1 -/
 @[reducible]
 def all_positive (values : Slice Std.U64) : Result Bool := do
   all_positive_loop values 0#usize
 
 /-- [schema_kernel::check_writer_grid]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 110:0-118:1
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 97:0-105:1
     Visibility: public -/
 def check_writer_grid
   (writer_grid : Slice Std.U64) (spatial_rank : Std.Usize) :
@@ -358,7 +229,7 @@ def check_writer_grid
   else ok (core.result.Result.Err WriterGridError.Overflow)
 
 /-- [schema_kernel::native_axis_slot]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 125:0-145:1
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 112:0-132:1
     Visibility: public -/
 def native_axis_slot
   (spatial_rank : Std.Usize) (extra_rank : Std.Usize) (native_pos : Std.Usize)

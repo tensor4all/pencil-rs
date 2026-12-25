@@ -1,33 +1,22 @@
-//! Pure, dependency-free layout kernels for `pencil-array`: checked products,
-//! column-major offsets, extra-dimension strides, broadcast checks and
-//! indexing, and the memory-order odometer.
-//!
-//! This module is intentionally standalone (no external crates, no `#[cfg]`
-//! divergence) so Charon and Aeneas can extract it directly into
-//! `spec/lean/PencilSpec/Impl/LayoutKernel.lean`.
+//! Standalone layout, stride, broadcast, and odometer kernels (`PencilSpec.Impl.LayoutKernel`).
 
-/// Failure modes shared by every layout kernel.
-#[derive(Clone, Copy)]
 pub enum LayoutKernelError {
-    /// Two rank-indexed slices have different lengths.
-    RankMismatch { expected: usize, actual: usize },
-    /// `index >= extent` on `axis`.
+    RankMismatch {
+        expected: usize,
+        actual: usize,
+    },
     IndexOutOfBounds {
         axis: usize,
         index: usize,
         extent: usize,
     },
-    /// An input extent is neither the output extent nor `1`.
     ExtentMismatch {
         axis: usize,
         output: usize,
         input: usize,
     },
-    /// An extent or stride that must be positive was zero.
     ZeroExtent,
-    /// Checked `usize` arithmetic overflowed.
     SizeOverflow,
-    /// Slices that must have equal lengths differ.
     LengthMismatch,
 }
 
@@ -48,7 +37,7 @@ pub fn checked_product(values: &[usize]) -> Result<usize, LayoutKernelError> {
     Ok(product)
 }
 
-// Aeneas supports one loop per function, so each scan is its own function.
+// Early-returning loop kept separate for Aeneas extraction.
 fn contains_zero(values: &[usize]) -> bool {
     let mut i = 0usize;
     while i < values.len() {
@@ -100,8 +89,8 @@ pub fn column_major_offset(shape: &[usize], indices: &[usize]) -> Result<usize, 
     Ok(offset)
 }
 
-/// Writes the column-major strides of `dims` into `out`. The final product is
-/// checked too, so success means the whole product fits `usize`.
+/// Writes the column-major strides of `dims` into `out`. The final product is checked too, so
+/// success means the whole product fits `usize`.
 pub fn write_strides(dims: &[usize], out: &mut [usize]) -> Result<(), LayoutKernelError> {
     if dims.len() != out.len() {
         return Err(LayoutKernelError::LengthMismatch);
@@ -190,12 +179,8 @@ fn broadcast_linear_sum(
     Ok(linear)
 }
 
-/// Steps the first-axis-fastest odometer `memory_indices` within
-/// `memory_shape`. Returns `Ok(true)` when every axis wrapped back to zero.
-///
-/// Only the axes the carry visits are checked, so a step stays amortized
-/// O(1). Every check runs before the first write, so an `Err` leaves
-/// `memory_indices` unchanged.
+/// Steps the first-axis-fastest odometer `memory_indices` within `memory_shape` (`Ok(true)` on
+/// wrap; validates visited axes before the first write so `Err` preserves `memory_indices`).
 #[inline]
 pub fn advance_memory_indices(
     memory_shape: &[usize],
@@ -215,8 +200,8 @@ pub fn advance_memory_indices(
     Ok(position == memory_shape.len())
 }
 
-/// Steps axis 0 when it can grow without a carry: the common case, kept
-/// straight-line. Gives the same result as the scan below would.
+/// Steps axis 0 when it can grow without a carry: the common case, kept straight-line. Gives
+/// the same result as the scan below would.
 #[inline]
 fn step_first_axis(memory_shape: &[usize], memory_indices: &mut [usize]) -> bool {
     if memory_shape.is_empty() {
@@ -230,8 +215,8 @@ fn step_first_axis(memory_shape: &[usize], memory_indices: &mut [usize]) -> bool
     false
 }
 
-/// The first axis whose index can still grow, or `memory_shape.len()` when all
-/// sit at their last value. Checks each axis it visits.
+/// The first axis whose index can still grow, or `memory_shape.len()` when all sit at their
+/// last value. Checks each axis it visits.
 #[inline]
 fn carry_position(
     memory_shape: &[usize],

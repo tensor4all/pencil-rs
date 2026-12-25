@@ -258,7 +258,7 @@ pub(super) fn parse_boundary_endpoint_layout(
 
 pub(super) fn for_each_boundary_endpoint_ref<R: FftReal>(
     values: &[Complex<R>],
-    layout: Option<BoundaryEndpointLayoutKernel>,
+    layout: Option<&BoundaryEndpointLayoutKernel>,
     local_len: usize,
     global_axis_start: usize,
     stride: usize,

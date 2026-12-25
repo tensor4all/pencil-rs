@@ -1,19 +1,5 @@
-//! Pure, dependency-free spatial remap kernels for `pencil-array`: the sign
-//! descriptor word, column-major coordinate decoding, the local source offset,
-//! prefix displacements, and the contiguous partition and payload layouts.
-//!
-//! This module is intentionally standalone (no external crates, no `#[cfg]`
-//! divergence) so Charon and Aeneas can extract it directly into
-//! `spec/lean/PencilSpec/Impl/SpatialRemapKernel.lean`. MPI counts are `i32`,
-//! the type of `mpi::Count`.
-//!
-//! Pinned Aeneas allows one loop per function and rejects a loop's early
-//! returns when an earlier check shares its function, so every loop is its own
-//! helper.
+//! Standalone spatial remap kernels (`PencilSpec.Impl.SpatialRemapKernel`).
 
-/// Failure modes of the spatial remap kernels, one per `SpatialRemapError`
-/// variant they can produce.
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SpatialRemapKernelError {
     StructuralInconsistency,
     SizeOverflow,
@@ -26,8 +12,8 @@ pub fn sign_word(sign: i8) -> u64 {
     (sign as u8) as u64
 }
 
-/// Writes the column-major (first axis fastest) digits of `logical_linear`
-/// in `logical_shape` into `out`. `out` is unchanged on every error.
+/// Writes the column-major (first axis fastest) digits of `logical_linear` in `logical_shape`
+/// into `out`. `out` is unchanged on every error.
 #[inline]
 pub fn decode_local_logical(
     logical_linear: usize,
@@ -74,8 +60,8 @@ fn write_digits(value: usize, shape: &[usize], out: &mut [usize]) {
     }
 }
 
-/// [`decode_local_logical`] of a request's global index; an index beyond
-/// `usize` is rejected before the cast.
+/// [`decode_local_logical`] of a request's global index; an index beyond `usize` is rejected
+/// before the cast.
 #[inline]
 pub fn decode_global_coordinate(
     global_index: u64,
@@ -89,8 +75,8 @@ pub fn decode_global_coordinate(
     decode_local_logical(global_index as usize, global_len, global_shape, out)
 }
 
-/// Memory offset of `global` in the local box `local_starts..local_ends`
-/// stored with logical axis `perm_axes[pos]` at memory position `pos`.
+/// Memory offset of `global` in the local box `local_starts..local_ends` stored with logical
+/// axis `perm_axes[pos]` at memory position `pos`.
 #[inline]
 pub fn local_source_offset(
     global: &[usize],
@@ -170,8 +156,8 @@ fn memory_offset(
     Ok(offset)
 }
 
-/// Writes the exclusive prefix sums of `counts` into `displacements` and
-/// returns the total, which may exceed `i32::MAX`.
+/// Writes the exclusive prefix sums of `counts` into `displacements` and returns the total,
+/// which may exceed `i32::MAX`.
 pub fn prefix_displacements(
     counts: &[i32],
     displacements: &mut [i32],
@@ -203,8 +189,8 @@ fn write_prefix(
     Ok(total)
 }
 
-/// Checks that the segments `displacements[p]..displacements[p] + counts[p]`
-/// tile `0..logical_len` in peer order and returns `logical_len`.
+/// Checks that the segments `displacements[p]..displacements[p] + counts[p]` tile
+/// `0..logical_len` in peer order and returns `logical_len`.
 pub fn validate_partition_layout(
     counts: &[i32],
     displacements: &[i32],
@@ -250,8 +236,8 @@ fn partition_end(
     Ok(next)
 }
 
-/// Checks the request partitions and payload sizes before the payload count
-/// buffers are allocated, and returns the send and receive element counts.
+/// Checks the request partitions and payload sizes before the payload count buffers are
+/// allocated, and returns the send and receive element counts.
 #[allow(clippy::too_many_arguments)]
 pub fn validate_payload_layout(
     request_receive_counts: &[i32],
@@ -297,9 +283,9 @@ pub fn validate_payload_layout(
     }
 }
 
-/// Scales every peer's request segment by `extra_count`: the request receive
-/// segments become payload send segments and the routes become payload
-/// receive segments. Both scaled partitions are then validated.
+/// Scales every peer's request segment by `extra_count`: the request receive segments become
+/// payload send segments and the routes become payload receive segments. Both scaled partitions
+/// are then validated.
 #[allow(clippy::too_many_arguments)]
 pub fn fill_scaled_payload_layout(
     request_receive_counts: &[i32],

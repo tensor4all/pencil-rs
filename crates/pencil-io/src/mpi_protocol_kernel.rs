@@ -1,14 +1,5 @@
-//! Little-endian wire words, the named MPI report and container headers, the
-//! MPI v1 header checks and subarray limits, the named MPI record layout,
-//! header and acceptance rules, the MPI collection payload limits, the chunked
-//! MPI (`PNCHUNK4`) framing and offsets, the raw MPI payload bounds and
-//! big-endian component swap, the MPI-IO options descriptor and hint rules, and
-//! the named MPI key, catalog length and failure status rules of `pencil-io`.
-//!
-//! Standalone (no external crates, no `#[cfg]`) so Charon and Aeneas extract
-//! it into `spec/lean/PencilSpec/Impl/MpiProtocolKernel.lean`.
+//! Standalone MPI wire, record, chunked, raw, options, and catalog kernels (`PencilSpec.Impl.MpiProtocolKernel`).
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MpiProtocolKernelError {
     InvalidMagic,
     InvalidVersion,
@@ -32,7 +23,6 @@ pub enum MpiProtocolKernelError {
 }
 
 /// The fixed fields of an MPI v1 header prefix, before validation.
-#[derive(Clone, Copy)]
 pub struct V1PrefixFields {
     pub header_len: u64,
     pub n: u64,
@@ -45,7 +35,6 @@ pub struct V1PrefixFields {
 }
 
 /// The lengths and end offset of a structurally valid named MPI record header.
-#[derive(Clone, Copy)]
 pub struct NamedRecordHeader {
     pub name_len: usize,
     pub metadata_len: usize,
@@ -55,26 +44,20 @@ pub struct NamedRecordHeader {
 }
 
 /// Which counts one collection payload check holds to `word_max`.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub enum GlobalPayloadKind {
-    /// An anonymous writer keeps the final element and byte counts.
     Write,
-    /// An anonymous reader keeps only the `u64` global count.
     Read,
-    /// A named record keeps every wire prefix and the final payload bytes.
     Named,
 }
 
 /// How this version treats a named record's scalar code and width.
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum NamedRecordScalar {
     Supported,
-    /// A retired code stored with its historical width.
     Retired,
 }
 
 /// An accepted named record: its payload bytes and scalar status.
-#[derive(Clone, Copy)]
 pub struct NamedRecordCheck {
     pub payload_bytes: usize,
     pub scalar: NamedRecordScalar,
@@ -240,8 +223,8 @@ pub fn v1_expected_header_len(
     }
 }
 
-/// A declared length that does not fit `usize` is `InvalidHeader`; one outside
-/// the prefix/maximum bounds or past the file end is `InvalidHeaderLength`.
+/// A declared length that does not fit `usize` is `InvalidHeader`; one outside the
+/// prefix/maximum bounds or past the file end is `InvalidHeaderLength`.
 // Pinned Aeneas does not model `RangeInclusive::contains`.
 #[allow(clippy::manual_range_contains)]
 pub fn v1_declared_header_len(
@@ -304,8 +287,8 @@ pub fn checked_mpi_c_int(value: usize) -> Result<i32, MpiProtocolKernelError> {
     Ok(value as i32)
 }
 
-/// Checks the declared spatial/extra ranks and the metadata length they imply,
-/// returning the combined rank.
+/// Checks the declared spatial/extra ranks and the metadata length they imply, returning the
+/// combined rank.
 pub fn named_record_layout(
     spatial: usize,
     extra_rank: usize,
@@ -321,8 +304,8 @@ pub fn named_record_layout(
     Some(rank)
 }
 
-/// Parses one 72-byte record header at `cursor`. The scalar type and width
-/// words are left to the caller.
+/// Parses one 72-byte record header at `cursor`. The scalar type and width words are left to
+/// the caller.
 // Pinned Aeneas does not model `?` on `Option`.
 #[allow(clippy::question_mark)]
 pub fn parse_named_record_header(
@@ -388,9 +371,9 @@ fn checked_product(start: usize, values: &[usize]) -> Option<usize> {
     Some(product)
 }
 
-/// Accepts a record with a valid layout and name, a checked left-to-right
-/// element product, a known scalar status and `elements * width` bytes. A
-/// `declared_payload` must equal those bytes; `None` derives it instead.
+/// Accepts a record with a valid layout and name, a checked left-to-right element product, a
+/// known scalar status and `elements * width` bytes. A `declared_payload` must equal those
+/// bytes; `None` derives it instead.
 // Pinned Aeneas does not model `?` on `Option`.
 #[allow(clippy::question_mark)]
 pub fn check_named_record(
@@ -453,12 +436,10 @@ fn checked_prefix_u64(start: u64, values: &[usize], cap: u64) -> Option<u64> {
     Some(product)
 }
 
-/// Folds `[global..., combined_extra...]` left to right as `u64`, so an
-/// overflowing prefix is reported before a later zero extent can hide it.
-///
-/// Named records keep every prefix and the final element and byte counts
-/// within `word_max`; anonymous writers keep the final counts; anonymous
-/// readers reject only a `u64` overflow.
+/// Folds `[global..., combined_extra...]` left to right as `u64`, so an overflowing prefix is
+/// reported before a later zero extent can hide it. Named records keep every prefix and the
+/// final element and byte counts within `word_max`; anonymous writers keep the final counts;
+/// anonymous readers reject only a `u64` overflow.
 pub fn check_mpi_global_payload(
     kind: GlobalPayloadKind,
     global: &[usize],
@@ -501,14 +482,12 @@ pub const CHUNKED_VERSION: u64 = 4;
 pub const CHUNKED_PREFIX_BYTES: usize = 96;
 
 /// The chunked header length and the payload end offset.
-#[derive(Clone, Copy)]
 pub struct ChunkedHeaderGeometry {
     pub header_len: usize,
     pub end: usize,
 }
 
 /// The raw payload start as an `MPI_Offset` and its end.
-#[derive(Clone, Copy)]
 pub struct RawPayloadBounds {
     pub offset: i64,
     pub end: u64,
@@ -558,8 +537,7 @@ fn reverse_one_chunk(bytes: &mut [u8], start: usize, width: usize) {
     }
 }
 
-/// Checks the identity and declared length of a chunked prefix and returns that
-/// length.
+/// Checks the identity and declared length of a chunked prefix and returns that length.
 // Pinned Aeneas does not model `RangeInclusive::contains`.
 #[allow(clippy::manual_range_contains)]
 pub fn chunked_validate_prefix(
@@ -583,8 +561,8 @@ pub fn chunked_validate_prefix(
     Ok(len as usize)
 }
 
-/// Checks the identity, header length and file size words of a full chunked
-/// header and returns its `(type_code, width)` words.
+/// Checks the identity, header length and file size words of a full chunked header and returns
+/// its `(type_code, width)` words.
 pub fn chunked_parse_scalar_header(
     bytes: &[u8],
     file_size: usize,
@@ -605,8 +583,8 @@ pub fn chunked_parse_scalar_header(
     Ok((type_code, width))
 }
 
-/// Reads the spatial, extra and grid ranks. The caller decodes the scalar type
-/// first, so a retired type wins over a rank above the limit.
+/// Reads the spatial, extra and grid ranks. The caller decodes the scalar type first, so a
+/// retired type wins over a rank above the limit.
 pub fn chunked_parse_ranks(bytes: &[u8]) -> Result<(usize, usize, usize), MpiProtocolKernelError> {
     if bytes.len() < CHUNKED_PREFIX_BYTES {
         return Err(MpiProtocolKernelError::InvalidChunkedMetadata);
@@ -621,8 +599,8 @@ pub fn chunked_parse_ranks(bytes: &[u8]) -> Result<(usize, usize, usize), MpiPro
     Ok((n as usize, e as usize, m as usize))
 }
 
-/// The dataset shape, process grid, decomposition and permutation rules, and
-/// a grid product equal to the communicator size.
+/// The dataset shape, process grid, decomposition and permutation rules, and a grid product
+/// equal to the communicator size.
 fn chunked_layout_valid(
     global: &[usize],
     extra: &[usize],
@@ -647,8 +625,8 @@ fn chunked_layout_valid(
     }
 }
 
-/// Twelve fixed words, the shape, grid and axis words, and one record of
-/// coordinates, ranges, count and offset per rank, at most 1 MiB.
+/// Twelve fixed words, the shape, grid and axis words, and one record of coordinates, ranges,
+/// count and offset per rank, at most 1 MiB.
 // Callers keep `n, e, m <= 1024`, so only the rank records can overflow.
 // Pinned Aeneas does not model `?` on `Option`.
 #[allow(clippy::question_mark)]
@@ -671,8 +649,8 @@ fn chunked_header_len(n: usize, e: usize, m: usize, ranks: usize) -> Option<usiz
     Some(len)
 }
 
-/// The payload end, within `i64`. The global product is checked before a zero
-/// extra extent can hide its overflow.
+/// The payload end, within `i64`. The global product is checked before a zero extra extent can
+/// hide its overflow.
 // Pinned Aeneas does not model `?` on `Option`.
 #[allow(clippy::question_mark)]
 fn chunked_payload_end(
@@ -707,9 +685,8 @@ fn chunked_payload_end(
     Some(end)
 }
 
-/// Validates the layout and sizes the header and payload. The caller compares
-/// the grid with the communicator's Cartesian layout: equal products do not
-/// imply equal grids.
+/// Validates the layout and sizes the header and payload. The caller compares the grid with the
+/// communicator's Cartesian layout: equal products do not imply equal grids.
 #[allow(clippy::too_many_arguments)]
 pub fn chunked_header_geometry(
     global: &[usize],
@@ -856,8 +833,7 @@ fn reverse_chunks(bytes: &mut [u8], width: usize) {
     }
 }
 
-/// Reverses the bytes of each `component_width` chunk. Leaves `bytes` unchanged
-/// on error.
+/// Reverses the bytes of each `component_width` chunk. Leaves `bytes` unchanged on error.
 pub fn swap_component_endianness(
     bytes: &mut [u8],
     component_width: usize,
@@ -892,12 +868,11 @@ pub const STATUS_DIMENSIONS_ALLOCATION: u64 = 6;
 pub const STATUS_INDEX_ALLOCATION: u64 = 7;
 pub const STATUS_CATALOG_BYTES: u64 = 8;
 pub const STATUS_CATALOG_ENCODING: u64 = 9;
-/// Status of a record whose scalar type code this version no longer reads; the
-/// low 32 bits carry the code so the failure names it.
+/// Status of a record whose scalar type code this version no longer reads; the low 32 bits
+/// carry the code so the failure names it.
 pub const STATUS_UNSUPPORTED_SCALAR: u64 = 1 << 32;
 
 /// A decoded named scan failure status.
-#[derive(Clone, Copy)]
 pub enum NamedFailureKind {
     UnsupportedScalar { code: u64 },
     ContainerHeader,
@@ -978,8 +953,8 @@ pub fn options_descriptor_add_hint(
     }
 }
 
-/// A non-empty key and value below the native limits, without NUL, and a key
-/// strictly after the previous one.
+/// A non-empty key and value below the native limits, without NUL, and a key strictly after the
+/// previous one.
 pub fn valid_mpi_hint_bytes(
     key: &[u8],
     value: &[u8],
@@ -1038,8 +1013,8 @@ pub fn checked_catalog_len_usize(total: u64) -> Result<usize, MpiProtocolKernelE
     Ok(total as usize)
 }
 
-/// Bit 32 marks an unsupported scalar whose code is the low 32 bits; the
-/// other failures are the exact values `1..=9`.
+/// Bit 32 marks an unsupported scalar whose code is the low 32 bits; the other failures are the
+/// exact values `1..=9`.
 pub fn decode_named_failure_status(status: u64) -> Option<NamedFailureKind> {
     if status & STATUS_UNSUPPORTED_SCALAR == STATUS_UNSUPPORTED_SCALAR {
         return Some(NamedFailureKind::UnsupportedScalar {

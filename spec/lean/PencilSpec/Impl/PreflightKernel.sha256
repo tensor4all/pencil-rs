@@ -1,2 +1,2 @@
-9dfc9b14c98742f3ce83abef1189b00b8bec633cf3c8593ffff54beedb996008  crates/pencil-array/src/preflight_kernel.rs
-0341f53a8289824768d3625a8a548c38ba4b3d0c1985e8615c48db1da9569960  spec/lean/PencilSpec/Impl/PreflightKernel.lean
+ee5b6c64f60ed25043c68dc0b44593e533c9dc6b2ea5760700ef2ec2eadb3dcc  crates/pencil-array/src/preflight_kernel.rs
+b003d4db78d194879ebb199590e74528d5707152e31b1d7d1765aaa54413671b  spec/lean/PencilSpec/Impl/PreflightKernel.lean

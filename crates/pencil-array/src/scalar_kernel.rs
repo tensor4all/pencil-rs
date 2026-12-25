@@ -1,31 +1,18 @@
-//! Pure, dependency-free scalar and index kernels for `pencil-array`.
-//!
-//! This module is intentionally standalone (no external crates, no `#[cfg]`
-//! divergence) so Charon and Aeneas can extract it directly into
-//! `spec/lean/PencilSpec/Impl/ScalarKernel.lean`.
+//! Standalone partition and periodic affine coordinate kernels (`PencilSpec.Impl.ScalarKernel`).
 
-/// Failure modes for [`partition_range_bounds`] and [`partition_owner`].
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PartitionKernelError {
-    /// The partition count `parts` was zero.
     ZeroPartitions,
-    /// The queried coordinate or global index was out of bounds (or `extent == 0`).
     CoordinateOutOfBounds,
 }
 
-/// Failure modes for [`affine_coordinate_axis`].
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AffineKernelError {
-    /// The axis extent was zero.
     InvalidExtent,
-    /// The affine sign was neither `-1` nor `1`.
     InvalidSign,
-    /// Checked intermediate arithmetic overflowed `i128`.
     SizeOverflow,
 }
 
-/// Computes the half-open floor-rule range `(start, end)` owned by `coordinate`
-/// when partitioning `0..length` across `parts` ranks.
+/// Computes the half-open floor-rule range `(start, end)` owned by `coordinate` when
+/// partitioning `0..length` across `parts` ranks.
 pub fn partition_range_bounds(
     length: usize,
     parts: usize,
@@ -46,12 +33,10 @@ pub fn partition_range_bounds(
     Ok((start, end))
 }
 
-/// Computes `value.rem_euclid(modulus)` for `modulus > 0` using primitive `%`
-/// and `+` so Aeneas extracts it without unmodeled stdlib axioms.
-///
-/// Returns `Err(AffineKernelError::InvalidExtent)` when `modulus <= 0`, making
-/// the helper total and panic-free across all `(i128, i128)` pairs (including
-/// `(i128::MIN, -1)` and `modulus == 0`).
+/// Computes `value.rem_euclid(modulus)` for `modulus > 0` using primitive `%` and `+` so Aeneas
+/// extracts it without unmodeled stdlib axioms. Returns `Err(AffineKernelError::InvalidExtent)`
+/// when `modulus <= 0`, making the helper total and panic-free across all `(i128, i128)` pairs
+/// (including `(i128::MIN, -1)` and `modulus == 0`).
 pub fn rem_euclid_pos(value: i128, modulus: i128) -> Result<i128, AffineKernelError> {
     if modulus <= 0 {
         return Err(AffineKernelError::InvalidExtent);
@@ -60,8 +45,8 @@ pub fn rem_euclid_pos(value: i128, modulus: i128) -> Result<i128, AffineKernelEr
     if rem < 0 { Ok(rem + modulus) } else { Ok(rem) }
 }
 
-/// Maps one destination coordinate to its periodic affine source coordinate
-/// `(sign * destination + offset) mod extent` for `extent > 0` and `sign in {-1, 1}`.
+/// Maps one destination coordinate to its periodic affine source coordinate `(sign *
+/// destination + offset) mod extent` for `extent > 0` and `sign in {-1, 1}`.
 pub fn affine_coordinate_axis(
     destination: usize,
     extent: usize,
@@ -89,8 +74,8 @@ pub fn affine_coordinate_axis(
     Ok(source as usize)
 }
 
-/// Finds the unique partition coordinate in `0..parts` whose floor-rule range
-/// contains `index`, using binary search over [`partition_range_bounds`].
+/// Finds the unique partition coordinate in `0..parts` whose floor-rule range contains `index`,
+/// using binary search over [`partition_range_bounds`].
 pub fn partition_owner(
     index: usize,
     extent: usize,

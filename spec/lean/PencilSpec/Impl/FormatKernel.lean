@@ -19,71 +19,19 @@ set_option maxRecDepth 2048
 namespace PencilSpec.Impl.FormatKernel
 
 /-- [format_kernel::MAX_PROTOCOL_RANK]
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 8:0-8:42
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 4:0-4:42
     Visibility: public -/
 @[global_simps, irreducible] def MAX_PROTOCOL_RANK : Std.Usize := 1024#usize
 
 /-- [format_kernel::FormatKernelError]
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 12:0-15:1
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 6:0-8:1
     Visibility: public -/
 @[discriminant isize]
 inductive FormatKernelError where
 | SizeOverflow : FormatKernelError
 
-/-- [format_kernel::{impl core::clone::Clone for format_kernel::FormatKernelError}::clone]:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 11:9-11:14
-    Visibility: public -/
-def FormatKernelError.Insts.CoreCloneClone.clone
-  (self : FormatKernelError) : Result FormatKernelError := do
-  ok self
-
-/-- Trait implementation: [format_kernel::{impl core::clone::Clone for format_kernel::FormatKernelError}]
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 11:9-11:14 -/
-@[reducible]
-def FormatKernelError.Insts.CoreCloneClone : core.clone.Clone FormatKernelError
-  := {
-  clone := FormatKernelError.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [format_kernel::{impl core::marker::Copy for format_kernel::FormatKernelError}]
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 11:16-11:20 -/
-@[reducible]
-def FormatKernelError.Insts.CoreMarkerCopy : core.marker.Copy FormatKernelError
-  := {
-  cloneInst := FormatKernelError.Insts.CoreCloneClone
-}
-
-/-- [format_kernel::{impl core::cmp::PartialEq<format_kernel::FormatKernelError> for format_kernel::FormatKernelError}::eq]:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 11:22-11:31
-    Visibility: public -/
-def FormatKernelError.Insts.CoreCmpPartialEqFormatKernelError.eq
-  (self : FormatKernelError) (other : FormatKernelError) : Result Bool := do
-  ok true
-
-/-- Trait implementation: [format_kernel::{impl core::cmp::PartialEq<format_kernel::FormatKernelError> for format_kernel::FormatKernelError}]
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 11:22-11:31 -/
-@[reducible]
-def FormatKernelError.Insts.CoreCmpPartialEqFormatKernelError :
-  core.cmp.PartialEq FormatKernelError FormatKernelError := {
-  eq := FormatKernelError.Insts.CoreCmpPartialEqFormatKernelError.eq
-}
-
-/-- Trait implementation: [format_kernel::{impl core::marker::StructuralPartialEq for format_kernel::FormatKernelError}]
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 11:22-11:31 -/
-@[reducible]
-def FormatKernelError.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq FormatKernelError := {
-}
-
-/-- Trait implementation: [format_kernel::{impl core::cmp::Eq for format_kernel::FormatKernelError}]
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 11:33-11:35 -/
-@[reducible]
-def FormatKernelError.Insts.CoreCmpEq : core.cmp.Eq FormatKernelError := {
-  partialEqInst := FormatKernelError.Insts.CoreCmpPartialEqFormatKernelError
-}
-
 /-- [format_kernel::contains_zero]: loop body 0:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 38:4-45:1 -/
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 31:4-38:1 -/
 @[rust_loop_body]
 def contains_zero_loop.body
   (dims : Slice Std.Usize) (axis : Std.Usize) :
@@ -100,7 +48,7 @@ def contains_zero_loop.body
   else ok (done false)
 
 /-- [format_kernel::contains_zero]: loop 0:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 38:4-45:1 -/
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 31:4-38:1 -/
 @[rust_loop]
 def contains_zero_loop
   (dims : Slice Std.Usize) (axis : Std.Usize) : Result Bool := do
@@ -109,13 +57,13 @@ def contains_zero_loop
     axis
 
 /-- [format_kernel::contains_zero]:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 36:0-45:1 -/
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 29:0-38:1 -/
 @[reducible]
 def contains_zero (dims : Slice Std.Usize) : Result Bool := do
   contains_zero_loop dims 0#usize
 
 /-- [format_kernel::element_count]: loop body 0:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 25:4-33:1
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 18:4-26:1
     Visibility: public -/
 @[rust_loop_body]
 def element_count_loop.body
@@ -135,7 +83,7 @@ def element_count_loop.body
   else ok (done (core.result.Result.Ok product))
 
 /-- [format_kernel::element_count]: loop 0:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 25:4-33:1
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 18:4-26:1
     Visibility: public -/
 @[rust_loop]
 def element_count_loop
@@ -147,7 +95,7 @@ def element_count_loop
     (product, axis)
 
 /-- [format_kernel::element_count]:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 19:0-33:1
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 12:0-26:1
     Visibility: public -/
 def element_count
   (dims : Slice Std.Usize) :
@@ -159,7 +107,7 @@ def element_count
   else element_count_loop dims 1#usize 0#usize
 
 /-- [format_kernel::contains_zero_u64]: loop body 0:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 49:4-56:1 -/
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 42:4-49:1 -/
 @[rust_loop_body]
 def contains_zero_u64_loop.body
   (values : Slice Std.U64) (axis : Std.Usize) :
@@ -176,7 +124,7 @@ def contains_zero_u64_loop.body
   else ok (done false)
 
 /-- [format_kernel::contains_zero_u64]: loop 0:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 49:4-56:1 -/
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 42:4-49:1 -/
 @[rust_loop]
 def contains_zero_u64_loop
   (values : Slice Std.U64) (axis : Std.Usize) : Result Bool := do
@@ -185,13 +133,13 @@ def contains_zero_u64_loop
     axis
 
 /-- [format_kernel::contains_zero_u64]:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 47:0-56:1 -/
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 40:0-49:1 -/
 @[reducible]
 def contains_zero_u64 (values : Slice Std.U64) : Result Bool := do
   contains_zero_u64_loop values 0#usize
 
 /-- [format_kernel::checked_product_u64]: loop body 0:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 63:4-71:1 -/
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 56:4-64:1 -/
 @[rust_loop_body]
 def checked_product_u64_loop.body
   (values : Slice Std.U64) (product : Std.U64) (axis : Std.Usize) :
@@ -209,7 +157,7 @@ def checked_product_u64_loop.body
   else ok (done (some product))
 
 /-- [format_kernel::checked_product_u64]: loop 0:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 63:4-71:1 -/
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 56:4-64:1 -/
 @[rust_loop]
 def checked_product_u64_loop
   (values : Slice Std.U64) (product : Std.U64) (axis : Std.Usize) :
@@ -221,14 +169,14 @@ def checked_product_u64_loop
     (product, axis)
 
 /-- [format_kernel::checked_product_u64]:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 60:0-71:1 -/
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 53:0-64:1 -/
 @[reducible]
 def checked_product_u64
   (start : Std.U64) (values : Slice Std.U64) : Result (Option Std.U64) := do
   checked_product_u64_loop values start 0#usize
 
 /-- [format_kernel::element_count_u64_two]:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 74:0-82:1
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 67:0-75:1
     Visibility: public -/
 def element_count_u64_two
   (first : Slice Std.U64) (second : Slice Std.U64) :
@@ -248,7 +196,7 @@ def element_count_u64_two
       | some product => checked_product_u64 product second
 
 /-- [format_kernel::valid_shape]:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 85:0-87:1
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 78:0-80:1
     Visibility: public -/
 def valid_shape (values : Slice Std.U64) : Result Bool := do
   let b ← core.slice.Slice.is_empty values
@@ -260,7 +208,7 @@ def valid_shape (values : Slice Std.U64) : Result Bool := do
     ok (core.option.Option.is_some o)
 
 /-- [format_kernel::is_permutation]: loop body 0:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 1:0-109:1
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 1:0-102:1
     Visibility: public -/
 @[rust_loop_body]
 def is_permutation_loop.body
@@ -287,7 +235,7 @@ def is_permutation_loop.body
   else ok (done true)
 
 /-- [format_kernel::is_permutation]: loop 0:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 1:0-109:1
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 1:0-102:1
     Visibility: public -/
 @[rust_loop]
 def is_permutation_loop
@@ -300,7 +248,7 @@ def is_permutation_loop
     (seen, axis)
 
 /-- [format_kernel::is_permutation]:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 90:0-109:1
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 83:0-102:1
     Visibility: public -/
 def is_permutation (values : Slice Std.U64) (n : Std.Usize) : Result Bool := do
   if n > MAX_PROTOCOL_RANK
@@ -314,7 +262,7 @@ def is_permutation (values : Slice Std.U64) (n : Std.Usize) : Result Bool := do
       is_permutation_loop values n seen 0#usize
 
 /-- [format_kernel::retired_scalar_width]:
-    Source: 'crates/pencil-io/src/format_kernel.rs', lines 112:0-122:1
+    Source: 'crates/pencil-io/src/format_kernel.rs', lines 105:0-115:1
     Visibility: public -/
 def retired_scalar_width (code : Std.U64) : Result (Option Std.Usize) := do
   match code with

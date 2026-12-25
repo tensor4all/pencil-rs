@@ -1,2 +1,2 @@
-bf985f748a1149bdf02b7f2c43ffcc441b4150e9df8c005af86c210db95e6709  crates/pencil-io/src/schema_kernel.rs
-5095768ecf806544f6ef89a8988a6fff3b637846cccb63685866a314ecc9cacf  spec/lean/PencilSpec/Impl/SchemaKernel.lean
+8090602a0cae17e5fb2ca8dac12b4c176fc41a5db2850f3dd964bad18caab15c  crates/pencil-io/src/schema_kernel.rs
+310673852c769d48502a3a1fad9e1a7ad67815a32395cc42f8d023d3c68e3206  spec/lean/PencilSpec/Impl/SchemaKernel.lean

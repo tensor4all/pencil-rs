@@ -1,2 +1,2 @@
-84048f04f782a7c97d7f669bc39cdda9aa887f7a76ac770413f8ff8ce34469f6  crates/pencil-io/src/index_decode_kernel.rs
-c70233e7fda4db8939f092d2cf07c1f84701811793e611f93a5ac67065f94959  spec/lean/PencilSpec/Impl/IndexDecodeKernel.lean
+1e6cc3448b8a02a85e48004e8459fa62ea7b26a56b1e502f2858726c4139f323  crates/pencil-io/src/index_decode_kernel.rs
+d3df9ee1673cdd1abccef3a3f5a62440718213b717cb6839071a8c6f3e222e3e  spec/lean/PencilSpec/Impl/IndexDecodeKernel.lean

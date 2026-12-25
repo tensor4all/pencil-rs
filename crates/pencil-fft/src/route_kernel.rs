@@ -1,36 +1,21 @@
-//! Axis resolution, route steps, stage folds and C2R endpoint layout of the
-//! distributed `pencil-fft` plans.
-//!
-//! Standalone (no external crates, no `#[cfg]`) so Charon and Aeneas extract
-//! it into `spec/lean/PencilSpec/Impl/FftRouteKernel.lean`.
+//! Standalone distributed FFT axis, route, fold, and C2R endpoint kernels (`PencilSpec.Impl.FftRouteKernel`).
 
-/// Extra-shape batches fused into one endpoint statistics reduction.
-///
-/// Each statistics buffer holds at most this many batches per rank, and
-/// endpoint validation runs one MAX and one SUM reduction per chunk. For `B`
-/// batches that is `2 * B.div_ceil(ENDPOINT_BATCH_CHUNK)` all-reduces instead
-/// of two per batch.
+/// Extra-shape batches fused into one endpoint statistics reduction. Each statistics buffer
+/// holds at most this many batches per rank, and endpoint validation runs one MAX and one SUM
+/// reduction per chunk. For `B` batches that is `2 * B.div_ceil(ENDPOINT_BATCH_CHUNK)`
+/// all-reduces instead of two per batch.
 pub const ENDPOINT_BATCH_CHUNK: usize = 1024;
 
-/// Failure modes of the route kernels.
-#[derive(Clone, Copy)]
 pub enum RouteKernelError {
-    /// A listed axis is outside `[-rank, rank)`.
     InvalidAxis { axis: isize },
-    /// A listed axis resolves to an axis listed before it.
     DuplicateAxis { axis: usize },
-    /// A route, fold or endpoint layout precondition fails.
     PreparationFailed,
-    /// A caller buffer has the wrong length.
     LengthMismatch,
-    /// `actual` R2R kinds are neither one nor one per listed axis.
     InvalidKinds { axes: usize, actual: usize },
-    /// A resolved axis is outside the caller's per-axis buffer.
     InvalidAxisIndex,
 }
 
 /// The fields of a valid C2R boundary endpoint layout.
-#[derive(Clone, Copy)]
 pub struct BoundaryEndpointLayoutKernel {
     pub complex_len: usize,
     pub axis_end: usize,
@@ -98,10 +83,8 @@ fn set_listed_flags(listed_axes: &[usize], out: &mut [bool]) {
     }
 }
 
-/// Writes, for each axis, the index into the R2R kind list that applies to
-/// it: `0` for one shared kind, the listed position otherwise, `None` for an
-/// axis that is not listed.
-///
+/// Writes, for each axis, the index into the R2R kind list that applies to it: `0` for one
+/// shared kind, the listed position otherwise, `None` for an axis that is not listed.
 /// `out_kind_index` is unchanged on `Err`.
 pub fn assign_r2r_kind_indices(
     listed_axes: &[usize],
@@ -122,9 +105,7 @@ pub fn assign_r2r_kind_indices(
     Ok(())
 }
 
-/// Flags exactly the listed axes of a DHT request.
-///
-/// `out_selected` is unchanged on `Err`.
+/// Flags exactly the listed axes of a DHT request. `out_selected` is unchanged on `Err`.
 pub fn assign_dht_axes(
     listed_axes: &[usize],
     out_selected: &mut [bool],
@@ -168,11 +149,9 @@ fn resolve_listed(
     Ok(axes.len())
 }
 
-/// Writes the resolved `axes` to `out` in listed order, or `0..rank` when
-/// `axes` is empty, and returns how many it wrote.
-///
-/// `seen` must hold `rank` flags and `out` exactly the resolved length. On
-/// `InvalidAxis` or `DuplicateAxis` the axes before the failing one are written.
+/// Writes the resolved `axes` to `out` in listed order, or `0..rank` when `axes` is empty, and
+/// returns how many it wrote. `seen` must hold `rank` flags and `out` exactly the resolved
+/// length. On `InvalidAxis` or `DuplicateAxis` the axes before the failing one are written.
 pub fn resolve_axes_into(
     rank: usize,
     axes: &[isize],
@@ -196,8 +175,8 @@ pub fn half_spectrum_len(n: usize) -> usize {
     n / 2 + 1
 }
 
-/// The agreed operation word: `operation` in the low 32 bits, then the
-/// timing and overlap flags.
+/// The agreed operation word: `operation` in the low 32 bits, then the timing and overlap
+/// flags.
 pub fn operation_word(operation: u32, timing: bool, overlap: bool) -> u64 {
     (operation as u64)
         | (if timing { 1u64 << 32 } else { 0 })
@@ -229,9 +208,8 @@ fn copy_others(prev: &[usize], axis: usize, out: &mut [usize]) {
     }
 }
 
-/// Writes `axis`, then every other entry of `prev` in order, to `out`.
-///
-/// `axis` must occur exactly once in `prev`; `out` is unchanged on `Err`.
+/// Writes `axis`, then every other entry of `prev` in order, to `out`. `axis` must occur
+/// exactly once in `prev`; `out` is unchanged on `Err`.
 pub fn move_to_front_perm(
     prev: &[usize],
     axis: usize,
@@ -281,11 +259,9 @@ fn first_free_axis(rank: usize, decomp: &[usize]) -> Option<usize> {
     None
 }
 
-/// Makes `axis` local in one route stage and returns whether the stage
-/// redistributes.
-///
-/// When `axis` is decomposed, its slot takes the smallest free axis at stage
-/// `0` and the previous stage's axis afterwards. `decomp` is unchanged on `Err`.
+/// Makes `axis` local in one route stage and returns whether the stage redistributes. When
+/// `axis` is decomposed, its slot takes the smallest free axis at stage `0` and the previous
+/// stage's axis afterwards. `decomp` is unchanged on `Err`.
 pub fn route_step_decomp(
     rank: usize,
     stage_index: usize,
@@ -330,8 +306,8 @@ fn checked_product(values: &[usize], start: usize, end: usize) -> Option<usize> 
     Some(product)
 }
 
-/// The `[leading, line, trailing]` fold of memory slot `position`, with the
-/// extra batches in `trailing`; each product is checked left to right.
+/// The `[leading, line, trailing]` fold of memory slot `position`, with the extra batches in
+/// `trailing`; each product is checked left to right.
 pub fn fold_dims(
     memory_shape: &[usize],
     position: usize,
