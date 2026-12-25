@@ -8,10 +8,13 @@
 //! must provide both FFTW precisions, so a missing provider fails the test
 //! rather than skipping it.
 
-use std::f64::consts::{PI, TAU};
-use std::num::NonZeroUsize;
+#[path = "support/fftw.rs"]
+mod fftw;
+#[path = "support/r2r_oracle.rs"]
+mod r2r_oracle;
 
-use pencil_fft::{CpuEngine, Fftw, FftwPlanning};
+use fftw::fftw_engine;
+use pencil_fft::{Complex, CpuEngine, Fftw, FftwPlanning};
 use tenferro_fft::{DhtOptions, FftExecutor, R2rKind, R2rNorm, R2rOptions};
 use tenferro_tensor::{Dest, Tensor, TensorScalar};
 
@@ -57,74 +60,19 @@ fn close<T: Slab>(actual: T, expected: f64, label: &str) {
     );
 }
 
-fn fftw_engine(planning: FftwPlanning, threads: NonZeroUsize) -> CpuEngine {
-    let fftw = Fftw::load(planning, threads)
-        .expect("the host must provide both FFTW precisions and their thread runtime");
-    let mut engine = CpuEngine::serial();
-    fftw.install(&mut engine);
-    let installed =
-        Fftw::installed(&engine).expect("a provider installed by Fftw must read back as Fftw");
-    assert_eq!(installed.planning(), planning, "planning mode round trip");
-    assert_eq!(installed.threads(), threads, "thread count round trip");
-    engine
-}
-
-/// Unnormalized DCT-II, FFTW's `REDFT10`.
-fn dct_ii(line: &[f64]) -> Vec<f64> {
-    let n = line.len();
-    (0..n)
-        .map(|k| {
-            2.0 * line
-                .iter()
-                .enumerate()
-                .map(|(j, &x)| x * (PI * (j as f64 + 0.5) * k as f64 / n as f64).cos())
-                .sum::<f64>()
-        })
-        .collect()
-}
-
-/// Unnormalized DCT-III, FFTW's `REDFT01`.
-fn dct_iii(line: &[f64]) -> Vec<f64> {
-    let n = line.len();
-    (0..n)
-        .map(|k| {
-            line[0]
-                + 2.0
-                    * (1..n)
-                        .map(|j| line[j] * (PI * j as f64 * (k as f64 + 0.5) / n as f64).cos())
-                        .sum::<f64>()
-        })
-        .collect()
-}
-
-/// Discrete Hartley transform, FFTW's `DHT`.
-fn dht(line: &[f64]) -> Vec<f64> {
-    let n = line.len();
-    (0..n)
-        .map(|k| {
-            line.iter()
-                .enumerate()
-                .map(|(j, &x)| {
-                    let angle = TAU * (j * k) as f64 / n as f64;
-                    x * (angle.cos() + angle.sin())
-                })
-                .sum::<f64>()
-        })
-        .collect()
-}
-
 fn slab<T: Slab>(values: impl Iterator<Item = f64>) -> Tensor {
     let data: Vec<T> = values.map(T::from_f64).collect();
     assert_eq!(data.len(), N * B, "slab element count");
     Tensor::from_vec_col_major([N, B], data).expect("column-major slab")
 }
 
-fn zero_slab<T: Slab>() -> Tensor {
-    slab::<T>(std::iter::repeat_n(0.0, N * B))
-}
-
-fn line(source: &[f64], batch: usize) -> &[f64] {
-    &source[batch * N..(batch + 1) * N]
+fn run_slab<T: Slab, R, E: std::fmt::Debug>(
+    msg: &str,
+    op: impl FnOnce(Dest<tenferro_tensor::TensorWrite<'_>>) -> Result<R, E>,
+) -> Tensor {
+    let mut out = slab::<T>(std::iter::repeat_n(0.0, N * B));
+    op(Dest::overwrite(&mut out)).expect(msg);
+    out
 }
 
 /// Runs the DCT-II/III pair and the DHT on column-major `[N, B]` slabs.
@@ -132,67 +80,74 @@ fn slab_transforms<T: Slab>(engine: &mut CpuEngine, label: &str) {
     let source: Vec<f64> = (0..N * B)
         .map(|index| (index as f64 * 0.37).sin() + index as f64 * 0.05)
         .collect();
+    let complex_src: Vec<Complex<f64>> = source.iter().map(|&x| Complex::new(x, 0.0)).collect();
     let input = slab::<T>(source.iter().copied());
     let mut executor = FftExecutor::default();
 
-    let mut transformed = zero_slab::<T>();
-    let check_lines = |out: &Tensor, tag: &str, oracle: &dyn Fn(&[f64]) -> Vec<f64>| {
+    let check_lines = |out: &Tensor, tag: &str, expected: &[Complex<f64>]| {
         let actual = out.as_slice::<T>().expect(tag);
-        for batch in 0..B {
-            for (k, expected) in oracle(line(&source, batch)).into_iter().enumerate() {
-                close(
-                    actual[batch * N + k],
-                    expected,
-                    &format!("{label}: {tag} line {batch} wave {k}"),
-                );
-            }
+        assert_eq!(
+            (actual.len(), expected.len()),
+            (N * B, N * B),
+            "{label}: {tag} length"
+        );
+        for (index, (&value, expected)) in actual.iter().zip(expected).enumerate() {
+            close(
+                value,
+                expected.re,
+                &format!("{label}: {tag} line {} wave {}", index / N, index % N),
+            );
         }
     };
 
-    executor
-        .r2r_into(
+    let transformed = run_slab::<T, _, _>("DCT-II slab through FFTW", |d| {
+        executor.r2r_into(
             &input,
             &R2rOptions::default().axis(0).kind(R2rKind::DctII),
             engine,
-            Dest::overwrite(&mut transformed),
+            d,
         )
-        .expect("DCT-II slab through FFTW");
-    check_lines(&transformed, "DCT-II", &dct_ii);
+    });
+    let dct2 = r2r_oracle::tensor_oracle(
+        &complex_src,
+        [N],
+        &[B],
+        [Some(R2rKind::DctII)],
+        false,
+        false,
+    );
+    check_lines(&transformed, "DCT-II", &dct2);
 
-    let mut restored = zero_slab::<T>();
-    executor
-        .r2r_into(
+    let restored = run_slab::<T, _, _>("DCT-III slab through FFTW", |d| {
+        executor.r2r_into(
             &transformed,
             &R2rOptions::default().axis(0).kind(R2rKind::DctIII),
             engine,
-            Dest::overwrite(&mut restored),
+            d,
         )
-        .expect("DCT-III slab through FFTW");
-    check_lines(&restored, "DCT-II then DCT-III", &|l| dct_iii(&dct_ii(l)));
-    check_lines(&restored, "DCT-II/III pair gain", &|l| {
-        l.iter().map(|&x| 2.0 * N as f64 * x).collect()
     });
+    let dct23 = r2r_oracle::tensor_oracle(&dct2, [N], &[B], [Some(R2rKind::DctII)], true, false);
+    check_lines(&restored, "DCT-II then DCT-III", &dct23);
+    let gain: Vec<Complex<f64>> = source
+        .iter()
+        .map(|&x| Complex::new(2.0 * N as f64 * x, 0.0))
+        .collect();
+    check_lines(&restored, "DCT-II/III pair gain", &gain);
 
-    let mut hartley = zero_slab::<T>();
-    executor
-        .dht_into(
-            &input,
-            &DhtOptions::default().axis(0),
-            engine,
-            Dest::overwrite(&mut hartley),
-        )
-        .expect("DHT slab through FFTW");
-    check_lines(&hartley, "DHT", &dht);
+    let hartley = run_slab::<T, _, _>("DHT slab through FFTW", |d| {
+        executor.dht_into(&input, &DhtOptions::default().axis(0), engine, d)
+    });
+    let dht_ref = r2r_oracle::dht_oracle(&complex_src, [N], &[B], [true], false);
+    check_lines(&hartley, "DHT", &dht_ref);
 
-    let mut back = zero_slab::<T>();
-    executor
-        .dht_into(
+    let back = run_slab::<T, _, _>("normalized DHT slab through FFTW", |d| {
+        executor.dht_into(
             &hartley,
             &DhtOptions::default().axis(0).norm(R2rNorm::Inverse),
             engine,
-            Dest::overwrite(&mut back),
+            d,
         )
-        .expect("normalized DHT slab through FFTW");
+    });
     for (index, &value) in back
         .as_slice::<T>()
         .expect("normalized DHT slab dtype")
@@ -207,18 +162,17 @@ fn slab_transforms<T: Slab>(engine: &mut CpuEngine, label: &str) {
     }
 
     let ones = slab::<T>(std::iter::repeat_n(1.0, N * B));
-    let mut constant = zero_slab::<T>();
-    executor
-        .r2r_into(
+    let constant = run_slab::<T, _, _>("normalized DCT-II slab through FFTW", |d| {
+        executor.r2r_into(
             &ones,
             &R2rOptions::default()
                 .axis(0)
                 .kind(R2rKind::DctII)
                 .norm(R2rNorm::Inverse),
             engine,
-            Dest::overwrite(&mut constant),
+            d,
         )
-        .expect("normalized DCT-II slab through FFTW");
+    });
     for (index, &value) in constant
         .as_slice::<T>()
         .expect("constant slab dtype")
@@ -242,14 +196,14 @@ fn fftw_provider_load_is_typed_and_reports_planning_and_threads() {
         Fftw::installed(&engine).is_none(),
         "a serial engine starts without a provider"
     );
-    let single = fftw_engine(FftwPlanning::Estimate, NonZeroUsize::MIN);
+    let single = fftw_engine(FftwPlanning::Estimate, 1);
     assert_eq!(
         Fftw::installed(&single)
             .expect("estimate provider")
             .planning(),
         FftwPlanning::Estimate
     );
-    let measured = fftw_engine(FftwPlanning::Measure, NonZeroUsize::new(2).unwrap());
+    let measured = fftw_engine(FftwPlanning::Measure, 2);
     assert_eq!(
         Fftw::installed(&measured)
             .expect("measure provider")
@@ -268,13 +222,13 @@ fn fftw_provider_load_is_typed_and_reports_planning_and_threads() {
 #[test]
 #[ignore = "requires the system FFTW runtime in both precisions"]
 fn fftw_dct_ii_iii_pair_and_dht_column_major_slabs_f64() {
-    let mut engine = fftw_engine(FftwPlanning::Estimate, NonZeroUsize::MIN);
+    let mut engine = fftw_engine(FftwPlanning::Estimate, 1);
     slab_transforms::<f64>(&mut engine, "f64 estimate");
 }
 
 #[test]
 #[ignore = "requires the system FFTW runtime in both precisions"]
 fn fftw_dct_ii_iii_pair_and_dht_column_major_slabs_f32() {
-    let mut engine = fftw_engine(FftwPlanning::Measure, NonZeroUsize::new(2).unwrap());
+    let mut engine = fftw_engine(FftwPlanning::Measure, 2);
     slab_transforms::<f32>(&mut engine, "f32 measure 2 threads");
 }

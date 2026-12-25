@@ -864,40 +864,30 @@ mod agreement_tests {
                     agree_execution_descriptor_ref::<2, 1>(comm, op, &words),
                     Err(FftError::CollectiveDescriptorMismatch)
                 ));
-                assert!(matches!(
-                    agree_execution_descriptor_and_preflight::<MpiFftError, 2, 1>(
-                        comm,
-                        op,
-                        &words,
-                        || Ok(()),
-                        || Ok(()),
+                let peer_ws = if root {
+                    Err(FftError::WorkspaceMismatch.into())
+                } else {
+                    Ok(())
+                };
+                for (v, p) in [
+                    (Ok(()), Ok(())),
+                    (
+                        Err(MpiFftError::Unsupported("overlap")),
+                        Err(FftError::WorkspaceMismatch.into()),
                     ),
-                    Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch))
-                ));
-                assert!(matches!(
-                    agree_execution_descriptor_and_preflight::<MpiFftError, 2, 1>(
-                        comm,
-                        op,
-                        &words,
-                        || Err(MpiFftError::Unsupported("overlap")),
-                        || Err(FftError::WorkspaceMismatch.into()),
-                    ),
-                    Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch))
-                ));
-                assert!(matches!(
-                    agree_execution_descriptor_and_preflight::<MpiFftError, 2, 1>(
-                        comm,
-                        op,
-                        &words,
-                        || Ok(()),
-                        || if root {
-                            Err(FftError::WorkspaceMismatch.into())
-                        } else {
-                            Ok(())
-                        },
-                    ),
-                    Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch))
-                ));
+                    (Ok(()), peer_ws),
+                ] {
+                    assert!(matches!(
+                        agree_execution_descriptor_and_preflight::<MpiFftError, 2, 1>(
+                            comm,
+                            op,
+                            &words,
+                            || v,
+                            || p,
+                        ),
+                        Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch))
+                    ));
+                }
             }
 
             let matching = make_words(None);

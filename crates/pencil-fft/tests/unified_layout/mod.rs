@@ -1,7 +1,7 @@
-use std::{f64::consts::TAU, sync::Arc, time::Duration};
+use std::{f64::consts::TAU, sync::Arc};
 
 use pencil_array::{AxisPermutation, MpiTopology, Pencil};
-use pencil_fft::{Complex, MpiFftRunReport};
+use pencil_fft::Complex;
 
 /// Visits `(offset, batch, global_index)` for every local buffer element
 /// without assuming the memory permutation.
@@ -50,50 +50,6 @@ pub(super) fn direct_dft<const N: usize>(
         sum += sample(batch, x) * Complex::new(phase.cos(), phase.sin());
     }
     sum
-}
-
-/// Asserts the timing structure of one timed distributed run.
-///
-/// When `allow_initial_transition` is true (complex routes), slot 0 may also
-/// hold the initial transition; when false (real routes), every slot holds
-/// only the transition between consecutive stages.
-pub(super) fn assert_timing<const N: usize>(
-    report: &MpiFftRunReport<N>,
-    stages: usize,
-    allow_initial_transition: bool,
-    case: &str,
-) {
-    let timing = report
-        .timing
-        .as_ref()
-        .unwrap_or_else(|| panic!("{case}: the run reported no timing"));
-    assert_eq!(timing.stages.len(), stages, "{case}: active slot count");
-    let mut slots = Duration::ZERO;
-    for (index, slot) in timing.stages.iter().enumerate() {
-        assert_eq!(
-            slot.fft_calls, 1,
-            "{case}: slot {index} holds one FFT phase"
-        );
-        let between = u64::from(index + 1 < stages);
-        if allow_initial_transition {
-            assert!(
-                slot.transition_calls >= between
-                    && slot.transition_calls <= between + u64::from(index == 0),
-                "{case}: slot {index} holds {} transitions, expected {between} plus at most one initial",
-                slot.transition_calls
-            );
-        } else {
-            assert_eq!(
-                slot.transition_calls, between,
-                "{case}: slot {index} holds only the transition before its stage"
-            );
-        }
-        slots += slot.total;
-    }
-    assert!(
-        slots <= timing.total,
-        "{case}: the slots exceed the run total"
-    );
 }
 
 /// Derive the final distribution from the canonical pencil and the transform order.

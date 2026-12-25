@@ -73,32 +73,13 @@ fn endpoint_visit_matches_full_scan_for_owners_and_edge_shapes() {
 }
 
 #[test]
-fn endpoint_chunks_bound_batch_statistics() {
-    let chunk = ENDPOINT_BATCH_CHUNK;
-    assert_eq!(chunk, 1024);
-    for (batch_count, chunks, last) in [
-        (0, 0, 0),
-        (1, 1, 1),
-        (chunk - 1, 1, chunk - 1),
-        (chunk, 1, chunk),
-        (chunk + 1, 2, 1),
-        (2 * chunk + 1, 3, 1),
-    ] {
-        assert_eq!(endpoint_chunk_count(batch_count), chunks);
-        if chunks > 0 {
-            assert_eq!(endpoint_chunk_len(batch_count, 0), chunk.min(batch_count));
-            assert_eq!(endpoint_chunk_len(batch_count, (chunks - 1) * chunk), last);
-        }
-    }
-}
-
-#[test]
 #[ignore = "MPI must be initialized in a separate test process"]
 fn endpoint_reductions_are_chunked() {
     let universe = mpi::initialize().unwrap();
     let world = universe.world();
     let topology = MpiTopology::<1>::new(&world, [world.size() as usize]).unwrap();
     let chunk = ENDPOINT_BATCH_CHUNK;
+    assert_eq!(chunk, 1024);
     let run = MpiFftRunOptions::default();
     for n in [1, 6, 7] {
         for batches in [0, 1, chunk - 1, chunk, chunk + 1, 2 * chunk + 1] {

@@ -8,18 +8,23 @@
 //! One MPI binary per invocation: run with `mpiexec --oversubscribe -n {1,4,6}
 //! ... --test-threads=1`.
 
-use std::sync::Arc;
-
-use mpi::topology::Communicator;
-use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
-use pencil_fft::{
-    Complex, DhtnOptions, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions,
-    MpiFftWorkspace, R2rnOptions, TransposeMethod,
-};
-
+#[path = "support/alloc_harness.rs"]
+mod alloc_harness;
+#[path = "support/array.rs"]
+mod array;
 #[path = "support/counting_alloc.rs"]
 mod counting_alloc;
+
+use std::sync::Arc;
+
+use array::elem_array;
 use counting_alloc::measure;
+use mpi::topology::Communicator;
+use pencil_array::{ExtraShape, MpiTopology, Pencil};
+use pencil_fft::{
+    Complex, DhtnOptions, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions,
+    MpiFftRunReport, R2rnOptions, TransposeMethod,
+};
 
 #[global_allocator]
 static ALLOCATOR: counting_alloc::CountingAllocator = counting_alloc::CountingAllocator;
@@ -37,28 +42,12 @@ fn counts<const N: usize, const M: usize>(
     let input = Pencil::new_default(Arc::clone(&topology), shape).expect("input pencil");
     let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, N, M>::fftn(
         input,
-        extra.clone(),
+        extra,
         &FftnOptions::default(),
         layout,
     )
     .expect("unified plan");
-    let zero = Complex::new(0.0, 0.0);
-    let source =
-        PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero).expect("source");
-    let mut destination = PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), zero)
-        .expect("destination");
-    let mut workspace: MpiFftWorkspace<Complex<f64>, N, M> =
-        plan.allocate_workspace().expect("workspace");
-    let run = MpiFftRunOptions::default();
-
-    let call = |destination: &mut PencilArray<Complex<f64>, N, M>,
-                workspace: &mut MpiFftWorkspace<Complex<f64>, N, M>| {
-        plan.forward_into(&source, destination, workspace, &run)
-            .expect("forward");
-    };
-    let first = measure(|| call(&mut destination, &mut workspace));
-    let second = measure(|| call(&mut destination, &mut workspace));
-    let third = measure(|| call(&mut destination, &mut workspace));
+    let [first, second, third] = alloc_harness::measure_forwards::<_, 3, N, M>(&plan);
     println!("unified alloc: {label} first={first} second={second} third={third}");
     (first, second, third)
 }
@@ -70,6 +59,17 @@ enum RealRun {
     R2cInverse,
     C2rForward,
     C2rInverse,
+}
+
+fn measure_three<E: std::fmt::Debug>(
+    label: &str,
+    mut op: impl FnMut() -> Result<MpiFftRunReport<3>, E>,
+) -> [usize; 3] {
+    std::array::from_fn(|_| {
+        measure(|| {
+            op().expect(label);
+        })
+    })
 }
 
 /// Counts the first, second and third execution of one real direction on a
@@ -90,7 +90,6 @@ fn real_counts(
     let options = FftnOptions::default().axes(axes.to_vec());
     let zero = Complex::new(0.0, 0.0);
     let run_options = MpiFftRunOptions::default();
-    let mut counts = [0; 3];
     match run {
         RealRun::R2cForward | RealRun::R2cInverse => {
             let input = Pencil::new_default(Arc::clone(&topology), real_shape).expect("input");
@@ -101,22 +100,16 @@ fn real_counts(
                 DistributedLayout::default(),
             )
             .expect("R2C plan");
-            let mut real = PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), 0.0)
-                .expect("real");
-            let mut half =
-                PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), zero)
-                    .expect("half");
+            let mut real = elem_array(plan.input_pencil(), &extra, 0.0, "real");
+            let mut half = elem_array(plan.output_pencil(), &extra, zero, "half");
             let mut workspace = plan.allocate_workspace().expect("workspace");
-            for count in &mut counts {
-                *count = measure(|| {
-                    if matches!(run, RealRun::R2cForward) {
-                        plan.forward_into(&real, &mut half, &mut workspace, &run_options)
-                    } else {
-                        plan.inverse_into(&half, &mut real, &mut workspace, &run_options)
-                    }
-                    .expect("R2C run");
-                });
-            }
+            measure_three("R2C run", || {
+                if matches!(run, RealRun::R2cForward) {
+                    plan.forward_into(&real, &mut half, &mut workspace, &run_options)
+                } else {
+                    plan.inverse_into(&half, &mut real, &mut workspace, &run_options)
+                }
+            })
         }
         RealRun::C2rForward | RealRun::C2rInverse => {
             let real_axis = usize::try_from(axes[axes.len() - 1]).expect("non-negative real axis");
@@ -134,24 +127,18 @@ fn real_counts(
                 DistributedLayout::default(),
             )
             .expect("C2R plan");
-            let mut half = PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero)
-                .expect("half");
-            let mut real = PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), 0.0)
-                .expect("real");
+            let mut half = elem_array(plan.input_pencil(), &extra, zero, "half");
+            let mut real = elem_array(plan.output_pencil(), &extra, 0.0, "real");
             let mut workspace = plan.allocate_workspace().expect("workspace");
-            for count in &mut counts {
-                *count = measure(|| {
-                    if matches!(run, RealRun::C2rForward) {
-                        plan.forward_into(&half, &mut real, &mut workspace, &run_options)
-                    } else {
-                        plan.inverse_into(&real, &mut half, &mut workspace, &run_options)
-                    }
-                    .expect("C2R run");
-                });
-            }
+            measure_three("C2R run", || {
+                if matches!(run, RealRun::C2rForward) {
+                    plan.forward_into(&half, &mut real, &mut workspace, &run_options)
+                } else {
+                    plan.inverse_into(&real, &mut half, &mut workspace, &run_options)
+                }
+            })
         }
     }
-    counts
 }
 
 /// Compare real calls with the zero-extent control at logical rank nine.
@@ -206,57 +193,20 @@ fn real_same_counts(
     let plan = if dht {
         MpiFftPlan::<f64, f64, 3, 1>::dhtn(
             input,
-            extra.clone(),
+            extra,
             &DhtnOptions::default().axes(vec![1]),
             layout,
         )
     } else {
         MpiFftPlan::<f64, f64, 3, 1>::r2rn(
             input,
-            extra.clone(),
+            extra,
             &R2rnOptions::default().axes(vec![1]),
             layout,
         )
     }
     .unwrap();
-    let src = PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), 1.0).unwrap();
-    let mut dst = PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), 0.0).unwrap();
-    let mut back = PencilArray::from_elem(plan.input_pencil().clone(), extra, 0.0).unwrap();
-    let mut ws = plan.allocate_workspace().unwrap();
-    let mut carrier = plan.allocate_in_place().unwrap();
-    carrier
-        .view_mut()
-        .unwrap()
-        .as_mut_slice()
-        .copy_from_slice(src.as_slice());
-    let run = MpiFftRunOptions::default();
-    dst.as_mut_slice().fill(1.0);
-    std::array::from_fn(|_| {
-        let first = measure(|| {
-            if inverse_first {
-                plan.inverse_into(&dst, &mut back, &mut ws, &run).unwrap();
-            } else {
-                plan.forward_into(&src, &mut dst, &mut ws, &run).unwrap();
-            }
-        });
-        let second = measure(|| {
-            if inverse_first {
-                plan.forward_into(&back, &mut dst, &mut ws, &run).unwrap();
-            } else {
-                plan.inverse_into(&dst, &mut back, &mut ws, &run).unwrap();
-            }
-        });
-        [
-            first,
-            second,
-            measure(|| {
-                plan.forward_in_place(&mut carrier, &mut ws, &run).unwrap();
-            }),
-            measure(|| {
-                plan.inverse_in_place(&mut carrier, &mut ws, &run).unwrap();
-            }),
-        ]
-    })
+    alloc_harness::measure_real_same_rounds(&plan, inverse_first, false, |_| 1.0)
 }
 
 #[test]

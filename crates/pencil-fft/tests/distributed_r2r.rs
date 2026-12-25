@@ -14,8 +14,20 @@
 //!
 //! [`MpiFftPlan`]: pencil_fft::MpiFftPlan
 
+#[path = "support/array.rs"]
+mod array;
+#[path = "support/axes.rs"]
+mod axes;
 #[path = "distributed_r2r/dht_contract.rs"]
 mod dht_contract;
+#[path = "support/mismatch.rs"]
+mod mismatch;
+#[path = "support/overlap.rs"]
+mod overlap;
+#[path = "support/r2r_oracle.rs"]
+mod r2r_oracle;
+#[path = "support/timing.rs"]
+mod timing;
 #[path = "distributed_r2r/unified.rs"]
 mod unified;
 
@@ -28,7 +40,7 @@ use mpi::{
 };
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArrayViewMut, SpatialAxis};
 use pencil_fft::{Complex, FftError, R2rScalar};
-use tenferro_fft::R2rKind;
+use r2r_oracle::{dht_factor, dht_oracle, product, r2r_factor, row_offset, tensor_oracle, unravel};
 
 trait TestValue:
     R2rScalar + tenferro_tensor::TensorScalar + Equivalence + Copy + Debug + PartialEq
@@ -72,96 +84,6 @@ impl_test_value!(real f64 => (2e-10, 2e-12));
 impl_test_value!(complex f32 => (4e-4, 4e-5));
 impl_test_value!(complex f64 => (2e-10, 2e-12));
 
-/// The kind an inverse route applies for a forward kind.
-fn paired_kind(kind: R2rKind) -> R2rKind {
-    match kind {
-        R2rKind::DctI => R2rKind::DctI,
-        R2rKind::DctII => R2rKind::DctIII,
-        R2rKind::DctIII => R2rKind::DctII,
-        R2rKind::DctIV => R2rKind::DctIV,
-        R2rKind::DstI => R2rKind::DstI,
-        R2rKind::DstII => R2rKind::DstIII,
-        R2rKind::DstIII => R2rKind::DstII,
-        R2rKind::DstIV => R2rKind::DstIV,
-    }
-}
-
-/// The logical DFT length `R2rNorm::Inverse` divides by.
-fn logical_scale(kind: R2rKind, length: usize) -> f64 {
-    match kind {
-        R2rKind::DctI => (2 * (length - 1)) as f64,
-        R2rKind::DstI => (2 * (length + 1)) as f64,
-        _ => (2 * length) as f64,
-    }
-}
-
-fn coefficient(kind: R2rKind, source: usize, target: usize, length: usize) -> f64 {
-    let pi = std::f64::consts::PI;
-    match kind {
-        R2rKind::DctI => {
-            if source == 0 || source == length - 1 {
-                if source == length - 1 && target % 2 == 1 {
-                    -1.0
-                } else {
-                    1.0
-                }
-            } else {
-                2.0 * (pi * source as f64 * target as f64 / (length - 1) as f64).cos()
-            }
-        }
-        R2rKind::DctII => 2.0 * (pi * (source as f64 + 0.5) * target as f64 / length as f64).cos(),
-        R2rKind::DctIII => {
-            if source == 0 {
-                1.0
-            } else {
-                2.0 * (pi * source as f64 * (target as f64 + 0.5) / length as f64).cos()
-            }
-        }
-        R2rKind::DctIV => {
-            2.0 * (pi * (source as f64 + 0.5) * (target as f64 + 0.5) / length as f64).cos()
-        }
-        R2rKind::DstI => {
-            2.0 * (pi * (source as f64 + 1.0) * (target as f64 + 1.0) / (length + 1) as f64).sin()
-        }
-        R2rKind::DstII => {
-            2.0 * (pi * (source as f64 + 0.5) * (target as f64 + 1.0) / length as f64).sin()
-        }
-        R2rKind::DstIII => {
-            if source == length - 1 {
-                if target.is_multiple_of(2) { 1.0 } else { -1.0 }
-            } else {
-                2.0 * (pi * (source as f64 + 1.0) * (target as f64 + 0.5) / length as f64).sin()
-            }
-        }
-        R2rKind::DstIV => {
-            2.0 * (pi * (source as f64 + 0.5) * (target as f64 + 0.5) / length as f64).sin()
-        }
-    }
-}
-
-fn product(values: &[usize]) -> usize {
-    values.iter().copied().product()
-}
-
-fn unravel(mut linear: usize, shape: &[usize]) -> Vec<usize> {
-    let mut result = vec![0; shape.len()];
-    for axis in 0..shape.len() {
-        result[axis] = linear % shape[axis];
-        linear /= shape[axis];
-    }
-    result
-}
-
-fn row_offset(shape: &[usize], indices: &[usize]) -> usize {
-    let mut offset = 0;
-    let mut stride = 1;
-    for (&extent, &index) in shape.iter().zip(indices) {
-        offset += stride * index;
-        stride *= extent;
-    }
-    offset
-}
-
 fn value_tensor<T: TestValue, const N: usize>(
     shape: [usize; N],
     extra: &[usize],
@@ -203,114 +125,6 @@ fn value_tensor<T: TestValue, const N: usize>(
         values.push(T::parts(T::from_parts(real, imaginary)));
     }
     values
-}
-
-fn r2r_factor<const N: usize>(shape: [usize; N], kinds: [Option<R2rKind>; N]) -> f64 {
-    let mut factor = 1.0;
-    for (axis, kind) in kinds.iter().enumerate() {
-        if let Some(kind) = kind {
-            factor *= logical_scale(*kind, shape[axis]);
-        }
-    }
-    factor
-}
-
-fn dht_factor<const N: usize>(shape: [usize; N], selected: [bool; N]) -> f64 {
-    (0..N)
-        .filter(|&axis| selected[axis])
-        .map(|axis| shape[axis])
-        .product::<usize>() as f64
-}
-
-fn separable_oracle<const N: usize>(
-    input: &[Complex<f64>],
-    shape: [usize; N],
-    extra: &[usize],
-    selected: [bool; N],
-    factor: f64,
-    axis_coeff: impl Fn(usize, usize, usize) -> f64,
-) -> Vec<Complex<f64>> {
-    let spatial_count = product(&shape);
-    let mut full_shape = shape.to_vec();
-    full_shape.extend(extra);
-    let mut result = vec![Complex::new(0.0, 0.0); product(&full_shape)];
-
-    for (target_linear, target_value) in result.iter_mut().enumerate() {
-        let target_coordinates = unravel(target_linear, &full_shape);
-        let target = &target_coordinates[..N];
-        let extra_coordinates = &target_coordinates[N..];
-        let mut sum = Complex::new(0.0, 0.0);
-        for source_linear in 0..spatial_count {
-            let source = unravel(source_linear, &shape);
-            let mut coefficient_product = 1.0;
-            for axis in 0..N {
-                if selected[axis] {
-                    coefficient_product *= axis_coeff(axis, source[axis], target[axis]);
-                } else if source[axis] != target[axis] {
-                    coefficient_product = 0.0;
-                    break;
-                }
-            }
-            if coefficient_product != 0.0 {
-                let mut index = source.to_vec();
-                index.extend(extra_coordinates);
-                let source_offset = row_offset(&full_shape, &index);
-                sum.re += input[source_offset].re * coefficient_product;
-                sum.im += input[source_offset].im * coefficient_product;
-            }
-        }
-        *target_value = Complex::new(sum.re / factor, sum.im / factor);
-    }
-    result
-}
-
-/// Direct-sum DCT/DST oracle: one kind per selected axis, none elsewhere.
-fn tensor_oracle<const N: usize>(
-    input: &[Complex<f64>],
-    shape: [usize; N],
-    extra: &[usize],
-    kinds: [Option<R2rKind>; N],
-    reverse: bool,
-    normalize: bool,
-) -> Vec<Complex<f64>> {
-    let factor = if normalize {
-        r2r_factor(shape, kinds)
-    } else {
-        1.0
-    };
-    let selected = kinds.map(|kind| kind.is_some());
-    separable_oracle(input, shape, extra, selected, factor, |axis, s, t| {
-        let kind = kinds[axis].unwrap();
-        let kind = if reverse { paired_kind(kind) } else { kind };
-        coefficient(kind, s, t, shape[axis])
-    })
-}
-
-/// Direct-sum Hartley oracle over the selected axes.
-fn dht_oracle<const N: usize>(
-    input: &[Complex<f64>],
-    shape: [usize; N],
-    extra: &[usize],
-    selected: [bool; N],
-    normalize: bool,
-) -> Vec<Complex<f64>> {
-    let scale = if normalize {
-        dht_factor(shape, selected)
-    } else {
-        1.0
-    };
-    separable_oracle(input, shape, extra, selected, scale, |axis, s, t| {
-        let angle = std::f64::consts::TAU * s as f64 * t as f64 / shape[axis] as f64;
-        angle.cos() + angle.sin()
-    })
-}
-
-fn assert_descriptor_mismatch<T>(result: Result<T, pencil_fft::MpiFftError>) {
-    match result {
-        Err(pencil_fft::MpiFftError::Fft(FftError::CollectiveDescriptorMismatch)) => {}
-        Err(error) => panic!("expected a descriptor mismatch, got Err({error:?})"),
-        Ok(_) => panic!("expected a descriptor mismatch, got Ok"),
-    }
 }
 
 fn raw_offsets<const N: usize, const M: usize>(

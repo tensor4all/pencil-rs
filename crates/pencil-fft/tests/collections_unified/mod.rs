@@ -1,7 +1,11 @@
 //! Check collections against the matching individual calls on the same plan.
 
+#[path = "../support/array.rs"]
+mod array;
+
 use std::{mem, sync::Arc, time::Duration};
 
+use array::elem_array;
 use mpi::traits::*;
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::*;
@@ -29,9 +33,7 @@ fn fill_real(array: &mut [f64], member: usize) {
 
 fn arrays<T: Clone>(pencil: &Arc<Pencil<2, 1>>, zero: T) -> Vec<PencilArray<T, 2, 1>> {
     (0..MEMBERS)
-        .map(|_| {
-            PencilArray::from_elem(pencil.clone(), ExtraShape::scalar(), zero.clone()).unwrap()
-        })
+        .map(|_| elem_array(pencil, &ExtraShape::scalar(), zero.clone(), "member"))
         .collect()
 }
 
@@ -94,19 +96,28 @@ fn same_type_c2c(topology: &Arc<MpiTopology<1>>) {
     let plan = c2c_plan(topology, DistributedLayout::default());
     let sources = filled(plan.input_pencil(), Complex::new(0.0, 0.0), fill_complex);
     let before = snapshot(&sources);
-    let mut many = arrays(plan.output_pencil(), Complex::new(0.0, 0.0));
-    let mut singles = arrays(plan.output_pencil(), Complex::new(0.0, 0.0));
     let mut workspace = plan.allocate_workspace().unwrap();
     let run = MpiFftRunOptions::default();
 
-    for (source, single) in sources.iter().zip(singles.iter_mut()) {
-        plan.forward_into(source, single, &mut workspace, &run)
-            .unwrap();
+    macro_rules! check_many {
+        ($plan:expr, $ws:expr, $s_opts:expr, $m_opts:expr) => {{
+            let zero = Complex::new(0.0, 0.0);
+            let mut many = arrays($plan.output_pencil(), zero);
+            let mut singles = arrays($plan.output_pencil(), zero);
+            let s_rep: Vec<_> = sources
+                .iter()
+                .zip(&mut singles)
+                .map(|(s, d)| $plan.forward_into(s, d, $ws, $s_opts).unwrap())
+                .collect();
+            let rep = $plan
+                .forward_many_into(&sources, &mut many, $ws, $m_opts)
+                .unwrap();
+            assert_same(&many, &singles);
+            (many, singles, s_rep, rep)
+        }};
     }
-    let report = plan
-        .forward_many_into(&sources, &mut many, &mut workspace, &run)
-        .unwrap();
-    assert_same(&many, &singles);
+
+    let (_, _, _, report) = check_many!(plan, &mut workspace, &run, &run);
     assert!(report.timing.is_none(), "an untimed run reports no timing");
     assert_eq!(before, snapshot(&sources), "sources stay unchanged");
 
@@ -114,27 +125,22 @@ fn same_type_c2c(topology: &Arc<MpiTopology<1>>) {
     // and its total covers the collection's own agreement and preflights.
     let mut timed = MpiFftRunOptions::default();
     timed.timing = true;
-    let mut member_slots = Vec::new();
-    for (source, single) in sources.iter().zip(singles.iter_mut()) {
-        let single = plan
-            .forward_into(source, single, &mut workspace, &timed)
-            .unwrap();
-        member_slots.push(single.timing.unwrap());
-    }
-    let report = plan
-        .forward_many_into(&sources, &mut many, &mut workspace, &timed)
-        .unwrap();
-    assert_same(&many, &singles);
+    let (mut many, singles, member_reports, report) =
+        check_many!(plan, &mut workspace, &timed, &timed);
     let timing = report.timing.expect("a timed collection reports timing");
+    let member_timings: Vec<_> = member_reports
+        .iter()
+        .map(|m| m.timing.as_ref().expect("a timed member reports timing"))
+        .collect();
     for (slot, timing) in timing.stages.iter().enumerate() {
-        let fft_calls: u64 = member_slots
+        let fft_calls: u64 = member_timings
             .iter()
-            .map(|member| member.stages[slot].fft_calls)
+            .map(|m| m.stages[slot].fft_calls)
             .sum();
         assert_eq!(timing.fft_calls, fft_calls, "slot {slot} fft calls");
-        let transition_calls: u64 = member_slots
+        let transition_calls: u64 = member_timings
             .iter()
-            .map(|member| member.stages[slot].transition_calls)
+            .map(|m| m.stages[slot].transition_calls)
             .sum();
         assert_eq!(
             timing.transition_calls, transition_calls,
@@ -176,23 +182,8 @@ fn same_type_c2c(topology: &Arc<MpiTopology<1>>) {
             permute_dims: false,
         },
     );
-    let mut overlapped_many = arrays(point_to_point.output_pencil(), Complex::new(0.0, 0.0));
-    let mut overlapped_singles = arrays(point_to_point.output_pencil(), Complex::new(0.0, 0.0));
     let mut point_workspace = point_to_point.allocate_workspace().unwrap();
-    for (source, single) in sources.iter().zip(overlapped_singles.iter_mut()) {
-        point_to_point
-            .forward_into(source, single, &mut point_workspace, &run)
-            .unwrap();
-    }
-    point_to_point
-        .forward_many_into(
-            &sources,
-            &mut overlapped_many,
-            &mut point_workspace,
-            &overlapped,
-        )
-        .expect("point-to-point plans overlap a collection");
-    assert_same(&overlapped_many, &overlapped_singles);
+    check_many!(point_to_point, &mut point_workspace, &run, &overlapped);
 }
 
 fn same_type_in_place(plan: RealPlan) {
@@ -353,12 +344,12 @@ fn collection_errors(topology: &Arc<MpiTopology<1>>) {
     ));
 
     // A rejected member is agreed at its own index, and no member is written.
-    let bad = PencilArray::from_elem(
-        plan.output_pencil().clone(),
-        ExtraShape::new(vec![3]).unwrap(),
+    let bad = elem_array(
+        plan.output_pencil(),
+        &ExtraShape::new(vec![3]).unwrap(),
         Complex::new(77.0, 0.0),
-    )
-    .unwrap();
+        "bad member",
+    );
     let good = mem::replace(&mut many[MEMBERS - 1], bad);
     assert!(matches!(
         plan.forward_many_into(&sources, &mut many, &mut workspace, &run),

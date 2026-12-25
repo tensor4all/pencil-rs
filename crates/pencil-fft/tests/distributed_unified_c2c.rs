@@ -13,13 +13,25 @@
 //! the selected transform lengths (or its square root), and a round trip
 //! against the original input uses its own relative bound.
 
+#[path = "support/array.rs"]
+mod array;
+#[path = "support/axes.rs"]
+mod axes;
+#[path = "support/mismatch.rs"]
+mod mismatch;
+#[path = "support/overlap.rs"]
+mod overlap;
+#[path = "support/timing.rs"]
+mod timing;
+
 use std::sync::Arc;
 
+use array::elem_array;
 use mpi::{datatype::Equivalence, traits::*};
-use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
+use pencil_array::{ExtraShape, MpiTopology, Pencil};
 use pencil_fft::{
-    Complex, DistributedLayout, FftNorm, FftReal, FftnOptions, MpiFftError, MpiFftPlan,
-    MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace, TransposeMethod,
+    Complex, DistributedLayout, FftNorm, FftReal, FftnOptions, MpiFftPlan, MpiFftRunOptions,
+    MpiFftRunReport, MpiFftWorkspace, TransposeMethod,
 };
 use tenferro_tensor::TensorScalar;
 
@@ -142,7 +154,7 @@ mod unified_layout;
 /// route stage, the transition between stages `i` and `i + 1` in slot `i`, and
 /// the initial transition, when the route has one, in slot 0.
 fn assert_timing<const N: usize>(report: &MpiFftRunReport<N>, stages: usize, case: &str) {
-    unified_layout::assert_timing(report, stages, true, case);
+    timing::assert_timing(report, stages, None, case);
 }
 
 /// Asserts that an overlapped run reports the same per-slot work as the plain
@@ -184,12 +196,13 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
     shape: [usize; N],
     extra: &ExtraShape,
     axes: &[isize],
-    selection: &[usize],
     method: TransposeMethod,
     permute_dims: bool,
 ) where
     Complex<S>: Equivalence + TensorScalar,
 {
+    let (_, mask) = axes::resolve_axes::<N>(axes);
+    let selection: Vec<usize> = (0..N).filter(|&a| mask[a]).collect();
     let case = format!(
         "N={N} M={M} shape={shape:?} extra={:?} axes={axes:?} selection={selection:?} method={method:?} permute={permute_dims}",
         extra.dimensions()
@@ -198,11 +211,7 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         transpose_method: method,
         permute_dims,
     };
-    let mut mask = [false; N];
-    for &axis in selection {
-        mask[axis] = true;
-    }
-    let lengths = selected_lengths(shape, selection);
+    let lengths = selected_lengths(shape, &selection);
     let spectrum_at = |batch: usize, k: [usize; N]| spectrum(batch, k, shape, mask);
 
     let input = Pencil::new_default(Arc::clone(topology), shape).expect("input pencil");
@@ -223,14 +232,9 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         permute_dims,
     );
 
-    let zeros = |pencil: &Arc<Pencil<N, M>>, context: &str| {
-        PencilArray::from_elem(
-            Arc::clone(pencil),
-            extra.clone(),
-            Complex::new(from_f64::<S>(0.0), from_f64::<S>(0.0)),
-        )
-        .expect(context)
-    };
+    let zero = Complex::new(from_f64::<S>(0.0), from_f64::<S>(0.0));
+    let zeros =
+        |pencil: &Arc<Pencil<N, M>>, context: &str| elem_array(pencil, extra, zero, context);
     let mut source = zeros(plan.input_pencil(), "local source allocation");
     fill(plan.input_pencil(), source.as_mut_slice(), field::<N>);
     let source_copy = source.as_slice().to_vec();
@@ -432,35 +436,20 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
             .expect("carrier input view")
             .as_mut_slice()
             .copy_from_slice(source.as_slice());
-        let before = carrier.view().expect("input view").as_slice().to_vec();
-        match plan.forward_in_place(&mut carrier, &mut in_place_workspace, &overlap_run) {
-            Err(MpiFftError::Unsupported(reason)) => assert_eq!(
-                reason, "MpiFftRunOptions::overlap with an in-place run",
-                "{case}"
-            ),
-            other => panic!("{case}: overlap was accepted for an in-place run: {other:?}"),
-        }
-        assert_eq!(
-            carrier.view().expect("input view").as_slice(),
-            before.as_slice(),
-            "{case}: rejected in-place run wrote its carrier"
+        overlap::assert_in_place_overlap_rejected(
+            &plan,
+            &mut carrier,
+            &mut in_place_workspace,
+            &case,
         );
     } else {
         let mut rejected = zeros(plan.output_pencil(), "local output allocation");
-        let untouched = rejected.as_slice().to_vec();
-        match plan.forward_into(&source, &mut rejected, &mut workspace, &overlap_run) {
-            Err(MpiFftError::Unsupported(reason)) => assert_eq!(
-                reason, "MpiFftRunOptions::overlap without point-to-point transitions",
-                "{case}"
-            ),
-            other => {
-                panic!("{case}: overlap was accepted without point-to-point transitions: {other:?}")
-            }
-        }
-        assert_eq!(
-            rejected.as_slice(),
-            untouched.as_slice(),
-            "{case}: rejected run wrote its destination"
+        overlap::assert_non_p2p_overlap_rejected(
+            &plan,
+            &source,
+            &mut rejected,
+            &mut workspace,
+            &case,
         );
     }
 }
@@ -488,77 +477,31 @@ where
 
     for method in [TransposeMethod::AllToAllv, TransposeMethod::PointToPoint] {
         let topology = MpiTopology::<1>::new(world, [ranks]).expect("one-dimensional grid");
-        // Every axis, named; and the same set written backwards with a negative
-        // index, which resolves to the same mask.
-        check_case::<S, 2, 1>(
-            &topology,
-            [4, even],
-            &scalar,
-            &[0, 1],
-            &[0, 1],
-            method,
-            true,
-        );
-        check_case::<S, 2, 1>(
-            &topology,
-            [4, odd],
-            &scalar,
-            &[-1, 0],
-            &[0, 1],
-            method,
-            false,
-        );
-        // Axis 1 is decomposed; selecting only axis 0 leaves no distributed
-        // transition in the route.
-        check_case::<S, 2, 1>(&topology, [5, even], &batches, &[0], &[0], method, false);
-        check_case::<S, 2, 1>(&topology, [6, odd], &batches, &[0], &[0], method, true);
-        // An empty axis list means every spatial axis, and an extent of one is
-        // still transformed.
-        check_case::<S, 2, 1>(&topology, [1, even], &batches, &[], &[0, 1], method, true);
-
-        // Three spatial axes with one distributed transition.
-        check_case::<S, 3, 1>(
-            &topology,
-            [3, 4, even],
-            &scalar,
-            &[0, 1, 2],
-            &[0, 1, 2],
-            method,
-            true,
-        );
-        // Logical rank nine: three spatial axes and six extra axes.
-        check_case::<S, 3, 1>(
-            &topology,
-            [2, 3, odd],
-            &rank_nine,
-            &[-2, -1, 0],
-            &[0, 1, 2],
-            method,
-            false,
-        );
+        for (shape, extra, axes, permute) in [
+            ([4, even], &scalar, &[0isize, 1][..], true),
+            ([4, odd], &scalar, &[-1, 0], false),
+            ([5, even], &batches, &[0], false),
+            ([6, odd], &batches, &[0], true),
+            ([1, even], &batches, &[], true),
+        ] {
+            check_case::<S, 2, 1>(&topology, shape, extra, axes, method, permute);
+        }
+        for (shape, extra, axes, permute) in [
+            ([3, 4, even], &scalar, &[0isize, 1, 2][..], true),
+            ([2, 3, odd], &rank_nine, &[-2, -1, 0], false),
+        ] {
+            check_case::<S, 3, 1>(&topology, shape, extra, axes, method, permute);
+        }
     }
 
-    // Two decomposed axes in a one-dimensional topology pair.
     let topology = MpiTopology::<2>::new(world, [ranks, 1]).expect("two-dimensional grid");
     for method in [TransposeMethod::AllToAllv, TransposeMethod::PointToPoint] {
-        check_case::<S, 4, 2>(
-            &topology,
-            [2, 3, even, 3],
-            &scalar,
-            &[0, 1, 2, 3],
-            &[0, 1, 2, 3],
-            method,
-            true,
-        );
-        check_case::<S, 4, 2>(
-            &topology,
-            [3, 2, even, 2],
-            &batches,
-            &[0, -2, -1],
-            &[0, 2, 3],
-            method,
-            false,
-        );
+        for (shape, extra, axes, permute) in [
+            ([2, 3, even, 3], &scalar, &[0isize, 1, 2, 3][..], true),
+            ([3, 2, even, 2], &batches, &[0, -2, -1], false),
+        ] {
+            check_case::<S, 4, 2>(&topology, shape, extra, axes, method, permute);
+        }
     }
 }
 
@@ -577,109 +520,71 @@ fn chunk_boundary_descriptor_cases(world: &mpi::topology::SimpleCommunicator) {
     let shape = [2, ranks];
     let layout = DistributedLayout::default();
     let zero = Complex::new(0.0_f64, 0.0);
+    let make_plan = |ext: &ExtraShape, norm: FftNorm| {
+        MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+            Pencil::new_default(Arc::clone(&topology), shape).expect("input"),
+            ext.clone(),
+            &FftnOptions::default().norm(norm),
+            layout,
+        )
+        .expect("plan")
+    };
+    let make_io = |plan: &MpiFftPlan<Complex<f64>, Complex<f64>, 2, 1>, ext: &ExtraShape| {
+        (
+            elem_array(plan.input_pencil(), ext, zero, "src"),
+            elem_array(plan.output_pencil(), ext, zero, "dst"),
+            plan.allocate_workspace().expect("ws"),
+        )
+    };
 
     // For N=2, M=1, descriptor length is 2*2 + 1 + extra_rank + 13 = extra_rank + 18.
     // extra_rank in {45, 46, 47, 110, 111} hits descriptor lengths {63, 64, 65, 128, 129}.
     for extra_rank in [45usize, 46, 47, 110, 111] {
         let extra = ExtraShape::new(vec![1usize; extra_rank]).expect("ones extra shape");
-        let plan_a = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
-            Pencil::new_default(Arc::clone(&topology), shape).expect("input"),
-            extra.clone(),
-            &FftnOptions::default().norm(FftNorm::Backward),
-            layout,
-        )
-        .expect("plan A");
-        let plan_b = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
-            Pencil::new_default(Arc::clone(&topology), shape).expect("input"),
-            extra.clone(),
-            &FftnOptions::default().norm(FftNorm::Forward),
-            layout,
-        )
-        .expect("plan B");
+        let plan_a = make_plan(&extra, FftNorm::Backward);
+        let plan_b = make_plan(&extra, FftNorm::Forward);
         let mut last_diff_dims = vec![1usize; extra_rank];
         last_diff_dims[extra_rank - 1] = 2;
         let extra_last_diff = ExtraShape::new(last_diff_dims).expect("last-dim extra shape");
-        let plan_tail_diff = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
-            Pencil::new_default(Arc::clone(&topology), shape).expect("input"),
-            extra_last_diff.clone(),
-            &FftnOptions::default().norm(FftNorm::Backward),
-            layout,
-        )
-        .expect("plan tail diff");
+        let plan_tail_diff = make_plan(&extra_last_diff, FftNorm::Backward);
 
-        let src_a = PencilArray::from_elem(plan_a.input_pencil().clone(), extra.clone(), zero)
-            .expect("src_a");
-        let mut dst_a = PencilArray::from_elem(plan_a.output_pencil().clone(), extra.clone(), zero)
-            .expect("dst_a");
-        let mut ws_a = plan_a.allocate_workspace().expect("ws_a");
+        let (src_a, mut dst_a, mut ws_a) = make_io(&plan_a, &extra);
         let mut ws_b = plan_b.allocate_workspace().expect("ws_b");
-        let src_tail = PencilArray::from_elem(
-            plan_tail_diff.input_pencil().clone(),
-            extra_last_diff.clone(),
-            zero,
-        )
-        .expect("src_tail");
-        let mut dst_tail = PencilArray::from_elem(
-            plan_tail_diff.output_pencil().clone(),
-            extra_last_diff.clone(),
-            zero,
-        )
-        .expect("dst_tail");
-        let mut ws_tail = plan_tail_diff.allocate_workspace().expect("ws_tail");
+        let (src_tail, mut dst_tail, mut ws_tail) = make_io(&plan_tail_diff, &extra_last_diff);
 
         let run = MpiFftRunOptions::default();
         let mut overlap_run = MpiFftRunOptions::default();
         overlap_run.overlap = true;
-        let expect_mismatch = |res: Result<MpiFftRunReport<2>, MpiFftError>, what: &str| {
-            assert!(
-                matches!(
-                    res,
-                    Err(MpiFftError::Fft(
-                        pencil_fft::FftError::CollectiveDescriptorMismatch
-                    ))
-                ),
-                "extra_rank={extra_rank}: {what} returned {res:?}"
-            );
-        };
+        macro_rules! check_mm {
+            ($what:expr, $r0:expr, $peer:expr) => {
+                mismatch::assert_descriptor_mismatch(
+                    if rank == 0 { $r0 } else { $peer },
+                    &format!("extra_rank={extra_rank}: {}", $what),
+                );
+            };
+        }
 
-        // 1. Norm-word mismatch (same descriptor length, different FftNorm word at index e+11).
-        expect_mismatch(
-            if rank == 0 {
-                plan_b.forward_into(&src_a, &mut dst_a, &mut ws_b, &run)
-            } else {
-                plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
-            },
+        check_mm!(
             "norm-word mismatch",
+            plan_b.forward_into(&src_a, &mut dst_a, &mut ws_b, &run),
+            plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
         );
-        // 2. Extra-extent mismatch (final extra extent word at index e+3 differs).
-        expect_mismatch(
-            if rank == 0 {
-                plan_tail_diff.forward_into(&src_tail, &mut dst_tail, &mut ws_tail, &run)
-            } else {
-                plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
-            },
+        check_mm!(
             "extra-extent mismatch",
+            plan_tail_diff.forward_into(&src_tail, &mut dst_tail, &mut ws_tail, &run),
+            plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
         );
-        // 3. Descriptor mismatch + local workspace mismatch: descriptor mismatch wins.
-        expect_mismatch(
-            if rank == 0 {
-                plan_b.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
-            } else {
-                plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
-            },
+        check_mm!(
             "descriptor+workspace conflict",
+            plan_b.forward_into(&src_a, &mut dst_a, &mut ws_a, &run),
+            plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
         );
-        // 4. Descriptor mismatch + unsupported overlap (AllToAllv): descriptor mismatch wins.
-        expect_mismatch(
-            if rank == 0 {
-                plan_b.forward_into(&src_a, &mut dst_a, &mut ws_b, &overlap_run)
-            } else {
-                plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &overlap_run)
-            },
+        check_mm!(
             "descriptor+overlap conflict",
+            plan_b.forward_into(&src_a, &mut dst_a, &mut ws_b, &overlap_run),
+            plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &overlap_run)
         );
 
-        // 5. Collection start mismatch on extra-extent word -> CollectionError::HeaderMismatch.
         let coll_err = if rank == 0 {
             plan_tail_diff.forward_many_into(
                 std::slice::from_ref(&src_tail),
@@ -700,7 +605,6 @@ fn chunk_boundary_descriptor_cases(world: &mpi::topology::SimpleCommunicator) {
             "extra_rank={extra_rank}: collection mismatch returned {coll_err:?}"
         );
 
-        // 6. Clean recovery: same plan and workspace succeed immediately afterwards.
         plan_a
             .forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
             .expect("plan A recovers cleanly after descriptor rejections");

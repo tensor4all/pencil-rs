@@ -11,8 +11,18 @@
 //! largest local expected magnitude, with a floor of one: `1e-10` for `f64`
 //! and `1e-4` for `f32`.
 
+#[path = "support/array.rs"]
+mod array;
+#[path = "support/axes.rs"]
+mod axes;
+#[path = "support/mismatch.rs"]
+mod mismatch;
+#[path = "support/timing.rs"]
+mod timing;
+
 use std::sync::Arc;
 
+use array::elem_array;
 use mpi::{collective::SystemOperation, datatype::Equivalence, traits::*};
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::{
@@ -135,28 +145,11 @@ fn scales(norm: FftNorm, lengths: f64) -> (f64, f64) {
 
 mod unified_layout;
 
-/// Resolves `axes` like the plan: negative from `N`, empty for every axis, and
-/// the last listed axis is the real axis.
-fn resolve<const N: usize>(axes: &[isize]) -> (Vec<usize>, [bool; N]) {
-    let listed: Vec<usize> = if axes.is_empty() {
-        (0..N).collect()
-    } else {
-        axes.iter()
-            .map(|&axis| usize::try_from(if axis < 0 { axis + N as isize } else { axis }).unwrap())
-            .collect()
-    };
-    let mut mask = [false; N];
-    for &axis in &listed {
-        mask[axis] = true;
-    }
-    (listed, mask)
-}
-
 /// Asserts the timing structure of one real run: one FFT phase per route
 /// stage, the transition between stages `i` and `i + 1` in slot `i`, and the
 /// input and output redistributions left out of the slots.
 fn assert_timing<const N: usize>(report: &MpiFftRunReport<N>, stages: usize, case: &str) {
-    unified_layout::assert_timing(report, stages, false, case);
+    timing::assert_timing(report, stages, Some(false), case);
 }
 
 /// Overlapped run options for a point-to-point route, derived from the timed run.
@@ -170,31 +163,60 @@ fn overlap_run(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn check_timed_and_overlap<
-    T: Copy + PartialEq + std::fmt::Debug,
-    const N: usize,
-    const M: usize,
->(
+fn filled_array<T: Clone, const N: usize, const M: usize>(
     pencil: &Arc<Pencil<N, M>>,
     extra: &ExtraShape,
-    zero: T,
-    expected: &[T],
+    init: T,
+    fill: impl Fn(usize, [usize; N]) -> T,
+) -> PencilArray<T, N, M> {
+    let mut arr = elem_array(pencil, extra, init, "fixture");
+    visit(&mut arr, |b, i, v| *v = fill(b, i));
+    arr
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dir<S, D, const N: usize, const M: usize>(
+    src: &PencilArray<S, N, M>,
+    dst_pencil: &Arc<Pencil<N, M>>,
+    extra: &ExtraShape,
+    dst_zero: D,
     stages: usize,
     layout: DistributedLayout,
+    check_untimed_none: bool,
     label: &str,
-    mut run_with: impl FnMut(&mut PencilArray<T, N, M>, &MpiFftRunOptions) -> MpiFftRunReport<N>,
-) {
+    mut exec: impl FnMut(
+        &PencilArray<S, N, M>,
+        &mut PencilArray<D, N, M>,
+        &MpiFftRunOptions,
+    ) -> MpiFftRunReport<N>,
+) -> PencilArray<D, N, M>
+where
+    S: Copy + PartialEq + std::fmt::Debug,
+    D: Copy + PartialEq + std::fmt::Debug,
+{
+    let before = src.as_slice().to_vec();
+    let mut out = elem_array(dst_pencil, extra, dst_zero, label);
+    let report = exec(src, &mut out, &MpiFftRunOptions::default());
+    if check_untimed_none {
+        assert_eq!(report.timing, None, "{label}: untimed reports none");
+    }
+    assert_eq!(src.as_slice(), before, "{label}: kept its source");
     let mut timed = MpiFftRunOptions::default();
     timed.timing = true;
     for (tag, opts) in [("", Some(timed)), ("overlap ", overlap_run(layout, timed))] {
         if let Some(opts) = opts {
-            let mut out = PencilArray::from_elem(Arc::clone(pencil), extra.clone(), zero).unwrap();
-            let report = run_with(&mut out, &opts);
-            assert_eq!(out.as_slice(), expected, "{tag}{label}: numerics changed");
-            assert_timing(&report, stages, &format!("{tag}{label}"));
+            let mut timed_out = elem_array(dst_pencil, extra, dst_zero, label);
+            let r = exec(src, &mut timed_out, &opts);
+            assert_eq!(src.as_slice(), before, "{label}: modified source");
+            assert_eq!(
+                timed_out.as_slice(),
+                out.as_slice(),
+                "{tag}{label}: numerics changed"
+            );
+            assert_timing(&r, stages, &format!("{tag}{label}"));
         }
     }
+    out
 }
 
 /// Runs both real families on one geometry at every normalization.
@@ -207,7 +229,7 @@ fn real_case<R: Real, const N: usize, const M: usize>(
 ) where
     Complex<R>: Equivalence + TensorScalar,
 {
-    let (listed, mask) = resolve::<N>(axes);
+    let (listed, mask) = axes::resolve_axes::<N>(axes);
     let real_axis = *listed.last().unwrap();
     let order = std::iter::once(real_axis).chain((0..N).filter(|&a| mask[a] && a != real_axis));
     let mut complex_shape = real_shape;
@@ -226,6 +248,7 @@ fn real_case<R: Real, const N: usize, const M: usize>(
     let zero = Complex::new(R::zero(), R::zero());
     let signal_at = |batch: usize, x: [usize; N]| signal(batch, x);
     let spectrum_at = |batch: usize, k: [usize; N]| spectrum(batch, k, real_shape, mask);
+    let stages = listed.len();
 
     for norm in [FftNorm::Backward, FftNorm::Forward, FftNorm::Ortho] {
         let (rfft_scale, irfft_scale) = scales(norm, lengths);
@@ -244,42 +267,28 @@ fn real_case<R: Real, const N: usize, const M: usize>(
             &complex_shape,
             "{case}"
         );
-        let mut source =
-            PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), R::zero()).unwrap();
-        visit(&mut source, |b, x, v| *v = real(signal(b, x)));
-        let before = source.as_slice().to_vec();
-        let mut spectrum_out =
-            PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), zero).unwrap();
+        let source = filled_array(plan.input_pencil(), extra, R::zero(), |b, x| {
+            real(signal(b, x))
+        });
         let mut workspace: MpiFftWorkspace<Complex<R>, N, M, R> =
             plan.allocate_workspace().unwrap();
-        let report = plan
-            .forward_into(&source, &mut spectrum_out, &mut workspace, &run)
-            .unwrap();
-        assert_eq!(report.timing, None, "{case}: untimed reports none");
-        assert_eq!(source.as_slice(), before, "{case}: forward kept its source");
-        check_complex(
-            &format!("{case} r2c forward {norm:?}"),
-            &mut spectrum_out,
-            |b, k| spectrum_at(b, k) * rfft_scale,
-        );
-        check_timed_and_overlap(
+        let fwd_label = format!("{case} r2c forward {norm:?}");
+        let mut spectrum_out = run_dir(
+            &source,
             plan.output_pencil(),
             extra,
             zero,
-            spectrum_out.as_slice(),
-            listed.len(),
+            stages,
             layout,
-            &format!("{case} r2c forward {norm:?}"),
-            |out, opts| {
-                let r = plan
-                    .forward_into(&source, out, &mut workspace, opts)
-                    .unwrap();
-                assert_eq!(source.as_slice(), before, "{case}: forward modified source");
-                r
-            },
+            true,
+            &fwd_label,
+            |s, out, opts| plan.forward_into(s, out, &mut workspace, opts).unwrap(),
         );
-        let mut restored =
-            PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), R::zero()).unwrap();
+        check_complex(&fwd_label, &mut spectrum_out, |b, k| {
+            spectrum_at(b, k) * rfft_scale
+        });
+
+        let mut restored = elem_array(plan.input_pencil(), extra, R::zero(), "restored");
         let spectrum_before = spectrum_out.as_slice().to_vec();
         plan.inverse_into(&spectrum_out, &mut restored, &mut workspace, &run)
             .unwrap();
@@ -293,29 +302,25 @@ fn real_case<R: Real, const N: usize, const M: usize>(
             &mut restored,
             signal_at,
         );
-        let mut exact =
-            PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), zero).unwrap();
-        visit(&mut exact, |b, k, v| *v = complex(spectrum_at(b, k)));
-        plan.inverse_into(&exact, &mut restored, &mut workspace, &run)
-            .unwrap();
-        check_real(
-            &format!("{case} r2c inverse {norm:?}"),
-            &mut restored,
-            |b, x| signal_at(b, x) * irfft_scale * lengths,
-        );
-        check_timed_and_overlap(
+
+        let exact = filled_array(plan.output_pencil(), extra, zero, |b, k| {
+            complex(spectrum_at(b, k))
+        });
+        let inv_label = format!("{case} r2c inverse {norm:?}");
+        let mut restored = run_dir(
+            &exact,
             plan.input_pencil(),
             extra,
-            R::zero(),
-            restored.as_slice(),
-            listed.len(),
+            real(-3.5),
+            stages,
             layout,
-            &format!("{case} r2c inverse {norm:?}"),
-            |out, opts| {
-                plan.inverse_into(&exact, out, &mut workspace, opts)
-                    .unwrap()
-            },
+            false,
+            &inv_label,
+            |s, out, opts| plan.inverse_into(s, out, &mut workspace, opts).unwrap(),
         );
+        check_real(&inv_label, &mut restored, |b, x| {
+            signal_at(b, x) * irfft_scale * lengths
+        });
         unified_layout::assert_route(
             plan.output_pencil(),
             topology,
@@ -334,66 +339,42 @@ fn real_case<R: Real, const N: usize, const M: usize>(
         )
         .unwrap();
         assert_eq!(plan.output_pencil().global_shape(), &real_shape, "{case}");
-        let mut half =
-            PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero).unwrap();
-        visit(&mut half, |b, k, v| *v = complex(spectrum_at(b, k)));
-        let before = half.as_slice().to_vec();
-        let mut output =
-            PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), R::zero()).unwrap();
+        let half = filled_array(plan.input_pencil(), extra, zero, |b, k| {
+            complex(spectrum_at(b, k))
+        });
         let mut workspace = plan.allocate_workspace().unwrap();
-        plan.forward_into(&half, &mut output, &mut workspace, &run)
-            .unwrap();
-        assert_eq!(
-            half.as_slice(),
-            before,
-            "{case}: C2R forward kept its source"
-        );
-        check_real(
-            &format!("{case} c2r forward {norm:?}"),
-            &mut output,
-            |b, x| signal_at(b, x) * irfft_scale * lengths,
-        );
-        check_timed_and_overlap(
+        let c2r_fwd = format!("{case} c2r forward {norm:?}");
+        let mut output = run_dir(
+            &half,
             plan.output_pencil(),
             extra,
             R::zero(),
-            output.as_slice(),
-            listed.len(),
+            stages,
             layout,
-            &format!("{case} c2r forward {norm:?}"),
-            |out, opts| {
-                let r = plan.forward_into(&half, out, &mut workspace, opts).unwrap();
-                assert_eq!(
-                    half.as_slice(),
-                    before,
-                    "{case}: C2R forward modified source"
-                );
-                r
-            },
+            false,
+            &c2r_fwd,
+            |s, out, opts| plan.forward_into(s, out, &mut workspace, opts).unwrap(),
         );
+        check_real(&c2r_fwd, &mut output, |b, x| {
+            signal_at(b, x) * irfft_scale * lengths
+        });
+
         visit(&mut output, |b, x, v| *v = real(signal(b, x)));
-        let mut recovered =
-            PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), zero).unwrap();
-        plan.inverse_into(&output, &mut recovered, &mut workspace, &run)
-            .unwrap();
-        check_timed_and_overlap(
+        let c2r_inv = format!("{case} c2r inverse {norm:?}");
+        let mut recovered = run_dir(
+            &output,
             plan.input_pencil(),
             extra,
             zero,
-            recovered.as_slice(),
-            listed.len(),
+            stages,
             layout,
-            &format!("{case} c2r inverse {norm:?}"),
-            |out, opts| {
-                plan.inverse_into(&output, out, &mut workspace, opts)
-                    .unwrap()
-            },
+            false,
+            &c2r_inv,
+            |s, out, opts| plan.inverse_into(s, out, &mut workspace, opts).unwrap(),
         );
-        check_complex(
-            &format!("{case} c2r inverse {norm:?}"),
-            &mut recovered,
-            |b, k| spectrum_at(b, k) * rfft_scale,
-        );
+        check_complex(&c2r_inv, &mut recovered, |b, k| {
+            spectrum_at(b, k) * rfft_scale
+        });
         plan.forward_into(&recovered, &mut output, &mut workspace, &run)
             .unwrap();
         check_real(
@@ -407,6 +388,20 @@ fn real_case<R: Real, const N: usize, const M: usize>(
             real_shape,
             order.clone().rev(),
             layout.permute_dims,
+        );
+    }
+}
+
+fn assert_rejected_sentinel<R: Real>(
+    res: &Result<(), MpiFftError>,
+    out: &[R],
+    sentinel: R,
+    name: &str,
+) {
+    if matches!(res, Err(MpiFftError::InvalidSpectrum)) {
+        assert!(
+            out.iter().all(|&value| value == sentinel),
+            "{name}: a rejected run left the output unchanged"
         );
     }
 }
@@ -434,29 +429,21 @@ where
             &mut PencilArray<R, 3, 2>,
         ) -> Result<MpiFftRunReport<3>, MpiFftError>,
     ) {
-        let bad = PencilArray::from_elem(
-            Arc::clone(src_p),
-            extra.clone(),
+        let sentinel = real::<R>(-7.25);
+        let bad = elem_array(
+            src_p,
+            extra,
             Complex::new(real::<R>(f64::NAN), R::zero()),
-        )
-        .unwrap();
-        let mut dst =
-            PencilArray::from_elem(Arc::clone(dst_p), extra.clone(), real::<R>(-7.25)).unwrap();
-        let before = dst.as_slice().to_vec();
+            label,
+        );
+        let mut dst = elem_array(dst_p, extra, sentinel, label);
+        let res = exec(&bad, &mut dst).map(|_| ());
         assert!(
-            matches!(exec(&bad, &mut dst), Err(MpiFftError::InvalidSpectrum)),
+            matches!(res, Err(MpiFftError::InvalidSpectrum)),
             "{label}: accepted a NaN DC plane"
         );
-        assert!(
-            unchanged(dst.as_slice(), &before),
-            "{label}: rejected run rewrote its real output"
-        );
-        let good = PencilArray::from_elem(
-            Arc::clone(src_p),
-            extra.clone(),
-            Complex::new(R::zero(), R::zero()),
-        )
-        .unwrap();
+        assert_rejected_sentinel(&res, dst.as_slice(), sentinel, label);
+        let good = elem_array(src_p, extra, Complex::new(R::zero(), R::zero()), label);
         exec(&good, &mut dst).expect("the accepted overlapped run failed");
     }
 
@@ -499,9 +486,8 @@ where
 {
     let scalar = ExtraShape::scalar();
     let batches = ExtraShape::new(vec![2, 3]).unwrap();
+    let two_extra = ExtraShape::new(vec![2]).unwrap();
     let empty = ExtraShape::new(vec![0]).unwrap();
-    // A decomposed extent of `2 * ranks` gives every rank data in both the
-    // real and the half-spectrum layout, so this case compares every rank.
     let full = 2 * ranks;
     for transpose_method in [TransposeMethod::AllToAllv, TransposeMethod::PointToPoint] {
         for permute_dims in [true, false] {
@@ -509,33 +495,20 @@ where
                 transpose_method,
                 permute_dims,
             };
-            // The default axes: the real axis is the decomposed last axis, so
-            // the real data moves over MPI before the boundary.
-            real_case::<R, 3, 1>(one, [3, 4, full], &[], &batches, layout);
-            // A negative real axis that is already local: no real staging.
-            real_case::<R, 3, 1>(one, [5, 2, full], &[2, -3], &scalar, layout);
-            // A real axis that is neither the smallest nor the largest selected
-            // axis, with an odd length.
-            real_case::<R, 3, 1>(
-                one,
-                [2, 5, 3],
-                &[0, 2, 1],
-                &ExtraShape::new(vec![2]).unwrap(),
-                layout,
-            );
-            // Only the real axis, local and of length one.
-            real_case::<R, 3, 1>(one, [1, 3, 2], &[0], &batches, layout);
-            // Only the decomposed real axis: a single stage after a moving
-            // initial transition.
-            real_case::<R, 3, 1>(one, [2, 3, 6], &[-1], &scalar, layout);
-            // Two decomposed axes, every length one, odd and even real
-            // length, a zero extra count and ranks without data.
+            for (shape, axes, extra) in [
+                ([3, 4, full], &[][..], &batches),
+                ([5, 2, full], &[2isize, -3], &scalar),
+                ([2, 5, 3], &[0, 2, 1], &two_extra),
+                ([1, 3, 2], &[0], &batches),
+                ([2, 3, 6], &[-1], &scalar),
+            ] {
+                real_case::<R, 3, 1>(one, shape, axes, extra, layout);
+            }
             for n in [1, 2, 5, 6] {
                 real_case::<R, 3, 2>(two, [2, 3, n], &[], &batches, layout);
                 real_case::<R, 3, 2>(two, [n, 2, 3], &[1, 2, 0], &scalar, layout);
             }
             real_case::<R, 3, 2>(two, [1, 2, 3], &[], &empty, layout);
-            // Four spatial axes with a partial selection.
             real_case::<R, 4, 1>(one, [2, 5, 2, 3], &[3, 1], &scalar, layout);
         }
     }
@@ -557,19 +530,18 @@ fn lowest_owner(topology: &Arc<MpiTopology<2>>, rank: i32, pencil: &Pencil<3, 2>
     lowest
 }
 
-/// Element-wise equality that also matches a NaN with a NaN.
-#[allow(clippy::eq_op)]
-fn unchanged<T: PartialEq>(actual: &[T], expected: &[T]) -> bool {
+fn unchanged<R: Real>(actual: &[Complex<R>], expected: &[Complex<R>]) -> bool {
+    let same = |a: R, b: R| a == b || (a.into().is_nan() && b.into().is_nan());
     actual.len() == expected.len()
         && actual
             .iter()
             .zip(expected)
-            .all(|(a, e)| a == e || (a != a && e != e))
+            .all(|(a, e)| same(a.re, e.re) && same(a.im, e.im))
 }
 
 /// The `InvalidSpectrum` contract of both constructions: accepted noise,
-/// a rejection decided on rank 0's data alone, the sentinel output, the reuse
-/// of the workspace, the unchecked final bin of an odd length, and the
+/// a rejection decided on the lowest DC owner's data alone, the sentinel
+/// output, workspace reuse, the unchecked final bin of an odd length, and the
 /// absolute tolerance in input units at every normalization.
 fn spectrum_checks<R: Real>(two: &Arc<MpiTopology<2>>, rank: i32)
 where
@@ -603,71 +575,49 @@ where
             .unwrap();
             let mut r2c_ws = r2c.allocate_workspace().unwrap();
             let mut c2r_ws = c2r.allocate_workspace().unwrap();
-            // Both constructions run the same C2R direction, so a spectrum is
-            // accepted or rejected by both alike.
-            let mut both = |name: &str,
-                            r2c_src: &PencilArray<Complex<R>, 3, 2>,
-                            c2r_src: &PencilArray<Complex<R>, 3, 2>|
-             -> [Result<(), MpiFftError>; 2] {
-                let mut r2c_out =
-                    PencilArray::from_elem(r2c.input_pencil().clone(), extra.clone(), sentinel)
-                        .unwrap();
-                let mut c2r_out =
-                    PencilArray::from_elem(c2r.output_pencil().clone(), extra.clone(), sentinel)
-                        .unwrap();
-                let r2c_before = r2c_src.as_slice().to_vec();
-                let c2r_before = c2r_src.as_slice().to_vec();
-                let results = [
-                    r2c.inverse_into(r2c_src, &mut r2c_out, &mut r2c_ws, &run)
-                        .map(|_| ()),
-                    c2r.forward_into(c2r_src, &mut c2r_out, &mut c2r_ws, &run)
-                        .map(|_| ()),
-                ];
-                assert!(
-                    unchanged(r2c_src.as_slice(), &r2c_before),
-                    "{name}: source kept"
-                );
-                assert!(
-                    unchanged(c2r_src.as_slice(), &c2r_before),
-                    "{name}: source kept"
-                );
-                for (result, output) in results.iter().zip([r2c_out.as_slice(), c2r_out.as_slice()])
-                {
-                    if matches!(result, Err(MpiFftError::InvalidSpectrum)) {
-                        assert!(
-                            output.iter().all(|&value| value == sentinel),
-                            "{name}: a rejected run left the output unchanged"
-                        );
-                    }
-                }
-                results
-            };
-            let fill = |plan_pencil: &Arc<Pencil<3, 2>>, edit: Edit<'_, R>| {
-                let mut array =
-                    PencilArray::from_elem(Arc::clone(plan_pencil), extra.clone(), zero).unwrap();
-                visit(&mut array, |batch, k, value| {
-                    *value = complex(spectrum(batch, k, real_shape, mask));
-                    edit(batch, k, value);
-                });
-                array
-            };
             let case = format!("{} n={n} {norm:?}", std::any::type_name::<R>());
-            let accepted = |results: [Result<(), MpiFftError>; 2], name: &str| {
-                for result in results {
-                    assert!(result.is_ok(), "{case} {name}: {result:?}");
-                }
-            };
-            let rejected = |results: [Result<(), MpiFftError>; 2], name: &str| {
-                for result in results {
+            let mut run_both =
+                |accept: bool,
+                 name: &str,
+                 r2c_src: &PencilArray<Complex<R>, 3, 2>,
+                 c2r_src: &PencilArray<Complex<R>, 3, 2>| {
+                    let mut r2c_out = elem_array(r2c.input_pencil(), &extra, sentinel, name);
+                    let mut c2r_out = elem_array(c2r.output_pencil(), &extra, sentinel, name);
+                    let (r2c_before, c2r_before) =
+                        (r2c_src.as_slice().to_vec(), c2r_src.as_slice().to_vec());
+                    let results = [
+                        r2c.inverse_into(r2c_src, &mut r2c_out, &mut r2c_ws, &run)
+                            .map(|_| ()),
+                        c2r.forward_into(c2r_src, &mut c2r_out, &mut c2r_ws, &run)
+                            .map(|_| ()),
+                    ];
                     assert!(
-                        matches!(result, Err(MpiFftError::InvalidSpectrum)),
-                        "{case} {name}: {result:?}"
+                        unchanged(r2c_src.as_slice(), &r2c_before)
+                            && unchanged(c2r_src.as_slice(), &c2r_before),
+                        "{name}: source kept"
                     );
-                }
+                    for (result, output) in
+                        results.iter().zip([r2c_out.as_slice(), c2r_out.as_slice()])
+                    {
+                        assert_rejected_sentinel(result, output, sentinel, name);
+                        if accept {
+                            assert!(result.is_ok(), "{case} {name}: {result:?}");
+                        } else {
+                            assert!(
+                                matches!(result, Err(MpiFftError::InvalidSpectrum)),
+                                "{case} {name}: {result:?}"
+                            );
+                        }
+                    }
+                };
+            let fill = |plan_pencil: &Arc<Pencil<3, 2>>, edit: Edit<'_, R>| {
+                filled_array(plan_pencil, &extra, zero, |batch, k| {
+                    let mut value = complex(spectrum(batch, k, real_shape, mask));
+                    edit(batch, k, &mut value);
+                    value
+                })
             };
 
-            // A small imaginary part on every DC bin, relative to its value,
-            // is accepted after the transverse inverse spreads it.
             let eps = 16.0
                 * if size_of::<R>() == 4 {
                     f32::EPSILON as f64
@@ -680,19 +630,13 @@ where
                     value.im = value.im + real::<R>(eps * magnitude.abs().max(1.0));
                 }
             };
-            accepted(
-                both(
-                    "accepted noise",
-                    &fill(r2c.output_pencil(), &noisy),
-                    &fill(c2r.input_pencil(), &noisy),
-                ),
+            run_both(
+                true,
                 "accepted noise",
+                &fill(r2c.output_pencil(), &noisy),
+                &fill(c2r.input_pencil(), &noisy),
             );
 
-            // One rank alone corrupts its first DC bin of batch 1: every rank
-            // rejects, and the same workspace then accepts the clean spectrum.
-            // Under the floor partition rank 0 can own no data, so the
-            // corrupting rank is the lowest one that owns a DC bin.
             for (name, bad) in [
                 ("imaginary", Complex::new(0.0, 1e3)),
                 ("non-finite", Complex::new(f64::NAN, 0.0)),
@@ -713,21 +657,21 @@ where
                     );
                     array
                 };
-                let r2c_src = corrupted(r2c.output_pencil());
-                let c2r_src = corrupted(c2r.input_pencil());
-                rejected(both(name, &r2c_src, &c2r_src), name);
+                run_both(
+                    false,
+                    name,
+                    &corrupted(r2c.output_pencil()),
+                    &corrupted(c2r.input_pencil()),
+                );
                 let clean = |_: usize, _: [usize; 3], _: &mut Complex<R>| {};
-                accepted(
-                    both(
-                        "rerun",
-                        &fill(r2c.output_pencil(), &clean),
-                        &fill(c2r.input_pencil(), &clean),
-                    ),
+                run_both(
+                    true,
                     "rerun after a rejection",
+                    &fill(r2c.output_pencil(), &clean),
+                    &fill(c2r.input_pencil(), &clean),
                 );
             }
 
-            // The final bin of an odd length is not constrained.
             if n % 2 == 1 && n > 1 {
                 let last = n / 2;
                 let odd = |_: usize, k: [usize; 3], value: &mut Complex<R>| {
@@ -735,23 +679,14 @@ where
                         value.im = value.im + real::<R>(1e3);
                     }
                 };
-                accepted(
-                    both(
-                        "odd final bin",
-                        &fill(r2c.output_pencil(), &odd),
-                        &fill(c2r.input_pencil(), &odd),
-                    ),
+                run_both(
+                    true,
                     "odd final bin",
+                    &fill(r2c.output_pencil(), &odd),
+                    &fill(c2r.input_pencil(), &odd),
                 );
             }
 
-            // One imaginary input bin and zeros elsewhere: after the
-            // transverse inverse the DC plane has equal real and imaginary
-            // norms, so only the absolute tolerance can accept it. The legacy
-            // tolerance `128 * min_subnormal * depth` holds for a normalized
-            // transverse inverse, which scales the input by `1 / T`, so in
-            // input units the bound is `T` times that at every normalization:
-            // half of it is accepted and twice it rejected.
             let depth = 1.0 + 2.0 + 2.0; // 1 + ceil(log2(3)) + ceil(log2(4))
             let transverse = 3.0 * 4.0;
             let tiny = if size_of::<R>() == 4 {
@@ -769,30 +704,15 @@ where
                         zero
                     };
                 };
-                let results = both(
-                    "absolute tolerance",
+                run_both(
+                    accept,
+                    &format!("absolute tolerance x{factor}"),
                     &fill(r2c.output_pencil(), &edit),
                     &fill(c2r.input_pencil(), &edit),
                 );
-                if accept {
-                    accepted(results, &format!("absolute tolerance x{factor}"));
-                } else {
-                    rejected(results, &format!("absolute tolerance x{factor}"));
-                }
             }
         }
     }
-}
-
-fn expect_mismatch<T>(result: Result<T, MpiFftError>, case: &str) {
-    assert!(
-        matches!(
-            result,
-            Err(MpiFftError::Fft(FftError::CollectiveDescriptorMismatch))
-        ),
-        "{case}: {:?}",
-        result.err()
-    );
 }
 
 /// Rank-local option errors and descriptor mismatches fail on every rank.
@@ -817,28 +737,18 @@ fn agreement_checks(one: &Arc<MpiTopology<1>>, rank: i32, ranks: usize) {
     };
     let c2r = |shape: Vec<usize>| FftnOptions::default().axes(vec![2, 0]).shape(Some(shape));
 
-    // Rejections that every rank sees alike.
-    assert!(matches!(
-        new_c2r(&FftnOptions::default()),
-        Err(MpiFftError::InvalidShape)
-    ));
-    assert!(matches!(
-        new_c2r(&c2r(vec![4])),
-        Err(MpiFftError::InvalidShape)
-    ));
-    assert!(matches!(
-        new_c2r(&c2r(vec![ranks, 0])),
-        Err(MpiFftError::InvalidShape)
-    ));
-    // The real axis 0 has extent 4, which is `n / 2 + 1` only for n = 6 or 7.
-    assert!(matches!(
-        new_c2r(&c2r(vec![ranks, 8])),
-        Err(MpiFftError::Unsupported("a padded or cropped transform"))
-    ));
-    assert!(matches!(
-        new_c2r(&c2r(vec![ranks + 1, 6])),
-        Err(MpiFftError::Unsupported("a padded or cropped transform"))
-    ));
+    for bad_shape in [FftnOptions::default(), c2r(vec![4]), c2r(vec![ranks, 0])] {
+        assert!(matches!(
+            new_c2r(&bad_shape),
+            Err(MpiFftError::InvalidShape)
+        ));
+    }
+    for padded in [c2r(vec![ranks, 8]), c2r(vec![ranks + 1, 6])] {
+        assert!(matches!(
+            new_c2r(&padded),
+            Err(MpiFftError::Unsupported("a padded or cropped transform"))
+        ));
+    }
     assert!(matches!(
         new_c2r(&c2r(vec![ranks, 6]).axes(vec![2, 2])),
         Err(MpiFftError::DuplicateAxes { axis: 2 })
@@ -851,7 +761,6 @@ fn agreement_checks(one: &Arc<MpiTopology<1>>, rank: i32, ranks: usize) {
         new_r2c(&FftnOptions::default().axes(vec![3])),
         Err(MpiFftError::InvalidAxes { axis: 3 })
     ));
-    // Both real lengths of one half-spectrum extent are accepted.
     let even = c2r(vec![ranks, 6]);
     let odd = c2r(vec![ranks, 7]);
     assert_eq!(
@@ -863,8 +772,6 @@ fn agreement_checks(one: &Arc<MpiTopology<1>>, rank: i32, ranks: usize) {
         &[7, 3, ranks]
     );
 
-    // One rank's invalid shape is that rank's error and the peers' shared
-    // precondition failure.
     let local = if rank == 0 {
         FftnOptions::default().axes(vec![2, 0])
     } else {
@@ -876,13 +783,11 @@ fn agreement_checks(one: &Arc<MpiTopology<1>>, rank: i32, ranks: usize) {
         other => panic!("unexpected one-rank shape result: {:?}", other.err()),
     }
     if ranks > 1 {
-        // The two real lengths of one half-spectrum extent, the norm, the
-        // real axis and the family are part of the descriptor.
-        expect_mismatch(
+        mismatch::assert_descriptor_mismatch(
             new_c2r(if rank == 0 { &even } else { &odd }),
             "real length parity",
         );
-        expect_mismatch(
+        mismatch::assert_descriptor_mismatch(
             new_c2r(&if rank == 0 {
                 even.clone()
             } else {
@@ -895,15 +800,9 @@ fn agreement_checks(one: &Arc<MpiTopology<1>>, rank: i32, ranks: usize) {
         } else {
             FftnOptions::default().axes(vec![2, 1])
         };
-        expect_mismatch(new_r2c(&real_axis), "real axis");
+        mismatch::assert_descriptor_mismatch(new_r2c(&real_axis), "real axis");
         let family = if rank == 0 {
-            MpiFftPlan::<f64, Complex<f64>, 3, 1>::rfftn(
-                Pencil::new_default(Arc::clone(one), [4, 3, ranks]).unwrap(),
-                extra.clone(),
-                &FftnOptions::default(),
-                DistributedLayout::default(),
-            )
-            .map(|_| ())
+            new_r2c(&FftnOptions::default()).map(|_| ())
         } else {
             MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::fftn(
                 Pencil::new_default(Arc::clone(one), [4, 3, ranks]).unwrap(),
@@ -913,20 +812,18 @@ fn agreement_checks(one: &Arc<MpiTopology<1>>, rank: i32, ranks: usize) {
             )
             .map(|_| ())
         };
-        expect_mismatch(family, "family");
+        mismatch::assert_descriptor_mismatch(family, "family");
     }
 
-    // A workspace belongs to its plan, and the endpoints keep their layouts.
     let plan = new_c2r(&even).unwrap();
     let other = new_c2r(&even).unwrap();
-    let source = PencilArray::from_elem(
-        plan.input_pencil().clone(),
-        extra.clone(),
+    let source = elem_array(
+        plan.input_pencil(),
+        &extra,
         Complex::new(1.0, 0.0),
-    )
-    .unwrap();
-    let mut output =
-        PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), 0.0).unwrap();
+        "source",
+    );
+    let mut output = elem_array(plan.output_pencil(), &extra, 0.0, "output");
     let mut foreign = other.allocate_workspace().unwrap();
     assert!(matches!(
         plan.forward_into(
@@ -938,12 +835,9 @@ fn agreement_checks(one: &Arc<MpiTopology<1>>, rank: i32, ranks: usize) {
         Err(MpiFftError::Fft(FftError::WorkspaceMismatch))
     ));
     let mut workspace = plan.allocate_workspace().unwrap();
-    // Timing is reported for the same run, one slot per route stage, and it
-    // leaves the numerics alone. These axes select two stages.
     let mut timing = MpiFftRunOptions::default();
     timing.timing = true;
-    let mut untimed =
-        PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), 0.0).unwrap();
+    let mut untimed = elem_array(plan.output_pencil(), &extra, 0.0, "untimed");
     plan.forward_into(
         &source,
         &mut untimed,
