@@ -302,29 +302,13 @@ theorem check_v1_magic_and_version_spec (pfx : Array Std.U8 96#usize) :
     check_v1_magic_and_version pfx = ok
       (if (pfx.val.take 8).map (·.val) ≠ v1Magic then .Err .InvalidMagic
         else if wordAt pfx.val 8 ≠ 4 then .Err .InvalidVersion else .Ok ()) := by
-  apply eq_ok_of_spec
-  unfold check_v1_magic_and_version
+  apply eq_ok_of_spec; unfold check_v1_magic_and_version
+  have hm0 := magic0_iff (m := v1Magic) rfl (by decide) pfx.val (by simp)
+  have h4 : FORMAT_VERSION.val = 4 := by unfold FORMAT_VERSION; rfl
   step*
-  · rename_i hne
-    have hm : i1.val = leValue v1Magic := by rw [magic_word_val i1_post, v1_magic_bytes]
-    rw [u64_bne_iff, i_post, hm, s_post, Array.val_to_slice] at hne
-    have h0 : ¬ (pfx.val.take 8).map (·.val) = v1Magic := by
-      rw [← magic0_iff rfl (by decide) pfx.val (by simp)]; simpa using hne
-    simp only [h0, ne_eq, not_false_eq_true, ↓reduceIte]
   all_goals
-    have heq := ‹¬(i != i1) = true›
     have hm : i1.val = leValue v1Magic := by rw [magic_word_val i1_post, v1_magic_bytes]
-    rw [u64_bne_iff, not_not, i_post, hm, s_post, Array.val_to_slice] at heq
-    have hmag : (pfx.val.take 8).map (·.val) = v1Magic := by
-      rw [← magic0_iff rfl (by decide) pfx.val (by simp)]; simpa using heq
-    have h4 : FORMAT_VERSION.val = 4 := by simp [FORMAT_VERSION]
-    simp only [hmag, ne_eq, not_true_eq_false, ↓reduceIte]
-  · have hv := ‹(i2 != FORMAT_VERSION) = true›
-    rw [u64_bne_iff, i2_post, h4, s1_post, Array.val_to_slice] at hv
-    simp only [hv, not_false_eq_true, ↓reduceIte]
-  · have hv := ‹¬(i2 != FORMAT_VERSION) = true›
-    rw [u64_bne_iff, not_not, i2_post, h4, s1_post, Array.val_to_slice] at hv
-    simp only [hv, not_true_eq_false, ↓reduceIte]
+    simp_all
 
 theorem read_v1_commit_word_spec (pfx : Array Std.U8 96#usize) :
     ∃ w, read_v1_commit_word pfx = ok w ∧ w.val = wordAt pfx.val 24 := by
@@ -344,9 +328,7 @@ theorem read_v1_prefix_fields_spec (pfx : Array Std.U8 96#usize) :
 
 theorem check_v1_reserved_spec (pfx : Array Std.U8 96#usize) :
     check_v1_reserved pfx = ok (decide (wordAt pfx.val 88 = 0)) := by
-  apply eq_ok_of_spec
-  unfold check_v1_reserved
-  step*
+  apply eq_ok_of_spec; unfold check_v1_reserved; step*
 
 /-- The v1 header length rule on natural numbers. -/
 def v1ExpectedSpec (n e g : ℕ) : core.result.Result ℕ MpiProtocolKernelError :=
@@ -363,6 +345,15 @@ private theorem i32_rmax : (I32.rMax % 2 ^ System.Platform.numBits).toNat = 2147
   simp only [I32.rMax]; rcases System.Platform.numBits_eq with h | h <;> rw [h] <;> decide
 
 theorem max_rank_val : MAX_PROTOCOL_RANK.val = 1024 := by unfold MAX_PROTOCOL_RANK; rfl
+
+theorem v1_ranks_valid_spec (n extra_rank grid_rank : Std.U64) (catalog : Bool) :
+    v1_ranks_valid n extra_rank grid_rank catalog =
+      ok (decide (n.val + extra_rank.val ≤ 1024 ∧ grid_rank.val ≤ 1024 ∧
+        if catalog then n.val ≠ 0 ∧ grid_rank.val ≠ 0 else grid_rank.val ≤ n.val)) := by
+  apply eq_ok_of_spec; unfold v1_ranks_valid
+  have hmax : (UScalar.cast .U64 MAX_PROTOCOL_RANK).val = 1024 := by
+    rw [cast_u64_val, max_rank_val]
+  cases catalog <;> step*
 
 theorem max_header_bytes_eq : MAX_HEADER_BYTES = ok 1048576#u64 := by unfold MAX_HEADER_BYTES; rfl
 
@@ -421,10 +412,10 @@ private theorem named_magic_bytes : NAMED_MAGIC.val.map (·.val) = namedMagic :=
   prove_magic_bytes NAMED_MAGIC
 
 private theorem wordAt_zeros (n o : ℕ) (h : o + 8 ≤ n) : wordAt (List.replicate n 0#u8) o = 0 := by
-  simp [wordAt, List.range_succ, List.getElem!_eq_getElem?_getD, leValue,
-    List.getElem?_replicate, show o + 7 < n by omega, show o + 6 < n by omega,
-    show o + 5 < n by omega, show o + 4 < n by omega, show o + 3 < n by omega,
-    show o + 2 < n by omega, show o + 1 < n by omega, show o < n by omega]
+  simp only [wordAt, List.range_succ, List.range_zero, List.nil_append, List.map_cons,
+    List.map_append, List.map_nil, List.getElem!_eq_getElem?_getD, List.getElem?_replicate]
+  repeat rw [ite_taken (by omega)]
+  rfl
 
 theorem named_container_header_spec :
     ∃ h, named_container_header = ok h ∧ (h.val.take 8).map (·.val) = namedMagic ∧
@@ -890,19 +881,34 @@ theorem parse_named_record_header_progress (rh : Array Std.U8 72#usize)
     cursor.val + 105 ≤ h.end_offset.val ∧ h.end_offset.val ≤ file_size.val ∧
       h.end_offset.val < 2 ^ 63 := by
   obtain ⟨r, hr, hv⟩ := parse_named_record_header_spec rh cursor file_size
-  rw [hp, ok.injEq] at hr
-  subst hr
   obtain ⟨q, hq, hqv⟩ := named_record_layout_spec nr er h.metadata_len
-  rw [hl, ok.injEq] at hq
-  subst hq
-  simp only [Option.map_some] at hqv
-  split_ifs at hqv with hlay
-  simp only [PencilSpec.Algorithm.IoSession.NamedScan.recordLayout, decide_eq_true_eq] at hlay
-  simp only [Option.map_some] at hv
-  unfold parseHeaderSpec at hv
-  dsimp only at hv
-  split_ifs at hv with hc
-  simp only [headerTuple, Option.some.injEq, Prod.mk.injEq] at hv
+  rw [hp, ok.injEq] at hr; subst hr; rw [hl, ok.injEq] at hq; subst hq
+  simp only [Option.map_some, parseHeaderSpec] at hv hqv
+  split_ifs at hqv hv with hlay hc
+  simp only [NamedScan.recordLayout, decide_eq_true_eq, headerTuple, Option.some.injEq,
+    Prod.mk.injEq] at hlay hv
+  omega
+
+theorem valid_named_catalog_report_spec (fields : Array Std.U64 5#usize)
+    (size max_records : Std.Usize) :
+    valid_named_catalog_report fields size max_records =
+      ok (decide ((fields.val[1]!).val ≤ Usize.max ∧ (fields.val[2]!).val ≤ max_records.val ∧
+        32 ≤ (fields.val[3]!).val ∧ (fields.val[3]!).val ≤ size.val ∧
+        (fields.val[4]!).val = size.val ∧
+        if (fields.val[2]!).val = 0 then (fields.val[1]!).val = 0 ∧ (fields.val[3]!).val = 32
+        else (fields.val[2]!).val * 48 ≤ (fields.val[1]!).val)) := by
+  apply eq_ok_of_spec; unfold valid_named_catalog_report
+  have hc : NAMED_CONTAINER_BYTES.val = 32 := by unfold NAMED_CONTAINER_BYTES; rfl
+  have hm := usize_val_le_max max_records
+  have hmax := cast_u64_usize_max
+  have hs := cast_u64_val size
+  have hi := cast_u64_val max_records
+  rw [getElem!_pos _ 1 (by simp), getElem!_pos _ 2 (by simp), getElem!_pos _ 3 (by simp),
+    getElem!_pos _ 4 (by simp)]
+  step*; rw [Bool.eq_iff_iff]
+  simp_all only [UScalar.le_equiv, u64_eq_iff, Bool.and_eq_true, decide_eq_true_eq, ge_iff_le,
+    Nat.le_div_iff_mul_le (by decide : 0 < 48)]
+  split_ifs <;> simp_all
   omega
 
 

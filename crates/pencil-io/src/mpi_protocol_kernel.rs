@@ -63,13 +63,13 @@ pub struct NamedRecordCheck {
     pub scalar: NamedRecordScalar,
 }
 
-const V1_MAGIC: [u8; 8] = *b"PENCILIO";
+pub const V1_MAGIC: [u8; 8] = *b"PENCILIO";
 const NAMED_MAGIC: [u8; 8] = *b"PIONAM04";
-const RECORD_MAGIC: [u8; 8] = *b"PIOREC04";
+pub const RECORD_MAGIC: [u8; 8] = *b"PIOREC04";
 const FORMAT_VERSION: u64 = 4;
-const V1_PREFIX_BYTES: u64 = 96;
-const NAMED_CONTAINER_BYTES: u64 = 32;
-const NAMED_RECORD_HEADER_BYTES: u64 = 72;
+pub const V1_PREFIX_BYTES: u64 = 96;
+pub const NAMED_CONTAINER_BYTES: u64 = 32;
+pub const NAMED_RECORD_HEADER_BYTES: u64 = 72;
 const MAX_HEADER_BYTES: u64 = 1024 * 1024;
 pub const MAX_NAME: u64 = 1024;
 const MAX_PROTOCOL_RANK: usize = 1024;
@@ -193,6 +193,19 @@ pub fn read_v1_prefix_fields(prefix: &[u8; 96]) -> V1PrefixFields {
 
 pub fn check_v1_reserved(prefix: &[u8; 96]) -> bool {
     le_word(prefix, 88) == 0
+}
+
+pub fn v1_ranks_valid(n: u64, extra_rank: u64, grid_rank: u64, catalog: bool) -> bool {
+    let max = MAX_PROTOCOL_RANK as u64;
+    if n > max || extra_rank > max {
+        return false;
+    }
+    let base = (n + extra_rank <= max) & (grid_rank <= max);
+    if catalog {
+        base & (n != 0) & (grid_rank != 0)
+    } else {
+        base & (grid_rank <= n)
+    }
 }
 
 /// The prefix plus the `global`, `extra`, writer-grid and permutation words.
@@ -1011,6 +1024,22 @@ pub fn checked_catalog_len_usize(total: u64) -> Result<usize, MpiProtocolKernelE
         return Err(MpiProtocolKernelError::CatalogBytesLimit);
     }
     Ok(total as usize)
+}
+
+pub fn valid_named_catalog_report(fields: &[u64; 5], size: usize, max_records: usize) -> bool {
+    let (len, count, tail) = (fields[1], fields[2], fields[3]);
+    let (max_u, s) = (usize::MAX as u64, size as u64);
+    let base = (len <= max_u)
+        & (count <= max_u)
+        & (count <= max_records as u64)
+        & (tail >= NAMED_CONTAINER_BYTES)
+        & (tail <= s)
+        & (fields[4] == s);
+    if count == 0 {
+        base & (len == 0) & (tail == NAMED_CONTAINER_BYTES)
+    } else {
+        base & (count <= len / 48)
+    }
 }
 
 /// Bit 32 marks an unsupported scalar whose code is the low 32 bits; the other failures are the
