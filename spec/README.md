@@ -225,7 +225,7 @@ modeled. This module adds four positive witnesses (a three-cycle with duplicate
 coordinates, invalid commit and recovery, mixed infinity and NaN, and infinite
 `hypot` with finite components), one reachable tail counterexample and a
 witness distinguishing stage-error activation from a complete overwrite.
-The separate Spec-only suite has 138 checks.
+The separate Spec-only suite has 184 checks.
 
 ### I/O format refinements
 

@@ -89,34 +89,19 @@ def load() -> list[tuple[str, str, str, str, str]]:
 
 
 def workflow_paths() -> dict[str, set[str]]:
-    """Line-based scan of `on: {push,pull_request}: paths:` list items."""
     found: dict[str, set[str]] = {"push": set(), "pull_request": set()}
-    in_on, event, event_indent, paths_indent, child_indent = False, None, 0, None, None
+    stack: list[tuple[int, str]] = []
     for raw in read_utf8(WORKFLOW).split("\n"):
         text = raw.strip()
         if not text or text.startswith("#"):
             continue
         indent = len(raw) - len(raw.lstrip(" "))
-        if indent == 0:
-            in_on, event, paths_indent, child_indent = text == "on:", None, None, None
-            continue
-        if not in_on:
-            continue
-        if child_indent is None:
-            child_indent = indent
-        if paths_indent is not None and indent <= paths_indent:
-            paths_indent = None
-        if event is not None and indent <= event_indent:
-            event = None
-        if event is None:
-            # Only direct children of `on:` name events.
-            if indent == child_indent and text[:-1] in found and text.endswith(":"):
-                event, event_indent = text[:-1], indent
-        elif paths_indent is None:
-            if text == "paths:":
-                paths_indent = indent
-        elif text.startswith("- "):
-            found[event].add(text[2:].strip().strip("'\""))
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        if [k for _, k in stack[:3]] in (["on:", "push:", "paths:"], ["on:", "pull_request:", "paths:"]):
+            if len(stack) == 3 and text.startswith("- "):
+                found[stack[1][1][:-1]].add(text[2:].strip().strip("'\""))
+        stack.append((indent, text))
     return found
 
 

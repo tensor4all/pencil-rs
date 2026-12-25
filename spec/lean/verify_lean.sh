@@ -73,48 +73,26 @@ open Lean
   let mut layers : Std.HashMap Name Nat := {}
   let mut importsByModule : Std.HashMap Name (Array Name) := {}
 
-  let isDigits (s : String.Slice) : Bool :=
-    !s.isEmpty && s.toString.all Char.isDigit
-
+  let hasDigitPrefix (s p : String) : Bool :=
+    s.startsWith p && (let t := (s.drop p.length).toString; !t.isEmpty && t.all Char.isDigit)
   let isAutoAuxSuffix (s : String) : Bool :=
-    s == "eq_def" || s == "congr_simp" || s == "splitter" ||
-    s == "_arg_pusher" || s == "_sunfold" ||
-    (s.startsWith "eq_" && isDigits (s.drop 3)) ||
-    (s.startsWith "congr_eq_" && isDigits (s.drop 9)) ||
-    (s.startsWith "match_" && isDigits (s.drop 6)) ||
-    (s.startsWith "_sparseCasesOn_" && isDigits (s.drop 15))
-
-  let isEqLemmaName (n : Name) : Bool :=
-    match n with
+    ["eq_def", "congr_simp", "splitter", "_arg_pusher", "_sunfold"].contains s ||
+    ["eq_", "congr_eq_", "match_", "_sparseCasesOn_"].any (hasDigitPrefix s)
+  let isEqLemmaName : Name → Bool
     | .str _ seg =>
-      seg == "eq_def" || seg == "congr_simp" || seg == "else_eq" ||
-      (seg.startsWith "eq_" && isDigits (seg.drop 3)) ||
-      (seg.startsWith "congr_eq_" && isDigits (seg.drop 9))
+      ["eq_def", "congr_simp", "else_eq"].contains seg || ["eq_", "congr_eq_"].any (hasDigitPrefix seg)
     | _ => false
-
-  let rec isEqConclusion (e : Expr) : Bool :=
-    match e with
-    | .forallE _ _ body _ => isEqConclusion body
-    | .letE _ _ _ body _ => isEqConclusion body
-    | _ => e.isAppOf ``Eq || e.isAppOf ``HEq
-
-  let stripAutoAuxBase (n : Name) : Option Name :=
-    let rec go (cur : Name) (strippedAny : Bool) : Option Name :=
-      match cur with
-      | .str (.str gp pseg) "else_eq" =>
-        if pseg.startsWith "_sparseCasesOn_" && isDigits (pseg.drop 15) then
-          go gp true
-        else
-          none
-      | .str parent seg =>
-        if isAutoAuxSuffix seg then
-          go parent true
-        else if strippedAny then
-          some cur
-        else
-          none
-      | _ => none
-    go n false
+  let rec isEqConclusion : Expr → Bool
+    | .forallE _ _ body _ | .letE _ _ _ body _ => isEqConclusion body
+    | e => e.isAppOf ``Eq || e.isAppOf ``HEq
+  let rec stripAutoAuxBase (cur : Name) (strippedAny := false) : Option Name :=
+    match cur with
+    | .str (.str gp pseg) "else_eq" =>
+      if hasDigitPrefix pseg "_sparseCasesOn_" then stripAutoAuxBase gp true else none
+    | .str parent seg =>
+      if isAutoAuxSuffix seg then stripAutoAuxBase parent true
+      else if strippedAny then some cur else none
+    | _ => none
 
   for modIdx in [:env.header.moduleNames.size] do
     let modName := env.header.moduleNames[modIdx]!
