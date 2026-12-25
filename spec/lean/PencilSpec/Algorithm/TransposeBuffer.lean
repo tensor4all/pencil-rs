@@ -3,36 +3,15 @@ import Mathlib.Data.Fintype.BigOperators
 import Mathlib.Data.Fintype.Card
 import Mathlib.Logic.Equiv.Basic
 
-/-!
-# The flat peer buffer of a packed exchange
-
-`crates/pencil-array/src/transpose.rs` holds one payload buffer per direction. Peer `k`
-occupies the block that starts at its spatial displacement, one `spatial_len` per trailing
-index, and the payload slots of the peer's region follow inside it, so the flat index of a
-payload is
-
-`displacement k * extra + e * spatial_len k + slot`.
-
-- `PeerSlot` is the triple that index encodes.
-- `PeerSlot.index` is that formula, the `payload_offset` of `transfer_region_regions`.
-- `PeerSlot.index_inj` and `PeerSlot.index_bijective` say the triples and the flat indices
-  `0 ..< disp (parts) * extra` correspond exactly, and `PeerSlot.start_add_size_le_start` says
-  a peer's block ends before the next peer's block starts.
-
-Everything here is arithmetic over the payload counts: nothing knows about pencils, MPI or
-which side of the exchange a buffer belongs to. `TransposeDistributed.lean` instantiates it
-with the send and receive region sizes and `TransposeExchange.lean` with the two flat
-buffers.
--/
+/-! The flat peer buffer of a packed exchange. `crates/pencil-array/src/transpose.rs` holds one
+payload buffer per direction. -/
 
 namespace PencilSpec.Algorithm.TransposeBuffer
 
-
 open Finset
 
-/-- One element of a flat peer buffer: the peer, the trailing (`extra`) index, and the
-payload slot inside the peer's spatial region. `transfer_region_regions` writes peer `k`
-at `displacement k * extra` and blocks of `spatial_len k` per trailing index. -/
+/-- One element of a flat peer buffer: the peer, the trailing (`extra`) index, and the payload
+slot inside the peer's spatial region. -/
 abbrev PeerSlot (parts extra : ℕ) (size : ℕ → ℕ) :=
   Σ peer : Fin parts, Σ _ : Fin extra, Fin (size peer.val)
 
@@ -40,17 +19,16 @@ namespace PeerSlot
 
 variable {parts extra : ℕ} {size : ℕ → ℕ}
 
-/-- `build_peer_metadata`'s displacement for peer `k`, that is
-`send_spatial_displacement` and `receive_spatial_displacement`: the payload count of the
-peers before `k`. -/
+/-- `build_peer_metadata`'s displacement for peer `k`, that is `send_spatial_displacement` and
+`receive_spatial_displacement`: the payload count of the peers before `k`. -/
 def disp (size : ℕ → ℕ) (k : ℕ) : ℕ := ∑ i ∈ Finset.range k, size i
 
-/-- The buffer length, `workspace_requirements_for_peers`'s `send_len` and `receive_len`:
-the whole displacement times the trailing extent. -/
+/-- The buffer length, `workspace_requirements_for_peers`'s `send_len` and `receive_len`: the
+whole displacement times the trailing extent. -/
 def len (parts extra : ℕ) (size : ℕ → ℕ) : ℕ := disp size parts * extra
 
-/-- Start of the block of peer `k` for trailing index `e`: `displacement * extra +
-e * spatial_len`, which is the `payload_offset` of `transfer_region_regions`. -/
+/-- Start of the block of peer `k` for trailing index `e`: `displacement * extra + e *
+spatial_len`, which is the `payload_offset` of `transfer_region_regions`. -/
 def start (extra : ℕ) (size : ℕ → ℕ) (k e : ℕ) : ℕ := disp size k * extra + e * size k
 
 /-- The flat buffer index of one element. -/
@@ -81,9 +59,9 @@ theorem disp_mono (size : ℕ → ℕ) : Monotone (disp size) := by
     rw [← Nat.add_assoc]
     exact hstep (a + d)
 
-/-- **A peer's block ends before the next peer's block starts.** With `e < extra` the whole
-block of peer `k` lies below the start of every later peer's block, which is what makes the
-peer segments pairwise disjoint. -/
+/-- **A peer's block ends before the next peer's block starts.** With `e < extra` the whole block
+of peer `k` lies below the start of every later peer's block, which is what makes the peer
+segments pairwise disjoint. -/
 theorem start_add_size_le_start {k e : ℕ} (he : e < extra) {k' e' : ℕ} (hk : k + 1 ≤ k') :
     start extra size k e + size k ≤ start extra size k' e' := by
   have hstep : start extra size k e + size k ≤ start extra size (k + 1) 0 := by
@@ -149,8 +127,8 @@ theorem index_lt_of_trailing_lt {k : Fin parts} {e e' : Fin extra} (he : e < e')
     omega
   omega
 
-/-- The flat index determines the element: two slots with the same index are the same slot.
-So `pack_source_regions` and `unpack_destination` never write one slot from two peers. -/
+/-- The flat index determines the element: two slots with the same index are the same slot. So
+`pack_source_regions` and `unpack_destination` never write one slot from two peers. -/
 theorem index_inj : Function.Injective (index (parts := parts) (extra := extra) (size := size)) := by
   rintro ⟨k, e, s⟩ ⟨k', e', s'⟩ h
   have hk : k = k' := by
@@ -187,8 +165,8 @@ theorem index_lt_len (w : PeerSlot parts extra size) : index w < len parts extra
   unfold index len start
   omega
 
-/-- Finishing the last peer's block at trailing index zero gives the buffer length, which is
-where `send_len` and `receive_len` stop. -/
+/-- Finishing the last peer's block at trailing index zero gives the buffer length, which is where
+`send_len` and `receive_len` stop. -/
 theorem start_zero (parts extra : ℕ) (size : ℕ → ℕ) :
     start extra size parts 0 = len parts extra size := by
   unfold start len
@@ -206,8 +184,8 @@ theorem card_peerSlot (parts extra : ℕ) (size : ℕ → ℕ) :
   simp only [hinner]
   rw [← Finset.mul_sum, Fin.sum_univ_eq_sum_range, len, disp, Nat.mul_comm]
 
-/-- Every slot of the buffer is one of its flat indices: `PeerSlot.index` bundled with the
-bound covers `0 ..< len`. -/
+/-- Every slot of the buffer is one of its flat indices: `PeerSlot.index` bundled with the bound
+covers `0 ..< len`. -/
 theorem index_surjective :
     Function.Surjective (fun w : PeerSlot parts extra size =>
       (⟨index w, index_lt_len w⟩ : Fin (len parts extra size))) := by
@@ -241,8 +219,8 @@ noncomputable def peerEquiv (parts extra : ℕ) (size : ℕ → ℕ) :
 theorem peerEquiv_apply (w : PeerSlot parts extra size) :
     peerEquiv parts extra size w = ⟨index w, index_lt_len w⟩ := rfl
 
-/-- Reading a flat buffer through the equivalence: the slot at a slot's own index is that
-slot, so a buffer defined by `f ∘ (peerEquiv …).symm` reads back `f` at every slot. -/
+/-- Reading a flat buffer through the equivalence: the slot at a slot's own index is that slot, so
+a buffer defined by `f ∘ (peerEquiv …).symm` reads back `f` at every slot. -/
 theorem peerEquiv_symm_index (w : PeerSlot parts extra size) :
     (peerEquiv parts extra size).symm ⟨index w, index_lt_len w⟩ = w := by
   rw [← peerEquiv_apply]

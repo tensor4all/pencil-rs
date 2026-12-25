@@ -1,8 +1,7 @@
 import PencilSpec.Algorithm.P2pOverlap.Refinement
 
-/-! Concrete observations preserve requests even if a defective transition changes
-control phase too early. The refinement view agrees with this projection on all
-reachable states of the unmodified protocol. -/
+/-! Concrete observations preserve requests even if a defective transition changes control phase
+too early. -/
 namespace PencilSpec.Algorithm.P2pOverlap.Observation
 
 open PencilSpec.Algorithm.P2pOverlap.Model PencilSpec.Algorithm.P2pOverlap.WellFormed

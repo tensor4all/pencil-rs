@@ -1,9 +1,7 @@
 import PencilSpec.Spec.IoSession
 import PencilSpec.Algorithm.IoFormat
 
-/-! A finite unfolding of the links seen by a depth-first walk. Back links
-refer to earlier identities; no recursive expansion of an alias is required.
-Each rank compares its own object identities, never native file numbers across ranks. -/
+/-! A finite unfolding of the links seen by a depth-first walk. -/
 namespace PencilSpec.Algorithm.IoSession.Hdf5TreeWalk
 
 open PencilSpec.Spec.IoSession PencilSpec.Spec.IoPersistence
@@ -65,9 +63,7 @@ def ValidLeafMetadata (m : Metadata) : Prop :=
 
 instance (m : Metadata) : Decidable (ValidLeafMetadata m) := by unfold ValidLeafMetadata; infer_instance
 
-/-- Faults are observations of the calls actually reached. Attribute resources
-are closed on both normal and error paths. Compound cleanup is internal to
-`type_matches`, not an ordinary type mismatch. -/
+/-- Faults are observations of the calls actually reached. -/
 structure Leaf where
   metadata : Metadata
   attributesOk : Bool := true
@@ -87,8 +83,8 @@ inductive Kind where
   | group | dataset (leaf : Leaf) | other
   deriving DecidableEq
 
-/-- The name, link class, object kind and child count are the common values
-after agreement. A disagreement fails before a collective child open. -/
+/-- The name, link class, object kind and child count are the common values after agreement. A
+disagreement fails before a collective child open. -/
 structure Visit (n : ℕ) where
   path : Path
   ids : Fin n → ObjId
@@ -180,8 +176,8 @@ def inspectTree (lim : TreeLimits) (tree : Input n) : Result (Entries Path) :=
       (walkDfs lim (initial tree.root) (forest tree.links)).bind fun s => .ok s.entries
      else .err) tree.rootCloseFailed
 
-/-- A successful traversal reaches every event. At the first failing event
-normal rejection may turn into fail-stop during cleanup of the ancestor stack. -/
+/-- A successful traversal reaches every event. At the first failing event normal rejection may
+turn into fail-stop during cleanup of the ancestor stack. -/
 inductive Reaches (lim : TreeLimits) : Cursor n → List (Event n) → Cursor n → Prop where
   | start {s} : Reaches lim s [] s
   | step {s t u e es} (ok : tick lim s e = .ok t) (rest : Reaches lim t es u) :
@@ -223,8 +219,8 @@ private theorem no_success (reach : Reaches lim s front t) (rest : List (Event n
   | err => simp only [unwind, Result.close]; split_ifs <;> simp
   | aborted => simp
 
-/-- A returning rejection unwinds the open ancestors. It stays an ordinary
-error unless closing one of them fails. -/
+/-- A returning rejection unwinds the open ancestors. It stays an ordinary error unless closing
+one of them fails. -/
 theorem walkDfs_error_unwinds (reach : Reaches lim s front t) (rest : List (Event n)) {e : Event n}
     (bad : tick lim t e = .err) :
     walkDfs lim s (front ++ e :: rest) = if t.stack.any Prod.snd then .aborted else .err := by
@@ -240,8 +236,8 @@ def Admitted (lim : TreeLimits) (t : Cursor n) (v : Visit n) : Prop :=
   t.used + (String.intercalate "/" v.path).utf8ByteSize ≤ lim.bytes ∧ ¬ missingFresh t v ∧
   (t.seen 0).length < lim.objects
 
-/-- A failed attribute, type or compound cleanup in an admitted leaf is
-fail-stop, never a returning error. -/
+/-- A failed attribute, type or compound cleanup in an admitted leaf is fail-stop, never a
+returning error. -/
 theorem walkDfs_leaf_cleanup_fail_stop (reach : Reaches lim s front t) (rest : List (Event n))
     {l : Leaf} (kind : v.kind = .dataset l) (ok : Admitted lim t v)
     (opened : acquire v.opened = .ok ())
@@ -295,9 +291,8 @@ theorem walkDfs_rejects_limits (reach : Reaches lim s front t) (rest : List (Eve
     walkDfs lim s (front ++ .enter v :: rest) ≠ .ok u := by
   apply no_success reach; exact fun _ eq => (enter_guards eq).2 (by tauto)
 
-/-- Declarative traversal certificate: the edge and leaf checks apply to the
-current ancestor path, seen sets and cumulative byte count, not to the result
-of running `tick`. All native operations in this certificate succeed. -/
+/-- Declarative traversal certificate: the edge and leaf checks apply to the current ancestor
+path, seen sets and cumulative byte count, not to the result of running `tick`. -/
 inductive ValidWalk (lim : TreeLimits) : Cursor n → List (Event n) → Cursor n → Prop where
   | done {s : Cursor n} : ValidWalk lim s [] s
   | leave {s : Cursor n} {p stack es u} (top : s.stack = (p, false) :: stack)
@@ -382,8 +377,8 @@ def project (tree : Input n) : Hdf5Store :=
 def datasets (l : Link) : Option (Path × ℕ × ℕ × ℕ) :=
   match l.target with | .committedDataset _ r => some (l.path, r.metadata) | _ => none
 
-/-- Native enumeration supplies each path once with its actual parent group.
-Aliases are allowed here: this does not assume unique object identities. -/
+/-- Native enumeration supplies each path once with its actual parent group. Aliases are allowed
+here: this does not assume unique object identities. -/
 def Directory (s : Hdf5Store) : Prop :=
   (s.links.map Link.path).Nodup ∧ ∀ l ∈ s.links, HasParent s l.path
 

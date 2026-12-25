@@ -1,9 +1,7 @@
 import Mathlib.Data.Finset.Max
 import Mathlib.Data.Fintype.Pi
 
-/-! Blocking wire plans from `Impl/CollectiveProtocol.tla` at 1e8f11b.
-The phase is an observation, not an MPI matching key. Descriptor lengths,
-request counts and injected failures are the representative TLC scenarios. -/
+/-! Blocking wire plans from `Impl/CollectiveProtocol.tla` at 1e8f11b. -/
 namespace PencilSpec.Algorithm.CollectiveProtocol.Plan
 
 inductive Api where
@@ -67,8 +65,8 @@ theorem key_injective : Function.Injective key := by
   intro a b
   cases a <;> cases b <;> decide
 
-/-- Faults are observed at the final agreement for the failed stage. In
-particular, a mismatch in the first descriptor chunk does not shorten the plan. -/
+/-- Faults are observed at the final agreement for the failed stage. In particular, a mismatch in
+the first descriptor chunk does not shorten the plan. -/
 def fails (a : Api) (fault : String) (c : Call) : Bool :=
   if fault = "chunk" || (fault = "zst" && a != .gather) then
     c.phase == "tail" && c.wire.op == "MAX"

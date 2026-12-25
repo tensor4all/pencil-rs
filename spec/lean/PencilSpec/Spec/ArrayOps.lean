@@ -6,8 +6,7 @@ import PencilSpec.Spec.Transpose
 import PencilSpec.Spec.Collectives
 import PencilSpec.Spec.Protocol
 
-/-! Logical array operations on a rank. Storage sizes are mathematical naturals.
-Resource failures and callback panics are outside the value contracts. -/
+/-! Logical array operations on a rank. -/
 namespace PencilSpec.Spec.ArrayOps
 
 open PencilSpec.Spec.Distribution
@@ -33,8 +32,8 @@ private def splitExtra (n : ℕ) (ns : List ℕ) : Extra (n :: ns) ≃ Extra ns 
     · rfl
   right_inv _ := rfl
 
-/-- The head axis is the low digit. A zero extent gives an empty domain, not
-an extra scalar. The empty list of axes has one index, `[]`. -/
+/-- The head axis is the low digit. A zero extent gives an empty domain, not an extra scalar. The
+empty list of axes has one index, `[]`. -/
 def extraEquiv : (shape : List ℕ) → Extra shape ≃ Fin shape.prod
   | [] => {
       toFun := fun _ => ⟨0, by simp⟩
@@ -83,9 +82,7 @@ theorem factoredLayout_exists (S : Spatial P c ≃ Fin len) (shape : List ℕ) :
   change (S (split p).2).val + len * (extraEquiv shape (split p).1).val = _
   rw [extraEquiv_val, Nat.add_comm, Nat.mul_comm]; rfl
 
-/-- `perm` maps physical axes to logical axes. On undistributed axes the
-local interval is the entire global axis. The constraint on `S` is independent
-of the extra shape, even when there are no payload slots. -/
+/-- `perm` maps physical axes to logical axes. -/
 def PublicSpatialLayoutContract (perm : Equiv.Perm (Fin N))
     (S : Spatial P c ≃ Fin len) : Prop :=
   ∃ lo size : Fin N → ℕ,
@@ -111,8 +108,8 @@ theorem localLookup_unique_owner {d : Fin M → ℕ} {len' : ℕ}
   obtain ⟨h', _⟩ := (hd g e w).mp hw
   exact (P.unique_owner g h.1.2.1).unique h.1 h'.1
 
-/-- `none` represents `AxisLengthMismatch`. Entries are in physical order,
-but each tuple is in logical order. Axis values need not be distinct. -/
+/-- `none` represents `AxisLengthMismatch`. Entries are in physical order, but each tuple is in
+logical order. Axis values need not be distinct. -/
 def LocalGridContract (S : Spatial P c ≃ Fin len) (axisLengths : Fin N → ℕ)
     (axes : Fin N → ℕ → α) (result : Option (Fin len → Fin N → α)) : Prop :=
   (result = none ↔ axisLengths ≠ P.globalShape) ∧
@@ -217,8 +214,8 @@ def CanWrite (i : Fin k) (s : ManyState k) : WriteKind → Prop
   | .commitInPlaceWrite => s = .writing i
   | .overwriteWith => Available s
 
-/-- Consuming observations describe access at the call boundary, not reuse of
-an object after a move. A failed write need not roll back modified elements. -/
+/-- Consuming observations describe access at the call boundary, not reuse of an object after a
+move. A failed write need not roll back modified elements. -/
 inductive ManyStep : ManyOp R α → ManyOutcome → Many R α → Many R α → Prop where
   | findLayoutFail {s b} (h : Available s) :
       ManyStep .findLayoutFail .preflightError (s, b) (s, b)
@@ -303,8 +300,8 @@ inductive Order where
 inductive PointwiseApi where
   | two | three | many
 
-/-- In place, `k` counts only RHS operands. With two RHS operands the
-three-input API starts at index one, whereas the slice API starts at zero. -/
+/-- In place, `k` counts only RHS operands. With two RHS operands the three-input API starts at
+index one, whereas the slice API starts at zero. -/
 inductive PublicPointwiseOrder : PointwiseApi → Bool → ℕ → Order → Prop where
   | two : PublicPointwiseOrder .two false 2 .layoutsFirst
   | twoInPlace : PublicPointwiseOrder .two true 1 .layoutsFirst
@@ -334,8 +331,8 @@ noncomputable def validationError (order : Order) (inputs : Fin k → Operand N 
 def InPlaceLeft (left output : Operand N M) : Prop :=
   SameLayout left.layout output.layout ∧ left.extra = output.extra
 
-/-- `read` and the destination use logical coordinates. On success only the
-owned domain is observable. The callback sees the old left value in place. -/
+/-- `read` and the destination use logical coordinates. On success only the owned domain is
+observable. The callback sees the old left value in place. -/
 def PointwiseContract {A : Fin k → Type} (api : PointwiseApi) (order : Order)
     (inputs : Fin k → Operand N M)
     (output : Operand N M) (left : Option (Operand N M)) (c : Fin M → ℕ)
@@ -364,8 +361,8 @@ structure NormEdgeInput where
 inductive NormEdge where
   | nan | posInf | zero | finitePos
 
-/-- Flags are global. `hasInfAbs` includes infinite complex magnitudes, even
-when both components are finite. A NaN component takes precedence. -/
+/-- Flags are global. `hasInfAbs` includes infinite complex magnitudes, even when both components
+are finite. A NaN component takes precedence. -/
 def normEdge (x : NormEdgeInput) : NormEdge :=
   if x.hasNaN then .nan else if x.hasInfAbs then .posInf
   else if x.allZeroOrEmpty then .zero else .finitePos
@@ -412,9 +409,7 @@ theorem realNorm_homogeneous (c : ℝ) (rs : List (List ℝ)) :
   rw [NNReal.coe_mul, NNReal.coe_pow, Real.coe_toNNReal _ (abs_nonneg c), sq_abs]
   exact mul_pow c x 2
 
-/-- This models a uniform preflight outcome under successful allocation.
-Rank-local failures such as `AllocationFailed` on one rank and
-`CollectivePreconditionFailed` on its peers are outside this contract. -/
+/-- This models a uniform preflight outcome under successful allocation. -/
 def CollectiveResult {Err : Type} (preflight : Except Err Unit) (answer : β)
     (result : Fin k → Except Err β) : Prop :=
   ∀ r, result r = preflight.map (fun _ => answer)
@@ -430,15 +425,15 @@ local macro "normEdgeBody%" fl:term:max sq:term:max sh:term:max
     ($ok → ($fl).hasNaN = false → ($fl).hasInfAbs = false →
       (($fl).allZeroOrEmpty = true ↔ normSq $sq $sh = 0)) ∧ $wrap (edge, value))
 
-/-- `norm_by` uses the same semantic contract as `l2_norm` after mapping.
-Scaled accumulation and MPI MAX/SUM approximate this exact finite value. -/
+/-- `norm_by` uses the same semantic contract as `l2_norm` after mapping. Scaled accumulation and
+MPI MAX/SUM approximate this exact finite value. -/
 def NormContract {Err : Type} (preflight : Except Err Unit) (flags : NormEdgeInput)
     (sq : α → ℝ≥0) (shards : List (List α))
     (result : Fin shards.length → Except Err (NormEdge × Option ℝ)) : Prop :=
   normEdgeBody% flags sq shards (preflight = .ok ()) (fun ans => CollectiveResult preflight ans result)
 
-/-- In contrast to a norm, `map_reduce` folds local partials in rank order.
-The neutral value starts each shard and the final fold, even for empty ranks. -/
+/-- In contrast to a norm, `map_reduce` folds local partials in rank order. The neutral value
+starts each shard and the final fold, even for empty ranks. -/
 def MapReduceContract {Err : Type} (preflight : Except Err Unit) (f : α → β)
     (op : β → β → β) (neutral : β) (shards : List (List α))
     (result : Fin shards.length → Except Err β) : Prop :=

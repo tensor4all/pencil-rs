@@ -11,16 +11,11 @@ use pencil_array::PencilArrayViewMut;
 use std::path::Path;
 
 /// Reads an explicitly requested raw `[spatial..., extra...]` logical
-/// column-major payload.
-///
-/// The view supplies its type and global shape. No header, commit marker, format,
-/// type or Julia-wire detection is performed. Prefix and trailing records are
-/// allowed. Every rank participates even with independent payload transfers. The
-/// local payload is limited to 2147483647 bytes/rank (`local_elements *
-/// scalar_width`; for `f64`, up to 268435455 elements); every rank returns the
-/// same `IoError::SizeLimit` with `what == "MPI local byte count"` before staging
-/// when any rank exceeds it. The destination changes only after native cleanup and
-/// collective agreement.
+/// column-major payload (no header, commit marker, format, type, or Julia-wire
+/// detection; prefix/trailing bytes allowed; all ranks participate even in
+/// independent mode). Applies the [crate-level 2147483647 bytes/rank MPI local
+/// payload limit](crate#collective-io-mpi) before staging and updates `view`
+/// only after native cleanup and collective agreement.
 pub fn read_mpi_raw<P, T, const N: usize, const M: usize>(
     path: P,
     view: PencilArrayViewMut<'_, T, N, M>,

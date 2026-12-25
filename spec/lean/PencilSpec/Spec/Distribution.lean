@@ -3,29 +3,9 @@ import Mathlib.Data.Fintype.Card
 import Mathlib.Logic.Equiv.Basic
 import Mathlib.Order.Interval.Finset.Nat
 
-/-!
-# First-principles spatial distribution and storage contracts
-
-Defines the implementation-independent mathematical requirements for
-distributing an array across ranks and indexing its local storage:
-
-- `Partition1D length parts`: any half-open interval family `[lo c, hi c)`
-  within `0 ..< length` that assigns every global index `i < length` to a
-  unique owner `c < parts`. Empty rank ranges are permitted, and load balance
-  (`Balanced`) is defined separately rather than required for algebraic
-  equivalence. Total length conservation (`sum_lengths`) is derived from
-  bounds and unique ownership rather than redundantly assumed.
-- `PencilDist`: an N-dimensional product of `Partition1D`s on the decomposed
-  axes and full extents on the remaining axes, guaranteeing a unique owning
-  topology coordinate for every global spatial coordinate.
-- `LocalStorageLayout`: an abstract bijection between a rank's owned
-  `(spatial, extra)` points and `Fin (localLen * extra)`.
-- `PublicFloorColMajor`: the concrete public API contract (`partition_range`
-  floor rule and column-major layout) kept distinct from the abstract
-  distribution contract above.
-
-This module imports nothing from `Algorithm` or `Impl`.
--/
+/-! First-principles spatial distribution and storage contracts. Defines the
+implementation-independent mathematical requirements for distributing an array across ranks
+and indexing its local storage: -/
 
 namespace PencilSpec.Spec.Distribution
 
@@ -33,10 +13,7 @@ open Finset
 
 /-! ## Abstract 1-D partition -/
 
-/-- A 1-D half-open partition of `0 ..< length` across `parts` ranks.
-No formula (such as floor division) or load balance is prescribed here: any
-disjoint complete cover with unique ownership suffices for algebraic
-equivalence. -/
+/-- A 1-D half-open partition of `0 ..< length` across `parts` ranks. -/
 structure Partition1D (length parts : ℕ) where
   lo : ℕ → ℕ
   hi : ℕ → ℕ
@@ -54,9 +31,8 @@ def len {length parts : ℕ} (P : Partition1D length parts) (c : ℕ) : ℕ :=
 def owns {length parts : ℕ} (P : Partition1D length parts) (c i : ℕ) : Prop :=
   c < parts ∧ P.lo c ≤ i ∧ i < P.hi c
 
-/-- Optional per-axis load-balance predicate: rank extents differ by at most 1
-(empty ranges remain allowed when `length < parts`). Not required by
-`Partition1D` itself. -/
+/-- Optional per-axis load-balance predicate: rank extents differ by at most 1 (empty ranges
+remain allowed when `length < parts`). -/
 def Balanced {length parts : ℕ} (P : Partition1D length parts) : Prop :=
   ∀ c₁ < parts, ∀ c₂ < parts, P.len c₁ ≤ P.len c₂ + 1
 
@@ -72,8 +48,8 @@ theorem owns_disjoint {length parts : ℕ} (P : Partition1D length parts)
   obtain ⟨_, _, huniq⟩ := P.unique_owner i hi
   exact (huniq c₁ h₁).trans (huniq c₂ h₂).symm
 
-/-- Total length conservation derived from bounds and unique ownership
-(no redundant assumption in `Partition1D`). -/
+/-- Total length conservation derived from bounds and unique ownership (no redundant assumption in
+`Partition1D`). -/
 theorem sum_lengths {length parts : ℕ} (P : Partition1D length parts) :
     ∑ c ∈ Finset.range parts, P.len c = length := by
   have hcard : ∀ c ∈ Finset.range parts, (Finset.Ico (P.lo c) (P.hi c)).card = P.len c := by
@@ -106,8 +82,8 @@ end Partition1D
 
 /-! ## Abstract N-D pencil distribution -/
 
-/-- An N-dimensional array distributed across an M-dimensional process grid
-using arbitrary `Partition1D`s on the decomposed axes. -/
+/-- An N-dimensional array distributed across an M-dimensional process grid using arbitrary
+`Partition1D`s on the decomposed axes. -/
 structure PencilDist (N M : ℕ) where
   globalShape : Fin N → ℕ
   grid : Fin M → ℕ
@@ -146,9 +122,8 @@ end PencilDist
 
 /-! ## Abstract local storage bijection -/
 
-/-- An implementation-independent local storage layout: a bijection between
-owned local `(spatial, extra)` points and flat slots `Fin (localLen * extra)`.
-Does not prescribe column-major or row-major ordering. -/
+/-- An implementation-independent local storage layout: a bijection between owned local `(spatial,
+extra)` points and flat slots `Fin (localLen * extra)`. -/
 structure LocalStorageLayout (Point : Type) (localLen extra : ℕ) where
   slot : Point ≃ Fin (localLen * extra)
 

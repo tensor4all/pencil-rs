@@ -1,11 +1,10 @@
 //! Sequential collections over the unified plan.
 //!
-//! All ranks first agree the five-word header (`[header, !header]` MAX
-//! all-reduce), counts, complete plan descriptor, and run options, then
-//! preflight every member on every rank before any execution. Preflight errors
-//! change neither arrays nor workspace; execution errors carry the zero-based
-//! member index, keep earlier outputs, and leave poisoned carriers poisoned.
-//! Arbitrary member panics unwind owned guards and abort the MPI communicator.
+//! Ranks agree the five-word header (`[header, !header]` MAX), counts, full
+//! plan descriptor, and run options, then preflight all members before the
+//! first write (preserving arrays/workspace on rejection). Execution errors
+//! carry the zero-based member index without rolling back earlier members or
+//! unpoisoning carriers; member panics abort the communicator.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -35,9 +34,8 @@ pub enum CollectionError<E> {
     /// Ranks disagree on operation, family, counts, or complete plan descriptor.
     #[error("collection headers or plan descriptors differ across ranks")]
     HeaderMismatch,
-    /// A non-mismatch descriptor agreement error (retained for compatibility;
-    /// execution descriptor agreement is allocation-free and reports
-    /// [`Self::HeaderMismatch`] on disagreement).
+    /// Compatibility variant for non-mismatch descriptor agreement errors
+    /// (allocation-free agreement reports [`Self::HeaderMismatch`] on mismatch).
     #[error("collection descriptor agreement failed: {error}")]
     Descriptor {
         /// The existing descriptor agreement error.

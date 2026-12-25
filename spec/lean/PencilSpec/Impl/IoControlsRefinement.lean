@@ -13,36 +13,9 @@ import PencilSpec.Impl.FormatKernelRefinement
 import PencilSpec.Impl.RefinementCommon
 
 /-!
-# Rust-to-Algorithm-to-Spec refinement for the I/O control checks
-
-Connects `crates/pencil-io/src/serial_layout_kernel.rs` (`Impl.SerialLayoutKernel`),
-`hdf5_control_kernel.rs` (`Impl.Hdf5ControlKernel`) and the options, key, catalog and status
-functions of `mpi_protocol_kernel.rs` (`Impl.MpiProtocolKernel`) to `Algorithm.IoControls`,
-`Algorithm.IoSession` and `Spec.IoSession`. Every theorem holds for both 32-bit and 64-bit
-`usize` and proves the outer Aeneas `ok` (no panic, no overflow) with the exact result.
-`toBytes` reads a `u8` slice as `Bytes`.
-- Serial HDF5 layout: `validate_serial_rank_spec`, `checked_combined_elements_spec` and
-  `validate_serial_payload_bytes_spec`; `serial_layout_refines_spec` composes them with
-  `FormatKernel.element_count` in the order of `serial_hdf5.rs::layout` (`serialLayout`) into
-  `Algorithm.IoControls.serialHdf5Layout` at `usize::MAX` and `isize::MAX`.
-- HDF5 controls: `validate_hdf5_controls_refines_spec` is `hdf5ControlsValid`;
-  `encode_hdf5_control_words_spec` writes `encodeHdf5ControlWords` and leaves `out` unchanged on
-  `OutputTooSmall`; `encode_hdf5_control_words_injective` recovers the accepted configuration
-  of positive rank from the written words.
-- HDF5 paths: `valid_hdf5_path_bytes_spec` is `validPathBytes`, and on valid UTF-8
-  `valid_hdf5_path_bytes_refines_validPath` is `Hdf5TreeWalk.validPathImpl` and
-  `Spec.IoSession.ValidPath PublicHdf5PathLimits` of the decoded path split at `"/"`.
-- MPI-IO options: `options_descriptor_size_bounded` (the size fold of `options.rs`,
-  `descriptorSize`, is `optionsDescriptorSize` within 64 KiB), `valid_mpi_hint_bytes_spec` and
-  `valid_mpi_hint_bytes_strict_order`.
-- Named keys: `valid_named_key_wrapper_refines_namedScan`; the structure check alone accepts
-  `[0xff]` (`valid_named_key_structure_not_utf8`).
-- Named catalogs: `named_catalog_entry_len_refines_namedScan` (the entry fold of
-  `encode_catalog`, `catalogLen`, agrees with `NamedScan.encodeCatalog` on the 64-bit wire
-  length) and `checked_catalog_len_usize_spec` (the stricter host bound `usize::MAX`).
-- Named statuses: `decode_named_failure_status_refines_spec` is `decodeNamedStatus` on every
-  `u64` and inverts `encodeNamedStatus` on its canonical image; `named_status_constants_spec`
-  states that the exported `STATUS_*` words are `encodeNamedStatus` of their tags.
+# Rust-to-Algorithm-to-Spec refinement for I/O control checks
+Connects `Impl.{SerialLayoutKernel,Hdf5ControlKernel,MpiProtocolKernel}` (32/64-bit `usize`,
+panic/overflow-free `ok`) to `Algorithm.{IoControls,IoSession}` and `Spec.IoSession`.
 -/
 
 namespace PencilSpec.Impl.IoControlsRefinement

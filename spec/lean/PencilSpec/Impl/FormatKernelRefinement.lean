@@ -9,22 +9,9 @@ import PencilSpec.Impl.IndexDecodeKernel
 import PencilSpec.Impl.RefinementCommon
 
 /-!
-# Rust-to-Algorithm-to-Spec refinement for the `pencil-io` format kernels
-
-Connects the Aeneas extractions of `crates/pencil-io/src/scalar_code_kernel.rs`,
-`format_kernel.rs` and `index_decode_kernel.rs` to `Algorithm.IoFormat`,
-`Algorithm.ArrayLayout` and `Spec.IoPersistence`. Every theorem holds for both 32-bit and
-64-bit `usize` and proves the outer Aeneas `ok` (no panic, no overflow):
-- `element_count_refines_spec`, `element_count_u64_two_refines_spec`: zero-first checked
-  products equal `elementCountImpl` and `ZeroFirstCheckedProductSpec` at `usize::MAX` and
-  `u64::MAX`.
-- `valid_shape_refines_spec`: non-empty shapes whose zero-first product exists.
-- `is_permutation_refines_spec`: exactly `isPermutationImpl`, including `n ≤ 1024`, the
-  empty permutation, and rejection of `[2^32]` without 32-bit truncation.
-- `scalar_tables_refines_public`: the supported and retired tables and their
-  per-format classification into `PublicScalarCodes`.
-- `set_indices_column_major_refines_colMajorDecode`: exact `Err` variants with unchanged
-  `indices`, and `colMajorDecode` with its `colMajorOffset` round trip on success.
+# Rust-to-Algorithm-to-Spec refinement for `pencil-io` format kernels
+Connects `Impl.{ScalarCodeKernel,FormatKernel,IndexDecodeKernel}` (32/64-bit `usize`,
+panic/overflow-free `ok`) to `Algorithm.{IoFormat,ArrayLayout}` and `Spec.IoPersistence`.
 -/
 
 namespace PencilSpec.Impl.FormatKernelRefinement

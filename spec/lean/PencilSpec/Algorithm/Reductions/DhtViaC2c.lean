@@ -1,13 +1,9 @@
 import PencilSpec.Spec.Fft
 
-/-!
-# Conformance proof: DHT via one complex forward DFT + mirror extraction
-
-Proves that extracting even/odd combinations of `Z[k]` and `Z[n - k]` from a
-single length-`n` forward complex DFT `Z` computes `PencilSpec.dht`
-independently on the real and imaginary components simultaneously, for every
-`n ≥ 1` and `k < n`.
--/
+/-! Conformance proof: DHT via one complex forward DFT + mirror extraction. Proves that extracting
+even/odd combinations of `Z[k]` and `Z[n - k]` from a single length-`n` forward complex DFT
+`Z` computes `PencilSpec.dht` independently on the real and imaginary components
+simultaneously, for every `n ≥ 1` and `k < n`. -/
 
 namespace PencilSpec.Algorithm.Reductions.DhtViaC2c
 
@@ -61,8 +57,8 @@ private lemma sin_zero_of_dc_or_nyquist (n j k : ℕ) (h : k = 0 ∨ (2 ∣ n �
         (j : ℝ) * Real.pi by push_cast; field_simp [Nat.cast_ne_zero.mpr hm]]
       exact Real.sin_nat_mul_pi j
 
-/-- `dhtViaC2c` satisfies `PencilSpec.dht` independently on `Re z` and `Im z`
-for every `n ≥ 1` and every bin `k < n`. -/
+/-- `dhtViaC2c` satisfies `PencilSpec.dht` independently on `Re z` and `Im z` for every `n ≥ 1`
+and every bin `k < n`. -/
 theorem dhtViaC2c_eq_spec (n : ℕ) (z : ℕ → ℂ) (k : ℕ) (hn : 0 < n) (hk : k < n) :
     dhtViaC2c n z k = ⟨dht n (fun j => (z j).re) k, dht n (fun j => (z j).im) k⟩ := by
   unfold dhtViaC2c

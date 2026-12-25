@@ -1,7 +1,6 @@
 import PencilSpec.Algorithm.P2pOverlap.Witnesses
 
-/-! Counterexample prefixes for the six P2P edits in `verify_tla.sh` at 1e8f11b.
-The raw rows keep control, requests, and status separate on faulty transitions. -/
+/-! Counterexample prefixes for the six P2P edits in `verify_tla.sh` at 1e8f11b. -/
 namespace PencilSpec.Algorithm.P2pOverlap.Mutations
 
 open PencilSpec.Spec.Protocol PencilSpec.Spec.P2pTransposeContract
@@ -35,8 +34,8 @@ private def run (x : Snapshot 3) (i : Fin 3) (o : Callback) (m : Fault) : Snapsh
     cb := some o
     code := status o }
 
-/-- Restrict the unchanged prefix to posts, plus real receive completions for
-M7 and M7b. M6 can never take a normal receive completion. -/
+/-- Restrict the unchanged prefix to posts, plus real receive completions for M7 and M7b. M6 can
+never take a normal receive completion. -/
 inductive Edge (m : Fault) : Snapshot 3 → Snapshot 3 → Prop where
   | abort (h : m = .m5 ∨ m = .m8 ∨ m = .m9) :
       Edge m (snapshot failed .enter) (onFailure m)
@@ -123,8 +122,8 @@ theorem m6_first_stutters :
   apply funext
   decide +revert
 
-/-- M6 first skips the wait (an abstract stutter). Only the next callback
-violates the contract. Its starting state is unreachable in the correct model. -/
+/-- M6 first skips the wait (an abstract stutter). Only the next callback violates the contract.
+Its starting state is unreachable in the correct model. -/
 theorem m6 : Violated .m6 := by
   let a := snapshot full (.active (allAt (.waitRecv Finset.univ)))
   have pre : Relation.ReflTransGen (Edge .m6) (snapshot full .enter) a :=

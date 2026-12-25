@@ -5,43 +5,23 @@ import PencilSpec.Spec.Distribution
 import PencilSpec.Spec.Collectives
 import PencilSpec.Spec.P2pTransposeContract
 
-/-!
-# First-principles local and distributed transpose contracts
-
-Defines what any valid local or distributed transpose must satisfy
-independently of packed peer buffers (`PeerSlot`), `skip_self` shortcuts, or
-strided loop cursors (`RegionWalk`):
-
-- `LocalTransposePreservesValues`: every owned logical point `(g, e)` keeps its
-  value across a change of local storage layout on the same box.
-- `DistributedTransposePreservesValues`: every global `(g, e)` owned by source
-  rank `cs` and destination rank `cd` lands at `cd`'s slot for `(g, e)` with
-  `cs`'s source value, and every destination slot originates from a unique
-  `(g, e)` (`UniqueValueOrigin`).
-- API state-preservation boundaries: ordinary preflight rejection leaves
-  caller buffers unchanged (`PreflightFailurePreservesState`), successful
-  in-place execution preserves the excess registered tail
-  (`InPlaceSuccessPreservesTail`), and callback value guarantees hold at the
-  pre-callback boundary (`PreCallbackValueBoundary`); MPI failure and
-  arbitrary panic rollback are explicitly outside this contract.
-
-Transport limits, workspace requirements, execution preflight, and timing
-contracts are modeled below without importing algorithm or implementation layers.
--/
+/-! First-principles local and distributed transpose contracts. Defines what any valid local or
+distributed transpose must satisfy independently of packed peer buffers (`PeerSlot`),
+`skip_self` shortcuts, or strided loop cursors (`RegionWalk`): -/
 
 namespace PencilSpec.Spec.Transpose
 
 open PencilSpec.Spec.Distribution
 
-/-- Logical value preservation for a local transpose (same owned spatial box,
-changed local memory layout). -/
+/-- Logical value preservation for a local transpose (same owned spatial box, changed local memory
+layout). -/
 def LocalTransposePreservesValues {Point α : Type}
     (srcSlot dstSlot : Point → ℕ) (srcBuf dstBuf : ℕ → α) : Prop :=
   ∀ p, dstBuf (dstSlot p) = srcBuf (srcSlot p)
 
-/-- Logical value preservation for a distributed transpose between two
-distributions over the same global spatial shape (explicitly requiring
-`PS.globalShape = PD.globalShape` so dropping trailing elements is rejected). -/
+/-- Logical value preservation for a distributed transpose between two distributions over the same
+global spatial shape (explicitly requiring `PS.globalShape = PD.globalShape` so dropping
+trailing elements is rejected). -/
 def DistributedTransposePreservesValues {N M : ℕ} {α : Type}
     (PS PD : PencilDist N M)
     (srcSlot dstSlot : (Fin M → ℕ) → (Fin N → ℕ) → ℕ → ℕ)
@@ -52,8 +32,8 @@ def DistributedTransposePreservesValues {N M : ℕ} {α : Type}
     ∀ cs cd, PS.Owns cs g → PD.Owns cd g →
       ∀ e < extra, dstBuf cd (dstSlot cd g e) = srcBuf cs (srcSlot cs g e)
 
-/-- Every occupied destination slot corresponds to at most one `(g, e)` pair
-(unique value origin). -/
+/-- Every occupied destination slot corresponds to at most one `(g, e)` pair (unique value
+origin). -/
 def UniqueValueOrigin {N M : ℕ}
     (PD : PencilDist N M) (cd : Fin M → ℕ) (extra : ℕ)
     (dstSlot : (Fin N → ℕ) → ℕ → ℕ) : Prop :=
@@ -61,23 +41,21 @@ def UniqueValueOrigin {N M : ℕ}
     ∀ e₁ < extra, ∀ e₂ < extra,
       dstSlot g₁ e₁ = dstSlot g₂ e₂ → g₁ = g₂ ∧ e₁ = e₂
 
-/-- Ordinary preflight failure leaves destination storage and active state
-unchanged. -/
+/-- Ordinary preflight failure leaves destination storage and active state unchanged. -/
 def PreflightFailurePreservesState {State : Type}
     (before after : State) : Prop :=
   after = before
 
-/-- Successful in-place execution writes the active region `0 ..< activeLen`
-and preserves any excess registered tail `activeLen ≤ i < cap`. -/
+/-- Successful in-place execution writes the active region `0 ..< activeLen` and preserves any
+excess registered tail `activeLen ≤ i < cap`. -/
 def InPlaceSuccessPreservesTail {α : Type}
     (activeLen cap : ℕ) (before after expected : ℕ → α) : Prop :=
   (∀ i < activeLen, after i = expected i) ∧
   (∀ i, activeLen ≤ i → i < cap → after i = before i)
 
-/-- Pre-callback boundary: the destination buffer visible at callback entry
-holds the transposed values; post-callback mutations or poisoned state after
-a callback error are governed by the callback protocol rather than this
-predicate. -/
+/-- Pre-callback boundary: the destination buffer visible at callback entry holds the transposed
+values; post-callback mutations or poisoned state after a callback error are governed by the
+callback protocol rather than this predicate. -/
 def PreCallbackValueBoundary {α : Type}
     (activeLen : ℕ) (preCallbackBuf expected : ℕ → α) : Prop :=
   ∀ i < activeLen, preCallbackBuf i = expected i
@@ -270,8 +248,8 @@ private theorem nodup_bounded_list_covers (extent coord : Nat) (coords : List Na
     exact Finset.mem_range.mpr hcoord
   exact List.mem_toFinset.mp hmem
 
-/-- A successful requirements fold discharges every post-count bound when its
-peer metadata satisfies the constructor invariants. -/
+/-- A successful requirements fold discharges every post-count bound when its peer metadata
+satisfies the constructor invariants. -/
 theorem wellFormedPlanPeers_discharges_postCountsChecks
     (usizeMax countMax axisExtent sourceSpatialLen destinationSpatialLen
      localCoord batch sourceLen destinationLen reqSend reqRecv : Nat)
@@ -342,8 +320,8 @@ theorem wellFormedPlanPeers_discharges_postCountsChecks
   · simpa [segments, List.map_map, Function.comp_def] using
       hRecvScale.trans (by rw [hRecvTotalSegments, ← hDstLen])
 
-/-- Counts and displacements use different limits: only Alltoallv passes its
-MPI displacement to the transport. -/
+/-- Counts and displacements use different limits: only Alltoallv passes its MPI displacement to
+the transport. -/
 theorem pointToPoint_admits_displacement_above_countMax
     (usizeMax countMax c1 c2 : Nat) (hCount : 0 < countMax)
     (h1 : 0 < c1) (h1max : c1 ≤ countMax) (h2 : 0 < c2) (h2max : c2 ≤ countMax)
@@ -395,10 +373,7 @@ theorem workspaceRequirements_totals_above_countMax (usizeMax countMax : Nat)
   · simp [workspaceRequirementsSpec, List.foldlM_cons, workspaceRequirementsStep,
       scaledSegmentValid, hUsize, hDouble, two_mul]
 
-/-- Models the local preflight for a constructed plan satisfying
-`WellFormedPlanPeers`. The caller derives `batch = srcExtra.prod ≤ usizeMax`
-from `ExtraShape`. Array construction and its storage-length checks are outside
-this model. -/
+/-- Models the local preflight for a constructed plan satisfying `WellFormedPlanPeers`. -/
 def transposeViewsLocalPreflight (usizeMax countMax : Nat) (mode : TransportMode)
     (peers : List PlanPeerDescriptor)
     (planSourceId planDestId srcLayoutId dstLayoutId : Nat)
@@ -416,13 +391,7 @@ def transposeViewsLocalPreflight (usizeMax countMax : Nat) (mode : TransportMode
         else if !countsAllocOk then .error .preparationFailed
         else .ok req
 
-/-- The registration check precedes workspace checks in `prepare_in_place`.
-Models this preflight for a constructed plan satisfying `WellFormedPlanPeers`.
-`ManyPencilArray::from_vec` and `from_elem` establish a non-poisoned state,
-`active_index < pencils.len()`, and registered storage lengths with checked
-`local_len * batch ≤ usizeMax`. The `.poisoned` result represents
-`TransposeError::Array(ArrayError::Poisoned)`. Errors from `local_storage_len`
-projected through `TransposeError::Array` are not modeled. -/
+/-- The registration check precedes workspace checks in `prepare_in_place`. -/
 def transposeInPlaceLocalPreflight (usizeMax countMax : Nat) (mode : TransportMode)
     (peers : List PlanPeerDescriptor)
     (planSourceId activeLayoutId : Nat)

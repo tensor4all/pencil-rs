@@ -3,8 +3,7 @@ import PencilSpec.Algorithm.IoSession.Hdf5TreeWalk
 import PencilSpec.Algorithm.Preflight
 import PencilSpec.Spec.Protocol
 
-/-! Session calls at collective agreement boundaries. Faults describe the
-native calls actually reached, not speculative failures of unused handles. -/
+/-! Session calls at collective agreement boundaries. -/
 namespace PencilSpec.Algorithm.IoSession.Protocol
 
 open PencilSpec.Spec.IoSession PencilSpec.Spec.Protocol Hdf5TreeWalk
@@ -100,8 +99,7 @@ theorem mpiNativeOpen_fail_stop (f : Native n) (setup : Result Unit)
   · simp [mpiNativeOpen, h]
   · simp [mpiNativeOpen, h, d, Result.bind]
 
-/-- A unanimous returning open error stays an error only while every
-cleanup succeeds. -/
+/-- A unanimous returning open error stays an error only while every cleanup succeeds. -/
 theorem mpiNativeOpen_file_error (f : Native n) (setup : Result Unit) (info : f.info = .opened)
     (dup : duplicateComm f = .ok ()) (files : ∀ r, f.file r = .failed) :
     mpiNativeOpen f setup = if f.commFreeFailed || f.infoDropFailed then .aborted else .err := by
@@ -123,8 +121,8 @@ theorem hdf5NativeOpen_fapl_error (f : Native n) (hints : Bool) (setup : Result 
     hdf5NativeOpen f hints setup = if f.commFreeFailed then .aborted else .err := by
   simp [hdf5NativeOpen, dup, Result.bind, fapl, finishOpen, Result.close]
 
-/-- The payload is opaque. The supplied name decodes the scanner's UTF-8
-bytes, not a replacement name. -/
+/-- The payload is opaque. The supplied name decodes the scanner's UTF-8 bytes, not a replacement
+name. -/
 def recordView (r : NamedScan.Record) (name : String) (value : ℕ) : String × Rec :=
   (name, ⟨value, r.fields.global.length, r.fields.extra.length, 0⟩)
 
@@ -248,8 +246,8 @@ private theorem mpi_ok {f : Native n} {setup : Result Unit}
   · cases (close_ok h)
   · have hs := finish_ok (bind_ok h); split_ifs at hs; exact hs
 
-/-- A failed scan is `none`. A successful bounded scan is indexed by its
-actual container. Read-only sessions may retain an incomplete suffix. -/
+/-- A failed scan is `none`. A successful bounded scan is indexed by its actual container.
+Read-only sessions may retain an incomplete suffix. -/
 def mpiSetup (m : OpenMode) {c : NamedScan.Container} (idx : Option (Index c)) :
     MpiNamedStore × Result Unit :=
   match m, idx with
@@ -275,8 +273,8 @@ private theorem hdf5_ok {f : Native n} {hints : Bool} {setup : Result Unit}
     (h : hdf5NativeOpen f hints setup = .ok ()) : setup = .ok () :=
   bind_ok (finish_ok (bind_ok h))
 
-/-- The store is the projection of the native tree. Native enumeration
-supplies unique paths with their parent groups; aliases are not excluded. -/
+/-- The store is the projection of the native tree. Native enumeration supplies unique paths with
+their parent groups; aliases are not excluded. -/
 structure Snapshot (n : ℕ) [NeZero n] where
   tree : Input n
   directory : Directory (project tree)
@@ -321,8 +319,8 @@ inductive RankOutcome where
   | ok | error (why : ErrorClass) | aborted
   deriving DecidableEq
 
-/-- Native rank errors may differ. A peer without a local error still returns
-an error after the failed agreement. -/
+/-- Native rank errors may differ. A peer without a local error still returns an error after the
+failed agreement. -/
 def rankResults (result : RankOutcome) (errors : Fin n → Option ℕ) (r : Fin n) : RankOutcome :=
   match result with
   | .error e => .error ((errors r).map ErrorClass.native |>.getD e)
@@ -428,16 +426,15 @@ def readExit (m : OpenMode) (s : MpiNamedStore) (key : String) (before value : �
   else if primary || finalFailed then ⟨op, .data (.normalReadErr before), .error .primary, .open_ m s⟩
   else ⟨op, .data (.readOk value), .ok, .open_ m s⟩
 
-/-- `result?` precedes `cleanup?`: a reset failure poisons but keeps the
-primary read error. -/
+/-- `result?` precedes `cleanup?`: a reset failure poisons but keeps the primary read error. -/
 theorem read_result_priority (m : OpenMode) (s : MpiNamedStore) (key : String)
     (before value : ℕ) (finalFailed : Bool) :
     (readExit m s key before value true true false finalFailed).result = .error .primary ∧
     (readExit m s key before value true true false finalFailed).phase = .poisoned s := by
   simp [readExit]
 
-/-- A preflight/scan error never reaches `finish_operation`. Only an agreed
-successful datatype acquisition may reach the mutation and marker phases. -/
+/-- A preflight/scan error never reaches `finish_operation`. Only an agreed successful datatype
+acquisition may reach the mutation and marker phases. -/
 inductive MpiCall (n : ℕ) [NeZero n] (m : OpenMode) (s : MpiNamedStore) : MpiExit → Prop where
   | reject (op) : MpiCall n m s ⟨.data op, .data .preflightErr, .error .preflight, .open_ m s⟩
   | readonly (k r) (read : m = .read) : MpiCall n m s
@@ -510,8 +507,8 @@ structure Hdf5Faults where
 def Hdf5Faults.fatal (f : Hdf5Faults) := f.compoundCleanup || f.transferPlistCleanup ||
   f.typeMatchesCleanup || f.resourceClose || f.groupClose
 
-/-- The poisoned bit is transient during mutations. It clears only on success
-through all flush and cleanup gates. -/
+/-- The poisoned bit is transient during mutations. It clears only on success through all flush
+and cleanup gates. -/
 def hdf5WriteExit (m : OpenMode) (s : Hdf5Store) (p : Path) (i : ObjId) (r : Rec)
     (o : PencilSpec.Spec.IoSession.Options) (started failed : Bool) (image : WriteImage)
     (fault : Hdf5Faults) : Hdf5Exit :=
@@ -667,8 +664,8 @@ private theorem invocation {calls : Calls D A S} {effect : Effect D A S} (sound 
   | dropActive active => exact .dropActive active
   | dropClosed => exact .dropClosed
 
-/-- Native faults are fixed for one invocation. During internal steps the
-old phase and store remain observable. The terminal step publishes once. -/
+/-- Native faults are fixed for one invocation. During internal steps the old phase and store
+remain observable. The terminal step publishes once. -/
 inductive Machine (D A S : Type) where
   | idle (phase : SessionPhase S)
   | busy (frozen : SessionPhase S) (exit : Exit D A S) (remaining : List Gate)
@@ -699,8 +696,8 @@ instance : Schedule Hdf5Op Hdf5Result where
     | .readErr _ => full.takeWhile (· != .publish)
     | _ => full
 
-/-- Internal milestones of the call. Failure labels collapse the exact site
-of a returning native error, so the milestones are not a native call count. -/
+/-- Internal milestones of the call. Failure labels collapse the exact site of a returning native
+error, so the milestones are not a native call count. -/
 def milestones [Schedule D A] (e : Exit D A S) : List Gate :=
   match e.op, e.out with
   | .data op, .data out => Schedule.stages op out
@@ -799,8 +796,8 @@ private theorem busy_progress {x : ℕ → Machine D A S} (trace : (protocol ini
   · exact disabled (fixed j hj ▸ active_progress p e cur)
   · exact moved.2 ((fixed j hj).trans (fixed (j + 1) (by omega)).symm)
 
-/-- Weak fairness is needed only for the current invocation, not for issuing
-another call. An aborted session never needs a scheduler step. -/
+/-- Weak fairness is needed only for the current invocation, not for issuing another call. An
+aborted session never needs a scheduler step. -/
 theorem active_eventually_returns {x : ℕ → Machine D A S} (trace : (protocol init calls).Trace x)
     (fair : (protocol init calls).Fair x) (i : ℕ) {p e rest} (atCall : x i = .busy p e rest) :
     ∃ j ≥ i, x j = .idle e.phase := by

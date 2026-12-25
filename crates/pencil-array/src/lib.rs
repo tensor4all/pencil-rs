@@ -4,30 +4,19 @@
 
 //! MPI-distributed, column-major multidimensional array foundations.
 //!
-//! A [`Pencil`] describes spatial distribution only. A [`PencilArray`] owns
-//! one pencil layout and one local buffer. A [`ManyPencilArray`] owns one
-//! buffer sized for several registered layouts, while exposing a view of only
-//! its active layout.
+//! [`Pencil`] describes spatial distribution, [`PencilArray`] owns one layout
+//! and buffer, and [`ManyPencilArray`] shares storage across registered layouts
+//! while exposing only its active layout. Logical axes `[spatial..., extra...]`
+//! map to column-major memory `[permuted spatial..., extra...]` (first physical
+//! axis fastest; [`AxisPermutation`] permutes spatial axes only;
+//! [`ExtraShape::scalar`] has zero extra axes). Global index accessors return
+//! `None` off-rank; [`LocalGrid`] iterates local spatial coordinates in memory order.
 //!
-//! Array dimensions are interpreted in logical order as
-//! `[spatial..., extra...]`. The column-major buffer uses memory order
-//! `[permuted spatial..., extra...]`; the first physical axis varies fastest,
-//! and [`AxisPermutation`] changes only spatial axes. [`ExtraShape::scalar`] represents zero extra dimensions
-//! and contributes one element per local spatial point. Global accessors are
-//! local-only: a valid global spatial index owned by another rank returns
-//! `None`. [`LocalGrid`] borrows caller-provided global coordinate axes and
-//! iterates this rank's spatial coordinates in physical memory order.
-//!
-//! Topology construction is collective and accepts only MPI
-//! intracommunicators. Every topology, pencil, array, and borrowed view must be
-//! dropped before MPI is finalized. The owning arrays and their views enforce
-//! storage lengths and borrowing in safe Rust. [`LocalTransposePlan`] provides
-//! process-local memory-axis permutations, and the checked
-//! [`AllToAllvTransposePlan`] and [`PointToPointTransposePlan`] types provide
-//! distributed redistribution through out-of-place views. Both Alltoallv and
-//! point-to-point plans also support shared-storage in-place execution. The
-//! optional distributed C2C FFT API lives in `pencil-fft` and composes these
-//! array transitions.
+//! [`MpiTopology`] construction is collective on MPI intracommunicators, and all
+//! topologies, pencils, arrays, and views must drop before `MPI_Finalize`.
+//! [`LocalTransposePlan`] permutes local memory axes; [`AllToAllvTransposePlan`]
+//! and [`PointToPointTransposePlan`] execute checked single-axis redistributions
+//! out-of-place or in-place (`pencil-fft` composes these transitions).
 //!
 //! The two distributed transports share the canonical [`TransposeError`],
 //! [`TransposeWorkspace`] and [`TransposeWorkspaceRequirements`] types. The
@@ -35,57 +24,33 @@
 //! [`AllToAllvTransposeWorkspaceRequirements`] names remain compatibility
 //! aliases for those exact types.
 //!
-//! Alltoallv and point-to-point construction, `execute_views`, and
-//! `execute_in_place` are collective on the source topology's Cartesian
-//! communicator. Every rank must use the same source communicator context, API,
-//! order, `T`, and correct `Equivalence` implementation. Source and destination
-//! pencils must share the same topology object and global shape and differ in
-//! exactly one ordered decomposition position. Descriptor checks catch common
-//! mismatches but do not replace this communicator, collective-order, type, or
-//! `Equivalence` contract.
+//! Distributed plan construction, `execute_views`, and `execute_in_place` are
+//! collective on the source topology's Cartesian communicator (requiring
+//! matching communicator context, call order, `T`, `Equivalence`, topology
+//! object, global shape, and a single changed decomposition slot).
+//! [`TransposeWorkspace::from_vecs`] and `workspace_requirements` are local;
+//! validation checks `Vec::len` (never capacity or resizing). Alltoallv does not
+//! allocate (unless nested inside a caller's `Equivalence` on the same plan);
+//! point-to-point allocates only request vectors (caller `Equivalence` or overlap
+//! hooks may allocate). Peer counts (and Alltoallv displacements) must fit
+//! `mpi::Count`; segment ends, totals, and P2P displacements use checked `usize`.
+//! Ordinary preflight errors return collectively before payload communication,
+//! preserving source, destination/active array state, and workspace (distributed
+//! FFTs guarantee preservation only through their initial preflight; later
+//! resource/metadata errors may touch workspace). Successful in-place execution
+//! updates active layout/data while preserving any excess storage tail.
 //!
-//! [`TransposeWorkspace::from_vecs`] and both plans'
-//! `workspace_requirements` methods are noncollective and do not call MPI.
-//! Workspace validation uses initialized `len`, never capacity, and execution
-//! does not resize or reallocate the backing vectors. Alltoallv execution makes
-//! no Rust heap allocation of its own, and point-to-point execution allocates
-//! only its receive and send request vectors; caller `Equivalence`
-//! implementations and overlap callbacks may still allocate. An Alltoallv
-//! transpose nested inside a caller's `Equivalence` on the same plan works, but
-//! allocates its per-peer counts on every call. Each peer count must fit
-//! `mpi::Count`; Alltoallv additionally requires each displacement to fit
-//! `mpi::Count`. Segment ends, total lengths, and point-to-point displacements
-//! use checked `usize` arithmetic and may exceed `mpi::Count::MAX`. All segments
-//! and view/workspace lengths are validated before payload communication.
-//! Ordinary preflight errors return on all ranks before communication:
-//! out-of-place execution preserves its source,
-//! destination, and workspace; both in-place APIs preserve array state, active
-//! data, and workspace. Successful out-of-place execution writes the destination;
-//! successful in-place execution replaces the active layout/data and preserves
-//! any excess registered storage tail. These are array-level preflight
-//! guarantees; a higher-level distributed FFT preserves its source,
-//! destination, and workspace through its initial collective preflight only.
-//! After execution starts, a resource or Alltoallv metadata failure may mutate
-//! its workspace, and no general allocation-free rollback is promised.
+//! Point-to-point plans use the topology's changed-axis communicator and a fixed
+//! internal tag: do not overlap unfinished transposes on that context. MPI
+//! errors, panics, or rank loss have no global recovery guarantee, and
+//! `mpi::request::scope` may abort on unfinished requests.
 //!
-//! Point-to-point execution uses the topology-owned changed-axis context and a
-//! fixed internal tag. Do not overlap unfinished transposes on that context;
-//! it waits for every request and returns only after all borrowed request
-//! segments are complete. MPI failures, arbitrary panics, and process loss do
-//! not guarantee global recovery or a recovered `Result`;
-//! `mpi::request::scope` may abort if it exits with unfinished requests.
-//!
-//! [`SpatialRemapPlan`] collectively routes source values to destination points
-//! under an independent per-axis sign/offset map. It owns its checked routes,
-//! datatype and reusable initialized payload buffers; `apply_views` performs no
-//! Rust allocation and ordinary preflight failures leave views and plan state
-//! unchanged. Callers creating checked views locally must agree any construction
-//! failure before entering the collective call.
-//!
+//! [`SpatialRemapPlan`] applies per-axis affine sign/offset routing with
+//! reusable buffers (`apply_views` is allocation-free and atomic on preflight
+//! errors; callers must agree local view-construction failures before entering).
 //! Global reductions (`global_sum`, `global_min`, `global_max`, `l2_norm`,
-//! `any`, `all`, `sum_by`, and `norm_by`) and root `gather` apply the same
-//! collective descriptor and count preflight. Gather returns logical global
-//! column-major order on the root; non-root ranks receive `None`.
+//! `any`, `all`, `sum_by`, `norm_by`) and root `gather` (logical column-major on
+//! root, `None` elsewhere) share the collective descriptor/count preflight.
 //!
 //! # MPI-owning types are not transferable between threads
 //!
@@ -104,9 +69,6 @@
 //!
 //! # One-rank example
 //!
-//! Run this example as one ordinary process. The array is declared after the
-//! MPI universe, so it and its topology are dropped before MPI finalization.
-//!
 //! ```
 //! use mpi::traits::*;
 //! use pencil_array::{
@@ -120,76 +82,33 @@
 //! assert_eq!(world.size(), 1, "this example requires exactly one MPI rank");
 //!
 //! let topology = MpiTopology::<1>::new(&world, [1])?;
-//! let source_pencil = Pencil::<2, 1>::new(topology, [4, 6], [0])?;
-//! let destination_pencil =
-//!     source_pencil.with_permutation(AxisPermutation::new([1, 0])?)?;
-//! let plan = LocalTransposePlan::new(source_pencil.clone(), destination_pencil.clone())?;
-//! let extra_shape = ExtraShape::scalar();
-//! let source = PencilArray::from_elem(source_pencil.clone(), extra_shape.clone(), 0.0_f64)?;
-//! let mut destination =
-//!     PencilArray::from_elem(destination_pencil, extra_shape.clone(), 0.0_f64)?;
-//! plan.execute_views(source.view(), destination.view_mut())?;
+//! let src_p = Pencil::<2, 1>::new(topology, [4, 6], [0])?;
+//! let mem_p = src_p.with_permutation(AxisPermutation::new([1, 0])?)?;
+//! let extra = ExtraShape::scalar();
+//! let src = PencilArray::from_elem(src_p.clone(), extra.clone(), 0.0_f64)?;
+//! let mut mem_dst = PencilArray::from_elem(mem_p.clone(), extra.clone(), 0.0_f64)?;
+//! LocalTransposePlan::new(src_p.clone(), mem_p)?.execute_views(src.view(), mem_dst.view_mut())?;
 //!
-//! let distributed_destination_pencil = source_pencil.with_decomposition([1])?;
-//! let distributed_plan = AllToAllvTransposePlan::new(
-//!     source_pencil.clone(),
-//!     distributed_destination_pencil.clone(),
-//! )?;
-//! let requirements = distributed_plan.workspace_requirements(&extra_shape)?;
-//! let mut workspace = TransposeWorkspace::from_vecs(
-//!     vec![0.0_f64; requirements.send_len],
-//!     vec![0.0_f64; requirements.receive_len],
+//! let dist_p = src_p.with_decomposition([1])?;
+//! let a2a = AllToAllvTransposePlan::new(src_p.clone(), dist_p.clone())?;
+//! let p2p = PointToPointTransposePlan::new(src_p.clone(), dist_p.clone())?;
+//! let req = a2a.workspace_requirements(&extra)?;
+//! let mut ws = TransposeWorkspace::from_vecs(vec![0.0; req.send_len], vec![0.0; req.receive_len]);
+//! let mut dist_dst = PencilArray::from_elem(dist_p.clone(), extra.clone(), 0.0_f64)?;
+//! a2a.execute_views(src.view(), dist_dst.view_mut(), &mut ws)?;
+//! p2p.execute_views(src.view(), dist_dst.view_mut(), &mut ws)?;
+//!
+//! let mut a2a_ip = ManyPencilArray::from_elem(vec![src_p.clone(), dist_p.clone()], 0, extra.clone(), 0.0_f64)?;
+//! let mut p2p_ip = ManyPencilArray::from_elem(vec![src_p, dist_p], 0, extra, 0.0_f64)?;
+//! a2a.execute_in_place(&mut a2a_ip, &mut ws)?;
+//! p2p.execute_in_place(&mut p2p_ip, &mut ws)?;
+//!
+//! assert_eq!(src.logical_shape(), [4, 6]);
+//! assert_eq!(mem_dst.memory_shape(), [6, 4]);
+//! assert_eq!(
+//!     [mem_dst.len(), dist_dst.len(), a2a_ip.active_view()?.len(), p2p_ip.active_view()?.len()],
+//!     [24; 4],
 //! );
-//! let mut distributed_destination = PencilArray::from_elem(
-//!     distributed_destination_pencil.clone(),
-//!     extra_shape.clone(),
-//!     0.0_f64,
-//! )?;
-//! distributed_plan.execute_views(
-//!     source.view(),
-//!     distributed_destination.view_mut(),
-//!     &mut workspace,
-//! )?;
-//! let point_to_point_plan = PointToPointTransposePlan::new(
-//!     source_pencil.clone(),
-//!     distributed_destination_pencil.clone(),
-//! )?;
-//! point_to_point_plan.execute_views(
-//!     source.view(),
-//!     distributed_destination.view_mut(),
-//!     &mut workspace,
-//! )?;
-//!
-//! let mut distributed_in_place = ManyPencilArray::from_elem(
-//!     vec![source_pencil.clone(), distributed_destination_pencil.clone()],
-//!     0,
-//!     extra_shape.clone(),
-//!     0.0_f64,
-//! )?;
-//! let mut in_place_workspace = TransposeWorkspace::from_vecs(
-//!     vec![0.0_f64; requirements.send_len],
-//!     vec![0.0_f64; requirements.receive_len],
-//! );
-//! distributed_plan.execute_in_place(&mut distributed_in_place, &mut in_place_workspace)?;
-//!
-//! // The same initialized workspace also serves the P2P in-place API.
-//! let mut point_to_point_in_place = ManyPencilArray::from_elem(
-//!     vec![source_pencil, distributed_destination_pencil],
-//!     0,
-//!     extra_shape,
-//!     0.0_f64,
-//! )?;
-//! point_to_point_plan.execute_in_place(
-//!     &mut point_to_point_in_place,
-//!     &mut in_place_workspace,
-//! )?;
-//!
-//! assert_eq!(source.logical_shape(), [4, 6]);
-//! assert_eq!(destination.memory_shape(), [6, 4]);
-//! assert_eq!(destination.len(), 24);
-//! assert_eq!(distributed_destination.len(), 24);
-//! assert_eq!(distributed_in_place.active_view()?.len(), 24);
-//! assert_eq!(point_to_point_in_place.active_view()?.len(), 24);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!

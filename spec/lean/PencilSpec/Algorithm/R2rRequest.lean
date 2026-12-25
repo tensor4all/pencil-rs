@@ -3,30 +3,12 @@ import PencilSpec.Spec.FftApi
 import PencilSpec.Spec.DistributedFft
 import PencilSpec.Algorithm.DistributedFftRoute
 
-/-!
-# R2R and DHT request validation of `pencil-fft`
-
-An R2R plan validates its options in two stages:
-- `r2rRequestValidate` is `r2r_request` (`real_same.rs`): a given shape is `Unsupported`,
-  the signed axes resolve through `Spec.FftApi.resolveAxes` (`InvalidAxes`/`DuplicateAxes`,
-  both `Error.invalidAxes`), the kind count is one or one per listed axis (`InvalidKinds`),
-  and kinds bind to axes in listed order (`Algorithm.DistributedFftRoute.bindKinds`).
-  `dhtRequestValidate` is `dht_request`.
-- `r2rPrepareValidate` is the first loop of `R2rStages::prepare` (`r2r_stage.rs`), in route
-  order: each R2R stage checks `tenferro-fft`'s `checked_logical_dft_len` on its line length
-  (`InvalidShape`), then `Fold::len` (`unified.rs`, a `PreparationFailed` error).
-  `checkedLogicalDftLen` models `R2rKind::checked_logical_dft_len` of `tenferro-fft@094f1b9b`
-  (`spec.rs:136-162`) with `usize::MAX` as the parameter `usizeMax`:
-  `checkedLogicalDftLen_isSome_iff` shows it needs both `R2rKind.ValidLen` and a representable
-  `R2rKind.normalizationFactor`.
-- `r2rRequest_and_prepare_refines_r2rError`: when the axes resolve, the route stages are a
-  permutation of them with full-extent lines, no `Fold::len` fails and every logical DFT length
-  is representable, the two stages together return exactly `Spec.DistributedFft.r2rError`, and
-  the bound kinds are the listed ones. `sameType_stage_axes_perm` supplies the permutation from
-  `unifiedBuildRoute_sameType` and `transverse_perm_none`.
-
-Later preparation steps (the workspace allocation and the backend dry runs) are not modelled.
--/
+/-! R2R and DHT request validation of `pencil-fft`. An R2R plan validates its options in two
+stages: - `r2rRequestValidate` is `r2r_request` (`real_same.rs`): a given shape is
+`Unsupported`, the signed axes resolve through `Spec.FftApi.resolveAxes`
+(`InvalidAxes`/`DuplicateAxes`, both `Error.invalidAxes`), the kind count is one or one per
+listed axis (`InvalidKinds`), and kinds bind to axes in listed order
+(`Algorithm.DistributedFftRoute.bindKinds`). -/
 
 namespace PencilSpec.Algorithm.R2rRequest
 
@@ -110,8 +92,8 @@ def PrepareFailure.toError : PrepareFailure → Error
   | .invalidShape => .invalidShape
   | .foldLen => .otherPreflight
 
-/-- Whether the stage operation accepts line length `n`; `none` is `R2rOp::Dht`, which this
-loop does not check. -/
+/-- Whether the stage operation accepts line length `n`; `none` is `R2rOp::Dht`, which this loop
+does not check. -/
 def opAccepts (usizeMax : ℕ) (op : Option R2rKind) (n : ℕ) : Bool :=
   match op with
   | some k => (checkedLogicalDftLen usizeMax k n).isSome
@@ -148,9 +130,7 @@ theorem r2rPrepareValidate_of_fold (usizeMax : ℕ) (L : List ((ℕ × ℕ × �
         forall_eq_or_imp, true_and]
     · simp [h]
 
-/-- Both stages of an R2R constructor in order, over route stages `(axis, fold dims)`. Every
-route axis is bound (`r2rRequest_and_prepare_refines_r2rError`), so Rust's `expect` on an
-unbound axis is unreachable. -/
+/-- Both stages of an R2R constructor in order, over route stages `(axis, fold dims)`. -/
 def r2rOutcome (N usizeMax : ℕ) (rawAxes : List ℤ) (shape : Option (List ℕ))
     (kinds : List R2rKind) (stages : List (Fin N × ℕ × ℕ × ℕ)) : Option Error :=
   match r2rRequestValidate N rawAxes shape kinds with
@@ -297,8 +277,8 @@ theorem sameType_stage_axes_perm {M : ℕ} [NeZero N] (hMN : M < N)
     DistributedFftRoute.unifiedBuildRoute_sameType hMN input hcan resolved hne n pd
   exact ⟨parts, hp, hmap ▸ DistributedFftRoute.transverse_perm_none resolved hnd⟩
 
-/-- The hypotheses are satisfiable: listed axes `[1, 0]` route ascending, DCT-I on the
-three-point axis and DCT-II on the two-point axis are accepted. -/
+/-- The hypotheses are satisfiable: listed axes `[1, 0]` route ascending, DCT-I on the three-point
+axis and DCT-II on the two-point axis are accepted. -/
 theorem r2rOutcome_witness :
     resolveAxes 2 [1, 0] = some [1, 0] ∧
       r2rOutcome 2 (2 ^ 64 - 1) [1, 0] none [.dctI, .dctII] [(0, 1, 2, 1), (1, 1, 3, 1)] = none := by

@@ -5,35 +5,28 @@
 //!
 //! # Features
 //!
-//! - `mpi` (default): collective I/O for `pencil_array` views; requires native MPI.
-//! - `hdf5`: serial HDF5 over flat slices. Use `default-features = false` with
-//!   `features = ["hdf5"]` to exclude MPI and `pencil-array`. An installed HDF5
-//!   library and headers are still required; use a serial HDF5 build to avoid
-//!   native MPI dependencies too.
-//! - `parallel-hdf5`: enables `mpi`, `hdf5`, and collective HDF5; requires a
-//!   parallel HDF5 installation built against the same MPI implementation.
+//! - `mpi` (default): collective I/O for `pencil_array` views. Requires native MPI.
+//! - `hdf5`: serial HDF5 over flat slices (`default-features = false, features = ["hdf5"]`
+//!   omits MPI and `pencil-array`; link a serial HDF5 build to omit native MPI).
+//! - `parallel-hdf5`: enables `mpi`, `hdf5`, and collective HDF5 against a
+//!   parallel HDF5 build for the active MPI implementation.
 //!
 //! # Serial HDF5 (`hdf5`)
 //!
-//! `write_hdf5_serial(path, global_shape, extra_shape, values)` and
-//! `read_hdf5_serial(path, global_shape, extra_shape, destination)` accept shape
-//! slices and a full flat `IoElement` buffer in logical column-major
-//! `[spatial..., extra...]` order with the first axis fastest. They store one
-//! dataset at `/pencil_io_v4/data`, supporting `i32`, `i64`, `f32`, `f64`, and
-//! `num_complex::Complex<f32>`/`Complex<f64>`.
-//! Writes exclusively create a new file (no overwrite); a returned read error
-//! leaves the destination unchanged. Serial APIs do not provide named datasets,
-//! collections, catalogs, sessions, or raw input.
+//! `write_hdf5_serial` (exclusive create, no overwrite) and `read_hdf5_serial`
+//! (destination unchanged on error) store one `/pencil_io_v4/data` dataset over
+//! flat logical column-major `[spatial..., extra...]` slices (first axis
+//! fastest) for `i32`, `i64`, `f32`, `f64`, and `num_complex::Complex<f32>` /
+//! `Complex<f64>`. Named datasets, collections, catalogs, sessions, and raw
+//! reads are not provided in serial mode.
 //!
 //! ```no_run
 //! # #[cfg(feature = "hdf5")]
 //! # fn main() -> Result<(), pencil_io::IoError> {
 //! use pencil_io::{read_hdf5_serial, write_hdf5_serial};
 //!
-//! let global_shape = [2, 3];
-//! let extra_shape = [2];
+//! let (global_shape, extra_shape) = ([2, 3], [2]);
 //! let values: Vec<f64> = (0..12).map(f64::from).collect();
-//! // Choose a path that does not already exist.
 //! write_hdf5_serial("field.h5", &global_shape, &extra_shape, &values)?;
 //! let mut destination = vec![0.0; values.len()];
 //! read_hdf5_serial("field.h5", &global_shape, &extra_shape, &mut destination)?;
@@ -46,72 +39,46 @@
 //!
 //! # Collective I/O (`mpi`)
 //!
-//! The original `write_mpi` / `read_mpi` APIs store one v4 little-endian
-//! column-major payload per file. Local buffers are packed in logical
-//! `[spatial..., extra...]` order with the first axis fastest;
-//! the packing is local and never gathers data at rank zero.  Readers may use
-//! a different process grid or memory-axis permutation.
+//! `write_mpi` and `read_mpi` store one v4 little-endian logical column-major
+//! `[spatial..., extra...]` payload per file without rank-zero gathering;
+//! readers may use a different process grid, decomposition, or memory
+//! permutation. With `parallel-hdf5`, `write_hdf5` and `read_hdf5` store the
+//! self-describing `/pencil_io_v4/data` dataset (not a Julia PencilIO binary
+//! format). Single-call reads update the destination only after staging,
+//! validation, native cleanup, and collective agreement.
 //!
-//! MPI local payloads are limited to 2147483647 bytes/rank, checked as
-//! `local_elements * scalar_width` (for `f64`, up to 268435455 elements). If
-//! any rank exceeds it, every rank returns the same underlying
-//! [`IoError::SizeLimit`] with `what == "MPI local byte count"` (wrapped by the
-//! API's error type) before packing or staging that payload.
-//! Collections apply the limit to their combined payload and sessions to each
-//! record; this is not a whole-file or container byte cap. Existing dimension,
-//! start and offset representation limits remain. Normal successful paths still
-//! pack the full local payload and allocate byte or typed staging. HDF5 and
-//! metadata-only catalog operations are not subject to this MPI local byte
-//! limit.
+//! MPI local payloads cap at `2147483647` bytes per rank (`local_elements *
+//! scalar_width`, up to `268435455` `f64` elements). If any rank exceeds that
+//! cap, all ranks return [`IoError::SizeLimit`] (`what == "MPI local byte
+//! count"`, wrapped by the API error) before packing or staging. Collections
+//! check combined local payloads and sessions check each record; HDF5 and
+//! metadata-only catalog calls have no MPI local byte cap, while dimension,
+//! offset, and full-local-packing rules still apply.
 //!
-//! `write_mpi` and `read_mpi` are collective over the view's Cartesian
-//! communicator. Views may borrow an owning `pencil_array::PencilArray` or
-//! validated external slices. Every rank must pass the same global shape, extra
-//! shape, element type, process grid, ordered decomposition (including axes whose
-//! grid extent is one), memory permutation, and path. When every rank builds its
-//! agreement descriptor and passes the agreement's size and allocation checks,
-//! any such difference makes all ranks return
-//! `IoError::CollectiveDescriptorMismatch`; single-call APIs return before the
-//! file is opened, and persistent sessions return before the member is accessed.
-//! Failures before that comparison, such as an invalid path, the 64 KiB per-rank
-//! or 64 MiB total descriptor limit, or an allocation failure, are reported
-//! instead and can differ between ranks. Writer and reader may still use
-//! different grids or decompositions, and the named and parallel HDF5 APIs apply
-//! the same rule.
+//! Calls are collective on the view's Cartesian communicator (all ranks
+//! participate even in independent transfer mode). Ranks must agree on global
+//! and extra shapes, scalar type, process grid, ordered decomposition
+//! (including extent-1 axes), memory permutation, and path. Once every rank
+//! builds its descriptor within the 64 KiB per-rank and 64 MiB total limits,
+//! mismatches return [`IoError::CollectiveDescriptorMismatch`] before file open
+//! (or session member access); earlier path, size, or allocation errors can
+//! differ across ranks.
 //!
-//! All array, topology, and MPI-IO objects must be
-//! dropped before MPI finalization; persistent sessions require explicit close. Do not
-//! overlap an I/O call with another operation on that topology communicator;
-//! the call temporarily installs `MPI_ERRORS_RETURN` only around
-//! `MPI_Comm_dup`, then restores the caller's original handler. Native MPI
-//! process failure is not promised to recover as a Rust error. Unrecoverable
-//! native cleanup failures that may leave a live or invalid handle are fail-stop
-//! paths, distinct from ordinary returned cleanup/post-cleanup errors. Missing,
-//! existing, and malformed-file errors return normally.
-//! The optional `parallel-hdf5` feature provides the same two operations over
-//! a native parallel HDF5 file.  It uses one versioned dataset at
-//! `/pencil_io_v4/data`; that is a self-describing HDF5 representation, not a
-//! binary-compatible Julia PencilIO custom format.
+//! Drop all arrays, topologies, and MPI-IO handles before `MPI_Finalize`, and
+//! close persistent sessions explicitly. Do not overlap I/O calls with any
+//! concurrent MPI operation on the topology communicator (`MPI_ERRORS_RETURN`
+//! is installed around `MPI_Comm_dup` and then restored). Process loss and
+//! unrecoverable native cleanup faults are fail-stop, whereas missing,
+//! existing, or malformed files return ordinary errors.
 //!
-//! Single-call `read_mpi` and `read_hdf5` reads publish the destination only after
-//! staging, validation, explicit native cleanup, and collective success
-//! agreement. A returned error leaves that destination unchanged.
-//!
-//! `write_mpi_named`, `append_mpi_named`, and `read_mpi_named` add a separate
-//! append-only named-dataset container. Append creates a new name without
-//! overwriting earlier committed records. The optional HDF5 named APIs likewise
-//! use per-dataset metadata and commit markers. Names are UTF-8 keys rather than
-//! filesystem paths; duplicate names fail before mutation. `NamedIoError`
-//! preserves underlying native/commit errors. Neither format promises recovery
-//! from process loss or crash-atomic HDF5 journaling.
-//!
-//! All ranks must participate even when an options API selects independent
-//! payload transfers. Writers (including appenders) to the same file require
-//! external serialization across jobs and communicators; no whole-file rollback
-//! is promised after a write failure. Even a write error can leave a valid
-//! commit; [`IoError::CommitUncertain`] is not a safe-retry guarantee. Raw input
-//! is explicitly requested through `read_mpi_raw`, never inferred by the strict
-//! versioned readers.
+//! `write_mpi_named`, `append_mpi_named`, `read_mpi_named`, and their HDF5
+//! counterparts store append-only UTF-8 dataset keys (duplicate names fail
+//! before mutation; `NamedIoError` preserves native and commit errors; no
+//! crash-atomic HDF5 journaling is promised). Same-file writers and appenders
+//! require external serialization across jobs and communicators. Failed writes
+//! have no whole-file rollback and may leave a valid commit
+//! ([`IoError::CommitUncertain`] is not a safe-retry guarantee). Raw reads must
+//! be requested explicitly via `read_mpi_raw`.
 
 #[cfg(feature = "mpi")]
 mod catalog;

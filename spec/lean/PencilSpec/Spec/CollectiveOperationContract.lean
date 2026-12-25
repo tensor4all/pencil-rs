@@ -1,7 +1,6 @@
 import PencilSpec.Spec.Protocol
 
-/-! Observable collective lifecycle, following `Spec/CollectiveOperationContract.tla`.
-A write count distinguishes a second write from a silent step after return. -/
+/-! Observable collective lifecycle, following `Spec/CollectiveOperationContract.tla`. -/
 namespace PencilSpec.Spec.CollectiveOperationContract
 
 open PencilSpec.Spec.Protocol

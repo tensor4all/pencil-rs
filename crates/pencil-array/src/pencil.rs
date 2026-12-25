@@ -161,12 +161,8 @@ impl<const N: usize, const M: usize> Pencil<N, M> {
         self.global_len
     }
 
-    /// Borrows caller-provided global coordinate axes for this pencil's local grid.
-    ///
-    /// The input contains one complete coordinate slice per logical spatial
-    /// axis. Every slice must have the corresponding [`Self::global_shape`]
-    /// length. The returned grid keeps only local coordinate slices and no
-    /// reference to this pencil or its MPI topology.
+    /// Borrows global coordinate slices (each matching [`Self::global_shape`])
+    /// into a standalone local grid retaining no reference to `self` or MPI.
     pub fn local_grid<'a, C>(
         &self,
         coordinates: [&'a [C]; N],
@@ -233,10 +229,8 @@ impl<const N: usize, const M: usize> Pencil<N, M> {
             && self.decomposition == other.decomposition
     }
 
-    /// Returns true when both pencils share the same topology object and have
-    /// equal global shapes, ordered decompositions, and memory-axis permutations.
-    ///
-    /// This does not compare array [`crate::ExtraShape`] or data values.
+    /// Returns true when topology object, global shape, decomposition, and
+    /// permutation match (ignores [`crate::ExtraShape`] and data).
     pub fn same_layout(&self, other: &Self) -> bool {
         self.same_distribution(other) && self.permutation == other.permutation
     }

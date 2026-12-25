@@ -6,14 +6,13 @@ import PencilSpec.Algorithm.CollectiveProtocol.Mutations
 import PencilSpec.Algorithm.IoSession.Mutations
 import PencilSpec.Algorithm.FftCollectionProtocol.Mutations
 
-/-! Independently stated protocol obligations. The right sides must still
-typecheck without extra hypotheses. -/
+/-! Independently stated protocol obligations. -/
 namespace PencilSpec.Algorithm.ProtocolClaims
 
 open PencilSpec.Spec.Protocol
 
-/-- This condition deliberately does not use `Enabled`, `Moves` or `Fair`.
-An action may be delayed, but may not stay enabled forever without a move. -/
+/-- This condition deliberately does not use `Enabled`, `Moves` or `Fair`. An action may be
+delayed, but may not stay enabled forever without a move. -/
 def weakFair {S : Type} (p : System S) (x : ℕ → S) : Prop :=
   ∀ i, (∀ j ≥ i, ∃ t, p.next (x j) t ∧ x j ≠ t) →
     ∃ k ≥ i, p.next (x k) (x (k+1)) ∧ x k ≠ x (k+1)

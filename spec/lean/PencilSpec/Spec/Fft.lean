@@ -1,27 +1,15 @@
 import Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic
 import Mathlib.Analysis.SpecialFunctions.Complex.Circle
 
-/-!
-# Implementation-independent FFT / R2R / DHT specification
-
-Defines the exact mathematical contracts (FFTW conventions):
-- Unnormalized forward complex DFT (`dft`)
-- Unnormalized Discrete Hartley Transform (`dht`) and its self-inversion
-  (`dht_involutive`)
-- The 8 unnormalized real-to-real transforms DCT-I..IV and DST-I..IV (`r2r`,
-  `r2rReal`), their valid lengths (`R2rKind.ValidLen`), paired backward kinds
-  (`R2rKind.backwardKind`), forward/backward composition factors
-  (`R2rKind.normalizationFactor`), real/imaginary independence (`r2r_re`,
-  `r2r_im`), and paired inversion (`r2rReal_backward_forward`,
-  `r2r_backward_forward`).
-
-This module knows nothing about any Rust crate, FFT backend, or reduction
-algorithm. Algorithm-specific conformance proofs live under
-`PencilSpec/Reductions/`.
--/
+/-! Implementation-independent FFT / R2R / DHT specification. Defines the exact mathematical
+contracts (FFTW conventions): - Unnormalized forward complex DFT (`dft`) - Unnormalized
+Discrete Hartley Transform (`dht`) and its self-inversion (`dht_involutive`) - The 8
+unnormalized real-to-real transforms DCT-I..IV and DST-I..IV (`r2r`, `r2rReal`), their valid
+lengths (`R2rKind.ValidLen`), paired backward kinds (`R2rKind.backwardKind`), forward/backward
+composition factors (`R2rKind.normalizationFactor`), real/imaginary independence (`r2r_re`,
+`r2r_im`), and paired inversion (`r2rReal_backward_forward`, `r2r_backward_forward`). -/
 
 namespace PencilSpec.Spec.Fft
-
 
 open Complex Real Finset
 
@@ -116,8 +104,8 @@ noncomputable def r2rCoeff (kind : R2rKind) (n j k : ℕ) : ℝ :=
 noncomputable def r2rReal (kind : R2rKind) (n : ℕ) (x : ℕ → ℝ) (k : ℕ) : ℝ :=
   ∑ j ∈ Finset.range n, x j * r2rCoeff kind n j k
 
-/-- Unnormalized FFTW-compatible R2R transform on a complex sequence
-(transforming real and imaginary components independently). -/
+/-- Unnormalized FFTW-compatible R2R transform on a complex sequence (transforming real and
+imaginary components independently). -/
 noncomputable def r2r (kind : R2rKind) (n : ℕ) (x : ℕ → ℂ) (k : ℕ) : ℂ :=
   ∑ j ∈ Finset.range n, x j * ↑(r2rCoeff kind n j k)
 
@@ -228,8 +216,8 @@ private lemma sum_sin_two_pi_div (N : ℕ) (hN : 0 < N) (d : ℤ) :
   rw [h]
   split_ifs <;> simp
 
-/-- Closed-form orthogonality identity 1:
-`1 + (-1)^d + 2 * ∑_{k=1}^{N-1} cos(π d k / N) = if 2N ∣ d then 2N else 0`. -/
+/-- Closed-form orthogonality identity 1: `1 + (-1)^d + 2 * ∑_{k=1}^{N-1} cos(π d k / N) = if 2N ∣
+d then 2N else 0`. -/
 private lemma sum_cos_pi_div_closed (N : ℕ) (hN : 0 < N) (d : ℤ) :
     1 + (-1 : ℝ) ^ d +
         2 * ∑ k ∈ Finset.Ico 1 N, Real.cos (Real.pi * (d : ℝ) * (k : ℝ) / (N : ℝ)) =
@@ -290,8 +278,8 @@ private lemma sum_cos_pi_div_closed (N : ℕ) (hN : 0 < N) (d : ℤ) :
   · simp only [Finset.mem_union, Finset.mem_Ico]; omega
   · simp only [Finset.mem_insert, Finset.mem_union, Finset.mem_Ico]; omega
 
-/-- Closed-form orthogonality identity 2 (half-integer grid `k + 1/2`):
-for `|d| < 2N`, `2 * ∑_{k=0}^{N-1} cos(π d (k + 1/2) / N) = if d = 0 then 2N else 0`. -/
+/-- Closed-form orthogonality identity 2 (half-integer grid `k + 1/2`): for `|d| < 2N`, `2 *
+∑_{k=0}^{N-1} cos(π d (k + 1/2) / N) = if d = 0 then 2N else 0`. -/
 private lemma two_mul_sum_cos_half_small (N : ℕ) (hN : 0 < N) (d : ℤ)
     (hlo : -(2 * (N : ℤ)) < d) (hhi : d < 2 * (N : ℤ)) :
     2 * ∑ k ∈ Finset.range N, Real.cos (Real.pi * (d : ℝ) * ((k : ℝ) + 1 / 2) / (N : ℝ)) =
@@ -392,8 +380,8 @@ private lemma two_mul_sum_cos_half_two_N (N : ℕ) (hN : 0 < N) :
 
 /-! ### DHT self-inversion -/
 
-/-- The FFTW-compatible Discrete Hartley Transform is self-paired with factor `n`:
-`dht n (dht n x) m = n * x m` for all `m < n`. -/
+/-- The FFTW-compatible Discrete Hartley Transform is self-paired with factor `n`: `dht n (dht n
+x) m = n * x m` for all `m < n`. -/
 theorem dht_involutive (n : ℕ) (x : ℕ → ℝ) (m : ℕ) (hm : m < n) :
     dht n (dht n x) m = (n : ℝ) * x m := by
   have hn : 0 < n := Nat.lt_of_le_of_lt (Nat.zero_le m) hm

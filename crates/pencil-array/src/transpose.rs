@@ -120,14 +120,10 @@ impl CommunicationMode {
     }
 }
 
-/// Errors returned by checked Alltoallv and point-to-point transpose operations.
+/// Errors returned by checked Alltoallv and point-to-point transposes.
 ///
-/// Both distributed transports use this canonical error type and share
-/// collective validation, ordinary preflight guarantees, and
-/// initialized-workspace contracts. MPI count limits depend on the transport.
-/// Normal preflight errors are agreed by the source topology before
-/// either transport starts payload communication; MPI failures, arbitrary
-/// panics, and process loss are outside the recovery guarantee.
+/// Ordinary preflight errors are agreed across the source topology before
+/// payload communication (MPI failures, panics, and rank loss have no global recovery guarantee).
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum TransposeError {
     /// The source and destination pencils do not share the same topology object.
@@ -232,15 +228,11 @@ pub struct TransposeTiming {
     pub total: Duration,
 }
 
-/// Initialized send and receive storage shared by Alltoallv and point-to-point
-/// distributed transposes.
+/// Initialized send/receive storage shared by distributed transpose plans.
 ///
-/// A workspace is local state: constructing it never calls MPI and is not
-/// collective. Execution checks the vectors' initialized `len`, ignores excess
-/// capacity, and uses only the required prefixes without resizing or
-/// reallocating them. Ordinary preflight errors leave its vectors unchanged;
-/// MPI failures or arbitrary panics after communication starts are not covered
-/// by that guarantee.
+/// Local and noncollective: execution checks `Vec::len` (ignoring excess
+/// capacity) and uses only required prefixes without resizing or reallocating.
+/// Ordinary preflight errors preserve both vectors.
 #[derive(Debug)]
 pub struct TransposeWorkspace<T> {
     pub(crate) send_buffer: Vec<T>,
@@ -283,12 +275,7 @@ impl ExchangeCounts {
 }
 
 impl<T> TransposeWorkspace<T> {
-    /// Creates a workspace from initialized vectors without calling MPI.
-    ///
-    /// This constructor is noncollective and performs no allocation of its own.
-    /// Execution checks the vectors' initialized lengths, rather than their
-    /// capacities, before communication. It uses only the required prefixes;
-    /// neither vector is resized or reallocated.
+    /// Wraps initialized `send` and `receive` vectors locally (`Vec::len`-checked, never resized).
     pub fn from_vecs(send: Vec<T>, receive: Vec<T>) -> Self {
         Self {
             send_buffer: send,
@@ -307,13 +294,8 @@ impl<T> TransposeWorkspace<T> {
     }
 }
 
-/// The initialized send and receive lengths needed by either transport for one
-/// transpose and one exact extra shape.
-///
-/// Requirements are computed locally and noncollectively. A caller must obtain
-/// and satisfy the requirements independently on each rank. Lengths use checked
-/// `usize` arithmetic; the selected plan checks the MPI values required by its
-/// transport.
+/// Rank-local initialized send/receive lengths for one transpose and extra shape
+/// (computed locally via checked `usize` arithmetic plus transport `mpi::Count` checks).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransposeWorkspaceRequirements {
     /// Number of initialized send elements required.
@@ -389,15 +371,8 @@ impl<'a> AsRef<PreparedExchange<'a>> for PreparedInPlace<'a> {
 }
 
 impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
-    /// Collectively validates and constructs a distributed transpose plan.
-    ///
-    /// All ranks must call this method in the same order on the same source
-    /// communicator context. It performs scalar header agreement and exact
-    /// descriptor comparison before entering any changed-axis communicator.
-    /// It rejects an unchanged decomposition rather than silently selecting
-    /// the local transpose API. Header and descriptor preparation failures
-    /// return before payload communication; no rank-local early return may
-    /// skip the required collective protocol.
+    /// Collectively validates and builds a distributed transpose plan on the source
+    /// communicator (agrees header/descriptor first; rejects unchanged decompositions).
     pub(crate) fn new(
         source: Arc<Pencil<N, M>>,
         destination: Arc<Pencil<N, M>>,
@@ -484,12 +459,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         )
     }
 
-    /// Returns the initialized workspace lengths required for `extra_shape`.
-    ///
-    /// This method is noncollective and does not allocate workspace storage.
-    /// The returned lengths include all peer segments. Each count must fit
-    /// `mpi::Count`; Alltoallv additionally checks each displacement against
-    /// that type. Segment ends and total lengths use checked `usize` arithmetic.
+    /// Rank-local initialized workspace lengths for `extra_shape` (checked `usize` totals + transport `mpi::Count` limits).
     pub(crate) fn workspace_requirements(
         &self,
         extra_shape: &ExtraShape,
@@ -840,14 +810,9 @@ fn ensure_workspace<T>(
 macro_rules! impl_transpose_plan_api {
     ($plan:ident, $mode:expr) => {
         impl<const N: usize, const M: usize> $plan<N, M> {
-            /// Collectively validates and constructs a distributed transpose plan.
-            ///
-            /// All ranks must call this method in the same order on the same
-            /// source communicator context. It performs fixed-header and exact
-            /// descriptor agreement before entering any changed-axis
-            /// subcommunicator and rejects unchanged decompositions rather than
-            /// silently selecting the local transpose API. Header, descriptor,
-            /// and layout failures return before payload communication.
+            /// Collectively validates and constructs a distributed transpose plan
+            /// on the source Cartesian communicator (agrees header/descriptor
+            /// before subcommunicator entry; rejects unchanged decompositions).
             pub fn new(
                 source: Arc<Pencil<N, M>>,
                 destination: Arc<Pencil<N, M>>,
@@ -857,13 +822,8 @@ macro_rules! impl_transpose_plan_api {
                 })
             }
 
-            /// Returns the initialized workspace lengths required for `extra_shape`.
-            ///
-            /// This method is noncollective and does not call MPI or allocate
-            /// storage. The result is local to the calling rank because peer
-            /// partitions can differ in length. Required MPI values are checked
-            /// against `mpi::Count`, while segment ends and total lengths use
-            /// checked `usize` arithmetic and may exceed `mpi::Count::MAX`.
+            /// Rank-local initialized workspace lengths for `extra_shape` (noncollective;
+            /// checks transport `mpi::Count` limits while totals use checked `usize`).
             pub fn workspace_requirements(
                 &self,
                 extra_shape: &ExtraShape,
@@ -871,18 +831,12 @@ macro_rules! impl_transpose_plan_api {
                 self.core.workspace_requirements(extra_shape)
             }
 
-            /// Executes the out-of-place transpose after a whole-source-topology
-            /// collective preflight.
+            /// Executes the out-of-place transpose collectively on the source Cartesian communicator.
             ///
-            /// Every rank must call this method in the same order on the same
-            /// source communicator context, with the same `T` and a correct
-            /// `Equivalence` implementation. The source is never written, and
-            /// ordinary descriptor or preflight errors return on all ranks
-            /// before packing, payload communication, or destination writes, leaving
-            /// destination and workspace unchanged. Workspace vectors are
-            /// checked by initialized `len`, never resized or reallocated, and
-            /// source and destination views must match this plan's layouts with
-            /// equal extra shapes.
+            /// Requires matching communicator context, call order, `T`, `Equivalence`,
+            /// plan layouts, equal extra shapes, and `Vec::len`-initialized workspace
+            /// (never resized). Preserves `source`; ordinary preflight errors return
+            /// before payload communication and leave `destination` and `workspace` unchanged.
             pub fn execute_views<T>(
                 &self,
                 source: PencilArrayView<'_, T, N, M>,
@@ -922,18 +876,12 @@ macro_rules! impl_transpose_plan_api {
                 })
             }
 
-            /// Executes the transpose by replacing the active layout in shared storage.
-            ///
-            /// The count and buffer limits of [`Self::execute_views`] also
-            /// apply. Every rank must call this method in the same order on the
-            /// same source communicator context with the same `T` and a correct
-            /// `Equivalence` implementation. The active layout must match the
-            /// plan's source and the destination must be registered. Ordinary
-            /// descriptor or preflight errors leave the array state, contents,
-            /// and workspace unchanged; on success, after communication
-            /// completes, the array is marked `Poisoned`, unpacked into its
-            /// destination prefix while preserving any unused storage tail, and
-            /// committed.
+            /// Replaces the active layout in shared storage (`array` active layout must
+            /// match source and register destination; count/collective rules match
+            /// [`Self::execute_views`]). Ordinary preflight errors return before
+            /// payload communication and preserve `array` and `workspace`; on success,
+            /// marks `Poisoned` after payload communication, unpacks the destination
+            /// prefix (preserving any excess storage tail), and commits.
             pub fn execute_in_place<T>(
                 &self,
                 array: &mut ManyPencilArray<T, N, M>,

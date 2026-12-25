@@ -5,20 +5,9 @@ import PencilSpec.Impl.SchemaKernel
 import PencilSpec.Impl.RefinementCommon
 
 /-!
-# Rust-to-Algorithm-to-Spec refinement for the `pencil-io` schema kernel
-
-Connects the Aeneas extraction of `crates/pencil-io/src/schema_kernel.rs` to
-`Algorithm.IoFormat` and `Spec.IoPersistence`. Every theorem holds for both 32-bit and
-64-bit `usize` and proves the outer Aeneas `ok` (no panic, no overflow):
-- `commit_state_exhaustive`: the commit word splits `u64` into the commit marker, the
-  incomplete marker and every other value, and readers accept only the commit marker.
-- `combined_rank_in_range_iff`: the rank bound `rank + extra_rank ≤ 1024`, with a `u64`
-  overflow rejected.
-- `same_extents_iff`: stored `u64` extents equal the expected `usize` extents.
-- `check_writer_grid_refines_both_backends`: the MPI v1 `Overflow`/`Invalid` split and the
-  HDF5 acceptance rule.
-- `native_axis_slot_bijection_reverse`: native positions enumerate `(global ++ extra).reverse`,
-  the order of `mpiSubarrayDims` and HDF5 native dataspaces.
+# Rust-to-Algorithm-to-Spec refinement for `crates/pencil-io/src/schema_kernel.rs`
+Connects `Impl.SchemaKernel` (32/64-bit `usize`, panic/overflow-free `ok`) to
+`Algorithm.IoFormat` and `Spec.IoPersistence`.
 -/
 
 namespace PencilSpec.Impl.SchemaKernelRefinement

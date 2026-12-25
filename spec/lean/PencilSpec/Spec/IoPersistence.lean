@@ -2,8 +2,7 @@ import PencilSpec.Spec.Distribution
 import PencilSpec.Spec.Collectives
 import PencilSpec.Spec.ArrayOps
 
-/-! Persistence contracts at the boundary of a single operation. Each gate
-assumes preceding checks succeeded. These are not byte parsers or MPI traces. -/
+/-! Persistence contracts at the boundary of a single operation. -/
 namespace PencilSpec.Spec.IoPersistence
 
 open PencilSpec.Spec.Distribution PencilSpec.Spec.ArrayOps
@@ -29,9 +28,7 @@ inductive ScalarOutcome where
   | decode | unsupportedScalar | invalidFile | incompleteFile | metadataMismatch | stopAtTail
   deriving DecidableEq
 
-/-- Scalar check for dataset reads, not catalog inspection. `namedRecordValid`
-includes the commit and other record metadata only for the named MPI scanner.
-Use `PublicHeaderDecision` for competing scalar and marker errors. -/
+/-- Scalar check for dataset reads, not catalog inspection. -/
 def ScalarDecoderContract (fmt : Format) (status : Code → Width → ScalarStatus)
     (code : Code) (width : Width) (namedRecordValid : Bool)
     (outcome : ScalarOutcome) : Prop :=
@@ -44,9 +41,8 @@ def ScalarDecoderContract (fmt : Format) (status : Code → Width → ScalarStat
         | .parallelHdf5 | .serialHdf5 => .metadataMismatch
         | .mpiV1 | .chunked => .invalidFile
 
-/-- The classification is for an identified format/version, before comparing
-with a caller's requested type. Only a named record needs its historical width
-to distinguish a retired scalar from a broken tail. -/
+/-- The classification is for an identified format/version, before comparing with a caller's
+requested type. -/
 def PublicScalarCodes (fmt : Format) (code width : ℕ) : ScalarStatus :=
   let retired := fun historical =>
     if fmt = .namedMpi ∧ width ≠ historical then ScalarStatus.unknown else .retired
@@ -79,10 +75,7 @@ def CatalogKind.format : CatalogKind → Format
   | .namedMpiPath | .namedMpiSession => .namedMpi
   | .parallelHdf5 | .hdf5Session => .parallelHdf5
 
-/-- Catalog scalar classification applies after format framing has been
-validated. Chunked framing also requires `code ≤ usizeMax` and `width ≤ usizeMax`
-in `chunked_parse_scalar_header`. Catalog errors differ from dataset-read
-errors for unknown codes. -/
+/-- Catalog scalar classification applies after format framing has been validated. -/
 def CatalogScalarContract (kind : CatalogKind) (code width : ℕ)
     (namedRecordValid : Bool) (outcome : CatalogScalarOutcome) : Prop :=
   outcome = if (kind = .namedMpiPath ∨ kind = .namedMpiSession) ∧ namedRecordValid = false then
@@ -96,8 +89,8 @@ def CatalogScalarContract (kind : CatalogKind) (code width : ℕ)
         | .namedMpiPath | .namedMpiSession => .invalidTail
         | .parallelHdf5 | .hdf5Session => .collectivePrecondition
 
-/-- A stopped scan still exposes the earlier records for named reads. Strict
-catalog and append operations check the tail separately. -/
+/-- A stopped scan still exposes the earlier records for named reads. Strict catalog and append
+operations check the tail separately. -/
 def NamedScanContract (accepted : List α) (record : α) (outcome : ScalarOutcome)
     (visible : Except ScalarOutcome (List α)) : Prop :=
   match outcome with
@@ -108,9 +101,7 @@ def NamedScanContract (accepted : List α) (record : α) (outcome : ScalarOutcom
 
 /-! ## Counts and physical axes -/
 
-/-- Only `format::element_count`, `ExtraShape::new`, and
-`region_spatial_len`. Named record and MPI collection checks use a checked
-prefix product and can reject overflow before reaching a zero extent. -/
+/-- Only `format::element_count`, `ExtraShape::new`, and `region_spatial_len`. -/
 def ZeroFirstCheckedProductSpec (cap : ℕ) (dims : List ℕ) (res : Option ℕ) : Prop :=
   res = if 0 ∈ dims then some 0 else if dims.prod ≤ cap then some dims.prod else none
 
@@ -140,8 +131,8 @@ theorem catalog_vs_dataset_scalar_split :
     PublicScalarDecoder .chunked 0 4 false .invalidFile := by
   simp [CatalogScalarContract, PublicScalarDecoder, ScalarDecoderContract, PublicScalarCodes]
 
-/-- A named record is structurally valid only after framing, name, rank,
-metadata, shape, payload size and commit checks all pass. -/
+/-- A named record is structurally valid only after framing, name, rank, metadata, shape, payload
+size and commit checks all pass. -/
 def namedCatalogRecordValid (cap : ℕ) (headerFramed nameValid : Bool)
     (seenNames : List (List UInt8)) (name : List UInt8)
     (global extra : List ℕ) (metadataLen payload code width : ℕ)
@@ -154,8 +145,8 @@ def namedCatalogRecordValid (cap : ℕ) (headerFramed nameValid : Bool)
    | some elems => decide (elems * width ≤ cap ∧ payload = elems * width)
    | none => false) && committed
 
-/-- Named path and session catalogs distinguish an invalid record tail from a
-valid retired scalar record. -/
+/-- Named path and session catalogs distinguish an invalid record tail from a valid retired scalar
+record. -/
 def NamedCatalogRecordContract (kind : CatalogKind) (cap : ℕ)
     (headerFramed nameValid : Bool) (seenNames : List (List UInt8)) (name : List UInt8)
     (global extra : List ℕ) (metadataLen payload code width : ℕ)
@@ -186,9 +177,8 @@ inductive Marker where
   | committed | incomplete | invalid
   deriving DecidableEq
 
-/-- After format/version identification and with otherwise matching metadata,
-MPI v1 checks the marker before the type. Chunked and HDF5 readers check the
-type first. Named MPI stops at a broken record before reporting retirement. -/
+/-- After format/version identification and with otherwise matching metadata, MPI v1 checks the
+marker before the type. -/
 def PublicHeaderDecision (fmt : Format) (code width : ℕ) (marker : Marker)
     (outcome : ScalarOutcome) : Prop :=
   let scalar := PublicScalarDecoder fmt code width (marker == .committed)
@@ -208,8 +198,8 @@ inductive Failure where
 inductive Reader where
   | mpiV1 | parallelHdf5 | serialHdf5 | mpiV1Catalog | strictNamedTail
 
-/-- Strict tail validation for append is separate from reading an earlier
-named record. The MPI v1 catalog maps commit defects to a malformed header. -/
+/-- Strict tail validation for append is separate from reading an earlier named record. The MPI v1
+catalog maps commit defects to a malformed header. -/
 def CommitContract (reader : Reader) (marker : Marker) (outcome : Option Failure) : Prop :=
   outcome = match reader, marker with
     | _, .committed => none
@@ -221,8 +211,8 @@ def CommitContract (reader : Reader) (marker : Marker) (outcome : Option Failure
 inductive FileDefect where
   | shortPrefix | truncatedHeader | truncatedPayload | malformed | trailingBytes
 
-/-- A short header prefix cannot supply a marker. For defects after that
-prefix the v1 reader checks the marker before the payload extent. -/
+/-- A short header prefix cannot supply a marker. For defects after that prefix the v1 reader
+checks the marker before the payload extent. -/
 def MpiFileContract (defect : Option FileDefect) (marker : Marker)
     (outcome : Option Failure) : Prop :=
   match defect, marker with
@@ -241,8 +231,8 @@ def PublicChunkedFile := ChunkedFileContract PublicChunkedPrefixBytes
 
 /-! ## Logical and physical value preservation -/
 
-/-- A serial participant has one coordinate (the empty function) and owns all
-valid global points. This does not require a zero-dimensional MPI topology. -/
+/-- A serial participant has one coordinate (the empty function) and owns all valid global points.
+This does not require a zero-dimensional MPI topology. -/
 def serialDist (shape : Fin N → ℕ) : PencilDist N 0 where
   globalShape := shape
   grid := Fin.elim0
@@ -250,8 +240,8 @@ def serialDist (shape : Fin N → ℕ) : PencilDist N 0 where
   decomp_inj := fun i => Fin.elim0 i
   axisPart t := Fin.elim0 t
 
-/-- Each side exposes its local storage through logical spatial indices and a
-flat extra slot. Writer and reader need not use the same rank space. -/
+/-- Each side exposes its local storage through logical spatial indices and a flat extra slot.
+Writer and reader need not use the same rank space. -/
 def LogicalPersistenceRoundTrip (writer : PencilDist N Mw) (reader : PencilDist N Mr)
     (writerExtra readerExtra : List ℕ)
     (src : (Fin Mw → ℕ) → (Fin N → ℕ) → Fin writerExtra.prod → α)
@@ -274,8 +264,8 @@ theorem logical_readback {writer : PencilDist N Mw} {reader : PencilDist N Mr}
   have hr : ValidExtra re e.val := roundTrip.2.1 ▸ e.property
   exact ⟨r, h, hr, roundTrip.2.2 g w r owned h _ e.property hr⟩
 
-/-- Metadata that identifies each rank's physical slice, not an in-process
-communicator identity. Rank coordinates are in communicator rank order. -/
+/-- Metadata that identifies each rank's physical slice, not an in-process communicator identity.
+Rank coordinates are in communicator rank order. -/
 structure ChunkedLayout (N M ranks : ℕ) where
   globalShape : Fin N → ℕ
   extra : List ℕ
@@ -284,15 +274,13 @@ structure ChunkedLayout (N M ranks : ℕ) where
   decomp : Fin M → Fin N
   perm : Equiv.Perm (Fin N)
 
-/-- Given validated layouts and complete physical slices, successful chunked
-readback preserves rank-local order. It cannot redistribute the payload. -/
+/-- Given validated layouts and complete physical slices, successful chunked readback preserves
+rank-local order. It cannot redistribute the payload. -/
 def ChunkedPersistenceContract (writer reader : ChunkedLayout N M ranks)
     (src dst : Fin ranks → List α) : Prop :=
   writer = reader ∧ ∀ r, dst r = src r
 
-/-- The scanner reconstructs the header using the reader's communicator.
-Grid or rank-map disagreement invalidates that reconstruction. A different
-requested layout is a later agreement error, before payload publication. -/
+/-- The scanner reconstructs the header using the reader's communicator. -/
 def ChunkedReadContract (writer reader : ChunkedLayout N M ranks) (headerValid : Bool)
     (src dst : Fin ranks → List α) (error : Option Failure) : Prop := by
   classical
@@ -304,9 +292,7 @@ def ChunkedReadContract (writer reader : ChunkedLayout N M ranks) (headerValid :
 inductive ByteOrder where
   | little | big
 
-/-- A caller-supplied component decoder consumes canonical little-endian bytes.
-For a complex number the two components keep their order. Neither a prefix
-nor a suffix participates in decoding. `order` is the resolved byte order. -/
+/-- A caller-supplied component decoder consumes canonical little-endian bytes. -/
 def RawReadContract (dims : List ℕ) (offset : ℕ) (order : ByteOrder)
     (components width : ℕ) (decodeLE : (Fin components → Fin width → UInt8) → α)
     (file : List UInt8) (read : Extra dims → α) : Prop :=
@@ -354,8 +340,8 @@ def Access.boundary : Access → Boundary
   | .single => .fileOpen
   | .session => .memberAccess
 
-/-- Agreement after successful descriptor construction, size checks and
-allocation. `descriptor` includes all primary fields for this operation. -/
+/-- Agreement after successful descriptor construction, size checks and allocation. `descriptor`
+includes all primary fields for this operation. -/
 def Agrees (values : Fin ranks → α) : Prop :=
   Collectives.CollectiveAgree Finset.univ values true
 
@@ -396,8 +382,8 @@ def PrimaryDescriptorInput.localError (input : PrimaryDescriptorInput α) : Opti
   else if PublicPerRankDescriptorMax < input.byteLen then some .sizeLimit
   else none
 
-/-- The variable words in the fixed five-word agreement header. The namespace
-and format-version words are constants; invalid local descriptors report length zero. -/
+/-- The variable words in the fixed five-word agreement header. The namespace and format-version
+words are constants; invalid local descriptors report length zero. -/
 def PrimaryDescriptorInput.header (input : PrimaryDescriptorInput α) : ℕ × ℕ × Bool :=
   (input.operation, if input.localError.isSome then 0 else input.byteLen, input.localError.isNone)
 
@@ -537,8 +523,8 @@ def OptionsControlAgreementContract (input : Fin ranks → OptionsControlInput �
     (result : Fin ranks → PreAgreementGate) : Prop :=
   ∀ r, result r = optionsControlGate input r
 
-/-- Raw path gate for MPI v1, parallel HDF5 and named MPI path catalogs.
-Chunked MPI and session-handle catalogs use different entry checks. -/
+/-- Raw path gate for MPI v1, parallel HDF5 and named MPI path catalogs. Chunked MPI and
+session-handle catalogs use different entry checks. -/
 structure CatalogPathInput where
   operation : ℕ
   pathBytes : Option (List UInt8)
@@ -619,9 +605,7 @@ def CatalogPathAgreementContract (input : Fin ranks → CatalogPathInput)
     (result : Fin ranks → PreAgreementGate) : Prop :=
   ∀ r, result r = catalogPathGate input r
 
-/-- MPI and parallel HDF5 flat names share byte-length and content checks.
-This gate assumes valid names. The HDF5 session group-path check maps any
-disagreement to a precondition error instead. -/
+/-- MPI and parallel HDF5 flat names share byte-length and content checks. -/
 inductive SecondaryKey where
   | flatName (access : Access)
   | hdf5Group
@@ -637,8 +621,8 @@ def KeyAgreement (kind : SecondaryKey) (key : Fin ranks → List UInt8)
   (¬ lengthMismatch → ¬ Agrees key → ∀ r,
     result r = .rejectBefore access.boundary .collectivePrecondition)
 
-/-- Only MPI payload transfers have this gate. Neither HDF5 nor metadata-only
-catalog operations have a constructor. A session checks each record separately. -/
+/-- Only MPI payload transfers have this gate. Neither HDF5 nor metadata-only catalog operations
+have a constructor. A session checks each record separately. -/
 inductive MpiPayload where
   | single (bytes : ℕ)
   | named (bytes : ℕ)
@@ -662,8 +646,8 @@ def PublicMpiByteLimit : ℕ := 2 ^ 31 - 1
 def PublicPayloadByteLimit (payload : Fin ranks → MpiPayload) (result : Fin ranks → Gate) :=
   PayloadByteLimitContract PublicMpiByteLimit payload result
 
-/-- The metadata gate uses both the all-success and any-success decisions.
-An absent local error on an all-failure path falls back to `MetadataMismatch`. -/
+/-- The metadata gate uses both the all-success and any-success decisions. An absent local error
+on an all-failure path falls back to `MetadataMismatch`. -/
 def MixedHdf5MetadataContract (mismatch : α) (ok : Fin ranks → Bool)
     (localError result : Fin ranks → Option α) : Prop :=
   ((∀ r, ok r = true) → ∀ r, result r = none) ∧

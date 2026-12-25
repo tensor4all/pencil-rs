@@ -6,8 +6,8 @@ import PencilSpec.Algorithm.Transpose
 import PencilSpec.Algorithm.TransposeDistributed
 import PencilSpec.Algorithm.Preflight
 
-/-! The logical file order is independent of both the process grid and each
-rank's memory permutation. Arithmetic is exact except at explicit size gates. -/
+/-! The logical file order is independent of both the process grid and each rank's memory
+permutation. -/
 namespace PencilSpec.Algorithm.IoFormat
 
 open PencilSpec.Spec.Distribution PencilSpec.Spec.ArrayOps PencilSpec.Spec.IoPersistence
@@ -114,8 +114,8 @@ abbrev Bytes := List UInt8
 def CodecValid (width : ℕ) (encode : α → Bytes) (decode : Bytes → α) : Prop :=
   ∀ x, (encode x).length = width ∧ decode (encode x) = x
 
-/-- The logical extents and permutation determine the physical shape by
-construction. The extra indices always follow the spatial ones. -/
+/-- The logical extents and permutation determine the physical shape by construction. The extra
+indices always follow the spatial ones. -/
 structure PhysicalDecodePlan (N : ℕ) where
   spatial : Fin N → ℕ
   perm : Equiv.Perm (Fin N)
@@ -190,8 +190,8 @@ private theorem canonical_count (p : PhysicalDecodePlan N) (hc : 0 < cap) :
   · rename_i hz; rw [← eq, List.prod_eq_zero hz]; simp
   · rfl
 
-/-- Valid storage and representable products suffice for a pack of exactly
-`elements * width` bytes, including the empty payload. -/
+/-- Valid storage and representable products suffice for a pack of exactly `elements * width`
+bytes, including the empty payload. -/
 theorem packView_exists (p : PhysicalDecodePlan N) (src : ℕ → α)
     (codec : CodecValid width encode decode) (hc : 0 < cap) (fits : p.logical.prod ≤ cap)
     (payload : p.logical.prod * width ≤ cap) :
@@ -294,8 +294,8 @@ private theorem member_slot (p : PhysicalDecodePlan N) {x : Fin N → ℕ} {e : 
     List.append_assoc, colMajorOffset, mul_zero, add_zero] at h ⊢
   rw [h, Nat.add_comm, Nat.mul_comm]
 
-/-- `members` is the concatenation of equal-length physical slices in member
-order. Accessors are total, but the theorem only reads valid member slots. -/
+/-- `members` is the concatenation of equal-length physical slices in member order. Accessors are
+total, but the theorem only reads valid member slots. -/
 def collectionPack (members : ℕ → ℕ → α) (perMember flat : ℕ) :=
   members (flat / perMember) (flat % perMember)
 
@@ -403,8 +403,8 @@ theorem empty_still_checks_dimensions :
 section AcrossGrids
 variable {M : ℕ} (P : PencilDist N M) (perm : Equiv.Perm (Fin N)) (extra : List ℕ)
 
-/-- Use the actual interval for each decomposed axis, without assuming the
-floor partition rule. This also covers the singleton serial distribution. -/
+/-- Use the actual interval for each decomposed axis, without assuming the floor partition rule.
+This also covers the singleton serial distribution. -/
 noncomputable def rankLayout (c : Fin M → ℕ) : Transpose.Layout N := by
   classical
   exact ⟨fun a => if h : ∃ t, P.decomp t = a then (P.axisPart h.choose).lo (c h.choose) else 0,
@@ -433,8 +433,8 @@ noncomputable def readPhysical (src : (Fin M → ℕ) → ℕ → α) (c : Fin M
     (g : Fin N → ℕ) (e : Fin extra.prod) : α :=
   src c ((localPlan P perm extra c).slot (relative P perm c g) ((extraEquiv extra).symm e).val)
 
-/-- A mathematical file image. Select the unique owner of the decoded global
-coordinate and fetch its physical value. No C integer bound enters this step. -/
+/-- A mathematical file image. Select the unique owner of the decoded global coordinate and fetch
+its physical value. No C integer bound enters this step. -/
 noncomputable def wireValue (src : (Fin M → ℕ) → ℕ → α) (flat : ℕ) : α := by
   classical
   let coords := setIndicesColMajor (List.ofFn P.globalShape ++ extra) flat
@@ -513,8 +513,8 @@ private theorem wireByte_at (src : (Fin M → ℕ) → ℕ → α) (codec : Code
     List.getElem?_eq_getElem (by rw [(codec _).1]; exact hb)]
   rfl
 
-/-- A successful writer's staged byte is precisely the byte selected by the
-subarray view. This connects the mathematical file image to actual packing. -/
+/-- A successful writer's staged byte is precisely the byte selected by the subarray view. This
+connects the mathematical file image to actual packing. -/
 theorem mpi_write_placement (src : (Fin M → ℕ) → ℕ → α) (codec : CodecValid width encode decode)
     (hc : 0 < cap) {c g} (own : P.Owns c g) {e : List ℕ} (he : ValidExtra extra e)
     {bytes len} (packed : packView (localPlan P perm extra c) encode (src c) len width cap = some bytes)
@@ -529,8 +529,8 @@ theorem mpi_write_placement (src : (Fin M → ℕ) → ℕ → α) (codec : Code
 
 end AcrossGrids
 
-/-- Successful bit-preserving transfer through the common byte image. No
-nonempty rank, fixed grid, fixed permutation or native size bound is needed. -/
+/-- Successful bit-preserving transfer through the common byte image. No nonempty rank, fixed
+grid, fixed permutation or native size bound is needed. -/
 theorem mpiIo_roundTrip_refines_spec (PW : PencilDist N Mw) (PR : PencilDist N Mr)
     (shape : PW.globalShape = PR.globalShape) (permW permR : Equiv.Perm (Fin N)) (extra : List ℕ)
     (src : (Fin Mw → ℕ) → ℕ → α) (codec : CodecValid width encode decode) :
@@ -675,9 +675,8 @@ theorem metadataGateImpl_refines_spec (mismatch : α) (ok : Fin ranks → Bool)
 
 /-! ## Collection preflight and publication -/
 
-/-- `compatible r i` is the local comparison with member zero, including the
-communicator, layout, extra dimensions and slice length. Use `count` as the
-sentinel above every valid index instead of the wire's maximum integer. -/
+/-- `compatible r i` is the local comparison with member zero, including the communicator, layout,
+extra dimensions and slice length. -/
 def firstBad (compatible : Fin count → Bool) : ℕ :=
   ((List.finRange count).findIdx? (fun i => !(compatible i))).getD count
 
@@ -737,8 +736,8 @@ inductive IoStep where
   | staging | validation | cleanup | publish
   deriving DecidableEq
 
-/-- Agreed gate results. `optionsOk = true` also covers a call with no
-explicit controls. The payload width and member count are shared by ranks. -/
+/-- Agreed gate results. `optionsOk = true` also covers a call with no explicit controls. The
+payload width and member count are shared by ranks. -/
 structure Checks (ranks count : ℕ) where
   headerOk : Bool
   nameOk : Bool
@@ -762,9 +761,7 @@ theorem bytesOk_iff : c.bytesOk = true ↔
     ∀ r, (c.payload r).localBytes ≤ PublicMpiByteLimit := by
   simp [bytesOk, collectiveValid_iff, payload, MpiPayload.localBytes, mul_comm, mul_left_comm]
 
-/-- Terminal phase and whether staging was attempted. The HDF5 anonymous
-wrappers check explicit backend options after staging. The named wrappers
-check name and controls before combining members. -/
+/-- Terminal phase and whether staging was attempted. -/
 def run (path : Path) : IoStep × Bool :=
   if !c.headerOk then (.header, false)
   else if count = 0 then (.empty, false)

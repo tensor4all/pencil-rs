@@ -25,29 +25,23 @@ Requires Rust 1.96 or newer. Native dependencies depend on the selected features
 pencil-io = { version = "0.1.0", default-features = false, features = ["hdf5"] }
 ```
 
-Install serial HDF5 1.12.1 or newer (for example, the Debian/Ubuntu
-`libhdf5-dev` package if it provides that version). Discovery uses `pkg-config`
-or `HDF5_DIR`. Serial file handles disable HDF5 file locking through a per-file
-FAPL, but same-file access still requires external serialization.
-`HDF5_USE_FILE_LOCKING` can override that FAPL setting; this library does not
-modify the environment variable. Cargo features are additive: enabling `mpi` or
-`parallel-hdf5` brings in MPI APIs, but `system` is required to select the
-supported backend.
+Install serial HDF5 1.12.1 or newer (discoverable via `pkg-config` or
+`HDF5_DIR`). Serial file handles disable HDF5 file locking via a per-file FAPL,
+though `HDF5_USE_FILE_LOCKING` can override it and same-file access still
+requires external serialization. Cargo features are additive, so enabling `mpi`
+or `parallel-hdf5` requires `system` to select the supported MPI backend.
 
-Both serial functions take `(path, global_shape: &[usize], extra_shape: &[usize],
-buffer)` and return `Result<(), IoError>`; the buffer is `&[T]` for writing and
-`&mut [T]` for reading, with `T: IoElement`. Supply the complete buffer in
-logical column-major `[spatial..., extra...]` order with the first axis fastest.
-For example, two `[2, 3]` arrays:
+`write_hdf5_serial` (`&[T]`, exclusive create without overwrite or rollback) and
+`read_hdf5_serial` (`&mut [T]`, destination preserved on error) take `(path,
+global_shape, extra_shape, buffer)` with `T: IoElement` in logical column-major
+`[spatial..., extra...]` order (first axis fastest):
 
 ```rust
 use pencil_io::{IoError, read_hdf5_serial, write_hdf5_serial};
 
 fn main() -> Result<(), IoError> {
-    let global_shape = [2, 3];
-    let extra_shape = [2];
+    let (global_shape, extra_shape) = ([2, 3], [2]);
     let values: Vec<f64> = (0..12).map(f64::from).collect();
-    // field.h5 must not already exist: writes never overwrite a file.
     write_hdf5_serial("field.h5", &global_shape, &extra_shape, &values)?;
     let mut destination = vec![0.0; values.len()];
     read_hdf5_serial("field.h5", &global_shape, &extra_shape, &mut destination)?;
@@ -56,24 +50,16 @@ fn main() -> Result<(), IoError> {
 }
 ```
 
-The single versioned dataset `/pencil_io_v4/data` uses the same format as the
-parallel HDF5 APIs, including metadata and the commit marker. On disk, the
-native HDF5 C-order dataspace reverses the logical `[spatial..., extra...]`
-axes once, so the payload stays logical column-major with the first axis
-fastest while the shape attributes stay logical; chunk extents requested through
-the parallel writer options are logical and are reversed once at the native
-boundary. Parallel named datasets live under `/pencil_io_named_v4`, the session
-tree uses `/pencil_io_tree_v4`, and a collection's member count is its final
-combined extra axis. Catalogs report logical global and extra shapes. Six
-scalar representations are supported: `i32`, `i64`, `f32`, `f64`, and
-`num_complex::Complex<f32>`/`Complex<f64>`. Their v4 on-disk type codes are
-fixed at 5, 7, 9, 10, 11, and 12; a file that stores one of the retired codes
-1, 2, 3, 4, 6, or 8 is reported as `IoError::UnsupportedScalar`. Complex values use
-little-endian `{r,i}` compound types. A returned read error preserves the entire
-destination. Writes exclusively create files; failed writes may leave a file
-behind, with no rollback or crash-recovery promise. The serial API is limited
-to this single-dataset format, not named datasets, collections, catalogs,
-sessions, or raw input.
+Single-dataset HDF5 files store `/pencil_io_v4/data` with metadata attributes
+and a commit marker (parallel named datasets use `/pencil_io_named_v4`, session
+trees use `/pencil_io_tree_v4`, and collections append the member count as the
+final extra axis). The HDF5 C-order dataspace and chunk options reverse logical
+`[spatial..., extra...]` axes once at the native boundary while shape attributes
+and catalogs stay logical. Supported scalars `i32`, `i64`, `f32`, `f64`, and
+little-endian `{r,i}` `num_complex::Complex<f32>`/`Complex<f64>` use v4 codes
+`5, 7, 9, 10, 11, 12` (retired codes `1, 2, 3, 4, 6, 8` return
+`IoError::UnsupportedScalar`). Serial mode excludes named datasets,
+collections, catalogs, sessions, and raw reads.
 
 ```bash
 cargo test -p pencil-io --no-default-features --features hdf5 --locked
@@ -83,57 +69,44 @@ cargo doc -p pencil-io --no-default-features --features hdf5 --no-deps --locked
 
 ## Collective I/O (`mpi` / `parallel-hdf5`)
 
-Every participating rank must enter collective open/read/write/close operations
-in the same order with descriptors that agree on the global and extra shapes,
-element type, process grid, ordered decomposition axes, memory permutation, and
-path. Rank-to-rank agreement allows one 64 KiB descriptor per rank and 64 MiB
-in total across all ranks, including 8 bytes per decomposition axis. Coordinate
-local failures before
-the next collective. **Call persistent `session.close()` collectively before
-MPI finalization.** Dropping an open session is fail-stop, not an implicit
-rank-local close. Drop other MPI-owned objects before finalization as well.
+Participating ranks must issue collective open, read, write, and close calls in
+the same order with matching global and extra shapes, scalar type, process
+grid, ordered decomposition axes, memory permutation, and path (within the
+64 KiB per-rank and 64 MiB total descriptor bounds). Coordinate local failures
+before the next collective, drop MPI-owned values before `MPI_Finalize`, and
+**call `session.close()` collectively before `MPI_Finalize`** (dropping an open
+session is fail-stop).
 
-MPI local payloads are limited to 2147483647 bytes/rank, checked as
-`local_elements * scalar_width` (for `f64`, up to 268435455 elements). Every
-rank returns the same underlying `IoError::SizeLimit` with
-`what == "MPI local byte count"` (wrapped by the API's error type) before
-packing or staging when any rank exceeds it. Collections apply the limit
-to their combined payload and sessions to each record; this is not a whole-file
-or container cap. Existing dimension, start and offset representation limits
-remain. Normal successful paths still pack the full local payload and allocate
-byte or typed staging. HDF5 and metadata-only catalogs are not subject to this
-MPI limit. See the API documentation for each wrapper error type.
-Consult the API documentation for file formats and per-operation guarantees.
-The named container and persistent-session APIs use the v4 `PIONAM04` /
-`PIOREC04` framing, and rank-contiguous files use the v4 `PNCHUNK4` framing.
-Named payloads follow the logical `[spatial..., extra...]` column-major order;
-rank-contiguous files store each rank's physical slice order.
+MPI local payloads cap at `2147483647` bytes per rank (`local_elements *
+scalar_width`, up to `268435455` `f64` elements). Exceeding the cap returns
+`IoError::SizeLimit { what: "MPI local byte count" }` (wrapped per API) on all
+ranks before packing or staging. Collections check combined local payloads and
+sessions check each record (not whole files or containers), while successful
+calls still pack and stage full local payloads and HDF5 or metadata-only
+catalogs have no MPI local byte cap. Named containers and sessions use v4
+`PIONAM04`/`PIOREC04` framing in logical `[spatial..., extra...]` order,
+whereas rank-contiguous `PNCHUNK4` files store physical rank slices.
 
-Open MPI 4.1.6 can lose collective-write payloads; update to 4.1.7 or later
-(5.0.6 or later also works) or launch with
-`mpiexec --mca fs_ufs_lock_algorithm 3`. That lock algorithm setting targets
-local filesystems; on NFS, prefer updating. See
+Open MPI 4.1.6 can lose collective writes. Update to 4.1.7+ or 5.0.6+, or run
+local-filesystem jobs with `mpiexec --mca fs_ufs_lock_algorithm 3` (prefer
+updating on NFS). See
 [the known-issue notes](https://github.com/tensor4all/pencil-rs#open-mpi-416-collective-write-data-loss).
 
 ## Compatibility notes
 
-The #161-#204 refactors keep the public function signatures and types, but
-change these error and acceptance outcomes:
+The #161..#204 refactors keep public signatures while changing four outcomes:
 
-- A named v1 file whose size differs between ranks returns
+- Named v1 file-size mismatches across ranks return
   `NamedIoError::Io(IoError::InvalidFile { reason: "file size differs between ranks" })`
   instead of `CollectiveDescriptorMismatch`, matching `read_mpi` (#187).
-- A native `MPI_File_set_view` failure in named, raw, and session reads preserves
-  `IoError::Mpi { operation: "MPI_File_set_view", code }` instead of collapsing
-  to `CollectivePrecondition`; payload-read failures remain
-  `CollectivePrecondition` (#164).
-- A mixed HDF5 metadata decision returns `MetadataMismatch` on every rank rather
-  than `CollectivePrecondition` on the ranks whose local check passed. When
-  every rank fails its own metadata check, each rank keeps its local error
-  (for example `IncompleteFile`) (#180).
-- `element_count` is zero-first: an empty array with a zero extent is accepted
-  even when earlier extents would overflow; a nonzero shape that overflows is
-  still rejected with `SizeLimit` (#193).
+- `MPI_File_set_view` failures in named, raw, and session reads preserve
+  `IoError::Mpi { operation: "MPI_File_set_view", code }` while payload-read
+  failures stay `CollectivePrecondition` (#164).
+- Mixed HDF5 metadata verdicts return `MetadataMismatch` on all ranks rather
+  than `CollectivePrecondition` on passing ranks, while unanimous failures keep
+  each rank's local error (#180).
+- `element_count` checks zeros first, accepting zero-extent arrays after
+  overflowing prefixes while rejecting nonzero overflows with `SizeLimit` (#193).
 
 No Julia, FFTW, or GPU is required. If transforms are also needed, use
 `tenferro-fft` directly for local real-to-real transforms and `pencil-fft` for

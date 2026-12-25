@@ -1,11 +1,9 @@
 import PencilSpec.Spec.DistributedFft
 import PencilSpec.Algorithm.Preflight
 
-/-! The concrete single-run transaction and collection protocol of
-`crates/pencil-fft` (`distributed.rs`, `distributed/collections.rs`,
-`distributed/unified.rs` and `unified/{collections, same_type, real}.rs`).
-Every collective is lock-step: one step advances all ranks, and rank-local
-results are functions of rank-indexed faults fixed when an invocation begins. -/
+/-! The concrete single-run transaction and collection protocol of `crates/pencil-fft`
+(`distributed.rs`, `distributed/collections.rs`, `distributed/unified.rs` and
+`unified/{collections, same_type, real}.rs`). -/
 namespace PencilSpec.Algorithm.FftCollectionProtocol.Model
 
 open Finset
@@ -31,8 +29,8 @@ theorem operationWord_injective {a b : BitVec 32} {t t' o o' : Bool}
   exact ⟨by rw [← low a t o, ← low b t' o', h], by rw [← timing a t o, ← timing b t' o', h],
     by rw [← overlap a t o, ← overlap b t' o', h]⟩
 
-/-- `RunDirection::operation` and `collection_operation` (`unified.rs:332-349`) with the
-words of `unified.rs:35-45`. Collection words lie above every single-call word. -/
+/-- `RunDirection::operation` and `collection_operation` (`unified.rs:332-349`) with the words of
+`unified.rs:35-45`. Collection words lie above every single-call word. -/
 def opcode (collection inPlace : Bool) : ApiDir → BitVec 32
   | .forward => if collection then (if inPlace then 148 else 146) else (if inPlace then 143 else 140)
   | .inverse => if collection then (if inPlace then 149 else 147) else (if inPlace then 145 else 142)
@@ -70,8 +68,8 @@ def methodWord : Method → ℕ
   | .allToAllv => 0
   | .pointToPoint => 1
 
-/-- The inputs of `build_descriptor` (`unified.rs:857-924`), already converted to
-`u64` words. `shape` has `N` words, `grid` `M`, `axes` `N` and `backend` three. -/
+/-- The inputs of `build_descriptor` (`unified.rs:857-924`), already converted to `u64` words.
+`shape` has `N` words, `grid` `M`, `axes` `N` and `backend` three. -/
 structure DescriptorFields where
   shape : List ℕ
   grid : List ℕ
@@ -87,8 +85,8 @@ structure DescriptorFields where
   backend : List ℕ
   tag : ℕ
 
-/-- The descriptor in push order. The method word sits at `2N + M + e + 7`, where
-`e` is the extra-rank word the descriptor itself carries. -/
+/-- The descriptor in push order. The method word sits at `2N + M + e + 7`, where `e` is the
+extra-rank word the descriptor itself carries. -/
 def DescriptorFields.words (d : DescriptorFields) : List ℕ :=
   d.shape ++ (d.grid ++ (d.extra.length :: (d.extra ++ (d.scalarWidth :: (d.axes ++
     (d.values.1 :: d.values.2 :: d.realAxis :: d.realLen :: d.norm :: methodWord d.method ::
@@ -110,8 +108,8 @@ theorem descriptor_fixes_transposeMethod {d e : DescriptorFields}
 
 /-! ## Collection entry -/
 
-/-- `distributed.rs::agree_header`: one MAX over `[header, !header]`,
-then every maximum must equal the complement of the complemented maximum. -/
+/-- `distributed.rs::agree_header`: one MAX over `[header, !header]`, then every maximum must
+equal the complement of the complemented maximum. -/
 def Agreed [NeZero n] (w : Fin n → Fin 5 → ℕ) : Prop :=
   ∀ i, univ.sup' univ_nonempty (fun r => w r i) =
     complement 64 (univ.sup' univ_nonempty fun r => complement 64 (w r i))
@@ -131,11 +129,7 @@ theorem agreed_iff [NeZero n] (w : Fin n → Fin 5 → ℕ) (bound : ∀ r i, w 
   · intro h i
     exact (bridge.2 (fun r _ s _ => (h r).trans (h s).symm) i).symm
 
-/-- One rank's call. `collection = false` is a single call arriving at the same
-10-word MAX with its plan header. Execution descriptor agreement
-(`distributed.rs::agree_execution_descriptor_ref` and
-`distributed.rs::agree_execution_descriptor_and_preflight`) uses stack-allocated
-64-word complemented-MAX chunks and never allocates on the execution path. -/
+/-- One rank's call. -/
 structure RankCall where
   collection : Bool
   dir : ApiDir
@@ -214,8 +208,8 @@ theorem headerWords_of_header {a b : RankCall} (ha : a.collection = true)
 
 end RankCall
 
-/-- Equal collection headers fix every count and the family, and a mixed single
-and collection call never agrees. -/
+/-- Equal collection headers fix every count and the family, and a mixed single and collection
+call never agrees. -/
 theorem collectionHeader_fixes_counts {a b : RankCall} (ha : a.collection = true)
     (ba : a.Bounded) (bb : b.Bounded) (h : a.headerWords = b.headerWords) :
     a.opWord = b.opWord ∧ b.collection = true ∧ a.sources = b.sources ∧
@@ -228,10 +222,8 @@ theorem collectionHeader_fixes_counts {a b : RankCall} (ha : a.collection = true
   exact ⟨op, hb, countWord_inj ba.1 bb.1 (word 2), countWord_inj ba.2.1 bb.2.1 (word 3),
     BitVec.eq_of_toNat_eq (word 4)⟩
 
-/-- `distributed.rs::agree_descriptor_chunks` compares descriptor
-words in stack-allocated 64-word complemented-MAX chunks. Through
-`Preflight.pairedChunks_eq`, all chunks agree iff every rank holds the same
-descriptor words. -/
+/-- `distributed.rs::agree_descriptor_chunks` compares descriptor words in stack-allocated 64-word
+complemented-MAX chunks. -/
 def DescriptorAgrees [NeZero n] (calls : Fin n → RankCall) : Prop :=
   ∀ s, (calls s).desc.words = (calls 0).desc.words
 
@@ -261,9 +253,8 @@ private theorem sup_indicator_eq_zero_iff [NeZero n] (p : Fin n → Bool) :
       cases hpq : p q <;> simp [indicator, hpq] at hle ⊢,
     fun hall => Nat.le_zero.mp (Finset.sup'_le _ _ fun q _ => by simp [indicator, hall q])⟩
 
-/-- Bridge between `DescriptorAgrees` and `agree_descriptor_chunks`
-(`Preflight.pairedChunks` with chunk width 64) after `agree_plan_header` fixes
-the descriptor word length `len`. -/
+/-- Bridge between `DescriptorAgrees` and `agree_descriptor_chunks` (`Preflight.pairedChunks` with
+chunk width 64) after `agree_plan_header` fixes the descriptor word length `len`. -/
 theorem descriptorAgrees_iff_pairedChunks [NeZero n] (calls : Fin n → RankCall) (len : ℕ)
     (hlen : ∀ r, (calls r).desc.words.length = len)
     (bound : ∀ r (i : Fin len), (calls r).desc.words[i.val]'(by rw [hlen r]; exact i.isLt) < 2 ^ 64) :
@@ -272,15 +263,11 @@ theorem descriptorAgrees_iff_pairedChunks [NeZero n] (calls : Fin n → RankCall
       DescriptorAgrees calls :=
   (pairedChunks_iff_all_eq_zero _ bound).trans (word_eq_zero_iff_descriptorAgrees calls hlen)
 
-/-- Exact model of `distributed.rs::agree_execution_descriptor_and_preflight`
-for a non-empty descriptor of length `len > 0` after `agree_plan_header` passes:
-prefix chunks run `agree_descriptor_chunks`, `validate` and conditional `preflight`
-run locally, and the final tail chunk is fused with `wire[0] = u64::from(local.is_err())`
-into one stack-allocated MAX all-reduce.
-
-Precedence is preserved verbatim: prefix or tail descriptor mismatch returns
-`otherPreflight` ahead of `validate` (`unsupported`) and `preflight` (`localErr` /
-`otherPreflight`). -/
+/-- Exact model of `distributed.rs::agree_execution_descriptor_and_preflight` for a non-empty
+descriptor of length `len > 0` after `agree_plan_header` passes: prefix chunks run
+`agree_descriptor_chunks`, `validate` and conditional `preflight` run locally, and the final
+tail chunk is fused with `wire[0] = u64::from(local.is_err())` into one stack-allocated MAX
+all-reduce. -/
 def fusedDescriptorAndPreflight [NeZero n] {len : ℕ} (_hlen : 0 < len)
     (word : Fin n → Fin len → ℕ) (validateErr : Fin n → Option Error)
     (preflightErr : Fin n → Option Error) (r : Fin n) : Option Error :=
@@ -353,9 +340,9 @@ theorem fusedDescriptorAndPreflight_spec [NeZero n] {len : ℕ} (hlen : 0 < len)
       · rw [ite_eq_left (mt hflag.mp hp), ite_eq_right hp]; simp
   · rw [ite_eq_left (mt hdescIff.mp hdesc), ite_eq_left hdesc]
 
-/-- One-line mutation of `fusedDescriptorAndPreflight` that omits the chunked
-descriptor-word comparison (`prefixOk ∧ tailOk`) and proceeds directly to
-`validateErr` and the fused preflight flag. -/
+/-- One-line mutation of `fusedDescriptorAndPreflight` that omits the chunked descriptor-word
+comparison (`prefixOk ∧ tailOk`) and proceeds directly to `validateErr` and the fused
+preflight flag. -/
 def fusedDescriptorAndPreflightNoDescCheck [NeZero n] {len : ℕ} (_hlen : 0 < len)
     (_word : Fin n → Fin len → ℕ) (validateErr : Fin n → Option Error)
     (preflightErr : Fin n → Option Error) (r : Fin n) : Option Error :=
@@ -367,8 +354,7 @@ def fusedDescriptorAndPreflightNoDescCheck [NeZero n] {len : ℕ} (_hlen : 0 < l
   | none => if reducedFlag ≠ 0 then some ((localErr r).getD .otherPreflight) else none
 
 /-- `begin` then `begin_collection`'s `run.validate` (`collections.rs:72-108`,
-`unified/collections.rs:41-59`), as seen by rank `r`. `agree_execution_descriptor_ref`
-uses stack-allocated 64-word complemented-MAX chunks and never allocates. -/
+`unified/collections.rs:41-59`), as seen by rank `r`. -/
 def entryAt [NeZero n] (calls : Fin n → RankCall) (r : Fin n) : Option CollectionError :=
   let c := calls r
   if ¬ Agreed fun s => (calls s).headerWords then some .headerMismatch
@@ -379,16 +365,15 @@ def entryAt [NeZero n] (calls : Fin n → RankCall) (r : Fin n) : Option Collect
   else if overlapUnsupported c.inPlace c.overlap c.desc.method then some (.member 0 .unsupported)
   else none
 
-/-- The descriptor outcome `entryError` reads: the second header then the
-chunked descriptor words, in `distributed.rs::agree_execution_descriptor_ref`'s
-order. Execution-path agreement never allocates. -/
+/-- The descriptor outcome `entryError` reads: the second header then the chunked descriptor
+words, in `distributed.rs::agree_execution_descriptor_ref`'s order. -/
 def specDescriptor [NeZero n] (calls : Fin n → RankCall) : Descriptor :=
   if ¬ Agreed fun s => (calls s).planWords then .mismatch
   else if ¬ DescriptorAgrees calls then .mismatch
   else .agreed
 
-/-- The standalone `distributed.rs::agree_execution_descriptor_and_preflight`
-descriptor-entry check. -/
+/-- The standalone `distributed.rs::agree_execution_descriptor_and_preflight` descriptor-entry
+check. -/
 def standaloneEntryAt [NeZero n] (calls : Fin n → RankCall) : Option Error :=
   if (calls 0).collection then some .otherPreflight
   else if ¬ Agreed fun r => (calls r).planWords then some .otherPreflight
@@ -459,9 +444,9 @@ theorem standaloneEntryAt_fixes_run [NeZero n] (calls : Fin n → RankCall) (pla
   simp [RankCall.run, flags.2.1, flags.2.2.1, flags.2.2.2.2,
     descriptor_fixes_transposeMethod hshape hgrid (by rw [wellFormed r, wellFormed 0, hshape]) (hdesc r)]
 
-/-- After both headers and the descriptor agree, the inputs of `run.validate` agree:
-`in_place` through the operation word, `overlap` through its flag bit, and the
-transport method through the descriptor. -/
+/-- After both headers and the descriptor agree, the inputs of `run.validate` agree: `in_place`
+through the operation word, `overlap` through its flag bit, and the transport method through
+the descriptor. -/
 theorem validate_inputs_agree [NeZero n] {calls : Fin n → RankCall}
     (coll : (calls 0).collection = true) (bounded : ∀ r, (calls r).Bounded)
     (wf : ∀ r, (calls r).WellFormed) (header : Agreed fun s => (calls s).headerWords)
@@ -476,8 +461,8 @@ theorem validate_inputs_agree [NeZero n] {calls : Fin n → RankCall}
   exact ⟨flags.2.1.symm, flags.2.2.2.2.symm,
     descriptor_fixes_transposeMethod shape grid (by rw [wf r, wf 0, shape]) (descriptor r)⟩
 
-/-- Every rank's entry result is the specification's `entryError` of the agreed
-collection: the Rust order and variants, read through the header bridge. -/
+/-- Every rank's entry result is the specification's `entryError` of the agreed collection: the
+Rust order and variants, read through the header bridge. -/
 theorem entryAt_eq_entryError [NeZero n] {calls : Fin n → RankCall}
     (coll : (calls 0).collection = true) (bounded : ∀ r, (calls r).Bounded)
     (wf : ∀ r, (calls r).WellFormed) (plan : ℕ) (r : Fin n) :
@@ -506,25 +491,15 @@ theorem entryAt_eq_entryError [NeZero n] {calls : Fin n → RankCall}
       exact h (bridge.2 fun s => (RankCall.headerWords_of_header coll (all s).symm).symm)
     simp [entryAt, entryError, h, mixed]
 
-/-! ## One single run
+/-! ## One single run -/
 
-`unified.rs::begin_run` agrees the descriptor, validates the run
-options and agrees the local preflight. The route then walks its gates in lock
-step. A local stage error is deferred (`unified.rs::StageOutcome`):
-the failing rank skips its later local stages but still joins every transition.
-A transition error is agreed by the transport and returns at once, ahead of any
-deferred stage error. -/
-
-/-- The buffer an overlapped transition writes in place: the complex
-`ws.intermediate` or the real `ws.staging.intermediate` of R2C/C2R plans. -/
+/-- The buffer an overlapped transition writes in place: the complex `ws.intermediate` or the real
+`ws.staging.intermediate` of R2C/C2R plans. -/
 inductive Site where
   | intermediate | staging
   deriving DecidableEq
 
-/-- The plan identity, both intermediates and opaque scratch contents. `none` is
-an absent buffer: an in-place-only workspace has no `intermediate`
-(`same_type.rs:97-128`) and only a staged real plan has `staging`
-(`real.rs:719-755`). `some false` is a buffer whose layout guard was dropped. -/
+/-- The plan identity, both intermediates and opaque scratch contents. -/
 structure Ws where
   owner : ℕ
   intermediate : Option Bool
@@ -566,26 +541,18 @@ structure Faults (n : ℕ) (α : Type) where
   /-- The arbitrary contents a failed run leaves in a written destination. -/
   leftover : Fin n → α
 
-/-- A local stage, which may go through `write_stage_and_commit_layout` and may
-write the caller's destination; a collective transition (with `output = true`
-when a succeeding `run_transition_into` writes directly into `dst`); or the C2R
-check. -/
+/-- A local stage, which may go through `write_stage_and_commit_layout` and may write the caller's
+destination; a collective transition (with `output = true` when a succeeding
+`run_transition_into` writes directly into `dst`); or the C2R check. -/
 inductive Gate where
   | stage (commit output : Bool)
   | transition (output : Bool := false)
   | check
   deriving DecidableEq
 
-/-- The first stage writes the intermediate and commits its layout; each
-transition is followed by an in-place stage; C2R checks the spectrum before its
-boundary stage (and any staged real tail) writes `dst` (`real.rs:425-525`).
-For same-type and R2C runs with `transitions > 0`, `directFinal` is supplied by
-the concrete route (`Job.directFinal`): `true` when the actual final transition
-runs via `run_transition_into` (any non-overlapped-P2P final transition,
-including `Identity`/`Local`/`AllToAllv`/non-overlapped `PointToPoint`, or a
-reverse non-`Identity` `initial_transition.backward`, `same_type.rs:605-617,
-693-726`, `real.rs:367-382, 663-692`), and `false` when it writes to
-`intermediate` instead. -/
+/-- The first stage writes the intermediate and commits its layout; each transition is followed by
+an in-place stage; C2R checks the spectrum before its boundary stage (and any staged real
+tail) writes `dst` (`real.rs:425-525`). -/
 def route (kind : Execution) (transitions : ℕ) (directFinal : Bool := false) : List Gate :=
   match kind with
   | .complexToReal _ =>
@@ -600,9 +567,7 @@ def route (kind : Execution) (transitions : ℕ) (directFinal : Bool := false) :
             ((List.replicate t [Gate.transition false, .stage false false]).flatten ++
               [Gate.transition directFinal, .stage false false, .stage false true])
 
-/-- The per-rank state the walk accumulates. `layout` is the gate whose layout the
-intermediate has active; `none` is the layout an earlier call left, never one this
-route commits. -/
+/-- The per-rank state the walk accumulates. -/
 structure Acc (n : ℕ) where
   firstError : Fin n → Option ℕ
   layout : Fin n → Option ℕ
@@ -621,8 +586,8 @@ def peerCode : ℕ := 0
 
 def codes (a : Acc n) (r : Fin n) : ℕ := (a.firstError r).getD peerCode
 
-/-- `unified.rs::StageOutcome::stage` skips a stage after the first error. A stage
-that runs commits its layout even when it fails. -/
+/-- `unified.rs::StageOutcome::stage` skips a stage after the first error. A stage that runs
+commits its layout even when it fails. -/
 def stage (a : Acc n) (f : Faults n α) (p : ℕ) (commit output : Bool) : Acc n where
   firstError r := match a.firstError r with
     | some e => some e
@@ -645,8 +610,8 @@ def Faults.panicAt (f : Faults n α) (overlapped : Bool) (p : ℕ) : Option (Fin
   | some (o, q, site) => if overlapped && q == p then some (o, site) else none
   | none => none
 
-/-- `rejected` is the agreed spectrum verdict of a C2R run. The closing
-agreement (`StageOutcome::agree`) runs at the C2R check and at the end. -/
+/-- `rejected` is the agreed spectrum verdict of a C2R run. The closing agreement
+(`StageOutcome::agree`) runs at the C2R check and at the end. -/
 def walk (f : Faults n α) (overlapped rejected : Bool) : ℕ → List Gate → Acc n → Halt n
   | _, [], a => if a.failed then .failed a.codes a.written else .success
   | p, .stage c o :: gs, a => walk f overlapped rejected (p + 1) gs (a.stage f p c o)
@@ -666,13 +631,7 @@ def walk (f : Faults n α) (overlapped rejected : Bool) : ℕ → List Gate → 
     else if rejected then .invalidSpectrum
     else walk f overlapped rejected (p + 1) gs a
 
-/-- One invocation. `structural` is a rank's layout, extent or buffer-length
-preflight failure, which the specification reports as `otherPreflight`.
-`descriptorAgreed` is whether `begin_run`'s plan-header and chunked
-complemented-MAX descriptor comparison matched across every rank.
-`directFinal` is a route-level property of the concrete plan (not inferred from
-`Run.method` alone): `true` when an out-of-place non-C2R plan runs its final
-transition directly into `dst` via `run_transition_into`. -/
+/-- One invocation. -/
 structure Job (n : ℕ) (α : Type) where
   run : Run
   kind : Execution
@@ -711,9 +670,7 @@ def failedMember (run : Run) (x : Member α) (leftover : α) (written : Bool) : 
 
 namespace Job
 
-/-- The local preflight. The out-of-place preflight reads the active layout of
-both intermediates last (`unified.rs::preflight_out_of_place`,
-`real.rs::preflight_real`). -/
+/-- The local preflight. -/
 def pre (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) (r : Fin n) : Option Error :=
   match resourceError j.run (j.kind == .sameType) (x r) (ws r).abs (j.structural r) with
   | some e => some e
@@ -721,8 +678,8 @@ def pre (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) (r : Fin n)
 
 def failedOutcome (j : Job n α) : RunOutcome := if j.run.inPlace then .ipExecErr else .oopStageErr
 
-/-- The in-place carrier commits only after the closing agreement
-(`same_type.rs:552-556`); C2R writes `dst` only after an accepted check. -/
+/-- The in-place carrier commits only after the closing agreement (`same_type.rs:552-556`); C2R
+writes `dst` only after an accepted check. -/
 def publish (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) : Halt n → Reply n α
   | .success => .done .success (fun _ => .localError Acc.peerCode)
       (fun r => Completed j.run (x r) (j.expected r)) ws
@@ -750,10 +707,7 @@ def halt (j : Job n α) : Halt n :=
 def static (j : Job n α) : Bool := j.run.inPlace && !(j.kind == .sameType)
 
 /-- `execute_into`, `execute_in_place` and `execute_real` (`same_type.rs:488-557`,
-`real.rs:715-740`). `begin_run` (`unified.rs:1607-1622`) fuses the final
-descriptor chunk with the preflight flag in `agree_execution_descriptor_and_preflight`,
-preserving precedence: descriptor mismatch wins over `run.validate`, which wins
-over local/peer preflight errors. -/
+`real.rs:715-740`). -/
 def invoke (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) : Reply n α :=
   if j.static = false ∧ j.descriptorAgreed = false then .rejected fun _ => .otherPreflight
   else if ∀ r, j.pre x ws r = none then
@@ -834,8 +788,8 @@ theorem walk_panic {p : ℕ} {gs : List Gate} {a : Acc n} {o : Fin n} {site : Si
       · split at h <;> [(split at h <;> [cases h; exact ih h]); cases h]
     · split at h <;> [cases h; (split at h <;> [cases h; exact ih h])]
 
-/-- Layouts stay equal on every rank when only the first stage commits, so a
-deferred stage error never makes a later transition's agreed preflight fail. -/
+/-- Layouts stay equal on every rank when only the first stage commits, so a deferred stage error
+never makes a later transition's agreed preflight fail. -/
 theorem walk_synced {p : ℕ} {gs : List Gate} {a : Acc n} (sync : a.synced = true)
     (later : ∀ c o, Gate.stage c o ∈ gs → c = false) (w : Fin n → Bool) :
     walk f ov rej p gs a ≠ .desync w := by
@@ -851,10 +805,9 @@ theorem walk_synced {p : ℕ} {gs : List Gate} {a : Acc n} (sync : a.synced = tr
       simp only [walk, sync, ite_true]; split <;> [simp; (split <;> [simp; exact ih (by simp [Acc.synced]) tail])]
     | check => simp only [walk]; split <;> [simp; (split <;> [simp; exact ih sync tail])]
 
-/-- `unified.rs::write_stage_and_commit_layout`: from any earlier
-layouts, a committing stage leaves every rank on that stage's layout, including
-a rank whose stage fails there, and every later transition still runs on agreed
-layouts. -/
+/-- `unified.rs::write_stage_and_commit_layout`: from any earlier layouts, a committing stage
+leaves every rank on that stage's layout, including a rank whose stage fails there, and every
+later transition still runs on agreed layouts. -/
 theorem stage_error_activates_layout {p : ℕ} {o : Bool} (a : Acc n)
     (clean : ∀ r, a.firstError r = none) {r : Fin n} {e : ℕ} (fault : f.stage r p = some e) :
     (a.stage f p true o).firstError r = some e ∧ (∀ s, (a.stage f p true o).layout s = some p) ∧
@@ -864,8 +817,8 @@ theorem stage_error_activates_layout {p : ℕ} {o : Bool} (a : Acc n)
   exact ⟨by simp [Acc.stage, clean, fault], layout,
     fun gs later w => walk_synced (by simp [Acc.synced, layout]) later w⟩
 
-/-- The start layout is none of the route's, so this fails unless the first stage
-commits on every rank, failing ones included. -/
+/-- The start layout is none of the route's, so this fails unless the first stage commits on every
+rank, failing ones included. -/
 theorem halt_synced (j : Job n α) (w : Fin n → Bool) : j.halt ≠ .desync w := by
   unfold Job.halt Job.route Model.route
   cases j.kind with
@@ -881,8 +834,8 @@ theorem halt_synced (j : Job n α) (w : Fin n → Bool) : j.halt ≠ .desync w :
       exact walk_synced (Acc.start_stage_synced j.faults)
         (fun _ _ => route_tail_stage_commit_false (by simp)) w
 
-/-- A recorded local error is reported: the call neither succeeds nor reaches the
-spectrum verdict. -/
+/-- A recorded local error is reported: the call neither succeeds nor reaches the spectrum
+verdict. -/
 theorem walk_failed {p : ℕ} {gs : List Gate} {a : Acc n} (failed : a.failed = true) :
     walk f ov rej p gs a ≠ .success ∧ walk f ov rej p gs a ≠ .invalidSpectrum := by
   induction gs generalizing p a with
@@ -895,9 +848,7 @@ theorem walk_failed {p : ℕ} {gs : List Gate} {a : Acc n} (failed : a.failed = 
       split <;> [simp; (split <;> [(split <;> [simp; exact ih (by simpa [Acc.failed] using failed)]); simp])]
     | check => simp [walk, failed]
 
-/-- A stage fault on a reached stage makes the call fail. Unless the spectrum
-check comes first, it is reported ahead of the verdict, as `check_spectrum` runs
-`StageOutcome::agree` before reducing the spectrum (`real.rs:248-292`). -/
+/-- A stage fault on a reached stage makes the call fail. -/
 theorem walk_stage_fault {p i : ℕ} {gs : List Gate} {a : Acc n} {c o : Bool} {r : Fin n} {e : ℕ}
     (hi : gs[i]? = some (.stage c o)) (fault : f.stage r (p + i) = some e) :
     walk f ov rej p gs a ≠ .success ∧
@@ -928,11 +879,10 @@ theorem walk_stage_fault {p i : ℕ} {gs : List Gate} {a : Acc n} {c o : Bool} {
         refine ⟨?_, fun nc => absurd (by simp) nc⟩
         simp only [walk]; split <;> [simp; (split <;> [simp; exact (ih hi fault).1])]
 
-/-- An agreed transition error returns at once with its own per-rank variants,
-ahead of any deferred local stage error (`same_type.rs:507-516, 547-555`), and
-preserves `a.written` because transport preflight and reservation failures agree
-before mutating the destination (`alltoallv_transpose.rs:209-220`,
-`point_to_point_transpose.rs:591-611`). -/
+/-- An agreed transition error returns at once with its own per-rank variants, ahead of any
+deferred local stage error (`same_type.rs:507-516, 547-555`), and preserves `a.written`
+because transport preflight and reservation failures agree before mutating the destination
+(`alltoallv_transpose.rs:209-220`, `point_to_point_transpose.rs:591-611`). -/
 theorem walk_transition_priority {p : ℕ} {out : Bool} {gs : List Gate} {a : Acc n}
     {codes : Fin n → ℕ}
     (sync : a.synced = true) (calm : f.panicAt ov p = none) (bad : f.transition p = some codes) :
@@ -949,8 +899,8 @@ theorem halt_stage_fault (j : Job n α) {i : ℕ} {c o : Bool} {r : Fin n} {e : 
     j.halt ≠ .success :=
   (walk_stage_fault hi (by simpa using fault)).1
 
-/-- A local error at a stage before the C2R check is reported as a failure even
-when the spectrum would be rejected. -/
+/-- A local error at a stage before the C2R check is reported as a failure even when the spectrum
+would be rejected. -/
 theorem halt_deferred_before_verdict (j : Job n α) {i : ℕ} {c o : Bool} {r : Fin n} {e : ℕ}
     (hi : j.route[i]? = some (.stage c o)) (fault : j.faults.stage r i = some e)
     (before : Gate.check ∉ j.route.take i) :
@@ -966,8 +916,8 @@ theorem halt_deferred_before_verdict (j : Job n α) {i : ℕ} {c o : Bool} {r : 
   | desync w => exact absurd hh (synced w)
   | overlapPanic o site w => exact .inr ⟨o, site, w, rfl⟩
 
-/-- The first transition's error wins over every deferred stage error of the
-first stage, whatever the ranks' stage faults. -/
+/-- The first transition's error wins over every deferred stage error of the first stage, whatever
+the ranks' stage faults. -/
 theorem halt_transition_priority (j : Job n α) (more : 0 < j.transitions) {codes : Fin n → ℕ}
     (calm : j.faults.panicAt j.run.overlap 1 = none) (bad : j.faults.transition 1 = some codes) :
     ∃ w, j.halt = .failed codes w := by
@@ -1012,11 +962,10 @@ private theorem walk_failed_written_of {p : ℕ} {gs : List Gate} {a : Acc n}
       · exact .inl fun _ => by simp
     | check => exact absurd List.mem_cons_self noCheck
 
-/-- Direct-to-destination final transition (`run_transition_into`,
-`same_type.rs:605-617, 693-726`, `real.rs:367-382, 663-692`): when the concrete
-non-C2R route executes its final transition directly into `dst`
-(`j.directFinal = true`, `transitions > 0`) and that transition succeeds, `dst`
-is written on every rank even when stage 0 recorded a deferred local error,
+/-- Direct-to-destination final transition (`run_transition_into`, `same_type.rs:605-617,
+693-726`, `real.rs:367-382, 663-692`): when the concrete non-C2R route executes its final
+transition directly into `dst` (`j.directFinal = true`, `transitions > 0`) and that transition
+succeeds, `dst` is written on every rank even when stage 0 recorded a deferred local error,
 while still reporting `.failed`. -/
 theorem directFinalTransition_writes_dst_after_stage_fault (j : Job n α)
     (hdirect : j.directFinal = true)
@@ -1038,9 +987,9 @@ theorem directFinalTransition_writes_dst_after_stage_fault (j : Job n α)
       (fun _ _ => route_tail_stage_commit_false (by simp))
       (check_not_mem_replicate_stages _ _ (by simp)) (.inr (by simp)) noPanic noTrans
 
-/-- When a direct-to-destination final transition (`j.directFinal = true`) fails
-before writing `dst` (e.g. descriptor, preflight, or P2P request-reservation
-failure), `written` remains `false` on every rank. -/
+/-- When a direct-to-destination final transition (`j.directFinal = true`) fails before writing
+`dst` (e.g. descriptor, preflight, or P2P request-reservation failure), `written` remains
+`false` on every rank. -/
 theorem directFinalTransition_failure_preserves_written (j : Job n α)
     (hdirect : j.directFinal = true)
     (notC2r : ∀ acc, j.kind ≠ .complexToReal acc)
@@ -1090,8 +1039,8 @@ theorem resource_some (e : Error) : resourceError run sk x ws (some e) ≠ none 
 
 end Contract
 
-/-- `RunContract` on every rank with one shared outcome, and the diagnostic
-agreement of `AgreedFailure` for both agreed failures. -/
+/-- `RunContract` on every rank with one shared outcome, and the diagnostic agreement of
+`AgreedFailure` for both agreed failures. -/
 def Contract [NeZero n] (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) :
     Reply n α → Prop
   | .rejected errors => ∀ r, RunContract j.run j.kind (j.expected r) (.preflightErr (errors r))
@@ -1108,8 +1057,8 @@ theorem pre_usable (j : Job n α) (x : Fin n → Member α) {ws : Fin n → Ws} 
     j.pre x ws r = resourceError j.run (j.kind == .sameType) (x r) (ws r).abs (j.structural r) := by
   unfold Job.pre; split <;> simp_all
 
-/-- A passed preflight leaves no structural error, so the specification's `err` is
-`none` on every rank. -/
+/-- A passed preflight leaves no structural error, so the specification's `err` is `none` on every
+rank. -/
 theorem pre_passed (j : Job n α) {x : Fin n → Member α} {ws : Fin n → Ws} {r : Fin n}
     (ok : j.pre x ws r = none) :
     resourceError j.run (j.kind == .sameType) (x r) (ws r).abs = none ∧
@@ -1186,8 +1135,8 @@ theorem invoke_contract [NeZero n] (j : Job n α) (x : Fin n → Member α) (ws 
       | none => exact (resource_some _ hr).elim
       | some e => exact resource_structural_subsumed hr
 
-/-- Reusing an `unusable` workspace in place is a caller obligation: the in-place
-preflight (`same_type.rs:747-775`) never reads either intermediate. -/
+/-- Reusing an `unusable` workspace in place is a caller obligation: the in-place preflight
+(`same_type.rs:747-775`) never reads either intermediate. -/
 def Obliged (j : Job n α) (ws : Fin n → Ws) : Prop :=
   j.run.inPlace = true → ∀ r, (ws r).poisoned = false
 
@@ -1214,8 +1163,8 @@ theorem passed_contract [NeZero n] {j : Job n α} {x : Fin n → Member α} {ws 
   have ok := invoke_passed h
   exact invoke_contract j x ws (fun r => .inl (pre_passed j (ok r)).2.2) (passed_usable ok obliged)
 
-/-- Out of place, a poisoned intermediate (either one) is rejected before any
-payload moves, and a rejected call changes nothing. -/
+/-- Out of place, a poisoned intermediate (either one) is rejected before any payload moves, and a
+rejected call changes nothing. -/
 theorem invoke_rejects_poisoned (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
     (op : j.run.inPlace = false) {r : Fin n} (poisoned : (ws r).poisoned = true) :
     ∃ errors, j.invoke x ws = .rejected errors := by
@@ -1227,8 +1176,8 @@ theorem invoke_rejects_poisoned (j : Job n α) (x : Fin n → Member α) (ws : F
   · exact absurd (all r) bad
   · exact ⟨_, rfl⟩
 
-/-- A descriptor mismatch rejects the run on every rank with `otherPreflight`,
-whatever the members, workspaces and structural checks. -/
+/-- A descriptor mismatch rejects the run on every rank with `otherPreflight`, whatever the
+members, workspaces and structural checks. -/
 theorem invoke_descriptor_mismatch (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
     (static : j.static = false) (bad : j.descriptorAgreed = false) :
     j.invoke x ws = .rejected fun _ => .otherPreflight := by
@@ -1245,8 +1194,8 @@ theorem invoke_descriptor_mismatch_contract (j : Job n α) (x : Fin n → Member
   ⟨_, invoke_descriptor_mismatch j x ws static bad, fun r =>
     ⟨rfl, Ws.abs_usable (usable r), .inr (resource_unready static), rfl⟩⟩
 
-/-- With matching descriptors, a rejected run reports each rank's own preflight
-error, not `otherPreflight`. -/
+/-- With matching descriptors, a rejected run reports each rank's own preflight error, not
+`otherPreflight`. -/
 theorem invoke_agreed_rejection (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
     (agreed : j.descriptorAgreed = true) (bad : ¬ ∀ r, j.pre x ws r = none) :
     j.invoke x ws = .rejected fun r => (j.pre x ws r).getD .otherPreflight := by
@@ -1357,10 +1306,10 @@ theorem invoke_withEntry_checkedStandaloneCall [NeZero n] (j : Job n α)
     fun entered r => standaloneEntryAt_fixes_run calls j.run.plan single bounded wellFormed entered r⟩
   simpa only [reply, states, descriptorAgreedEq] using invoke_checkedStandaloneRun job x ws structural usable
 
-/-- Direct bridge from `fusedDescriptorAndPreflight` over the actual
-`RankCall.desc.words` to `(Job.withEntry j calls).invoke`, proving
-`validateAgreed` from `planWords` + descriptor agreement and showing exact
-equivalence of preflight acceptance and per-rank rejection outcomes. -/
+/-- Direct bridge from `fusedDescriptorAndPreflight` over the actual `RankCall.desc.words` to
+`(Job.withEntry j calls).invoke`, proving `validateAgreed` from `planWords` + descriptor
+agreement and showing exact equivalence of preflight acceptance and per-rank rejection
+outcomes. -/
 theorem fusedDescriptorAndPreflight_eq_withEntry_invoke [NeZero n]
     (j : Job n α) (calls : Fin n → RankCall) (x : Fin n → Member α) (ws : Fin n → Ws)
     (single : (calls 0).collection = false)
@@ -1472,8 +1421,8 @@ def runner : System (Runner n α) where
   init s := ∃ x ws, s = .idle x ws ∧ ∀ r, (x r).carrier = .active .forward ∧ (ws r).poisoned = false
   next := RunMove
 
-/-- The carrier state a caller may rely on: the snapshot of an in-flight call.
-Only the panicking rank's unwind publishes `poisoned` early. -/
+/-- The carrier state a caller may rely on: the snapshot of an in-flight call. Only the panicking
+rank's unwind publishes `poisoned` early. -/
 def inFlightCarrier : Runner n α → Fin n → CarrierState
   | .idle x _, r | .busy x _ _ _, r => (x r).carrier
   | .unwound x _ o, r => if r = o then .poisoned else (x r).carrier
@@ -1501,11 +1450,7 @@ def update (b : CBatch n m α) (k : Fin m) (y : Fin n → Member α) (next : Fin
 
 end CBatch
 
-/-- The agreed collection of `run_into` and `run_in_place`
-(`unified/collections.rs:85-162`). Every member uses the same execution kind on
-every rank; for C2R that is the agreed spectrum verdict. Once collection entry
-agrees the plan descriptor, each member's allocation-free inner `begin_run`
-always agrees on that same descriptor. -/
+/-- The agreed collection of `run_into` and `run_in_place` (`unified/collections.rs:85-162`). -/
 structure Setup (n m : ℕ) (α : Type) [NeZero n] where
   calls : Fin n → RankCall
   plan : ℕ
@@ -1534,9 +1479,7 @@ def spec : Collection n m α where
   kinds _ := s.kind
   expected := s.expected
 
-/-- Member `k` runs the checked single call with the collection's shared workspace.
-Its `descriptorAgreed` flag is derived from `specDescriptor s.calls` (proved
-`true` from collection entry acceptance in `Safety.executing_descriptorAgreed`). -/
+/-- Member `k` runs the checked single call with the collection's shared workspace. -/
 def job (k : Fin m) : Job n α :=
   ⟨s.run, s.kind k, s.transitions, fun r => s.checks r k, s.faults k, fun r => s.expected r k,
     decide (specDescriptor s.calls = .agreed), s.directFinal⟩
@@ -1546,8 +1489,8 @@ def pre (b : CBatch n m α) (r : Fin n) (i : Fin m) : Option Error :=
 
 end Setup
 
-/-- `collections.rs::member_result`: one MIN over the local outcome. A
-rank that succeeded reports its peer's failure. -/
+/-- `collections.rs::member_result`: one MIN over the local outcome. A rank that succeeded reports
+its peer's failure. -/
 def memberResult (index : ℕ) (preflight : Bool) (results : Fin n → Option Error) :
     Option (Fin n → CollectionError) :=
   if ∀ r, results r = none then none
@@ -1581,9 +1524,7 @@ inductive Label (n m : ℕ) where
 section Collection
 variable [NeZero n] (s : Setup n m α)
 
-/-- Entry, the preflight loop of every member, then sequential execution. Each
-member step takes the shape of the checked single call's reply. A member panic
-aborts the communicator (`collections.rs::execute_member`). -/
+/-- Entry, the preflight loop of every member, then sequential execution. -/
 inductive Move : Label n m → Machine n m α → Machine n m α → Prop where
   | refuse {b} {errors : Fin n → CollectionError} (bad : ∀ r, entryAt s.calls r = some (errors r)) :
       Move (.step .enter (.rejected errors)) (.ready b) (.returned b (.rejected errors))

@@ -1,8 +1,7 @@
 import PencilSpec.Spec.Protocol
 import PencilSpec.Spec.IoPersistence
 
-/-! Session safety at collectively agreed call boundaries. A store represents
-observable persistent content, not a rollback log or a native handle. -/
+/-! Session safety at collectively agreed call boundaries. -/
 namespace PencilSpec.Spec.IoSession
 
 open PencilSpec.Spec.IoPersistence
@@ -33,8 +32,8 @@ inductive Active : SessionPhase S → S → Prop where
   | live {m s} : Active (.open_ m s) s
   | poisoned {s} : Active (.poisoned s) s
 
-/-- Data operations start only on open sessions. Close and drop retain their
-labels even if the state does not change. Constructor errors precede this system. -/
+/-- Data operations start only on open sessions. Close and drop retain their labels even if the
+state does not change. Constructor errors precede this system. -/
 inductive Step (effect : D → A → OpenMode → S → SessionPhase S → Prop) :
     Operation D → Outcome A → SessionPhase S → SessionPhase S → Prop where
   | data {op out m s t} (h : effect op out m s t) :
@@ -118,8 +117,8 @@ structure Options where
   hints : List (String × String)
   deriving DecidableEq
 
-/-- MPI operations take no per-call overrides. The stored options include both
-transfer mode and the sequence of hints. -/
+/-- MPI operations take no per-call overrides. The stored options include both transfer mode and
+the sequence of hints. -/
 def MpiOptions (opening current : Options) : Prop := current = opening
 
 def Hdf5Options (opening current : Options) : Prop :=
@@ -171,8 +170,8 @@ def ScanError.sizeLimitTag : ScanError → Option String
   | .sessionRecords => some "session records"
   | .invalidTail | .duplicateName => none
 
-/-- The bound is checked before reading even the first byte of the next
-record. The one-shot read and append operations do not use this bound. -/
+/-- The bound is checked before reading even the first byte of the next record. The one-shot read
+and append operations do not use this bound. -/
 def scanError (limit : ℕ) (action : Scan) (s : MpiNamedStore) : Option ScanError :=
   let n := s.committed.length
   let tail := s.incompleteTail || s.trailingBytesAfterLimit
@@ -308,8 +307,8 @@ inductive Node where
 def Node.id : Node → ObjId
   | .group i | .committedDataset i _ | .incompleteDatasetLeaf i | .unknown i => i
 
-/-- A link's source is the group at `path.dropLast`. Its target may be any
-object, including the root or an ancestor. Root identity is local to the file. -/
+/-- A link's source is the group at `path.dropLast`. Its target may be any object, including the
+root or an ancestor. Root identity is local to the file. -/
 structure Link where
   path : Path
   target : Node
@@ -325,8 +324,8 @@ def Hdf5Store.ids (s : Hdf5Store) := s.root :: s.links.map (fun l => l.target.id
 def HasParent (s : Hdf5Store) (path : Path) : Prop :=
   path.dropLast = [] ∨ ∃ id, ⟨path.dropLast, .group id⟩ ∈ s.links
 
-/-- Resolve the source group of a stored link. A group can have more than one
-name on a read-only handle. The empty path identifies the root. -/
+/-- Resolve the source group of a stored link. A group can have more than one name on a read-only
+handle. The empty path identifies the root. -/
 def parentId (s : Hdf5Store) (l : Link) : Option ObjId :=
   let parent := l.path.dropLast
   if parent.isEmpty then some s.root else
@@ -334,8 +333,8 @@ def parentId (s : Hdf5Store) (l : Link) : Option ObjId :=
     | some ⟨_, .group id⟩ => some id
     | _ => none
 
-/-- Follow each requested component from the root by object identity. Unlike
-catalog inspection, this does not visit unrelated links or reject aliases. -/
+/-- Follow each requested component from the root by object identity. Unlike catalog inspection,
+this does not visit unrelated links or reject aliases. -/
 def resolve (s : Hdf5Store) (path : Path) : Option Node :=
   path.foldlM (fun node component => match node with
     | .group id => (s.links.find? fun l =>
@@ -353,16 +352,16 @@ structure TreeLimits where
 
 def PublicHdf5TreeLimits : TreeLimits := ⟨65536, 16 * 1024 * 1024⟩
 
-/-- The root participates in the identity set, but not in the byte budget.
-Full paths include separators. A back edge repeats an ancestor's identity. -/
+/-- The root participates in the identity set, but not in the byte budget. Full paths include
+separators. A back edge repeats an ancestor's identity. -/
 def InspectTree (paths : PathLimits) (limits : TreeLimits) (s : Hdf5Store) : Prop :=
   s.ids.Nodup ∧ (s.links.map Link.path).Nodup ∧ s.ids.length ≤ limits.objects ∧
   (s.links.map Link.cost).sum ≤ limits.bytes ∧
   ∀ l ∈ s.links, ValidPath paths l.path ∧ HasParent s l.path ∧
     ∀ id, l.target ≠ .incompleteDatasetLeaf id ∧ l.target ≠ .unknown id
 
-/-- The store already contains a validated root group. Read-only opening does
-not recursively inspect its descendants. -/
+/-- The store already contains a validated root group. Read-only opening does not recursively
+inspect its descendants. -/
 def Hdf5Open (paths : PathLimits) (limits : TreeLimits) (mode : OpenMode) (s : Hdf5Store) : Prop :=
   match mode with
   | .create => s.links = []
@@ -458,9 +457,7 @@ def Compatible {N M : ℕ} (comm : ℕ) (first member : Member N M) : Prop :=
 inductive CollectionResult where
   | empty | incompatible (index : ℕ) | combined (extra : List ℕ)
 
-/-- The first incompatible index is the minimum across ranks, not the first
-rank to fail. Local lengths and communicator handles need only match locally.
-Descriptor agreement between ranks is a separate `IoPersistence` gate. -/
+/-- The first incompatible index is the minimum across ranks, not the first rank to fail. -/
 def CollectionCheck {N M ranks count : ℕ} (comm : Fin ranks → ℕ)
     (members : Fin ranks → Fin count → Member N M) (result : CollectionResult) : Prop :=
   if h : 0 < count then
@@ -479,8 +476,8 @@ def CollectionRead {α Err : Type} {count : ℕ} (before after : Fin count → L
   | .error e => ReadErrorPreservesDestination (.error e) before after
   | .ok values => after = values
 
-/-- Both named collection backends use flat keys, not HDF5 session paths.
-`none` denotes a missing file. An append is a fresh record, not a resize. -/
+/-- Both named collection backends use flat keys, not HDF5 session paths. `none` denotes a missing
+file. An append is a fresh record, not a resize. -/
 def NamedCollection {α : Type} (mode : OpenMode) (key : String) (value : α)
     (before after : Option (List (String × α))) : Prop :=
   ValidKey PublicNamedKeyMax key ∧ match mode with

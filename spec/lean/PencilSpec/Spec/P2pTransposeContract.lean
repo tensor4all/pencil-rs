@@ -1,8 +1,7 @@
 import PencilSpec.Spec.Protocol
 import Mathlib.Data.Fintype.Pi
 
-/-! P2P milestones from `Spec/P2pTransposeContract.tla`. The two admission
-flags never change in a run. No ordering of peers is part of the contract. -/
+/-! P2P milestones from `Spec/P2pTransposeContract.tla`. -/
 namespace PencilSpec.Spec.P2pTransposeContract
 
 open PencilSpec.Spec.Protocol

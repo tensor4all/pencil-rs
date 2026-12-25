@@ -2,9 +2,7 @@ import PencilSpec.Spec.P2pTransposeContract
 import Mathlib.Data.Finset.Max
 import Mathlib.Algebra.Group.Fin.Basic
 
-/-! Synchronous overlap protocol from `Impl/P2pOverlapProtocol.tla`.
-The active phase stores only the peers still to visit. Earlier phases have
-visited all their peers and later phases have visited none. -/
+/-! Synchronous overlap protocol from `Impl/P2pOverlapProtocol.tla`. -/
 namespace PencilSpec.Algorithm.P2pOverlap.Model
 
 open PencilSpec.Spec.Protocol PencilSpec.Spec.P2pTransposeContract
@@ -86,8 +84,8 @@ inductive Action (n : ℕ) where
   | terminated
   deriving DecidableEq
 
-/-- Choose the first remaining peer in the rotation starting at the sender.
-`Fin` addition is modulo the subcommunicator size. -/
+/-- Choose the first remaining peer in the rotation starting at the sender. `Fin` addition is
+modulo the subcommunicator size. -/
 def sendPeer (r : Fin n) (left : Finset (Fin n)) (h : left.Nonempty) : Fin n :=
   r + (left.image (· - r)).min' (h.image _)
 
@@ -106,8 +104,8 @@ theorem sendPeer_first (r : Fin n) {left : Finset (Fin n)} (h : left.Nonempty)
   rw [add_sub_cancel_left]
   exact Finset.min'_le _ _ (Finset.mem_image_of_mem _ hi)
 
-/-- Filtering the rotated steps to active edges still selects each outgoing
-peer exactly once, including for sparse and non-power-of-two groups. -/
+/-- Filtering the rotated steps to active edges still selects each outgoing peer exactly once,
+including for sparse and non-power-of-two groups. -/
 theorem sends_once (r i : Fin n) :
     (∃! step : Fin n, r + step = i ∧ r + step ∈ outgoing p r) ↔ p.edge r i = true := by
   let : NeZero n := ⟨Nat.ne_of_gt (Nat.zero_lt_of_lt r.isLt)⟩

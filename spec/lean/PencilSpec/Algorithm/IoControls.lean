@@ -4,36 +4,8 @@ import PencilSpec.Spec.IoSession
 import PencilSpec.Algorithm.IoSession.Hdf5TreeWalk
 import PencilSpec.Algorithm.IoSession.NamedScan
 
-/-!
-# I/O control checks
-
-Models the control checks of `crates/pencil-io` on natural numbers and byte lists. The integer
-checks are in `serial_layout_kernel.rs`, `hdf5_control_kernel.rs` and `mpi_protocol_kernel.rs`,
-refined in `Impl.IoControlsRefinement`.
-
-- Serial HDF5 layout (`serial_hdf5.rs::layout`): `serialHdf5Layout` gives the exact error
-  order. The global count is checked before a zero extra extent can hide it
-  (`serialHdf5Layout_global_overflow_first`); `serialHdf5Layout_ok_iff` states the accepted
-  layouts as `serialHdf5LayoutValid`.
-- HDF5 chunk and filter controls (`hdf5_io.rs::validate_controls`): `hdf5ControlsValid` is the
-  backend's acceptance predicate for `Spec.IoPersistence.Hdf5Filters`, and
-  `encodeHdf5ControlWords` the words every rank agrees on. They are injective on accepted
-  configurations of positive rank (`encodeHdf5ControlWords_injective`, inhabited by
-  `hdf5ControlsValid_filtered_witness`); at rank zero `none`
-  and `some []` share their words (`encodeHdf5ControlWords_rank_zero_collision`).
-- HDF5 session paths (`hdf5_io/session.rs::valid_path`): `validPathBytes` splits at the `/`
-  byte. On valid UTF-8 it is `Hdf5TreeWalk.validPathImpl` of the decoded string split at
-  `"/"` (`validPathBytes_fromUTF8`), hence `Spec.IoSession.ValidPath`.
-- MPI-IO options (`options.rs::agree_controls`): `optionsDescriptorSize` and `mpiHintValid`.
-  Accepted hint lists have strictly increasing, hence distinct, keys
-  (`hintsValid_strict_order`).
-- Named MPI catalogs and statuses (`named_mpi.rs`): `catalogEntryBytes` is the length of
-  `NamedScan.wire` (`wire_length`), so `NamedScan.encodeCatalog` succeeds exactly when the summed
-  entry lengths fit a word (`encodeCatalog_ok_iff`). `decodeNamedStatus` decodes every status
-  word; it inverts `encodeNamedStatus` on its canonical image
-  (`decodeNamedStatus_encodeNamedStatus`, `encodeNamedStatus_decodeNamedStatus`), and
-  `namedStatusToScanStatus` projects the five statuses `NamedScan.ScanStatus` represents.
--/
+/-! I/O control checks. Models the control checks of `crates/pencil-io` on natural numbers and
+byte lists. -/
 
 namespace PencilSpec.Algorithm.IoControls
 
@@ -142,9 +114,9 @@ theorem serialHdf5Layout_global_overflow_first (usizeMax isizeMax : ℕ) (global
 
 /-! ## HDF5 chunk and filter controls -/
 
-/-- `hdf5_io.rs::validate_controls` for explicit settings: chunk rank and extents, one chunk
-below 4 GiB, filters only on chunked datasets, a deflate level up to 9, and no filtered
-independent chunked writes. -/
+/-- `hdf5_io.rs::validate_controls` for explicit settings: chunk rank and extents, one chunk below
+4 GiB, filters only on chunked datasets, a deflate level up to 9, and no filtered independent
+chunked writes. -/
 def hdf5ControlsValid (cfg : Hdf5Filters) (rank width : ℕ) (collective : Bool) : Bool :=
   let filtered := cfg.shuffle || cfg.deflate.isSome
   (match cfg.chunks with
@@ -210,8 +182,8 @@ theorem encodeHdf5ControlWords_rank_zero_collision :
 def validComponentBytes (c : Bytes) : Bool :=
   !c.isEmpty && decide (c.length ≤ 255) && c != [46] && c != [46, 46]
 
-/-- `hdf5_io/session.rs::valid_path` on bytes: non-empty, at most 4096 bytes, no NUL, and at
-most 32 valid components between `/` bytes. -/
+/-- `hdf5_io/session.rs::valid_path` on bytes: non-empty, at most 4096 bytes, no NUL, and at most
+32 valid components between `/` bytes. -/
 def validPathBytes (p : Bytes) : Bool :=
   !p.isEmpty && decide (p.length ≤ 4096) && !p.contains 0 &&
     decide ((p.splitOn 47).length ≤ 32) && (p.splitOn 47).all validComponentBytes
@@ -364,8 +336,8 @@ theorem validPathBytes_fromUTF8_iff (b : ByteArray) (h : b.IsValidUTF8) :
 
 def maxOptionsDescriptorBytes : ℕ := 64 * 1024
 
-/-- The mode and hint-count words, one word per extra value, and per hint two length words and
-the key and value bytes. -/
+/-- The mode and hint-count words, one word per extra value, and per hint two length words and the
+key and value bytes. -/
 def optionsDescriptorSize (extraLen : ℕ) (hints : List (ℕ × ℕ)) : ℕ :=
   16 + 8 * extraLen + (hints.map fun kv => 16 + kv.1 + kv.2).sum
 
@@ -549,10 +521,8 @@ theorem decodeNamedStatus_upper_bits (status : ℕ) (h : status &&& (1 <<< 32) =
     decodeNamedStatus status = some (.unsupportedScalar (status % 2 ^ 32)) := by
   simp only [decodeNamedStatus, h, ite_true, Nat.and_two_pow_sub_one_eq_mod]
 
-/-- `NamedScan.ScanStatus` represents the container header, record limit, metadata read,
-catalog bytes and unsupported scalar failures. The container size, allocation, dimensions
-allocation, index allocation and catalog encoding failures are allocator and size failures
-outside it. -/
+/-- `NamedScan.ScanStatus` represents the container header, record limit, metadata read, catalog
+bytes and unsupported scalar failures. -/
 def namedStatusToScanStatus : NamedStatusTag → Option NamedScan.ScanStatus
   | .unsupportedScalar code => some (.unsupportedScalar code)
   | .containerHeader => some .containerHeader

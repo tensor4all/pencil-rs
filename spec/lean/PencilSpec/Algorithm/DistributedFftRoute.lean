@@ -4,26 +4,9 @@ import PencilSpec.Algorithm.Transpose
 import PencilSpec.Algorithm.TransposeDistributed
 import PencilSpec.Algorithm.TransposeExchange
 
-/-!
-# The multi-stage route planner of `pencil-fft` and its global refinement
-
-Models the route planner and stage execution of `crates/pencil-fft` (revision
-`446eb64`) and proves that it computes `Spec.DistributedFft.globalTransform`.
-
-- `moveToFrontPerm` is the `permute_dims` memory order of one stage
-  (`distributed.rs:409-424`); `moveToFrontPerm_spec` is the Rust loop.
-- `buildRouteOrdered` is `build_route_ordered` (`distributed.rs:353-445`) on the
-  decomposition and permutation of each stage; the global shape only rides along.
-  `buildRouteOrdered_combinatorial` and `buildRouteOrdered_rust_valid` prove that
-  the `PreparationFailed` branches are unreachable, every stage axis is local, and
-  `distributed` flags exactly the one-slot decomposition changes.
-- `classify` is `build_transitions` (`distributed.rs:498, 529-563`); the three
-  cases feed `Algorithm.Transpose` and `Algorithm.TransposeExchange`.
-- `unifiedBuildRoute` is `build_route` (`unified.rs:1088-1173`) with the R2C
-  real/complex split; `foldDims` is `Fold::new` (`unified.rs:385-405`).
-- `executeRoute_refines_distributedFft`: running one 1-D transform per stage in
-  route order (reverse order for `inverse_into`) equals `globalTransform`.
--/
+/-! The multi-stage route planner of `pencil-fft` and its global refinement. Models the route
+planner and stage execution of `crates/pencil-fft` (revision `446eb64`) and proves that it
+computes `Spec.DistributedFft.globalTransform`. -/
 
 namespace PencilSpec.Algorithm.DistributedFftRoute
 
@@ -89,8 +72,8 @@ structure RouteStage (N M : ℕ) where
 def freeAxis (decomp : Fin M → Fin N) : Option (Fin N) :=
   (List.finRange N).find? fun c => c ∉ List.ofFn decomp
 
-/-- One iteration of the loop. `prev` is `axes[index - 1]`, `none` at `index = 0`;
-`none` as the result is `PreparationFailed`. -/
+/-- One iteration of the loop. `prev` is `axes[index - 1]`, `none` at `index = 0`; `none` as the
+result is `PreparationFailed`. -/
 def routeStep [NeZero N] (permuteDims : Bool) (prev : Option (Fin N)) (cur : StageLayout N M)
     (axis : Fin N) : Option (RouteStage N M) :=
   let perm := if permuteDims then moveToFrontPerm cur.perm axis else Equiv.refl _
@@ -292,8 +275,8 @@ theorem buildRouteOrdered_rust_valid [NeZero N] (hMN : M < N) (input : StageLayo
   · obtain ⟨hmap, hall, hprev⟩ := hne h
     exact ⟨stages, hrun, hch, by simp [h, hmap], hall, hprev⟩
 
-/-- `N = 3, M = 1`, input decomposition `[2]`, `axes = [1, 2]`: stage 0 only
-reorders memory, stage 1 redistributes axis `2` onto `1`. -/
+/-- `N = 3, M = 1`, input decomposition `[2]`, `axes = [1, 2]`: stage 0 only reorders memory,
+stage 1 redistributes axis `2` onto `1`. -/
 theorem buildRouteOrdered_witness (shape : Fin 3 → ℕ) :
     ∃ stages, buildRouteOrdered (⟨shape, fun _ => 2, Equiv.refl _⟩ : StageLayout 3 1) [1, 2]
         true = some stages ∧ stages.length = 2 ∧
@@ -429,8 +412,8 @@ def transverse (resolved : List (Fin N)) (real : Option (Fin N)) : List (Fin N) 
 inductive Orientation
   | r2c | c2r
 
-/-- The stage axes: ascending for same-type plans, the real axis first for R2C
-and last for standalone C2R. -/
+/-- The stage axes: ascending for same-type plans, the real axis first for R2C and last for
+standalone C2R. -/
 def routeAxes (resolved : List (Fin N)) (hne : resolved ≠ []) : Option Orientation → List (Fin N)
   | none => transverse resolved none
   | some .r2c => resolved.getLast hne :: transverse resolved (some (resolved.getLast hne))
@@ -448,9 +431,7 @@ structure RouteParts (N M : ℕ) where
   initialTarget : StageLayout N M
   realLayout : Option (StageLayout N M)
 
-/-- `build_route`. The complex R2C route starts from `Pencil::new_default` on the
-half-spectrum shape, which is the canonical `input` reshaped. For R2C the real
-length is `input.shape a`; `n` is the standalone C2R output length. -/
+/-- `build_route`. -/
 def unifiedBuildRoute [NeZero N] (input : StageLayout N M) (resolved : List (Fin N))
     (hne : resolved ≠ []) (orientation : Option Orientation) (n : ℕ) (permuteDims : Bool) :
     Option (RouteParts N M) :=
@@ -575,9 +556,9 @@ theorem unifiedBuildRoute_sameType [NeZero N] (hMN : M < N) (input : StageLayout
     buildRouteOrdered_nonempty hMN input hcan resolved hne none pd
   exact ⟨⟨first :: rest, first.output, none⟩, by simp [unifiedBuildRoute, hrun], hmap, hch, hall, rfl⟩
 
-/-- R2C: stage 0 of the plan is the same-shape real transition of the real route
-(the only place a real `DecompChange` happens), then a local shape change into the
-complex route, whose layouts equal the real route's on the half-spectrum shape. -/
+/-- R2C: stage 0 of the plan is the same-shape real transition of the real route (the only place a
+real `DecompChange` happens), then a local shape change into the complex route, whose layouts
+equal the real route's on the half-spectrum shape. -/
 theorem r2c_real_complex_layout_eq [NeZero N] (hMN : M < N) (input : StageLayout N M)
     (hcan : Canonical input) (resolved : List (Fin N)) (hne : resolved ≠ []) (n : ℕ) (pd : Bool) :
     let a := resolved.getLast hne
@@ -607,8 +588,8 @@ theorem r2c_real_complex_layout_eq [NeZero N] (hMN : M < N) (input : StageLayout
   obtain ⟨s', hs', rfl⟩ := List.mem_map.mp hs
   exact ⟨(hall s' (List.mem_cons_of_mem _ hs')).reshape complexShape, rfl⟩
 
-/-- Standalone C2R: the real output keeps the last complex stage's decomposition and
-permutation, on which the real axis is local. -/
+/-- Standalone C2R: the real output keeps the last complex stage's decomposition and permutation,
+on which the real axis is local. -/
 theorem c2r_real_layout_eq [NeZero N] (hMN : M < N) (input : StageLayout N M)
     (hcan : Canonical input) (resolved : List (Fin N)) (hne : resolved ≠ []) (n : ℕ) (pd : Bool) :
     let a := resolved.getLast hne
@@ -716,8 +697,8 @@ private lemma colMajor_split (d v : Fin N → ℕ) (p : Fin N) (e E : ℕ) (hv :
     · simp [maskBelow, h]
   rw [hinner', hsum, prod_split_at d p, show S p = ∏ q, maskBelow p d 1 q from rfl]; ring
 
-/-- Index `(inner, k, outer)` of the `[leading, line, trailing]` fold equals the
-permuted column-major storage slot `e * localLen + off g` of `Layout`. -/
+/-- Index `(inner, k, outer)` of the `[leading, line, trailing]` fold equals the permuted
+column-major storage slot `e * localLen + off g` of `Layout`. -/
 theorem foldedView_offset_eq (L : Transpose.Layout N) (p : Fin N) (extraCount : ℕ)
     (g : Fin N → ℕ) (hg : L.inBox g) (e : ℕ) (he : e < extraCount) :
     let d := foldDims L.memExt p extraCount
@@ -742,13 +723,12 @@ theorem foldedView_offset_eq (L : Transpose.Layout N) (p : Fin N) (extraCount : 
   · rw [Transpose.Layout.off_eq_finColMajor_mem, Transpose.Layout.localLen_eq_memProd]
     exact h3
 
-/-- `Fold::new` folds at `permutation.inverse_position(axis)`, the stage axis's
-memory position. -/
+/-- `Fold::new` folds at `permutation.inverse_position(axis)`, the stage axis's memory position. -/
 def stageFold (L : Transpose.Layout N) (axis : Fin N) (extraCount : ℕ) : ℕ × ℕ × ℕ :=
   foldDims L.memExt (L.perm.symm axis) extraCount
 
-/-- On every rank of an executed stage, the fold line is the full global extent of
-the stage axis and the line index `k` is the stage-axis coordinate itself. -/
+/-- On every rank of an executed stage, the fold line is the full global extent of the stage axis
+and the line index `k` is the stage-axis coordinate itself. -/
 theorem stageFold_line_exact [NeZero N] {pd : Bool} {s : RouteStage N M} {PS PD : Pencil N M}
     (h : StageValid pd s) (hr : Realizes s PS PD) (c : Fin M → ℕ) (extraCount : ℕ)
     (g : Fin N → ℕ) (hg : (PD.layout c).inBox g) (e : ℕ) (he : e < extraCount) :
@@ -775,9 +755,7 @@ theorem stageFold_line_exact [NeZero N] {pd : Bool} {s : RouteStage N M} {PS PD 
 open PencilSpec.Spec.DistributedFft (MathDir Field Coord fourierKernel r2cNd c2rNd
   transverseInverse globalTransform scale_by_axis)
 
-/-- The local work of one stage. The transitions between stages move values
-without changing them (`local_transition_preserves_values`,
-`distributed_transition_preserves_values`), so a route is its stage sequence. -/
+/-- The local work of one stage. -/
 inductive StageOp
   | line (kernel : ℕ → ℕ → ℂ)
   | r2c
@@ -788,8 +766,8 @@ structure ExecStage (N : ℕ) where
   op : StageOp
   scale : ℝ
 
-/-- One 1-D transform along the stage axis with its per-axis normalization
-(`stage_options`, `R2rOp::run`, `rfft_folded`). -/
+/-- One 1-D transform along the stage axis with its per-axis normalization (`stage_options`,
+`R2rOp::run`, `rfft_folded`). -/
 noncomputable def ExecStage.run (full : Coord N) (s : ExecStage N) (x : Field N) : Field N :=
   fun g => match s.op with
   | .line K => (s.scale : ℂ) * applyAxis full s.axis K x g
@@ -814,8 +792,8 @@ private lemma run_c2r (full : Coord N) (a : Fin N) (c : ℝ) (x : Field N) :
     (⟨a, .c2r, c⟩ : ExecStage N).run full x =
       fun g => ((c * c2r (full a) (fun k => x (Function.update g a k)) (g a) : ℝ) : ℂ) := rfl
 
-/-- `axes[axis]` after `for (axis, kind) in listed.zip(kinds.cycle())`
-(`real_same.rs:173-184`): kinds bind to the listed order before the route sorts. -/
+/-- `axes[axis]` after `for (axis, kind) in listed.zip(kinds.cycle())` (`real_same.rs:173-184`):
+kinds bind to the listed order before the route sorts. -/
 def bindKinds (listed : List (Fin N)) (kinds : List R2rKind) (a : Fin N) : Option R2rKind :=
   (listed.idxOf? a).bind fun i => kinds[i % kinds.length]?
 
@@ -847,8 +825,8 @@ def orientationOf : Transform N → Option Orientation
 def planRoute (p : Plan N) : List (Fin N) :=
   routeAxes p.axes p.nonempty (orientationOf p.transform)
 
-/-- `forward_into` runs the stages in route order; `inverse_into` walks the route
-in reverse (`unified.rs:1085-1087`). -/
+/-- `forward_into` runs the stages in route order; `inverse_into` walks the route in reverse
+(`unified.rs:1085-1087`). -/
 noncomputable def executeRoute (p : Plan N) (bound : Fin N → Option R2rKind) (d : ApiDir)
     (x : Field N) : Field N :=
   executeStages p.full
@@ -903,9 +881,9 @@ theorem transverse_sorted (resolved : List (Fin N)) (real : Option (Fin N)) :
     (transverse resolved real).Pairwise (· < ·) :=
   (List.pairwise_lt_finRange N).filter _
 
-/-- The exact stage order of `build_route`, which fixes the output layout: ascending
-for same-type plans, `[real] ++ ascending transverse` for R2C, and
-`descending transverse ++ [real]` for standalone C2R. -/
+/-- The exact stage order of `build_route`, which fixes the output layout: ascending for same-type
+plans, `[real] ++ ascending transverse` for R2C, and `descending transverse ++ [real]` for
+standalone C2R. -/
 theorem planRoute_exact {p : Plan N} {listed : List ℤ} {shape : Option (List ℕ)}
     {kinds : List R2rKind} (hreq : ValidRequest p listed shape kinds) :
     match p.transform with
@@ -949,8 +927,8 @@ theorem routeAxes_witness :
     routeAxes ([2, 0, 3, 1] : List (Fin 4)) (by simp) (some .c2r) = [3, 2, 0, 1] := by
   decide
 
-/-- The per-axis stage factors multiply to the plan's scale, including the
-inverse R2R stages that run `backwardKind` (`normalizationFactor_backwardKind`). -/
+/-- The per-axis stage factors multiply to the plan's scale, including the inverse R2R stages that
+run `backwardKind` (`normalizationFactor_backwardKind`). -/
 theorem stageScale_prod_eq_planScale (p : Plan N) (bound : Fin N → Option R2rKind) (d : ApiDir)
     (hbound : ∀ kind norm, p.transform = .r2r kind norm → ∀ a ∈ p.axes, bound a = some (kind a)) :
     (p.axes.map fun a => (stageFor p bound d a).scale).prod = p.scale d := by
@@ -1067,9 +1045,9 @@ private lemma exec_transverse_none (p : Plan N) (d : ApiDir) (st : Fin N → Exe
     rw [exec_lines p.full p.axes _ (by first | exact (List.reverse_perm _).trans hR | simpa using hR)
       st K c (fun a _ => hst a), hscale, applyAxisList_congr _ _ _ hK]
 
-/-- Running one 1-D transform per stage in route order (reverse order for
-`inverse_into`), with the stage's kind, direction and per-axis scale, computes
-`Spec.DistributedFft.globalTransform` for every transform family. -/
+/-- Running one 1-D transform per stage in route order (reverse order for `inverse_into`), with
+the stage's kind, direction and per-axis scale, computes `Spec.DistributedFft.globalTransform`
+for every transform family. -/
 theorem executeRoute_refines_distributedFft (p : Plan N) (listed : List ℤ)
     (shape : Option (List ℕ)) (kinds : List R2rKind) (hreq : ValidRequest p listed shape kinds)
     (d : ApiDir) (x : Field N) :

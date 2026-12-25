@@ -1,17 +1,5 @@
-//! Numerics of the unified distributed complex plan against a direct DFT.
-//!
-//! One MPI binary per invocation: the single test initializes MPI once and
-//! drops every topology and array before the universe is released. Run it with
-//! `mpiexec --oversubscribe -n {1,4,6} ... --test-threads=1`.
-//!
-//! The reference is a direct separable sum over the whole global grid of an
-//! analytic complex field, never another FFT plan and never a buffer order: the
-//! input is filled and the output is read through the logical global index of
-//! each local element. The bound is relative to the largest expected magnitude
-//! of the compared array, with a floor of one: `1e-11` for `f64` and `2e-4` for
-//! `f32`. The normalization cases divide that same reference by the product of
-//! the selected transform lengths (or its square root), and a round trip
-//! against the original input uses its own relative bound.
+//! Numerics of the unified distributed complex plan against a direct global-coordinate DFT
+//! (`f64` rel bound `1e-11`, `f32` `2e-4`, floor `1`; norms scale by selected length product or its sqrt).
 
 #[path = "support/array.rs"]
 mod array;

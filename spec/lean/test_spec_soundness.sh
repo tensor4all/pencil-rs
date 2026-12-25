@@ -7,8 +7,7 @@ echo "Running two-sided Spec soundness tests (alternative witnesses + counterexa
 SOUNDNESS_LOG="$(mktemp "${TMPDIR:-/tmp}/pencil-spec-soundness.XXXXXX")"
 trap 'rm -f -- "$SOUNDNESS_LOG"' EXIT
 lake env lean --stdin <<'LEAN' 2>&1 | tee "$SOUNDNESS_LOG"
--- Import ONLY PencilSpec.Spec.* (never Algorithm or Impl) to prove Spec contracts
--- are both realizable by alternative implementations and non-vacuous on defects.
+-- Import ONLY PencilSpec.Spec.* (never Algorithm or Impl) for two-sided Spec soundness.
 import PencilSpec.Spec.Distribution
 import PencilSpec.Spec.Remap
 import PencilSpec.Spec.Transpose
@@ -43,8 +42,7 @@ open PencilSpec.Spec.FftApi
 
 /-! ## Side 1: Alternative valid implementations (Spec is not over-specified) -/
 
-/-- Alternative 1-D partition: remainder-first block distribution
-(`q + 1` on the first `r` ranks, `q` on the rest). -/
+/-- Alternative 1-D partition: remainder-first block distribution. -/
 def remFirstLo (length parts c : ℕ) : ℕ :=
   c * (length / parts) + min c (length % parts)
 
@@ -174,8 +172,7 @@ def remFirstPartition1D (length parts : ℕ) (hparts : 0 < parts) :
           remFirstLo_mono length parts (Nat.succ_le_of_lt hgt)
         omega
 
-/-- Remainder-first partition is balanced yet distinct from `PublicFloorRule`
-on `(length = 5, parts = 3)`. -/
+/-- Remainder-first partition is balanced yet distinct from `PublicFloorRule` on `(5, 3)`. -/
 theorem remFirst_balanced (length parts : ℕ) (hparts : 0 < parts) :
     (remFirstPartition1D length parts hparts).Balanced := by
   intro c₁ _ c₂ _
@@ -195,8 +192,7 @@ theorem remFirst_ne_publicFloor :
   have : (5 * (0 + 1)) / 3 = 1 := by decide
   omega
 
-/-- Unbalanced all-on-rank-0 partition also satisfies `Partition1D`
-(showing `Balanced` is intentionally not required by `Partition1D`). -/
+/-- Unbalanced all-on-rank-0 partition satisfies `Partition1D` (`Balanced` not required). -/
 def allOnRank0 (length parts : ℕ) (hparts : 0 < parts) :
     Partition1D length parts where
   lo c := if c = 0 then 0 else length
@@ -211,15 +207,13 @@ def allOnRank0 (length parts : ℕ) (hparts : 0 < parts) :
     · simp [hc] at hlo
       omega
 
-/-- Row-major 2-D bijection satisfies `LocalStorageLayout` (not over-specified
-to column-major). -/
+/-- Row-major 2-D bijection satisfies `LocalStorageLayout`. -/
 def rowMajor2D (m n : ℕ) : LocalStorageLayout (Fin m × Fin n) (m * n) 1 where
   slot :=
     (finProdFinEquiv (m := m) (n := n)).trans
       (Equiv.cast (by simp))
 
-/-- Two-pass MIN+MAX agreement satisfies `CollectiveAgree` without using
-complemented-MAX (`!value`). -/
+/-- Two-pass MIN+MAX agreement satisfies `CollectiveAgree` without `!value`. -/
 theorem minMax_refines_collectiveAgree {ι : Type} (R : Finset ι) (H : R.Nonempty)
     (f : ι → ℕ) :
     CollectiveAgree R f (decide (R.inf' H f = R.sup' H f)) := by
@@ -266,8 +260,7 @@ theorem resolveAxes_rejects_dup_and_oob :
     resolveAxes 3 [0, -3] = none ∧ resolveAxes 3 [3] = none := by
   decide
 
-/-- Distributed transpose contract rejects global shape mismatch (e.g., length 2
-truncated to length 1). -/
+/-- Distributed transpose contract rejects global shape mismatch. -/
 theorem transpose_shape_mismatch_rejected :
     let mkDist (n : ℕ) : PencilDist 1 1 :=
       ⟨fun _ => n, fun _ => 1, fun _ => 0, fun _ _ _ => Subsingleton.elim _ _,
@@ -277,9 +270,7 @@ theorem transpose_shape_mismatch_rejected :
         (fun _ i => i) (fun _ i => i) 1 :=
   fun h => absurd (congrFun h.1 0) (by decide)
 
-/-- For non-ascending axes `[1, 0]` on a 2-D `[8, 6]` array, the real axis MUST
-be the last listed axis (`0`, giving output shape `[5, 6]`), and choosing axis
-`1` (`[8, 4]`) is rejected by `RfftnRequestValid`. -/
+/-- Non-ascending axes `[1, 0]` on `[8, 6]` require real axis `0` (`[5, 6]`), rejecting axis `1`. -/
 theorem rfftn_non_ascending_axes_real_axis :
     let inShape : Fin 2 → ℕ := twoRank 8 6
     let goodOut : Fin 2 → ℕ := twoRank 5 6
@@ -1754,10 +1745,7 @@ theorem checked_standalone_fft_preflight :
 private def badMember := { poisonedMember with carrierOwner := 0 }
 private def overlapIp : Run := { ip with overlap := true }
 
-/-- #371: a failed descriptor re-agreement (`descriptorReady = false`) reports
-`otherPreflight` ahead of the overlap, ownership and carrier checks, but never for
-an in-place run of a plan that is not same-type, and changes nothing. With the
-descriptor ready, the resource order and a structural error are unchanged. -/
+/-- #371: `descriptorReady = false` reports `otherPreflight` before overlap/ownership/carrier checks (same-type only) without mutation. -/
 theorem pre_resource_preparation_failed :
     resourceError ip true { initialMember with carrierOwner := 0 } workspace none false =
       some .otherPreflight ∧
@@ -1958,10 +1946,7 @@ private def written (b : Batch 2 3 ℕ) : Batch 2 3 ℕ :=
   { b with member := fun r i => if i = 1 then doneMember else b.member r i }
 private def unready : Fin 2 → CollectionError := fun _ => .member 1 .otherPreflight
 
-/-- #358: member 1 fails before its transaction, on every rank, after member 0
-committed. In place the carriers stay active. Changing member 1 or the workspace,
-in place or out of place, or naming a preflight error other than `otherPreflight`
-is still rejected. -/
+/-- #358: member 1 pre-transaction failure preserves committed member 0, active in-place carriers, and member 1/workspace state. -/
 theorem member_before_transaction :
     CollectionStep ipCalls (.fail 1) (.rejected unready) (.running batch) (.returned ipDone) ∧
     CollectionStep calls (.fail 1) (.rejected unready) (.running batch) (.returned oopDone) ∧
@@ -2016,9 +2001,7 @@ private def mixedIp : Batch 2 3 ℕ :=
       if r = 0 ∧ i = 1 then { initialMember with carrier := .poisoned } else ipDone.member r i }
 private def mixedErrors : Fin 2 → CollectionError := twoRank (.member 1 .stage) (.member 1 .otherPreflight)
 
-/-- #358: rank 0's poisoned member 1 and rank 1's pre-transaction failure each
-satisfy their own predicate, and the prefix and suffix hold, but Rust agrees
-both failures across ranks, so `FailureAt` rejects the mix. -/
+/-- #358: `FailureAt` rejects mixing rank 0 poisoned member 1 with rank 1 pre-transaction failure. -/
 theorem mixed_member_outcome :
     (∀ r, (∀ i < (1 : Fin 3), mixedIp.member r i = Completed ip (batch.member r i) 10 ∧
         ipCalls.kinds r i ≠ .complexToReal false) ∧

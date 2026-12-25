@@ -1,23 +1,24 @@
-//! Independent directional MPI regression for the unified distributed plans
-//! (one MPI initialization).
-//!
-//! Every expectation is a direct separable sum over the global grid: no FFT
-//! backend and no second plan is used as an oracle.
+//! Independent directional MPI regression for unified distributed plans (one MPI
+//! init; direct separable global-grid oracle, no FFT backend or second plan).
 #[cfg(feature = "distributed")]
 mod checks {
     use mpi::datatype::Equivalence;
     use mpi::topology::Communicator;
-    use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
+    use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray, PencilArrayView};
     use pencil_fft::{
-        Complex, DistributedLayout, FftNorm, FftReal, FftnOptions, MpiFftInPlaceArray, MpiFftPlan,
-        MpiFftRunOptions, TransposeMethod,
+        Complex, DistributedLayout, FftNorm, FftReal, FftnOptions, MpiFftPlan, MpiFftRunOptions,
+        TransposeMethod,
     };
     use std::sync::Arc;
     use tenferro_tensor::TensorScalar;
     type C = Complex<f64>;
+    const NORMS: [FftNorm; 3] = [FftNorm::Backward, FftNorm::Forward, FftNorm::Ortho];
     trait Real: FftReal + Equivalence + TensorScalar {
         fn cast(x: f64) -> Self;
         fn value(x: Self) -> f64;
+        fn zero_c() -> Complex<Self> {
+            Complex::new(Self::cast(0.), Self::cast(0.))
+        }
     }
     impl Real for f32 {
         fn cast(x: f64) -> Self {
@@ -97,187 +98,173 @@ mod checks {
         }
         v
     }
-    fn arr_zero<T: Clone>(pencil: &Arc<Pencil<3, 1>>, zero: T) -> PencilArray<T, 3, 1> {
-        PencilArray::from_elem(Arc::clone(pencil), ExtraShape::new([2]).unwrap(), zero).unwrap()
+    fn extra() -> ExtraShape {
+        ExtraShape::new([2]).unwrap()
     }
-    fn make_complex<R: Real>(
-        pencil: &Arc<Pencil<3, 1>>,
+    fn arr_zero<T: Clone>(p: &Arc<Pencil<3, 1>>, z: T) -> PencilArray<T, 3, 1> {
+        PencilArray::from_elem(Arc::clone(p), extra(), z).unwrap()
+    }
+    fn make_arr<T: Clone>(
+        p: &Arc<Pencil<3, 1>>,
+        z: T,
         s: [usize; 3],
-        want: impl Fn(usize) -> Vec<C>,
-    ) -> PencilArray<Complex<R>, 3, 1> {
-        let mut array = arr_zero(pencil, Complex::new(R::cast(0.), R::cast(0.)));
+        f: impl Fn(usize, usize) -> T,
+    ) -> PencilArray<T, 3, 1> {
+        let mut a = arr_zero(p, z);
         for e in 0..2 {
-            for (i, x) in want(e).into_iter().enumerate() {
-                if let Some(slot) = array.get_global_mut(&[e], coord(s, i)) {
-                    *slot = Complex::new(R::cast(x.re), R::cast(x.im));
+            for i in 0..s.iter().product() {
+                if let Some(slot) = a.get_global_mut(&[e], coord(s, i)) {
+                    *slot = f(e, i);
                 }
             }
         }
-        array
+        a
     }
-    fn check_complex<R: Real>(
-        case: &str,
+    fn make_complex<R: Real>(
+        p: &Arc<Pencil<3, 1>>,
         s: [usize; 3],
         want: impl Fn(usize) -> Vec<C>,
-        mut get: impl FnMut(usize, [usize; 3]) -> Option<Complex<R>>,
+    ) -> PencilArray<Complex<R>, 3, 1> {
+        let w = [want(0), want(1)];
+        make_arr(p, R::zero_c(), s, |e, i| {
+            Complex::new(R::cast(w[e][i].re), R::cast(w[e][i].im))
+        })
+    }
+    fn check_view<R: Real>(
+        case: &str,
+        v: PencilArrayView<'_, Complex<R>, 3, 1>,
+        s: [usize; 3],
+        want: impl Fn(usize) -> Vec<C>,
     ) {
         for e in 0..2 {
             for (i, x) in want(e).into_iter().enumerate() {
-                if let Some(slot) = get(e, coord(s, i)) {
+                if let Some(&slot) = v.get_global(&[e], coord(s, i)) {
                     near(case, slot, x);
                 }
             }
         }
     }
-    fn check_arr<R: Real>(
-        case: &str,
-        array: &PencilArray<Complex<R>, 3, 1>,
-        s: [usize; 3],
-        want: impl Fn(usize) -> Vec<C>,
-    ) {
-        check_complex(case, s, want, |e, i| array.get_global(&[e], i).copied());
-    }
-    fn check_carrier<R: Real>(
-        case: &str,
-        carrier: &MpiFftInPlaceArray<Complex<R>, 3, 1>,
-        s: [usize; 3],
-        want: impl Fn(usize) -> Vec<C>,
-    ) {
-        let view = carrier.view().unwrap();
-        check_complex(case, s, want, |e, i| view.get_global(&[e], i).copied());
-    }
-    fn check_real<R: Real>(case: &str, array: &PencilArray<R, 3, 1>, s: [usize; 3], scale: f64) {
-        check_complex::<R>(
-            case,
-            s,
-            |e| values(s, e, true).into_iter().map(|x| x * scale).collect(),
-            |e, i| {
-                array
-                    .get_global(&[e], i)
-                    .map(|&v| Complex::new(v, R::cast(0.)))
-            },
-        );
+    fn check_real<R: Real>(case: &str, a: &PencilArray<R, 3, 1>, s: [usize; 3], scale: f64) {
+        for e in 0..2 {
+            for (i, x) in values(s, e, true).into_iter().enumerate() {
+                if let Some(&v) = a.get_global(&[e], coord(s, i)) {
+                    near(case, Complex::new(v, R::cast(0.)), x * scale);
+                }
+            }
+        }
     }
     fn real<R: Real>(top: &Arc<MpiTopology<1>>, layout: DistributedLayout)
     where
         Complex<R>: Equivalence + TensorScalar,
     {
-        let (s, reduced, selected) = ([3, 2, 4], [3, 2, 3], [true; 3]);
-        let (extra, run) = (ExtraShape::new([2]).unwrap(), MpiFftRunOptions::default());
-        let zero_c = Complex::new(R::cast(0.), R::cast(0.));
+        let (s, red, sel, run) = ([3, 2, 4], [3, 2, 3], [true; 3], MpiFftRunOptions::default());
         let half_spec = |e: usize, div: f64| -> Vec<C> {
-            let full = direct(values(s, e, true), s, selected);
-            (0..reduced.iter().product::<usize>())
-                .map(|i| full[index(s, coord(reduced, i))] / div)
+            let full = direct(values(s, e, true), s, sel);
+            (0..red.iter().product())
+                .map(|i| full[index(s, coord(red, i))] / div)
                 .collect()
         };
-        for norm in [FftNorm::Backward, FftNorm::Forward, FftNorm::Ortho] {
-            let scale = scale_of(norm, s, selected);
-            let r2c = MpiFftPlan::<R, Complex<R>, 3, 1>::rfftn(
-                Pencil::new_default(Arc::clone(top), s).unwrap(),
-                extra.clone(),
-                &FftnOptions::default().norm(norm),
-                layout,
-            )
-            .unwrap();
-            let mut input = arr_zero(r2c.input_pencil(), R::cast(0.));
-            for e in 0..2 {
-                for (i, x) in values(s, e, true).into_iter().enumerate() {
-                    if let Some(slot) = input.get_global_mut(&[e], coord(s, i)) {
-                        *slot = R::cast(x.re);
-                    }
-                }
-            }
-            let mut spectrum = arr_zero(r2c.output_pencil(), zero_c);
-            let mut restored = arr_zero(r2c.input_pencil(), R::cast(0.));
-            let mut ws = r2c.allocate_workspace().unwrap();
-            r2c.forward_into(&input, &mut spectrum, &mut ws, &run)
+        let p_in = Pencil::new_default(Arc::clone(top), s).unwrap();
+        let p_red = Pencil::new_default(Arc::clone(top), red).unwrap();
+        let raw = [values(s, 0, true), values(s, 1, true)];
+        let input = make_arr(&p_in, R::cast(0.), s, |e, i| R::cast(raw[e][i].re));
+        let half = make_complex(&p_red, red, |e| half_spec(e, 1.0));
+        for norm in NORMS {
+            let (scale, opt) = (scale_of(norm, s, sel), FftnOptions::default().norm(norm));
+            let r2c = MpiFftPlan::<R, Complex<R>, 3, 1>::rfftn(p_in.clone(), extra(), &opt, layout)
                 .unwrap();
-            check_arr(&format!("r2c forward {norm:?}"), &spectrum, reduced, |e| {
+            let mut spec = arr_zero(r2c.output_pencil(), R::zero_c());
+            let mut out = arr_zero(r2c.input_pencil(), R::cast(0.));
+            let mut ws = r2c.allocate_workspace().unwrap();
+            r2c.forward_into(&input, &mut spec, &mut ws, &run).unwrap();
+            check_view(&format!("r2c forward {norm:?}"), spec.view(), red, |e| {
                 half_spec(e, scale)
             });
-            r2c.inverse_into(&spectrum, &mut restored, &mut ws, &run)
-                .unwrap();
-            check_real(&format!("r2c inverse {norm:?}"), &restored, s, 1.0);
-
-            let c2r = MpiFftPlan::<Complex<R>, R, 3, 1>::irfftn(
-                Pencil::new_default(Arc::clone(top), reduced).unwrap(),
-                extra.clone(),
-                &FftnOptions::default().shape(Some(s.to_vec())).norm(norm),
-                layout,
-            )
-            .unwrap();
-            let half = make_complex(c2r.input_pencil(), reduced, |e| half_spec(e, 1.0));
-            let mut output = arr_zero(c2r.output_pencil(), R::cast(0.));
+            r2c.inverse_into(&spec, &mut out, &mut ws, &run).unwrap();
+            check_real(&format!("r2c inverse {norm:?}"), &out, s, 1.0);
+            let opt = opt.shape(Some(s.to_vec()));
+            let c2r =
+                MpiFftPlan::<Complex<R>, R, 3, 1>::irfftn(p_red.clone(), extra(), &opt, layout)
+                    .unwrap();
+            let mut out = arr_zero(c2r.output_pencil(), R::cast(0.));
             let mut ws = c2r.allocate_workspace().unwrap();
-            c2r.forward_into(&half, &mut output, &mut ws, &run).unwrap();
-            check_real(&format!("c2r forward {norm:?}"), &output, s, scale);
+            c2r.forward_into(&half, &mut out, &mut ws, &run).unwrap();
+            check_real(&format!("c2r forward {norm:?}"), &out, s, scale);
         }
+    }
+    fn run_c2c<R: Real>(
+        p_in: &Arc<Pencil<3, 1>>,
+        input: &PencilArray<Complex<R>, 3, 1>,
+        before: &[Complex<R>],
+        axes: Vec<isize>,
+        sel: [bool; 3],
+        norm: FftNorm,
+        layout: DistributedLayout,
+    ) where
+        Complex<R>: Equivalence + TensorScalar,
+    {
+        let (s, run) = ([2, 3, 4], MpiFftRunOptions::default());
+        let (scale, tag) = (scale_of(norm, s, sel), format!("{norm:?} axes={axes:?}"));
+        let opt = FftnOptions::default().axes(axes).norm(norm);
+        let plan =
+            MpiFftPlan::<Complex<R>, Complex<R>, 3, 1>::fftn(p_in.clone(), extra(), &opt, layout)
+                .unwrap();
+        let raw = |e| values(s, e, false);
+        let fwd = |e| {
+            direct(raw(e), s, sel)
+                .into_iter()
+                .map(|x| x / scale)
+                .collect()
+        };
+        let mut out = arr_zero(plan.output_pencil(), R::zero_c());
+        let mut rest = arr_zero(plan.input_pencil(), R::zero_c());
+        let mut ws = plan.allocate_workspace().unwrap();
+        plan.forward_into(input, &mut out, &mut ws, &run).unwrap();
+        assert_eq!(input.as_slice(), before);
+        check_view(&format!("c2c forward {tag}"), out.view(), s, fwd);
+        plan.inverse_into(&out, &mut rest, &mut ws, &run).unwrap();
+        check_view(&format!("c2c round trip {tag}"), rest.view(), s, raw);
+        rest.as_mut_slice().fill(R::zero_c());
+        let exact = make_complex(plan.output_pencil(), s, |e| direct(raw(e), s, sel));
+        plan.inverse_into(&exact, &mut rest, &mut ws, &run).unwrap();
+        check_view(&format!("c2c inverse {tag}"), rest.view(), s, |e| {
+            raw(e).into_iter().map(|x| x * scale).collect()
+        });
+        let mut car = plan.allocate_in_place().unwrap();
+        let mut ip = plan.allocate_in_place_workspace().unwrap();
+        car.view_mut()
+            .unwrap()
+            .as_mut_slice()
+            .copy_from_slice(before);
+        plan.forward_in_place(&mut car, &mut ip, &run).unwrap();
+        check_view(
+            &format!("c2c in place forward {tag}"),
+            car.view().unwrap(),
+            s,
+            fwd,
+        );
+        plan.inverse_in_place(&mut car, &mut ip, &run).unwrap();
+        check_view(
+            &format!("c2c in place round trip {tag}"),
+            car.view().unwrap(),
+            s,
+            raw,
+        );
     }
     fn complex<R: Real>(top: &Arc<MpiTopology<1>>, layout: DistributedLayout)
     where
         Complex<R>: Equivalence + TensorScalar,
     {
-        let (s, extra, run) = (
-            [2, 3, 4],
-            ExtraShape::new([2]).unwrap(),
-            MpiFftRunOptions::default(),
-        );
-        let zero_c = Complex::new(R::cast(0.), R::cast(0.));
-        for (axes, selected) in [
+        let p_in = Pencil::new_default(Arc::clone(top), [2, 3, 4]).unwrap();
+        let input = make_complex(&p_in, [2, 3, 4], |e| values([2, 3, 4], e, false));
+        let before = input.as_slice().to_vec();
+        for (axes, sel) in [
             (vec![], [true; 3]),
             (vec![2, 0], [true, false, true]),
             (vec![1], [false, true, false]),
         ] {
-            for norm in [FftNorm::Backward, FftNorm::Forward, FftNorm::Ortho] {
-                let scale = scale_of(norm, s, selected);
-                let tag = format!("{norm:?} axes={axes:?}");
-                let plan = MpiFftPlan::<Complex<R>, Complex<R>, 3, 1>::fftn(
-                    Pencil::new_default(Arc::clone(top), s).unwrap(),
-                    extra.clone(),
-                    &FftnOptions::default().axes(axes.clone()).norm(norm),
-                    layout,
-                )
-                .unwrap();
-                let raw = |e| values(s, e, false);
-                let fwd = |e| {
-                    direct(raw(e), s, selected)
-                        .into_iter()
-                        .map(|x| x / scale)
-                        .collect()
-                };
-                let input = make_complex(plan.input_pencil(), s, raw);
-                let before = input.as_slice().to_vec();
-                let mut output = arr_zero(plan.output_pencil(), zero_c);
-                let mut restored = arr_zero(plan.input_pencil(), zero_c);
-                let mut ws = plan.allocate_workspace().unwrap();
-                plan.forward_into(&input, &mut output, &mut ws, &run)
-                    .unwrap();
-                assert_eq!(input.as_slice(), before);
-                check_arr(&format!("c2c forward {tag}"), &output, s, fwd);
-                plan.inverse_into(&output, &mut restored, &mut ws, &run)
-                    .unwrap();
-                check_arr(&format!("c2c round trip {tag}"), &restored, s, raw);
-                restored.as_mut_slice().fill(zero_c);
-                let exact = make_complex(plan.output_pencil(), s, |e| direct(raw(e), s, selected));
-                plan.inverse_into(&exact, &mut restored, &mut ws, &run)
-                    .unwrap();
-                check_arr(&format!("c2c inverse {tag}"), &restored, s, |e| {
-                    raw(e).into_iter().map(|x| x * scale).collect()
-                });
-                let mut carrier = plan.allocate_in_place().unwrap();
-                let mut in_place = plan.allocate_in_place_workspace().unwrap();
-                carrier
-                    .view_mut()
-                    .unwrap()
-                    .as_mut_slice()
-                    .copy_from_slice(&before);
-                plan.forward_in_place(&mut carrier, &mut in_place, &run)
-                    .unwrap();
-                check_carrier(&format!("c2c in place forward {tag}"), &carrier, s, fwd);
-                plan.inverse_in_place(&mut carrier, &mut in_place, &run)
-                    .unwrap();
-                check_carrier(&format!("c2c in place round trip {tag}"), &carrier, s, raw);
+            for norm in NORMS {
+                run_c2c(&p_in, &input, &before, axes.clone(), sel, norm, layout);
             }
         }
     }

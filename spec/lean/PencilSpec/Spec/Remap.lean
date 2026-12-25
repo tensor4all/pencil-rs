@@ -1,23 +1,8 @@
 import Mathlib.Logic.Equiv.Basic
 
-/-!
-# First-principles periodic affine remap contract
-
-Defines the implementation-independent mathematical contract of a periodic
-affine spatial remap (`destination -> source`) on an N-dimensional grid:
-
-- `affineAxis d extent sign offset = ((sign * d + offset) % extent).toNat`
-  for `sign ∈ {1, -1}` and any `offset : ℤ`.
-- `affineAxisEquiv` and `affineCoordEquiv`: exact 1-D and N-D bijections.
-- `RemapPreservesValues`: value-level contract `dst d = src (map d)`.
-- `SameAffineMap` vs `RawOffsetAgreement`: explicitly separates mathematical
-  equivalence of maps (offsets congruent modulo `extent`) from collective
-  agreement on unnormalized caller arguments (where `0` and `extent` disagree
-  across ranks even though they define the same map).
-
-No `i128` bounds, two-stage residue normalization, or binary search appear
-here; those belong to `Algorithm.SpatialRemap`.
--/
+/-! First-principles periodic affine remap contract. Defines the implementation-independent
+mathematical contract of a periodic affine spatial remap (`destination -> source`) on an
+N-dimensional grid: -/
 
 namespace PencilSpec.Spec.Remap
 
@@ -97,8 +82,8 @@ def affineCoordEquiv {N : ℕ} (extent : Fin N → ℕ) (sign offset : Fin N →
     (∀ a, Fin (extent a)) ≃ (∀ a, Fin (extent a)) :=
   Equiv.piCongrRight fun a => affineAxisEquiv (extent a) (sign a) (offset a) (he a) (hs a)
 
-/-- N-dimensional periodic affine map on constrained global coordinates
-`{ g : Fin N → ℕ // ∀ a, g a < extent a }`. -/
+/-- N-dimensional periodic affine map on constrained global coordinates `{ g : Fin N → ℕ // ∀ a, g
+a < extent a }`. -/
 def affineGlobalMap {N : ℕ} (extent : Fin N → ℕ) (sign offset : Fin N → ℤ)
     (he : ∀ a, 0 < extent a)
     (d : { g : Fin N → ℕ // ∀ a, g a < extent a }) :
@@ -106,8 +91,8 @@ def affineGlobalMap {N : ℕ} (extent : Fin N → ℕ) (sign offset : Fin N → 
   ⟨fun a => affineAxis (d.1 a) (extent a) (sign a) (offset a),
    fun a => affineAxis_lt (d.1 a) (extent a) (sign a) (offset a) (he a)⟩
 
-/-- First-principles value preservation for a spatial remap (`dst d = src (map d)`),
-with distinct destination and source coordinate types. -/
+/-- First-principles value preservation for a spatial remap (`dst d = src (map d)`), with distinct
+destination and source coordinate types. -/
 def RemapPreservesValues {DstCoord SrcCoord Value : Type}
     (map : DstCoord → SrcCoord) (src : SrcCoord → Value) (dst : DstCoord → Value) : Prop :=
   ∀ d, dst d = src (map d)
@@ -125,8 +110,8 @@ def SameAffineMap {N : ℕ} (extent : Fin N → ℕ)
 def RawOffsetAgreement {N : ℕ} (offset₁ offset₂ : Fin N → ℤ) : Prop :=
   offset₁ = offset₂
 
-/-- Offsets `0` and `extent` yield the exact same mathematical map yet disagree
-as raw collective arguments. -/
+/-- Offsets `0` and `extent` yield the exact same mathematical map yet disagree as raw collective
+arguments. -/
 theorem sameMap_not_implies_rawAgreement :
     ∃ (extent : Fin 1 → ℕ) (sign off₁ off₂ : Fin 1 → ℤ),
       (∀ a, 0 < extent a) ∧

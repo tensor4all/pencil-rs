@@ -37,27 +37,21 @@ const _: () = {
 /// Timing aggregated into one fixed route-stage slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StageTiming {
-    /// Time spent in the local transform.
+    /// Local transform duration.
     pub fft: Duration,
-    /// Sum of wall-clock times for route transitions assigned to this slot.
-    /// Unified same-type plans include the initial transition in slot 0.
-    /// Real endpoint redistributions are not assigned a slot.
+    /// Wall-clock sum of route transitions in this slot (same-type initial transition lands in slot 0; real endpoint redistributions are unslotted).
     pub transpose: Duration,
-    /// Number of local FFT phases included in `fft`.
+    /// Local FFT phases counted in `fft`.
     pub fft_calls: u64,
-    /// Number of route transitions included in this slot.
+    /// Route transitions counted in `transpose`.
     pub transition_calls: u64,
-    /// Communication phases summed across this slot's route transitions.
-    /// Unused phases (including phases of local-only transitions) are zero.
+    /// Summed transport phases for this slot (unused/local phases are zero).
     pub communication: pencil_array::TransposeTiming,
-    /// Sum of this slot's measured work (`fft + transpose`).
+    /// `fft + transpose`.
     pub total: Duration,
 }
 
-/// Timing entries for a distributed transform.
-///
-/// The active prefix is exposed through indexing, iteration, and `len`; the
-/// fixed-size `map` method retains array-style access to all `N` slots.
+/// Route-stage timings exposing the active `len` prefix via slice deref/iteration while [`Self::map`] visits all `N` slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StageTimings<const N: usize> {
     entries: [StageTiming; N],
@@ -127,11 +121,7 @@ impl<'a, const N: usize> IntoIterator for &'a StageTimings<N> {
     }
 }
 
-/// Timing returned by profiled distributed transforms.
-///
-/// Entries follow selected-axis order. A transition between route stages `i`
-/// and `i + 1` is assigned to slot `i`. See [`StageTiming::transpose`] for
-/// the initial transition and real endpoints.
+/// Profiled distributed transform timings (stages in selected-axis order; transition `i -> i + 1` in slot `i`; see [`StageTiming::transpose`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TransformTiming<const N: usize> {
     /// One entry for each executed route stage, in route order.
@@ -252,9 +242,7 @@ impl TransposeMethod {
 pub struct DistributedLayout {
     /// The checked MPI transport used for distributed transitions.
     pub transpose_method: TransposeMethod,
-    /// Whether each route stage moves its transform axis to the
-    /// first memory dimension. `false` keeps every stage in identity memory
-    /// order and uses strided local line kernels where required.
+    /// Whether each stage permutes its transform axis to memory axis 0 (`false` keeps identity memory order with strided line kernels).
     pub permute_dims: bool,
 }
 

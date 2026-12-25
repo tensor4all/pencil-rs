@@ -65,11 +65,10 @@ macro_rules! run_pointwise_fixed {
     }};
 }
 
-/// Applies `f` to two views with identical spatial layouts and equal extra rank.
-/// Extra dimensions broadcast from extent one (including one to zero).
-/// Scalar operands can be captured by `f`. Uses O(extra rank) metadata, no input
-/// clones or full-sized temporary. Visits extra indices then spatial memory order.
-/// Validation errors leave output unchanged; callback panics may partially write.
+/// Applies `f` to two views with identical spatial layouts and equal extra rank
+/// (singleton extra dims broadcast, including `1 -> 0`). Visits extra indices
+/// then spatial memory order using O(extra rank) metadata; validation errors
+/// leave `output` unchanged, whereas callback panics may leave partial writes.
 pub fn pointwise2_views<A, B, U, F, const N: usize, const M: usize>(
     left: PencilArrayView<'_, A, N, M>,
     right: PencilArrayView<'_, B, N, M>,
@@ -217,9 +216,7 @@ fn strides(dims: &[usize]) -> Result<SmallDims, PointwiseError> {
     }
 }
 
-/// Repeats the two-input checks in their historical order so shape errors keep
-/// priority over the plan's allocations. `OutputPlan` then reuses the same
-/// validation helpers while preparing the broadcast metadata.
+/// Validates both inputs before allocating plan metadata so shape errors win.
 fn validate_two_inputs<A, B, const N: usize, const M: usize>(
     left: &PencilArrayView<'_, A, N, M>,
     right: &PencilArrayView<'_, B, N, M>,
@@ -331,11 +328,7 @@ fn tag_input<T>(index: usize, res: Result<T, PointwiseError>) -> Result<T, Multi
     res.map_err(|source| MultiInputError::Input { index, source })
 }
 
-/// The output side of a broadcast pointwise operation.
-///
-/// Every input shares the output dimensions and strides, so multi-input
-/// operations prepare them once; [`Self::input`] then only validates one input
-/// and returns its broadcast mapping.
+/// Shared output dimensions and strides for a broadcast pointwise operation.
 #[derive(Debug)]
 struct OutputPlan {
     dims: SmallDims,
@@ -345,9 +338,7 @@ struct OutputPlan {
 }
 
 impl OutputPlan {
-    /// Validates `first` before allocating the shared output metadata, so its
-    /// validation error keeps priority over an allocation failure. Returns the
-    /// prepared output side together with the first input's broadcast mapping.
+    /// Validates `first` before allocating output metadata so shape errors win.
     fn new<A, const N: usize, const M: usize>(
         first: &PencilArrayView<'_, A, N, M>,
         output_pencil: &crate::Pencil<N, M>,
@@ -384,8 +375,7 @@ impl OutputPlan {
         ))
     }
 
-    /// Validates one input against the prepared output side and returns its
-    /// broadcast dimensions and strides.
+    /// Validates `input` against `self` and returns its broadcast strides.
     fn input<A, const N: usize, const M: usize>(
         &self,
         output_pencil: &crate::Pencil<N, M>,
@@ -514,11 +504,9 @@ fn apply_many_views<A, U, const N: usize, const M: usize>(
     Ok(())
 }
 
-/// Applies a closure to each point of a non-empty homogeneous input slice.
-/// Inputs may broadcast singleton extra dimensions; the output is caller-provided.
-/// All validation completes before callbacks run, so validation errors leave
-/// output unchanged. Callback panics may leave partial writes in physical
-/// storage order: extra indices first, then spatial memory order.
+/// Applies `f` across a non-empty homogeneous view slice (singleton extra dims
+/// broadcast). Validation completes before callbacks run; panics may leave
+/// partial writes in storage order (extra indices, then spatial memory order).
 pub fn pointwise_many_views<A, U, F, const N: usize, const M: usize>(
     inputs: &[PencilArrayView<'_, A, N, M>],
     output: PencilArrayViewMut<'_, U, N, M>,
@@ -530,9 +518,7 @@ where
     apply_many_views(inputs, output, |out, refs| *out = f(refs))
 }
 
-/// Owned-array convenience wrapper for [`pointwise_many_views`].
-/// Validation is atomic; callback panics may leave partial writes in physical
-/// storage order.
+/// Owned-array wrapper for [`pointwise_many_views`].
 pub fn pointwise_many<A, U, F, const N: usize, const M: usize>(
     inputs: &[&PencilArray<A, N, M>],
     output: &mut PencilArray<U, N, M>,
@@ -545,10 +531,7 @@ where
     pointwise_many_views(&views, output.view_mut(), f)
 }
 
-/// In-place many-input pointwise operation. The first input is the destination.
-/// All validation completes before callbacks run. Callback panics may leave
-/// partial writes in physical storage order: extra indices first, then spatial
-/// memory order.
+/// In-place counterpart of [`pointwise_many_views`] updating `left` in storage order.
 pub fn pointwise_many_in_place_views<A, F, const N: usize, const M: usize>(
     left: PencilArrayViewMut<'_, A, N, M>,
     inputs: &[PencilArrayView<'_, A, N, M>],
@@ -560,9 +543,7 @@ where
     apply_many_views(inputs, left, |out, refs| *out = f(out, refs))
 }
 
-/// Owned-array convenience wrapper for [`pointwise_many_in_place_views`].
-/// Validation is atomic; callback panics may leave partial writes in physical
-/// storage order.
+/// Owned-array wrapper for [`pointwise_many_in_place_views`].
 pub fn pointwise_many_in_place<A, F, const N: usize, const M: usize>(
     left: &mut PencilArray<A, N, M>,
     inputs: &[&PencilArray<A, N, M>],

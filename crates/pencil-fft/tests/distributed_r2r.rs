@@ -1,18 +1,8 @@
-//! Distributed DCT/DST and Hartley coverage on the unified [`MpiFftPlan`].
+//! Distributed DCT/DST (all 8 kinds) and DHT coverage on [`pencil_fft::MpiFftPlan`].
 //!
-//! Every case compares a run against a direct-sum oracle built from the
-//! analytic cosine/sine/Hartley coefficients, indexed by logical global
-//! coordinates rather than by buffer order. The matrix covers both precisions,
-//! real and complex values, all eight DCT/DST kinds plus the DHT, both norms,
-//! both layouts, point-to-point overlap, in-place and out-of-place runs,
-//! batch remainders, single local or distributed axes, a two-dimensional
-//! process grid, and the collective negative contracts.
-//!
-//! One MPI binary per invocation: the single test initializes MPI once and
-//! drops every topology and array before the universe is released. Run it with
-//! `mpiexec --oversubscribe -n {1,4,6} ... --test-threads=1`.
-//!
-//! [`MpiFftPlan`]: pencil_fft::MpiFftPlan
+//! Compares `f32`/`f64` real and complex runs against a logical-coordinate
+//! analytic direct-sum oracle across both norms, both layouts, P2P overlap,
+//! in-place/out-of-place, batch remainders, 1D/2D grids, and negative contracts.
 
 #[path = "support/array.rs"]
 mod array;

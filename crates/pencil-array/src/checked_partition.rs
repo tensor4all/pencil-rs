@@ -1,9 +1,5 @@
-//! Partitioned MPI buffers whose segment bounds were checked as `usize`.
-//!
-//! The standard [`mpi::datatype::Partition`] adapters require the whole buffer
-//! count to fit `mpi::Count`. A checked partition keeps the buffer length as
-//! `usize`, so segment ends and the total length need not fit `mpi::Count`;
-//! only the per-peer counts and displacements handled by MPI do.
+//! Partitioned MPI buffers with `usize`-checked segment bounds (unlike
+//! [`mpi::datatype::Partition`], only per-peer counts/displacements must fit `mpi::Count`).
 
 use std::ffi::c_void;
 
@@ -79,21 +75,14 @@ impl<'a, B: SliceBorrow> PartitionBase<'a, B> {
 }
 
 impl<'a, B: SliceBorrow> PartitionBase<'a, B, &'a UserDatatype> {
-    /// Builds a partition over `buffer` using a validated `datatype`.
+    /// Builds a partition over `buffer` using a committed `datatype` describing one `B::Elem`.
     ///
     /// # Safety
     ///
-    /// `datatype` must be committed and describe exactly one `B::Elem`:
-    ///
-    /// - its extent equals `size_of::<B::Elem>()`,
-    /// - its true lower bound and true extent are nonnegative and lie within
-    ///   one `B::Elem`,
-    /// - a typemap touched by count `c` at displacement `d` stays inside the
-    ///   initialized prefix of `buffer`; every segment end was checked as
-    ///   `usize` against `buffer.len()`, so `d + c <= buffer.len()` suffices
-    ///   when the extent is `size_of::<B::Elem>()`,
-    /// - `B::Elem` has a correct unsafe `Equivalence` implementation, and
-    ///   receive buffers are exclusively borrowed for the whole exchange.
+    /// `datatype` must have `extent == size_of::<B::Elem>()`, nonnegative true
+    /// lower bound and true extent within one `B::Elem`, a typemap staying
+    /// within `buffer`'s `usize`-checked `d + c <= buffer.len()` segments, a
+    /// sound `Equivalence` on `B::Elem`, and exclusive receive borrows during exchange.
     pub(crate) unsafe fn new(
         buffer: B,
         counts: &'a [Count],

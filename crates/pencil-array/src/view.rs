@@ -133,11 +133,7 @@ macro_rules! impl_layout_shared {
             $crate::view::LocalArrayLayout::get_local(self, extra_indices, spatial_indices)
         }
 
-        /// Returns a shared reference at locally owned global spatial indices.
-        ///
-        /// Global indices owned by another rank, outside the global shape, or
-        /// outside this rank's local range return `None`. This accessor is local
-        /// and performs no MPI operation.
+        /// Returns a local-only shared reference at global spatial indices (`None` if off-rank or out of bounds).
         pub fn get_global(
             &self,
             extra_indices: &[usize],
@@ -176,9 +172,7 @@ macro_rules! impl_layout_mut_shared {
             self.storage.get_mut(offset)
         }
 
-        /// Returns a mutable reference at locally owned global spatial indices.
-        ///
-        /// The lookup is local-only and performs no MPI operation.
+        /// Returns a local-only mutable reference at global spatial indices (`None` if off-rank or out of bounds).
         pub fn get_global_mut(
             &mut self,
             extra_indices: &[usize],
@@ -236,18 +230,11 @@ pub struct PencilArrayView<'a, T, const N: usize, const M: usize> {
 }
 
 impl<'a, T, const N: usize, const M: usize> PencilArrayView<'a, T, N, M> {
-    /// Borrows external contiguous storage without copying or allocating.
-    ///
-    /// Storage must be compact column-major physical order: `[permuted
-    /// spatial..., extra...]`, with the first axis varying fastest. Spatial axes
-    /// follow `pencil.permutation()`; extra axes follow `extra_shape.dimensions()`.
-    /// The slice must contain the full local buffer, exactly
-    /// `extra_shape.element_count() * pencil.local_len()` elements, not an
-    /// arbitrary subset. A wrong length returns `ArrayError::StorageLengthMismatch`;
-    /// an overflowing length returns the existing checked-size error.
-    ///
-    /// The pencil, extra shape, and storage are borrowed for the view's lifetime.
-    /// No ownership is transferred and no MPI operation is performed.
+    /// Locally borrows compact column-major storage `[permuted spatial..., extra...]`
+    /// without copying or allocating (`storage.len()` must equal
+    /// `extra_shape.element_count() * pencil.local_len()`; returns
+    /// [`ArrayError::Geometry`] on `usize` size overflow or
+    /// [`ArrayError::StorageLengthMismatch`] on a wrong length).
     pub fn from_slice(
         pencil: &'a Pencil<N, M>,
         extra_shape: &'a ExtraShape,
@@ -281,19 +268,11 @@ pub struct PencilArrayViewMut<'a, T, const N: usize, const M: usize> {
 }
 
 impl<'a, T, const N: usize, const M: usize> PencilArrayViewMut<'a, T, N, M> {
-    /// Exclusively borrows external contiguous storage without copying or allocating.
-    ///
-    /// Storage must be compact column-major physical order: `[permuted
-    /// spatial..., extra...]`, with the first axis varying fastest. Spatial axes
-    /// follow `pencil.permutation()`; extra axes follow `extra_shape.dimensions()`.
-    /// The slice must contain the full local buffer, exactly
-    /// `extra_shape.element_count() * pencil.local_len()` elements, not an
-    /// arbitrary subset. A wrong length returns `ArrayError::StorageLengthMismatch`;
-    /// an overflowing length returns the existing checked-size error.
-    ///
-    /// The pencil and extra shape are shared borrows; storage is exclusively
-    /// borrowed for the view's lifetime. No ownership is transferred and no MPI
-    /// operation is performed. Writes update the caller's storage directly.
+    /// Exclusively borrows compact column-major storage `[permuted spatial..., extra...]`
+    /// locally without copying or allocating (`storage.len()` must equal
+    /// `extra_shape.element_count() * pencil.local_len()`; returns
+    /// [`ArrayError::Geometry`] on `usize` size overflow or
+    /// [`ArrayError::StorageLengthMismatch`] on a wrong length).
     pub fn from_slice_mut(
         pencil: &'a Pencil<N, M>,
         extra_shape: &'a ExtraShape,
