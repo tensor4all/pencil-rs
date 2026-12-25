@@ -67,42 +67,27 @@ fn norm_word(norm: FftNorm) -> u64 {
 /// different tenferro revisions reject each other instead of mixing plans.
 const TENFERRO_REVISION_TAG: u64 = 0x094f_1b9b_f8bd_72d4;
 
-/// Per-call options of an out-of-place or in-place execution.
-///
-/// The options are agreed collectively with the plan descriptor before any
-/// payload communication, so ranks that pass different options fail together
-/// instead of hanging.
-///
+/// Per-call execution options, agreed with the plan descriptor before payload communication.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MpiFftRunOptions {
-    /// Collect a per-stage timing report into [`MpiFftRunReport::timing`].
+    /// Collect rank-local per-stage timings into [`MpiFftRunReport::timing`] (`None` reads no clock).
     ///
-    /// One slot holds one route stage in forward route order, and the
-    /// transition between stages `i` and `i + 1` lands in slot `i`. A same-type
-    /// plan also reports its initial transition in slot 0. R2C and C2R leave
-    /// endpoint redistributions out of the slots. The `transpose` duration
-    /// includes the agreements made inside the transport call. The run total
-    /// is this rank's wall-clock duration of the whole call. It includes the
-    /// descriptor agreement, preflight, copies, and closing agreement. Timing
-    /// is never reduced across ranks.
-    ///
-    /// With [`Self::overlap`], `transpose` excludes the callback's FFT time.
-    /// That time goes in the FFT stage's slot. An overlapped transition adds
-    /// no per-phase durations to `communication`.
-    ///
-    /// A run without timing reads no clock and reports `None`.
+    /// Slots follow forward route order: transition `i -> i + 1` lands in slot
+    /// `i`, same-type initial transitions land in slot `0`, and R2C/C2R
+    /// endpoint redistributions are unslotted (`transpose` includes transport
+    /// agreements; `total` covers the whole call). With [`Self::overlap`],
+    /// `transpose` excludes callback FFT time (recorded in the FFT stage slot)
+    /// and callback exchanges leave `communication` phase breakdowns zero
+    /// (non-overlapped transitions still record them).
     pub timing: bool,
-    /// Run the next local stage inside the point-to-point transition that
-    /// precedes it: after the receive is unpacked and before the sends are
-    /// waited for.
+    /// Run the next local stage inside a preceding point-to-point transition
+    /// (after receive unpack, before send waits).
     ///
-    /// Only out-of-place runs of point-to-point plans accept this option.
-    /// Local transitions and transitions without a following FFT stay
-    /// sequential. The complex-to-real boundary waits until after the
-    /// collective spectrum check, so it does not overlap.
-    /// Each callback exchange adds a final status all-reduce after the sends
-    /// drain. For small messages its latency can outweigh the overlap benefit.
+    /// Accepted only for out-of-place runs on `PointToPoint` plans; local
+    /// transitions, trailing transitions without an FFT, and the C2R boundary
+    /// (gated by the collective spectrum check) stay sequential. Adds one
+    /// status all-reduce per callback exchange after sends drain.
     pub overlap: bool,
 }
 
@@ -182,10 +167,8 @@ pub enum MpiFftError {
     #[error("invalid transform shape or logical transform length")]
     InvalidShape,
 
-    /// A complex-to-real input has a constrained bin that is not finite or not
-    /// real within the tolerance: the DC bin, or the Nyquist bin of an even
-    /// real length, after the transverse inverse stages. Every rank returns it
-    /// before the real output is written.
+    /// A C2R DC bin (or even-length Nyquist bin) after transverse inverse stages
+    /// is non-finite or outside real tolerance; agreed on all ranks before writing `dst`.
     #[error("the complex-to-real input has a non-finite or non-real DC or Nyquist bin")]
     InvalidSpectrum,
 
@@ -193,11 +176,8 @@ pub enum MpiFftError {
     #[error("distributed in-place carrier is poisoned or has the wrong layout")]
     InvalidCarrierState,
 
-    /// A local stage panicked on another rank inside an overlapped transition.
-    ///
-    /// The transport drains its sends before the panicking rank resumes
-    /// unwinding, so its peers return this instead of entering the next
-    /// collective. The workspace of such a run is not reusable.
+    /// Another rank's local stage panicked in an overlapped transition (sends
+    /// drain before unwinding; the workspace is not reusable).
     #[error("a local stage panicked on another rank during an overlapped transition")]
     PeerPanicked,
 
@@ -208,18 +188,12 @@ pub enum MpiFftError {
         kind: &'static str,
         /// The backend message.
         message: String,
-        /// The backend's own error, available through [`Error::source`].
-        ///
-        /// [`Error::source`]: std::error::Error::source
+        /// Backend error exposed via [`std::error::Error::source`].
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
-    /// This rank's FFTW provider failed to load.
-    ///
-    /// A caller that loads the provider itself passes the failure in as the
-    /// engine argument, so [`std::error::Error::source`] stays the backend's
-    /// own load error instead of a copy of its message.
+    /// Rank-local FFTW load failure passed into `*_with_engine` (preserving [`std::error::Error::source`]).
     #[cfg(feature = "fftw")]
     #[error("FFTW provider setup failed: {0}")]
     Fftw(#[from] tenferro_fft::FftwError),
@@ -511,23 +485,14 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
     }
 }
 
-/// A collective distributed FFT plan over one per-axis transform specification.
+/// Collective distributed FFT plan over one per-axis transform specification.
 ///
-/// Construction and execution are collective: every rank must pass the same
-/// communicator context, global shape, extra shape, transform axes, plan
-/// options and run options. Construction agrees the header and the full
-/// descriptor first, then agrees the local preparation, so a rank-local
-/// rejection fails on every rank instead of hanging.
-///
-/// The plan owns the route, checked transitions, and local execution state.
-/// FFT plans take over the serial CPU engine supplied to `*_with_engine`,
-/// or create their own. A plan is neither `Send` nor `Sync` because it owns
-/// MPI communicator handles. Out-of-place execution does not modify the source.
-///
-/// [`MpiFftPlan::fftn`], [`MpiFftPlan::r2rn`], and [`MpiFftPlan::dhtn`] keep
-/// the element type and can run in place. [`MpiFftPlan::rfftn`] changes real
-/// input to complex output and [`MpiFftPlan::irfftn`] changes complex input to
-/// real output. The type-changing plans run out of place only.
+/// Construction and execution are collective (matching communicator context,
+/// shapes, axes, and options required; header/descriptor and preparation are
+/// agreed so rank-local rejections fail together). Owns the route, checked
+/// transitions, and a serial `CpuEngine` (`!Send` and `!Sync`); out-of-place
+/// calls never modify `src`. Same-type plans (`fftn`, `r2rn`, `dhtn`) support
+/// in-place execution; type-changing plans (`rfftn`, `irfftn`) run out of place only.
 ///
 /// # Example
 ///
@@ -539,46 +504,26 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
 /// fn main() -> Result<(), Box<dyn std::error::Error>> {
 ///     let universe = mpi::initialize().expect("MPI must not already be initialized");
 ///     let world = universe.world();
-///     let result = {
-///         let world_size = usize::try_from(world.size())?;
-///         let topology = MpiTopology::<1>::new(&world, [world_size])?;
-///         let input = Pencil::<2, 1>::new_default(topology, [4 * world_size, 4])?;
-///         let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
-///             input,
-///             ExtraShape::scalar(),
-///             &FftnOptions::default(),
-///             DistributedLayout::default(),
-///         )?;
-///         let mut source = PencilArray::from_elem(
-///             plan.input_pencil().clone(),
-///             ExtraShape::scalar(),
-///             Complex::new(0.0, 0.0),
-///         )?;
-///         for (index, value) in source.as_mut_slice().iter_mut().enumerate() {
-///             *value = Complex::new(index as f64, 0.0);
-///         }
-///         let original = source.as_slice().to_vec();
-///         let mut transformed = PencilArray::from_elem(
-///             plan.output_pencil().clone(),
-///             ExtraShape::scalar(),
-///             Complex::new(0.0, 0.0),
-///         )?;
-///         let mut workspace = plan.allocate_workspace()?;
-///         let run = MpiFftRunOptions::default();
-///         plan.forward_into(&source, &mut transformed, &mut workspace, &run)?;
-///         let mut restored = PencilArray::from_elem(
-///             plan.input_pencil().clone(),
-///             ExtraShape::scalar(),
-///             Complex::new(0.0, 0.0),
-///         )?;
-///         plan.inverse_into(&transformed, &mut restored, &mut workspace, &run)?;
-///         for (actual, expected) in restored.as_slice().iter().zip(&original) {
-///             assert!((actual.re - expected.re).abs() < 1e-9);
-///             assert!((actual.im - expected.im).abs() < 1e-9);
-///         }
-///         Ok::<(), Box<dyn std::error::Error>>(())
-///     };
-///     result
+///     let ranks = usize::try_from(world.size())?;
+///     let topology = MpiTopology::<1>::new(&world, [ranks])?;
+///     let input = Pencil::<2, 1>::new_default(topology, [4 * ranks, 4])?;
+///     let extra = ExtraShape::scalar();
+///     let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+///         input, extra.clone(), &FftnOptions::default(), DistributedLayout::default(),
+///     )?;
+///     let z = Complex::new(0.0, 0.0);
+///     let mut src = PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), z)?;
+///     for (i, v) in src.as_mut_slice().iter_mut().enumerate() { *v = Complex::new(i as f64, 0.0); }
+///     let orig = src.as_slice().to_vec();
+///     let mut spec = PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), z)?;
+///     let mut out = PencilArray::from_elem(plan.input_pencil().clone(), extra, z)?;
+///     let (mut ws, run) = (plan.allocate_workspace()?, MpiFftRunOptions::default());
+///     plan.forward_into(&src, &mut spec, &mut ws, &run)?;
+///     plan.inverse_into(&spec, &mut out, &mut ws, &run)?;
+///     for (a, e) in out.as_slice().iter().zip(&orig) {
+///         assert!((a.re - e.re).abs() < 1e-9 && (a.im - e.im).abs() < 1e-9);
+///     }
+///     Ok(())
 /// }
 /// ```
 pub struct MpiFftPlan<Tin, Tout, const N: usize, const M: usize> {
@@ -587,17 +532,9 @@ pub struct MpiFftPlan<Tin, Tout, const N: usize, const M: usize> {
     same_type: Option<Box<same_type::StageFn<Tin, N, M>>>,
 }
 
-/// Reusable storage for out-of-place and in-place execution of one plan.
-///
-/// The workspace is private to the plan that allocated it and holds the shared
-/// checked transpose buffers. [`MpiFftPlan::allocate_workspace`] adds the
-/// registered intermediate layouts that an out-of-place execution needs;
-/// [`MpiFftPlan::allocate_in_place_workspace`] drops them, and either workspace
-/// is accepted by the in-place methods. Constructing several workspaces from
-/// one plan is supported.
-///
-/// For a same-type plan, `T` is the element type and `R` defaults to `T`.
-/// A type-changing plan uses `MpiFftWorkspace<Complex<R>, N, M, R>`.
+/// Plan-private reusable execution storage (`allocate_workspace` includes
+/// out-of-place intermediates; `allocate_in_place_workspace` omits them, and
+/// both work in place). Same-type plans use `R = T`; real plans use `MpiFftWorkspace<Complex<R>, N, M, R>`.
 pub struct MpiFftWorkspace<T, const N: usize, const M: usize, R = T> {
     core: Arc<UnifiedCore<N, M>>,
     /// Present exactly when the workspace can run out of place.
@@ -616,14 +553,9 @@ struct RealStaging<R, const N: usize, const M: usize> {
     transpose: TransposeWorkspace<R>,
 }
 
-/// An opaque max-stage-capacity carrier for in-place execution.
-///
-/// The active view is available while the carrier holds the plan's input or
-/// output endpoint layout. An execution poisons the carrier before its first
-/// write and commits the target state only after every local stage and
-/// transition succeeds. A poisoned carrier is rejected during the collective
-/// preflight, before any payload communication or write, so every rank fails
-/// together instead of leaving its peers in a transition.
+/// Opaque max-stage-capacity carrier for in-place execution (viewable at input
+/// or output endpoint; poisoned before writes until full completion, and
+/// rejected collectively during preflight if poisoned).
 pub struct MpiFftInPlaceArray<T, const N: usize, const M: usize> {
     core: Arc<UnifiedCore<N, M>>,
     array: ManyPencilArray<T, N, M>,
@@ -631,27 +563,21 @@ pub struct MpiFftInPlaceArray<T, const N: usize, const M: usize> {
 }
 
 impl<T, const N: usize, const M: usize> MpiFftInPlaceArray<T, N, M> {
-    /// Borrows the active view while the carrier is in a valid state.
-    ///
-    /// This borrow is noncollective.
+    /// Noncollectively borrows the active view.
     ///
     /// # Errors
     ///
-    /// Returns [`MpiFftError::InvalidCarrierState`] while the carrier is
-    /// poisoned.
+    /// Returns [`MpiFftError::InvalidCarrierState`] if poisoned.
     pub fn view(&self) -> Result<PencilArrayView<'_, T, N, M>, MpiFftError> {
         self.ensure_viewable()?;
         self.array.active_view().map_err(map_array)
     }
 
-    /// Borrows the active mutable view while the carrier is in a valid state.
-    ///
-    /// This borrow is noncollective.
+    /// Noncollectively borrows the active mutable view.
     ///
     /// # Errors
     ///
-    /// Returns [`MpiFftError::InvalidCarrierState`] while the carrier is
-    /// poisoned.
+    /// Returns [`MpiFftError::InvalidCarrierState`] if poisoned.
     pub fn view_mut(&mut self) -> Result<PencilArrayViewMut<'_, T, N, M>, MpiFftError> {
         self.ensure_viewable()?;
         self.array.active_view_mut().map_err(map_array)
@@ -1416,38 +1342,21 @@ impl<R: FftReal, const N: usize, const M: usize> MpiFftPlan<Complex<R>, Complex<
 where
     Complex<R>: Equivalence + TensorScalar,
 {
-    /// Collectively builds a plan from the backend's n-axis options.
+    /// Collectively builds a complex plan using an owned serial [`CpuEngine`]
+    /// (see [`MpiFftPlan::fftn_with_engine`] for custom/FFTW engines).
     ///
-    /// The local stages run on a serial CPU engine this plan owns.
-    /// [`MpiFftPlan::fftn_with_engine`] builds the same plan on an engine the
-    /// caller supplies, including one with an FFTW provider installed.
-    ///
-    /// [`FftnOptions::axes`] indexes the logical spatial axes `0..N`, where a
-    /// negative value counts from `N` and an empty list means every spatial
-    /// axis, as in the backend's NumPy default; extra axes are never
-    /// transformed. A repeated or out-of-range axis returns
-    /// [`MpiFftError::DuplicateAxes`] or [`MpiFftError::InvalidAxes`], and
-    /// [`FftnOptions::shape`] must be `None` because no padding or cropping is
-    /// supported. Every rejection is agreed, so it fails on all ranks after the
-    /// header agreement and before any stage preparation.
-    ///
-    /// [`FftnOptions::norm`] selects the normalization applied to every stage
-    /// axis, so the total is the product of the per-axis factors:
-    /// [`FftNorm::Backward`] (the default) leaves the forward transform
-    /// unnormalized and divides the inverse, [`FftNorm::Forward`] divides the
-    /// forward transform and leaves the inverse unnormalized, and
-    /// [`FftNorm::Ortho`] applies the reciprocal square root to both.
-    ///
-    /// The axes, the norm and the layout are part of the agreed descriptor.
+    /// [`FftnOptions::axes`] indexes logical spatial axes `0..N` (negatives
+    /// count from `N`; empty selects all spatial axes; extra axes are never
+    /// transformed; [`FftnOptions::shape`] must be `None`). [`FftnOptions::norm`]
+    /// applies per stage (`Backward` scales inverse, `Forward` scales forward,
+    /// `Ortho` scales both by `1/sqrt(n)`). Axes, norm, and layout are agreed.
     ///
     /// # Errors
     ///
-    /// Returns [`MpiFftError::Unsupported`] for a padded or cropped transform,
-    /// [`MpiFftError::InvalidAxes`] or [`MpiFftError::DuplicateAxes`] for a
-    /// rejected axis list, and the shared [`FftError`] variants for a
-    /// descriptor mismatch, a rejected route or a failed local preparation.
-    /// This call is collective: every rejection is agreed and returned on every
-    /// rank.
+    /// Collectively returns [`MpiFftError::Unsupported`] when `shape` is set,
+    /// [`MpiFftError::InvalidAxes`] or [`MpiFftError::DuplicateAxes`] for bad
+    /// axes, [`MpiFftError::Backend`] on stage warm-up failure, and
+    /// [`FftError`] variants for descriptor, route, or preparation failures.
     pub fn fftn(
         input: Arc<Pencil<N, M>>,
         extra: ExtraShape,
@@ -1457,41 +1366,19 @@ where
         Self::fftn_with_engine(input, extra, options, layout, Ok(CpuEngine::serial()))
     }
 
-    /// Collectively builds a complex plan on the caller's own CPU engine.
+    /// Collectively builds a complex plan taking ownership of a serial `engine`
+    /// (`num_threads() == 1`; raises buffer retention for allocation-free stages).
     ///
-    /// The contract is [`MpiFftPlan::fftn`]'s, with the local stages' engine
-    /// chosen by the caller. Pass an engine with tenferro's FFTW provider
-    /// installed to run the stages on FFTW, or a plain
-    /// [`CpuEngine::serial`] for the backend's own kernels. The usual shape of
-    /// the call is
-    /// `Fftw::load(planning, threads).map(|fftw| { let mut engine =
-    /// CpuEngine::serial(); fftw.install(&mut engine); engine })
-    /// .map_err(MpiFftError::from)`, and `Ok(engine)` for an engine that is
-    /// already set up. The argument is a `Result` so that a rank whose provider
-    /// fails to load cannot carry on as a CPU plan while its peers run FFTW.
-    ///
-    /// The plan takes the engine over: it becomes the plan's private local
-    /// engine, its buffer retention is raised to the plan's unlimited setting
-    /// so a warmed stage stays allocation free, and it is dropped with the
-    /// plan. No other plan or caller may use it afterwards.
-    ///
-    /// The engine must be serial, so [`CpuEngine::num_threads`] must be 1: the
-    /// route is rank-local, and the parallel width of a native backend comes
-    /// from the provider's own thread count, not from the engine's pool. The
-    /// provider kind, its planning mode and its thread count are part of the
-    /// agreed descriptor, so ranks that pass differently configured engines
-    /// reject each other with [`FftError::CollectiveDescriptorMismatch`]
-    /// instead of running two backends in one collective.
+    /// Pass `Result<CpuEngine, MpiFftError>` (e.g. from `Fftw::load(...)`) so a
+    /// rank-local load failure is agreed rather than falling back to CPU while
+    /// peers run FFTW. Provider kind, planning mode, and FFTW thread count are
+    /// part of the agreed descriptor (`CollectiveDescriptorMismatch` on mismatch).
     ///
     /// # Errors
     ///
-    /// Returns the variants of [`MpiFftPlan::fftn`], the [`MpiFftError`]
-    /// variant that carries this rank's provider load failure (available with
-    /// the `fftw` feature), and [`MpiFftError::Unsupported`] for a non-serial
-    /// engine or an FFT provider this build cannot identify. A rejected engine
-    /// is agreed like a rejected option: the rejecting rank keeps its own error
-    /// and the peers return [`FftError::CollectivePreconditionFailed`]. This
-    /// call is collective.
+    /// Collectively returns [`MpiFftPlan::fftn`]'s errors, this rank's FFTW
+    /// load error (with `fftw`, while peers get [`FftError::CollectivePreconditionFailed`]),
+    /// or [`MpiFftError::Unsupported`] for non-serial engines or unknown providers.
     pub fn fftn_with_engine(
         input: Arc<Pencil<N, M>>,
         extra: ExtraShape,

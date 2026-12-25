@@ -43,51 +43,28 @@ use crate::{
     },
 };
 
-/// A checked distributed transpose using nonblocking point-to-point messages.
+/// Checked distributed transpose using nonblocking point-to-point messages.
 ///
 /// [`Self::new`], [`Self::execute_views`], and [`Self::execute_in_place`] are
-/// collective on the source topology's Cartesian communicator. Every rank must
-/// use the same source communicator context, API, order, `T`, and correct
-/// [`Equivalence`](mpi::datatype::Equivalence) implementation. The source and
-/// destination pencils must share that topology object and global shape and
-/// differ in exactly one ordered decomposition position. Descriptor checks
-/// catch common mismatches, but cannot prove type identity, the correctness of
-/// an unsafe `Equivalence` implementation, or communicator/collective-order
-/// correctness.
-///
+/// collective on the source topology's Cartesian communicator (requiring
+/// matching communicator context, API, order, `T`, [`Equivalence`], shared
+/// topology object and global shape, and one changed decomposition slot).
 /// [`Self::workspace_requirements`] and [`TransposeWorkspace::from_vecs`] are
-/// noncollective local operations. Requirements and workspace checks use
-/// initialized `len`, not capacity. Each peer message count must fit
-/// `mpi::Count`. Displacements, segment ends, offsets, and total lengths use
-/// checked `usize` arithmetic and need not fit `mpi::Count`. Execution validates
-/// all segments and source/destination/workspace lengths before any payload
-/// request is posted. Ordinary descriptor or preflight errors leave
-/// the source, destination, and workspace unchanged. `execute_views` preserves
-/// its source on success and writes the destination view from the received data.
-/// `execute_in_place` replaces the active layout and its data on success; it
-/// writes only the destination prefix, preserving any excess registered
-/// storage tail. Its ordinary errors leave the array state, active data, and
-/// workspace unchanged. Exact source/destination extra-shape agreement,
-/// initialized workspace lengths, checked counts and offsets, and the
-/// registered in-place layouts are required before payload communication.
+/// local (`Vec::len`-checked); peer counts must fit `mpi::Count` while
+/// displacements/offsets/totals use checked `usize`. Ordinary preflight errors
+/// return before payload requests are posted, leaving views/array state and
+/// workspace unchanged; `execute_in_place` updates only the destination prefix
+/// (preserving any excess storage tail).
 ///
-/// Payloads use the changed-axis subcommunicator owned by the topology and the
-/// fixed internal `POINT_TO_POINT_RESERVED_TAG` (`0x5054`). That context and
-/// tag are not a per-operation namespace: callers must not overlap unfinished
-/// transposes on the same context. Before packing, the implementation reserves
-/// all request slots and agrees that reservation succeeded on every Cartesian
-/// rank. It posts all nonzero remote receives before any send and completes
-/// all requests before returning. Views copy the local segment directly.
-/// In-place execution packs it before communication and unpacks it from the
-/// send buffer, without posting either local request.
-/// Ordinary and timed in-place calls mark the array `Poisoned` only after
-/// the request scope ends. The callback variant does so after reservation
-/// agreement, before packing, and commits only on collective success.
-/// `mpi::request::scope` may abort the process if it exits with unfinished
-/// requests, including while unwinding an arbitrary panic. MPI failures,
-/// arbitrary panics, and process loss do not
-/// guarantee that a `Result` is recovered or that storage remains unchanged.
-///
+/// Payloads use the topology's changed-axis subcommunicator and fixed internal
+/// tag `0x5054` (do not overlap unfinished transposes on that context). Request
+/// slots are reserved and agreed before packing; all nonzero remote receives
+/// post before sends and complete before return (self segments copy directly
+/// for views or unpack from `send_buffer` in place). Ordinary/timed in-place
+/// calls mark `Poisoned` after the request scope; the callback variant marks
+/// `Poisoned` after reservation agreement and commits only on collective
+/// success. `mpi::request::scope` may abort on unfinished requests, and MPI
+/// failures, panics, or rank loss have no global recovery guarantee.
 #[derive(Debug)]
 pub struct PointToPointTransposePlan<const N: usize, const M: usize> {
     core: TransposePlanCore<N, M>,
@@ -134,10 +111,9 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         Ok(())
     }
 
-    /// Runs a local callback after receive completion and unpacking, before send waits.
-    /// Callback errors are agreed across the Cartesian communicator. Panics drain
-    /// sends and are agreed before the origin resumes unwinding and peers return
-    /// `OverlapError::PeerPanicked`. The callback must not call MPI.
+    /// Runs local `callback` (no MPI calls) after receive completion/unpack and before send waits.
+    /// Errors are agreed across the Cartesian communicator; panics drain sends and
+    /// agree before unwinding locally (`OverlapError::PeerPanicked` on peers).
     pub fn execute_views_with_callback<T, F, E>(
         &self,
         source: PencilArrayView<'_, T, N, M>,
@@ -187,12 +163,9 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         .map(|_| ())
     }
 
-    /// Executes the in-place transpose, then runs a callback on the destination.
-    ///
-    /// The array is poisoned before the destination is unpacked. It is committed
-    /// only when the callback succeeds on every rank; callback errors leave it
-    /// poisoned and peers report `PeerCallbackFailed`. A callback panic drains
-    /// sends before the origin resumes unwinding.
+    /// In-place counterpart of [`Self::execute_views_with_callback`]: poisons
+    /// before packing and commits only when `callback` succeeds on every rank
+    /// (errors leave `array` poisoned with `PeerCallbackFailed` on peers; panics drain sends first).
     pub fn execute_in_place_with_callback<T, F, E>(
         &self,
         array: &mut ManyPencilArray<T, N, M>,
@@ -288,11 +261,8 @@ struct PendingInPlace<'a, T, const N: usize, const M: usize>(
     std::cell::RefCell<Option<crate::many::LayoutWriteGuard<'a, T, N, M>>>,
 );
 
-/// Compare the last chunk and reduce two failure bits in the same MAX.
-///
-/// A descriptor mismatch always wins. Otherwise a local preflight error wins
-/// locally and skips reservation. `peer_error` is returned when a peer failed;
-/// `local_reservation_error` when this rank could not reserve.
+/// Fuses final descriptor chunk comparison with preflight and reservation bits
+/// (descriptor mismatch > local preflight > `peer_error` / `local_reservation_error`).
 fn agree_preflight_and_reservation<C: CommunicatorCollectives, T, E: From<TransposeError>>(
     comm: &C,
     agreement: &DescriptorAgreement,

@@ -3,23 +3,9 @@ import PencilSpec.Spec.Collectives
 import PencilSpec.Algorithm.Collectives
 import PencilSpec.Algorithm.ArrayOps
 
-/-!
-# Floating-point `sum`, `min` and `max` resolution in `collectives.rs`
-
-`Spec.Collectives` leaves floating-point sums out of its contract, so this module states
-algorithmic properties of the Rust resolution step instead of refining a float-sum
-specification. Values are exact reals with explicit `±Inf` and `NaN`; IEEE rounding and the
-sign of zero are out of scope.
-
-- Sum (`collectives.rs` `collective_sum`, `sum_component_f32`/`_f64`): each rank merges the six
-  `Algorithm.ArrayOps.NonFiniteFlags` of its inputs (`re`: NaN, `+Inf`, `-Inf` at `0..2`; `im` at
-  `3..5`), the flags are MAX-reduced (`reduceFlags`), and each component resolves with
-  `sumComponentResolve`. With every flag clear Rust returns the reduced IEEE value unchanged,
-  which may itself be infinite or NaN after a finite overflow; float sums never report the
-  integer `IntegerOverflow` agreement.
-- `min`/`max` (`local_extreme`, `finish_extreme`): each rank folds its non-NaN values from
-  `+Inf`/`-Inf`, the partials are reduced, and `finishExtreme` resolves empty input and NaN.
--/
+/-! Floating-point `sum`, `min` and `max` resolution in `collectives.rs`. `Spec.Collectives`
+leaves floating-point sums out of its contract, so this module states algorithmic properties
+of the Rust resolution step instead of refining a float-sum specification. -/
 
 namespace PencilSpec.Algorithm.FloatCollectives
 
@@ -69,8 +55,8 @@ theorem sumComponentResolve_forced (a b : FloatSumVal) (nan posInf negInf : Bool
     sumComponentResolve a nan posInf negInf = sumComponentResolve b nan posInf negInf := by
   cases nan <;> cases posInf <;> cases negInf <;> simp_all [forced, sumComponentResolve]
 
-/-- The flags a rank computes from its local values (`values_nonfinite_flags` and
-`SumAccumulator` / `FloatSumAcc::record_nonfinite_slow`). -/
+/-- The flags a rank computes from its local values (`values_nonfinite_flags` and `SumAccumulator`
+/ `FloatSumAcc::record_nonfinite_slow`). -/
 def localFlags {α : Type} (flagOf : α → NonFiniteFlags) (xs : List α) : NonFiniteFlags :=
   fun i => xs.any fun v => flagOf v i
 
@@ -88,9 +74,7 @@ theorem reduceFlags_localFlags {α ι : Type} (flagOf : α → NonFiniteFlags) (
     obtain ⟨r, hr, hxr⟩ := (hcover x).1 hx
     exact ⟨r, hr, x, hxr, hf⟩
 
-/-- Two rank partitions of the same values reduce to the same global flags. Every forced
-component then has the same result whatever each partition's reduced IEEE value is, and the
-`re` (`0..2`) and `im` (`3..5`) components are forced independently. -/
+/-- Two rank partitions of the same values reduce to the same global flags. -/
 theorem sumFlags_and_forced_outcome_partition_invariant {α ι κ : Type}
     (flagOf : α → NonFiniteFlags) (R₁ : Finset ι) (s₁ : ι → List α) (R₂ : Finset κ)
     (s₂ : κ → List α) (hsame : ∀ x, (∃ r ∈ R₁, x ∈ s₁ r) ↔ (∃ r ∈ R₂, x ∈ s₂ r))

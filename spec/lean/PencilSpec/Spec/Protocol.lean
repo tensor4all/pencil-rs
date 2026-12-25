@@ -1,8 +1,7 @@
 import Mathlib.Logic.Relation
 import Mathlib.Order.WellFounded
 
-/-! Safety permits stuttering. Only concrete protocols assume weak fairness, and
-only for the union of all transitions that change the state. -/
+/-! Safety permits stuttering. -/
 namespace PencilSpec.Spec.Protocol
 
 variable {S T M : Type}
@@ -95,8 +94,8 @@ structure Terminates (done : S → Prop) (measure : S → M) (lt : M → M → P
   decreases : ∀ a b, p.Reachable a → p.Moves a b → lt (measure b) (measure a)
   stable : ∀ a b, p.Reachable a → done a → p.next a b → done b
 
-/-- At a minimum of the measures visited by this run, only stuttering remains.
-Weak fairness then rules out an unfinished state. -/
+/-- At a minimum of the measures visited by this run, only stuttering remains. Weak fairness then
+rules out an unfinished state. -/
 theorem eventually_done {done : S → Prop} {measure : S → M} {lt : M → M → Prop}
     (term : p.Terminates done measure lt) (h : p.Trace x) (fair : p.Fair x) :
     ∃ i, ∀ j ≥ i, done (x j) := by

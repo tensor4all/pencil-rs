@@ -1,7 +1,6 @@
 import PencilSpec.Algorithm.CollectiveProtocol.Witnesses
 
-/-! The five collective mutations of `verify_tla.sh` (1e8f11b). Reuse the
-normal successor, then change only the field targeted by the mutation. -/
+/-! The five collective mutations of `verify_tla.sh` (1e8f11b). -/
 namespace PencilSpec.Algorithm.CollectiveProtocol.Mutations
 
 open PencilSpec.Algorithm.CollectiveProtocol.Plan PencilSpec.Algorithm.CollectiveProtocol.Model
@@ -26,8 +25,8 @@ def edit (f : Fault) (action : Action 3) (x : Data 3) : Data 3 :=
   | .m4, .terminated => if !x.rejected && x.wrote then { x with writes := x.writes + 1 } else x
   | _, _ => x
 
-/-- Only the final edge changes. All prefix steps must be present, unchanged,
-in the selected mutant. For M4 we take the additional repeat-write branch. -/
+/-- Only the final edge changes. All prefix steps must be present, unchanged, in the selected
+mutant. For M4 we take the additional repeat-write branch. -/
 def sameEdge (f : Fault) (s t : Stage 3) : Prop :=
   ∃ e, (e,t) ∈ successors (inputs f) s ∧ edit f e (snapshot (inputs f) t) = snapshot (inputs f) t
 

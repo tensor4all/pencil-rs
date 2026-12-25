@@ -1,16 +1,7 @@
-//! Behavioral regressions for the I/O refactors (#110, #111).
-//!
-//! The #110 MPI-session read regression is portable: MPI may ignore its large
-//! buffer hint, so success must publish correct values; if a real `Io` error
-//! occurs, it must remain `MpiSessionError::Io(..)` and leave the destination
-//! unchanged rather than being wrapped as `MpiSessionError::Named(..)`.
-//!
-//! The HDF5 regression below runs under `parallel-hdf5` and reproduces the two
-//! #111 metadata defects with real files: (1) a shape whose final product is
-//! zero must be accepted even when an earlier partial product would overflow,
-//! identically in the serial, parallel, catalog and session readers, while a
-//! nonzero overflow stays rejected; (2) a `H5S_NULL` u64 attribute must be
-//! rejected as malformed instead of being mistaken for a scalar.
+//! Behavioral regressions for I/O refactors (#110, #111):
+//! - #110: session read publishes values or preserves `MpiSessionError::Io` and destination.
+//! - #111: zero-product shapes after overflowing prefixes are accepted across serial,
+//!   parallel, catalog, and session readers (nonzero overflows and `H5S_NULL` u64 attrs rejected).
 
 #[cfg(feature = "parallel-hdf5")]
 mod support {
@@ -40,10 +31,8 @@ mod hdf5_metadata_regressions {
         read_hdf5_catalog, read_hdf5_serial,
     };
 
-    /// Creates a chunked f64 dataset through the native HDF5 API. Chunked
-    /// storage is metadata-only until a chunk is written, and avoiding the
-    /// high-level builder keeps `Extents::size` from multiplying a deliberately
-    /// overflowing metadata shape.
+    /// Creates a metadata-only chunked `f64` dataset via low-level HDF5 FFI so
+    /// `Extents::size` does not multiply deliberately overflowing shapes.
     fn create_chunked_f64_dataset(
         group: &hdf5_metno::Group,
         name: &str,
@@ -129,9 +118,7 @@ mod hdf5_metadata_regressions {
         h5(file.close())
     }
 
-    /// Replaces one u64 attribute with an `H5S_NULL` dataspace of the same
-    /// type. Reading it must be rejected as malformed, not treated as a scalar
-    /// zero.
+    /// Replaces `attribute` with an `H5S_NULL` u64 dataspace (must be rejected as malformed).
     fn replace_with_null_dataspace(
         path: &Path,
         group_name: &str,
@@ -151,8 +138,7 @@ mod hdf5_metadata_regressions {
         })
     }
 
-    /// Opens a session tree, catalogs it, and always closes it collectively
-    /// before returning. Dropping an open session aborts by design.
+    /// Opens a session tree, catalogs it, and closes collectively before returning.
     fn session_catalog(
         path: &Path,
         comm: &mpi::topology::CartesianCommunicator,

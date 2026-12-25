@@ -4,34 +4,8 @@ import Mathlib.Data.Fintype.BigOperators
 import PencilSpec.Spec.IoPersistence
 import PencilSpec.Algorithm.ArrayLayout
 
-/-!
-# Chunked MPI framing and raw MPI reads
-
-Models `crates/pencil-io/src/chunked.rs` and `crates/pencil-io/src/raw.rs` on natural numbers.
-The integer checks are in `crates/pencil-io/src/mpi_protocol_kernel.rs`, refined in
-`Impl.ChunkedRawRefinement`.
-
-- Chunked (`PNCHUNK4`) framing: the header has `chunkedHeaderWords n e m ranks` little-endian
-  words. Each rank's count is the product of its `partition_range` lengths and the extra
-  extents (`chunkedRankCount`), and its payload starts where the previous rank's ends
-  (`chunkedRankOffsets`, one `chunkedRankStep` per rank). `chunked_offsets_disjoint_and_cover`
-  proves that, over a Cartesian rank map, the rank intervals start after the header, are
-  pairwise disjoint, hold exactly the global payload and end at the payload end.
-- Chunked scan and read: `chunkedLayoutWords` holds the header words that identify a layout.
-  `chunkedLayoutWords_inj` shows that equal words mean an equal layout and commit word, so the
-  byte comparisons in `scan` and `read_inner` enforce the writer's grid, rank map,
-  decomposition and permutation. `chunked_scan_and_read_refines_spec` refines
-  `Spec.IoPersistence.ChunkedFileContract` and `ChunkedReadContract`, with the destination
-  unchanged on error.
-- Raw reads: `reverseChunks` reverses each component, `reverseChunks_involutive` and
-  `reverseChunks_complex_preserves_re_im_order` give its basic laws, and `rawRead_refines_spec`
-  decodes every logical element from the file bytes, refining
-  `Spec.IoPersistence.RawReadContract`.
-
-The scan model takes the framing checks and the stored layout as inputs and assumes a
-supported scalar type equal to the reader's. The raw model reads the whole logical payload; the
-MPI subarray transfer of each rank's part is assumed faithful.
--/
+/-! Chunked MPI framing and raw MPI reads. Models `crates/pencil-io/src/chunked.rs` and
+`crates/pencil-io/src/raw.rs` on natural numbers. -/
 
 namespace PencilSpec.Algorithm.IoChunkedRaw
 
@@ -40,16 +14,16 @@ open PencilSpec.Spec.ArrayOps PencilSpec.Spec.IoPersistence PencilSpec.Algorithm
 
 /-! ## Chunked header size -/
 
-/-- Twelve fixed words, the `global`, `extra`, grid, decomposition and permutation words, and
-one record of coordinates, ranges, count and offset per rank. -/
+/-- Twelve fixed words, the `global`, `extra`, grid, decomposition and permutation words, and one
+record of coordinates, ranges, count and offset per rank. -/
 def chunkedHeaderWords (n e m ranks : ℕ) : ℕ := 12 + 2 * n + e + 2 * m + ranks * (m + 2 * n + 2)
 
 def chunkedHeaderBytes (n e m ranks : ℕ) : ℕ := 8 * chunkedHeaderWords n e m ranks
 
 /-! ## Rank counts and offsets -/
 
-/-- The length of the rank at `coords` along spatial axis `axis`: its `partition_range` along
-the first grid axis that decomposes `axis`, or the whole axis. -/
+/-- The length of the rank at `coords` along spatial axis `axis`: its `partition_range` along the
+first grid axis that decomposes `axis`, or the whole axis. -/
 def chunkedAxisLen (global grid decomp coords : List ℕ) (axis : ℕ) : ℕ :=
   if axis ∈ decomp then
     partLen global[axis]! grid[decomp.idxOf axis]! coords[decomp.idxOf axis]!
@@ -119,8 +93,8 @@ private lemma prod_range_getElem (l : List ℕ) : ∏ i ∈ range l.length, l[i]
   ext i
   simp
 
-/-- With decomposition axes `decomp` (distinct, in range), the axis product of the rank at
-`c` splits into the undecomposed extents and one `partLen` per grid axis. -/
+/-- With decomposition axes `decomp` (distinct, in range), the axis product of the rank at `c`
+splits into the undecomposed extents and one `partLen` per grid axis. -/
 private lemma axis_prod (global grid decomp : List ℕ) (c : Fin decomp.length → ℕ)
     (hnd : decomp.Nodup) (hr : ∀ a ∈ decomp, a < global.length) :
     ∏ a ∈ range global.length, chunkedAxisLen global grid decomp (List.ofFn c) a =
@@ -180,11 +154,7 @@ private lemma sum_counts_box (global extra grid decomp : List ℕ)
     Finset.prod_image (fun i _ j _ e => Fin.ext ((List.Nodup.getElem_inj_iff hnd).1 e))
   rw [← himg, mul_left_comm, Finset.prod_sdiff hsub, prod_range_getElem, mul_comm]
 
-/-- Rank `r`'s payload occupies `[offsets[r], offsets[r] + counts[r] * width)`. Over a
-bijective rank map onto the Cartesian grid, these intervals follow the header, are pairwise
-disjoint, hold `global.prod * extra.prod` elements and end at the payload end. The rank
-loop stays in `chunked.rs`; its steps are `ScalarKernel.partition_range_bounds` and
-`chunked_rank_step`. -/
+/-- Rank `r`'s payload occupies `[offsets[r], offsets[r] + counts[r] * width)`. -/
 theorem chunked_offsets_disjoint_and_cover (global extra grid decomp : List ℕ)
     (ranks width headerLen : ℕ) (coords : ℕ → List ℕ)
     (hgrid : 0 ∉ grid) (hlen : decomp.length = grid.length) (hnd : decomp.Nodup)
@@ -253,8 +223,8 @@ theorem chunked_offsets_disjoint_and_cover (global extra grid decomp : List ℕ)
       omega
   · rw [chunkedFinalOffset_eq, hsum]
 
-/-- The hypotheses of `chunked_offsets_disjoint_and_cover` hold for a `2 × 2` grid over
-`[3, 5]` with the column-major rank map. -/
+/-- The hypotheses of `chunked_offsets_disjoint_and_cover` hold for a `2 × 2` grid over `[3, 5]`
+with the column-major rank map. -/
 theorem chunked_offsets_witness :
     let grid := [2, 2]
     let coords := fun r : ℕ => [r % 2, r / 2]
@@ -278,8 +248,7 @@ variable {N M ranks : ℕ}
 
 /-- The header words that identify a layout, with commit word `marker`: Rust's commit and `e`
 words, then the `global`, `extra`, grid, decomposition and permutation words and each rank's
-coordinates. For a fixed scalar type the other header words (magic, lengths, scalar code and
-width, ranges, counts and offsets) are functions of these. -/
+coordinates. -/
 def chunkedLayoutWords (L : ChunkedLayout N M ranks) (marker : ℕ) : List ℕ :=
   marker :: L.extra.length :: (List.ofFn L.globalShape ++ (L.extra ++ (List.ofFn L.grid ++
     (List.ofFn (fun t => (L.decomp t : ℕ)) ++ (List.ofFn (fun i => (L.perm i : ℕ)) ++
@@ -319,10 +288,7 @@ theorem chunkedLayoutWords_inj (A B : ChunkedLayout N M ranks) (a b : ℕ) :
   exact ⟨List.ofFn_inj.1 hg, hx, List.ofFn_inj.1 hgrid, flatten_ofFn_inj _ _ hc, hd', hp'⟩
 
 /-- What `chunked.rs::scan` sees of a file: its byte count, whether every framing check passes
-(`framingOk`), the layout its header encodes and its commit word. `framingOk` covers the prefix,
-length, file-size, scalar and rank words (`chunked_validate_prefix`, `chunked_parse_scalar_header`,
-`chunked_parse_ranks`) and the stored layout's own checks in `chunked.rs::header`: the geometry,
-each `partition_range`, each rank step and `offset == end`. -/
+(`framingOk`), the layout its header encodes and its commit word. -/
 structure ChunkedFileView (N M ranks : ℕ) where
   available : ℕ
   framingOk : Bool
@@ -346,8 +312,8 @@ def chunkedScan (f : ChunkedFileView N M ranks) (grid : Fin M → ℕ)
       chunkedLayoutWords (withRankCoord f.writer rankCoord) 1 then none
   else some .invalidFile
 
-/-- `read_inner`: scan with the reader's communicator, then `found.bytes == h.bytes` against
-the reader's own header, then the payload read. The destination changes only on success. -/
+/-- `read_inner`: scan with the reader's communicator, then `found.bytes == h.bytes` against the
+reader's own header, then the payload read. The destination changes only on success. -/
 def chunkedRead {α : Type} (f : ChunkedFileView N M ranks) (reader : ChunkedLayout N M ranks)
     (before src : Fin ranks → List α) : Option Failure × (Fin ranks → List α) :=
   let error := match chunkedScan f reader.grid reader.rankCoord with
@@ -382,8 +348,7 @@ private lemma chunkedScan_eq (f : ChunkedFileView N M ranks) (grid : Fin M → �
   · cases f.framingOk <;> by_cases hg : f.writer.grid = grid <;> simp [ha, hg]
 
 /-- Scanning with the writer's own grid and rank map refines `ChunkedFileContract`, a framing
-defect being `malformed`. With the prefix available, a read refines `ChunkedReadContract` with
-`headerValid` the framing and commit checks, and leaves the destination unchanged on error. -/
+defect being `malformed`. -/
 theorem chunked_scan_and_read_refines_spec {α : Type} (f : ChunkedFileView N M ranks) :
     PublicChunkedFile f.available (if f.framingOk then none else some .malformed)
       (markerOf f.marker) (chunkedScan f f.writer.grid f.writer.rankCoord) ∧
@@ -435,8 +400,7 @@ def rawComponentWidth (code width : ℕ) : ℕ := if code = 11 ∨ code = 12 the
 
 def rawComponents (code : ℕ) : ℕ := if code = 11 ∨ code = 12 then 2 else 1
 
-/-- Reverses each consecutive `cw`-byte chunk (a short last chunk too); `cw = 0` changes
-nothing. -/
+/-- Reverses each consecutive `cw`-byte chunk (a short last chunk too); `cw = 0` changes nothing. -/
 def reverseChunks {α : Type} (cw : ℕ) : List α → List α
   | [] => []
   | b :: bs =>
@@ -511,8 +475,8 @@ theorem reverseChunks_involutive {α : Type} {cw : ℕ} (hcw : 0 < cw) (bytes : 
 termination_by bytes.length
 decreasing_by simp only [List.length_drop]; omega
 
-/-- A complex number keeps its real part before its imaginary part; each part is reversed on
-its own, not the whole number. -/
+/-- A complex number keeps its real part before its imaginary part; each part is reversed on its
+own, not the whole number. -/
 theorem reverseChunks_complex_preserves_re_im_order {α : Type} {cw : ℕ} (hcw : 0 < cw)
     (re im rest : List α) (hre : re.length = cw) (him : im.length = cw) :
     reverseChunks cw (re ++ im ++ rest) = re.reverse ++ im.reverse ++ reverseChunks cw rest := by
@@ -523,8 +487,8 @@ inductive RawLimit where
   | globalPayload | payloadEnd | offset
   deriving DecidableEq
 
-/-- `raw_payload_bounds`: the `u64` payload, then its end, then the start and end against
-`i64`. The result is the payload end. -/
+/-- `raw_payload_bounds`: the `u64` payload, then its end, then the start and end against `i64`.
+The result is the payload end. -/
 def rawPayloadBounds (globalElements extraElements width offset : ℕ) : Except RawLimit ℕ :=
   if 2 ^ 64 - 1 < globalElements * extraElements ∨
       2 ^ 64 - 1 < globalElements * extraElements * width then .error .globalPayload

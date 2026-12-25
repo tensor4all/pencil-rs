@@ -10,36 +10,8 @@ import PencilSpec.Impl.RefinementCommon
 
 /-!
 # Rust-to-Algorithm-to-Spec refinement for `crates/pencil-fft/src/route_kernel.rs`
-
-Connects the Aeneas extraction `PencilSpec.Impl.FftRouteKernel` to `Spec.FftApi`,
-`Algorithm.DistributedFftRoute`, `Algorithm.SpectrumValidation`, `Algorithm.R2rRequest` and
-`Algorithm.FftCollectionProtocol.Model`. Every theorem holds for 32-bit and 64-bit `usize`
-and proves the outer Aeneas `ok` (no panic, no overflow) with exact results and slice
-post-states:
-- `resolve_axis_refines_spec`: `Spec.FftApi.resolveAxis`, plus rejection of every negative
-  axis when `rank > isize::MAX`. `resolve_axes_into_first_error` gives the resolved prefix,
-  the unchanged rest of `out`, the `seen` flags and the first failure in listed order
-  (`listedScan`); `resolve_axes_into_refines_spec` is `Spec.FftApi.resolveAxes` when
-  `rank ≤ isize::MAX`; wrong buffer lengths return `LengthMismatch` with both buffers unchanged.
-- `half_spectrum_len_refines_spec` and `operation_word_refines_spec`, with
-  `operation_word_injective_impl` from `Model.operationWord_injective`.
-- `move_to_front_perm_spec` / `move_to_front_perm_refines_spec`: `moveToFrontPerm`.
-  `route_step_decomp_spec` / `route_step_decomp_refines_routeStep`: one `routeStep` of
-  `buildRouteOrdered`, failure included; `route_step_decomp_refines_spec` succeeds under the
-  route invariants. `out` and `decomp` are unchanged on `Err`.
-- `fold_dims_spec`, `fold_strides_spec`, `fold_len_spec`: left-to-right checked products
-  (`checkedProd`, not zero first: `fold_len_left_to_right`) and separate `isize` range checks;
-  `fold_dims_refines_foldDims` is `Algorithm.DistributedFftRoute.foldDims`.
-- `endpoint_chunk_refines_spec`, `endpoint_chunk_caller_safe`: `chunkCount`, `chunkBatches`,
-  and no caller overflow even at `batch_count = usize::MAX`.
-- `parse_boundary_endpoint_layout_refines_spec`: exactly
-  `Algorithm.SpectrumValidation.parseBoundaryEndpointLayout`; `_err_iff`, `_empty` and `_sound`
-  spell out the error cases and the successful layout.
-- `assign_r2r_kind_indices_spec` / `assign_dht_axes_spec`: `InvalidKinds`, then
-  `InvalidAxisIndex`, with the output unchanged, or the exact per-axis kind index and flag.
-  `assign_r2r_kind_indices_refines_r2rRequest` and `assign_dht_axes_refines_dhtRequest` compose
-  them with `Algorithm.R2rRequest.r2rRequestValidate` (the `bindKinds` kind of every axis) and
-  `dhtRequestValidate`; `checkedProd_eq_checkedFoldLen` ties `fold_len` to its `checkedFoldLen`.
+Connects `Impl.FftRouteKernel` (32/64-bit `usize`, panic/overflow-free `ok`, exact slice post-states)
+to `Spec.FftApi` and `Algorithm.{DistributedFftRoute,SpectrumValidation,R2rRequest,FftCollectionProtocol.Model}`.
 -/
 
 namespace PencilSpec.Impl.FftRouteKernelRefinement

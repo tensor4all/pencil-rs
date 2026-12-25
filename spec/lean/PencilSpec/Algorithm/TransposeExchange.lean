@@ -2,34 +2,9 @@ import PencilSpec.Algorithm.TransposeBuffer
 import PencilSpec.Algorithm.TransposeDistributed
 import PencilSpec.Spec.Transpose
 
-/-!
-# Value-level transpose correctness: the exchange buffers and the `skip_self` path
-
+/-! Value-level transpose correctness: the exchange buffers and the `skip_self` path.
 `crates/pencil-array` moves a distributed transpose through real payload buffers, and this
-module proves the value theorem through them instead of from region to region.
-
-- `sendBuffer` is `pack_source_regions`' flat send buffer of rank `cS`, indexed by
-  `PeerSlot.index`: peer `k`'s payload slot `s` for trailing index `e` sits at
-  `displacement k * extra + e * spatial_len k + s`, and holds the sender's own storage of the
-  coordinate that slot decodes to.
-- `exchangedBuffer` is the flat receive buffer of rank `c` after `exchange_payloads`. Its
-  slice for peer `j` is the sender `c[t := j]`'s slice for its peer `c t`, so the copy is
-  index arithmetic on the two flat buffers, and the slice lengths agree because the send and
-  receive regions are the same rectangle (theorem 2).
-- `unpackSlot` is `unpack_destination`, which reads the receive buffer at
-  `receive displacement j * extra + e * spatial_len j + payload`, spelled on `recvDisp`
-  (`unpackIndex`) rather than on the shared `PeerSlot` formula, and `unpackIndex_eq` says
-  that index is the one the exchange wrote.
-- `selfCopyValue` is `copy_self_region`, the direct copy that `skip_self` runs for the rank's
-  own peer, and `skipSelfAt` is the whole path: the direct copy for the self region and
-  `unpack_destination_except_self` for the rest.
-
-The end-to-end results are `distributedTranspose_owner_value` (every peer included) and
-`skipSelf_slot_value` (the same claim on the `skip_self` path). `unpack_write_unique`,
-`unpackSlot_writer` and `selfCopySlot_not_unpacked` give the exactly-once half.
-
-This module knows nothing about any Rust crate, MPI, or FFT backend.
--/
+module proves the value theorem through them instead of from region to region. -/
 
 namespace PencilSpec.Algorithm.TransposeExchange
 
@@ -39,13 +14,8 @@ open Finset
 
 /-! ## The flat send buffer of one rank -/
 
-/-- Logical-order reference model of `pack_source_regions`: the value the sender `cS`
-writes into its flat send buffer at the slot of peer `k`, trailing index `e` and
-logical payload slot `s`. Production `pack_source` (`pack_source_regions_skipping`)
-uses an agreed wire axis permutation `w` (preserving slice lengths and round-trip
-indices via `RegionWalk.permuted_pack_unpack_exchange_loop` and
-`permuted_packed_self_loop`), while the `#[cfg(test)]` `pack_source_regions`
-helper uses identity wire order. -/
+/-- Logical-order reference model of `pack_source_regions`: the value the sender `cS` writes into
+its flat send buffer at the slot of peer `k`, trailing index `e` and logical payload slot `s`. -/
 def packValue {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M) (cS : Fin M → ℕ)
     (extra : ℕ) (k : Fin (PS.parts t)) (e : Fin extra)
     (s : Fin (sendSize PS PD t cS k)) (src : (Fin M → ℕ) → ℕ → α) : α :=
@@ -73,8 +43,8 @@ theorem sendBuffer_index {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M
       packValue PS PD t cS extra x.1 x.2.1 x.2.2 src)
     (PeerSlot.peerEquiv_symm_index w)
 
-/-- Reading the flat send buffer at the index the equivalence gives a slot returns that
-slot's payload, which is the form the exchange uses. -/
+/-- Reading the flat send buffer at the index the equivalence gives a slot returns that slot's
+payload, which is the form the exchange uses. -/
 theorem sendBuffer_peerEquiv {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
     (cS : Fin M → ℕ) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α)
     (w : PeerSlot (PS.parts t) extra (sendSize PS PD t cS)) :
@@ -87,8 +57,8 @@ theorem sendBuffer_peerEquiv {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : F
       packValue PS PD t cS extra x.1 x.2.1 x.2.2 src)
     (Equiv.symm_apply_apply (PeerSlot.peerEquiv (PS.parts t) extra (sendSize PS PD t cS)) w)
 
-/-- The flat index of peer `k`'s slot is the segment start plus the payload slot, which is
-where `transfer_region_regions` puts it. -/
+/-- The flat index of peer `k`'s slot is the segment start plus the payload slot, which is where
+`transfer_region_regions` puts it. -/
 theorem sendIndex_seg {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (extra : ℕ)
     (k : Fin (PS.parts t)) (e : Fin extra) (s : Fin (sendSize PS PD t c k)) :
     PeerSlot.index (⟨k, e, s⟩ : PeerSlot (PS.parts t) extra (sendSize PS PD t c)) =
@@ -105,16 +75,15 @@ theorem sendSlot_card {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (cS : Fin M �
 
 /-! ## The exchange -/
 
-/-- **Theorem 2's slice lengths.** The sender's slice for receiver `c t` and the receiver's
-slice for sender `j` have the same length, because the two regions are the same rectangle.
-That is what makes the exchange a copy and not a re-pack. -/
+/-- **Theorem 2's slice lengths.** The sender's slice for receiver `c t` and the receiver's slice
+for sender `j` have the same length, because the two regions are the same rectangle. -/
 theorem recvSend_size {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (j : ℕ) :
     (recvRegion PS PD t c j).size =
       (sendRegion PS PD t (Function.update c t j) (c t)).size := by
   rw [sendRegion_of_recv]
 
-/-- The sender's payload slot that fills a receiver slot: the same trailing index and the
-same payload slot, moved across the equal slice lengths of `recvSend_size`. -/
+/-- The sender's payload slot that fills a receiver slot: the same trailing index and the same
+payload slot, moved across the equal slice lengths of `recvSend_size`. -/
 def exchangeSlot {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
     (j : Fin (PS.parts t)) (s : Fin (recvSize PS PD t c j)) :
     Fin (sendSize PS PD t (Function.update c t j.val) (c t)) :=
@@ -123,9 +92,8 @@ def exchangeSlot {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ
     rw [← recvSend_size PS PD t c j.val]
     exact s.isLt⟩
 
-/-- `exchange_payloads`, as a flat array of `recvLen` values: the receive buffer of rank `c`
-after the exchange. Flat index `i` of the receiver's buffer holds the sender's slot `c t` of
-the sender's own buffer, so the whole copy is index arithmetic on the two flat buffers. -/
+/-- `exchange_payloads`, as a flat array of `recvLen` values: the receive buffer of rank `c` after
+the exchange. -/
 noncomputable def exchangedBuffer {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
     (c : Fin M → ℕ) (hct : c t < PS.parts t) (extra : ℕ)
     (src : (Fin M → ℕ) → ℕ → α) : Fin (recvLen PS PD t c extra) → α :=
@@ -138,12 +106,9 @@ noncomputable def exchangedBuffer {N M : ℕ} {α : Type} (PS PD : Pencil N M) (
       (PeerSlot.peerEquiv (PS.parts t) extra
         (sendSize PS PD t (Function.update c t w.1.val)) send)
 
-/-- **The exchange is a slice copy.** The receiver's flat index of a peer slot holds the
-sender's flat index for its peer `c t`: same trailing index, same payload slot, and the
-sender's segment instead of the receiver's. `recvIndex_seg` and `sendIndex_seg` spell the two
-sides as `displacement * extra + e * spatial_len + payload`, which is where
-`transfer_region_regions` reads and writes, and `recvSend_size` says the two slices have the
-same length. -/
+/-- **The exchange is a slice copy.** The receiver's flat index of a peer slot holds the sender's
+flat index for its peer `c t`: same trailing index, same payload slot, and the sender's
+segment instead of the receiver's. -/
 theorem exchangedBuffer_index {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
     (c : Fin M → ℕ) (hct : c t < PS.parts t) (extra : ℕ)
     (src : (Fin M → ℕ) → ℕ → α)
@@ -162,8 +127,8 @@ theorem exchangedBuffer_index {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : 
           ⟨⟨c t, hct⟩, x.2.1, exchangeSlot PS PD t c x.1 x.2.2⟩))
     (PeerSlot.peerEquiv_symm_index w)
 
-/-- The receiver's flat index of peer `k`'s slot is that segment's start plus the payload
-slot, where the start is `recvDisp`'s, so this is the bridge between the displacement
+/-- The receiver's flat index of peer `k`'s slot is that segment's start plus the payload slot,
+where the start is `recvDisp`'s, so this is the bridge between the displacement
 `unpack_destination` counts with and the flat index the exchange writes. -/
 theorem recvIndex_seg {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (extra : ℕ)
     (k : Fin (PS.parts t)) (e : Fin extra) (s : Fin (recvSize PS PD t c k)) :
@@ -171,9 +136,8 @@ theorem recvIndex_seg {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M �
       recvSegStart PS PD t c extra k.val e.val + s.val :=
   by simp only [PeerSlot.index_mk, recvSegStart, recvDisp]
 
-/-- The slots of the receive buffer are exactly its indices: the exchange fills every index
-below `recvLen`, which is what `recvSeg_disjoint` and `recvSeg_lt_recvLen` say segment by
-segment. -/
+/-- The slots of the receive buffer are exactly its indices: the exchange fills every index below
+`recvLen`, which is what `recvSeg_disjoint` and `recvSeg_lt_recvLen` say segment by segment. -/
 theorem recvSlot_card {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (extra : ℕ) :
     Fintype.card (PeerSlot (PS.parts t) extra (recvSize PS PD t c)) =
       recvLen PS PD t c extra :=
@@ -181,12 +145,10 @@ theorem recvSlot_card {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M �
 
 /-! ## Unpacking the receive buffer -/
 
-/-- Logical-order reference model of `unpack_destination`'s read index: rank `c`
-reads its receive buffer for peer `j` at `receive displacement j * extra + e *
-spatial_len j + payload` (`recvSegStart`, which is `recvDisp` written out), where
-`payload` is the logical column-major slot of `g` inside the receive region.
-Production `unpack_destination` uses the agreed wire-permuted slot bridged in
-`RegionWalk.permuted_pack_unpack_exchange_loop`. -/
+/-- Logical-order reference model of `unpack_destination`'s read index: rank `c` reads its receive
+buffer for peer `j` at `receive displacement j * extra + e * spatial_len j + payload`
+(`recvSegStart`, which is `recvDisp` written out), where `payload` is the logical column-major
+slot of `g` inside the receive region. -/
 noncomputable def unpackIndex {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
     (extra : ℕ) (j : Fin (PS.parts t)) (e : Fin extra) (g : Fin N → ℕ)
     (hg : g ∈ (recvRegion PS PD t c j.val).toSet) : Fin (recvLen PS PD t c extra) :=
@@ -197,9 +159,9 @@ noncomputable def unpackIndex {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : 
       simpa only [recvSize] using Region.payload_lt (recvRegion PS PD t c j.val) g hg
     omega⟩
 
-/-- **The unpack reads the slot the exchange wrote.** `unpackIndex` is the flat index the
-exchange fills for that sender's slice, so the receive displacement `unpack_destination`
-counts with and the index the exchange writes are the same number. -/
+/-- **The unpack reads the slot the exchange wrote.** `unpackIndex` is the flat index the exchange
+fills for that sender's slice, so the receive displacement `unpack_destination` counts with
+and the index the exchange writes are the same number. -/
 theorem unpackIndex_eq {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (extra : ℕ)
     (j : Fin (PS.parts t)) (e : Fin extra) (g : Fin N → ℕ)
     (hg : g ∈ (recvRegion PS PD t c j.val).toSet) :
@@ -219,12 +181,10 @@ noncomputable def unpackSlot {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : F
     (hg : g ∈ (recvRegion PS PD t c j.val).toSet) : α :=
   exchangedBuffer PS PD t c hct extra src (unpackIndex PS PD t c extra j e g hg)
 
-/-- **The value a receive slot holds.** For a coordinate of the receive region of peer `j`
-and a trailing index `e`, the receive buffer after the exchange holds, at the receiver's flat
-index, the sender's own storage of that coordinate at the sender's slot
-`e * localLen + off layoutS g`. The chain is `pack_source_regions` (`sendBuffer_index`),
-`exchange_payloads` (`exchangedBuffer_index`), `unpackIndex_eq` for the read index, and
-`unpack_destination`, with theorem 2 identifying the send and receive regions. -/
+/-- **The value a receive slot holds.** For a coordinate of the receive region of peer `j` and a
+trailing index `e`, the receive buffer after the exchange holds, at the receiver's flat index,
+the sender's own storage of that coordinate at the sender's slot `e * localLen + off layoutS
+g`. -/
 theorem unpackSlot_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
     (c : Fin M → ℕ) (hct : c t < PS.parts t) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α)
     (j : Fin (PS.parts t)) (e : Fin extra) (g : Fin N → ℕ)
@@ -238,18 +198,18 @@ theorem unpackSlot_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M
   simp only [exchangedBuffer_index, sendBuffer_peerEquiv, packValue, exchangeSlot,
     sendRegion_of_recv, Region.payloadCoord_payload (recvRegion PS PD t c j.val) g hg]
 
-/-- A destination owner is a valid coordinate of the source's process grid too, the two
-pencils having the same process grid. -/
+/-- A destination owner is a valid coordinate of the source's process grid too, the two pencils
+having the same process grid. -/
 theorem valid_of_change {N M : ℕ} {PS PD : Pencil N M} {t : Fin M} (h : DecompChange PS PD t)
     {c : Fin M → ℕ} (hc : PD.Valid c) : PS.Valid c := by
   intro t'
   rw [h.parts]
   exact hc t'
 
-/-- **The writer of a destination slot.** The destination slot `e * localLen + off layoutD g`
-is written by unpacking the receive buffer of the peer `j` whose receive region holds `g`,
-at that very coordinate and trailing index: `unpack_write_unique` gives one writer per slot
-and `recvRegion_existsUnique` one peer per coordinate. -/
+/-- **The writer of a destination slot.** The destination slot `e * localLen + off layoutD g` is
+written by unpacking the receive buffer of the peer `j` whose receive region holds `g`, at
+that very coordinate and trailing index: `unpack_write_unique` gives one writer per slot and
+`recvRegion_existsUnique` one peer per coordinate. -/
 theorem unpackSlot_writer {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (h : DecompChange PS PD t)
     (c : Fin M → ℕ) (hc : PD.Valid c) (extra : ℕ) {g : Fin N → ℕ} (j : Fin (PS.parts t))
     (hj : g ∈ (recvRegion PS PD t c j).toSet) (e : Fin extra)
@@ -258,8 +218,8 @@ theorem unpackSlot_writer {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (h : Deco
   (unpack_write_unique PS PD t h c hc extra hlt).unique
     (unpackWriter_spec PS PD t h c hc extra _ hlt) ⟨hj, rfl⟩
 
-/-- **Theorem 4: the destination storage slot holds the source value.** For every in-bounds
-global coordinate `g`, destination owner `cD`, source owner `cS` and trailing index `e`, the
+/-- **Theorem 4: the destination storage slot holds the source value.** For every in-bounds global
+coordinate `g`, destination owner `cD`, source owner `cS` and trailing index `e`, the
 destination slot `e * localLen + off layoutD g` of `cD` is written by unpacking the receive
 buffer of the peer `j` that holds `g` (`unpackSlot_writer`), the value that arrives is the
 source storage of `g` (`unpackSlot_value` on the exchange buffers), and the sender the
@@ -276,10 +236,10 @@ theorem distributedTranspose_owner_value {N M : ℕ} {α : Type} (PS PD : Pencil
     rw [owner_eq_update PS PD t h hin hS hD, hpeer]
   rw [unpackSlot_value PS PD t cD (valid_of_change h hD.1 t) extra src j e g hj, hcs]
 
-/-- **Theorem 4 at a destination slot.** The destination slot `e * localLen + off layoutD g`
-of rank `cD` is written by unpacking the receive buffer of peer `j` at coordinate `g`, and the
-value is the source owner's: the writer is `(j, e, g)` and `unpackSlot` at that writer is
-`src cS (e * localLen + off layoutS g)`. -/
+/-- **Theorem 4 at a destination slot.** The destination slot `e * localLen + off layoutD g` of
+rank `cD` is written by unpacking the receive buffer of peer `j` at coordinate `g`, and the
+value is the source owner's: the writer is `(j, e, g)` and `unpackSlot` at that writer is `src
+cS (e * localLen + off layoutS g)`. -/
 theorem distributedTranspose_slot_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
     (h : DecompChange PS PD t) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α)
     {g : Fin N → ℕ} (hin : ∀ a, g a < PS.globalShape a) {cS cD : Fin M → ℕ}
@@ -296,8 +256,7 @@ theorem distributedTranspose_slot_value {N M : ℕ} {α : Type} (PS PD : Pencil 
 
 /-- A destination slot names its trailing index and its coordinate: the offset of an in-box
 coordinate is below `localLen`, so the trailing index is the quotient and the coordinate is
-the one whose offset is the remainder. The direct copy therefore writes every slot at most
-once. -/
+the one whose offset is the remainder. -/
 theorem dstSlot_inj {N M : ℕ} (PD : Pencil N M) (c : Fin M → ℕ) {g g' : Fin N → ℕ}
     (hg : g ∈ (PD.box c).toSet) (hg' : g' ∈ (PD.box c).toSet) {e e' : ℕ}
     (hs : dstSlot PD c e g = dstSlot PD c e' g') : e = e' ∧ g = g' := by
@@ -325,10 +284,7 @@ theorem dstSlot_inj {N M : ℕ} (PD : Pencil N M) (c : Fin M → ℕ) {g g' : Fi
     exact h
   exact ⟨rfl, Layout.off_injOn (PD.layout c) hg hg' hmod⟩
 
-/-- `copy_self_region`: the direct copy of the self region. `copy_self_region_regions` reads
-`source[e * localLen + off layoutS g]` and writes `destination[e * localLen + off layoutD g]`
-for the same global coordinate `g`, without touching a payload buffer; this is the value, and
-the destination slot is `dstSlot`. -/
+/-- `copy_self_region`: the direct copy of the self region. -/
 def selfCopyValue {N M : ℕ} {α : Type} (PS : Pencil N M) (c : Fin M → ℕ)
     (src : (Fin M → ℕ) → ℕ → α) (e : ℕ) (g : Fin N → ℕ) : α :=
   src c (e * (PS.layout c).localLen + (PS.layout c).off g)
@@ -365,10 +321,8 @@ theorem skipSelfAt_peer {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
   unfold skipSelfAt
   rw [ite_eq_right hne]
 
-/-- **`skip_self`, value preservation at one writer.** The combined path leaves, at the
-writer's destination slot, the value of the writer's coordinate in the source owner's storage.
-The self writer is the direct copy of `layoutS -> layoutD`, the other writers unpack, and in
-both cases the sender the path names is the source owner. -/
+/-- **`skip_self`, value preservation at one writer.** The combined path leaves, at the writer's
+destination slot, the value of the writer's coordinate in the source owner's storage. -/
 theorem skipSelfAt_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
     (h : DecompChange PS PD t) (c : Fin M → ℕ) (hc : PD.Valid c) (extra : ℕ)
     (w : Fin (PS.parts t) × Fin extra × (Fin N → ℕ))
@@ -392,10 +346,8 @@ theorem skipSelfAt_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M
 
 /-- **`skip_self`, value preservation at a destination slot.** For every in-bounds global
 coordinate `g`, its peer `j`, destination owner `cD`, source owner `cS` and trailing index
-`e`, the `skip_self` path leaves the source owner's value of `g` at the destination slot
-`e * localLen + off layoutD g`. That slot's writer is `(j, e, g)` (`unpackSlot_writer`), so
-the slot is the direct copy's when `j` is this rank and the unpack's otherwise, and
-`skipSelfAt_value` gives the value in both cases. -/
+`e`, the `skip_self` path leaves the source owner's value of `g` at the destination slot `e *
+localLen + off layoutD g`. -/
 theorem skipSelf_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
     (h : DecompChange PS PD t) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α)
     {g : Fin N → ℕ} (hin : ∀ a, g a < PS.globalShape a) {cS cD : Fin M → ℕ}
@@ -405,8 +357,8 @@ theorem skipSelf_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
       src cS (e.val * (PS.layout cS).localLen + (PS.layout cS).off g) :=
   skipSelfAt_value PS PD t h cD hD.1 extra (j, e, g) hj src hS hD hin
 
-/-- **`skip_self`, every slot is written.** Every destination slot of rank `c` belongs to the
-self region's direct copy or to the unpack of one other peer: `unpack_write_unique` names the
+/-- **`skip_self`, every slot is written.** Every destination slot of rank `c` belongs to the self
+region's direct copy or to the unpack of one other peer: `unpack_write_unique` names the
 slot's writer and `selfCopySlot_not_unpacked` keeps the two sets apart. -/
 theorem skipSelf_written {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (h : DecompChange PS PD t)
     (c : Fin M → ℕ) (hc : PD.Valid c) (extra i : ℕ)
@@ -421,10 +373,9 @@ theorem skipSelf_written {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (h : Decom
   · exact Or.inl (hself ▸ hspec.1)
   · exact Or.inr ⟨_, hself, hspec.1⟩
 
-/-- **`skip_self`, exactly-once writes.** A slot the direct copy writes is never one the
-unpack writes for another peer: the writer of that slot is unique (`unpack_write_unique`), the
-direct copy's writer is this rank's own peer, and an unpack writer must be a different peer.
-`skip_self` skips exactly that peer. -/
+/-- **`skip_self`, exactly-once writes.** A slot the direct copy writes is never one the unpack
+writes for another peer: the writer of that slot is unique (`unpack_write_unique`), the direct
+copy's writer is this rank's own peer, and an unpack writer must be a different peer. -/
 theorem selfCopySlot_not_unpacked {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
     (h : DecompChange PS PD t) (c : Fin M → ℕ) (hc : PD.Valid c) {g g' : Fin N → ℕ}
     (e e' : Fin extra) (hg : g ∈ (recvRegion PS PD t c (c t)).toSet)
@@ -439,10 +390,10 @@ theorem selfCopySlot_not_unpacked {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
     huniq.unique ⟨hg, rfl⟩ ⟨hg', hs⟩
   exact hj (congrArg (fun w => w.1.val) hw).symm
 
-/-- **`skip_self` at a destination slot.** The destination slot `e * localLen + off layoutD g`
-of rank `cD` is written by `skip_self` at the writer `(j, e, g)` -- the direct copy when `j` is
-this rank, the unpack of the receive buffer otherwise (`skipSelfAt_self`,
-`skipSelfAt_peer`) -- and the value is the source owner's. -/
+/-- **`skip_self` at a destination slot.** The destination slot `e * localLen + off layoutD g` of
+rank `cD` is written by `skip_self` at the writer `(j, e, g)` -- the direct copy when `j` is
+this rank, the unpack of the receive buffer otherwise (`skipSelfAt_self`, `skipSelfAt_peer`)
+-- and the value is the source owner's. -/
 theorem skipSelf_slot_value {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M)
     (h : DecompChange PS PD t) (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α)
     {g : Fin N → ℕ} (hin : ∀ a, g a < PS.globalShape a) {cS cD : Fin M → ℕ}

@@ -15,35 +15,18 @@ use crate::{
     },
 };
 
-/// A checked distributed transpose using one `MPI_Alltoallv`.
+/// Checked distributed transpose using one `MPI_Alltoallv`.
 ///
-/// [`Self::new`] and both execution methods are collective on the source
-/// topology's Cartesian communicator. Every rank must call the same API in the
-/// same order with the same source communicator context and matching
-/// source-to-destination layouts. Both execution methods additionally require
-/// every rank to use the same `T` with a correct
-/// [`Equivalence`](mpi::datatype::Equivalence) implementation. These are API
-/// contracts; descriptor checks can catch common mismatches but cannot prove
-/// type identity, the correctness of an unsafe `Equivalence` implementation,
-/// or communicator/collective-order correctness.
-///
-/// The source and destination pencils must share the same topology object,
-/// global shape, and differ in exactly one ordered decomposition position.
+/// [`Self::new`], [`Self::execute_views`], and [`Self::execute_in_place`] are
+/// collective on the source topology's Cartesian communicator (requiring
+/// matching communicator context, API, order, `T`, [`Equivalence`], shared
+/// topology object and global shape, and one changed decomposition slot).
 /// `workspace_requirements` and [`TransposeWorkspace::from_vecs`] are local
-/// operations and do not call MPI; requirements and workspace lengths are
-/// checked using initialized `len`, not capacity. Each peer count and
-/// displacement must fit `mpi::Count`. Segment ends and total lengths use
-/// checked `usize` arithmetic and need not fit `mpi::Count`. Execution validates
-/// every segment against its required initialized buffer prefix before payload
-/// communication starts.
-///
-/// [`Self::execute_views`] is out-of-place: it preserves the source and leaves
-/// the destination and workspace unchanged for ordinary descriptor or
-/// preflight errors. [`Self::execute_in_place`] instead replaces the active
-/// source layout on success; its ordinary descriptor or preflight errors leave
-/// the array state, contents, and workspace unchanged. MPI failures, arbitrary
-/// panics, and process loss do not guarantee that a `Result` is recovered or
-/// that storage remains unchanged.
+/// (`Vec::len`-checked); every peer count and displacement must fit
+/// `mpi::Count` (segment ends and totals use checked `usize`). Ordinary
+/// preflight errors return before payload communication, preserving source,
+/// destination/active array state, and workspace (MPI failures, panics, and
+/// rank loss have no global recovery guarantee).
 #[derive(Debug)]
 pub struct AllToAllvTransposePlan<const N: usize, const M: usize> {
     core: TransposePlanCore<N, M>,

@@ -1,13 +1,6 @@
-//! The unified distributed plans on a caller-supplied FFTW engine.
-//!
-//! The Fourier cases cover C2C, R2C, C2R and the overlapped route; the
-//! real-same cases cover R2R (DCT/DST I–IV) and DHT on the leading and strided
-//! axes, both FFTW planning modes, inverse-first execution, batch remainders
-//! and zero local-stage allocation against a zero-extent control.
-//!
-//! One MPI binary per invocation: run with
-//! `mpiexec --oversubscribe -n {1,4,6} ... --exact --ignored --test-threads=1`.
-//! The suite is opt-in because it needs both FFTW precisions on the host.
+//! Opt-in unified distributed C2C/R2C/C2R (incl. overlap) and R2R/DHT coverage on
+//! a caller-supplied FFTW engine (`f32`+`f64` host libs required; leading/strided
+//! axes, both planning modes, inverse-first, batch remainders, and zero-alloc vs zero-extent control).
 
 #![cfg(all(feature = "distributed", feature = "fftw"))]
 

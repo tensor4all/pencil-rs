@@ -2,28 +2,9 @@ import Mathlib.Data.Finset.Basic
 import Mathlib.Data.List.Perm.Basic
 import PencilSpec.Spec.Distribution
 
-/-!
-# First-principles collective agreement, reduction, and gather contracts
-
-Defines what collective preflight, global reductions, and root gather must
-guarantee independently of complemented-MAX (`!value`), chunked exchanges,
-or rank visitation order:
-
-- `CollectiveAgree` ("all ranks supplied identical values") vs
-  `CollectiveAllValid` ("all ranks passed `true`"): explicitly separated;
-  `agree_ne_allValid_on_all_false` witnesses that all-`false` satisfies
-  `CollectiveAgree` with `true` and `CollectiveAllValid` with `false`.
-- `MonoidReductionSpec`: partition invariance holds for exact associative,
-  commutative monoid operations (such as exact ordered min/max and Boolean
-  `any`/`all`). It is intentionally **not** stated for checked integer sums or
-  floating-point sums, whose overflow/rounding depends on grouping.
-- `CheckedSumContract`: separates exactness on success (`res = some v → v = exactSum`)
-  from order-dependent overflow failure.
-- `GatherPreservesValues`: root gather recovers every global `(g, e)` value
-  from its owning rank's local storage.
-
-This module imports only `Mathlib` and `Spec.Distribution`.
--/
+/-! First-principles collective agreement, reduction, and gather contracts. Defines what
+collective preflight, global reductions, and root gather must guarantee independently of
+complemented-MAX (`!value`), chunked exchanges, or rank visitation order: -/
 
 namespace PencilSpec.Spec.Collectives
 
@@ -31,8 +12,7 @@ open PencilSpec.Spec.Distribution
 
 /-! ## Collective agreement vs collective validity -/
 
-/-- Agreement contract: returns `true` iff every pair of ranks in `R` supplied
-equal values. -/
+/-- Agreement contract: returns `true` iff every pair of ranks in `R` supplied equal values. -/
 def CollectiveAgree {ι α : Type} (R : Finset ι) (f : ι → α) (res : Bool) : Prop :=
   res = true ↔ ∀ r₁ ∈ R, ∀ r₂ ∈ R, f r₁ = f r₂
 
@@ -51,9 +31,8 @@ theorem allValid_false_of_mem_false {ι : Type} {R : Finset ι} {ok : ι → Boo
       rw [hf] at hall
       cases hall
 
-/-- Agreement and validity are distinct contracts: when every rank supplies
-`false` on a nonempty communicator, all ranks agree (`true`), yet collective
-validity is `false`. -/
+/-- Agreement and validity are distinct contracts: when every rank supplies `false` on a nonempty
+communicator, all ranks agree (`true`), yet collective validity is `false`. -/
 theorem agree_ne_allValid_on_all_false {ι : Type} {R : Finset ι} (H : R.Nonempty) :
     CollectiveAgree R (fun _ : ι => false) true ∧
     CollectiveAllValid R (fun _ : ι => false) false := by
@@ -66,13 +45,11 @@ theorem agree_ne_allValid_on_all_false {ι : Type} {R : Finset ι} (H : R.Nonemp
 
 /-! ## Partition invariance for exact associative-commutative monoids -/
 
-/-- Exact fold of a partitioned sequence under an associative-commutative
-monoid operation. -/
+/-- Exact fold of a partitioned sequence under an associative-commutative monoid operation. -/
 def foldMonoid {α : Type} (op : α → α → α) (unit : α) (xs : List α) : α :=
   xs.foldl op unit
 
-/-- Fold over nested per-rank shards by folding each shard and then folding
-the shard results. -/
+/-- Fold over nested per-rank shards by folding each shard and then folding the shard results. -/
 def foldShards {α : Type} (op : α → α → α) (unit : α) (rs : List (List α)) : α :=
   (rs.map (foldMonoid op unit)).foldl op unit
 
@@ -139,16 +116,15 @@ theorem monoid_partition_invariant {α : Type} (op : α → α → α) (unit : �
 
 /-! ## Checked integer sums: exact value on success without false partition invariance -/
 
-/-- Exactness contract for checked integer summation: when it succeeds, it
-returns the exact mathematical integer sum. Overflow failure may legitimately
-depend on shard grouping and is not claimed to be partition-invariant. -/
+/-- Exactness contract for checked integer summation: when it succeeds, it returns the exact
+mathematical integer sum. -/
 def CheckedSumExactOnSuccess (eval : List (List ℤ) → Option ℤ) : Prop :=
   ∀ rs v, eval rs = some v → v = rs.flatten.sum
 
 /-! ## Root gather value preservation -/
 
-/-- Root gather recovers every global `(g, e)` value from its owning rank's
-local storage, independently of rank iteration order or wire framing. -/
+/-- Root gather recovers every global `(g, e)` value from its owning rank's local storage,
+independently of rank iteration order or wire framing. -/
 def GatherPreservesValues {N M : ℕ} {α : Type}
     (P : PencilDist N M)
     (srcSlot : (Fin M → ℕ) → (Fin N → ℕ) → ℕ → ℕ)
@@ -161,8 +137,8 @@ def GatherPreservesValues {N M : ℕ} {α : Type}
 
 /-! ## Asymmetric local preflight and staged agreement -/
 
-/-- Local failures keep their own error. A successful peer reports `peerError`
-when any participating rank rejects the preflight. -/
+/-- Local failures keep their own error. A successful peer reports `peerError` when any
+participating rank rejects the preflight. -/
 def agreePreflightWithPeer {iota Err alpha : Type} (R : Finset iota)
     (peerError : Err) (localRes : iota → Except Err alpha) (r : iota) : Except Err alpha :=
   if ∀ s ∈ R, (localRes s).isOk = true then localRes r

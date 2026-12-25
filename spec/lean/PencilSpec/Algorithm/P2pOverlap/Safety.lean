@@ -27,8 +27,8 @@ section Fused
 open PencilSpec.Algorithm.Preflight
 variable [NeZero n]
 
-/-- Agreement on the descriptor is independent of the two failure lanes.
-On agreement, the flags select the original post-check state. -/
+/-- Agreement on the descriptor is independent of the two failure lanes. On agreement, the flags
+select the original post-check state. -/
 theorem fused_preflight {k : ℕ} (words : Fin n → Fin k → ℕ)
     (bound : ∀ r i, words r i < 2 ^ 64) :
     let ranks := (Finset.univ : Finset (Fin n))

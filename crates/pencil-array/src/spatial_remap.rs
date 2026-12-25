@@ -151,30 +151,19 @@ struct PayloadLayout {
     receive_len: usize,
 }
 
-/// A reusable, collectively prepared affine redistribution plan.
+/// Reusable, collectively prepared affine redistribution plan.
 ///
-/// `prepare` and every `apply_views` call are collective over the source
-/// topology's full Cartesian communicator. The source and destination pencils
-/// must share that rank-local topology object and global shape; arbitrary
-/// decomposition and memory permutations are supported. Each logical point
-/// maps as `source[a] = (signs[a] * destination[a] + offsets[a]) mod extent[a]`.
-/// The raw `i128` offsets are collectively compared without normalization;
-/// reduction modulo the positive extent is used only while preparing routes.
-/// Every extra-shape group uses the same spatial map, and its axes are not
-/// transformed.
-///
-/// The plan owns the pencils, exact extra shape, descriptor, routes, a duplicated
-/// standard MPI datatype, and initialized send/receive storage. Reuse the plan
-/// for repeated calls with checked views of those layouts. `apply_views` does
-/// not allocate or call user `Clone`, `Default`, `Equivalence`, or datatype
-/// methods. Its collective preflight runs before packing and ordinary failures
-/// preserve both views and all plan contents. The payload type must have a
-/// correct unsafe `Equivalence` implementation whose typemap accesses only
-/// initialized fields within each `T`; the plan validates extent and true
-/// extent, but cannot prove a custom typemap's semantic correctness.
-///
-/// Drop the plan and its topology before MPI is finalized. MPI failures,
-/// process loss, and arbitrary panics are outside the recovery guarantee.
+/// `prepare` and `apply_views` are collective on the source topology's
+/// Cartesian communicator (pencils must share that topology object and global
+/// shape; arbitrary decompositions/permutations allowed). Maps logical points
+/// via `source[a] = (signs[a] * destination[a] + offsets[a]) mod extent[a]`
+/// across every extra-shape group (raw `i128` offsets are agreed before modulo
+/// reduction). Owns descriptor, routes, duplicated MPI datatype, and
+/// initialized send/receive buffers: `apply_views` is allocation-free without
+/// calling user `Clone`/`Default`/`Equivalence` hooks, and ordinary preflight
+/// errors leave views and plan state unchanged. Requires a sound `Equivalence`
+/// typemap within initialized `T` fields (extent/true-extent are checked). Drop
+/// before `MPI_Finalize`; MPI errors, panics, and rank loss have no recovery guarantee.
 pub struct SpatialRemapPlan<T, const N: usize, const M: usize> {
     source: Arc<Pencil<N, M>>,
     destination: Arc<Pencil<N, M>>,
@@ -212,16 +201,12 @@ impl<T, const N: usize, const M: usize> SpatialRemapPlan<T, N, M>
 where
     T: Equivalence + Copy,
 {
-    /// Collectively prepares a reusable affine redistribution plan.
+    /// Collectively prepares a reusable affine redistribution plan on the source communicator.
     ///
-    /// All ranks must use the same source communicator context, `T`, `N`, `M`,
-    /// call order, and correct `Equivalence` implementation. Preparation
-    /// compares the complete descriptor and allocates all routes and initialized
-    /// payload buffers before returning. `buffer_init` is copied into those
-    /// buffers; it need not implement `Default`. Zero-sized payload types are
-    /// rejected. Each peer count and displacement must fit `mpi::Count`;
-    /// segment ends and total lengths use checked `usize` arithmetic and need
-    /// not fit `mpi::Count`. Large-message chunking is not provided.
+    /// Requires matching communicator context, `T`, `N`, `M`, call order, and
+    /// `Equivalence`. Rejects ZSTs (`size_of::<T>() == 0`); fills payload
+    /// buffers from `buffer_init` (`Default` not required). Peer counts and
+    /// displacements must fit `mpi::Count` (no chunking; totals use checked `usize`).
     pub fn prepare(
         source: Arc<Pencil<N, M>>,
         destination: Arc<Pencil<N, M>>,
@@ -348,15 +333,11 @@ where
         })
     }
 
-    /// Collectively applies the prepared map to checked source and destination views.
+    /// Collectively applies the plan via one full-Cartesian `MPI_Alltoallv` (allocation-free).
     ///
-    /// View construction itself is local; callers must agree any failure there
-    /// before entering this method. This method first agrees the operation and
-    /// immutable plan descriptor, then validates extra shapes and pencil layouts
-    /// on all ranks. Only after successful validation does it pack, execute one
-    /// full-Cartesian `MPI_Alltoallv`, and unpack. It performs no Rust
-    /// allocation. Ordinary preflight errors leave source, destination, and all
-    /// plan contents unchanged.
+    /// Callers must agree local view-construction failures before entering.
+    /// Agrees operation/descriptor and validates layouts/extra shapes before
+    /// packing; ordinary preflight errors preserve `source`, `destination`, and `self`.
     pub fn apply_views(
         &mut self,
         source: crate::PencilArrayView<'_, T, N, M>,

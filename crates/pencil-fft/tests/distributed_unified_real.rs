@@ -1,15 +1,5 @@
-//! Numerics and collective contracts of the unified distributed R2C and
-//! standalone C2R plans.
-//!
-//! One MPI binary per invocation: the single test initializes MPI once and
-//! drops every topology and array before the universe is released. Run it with
-//! `mpiexec --oversubscribe -n {1,4,6} ... --test-threads=1`.
-//!
-//! Values are compared through their logical global indices, never by buffer
-//! order: the expected spectrum is a direct negative-sign DFT of an analytic
-//! real signal, not another FFT plan. Each comparison is relative to the
-//! largest local expected magnitude, with a floor of one: `1e-10` for `f64`
-//! and `1e-4` for `f32`.
+//! Numerics and collective contracts of unified distributed R2C and standalone
+//! C2R plans against a direct global-coordinate DFT (`f64` rel bound `1e-10`, `f32` `1e-4`, floor `1`).
 
 #[path = "support/array.rs"]
 mod array;

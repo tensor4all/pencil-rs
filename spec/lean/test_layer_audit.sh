@@ -23,8 +23,7 @@ new_case() {
   mkdir -p "$dir/.lake/build/lib/lean"
   cp -R PencilSpec PencilSpec.lean audit_layers.py verify_lean.sh aeneas_kernels.tsv aeneas_registry.py \
     lakefile.toml lake-manifest.json lean-toolchain "$dir/"
-  # Share pre-built external packages (Mathlib, Batteries, ...) without mutating
-  # the caller's .lake/build directory: copy only PencilSpec's own small .lake/build.
+  # Symlink pre-built external packages; copy only PencilSpec's own .lake/build.
   ln -s "$PACKAGES_DIR" "$dir/.lake/packages"
   cp -R "$BUILD_DIR/." "$dir/.lake/build/"
   printf '%s' "$dir"
@@ -77,9 +76,7 @@ reject_outside_ns() {
     "$edge" "$hdr" "$inside" "$after"
 }
 
-# 1. Valid forward wrappers (Algorithm -> Spec, Impl -> Algorithm), including
-# an interpolated string containing `'{'` char literal and non-interpolating
-# functions `id! "{"` and `Helper.s! "{"`, must pass.
+# 1. Valid forward wrappers (Algorithm -> Spec, Impl -> Algorithm) and string/brace cases.
 case_dir=$(new_case valid_wrappers)
 write_mod "$case_dir" Algorithm/SpecWrapper <<'LEAN'
 import PencilSpec.Spec.Fft
@@ -241,7 +238,7 @@ expect_manifest_rejected() {
 mock_repo=$(new_mock_repo clean_manifests)
 expect_manifest_accepted clean_manifests "$mock_repo" 'clean mock repository was rejected'
 
-# 27. Omitting the Rust entry from `ScalarKernel.sha256` must be rejected by verify_lean.sh Step B.
+# 27. Reject omitted Rust entry, tampered digest, orphan/newline manifests, missing workflow path, or missing banner.
 mock_repo=$(new_mock_repo omitted_manifest_entry)
 grep 'ScalarKernel\.lean' PencilSpec/Impl/ScalarKernel.sha256 > "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.sha256"
 if (cd "$mock_repo/spec/lean" && SKIP_LAYER_MUTATIONS=1 bash verify_lean.sh) >"$tmp/omitted_manifest_entry.out" 2>&1; then
@@ -255,7 +252,6 @@ if ! grep -F 'Rust/Lean Aeneas extraction manifest mismatch' "$tmp/omitted_manif
 fi
 printf 'omitted_manifest_entry: rejected (Rust/Lean Aeneas extraction manifest mismatch)\n'
 
-# 27a-27d. Tampered digest, orphan manifest, newline-joined manifest, additional kernel, and banner check.
 mock_repo=$(new_mock_repo tampered_manifest_entry)
 # No `sed -i` in this file: GNU and BSD sed disagree on its argument.
 sed '1s/^[0-9a-f]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' \
@@ -302,7 +298,6 @@ cp "$tmp/ScalarKernel.lean" "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.l
 expect_manifest_rejected bannerless_registered "$mock_repo" \
   'spec/lean/PencilSpec/Impl/ScalarKernel.lean is registered for scalar_kernel but lacks the Aeneas banner'
 
-# 27f. Malformed registries must be rejected by both the checker and verify_lean.sh Step A.
 bad_registry() {
   local name=$1 content=$2 diagnostic=$3 repo
   repo=$(new_mock_repo "$name")

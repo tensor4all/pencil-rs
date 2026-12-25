@@ -1,8 +1,8 @@
 import PencilSpec.Algorithm.FftCollectionProtocol.Model
 
-/-! The concrete protocol refines `Spec.DistributedFft`: every single call meets
-`RunContract`, an in-flight carrier stutters on its snapshot, and the collection
-machine refines `collectionSystem` with the exact per-rank error labels. -/
+/-! The concrete protocol refines `Spec.DistributedFft`: every single call meets `RunContract`, an
+in-flight carrier stutters on its snapshot, and the collection machine refines
+`collectionSystem` with the exact per-rank error labels. -/
 namespace PencilSpec.Algorithm.FftCollectionProtocol.Safety
 
 open PencilSpec.Spec.DistributedFft PencilSpec.Spec.Protocol
@@ -10,8 +10,8 @@ open PencilSpec.Algorithm.FftCollectionProtocol.Model
 
 variable {n m : ℕ} {α : Type}
 
-/-- `run.validate` reads `in_place`, `overlap` and the transport method, all fixed
-by the agreed headers and descriptor, so it accepts or rejects on every rank. -/
+/-- `run.validate` reads `in_place`, `overlap` and the transport method, all fixed by the agreed
+headers and descriptor, so it accepts or rejects on every rank. -/
 theorem runValidate_uniform_after_begin [NeZero n] {calls : Fin n → RankCall}
     (coll : (calls 0).collection = true) (bounded : ∀ r, (calls r).Bounded)
     (wf : ∀ r, (calls r).WellFormed) (header : Agreed fun s => (calls s).headerWords)
@@ -69,8 +69,8 @@ theorem done_carrier [NeZero n] {j : Job n α} {x : Fin n → Member α} {ws : F
 
 /-! ## The standalone call sequence -/
 
-/-- The caller-visible carrier refines the abstract carrier: it stutters while a
-call is in flight, though Rust's carrier is `Poisoned`, and publishes once. -/
+/-- The caller-visible carrier refines the abstract carrier: it stutters while a call is in
+flight, though Rust's carrier is `Poisoned`, and publishes once. -/
 theorem runner_refines_carrier [NeZero n] (r : Fin n) :
     (runner (n := n) (α := α)).Refines carrierSystem fun s => inFlightCarrier s r where
   initial := by
@@ -109,10 +109,9 @@ theorem runner_busy {a : Runner n α} (h : runner.Reachable a) : BusyInv a := by
     | advance => exact inv
     | _ => trivial
 
-/-- In every reachable in-place call in flight, Rust's carrier is `Poisoned` while
-the caller-visible snapshot stutters on `.active dir`: the agreed preflight let
-the call start only from that state. The `Poisoned` half holds by the definition
-of `physicalCarrier`; the `.active` half rests on the preflight. -/
+/-- In every reachable in-place call in flight, Rust's carrier is `Poisoned` while the
+caller-visible snapshot stutters on `.active dir`: the agreed preflight let the call start
+only from that state. -/
 theorem inFlight_hides_poison {x : Fin n → Member α} {ws : Fin n → Ws} {j : Job n α} {l : ℕ}
     (reach : runner.Reachable (.busy x ws j l)) (ip : j.run.inPlace = true) (r : Fin n) :
     physicalCarrier (.busy x ws j l) r = .poisoned ∧
@@ -149,11 +148,7 @@ private theorem runner_leaves_state {x : ℕ → Runner n α} (trace : runner.Tr
   · exact disabled (fixed k hk ▸ en k hk (fixed k hk))
   · exact moved.2 ((fixed k hk).trans (fixed (k + 1) (by omega)).symm)
 
-/-- Weak fairness of the active call alone returns it, whatever the caller does
-next. The standalone in-place panic is `unwound`, which has no successor. This
-holds by construction: a busy call is a countdown over its route gates with a
-reply fixed at `start`, so it shows only that no gate blocks in the model, not
-that MPI delivers. -/
+/-- Weak fairness of the active call alone returns it, whatever the caller does next. -/
 theorem runner_active_returns {x : ℕ → Runner n α} (trace : runner.Trace x) (fair : runner.Fair x)
     (i : ℕ) {xs : Fin n → Member α} {ws : Fin n → Ws} {j : Job n α} {l : ℕ}
     (atCall : x i = .busy xs ws j l) : ∃ k ≥ i, ∃ y next, x k = .idle y next := by
@@ -213,8 +208,8 @@ theorem pre_spec {b : CBatch n m α} (usable : ∀ r, (b.work r).poisoned = fals
     (i : Fin m) : s.pre b r i = preflight s.spec b.abs r i :=
   pre_usable (s.job i) (b.column i) (usable r)
 
-/-- Members before `k` are committed, later ones are untouched, and the shared
-workspace is unchanged, so member `k` meets its own agreed preflight again. -/
+/-- Members before `k` are committed, later ones are untouched, and the shared workspace is
+unchanged, so member `k` meets its own agreed preflight again. -/
 def Inv : Machine n m α → Prop
   | .ready b => ∀ r, (b.work r).poisoned = false
   | .checking b i => entryError s.spec.headers s.spec.descriptor s.spec.run = none ∧
@@ -350,9 +345,9 @@ theorem executing_descriptorAgreed {b0 b : CBatch n m α} {k : ℕ}
     simp only [entryError, Setup.spec, hdesc] at he
     split_ifs at he
 
-/-- In a reachable execution step every member passed preflight and the collection
-already agreed the plan descriptor (`executing_descriptorAgreed`), while `begin_run`
-performs no heap allocation; therefore member `k`'s inner checked call never rejects. -/
+/-- In a reachable execution step every member passed preflight and the collection already agreed
+the plan descriptor (`executing_descriptorAgreed`), while `begin_run` performs no heap
+allocation; therefore member `k`'s inner checked call never rejects. -/
 theorem executing_invoke_not_rejected {b0 b : CBatch n m α} {k : ℕ} (h : k < m)
     (reach : (system s).Reachable (.executing b0 b k)) (errors : Fin n → Error) :
     (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work ≠ .rejected errors :=
@@ -364,8 +359,8 @@ def Simulates : Label n m → CollectionState n m α → CollectionState n m α 
   | .internal, x, y => x = y
   | .step op out, x, y => CollectionStep s.spec op out x y
 
-/-- Each concrete step is one labelled specification step, or a stutter. Every
-rank's label is its own error, with peers reporting `PeerPreflight`. -/
+/-- Each concrete step is one labelled specification step, or a stutter. Every rank's label is its
+own error, with peers reporting `PeerPreflight`. -/
 theorem fftCollection_perRank_labelled_refines {l : Label n m} {a b : Machine n m α}
     (reach : (system s).Reachable a) (step : Move s l a b) :
     Simulates s l (view a) (view b) := by
@@ -481,11 +476,9 @@ theorem collection_terminates : (system s).Terminates done measure Nat.lt := by
   · rintro a b - isDone ⟨l, step⟩
     cases step <;> simp [done] at isDone
 
-/-- Deadlock freedom and weak-fair completion or abort of a collection, with its
-fail-stop and suffix guarantees; weak-fair return of an active standalone call
-(the standalone in-place panic is `unwound` and excluded); and the poison rules.
-The absence of `PeerExecution` holds by construction, since a concrete member
-reply carries one outcome for every rank. -/
+/-- Deadlock freedom and weak-fair completion or abort of a collection, with its fail-stop and
+suffix guarantees; weak-fair return of an active standalone call (the standalone in-place
+panic is `unwound` and excluded); and the poison rules. -/
 theorem fftCollection_safety_and_progress :
     (∀ a, (system s).Reachable a → ¬ done a → (system s).Enabled a) ∧
     (∀ x : ℕ → Machine n m α, (system s).Trace x → (system s).Fair x →

@@ -6,29 +6,9 @@ import PencilSpec.Impl.MpiProtocolKernelRefinement
 import PencilSpec.Impl.RefinementCommon
 
 /-!
-# Rust-to-Algorithm-to-Spec refinement for the chunked and raw MPI checks
-
-Connects the chunked (`PNCHUNK4`) and raw MPI functions of
-`crates/pencil-io/src/mpi_protocol_kernel.rs` (extracted in `Impl.MpiProtocolKernel`) to
-`Algorithm.IoChunkedRaw` and `Spec.IoPersistence`. Every theorem holds for both 32-bit and
-64-bit `usize` and proves the outer Aeneas `ok` (no panic, no overflow) with the exact result.
-`wordAt bytes o` is the little-endian `u64` at byte `o`.
-- Chunked framing: `chunked_validate_prefix_refines_spec`,
-  `chunked_parse_scalar_header_refines_spec` and `chunked_parse_ranks_refines_spec` give the
-  exact magic, version, length, size and rank-word rules. `chunked_parse_scalar_precedes_ranks`
-  shows that `chunked.rs::parse` reports a retired scalar type before reading the rank words.
-- Chunked geometry: `chunked_header_geometry_refines_algorithm` against `headerGeometrySpec`
-  (layout rules, `Algorithm.IoChunkedRaw.chunkedHeaderBytes` within 1 MiB, payload end within
-  `usize` and `i64`), with `chunked_header_geometry_ok`,
-  `chunked_header_geometry_global_overflow_first` and `chunked_geometry_offsets_end`, which joins
-  it to `Algorithm.IoChunkedRaw.chunked_offsets_disjoint_and_cover`. `chunked_rank_step_spec` is
-  `Algorithm.IoChunkedRaw.chunkedRankStep` without overflow.
-- Raw reads: `raw_payload_bounds_refines_spec` (exact `RawGlobalPayload`, `RawPayloadEnd`,
-  `RawOffset` priority) and `raw_payload_bounds_ok`, `raw_file_size_sufficient_spec`,
-  `raw_component_width_spec`, and `raw_read_refines_spec`, which composes them with
-  `Algorithm.IoChunkedRaw.rawRead_refines_spec` into `Spec.IoPersistence.RawReadContract`.
-- Big-endian swap: `swap_component_endianness_refines_reverseChunks` (both errors leave
-  `bytes` unchanged) and `swap_component_endianness_involutive`.
+# Rust-to-Algorithm-to-Spec refinement for chunked (`PNCHUNK4`) and raw MPI checks
+Connects `Impl.MpiProtocolKernel` chunked/raw functions (32/64-bit `usize`, panic/overflow-free `ok`)
+to `Algorithm.IoChunkedRaw` and `Spec.IoPersistence`.
 -/
 
 namespace PencilSpec.Impl.ChunkedRawRefinement

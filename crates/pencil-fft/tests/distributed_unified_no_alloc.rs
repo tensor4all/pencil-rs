@@ -1,12 +1,5 @@
-//! Local-stage allocation behaviour of the unified distributed plans.
-//!
-//! The counter records Rust allocator calls on the calling thread, including
-//! descriptor, agreement and transport metadata. The complex cases compare
-//! cold caller and steady-state calls across shapes. The real cases also run
-//! a zero-extent control to detect allocations that recur on every FFT call.
-//!
-//! One MPI binary per invocation: run with `mpiexec --oversubscribe -n {1,4,6}
-//! ... --test-threads=1`.
+//! Thread-local Rust allocation checks on unified distributed plans (cold vs
+//! steady-state complex calls across shapes, plus zero-extent real controls).
 
 #[path = "support/alloc_harness.rs"]
 mod alloc_harness;

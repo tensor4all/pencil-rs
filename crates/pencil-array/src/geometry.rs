@@ -6,10 +6,7 @@ use crate::{
     scalar_kernel::{PartitionKernelError, partition_range_bounds},
 };
 
-/// Partitions `0..length` using the floor rule, allowing empty local ranges.
-///
-/// Rank `coordinate` owns `floor(length * coordinate / parts)` through
-/// `floor(length * (coordinate + 1) / parts)`, with an exclusive end.
+/// Partitions `0..length` into `[floor(length * coordinate / parts), floor(length * (coordinate + 1) / parts))` (may be empty).
 pub fn partition_range(
     length: usize,
     parts: usize,

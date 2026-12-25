@@ -1,8 +1,7 @@
 import PencilSpec.Spec.IoSession
 import PencilSpec.Algorithm.IoFormat
 
-/-! Named MPI records. Native reads supply header fields and byte slices. A
-failed read is distinct from a successful read of malformed metadata. -/
+/-! Named MPI records. -/
 namespace PencilSpec.Algorithm.IoSession.NamedScan
 
 open PencilSpec.Spec.IoSession PencilSpec.Spec.IoPersistence IoFormat
@@ -48,8 +47,8 @@ def acceptRecord (f : Fields) : Option ℕ := do
   guard supported
   return bytes
 
-/-- After the two separate zero-first counts, the writer rechecks the wire
-prefixes only if the combined count is zero. -/
+/-- After the two separate zero-first counts, the writer rechecks the wire prefixes only if the
+combined count is zero. -/
 def writerCheckedProduct (global extra : List ℕ) : Option ℕ := do
   let x ← elementCountImpl wordMax global
   let y ← elementCountImpl wordMax extra
@@ -491,8 +490,8 @@ theorem scanRoot_retired_scalar_not_tail {c : Container} {n p seen limit bytes}
   exact prefix_error reach (left + 1) (by
     simpa [commit] using scan_retired_at long valid header body fresh check marker)
 
-/-- The commit marker is checked before support: an uncommitted retired
-record ends the scan as a tail instead of failing. -/
+/-- The commit marker is checked before support: an uncommitted retired record ends the scan as a
+tail instead of failing. -/
 theorem scanRoot_uncommitted_retired_is_tail {c : Container} {n p seen limit bytes}
     (reach : Prefix c n p seen) (room : n < limit) (long : 72 ≤ c.size - p)
     (valid : validHeader c.size p (c.atOffset p))
@@ -630,8 +629,8 @@ structure Report where
   size : ℕ
   events : List Event
 
-/-- Successful transport supplies the same bytes on non-root ranks. The root
-keeps the original scan; all peers reconstruct their own record lists. -/
+/-- Successful transport supplies the same bytes on non-root ranks. The root keeps the original
+scan; all peers reconstruct their own record lists. -/
 def scanFileBounded {n : ℕ} [NeZero n] (c : Container) (limit chunk : ℕ)
     (sizes : Fin n → ℕ) : Except ScanStatus (Fin n → Report) := do
   if ¬ (∀ r, sizes r = c.size) then throw .agreement

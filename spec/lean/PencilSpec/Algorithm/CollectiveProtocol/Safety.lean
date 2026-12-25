@@ -51,8 +51,8 @@ theorem all_waiting (hr : (protocol p).Reachable s) :
   | blocks | rejected => right; simp [observe, successors]; split <;> simp
   | _ => right; simp [observe, successors]
 
-/-- For the fixed wire plans, each exchange uses the count matrix after
-`counts` (prepare) or the matrix supplied by the prepared plan (apply). -/
+/-- For the fixed wire plans, each exchange uses the count matrix after `counts` (prepare) or the
+matrix supplied by the prepared plan (apply). -/
 private theorem exchange_has_counts (a : Api) (f : String) (i : ℕ) (c : Call)
     (obs : (trace a f)[i]? = some c) (exchange : c.phase = "indices" ∨ c.phase = "values") :
     a = .apply ∨ (a = .prepare ∧ (trace .prepare f).findIdx (fun x => x.phase == "counts") < i) := by

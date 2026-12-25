@@ -1,56 +1,7 @@
 import PencilSpec.Algorithm.TransposeExchange
 
-/-!
-# The region walk of a transpose
-
-`TransposeDistributed.lean` and `TransposeExchange.lean` specify which storage value each
-payload slot holds. This module models the region-walk loops of
-`crates/pencil-array/src/transpose.rs` and proves that each valid lane's read and write
-indices agree with that specification.
-
-The model has `N = n + 1` spatial axes. Axis `0` is the run; the outer axes `1 ..< n + 1`
-are `Fin n`, reached through `Fin.succ`.
-
-- `Walk` is `RegionWalk`: `start`, `extent` and `stride`. `regionWalk` is `region_walk`, with
-  `start = Layout.off r.lo`, `extent = Region.ext` and `stride = Layout.stride`. `Preflight` is
-  its checks: the region lies in the local box and is nonempty on every axis.
-- `Cursor` is the moving state: the outer counters and the storage offset. `advanceOuter` is
-  `advance_region` as a recursion over the outer axes. It bumps the first counter that can move
-  and adds its stride, or it first subtracts `counter * stride`, resets the counter to `0` and
-  carries into the remaining axes. `Walk.cursorAt p` is the cursor after `p` advances, the one
-  run `p` uses: both copy loops `break` before advancing past the last run.
-- `payloadCopy` is lane `i` of run `p` of `copy_region_payload` in either direction, with its
-  `payload_offset` (`payloadStart`), and `betweenCopy` the same lane of `copy_region_between`.
-  Each spells the contiguous `copy_from_slice` and the strided loop separately. `sendWalk` and
-  `recvWalk` are the logical-order walks (`copy_self_region_regions` uses them for both
-  out-of-place `AllToAllvTransposePlan` and `PointToPointTransposePlan` self-peer copies);
-  production wire transfers (`transfer_region_regions`) use `permutedSendWalk` and
-  `permutedRecvWalk` (`permuted_region_walk`) under an agreed wire axis permutation `w`.
-
-The proofs.
-
-- `advanceOuter_spec`: from an in-range cursor with a next run, one advance keeps the
-  counters in range, adds one to their mixed-radix number, and preserves
-  `offset = start + Σ counter * stride`. `cursorAt_spec` and `cursorAt_counter` iterate
-  that result: the counters of run `p` are the outer digits of `p`.
-- `cursorAt_off`: lane `i` of run `p` sits at `offset + i * runStride`, which is
-  `Layout.off (payloadCoord (p * runLen + i))`. `cursorAt_runStart` is lane `0`, and
-  `cursorAt_coord` reads that coordinate as `r.lo` plus the lane and the counters.
-- `payloadCopy_pack`, `payloadCopy_unpack` (the same pairs swapped, `payloadCopy_unpack_swap`)
-  and `betweenCopy_eq` give every lane's indices from that one coordinate. `slot_run`,
-  `slot_inj`, `lane_coord` and `storage_inj` say each payload slot is one lane (by `/` and `%`),
-  each lane is one coordinate, and distinct lanes write distinct storage positions.
-- `pack_loop`, `unpack_loop` and `self_loop` add the trailing block `e * localLen` and the
-  segment starts: the pack writes `PeerSlot.index` with `packValue`, the unpack reads
-  `unpackIndex` and writes `dstSlot`, and the self copy reads `selfCopyValue`'s index and
-  writes `dstSlot`.
-
-The model uses `ℕ` indices and does not model sequential memory updates. `usize` overflow,
-`max_offset`, the MPI `Count` limits, the `debug_assert`s and the `expect` paths are outside
-it. Rust skips empty regions and zero extra counts. The nonempty-region proofs use
-`Preflight` or an in-range slot; pack and unpack take `e : Fin extra`. The self-copy
-formula takes `e : ℕ`; the Rust caller supplies its range.
--/
+/-! The region walk of a transpose. `TransposeDistributed.lean` and `TransposeExchange.lean`
+specify which storage value each payload slot holds. -/
 
 namespace PencilSpec.Algorithm.RegionWalk
 
@@ -68,9 +19,7 @@ structure Cursor (n : ℕ) where
   /-- The storage offset of the current run's first element. -/
   offset : ℕ
 
-/-- `advance_region` over the outer axes, first axis first. An axis that can move counts up and
-adds its stride; an axis that wraps first gives back `counter * stride`, resets to `0` and
-carries into the rest. No outer axis left: nothing moves. -/
+/-- `advance_region` over the outer axes, first axis first. -/
 def advanceOuter : (n : ℕ) → (Fin n → ℕ) → (Fin n → ℕ) → Cursor n → Cursor n
   | 0, _, _, cur => cur
   | _ + 1, ext, stride, cur =>
@@ -129,8 +78,8 @@ def regionWalk {n : ℕ} (L : Layout (n + 1)) (r : Region (n + 1)) : Walk n wher
   extent := r.ext
   stride := L.stride
 
-/-- The checks `region_walk` makes before it builds a walk: the region lies inside the local
-box and is nonempty on every axis. -/
+/-- The checks `region_walk` makes before it builds a walk: the region lies inside the local box
+and is nonempty on every axis. -/
 structure Preflight {N : ℕ} (L : Layout N) (r : Region N) : Prop where
   /-- `requested.start >= local.start`. -/
   lo_le : ∀ a, L.lo a ≤ r.lo a
@@ -150,16 +99,15 @@ def payloadStart (runLen : ℕ) : ℕ → ℕ
   | p + 1 => payloadStart runLen p + runLen
 
 /-- `copy_region_payload`, lane `i` of run `p`: the (read, write) indices inside the source and
-destination slices. `payloadIsDestination` is `PAYLOAD_IS_DESTINATION`: `true` packs storage
-into the payload, `false` unpacks the payload into storage. -/
+destination slices. -/
 def payloadCopy {n : ℕ} (w : Walk n) (payloadIsDestination : Bool) (p i : ℕ) : ℕ × ℕ :=
   if payloadIsDestination then
     (runIndex w.runStride (w.cursorAt p).offset i, payloadStart w.runLen p + i)
   else
     (payloadStart w.runLen p + i, runIndex w.runStride (w.cursorAt p).offset i)
 
-/-- `copy_region_between`, lane `i` of run `p`: the source and destination indices.
-Both walks advance between successive runs. The copy is contiguous only when both runs are. -/
+/-- `copy_region_between`, lane `i` of run `p`: the source and destination indices. Both walks
+advance between successive runs. The copy is contiguous only when both runs are. -/
 def betweenCopy {n : ℕ} (ws wd : Walk n) (p i : ℕ) : ℕ × ℕ :=
   if ws.runStride = 1 ∧ wd.runStride = 1 then
     ((ws.cursorAt p).offset + i, (wd.cursorAt p).offset + i)
@@ -170,17 +118,11 @@ section Walks
 
 variable {n M : ℕ} (PS PD : Pencil (n + 1) M) (t : Fin M)
 
-/-- The logical-order `storage_walk` of the send region in the source layout.
-`copy_self_region_regions` reads the self region with it; production wire
-packing uses `permutedSendWalk` (`permuted_region_walk`) with an agreed wire
-permutation `w`. -/
+/-- The logical-order `storage_walk` of the send region in the source layout. -/
 def sendWalk (c : Fin M → ℕ) (k : ℕ) : Walk n :=
   regionWalk (PS.layout c) (sendRegion PS PD t c k)
 
-/-- The logical-order `storage_walk` of the receive region in the destination
-layout. `copy_self_region_regions` writes the self region with it; production
-wire unpacking uses `permutedRecvWalk` (`permuted_region_walk`) with an agreed
-wire permutation `w`. -/
+/-- The logical-order `storage_walk` of the receive region in the destination layout. -/
 def recvWalk (c : Fin M → ℕ) (j : ℕ) : Walk n :=
   regionWalk (PD.layout c) (recvRegion PS PD t c j)
 
@@ -191,10 +133,9 @@ end Walks
 theorem finColOff_zero (n : ℕ) (d : Fin n → ℕ) : finColOff n d (fun _ => 0) = 0 := by
   induction n <;> simp [finColOff, *]
 
-/-- **One advance.** If the counters are in range and the current run is not the last, the
-advance keeps the counters in range, moves to the next mixed-radix number, and keeps the offset
-at `base + Σ counter * stride`. When an axis wraps, `counter + 1 = extent` and the next number
-exists in the remaining axes, so the subtraction gives back exactly what that axis added. -/
+/-- **One advance.** If the counters are in range and the current run is not the last, the advance
+keeps the counters in range, moves to the next mixed-radix number, and keeps the offset at
+`base + Σ counter * stride`. -/
 theorem advanceOuter_spec (n : ℕ) (ext stride : Fin n → ℕ) (cur : Cursor n) (base : ℕ)
     (hc : ∀ j, cur.counter j < ext j) (hnext : finColOff n ext cur.counter + 1 < ∏ j, ext j)
     (ho : cur.offset = base + ∑ j, cur.counter j * stride j) :
@@ -246,8 +187,8 @@ theorem advanceOuter_spec (n : ℕ) (ext stride : Fin n → ℕ) (cur : Cursor n
         simp only [Fin.cons_zero, Fin.cons_succ, Nat.zero_mul, Nat.zero_add]
         exact hsum
 
-/-- A length-1 outer axis carries at once: its counter stays `0` and its stride never enters
-the offset, which is why `advance_region` subtracts before it adds. -/
+/-- A length-1 outer axis carries at once: its counter stays `0` and its stride never enters the
+offset, which is why `advance_region` subtracts before it adds. -/
 theorem advanceOuter_unit (n : ℕ) (ext stride : Fin (n + 1) → ℕ) (cur : Cursor (n + 1))
     (hext : ext 0 = 1) (hc : cur.counter 0 = 0) :
     advanceOuter (n + 1) ext stride cur =
@@ -273,8 +214,8 @@ theorem outerExt_pos (w : Walk n) (h : 0 < w.outerLen) (j : Fin n) : 0 < w.outer
     omega
   · exact hpos
 
-/-- **The cursor of run `p`.** For every run, the counters are in range, their mixed-radix
-number is `p`, and the offset is `start + Σ counter * stride`. -/
+/-- **The cursor of run `p`.** For every run, the counters are in range, their mixed-radix number
+is `p`, and the offset is `start + Σ counter * stride`. -/
 theorem cursorAt_spec (w : Walk n) (p : ℕ) (hp : p < w.outerLen) :
     (∀ j, (w.cursorAt p).counter j < w.outerExt j) ∧
       finColOff n w.outerExt (w.cursorAt p).counter = p ∧
@@ -334,8 +275,8 @@ theorem regionWalk_size : (regionWalk L r).outerLen * (regionWalk L r).runLen = 
 
 variable {L r}
 
-/-- The coordinate of payload slot `p * runLen + i`: lane `i` on axis `0` and the outer
-digits of `p` on the other axes. -/
+/-- The coordinate of payload slot `p * runLen + i`: lane `i` on axis `0` and the outer digits of
+`p` on the other axes. -/
 theorem payloadCoord_run (h : Preflight L r) (p i : ℕ) (hi : i < (regionWalk L r).runLen) :
     r.payloadCoord (p * (regionWalk L r).runLen + i) =
       fun a => r.lo a + (Fin.cons i (finColDecode n (regionWalk L r).outerExt p) : Fin (n + 1) → ℕ) a := by
@@ -347,8 +288,8 @@ theorem payloadCoord_run (h : Preflight L r) (p i : ℕ) (hi : i < (regionWalk L
     Nat.div_eq_of_lt hi]
   rfl
 
-/-- **The counters are the coordinate.** Payload slot `p * runLen + i` decodes to `r.lo` plus
-lane `i` on axis `0` and the counters of run `p` on the outer axes. -/
+/-- **The counters are the coordinate.** Payload slot `p * runLen + i` decodes to `r.lo` plus lane
+`i` on axis `0` and the counters of run `p` on the outer axes. -/
 theorem cursorAt_coord (h : Preflight L r) (p i : ℕ) (hp : p < (regionWalk L r).outerLen)
     (hi : i < (regionWalk L r).runLen) :
     r.payloadCoord (p * (regionWalk L r).runLen + i) =
@@ -438,8 +379,8 @@ theorem lane_coord (h : Preflight L r) {p i : ℕ} (hp : p < (regionWalk L r).ou
     Nat.div_eq_of_lt hi, Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt hi]
   exact ⟨Nat.add_zero p, rfl⟩
 
-/-- **The pack.** Lane `i` of run `p` reads the storage offset of the coordinate that payload
-slot `p * runLen + i` decodes to and writes that payload slot, for both copy forms. -/
+/-- **The pack.** Lane `i` of run `p` reads the storage offset of the coordinate that payload slot
+`p * runLen + i` decodes to and writes that payload slot, for both copy forms. -/
 theorem payloadCopy_pack (h : Preflight L r) (p i : ℕ) (hp : p < (regionWalk L r).outerLen)
     (hi : i < (regionWalk L r).runLen) :
     payloadCopy (regionWalk L r) true p i =
@@ -480,18 +421,13 @@ theorem storage_inj (h : Preflight L r) {p i p' i' : ℕ} (hp : p < (regionWalk 
 
 end Copy
 
-/-! ## Three-dimensional payload tiles (historical strip model)
-
-For a contiguous third storage axis, visiting a strip of adjacent `z` values at
-each `(x,y)` keeps the logical payload column-major. Production
-`copy_region_payload` and `copy_region_between` in `transpose.rs` now use the
-cache-oblivious 2D divide-and-conquer paths formalized in `Oblivious2D` below. -/
+/-! ## Three-dimensional payload tiles (historical strip model) -/
 section Tiles
 
 variable {L : Layout 3} {r : Region 3} {width : ℕ}
 
-/-- A valid strip and a lane in that strip determine one coordinate, including
-when the last strip is shorter than `width`. -/
+/-- A valid strip and a lane in that strip determine one coordinate, including when the last strip
+is shorter than `width`. -/
 theorem strip_unique (hw : 0 < width) (z extent : ℕ) (hz : z < extent) :
     ∃! pair : ℕ × ℕ, pair.1 * width + pair.2 = z ∧
       pair.2 < min width (extent - pair.1 * width) := by
@@ -533,8 +469,8 @@ private lemma walk3d_offsets {L : Layout 3} {r : Region 3} (h : Preflight L r)
     simp only [payloadCopy, runIndex_eq, payloadStart_eq, Bool.false_eq_true, ↓reduceIte] <;>
     rw [show (regionWalk L r).runStride = L.stride 0 from rfl, hoff] <;> rfl
 
-/-- A tile visits run `z * extent[1] + y`. Its computed storage index and
-payload index are exactly those of the original walk in both directions. -/
+/-- A tile visits run `z * extent[1] + y`. Its computed storage index and payload index are
+exactly those of the original walk in both directions. -/
 theorem strip_offsets (h : Preflight L r) (unit : L.stride 2 = 1)
     (tile lane y x : ℕ) (clip : lane < min width (r.ext 2 - tile * width))
     (hy : y < r.ext 1) (hx : x < r.ext 0) :
@@ -551,8 +487,8 @@ theorem strip_offsets (h : Preflight L r) (unit : L.stride 2 = 1)
     rw [unit, Nat.mul_one]; unfold storage; omega
   exact ⟨hsl, hst ▸ hp1, hst ▸ hp2⟩
 
-/-- Inverse of the flattened `(z,y,x)` index. Together with `strip_unique`
-this supplies the unique tile visit for every slot. -/
+/-- Inverse of the flattened `(z,y,x)` index. Together with `strip_unique` this supplies the
+unique tile visit for every slot. -/
 theorem strip_decode (h : Preflight L r) (k : ℕ) (hk : k < r.size) :
     let p := k / r.ext 0
     p / r.ext 1 < r.ext 2 ∧ p % r.ext 1 < r.ext 1 ∧ k % r.ext 0 < r.ext 0 ∧
@@ -566,17 +502,7 @@ theorem strip_decode (h : Preflight L r) (k : ℕ) (hk : k < r.size) :
 
 end Tiles
 
-/-! ## Cache-oblivious 2D divide-and-conquer region transfers
-
-Production `transpose.rs::copy_region_payload` and `transpose.rs::copy_region_between`
-replace fixed strip tiling with recursive halving `copy_2d_oblivious_copy`
-(via `copy_2d_oblivious_with`, `RECURSION_BASE = 16`). Below we model the full
-recursive visitation order (`obliviousVisit`), prove it visits every
-`(r, c) ∈ [r0, r0 + dr) × [c0, c0 + dc)` exactly once (`obliviousVisit_perm`,
-`obliviousVisit_nodup`, `obliviousVisit_mem_iff`), and prove that every
-`Strided2d` construction in `copy_region_payload` and `copy_region_between`
-yields the exact `(storage, payload)` or `(src_storage, dst_storage)` offset
-pair of `payloadCopy` / `betweenCopy`. -/
+/-! ## Cache-oblivious 2D divide-and-conquer region transfers -/
 section Oblivious2D
 
 /-- Row-major coordinate list of the rectangle `[r0, r0 + dr) × [c0, c0 + dc)`. -/
@@ -596,8 +522,8 @@ def obliviousVisit (r0 dr c0 dc : ℕ) : List (ℕ × ℕ) :=
 termination_by dr + dc
 decreasing_by all_goals omega
 
-/-- Exact `(src_offset, dst_offset)` formula evaluated for each `(r, c)` in the
-base case of `copy_2d_oblivious_with` for a `Strided2d` descriptor. -/
+/-- Exact `(src_offset, dst_offset)` formula evaluated for each `(r, c)` in the base case of
+`copy_2d_oblivious_with` for a `Strided2d` descriptor. -/
 def strided2dOffsets (srcBase dstBase srcColStride dstRowStride r c : ℕ) : ℕ × ℕ :=
   (srcBase + r + c * srcColStride, dstBase + r * dstRowStride + c)
 
@@ -638,8 +564,8 @@ theorem rectCoords_col_split_perm (r0 dr c0 dc1 dc2 : ℕ) :
     rw [hrow] at hswap
     exact hswap.trans (List.Perm.append_left _ (ih (r0 + 1)))
 
-/-- Full recursive completeness: `obliviousVisit` is a permutation of the
-row-major rectangle `[r0, r0 + dr) × [c0, c0 + dc)`. -/
+/-- Full recursive completeness: `obliviousVisit` is a permutation of the row-major rectangle
+`[r0, r0 + dr) × [c0, c0 + dc)`. -/
 theorem obliviousVisit_perm (r0 dr c0 dc : ℕ) :
     (obliviousVisit r0 dr c0 dc).Perm (rectCoords r0 dr c0 dc) := by
   unfold obliviousVisit
@@ -687,8 +613,8 @@ theorem rectCoords_nodup (r0 dr c0 dc : ℕ) : (rectCoords r0 dr c0 dc).Nodup :=
       rw [rectCoords_mem_iff] at hp1 hp2
       omega
 
-/-- Every coordinate in `[r0, r0 + dr) × [c0, c0 + dc)` is visited by
-`obliviousVisit`, and no out-of-range coordinate is visited. -/
+/-- Every coordinate in `[r0, r0 + dr) × [c0, c0 + dc)` is visited by `obliviousVisit`, and no
+out-of-range coordinate is visited. -/
 theorem obliviousVisit_mem_iff (r0 dr c0 dc r c : ℕ) :
     (r, c) ∈ obliviousVisit r0 dr c0 dc ↔ r0 ≤ r ∧ r < r0 + dr ∧ c0 ≤ c ∧ c < c0 + dc :=
   (obliviousVisit_perm r0 dr c0 dc).mem_iff.trans (rectCoords_mem_iff r0 dr c0 dc r c)
@@ -697,8 +623,8 @@ theorem obliviousVisit_mem_iff (r0 dr c0 dc r c : ℕ) :
 theorem obliviousVisit_nodup (r0 dr c0 dc : ℕ) : (obliviousVisit r0 dr c0 dc).Nodup :=
   (obliviousVisit_perm r0 dr c0 dc).nodup_iff.mpr (rectCoords_nodup r0 dr c0 dc)
 
-/-- Recursive halving at `mid = lo + (hi - lo) / 2` partitions a non-singleton
-range `[lo, hi)` into two strictly smaller, disjoint, exhaustive subranges. -/
+/-- Recursive halving at `mid = lo + (hi - lo) / 2` partitions a non-singleton range `[lo, hi)`
+into two strictly smaller, disjoint, exhaustive subranges. -/
 theorem obliviousSplit_partition (lo hi : ℕ) (h : lo + 1 < hi) :
     let mid := lo + (hi - lo) / 2
     lo < mid ∧ mid < hi ∧
@@ -710,9 +636,9 @@ theorem obliviousSplit_partition (lo hi : ℕ) (h : lo + 1 < hi) :
   refine ⟨h1, h2, fun i => ?_⟩
   omega
 
-/-- 3D payload `copy_2d_oblivious_copy` with `stride[1] = 1` visits the exact same
-`(storage, payload)` index pair as `payloadCopy (regionWalk L r)` in both
-packing (`true`) and unpacking (`false`) directions. -/
+/-- 3D payload `copy_2d_oblivious_copy` with `stride[1] = 1` visits the exact same `(storage,
+payload)` index pair as `payloadCopy (regionWalk L r)` in both packing (`true`) and unpacking
+(`false`) directions. -/
 theorem oblivious_payload_3d_stride1_offsets {L : Layout 3} {r : Region 3}
     (h : Preflight L r) (unit : L.stride 1 = 1)
     {x y z : ℕ} (hx : x < r.ext 0) (hy : y < r.ext 1) (hz : z < r.ext 2) :
@@ -784,8 +710,8 @@ theorem oblivious_payload_2d_stride1_offsets {L : Layout 2} {r : Region 2}
   refine ⟨h1, ?_⟩
   rw [payloadCopy_unpack_swap, h1]; ext <;> dsimp [srcUnpack, dstPack, dstUnpack, srcPack] <;> omega
 
-/-- All six 3D `copy_region_between` `copy_2d_oblivious_copy` paths visit the exact
-`(src_storage, dst_storage)` offset pair of `betweenCopy`. -/
+/-- All six 3D `copy_region_between` `copy_2d_oblivious_copy` paths visit the exact `(src_storage,
+dst_storage)` offset pair of `betweenCopy`. -/
 theorem oblivious_between_3d_offsets {Ls Ld : Layout 3} {r : Region 3}
     (hs : Preflight Ls r) (hd : Preflight Ld r)
     {x y z : ℕ} (hx : x < r.ext 0) (hy : y < r.ext 1) (hz : z < r.ext 2) :
@@ -805,8 +731,8 @@ theorem oblivious_between_3d_offsets {Ls Ld : Layout 3} {r : Region 3}
       show (regionWalk Ld r).runStride = Ld.stride 0 from rfl, hsrc, hdst]
 
 /-- Exact verification of all six `Strided2d` constructions in 3D
-`transpose.rs::copy_region_between` (unified over all six distinct unit-stride
-axis pairs `(0,1), (1,0), (0,2), (2,0), (1,2), (2,1)`) against `betweenCopy`. -/
+`transpose.rs::copy_region_between` (unified over all six distinct unit-stride axis pairs
+`(0,1), (1,0), (0,2), (2,0), (1,2), (2,1)`) against `betweenCopy`. -/
 theorem oblivious_between_3d_strided2d_offsets {Ls Ld : Layout 3} {r : Region 3}
     (hs : Preflight Ls r) (hd : Preflight Ld r)
     {x y z : ℕ} (hx : x < r.ext 0) (hy : y < r.ext 1) (hz : z < r.ext 2) :
@@ -871,19 +797,11 @@ theorem betweenCopy_coord (hs : Preflight Ls r) (hd : Preflight Ld r) {g : Fin (
 
 end Between
 
-/-! ## Wire-axis permutation invariance (`permuted_region_walk` / `choose_wire_permutation`)
-
-Production `transpose.rs::permuted_region_walk` packs and unpacks each peer
-rectangle in an agreed wire axis order `w` chosen from `(source.permutation(),
-destination.permutation())` by `choose_wire_permutation`. Re-indexing both
-layouts and the shared rectangle by `w` preserves storage offsets, preflight
-validity, and elementwise pack/unpack round-trip, while ensuring `runStride = 1`
-(contiguous `memcpy`) on the side matching `w`. -/
+/-! ## Wire-axis permutation invariance (`permuted_region_walk` / `choose_wire_permutation`) -/
 section WirePermutation
 
-/-- Re-indexes a layout's logical axes by wire permutation `w`: wire axis `k`
-denotes logical axis `w k`, and memory position `m` holds wire axis
-`w.symm (L.perm m)`. -/
+/-- Re-indexes a layout's logical axes by wire permutation `w`: wire axis `k` denotes logical axis
+`w k`, and memory position `m` holds wire axis `w.symm (L.perm m)`. -/
 def permuteLayout {N : ℕ} (w : Equiv.Perm (Fin N)) (L : Layout N) : Layout N where
   lo k := L.lo (w k)
   hi k := L.hi (w k)
@@ -933,10 +851,10 @@ theorem permuteLayout_self_stride_zero {n : ℕ} (L : Layout (n + 1)) :
   rw [hperm] at h0
   simpa using h0
 
-/-- For any agreed wire permutation `w` and any logical point `g ∈ r.toSet`,
-packing via `regionWalk (permuteLayout w Ls) (permuteRegion w r)` writes
-`Ls.off g` to payload slot `s`, and unpacking via `regionWalk (permuteLayout w Ld)
-(permuteRegion w r)` reads that exact payload slot `s` and writes `Ld.off g`. -/
+/-- For any agreed wire permutation `w` and any logical point `g ∈ r.toSet`, packing via
+`regionWalk (permuteLayout w Ls) (permuteRegion w r)` writes `Ls.off g` to payload slot `s`,
+and unpacking via `regionWalk (permuteLayout w Ld) (permuteRegion w r)` reads that exact
+payload slot `s` and writes `Ld.off g`. -/
 theorem permuted_pack_unpack_roundtrip {n : ℕ} (w : Equiv.Perm (Fin (n + 1)))
     {Ls Ld : Layout (n + 1)} {r : Region (n + 1)}
     (hs : Preflight Ls r) (hd : Preflight Ld r) {g : Fin (n + 1) → ℕ} (hg : g ∈ r.toSet) :
@@ -1008,8 +926,8 @@ private lemma send_of_recv_preflight {c : Fin M → ℕ} {j : ℕ} {g : Fin (n +
   exact preflight_inter_left _ _ _ fun a => by
     have hlt := lo_lt_hi_of_mem _ hg a; rwa [← sendRegion_of_recv] at hlt
 
-/-- The modeled pack lane for peer `k`, trailing index `e` and payload slot `s` reads
-`packValue` from source storage and has the write index `PeerSlot.index` for that slot. -/
+/-- The modeled pack lane for peer `k`, trailing index `e` and payload slot `s` reads `packValue`
+from source storage and has the write index `PeerSlot.index` for that slot. -/
 theorem pack_loop {α : Type} (cS : Fin M → ℕ) (extra : ℕ) (k : Fin (PS.parts t)) (e : Fin extra)
     (s : Fin (sendSize PS PD t cS k)) (src : (Fin M → ℕ) → ℕ → α) :
     s.val / (sendWalk PS PD t cS k).runLen < (sendWalk PS PD t cS k).outerLen ∧
@@ -1028,8 +946,8 @@ theorem pack_loop {α : Type} (cS : Fin M → ℕ) (extra : ℕ) (k : Fin (PS.pa
   exact ⟨hp, hi, by simp [sendWalk, payloadCopy_pack h _ _ hp hi, hk, packValue],
     by simp [sendWalk, payloadCopy_pack h _ _ hp hi, hk, sendIndex_seg]⟩
 
-/-- The modeled unpack lane for peer `j`, trailing index `e` and coordinate `g` has read
-index `unpackIndex` in the receive buffer and write index `dstSlot` in destination storage. -/
+/-- The modeled unpack lane for peer `j`, trailing index `e` and coordinate `g` has read index
+`unpackIndex` in the receive buffer and write index `dstSlot` in destination storage. -/
 theorem unpack_loop (c : Fin M → ℕ) (extra : ℕ) (j : Fin (PS.parts t)) (e : Fin extra)
     {g : Fin (n + 1) → ℕ} (hg : g ∈ (recvRegion PS PD t c j).toSet) :
     (recvRegion PS PD t c j).payload g / (recvWalk PS PD t c j).runLen <
@@ -1057,8 +975,8 @@ theorem selfRegion_eq (c : Fin M → ℕ) :
     sendRegion PS PD t c (c t) = recvRegion PS PD t c (c t) := by
   unfold sendRegion recvRegion; rw [Function.update_eq_self]
 
-/-- An in-place self lane unpacks the original value from the *send* segment.
-The receive walk supplies the relative lane, not its receive displacement. -/
+/-- An in-place self lane unpacks the original value from the *send* segment. The receive walk
+supplies the relative lane, not its receive displacement. -/
 theorem packed_self_loop {α : Type} (c : Fin M → ℕ) (hc : c t < PS.parts t)
     (extra : ℕ) (e : Fin extra) {g : Fin (n + 1) → ℕ}
     (hg : g ∈ (recvRegion PS PD t c (c t)).toSet) (src : (Fin M → ℕ) → ℕ → α) :
@@ -1084,9 +1002,8 @@ theorem packed_self_loop {α : Type} (c : Fin M → ℕ) (hc : c t < PS.parts t)
       (PS.layout c).off ((sendRegion PS PD t c (c t)).payloadCoord slot)) = _
     rw [selfRegion_eq, Region.payloadCoord_payload _ _ hg]; rfl
 
-/-- The modeled self-copy lane for coordinate `g` and trailing index `e` reads
-`selfCopyValue` from source storage and has the write index `dstSlot`. The Rust caller
-supplies `e` in `0 ..< extra_count`, and both walks cover the same rectangle. -/
+/-- The modeled self-copy lane for coordinate `g` and trailing index `e` reads `selfCopyValue`
+from source storage and has the write index `dstSlot`. -/
 theorem self_loop {α : Type} (c : Fin M → ℕ) (e : ℕ) {g : Fin (n + 1) → ℕ}
     (hg : g ∈ (recvRegion PS PD t c (c t)).toSet) (src : (Fin M → ℕ) → ℕ → α) :
     (recvRegion PS PD t c (c t)).payload g / (sendWalk PS PD t c (c t)).runLen <
@@ -1112,18 +1029,15 @@ theorem self_loop {α : Type} (c : Fin M → ℕ) (e : ℕ) {g : Fin (n + 1) →
   exact ⟨hp, hi, by simp [recvWalk, betweenCopy_coord hs hd hg, selfCopyValue],
     by simp [recvWalk, betweenCopy_coord hs hd hg, dstSlot]⟩
 
-/-- **Wire-permuted distributed pack/exchange/unpack composition.** Under any
-agreed wire permutation `w` (`transpose.rs::choose_wire_permutation`), for every
-destination rank `c`, sender peer `j`, trailing extra index `e`, and coordinate
-`g ∈ recvRegion PS PD t c j`:
-- the permuted payload slot `s` lies inside both the sender's and receiver's
-  peer slice (`sendSize` / `recvSize`);
-- the sender's `permutedSendWalk` reads `(PS.layout cS).off g` in extra block `e`
-  and writes flat send-buffer index `sendSegStart ... + s = PeerSlot.index ⟨⟨c t, hct⟩, e, s⟩`;
-- the receiver's `permutedRecvWalk` reads flat receive-buffer index
-  `recvSegStart ... + s = PeerSlot.index ⟨j, e, s⟩` (the exact slot copied from
-  the sender's `PeerSlot.index ⟨⟨c t, hct⟩, e, s⟩` by `exchange_payloads`) and
-  writes `dstSlot PD c e.val g`. -/
+/-- **Wire-permuted distributed pack/exchange/unpack composition.** Under any agreed wire
+permutation `w` (`transpose.rs::choose_wire_permutation`), for every destination rank `c`,
+sender peer `j`, trailing extra index `e`, and coordinate `g ∈ recvRegion PS PD t c j`: - the
+permuted payload slot `s` lies inside both the sender's and receiver's peer slice (`sendSize`
+/ `recvSize`); - the sender's `permutedSendWalk` reads `(PS.layout cS).off g` in extra block
+`e` and writes flat send-buffer index `sendSegStart ... + s = PeerSlot.index ⟨⟨c t, hct⟩, e,
+s⟩`; - the receiver's `permutedRecvWalk` reads flat receive-buffer index `recvSegStart ... + s
+= PeerSlot.index ⟨j, e, s⟩` (the exact slot copied from the sender's `PeerSlot.index ⟨⟨c t,
+hct⟩, e, s⟩` by `exchange_payloads`) and writes `dstSlot PD c e.val g`. -/
 theorem permuted_pack_unpack_exchange_loop {α : Type} (w : Equiv.Perm (Fin (n + 1)))
     (c : Fin M → ℕ) (hct : c t < PS.parts t) (extra : ℕ) (j : Fin (PS.parts t)) (e : Fin extra)
     {g : Fin (n + 1) → ℕ} (hg : g ∈ (recvRegion PS PD t c j.val).toSet)
@@ -1168,11 +1082,10 @@ theorem permuted_pack_unpack_exchange_loop {α : Type} (w : Equiv.Perm (Fin (n +
   exact ⟨hsSend, hsRecv, hwsEq ▸ hps1, hwsEq ▸ hps2, hpd1, hpd2, by rw [hp'],
     by rw [hp', sendIndex_seg], by rw [hu', recvIndex_seg], by rw [hu']; rfl⟩
 
-/-- **Wire-permuted in-place self-unpack composition.** Under any agreed wire
-permutation `w`, packing the self peer (`k = c t`) with `permutedSendWalk`
-reads `selfCopyValue` and writes flat send-buffer index `sendSegStart ... + s`,
-and in-place unpacking with `permutedRecvWalk` reads that exact flat send-buffer
-index and writes `dstSlot PD c e.val g`. -/
+/-- **Wire-permuted in-place self-unpack composition.** Under any agreed wire permutation `w`,
+packing the self peer (`k = c t`) with `permutedSendWalk` reads `selfCopyValue` and writes
+flat send-buffer index `sendSegStart ... + s`, and in-place unpacking with `permutedRecvWalk`
+reads that exact flat send-buffer index and writes `dstSlot PD c e.val g`. -/
 theorem permuted_packed_self_loop {α : Type} (w : Equiv.Perm (Fin (n + 1)))
     (c : Fin M → ℕ) (hc : c t < PS.parts t) (extra : ℕ) (e : Fin extra)
     {g : Fin (n + 1) → ℕ} (hg : g ∈ (recvRegion PS PD t c (c t)).toSet)

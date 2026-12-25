@@ -1,14 +1,6 @@
-//! Whole-process Rust live-byte accounting for the public read paths.
-//!
-//! The measured quantity is the peak of *requested live bytes* handed to the
-//! global allocator. It is neither RSS nor the allocation MPI and HDF5 perform
-//! natively. A process-wide counter is only meaningful on one rank, so the test
-//! refuses to run otherwise.
-//!
-//! The fixture is large enough that a second payload buffer is visible: E =
-//! 2 * 256 * 1024 = 524,288 `Complex<f64>` elements, one payload P = 8 MiB. The
-//! old helper keeps the byte staging and a typed `Vec<T>` alive together, so its
-//! peak grows by about 2P. The target is one payload plus 1 MiB of slack.
+//! Whole-process Rust live-byte peak accounting for public read paths (one rank
+//! only; measures requested `GlobalAlloc` live bytes, not RSS or native MPI/HDF5
+//! allocations, on an 8 MiB `Complex<f64>` payload with a `P + 1 MiB` peak cap).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
@@ -44,16 +36,10 @@ const WIDTH: usize = 16;
 const PAYLOAD_BYTES: usize = ELEMENTS * WIDTH;
 const LIMIT_BYTES: usize = PAYLOAD_BYTES + 1024 * 1024;
 
-// Collection fixture: two members of `ExtraShape([1])` whose combined payload
-// is exactly `PAYLOAD_BYTES`.
 const MEMBERS: usize = 2;
 const MEMBER_ELEMENTS: usize = ELEMENTS / MEMBERS;
 type Array = PencilArray<Complex<f64>, 2, 2>;
 type ViewMut<'a> = PencilArrayViewMut<'a, Complex<f64>, 2, 2>;
-
-// ---------------------------------------------------------------------------
-// Allocator accounting
-// ---------------------------------------------------------------------------
 
 static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -123,11 +109,8 @@ impl Sample {
     }
 }
 
-/// Snapshots live bytes, resets the peak to that baseline, runs the read, and
-/// snapshots the peak again before anything else can allocate.
+/// Snapshots live bytes, resets peak, runs `operation` (`--test-threads=1`), and reads peak.
 fn measure<T>(path: &'static str, operation: impl FnOnce() -> T) -> (T, Sample) {
-    // The test binary runs one test on one rank with `--test-threads=1`, so no
-    // other Rust allocation can interleave with the measured call.
     let baseline = LIVE_BYTES.load(Ordering::SeqCst);
     PEAK_BYTES.store(baseline, Ordering::SeqCst);
     let result = operation();
@@ -251,13 +234,7 @@ fn allocator_self_check() {
     drop(retained);
 }
 
-// ---------------------------------------------------------------------------
-// Values and their independent oracle
-// ---------------------------------------------------------------------------
-
-// Real and imaginary parts draw from different tables, so a component swap or a
-// lost sign cannot pass. Signed zero, subnormals, infinities and NaN payloads
-// are all present; the comparison is on `to_bits()`, never on `==`.
+// Distinct re/im bit tables (`to_bits()` checked) covering +/-0, subnormals, +/-Inf, and NaNs.
 const SPECIAL: [(u64, u64); 8] = [
     (0x0000_0000_0000_0000, 0x8000_0000_0000_0000),
     (0x8000_0000_0000_0000, 0x0000_0000_0000_0000),
@@ -402,10 +379,6 @@ fn write_big_endian_payload(path: &Path) {
     std::fs::write(path, &bytes).expect("raw fixture");
 }
 
-// ---------------------------------------------------------------------------
-// Non-self-inverse three-axis permutation (correctness, outside measurement)
-// ---------------------------------------------------------------------------
-
 fn three_axis_permutation_case(world: &mpi::topology::SimpleCommunicator, directory: &Path) {
     let topology = MpiTopology::<2>::new(world, [1, 1]).expect("3-axis topology");
     let extra = ExtraShape::new([2]).expect("extra shape");
@@ -472,10 +445,6 @@ fn three_axis_permutation_case(world: &mpi::topology::SimpleCommunicator, direct
 fn oracle(e: usize, x: usize, y: usize, z: usize) -> i32 {
     1000 * e as i32 + 100 * x as i32 + 10 * y as i32 + z as i32
 }
-
-// ---------------------------------------------------------------------------
-// The memory test
-// ---------------------------------------------------------------------------
 
 fn measured<E: std::fmt::Debug>(
     samples: &mut Vec<Sample>,

@@ -1,9 +1,6 @@
 import PencilSpec.Algorithm.FftCollectionProtocol.Safety
 
-/-! The ten protocol mutations of #339 and #358. Each starts from a state the
-concrete model reaches, takes the real step with one targeted edit, and shows
-that the specification rejects the edited step. Two ranks, two members, one
-transition. Two witnesses show steps the specification accepts. -/
+/-! The ten protocol mutations of #339 and #358. -/
 namespace PencilSpec.Algorithm.FftCollectionProtocol.Mutations
 
 open PencilSpec.Spec.DistributedFft PencilSpec.Spec.Protocol
@@ -11,8 +8,8 @@ open PencilSpec.Algorithm.FftCollectionProtocol.Model PencilSpec.Algorithm.FftCo
 
 /-! ## Fixtures -/
 
-/-- Representative abstract descriptor fixture (`scalarWidth = 8` for `f64`,
-abstract revision tag `0`). -/
+/-- Representative abstract descriptor fixture (`scalarWidth = 8` for `f64`, abstract revision tag
+`0`). -/
 def desc (method : Method) : DescriptorFields :=
   ⟨[4, 4], [2], [], 8, [1, 1], (1, 1), 0, 0, 0, method, false, [0, 0, 0], 0⟩
 
@@ -83,8 +80,8 @@ theorem running_returned {n m : ℕ} {α : Type} [NeZero n] {c : Collection n m 
     | fail _ bad => exact .inr ⟨_, _, bad⟩
   · cases eq
 
-/-- With two members, a return needs member 0 completed (success or a failure at
-member 1) unless the failure is at member 0. -/
+/-- With two members, a return needs member 0 completed (success or a failure at member 1) unless
+the failure is at member 0. -/
 theorem reject_two {n : ℕ} [NeZero n] {α : Type} {c : Collection n 2 α} {B B' : Batch n 2 α}
     (ρ : Fin n) (notDone : B'.member ρ 0 ≠ Completed c.run (B.member ρ 0) (c.expected ρ 0))
     (first : ∀ errors, ¬ FailureAt c 0 B B' errors) :
@@ -105,8 +102,8 @@ def rejectSecond : Fin 2 → Fin 2 → Option Error :=
 
 def s1 : Setup 2 2 ℕ := uniform false false rejectSecond fun _ => quiet
 
-/-- Executing member 0 before member 1 is preflighted publishes a write together
-with a preflight rejection, which must leave every array unchanged. -/
+/-- Executing member 0 before member 1 is preflighted publishes a write together with a preflight
+rejection, which must leave every array unchanged. -/
 theorem m_exec_before_all_preflight :
     (system s1).Reachable (.checking (batch oopWs) 1) ∧
     ∃ f y next errors, (s1.job 0).invoke ((batch oopWs).column 0) (batch oopWs).work =
@@ -138,9 +135,8 @@ def ipJob : Job 2 ℕ := single true false .sameType stageFault
 
 def s2 : Setup 2 2 ℕ := uniform true false accept fun i => if i = 0 then stageFault else quiet
 
-/-- Skipping `StageOutcome::agree` commits rank 1's carrier while rank 0 is
-poisoned: no shared outcome describes the call, and inside a collection the
-in-place carriers desynchronize. -/
+/-- Skipping `StageOutcome::agree` commits rank 1's carrier while rank 0 is poisoned: no shared
+outcome describes the call, and inside a collection the in-place carriers desynchronize. -/
 theorem m_skip_inner_agreement :
     (¬ ∃ out, ∀ r, RunContract ipJob.run ipJob.kind (ipJob.expected r) out member
       (skipped ipJob (fun _ => member) (fun _ => ipWs) r) ipWs.abs ipWs.abs) ∧
@@ -178,9 +174,7 @@ def s3 : Setup 2 2 ℕ := uniform false false accept fun _ => quiet
 def diverged : CBatch 2 2 ℕ :=
   ⟨fun r _ => if r = 1 then Completed s3.run member 1 else member, fun _ => oopWs⟩
 
-/-- Without `member_result` rank 1 continues into member 1 while rank 0 returns.
-The agreed form labels rank 1 `PeerExecution`, which concrete checked callbacks
-never produce (`fftCollection_safety_and_progress`). -/
+/-- Without `member_result` rank 1 continues into member 1 while rank 0 returns. -/
 theorem m_generic_execute_member_skip_agreement :
     (system s3).Reachable (.executing (batch oopWs) (batch oopWs) 0) ∧
     memberResult 0 false mixed =
@@ -204,8 +198,8 @@ theorem failedMember_usable {α : Type} {run : Run} {kind : Execution} {expected
 
 def s4 : Setup 2 2 ℕ := uniform false true accept fun i => if i = 0 then overlapFault else quiet
 
-/-- Joining a recovery collective after an overlapped callback panic returns a
-workspace that no specified failure may leave behind; the model aborts instead. -/
+/-- Joining a recovery collective after an overlapped callback panic returns a workspace that no
+specified failure may leave behind; the model aborts instead. -/
 theorem m_panic_collective_recovery :
     (system s4).Reachable (.executing (batch oopWs) (batch oopWs) 0) ∧
     ∃ f y next, (s4.job 0).invoke ((batch oopWs).column 0) (batch oopWs).work =
@@ -233,8 +227,8 @@ def s5 : Setup 2 2 ℕ :=
   setup mismatchCalls rfl (fun r => by fin_cases r <;> exact call_bounded ..)
     (fun r => by fin_cases r <;> rfl) rfl accept fun _ => quiet
 
-/-- A descriptor mismatch is a `HeaderMismatch`; reporting it as `Descriptor` is a
-label the specification never takes. -/
+/-- A descriptor mismatch is a `HeaderMismatch`; reporting it as `Descriptor` is a label the
+specification never takes. -/
 theorem m_descriptor_mismatch_wrong_variant :
     (system s5).Reachable (.ready (batch oopWs)) ∧
     (∀ r, entryAt s5.calls r = some .headerMismatch) ∧
@@ -260,8 +254,8 @@ theorem idle_reachable (w : Ws) (h : w.poisoned = false) :
     (runner (n := 2) (α := ℕ)).Reachable (.idle (fun _ => member) fun _ => w) :=
   runner.initial ⟨_, _, rfl, fun _ => ⟨rfl, h⟩⟩
 
-/-- Committing the carrier before the closing agreement publishes the target state
-together with an agreed in-place error, which must leave the carrier poisoned. -/
+/-- Committing the carrier before the closing agreement publishes the target state together with
+an agreed in-place error, which must leave the carrier poisoned. -/
 theorem m_early_carrier_commit :
     (runner (n := 2) (α := ℕ)).Reachable (.idle (fun _ => member) fun _ => ipWs) ∧
     ∃ f y, ipJob.invoke (fun _ => member) (fun _ => ipWs) = .done .ipExecErr f y (fun _ => ipWs) ∧
@@ -292,10 +286,7 @@ def poisonedWs : Ws := ⟨0, some false, none, 0⟩
 
 def reuseJob : Job 2 ℕ := single true false .sameType quiet
 
-/-- After an overlapped panic the workspace is `unusable`. Rust's in-place
-preflight still accepts it, so reuse is the caller's obligation: the model's
-`start` refuses it, and the specification rejects every outcome of such a run.
-An out-of-place reuse is rejected by its preflight. -/
+/-- After an overlapped panic the workspace is `unusable`. -/
 theorem m_reuse_unusable_workspace_single_run :
     (runner (n := 2) (α := ℕ)).Reachable (.idle (fun _ => member) fun _ => poisonedWs) ∧
     ¬ Obliged reuseJob (fun _ => poisonedWs) ∧
@@ -348,9 +339,8 @@ theorem reach_afterFirst : (system s10).Reachable (.executing (batch ipWs) after
     (fun r i => by fin_cases r <;> fin_cases i <;> decide))
     ⟨_, .member (k := 0) (by decide) rfl rfl⟩
 
-/-- Once collection entry agrees the plan descriptor and all member preflights
-pass, member 1's allocation-free inner `begin_run` never rejects and advances
-cleanly to completion. -/
+/-- Once collection entry agrees the plan descriptor and all member preflights pass, member 1's
+allocation-free inner `begin_run` never rejects and advances cleanly to completion. -/
 theorem w_collection_member_descriptor_infallible :
     (system s10).Reachable (.executing (batch ipWs) afterFirst 1) ∧
     (∀ errors, (s10.job 1).invoke (afterFirst.column 1) afterFirst.work ≠ .rejected errors) ∧
@@ -368,9 +358,9 @@ theorem w_collection_member_descriptor_infallible :
 /-- A workspace that plan `1` owns, used by a run of plan `0`. -/
 def wrongOwnerWs : Ws := ⟨1, none, none, 0⟩
 
-/-- Standalone inverse calls: when `matched = false`, rank 1 passes an `allToAllv`
-plan descriptor while rank 0 passes `pointToPoint` (same length, different method
-word in the chunked complemented-MAX comparison). -/
+/-- Standalone inverse calls: when `matched = false`, rank 1 passes an `allToAllv` plan descriptor
+while rank 0 passes `pointToPoint` (same length, different method word in the chunked
+complemented-MAX comparison). -/
 def standaloneInverseCalls (ov matched : Bool) : Fin 2 → RankCall :=
   fun r =>
     ⟨false, .inverse, true, false, ov, 0, 0, 0,
@@ -382,11 +372,9 @@ def inverseJob (ov matched : Bool) : Job 2 ℕ :=
     { single true ov .sameType quiet with run := ⟨0, .inverse, true, .pointToPoint, ov⟩ }
     (standaloneInverseCalls ov matched)
 
-/-- In `agree_execution_descriptor_and_preflight`, a descriptor-word mismatch in
-the chunked complemented-MAX reduction preempts `run.validate` (`unsupported`) and
-all resource checks (`workspaceMismatch`, `invalidCarrierState`), returning
-`otherPreflight` on every rank. When descriptors match, the exact Spec order
-`unsupported`, `workspaceMismatch`, `invalidCarrierState` is preserved. -/
+/-- In `agree_execution_descriptor_and_preflight`, a descriptor-word mismatch in the chunked
+complemented-MAX reduction preempts `run.validate` (`unsupported`) and all resource checks
+(`workspaceMismatch`, `invalidCarrierState`), returning `otherPreflight` on every rank. -/
 theorem w_standalone_descriptor_preempts_resource :
     (runner (n := 2) (α := ℕ)).Reachable (.idle (fun _ => member) fun _ => wrongOwnerWs) ∧
     (inverseJob true false).invoke (fun _ => member) (fun _ => wrongOwnerWs) =
@@ -416,18 +404,18 @@ def standaloneInverseFused (r : Fin 2) : Option Error :=
     (fun q => (standaloneInverseCalls true false q).validateErr)
     (fun q => (inverseJob true false).pre (fun _ => member) (fun _ => wrongOwnerWs) q) r
 
-/-- One-line mutation `fusedDescriptorAndPreflightNoDescCheck` evaluated on the exact
-same `standaloneInverseCalls true false` descriptor words and preflight inputs. -/
+/-- One-line mutation `fusedDescriptorAndPreflightNoDescCheck` evaluated on the exact same
+`standaloneInverseCalls true false` descriptor words and preflight inputs. -/
 def standaloneInverseFusedNoDesc (r : Fin 2) : Option Error :=
   fusedDescriptorAndPreflightNoDescCheck standaloneInverseWordLen standaloneInverseWords
     (fun q => (standaloneInverseCalls true false q).validateErr)
     (fun q => (inverseJob true false).pre (fun _ => member) (fun _ => wrongOwnerWs) q) r
 
 /-- Omitting the descriptor-word check in `fusedDescriptorAndPreflight`
-(`fusedDescriptorAndPreflightNoDescCheck`) actually produces `some .unsupported`
-on `standaloneInverseCalls true false` (while real `fusedDescriptorAndPreflight`
-and `(inverseJob true false).invoke` produce `otherPreflight`), and
-`CheckedStandaloneCall` rejects that mutated outcome. -/
+(`fusedDescriptorAndPreflightNoDescCheck`) actually produces `some .unsupported` on
+`standaloneInverseCalls true false` (while real `fusedDescriptorAndPreflight` and `(inverseJob
+true false).invoke` produce `otherPreflight`), and `CheckedStandaloneCall` rejects that
+mutated outcome. -/
 theorem m_fused_without_descriptor_check :
     (∀ r, standaloneInverseFused r = some .otherPreflight) ∧
     (inverseJob true false).invoke (fun _ => member) (fun _ => wrongOwnerWs) =

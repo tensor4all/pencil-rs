@@ -4,10 +4,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-/// A validated zero-based spatial-axis index.
-///
-/// The dimension used by [`Self::new`] is not part of the value's type, so a
-/// consumer with a different dimension must validate the axis again.
+/// Validated zero-based spatial-axis index (`N` is not in the type, so consumers with another dimension re-validate).
 pub struct SpatialAxis(usize);
 
 impl SpatialAxis {
@@ -61,9 +58,7 @@ fn axis_error<const N: usize>(error: TransposeKernelError) -> AxisError {
 }
 
 impl<const N: usize> AxisPermutation<N> {
-    /// Creates a permutation from logical-axis indices in memory order.
-    ///
-    /// Duplicate indices and indices outside `0..N` are rejected.
+    /// Creates a permutation from logical-axis indices in memory order (rejects duplicates and indices `>= N`).
     pub fn new(axes: [usize; N]) -> Result<Self, AxisError> {
         let mut seen = [false; N];
         let mut logical_to_memory = [0; N];
@@ -93,10 +88,7 @@ impl<const N: usize> AxisPermutation<N> {
         &self.logical_to_memory
     }
 
-    /// Returns the memory position of a logical axis.
-    ///
-    /// Axes validated for another dimension are checked against this permutation
-    /// and can return [`AxisError::OutOfBounds`].
+    /// Returns the memory position of `axis` (or [`AxisError::OutOfBounds`] if `axis.index() >= N`).
     pub fn inverse_position(&self, axis: SpatialAxis) -> Result<usize, AxisError> {
         self.logical_to_memory
             .get(axis.index())

@@ -1,15 +1,11 @@
 import PencilSpec.Spec.Fft
 
-/-!
-# Conformance proof: 8 R2R transforms via symmetric embedding + complex forward DFT
-
-Proves that the symmetric/antisymmetric embedding reduction
-(lengths `2(n - 1)`, `2(n + 1)`, `4n`, `8n`) satisfies `PencilSpec.r2r` for all
-8 `R2rKind` variants, that the separately enumerated write slots
-(`writtenIndices`) are pairwise disjoint and strictly within
-`0 ..< embeddingLen kind n`, and that every output read index (`outputBin`)
-is strictly within `0 ..< embeddingLen kind n`.
--/
+/-! Conformance proof: 8 R2R transforms via symmetric embedding + complex forward DFT. Proves that
+the symmetric/antisymmetric embedding reduction (lengths `2(n - 1)`, `2(n + 1)`, `4n`, `8n`)
+satisfies `PencilSpec.r2r` for all 8 `R2rKind` variants, that the separately enumerated write
+slots (`writtenIndices`) are pairwise disjoint and strictly within `0 ..< embeddingLen kind
+n`, and that every output read index (`outputBin`) is strictly within `0 ..< embeddingLen kind
+n`. -/
 
 namespace PencilSpec.Algorithm.Reductions.R2rViaC2c
 
@@ -143,8 +139,8 @@ def buildEmbedding (kind : R2rKind) (n : ℕ) (x : ℕ → ℂ) : ℕ → ℂ :=
   | .dstIV => fun p =>
       ∑ j ∈ Finset.range n, putPair L (2 * j + 1) (x j) true p
 
-/-- Unnormalized R2R computed via `buildEmbedding` + forward DFT + `outputBin`
-(+ `(-im, re)` rotation for DST). -/
+/-- Unnormalized R2R computed via `buildEmbedding` + forward DFT + `outputBin` (+ `(-im, re)`
+rotation for DST). -/
 noncomputable def r2rViaC2c (kind : R2rKind) (n : ℕ) (x : ℕ → ℂ) (k : ℕ) : ℂ :=
   let v := dft (embeddingLen kind n) (buildEmbedding kind n x) (outputBin kind k)
   if isDst kind then ⟨-v.im, v.re⟩ else v
@@ -309,8 +305,8 @@ private lemma r2r_dstIV (n : ℕ) (x : ℕ → ℂ) (k : ℕ) (hn : 1 ≤ n) :
     (fun j hj => by rw [Finset.mem_range] at hj; omega)
     (fun j _ => by push_cast; field_simp [hn0]; ring)
 
-/-- `r2rViaC2c` satisfies `PencilSpec.r2r` for all 8 kinds, every valid length,
-every complex input `x`, and every output index `k`. -/
+/-- `r2rViaC2c` satisfies `PencilSpec.r2r` for all 8 kinds, every valid length, every complex
+input `x`, and every output index `k`. -/
 theorem r2rViaC2c_eq_spec (kind : R2rKind) (n : ℕ) (x : ℕ → ℂ) (k : ℕ)
     (hn : kind.ValidLen n) :
     r2rViaC2c kind n x k = r2r kind n x k := by
@@ -324,8 +320,8 @@ theorem r2rViaC2c_eq_spec (kind : R2rKind) (n : ℕ) (x : ℕ → ℂ) (k : ℕ)
   | dstIII => exact r2r_dstIII n x k hn
   | dstIV => exact r2r_dstIV n x k hn
 
-/-- Explicitly enumerated list of array slots mirroring `buildEmbedding`'s
-write positions (maintained alongside `buildEmbedding`, not derived from it). -/
+/-- Explicitly enumerated list of array slots mirroring `buildEmbedding`'s write positions
+(maintained alongside `buildEmbedding`, not derived from it). -/
 def writtenIndices (kind : R2rKind) (n : ℕ) : List ℕ :=
   let L := embeddingLen kind n
   let pairs (ps : List ℕ) := ps.flatMap fun p => [p, L - p]
@@ -371,8 +367,8 @@ private lemma pairs_nodup_and_lt {L : ℕ} {ps : List ℕ}
     · have := hhalf p hp; omega
     · have := hpos p hp; have := hhalf p hp; omega
 
-/-- Every slot enumerated in `writtenIndices kind n` is strictly below
-`embeddingLen kind n` and appears at most once. -/
+/-- Every slot enumerated in `writtenIndices kind n` is strictly below `embeddingLen kind n` and
+appears at most once. -/
 theorem writtenIndices_nodup_and_in_bounds (kind : R2rKind) (n : ℕ) (hn : kind.ValidLen n) :
     (writtenIndices kind n).Nodup ∧ ∀ q ∈ writtenIndices kind n, q < embeddingLen kind n := by
   cases kind with

@@ -35,8 +35,8 @@ def idle : Plan 1 := ⟨fun _ _ => false, fun _ => true, fun _ => true⟩
 
 def partialSweep (a b : Ranks n) (k : ℕ) : Ranks n := fun i => if i.val < k then b i else a i
 
-/-- Witness schedules take one step per rank, in rank order. The protocol itself
-permits all interleavings. -/
+/-- Witness schedules take one step per rank, in rank order. The protocol itself permits all
+interleavings. -/
 theorem sweepWith {p : Plan n} {a : Ranks n} (b : Ranks n) (event : Fin n → Action n)
     {I : Machine n → Prop} (start : I (.active a))
     (moves : ∀ r, (event r, b r) ∈ choices p (partialSweep a b r.val) r (a r))

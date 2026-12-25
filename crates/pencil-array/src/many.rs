@@ -26,10 +26,8 @@ pub(crate) enum LayoutState {
 }
 
 #[derive(Debug)]
-/// One local buffer registered for several compatible pencil layouts.
-///
-/// Only the active layout is observable. A layout changes only after a full,
-/// successful [`Self::overwrite_with`] operation.
+/// Shared buffer registered for several compatible layouts; only the active
+/// layout is observable (updated via [`Self::overwrite_with`]).
 pub struct ManyPencilArray<T, const N: usize, const M: usize> {
     pencils: Box<[Arc<Pencil<N, M>>]>,
     extra_shape: ExtraShape,
@@ -38,10 +36,8 @@ pub struct ManyPencilArray<T, const N: usize, const M: usize> {
 }
 
 impl<T, const N: usize, const M: usize> ManyPencilArray<T, N, M> {
-    /// Takes ownership of a buffer sized for the largest registered local layout.
-    ///
-    /// The registry must be nonempty, contain distinct layouts with the same
-    /// topology and global shape, and contain `active`.
+    /// Takes ownership of a buffer sized for the largest registered layout
+    /// (nonempty distinct layouts sharing topology/global shape, containing `active`).
     pub fn from_vec(
         pencils: impl Into<Box<[Arc<Pencil<N, M>>]>>,
         active: usize,
@@ -52,11 +48,7 @@ impl<T, const N: usize, const M: usize> ManyPencilArray<T, N, M> {
             .map_err(|(error, _storage)| error)
     }
 
-    /// Takes ownership of a buffer sized for the largest registered local
-    /// layout, returning the buffer as well when validation fails.
-    ///
-    /// This is useful for a caller that must keep ownership of a partially
-    /// transformed buffer after rejecting its replacement layout.
+    /// Like [`Self::from_vec`], returning `storage` alongside the error on failure.
     pub fn from_vec_preserving(
         pencils: impl Into<Box<[Arc<Pencil<N, M>>]>>,
         active: usize,
@@ -118,18 +110,12 @@ impl<T, const N: usize, const M: usize> ManyPencilArray<T, N, M> {
         self.storage.capacity()
     }
 
-    /// Consumes the array and returns its complete backing storage.
-    ///
-    /// The storage includes the full registered maximum, not just the active
-    /// layout. The allocation and its capacity are preserved.
+    /// Consumes the array and returns its full backing storage (capacity preserved).
     pub fn into_storage(self) -> Vec<T> {
         self.storage
     }
 
-    /// Consumes the array and returns its registry, active index, extra shape,
-    /// and complete backing storage.
-    ///
-    /// A poisoned array cannot be decomposed through this method.
+    /// Decomposes a non-poisoned array into `(pencils, active, extra_shape, storage)`.
     #[allow(clippy::type_complexity)]
     pub fn into_parts(
         self,
@@ -138,8 +124,7 @@ impl<T, const N: usize, const M: usize> ManyPencilArray<T, N, M> {
             .map_err(|(error, _array)| error)
     }
 
-    /// Consumes the array and returns its parts, or the original array when
-    /// its active layout is invalid.
+    /// Like [`Self::into_parts`], returning `self` alongside the error if poisoned.
     #[allow(clippy::type_complexity)]
     pub fn into_parts_preserving(
         self,
@@ -193,21 +178,12 @@ impl<T, const N: usize, const M: usize> ManyPencilArray<T, N, M> {
         )
     }
 
-    /// Replaces the complete target view and makes its registered layout active.
+    /// Overwrites the registered `target` layout view and activates it (no redistribution).
     ///
-    /// `target` must match a registered layout. Before `write` runs, the array is
-    /// marked poisoned. The writer must assign meaningful values to **every**
-    /// element of the supplied target view before returning `Ok`. If it returns
-    /// `Err` or unwinds, active access remains poisoned because the buffer may be
-    /// only partly written. A later complete, successful overwrite is the recovery
-    /// path, including when the array was already poisoned.
-    ///
-    /// Full coverage is not checked at runtime: `Ok` is the writer's assertion
-    /// that the overwrite is complete. Returning `Ok` after an incomplete write
-    /// still activates the target layout and can expose stale values.
-    ///
-    /// This operation only controls ownership and validity of the shared buffer;
-    /// it performs no data redistribution or transpose by itself.
+    /// Marks `self` poisoned before `write` runs; `Err` or unwind leaves it
+    /// poisoned (recoverable via a later complete `overwrite_with`). `write`
+    /// must initialize **every** target element before returning `Ok` (coverage
+    /// is unchecked at runtime, so an incomplete `Ok` exposes stale data).
     pub fn overwrite_with<F, E>(
         &mut self,
         target: &Pencil<N, M>,

@@ -33,16 +33,12 @@ impl<const N: usize, const M: usize> Decomposition<N, M> {
         &self.axes
     }
 
-    /// Embeds topology-grid extents into all spatial dimensions.
-    ///
-    /// Undistributed spatial axes receive extent one.
+    /// Embeds topology-grid extents into all spatial dimensions (undistributed axes get `1`).
     pub fn complete_process_grid(&self, process_grid: [usize; M]) -> [usize; N] {
         complete_axes(self.axes.map(SpatialAxis::index), process_grid, 1)
     }
 
-    /// Embeds topology coordinates into all spatial dimensions.
-    ///
-    /// Undistributed spatial axes receive coordinate zero.
+    /// Embeds topology coordinates into all spatial dimensions (undistributed axes get `0`).
     pub fn complete_process_coords(&self, process_coords: [usize; M]) -> [usize; N] {
         complete_axes(self.axes.map(SpatialAxis::index), process_coords, 0)
     }

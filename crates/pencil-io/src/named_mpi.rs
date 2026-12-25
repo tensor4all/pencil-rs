@@ -911,34 +911,25 @@ macro_rules! named_wrapper {
 }
 
 named_wrapper! {
-    /// Creates an exclusive v4 named container and collectively writes its first record.
-    /// Keys are nonempty UTF-8 (at most 1024 bytes), without NUL; slashes are literal.
-    /// Container offsets must fit MPI_Offset; local transfer counts and subarray
-    /// dimensions must fit native MPI integers. Each record's local payload is limited
-    /// to 2147483647 bytes/rank (`local_elements * scalar_width`; for `f64`, up to
-    /// 268435455 elements), which is not a whole-container cap. If any rank exceeds
-    /// it, every rank returns `NamedIoError::Io(IoError::SizeLimit { what: "MPI local
-    /// byte count" })` before packing or staging that record.
+    /// Exclusively creates a v4 named container and collectively writes its first record.
+    /// Keys are nonempty UTF-8 (`<= 1024` bytes, no NUL; slashes are literal);
+    /// offsets must fit `MPI_Offset` and local counts/subarray dims must fit
+    /// MPI integers. Applies the [crate-level 2147483647 bytes/rank per-record
+    /// MPI local payload limit](crate#collective-io-mpi) before packing/staging.
     write write_mpi_named => (false, None)
 }
 named_wrapper! {
-    /// Create a named MPI container with explicit native controls. Applies the same
-    /// per-record MPI local payload limit as [`write_mpi_named`].
+    /// [`write_mpi_named`] with explicit `MpiIoOptions`.
     write write_mpi_named_with_options, options: &MpiIoOptions => (false, Some(options))
 }
 named_wrapper! {
-    /// Appends an independently committed record without modifying the committed prefix.
-    /// Each appended record is independently limited to 2147483647 bytes/rank
-    /// (`local_elements * scalar_width`; for `f64`, up to 268435455 elements), not
-    /// the whole container; every rank returns the same wrapped `SizeLimit` as
-    /// [`write_mpi_named`] before packing or staging that record. Duplicate keys and
-    /// malformed or incomplete tails are rejected before writing.
+    /// Appends an independently committed record without modifying the committed prefix
+    /// (rejecting duplicate keys and malformed/incomplete tails before writing;
+    /// applies [`write_mpi_named`]'s per-record MPI local payload limit).
     write append_mpi_named => (true, None)
 }
 named_wrapper! {
-    /// Append a new name with native controls. Same-file writers require external
-    /// serialization. Applies the same per-record MPI local payload limit as
-    /// [`append_mpi_named`].
+    /// [`append_mpi_named`] with explicit `MpiIoOptions` (same-file writers require external serialization).
     write append_mpi_named_with_options, options: &MpiIoOptions => (true, Some(options))
 }
 
@@ -1375,17 +1366,13 @@ pub(crate) fn read_record_payload<Plan>(
 }
 
 named_wrapper! {
-    /// Reads a committed named record using collective MPI payload I/O.
-    /// A damaged tail does not hide earlier records. The destination changes only
-    /// after staging, native cleanup, and final collective success. Each record is
-    /// subject to the 2147483647 bytes/rank local payload limit described by
-    /// [`write_mpi_named`]; a rejected read leaves the destination unchanged.
+    /// Collectively reads a committed named record (a damaged tail does not hide
+    /// earlier records; [`write_mpi_named`]'s per-record local payload limit
+    /// applies, and `view` updates only after staging, cleanup, and collective success).
     read read_mpi_named => None
 }
 named_wrapper! {
-    /// Read a named MPI payload with explicit native controls. Applies the same
-    /// per-record MPI local payload limit and destination guarantee as
-    /// [`read_mpi_named`].
+    /// [`read_mpi_named`] with explicit `MpiIoOptions`.
     read read_mpi_named_with_options, options: &MpiIoOptions => Some(options)
 }
 

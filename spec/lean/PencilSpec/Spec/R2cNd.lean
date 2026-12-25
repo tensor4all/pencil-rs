@@ -1,22 +1,7 @@
 import PencilSpec.Spec.Fft
 
-/-!
-# R2C / C2R half-spectrum and N-dimensional axis separability
-
-Extends `PencilSpec` with the parts of the FFTW contract that the 1-D C2C / R2R
-specification does not state.
-
-- Hermitian structure of the forward DFT of a real sequence
-  (`dft_real_hermitian`, `dft_real_dc_im_zero`, `dft_real_nyquist_im_zero`) and
-  the resulting exact inversion of the FFTW real transform pair
-  (`c2r_r2c`), which holds for both even and odd lengths.
-- Axis separability of a multidimensional transform built from arbitrary 1-D
-  kernels: perpendicular axes commute (`applyAxis_comm`), a pair of axes is a
-  tensor product (`applyAxis_eq_tensor_2d`), a single axis inverted against
-  itself scales by the kernel orthogonality constant
-  (`applyAxis_backward_forward`), and the same holds for a list of distinct
-  axes (`applyAxis_list_backward_forward`).
--/
+/-! R2C / C2R half-spectrum and N-dimensional axis separability. Extends `PencilSpec` with the
+parts of the FFTW contract that the 1-D C2C / R2R specification does not state. -/
 
 namespace PencilSpec.Spec.R2cNd
 
@@ -30,10 +15,8 @@ open Complex Real Finset
 noncomputable def r2c (n : ℕ) (x : ℕ → ℝ) (k : ℕ) : ℂ :=
   dft n (fun j => (x j : ℂ)) k
 
-/-- Hermitian extension of a reduced half-spectrum of length `n / 2 + 1` to
-length `n`. Leaves DC (`k = 0`) and even-length Nyquist (`k = n / 2`)
-untouched, so the result is conjugate-symmetric whenever those bins are real
-(as for `r2c n x`). -/
+/-- Hermitian extension of a reduced half-spectrum of length `n / 2 + 1` to length `n`
+(leaving DC `k = 0` and even-length Nyquist `k = n / 2` untouched, so Hermitian when real). -/
 noncomputable def c2rExtend (n : ℕ) (X : ℕ → ℂ) (k : ℕ) : ℂ :=
   if k < n / 2 + 1 then X k else starRingEnd ℂ (X (n - k))
 
@@ -41,8 +24,8 @@ noncomputable def c2rExtend (n : ℕ) (X : ℕ → ℂ) (k : ℕ) : ℂ :=
 private noncomputable def c2rKernel (n j k : ℕ) : ℂ :=
   Complex.exp (((2 * Real.pi * (j * k : ℝ) / (n : ℝ) : ℝ) : ℂ) * Complex.I)
 
-/-- Unnormalized complex-to-real transform: the real part of the inverse DFT of
-the Hermitian extension of a reduced half-spectrum. -/
+/-- Unnormalized complex-to-real transform: the real part of the inverse DFT of the Hermitian
+extension of a reduced half-spectrum. -/
 noncomputable def c2r (n : ℕ) (X : ℕ → ℂ) (j : ℕ) : ℝ :=
   (∑ k ∈ Finset.range n,
     c2rExtend n X k *
@@ -50,8 +33,7 @@ noncomputable def c2r (n : ℕ) (X : ℕ → ℂ) (j : ℕ) : ℝ :=
 
 /-! #### Hermitian structure of the real-input spectrum -/
 
-/-- Conjugating the forward kernel is the same as replacing the frequency `k` by
-`n - k`. -/
+/-- Conjugating the forward kernel is the same as replacing the frequency `k` by `n - k`. -/
 private lemma dftKernel_conj (n p k : ℕ) (hn : 0 < n) (hk : k ≤ n) :
     dftKernel n p (n - k) = starRingEnd ℂ (dftKernel n p k) := by
   have hn0 : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (Nat.ne_of_gt hn)
@@ -70,8 +52,8 @@ private lemma dftKernel_conj (n p k : ℕ) (hn : 0 < n) (hk : k ≤ n) :
   ring
 
 set_option linter.unusedVariables false in
-/-- The forward DFT of a real sequence is Hermitian: the coefficient at `n - k`
-is the conjugate of the coefficient at `k`. -/
+/-- The forward DFT of a real sequence is Hermitian: the coefficient at `n - k` is the conjugate
+of the coefficient at `k`. -/
 theorem dft_real_hermitian (n : ℕ) (x : ℕ → ℝ) (k : ℕ) (hn : 0 < n) (hk0 : 0 < k)
     (hkn : k < n) :
     dft n (fun j => (x j : ℂ)) (n - k) = starRingEnd ℂ (dft n (fun j => (x j : ℂ)) k) := by
@@ -92,8 +74,7 @@ theorem dft_real_dc_im_zero (n : ℕ) (x : ℕ → ℝ) :
     rfl
   rw [h, Complex.ofReal_im]
 
-/-- The Nyquist coefficient of the forward DFT of a real sequence of even length
-is real. -/
+/-- The Nyquist coefficient of the forward DFT of a real sequence of even length is real. -/
 theorem dft_real_nyquist_im_zero (n : ℕ) (x : ℕ → ℝ) (heven : 2 ∣ n) :
     (dft n (fun j => (x j : ℂ)) (n / 2)).im = 0 := by
   rcases Nat.eq_zero_or_pos n with h0 | hpos
@@ -110,8 +91,7 @@ theorem dft_real_nyquist_im_zero (n : ℕ) (x : ℕ → ℝ) (heven : 2 ∣ n) :
 
 /-! #### Exact inversion of the real transform pair -/
 
-/-- `n` divides the difference of two coefficients in `[0, n)` only when they
-coincide. -/
+/-- `n` divides the difference of two coefficients in `[0, n)` only when they coincide. -/
 private lemma dvd_iff_eq_of_lt {n j p : ℕ} (hj : j < n) (hp : p < n) :
     ((n : ℤ) ∣ ((j : ℤ) - (p : ℤ))) ↔ j = p := by
   constructor
@@ -123,8 +103,8 @@ private lemma dvd_iff_eq_of_lt {n j p : ℕ} (hj : j < n) (hp : p < n) :
   · rintro rfl
     simp
 
-/-- Combining a forward kernel with a backward kernel gives the backward kernel
-of the difference frequency. -/
+/-- Combining a forward kernel with a backward kernel gives the backward kernel of the difference
+frequency. -/
 private lemma dftKernel_mul_c2rKernel (n p j k : ℕ) (hn : 0 < n) :
     dftKernel n p k * c2rKernel n j k =
       Complex.exp
@@ -137,8 +117,7 @@ private lemma dftKernel_mul_c2rKernel (n p j k : ℕ) (hn : 0 < n) :
   field_simp [hn0]
   ring
 
-/-- The backward transform inverts the unnormalized forward DFT up to the
-factor `n`. -/
+/-- The backward transform inverts the unnormalized forward DFT up to the factor `n`. -/
 private lemma dft_backward (n : ℕ) (hn : 0 < n) (e : ℕ → ℂ) (j : ℕ) (hj : j < n) :
     ∑ k ∈ Finset.range n, dft n e k * c2rKernel n j k = (n : ℂ) * e j := by
   calc ∑ k ∈ Finset.range n, dft n e k * c2rKernel n j k
@@ -164,8 +143,8 @@ private lemma dft_backward (n : ℕ) (hn : 0 < n) (e : ℕ → ℂ) (j : ℕ) (h
         simp [hj]
         ring
 
-/-- The Hermitian extension of the reduced spectrum of a real sequence reproduces
-the full forward spectrum. -/
+/-- The Hermitian extension of the reduced spectrum of a real sequence reproduces the full forward
+spectrum. -/
 private lemma c2rExtend_r2c (n : ℕ) (x : ℕ → ℝ) (hn : 0 < n) {k : ℕ} (hk : k < n) :
     c2rExtend n (r2c n x) k = dft n (fun j => (x j : ℂ)) k := by
   unfold c2rExtend r2c
@@ -176,8 +155,8 @@ private lemma c2rExtend_r2c (n : ℕ) (x : ℕ → ℝ) (hn : 0 < n) {k : ℕ} (
     rw [← dft_real_hermitian n x (n - k) hn hpos hlt']
     rw [show n - (n - k) = k by omega]
 
-/-- Exact inversion of the FFTW real transform pair for every length `n > 0`
-(even or odd) and every in-range output index. -/
+/-- Exact inversion of the FFTW real transform pair for every length `n > 0` (even or odd) and
+every in-range output index. -/
 theorem c2r_r2c (n : ℕ) (x : ℕ → ℝ) (j : ℕ) (hn : 0 < n) (hj : j < n) :
     c2r n (r2c n x) j = (n : ℝ) * x j := by
   unfold c2r
@@ -220,8 +199,8 @@ theorem applyAxis_comm {N : ℕ} (s : Fin N → ℕ) (a b : Fin N) (hab : a ≠ 
   rw [Function.update_comm hab j₁ j₂ coord]
   ring
 
-/-- A single axis, transformed forward and then backward with a kernel pair that
-is orthogonal up to the constant `c`, scales the input by `c`. -/
+/-- A single axis, transformed forward and then backward with a kernel pair that is orthogonal up
+to the constant `c`, scales the input by `c`. -/
 theorem applyAxis_backward_forward {N : ℕ} (s : Fin N → ℕ) (a : Fin N)
     (Kf Kb : ℕ → ℕ → ℂ) (c : ℂ)
     (horth : ∀ j m, j < s a → m < s a →
@@ -281,9 +260,8 @@ private lemma applyAxisList_applyAxis_comm {N : ℕ} (s : Fin N → ℕ) (axes :
     funext coord
     exact applyAxis_comm s b a (Ne.symm hane) (K b) Kf (applyAxisList s rest K g) coord
 
-/-- A forward transform along a list of distinct axes, followed by the matching
-backward transform in the same order, scales the input by the product of the
-per-axis orthogonality constants. -/
+/-- A forward transform along a list of distinct axes, followed by the matching backward transform
+in the same order, scales the input by the product of the per-axis orthogonality constants. -/
 theorem applyAxis_list_backward_forward {N : ℕ} (s : Fin N → ℕ) (axes : List (Fin N))
     (hnd : axes.Nodup) (Kf Kb : Fin N → ℕ → ℕ → ℂ) (c : Fin N → ℂ)
     (horth : ∀ a ∈ axes, ∀ j m, j < s a → m < s a →

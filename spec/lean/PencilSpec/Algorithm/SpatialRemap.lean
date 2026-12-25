@@ -12,50 +12,8 @@ import PencilSpec.Algorithm.ArrayLayout
 import PencilSpec.Algorithm.Transpose
 import PencilSpec.Spec.Remap
 
-/-!
-# Spatial remap arithmetic: the affine map and `partition_owner`
-
-Formalizes, independently of the Rust implementation,
-`crates/pencil-array/src/spatial_remap.rs`.
-
-Direction is destination to source: `affineAxis` sends a destination axis index to
-the source axis index it reads, which is what `affine_coordinate` computes and what
-`build_owner_routes` then hands to `owner_rank`.
-
-## The affine map
-
-- `affineAxis` is `affine_coordinate`'s body in `ℤ`: `(sign * d + offset) % extent`
-  with `%` the Euclidean `Int.emod`, which is Rust's `rem_euclid` for a positive
-  modulus. Rust keeps `offsets : [i128; N]` raw in the shared descriptor and reduces
-  them only here, which `affineAxis_residue_reduce` licenses: adding the reduced
-  offset and adding the raw offset agree modulo the extent, so no route changes if a
-  plan normalizes once.
-- `affineAxis_bounds` is the `i128` intermediate bound: for `0 ≤ d < extent` and
-  `sign = ±1`, `sign * d + offset % extent` lies in
-  `[-(extent - 1), 2 * (extent - 1)]`. It depends on the offset only through its
-  residue, so `affineAxis_i128_bounds` keeps the whole sum inside `i128` as soon as the
-  extent fits `u64`, and Rust's `checked_add` cannot overflow for any `i128` offset.
-- `affineAxisEquiv` is the per-axis bijection, `affineAxisInv` its inverse, and
-  `affineCoordEquiv` the product over the axes. `affineCoordSetEquiv` restates
-  the same bijection over `{g : Fin N → ℕ // ∀ a, g a < extent a}`, the domain
-  used by the pencil ownership model.
-
-## `partitionOwner`
-
-`partitionOwner` models `partition_owner`'s `while low < high` binary search on the
-floor-rule boundaries `partStart` / `partEnd` of `PencilSpec.ArrayLayout`, which are
-reused rather than redefined. `partitionOwnerAux_window` is the termination measure
-(each recursive branch strictly shrinks the window `high - low`). `partitionOwner_spec`
-proves every `some` it returns is the rank whose `partition_range` contains the index,
-and `partitionOwner_eq_some_iff` proves the converse by interval adjacency
-(`partEnd_eq_partStart_succ`), so the loop cannot return an unrelated rank.
-`partitionOwner_isSome` derives non-failure from `partition_unique_owner`.
-`partitionOwner_none_of_extent_zero`, `partitionOwner_none_of_index_ge`, and
-`partitionOwner_none_of_parts_zero` are the `Err` half of the Rust guard for the same
-three conditions.
-
-This module knows nothing about any Rust crate, MPI, or FFT backend.
--/
+/-! Spatial remap arithmetic: the affine map and `partition_owner`. Formalizes, independently of
+the Rust implementation, `crates/pencil-array/src/spatial_remap.rs`. -/
 
 namespace PencilSpec.Algorithm.SpatialRemap
 
@@ -63,13 +21,11 @@ open PencilSpec.Algorithm.ArrayLayout PencilSpec.Algorithm.Transpose PencilSpec.
 
 /-! ## The affine map on one axis -/
 
-/-- Destination-to-source map on one axis, `source[a] = (sign * d + offset) mod
-extent`. This is `affine_coordinate`'s `translated.rem_euclid(extent)` on the `i128`
-sum, after applying `affineAxis_residue_reduce` to the Rust two-step formula. -/
+/-- Destination-to-source map on one axis, `source[a] = (sign * d + offset) mod extent`. -/
 def affineAxis (d extent : ℕ) (sign offset : ℤ) : ℕ := ((sign * d + offset) % extent).toNat
 
-/-- The inverse of `affineAxis` on one axis: the destination index that reads source
-index `s`. With `sign * sign = 1` it is a genuine inverse. -/
+/-- The inverse of `affineAxis` on one axis: the destination index that reads source index `s`.
+With `sign * sign = 1` it is a genuine inverse. -/
 def affineAxisInv (s extent : ℕ) (sign offset : ℤ) : ℕ := ((sign * ((s : ℤ) - offset)) % extent).toNat
 
 /-- Multiplying by a sign of square `1` twice is the identity. -/
@@ -80,10 +36,8 @@ theorem sign_mul_self (sign y : ℤ) (hs : sign * sign = 1) : sign * (sign * y) 
 theorem sign_mul_emod (a b : ℤ) (n : ℕ) : a * (b % n) % n = a * b % n := by
   rw [Int.mul_emod a (b % n) n, Int.mul_emod a b n, Int.emod_emod]
 
-/-- **Two-stage normalization.** Adding the offset after reducing it and adding the
-raw offset agree modulo the extent. Rust compares the raw `i128` offsets collectively
-and reduces them only in `affine_coordinate`, so a plan may reduce once without
-changing any route. -/
+/-- **Two-stage normalization.** Adding the offset after reducing it and adding the raw offset
+agree modulo the extent. -/
 theorem affineAxis_residue_reduce (d extent : ℕ) (sign offset : ℤ) :
     (sign * (d : ℤ) + offset % (extent : ℤ)) % (extent : ℤ) =
       (sign * (d : ℤ) + offset) % (extent : ℤ) := by
@@ -100,9 +54,8 @@ theorem affineAxisInv_value (s extent : ℕ) (sign offset : ℤ) (he : 0 < exten
       (sign * ((s : ℤ) - offset)) % (extent : ℤ) :=
   Int.toNat_of_nonneg (Int.emod_nonneg _ (by exact_mod_cast Nat.ne_of_gt he))
 
-/-- **The `i128` intermediate bound.** The sum `sign * d + offset % extent` depends on
-the raw `i128` offset only through its residue, and lies in
-`[-(extent - 1), 2 * (extent - 1)]`. -/
+/-- **The `i128` intermediate bound.** The sum `sign * d + offset % extent` depends on the raw
+`i128` offset only through its residue, and lies in `[-(extent - 1), 2 * (extent - 1)]`. -/
 theorem affineAxis_bounds (d extent : ℕ) (sign offset : ℤ) (he : 0 < extent)
     (hd : d < extent) (hs : sign = 1 ∨ sign = -1) :
     -((extent : ℤ) - 1) ≤ sign * (d : ℤ) + offset % (extent : ℤ) ∧
@@ -119,9 +72,9 @@ theorem affineAxis_bounds (d extent : ℕ) (sign offset : ℤ) (he : 0 < extent)
   · rw [Int.neg_mul, Int.one_mul]
     constructor <;> omega
 
-/-- **`checked_add` cannot overflow.** Once the extent fits `u64` (`extent ≤ 2^64 - 1`)
-the sum is at most `2 * (2^64 - 2)`, so every value the Rust `checked_add` sees is
-inside `[-2^127, 2^127 - 1]` for any `i128` offset. -/
+/-- **`checked_add` cannot overflow.** Once the extent fits `u64` (`extent ≤ 2^64 - 1`) the sum is
+at most `2 * (2^64 - 2)`, so every value the Rust `checked_add` sees is inside `[-2^127, 2^127
+- 1]` for any `i128` offset. -/
 theorem affineAxis_i128_bounds (d extent : ℕ) (sign offset : ℤ) (he : 0 < extent)
     (hd : d < extent) (hfit : (extent : ℤ) ≤ 2 ^ 64 - 1) (hs : sign = 1 ∨ sign = -1) :
     -(2 ^ 127 : ℤ) < sign * (d : ℤ) + offset % (extent : ℤ) ∧
@@ -134,8 +87,7 @@ private lemma toNat_emod_lt (z : ℤ) {extent : ℕ} (he : 0 < extent) :
     (z % (extent : ℤ)).toNat < extent :=
   (Int.toNat_lt (Int.emod_nonneg _ (by omega))).mpr (Int.emod_lt_of_pos _ (by exact_mod_cast he))
 
-/-- The axis index stays below the extent, so `usize::try_from` in
-`affine_coordinate` is total. -/
+/-- The axis index stays below the extent, so `usize::try_from` in `affine_coordinate` is total. -/
 theorem affineAxis_lt (d extent : ℕ) (sign offset : ℤ) (he : 0 < extent) :
     affineAxis d extent sign offset < extent := toNat_emod_lt _ he
 
@@ -155,8 +107,8 @@ theorem fwd_cancel (sign o x : ℤ) (n : ℕ) (hs : sign * sign = 1) :
   rw [Int.add_emod, sign_mul_emod, ← Int.add_emod, sign_mul_self sign (x - o) hs,
     Int.sub_add_cancel]
 
-/-- **The forward map followed by the inverse map returns the destination index.**
-This is the bijection half of `affineAxis` inside the box. -/
+/-- **The forward map followed by the inverse map returns the destination index.** This is the
+bijection half of `affineAxis` inside the box. -/
 theorem affineAxisInv_affineAxis (d extent : ℕ) (sign offset : ℤ) (he : 0 < extent)
     (hd : d < extent) (hs : sign * sign = 1) :
     affineAxisInv (affineAxis d extent sign offset) extent sign offset = d :=
@@ -174,8 +126,8 @@ theorem affineAxis_affineAxisInv (s extent : ℕ) (sign offset : ℤ) (he : 0 < 
       fwd_cancel sign offset (s : ℤ) extent hs,
       Int.emod_eq_of_lt (Int.natCast_nonneg s) (by exact_mod_cast hs')]
 
-/-- **The per-axis bijection.** Every bounded destination index has exactly one
-source index, and the inverse map names it. -/
+/-- **The per-axis bijection.** Every bounded destination index has exactly one source index, and
+the inverse map names it. -/
 def affineAxisEquiv (extent : ℕ) (sign offset : ℤ) (he : 0 < extent)
     (hs : sign * sign = 1) : Fin extent ≃ Fin extent where
   toFun d := ⟨affineAxis d extent sign offset, affineAxis_lt d extent sign offset he⟩
@@ -189,13 +141,11 @@ def affineAxisEquiv (extent : ℕ) (sign offset : ℤ) (he : 0 < extent)
 
 /-! ## The product over the axes -/
 
-/-- The bounded box `[0, extent a)` on every axis. Its elements are the constrained
-coordinates, spelled with `Fin`, so an in-box claim cannot be stated about an
-out-of-box index. -/
+/-- The bounded box `[0, extent a)` on every axis. -/
 abbrev BoundedBox {N : ℕ} (extent : Fin N → ℕ) : Type := (a : Fin N) → Fin (extent a)
 
-/-- The affine map on the whole box, axis by axis. This is `affine_coordinate`'s loop
-over the `N` axes. -/
+/-- The affine map on the whole box, axis by axis. This is `affine_coordinate`'s loop over the `N`
+axes. -/
 def affineCoordEquiv {N : ℕ} (extent : Fin N → ℕ) (sign offset : Fin N → ℤ)
     (he : ∀ a, 0 < extent a) (hs : ∀ a, sign a * sign a = 1) :
     BoundedBox extent ≃ BoundedBox extent :=
@@ -235,15 +185,14 @@ theorem affineCoordSetEquiv_apply {N : ℕ} (extent : Fin N → ℕ) (sign offse
 
 /-! ## The binary-search owner -/
 
-/-- The window `[low, high)` halved: `low + (high - low) / 2`, the probe
-`partition_owner` takes. It always lies in `[low, high)`. -/
+/-- The window `[low, high)` halved: `low + (high - low) / 2`, the probe `partition_owner` takes.
+It always lies in `[low, high)`. -/
 theorem mid_bounds {low high : ℕ} (h : low < high) :
     low ≤ low + (high - low) / 2 ∧ low + (high - low) / 2 < high := by omega
 
-/-- `partition_owner`'s `while low < high` loop: probe the floor-rule range of the
-middle rank, go left when the index is below it, go right when it is at or above its
-end, and stop on the rank that owns it. The recursion is on the window `high - low`,
-so it is the loop and terminates by the same measure. -/
+/-- `partition_owner`'s `while low < high` loop: probe the floor-rule range of the middle rank, go
+left when the index is below it, go right when it is at or above its end, and stop on the rank
+that owns it. -/
 def partitionOwnerAux (index extent parts : ℕ) : ℕ → ℕ → Option ℕ
   | low, high =>
     if h : low < high then
@@ -256,15 +205,15 @@ def partitionOwnerAux (index extent parts : ℕ) : ℕ → ℕ → Option ℕ
 termination_by low high => high - low
 decreasing_by all_goals omega
 
-/-- **Termination.** Both recursive branches of the search strictly shrink the window
-`high - low`, which is the measure `partitionOwnerAux` is defined on; a window of length
-`n` therefore costs at most `n` probes, and the loop cannot run forever. -/
+/-- **Termination.** Both recursive branches of the search strictly shrink the window `high -
+low`, which is the measure `partitionOwnerAux` is defined on; a window of length `n` therefore
+costs at most `n` probes, and the loop cannot run forever. -/
 theorem partitionOwnerAux_window (low high : ℕ) (h : low < high) :
     let middle := low + (high - low) / 2
     middle - low < high - low ∧ high - (middle + 1) < high - low := by dsimp; omega
 
-/-- Every `some` the search returns is a rank inside the window whose floor-rule range
-contains the index. -/
+/-- Every `some` the search returns is a rank inside the window whose floor-rule range contains
+the index. -/
 theorem partitionOwnerAux_sound (index extent parts : ℕ) :
     ∀ low high, high ≤ parts → ∀ m, partitionOwnerAux index extent parts low high = some m →
       low ≤ m ∧ m < high ∧ partStart extent parts m ≤ index ∧ index < partEnd extent parts m := by
@@ -286,8 +235,8 @@ theorem partStart_mono {length parts c c' : ℕ} (h : c ≤ c') :
     partStart length parts c ≤ partStart length parts c' :=
   Nat.div_le_div_right (Nat.mul_le_mul_left length h)
 
-/-- Consecutive floor-rule ranges are adjacent: the end of rank `c` is the start of
-rank `c + 1`, so no index falls between them. -/
+/-- Consecutive floor-rule ranges are adjacent: the end of rank `c` is the start of rank `c + 1`,
+so no index falls between them. -/
 theorem partEnd_eq_partStart_succ (length parts c : ℕ) :
     partEnd length parts c = partStart length parts (c + 1) := rfl
 
@@ -296,10 +245,9 @@ theorem partEnd_mono {length parts c c' : ℕ} (h : c ≤ c') :
     partEnd length parts c ≤ partEnd length parts c' :=
   partStart_mono (Nat.succ_le_succ h)
 
-/-- The search finds the rank that owns the index whenever the window contains it:
-the probe either overshoots, in which case the owner is strictly to its left, or
-undershoots, in which case it is strictly to its right, so the window keeps the
-owner and strictly shrinks. -/
+/-- The search finds the rank that owns the index whenever the window contains it: the probe
+either overshoots, in which case the owner is strictly to its left, or undershoots, in which
+case it is strictly to its right, so the window keeps the owner and strictly shrinks. -/
 theorem partitionOwnerAux_complete (index extent parts c : ℕ)
     (hlo : partStart extent parts c ≤ index) (hhi : index < partEnd extent parts c) :
     ∀ low high, low ≤ c → c < high → high ≤ parts →
@@ -321,9 +269,8 @@ theorem partitionOwnerAux_complete (index extent parts c : ℕ)
   · rw [partitionOwnerAux, dite_eq_left hlt, ite_eq_right h1, ite_eq_right h2]
     exact ih (Nat.succ_le_of_lt (lt_of_not_ge fun hge => by have := partEnd_mono (length := extent) (parts := parts) hge; omega)) hh hp
 
-/-- `partition_owner` including its guard: `extent == 0`, `index >= extent`, or
-`parts == 0` is the `StructuralInconsistency` error, and otherwise the search over the
-whole rank range runs. -/
+/-- `partition_owner` including its guard: `extent == 0`, `index >= extent`, or `parts == 0` is
+the `StructuralInconsistency` error, and otherwise the search over the whole rank range runs. -/
 def partitionOwner (index extent parts : ℕ) : Option ℕ :=
   if extent = 0 ∨ extent ≤ index ∨ parts = 0 then none
   else partitionOwnerAux index extent parts 0 parts
@@ -340,9 +287,8 @@ theorem partitionOwner_none_of_index_ge (index extent parts : ℕ) (h : extent �
 theorem partitionOwner_none_of_parts_zero (index extent : ℕ) :
     partitionOwner index extent 0 = none := by simp [partitionOwner]
 
-/-- **Correctness.** For a nonempty index range and a nonempty rank range, the search
-returns a rank whose floor-rule range contains the index. This covers
-`extent < parts`, where most ranges are empty. -/
+/-- **Correctness.** For a nonempty index range and a nonempty rank range, the search returns a
+rank whose floor-rule range contains the index. -/
 theorem partitionOwner_spec (index extent parts m : ℕ) (hparts : 0 < parts)
     (hindex : index < extent) (hres : partitionOwner index extent parts = some m) :
     m < parts ∧ partStart extent parts m ≤ index ∧ index < partEnd extent parts m := by
@@ -352,9 +298,9 @@ theorem partitionOwner_spec (index extent parts m : ℕ) (hparts : 0 < parts)
     m hres
   exact ⟨hlt, hlo, hhi⟩
 
-/-- **Uniqueness.** The search returns exactly the rank that
-`partition_unique_owner` names, so `partitionOwner` is the owner function and not just
-some rank whose range happens to contain the index. -/
+/-- **Uniqueness.** The search returns exactly the rank that `partition_unique_owner` names, so
+`partitionOwner` is the owner function and not just some rank whose range happens to contain
+the index. -/
 theorem partitionOwner_eq_some_iff (index extent parts m : ℕ) (hparts : 0 < parts)
     (hindex : index < extent) :
     partitionOwner index extent parts = some m ↔
@@ -376,7 +322,6 @@ theorem partitionOwner_isSome (index extent parts : ℕ) (hparts : 0 < parts)
   rw [hsome]
   rfl
 
-
 /-! ## Boundary and negative examples -/
 
 /-- `extent = 1` with `sign = -1`: the single axis index is its own source. -/
@@ -392,8 +337,8 @@ example (offset : ℤ) :
   unfold affineAxis
   norm_num
 
-/-- An empty rank, `local_len = 0`: when one axis extent is zero the box holds no
-coordinate, so the remap's destination loop over that rank adds no route. -/
+/-- An empty rank, `local_len = 0`: when one axis extent is zero the box holds no coordinate, so
+the remap's destination loop over that rank adds no route. -/
 example :
     let L : Layout 1 := ⟨fun _ => 0, fun _ => 0, Equiv.refl (Fin 1)⟩
     L.localLen = 0 ∧ ∀ g : Fin 1 → ℕ, ¬ L.inBox g := by
@@ -413,52 +358,26 @@ example (index extent : ℕ) (hindex : index < extent) :
   · show index < extent * (0 + 1) / 1
     omega
 
-/-- **Negative example: `sign = 0` is not injective.** With `extent = 2` both
-destination indices read source `0`, so `affine_coordinate`'s
-`signs[axis] != -1 && signs[axis] != 1` guard is necessary. Dropping it can send
-multiple requests for one source index and none for another. -/
+/-- **Negative example: `sign = 0` is not injective.** With `extent = 2` both destination indices
+read source `0`, so `affine_coordinate`'s `signs[axis] != -1 && signs[axis] != 1` guard is
+necessary. -/
 theorem affineAxis_zero_sign_not_injective :
     ¬ Function.Injective (fun d : Fin 2 => affineAxis d.val 2 0 0) := by
   intro h
   exact (by decide : (0 : Fin 2) ≠ 1) (@h 0 1 (by decide))
 
-/-- The same collision written out: `affineAxis 0 2 0 0 = affineAxis 1 2 0 0`, a
-proof the guard cannot be dropped for `extent ≥ 2`. -/
+/-- The same collision written out: `affineAxis 0 2 0 0 = affineAxis 1 2 0 0`, a proof the guard
+cannot be dropped for `extent ≥ 2`. -/
 example : affineAxis 0 2 0 0 = affineAxis 1 2 0 0 := by decide
 
-
-/-!
-## Request and value exchange
-
-The route table models `build_owner_routes` as a permutation of destination
-slots grouped by source owner. `Routes.ofPermutation` counts the occurrences
-of each owner and retains their order, and `positions_between` proves the
-segments are contiguous under owner-monotone sorting. `pencilSlots` combines a
-Cartesian rank enumeration with each pencil's physical column-major layout.
-`sameRankOrder` uses the same coordinates for both pencils without identifying
-grid order with rank order. `affineBetween` instantiates B-1's bounded affine
-equivalence on two pencils of equal global shape.
-
-After the request-count Alltoall transposes the count matrix, the request
-Alltoallv copies each peer segment in order. `received_request_offset` connects
-the encoded request to its source rank and physical offset. The payload
-Alltoallv sends in the opposite direction without changing the batch or the
-ordinal in the peer segment. `unpack_once` and `unpack_pencil_value` say each
-logical destination slot receives exactly the source value of its affine image.
-
-`ValidPartition` models the checked prefix displacements. Its flat slot
-bijection covers both request buffers and the extra-indexed payload buffers.
-The copy model assumes working MPI collectives with correct datatypes and
-successful Rust allocation and validation. It does not prove the `Count` or
-`usize` checks, MPI matching, or the implementation of sorting or transport.
--/
+/-! ## Request and value exchange -/
 
 namespace SpatialRemapRouting
 
 open Finset
 
-/-- The running displacement from `validate_partition_layout`, with one
-sentinel for the checked logical length. Empty segments can start at the end. -/
+/-- The running displacement from `validate_partition_layout`, with one sentinel for the checked
+logical length. Empty segments can start at the end. -/
 structure ValidPartition (ranks : ℕ) (count disp : ℕ → ℕ) (len : ℕ) : Prop where
   first : disp 0 = 0
   next : ∀ p < ranks, disp (p + 1) = disp p + count p
@@ -475,8 +394,8 @@ theorem ValidPartition.length_eq {ranks count disp len}
     (h : ValidPartition ranks count disp len) : PeerSlot.disp count ranks = len :=
   (h.prefix ranks le_rfl).symm.trans h.last
 
-/-- For both request and payload buffers, checked peer metadata gives a
-bijection between peer slots and the entire logical buffer. -/
+/-- For both request and payload buffers, checked peer metadata gives a bijection between peer
+slots and the entire logical buffer. -/
 noncomputable def ValidPartition.flat {ranks count disp len}
     (h : ValidPartition ranks count disp len) (extra : ℕ) :
     PeerSlot ranks extra count ≃ Fin (len * extra) :=
@@ -501,15 +420,15 @@ theorem ValidPartition.no_slot_when_empty {ranks count disp len extra}
     IsEmpty (PeerSlot ranks extra count) :=
   ⟨fun w => by have hp := (h.flat extra w).isLt; omega⟩
 
-/-- The validated view length bounds every batch access at an in-range
-physical offset. The batch stride is the local length of that pencil. -/
+/-- The validated view length bounds every batch access at an in-range physical offset. The batch
+stride is the local length of that pencil. -/
 theorem view_index_lt {localLen extra length : ℕ} (h : length = localLen * extra)
     (e : Fin extra) (i : Fin localLen) : e.val * localLen + i.val < length := by
   have hi := (finProdFinEquiv (e, i)).isLt
   simpa [h, finProdFinEquiv_apply_val, Nat.mul_comm, Nat.add_comm] using hi
 
-/-- Cartesian rank order is not assumed to be coordinate order. The equivalence
-models `rank_at` and its inverse, the local coordinates reported to each rank. -/
+/-- Cartesian rank order is not assumed to be coordinate order. The equivalence models `rank_at`
+and its inverse, the local coordinates reported to each rank. -/
 abbrev RankOrder {N M : ℕ} (p : Pencil N M) (ranks : ℕ) :=
   Fin ranks ≃ {c : Fin M → ℕ // p.Valid c}
 
@@ -534,8 +453,8 @@ private theorem valid_box_global {N M : ℕ} (p : Pencil N M) {c : Fin M → ℕ
   · rw [Pencil.box_hi_of_notMem p c a (fun t ht => h ⟨t, ht⟩)] at ha
     exact ha
 
-/-- `local_source_offset` is the bijection from in-box coordinates to
-physical column-major slots. When a box is empty, both sides are empty. -/
+/-- `local_source_offset` is the bijection from in-box coordinates to physical column-major slots.
+When a box is empty, both sides are empty. -/
 noncomputable def localSlot {N M ranks : ℕ} (p : Pencil N M)
     (order : RankOrder p ranks) (r : Fin ranks) : Local p order r ≃ Fin (localLen p order r) :=
   Equiv.ofBijective
@@ -599,8 +518,8 @@ theorem pencilSlots_owned {N M ranks : ℕ} (p : Pencil N M) (order : RankOrder 
   rw [h]
   rfl
 
-/-- Column-major encoding in the request buffer uses the global logical
-shape, not either pencil's memory permutation. -/
+/-- Column-major encoding in the request buffer uses the global logical shape, not either pencil's
+memory permutation. -/
 def requestIndex {N M : ℕ} (p : Pencil N M) (g : Global p) : ℕ :=
   finColOff N p.globalShape g.val
 
@@ -625,16 +544,11 @@ theorem sameRankOrder_coords {N M ranks : ℕ} {ps pd : Pencil N M}
     (order : RankOrder ps ranks) (grid : ps.parts = pd.parts) (r : Fin ranks) :
     (sameRankOrder order grid r).val = (order r).val := rfl
 
-/-- A prepared route maps a destination slot to a source slot. Instantiate
-with the destination's inverse layout, the affine bijection, and the source
-layout. The source rank in the result is the request peer. -/
+/-- A prepared route maps a destination slot to a source slot. -/
 abbrev Addresses (ranks : ℕ) (srcLen dstLen : Fin ranks → ℕ) :=
   (Σ d, Fin (dstLen d)) ≃ (Σ s, Fin (srcLen s))
 
-/-- One segment of the sorted request list. `order` is the list of its original
-destination offsets, in whatever within-peer order the sort produced. A
-permutation of all destination routes grouped by owner gives these segments.
-The count matrix has destination rows and source columns. -/
+/-- One segment of the sorted request list. -/
 structure Routes {ranks : ℕ} {srcLen dstLen : Fin ranks → ℕ}
     (address : Addresses ranks srcLen dstLen) where
   count : Fin ranks → Fin ranks → ℕ
@@ -650,8 +564,8 @@ def positions (permutation : ∀ d, Equiv.Perm (Fin (dstLen d))) (d s : Fin rank
     Finset (Fin (dstLen d)) :=
   univ.filter (fun k => (address ⟨d, permutation d k⟩).1 = s)
 
-/-- Sorting by owner makes each owner's occurrences contiguous, including when
-some peers have no requests. No within-peer sort key is needed by the proof. -/
+/-- Sorting by owner makes each owner's occurrences contiguous, including when some peers have no
+requests. No within-peer sort key is needed by the proof. -/
 theorem positions_between (permutation : ∀ d, Equiv.Perm (Fin (dstLen d))) (d s : Fin ranks)
     (sorted : Monotone (fun k => (address ⟨d, permutation d k⟩).1))
     {i j k : Fin (dstLen d)} (hij : i ≤ j) (hjk : j ≤ k)
@@ -661,9 +575,8 @@ theorem positions_between (permutation : ∀ d, Equiv.Perm (Fin (dstLen d))) (d 
   simp only [positions, mem_filter, mem_univ, true_and] at hi hk ⊢
   exact le_antisymm ((sorted hjk).trans (le_of_eq hk)) ((le_of_eq hi.symm).trans (sorted hij))
 
-/-- `build_owner_routes` starts with one entry per destination slot and sorts
-that list without changing its entries. Counting a peer's positions gives its
-segment size. `orderIsoOfFin` keeps the actual order of those positions. -/
+/-- `build_owner_routes` starts with one entry per destination slot and sorts that list without
+changing its entries. -/
 noncomputable def ofPermutation (permutation : ∀ d, Equiv.Perm (Fin (dstLen d))) : Routes address where
   count d s := (positions (address := address) permutation d s).card
   order d s := ((positions (address := address) permutation d s).orderIsoOfFin rfl).toEquiv.trans
@@ -671,8 +584,8 @@ noncomputable def ofPermutation (permutation : ∀ d, Equiv.Perm (Fin (dstLen d)
 
 variable (routes : Routes address)
 
-/-- `incoming_source_offsets` after the requests have been decoded: the
-source offset at the same ordinal in the destination peer's request segment. -/
+/-- `incoming_source_offsets` after the requests have been decoded: the source offset at the same
+ordinal in the destination peer's request segment. -/
 def sourceOffset (d s : Fin ranks) (k : Fin (routes.count d s)) : Fin (srcLen s) :=
   let q := routes.order d s k
   Fin.cast (congrArg srcLen q.prop) (address ⟨d, q.val⟩).2
@@ -692,8 +605,8 @@ noncomputable def requestSlots (d : Fin ranks) :
   (Equiv.sigmaCongrRight (routes.order d)).trans
     (Equiv.sigmaFiberEquiv (fun i => (address ⟨d, i⟩).1))
 
-/-- At a source, the received request segments enumerate the source slots
-once. This uses the global bijection, not just the checked request count. -/
+/-- At a source, the received request segments enumerate the source slots once. This uses the
+global bijection, not just the checked request count. -/
 noncomputable def sourceSlots (s : Fin ranks) : (Σ d, Fin (routes.count d s)) ≃ Fin (srcLen s) :=
   Equiv.ofBijective (fun k => routes.sourceOffset k.1 s k.2) <| by
     refine ⟨fun ⟨d, i⟩ ⟨d', j⟩ hij => ?_, fun i => ?_⟩
@@ -724,8 +637,8 @@ private def requestValue (word : ∀ d, Fin (dstLen d) → ℕ) (d : Fin ranks)
     (w : PeerSlot ranks 1 (routes.reqCount d)) : ℕ :=
   word d (routes.order d w.1 (Fin.cast (routes.reqCount_at d w.1) w.2.2)).val
 
-/-- `send_indices` in `allocate_request_buffers`, in grouped destination
-route order. The extra index is fixed at one batch for the requests. -/
+/-- `send_indices` in `allocate_request_buffers`, in grouped destination route order. The extra
+index is fixed at one batch for the requests. -/
 noncomputable def requestBuffer (word : ∀ d, Fin (dstLen d) → ℕ) (d : Fin ranks) :
     Fin (PeerSlot.len ranks 1 (routes.reqCount d)) → ℕ := fun i =>
   routes.requestValue word d ((PeerSlot.peerEquiv ranks 1 (routes.reqCount d)).symm i)
@@ -733,9 +646,7 @@ noncomputable def requestBuffer (word : ∀ d, Fin (dstLen d) → ℕ) (d : Fin 
 private def originalRequest (s : Fin ranks) (w : PeerSlot ranks 1 (routes.replyCount s)) :
     PeerSlot ranks 1 (routes.reqCount w.1) := ⟨s, 0, Fin.cast (by simp) w.2.2⟩
 
-/-- Request-count Alltoall transposes the count matrix. The following
-Alltoallv copies each outgoing segment to the corresponding incoming segment
-without reordering. These are MPI assumptions, not MPI implementation proofs. -/
+/-- Request-count Alltoall transposes the count matrix. -/
 noncomputable def receivedRequests (word : ∀ d, Fin (dstLen d) → ℕ) (s : Fin ranks) :
     Fin (PeerSlot.len ranks 1 (routes.replyCount s)) → ℕ := fun i =>
   let w := (PeerSlot.peerEquiv ranks 1 (routes.replyCount s)).symm i
@@ -752,8 +663,8 @@ theorem receivedRequests_value (word : ∀ d, Fin (dstLen d) → ℕ) (s d : Fin
   unfold requestBuffer; dsimp only; rw [Equiv.symm_apply_apply]
   exact congrArg (fun x => word d (routes.order d s x).val) (Fin.ext rfl)
 
-/-- The flat send/receive offset is determined by the same ordered segment in
-both exchanges, even though each side uses its own peer displacement. -/
+/-- The flat send/receive offset is determined by the same ordered segment in both exchanges, even
+though each side uses its own peer displacement. -/
 def replySlot {extra : ℕ} (d : Fin ranks) (req : PeerSlot ranks extra (routes.reqCount d)) :
     PeerSlot ranks extra (routes.replyCount req.1) :=
   ⟨d, req.2.1, Fin.cast (by simp) req.2.2⟩
@@ -768,8 +679,8 @@ noncomputable def sendBuffer {α : Type} {extra : ℕ}
     Fin (PeerSlot.len ranks extra (routes.replyCount s)) → α := fun i =>
   routes.sendValue src s ((PeerSlot.peerEquiv ranks extra (routes.replyCount s)).symm i)
 
-/-- The MPI payload exchange copies sender slices in order. The receive
-ordinal is the send ordinal with the peer and rank interchanged. -/
+/-- The MPI payload exchange copies sender slices in order. The receive ordinal is the send
+ordinal with the peer and rank interchanged. -/
 noncomputable def exchangedBuffer {α : Type} {extra : ℕ}
     (src : ∀ s, Fin (extra * srcLen s) → α) (d : Fin ranks) :
     Fin (PeerSlot.len ranks extra (routes.reqCount d)) → α := fun i =>
@@ -790,8 +701,8 @@ noncomputable def destinationSlot {extra : ℕ} (d : Fin ranks) :
     exact ((reorder.trans ((Equiv.refl _).prodCongr (routes.requestSlots d))).trans
       finProdFinEquiv).bijective
 
-/-- `unpack_payload` writes to the recorded destination offsets. The inverse
-is a specification of the unique writer, not an extra runtime lookup. -/
+/-- `unpack_payload` writes to the recorded destination offsets. The inverse is a specification of
+the unique writer, not an extra runtime lookup. -/
 noncomputable def unpack {α : Type} {extra : ℕ}
     (src : ∀ s, Fin (extra * srcLen s) → α) (d : Fin ranks) (i : Fin (extra * dstLen d)) : α :=
   routes.exchangedBuffer src d
@@ -801,8 +712,8 @@ theorem unpack_once {extra : ℕ} (d : Fin ranks) (i : Fin (extra * dstLen d)) :
     ∃! w : PeerSlot ranks extra (routes.reqCount d), routes.destinationSlot d w = i :=
   (routes.destinationSlot d).bijective.existsUnique i
 
-/-- Every request is answered from the exact source spatial offset and the
-same extra index, not just from the correct peer or a matching-sized slice. -/
+/-- Every request is answered from the exact source spatial offset and the same extra index, not
+just from the correct peer or a matching-sized slice. -/
 theorem unpack_value {α : Type} {extra : ℕ} (src : ∀ s, Fin (extra * srcLen s) → α)
     (d : Fin ranks) (e : Fin extra) (i : Fin (dstLen d)) :
     routes.unpack src d (finProdFinEquiv (e, i)) =
@@ -828,8 +739,8 @@ theorem unpack_value {α : Type} {extra : ℕ} (src : ∀ s, Fin (extra * srcLen
 
 end Routes
 
-/-- Instantiate the arithmetic bijection at two pencils with equal global
-shape. Only storage and ownership differ between the pencils. -/
+/-- Instantiate the arithmetic bijection at two pencils with equal global shape. Only storage and
+ownership differ between the pencils. -/
 def affineBetween {N M : ℕ} {ps pd : Pencil N M} (shape : pd.globalShape = ps.globalShape)
     (sign offset : Fin N → ℤ) (hpos : ∀ a, 0 < ps.globalShape a)
     (hSign : ∀ a, sign a * sign a = 1) : Global pd ≃ Global ps :=
@@ -847,8 +758,8 @@ theorem affineBetween_coordinate {N M : ℕ} {ps pd : Pencil N M}
     (affineBetween shape sign offset hpos hSign g).val a =
       affineAxis (g.val a) (ps.globalShape a) (sign a) (offset a) := rfl
 
-/-- Each coordinate of the source owner is the result of the Rust binary
-search on the corresponding decomposed axis. -/
+/-- Each coordinate of the source owner is the result of the Rust binary search on the
+corresponding decomposed axis. -/
 theorem owner_search {N M ranks : ℕ} (p : Pencil N M) (rank : RankOrder p ranks)
     (g : Global p) (t : Fin M) :
     partitionOwner (g.val (p.dec t)) (p.globalShape (p.dec t)) (p.parts t) =
@@ -859,8 +770,8 @@ theorem owner_search {N M ranks : ℕ} (p : Pencil N M) (rank : RankOrder p rank
   exact (partitionOwner_eq_some_iff _ _ _ _ (p.parts_pos t) (g.prop (p.dec t))).2
     ⟨ho.1 t, ha⟩
 
-/-- The address in the source pencil at which a destination slot's value is
-stored, allowing `ps` and `pd` to differ on any decomposition or memory axis. -/
+/-- The address in the source pencil at which a destination slot's value is stored, allowing `ps`
+and `pd` to differ on any decomposition or memory axis. -/
 noncomputable def pencilAddresses {N M ranks : ℕ} (ps pd : Pencil N M)
     (rank : RankOrder ps ranks) (grid : ps.parts = pd.parts) (affine : Global pd ≃ Global ps) :
     Addresses ranks (localLen ps rank) (localLen pd (sameRankOrder rank grid)) :=
@@ -871,15 +782,14 @@ section PencilExchange
 variable {N M ranks : ℕ} {ps pd : Pencil N M} {rank : RankOrder ps ranks}
 variable {grid : ps.parts = pd.parts} {affine : Global pd ≃ Global ps}
 
-/-- The request is a flattened source global coordinate, not a physical
-source offset. The latter is computed only at the receiving rank. -/
+/-- The request is a flattened source global coordinate, not a physical source offset. The latter
+is computed only at the receiving rank. -/
 noncomputable def pencilRequestWord (d : Fin ranks)
     (i : Fin (localLen pd (sameRankOrder rank grid) d)) : ℕ :=
   requestIndex ps (affine ((pencilSlots pd (sameRankOrder rank grid)).symm ⟨d, i⟩))
 
-/-- The received request passes the ownership check and decodes to the exact
-physical offset used in the reply. This connects the request exchange to the
-reply exchange rather than assuming that equal counts imply equal order. -/
+/-- The received request passes the ownership check and decodes to the exact physical offset used
+in the reply. -/
 theorem received_request_offset (routes : Routes (pencilAddresses ps pd rank grid affine))
     (d s : Fin ranks) (k : Fin (routes.count d s)) :
     let slot : PeerSlot ranks 1 (routes.replyCount s) :=
@@ -903,9 +813,7 @@ theorem received_request_offset (routes : Routes (pencilAddresses ps pd rank gri
   exact congrArg (fun x : Σ s, Fin (localLen ps rank s) => x.2.val)
     ((pencilSlots_owned ps rank s ⟨g, hg⟩).symm.trans haddr)
 
-/-- Value preservation in pencil coordinates. The two flat view indices
-have the form `e * localLen + off(g)` by `finProdFinEquiv_apply_val` and
-`localSlot_index`. Local lengths, and therefore the strides, can differ. -/
+/-- Value preservation in pencil coordinates. -/
 theorem unpack_pencil_value {α : Type} {extra : ℕ}
     (routes : Routes (pencilAddresses ps pd rank grid affine))
     (src : ∀ s, Fin (extra * localLen ps rank s) → α)
@@ -927,8 +835,8 @@ theorem unpack_pencil_value {α : Type} {extra : ℕ}
 
 end PencilExchange
 
-/-- In a one-peer segment of length two, reversing the response swaps the
-value at the first request. The counts have not changed. -/
+/-- In a one-peer segment of length two, reversing the response swaps the value at the first
+request. The counts have not changed. -/
 example : (10 + ((Equiv.swap (0 : Fin 2) 1) 0).val) ≠ 10 := by decide
 
 /-- Zero extra elements remove every payload slot, not the spatial requests. -/
@@ -941,9 +849,9 @@ theorem affineAxis_eq_spec : affineAxis = PencilSpec.Spec.Remap.affineAxis := rf
 /-- `Algorithm.SpatialRemap.affineAxisInv` coincides with `Spec.Remap.affineAxisInv`. -/
 theorem affineAxisInv_eq_spec : affineAxisInv = PencilSpec.Spec.Remap.affineAxisInv := rfl
 
-/-- Build the global coordinate equivalence between `Global pd` and `Global ps`
-induced by the requested per-axis `sign` and `offset` parameters when both
-pencils share the same global shape. -/
+/-- Build the global coordinate equivalence between `Global pd` and `Global ps` induced by the
+requested per-axis `sign` and `offset` parameters when both pencils share the same global
+shape. -/
 def requestedAffineEquiv {N M : ℕ} (ps pd : Pencil N M)
     (hshape : pd.globalShape = ps.globalShape)
     (sign offset : Fin N → ℤ)
@@ -951,9 +859,9 @@ def requestedAffineEquiv {N M : ℕ} (ps pd : Pencil N M)
     (hs : ∀ a, sign a = 1 ∨ sign a = -1) : Global pd ≃ Global ps :=
   affineBetween hshape sign offset he fun a => by rcases hs a with h | h <;> simp [h]
 
-/-- The routed pencil exchange for the requested `(sign, offset)` affine map
-refines `Spec.Remap.RemapPreservesValues` against the **untransformed** source
-array and `Spec.Remap.affineGlobalMap`. -/
+/-- The routed pencil exchange for the requested `(sign, offset)` affine map refines
+`Spec.Remap.RemapPreservesValues` against the **untransformed** source array and
+`Spec.Remap.affineGlobalMap`. -/
 theorem unpack_pencil_refines_spec {N M ranks : ℕ} {ps pd : Pencil N M}
     {rank : RankOrder ps ranks} {grid : ps.parts = pd.parts}
     (hshape : pd.globalShape = ps.globalShape)

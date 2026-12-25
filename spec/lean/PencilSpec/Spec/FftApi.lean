@@ -1,35 +1,9 @@
 import PencilSpec.Spec.Fft
 import PencilSpec.Spec.R2cNd
 
-/-!
-# First-principles `pencil-fft` public API contracts
-
-Complements the unnormalized exact kernel contracts (`Spec.Fft`, `Spec.R2cNd`)
-with the user-visible API contracts of `crates/pencil-fft`:
-
-- **Axis resolution** (`resolveAxis`, `resolveAxes`): empty selects `0 ..< N`
-  in ascending order, negative indices count from `N`, out-of-range and
-  duplicate axes are rejected, and extra axes are never selected.
-- **Real-plan shape and parity** (`halfSpectrumLen`, `RfftnRequestValid`,
-  `IrfftnRequestValid`): in `rfftn` / `irfftn` the real axis is the last listed
-  axis, the half-spectrum extent is `n / 2 + 1`, `rfftn` requires `shape = none`,
-  and `irfftn` requires an explicit positive real length `n` because `2k` and
-  `2k + 1` share the same half-spectrum length (`halfSpectrum_ambiguous`).
-- **Normalization** (`FftNorm`, `R2rNorm`): `FftNorm` forward and backward
-  scaling factors multiply to `1 / L` (canceling the unnormalized `L * x` of
-  `Spec.Fft` and `Spec.R2cNd`), whereas `R2rNorm.none` scales by `1` and
-  `R2rNorm.inverse` divides both forward and inverse transforms by `L`.
-- **R2R valid lengths**: DCT-I rejects length 1 (`R2rKind.ValidLen`).
-- **C2R endpoint spectrum acceptance**: constrained endpoint bins are DC
-  (`k = 0`) and, for even `n > 0`, Nyquist (`k = n / 2`); odd `n > 1` has only
-  DC. Exact Hermitian symmetry (`im = 0` from `Spec.R2cNd`) is cleanly
-  separated from the tolerance-bounded acceptance predicate
-  `SpectrumPlaneAccepted`, and `exactHermitian_accepted` proves every exact
-  real-input spectrum satisfies `SpectrumPlaneAccepted` for any nonnegative
-  tolerances.
-
-This module imports only `Spec.Fft` and `Spec.R2cNd`.
--/
+/-! First-principles `pencil-fft` public API contracts. Complements the unnormalized exact kernel
+contracts (`Spec.Fft`, `Spec.R2cNd`) with the user-visible API contracts of
+`crates/pencil-fft`: -/
 
 namespace PencilSpec.Spec.FftApi
 
@@ -37,8 +11,8 @@ open Complex Real PencilSpec.Spec.Fft PencilSpec.Spec.R2cNd
 
 /-! ## Axis resolution -/
 
-/-- Resolve one signed axis index against `N` logical spatial axes.
-Negative indices count from `N`; indices outside `[-N, N)` fail. -/
+/-- Resolve one signed axis index against `N` logical spatial axes. Negative indices count from
+`N`; indices outside `[-N, N)` fail. -/
 def resolveAxis (N : ℕ) (a : ℤ) : Option (Fin N) :=
   let resolved : ℤ := if a < 0 then (N : ℤ) + a else a
   if h : 0 ≤ resolved ∧ resolved < N then
@@ -46,8 +20,8 @@ def resolveAxis (N : ℕ) (a : ℤ) : Option (Fin N) :=
   else
     none
 
-/-- Resolve a list of signed spatial axes: empty selects `[0, 1, ..., N - 1]`;
-otherwise resolves in listed order and rejects out-of-bounds or duplicate axes. -/
+/-- Resolve a list of signed spatial axes: empty selects `[0, 1, ..., N - 1]`; otherwise resolves
+in listed order and rejects out-of-bounds or duplicate axes. -/
 def resolveAxes (N : ℕ) (axes : List ℤ) : Option (List (Fin N)) :=
   if axes.isEmpty then
     some (List.finRange N)
@@ -112,19 +86,19 @@ theorem resolveAxes_nodup (N : ℕ) (axes : List ℤ) (out : List (Fin N))
 /-- Half-spectrum extent along a real transform axis of length `n`. -/
 def halfSpectrumLen (n : ℕ) : ℕ := n / 2 + 1
 
-/-- Even length `2 * (k + 1)` and odd length `2 * (k + 1) + 1` share the same
-half-spectrum extent `k + 2`, so `irfftn` cannot infer `n` from the spectrum
-shape alone and must take an explicit real length. -/
+/-- Even length `2 * (k + 1)` and odd length `2 * (k + 1) + 1` share the same half-spectrum extent
+`k + 2`, so `irfftn` cannot infer `n` from the spectrum shape alone and must take an explicit
+real length. -/
 theorem halfSpectrum_ambiguous (k : ℕ) :
     halfSpectrumLen (2 * (k + 1)) = halfSpectrumLen (2 * (k + 1) + 1) ∧
     2 * (k + 1) ≠ 2 * (k + 1) + 1 := by
   unfold halfSpectrumLen
   omega
 
-/-- Valid `rfftn` plan contract: `shape` must be `none`, axes must be nonempty
-and valid, the plan's real axis is the **last** resolved axis (`resolved.getLast`),
-its extent is positive, and `outputShape` halves only `realAxis` to
-`halfSpectrumLen (inputShape realAxis)` while leaving every other axis unchanged. -/
+/-- Valid `rfftn` plan contract: `shape` must be `none`, axes must be nonempty and valid, the
+plan's real axis is the **last** resolved axis (`resolved.getLast`), its extent is positive,
+and `outputShape` halves only `realAxis` to `halfSpectrumLen (inputShape realAxis)` while
+leaving every other axis unchanged. -/
 def RfftnRequestValid (N : ℕ) (inputShape : Fin N → ℕ)
     (axes : List ℤ) (shapeOpt : Option (List ℕ))
     (realAxis : Fin N) (outputShape : Fin N → ℕ) : Prop :=
@@ -136,11 +110,11 @@ def RfftnRequestValid (N : ℕ) (inputShape : Fin N → ℕ)
     ∀ a, outputShape a =
       if a = realAxis then halfSpectrumLen (inputShape a) else inputShape a
 
-/-- Valid `irfftn` plan contract: `shape` supplies one length per listed axis,
-the real axis is the **last** resolved axis (`resolved.getLast`), the input
-extent on `realAxis` matches `halfSpectrumLen reqLen` with `0 < reqLen`,
-transverse listed axes match `inputShape` (no padding/cropping), and
-`outputShape` restores `reqLen` on `realAxis` while preserving all other axes. -/
+/-- Valid `irfftn` plan contract: `shape` supplies one length per listed axis, the real axis is
+the **last** resolved axis (`resolved.getLast`), the input extent on `realAxis` matches
+`halfSpectrumLen reqLen` with `0 < reqLen`, transverse listed axes match `inputShape` (no
+padding/cropping), and `outputShape` restores `reqLen` on `realAxis` while preserving all
+other axes. -/
 def IrfftnRequestValid (N : ℕ) (inputShape : Fin N → ℕ)
     (axes : List ℤ) (shapeOpt : Option (List ℕ))
     (realAxis : Fin N) (outputShape : Fin N → ℕ) : Prop :=
@@ -187,8 +161,8 @@ noncomputable def FftNorm.backwardScale (norm : FftNorm) (L : ℕ) : ℝ :=
   | .forward => 1
   | .ortho => (Real.sqrt (L : ℝ))⁻¹
 
-/-- For every `FftNorm` mode and `L > 0`, the forward and backward scaling
-factors multiply to `L⁻¹`, canceling the unnormalized `L * x` factor. -/
+/-- For every `FftNorm` mode and `L > 0`, the forward and backward scaling factors multiply to
+`L⁻¹`, canceling the unnormalized `L * x` factor. -/
 theorem FftNorm.forward_mul_backward (norm : FftNorm) (L : ℕ) (hL : 0 < L) :
     norm.forwardScale L * norm.backwardScale L = (L : ℝ)⁻¹ := by
   have hpos : (0 : ℝ) < L := by exact_mod_cast hL
@@ -217,10 +191,8 @@ theorem dct1_rejects_len_one : ¬ R2rKind.ValidLen .dctI 1 := by
 
 /-! ## C2R endpoint constraints and spectrum acceptance -/
 
-/-- Constrained frequency bins on a length-`n` C2R real axis:
-DC (`k = 0`) is always constrained (for `n > 0`); Nyquist (`k = n / 2`) is
-constrained iff `n` is even and positive. Odd `n > 1` has no constrained final
-bin. -/
+/-- Constrained frequency bins on a length-`n` C2R real axis: DC (`k = 0`) is always constrained
+(for `n > 0`); Nyquist (`k = n / 2`) is constrained iff `n` is even and positive. -/
 def IsConstrainedEndpoint (n k : ℕ) : Prop :=
   (0 < n ∧ k = 0) ∨ (0 < n ∧ 2 ∣ n ∧ k = n / 2)
 
@@ -233,17 +205,15 @@ theorem odd_gt_one_only_dc (n k : ℕ) (hodd : ¬ 2 ∣ n) :
     · exact absurd heven hodd
   · exact Or.inl
 
-/-- Tolerance-bounded acceptance for one constrained endpoint plane (modeling
-`spectrum.rs`'s `absolute_ok || relative_ok`, separated from exact Hermitian
-symmetry). -/
+/-- Tolerance-bounded acceptance for one constrained endpoint plane (modeling `spectrum.rs`'s
+`absolute_ok || relative_ok`, separated from exact Hermitian symmetry). -/
 def SpectrumPlaneAccepted (absTol relTol maxIm normRe normIm : ℝ) : Prop :=
   0 ≤ absTol ∧ 0 ≤ relTol ∧ 0 ≤ maxIm ∧ 0 ≤ normRe ∧ 0 ≤ normIm ∧
     (maxIm ≤ absTol ∨ normIm ≤ relTol * normRe)
 
-/-- Any exact Hermitian endpoint plane (`maxIm = 0`, `normIm = 0`, as guaranteed
-for real inputs by `Spec.R2cNd.dft_real_dc_im_zero` and
-`Spec.R2cNd.dft_real_nyquist_im_zero`) is accepted for every nonnegative
-tolerance pair. -/
+/-- Any exact Hermitian endpoint plane (`maxIm = 0`, `normIm = 0`, as guaranteed for real inputs
+by `Spec.R2cNd.dft_real_dc_im_zero` and `Spec.R2cNd.dft_real_nyquist_im_zero`) is accepted for
+every nonnegative tolerance pair. -/
 theorem exactHermitian_accepted (absTol relTol normRe : ℝ)
     (habs : 0 ≤ absTol) (hrel : 0 ≤ relTol) (hre : 0 ≤ normRe) :
     SpectrumPlaneAccepted absTol relTol 0 normRe 0 :=

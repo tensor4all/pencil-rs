@@ -9,8 +9,7 @@ import PencilSpec.Algorithm.Transpose
 import PencilSpec.Algorithm.TransposeDistributed
 import PencilSpec.Algorithm.Preflight
 
-/-! Refinement of local array operations. All products below assume the
-corresponding checked Rust arithmetic and allocations have succeeded. -/
+/-! Refinement of local array operations. -/
 namespace PencilSpec.Algorithm.ArrayOps
 
 open PencilSpec.Spec.ArrayOps PencilSpec.Spec.Distribution ArrayLayout
@@ -158,8 +157,8 @@ theorem validateTwoInputs_refines_spec (inputs : Fin 2 → Operand N M) (output)
   · split <;> rename_i f <;>
       change validateExtents none (inputs 1).extra output.extra = _ at f <;> rw [f] <;> rfl
 
-/-- In place, Rust passes the destination as its own left input. The public
-contract counts only the RHS, which alone can broadcast. -/
+/-- In place, Rust passes the destination as its own left input. The public contract counts only
+the RHS, which alone can broadcast. -/
 theorem validateTwoInPlace_refines_spec (left right : Operand N M) :
     validateTwoInputs (fun i => if i = 0 then left else right) left =
       validationError .layoutsFirst (fun _ : Fin 1 => right) left := by
@@ -201,8 +200,8 @@ structure LoopPlan where
   spatialReturn : Bool
   extraCount : ℕ
 
-/-- Stride construction precedes the spatial early return. A zero extra
-extent skips stride construction, even on a nonempty spatial rank. -/
+/-- Stride construction precedes the spatial early return. A zero extra extent skips stride
+construction, even on a nonempty spatial rank. -/
 def prepareLoop (spatial : ℕ) (input output : List ℕ) : LoopPlan :=
   let strides := fun dims => if output.prod = 0 then [] else extraStrides dims
   ⟨strides output, strides input, spatial == 0, output.prod⟩
@@ -234,8 +233,8 @@ section Execution
 variable (inputs : Fin k → Operand N M) (output : Operand N M) (spatial : ℕ)
     (src : Fin k → ℕ → α) (dst : ℕ → β)
 
-/-- Physical value at loop indices `(n, j)`. The invalid-rank branch is never
-used after a successful plan. `dst` is the buffer before the first callback. -/
+/-- Physical value at loop indices `(n, j)`. The invalid-rank branch is never used after a
+successful plan. `dst` is the buffer before the first callback. -/
 def readRhs (n j : ℕ) (i : Fin k) : α :=
   let dims := (inputs i).extra
   if h : dims.length = output.extra.length then
@@ -526,8 +525,8 @@ inductive RegistryError where
   | incompatible | invalidActive | size | wrongLength
   deriving DecidableEq
 
-/-- Unlike the validated `ManyRegistry`, constructor input may be empty or
-contain incompatible pencils. The bounds and local lengths come from pencils. -/
+/-- Unlike the validated `ManyRegistry`, constructor input may be empty or contain incompatible
+pencils. The bounds and local lengths come from pencils. -/
 structure RegistryInput (N M k : ℕ) where
   layouts : Fin k → Layout N M
   localLen : Fin k → ℕ
@@ -608,8 +607,8 @@ private theorem written_of_tail {i : Fin k} {b b' : Buffer R α} (h : Tail R i b
   · rfl
   · exact h j (by omega)
 
-/-- A failed FFT stage can still publish its layout. This is a distinct event,
-not a way to satisfy a caller's request for a specific set of values. -/
+/-- A failed FFT stage can still publish its layout. This is a distinct event, not a way to
+satisfy a caller's request for a specific set of values. -/
 inductive GuardLabel (α : Type) where
   | internal
   | call (event : ManyOp R α × ManyOutcome)
@@ -620,9 +619,7 @@ def projectLabel (after : Concrete R α) : GuardLabel R α → Option (ManyOp R 
   | .call event => some event
   | .activateOnStageError i => some (.write .overwriteWith i (takeActive R i after.buf), .ok)
 
-/-- `internal` labels a guard-internal storage write. The target is ghost data
-chosen by the caller before borrowing the guard. The commit index is a raw
-natural supplied at commit time. Only an in-range index must equal the target. -/
+/-- `internal` labels a guard-internal storage write. -/
 inductive RustManyStep : GuardLabel R α → Concrete R α → Concrete R α → Prop where
   | activeViewMut {i b b'} (h : Tail R i b b') :
       RustManyStep (.call (.write .activeViewMut i (takeActive R i b'), .ok))
@@ -720,8 +717,8 @@ theorem complete_overwrite {raw : RustLayoutState k} {i : Fin k} {before after :
       ⟨raw, none, before⟩ ⟨.valid i, none, after⟩) : takeActive R i after = values := by
   cases step with | overwrite complete _ => exact complete
 
-/-- Splitting the singleton axis leaves rank zero empty. Splitting the other
-axis instead gives it one element and hence a real inactive tail. -/
+/-- Splitting the singleton axis leaves rank zero empty. Splitting the other axis instead gives it
+one element and hence a real inactive tail. -/
 private def samplePencil (axis : Fin 2) : TransposeDistributed.Pencil 2 1 where
   globalShape a := a.val + 1
   parts _ := 2
@@ -799,8 +796,8 @@ structure NormScalar where
   flags : NonFiniteFlags
   mag : NormMag
 
-/-- An infinite component dominates NaN in `hypot`, but the component flags
-survive. Finite components may themselves produce an infinite magnitude. -/
+/-- An infinite component dominates NaN in `hypot`, but the component flags survive. Finite
+components may themselves produce an infinite magnitude. -/
 def NormScalar.Valid (s : NormScalar) : Prop :=
   (infFlag s.flags = true → s.mag = .posInf) ∧
   (s.mag = .nan ↔ nanFlag s.flags = true ∧ infFlag s.flags = false)

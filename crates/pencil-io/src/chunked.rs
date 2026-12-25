@@ -266,14 +266,11 @@ fn view_header<T: IoElement, const N: usize, const M: usize>(
         "chunked preparation",
     )
 }
-/// Write canonical little-endian elements in each rank's physical slice order.
-/// Options are mandatory; existing files are never replaced. Metadata is bounded
-/// to 1 MiB and each rank's payload to 2147483647 bytes (`local_elements *
-/// scalar_width`; for `f64`, up to 268435455 elements). If any rank exceeds that
-/// payload limit, every rank returns `IoError::SizeLimit { what: "MPI local byte
-/// count" }` before buffer allocation; successful paths still pack the full local
-/// payload. All ranks must participate, including in independent mode.
-/// Repartitioning on read is unsupported.
+/// Writes canonical little-endian elements in each rank's physical slice order
+/// (mandatory `options`, exclusive create, 1 MiB metadata cap, no read
+/// repartitioning, all ranks participate even in independent mode, and full
+/// local packing under the [crate-level 2147483647 bytes/rank MPI local payload
+/// limit](crate#collective-io-mpi)).
 pub fn write_mpi_chunked<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
     path: P,
     view: PencilArrayView<'_, T, N, M>,
@@ -326,11 +323,9 @@ pub fn write_mpi_chunked<P: AsRef<Path>, T: IoElement, const N: usize, const M: 
         })
     })
 }
-/// Read into the identical writer grid, rank mapping, decomposition and
-/// permutation (no repartitioning). Destination is unchanged on error,
-/// including errors reported after actual native cleanup. The same 2147483647
-/// bytes/rank local payload limit as [`write_mpi_chunked`] applies before buffer
-/// allocation.
+/// Reads into the identical writer grid, rank mapping, decomposition, and
+/// permutation (no repartitioning; [`write_mpi_chunked`]'s local payload limit
+/// applies before allocation, and `view` is unchanged on any error).
 pub fn read_mpi_chunked<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
     path: P,
     view: PencilArrayViewMut<'_, T, N, M>,

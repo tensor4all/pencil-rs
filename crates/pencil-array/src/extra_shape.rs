@@ -8,9 +8,7 @@ pub struct ExtraShape {
 }
 
 impl ExtraShape {
-    /// Creates an extra shape and checks that its element count fits `usize`.
-    ///
-    /// Zero extents are allowed and make the element count zero.
+    /// Creates an extra shape with `usize`-checked element count (zero extents yield count `0`).
     pub fn new(dimensions: impl Into<Box<[usize]>>) -> Result<Self, ShapeError> {
         let dimensions = dimensions.into();
         let element_count = checked_product(&dimensions).map_err(|_| ShapeError::SizeOverflow)?;

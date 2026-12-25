@@ -229,12 +229,8 @@ pub struct LocalTransposePlan<const N: usize, const M: usize> {
 }
 
 impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
-    /// Creates a plan for two layouts with the same topology, shape, and
-    /// ordered decomposition.
-    ///
-    /// The permutations may differ. Construction and execution are
-    /// process-local and noncollective; the topology itself still has its
-    /// existing collective-construction contract.
+    /// Creates a process-local plan for two layouts sharing topology, global
+    /// shape, and ordered decomposition (permutations may differ).
     pub fn new(
         source: Arc<Pencil<N, M>>,
         destination: Arc<Pencil<N, M>>,
@@ -251,18 +247,11 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
         })
     }
 
-    /// Copies logical values from `source` into the destination memory order.
+    /// Copies logical values from `source` into destination memory order (process-local).
     ///
-    /// The arguments must be views whose pencils match the plan's source and
-    /// destination layouts, and their [`crate::ExtraShape`] values must be exactly
-    /// equal. The view constructors validate their storage lengths. All
-    /// ordinary validation completes before the first destination write and
-    /// returns a [`LocalTransposeError`] on failure.
-    ///
-    /// This operation is process-local and noncollective: it does not
-    /// communicate with or require any other MPI rank. A panic from `T::clone`
-    /// or `T::clone_from` leaves `source` unchanged, but may leave the separate
-    /// destination partially written.
+    /// Requires matching plan layouts and equal [`crate::ExtraShape`]s.
+    /// Ordinary validation completes before writing `destination`; a
+    /// `T::clone`/`clone_from` panic preserves `source` and may partially write `destination`.
     pub fn execute_views<T: Clone>(
         &self,
         source: PencilArrayView<'_, T, N, M>,
@@ -288,30 +277,14 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
         Ok(())
     }
 
-    /// Permutes the active layout in the array's existing storage.
+    /// Permutes the active layout in place using `scratch` (process-local).
     ///
-    /// This operation is process-local and noncollective: it does not
-    /// communicate with or require any other MPI rank. The array's active
-    /// layout must match the plan source, and the destination must be
-    /// registered. Public [`ManyPencilArray`] constructors validate the
-    /// checked storage length, so an array with an overflowing required size
-    /// cannot be passed here.
-    ///
-    /// The required scratch length is
-    /// `source.local_len() * array.extra_shape().element_count()` with checked
-    /// arithmetic. `scratch.capacity()` must be at least that value. The
-    /// existing allocation is reused without growing it: `scratch` is cleared
-    /// before staging and, on success, contains the source's physical storage
-    /// order with length `required`.
-    ///
-    /// Ordinary validation errors occur before the array or scratch is
-    /// changed. Source values are cloned into scratch before the array is
-    /// poisoned. A panic from `scratch.clear()` (including `T::drop`) or from
-    /// staging leaves the source layout valid and its data unchanged. After a
-    /// clear panic scratch may be partially cleared; after a staging panic it
-    /// may contain a partial staging result. Once writing begins the
-    /// array is poisoned, and any panic from `clone_from` or dropping its old
-    /// values leaves it poisoned for recovery by `overwrite_with`.
+    /// `array`'s active layout must match source and register destination;
+    /// `scratch.capacity()` must be at least `source.local_len() * extra_count`
+    /// (reused without reallocating, cleared, and filled with source order).
+    /// Ordinary validation errors preserve `array` and `scratch`. Panics during
+    /// `scratch.clear()` or staging preserve `array` (leaving `scratch` partial);
+    /// panics after write entry leave `array` poisoned (recover via `overwrite_with`).
     pub fn execute_in_place<T: Clone>(
         &self,
         array: &mut ManyPencilArray<T, N, M>,
@@ -330,15 +303,9 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
         self.write_staged_in_place(array, destination_index, required, &scratch[..required])
     }
 
-    /// Permutes the active layout using the initialized prefix of a shared
-    /// transpose workspace.
-    ///
-    /// Unlike [`Self::execute_in_place`], this adapter checks
-    /// `workspace.send_len()` rather than vector capacity and never changes
-    /// the send vector's length, capacity, or tail. It is process-local and
-    /// noncollective. Ordinary validation errors leave both the array and
-    /// workspace unchanged; clone panics have the same staging boundary as the
-    /// existing `Vec` API.
+    /// Process-local in-place adapter using `workspace.send_len()` (never
+    /// alters send vector length, capacity, or tail; validation/panic boundaries
+    /// match [`Self::execute_in_place`]).
     pub fn execute_in_place_with_transpose_workspace<T: Clone>(
         &self,
         array: &mut ManyPencilArray<T, N, M>,
@@ -361,11 +328,7 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
         )
     }
 
-    /// Writes the staged source values back in destination memory order.
-    ///
-    /// Shared by both in-place adapters after staging, so they poison, write,
-    /// and commit in the same order. The caller supplies exactly `required`
-    /// staged values in source physical order.
+    /// Poisons `array`, copies `staged[..required]` in destination order, and commits.
     fn write_staged_in_place<T: Clone>(
         &self,
         array: &mut ManyPencilArray<T, N, M>,

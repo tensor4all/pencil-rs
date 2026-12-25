@@ -7,29 +7,9 @@ import PencilSpec.Impl.MpiProtocolKernel
 import PencilSpec.Impl.RefinementCommon
 
 /-!
-# Rust-to-Algorithm-to-Spec refinement for the `pencil-io` MPI protocol kernel
-
-Connects the Aeneas extraction of `crates/pencil-io/src/mpi_protocol_kernel.rs` to
-`Spec.IoPersistence`, `Algorithm.IoFormat` and `Algorithm.IoSession.NamedScan`. Unless a
-theorem takes `System.Platform.numBits = 64`, it holds for both 32-bit and 64-bit `usize`,
-and every `*_spec` theorem proves the outer Aeneas `ok` (no panic, no overflow) with the exact
-result. `wordAt bytes o` is the little-endian `u64` stored at byte `o`.
-- Wire words: `read_u64_le_spec`, `write_u64_le_spec` (`OutOfBounds` leaves `bytes`
-  unchanged) and `read_write_u64_le_roundTrip`.
-- Named MPI report and container: `encode_named_report_spec`, `decode_named_report_spec`,
-  `decode_encode_named_report_roundTrip`, `named_container_header_spec`,
-  `valid_named_container_header_spec`, `valid_named_container_header_self`.
-- MPI v1 header: the prefix readers, `v1_header_checks_refines_spec` (lengths, magic and
-  version bytes, payload tail against `Spec.IoPersistence.MpiFileContract`).
-- MPI subarray limits: `mpi_subarray_limits_refines_ioFormat`, the guards of
-  `Algorithm.IoFormat.buildMpiLayout`.
-- Named MPI records: `named_record_refines_namedScan` bundles `NamedScan.recordLayout`,
-  `checkRecord` (64-bit `usize` only), the scalar bridge `named_scalar_status_bridge` to
-  `FormatKernelRefinement.scalar_tables_refines_public`, and the `scanRoot_terminates`
-  progress bound. `check_named_record_refines_acceptRecord` (64-bit `usize` only) and
-  `parse_named_record_header_refines_validHeader` are separate theorems.
-- Collection payload limits: `check_mpi_global_payload_refines_spec` and the 64-bit overflow
-  witness `check_mpi_global_payload_overflow_witness`.
+# Rust-to-Algorithm-to-Spec refinement for `crates/pencil-io/src/mpi_protocol_kernel.rs`
+Connects `Impl.MpiProtocolKernel` (32/64-bit `usize` unless explicitly 64-bit, panic/overflow-free `ok`)
+to `Spec.IoPersistence`, `Algorithm.IoFormat`, and `Algorithm.IoSession.NamedScan`.
 -/
 
 namespace PencilSpec.Impl.MpiProtocolKernelRefinement

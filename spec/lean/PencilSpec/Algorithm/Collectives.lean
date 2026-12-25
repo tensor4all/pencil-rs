@@ -2,19 +2,8 @@ import PencilSpec.Algorithm.RegionWalk
 import PencilSpec.Algorithm.SpatialRemap
 import PencilSpec.Spec.Collectives
 
-/-!
-# `gather_layout` in `crates/pencil-array/src/collectives.rs`
-
-`advance_coordinates` visits the last grid axis fastest. Its ordinal is not an
-MPI rank: `build_gather_metadata` stores each visited block in `slots[rank_at(c)]`.
-The common descriptor fixes the pencil and extra count. `RankOrder` models the
-common Cartesian bijection, and scalar reductions return exact MIN and MAX.
-
-For `unpack_block` the model starts with physical offsets, divides out the extra
-index and inverts the memory permutation. It assumes the tagged block transfers
-preserve the values. It does not model message scheduling, allocation, machine
-integer conversions, or failures of the MPI implementation.
--/
+/-! `gather_layout` in `crates/pencil-array/src/collectives.rs`. `advance_coordinates` visits the
+last grid axis fastest. -/
 
 namespace PencilSpec.Algorithm.Collectives
 
@@ -41,8 +30,8 @@ theorem prod_lastFirst (g : Fin M → ℕ) : ∏ i, lastFirst g i = gridSize g :
 
 def ordinal (g c : Fin M → ℕ) : ℕ := finColOff M (lastFirst g) (lastFirst c)
 
-/-- Reverse the axes to reuse the first-axis-fastest carry in `advanceOuter`.
-The offset component is unused. -/
+/-- Reverse the axes to reuse the first-axis-fastest carry in `advanceOuter`. The offset component
+is unused. -/
 def advance (g c : Fin M → ℕ) : Fin M → ℕ :=
   lastFirst (RegionWalk.advanceOuter M (lastFirst g) (fun _ => 0) ⟨lastFirst c, 0⟩).counter
 
@@ -86,8 +75,8 @@ private theorem ordinal_last (n : ℕ) (d : Fin n → ℕ) (hd : ∀ i, 0 < d i)
     have := hd 0
     omega
 
-/-- At the last visit every digit wraps. Before it, `coordsAt_spec` gives
-strictly increasing ordinals, so the loop never terminates early. -/
+/-- At the last visit every digit wraps. Before it, `coordsAt_spec` gives strictly increasing
+ordinals, so the loop never terminates early. -/
 theorem coordsAt_last (g : Fin M → ℕ) (hpos : ∀ a, 0 < g a) (k : ℕ)
     (hk : k + 1 = gridSize g) : advance g (coordsAt g k) = fun _ => 0 := by
   obtain ⟨hb, hr⟩ := coordsAt_spec g hpos k (by omega)
@@ -129,8 +118,8 @@ def blockCount (extra : ℕ) (c : Fin M → ℕ) := (p.box c).size * extra
 
 def tableCount (extra : ℕ) (r : Fin R) := blockCount p extra (order r).val
 
-/-- The only constraint on each observer's table is what the loop writes
-at each walk step. No two observers need be assumed to agree. -/
+/-- The only constraint on each observer's table is what the loop writes at each walk step. No two
+observers need be assumed to agree. -/
 def Filled (extra : ℕ) (table : Fin R → ℕ) : Prop :=
   ∀ k, table (visitRank p order k) = blockCount p extra (coordsAt p.parts k)
 
@@ -143,8 +132,8 @@ theorem table_unique (extra : ℕ) {table : Fin R → ℕ} (h : Filled p order e
 
 def localFirst (counts : Fin R → ℕ) (r : Fin R) := if counts r = 0 then R else r.val
 
-/-- The minimum of the rank-or-size scalars is the first nonempty block,
-with `R` as the all-empty sentinel. -/
+/-- The minimum of the rank-or-size scalars is the first nonempty block, with `R` as the all-empty
+sentinel. -/
 noncomputable def first (counts : Fin R → ℕ) (root : Fin R) : ℕ :=
   univ.inf' ⟨root, mem_univ _⟩ (localFirst counts)
 
@@ -214,8 +203,8 @@ theorem table_total (pos : ∀ a, 0 < p.globalShape a) (extra : ℕ) :
   simp_rw [Nat.mul_comm extra] at h
   exact h
 
-/-- The physical inner loop decodes memory coordinates, then undoes the
-memory permutation and adds the rank's lower bounds. -/
+/-- The physical inner loop decodes memory coordinates, then undoes the memory permutation and
+adds the rank's lower bounds. -/
 def unpackCoord (L : Layout N) (i : ℕ) : Fin N → ℕ :=
   fun a => L.lo a + finColDecode N L.memExt i (L.perm.symm a)
 
@@ -267,8 +256,8 @@ theorem unpack_in_bounds (pos : ∀ a, 0 < p.globalShape a) {extra : ℕ}
   rw [unpack_index p order pos]
   exact Fin.isLt _
 
-/-- Every root slot has exactly one physical writer, including when some
-ranks have no elements. This is derived from the loop's computed index. -/
+/-- Every root slot has exactly one physical writer, including when some ranks have no elements.
+This is derived from the loop's computed index. -/
 theorem unpack_once (pos : ∀ a, 0 < p.globalShape a) {extra : ℕ} (i : Fin (extra * globalLen p)) :
     ∃! w : Physical p order extra, unpackIndex p order w = i.val := by
   obtain ⟨⟨g,e⟩,rfl⟩ := (logical p pos extra).surjective i
@@ -319,15 +308,8 @@ example : ∃ e e' : Fin 2, e ≠ e' ∧
 
 end Gather
 
-/-!
-# Checked signed sums in `crates/pencil-array/src/collectives.rs`
-
-A block is a rank's input in physical storage order. The outer list is in
-communicator rank order. `none` represents `IntegerOverflow`, not a preparation
-or allocation failure. `mapM` models the collective outcome of the local
-folds; it does not model when individual ranks finish. On success, MPI must
-deliver each partial at its rank index. No reassociation is assumed.
--/
+/-! Checked signed sums in `crates/pencil-array/src/collectives.rs`. A block is a rank's input in
+physical storage order. -/
 
 namespace Reduction
 
@@ -372,8 +354,8 @@ private theorem partials_exact {bits : ℕ} {blocks : List (List ℤ)} {parts : 
   | nil => rfl
   | cons h₁ _ ih => exact congrArg₂ List.cons (checkedSum_sound h₁) ih
 
-/-- First fold each local block. Only successful partials enter the second
-checked fold, in the order returned by `all_gather_into`. -/
+/-- First fold each local block. Only successful partials enter the second checked fold, in the
+order returned by `all_gather_into`. -/
 def twoStage (bits : ℕ) (blocks : List (List ℤ)) : Option ℤ :=
   (blocks.mapM (checkedSum bits)).bind (checkedSum bits)
 
@@ -382,8 +364,8 @@ theorem twoStage_sound {bits : ℕ} {blocks : List (List ℤ)} {s : ℤ}
   obtain ⟨parts, hp, hs⟩ := Option.bind_eq_some_iff.mp h
   rw [checkedSum_sound hs, partials_exact hp, List.sum_flatten]
 
-/-- The transfer contract is pointwise: each receiver gets exactly one
-partial per sender, in sender rank order. No result agreement is assumed. -/
+/-- The transfer contract is pointwise: each receiver gets exactly one partial per sender, in
+sender rank order. No result agreement is assumed. -/
 def rankResult (bits : ℕ) (blocks : List (List ℤ)) (received : List ℤ) : Option ℤ :=
   (blocks.mapM (checkedSum bits)).bind (fun _ => checkedSum bits received)
 
@@ -410,8 +392,8 @@ theorem ranks_agree (bits : ℕ) (blocks : List (List ℤ))
     rankResult bits blocks (received r) = rankResult bits blocks (received s) := by
   rw [rankResult_eq _ _ _ (transfer r), rankResult_eq _ _ _ (transfer s)]
 
-/-- The same three values in the same order. A local overflow, a rank-fold
-failure with all local folds successful, and a successful two-rank split. -/
+/-- The same three values in the same order. A local overflow, a rank-fold failure with all local
+folds successful, and a successful two-rank split. -/
 theorem partition_counterexample (bits : ℕ) (h : 0 < bits) :
     let m : ℤ := 2 ^ bits - 1
     checkedSum bits [m, 1, -1] = none ∧
@@ -439,16 +421,7 @@ example : twoStage 31 [[Int32.minValue.toInt], [], [-1, 1]] = some Int32.minValu
   decide
 example : twoStage 63 [[Int64.minValue.toInt], [-1], [1]] = none := by decide
 
-/-! ## Extrema and truth values
-
-`mapped_extreme_layout` starts each local `min` at the greatest value and
-`max` at the least. `collective_extreme` reduces the partials and the global
-count distinguishes empty input from a real result equal to the identity.
-`by_truth_layout` reduces the local truth values as zero or one. These claims
-concern fixed input values, not NaNs, signed-zero bit patterns or effects of
-calling a stateful predicate. `List.Perm` allows empty ranks, repartitioning,
-and different local orders without losing repeated elements.
--/
+/-! ## Extrema and truth values -/
 
 variable {α : Type}
 

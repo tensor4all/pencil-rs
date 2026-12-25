@@ -3,12 +3,10 @@ set -euo pipefail
 
 CDPATH='' cd -- "$(dirname -- "$0")"
 
-# Step A (always): the registry alone defines which modules are Aeneas output.
-# Any inherited AENEAS_EXTRACTED_MODULES is overwritten.
+# Registry defines Aeneas modules; overwrite any inherited env var.
 AENEAS_EXTRACTED_MODULES="$(python3 -B aeneas_registry.py modules)"
 export AENEAS_EXTRACTED_MODULES
 
-# Step B: Rust/Lean manifests, banners, orphans and workflow paths.
 if [[ "${SKIP_RUST_HASH_CHECK:-0}" != 1 ]]; then
   ./check_aeneas_manifests.sh
 fi
@@ -30,9 +28,7 @@ if [[ "${SKIP_LAYER_MUTATIONS:-0}" != 1 ]]; then
   bash test_spec_soundness.sh
 fi
 
-# Plain identifier paths only, so each maps to exactly one Lean module name.
-# NUL-separated so a newline inside a file name cannot split one path into two.
-# A file, not a process substitution, so `set -e` sees a failing `find` on bash 3.2.
+# NUL-separated identifier paths via file so `set -e` sees a failing `find` on bash 3.2.
 find . -path './.lake' -prune -o -name '*.lean' -print0 > "$LEAN_PATHS"
 EXPECTED_PATHS=""
 while IFS= read -r -d '' path; do
@@ -44,8 +40,6 @@ while IFS= read -r -d '' path; do
   EXPECTED_PATHS+="$path"$'\n'
 done < "$LEAN_PATHS"
 
-# Step C: the Lean environment audit below; registered modules must be
-# reachable from PencilSpec.lean and only they get the discriminant exception.
 echo "Auditing every declaration and module import edge in PencilSpec..."
 EXPECTED_PATHS="$EXPECTED_PATHS" lake env lean --stdin <<'LEAN'
 import PencilSpec
@@ -53,8 +47,7 @@ import Lean
 
 open Lean
 
--- `sorry` shows up as `sorryAx` and `native_decide` adds its own axiom, so
--- allowing only the three standard axioms also rejects both.
+-- Reject `sorryAx` and `native_decide` by allowing only the three standard axioms.
 #eval show CoreM Unit from do
   let env ← getEnv
   let allowed : Std.HashSet Name :=
@@ -133,10 +126,8 @@ open Lean
             | some baseIdx => baseIdx != modIdx
             | none => false
           | none => false
-        -- Aeneas's `@[discriminant ...]` macro emits a root-level simple
-        -- instance `instDiscriminant<Enum><Int>` with a declaration range
-        -- inside the inductive type's own range. Restrict this exception
-        -- strictly to SHA-256-pinned Aeneas-extracted `Impl/` modules.
+        -- Aeneas `@[discriminant ...]` emits root-level `instDiscriminant<Enum><Int>`
+        -- inside the enum's range; allow only in SHA-256-pinned Aeneas `Impl/` modules.
         let posLe (a b : Lean.Position) : Bool :=
           a.line < b.line || (a.line == b.line && a.column ≤ b.column)
         let isAeneasDiscriminantInst : Bool ←

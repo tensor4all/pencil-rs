@@ -10,10 +10,8 @@ use crate::{
     preflight::agree_preflight,
 };
 
-/// An owned Cartesian MPI topology and its one-dimensional axis communicators.
-///
-/// Constructors accept only intracommunicators and are collective. This value
-/// and every object sharing it must be dropped before MPI is finalized.
+/// Owned Cartesian MPI topology and 1D axis subcommunicators (collective on
+/// intracommunicators only; drop `self` and all shared users before `MPI_Finalize`).
 pub struct MpiTopology<const M: usize> {
     cartesian: CartesianCommunicator,
     subcommunicators: Box<[CartesianCommunicator]>,
@@ -22,11 +20,8 @@ pub struct MpiTopology<const M: usize> {
 }
 
 impl<const M: usize> MpiTopology<M> {
-    /// Creates a non-periodic Cartesian topology with the requested process grid.
-    ///
-    /// This is collective over the intracommunicator `comm`. All ranks must call
-    /// the same constructor in the same order. Invalid or inconsistent inputs are
-    /// rejected on every rank.
+    /// Collectively creates a non-periodic Cartesian topology on intracommunicator
+    /// `comm` (same call order required; rejects invalid/mismatched grids on all ranks).
     pub fn new<C: Communicator>(
         comm: &C,
         process_grid: [usize; M],
@@ -67,9 +62,7 @@ impl<const M: usize> MpiTopology<M> {
         Ok(dims)
     }
 
-    /// Creates a balanced non-periodic Cartesian topology using `MPI_Dims_create`.
-    ///
-    /// This is collective over the intracommunicator `comm`.
+    /// Collectively creates a balanced non-periodic Cartesian topology via `MPI_Dims_create`.
     pub fn auto<C: Communicator>(comm: &C) -> Result<Arc<Self>, TopologyError> {
         Self::validate_dimension_count(comm)?;
 
@@ -97,9 +90,7 @@ impl<const M: usize> MpiTopology<M> {
         Self::new(comm, process_grid)
     }
 
-    /// Duplicates an existing Cartesian communicator and owns the duplicate.
-    ///
-    /// This is collective over the Cartesian intracommunicator `comm`.
+    /// Collectively duplicates Cartesian intracommunicator `comm` and owns the duplicate.
     pub fn from_cartesian(comm: &CartesianCommunicator) -> Result<Arc<Self>, TopologyError> {
         Self::validate_dimension_count(comm)?;
         let duplicated = Self::collective_result(
@@ -122,13 +113,8 @@ impl<const M: usize> MpiTopology<M> {
         &self.local_coords
     }
 
-    /// Borrows the topology-owned native Cartesian communicator.
-    ///
-    /// No communicator ownership is transferred. The returned borrow is valid
-    /// until `self` is dropped or MPI is finalized, whichever comes first.
-    /// Native collectives on it use this topology's communicator context and
-    /// must use the same order and counts on every rank. Drop the topology and
-    /// all objects that share it before MPI finalization.
+    /// Borrows the owned native Cartesian communicator (valid until drop or
+    /// `MPI_Finalize`; collectives require matching call order and counts across ranks).
     pub fn communicator(&self) -> &CartesianCommunicator {
         &self.cartesian
     }

@@ -6,40 +6,10 @@ import Mathlib.Logic.Function.Basic
 import PencilSpec.Algorithm.ArrayLayout
 import PencilSpec.Spec.Transpose
 
-/-!
-# Value-level transpose correctness: layout arithmetic and the local transpose
-
-Formalizes, independently of the Rust implementation, the memory arithmetic that
-`crates/pencil-array` uses for a transpose, and proves that a local transpose
-(an axis permutation inside one rank) moves every value to the right storage
-offset and writes every destination slot exactly once.
-
-- A `Layout` is a box (`lo`, `hi`) plus an `Equiv.Perm` of the spatial axes:
-  `perm p` is the logical axis stored at memory position `p`, which is what
-  `AxisPermutation::new` validates in `crates/pencil-array/src/axis.rs`.
-- `Layout.stride` is `region_walk`'s stride: the product of the memory extents
-  before the axis's memory position. `Layout.off` is the storage offset inside
-  one extra block, the `column_major_offset ∘ permute` of
-  `LocalTransposePlan::logical_offsets`. `Layout.localLen` is
-  `Pencil::local_len`.
-- The offsets form a bijection between the coordinates inside the box and
-  `0 ..< localLen` (`Layout.off_bijOn`), so the box's storage is exactly
-  covered.
-- `execute_views` permutes every spatial block using the axis-fused plan
-  `FusedPlan` built by Aeneas-extracted `transpose_kernel::build_fused_transpose_plan`
-  (`FusedPlan` section below), while `local_transpose_offsets` remains the
-  reference oracle. For every `linear < localLen * extra`, decoding a coordinate
-  in logical column-major order and copying `(Ls.off g, Ld.off g)` defines
-  `localTransposeAt`, which writes every destination slot once
-  (`localDstIndex_bijective`) and preserves values (`localTranspose_value`).
-  `fuseAxes` preserves the exact multiset/bijection of `(Ls.off g, Ld.off g)`
-  pairs (`fuseAxes_offsetPairs_eq`), guarantees `dstStride = 1` on axis `0`
-  (`fuseAxes_head_dstStride_one`), and guarantees the existence of a source
-  unit-stride axis whenever the fused plan is non-empty
-  (`fuseAxes_exists_srcStride_one`).
-
-This module knows nothing about any Rust crate, MPI, or FFT backend.
--/
+/-! Value-level transpose correctness: layout arithmetic and the local transpose. Formalizes,
+independently of the Rust implementation, the memory arithmetic that `crates/pencil-array`
+uses for a transpose, and proves that a local transpose (an axis permutation inside one rank)
+moves every value to the right storage offset and writes every destination slot exactly once. -/
 
 namespace PencilSpec.Algorithm.Transpose
 
@@ -49,23 +19,17 @@ open Finset
 
 /-! ## Column-major flat offsets over `Fin N` -/
 
-/-- Radix decode of a mixed-radix number, first axis fastest.
-
-This is the recursion of `colMajorOffset` in `ArrayLayout.lean` (`i + d * rest`
-with the head axis fastest), restated over `Fin n` so that the induction splits
-at index `0` instead of at the head of a `List`. -/
+/-- Radix decode of a mixed-radix number, first axis fastest. -/
 def finColOff : (n : ℕ) → (Fin n → ℕ) → (Fin n → ℕ) → ℕ
   | 0, _, _ => 0
   | _ + 1, d, v => v 0 + d 0 * finColOff _ (fun i => d i.succ) (fun i => v i.succ)
 
-/-- Flat offset of `v` in the column-major extents `d`, first axis fastest. This
-is `column_major_offset(d, v)` of `crates/pencil-array/src/geometry.rs`, with
-`d` the memory shape and `v` the permuted index vector. -/
+/-- Flat offset of `v` in the column-major extents `d`, first axis fastest. -/
 def finColMajor {N : ℕ} (d v : Fin N → ℕ) : ℕ :=
   ∑ p, v p * ∏ q ∈ Finset.univ.filter (fun q => q < p), d q
 
-/-- `finColOff` is the closed form `finColMajor`: the stride of position `p` is
-the product of the extents before it. -/
+/-- `finColOff` is the closed form `finColMajor`: the stride of position `p` is the product of the
+extents before it. -/
 theorem finColOff_eq_finColMajor (n : ℕ) (d v : Fin n → ℕ) :
     finColOff n d v = finColMajor d v := by
   induction n with
@@ -100,8 +64,8 @@ theorem finColOff_lt (n : ℕ) (d v : Fin n → ℕ) (h : ∀ p, v p < d p) :
   rw [finColOff_eq_colMajorOffset, ← List.prod_ofFn]
   exact colMajorOffset_lt_prod _ _ ((forall₂_ofFn v d).mpr h)
 
-/-- The offset determines the digit vector: two in-bounds digit vectors with the
-same offset are equal. -/
+/-- The offset determines the digit vector: two in-bounds digit vectors with the same offset are
+equal. -/
 theorem finColOff_inj (n : ℕ) (d v v' : Fin n → ℕ) (h : ∀ p, v p < d p)
     (h' : ∀ p, v' p < d p) (heq : finColOff n d v = finColOff n d v') : v = v' := by
   rw [finColOff_eq_colMajorOffset, finColOff_eq_colMajorOffset] at heq
@@ -109,9 +73,7 @@ theorem finColOff_inj (n : ℕ) (d v v' : Fin n → ℕ) (h : ∀ p, v p < d p)
     rw [← colMajorDecode_offset _ _ ((forall₂_ofFn v d).mpr h), heq,
       colMajorDecode_offset _ _ ((forall₂_ofFn v' d).mpr h')])
 
-/-- Radix decode: the digit vector of `m` in the mixed-radix extents `d`, first
-axis fastest. This is `logical_offsets`'s decode of `spatial_linear` over
-`Pencil::local_shape_logical`. -/
+/-- Radix decode: the digit vector of `m` in the mixed-radix extents `d`, first axis fastest. -/
 def finColDecode : (n : ℕ) → (Fin n → ℕ) → ℕ → (Fin n → ℕ)
   | 0, _, _ => fun i => i.elim0
   | _ + 1, d, m => Fin.cons (m % d 0) (finColDecode _ (fun i => d i.succ) (m / d 0))
@@ -136,8 +98,7 @@ theorem finColOff_finColDecode (n : ℕ) (d : Fin n → ℕ) (hd : ∀ p, 0 < d 
   rw [finColOff_eq_colMajorOffset, ofFn_finColDecode]
   exact colMajorOffset_decode (List.ofFn d) m (by rwa [List.prod_ofFn])
 
-/-- Every number below the mixed-radix modulus is the offset of an in-bounds digit
-vector. -/
+/-- Every number below the mixed-radix modulus is the offset of an in-bounds digit vector. -/
 theorem finColOff_exists (n : ℕ) (d : Fin n → ℕ) (hd : ∀ p, 0 < d p) (m : ℕ)
     (hm : m < ∏ p, d p) : ∃ v, (∀ p, v p < d p) ∧ finColOff n d v = m :=
   ⟨finColDecode n d m, finColDecode_lt n d hd m hm, finColOff_finColDecode n d hd m hm⟩
@@ -159,11 +120,8 @@ theorem finColMajor_lt {N : ℕ} (d v : Fin N → ℕ) (h : ∀ p, v p < d p) :
 
 /-! ## A box with an axis permutation -/
 
-/-- A local spatial layout: the box `[lo, hi)` of one rank and the permutation
-`perm` with `perm p` the logical axis stored at memory position `p`.
-
-`AxisPermutation::new` in `crates/pencil-array/src/axis.rs` builds exactly this
-bijection from "logical-axis indices in memory order". -/
+/-- A local spatial layout: the box `[lo, hi)` of one rank and the permutation `perm` with `perm
+p` the logical axis stored at memory position `p`. -/
 structure Layout (N : ℕ) where
   /-- First global index of the box on each logical axis. -/
   lo : Fin N → ℕ
@@ -190,39 +148,37 @@ def memIdx (L : Layout N) (g : Fin N → ℕ) (p : Fin N) : ℕ := g (L.perm p) 
 /-- Number of local spatial elements, that is `Pencil::local_len`. -/
 def localLen (L : Layout N) : ℕ := ∏ a, L.ext a
 
-/-- The memory stride of a logical axis: the product of the memory extents of the
-memory positions before it. This is the `stride[axis]` that `region_walk`
-builds from `permutation.axes()` and `shape_memory`. -/
+/-- The memory stride of a logical axis: the product of the memory extents of the memory positions
+before it. -/
 def stride (L : Layout N) (a : Fin N) : ℕ :=
   ∏ q ∈ Finset.univ.filter (fun q => q < L.perm.symm a), L.ext (L.perm q)
 
-/-- Storage offset of `g` inside one extra block, that is
-`column_major_offset(local_shape_memory, permutation.permute(local_indices))`. -/
+/-- Storage offset of `g` inside one extra block, that is `column_major_offset(local_shape_memory,
+permutation.permute(local_indices))`. -/
 def off (L : Layout N) (g : Fin N → ℕ) : ℕ := ∑ a, (g a - L.lo a) * L.stride a
 
 /-- `g` lies inside the box. -/
 def inBox (L : Layout N) (g : Fin N → ℕ) : Prop := ∀ a, L.lo a ≤ g a ∧ g a < L.hi a
 
-/-- The logical column-major offset of `g` inside the box, axis `0` fastest, that
-is where `logical_offsets` finds the spatial coordinate of a linear index. -/
+/-- The logical column-major offset of `g` inside the box, axis `0` fastest, that is where
+`logical_offsets` finds the spatial coordinate of a linear index. -/
 def logicalOff (L : Layout N) (g : Fin N → ℕ) : ℕ :=
   finColMajor L.ext (fun a => g a - L.lo a)
 
-/-- The stride of the axis at memory position `p` is the product of the memory
-extents before `p`. -/
+/-- The stride of the axis at memory position `p` is the product of the memory extents before `p`. -/
 theorem stride_perm (L : Layout N) (p : Fin N) :
     L.stride (L.perm p) = ∏ q ∈ Finset.univ.filter (fun q => q < p), L.memExt q := by
   unfold stride memExt
   rw [Equiv.symm_apply_apply]
 
-/-- The local length does not depend on the axis permutation: it is the product of
-the box extents in memory order as well. -/
+/-- The local length does not depend on the axis permutation: it is the product of the box extents
+in memory order as well. -/
 theorem localLen_eq_memProd (L : Layout N) : L.localLen = ∏ p, L.memExt p := by
   unfold localLen memExt
   rw [← Equiv.prod_comp L.perm (fun a => L.ext a)]
 
-/-- The storage offset is the memory-order column-major offset of the local indices,
-which is `region_walk`'s `start` term. -/
+/-- The storage offset is the memory-order column-major offset of the local indices, which is
+`region_walk`'s `start` term. -/
 theorem off_eq_finColMajor_mem (L : Layout N) (g : Fin N → ℕ) :
     L.off g = finColMajor L.memExt (L.memIdx g) := by
   unfold off finColMajor
@@ -257,8 +213,8 @@ theorem off_lt_localLen (L : Layout N) (g : Fin N → ℕ) (hg : L.inBox g) :
   simp only [memIdx, memExt, Layout.ext]
   omega
 
-/-- The offset is injective on the box: two in-box coordinates with equal offsets
-are equal, so no two coordinates share a storage slot. -/
+/-- The offset is injective on the box: two in-box coordinates with equal offsets are equal, so no
+two coordinates share a storage slot. -/
 theorem off_injOn (L : Layout N) : Set.InjOn L.off {g | L.inBox g} := by
   have hb : ∀ f : Fin N → ℕ, L.inBox f → ∀ p, L.memIdx f p < L.memExt p := by
     intro f hf p
@@ -300,8 +256,8 @@ theorem off_exists (L : Layout N) (hd : ∀ a, 0 < L.ext a) (m : ℕ)
       simp only [memIdx, Equiv.symm_apply_apply, Nat.add_sub_cancel_left]
     rw [hmemIdx, hoff]
 
-/-- The in-box coordinates and the slots `0 ..< localLen` of one storage block
-correspond exactly: the offset is a bijection. -/
+/-- The in-box coordinates and the slots `0 ..< localLen` of one storage block correspond exactly:
+the offset is a bijection. -/
 theorem off_bijOn (L : Layout N) (hd : ∀ a, 0 < L.ext a) :
     Set.BijOn L.off {g | L.inBox g} (Set.Iio L.localLen) :=
   ⟨fun _ hg => off_lt_localLen L _ hg, off_injOn L, fun _ hm => off_exists L hd _ hm⟩
@@ -310,9 +266,7 @@ end Layout
 
 /-! ## The local transpose -/
 
-/-- Two layouts over the same box. `LocalTransposePlan::new` requires
-`Pencil::same_distribution`, which fixes both local ranges, so the layouts differ
-only in their axis permutation. -/
+/-- Two layouts over the same box. -/
 def SameBox {N : ℕ} (L₁ L₂ : Layout N) : Prop :=
   (∀ a, L₁.lo a = L₂.lo a) ∧ ∀ a, L₁.hi a = L₂.hi a
 
@@ -336,20 +290,18 @@ theorem inBox_iff (h : SameBox L₁ L₂) (g : Fin N → ℕ) : L₁.inBox g ↔
 
 end SameBox
 
-/-- The logical local coordinate that `logical_offsets` decodes from the spatial
-part of a linear index: axis `0` fastest over the source's logical local shape. -/
+/-- The logical local coordinate that `logical_offsets` decodes from the spatial part of a linear
+index: axis `0` fastest over the source's logical local shape. -/
 def decodeCoord {N : ℕ} (L : Layout N) (s : ℕ) : Fin N → ℕ := finColDecode N L.ext s
 
-/-- `LocalTransposePlan::logical_offsets`'s destination offset: the extra block of
-`Ld` plus the memory offset of the decoded logical coordinate permuted by `Ld`.
-Instantiated at `Ld = Ls` it is the source offset, which is how the same loop
-reads `source_storage` and writes `destination_storage`. -/
+/-- `LocalTransposePlan::logical_offsets`'s destination offset: the extra block of `Ld` plus the
+memory offset of the decoded logical coordinate permuted by `Ld`. -/
 def localIndex {N : ℕ} (Ls Ld : Layout N) (_extra linear : ℕ) : ℕ :=
   (linear / Ls.localLen) * Ld.localLen +
     finColMajor Ld.memExt (fun p => decodeCoord Ls (linear % Ls.localLen) (Ld.perm p))
 
-/-- The spatial offset that `localIndex` places inside one extra block: the
-permuted memory offset of the decoded logical coordinate. -/
+/-- The spatial offset that `localIndex` places inside one extra block: the permuted memory offset
+of the decoded logical coordinate. -/
 def localSpatial {N : ℕ} (Ls Ld : Layout N) (linear : ℕ) : ℕ :=
   finColMajor Ld.memExt (fun p => decodeCoord Ls (linear % Ls.localLen) (Ld.perm p))
 
@@ -396,8 +348,8 @@ theorem localIndex_lt {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (extra
   exact block_offset_lt (localSpatial_lt Ls Ld hbox linear hs)
     (Nat.div_lt_of_lt_mul (hbox.localLen_eq ▸ h))
 
-/-- The local transpose's destination offset is injective on the written range, so
-every destination slot is written exactly once. -/
+/-- The local transpose's destination offset is injective on the written range, so every
+destination slot is written exactly once. -/
 theorem localIndex_inj {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (extra linear linear' : ℕ)
     (h : linear < Ld.localLen * extra) (_h' : linear' < Ld.localLen * extra)
     (heq : localIndex Ls Ld extra linear = localIndex Ls Ld extra linear') : linear = linear' := by
@@ -443,8 +395,8 @@ theorem localIndex_inj {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (extr
       _ = Ls.localLen * (linear' / Ls.localLen) + linear' % Ls.localLen := by rw [hdiv, hs_eq]
       _ = linear' := Nat.div_add_mod linear' Ls.localLen
 
-/-- The local transpose's destination map is a bijection on the written range: every
-destination slot of the block is written exactly once. -/
+/-- The local transpose's destination map is a bijection on the written range: every destination
+slot of the block is written exactly once. -/
 theorem localIndex_bijective {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (extra : ℕ) :
     Function.Bijective fun k : Fin (Ld.localLen * extra) =>
       (⟨localIndex Ls Ld extra k, localIndex_lt Ls Ld hbox extra k k.isLt⟩ :
@@ -462,8 +414,8 @@ noncomputable def localDstEquiv {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls 
     Fin (Ld.localLen * extra) ≃ Fin (Ld.localLen * extra) :=
   Equiv.ofBijective _ (localIndex_bijective Ls Ld hbox extra)
 
-/-- Destination storage of `LocalTransposePlan::execute_views` inside the written
-range: the unique iteration that writes a slot supplies the slot's value. -/
+/-- Destination storage of `LocalTransposePlan::execute_views` inside the written range: the
+unique iteration that writes a slot supplies the slot's value. -/
 noncomputable def localTransposeAt {N : ℕ} {α : Type} (Ls Ld : Layout N) (hbox : SameBox Ls Ld)
     (extra : ℕ) (src : ℕ → α) (k : Fin (Ld.localLen * extra)) : α :=
   src (localIndex Ls Ls extra ((localDstEquiv Ls Ld hbox extra).symm k))
@@ -477,8 +429,8 @@ theorem logicalOff_lt {N : ℕ} (L : Layout N) (g : Fin N → ℕ) (hg : L.inBox
     simp only [Layout.ext]
     omega)
 
-/-- Decoding the logical offset of an in-box coordinate returns its local indices,
-which is what `logical_offsets` relies on when it permutes them. -/
+/-- Decoding the logical offset of an in-box coordinate returns its local indices, which is what
+`logical_offsets` relies on when it permutes them. -/
 theorem decodeCoord_logicalOff {N : ℕ} (L : Layout N) (g : Fin N → ℕ) (hg : L.inBox g) :
     decodeCoord L (L.logicalOff g) = fun a => g a - L.lo a := by
   have hb : ∀ a, g a - L.lo a < L.ext a := by
@@ -490,15 +442,10 @@ theorem decodeCoord_logicalOff {N : ℕ} (L : Layout N) (g : Fin N → ℕ) (hg 
   rw [← finColOff_eq_finColMajor]
   exact finColDecode_finColOff N L.ext _ hb
 
-/-- **The local transpose preserves values and writes every destination slot once.**
-For every in-box coordinate `g` and every trailing index `e`, the destination slot
-`e * localLen + off dstL g` of `LocalTransposePlan::execute_views` holds the source
-value at `e * localLen + off srcL g`; `localIndex_bijective` gives the exactly-once
-half. The proof chains the three arithmetic facts `logical_offsets` uses: the
-logical offset of `g` decodes back to `g`'s local indices, the source and
-destination permutations turn those indices into their storage offsets, and the
-linear index `e * localLen + logicalOff g` is the one iteration that writes this
-destination slot. -/
+/-- **The local transpose preserves values and writes every destination slot once.** For every
+in-box coordinate `g` and every trailing index `e`, the destination slot `e * localLen + off
+dstL g` of `LocalTransposePlan::execute_views` holds the source value at `e * localLen + off
+srcL g`; `localIndex_bijective` gives the exactly-once half. -/
 theorem localTranspose_value {N : ℕ} {α : Type} (Ls Ld : Layout N) (hbox : SameBox Ls Ld)
     (extra : ℕ) (src : ℕ → α) (g : Fin N → ℕ) (e : ℕ) (hg : Ls.inBox g) (he : e < extra)
     (hlt : e * Ld.localLen + Ld.off g < Ld.localLen * extra) :
@@ -524,8 +471,8 @@ theorem localTranspose_value {N : ℕ} {α : Type} (Ls Ld : Layout N) (hbox : Sa
 
 /-! ## Refinement to `PencilSpec.Spec.Transpose` -/
 
-/-- `localTransposeAt` refines the first-principles `LocalTransposePreservesValues`
-contract on all valid in-box `(g, e)` points. -/
+/-- `localTransposeAt` refines the first-principles `LocalTransposePreservesValues` contract on
+all valid in-box `(g, e)` points. -/
 theorem localTranspose_refines_spec {N : ℕ} {α : Type} (Ls Ld : Layout N) (hbox : SameBox Ls Ld)
     (extra : ℕ) (src : ℕ → α) (fallback : α) :
     PencilSpec.Spec.Transpose.LocalTransposePreservesValues
@@ -543,12 +490,7 @@ theorem localTranspose_refines_spec {N : ℕ} {α : Type} (Ls Ld : Layout N) (hb
   simp only [hlt, ↓reduceDIte]
   exact localTranspose_value Ls Ld hbox extra src g e hg he hlt
 
-/-! ## Axis-fused local transpose plan (`FusedPlan`)
-
-Formalizes `transpose_kernel::build_fused_transpose_plan` (`FusedPlan` in
-`crates/pencil-array/src/local_transpose.rs`): walking destination memory order,
-skipping extent-1 axes, and coalescing adjacent axes whose source and destination
-strides both advance by `prev_stride * prev_ext`. -/
+/-! ## Axis-fused local transpose plan (`FusedPlan`) -/
 section FusedPlan
 
 /-- One axis in a fused local transpose plan. -/
@@ -583,8 +525,8 @@ def fuseAxes {N : ℕ} (Ls Ld : Layout N) : List FusedAxis :=
 def fusedSrcUnitAxis (axes : List FusedAxis) : Option ℕ :=
   (List.range axes.length).find? (fun k => decide (axes[k]!.srcStride = 1))
 
-/-- Every `(srcOffset, dstOffset)` pair visited by iterating all coordinates in
-`0 ..< ext_k` for each fused axis, in column-major order of the list. -/
+/-- Every `(srcOffset, dstOffset)` pair visited by iterating all coordinates in `0 ..< ext_k` for
+each fused axis, in column-major order of the list. -/
 def fusedOffsetPairs : List FusedAxis → List (ℕ × ℕ)
   | [] => [(0, 0)]
   | a :: rest =>
@@ -629,8 +571,8 @@ theorem fusedOffsetPairs_singleton (a : FusedAxis) :
     fusedOffsetPairs [a] = (List.range a.ext).map fun c => (c * a.srcStride, c * a.dstStride) := by
   simp [fusedOffsetPairs]
 
-/-- Fusing two contiguous axes `(e₁, s₁, d₁)` and `(e₂, s₁ * e₁, d₁ * e₁)` into
-`(e₁ * e₂, s₁, d₁)` generates the exact same list of `(srcOff, dstOff)` pairs. -/
+/-- Fusing two contiguous axes `(e₁, s₁, d₁)` and `(e₂, s₁ * e₁, d₁ * e₁)` into `(e₁ * e₂, s₁,
+d₁)` generates the exact same list of `(srcOff, dstOff)` pairs. -/
 theorem fusedOffsetPairs_coalesce (e1 e2 s1 d1 : ℕ) :
     fusedOffsetPairs [⟨e1, s1, d1⟩, ⟨e2, s1 * e1, d1 * e1⟩] =
       fusedOffsetPairs [⟨e1 * e2, s1, d1⟩] := by
@@ -671,8 +613,8 @@ private lemma fuseStep_eq (acc : List FusedAxis) (ext ss ds : ℕ) :
       · exact Or.inr (Or.inr (Or.inr ⟨revInit.reverse, last, hext, hacc, hm,
           by simp [hle, hm]⟩))
 
-/-- One `fuseStep` appends `(ext, ss, ds)` while preserving the exact list of
-`(srcOffset, dstOffset)` pairs for any positive extent `ext > 0`. -/
+/-- One `fuseStep` appends `(ext, ss, ds)` while preserving the exact list of `(srcOffset,
+dstOffset)` pairs for any positive extent `ext > 0`. -/
 theorem fusedOffsetPairs_fuseStep (acc : List FusedAxis) {ext ss ds : ℕ} (hext : 0 < ext) :
     fusedOffsetPairs (fuseStep acc ext ss ds) =
       (List.range ext).flatMap fun c =>
@@ -696,9 +638,9 @@ theorem fusedOffsetPairs_fuseStep (acc : List FusedAxis) {ext ss ds : ℕ} (hext
       fusedOffsetPairs_coalesce]
   · rw [hstep, happEq]
 
-/-- **Semantic preservation of axis fusion.** For any layouts over the same non-empty
-box, iterating the fused axes visits the exact same list of `(srcOffset, dstOffset)`
-pairs as iterating the raw destination-order axes directly. -/
+/-- **Semantic preservation of axis fusion.** For any layouts over the same non-empty box,
+iterating the fused axes visits the exact same list of `(srcOffset, dstOffset)` pairs as
+iterating the raw destination-order axes directly. -/
 theorem fuseAxes_offsetPairs_eq {N : ℕ} (Ls Ld : Layout N) (hpos : 0 < Ls.localLen) :
     fusedOffsetPairs (fuseAxes Ls Ld) = rawOffsetPairs (rawAxisTriples Ls Ld) := by
   have hext : ∀ a : Fin N, 0 < Ls.ext a := Layout.ext_pos Ls hpos
@@ -729,8 +671,8 @@ theorem fuseAxes_offsetPairs_eq {N : ℕ} (Ls Ld : Layout N) (hpos : 0 < Ls.loca
     exact hext _)]
   simp [fusedOffsetPairs]
 
-/-- Evaluating `rawOffsetPairs` on `rawAxisTriples Ls Ld` lists `(Ls.off g, Ld.off g)` for
-every in-box coordinate `g`, indexed directly by destination offset `k = Ld.off g`. -/
+/-- Evaluating `rawOffsetPairs` on `rawAxisTriples Ls Ld` lists `(Ls.off g, Ld.off g)` for every
+in-box coordinate `g`, indexed directly by destination offset `k = Ld.off g`. -/
 theorem rawOffsetPairs_length {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld) :
     (rawOffsetPairs (rawAxisTriples Ls Ld)).length = Ls.localLen := by
   have go : ∀ xs : List (ℕ × ℕ × ℕ), (rawOffsetPairs xs).length = (xs.map (·.1)).prod := by
@@ -797,8 +739,8 @@ private lemma sum_zipWith_ofFn {n : ℕ} {α β : Type} (f : α → β → ℕ) 
   | zero => simp
   | succ n ih => simp [List.ofFn_succ, Fin.sum_univ_succ, ih]
 
-/-- For every in-box coordinate `g`, the `(Ld.off g)`-th entry of
-`fusedOffsetPairs (fuseAxes Ls Ld)` is `(Ls.off g, Ld.off g)`. -/
+/-- For every in-box coordinate `g`, the `(Ld.off g)`-th entry of `fusedOffsetPairs (fuseAxes Ls
+Ld)` is `(Ls.off g, Ld.off g)`. -/
 theorem fuseAxes_offsetPairs_getElem {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld)
     (g : Fin N → ℕ) (hg : Ls.inBox g) :
     ∃ hlt : Ld.off g < (fusedOffsetPairs (fuseAxes Ls Ld)).length,
@@ -1012,8 +954,7 @@ private lemma fuseAxes_split_at {N : ℕ} (Ls Ld : Layout N) (p : Fin N) :
   rw [List.drop_eq_getElem_cons (by simp [rawAxisTriples]), List.foldl_cons]
   simp [rawAxisTriples]
 
-/-- If the fused plan is non-empty, its leading axis (`index 0`) has
-`dstStride = 1`. -/
+/-- If the fused plan is non-empty, its leading axis (`index 0`) has `dstStride = 1`. -/
 theorem fuseAxes_head_dstStride_one {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld)
     (hpos : 0 < Ls.localLen) (hne : fuseAxes Ls Ld ≠ []) :
     ((fuseAxes Ls Ld).head hne).dstStride = 1 := by
@@ -1046,9 +987,7 @@ theorem fuseAxes_head_dstStride_one {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox
   obtain ⟨_, hhead⟩ := hFold ((rawAxisTriples Ls Ld).drop (p0.val + 1)) _ (List.cons_ne_nil _ _)
   simpa [hEq] using hhead
 
-/-- Whenever the fused plan is non-empty, some fused axis has `srcStride = 1`.
-This formally justifies `LocalTransposePlan`'s `unreachable!` on
-`src_unit_axis = None` for every valid non-empty dense layout. -/
+/-- Whenever the fused plan is non-empty, some fused axis has `srcStride = 1`. -/
 theorem fuseAxes_exists_srcStride_one {N : ℕ} (Ls Ld : Layout N)
     (hpos : 0 < Ls.localLen) (hne : fuseAxes Ls Ld ≠ []) :
     ∃ a ∈ fuseAxes Ls Ld, a.srcStride = 1 := by
@@ -1071,8 +1010,7 @@ theorem fuseAxes_exists_srcStride_one {N : ℕ} (Ls Ld : Layout N)
       obtain ⟨p, rfl⟩ := List.mem_ofFn.mp (List.mem_of_mem_take ht); exact hsPos _)
     hq0_gt)
 
-/-- `fusedSrcUnitAxis` succeeds (`isSome = true`) whenever `fuseAxes Ls Ld` is
-non-empty. -/
+/-- `fusedSrcUnitAxis` succeeds (`isSome = true`) whenever `fuseAxes Ls Ld` is non-empty. -/
 theorem fusedSrcUnitAxis_isSome {N : ℕ} (Ls Ld : Layout N)
     (hpos : 0 < Ls.localLen) (hne : fuseAxes Ls Ld ≠ []) :
     ∃ k < (fuseAxes Ls Ld).length, fusedSrcUnitAxis (fuseAxes Ls Ld) = some k ∧

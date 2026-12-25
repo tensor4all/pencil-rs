@@ -80,18 +80,9 @@ fn header(
 
 use crate::mpi_protocol_kernel::GlobalPayloadKind as PayloadKind;
 
-/// Checks the wire-order global element prefix and the writer-representation
-/// global payload bytes of one collection payload.
-///
-/// The `[spatial..., extra..., count]` extents are folded in wire order as
-/// `u64`, so a prefix that overflows is reported before a later zero extent can
-/// hide it, and a zero reached first stays a legal empty payload.
-///
-/// `kind` selects which counts must fit `word_max`, the native `usize`: named
-/// records keep every wire prefix and the final payload bytes within it,
-/// anonymous writers keep the final element and byte counts within it, and
-/// anonymous readers keep the `u64` global count and reject only a `u64`
-/// overflow (local, rank and descriptor limits are checked by their owners).
+/// Checks wire-order `[spatial..., extra..., count]` `u64` prefix products (so
+/// mid-way overflow wins over trailing zeros while a zero reached first stays
+/// empty) and `kind`'s `word_max` (`usize::MAX`) prefix/byte limits.
 fn check_mpi_global_payload(
     kind: PayloadKind,
     global: &[usize],
@@ -356,28 +347,15 @@ fn mpi_write<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
 }
 
 collection_wrapper! {
-    /// Write one native combined `[spatial..., extra..., member]` MPI payload.
-    ///
-    /// Each rank's combined local payload is limited to 2147483647 bytes/rank
-    /// (`combined_local_elements * scalar_width`; for `f64`, up to 268435455
-    /// elements), not each member separately or the whole file. If any rank exceeds
-    /// it, every rank returns `CollectionIoError::Io(IoError::SizeLimit { what: "MPI
-    /// local byte count" })` before combined typed storage is allocated. Successful
-    /// paths still allocate and copy the combined typed storage.
-    ///
-    /// All ranks in `comm` participate. Writers using the same file from different
-    /// jobs or communicators must be externally serialized. A failed write is not
-    /// rolled back, and this operation does not overwrite or resize an existing
-    /// dataset.
+    /// Writes one combined `[spatial..., extra..., member]` MPI payload (all
+    /// ranks participate; same-file writers require external serialization; no
+    /// rollback, overwrite, or resize). Applies the [crate-level 2147483647
+    /// bytes/rank MPI local payload limit](crate#collective-io-mpi) to the
+    /// combined local payload before allocating combined typed storage.
     write write_mpi_collection => mpi_write(None, MPI_WRITE)
 }
 collection_wrapper! {
-    /// Write a collection with explicit MPI-IO controls. Applies the same
-    /// combined-payload MPI local byte limit as [`write_mpi_collection`].
-    ///
-    /// Writers using the same file from different jobs or communicators must be
-    /// externally serialized. A failed write is not rolled back, and this
-    /// operation does not overwrite or resize an existing dataset.
+    /// [`write_mpi_collection`] with explicit `MpiIoOptions`.
     write write_mpi_collection_with_options, options: &MpiIoOptions => mpi_write(Some(options), MPI_WRITE_OPTIONS)
 }
 
@@ -396,22 +374,14 @@ fn mpi_read<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
 }
 
 collection_wrapper! {
-    /// Read a combined MPI collection into its member destinations.
-    /// One combined byte-staging payload is reserved and read once; members are
-    /// decoded directly from it only after native cleanup and collective success,
-    /// so a returned error leaves every destination unchanged. The same
-    /// combined-payload 2147483647 bytes/rank limit as [`write_mpi_collection`]
-    /// applies before staging.
-    ///
-    /// All ranks in `comm` participate; the file is not overwritten or resized.
+    /// Reads a combined MPI collection into `views` via one byte-staging payload,
+    /// decoding only after native cleanup and collective success (leaving every
+    /// destination unchanged on error; [`write_mpi_collection`]'s combined local
+    /// payload limit applies before staging, and the file is never modified).
     read read_mpi_collection => mpi_read(None, MPI_READ)
 }
 collection_wrapper! {
-    /// Read a collection with explicit MPI-IO controls. Applies the same
-    /// combined-payload MPI local byte limit and one-payload direct decode as
-    /// [`read_mpi_collection`].
-    ///
-    /// All ranks in `comm` participate; the file is not overwritten or resized.
+    /// [`read_mpi_collection`] with explicit `MpiIoOptions`.
     read read_mpi_collection_with_options, options: &MpiIoOptions => mpi_read(Some(options), MPI_READ_OPTIONS)
 }
 
@@ -489,31 +459,16 @@ fn named_read_collection<
 }
 
 collection_wrapper! {
-    /// Write a named combined MPI collection. Applies the same combined-payload MPI
-    /// local byte limit as [`write_mpi_collection`] to each named record, not the
-    /// whole container.
-    ///
-    /// Writers using the same file from different jobs or communicators must be
-    /// externally serialized. A failed write is not rolled back, and this
-    /// operation does not overwrite or resize an existing named dataset.
+    /// Writes a named combined MPI collection under [`write_mpi_collection`]'s
+    /// per-record combined payload limit, external-serialization, and no-rollback/no-overwrite rules.
     named_write write_mpi_named_collection, o: &MpiIoOptions => named_write_collection(o, MPI_NAMED_WRITE_OPTIONS, false)
 }
 collection_wrapper! {
-    /// Append a named combined MPI collection. Applies the same combined-payload MPI
-    /// local byte limit as [`write_mpi_collection`] to the appended record.
-    ///
-    /// Writers using the same file from different jobs or communicators must be
-    /// externally serialized. Append is not rolled back and does not overwrite or
-    /// resize an existing named dataset.
+    /// Appends a named combined MPI collection under [`write_mpi_named_collection`]'s rules.
     named_write append_mpi_named_collection, o: &MpiIoOptions => named_write_collection(o, MPI_NAMED_APPEND_OPTIONS, true)
 }
 collection_wrapper! {
-    /// Read a named combined MPI collection atomically into member destinations.
-    /// Applies the same combined-payload MPI local byte limit and direct decode
-    /// after cleanup as [`read_mpi_collection`]; a rejected read leaves all
-    /// destinations unchanged.
-    ///
-    /// The file is not overwritten or resized.
+    /// Reads a named combined MPI collection atomically under [`read_mpi_collection`]'s rules.
     named_read read_mpi_named_collection, o: &MpiIoOptions => named_read_collection
 }
 
@@ -645,64 +600,38 @@ fn hdf5_named_write<P: AsRef<Path>, S: AsRef<str>, T: IoElement, const N: usize,
 
 collection_wrapper! {
     #[cfg(feature = "parallel-hdf5")]
-    /// Write one combined parallel HDF5 collection.
-    ///
-    /// Writers using the same file from different jobs or communicators must be
-    /// externally serialized. A failed write is not rolled back, and this
-    /// operation does not overwrite or resize an existing dataset.
+    /// Writes one combined parallel HDF5 collection (external writer serialization required; no rollback, overwrite, or resize).
     write write_hdf5_collection => hdf5_write(HDF5_WRITE, None)
 }
 collection_wrapper! {
     #[cfg(feature = "parallel-hdf5")]
-    /// Write a combined HDF5 collection with explicit controls.
-    ///
-    /// Writers using the same file from different jobs or communicators must be
-    /// externally serialized. A failed write is not rolled back, and this
-    /// operation does not overwrite or resize an existing dataset.
+    /// [`write_hdf5_collection`] with explicit `Hdf5WriteOptions`.
     write write_hdf5_collection_with_options, o: &crate::hdf5_options::Hdf5WriteOptions => hdf5_write(HDF5_WRITE_OPTIONS, Some(o))
 }
 collection_wrapper! {
     #[cfg(feature = "parallel-hdf5")]
-    /// Read one combined parallel HDF5 collection into its member destinations.
-    /// One combined byte-staging payload is reserved and read once; members are
-    /// decoded directly from it only after native cleanup and collective success,
-    /// so a returned error leaves every destination unchanged. The file is not
-    /// overwritten or resized.
+    /// Reads one combined parallel HDF5 collection via one byte-staging payload,
+    /// decoding only after cleanup and collective success (all destinations unchanged on error).
     read read_hdf5_collection => hdf5_read(HDF5_READ, None)
 }
 collection_wrapper! {
     #[cfg(feature = "parallel-hdf5")]
-    /// Read a combined HDF5 collection with explicit controls; members are decoded
-    /// directly from one byte-staging payload after native cleanup, so a returned
-    /// error leaves every destination unchanged.
-    ///
-    /// The file is not overwritten or resized.
+    /// [`read_hdf5_collection`] with explicit `Hdf5ReadOptions`.
     read read_hdf5_collection_with_options, o: &crate::hdf5_options::Hdf5ReadOptions => hdf5_read(HDF5_READ_OPTIONS, Some(o))
 }
 collection_wrapper! {
     #[cfg(feature = "parallel-hdf5")]
-    /// Write a named combined HDF5 collection.
-    ///
-    /// Writers using the same file from different jobs or communicators must be
-    /// externally serialized. A failed write is not rolled back, and this
-    /// operation does not overwrite or resize an existing named dataset.
+    /// Writes a named combined HDF5 collection under [`write_hdf5_collection`]'s rules.
     named_write write_hdf5_named_collection, o: &crate::hdf5_options::Hdf5WriteOptions => hdf5_named_write(HDF5_NAMED_WRITE_OPTIONS, o, false)
 }
 collection_wrapper! {
     #[cfg(feature = "parallel-hdf5")]
-    /// Append a named combined HDF5 collection.
-    ///
-    /// Writers using the same file from different jobs or communicators must be
-    /// externally serialized. Append is not rolled back and does not overwrite or
-    /// resize an existing named dataset.
+    /// Appends a named combined HDF5 collection under [`write_hdf5_collection`]'s rules.
     named_write append_hdf5_named_collection, o: &crate::hdf5_options::Hdf5WriteOptions => hdf5_named_write(HDF5_NAMED_APPEND_OPTIONS, o, true)
 }
 collection_wrapper! {
     #[cfg(feature = "parallel-hdf5")]
-    /// Read a named combined HDF5 collection atomically into member destinations,
-    /// decoding directly from one byte-staging payload after native cleanup.
-    ///
-    /// The file is not overwritten or resized.
+    /// Reads a named combined HDF5 collection atomically under [`read_hdf5_collection`]'s rules.
     named_read read_hdf5_named_collection, o: &crate::hdf5_options::Hdf5ReadOptions => hdf5_named_read
 }
 

@@ -3,35 +3,10 @@ import Mathlib.Data.List.Forall2
 import Mathlib.Data.Nat.Find
 import PencilSpec.Spec.Distribution
 
-/-!
-# Spatial layout contracts of `pencil-array`
-
-Formalizes, independently of the Rust implementation, the layout arithmetic
-that `crates/pencil-array` relies on.
-
-- The floor rule of `partition_range`: rank `c` owns
-  `[⌊length * c / parts⌋, ⌊length * (c + 1) / parts⌋)`. The ranges are ordered
-  (`partStart_le_partEnd`), bounded by `length` (`partEnd_le_length`), start at
-  zero (`partStart_zero`), end at `length` (`partEnd_last`), cover
-  `0 ..< length` exactly once, empty ranges included when `length < parts`
-  (`partition_unique_owner`), and their lengths sum to `length`
-  (`partition_sum_lengths`).
-- `column_major_offset`, first axis fastest, is
-  `offset = i₀ + d₀ * (i₁ + d₁ * (…))`. On in-bounds indices it is a bijection
-  onto `0 ..< shape.prod` with the radix decode as inverse
-  (`colMajorOffset_lt_prod`, `colMajorDecode_inBounds`,
-  `colMajorDecode_offset`, `colMajorOffset_decode`).
-- Transpose routing built from the intersection of one source range and one
-  destination range. Every index has one route (`transpose_unique_route`),
-  every source range is fully sent (`transpose_send_sum`), every destination
-  range is fully received (`transpose_recv_sum`), and the total volume is
-  conserved (`transpose_total_conservation`).
-
-This module knows nothing about any Rust crate, MPI, or FFT backend.
--/
+/-! Spatial layout contracts of `pencil-array`. Formalizes, independently of the Rust
+implementation, the layout arithmetic that `crates/pencil-array` relies on. -/
 
 namespace PencilSpec.Algorithm.ArrayLayout
-
 
 open Finset
 
@@ -46,8 +21,8 @@ def partEnd (length parts coord : ℕ) : ℕ := (length * (coord + 1)) / parts
 /-- Number of indices owned by rank `coord`; some ranks have length `0` when `length < parts`. -/
 def partLen (length parts coord : ℕ) : ℕ := partEnd length parts coord - partStart length parts coord
 
-/-- The floor-rule boundary `⌊length * position / parts⌋` is monotone in
-`position`, so consecutive rank ranges are ordered and never overlap. -/
+/-- The floor-rule boundary `⌊length * position / parts⌋` is monotone in `position`, so
+consecutive rank ranges are ordered and never overlap. -/
 private lemma partBoundary_mono (length parts : ℕ) : Monotone fun c => length * c / parts :=
   fun _ _ hab => Nat.div_le_div_right (Nat.mul_le_mul_left length hab)
 
@@ -72,8 +47,8 @@ theorem partEnd_last (length parts : ℕ) (hparts : 0 < parts) :
   unfold partEnd
   rw [Nat.sub_one_add_one (Nat.ne_of_gt hparts), Nat.mul_div_cancel length hparts]
 
-/-- Every index below `length` is owned by exactly one rank, including when
-`length < parts` and most ranges are empty. -/
+/-- Every index below `length` is owned by exactly one rank, including when `length < parts` and
+most ranges are empty. -/
 theorem partition_unique_owner (length parts i : ℕ) (hparts : 0 < parts) (hi : i < length) :
     ∃! c, c < parts ∧ partStart length parts c ≤ i ∧ i < partEnd length parts c := by
   have hmono := partBoundary_mono length parts
@@ -230,8 +205,8 @@ def interEnd (length p₁ c₁ p₂ c₂ : ℕ) : ℕ :=
 def interLen (length p₁ c₁ p₂ c₂ : ℕ) : ℕ :=
   interEnd length p₁ c₁ p₂ c₂ - interStart length p₁ c₁ p₂ c₂
 
-/-- Clamping both endpoints of an interval to `[a, b]` leaves the intersection
-length unchanged; this is the step that makes the send sums telescope. -/
+/-- Clamping both endpoints of an interval to `[a, b]` leaves the intersection length unchanged;
+this is the step that makes the send sums telescope. -/
 private lemma min_max_clamp (a b x y : ℕ) (hxy : x ≤ y) :
     min b y - max a x = max a (min b y) - max a (min b x) := by
   omega
@@ -316,8 +291,7 @@ theorem transpose_total_conservation (length p₁ p₂ : ℕ) (hp₁ : 0 < p₁)
 
 /-! ## Refinement to `PencilSpec.Spec.Distribution` -/
 
-/-- The floor-rule partition instantiates the abstract `Spec.Distribution.Partition1D`
-contract. -/
+/-- The floor-rule partition instantiates the abstract `Spec.Distribution.Partition1D` contract. -/
 def floorPartition1D (length parts : ℕ) (hparts : 0 < parts) :
     PencilSpec.Spec.Distribution.Partition1D length parts where
   lo := partStart length parts
@@ -355,8 +329,8 @@ private theorem partLen_bounds (length parts c : ℕ) (hparts : 0 < parts) :
   generalize (length % parts * (c + 1)) / parts = d at hstep_lo hstep_hi ⊢
   omega
 
-/-- The floor-rule partition additionally satisfies the optional `Balanced`
-property (`|len c₁ - len c₂| ≤ 1`). -/
+/-- The floor-rule partition additionally satisfies the optional `Balanced` property (`|len c₁ -
+len c₂| ≤ 1`). -/
 theorem floorPartition1D_balanced (length parts : ℕ) (hparts : 0 < parts) :
     (floorPartition1D length parts hparts).Balanced := by
   intro c₁ _ c₂ _

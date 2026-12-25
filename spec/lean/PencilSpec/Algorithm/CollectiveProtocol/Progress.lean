@@ -6,8 +6,8 @@ open PencilSpec.Algorithm.CollectiveProtocol.Model PencilSpec.Algorithm.Collecti
 
 variable {n : ℕ} [NeZero n] (p : Inputs n)
 
-/-- Reserve enough work in round one for either a gather, a packing pass or
-one complete retry. A failed mixed header resets `pc`, but not this budget. -/
+/-- Reserve enough work in round one for either a gather, a packing pass or one complete retry. A
+failed mixed header resets `pc`, but not this budget. -/
 def measure : Stage n → ℕ
   | .retry i => sumLength - i
   | .rejected => sumLength + 1

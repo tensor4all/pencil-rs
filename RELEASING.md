@@ -8,35 +8,29 @@ part of this release.
 
 ## Prerequisites
 
-- Review a clean, committed tree and each package's metadata, README,
-  LICENSE-MIT, LICENSE-APACHE, and NOTICE.md. Keep each crate's copies of these
-  three files byte-identical to the root.
-- Preserve Rust 1.96 support (edition 2024). Check with exactly Rust 1.96.0 as well
-  as stable. Workspace staging commands below require a recent stable Cargo
-  supporting native `--workspace` packaging/publish dry-runs (tested with 1.98.1).
-  Cargo 1.85 accepts `package --workspace` but cannot stage these unpublished
-  intercrate dependencies offline. Use recent stable Cargo for staging and set
-  `RUSTC`/`RUSTDOC` to the installed 1.96.0 binaries to verify the archives with
-  the MSRV compiler; do not substitute workspace paths for packaged dependencies.
-- Native MPI checks need MPI headers, `mpicc`, and libclang. HDF5 checks require
-  native HDF5 1.12.1 or newer: serial tests select the serial variant, and parallel
-  tests select parallel HDF5 built with the same MPI. Use the same MPI at runtime.
-  FFTW checks need separately installed `f32`/`f64` base runtimes, and FFTW
-  3.3.9 or later with its thread runtime for plans above one thread. Every
-  transform kernel comes from `tenferro-fft`: local transforms are its APIs used
-  directly, and native FFTW remains explicit opt-in through `system,fftw`
-  (`fftw` alone is a weak feature). Julia is not required.
-- `pencil-fft` with `distributed` is pinned to the `tenferro-fft`,
-  `tenferro-cpu`, and `tenferro-tensor` git revision `094f1b9`, which is
-  unpublishable. For prerequisite A4, verify that a published tenferro release
-  provides the same entry points, native `fftw` R2R/DHT, and length-one scratch
-  reuse. Version 0.14.0 on crates.io lacks [the scratch fix](https://github.com/tensor4all/tenferro-rs/pull/3122).
-  Run `distributed_unified_no_alloc` and `distributed_unified_fftw` with the
-  candidate release. Update the dependencies, `Cargo.lock`, and these documents
-  together. Do not substitute a 0.13.x release or a path dependency.
-- Use a clean checkout and separate target directories for each compiler.
-  A private Cargo home can isolate registry/build settings. Do not include
-  credentials or environment dumps in verification logs or package archives.
+- Review a clean, committed tree and each crate's metadata, `README.md`,
+  `LICENSE-MIT`, `LICENSE-APACHE`, and `NOTICE.md`. Keep each crate's copies of
+  those three license files byte-identical to the workspace root.
+- Preserve Rust 1.96.0 support (edition 2024) and test on both exact `1.96.0`
+  and `stable`. Workspace `--workspace` packaging and publish dry-runs need a
+  recent stable Cargo (tested with 1.98.1) because Cargo 1.85 cannot stage
+  unpublished intercrate dependencies offline. Run staging with stable Cargo and
+  point `RUSTC` and `RUSTDOC` at the `1.96.0` binaries without substituting
+  workspace path dependencies.
+- Install the native MPI, serial and parallel HDF5 (>= 1.12.1), and `f32`/`f64`
+  FFTW (>= 3.3.9 with threads for multi-thread plans) prerequisites documented
+  in [README.md](README.md#prerequisites), [`pencil-fft`](crates/pencil-fft/README.md),
+  and [`pencil-io`](crates/pencil-io/README.md).
+- For prerequisite A4, replace `pencil-fft`'s unpublishable `tenferro-fft`,
+  `tenferro-cpu`, and `tenferro-tensor` git pin (`094f1b9`) with a published
+  tenferro release that includes the same entry points, native `fftw` R2R/DHT,
+  and [the length-one scratch reuse fix](https://github.com/tensor4all/tenferro-rs/pull/3122)
+  missing from `0.14.0` (never `0.13.x` or path dependencies). Run
+  `distributed_unified_no_alloc` and `distributed_unified_fftw` against that
+  release and update `Cargo.toml`, `Cargo.lock`, and these docs together.
+- Use a clean checkout, separate target directories per compiler, and optional
+  private Cargo home isolation; never include credentials or environment dumps
+  in logs or `.crate` archives.
 
 ## Preparation and verification
 
@@ -93,43 +87,20 @@ cargo +stable test -p pencil-fft --no-default-features --locked
 cargo +stable test -p pencil-fft --features system,fftw --test fftw_local --locked -- --ignored --test-threads=1
 ```
 
-Run the supported MPI matrices in [README.md](README.md#verification) and
-[the workflow](.github/workflows/ci.yml). The core array geometry suites support
-ranks 1/4; distributed transpose/FFT/I/O suites support 1/4/6. For example:
+Run the full `1/4` and `1/4/6` runtime matrices in
+[README.md](README.md#verification), the `1/2/4/6` native I/O matrices in
+[README.md](README.md#persistent-parallel-file-sessions), and
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) with `+stable` (closing
+persistent I/O sessions collectively before `MPI_Finalize`; missing native
+prerequisites mean a check was not run, never that it passed).
 
-```sh
-for n in 1 4 6; do
-  timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
-    cargo +stable test -p pencil-array --test alltoallv_transpose --locked -- --test-threads=1 || exit $?
-  for suite in distributed_unified_c2c distributed_unified_real \
-      distributed_unified_no_alloc distributed_r2r collections; do
-    timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
-      cargo +stable test -p pencil-fft --features system --test "$suite" --locked \
-        -- --test-threads=1 || exit $?
-  done
-  timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
-    cargo +stable test -p pencil-io --features system,parallel-hdf5 --test hdf5_io --locked -- --test-threads=1 || exit $?
-done
-```
-
-For each SHA you intend to publish, record a CI run in which all six required
-checks passed: `local-fft`, `rust`, `msrv`, `serial-hdf5`, `downstream-communicator`, and
-`mpi-io-openmpi4`. Record the run URL plus the OS, Rust, MPI, and HDF5 versions
-that each job reports from its "Record toolchain versions" step.
-
-The five jobs other than `mpi-io-openmpi4` run on Ubuntu 26.04, and the MPI jobs
-among them (`rust`, `msrv`, `downstream-communicator`) currently use Open MPI
-5.0.10. The `mpi-io-openmpi4` job runs on Ubuntu 24.04 and requires Open MPI
-4.1.x; the current package is 4.1.6. Record the version that job reports and
-whether it applied the workaround from
-[README.md](README.md#open-mpi-416-collective-write-data-loss). A release
-verified on Open MPI 4.1.7 or later, or on 5.0.6 or later, records that version
-instead.
-
-Native FFTW's ignored tests require both precisions. MPI collectives require all
-ranks to participate in order, and persistent I/O sessions must be closed
-collectively before MPI finalization. Package build verification alone does not
-execute these runtime checks; an unavailable prerequisite is not a passing test.
+For each release candidate SHA, record a CI run where all six required checks
+(`local-fft`, `rust`, `msrv`, `serial-hdf5`, `downstream-communicator`, and
+`mpi-io-openmpi4`) passed, including the run URL and the OS, Rust, MPI, and
+HDF5 versions from each job's "Record toolchain versions" step (Ubuntu 26.04
+currently uses Open MPI 5.0.10, while Ubuntu 24.04 `mpi-io-openmpi4` uses Open
+MPI 4.1.6 with [the workaround](README.md#open-mpi-416-collective-write-data-loss);
+record 4.1.7+ or 5.0.6+ when verified there).
 
 ## Publication gate and order
 

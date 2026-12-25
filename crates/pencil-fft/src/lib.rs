@@ -3,44 +3,36 @@
 
 //! Distributed Fourier, cosine, sine, and Hartley transforms on pencil arrays.
 //!
-//! Enable `system` for `MpiFftPlan`. It uses `tenferro-fft` for each local
-//! stage. For standalone local transforms, use `tenferro-fft` directly. The
-//! default feature set exposes scalar types without MPI or an FFT backend.
+//! Enable `system` for `MpiFftPlan` (local stages use `tenferro-fft`; call
+//! `tenferro-fft` directly for standalone local transforms). Default features
+//! expose scalar traits without MPI or an FFT backend.
 //!
 //! # Distributed compatibility and failure contract
 //!
-//! Construct a plan from a canonical input pencil, its `ExtraShape`, transform
-//! options, and a `DistributedLayout`. Use `fftn`, `rfftn`, or `irfftn` for
-//! Fourier transforms and `r2rn` or `dhtn` for real-to-real transforms. For
-//! `rfftn` and `irfftn`, list the real axis last. `irfftn` also needs the
-//! original real length. Only same-type plans support in-place execution.
+//! Build plans from a canonical input `Pencil`, `ExtraShape`, options, and
+//! `DistributedLayout` via `fftn`, `rfftn`, `irfftn` (real axis listed last;
+//! `irfftn` requires the real length in `shape`), `r2rn`, or `dhtn`. Only
+//! same-type plans run in place. Construction and execution are collective on
+//! the topology's Cartesian communicator (matching calls/options required;
+//! agree local workspace allocation failures before the next collective).
+//! Forward maps input to output pencil (inverse reverses); out-of-place arrays
+//! must match topology object, global shape, decomposition, permutation, and
+//! `ExtraShape`. Workspaces and carriers belong to their creating plan.
 //!
-//! Plan construction and execution are collective on the topology's Cartesian
-//! communicator. Use the same calls and options on every rank. Allocate the
-//! workspace locally and agree on allocation success before the next collective.
-//! Forward maps the input pencil to the output pencil. Inverse reverses them.
-//! Out-of-place arrays must match the expected topology object, global shape,
-//! ordered decomposition, memory permutation, and `ExtraShape`. Workspaces and
-//! in-place carriers belong to the plan that allocated them.
-//!
-//! Structural preflight checks every collection member before the first write.
-//! Rejection at this point preserves arrays and workspace. Out-of-place calls
-//! always preserve the source. Before writing real Fourier output, the plan
-//! checks the DC and even-length Nyquist planes in each batch. On
-//! `MpiFftError::InvalidSpectrum`, the output stays unchanged but the workspace
-//! may have changed. Other execution errors can leave partial output. Failed
-//! in-place execution poisons the carrier. Allocate a fresh one before retrying.
-//! A failed collection does not roll back previous members. A member execution
-//! panic aborts the communicator. Coordinate recovery across ranks even when
-//! they report different local and peer errors.
+//! Structural preflight validates all inputs (and every collection member)
+//! before the first write, preserving arrays and workspace on rejection;
+//! out-of-place calls always preserve `src`. Complex-to-real runs check DC and
+//! even-length Nyquist planes before writing real output (`InvalidSpectrum`
+//! preserves `dst` while workspace may change). Other execution errors leave
+//! `dst` unspecified, poison in-place carriers, and do not roll back earlier
+//! collection members; member panics abort the communicator.
 //!
 //! # Native FFTW
 //!
-//! With `system,fftw`, install `Fftw` on a serial `CpuEngine` and pass it to
-//! the matching `*_with_engine` constructor. Loading requires both precisions.
-//! A thread count above one requires FFTW 3.3.9 or newer and its thread runtime.
-//! Load failure does not select another provider. FFTW has separate GPL or
-//! commercial licensing terms. This crate bundles no native FFTW binaries.
+//! With `system,fftw`, install `Fftw` (`f32`+`f64` required; threads > 1 need
+//! FFTW >= 3.3.9 + thread runtime; no fallback on load failure) on a serial
+//! `CpuEngine` for `*_with_engine`. Separate GPL/commercial FFTW terms apply;
+//! no native FFTW binaries are bundled.
 
 /// Complex scalar used by the Fourier and real-to-real plans.
 pub use num_complex::Complex;

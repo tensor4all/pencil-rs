@@ -1,21 +1,14 @@
-//! Checked global reductions and root gathers for [`crate::PencilArrayView`] values.
+//! Checked global reductions and root gathers for [`crate::PencilArrayView`].
 //!
-//! Reduction calls are collective on the view's topology Cartesian communicator.
-//! Every rank must call the same operation in the same order with the same
-//! communicator, layout, callback type, and correct MPI [`Equivalence`]
-//! implementations. A callback is local code: it must not call MPI or panic.
-//! Mapped reductions (`sum_by`, `norm_by`, `min_by`, `max_by`, and their
-//! `zip_*` and `*_many_by` forms) fold callback results with fixed-size
-//! O(1) accumulator state, so their extra storage does not grow with the local
-//! length. All fallible preparation is agreed collectively before the first
-//! callback, and the callback runs once per local output position, even after a
-//! checked integer sum has overflowed.
-//!
-//! Standard integer sums check every addition in the local storage-order fold
-//! and the rank-order fold of partials. An intermediate overflow is an error
-//! even if the final mathematical sum would fit; for example, one rank's
-//! `[i32::MAX, 1, -1]` fails at the second value rather than returning
-//! `i32::MAX`.
+//! Calls are collective on the topology Cartesian communicator: every rank must
+//! issue the same call in order with matching layout, callback type, and
+//! [`Equivalence`]. Callbacks are local (no MPI calls or panics, which have no
+//! recovery guarantee; captured state cannot be checked collectively), run in
+//! local column-major order (revisiting broadcast dims) after collective
+//! preflight, and fold into fixed-size O(1) accumulators (running once per local
+//! point even after integer overflow). Custom reducers must be deterministic,
+//! associative, and neutral-compatible. Integer sums check every local and
+//! rank-order partial addition (e.g. `[i32::MAX, 1, -1]` overflows).
 
 use std::{
     any::{type_name, type_name_of_val},
@@ -132,10 +125,7 @@ mod sealed {
 
 use sealed::{ComplexSumAcc, FloatSumAcc, IntSumAcc};
 
-/// The real scalar returned by an L2 norm.
-///
-/// The trait is sealed. `f32` and `f64` are the only norm result types exposed
-/// by this crate.
+/// Real scalar returned by an L2 norm (sealed to `f32` and `f64`).
 pub trait NormOutput: sealed::NormOutput + Equivalence + Copy + 'static {
     /// Converts the checked `f64` norm calculation to this result precision.
     fn from_f64(value: f64) -> Self;
@@ -156,18 +146,14 @@ impl NormOutput for f64 {
 impl sealed::NormOutput for f32 {}
 impl sealed::NormOutput for f64 {}
 
-/// A scalar supported by global sum, norm, and mapped reduction operations.
-///
-/// Implementations are deliberately sealed to the crate's fixed scalar set:
-/// `i32`, `i64`, `f32`, `f64`, `Complex32`, and `Complex64`.
+/// Scalar supported by global sum, norm, and mapped reductions (sealed to
+/// `i32`, `i64`, `f32`, `f64`, `Complex32`, and `Complex64`).
 ///
 /// ```
 /// use num_complex::{Complex32, Complex64};
 /// use pencil_array::SupportedScalar;
 ///
-/// fn zero<T: SupportedScalar>() -> T {
-///     T::zero()
-/// }
+/// fn zero<T: SupportedScalar>() -> T { T::zero() }
 /// assert_eq!(zero::<i32>(), 0);
 /// assert_eq!(zero::<i64>(), 0);
 /// assert_eq!(zero::<f32>(), 0.0);
@@ -176,15 +162,12 @@ impl sealed::NormOutput for f64 {}
 /// assert_eq!(zero::<Complex64>(), Complex64::new(0.0, 0.0));
 /// ```
 ///
-/// No other scalar implements it:
-///
 /// ```compile_fail
 /// fn reducible<T: pencil_array::SupportedScalar>() {}
 /// reducible::<u8>();
 /// ```
 ///
-/// These are low-level hooks. Calls that enter MPI require matching scalar
-/// types, communicators, and collective call order on every rank.
+/// Low-level MPI hooks require matching scalar types, communicators, and call order.
 pub trait SupportedScalar: sealed::Scalar + Equivalence + Copy + 'static {
     /// The precision used for this scalar's L2 norm.
     type Norm: NormOutput;
@@ -213,11 +196,7 @@ pub trait SupportedScalar: sealed::Scalar + Equivalence + Copy + 'static {
         local_flags: [u32; 6],
     ) -> Result<Self, CollectiveError>;
 
-    /// Prepares storage before a mapped callback is invoked.
-    ///
-    /// Integer implementations allocate one partial per communicator rank and
-    /// collectively agree allocation success. The default used by floating-point
-    /// and complex scalars returns an empty `Vec` without calling MPI.
+    /// Prepares pre-callback storage (integers agree one partial per rank; floats return empty `Vec`).
     fn prepare_collective_sum<C: CommunicatorCollectives>(
         communicator: &C,
     ) -> Result<Vec<Self>, CollectiveError> {
@@ -225,14 +204,9 @@ pub trait SupportedScalar: sealed::Scalar + Equivalence + Copy + 'static {
         Ok(Vec::new())
     }
 
-    /// Completes a sum using storage prepared before callbacks.
-    ///
-    /// The floating-point and complex default ignores `partials` and delegates
-    /// to [`Self::collective_sum`]. Integer implementations require `partials`
-    /// to contain exactly one element per communicator rank, gather into it,
-    /// and perform a checked rank-order sum. This low-level call provides no
-    /// high-level descriptor, local-error, or buffer-size agreement; callers
-    /// must establish those preconditions before entering it on every rank.
+    /// Completes a sum using pre-allocated `partials` (floats delegate to [`Self::collective_sum`];
+    /// integers require one initialized partial per rank in `partials`, gather one partial per rank,
+    /// and fold in rank order without descriptor/error preflight).
     fn collective_sum_prepared<C: CommunicatorCollectives>(
         communicator: &C,
         local: Self,
@@ -646,13 +620,8 @@ where
     mapped_extreme_layout(view, OP_GLOBAL_MAX, false, type_name::<()>(), |v| *v)
 }
 
-/// Computes a replicated scaled global L2 norm.
-///
-/// NaN produces NaN and any infinity produces positive infinity.
-///
-/// The callback-free form invokes no user code. The implementation combines a
-/// global maximum absolute value with a globally reduced sum of scaled squares;
-/// it does not form avoidable intermediate squares of the original values.
+/// Replicated scaled global L2 norm (NaN wins; any infinity yields `+Inf`).
+/// Scales by the global max magnitude without forming unscaled intermediate squares.
 pub fn l2_norm<T, const N: usize, const M: usize>(
     view: &PencilArrayView<'_, T, N, M>,
 ) -> Result<T::Norm, CollectiveError>
@@ -701,10 +670,7 @@ where
     by_truth_layout(view, OP_ALL, false, true, type_name::<()>(), |v| v.truth())
 }
 
-/// Computes global any after applying `predicate` once to every local value.
-///
-/// `predicate` must not panic, call MPI, or depend on callback invocation
-/// order beyond the local column-major storage order.
+/// Global `any` after applying `predicate` under [`sum_by`]'s callback contract.
 pub fn any_by<T, F, const N: usize, const M: usize>(
     view: &PencilArrayView<'_, T, N, M>,
     mut predicate: F,
@@ -723,10 +689,7 @@ where
     )
 }
 
-/// Computes global all after applying `predicate` once to every local value.
-///
-/// `predicate` must not panic, call MPI, or depend on callback invocation
-/// order beyond the local column-major storage order.
+/// Global `all` after applying `predicate` under [`sum_by`]'s callback contract.
 pub fn all_by<T, F, const N: usize, const M: usize>(
     view: &PencilArrayView<'_, T, N, M>,
     mut predicate: F,
@@ -745,7 +708,11 @@ where
     )
 }
 
-/// Computes a global sum after invoking `f` once per local input value.
+/// Computes a checked global sum after invoking `f` once per local value in
+/// column-major order (revisiting broadcast dims in multi-input forms) with O(1)
+/// accumulator state after collective preflight. Callbacks are local (no MPI
+/// calls or panics; captured state is unchecked), and custom reducers must be
+/// deterministic, associative, and neutral-compatible.
 pub fn sum_by<T, U, F, const N: usize, const M: usize>(
     view: &PencilArrayView<'_, T, N, M>,
     mut f: F,
@@ -783,9 +750,7 @@ where
     Ok(state.finish(communicator, global_count))
 }
 
-/// Computes a checked global minimum after mapping each value in memory order.
-/// Empty global inputs return `None`; mapped NaNs propagate. The callback must
-/// not panic or call MPI.
+/// Checked global minimum of mapped values (`None` if empty; NaNs propagate; see [`sum_by`]).
 pub fn min_by<T, U, F, const N: usize, const M: usize>(
     view: &PencilArrayView<'_, T, N, M>,
     f: F,
@@ -797,9 +762,7 @@ where
     mapped_extreme_layout(view, OP_MAPPED_MIN, true, type_name::<F>(), f)
 }
 
-/// Computes a checked global maximum after mapping each value in memory order.
-/// Empty global inputs return `None`; mapped NaNs propagate. The callback must
-/// not panic or call MPI.
+/// Checked global maximum of mapped values (`None` if empty; NaNs propagate; see [`sum_by`]).
 pub fn max_by<T, U, F, const N: usize, const M: usize>(
     view: &PencilArrayView<'_, T, N, M>,
     f: F,
@@ -811,12 +774,7 @@ where
     mapped_extreme_layout(view, OP_MAPPED_MAX, false, type_name::<F>(), f)
 }
 
-/// Computes a checked global sum of mapped pairs.
-///
-/// Traversal follows local column-major memory order (with broadcast dimensions
-/// revisited). Metadata costs O(extra-rank); mapped values are folded with O(1)
-/// fixed-size accumulator state. Captured callback state cannot be verified
-/// collectively; the callback must not panic or call MPI.
+/// Checked global sum of mapped pairs (O(extra-rank) metadata, O(1) accumulator; see [`sum_by`]).
 pub fn zip_sum_by<A, B, U, F, const N: usize, const M: usize>(
     left: &PencilArrayView<'_, A, N, M>,
     right: &PencilArrayView<'_, B, N, M>,
@@ -833,12 +791,7 @@ where
     sum.finish(comm)
 }
 
-/// Computes a scaled global L2 norm of mapped pairs.
-///
-/// Traversal follows local column-major memory order (with broadcast dimensions
-/// revisited). Metadata costs O(extra-rank); mapped values are folded with O(1)
-/// fixed-size accumulator state. Captured callback state cannot be verified
-/// collectively; the callback must not panic or call MPI.
+/// Scaled global L2 norm of mapped pairs (O(extra-rank) metadata, O(1) accumulator; see [`sum_by`]).
 pub fn zip_norm_by<A, B, U, F, const N: usize, const M: usize>(
     left: &PencilArrayView<'_, A, N, M>,
     right: &PencilArrayView<'_, B, N, M>,
@@ -887,11 +840,7 @@ fn run_map_reduce<U: SupportedScalar, R: FnMut(U, U) -> U>(
     Ok(fold_rank_partials(comm, local, partials, neutral, reduce))
 }
 
-/// Maps three locally aligned inputs and folds their mapped triples in rank order.
-/// The reducer must be deterministic, associative, and neutral-compatible; its
-/// result must not depend on mutable invocation count or order (observational
-/// counters are fine). All ranks must use matching callbacks. Map and reduce
-/// callbacks must not call MPI or panic; no recovery is guaranteed if they do.
+/// Maps three aligned views and folds mapped triples in rank order under [`sum_by`]'s callback contract.
 pub fn map_reduce3<A, B, D, U, F, R, const N: usize, const M: usize>(
     communicator: &CartesianCommunicator,
     first: &PencilArrayView<'_, A, N, M>,
@@ -921,12 +870,8 @@ where
     })
 }
 
-/// Maps any non-empty collection of homogeneous views and folds it in rank order.
-/// `map` receives reusable references; it must not retain them, call MPI, or panic.
-/// The reducer must be deterministic, associative, and neutral-compatible; its
-/// result must not depend on mutable invocation count or order (observational
-/// counters are fine). All ranks must use matching callbacks. No recovery is
-/// guaranteed if a callback calls MPI or panics.
+/// Maps a non-empty homogeneous view slice (`map` must not retain its reusable slice)
+/// and folds in rank order under [`sum_by`]'s callback contract.
 pub fn map_reduce_many<T, U, F, R, const N: usize, const M: usize>(
     communicator: &CartesianCommunicator,
     inputs: &[PencilArrayView<'_, T, N, M>],
@@ -1075,12 +1020,7 @@ where
     Ok(state.finish(communicator, plan.global_count))
 }
 
-/// Maps two locally aligned inputs and folds their mapped pairs in rank order.
-/// Traversal follows local column-major memory order (with broadcast dimensions
-/// revisited). Shape/stride metadata costs O(extra-rank); one partial per rank
-/// makes the extra storage and communication cost O(P). Captured callback state
-/// cannot be verified collectively; callbacks must be associative,
-/// neutral-compatible, non-panicking, and must not call MPI.
+/// Maps two aligned views and folds in rank order (O(extra-rank) metadata, O(P) partial storage/exchange; see [`sum_by`]).
 pub fn map_reduce2<A, B, U, F, R, const N: usize, const M: usize>(
     left: &PencilArrayView<'_, A, N, M>,
     right: &PencilArrayView<'_, B, N, M>,
@@ -1102,14 +1042,10 @@ where
     })
 }
 
-/// Gathers a view to `root` in global logical column-major order.
-///
-/// The root is a rank in the view's topology Cartesian communicator and may be
-/// supplied as any integer type convertible to `usize`. Non-root ranks return
-/// `Ok(None)`. The source is preserved. Root allocation and all local MPI
-/// counts are checked and agreed before the first payload message. Payload
-/// messages use a duplicated communicator context, isolating the internal
-/// tags from user traffic on the topology communicator.
+/// Gathers `view` (preserved) to `root` (`TryInto<usize>` Cartesian rank) in
+/// logical global column-major order (`Ok(None)` on non-root ranks). Root
+/// allocation and MPI counts are agreed before payload exchange on a duplicated
+/// communicator context that isolates internal tags.
 pub fn gather<T, R, const N: usize, const M: usize>(
     view: &PencilArrayView<'_, T, N, M>,
     root: R,

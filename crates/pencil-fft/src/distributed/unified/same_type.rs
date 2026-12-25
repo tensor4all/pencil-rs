@@ -74,31 +74,24 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         self.stage(index, direction, StageBuffers::InPlace(view.as_mut_slice()))
     }
 
-    /// Allocates a zero-initialized workspace for in-place and out-of-place
-    /// execution of this plan.
+    /// Noncollectively allocates a zero-initialized workspace for in-place and out-of-place runs.
     ///
     /// # Errors
     ///
-    /// Returns [`MpiFftError::Fft`] for a failed local layout registration or
-    /// vector allocation. This call is noncollective, so the caller that does
-    /// not handle the error must agree it with its peers before the next
-    /// collective call.
+    /// Returns [`MpiFftError::Fft`] on local layout/allocation failure (agree
+    /// unhandled errors across ranks before the next collective).
     pub fn allocate_workspace(&self) -> Result<MpiFftWorkspace<T, N, M>, MpiFftError> {
         self.workspace(Some(self.core.empty_array(T::zero())?))
     }
 
-    /// Allocates a zero-initialized workspace for in-place execution only.
-    ///
-    /// An in-place run transforms the carrier, so it never reads the
-    /// out-of-place intermediate and this allocation leaves it out. The
-    /// out-of-place methods reject such a workspace with
-    /// [`FftError::WorkspaceMismatch`].
+    /// Noncollectively allocates a zero-initialized in-place-only workspace
+    /// (omits out-of-place intermediates; out-of-place calls reject it with
+    /// [`FftError::WorkspaceMismatch`]).
     ///
     /// # Errors
     ///
-    /// Returns [`MpiFftError::Fft`] for a failed local vector allocation. This
-    /// call is noncollective, so the caller that does not handle the error must
-    /// agree it with its peers before the next collective call.
+    /// Returns [`MpiFftError::Fft`] on local allocation failure (agree
+    /// unhandled errors across ranks before the next collective).
     pub fn allocate_in_place_workspace(&self) -> Result<MpiFftWorkspace<T, N, M>, MpiFftError> {
         self.workspace(None)
     }
@@ -116,14 +109,12 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         })
     }
 
-    /// Allocates a zero-initialized in-place carrier in the input state.
+    /// Noncollectively allocates a zero-initialized in-place carrier in the input state.
     ///
     /// # Errors
     ///
-    /// Returns [`MpiFftError::Fft`] for a failed local layout registration or
-    /// vector allocation. This call is noncollective, so the caller that does
-    /// not handle the error must agree it with its peers before the next
-    /// collective call.
+    /// Returns [`MpiFftError::Fft`] on local layout/allocation failure (agree
+    /// unhandled errors across ranks before the next collective).
     pub fn allocate_in_place(&self) -> Result<MpiFftInPlaceArray<T, N, M>, MpiFftError> {
         Ok(MpiFftInPlaceArray {
             core: Arc::clone(&self.core),
@@ -132,30 +123,20 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         })
     }
 
-    /// Runs the forward transform from `src` into `dst`.
-    ///
-    /// The normalization is the one selected at construction.
+    /// Collectively runs the forward transform from `src` into `dst` under the plan's normalization.
     ///
     /// # Errors
     ///
-    /// Returns [`FftError::CollectiveDescriptorMismatch`] when the ranks pass
-    /// different run options, [`FftError::InputLayoutMismatch`],
+    /// Collectively returns [`FftError::CollectiveDescriptorMismatch`] on
+    /// mismatched run options, [`FftError::InputLayoutMismatch`],
     /// [`FftError::OutputLayoutMismatch`], [`FftError::ExtraShapeMismatch`],
-    /// [`FftError::WorkspaceMismatch`] or [`FftError::WorkspaceTooSmall`] for a
-    /// rejected call, and [`MpiFftError::Unsupported`] for
-    /// `MpiFftRunOptions::overlap` on a route whose transitions are not
-    /// point-to-point; [`MpiFftRunOptions::timing`] is reported in the returned
-    /// [`MpiFftRunReport`]. A local stage that fails returns that rank's own
-    /// [`MpiFftError::Backend`] or [`FftError`].
-    /// Every other rank returns [`FftError::CollectivePreconditionFailed`],
-    /// and `dst` is unspecified on
-    /// every rank. A transition failure is agreed by the transport, so every
-    /// rank returns an error at once, though the variant can differ between
-    /// ranks, and `dst` is unspecified too. A transition failure takes priority
-    /// over a local stage failure saved earlier in the run. A local stage that
-    /// panics inside an overlapped transition makes its peers return
-    /// [`MpiFftError::PeerPanicked`] and leaves this workspace unusable. This
-    /// call is collective.
+    /// [`FftError::WorkspaceMismatch`], [`FftError::WorkspaceTooSmall`], or
+    /// [`MpiFftError::Unsupported`] (`overlap` without `PointToPoint`). Local
+    /// stage failures return [`MpiFftError::Backend`]/[`FftError`] locally and
+    /// [`FftError::CollectivePreconditionFailed`] on peers (`dst` unspecified);
+    /// transport failures win over saved stage errors (`dst` unspecified). An
+    /// overlap callback panic returns [`MpiFftError::PeerPanicked`] on peers
+    /// and leaves `ws` unusable.
     pub fn forward_into(
         &self,
         src: &PencilArray<T, N, M>,
@@ -166,15 +147,12 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         self.execute_into(RunDirection::Forward, src, dst, ws, *run)
     }
 
-    /// Runs the inverse transform from `src` into `dst`.
-    ///
-    /// The normalization is the one selected at construction.
+    /// Collectively runs the inverse transform from `src` into `dst` under the plan's normalization.
     ///
     /// # Errors
     ///
-    /// Returns the same variants as [`MpiFftPlan::forward_into`], with `dst`
-    /// unspecified on every rank once a local stage or a transition fails. This
-    /// call is collective.
+    /// Collectively returns [`MpiFftPlan::forward_into`]'s error variants (`dst`
+    /// unspecified on stage or transition failure).
     pub fn inverse_into(
         &self,
         src: &PencilArray<T, N, M>,
@@ -185,7 +163,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         self.execute_into(RunDirection::Inverse, src, dst, ws, *run)
     }
 
-    /// Runs the forward transform inside `carrier`.
+    /// Collectively runs the forward transform inside `carrier`.
     ///
     /// # Example
     ///
@@ -197,54 +175,37 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     /// fn main() -> Result<(), Box<dyn std::error::Error>> {
     ///     let universe = mpi::initialize().expect("MPI must not already be initialized");
     ///     let world = universe.world();
-    ///     let result = {
-    ///         let world_size = usize::try_from(world.size())?;
-    ///         let topology = MpiTopology::<1>::new(&world, [world_size])?;
-    ///         let input = Pencil::<2, 1>::new_default(topology, [4 * world_size, 4])?;
-    ///         let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
-    ///             input,
-    ///             ExtraShape::scalar(),
-    ///             &FftnOptions::default(),
-    ///             DistributedLayout::default(),
-    ///         )?;
-    ///         let mut carrier = plan.allocate_in_place()?;
-    ///         {
-    ///             let mut view = carrier.view_mut()?;
-    ///             for (index, value) in view.as_mut_slice().iter_mut().enumerate() {
-    ///                 *value = Complex::new(index as f64 + 1.0, 0.0);
-    ///             }
-    ///         }
-    ///         let original = carrier.view()?.as_slice().to_vec();
-    ///         let mut workspace = plan.allocate_in_place_workspace()?;
-    ///         let run = MpiFftRunOptions::default();
-    ///         plan.forward_in_place(&mut carrier, &mut workspace, &run)?;
-    ///         plan.inverse_in_place(&mut carrier, &mut workspace, &run)?;
-    ///         for (actual, expected) in carrier.view()?.as_slice().iter().zip(&original) {
-    ///             assert!((actual.re - expected.re).abs() < 1e-9);
-    ///             assert!((actual.im - expected.im).abs() < 1e-9);
-    ///         }
-    ///         Ok::<(), Box<dyn std::error::Error>>(())
-    ///     };
-    ///     result
+    ///     let ranks = usize::try_from(world.size())?;
+    ///     let topology = MpiTopology::<1>::new(&world, [ranks])?;
+    ///     let input = Pencil::<2, 1>::new_default(topology, [4 * ranks, 4])?;
+    ///     let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+    ///         input, ExtraShape::scalar(), &FftnOptions::default(), DistributedLayout::default(),
+    ///     )?;
+    ///     let mut carrier = plan.allocate_in_place()?;
+    ///     for (i, v) in carrier.view_mut()?.as_mut_slice().iter_mut().enumerate() {
+    ///         *v = Complex::new(i as f64 + 1.0, 0.0);
+    ///     }
+    ///     let orig = carrier.view()?.as_slice().to_vec();
+    ///     let (mut ws, run) = (plan.allocate_in_place_workspace()?, MpiFftRunOptions::default());
+    ///     plan.forward_in_place(&mut carrier, &mut ws, &run)?;
+    ///     plan.inverse_in_place(&mut carrier, &mut ws, &run)?;
+    ///     for (a, e) in carrier.view()?.as_slice().iter().zip(&orig) {
+    ///         assert!((a.re - e.re).abs() < 1e-9 && (a.im - e.im).abs() < 1e-9);
+    ///     }
+    ///     Ok(())
     /// }
     /// ```
     ///
     /// # Errors
     ///
-    /// Returns [`MpiFftError::InvalidCarrierState`] when the carrier holds the
-    /// other endpoint layout or is poisoned, [`FftError::WorkspaceMismatch`],
-    /// [`FftError::ExtraShapeMismatch`] or [`FftError::WorkspaceTooSmall`] for a
-    /// rejected workspace, [`FftError::CollectiveDescriptorMismatch`] when the
-    /// ranks pass different run options, and [`MpiFftError::Unsupported`] for
-    /// `MpiFftRunOptions::overlap`, which an in-place run never accepts. A
-    /// preflight rejection leaves the carrier unchanged. A failure after the
-    /// preflight leaves it poisoned on every
-    /// rank: a local stage failure returns that rank's own error while every
-    /// other rank returns [`FftError::CollectivePreconditionFailed`]. A
-    /// transition failure is already agreed by the transport, so every rank
-    /// returns an error, though the variant can differ between ranks, and it
-    /// takes priority over a saved local stage failure. This call is
-    /// collective.
+    /// Collectively returns [`MpiFftError::InvalidCarrierState`] (wrong endpoint
+    /// or poisoned), [`FftError::WorkspaceMismatch`],
+    /// [`FftError::ExtraShapeMismatch`], [`FftError::WorkspaceTooSmall`],
+    /// [`FftError::CollectiveDescriptorMismatch`], or [`MpiFftError::Unsupported`]
+    /// (`overlap` is always rejected in place). Preflight rejections preserve
+    /// `carrier`; post-preflight failures leave `carrier` poisoned on all ranks
+    /// (transport errors win over local stage failures, which report
+    /// [`FftError::CollectivePreconditionFailed`] on peers).
     pub fn forward_in_place(
         &self,
         carrier: &mut MpiFftInPlaceArray<T, N, M>,
@@ -254,13 +215,12 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         self.execute_in_place(RunDirection::Forward, carrier, ws, *run)
     }
 
-    /// Runs the inverse transform inside `carrier`.
+    /// Collectively runs the inverse transform inside `carrier`.
     ///
     /// # Errors
     ///
-    /// Returns the same variants as [`MpiFftPlan::forward_in_place`]. A
-    /// preflight rejection leaves the carrier unchanged, and a failure after the
-    /// preflight leaves it poisoned on every rank. This call is collective.
+    /// Collectively returns [`MpiFftPlan::forward_in_place`]'s errors (preflight
+    /// preserves `carrier`; post-preflight failures poison it on all ranks).
     pub fn inverse_in_place(
         &self,
         carrier: &mut MpiFftInPlaceArray<T, N, M>,
@@ -270,15 +230,11 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         self.execute_in_place(RunDirection::Inverse, carrier, ws, *run)
     }
 
-    /// Runs the forward transform of every source into the matching
-    /// destination, sequentially, with one workspace.
+    /// Collectively runs `forward_into` sequentially across `(sources, destinations)` with one `workspace`.
     ///
-    /// The collection agrees the operation, the count, the plan descriptor and
-    /// the run options before any write, then every member's arrays and the
-    /// shared workspace on every rank, and only then executes the members in
-    /// slice order. With [`MpiFftRunOptions::timing`], each report slot is the
-    /// sum over the successful members and the report total is the collection's
-    /// own wall clock, including its agreement and every member preflight.
+    /// Agrees operation, counts, descriptor, run options, and all member
+    /// preflights before the first write. With [`MpiFftRunOptions::timing`],
+    /// stage slots sum across completed members and `total` covers the whole collection.
     ///
     /// # Example
     ///
@@ -290,70 +246,36 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     /// fn main() -> Result<(), Box<dyn std::error::Error>> {
     ///     let universe = mpi::initialize().expect("MPI must not already be initialized");
     ///     let world = universe.world();
-    ///     let result = {
-    ///         let world_size = usize::try_from(world.size())?;
-    ///         let topology = MpiTopology::<1>::new(&world, [world_size])?;
-    ///         let input = Pencil::<2, 1>::new_default(topology, [4 * world_size, 4])?;
-    ///         let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
-    ///             input,
-    ///             ExtraShape::scalar(),
-    ///             &FftnOptions::default(),
-    ///             DistributedLayout::default(),
-    ///         )?;
-    ///         let sources = (0..2)
-    ///             .map(|member| {
-    ///                 PencilArray::from_elem(
-    ///                     plan.input_pencil().clone(),
-    ///                     ExtraShape::scalar(),
-    ///                     Complex::new(member as f64 + 1.0, 0.0),
-    ///                 )
-    ///             })
-    ///             .collect::<Result<Vec<_>, _>>()?;
-    ///         let mut destinations = (0..2)
-    ///             .map(|_| {
-    ///                 PencilArray::from_elem(
-    ///                     plan.output_pencil().clone(),
-    ///                     ExtraShape::scalar(),
-    ///                     Complex::new(0.0, 0.0),
-    ///                 )
-    ///             })
-    ///             .collect::<Result<Vec<_>, _>>()?;
-    ///         let mut single = PencilArray::from_elem(
-    ///             plan.output_pencil().clone(),
-    ///             ExtraShape::scalar(),
-    ///             Complex::new(0.0, 0.0),
-    ///         )?;
-    ///         let mut workspace = plan.allocate_workspace()?;
-    ///         let run = MpiFftRunOptions::default();
-    ///         plan.forward_into(&sources[1], &mut single, &mut workspace, &run)?;
-    ///         let report = plan.forward_many_into(&sources, &mut destinations, &mut workspace, &run)?;
-    ///         assert!(report.timing.is_none());
-    ///         for (actual, expected) in destinations[1].as_slice().iter().zip(single.as_slice()) {
-    ///             assert!((actual.re - expected.re).abs() < 1e-9);
-    ///             assert!((actual.im - expected.im).abs() < 1e-9);
-    ///         }
-    ///         Ok::<(), Box<dyn std::error::Error>>(())
-    ///     };
-    ///     result
+    ///     let ranks = usize::try_from(world.size())?;
+    ///     let topology = MpiTopology::<1>::new(&world, [ranks])?;
+    ///     let input = Pencil::<2, 1>::new_default(topology, [4 * ranks, 4])?;
+    ///     let extra = ExtraShape::scalar();
+    ///     let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+    ///         input, extra.clone(), &FftnOptions::default(), DistributedLayout::default(),
+    ///     )?;
+    ///     let sources = [1.0, 2.0].map(|x| PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), Complex::new(x, 0.0)).unwrap());
+    ///     let mut destinations = [(); 2].map(|_| PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), Complex::new(0.0, 0.0)).unwrap());
+    ///     let mut single = PencilArray::from_elem(plan.output_pencil().clone(), extra, Complex::new(0.0, 0.0))?;
+    ///     let (mut ws, run) = (plan.allocate_workspace()?, MpiFftRunOptions::default());
+    ///     plan.forward_into(&sources[1], &mut single, &mut ws, &run)?;
+    ///     let report = plan.forward_many_into(&sources, &mut destinations, &mut ws, &run)?;
+    ///     assert!(report.timing.is_none());
+    ///     for (a, e) in destinations[1].as_slice().iter().zip(single.as_slice()) {
+    ///         assert!((a.re - e.re).abs() < 1e-9 && (a.im - e.im).abs() < 1e-9);
+    ///     }
+    ///     Ok(())
     /// }
     /// ```
     ///
     /// # Errors
     ///
-    /// Returns [`CollectionError::HeaderMismatch`] when the ranks disagree on
-    /// the operation, the family, the count, the plan descriptor or the run
-    /// options, [`CollectionError::Descriptor`] if descriptor agreement reports
-    /// a non-mismatch error, [`CollectionError::Empty`] for an empty collection,
-    /// [`CollectionError::CountMismatch`] for unequal source and destination
-    /// counts, and [`CollectionError::Member`] carrying the zero-based index and
-    /// the unchanged [`MpiFftError`] this rank returned. Unsupported run
-    /// options return `Member` with index 0 on every rank. If only peers reject
-    /// a member during preflight, this rank returns [`CollectionError::PeerPreflight`].
-    /// If this rank's single FFT call succeeds while a peer's fails, this rank
-    /// returns [`CollectionError::PeerExecution`]. Both variants carry the same
-    /// member index as the error. Preflight preserves all arrays and the
-    /// workspace. There is no rollback of earlier outputs after execution
-    /// starts. A member panic aborts the communicator. This call is collective.
+    /// Collectively returns [`CollectionError::HeaderMismatch`] (on header or
+    /// plan-descriptor disagreement), [`CollectionError::Empty`],
+    /// [`CollectionError::CountMismatch`], or zero-based
+    /// [`CollectionError::Member`] (unsupported run options report `index: 0`),
+    /// [`CollectionError::PeerPreflight`], and [`CollectionError::PeerExecution`].
+    /// Preflight preserves all arrays and `workspace`; post-preflight failures
+    /// do not roll back earlier members, and panics abort the communicator.
     pub fn forward_many_into(
         &self,
         sources: &[PencilArray<T, N, M>],
@@ -364,13 +286,11 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         self.execute_many_into(RunDirection::Forward, sources, destinations, workspace, run)
     }
 
-    /// Runs the inverse transform of every source into the matching
-    /// destination, sequentially, with one workspace.
+    /// Collectively runs `inverse_into` sequentially across `(sources, destinations)` with one `workspace`.
     ///
     /// # Errors
     ///
-    /// Returns the same variants as [`MpiFftPlan::forward_many_into`], with the
-    /// same indexed member behaviour. This call is collective.
+    /// Collectively returns [`MpiFftPlan::forward_many_into`]'s indexed error variants.
     pub fn inverse_many_into(
         &self,
         sources: &[PencilArray<T, N, M>],
@@ -381,21 +301,14 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         self.execute_many_into(RunDirection::Inverse, sources, destinations, workspace, run)
     }
 
-    /// Runs the forward transform of every carrier, sequentially, with one
-    /// workspace.
-    ///
-    /// Only same-type plans carry an in-place collection. Every carrier state,
-    /// the shared workspace and each carrier's layout are checked on every rank
-    /// before the first write.
+    /// Collectively runs `forward_in_place` sequentially across `arrays` (same-type plans only; preflights all carriers first).
     ///
     /// # Errors
     ///
-    /// Returns the variants of [`MpiFftPlan::forward_many_into`], and
-    /// [`MpiFftError::InvalidCarrierState`] through [`CollectionError::Member`]
-    /// for a carrier that holds the other endpoint layout or is already
-    /// poisoned. A carrier the collection reached and then failed stays
-    /// poisoned, exactly as a single in-place run leaves it. This call is
-    /// collective.
+    /// Collectively returns [`MpiFftPlan::forward_many_into`]'s variants (with
+    /// [`MpiFftError::InvalidCarrierState`] in [`CollectionError::Member`] for
+    /// wrong-layout or poisoned carriers; preflight rejection preserves all
+    /// carriers, while a member failing after execution begins stays poisoned).
     pub fn forward_many_in_place(
         &self,
         arrays: &mut [MpiFftInPlaceArray<T, N, M>],
@@ -405,13 +318,11 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         self.execute_many_in_place(RunDirection::Forward, arrays, workspace, run)
     }
 
-    /// Runs the inverse transform of every carrier, sequentially, with one
-    /// workspace.
+    /// Collectively runs `inverse_in_place` sequentially across `arrays`.
     ///
     /// # Errors
     ///
-    /// Returns the same variants as
-    /// [`MpiFftPlan::forward_many_in_place`]. This call is collective.
+    /// Collectively returns [`MpiFftPlan::forward_many_in_place`]'s variants.
     pub fn inverse_many_in_place(
         &self,
         arrays: &mut [MpiFftInPlaceArray<T, N, M>],

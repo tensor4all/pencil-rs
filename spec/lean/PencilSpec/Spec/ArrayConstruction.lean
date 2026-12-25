@@ -12,15 +12,9 @@ import Mathlib.Logic.Equiv.Basic
 import PencilSpec.Spec.Distribution
 import PencilSpec.Spec.Collectives
 
-/-!
-# Public array construction and topology contracts
-
-The validators in this module follow the public constructor order in
-`crates/pencil-array/src/axis.rs`, `decomposition.rs`, `topology.rs`, and
-`pencil.rs`. The checked-product and topology-query behavior follows
-`checked.rs`, `extra_shape.rs`, and `array_control_kernel.rs`. Native MPI calls
-and post-FFI communicator checks remain outside this pure specification.
--/
+/-! Public array construction and topology contracts. The validators in this module follow the
+public constructor order in `crates/pencil-array/src/axis.rs`, `decomposition.rs`,
+`topology.rs`, and `pencil.rs`. -/
 namespace PencilSpec.Spec.ArrayConstruction
 
 open PencilSpec.Spec.Distribution

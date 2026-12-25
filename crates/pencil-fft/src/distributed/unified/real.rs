@@ -777,20 +777,13 @@ impl_real_plan! {
     run_c2r,
     /// Collectively builds a distributed real-to-complex plan.
     ///
-    /// `input` is the canonical real input pencil. [`FftnOptions::axes`]
-    /// indexes the logical spatial axes as in [`MpiFftPlan::fftn`], and the
-    /// last listed axis is the real axis: with an empty list every spatial
-    /// axis is transformed and the real axis is `N - 1`. The output keeps the
-    /// global shape except on the real axis, whose extent becomes `n / 2 + 1`
-    /// for its real extent `n`. [`FftnOptions::shape`] must be `None`.
-    ///
-    /// The route localizes the real axis first and visits the other selected
-    /// axes in ascending order; [`MpiFftPlan::output_pencil`] is the
-    /// authoritative spectrum layout. [`FftNorm`] has the backend's meaning:
-    /// [`FftNorm::Backward`] leaves `forward_into` unnormalized and divides
-    /// `inverse_into` by the product of the selected real lengths,
-    /// [`FftNorm::Forward`] does the opposite, and [`FftNorm::Ortho`] applies
-    /// the reciprocal square root to both.
+    /// `input` is the canonical real pencil; [`FftnOptions::axes`] resolves as
+    /// in [`MpiFftPlan::fftn`] with the last listed axis (`N - 1` if empty) as
+    /// the real axis (localized first, reducing output extent `n -> n / 2 + 1`;
+    /// transverse axes follow in ascending order; `shape` must be `None`).
+    /// [`FftNorm::Backward`] divides `inverse_into` by the selected real-length
+    /// product, [`FftNorm::Forward`] divides `forward_into`, and
+    /// [`FftNorm::Ortho`] divides both by its square root.
     ///
     /// # Example
     ///
@@ -802,137 +795,84 @@ impl_real_plan! {
     /// fn main() -> Result<(), Box<dyn std::error::Error>> {
     ///     let universe = mpi::initialize().expect("MPI must not already be initialized");
     ///     let world = universe.world();
-    ///     let result = {
-    ///         let world_size = usize::try_from(world.size())?;
-    ///         let topology = MpiTopology::<1>::new(&world, [world_size])?;
-    ///         let input = Pencil::<2, 1>::new_default(topology, [4, 6 * world_size])?;
-    ///         let plan = MpiFftPlan::<f64, Complex<f64>, 2, 1>::rfftn(
-    ///             input,
-    ///             ExtraShape::scalar(),
-    ///             &FftnOptions::default(),
-    ///             DistributedLayout::default(),
-    ///         )?;
-    ///         // The last axis is the real axis, so the spectrum keeps n / 2 + 1 of it.
-    ///         assert_eq!(plan.output_pencil().global_shape(), &[4, 3 * world_size + 1]);
-    ///         let mut source = PencilArray::from_elem(
-    ///             plan.input_pencil().clone(),
-    ///             ExtraShape::scalar(),
-    ///             1.0,
-    ///         )?;
-    ///         for (index, value) in source.as_mut_slice().iter_mut().enumerate() {
-    ///             *value = index as f64;
-    ///         }
-    ///         let original = source.as_slice().to_vec();
-    ///         let mut spectrum = PencilArray::from_elem(
-    ///             plan.output_pencil().clone(),
-    ///             ExtraShape::scalar(),
-    ///             Complex::new(0.0, 0.0),
-    ///         )?;
-    ///         let mut workspace = plan.allocate_workspace()?;
-    ///         let run = MpiFftRunOptions::default();
-    ///         plan.forward_into(&source, &mut spectrum, &mut workspace, &run)?;
-    ///         let mut restored = PencilArray::from_elem(
-    ///             plan.input_pencil().clone(),
-    ///             ExtraShape::scalar(),
-    ///             0.0,
-    ///         )?;
-    ///         plan.inverse_into(&spectrum, &mut restored, &mut workspace, &run)?;
-    ///         for (actual, expected) in restored.as_slice().iter().zip(&original) {
-    ///             assert!((actual - expected).abs() < 1e-9);
-    ///         }
-    ///         Ok::<(), Box<dyn std::error::Error>>(())
-    ///     };
-    ///     result
+    ///     let ranks = usize::try_from(world.size())?;
+    ///     let topology = MpiTopology::<1>::new(&world, [ranks])?;
+    ///     let input = Pencil::<2, 1>::new_default(topology, [4, 6 * ranks])?;
+    ///     let extra = ExtraShape::scalar();
+    ///     let plan = MpiFftPlan::<f64, Complex<f64>, 2, 1>::rfftn(
+    ///         input, extra.clone(), &FftnOptions::default(), DistributedLayout::default(),
+    ///     )?;
+    ///     assert_eq!(plan.output_pencil().global_shape(), &[4, 3 * ranks + 1]);
+    ///     let mut src = PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), 1.0)?;
+    ///     for (i, v) in src.as_mut_slice().iter_mut().enumerate() { *v = i as f64; }
+    ///     let orig = src.as_slice().to_vec();
+    ///     let mut spec = PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), Complex::new(0.0, 0.0))?;
+    ///     let mut out = PencilArray::from_elem(plan.input_pencil().clone(), extra, 0.0)?;
+    ///     let (mut ws, run) = (plan.allocate_workspace()?, MpiFftRunOptions::default());
+    ///     plan.forward_into(&src, &mut spec, &mut ws, &run)?;
+    ///     plan.inverse_into(&spec, &mut out, &mut ws, &run)?;
+    ///     for (a, e) in out.as_slice().iter().zip(&orig) { assert!((a - e).abs() < 1e-9); }
+    ///     Ok(())
     /// }
     /// ```
     ///
     /// # Errors
     ///
-    /// Returns [`MpiFftError::Unsupported`] when `shape` is set,
-    /// [`MpiFftError::InvalidAxes`] or [`MpiFftError::DuplicateAxes`] for a
-    /// rejected axis list, and the shared [`FftError`] variants for a
-    /// descriptor mismatch, a rejected route or a failed local preparation.
-    /// This call is collective: every rejection is agreed and returned on every
-    /// rank.
+    /// Collectively returns [`MpiFftError::Unsupported`] when `shape` is set,
+    /// [`MpiFftError::InvalidAxes`] or [`MpiFftError::DuplicateAxes`] for bad
+    /// axes, [`MpiFftError::Backend`] on stage warm-up failure, and
+    /// [`FftError`] variants for descriptor, route, or preparation failures.
     rfftn,
-    /// Collectively builds a real-to-complex plan on the caller's own CPU
-    /// engine.
-    ///
-    /// The contract is [`MpiFftPlan::rfftn`]'s, with the local stages' engine
-    /// chosen by the caller. The engine is taken over, must be serial, and its
-    /// provider kind, FFTW planning mode and FFTW thread count are agreed
-    /// across ranks, exactly as for [`MpiFftPlan::fftn_with_engine`], which
-    /// documents the engine contract in full.
+    /// Collectively builds a real-to-complex plan taking a serial `engine`
+    /// under [`MpiFftPlan::fftn_with_engine`]'s ownership and agreement rules.
     ///
     /// # Errors
     ///
-    /// Returns the variants of [`MpiFftPlan::rfftn`], the [`MpiFftError`]
-    /// variant that carries this rank's provider load failure (available with
-    /// the `fftw` feature), and [`MpiFftError::Unsupported`] for a non-serial
-    /// engine or an FFT provider this build cannot identify. This call is
-    /// collective.
+    /// Collectively returns [`MpiFftPlan::rfftn`]'s errors, this rank's FFTW
+    /// load error (with `fftw`), or [`MpiFftError::Unsupported`] for non-serial
+    /// engines or unknown providers.
     rfftn_with_engine,
-    /// Allocates a zero-initialized workspace for this plan.
-    ///
-    /// The workspace holds the complex route layouts and transpose buffers,
-    /// real staging buffers if the input layout needs a transition before the
-    /// real transform, and the spectrum-check buffers of `inverse_into`.
+    /// Noncollectively allocates a zero-initialized workspace (complex route,
+    /// optional real staging, and C2R spectrum-check buffers).
     ///
     /// # Errors
     ///
-    /// Returns [`MpiFftError::Fft`] for a failed local layout registration or
-    /// vector allocation. This call is noncollective, so the caller that does
-    /// not handle the error must agree it with its peers before the next
-    /// collective call.
+    /// Returns [`MpiFftError::Fft`] on local layout/allocation failure (agree
+    /// unhandled errors across ranks before the next collective).
     allocate_workspace,
-    /// Runs the real-to-complex transform from `src` into `dst`.
+    /// Collectively runs the real-to-complex transform from `src` into `dst`.
     ///
     /// # Errors
     ///
-    /// Returns the same variants as the complex plan's `forward_into`, with
-    /// `dst` unspecified on every rank once a local stage or a transition
-    /// fails. This call is collective.
+    /// Collectively returns complex `forward_into`'s error variants (`dst` is
+    /// unspecified on stage or transition failure).
     forward_into,
-    /// Runs the complex-to-real transform from the spectrum `src` into `dst`.
+    /// Collectively runs the complex-to-real transform from `src` into `dst`.
     ///
-    /// After the transverse inverse stages, every extra batch's DC plane and,
-    /// for even real lengths, Nyquist plane must be finite. Each plane must
-    /// satisfy either the absolute imaginary bound or the relative L2 bound
-    /// across ranks. The backend ignores accepted endpoint imaginary parts.
-    /// The final bin is unconstrained for odd lengths greater than one.
-    /// At length one, it is the DC bin and is checked.
+    /// Checks each batch's DC plane (including `n == 1`) and even-length
+    /// Nyquist plane for finiteness and absolute/relative L2 imaginary bounds
+    /// after transverse inverse stages (odd `n > 1` leaves the last bin unconstrained).
     ///
     /// # Errors
     ///
-    /// Returns [`MpiFftError::InvalidSpectrum`] on every rank when a
-    /// constrained bin is rejected, before `dst` is written; `src` is never
-    /// modified and the workspace may have changed. Otherwise returns the same
-    /// variants as [`MpiFftPlan::forward_into`]. This call is collective.
+    /// Collectively returns [`MpiFftError::InvalidSpectrum`] before `dst` is
+    /// written (`src` unchanged; workspace may change), or [`MpiFftPlan::forward_into`]'s errors.
     inverse_into,
-    /// Runs the real-to-complex transform of every source into the matching
-    /// spectrum, sequentially, with one workspace.
+    /// Collectively runs `forward_into` sequentially across `(sources, destinations)`.
     ///
     /// # Errors
     ///
-    /// Returns the [`CollectionError`] variants of
-    /// [`MpiFftPlan::forward_many_into`] in the complex plan, with this plan's
-    /// own [`MpiFftError`] carried through [`CollectionError::Member`]. Every
-    /// member is preflighted on every rank before the first write, so a
-    /// rejecting member reports its index and leaves all arrays untouched. A
-    /// member that panics is fail-stop and aborts the communicator. This call is
-    /// collective.
+    /// Collectively returns [`CollectionError`] variants as in complex
+    /// [`MpiFftPlan::forward_many_into`] (preflight preserves all arrays;
+    /// panics abort the communicator).
     forward_many_into,
-    /// Runs the complex-to-real transform of every spectrum into the matching
-    /// real output, sequentially, with one workspace.
+    /// Collectively runs `inverse_into` sequentially across `(sources, destinations)`.
     ///
     /// # Errors
     ///
-    /// Returns the [`CollectionError`] variants of
-    /// [`MpiFftPlan::forward_many_into`], including
-    /// [`MpiFftError::InvalidSpectrum`] through [`CollectionError::Member`] for
-    /// a member whose constrained bins are rejected, which is agreed on every
-    /// rank before that member's real output is written. This call is
-    /// collective.
+    /// Collectively returns [`CollectionError`] variants as in
+    /// [`MpiFftPlan::forward_many_into`], reporting [`MpiFftError::InvalidSpectrum`]
+    /// via [`CollectionError::Member`] before writing that member's real output.
     inverse_many_into
 }
 
@@ -945,27 +885,15 @@ impl_real_plan! {
     run_r2c,
     /// Collectively builds a standalone distributed complex-to-real plan.
     ///
-    /// `input` is the canonical complex input pencil. [`FftnOptions::axes`]
-    /// indexes the logical spatial axes as in [`MpiFftPlan::fftn`], and the
-    /// last listed axis is the real axis (`N - 1` for an empty list).
-    /// [`FftnOptions::shape`] is required and gives the output length of every
-    /// listed axis in the listed order: each transverse length equals its
-    /// input extent, and the last one is the real length `n`, whose input
-    /// extent must be `n / 2 + 1`. Giving `n` separates the two real lengths
-    /// of one half-spectrum extent; no padding or cropping is supported.
-    ///
-    /// The route visits the transverse axes in descending order and expands
-    /// the real axis last; [`MpiFftPlan::output_pencil`] is the authoritative
-    /// real layout. `forward_into` is the complex-to-real direction, so
-    /// [`FftNorm::Backward`] divides it by the product of the selected real
-    /// lengths and leaves `inverse_into` unnormalized, [`FftNorm::Forward`]
-    /// does the opposite, and [`FftNorm::Ortho`] applies the reciprocal square
-    /// root to both.
+    /// `input` is the canonical complex pencil; [`FftnOptions::axes`] lists the
+    /// real axis last (`N - 1` if empty), and [`FftnOptions::shape`] is
+    /// required with matching transverse extents plus the final real length `n`
+    /// (`input` extent `n / 2 + 1`, no padding/cropping). Visits transverse
+    /// axes in descending order and expands the real axis last (`forward_into`
+    /// is C2R: [`FftNorm::Backward`] divides `forward_into`, `Forward` divides
+    /// `inverse_into`, `Ortho` divides both by the square root).
     ///
     /// # Example
-    ///
-    /// Under the default normalization a unit zero-frequency bin yields
-    /// `1 / (4 * 6 * world_size)` at every output point.
     ///
     /// ```
     /// use mpi::traits::*;
@@ -975,131 +903,82 @@ impl_real_plan! {
     /// fn main() -> Result<(), Box<dyn std::error::Error>> {
     ///     let universe = mpi::initialize().expect("MPI must not already be initialized");
     ///     let world = universe.world();
-    ///     let result = {
-    ///         let world_size = usize::try_from(world.size())?;
-    ///         let topology = MpiTopology::<1>::new(&world, [world_size])?;
-    ///         let input = Pencil::<2, 1>::new_default(topology, [6 * world_size, 3])?;
-    ///         // The real axis is listed last: axis 1, with n = 4 and 4 / 2 + 1 = 3 bins.
-    ///         let options = FftnOptions::default()
-    ///             .axes(vec![0, 1])
-    ///             .shape(Some(vec![6 * world_size, 4]));
-    ///         let plan = MpiFftPlan::<Complex<f64>, f64, 2, 1>::irfftn(
-    ///             input,
-    ///             ExtraShape::scalar(),
-    ///             &options,
-    ///             DistributedLayout::default(),
-    ///         )?;
-    ///         assert_eq!(plan.output_pencil().global_shape(), &[6 * world_size, 4]);
-    ///         let mut spectrum = PencilArray::from_elem(
-    ///             plan.input_pencil().clone(),
-    ///             ExtraShape::scalar(),
-    ///             Complex::new(0.0, 0.0),
-    ///         )?;
-    ///         if let Some(dc) = spectrum.get_global_mut(&[], [0, 0]) {
-    ///             *dc = Complex::new(1.0, 0.0);
-    ///         }
-    ///         let mut real = PencilArray::from_elem(
-    ///             plan.output_pencil().clone(),
-    ///             ExtraShape::scalar(),
-    ///             0.0,
-    ///         )?;
-    ///         let mut workspace = plan.allocate_workspace()?;
-    ///         plan.forward_into(&spectrum, &mut real, &mut workspace, &MpiFftRunOptions::default())?;
-    ///         let expected = 1.0 / (6 * world_size * 4) as f64;
-    ///         for value in real.as_slice() {
-    ///             assert!((value - expected).abs() < 1e-12);
-    ///         }
-    ///         Ok::<(), Box<dyn std::error::Error>>(())
-    ///     };
-    ///     result
+    ///     let ranks = usize::try_from(world.size())?;
+    ///     let topology = MpiTopology::<1>::new(&world, [ranks])?;
+    ///     let input = Pencil::<2, 1>::new_default(topology, [6 * ranks, 3])?;
+    ///     let opts = FftnOptions::default().axes(vec![0, 1]).shape(Some(vec![6 * ranks, 4]));
+    ///     let extra = ExtraShape::scalar();
+    ///     let plan = MpiFftPlan::<Complex<f64>, f64, 2, 1>::irfftn(
+    ///         input, extra.clone(), &opts, DistributedLayout::default(),
+    ///     )?;
+    ///     assert_eq!(plan.output_pencil().global_shape(), &[6 * ranks, 4]);
+    ///     let mut spec = PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), Complex::new(0.0, 0.0))?;
+    ///     if let Some(dc) = spec.get_global_mut(&[], [0, 0]) { *dc = Complex::new(1.0, 0.0); }
+    ///     let mut real = PencilArray::from_elem(plan.output_pencil().clone(), extra, 0.0)?;
+    ///     let mut ws = plan.allocate_workspace()?;
+    ///     plan.forward_into(&spec, &mut real, &mut ws, &MpiFftRunOptions::default())?;
+    ///     let expected = 1.0 / (6 * ranks * 4) as f64;
+    ///     for v in real.as_slice() { assert!((v - expected).abs() < 1e-12); }
+    ///     Ok(())
     /// }
     /// ```
     ///
     /// # Errors
     ///
-    /// Returns [`MpiFftError::InvalidShape`] when `shape` is missing, does not
-    /// hold one length per listed axis, or has a zero real length,
-    /// [`MpiFftError::Unsupported`] when it asks for padding or cropping,
-    /// [`MpiFftError::InvalidAxes`] or [`MpiFftError::DuplicateAxes`] for a
-    /// rejected axis list, and the shared [`FftError`] variants for a
-    /// descriptor mismatch (including ranks that pass different real lengths
-    /// for one half-spectrum extent), a rejected route or a failed local
-    /// preparation. This call is collective: every rejection is agreed and
-    /// returned on every rank.
+    /// Collectively returns [`MpiFftError::InvalidShape`] for missing,
+    /// wrong-length, or zero-real-length `shape`, [`MpiFftError::Unsupported`]
+    /// for padded/cropped shapes, [`MpiFftError::InvalidAxes`] or
+    /// [`MpiFftError::DuplicateAxes`] for bad axes, [`MpiFftError::Backend`]
+    /// on stage warm-up failure, and [`FftError`] variants for descriptor
+    /// (including real-length disagreement), route, or preparation failures.
     irfftn,
-    /// Collectively builds a standalone complex-to-real plan on the caller's
-    /// own CPU engine.
-    ///
-    /// The contract is [`MpiFftPlan::irfftn`]'s, with the local stages' engine
-    /// chosen by the caller. The engine is taken over, must be serial, and its
-    /// provider kind, FFTW planning mode and FFTW thread count are agreed
-    /// across ranks, exactly as for [`MpiFftPlan::fftn_with_engine`], which
-    /// documents the engine contract in full.
+    /// Collectively builds a standalone complex-to-real plan taking a serial
+    /// `engine` under [`MpiFftPlan::fftn_with_engine`]'s ownership and agreement rules.
     ///
     /// # Errors
     ///
-    /// Returns the variants of [`MpiFftPlan::irfftn`], the [`MpiFftError`]
-    /// variant that carries this rank's provider load failure (available with
-    /// the `fftw` feature), and [`MpiFftError::Unsupported`] for a non-serial
-    /// engine or an FFT provider this build cannot identify. This call is
-    /// collective.
+    /// Collectively returns [`MpiFftPlan::irfftn`]'s errors, this rank's FFTW
+    /// load error (with `fftw`), or [`MpiFftError::Unsupported`] for non-serial
+    /// engines or unknown providers.
     irfftn_with_engine,
-    /// Allocates a zero-initialized workspace for this plan.
-    ///
-    /// The workspace holds the complex route layouts, the transpose buffers
-    /// and the spectrum-check buffers of `forward_into`.
+    /// Noncollectively allocates a zero-initialized workspace (complex route,
+    /// transpose, and `forward_into` spectrum-check buffers).
     ///
     /// # Errors
     ///
-    /// Returns [`MpiFftError::Fft`] for a failed local layout registration or
-    /// vector allocation. This call is noncollective, so the caller that does
-    /// not handle the error must agree it with its peers before the next
-    /// collective call.
+    /// Returns [`MpiFftError::Fft`] on local layout/allocation failure (agree
+    /// unhandled errors across ranks before the next collective).
     allocate_workspace,
-    /// Runs the complex-to-real transform from `src` into `dst`.
-    ///
-    /// After the transverse inverse stages, every extra batch's DC plane and,
-    /// for even real lengths, Nyquist plane must be finite. Each plane must
-    /// satisfy either the absolute imaginary bound or the relative L2 bound
-    /// across ranks. The backend ignores accepted endpoint imaginary parts.
-    /// The final bin is unconstrained for odd lengths greater than one.
-    /// At length one, it is the DC bin and is checked.
+    /// Collectively runs the complex-to-real transform from `src` into `dst`,
+    /// checking DC (including `n == 1`) and even-length Nyquist planes after
+    /// transverse inverse stages.
     ///
     /// # Errors
     ///
-    /// Returns [`MpiFftError::InvalidSpectrum`] on every rank when a
-    /// constrained bin is rejected, before `dst` is written; `src` is never
-    /// modified and the workspace may have changed. Otherwise returns the same
-    /// variants as the complex plan's `forward_into`, with `dst` unspecified
-    /// on every rank once a local stage or a transition fails. This call is
-    /// collective.
+    /// Collectively returns [`MpiFftError::InvalidSpectrum`] before `dst` is
+    /// written (`src` unchanged; workspace may change), or complex
+    /// `forward_into`'s errors (`dst` unspecified on stage/transition failure).
     forward_into,
-    /// Runs the real-to-complex transform from the real `src` into `dst`.
+    /// Collectively runs the real-to-complex transform from `src` into `dst`.
     ///
     /// # Errors
     ///
-    /// Returns the same variants as [`MpiFftPlan::forward_into`] except
-    /// [`MpiFftError::InvalidSpectrum`], with `dst` unspecified on every rank
-    /// once a local stage or a transition fails. This call is collective.
+    /// Collectively returns [`MpiFftPlan::forward_into`]'s errors (excluding
+    /// [`MpiFftError::InvalidSpectrum`]; `dst` unspecified on stage or
+    /// transition failure).
     inverse_into,
-    /// Runs the complex-to-real transform of every spectrum into the matching
-    /// real output, sequentially, with one workspace.
+    /// Collectively runs `forward_into` sequentially across `(sources, destinations)`.
     ///
     /// # Errors
     ///
-    /// Returns the [`CollectionError`] variants of
-    /// [`MpiFftPlan::forward_many_into`] in the complex plan, including
-    /// [`MpiFftError::InvalidSpectrum`] through [`CollectionError::Member`] for a
-    /// member whose constrained bins are rejected, which is agreed on every rank
-    /// before that member's real output is written. This call is collective.
+    /// Collectively returns [`CollectionError`] variants as in complex
+    /// [`MpiFftPlan::forward_many_into`], reporting [`MpiFftError::InvalidSpectrum`]
+    /// via [`CollectionError::Member`] before writing that member's real output.
     forward_many_into,
-    /// Runs the real-to-complex transform of every source into the matching
-    /// spectrum, sequentially, with one workspace.
+    /// Collectively runs `inverse_into` sequentially across `(sources, destinations)`.
     ///
     /// # Errors
     ///
-    /// Returns the [`CollectionError`] variants of
-    /// [`MpiFftPlan::forward_many_into`], with this plan's own [`MpiFftError`]
-    /// carried through [`CollectionError::Member`]. This call is collective.
+    /// Collectively returns [`CollectionError`] variants as in [`MpiFftPlan::forward_many_into`].
     inverse_many_into
 }

@@ -6,40 +6,9 @@ import PencilSpec.Algorithm.Transpose
 import PencilSpec.Algorithm.TransposeBuffer
 import PencilSpec.Spec.Distribution
 
-/-!
-# Value-level transpose correctness: the distributed transpose
-
-Formalizes, independently of the Rust implementation, the distributed transpose
-of `crates/pencil-array/src/transpose.rs`, and proves end-to-end value
-preservation across ranks.
-
-- A `Pencil` is a rank distribution: the global shape, the process grid along
-  the topology axes, the injective assignment of spatial axes to topology axes
-  (`Pencil::decomposition`), and the local axis permutation. `Pencil.box` is
-  `local_ranges_for` built from the floor rule of `partition_range`:
-  `[partStart, partEnd)` on the decomposed axes and the whole global extent on
-  the others. `Pencil.owner_existsUnique` says a global coordinate has exactly
-  one owning topology coordinate.
-- `Region` is the `[Range<usize>; N]` of one transfer region; `Region.inter` is
-  `intersect_ranges`.
-- Theorem 2 (`sendRegion_eq_recvRegion`): the region rank `c` sends to peer `k`
-  is the same rectangle that rank `c[t := k]` receives from peer `c t`, so both
-  sides agree on every payload index.
-- Theorem 3 (`recvRegion_existsUnique`, the segment lemmas): the receive regions
-  partition the destination box, so `unpack_destination` writes every
-  destination coordinate exactly once, and the peer segments of both directions
-  are pairwise disjoint inside their workspace.
-
-`TransposeExchange.lean` carries theorem 4 on these regions: the flat send and
-receive buffers, the exchange copy that connects them, and the `skip_self`
-direct copy.
-
-Pack and unpack are specified here by which storage value each payload slot
-holds. `RegionWalk.lean` proves that the modeled region-walk loops produce the
-read and write indices of that specification.
-
-This module knows nothing about any Rust crate, MPI, or FFT backend.
--/
+/-! Value-level transpose correctness: the distributed transpose. Formalizes, independently of the
+Rust implementation, the distributed transpose of `crates/pencil-array/src/transpose.rs`, and
+proves end-to-end value preservation across ranks. -/
 
 namespace PencilSpec.Algorithm.TransposeDistributed
 
@@ -69,8 +38,8 @@ def size (r : Region N) : ℕ := ∏ a, r.ext a
 /-- The coordinates of the region. -/
 def toSet (r : Region N) : Set (Fin N → ℕ) := {g | ∀ a, r.lo a ≤ g a ∧ g a < r.hi a}
 
-/-- `intersect_ranges`: the per-axis intersection. Rust normalizes an empty
-intersection to `start..start`; both forms denote the empty set. -/
+/-- `intersect_ranges`: the per-axis intersection. Rust normalizes an empty intersection to
+`start..start`; both forms denote the empty set. -/
 def inter (r₁ r₂ : Region N) : Region N where
   lo a := max (r₁.lo a) (r₂.lo a)
   hi a := min (r₁.hi a) (r₂.hi a)
@@ -81,11 +50,8 @@ def layout (r : Region N) (perm : Equiv.Perm (Fin N)) : Layout N where
   hi := r.hi
   perm := perm
 
-/-- The logical-order reference payload slot of a coordinate inside the region
-(column-major with axis `0` fastest). Production wire buffers may permute the
-axis order by an agreed wire permutation `w`, bridged in
-`RegionWalk.permuted_pack_unpack_exchange_loop` and
-`RegionWalk.permuted_packed_self_loop`. -/
+/-- The logical-order reference payload slot of a coordinate inside the region (column-major with
+axis `0` fastest). -/
 def payload (r : Region N) (g : Fin N → ℕ) : ℕ := finColMajor r.ext (fun a => g a - r.lo a)
 
 /-- The coordinate a payload slot decodes to, inside the region's box. -/
@@ -146,8 +112,8 @@ theorem payload_exists (r : Region N) (hd : ∀ a, 0 < r.ext a) (s : ℕ) (hs : 
     ∃ g, g ∈ r.toSet ∧ r.payload g = s :=
   ⟨r.payloadCoord s, payloadCoord_mem r hd s hs, payload_payloadCoord r hd s hs⟩
 
-/-- Decoding the payload slot of an in-box coordinate returns that coordinate, which is
-the coherence `pack -> exchange -> unpack` relies on. -/
+/-- Decoding the payload slot of an in-box coordinate returns that coordinate, which is the
+coherence `pack -> exchange -> unpack` relies on. -/
 theorem payloadCoord_payload (r : Region N) (g : Fin N → ℕ) (hg : g ∈ r.toSet) :
     r.payloadCoord (r.payload g) = g := by
   have hb : ∀ a, g a - r.lo a < r.ext a := by
@@ -179,8 +145,8 @@ end Region
 
 /-! ## A pencil built from a decomposition -/
 
-/-- A rank distribution, that is a `Pencil`: the global index extents, the process grid
-along every topology axis, the injective assignment of spatial axes to topology axes
+/-- A rank distribution, that is a `Pencil`: the global index extents, the process grid along
+every topology axis, the injective assignment of spatial axes to topology axes
 (`Pencil::decomposition`), and the local axis permutation (`AxisPermutation`). -/
 structure Pencil (N M : ℕ) where
   /-- Extent of the global index space on each spatial axis. -/
@@ -201,14 +167,13 @@ variable {N M : ℕ}
 /-- A topology coordinate inside the process grid. -/
 def Valid (P : Pencil N M) (c : Fin M → ℕ) : Prop := ∀ t, c t < P.parts t
 
-/-- How many parts a spatial axis is split into: `parts t` for the topology axis that
-decomposes it, `1` for an axis no topology axis decomposes. This is the `parts` that
-`local_ranges_for` hands to `partition_range`, with the undecomposed axis left whole. -/
+/-- How many parts a spatial axis is split into: `parts t` for the topology axis that decomposes
+it, `1` for an axis no topology axis decomposes. -/
 def axisParts (P : Pencil N M) (a : Fin N) : ℕ :=
   ∏ t, if P.dec t = a then P.parts t else 1
 
-/-- The process coordinate along a spatial axis: `c t` for the topology axis that
-decomposes it, `0` otherwise. -/
+/-- The process coordinate along a spatial axis: `c t` for the topology axis that decomposes it,
+`0` otherwise. -/
 def axisCoord (P : Pencil N M) (c : Fin M → ℕ) (a : Fin N) : ℕ :=
   ∑ t, if P.dec t = a then c t else 0
 
@@ -284,9 +249,9 @@ theorem box_hi_of_notMem (P : Pencil N M) (c : Fin M → ℕ) (a : Fin N)
   simp only [box, axisParts_of_notMem P a h, axisCoord_of_notMem P c a h, partEnd,
     Nat.zero_add, Nat.mul_one, Nat.div_one]
 
-/-- **Ownership.** Every in-bounds global coordinate belongs to the box of exactly one
-topology coordinate, the same unique-owner rule as `partition_unique_owner` applied to
-each decomposed axis. -/
+/-- **Ownership.** Every in-bounds global coordinate belongs to the box of exactly one topology
+coordinate, the same unique-owner rule as `partition_unique_owner` applied to each decomposed
+axis. -/
 theorem owns_existsUnique (P : Pencil N M) (g : Fin N → ℕ)
     (hg : ∀ a, g a < P.globalShape a) : ∃! c, P.Owns g c := by
   have hex : ∀ t, ∃ c : ℕ, c < P.parts t ∧
@@ -333,9 +298,9 @@ end Pencil
 
 /-! ## The changed decomposition axis -/
 
-/-- The one-axis decomposition change that `validate_plan_layout` accepts: the same global
-shape and process grid, the same decomposed spatial axis on every topology axis except
-`t`, and a different spatial axis at `t`. -/
+/-- The one-axis decomposition change that `validate_plan_layout` accepts: the same global shape
+and process grid, the same decomposed spatial axis on every topology axis except `t`, and a
+different spatial axis at `t`. -/
 structure DecompChange {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) : Prop where
   /-- `Pencil::global_shape` agreement. -/
   shape : PS.globalShape = PD.globalShape
@@ -350,8 +315,8 @@ namespace DecompChange
 
 variable {N M : ℕ} {PS PD : Pencil N M} {t : Fin M}
 
-/-- The source axis of the changed topology axis is not decomposed in the destination, so
-the destination box spans its whole global extent. -/
+/-- The source axis of the changed topology axis is not decomposed in the destination, so the
+destination box spans its whole global extent. -/
 theorem dec_source_notMem (h : DecompChange PS PD t) : ∀ t', PD.dec t' ≠ PS.dec t := by
   intro t'
   rcases eq_or_ne t' t with rfl | hne
@@ -374,8 +339,7 @@ theorem axisParts_congr (h : DecompChange PS PD t) {a : Fin N} (haS : PS.dec t �
   · simp [haS, haD]
   · rw [h.off t' hne, h.parts]
 
-/-- The process coordinate along a spatial axis is the same in both pencils off the changed
-axis. -/
+/-- The process coordinate along a spatial axis is the same in both pencils off the changed axis. -/
 theorem axisCoord_congr (h : DecompChange PS PD t) {a : Fin N} (haS : PS.dec t ≠ a)
     (haD : PD.dec t ≠ a) (c : Fin M → ℕ) : PS.axisCoord c a = PD.axisCoord c a := by
   unfold Pencil.axisCoord
@@ -389,20 +353,19 @@ end DecompChange
 /-! ## Theorem 2: send and receive regions agree -/
 
 /-- `build_peer_metadata`'s send region of topology coordinate `c`: this rank's source box
-intersected with the destination box of the peer at coordinate `k` along the changed
-topology axis. -/
+intersected with the destination box of the peer at coordinate `k` along the changed topology
+axis. -/
 def sendRegion {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (k : ℕ) : Region N :=
   (PS.box c).inter (PD.box (Function.update c t k))
 
-/-- `build_peer_metadata`'s receive region of topology coordinate `c`: the source box of
-the peer at coordinate `j` intersected with this rank's destination box. -/
+/-- `build_peer_metadata`'s receive region of topology coordinate `c`: the source box of the peer
+at coordinate `j` intersected with this rank's destination box. -/
 def recvRegion {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (j : ℕ) : Region N :=
   (PS.box (Function.update c t j)).inter (PD.box c)
 
-/-- **Theorem 2: the two sides of the exchange agree.** The region rank `c` sends to peer
-`k` is the identical rectangle that rank `c[t := k]` receives from peer `c t`, so both
-sides decode every payload slot to the same global coordinate and the exchange needs no
-repack. Empty regions are included: `length < parts` makes them empty on both sides. -/
+/-- **Theorem 2: the two sides of the exchange agree.** The region rank `c` sends to peer `k` is
+the identical rectangle that rank `c[t := k]` receives from peer `c t`, so both sides decode
+every payload slot to the same global coordinate and the exchange needs no repack. -/
 theorem sendRegion_eq_recvRegion {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
     (c : Fin M → ℕ) (k : ℕ) :
     sendRegion PS PD t c k = recvRegion PS PD t (Function.update c t k) (c t) := by
@@ -431,7 +394,6 @@ theorem box_update_hi_of_ne {N M : ℕ} (P : Pencil N M) (c : Fin M → ℕ) {t 
     (P.box (Function.update c t j)).hi a = (P.box c).hi a := by
   simp only [Pencil.box, Pencil.axisCoord_update_of_ne P c j h]
 
-
 /-! ## Theorem 3: disjointness and exactly-once writes -/
 
 /-- A receive region lies inside the destination box. -/
@@ -439,9 +401,8 @@ theorem recvRegion_subset {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin 
     (recvRegion PS PD t c j).toSet ⊆ (PD.box c).toSet :=
   fun _ hg => ((Region.mem_inter_iff _ _ _).mp hg).2
 
-/-- **Theorem 3, disjointness.** The receive regions of rank `c` partition its destination
-box: every coordinate of the box lies in exactly one of them. With `Region.payload_injOn`
-this is the exactly-once write claim for `unpack_destination`. -/
+/-- **Theorem 3, disjointness.** The receive regions of rank `c` partition its destination box:
+every coordinate of the box lies in exactly one of them. -/
 theorem recvRegion_existsUnique {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
     (h : DecompChange PS PD t) (c : Fin M → ℕ) (hc : PD.Valid c) (g : Fin N → ℕ) :
     g ∈ (PD.box c).toSet ↔ ∃! j : Fin (PS.parts t), g ∈ (recvRegion PS PD t c j).toSet := by
@@ -487,15 +448,14 @@ theorem recvRegion_existsUnique {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
   · rintro ⟨j, hj, -⟩
     exact recvRegion_subset PS PD t c j hj
 
-
-/-- The destination storage slot of a coordinate, as `unpack_destination` computes it:
-the trailing `extra` block plus the local storage offset. -/
+/-- The destination storage slot of a coordinate, as `unpack_destination` computes it: the
+trailing `extra` block plus the local storage offset. -/
 def dstSlot {N M : ℕ} (PD : Pencil N M) (c : Fin M → ℕ) (e : ℕ) (g : Fin N → ℕ) : ℕ :=
   e * (PD.layout c).localLen + (PD.layout c).off g
 
-/-- **Theorem 3, exactly-once writes.** For a destination slot inside the written range, the
-peer, the trailing index and the coordinate that write it are unique: `unpack_destination`
-writes every destination storage slot of rank `c` exactly once across its peers. -/
+/-- **Theorem 3, exactly-once writes.** For a destination slot inside the written range, the peer,
+the trailing index and the coordinate that write it are unique: `unpack_destination` writes
+every destination storage slot of rank `c` exactly once across its peers. -/
 theorem unpack_write_unique {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
     (h : DecompChange PS PD t) (c : Fin M → ℕ) (hc : PD.Valid c) (extra : ℕ) {i : ℕ}
     (hi : i < (PD.layout c).localLen * extra) :
@@ -544,18 +504,18 @@ def sendSize {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) : 
 def recvSize {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) : ℕ → ℕ :=
   fun j => (recvRegion PS PD t c j).size
 
-/-- `build_peer_metadata`'s `send_spatial_displacement`: the prefix sum of the send region
-sizes in peer-coordinate order. -/
+/-- `build_peer_metadata`'s `send_spatial_displacement`: the prefix sum of the send region sizes
+in peer-coordinate order. -/
 def sendDisp {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (k : ℕ) : ℕ :=
   PeerSlot.disp (sendSize PS PD t c) k
 
-/-- `receive_spatial_displacement`: the prefix sum of the receive region sizes in
-peer-coordinate order. -/
+/-- `receive_spatial_displacement`: the prefix sum of the receive region sizes in peer-coordinate
+order. -/
 def recvDisp {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (k : ℕ) : ℕ :=
   PeerSlot.disp (recvSize PS PD t c) k
 
-/-- The workspace length `pack_source_regions` fills, that is
-`workspace_requirements_for_peers`'s `send_len`. -/
+/-- The workspace length `pack_source_regions` fills, that is `workspace_requirements_for_peers`'s
+`send_len`. -/
 def sendLen {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (extra : ℕ) : ℕ :=
   PeerSlot.len (PS.parts t) extra (sendSize PS PD t c)
 
@@ -563,23 +523,20 @@ def sendLen {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (ex
 def recvLen {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (extra : ℕ) : ℕ :=
   PeerSlot.len (PS.parts t) extra (recvSize PS PD t c)
 
-/-- The send-buffer index of the first element of peer `k`'s block for trailing index `e`:
-`send displacement k * extra + e * spatial_len k`, as `transfer_region_regions` computes it
-from `build_peer_metadata`'s metadata. It is spelled on the named displacement, not on the
-shared `PeerSlot` formula, so a wrong displacement breaks the proofs that use it. -/
+/-- The send-buffer index of the first element of peer `k`'s block for trailing index `e`: `send
+displacement k * extra + e * spatial_len k`, as `transfer_region_regions` computes it from
+`build_peer_metadata`'s metadata. -/
 def sendSegStart {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (extra : ℕ)
     (k e : ℕ) : ℕ :=
   sendDisp PS PD t c k * extra + e * sendSize PS PD t c k
 
-/-- The receive-buffer index of the first element of peer `k`'s block for trailing index
-`e`, the same formula on `receive_spatial_displacement`, which is what
-`unpack_destination` reads. -/
+/-- The receive-buffer index of the first element of peer `k`'s block for trailing index `e`, the
+same formula on `receive_spatial_displacement`, which is what `unpack_destination` reads. -/
 def recvSegStart {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (extra : ℕ)
     (k e : ℕ) : ℕ :=
   recvDisp PS PD t c k * extra + e * recvSize PS PD t c k
 
-/-- The named send displacement and the shared `PeerSlot` formula give the same segment
-start. -/
+/-- The named send displacement and the shared `PeerSlot` formula give the same segment start. -/
 theorem sendSegStart_eq_start {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
     (extra k e : ℕ) :
     sendSegStart PS PD t c extra k e = PeerSlot.start extra (sendSize PS PD t c) k e := rfl
@@ -599,17 +556,16 @@ private lemma seg_lt_len {size : ℕ → ℕ} {parts extra j e : ℕ} (hj : j < 
   simpa only [PeerSlot.start_zero] using
     PeerSlot.start_add_size_le_start (size := size) he (k' := parts) (e' := 0) (Nat.succ_le_of_lt hj)
 
-/-- **Theorem 3, buffer disjointness.** A peer's block ends before the next peer's block
-starts: with `e < extra` the whole block `[disp k * extra, (disp k + size k) * extra)` lies
-below `disp k' * extra` for every later peer `k'`. So the peer segments are pairwise
-disjoint. -/
+/-- **Theorem 3, buffer disjointness.** A peer's block ends before the next peer's block starts:
+with `e < extra` the whole block `[disp k * extra, (disp k + size k) * extra)` lies below
+`disp k' * extra` for every later peer `k'`. -/
 theorem sendSeg_disjoint {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
     (extra : ℕ) {j j' : ℕ} (hjj' : j < j') (e : ℕ) (he : e < extra) (e' : ℕ) :
     sendSegStart PS PD t c extra j e + (sendRegion PS PD t c j).size ≤
       sendSegStart PS PD t c extra j' e' := seg_disjoint hjj' he
 
-/-- **Theorem 3, receive-side disjointness.** The same claim for the receive segments of a
-rank, whose displacements count the receive regions instead. -/
+/-- **Theorem 3, receive-side disjointness.** The same claim for the receive segments of a rank,
+whose displacements count the receive regions instead. -/
 theorem recvSeg_disjoint {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
     (extra : ℕ) {j j' : ℕ} (hjj' : j < j') (e : ℕ) (he : e < extra) (e' : ℕ) :
     recvSegStart PS PD t c extra j e + (recvRegion PS PD t c j).size ≤
@@ -629,8 +585,8 @@ theorem recvSeg_lt_recvLen {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin
 
 /-! ## The sender of a receive slot -/
 
-/-- The sender's send region for the peer that sends to rank `c` on `j` is the receiver's
-receive region. -/
+/-- The sender's send region for the peer that sends to rank `c` on `j` is the receiver's receive
+region. -/
 theorem sendRegion_of_recv {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
     (j : ℕ) :
     sendRegion PS PD t (Function.update c t j) (c t) = recvRegion PS PD t c j := by
@@ -653,8 +609,8 @@ theorem unpackWriter_spec {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
         (unpackWriter PS PD t h c hc extra i hi).2.2 :=
   (Classical.choose_spec (unpack_write_unique PS PD t h c hc extra hi)).1
 
-/-- The destination slot bound that the unpack needs, discharged from the
-`extra` index bound and the box: `unpack_destination` never leaves the written range. -/
+/-- The destination slot bound that the unpack needs, discharged from the `extra` index bound and
+the box: `unpack_destination` never leaves the written range. -/
 theorem dstSlot_lt {N M : ℕ} (PD : Pencil N M) (c : Fin M → ℕ) {g : Fin N → ℕ}
     (hg : g ∈ (PD.box c).toSet) {e extra : ℕ} (he : e < extra) :
     dstSlot PD c e g < (PD.layout c).localLen * extra := by
@@ -662,8 +618,8 @@ theorem dstSlot_lt {N M : ℕ} (PD : Pencil N M) (c : Fin M → ℕ) {g : Fin N 
   have := Nat.mul_le_mul_right (PD.layout c).localLen (Nat.succ_le_of_lt he)
   unfold dstSlot; rw [Nat.succ_mul, Nat.mul_comm extra] at this; omega
 
-/-- The receive region that holds `g` names the source's owner on the changed axis: the
-sender of the exchange is the rank that owns `g` in the source. -/
+/-- The receive region that holds `g` names the source's owner on the changed axis: the sender of
+the exchange is the rank that owns `g` in the source. -/
 theorem recvRegion_peer_eq_owner {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
     (h : DecompChange PS PD t) {g : Fin N → ℕ} (hg : ∀ a, g a < PS.globalShape a)
     {cS cD : Fin M → ℕ} (hS : PS.Owns g cS) (hD : PD.Owns g cD) {j : Fin (PS.parts t)}
@@ -695,8 +651,8 @@ theorem owner_eq_update {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (h : Decomp
 
 /-! ## Refinement to `PencilSpec.Spec.Distribution` -/
 
-/-- View a floor-rule `Pencil` as an instance of the abstract
-`Spec.Distribution.PencilDist` contract. -/
+/-- View a floor-rule `Pencil` as an instance of the abstract `Spec.Distribution.PencilDist`
+contract. -/
 def Pencil.toPencilDist {N M : ℕ} (P : Pencil N M) :
     PencilSpec.Spec.Distribution.PencilDist N M where
   globalShape := P.globalShape

@@ -6,8 +6,8 @@ import PencilSpec.Spec.Fft
 import PencilSpec.Spec.R2cNd
 import PencilSpec.Spec.FftApi
 
-/-! Exact transforms, distributed value preservation and the observable state of
-single and collection calls. API direction refers to the plan's endpoints. -/
+/-! Exact transforms, distributed value preservation and the observable state of single and
+collection calls. -/
 namespace PencilSpec.Spec.DistributedFft
 
 open PencilSpec.Spec.Distribution PencilSpec.Spec.Fft PencilSpec.Spec.FftApi
@@ -124,8 +124,8 @@ noncomputable def transverseInverse (p : Plan N) (x : Field N) : Field N :=
 noncomputable def c2rNd (p : Plan N) (a : Fin N) (x : Field N) (g : Coord N) : ℝ :=
   c2r (p.full a) (fun k => transverseInverse p x (Function.update g a k)) (g a)
 
-/-- Real endpoints are embedded in ℂ. Real-to-real kernels also act on the
-imaginary part of a complex input. The DHT coefficient is `cos + sin`. -/
+/-- Real endpoints are embedded in ℂ. Real-to-real kernels also act on the imaginary part of a
+complex input. The DHT coefficient is `cos + sin`. -/
 noncomputable def globalTransform (p : Plan N) (d : ApiDir) (x : Field N) (g : Coord N) : ℂ :=
   let direction := p.transform.direction d
   (p.scale d : ℂ) * match p.transform with
@@ -141,15 +141,12 @@ noncomputable def globalTransform (p : Plan N) (d : ApiDir) (x : Field N) (g : C
 
 /-! ## Requests and legal distributed routes -/
 
-/-- Rust's preflight errors read as follows. In a run, `unsupported` is
-`MpiFftError::Unsupported` from `run.validate`; at plan construction it is also an
-unsupported request such as an R2R shape (`r2rError`). The Spec's static in-place gate has
-no Rust error because such a call does not typecheck. `workspaceMismatch` is
-`FftError::WorkspaceMismatch` from the owner check or a missing intermediate.
-`invalidCarrierState` is `MpiFftError::InvalidCarrierState`; `.active dir` means the carrier
-state and its active layout are both the `dir` endpoint. `otherPreflight` covers
-`PreparationFailed`, `CollectiveDescriptorMismatch`, a peer's `CollectivePreconditionFailed`,
-the layout, extra-shape and buffer-length errors, and array errors. -/
+/-- Rust preflight error mapping: `unsupported` is `MpiFftError::Unsupported` (`run.validate` or
+plan `r2rError`), static in-place gates fail at Rust typecheck, `workspaceMismatch` is
+`FftError::WorkspaceMismatch`, `invalidCarrierState` is `MpiFftError::InvalidCarrierState`
+(`.active dir` matches state and active layout), and `otherPreflight` covers `PreparationFailed`,
+`CollectiveDescriptorMismatch`, peer `CollectivePreconditionFailed`, layout/extra/buffer-length,
+and array errors. -/
 inductive Error where
   | invalidDimensions | zeroGlobalExtent | invalidInputLayout | invalidAxes | invalidShape
   | invalidKinds | unsupported | workspaceMismatch | invalidCarrierState | invalidSpectrum
@@ -159,8 +156,8 @@ inductive Error where
 def Canonical (input : Layout N M) : Prop :=
   input.perm = Equiv.refl _ ∧ ∀ t, (input.dist.decomp t).val = N - M + t.val
 
-/-- Classify shape errors after axis resolution. A valid explicit shape for a
-standalone C2R plan must restore the real length in the last position. -/
+/-- Classify shape errors after axis resolution. A valid explicit shape for a standalone C2R plan
+must restore the real length in the last position. -/
 def c2rShapeError (input : Coord N) (axes : List (Fin N)) (request : Option (List ℕ)) :
     Option Error :=
   match request, axes.getLast? with
@@ -188,8 +185,8 @@ def ValidPlan (p : Plan N) (input : Layout N M) : Prop :=
   0 < M ∧ M < N ∧ (∀ t, 0 < input.dist.grid t) ∧ Canonical input ∧
   input.dist.globalShape = p.endpoint .forward ∧ ValidTransform p
 
-/-- A stage transforms one full local line. A route can change distribution
-between stages, but cannot split the axis currently being transformed. -/
+/-- A stage transforms one full local line. A route can change distribution between stages, but
+cannot split the axis currently being transformed. -/
 structure Stage (N M : ℕ) where
   axis : Fin N
   layout : Layout N M
@@ -213,8 +210,8 @@ def ValidRoute (p : Plan N) (input output : Layout N M) (stages : List (Stage N 
   ∃ last, stages.getLast? = some last ∧ last.layout.dist.decomp = output.dist.decomp ∧
     last.layout.perm = output.perm
 
-/-- A local slot exists only for an owned point. `extra` stays identical at
-both endpoints, independent of the number of redistribution stages. -/
+/-- A local slot exists only for an owned point. `extra` stays identical at both endpoints,
+independent of the number of redistribution stages. -/
 structure Storage (P : PencilDist N M) (extra : List ℕ) where
   len : (Fin M → ℕ) → ℕ
   layout : ∀ c, LocalStorageLayout (Point P c extra) (len c) extra.prod
@@ -225,8 +222,8 @@ def Represents {P : PencilDist N M} {extra : List ℕ} (data : Storage P extra)
   ∀ c (i : Point P c extra), data.buf c ((data.layout c).slot i) =
     global (extraEquiv extra ⟨i.val.2, i.property.2⟩) i.val.1
 
-/-- Every logical field can be placed in a fixed choice of legal slot maps,
-including on empty ranks. No particular storage order is needed here. -/
+/-- Every logical field can be placed in a fixed choice of legal slot maps, including on empty
+ranks. No particular storage order is needed here. -/
 theorem storage_exists (P : PencilDist N M) (extra : List ℕ) (x : Fin extra.prod → Field N) :
     ∃ data : Storage P extra, Represents data x := by
   classical
@@ -315,15 +312,15 @@ def overlapUnsupported (inPlace overlap : Bool) (method : Method) : Bool :=
 def OverlapContract (inPlace overlap : Bool) (method : Method) (error : Option Error) : Prop :=
   error = if overlapUnsupported inPlace overlap method then some .unsupported else none
 
-/-- Rank-local observations, not a reduction. Successful runs with or without
-instrumentation and overlap have the same required values. -/
+/-- Rank-local observations, not a reduction. Successful runs with or without instrumentation and
+overlap have the same required values. -/
 def TimingContract (timing success : Bool) (localTimes : Fin n → ℕ)
     (report : Fin n → Option ℕ) (actual expected : α) : Prop :=
   (success = true → actual = expected) ∧
   ∀ r, report r = if timing && success then some (localTimes r) else none
 
-/-- Exact finite statistics of one endpoint plane. `finite` records the
-runtime checks on components, tolerances and reduction results separately. -/
+/-- Exact finite statistics of one endpoint plane. `finite` records the runtime checks on
+components, tolerances and reduction results separately. -/
 structure Plane where
   finite : Bool
   maxIm : ℝ
@@ -336,8 +333,8 @@ def SpectrumAccepted (realLen batches : ℕ) (absTol relTol : ℝ)
     let stats := planes b k
     stats.finite = true ∧ SpectrumPlaneAccepted absTol relTol stats.maxIm stats.normRe stats.normIm
 
-/-- Logical values on the complex side of the boundary, after the normalized
-transverse inverse stages but before the real-axis projection. -/
+/-- Logical values on the complex side of the boundary, after the normalized transverse inverse
+stages but before the real-axis projection. -/
 noncomputable def boundaryValues (p : Plan N) (norm : FftNorm) (x : Field N) (g : Coord N) : ℂ :=
   ↑(norm.backwardScale (p.axes.dropLast.map p.full).prod) * transverseInverse p x g
 
@@ -376,13 +373,8 @@ structure Run where
 def OwnershipContract (run : Run) (x : Member α) (ws : Workspace) : Prop :=
   ws.owner = run.plan ∧ (run.inPlace = true → x.carrierOwner = run.plan)
 
-/-- The same-type carrier stores its current payload in `dst`; `src` is an
-immutable out-of-place input. Plan identity is fixed by the run parameter.
-`descriptorReady = false` is any failure of `begin_run`'s execution descriptor
-agreement (`agree_execution_descriptor_and_preflight`: a plan-header or
-chunked complemented-MAX descriptor-word mismatch). It is agreed, so every
-rank reports `otherPreflight` before the run options and the resource checks.
-In-place execution of other plans does not typecheck, so that gate comes first. -/
+/-- The same-type carrier stores its current payload in `dst`; `src` is an immutable out-of-place
+input. -/
 def resourceError (run : Run) (sameType : Bool) (x : Member α) (ws : Workspace)
     (structural : Option Error := none) (descriptorReady : Bool := true) : Option Error := by
   letI : Decidable (OwnershipContract run x ws) := by unfold OwnershipContract; infer_instance
@@ -411,11 +403,8 @@ inductive StandaloneOutcome (n : ℕ) where
 def Completed (run : Run) (before : Member α) (expected : α) : Member α :=
   { before with dst := expected, carrier := if run.inPlace then .active run.dir.flip else before.carrier }
 
-/-- A failed descriptor agreement may preempt every resource check except the
-static in-place gate (`resource_structural_subsumed` covers a structural error).
-Ordinary stage failure permits partial output. Only an overlap panic
-invalidates the workspace. `ipPanic` describes the local unwind only, not an
-MPI return or any promise of progress. -/
+/-- A failed descriptor agreement may preempt every resource check except the static in-place gate
+(`resource_structural_subsumed` covers a structural error). -/
 def RunContract (run : Run) (kind : Execution) (expected : α) (outcome : RunOutcome)
     (x y : Member α) (ws next : Workspace) : Prop :=
   let err := resourceError run (kind == .sameType) x ws
@@ -435,9 +424,7 @@ def RunContract (run : Run) (kind : Execution) (expected : α) (outcome : RunOut
       | .ipPanic => run.inPlace = true ∧ y.carrier = .poisoned
       | .preflightErr _ => False
 
-/-- The agreed standalone preflight retains each rank's diagnostic and the
-origin of an unwind. A descriptor failure maps to `otherPreflight` on peers
-whose local check passed. -/
+/-- The agreed standalone preflight retains each rank's diagnostic and the origin of an unwind. -/
 def standalonePreflightErrors (run : Run) (kind : Execution) (x : Fin n → Member α)
     (ws : Fin n → Workspace) (structural : Fin n → Option Error) (descriptorReady : Bool) :
     Option (Fin n → Error) :=
@@ -469,9 +456,7 @@ def CheckedStandaloneRun [NeZero n] (run : Run) (kind : Execution)
             ∀ r, RunContract run kind (expected r) out (x r) (y r) (ws r) (next r)
       | some _ => False
 
-/-- An asymmetric stage error still poisons all carriers. Each rank retains
-its own diagnostic. A panic inside an overlap callback unwinds locally;
-peers return `PeerPanicked` and the workspace is not reusable. -/
+/-- An asymmetric stage error still poisons all carriers. -/
 inductive RankFailure where
   | localError (code : ℕ) | unwind | peerPanicked
   deriving DecidableEq
@@ -490,8 +475,8 @@ def carrierSystem : Protocol.System CarrierState where
   init c := c = .active .forward
   next c t := ∃ d, c = .active d ∧ (t = .active d.flip ∨ t = .poisoned)
 
-/-- The widened disjunct of `RunContract` still admits every result of a
-structural `otherPreflight`. -/
+/-- The widened disjunct of `RunContract` still admits every result of a structural
+`otherPreflight`. -/
 theorem resource_structural_subsumed {run : Run} {sameType : Bool} {x : Member α}
     {ws : Workspace} {e : Error}
     (h : resourceError run sameType x ws (some .otherPreflight) = some e) :
@@ -702,8 +687,8 @@ theorem unusable_outside_contract (run : Run) (kind : Execution) (expected : α)
   intro h
   exact WorkspaceState.noConfusion (dead.symm.trans h.1)
 
-/-- The flags refer to the post-transverse values and their reductions. Only
-DC and a present even Nyquist plane are inspected in each extra batch. -/
+/-- The flags refer to the post-transverse values and their reductions. Only DC and a present even
+Nyquist plane are inspected in each extra batch. -/
 def BoundaryStatistics (p : Plan N) (a : Fin N) (norm : FftNorm)
     (input : Fin p.extra.prod → Field N) (planes : Fin p.extra.prod → ℕ → Plane) : Prop :=
   ∀ b k, IsConstrainedEndpoint (p.full a) k → (planes b k).finite = true →
@@ -727,8 +712,8 @@ def ExecutionFor (p : Plan N) (dir : ApiDir) (input : Fin p.extra.prod → Field
         (accepted = true ↔ SpectrumAccepted (p.full a) p.extra.prod absTol relTol planes)
   | _ => kind = .sameType
 
-/-- Attach a transaction to the concrete transform of the immutable input
-(or to the old carrier payload for an in-place call). -/
+/-- Attach a transaction to the concrete transform of the immutable input (or to the old carrier
+payload for an in-place call). -/
 def SingleRun (p : Plan N) (run : Run) (absTol relTol : ℝ)
     (planes : Fin p.extra.prod → ℕ → Plane) (outcome : RunOutcome)
     (x y : Member (Fin p.extra.prod → Field N)) (ws next : Workspace) : Prop :=
@@ -823,8 +808,8 @@ inductive CollectionError where
   | peerPreflight (index : ℕ) | peerExecution (index : ℕ)
   deriving DecidableEq
 
-/-- Header equality covers operation, family and both counts. The complete
-plan descriptor is compared only after the count and empty checks. -/
+/-- Header equality covers operation, family and both counts. The complete plan descriptor is
+compared only after the count and empty checks. -/
 def entryError [NeZero n] (headers : Fin n → Header) (descriptor : Descriptor)
     (run : Run) : Option CollectionError :=
   let first := headers 0
@@ -862,8 +847,8 @@ structure Collection (n m : ℕ) (α : Type) [NeZero n] where
   kinds : Fin n → Fin m → Execution
   expected : Fin n → Fin m → α
 
-/-- Instantiate the resource protocol with the same exact logical fields as
-`SingleRun`. Each rank observes its projection of the same global result. -/
+/-- Instantiate the resource protocol with the same exact logical fields as `SingleRun`. Each rank
+observes its projection of the same global result. -/
 def CollectionValues [NeZero n] (p : Plan N) (c : Collection n m α)
     (input : Fin m → Fin p.extra.prod → Field N)
     (project : Fin n → (Fin p.extra.prod → Field N) → α)
@@ -890,8 +875,8 @@ def memberError (b : Batch n m α) (i : Fin m) (rank : Fin n) : CollectionError 
   | some e => .member i.val e
   | none => .peerPreflight i.val
 
-/-- In-place failure poisons every rank. A rank whose out-of-place member
-returned successfully reports the peer's failure, not its own. -/
+/-- In-place failure poisons every rank. A rank whose out-of-place member returned successfully
+reports the peer's failure, not its own. -/
 def FailedMember (run : Run) (kind : Execution) (expected : α) (index : ℕ)
     (x y : Member α) (ws next : Workspace) (error : CollectionError) : Prop :=
   (run.inPlace = true ∧ (∃ e, error = .member index e) ∧
@@ -901,17 +886,14 @@ def FailedMember (run : Run) (kind : Execution) (expected : α) (index : ℕ)
     (error = .member index .stage ∧ RunContract run kind expected .oopStageErr x y ws next) ∨
     (error = .peerExecution index ∧ RunContract run kind expected .success x y ws next)))
 
-/-- A member fails before its transaction starts, in place or out of place,
-with its own preflight error and the member and workspace unchanged. In a
-`Prepared` batch that error is `otherPreflight` (`prepared_member_preflightErr`),
-retained as a conservative Spec over-approximation (Rust's allocation-free inner
-`begin_run` never fails descriptor re-agreement once collection entry succeeds). -/
+/-- A member fails before its transaction starts, in place or out of place, with its own preflight
+error and the member and workspace unchanged. -/
 def PreTransactionFailure (run : Run) (kind : Execution) (expected : α) (index : ℕ)
     (x y : Member α) (ws next : Workspace) (error : CollectionError) : Prop :=
   ∃ e, error = .member index e ∧ RunContract run kind expected (.preflightErr e) x y ws next
 
-/-- Member `k` fails the same way on every rank: either every rank fails before
-its transaction, or every rank takes a `FailedMember` outcome. -/
+/-- Member `k` fails the same way on every rank: either every rank fails before its transaction,
+or every rank takes a `FailedMember` outcome. -/
 def FailureAt (k : Fin m) (before after : Batch n m α) (errors : Fin n → CollectionError) : Prop :=
   (∃ rank e, errors rank = .member k.val e) ∧
   (∀ r, (∀ i < k, after.member r i = Completed c.run (before.member r i) (c.expected r i) ∧
@@ -939,8 +921,8 @@ inductive CollectionStep : CollectionOp m → CollectionOutcome n →
   | panic {b k} (ok : Prepared c b) (prior : ∀ r, ∀ i < k, c.kinds r i ≠ .complexToReal false) :
       CollectionStep (.panic k) .aborted (.running b) .aborted
 
-/-- A member of a `Prepared` batch passed its preflight, so its failure before
-the transaction is `otherPreflight` and changes nothing. -/
+/-- A member of a `Prepared` batch passed its preflight, so its failure before the transaction is
+`otherPreflight` and changes nothing. -/
 theorem prepared_member_preflightErr {b : Batch n m α} (ok : Prepared c b) (r : Fin n)
     (k : Fin m) {error : CollectionError} {y : Member α} {next : Workspace}
     (h : PreTransactionFailure c.run (c.kinds r k) (c.expected r k) k.val (b.member r k) y

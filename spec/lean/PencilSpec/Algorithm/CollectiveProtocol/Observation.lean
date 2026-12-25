@@ -1,8 +1,6 @@
 import PencilSpec.Algorithm.CollectiveProtocol.Refinement
 
-/-! Reconstruct the variables and calls of `CollectiveProtocol.tla`. All ranks
-join a blocking collective together. A gather block can return a non-root rank
-without changing the program counter shared by the completed collective plan. -/
+/-! Reconstruct the variables and calls of `CollectiveProtocol.tla`. -/
 namespace PencilSpec.Algorithm.CollectiveProtocol.Observation
 
 open PencilSpec.Spec.CollectiveOperationContract PencilSpec.Algorithm.CollectiveProtocol.Plan

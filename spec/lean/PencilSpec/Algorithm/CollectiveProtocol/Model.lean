@@ -1,9 +1,7 @@
 import PencilSpec.Algorithm.CollectiveProtocol.Plan
 import PencilSpec.Spec.CollectiveOperationContract
 
-/-! Each blocking call advances every rank together. `check i` records the number
-of completed calls, not a per-rank arrival time. The only independent steps are
-packing and the seed/block rendezvous. -/
+/-! Each blocking call advances every rank together. -/
 namespace PencilSpec.Algorithm.CollectiveProtocol.Model
 
 open PencilSpec.Algorithm.CollectiveProtocol.Plan PencilSpec.Spec.Protocol
@@ -31,8 +29,8 @@ def sumLength := (trace .sum "none").length
 def needSeed : Bool :=
   if h : p.nonempty.Nonempty then p.nonempty.min' h != p.root else false
 
-/-- Apply checks end before packing. All other successful plans include their
-last blocking collective. A mixed header or a failed gate ends the run early. -/
+/-- Apply checks end before packing. All other successful plans include their last blocking
+collective. A mixed header or a failed gate ends the run early. -/
 def checks : ℕ :=
   if mismatch p then 1
   else if failed p then firstFailure (p.api 0) p.fault + 1

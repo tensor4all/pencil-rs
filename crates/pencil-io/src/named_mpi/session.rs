@@ -56,29 +56,18 @@ impl From<RecordError> for MpiSessionError {
     }
 }
 
-/// One native MPI file and duplicated communicator retained across operations.
+/// Retained native MPI file and duplicated communicator across named-v4 operations.
 ///
-/// Every method is collective on the original borrowed communicator. All ranks
-/// must choose the same session and method. Views may use a different context
-/// only if its communicator is locally IDENT or CONGRUENT (same ordered ranks);
-/// session methods never communicate implicitly through the view's context.
-/// Same-file writers require external serialization, including other sessions.
-///
-/// The MPI local payload limit is 2147483647 bytes/rank and applies to each
-/// `write_named`/`read_named` record, not the whole container. A violation is
-/// returned on every rank as `MpiSessionError::Named(NamedIoError::Io(
-/// IoError::SizeLimit { what: "MPI local byte count" }))` before packing or
-/// staging, and the session remains usable for a later operation.
-///
-/// Reads decode staged bytes into the destination after operation datatype/view
-/// cleanup and collective agreement, **before** the eventual file close.
-/// Legacy path reads still close their file before committing. Read-only opens
-/// expose the committed prefix;
-/// append opens and catalogs require a complete committed tail.
-///
-/// Call [`Self::close`] collectively before MPI finalization. Dropping an open
-/// session is fail-stop, never a collective close: MPI_Abort while MPI is live,
-/// process abort after finalization. Closed Drop is benign.
+/// Methods are collective on the borrowed communicator (views may use an
+/// `MPI_IDENT` or `MPI_CONGRUENT` context; same-file writers require external
+/// serialization). The [crate-level 2147483647 bytes/rank MPI local payload
+/// limit](crate#collective-io-mpi) applies per `write_named`/`read_named`
+/// record (`SizeLimit { what: "MPI local byte count" }` before packing/staging,
+/// leaving `self` usable). Reads commit after operation cleanup/agreement
+/// before eventual file close; `open_read` exposes the committed prefix while
+/// `open_append` and `catalog` require a valid tail. Call [`Self::close`]
+/// collectively before `MPI_Finalize`: dropping an open session aborts (`MPI_Abort`
+/// if MPI is live, process abort otherwise; closed `Drop` is a no-op).
 pub struct MpiFileSession<'c> {
     comm: &'c CartesianCommunicator,
     resources: Option<(CommGuard, FileGuard)>,
@@ -324,9 +313,7 @@ impl<'c> MpiFileSession<'c> {
         Ok(name)
     }
 
-    /// Append one uniquely named record using the existing flush/commit protocol.
-    /// Applies the same per-record 2147483647 bytes/rank local payload limit as
-    /// the session.
+    /// Appends one uniquely named record under the flush/commit protocol and per-record payload limit.
     pub fn write_named<T: IoElement, const N: usize, const M: usize>(
         &mut self,
         name: impl AsRef<str>,
@@ -388,8 +375,7 @@ impl<'c> MpiFileSession<'c> {
             SESSION_PROFILE.commit_uncertain,
         )
     }
-    /// Read a committed record, committing only after operation cleanup/agreement.
-    /// The same per-record local payload limit applies before staging.
+    /// Reads a committed record (per-record payload limit checked before staging; commits after cleanup/agreement).
     pub fn read_named<T: IoElement, const N: usize, const M: usize>(
         &mut self,
         name: impl AsRef<str>,

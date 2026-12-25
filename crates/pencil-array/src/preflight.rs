@@ -10,19 +10,15 @@ pub(crate) const HEADER_WORDS: usize = 5;
 /// Words per exchange for descriptor and sign agreement.
 pub(crate) const WORD_CHUNK: usize = 64;
 
-/// Writes `[values, !values]` into `paired` for one max all-reduce.
-/// `paired` holds exactly `2 * values.len()` words.
+/// Writes `[values, !values]` into `paired` (`2 * values.len()` words).
 pub(crate) fn expand_for_max(values: &[u64], paired: &mut [u64]) {
     let Ok(()) = preflight_kernel::expand_for_max(values, paired) else {
         unreachable!("validated preflight buffer lengths")
     };
 }
 
-/// Splits a max-reduced `[values, !values]` buffer into global min and max.
-///
-/// Each complemented word's maximum is the complement of the original word's
-/// minimum, so the second half recovers the minimum exactly. `minimum` and
-/// `maximum` have equal length and `reduced` exactly twice that.
+/// Splits a max-reduced `[values, !values]` slice (`2 * minimum.len()` words) into
+/// global `minimum` and `maximum` via `min(x) == !max(!x)`.
 pub(crate) fn split_min_max(reduced: &[u64], minimum: &mut [u64], maximum: &mut [u64]) {
     let Ok(()) = preflight_kernel::split_min_max(reduced, minimum, maximum) else {
         unreachable!("validated preflight buffer lengths")
@@ -44,14 +40,11 @@ fn reduce_max_with_prefix<C: CommunicatorCollectives, const CAP: usize>(
     max.iter().zip(inv_min).all(|(&a, &b)| a == !b)
 }
 
-/// Agrees one fixed five-word header across `comm`.
+/// Agrees one fixed five-word header via a single MAX over `[header, !header]`.
 ///
-/// This fixed exchange is shared by the crate's transpose, spatial-remap, and
-/// reduction protocols. Do not turn it into per-word scalar reductions: a rank
-/// may be entering a different checked API, and the MPI collective count and
-/// order must still match while that mismatch is reported. It is one max
-/// reduction over `[header, !header]`; `pencil-fft` keeps its own identical copy
-/// of this protocol.
+/// Shared by transpose, spatial-remap, and reduction protocols (`pencil-fft`
+/// duplicates it). Never split into per-word reductions: ranks entering
+/// different checked APIs must execute matching collective counts and order.
 pub(crate) fn agree_header<C: CommunicatorCollectives>(
     comm: &C,
     header: [u64; HEADER_WORDS],
@@ -59,14 +52,11 @@ pub(crate) fn agree_header<C: CommunicatorCollectives>(
     reduce_max_with_prefix(comm, &[], &header, &mut [0u64; 2 * HEADER_WORDS])
 }
 
-/// Agrees `words` across `comm` with one MIN and one MAX all-reduce per
-/// `CHUNK`-word group. Returns whether every word matched on every rank.
+/// Agrees `words` via one MIN and one MAX all-reduce per `CHUNK`-word group.
 ///
-/// The grouping is explicit so each caller keeps its established collective
-/// sequence. Descriptors and signs use [`WORD_CHUNK`]; scalar and fixed-size
-/// metadata agree their whole slice in one group. This deliberately keeps the
-/// original spatial-remap MIN-then-MAX protocol: replacing a pair by one
-/// `[words, !words]` MAX exchange would halve the reduction count.
+/// Descriptors/signs use [`WORD_CHUNK`]; fixed metadata agrees in one group.
+/// Keeps spatial-remap's two-reduction MIN-then-MAX protocol instead of a
+/// single `[words, !words]` MAX so collective counts stay unchanged.
 pub(crate) fn agree_words<C: CommunicatorCollectives, const CHUNK: usize>(
     comm: &C,
     words: &[u64],
@@ -97,10 +87,9 @@ pub(crate) fn agree_preflight<C: CommunicatorCollectives, T, E>(
     }
 }
 
-/// Returns whether every rank supplied the same `words`, with one MAX over
-/// `[chunk, !chunk]` per `WORD_CHUNK` words. Every rank must supply the same
-/// word count, agreed by a fixed header first; a mismatch never shortens the
-/// collective sequence.
+/// Agrees `words` via one MAX over `[chunk, !chunk]` per [`WORD_CHUNK`] words.
+/// Ranks must supply an equal word count (agreed via header first) so mismatches
+/// never shorten the collective sequence.
 pub(crate) fn agree_descriptor_words<C: CommunicatorCollectives>(
     comm: &C,
     mut words: impl Iterator<Item = u64>,
@@ -122,8 +111,7 @@ pub(crate) fn agree_descriptor_words<C: CommunicatorCollectives>(
     }
 }
 
-/// Holds the agreed prefix verdict and final stack-buffered descriptor chunk so
-/// the last chunk can be fused with local preflight failure bits in one MAX.
+/// Buffers the final descriptor chunk for fusion with preflight bits in one MAX.
 pub(crate) struct DescriptorAgreement {
     prefix_equal: bool,
     tail: [u64; WORD_CHUNK],
@@ -131,8 +119,7 @@ pub(crate) struct DescriptorAgreement {
 }
 
 impl DescriptorAgreement {
-    /// Agrees all prefix chunks of a non-empty descriptor of length `len` and
-    /// retains the final non-empty chunk (1..=`WORD_CHUNK` words) for fusion.
+    /// Agrees prefix chunks of a `len`-word descriptor (`len > 0`), buffering the final `1..=WORD_CHUNK` words.
     pub(crate) fn begin<C: CommunicatorCollectives>(
         comm: &C,
         len: usize,
@@ -173,11 +160,8 @@ pub(crate) fn agree_descriptor_and_bits<C: CommunicatorCollectives, const BITS: 
     (agreement.prefix_equal() && tail_equal).then(|| std::array::from_fn(|i| result[i]))
 }
 
-/// Compares the final descriptor chunk and reduces one preflight failure bit in
-/// the same MAX all-reduce.
-///
-/// Descriptor mismatch always wins over preflight failure, and a local
-/// preflight error wins locally over `peer_error`.
+/// Fuses final descriptor chunk comparison and one preflight failure bit in one MAX.
+/// Descriptor mismatch wins over preflight failure; local error wins over `peer_error`.
 pub(crate) fn agree_descriptor_and_preflight<C: CommunicatorCollectives, T, E>(
     comm: &C,
     agreement: &DescriptorAgreement,
@@ -193,11 +177,8 @@ pub(crate) fn agree_descriptor_and_preflight<C: CommunicatorCollectives, T, E>(
     local
 }
 
-/// Returns whether every rank accepted its local precondition.
-///
-/// This performs one reduction on the topology's Cartesian communicator. Every
-/// rank must call it in the same order. A `false` result does not identify the
-/// rank that rejected its precondition.
+/// Performs one Cartesian-communicator reduction returning whether all ranks
+/// accepted `local_success` (same call order required; `false` hides which rank failed).
 pub fn all_ranks_succeeded<const M: usize>(topology: &MpiTopology<M>, local_success: bool) -> bool {
     collective_valid(topology.communicator(), local_success)
 }

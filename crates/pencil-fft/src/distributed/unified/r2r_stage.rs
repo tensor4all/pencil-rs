@@ -139,19 +139,14 @@ impl<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usize>
 {
     /// Collectively builds a CPU plan for separable DCT or DST transforms.
     ///
-    /// Axes index the spatial dimensions only. Negative indices count from
-    /// `N` and an empty list selects all axes. Pass one kind for all selected
-    /// axes or one kind per listed axis, in the listed order. `shape` must be
-    /// `None`. The kind type is [`crate::R2rKind`], re-exported from
-    /// `tenferro-fft`. Both real and complex `f32`/`f64` inputs
-    /// are supported. Complex input transforms each component separately.
-    ///
-    /// Forward applies the listed kinds. Inverse applies their paired kinds
-    /// in reverse route order. [`crate::R2rNorm::None`] leaves both unscaled and
-    /// [`crate::R2rNorm::Inverse`] divides both by the product of the logical DFT
-    /// lengths: `2(n - 1)` for DCT-I, `2(n + 1)` for DST-I, and `2n` otherwise.
-    /// A round trip with one plan therefore has a scale factor rather than
-    /// being the identity in general.
+    /// Axes index spatial dimensions only (negatives count from `N`; empty
+    /// selects all; `shape` must be `None`). Pass one [`crate::R2rKind`] or one
+    /// per listed axis (`f32`/`f64` real or componentwise complex). Forward
+    /// applies listed kinds and inverse applies their paired kinds in reverse
+    /// route order: [`crate::R2rNorm::None`] leaves both unscaled and
+    /// [`crate::R2rNorm::Inverse`] divides both by the logical DFT-length
+    /// product (`2(n - 1)` for DCT-I, `2(n + 1)` for DST-I, `2n` otherwise), so
+    /// a single-plan round trip carries a scale factor.
     ///
     /// # Examples
     ///
@@ -164,24 +159,19 @@ impl<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usize>
     ///     let universe = mpi::initialize().expect("MPI is not yet initialized");
     ///     let world = universe.world();
     ///     let ranks = usize::try_from(world.size())?;
-    ///     let topology = MpiTopology::<1>::new(&world, [ranks])?;
-    ///     let input = Pencil::new_default(topology, [3, 2 * ranks])?;
-    ///     let extra = ExtraShape::scalar();
+    ///     let input = Pencil::new_default(MpiTopology::<1>::new(&world, [ranks])?, [3, 2 * ranks])?;
+    ///     let (extra, layout) = (ExtraShape::scalar(), DistributedLayout::default());
     ///     type Plan = MpiFftPlan<f64, f64, 2, 1>;
-    ///     let layout = DistributedLayout::default();
-    ///     let cosine = Plan::r2rn(input.clone(), extra.clone(),
-    ///         &R2rnOptions::default().axes(vec![0]), layout)?;
-    ///     let hartley = Plan::dhtn(input, extra.clone(),
-    ///         &DhtnOptions::default().axes(vec![0]), layout)?;
+    ///     let cosine = Plan::r2rn(input.clone(), extra.clone(), &R2rnOptions::default().axes(vec![0]), layout)?;
+    ///     let hartley = Plan::dhtn(input, extra.clone(), &DhtnOptions::default().axes(vec![0]), layout)?;
     ///     for (plan, dc) in [(cosine, 6.0), (hartley, 3.0)] {
     ///         let src = PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), 1.0)?;
     ///         let mut dst = PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), 0.0)?;
-    ///         let mut workspace = plan.allocate_workspace()?;
-    ///         plan.forward_into(&src, &mut dst, &mut workspace, &MpiFftRunOptions::default())?;
+    ///         let mut ws = plan.allocate_workspace()?;
+    ///         plan.forward_into(&src, &mut dst, &mut ws, &MpiFftRunOptions::default())?;
     ///         assert!(!dst.as_slice().is_empty());
     ///         for line in dst.as_slice().chunks_exact(3) {
-    ///             assert!((line[0] - dc).abs() < 1e-12);
-    ///             assert!(line[1..].iter().all(|x| x.abs() < 1e-12));
+    ///             assert!((line[0] - dc).abs() < 1e-12 && line[1..].iter().all(|x| x.abs() < 1e-12));
     ///         }
     ///     }
     ///     Ok(())
@@ -190,13 +180,11 @@ impl<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usize>
     ///
     /// # Errors
     ///
-    /// Returns [`MpiFftError::InvalidAxes`], [`MpiFftError::DuplicateAxes`],
-    /// or [`MpiFftError::InvalidKinds`] for invalid options, and
-    /// [`MpiFftError::Unsupported`] if a shape is specified. A length rejected
-    /// by a local kernel, such as DCT-I of length one, returns
-    /// [`MpiFftError::InvalidShape`]. Backend failures return
-    /// [`MpiFftError::Backend`]. Descriptor, route, and preparation errors
-    /// return [`MpiFftError::Fft`]. Every rejection is agreed across ranks.
+    /// Collectively returns [`MpiFftError::InvalidAxes`],
+    /// [`MpiFftError::DuplicateAxes`], [`MpiFftError::InvalidKinds`],
+    /// [`MpiFftError::Unsupported`] (when `shape` is set),
+    /// [`MpiFftError::InvalidShape`] (e.g. DCT-I of length 1),
+    /// [`MpiFftError::Backend`], or [`MpiFftError::Fft`].
     pub fn r2rn(
         input: Arc<Pencil<N, M>>,
         extra: ExtraShape,
@@ -206,17 +194,13 @@ impl<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usize>
         Self::r2rn_with_engine(input, extra, options, layout, Ok(CpuEngine::serial()))
     }
 
-    /// Collectively builds a DCT or DST plan with explicit engine selection.
-    ///
-    /// This is [`Self::r2rn`] with the same rank-local engine preparation
-    /// convention as [`MpiFftPlan::fftn_with_engine`]. The plan keeps the
-    /// engine, including an installed FFTW provider, for all local stages.
+    /// Collectively builds a DCT/DST plan taking a serial `engine` under
+    /// [`MpiFftPlan::fftn_with_engine`]'s ownership and agreement rules.
     ///
     /// # Errors
     ///
-    /// Returns [`Self::r2rn`]'s errors and any rank-local engine setup error.
-    /// An unrecognized provider or a non-serial engine
-    /// returns [`MpiFftError::Unsupported`].
+    /// Collectively returns [`Self::r2rn`]'s errors, rank-local engine setup
+    /// errors, or [`MpiFftError::Unsupported`] for non-serial engines or unknown providers.
     pub fn r2rn_with_engine(
         input: Arc<Pencil<N, M>>,
         extra: ExtraShape,
@@ -249,20 +233,17 @@ impl<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usize>
         )
     }
 
-    /// Collectively builds a CPU plan for separable Hartley transforms.
+    /// Collectively builds a CPU plan for separable self-paired Hartley transforms.
     ///
-    /// Axes and shape follow [`Self::r2rn`]. The DHT is self-paired: both
-    /// directions apply the same transform. [`crate::R2rNorm::Inverse`] divides
-    /// both by the product of the selected spatial extents, while
+    /// Axes and `shape` follow [`Self::r2rn`]; [`crate::R2rNorm::Inverse`]
+    /// divides both directions by the selected spatial-extent product while
     /// [`crate::R2rNorm::None`] leaves both unscaled.
     ///
     /// # Errors
     ///
-    /// Returns [`MpiFftError::InvalidAxes`] or [`MpiFftError::DuplicateAxes`]
-    /// for invalid axes and [`MpiFftError::Unsupported`] for a specified
-    /// shape. Returns [`MpiFftError::Backend`] for a local kernel error and
-    /// [`MpiFftError::Fft`] for a descriptor, route, or preparation failure.
-    /// Every rejection is agreed across ranks.
+    /// Collectively returns [`MpiFftError::InvalidAxes`],
+    /// [`MpiFftError::DuplicateAxes`], [`MpiFftError::Unsupported`] (when
+    /// `shape` is set), [`MpiFftError::Backend`], or [`MpiFftError::Fft`].
     pub fn dhtn(
         input: Arc<Pencil<N, M>>,
         extra: ExtraShape,
@@ -272,16 +253,13 @@ impl<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usize>
         Self::dhtn_with_engine(input, extra, options, layout, Ok(CpuEngine::serial()))
     }
 
-    /// Collectively builds a Hartley plan with explicit engine selection.
-    ///
-    /// This is [`Self::dhtn`] with the same engine restrictions as
-    /// [`Self::r2rn_with_engine`].
+    /// Collectively builds a Hartley plan taking a serial `engine` under
+    /// [`Self::r2rn_with_engine`]'s ownership and agreement rules.
     ///
     /// # Errors
     ///
-    /// Returns [`Self::dhtn`]'s errors and any rank-local engine setup error.
-    /// An unrecognized provider or a non-serial engine
-    /// returns [`MpiFftError::Unsupported`].
+    /// Collectively returns [`Self::dhtn`]'s errors, rank-local engine setup
+    /// errors, or [`MpiFftError::Unsupported`] for non-serial engines or unknown providers.
     pub fn dhtn_with_engine(
         input: Arc<Pencil<N, M>>,
         extra: ExtraShape,

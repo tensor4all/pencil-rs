@@ -1,7 +1,6 @@
 import PencilSpec.Algorithm.IoSession.Protocol
 
-/-! Mutated session rules. Each starts from a state the real model reaches and
-changes only one exit, then shows that the specification rejects the result. -/
+/-! Mutated session rules. -/
 namespace PencilSpec.Algorithm.IoSession.Mutations
 
 open PencilSpec.Spec.IoSession PencilSpec.Spec.Protocol

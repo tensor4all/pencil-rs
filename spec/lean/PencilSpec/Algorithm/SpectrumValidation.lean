@@ -1,55 +1,10 @@
 import PencilSpec.Spec.DistributedFft
 import PencilSpec.Algorithm.Preflight
 
-/-!
-# Chunked two-pass C2R endpoint validation of `pencil-fft`
-
-Refines `Spec.DistributedFft.SpectrumAccepted` with the concrete check of
+/-! Chunked two-pass C2R endpoint validation of `pencil-fft`. Refines
+`Spec.DistributedFft.SpectrumAccepted` with the concrete check of
 `crates/pencil-fft/src/distributed/unified/spectrum.rs` as `check_spectrum`
-(`unified/real.rs`) calls it.
-
-- `parseBoundaryEndpointLayout` / `forEachBoundaryEndpointOffset` mirror
-  `parse_boundary_endpoint_layout` / `for_each_boundary_endpoint_offset`. A
-  successful walk visits each owned constrained endpoint bin exactly once per
-  batch and transverse coordinate, at its own offset, and nothing else
-  (`forEachBoundaryEndpointOffset_nonempty_exact`); an empty buffer visits
-  nothing (`forEachBoundaryEndpointOffset_empty_shard`).
-- `reduceEndpointChunks` / `accepted` mirror `reduce_chunks` / `accepted`:
-  chunks of `endpointBatchChunk = 1024` batches (`chunks_partition_batches`), one MAX and one
-  SUM all-reduce per chunk and one final agreement on every rank whatever the
-  data (`reduceEndpointChunks_collective_trace`). With valid prepared
-  tolerances the result is exactly `SpectrumAccepted` of the global per-plane
-  statistics (`reduceEndpointChunks_accepted_iff`), because the max-scaled sums
-  decide the same inequality as the unscaled norms
-  (`scaledEndpoint_iff_global_spec`). `global_accepts_local_rejects` shows the
-  reduction must be global, and `accepted_false_of_tol_nonfinite` that a
-  non-finite tolerance rejects whenever `B > 0`.
-- `rankWalks_cover_plane`: when the ranks' owned points partition each
-  constrained global plane (a distribution hypothesis, `Partitions`), the
-  reduced statistics are those of the whole plane. `axisSplit_cover_plane`
-  derives the partition from reduced-axis ranges that partition
-  `[0, real_len / 2 + 1)`, and `rankWalks_boundaryStatistics` concludes
-  `Spec.DistributedFft.BoundaryStatistics`.
-- `checkSpectrum` adds the two entry agreements of `check_spectrum` (stage
-  outcome, then `batch_count * local_len = data.len()` and the slice layout).
-  `checkSpectrum_agreed` gives its `2 * ⌈B / 1024⌉ + 3` collectives and its
-  refinement of `SpectrumAccepted`; `forEachBoundaryEndpointOffset_empty_shard`
-  covers a rank with `local_len = 0`, which visits nothing yet runs every
-  collective. `checkSpectrum_full_axis_coverage` counts the visits with
-  `global_axis_start = 0` and `local_axis_len = real_len / 2 + 1`: once per pass,
-  twice in total (`checkVisitTrace_witness`), none when `B = 0` or
-  `local_len = 0` (`checkVisitTrace_eq_nil`).
-
-Values are exact reals with an explicit `finite` flag, as in
-`Spec.DistributedFft.Plane`. Nothing here is a claim about IEEE rounding: the
-maxima, scaled sums and square roots are exact, so the Rust `is_finite` checks
-on reduced maxima and sums always pass in the model, and overflow of a scaled
-sum is out of scope. For the same reason Rust's `scale != 0` guard is
-redundant here (`x / 0 = 0` in Lean), whereas in Rust it avoids `NaN`. Lengths are unbounded naturals; every Rust `checked_*`
-overflow in the parser coincides with a bound check failing here, and the walk's
-offsets stay below `values_len` (`forEachBoundaryEndpointOffset_nonempty_exact`),
-so the walk's overflow branches are unreachable.
--/
+(`unified/real.rs`) calls it. -/
 
 namespace PencilSpec.Algorithm.SpectrumValidation
 
@@ -79,8 +34,8 @@ def layoutOf (valuesLen localLen localAxisLen globalAxisStart stride realLen : �
   batchCount := valuesLen / localLen
   planeCount := planeCount realLen
 
-/-- `parse_boundary_endpoint_layout`. Rust's `line_block == 0` test is dead
-once both factors are nonzero, so it is omitted. -/
+/-- `parse_boundary_endpoint_layout`. Rust's `line_block == 0` test is dead once both factors are
+nonzero, so it is omitted. -/
 def parseBoundaryEndpointLayout (valuesLen localLen localAxisLen globalAxisStart stride realLen : ℕ) :
     Except Unit (Option Layout) :=
   if valuesLen = 0 then .ok none
@@ -116,15 +71,13 @@ def outerVisits (globalAxisStart stride : ℕ) (l : Layout) (outer : ℕ) : List
 def sliceVisits (globalAxisStart stride : ℕ) (l : Layout) : List Visit :=
   (List.range l.outerCount).flatMap (outerVisits globalAxisStart stride l)
 
-/-- Every offset the loops compute, in loop order; Rust's
-`batch_base + outer_base + plane_base + inner` regrouped. -/
+/-- Every offset the loops compute, in loop order; Rust's `batch_base + outer_base + plane_base +
+inner` regrouped. -/
 def candidateVisits (localLen globalAxisStart stride : ℕ) (l : Layout) : List Visit :=
   (List.range l.batchCount).flatMap fun batch =>
     (sliceVisits globalAxisStart stride l).map fun v => { v with offset := batch * localLen + v.offset }
 
-/-- `for_each_boundary_endpoint_offset`: the visits performed and whether it
-returned `Ok`. An offset outside `values_len` stops the walk with an error after
-the visits before it. -/
+/-- `for_each_boundary_endpoint_offset`: the visits performed and whether it returned `Ok`. -/
 def forEachBoundaryEndpointOffset
     (valuesLen localLen localAxisLen globalAxisStart stride realLen : ℕ) : List Visit × Bool :=
   match parseBoundaryEndpointLayout valuesLen localLen localAxisLen globalAxisStart stride realLen with
@@ -147,8 +100,7 @@ theorem parse_eq_some {valuesLen localLen localAxisLen globalAxisStart stride re
   split_ifs at h with h1 h2 h3 <;> cases h
   refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, rfl⟩
 
-/-- On a positive real length the constrained bins are exactly the bins of the
-walked planes. -/
+/-- On a positive real length the constrained bins are exactly the bins of the walked planes. -/
 theorem isConstrainedEndpoint_iff {realLen k : ℕ} (hr : 0 < realLen) :
     IsConstrainedEndpoint realLen k ↔
       ∃ plane < planeCount realLen, endpointBin (realLen / 2 + 1) plane = k := by
@@ -307,11 +259,10 @@ theorem forEach_eq_candidates {valuesLen localLen localAxisLen gas stride realLe
   simp only [List.all_eq_true, decide_eq_true_eq]
   exact ite_eq_left_of_eq_true _ _ (eq_true hlt)
 
-/-- A parsed layout tiles the buffer into `batchCount` slices of `outerCount`
-line blocks of `localAxisLen * stride` values, and the walk returns `Ok` after
-visiting, once each and in increasing offset order, exactly the owned
-constrained endpoint bins of every batch slice and transverse coordinate
-`(outer, inner)`, each at its own offset; constrained bins outside
+/-- A parsed layout tiles the buffer into `batchCount` slices of `outerCount` line blocks of
+`localAxisLen * stride` values, and the walk returns `Ok` after visiting, once each and in
+increasing offset order, exactly the owned constrained endpoint bins of every batch slice and
+transverse coordinate `(outer, inner)`, each at its own offset; constrained bins outside
 `[globalAxisStart, globalAxisStart + localAxisLen)` are never visited. -/
 theorem forEachBoundaryEndpointOffset_nonempty_exact
     {valuesLen localLen localAxisLen gas stride realLen : ℕ} {l : Layout}
@@ -354,8 +305,8 @@ theorem forEachBoundaryEndpointOffset_nonempty_exact
   rw [planeOfBin_endpointBin hr hp]
   exact mem_candidateVisits.2 ⟨batch, hb, outer, ho, plane, hp, inner, hi, hown.1, hown.2, rfl⟩
 
-/-- Partial-axis witnesses, `real_len = 6` split over two ranks as in the Rust
-test: `[0, 2)` owns only DC and `[2, 4)` owns only Nyquist `k = 3`. -/
+/-- Partial-axis witnesses, `real_len = 6` split over two ranks as in the Rust test: `[0, 2)` owns
+only DC and `[2, 4)` owns only Nyquist `k = 3`. -/
 theorem partialAxis_witness :
     forEachBoundaryEndpointOffset 8 4 2 0 2 6 = ([⟨0, 0, 0⟩, ⟨1, 0, 0⟩, ⟨4, 0, 0⟩, ⟨5, 0, 0⟩], true) ∧
     forEachBoundaryEndpointOffset 8 4 2 2 2 6 = ([⟨2, 3, 1⟩, ⟨3, 3, 1⟩, ⟨6, 3, 1⟩, ⟨7, 3, 1⟩], true) := by
@@ -409,8 +360,8 @@ theorem forall_chunkBatches {B : ℕ} {P : ℕ → Prop} :
 
 /-! ## Statistics, reduction and acceptance -/
 
-/-- One component pair of a visited value. When `finite = false` the reals are
-meaningless and Rust skips the value. -/
+/-- One component pair of a visited value. When `finite = false` the reals are meaningless and
+Rust skips the value. -/
 structure Value where
   finite : Bool
   re : ℝ
@@ -431,8 +382,8 @@ noncomputable def localMaxAbs (vs : List Value) : ℝ := (vs.map fun v => max |v
 /-- MAX pass, slot `2p + 1`. -/
 noncomputable def localMaxIm (vs : List Value) : ℝ := (vs.map fun v => |v.im|).foldr max 0
 
-/-- SUM pass: squares scaled by the global slot-`2p` maximum `s`, skipped when
-`s = 0` (an exact `s` is always finite). -/
+/-- SUM pass: squares scaled by the global slot-`2p` maximum `s`, skipped when `s = 0` (an exact
+`s` is always finite). -/
 noncomputable def scaledSq (s : ℝ) (f : Value → ℝ) (vs : List Value) : ℝ :=
   if s = 0 then 0 else (vs.map fun v => (f v / s) ^ 2).sum
 
@@ -459,8 +410,8 @@ def PlaneOk (absTol relTol : ℝ) (walk : Walk ι) (b p : ℕ) : Prop :=
     √(globalSumSq H Value.im walk b p) ≤ relTol * √(globalSumSq H Value.re walk b p)
 
 open Classical in
-/-- The check of one batch, computed from reduced values and so identical on
-every rank. Slots of planes `≥ planeCount` are reduced but not read. -/
+/-- The check of one batch, computed from reduced values and so identical on every rank. Slots of
+planes `≥ planeCount` are reduced but not read. -/
 noncomputable def batchOk (realLen : ℕ) (absTol relTol : ℝ) (tolFinite : Bool) (walk : Walk ι)
     (b : ℕ) : Bool :=
   tolFinite && (List.range (planeCount realLen)).all fun p => decide (PlaneOk H absTol relTol walk b p)
@@ -468,8 +419,7 @@ noncomputable def batchOk (realLen : ℕ) (absTol relTol : ℝ) (tolFinite : Boo
 /-- The MAX pass sets `invalid` on a non-finite value and carries on. -/
 def localNonfinite (walk : Walk ι) (r : ι) (b : ℕ) : Bool := (walk r b).any fun e => !e.value.finite
 
-/-- Collectives of `check_spectrum`, with the element counts the Rust test log
-records. -/
+/-- Collectives of `check_spectrum`, with the element counts the Rust test log records. -/
 inductive Event where
   | outcomeAgreement
   | prepareAgreement
@@ -482,9 +432,7 @@ structure RankRun where
   invalid : Bool
   trace : List Event
 
-/-- `reduce_chunks` on rank `r`. Each chunk runs the MAX pass, the MAX
-all-reduce over all four slots of every batch, the SUM pass, the SUM all-reduce
-and the check; nothing branches on `invalid`, so there is no early exit. -/
+/-- `reduce_chunks` on rank `r`. -/
 noncomputable def reduceEndpointChunks (walk : Walk ι) (B realLen : ℕ) (absTol relTol : ℝ)
     (tolFinite : Bool) (r : ι) : RankRun :=
   (List.range (chunkCount endpointBatchChunk B)).foldl (fun st c =>
@@ -512,8 +460,8 @@ theorem foldl_rankRun (g : ℕ → Bool) (h : ℕ → List Event) (l : List ℕ)
   | nil => simp
   | cons c l ih => simp [ih, Bool.or_assoc]
 
-/-- Every rank issues one MAX and one SUM all-reduce per chunk, then the final
-agreement: `2 * ⌈B / 1024⌉ + 1` collectives whatever its data. -/
+/-- Every rank issues one MAX and one SUM all-reduce per chunk, then the final agreement: `2 * ⌈B
+/ 1024⌉ + 1` collectives whatever its data. -/
 theorem reduceEndpointChunks_collective_trace (walk : Walk ι) (B realLen : ℕ) (absTol relTol : ℝ)
     (tolFinite : Bool) (r : ι) :
     (reduceEndpointChunks H walk B realLen absTol relTol tolFinite r).trace ++ [.finalAgreement] =
@@ -550,8 +498,8 @@ noncomputable def sumSq (f : Value → ℝ) (walk : Walk ι) (b p : ℕ) : ℝ :
   ∑ r ∈ R, ((finiteAt (walk r b) p).map fun v => f v ^ 2).sum
 
 open Classical in
-/-- The global statistics of batch `b` at bin `k` as a `Spec.DistributedFft.Plane`.
-`finite` combines the component checks of every rank with the tolerance check. -/
+/-- The global statistics of batch `b` at bin `k` as a `Spec.DistributedFft.Plane`. `finite`
+combines the component checks of every rank with the tolerance check. -/
 noncomputable def globalPlane (walk : Walk ι) (tolFinite : Bool) (b k : ℕ) : Plane where
   finite := tolFinite &&
     decide (∀ r ∈ R, ∀ e ∈ walk r b, e.plane = planeOfBin k → e.value.finite = true)
@@ -593,9 +541,8 @@ theorem globalSumSq_eq (f : Value → ℝ) (walk : Walk ι) (b p : ℕ) (hs : gl
   rw [← List.sum_map_mul_right]
   simp only [div_eq_mul_inv, mul_pow, inv_pow]
 
-/-- Rust compares sums of squares scaled by the global maximum `s`; dividing by
-`s > 0` (or every value being `0` when `s = 0`) makes that the same inequality as
-on the unscaled global norms. -/
+/-- Rust compares sums of squares scaled by the global maximum `s`; dividing by `s > 0` (or every
+value being `0` when `s = 0`) makes that the same inequality as on the unscaled global norms. -/
 theorem scaled_relative_iff (walk : Walk ι) (b p : ℕ) (relTol : ℝ) :
     √(globalSumSq H Value.im walk b p) ≤ relTol * √(globalSumSq H Value.re walk b p) ↔
       √(sumSq (R := R) Value.im walk b p) ≤ relTol * √(sumSq (R := R) Value.re walk b p) := by
@@ -616,8 +563,8 @@ theorem scaled_relative_iff (walk : Walk ι) (b p : ℕ) (relTol : ℝ) :
       Real.sqrt_mul' _ (by positivity), Real.sqrt_mul' _ (by positivity), ← mul_assoc]
     exact mul_le_mul_iff_of_pos_right ht
 
-/-- With nonnegative tolerances, the per-plane test of `reduce_chunks` is
-`SpectrumPlaneAccepted` of the global plane statistics. -/
+/-- With nonnegative tolerances, the per-plane test of `reduce_chunks` is `SpectrumPlaneAccepted`
+of the global plane statistics. -/
 theorem scaledEndpoint_iff_global_spec {absTol relTol : ℝ} (habs : 0 ≤ absTol) (hrel : 0 ≤ relTol)
     (walk : Walk ι) (tolFinite : Bool) (b k : ℕ) :
     PlaneOk H absTol relTol walk b (planeOfBin k) ↔
@@ -626,10 +573,9 @@ theorem scaledEndpoint_iff_global_spec {absTol relTol : ℝ} (habs : 0 ≤ absTo
   simp only [SpectrumPlaneAccepted, globalPlane, PlaneOk, scaled_relative_iff]
   simp [habs, hrel, globalMaxIm_nonneg H, Real.sqrt_nonneg]
 
-/-- With valid prepared tolerances (`0 < absTol`, `0 ≤ relTol`, both finite as
-`prepare_boundary` checks) and a walk that reports only the planes of
-`realLen`, all ranks accept exactly when the global statistics satisfy
-`Spec.DistributedFft.SpectrumAccepted`. -/
+/-- With valid prepared tolerances (`0 < absTol`, `0 ≤ relTol`, both finite as `prepare_boundary`
+checks) and a walk that reports only the planes of `realLen`, all ranks accept exactly when
+the global statistics satisfy `Spec.DistributedFft.SpectrumAccepted`. -/
 theorem reduceEndpointChunks_accepted_iff {walk : Walk ι} {B realLen : ℕ} {absTol relTol : ℝ}
     {tolFinite : Bool} (hreal : 0 < realLen) (habs : 0 < absTol) (hrel : 0 ≤ relTol)
     (htol : tolFinite = true)
@@ -658,8 +604,8 @@ theorem reduceEndpointChunks_accepted_iff {walk : Walk ι} {B realLen : ℕ} {ab
       have hok := (scaledEndpoint_iff_global_spec H habs.le hrel walk true b _).2 hk
       rwa [planeOfBin_endpointBin hreal hp] at hok
 
-/-- A non-finite prepared tolerance rejects on every rank as soon as there is a
-batch to check; `B = 0` checks nothing and accepts, as in Rust. -/
+/-- A non-finite prepared tolerance rejects on every rank as soon as there is a batch to check; `B
+= 0` checks nothing and accepts, as in Rust. -/
 theorem accepted_false_of_tol_nonfinite (walk : Walk ι) {B : ℕ} (realLen : ℕ) (absTol relTol : ℝ)
     (hB : 0 < B) : accepted H walk B realLen absTol relTol false = false := by
   refine collectiveValid_all_false H _ fun r _ => ?_
@@ -671,10 +617,9 @@ theorem accepted_false_of_tol_nonfinite (walk : Walk ι) {B : ℕ} (realLen : �
 noncomputable def witnessWalk : Walk (Fin 2) := fun r _ =>
   [⟨0, if r = 0 then ⟨true, 0, 1⟩ else ⟨true, 200, 0⟩⟩]
 
-/-- `absTol = 1/2`, `relTol = 1/100`, one plane: the global statistics accept
-(`‖im‖ = 1 ≤ 1/100 · ‖re‖ = 2`) although rank 0's statistics alone would reject
-(`max |im| = 1 > 1/2` and `‖re‖ = 0`). Acceptance is a property of the reduced
-data, not of each rank's slice. -/
+/-- `absTol = 1/2`, `relTol = 1/100`, one plane: the global statistics accept (`‖im‖ = 1 ≤ 1/100 ·
+‖re‖ = 2`) although rank 0's statistics alone would reject (`max |im| = 1 > 1/2` and `‖re‖ =
+0`). -/
 theorem global_accepts_local_rejects :
     accepted (R := Finset.univ) Finset.univ_nonempty witnessWalk 1 1 (1 / 2) (1 / 100) true = true ∧
       accepted (R := {0}) (Finset.singleton_nonempty 0) witnessWalk 1 1 (1 / 2) (1 / 100) true
@@ -709,14 +654,14 @@ structure RankInput where
   localLen : ℕ
   stride : ℕ
 
-/-- `prepared`: `batch_count * local_len == data.len()`, then the layout of one
-batch slice, with `values_len = local_len` and `global_axis_start = 0`. -/
+/-- `prepared`: `batch_count * local_len == data.len()`, then the layout of one batch slice, with
+`values_len = local_len` and `global_axis_start = 0`. -/
 def prepared (B line realLen : ℕ) (x : RankInput) : Bool :=
   decide (B * x.localLen = x.dataLen) &&
     (parseBoundaryEndpointLayout x.localLen x.localLen line 0 x.stride realLen).isOk
 
-/-- The endpoint visits of batch `b`'s slice as `(plane, value)`, for a rank
-owning `[gas, gas + localAxisLen)` of the reduced axis. -/
+/-- The endpoint visits of batch `b`'s slice as `(plane, value)`, for a rank owning `[gas, gas +
+localAxisLen)` of the reduced axis. -/
 def sliceWalk (localAxisLen gas realLen : ℕ) (x : RankInput) (b : ℕ) : List Entry :=
   (forEachBoundaryEndpointOffset x.localLen x.localLen localAxisLen gas x.stride realLen).1.map
     fun v => ⟨v.plane, x.data (b * x.localLen + v.offset)⟩
@@ -728,9 +673,8 @@ inductive Failure where
   | stage | preparation | invalidSpectrum
   deriving DecidableEq
 
-/-- `check_spectrum` on rank `r`: stage-outcome agreement, preparation agreement,
-then `reduce_chunks` and `accepted`. Rust gives the failing rank its own error and
-its peers `CollectivePreconditionFailed`; only the failing step is modeled. -/
+/-- `check_spectrum` on rank `r`: stage-outcome agreement, preparation agreement, then
+`reduce_chunks` and `accepted`. -/
 noncomputable def checkSpectrum (inputs : ι → RankInput) (B line realLen : ℕ) (absTol relTol : ℝ)
     (tolFinite : Bool) (r : ι) : Option Failure × List Event :=
   if collectiveValid (R := R) H fun s => (inputs s).stageOk then
@@ -759,8 +703,8 @@ theorem mem_forEach_plane {valuesLen localLen localAxisLen gas stride realLen : 
     obtain ⟨_, -, _, -, plane, hp, _, -, -, -, rfl⟩ := mem_candidateVisits.1 hc
     exact hp
 
-/-- After both entry agreements every rank runs the same `2 * ⌈B / 1024⌉ + 3`
-collectives, and the result is `SpectrumAccepted` of the global statistics. -/
+/-- After both entry agreements every rank runs the same `2 * ⌈B / 1024⌉ + 3` collectives, and the
+result is `SpectrumAccepted` of the global statistics. -/
 theorem checkSpectrum_agreed {inputs : ι → RankInput} {B line realLen : ℕ} {absTol relTol : ℝ}
     {tolFinite : Bool} (r : ι)
     (hstage : collectiveValid (R := R) H (fun s => (inputs s).stageOk) = true)
@@ -780,10 +724,10 @@ theorem checkSpectrum_agreed {inputs : ι → RankInput} {B line realLen : ℕ} 
       obtain ⟨v, hv, rfl⟩ := List.mem_map.1 he
       exact mem_forEach_plane hv
 
-/-- A rank whose shard is empty (`local_len = 0`, hence `values_len = 0`) parses
-to `none`, passes preparation, visits nothing, and still runs every collective:
-`2 * ⌈B / 1024⌉ + 1` in the reduction and final agreement, which is more than
-the single final agreement of `B = 0` (`endpointTrace_zero`) when `B > 0`. -/
+/-- A rank whose shard is empty (`local_len = 0`, hence `values_len = 0`) parses to `none`, passes
+preparation, visits nothing, and still runs every collective: `2 * ⌈B / 1024⌉ + 1` in the
+reduction and final agreement, which is more than the single final agreement of `B = 0`
+(`endpointTrace_zero`) when `B > 0`. -/
 theorem forEachBoundaryEndpointOffset_empty_shard {inputs : ι → RankInput}
     {B line realLen : ℕ} {absTol relTol : ℝ} {tolFinite : Bool} (r : ι)
     (hlen : (inputs r).localLen = 0) (hdata : (inputs r).dataLen = 0)
@@ -811,9 +755,8 @@ inductive Pass where
   | max | sum
   deriving DecidableEq, Repr
 
-/-- One rank's visits in `reduce_chunks` call order: per chunk the MAX pass, then
-the SUM pass, each walking the slice of every batch in the chunk. Offsets are
-into the whole buffer. -/
+/-- One rank's visits in `reduce_chunks` call order: per chunk the MAX pass, then the SUM pass,
+each walking the slice of every batch in the chunk. -/
 def checkVisitTrace (line realLen B localLen stride : ℕ) : List (Pass × Visit) :=
   let slice := fun b => (forEachBoundaryEndpointOffset localLen localLen line 0 stride realLen).1.map
     fun v => { v with offset := b * localLen + v.offset }
@@ -861,8 +804,8 @@ theorem parse_mul {localLen A gas stride realLen B : ℕ} {l : Layout}
   simp [parseBoundaryEndpointLayout, hBl, hm, Nat.mul_mod_left, not_lt.2 hax]
   omega
 
-/-- The per-slice walks of `check_spectrum`, concatenated, are one walk of the
-whole `B * local_len` buffer. -/
+/-- The per-slice walks of `check_spectrum`, concatenated, are one walk of the whole `B *
+local_len` buffer. -/
 theorem forEach_slices {localLen A gas stride realLen B : ℕ} {l : Layout}
     (h : parseBoundaryEndpointLayout localLen localLen A gas stride realLen = .ok (some l))
     (hB : 0 < B) :
@@ -888,10 +831,10 @@ private theorem prepared_parse_some {B A realLen : ℕ} {x : RankInput}
       split_ifs at hpar <;> first | omega | cases hpar
     · exact ⟨l, rfl⟩
 
-/-- `check_spectrum` covers the whole reduced axis (`global_axis_start = 0`,
-`local_axis_len = real_len / 2 + 1`): every batch, transverse coordinate and
-constrained bin is visited once in the MAX pass, once in the SUM pass, hence
-twice in total, and every visit is a constrained bin at its own offset. -/
+/-- `check_spectrum` covers the whole reduced axis (`global_axis_start = 0`, `local_axis_len =
+real_len / 2 + 1`): every batch, transverse coordinate and constrained bin is visited once in
+the MAX pass, once in the SUM pass, hence twice in total, and every visit is a constrained bin
+at its own offset. -/
 theorem checkSpectrum_full_axis_coverage {B realLen : ℕ} {x : RankInput}
     (hlen : 0 < x.localLen) (hprep : prepared B (realLen / 2 + 1) realLen x = true)
     {b outer inner k : ℕ} (hb : b < B)
@@ -924,9 +867,9 @@ theorem checkSpectrum_full_axis_coverage {B realLen : ℕ} {x : RankInput}
   simp only [layoutOf, Nat.mul_div_cancel _ hlen, Nat.sub_zero] at hb' ho hoff
   exact ⟨hc, hpl, b', hb', o, ho, i, hi, hoff⟩
 
-/-- `check_spectrum`'s own layout (the whole reduced axis, any transverse
-layout that tiles the slice) is prepared, so the hypotheses of
-`checkSpectrum_full_axis_coverage` hold in production. -/
+/-- `check_spectrum`'s own layout (the whole reduced axis, any transverse layout that tiles the
+slice) is prepared, so the hypotheses of `checkSpectrum_full_axis_coverage` hold in
+production. -/
 theorem prepared_full_axis {B realLen : ℕ} {x : RankInput} (hdata : B * x.localLen = x.dataLen)
     (hlen : 0 < x.localLen) (hs : 0 < x.stride) (hr : 0 < realLen)
     (hdvd : (realLen / 2 + 1) * x.stride ∣ x.localLen) :
@@ -942,8 +885,8 @@ theorem checkVisitTrace_eq_nil {line realLen B localLen stride : ℕ} (h : B = 0
   · simp [checkVisitTrace, chunkCount, endpointBatchChunk]
   · simp [checkVisitTrace, forEachBoundaryEndpointOffset, parseBoundaryEndpointLayout]
 
-/-- `real_len = 1`, one batch, one transverse point: offset `0` is visited by the
-MAX pass and again by the SUM pass. -/
+/-- `real_len = 1`, one batch, one transverse point: offset `0` is visited by the MAX pass and
+again by the SUM pass. -/
 theorem checkVisitTrace_witness :
     checkVisitTrace 1 1 1 1 1 = [(.max, ⟨0, 0, 0⟩), (.sum, ⟨0, 0, 0⟩)] := by decide
 
@@ -953,8 +896,7 @@ section Cover
 
 variable {T : Type} [DecidableEq T]
 
-/-- Every point of `S` occurs in exactly one rank's list, once, and no other
-point occurs. -/
+/-- Every point of `S` occurs in exactly one rank's list, once, and no other point occurs. -/
 def Partitions (pts : ι → List T) (S : Finset T) : Prop :=
   ∀ t, ∑ r ∈ R, (pts r).count t = if t ∈ S then 1 else 0
 
@@ -977,8 +919,7 @@ theorem sum_map_eq_sum_count (l : List T) (h : T → ℝ) {U : Finset T} (hU : �
   exact Finset.sum_subset (fun t ht => hU t (List.mem_toFinset.1 ht)) fun t _ ht => by
     simp [List.count_eq_zero.2 (fun hm => ht (List.mem_toFinset.2 hm))]
 
-/-- A partition turns the SUM all-reduce of per-rank list sums into one sum over
-the plane. -/
+/-- A partition turns the SUM all-reduce of per-rank list sums into one sum over the plane. -/
 theorem partition_sum {pts : ι → List T} {S : Finset T} (hp : Partitions (R := R) pts S)
     (h : T → ℝ) : ∑ r ∈ R, ((pts r).map h).sum = ∑ t ∈ S, h t := by
   let U := S ∪ R.biUnion fun r => (pts r).toFinset
@@ -1006,8 +947,8 @@ theorem partition_mem {pts : ι → List T} {S : Finset T} (hp : Partitions (R :
     have := List.count_pos_iff.2 ht
     omega
 
-/-- A partition turns the MAX all-reduce of per-rank maxima (each from `0`) into
-the maximum over the plane, attained when the plane is nonempty. -/
+/-- A partition turns the MAX all-reduce of per-rank maxima (each from `0`) into the maximum over
+the plane, attained when the plane is nonempty. -/
 theorem partition_max {pts : ι → List T} {S : Finset T} (hp : Partitions (R := R) pts S)
     (h : T → ℝ) (hnn : ∀ t, 0 ≤ h t) :
     (∀ t ∈ S, h t ≤ R.sup' H fun r => ((pts r).map h).foldr max 0) ∧
@@ -1027,8 +968,8 @@ theorem partition_max {pts : ι → List T} {S : Finset T} (hp : Partitions (R :
     · obtain ⟨t, ht, rfl⟩ := List.mem_map.1 hx
       exact ⟨t, (partition_mem hp).2 ⟨r, hr, ht⟩, hx'.symm⟩
 
-/-- The points a rank visits at bin `k`: every transverse `(outer, inner)`,
-mapped to a global point by `tr`, when the rank owns `k`. -/
+/-- The points a rank visits at bin `k`: every transverse `(outer, inner)`, mapped to a global
+point by `tr`, when the rank owns `k`. -/
 def ownedPoints (localAxisLen gas outerCount stride : ℕ) (tr : ℕ → ℕ → T) (k : ℕ) : List T :=
   if gas ≤ k ∧ k < gas + localAxisLen then
     (List.range outerCount).flatMap fun o => (List.range stride).map (tr o)
@@ -1054,8 +995,8 @@ theorem flatMap_range_ite {α : Type} (n q₀ : ℕ) (f : ℕ → List α) :
       · simp [h, h', show ¬ q₀ < n + 1 by omega]
 
 omit [DecidableEq T] in
-/-- The values one rank reports for plane `planeOfBin k` are its owned points'
-values, in walk order. -/
+/-- The values one rank reports for plane `planeOfBin k` are its owned points' values, in walk
+order. -/
 theorem sliceWalk_plane_values {x : RankInput} {A gas realLen k b : ℕ} {l : Layout}
     (tr : ℕ → ℕ → T) (val : T → Value)
     (h : parseBoundaryEndpointLayout x.localLen x.localLen A gas x.stride realLen = .ok (some l))
@@ -1101,14 +1042,9 @@ theorem finiteAt_of_plane_values {es : List Entry} {p : ℕ} {pts : List T} {val
   rw [List.filter_eq_self.2 fun e he => by
     obtain ⟨t, -, ht⟩ := List.mem_map.1 (h ▸ List.mem_map_of_mem he); exact ht ▸ hfin t]
 
-/-- Rank `r` owns `[gas r, gas r + A r)` of the reduced axis and maps its
-transverse coordinate `(outer, inner)` at bin `k` to the global point
-`tr r k outer inner`; `hdata` says its buffer holds the global value `val b` of
-that point. If, for every constrained bin `k`, the ranks' owned points
-partition the global plane `S k` (`hpart`), then the reduced statistics of
-`reduce_chunks` are exactly the statistics of `val b` over `S k`: the MAX
-all-reduce bounds and attains `|im|`, and the SUM all-reduces are the global
-norms. The partition is a hypothesis about the distribution, not proved here. -/
+/-- Rank `r` owns `[gas r, gas r + A r)` of the reduced axis and maps its transverse coordinate
+`(outer, inner)` at bin `k` to the global point `tr r k outer inner`; `hdata` says its buffer
+holds the global value `val b` of that point. -/
 theorem rankWalks_cover_plane (inputs : ι → RankInput) (A gas : ι → ℕ) (realLen : ℕ)
     (tr : ι → ℕ → ℕ → ℕ → T) (S : ℕ → Finset T) (val : ℕ → T → Value) (tolFinite : Bool)
     (hparse : ∀ r ∈ R, ∃ l, parseBoundaryEndpointLayout (inputs r).localLen (inputs r).localLen
@@ -1146,10 +1082,8 @@ theorem rankWalks_cover_plane (inputs : ι → RankInput) (A gas : ι → ℕ) (
   · simp only [stats, globalPlane, hsum]
   · simp only [stats, globalPlane, hsum]
 
-/-- The ranks' reduced-axis ranges partition `[0, real_len / 2 + 1)` and they
-share one transverse layout (`outerCount = oc`, `stride = s`), as in the Rust
-partial-axis test. Then each constrained bin's plane, the points
-`(k, outer, inner)`, is partitioned by the ranks' owned points. -/
+/-- The ranks' reduced-axis ranges partition `[0, real_len / 2 + 1)` and they share one transverse
+layout (`outerCount = oc`, `stride = s`), as in the Rust partial-axis test. -/
 theorem axisSplit_partitions (inputs : ι → RankInput) (A gas : ι → ℕ) {realLen oc s k : ℕ}
     (hoc : ∀ r ∈ R, (inputs r).localLen / (A r * (inputs r).stride) = oc)
     (hs : ∀ r ∈ R, (inputs r).stride = s)
@@ -1175,8 +1109,8 @@ theorem axisSplit_partitions (inputs : ι → RankInput) (A gas : ι → ℕ) {r
     unfold ownedPoints; rw [hoc r hr, hs r hr]; split_ifs <;> simp [hLeq]]
   rw [Finset.sum_ite, Finset.sum_const, Finset.sum_const_zero, hax k hkl, one_smul, add_zero, hL]
 
-/-- `rankWalks_cover_plane` for ranks that split the reduced axis: the reduced
-statistics of bin `k` are those of all `oc * s` transverse points of the bin. -/
+/-- `rankWalks_cover_plane` for ranks that split the reduced axis: the reduced statistics of bin
+`k` are those of all `oc * s` transverse points of the bin. -/
 theorem axisSplit_cover_plane (inputs : ι → RankInput) (A gas : ι → ℕ) {realLen oc s : ℕ}
     (val : ℕ → ℕ × ℕ × ℕ → Value) (tolFinite : Bool)
     (hoc : ∀ r ∈ R, (inputs r).localLen / (A r * (inputs r).stride) = oc)
@@ -1205,16 +1139,14 @@ theorem axisSplit_cover_plane (inputs : ι → RankInput) (A gas : ι → ℕ) {
   · rw [h3, Finset.sum_product, Finset.sum_singleton, Finset.sum_product]
   · rw [h4, Finset.sum_product, Finset.sum_singleton, Finset.sum_product]
 
-/-- The two-rank split of the Rust partial-axis test satisfies the axis
-partition hypothesis. -/
+/-- The two-rank split of the Rust partial-axis test satisfies the axis partition hypothesis. -/
 theorem axisSplit_witness :
     ∀ k < 6 / 2 + 1, (Finset.univ.filter fun r : Fin 2 => ![0, 2] r ≤ k ∧ k < ![0, 2] r + ![2, 2] r).card = 1 := by
   decide
 
-/-- The hypotheses of `axisSplit_cover_plane` hold for the two-rank split of
-`real_len = 6` (rank 0 owns DC, rank 1 Nyquist, every value `i`): both
-constrained bins reduce to `max |im| = 1` and `‖im‖ = √2`, although each rank
-sees only one of them. -/
+/-- The hypotheses of `axisSplit_cover_plane` hold for the two-rank split of `real_len = 6` (rank
+0 owns DC, rank 1 Nyquist, every value `i`): both constrained bins reduce to `max |im| = 1`
+and `‖im‖ = √2`, although each rank sees only one of them. -/
 theorem axisSplit_cover_witness :
     let inputs : Fin 2 → RankInput := fun _ => ⟨true, fun _ => ⟨true, 0, 1⟩, 4, 4, 2⟩
     let gas : Fin 2 → ℕ := ![0, 2]
@@ -1238,12 +1170,11 @@ theorem axisSplit_cover_witness :
 def planePoints {N : ℕ} (full : Coord N) (a : Fin N) (k : ℕ) : Finset (Coord N) :=
   (Fintype.piFinset fun i => Finset.range (full i)).filter fun g => g a = k
 
-/-- Refinement of `Spec.DistributedFft.BoundaryStatistics`: when the ranks'
-buffers hold the post-transverse boundary values (`hval`, `hdata`) and their
-owned points partition every constrained global plane (`hpart`), the reduced
-statistics of `reduce_chunks` are the Spec's per-plane statistics, so
-`reduceEndpointChunks_accepted_iff` decides `SpectrumAccepted` of the Spec's
-planes. -/
+/-- Refinement of `Spec.DistributedFft.BoundaryStatistics`: when the ranks' buffers hold the
+post-transverse boundary values (`hval`, `hdata`) and their owned points partition every
+constrained global plane (`hpart`), the reduced statistics of `reduce_chunks` are the Spec's
+per-plane statistics, so `reduceEndpointChunks_accepted_iff` decides `SpectrumAccepted` of the
+Spec's planes. -/
 theorem rankWalks_boundaryStatistics {N : ℕ} (p : Plan N) (a : Fin N) (norm : FftNorm)
     (input : Fin p.extra.prod → Field N) (inputs : ι → RankInput) (A gas : ι → ℕ)
     (tr : ι → ℕ → ℕ → ℕ → Coord N) (val : ℕ → Coord N → Value) (tolFinite : Bool)
