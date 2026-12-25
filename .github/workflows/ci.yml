@@ -19,13 +19,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Record toolchain versions
-        run: |
-          set -euo pipefail
-          . /etc/os-release; echo "$PRETTY_NAME"
-          echo "image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
-          git rev-parse HEAD
-          rustc -Vv
-          cargo -V
+        run: .github/scripts/toolchain.sh record local-fft
       - name: Run local FFT tests without optional features
         run: cargo test -p pencil-fft --no-default-features --profile ci --locked
 
@@ -72,23 +66,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
       - name: Install serial HDF5 and Clippy
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes libhdf5-dev pkg-config
-          pkg-config --modversion hdf5-serial
-          rustup component add clippy
-
+        run: .github/scripts/toolchain.sh install serial-hdf5
       - name: Record toolchain versions
-        run: |
-          set -euo pipefail
-          . /etc/os-release; echo "$PRETTY_NAME"
-          echo "image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
-          git rev-parse HEAD
-          rustc -Vv
-          cargo -V
-          dpkg-query -W libhdf5-dev
+        run: .github/scripts/toolchain.sh record serial-hdf5
 
       - name: Check serial HDF5 dependency boundary
         run: |
@@ -125,9 +106,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install MPI toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes libopenmpi-dev openmpi-bin libclang-dev
+        run: .github/scripts/toolchain.sh install downstream-communicator
 
       - name: Exactly one rsmpi-rt, at 0.9.0
         run: |
@@ -160,32 +139,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
       - name: Install MPI toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes libopenmpi-dev openmpi-bin libhdf5-openmpi-dev libfftw3-double3 libfftw3-single3 pkg-config libclang-dev
-
-      - name: Install Rust components
-        run: rustup component add rustfmt clippy
-
+        run: .github/scripts/toolchain.sh install rust
       - name: Record toolchain versions
-        run: |
-          set -euo pipefail
-          . /etc/os-release; echo "$PRETTY_NAME"
-          echo "image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
-          git rev-parse HEAD
-          rustc -Vv
-          cargo -V
-          ompi_info --version | sed -n 1p
-          dpkg-query -W openmpi-bin libopenmpi-dev
-          dpkg-query -W libhdf5-openmpi-dev
-
+        run: .github/scripts/toolchain.sh record rust
       - name: Verify parallel HDF5 pkg-config discovery
-        run: |
-          pkg-config --exists hdf5-openmpi
-          pkg-config --exists hdf5
-          pkg-config --modversion hdf5-openmpi
+        run: .github/scripts/toolchain.sh check-hdf5
 
       - name: Restore Cargo build data
         id: cargo-cache
@@ -224,157 +183,10 @@ jobs:
         run: cargo test -p pencil-fft --features system --lib --profile ci --locked
 
       - name: Run array and FFT MPI matrices
-        run: |
-          set -euo pipefail
-          for suite in topology pencil array many array_access collectives; do
-            ranks="1 4"
-            if [[ "$suite" == array_access || "$suite" == collectives ]]; then
-              ranks="1 4 6"
-            fi
-            for n in $ranks; do
-              echo "== $suite: $n ranks =="
-              mpiexec --oversubscribe -n "$n" cargo test -p pencil-array --features system \
-                --test "$suite" --profile ci --locked -- --nocapture --test-threads=1
-            done
-          done
-          for n in 1 4 6; do
-            for suite in local_transpose alltoallv_transpose; do
-              if [[ "$n" == 6 && "$suite" == local_transpose ]]; then continue; fi
-              echo "== $suite: $n ranks =="
-              timeout --foreground 120s mpiexec --oversubscribe -n "$n" \
-                cargo test -p pencil-array --features system --test "$suite" --profile ci --locked -- --nocapture --test-threads=1
-            done
-            for suite in distributed_unified_c2c distributed_unified_real distributed_unified_no_alloc; do
-              echo "== $suite: $n ranks =="
-              timeout --foreground 240s mpiexec --oversubscribe -n "$n" \
-                cargo test -p pencil-fft --features system --test "$suite" \
-                  --profile ci --locked -- --nocapture --test-threads=1
-            done
-          done
+        run: .github/scripts/mpi-matrix.sh rust-mpi
 
       - name: Run FFT, array-operation, named-I/O, and execution-contract matrices
-        run: |
-          set -euo pipefail
-          log=$(mktemp)
-          trap 'rm -f "$log"' EXIT
-          run_one() {
-            if ! "$@" >"$log" 2>&1; then
-              cat "$log"
-              return 1
-            fi
-            cat "$log"
-            # libtest writes "test result: ", "ok" and the counts separately, so other
-            # ranks can split the line. The counts arrive whole: match only them.
-            grep -Eq '[.] 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out' "$log"
-          }
-          for n in 1 2 4 6; do
-            run_one timeout --kill-after=5s 240s \
-              mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-io \
-                --no-default-features --features system --lib --profile ci --locked \
-                tests::mpi_payload_limit_precedes_allocation -- \
-                --exact --ignored --nocapture --test-threads=1
-          done
-          run_one timeout --kill-after=5s 240s \
-            mpiexec --oversubscribe -n 2 \
-            cargo test -p pencil-io --features system,parallel-hdf5 --lib --profile ci --locked \
-              tests::mpi_payload_limit_precedes_allocation -- \
-              --exact --ignored --nocapture --test-threads=1
-          run_one timeout --kill-after=5s 240s \
-            mpiexec --oversubscribe -n 2 \
-            cargo test -p pencil-array --features system --lib --profile ci --locked \
-              point_to_point_transpose::tests::fused_descriptor_and_failure_precedence -- \
-              --exact --ignored --nocapture --test-threads=1
-          run_one timeout --kill-after=5s 240s \
-            mpiexec --oversubscribe -n 2 \
-            cargo test -p pencil-fft --features system --lib --profile ci --locked \
-              distributed::agreement_tests::fft_fused_descriptor_chunk_boundaries_and_precedence -- \
-              --exact --ignored --nocapture --test-threads=1
-          for n in 1 4 6; do
-            run_one timeout --kill-after=5s 240s \
-              mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-array --features system --test spatial_remap --profile ci --locked -- \
-                --nocapture --test-threads=1
-            run_one timeout --kill-after=5s 240s \
-              mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-array --features system --lib --profile ci --locked \
-                spatial_remap::tests::mpi_preflight_failure_preserves_all_plan_state -- \
-                --exact --ignored --nocapture --test-threads=1
-            run_one timeout --kill-after=5s 240s \
-              mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-fft --features system,fftw --test distributed_unified_fftw \
-                --profile ci --locked distributed_unified_fftw_one_mpi_binary -- --exact --ignored --nocapture --test-threads=1
-            run_one timeout --kill-after=5s 240s \
-              mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-fft --features system --test distributed_r2r \
-                --profile ci --locked distributed_r2r_oracle_matrix_and_negative_contracts -- \
-                --exact --nocapture --test-threads=1
-            run_one timeout --kill-after=5s 240s \
-              mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-fft --features system --lib --profile ci --locked \
-                distributed::unified::spectrum::tests::endpoint_reductions_are_chunked -- \
-                --exact --ignored --nocapture --test-threads=1
-            run_one timeout --kill-after=5s 240s \
-              mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-fft --features system --lib --profile ci --locked \
-                distributed::unified::tests::collective_agreement_rank_asymmetry_and_in_place_poison -- \
-                --exact --ignored --nocapture --test-threads=1
-            for suite in array_ops timing_overlap multi_input external_views mapped_reduction_alloc; do
-              run_one timeout --kill-after=5s 240s \
-                mpiexec --oversubscribe -n "$n" \
-                cargo test -p pencil-array --features system --test "$suite" --profile ci --locked -- \
-                  --nocapture --test-threads=1
-            done
-            run_one timeout --kill-after=5s 240s \
-              mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-fft --features system --test collections --profile ci --locked -- \
-                --nocapture --test-threads=1
-            for suite in named_mpi named_hdf5 new_options collections named_collections hdf5_filters catalog chunked hdf5_session external_views_io; do
-              run_one timeout --kill-after=5s 240s \
-                mpiexec --oversubscribe -n "$n" \
-                cargo test -p pencil-io --features system,parallel-hdf5 --test "$suite" --profile ci --locked -- \
-                  --nocapture --test-threads=1
-            done
-            run_one timeout --kill-after=5s 240s \
-              mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-io --features system,parallel-hdf5 --test mpi_session --profile ci --locked \
-                mpi_file_session_lifecycle_and_collective_errors -- --exact --nocapture --test-threads=1
-            run_one timeout --kill-after=5s 240s \
-              mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-io --features system,parallel-hdf5 --lib --profile ci --locked \
-                tests::post_cleanup_errors_preserve_destination_and_valid_commits -- --exact --nocapture --test-threads=1
-          done
-          # Issue #38: rank-dependent decomposition mismatch, exact two-rank example.
-          for suite in named_mpi named_hdf5; do
-            run_one timeout --kill-after=5s 240s \
-              mpiexec --oversubscribe -n 2 \
-              cargo test -p pencil-io --features system,parallel-hdf5 --test "$suite" --profile ci --locked -- \
-                --nocapture --test-threads=1
-          done
-          # Whole-process Rust live-byte peak for the read paths; one rank only.
-          run_one timeout --kill-after=5s 240s \
-            mpiexec --oversubscribe -n 1 \
-            cargo test -p pencil-io --no-default-features --features system \
-              --test staging_memory --profile ci --locked staging_peak_is_one_payload -- \
-              --exact --nocapture --test-threads=1
-          run_one timeout --kill-after=5s 240s \
-            mpiexec --oversubscribe -n 1 \
-            cargo test -p pencil-io --features system,hdf5,parallel-hdf5 \
-              --test staging_memory --profile ci --locked staging_peak_is_one_payload -- \
-              --exact --nocapture --test-threads=1
-          run_one timeout --kill-after=5s 240s \
-            cargo test -p pencil-io --features system,parallel-hdf5 --lib --profile ci --locked \
-              named_mpi::session::tests::native_cleanup_failstop_children -- --exact --ignored --nocapture --test-threads=1
-          run_one timeout --kill-after=5s 120s \
-            cargo test -p pencil-io --features system,parallel-hdf5 --test mpi_session --profile ci --locked \
-              mpi_file_session_active_drop_is_failstop -- --exact --ignored --nocapture --test-threads=1
-          for native in fftw_provider_load_is_typed_and_reports_planning_and_threads \
-                        fftw_dct_ii_iii_pair_and_dht_column_major_slabs_f32 \
-                        fftw_dct_ii_iii_pair_and_dht_column_major_slabs_f64; do
-            run_one timeout --kill-after=5s 120s \
-              cargo test -p pencil-fft --features system,fftw --test fftw_local --profile ci --locked "$native" -- \
-                --exact --ignored --nocapture --test-threads=1
-          done
+        run: .github/scripts/mpi-matrix.sh rust-contracts
 
       - name: Verify collection member panic fails stop rather than hangs
         run: |
@@ -403,27 +215,11 @@ jobs:
           done
 
       - name: Run pencil-io MPI-IO tests
-        run: |
-          for n in 1 2 4 6; do
-            timeout --foreground 120s mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-io --no-default-features --features system --test mpi_io --profile ci --locked \
-                -- --nocapture --test-threads=1
-          done
-
+        run: .github/scripts/mpi-matrix.sh rust-mpi-io
       - name: Run pencil-io parallel HDF5 tests
-        run: |
-          for n in 1 2 4 6; do
-            timeout --foreground 180s mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-io --features system,parallel-hdf5 --test hdf5_io --profile ci --locked \
-                -- --nocapture --test-threads=1
-          done
-
+        run: .github/scripts/mpi-matrix.sh rust-hdf5-io
       - name: Run pencil-io post-cleanup unit test in a fresh process
-        run: |
-          timeout --foreground 120s mpiexec --oversubscribe -n 1 \
-            cargo test -p pencil-io --features system,parallel-hdf5 --lib \
-              post_cleanup_errors_preserve_destination_and_valid_commits --profile ci --locked \
-              -- --nocapture --test-threads=1
+        run: .github/scripts/mpi-matrix.sh rust-post-cleanup
 
       - name: Run Clippy
         run: cargo clippy --workspace --features system --all-targets --locked -- -D warnings
@@ -471,43 +267,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      - name: Install MPI toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes libopenmpi-dev openmpi-bin libhdf5-openmpi-dev pkg-config libclang-dev
-      - name: Verify parallel HDF5 pkg-config discovery
-        run: |
-          pkg-config --exists hdf5-openmpi
-          pkg-config --exists hdf5
-          pkg-config --modversion hdf5-openmpi
-      - name: Install minimum supported Rust
-        run: rustup toolchain install 1.96.0 --profile minimal
-
+      - name: Install MPI toolchain and minimum supported Rust
+        run: .github/scripts/toolchain.sh install msrv
       - name: Record toolchain versions
-        run: |
-          set -euo pipefail
-          . /etc/os-release; echo "$PRETTY_NAME"
-          echo "image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
-          git rev-parse HEAD
-          rustc -Vv
-          cargo -V
-          rustc +1.96.0 -V
-          ompi_info --version | sed -n 1p
-          dpkg-query -W openmpi-bin libopenmpi-dev
-          dpkg-query -W libhdf5-openmpi-dev
+        run: .github/scripts/toolchain.sh record msrv
       - name: Check minimum supported Rust
-        run: cargo +1.96.0 check --workspace --features system --all-targets --locked
-
-      - name: Check pencil-io with optional HDF5 on minimum supported Rust
-        run: cargo +1.96.0 check -p pencil-io --features system,hdf5,parallel-hdf5 --all-targets --locked
-
-      - name: Check distributed FFT on minimum supported Rust
-        run: cargo +1.96.0 check -p pencil-fft --features system --all-targets --locked
-
-      - name: Check optional native FFTW targets on minimum supported Rust
-        run: |
-          cargo +1.96.0 check -p pencil-fft --features fftw --all-targets --locked
-          cargo +1.96.0 check -p pencil-fft --features system,fftw --all-targets --locked
+        run: .github/scripts/toolchain.sh check-msrv
 
   mpi-io-openmpi4:
     # Open MPI 4.1.6 OMPIO can lose collective writes without range locks
@@ -520,37 +285,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
       - name: Install Open MPI 4.1
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes libopenmpi-dev openmpi-bin libclang-dev pkg-config
-
+        run: .github/scripts/toolchain.sh install mpi-io-openmpi4
       - name: Record toolchain versions and require Open MPI 4.1
-        run: |
-          set -euo pipefail
-          . /etc/os-release; echo "$PRETTY_NAME"
-          echo "image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
-          git rev-parse HEAD
-          rustc -Vv
-          cargo -V
-          ompi_info --version | sed -n 1p
-          dpkg-query -W openmpi-bin libopenmpi-dev
-          ompi_info | grep -E 'MCA (io|fcoll|fbtl|fs):'
-          stat -f -c %T "$RUNNER_TEMP"
-          df -T "$RUNNER_TEMP"
-          # Read to the end: an early awk exit gives ompi_info SIGPIPE under pipefail.
-          mpi_version=$(ompi_info --parsable |
-            awk -F: '$1 == "ompi" && $2 == "version" && $3 == "full" {v = $4} END {print v}')
-          echo "detected Open MPI $mpi_version"
-          case "$mpi_version" in
-            4.1.*) ;;
-            *)
-              echo "this job verifies Open MPI 4.1.x; found '$mpi_version'" >&2
-              exit 1
-              ;;
-          esac
-          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+        run: .github/scripts/toolchain.sh record mpi-io-openmpi4
 
       - name: Build pencil-io MPI-IO tests
         run: |
@@ -560,90 +298,6 @@ jobs:
             --test external_views_io --test staging_memory
 
       - name: Run pencil-io MPI-IO matrix on Open MPI 4.1
-        run: |
-          set -euo pipefail
-          log=$(mktemp)
-          trap 'rm -f "$log"' EXIT
-          run_one() {
-            if ! "$@" >"$log" 2>&1; then
-              cat "$log"
-              return 1
-            fi
-            cat "$log"
-            # libtest writes "test result: ", "ok" and the counts separately, so other
-            # ranks can split the line. The counts arrive whole: match only them.
-            grep -Eq '[.] 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out' "$log"
-          }
-          run_named() {
-            local marker=$1
-            shift
-            run_one "$@" || return 1
-            grep -Fq "$marker" "$log"
-          }
-          for n in 1 4 6; do
-            for suite in named_mpi mpi_io new_options collections named_collections catalog chunked external_views_io; do
-              if [[ "$suite" == named_mpi ]]; then
-                run_named "NAMED_MPI_PASSED ranks=$n" timeout --kill-after=5s 240s \
-                  mpiexec --oversubscribe -n "$n" \
-                  cargo test -p pencil-io --no-default-features --features system --test "$suite" \
-                    --profile ci --locked -- --nocapture --test-threads=1
-              else
-                run_one timeout --kill-after=5s 240s \
-                  mpiexec --oversubscribe -n "$n" \
-                  cargo test -p pencil-io --no-default-features --features system --test "$suite" \
-                    --profile ci --locked -- --nocapture --test-threads=1
-              fi
-            done
-            run_one timeout --kill-after=5s 240s \
-              mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-io --no-default-features --features system --test mpi_session \
-                --profile ci --locked mpi_file_session_lifecycle_and_collective_errors -- \
-                --exact --nocapture --test-threads=1
-            run_one timeout --kill-after=5s 240s \
-              mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-io --no-default-features --features system --lib --profile ci --locked \
-                tests::post_cleanup_errors_preserve_destination_and_valid_commits -- \
-                --exact --nocapture --test-threads=1
-            run_one timeout --kill-after=5s 240s \
-              mpiexec --oversubscribe -n "$n" \
-              cargo test -p pencil-io --no-default-features --features system --lib --profile ci --locked \
-                tests::mpi_payload_limit_precedes_allocation -- \
-                --exact --ignored --nocapture --test-threads=1
-            if [[ "$n" == 4 ]]; then
-              # Ten successful four-rank named runs: one above plus these nine.
-              for _ in 1 2 3 4 5 6 7 8 9; do
-                run_named "NAMED_MPI_PASSED ranks=$n" timeout --kill-after=5s 240s \
-                  mpiexec --oversubscribe -n "$n" \
-                  cargo test -p pencil-io --no-default-features --features system --test named_mpi \
-                    --profile ci --locked -- --nocapture --test-threads=1
-              done
-            fi
-          done
-          # Whole-process Rust live-byte peak for the read paths; one rank only.
-          run_one timeout --kill-after=5s 240s \
-            mpiexec --oversubscribe -n 1 \
-            cargo test -p pencil-io --no-default-features --features system \
-              --test staging_memory --profile ci --locked staging_peak_is_one_payload -- \
-              --exact --nocapture --test-threads=1
-
+        run: .github/scripts/mpi-matrix.sh openmpi4-mpi
       - name: Run pencil-io fail-stop contracts outside mpiexec
-        run: |
-          set -euo pipefail
-          log=$(mktemp)
-          trap 'rm -f "$log"' EXIT
-          run_one() {
-            if ! "$@" >"$log" 2>&1; then
-              cat "$log"
-              return 1
-            fi
-            cat "$log"
-            # libtest writes "test result: ", "ok" and the counts separately, so other
-            # ranks can split the line. The counts arrive whole: match only them.
-            grep -Eq '[.] 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out' "$log"
-          }
-          run_one timeout --kill-after=5s 240s \
-            cargo test -p pencil-io --no-default-features --features system --lib --profile ci --locked \
-              named_mpi::session::tests::native_cleanup_failstop_children -- --exact --ignored --nocapture --test-threads=1
-          run_one timeout --kill-after=5s 120s \
-            cargo test -p pencil-io --no-default-features --features system --test mpi_session --profile ci --locked \
-              mpi_file_session_active_drop_is_failstop -- --exact --ignored --nocapture --test-threads=1
+        run: .github/scripts/mpi-matrix.sh openmpi4-failstop
