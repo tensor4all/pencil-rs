@@ -1,5 +1,5 @@
 use crate::{
-    ArrayError, GeometryError,
+    ArrayError, ExtraShape, GeometryError, Pencil,
     layout_kernel::{self, LayoutKernelError},
 };
 
@@ -18,11 +18,41 @@ pub(crate) fn local_storage_len(
     checked_product(&[local_len, extra_count])
 }
 
+pub(crate) fn pencil_storage_len<const N: usize, const M: usize>(
+    pencil: &Pencil<N, M>,
+    extra_shape: &ExtraShape,
+) -> Result<usize, ArrayError> {
+    Ok(local_storage_len(
+        pencil.local_len(),
+        extra_shape.element_count(),
+    )?)
+}
+
 pub(crate) fn check_storage_len(required: usize, actual: usize) -> Result<(), ArrayError> {
-    if actual != required {
-        return Err(ArrayError::StorageLengthMismatch { required, actual });
-    }
-    Ok(())
+    (actual == required)
+        .then_some(())
+        .ok_or(ArrayError::StorageLengthMismatch { required, actual })
+}
+
+pub(crate) fn try_reserve_vec<T, E>(len: usize, err: impl FnOnce(usize) -> E) -> Result<Vec<T>, E> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| err(len))?;
+    Ok(out)
+}
+
+pub(crate) fn try_array_vec<T>(required: usize) -> Result<Vec<T>, ArrayError> {
+    try_reserve_vec(required, |required| ArrayError::AllocationFailed {
+        required,
+    })
+}
+
+pub(crate) fn allocate_array_with<T>(
+    required: usize,
+    f: impl FnMut() -> T,
+) -> Result<Vec<T>, ArrayError> {
+    let mut storage = try_array_vec(required)?;
+    storage.resize_with(required, f);
+    Ok(storage)
 }
 
 #[cfg(test)]

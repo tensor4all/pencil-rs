@@ -484,8 +484,8 @@ fn spatial_remap_collective_contract_and_oracles() {
     for (ordinal, stage) in [
         (1, "collective descriptor"),
         (2, "owner request routes"),
-        (7, "request receive displacements"),
-        (16, "payload send buffer"),
+        (6, "request receive displacements"),
+        (15, "payload send buffer"),
     ] {
         let fault_source = Arc::clone(&source);
         let fault_destination = Arc::clone(&source);

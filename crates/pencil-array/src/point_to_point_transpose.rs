@@ -30,11 +30,11 @@ pub(crate) fn test_trace_finish() -> Vec<&'static str> {
     EVENT_TRACE.with(|trace| std::mem::take(&mut *trace.borrow_mut()))
 }
 
-use mpi::{collective::SystemOperation, datatype::Equivalence, request::scope, traits::*};
+use mpi::{datatype::Equivalence, request::scope, traits::*};
 
 use crate::{
     ExtraShape, ManyPencilArray, Pencil, PencilArrayView, PencilArrayViewMut,
-    preflight::{DescriptorAgreement, WORD_CHUNK, expand_for_max},
+    preflight::{DescriptorAgreement, agree_descriptor_and_bits},
     transpose::{
         CommunicationMode, OverlapError, POINT_TO_POINT_RESERVED_TAG, PreparedExchange,
         TransposeError, TransposePlanCore, TransposeTiming, TransposeWorkspace,
@@ -188,12 +188,12 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         receive_buffer: &[T],
         extra_count: usize,
     ) {
-        let self_peer = self.core.self_peer();
+        let self_peer = &self.core.peers[self.core.self_peer_index];
         copy_self_region(
             self_peer,
-            self.core.source().as_ref(),
+            self.core.source.as_ref(),
             source,
-            self.core.destination().as_ref(),
+            self.core.destination.as_ref(),
             destination,
             extra_count,
         );
@@ -226,7 +226,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         let extra_count = source.extra_shape().element_count();
         let prepared = execute_point_to_point_exchange(
             &self.core,
-            source.as_slice(),
+            || source.as_slice(),
             self.core
                 .prepare_execution(&source, &destination, workspace),
             workspace,
@@ -278,7 +278,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
             |prepared, send_buffer| {
                 pack_source(
                     &self.core,
-                    Some(self.core.self_peer().peer_coordinate),
+                    Some(self.core.peers[self.core.self_peer_index].peer_coordinate),
                     source.as_slice(),
                     send_buffer,
                     prepared.requirements.send_len,
@@ -297,6 +297,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
                 callback(destination.as_mut_slice())
             },
         )
+        .map(|_| ())
     }
 
     /// Executes the in-place transpose, then runs a callback on the destination.
@@ -322,58 +323,43 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
             CommunicationMode::PointToPoint.callback_in_place_operation(),
         )?;
         let extra_count = array.extra_shape().element_count();
-        let (destination_index, exchange) = match prepare_in_place(&self.core, array, workspace) {
-            Ok(prepared) => (Some(prepared.destination_index), Ok(prepared.exchange)),
-            Err(error) => (None, Err(OverlapError::Transpose(error))),
-        };
-        // The transport reserves and agrees before invoking pack. Delay poisoning
-        // until then so reservation failure is still an atomic preflight failure.
-        let guard_cell = std::cell::RefCell::new(None);
-        let result = execute_point_to_point_exchange_callback(
+        let preflight = prepare_in_place(&self.core, array, workspace).map_err(OverlapError::from);
+        let pending = PendingInPlace(std::cell::RefCell::new(None));
+        let prepared = execute_point_to_point_exchange_callback(
             &self.core,
-            exchange,
+            preflight,
             workspace,
             &agreement,
             |prepared, send_buffer| {
-                let mut guard = array
+                let mut g = array
                     .begin_in_place_write()
                     .expect("in-place callback preflight validated active state");
                 pack_source(
                     &self.core,
                     None,
-                    guard.storage_mut(),
+                    g.storage_mut(),
                     send_buffer,
                     prepared.requirements.send_len,
                     extra_count,
                 );
-                *guard_cell.borrow_mut() = Some(guard);
+                *pending.0.borrow_mut() = Some(g);
             },
             |send_buffer, receive_buffer| {
-                let mut guard = guard_cell.borrow_mut();
-                let destination = &mut guard.as_mut().expect("packing created guard").storage_mut()
+                let mut g = pending.0.borrow_mut();
+                let dst = &mut g.as_mut().expect("packing created guard").storage_mut()
                     [..receive_buffer.len()];
-                unpack_in_place(
-                    &self.core,
-                    destination,
-                    send_buffer,
-                    receive_buffer,
-                    extra_count,
-                );
+                unpack_in_place(&self.core, dst, send_buffer, receive_buffer, extra_count);
                 #[cfg(test)]
                 test_trace_event("unpack");
-                callback(destination)
+                callback(dst)
             },
-        );
-        if result.is_ok() {
-            let destination_index =
-                destination_index.expect("agreed in-place preflight has a destination layout");
-            guard_cell
-                .into_inner()
-                .expect("successful callback created guard")
-                .commit(destination_index)
-                .map_err(|error| OverlapError::Transpose(error.into()))?;
-        }
-        result
+        )?;
+        pending
+            .0
+            .into_inner()
+            .expect("successful callback created guard")
+            .commit(prepared.destination_index)
+            .map_err(|e| OverlapError::Transpose(e.into()))
     }
 
     /// Executes the transpose by replacing the active layout in shared storage.
@@ -443,21 +429,16 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         let agreement =
             self.begin_agreement::<T>(array.extra_shape(), array.extra_shape(), operation)?;
         let extra_count = array.extra_shape().element_count();
-        let (destination_index, exchange) = match prepare_in_place(&self.core, array, workspace) {
-            Ok(prepared) => (Some(prepared.destination_index), Ok(prepared.exchange)),
-            Err(error) => (None, Err(error)),
-        };
-        let active = exchange.is_ok().then(|| {
-            array
-                .active_view()
-                .expect("collective in-place preflight validated the active source")
-        });
-        // A failed preflight cannot pack; agreement returns before `&[]` would be read.
-        let source = active.as_ref().map_or(&[][..], PencilArrayView::as_slice);
-        let exchange = execute_point_to_point_exchange(
+        let preflight = prepare_in_place(&self.core, array, workspace);
+        let prepared = execute_point_to_point_exchange(
             &self.core,
-            source,
-            exchange,
+            || {
+                array
+                    .active_view()
+                    .expect("preflight validated source")
+                    .storage
+            },
+            preflight,
             workspace,
             &agreement,
             timing.as_deref_mut(),
@@ -467,8 +448,8 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
             finish_in_place(
                 &self.core,
                 array,
-                destination_index.expect("agreed in-place preflight has a destination layout"),
-                &exchange,
+                prepared.destination_index,
+                &prepared.exchange,
                 workspace,
                 extra_count,
             );
@@ -482,7 +463,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         destination: &ExtraShape,
         operation: u64,
     ) -> Result<Agreement, TransposeError> {
-        let comm = self.core.source().topology().cartesian();
+        let comm = self.core.source.topology().cartesian();
         let (len, words) =
             checked_execute_words::<_, T, N, M>(&self.core, comm, source, destination, operation)?;
         Ok(Agreement {
@@ -496,6 +477,10 @@ struct Agreement {
     extra_count: usize,
     descriptor: DescriptorAgreement,
 }
+
+struct PendingInPlace<'a, T, const N: usize, const M: usize>(
+    std::cell::RefCell<Option<crate::many::LayoutWriteGuard<'a, T, N, M>>>,
+);
 
 /// Compare the last chunk and reduce two failure bits in the same MAX.
 ///
@@ -512,23 +497,16 @@ fn agree_preflight_and_reservation<C: CommunicatorCollectives, T, E: From<Transp
 ) -> Result<T, E> {
     let preflight_ok = local.is_ok();
     let reservation_ok = preflight_ok && reserved;
-    let tail = agreement.tail();
-    let len = tail.len();
-    let count = 2 * len + 2;
-    let mut wire = [0u64; 2 * WORD_CHUNK + 2];
-    let mut result = [0u64; 2 * WORD_CHUNK + 2];
-    wire[0] = u64::from(!preflight_ok);
-    wire[1] = u64::from(!reservation_ok);
-    expand_for_max(tail, &mut wire[2..count]);
-    comm.all_reduce_into(&wire[..count], &mut result[..count], SystemOperation::max());
-    let (max, inverted_min) = result[2..count].split_at(len);
-    if !agreement.prefix_equal() || max.iter().zip(inverted_min).any(|(&a, &b)| a != !b) {
-        return Err(TransposeError::CollectiveDescriptorMismatch.into());
-    }
-    if result[0] != 0 {
+    let [preflight_failed, reservation_failed] = agree_descriptor_and_bits(
+        comm,
+        agreement,
+        [u64::from(!preflight_ok), u64::from(!reservation_ok)],
+    )
+    .ok_or(TransposeError::CollectiveDescriptorMismatch)?;
+    if preflight_failed != 0 {
         return Err(local.err().unwrap_or(peer_error));
     }
-    if result[1] != 0 {
+    if reservation_failed != 0 {
         return Err(if reservation_ok {
             peer_error
         } else {
@@ -539,9 +517,9 @@ fn agree_preflight_and_reservation<C: CommunicatorCollectives, T, E: From<Transp
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_point_to_point_exchange_core<'p, T, E, R, P, A, const N: usize, const M: usize>(
+fn execute_point_to_point_exchange_core<'p, S, T, E, R, P, A, const N: usize, const M: usize>(
     plan: &'p TransposePlanCore<N, M>,
-    preflight: Result<PreparedExchange<'p>, E>,
+    preflight: Result<S, E>,
     workspace: &mut TransposeWorkspace<T>,
     agreement: &Agreement,
     peer_error: E,
@@ -549,21 +527,22 @@ fn execute_point_to_point_exchange_core<'p, T, E, R, P, A, const N: usize, const
     pack: P,
     after_receive: A,
     mut timing: Option<&mut TransposeTiming>,
-) -> Result<(PreparedExchange<'p>, R), E>
+) -> Result<(S, R), E>
 where
+    S: AsRef<PreparedExchange<'p>>,
     T: Equivalence + Copy,
     P: FnOnce(&PreparedExchange<'p>, &mut [T]),
     A: FnOnce(&[T], &[T]) -> R,
     E: From<TransposeError>,
 {
     let extra_count = agreement.extra_count;
-    let local = plan.self_peer();
+    let local = &plan.peers[plan.self_peer_index];
     let self_coordinate = local.peer_coordinate;
     scope(|send_scope| {
         let mut send_requests = Vec::new();
         let mut receive_requests = Vec::new();
         let (receive_slots, send_slots) = match preflight.as_ref() {
-            Ok(prepared) => plan.request_counts(prepared),
+            Ok(prepared) => plan.request_counts(prepared.as_ref()),
             Err(_) => (0, 0),
         };
         // Reserve the actual request vectors before packing or posting.
@@ -577,27 +556,27 @@ where
         #[cfg(test)]
         let reserved = reserved && !FAIL_RESERVATION.replace(false);
         let prepared = agree_preflight_and_reservation(
-            plan.source().topology().cartesian(),
+            plan.source.topology().cartesian(),
             &agreement.descriptor,
             preflight,
             reserved,
             peer_error,
             local_reservation_error,
         )?;
-        let send_len = prepared.requirements.send_len;
-        let receive_len = prepared.requirements.receive_len;
+        let send_len = prepared.as_ref().requirements.send_len;
+        let receive_len = prepared.as_ref().requirements.receive_len;
         timed(timing.as_deref_mut().map(|t| &mut t.pack), || {
-            pack(&prepared, &mut workspace.send_buffer[..send_len]);
+            pack(prepared.as_ref(), &mut workspace.send_buffer[..send_len]);
         });
         scope(|receive_scope| {
             let mut receive_requests = receive_requests;
             let subcommunicator = timed(timing.as_deref_mut().map(|t| &mut t.post_receive), || {
                 let subcommunicator = plan
-                    .source()
+                    .source
                     .topology()
-                    .subcommunicator(plan.changed_topology_axis());
+                    .subcommunicator(plan.changed_topology_axis);
                 let mut receive_tail = &mut workspace.receive_buffer[..receive_len];
-                for peer in plan.peers() {
+                for peer in &plan.peers {
                     let count = peer
                         .receive_spatial_len
                         .checked_mul(extra_count)
@@ -626,7 +605,7 @@ where
             });
             let send_buffer = &workspace.send_buffer[..send_len];
             // Peer metadata stays in subcommunicator rank order. Rotate only the posts.
-            let (before, from_self) = plan.peers().split_at(local.peer_rank as usize);
+            let (before, from_self) = plan.peers.split_at(local.peer_rank as usize);
             for peer in from_self.iter().chain(before) {
                 let count = peer.send_spatial_len * extra_count;
                 if count == 0 || peer.peer_coordinate == self_coordinate {
@@ -671,21 +650,22 @@ where
     })
 }
 
-fn execute_point_to_point_exchange_callback<'p, T, P, F, E, const N: usize, const M: usize>(
+fn execute_point_to_point_exchange_callback<'p, S, T, P, F, E, const N: usize, const M: usize>(
     plan: &'p TransposePlanCore<N, M>,
-    preflight: Result<PreparedExchange<'p>, OverlapError<E>>,
+    preflight: Result<S, OverlapError<E>>,
     workspace: &mut TransposeWorkspace<T>,
     agreement: &Agreement,
     pack: P,
     callback: F,
-) -> Result<(), OverlapError<E>>
+) -> Result<S, OverlapError<E>>
 where
+    S: AsRef<PreparedExchange<'p>>,
     T: Equivalence + Copy,
     P: FnOnce(&PreparedExchange<'p>, &mut [T]),
     F: FnOnce(&[T], &[T]) -> Result<(), E>,
     E: std::fmt::Debug,
 {
-    let (_, callback_result) = execute_point_to_point_exchange_core(
+    let (prepared, callback_result) = execute_point_to_point_exchange_core(
         plan,
         preflight,
         workspace,
@@ -707,13 +687,13 @@ where
         Err(_) => 2,
     };
     let mut status = 0i32;
-    plan.source().topology().cartesian().all_reduce_into(
+    plan.source.topology().cartesian().all_reduce_into(
         &local_status,
         &mut status,
         mpi::collective::SystemOperation::max(),
     );
     match callback_result {
-        Ok(Ok(())) if status == 0 => Ok(()),
+        Ok(Ok(())) if status == 0 => Ok(prepared),
         Ok(Err(error)) if status == 1 => Err(OverlapError::Callback(error)),
         Err(payload) => std::panic::resume_unwind(payload),
         _ if status == 2 => Err(OverlapError::PeerPanicked),
@@ -721,17 +701,18 @@ where
     }
 }
 
-fn execute_point_to_point_exchange<'p, T, const N: usize, const M: usize>(
+fn execute_point_to_point_exchange<'p, 'a, S, T, const N: usize, const M: usize>(
     plan: &'p TransposePlanCore<N, M>,
-    source_storage: &[T],
-    preflight: Result<PreparedExchange<'p>, TransposeError>,
+    source_storage: impl FnOnce() -> &'a [T],
+    preflight: Result<S, TransposeError>,
     workspace: &mut TransposeWorkspace<T>,
     agreement: &Agreement,
     timing: Option<&mut TransposeTiming>,
     skip_self_pack: bool,
-) -> Result<PreparedExchange<'p>, TransposeError>
+) -> Result<S, TransposeError>
 where
-    T: Equivalence + Copy,
+    S: AsRef<PreparedExchange<'p>>,
+    T: Equivalence + Copy + 'a,
 {
     let (prepared, ()) = execute_point_to_point_exchange_core(
         plan,
@@ -743,8 +724,8 @@ where
         |prepared, send_buffer| {
             pack_source(
                 plan,
-                skip_self_pack.then_some(plan.self_peer().peer_coordinate),
-                source_storage,
+                skip_self_pack.then_some(plan.peers[plan.self_peer_index].peer_coordinate),
+                source_storage(),
                 send_buffer,
                 prepared.requirements.send_len,
                 agreement.extra_count,

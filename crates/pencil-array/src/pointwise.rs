@@ -1,6 +1,6 @@
 use crate::{
     ArrayError, PencilArray, PencilArrayView, PencilArrayViewMut,
-    checked::checked_product,
+    checked::{checked_product, try_array_vec},
     layout_kernel::{self, LayoutKernelError},
 };
 use thiserror::Error;
@@ -34,6 +34,37 @@ pub enum PointwiseError {
     Array(#[from] ArrayError),
 }
 
+macro_rules! run_pointwise_fixed {
+    ($plan:expr, $out:expr, [$($stride:expr),+], [$($view:expr),+], |$slot:ident, ($($elem:ident),+)| $body:expr) => {{
+        if $plan.spatial == 0 {
+            return Ok(());
+        }
+        let spatial = $plan.spatial;
+        let strides = [$($stride),+];
+        let mut bases = strides.each_ref().map(|_| 0usize);
+        let ($($elem,)+) = ($($view.as_slice(),)+);
+        for_each_output_point(
+            &$plan,
+            &strides,
+            &mut bases,
+            $out,
+            &mut (),
+            |(), b| {
+                let mut b = b.iter();
+                ($({
+                    let &bi = b.next().unwrap();
+                    &$elem[bi..bi + spatial]
+                },)+)
+            },
+            |(), $slot, &($($elem,)+), k| {
+                $(let $elem = &$elem[k];)+
+                $body
+            },
+        );
+        Ok(())
+    }};
+}
+
 /// Applies `f` to two views with identical spatial layouts and equal extra rank.
 /// Extra dimensions broadcast from extent one (including one to zero).
 /// Scalar operands can be captured by `f`. Uses O(extra rank) metadata, no input
@@ -48,37 +79,17 @@ pub fn pointwise2_views<A, B, U, F, const N: usize, const M: usize>(
 where
     F: FnMut(&A, &B) -> U,
 {
-    validate_two_inputs(
-        &left,
-        &right,
-        output.pencil(),
-        output.extra_shape().dimensions(),
-    )?;
-    let (plan, left_strides) =
-        OutputPlan::new(&left, output.pencil(), output.extra_shape().dimensions())?;
-    let right_strides = plan.input(output.pencil(), &right)?;
-    if plan.spatial == 0 {
-        return Ok(());
-    }
-    let spatial = plan.spatial;
-    let ls = left.as_slice();
-    let rs = right.as_slice();
-    let os = output.as_mut_slice();
-    for_each_output_point(
-        &plan,
-        &[left_strides, right_strides],
-        &mut [0; 2],
-        os,
-        &mut (),
-        |(), bases| {
-            (
-                &ls[bases[0]..bases[0] + spatial],
-                &rs[bases[1]..bases[1] + spatial],
-            )
-        },
-        |(), out, &(l, r), k| *out = f(&l[k], &r[k]),
-    );
-    Ok(())
+    let (out_pencil, out_dims) = (output.pencil(), output.extra_shape().dimensions());
+    validate_two_inputs(&left, &right, out_pencil, out_dims)?;
+    let (plan, ls) = OutputPlan::new(&left, out_pencil, out_dims)?;
+    let rs = plan.input(out_pencil, &right)?;
+    run_pointwise_fixed!(
+        plan,
+        output.as_mut_slice(),
+        [ls, rs],
+        [left, right],
+        |out, (l, r)| *out = f(l, r)
+    )
 }
 
 /// Applies `f` to two arrays, writing the output array.
@@ -117,87 +128,93 @@ where
     F: FnMut(&A, &B) -> A,
 {
     let left_view = left.as_view();
-    validate_two_inputs(
-        &left_view,
-        &right,
-        left.pencil(),
-        left.extra_shape().dimensions(),
-    )?;
-    let (plan, _) = OutputPlan::new(&left_view, left.pencil(), left.extra_shape().dimensions())?;
-    let right_strides = plan.input(left.pencil(), &right)?;
-    if plan.spatial == 0 {
-        return Ok(());
-    }
-    let spatial = plan.spatial;
-    let rs = right.as_slice();
-    let os = left.as_mut_slice();
-    for_each_output_point(
-        &plan,
-        &[right_strides],
-        &mut [0],
-        os,
-        &mut (),
-        |(), bases| &rs[bases[0]..bases[0] + spatial],
-        |(), out, r, k| *out = f(out, &r[k]),
-    );
-    Ok(())
+    let (out_pencil, out_dims) = (left_view.pencil(), left_view.extra_shape().dimensions());
+    validate_two_inputs(&left_view, &right, out_pencil, out_dims)?;
+    let (plan, _) = OutputPlan::new(&left_view, out_pencil, out_dims)?;
+    let rs = plan.input(out_pencil, &right)?;
+    run_pointwise_fixed!(plan, left.as_mut_slice(), [rs], [right], |out, (r)| *out =
+        f(out, r))
 }
 
 const INLINE_DIMS: usize = 8;
+const INLINE_INPUTS: usize = 4;
 
-/// Extra dimensions or strides stored inline for common ranks and spilled to
-/// the heap for higher ranks, avoiding per-call allocations on the hot path.
 #[derive(Debug)]
-enum SmallDims {
-    Inline {
-        data: [usize; INLINE_DIMS],
-        len: usize,
-    },
-    Heap(Vec<usize>),
+enum SmallVec<T, const N: usize> {
+    Inline { data: [T; N], len: usize },
+    Heap(Vec<T>),
 }
 
-impl SmallDims {
-    fn empty() -> Self {
+impl<T: Default, const N: usize> Default for SmallVec<T, N> {
+    fn default() -> Self {
         Self::Inline {
-            data: [0; INLINE_DIMS],
+            data: std::array::from_fn(|_| T::default()),
             len: 0,
         }
     }
+}
 
-    fn as_slice(&self) -> &[usize] {
+impl<T: Default, const N: usize> SmallVec<T, N> {
+    fn with_capacity(capacity: usize) -> Result<Self, ArrayError> {
+        if capacity <= N {
+            Ok(Self::default())
+        } else {
+            Ok(Self::Heap(try_array_vec(capacity)?))
+        }
+    }
+
+    fn zeroed(len: usize) -> Result<Self, ArrayError> {
+        if len <= N {
+            Ok(Self::Inline {
+                data: std::array::from_fn(|_| T::default()),
+                len,
+            })
+        } else {
+            let mut out = try_array_vec(len)?;
+            out.resize_with(len, T::default);
+            Ok(Self::Heap(out))
+        }
+    }
+
+    fn push(&mut self, value: T) {
+        match self {
+            Self::Inline { data, len } => {
+                data[*len] = value;
+                *len += 1;
+            }
+            Self::Heap(values) => values.push(value),
+        }
+    }
+
+    fn as_slice(&self) -> &[T] {
         match self {
             Self::Inline { data, len } => &data[..*len],
             Self::Heap(values) => values.as_slice(),
         }
     }
+
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Inline { data, len } => &mut data[..*len],
+            Self::Heap(values) => values.as_mut_slice(),
+        }
+    }
 }
 
-fn try_vec<T>(len: usize) -> Result<Vec<T>, ArrayError> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(len)
-        .map_err(|_| ArrayError::AllocationFailed { required: len })?;
-    Ok(out)
-}
+type SmallDims = SmallVec<usize, INLINE_DIMS>;
+type InputStrides = (SmallDims, SmallDims);
+type SmallInputs = SmallVec<InputStrides, INLINE_INPUTS>;
 
 fn strides(dims: &[usize]) -> Result<SmallDims, PointwiseError> {
-    let map_err = |error| match error {
-        LayoutKernelError::SizeOverflow => PointwiseError::from(ArrayError::AllocationFailed {
+    let mut out = SmallDims::zeroed(dims.len())?;
+    match layout_kernel::write_strides(dims, out.as_mut_slice()) {
+        Ok(()) => Ok(out),
+        Err(LayoutKernelError::SizeOverflow) => Err(ArrayError::AllocationFailed {
             required: usize::MAX,
-        }),
-        _ => unreachable!("output slice matches dims.len()"),
-    };
-    if dims.len() <= INLINE_DIMS {
-        let mut data = [0usize; INLINE_DIMS];
-        layout_kernel::write_strides(dims, &mut data[..dims.len()]).map_err(map_err)?;
-        return Ok(SmallDims::Inline {
-            data,
-            len: dims.len(),
-        });
+        }
+        .into()),
+        Err(_) => unreachable!("output slice matches dims.len()"),
     }
-    let mut out = try_vec(dims.len())?;
-    out.resize(dims.len(), 0);
-    layout_kernel::write_strides(dims, &mut out).map_err(map_err)?;
-    Ok(SmallDims::Heap(out))
 }
 
 /// Repeats the two-input checks in their historical order so shape errors keep
@@ -305,63 +322,13 @@ pub enum MultiInputError {
 }
 
 fn copy_dims(dims: &[usize]) -> Result<SmallDims, ArrayError> {
-    if dims.len() <= INLINE_DIMS {
-        let mut data = [0usize; INLINE_DIMS];
-        data[..dims.len()].copy_from_slice(dims);
-        return Ok(SmallDims::Inline {
-            data,
-            len: dims.len(),
-        });
-    }
-    let mut out = try_vec(dims.len())?;
-    out.extend_from_slice(dims);
-    Ok(SmallDims::Heap(out))
+    let mut out = SmallDims::zeroed(dims.len())?;
+    out.as_mut_slice().copy_from_slice(dims);
+    Ok(out)
 }
 
-type InputStrides = (SmallDims, SmallDims);
-
-const INLINE_INPUTS: usize = 4;
-
-/// Small inline list for common `pointwise_many` input counts, falling back to
-/// `Vec` for larger input slices. Transient stack-only value, never stored in
-/// collections.
-#[allow(clippy::large_enum_variant)]
-enum SmallInputs {
-    Inline {
-        data: [InputStrides; INLINE_INPUTS],
-        len: usize,
-    },
-    Heap(Vec<InputStrides>),
-}
-
-impl SmallInputs {
-    fn new(capacity: usize) -> Result<Self, ArrayError> {
-        if capacity <= INLINE_INPUTS {
-            Ok(Self::Inline {
-                data: std::array::from_fn(|_| (SmallDims::empty(), SmallDims::empty())),
-                len: 0,
-            })
-        } else {
-            Ok(Self::Heap(try_vec(capacity)?))
-        }
-    }
-
-    fn push(&mut self, value: InputStrides) {
-        match self {
-            Self::Inline { data, len } => {
-                data[*len] = value;
-                *len += 1;
-            }
-            Self::Heap(values) => values.push(value),
-        }
-    }
-
-    fn as_slice(&self) -> &[InputStrides] {
-        match self {
-            Self::Inline { data, len } => &data[..*len],
-            Self::Heap(values) => values.as_slice(),
-        }
-    }
+fn tag_input<T>(index: usize, res: Result<T, PointwiseError>) -> Result<T, MultiInputError> {
+    res.map_err(|source| MultiInputError::Input { index, source })
 }
 
 /// The output side of a broadcast pointwise operation.
@@ -402,7 +369,7 @@ impl OutputPlan {
         // No element is visited for an empty extra shape, so the stride
         // products may overflow without affecting the operation.
         let (strides, first_strides) = if extra_count == 0 {
-            (SmallDims::empty(), SmallDims::empty())
+            (SmallDims::default(), SmallDims::default())
         } else {
             (strides(dims.as_slice())?, strides(first_dims.as_slice())?)
         };
@@ -431,7 +398,7 @@ impl OutputPlan {
         validate_extents(dimensions, self.dims.as_slice())?;
         let dims = copy_dims(dimensions)?;
         let strides = if self.extra_count == 0 {
-            SmallDims::empty()
+            SmallDims::default()
         } else {
             strides(dims.as_slice())?
         };
@@ -446,19 +413,18 @@ fn many_plan<A, U, const N: usize, const M: usize>(
     if inputs.is_empty() {
         return Err(MultiInputError::EmptyInputs);
     }
-    let (plan, first_strides) = OutputPlan::new(
-        &inputs[0],
-        output.pencil(),
-        output.extra_shape().dimensions(),
-    )
-    .map_err(|source| MultiInputError::Input { index: 0, source })?;
-    let mut strides = SmallInputs::new(inputs.len())?;
+    let (plan, first_strides) = tag_input(
+        0,
+        OutputPlan::new(
+            &inputs[0],
+            output.pencil(),
+            output.extra_shape().dimensions(),
+        ),
+    )?;
+    let mut strides = SmallInputs::with_capacity(inputs.len())?;
     strides.push(first_strides);
     for (index, input) in inputs.iter().enumerate().skip(1) {
-        strides.push(
-            plan.input(output.pencil(), input)
-                .map_err(|source| MultiInputError::Input { index, source })?,
-        );
+        strides.push(tag_input(index, plan.input(output.pencil(), input))?);
     }
     Ok((plan, strides))
 }
@@ -466,29 +432,9 @@ fn many_plan<A, U, const N: usize, const M: usize>(
 fn owned_views<'a, A, const N: usize, const M: usize>(
     inputs: &'a [&'a PencilArray<A, N, M>],
 ) -> Result<Vec<PencilArrayView<'a, A, N, M>>, MultiInputError> {
-    let mut views = try_vec(inputs.len())?;
+    let mut views = try_array_vec(inputs.len())?;
     views.extend(inputs.iter().map(|input| input.view()));
     Ok(views)
-}
-
-struct ManyScratch<'a, A> {
-    blocks: Vec<&'a [A]>,
-    refs: Vec<&'a A>,
-    base_offsets: Vec<usize>,
-}
-
-fn many_scratch<'a, A, const N: usize, const M: usize>(
-    inputs: &'a [PencilArrayView<'_, A, N, M>],
-) -> Result<ManyScratch<'a, A>, MultiInputError> {
-    let blocks = try_vec(inputs.len())?;
-    let refs = try_vec(inputs.len())?;
-    let mut base_offsets = try_vec(inputs.len())?;
-    base_offsets.resize(inputs.len(), 0);
-    Ok(ManyScratch {
-        blocks,
-        refs,
-        base_offsets,
-    })
 }
 
 fn for_each_many_fixed<const K: usize, A, U, const N: usize, const M: usize>(
@@ -515,6 +461,59 @@ fn for_each_many_fixed<const K: usize, A, U, const N: usize, const M: usize>(
     );
 }
 
+fn apply_many_views<A, U, const N: usize, const M: usize>(
+    inputs: &[PencilArrayView<'_, A, N, M>],
+    mut output: PencilArrayViewMut<'_, U, N, M>,
+    mut visit: impl FnMut(&mut U, &[&A]),
+) -> Result<(), MultiInputError> {
+    let (plan, input_strides) = many_plan(inputs, &output)?;
+    if plan.spatial == 0 {
+        return Ok(());
+    }
+    let (spatial, strides, os) = (
+        plan.spatial,
+        input_strides.as_slice(),
+        output.as_mut_slice(),
+    );
+    macro_rules! try_fixed {
+        ($($k:literal),+) => {
+            $(if let Ok(arr) = <&[PencilArrayView<'_, A, N, M>; $k]>::try_from(inputs) {
+                for_each_many_fixed(&plan, strides, arr, os, |out, refs| visit(out, refs));
+                return Ok(());
+            })+
+        };
+    }
+    try_fixed!(1, 2, 3, 4);
+    let blocks = try_array_vec(inputs.len())?;
+    let refs = try_array_vec(inputs.len())?;
+    let mut base_offsets = try_array_vec(inputs.len())?;
+    base_offsets.resize(inputs.len(), 0);
+    let mut state = (blocks, refs);
+    for_each_output_point(
+        &plan,
+        strides,
+        &mut base_offsets,
+        os,
+        &mut state,
+        |(blocks, refs), bases| {
+            blocks.clear();
+            refs.clear();
+            for (input, &base) in inputs.iter().zip(bases) {
+                let slice = &input.as_slice()[base..base + spatial];
+                blocks.push(slice);
+                refs.push(&slice[0]);
+            }
+        },
+        |(blocks, refs), out, &(), k| {
+            for (slot, slice) in refs.iter_mut().zip(blocks.iter()) {
+                *slot = &slice[k];
+            }
+            visit(out, refs);
+        },
+    );
+    Ok(())
+}
+
 /// Applies a closure to each point of a non-empty homogeneous input slice.
 /// Inputs may broadcast singleton extra dimensions; the output is caller-provided.
 /// All validation completes before callbacks run, so validation errors leave
@@ -522,54 +521,13 @@ fn for_each_many_fixed<const K: usize, A, U, const N: usize, const M: usize>(
 /// storage order: extra indices first, then spatial memory order.
 pub fn pointwise_many_views<A, U, F, const N: usize, const M: usize>(
     inputs: &[PencilArrayView<'_, A, N, M>],
-    mut output: PencilArrayViewMut<'_, U, N, M>,
+    output: PencilArrayViewMut<'_, U, N, M>,
     mut f: F,
 ) -> Result<(), MultiInputError>
 where
     F: FnMut(&[&A]) -> U,
 {
-    let (plan, input_strides) = many_plan(inputs, &output)?;
-    if plan.spatial == 0 {
-        return Ok(());
-    }
-    let spatial = plan.spatial;
-    let strides = input_strides.as_slice();
-    let os = output.as_mut_slice();
-    if let Ok(arr) = <&[PencilArrayView<'_, A, N, M>; 1]>::try_from(inputs) {
-        for_each_many_fixed(&plan, strides, arr, os, |out, refs| *out = f(refs));
-    } else if let Ok(arr) = <&[PencilArrayView<'_, A, N, M>; 2]>::try_from(inputs) {
-        for_each_many_fixed(&plan, strides, arr, os, |out, refs| *out = f(refs));
-    } else if let Ok(arr) = <&[PencilArrayView<'_, A, N, M>; 3]>::try_from(inputs) {
-        for_each_many_fixed(&plan, strides, arr, os, |out, refs| *out = f(refs));
-    } else if let Ok(arr) = <&[PencilArrayView<'_, A, N, M>; 4]>::try_from(inputs) {
-        for_each_many_fixed(&plan, strides, arr, os, |out, refs| *out = f(refs));
-    } else {
-        let mut scratch = many_scratch(inputs)?;
-        let mut state = (scratch.blocks, scratch.refs);
-        for_each_output_point(
-            &plan,
-            strides,
-            &mut scratch.base_offsets,
-            os,
-            &mut state,
-            |(blocks, refs), bases| {
-                blocks.clear();
-                refs.clear();
-                for (input, &base) in inputs.iter().zip(bases) {
-                    let slice = &input.as_slice()[base..base + spatial];
-                    blocks.push(slice);
-                    refs.push(&slice[0]);
-                }
-            },
-            |(blocks, refs), out, &(), k| {
-                for (slot, slice) in refs.iter_mut().zip(blocks.iter()) {
-                    *slot = &slice[k];
-                }
-                *out = f(refs);
-            },
-        );
-    }
-    Ok(())
+    apply_many_views(inputs, output, |out, refs| *out = f(refs))
 }
 
 /// Owned-array convenience wrapper for [`pointwise_many_views`].
@@ -592,55 +550,14 @@ where
 /// partial writes in physical storage order: extra indices first, then spatial
 /// memory order.
 pub fn pointwise_many_in_place_views<A, F, const N: usize, const M: usize>(
-    mut left: PencilArrayViewMut<'_, A, N, M>,
+    left: PencilArrayViewMut<'_, A, N, M>,
     inputs: &[PencilArrayView<'_, A, N, M>],
     mut f: F,
 ) -> Result<(), MultiInputError>
 where
     F: FnMut(&A, &[&A]) -> A,
 {
-    let (plan, input_strides) = many_plan(inputs, &left)?;
-    if plan.spatial == 0 {
-        return Ok(());
-    }
-    let spatial = plan.spatial;
-    let strides = input_strides.as_slice();
-    let os = left.as_mut_slice();
-    if let Ok(arr) = <&[PencilArrayView<'_, A, N, M>; 1]>::try_from(inputs) {
-        for_each_many_fixed(&plan, strides, arr, os, |out, refs| *out = f(out, refs));
-    } else if let Ok(arr) = <&[PencilArrayView<'_, A, N, M>; 2]>::try_from(inputs) {
-        for_each_many_fixed(&plan, strides, arr, os, |out, refs| *out = f(out, refs));
-    } else if let Ok(arr) = <&[PencilArrayView<'_, A, N, M>; 3]>::try_from(inputs) {
-        for_each_many_fixed(&plan, strides, arr, os, |out, refs| *out = f(out, refs));
-    } else if let Ok(arr) = <&[PencilArrayView<'_, A, N, M>; 4]>::try_from(inputs) {
-        for_each_many_fixed(&plan, strides, arr, os, |out, refs| *out = f(out, refs));
-    } else {
-        let mut scratch = many_scratch(inputs)?;
-        let mut state = (scratch.blocks, scratch.refs);
-        for_each_output_point(
-            &plan,
-            strides,
-            &mut scratch.base_offsets,
-            os,
-            &mut state,
-            |(blocks, refs), bases| {
-                blocks.clear();
-                refs.clear();
-                for (input, &base) in inputs.iter().zip(bases) {
-                    let slice = &input.as_slice()[base..base + spatial];
-                    blocks.push(slice);
-                    refs.push(&slice[0]);
-                }
-            },
-            |(blocks, refs), out, &(), k| {
-                for (slot, slice) in refs.iter_mut().zip(blocks.iter()) {
-                    *slot = &slice[k];
-                }
-                *out = f(out, refs);
-            },
-        );
-    }
-    Ok(())
+    apply_many_views(inputs, left, |out, refs| *out = f(out, refs))
 }
 
 /// Owned-array convenience wrapper for [`pointwise_many_in_place_views`].
@@ -669,40 +586,17 @@ pub fn pointwise3_views<A, B, C, U, F, const N: usize, const M: usize>(
 where
     F: FnMut(&A, &B, &C) -> U,
 {
-    let (plan, a_strides) = OutputPlan::new(&a, output.pencil(), output.extra_shape().dimensions())
-        .map_err(|source| MultiInputError::Input { index: 0, source })?;
-    let b_strides = plan
-        .input(output.pencil(), &b)
-        .map_err(|source| MultiInputError::Input { index: 1, source })?;
-    let c_strides = plan
-        .input(output.pencil(), &c)
-        .map_err(|source| MultiInputError::Input { index: 2, source })?;
-    if plan.spatial == 0 {
-        return Ok(());
-    }
-    let spatial = plan.spatial;
-    let (as_, bs_, cs_, os) = (
-        a.as_slice(),
-        b.as_slice(),
-        c.as_slice(),
+    let (out_pencil, out_dims) = (output.pencil(), output.extra_shape().dimensions());
+    let (plan, sa) = tag_input(0, OutputPlan::new(&a, out_pencil, out_dims))?;
+    let sb = tag_input(1, plan.input(out_pencil, &b))?;
+    let sc = tag_input(2, plan.input(out_pencil, &c))?;
+    run_pointwise_fixed!(
+        plan,
         output.as_mut_slice(),
-    );
-    for_each_output_point(
-        &plan,
-        &[a_strides, b_strides, c_strides],
-        &mut [0; 3],
-        os,
-        &mut (),
-        |(), b| {
-            (
-                &as_[b[0]..b[0] + spatial],
-                &bs_[b[1]..b[1] + spatial],
-                &cs_[b[2]..b[2] + spatial],
-            )
-        },
-        |(), out, &(a, b, c), k| *out = f(&a[k], &b[k], &c[k]),
-    );
-    Ok(())
+        [sa, sb, sc],
+        [a, b, c],
+        |out, (a, b, c)| *out = f(a, b, c)
+    )
 }
 
 /// Owned-array convenience wrapper for [`pointwise3_views`].
@@ -729,28 +623,18 @@ pub fn pointwise3_in_place_views<A, B, C, F, const N: usize, const M: usize>(
 where
     F: FnMut(&A, &B, &C) -> A,
 {
-    let (plan, b_strides) = OutputPlan::new(&b, left.pencil(), left.extra_shape().dimensions())
-        .map_err(|source| MultiInputError::Input { index: 1, source })?;
-    let c_strides = plan
-        .input(left.pencil(), &c)
-        .map_err(|source| MultiInputError::Input { index: 2, source })?;
-    if plan.spatial == 0 {
-        return Ok(());
-    }
-    let spatial = plan.spatial;
-    let bs = b.as_slice();
-    let cs = c.as_slice();
-    let os = left.as_mut_slice();
-    for_each_output_point(
-        &plan,
-        &[b_strides, c_strides],
-        &mut [0; 2],
-        os,
-        &mut (),
-        |(), b| (&bs[b[0]..b[0] + spatial], &cs[b[1]..b[1] + spatial]),
-        |(), out, &(b, c), k| *out = f(out, &b[k], &c[k]),
-    );
-    Ok(())
+    let (plan, sb) = tag_input(
+        1,
+        OutputPlan::new(&b, left.pencil(), left.extra_shape().dimensions()),
+    )?;
+    let sc = tag_input(2, plan.input(left.pencil(), &c))?;
+    run_pointwise_fixed!(
+        plan,
+        left.as_mut_slice(),
+        [sb, sc],
+        [b, c],
+        |out, (b, c)| *out = f(out, b, c)
+    )
 }
 
 /// Owned-array convenience wrapper for [`pointwise3_in_place_views`].

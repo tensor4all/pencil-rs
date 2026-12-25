@@ -4,7 +4,7 @@ use thiserror::Error;
 
 use crate::{
     ArrayError, ExtraShape, Pencil, PencilArrayView, PencilArrayViewMut,
-    checked::{check_storage_len, local_storage_len},
+    checked::{check_storage_len, local_storage_len, pencil_storage_len, try_array_vec},
 };
 
 #[derive(Debug, Error)]
@@ -64,20 +64,12 @@ impl<T, const N: usize, const M: usize> ManyPencilArray<T, N, M> {
         storage: Vec<T>,
     ) -> Result<Self, (ArrayError, Vec<T>)> {
         let pencils = pencils.into();
-        let required = match validate_registry(&pencils, active, &extra_shape) {
-            Ok(required) => required,
-            Err(error) => return Err((error, storage)),
+        let Err(error) = validate_registry(&pencils, active, &extra_shape)
+            .and_then(|required| check_storage_len(required, storage.len()))
+        else {
+            return Ok(Self::from_validated(pencils, active, extra_shape, storage));
         };
-        if let Err(error) = check_storage_len(required, storage.len()) {
-            return Err((error, storage));
-        }
-
-        Ok(Self {
-            pencils,
-            extra_shape,
-            storage,
-            state: LayoutState::Valid(active),
-        })
+        Err((error, storage))
     }
 
     /// Allocates the largest registered local layout and fills it with `value`.
@@ -92,18 +84,23 @@ impl<T, const N: usize, const M: usize> ManyPencilArray<T, N, M> {
     {
         let pencils = pencils.into();
         let required = validate_registry(&pencils, active, &extra_shape)?;
-        let mut storage = Vec::new();
-        storage
-            .try_reserve_exact(required)
-            .map_err(|_| ArrayError::AllocationFailed { required })?;
+        let mut storage = try_array_vec(required)?;
         storage.resize(required, value);
+        Ok(Self::from_validated(pencils, active, extra_shape, storage))
+    }
 
-        Ok(Self {
+    fn from_validated(
+        pencils: Box<[Arc<Pencil<N, M>>]>,
+        active: usize,
+        extra_shape: ExtraShape,
+        storage: Vec<T>,
+    ) -> Self {
+        Self {
             pencils,
             extra_shape,
             storage,
             state: LayoutState::Valid(active),
-        })
+        }
     }
 
     /// Returns every registered pencil in registration order.
@@ -222,19 +219,15 @@ impl<T, const N: usize, const M: usize> ManyPencilArray<T, N, M> {
         let target_index = self
             .find_layout(target)
             .ok_or(ArrayError::IncompatiblePencils)?;
-        let mut guard = LayoutWriteGuard::new(self);
-        write(guard.view_mut(target_index)?).map_err(OverwriteError::Writer)?;
+        let guard = LayoutWriteGuard::new(self);
+        write(guard.array.view_mut_at(target_index)?).map_err(OverwriteError::Writer)?;
         guard.commit(target_index)?;
         Ok(())
     }
 
     pub(crate) fn active_index(&self) -> Result<usize, ArrayError> {
         match self.state {
-            LayoutState::Valid(index) if index < self.pencils.len() => Ok(index),
-            LayoutState::Valid(index) => Err(ArrayError::InvalidActiveLayout {
-                index,
-                layout_count: self.pencils.len(),
-            }),
+            LayoutState::Valid(index) => check_layout_index(index, self.pencils.len()),
             LayoutState::Poisoned => Err(ArrayError::Poisoned),
         }
     }
@@ -253,17 +246,8 @@ impl<T, const N: usize, const M: usize> ManyPencilArray<T, N, M> {
     }
 
     fn layout_len(&self, index: usize) -> Result<usize, ArrayError> {
-        let pencil = self
-            .pencils
-            .get(index)
-            .ok_or(ArrayError::InvalidActiveLayout {
-                index,
-                layout_count: self.pencils.len(),
-            })?;
-        Ok(local_storage_len(
-            pencil.local_len(),
-            self.extra_shape.element_count(),
-        )?)
+        let index = check_layout_index(index, self.pencils.len())?;
+        pencil_storage_len(&self.pencils[index], &self.extra_shape)
     }
 }
 
@@ -283,19 +267,18 @@ impl<'a, T, const N: usize, const M: usize> LayoutWriteGuard<'a, T, N, M> {
     }
 
     pub(crate) fn commit(self, index: usize) -> Result<(), ArrayError> {
-        if index >= self.array.pencils.len() {
-            return Err(ArrayError::InvalidActiveLayout {
-                index,
-                layout_count: self.array.pencils.len(),
-            });
-        }
-        self.array.state = LayoutState::Valid(index);
+        self.array.state = LayoutState::Valid(check_layout_index(index, self.array.pencils.len())?);
         Ok(())
     }
+}
 
-    fn view_mut(&mut self, index: usize) -> Result<PencilArrayViewMut<'_, T, N, M>, ArrayError> {
-        self.array.view_mut_at(index)
-    }
+fn check_layout_index(index: usize, layout_count: usize) -> Result<usize, ArrayError> {
+    (index < layout_count)
+        .then_some(index)
+        .ok_or(ArrayError::InvalidActiveLayout {
+            index,
+            layout_count,
+        })
 }
 
 fn validate_registry<const N: usize, const M: usize>(
@@ -303,15 +286,8 @@ fn validate_registry<const N: usize, const M: usize>(
     active: usize,
     extra_shape: &ExtraShape,
 ) -> Result<usize, ArrayError> {
-    let Some(first) = pencils.first() else {
-        return Err(ArrayError::IncompatiblePencils);
-    };
-    if active >= pencils.len() {
-        return Err(ArrayError::InvalidActiveLayout {
-            index: active,
-            layout_count: pencils.len(),
-        });
-    }
+    let first = pencils.first().ok_or(ArrayError::IncompatiblePencils)?;
+    check_layout_index(active, pencils.len())?;
 
     if pencils
         .iter()

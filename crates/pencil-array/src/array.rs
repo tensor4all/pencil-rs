@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::{
     ArrayError, ExtraShape, LocalGrid, LocalGridError, Pencil, PencilArrayView, PencilArrayViewMut,
-    checked::{check_storage_len, local_storage_len},
+    checked::{allocate_array_with, check_storage_len, pencil_storage_len},
     view::LocalArrayLayout,
 };
 
@@ -21,8 +21,7 @@ impl<T, const N: usize, const M: usize> PencilArray<T, N, M> {
         extra_shape: ExtraShape,
         storage: Vec<T>,
     ) -> Result<Self, ArrayError> {
-        let required = required_len(&pencil, &extra_shape)?;
-        check_storage_len(required, storage.len())?;
+        check_storage_len(pencil_storage_len(&pencil, &extra_shape)?, storage.len())?;
         Ok(Self {
             pencil,
             extra_shape,
@@ -39,9 +38,7 @@ impl<T, const N: usize, const M: usize> PencilArray<T, N, M> {
     where
         T: Clone,
     {
-        let required = required_len(&pencil, &extra_shape)?;
-        let storage = allocate_with(required, || value.clone())?;
-        Self::from_vec(pencil, extra_shape, storage)
+        Self::from_fn(pencil, extra_shape, || value.clone())
     }
 
     /// Allocates the local buffer and initializes its elements in column-major physical order.
@@ -50,9 +47,12 @@ impl<T, const N: usize, const M: usize> PencilArray<T, N, M> {
         extra_shape: ExtraShape,
         f: impl FnMut() -> T,
     ) -> Result<Self, ArrayError> {
-        let required = required_len(&pencil, &extra_shape)?;
-        let storage = allocate_with(required, f)?;
-        Self::from_vec(pencil, extra_shape, storage)
+        let storage = allocate_array_with(pencil_storage_len(&pencil, &extra_shape)?, f)?;
+        Ok(Self {
+            pencil,
+            extra_shape,
+            storage,
+        })
     }
 
     /// Returns the complete local column-major buffer.
@@ -66,33 +66,7 @@ impl<T, const N: usize, const M: usize> PencilArray<T, N, M> {
     }
 
     crate::view::impl_layout_shared!();
-
-    /// Returns the complete mutable local column-major buffer.
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        &mut self.storage
-    }
-
-    /// Returns a mutable reference at local logical indices, or `None` if invalid.
-    pub fn get_local_mut(
-        &mut self,
-        extra_indices: &[usize],
-        spatial_indices: [usize; N],
-    ) -> Option<&mut T> {
-        let offset = LocalArrayLayout::local_offset(self, extra_indices, spatial_indices).ok()?;
-        self.storage.get_mut(offset)
-    }
-
-    /// Returns a mutable reference at locally owned global spatial indices.
-    ///
-    /// The lookup is local-only and performs no MPI operation.
-    pub fn get_global_mut(
-        &mut self,
-        extra_indices: &[usize],
-        global_spatial_indices: [usize; N],
-    ) -> Option<&mut T> {
-        let offset = LocalArrayLayout::global_offset(self, extra_indices, global_spatial_indices)?;
-        self.storage.get_mut(offset)
-    }
+    crate::view::impl_layout_mut_shared!();
 
     /// Borrows the array as a read-only view tied to this owner.
     pub fn view(&self) -> PencilArrayView<'_, T, N, M> {
@@ -119,23 +93,4 @@ impl<T, const N: usize, const M: usize> LocalArrayLayout<T, N, M> for PencilArra
     fn as_slice(&self) -> &[T] {
         &self.storage
     }
-}
-
-fn allocate_with<T>(required: usize, f: impl FnMut() -> T) -> Result<Vec<T>, ArrayError> {
-    let mut storage = Vec::new();
-    storage
-        .try_reserve_exact(required)
-        .map_err(|_| ArrayError::AllocationFailed { required })?;
-    storage.extend(std::iter::repeat_with(f).take(required));
-    Ok(storage)
-}
-
-fn required_len<const N: usize, const M: usize>(
-    pencil: &Pencil<N, M>,
-    extra_shape: &ExtraShape,
-) -> Result<usize, ArrayError> {
-    Ok(local_storage_len(
-        pencil.local_len(),
-        extra_shape.element_count(),
-    )?)
 }

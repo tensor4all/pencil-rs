@@ -602,7 +602,7 @@ fn prepare_counts<const N: usize>(
     mode: CommunicationMode,
 ) -> Result<ExchangeCounts, TransposeError> {
     let mut counts = ExchangeCounts::default();
-    prepare_exchange_counts(peers, batch, coordinate_extent, mode, &mut counts)?;
+    prepare_exchange_counts(peers, batch, coordinate_extent, mode, None, &mut counts)?;
     Ok(counts)
 }
 
@@ -673,9 +673,25 @@ fn count_limits_accept_issue_peer_sizes() {
 fn reused_exchange_counts_hold_only_the_latest_exchange() {
     let mut counts = ExchangeCounts::default();
     let peers = count_test_peers(&[(2, 0), (3, 2)]);
-    prepare_exchange_counts(&peers, 1, 2, CommunicationMode::AllToAllv, &mut counts).unwrap();
+    prepare_exchange_counts(
+        &peers,
+        1,
+        2,
+        CommunicationMode::AllToAllv,
+        None,
+        &mut counts,
+    )
+    .unwrap();
     let peers = count_test_peers(&[(4, 0)]);
-    prepare_exchange_counts(&peers, 1, 1, CommunicationMode::PointToPoint, &mut counts).unwrap();
+    prepare_exchange_counts(
+        &peers,
+        1,
+        1,
+        CommunicationMode::PointToPoint,
+        None,
+        &mut counts,
+    )
+    .unwrap();
     assert_eq!(counts.send_counts, count_values(&[4]));
     assert_eq!(counts.receive_counts, count_values(&[4]));
     assert!(counts.send_displacements.is_empty());
@@ -1050,17 +1066,21 @@ fn distributed_oblivious_copies_use_copy_not_clone_from() {
 fn exchange_counts_reset_invalidates_cached_key() {
     let mut counts = ExchangeCounts::default();
     let peers = count_test_peers(&[(2, 0), (3, 2)]);
-    prepare_exchange_counts(&peers, 2, 2, CommunicationMode::AllToAllv, &mut counts).unwrap();
+    prepare_exchange_counts(
+        &peers,
+        2,
+        2,
+        CommunicationMode::AllToAllv,
+        None,
+        &mut counts,
+    )
+    .unwrap();
     let prior_send = counts.send_counts.clone();
     let prior_receive = counts.receive_counts.clone();
     let cached_key = ValidatedExchangeKey {
         extra_count: 2,
         source_len: 10,
         destination_len: 10,
-        requirements: TransposeWorkspaceRequirements {
-            send_len: 10,
-            receive_len: 10,
-        },
     };
     counts.validated = Some(cached_key);
 
@@ -1072,6 +1092,7 @@ fn exchange_counts_reset_invalidates_cached_key() {
             usize::MAX,
             2,
             CommunicationMode::AllToAllv,
+            None,
             &mut counts,
         )
         .is_err()
@@ -1083,7 +1104,15 @@ fn exchange_counts_reset_invalidates_cached_key() {
     // Post-reset failure (peer coordinate 1 >= coordinate_extent 1) must clear
     // `validated` automatically without requiring a manual reset.
     assert!(
-        prepare_exchange_counts(&peers, 2, 1, CommunicationMode::AllToAllv, &mut counts,).is_err()
+        prepare_exchange_counts(
+            &peers,
+            2,
+            1,
+            CommunicationMode::AllToAllv,
+            None,
+            &mut counts
+        )
+        .is_err()
     );
     assert_eq!(counts.validated, None);
 }

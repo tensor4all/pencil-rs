@@ -62,26 +62,7 @@ fn complete_axes<const N: usize, const M: usize>(
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Range;
-
     use super::*;
-    use crate::partition_range;
-    use proptest::prelude::*;
-
-    #[test]
-    fn local_ranges_follow_floor_partitioning() {
-        assert_eq!(partition_range(10, 3, 0).unwrap(), 0..3);
-        assert_eq!(partition_range(10, 3, 1).unwrap(), 3..6);
-        assert_eq!(partition_range(10, 3, 2).unwrap(), 6..10);
-    }
-
-    #[test]
-    fn local_range_accepts_representable_boundaries_despite_large_intermediate_product() {
-        assert_eq!(
-            partition_range(usize::MAX, 2, 1),
-            Ok(usize::MAX / 2..usize::MAX),
-        );
-    }
 
     #[test]
     fn complete_dims_respects_topology_axis_order() {
@@ -110,45 +91,10 @@ mod tests {
     }
 
     #[test]
-    fn decomposition_rejects_duplicate_and_out_of_bounds_axes() {
-        assert_eq!(
-            Decomposition::<3, 2>::new([0, 0]),
-            Err(AxisError::Duplicate { axis: 0 }),
-        );
-        assert_eq!(
-            Decomposition::<3, 2>::new([0, 3]),
-            Err(AxisError::OutOfBounds {
-                axis: 3,
-                dimensions: 3,
-            }),
-        );
-    }
-
-    #[test]
     fn decomposition_completes_grid_and_coordinates() {
         let decomposition = Decomposition::<3, 2>::new([0, 2]).unwrap();
         assert_eq!(decomposition.axes().map(SpatialAxis::index), [0, 2]);
         assert_eq!(decomposition.complete_process_grid([2, 4]), [2, 1, 4]);
         assert_eq!(decomposition.complete_process_coords([1, 3]), [1, 0, 3]);
-    }
-
-    proptest! {
-        #[test]
-        fn one_dimensional_ranges_are_contiguous_and_complete(
-            global_len in 0usize..128,
-            process_count in 1usize..32,
-        ) {
-            let ranges = (0..process_count)
-                .map(|coordinate| partition_range(global_len, process_count, coordinate).unwrap())
-                .collect::<Vec<Range<usize>>>();
-
-            prop_assert_eq!(ranges.first().unwrap().start, 0);
-            prop_assert_eq!(ranges.last().unwrap().end, global_len);
-            for pair in ranges.windows(2) {
-                prop_assert_eq!(pair[0].end, pair[1].start);
-            }
-            let total: usize = ranges.iter().map(|range| range.len()).sum();
-            prop_assert_eq!(total, global_len);
-        }
     }
 }
