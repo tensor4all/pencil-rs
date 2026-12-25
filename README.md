@@ -310,9 +310,10 @@ and mode at open and enforcing the [per-rank MPI local payload limit](#native-co
 per record). With `parallel-hdf5`, `Hdf5FileSession` retains an HDF5 file for
 real groups and datasets under `/pencil_io_tree_v4` (`create_group` for one
 child under an existing parent, `write` rejecting overwrite or resize, `read`,
-`catalog`; tree inspection at open and `catalog` rejects soft/external links,
-hard-link aliases or cycles, and paths exceeding depth 32, 65,536 objects,
-255-byte components, 4,096-byte paths, or 16 MiB of names).
+`catalog`; tree inspection in `open_append` and `catalog` rejects soft/external
+links, hard-link aliases or cycles, and paths exceeding depth 32, 65,536
+objects, 255-byte components, 4,096-byte paths, or 16 MiB of aggregate path and
+dataset metadata).
 
 **Call `session.close()` collectively before `MPI_Finalize`.** Close takes
 `&mut self` so preflight mismatches remain retryable, whereas dropping an open
