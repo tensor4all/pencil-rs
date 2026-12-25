@@ -250,6 +250,52 @@ fn reference_region_offsets<const N: usize>(
         .collect()
 }
 
+fn reference_transfer<const PACK: bool>(
+    peers: &[PeerMetadata<3>],
+    layout: &LocalLayout<'_, 3>,
+    extra_count: usize,
+    input: &[u32],
+    out_len: usize,
+) -> Vec<u32> {
+    let mut out = vec![0u32; out_len];
+    for peer in peers {
+        let (len, disp, region) = if PACK {
+            (
+                peer.send_spatial_len,
+                peer.send_spatial_displacement,
+                &peer.send_region,
+            )
+        } else {
+            (
+                peer.receive_spatial_len,
+                peer.receive_spatial_displacement,
+                &peer.receive_region,
+            )
+        };
+        if len == 0 {
+            continue;
+        }
+        let offsets = reference_region_offsets(
+            layout.local_ranges,
+            &layout.shape_memory,
+            layout.permutation,
+            region,
+        );
+        for extra_linear in 0..extra_count {
+            for (linear, &offset) in offsets.iter().enumerate() {
+                let payload = disp * extra_count + extra_linear * len + linear;
+                let slot = extra_linear * layout.local_len + offset;
+                if PACK {
+                    out[payload] = input[slot];
+                } else {
+                    out[slot] = input[payload];
+                }
+            }
+        }
+    }
+    out
+}
+
 #[test]
 fn pack_and_unpack_match_elementwise_reference() {
     let local_ranges: [Range<usize>; 3] = [1..4, 1..3, 2..5];
@@ -257,8 +303,6 @@ fn pack_and_unpack_match_elementwise_reference() {
         std::array::from_fn(|axis| local_ranges[axis].end - local_ranges[axis].start);
     let local_len = logical_shape.iter().product::<usize>();
 
-    // Regions start at non-zero global offsets and include a length-1 last
-    // axis and empty regions, which pack and unpack skip.
     let send_regions = [
         [1..4, 1..3, 2..5],
         [2..4, 1..3, 2..4],
@@ -272,60 +316,39 @@ fn pack_and_unpack_match_elementwise_reference() {
         [1..3, 1..3, 4..4],
     ];
 
-    let mut peers = Vec::new();
-    let mut send_displacement = 0usize;
-    let mut receive_displacement = 0usize;
-    for (index, (send_region, receive_region)) in
-        send_regions.iter().zip(&receive_regions).enumerate()
-    {
-        let send_spatial_len = region_spatial_len(send_region).expect("valid region");
-        let receive_spatial_len = region_spatial_len(receive_region).expect("valid region");
+    let (mut peers, mut send_disp, mut recv_disp) = (Vec::new(), 0usize, 0usize);
+    for (i, (sr, rr)) in send_regions.into_iter().zip(receive_regions).enumerate() {
+        let (sl, rl) = (
+            region_spatial_len(&sr).unwrap(),
+            region_spatial_len(&rr).unwrap(),
+        );
         peers.push(PeerMetadata {
-            peer_rank: Count::try_from(index).expect("peer rank fits an MPI count"),
-            peer_coordinate: index,
-            send_region: send_region.clone(),
-            receive_region: receive_region.clone(),
-            send_spatial_len,
-            receive_spatial_len,
-            send_spatial_displacement: send_displacement,
-            receive_spatial_displacement: receive_displacement,
+            peer_rank: Count::try_from(i).unwrap(),
+            peer_coordinate: i,
+            send_region: sr,
+            receive_region: rr,
+            send_spatial_len: sl,
+            receive_spatial_len: rl,
+            send_spatial_displacement: send_disp,
+            receive_spatial_displacement: recv_disp,
         });
-        send_displacement += send_spatial_len;
-        receive_displacement += receive_spatial_len;
+        send_disp += sl;
+        recv_disp += rl;
     }
 
     for permutation in all_permutations::<3>() {
-        let shape_memory = permutation.permute(logical_shape);
         let layout = LocalLayout {
             local_ranges: &local_ranges,
-            shape_memory,
+            shape_memory: permutation.permute(logical_shape),
             permutation: &permutation,
             local_len,
         };
         for extra_count in [1usize, 3] {
             let source: Vec<u32> = (0..u32::try_from(local_len * extra_count).unwrap()).collect();
-            let send_len = send_displacement * extra_count;
+            let send_len = send_disp * extra_count;
             let mut send_buffer = vec![0u32; send_len];
-            let mut expected_send = vec![0u32; send_len];
-            for peer in &peers {
-                if peer.send_spatial_len == 0 {
-                    continue;
-                }
-                let offsets = reference_region_offsets(
-                    &local_ranges,
-                    &shape_memory,
-                    &permutation,
-                    &peer.send_region,
-                );
-                for extra_linear in 0..extra_count {
-                    for (linear, &offset) in offsets.iter().enumerate() {
-                        let payload = peer.send_spatial_displacement * extra_count
-                            + extra_linear * peer.send_spatial_len
-                            + linear;
-                        expected_send[payload] = source[extra_linear * local_len + offset];
-                    }
-                }
-            }
+            let expected_send =
+                reference_transfer::<true>(&peers, &layout, extra_count, &source, send_len);
             transfer_region_regions::<_, 3, true>(
                 &peers,
                 None,
@@ -336,39 +359,20 @@ fn pack_and_unpack_match_elementwise_reference() {
                 &source,
                 &mut send_buffer,
             );
-            assert_eq!(
-                send_buffer,
-                expected_send,
-                "pack permutation {:?}, extra_count {extra_count}",
-                permutation.axes(),
-            );
+            assert_eq!(send_buffer, expected_send);
 
-            let receive_len = receive_displacement * extra_count;
+            let receive_len = recv_disp * extra_count;
             let receive_buffer: Vec<u32> = (0..u32::try_from(receive_len).unwrap())
-                .map(|value| 1000 + value)
+                .map(|v| 1000 + v)
                 .collect();
             let mut storage = vec![0u32; local_len * extra_count];
-            let mut expected_storage = vec![0u32; local_len * extra_count];
-            for peer in &peers {
-                if peer.receive_spatial_len == 0 {
-                    continue;
-                }
-                let offsets = reference_region_offsets(
-                    &local_ranges,
-                    &shape_memory,
-                    &permutation,
-                    &peer.receive_region,
-                );
-                for extra_linear in 0..extra_count {
-                    for (linear, &offset) in offsets.iter().enumerate() {
-                        let payload = peer.receive_spatial_displacement * extra_count
-                            + extra_linear * peer.receive_spatial_len
-                            + linear;
-                        expected_storage[extra_linear * local_len + offset] =
-                            receive_buffer[payload];
-                    }
-                }
-            }
+            let expected_storage = reference_transfer::<false>(
+                &peers,
+                &layout,
+                extra_count,
+                &receive_buffer,
+                storage.len(),
+            );
             transfer_region_regions::<_, 3, false>(
                 &peers,
                 None,
@@ -379,12 +383,7 @@ fn pack_and_unpack_match_elementwise_reference() {
                 &receive_buffer,
                 &mut storage,
             );
-            assert_eq!(
-                storage,
-                expected_storage,
-                "unpack permutation {:?}, extra_count {extra_count}",
-                permutation.axes(),
-            );
+            assert_eq!(storage, expected_storage);
         }
     }
 }
@@ -471,63 +470,49 @@ fn self_region_copy_matches_elementwise_reference() {
     // The self peer's send and receive regions are the same global region.
     let region: [Range<usize>; 3] = [2..4, 2..5, 1..3];
 
-    for source_permutation in all_permutations::<3>() {
-        let source_shape_memory = source_permutation.permute(logical_shape);
-        let source_layout = LocalLayout {
+    let perms = all_permutations::<3>();
+    for src_perm in &perms {
+        let src_layout = LocalLayout {
             local_ranges: &local_ranges,
-            shape_memory: source_shape_memory,
-            permutation: &source_permutation,
+            shape_memory: src_perm.permute(logical_shape),
+            permutation: src_perm,
             local_len,
         };
-        for destination_permutation in all_permutations::<3>() {
-            let destination_shape_memory = destination_permutation.permute(logical_shape);
-            let destination_layout = LocalLayout {
+        let src_offs =
+            reference_region_offsets(&local_ranges, &src_layout.shape_memory, src_perm, &region);
+        for dst_perm in &perms {
+            let dst_layout = LocalLayout {
                 local_ranges: &local_ranges,
-                shape_memory: destination_shape_memory,
-                permutation: &destination_permutation,
+                shape_memory: dst_perm.permute(logical_shape),
+                permutation: dst_perm,
                 local_len,
             };
+            let dst_offs = reference_region_offsets(
+                &local_ranges,
+                &dst_layout.shape_memory,
+                dst_perm,
+                &region,
+            );
             for extra_count in [1usize, 3] {
                 let source: Vec<u32> =
                     (0..u32::try_from(local_len * extra_count).unwrap()).collect();
                 let mut destination = vec![u32::MAX; local_len * extra_count];
-                let mut expected = vec![u32::MAX; local_len * extra_count];
-                let source_offsets = reference_region_offsets(
-                    &local_ranges,
-                    &source_shape_memory,
-                    &source_permutation,
-                    &region,
-                );
-                let destination_offsets = reference_region_offsets(
-                    &local_ranges,
-                    &destination_shape_memory,
-                    &destination_permutation,
-                    &region,
-                );
-                for extra_linear in 0..extra_count {
-                    for (&source_offset, &destination_offset) in
-                        source_offsets.iter().zip(&destination_offsets)
-                    {
-                        expected[extra_linear * local_len + destination_offset] =
-                            source[extra_linear * local_len + source_offset];
+                let mut expected = destination.clone();
+                for e in 0..extra_count {
+                    for (&so, &doff) in src_offs.iter().zip(&dst_offs) {
+                        expected[e * local_len + doff] = source[e * local_len + so];
                     }
                 }
                 copy_self_region_regions(
-                    &source_layout,
+                    &src_layout,
                     &region,
                     &source,
-                    &destination_layout,
+                    &dst_layout,
                     &region,
                     &mut destination,
                     extra_count,
                 );
-                assert_eq!(
-                    destination,
-                    expected,
-                    "self copy source {:?}, destination {:?}, extra_count {extra_count}",
-                    source_permutation.axes(),
-                    destination_permutation.axes(),
-                );
+                assert_eq!(destination, expected);
             }
         }
     }
@@ -669,6 +654,38 @@ fn assert_prepared_err<const N: usize>(
     );
 }
 
+fn assert_exchange_mode(
+    counts: &ExchangeCounts,
+    mode: CommunicationMode,
+    expected_counts: &[usize],
+    expected_disps: &[usize],
+) {
+    assert_eq!(counts.send_counts, count_values(expected_counts));
+    assert_eq!(counts.receive_counts, count_values(expected_counts));
+    let disps = if mode == CommunicationMode::AllToAllv {
+        count_values(expected_disps)
+    } else {
+        Vec::new()
+    };
+    assert_eq!(counts.send_displacements, disps);
+    assert_eq!(counts.receive_displacements, disps);
+}
+
+fn assert_count_overflow<const N: usize>(
+    peers: &[PeerMetadata<N>],
+    batch: usize,
+    mode: CommunicationMode,
+) {
+    assert_requirements(peers, batch, mode, Err(TransposeError::CountOverflow));
+    assert_prepared_err(
+        peers,
+        batch,
+        peers.len(),
+        mode,
+        TransposeError::CountOverflow,
+    );
+}
+
 #[test]
 fn count_limits_accept_issue_peer_sizes() {
     let count = usize::try_from(1_500_000_000_u64).unwrap();
@@ -676,17 +693,8 @@ fn count_limits_accept_issue_peer_sizes() {
     let peers = count_test_peers(&[(count, 0), (count, count)]);
     for mode in both_modes() {
         assert_requirements(&peers, 1, mode, Ok((total, total)));
-
         let prepared = prepare_counts(&peers, 1, peers.len(), mode).unwrap();
-        assert_eq!(prepared.send_counts, count_values(&[count, count]));
-        assert_eq!(prepared.receive_counts, count_values(&[count, count]));
-        if mode == CommunicationMode::AllToAllv {
-            assert_eq!(prepared.send_displacements, count_values(&[0, count]));
-            assert_eq!(prepared.receive_displacements, count_values(&[0, count]));
-        } else {
-            assert!(prepared.send_displacements.is_empty());
-            assert!(prepared.receive_displacements.is_empty());
-        }
+        assert_exchange_mode(&prepared, mode, &[count, count], &[0, count]);
     }
 }
 
@@ -713,10 +721,7 @@ fn reused_exchange_counts_hold_only_the_latest_exchange() {
         &mut counts,
     )
     .unwrap();
-    assert_eq!(counts.send_counts, count_values(&[4]));
-    assert_eq!(counts.receive_counts, count_values(&[4]));
-    assert!(counts.send_displacements.is_empty());
-    assert!(counts.receive_displacements.is_empty());
+    assert_exchange_mode(&counts, CommunicationMode::PointToPoint, &[4], &[0]);
 }
 
 #[test]
@@ -732,27 +737,13 @@ fn count_limits_keep_point_to_point_displacements_in_usize() {
         Ok((total, total)),
     );
     let prepared = prepare_counts(&peers, 1, peers.len(), CommunicationMode::PointToPoint).unwrap();
-    assert_eq!(prepared.send_counts, count_values(&[count, count, count]));
-    assert_eq!(
-        prepared.receive_counts,
-        count_values(&[count, count, count])
+    assert_exchange_mode(
+        &prepared,
+        CommunicationMode::PointToPoint,
+        &[count, count, count],
+        &[],
     );
-    assert!(prepared.send_displacements.is_empty());
-    assert!(prepared.receive_displacements.is_empty());
-
-    assert_requirements(
-        &peers,
-        1,
-        CommunicationMode::AllToAllv,
-        Err(TransposeError::CountOverflow),
-    );
-    assert_prepared_err(
-        &peers,
-        1,
-        peers.len(),
-        CommunicationMode::AllToAllv,
-        TransposeError::CountOverflow,
-    );
+    assert_count_overflow(&peers, 1, CommunicationMode::AllToAllv);
 }
 
 #[test]
@@ -778,15 +769,7 @@ fn count_limits_bound_peer_counts_and_arithmetic() {
     ];
     for mode in both_modes() {
         for &(segments, batch) in overflow_cases {
-            let peers = count_test_peers(segments);
-            assert_requirements(&peers, batch, mode, Err(TransposeError::CountOverflow));
-            assert_prepared_err(
-                &peers,
-                batch,
-                peers.len(),
-                mode,
-                TransposeError::CountOverflow,
-            );
+            assert_count_overflow(&count_test_peers(segments), batch, mode);
         }
 
         let peers = count_test_peers(&[(1, 1)]);
@@ -802,37 +785,21 @@ fn count_limits_bound_peer_counts_and_arithmetic() {
         let peers = count_test_peers(&[(usize::MAX, usize::MAX)]);
         assert_requirements(&peers, 0, mode, Ok((0, 0)));
         let prepared = prepare_counts(&peers, 0, peers.len(), mode).unwrap();
-        assert_eq!(prepared.send_counts, count_values(&[0]));
-        assert_eq!(prepared.receive_counts, count_values(&[0]));
-        if mode == CommunicationMode::AllToAllv {
-            assert_eq!(prepared.send_displacements, count_values(&[0]));
-            assert_eq!(prepared.receive_displacements, count_values(&[0]));
-        } else {
-            assert!(prepared.send_displacements.is_empty());
-            assert!(prepared.receive_displacements.is_empty());
-        }
+        assert_exchange_mode(&prepared, mode, &[0], &[0]);
     }
 }
 
 #[test]
 fn count_limits_check_send_and_receive_independently() {
-    let maximum = usize::try_from(Count::MAX).unwrap();
-    let above_maximum = maximum + 1;
+    let above_maximum = usize::try_from(Count::MAX).unwrap() + 1;
     let half = usize::MAX / 2 + 1;
 
     for mode in both_modes() {
         for send_side in [true, false] {
-            for (segments, batch) in [(vec![(half, 0)], 2usize), (vec![(above_maximum, 0)], 1)] {
-                let mut peers = count_test_peers(&segments);
+            for (segments, batch) in [(&[(half, 0)][..], 2usize), (&[(above_maximum, 0)], 1)] {
+                let mut peers = count_test_peers(segments);
                 zero_direction(&mut peers, send_side);
-                assert_requirements(&peers, batch, mode, Err(TransposeError::CountOverflow));
-                assert_prepared_err(
-                    &peers,
-                    batch,
-                    peers.len(),
-                    mode,
-                    TransposeError::CountOverflow,
-                );
+                assert_count_overflow(&peers, batch, mode);
             }
 
             let mut peers = count_test_peers(&[(1, 1)]);

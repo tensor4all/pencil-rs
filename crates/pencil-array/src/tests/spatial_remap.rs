@@ -156,14 +156,37 @@ fn receive_layout_rejects_displacement_above_count_max() {
     ));
 }
 
+fn assert_payload_err<T>(
+    route_counts: &[Count],
+    recv_counts: &[Count],
+    recv_disps: &[Count],
+    (src_len, dst_len, extra, peers): (usize, usize, usize, usize),
+    check: fn(&SpatialRemapError) -> bool,
+) {
+    let routes = routes_with_counts(route_counts);
+    let err = payload_layout::<T>(
+        &routes,
+        recv_counts,
+        recv_disps,
+        src_len,
+        dst_len,
+        extra,
+        peers,
+    )
+    .unwrap_err();
+    assert!(check(&err), "unexpected error: {err:?}");
+}
+
 #[test]
 fn payload_layout_accepts_aggregate_above_count_max() {
     let extra = Count::MAX as usize / 2 + 1;
     let extra_count = Count::try_from(extra).unwrap();
     let routes = routes_with_counts(&[1, 1]);
     let payload = payload_layout::<u8>(&routes, &[1, 1], &[0, 1], 2, 2, extra, 2).unwrap();
-    assert_eq!(payload.send_len, count_max() + 1);
-    assert_eq!(payload.receive_len, count_max() + 1);
+    assert_eq!(
+        (payload.send_len, payload.receive_len),
+        (count_max() + 1, count_max() + 1)
+    );
     assert_eq!(payload.send_counts, [extra_count, extra_count]);
     assert_eq!(payload.send_displacements, [0, extra_count]);
     assert_eq!(payload.receive_counts, [extra_count, extra_count]);
@@ -172,48 +195,35 @@ fn payload_layout_accepts_aggregate_above_count_max() {
 
 #[test]
 fn payload_layout_rejects_peer_count_above_count_max() {
-    let routes = routes_with_counts(&[1]);
-    assert!(matches!(
-        payload_layout::<u8>(&routes, &[1], &[0], 1, 1, count_max() + 1, 1),
-        Err(SpatialRemapError::MpiCountOverflow),
-    ));
+    assert_payload_err::<u8>(&[1], &[1], &[0], (1, 1, count_max() + 1, 1), |e| {
+        matches!(e, SpatialRemapError::MpiCountOverflow)
+    });
 }
 
 #[test]
 fn payload_layout_rejects_peer_displacement_above_count_max() {
     let extra = Count::MAX as usize / 2 + 1;
-    let routes = routes_with_counts(&[1, 1, 1]);
-    assert!(matches!(
-        payload_layout::<u8>(&routes, &[1, 1, 1], &[0, 1, 2], 3, 3, extra, 3),
-        Err(SpatialRemapError::MpiCountOverflow),
-    ));
+    assert_payload_err::<u8>(&[1, 1, 1], &[1, 1, 1], &[0, 1, 2], (3, 3, extra, 3), |e| {
+        matches!(e, SpatialRemapError::MpiCountOverflow)
+    });
 }
 
 #[test]
 fn payload_layout_rejects_byte_count_overflow() {
-    let routes = routes_with_counts(&[1]);
-    assert!(matches!(
-        payload_layout::<u16>(&routes, &[1], &[0], 1, 1, usize::MAX, 1),
-        Err(SpatialRemapError::SizeOverflow),
-    ));
+    assert_payload_err::<u16>(&[1], &[1], &[0], (1, 1, usize::MAX, 1), |e| {
+        matches!(e, SpatialRemapError::SizeOverflow)
+    });
 }
 
 #[test]
 fn payload_layout_rejects_element_count_overflow() {
-    let routes = routes_with_counts(&[1, 0]);
-    let huge_source_len = count_max().checked_mul(2).unwrap();
-    assert!(matches!(
-        payload_layout::<u8>(
-            &routes,
-            &[Count::MAX, Count::MAX],
-            &[0, Count::MAX],
-            huge_source_len,
-            1,
-            usize::MAX / 2 + 1,
-            2,
-        ),
-        Err(SpatialRemapError::SizeOverflow),
-    ));
+    assert_payload_err::<u8>(
+        &[1, 0],
+        &[Count::MAX, Count::MAX],
+        &[0, Count::MAX],
+        (count_max() * 2, 1, usize::MAX / 2 + 1, 2),
+        |e| matches!(e, SpatialRemapError::SizeOverflow),
+    );
 }
 
 #[test]
@@ -298,34 +308,40 @@ fn mpi_preflight_failure_preserves_all_plan_state() {
     assert!(plan.send_buffer.iter().any(|value| *value != 0));
     assert!(plan.receive_buffer.iter().any(|value| *value != 0));
 
-    let send_before = plan.send_buffer.clone();
-    let receive_before = plan.receive_buffer.clone();
-    let descriptor_before = plan.descriptor.clone();
-    let route_state_before = (
-        plan.request_send_counts.clone(),
-        plan.request_send_displacements.clone(),
-        plan.request_receive_counts.clone(),
-        plan.request_receive_displacements.clone(),
-        plan.destination_offsets.clone(),
-        plan.source_offsets.clone(),
-        plan.payload.clone(),
-    );
-    let metadata_before = (
-        plan.extra_shape.clone(),
-        plan.signs,
-        plan.offsets,
-        plan.datatype.as_raw(),
-    );
+    let snapshot = |p: &SpatialRemapPlan<i64, 2, 1>| {
+        (
+            (
+                p.send_buffer.clone(),
+                p.receive_buffer.clone(),
+                p.descriptor.clone(),
+                p.request_send_counts.clone(),
+                p.request_send_displacements.clone(),
+                p.request_receive_counts.clone(),
+                p.request_receive_displacements.clone(),
+            ),
+            (
+                p.destination_offsets.clone(),
+                p.source_offsets.clone(),
+                p.payload.clone(),
+                p.extra_shape.clone(),
+                p.signs,
+                p.offsets,
+                p.datatype.as_raw(),
+            ),
+        )
+    };
+    let plan_before = snapshot(&plan);
     let source_before = source_data.clone();
     let destination_before = destination_data.clone();
 
     let source_view = PencilArrayView::from_slice(&source, &extra, &source_data).unwrap();
-    let destination_view = if topology.rank() == 0 {
-        PencilArrayViewMut::from_slice_mut(&wrong_destination, &extra, &mut destination_data)
-            .unwrap()
+    let dst_pencil = if topology.rank() == 0 {
+        &wrong_destination
     } else {
-        PencilArrayViewMut::from_slice_mut(&destination, &extra, &mut destination_data).unwrap()
+        &destination
     };
+    let destination_view =
+        PencilArrayViewMut::from_slice_mut(dst_pencil, &extra, &mut destination_data).unwrap();
     let error = plan.apply_views(source_view, destination_view).unwrap_err();
     if topology.rank() == 0 {
         assert!(matches!(error, SpatialRemapError::LayoutMismatch));
@@ -335,30 +351,7 @@ fn mpi_preflight_failure_preserves_all_plan_state() {
             SpatialRemapError::CollectivePreconditionFailed
         ));
     }
-    assert_eq!(plan.send_buffer, send_before);
-    assert_eq!(plan.receive_buffer, receive_before);
-    assert_eq!(plan.descriptor, descriptor_before);
-    assert_eq!(
-        (
-            plan.request_send_counts.clone(),
-            plan.request_send_displacements.clone(),
-            plan.request_receive_counts.clone(),
-            plan.request_receive_displacements.clone(),
-            plan.destination_offsets.clone(),
-            plan.source_offsets.clone(),
-            plan.payload.clone(),
-        ),
-        route_state_before,
-    );
-    assert_eq!(
-        (
-            plan.extra_shape.clone(),
-            plan.signs,
-            plan.offsets,
-            plan.datatype.as_raw(),
-        ),
-        metadata_before,
-    );
+    assert_eq!(snapshot(&plan), plan_before);
     assert!(Arc::ptr_eq(&plan.source, &source));
     assert!(Arc::ptr_eq(&plan.destination, &destination));
     assert_eq!(source_data, source_before);

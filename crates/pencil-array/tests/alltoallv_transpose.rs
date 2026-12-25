@@ -1,11 +1,20 @@
+#[path = "support/alloc.rs"]
+mod alloc;
+#[path = "support/alloc_tls_count.rs"]
+mod alloc_tls_count;
+#[path = "support/grid_2d_3d.rs"]
+mod grid_2d_3d;
+
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
     cell::{Cell, RefCell},
     fmt::Debug,
+    marker::PhantomData,
     rc::Rc,
     sync::Arc,
 };
 
+use alloc_tls_count::{TlsCount, allocations};
+use grid_2d_3d::{check_view_2d, check_view_3d, fill_2d, value_2d_u64, value_3d};
 use mpi::traits::*;
 use num_complex::Complex64;
 use pencil_array::{
@@ -14,57 +23,8 @@ use pencil_array::{
     PencilArrayView, PencilArrayViewMut, PointToPointTransposePlan, TransposeWorkspaceRequirements,
 };
 
-thread_local! {
-    static TRACKING: Cell<bool> = const { Cell::new(false) };
-    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-}
-
-struct CountingAllocator;
-
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
-
-fn record_allocation() {
-    if TRACKING.with(Cell::get) {
-        ALLOCATIONS.with(|count| count.set(count.get() + 1));
-    }
-}
-
-// SAFETY: every method delegates to `System` with the same arguments; the
-// counter is thread-local and only read by the measuring thread.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_allocation();
-        // SAFETY: forwarded unchanged to the system allocator.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record_allocation();
-        // SAFETY: forwarded unchanged to the system allocator.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        // SAFETY: forwarded unchanged to the system allocator.
-        unsafe { System.dealloc(pointer, layout) }
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        record_allocation();
-        // SAFETY: forwarded unchanged to the system allocator.
-        unsafe { System.realloc(pointer, layout, size) }
-    }
-}
-
-/// Counts the Rust heap allocations `operation` makes on this thread.
-fn allocations(operation: impl FnOnce()) -> usize {
-    ALLOCATIONS.with(|count| count.set(0));
-    TRACKING.with(|tracking| tracking.set(true));
-    operation();
-    TRACKING.with(|tracking| tracking.set(false));
-    ALLOCATIONS.with(Cell::get)
-}
+static ALLOCATOR: alloc::CountingAllocator<TlsCount> = alloc::CountingAllocator(PhantomData);
 
 trait TransposePlanExt<const N: usize, const M: usize>: Sized {
     const IS_P2P: bool;
@@ -135,20 +95,41 @@ macro_rules! impl_plan_ext {
 impl_plan_ext!(AllToAllvTransposePlan, false);
 impl_plan_ext!(PointToPointTransposePlan, true);
 
-fn value_2d_u64(extra: [usize; 2], global: [usize; 2]) -> u64 {
-    (extra[0] * 1_000_000 + extra[1] * 10_000 + global[0] * 100 + global[1]) as u64
-}
-
 fn value_2d_f64(extra: [usize; 2], global: [usize; 2]) -> f64 {
     value_2d_u64(extra, global) as f64
 }
 
-fn value_3d(global: [usize; 3]) -> u64 {
-    (global[0] * 10_000 + global[1] * 100 + global[2]) as u64
-}
-
 fn value_3d_f64(global: [usize; 3]) -> f64 {
     value_3d(global) as f64
+}
+
+fn new_both_plans<const N: usize, const M: usize>(
+    source: &Arc<Pencil<N, M>>,
+    destination: &Arc<Pencil<N, M>>,
+) -> (
+    AllToAllvTransposePlan<N, M>,
+    PointToPointTransposePlan<N, M>,
+) {
+    (
+        AllToAllvTransposePlan::new(Arc::clone(source), Arc::clone(destination)).unwrap(),
+        PointToPointTransposePlan::new(Arc::clone(source), Arc::clone(destination)).unwrap(),
+    )
+}
+
+fn both_plans<const N: usize, const M: usize>(
+    source: &Arc<Pencil<N, M>>,
+    destination: &Arc<Pencil<N, M>>,
+    extra: &ExtraShape,
+) -> (
+    AllToAllvTransposePlan<N, M>,
+    PointToPointTransposePlan<N, M>,
+    TransposeWorkspaceRequirements,
+) {
+    let (all, p2p) = new_both_plans(source, destination);
+    let all_req = all.workspace_requirements(extra).unwrap();
+    let p2p_req = p2p.workspace_requirements(extra).unwrap();
+    assert_eq!(all_req, p2p_req);
+    (all, p2p, all_req)
 }
 
 fn workspace_from<T: Clone>(
@@ -192,69 +173,23 @@ fn permuted_2d_pair(topology: &Arc<MpiTopology<1>>) -> [Arc<Pencil<2, 1>>; 2] {
     })
 }
 
-fn fill_2d<T: Copy + Clone>(
-    pencil: Arc<Pencil<2, 1>>,
-    extra_shape: ExtraShape,
-    zero: T,
-    value: fn([usize; 2], [usize; 2]) -> T,
-) -> PencilArray<T, 2, 1> {
-    let mut array = PencilArray::from_elem(Arc::clone(&pencil), extra_shape.clone(), zero).unwrap();
-    let local_shape = pencil.local_shape_logical();
-    let dimensions = extra_shape.dimensions();
-    assert_eq!(dimensions.len(), 2);
-    for e0 in 0..dimensions[0] {
-        for e1 in 0..dimensions[1] {
-            for x in 0..local_shape[0] {
-                for y in 0..local_shape[1] {
-                    let global = [
-                        pencil.local_ranges()[0].start + x,
-                        pencil.local_ranges()[1].start + y,
-                    ];
-                    *array.get_local_mut(&[e0, e1], [x, y]).unwrap() = value([e0, e1], global);
-                }
-            }
-        }
-    }
-    array
-}
-
 fn check_2d<T: PartialEq + Debug>(
     array: &PencilArray<T, 2, 1>,
+    expected_extra: [usize; 2],
     value: fn([usize; 2], [usize; 2]) -> T,
 ) {
-    let pencil = array.pencil();
-    let shape = pencil.local_shape_logical();
-    let dimensions = array.extra_shape().dimensions();
-    assert_eq!(dimensions.len(), 2);
-    for e0 in 0..dimensions[0] {
-        for e1 in 0..dimensions[1] {
-            for x in 0..shape[0] {
-                for y in 0..shape[1] {
-                    let global = [
-                        pencil.local_ranges()[0].start + x,
-                        pencil.local_ranges()[1].start + y,
-                    ];
-                    assert_eq!(
-                        array.get_local(&[e0, e1], [x, y]),
-                        Some(&value([e0, e1], global)),
-                    );
-                }
-            }
-        }
-    }
+    check_view_2d(&array.view(), array.pencil(), expected_extra, value);
 }
 
 fn fill_2d_scalar(pencil: Arc<Pencil<2, 1>>, value: u64) -> PencilArray<u64, 2, 1> {
     let mut array =
         PencilArray::from_elem(Arc::clone(&pencil), ExtraShape::scalar(), value).unwrap();
     let shape = pencil.local_shape_logical();
+    let ranges = pencil.local_ranges();
     for x in 0..shape[0] {
         for y in 0..shape[1] {
-            let global = [
-                pencil.local_ranges()[0].start + x,
-                pencil.local_ranges()[1].start + y,
-            ];
-            *array.get_local_mut(&[], [x, y]).unwrap() = value_2d_u64([0, 0], global);
+            *array.get_local_mut(&[], [x, y]).unwrap() =
+                value_2d_u64([0, 0], [ranges[0].start + x, ranges[1].start + y]);
         }
     }
     array
@@ -349,33 +284,21 @@ fn check_forward_reverse_forward<P, T, const N: usize, const M: usize>(
     P: TransposePlanExt<N, M>,
     T: Equivalence + Copy + PartialEq + Debug,
 {
-    forward.exec_in_place(array, fwd_ws).unwrap();
-    assert!(
-        array
-            .active_pencil()
-            .unwrap()
-            .same_layout(destination_pencil)
-    );
-    assert_eq!(
-        array.active_view().unwrap().as_slice(),
-        destination_expected
-    );
-
-    reverse.exec_in_place(array, rev_ws).unwrap();
-    assert!(array.active_pencil().unwrap().same_layout(source_pencil));
-    assert_eq!(array.active_view().unwrap().as_slice(), source_before);
-
-    forward.exec_in_place(array, fwd_ws).unwrap();
-    assert!(
-        array
-            .active_pencil()
-            .unwrap()
-            .same_layout(destination_pencil)
-    );
-    assert_eq!(
-        array.active_view().unwrap().as_slice(),
-        destination_expected
-    );
+    for is_fwd in [true, false, true] {
+        let (plan, ws, pencil, expected) = if is_fwd {
+            (
+                forward,
+                &mut *fwd_ws,
+                destination_pencil,
+                destination_expected,
+            )
+        } else {
+            (reverse, &mut *rev_ws, source_pencil, source_before)
+        };
+        plan.exec_in_place(array, ws).unwrap();
+        assert!(array.active_pencil().unwrap().same_layout(pencil));
+        assert_eq!(array.active_view().unwrap().as_slice(), expected);
+    }
 }
 
 fn check_plan_in_place_and_roundtrip<P, T, const N: usize, const M: usize>(
@@ -473,26 +396,18 @@ fn run_2d_success<T>(
     let source = fill_2d(Arc::clone(&source_pencil), extra.clone(), zero, value);
     let source_before = source.as_slice().to_vec();
 
-    let all_plan =
-        AllToAllvTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
-            .unwrap();
-    let p2p_plan =
-        PointToPointTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
-            .unwrap();
-    let all_req = all_plan.workspace_requirements(&extra).unwrap();
-    let p2p_req = p2p_plan.workspace_requirements(&extra).unwrap();
-    assert_eq!(all_req, p2p_req);
+    let (all_plan, p2p_plan, req) = both_plans(&source_pencil, &destination_pencil, &extra);
 
     let [all_dst, p2p_dst] = execute_both_plans(
         &all_plan,
         &p2p_plan,
         &source,
         (&destination_pencil, &extra),
-        [all_req, p2p_req],
+        [req, req],
         (zero, zero),
     );
     assert_eq!(source.as_slice(), source_before.as_slice());
-    check_2d(&p2p_dst, value);
+    check_2d(&p2p_dst, [2, 3], value);
 
     check_plan_in_place_and_roundtrip(
         &all_plan,
@@ -568,23 +483,15 @@ fn run_2d_empty_success(topology: &Arc<MpiTopology<1>>) {
     let extra = ExtraShape::scalar();
     let source = fill_2d_scalar(Arc::clone(&source_pencil), 0);
     let source_before = source.as_slice().to_vec();
-    let all_plan =
-        AllToAllvTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
-            .unwrap();
-    let p2p_plan =
-        PointToPointTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
-            .unwrap();
-    let all_req = all_plan.workspace_requirements(&extra).unwrap();
-    let p2p_req = p2p_plan.workspace_requirements(&extra).unwrap();
-    assert_eq!(all_req, p2p_req);
-    assert_empty_partition_requirements(topology.size(), rank, p2p_req, None);
+    let (all_plan, p2p_plan, req) = both_plans(&source_pencil, &destination_pencil, &extra);
+    assert_empty_partition_requirements(topology.size(), rank, req, None);
 
     let [all_dst, p2p_dst] = execute_both_plans(
         &all_plan,
         &p2p_plan,
         &source,
         (&destination_pencil, &extra),
-        [all_req, p2p_req],
+        [req, req],
         (u64::MAX, 0_u64),
     );
     assert_eq!(source.as_slice(), source_before.as_slice());
@@ -631,7 +538,7 @@ fn run_2d_empty_success(topology: &Arc<MpiTopology<1>>) {
         &p2p_plan,
         &src_u8,
         (&destination_pencil, &extra),
-        [all_req, p2p_req],
+        [req, req],
         (0_u8, 0_u8),
     );
     check_plan_in_place_and_roundtrip(
@@ -665,25 +572,14 @@ fn run_point_to_point_large_payload(topology: &Arc<MpiTopology<1>>) {
     }
     let source =
         PencilArray::from_vec(Arc::clone(&source_pencil), ExtraShape::scalar(), storage).unwrap();
-    let all_plan =
-        AllToAllvTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
-            .unwrap();
-    let p2p_plan =
-        PointToPointTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
-            .unwrap();
-    let all_req = all_plan
-        .workspace_requirements(&ExtraShape::scalar())
-        .unwrap();
-    let p2p_req = p2p_plan
-        .workspace_requirements(&ExtraShape::scalar())
-        .unwrap();
-    assert_eq!(all_req, p2p_req);
+    let (all_plan, p2p_plan, p2p_req) =
+        both_plans(&source_pencil, &destination_pencil, &ExtraShape::scalar());
     let [all_dst, p2p_dst] = execute_both_plans(
         &all_plan,
         &p2p_plan,
         &source,
         (&destination_pencil, &ExtraShape::scalar()),
-        [all_req, p2p_req],
+        [p2p_req, p2p_req],
         (u64::MAX, 0_u64),
     );
     let dst_shape = destination_pencil.local_shape_logical();
@@ -753,8 +649,20 @@ fn run_views_preflight_failures<P: TransposePlanExt<2, 1>>(
         assert_empty_partition_requirements(size, rank, req, Some(rev_req));
     }
 
-    // Send shortage on a non-empty sender (rank 0 for [7, 9], last for [3, 5] where rank 0 has send_len == 0),
-    // receive shortage on last coordinate.
+    let dst_with = |fill: u64| {
+        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), fill).unwrap()
+    };
+    let expect_views_err = |fill: u64,
+                            run: &mut dyn FnMut(
+        &mut PencilArray<u64, 2, 1>,
+    ) -> Result<(), AllToAllvTransposeError>| {
+        let mut dst = dst_with(fill);
+        let before = dst.as_slice().to_vec();
+        assert!(run(&mut dst).is_err());
+        assert_eq!(dst.as_slice(), before.as_slice());
+        assert_eq!(source.as_slice(), source_before.as_slice());
+    };
+
     let last = topology.local_coords()[0] + 1 == topology.process_grid()[0];
     let send_trigger = if global_shape == [3, 5] {
         last
@@ -762,33 +670,26 @@ fn run_views_preflight_failures<P: TransposePlanExt<2, 1>>(
         rank == 0
     };
     for (short_send, trigger, fill) in [(true, send_trigger, 700_u64), (false, last, 701_u64)] {
-        let mut dst =
-            PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), fill).unwrap();
-        let before = dst.as_slice().to_vec();
-        let mut ws = if trigger {
-            if short_send {
-                AllToAllvTransposeWorkspace::from_vecs(Vec::new(), vec![0_u64; req.receive_len])
+        expect_views_err(fill, &mut |dst| {
+            let mut ws = if trigger {
+                let (s, r) = if short_send {
+                    (Vec::new(), vec![0_u64; req.receive_len])
+                } else {
+                    (vec![0_u64; req.send_len], Vec::new())
+                };
+                AllToAllvTransposeWorkspace::from_vecs(s, r)
             } else {
-                AllToAllvTransposeWorkspace::from_vecs(vec![0_u64; req.send_len], Vec::new())
-            }
-        } else {
-            full_ws()
-        };
-        assert!(
+                full_ws()
+            };
             plan.exec_views(source.view(), dst.view_mut(), &mut ws)
-                .is_err()
-        );
-        assert_eq!(source.as_slice(), source_before.as_slice());
-        assert_eq!(dst.as_slice(), before.as_slice());
+        });
     }
 
-    // Capacity without initialized length is insufficient.
     let mut cap_ws = AllToAllvTransposeWorkspace::from_vecs(
         Vec::with_capacity(req.send_len),
         Vec::with_capacity(req.receive_len),
     );
-    let mut cap_dst =
-        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 95_u64).unwrap();
+    let mut cap_dst = dst_with(95_u64);
     let cap_before = cap_dst.as_slice().to_vec();
     let cap_res = plan.exec_views(source.view(), cap_dst.view_mut(), &mut cap_ws);
     if req.send_len > 0 || req.receive_len > 0 || size > 1 {
@@ -800,23 +701,17 @@ fn run_views_preflight_failures<P: TransposePlanExt<2, 1>>(
         assert_eq!(cap_dst.as_slice(), cap_before.as_slice());
     }
 
-    // Rank-local source layout mismatch.
-    let wrong_src =
-        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 17_u64).unwrap();
-    let mut dst =
-        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 91_u64).unwrap();
-    let before = dst.as_slice().to_vec();
-    let mut ws = full_ws();
-    let res = if rank == 0 {
-        plan.exec_views(wrong_src.view(), dst.view_mut(), &mut ws)
-    } else {
-        plan.exec_views(source.view(), dst.view_mut(), &mut ws)
-    };
-    assert!(res.is_err());
-    assert_eq!(dst.as_slice(), before.as_slice());
-    assert_eq!(source.as_slice(), source_before.as_slice());
+    let wrong_src = dst_with(17_u64);
+    expect_views_err(91_u64, &mut |dst| {
+        let mut ws = full_ws();
+        let src_v = if rank == 0 {
+            wrong_src.view()
+        } else {
+            source.view()
+        };
+        plan.exec_views(src_v, dst.view_mut(), &mut ws)
+    });
 
-    // Rank-local destination layout mismatch.
     let mut dst = PencilArray::from_elem(
         Arc::clone(if rank == 0 {
             &source_pencil
@@ -828,30 +723,25 @@ fn run_views_preflight_failures<P: TransposePlanExt<2, 1>>(
     )
     .unwrap();
     let before = dst.as_slice().to_vec();
-    let mut ws = full_ws();
     assert!(
-        plan.exec_views(source.view(), dst.view_mut(), &mut ws)
+        plan.exec_views(source.view(), dst.view_mut(), &mut full_ws())
             .is_err()
     );
     assert_eq!(dst.as_slice(), before.as_slice());
 
-    // Source/destination extra-shape mismatch on rank 0 with same element count.
     let alt_extra = ExtraShape::new([3, 2]).unwrap();
     let alt_src =
         PencilArray::from_elem(Arc::clone(&source_pencil), alt_extra.clone(), 18_u64).unwrap();
-    let mut dst =
-        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 94_u64).unwrap();
-    let before = dst.as_slice().to_vec();
-    let mut ws = full_ws();
-    let res = if rank == 0 {
-        plan.exec_views(alt_src.view(), dst.view_mut(), &mut ws)
-    } else {
-        plan.exec_views(source.view(), dst.view_mut(), &mut ws)
-    };
-    assert!(res.is_err());
-    assert_eq!(dst.as_slice(), before.as_slice());
+    expect_views_err(94_u64, &mut |dst| {
+        let mut ws = full_ws();
+        let src_v = if rank == 0 {
+            alt_src.view()
+        } else {
+            source.view()
+        };
+        plan.exec_views(src_v, dst.view_mut(), &mut ws)
+    });
 
-    // Rank-local extra extent disagreement ([3,2] vs [2,3]) and rank-count disagreement ([6] vs [2,3]).
     for (alt, fill_with_2d) in [(alt_extra, true), (ExtraShape::new([6]).unwrap(), false)] {
         let local_extra = if rank == 0 { alt } else { extra.clone() };
         let local_src = if fill_with_2d {
@@ -877,7 +767,7 @@ fn run_views_preflight_failures<P: TransposePlanExt<2, 1>>(
         if size == 1 {
             assert!(res.is_ok());
             if fill_with_2d {
-                check_2d(&local_dst, value_2d_u64);
+                check_2d(&local_dst, [3, 2], value_2d_u64);
             } else {
                 assert!(local_dst.as_slice().iter().all(|&v| v == 19));
             }
@@ -888,83 +778,75 @@ fn run_views_preflight_failures<P: TransposePlanExt<2, 1>>(
         assert_eq!(local_src.as_slice(), local_src_before.as_slice());
     }
 
-    // Reverse direction mismatch on rank 0, retaining `reusable_ws` for final recovery.
-    let mut dst =
-        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 704_u64).unwrap();
-    let before = dst.as_slice().to_vec();
     let mut reusable_ws = max_workspace(req, rev_req, 0_u64);
-    let res = if rank == 0 {
-        reverse.exec_views(source.view(), dst.view_mut(), &mut reusable_ws)
-    } else {
-        plan.exec_views(source.view(), dst.view_mut(), &mut reusable_ws)
-    };
-    assert!(res.is_err());
-    assert_eq!(dst.as_slice(), before.as_slice());
+    expect_views_err(704_u64, &mut |dst| {
+        if rank == 0 {
+            reverse.exec_views(source.view(), dst.view_mut(), &mut reusable_ws)
+        } else {
+            plan.exec_views(source.view(), dst.view_mut(), &mut reusable_ws)
+        }
+    });
 
-    // Element type mismatch (f64 vs u64, and u32 vs u64).
-    let src_f64 = fill_2d(
-        Arc::clone(&source_pencil),
-        extra.clone(),
-        0.0_f64,
-        value_2d_f64,
-    );
-    let mut dst_f64 =
-        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 705.0_f64).unwrap();
-    let mut dst_u64 =
-        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 705_u64).unwrap();
-    let f64_before = dst_f64.as_slice().to_vec();
-    let u64_before = dst_u64.as_slice().to_vec();
-    let res = if rank == 0 {
-        let mut ws = workspace_for(&plan, &extra, 0.0_f64);
-        plan.exec_views(src_f64.view(), dst_f64.view_mut(), &mut ws)
-    } else {
-        let mut ws = full_ws();
-        plan.exec_views(source.view(), dst_u64.view_mut(), &mut ws)
-    };
-    assert_eq!(res.is_ok(), size == 1);
-    if size > 1 {
-        assert_eq!(dst_f64.as_slice(), f64_before.as_slice());
-        assert_eq!(dst_u64.as_slice(), u64_before.as_slice());
-    }
+    let check_rank0_mismatch =
+        |run_rank0: &mut dyn FnMut() -> Result<(), AllToAllvTransposeError>| {
+            let mut dst_u64 = dst_with(705_u64);
+            let u64_before = dst_u64.as_slice().to_vec();
+            let res = if rank == 0 {
+                run_rank0()
+            } else {
+                plan.exec_views(source.view(), dst_u64.view_mut(), &mut full_ws())
+            };
+            assert_eq!(res.is_ok(), size == 1);
+            if size > 1 {
+                assert_eq!(dst_u64.as_slice(), u64_before.as_slice());
+            }
+        };
+    check_rank0_mismatch(&mut || {
+        let src_f64 = fill_2d(
+            Arc::clone(&source_pencil),
+            extra.clone(),
+            0.0_f64,
+            value_2d_f64,
+        );
+        let mut dst_f64 =
+            PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 705.0_f64)
+                .unwrap();
+        let before = dst_f64.as_slice().to_vec();
+        let res = plan.exec_views(
+            src_f64.view(),
+            dst_f64.view_mut(),
+            &mut workspace_for(&plan, &extra, 0.0_f64),
+        );
+        if size > 1 {
+            assert_eq!(dst_f64.as_slice(), before.as_slice());
+        }
+        res
+    });
+    check_rank0_mismatch(&mut || {
+        let src_u32 =
+            PencilArray::from_elem(Arc::clone(&source_pencil), extra.clone(), 1_u32).unwrap();
+        let mut dst_u32 =
+            PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 97_u32).unwrap();
+        let before = dst_u32.as_slice().to_vec();
+        let res = plan.exec_views(
+            src_u32.view(),
+            dst_u32.view_mut(),
+            &mut workspace_for(&plan, &extra, 0_u32),
+        );
+        if size > 1 {
+            assert_eq!(dst_u32.as_slice(), before.as_slice());
+        }
+        res
+    });
 
-    let src_u32 = PencilArray::from_elem(Arc::clone(&source_pencil), extra.clone(), 1_u32).unwrap();
-    let mut dst_u32 =
-        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 97_u32).unwrap();
-    let u32_before = dst_u32.as_slice().to_vec();
-    let res = if rank == 0 {
-        let mut ws = workspace_for(&plan, &extra, 0_u32);
-        plan.exec_views(src_u32.view(), dst_u32.view_mut(), &mut ws)
-    } else {
-        let mut ws = full_ws();
-        plan.exec_views(source.view(), dst_u64.view_mut(), &mut ws)
-    };
-    assert_eq!(res.is_ok(), size == 1);
-    if size > 1 {
-        assert_eq!(dst_u32.as_slice(), u32_before.as_slice());
-        assert_eq!(dst_u64.as_slice(), u64_before.as_slice());
-    }
-
-    // Constructor and execute call cannot be mixed on one communicator.
-    let mut mixed_dst =
-        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 708_u64).unwrap();
-    let mixed_before = mixed_dst.as_slice().to_vec();
-    let mixed_new_exec = if rank == 0 {
+    check_rank0_mismatch(&mut || {
         P::new_plan(Arc::clone(&source_pencil), Arc::clone(&destination_pencil)).map(|_| ())
-    } else {
-        let mut ws = full_ws();
-        plan.exec_views(source.view(), mixed_dst.view_mut(), &mut ws)
-    };
-    assert_eq!(mixed_new_exec.is_ok(), size == 1);
-    if size > 1 {
-        assert_eq!(mixed_dst.as_slice(), mixed_before.as_slice());
-    }
+    });
 
-    // Plan and `reusable_ws` recover cleanly after every preflight failure.
-    let mut final_dst =
-        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 709_u64).unwrap();
+    let mut final_dst = dst_with(709_u64);
     plan.exec_views(source.view(), final_dst.view_mut(), &mut reusable_ws)
         .unwrap();
-    check_2d(&final_dst, value_2d_u64);
+    check_2d(&final_dst, [2, 3], value_2d_u64);
 }
 
 fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<MpiTopology<1>>) {
@@ -978,12 +860,7 @@ fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<Mpi
     );
     let source_before = source.as_slice().to_vec();
     let plan = P::new_plan(Arc::clone(&source_pencil), Arc::clone(&destination_pencil)).unwrap();
-    let all_plan =
-        AllToAllvTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
-            .unwrap();
-    let p2p_plan =
-        PointToPointTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
-            .unwrap();
+    let (all_plan, p2p_plan) = new_both_plans(&source_pencil, &destination_pencil);
     let req = plan.requirements(&extra).unwrap();
     let reverse = P::new_plan(Arc::clone(&destination_pencil), Arc::clone(&source_pencil)).unwrap();
     let rev_req = reverse.requirements(&extra).unwrap();
@@ -999,39 +876,44 @@ fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<Mpi
             700_u64,
         )
     };
+    let expect_in_place_preserved = |arr: &mut ManyPencilArray<u64, 2, 1>,
+                                     ws: &mut AllToAllvTransposeWorkspace<u64>,
+                                     expected_layout: &Pencil<2, 1>,
+                                     rev_on_root: bool| {
+        let before = arr.active_view().unwrap().as_slice().to_vec();
+        let ws_before = format!("{ws:?}");
+        let active_plan = if rev_on_root && rank == 0 {
+            &reverse
+        } else {
+            &plan
+        };
+        assert!(active_plan.exec_in_place(arr, ws).is_err());
+        assert!(arr.active_pencil().unwrap().same_layout(expected_layout));
+        assert_eq!(arr.active_view().unwrap().as_slice(), before.as_slice());
+        assert_eq!(format!("{ws:?}"), ws_before);
+    };
 
     let mut expected =
         PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 0_u64).unwrap();
-    let mut expected_ws = full_ws();
-    plan.exec_views(source.view(), expected.view_mut(), &mut expected_ws)
+    plan.exec_views(source.view(), expected.view_mut(), &mut full_ws())
         .unwrap();
 
-    // Send and receive shortages leave active array and workspace untouched.
     assert!(req.send_len > 0 && req.receive_len > 0);
     for short_send in [true, false] {
         let mut arr = make_array();
-        let before = arr.active_view().unwrap().as_slice().to_vec();
         let mut ws = if rank == 0 {
-            if short_send {
-                AllToAllvTransposeWorkspace::from_vecs(Vec::new(), vec![u64::MAX; req.receive_len])
+            let (s, r) = if short_send {
+                (Vec::new(), vec![u64::MAX; req.receive_len])
             } else {
-                AllToAllvTransposeWorkspace::from_vecs(vec![u64::MAX; req.send_len], Vec::new())
-            }
+                (vec![u64::MAX; req.send_len], Vec::new())
+            };
+            AllToAllvTransposeWorkspace::from_vecs(s, r)
         } else {
             full_ws()
         };
-        let ws_before = format!("{ws:?}");
-        assert!(plan.exec_in_place(&mut arr, &mut ws).is_err());
-        assert!(
-            arr.active_pencil()
-                .unwrap()
-                .same_layout(source_pencil.as_ref())
-        );
-        assert_eq!(arr.active_view().unwrap().as_slice(), before.as_slice());
-        assert_eq!(format!("{ws:?}"), ws_before);
+        expect_in_place_preserved(&mut arr, &mut ws, &source_pencil, false);
     }
 
-    // Wrong active source layout on rank 0.
     let mut wrong_src = if rank == 0 {
         many_2d_with_value(
             Arc::clone(&source_pencil),
@@ -1043,28 +925,14 @@ fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<Mpi
     } else {
         make_array()
     };
-    let wrong_before = wrong_src.active_view().unwrap().as_slice().to_vec();
     let mut ws = full_ws();
-    let ws_before = format!("{ws:?}");
-    assert!(plan.exec_in_place(&mut wrong_src, &mut ws).is_err());
-    let expected_layout = if rank == 0 {
+    let wrong_layout = if rank == 0 {
         &destination_pencil
     } else {
         &source_pencil
     };
-    assert!(
-        wrong_src
-            .active_pencil()
-            .unwrap()
-            .same_layout(expected_layout.as_ref())
-    );
-    assert_eq!(
-        wrong_src.active_view().unwrap().as_slice(),
-        wrong_before.as_slice()
-    );
-    assert_eq!(format!("{ws:?}"), ws_before);
+    expect_in_place_preserved(&mut wrong_src, &mut ws, wrong_layout, false);
 
-    // Recover the same array and workspace after fixing rank 0's active layout.
     if rank == 0 {
         wrong_src
             .overwrite_with(source_pencil.as_ref(), |mut view| {
@@ -1085,7 +953,6 @@ fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<Mpi
         expected.as_slice()
     );
 
-    // Missing destination registration on rank 0.
     let mut missing_dst = if rank == 0 {
         ManyPencilArray::from_elem(vec![Arc::clone(&source_pencil)], 0, extra.clone(), 702_u64)
             .unwrap()
@@ -1097,23 +964,8 @@ fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<Mpi
         .unwrap()
         .as_mut_slice()
         .copy_from_slice(source.as_slice());
-    let missing_before = missing_dst.active_view().unwrap().as_slice().to_vec();
-    let mut ws = full_ws();
-    let ws_before = format!("{ws:?}");
-    assert!(plan.exec_in_place(&mut missing_dst, &mut ws).is_err());
-    assert!(
-        missing_dst
-            .active_pencil()
-            .unwrap()
-            .same_layout(source_pencil.as_ref())
-    );
-    assert_eq!(
-        missing_dst.active_view().unwrap().as_slice(),
-        missing_before.as_slice()
-    );
-    assert_eq!(format!("{ws:?}"), ws_before);
+    expect_in_place_preserved(&mut missing_dst, &mut full_ws(), &source_pencil, false);
 
-    // Poisoned array on rank 0 leaves storage and workspace intact, and rank 0 stays Poisoned.
     let mut poisoned = make_array();
     let mut poisoned_expected = poisoned.active_view().unwrap().as_slice().to_vec();
     if let Some(first) = poisoned_expected.first_mut() {
@@ -1156,7 +1008,6 @@ fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<Mpi
     }
     assert_eq!(format!("{ws:?}"), ws_before);
 
-    // Rank-local extra-shape disagreement.
     let local_extra = if rank == 0 {
         ExtraShape::new([3, 2]).unwrap()
     } else {
@@ -1175,12 +1026,9 @@ fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<Mpi
         &local_src,
         703_u64,
     );
-    let local_before = local_arr.active_view().unwrap().as_slice().to_vec();
     let mut local_ws = workspace_for(&plan, &local_extra, u64::MAX);
-    let local_ws_before = format!("{local_ws:?}");
-    let local_res = plan.exec_in_place(&mut local_arr, &mut local_ws);
     if size == 1 {
-        assert!(local_res.is_ok());
+        plan.exec_in_place(&mut local_arr, &mut local_ws).unwrap();
         assert!(
             local_arr
                 .active_pencil()
@@ -1188,21 +1036,9 @@ fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<Mpi
                 .same_layout(destination_pencil.as_ref())
         );
     } else {
-        assert!(local_res.is_err());
-        assert!(
-            local_arr
-                .active_pencil()
-                .unwrap()
-                .same_layout(source_pencil.as_ref())
-        );
-        assert_eq!(
-            local_arr.active_view().unwrap().as_slice(),
-            local_before.as_slice()
-        );
-        assert_eq!(format!("{local_ws:?}"), local_ws_before);
+        expect_in_place_preserved(&mut local_arr, &mut local_ws, &source_pencil, false);
     }
 
-    // Type mismatch (f64 vs u64).
     let src_f64 = fill_2d(
         Arc::clone(&source_pencil),
         extra.clone(),
@@ -1236,8 +1072,6 @@ fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<Mpi
     };
     assert_eq!(type_res.is_ok(), size == 1);
 
-    // Direction mismatch on rank 0 (with a valid reverse-direction active layout on rank 0),
-    // then recover on the same workspace and non-rank-0 array.
     let mut dir_arr = if rank == 0 {
         many_2d_with_value(
             Arc::clone(&source_pencil),
@@ -1249,34 +1083,14 @@ fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<Mpi
     } else {
         make_array()
     };
-    let dir_before = dir_arr.active_view().unwrap().as_slice().to_vec();
     let mut dir_ws = max_workspace(req, rev_req, u64::MAX);
-    let dir_ws_before = format!("{dir_ws:?}");
-    let dir_res = if rank == 0 {
-        reverse.exec_in_place(&mut dir_arr, &mut dir_ws)
-    } else {
-        plan.exec_in_place(&mut dir_arr, &mut dir_ws)
-    };
     if size == 1 {
-        assert!(dir_res.is_ok());
+        let active_plan = if rank == 0 { &reverse } else { &plan };
+        active_plan
+            .exec_in_place(&mut dir_arr, &mut dir_ws)
+            .unwrap();
     } else {
-        assert!(dir_res.is_err());
-        let expected_layout = if rank == 0 {
-            destination_pencil.as_ref()
-        } else {
-            source_pencil.as_ref()
-        };
-        assert!(
-            dir_arr
-                .active_pencil()
-                .unwrap()
-                .same_layout(expected_layout)
-        );
-        assert_eq!(
-            dir_arr.active_view().unwrap().as_slice(),
-            dir_before.as_slice()
-        );
-        assert_eq!(format!("{dir_ws:?}"), dir_ws_before);
+        expect_in_place_preserved(&mut dir_arr, &mut dir_ws, wrong_layout, true);
         if rank == 0 {
             dir_arr = make_array();
         }
@@ -1287,10 +1101,9 @@ fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<Mpi
         );
     }
 
-    // Operation code isolation against every other plan/method entry point.
     let check_mixed_op =
-        |other_is_same: bool, rank0: &mut dyn FnMut() -> Result<(), AllToAllvTransposeError>| {
-            if other_is_same {
+        |skip: bool, rank0: &mut dyn FnMut() -> Result<(), AllToAllvTransposeError>| {
+            if skip {
                 return;
             }
             let res = if rank == 0 {
@@ -1298,8 +1111,7 @@ fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<Mpi
             } else {
                 let mut arr = make_array();
                 let before = arr.active_view().unwrap().as_slice().to_vec();
-                let mut ws = full_ws();
-                let res = plan.exec_in_place(&mut arr, &mut ws);
+                let res = plan.exec_in_place(&mut arr, &mut full_ws());
                 if size > 1 {
                     assert!(
                         arr.active_pencil()
@@ -1312,58 +1124,47 @@ fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<Mpi
             };
             assert_eq!(res.is_ok(), size == 1);
         };
+    let check_mixed_views = |fill: u64, is_p2p: bool| {
+        let mut dst =
+            PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), fill).unwrap();
+        let before = dst.as_slice().to_vec();
+        let mut ws = workspace_from(req, 0_u64);
+        let res = if is_p2p {
+            p2p_plan.execute_views(source.view(), dst.view_mut(), &mut ws)
+        } else {
+            all_plan.execute_views(source.view(), dst.view_mut(), &mut ws)
+        };
+        if size > 1 {
+            assert_eq!(dst.as_slice(), before.as_slice());
+        }
+        res
+    };
+    let check_mixed_in_place = |is_p2p: bool| {
+        let mut arr = make_array();
+        let before = arr.active_view().unwrap().as_slice().to_vec();
+        let mut ws = workspace_from(req, 0_u64);
+        let res = if is_p2p {
+            p2p_plan.execute_in_place(&mut arr, &mut ws)
+        } else {
+            all_plan.execute_in_place(&mut arr, &mut ws)
+        };
+        if size > 1 {
+            assert_eq!(arr.active_view().unwrap().as_slice(), before.as_slice());
+        }
+        res
+    };
     check_mixed_op(false, &mut || {
         AllToAllvTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
             .map(|_| ())
     });
-    check_mixed_op(false, &mut || {
-        let mut dst =
-            PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 706_u64)
-                .unwrap();
-        let before = dst.as_slice().to_vec();
-        let mut ws = workspace_for(&all_plan, &extra, 0_u64);
-        let res = all_plan.execute_views(source.view(), dst.view_mut(), &mut ws);
-        if size > 1 {
-            assert_eq!(dst.as_slice(), before.as_slice());
-        }
-        res
-    });
-    check_mixed_op(!P::IS_P2P, &mut || {
-        let mut arr = make_array();
-        let before = arr.active_view().unwrap().as_slice().to_vec();
-        let mut ws = workspace_for(&all_plan, &extra, 0_u64);
-        let res = all_plan.execute_in_place(&mut arr, &mut ws);
-        if size > 1 {
-            assert_eq!(arr.active_view().unwrap().as_slice(), before.as_slice());
-        }
-        res
-    });
+    check_mixed_op(false, &mut || check_mixed_views(706_u64, false));
+    check_mixed_op(!P::IS_P2P, &mut || check_mixed_in_place(false));
     check_mixed_op(false, &mut || {
         PointToPointTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
             .map(|_| ())
     });
-    check_mixed_op(false, &mut || {
-        let mut dst =
-            PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 707_u64)
-                .unwrap();
-        let before = dst.as_slice().to_vec();
-        let mut ws = workspace_for(&p2p_plan, &extra, 0_u64);
-        let res = p2p_plan.execute_views(source.view(), dst.view_mut(), &mut ws);
-        if size > 1 {
-            assert_eq!(dst.as_slice(), before.as_slice());
-        }
-        res
-    });
-    check_mixed_op(P::IS_P2P, &mut || {
-        let mut arr = make_array();
-        let before = arr.active_view().unwrap().as_slice().to_vec();
-        let mut ws = workspace_for(&p2p_plan, &extra, 0_u64);
-        let res = p2p_plan.execute_in_place(&mut arr, &mut ws);
-        if size > 1 {
-            assert_eq!(arr.active_view().unwrap().as_slice(), before.as_slice());
-        }
-        res
-    });
+    check_mixed_op(false, &mut || check_mixed_views(707_u64, true));
+    check_mixed_op(P::IS_P2P, &mut || check_mixed_in_place(true));
 
     // Zero extra elements complete the collective and commit the layout.
     let zero_extra = ExtraShape::new([2, 0]).unwrap();
@@ -1371,62 +1172,53 @@ fn run_in_place_preflight_failures<P: TransposePlanExt<2, 1>>(topology: &Arc<Mpi
     assert_eq!(source.as_slice(), source_before.as_slice());
 }
 
+fn pencil_3d(
+    topology: &Arc<MpiTopology<2>>,
+    decomposition: [usize; 2],
+    permutation: [usize; 3],
+) -> Arc<Pencil<3, 2>> {
+    Pencil::<3, 2>::new_permuted(
+        Arc::clone(topology),
+        [5, 2, 7],
+        decomposition,
+        AxisPermutation::new(permutation).unwrap(),
+    )
+    .unwrap()
+}
+
+fn collect_3d_order<T: Copy>(
+    pencil: &Pencil<3, 2>,
+    axes_slow_to_fast: [usize; 3],
+    value: fn([usize; 3]) -> T,
+) -> Vec<T> {
+    let shape = pencil.local_shape_logical();
+    let ranges = pencil.local_ranges();
+    let [a0, a1, a2] = axes_slow_to_fast;
+    let mut out = Vec::with_capacity(pencil.local_len());
+    for i0 in 0..shape[a0] {
+        for i1 in 0..shape[a1] {
+            for i2 in 0..shape[a2] {
+                let mut g = [0; 3];
+                g[a0] = ranges[a0].start + i0;
+                g[a1] = ranges[a1].start + i1;
+                g[a2] = ranges[a2].start + i2;
+                out.push(value(g));
+            }
+        }
+    }
+    out
+}
+
 fn fill_3d_physical<T: Copy>(
     pencil: Arc<Pencil<3, 2>>,
     value: fn([usize; 3]) -> T,
 ) -> PencilArray<T, 3, 2> {
-    let shape = pencil.local_shape_logical();
-    let ranges = pencil.local_ranges();
-    let mut physical = Vec::with_capacity(pencil.local_len());
-    // p=[2, 0, 1] means CM fastest-to-slowest [z, x, y]; nest slowest-to-fastest.
-    for y in 0..shape[1] {
-        for x in 0..shape[0] {
-            for z in 0..shape[2] {
-                physical.push(value([
-                    ranges[0].start + x,
-                    ranges[1].start + y,
-                    ranges[2].start + z,
-                ]));
-            }
-        }
-    }
+    let physical = collect_3d_order(&pencil, [1, 0, 2], value);
     PencilArray::from_vec(pencil, ExtraShape::scalar(), physical).unwrap()
 }
 
 fn expected_3d_physical<T: Copy>(pencil: &Pencil<3, 2>, value: fn([usize; 3]) -> T) -> Vec<T> {
-    let shape = pencil.local_shape_logical();
-    let ranges = pencil.local_ranges();
-    let mut expected = Vec::with_capacity(pencil.local_len());
-    // p=[1, 2, 0] means CM fastest-to-slowest [y, z, x]; nest slowest-to-fastest.
-    for x in 0..shape[0] {
-        for z in 0..shape[2] {
-            for y in 0..shape[1] {
-                expected.push(value([
-                    ranges[0].start + x,
-                    ranges[1].start + y,
-                    ranges[2].start + z,
-                ]));
-            }
-        }
-    }
-    expected
-}
-
-fn check_3d<T: PartialEq + Debug>(array: &PencilArray<T, 3, 2>, value: fn([usize; 3]) -> T) {
-    let pencil = array.pencil();
-    let shape = pencil.local_shape_logical();
-    for x in 0..shape[0] {
-        for y in 0..shape[1] {
-            for z in 0..shape[2] {
-                let global = [
-                    pencil.local_ranges()[0].start + x,
-                    pencil.local_ranges()[1].start + y,
-                    pencil.local_ranges()[2].start + z,
-                ];
-                assert_eq!(array.get_local(&[], [x, y, z]), Some(&value(global)));
-            }
-        }
-    }
+    collect_3d_order(pencil, [0, 2, 1], value)
 }
 
 fn run_3d_success<T>(
@@ -1439,46 +1231,26 @@ fn run_3d_success<T>(
 ) where
     T: Equivalence + Copy + PartialEq + Debug,
 {
-    let source_pencil = Pencil::<3, 2>::new_permuted(
-        Arc::clone(topology),
-        [5, 2, 7],
-        source_decomposition,
-        AxisPermutation::new([2, 0, 1]).unwrap(),
-    )
-    .unwrap();
-    let destination_pencil = Pencil::<3, 2>::new_permuted(
-        Arc::clone(topology),
-        [5, 2, 7],
-        destination_decomposition,
-        AxisPermutation::new([1, 2, 0]).unwrap(),
-    )
-    .unwrap();
+    let source_pencil = pencil_3d(topology, source_decomposition, [2, 0, 1]);
+    let destination_pencil = pencil_3d(topology, destination_decomposition, [1, 2, 0]);
     let source = fill_3d_physical(Arc::clone(&source_pencil), value);
     let source_before = source.as_slice().to_vec();
     let expected = expected_3d_physical(&destination_pencil, value);
     let extra = ExtraShape::scalar();
-    let all_plan =
-        AllToAllvTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
-            .unwrap();
-    let p2p_plan =
-        PointToPointTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
-            .unwrap();
-    let all_req = all_plan.workspace_requirements(&extra).unwrap();
-    let p2p_req = p2p_plan.workspace_requirements(&extra).unwrap();
-    assert_eq!(all_req, p2p_req);
+    let (all_plan, p2p_plan, all_req) = both_plans(&source_pencil, &destination_pencil, &extra);
 
     let [mut all_dst, p2p_dst] = execute_both_plans(
         &all_plan,
         &p2p_plan,
         &source,
         (&destination_pencil, &extra),
-        [all_req, p2p_req],
+        [all_req, all_req],
         (zero, zero),
     );
     assert_eq!(source.as_slice(), source_before.as_slice());
     assert_eq!(all_dst.as_slice(), expected.as_slice());
     assert_eq!(p2p_dst.as_slice(), expected.as_slice());
-    check_3d(&p2p_dst, value);
+    check_view_3d(&p2p_dst.view(), p2p_dst.pencil(), value);
 
     if check_last_coord_shortage {
         let dst_before = all_dst.as_slice().to_vec();
@@ -1538,27 +1310,9 @@ fn run_3d_success<T>(
 }
 
 fn run_3d_tail_check(topology: &Arc<MpiTopology<2>>) {
-    let source_pencil = Pencil::<3, 2>::new_permuted(
-        Arc::clone(topology),
-        [5, 2, 7],
-        [2, 0],
-        AxisPermutation::new([2, 0, 1]).unwrap(),
-    )
-    .unwrap();
-    let destination_pencil = Pencil::<3, 2>::new_permuted(
-        Arc::clone(topology),
-        [5, 2, 7],
-        [2, 1],
-        AxisPermutation::new([1, 2, 0]).unwrap(),
-    )
-    .unwrap();
-    let third_pencil = Pencil::<3, 2>::new_permuted(
-        Arc::clone(topology),
-        [5, 2, 7],
-        [0, 1],
-        AxisPermutation::identity(),
-    )
-    .unwrap();
+    let source_pencil = pencil_3d(topology, [2, 0], [2, 0, 1]);
+    let destination_pencil = pencil_3d(topology, [2, 1], [1, 2, 0]);
+    let third_pencil = pencil_3d(topology, [0, 1], [0, 1, 2]);
     let source = fill_3d_physical(Arc::clone(&source_pencil), value_3d);
     let expected = expected_3d_physical(&destination_pencil, value_3d);
     let max_len = source_pencil
@@ -1657,19 +1411,13 @@ fn run_metadata_only_count_limits(topology: &Arc<MpiTopology<1>>) {
     let destination = source.with_decomposition([1]).unwrap();
     assert_eq!((source.local_len(), destination.local_len()), (x, x));
 
-    let alltoallv =
-        AllToAllvTransposePlan::new(Arc::clone(&source), Arc::clone(&destination)).unwrap();
-    let point_to_point =
-        PointToPointTransposePlan::new(Arc::clone(&source), Arc::clone(&destination)).unwrap();
-    let extra = ExtraShape::scalar();
-    let expected = TransposeWorkspaceRequirements {
-        send_len: x,
-        receive_len: x,
-    };
-    assert_eq!(alltoallv.workspace_requirements(&extra).unwrap(), expected);
+    let (_, _, req) = both_plans(&source, &destination, &ExtraShape::scalar());
     assert_eq!(
-        point_to_point.workspace_requirements(&extra).unwrap(),
-        expected,
+        req,
+        TransposeWorkspaceRequirements {
+            send_len: x,
+            receive_len: x
+        }
     );
 }
 
@@ -1701,48 +1449,42 @@ fn run_steady_state_allocations(topology: &Arc<MpiTopology<1>>) {
         * extra.element_count();
     let mut workspace = AllToAllvTransposeWorkspace::from_vecs(vec![zero; len], vec![zero; len]);
 
+    macro_rules! measure_ops {
+        ($($op:expr),+ $(,)?) => {
+            (0..3).map(|_| [$(allocations(|| { $op })),+]).collect::<Vec<_>>()
+        };
+    }
+
     let forward =
         AllToAllvTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
             .unwrap();
     let backward =
         AllToAllvTransposePlan::new(Arc::clone(&destination_pencil), Arc::clone(&source_pencil))
             .unwrap();
-    let alltoallv: Vec<[usize; 6]> = (0..3)
-        .map(|_| {
-            [
-                allocations(|| {
-                    forward
-                        .execute_views(source.view(), destination.view_mut(), &mut workspace)
-                        .unwrap()
-                }),
-                allocations(|| {
-                    forward
-                        .execute_views_with_timing(
-                            source.view(),
-                            destination.view_mut(),
-                            &mut workspace,
-                        )
-                        .unwrap();
-                }),
-                allocations(|| forward.execute_in_place(&mut many, &mut workspace).unwrap()),
-                allocations(|| {
-                    backward
-                        .execute_in_place(&mut many, &mut workspace)
-                        .unwrap()
-                }),
-                allocations(|| {
-                    forward
-                        .execute_in_place_with_timing(&mut many, &mut workspace)
-                        .unwrap();
-                }),
-                allocations(|| {
-                    backward
-                        .execute_in_place_with_timing(&mut many, &mut workspace)
-                        .unwrap();
-                }),
-            ]
-        })
-        .collect();
+    let alltoallv = measure_ops!(
+        forward
+            .execute_views(source.view(), destination.view_mut(), &mut workspace)
+            .unwrap(),
+        {
+            forward
+                .execute_views_with_timing(source.view(), destination.view_mut(), &mut workspace)
+                .unwrap();
+        },
+        forward.execute_in_place(&mut many, &mut workspace).unwrap(),
+        backward
+            .execute_in_place(&mut many, &mut workspace)
+            .unwrap(),
+        {
+            forward
+                .execute_in_place_with_timing(&mut many, &mut workspace)
+                .unwrap();
+        },
+        {
+            backward
+                .execute_in_place_with_timing(&mut many, &mut workspace)
+                .unwrap();
+        },
+    );
 
     let forward =
         PointToPointTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
@@ -1750,62 +1492,46 @@ fn run_steady_state_allocations(topology: &Arc<MpiTopology<1>>) {
     let backward =
         PointToPointTransposePlan::new(Arc::clone(&destination_pencil), Arc::clone(&source_pencil))
             .unwrap();
-    let point_to_point: Vec<[usize; 8]> = (0..3)
-        .map(|_| {
-            [
-                allocations(|| {
-                    forward
-                        .execute_views(source.view(), destination.view_mut(), &mut workspace)
-                        .unwrap()
-                }),
-                allocations(|| {
-                    forward
-                        .execute_views_with_timing(
-                            source.view(),
-                            destination.view_mut(),
-                            &mut workspace,
-                        )
-                        .unwrap();
-                }),
-                allocations(|| {
-                    forward
-                        .execute_views_with_callback(
-                            source.view(),
-                            destination.view_mut(),
-                            &mut workspace,
-                            |_| Ok::<(), ()>(()),
-                        )
-                        .unwrap()
-                }),
-                allocations(|| forward.execute_in_place(&mut many, &mut workspace).unwrap()),
-                allocations(|| {
-                    backward
-                        .execute_in_place(&mut many, &mut workspace)
-                        .unwrap()
-                }),
-                allocations(|| {
-                    forward
-                        .execute_in_place_with_timing(&mut many, &mut workspace)
-                        .unwrap();
-                }),
-                allocations(|| {
-                    backward
-                        .execute_in_place_with_timing(&mut many, &mut workspace)
-                        .unwrap();
-                }),
-                allocations(|| {
-                    forward
-                        .execute_in_place_with_callback(&mut many, &mut workspace, |_| {
-                            Ok::<(), ()>(())
-                        })
-                        .unwrap();
-                    backward
-                        .execute_in_place(&mut many, &mut workspace)
-                        .unwrap();
-                }),
-            ]
-        })
-        .collect();
+    let point_to_point = measure_ops!(
+        forward
+            .execute_views(source.view(), destination.view_mut(), &mut workspace)
+            .unwrap(),
+        {
+            forward
+                .execute_views_with_timing(source.view(), destination.view_mut(), &mut workspace)
+                .unwrap();
+        },
+        forward
+            .execute_views_with_callback(
+                source.view(),
+                destination.view_mut(),
+                &mut workspace,
+                |_| Ok::<(), ()>(())
+            )
+            .unwrap(),
+        forward.execute_in_place(&mut many, &mut workspace).unwrap(),
+        backward
+            .execute_in_place(&mut many, &mut workspace)
+            .unwrap(),
+        {
+            forward
+                .execute_in_place_with_timing(&mut many, &mut workspace)
+                .unwrap();
+        },
+        {
+            backward
+                .execute_in_place_with_timing(&mut many, &mut workspace)
+                .unwrap();
+        },
+        {
+            forward
+                .execute_in_place_with_callback(&mut many, &mut workspace, |_| Ok::<(), ()>(()))
+                .unwrap();
+            backward
+                .execute_in_place(&mut many, &mut workspace)
+                .unwrap();
+        },
+    );
     println!("execution allocations: alltoallv={alltoallv:?} point_to_point={point_to_point:?}");
 
     for calls in &alltoallv {
@@ -1843,15 +1569,9 @@ fn run_chunked_descriptor_agreement(topology: &Arc<MpiTopology<1>>) {
             fill,
         )
         .unwrap();
-        let alltoallv =
-            AllToAllvTransposePlan::new(Arc::clone(source_pencil), Arc::clone(destination_pencil))
-                .unwrap();
-        let point_to_point = PointToPointTransposePlan::new(
-            Arc::clone(source_pencil),
-            Arc::clone(destination_pencil),
-        )
-        .unwrap();
-        let mut workspace = workspace_for(&alltoallv, source_extra, fill);
+        let (alltoallv, point_to_point, req) =
+            both_plans(source_pencil, destination_pencil, source_extra);
+        let mut workspace = workspace_from(req, fill);
         let results = [
             alltoallv.execute_views(source.view(), destination.view_mut(), &mut workspace),
             point_to_point.execute_views(source.view(), destination.view_mut(), &mut workspace),
@@ -2027,12 +1747,7 @@ fn run_cross_api_and_constructor_failures(
     };
     assert_eq!(mixed_new.is_ok(), size == 1);
 
-    let all_plan =
-        AllToAllvTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
-            .unwrap();
-    let p2p_plan =
-        PointToPointTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
-            .unwrap();
+    let (all_plan, p2p_plan, _) = both_plans(&source_pencil, &destination_pencil, &extra);
     let mut mixed_dst =
         PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), 706_u64).unwrap();
     let mixed_before = mixed_dst.as_slice().to_vec();
@@ -2107,7 +1822,7 @@ fn run_cross_api_and_constructor_failures(
         all_plan
             .execute_views(src.view(), dst.view_mut(), &mut ws)
             .unwrap();
-        check_2d(&dst, value_2d_u64);
+        check_2d(&dst, [extra_count, 1], value_2d_u64);
         if extra_count == 3 {
             let mut short_ws = AllToAllvTransposeWorkspace::from_vecs(Vec::new(), Vec::new());
             assert!(matches!(

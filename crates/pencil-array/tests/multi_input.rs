@@ -3,7 +3,7 @@ mod pointwise_views;
 #[path = "support/typed_three.rs"]
 mod typed_three;
 
-use std::{fmt, sync::Arc};
+use std::sync::Arc;
 
 use mpi::traits::*;
 use num_complex::Complex64;
@@ -12,14 +12,8 @@ use pencil_array::{
     map_reduce_many, map_reduce3, max_many_by, min_many_by, norm_many_by, pointwise_many,
     pointwise_many_in_place, pointwise3, pointwise3_in_place, sum_many_by,
 };
-
-#[derive(Debug, PartialEq)]
-struct NonClone(u64);
-impl fmt::Display for NonClone {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
+use pointwise_views::NonClone;
+use typed_three::reduce_i64;
 
 fn array<T: Clone>(p: Arc<Pencil<1, 1>>, extra: ExtraShape, value: T) -> PencilArray<T, 1, 1> {
     PencilArray::from_elem(p, extra, value).unwrap()
@@ -27,9 +21,6 @@ fn array<T: Clone>(p: Arc<Pencil<1, 1>>, extra: ExtraShape, value: T) -> PencilA
 
 fn map_i64(xs: &[&i32]) -> i64 {
     xs.iter().map(|x| i64::from(**x)).sum()
-}
-fn reduce_i64(x: i64, y: i64) -> i64 {
-    x + y
 }
 fn sum_f64(xs: &[&i32]) -> f64 {
     xs.iter().map(|x| f64::from(**x)).sum()
@@ -196,29 +187,30 @@ fn multi_input_current_api_and_edge_cases() {
         .collect();
     assert_eq!(*seen.borrow(), expected_seen);
 
-    // Same callback function, but different neutral bits: reject before invoking it.
-    let calls = std::cell::Cell::new(0);
-    let mismatch = if size > 1 {
-        let neutral = if world.rank() == 0 { 0_i64 } else { 1_i64 };
-        map_reduce_many(
-            topology.communicator(),
-            &views4,
-            neutral,
-            |_| {
-                calls.set(calls.get() + 1);
-                1_i64
-            },
-            reduce_i64,
-        )
-        .is_err()
-    } else {
-        true
+    let assert_sum4 = || {
+        assert_eq!(
+            sum_many_by(topology.communicator(), &views4, map_i64).unwrap(),
+            size as i64 * 60
+        );
     };
-    assert!(mismatch);
+    let calls = std::cell::Cell::new(0);
     if size > 1 {
+        let neutral = if world.rank() == 0 { 0_i64 } else { 1_i64 };
+        assert!(
+            map_reduce_many(
+                topology.communicator(),
+                &views4,
+                neutral,
+                |_| {
+                    calls.set(calls.get() + 1);
+                    1_i64
+                },
+                reduce_i64,
+            )
+            .is_err()
+        );
         assert_eq!(calls.get(), 0);
 
-        // Input-count descriptors reject ranks using the same callback, then recover.
         let count_mismatch = if world.rank() == 0 {
             map_reduce_many(topology.communicator(), &views4, 0_i64, map_i64, reduce_i64)
         } else {
@@ -237,13 +229,12 @@ fn multi_input_current_api_and_edge_cases() {
                 &views6[..5],
                 0_i64,
                 map_i64,
-                reduce_i64,
+                reduce_i64
             )
             .unwrap(),
-            size as i64 * 6 * 15
+            size as i64 * 90
         );
 
-        // A generic callback keeps the output/callback type fixed while input dtypes differ.
         let typed_i32 = if world.rank() == 0 {
             map_reduce_many(
                 topology.communicator(),
@@ -264,8 +255,7 @@ fn multi_input_current_api_and_edge_cases() {
             )
         };
         assert_descriptor_mismatch(typed_i32);
-    }
-    if size > 1 {
+
         let signed_zero = map_reduce_many(
             topology.communicator(),
             &views4,
@@ -280,27 +270,25 @@ fn multi_input_current_api_and_edge_cases() {
                 &views4,
                 0.0_f64,
                 sum_f64,
-                |x, y| x + y,
+                |x, y| x + y
             )
             .unwrap(),
-            size as f64 * 6.0 * 10.0
+            size as f64 * 60.0
         );
     }
-    let same_bits = map_reduce_many(
-        topology.communicator(),
-        &views4,
-        -0_i64,
-        map_i64,
-        reduce_i64,
-    )
-    .unwrap();
-    assert_eq!(same_bits, size as i64 * 6 * 10);
     assert_eq!(
-        sum_many_by(topology.communicator(), &views4, map_i64).unwrap(),
-        size as i64 * 6 * 10
+        map_reduce_many(
+            topology.communicator(),
+            &views4,
+            -0_i64,
+            map_i64,
+            reduce_i64
+        )
+        .unwrap(),
+        size as i64 * 60
     );
+    assert_sum4();
 
-    // Operation mismatch is also recoverable; the following collective is valid.
     if size > 1 {
         let old_new = if world.rank() == 0 {
             sum_many_by(topology.communicator(), &views4, map_i64).map(|_| ())
@@ -308,10 +296,7 @@ fn multi_input_current_api_and_edge_cases() {
             norm_many_by::<_, f64, _, 1, 1>(topology.communicator(), &views4, |_| 1.0).map(|_| ())
         };
         assert_descriptor_mismatch(old_new);
-        assert_eq!(
-            sum_many_by(topology.communicator(), &views4, map_i64).unwrap(),
-            size as i64 * 6 * 10
-        );
+        assert_sum4();
     }
 
     let overflow_calls = std::cell::Cell::new(0usize);
@@ -491,19 +476,17 @@ fn multi_input_current_api_and_edge_cases() {
         assert_eq!(calls.get(), 0);
     }
 
-    // Pointwise operations use the real APIs and do not require Clone.
-    let na =
-        PencilArray::from_fn(Arc::clone(&pencil), ExtraShape::scalar(), || NonClone(2)).unwrap();
-    let nb =
-        PencilArray::from_fn(Arc::clone(&pencil), ExtraShape::scalar(), || NonClone(3)).unwrap();
-    let nc =
-        PencilArray::from_fn(Arc::clone(&pencil), ExtraShape::scalar(), || NonClone(4)).unwrap();
-    let mut no =
-        PencilArray::from_fn(Arc::clone(&pencil), ExtraShape::scalar(), || NonClone(0)).unwrap();
+    let nc_scalar = |v| {
+        PencilArray::from_fn(Arc::clone(&pencil), ExtraShape::scalar(), move || {
+            NonClone(v)
+        })
+        .unwrap()
+    };
+    let (na, nb, nc) = (nc_scalar(2), nc_scalar(3), nc_scalar(4));
+    let mut no = nc_scalar(0);
     pointwise3(&na, &nb, &nc, &mut no, |x, y, z| NonClone(x.0 + y.0 + z.0)).unwrap();
     assert_eq!(no.as_slice()[0].0, 9);
-    let mut inplace =
-        PencilArray::from_fn(Arc::clone(&pencil), ExtraShape::scalar(), || NonClone(1)).unwrap();
+    let mut inplace = nc_scalar(1);
     pointwise3_in_place(&mut inplace, &nb, &nc, |x, y, z| NonClone(x.0 + y.0 + z.0)).unwrap();
     assert_eq!(inplace.as_slice()[0].0, 8);
     let refs = [&na, &nb, &nc];
@@ -515,32 +498,29 @@ fn multi_input_current_api_and_edge_cases() {
     .unwrap();
     assert_eq!(no.as_slice()[0].0, 18);
 
-    // Last-input failures leave the sentinel untouched.
     let bad = array(Arc::clone(&pencil), ExtraShape::new([4, 3]).unwrap(), 7_i32);
-    let mut sentinel = array(Arc::clone(&pencil), shape23.clone(), 99_i32);
-    let err = pointwise_many(&[&inputs4[0], &bad], &mut sentinel, |xs| *xs[0]).unwrap_err();
-    assert!(matches!(
-        err,
-        pencil_array::MultiInputError::Input { index: 1, .. }
-    ));
-    assert!(sentinel.as_slice().iter().all(|x| *x == 99));
     let other_topology = MpiTopology::<1>::new(&world, [size]).unwrap();
-    let wrong_pencil = Pencil::<1, 1>::new(other_topology, [size], [0]).unwrap();
-    let wrong = array(wrong_pencil, shape23.clone(), 1_i32);
+    let wrong = array(
+        Pencil::<1, 1>::new(other_topology, [size], [0]).unwrap(),
+        shape23.clone(),
+        1_i32,
+    );
+    let mut sentinel = array(Arc::clone(&pencil), shape23.clone(), 99_i32);
     let wrong_calls = std::cell::Cell::new(0);
-    let err = pointwise_many(&[&inputs4[0], &wrong], &mut sentinel, |xs| {
-        wrong_calls.set(wrong_calls.get() + 1);
-        *xs[0]
-    })
-    .unwrap_err();
-    assert!(matches!(
-        err,
-        pencil_array::MultiInputError::Input { index: 1, .. }
-    ));
-    assert_eq!(wrong_calls.get(), 0);
-    assert!(sentinel.as_slice().iter().all(|x| *x == 99));
+    for candidate in [&bad, &wrong] {
+        let err = pointwise_many(&[&inputs4[0], candidate], &mut sentinel, |xs| {
+            wrong_calls.set(wrong_calls.get() + 1);
+            *xs[0]
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            pencil_array::MultiInputError::Input { index: 1, .. }
+        ));
+        assert_eq!(wrong_calls.get(), 0);
+        assert!(sentinel.as_slice().iter().all(|x| *x == 99));
+    }
 
-    // Only the last rank supplies a bad last member; every rank must reject.
     for (first, culprit) in [(&inputs4[0], &wrong), (&inputs4[3], &bad)] {
         let last = if world.rank() == world.size() - 1 {
             culprit
@@ -579,10 +559,7 @@ fn multi_input_current_api_and_edge_cases() {
                 map_reduce_many(topology.communicator(), &views4, 0_i64, map_i64, reduce_i64)
             };
             assert_descriptor_mismatch(result);
-            assert_eq!(
-                sum_many_by(topology.communicator(), &views4, map_i64).unwrap(),
-                size as i64 * 60
-            );
+            assert_sum4();
         }
     }
     eprintln!(

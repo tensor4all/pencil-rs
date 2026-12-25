@@ -1,173 +1,28 @@
-use std::alloc::{GlobalAlloc, Layout, System};
+#[path = "support/alloc.rs"]
+mod alloc;
+#[path = "support/alloc_tls_stats.rs"]
+mod alloc_tls_stats;
+#[path = "support/mpi_check.rs"]
+mod mpi_check;
+
 use std::cell::Cell;
 use std::hint::black_box;
+use std::marker::PhantomData;
 use std::mem::{align_of, size_of};
 use std::sync::Arc;
 
+use alloc_tls_stats::{InjectionMode, Stats, TlsStats, measure, with_injection};
 use mpi::collective::{CommunicatorCollectives, SystemOperation};
 use mpi::topology::{CartesianCommunicator, Communicator};
+use mpi_check::check_all;
 use pencil_array::{
-    CollectiveError, ExtraShape, MpiTopology, Pencil, PencilArray, max_by, max_many_by, min_by,
-    min_many_by, norm_by, norm_many_by, sum_by, sum_many_by, zip_norm_by, zip_sum_by,
+    AxisPermutation, CollectiveError, ExtraShape, MpiTopology, Pencil, PencilArray,
+    PencilArrayView, max_by, max_many_by, min_by, min_many_by, norm_by, norm_many_by, sum_by,
+    sum_many_by, zip_norm_by, zip_sum_by,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InjectionMode {
-    Observe,
-    Fail,
-}
-
-#[derive(Clone, Copy)]
-struct Injection {
-    size: usize,
-    align: usize,
-    mode: InjectionMode,
-    matched: usize,
-    failed: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Stats {
-    alloc: usize,
-    alloc_zeroed: usize,
-    realloc: usize,
-    total_bytes: usize,
-    max_request_bytes: usize,
-}
-
-impl Stats {
-    const ZERO: Self = Self {
-        alloc: 0,
-        alloc_zeroed: 0,
-        realloc: 0,
-        total_bytes: 0,
-        max_request_bytes: 0,
-    };
-}
-
-#[derive(Clone, Copy)]
-enum Entry {
-    Alloc,
-    AllocZeroed,
-    Realloc,
-}
-
-thread_local! {
-    static INJECTION: Cell<Option<Injection>> = const { Cell::new(None) };
-    static TRACKING: Cell<bool> = const { Cell::new(false) };
-    static STATS: Cell<Stats> = const { Cell::new(Stats::ZERO) };
-}
-
-// The allocator never allocates, formats, or panics: it only updates TLS and
-// delegates to the system allocator.
-fn should_fail(size: usize, align: usize) -> bool {
-    INJECTION.with(|cell| {
-        let Some(mut injection) = cell.get() else {
-            return false;
-        };
-        if injection.size != size || injection.align != align {
-            return false;
-        }
-        injection.matched += 1;
-        let fail = injection.mode == InjectionMode::Fail && injection.failed == 0;
-        if fail {
-            injection.failed += 1;
-        }
-        cell.set(Some(injection));
-        fail
-    })
-}
-
-fn record(entry: Entry, size: usize) {
-    TRACKING.with(|tracking| {
-        if !tracking.get() {
-            return;
-        }
-        STATS.with(|stats| {
-            let mut current = stats.get();
-            match entry {
-                Entry::Alloc => current.alloc += 1,
-                Entry::AllocZeroed => current.alloc_zeroed += 1,
-                Entry::Realloc => current.realloc += 1,
-            }
-            current.total_bytes += size;
-            current.max_request_bytes = current.max_request_bytes.max(size);
-            stats.set(current);
-        });
-    });
-}
-
-struct CountingAllocator;
-
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
-
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record(Entry::Alloc, layout.size());
-        if should_fail(layout.size(), layout.align()) {
-            return std::ptr::null_mut();
-        }
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record(Entry::AllocZeroed, layout.size());
-        if should_fail(layout.size(), layout.align()) {
-            return std::ptr::null_mut();
-        }
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) }
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        record(Entry::Realloc, new_size);
-        if should_fail(new_size, layout.align()) {
-            return std::ptr::null_mut();
-        }
-        unsafe { System.realloc(pointer, layout, new_size) }
-    }
-}
-
-fn measure<R>(operation: impl FnOnce() -> R) -> (R, Stats) {
-    TRACKING.with(|tracking| tracking.set(false));
-    STATS.with(|stats| stats.set(Stats::ZERO));
-    TRACKING.with(|tracking| tracking.set(true));
-    let result = operation();
-    TRACKING.with(|tracking| tracking.set(false));
-    (result, STATS.with(Cell::get))
-}
-
-fn with_injection<T>(
-    mode: InjectionMode,
-    size: usize,
-    align: usize,
-    operation: impl FnOnce() -> T,
-) -> (T, usize, usize) {
-    INJECTION.with(|cell| {
-        cell.set(Some(Injection {
-            size,
-            align,
-            mode,
-            matched: 0,
-            failed: 0,
-        }));
-    });
-    let result = operation();
-    let injection = INJECTION.with(Cell::get).expect("injection state");
-    INJECTION.with(|cell| cell.set(None));
-    (result, injection.matched, injection.failed)
-}
-
-fn check_all<C: CommunicatorCollectives>(communicator: &C, local: bool) {
-    let local_word = i32::from(local);
-    let mut all_valid = 0i32;
-    communicator.all_reduce_into(&local_word, &mut all_valid, SystemOperation::min());
-    assert_eq!(all_valid, 1, "a rank failed the collective test check");
-}
+static ALLOCATOR: alloc::CountingAllocator<TlsStats> = alloc::CountingAllocator(PhantomData);
 
 fn agree_failures(communicator: &CartesianCommunicator, failures: &[String]) {
     let local_failed = i32::from(!failures.is_empty());
@@ -246,33 +101,43 @@ fn staging_stats(n: usize) -> (bool, Stats) {
     (reserved && len == n, stats)
 }
 
-fn positive_control_failures() -> Vec<String> {
+fn positive_control_and_view_lookup_failures(
+    topology: &Arc<MpiTopology<1>>,
+    size: usize,
+) -> Vec<String> {
     let mut failures = Vec::new();
-
-    let ((), stats) = measure(|| {
-        let buffer = Vec::<u8>::with_capacity(64);
-        black_box(&buffer);
-    });
-    if stats.alloc == 0 || stats.total_bytes < 64 || stats.max_request_bytes < 64 {
-        failures.push(format!("alloc positive control: {stats:?}"));
-    }
-
-    let ((), stats) = measure(|| {
-        let buffer = vec![0u8; 4096];
-        black_box(&buffer);
-    });
-    if stats.alloc_zeroed == 0 || stats.total_bytes < 4096 || stats.max_request_bytes < 4096 {
-        failures.push(format!("alloc_zeroed positive control: {stats:?}"));
-    }
-
-    let ((), stats) = measure(|| {
-        let mut buffer = Vec::<u8>::with_capacity(1);
-        buffer.reserve(4096);
-        black_box(&buffer);
-    });
-    if stats.realloc == 0 || stats.total_bytes < 4096 || stats.max_request_bytes < 4096 {
-        failures.push(format!("realloc positive control: {stats:?}"));
-    }
+    let mut check_control = |label: &str, min_bytes: usize, hit: fn(Stats) -> usize, op: fn()| {
+        let ((), stats) = measure(op);
+        if hit(stats) == 0 || stats.total_bytes < min_bytes || stats.max_request_bytes < min_bytes {
+            failures.push(format!("{label} positive control: {stats:?}"));
+        }
+    };
+    check_control(
+        "alloc",
+        64,
+        |s| s.alloc,
+        || {
+            black_box(&Vec::<u8>::with_capacity(64));
+        },
+    );
+    check_control(
+        "alloc_zeroed",
+        4096,
+        |s| s.alloc_zeroed,
+        || {
+            black_box(&vec![0u8; 4096]);
+        },
+    );
+    check_control(
+        "realloc",
+        4096,
+        |s| s.realloc,
+        || {
+            let mut buffer = Vec::<u8>::with_capacity(1);
+            buffer.reserve(4096);
+            black_box(&buffer);
+        },
+    );
 
     let (small_ok, small) = staging_stats(4096);
     let (large_ok, large) = staging_stats(65536);
@@ -284,6 +149,62 @@ fn positive_control_failures() -> Vec<String> {
         failures.push(format!(
             "staging positive control was not detected: small={small:?} large={large:?}"
         ));
+    }
+
+    let pencil = Pencil::<2, 1>::new_permuted(
+        Arc::clone(topology),
+        [2 * size, 3],
+        [0],
+        AxisPermutation::new([1, 0]).unwrap(),
+    )
+    .unwrap();
+    let extra = ExtraShape::new([2]).unwrap();
+    let x0 = pencil.local_ranges()[0].start;
+    let mut storage = [0i64; 12];
+    for e in 0..2usize {
+        for x in 0..2usize {
+            for y in 0..3usize {
+                storage[e * 6 + y + 3 * x] = (100 * e + 10 * (x0 + x) + y) as i64;
+            }
+        }
+    }
+    let view = PencilArrayView::from_slice(&pencil, &extra, &storage).unwrap();
+    let mut lookups_ok = view.get_local(&[], [0, 0]).is_none()
+        && view.get_local(&[0, 0], [0, 0]).is_none()
+        && view.get_local(&[2], [0, 0]).is_none()
+        && view.get_local(&[0], [2, 0]).is_none()
+        && view.get_local(&[0], [0, 3]).is_none()
+        && view.get_global(&[0], [2 * size, 0]).is_none()
+        && (x0 == 0 || view.get_global(&[0], [x0 - 1, 0]).is_none());
+    for e in 0..2usize {
+        for x in 0..2usize {
+            for y in 0..3usize {
+                let expected = (100 * e + 10 * (x0 + x) + y) as i64;
+                lookups_ok &= view.get_local(&[e], [x, y]) == Some(&expected)
+                    && view.get_global(&[e], [x0 + x, y]) == Some(&expected);
+            }
+        }
+    }
+    let ((), access_stats) = measure(|| {
+        for e in 0..2usize {
+            for x in 0..2usize {
+                for y in 0..3usize {
+                    black_box(view.get_local(&[e], [x, y]));
+                    black_box(view.get_global(&[e], [x0 + x, y]));
+                }
+            }
+        }
+    });
+    if (
+        access_stats.alloc,
+        access_stats.alloc_zeroed,
+        access_stats.realloc,
+    ) != (0, 0, 0)
+    {
+        failures.push(format!("#118: view lookups allocated: {access_stats:?}"));
+    }
+    if !lookups_ok {
+        failures.push("#118: local/global bounds and value lookups changed".to_string());
     }
 
     failures
@@ -500,51 +421,30 @@ fn mapped_reduction_alloc() {
         PencilArray::from_elem(Arc::clone(&partial_pencil), ExtraShape::scalar(), 1_i64).unwrap();
     let y =
         PencilArray::from_elem(Arc::clone(&partial_pencil), ExtraShape::scalar(), 1_i64).unwrap();
-    let failing_rank = 0;
-    let local_output = x.len();
-
-    exercise_integer_partial_failure(
-        communicator,
-        rank,
-        size,
-        failing_rank,
-        local_output,
-        |calls| {
-            sum_by(&x.view(), |value| {
-                calls.set(calls.get() + 1);
-                *value as i32
-            })
-        },
-    );
-    exercise_integer_partial_failure(
-        communicator,
-        rank,
-        size,
-        failing_rank,
-        local_output,
-        |calls| {
-            zip_sum_by(&x.view(), &y.view(), |left, _| {
-                calls.set(calls.get() + 1);
-                *left as i32
-            })
-        },
-    );
-    exercise_integer_partial_failure(
-        communicator,
-        rank,
-        size,
-        failing_rank,
-        local_output,
-        |calls| {
-            sum_many_by(communicator, &[x.view(), y.view()], |values| {
-                calls.set(calls.get() + 1);
-                *values[0] as i32
-            })
-        },
-    );
+    let run_partial = |run: &mut dyn FnMut(&Cell<usize>) -> Result<i32, CollectiveError>| {
+        exercise_integer_partial_failure(communicator, rank, size, 0, x.len(), run);
+    };
+    run_partial(&mut |calls| {
+        sum_by(&x.view(), |v| {
+            bump(calls);
+            *v as i32
+        })
+    });
+    run_partial(&mut |calls| {
+        zip_sum_by(&x.view(), &y.view(), |l, _| {
+            bump(calls);
+            *l as i32
+        })
+    });
+    run_partial(&mut |calls| {
+        sum_many_by(communicator, &[x.view(), y.view()], |vs| {
+            bump(calls);
+            *vs[0] as i32
+        })
+    });
     eprintln!("STAGE ok: integer partial allocation injection rank={rank}");
 
-    let controls = positive_control_failures();
+    let controls = positive_control_and_view_lookup_failures(&topology, size);
     agree_failures(communicator, &controls);
     eprintln!("STAGE ok: positive controls rank={rank}");
 

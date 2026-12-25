@@ -34,23 +34,26 @@ fn profiled_alltoallv_and_callback_regression() {
         PointToPointTransposePlan::new(Arc::clone(&source_pencil), Arc::clone(&destination_pencil))
             .unwrap();
     let req = all.workspace_requirements(&extra).unwrap();
-    let mut all_workspace =
-        TransposeWorkspace::from_vecs(vec![0; req.send_len], vec![0; req.receive_len]);
-    let mut all_destination =
-        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), u64::MAX).unwrap();
-    let timing = all
-        .execute_views_with_timing(
+    assert_eq!(req, p2p.workspace_requirements(&extra).unwrap());
+    let make_ws = || TransposeWorkspace::from_vecs(vec![0; req.send_len], vec![0; req.receive_len]);
+    let make_dst = || {
+        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), u64::MAX).unwrap()
+    };
+    let check_timing = |t: pencil_array::TransposeTiming| {
+        assert!(t.total >= t.pack + t.collective_wait + t.unpack);
+    };
+    let mut all_workspace = make_ws();
+    let mut all_destination = make_dst();
+    check_timing(
+        all.execute_views_with_timing(
             source.view(),
             all_destination.view_mut(),
             &mut all_workspace,
         )
-        .unwrap();
-    assert!(timing.total >= timing.pack + timing.collective_wait + timing.unpack);
-    let req = p2p.workspace_requirements(&extra).unwrap();
-    let mut workspace =
-        TransposeWorkspace::from_vecs(vec![0; req.send_len], vec![0; req.receive_len]);
-    let mut destination =
-        PencilArray::from_elem(Arc::clone(&destination_pencil), extra.clone(), u64::MAX).unwrap();
+        .unwrap(),
+    );
+    let mut workspace = make_ws();
+    let mut destination = make_dst();
     p2p.execute_views_with_callback(
         source.view(),
         destination.view_mut(),
@@ -66,34 +69,33 @@ fn profiled_alltoallv_and_callback_regression() {
     assert_eq!(destination.as_slice(), all_destination.as_slice());
     let source_before = source.as_slice().to_vec();
     let rank = world.rank();
-    // Timed entries must preserve the same local/peer error and atomicity contract.
+    let make_many = |fill: u64| {
+        ManyPencilArray::from_elem(
+            vec![Arc::clone(&source_pencil), Arc::clone(&destination_pencil)],
+            0,
+            extra.clone(),
+            fill,
+        )
+        .unwrap()
+    };
     for point_to_point in [false, true] {
         for in_place in [false, true] {
             for short_on_root in [true, false] {
                 let send_len = req.send_len - usize::from(short_on_root && rank == 0);
                 let mut checked_workspace =
                     TransposeWorkspace::from_vecs(vec![71; send_len], vec![73; req.receive_len]);
-                let mut checked_destination = PencilArray::from_elem(
-                    Arc::clone(&destination_pencil),
-                    extra.clone(),
-                    u64::MAX,
-                )
-                .unwrap();
-                let mut checked_array = ManyPencilArray::from_elem(
-                    vec![Arc::clone(&source_pencil), Arc::clone(&destination_pencil)],
-                    0,
-                    extra.clone(),
-                    79_u64,
-                )
-                .unwrap();
+                let mut checked_destination = make_dst();
+                let mut checked_array = make_many(79_u64);
                 checked_array
                     .active_view_mut()
                     .unwrap()
                     .as_mut_slice()
                     .copy_from_slice(source.as_slice());
-                let workspace_before = format!("{checked_workspace:?}");
-                let array_before = format!("{checked_array:?}");
-                let destination_before = checked_destination.as_slice().to_vec();
+                let (ws_before, arr_before, dst_before) = (
+                    format!("{checked_workspace:?}"),
+                    format!("{checked_array:?}"),
+                    checked_destination.as_slice().to_vec(),
+                );
                 let result = match (point_to_point, in_place) {
                     (false, false) => all.execute_views_with_timing(
                         source.view(),
@@ -124,26 +126,25 @@ fn profiled_alltoallv_and_callback_regression() {
                         pencil_array::TransposeError::CollectivePreconditionFailed
                     };
                     assert_eq!(result, Err(error));
-                    assert_eq!(format!("{checked_workspace:?}"), workspace_before);
-                    assert_eq!(format!("{checked_array:?}"), array_before);
-                    assert_eq!(checked_destination.as_slice(), destination_before);
+                    assert_eq!(format!("{checked_workspace:?}"), ws_before);
+                    assert_eq!(format!("{checked_array:?}"), arr_before);
+                    assert_eq!(checked_destination.as_slice(), dst_before);
                 } else {
-                    let timing = result.unwrap();
-                    assert!(timing.total >= timing.pack + timing.collective_wait + timing.unpack);
-                    if in_place {
+                    check_timing(result.unwrap());
+                    let active;
+                    let got = if in_place {
                         assert!(
                             checked_array
                                 .active_pencil()
                                 .unwrap()
                                 .same_layout(destination_pencil.as_ref())
                         );
-                        assert_eq!(
-                            checked_array.active_view().unwrap().as_slice(),
-                            all_destination.as_slice()
-                        );
+                        active = checked_array.active_view().unwrap();
+                        active.as_slice()
                     } else {
-                        assert_eq!(checked_destination.as_slice(), all_destination.as_slice());
-                    }
+                        checked_destination.as_slice()
+                    };
+                    assert_eq!(got, all_destination.as_slice());
                 }
                 assert_eq!(source.as_slice(), source_before);
             }
@@ -267,23 +268,12 @@ fn profiled_alltoallv_and_callback_regression() {
     assert_eq!(source.as_slice(), source_before);
     world.barrier();
 
-    let fresh_in_place = || {
-        ManyPencilArray::from_elem(
-            vec![Arc::clone(&source_pencil), Arc::clone(&destination_pencil)],
-            0,
-            extra.clone(),
-            7_u64,
-        )
-        .unwrap()
-    };
+    let fresh_in_place = || make_many(7_u64);
     let in_place = fresh_in_place();
     let in_place_tail_start = destination_pencil.local_len() * extra.element_count();
-    let initial_storage = in_place.into_storage();
-    let tail_before = initial_storage[in_place_tail_start..].to_vec();
+    let tail_before = in_place.into_storage()[in_place_tail_start..].to_vec();
     let mut in_place = fresh_in_place();
-    let req = p2p.workspace_requirements(&extra).unwrap();
-    let mut in_place_workspace =
-        TransposeWorkspace::from_vecs(vec![0; req.send_len], vec![0; req.receive_len]);
+    let mut in_place_workspace = make_ws();
     let before = in_place.active_view().unwrap().as_slice().to_vec();
     let mut calls = 0;
     let result = p2p.execute_in_place_with_callback(
@@ -307,7 +297,7 @@ fn profiled_alltoallv_and_callback_regression() {
             .same_layout(source_pencil.as_ref())
     );
     assert_eq!(in_place.active_view().unwrap().as_slice(), before);
-    p2p.execute_in_place_with_callback(&mut in_place, &mut in_place_workspace, |_values| {
+    p2p.execute_in_place_with_callback(&mut in_place, &mut in_place_workspace, |_| {
         Ok::<_, &'static str>(())
     })
     .unwrap();
@@ -317,24 +307,22 @@ fn profiled_alltoallv_and_callback_regression() {
             .unwrap()
             .same_layout(destination_pencil.as_ref())
     );
-    let storage = in_place.into_storage();
-    assert_eq!(&storage[in_place_tail_start..], tail_before.as_slice());
+    assert_eq!(
+        &in_place.into_storage()[in_place_tail_start..],
+        tail_before.as_slice()
+    );
 
     let mut in_place = fresh_in_place();
-    let result =
-        p2p.execute_in_place_with_callback(&mut in_place, &mut in_place_workspace, |_values| {
-            if rank == 0 {
-                Err("in-place callback error")
-            } else {
-                Ok(())
-            }
-        });
+    let result = p2p.execute_in_place_with_callback(&mut in_place, &mut in_place_workspace, |_| {
+        if rank == 0 {
+            Err("in-place callback error")
+        } else {
+            Ok(())
+        }
+    });
     assert!(
-        matches!(
-            result,
-            Err(pencil_array::OverlapError::Callback("in-place callback error"))
-                if rank == 0
-        ) || matches!(result, Err(pencil_array::OverlapError::PeerCallbackFailed))
+        matches!(result, Err(pencil_array::OverlapError::Callback("in-place callback error")) if rank == 0)
+            || matches!(result, Err(pencil_array::OverlapError::PeerCallbackFailed))
     );
     assert!(matches!(
         in_place.active_pencil(),
@@ -344,12 +332,9 @@ fn profiled_alltoallv_and_callback_regression() {
 
     let mut in_place = fresh_in_place();
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        p2p.execute_in_place_with_callback(&mut in_place, &mut in_place_workspace, |_values| {
-            if rank == 0 {
-                panic!("in-place callback panic")
-            } else {
-                Ok::<(), &'static str>(())
-            }
+        p2p.execute_in_place_with_callback(&mut in_place, &mut in_place_workspace, |_| {
+            assert!(rank != 0, "in-place callback panic");
+            Ok::<(), &'static str>(())
         })
     }));
     assert_panic_overlap(rank, result);

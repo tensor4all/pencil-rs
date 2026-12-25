@@ -1,3 +1,6 @@
+#[path = "support/mpi_check.rs"]
+mod mpi_check;
+
 use std::sync::Arc;
 
 use mpi::traits::*;
@@ -86,7 +89,22 @@ fn global_access_and_local_grid_are_local_and_follow_memory_order() {
         other => panic!("run this test with mpiexec -n 1, -n 4, or -n 6, got {other}"),
     };
 
+    let check_pencil_grid = |p: &Pencil<2, 1>| {
+        let axes = coordinates(*p.global_shape());
+        let refs = std::array::from_fn(|axis| axes[axis].as_slice());
+        let g = p.local_grid(refs).unwrap();
+        assert_grid(p, &g);
+    };
     let topology1 = MpiTopology::<1>::new(&world, [world_size]).unwrap();
+    let singleton = Pencil::<2, 1>::new(Arc::clone(&topology1), [1, 1], [0]).unwrap();
+    let singleton_arr = PencilArray::from_elem(singleton, ExtraShape::scalar(), 17_i32).unwrap();
+    let singleton_empty_ok = singleton_arr.is_empty() == (world.rank() != world.size() - 1);
+    let singleton_gathered = singleton_arr.gather(0);
+    mpi_check::check_all(
+        &world,
+        singleton_empty_ok && singleton_gathered == Ok((world.rank() == 0).then(|| vec![17])),
+    );
+
     let pencil2 = Pencil::<2, 1>::new_permuted(
         Arc::clone(&topology1),
         [world_size * 2 + 1, 3],
@@ -100,12 +118,11 @@ fn global_access_and_local_grid_are_local_and_follow_memory_order() {
     assert_grid(pencil2.as_ref(), &grid);
     assert_eq!(grid.axis(0).unwrap().len(), pencil2.local_ranges()[0].len());
     assert_eq!(grid.axis(1).unwrap().len(), pencil2.local_ranges()[1].len());
-    let mixed = grid.get_local([1, 2]).unwrap();
     assert_eq!(
-        mixed.map(|coordinate| coordinate.0),
+        grid.get_local([1, 2]).unwrap().map(|c| c.0),
         [
             pencil2.local_ranges()[0].start + 1,
-            pencil2.local_ranges()[1].start + 2,
+            pencil2.local_ranges()[1].start + 2
         ],
     );
 
@@ -119,30 +136,25 @@ fn global_access_and_local_grid_are_local_and_follow_memory_order() {
     .unwrap();
     let memory_shape = pencil2.local_shape_memory();
     let axes_in_memory_order = pencil2.permutation().axes().map(|axis| axis.index());
+    let expected_at = |extra: usize, global: [usize; 2]| {
+        let local = std::array::from_fn(|a| global[a] - pencil2.local_ranges()[a].start);
+        extra * local_len + physical_offset(memory_shape, axes_in_memory_order, local)
+    };
     let mut batches = array.as_slice().chunks_exact(local_len);
     for (extra, batch) in batches.by_ref().enumerate() {
         for (value, point) in batch.iter().zip(grid.iter()) {
-            let local =
-                std::array::from_fn(|axis| point[axis].0 - pencil2.local_ranges()[axis].start);
-            let expected =
-                extra * local_len + physical_offset(memory_shape, axes_in_memory_order, local);
-            assert_eq!(*value, expected);
+            assert_eq!(*value, expected_at(extra, point.map(|c| c.0)));
         }
     }
     assert!(batches.remainder().is_empty());
 
+    let points2 = expected_memory_points(pencil2.as_ref());
     for extra in 0..2 {
-        for logical in expected_memory_points(pencil2.as_ref()) {
-            let offset = physical_offset(
-                memory_shape,
-                axes_in_memory_order,
-                [
-                    logical[0] - pencil2.local_ranges()[0].start,
-                    logical[1] - pencil2.local_ranges()[1].start,
-                ],
+        for &logical in &points2 {
+            assert_eq!(
+                array.get_global(&[extra], logical),
+                Some(&expected_at(extra, logical))
             );
-            let expected = extra * local_len + offset;
-            assert_eq!(array.get_global(&[extra], logical), Some(&expected));
         }
     }
 
@@ -150,20 +162,17 @@ fn global_access_and_local_grid_are_local_and_follow_memory_order() {
     let owned_global = [ranges[0].start, ranges[1].start];
     assert!(array.get_global(&[], owned_global).is_none());
     assert!(array.get_global(&[2], owned_global).is_none());
-    if ranges[0].start > 0 {
+    for boundary in [
+        (ranges[0].start > 0).then(|| ranges[0].start - 1),
+        (ranges[0].end < pencil2.global_shape()[0]).then_some(ranges[0].end),
+    ]
+    .into_iter()
+    .flatten()
+    {
         for extra in 0..2 {
             assert!(
                 array
-                    .get_global(&[extra], [ranges[0].start - 1, ranges[1].start])
-                    .is_none()
-            );
-        }
-    }
-    if ranges[0].end < pencil2.global_shape()[0] {
-        for extra in 0..2 {
-            assert!(
-                array
-                    .get_global(&[extra], [ranges[0].end, ranges[1].start])
+                    .get_global(&[extra], [boundary, ranges[1].start])
                     .is_none()
             );
         }
@@ -173,32 +182,26 @@ fn global_access_and_local_grid_are_local_and_follow_memory_order() {
             .get_global(&[0], [pencil2.global_shape()[0], 0])
             .is_none()
     );
-    if let Some(global) = expected_memory_points(pencil2.as_ref()).first().copied() {
+    if let Some(&global) = points2.first() {
         *array.get_global_mut(&[1], global).unwrap() = 999;
         assert_eq!(array.get_global(&[1], global), Some(&999));
         {
             let view = array.view();
             assert_eq!(view.get_global(&[1], global), Some(&999));
-            let view_grid = view.local_grid(axes2_refs).unwrap();
-            assert_grid(pencil2.as_ref(), &view_grid);
+            assert_grid(pencil2.as_ref(), &view.local_grid(axes2_refs).unwrap());
         }
         {
             let mut view = array.view_mut();
             *view.get_global_mut(&[1], global).unwrap() = 1000;
             assert_eq!(view.get_global(&[1], global), Some(&1000));
-            let view_grid = view.local_grid(axes2_refs).unwrap();
-            assert_grid(pencil2.as_ref(), &view_grid);
+            assert_grid(pencil2.as_ref(), &view.local_grid(axes2_refs).unwrap());
         }
     }
-    let array_grid = array.local_grid(axes2_refs).unwrap();
-    assert_grid(pencil2.as_ref(), &array_grid);
+    assert_grid(pencil2.as_ref(), &array.local_grid(axes2_refs).unwrap());
 
     let sparse = Pencil::<2, 1>::new(Arc::clone(&topology1), [1, 2], [0]).unwrap();
-    let sparse_axes = coordinates(*sparse.global_shape());
-    let sparse_refs = std::array::from_fn(|axis| sparse_axes[axis].as_slice());
-    let sparse_grid = sparse.local_grid(sparse_refs).unwrap();
+    check_pencil_grid(&sparse);
     if sparse.local_len() == 0 {
-        assert_eq!(sparse_grid.iter().count(), 0);
         let sparse_array = PencilArray::<(), 2, 1>::from_vec(
             Arc::clone(&sparse),
             ExtraShape::scalar(),
@@ -243,41 +246,29 @@ fn global_access_and_local_grid_are_local_and_follow_memory_order() {
     let view3 = PencilArrayView::from_slice(pencil3.as_ref(), &extra3, array3.as_slice()).unwrap();
     assert_eq!(view3.memory_shape(), memory3_shape);
     assert_eq!(view3.logical_shape(), logical3_shape);
+    let val3 = |e0: usize, e1: usize, gx: usize, gy: usize, gz: usize| {
+        ((e1 * 2 + e0) * 100_000 + gx * 1_000 + gy * 100 + gz) as i32
+    };
+    let mut logical3 = PencilArray::from_elem(Arc::clone(&pencil3), extra3.clone(), 0_i32).unwrap();
     let ranges3 = pencil3.local_ranges();
     for e1 in 0..3 {
         for e0 in 0..2 {
             for x in 0..local3[0] {
                 for y in 0..local3[1] {
                     for z in 0..local3[2] {
-                        let offset = z
+                        let off = z
                             + local3[2] * (x + local3[0] * y)
                             + local3_spatial_len * (e0 + 2 * e1);
-                        let global = [
+                        let g = [
                             ranges3[0].start + x,
                             ranges3[1].start + y,
                             ranges3[2].start + z,
                         ];
-                        assert_eq!(array3.get_local(&[e0, e1], [x, y, z]), Some(&offset));
-                        assert_eq!(array3.get_global(&[e0, e1], global), Some(&offset));
-                        assert_eq!(view3.get_local(&[e0, e1], [x, y, z]), Some(&offset));
-                    }
-                }
-            }
-        }
-    }
-
-    // Cyclic [2, 0, 1] 3D gather distinguishes forward and inverse permutations.
-    let mut logical3 = PencilArray::from_elem(Arc::clone(&pencil3), extra3, 0_i32).unwrap();
-    for e1 in 0..3 {
-        for e0 in 0..2 {
-            for x in 0..local3[0] {
-                for y in 0..local3[1] {
-                    for z in 0..local3[2] {
-                        let gx = ranges3[0].start + x;
-                        let gy = ranges3[1].start + y;
-                        let gz = ranges3[2].start + z;
+                        assert_eq!(array3.get_local(&[e0, e1], [x, y, z]), Some(&off));
+                        assert_eq!(array3.get_global(&[e0, e1], g), Some(&off));
+                        assert_eq!(view3.get_local(&[e0, e1], [x, y, z]), Some(&off));
                         *logical3.get_local_mut(&[e0, e1], [x, y, z]).unwrap() =
-                            ((e1 * 2 + e0) * 100_000 + gx * 1_000 + gy * 100 + gz) as i32;
+                            val3(e0, e1, g[0], g[1], g[2]);
                     }
                 }
             }
@@ -285,19 +276,17 @@ fn global_access_and_local_grid_are_local_and_follow_memory_order() {
     }
     let gathered3 = pencil_array::gather(&logical3.view(), 0).unwrap();
     if topology2.rank() == 0 {
-        let expected = (0..3)
+        let expected: Vec<_> = (0..3)
             .flat_map(|e1| {
                 (0..2).flat_map(move |e0| {
                     (0..global3[2]).flat_map(move |gz| {
                         (0..global3[1]).flat_map(move |gy| {
-                            (0..global3[0]).map(move |gx| {
-                                ((e1 * 2 + e0) * 100_000 + gx * 1_000 + gy * 100 + gz) as i32
-                            })
+                            (0..global3[0]).map(move |gx| val3(e0, e1, gx, gy, gz))
                         })
                     })
                 })
             })
-            .collect::<Vec<_>>();
+            .collect();
         assert_eq!(gathered3.as_deref(), Some(expected.as_slice()));
     } else {
         assert!(gathered3.is_none());
