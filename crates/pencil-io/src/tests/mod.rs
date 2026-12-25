@@ -396,10 +396,10 @@ where
     C: CommunicatorCollectives,
     F: FnOnce() -> bool,
 {
-    let local_ok = i32::from(holds());
-    let mut all_ok = 0;
-    world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
-    assert_eq!(all_ok, 1, "per-rank expectation failed");
+    assert!(
+        support::all_ranks(world, holds()),
+        "per-rank expectation failed"
+    );
 }
 
 fn inner_io(error: &CollectionIoError) -> Option<&IoError> {

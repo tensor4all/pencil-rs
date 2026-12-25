@@ -378,7 +378,6 @@ theorem no_early_callback (t : State 1) (ran : (t.rank 0).cbDone = true) :
 end IdlePeer
 
 section ArrayOps
-open PencilSpec.Spec.ArrayOps
 
 theorem extra_digits :
     (extraEquiv [2, 3] ⟨[1, 2], .cons (by decide) (.cons (by decide) .nil)⟩).val = 5 ∧
@@ -1640,7 +1639,6 @@ private theorem standaloneWitnessEncode_injective : StandaloneOpEncodeInjective 
 private def standaloneWitnessHeader : StandaloneHeader :=
   ⟨.single, standaloneWitnessEncode .forward false false false, 2, 2, 0⟩
 private def standaloneWitnessHeaders : Fin 2 → StandaloneHeader := fun _ => standaloneWitnessHeader
-private def standaloneWitnessMembers : Fin 2 → Member ℕ := fun _ => initialMember
 private def standaloneWitnessOutputs : Fin 2 → Member ℕ := fun _ => Completed oop initialMember 10
 private def standaloneWitnessWorkspaces : Fin 2 → Workspace := fun _ => workspace
 private def inconsistentStandaloneHeaders : Fin 2 → StandaloneHeader := fun r =>
@@ -1669,7 +1667,7 @@ private theorem standaloneWitness_entry :
   simp [standaloneEntryError, standaloneWitnessHeaders, standaloneWitnessHeader]
 
 private theorem standaloneWitness_no_preflight :
-    standalonePreflightErrors oop .sameType standaloneWitnessMembers
+    standalonePreflightErrors oop .sameType asymmetricStandaloneMembers
       standaloneWitnessWorkspaces noStandaloneStructural true = none := by
   decide
 
@@ -1712,35 +1710,35 @@ theorem checked_standalone_fft_preflight :
     standaloneEntryError standaloneWitnessHeaders .agreed = none ∧
     CheckedStandaloneCall standaloneWitnessEncode standaloneWitnessHeaders .agreed oop .sameType
       (fun _ : Fin 2 => 10) noStandaloneStructural (.completed .success)
-      standaloneWitnessMembers standaloneWitnessOutputs standaloneWitnessWorkspaces
+      asymmetricStandaloneMembers standaloneWitnessOutputs standaloneWitnessWorkspaces
       standaloneWitnessWorkspaces ∧
     standaloneEntryError standaloneWitnessHeaders .mismatch = some .otherPreflight ∧
-    resourceError oop true (standaloneWitnessMembers 0) (asymmetricStandaloneWorkspaces 0) =
+    resourceError oop true (asymmetricStandaloneMembers 0) (asymmetricStandaloneWorkspaces 0) =
       some .workspaceMismatch ∧
-    standalonePreflightErrors oop .sameType standaloneWitnessMembers asymmetricStandaloneWorkspaces
+    standalonePreflightErrors oop .sameType asymmetricStandaloneMembers asymmetricStandaloneWorkspaces
       noStandaloneStructural false = some (fun _ => .otherPreflight) ∧
     ¬ CheckedStandaloneCall standaloneWitnessEncode standaloneWitnessHeaders .mismatch oop .sameType
       (fun _ : Fin 2 => 10) noStandaloneStructural
-      (.preflightRejected asymmetricStandaloneErrors) standaloneWitnessMembers
-      standaloneWitnessMembers asymmetricStandaloneWorkspaces asymmetricStandaloneWorkspaces ∧
+      (.preflightRejected asymmetricStandaloneErrors) asymmetricStandaloneMembers
+      asymmetricStandaloneMembers asymmetricStandaloneWorkspaces asymmetricStandaloneWorkspaces ∧
     ¬ CheckedStandaloneCall standaloneWitnessEncode standaloneWitnessHeaders .mismatch oop .sameType
       (fun _ : Fin 2 => 10) noStandaloneStructural (.completed .success)
-      standaloneWitnessMembers standaloneWitnessOutputs asymmetricStandaloneWorkspaces
+      asymmetricStandaloneMembers standaloneWitnessOutputs asymmetricStandaloneWorkspaces
       asymmetricStandaloneWorkspaces ∧
     ¬ CheckedStandaloneRun ip .sameType (fun _ : Fin 2 => 10) noStandaloneStructural true
       (.completed .ipPanic) (fun _ => initialMember) (fun _ => poisonedMember)
       (fun _ => workspace) (fun _ => workspace) ∧
     ¬ CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10) noStandaloneStructural true
-      (.completed (.preflightErr .otherPreflight)) standaloneWitnessMembers
-      standaloneWitnessMembers standaloneWitnessWorkspaces standaloneWitnessWorkspaces ∧
+      (.completed (.preflightErr .otherPreflight)) asymmetricStandaloneMembers
+      asymmetricStandaloneMembers standaloneWitnessWorkspaces standaloneWitnessWorkspaces ∧
     standaloneEntryError inconsistentStandaloneHeaders .agreed = some .otherPreflight ∧
     ¬ CheckedStandaloneCall constantStandaloneEncode standaloneWitnessHeaders .agreed oop .sameType
       (fun _ : Fin 2 => 10) noStandaloneStructural (.completed .success)
-      standaloneWitnessMembers standaloneWitnessOutputs standaloneWitnessWorkspaces
+      asymmetricStandaloneMembers standaloneWitnessOutputs standaloneWitnessWorkspaces
       standaloneWitnessWorkspaces ∧
     ¬ CheckedStandaloneCall standaloneWitnessEncode standaloneWitnessHeaders .agreed
       inconsistentStandaloneRun .sameType (fun _ : Fin 2 => 10) noStandaloneStructural
-      (.completed .success) standaloneWitnessMembers standaloneWitnessOutputs
+      (.completed .success) asymmetricStandaloneMembers standaloneWitnessOutputs
       standaloneWitnessWorkspaces standaloneWitnessWorkspaces := by
   have hAsymmetric := asymmetricStandalone_preflight_errors
   have hAsymChecked : CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10)
@@ -1763,7 +1761,7 @@ theorem checked_standalone_fft_preflight :
           unwoundStandaloneOutputs, unwoundStandaloneWorkspaces, ip, oop, initialMember, workspace]
   have hGoodEntry := standaloneWitness_entry
   have hGoodRun : CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10)
-      noStandaloneStructural true (.completed .success) standaloneWitnessMembers
+      noStandaloneStructural true (.completed .success) asymmetricStandaloneMembers
       standaloneWitnessOutputs standaloneWitnessWorkspaces standaloneWitnessWorkspaces := by
     unfold CheckedStandaloneRun
     rw [standaloneWitness_no_preflight]
@@ -1772,7 +1770,7 @@ theorem checked_standalone_fft_preflight :
     · constructor
       · intro r; exact Or.inl rfl
       · simp [RunContract, resourceError, OwnershipContract, overlapUnsupported,
-          standaloneWitnessMembers, standaloneWitnessOutputs, standaloneWitnessWorkspaces,
+          asymmetricStandaloneMembers, standaloneWitnessOutputs, standaloneWitnessWorkspaces,
           oop, initialMember, workspace, Completed]
   have hDeadReject := checkedStandaloneRun_unusable_rejected oop .sameType
     (fun _ : Fin 2 => 10) noStandaloneStructural true (.completed .success)
@@ -1786,7 +1784,7 @@ theorem checked_standalone_fft_preflight :
     structuralPrecedenceWorkspace structuralPrecedence rfl rfl rfl rfl rfl (by decide)
   have hGoodCall : CheckedStandaloneCall standaloneWitnessEncode standaloneWitnessHeaders .agreed
       oop .sameType (fun _ : Fin 2 => 10) noStandaloneStructural (.completed .success)
-      standaloneWitnessMembers standaloneWitnessOutputs standaloneWitnessWorkspaces
+      asymmetricStandaloneMembers standaloneWitnessOutputs standaloneWitnessWorkspaces
       standaloneWitnessWorkspaces := by
     refine ⟨standaloneWitnessEncode_injective, ?_, ?_⟩
     · intro _
@@ -1795,10 +1793,10 @@ theorem checked_standalone_fft_preflight :
   have hMismatchEntry : standaloneEntryError standaloneWitnessHeaders .mismatch =
       some .otherPreflight := by
     simp [standaloneEntryError, standaloneWitnessHeaders, standaloneWitnessHeader]
-  have hMismatchLocal : resourceError oop true (standaloneWitnessMembers 0)
+  have hMismatchLocal : resourceError oop true (asymmetricStandaloneMembers 0)
       (asymmetricStandaloneWorkspaces 0) = some .workspaceMismatch := by
     decide
-  have hMismatchPreflight : standalonePreflightErrors oop .sameType standaloneWitnessMembers
+  have hMismatchPreflight : standalonePreflightErrors oop .sameType asymmetricStandaloneMembers
       asymmetricStandaloneWorkspaces noStandaloneStructural false = some (fun _ => .otherPreflight) := by
     decide
   refine ⟨hAsymmetric, hAsymChecked, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, hDeadReject,
@@ -2727,12 +2725,6 @@ theorem topology_construction_order :
     firstZeroAxis, TopologyNewError.toPublic, subcommunicatorSizeOutcome,
     validateRankCoords, validateRankCoordsAux, rankAtOutcome]
 
-example :
-    validateRankCoords 2147483647 [2] [2] (by decide) =
-      some (.coordinateOutOfBounds 0 2 2) ∧
-    validateRankCoordsWithOutputLength 2147483647 [2] [2] 0 = some .lengthMismatch :=
-  validateRankCoords_output_length_counterexample
-
 theorem pencil_construction_order :
     validatePencilNew 5 2 3 [0, 9] [0, 0, 9] (by decide) (by decide) =
       some (.invalidDimensionRelation 2 3) ∧
@@ -2912,10 +2904,9 @@ private def transposeStage5Input : PencilSpec.Spec.P2pTransposeContract.Input 2 
   receives := fun _ => false
   sends := fun _ => false
 
-private def transposeAllPassLocal (_r : Fin 2) : Except TransposePreflightError Unit := .ok ()
 private def transposeAllReserved (_r : Fin 2) : Bool := true
 private def transposeAllPassSelected (r : Fin 2) : Except TransposePreflightError Unit :=
-  match transposeAllPassLocal r with
+  match transposeStage5Local r with
   | .error error => .error error
   | .ok value => if transposeAllReserved r then .ok value else .error .preparationFailed
 private def transposeAllPass (r : Fin 2) : Except TransposePreflightError Unit :=
@@ -2939,7 +2930,7 @@ private def transposeStage5Contract : Prop :=
 
 private def transposeAllPassContract : Prop :=
   PointToPointExecutionPreflightContract transposeCommonHeader transposeCommonDescriptor
-    transposeAllPassLocal transposeAllReserved transposeAllPass
+    transposeStage5Local transposeAllReserved transposeAllPass
 
 private def transposeAllToAllvPeerAgreed (r : Fin 2) : Except TransposePreflightError Unit :=
   agreePreflightWithPeer Finset.univ .collectivePreconditionFailed transposeMismatchLocal r
@@ -2953,11 +2944,11 @@ private def transposeUniformPreparationFailed (_r : Fin 2) :
 
 private def transposeAllToAllvUniformPreparationRejected : Prop :=
   ¬ AllToAllvExecutionPreflightContract transposeCommonHeader transposeCommonDescriptor
-    transposeAllPassLocal transposeUniformPreparationFailed
+    transposeStage5Local transposeUniformPreparationFailed
 
 private def transposeP2pUniformPreparationRejected : Prop :=
   ¬ PointToPointExecutionPreflightContract transposeCommonHeader transposeCommonDescriptor
-    transposeAllPassLocal transposeAllReserved transposeUniformPreparationFailed
+    transposeStage5Local transposeAllReserved transposeUniformPreparationFailed
 
 private theorem transposeMismatchHeader_not_agree :
     ¬ CollectiveAgree Finset.univ transposeMismatchHeader true := by
@@ -3008,13 +2999,13 @@ private theorem transposeStage5_asymmetric :
 
 private theorem transposeAllPass_asymmetric :
     AsymmetricPreflightContract .collectivePreconditionFailed
-      (fun r => match transposeAllPassLocal r with
+      (fun r => match transposeStage5Local r with
         | .error error => .error error
         | .ok value => if transposeAllReserved r then .ok value else .error .preparationFailed)
       transposeAllPass := by
   unfold transposeAllPass transposeAllPassSelected
   exact agreePreflightWithPeer_satisfies_contract (k := 2)
-    .collectivePreconditionFailed (fun r => match transposeAllPassLocal r with
+    .collectivePreconditionFailed (fun r => match transposeStage5Local r with
       | .error error => .error error
       | .ok value => if transposeAllReserved r then .ok value else .error .preparationFailed)
 
@@ -3109,17 +3100,17 @@ private theorem transposeAllToAllvUniformPreparationRejected_proof :
     transposeAllToAllvUniformPreparationRejected := fun hContract => by
   have h := (hContract.2.2.2 transposeCommonHeader_agrees (by simp [CollectiveAllValid])
     transposeCommonDescriptor_agrees).1
-    (by simp [CollectiveAllValid, transposeAllPassLocal, Except.isOk, Except.toBool]) 0
-  simp [transposeUniformPreparationFailed, transposeAllPassLocal] at h
+    (by simp [CollectiveAllValid, transposeStage5Local, Except.isOk, Except.toBool]) 0
+  simp [transposeUniformPreparationFailed, transposeStage5Local] at h
 
 private theorem transposeP2pUniformPreparationRejected_proof :
     transposeP2pUniformPreparationRejected := fun hContract => by
   have h := (hContract.2.2.2.2 transposeCommonHeader_agrees (by simp [CollectiveAllValid])
     transposeCommonDescriptor_agrees
-    (by simp [CollectiveAllValid, transposeAllPassLocal, Except.isOk, Except.toBool])).1
-    (by simp [CollectiveAllValid, transposeAllPassLocal,
+    (by simp [CollectiveAllValid, transposeStage5Local, Except.isOk, Except.toBool])).1
+    (by simp [CollectiveAllValid, transposeStage5Local,
       transposeAllReserved, Except.isOk, Except.toBool]) 0
-  simp [transposeUniformPreparationFailed, transposeAllPassLocal, transposeAllReserved] at h
+  simp [transposeUniformPreparationFailed, transposeStage5Local, transposeAllReserved] at h
 
 theorem transpose_count_and_workspace_limits :
     transposeCountAndWorkspaceChecks ∧

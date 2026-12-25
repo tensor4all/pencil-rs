@@ -291,18 +291,6 @@ theorem collectiveValid_iff (H : R.Nonempty) (flags : ι → Bool) :
       Finset.inf'_eq_of_forall H _ fun r hr => by simp [indicator, h r hr]
     simp [hinf]
 
-/-- The premise of the zero-sized-type check in `gather_layout`: an agreement
-every rank enters with `false` cannot come back as success. -/
-theorem collectiveValid_all_false (H : R.Nonempty) (flags : ι → Bool)
-    (h : ∀ r ∈ R, flags r = false) : collectiveValid (R := R) H flags = false := by
-  rw [Bool.eq_false_iff]
-  intro htrue
-  have hpos := collectiveValid_lt H flags htrue
-  have hle := Finset.inf'_le (s := R) (fun t => indicator (flags t)) H.choose_spec
-  have hflag : 0 < indicator (flags H.choose) := lt_of_lt_of_le hpos hle
-  rw [h H.choose H.choose_spec] at hflag
-  simp [indicator] at hflag
-
 /-- A single rank that rejected its precondition makes the agreement fail, which
 is what `agree_preflight`'s `peer_error` branch reports on the other ranks. -/
 theorem collectiveValid_false_of_false (H : R.Nonempty) (flags : ι → Bool) (r : ι)
@@ -314,6 +302,12 @@ theorem collectiveValid_false_of_false (H : R.Nonempty) (flags : ι → Bool) (r
   have hflag : 0 < indicator (flags r) := lt_of_lt_of_le hpos hle
   rw [hfalse] at hflag
   simp [indicator] at hflag
+
+/-- The premise of the zero-sized-type check in `gather_layout`: an agreement
+every rank enters with `false` cannot come back as success. -/
+theorem collectiveValid_all_false (H : R.Nonempty) (flags : ι → Bool)
+    (h : ∀ r ∈ R, flags r = false) : collectiveValid (R := R) H flags = false :=
+  collectiveValid_false_of_false H flags H.choose H.choose_spec (h H.choose H.choose_spec)
 
 /-- `agree_preflight`'s outcome. The error value differs per rank (`local.err()` or
 `peer_error`); this model records only whether the call fails, since the choice

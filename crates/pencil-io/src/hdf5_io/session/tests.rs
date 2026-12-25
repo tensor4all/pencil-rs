@@ -106,9 +106,9 @@ pub(crate) fn native_contracts(
         )
         .unwrap();
         write_existing_attr(comm, dataset, ATTR_COMMIT, marker).unwrap();
-        data::finish_session(
+        crate::hdf5_io::close_hdf5_resources(
             comm,
-            Hdf5Resources {
+            &mut Hdf5Resources {
                 group: Some(group),
                 dataset: Some(dataset),
                 ..Hdf5Resources::default()

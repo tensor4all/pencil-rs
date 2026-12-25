@@ -606,14 +606,5 @@ fn check_member_last_collection(bytes: &[u8], grid: &[u64], oracle: &[i32]) -> R
             payload[index], expected[index]
         ));
     }
-    for member in 0..4 {
-        let start = member * 720;
-        let end = start + 720;
-        if payload[start..end] != expected[start..end] {
-            return Err(format!(
-                "CM_COLLECTION_HEADER assertion failed: member {member} 720-byte block"
-            ));
-        }
-    }
     Ok(())
 }

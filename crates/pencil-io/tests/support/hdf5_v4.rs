@@ -6,8 +6,14 @@
 use hdf5_metno::{Dataset, Extents, File};
 use std::path::Path;
 
-pub(crate) const GROUP: &str = "/pencil_io_v4";
-pub(crate) const LEGACY_GROUP: &str = "/pencil_io_v1";
+#[path = "hdf5_protocol.rs"]
+mod hdf5_protocol;
+use hdf5_protocol::{GROUP, LEGACY_GROUP, native_dims};
+
+/// Reverses a logical chunk vector into the same native C order.
+fn native_chunks(chunks: &[usize]) -> Vec<usize> {
+    chunks.iter().rev().copied().collect()
+}
 
 fn joined(values: &[usize]) -> String {
     values
@@ -15,16 +21,6 @@ fn joined(values: &[usize]) -> String {
         .map(|value| value.to_string())
         .collect::<Vec<_>>()
         .join(",")
-}
-
-/// Reverses every logical `[spatial..., extra...]` axis into HDF5 C order.
-pub(crate) fn native_dims(global: &[usize], extra: &[usize]) -> Vec<usize> {
-    global.iter().chain(extra).rev().copied().collect()
-}
-
-/// Reverses a logical chunk vector into the same native C order.
-pub(crate) fn native_chunks(chunks: &[usize]) -> Vec<usize> {
-    chunks.iter().rev().copied().collect()
 }
 
 /// Mixed-radix tag for `global=[2,3,5]`, `extra=[4,7]`; every axis has its own

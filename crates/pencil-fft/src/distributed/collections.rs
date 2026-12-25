@@ -98,13 +98,8 @@ pub(crate) fn begin<E, const N: usize, const M: usize>(
     if sources == 0 {
         return Err(CollectionError::Empty);
     }
-    agree_execution_descriptor_ref::<N, M>(comm, operation, descriptor).map_err(|error| {
-        if matches!(error, FftError::CollectiveDescriptorMismatch) {
-            CollectionError::HeaderMismatch
-        } else {
-            CollectionError::Descriptor { error }
-        }
-    })
+    agree_execution_descriptor_ref::<N, M>(comm, operation, descriptor)
+        .map_err(|_| CollectionError::HeaderMismatch)
 }
 
 pub(crate) fn member_result<E, T>(

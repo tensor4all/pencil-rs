@@ -21,7 +21,7 @@ use support::{
     run_scalar_case,
 };
 
-const COMMIT_MARKER: u64 = 0x434f_4d4d_4954_5445;
+include!("support/commit.rs");
 const INCOMPLETE_MARKER: u64 = 0x494e_434f_4d50_4c45;
 
 #[repr(C)]
@@ -59,7 +59,7 @@ fn write_protocol_attrs(
     global: &[u64],
 ) -> Result<(), String> {
     replace_u64_attr(dataset, "pencil_io_version", &[4])?;
-    replace_u64_attr(dataset, "pencil_io_commit", &[COMMIT_MARKER])?;
+    replace_u64_attr(dataset, "pencil_io_commit", &[COMMIT])?;
     replace_u64_attr(dataset, "pencil_io_n", &[2])?;
     replace_u64_attr(dataset, "pencil_io_type", &[type_code])?;
     replace_u64_attr(dataset, "pencil_io_width", &[width])?;

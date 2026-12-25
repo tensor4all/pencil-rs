@@ -37,7 +37,7 @@ impl<const N: usize, const M: usize> Decomposition<N, M> {
     ///
     /// Undistributed spatial axes receive extent one.
     pub fn complete_process_grid(&self, process_grid: [usize; M]) -> [usize; N] {
-        complete_dims(self.axes.map(SpatialAxis::index), process_grid)
+        complete_axes(self.axes.map(SpatialAxis::index), process_grid, 1)
     }
 
     /// Embeds topology coordinates into all spatial dimensions.
@@ -58,13 +58,6 @@ fn complete_axes<const N: usize, const M: usize>(
         unreachable!("decomposition axes are validated below N")
     };
     completed
-}
-
-fn complete_dims<const N: usize, const M: usize>(
-    axes: [usize; M],
-    values: [usize; M],
-) -> [usize; N] {
-    complete_axes(axes, values, 1)
 }
 
 #[cfg(test)]
@@ -92,7 +85,10 @@ mod tests {
 
     #[test]
     fn complete_dims_respects_topology_axis_order() {
-        assert_eq!(complete_dims::<5, 2>([2, 1], [42, 12]), [1, 12, 42, 1, 1]);
+        assert_eq!(
+            complete_axes::<5, 2>([2, 1], [42, 12], 1),
+            [1, 12, 42, 1, 1]
+        );
     }
 
     #[test]

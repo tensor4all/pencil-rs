@@ -814,14 +814,7 @@ fn resolve_axes<const N: usize>(axes: &[isize]) -> Result<Vec<usize>, MpiFftErro
         Ok(_) => Ok(listed),
         Err(RouteKernelError::InvalidAxis { axis }) => Err(MpiFftError::InvalidAxes { axis }),
         Err(RouteKernelError::DuplicateAxis { axis }) => Err(MpiFftError::DuplicateAxes { axis }),
-        Err(
-            RouteKernelError::PreparationFailed
-            | RouteKernelError::LengthMismatch
-            | RouteKernelError::InvalidKinds { .. }
-            | RouteKernelError::InvalidAxisIndex,
-        ) => {
-            unreachable!("resolve_axes_into only rejects axes on sized buffers")
-        }
+        Err(_) => unreachable!("resolve_axes_into only rejects axes on sized buffers"),
     }
 }
 

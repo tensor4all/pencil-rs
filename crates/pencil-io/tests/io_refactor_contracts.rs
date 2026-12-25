@@ -22,6 +22,7 @@ mod hdf5_metadata_regressions {
     use std::path::Path;
 
     use super::support::{cleanup_owned_temp_dir, owned_temp_dir, root_status};
+    include!("support/commit.rs");
     use hdf5_metno::{Dataset, Extents, File};
     use mpi::collective::{CommunicatorCollectives, Root};
     use mpi::traits::*;
@@ -30,8 +31,6 @@ mod hdf5_metadata_regressions {
         Hdf5FileSession, MpiFileSession, MpiIoOptions, MpiSessionError, ScalarType, read_hdf5,
         read_hdf5_catalog, read_hdf5_serial,
     };
-
-    const COMMIT_MARKER: u64 = 0x434f_4d4d_4954_5445;
 
     fn h5<T>(result: hdf5_metno::Result<T>) -> Result<T, String> {
         result.map_err(|error| error.to_string())
@@ -119,7 +118,7 @@ mod hdf5_metadata_regressions {
         let rank = global.len() as u64;
         let permutation: Vec<u64> = (0..rank).collect();
         write_u64_attr(&dataset, "pencil_io_version", &[4])?;
-        write_u64_attr(&dataset, "pencil_io_commit", &[COMMIT_MARKER])?;
+        write_u64_attr(&dataset, "pencil_io_commit", &[COMMIT])?;
         write_u64_attr(&dataset, "pencil_io_n", &[rank])?;
         write_u64_attr(&dataset, "pencil_io_type", &[ScalarType::F64.code()])?;
         write_u64_attr(

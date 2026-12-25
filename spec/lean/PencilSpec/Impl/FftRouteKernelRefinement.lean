@@ -47,8 +47,7 @@ namespace PencilSpec.Impl.FftRouteKernelRefinement
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Impl.FftRouteKernel
 open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists wp_spec_to_exists2
-  isize_max_lt_usize_max isize_max_nonneg hcast_isize_usize hcast_isize_max hcast_usize_isize
-  usize_bne_iff usize_eq_zero_iff)
+  hcast_isize_usize hcast_isize_max hcast_usize_isize usize_bne_iff usize_eq_zero_iff)
 
 /-! ## Helpers -/
 

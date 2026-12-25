@@ -20,10 +20,10 @@ use pencil_array::{Pencil, PencilArrayView, PencilArrayViewMut};
 use crate::ffi;
 use crate::format::{IoElement, ReadTarget, element_count, pack_view, try_vec_cap};
 use crate::mpi_io::{
-    DatatypeGuard, FileOpenMode, MpiLayout, agree_file_error_handler, agree_mpi_preparation_with,
-    agree_phase, create_subarray_datatype, duplicate_comm, finish_resources,
-    mpi_preparation_error_with, open_guarded, path_cstring, post_cleanup_gate, read_payload_error,
-    write_root_bytes,
+    DatatypeGuard, FileGuard, FileOpenMode, MpiLayout, agree_file_error_handler,
+    agree_mpi_preparation_with, agree_phase, create_subarray_datatype, duplicate_comm,
+    finish_resources, mpi_preparation_error_with, open_guarded, path_cstring, post_cleanup_gate,
+    read_payload_error, write_root_bytes,
 };
 use crate::mpi_protocol_kernel::{
     self, NamedFailureKind, NamedRecordCheck, NamedRecordScalar, STATUS_ALLOCATION,
@@ -113,16 +113,16 @@ fn open(
     p: &CString,
     mode: FileOpenMode,
     info: Option<&InfoGuard>,
-) -> Result<(ffi::MPI_File, crate::mpi_io::CommGuard), NamedIoError> {
-    let (file, duplicate) = open_guarded(
+) -> Result<(FileGuard, crate::mpi_io::CommGuard), NamedIoError> {
+    open_guarded(
         comm,
         duplicate,
         p,
         mode,
         info.map(|info| info.raw),
         Some("named file open"),
-    )?;
-    Ok((file.raw, duplicate))
+    )
+    .map_err(Into::into)
 }
 
 #[derive(Clone)]
@@ -205,11 +205,12 @@ pub(crate) fn scan_path_for_test(
 ) -> Result<TestScan, NamedIoError> {
     let pc = path_cstring(path)?;
     let (file, duplicate) = open(comm, duplicate_comm(comm)?, &pc, FileOpenMode::Read, None)?;
+    let raw = file.raw;
     let result: Result<TestScan, NamedIoError> = (|| {
-        agree_file_error_handler(comm, file, "named file error-handler setup", |_| None)?;
+        agree_file_error_handler(comm, raw, "named file error-handler setup", |_| None)?;
         let (allreduces, broadcasts) = test_scan_collectives();
         let at_calls = ffi::test_at_calls();
-        let scanned = scan_file_bounded(comm, file, max_records);
+        let scanned = scan_file_bounded(comm, raw, max_records);
         let (allreduces_after, broadcasts_after) = test_scan_collectives();
         let at_calls_after = ffi::test_at_calls();
         Ok(TestScan {
@@ -224,12 +225,7 @@ pub(crate) fn scan_path_for_test(
             collective_reads: at_calls_after[2] - at_calls[2],
         })
     })();
-    finish_resources(
-        comm,
-        duplicate,
-        crate::mpi_io::FileGuard { raw: file },
-        None,
-    );
+    finish_resources(comm, duplicate, file, None);
     let scan = result?;
     Ok(scan)
 }
@@ -986,10 +982,6 @@ fn record<T: IoElement, const N: usize, const M: usize>(
     }
 }
 
-fn container_header() -> [u8; CONTAINER_BYTES] {
-    mpi_protocol_kernel::named_container_header()
-}
-
 /// Creates an exclusive v4 named container and collectively writes its first record.
 /// Keys are nonempty UTF-8 (at most 1024 bytes), without NUL; slashes are literal.
 /// Container offsets must fit MPI_Offset; local transfer counts and subarray
@@ -1207,14 +1199,15 @@ fn write_named<T: IoElement, const N: usize, const M: usize>(
         },
         info.as_ref(),
     )?;
+    let raw = file.raw;
     let mut datatype = None;
     let mut mutated = false;
     let mut marker_attempted = false;
-    let header = (!append).then(container_header);
+    let header = (!append).then(mpi_protocol_kernel::named_container_header);
     let result = (|| -> Result<(), NamedIoError> {
-        agree_file_error_handler(comm, file, "named file error-handler setup", |_| None)?;
+        agree_file_error_handler(comm, raw, "named file error-handler setup", |_| None)?;
         let offset = if append {
-            let (records, tail, size) = scan_file(comm, file)?;
+            let (records, tail, size) = scan_file(comm, raw)?;
             if tail != size {
                 return Err(NamedIoError::InvalidTail);
             }
@@ -1234,7 +1227,7 @@ fn write_named<T: IoElement, const N: usize, const M: usize>(
         append_record(
             comm,
             RecordAppend {
-                file,
+                file: raw,
                 info: info.as_ref().map_or_else(ffi::info_null, |i| i.raw),
                 mode: options.map_or(MpiIoMode::Collective, |o| o.mode),
                 layout: &layout,
@@ -1260,12 +1253,7 @@ fn write_named<T: IoElement, const N: usize, const M: usize>(
         )?;
         Ok(())
     })();
-    finish_resources(
-        comm,
-        duplicate,
-        crate::mpi_io::FileGuard { raw: file },
-        datatype,
-    );
+    finish_resources(comm, duplicate, file, datatype);
     drop(info);
     let cleanup = post_cleanup_gate(
         comm,
@@ -1531,10 +1519,11 @@ fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
         FileOpenMode::Read,
         info.as_ref(),
     )?;
+    let raw = file.raw;
     let mut datatype = None;
     let result = (|| -> Result<_, NamedIoError> {
-        agree_file_error_handler(comm, file, "named file error-handler setup", |_| None)?;
-        let (records, _, _) = scan_file(comm, file)?;
+        agree_file_error_handler(comm, raw, "named file error-handler setup", |_| None)?;
+        let (records, _, _) = scan_file(comm, raw)?;
         let record = records
             .iter()
             .find(|r| r.name == name.as_bytes())
@@ -1552,7 +1541,7 @@ fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
         read_record_payload(
             comm,
             RecordRead {
-                file,
+                file: raw,
                 info: info.as_ref().map_or_else(ffi::info_null, |i| i.raw),
                 mode: options.map_or(MpiIoMode::Collective, |o| o.mode),
                 layout: &layout,
@@ -1570,12 +1559,7 @@ fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
         )
         .map_err(NamedIoError::from)
     })();
-    finish_resources(
-        comm,
-        duplicate,
-        crate::mpi_io::FileGuard { raw: file },
-        datatype,
-    );
+    finish_resources(comm, duplicate, file, datatype);
     drop(info);
     let cleanup = post_cleanup_gate(
         comm,

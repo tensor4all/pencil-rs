@@ -1,7 +1,6 @@
 use super::*;
 use mpi::topology::Communicator;
 
-#[cfg(test)]
 #[test]
 #[ignore = "fresh MPI subprocess harness; run outside mpiexec"]
 fn native_cleanup_failstop_children() {
@@ -29,7 +28,6 @@ fn native_cleanup_failstop_children() {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn test_native_cleanup_child(
     directory: &Path,
     source: &pencil_array::PencilArray<i32, 2, 2>,
@@ -59,7 +57,6 @@ pub(crate) fn test_native_cleanup_child(
 }
 
 // Called from the existing single-MPI-initialization private aggregation test.
-#[cfg(test)]
 pub(crate) fn test_retained_native_handles(
     directory: &Path,
     source: &pencil_array::PencilArray<i32, 2, 2>,

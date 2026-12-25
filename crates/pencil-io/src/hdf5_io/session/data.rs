@@ -126,9 +126,6 @@ impl<'c> Hdf5FileSession<'c> {
         .map_err(Into::into)
     }
 }
-pub(super) fn finish_session(comm: &mpi::topology::CartesianCommunicator, mut r: Hdf5Resources) {
-    crate::hdf5_io::close_hdf5_resources(comm, &mut r);
-}
 #[allow(clippy::too_many_arguments)]
 fn session_write<T, const N: usize, const M: usize>(
     comm: &mpi::topology::CartesianCommunicator,
@@ -176,7 +173,7 @@ where
         write_payload_and_commit(comm, file, &mut resources, &layout, &mut packed)
     })();
 
-    finish_session(comm, resources);
+    crate::hdf5_io::close_hdf5_resources(comm, &mut resources);
     result?;
     #[cfg(test)]
     test_post_op(comm, 1)?;
@@ -223,7 +220,7 @@ where
             |staged| prepare_physical_decode(&view, staged),
         )
     })();
-    finish_session(comm, resources);
+    crate::hdf5_io::close_hdf5_resources(comm, &mut resources);
     let plan = plan_result?;
     #[cfg(test)]
     test_post_op(comm, 2)?;

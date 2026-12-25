@@ -36,7 +36,7 @@ open PencilSpec.Impl.ScalarCodeKernel PencilSpec.Impl.FormatKernel
   PencilSpec.Impl.IndexDecodeKernel
 open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists lift_wp usize_max_pos u64_max_pos
   usize_val_le_max u64_val_le_max usize_val_le_u64_max usize_eq_zero_iff u64_eq_zero_iff
-  prod_take_le_of_no_zero)
+  prod_take_le_of_no_zero list_take_set)
 
 /-! ## Zero scans -/
 
@@ -643,11 +643,6 @@ theorem scalar_tables_refine_catalog_contract (code : Std.U64) :
 
 /-! ## Column-major index decoding -/
 
-private lemma take_succ_set {l : List ℕ} {a : ℕ} (v : ℕ) (h : a < l.length) :
-    (l.set a v).take (a + 1) = l.take a ++ [v] := by
-  rw [List.take_add_one, List.take_set_of_le (Nat.le_refl a), List.getElem?_set_self h]
-  rfl
-
 private lemma decode_loop_spec (dims indices : Slice Std.Usize) (flat : Std.Usize)
     (hlen : indices.length = dims.length) (hpos : ∀ d ∈ dims.val, 0 < d.val) :
     set_indices_column_major_loop0_loop0 dims indices flat 0#usize ⦃ s =>
@@ -685,7 +680,7 @@ private lemma decode_loop_spec (dims indices : Slice Std.Usize) (flat : Std.Usiz
       have hlenV : a.val < (dims.val.map (·.val)).length := by simpa using hlt
       refine ⟨⟨by omega, by simp [Slice.length, hsv]; omega, ?_⟩, by omega⟩
       rw [hdec, ha1', hsv, List.map_set,
-        take_succ_set _ (by simpa using hind), List.drop_eq_getElem_cons hlenV, colMajorDecode,
+        list_take_set _ _ _ (by simpa using hind), List.drop_eq_getElem_cons hlenV, colMajorDecode,
         List.getElem_map, ← hd, hr, hq, List.append_assoc, List.singleton_append]
     · have hge : ¬ a < Slice.len dims := by simpa using hlt
       simp only [hge, ↓reduceIte, WP.spec_ok]

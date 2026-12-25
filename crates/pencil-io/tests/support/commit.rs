@@ -1,0 +1,1 @@
+const COMMIT: u64 = 0x434f_4d4d_4954_5445;

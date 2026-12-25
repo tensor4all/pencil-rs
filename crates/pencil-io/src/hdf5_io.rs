@@ -98,11 +98,6 @@ impl Default for Hdf5Settings<'_> {
     }
 }
 
-fn named_link<C: CommunicatorCollectives>(comm: &C, name: &str) -> Result<CString, NamedIoError> {
-    crate::named_mpi::agree_name(comm, name)?;
-    named_link_component(comm, name)
-}
-
 /// Builds the hex link after the caller agreed the name. The small allocation
 /// is still agreed collectively so a local failure cannot desynchronize ranks.
 fn named_link_component<C: CommunicatorCollectives>(
@@ -155,7 +150,8 @@ fn named_dataset_link<const N: usize, const M: usize>(
     if settings.agreement.descriptor_agreed() {
         named_link_component(comm, name)
     } else {
-        named_link(comm, name)
+        crate::named_mpi::agree_name(comm, name)?;
+        named_link_component(comm, name)
     }
 }
 
@@ -2268,10 +2264,14 @@ pub(crate) fn read_leaf_metadata(
     let extra = if Attribute::ExtraShape.present(er) {
         attr!(Attribute::ExtraShape, n, er)
     } else {
-        let exists = attribute_exists_phase(
+        let exists = collective_bool(
             comm,
-            dataset,
-            Attribute::ExtraShape.name(),
+            agreed_attr_exists(
+                comm,
+                dataset,
+                Attribute::ExtraShape.name(),
+                phases.extra_exists,
+            )?,
             phases.extra_exists,
         )?;
         agree_phase(comm, !exists, phases.extra_absent)?;
@@ -2427,16 +2427,6 @@ fn agreed_attr_exists(
     phase: &'static str,
 ) -> Result<bool, IoError> {
     agreed_query(comm, native::attr_exists(object, name), "H5Aexists", phase)
-}
-
-fn attribute_exists_phase(
-    comm: &mpi::topology::CartesianCommunicator,
-    object: native::Hid,
-    name: &CStr,
-    phase: &'static str,
-) -> Result<bool, IoError> {
-    let exists = agreed_attr_exists(comm, object, name, phase)?;
-    collective_bool(comm, exists, phase)
 }
 
 /// Requires an attribute to be absent on every rank after agreeing the native

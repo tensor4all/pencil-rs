@@ -189,9 +189,7 @@ end Walks
 /-! ## One advance -/
 
 theorem finColOff_zero (n : ℕ) (d : Fin n → ℕ) : finColOff n d (fun _ => 0) = 0 := by
-  induction n with
-  | zero => rfl
-  | succ n ih => simp [finColOff, ih]
+  induction n <;> simp [finColOff, *]
 
 /-- **One advance.** If the counters are in range and the current run is not the last, the
 advance keeps the counters in range, moves to the next mixed-radix number, and keeps the offset
@@ -382,14 +380,10 @@ end Run
 theorem runIndex_eq (runStride offset i : ℕ) :
     runIndex runStride offset i = offset + i * runStride := by
   unfold runIndex
-  split
-  · subst runStride; rw [Nat.mul_one]
-  · rfl
+  split <;> simp_all
 
 theorem payloadStart_eq (runLen p : ℕ) : payloadStart runLen p = p * runLen := by
-  induction p with
-  | zero => simp [payloadStart]
-  | succ p ih => rw [payloadStart, ih, Nat.succ_mul]
+  induction p <;> simp [payloadStart, Nat.succ_mul, *]
 
 /-- Pack and unpack use the same index pairs in opposite directions. -/
 theorem payloadCopy_unpack_swap {n : ℕ} (w : Walk n) (p i : ℕ) :
