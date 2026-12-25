@@ -1,12 +1,15 @@
 //! HDF5 dataset schema shared by the serial and parallel backends.
-//!
-//! Only MPI-independent type mapping and post-read value rules live here.
-//! Native handle ownership, MPI agreement, and expected-shape comparison stay
-//! in each backend.
 
-use std::ffi::CStr;
+use std::{ffi::CStr, ptr};
 
-use hdf5_metno_sys::h5i::hid_t;
+use hdf5_metno_sys::{
+    h5::hsize_t,
+    h5a,
+    h5i::hid_t,
+    h5p::H5P_DEFAULT,
+    h5s::{self, H5S_MAX_RANK},
+    h5t,
+};
 
 use crate::schema_kernel::{CommitStateKernel, commit_state};
 use crate::{FORMAT_VERSION, INCOMPLETE_MARKER, MAX_PROTOCOL_RANK};
@@ -191,6 +194,115 @@ pub(crate) fn scalar_spec(code: u64) -> Option<ScalarSpec> {
         base,
         complex: shape.complex,
         width: shape.width,
+    })
+}
+
+pub(crate) fn type_from_kind_with(
+    code: u64,
+    width: usize,
+    pack: bool,
+    on_close_err: impl FnOnce(),
+) -> Result<hid_t, (&'static str, i32)> {
+    let create_err = "HDF5 serial datatype create";
+    let spec = scalar_spec(code)
+        .filter(|s| s.width == width)
+        .ok_or((create_err, -1))?;
+    hdf5_metno::sync::sync(|| {
+        // SAFETY: predefined scalar IDs are initialized by globals; static field
+        // names are NUL-terminated and offsets/widths match `spec.width`.
+        unsafe {
+            if !spec.complex {
+                let id = h5t::H5Tcopy(spec.base);
+                return if id < 0 {
+                    Err((create_err, id as i32))
+                } else {
+                    Ok(id)
+                };
+            }
+            let compound = h5t::H5Tcreate(h5t::H5T_class_t::H5T_COMPOUND, width);
+            if compound < 0 {
+                return Err((create_err, compound as i32));
+            }
+            let err = match h5t::H5Tinsert(compound, c"r".as_ptr().cast(), 0, spec.base) {
+                c if c < 0 => Some(c),
+                _ => match h5t::H5Tinsert(compound, c"i".as_ptr().cast(), width / 2, spec.base) {
+                    c if c < 0 => Some(c),
+                    _ if pack => {
+                        let c = h5t::H5Tpack(compound);
+                        (c < 0).then_some(c)
+                    }
+                    _ => None,
+                },
+            };
+            if let Some(err) = err {
+                if h5t::H5Tclose(compound) < 0 {
+                    on_close_err();
+                }
+                return Err(("HDF5 serial complex datatype", err));
+            }
+            Ok(compound)
+        }
+    })
+}
+
+pub(crate) fn copy_u64_type() -> Result<hid_t, i32> {
+    hdf5_metno::sync::sync(|| {
+        // SAFETY: `H5T_STD_U64LE` is initialized by globals; `H5Tcopy` returns a new owned handle.
+        let id = unsafe { h5t::H5Tcopy(*hdf5_metno::globals::H5T_STD_U64LE) };
+        if id < 0 { Err(id as i32) } else { Ok(id) }
+    })
+}
+
+pub(crate) fn attr_exists(obj: hid_t, name: &CStr) -> Result<bool, i32> {
+    hdf5_metno::sync::sync(|| {
+        // SAFETY: `obj` and `name` are live and valid for this query.
+        let code = unsafe { h5a::H5Aexists(obj, name.as_ptr()) };
+        if code < 0 { Err(code) } else { Ok(code > 0) }
+    })
+}
+
+pub(crate) fn attr_create(
+    obj: hid_t,
+    name: &CStr,
+    datatype: hid_t,
+    space: hid_t,
+) -> Result<hid_t, i32> {
+    hdf5_metno::sync::sync(|| {
+        // SAFETY: all identifiers and `name` are live; returns a new owned handle.
+        let id = unsafe {
+            h5a::H5Acreate2(
+                obj,
+                name.as_ptr(),
+                datatype,
+                space,
+                H5P_DEFAULT,
+                H5P_DEFAULT,
+            )
+        };
+        if id < 0 { Err(id as i32) } else { Ok(id) }
+    })
+}
+
+pub(crate) fn space_shape(space: hid_t) -> Result<Vec<hsize_t>, (&'static str, i32)> {
+    hdf5_metno::sync::sync(|| {
+        // SAFETY: `space` is live; rank is bounded by `H5S_MAX_RANK` before reading extents.
+        unsafe {
+            let rank = h5s::H5Sget_simple_extent_ndims(space);
+            if !(0..=H5S_MAX_RANK as i32).contains(&rank) {
+                return Err(("HDF5 native rank", rank.min(-1)));
+            }
+            let n = rank as usize;
+            let mut dims = Vec::new();
+            dims.try_reserve_exact(n)
+                .map_err(|_| ("HDF5 native dimensions", -1))?;
+            dims.resize(n, 0);
+            let actual = h5s::H5Sget_simple_extent_dims(space, dims.as_mut_ptr(), ptr::null_mut());
+            if actual != rank {
+                Err(("HDF5 native dimensions", actual.min(-1)))
+            } else {
+                Ok(dims)
+            }
+        }
     })
 }
 

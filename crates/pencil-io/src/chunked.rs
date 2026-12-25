@@ -5,10 +5,9 @@
 //! concurrent access is unsupported.
 use crate::format::{try_vec_cap, try_vec_zeroed};
 use crate::mpi_io::{
-    FileOpenMode, agree_file_error_handler, agree_mpi_preparation, agree_phase,
-    checked_local_byte_count, descriptor_agreement, duplicate_comm, finish_resources,
-    mpi_preparation_error, open_guarded, path_cstring, post_cleanup_gate, root_read_broadcast,
-    write_root_bytes,
+    FileOpenMode, NativeFileScope, agree_mpi_preparation, agree_phase, checked_local_byte_count,
+    descriptor_agreement, mpi_preparation_error, path_cstring, post_cleanup_gate,
+    root_read_broadcast, write_root_bytes,
 };
 use crate::mpi_protocol_kernel::{
     CHUNKED_MAGIC, CHUNKED_PREFIX_BYTES, CHUNKED_VERSION, chunked_header_geometry,
@@ -217,17 +216,16 @@ fn with_file<T>(
         .map_err(|_| IoError::CollectiveDescriptorMismatch)?;
     agree_options(c, opts, &[])?;
     let info = InfoGuard::new(c, opts)?;
-    let dup = duplicate_comm(c)?;
     let mode = if write {
         FileOpenMode::Write
     } else {
         FileOpenMode::Read
     };
-    let (file, dup) = open_guarded(c, dup, &p, mode, Some(info.raw), None)?;
-    let result = agree_file_error_handler(c, file.raw, "chunked file handler", |_| None)
-        .and_then(|()| action(file.raw));
-    finish_resources(c, dup, file, None);
-    drop(info);
+    let result = NativeFileScope::open_raw(c, &p, mode, Some(info.raw), None)?.run_with_handler(
+        Some(info),
+        "chunked file handler",
+        |scope| action(scope.file()),
+    );
     post_cleanup_gate(
         c,
         inject,

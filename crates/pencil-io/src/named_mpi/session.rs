@@ -5,8 +5,7 @@
 use super::*;
 use crate::format::prepare_physical_decode;
 use crate::mpi_io::{
-    CommGuard, FileGuard, FileOpenMode, ReadPhases, WritePhases, abort_unrecoverable,
-    agree_file_error_handler, close_agreed,
+    CommGuard, FileGuard, FileOpenMode, ReadPhases, WritePhases, abort_unrecoverable, close_agreed,
 };
 use crate::{CatalogError, DatasetInfo};
 use mpi::topology::CartesianCommunicator;
@@ -183,7 +182,7 @@ impl<'c> MpiFileSession<'c> {
             return Err(MpiSessionError::IdExhausted);
         };
         let info = InfoGuard::new(comm, options)?;
-        let (file, duplicate) = open(
+        let (file, duplicate) = open_guarded(
             comm,
             duplicate_comm(comm)?,
             &pc,
@@ -192,45 +191,41 @@ impl<'c> MpiFileSession<'c> {
                 OPEN_READ => FileOpenMode::Read,
                 _ => FileOpenMode::Update,
             },
-            Some(&info),
-        )?;
-        let raw = file.raw;
-        // No Session exists yet: constructor failures clean up acquired resources,
-        // rather than invoking the open-session Drop fail-stop contract.
-        let result = (|| -> Result<(), MpiSessionError> {
-            agree_file_error_handler(comm, raw, "session file error handler", |_| None)?;
-            if op == CREATE {
-                write_metadata(
-                    comm,
-                    raw,
-                    0,
-                    &crate::mpi_protocol_kernel::named_container_header(),
-                )?;
-                agree_phase(
-                    comm,
-                    ffi::file_sync(raw) == ffi::MPI_SUCCESS as i32,
-                    "session empty header flush",
-                )?;
-            } else {
-                #[cfg(test)]
-                if SKEW_OPEN_VIEW.with(|f| f.replace(false)) {
-                    test_skew_view(raw, info.raw);
-                }
-                reset_byte_view(comm, raw, info.raw)?;
-                let (_, tail, size) = scan_file_bounded(comm, raw, MAX_RECORDS)?;
-                if op == OPEN_APPEND && tail != size {
-                    return Err(NamedIoError::InvalidTail.into());
-                }
-            }
-            Ok(())
-        })();
-        if let Err(e) = result {
-            finish_resources(comm, duplicate, file, None);
-            return Err(e);
-        }
+            Some(info.raw),
+            Some("named file open"),
+        )
+        .map_err(NamedIoError::from)?;
+        let parts =
+            NativeFileScope::from_open(comm, duplicate, file, "session file error handler", false)?
+                .init_into_parts(|raw| -> Result<(), MpiSessionError> {
+                    if op == CREATE {
+                        write_metadata(
+                            comm,
+                            raw,
+                            0,
+                            &crate::mpi_protocol_kernel::named_container_header(),
+                        )?;
+                        agree_phase(
+                            comm,
+                            ffi::file_sync(raw) == ffi::MPI_SUCCESS as i32,
+                            "session empty header flush",
+                        )?;
+                    } else {
+                        #[cfg(test)]
+                        if SKEW_OPEN_VIEW.with(|f| f.replace(false)) {
+                            test_skew_view(raw, info.raw);
+                        }
+                        reset_byte_view(comm, raw, info.raw)?;
+                        let (_, tail, size) = scan_file_bounded(comm, raw, MAX_RECORDS)?;
+                        if op == OPEN_APPEND && tail != size {
+                            return Err(NamedIoError::InvalidTail.into());
+                        }
+                    }
+                    Ok(())
+                })?;
         Ok(Self {
             comm,
-            resources: Some((duplicate, file)),
+            resources: Some(parts),
             info: Some(info),
             options: options.clone(),
             fixed_options: options.clone(),
