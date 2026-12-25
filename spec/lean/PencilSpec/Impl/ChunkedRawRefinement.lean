@@ -133,6 +133,10 @@ private theorem magic_lift :
     lift (core.num.U64.from_le_bytes CHUNKED_MAGIC) = ok (core.num.U64.from_le_bytes CHUNKED_MAGIC) :=
   rfl
 
+@[local step] private theorem chunked_le_word_step (b : Slice Std.U8) (o : Std.Usize)
+    (h : o.val + 8 ≤ b.length) : le_word b o ⦃ w => w.val = wordAt b.val o.val ⦄ :=
+  le_word_step b o h
+
 local macro "chunked_parse_finish" spec:ident : tactic =>
   `(tactic| (
     try simp only [u64_bne_iff, usize_bne_iff, not_not, chunked_magic_val] at *

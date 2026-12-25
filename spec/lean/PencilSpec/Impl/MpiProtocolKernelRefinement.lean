@@ -138,7 +138,7 @@ private theorem wordAt_written (b bytes : List Std.U8) (o : ℕ) (value : Std.U6
       List.map_append]
     simp (disch := omega) only [ite_not_taken]
 
-@[step]
+@[local step]
 theorem le_word_step (bytes : Slice Std.U8) (o : Std.Usize) (h : o.val + 8 ≤ bytes.length) :
     le_word bytes o ⦃ w => w.val = wordAt bytes.val o.val ⦄ := by
   obtain ⟨w, hw, hv⟩ := le_word_spec bytes o h
