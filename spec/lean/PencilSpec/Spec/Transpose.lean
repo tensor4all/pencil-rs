@@ -295,106 +295,52 @@ theorem wellFormedPlanPeers_discharges_postCountsChecks
     (peers.map (fun p => p.seg.sendSpatialLen * batch)).sum = sourceLen /\
     (peers.map (fun p => p.seg.recvSpatialLen * batch)).sum = destinationLen /\
     (∀ p ∈ peers, p.regionBoundsOk = true) := by
-  rcases hWF with ⟨hLen, hLocal, hPrefix, hRanksNodup, hRanksBound,
+  rcases hWF with ⟨hLen, hLocal, hPrefix, _, hRanksBound,
     hCoordsNodup, hCoordsBound, hSendTotal, hRecvTotal, hRegions⟩
   let segments := peers.map PlanPeerDescriptor.seg
-  have hFold := workspaceRequirementsFold_some usizeMax countMax mode batch (0, 0)
-    segments (reqSend, reqRecv) hReq
-  rcases hFold with ⟨hSegmentsValid, hReqSendSum, hReqRecvSum⟩
-  have hSendScaled : reqSend =
-      ((segments.map fun seg => seg.sendSpatialLen * batch).sum) := by
-    simpa [segments, List.map_map, Function.comp_def] using hReqSendSum
-  have hRecvScaled : reqRecv =
-      ((segments.map fun seg => seg.recvSpatialLen * batch).sum) := by
-    simpa [segments, List.map_map, Function.comp_def] using hReqRecvSum
-  have hSendScale :
-      (segments.map fun seg => seg.sendSpatialLen * batch).sum =
-        (segments.map PeerSpatialSegment.sendSpatialLen).sum * batch := by
+  obtain ⟨hSegmentsValid, hReqSendSum, hReqRecvSum⟩ :=
+    workspaceRequirementsFold_some usizeMax countMax mode batch (0, 0) segments (reqSend, reqRecv) hReq
+  have hSendScale : (segments.map (·.sendSpatialLen * batch)).sum =
+      (segments.map PeerSpatialSegment.sendSpatialLen).sum * batch := by
     simpa only [List.map_map, Function.comp_def] using
       sum_map_mul_right (segments.map PeerSpatialSegment.sendSpatialLen) batch
-  have hRecvScale :
-      (segments.map fun seg => seg.recvSpatialLen * batch).sum =
-        (segments.map PeerSpatialSegment.recvSpatialLen).sum * batch := by
+  have hRecvScale : (segments.map (·.recvSpatialLen * batch)).sum =
+      (segments.map PeerSpatialSegment.recvSpatialLen).sum * batch := by
     simpa only [List.map_map, Function.comp_def] using
       sum_map_mul_right (segments.map PeerSpatialSegment.recvSpatialLen) batch
-  have hSendTotalSegments : (segments.map PeerSpatialSegment.sendSpatialLen).sum =
-      sourceSpatialLen := by
-    simpa [segments, List.map_map, Function.comp_def] using hSendTotal
-  have hRecvTotalSegments : (segments.map PeerSpatialSegment.recvSpatialLen).sum =
-      destinationSpatialLen := by
-    simpa [segments, List.map_map, Function.comp_def] using hRecvTotal
   have hReqSendTotal : reqSend = (segments.map PeerSpatialSegment.sendSpatialLen).sum * batch :=
-    hSendScaled.trans hSendScale
+    Eq.trans (by simpa [segments, List.map_map, Function.comp_def] using hReqSendSum) hSendScale
   have hReqRecvTotal : reqRecv = (segments.map PeerSpatialSegment.recvSpatialLen).sum * batch :=
-    hRecvScaled.trans hRecvScale
-  have hReqSource : reqSend = sourceLen := by
-    calc
-      reqSend = (segments.map PeerSpatialSegment.sendSpatialLen).sum * batch := hReqSendTotal
-      _ = sourceSpatialLen * batch := by rw [hSendTotalSegments]
-      _ = sourceLen := hSrcLen.symm
-  have hReqDestination : reqRecv = destinationLen := by
-    calc
-      reqRecv = (segments.map PeerSpatialSegment.recvSpatialLen).sum * batch := hReqRecvTotal
-      _ = destinationSpatialLen * batch := by rw [hRecvTotalSegments]
-      _ = destinationLen := hDstLen.symm
+    Eq.trans (by simpa [segments, List.map_map, Function.comp_def] using hReqRecvSum) hRecvScale
+  have hSendTotalSegments : (segments.map PeerSpatialSegment.sendSpatialLen).sum = sourceSpatialLen := by
+    simpa [segments, List.map_map, Function.comp_def] using hSendTotal
+  have hRecvTotalSegments : (segments.map PeerSpatialSegment.recvSpatialLen).sum = destinationSpatialLen := by
+    simpa [segments, List.map_map, Function.comp_def] using hRecvTotal
+  have hReqSource : reqSend = sourceLen := by rw [hReqSendTotal, hSendTotalSegments, hSrcLen]
+  have hReqDestination : reqRecv = destinationLen := by rw [hReqRecvTotal, hRecvTotalSegments, hDstLen]
   have hPartitionBounds := prefixConsistent_implies_partition_bounds hPrefix
-  have hCoordsBound' : ∀ c ∈ peers.map PlanPeerDescriptor.peerCoord, c < axisExtent := by
-    intro coord hcoord
-    rcases List.mem_map.mp hcoord with ⟨peer, hpeer, rfl⟩
-    exact hCoordsBound peer hpeer
   have hLocalPeer : ∃ p ∈ peers, p.peerCoord = localCoord := by
     have hcoordMem := nodup_bounded_list_covers axisExtent localCoord
-      (peers.map PlanPeerDescriptor.peerCoord) (by simpa using hLen)
-      hCoordsNodup hCoordsBound' hLocal
+      (peers.map PlanPeerDescriptor.peerCoord) (by simpa using hLen) hCoordsNodup
+      (fun c hc => by rcases List.mem_map.mp hc with ⟨p, hp, rfl⟩; exact hCoordsBound p hp) hLocal
     obtain ⟨i, hi, hcoord⟩ := List.mem_iff_getElem.mp hcoordMem
-    have hiPeers : i < peers.length := by simpa using hi
-    refine ⟨peers[i], List.getElem_mem hiPeers, ?_⟩
-    simpa using hcoord
-  refine ⟨?_, hLocalPeer, ?_, hReqSource, hReqDestination, ?_, ?_, ?_⟩
-  · intro p hp
-    exact ⟨hRanksBound p hp, hCoordsBound p hp⟩
+    exact ⟨peers[i]'(by simpa using hi), List.getElem_mem _, by simpa using hcoord⟩
+  refine ⟨fun p hp => ⟨hRanksBound p hp, hCoordsBound p hp⟩, hLocalPeer, ?_,
+    hReqSource, hReqDestination, ?_, ?_, hRegions⟩
   · intro p hp
     have hvalid := hSegmentsValid p.seg (List.mem_map.mpr ⟨p, hp, rfl⟩)
-    have hindex := List.mem_iff_getElem.mp hp
-    rcases hindex with ⟨i, hi, rfl⟩
-    have hiSegments : i < segments.length := by simpa [segments] using hi
-    have hsendBound : peers[i].seg.sendSpatialDisp + peers[i].seg.sendSpatialLen ≤
-        (segments.map PeerSpatialSegment.sendSpatialLen).sum := by
-      simpa [segments] using hPartitionBounds.1 i hiSegments
-    have hrecvBound : peers[i].seg.recvSpatialDisp + peers[i].seg.recvSpatialLen ≤
-        (segments.map PeerSpatialSegment.recvSpatialLen).sum := by
-      simpa [segments] using hPartitionBounds.2 i hiSegments
-    have hsendEnd :
-        (peers[i].seg.sendSpatialDisp + peers[i].seg.sendSpatialLen) * batch ≤
-          (segments.map PeerSpatialSegment.sendSpatialLen).sum * batch :=
-      Nat.mul_le_mul_right batch hsendBound
-    have hrecvEnd :
-        (peers[i].seg.recvSpatialDisp + peers[i].seg.recvSpatialLen) * batch ≤
-          (segments.map PeerSpatialSegment.recvSpatialLen).sum * batch :=
-      Nat.mul_le_mul_right batch hrecvBound
-    refine ⟨hvalid.1, hvalid.2, ?_, ?_⟩
-    · rw [Nat.add_mul] at hsendEnd
-      rw [← hReqSendTotal] at hsendEnd
-      omega
-    · rw [Nat.add_mul] at hrecvEnd
-      rw [← hReqRecvTotal] at hrecvEnd
-      omega
-  · calc
-      (peers.map (fun p => p.seg.sendSpatialLen * batch)).sum =
-          (segments.map (fun seg => seg.sendSpatialLen * batch)).sum := by
-            simp [segments, List.map_map, Function.comp_def]
-      _ = (segments.map PeerSpatialSegment.sendSpatialLen).sum * batch := hSendScale
-      _ = sourceSpatialLen * batch := by rw [hSendTotalSegments]
-      _ = sourceLen := hSrcLen.symm
-  · calc
-      (peers.map (fun p => p.seg.recvSpatialLen * batch)).sum =
-          (segments.map (fun seg => seg.recvSpatialLen * batch)).sum := by
-            simp [segments, List.map_map, Function.comp_def]
-      _ = (segments.map PeerSpatialSegment.recvSpatialLen).sum * batch := hRecvScale
-      _ = destinationSpatialLen * batch := by rw [hRecvTotalSegments]
-      _ = destinationLen := hDstLen.symm
-  · intro p hp
-    exact hRegions p hp
+    obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hp
+    have hiSeg : i < segments.length := by simpa [segments] using hi
+    have hseg : segments[i] = peers[i].seg := by simp [segments]
+    have hsendEnd := Nat.mul_le_mul_right batch (hPartitionBounds.1 i hiSeg)
+    have hrecvEnd := Nat.mul_le_mul_right batch (hPartitionBounds.2 i hiSeg)
+    rw [hseg, Nat.add_mul, ← hReqSendTotal] at hsendEnd
+    rw [hseg, Nat.add_mul, ← hReqRecvTotal] at hrecvEnd
+    exact ⟨hvalid.1, hvalid.2, by omega, by omega⟩
+  · simpa [segments, List.map_map, Function.comp_def] using
+      hSendScale.trans (by rw [hSendTotalSegments, ← hSrcLen])
+  · simpa [segments, List.map_map, Function.comp_def] using
+      hRecvScale.trans (by rw [hRecvTotalSegments, ← hDstLen])
 
 /-- Counts and displacements use different limits: only Alltoallv passes its
 MPI displacement to the transport. -/
@@ -553,121 +499,48 @@ theorem p2pExecutionPreflight_projects_to_p2pFailure
       p2pOutcomeToError
         (match localRes r with | .error e => e | .ok _ => .preparationFailed)
         (PencilSpec.Spec.P2pTransposeContract.failure c r)) := by
-  constructor
-  · intro r hfalse
-    have hlocal : (localRes r).isOk = false := by rw [← hPre r]; exact hfalse
-    rw [hRes, hlocal]
-    rfl
-  · intro r
-    by_cases hAll : ∀ s, (localRes s).isOk = true
-    · let stage4Res := p2pStage4Result localRes reserved
-      have hReservedNot : ¬ ∀ s, reserved s = true := by
-        intro hall
-        apply hBad
-        intro s
-        refine ⟨by rw [hPre s]; exact hAll s, ?_⟩
-        rw [hRes]
-        simp [hAll s, hall s]
-      have hNotAllStage : ¬ ∀ s, (stage4Res s).isOk = true := by
-        intro hall
-        apply hReservedNot
-        intro s
-        have hs := hall s
-        cases hlocal : localRes s with
-        | error error =>
-          change (p2pStage4Result localRes reserved s).isOk = true at hs
-          simp only [p2pStage4Result, hlocal] at hs
-          change false = true at hs
-          cases hs
-        | ok value =>
-          cases hr : reserved s with
-          | false =>
-            change (p2pStage4Result localRes reserved s).isOk = true at hs
-            simp only [p2pStage4Result, hlocal, hr] at hs
-            change false = true at hs
-            cases hs
-          | true => rfl
-      have hStageInvalid : PencilSpec.Spec.Collectives.CollectiveAllValid Finset.univ
-          (fun s => (stage4Res s).isOk) false := by
-        unfold PencilSpec.Spec.Collectives.CollectiveAllValid
-        constructor
-        · intro hfalse
-          cases hfalse
-        · intro hall
-          exact False.elim (hNotAllStage (fun s => hall s (Finset.mem_univ s)))
-      have hAgreement := PencilSpec.Spec.Collectives.agreePreflightWithPeer_at_failure
-        (Fin k) TransposePreflightError alpha Finset.univ
-        .collectivePreconditionFailed stage4Res r (Finset.mem_univ r) hStageInvalid
-      have hPreAll : ∀ s, c.preflight s = true := by
-        intro s
-        rw [hPre s]
-        exact hAll s
-      have hFailure :
-          PencilSpec.Spec.P2pTransposeContract.failure c r =
-            if reserved r then .peerReserveErr else .localReserveErr := by
-        unfold PencilSpec.Spec.P2pTransposeContract.failure
-        simp [hPreAll, hRes, hAll]
-      cases hr : reserved r with
-      | false =>
-        cases hlocal : localRes r with
-        | error error =>
-          have hrall := hAll r
-          rw [hlocal] at hrall
-          change false = true at hrall
-          cases hrall
-        | ok value =>
-          unfold p2pExecutionPreflightResult
-          rw [ite_eq_left hAll, hAgreement, hFailure]
-          simp [preflightErrorOf, p2pOutcomeToError, stage4Res, p2pStage4Result,
-            hlocal, hr]
-      | true =>
-        cases hlocal : localRes r with
-        | error error =>
-          have hrall := hAll r
-          rw [hlocal] at hrall
-          change false = true at hrall
-          cases hrall
-        | ok value =>
-          unfold p2pExecutionPreflightResult
-          rw [ite_eq_left hAll, hAgreement, hFailure]
-          simp [preflightErrorOf, p2pOutcomeToError, stage4Res, p2pStage4Result,
-            hlocal, hr]
-    · have hStageInvalid : PencilSpec.Spec.Collectives.CollectiveAllValid Finset.univ
-          (fun s => (localRes s).isOk) false := by
-        unfold PencilSpec.Spec.Collectives.CollectiveAllValid
-        constructor
-        · intro hfalse
-          cases hfalse
-        · intro hall
-          have hLocalAll : ∀ s, (localRes s).isOk = true := by
-            intro s
-            exact hall s (Finset.mem_univ s)
-          exact False.elim (hAll hLocalAll)
-      have hAgreement := PencilSpec.Spec.Collectives.agreePreflightWithPeer_at_failure
-        (Fin k) TransposePreflightError alpha Finset.univ
-        .collectivePreconditionFailed localRes r (Finset.mem_univ r) hStageInvalid
-      have hPreNot : ¬ ∀ s, c.preflight s = true := by
-        intro hall
-        apply hAll
-        intro s
-        rw [← hPre s]
-        exact hall s
-      have hFailure :
-          PencilSpec.Spec.P2pTransposeContract.failure c r =
-            if c.preflight r then .peerPreflightErr else .localPreflightErr := by
-        unfold PencilSpec.Spec.P2pTransposeContract.failure
-        simp [hPreNot]
-      cases hr : localRes r with
-      | error error =>
-        have hp : c.preflight r = false := by rw [hPre r, hr]; rfl
-        unfold p2pExecutionPreflightResult
-        rw [ite_eq_right hAll, hAgreement, hFailure]
-        simp [preflightErrorOf, p2pOutcomeToError, hp, hr]
-      | ok value =>
-        have hp : c.preflight r = true := by rw [hPre r, hr]; rfl
-        unfold p2pExecutionPreflightResult
-        rw [ite_eq_right hAll, hAgreement, hFailure]
-        simp [preflightErrorOf, p2pOutcomeToError, hp, hr]
+  refine ⟨fun r hfalse => by rw [hRes, ← hPre r, hfalse]; rfl, fun r => ?_⟩
+  by_cases hAll : ∀ s, (localRes s).isOk = true
+  · let stage4Res := p2pStage4Result localRes reserved
+    have hNotAllStage : ¬ ∀ s, (stage4Res s).isOk = true := by
+      intro hall
+      apply hBad
+      intro s
+      have hs := hall s
+      cases hlocal : localRes s <;> cases hr : reserved s <;>
+        simp [stage4Res, p2pStage4Result, hlocal, hr, Except.isOk, Except.toBool] at hs
+      exact ⟨by rw [hPre s, hlocal]; rfl, by rw [hRes s, hlocal, hr]; rfl⟩
+    have hStageInvalid : PencilSpec.Spec.Collectives.CollectiveAllValid Finset.univ
+        (fun s => (stage4Res s).isOk) false :=
+      ⟨fun h => (by cases h), fun hall => False.elim (hNotAllStage (fun s => hall s (Finset.mem_univ s)))⟩
+    have hAgreement := PencilSpec.Spec.Collectives.agreePreflightWithPeer_at_failure
+      (Fin k) TransposePreflightError alpha Finset.univ
+      .collectivePreconditionFailed stage4Res r (Finset.mem_univ r) hStageInvalid
+    have hPreAll : ∀ s, c.preflight s = true := fun s => (hPre s).trans (hAll s)
+    have hFailure : PencilSpec.Spec.P2pTransposeContract.failure c r =
+        if reserved r then .peerReserveErr else .localReserveErr := by
+      unfold PencilSpec.Spec.P2pTransposeContract.failure; simp [hPreAll, hRes, hAll]
+    cases hlocal : localRes r with
+    | error _ => have := hAll r; simp [hlocal, Except.isOk, Except.toBool] at this
+    | ok _ =>
+      unfold p2pExecutionPreflightResult
+      rw [ite_eq_left hAll, hAgreement, hFailure]
+      cases hr : reserved r <;>
+        simp [preflightErrorOf, p2pOutcomeToError, stage4Res, p2pStage4Result, hlocal, hr]
+  · have hStageInvalid : PencilSpec.Spec.Collectives.CollectiveAllValid Finset.univ
+        (fun s => (localRes s).isOk) false :=
+      ⟨fun h => (by cases h), fun hall => False.elim (hAll (fun s => hall s (Finset.mem_univ s)))⟩
+    have hAgreement := PencilSpec.Spec.Collectives.agreePreflightWithPeer_at_failure
+      (Fin k) TransposePreflightError alpha Finset.univ
+      .collectivePreconditionFailed localRes r (Finset.mem_univ r) hStageInvalid
+    have hPreNot : ¬ ∀ s, c.preflight s = true := fun hall => hAll (fun s => (hPre s).symm.trans (hall s))
+    have hFailure : PencilSpec.Spec.P2pTransposeContract.failure c r =
+        if c.preflight r then .peerPreflightErr else .localPreflightErr := by
+      unfold PencilSpec.Spec.P2pTransposeContract.failure; simp [hPreNot]
+    unfold p2pExecutionPreflightResult
+    rw [ite_eq_right hAll, hAgreement, hFailure]
+    cases hr : localRes r <;>
+      simp [preflightErrorOf, p2pOutcomeToError, hPre r, hr, Except.isOk, Except.toBool]
 
 structure TransposeTimingFields where
   pack : Nat

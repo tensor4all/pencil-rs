@@ -44,6 +44,17 @@ expect_rejected() {
   printf '%s: rejected (%s)\n' "$name" "$diagnostic"
 }
 
+reject_module() {
+  local name=$1 rel=$2 imp=$3 diag=$4 edge=${5:-} dir
+  dir=$(new_case "$name")
+  mkdir -p "$dir/PencilSpec/$(dirname -- "$rel")"
+  cat > "$dir/PencilSpec/$rel"
+  if [[ -n "$imp" ]]; then
+    printf '\nimport %s\n' "$imp" >> "$dir/PencilSpec.lean"
+  fi
+  expect_rejected "$name" "$dir" "$diag" "$edge"
+}
+
 # 1. Valid forward wrappers (Algorithm -> Spec, Impl -> Algorithm), including
 # an interpolated string containing `'{'` char literal and non-interpolating
 # functions `id! "{"` and `Helper.s! "{"`, must pass.
@@ -78,29 +89,18 @@ else
 fi
 
 # 2. Direct reverse dependency: Spec -> Algorithm.
-case_dir=$(new_case spec_to_algorithm)
-cat > "$case_dir/PencilSpec/Spec/BadSpec.lean" <<'LEAN'
+reject_module spec_to_algorithm Spec/BadSpec.lean PencilSpec.Spec.BadSpec \
+  'transitive reverse layer dependency:' 'PencilSpec.Spec.BadSpec -> PencilSpec.Algorithm.ArrayLayout' <<'LEAN'
 import PencilSpec.Algorithm.ArrayLayout
 namespace PencilSpec.Spec.BadSpec
 end PencilSpec.Spec.BadSpec
 LEAN
-printf '\nimport PencilSpec.Spec.BadSpec\n' >> "$case_dir/PencilSpec.lean"
-expect_rejected spec_to_algorithm "$case_dir" 'transitive reverse layer dependency:' \
-  'PencilSpec.Spec.BadSpec -> PencilSpec.Algorithm.ArrayLayout'
 
 # 3. Direct reverse dependency: Algorithm -> Impl.
 case_dir=$(new_case algorithm_to_impl)
 mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/Stub.lean" <<'LEAN'
-import PencilSpec.Algorithm.ArrayLayout
-namespace PencilSpec.Impl.Stub
-end PencilSpec.Impl.Stub
-LEAN
-cat > "$case_dir/PencilSpec/Algorithm/BadAlgo.lean" <<'LEAN'
-import PencilSpec.Impl.Stub
-namespace PencilSpec.Algorithm.BadAlgo
-end PencilSpec.Algorithm.BadAlgo
-LEAN
+printf 'import PencilSpec.Algorithm.ArrayLayout\nnamespace PencilSpec.Impl.Stub\nend PencilSpec.Impl.Stub\n' > "$case_dir/PencilSpec/Impl/Stub.lean"
+printf 'import PencilSpec.Impl.Stub\nnamespace PencilSpec.Algorithm.BadAlgo\nend PencilSpec.Algorithm.BadAlgo\n' > "$case_dir/PencilSpec/Algorithm/BadAlgo.lean"
 printf '\nimport PencilSpec.Impl.Stub\nimport PencilSpec.Algorithm.BadAlgo\n' >> "$case_dir/PencilSpec.lean"
 expect_rejected algorithm_to_impl "$case_dir" 'transitive reverse layer dependency:' \
   'PencilSpec.Algorithm.BadAlgo -> PencilSpec.Impl.Stub'
@@ -108,265 +108,182 @@ expect_rejected algorithm_to_impl "$case_dir" 'transitive reverse layer dependen
 # 4. Transitive reverse dependency: Spec -> Algorithm -> Impl.
 case_dir=$(new_case via_intermediary)
 mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/Stub.lean" <<'LEAN'
-import PencilSpec.Algorithm.ArrayLayout
-namespace PencilSpec.Impl.Stub
-end PencilSpec.Impl.Stub
-LEAN
-cat > "$case_dir/PencilSpec/Algorithm/Bridge.lean" <<'LEAN'
-import PencilSpec.Impl.Stub
-namespace PencilSpec.Algorithm.Bridge
-end PencilSpec.Algorithm.Bridge
-LEAN
-cat > "$case_dir/PencilSpec/Spec/Bridge.lean" <<'LEAN'
-import PencilSpec.Algorithm.Bridge
-namespace PencilSpec.Spec.Bridge
-end PencilSpec.Spec.Bridge
-LEAN
+printf 'import PencilSpec.Algorithm.ArrayLayout\nnamespace PencilSpec.Impl.Stub\nend PencilSpec.Impl.Stub\n' > "$case_dir/PencilSpec/Impl/Stub.lean"
+printf 'import PencilSpec.Impl.Stub\nnamespace PencilSpec.Algorithm.Bridge\nend PencilSpec.Algorithm.Bridge\n' > "$case_dir/PencilSpec/Algorithm/Bridge.lean"
+printf 'import PencilSpec.Algorithm.Bridge\nnamespace PencilSpec.Spec.Bridge\nend PencilSpec.Spec.Bridge\n' > "$case_dir/PencilSpec/Spec/Bridge.lean"
 printf '\nimport PencilSpec.Spec.Bridge\n' >> "$case_dir/PencilSpec.lean"
 expect_rejected via_intermediary "$case_dir" 'transitive Spec-to-Impl dependency:' \
   'PencilSpec.Spec.Bridge -> PencilSpec.Algorithm.Bridge -> PencilSpec.Impl.Stub'
 
 # 5. Unimported orphan module.
-case_dir=$(new_case orphan)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/Orphan.lean" <<'LEAN'
+reject_module orphan Impl/Orphan.lean '' \
+  'PencilSpec/Impl/Orphan.lean is not imported by PencilSpec.lean' <<'LEAN'
 namespace PencilSpec.Impl.Orphan
 end PencilSpec.Impl.Orphan
 LEAN
-expect_rejected orphan "$case_dir" 'PencilSpec/Impl/Orphan.lean is not imported by PencilSpec.lean'
 
 # 6. Out-of-layer directory.
-case_dir=$(new_case out_of_layer)
-mkdir -p "$case_dir/PencilSpec/Outside"
-cat > "$case_dir/PencilSpec/Outside/Bad.lean" <<'LEAN'
+reject_module out_of_layer Outside/Bad.lean '' 'out-of-layer module path:' <<'LEAN'
 namespace PencilSpec.Outside.Bad
 end PencilSpec.Outside.Bad
 LEAN
-expect_rejected out_of_layer "$case_dir" 'out-of-layer module path:'
 
 # 7. Wrong namespace.
-case_dir=$(new_case wrong_namespace)
-cat > "$case_dir/PencilSpec/Spec/BadNs.lean" <<'LEAN'
+reject_module wrong_namespace Spec/BadNs.lean '' 'out-of-layer namespace:' <<'LEAN'
 namespace PencilSpec
 end PencilSpec
 LEAN
-expect_rejected wrong_namespace "$case_dir" 'out-of-layer namespace:'
 
 # 8. Namespace only inside a comment must not pass.
-case_dir=$(new_case comment_only_namespace)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/CommentNs.lean" <<'LEAN'
+reject_module comment_only_namespace Impl/CommentNs.lean PencilSpec.Impl.CommentNs \
+  'out-of-layer namespace:' <<'LEAN'
 /-
 namespace PencilSpec.Impl.CommentNs
 -/
 def Rogue.x : Nat := 0
 LEAN
-printf '\nimport PencilSpec.Impl.CommentNs\n' >> "$case_dir/PencilSpec.lean"
-expect_rejected comment_only_namespace "$case_dir" 'out-of-layer namespace:'
 
 # 9. Declaration outside module namespace after closing valid namespace must be rejected by CoreM.
-case_dir=$(new_case out_of_namespace_decl)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/EscapedDecl.lean" <<'LEAN'
+reject_module out_of_namespace_decl Impl/EscapedDecl.lean PencilSpec.Impl.EscapedDecl \
+  'declaration outside module namespace in PencilSpec.Impl.EscapedDecl:' 'Rogue.escaped' <<'LEAN'
 namespace PencilSpec.Impl.EscapedDecl
 end PencilSpec.Impl.EscapedDecl
 def Rogue.escaped : Nat := 0
 LEAN
-printf '\nimport PencilSpec.Impl.EscapedDecl\n' >> "$case_dir/PencilSpec.lean"
-expect_rejected out_of_namespace_decl "$case_dir" 'declaration outside module namespace in PencilSpec.Impl.EscapedDecl:' \
-  'Rogue.escaped'
 
 # 10. Anonymous `example : False := sorry` must be rejected.
-case_dir=$(new_case anonymous_example_sorry)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/AnonSorry.lean" <<'LEAN'
+reject_module anonymous_example_sorry Impl/AnonSorry.lean PencilSpec.Impl.AnonSorry \
+  "forbidden 'sorry' or 'admit'" <<'LEAN'
 namespace PencilSpec.Impl.AnonSorry
 example : False := sorry
 end PencilSpec.Impl.AnonSorry
 LEAN
-printf '\nimport PencilSpec.Impl.AnonSorry\n' >> "$case_dir/PencilSpec.lean"
-expect_rejected anonymous_example_sorry "$case_dir" "forbidden 'sorry' or 'admit'"
 
 # 11. Underscore-prefixed declaration outside module namespace (`Rogue._escaped`) must be rejected.
-case_dir=$(new_case underscore_outside_namespace)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/UnderscoreEscape.lean" <<'LEAN'
+reject_module underscore_outside_namespace Impl/UnderscoreEscape.lean PencilSpec.Impl.UnderscoreEscape \
+  'declaration outside module namespace in PencilSpec.Impl.UnderscoreEscape:' 'Rogue._escaped' <<'LEAN'
 namespace PencilSpec.Impl.UnderscoreEscape
 end PencilSpec.Impl.UnderscoreEscape
 def Rogue._escaped : Nat := 0
 LEAN
-printf '\nimport PencilSpec.Impl.UnderscoreEscape\n' >> "$case_dir/PencilSpec.lean"
-expect_rejected underscore_outside_namespace "$case_dir" \
-  'declaration outside module namespace in PencilSpec.Impl.UnderscoreEscape:' 'Rogue._escaped'
 
 # 12. Forged `.eq_def` under an imported namespace (`PencilSpec.Spec.Fft.injected.eq_def`) must be rejected.
-case_dir=$(new_case fake_imported_eq_def)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/FakeEqDef.lean" <<'LEAN'
+reject_module fake_imported_eq_def Impl/FakeEqDef.lean PencilSpec.Impl.FakeEqDef \
+  'declaration outside module namespace in PencilSpec.Impl.FakeEqDef:' 'PencilSpec.Spec.Fft.injected.eq_def' <<'LEAN'
 import PencilSpec.Spec.Fft
 namespace PencilSpec.Impl.FakeEqDef
 end PencilSpec.Impl.FakeEqDef
 def PencilSpec.Spec.Fft.injected.eq_def : Nat := 0
 LEAN
-printf '\nimport PencilSpec.Impl.FakeEqDef\n' >> "$case_dir/PencilSpec.lean"
-expect_rejected fake_imported_eq_def "$case_dir" \
-  'declaration outside module namespace in PencilSpec.Impl.FakeEqDef:' 'PencilSpec.Spec.Fft.injected.eq_def'
 
 # 13. Anonymous `sorry` inside an interpolated string `s!"..."` must be rejected.
-case_dir=$(new_case interpolated_sorry)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/InterpSorry.lean" <<'LEAN'
+reject_module interpolated_sorry Impl/InterpSorry.lean PencilSpec.Impl.InterpSorry \
+  "forbidden 'sorry' or 'admit'" <<'LEAN'
 namespace PencilSpec.Impl.InterpSorry
 example : String := s!"{(sorry : Nat)}"
 end PencilSpec.Impl.InterpSorry
 LEAN
-printf '\nimport PencilSpec.Impl.InterpSorry\n' >> "$case_dir/PencilSpec.lean"
-expect_rejected interpolated_sorry "$case_dir" "forbidden 'sorry' or 'admit'"
 
 # 14. Build-warning backtick-sorry check catches anonymous `example` even without audit_layers.py.
 case_dir=$(new_case build_warning_sorry)
 mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/WarnSorry.lean" <<'LEAN'
-namespace PencilSpec.Impl.WarnSorry
-example : False := sorry
-end PencilSpec.Impl.WarnSorry
-LEAN
+printf 'namespace PencilSpec.Impl.WarnSorry\nexample : False := sorry\nend PencilSpec.Impl.WarnSorry\n' > "$case_dir/PencilSpec/Impl/WarnSorry.lean"
 printf '\nimport PencilSpec.Impl.WarnSorry\n' >> "$case_dir/PencilSpec.lean"
 printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' > "$case_dir/audit_layers.py"
 expect_rejected build_warning_sorry "$case_dir" "Lean build reported declaration uses sorry"
 
 # 15. Space-separated `s! "..."` with `'}'` char literal hiding `sorry` must be rejected.
-case_dir=$(new_case spaced_interp_char_sorry)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/SpacedInterpSorry.lean" <<'LEAN'
+reject_module spaced_interp_char_sorry Impl/SpacedInterpSorry.lean PencilSpec.Impl.SpacedInterpSorry \
+  "forbidden 'sorry' or 'admit'" <<'LEAN'
 namespace PencilSpec.Impl.SpacedInterpSorry
 example : String := s! "{let _ := '}'; (sorry : Nat)}"
 end PencilSpec.Impl.SpacedInterpSorry
 LEAN
-printf '\nimport PencilSpec.Impl.SpacedInterpSorry\n' >> "$case_dir/PencilSpec.lean"
-expect_rejected spaced_interp_char_sorry "$case_dir" "forbidden 'sorry' or 'admit'"
 
 # 16. `#guard_msgs (drop warning)` attempting to silence warnings must be rejected.
-case_dir=$(new_case guard_msgs_forbidden)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/GuardMsgs.lean" <<'LEAN'
+reject_module guard_msgs_forbidden Impl/GuardMsgs.lean PencilSpec.Impl.GuardMsgs \
+  "forbidden '#guard_msgs'" <<'LEAN'
 namespace PencilSpec.Impl.GuardMsgs
 #guard_msgs (drop warning) in
 example : Nat := 0
 end PencilSpec.Impl.GuardMsgs
 LEAN
-printf '\nimport PencilSpec.Impl.GuardMsgs\n' >> "$case_dir/PencilSpec.lean"
-expect_rejected guard_msgs_forbidden "$case_dir" "forbidden '#guard_msgs'"
 
 # 17. Forged non-numeric `eq_forged` under an existing imported declaration must be rejected.
-case_dir=$(new_case forged_eq_suffix)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/ForgedEq.lean" <<'LEAN'
+reject_module forged_eq_suffix Impl/ForgedEq.lean PencilSpec.Impl.ForgedEq \
+  'declaration outside module namespace in PencilSpec.Impl.ForgedEq:' 'PencilSpec.Spec.Fft.dft.eq_forged' <<'LEAN'
 import PencilSpec.Spec.Fft
 namespace PencilSpec.Impl.ForgedEq
 end PencilSpec.Impl.ForgedEq
 theorem PencilSpec.Spec.Fft.dft.eq_forged : True := trivial
 LEAN
-printf '\nimport PencilSpec.Impl.ForgedEq\n' >> "$case_dir/PencilSpec.lean"
-expect_rejected forged_eq_suffix "$case_dir" \
-  'declaration outside module namespace in PencilSpec.Impl.ForgedEq:' 'PencilSpec.Spec.Fft.dft.eq_forged'
 
 # 18. Handwritten `else_eq` under an existing imported declaration (not under `_sparseCasesOn_<n>`) must be rejected.
-case_dir=$(new_case forged_else_eq)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/ForgedElseEq.lean" <<'LEAN'
+reject_module forged_else_eq Impl/ForgedElseEq.lean PencilSpec.Impl.ForgedElseEq \
+  'declaration outside module namespace in PencilSpec.Impl.ForgedElseEq:' 'PencilSpec.Spec.Fft.dft.else_eq' <<'LEAN'
 import PencilSpec.Spec.Fft
 namespace PencilSpec.Impl.ForgedElseEq
 end PencilSpec.Impl.ForgedElseEq
 theorem PencilSpec.Spec.Fft.dft.else_eq : 0 = 0 := rfl
 LEAN
-printf '\nimport PencilSpec.Impl.ForgedElseEq\n' >> "$case_dir/PencilSpec.lean"
-expect_rejected forged_else_eq "$case_dir" \
-  'declaration outside module namespace in PencilSpec.Impl.ForgedElseEq:' 'PencilSpec.Spec.Fft.dft.else_eq'
 
 # 19. Handwritten `congr_eq_<digits>` and `_sparseCasesOn_<digits>.else_eq` have source ranges and must be rejected.
-case_dir=$(new_case forged_congr_eq_with_range)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/ForgedCongrEq.lean" <<'LEAN'
+reject_module forged_congr_eq_with_range Impl/ForgedCongrEq.lean PencilSpec.Impl.ForgedCongrEq \
+  'declaration outside module namespace in PencilSpec.Impl.ForgedCongrEq:' 'PencilSpec.Spec.Fft.dft.congr_eq_987654' <<'LEAN'
 import PencilSpec.Spec.Fft
 namespace PencilSpec.Impl.ForgedCongrEq
 end PencilSpec.Impl.ForgedCongrEq
 theorem PencilSpec.Spec.Fft.dft.congr_eq_987654 : 0 = 0 := rfl
 LEAN
-printf '\nimport PencilSpec.Impl.ForgedCongrEq\n' >> "$case_dir/PencilSpec.lean"
-expect_rejected forged_congr_eq_with_range "$case_dir" \
-  'declaration outside module namespace in PencilSpec.Impl.ForgedCongrEq:' 'PencilSpec.Spec.Fft.dft.congr_eq_987654'
 
-case_dir=$(new_case forged_sparse_else_eq_with_range)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/ForgedSparseElseEq.lean" <<'LEAN'
+reject_module forged_sparse_else_eq_with_range Impl/ForgedSparseElseEq.lean PencilSpec.Impl.ForgedSparseElseEq \
+  'declaration outside module namespace in PencilSpec.Impl.ForgedSparseElseEq:' 'PencilSpec.Spec.Fft.dft._sparseCasesOn_999.else_eq' <<'LEAN'
 import PencilSpec.Spec.Fft
 namespace PencilSpec.Impl.ForgedSparseElseEq
 end PencilSpec.Impl.ForgedSparseElseEq
 theorem PencilSpec.Spec.Fft.dft._sparseCasesOn_999.else_eq : 0 = 0 := rfl
 LEAN
-printf '\nimport PencilSpec.Impl.ForgedSparseElseEq\n' >> "$case_dir/PencilSpec.lean"
-expect_rejected forged_sparse_else_eq_with_range "$case_dir" \
-  'declaration outside module namespace in PencilSpec.Impl.ForgedSparseElseEq:' 'PencilSpec.Spec.Fft.dft._sparseCasesOn_999.else_eq'
 
 # 20. Comment between `s!` and `"` hiding `sorry` must be rejected by audit_layers.py.
-case_dir=$(new_case comment_between_s_bang_and_quote)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/CommentSBang.lean" <<'LEAN'
+reject_module comment_between_s_bang_and_quote Impl/CommentSBang.lean PencilSpec.Impl.CommentSBang \
+  "forbidden 'sorry' or 'admit'" <<'LEAN'
 namespace PencilSpec.Impl.CommentSBang
 example : String := s! /- comment -/ "{(sorry : Nat)}"
 end PencilSpec.Impl.CommentSBang
 LEAN
-printf '\nimport PencilSpec.Impl.CommentSBang\n' >> "$case_dir/PencilSpec.lean"
-expect_rejected comment_between_s_bang_and_quote "$case_dir" "forbidden 'sorry' or 'admit'"
 
 # 21. Metaprogramming `run_cmd` / `addDecl` attempting to inject a sourceless declaration must be rejected.
-case_dir=$(new_case metaprogramming_add_decl)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/MetaInject.lean" <<'LEAN'
+reject_module metaprogramming_add_decl Impl/MetaInject.lean PencilSpec.Impl.MetaInject \
+  "forbidden metaprogramming declaration hook" <<'LEAN'
 import Lean
 namespace PencilSpec.Impl.MetaInject
 run_cmd Lean.Elab.Command.liftCoreM (pure ())
 end PencilSpec.Impl.MetaInject
 LEAN
-printf '\nimport PencilSpec.Impl.MetaInject\n' >> "$case_dir/PencilSpec.lean"
-expect_rejected metaprogramming_add_decl "$case_dir" "forbidden metaprogramming declaration hook"
 
 # 22. Root-level non-Discriminant instance in `Impl/` must be rejected.
-case_dir=$(new_case forged_root_instance_impl)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/ForgedInst.lean" <<'LEAN'
+reject_module forged_root_instance_impl Impl/ForgedInst.lean PencilSpec.Impl.ForgedInst \
+  'declaration outside module namespace in PencilSpec.Impl.ForgedInst:' <<'LEAN'
 namespace PencilSpec.Impl.ForgedInst
 inductive Tag where | a
 end PencilSpec.Impl.ForgedInst
 instance : Inhabited PencilSpec.Impl.ForgedInst.Tag := ⟨.a⟩
 LEAN
-printf '\nimport PencilSpec.Impl.ForgedInst\n' >> "$case_dir/PencilSpec.lean"
-expect_rejected forged_root_instance_impl "$case_dir" \
-  'declaration outside module namespace in PencilSpec.Impl.ForgedInst:'
 
 # 23. Root-level `Aeneas.Std.Discriminant` instance in `Algorithm/` must be rejected.
-case_dir=$(new_case forged_discriminant_in_algorithm)
-cat > "$case_dir/PencilSpec/Algorithm/ForgedDiscr.lean" <<'LEAN'
+reject_module forged_discriminant_in_algorithm Algorithm/ForgedDiscr.lean PencilSpec.Algorithm.ForgedDiscr \
+  'declaration outside module namespace in PencilSpec.Algorithm.ForgedDiscr:' <<'LEAN'
 import Aeneas
 namespace PencilSpec.Algorithm.ForgedDiscr
 @[discriminant isize]
 inductive Tag where | a
 end PencilSpec.Algorithm.ForgedDiscr
 LEAN
-printf '\nimport PencilSpec.Algorithm.ForgedDiscr\n' >> "$case_dir/PencilSpec.lean"
-expect_rejected forged_discriminant_in_algorithm "$case_dir" \
-  'declaration outside module namespace in PencilSpec.Algorithm.ForgedDiscr:'
 
 # 24. Root-level `Aeneas.Std.Discriminant` instance in `Impl/` targeting another module's type must be rejected.
 case_dir=$(new_case forged_discriminant_other_module)
 mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/OtherEnum.lean" <<'LEAN'
-namespace PencilSpec.Impl.OtherEnum
-inductive Tag where | a
-end PencilSpec.Impl.OtherEnum
-LEAN
+printf 'namespace PencilSpec.Impl.OtherEnum\ninductive Tag where | a\nend PencilSpec.Impl.OtherEnum\n' > "$case_dir/PencilSpec/Impl/OtherEnum.lean"
 cat > "$case_dir/PencilSpec/Impl/ForgedOtherDiscr.lean" <<'LEAN'
 import Aeneas
 import PencilSpec.Impl.OtherEnum
@@ -380,9 +297,8 @@ expect_rejected forged_discriminant_other_module "$case_dir" \
   'declaration outside module namespace in PencilSpec.Impl.ForgedOtherDiscr:' 'instForgedOtherDiscr'
 
 # 25. Handwritten root `Aeneas.Std.Discriminant` instance for a LOCAL enum in `Impl/` must be rejected.
-case_dir=$(new_case forged_handwritten_local_discriminant)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/HandwrittenLocalDiscr.lean" <<'LEAN'
+reject_module forged_handwritten_local_discriminant Impl/HandwrittenLocalDiscr.lean PencilSpec.Impl.HandwrittenLocalDiscr \
+  'declaration outside module namespace in PencilSpec.Impl.HandwrittenLocalDiscr:' 'instHandwrittenLocalDiscr' <<'LEAN'
 import Aeneas
 namespace PencilSpec.Impl.HandwrittenLocalDiscr
 inductive Tag where | a
@@ -390,18 +306,11 @@ end PencilSpec.Impl.HandwrittenLocalDiscr
 instance instHandwrittenLocalDiscr : Aeneas.Std.Discriminant PencilSpec.Impl.HandwrittenLocalDiscr.Tag Aeneas.Std.Isize where
   read_discriminant _ := 0#isize
 LEAN
-printf '\nimport PencilSpec.Impl.HandwrittenLocalDiscr\n' >> "$case_dir/PencilSpec.lean"
-expect_rejected forged_handwritten_local_discriminant "$case_dir" \
-  'declaration outside module namespace in PencilSpec.Impl.HandwrittenLocalDiscr:' 'instHandwrittenLocalDiscr'
 
 # 26. Root `Aeneas.Std.Discriminant` instance in `Impl/Parent.lean` targeting a child module's enum must be rejected.
 case_dir=$(new_case forged_discriminant_child_module)
 mkdir -p "$case_dir/PencilSpec/Impl/DiscrParent"
-cat > "$case_dir/PencilSpec/Impl/DiscrParent/Child.lean" <<'LEAN'
-namespace PencilSpec.Impl.DiscrParent.Child
-inductive Tag where | a
-end PencilSpec.Impl.DiscrParent.Child
-LEAN
+printf 'namespace PencilSpec.Impl.DiscrParent.Child\ninductive Tag where | a\nend PencilSpec.Impl.DiscrParent.Child\n' > "$case_dir/PencilSpec/Impl/DiscrParent/Child.lean"
 cat > "$case_dir/PencilSpec/Impl/DiscrParent.lean" <<'LEAN'
 import Aeneas
 import PencilSpec.Impl.DiscrParent.Child
@@ -564,9 +473,8 @@ bad_registry registry_duplicate_lean_module "scalar_kernel\\t$rust\\nscalar__ker
 
 # 28. Command macro in a non-extracted `Impl/` module emitting a local enum and
 # a `Discriminant` instance under `PencilSpec.Spec.Fft` with identical ranges must be rejected.
-case_dir=$(new_case forged_macro_discriminant_in_impl)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/MacroForgedDiscr.lean" <<'LEAN'
+reject_module forged_macro_discriminant_in_impl Impl/MacroForgedDiscr.lean PencilSpec.Impl.MacroForgedDiscr \
+  'declaration outside module namespace in PencilSpec.Impl.MacroForgedDiscr:' 'PencilSpec.Spec.Fft.forgedDiscrInst' <<'LEAN'
 import Aeneas
 import PencilSpec.Spec.Fft
 namespace PencilSpec.Impl.MacroForgedDiscr
@@ -578,25 +486,18 @@ local macro "emit_forged_discr" t:ident i:ident : command => `(
 )
 emit_forged_discr PencilSpec.Impl.MacroForgedDiscr.LocalTag PencilSpec.Spec.Fft.forgedDiscrInst
 LEAN
-printf '\nimport PencilSpec.Impl.MacroForgedDiscr\n' >> "$case_dir/PencilSpec.lean"
-expect_rejected forged_macro_discriminant_in_impl "$case_dir" \
-  'declaration outside module namespace in PencilSpec.Impl.MacroForgedDiscr:' 'PencilSpec.Spec.Fft.forgedDiscrInst'
 
 # 29. An inherited AENEAS_EXTRACTED_MODULES naming an unregistered module must
 # not extend the discriminant exception; Step A overwrites it from the registry.
-case_dir=$(new_case forged_extracted_modules_env)
-mkdir -p "$case_dir/PencilSpec/Impl"
-cat > "$case_dir/PencilSpec/Impl/ForgedEnv.lean" <<'LEAN'
+export AENEAS_EXTRACTED_MODULES=$'PencilSpec.Impl.ScalarKernel\nPencilSpec.Impl.ForgedEnv'
+reject_module forged_extracted_modules_env Impl/ForgedEnv.lean PencilSpec.Impl.ForgedEnv \
+  'declaration outside module namespace in PencilSpec.Impl.ForgedEnv:' <<'LEAN'
 import Aeneas
 namespace PencilSpec.Impl.ForgedEnv
 @[discriminant isize]
 inductive Tag where | a
 end PencilSpec.Impl.ForgedEnv
 LEAN
-printf '\nimport PencilSpec.Impl.ForgedEnv\n' >> "$case_dir/PencilSpec.lean"
-export AENEAS_EXTRACTED_MODULES=$'PencilSpec.Impl.ScalarKernel\nPencilSpec.Impl.ForgedEnv'
-expect_rejected forged_extracted_modules_env "$case_dir" \
-  'declaration outside module namespace in PencilSpec.Impl.ForgedEnv:'
 unset AENEAS_EXTRACTED_MODULES
 
 # 30. A registered Aeneas module that PencilSpec.lean does not import must be rejected.

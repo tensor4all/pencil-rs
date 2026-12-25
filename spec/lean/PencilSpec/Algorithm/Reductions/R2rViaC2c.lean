@@ -455,32 +455,28 @@ theorem writtenIndices_nodup_and_in_bounds (kind : R2rKind) (n : ℕ) (hn : kind
       (by intro p hp; simp only [List.mem_map, List.mem_range] at hp; omega)
       (by intro p hp; simp only [List.mem_map, List.mem_range] at hp; omega)
     simp only [writtenIndices, embeddingLen]
-    refine ⟨?_, ?_⟩
-    · rw [List.nodup_cons, List.nodup_cons]
-      refine ⟨?_, ?_, hps.1⟩
-      · simp only [List.mem_cons, List.mem_flatMap, List.mem_map, List.mem_range, not_or]
-        refine ⟨by omega, ?_⟩
-        rintro ⟨p, ⟨j, hj, rfl⟩, hq⟩
-        simp only [List.not_mem_nil, or_false] at hq
-        omega
-      · simp only [List.mem_flatMap, List.mem_map, List.mem_range]
-        rintro ⟨p, ⟨j, hj, rfl⟩, hq⟩
-        simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
-        omega
-    · intro q hq
+    refine ⟨?_, fun q hq => by
       simp only [List.mem_cons] at hq
       rcases hq with rfl | rfl | hq
       · omega
       · omega
-      · exact hps.2 q hq
-  | dctII | dctIV | dstII | dstIV =>
+      · exact hps.2 q hq⟩
+    rw [List.nodup_cons, List.nodup_cons]
+    refine ⟨?_, ?_, hps.1⟩
+    · simp only [List.mem_cons, List.mem_flatMap, List.mem_map, List.mem_range, not_or]
+      refine ⟨by omega, fun ⟨p, ⟨j, hj, hp⟩, hq⟩ => by
+        simp only [List.not_mem_nil, or_false] at hq; omega⟩
+    · simp only [List.mem_flatMap, List.mem_map, List.mem_range]
+      rintro ⟨p, ⟨j, hj, rfl⟩, hq⟩
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hq; omega
+  | dctII | dctIV | dstI | dstII | dstIV =>
     have hn1 : 1 ≤ n := hn
     simp only [writtenIndices, embeddingLen]
     exact pairs_nodup_and_lt
       (List.Nodup.map (fun _ _ h => by omega) List.nodup_range)
       (by intro p hp; simp only [List.mem_map, List.mem_range] at hp; omega)
       (by intro p hp; simp only [List.mem_map, List.mem_range] at hp; omega)
-  | dctIII =>
+  | dctIII | dstIII =>
     have hn1 : 1 ≤ n := hn
     have hps := pairs_nodup_and_lt (L := 4 * n)
       (ps := (List.range (n - 1)).map (· + 1))
@@ -488,45 +484,16 @@ theorem writtenIndices_nodup_and_in_bounds (kind : R2rKind) (n : ℕ) (hn : kind
       (by intro p hp; simp only [List.mem_map, List.mem_range] at hp; omega)
       (by intro p hp; simp only [List.mem_map, List.mem_range] at hp; omega)
     simp only [writtenIndices, embeddingLen]
-    refine ⟨?_, ?_⟩
-    · rw [List.nodup_cons]
-      refine ⟨?_, hps.1⟩
-      simp only [List.mem_flatMap, List.mem_map, List.mem_range]
-      rintro ⟨p, ⟨j, hj, rfl⟩, hq⟩
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
-      omega
-    · intro q hq
+    refine ⟨?_, fun q hq => by
       simp only [List.mem_cons] at hq
       rcases hq with rfl | hq
       · omega
-      · exact hps.2 q hq
-  | dstI =>
-    have hn1 : 1 ≤ n := hn
-    simp only [writtenIndices, embeddingLen]
-    exact pairs_nodup_and_lt
-      (List.Nodup.map (fun _ _ h => by omega) List.nodup_range)
-      (by intro p hp; simp only [List.mem_map, List.mem_range] at hp; omega)
-      (by intro p hp; simp only [List.mem_map, List.mem_range] at hp; omega)
-  | dstIII =>
-    have hn1 : 1 ≤ n := hn
-    have hps := pairs_nodup_and_lt (L := 4 * n)
-      (ps := (List.range (n - 1)).map (· + 1))
-      (List.Nodup.map (fun _ _ h => by omega) List.nodup_range)
-      (by intro p hp; simp only [List.mem_map, List.mem_range] at hp; omega)
-      (by intro p hp; simp only [List.mem_map, List.mem_range] at hp; omega)
-    simp only [writtenIndices, embeddingLen]
-    refine ⟨?_, ?_⟩
-    · rw [List.nodup_cons]
-      refine ⟨?_, hps.1⟩
-      simp only [List.mem_flatMap, List.mem_map, List.mem_range]
-      rintro ⟨p, ⟨j, hj, rfl⟩, hq⟩
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
-      omega
-    · intro q hq
-      simp only [List.mem_cons] at hq
-      rcases hq with rfl | hq
-      · omega
-      · exact hps.2 q hq
+      · exact hps.2 q hq⟩
+    rw [List.nodup_cons]
+    refine ⟨?_, hps.1⟩
+    simp only [List.mem_flatMap, List.mem_map, List.mem_range]
+    rintro ⟨p, ⟨j, hj, rfl⟩, hq⟩
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hq; omega
 
 /-- Every output bin read by `r2rViaC2c` is strictly within `0 ..< embeddingLen kind n`. -/
 theorem outputBin_lt_embeddingLen (kind : R2rKind) (n k : ℕ)

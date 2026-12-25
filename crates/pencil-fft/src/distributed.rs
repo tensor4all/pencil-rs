@@ -482,56 +482,41 @@ fn build_transitions<const N: usize, const M: usize>(
     for (index, &is_distributed) in distributed.iter().enumerate() {
         let source = Arc::clone(&pencils[index]);
         let destination = Arc::clone(&pencils[index + 1]);
-        let is_real = index < real_transition_count;
+        let (send_slot, receive_slot) = if index < real_transition_count {
+            (
+                &mut real_transpose_send_len,
+                &mut real_transpose_receive_len,
+            )
+        } else {
+            (&mut transpose_send_len, &mut transpose_receive_len)
+        };
         if is_distributed {
-            let forward = agree_result(
+            let (forward, fwd_req) = build_one_distributed(
                 communicator,
-                build_distributed_transition(Arc::clone(&source), Arc::clone(&destination), method),
+                Arc::clone(&source),
+                Arc::clone(&destination),
+                extra_shape,
+                method,
             )?;
-            let forward_requirements = agree_result(
-                communicator,
-                transition_workspace_requirements(&forward, extra_shape),
-            )?;
-            let backward = agree_result(
-                communicator,
-                build_distributed_transition(Arc::clone(&destination), Arc::clone(&source), method),
-            )?;
-            let backward_requirements = agree_result(
-                communicator,
-                transition_workspace_requirements(&backward, extra_shape),
-            )?;
-            let send_len = forward_requirements
-                .send_len
-                .max(backward_requirements.send_len);
-            let receive_len = forward_requirements
-                .receive_len
-                .max(backward_requirements.receive_len);
-            if is_real {
-                real_transpose_send_len = real_transpose_send_len.max(send_len);
-                real_transpose_receive_len = real_transpose_receive_len.max(receive_len);
-            } else {
-                transpose_send_len = transpose_send_len.max(send_len);
-                transpose_receive_len = transpose_receive_len.max(receive_len);
-            }
+            let (backward, bwd_req) =
+                build_one_distributed(communicator, destination, source, extra_shape, method)?;
+            *send_slot = (*send_slot).max(fwd_req.send_len.max(bwd_req.send_len));
+            *receive_slot = (*receive_slot).max(fwd_req.receive_len.max(bwd_req.receive_len));
             transitions.push(StageTransition { forward, backward });
         } else if source.same_layout(destination.as_ref()) {
             transitions.push(StageTransition {
                 forward: Transition::Identity,
                 backward: Transition::Identity,
             });
-            continue;
         } else {
             let local = (|| {
                 let forward =
                     LocalTransposePlan::new(Arc::clone(&source), Arc::clone(&destination))?;
                 let backward =
                     LocalTransposePlan::new(Arc::clone(&destination), Arc::clone(&source))?;
-                let forward_send_len = source
+                let send_len = source
                     .local_len()
-                    .checked_mul(extra_count)
-                    .ok_or(FftError::PreparationFailed)?;
-                let backward_send_len = destination
-                    .local_len()
+                    .max(destination.local_len())
                     .checked_mul(extra_count)
                     .ok_or(FftError::PreparationFailed)?;
                 Ok::<_, FftError>((
@@ -539,15 +524,11 @@ fn build_transitions<const N: usize, const M: usize>(
                         forward: Transition::Local(forward),
                         backward: Transition::Local(backward),
                     },
-                    forward_send_len.max(backward_send_len),
+                    send_len,
                 ))
             })();
             let (transition, send_len) = agree_result(communicator, local)?;
-            if is_real {
-                real_transpose_send_len = real_transpose_send_len.max(send_len);
-            } else {
-                transpose_send_len = transpose_send_len.max(send_len);
-            }
+            *send_slot = (*send_slot).max(send_len);
             transitions.push(transition);
         }
     }
@@ -561,51 +542,34 @@ fn build_transitions<const N: usize, const M: usize>(
     ))
 }
 
-fn build_distributed_transition<const N: usize, const M: usize>(
+fn build_one_distributed<const N: usize, const M: usize>(
+    communicator: &mpi::topology::CartesianCommunicator,
     source: Arc<Pencil<N, M>>,
     destination: Arc<Pencil<N, M>>,
-    method: TransposeMethod,
-) -> Result<Transition<N, M>, FftError> {
-    match method {
-        TransposeMethod::AllToAllv => AllToAllvTransposePlan::new(source, destination)
-            .map(Transition::AllToAllv)
-            .map_err(FftError::Transpose),
-        TransposeMethod::PointToPoint => PointToPointTransposePlan::new(source, destination)
-            .map(Transition::PointToPoint)
-            .map_err(FftError::Transpose),
-    }
-}
-
-fn transition_workspace_requirements<const N: usize, const M: usize>(
-    transition: &Transition<N, M>,
     extra_shape: &ExtraShape,
-) -> Result<TransposeWorkspaceRequirements, FftError> {
-    match transition {
-        Transition::Identity => Ok(TransposeWorkspaceRequirements {
-            send_len: 0,
-            receive_len: 0,
-        }),
-        Transition::AllToAllv(plan) => plan
-            .workspace_requirements(extra_shape)
-            .map_err(FftError::Transpose),
-        Transition::PointToPoint(plan) => plan
-            .workspace_requirements(extra_shape)
-            .map_err(FftError::Transpose),
-        Transition::Local(_) => Err(FftError::PreparationFailed),
-    }
-}
-
-fn record_fft_timing<const N: usize>(
-    report: Option<&mut TransformTiming<N>>,
-    index: usize,
-    started: Instant,
-) {
-    if let Some(timing) = report {
-        let stage = &mut timing.stages[index];
-        stage.fft = started.elapsed();
-        stage.fft_calls += 1;
-        stage.total = stage.fft + stage.transpose;
-    }
+    method: TransposeMethod,
+) -> Result<(Transition<N, M>, TransposeWorkspaceRequirements), FftError> {
+    let plan = agree_result(
+        communicator,
+        match method {
+            TransposeMethod::AllToAllv => AllToAllvTransposePlan::new(source, destination)
+                .map(Transition::AllToAllv)
+                .map_err(FftError::Transpose),
+            TransposeMethod::PointToPoint => PointToPointTransposePlan::new(source, destination)
+                .map(Transition::PointToPoint)
+                .map_err(FftError::Transpose),
+        },
+    )?;
+    let requirements = agree_result(
+        communicator,
+        match &plan {
+            Transition::AllToAllv(p) => p.workspace_requirements(extra_shape),
+            Transition::PointToPoint(p) => p.workspace_requirements(extra_shape),
+            Transition::Identity | Transition::Local(_) => unreachable!("distributed transition"),
+        }
+        .map_err(FftError::Transpose),
+    )?;
+    Ok((plan, requirements))
 }
 
 enum TransitionTarget<'a, T, const N: usize, const M: usize> {
@@ -643,50 +607,36 @@ fn execute_transition_timed<T: Equivalence + Copy + Clone, const N: usize, const
                 .expect("local transition was preflighted");
             Ok(None)
         }
-        (Transition::AllToAllv(plan), TransitionTarget::InPlace(intermediate)) => {
-            if timed {
-                plan.execute_in_place_with_timing(intermediate, workspace)
-                    .map(Some)
-                    .map_err(FftError::Transpose)
-            } else {
-                plan.execute_in_place(intermediate, workspace)
-                    .map(|_| None)
-                    .map_err(FftError::Transpose)
+        (Transition::AllToAllv(plan), target) => match (target, timed) {
+            (TransitionTarget::InPlace(i), true) => {
+                plan.execute_in_place_with_timing(i, workspace).map(Some)
+            }
+            (TransitionTarget::InPlace(i), false) => {
+                plan.execute_in_place(i, workspace).map(|_| None)
+            }
+            (TransitionTarget::Views(s, d), true) => {
+                plan.execute_views_with_timing(s, d, workspace).map(Some)
+            }
+            (TransitionTarget::Views(s, d), false) => {
+                plan.execute_views(s, d, workspace).map(|_| None)
             }
         }
-        (Transition::AllToAllv(plan), TransitionTarget::Views(source, destination)) => {
-            if timed {
-                plan.execute_views_with_timing(source, destination, workspace)
-                    .map(Some)
-                    .map_err(FftError::Transpose)
-            } else {
-                plan.execute_views(source, destination, workspace)
-                    .map(|_| None)
-                    .map_err(FftError::Transpose)
+        .map_err(FftError::Transpose),
+        (Transition::PointToPoint(plan), target) => match (target, timed) {
+            (TransitionTarget::InPlace(i), true) => {
+                plan.execute_in_place_with_timing(i, workspace).map(Some)
+            }
+            (TransitionTarget::InPlace(i), false) => {
+                plan.execute_in_place(i, workspace).map(|_| None)
+            }
+            (TransitionTarget::Views(s, d), true) => {
+                plan.execute_views_with_timing(s, d, workspace).map(Some)
+            }
+            (TransitionTarget::Views(s, d), false) => {
+                plan.execute_views(s, d, workspace).map(|_| None)
             }
         }
-        (Transition::PointToPoint(plan), TransitionTarget::InPlace(intermediate)) => {
-            if timed {
-                plan.execute_in_place_with_timing(intermediate, workspace)
-                    .map(Some)
-                    .map_err(FftError::Transpose)
-            } else {
-                plan.execute_in_place(intermediate, workspace)
-                    .map(|_| None)
-                    .map_err(FftError::Transpose)
-            }
-        }
-        (Transition::PointToPoint(plan), TransitionTarget::Views(source, destination)) => {
-            if timed {
-                plan.execute_views_with_timing(source, destination, workspace)
-                    .map(Some)
-                    .map_err(FftError::Transpose)
-            } else {
-                plan.execute_views(source, destination, workspace)
-                    .map(|_| None)
-                    .map_err(FftError::Transpose)
-            }
-        }
+        .map_err(FftError::Transpose),
     };
     if let (Some(timing), Ok(Some(phases))) = (report.as_deref_mut(), result.as_ref()) {
         timing.stages[stage_index].communication.pack += phases.pack;
@@ -872,54 +822,18 @@ fn collective_descriptor<C: CommunicatorCollectives>(
     descriptor: Option<Vec<u64>>,
     expected_len: Option<usize>,
 ) -> Result<Vec<u64>, FftError> {
-    let descriptor_ref = descriptor.as_deref();
-    collective_descriptor_ref(comm, descriptor_ref, expected_len)?;
-    descriptor.ok_or(FftError::PreparationFailed)
-}
-
-fn collective_descriptor_ref<C: CommunicatorCollectives>(
-    comm: &C,
-    descriptor: Option<&[u64]>,
-    expected_len: Option<usize>,
-) -> Result<(), FftError> {
-    let mut minimum = None;
-    let mut maximum = None;
-    let ready = match (descriptor, expected_len) {
-        (Some(descriptor), Some(expected_len)) if descriptor.len() == expected_len => {
-            if Count::try_from(expected_len).is_err() {
-                false
-            } else {
-                let mut local_minimum = Vec::new();
-                let mut local_maximum = Vec::new();
-                let allocated = local_minimum.try_reserve_exact(expected_len).is_ok()
-                    && local_maximum.try_reserve_exact(expected_len).is_ok();
-                if allocated {
-                    local_minimum.extend(std::iter::repeat_n(0u64, expected_len));
-                    local_maximum.extend(std::iter::repeat_n(0u64, expected_len));
-                    minimum = Some(local_minimum);
-                    maximum = Some(local_maximum);
-                }
-                allocated
-            }
-        }
-        _ => false,
-    };
+    let ready = matches!(
+        (descriptor.as_deref(), expected_len),
+        (Some(words), Some(len)) if words.len() == len && Count::try_from(len).is_ok()
+    );
     if !collective_valid(comm, ready) {
         return Err(FftError::PreparationFailed);
     }
     let descriptor = descriptor.expect("collective descriptor readiness succeeded");
-    let minimum = minimum
-        .as_mut()
-        .expect("collective descriptor minimum was allocated");
-    let maximum = maximum
-        .as_mut()
-        .expect("collective descriptor maximum was allocated");
-    comm.all_reduce_into(descriptor, minimum.as_mut_slice(), SystemOperation::min());
-    comm.all_reduce_into(descriptor, maximum.as_mut_slice(), SystemOperation::max());
-    if minimum != maximum {
+    if !agree_descriptor_chunks(comm, &descriptor) {
         return Err(FftError::CollectiveDescriptorMismatch);
     }
-    Ok(())
+    Ok(descriptor)
 }
 
 fn initialized_vec<T: Clone>(length: usize, value: T) -> Result<Vec<T>, FftError> {

@@ -735,99 +735,60 @@ theorem pencilNew_post_checks_infallible (usizeMax countMax N M : Nat)
         Finset.univ.prod (fun axis : Fin N => globalFn axis) ∧
       Finset.univ.prod (fun axis : Fin N => globalFn axis) ≤ usizeMax := by
   classical
-  have hRankBad : ¬ (M = 0 ∨ N < M) := by
-    by_contra hbad
-    simp [validatePencilNew, hbad] at hPencilOk
+  have hRankBad : ¬ (M = 0 ∨ N < M) := fun hbad => by simp [validatePencilNew, hbad] at hPencilOk
   have hFirstZero : firstZeroAxis globalShape = none := by
     cases hzero : firstZeroAxis globalShape with
     | none => rfl
     | some axis => simp [validatePencilNew, hRankBad, hzero] at hPencilOk
   have hGlobalFits : globalShape.prod ≤ usizeMax := by
     by_contra hlarge
-    have hsize : usizeMax < globalShape.prod := Nat.lt_of_not_ge hlarge
-    simp [validatePencilNew, hRankBad, hFirstZero, hsize] at hPencilOk
+    simp [validatePencilNew, hRankBad, hFirstZero, Nat.lt_of_not_ge hlarge] at hPencilOk
   have hSizeFalse : ¬ usizeMax < globalShape.prod := Nat.not_lt.mpr hGlobalFits
-  have hDecomposition : ∃ decomposition,
+  obtain ⟨decomposition, hDecomposition⟩ : ∃ decomposition,
       validateDecomposition N M decompAxes hDecompLen = .ok decomposition := by
-    cases hdecomposition : validateDecomposition N M decompAxes hDecompLen with
-    | error error => simp [validatePencilNew, hRankBad, hFirstZero, hSizeFalse,
-        hdecomposition] at hPencilOk
-    | ok decomposition => exact ⟨decomposition, rfl⟩
-  obtain ⟨decomposition, hDecomposition⟩ := hDecomposition
-  have hValidCoords : ∀ t : Fin M,
-      coordinates[t.val]'(by rw [hCoordinates]; exact t.isLt) <
-          processGrid[t.val]'(by rw [hGrid]; exact t.isLt) ∧
-        coordinates[t.val]'(by rw [hCoordinates]; exact t.isLt) ≤ countMax := by
-    intro t
+    cases h : validateDecomposition N M decompAxes hDecompLen with
+    | error _ => simp [validatePencilNew, hRankBad, hFirstZero, hSizeFalse, h] at hPencilOk
+    | ok d => exact ⟨d, rfl⟩
+  have hPairs := list_pairs_of_fin processGrid coordinates hGrid hCoordinates countMax fun t => by
     have h := hTopology t t.isLt
-    have hcoordinate :
-        coordinates[t.val]'(by rw [hCoordinates]; exact t.isLt) <
-          processGrid[t.val]'(by rw [hGrid]; exact t.isLt) := by
-      simpa using h.2.1
-    have hgrid : processGrid[t.val]'(by rw [hGrid]; exact t.isLt) ≤ countMax := by
-      simpa using h.2.2
-    exact ⟨hcoordinate, Nat.le_of_lt (lt_of_lt_of_le hcoordinate hgrid)⟩
-  have hPairs := list_pairs_of_fin processGrid coordinates hGrid hCoordinates countMax hValidCoords
-  have hGridCoordsLen : processGrid.length = coordinates.length := hGrid.trans hCoordinates.symm
+    exact ⟨by simpa using h.2.1, Nat.le_of_lt (lt_of_lt_of_le (by simpa using h.2.1) (by simpa using h.2.2))⟩
   have hCoordsValid : validateRankCoords countMax processGrid coordinates
       (hCoordinates.trans hGrid.symm) = none := by
     unfold validateRankCoords
-    rw [ite_eq_left hGridCoordsLen]
+    rw [ite_eq_left (hGrid.trans hCoordinates.symm)]
     exact validateRankCoordsAux_none_of_pairs countMax 0 hPairs
   let globalFn : Fin N → Nat := listAsFinFunction globalShape hGlobalShapeLen
   let ranges : Fin N → Nat × Nat := fun axis =>
     match (List.finRange M).find? (fun topologyAxis => decide (decomposition.1 topologyAxis = axis)) with
     | some topologyAxis =>
       let extent := globalFn axis
-      let coordinate := coordinates[topologyAxis.val]'
-        (by rw [hCoordinates]; exact topologyAxis.isLt)
-      let parts := processGrid[topologyAxis.val]'
-        (by rw [hGrid]; exact topologyAxis.isLt)
+      let coordinate := coordinates[topologyAxis.val]'(by rw [hCoordinates]; exact topologyAxis.isLt)
+      let parts := processGrid[topologyAxis.val]'(by rw [hGrid]; exact topologyAxis.isLt)
       (extent * coordinate / parts, extent * (coordinate + 1) / parts)
     | none => (0, globalFn axis)
-  have hRanges : pencilRangesAtOutcome countMax N M globalFn processGrid hGrid decomposition
-      coordinates hCoordinates = .ok ranges := by
-    simp [pencilRangesAtOutcome, hCoordsValid, ranges]
   have hGlobalProd : Finset.univ.prod (fun axis : Fin N => globalFn axis) = globalShape.prod := by
-    simpa [globalFn, listAsFinFunction] using
-      (list_prod_eq_finset_prod globalShape hGlobalShapeLen)
-  have hGlobalProductBound :
-      Finset.univ.prod (fun axis : Fin N => globalFn axis) ≤ usizeMax := by
-    calc
-      Finset.univ.prod (fun axis : Fin N => globalFn axis) = globalShape.prod := hGlobalProd
-      _ ≤ usizeMax := hGlobalFits
-  have hRangeSize : ∀ axis : Fin N, (ranges axis).2 - (ranges axis).1 ≤ globalFn axis := by
-    intro axis
-    unfold ranges
-    cases hfind : (List.finRange M).find?
-        (fun topologyAxis => decide (decomposition.1 topologyAxis = axis)) with
-    | none => simp
-    | some topologyAxis =>
-      let extent := globalFn axis
-      let coordinate := coordinates[topologyAxis.val]'
-        (by rw [hCoordinates]; exact topologyAxis.isLt)
-      let parts := processGrid[topologyAxis.val]'
-        (by rw [hGrid]; exact topologyAxis.isLt)
-      have htopology := hTopology topologyAxis topologyAxis.isLt
-      have hpartsPositive : 0 < parts := by simpa [parts] using htopology.1
-      have hcoordinateBound : coordinate < parts := by simpa [coordinate, parts] using htopology.2.1
-      have hnextBound : coordinate + 1 ≤ parts := Nat.succ_le_of_lt hcoordinateBound
-      have hupper : extent * (coordinate + 1) / parts ≤ extent := by
-        apply (Nat.div_le_iff_le_mul hpartsPositive).2
-        have hmul := Nat.mul_le_mul_left extent hnextBound
-        omega
-      calc
-        extent * (coordinate + 1) / parts - extent * coordinate / parts ≤
-            extent * (coordinate + 1) / parts := Nat.sub_le _ _
-        _ ≤ extent := hupper
-  have hLocalProductBound :
-      Finset.univ.prod (fun axis : Fin N => (ranges axis).2 - (ranges axis).1) ≤
-        Finset.univ.prod (fun axis : Fin N => globalFn axis) := by
-    apply Finset.prod_le_prod
-    intro axis _
-    exact hRangeSize axis
-  refine ⟨decomposition, ranges, hDecomposition, hRanges, ?_, ?_⟩
-  · exact hLocalProductBound
-  · simpa [globalFn] using hGlobalProductBound
+    simpa [globalFn, listAsFinFunction] using list_prod_eq_finset_prod globalShape hGlobalShapeLen
+  refine ⟨decomposition, ranges, hDecomposition,
+    by simp [pencilRangesAtOutcome, hCoordsValid, ranges, globalFn],
+    Finset.prod_le_prod fun axis _ => ?_, by simpa [globalFn, hGlobalProd] using hGlobalFits⟩
+  unfold ranges
+  cases hfind : (List.finRange M).find?
+      (fun topologyAxis => decide (decomposition.1 topologyAxis = axis)) with
+  | none => simp [globalFn]
+  | some topologyAxis =>
+    have ht := hTopology topologyAxis topologyAxis.isLt
+    have hpartsPos : 0 < processGrid[topologyAxis.val]'(by rw [hGrid]; exact topologyAxis.isLt) := by
+      simpa using ht.1
+    have hnext : coordinates[topologyAxis.val]'(by rw [hCoordinates]; exact topologyAxis.isLt) + 1 ≤
+        processGrid[topologyAxis.val]'(by rw [hGrid]; exact topologyAxis.isLt) := by
+      have : coordinates[topologyAxis.val]'(by rw [hCoordinates]; exact topologyAxis.isLt) <
+          processGrid[topologyAxis.val]'(by rw [hGrid]; exact topologyAxis.isLt) := by simpa using ht.2.1
+      omega
+    have hupper : globalFn axis *
+        (coordinates[topologyAxis.val]'(by rw [hCoordinates]; exact topologyAxis.isLt) + 1) /
+        processGrid[topologyAxis.val]'(by rw [hGrid]; exact topologyAxis.isLt) ≤ globalFn axis :=
+      (Nat.div_le_iff_le_mul hpartsPos).2 (by
+        have := Nat.mul_le_mul_left (globalFn axis) hnext; omega)
+    simpa [globalFn] using le_trans (Nat.sub_le _ _) hupper
 
 end PencilSpec.Spec.ArrayConstruction

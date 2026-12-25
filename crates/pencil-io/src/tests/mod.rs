@@ -507,78 +507,92 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
     ));
     crate::chunked::tests::cleanup_and_native_contracts(&world);
     let valid_path = directory.join("valid.pio");
-    reset_file(&world, &valid_path);
-    let source_comm = source.pencil().topology().communicator().as_raw();
-    keeps_errhandler(source_comm, || {
-        write_mpi(&valid_path, source.view()).unwrap()
-    });
-    world.barrier();
-
     let reader_topology = MpiTopology::<2>::new(&world, [size, 1]).unwrap();
     let reader_pencil = Pencil::<2, 2>::new(reader_topology, [4, 5], [0, 1]).unwrap();
     let mut destination =
         PencilArray::from_elem(reader_pencil, ExtraShape::scalar(), -777i32).unwrap();
+    let source_comm = source.pencil().topology().communicator().as_raw();
     let dest_comm = destination.pencil().topology().communicator().as_raw();
-    let before = destination.as_slice().to_vec();
-    let error = keeps_errhandler(dest_comm, || {
-        crate::mpi_io::read_mpi_with_post_cleanup_failure(&valid_path, destination.view_mut())
-            .expect_err("synthetic post-cleanup read failure")
-    });
-    if world.rank() == 0 {
-        assert!(matches!(
-            error,
-            IoError::Native {
-                operation: "test post-cleanup result",
-                code: -1
+    macro_rules! check_post_cleanup_and_uncertain {
+        ($valid:expr, $uncertain:expr, $write:expr, $read_fail:expr, $read:expr, $write_uncertain:expr, $label:literal) => {{
+            reset_file(&world, &$valid);
+            keeps_errhandler(source_comm, || $write(&$valid, source.view()).unwrap());
+            world.barrier();
+            let before = destination.as_slice().to_vec();
+            let error = keeps_errhandler(dest_comm, || {
+                $read_fail(&$valid, destination.view_mut()).expect_err(concat!(
+                    "synthetic ",
+                    $label,
+                    " post-cleanup read failure"
+                ))
+            });
+            if world.rank() == 0 {
+                assert!(matches!(
+                    error,
+                    IoError::Native {
+                        operation: "test post-cleanup result",
+                        code: -1
+                    }
+                ));
+            } else {
+                assert!(matches!(
+                    error,
+                    IoError::CollectivePrecondition {
+                        phase: "post-cleanup result"
+                    }
+                ));
             }
-        ));
-    } else {
-        assert!(matches!(
-            error,
-            IoError::CollectivePrecondition {
-                phase: "post-cleanup result"
-            }
-        ));
+            assert_eq!(destination.as_slice(), before.as_slice());
+            world.barrier();
+            keeps_errhandler(dest_comm, || {
+                $read(&$valid, destination.view_mut()).unwrap()
+            });
+            assert_i32_values(&destination);
+            world.barrier();
+
+            reset_file(&world, &$uncertain);
+            let error = keeps_errhandler(source_comm, || {
+                $write_uncertain(&$uncertain, source.view()).expect_err(concat!(
+                    "synthetic ",
+                    $label,
+                    " post-marker uncertainty"
+                ))
+            });
+            every_rank(&world, || {
+                if world.rank() == 0 {
+                    matches!(
+                        &error,
+                        IoError::CommitUncertain {
+                            stage: "test post-marker cleanup result"
+                        }
+                    )
+                } else {
+                    matches!(
+                        &error,
+                        IoError::CollectivePrecondition {
+                            phase: "post-cleanup result"
+                        }
+                    )
+                }
+            });
+            world.barrier();
+            keeps_errhandler(dest_comm, || {
+                $read(&$uncertain, destination.view_mut()).unwrap()
+            });
+            assert_i32_values(&destination);
+            world.barrier();
+        }};
     }
-    assert_eq!(destination.as_slice(), before.as_slice());
-    world.barrier();
 
-    keeps_errhandler(dest_comm, || {
-        read_mpi(&valid_path, destination.view_mut()).unwrap()
-    });
-    assert_i32_values(&destination);
-    world.barrier();
-
-    let uncertain_path = directory.join("uncertain.pio");
-    reset_file(&world, &uncertain_path);
-    let error = keeps_errhandler(source_comm, || {
-        crate::mpi_io::write_mpi_with_postmarker_uncertainty(&uncertain_path, source.view())
-            .expect_err("synthetic post-marker uncertainty")
-    });
-    let local_ok = i32::from(if world.rank() == 0 {
-        matches!(
-            &error,
-            IoError::CommitUncertain {
-                stage: "test post-marker cleanup result"
-            }
-        )
-    } else {
-        matches!(
-            &error,
-            IoError::CollectivePrecondition {
-                phase: "post-cleanup result"
-            }
-        )
-    });
-    let mut all_ok = 0;
-    world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
-    assert_eq!(all_ok, 1, "post-marker error was not preserved");
-    world.barrier();
-    keeps_errhandler(dest_comm, || {
-        read_mpi(&uncertain_path, destination.view_mut()).unwrap()
-    });
-    assert_i32_values(&destination);
-    world.barrier();
+    check_post_cleanup_and_uncertain!(
+        valid_path,
+        directory.join("uncertain.pio"),
+        write_mpi,
+        crate::mpi_io::read_mpi_with_post_cleanup_failure,
+        read_mpi,
+        crate::mpi_io::write_mpi_with_postmarker_uncertainty,
+        "MPI"
+    );
 
     // A native flush error is local; peers keep the agreement failure.
     let failed_flush = directory.join("failed-flush.pio");
@@ -618,72 +632,15 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
             &source,
             &mut destination,
         );
-
-        let valid_path = directory.join("valid.h5");
-        reset_file(&world, &valid_path);
-        keeps_errhandler(source_comm, || {
-            write_hdf5(&valid_path, source.view()).unwrap()
-        });
-        world.barrier();
-        let before = destination.as_slice().to_vec();
-        let error = keeps_errhandler(dest_comm, || {
-            crate::hdf5_io::read_hdf5_with_post_cleanup_failure(&valid_path, destination.view_mut())
-                .expect_err("synthetic HDF5 post-cleanup read failure")
-        });
-        if world.rank() == 0 {
-            assert!(matches!(
-                error,
-                IoError::Native {
-                    operation: "test post-cleanup result",
-                    code: -1
-                }
-            ));
-        } else {
-            assert!(matches!(
-                error,
-                IoError::CollectivePrecondition {
-                    phase: "post-cleanup result"
-                }
-            ));
-        }
-        assert_eq!(destination.as_slice(), before.as_slice());
-        world.barrier();
-        keeps_errhandler(dest_comm, || {
-            read_hdf5(&valid_path, destination.view_mut()).unwrap()
-        });
-        assert_i32_values(&destination);
-        world.barrier();
-
-        let uncertain_path = directory.join("uncertain.h5");
-        reset_file(&world, &uncertain_path);
-        let error = keeps_errhandler(source_comm, || {
-            crate::hdf5_io::write_hdf5_with_postmarker_uncertainty(&uncertain_path, source.view())
-                .expect_err("synthetic HDF5 post-marker uncertainty")
-        });
-        let local_ok = i32::from(if world.rank() == 0 {
-            matches!(
-                &error,
-                IoError::CommitUncertain {
-                    stage: "test post-marker cleanup result"
-                }
-            )
-        } else {
-            matches!(
-                &error,
-                IoError::CollectivePrecondition {
-                    phase: "post-cleanup result"
-                }
-            )
-        });
-        let mut all_ok = 0;
-        world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
-        assert_eq!(all_ok, 1, "HDF5 post-marker error was not preserved");
-        world.barrier();
-        keeps_errhandler(dest_comm, || {
-            read_hdf5(&uncertain_path, destination.view_mut()).unwrap()
-        });
-        assert_i32_values(&destination);
-        world.barrier();
+        check_post_cleanup_and_uncertain!(
+            directory.join("valid.h5"),
+            directory.join("uncertain.h5"),
+            write_hdf5,
+            crate::hdf5_io::read_hdf5_with_post_cleanup_failure,
+            read_hdf5,
+            crate::hdf5_io::write_hdf5_with_postmarker_uncertainty,
+            "HDF5"
+        );
     }
 
     #[cfg(feature = "parallel-hdf5")]
@@ -860,12 +817,19 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
     // Collection controls are agreed after staging; the legacy MPI
     // collection entry points still check their named-name precondition
     // first.
+    let assert_staging_rejected = |expected_calls: usize, op: &mut dyn FnMut() -> bool| {
+        crate::collections::STAGING_CALLS.with(|c| c.set(0));
+        assert!(op());
+        assert_eq!(
+            crate::collections::STAGING_CALLS.with(std::cell::Cell::get),
+            expected_calls
+        );
+    };
     let mut bad_hint = super::MpiIoOptions::default();
     if world.rank() == 0 {
         bad_hint = bad_hint.hint("", "bad");
     }
-    crate::collections::STAGING_CALLS.with(|c| c.set(0));
-    assert!(
+    assert_staging_rejected(1, &mut || {
         super::write_mpi_collection_with_options(
             directory.join("bad-hint-collection.pio"),
             comm,
@@ -873,11 +837,7 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
             &bad_hint,
         )
         .is_err()
-    );
-    assert_eq!(
-        crate::collections::STAGING_CALLS.with(std::cell::Cell::get),
-        1
-    );
+    });
 
     let option_collection = directory.join("option-collection.pio");
     super::write_mpi_collection_with_options(
@@ -892,20 +852,15 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
     } else {
         super::MpiIoOptions::default()
     };
-    crate::collections::STAGING_CALLS.with(|c| c.set(0));
-    assert!(
+    assert_staging_rejected(1, &mut || {
         super::read_mpi_collection_with_options(
             &option_collection,
             comm,
-            &mut members.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
+            &mut member_views(&mut members),
             &bad_read_hint,
         )
         .is_err()
-    );
-    assert_eq!(
-        crate::collections::STAGING_CALLS.with(std::cell::Cell::get),
-        1
-    );
+    });
 
     let bad_name = if size == 1 {
         ""
@@ -915,60 +870,44 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
         "members"
     };
     crate::collections::STAGING_FAILURE.with(|f| f.set(Some(0)));
-    crate::collections::STAGING_CALLS.with(|c| c.set(0));
-    assert!(
+    assert_staging_rejected(0, &mut || {
         super::read_mpi_named_collection(
             &collection,
             bad_name,
             comm,
-            &mut members.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
+            &mut member_views(&mut members),
             &options,
         )
         .is_err()
-    );
-    assert_eq!(
-        crate::collections::STAGING_CALLS.with(std::cell::Cell::get),
-        0
-    );
+    });
     crate::collections::STAGING_FAILURE.with(|f| f.set(None));
 
     if size > 1 {
-        let mixed_mode = super::MpiIoOptions::default().mode(if world.rank() == 0 {
-            super::MpiIoMode::Independent
-        } else {
-            super::MpiIoMode::Collective
-        });
-        crate::collections::STAGING_CALLS.with(|c| c.set(0));
-        assert!(
-            super::write_mpi_collection_with_options(
-                directory.join("mixed-mode-collection.pio"),
-                comm,
-                &[source.view(), source.view()],
-                &mixed_mode,
-            )
-            .is_err()
-        );
-        assert_eq!(
-            crate::collections::STAGING_CALLS.with(std::cell::Cell::get),
-            1
-        );
-
-        let mixed_hints = super::MpiIoOptions::default()
-            .hint("cb_buffer_size", if world.rank() == 0 { "1" } else { "2" });
-        crate::collections::STAGING_CALLS.with(|c| c.set(0));
-        assert!(
-            super::write_mpi_collection_with_options(
-                directory.join("mixed-hints-collection.pio"),
-                comm,
-                &[source.view(), source.view()],
-                &mixed_hints,
-            )
-            .is_err()
-        );
-        assert_eq!(
-            crate::collections::STAGING_CALLS.with(std::cell::Cell::get),
-            1
-        );
+        for (file, opts) in [
+            (
+                "mixed-mode-collection.pio",
+                super::MpiIoOptions::default().mode(if world.rank() == 0 {
+                    super::MpiIoMode::Independent
+                } else {
+                    super::MpiIoMode::Collective
+                }),
+            ),
+            (
+                "mixed-hints-collection.pio",
+                super::MpiIoOptions::default()
+                    .hint("cb_buffer_size", if world.rank() == 0 { "1" } else { "2" }),
+            ),
+        ] {
+            assert_staging_rejected(1, &mut || {
+                super::write_mpi_collection_with_options(
+                    directory.join(file),
+                    comm,
+                    &[source.view(), source.view()],
+                    &opts,
+                )
+                .is_err()
+            });
+        }
     }
 
     #[cfg(feature = "parallel-hdf5")]
@@ -977,8 +916,7 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
         if world.rank() == 0 {
             bad_hdf_hint = bad_hdf_hint.hint("", "bad");
         }
-        crate::collections::STAGING_CALLS.with(|c| c.set(0));
-        assert!(
+        assert_staging_rejected(1, &mut || {
             super::write_hdf5_collection_with_options(
                 directory.join("bad-hdf-hint-collection.h5"),
                 comm,
@@ -986,18 +924,14 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
                 &bad_hdf_hint,
             )
             .is_err()
-        );
-        assert_eq!(
-            crate::collections::STAGING_CALLS.with(std::cell::Cell::get),
-            1
-        );
+        });
     }
 
     super::read_mpi_named_collection(
         &collection,
         "members",
         comm,
-        &mut members.iter_mut().map(|a| a.view_mut()).collect::<Vec<_>>(),
+        &mut member_views(&mut members),
         &options,
     )
     .unwrap();
@@ -1141,44 +1075,61 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
 
     // Native collection controls reach the payload read, not just the
     // post-staging agreement.
+    let assert_collection_dispatch =
+        |members: &mut [PencilArray<i32, 2, 2>],
+         pair: (usize, usize),
+         info_slot: usize,
+         label: &str,
+         op: &mut dyn FnMut(&mut [PencilArray<i32, 2, 2>])| {
+            let counts = crate::ffi::test_payload_calls();
+            op(members);
+            let after = crate::ffi::test_payload_calls();
+            assert_eq!(
+                [
+                    after[pair.0] - counts[pair.0],
+                    after[pair.1] - counts[pair.1]
+                ],
+                [0, 1],
+                "{label}"
+            );
+            assert_eq!(crate::ffi::test_info_arguments()[info_slot], 3145728);
+            assert_i32_values(&members[0]);
+            assert_i32_values(&members[1]);
+        };
     let native_collection_options = super::MpiIoOptions::default()
         .mode(super::MpiIoMode::Independent)
         .hint("cb_buffer_size", "3145728");
-    let counts = crate::ffi::test_payload_calls();
-    super::read_mpi_collection_with_options(
-        &option_collection,
-        comm,
-        &mut member_views(&mut members),
-        &native_collection_options,
-    )
-    .unwrap();
-    let after = crate::ffi::test_payload_calls();
-    assert_eq!(
-        [after[2] - counts[2], after[3] - counts[3]],
-        [0, 1],
-        "collection options read dispatch"
+    assert_collection_dispatch(
+        &mut members,
+        (2, 3),
+        1,
+        "collection options read dispatch",
+        &mut |m| {
+            super::read_mpi_collection_with_options(
+                &option_collection,
+                comm,
+                &mut member_views(m),
+                &native_collection_options,
+            )
+            .unwrap()
+        },
     );
-    assert_eq!(crate::ffi::test_info_arguments()[1], 3145728);
-    assert_i32_values(&members[0]);
-    assert_i32_values(&members[1]);
-    let counts = crate::ffi::test_payload_calls();
-    super::read_mpi_named_collection(
-        &collection,
-        "members",
-        comm,
-        &mut member_views(&mut members),
-        &native_collection_options,
-    )
-    .unwrap();
-    let after = crate::ffi::test_payload_calls();
-    assert_eq!(
-        [after[2] - counts[2], after[3] - counts[3]],
-        [0, 1],
-        "named collection options read dispatch"
+    assert_collection_dispatch(
+        &mut members,
+        (2, 3),
+        1,
+        "named collection options read dispatch",
+        &mut |m| {
+            super::read_mpi_named_collection(
+                &collection,
+                "members",
+                comm,
+                &mut member_views(m),
+                &native_collection_options,
+            )
+            .unwrap()
+        },
     );
-    assert_eq!(crate::ffi::test_info_arguments()[1], 3145728);
-    assert_i32_values(&members[0]);
-    assert_i32_values(&members[1]);
     world.barrier();
 
     #[cfg(feature = "parallel-hdf5")]
@@ -1211,41 +1162,37 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
         let native_hdf5_read = super::Hdf5ReadOptions::default()
             .mode(super::MpiIoMode::Independent)
             .hint("cb_buffer_size", "3145728");
-        let counts = crate::ffi::test_payload_calls();
-        super::read_hdf5_collection_with_options(
-            options_path,
-            comm,
-            &mut member_views(&mut members),
-            &native_hdf5_read,
-        )
-        .unwrap();
-        let after = crate::ffi::test_payload_calls();
-        assert_eq!(
-            [after[4] - counts[4], after[5] - counts[5]],
-            [0, 1],
-            "HDF5 collection options read dispatch"
+        assert_collection_dispatch(
+            &mut members,
+            (4, 5),
+            2,
+            "HDF5 collection options read dispatch",
+            &mut |m| {
+                super::read_hdf5_collection_with_options(
+                    options_path,
+                    comm,
+                    &mut member_views(m),
+                    &native_hdf5_read,
+                )
+                .unwrap()
+            },
         );
-        assert_eq!(crate::ffi::test_info_arguments()[2], 3145728);
-        assert_i32_values(&members[0]);
-        assert_i32_values(&members[1]);
-        let counts = crate::ffi::test_payload_calls();
-        super::read_hdf5_named_collection(
-            named,
-            "members",
-            comm,
-            &mut member_views(&mut members),
-            &native_hdf5_read,
-        )
-        .unwrap();
-        let after = crate::ffi::test_payload_calls();
-        assert_eq!(
-            [after[4] - counts[4], after[5] - counts[5]],
-            [0, 1],
-            "named HDF5 collection options read dispatch"
+        assert_collection_dispatch(
+            &mut members,
+            (4, 5),
+            2,
+            "named HDF5 collection options read dispatch",
+            &mut |m| {
+                super::read_hdf5_named_collection(
+                    named,
+                    "members",
+                    comm,
+                    &mut member_views(m),
+                    &native_hdf5_read,
+                )
+                .unwrap()
+            },
         );
-        assert_eq!(crate::ffi::test_info_arguments()[2], 3145728);
-        assert_i32_values(&members[0]);
-        assert_i32_values(&members[1]);
         world.barrier();
     }
 

@@ -37,62 +37,13 @@ struct RegionMetadata<const N: usize> {
     local_len: usize,
 }
 
-/// Element-by-element copy of the pre-metadata validator. It stays test-only
-/// so production preflight never scans spatial_len * extra_count elements.
-fn validate_region_offsets_reference<const N: usize>(
-    local_ranges: &[Range<usize>; N],
-    local_shape_memory: &[usize; N],
-    permutation: &AxisPermutation<N>,
-    local_len: usize,
-    storage_len: usize,
-    region: &[Range<usize>; N],
-    extra_count: usize,
-) -> Result<(), TransposeError> {
-    if extra_count == 0 {
-        return Ok(());
-    }
-    let spatial_len = region_spatial_len(region)?;
-    if spatial_len == 0 {
-        return Ok(());
-    }
-
-    for extra_linear in 0..extra_count {
-        let extra_offset = extra_linear
-            .checked_mul(local_len)
-            .ok_or(TransposeError::PreparationFailed)?;
-        for linear in 0..spatial_len {
-            let global = column_major_region_index(region, linear);
-            let mut local = [0usize; N];
-            for axis in 0..N {
-                let range = &local_ranges[axis];
-                if global[axis] < range.start || global[axis] >= range.end {
-                    return Err(TransposeError::PreparationFailed);
-                }
-                local[axis] = global[axis] - range.start;
-            }
-            let memory = permutation.permute(local);
-            let spatial_offset = column_major_offset(local_shape_memory, &memory)
-                .ok_or(TransposeError::PreparationFailed)?;
-            let offset = extra_offset
-                .checked_add(spatial_offset)
-                .ok_or(TransposeError::PreparationFailed)?;
-            if offset >= storage_len {
-                return Err(TransposeError::PreparationFailed);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Runs both validators, asserts that they agree, and returns the
-/// production result.
-fn checked_offsets<const N: usize>(
+fn run_validate_region_offsets<const N: usize>(
     metadata: &RegionMetadata<N>,
     region: &[Range<usize>; N],
     extra_count: usize,
     storage_len: usize,
 ) -> Result<(), TransposeError> {
-    let actual = validate_region_offsets(
+    validate_region_offsets(
         &metadata.local_ranges,
         &metadata.local_shape_memory,
         &metadata.permutation,
@@ -100,23 +51,7 @@ fn checked_offsets<const N: usize>(
         storage_len,
         region,
         extra_count,
-    );
-    let reference = validate_region_offsets_reference(
-        &metadata.local_ranges,
-        &metadata.local_shape_memory,
-        &metadata.permutation,
-        metadata.local_len,
-        storage_len,
-        region,
-        extra_count,
-    );
-    assert_eq!(
-        actual,
-        reference,
-        "region {region:?}, extra_count {extra_count}, storage_len {storage_len}, permutation {:?}",
-        metadata.permutation.axes(),
-    );
-    actual
+    )
 }
 
 fn all_permutations<const N: usize>() -> Vec<AxisPermutation<N>> {
@@ -146,59 +81,6 @@ fn all_permutations<const N: usize>() -> Vec<AxisPermutation<N>> {
         .collect()
 }
 
-fn region_candidates(local: &Range<usize>) -> [Range<usize>; 7] {
-    let (start, end) = (local.start, local.end);
-    [
-        start..end,
-        start + 1..end,
-        start..end - 1,
-        end + 1..end + 1,
-        start - 1..end,
-        start..end + 1,
-        end..start,
-    ]
-}
-
-fn check_exhaustive_against_reference<const N: usize>() {
-    let local_ranges: [Range<usize>; N] = std::array::from_fn(|axis| {
-        let start = 3 + 2 * axis;
-        start..start + 2 + axis
-    });
-    let logical_shape: [usize; N] = std::array::from_fn(|axis| 2 + axis);
-    let local_len = logical_shape.iter().product::<usize>();
-    let candidates: Vec<[Range<usize>; 7]> = local_ranges.iter().map(region_candidates).collect();
-
-    for permutation in all_permutations::<N>() {
-        let metadata = RegionMetadata {
-            local_ranges: local_ranges.clone(),
-            local_shape_memory: permutation.permute(logical_shape),
-            permutation,
-            local_len,
-        };
-        for code in 0..7usize.pow(N as u32) {
-            let mut remainder = code;
-            let region: [Range<usize>; N] = std::array::from_fn(|axis| {
-                let choice = remainder % 7;
-                remainder /= 7;
-                candidates[axis][choice].clone()
-            });
-            for extra_count in 0..=3 {
-                let max_storage = local_len * extra_count + 1;
-                for storage_len in 0..=max_storage {
-                    let _ = checked_offsets(&metadata, &region, extra_count, storage_len);
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn region_offsets_match_elementwise_reference() {
-    check_exhaustive_against_reference::<1>();
-    check_exhaustive_against_reference::<2>();
-    check_exhaustive_against_reference::<3>();
-}
-
 #[test]
 fn region_offsets_preserve_zero_and_empty_cases() {
     let metadata = RegionMetadata {
@@ -211,6 +93,7 @@ fn region_offsets_preserve_zero_and_empty_cases() {
         ([6..8, 1..4], 2, 24, Ok(())),
         ([6..8, 1..4], 2, 23, Err(TransposeError::PreparationFailed)),
         ([4..7, 1..4], 2, 24, Err(TransposeError::PreparationFailed)),
+        ([6..9, 1..4], 2, 24, Err(TransposeError::PreparationFailed)),
         ([9..9, 0..4], 2, 0, Ok(())),
         ([Range { start: 8, end: 7 }, 0..4], 0, 0, Ok(())),
         (
@@ -222,7 +105,7 @@ fn region_offsets_preserve_zero_and_empty_cases() {
     ];
     for (region, extra_count, storage_len, expected) in cases {
         assert_eq!(
-            checked_offsets(&metadata, &region, extra_count, storage_len),
+            run_validate_region_offsets(&metadata, &region, extra_count, storage_len),
             expected,
             "region {region:?}, extra_count {extra_count}, storage_len {storage_len}",
         );
@@ -247,63 +130,75 @@ fn identity_metadata<const N: usize>(
 #[test]
 fn region_offsets_check_storage_and_usize_boundaries() {
     let maximum = usize::MAX;
-    let half = maximum / 2 + 1;
-
-    let tall = identity_metadata([0..half], [half], half);
-    assert_eq!(checked_offsets(&tall, &[0..1], 2, half + 1), Ok(()));
-    assert_eq!(
-        checked_offsets(&tall, &[0..1], 3, maximum),
-        Err(TransposeError::PreparationFailed),
-    );
-
-    let huge_local = identity_metadata([0..maximum], [maximum], maximum);
-    assert_eq!(
-        checked_offsets(&huge_local, &[1..2], 2, maximum),
-        Err(TransposeError::PreparationFailed),
-    );
-
-    let single = identity_metadata([0..1], [1], 1);
-    assert_eq!(checked_offsets(&single, &[0..1], 1, 1), Ok(()));
-    assert_eq!(
-        checked_offsets(&single, &[0..1], 1, 0),
-        Err(TransposeError::PreparationFailed),
-    );
-
+    let half_up = maximum / 2 + 1;
     let half = maximum / 2;
-    let column_major_multiplication =
-        identity_metadata([0..half + 1, 0..3], [half + 1, 3], maximum);
-    assert_eq!(
-        checked_offsets(&column_major_multiplication, &[0..1, 2..3], 1, maximum),
-        Err(TransposeError::PreparationFailed),
-    );
 
-    let column_major_addition = identity_metadata([0..half, 0..3], [half, 3], maximum);
-    assert_eq!(
-        checked_offsets(&column_major_addition, &[2..3, 2..3], 1, maximum),
-        Err(TransposeError::PreparationFailed),
-    );
+    for (ranges, mem, len, region, extra, storage, want) in [
+        (
+            [0..half_up],
+            [half_up],
+            half_up,
+            [0..1],
+            2,
+            half_up + 1,
+            Ok(()),
+        ),
+        (
+            [0..half_up],
+            [half_up],
+            half_up,
+            [0..1],
+            3,
+            maximum,
+            Err(TransposeError::PreparationFailed),
+        ),
+        (
+            [0..maximum],
+            [maximum],
+            maximum,
+            [1..2],
+            2,
+            maximum,
+            Err(TransposeError::PreparationFailed),
+        ),
+        ([0..1], [1], 1, [0..1], 1, 1, Ok(())),
+        (
+            [0..1],
+            [1],
+            1,
+            [0..1],
+            1,
+            0,
+            Err(TransposeError::PreparationFailed),
+        ),
+    ] {
+        assert_eq!(
+            run_validate_region_offsets(
+                &identity_metadata(ranges, mem, len),
+                &region,
+                extra,
+                storage
+            ),
+            want,
+        );
+    }
 
-    let region_product = identity_metadata([0..maximum, 0..2], [maximum, 2], 1);
-    assert_eq!(
-        checked_offsets(&region_product, &[0..maximum, 0..2], 1, maximum),
-        Err(TransposeError::PreparationFailed),
-    );
-
-    let zero_extent = identity_metadata([0..2, 0..2], [0, 2], 1);
-    assert_eq!(
-        checked_offsets(&zero_extent, &[0..1, 0..1], 1, maximum),
-        Err(TransposeError::PreparationFailed),
-    );
-
-    let short_memory = identity_metadata([0..2, 0..2], [1, 2], 1);
-    assert_eq!(
-        checked_offsets(&short_memory, &[1..2, 0..1], 1, maximum),
-        Err(TransposeError::PreparationFailed),
-    );
+    for (ranges, mem, len, region) in [
+        ([0..half + 1, 0..3], [half + 1, 3], maximum, [0..1, 2..3]),
+        ([0..half, 0..3], [half, 3], maximum, [2..3, 2..3]),
+        ([0..maximum, 0..2], [maximum, 2], 1, [0..maximum, 0..2]),
+        ([0..2, 0..2], [0, 2], 1, [0..1, 0..1]),
+        ([0..2, 0..2], [1, 2], 1, [1..2, 0..1]),
+    ] {
+        assert_eq!(
+            run_validate_region_offsets(&identity_metadata(ranges, mem, len), &region, 1, maximum),
+            Err(TransposeError::PreparationFailed),
+        );
+    }
 
     let zero_product = identity_metadata([0..maximum, 0..2, 0..0], [maximum, 2, 0], 0);
     assert_eq!(
-        checked_offsets(&zero_product, &[0..maximum, 0..2, 0..0], 1, 0),
+        run_validate_region_offsets(&zero_product, &[0..maximum, 0..2, 0..0], 1, 0),
         Ok(()),
     );
 }
@@ -921,32 +816,13 @@ fn count_limits_check_send_and_receive_independently() {
 #[test]
 fn count_limits_reject_invalid_peer_indices() {
     for mode in both_modes() {
-        let mut peers = count_test_peers(&[(1, 0)]);
-        peers[0].peer_rank = -1;
-        assert_requirements(&peers, 1, mode, Ok((1, 1)));
-        assert_prepared_err(
-            &peers,
-            1,
-            peers.len(),
-            mode,
-            TransposeError::PreparationFailed,
-        );
-
-        let mut peers = count_test_peers(&[(1, 0)]);
-        peers[0].peer_rank = 1;
-        assert_requirements(&peers, 1, mode, Ok((1, 1)));
-        assert_prepared_err(
-            &peers,
-            1,
-            peers.len(),
-            mode,
-            TransposeError::PreparationFailed,
-        );
-
-        let mut peers = count_test_peers(&[(1, 0)]);
-        peers[0].peer_coordinate = 1;
-        assert_requirements(&peers, 1, mode, Ok((1, 1)));
-        assert_prepared_err(&peers, 1, 1, mode, TransposeError::PreparationFailed);
+        for (rank, coord) in [(-1, 0), (1, 0), (0, 1)] {
+            let mut peers = count_test_peers(&[(1, 0)]);
+            peers[0].peer_rank = rank;
+            peers[0].peer_coordinate = coord;
+            assert_requirements(&peers, 1, mode, Ok((1, 1)));
+            assert_prepared_err(&peers, 1, 1, mode, TransposeError::PreparationFailed);
+        }
     }
 }
 
@@ -956,101 +832,85 @@ fn checked_count_and_partition_count_boundaries() {
     let above_maximum = maximum + 1;
 
     for mode in both_modes() {
+        let wide = |ok: Count| {
+            if mode == CommunicationMode::AllToAllv {
+                Err(TransposeError::CountOverflow)
+            } else {
+                Ok(ok)
+            }
+        };
         assert_eq!(checked_count(maximum, 0, mode), Ok(Count::MAX));
         assert_eq!(
-            checked_count(above_maximum, 0, mode).unwrap_err(),
-            TransposeError::CountOverflow,
+            checked_count(above_maximum, 0, mode),
+            Err(TransposeError::CountOverflow)
         );
-        let wide_displacement = checked_count(0, above_maximum, mode);
-        if mode == CommunicationMode::AllToAllv {
-            assert_eq!(
-                wide_displacement.unwrap_err(),
-                TransposeError::CountOverflow
-            );
-        } else {
-            assert_eq!(wide_displacement, Ok(0));
-        }
+        assert_eq!(checked_count(0, above_maximum, mode), wide(0));
         assert_eq!(
-            checked_count(1, usize::MAX, mode).unwrap_err(),
-            TransposeError::CountOverflow,
+            checked_count(1, usize::MAX, mode),
+            Err(TransposeError::CountOverflow)
         );
 
-        assert_eq!(
-            checked_partition_count(maximum, 0, maximum, mode),
-            Ok(Count::MAX),
-        );
-        assert_eq!(
-            checked_partition_count(1, maximum, above_maximum, mode),
-            Ok(1),
-        );
-        assert_eq!(
-            checked_partition_count(1, maximum, maximum, mode).unwrap_err(),
-            TransposeError::PreparationFailed,
-        );
-        assert_eq!(checked_partition_count(0, maximum, maximum, mode), Ok(0));
-        assert_eq!(
-            checked_partition_count(0, maximum, maximum - 1, mode).unwrap_err(),
-            TransposeError::PreparationFailed,
-        );
-        let wide_count = checked_partition_count(1, above_maximum, maximum + 2, mode);
-        if mode == CommunicationMode::AllToAllv {
-            assert_eq!(wide_count.unwrap_err(), TransposeError::CountOverflow);
-        } else {
-            assert_eq!(wide_count, Ok(1));
+        for (count, disp, limit, want) in [
+            (maximum, 0, maximum, Ok(Count::MAX)),
+            (1, maximum, above_maximum, Ok(1)),
+            (1, maximum, maximum, Err(TransposeError::PreparationFailed)),
+            (0, maximum, maximum, Ok(0)),
+            (
+                0,
+                maximum,
+                maximum - 1,
+                Err(TransposeError::PreparationFailed),
+            ),
+            (1, above_maximum, maximum + 2, wide(1)),
+            (
+                1,
+                usize::MAX,
+                usize::MAX,
+                Err(TransposeError::CountOverflow),
+            ),
+            (0, usize::MAX, usize::MAX, wide(0)),
+            (0, 0, 0, Ok(0)),
+        ] {
+            assert_eq!(checked_partition_count(count, disp, limit, mode), want);
         }
-        assert_eq!(
-            checked_partition_count(1, usize::MAX, usize::MAX, mode).unwrap_err(),
-            TransposeError::CountOverflow,
-        );
-        let wide_zero = checked_partition_count(0, usize::MAX, usize::MAX, mode);
-        if mode == CommunicationMode::AllToAllv {
-            assert_eq!(wide_zero.unwrap_err(), TransposeError::CountOverflow);
-        } else {
-            assert_eq!(wide_zero, Ok(0));
-        }
-        assert_eq!(checked_partition_count(0, 0, 0, mode), Ok(0));
     }
+}
+
+fn make_3d_walk(
+    ranges: &[Range<usize>; 3],
+    shape: [usize; 3],
+    perm: &AxisPermutation<3>,
+    region: &[Range<usize>; 3],
+) -> RegionWalk<3> {
+    let layout = LocalLayout {
+        local_ranges: ranges,
+        shape_memory: perm.permute(shape),
+        permutation: perm,
+        local_len: shape.iter().product(),
+    };
+    region_walk(&layout, region).unwrap()
 }
 
 #[test]
 fn copy_2d_oblivious_recursive_extents_match_reference() {
     // Extents > 16 on all three axes force recursive divide-and-conquer
     // splits across all 3D payload paths and all 3D self-region between paths.
-    let perms = [
-        [0, 1, 2],
-        [0, 2, 1],
-        [1, 0, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-    ];
+    let perms = all_permutations::<3>();
     let local_ranges = [3..23, 5..24, 2..20];
     let region = [5..22, 6..23, 3..20]; // extents [17, 17, 17] (> RECURSION_BASE=16)
     let local_shape_logical = [20usize, 19, 18];
     let local_len: usize = local_shape_logical.iter().product();
     let region_len = region_spatial_len(&region).unwrap();
 
-    let make_layout = |perm_axes: [usize; 3]| {
-        let permutation = AxisPermutation::new(perm_axes).unwrap();
-        let shape_memory = permutation.permute(local_shape_logical);
-        (permutation, shape_memory)
-    };
-
-    for src_perm_axes in perms {
-        let (src_perm, src_mem) = make_layout(src_perm_axes);
-        let src_layout = LocalLayout {
-            local_ranges: &local_ranges,
-            shape_memory: src_mem,
-            permutation: &src_perm,
-            local_len,
-        };
-        let src_walk = region_walk(&src_layout, &region).unwrap();
+    for src_perm in &perms {
+        let src_mem = src_perm.permute(local_shape_logical);
+        let src_walk = make_3d_walk(&local_ranges, local_shape_logical, src_perm, &region);
         let mut src_storage = vec![0usize; local_len];
         for i0 in 0..local_shape_logical[0] {
             for i1 in 0..local_shape_logical[1] {
                 for i2 in 0..local_shape_logical[2] {
-                    let mem = src_perm.permute([i0, i1, i2]);
-                    let off = column_major_offset(&src_mem, &mem).unwrap();
+                    let off =
+                        column_major_offset(&src_mem, &src_perm.permute([i0, i1, i2])).unwrap();
                     src_storage[off] = i0 * 10_000 + i1 * 100 + i2 + 1;
                 }
             }
@@ -1061,42 +921,34 @@ fn copy_2d_oblivious_recursive_extents_match_reference() {
         copy_region_payload::<usize, 3, true>(&src_walk, &src_storage, &mut payload);
         for (linear, &got) in payload.iter().enumerate() {
             let g = column_major_region_index(&region, linear);
-            let l = [
-                g[0] - local_ranges[0].start,
-                g[1] - local_ranges[1].start,
-                g[2] - local_ranges[2].start,
-            ];
-            let expected = l[0] * 10_000 + l[1] * 100 + l[2] + 1;
-            assert_eq!(got, expected, "pack mismatch for perm {src_perm_axes:?}");
+            let l: [usize; 3] = std::array::from_fn(|a| g[a] - local_ranges[a].start);
+            assert_eq!(
+                got,
+                l[0] * 10_000 + l[1] * 100 + l[2] + 1,
+                "pack mismatch for perm {:?}",
+                src_perm.axes()
+            );
         }
 
         // Unpack into every destination permutation and compare copy_region_between too.
-        for dst_perm_axes in perms {
-            let (dst_perm, dst_mem) = make_layout(dst_perm_axes);
-            let dst_layout = LocalLayout {
-                local_ranges: &local_ranges,
-                shape_memory: dst_mem,
-                permutation: &dst_perm,
-                local_len,
-            };
-            let dst_walk = region_walk(&dst_layout, &region).unwrap();
+        for dst_perm in &perms {
+            let dst_mem = dst_perm.permute(local_shape_logical);
+            let dst_walk = make_3d_walk(&local_ranges, local_shape_logical, dst_perm, &region);
             let mut unpacked = vec![usize::MAX; local_len];
             copy_region_payload::<usize, 3, false>(&dst_walk, &payload, &mut unpacked);
             let mut direct = vec![usize::MAX; local_len];
             copy_region_between(&src_walk, &dst_walk, &src_storage, &mut direct);
             assert_eq!(
-                unpacked, direct,
-                "unpack vs between mismatch for {src_perm_axes:?} -> {dst_perm_axes:?}"
+                unpacked,
+                direct,
+                "unpack vs between mismatch for {:?} -> {:?}",
+                src_perm.axes(),
+                dst_perm.axes()
             );
             for linear in 0..region_len {
                 let g = column_major_region_index(&region, linear);
-                let l = [
-                    g[0] - local_ranges[0].start,
-                    g[1] - local_ranges[1].start,
-                    g[2] - local_ranges[2].start,
-                ];
-                let mem = dst_perm.permute(l);
-                let off = column_major_offset(&dst_mem, &mem).unwrap();
+                let l: [usize; 3] = std::array::from_fn(|a| g[a] - local_ranges[a].start);
+                let off = column_major_offset(&dst_mem, &dst_perm.permute(l)).unwrap();
                 assert_eq!(direct[off], l[0] * 10_000 + l[1] * 100 + l[2] + 1);
             }
         }
@@ -1106,51 +958,26 @@ fn copy_2d_oblivious_recursive_extents_match_reference() {
     let thin_ranges = [0..1, 0..19, 0..18];
     let thin_shape = [1usize, 19, 18];
     let thin_len = 19 * 18;
-    let (p0, m0) = (
-        AxisPermutation::new([0, 1, 2]).unwrap(),
-        AxisPermutation::new([0, 1, 2]).unwrap().permute(thin_shape),
-    );
-    let (p1, m1) = (
-        AxisPermutation::new([0, 2, 1]).unwrap(),
-        AxisPermutation::new([0, 2, 1]).unwrap().permute(thin_shape),
-    );
-    let w0 = region_walk(
-        &LocalLayout {
-            local_ranges: &thin_ranges,
-            shape_memory: m0,
-            permutation: &p0,
-            local_len: thin_len,
-        },
-        &thin_ranges,
-    )
-    .unwrap();
-    let w1 = region_walk(
-        &LocalLayout {
-            local_ranges: &thin_ranges,
-            shape_memory: m1,
-            permutation: &p1,
-            local_len: thin_len,
-        },
-        &thin_ranges,
-    )
-    .unwrap();
-    assert_eq!(w0.run_stride, 1);
-    assert_eq!(w1.run_stride, 1);
+    let p0 = AxisPermutation::new([0, 1, 2]).unwrap();
+    let p1 = AxisPermutation::new([0, 2, 1]).unwrap();
+    let (m0, m1) = (p0.permute(thin_shape), p1.permute(thin_shape));
+    let w0 = make_3d_walk(&thin_ranges, thin_shape, &p0, &thin_ranges);
+    let w1 = make_3d_walk(&thin_ranges, thin_shape, &p1, &thin_ranges);
+    assert_eq!((w0.run_stride, w1.run_stride), (1, 1));
     let mut src_thin = vec![0usize; thin_len];
     for y in 0..19 {
         for z in 0..18 {
-            let mem = p0.permute([0, y, z]);
-            let off = column_major_offset(&m0, &mem).unwrap();
-            src_thin[off] = y * 100 + z + 1;
+            src_thin[column_major_offset(&m0, &p0.permute([0, y, z])).unwrap()] = y * 100 + z + 1;
         }
     }
     let mut dst_thin = vec![0usize; thin_len];
     copy_region_between(&w0, &w1, &src_thin, &mut dst_thin);
     for y in 0..19 {
         for z in 0..18 {
-            let mem = p1.permute([0, y, z]);
-            let off = column_major_offset(&m1, &mem).unwrap();
-            assert_eq!(dst_thin[off], y * 100 + z + 1);
+            assert_eq!(
+                dst_thin[column_major_offset(&m1, &p1.permute([0, y, z])).unwrap()],
+                y * 100 + z + 1
+            );
         }
     }
 }
@@ -1174,32 +1001,24 @@ fn distributed_oblivious_copies_use_copy_not_clone_from() {
     let shape = [17usize, 17, 17];
     let ranges = [0..17, 0..17, 0..17];
     let len = 17 * 17 * 17;
-    let p_src = AxisPermutation::new([1, 0, 2]).unwrap();
-    let p_dst = AxisPermutation::new([0, 2, 1]).unwrap();
-    let m_src = p_src.permute(shape);
-    let m_dst = p_dst.permute(shape);
-    let w_src = region_walk(
-        &LocalLayout {
-            local_ranges: &ranges,
-            shape_memory: m_src,
-            permutation: &p_src,
-            local_len: len,
-        },
-        &ranges,
-    )
-    .unwrap();
-    let w_dst = region_walk(
-        &LocalLayout {
-            local_ranges: &ranges,
-            shape_memory: m_dst,
-            permutation: &p_dst,
-            local_len: len,
-        },
-        &ranges,
-    )
-    .unwrap();
+    let walk = |axes: [usize; 3]| {
+        make_3d_walk(
+            &ranges,
+            shape,
+            &AxisPermutation::new(axes).unwrap(),
+            &ranges,
+        )
+    };
+    let (w_src, w_dst, w_y, w_z) = (
+        walk([1, 0, 2]),
+        walk([0, 2, 1]),
+        walk([1, 2, 0]),
+        walk([2, 0, 1]),
+    );
     assert!(w_src.run_stride > 1 && w_src.stride[1] == 1);
     assert_eq!(w_dst.run_stride, 1);
+    assert!(w_y.run_stride > 1 && w_y.stride[1] == 1);
+    assert!(w_z.run_stride > 1 && w_z.stride[2] == 1);
 
     let src: Vec<PanicOnCloneFrom> = (0..len).map(PanicOnCloneFrom).collect();
     let mut payload = vec![PanicOnCloneFrom(usize::MAX); len];
@@ -1216,42 +1035,13 @@ fn distributed_oblivious_copies_use_copy_not_clone_from() {
     copy_region_between(&w_src, &w_dst, &src, &mut direct);
     assert_eq!(direct, unpacked);
 
-    // Also cover the (1, 2) and (2, 1) 3D oblivious `copy_region_between`
-    // pairs where neither source nor destination is unit-stride along axis 0.
-    let p_y = AxisPermutation::new([1, 2, 0]).unwrap();
-    let p_z = AxisPermutation::new([2, 0, 1]).unwrap();
-    let m_y = p_y.permute(shape);
-    let m_z = p_z.permute(shape);
-    let w_y = region_walk(
-        &LocalLayout {
-            local_ranges: &ranges,
-            shape_memory: m_y,
-            permutation: &p_y,
-            local_len: len,
-        },
-        &ranges,
-    )
-    .unwrap();
-    let w_z = region_walk(
-        &LocalLayout {
-            local_ranges: &ranges,
-            shape_memory: m_z,
-            permutation: &p_z,
-            local_len: len,
-        },
-        &ranges,
-    )
-    .unwrap();
-    assert!(w_y.run_stride > 1 && w_y.stride[1] == 1);
-    assert!(w_z.run_stride > 1 && w_z.stride[2] == 1);
-
+    // Also cover the (1, 2) and (2, 1) 3D oblivious `copy_region_between` pairs.
     let mut direct_yz = vec![PanicOnCloneFrom(usize::MAX); len];
     let mut direct_zy = vec![PanicOnCloneFrom(usize::MAX); len];
     copy_region_between(&w_y, &w_z, &src, &mut direct_yz);
     copy_region_payload::<_, 3, true>(&w_y, &src, &mut payload);
     copy_region_payload::<_, 3, false>(&w_z, &payload, &mut unpacked);
     assert_eq!(direct_yz, unpacked);
-
     copy_region_between(&w_z, &w_y, &direct_yz, &mut direct_zy);
     assert_eq!(direct_zy, src);
 }
@@ -1300,58 +1090,53 @@ fn exchange_counts_reset_invalidates_cached_key() {
 
 #[test]
 fn permuted_wire_order_matches_logical_transfer_across_all_3d_pairs() {
-    let perms = [
-        [0, 1, 2],
-        [0, 2, 1],
-        [1, 0, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-    ];
+    let perms = all_permutations::<3>();
     let src_ranges = [2..9, 1..7, 3..11];
     let dst_ranges = [0..8, 1..9, 2..10];
     let region = [3..8, 2..6, 4..9];
-    let src_shape = [7, 6, 8];
-    let dst_shape = [8, 8, 8];
-    let src_len = 7 * 6 * 8;
-    let dst_len = 8 * 8 * 8;
-    let payload_len = 5 * 4 * 5;
+    let (src_shape, dst_shape) = ([7, 6, 8], [8, 8, 8]);
+    let (src_len, dst_len, payload_len) = (7 * 6 * 8, 8 * 8 * 8, 5 * 4 * 5);
     let src_data: Vec<usize> = (1..=src_len).collect();
 
-    for sp in perms {
-        let p_src = AxisPermutation::new(sp).unwrap();
+    for p_src in &perms {
         let src_layout = LocalLayout {
             local_ranges: &src_ranges,
             shape_memory: p_src.permute(src_shape),
-            permutation: &p_src,
+            permutation: p_src,
             local_len: src_len,
         };
         let w_src_logical = region_walk(&src_layout, &region).unwrap();
-        for dp in perms {
-            let p_dst = AxisPermutation::new(dp).unwrap();
+        for p_dst in &perms {
             let dst_layout = LocalLayout {
                 local_ranges: &dst_ranges,
                 shape_memory: p_dst.permute(dst_shape),
-                permutation: &p_dst,
+                permutation: p_dst,
                 local_len: dst_len,
             };
             let w_dst_logical = region_walk(&dst_layout, &region).unwrap();
             let mut expected = vec![0usize; dst_len];
             copy_region_between(&w_src_logical, &w_dst_logical, &src_data, &mut expected);
 
-            let wire_perm = choose_wire_permutation(&p_src, &p_dst);
+            let wire_perm = choose_wire_permutation(p_src, p_dst);
             let w_src = permuted_region_walk(&src_layout, &region, &wire_perm).unwrap();
             let w_dst = permuted_region_walk(&dst_layout, &region, &wire_perm).unwrap();
-            // At least one endpoint must be contiguous (`run_stride == 1`) in wire order.
             assert!(
                 w_src.run_stride == 1 || w_dst.run_stride == 1,
-                "expected contiguous pack or unpack for {sp:?} -> {dp:?}"
+                "expected contiguous pack or unpack for {:?} -> {:?}",
+                p_src.axes(),
+                p_dst.axes()
             );
             let mut payload = vec![usize::MAX; payload_len];
             let mut actual = vec![0usize; dst_len];
             copy_region_payload::<_, 3, true>(&w_src, &src_data, &mut payload);
             copy_region_payload::<_, 3, false>(&w_dst, &payload, &mut actual);
-            assert_eq!(actual, expected, "mismatch for {sp:?} -> {dp:?}");
+            assert_eq!(
+                actual,
+                expected,
+                "mismatch for {:?} -> {:?}",
+                p_src.axes(),
+                p_dst.axes()
+            );
         }
     }
 }

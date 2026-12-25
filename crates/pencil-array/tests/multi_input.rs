@@ -444,24 +444,20 @@ fn multi_input_current_api_and_edge_cases() {
         let wide = array(Arc::clone(&pencil), shape.clone(), 2_i64);
         let narrow = array(Arc::clone(&pencil), shape.clone(), 3_u8);
         let second = array(Arc::clone(&pencil), shape.clone(), 4_i32);
-        let mut output = array(Arc::clone(&pencil), shape.clone(), 0_i64);
+        let mut output = array(Arc::clone(&pencil), shape, 0_i64);
         let calls = std::cell::Cell::new(0);
+        let bump = || calls.set(calls.get() + 1);
         pointwise3(&input, &wide, &narrow, &mut output, |x, y, z| {
-            calls.set(calls.get() + 1);
+            bump();
             i64::from(*x) + y + i64::from(*z)
         })
         .unwrap();
-        assert_eq!(calls.get(), 0);
-        assert!(output.is_empty());
-        let calls = std::cell::Cell::new(0);
         pointwise_many(&[&input, &second], &mut output, |xs| {
-            calls.set(calls.get() + 1);
+            bump();
             i64::from(*xs[0])
         })
         .unwrap();
-        assert_eq!(calls.get(), 0);
         assert!(output.is_empty());
-        let calls = std::cell::Cell::new(0);
         assert_eq!(
             map_reduce3(
                 topology.communicator(),
@@ -470,7 +466,7 @@ fn multi_input_current_api_and_edge_cases() {
                 &input.view(),
                 0_i64,
                 |x, _, _| {
-                    calls.set(calls.get() + 1);
+                    bump();
                     i64::from(*x)
                 },
                 reduce_i64,
@@ -478,16 +474,13 @@ fn multi_input_current_api_and_edge_cases() {
             .unwrap(),
             0
         );
-        assert_eq!(calls.get(), 0);
-        let calls = std::cell::Cell::new(0);
-        let views = [input.view(), input.view()];
         assert_eq!(
             map_reduce_many(
                 topology.communicator(),
-                &views,
+                &[input.view(), input.view()],
                 0_i64,
                 |xs| {
-                    calls.set(calls.get() + 1);
+                    bump();
                     i64::from(*xs[0])
                 },
                 reduce_i64,

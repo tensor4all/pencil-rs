@@ -89,17 +89,22 @@ impl Drop for AllocationTracking {
     }
 }
 
-fn measured<T>(operation: impl FnOnce() -> T) -> (T, [usize; 3]) {
+fn run_tracked<T>(fail_ordinal: usize, operation: impl FnOnce() -> T) -> T {
     ALLOC_CALLS.store(0, Ordering::SeqCst);
     ALLOC_ZEROED_CALLS.store(0, Ordering::SeqCst);
     REALLOC_CALLS.store(0, Ordering::SeqCst);
     ALLOCATION_ORDINAL.store(0, Ordering::SeqCst);
-    FAIL_AT_ORDINAL.store(0, Ordering::SeqCst);
+    FAIL_AT_ORDINAL.store(fail_ordinal, Ordering::SeqCst);
     ALLOCATION_FAILURE_HIT.store(false, Ordering::SeqCst);
     TRACK_ALLOCATIONS.store(true, Ordering::SeqCst);
     let tracking = AllocationTracking;
     let result = operation();
     drop(tracking);
+    result
+}
+
+fn measured<T>(operation: impl FnOnce() -> T) -> (T, [usize; 3]) {
+    let result = run_tracked(0, operation);
     (
         result,
         [
@@ -115,16 +120,7 @@ fn fail_nth_allocation<T>(
     fail_here: bool,
     operation: impl FnOnce() -> T,
 ) -> (T, usize, bool) {
-    ALLOC_CALLS.store(0, Ordering::SeqCst);
-    ALLOC_ZEROED_CALLS.store(0, Ordering::SeqCst);
-    REALLOC_CALLS.store(0, Ordering::SeqCst);
-    ALLOCATION_ORDINAL.store(0, Ordering::SeqCst);
-    FAIL_AT_ORDINAL.store(if fail_here { ordinal } else { 0 }, Ordering::SeqCst);
-    ALLOCATION_FAILURE_HIT.store(false, Ordering::SeqCst);
-    TRACK_ALLOCATIONS.store(true, Ordering::SeqCst);
-    let tracking = AllocationTracking;
-    let result = operation();
-    drop(tracking);
+    let result = run_tracked(if fail_here { ordinal } else { 0 }, operation);
     (
         result,
         ALLOCATION_ORDINAL.load(Ordering::SeqCst),
@@ -860,22 +856,25 @@ fn spatial_remap_collective_contract_and_oracles() {
     let source_data = make_values(&source, extra.element_count(), probe_value);
 
     if size > 1 {
-        let sign_mismatch = SpatialRemapPlan::<Probe, 3, 2>::prepare(
-            Arc::clone(&source),
-            Arc::clone(&source),
+        let check_desc_err = |ex: ExtraShape, signs: [i8; 3], offsets: [i128; 3]| {
+            assert!(matches!(
+                SpatialRemapPlan::<Probe, 3, 2>::prepare(
+                    Arc::clone(&source),
+                    Arc::clone(&source),
+                    ex,
+                    signs,
+                    offsets,
+                    Probe(0),
+                ),
+                Err(SpatialRemapError::CollectiveDescriptorMismatch)
+            ));
+        };
+        check_desc_err(
             extra.clone(),
             if rank == 0 { [-1, -1, 1] } else { [1, -1, 1] },
             [1, 2, 3],
-            Probe(0),
         );
-        assert!(matches!(
-            sign_mismatch,
-            Err(SpatialRemapError::CollectiveDescriptorMismatch)
-        ));
-
-        let offset_mismatch = SpatialRemapPlan::<Probe, 3, 2>::prepare(
-            Arc::clone(&source),
-            Arc::clone(&source),
+        check_desc_err(
             extra.clone(),
             [1, -1, 1],
             [
@@ -887,36 +886,19 @@ fn spatial_remap_collective_contract_and_oracles() {
                 2,
                 3,
             ],
-            Probe(0),
         );
-        assert!(matches!(
-            offset_mismatch,
-            Err(SpatialRemapError::CollectiveDescriptorMismatch)
-        ));
-
-        let extra_rank_mismatch = SpatialRemapPlan::<Probe, 3, 2>::prepare(
-            Arc::clone(&source),
-            Arc::clone(&source),
-            if rank == 0 {
-                ExtraShape::new([2, 3]).unwrap()
-            } else {
-                ExtraShape::new([6]).unwrap()
-            },
+        check_desc_err(
+            ExtraShape::new(if rank == 0 { &[2, 3][..] } else { &[6][..] }).unwrap(),
             [1, -1, 1],
             [1, 2, 3],
-            Probe(0),
         );
-        assert!(matches!(
-            extra_rank_mismatch,
-            Err(SpatialRemapError::CollectiveDescriptorMismatch)
-        ));
 
         let type_mismatch = if rank == 0 {
             SpatialRemapPlan::<i64, 3, 2>::prepare(
                 Arc::clone(&source),
                 Arc::clone(&source),
                 extra.clone(),
-                [1, 1, 1],
+                [1; 3],
                 [0; 3],
                 0,
             )
@@ -926,7 +908,7 @@ fn spatial_remap_collective_contract_and_oracles() {
                 Arc::clone(&source),
                 Arc::clone(&source),
                 extra.clone(),
-                [1, 1, 1],
+                [1; 3],
                 [0; 3],
                 0.0,
             )

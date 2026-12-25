@@ -126,22 +126,14 @@ impl<'c> Hdf5FileSession<'c> {
         .map_err(Into::into)
     }
 }
-fn cleanup_session(
-    comm: &mpi::topology::CartesianCommunicator,
-    resources: Hdf5Resources,
-    primary: IoError,
-) -> IoError {
-    finish_session(comm, resources);
-    primary
-}
 pub(super) fn finish_session(comm: &mpi::topology::CartesianCommunicator, mut r: Hdf5Resources) {
     crate::hdf5_io::close_hdf5_resources(comm, &mut r);
 }
 #[allow(clippy::too_many_arguments)]
 fn session_write<T, const N: usize, const M: usize>(
     comm: &mpi::topology::CartesianCommunicator,
-    session_file: native::Hid,
-    session_duplicate: ffi::MPI_Comm,
+    file: native::Hid,
+    duplicate: ffi::MPI_Comm,
     group: native::Hid,
     name: &CStr,
     view: PencilArrayView<'_, T, N, M>,
@@ -155,50 +147,37 @@ where
         group: Some(group),
         ..Hdf5Resources::default()
     };
-    let (mut packed, layout) = match crate::hdf5_io::prepare_write(comm, &view) {
-        Ok(prepared) => prepared,
-        Err(error) => return Err(cleanup_session(comm, resources, error)),
-    };
-    let file = session_file;
-    let duplicate = session_duplicate;
-
-    if let Err(error) = create_type_and_space_handles(
-        comm,
-        duplicate,
-        &mut resources,
-        &layout,
-        settings,
-        T::CODE,
-        T::WIDTH,
-    ) {
-        return Err(cleanup_session(comm, resources, error));
-    }
-    if let Err(error) = create_transfer_plist(comm, duplicate, &mut resources, settings) {
-        return Err(cleanup_session(comm, resources, error));
-    }
-    *poisoned = true;
-    if let Err(error) = create_dataset_with_metadata(
-        comm,
-        duplicate,
-        file,
-        &mut resources,
-        name,
-        None,
-        view.pencil(),
-        view.extra_shape().dimensions(),
-        T::CODE,
-        T::WIDTH,
-    ) {
-        return Err(cleanup_session(comm, resources, error));
-    }
-    if let Err(error) = open_hyperslab_spaces(comm, &mut resources, &layout) {
-        return Err(cleanup_session(comm, resources, error));
-    }
-    if let Err(error) = write_payload_and_commit(comm, file, &mut resources, &layout, &mut packed) {
-        return Err(cleanup_session(comm, resources, error));
-    }
+    let result = (|| {
+        let (mut packed, layout) = crate::hdf5_io::prepare_write(comm, &view)?;
+        create_type_and_space_handles(
+            comm,
+            duplicate,
+            &mut resources,
+            &layout,
+            settings,
+            T::CODE,
+            T::WIDTH,
+        )?;
+        create_transfer_plist(comm, duplicate, &mut resources, settings)?;
+        *poisoned = true;
+        create_dataset_with_metadata(
+            comm,
+            duplicate,
+            file,
+            &mut resources,
+            name,
+            None,
+            view.pencil(),
+            view.extra_shape().dimensions(),
+            T::CODE,
+            T::WIDTH,
+        )?;
+        open_hyperslab_spaces(comm, &mut resources, &layout)?;
+        write_payload_and_commit(comm, file, &mut resources, &layout, &mut packed)
+    })();
 
     finish_session(comm, resources);
+    result?;
     #[cfg(test)]
     test_post_op(comm, 1)?;
     *poisoned = false;
@@ -207,7 +186,7 @@ where
 
 fn session_read<T, const N: usize, const M: usize>(
     comm: &mpi::topology::CartesianCommunicator,
-    session_duplicate: ffi::MPI_Comm,
+    duplicate: ffi::MPI_Comm,
     group: native::Hid,
     name: &CStr,
     mut view: PencilArrayViewMut<'_, T, N, M>,
@@ -221,52 +200,31 @@ where
         ..Hdf5Resources::default()
     };
     let mut staging = Vec::new();
-    let layout = match crate::hdf5_io::prepare_read_staging(
-        comm,
-        &view,
-        view.extra_shape().dimensions(),
-        view.len(),
-        &mut staging,
-    ) {
-        Ok(layout) => layout,
-        Err(error) => return Err(cleanup_session(comm, resources, error)),
-    };
-    let duplicate = session_duplicate;
-    if let Err(error) = validate_and_open_dataset::<T, N, M>(
-        comm,
-        duplicate,
-        &mut resources,
-        group,
-        name,
-        None,
-        view.pencil(),
-        view.extra_shape().dimensions(),
-        &layout,
-    ) {
-        return Err(cleanup_session(comm, resources, error));
-    }
-    if let Err(error) = read_payload(
-        comm,
-        duplicate,
-        &mut resources,
-        &layout,
-        &mut staging,
-        settings,
-    ) {
-        return Err(cleanup_session(comm, resources, error));
-    }
-
-    // Validate layout and allocate decode scratch before native cleanup.
-    let plan_result = prepare_physical_decode(&view, &staging);
-    if let Err(agreement) = agree_phase(comm, plan_result.is_ok(), "HDF5 read physical staging") {
-        return Err(cleanup_session(
+    let plan_result = (|| {
+        let layout = crate::hdf5_io::prepare_read_staging(
             comm,
-            resources,
-            plan_result.err().unwrap_or(agreement),
-        ));
-    }
-    let plan = plan_result.expect("HDF5 read physical staging agreement");
+            &view,
+            view.extra_shape().dimensions(),
+            view.len(),
+            &mut staging,
+        )?;
+        read_dataset_and_prepare::<T, _, N, M>(
+            comm,
+            duplicate,
+            &mut resources,
+            group,
+            name,
+            None,
+            view.pencil(),
+            view.extra_shape().dimensions(),
+            &layout,
+            &mut staging,
+            settings,
+            |staged| prepare_physical_decode(&view, staged),
+        )
+    })();
     finish_session(comm, resources);
+    let plan = plan_result?;
     #[cfg(test)]
     test_post_op(comm, 2)?;
     plan.decode_into(&staging, view.as_mut_slice());

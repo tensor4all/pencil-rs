@@ -8,13 +8,18 @@ fn array<T: Clone>(p: &Arc<Pencil<2, 1>>, dims: &[usize], value: T) -> PencilArr
 }
 
 fn pointwise(p: &Arc<Pencil<2, 1>>) {
+    let n = p.local_len();
     let mut a = array(p, &[1, 3], 0i64);
     let mut b = array(p, &[2, 1], 0i64);
-    for (i, v) in a.as_mut_slice().iter_mut().enumerate() {
-        *v = i as i64;
+    for e1 in 0..3 {
+        for k in 0..n {
+            a.as_mut_slice()[e1 * n + k] = (e1 * 2 * n + k) as i64;
+        }
     }
-    for (i, v) in b.as_mut_slice().iter_mut().enumerate() {
-        *v = 100 + i as i64;
+    for e0 in 0..2 {
+        for k in 0..n {
+            b.as_mut_slice()[e0 * n + k] = 100 + (e0 * 6 * n + k) as i64;
+        }
     }
     let mut out = array(p, &[2, 3], -1);
     let mut calls = 0;
@@ -27,7 +32,6 @@ fn pointwise(p: &Arc<Pencil<2, 1>>) {
     })
     .unwrap();
     assert_eq!(calls, out.len());
-    let n = p.local_len();
     for e1 in 0..3 {
         for e0 in 0..2 {
             let batch = e0 + 2 * e1;
@@ -43,6 +47,10 @@ fn pointwise(p: &Arc<Pencil<2, 1>>) {
             }
         }
     }
+    let mut owned_out = array(p, &[2, 3], -1);
+    pointwise2(&a, &b, &mut owned_out, |x, y| x + y + scalar).unwrap();
+    assert_eq!(owned_out.as_slice(), out.as_slice());
+
     let before = out.as_slice().to_vec();
     let bad = array(p, &[2, 2], 1);
     assert!(pointwise2(&a, &bad, &mut out, |_, _| { panic!("invalid callback") }).is_err());
@@ -273,31 +281,28 @@ fn empty_overflow_shapes(p: &Arc<Pencil<2, 1>>) {
         let input = array(p, &dims, 1i64);
         let mut output = array(p, &dims, 9i64);
         let calls = Cell::new(0);
+        let bump = || calls.set(calls.get() + 1);
         pointwise2(&input, &input, &mut output, |_, _| {
-            calls.set(calls.get() + 1);
+            bump();
             0
         })
         .unwrap();
-        assert_eq!(calls.get(), 0);
         assert!(output.is_empty());
-        let calls = Cell::new(0);
         assert_eq!(
             zip_sum_by(&input.view(), &input.view(), |_, _| {
-                calls.set(calls.get() + 1);
+                bump();
                 1i64
             })
             .unwrap(),
             0
         );
-        assert_eq!(calls.get(), 0);
-        let calls = Cell::new(0);
         assert_eq!(
             map_reduce2(
                 &input.view(),
                 &input.view(),
                 0i64,
                 |_, _| {
-                    calls.set(calls.get() + 1);
+                    bump();
                     1i64
                 },
                 |x, y| x + y
@@ -356,69 +361,56 @@ fn preparation_failures(topology: &Arc<MpiTopology<1>>) {
 // there the layout check still wins over an invalid right extent.
 fn pointwise_two_input_error_precedence(p: &Arc<Pencil<2, 1>>) {
     let other = Pencil::new(p.topology().clone(), *p.global_shape(), [0]).unwrap();
+    let check_views = |left: &PencilArray<i64, 2, 1>,
+                       right: &PencilArray<i64, 2, 1>,
+                       expected: PointwiseError| {
+        let mut out = array(p, &[2, 3], -1i64);
+        let calls = Cell::new(0);
+        let error = pointwise2_views(left.view(), right.view(), out.view_mut(), |_, _| {
+            calls.set(calls.get() + 1);
+            0
+        })
+        .unwrap_err();
+        assert_eq!((error, calls.get()), (expected, 0));
+        assert!(out.as_slice().iter().all(|&value| value == -1));
+    };
+    let check_in_place = |right: &PencilArray<i64, 2, 1>, expected: PointwiseError| {
+        let mut dst = array(p, &[2, 3], -1i64);
+        let calls = Cell::new(0);
+        let error = pointwise2_in_place_views(dst.view_mut(), right.view(), |_, _| {
+            calls.set(calls.get() + 1);
+            0
+        })
+        .unwrap_err();
+        assert_eq!((error, calls.get()), (expected, 0));
+        assert!(dst.as_slice().iter().all(|&value| value == -1));
+    };
 
-    let left = array(p, &[2, 2], 1i64);
-    let right = array(&other, &[2, 3], 2i64);
-    let mut out = array(p, &[2, 3], -1i64);
-    let calls = Cell::new(0);
-    let error = pointwise2_views(left.view(), right.view(), out.view_mut(), |_, _| {
-        calls.set(calls.get() + 1);
-        0
-    })
-    .unwrap_err();
-    assert_eq!(error, PointwiseError::IncompatiblePencils);
-    assert_eq!(calls.get(), 0);
-    assert!(out.as_slice().iter().all(|&value| value == -1));
-
-    let left = array(p, &[2], 1i64);
-    let right = array(p, &[2, 2], 2i64);
-    let mut out = array(p, &[2, 3], -1i64);
-    let calls = Cell::new(0);
-    let error = pointwise2_views(left.view(), right.view(), out.view_mut(), |_, _| {
-        calls.set(calls.get() + 1);
-        0
-    })
-    .unwrap_err();
-    assert_eq!(
-        error,
+    check_views(
+        &array(p, &[2, 2], 1),
+        &array(&other, &[2, 3], 2),
+        PointwiseError::IncompatiblePencils,
+    );
+    check_views(
+        &array(p, &[2], 1),
+        &array(p, &[2, 2], 2),
         PointwiseError::ExtraRankMismatch {
             expected: 2,
             actual: 1,
-        }
+        },
     );
-    assert_eq!(calls.get(), 0);
-    assert!(out.as_slice().iter().all(|&value| value == -1));
-
-    let mut destination = array(p, &[2, 3], -1i64);
-    let right = array(&other, &[2, 2], 2i64);
-    let calls = Cell::new(0);
-    let error = pointwise2_in_place_views(destination.view_mut(), right.view(), |_, _| {
-        calls.set(calls.get() + 1);
-        0
-    })
-    .unwrap_err();
-    assert_eq!(error, PointwiseError::IncompatiblePencils);
-    assert_eq!(calls.get(), 0);
-    assert!(destination.as_slice().iter().all(|&value| value == -1));
-
-    let mut destination = array(p, &[2, 3], -1i64);
-    let right = array(p, &[2, 2], 2i64);
-    let calls = Cell::new(0);
-    let error = pointwise2_in_place_views(destination.view_mut(), right.view(), |_, _| {
-        calls.set(calls.get() + 1);
-        0
-    })
-    .unwrap_err();
-    assert_eq!(
-        error,
+    check_in_place(
+        &array(&other, &[2, 2], 2),
+        PointwiseError::IncompatiblePencils,
+    );
+    check_in_place(
+        &array(p, &[2, 2], 2),
         PointwiseError::ExtraExtentMismatch {
             axis: 1,
             output: 3,
             input: 2,
-        }
+        },
     );
-    assert_eq!(calls.get(), 0);
-    assert!(destination.as_slice().iter().all(|&value| value == -1));
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Collective, metadata-only catalog readers.
 use crate::mpi_io::{
     FileGuard, FileOpenMode, HEADER_PREFIX_BYTES, V1HeaderDefect, agree_file_error_handler,
-    decode_v1_catalog, duplicate_comm, finish_resources, open_file_collective, path_bytes,
+    decode_v1_catalog, duplicate_comm, finish_resources, open_guarded, path_bytes,
     root_read_broadcast, v1_header_len,
 };
 use crate::named_mpi::scan_file_bounded;
@@ -156,14 +156,7 @@ fn agree_path(c: &CartesianCommunicator, p: &Path) -> Result<CString, CatalogErr
         });
     }
     let s = local.expect("path validity agreed");
-    let n = s.len();
-    let mut lo = 0;
-    let mut hi = 0;
-    c.all_reduce_into(&(n as u64), &mut lo, SystemOperation::min());
-    c.all_reduce_into(&(n as u64), &mut hi, SystemOperation::max());
-    if lo != hi || n > MAX_DESCRIPTOR_BYTES {
-        return Err(IoError::CollectiveDescriptorMismatch.into());
-    }
+    crate::options::agree_values(c, &[s.len() as u64])?;
     agree_bytes(c, s)?;
     Ok(crate::mpi_io::path_cstring(p)?)
 }
@@ -195,32 +188,23 @@ fn read_at(
 fn open<P: AsRef<Path>>(
     c: &CartesianCommunicator,
     p: P,
-) -> Result<(crate::mpi_io::CommGuard, ffi::MPI_File), CatalogError> {
+) -> Result<(crate::mpi_io::CommGuard, FileGuard), CatalogError> {
     let p = agree_path(c, p.as_ref())?;
-    let d = duplicate_comm(c)?;
-    let f = match open_file_collective(c, &d, &p, FileOpenMode::Read, None, |code| {
-        code.map(|code| IoError::Mpi {
-            operation: "MPI_File_open",
-            code,
-        })
-        .unwrap_or(IoError::CollectivePrecondition {
-            phase: "catalog file open",
-        })
-    }) {
-        Ok(file) => file.raw,
-        Err(error) => {
-            crate::mpi_io::finish_comm(c, d);
-            return Err(error.into());
-        }
-    };
-    if let Err(error) = agree_file_error_handler(c, f, "catalog file error handler", |_| None) {
-        close(c, d, f);
+    let (file, d) = open_guarded(
+        c,
+        duplicate_comm(c)?,
+        &p,
+        FileOpenMode::Read,
+        None,
+        Some("catalog file open"),
+    )?;
+    if let Err(error) =
+        agree_file_error_handler(c, file.raw, "catalog file error handler", |_| None)
+    {
+        finish_resources(c, d, file, None);
         return Err(error.into());
     }
-    Ok((d, f))
-}
-fn close(c: &CartesianCommunicator, d: crate::mpi_io::CommGuard, f: ffi::MPI_File) {
-    finish_resources(c, d, FileGuard { raw: f }, None);
+    Ok((d, file))
 }
 
 fn catalog_header_defect(defect: V1HeaderDefect) -> CatalogError {
@@ -257,7 +241,7 @@ pub fn read_mpi_catalog<P: AsRef<Path>>(
     catalog_header(c, MPI_CATALOG_OP)?;
     let (d, f) = open(c, p)?;
     let r = (|| {
-        let native_size = ffi::file_get_size(f);
+        let native_size = ffi::file_get_size(f.raw);
         agree(c, native_size.is_ok(), "MPI_File_get_size")?;
         let size = usize::try_from(native_size.map_err(|x| IoError::Mpi {
             operation: "MPI_File_get_size",
@@ -268,19 +252,19 @@ pub fn read_mpi_catalog<P: AsRef<Path>>(
         if size < HEADER_PREFIX_BYTES {
             return Err(CatalogError::Malformed("header"));
         }
-        let pre: [u8; HEADER_PREFIX_BYTES] = read_at(c, f, 0, HEADER_PREFIX_BYTES)?
+        let pre: [u8; HEADER_PREFIX_BYTES] = read_at(c, f.raw, 0, HEADER_PREFIX_BYTES)?
             .try_into()
             .expect("catalog reads the complete v1 prefix");
         let file_size = u64::try_from(size).map_err(|_| CatalogError::Malformed("size"))?;
         // The file bound is decided before the type descriptor and the payload
         // offset, so a truncated header keeps the bounds defect.
         let hl = v1_header_len(&pre, file_size).map_err(catalog_header_defect)?;
-        let h = read_at(c, f, 0, hl)?;
+        let h = read_at(c, f.raw, 0, hl)?;
         let metadata = decode_v1_catalog(&h, file_size).map_err(catalog_header_defect)?;
         Ok(vec![metadata])
     })();
     let agreement = agree(c, r.is_ok(), "catalog result validation");
-    close(c, d, f);
+    finish_resources(c, d, f, None);
     if r.is_ok() {
         agreement?;
     }
@@ -324,7 +308,7 @@ pub fn read_mpi_named_catalog<P: AsRef<Path>>(
     catalog_header(c, NAMED_CATALOG_OP)?;
     let (d, f) = open(c, p)?;
     let r = (|| {
-        let (records, tail, size) = scan_file_bounded(c, f, 65_536).map_err(|e| match e {
+        let (records, tail, size) = scan_file_bounded(c, f.raw, 65_536).map_err(|e| match e {
             crate::NamedIoError::InvalidTail => CatalogError::InvalidTail,
             crate::NamedIoError::Io(e) => CatalogError::Io(e),
             _ => CatalogError::InvalidTail,
@@ -340,7 +324,7 @@ pub fn read_mpi_named_catalog<P: AsRef<Path>>(
             .collect()
     })();
     let agreement = agree(c, r.is_ok(), "catalog result validation");
-    close(c, d, f);
+    finish_resources(c, d, f, None);
     if r.is_ok() {
         agreement?;
     }

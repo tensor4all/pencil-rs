@@ -3,6 +3,7 @@ import PencilSpec.Spec.IoPersistence
 import PencilSpec.Algorithm.IoChunkedRaw
 import PencilSpec.Impl.MpiProtocolKernel
 import PencilSpec.Impl.MpiProtocolKernelRefinement
+import PencilSpec.Impl.RefinementCommon
 
 /-!
 # Rust-to-Algorithm-to-Spec refinement for the chunked and raw MPI checks
@@ -35,51 +36,11 @@ namespace PencilSpec.Impl.ChunkedRawRefinement
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Spec.IoPersistence PencilSpec.Algorithm.IoChunkedRaw PencilSpec.Algorithm.IoFormat
 open PencilSpec.Impl.MpiProtocolKernel PencilSpec.Impl.MpiProtocolKernelRefinement
+open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists usize_max_eq usize_max_ge usize_max_le
+  usize_val_le_max cast_u64_val i64_max_val u64_max_eq u64_bne_iff usize_bne_iff
+  getElem!_set_eq getElem_eq_getElem!)
 
-/-! ## WP and scalar helpers -/
-
-private theorem wp_spec_to_exists {α : Type} {m : Result α} {P : α → Prop} (h : m ⦃ P ⦄) :
-    ∃ v, m = ok v ∧ P v := by
-  cases hm : m with
-  | ret v =>
-    rw [hm] at h
-    exact ⟨v, rfl, (WP.spec_ok v).1 h⟩
-  | vis e k =>
-    rw [hm, WP.spec_vis] at h
-    exact False.elim h
-  | div =>
-    rw [hm, WP.spec_div] at h
-    exact False.elim h
-
-private theorem usize_max_eq : Usize.max = 2 ^ System.Platform.numBits - 1 := by
-  simp [Usize.max, Usize.numBits]
-
-private theorem usize_max_ge : 2 ^ 32 - 1 ≤ Usize.max := by
-  rw [usize_max_eq]
-  cases System.Platform.numBits_eq with
-  | inl h => rw [h]
-  | inr h => rw [h]; norm_num
-
-private theorem usize_max_le : Usize.max ≤ 2 ^ 64 - 1 := by
-  rw [usize_max_eq]
-  cases System.Platform.numBits_eq with
-  | inl h => rw [h]; norm_num
-  | inr h => rw [h]
-
-private theorem usize_le_max (x : Std.Usize) : x.val ≤ Usize.max := by
-  have h : x.val < 2 ^ System.Platform.numBits := x.hBounds
-  rw [usize_max_eq]
-  omega
-
-private theorem cast_to_u64_val (x : Std.Usize) : (UScalar.cast .U64 x).val = x.val := by
-  rw [UScalar.cast_val_eq]
-  apply Nat.mod_eq_of_lt
-  have h1 := usize_le_max x
-  have h2 := usize_max_le
-  simp; omega
-
-private theorem i64_max_val : (IScalar.hcast .U64 core.num.I64.MAX).val = 2 ^ 63 - 1 := by
-  simp [core.num.I64.MAX, I64.rMax]
+/-! ## Scalar helpers -/
 
 private theorem i64_rmax_u64 : (I64.rMax % 18446744073709551616).toNat = 9223372036854775807 := by
   simp [I64.rMax]
@@ -88,8 +49,6 @@ private theorem bmod_small_64 (x : ℕ) (h : x ≤ 9223372036854775807) :
     (x : ℤ).bmod 18446744073709551616 = x := by
   rw [Int.bmod_def, Int.emod_eq_of_lt (by omega) (by omega)]
   split_ifs <;> omega
-
-private theorem u64_max_eq : U64.max = 2 ^ 64 - 1 := by simp [U64.max, U64.numBits]
 
 /-! ## Rank step and raw payload checks -/
 
@@ -183,45 +142,6 @@ theorem raw_component_width_spec (type_code : Std.U64) (width : Std.Usize) :
 
 /-! ## Chunked framing words -/
 
--- `MpiProtocolKernelRefinement` keeps its `le_word` lemmas private; this is the same proof.
-private theorem fromLEBytes_toNat (l : List Byte) :
-    (BitVec.fromLEBytes l).toNat = leValue (l.map BitVec.toNat) := by
-  induction l with
-  | nil => simp [BitVec.fromLEBytes, leValue]
-  | cons b l ih =>
-    have hb : b.toNat < 2 ^ 8 := b.isLt
-    have hl : (BitVec.fromLEBytes l).toNat < 2 ^ (8 * l.length) := (BitVec.fromLEBytes l).isLt
-    rw [BitVec.fromLEBytes, BitVec.toNat_or, BitVec.toNat_shiftLeft, BitVec.toNat_setWidth,
-      BitVec.toNat_setWidth, ih] at *
-    simp only [List.length_cons, List.map_cons, leValue]
-    set x := leValue (List.map BitVec.toNat l)
-    have hw : 2 ^ 8 ≤ 2 ^ (8 * (l.length + 1)) := Nat.pow_le_pow_right (by norm_num) (by omega)
-    have hx : x < 2 ^ (8 * (l.length + 1)) :=
-      lt_of_lt_of_le hl (Nat.pow_le_pow_right (by norm_num) (by omega))
-    have hs : x <<< 8 < 2 ^ (8 * (l.length + 1)) := by
-      rw [Nat.shiftLeft_eq, show 8 * (l.length + 1) = 8 * l.length + 8 by ring, pow_add]
-      exact Nat.mul_lt_mul_of_pos_right hl (by norm_num)
-    rw [Nat.mod_eq_of_lt (lt_of_lt_of_le hb hw), Nat.mod_eq_of_lt hx, Nat.mod_eq_of_lt hs,
-      Nat.or_comm, ← Nat.shiftLeft_add_eq_or_of_lt hb, Nat.shiftLeft_eq]
-    ring
-
-private theorem from_le_bytes_val (a : Array Std.U8 8#usize) :
-    (core.num.U64.from_le_bytes a).val = leValue (a.val.map (·.val)) := by
-  simp only [core.num.U64.from_le_bytes, UScalar.val, BitVec.toNat_cast, fromLEBytes_toNat,
-    List.map_map]
-  rfl
-
-private theorem le_word_spec (bytes : Slice Std.U8) (o : Std.Usize) (h : o.val + 8 ≤ bytes.length) :
-    ∃ w, le_word bytes o = ok w ∧ w.val = wordAt bytes.val o.val := by
-  apply wp_spec_to_exists
-  unfold le_word
-  step*
-  rw [from_le_bytes_val]
-  have hl : o.val + 8 ≤ bytes.val.length := h
-  simp only [wordAt, Array.make, last_post, i_post, i1_post, i2_post, i3_post, i4_post, i5_post,
-    i6_post, i7_post, i8_post, i9_post, i10_post, i11_post, i12_post, i13_post]
-  simp (disch := omega) [List.range_succ]
-
 @[local step]
 private theorem le_word_step (bytes : Slice Std.U8) (o : Std.Usize) (h : o.val + 8 ≤ bytes.length) :
     le_word bytes o ⦃ w => w.val = wordAt bytes.val o.val ⦄ := by
@@ -240,14 +160,6 @@ private theorem chunked_magic_val :
 def toResult {α : Type} : Option α → core.result.Result α MpiProtocolKernelError
   | some a => .Ok a
   | none => .Err .InvalidChunkedMetadata
-
-private theorem u64_bne_iff (x y : Std.U64) : (x != y) = true ↔ x.val ≠ y.val := by
-  simp only [bne_iff_ne, ne_eq]
-  exact ⟨fun h e => h (UScalar.eq_of_val_eq e), fun h e => h (e ▸ rfl)⟩
-
-private theorem usize_bne_iff (x y : Std.Usize) : (x != y) = true ↔ x.val ≠ y.val := by
-  simp only [bne_iff_ne, ne_eq]
-  exact ⟨fun h e => h (UScalar.eq_of_val_eq e), fun h e => h (e ▸ rfl)⟩
 
 private theorem chunked_prefix_eq : CHUNKED_PREFIX_BYTES = 96#usize := by
   unfold CHUNKED_PREFIX_BYTES; rfl
@@ -271,7 +183,7 @@ private theorem magic_lift :
   rfl
 
 private theorem usize_max_cast : (UScalar.cast .U64 core.num.Usize.MAX).val = Usize.max := by
-  rw [cast_to_u64_val]; simp [core.num.Usize.MAX]
+  rw [cast_u64_val]; simp [core.num.Usize.MAX]
 
 /-- The prefix check on natural numbers: the 96-byte prefix of `Spec.IoPersistence`, the
 `PNCHUNK4` magic, version 4, and a declared length of at least the prefix, at most 1 MiB and
@@ -289,7 +201,7 @@ theorem chunked_validate_prefix_refines_spec (pfx : Slice Std.U8) (file_size : S
   unfold chunked_validate_prefix
   simp only [max_header_bytes_eq, chunked_prefix_eq, chunked_version_eq, magic_lift, bind_ok]
   have hM := usize_max_ge
-  have hf := usize_le_max file_size
+  have hf := usize_val_le_max file_size
   have hmax := usize_max_cast
   step*
   all_goals
@@ -319,8 +231,8 @@ theorem chunked_parse_scalar_header_refines_spec (bytes : Slice Std.U8) (file_si
   unfold chunked_parse_scalar_header
   simp only [chunked_prefix_eq, chunked_version_eq, magic_lift, bind_ok]
   have hM := usize_max_ge
-  have hf := usize_le_max file_size
-  have hl := usize_le_max (Slice.len bytes)
+  have hf := usize_val_le_max file_size
+  have hl := usize_val_le_max (Slice.len bytes)
   have hmax := usize_max_cast
   step*
   all_goals
@@ -346,7 +258,7 @@ theorem chunked_parse_ranks_refines_spec (bytes : Slice Std.U8) :
   simp only [chunked_prefix_eq]
   have hM := usize_max_ge
   have hr : (UScalar.cast .U64 MAX_PROTOCOL_RANK).val = 1024 := by
-    rw [cast_to_u64_val, max_rank_val]
+    rw [cast_u64_val, max_rank_val]
   step*
   all_goals
     first
@@ -665,7 +577,7 @@ private theorem chunked_layout_valid_spec (global extra grid decomp perm : Slice
         (grid.val.map (·.val)) (decomp.val.map (·.val)) (perm.val.map (·.val)) ranks.val) ⦄ := by
   unfold chunked_layout_valid layoutValidSpec
   have hr := max_rank_val
-  have hrk := usize_le_max ranks
+  have hrk := usize_val_le_max ranks
   simp only [List.length_map]
   step*
   all_goals
@@ -718,7 +630,7 @@ private theorem chunked_header_len_spec (n e m ranks : Std.Usize) (hn : n.val �
     have hi2 : i2.val = m.val + 2 * n.val + 2 := by omega
     rw [hi2] at o_post
     subst_vars
-    simp only [Option.map_none, Option.map_some, gt_iff_lt, UScalar.lt_equiv, cast_to_u64_val,
+    simp only [Option.map_none, Option.map_some, gt_iff_lt, UScalar.lt_equiv, cast_u64_val,
       not_lt, show (1048576#u64).val = 1048576 from rfl] at *
     split_ifs <;> first | rfl | omega | (simp only [Option.some.injEq]; omega)
 
@@ -804,14 +716,14 @@ private theorem chunked_payload_end_spec (header_len : Std.Usize) (global extra 
     obtain ⟨-, hen, -⟩ := o4_post
     rw [ht] at ht1
     rw [ht1] at hen
-    simp only [gt_iff_lt, UScalar.lt_equiv, cast_to_u64_val] at *
+    simp only [gt_iff_lt, UScalar.lt_equiv, cast_u64_val] at *
     rw [ite_eq_right (fun h => by omega)]; rfl
   · obtain ⟨h2, ht, -⟩ := o2_post
     obtain ⟨h3, ht1, -⟩ := o3_post
     obtain ⟨h4, hen, -⟩ := o4_post
     rw [ht] at ht1 h3
     rw [ht1] at hen h4
-    simp only [gt_iff_lt, UScalar.lt_equiv, cast_to_u64_val, not_lt] at *
+    simp only [gt_iff_lt, UScalar.lt_equiv, cast_u64_val, not_lt] at *
     rw [ite_eq_left (by omega)]
     simp only [Option.map_some, hen]
 
@@ -1055,15 +967,6 @@ private theorem chunk_loop_spec (chunk : Slice Std.U8 → Std.Usize → Result (
   · refine ⟨rfl, by simp, by simp, fun j => ?_⟩
     simp
 
-private theorem getElem!_set_eq {α : Type} [Inhabited α] (l : List α) (i j : ℕ) (x : α)
-    (hi : i < l.length) : (l.set i x)[j]! = if i = j then x else l[j]! := by
-  simp only [List.getElem!_eq_getElem?_getD, List.getElem?_set, hi, ↓reduceIte]
-  split <;> rfl
-
-private theorem getElem!_eq_getElem {l : List Std.U8} {i : ℕ} (h : i < l.length) :
-    l[i] = l[i]! := by
-  simp [List.getElem!_eq_getElem?_getD, List.getElem?_eq_getElem h]
-
 private theorem reverse4_spec (b : Slice Std.U8) (st : Std.Usize) (h : st.val + 4 ≤ b.length) :
     reverse4 b st ⦃ out => ChunkReversed b st.val 4 out ⦄ := by
   have hl : st.val + 4 ≤ b.val.length := h
@@ -1074,7 +977,7 @@ private theorem reverse4_spec (b : Slice Std.U8) (st : Std.Usize) (h : st.val + 
   simp only [Slice.set_val_eq]
   repeat rw [getElem!_set_eq _ _ _ _ (by (try simp only [List.length_set]); scalar_tac)]
   simp only [i_post, i1_post, i2_post] at *
-  repeat rw [getElem!_eq_getElem (by scalar_tac)]
+  repeat rw [getElem_eq_getElem! _ _ (by scalar_tac)]
   split_ifs <;> first | omega | (congr 1; omega) | rfl
 
 private theorem reverse8_spec (b : Slice Std.U8) (st : Std.Usize) (h : st.val + 8 ≤ b.length) :
@@ -1087,7 +990,7 @@ private theorem reverse8_spec (b : Slice Std.U8) (st : Std.Usize) (h : st.val + 
   simp only [Slice.set_val_eq]
   repeat rw [getElem!_set_eq _ _ _ _ (by (try simp only [List.length_set]); scalar_tac)]
   simp only [i_post, i1_post, i2_post, i3_post, i4_post, i5_post, i6_post] at *
-  repeat rw [getElem!_eq_getElem (by scalar_tac)]
+  repeat rw [getElem_eq_getElem! _ _ (by scalar_tac)]
   by_cases hin : st.val ≤ j ∧ j < st.val + 8
   · obtain ⟨k, rfl⟩ : ∃ k, j = st.val + k := ⟨j - st.val, by omega⟩
     have hk : k < 8 := by omega

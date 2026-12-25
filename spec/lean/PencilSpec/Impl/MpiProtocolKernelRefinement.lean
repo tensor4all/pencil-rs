@@ -4,6 +4,7 @@ import PencilSpec.Algorithm.IoFormat
 import PencilSpec.Algorithm.IoSession.NamedScan
 import PencilSpec.Impl.FormatKernelRefinement
 import PencilSpec.Impl.MpiProtocolKernel
+import PencilSpec.Impl.RefinementCommon
 
 /-!
 # Rust-to-Algorithm-to-Spec refinement for the `pencil-io` MPI protocol kernel
@@ -36,25 +37,12 @@ namespace PencilSpec.Impl.MpiProtocolKernelRefinement
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Spec.IoPersistence PencilSpec.Algorithm.IoFormat PencilSpec.Algorithm.IoSession
 open PencilSpec.Impl.MpiProtocolKernel
+open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists eq_ok_of_spec getElem!_set_eq
+  ite_taken ite_not_taken u64_bne_iff u64_max_eq usize_max_eq u64_eq_iff cast_to_usize_val
+  cast_u64_val i64_max_val usize_val_le_max usize_max_le usize_max_ge lift_wp u64_val_le
+  usize_lt_two_pow_64)
 
-/-! ## WP and scalar helpers -/
-
-private theorem wp_spec_to_exists {α : Type} {m : Result α} {P : α → Prop} (h : m ⦃ P ⦄) :
-    ∃ v, m = ok v ∧ P v := by
-  cases hm : m with
-  | ret v =>
-    rw [hm] at h
-    exact ⟨v, rfl, (WP.spec_ok v).1 h⟩
-  | vis e k =>
-    rw [hm, WP.spec_vis] at h
-    exact False.elim h
-  | div =>
-    rw [hm, WP.spec_div] at h
-    exact False.elim h
-
-private theorem eq_ok_of_spec {α : Type} {m : Result α} {x : α} (h : m ⦃ r => r = x ⦄) : m = ok x := by
-  obtain ⟨v, hv, rfl⟩ := wp_spec_to_exists h
-  exact hv
+/-! ## Little-endian wire words -/
 
 def leValue : List ℕ → ℕ
   | [] => 0
@@ -63,7 +51,7 @@ def leValue : List ℕ → ℕ
 def wordAt (bytes : List Std.U8) (offset : ℕ) : ℕ :=
   leValue ((List.range 8).map fun i => (bytes[offset + i]!).val)
 
-private theorem fromLEBytes_toNat (l : List Byte) :
+theorem fromLEBytes_toNat (l : List Byte) :
     (BitVec.fromLEBytes l).toNat = leValue (l.map BitVec.toNat) := by
   induction l with
   | nil => simp [BitVec.fromLEBytes, leValue]
@@ -84,13 +72,13 @@ private theorem fromLEBytes_toNat (l : List Byte) :
       Nat.or_comm, ← Nat.shiftLeft_add_eq_or_of_lt hb, Nat.shiftLeft_eq]
     ring
 
-private theorem from_le_bytes_val (a : Array Std.U8 8#usize) :
+theorem from_le_bytes_val (a : Array Std.U8 8#usize) :
     (core.num.U64.from_le_bytes a).val = leValue (a.val.map (·.val)) := by
   simp only [core.num.U64.from_le_bytes, UScalar.val, BitVec.toNat_cast, fromLEBytes_toNat,
     List.map_map]
   rfl
 
-private theorem le_word_spec (bytes : Slice Std.U8) (o : Std.Usize) (h : o.val + 8 ≤ bytes.length) :
+theorem le_word_spec (bytes : Slice Std.U8) (o : Std.Usize) (h : o.val + 8 ≤ bytes.length) :
     ∃ w, le_word bytes o = ok w ∧ w.val = wordAt bytes.val o.val := by
   apply wp_spec_to_exists
   unfold le_word
@@ -100,11 +88,6 @@ private theorem le_word_spec (bytes : Slice Std.U8) (o : Std.Usize) (h : o.val +
   simp only [wordAt, Array.make, last_post, i_post, i1_post, i2_post, i3_post, i4_post, i5_post,
     i6_post, i7_post, i8_post, i9_post, i10_post, i11_post, i12_post, i13_post]
   simp (disch := omega) [List.range_succ]
-
-private theorem getElem!_set_eq {α : Type} [Inhabited α] (l : List α) (i j : ℕ) (x : α)
-    (hi : i < l.length) : (l.set i x)[j]! = if i = j then x else l[j]! := by
-  simp only [List.getElem!_eq_getElem?_getD, List.getElem?_set, hi, ↓reduceIte]
-  split <;> rfl
 
 private theorem put_word_spec (bytes : Slice Std.U8) (o : Std.Usize) (value : Std.U64)
     (h : o.val + 8 ≤ bytes.length) :
@@ -143,12 +126,6 @@ private theorem to_le_bytes_leValue (value : Std.U64) :
   have hc : ((·.val) ∘ (@UScalar.mk .U8)) = BitVec.toNat := rfl
   rw [hc, ← fromLEBytes_toNat, BitVec.fromLEBytes_toLEBytes (by decide)]
   rw [BitVec.toNat_cast]; rfl
-
-private theorem ite_not_taken {α : Type} {c : Prop} [Decidable c] {a b : α} (h : ¬ c) :
-    (if c then a else b) = b := by simp [h]
-
-private theorem ite_taken {α : Type} {c : Prop} [Decidable c] {a b : α} (h : c) :
-    (if c then a else b) = a := by simp [h]
 
 private theorem wordAt_written (b bytes : List Std.U8) (o : ℕ) (value : Std.U64)
     (hb : ∀ j, b[j]! = if o ≤ j ∧ j < o + 8
@@ -358,10 +335,6 @@ private theorem v1_magic_bytes : V1_MAGIC.val.map (·.val) = v1Magic := by
   simp only [Array.make_val, List.map_cons, List.map_nil]
   rfl
 
-private theorem u64_bne_iff (x y : Std.U64) : (x != y) = true ↔ x.val ≠ y.val := by
-  simp only [bne_iff_ne, ne_eq]
-  exact ⟨fun h e => h (UScalar.eq_of_val_eq e), fun h e => h (e ▸ rfl)⟩
-
 private theorem v1_magic_iff (bytes : List Std.U8) (h : 8 ≤ bytes.length) :
     wordAt bytes 0 = leValue v1Magic ↔ (bytes.take 8).map (·.val) = v1Magic := by
   rw [wordAt_eq_magic_iff bytes 0 v1Magic rfl (by decide) h, List.drop_zero]
@@ -416,9 +389,6 @@ theorem check_v1_reserved_spec (pfx : Array Std.U8 96#usize) :
   unfold check_v1_reserved
   step*
 
-
-private theorem u64_max_eq : U64.max = 2 ^ 64 - 1 := by simp [U64.max, U64.numBits]
-
 /-- The v1 header length rule on natural numbers. -/
 def v1ExpectedSpec (n e g : ℕ) : core.result.Result ℕ MpiProtocolKernelError :=
   if 2 ^ 64 - 1 < n + e + g + n then .Err .InvalidHeaderDimensions
@@ -442,9 +412,6 @@ theorem v1_expected_header_len_spec (n e g : Std.U64) :
     simp only [u64_max_eq, h96] at *
     unfold v1ExpectedSpec
     split_ifs <;> simp_all [resultVal] <;> omega
-
-private theorem usize_max_eq : Usize.max = 2 ^ System.Platform.numBits - 1 := by
-  simp [Usize.max, Usize.numBits]
 
 private theorem bmod_small (x : ℕ) (h : x ≤ 2147483647) : (x : ℤ).bmod 4294967296 = x := by
   rw [Int.bmod_def]
@@ -577,9 +544,6 @@ theorem named_container_header_spec :
   · rw [w5.2 24 (by omega), w3.2 24 (by omega), w1.2 24 (by omega), s_post]
     simpa using wordAt_zeros 32 24 (by omega)
 
-private theorem u64_eq_iff (x y : Std.U64) : x = y ↔ x.val = y.val :=
-  ⟨fun h => h ▸ rfl, fun h => UScalar.eq_of_val_eq h⟩
-
 theorem valid_named_container_header_spec (h : Array Std.U8 32#usize) :
     valid_named_container_header h = ok (decide ((h.val.take 8).map (·.val) = namedMagic ∧
       wordAt h.val 8 = 4 ∧ wordAt h.val 16 = 32 ∧ wordAt h.val 24 = 0)) := by
@@ -598,40 +562,6 @@ theorem valid_named_container_header_self :
   obtain ⟨h, hh, h1, h2, h3, h4⟩ := named_container_header_spec
   rw [hh, bind_ok, valid_named_container_header_spec]
   simp [h1, h2, h3, h4]
-
-private theorem cast_to_usize_val (x : Std.U64) (h : x.val ≤ Usize.max) :
-    (UScalar.cast .Usize x).val = x.val := by
-  rw [UScalar.cast_val_eq]
-  apply Nat.mod_eq_of_lt
-  have := Nat.one_le_two_pow (n := System.Platform.numBits)
-  rw [usize_max_eq] at h
-  simp; omega
-private theorem cast_to_u64_val (x : Std.Usize) : (UScalar.cast .U64 x).val = x.val := by
-  rw [UScalar.cast_val_eq]
-  apply Nat.mod_eq_of_lt
-  have h1 : x.val < 2 ^ System.Platform.numBits := x.hBounds
-  cases System.Platform.numBits_eq with
-  | inl h => rw [h] at h1; simp; omega
-  | inr h => rw [h] at h1; simp; omega
-private theorem i64_max_val : (IScalar.hcast .U64 core.num.I64.MAX).val = 2 ^ 63 - 1 := by
-  simp [core.num.I64.MAX, I64.rMax]
-
-private theorem usize_le_max (x : Std.Usize) : x.val ≤ Usize.max := by
-  have h : x.val < 2 ^ System.Platform.numBits := x.hBounds
-  rw [usize_max_eq]
-  omega
-
-private theorem usize_max_le : Usize.max ≤ 2 ^ 64 - 1 := by
-  rw [usize_max_eq]
-  cases System.Platform.numBits_eq with
-  | inl h => rw [h]; norm_num
-  | inr h => rw [h]
-
-private theorem usize_max_ge : 2 ^ 32 - 1 ≤ Usize.max := by
-  rw [usize_max_eq]
-  cases System.Platform.numBits_eq with
-  | inl h => rw [h]
-  | inr h => rw [h]; norm_num
 
 private theorem record_magic_bytes : RECORD_MAGIC.val.map (·.val) = recordMagic := by
   unfold RECORD_MAGIC
@@ -672,13 +602,13 @@ theorem parse_named_record_header_spec (rh : Array Std.U8 72#usize) (cursor file
   have hr : NAMED_RECORD_HEADER_BYTES.val = 72 := by unfold NAMED_RECORD_HEADER_BYTES; rfl
   have hm1 : (core.num.U64.from_le_bytes RECORD_MAGIC).val = leValue recordMagic := by
     rw [from_le_bytes_val, record_magic_bytes]
-  have hb1 : file_size.val ≤ Usize.max := usize_le_max file_size
+  have hb1 : file_size.val ≤ Usize.max := usize_val_le_max file_size
   have hM : 2 ^ 32 - 1 ≤ Usize.max := usize_max_ge
   have hM' : Usize.max ≤ 2 ^ 64 - 1 := usize_max_le
   step*
   all_goals
     simp_all only [u64_bne_iff, not_not, ne_eq, UScalar.lt_equiv,
-      cast_to_u64_val, i64_max_val, Array.val_to_slice, u64_max_eq]
+      cast_u64_val, i64_max_val, Array.val_to_slice, u64_max_eq]
   all_goals
     unfold parseHeaderSpec
     dsimp only
@@ -720,19 +650,6 @@ theorem parse_named_record_header_refines_validHeader (rh : Array Std.U8 72#usiz
     rw [hv, hname, hml, hpl, htot]
 
 /-! ## Collection payload limits -/
-
-private lemma lift_wp {α : Type} (x : α) : lift x ⦃ y => x = y ⦄ := by
-  simp [lift, WP.spec_ok]
-
-private lemma u64_val_le (x : Std.U64) : x.val ≤ 2 ^ 64 - 1 := by
-  have h : x.val < 2 ^ 64 := by simpa using x.hBounds
-  omega
-
-private lemma usize_lt_two_pow_64 (x : Std.Usize) : x.val < 2 ^ 64 := by
-  have h1 : x.val < 2 ^ System.Platform.numBits := x.hBounds
-  cases System.Platform.numBits_eq with
-  | inl h32 => rw [h32] at h1; omega
-  | inr h64 => rw [h64] at h1; omega
 
 /-- The `collections.rs` global payload rule on natural numbers. -/
 def globalPayloadSpec (kind : GlobalPayloadKind) (global extra : List ℕ) (width wordMax : ℕ) :
@@ -777,7 +694,7 @@ private theorem checked_prefix_u64_spec (start : Std.U64) (values : Slice Std.Us
       intro y hy
       apply WP.spec_bind (lift_wp _)
       intro o ho
-      have hyv : y.val = x.val := by rw [← hy, cast_to_u64_val]
+      have hyv : y.val = x.val := by rw [← hy, cast_u64_val]
       have hchk := U64.checked_mul_bv_spec p y
       rw [ho, hyv, u64_max_eq] at hchk
       have hlen : a.val < (values.val.map (·.val)).length := by simpa using hlt
@@ -857,7 +774,7 @@ theorem check_mpi_global_payload_refines_spec (kind : GlobalPayloadKind)
     rotate_right
     · rfl
     have hchk := U64.checked_mul_bv_spec z (UScalar.cast .U64 width)
-    rw [cast_to_u64_val, u64_max_eq] at hchk
+    rw [cast_u64_val, u64_max_eq] at hchk
     simp only [lift, bind_ok]
     cases h : z.checked_mul (UScalar.cast .U64 width) with
     | none =>

@@ -17,12 +17,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use pencil_array::PencilArray;
-
-use super::{
-    MpiFftError, MpiFftInPlaceArray, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace,
-    RunDirection, UnifiedCore,
-};
+use super::{MpiFftError, MpiFftRunOptions, MpiFftRunReport, RunDirection, UnifiedCore};
 #[cfg(test)]
 use crate::Complex;
 use crate::distributed::collections::{CollectionError, begin, execute_member, member_result};
@@ -87,103 +82,47 @@ fn add_slot(slot: &mut StageTiming, next: &StageTiming) {
     slot.total += next.total;
 }
 
-pub(super) fn run_into<A, B, W, const N: usize, const M: usize>(
+pub(super) fn run_members<S, const N: usize, const M: usize>(
     core: &Arc<UnifiedCore<N, M>>,
     family: u64,
     direction: RunDirection,
-    sources: &[PencilArray<A, N, M>],
-    destinations: &mut [PencilArray<B, N, M>],
-    workspace: &mut W,
-    run: &MpiFftRunOptions,
-    preflight: impl Fn(&PencilArray<A, N, M>, &PencilArray<B, N, M>, &W) -> Result<(), MpiFftError>,
-    execute: impl Fn(
-        &PencilArray<A, N, M>,
-        &mut PencilArray<B, N, M>,
-        &mut W,
-    ) -> Result<MpiFftRunReport<N>, MpiFftError>,
+    in_place: bool,
+    sources_len: usize,
+    destinations_len: usize,
+    run: MpiFftRunOptions,
+    state: &mut S,
+    mut preflight: impl FnMut(usize, &S) -> Result<(), MpiFftError>,
+    mut execute: impl FnMut(usize, &mut S) -> Result<MpiFftRunReport<N>, MpiFftError>,
 ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
     let communicator = core.input_pencil().topology().communicator();
     let start = run.timing.then(Instant::now);
     begin_collection(
         core,
-        direction.collection_operation(false),
+        direction.collection_operation(in_place),
         family,
-        sources.len(),
-        destinations.len(),
-        *run,
-        false,
+        sources_len,
+        destinations_len,
+        run,
+        in_place,
     )?;
-    for (index, (source, destination)) in sources.iter().zip(destinations.iter()).enumerate() {
-        member_result(
-            communicator,
-            index,
-            preflight(source, destination, workspace),
-            true,
-        )?;
+    for index in 0..sources_len {
+        member_result(communicator, index, preflight(index, state), true)?;
     }
     let mut report = MpiFftRunReport {
         timing: run.timing.then(TransformTiming::default),
     };
-    for (index, (source, destination)) in sources.iter().zip(destinations.iter_mut()).enumerate() {
-        let member = execute_member(communicator, index, || {
-            execute(source, destination, workspace)
-        })?;
-        accumulate(&mut report, member);
-    }
-    Ok(tag_total(report, start))
-}
-
-pub(super) fn run_in_place<T, const N: usize, const M: usize>(
-    core: &Arc<UnifiedCore<N, M>>,
-    direction: RunDirection,
-    arrays: &mut [MpiFftInPlaceArray<T, N, M>],
-    workspace: &mut MpiFftWorkspace<T, N, M>,
-    run: &MpiFftRunOptions,
-    preflight: impl Fn(
-        &MpiFftInPlaceArray<T, N, M>,
-        &MpiFftWorkspace<T, N, M>,
-    ) -> Result<(), MpiFftError>,
-    execute: impl Fn(
-        &mut MpiFftInPlaceArray<T, N, M>,
-        &mut MpiFftWorkspace<T, N, M>,
-    ) -> Result<MpiFftRunReport<N>, MpiFftError>,
-) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-    let communicator = core.input_pencil().topology().communicator();
-    let start = run.timing.then(Instant::now);
-    begin_collection(
-        core,
-        direction.collection_operation(true),
-        FAMILY_SAME_TYPE,
-        arrays.len(),
-        arrays.len(),
-        *run,
-        true,
-    )?;
-    for (index, array) in arrays.iter().enumerate() {
-        member_result(communicator, index, preflight(array, workspace), true)?;
-    }
-    let mut report = MpiFftRunReport {
-        timing: run.timing.then(TransformTiming::default),
-    };
-    for (index, array) in arrays.iter_mut().enumerate() {
+    for index in 0..sources_len {
         #[cfg(test)]
-        arm_member_failure(index);
-        let member = execute_member(communicator, index, || execute(array, workspace))?;
+        if in_place {
+            arm_member_failure(index);
+        }
+        let member = execute_member(communicator, index, || execute(index, state))?;
         accumulate(&mut report, member);
     }
-    Ok(tag_total(report, start))
-}
-
-/// Stamps the collection's own wall-clock total, which includes the collection
-/// agreement and every member preflight.
-fn tag_total<const N: usize>(
-    mut report: MpiFftRunReport<N>,
-    start: Option<Instant>,
-) -> MpiFftRunReport<N> {
     if let (Some(start), Some(timing)) = (start, report.timing.as_mut()) {
         timing.total = start.elapsed();
     }
-    report
+    Ok(report)
 }
 
 #[cfg(test)]

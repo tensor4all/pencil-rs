@@ -2,6 +2,7 @@ import Aeneas
 import PencilSpec.Spec.Remap
 import PencilSpec.Algorithm.ArrayLayout
 import PencilSpec.Algorithm.SpatialRemap
+import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.SpatialRemapKernel
 
 /-!
@@ -28,6 +29,10 @@ namespace PencilSpec.Impl.SpatialRemapKernelRefinement
 open Aeneas Aeneas.Std Result
 open PencilSpec.Algorithm.ArrayLayout
 open PencilSpec.Algorithm.SpatialRemap.SpatialRemapRouting
+open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists lift_spec usize_max_ge usize_val_le_max
+  i32_max_le_usize i32_max_usize hcast_i32_usize_int hcast_i32_max_int hcast_usize_i32_int
+  usize_bne_true usize_bne_false slice_len_eq_iff slice_len_ne_true slice_len_eq_false
+  add_one_spec list_take_set list_take_succ list_ofFn_get! cmo_append checked_mul_cases)
 open PencilSpec.Impl.SpatialRemapKernel
 
 /-! ## Slice contents and reference predicates -/
@@ -91,63 +96,26 @@ def scaledPrefix (src old : List ℤ) (e k : ℕ) : List ℤ :=
 
 /-! ## Private helpers -/
 
-private lemma pa_wp_spec_to_exists {α : Type} {m : Result α} {P : α → Prop} (h : m ⦃ P ⦄) :
-    ∃ v, m = ok v ∧ P v := by
-  cases hm : m with
-  | ret v =>
-    rw [hm] at h
-    exact ⟨v, rfl, (WP.spec_ok v).1 h⟩
-  | vis e k =>
-    rw [hm, WP.spec_vis] at h
-    exact False.elim h
-  | div =>
-    rw [hm, WP.spec_div] at h
-    exact False.elim h
-
-@[local simp] private lemma pa_vals_length (s : Slice Std.Usize) :
-    (vals s).length = s.length := by
+@[local simp] private lemma vals_length (s : Slice Std.Usize) : (vals s).length = s.length := by
   simp [vals]
 
-private lemma pa_vals_get (s : Slice Std.Usize) (i : ℕ) (hi : i < s.length) :
-    (vals s)[i]! = (s.val[i]'hi).val := by
-  simp [vals, hi]
+private lemma vals_get (s : Slice Std.Usize) (i : ℕ) (hi : i < s.length) :
+    (vals s)[i]! = (s.val[i]'hi).val := by simp [vals, hi]
 
-private lemma pa_vals_drop (s : Slice Std.Usize) (j : ℕ) (hj : j < s.length) :
+private lemma vals_drop (s : Slice Std.Usize) (j : ℕ) (hj : j < s.length) :
     (vals s).drop j = (s.val[j]'hj).val :: (vals s).drop (j + 1) := by
-  rw [List.drop_eq_getElem_cons (by simpa using hj)]
-  simp [vals]
+  rw [List.drop_eq_getElem_cons (by simpa using hj)]; simp [vals]
 
-private lemma pa_vals_set (o : Slice Std.Usize) (j x : Std.Usize) :
-    vals (o.set j x) = (vals o).set j.val x.val := by
-  simp [vals, List.map_set]
+private lemma vals_set (o : Slice Std.Usize) (j x : Std.Usize) :
+    vals (o.set j x) = (vals o).set j.val x.val := by simp [vals, List.map_set]
 
-private lemma pa_take_set (l : List ℕ) (k x : ℕ) (hk : k < l.length) :
-    (l.set k x).take (k + 1) = l.take k ++ [x] := by
-  simp [List.take_add_one, hk, List.take_set, List.set_eq_of_length_le]
+private lemma ivals_length (s : Slice Std.I32) : (ivals s).length = s.length := by simp [ivals]
 
-private lemma pa_take_succ (l : List ℕ) (j : ℕ) (hj : j < l.length) :
-    l.take (j + 1) = l.take j ++ [l[j]] := by
-  rw [List.take_add_one, List.getElem?_eq_getElem hj]
-  rfl
+private lemma ivals_get (s : Slice Std.I32) (i : ℕ) (h : i < s.length) :
+    (ivals s)[i]! = (s.val[i]'h).val := by simp [ivals, h]
 
-private lemma pa_add_one_spec {α : Type} (s : Slice α) (i : Std.Usize) (hi : i.val < s.length) :
-    (i + 1#usize) ⦃ j => j.val = i.val + 1 ⦄ := by
-  have hmax : i.val + (1#usize : Std.Usize).val ≤ Usize.max := by
-    have : s.length ≤ Usize.max := Slice.length_ineq s
-    simp; omega
-  apply WP.spec_mono (Usize.add_spec hmax)
-  intro j hj
-  simpa using hj
-
-private lemma pa_len_ne {s t : Slice Std.Usize} (h : s.length ≠ t.length) :
-    (Slice.len s != Slice.len t) = true := by
-  simp only [bne_iff_ne, ne_eq]
-  exact fun e => h (by simpa using congrArg (·.val) e)
-
-private lemma pa_len_eq {s t : Slice Std.Usize} (h : s.length = t.length) :
-    (Slice.len s != Slice.len t) = false := by
-  have e : Slice.len s = Slice.len t := UScalar.eq_of_val_eq (by simpa using h)
-  simp [e]
+private lemma ivals_set (s : Slice Std.I32) (i : Std.Usize) (y : Std.I32) :
+    ivals (s.set i y) = (ivals s).set i.val y.val := by simp [ivals, List.map_set]
 
 private lemma pa_foldl_div (shape : List ℕ) (idx : ℕ) :
     shape.foldl (· / ·) idx = idx / shape.prod := by
@@ -172,7 +140,7 @@ private lemma pa_radix_fits_spec (v : Std.Usize) (S : Slice Std.Usize) :
       simp only [hlt, ↓reduceIte]
       apply WP.spec_bind (Slice.index_usize_spec S k hlt')
       rintro e rfl
-      have hget := pa_vals_get S k.val hlt'
+      have hget := vals_get S k.val hlt'
       by_cases h0 : S.val[k.val] = 0#usize
       · simp only [h0, ↓reduceIte, WP.spec_ok, Bool.false_eq_true, false_iff, not_and]
         intro hall
@@ -186,10 +154,10 @@ private lemma pa_radix_fits_spec (v : Std.Usize) (S : Slice Std.Usize) :
         simp only [h0, ↓reduceIte]
         apply WP.spec_bind (Usize.div_spec r he)
         intro r1 hr1
-        apply WP.spec_bind (pa_add_one_spec S k hlt')
+        apply WP.spec_bind (add_one_spec S k hlt')
         intro k1 hk1
         simp only [WP.spec_ok]
-        have htake := pa_take_succ (vals S) k.val (by simpa using hlt')
+        have htake := list_take_succ (vals S) k.val (by simpa using hlt')
         rw [← getElem!_pos (vals S) k.val (by simpa using hlt'), hget] at htake
         refine ⟨⟨by omega, ?_, ?_⟩, by omega⟩
         · rw [hk1, htake]
@@ -201,7 +169,7 @@ private lemma pa_radix_fits_spec (v : Std.Usize) (S : Slice Std.Usize) :
             Nat.div_div_eq_div_mul]
     · have hge : S.length ≤ k.val := by simpa using hlt
       simp only [hlt, ↓reduceIte, WP.spec_ok]
-      rw [List.take_of_length_le (by rw [pa_vals_length]; omega)] at hpos hr
+      rw [List.take_of_length_le (by rw [vals_length]; omega)] at hpos hr
       have hprod : 0 < (vals S).prod := List.prod_pos hpos
       have hrv : (r = 0#usize) ↔ r.val = 0 :=
         ⟨fun h => by rw [h]; rfl, fun h => UScalar.eq_of_val_eq (by simpa using h)⟩
@@ -228,24 +196,24 @@ private lemma pa_write_digits_spec (S out : Slice Std.Usize) (m : Std.Usize)
       simp only [hlt, ↓reduceIte]
       apply WP.spec_bind (Slice.index_usize_spec S k hlt')
       rintro e rfl
-      have he : (S.val[k.val]).val ≠ 0 := by rw [← pa_vals_get]; exact hnz _ hlt'
+      have he : (S.val[k.val]).val ≠ 0 := by rw [← vals_get]; exact hnz _ hlt'
       apply WP.spec_bind (Usize.rem_spec r he)
       intro i1 hi1
       apply WP.spec_bind (Slice.update_spec o k i1 (by omega))
       rintro s rfl
       apply WP.spec_bind (Usize.div_spec r he)
       intro r1 hr1
-      apply WP.spec_bind (pa_add_one_spec S k hlt')
+      apply WP.spec_bind (add_one_spec S k hlt')
       intro k1 hk1
       simp only [WP.spec_ok]
       refine ⟨⟨by simp [hol], by omega, ?_⟩, by omega⟩
-      rw [hk1, pa_vals_set, hi1, pa_take_set _ _ _ (by rw [pa_vals_length]; omega), hr1,
-        List.append_assoc, List.singleton_append, ← hinv, pa_vals_drop S k.val hlt']
+      rw [hk1, vals_set, hi1, list_take_set _ _ _ (by rw [vals_length]; omega), hr1,
+        List.append_assoc, List.singleton_append, ← hinv, vals_drop S k.val hlt']
       rfl
     · have hge : S.length ≤ k.val := by simpa using hlt
       simp only [hlt, ↓reduceIte, WP.spec_ok]
-      rw [List.take_of_length_le (by rw [pa_vals_length]; omega),
-        List.drop_of_length_le (by rw [pa_vals_length]; omega)] at hinv
+      rw [List.take_of_length_le (by rw [vals_length]; omega),
+        List.drop_of_length_le (by rw [vals_length]; omega)] at hinv
       simpa [colMajorDecode] using hinv
   · simp
 
@@ -290,7 +258,7 @@ theorem decode_local_logical_refines_colMajorDecode (idx len : Std.Usize)
         p.1 = .Err .StructuralInconsistency ∧ p.2 = out) ⦄ := by
     unfold decode_local_logical
     by_cases hl : shape.length = out.length
-    · simp only [pa_len_eq hl, Bool.false_eq_true, ↓reduceIte]
+    · simp only [slice_len_eq_false hl, Bool.false_eq_true, ↓reduceIte]
       by_cases hi : idx.val < len.val
       · have hi' : ¬ (idx ≥ len) := by scalar_tac
         simp only [hi', ↓reduceIte]
@@ -319,11 +287,11 @@ theorem decode_local_logical_refines_colMajorDecode (idx len : Std.Usize)
         have hna : ¬ DecodeAccepts idx.val len.val (vals shape) out.length :=
           fun ⟨_, h, _⟩ => hi h
         exact ⟨fun h => absurd h hna, fun _ => by simp⟩
-    · simp only [pa_len_ne hl, ↓reduceIte, WP.spec_ok]
+    · simp only [slice_len_ne_true hl, ↓reduceIte, WP.spec_ok]
       have hna : ¬ DecodeAccepts idx.val len.val (vals shape) out.length :=
         fun ⟨h, _⟩ => hl (by simpa using h)
       exact ⟨fun h => absurd h hna, fun _ => by simp⟩
-  obtain ⟨⟨r, o⟩, h, hp⟩ := pa_wp_spec_to_exists key
+  obtain ⟨⟨r, o⟩, h, hp⟩ := wp_spec_to_exists key
   exact ⟨r, o, h, hp⟩
 
 /-- The decoded coordinate is in bounds and encodes back to the index. -/
@@ -376,36 +344,6 @@ theorem decode_global_coordinate_refines_colMajorDecode (gi : Std.U64) (len : St
 
 /-! ## `local_source_offset` -/
 
-private lemma pb_wp_exists {α : Type} {m : Result α} {P : α → Prop} (h : m ⦃ P ⦄) :
-    ∃ v, m = ok v ∧ P v := by
-  cases hm : m with
-  | ret v =>
-    rw [hm] at h
-    exact ⟨v, rfl, (WP.spec_ok v).1 h⟩
-  | vis e k =>
-    rw [hm, WP.spec_vis] at h
-    exact False.elim h
-  | div =>
-    rw [hm, WP.spec_div] at h
-    exact False.elim h
-
-private lemma pb_vals_length (s : Slice Std.Usize) : (vals s).length = s.length := by
-  simp [vals]
-
-private lemma pb_get (s : Slice Std.Usize) (i : ℕ) (hi : i < s.length) :
-    (vals s)[i]! = (s.val[i]'hi).val := by
-  have : i < (vals s).length := by rw [pb_vals_length]; exact hi
-  rw [getElem!_pos (vals s) i this]
-  simp [vals]
-
-private lemma pb_usize_le_max (x : Std.Usize) : x.val ≤ Usize.max := by
-  have h : x.val < 2 ^ System.Platform.numBits := x.hBounds
-  simp only [Usize.max, Usize.numBits, UScalarTy.Usize_numBits_eq]
-  omega
-
-private lemma pb_lift_spec {α : Type} (x : α) : lift x ⦃ y => y = x ⦄ := by
-  simp [lift, WP.spec_ok]
-
 /-- One axis of `inside_box_with_axes`' check. -/
 private def pb_BoxStep (g lo hi perm : Slice Std.Usize) (i : ℕ) : Prop :=
   (vals lo)[i]! ≤ (vals g)[i]! ∧ (vals g)[i]! < (vals hi)[i]! ∧ (vals perm)[i]! < g.length
@@ -424,10 +362,10 @@ private lemma pb_box_loop_spec (g lo hi perm : Slice Std.Usize) (hlo : lo.length
       have hll : i.val < lo.val.length := by rw [← Slice.length, hlo]; exact hlt'
       have hhl : i.val < hi.val.length := by rw [← Slice.length, hhi]; exact hlt'
       have hpl : i.val < perm.val.length := by rw [← Slice.length, hpe]; exact hlt'
-      have hg := pb_get g i.val hlt'
-      have hl := pb_get lo i.val hll
-      have hh := pb_get hi i.val hhl
-      have hp := pb_get perm i.val hpl
+      have hg := vals_get g i.val hlt'
+      have hl := vals_get lo i.val hll
+      have hh := vals_get hi i.val hhl
+      have hp := vals_get perm i.val hpl
       simp only [hlt, ↓reduceIte]
       apply WP.spec_bind (Slice.index_usize_spec g i hlt')
       rintro x rfl
@@ -502,21 +440,6 @@ private lemma pb_take_succ (l : List ℕ) (b : ℕ) (hb : b < l.length) :
   rw [List.take_add_one, List.getElem?_eq_getElem hb, getElem!_pos l b hb]
   rfl
 
-private lemma pb_cmo_append (s c : List ℕ) (d i : ℕ) (h : s.length = c.length) :
-    colMajorOffset (s ++ [d]) (c ++ [i]) = colMajorOffset s c + i * s.prod := by
-  induction s generalizing c with
-  | nil =>
-    cases c with
-    | nil => simp [colMajorOffset]
-    | cons _ _ => simp at h
-  | cons d' s ih =>
-    cases c with
-    | nil => simp at h
-    | cons i' c =>
-      simp only [List.cons_append, colMajorOffset, List.prod_cons]
-      rw [ih c (by simpa using h)]
-      ring
-
 private lemma pb_forall2_iff (C S : List ℕ) (h : C.length = S.length) :
     List.Forall₂ (· < ·) C S ↔ ∀ b < C.length, C[b]! < S[b]! := by
   rw [List.forall₂_iff_get]
@@ -567,10 +490,10 @@ private lemma pb_mo_loop_spec (g lo hi perm shapeMem : Slice Std.Usize)
     memory_offset_loop g lo perm shapeMem 0#usize 1#usize 0#usize
       ⦃ pb_MoPost g lo perm shapeMem ⦄ := by
   obtain ⟨hlo, -, hpe, hsm, hall⟩ := hbox
-  simp only [pb_vals_length] at hlo hpe hsm hall
+  simp only [vals_length] at hlo hpe hsm hall
   have hCl : (memCoords (vals g) (vals lo) (vals perm)).length = perm.length := by
-    rw [pb_memCoords_length, pb_vals_length]
-  have hSl : (vals shapeMem).length = perm.length := by rw [pb_vals_length]; omega
+    rw [pb_memCoords_length, vals_length]
+  have hSl : (vals shapeMem).length = perm.length := by rw [vals_length]; omega
   unfold memory_offset_loop
   apply loop.spec_decr_nat
     (measure := fun st : Std.Usize × Std.Usize × Std.Usize => perm.length - st.2.2.val)
@@ -584,7 +507,7 @@ private lemma pb_mo_loop_spec (g lo hi perm shapeMem : Slice Std.Usize)
       simp only [hlt, ↓reduceIte]
       apply WP.spec_bind (Slice.index_usize_spec perm j hlt')
       rintro ax rfl
-      have hp := pb_get perm j.val hlt'
+      have hp := vals_get perm j.val hlt'
       have hax : (perm.val[j.val]).val < g.length := by
         have := (hall j.val (by omega)).2.2
         rwa [hp] at this
@@ -596,16 +519,16 @@ private lemma pb_mo_loop_spec (g lo hi perm shapeMem : Slice Std.Usize)
       rintro y rfl
       have hlog : (lo.val[(perm.val[j.val]).val]).val ≤ (g.val[(perm.val[j.val]).val]).val := by
         have := (hall _ hax).1
-        rwa [pb_get lo _ haxl, pb_get g _ hax] at this
+        rwa [vals_get lo _ haxl, vals_get g _ hax] at this
       apply WP.spec_bind (Usize.sub_spec hlog)
       rintro c ⟨hcv, -⟩
       have hC : (memCoords (vals g) (vals lo) (vals perm))[j.val]! = c.val := by
-        rw [pb_memCoords_get _ _ _ _ (by rw [pb_vals_length]; exact hlt'), hp,
-          pb_get g _ hax, pb_get lo _ haxl, hcv]
+        rw [pb_memCoords_get _ _ _ _ (by rw [vals_length]; exact hlt'), hp,
+          vals_get g _ hax, vals_get lo _ haxl, hcv]
       have hjs : j.val < shapeMem.val.length := by rw [← Slice.length]; omega
       apply WP.spec_bind (Slice.index_usize_spec shapeMem j hjs)
       rintro e rfl
-      have hS := pb_get shapeMem j.val hjs
+      have hS := vals_get shapeMem j.val hjs
       by_cases hge : c ≥ shapeMem.val[j.val]
       · simp only [hge, ↓reduceIte, WP.spec_ok, pb_MoPost]
         intro hF
@@ -624,7 +547,7 @@ private lemma pb_mo_loop_spec (g lo hi perm shapeMem : Slice Std.Usize)
         have hoffS : colMajorOffset ((vals shapeMem).take (j.val + 1))
             ((memCoords (vals g) (vals lo) (vals perm)).take (j.val + 1)) =
             o.val + c.val * s.val := by
-          rw [hts, htc, pb_cmo_append _ _ _ _ (by simp [hCl, hSl]), ho, hC, hs']
+          rw [hts, htc, cmo_append _ _ _ _ (by simp [hCl, hSl]), ho, hC, hs']
         have hbd (hF : List.Forall₂ (· < ·) (memCoords (vals g) (vals lo) (vals perm))
             (vals shapeMem)) :
             o.val + c.val * s.val < (vals shapeMem).prod ∧
@@ -637,7 +560,7 @@ private lemma pb_mo_loop_spec (g lo hi perm shapeMem : Slice Std.Usize)
           have h2 : j.val < perm.val.length := hlt'
           have h3 : (1#usize : Std.Usize).val = 1 := by simp
           omega
-        apply WP.spec_bind (pb_lift_spec _)
+        apply WP.spec_bind (lift_spec _)
         rintro m rfl
         have hc1 := Usize.checked_mul_bv_spec c s
         cases hm : Usize.checked_mul c s with
@@ -652,7 +575,7 @@ private lemma pb_mo_loop_spec (g lo hi perm shapeMem : Slice Std.Usize)
           rw [hm] at hc1
           obtain ⟨_, hv, _⟩ := hc1
           simp only
-          apply WP.spec_bind (pb_lift_spec _)
+          apply WP.spec_bind (lift_spec _)
           rintro m2 rfl
           have hc2 := Usize.checked_add_bv_spec o v
           cases hm2 : Usize.checked_add o v with
@@ -683,7 +606,7 @@ private lemma pb_mo_loop_spec (g lo hi perm shapeMem : Slice Std.Usize)
                 have : j1.val < perm.length := by simpa using hlt2
                 omega
               simp only [hlt2, ↓reduceIte]
-              apply WP.spec_bind (pb_lift_spec _)
+              apply WP.spec_bind (lift_spec _)
               rintro m3 rfl
               have hc3 := Usize.checked_mul_bv_spec s shapeMem.val[j.val]
               cases hm3 : Usize.checked_mul s shapeMem.val[j.val] with
@@ -718,18 +641,7 @@ private lemma pb_box_iff (g lo hi perm shapeMem : Slice Std.Usize) (hlo : lo.len
     BoxAccepts (vals g) (vals lo) (vals hi) (vals perm) (vals shapeMem) ↔
       ∀ i < g.length, pb_BoxStep g lo hi perm i := by
   unfold BoxAccepts pb_BoxStep
-  simp only [pb_vals_length, hlo, hhi, hpe, hsm, true_and]
-
-private lemma pb_len_ne (a b : Slice Std.Usize) (h : a.length ≠ b.length) :
-    (Slice.len a != Slice.len b) = true := by
-  simp only [bne_iff_ne, ne_eq]
-  intro he
-  exact h (by simpa using congrArg UScalar.val he)
-
-private lemma pb_len_eq (a b : Slice Std.Usize) (h : a.length = b.length) :
-    (Slice.len a != Slice.len b) = false := by
-  have heq : Slice.len a = Slice.len b := UScalar.eq_of_val_eq (by simp [h])
-  simp [heq]
+  simp only [vals_length, hlo, hhi, hpe, hsm, true_and]
 
 private def pb_Post (g lo hi perm shapeMem : Slice Std.Usize)
     (r : core.result.Result Std.Usize SpatialRemapKernelError) : Prop :=
@@ -743,25 +655,25 @@ private lemma pb_main (g lo hi perm shapeMem : Slice Std.Usize) :
   unfold local_source_offset
   by_cases h1 : lo.length = g.length
   swap
-  · refine ⟨_, by simp only [pb_len_ne lo g h1, ↓reduceIte], Or.inr ⟨fun hb => h1 ?_, rfl⟩⟩
-    simpa [pb_vals_length] using hb.1
-  simp only [pb_len_eq lo g h1, Bool.false_eq_true, ↓reduceIte]
+  · refine ⟨_, by simp only [slice_len_ne_true h1, ↓reduceIte], Or.inr ⟨fun hb => h1 ?_, rfl⟩⟩
+    simpa [vals_length] using hb.1
+  simp only [slice_len_eq_false h1, Bool.false_eq_true, ↓reduceIte]
   by_cases h2 : hi.length = g.length
   swap
-  · refine ⟨_, by simp only [pb_len_ne hi g h2, ↓reduceIte], Or.inr ⟨fun hb => h2 ?_, rfl⟩⟩
-    simpa [pb_vals_length] using hb.2.1
-  simp only [pb_len_eq hi g h2, Bool.false_eq_true, ↓reduceIte]
+  · refine ⟨_, by simp only [slice_len_ne_true h2, ↓reduceIte], Or.inr ⟨fun hb => h2 ?_, rfl⟩⟩
+    simpa [vals_length] using hb.2.1
+  simp only [slice_len_eq_false h2, Bool.false_eq_true, ↓reduceIte]
   by_cases h3 : perm.length = g.length
   swap
-  · refine ⟨_, by simp only [pb_len_ne perm g h3, ↓reduceIte], Or.inr ⟨fun hb => h3 ?_, rfl⟩⟩
-    simpa [pb_vals_length] using hb.2.2.1
-  simp only [pb_len_eq perm g h3, Bool.false_eq_true, ↓reduceIte]
+  · refine ⟨_, by simp only [slice_len_ne_true h3, ↓reduceIte], Or.inr ⟨fun hb => h3 ?_, rfl⟩⟩
+    simpa [vals_length] using hb.2.2.1
+  simp only [slice_len_eq_false h3, Bool.false_eq_true, ↓reduceIte]
   by_cases h4 : shapeMem.length = g.length
   swap
-  · refine ⟨_, by simp only [pb_len_ne shapeMem g h4, ↓reduceIte], Or.inr ⟨fun hb => h4 ?_, rfl⟩⟩
-    simpa [pb_vals_length] using hb.2.2.2.1
-  simp only [pb_len_eq shapeMem g h4, Bool.false_eq_true, ↓reduceIte]
-  obtain ⟨b, hb, hbiff⟩ := pb_wp_exists (pb_box_loop_spec g lo hi perm h1 h2 h3)
+  · refine ⟨_, by simp only [slice_len_ne_true h4, ↓reduceIte], Or.inr ⟨fun hb => h4 ?_, rfl⟩⟩
+    simpa [vals_length] using hb.2.2.2.1
+  simp only [slice_len_eq_false h4, Bool.false_eq_true, ↓reduceIte]
+  obtain ⟨b, hb, hbiff⟩ := wp_spec_to_exists (pb_box_loop_spec g lo hi perm h1 h2 h3)
   have hbox := pb_box_iff g lo hi perm shapeMem h1 h2 h3 h4
   unfold inside_box_with_axes
   simp only [hb, bind_ok]
@@ -769,12 +681,8 @@ private lemma pb_main (g lo hi perm shapeMem : Slice Std.Usize) :
   · refine ⟨_, by simp only [Bool.false_eq_true, ↓reduceIte], Or.inr ⟨fun h => ?_, rfl⟩⟩
     exact Bool.false_ne_true (hbiff.2 (hbox.1 h))
   · obtain ⟨r, hr, hp⟩ :=
-      pb_wp_exists (pb_mo_loop_spec g lo hi perm shapeMem (hbox.2 (hbiff.1 rfl)))
+      wp_spec_to_exists (pb_mo_loop_spec g lo hi perm shapeMem (hbox.2 (hbiff.1 rfl)))
     exact ⟨r, by simp only [↓reduceIte, memory_offset, hr], Or.inl ⟨hbox.2 (hbiff.1 rfl), hp⟩⟩
-
-private lemma pb_ofFn_get {N : ℕ} (f : Fin N → ℕ) (i : ℕ) (hi : i < N) :
-    (List.ofFn f)[i]! = f ⟨i, hi⟩ := by
-  rw [getElem!_pos (List.ofFn f) i (by simpa using hi), List.getElem_ofFn]
 
 private lemma pb_cmo_ofFn (n : ℕ) (d v : Fin n → ℕ) :
     colMajorOffset (List.ofFn d) (List.ofFn v) = PencilSpec.Algorithm.Transpose.finColOff n d v := by
@@ -852,20 +760,20 @@ theorem local_source_offset_refines_layout {N : ℕ} (L : PencilSpec.Algorithm.T
     rw [List.map_ofFn]
     congr 1
     funext p
-    simp only [Function.comp_apply, pb_ofFn_get _ _ (L.perm p).isLt]
+    simp only [Function.comp_apply, list_ofFn_get! _ _ (L.perm p).isLt]
     rfl
   have hB : BoxAccepts (vals g) (vals lo) (vals hi) (vals perm) (vals shapeMem) := by
     rw [hg, hlo, hhi, hperm, hmem]
     unfold BoxAccepts
     simp only [List.length_ofFn, true_and]
     intro i hi
-    rw [pb_ofFn_get _ _ hi, pb_ofFn_get _ _ hi, pb_ofFn_get _ _ hi, pb_ofFn_get _ _ hi]
+    rw [list_ofFn_get! _ _ hi, list_ofFn_get! _ _ hi, list_ofFn_get! _ _ hi, list_ofFn_get! _ _ hi]
     exact ⟨(hbox ⟨i, hi⟩).1, (hbox ⟨i, hi⟩).2, (L.perm ⟨i, hi⟩).isLt⟩
   have hF : List.Forall₂ (· < ·) (memCoords (vals g) (vals lo) (vals perm)) (vals shapeMem) := by
     rw [hcoords, hmem, pb_forall2_iff _ _ (by simp)]
     intro i hi
     rw [List.length_ofFn] at hi
-    rw [pb_ofFn_get _ _ hi, pb_ofFn_get _ _ hi]
+    rw [list_ofFn_get! _ _ hi, list_ofFn_get! _ _ hi]
     have := hbox (L.perm ⟨i, hi⟩)
     unfold PencilSpec.Algorithm.Transpose.Layout.memIdx PencilSpec.Algorithm.Transpose.Layout.memExt
       PencilSpec.Algorithm.Transpose.Layout.ext
@@ -880,50 +788,17 @@ theorem local_source_offset_refines_layout {N : ℕ} (L : PencilSpec.Algorithm.T
   rw [hvv, hcoords, hmem, pb_cmo_ofFn, PencilSpec.Algorithm.Transpose.finColOff_eq_finColMajor,
     PencilSpec.Algorithm.Transpose.Layout.off_eq_finColMajor_mem]
 
-private lemma pc_usize_max_ge : (4294967295 : ℕ) ≤ Usize.max := by
-  simp only [Usize.max, Usize.numBits, UScalarTy.Usize_numBits_eq]
-  cases System.Platform.numBits_eq with
-  | inl h => rw [h]; norm_num
-  | inr h => rw [h]; norm_num
-
-private lemma pc_hcast_i32_usize (x : Std.I32) (hx : 0 ≤ x.val) :
-    ((IScalar.hcast .Usize x : Std.Usize).val : ℤ) = x.val := by
-  have h := IScalar.hcast_inBounds_spec (tgt_ty := .Usize) x
-    ⟨hx, by have := x.hBounds; have := pc_usize_max_ge; simp only [UScalar.max_USize_eq] ; scalar_tac⟩
-  simpa [lift, WP.spec_ok] using h
-
-private lemma pc_hcast_i32_max :
-    ((IScalar.hcast .Usize core.num.I32.MAX : Std.Usize).val : ℤ) = I32.max := by
-  rw [pc_hcast_i32_usize _ (by simp [core.num.I32.MAX, I32.rMax])]
-  simp [core.num.I32.MAX, I32.rMax, I32.max_eq]
-
-private lemma pc_hcast_usize_i32 (x : Std.Usize) (hx : (x.val : ℤ) ≤ I32.max) :
-    (UScalar.hcast .I32 x : Std.I32).val = x.val := by
-  have h := UScalar.hcast_inBounds_spec (tgt_ty := .I32) x (by simpa using hx)
-  simpa [lift, WP.spec_ok] using h
-
 private lemma pc_prefixSum_succ (c : List ℤ) (p : ℕ) :
     prefixSum c (p + 1) = prefixSum c p + c[p]! := by
   unfold prefixSum
   rw [List.take_add_one]
   cases h : c[p]? <;> simp [h, List.getElem!_eq_getElem?_getD]
 
-private lemma pc_ivals_get (s : Slice Std.I32) (i : ℕ) (h : i < s.val.length) :
-    (ivals s)[i]! = (s.val[i]).val := by
-  simp [ivals, h]
-
-private lemma pc_ivals_length (s : Slice Std.I32) : (ivals s).length = s.length := by
-  simp [ivals]
-
 private lemma pc_set_append_drop (l1 l2 : List ℤ) (k : ℕ) (x : ℤ) (h1 : l1.length = k)
     (h2 : k < l2.length) : (l1 ++ l2.drop k).set k x = l1 ++ x :: l2.drop (k + 1) := by
   subst h1
   rw [List.set_append_right _ _ (le_refl _), Nat.sub_self, List.drop_eq_getElem_cons h2]
   rfl
-
-private lemma pc_ivals_set (s : Slice Std.I32) (i : Std.Usize) (y : Std.I32) :
-    ivals (s.set i y) = (ivals s).set i.val y.val := by
-  simp [ivals, List.map_set]
 
 private lemma pc_write_prefix_spec (counts disps : Slice Std.I32)
     (h : counts.length = disps.length) :
@@ -952,7 +827,7 @@ private lemma pc_write_prefix_spec (counts disps : Slice Std.I32)
       simp only [hlt', ↓reduceIte]
       apply WP.spec_bind (Slice.index_usize_spec counts i hlt)
       intro x hx
-      have hc : (ivals counts)[i.val]! = x.val := by rw [hx]; exact pc_ivals_get counts i.val hlt
+      have hc : (ivals counts)[i.val]! = x.val := by rw [hx]; exact ivals_get counts i.val hlt
       have hxb : x.val ≤ I32.max := by scalar_tac
       by_cases hneg : x.val < 0
       · have h0 : x < 0#i32 := by simpa using hneg
@@ -960,7 +835,7 @@ private lemma pc_write_prefix_spec (counts disps : Slice Std.I32)
         exact ⟨hsl, Or.inr ⟨i.val, hlt, fun hp => by have := hp.1; omega, hok, trivial, hs⟩⟩
       have h0 : ¬ x < 0#i32 := by simpa using hneg
       simp only [h0, ↓reduceIte, lift, bind_ok]
-      have hmax := pc_hcast_i32_max
+      have hmax := hcast_i32_max_int
       by_cases hbig : I32.max < (total.val : ℤ)
       · have h1 : total > IScalar.hcast .Usize core.num.I32.MAX := by
           rw [gt_iff_lt, UScalar.lt_equiv]; omega
@@ -975,13 +850,13 @@ private lemma pc_write_prefix_spec (counts disps : Slice Std.I32)
         have h3 : i.val < counts.val.length := hlt
         show i.val < s.val.length; omega))
       rintro ⟨_, back⟩ ⟨_, rfl⟩
-      have hcnt := pc_hcast_i32_usize x (by omega)
-      have hw := pc_hcast_usize_i32 total (by omega)
+      have hcnt := hcast_i32_usize_int x (by omega)
+      have hw := hcast_usize_i32_int total (by omega)
       have hc2 := Usize.checked_add_bv_spec total (IScalar.hcast .Usize x)
       cases hm : Usize.checked_add total (IScalar.hcast .Usize x) with
       | none =>
         rw [hm] at hc2
-        have := pc_usize_max_ge
+        have := usize_max_ge
         have := I32.max_eq
         omega
       | some v =>
@@ -1003,17 +878,17 @@ private lemma pc_write_prefix_spec (counts disps : Slice Std.I32)
           · exact hok p hp
           · exact ⟨by rw [hc]; omega, by omega⟩
         · rw [hi1', List.range_succ, List.map_append, List.append_assoc]
-          have hdl : i.val < (ivals disps).length := by rw [pc_ivals_length]; omega
-          rw [pc_ivals_set, hs, pc_set_append_drop _ _ _ _ (by simp) hdl, hw, htot]
+          have hdl : i.val < (ivals disps).length := by rw [ivals_length]; omega
+          rw [ivals_set, hs, pc_set_append_drop _ _ _ _ (by simp) hdl, hw, htot]
           rfl
     · have hge : ¬ i < Slice.len counts := by simpa using hlt
       simp only [hge, ↓reduceIte, WP.spec_ok]
       have hi' : i.val = counts.length := by omega
       have hn : (ivals counts).take counts.length = ivals counts := by
-        rw [List.take_of_length_le (by rw [pc_ivals_length])]
+        rw [List.take_of_length_le (by rw [ivals_length])]
       refine ⟨hsl, Or.inl ⟨fun p hp => hok p (by omega), total, rfl, ?_, ?_⟩⟩
       · rw [htot, hi', prefixSum, hn]
-      · rw [hs, hi', List.drop_of_length_le (by rw [pc_ivals_length]; omega), List.append_nil]
+      · rw [hs, hi', List.drop_of_length_le (by rw [ivals_length]; omega), List.append_nil]
   · exact ⟨by simp, rfl, by simp [prefixSum], by simp, by simp⟩
 
 private lemma pc_partition_end_spec (counts disps : Slice Std.I32) (len : Std.Usize)
@@ -1045,8 +920,8 @@ private lemma pc_partition_end_spec (counts disps : Slice Std.I32) (len : Std.Us
       intro x hx
       apply WP.spec_bind (Slice.index_usize_spec disps i hlt2)
       intro y hy
-      have hc : (ivals counts)[i.val]! = x.val := by rw [hx]; exact pc_ivals_get counts i.val hlt
-      have hd : (ivals disps)[i.val]! = y.val := by rw [hy]; exact pc_ivals_get disps i.val hlt2
+      have hc : (ivals counts)[i.val]! = x.val := by rw [hx]; exact ivals_get counts i.val hlt
+      have hd : (ivals disps)[i.val]! = y.val := by rw [hy]; exact ivals_get disps i.val hlt2
       have hxb : x.val ≤ I32.max := by scalar_tac
       have hyb : y.val ≤ I32.max := by scalar_tac
       by_cases hneg : x.val < 0
@@ -1063,8 +938,8 @@ private lemma pc_partition_end_spec (counts disps : Slice Std.I32) (len : Std.Us
           Or.inl ⟨Or.inr (by omega), trivial⟩⟩
       have h1 : ¬ y < 0#i32 := by simpa using hneg'
       simp only [h1, ↓reduceIte, lift, bind_ok]
-      have hyc := pc_hcast_i32_usize y (by omega)
-      have hxc := pc_hcast_i32_usize x (by omega)
+      have hyc := hcast_i32_usize_int y (by omega)
+      have hxc := hcast_i32_usize_int x (by omega)
       by_cases hne : y.val = (next.val : ℤ)
       · have h2 : IScalar.hcast .Usize y = next := UScalar.eq_of_val_eq (by omega)
         simp only [h2, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
@@ -1072,7 +947,7 @@ private lemma pc_partition_end_spec (counts disps : Slice Std.I32) (len : Std.Us
         cases hm : Usize.checked_add next (IScalar.hcast .Usize x) with
         | none =>
           rw [hm] at hc2
-          have := pc_usize_max_ge
+          have := usize_max_ge
           have := I32.max_eq
           omega
         | some v =>
@@ -1109,25 +984,6 @@ private lemma pc_partition_end_spec (counts disps : Slice Std.I32) (len : Std.Us
       have hi' : i.val = counts.length := by omega
       exact Or.inl ⟨fun q hq => hok q (by omega), next, rfl, by rw [hnext, hi']⟩
   · exact ⟨by simp, by simp [prefixSum], by simp⟩
-
-private lemma pc_exists {α : Type} {m : Result α} {P : α → Prop} (h : m ⦃ P ⦄) :
-    ∃ v, m = ok v ∧ P v := by
-  cases hm : m with
-  | ret v =>
-    rw [hm] at h
-    exact ⟨v, rfl, (WP.spec_ok v).1 h⟩
-  | vis e k =>
-    rw [hm, WP.spec_vis] at h
-    exact False.elim h
-  | div =>
-    rw [hm, WP.spec_div] at h
-    exact False.elim h
-
-private lemma pc_len_eq {α β : Type} (a : Slice α) (b : Slice β) :
-    Slice.len a = Slice.len b ↔ a.length = b.length := by
-  constructor
-  · intro h; simpa using congrArg UScalar.val h
-  · intro h; exact UScalar.eq_of_val_eq (by simpa using h)
 
 private lemma pc_first_unique {P : ℕ → Prop} {k k' : ℕ} (hk : ¬ P k) (hpk : ∀ p < k, P p)
     (hk' : ¬ P k') (hpk' : ∀ p < k', P p) : k = k' := by
@@ -1175,7 +1031,7 @@ private lemma pc_vpl_spec (counts disps : Slice Std.I32) (len : Std.Usize) :
               r = .Err .StructuralInconsistency))) ⦄ := by
   unfold validate_partition_layout
   by_cases h : counts.length = disps.length
-  · have h' := (pc_len_eq counts disps).2 h
+  · have h' := (slice_len_eq_iff counts disps).2 h
     simp only [h', bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
     apply WP.spec_bind (pc_partition_end_spec counts disps len h)
     intro r hr
@@ -1210,7 +1066,7 @@ private lemma pc_vpl_spec (counts disps : Slice Std.I32) (len : Std.Usize) :
         rcases hr with ⟨hneg, hr⟩ | ⟨h1, h2, hr⟩
         · cases hr; exact Or.inl ⟨hneg, rfl⟩
         · cases hr; exact Or.inr ⟨h1, h2, rfl⟩
-  · have h' : Slice.len counts ≠ Slice.len disps := fun e => h ((pc_len_eq counts disps).1 e)
+  · have h' : Slice.len counts ≠ Slice.len disps := fun e => h ((slice_len_eq_iff counts disps).1 e)
     simp only [bne_iff_ne, ne_eq, h', not_false_eq_true, ↓reduceIte, WP.spec_ok]
     exact ⟨fun _ => trivial, fun hn => absurd hn h⟩
 
@@ -1219,7 +1075,7 @@ private lemma pc_vpl_spec (counts disps : Slice Std.I32) (len : Std.Usize) :
 theorem prefix_displacements_length_mismatch (counts disps : Slice Std.I32)
     (h : counts.length ≠ disps.length) :
     prefix_displacements counts disps = ok (.Err .StructuralInconsistency, disps) := by
-  have h' : Slice.len counts ≠ Slice.len disps := fun e => h ((pc_len_eq counts disps).1 e)
+  have h' : Slice.len counts ≠ Slice.len disps := fun e => h ((slice_len_eq_iff counts disps).1 e)
   simp only [prefix_displacements, bne_iff_ne, ne_eq, h', not_false_eq_true, ↓reduceIte]
 
 theorem prefix_displacements_spec (counts disps : Slice Std.I32)
@@ -1232,8 +1088,8 @@ theorem prefix_displacements_spec (counts disps : Slice Std.I32)
         (∀ p < k, PrefixPeerOk (ivals counts) p) →
         r = .Err .MpiCountOverflow ∧
           ivals d' = (List.range k).map (prefixSum (ivals counts)) ++ (ivals disps).drop k) := by
-  have h' := (pc_len_eq counts disps).2 h
-  obtain ⟨⟨r, d'⟩, hres, hl, hpost⟩ := pc_exists (pc_write_prefix_spec counts disps h)
+  have h' := (slice_len_eq_iff counts disps).2 h
+  obtain ⟨⟨r, d'⟩, hres, hl, hpost⟩ := wp_spec_to_exists (pc_write_prefix_spec counts disps h)
   refine ⟨r, d', ?_, hl, ?_, ?_⟩
   · simp only [prefix_displacements, h', bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
     exact hres
@@ -1267,16 +1123,16 @@ theorem prefix_displacements_valid_partition (counts disps d' : Slice Std.I32)
   obtain ⟨t, ht, hsum, hd⟩ := hall hok
   cases ht
   have hnn : ∀ p : ℕ, 0 ≤ (ivals counts)[p]! := pc_nonneg_all (fun p hp =>
-    (hok p (by rw [pc_ivals_length] at hp; exact hp)).1)
+    (hok p (by rw [ivals_length] at hp; exact hp)).1)
   have hdp : ∀ p < counts.length, (ivals d')[p]! = prefixSum (ivals counts) p := by
     intro p hp
     rw [hd]
     simp [hp]
   refine ⟨hdp, hsum, ?_⟩
-  obtain ⟨r, hr, _, heq⟩ := pc_exists (pc_vpl_spec counts d' total)
+  obtain ⟨r, hr, _, heq⟩ := wp_spec_to_exists (pc_vpl_spec counts d' total)
   have hl' : counts.length = d'.length := by rw [hl, hlen]
   have hlast : prefixSum (ivals counts) counts.length = total.val := by
-    rw [hsum, ← pc_ivals_length, pc_prefixSum_length]
+    rw [hsum, ← ivals_length, pc_prefixSum_length]
   have hseg : ∀ q < counts.length, SegmentOk (ivals counts) (ivals d') total.val q := by
     intro q hq
     have hmono := pc_prefixSum_mono hnn (by omega : q + 1 ≤ counts.length)
@@ -1307,7 +1163,7 @@ theorem validate_partition_layout_spec (counts disps : Slice Std.I32) (len : Std
           ¬ SegmentOk (ivals counts) (ivals disps) len.val k →
           (∀ q < k, SegmentOk (ivals counts) (ivals disps) len.val q) →
           r = .Err .StructuralInconsistency)) := by
-  obtain ⟨r, hr, hne, heq⟩ := pc_exists (pc_vpl_spec counts disps len)
+  obtain ⟨r, hr, hne, heq⟩ := wp_spec_to_exists (pc_vpl_spec counts disps len)
   refine ⟨r, hr, hne, fun h => ?_⟩
   rcases heq h with ⟨hall, hok, hbad⟩ | ⟨k', hk', hpre', hnk', hr'⟩
   · refine ⟨fun _ => hok, fun _ => hbad, fun k hk hneg _ => ?_, fun k hk _ _ hnk _ => ?_⟩
@@ -1328,7 +1184,7 @@ theorem validate_partition_layout_spec (counts disps : Slice Std.I32) (len : Std
 
 theorem validate_partition_layout_ok_eq (counts disps : Slice Std.I32) (len v : Std.Usize)
     (h : validate_partition_layout counts disps len = ok (.Ok v)) : v = len := by
-  obtain ⟨r, hr, hne, heq⟩ := pc_exists (pc_vpl_spec counts disps len)
+  obtain ⟨r, hr, hne, heq⟩ := wp_spec_to_exists (pc_vpl_spec counts disps len)
   rw [hr] at h
   cases Result.ok_injective h
   by_cases hl : counts.length = disps.length
@@ -1347,7 +1203,7 @@ theorem validate_partition_layout_iff_validPartition (counts disps : Slice Std.I
         (∀ p < counts.length, 0 ≤ (ivals counts)[p]! ∧ 0 ≤ (ivals disps)[p]!) ∧
         ValidPartition counts.length (fun p => ((ivals counts)[p]!).toNat)
           (sentinelDisp (ivals disps) counts.length len.val) len.val := by
-  obtain ⟨r, hr, hne, heq⟩ := pc_exists (pc_vpl_spec counts disps len)
+  obtain ⟨r, hr, hne, heq⟩ := wp_spec_to_exists (pc_vpl_spec counts disps len)
   rw [hr]
   constructor
   · intro h
@@ -1357,7 +1213,7 @@ theorem validate_partition_layout_iff_validPartition (counts disps : Slice Std.I
       · have hsum : prefixSum (ivals counts) counts.length = len.val := by
           by_contra hs; cases hbad hs
         have hnn : ∀ p : ℕ, 0 ≤ (ivals counts)[p]! := pc_nonneg_all (fun p hp =>
-          (hall p (by rw [pc_ivals_length] at hp; exact hp)).1)
+          (hall p (by rw [ivals_length] at hp; exact hp)).1)
         refine ⟨hl, fun p hp => ⟨(hall p hp).1, (hall p hp).2.1⟩, ⟨?_, ?_, ?_⟩⟩
         · simp only [sentinelDisp]
           split
@@ -1385,7 +1241,7 @@ theorem validate_partition_layout_iff_validPartition (counts disps : Slice Std.I
     · cases hne hl
   · rintro ⟨hl, hnn, hvp⟩
     have hnn' : ∀ p : ℕ, 0 ≤ (ivals counts)[p]! := pc_nonneg_all (fun p hp =>
-      (hnn p (by rw [pc_ivals_length] at hp; exact hp)).1)
+      (hnn p (by rw [ivals_length] at hp; exact hp)).1)
     have hdisp : ∀ p ≤ counts.length,
         (sentinelDisp (ivals disps) counts.length len.val p : ℤ) = prefixSum (ivals counts) p := by
       intro p hp
@@ -1417,41 +1273,6 @@ theorem validate_partition_layout_iff_validPartition (counts disps : Slice Std.I
 
 /-! ## Payload layout -/
 
-private lemma pd_wp_spec_to_exists {α : Type} {m : Result α} {P : α → Prop} (h : m ⦃ P ⦄) :
-    ∃ v, m = ok v ∧ P v := by
-  cases hm : m with
-  | ret v =>
-    rw [hm] at h
-    exact ⟨v, rfl, (WP.spec_ok v).1 h⟩
-  | vis e k =>
-    rw [hm, WP.spec_vis] at h
-    exact False.elim h
-  | div =>
-    rw [hm, WP.spec_div] at h
-    exact False.elim h
-
-private lemma pd_usize_max_ge : 4294967295 ≤ Usize.max := by
-  simp only [Usize.max, Usize.numBits, UScalarTy.Usize_numBits_eq]
-  cases System.Platform.numBits_eq with
-  | inl h => rw [h]; decide
-  | inr h => rw [h]; decide
-
-private lemma pd_i32_max_le_usize : I32.max ≤ (Usize.max : ℤ) := by
-  have := pd_usize_max_ge
-  rw [I32.max_eq]; omega
-
-private lemma pd_lift_spec {α : Type} (x : α) : lift x ⦃ y => y = x ⦄ := by
-  simp [lift, WP.spec_ok]
-
-private lemma pd_i32max_usize :
-    (IScalar.hcast UScalarTy.Usize core.num.I32.MAX).val = 2147483647 := by
-  have hv : core.num.I32.MAX.val = 2147483647 := by decide
-  have hm := pd_usize_max_ge
-  have h := IScalar.hcast_inBounds_spec .Usize core.num.I32.MAX
-    ⟨by rw [hv]; decide, by rw [hv]; simp only [UScalar.max_USize_eq]; omega⟩
-  simp only [lift, WP.spec_ok, hv] at h
-  omega
-
 private lemma pd_scale_segment_spec (c d e : Std.Usize) :
     scale_segment c d e ⦃ r =>
       match scaleErr c.val d.val e.val with
@@ -1461,7 +1282,7 @@ private lemma pd_scale_segment_spec (c d e : Std.Usize) :
   unfold scale_segment
   have h1 := Usize.checked_mul_bv_spec c e
   have h2 := Usize.checked_mul_bv_spec d e
-  apply WP.spec_bind (pd_lift_spec _)
+  apply WP.spec_bind (lift_spec _)
   rintro o rfl
   cases hm1 : Usize.checked_mul c e with
   | none =>
@@ -1470,7 +1291,7 @@ private lemma pd_scale_segment_spec (c d e : Std.Usize) :
   | some v =>
     rw [hm1] at h1
     obtain ⟨h1a, h1b, -⟩ := h1
-    apply WP.spec_bind (pd_lift_spec _)
+    apply WP.spec_bind (lift_spec _)
     rintro o rfl
     cases hm2 : Usize.checked_mul d e with
     | none =>
@@ -1480,25 +1301,25 @@ private lemma pd_scale_segment_spec (c d e : Std.Usize) :
       rw [hm2] at h2
       obtain ⟨h2a, h2b, -⟩ := h2
       have hs1 : ¬ (Usize.max < c.val * e.val ∨ Usize.max < d.val * e.val) := by omega
-      apply WP.spec_bind (pd_lift_spec _)
+      apply WP.spec_bind (lift_spec _)
       rintro i rfl
       by_cases hv : v > IScalar.hcast UScalarTy.Usize core.num.I32.MAX
       · have hv' : I32.max < ((c.val * e.val : ℕ) : ℤ) := by
-          have : v.val > 2147483647 := by rw [← pd_i32max_usize]; exact hv
+          have : v.val > 2147483647 := by rw [← i32_max_usize]; exact hv
           rw [I32.max_eq]; omega
         simp only [hv, ↓reduceIte, WP.spec_ok, scaleErr, hs1, hv', true_or]
       · simp only [hv, ↓reduceIte]
-        apply WP.spec_bind (pd_lift_spec _)
+        apply WP.spec_bind (lift_spec _)
         rintro i rfl
         have hv2 : v.val ≤ 2147483647 := by
-          have := pd_i32max_usize; rw [gt_iff_lt, UScalar.lt_equiv] at hv; omega
+          have := i32_max_usize; rw [gt_iff_lt, UScalar.lt_equiv] at hv; omega
         by_cases hw : w > IScalar.hcast UScalarTy.Usize core.num.I32.MAX
         · have hw' : I32.max < ((d.val * e.val : ℕ) : ℤ) := by
-            have : w.val > 2147483647 := by rw [← pd_i32max_usize]; exact hw
+            have : w.val > 2147483647 := by rw [← i32_max_usize]; exact hw
             rw [I32.max_eq]; omega
           simp only [hw, ↓reduceIte, WP.spec_ok, scaleErr, hs1, hw', or_true]
         · have hw2 : w.val ≤ 2147483647 := by
-            have := pd_i32max_usize; rw [gt_iff_lt, UScalar.lt_equiv] at hw; omega
+            have := i32_max_usize; rw [gt_iff_lt, UScalar.lt_equiv] at hw; omega
           simp only [hw, ↓reduceIte]
           apply WP.spec_bind (UScalar.hcast_inBounds_spec .I32 v (by rw [IScalar.max_IScalarTy_I32_eq, I32.max_eq]; omega))
           intro x hx
@@ -1508,17 +1329,6 @@ private lemma pd_scale_segment_spec (c d e : Std.Usize) :
             rw [I32.max_eq]; omega
           simp only [WP.spec_ok, scaleErr, hs1, hs2, ↓reduceIte]
           exact ⟨x, y, rfl, by rw [hx, h1b]; push_cast; ring, by rw [hy, h2b]; push_cast; ring⟩
-
-private lemma pd_ivals_set (s : Slice Std.I32) (i : Std.Usize) (x : Std.I32) :
-    ivals (s.set i x) = (ivals s).set i.val x.val := by
-  simp [ivals, Slice.set_val_eq, List.map_set]
-
-private lemma pd_ivals_get (s : Slice Std.I32) (i : ℕ) (h : i < s.length) :
-    (ivals s)[i]! = (s.val[i]'h).val := by
-  simp [ivals, h]
-
-private lemma pd_ivals_length (s : Slice Std.I32) : (ivals s).length = s.length := by
-  simp [ivals]
 
 private lemma pd_scaledPrefix_succ (src old : List ℤ) (e k : ℕ) (hs : k < src.length)
     (ho : k < old.length) :
@@ -1592,11 +1402,11 @@ private lemma pd_set_scaled (src old : List ℤ) (e k : ℕ) (s : Slice Std.I32)
     (hv : ivals s = scaledPrefix src old e k) (hnn : 0 ≤ src[k]!)
     (hy : (y.val : ℤ) = ((src[k]!).toNat : ℤ) * (e : ℤ)) :
     ivals (s.set i y) = scaledPrefix src old e (k + 1) := by
-  rw [pd_ivals_set, hv, hk, hy, Int.toNat_of_nonneg hnn, pd_scaledPrefix_succ _ _ _ _ hs ho]
+  rw [ivals_set, hv, hk, hy, Int.toNat_of_nonneg hnn, pd_scaledPrefix_succ _ _ _ _ hs ho]
 
 private lemma pd_cast_spec (x : Std.I32) (hx : 0 ≤ x.val) :
     lift (IScalar.hcast .Usize x) ⦃ y => y.val = x.val.toNat ⦄ := by
-  have hI32 := pd_i32_max_le_usize
+  have hI32 := i32_max_le_usize
   apply WP.spec_mono (IScalar.hcast_inBounds_spec .Usize x ⟨hx, ?_⟩)
   · intro y hy; omega
   · have : x.val ≤ I32.max := by scalar_tac
@@ -1695,11 +1505,11 @@ private lemma pd_tail2 (rrc rrd rc rd sc sd rcc rcd : Slice Std.I32) (extra : St
     · rw [hpeer1']; exact hsend1
     · rw [hpeer1']; exact hsend2
     · rw [hpeer1']
-      exact pd_set_scaled _ _ _ _ _ _ _ rfl (by rw [pd_ivals_length]; omega)
-        (by rw [pd_ivals_length]; omega) hv3 (by rw [hc]; exact hp3) hz1
+      exact pd_set_scaled _ _ _ _ _ _ _ rfl (by rw [ivals_length]; omega)
+        (by rw [ivals_length]; omega) hv3 (by rw [hc]; exact hp3) hz1
     · rw [hpeer1']
-      exact pd_set_scaled _ _ _ _ _ _ _ rfl (by rw [pd_ivals_length]; omega)
-        (by rw [pd_ivals_length]; omega) hv4 (by rw [hd]; exact hp4) hz2
+      exact pd_set_scaled _ _ _ _ _ _ _ rfl (by rw [ivals_length]; omega)
+        (by rw [ivals_length]; omega) hv4 (by rw [hd]; exact hp4) hz2
 
 
 private lemma pd_body_spec (rrc rrd rc rd sc sd rcc rcd : Slice Std.I32) (extra : Std.Usize)
@@ -1725,10 +1535,10 @@ private lemma pd_body_spec (rrc rrd rc rd sc sd rcc rcd : Slice Std.I32) (extra 
     intro x3 hx3
     apply WP.spec_bind (Slice.index_usize_spec rd peer (by omega))
     intro x4 hx4
-    have ha := pd_ivals_get rrc peer.val hp
-    have hb := pd_ivals_get rrd peer.val (by omega)
-    have hc := pd_ivals_get rc peer.val (by omega)
-    have hd := pd_ivals_get rd peer.val (by omega)
+    have ha := ivals_get rrc peer.val hp
+    have hb := ivals_get rrd peer.val (by omega)
+    have hc := ivals_get rc peer.val (by omega)
+    have hd := ivals_get rd peer.val (by omega)
     rw [← hx1] at ha
     rw [← hx2] at hb
     rw [← hx3] at hc
@@ -1789,10 +1599,10 @@ private lemma pd_body_spec (rrc rrd rc rd sc sd rcc rcd : Slice Std.I32) (extra 
       rintro cf rfl
       exact pd_tail2 rrc rrd rc rd sc sd rcc rcd extra s1 s2 s3 s4 peer x3 x4 y1 y2 hp hl3 hl4
         hl1 hl2 ⟨h2, h3, h6, h7⟩ hnone hv3 hv4
-        (pd_set_scaled _ _ _ _ _ _ _ rfl (by rw [pd_ivals_length]; omega)
-          (by rw [pd_ivals_length]; omega) hv1 (by rw [ha]; exact hp1) hy1)
-        (pd_set_scaled _ _ _ _ _ _ _ rfl (by rw [pd_ivals_length]; omega)
-          (by rw [pd_ivals_length]; omega) hv2 (by rw [hb]; exact hp2) hy2)
+        (pd_set_scaled _ _ _ _ _ _ _ rfl (by rw [ivals_length]; omega)
+          (by rw [ivals_length]; omega) hv1 (by rw [ha]; exact hp1) hy1)
+        (pd_set_scaled _ _ _ _ _ _ _ rfl (by rw [ivals_length]; omega)
+          (by rw [ivals_length]; omega) hv2 (by rw [hb]; exact hp2) hy2)
         hc hd hp3 hp4 (by unfold peerFailure; simp only [hneg, ↓reduceIte, hse])
   · have hge : rrc.length ≤ peer.val := by simpa using hlt
     have hpe : peer.val = rrc.length := by omega
@@ -1821,15 +1631,6 @@ private lemma pd_scale_peers_loop_spec (rrc rrd rc rd : Slice Std.I32) (extra : 
     refine ⟨by simp, fun p hp => absurd hp (by simp), h4, h5, h6, h7, ?_, ?_, ?_, ?_⟩ <;>
       simp [pd_scaledPrefix_zero]
 
-private lemma pd_len_eq {α β : Type} (a : Slice α) (b : Slice β) :
-    Slice.len a = Slice.len b ↔ a.length = b.length := by
-  constructor
-  · intro h; simpa using congrArg UScalar.val h
-  · intro h; exact UScalar.eq_of_val_eq (by simpa using h)
-
-private lemma pd_ok_spec {α : Type} (x : α) : (ok x : Result α) ⦃ y => y = x ⦄ :=
-  (WP.spec_ok _).2 rfl
-
 private def pd_FillPost (rrc rrd rc rd sc sd rcc rcd : Slice Std.I32) (e : ℕ)
     (sendLen recvLen : Std.Usize) (r : pd_Out) : Prop :=
   ∃ r0, pd_Post rrc rrd rc rd sc sd rcc rcd e (r0, r.2) ∧
@@ -1852,9 +1653,9 @@ private lemma pd_fill_spec (rrc rrd rc rd : Slice Std.I32) (extra sendLen recvLe
   have hloop := pd_scale_peers_loop_spec rrc rrd rc rd extra sc sd rcc rcd hlen
   obtain ⟨h1, h2, h3, h4, h5, h6, h7⟩ := hlen
   unfold fill_scaled_payload_layout scale_peers
-  simp only [(pd_len_eq rrd rrc).2 h1, (pd_len_eq rc rrc).2 h2, (pd_len_eq rd rrc).2 h3,
-    (pd_len_eq sc rrc).2 h4, (pd_len_eq sd rrc).2 h5, (pd_len_eq rcc rrc).2 h6,
-    (pd_len_eq rcd rrc).2 h7, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+  simp only [(slice_len_eq_iff rrd rrc).2 h1, (slice_len_eq_iff rc rrc).2 h2, (slice_len_eq_iff rd rrc).2 h3,
+    (slice_len_eq_iff sc rrc).2 h4, (slice_len_eq_iff sd rrc).2 h5, (slice_len_eq_iff rcc rrc).2 h6,
+    (slice_len_eq_iff rcd rrc).2 h7, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
   apply WP.spec_bind hloop
   rintro ⟨r0, a, b, c, d⟩ hpost
   cases r0 with
@@ -1874,9 +1675,9 @@ private lemma pd_fill_spec (rrc rrd rc rd : Slice Std.I32) (extra sendLen recvLe
     obtain ⟨r₂, hr₂, -⟩ := validate_partition_layout_spec c d recvLen
     dsimp only
     rw [hr₁]
-    apply WP.spec_bind (pd_ok_spec r₁)
+    apply WP.spec_bind ((WP.spec_ok r₁).2 rfl)
     intro x hx
-    rw [hx]
+    rw [← hx]
     cases r₁ with
     | Err err =>
       apply WP.spec_bind (core.result.Result.Insts.CoreOpsTry.branch_Err.spec err)
@@ -1892,9 +1693,9 @@ private lemma pd_fill_spec (rrc rrd rc rd : Slice Std.I32) (extra sendLen recvLe
       rintro cf rfl
       dsimp only
       rw [hr₂]
-      apply WP.spec_bind (pd_ok_spec r₂)
+      apply WP.spec_bind ((WP.spec_ok r₂).2 rfl)
       intro y hy
-      rw [hy]
+      rw [← hy]
       cases r₂ with
       | Err err =>
         apply WP.spec_bind (core.result.Result.Insts.CoreOpsTry.branch_Err.spec err)
@@ -1926,8 +1727,8 @@ theorem fill_scaled_payload_layout_length_mismatch (rrc rrd rc rd : Slice Std.I3
   unfold fill_scaled_payload_layout
   simp only [bne_iff_ne, ne_eq]
   split_ifs with e1 e2 e3 e4 e5 e6 e7 <;> try rfl
-  exact absurd ⟨(pd_len_eq _ _).1 e1, (pd_len_eq _ _).1 e2, (pd_len_eq _ _).1 e3,
-    (pd_len_eq _ _).1 e4, (pd_len_eq _ _).1 e5, (pd_len_eq _ _).1 e6, (pd_len_eq _ _).1 e7⟩ h
+  exact absurd ⟨(slice_len_eq_iff _ _).1 e1, (slice_len_eq_iff _ _).1 e2, (slice_len_eq_iff _ _).1 e3,
+    (slice_len_eq_iff _ _).1 e4, (slice_len_eq_iff _ _).1 e5, (slice_len_eq_iff _ _).1 e6, (slice_len_eq_iff _ _).1 e7⟩ h
 
 theorem fill_scaled_payload_layout_peer_failure (rrc rrd rc rd : Slice Std.I32)
     (extra sendLen recvLen : Std.Usize) (sc sd rcc rcd : Slice Std.I32)
@@ -1947,7 +1748,7 @@ theorem fill_scaled_payload_layout_peer_failure (rrc rrd rc rd : Slice Std.I32)
       ivals rcc' = scaledPrefix (ivals rc) (ivals rcc) extra.val k ∧
       ivals rcd' = scaledPrefix (ivals rd) (ivals rcd) extra.val k := by
   obtain ⟨⟨r, a, b, c, d⟩, hr, r0, hpost, -, herr⟩ :=
-    pd_wp_spec_to_exists (pd_fill_spec rrc rrd rc rd extra sendLen recvLen sc sd rcc rcd hlen)
+    wp_spec_to_exists (pd_fill_spec rrc rrd rc rd extra sendLen recvLen sc sd rcc rcd hlen)
   obtain ⟨k', -, hnone', -, hpart⟩ := hpost
   have hkk : k' = k := by
     rcases lt_trichotomy k' k with h | h | h
@@ -1986,7 +1787,7 @@ theorem fill_scaled_payload_layout_scaled (rrc rrd rc rd : Slice Std.I32)
             | .Err e => .Err e
             | .Ok _ => .Ok ()) := by
   obtain ⟨⟨r, a, b, c, d⟩, hr, r0, hpost, hok, -⟩ :=
-    pd_wp_spec_to_exists (pd_fill_spec rrc rrd rc rd extra sendLen recvLen sc sd rcc rcd hlen)
+    wp_spec_to_exists (pd_fill_spec rrc rrd rc rd extra sendLen recvLen sc sd rcc rcd hlen)
   obtain ⟨k', hk', -, hfull, hpart⟩ := hpost
   have hkn : k' = rrc.length := by
     by_contra hne
@@ -1996,7 +1797,7 @@ theorem fill_scaled_payload_layout_scaled (rrc rrd rc rd : Slice Std.I32)
   obtain ⟨hr0, hA, hB, hC, hD⟩ := hfull hkn
   obtain ⟨h1, h2, h3, h4, h5, h6, h7⟩ := hlen
   have hl : ∀ s : Slice Std.I32, s.length = rrc.length → (ivals s).length = rrc.length :=
-    fun s hs => by rw [pd_ivals_length, hs]
+    fun s hs => by rw [ivals_length, hs]
   obtain ⟨r₁, r₂, hr₁, hr₂, hrr⟩ := hok hr0
   exact ⟨r, a, b, c, d, hr,
     by rw [hA, pd_scaledPrefix_full _ _ _ _ (hl rrc rfl) (hl sc h4)],
@@ -2004,17 +1805,6 @@ theorem fill_scaled_payload_layout_scaled (rrc rrd rc rd : Slice Std.I32)
     by rw [hC, pd_scaledPrefix_full _ _ _ _ (hl rc h2) (hl rcc h6)],
     by rw [hD, pd_scaledPrefix_full _ _ _ _ (hl rd h3) (hl rcd h7)],
     r₁, r₂, hr₁, hr₂, hrr⟩
-
-private lemma pd_bne_true {α : Type} (s : Slice α) (c : Std.Usize) (h : s.length ≠ c.val) :
-    (Slice.len s != c) = true := by
-  rw [bne_iff_ne]
-  intro h'
-  exact h (by simpa using congrArg UScalar.val h')
-
-private lemma pd_bne_false {α : Type} (s : Slice α) (c : Std.Usize) (h : s.length = c.val) :
-    (Slice.len s != c) = false := by
-  have : Slice.len s = c := UScalar.eq_of_val_eq (by simpa using h)
-  rw [this, bne_self_eq_false]
 
 theorem validate_payload_layout_spec (rrc rrd rc rd : Slice Std.I32)
     (rel ssl dsl extra esz cs : Std.Usize) :
@@ -2038,44 +1828,37 @@ theorem validate_payload_layout_spec (rrc rrd rc rd : Slice Std.I32)
               ssl.val * extra.val * esz.val ≤ Usize.max ∧
               dsl.val * extra.val * esz.val ≤ Usize.max) →
             r = .Err .SizeOverflow))) := by
-  apply pd_wp_spec_to_exists
+  apply wp_spec_to_exists
   unfold validate_payload_layout
   by_cases hz : esz = 0#usize
-  · simp only [hz, ↓reduceIte]
-    rw [WP.spec_ok]
+  · simp only [hz, ↓reduceIte]; rw [WP.spec_ok]
     exact ⟨fun _ => rfl, fun h => absurd (by simp) h, fun h => absurd (by simp) h⟩
   have hz' : esz.val ≠ 0 := fun h => hz (UScalar.eq_of_val_eq (by simpa using h))
   simp only [hz, ↓reduceIte]
   by_cases e1 : rc.length = cs.val
   swap
-  · simp only [pd_bne_true _ _ e1, ↓reduceIte]
-    rw [WP.spec_ok]
-    exact ⟨fun h => absurd h hz', fun _ _ => rfl, fun _ h => absurd h e1⟩
-  simp only [pd_bne_false _ _ e1, Bool.false_eq_true, ↓reduceIte]
+  · simp only [usize_bne_true (x := Slice.len rc) (y := cs) (by simpa using e1), ↓reduceIte]
+    rw [WP.spec_ok]; exact ⟨fun h => absurd h hz', fun _ _ => rfl, fun _ h => absurd h e1⟩
+  simp only [usize_bne_false (x := Slice.len rc) (y := cs) (by simpa using e1), Bool.false_eq_true, ↓reduceIte]
   by_cases e2 : rd.length = cs.val
   swap
-  · simp only [pd_bne_true _ _ e2, ↓reduceIte]
-    rw [WP.spec_ok]
-    exact ⟨fun h => absurd h hz', fun _ _ => rfl, fun _ _ h => absurd h e2⟩
-  simp only [pd_bne_false _ _ e2, Bool.false_eq_true, ↓reduceIte]
+  · simp only [usize_bne_true (x := Slice.len rd) (y := cs) (by simpa using e2), ↓reduceIte]
+    rw [WP.spec_ok]; exact ⟨fun h => absurd h hz', fun _ _ => rfl, fun _ _ h => absurd h e2⟩
+  simp only [usize_bne_false (x := Slice.len rd) (y := cs) (by simpa using e2), Bool.false_eq_true, ↓reduceIte]
   by_cases e3 : rrc.length = cs.val
   swap
-  · simp only [pd_bne_true _ _ e3, ↓reduceIte]
-    rw [WP.spec_ok]
-    exact ⟨fun h => absurd h hz', fun _ _ => rfl, fun _ _ _ h => absurd h e3⟩
-  simp only [pd_bne_false _ _ e3, Bool.false_eq_true, ↓reduceIte]
+  · simp only [usize_bne_true (x := Slice.len rrc) (y := cs) (by simpa using e3), ↓reduceIte]
+    rw [WP.spec_ok]; exact ⟨fun h => absurd h hz', fun _ _ => rfl, fun _ _ _ h => absurd h e3⟩
+  simp only [usize_bne_false (x := Slice.len rrc) (y := cs) (by simpa using e3), Bool.false_eq_true, ↓reduceIte]
   by_cases e4 : rrd.length = cs.val
   swap
-  · simp only [pd_bne_true _ _ e4, ↓reduceIte]
-    rw [WP.spec_ok]
-    exact ⟨fun h => absurd h hz', fun _ _ => rfl, fun _ _ _ _ h => absurd h e4⟩
-  simp only [pd_bne_false _ _ e4, Bool.false_eq_true, ↓reduceIte]
+  · simp only [usize_bne_true (x := Slice.len rrd) (y := cs) (by simpa using e4), ↓reduceIte]
+    rw [WP.spec_ok]; exact ⟨fun h => absurd h hz', fun _ _ => rfl, fun _ _ _ _ h => absurd h e4⟩
+  simp only [usize_bne_false (x := Slice.len rrd) (y := cs) (by simpa using e4), Bool.false_eq_true, ↓reduceIte]
   by_cases e5 : rel = dsl
   swap
-  · have : (rel != dsl) = true := bne_iff_ne.2 e5
-    simp only [this, ↓reduceIte]
-    rw [WP.spec_ok]
-    exact ⟨fun h => absurd h hz', fun _ _ => rfl, fun _ _ _ _ _ h => absurd h e5⟩
+  · simp only [bne_iff_ne.2 e5, ↓reduceIte]
+    rw [WP.spec_ok]; exact ⟨fun h => absurd h hz', fun _ _ => rfl, fun _ _ _ _ _ h => absurd h e5⟩
   subst e5
   simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
   have hstr : rc.length = cs.val ∧ rd.length = cs.val ∧ rrc.length = cs.val ∧
@@ -2083,64 +1866,46 @@ theorem validate_payload_layout_spec (rrc rrd rc rd : Slice Std.I32)
   obtain ⟨r1, hr1, -⟩ := validate_partition_layout_spec rc rd rel
   obtain ⟨r2, hr2, -⟩ := validate_partition_layout_spec rrc rrd ssl
   apply WP.spec_bind (show validate_partition_layout rc rd rel ⦃ x => x = r1 ⦄ by
-    rw [hr1]; exact pd_ok_spec r1)
-  intro x hx
-  rw [hx]
+    rw [hr1]; exact (WP.spec_ok _).2 rfl)
+  intro x hx; rw [hx]
   cases r1 with
   | Err err =>
     apply WP.spec_bind (core.result.Result.Insts.CoreOpsTry.branch_Err.spec err)
-    rintro cf rfl
+    rintro _ rfl
     apply WP.spec_mono
       (core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual_Err.spec
         (Std.Usize × Std.Usize) (core.convert.FromSame SpatialRemapKernelError) err err rfl)
-    rintro r rfl
+    rintro _ rfl
     refine ⟨fun h => absurd h hz', fun _ h => absurd hstr h, fun _ _ _ _ _ _ => ⟨?_, ?_, ?_⟩⟩
-    · intro e he
-      rw [hr1] at he
-      cases Result.ok_injective he
-      rfl
-    · intro he
-      rw [hr1] at he
-      cases Result.ok_injective he
-    · intro he
-      rw [hr1] at he
-      cases Result.ok_injective he
+    · intro e he; rw [hr1] at he; cases Result.ok_injective he; rfl
+    · intro he; rw [hr1] at he; cases Result.ok_injective he
+    · intro he; rw [hr1] at he; cases Result.ok_injective he
   | Ok v =>
-    have hv : v = rel := validate_partition_layout_ok_eq rc rd rel v hr1
-    subst hv
+    obtain rfl := validate_partition_layout_ok_eq rc rd rel v hr1
     apply WP.spec_bind (core.result.Result.Insts.CoreOpsTry.branch_Ok.spec v)
-    rintro cf rfl
+    rintro _ rfl
     dsimp only
     apply WP.spec_bind (show validate_partition_layout rrc rrd ssl ⦃ x => x = r2 ⦄ by
-      rw [hr2]; exact pd_ok_spec r2)
-    intro y hy
-    rw [hy]
+      rw [hr2]; exact (WP.spec_ok _).2 rfl)
+    intro y hy; rw [hy]
     cases r2 with
     | Err err =>
       apply WP.spec_bind (core.result.Result.Insts.CoreOpsTry.branch_Err.spec err)
-      rintro cf rfl
+      rintro _ rfl
       apply WP.spec_mono
         (core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual_Err.spec
           (Std.Usize × Std.Usize) (core.convert.FromSame SpatialRemapKernelError) err err rfl)
-      rintro r rfl
+      rintro _ rfl
       refine ⟨fun h => absurd h hz', fun _ h => absurd hstr h, fun _ _ _ _ _ _ => ⟨?_, ?_, ?_⟩⟩
-      · intro e he
-        rw [hr1] at he
-        cases Result.ok_injective he
-      · intro _ e he
-        rw [hr2] at he
-        cases Result.ok_injective he
-        rfl
-      · intro _ he
-        rw [hr2] at he
-        cases Result.ok_injective he
+      · intro e he; rw [hr1] at he; cases Result.ok_injective he
+      · intro _ e he; rw [hr2] at he; cases Result.ok_injective he; rfl
+      · intro _ he; rw [hr2] at he; cases Result.ok_injective he
     | Ok w =>
-      have hw : w = ssl := validate_partition_layout_ok_eq rrc rrd ssl w hr2
-      subst hw
+      obtain rfl := validate_partition_layout_ok_eq rrc rrd ssl w hr2
       apply WP.spec_bind (core.result.Result.Insts.CoreOpsTry.branch_Ok.spec w)
-      rintro cf rfl
+      rintro _ rfl
       dsimp only
-      have hbase : ∀ r : core.result.Result (Std.Usize × Std.Usize) SpatialRemapKernelError,
+      have hbase : ∀ {r : core.result.Result (Std.Usize × Std.Usize) SpatialRemapKernelError},
           ((w.val * extra.val ≤ Usize.max ∧ v.val * extra.val ≤ Usize.max ∧
               w.val * extra.val * esz.val ≤ Usize.max ∧
               v.val * extra.val * esz.val ≤ Usize.max) →
@@ -2171,70 +1936,35 @@ theorem validate_payload_layout_spec (rrc rrd rc rd : Slice Std.I32)
                 r = .Err .SizeOverflow)))) := by
         intro r hA hB
         refine ⟨fun h => absurd h hz', fun _ h => absurd hstr h, fun _ _ _ _ _ _ => ⟨?_, ?_, ?_⟩⟩
-        · intro e he
-          rw [hr1] at he
-          cases Result.ok_injective he
-        · intro _ e he
-          rw [hr2] at he
-          cases Result.ok_injective he
+        · intro e he; rw [hr1] at he; cases Result.ok_injective he
+        · intro _ e he; rw [hr2] at he; cases Result.ok_injective he
         · exact fun _ _ => ⟨hA, hB⟩
-      apply WP.spec_bind (pd_lift_spec _)
-      rintro o rfl
-      have hm1 := Usize.checked_mul_bv_spec w extra
-      cases hc1 : Usize.checked_mul w extra with
-      | none =>
-        rw [hc1] at hm1
-        rw [WP.spec_ok]
-        exact hbase _ (fun h => absurd h.1 (by omega)) (fun _ => rfl)
-      | some s =>
-        rw [hc1] at hm1
-        obtain ⟨hs1, hs2, -⟩ := hm1
-        apply WP.spec_bind (pd_lift_spec _)
-        rintro o rfl
-        have hm2 := Usize.checked_mul_bv_spec v extra
-        cases hc2 : Usize.checked_mul v extra with
-        | none =>
-          rw [hc2] at hm2
-          rw [WP.spec_ok]
-          exact hbase _ (fun h => absurd h.2.1 (by omega)) (fun _ => rfl)
-        | some d =>
-          rw [hc2] at hm2
-          obtain ⟨hd1, hd2, -⟩ := hm2
-          apply WP.spec_bind (pd_lift_spec _)
-          rintro o rfl
-          have hm3 := Usize.checked_mul_bv_spec s esz
-          cases hc3 : Usize.checked_mul s esz with
-          | none =>
-            rw [hc3] at hm3
-            simp only [core.option.Option.is_some, Option.isSome_none, Bool.false_eq_true,
-              ↓reduceIte]
-            rw [WP.spec_ok]
-            rw [hs2] at hm3
-            exact hbase _ (fun h => absurd h.2.2.1 (by omega)) (fun _ => rfl)
-          | some t =>
-            rw [hc3] at hm3
-            obtain ⟨ht1, -, -⟩ := hm3
-            simp only [core.option.Option.is_some, Option.isSome_some, ↓reduceIte]
-            apply WP.spec_bind (pd_lift_spec _)
-            rintro o rfl
-            have hm4 := Usize.checked_mul_bv_spec d esz
-            cases hc4 : Usize.checked_mul d esz with
-            | none =>
-              rw [hc4] at hm4
-              simp only [Option.isSome_none, Bool.false_eq_true,
-                ↓reduceIte]
-              rw [WP.spec_ok]
-              rw [hd2] at hm4
-              exact hbase _ (fun h => absurd h.2.2.2 (by omega)) (fun _ => rfl)
-            | some u =>
-              rw [hc4] at hm4
-              obtain ⟨hu1, -, -⟩ := hm4
-              simp only [Option.isSome_some, ↓reduceIte]
-              rw [WP.spec_ok]
-              rw [hs2] at ht1
-              rw [hd2] at hu1
-              exact hbase _ (fun _ => ⟨s, d, rfl, hs2, hd2⟩)
-                (fun h => absurd ⟨hs1, hd1, ht1, hu1⟩ h)
+      apply checked_mul_cases
+      · intro h; rw [WP.spec_ok]; exact hbase (fun hb => absurd hb.1 (by omega)) (fun _ => rfl)
+      intro s hs
+      apply checked_mul_cases
+      · intro h; rw [WP.spec_ok]; exact hbase (fun hb => absurd hb.2.1 (by omega)) (fun _ => rfl)
+      intro d hd
+      apply checked_mul_cases
+      · intro h
+        simp only [core.option.Option.is_some, Option.isSome_none, Bool.false_eq_true, ↓reduceIte]
+        rw [WP.spec_ok]; rw [hs] at h
+        exact hbase (fun hb => absurd hb.2.2.1 (by omega)) (fun _ => rfl)
+      intro t ht
+      simp only [core.option.Option.is_some, Option.isSome_some, ↓reduceIte]
+      apply checked_mul_cases
+      · intro h
+        simp only [Option.isSome_none, Bool.false_eq_true, ↓reduceIte]
+        rw [WP.spec_ok]; rw [hd] at h
+        exact hbase (fun hb => absurd hb.2.2.2 (by omega)) (fun _ => rfl)
+      intro u hu
+      simp only [Option.isSome_some, ↓reduceIte]
+      rw [WP.spec_ok]
+      have hsm := usize_val_le_max s; have hdm := usize_val_le_max d
+      have htm := usize_val_le_max t; have hum := usize_val_le_max u
+      rw [hs] at ht; rw [hd] at hu
+      exact hbase (fun _ => ⟨s, d, rfl, hs, hd⟩)
+        (fun h => absurd ⟨by omega, by omega, by omega, by omega⟩ h)
 
 private lemma pd_vp_bound {n : ℕ} {cnt disp : ℕ → ℕ} {len : ℕ} (h : ValidPartition n cnt disp len)
     (p : ℕ) (hp : p < n) : disp p + cnt p ≤ len := by
@@ -2269,7 +1999,7 @@ private lemma pd_toNat_mul (x : ℤ) (e : ℕ) (hx : 0 ≤ x) : (x * e).toNat = 
 
 private lemma pd_scaleErr_none (x y e : ℕ) (hx : ((x * e : ℕ) : ℤ) ≤ I32.max)
     (hy : ((y * e : ℕ) : ℤ) ≤ I32.max) : scaleErr x y e = none := by
-  have hU := pd_i32_max_le_usize
+  have hU := i32_max_le_usize
   have s1 : ¬ (Usize.max < x * e ∨ Usize.max < y * e) := by
     rintro (h | h) <;> have := (Nat.cast_lt (α := ℤ)).2 h <;> omega
   have s2 : ¬ (I32.max < ((x * e : ℕ) : ℤ) ∨ I32.max < ((y * e : ℕ) : ℤ)) := by omega
@@ -2386,7 +2116,7 @@ theorem payload_layout_refines_spec (rrc rrd rc rd : Slice Std.I32)
       sc.length = rrc.length ∧ sd.length = rrc.length ∧ rcc.length = rrc.length ∧
       rcd.length = rrc.length := by omega
   obtain ⟨⟨r', a', b', c', d'⟩, hfill, -⟩ :=
-    pd_wp_spec_to_exists (pd_fill_spec rrc rrd rc rd extra sendLen recvLen sc sd rcc rcd hlen)
+    wp_spec_to_exists (pd_fill_spec rrc rrd rc rd extra sendLen recvLen sc sd rcc rcd hlen)
   have hn1 : ∀ p < cs.val, 0 ≤ (ivals rc)[p]! ∧ 0 ≤ (ivals rd)[p]! :=
     fun p hp => hnn1 p (by omega)
   have hn2 : ∀ p < cs.val, 0 ≤ (ivals rrc)[p]! ∧ 0 ≤ (ivals rrd)[p]! :=
@@ -2408,21 +2138,21 @@ theorem payload_layout_refines_spec (rrc rrd rc rd : Slice Std.I32)
     simp only [Prod.mk.injEq] at heq
     obtain ⟨rfl, rfl, rfl, rfl, rfl⟩ := heq
     have hla : a'.length = cs.val := by
-      rw [← pd_ivals_length, hA', List.length_map, pd_ivals_length]; omega
+      rw [← ivals_length, hA', List.length_map, ivals_length]; omega
     have hlb : b'.length = cs.val := by
-      rw [← pd_ivals_length, hB', List.length_map, pd_ivals_length]; omega
+      rw [← ivals_length, hB', List.length_map, ivals_length]; omega
     have hlc : c'.length = cs.val := by
-      rw [← pd_ivals_length, hC', List.length_map, pd_ivals_length]; omega
+      rw [← ivals_length, hC', List.length_map, ivals_length]; omega
     have hld : d'.length = cs.val := by
-      rw [← pd_ivals_length, hD', List.length_map, pd_ivals_length]; omega
+      rw [← ivals_length, hD', List.length_map, ivals_length]; omega
     have hgA : ∀ p < cs.val, (ivals a')[p]! = (ivals rrc)[p]! * extra.val := fun p hp => by
-      rw [hA', pd_map_get _ _ _ (by rw [pd_ivals_length]; omega)]
+      rw [hA', pd_map_get _ _ _ (by rw [ivals_length]; omega)]
     have hgB : ∀ p < cs.val, (ivals b')[p]! = (ivals rrd)[p]! * extra.val := fun p hp => by
-      rw [hB', pd_map_get _ _ _ (by rw [pd_ivals_length]; omega)]
+      rw [hB', pd_map_get _ _ _ (by rw [ivals_length]; omega)]
     have hgC : ∀ p < cs.val, (ivals c')[p]! = (ivals rc)[p]! * extra.val := fun p hp => by
-      rw [hC', pd_map_get _ _ _ (by rw [pd_ivals_length]; omega)]
+      rw [hC', pd_map_get _ _ _ (by rw [ivals_length]; omega)]
     have hgD : ∀ p < cs.val, (ivals d')[p]! = (ivals rd)[p]! * extra.val := fun p hp => by
-      rw [hD', pd_map_get _ _ _ (by rw [pd_ivals_length]; omega)]
+      rw [hD', pd_map_get _ _ _ (by rw [ivals_length]; omega)]
     have hvpS : ValidPartition cs.val (fun p => ((ivals a')[p]!).toNat)
         (sentinelDisp (ivals b') cs.val sendLen.val) sendLen.val := by
       refine pd_vp_scale hvp2 extra.val _ _ _ (fun p hp => ?_) (fun p hp => ?_) hs

@@ -23,49 +23,25 @@ use pencil_fft::{
 };
 use tenferro_tensor::TensorScalar;
 
-trait TestReal: FftReal + std::fmt::Debug {
-    fn from_value(value: f64) -> Self;
-    fn to_value(value: Self) -> f64;
+trait TestReal: FftReal + Into<f64> + std::fmt::Debug {
     /// Relative bound for the direct-DFT comparison.
-    fn transform_bound() -> f64;
+    const TRANSFORM_BOUND: f64;
     /// Relative bound for the inverse round trip against the input.
-    fn round_trip_bound() -> f64;
+    const ROUND_TRIP_BOUND: f64;
 }
 
 impl TestReal for f32 {
-    fn from_value(value: f64) -> Self {
-        value as f32
-    }
-
-    fn to_value(value: Self) -> f64 {
-        f64::from(value)
-    }
-
-    fn transform_bound() -> f64 {
-        2e-4
-    }
-
-    fn round_trip_bound() -> f64 {
-        2e-3
-    }
+    const TRANSFORM_BOUND: f64 = 2e-4;
+    const ROUND_TRIP_BOUND: f64 = 2e-3;
 }
 
 impl TestReal for f64 {
-    fn from_value(value: f64) -> Self {
-        value
-    }
+    const TRANSFORM_BOUND: f64 = 1e-11;
+    const ROUND_TRIP_BOUND: f64 = 1e-10;
+}
 
-    fn to_value(value: Self) -> f64 {
-        value
-    }
-
-    fn transform_bound() -> f64 {
-        1e-11
-    }
-
-    fn round_trip_bound() -> f64 {
-        1e-10
-    }
+fn from_f64<S: TestReal>(value: f64) -> S {
+    S::from_f64(value).unwrap()
 }
 
 /// The analytic complex field the whole comparison is built on: a deterministic
@@ -116,7 +92,7 @@ fn fill<S: TestReal, const N: usize, const M: usize>(
 ) {
     for ((batch, index), slot) in local_indices(pencil, data.len()).into_iter().zip(data) {
         let expected = value(batch, index);
-        *slot = Complex::new(S::from_value(expected.re), S::from_value(expected.im));
+        *slot = Complex::new(from_f64(expected.re), from_f64(expected.im));
     }
 }
 
@@ -139,7 +115,7 @@ fn check<S: TestReal, const N: usize, const M: usize>(
     });
     let tolerance = bound * scale;
     for (index, batch, re, im, expected) in values {
-        let (re, im) = (S::to_value(re), S::to_value(im));
+        let (re, im): (f64, f64) = (re.into(), im.into());
         // Each part is compared alone, so a NaN in one does not hide behind the
         // other's error.
         let (difference_re, difference_im) = ((re - expected.re).abs(), (im - expected.im).abs());
@@ -251,7 +227,7 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         PencilArray::from_elem(
             Arc::clone(pencil),
             extra.clone(),
-            Complex::new(S::from_value(0.0), S::from_value(0.0)),
+            Complex::new(from_f64::<S>(0.0), from_f64::<S>(0.0)),
         )
         .expect(context)
     };
@@ -266,39 +242,31 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
     let report = plan
         .forward_into(&source, &mut transformed, &mut workspace, &run)
         .expect("unified forward");
-    assert_eq!(
-        report.timing, None,
-        "{case}: a run without timing reports none"
-    );
+    assert_eq!(report.timing, None, "{case}: untimed reports none");
     check(
         &format!("{case} forward default-norm"),
         plan.output_pencil(),
         transformed.as_slice(),
-        S::transform_bound(),
+        S::TRANSFORM_BOUND,
         spectrum_at,
     );
     assert_eq!(
         source.as_slice(),
         source_copy.as_slice(),
-        "{case}: the forward run modified its source"
+        "{case}: forward modified source"
     );
 
     let mut back = zeros(plan.input_pencil(), "local input allocation");
     plan.inverse_into(&transformed, &mut back, &mut workspace, &run)
         .expect("unified inverse");
-    // The inverse of the exact unnormalized spectrum is the input again at
-    // `Backward`, so the round trip and the inverse oracle agree here.
     check(
         &format!("{case} out-of-place round trip"),
         plan.input_pencil(),
         back.as_slice(),
-        S::round_trip_bound(),
+        S::ROUND_TRIP_BOUND,
         field::<N>,
     );
 
-    // The normalization matrix. One norm applies per stage axis, so the whole
-    // transform scales by the product of the selected lengths, and the inverse
-    // reads the exact unnormalized spectrum instead of the plan's own output.
     for (norm, forward_divisor, inverse_divisor) in [
         (FftNorm::Backward, 1.0, lengths),
         (FftNorm::Forward, lengths, 1.0),
@@ -320,238 +288,151 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
             &format!("{case} forward {norm:?}"),
             plan.output_pencil(),
             destination.as_slice(),
-            S::transform_bound(),
-            |batch, k| {
-                let value = spectrum_at(batch, k);
-                Complex::new(value.re / forward_divisor, value.im / forward_divisor)
-            },
+            S::TRANSFORM_BOUND,
+            |batch, k| spectrum_at(batch, k) / forward_divisor,
         );
-        // The inverse reads the spectrum in the plan's output layout.
         let mut exact = zeros(plan.output_pencil(), "local spectrum allocation");
         fill(plan.output_pencil(), exact.as_mut_slice(), spectrum_at);
         let mut restored = zeros(plan.input_pencil(), "local input allocation");
         plan.inverse_into(&exact, &mut restored, &mut workspace, &run)
             .expect("unified inverse");
-        // The exact spectrum at the inverse of this norm returns the input
-        // times the reciprocal of its forward scale.
         check(
             &format!("{case} inverse {norm:?}"),
             plan.input_pencil(),
             restored.as_slice(),
-            S::transform_bound(),
-            |batch, x| {
-                let value = field::<N>(batch, x);
-                let scale = lengths / inverse_divisor;
-                Complex::new(value.re * scale, value.im * scale)
-            },
+            S::TRANSFORM_BOUND,
+            |batch, x| field::<N>(batch, x) * (lengths / inverse_divisor),
         );
-        // Forward and inverse of one plan cancel at every normalization.
         plan.inverse_into(&destination, &mut restored, &mut workspace, &run)
             .expect("unified inverse round trip");
         check(
             &format!("{case} round trip {norm:?}"),
             plan.input_pencil(),
             restored.as_slice(),
-            S::round_trip_bound(),
+            S::ROUND_TRIP_BOUND,
             field::<N>,
         );
     }
 
-    // In place: the same route and the same numbers as the out-of-place path.
+    // In place: untimed and timed round trips.
     let mut carrier = plan.allocate_in_place().expect("unified carrier");
-    {
-        let mut view = carrier.view_mut().expect("carrier input view");
-        view.as_mut_slice().copy_from_slice(source.as_slice());
-    }
+    carrier
+        .view_mut()
+        .expect("carrier input view")
+        .as_mut_slice()
+        .copy_from_slice(source.as_slice());
     let mut in_place_workspace = plan
         .allocate_in_place_workspace()
         .expect("unified in-place workspace");
-    plan.forward_in_place(&mut carrier, &mut in_place_workspace, &run)
-        .expect("unified forward in place");
-    {
+    let mut timed_run = MpiFftRunOptions::default();
+    timed_run.timing = true;
+    for (tag, opts) in [("", run), ("timed ", timed_run)] {
+        let report = plan
+            .forward_in_place(&mut carrier, &mut in_place_workspace, &opts)
+            .expect("unified forward in place");
+        if opts.timing {
+            assert_timing(
+                &report,
+                selection.len(),
+                &format!("{case} forward in place"),
+            );
+        }
         let view = carrier.view().expect("output view");
-        let pencil = view.pencil();
         check(
-            &format!("{case} forward in place"),
-            pencil,
+            &format!("{case} {tag}forward in place"),
+            view.pencil(),
             view.as_slice(),
-            S::transform_bound(),
+            S::TRANSFORM_BOUND,
             spectrum_at,
         );
-    }
-    plan.inverse_in_place(&mut carrier, &mut in_place_workspace, &run)
-        .expect("unified inverse in place");
-    {
+        let report = plan
+            .inverse_in_place(&mut carrier, &mut in_place_workspace, &opts)
+            .expect("unified inverse in place");
+        if opts.timing {
+            assert_timing(
+                &report,
+                selection.len(),
+                &format!("{case} inverse in place"),
+            );
+        }
         let view = carrier.view().expect("input view");
-        let pencil = view.pencil();
         check(
-            &format!("{case} in place round trip"),
-            pencil,
+            &format!("{case} {tag}in place round trip"),
+            view.pencil(),
             view.as_slice(),
-            S::round_trip_bound(),
+            S::ROUND_TRIP_BOUND,
             field::<N>,
         );
     }
 
-    // Timing: the same run reports one FFT phase per route stage and leaves
-    // the numerics alone, out of place and in place.
-    let mut timed_run = MpiFftRunOptions::default();
-    timed_run.timing = true;
+    // Timing out of place.
     let mut timed = zeros(plan.output_pencil(), "local output allocation");
-    let report = plan
+    let forward_timing = plan
         .forward_into(&source, &mut timed, &mut workspace, &timed_run)
         .expect("unified timed forward");
     assert_eq!(
         timed.as_slice(),
         transformed.as_slice(),
-        "{case}: timing changed the forward numerics"
+        "{case}: timing changed forward"
     );
-    assert_timing(&report, selection.len(), &format!("{case} forward"));
-    let forward_timing = report.clone();
+    assert_timing(&forward_timing, selection.len(), &format!("{case} forward"));
     let mut timed_back = zeros(plan.input_pencil(), "local input allocation");
-    let report = plan
+    let inverse_timing = plan
         .inverse_into(&timed, &mut timed_back, &mut workspace, &timed_run)
         .expect("unified timed inverse");
     assert_eq!(
         timed_back.as_slice(),
         back.as_slice(),
-        "{case}: timing changed the inverse numerics"
+        "{case}: timing changed inverse"
     );
-    assert_timing(&report, selection.len(), &format!("{case} inverse"));
-    let inverse_timing = report.clone();
-    let report = plan
-        .forward_in_place(&mut carrier, &mut in_place_workspace, &timed_run)
-        .expect("unified timed forward in place");
-    assert_timing(
-        &report,
-        selection.len(),
-        &format!("{case} forward in place"),
-    );
-    {
-        let view = carrier.view().expect("output view");
-        check(
-            &format!("{case} timed forward in place"),
-            view.pencil(),
-            view.as_slice(),
-            S::transform_bound(),
-            spectrum_at,
-        );
-    }
-    let report = plan
-        .inverse_in_place(&mut carrier, &mut in_place_workspace, &timed_run)
-        .expect("unified timed inverse in place");
-    assert_timing(
-        &report,
-        selection.len(),
-        &format!("{case} inverse in place"),
-    );
-    {
-        let view = carrier.view().expect("input view");
-        let pencil = view.pencil();
-        check(
-            &format!("{case} timed in place round trip"),
-            pencil,
-            view.as_slice(),
-            S::round_trip_bound(),
-            field::<N>,
-        );
-    }
+    assert_timing(&inverse_timing, selection.len(), &format!("{case} inverse"));
 
-    // Overlap: a point-to-point route computes the same runs with each local
-    // stage inside the transition that precedes it, in both directions and
-    // with the same per-slot structure. A collective route rejects the option
-    // on every rank before it writes anything.
+    // Overlap: point-to-point routes overlap out of place and reject in place;
+    // collective routes reject overlap before writing.
     let mut overlap_run = MpiFftRunOptions::default();
     overlap_run.overlap = true;
     if method == TransposeMethod::PointToPoint {
         let mut overlapped = zeros(plan.output_pencil(), "local output allocation");
-        let report = plan
-            .forward_into(&source, &mut overlapped, &mut workspace, &overlap_run)
-            .expect("overlapped unified forward");
-        assert_eq!(
-            report.timing, None,
-            "{case}: an untimed overlapped run reports none"
-        );
-        assert_eq!(
-            overlapped.as_slice(),
-            transformed.as_slice(),
-            "{case}: overlap changed the forward numerics"
-        );
-        assert_eq!(
-            source.as_slice(),
-            source_copy.as_slice(),
-            "{case}: an overlapped run modified its source"
-        );
         let mut overlapped_back = zeros(plan.input_pencil(), "local input allocation");
-        plan.inverse_into(
-            &overlapped,
-            &mut overlapped_back,
-            &mut workspace,
-            &overlap_run,
-        )
-        .expect("overlapped unified inverse");
-        assert_eq!(
-            overlapped_back.as_slice(),
-            back.as_slice(),
-            "{case}: overlap changed the inverse numerics"
-        );
-        // The plain timed runs of this plan are the per-slot reference; the
-        // forward and inverse reports above are the last of each direction.
-        let plain_forward = forward_timing.clone();
-        let plain_inverse = inverse_timing.clone();
         let mut timed_overlap = overlap_run;
         timed_overlap.timing = true;
-        let report = plan
-            .forward_into(&source, &mut overlapped, &mut workspace, &timed_overlap)
-            .expect("timed overlapped unified forward");
-        assert_timing(
-            &report,
-            selection.len(),
-            &format!("{case} overlapped forward"),
-        );
-        assert_same_slots(
-            &report,
-            &plain_forward,
-            &format!("{case} overlapped forward"),
-        );
-        let report = plan
-            .inverse_into(
-                &overlapped,
-                &mut overlapped_back,
-                &mut workspace,
-                &timed_overlap,
-            )
-            .expect("timed overlapped unified inverse");
-        assert_timing(
-            &report,
-            selection.len(),
-            &format!("{case} overlapped inverse"),
-        );
-        assert_same_slots(
-            &report,
-            &plain_inverse,
-            &format!("{case} overlapped inverse"),
-        );
-        assert_eq!(
-            overlapped_back.as_slice(),
-            back.as_slice(),
-            "{case}: timing the overlapped runs changed the inverse numerics"
-        );
-        assert_eq!(
-            source.as_slice(),
-            source_copy.as_slice(),
-            "{case}: a timed overlapped run modified its source"
-        );
-        // An overlapped in-place run is rejected before the carrier changes.
-        {
-            let mut view = carrier.view_mut().expect("carrier input view");
-            view.as_mut_slice().copy_from_slice(source.as_slice());
+        for opts in [overlap_run, timed_overlap] {
+            let fwd = plan
+                .forward_into(&source, &mut overlapped, &mut workspace, &opts)
+                .expect("overlapped unified forward");
+            assert_eq!(
+                overlapped.as_slice(),
+                transformed.as_slice(),
+                "{case}: overlap forward"
+            );
+            assert_eq!(
+                source.as_slice(),
+                source_copy.as_slice(),
+                "{case}: overlap modified source"
+            );
+            let inv = plan
+                .inverse_into(&overlapped, &mut overlapped_back, &mut workspace, &opts)
+                .expect("overlapped unified inverse");
+            assert_eq!(
+                overlapped_back.as_slice(),
+                back.as_slice(),
+                "{case}: overlap inverse"
+            );
+            if opts.timing {
+                assert_timing(&fwd, selection.len(), &format!("{case} overlapped forward"));
+                assert_same_slots(&fwd, &forward_timing, &format!("{case} overlapped forward"));
+                assert_timing(&inv, selection.len(), &format!("{case} overlapped inverse"));
+                assert_same_slots(&inv, &inverse_timing, &format!("{case} overlapped inverse"));
+            } else {
+                assert_eq!(fwd.timing, None, "{case}: untimed overlapped reports none");
+            }
         }
-        let mut before = Vec::new();
-        {
-            let view = carrier.view().expect("input view");
-            before.extend_from_slice(view.as_slice());
-        }
+        carrier
+            .view_mut()
+            .expect("carrier input view")
+            .as_mut_slice()
+            .copy_from_slice(source.as_slice());
+        let before = carrier.view().expect("input view").as_slice().to_vec();
         match plan.forward_in_place(&mut carrier, &mut in_place_workspace, &overlap_run) {
             Err(MpiFftError::Unsupported(reason)) => assert_eq!(
                 reason, "MpiFftRunOptions::overlap with an in-place run",
@@ -559,11 +440,10 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
             ),
             other => panic!("{case}: overlap was accepted for an in-place run: {other:?}"),
         }
-        let after = carrier.view().expect("input view");
         assert_eq!(
-            after.as_slice(),
+            carrier.view().expect("input view").as_slice(),
             before.as_slice(),
-            "{case}: the rejected in-place run wrote its carrier"
+            "{case}: rejected in-place run wrote its carrier"
         );
     } else {
         let mut rejected = zeros(plan.output_pencil(), "local output allocation");
@@ -580,7 +460,7 @@ fn check_case<S: TestReal, const N: usize, const M: usize>(
         assert_eq!(
             rejected.as_slice(),
             untouched.as_slice(),
-            "{case}: the rejected run wrote its destination"
+            "{case}: rejected run wrote its destination"
         );
     }
 }
@@ -748,71 +628,55 @@ fn chunk_boundary_descriptor_cases(world: &mpi::topology::SimpleCommunicator) {
         let mut ws_tail = plan_tail_diff.allocate_workspace().expect("ws_tail");
 
         let run = MpiFftRunOptions::default();
-
-        // 1. Norm-word mismatch (same descriptor length, different FftNorm word at index e+11).
-        let norm_err = if rank == 0 {
-            plan_b.forward_into(&src_a, &mut dst_a, &mut ws_b, &run)
-        } else {
-            plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
-        };
-        assert!(
-            matches!(
-                norm_err,
-                Err(pencil_fft::MpiFftError::Fft(
-                    pencil_fft::FftError::CollectiveDescriptorMismatch
-                ))
-            ),
-            "extra_rank={extra_rank}: norm-word mismatch returned {norm_err:?}"
-        );
-
-        // 2. Extra-extent mismatch (same descriptor length, final extra extent word at index e+3 differs).
-        let extra_err = if rank == 0 {
-            plan_tail_diff.forward_into(&src_tail, &mut dst_tail, &mut ws_tail, &run)
-        } else {
-            plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
-        };
-        assert!(
-            matches!(
-                extra_err,
-                Err(pencil_fft::MpiFftError::Fft(
-                    pencil_fft::FftError::CollectiveDescriptorMismatch
-                ))
-            ),
-            "extra_rank={extra_rank}: extra-extent mismatch returned {extra_err:?}"
-        );
-
-        // 3. Descriptor mismatch + local workspace mismatch: descriptor mismatch wins.
-        let ws_conflict = if rank == 0 {
-            plan_b.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
-        } else {
-            plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
-        };
-        assert!(
-            matches!(
-                ws_conflict,
-                Err(pencil_fft::MpiFftError::Fft(
-                    pencil_fft::FftError::CollectiveDescriptorMismatch
-                ))
-            ),
-            "extra_rank={extra_rank}: descriptor+workspace conflict returned {ws_conflict:?}"
-        );
-
-        // 4. Descriptor mismatch + unsupported overlap (AllToAllv): descriptor mismatch wins.
         let mut overlap_run = MpiFftRunOptions::default();
         overlap_run.overlap = true;
-        let overlap_conflict = if rank == 0 {
-            plan_b.forward_into(&src_a, &mut dst_a, &mut ws_b, &overlap_run)
-        } else {
-            plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &overlap_run)
+        let expect_mismatch = |res: Result<MpiFftRunReport<2>, MpiFftError>, what: &str| {
+            assert!(
+                matches!(
+                    res,
+                    Err(MpiFftError::Fft(
+                        pencil_fft::FftError::CollectiveDescriptorMismatch
+                    ))
+                ),
+                "extra_rank={extra_rank}: {what} returned {res:?}"
+            );
         };
-        assert!(
-            matches!(
-                overlap_conflict,
-                Err(pencil_fft::MpiFftError::Fft(
-                    pencil_fft::FftError::CollectiveDescriptorMismatch
-                ))
-            ),
-            "extra_rank={extra_rank}: descriptor+overlap conflict returned {overlap_conflict:?}"
+
+        // 1. Norm-word mismatch (same descriptor length, different FftNorm word at index e+11).
+        expect_mismatch(
+            if rank == 0 {
+                plan_b.forward_into(&src_a, &mut dst_a, &mut ws_b, &run)
+            } else {
+                plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
+            },
+            "norm-word mismatch",
+        );
+        // 2. Extra-extent mismatch (final extra extent word at index e+3 differs).
+        expect_mismatch(
+            if rank == 0 {
+                plan_tail_diff.forward_into(&src_tail, &mut dst_tail, &mut ws_tail, &run)
+            } else {
+                plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
+            },
+            "extra-extent mismatch",
+        );
+        // 3. Descriptor mismatch + local workspace mismatch: descriptor mismatch wins.
+        expect_mismatch(
+            if rank == 0 {
+                plan_b.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
+            } else {
+                plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &run)
+            },
+            "descriptor+workspace conflict",
+        );
+        // 4. Descriptor mismatch + unsupported overlap (AllToAllv): descriptor mismatch wins.
+        expect_mismatch(
+            if rank == 0 {
+                plan_b.forward_into(&src_a, &mut dst_a, &mut ws_b, &overlap_run)
+            } else {
+                plan_a.forward_into(&src_a, &mut dst_a, &mut ws_a, &overlap_run)
+            },
+            "descriptor+overlap conflict",
         );
 
         // 5. Collection start mismatch on extra-extent word -> CollectionError::HeaderMismatch.

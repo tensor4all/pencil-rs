@@ -6,6 +6,7 @@ import PencilSpec.Algorithm.IoFormat
 import PencilSpec.Impl.ScalarCodeKernel
 import PencilSpec.Impl.FormatKernel
 import PencilSpec.Impl.IndexDecodeKernel
+import PencilSpec.Impl.RefinementCommon
 
 /-!
 # Rust-to-Algorithm-to-Spec refinement for the `pencil-io` format kernels
@@ -33,67 +34,9 @@ open PencilSpec.Spec.IoPersistence
 open PencilSpec.Algorithm.ArrayLayout PencilSpec.Algorithm.IoFormat
 open PencilSpec.Impl.ScalarCodeKernel PencilSpec.Impl.FormatKernel
   PencilSpec.Impl.IndexDecodeKernel
-
-/-! ## WP helpers -/
-
-private lemma wp_spec_to_exists {α : Type} {m : Result α} {P : α → Prop} (h : m ⦃ P ⦄) :
-    ∃ v, m = ok v ∧ P v := by
-  cases hm : m with
-  | ret v =>
-    rw [hm] at h
-    exact ⟨v, rfl, (WP.spec_ok v).1 h⟩
-  | vis e k =>
-    rw [hm, WP.spec_vis] at h
-    exact False.elim h
-  | div =>
-    rw [hm, WP.spec_div] at h
-    exact False.elim h
-
-private lemma lift_wp {α : Type} (x : α) : lift x ⦃ y => x = y ⦄ := by
-  simp [lift, WP.spec_ok]
-
-private lemma usize_max_pos : 0 < Usize.max := by
-  simp only [Usize.max, Usize.numBits, UScalarTy.Usize_numBits_eq]
-  cases System.Platform.numBits_eq with
-  | inl h => rw [h]; norm_num
-  | inr h => rw [h]; norm_num
-
-private lemma u64_max_pos : 0 < U64.max := by
-  simp only [U64.max, U64.numBits, UScalarTy.U64_numBits_eq]; norm_num
-
-private lemma usize_val_le_max (x : Std.Usize) : x.val ≤ Usize.max := by
-  have h : x.val < 2 ^ System.Platform.numBits := x.hBounds
-  simp only [Usize.max, Usize.numBits, UScalarTy.Usize_numBits_eq]
-  omega
-
-private lemma u64_val_le_max (x : Std.U64) : x.val ≤ U64.max := by
-  have h : x.val < 2 ^ 64 := by simpa using x.hBounds
-  simp only [U64.max, U64.numBits, UScalarTy.U64_numBits_eq]
-  omega
-
-private lemma usize_le_u64_max (x : Std.Usize) : x.val ≤ U64.max := by
-  have h1 : x.val < 2 ^ System.Platform.numBits := x.hBounds
-  simp only [U64.max, U64.numBits, UScalarTy.U64_numBits_eq]
-  cases System.Platform.numBits_eq with
-  | inl h32 => rw [h32] at h1; omega
-  | inr h64 => rw [h64] at h1; omega
-
-private lemma usize_eq_zero_iff (x : Std.Usize) : x = 0#usize ↔ x.val = 0 := by
-  constructor
-  · rintro rfl; rfl
-  · intro h; exact UScalar.eq_of_val_eq (by simpa using h)
-
-private lemma u64_eq_zero_iff (x : Std.U64) : x = 0#u64 ↔ x.val = 0 := by
-  constructor
-  · rintro rfl; rfl
-  · intro h; exact UScalar.eq_of_val_eq (by simpa using h)
-
-/-- A prefix product of positive factors never exceeds the full product. -/
-private lemma prod_take_le {L : List ℕ} (hpos : 0 ∉ L) (k : ℕ) : (L.take k).prod ≤ L.prod := by
-  rw [← List.prod_take_mul_prod_drop L k]
-  have : 0 < (L.drop k).prod :=
-    List.prod_pos (fun a ha => Nat.pos_of_ne_zero fun h => hpos (h ▸ List.mem_of_mem_drop ha))
-  exact Nat.le_mul_of_pos_right _ this
+open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists lift_wp usize_max_pos u64_max_pos
+  usize_val_le_max u64_val_le_max usize_val_le_u64_max usize_eq_zero_iff u64_eq_zero_iff
+  prod_take_le_of_no_zero)
 
 /-! ## Zero scans -/
 
@@ -212,7 +155,7 @@ private lemma element_count_loop_spec (dims : Slice Std.Usize)
       | none =>
         simp only [WP.spec_ok, okVal]
         have hover : Usize.max < (dims.val.map (·.val)).prod :=
-          lt_of_lt_of_le hchk (htake ▸ prod_take_le hnz (a.val + 1))
+          lt_of_lt_of_le hchk (htake ▸ prod_take_le_of_no_zero _ hnz (a.val + 1))
         simp [not_le.2 hover]
       | some next =>
         obtain ⟨_, hnext, _⟩ := hchk
@@ -274,7 +217,7 @@ private lemma checked_product_u64_spec (values : Slice Std.U64)
         simp only [WP.spec_ok, Option.map_none]
         have hover : U64.max < start.val * (values.val.map (·.val)).prod :=
           lt_of_lt_of_le hchk
-            (htake ▸ Nat.mul_le_mul_left _ (prod_take_le hnz (a.val + 1)))
+            (htake ▸ Nat.mul_le_mul_left _ (prod_take_le_of_no_zero _ hnz (a.val + 1)))
         simp [not_le.2 hover]
       | some next =>
         obtain ⟨_, hnext, _⟩ := hchk
@@ -452,7 +395,7 @@ private lemma is_permutation_loop_spec (values : Slice Std.U64) (n : Std.Usize)
       apply WP.spec_bind (Slice.index_usize_spec values a hlt)
       intro x hx
       apply WP.spec_bind (UScalar.cast_inBounds_spec .U64 n
-        (by have := usize_le_u64_max n; simpa [U64.max, UScalar.max, U64.numBits] using this))
+        (by have := usize_val_le_u64_max n; simpa [U64.max, UScalar.max, U64.numBits] using this))
       intro i2 hi2
       have hlenV : a.val < (values.val.map (·.val)).length := by simpa using hlt
       have hVa : (values.val.map (·.val))[a.val] = x.val := by

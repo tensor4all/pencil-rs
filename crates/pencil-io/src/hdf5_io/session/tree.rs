@@ -13,7 +13,7 @@ impl Hdf5FileSession<'_> {
         let root = self.root()?;
         let result = (|| {
             let mut identities = BTreeSet::new();
-            let identity = identity(self.comm, self.file.expect("open"), cstr(TREE))?;
+            let identity = identity(self.comm, self.file.expect("open"), TREE)?;
             identities.insert(identity);
             let mut out = Vec::new();
             let mut bytes = 0;
@@ -128,18 +128,14 @@ fn identity(
     group: native::Hid,
     name: &CStr,
 ) -> Result<(u64, u64), Hdf5SessionError> {
-    let result = native::hard_object_identity(group, name);
-    if let Err(agreement) = agree_phase(comm, result.is_ok(), "session hard object identity") {
-        return Err(result
-            .err()
-            .map(|c| hdf5_error("session object identity", c))
-            .unwrap_or(agreement)
-            .into());
-    }
-    let identity = result.map_err(|c| hdf5_error("session object identity", c))?;
     // Native file numbers are process-local; only use them in the local visited
     // set. Rank agreement on alias detection is performed by the caller.
-    Ok(identity)
+    Ok(agreed_query(
+        comm,
+        native::hard_object_identity(group, name),
+        "session object identity",
+        "session hard object identity",
+    )?)
 }
 fn leaf(
     comm: &CartesianCommunicator,

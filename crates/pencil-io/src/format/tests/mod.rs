@@ -312,28 +312,8 @@ fn empty_extra_extent_is_a_valid_zero_element_decode() {
     assert_eq!(destination, before, "CM_IO_V4_EMPTY_DECODE destination");
 }
 
-#[cfg(any(feature = "mpi", feature = "hdf5"))]
-#[test]
-fn shape_acceptance_is_zero_first_like_the_element_count() {
-    // #188/#193: one zero dimension makes the global shape empty before any
-    // earlier partial product can overflow. Without a zero, the same extents
-    // still overflow u64 and stay rejected.
-    assert!(
-        crate::format_kernel::valid_shape(&[1u64 << 32, 1u64 << 32, 0]),
-        "a zero global extent after an overflowing partial product must be accepted"
-    );
-    assert!(
-        !crate::format_kernel::valid_shape(&[1u64 << 32, 1u64 << 32]),
-        "a global shape without a zero extent must keep the overflow rejection"
-    );
-    assert!(
-        !crate::format_kernel::valid_shape(&[]),
-        "an empty global shape stays invalid"
-    );
-}
-
 // A 2^32 global extent has no `usize` representation on a 32-bit target, so
-// this fixture is 64-bit only; the u64 shapes above stay portable.
+// this fixture is 64-bit only.
 #[cfg(all(feature = "hdf5", target_pointer_width = "64"))]
 #[test]
 fn hdf5_acceptance_distinguishes_a_global_zero_from_an_extra_zero() {

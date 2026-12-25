@@ -2273,6 +2273,17 @@ private def mismatchPathBytes' : List UInt8 :=
 private def mismatchedCatalogPaths : Fin 2 → CatalogPathInput :=
   Fin.cases ⟨1, some mismatchPathBytes⟩ (fun _ => ⟨1, some mismatchPathBytes'⟩)
 
+private theorem replicate_bytes_valid (bs : List UInt8)
+    (hlen : bs.length ≤ PublicPerRankDescriptorMax) (hne : bs ≠ []) (h0 : (0 : UInt8) ∉ bs) :
+    CatalogPathInput.valid ⟨1, some bs⟩ = true := by
+  have noNul : bs.contains 0 = false := by
+    cases h : bs.contains 0 with
+    | false => rfl
+    | true => exact False.elim (h0 (List.contains_iff_mem.mp h))
+  change (!bs.isEmpty && bs.length ≤ PublicPerRankDescriptorMax && !bs.contains 0) = true
+  rw [List.isEmpty_eq_false_iff.mpr hne, noNul]
+  simp [hlen]
+
 private theorem mismatched_catalog_paths_rejected :
     CatalogPathAgreementContract mismatchedCatalogPaths
       (fun _ => .rejectBefore .fileOpen .collectiveDescriptorMismatch) ∧
@@ -2280,94 +2291,39 @@ private theorem mismatched_catalog_paths_rejected :
     (ChunkedByteAgreement (catalogPathValues mismatchedCatalogPaths) ↔
       Agrees (catalogPathValues mismatchedCatalogPaths)) := by
   have bytesNe : mismatchPathBytes ≠ mismatchPathBytes' := by
-    have absent : (98 : UInt8) ∉ mismatchPathBytes := by
-      change (98 : UInt8) ∉ List.replicate 520 97
-      simp only [List.mem_replicate]
-      norm_num
-    have present : (98 : UInt8) ∈ mismatchPathBytes' := by
-      change (98 : UInt8) ∈ List.replicate 515 97 ++ (98 : UInt8) :: List.replicate 4 97
-      exact List.mem_append_right _ List.mem_cons_self
-    intro equal
-    have presentBase : (98 : UInt8) ∈ mismatchPathBytes :=
-      Eq.mp (congrArg (fun xs : List UInt8 => (98 : UInt8) ∈ xs) equal).symm present
-    exact absent presentBase
-  have input0 : mismatchedCatalogPaths 0 = ⟨1, some mismatchPathBytes⟩ := rfl
-  have input1 : mismatchedCatalogPaths 1 = ⟨1, some mismatchPathBytes'⟩ := rfl
+    intro eq
+    have hmem : (98 : UInt8) ∈ mismatchPathBytes := by
+      rw [eq]; exact List.mem_append_right _ List.mem_cons_self
+    simp only [mismatchPathBytes, List.mem_replicate] at hmem
+    norm_num at hmem
   have length0 : mismatchPathBytes.length = 520 := by
     simp only [mismatchPathBytes, List.length_replicate]
   have length1 : mismatchPathBytes'.length = 520 := by
-    change (List.replicate 515 97 ++ (98 : UInt8) :: List.replicate 4 97).length = 520
-    simp only [List.length_append, List.length_cons, List.length_replicate]
-  have noMem0 : (0 : UInt8) ∉ mismatchPathBytes := by
-    change (0 : UInt8) ∉ List.replicate 520 97
-    simp only [List.mem_replicate]
-    norm_num
-  have noMem1 : (0 : UInt8) ∉ mismatchPathBytes' := by
-    change (0 : UInt8) ∉ List.replicate 515 97 ++ (98 : UInt8) :: List.replicate 4 97
-    simp only [List.mem_append, List.mem_replicate, List.mem_cons]
-    norm_num
-  have noNul0 : mismatchPathBytes.contains 0 = false := by
-    cases h : mismatchPathBytes.contains 0 with
-    | false => rfl
-    | true => exact False.elim (noMem0 (List.contains_iff_mem.mp h))
-  have noNul1 : mismatchPathBytes'.contains 0 = false := by
-    cases h : mismatchPathBytes'.contains 0 with
-    | false => rfl
-    | true => exact False.elim (noMem1 (List.contains_iff_mem.mp h))
-  have nonempty0 : mismatchPathBytes ≠ [] := by
-    intro h
-    have := congrArg List.length h
-    rw [length0] at this
-    simp at this
-  have nonempty1 : mismatchPathBytes' ≠ [] := by
-    intro h
-    have := congrArg List.length h
-    rw [length1] at this
-    simp at this
-  have noAgree : ¬ Agrees (catalogPathValues mismatchedCatalogPaths) := by
-    intro h
-    have pairwise : ∀ r s, catalogPathValues mismatchedCatalogPaths r =
-        catalogPathValues mismatchedCatalogPaths s := by
-      simpa [Agrees, CollectiveAgree] using h
-    have different := pairwise 0 1
-    change mismatchPathBytes = mismatchPathBytes' at different
-    exact bytesNe different
+    simp only [mismatchPathBytes', List.length_append, List.length_cons, List.length_replicate]
+  have noAgree : ¬ Agrees (catalogPathValues mismatchedCatalogPaths) := fun h =>
+    bytesNe (h.mp rfl 0 (Finset.mem_univ _) 1 (Finset.mem_univ _))
   have noChunk : ¬ ChunkedByteAgreement (catalogPathValues mismatchedCatalogPaths) :=
     fun h => noAgree ((chunkedByteAgrees_iff_agrees _).mp h)
   have ops : Agrees (fun r => (mismatchedCatalogPaths r).operation) := by
-    apply (show Agrees (fun r => (mismatchedCatalogPaths r).operation) ↔
-      ∀ r s, (mismatchedCatalogPaths r).operation = (mismatchedCatalogPaths s).operation from
-      by simp [Agrees, CollectiveAgree]).2
-    intro r s
-    fin_cases r <;> fin_cases s <;> simp [input0, input1]
+    simp only [Agrees, CollectiveAgree, true_iff]
+    intro r _ s _; fin_cases r <;> fin_cases s <;> rfl
   have valid : ∀ r, (mismatchedCatalogPaths r).valid = true := by
-    intro r
-    fin_cases r
-    · change (!mismatchPathBytes.isEmpty &&
-        mismatchPathBytes.length ≤ PublicPerRankDescriptorMax &&
-        !mismatchPathBytes.contains 0) = true
-      rw [List.isEmpty_eq_false_iff.mpr nonempty0, length0, noNul0]
-      norm_num [PublicPerRankDescriptorMax]
-    · change (!mismatchPathBytes'.isEmpty &&
-        mismatchPathBytes'.length ≤ PublicPerRankDescriptorMax &&
-        !mismatchPathBytes'.contains 0) = true
-      rw [List.isEmpty_eq_false_iff.mpr nonempty1, length1, noNul1]
-      norm_num [PublicPerRankDescriptorMax]
+    intro r; fin_cases r
+    · exact replicate_bytes_valid mismatchPathBytes (by rw [length0]; decide)
+        (fun h => by simp [h] at length0)
+        (by simp only [mismatchPathBytes, List.mem_replicate]; norm_num)
+    · exact replicate_bytes_valid mismatchPathBytes' (by rw [length1]; decide)
+        (fun h => by simp [h] at length1)
+        (by simp only [mismatchPathBytes', List.mem_append, List.mem_replicate, List.mem_cons]; norm_num)
   have lengths : Agrees (fun r => (catalogPathValues mismatchedCatalogPaths r).length) := by
-    apply (show Agrees (fun r => (catalogPathValues mismatchedCatalogPaths r).length) ↔
-      ∀ r s, (catalogPathValues mismatchedCatalogPaths r).length =
-        (catalogPathValues mismatchedCatalogPaths s).length from
-      by simp [Agrees, CollectiveAgree]).2
-    intro r s
-    fin_cases r <;> fin_cases s <;> simp [catalogPathValues, input0, input1, length0, length1]
-  refine ⟨?_, noChunk, chunkedByteAgrees_iff_agrees _⟩
-  intro r
-  change .rejectBefore .fileOpen .collectiveDescriptorMismatch =
-    catalogPathGate mismatchedCatalogPaths r
-  have pathGate : catalogPathGate mismatchedCatalogPaths r =
-      .rejectBefore .fileOpen .collectiveDescriptorMismatch := by
-    simp [catalogPathGate, ops, valid, lengths, noChunk]
-  exact pathGate.symm
+    have hlen : ∀ r, (catalogPathValues mismatchedCatalogPaths r).length = 520 := fun r => by
+      fin_cases r
+      · exact length0
+      · exact length1
+    simp only [Agrees, CollectiveAgree, true_iff]
+    intro r _ s _; rw [hlen r, hlen s]
+  exact ⟨fun r => by simp [catalogPathGate, ops, valid, lengths, noChunk], noChunk,
+    chunkedByteAgrees_iff_agrees _⟩
 
 private def exactLimitPrimary : Fin 1024 → PrimaryDescriptorInput Nat :=
   fun _ => ⟨7, true, true, 65536, 9, true⟩
@@ -2407,25 +2363,12 @@ private def largeCatalogPath : Fin 1025 → CatalogPathInput :=
 
 private theorem large_path_is_valid :
     CatalogPathInput.valid ⟨1, some largePathBytes⟩ = true := by
-  have pathLength : largePathBytes.length = 65536 := by
+  have hlen : largePathBytes.length = 65536 := by
     simp only [largePathBytes, List.length_replicate]
-  have pathNonempty : largePathBytes ≠ [] := by
-    intro h
-    have hlen := congrArg List.length h
-    rw [pathLength] at hlen
-    simp at hlen
-  have noNul : largePathBytes.contains 0 = false := by
-    have noZero : (0 : UInt8) ∉ largePathBytes := by
-      change (0 : UInt8) ∉ List.replicate 65536 97
-      simp only [List.mem_replicate]
-      norm_num
-    cases h : largePathBytes.contains 0 with
-    | false => rfl
-    | true => exact False.elim (noZero (List.contains_iff_mem.mp h))
-  change (!largePathBytes.isEmpty && largePathBytes.length ≤ PublicPerRankDescriptorMax &&
-    !largePathBytes.contains 0) = true
-  rw [List.isEmpty_eq_false_iff.mpr pathNonempty, pathLength, noNul]
-  norm_num [PublicPerRankDescriptorMax]
+  exact replicate_bytes_valid largePathBytes
+    (by rw [hlen]; decide)
+    (fun h => by simp [h] at hlen)
+    (by simp only [largePathBytes, List.mem_replicate]; norm_num)
 
 private theorem large_catalog_path_has_no_total_cap :
     CatalogPathAgreementContract largeCatalogPath (fun _ => .proceed) := by
@@ -3076,84 +3019,37 @@ private theorem transposeAllPass_asymmetric :
       | .ok value => if transposeAllReserved r then .ok value else .error .preparationFailed)
 
 private theorem transposeAllToAllvMismatchContract_proof :
-    transposeAllToAllvMismatchContract := by
-  unfold transposeAllToAllvMismatchContract AllToAllvExecutionPreflightContract
-  unfold PencilSpec.Spec.Collectives.CollectivePreflightContract
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · intro _ r
-    rfl
-  · intro hHeader _ r
-    exact False.elim (transposeMismatchHeader_not_agree hHeader)
-  · intro hHeader _ _ r
-    exact False.elim (transposeMismatchHeader_not_agree hHeader)
-  · intro hHeader _ _
-    exact False.elim (transposeMismatchHeader_not_agree hHeader)
+    transposeAllToAllvMismatchContract :=
+  ⟨fun _ _ => rfl, fun h _ _ => absurd h transposeMismatchHeader_not_agree,
+    fun h _ _ _ => absurd h transposeMismatchHeader_not_agree,
+    fun h _ _ => absurd h transposeMismatchHeader_not_agree⟩
 
-private theorem transposeP2pMismatchContract_proof : transposeP2pMismatchContract := by
-  unfold transposeP2pMismatchContract PointToPointExecutionPreflightContract
-  unfold PencilSpec.Spec.Collectives.P2pExecutionPreflightContract
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
-  · intro _ r
-    rfl
-  · intro hHeader _ r
-    exact False.elim (transposeMismatchHeader_not_agree hHeader)
-  · intro hHeader _ _ r
-    exact False.elim (transposeMismatchHeader_not_agree hHeader)
-  · intro hHeader _ _ _
-    exact False.elim (transposeMismatchHeader_not_agree hHeader)
-  · intro hHeader _ _ _
-    exact False.elim (transposeMismatchHeader_not_agree hHeader)
+private theorem transposeP2pMismatchContract_proof : transposeP2pMismatchContract :=
+  ⟨fun _ _ => rfl, fun h _ _ => absurd h transposeMismatchHeader_not_agree,
+    fun h _ _ _ => absurd h transposeMismatchHeader_not_agree,
+    fun h _ _ _ => absurd h transposeMismatchHeader_not_agree,
+    fun h _ _ _ => absurd h transposeMismatchHeader_not_agree⟩
 
-private theorem transposeStage4Contract_proof : transposeStage4Contract := by
-  unfold transposeStage4Contract PointToPointExecutionPreflightContract
-  unfold PencilSpec.Spec.Collectives.P2pExecutionPreflightContract
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
-  · intro hNotHeader r
-    exact False.elim (hNotHeader transposeCommonHeader_agrees)
-  · intro _ hNotReady r
-    exact False.elim (transposeReady_false_impossible hNotReady)
-  · intro _ _ hNotDesc r
-    exact False.elim (hNotDesc transposeCommonDescriptor_agrees)
-  · intro _ _ _ hInvalid
-    exact transposeStage4_asymmetric
-  · intro _ _ _ hValid
-    have hAll := hValid.mp rfl
-    exact False.elim (transposeStage4Local_not_all_valid
-      (fun r => hAll r (Finset.mem_univ r)))
+private theorem transposeStage4Contract_proof : transposeStage4Contract :=
+  ⟨fun h _ => absurd transposeCommonHeader_agrees h,
+    fun _ h _ => absurd h transposeReady_false_impossible,
+    fun _ _ h _ => absurd transposeCommonDescriptor_agrees h,
+    fun _ _ _ _ => transposeStage4_asymmetric,
+    fun _ _ _ hV => absurd (fun r => hV.mp rfl r (Finset.mem_univ r)) transposeStage4Local_not_all_valid⟩
 
-private theorem transposeStage5Contract_proof : transposeStage5Contract := by
-  unfold transposeStage5Contract PointToPointExecutionPreflightContract
-  unfold PencilSpec.Spec.Collectives.P2pExecutionPreflightContract
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
-  · intro hNotHeader r
-    exact False.elim (hNotHeader transposeCommonHeader_agrees)
-  · intro _ hNotReady r
-    exact False.elim (transposeReady_false_impossible hNotReady)
-  · intro _ _ hNotDesc r
-    exact False.elim (hNotDesc transposeCommonDescriptor_agrees)
-  · intro _ _ _ hInvalid
-    have hAll := transposeStage5Local_valid.mp rfl
-    cases hInvalid.mpr hAll
-  · intro _ _ _ hValid
-    exact transposeStage5_asymmetric
+private theorem transposeStage5Contract_proof : transposeStage5Contract :=
+  ⟨fun h _ => absurd transposeCommonHeader_agrees h,
+    fun _ h _ => absurd h transposeReady_false_impossible,
+    fun _ _ h _ => absurd transposeCommonDescriptor_agrees h,
+    fun _ _ _ hI => (by cases hI.mpr (transposeStage5Local_valid.mp rfl)),
+    fun _ _ _ _ => transposeStage5_asymmetric⟩
 
-private theorem transposeAllPassContract_proof : transposeAllPassContract := by
-  unfold transposeAllPassContract PointToPointExecutionPreflightContract
-  unfold PencilSpec.Spec.Collectives.P2pExecutionPreflightContract
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
-  · intro hNotHeader r
-    exact False.elim (hNotHeader transposeCommonHeader_agrees)
-  · intro _ hNotReady r
-    exact False.elim (transposeReady_false_impossible hNotReady)
-  · intro _ _ hNotDesc r
-    exact False.elim (hNotDesc transposeCommonDescriptor_agrees)
-  · intro _ _ _ hInvalid
-    have hAll : ∀ r ∈ Finset.univ, (transposeAllPassLocal r).isOk = true := by
-      intro r hr
-      simp [transposeAllPassLocal, Except.isOk, Except.toBool]
-    cases hInvalid.mpr hAll
-  · intro _ _ _ hValid
-    exact transposeAllPass_asymmetric
+private theorem transposeAllPassContract_proof : transposeAllPassContract :=
+  ⟨fun h _ => absurd transposeCommonHeader_agrees h,
+    fun _ h _ => absurd h transposeReady_false_impossible,
+    fun _ _ h _ => absurd transposeCommonDescriptor_agrees h,
+    fun _ _ _ hI => (by cases hI.mpr (fun _ _ => rfl)),
+    fun _ _ _ _ => transposeAllPass_asymmetric⟩
 
 private def transposeP2pPreflightChecks : Prop :=
   (transposeMismatchHeader 0 ≠ transposeMismatchHeader 1) ∧
@@ -3202,54 +3098,28 @@ private theorem transposeAsymmetricPeers_prefix :
   have hi2 : i < 2 := by simpa [transposeAsymmetricPeers] using hi
   interval_cases i <;> simp [transposeAsymmetricPeers]
 
-private theorem transposeAllToAllvPeerContract_proof : transposeAllToAllvPeerContract := by
-  unfold transposeAllToAllvPeerContract AllToAllvExecutionPreflightContract
-  unfold PencilSpec.Spec.Collectives.CollectivePreflightContract
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · intro hNotHeader r
-    exact False.elim (hNotHeader transposeCommonHeader_agrees)
-  · intro _ hNotReady r
-    exact False.elim (transposeReady_false_impossible hNotReady)
-  · intro _ _ hNotDesc r
-    exact False.elim (hNotDesc transposeCommonDescriptor_agrees)
-  · intro _ _ _
-    exact agreePreflightWithPeer_satisfies_contract (k := 2)
-      .collectivePreconditionFailed transposeMismatchLocal
+private theorem transposeAllToAllvPeerContract_proof : transposeAllToAllvPeerContract :=
+  ⟨fun h _ => absurd transposeCommonHeader_agrees h,
+    fun _ h _ => absurd h transposeReady_false_impossible,
+    fun _ _ h _ => absurd transposeCommonDescriptor_agrees h,
+    fun _ _ _ => agreePreflightWithPeer_satisfies_contract (k := 2)
+      .collectivePreconditionFailed transposeMismatchLocal⟩
 
 private theorem transposeAllToAllvUniformPreparationRejected_proof :
-    transposeAllToAllvUniformPreparationRejected := by
-  unfold transposeAllToAllvUniformPreparationRejected
-  intro hContract
-  have hHeader := transposeCommonHeader_agrees
-  have hReady : CollectiveAllValid Finset.univ (fun _ : Fin 2 => true) true := by
-    simp [CollectiveAllValid]
-  have hDescriptor := transposeCommonDescriptor_agrees
-  have hValid : CollectiveAllValid Finset.univ
-      (fun r => (transposeAllPassLocal r).isOk) true := by
-    simp [CollectiveAllValid, transposeAllPassLocal, Except.isOk, Except.toBool]
-  have hAsymmetric := hContract.2.2.2 hHeader hReady hDescriptor
-  have hExpected := hAsymmetric.1 hValid (0 : Fin 2)
-  simp [transposeUniformPreparationFailed, transposeAllPassLocal] at hExpected
+    transposeAllToAllvUniformPreparationRejected := fun hContract => by
+  have h := (hContract.2.2.2 transposeCommonHeader_agrees (by simp [CollectiveAllValid])
+    transposeCommonDescriptor_agrees).1
+    (by simp [CollectiveAllValid, transposeAllPassLocal, Except.isOk, Except.toBool]) 0
+  simp [transposeUniformPreparationFailed, transposeAllPassLocal] at h
 
 private theorem transposeP2pUniformPreparationRejected_proof :
-    transposeP2pUniformPreparationRejected := by
-  unfold transposeP2pUniformPreparationRejected PointToPointExecutionPreflightContract
-  intro hContract
-  have hHeader := transposeCommonHeader_agrees
-  have hReady : CollectiveAllValid Finset.univ (fun _ : Fin 2 => true) true := by
-    simp [CollectiveAllValid]
-  have hDescriptor := transposeCommonDescriptor_agrees
-  have hValid : CollectiveAllValid Finset.univ
-      (fun r => (transposeAllPassLocal r).isOk) true := by
-    simp [CollectiveAllValid, transposeAllPassLocal, Except.isOk, Except.toBool]
-  have hAsymmetric := hContract.2.2.2.2 hHeader hReady hDescriptor hValid
-  have hStage4Valid : CollectiveAllValid Finset.univ
-      (fun r => (transposeAllPassSelected r).isOk) true := by
-    simp [CollectiveAllValid, transposeAllPassSelected, transposeAllPassLocal,
-      transposeAllReserved, Except.isOk, Except.toBool]
-  have hExpected := hAsymmetric.1 hStage4Valid (0 : Fin 2)
-  simp [transposeUniformPreparationFailed, transposeAllPassLocal,
-    transposeAllReserved] at hExpected
+    transposeP2pUniformPreparationRejected := fun hContract => by
+  have h := (hContract.2.2.2.2 transposeCommonHeader_agrees (by simp [CollectiveAllValid])
+    transposeCommonDescriptor_agrees
+    (by simp [CollectiveAllValid, transposeAllPassLocal, Except.isOk, Except.toBool])).1
+    (by simp [CollectiveAllValid, transposeAllPassLocal,
+      transposeAllReserved, Except.isOk, Except.toBool]) 0
+  simp [transposeUniformPreparationFailed, transposeAllPassLocal, transposeAllReserved] at h
 
 theorem transpose_count_and_workspace_limits :
     transposeCountAndWorkspaceChecks ∧
@@ -3341,62 +3211,23 @@ theorem transpose_count_and_workspace_limits :
     hBadLocalCoord, hBadSendTotal, hBadPeerLength, hP2pChecks⟩
 
 private def transposeTimedFieldsAllToAllv (rank : Fin 2) : TransposeTimingFields :=
-  { pack := if rank.val = 0 then 2 else 5
-    postReceive := 0
-    receiveWait := 0
-    collectiveWait := 3
-    unpack := 4
-    sendWait := 0
-    total := if rank.val = 0 then 9 else 12 }
+  ⟨if rank.val = 0 then 2 else 5, 0, 0, 3, 4, 0, if rank.val = 0 then 9 else 12⟩
 
 private def transposeTimedAllToAllv (rank : Fin 2) : TransposeTimingObs :=
-  { timedCall := true
-    operationWord := 20
-    execValid := true
-    preflightRejected := false
-    result := .ok ()
-    stateBefore := 3
-    stateAfter := 4
-    timing := some (transposeTimedFieldsAllToAllv rank) }
+  ⟨true, 20, true, false, .ok (), 3, 4, some (transposeTimedFieldsAllToAllv rank)⟩
 
 private def transposeUntimedAllToAllv (_rank : Fin 2) : TransposeTimingObs :=
-  { timedCall := false
-    operationWord := 19
-    execValid := true
-    preflightRejected := false
-    result := .ok ()
-    stateBefore := 3
-    stateAfter := 4
-    timing := none }
+  ⟨false, 19, true, false, .ok (), 3, 4, none⟩
 
 private def transposeMixedTiming (rank : Fin 2) : TransposeTimingObs :=
-  { timedCall := rank.val = 0
-    operationWord := if rank.val = 0 then 20 else 19
-    execValid := true
-    preflightRejected := false
-    result := .error .collectiveDescriptorMismatch
-    stateBefore := 3
-    stateAfter := 3
-    timing := none }
+  ⟨rank.val = 0, if rank.val = 0 then 20 else 19, true, false, .error .collectiveDescriptorMismatch, 3, 3, none⟩
 
 private def transposeFailedTiming (_rank : Fin 2) : TransposeTimingObs :=
-  { timedCall := true
-    operationWord := 20
-    execValid := false
-    preflightRejected := true
-    result := .error (.workspaceTooSmall 4 1 2 0)
-    stateBefore := 3
-    stateAfter := 3
-    timing := none }
+  ⟨true, 20, false, true, .error (.workspaceTooSmall 4 1 2 0), 3, 3, none⟩
 
 private def transposeFailedWithTiming (rank : Fin 2) : TransposeTimingObs :=
-  { timedCall := true
-    operationWord := 20
-    execValid := rank.val = 0
-    preflightRejected := false
-    result := .error .preparationFailed
-    stateBefore := 3
-    stateAfter := 3
+  { transposeTimedAllToAllv rank with
+    execValid := rank.val = 0, result := .error .preparationFailed, stateAfter := 3,
     timing := if rank.val = 0 then some (transposeTimedFieldsAllToAllv rank) else none }
 
 private def transposeNonzeroSendWait (rank : Fin 2) : TransposeTimingObs :=
@@ -3404,67 +3235,30 @@ private def transposeNonzeroSendWait (rank : Fin 2) : TransposeTimingObs :=
     timing := some ({ transposeTimedFieldsAllToAllv rank with sendWait := 1 }) }
 
 private def transposeMixedMutatedState (rank : Fin 2) : TransposeTimingObs :=
-  { transposeMixedTiming rank with
-    stateAfter := if rank.val = 0 then 4 else 3 }
+  { transposeMixedTiming rank with stateAfter := if rank.val = 0 then 4 else 3 }
 
 private def transposeUntimedSomeTiming (rank : Fin 2) : TransposeTimingObs :=
-  { timedCall := false
-    operationWord := 19
-    execValid := rank.val = 0
-    preflightRejected := false
-    result := if rank.val = 0 then .ok () else .error .sourceLayoutMismatch
-    stateBefore := 3
-    stateAfter := 3
+  { transposeUntimedAllToAllv rank with
+    execValid := rank.val = 0,
+    result := if rank.val = 0 then .ok () else .error .sourceLayoutMismatch, stateAfter := 3,
     timing := if rank.val = 0 then some (transposeTimedFieldsAllToAllv rank) else none }
 
-private def transposeRejectedMutatesState (_rank : Fin 2) : TransposeTimingObs :=
-  { timedCall := true
-    operationWord := 20
-    execValid := false
-    preflightRejected := true
-    result := .error .preparationFailed
-    stateBefore := 3
-    stateAfter := 4
-    timing := none }
+private def transposeRejectedMutatesState (rank : Fin 2) : TransposeTimingObs :=
+  { transposeFailedTiming rank with result := .error .preparationFailed, stateAfter := 4 }
 
-private def transposeSuccessfulInvalid (_rank : Fin 2) : TransposeTimingObs :=
-  { timedCall := false
-    operationWord := 19
-    execValid := false
-    preflightRejected := false
-    result := .ok ()
-    stateBefore := 3
-    stateAfter := 3
-    timing := none }
+private def transposeSuccessfulInvalid (rank : Fin 2) : TransposeTimingObs :=
+  { transposeUntimedAllToAllv rank with execValid := false, stateAfter := 3 }
 
 private def transposeAllTimedOneFailed (rank : Fin 2) : TransposeTimingObs :=
-  { timedCall := true
-    operationWord := 20
-    execValid := true
-    preflightRejected := false
-    result := if rank.val = 0 then .ok () else .error .sourceLayoutMismatch
-    stateBefore := 3
-    stateAfter := 3
+  { transposeTimedAllToAllv rank with
+    result := if rank.val = 0 then .ok () else .error .sourceLayoutMismatch, stateAfter := 3,
     timing := if rank.val = 0 then some (transposeTimedFieldsAllToAllv rank) else none }
 
 private def transposeTimedFieldsP2p (rank : Fin 2) : TransposeTimingFields :=
-  { pack := if rank.val = 0 then 2 else 6
-    postReceive := 3
-    receiveWait := 4
-    collectiveWait := 0
-    unpack := 5
-    sendWait := 7
-    total := if rank.val = 0 then 21 else 25 }
+  ⟨if rank.val = 0 then 2 else 6, 3, 4, 0, 5, 7, if rank.val = 0 then 21 else 25⟩
 
 private def transposeTimedP2p (rank : Fin 2) : TransposeTimingObs :=
-  { timedCall := true
-    operationWord := 30
-    execValid := true
-    preflightRejected := false
-    result := .ok ()
-    stateBefore := 3
-    stateAfter := 4
-    timing := some (transposeTimedFieldsP2p rank) }
+  ⟨true, 30, true, false, .ok (), 3, 4, some (transposeTimedFieldsP2p rank)⟩
 
 private def transposeNonzeroCollectiveWait (rank : Fin 2) : TransposeTimingObs :=
   { transposeTimedP2p rank with

@@ -182,38 +182,51 @@ impl_primitive!(i64, code::I64);
 impl_primitive!(f32, code::F32);
 impl_primitive!(f64, code::F64);
 
-impl sealed::Sealed for Complex<f32> {}
-impl IoElement for Complex<f32> {
-    const CODE: u64 = code::COMPLEX_F32;
-    const WIDTH: usize = table_width(code::COMPLEX_F32);
+macro_rules! impl_complex {
+    ($real:ty, $bits:ty, $half:expr, $code:expr) => {
+        impl sealed::Sealed for Complex<$real> {}
+        impl IoElement for Complex<$real> {
+            const CODE: u64 = $code;
+            const WIDTH: usize = table_width($code);
 
-    fn encode_le(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.re.to_bits().to_le_bytes());
-        out.extend_from_slice(&self.im.to_bits().to_le_bytes());
-    }
+            fn encode_le(self, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.re.to_bits().to_le_bytes());
+                out.extend_from_slice(&self.im.to_bits().to_le_bytes());
+            }
 
-    fn decode_le(bytes: &[u8]) -> Self {
-        let re = u32::from_le_bytes(bytes[..4].try_into().expect("validated complex width"));
-        let im = u32::from_le_bytes(bytes[4..8].try_into().expect("validated complex width"));
-        Self::new(f32::from_bits(re), f32::from_bits(im))
-    }
+            fn decode_le(bytes: &[u8]) -> Self {
+                let re = <$bits>::from_le_bytes(
+                    bytes[..$half].try_into().expect("validated complex width"),
+                );
+                let im = <$bits>::from_le_bytes(
+                    bytes[$half..$half * 2]
+                        .try_into()
+                        .expect("validated complex width"),
+                );
+                Self::new(<$real>::from_bits(re), <$real>::from_bits(im))
+            }
+        }
+    };
 }
 
-impl sealed::Sealed for Complex<f64> {}
-impl IoElement for Complex<f64> {
-    const CODE: u64 = code::COMPLEX_F64;
-    const WIDTH: usize = table_width(code::COMPLEX_F64);
+impl_complex!(f32, u32, 4, code::COMPLEX_F32);
+impl_complex!(f64, u64, 8, code::COMPLEX_F64);
 
-    fn encode_le(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.re.to_bits().to_le_bytes());
-        out.extend_from_slice(&self.im.to_bits().to_le_bytes());
-    }
+#[cfg(any(feature = "mpi", feature = "hdf5"))]
+pub(crate) fn try_vec_cap<T>(len: usize) -> Result<Vec<T>, IoError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| IoError::AllocationFailed {
+            requested: len.saturating_mul(std::mem::size_of::<T>()),
+        })?;
+    Ok(out)
+}
 
-    fn decode_le(bytes: &[u8]) -> Self {
-        let re = u64::from_le_bytes(bytes[..8].try_into().expect("validated complex width"));
-        let im = u64::from_le_bytes(bytes[8..16].try_into().expect("validated complex width"));
-        Self::new(f64::from_bits(re), f64::from_bits(im))
-    }
+#[cfg(feature = "mpi")]
+pub(crate) fn try_vec_zeroed<T: Clone + Default>(len: usize) -> Result<Vec<T>, IoError> {
+    let mut out = try_vec_cap(len)?;
+    out.resize(len, T::default());
+    Ok(out)
 }
 
 #[cfg(feature = "mpi")]
@@ -311,17 +324,8 @@ pub(crate) fn pack_view<T: IoElement, const N: usize, const M: usize>(
     let bytes = elements.checked_mul(T::WIDTH).ok_or(IoError::SizeLimit {
         what: "local payload bytes",
     })?;
-    let mut packed = Vec::new();
-    packed
-        .try_reserve_exact(bytes)
-        .map_err(|_| IoError::AllocationFailed { requested: bytes })?;
-    let mut indices = Vec::new();
-    indices
-        .try_reserve_exact(dims.len())
-        .map_err(|_| IoError::AllocationFailed {
-            requested: dims.len() * std::mem::size_of::<usize>(),
-        })?;
-    indices.resize(dims.len(), 0);
+    let mut packed = try_vec_cap(bytes)?;
+    let mut indices = try_vec_zeroed(dims.len())?;
 
     for flat in 0..elements {
         set_indices_column_major(flat, &dims, &mut indices);
@@ -397,22 +401,11 @@ fn prepare_physical_decode_with<T: IoElement, const N: usize>(
         });
     }
 
-    let mut physical_dims = Vec::new();
-    physical_dims
-        .try_reserve_exact(logical_dims.len())
-        .map_err(|_| IoError::AllocationFailed {
-            requested: logical_dims.len() * std::mem::size_of::<usize>(),
-        })?;
+    let mut physical_dims = try_vec_cap(logical_dims.len())?;
     physical_dims.extend_from_slice(physical_spatial);
     physical_dims.extend_from_slice(extra);
 
-    let mut physical_indices = Vec::new();
-    physical_indices
-        .try_reserve_exact(physical_dims.len())
-        .map_err(|_| IoError::AllocationFailed {
-            requested: physical_dims.len() * std::mem::size_of::<usize>(),
-        })?;
-    physical_indices.resize(physical_dims.len(), 0);
+    let physical_indices = try_vec_zeroed(physical_dims.len())?;
 
     Ok(PhysicalDecodePlan {
         logical_dims,

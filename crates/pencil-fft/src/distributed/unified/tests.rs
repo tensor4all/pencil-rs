@@ -206,72 +206,42 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         // precondition failure, and the carrier ends poisoned on every rank
         // because the commit follows the agreement.
         let mut carrier = plan.allocate_in_place().expect("carrier");
-        if rank == 0 {
-            inject_stage_failure();
-        }
-        expect_rank_zero_failure(
-            plan.forward_in_place(&mut carrier, &mut workspace, &run),
-            rank,
-            "injected in-place forward",
-        );
+        inject_stage_and_expect(rank, "injected in-place forward", || {
+            plan.forward_in_place(&mut carrier, &mut workspace, &run)
+        });
         assert!(
             carrier.view().is_err(),
             "the carrier is poisoned on every rank"
         );
-        match plan.forward_in_place(&mut carrier, &mut workspace, &run) {
-            Err(MpiFftError::InvalidCarrierState) => {}
-            other => panic!("a poisoned carrier was not rejected: {other:?}"),
-        }
+        assert!(matches!(
+            plan.forward_in_place(&mut carrier, &mut workspace, &run),
+            Err(MpiFftError::InvalidCarrierState)
+        ));
 
-        // The same single-rank failure out of place is agreed too, and the
-        // workspace and plan stay usable on every rank afterwards; `dst` is
-        // unspecified on the rank that failed.
-        if rank == 0 {
-            inject_stage_failure();
-        }
-        expect_rank_zero_failure(
-            plan.forward_into(&source, &mut destination, &mut workspace, &run),
-            rank,
-            "injected out-of-place forward",
-        );
+        inject_stage_and_expect(rank, "injected out-of-place forward", || {
+            plan.forward_into(&source, &mut destination, &mut workspace, &run)
+        });
         plan.forward_into(&source, &mut destination, &mut workspace, &run)
             .expect("a failed run leaves the plan and workspace usable");
 
-        // The out-of-place inverse's first stage runs inside the layout-changing
-        // write, so a rank-local failure there must still commit the stage's
-        // output layout like its peers. A poisoned intermediate would fail this
-        // rank's next transition, an Alltoallv on this route, on this rank alone
-        // while the peers wait.
         let mut restored = PencilArray::from_elem(
             plan.input_pencil().clone(),
             extra.clone(),
             Complex::new(0.0, 0.0),
         )
         .expect("restored");
-        if rank == 0 {
-            inject_stage_failure();
-        }
-        expect_rank_zero_failure(
-            plan.inverse_into(&destination, &mut restored, &mut workspace, &run),
-            rank,
-            "injected out-of-place inverse",
-        );
+        inject_stage_and_expect(rank, "injected out-of-place inverse", || {
+            plan.inverse_into(&destination, &mut restored, &mut workspace, &run)
+        });
         plan.inverse_into(&destination, &mut restored, &mut workspace, &run)
             .expect("a failed inverse leaves the plan and workspace usable");
 
-        // The same failure on the in-place inverse keeps the layout progression
-        // and leaves the carrier poisoned on every rank.
         let mut reversed = plan.allocate_in_place().expect("carrier");
         plan.forward_in_place(&mut reversed, &mut workspace, &run)
             .expect("forward in place before the injected inverse");
-        if rank == 0 {
-            inject_stage_failure();
-        }
-        expect_rank_zero_failure(
-            plan.inverse_in_place(&mut reversed, &mut workspace, &run),
-            rank,
-            "injected in-place inverse",
-        );
+        inject_stage_and_expect(rank, "injected in-place inverse", || {
+            plan.inverse_in_place(&mut reversed, &mut workspace, &run)
+        });
         assert!(
             reversed.view().is_err(),
             "the carrier is poisoned on every rank"
@@ -433,16 +403,11 @@ fn overlap_runs_the_next_stage_inside_the_transport(
         .forward_into(&source, &mut expected, &mut workspace, &plain)
         .expect("the plan runs without overlap");
     let plain_timing = report.timing.expect("the plain run is timed");
-    if rank == 0 {
-        inject_stage_failure();
-    }
     let mut failed =
         PencilArray::from_elem(one.output_pencil().clone(), extra.clone(), zero).expect("failed");
-    expect_rank_zero_failure(
-        one.forward_into(&source, &mut failed, &mut workspace, &timed_overlap),
-        rank,
-        "overlapped stage failure",
-    );
+    inject_stage_and_expect(rank, "overlapped stage failure", || {
+        one.forward_into(&source, &mut failed, &mut workspace, &timed_overlap)
+    });
     let mut overlapped = PencilArray::from_elem(one.output_pencil().clone(), extra.clone(), zero)
         .expect("overlapped");
     let report = one
@@ -704,33 +669,34 @@ fn real_same_failures_are_agreed(topology: &Arc<MpiTopology<1>>, rank: i32) {
     ] {
         let mut ws = plan.allocate_in_place_workspace().unwrap();
         let mut carrier = plan.allocate_in_place().unwrap();
-        if rank == 0 {
-            inject_stage_failure();
-        }
-        expect_rank_zero_failure(
-            plan.forward_in_place(&mut carrier, &mut ws, &run),
-            rank,
-            "real-same stage",
-        );
+        inject_stage_and_expect(rank, "real-same stage", || {
+            plan.forward_in_place(&mut carrier, &mut ws, &run)
+        });
         assert!(matches!(
             carrier.view(),
             Err(MpiFftError::InvalidCarrierState)
         ));
         let mut fresh = plan.allocate_in_place().unwrap();
         plan.forward_in_place(&mut fresh, &mut ws, &run).unwrap();
-        if rank == 0 {
-            inject_stage_failure();
-        }
-        expect_rank_zero_failure(
-            plan.inverse_in_place(&mut fresh, &mut ws, &run),
-            rank,
-            "real-same inverse",
-        );
+        inject_stage_and_expect(rank, "real-same inverse", || {
+            plan.inverse_in_place(&mut fresh, &mut ws, &run)
+        });
         assert!(matches!(
             fresh.view(),
             Err(MpiFftError::InvalidCarrierState)
         ));
     }
+}
+
+fn inject_stage_and_expect<T: std::fmt::Debug>(
+    rank: i32,
+    case: &str,
+    op: impl FnOnce() -> Result<T, MpiFftError>,
+) {
+    if rank == 0 {
+        inject_stage_failure();
+    }
+    expect_rank_zero_failure(op(), rank, case);
 }
 
 /// Asserts the agreed outcome of a failure injected on rank 0 alone.
@@ -815,24 +781,11 @@ fn real_local_failures_are_agreed(topology: &Arc<MpiTopology<1>>, rank: i32) {
     let mut restored =
         PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), 0.0).expect("restored");
     for _ in 0..2 {
-        // The first local call is the boundary inside the layout-changing
-        // write, so the failing rank still commits the complex layout that
-        // the next transition expects.
-        if rank == 0 {
-            inject_stage_failure();
-        }
-        expect_rank_zero_failure(
-            plan.forward_into(&source, &mut spectrum, &mut workspace, &run),
-            rank,
-            "R2C forward",
-        );
+        inject_stage_and_expect(rank, "R2C forward", || {
+            plan.forward_into(&source, &mut spectrum, &mut workspace, &run)
+        });
         plan.forward_into(&source, &mut spectrum, &mut workspace, &run)
             .expect("a failed R2C forward leaves the plan usable");
-        // A rejected spectrum leaves NaN in the workspace. The first local
-        // call is then the last complex stage, and a failure there keeps this
-        // rank's stale NaN, which the transitions spread to the boundary. The
-        // run agrees the stage failure before the spectrum check, so it is
-        // reported instead of a spectrum the caller never passed.
         let nan = PencilArray::from_elem(
             plan.output_pencil().clone(),
             extra.clone(),
@@ -843,19 +796,12 @@ fn real_local_failures_are_agreed(topology: &Arc<MpiTopology<1>>, rank: i32) {
             plan.inverse_into(&nan, &mut restored, &mut workspace, &run),
             Err(MpiFftError::InvalidSpectrum)
         ));
-        if rank == 0 {
-            inject_stage_failure();
-        }
-        expect_rank_zero_failure(
-            plan.inverse_into(&spectrum, &mut restored, &mut workspace, &run),
-            rank,
-            "R2C inverse",
-        );
+        inject_stage_and_expect(rank, "R2C inverse", || {
+            plan.inverse_into(&spectrum, &mut restored, &mut workspace, &run)
+        });
         plan.inverse_into(&spectrum, &mut restored, &mut workspace, &run)
             .expect("a failed R2C inverse leaves the plan usable");
-        for value in restored.as_slice() {
-            assert!((value - 1.0).abs() < 1e-12);
-        }
+        assert!(restored.as_slice().iter().all(|v| (v - 1.0).abs() < 1e-12));
     }
 
     for options in [full, only_real] {
@@ -871,31 +817,15 @@ fn real_local_failures_are_agreed(topology: &Arc<MpiTopology<1>>, rank: i32) {
         .expect("half spectrum");
         plan.inverse_into(&real, &mut half, &mut workspace, &run)
             .expect("R2C direction of the C2R plan");
-        // The first local call is a transverse stage before the spectrum
-        // check, or the boundary after it when only the real axis runs.
-        if rank == 0 {
-            inject_stage_failure();
-        }
-        expect_rank_zero_failure(
-            plan.forward_into(&half, &mut real, &mut workspace, &run),
-            rank,
-            "C2R forward",
-        );
+        inject_stage_and_expect(rank, "C2R forward", || {
+            plan.forward_into(&half, &mut real, &mut workspace, &run)
+        });
         plan.forward_into(&half, &mut real, &mut workspace, &run)
             .expect("a failed C2R forward leaves the plan usable");
-        for value in real.as_slice() {
-            assert!((value - 1.0).abs() < 1e-12);
-        }
-        // The first local call is the boundary inside the layout-changing
-        // write.
-        if rank == 0 {
-            inject_stage_failure();
-        }
-        expect_rank_zero_failure(
-            plan.inverse_into(&real, &mut half, &mut workspace, &run),
-            rank,
-            "C2R inverse",
-        );
+        assert!(real.as_slice().iter().all(|v| (v - 1.0).abs() < 1e-12));
+        inject_stage_and_expect(rank, "C2R inverse", || {
+            plan.inverse_into(&real, &mut half, &mut workspace, &run)
+        });
         plan.inverse_into(&real, &mut half, &mut workspace, &run)
             .expect("a failed C2R inverse leaves the plan usable");
     }

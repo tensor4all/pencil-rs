@@ -47,6 +47,7 @@ import PencilSpec.Algorithm.P2pOverlap.Progress
 import PencilSpec.Algorithm.P2pOverlap.Mutations
 import PencilSpec.Algorithm.ProtocolClaims
 
+import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.ScalarKernel
 import PencilSpec.Impl.ScalarKernelRefinement
 import PencilSpec.Impl.PreflightKernel

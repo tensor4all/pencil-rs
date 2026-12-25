@@ -13,17 +13,17 @@ use std::ops::Range;
 use std::path::Path;
 
 use mpi::collective::CommunicatorCollectives;
-use mpi::topology::{CartesianCommunicator, Communicator};
+use mpi::topology::CartesianCommunicator;
 use mpi::traits::AsRaw;
 use pencil_array::{Pencil, PencilArrayView, PencilArrayViewMut};
 
 use crate::ffi;
-use crate::format::{IoElement, ReadTarget, element_count, pack_view};
-use crate::mpi_io::agree_phase;
+use crate::format::{IoElement, ReadTarget, element_count, pack_view, try_vec_cap};
 use crate::mpi_io::{
     DatatypeGuard, FileOpenMode, MpiLayout, agree_file_error_handler, agree_mpi_preparation_with,
-    create_subarray_datatype, duplicate_comm, finish_resources, mpi_preparation_error_with,
-    open_file_collective, path_cstring, read_payload_error, write_root_bytes,
+    agree_phase, create_subarray_datatype, duplicate_comm, finish_resources,
+    mpi_preparation_error_with, open_guarded, path_cstring, post_cleanup_gate, read_payload_error,
+    write_root_bytes,
 };
 use crate::mpi_protocol_kernel::{
     self, NamedFailureKind, NamedRecordCheck, NamedRecordScalar, STATUS_ALLOCATION,
@@ -59,10 +59,6 @@ pub(crate) fn agree_name<C: CommunicatorCollectives>(
     comm: &C,
     name: &str,
 ) -> Result<(), NamedIoError> {
-    name_bytes(comm, name)
-}
-
-fn name_bytes<C: CommunicatorCollectives>(comm: &C, name: &str) -> Result<(), NamedIoError> {
     let valid = valid_name_bytes(name.as_bytes());
     if agree_phase(comm, valid, "named key validation").is_err() {
         return Err(NamedIoError::InvalidName);
@@ -118,28 +114,15 @@ fn open(
     mode: FileOpenMode,
     info: Option<&InfoGuard>,
 ) -> Result<(ffi::MPI_File, crate::mpi_io::CommGuard), NamedIoError> {
-    match open_file_collective(
+    let (file, duplicate) = open_guarded(
         comm,
-        &duplicate,
+        duplicate,
         p,
         mode,
         info.map(|info| info.raw),
-        |code| {
-            code.map(|code| IoError::Mpi {
-                operation: "MPI_File_open",
-                code,
-            })
-            .unwrap_or(IoError::CollectivePrecondition {
-                phase: "named file open",
-            })
-        },
-    ) {
-        Ok(file) => Ok((file.raw, duplicate)),
-        Err(error) => {
-            crate::mpi_io::finish_comm(comm, duplicate);
-            Err(error.into())
-        }
-    }
+        Some("named file open"),
+    )?;
+    Ok((file.raw, duplicate))
 }
 
 #[derive(Clone)]
@@ -933,12 +916,7 @@ fn record<T: IoElement, const N: usize, const M: usize>(
         if meta_len > crate::MAX_HEADER_BYTES {
             return Err(NamedIoError::Io(IoError::SizeLimit { what: "metadata" }));
         }
-        let mut meta = Vec::new();
-        meta.try_reserve_exact(meta_len).map_err(|_| {
-            NamedIoError::Io(IoError::AllocationFailed {
-                requested: meta_len,
-            })
-        })?;
+        let mut meta = try_vec_cap(meta_len).map_err(NamedIoError::Io)?;
         put(&mut meta, N as u64);
         put(&mut meta, extra.len() as u64);
         for &x in global {
@@ -964,12 +942,7 @@ fn record<T: IoElement, const N: usize, const M: usize>(
             .checked_add(name.len())
             .and_then(|x| x.checked_add(meta.len()))
             .ok_or(NamedIoError::Io(IoError::SizeLimit { what: "header" }))?;
-        let mut h = Vec::new();
-        h.try_reserve_exact(header_len).map_err(|_| {
-            NamedIoError::Io(IoError::AllocationFailed {
-                requested: header_len,
-            })
-        })?;
+        let mut h = try_vec_cap(header_len).map_err(NamedIoError::Io)?;
         if elems == 0 {
             global.iter().chain(extra).try_fold(1usize, |acc, &dim| {
                 acc.checked_mul(dim)
@@ -1159,7 +1132,7 @@ fn named_preflight<T: IoElement, const N: usize, const M: usize>(
             T::CODE,
             T::WIDTH,
         )?;
-        name_bytes(comm, name)?;
+        agree_name(comm, name)?;
         if let Some(options) = options {
             agree_options(comm, options, &[])?;
         }
@@ -1293,21 +1266,17 @@ fn write_named<T: IoElement, const N: usize, const M: usize>(
         crate::mpi_io::FileGuard { raw: file },
         datatype,
     );
-    let cleanup = if inject_post_cleanup_failure && comm.rank() == 0 {
-        Some(IoError::CommitUncertain {
-            stage: "named post-cleanup result",
-        })
-    } else {
-        None
-    };
     drop(info);
-    let cleanup = crate::mpi_io::aggregate_cleanup_result(comm, cleanup);
-    finish_record_commit(
-        result,
-        cleanup.map_or(Ok(()), |error| Err(error.into())),
-        marker_attempted,
-        "named commit or cleanup",
+    let cleanup = post_cleanup_gate(
+        comm,
+        inject_post_cleanup_failure,
+        IoError::CommitUncertain {
+            stage: "named post-cleanup result",
+        },
+        None,
     )
+    .map_err(NamedIoError::from);
+    finish_record_commit(result, cleanup, marker_attempted, "named commit or cleanup")
 }
 
 fn write_metadata<C: CommunicatorCollectives>(
@@ -1607,22 +1576,18 @@ fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
         crate::mpi_io::FileGuard { raw: file },
         datatype,
     );
-    let cleanup = if crate::mpi_io::post_cleanup_failure_injected(inject_post_cleanup_failure)
-        && comm.rank() == 0
-    {
-        Some(IoError::Native {
+    drop(info);
+    let cleanup = post_cleanup_gate(
+        comm,
+        crate::mpi_io::post_cleanup_failure_injected(inject_post_cleanup_failure),
+        IoError::Native {
             operation: "named post-cleanup result",
             code: -1,
-        })
-    } else {
-        None
-    };
-    drop(info);
-    let cleanup = crate::mpi_io::aggregate_cleanup_result(comm, cleanup);
+        },
+        None,
+    );
     let plan = result?;
-    if let Some(error) = cleanup {
-        return Err(error.into());
-    }
+    cleanup?;
     target.commit(plan, &packed);
     Ok(())
 }

@@ -1,14 +1,13 @@
-use crate::format::{IoElement, element_count, prepare_physical_decode};
+use crate::format::{IoElement, element_count, prepare_physical_decode, try_vec_cap};
 use crate::mpi_io::{
-    FileOpenMode, ReadPhases, aggregate_cleanup_result, agree_file_error_handler,
-    agree_mpi_preparation, agree_phase, build_layout, checked_local_byte_count,
-    create_subarray_datatype, descriptor_agreement, duplicate_comm, finish_resources,
-    mpi_preparation_error, open_guarded, path_cstring, read_payload, read_payload_error,
+    FileOpenMode, ReadPhases, agree_file_error_handler, agree_mpi_preparation, agree_phase,
+    build_layout, checked_local_byte_count, create_subarray_datatype, descriptor_agreement,
+    duplicate_comm, finish_resources, mpi_preparation_error, open_guarded, path_cstring,
+    post_cleanup_gate, read_payload, read_payload_error,
 };
 use crate::mpi_protocol_kernel::{self, MpiProtocolKernelError};
 use crate::options::{InfoGuard, RawByteOrder, RawReadOptions, agree_options};
 use crate::{IoError, OP_READ_RAW_MPI, ffi};
-use mpi::traits::Communicator;
 use pencil_array::PencilArrayViewMut;
 use std::path::Path;
 
@@ -111,7 +110,14 @@ fn read_raw_inner<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
         preparation.expect("raw preparation agreement established");
     let info = InfoGuard::new(comm, &options.mpi)?;
     let duplicate = duplicate_comm(comm)?;
-    let (file, duplicate) = open_guarded(comm, duplicate, &path, FileOpenMode::Read, info.raw)?;
+    let (file, duplicate) = open_guarded(
+        comm,
+        duplicate,
+        &path,
+        FileOpenMode::Read,
+        Some(info.raw),
+        None,
+    )?;
     let mut datatype = None;
     let result = (|| {
         agree_file_error_handler(comm, file.raw, "raw file handler", |code| {
@@ -130,13 +136,7 @@ fn read_raw_inner<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
                     reason: "truncated raw payload",
                 });
             }
-            let mut staging = Vec::new();
-            staging
-                .try_reserve_exact(local_bytes)
-                .map_err(|_| IoError::AllocationFailed {
-                    requested: local_bytes,
-                })?;
-            Ok::<_, IoError>(staging)
+            try_vec_cap(local_bytes)
         })();
         if let Err(e) = agree_phase(comm, allocation.is_ok(), "raw file size") {
             return Err(allocation.err().unwrap_or(e));
@@ -181,18 +181,15 @@ fn read_raw_inner<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
     })();
     finish_resources(comm, duplicate, file, datatype);
     drop(info);
-    let injected = if inject_cleanup_failure && comm.rank() == 0 {
-        Some(IoError::Native {
+    post_cleanup_gate(
+        comm,
+        inject_cleanup_failure,
+        IoError::Native {
             operation: "raw post-cleanup result",
             code: -1,
-        })
-    } else {
-        None
-    };
-    let error = aggregate_cleanup_result(comm, injected.or_else(|| result.as_ref().err().cloned()));
-    if let Some(e) = error {
-        return Err(e);
-    }
+        },
+        result.as_ref().err().cloned(),
+    )?;
     let (plan, staging) = result.expect("read and cleanup agreement");
     plan.decode_into(&staging, view.as_mut_slice());
     Ok(())

@@ -1,9 +1,8 @@
 use super::{
     CarrierState, FftError, MpiFftError, MpiFftInPlaceArray, MpiFftPlan, MpiFftRunOptions,
     MpiFftRunReport, MpiFftWorkspace, RunDirection, StageOutcome, Transition, UnifiedCore,
-    begin_run, collections, copy_into, copy_out, initialized_vec, map_array,
-    preflight_out_of_place, run_transition, run_transition_and_stage, run_transition_into,
-    stage_in_place, stage_into, validate_transpose_lengths, write_stage_and_commit_layout,
+    begin_run, collections, copy_into, copy_out, map_array, preflight_out_of_place, run_c2c_stage,
+    run_transition, run_transition_and_stage, validate_transpose_lengths,
 };
 use crate::distributed::CollectionError;
 use crate::{Complex, FftReal, R2rScalar};
@@ -29,12 +28,13 @@ pub(super) fn c2c<R: FftReal, const N: usize, const M: usize>(
 where
     Complex<R>: TensorScalar,
 {
-    let stage = &core.stages[index];
-    let norm = core.fft_norm();
-    match buffers {
-        StageBuffers::Split(src, dst) => stage_into(&core.exec, stage, direction, norm, src, dst),
-        StageBuffers::InPlace(data) => stage_in_place(&core.exec, stage, direction, norm, data),
-    }
+    run_c2c_stage(
+        &core.exec,
+        &core.stages[index],
+        direction,
+        core.fft_norm(),
+        buffers,
+    )
 }
 
 impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T, N, M> {
@@ -87,13 +87,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     }
 
     fn empty_array(&self) -> Result<ManyPencilArray<T, N, M>, MpiFftError> {
-        ManyPencilArray::from_elem(
-            self.core.pencils()?,
-            0,
-            self.core.extra_shape.clone(),
-            T::zero(),
-        )
-        .map_err(map_array)
+        self.core.empty_array(T::zero())
     }
 
     /// Allocates a zero-initialized workspace for in-place execution only.
@@ -119,10 +113,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         Ok(MpiFftWorkspace {
             core: Arc::clone(&self.core),
             intermediate,
-            transpose: TransposeWorkspace::from_vecs(
-                initialized_vec(self.core.transpose_send_len, T::zero())?,
-                initialized_vec(self.core.transpose_receive_len, T::zero())?,
-            ),
+            transpose: self.core.transpose_workspace(T::zero())?,
             staging: None,
             spectrum: None,
         })
@@ -373,25 +364,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         workspace: &mut MpiFftWorkspace<T, N, M>,
         run: &MpiFftRunOptions,
     ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-        collections::run_into(
-            &self.core,
-            collections::FAMILY_SAME_TYPE,
-            RunDirection::Forward,
-            sources,
-            destinations,
-            workspace,
-            run,
-            |source, destination, workspace| {
-                preflight_out_of_place(
-                    &self.core,
-                    RunDirection::Forward,
-                    source,
-                    destination,
-                    workspace,
-                )
-            },
-            |source, destination, workspace| self.forward_into(source, destination, workspace, run),
-        )
+        self.execute_many_into(RunDirection::Forward, sources, destinations, workspace, run)
     }
 
     /// Runs the inverse transform of every source into the matching
@@ -408,25 +381,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         workspace: &mut MpiFftWorkspace<T, N, M>,
         run: &MpiFftRunOptions,
     ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-        collections::run_into(
-            &self.core,
-            collections::FAMILY_SAME_TYPE,
-            RunDirection::Inverse,
-            sources,
-            destinations,
-            workspace,
-            run,
-            |source, destination, workspace| {
-                preflight_out_of_place(
-                    &self.core,
-                    RunDirection::Inverse,
-                    source,
-                    destination,
-                    workspace,
-                )
-            },
-            |source, destination, workspace| self.inverse_into(source, destination, workspace, run),
-        )
+        self.execute_many_into(RunDirection::Inverse, sources, destinations, workspace, run)
     }
 
     /// Runs the forward transform of every carrier, sequentially, with one
@@ -450,15 +405,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         workspace: &mut MpiFftWorkspace<T, N, M>,
         run: &MpiFftRunOptions,
     ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-        collections::run_in_place(
-            &self.core,
-            RunDirection::Forward,
-            arrays,
-            workspace,
-            run,
-            |array, workspace| self.preflight_in_place(RunDirection::Forward, array, workspace),
-            |array, workspace| self.forward_in_place(array, workspace, run),
-        )
+        self.execute_many_in_place(RunDirection::Forward, arrays, workspace, run)
     }
 
     /// Runs the inverse transform of every carrier, sequentially, with one
@@ -474,14 +421,52 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         workspace: &mut MpiFftWorkspace<T, N, M>,
         run: &MpiFftRunOptions,
     ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-        collections::run_in_place(
+        self.execute_many_in_place(RunDirection::Inverse, arrays, workspace, run)
+    }
+
+    fn execute_many_into(
+        &self,
+        direction: RunDirection,
+        sources: &[PencilArray<T, N, M>],
+        destinations: &mut [PencilArray<T, N, M>],
+        workspace: &mut MpiFftWorkspace<T, N, M>,
+        run: &MpiFftRunOptions,
+    ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
+        let mut state = (destinations, workspace);
+        collections::run_members(
             &self.core,
-            RunDirection::Inverse,
-            arrays,
-            workspace,
-            run,
-            |array, workspace| self.preflight_in_place(RunDirection::Inverse, array, workspace),
-            |array, workspace| self.inverse_in_place(array, workspace, run),
+            collections::FAMILY_SAME_TYPE,
+            direction,
+            false,
+            sources.len(),
+            state.0.len(),
+            *run,
+            &mut state,
+            |i, (d, ws)| preflight_out_of_place(&self.core, direction, &sources[i], &d[i], ws),
+            |i, (d, ws)| self.execute_into(direction, &sources[i], &mut d[i], ws, *run),
+        )
+    }
+
+    fn execute_many_in_place(
+        &self,
+        direction: RunDirection,
+        arrays: &mut [MpiFftInPlaceArray<T, N, M>],
+        workspace: &mut MpiFftWorkspace<T, N, M>,
+        run: &MpiFftRunOptions,
+    ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
+        let len = arrays.len();
+        let mut state = (arrays, workspace);
+        collections::run_members(
+            &self.core,
+            collections::FAMILY_SAME_TYPE,
+            direction,
+            true,
+            len,
+            len,
+            *run,
+            &mut state,
+            |i, (a, ws)| self.preflight_in_place(direction, &a[i], ws),
+            |i, (a, ws)| self.execute_in_place(direction, &mut a[i], ws, *run),
         )
     }
 
@@ -600,48 +585,13 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
             outcome.stage(0, || self.stage_on(0, RunDirection::Forward, intermediate));
         }
 
-        for (index, step) in core.transitions.iter().enumerate() {
-            let next = index + 1;
-            let overlapped_p2p =
-                outcome.overlap && matches!(step.forward, Transition::PointToPoint(_));
-            if next == last && !overlapped_p2p {
-                run_transition_into(
-                    outcome,
-                    &step.forward,
-                    intermediate,
-                    dst,
-                    transpose,
-                    Some(index),
-                )?;
-                outcome.stage(last, || {
-                    self.stage(
-                        last,
-                        RunDirection::Forward,
-                        StageBuffers::InPlace(dst.as_mut_slice()),
-                    )
-                });
-            } else {
-                run_transition_and_stage(
-                    outcome,
-                    &step.forward,
-                    intermediate,
-                    transpose,
-                    Some(index),
-                    next,
-                    |source| {
-                        if next == last {
-                            self.stage(
-                                last,
-                                RunDirection::Forward,
-                                StageBuffers::Split(source, dst.as_mut_slice()),
-                            )
-                        } else {
-                            self.stage(next, RunDirection::Forward, StageBuffers::InPlace(source))
-                        }
-                    },
-                )?;
-            }
-        }
+        core.run_forward_tail(
+            outcome,
+            intermediate,
+            dst,
+            transpose,
+            |stage_index, buffers| self.stage(stage_index, RunDirection::Forward, buffers),
+        )?;
         if last == 0 {
             outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
         }
@@ -656,79 +606,25 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         ws: &mut MpiFftWorkspace<T, N, M>,
     ) -> Result<(), MpiFftError> {
         let core = &self.core;
-        // The agreed preflight requires the intermediate, so its absence is an
-        // internal invariant rather than a rank-local error after the agreement.
         let intermediate = ws
             .intermediate
             .as_mut()
             .expect("the agreed out-of-place preflight requires an intermediate");
-        let transpose = &mut ws.transpose;
         let last = core.stages.len() - 1;
-        let has_initial_backward =
-            !matches!(core.initial_transition.backward, Transition::Identity);
-        if last == 0 && !has_initial_backward {
-            outcome.stage(0, || {
-                self.stage(
-                    0,
-                    RunDirection::Inverse,
-                    StageBuffers::Split(src.as_slice(), dst.as_mut_slice()),
-                )
-            });
-            return Ok(());
-        }
-
-        let stage = &core.stages[last];
-        outcome.stage(last, || {
-            write_stage_and_commit_layout(intermediate, &stage.output, |target| {
+        core.run_reverse_out_of_place(
+            outcome,
+            intermediate,
+            dst,
+            &mut ws.transpose,
+            |target| {
                 self.stage(
                     last,
                     RunDirection::Inverse,
                     StageBuffers::Split(src.as_slice(), target),
                 )
-            })
-        });
-
-        let mut wrote_dst = false;
-        for index in (0..core.transitions.len()).rev() {
-            let step = &core.transitions[index].backward;
-            let overlapped_p2p = outcome.overlap && matches!(step, Transition::PointToPoint(_));
-            if index == 0 && !has_initial_backward && !overlapped_p2p {
-                run_transition_into(outcome, step, intermediate, dst, transpose, Some(index))?;
-                outcome.stage(0, || {
-                    self.stage(
-                        0,
-                        RunDirection::Inverse,
-                        StageBuffers::InPlace(dst.as_mut_slice()),
-                    )
-                });
-                wrote_dst = true;
-            } else {
-                run_transition_and_stage(
-                    outcome,
-                    step,
-                    intermediate,
-                    transpose,
-                    Some(index),
-                    index,
-                    |data| self.stage(index, RunDirection::Inverse, StageBuffers::InPlace(data)),
-                )?;
-            }
-        }
-        if has_initial_backward {
-            run_transition_into(
-                outcome,
-                &core.initial_transition.backward,
-                intermediate,
-                dst,
-                transpose,
-                core.initial_slot(),
-            )?;
-            wrote_dst = true;
-        }
-        if !wrote_dst {
-            outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
-        }
-        Ok(())
+            },
+            |index, data| self.stage(index, RunDirection::Inverse, StageBuffers::InPlace(data)),
+        )
     }
 
     fn in_place_step(

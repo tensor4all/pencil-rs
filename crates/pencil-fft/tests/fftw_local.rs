@@ -136,6 +136,19 @@ fn slab_transforms<T: Slab>(engine: &mut CpuEngine, label: &str) {
     let mut executor = FftExecutor::default();
 
     let mut transformed = zero_slab::<T>();
+    let check_lines = |out: &Tensor, tag: &str, oracle: &dyn Fn(&[f64]) -> Vec<f64>| {
+        let actual = out.as_slice::<T>().expect(tag);
+        for batch in 0..B {
+            for (k, expected) in oracle(line(&source, batch)).into_iter().enumerate() {
+                close(
+                    actual[batch * N + k],
+                    expected,
+                    &format!("{label}: {tag} line {batch} wave {k}"),
+                );
+            }
+        }
+    };
+
     executor
         .r2r_into(
             &input,
@@ -144,19 +157,8 @@ fn slab_transforms<T: Slab>(engine: &mut CpuEngine, label: &str) {
             Dest::overwrite(&mut transformed),
         )
         .expect("DCT-II slab through FFTW");
-    let actual = transformed.as_slice::<T>().expect("DCT-II slab dtype");
-    for batch in 0..B {
-        for (k, expected) in dct_ii(line(&source, batch)).into_iter().enumerate() {
-            close(
-                actual[batch * N + k],
-                expected,
-                &format!("{label}: DCT-II line {batch} wave {k}"),
-            );
-        }
-    }
+    check_lines(&transformed, "DCT-II", &dct_ii);
 
-    // DCT-III is DCT-II's unnormalized pair: the composition scales by two
-    // times the transform length.
     let mut restored = zero_slab::<T>();
     executor
         .r2r_into(
@@ -166,22 +168,10 @@ fn slab_transforms<T: Slab>(engine: &mut CpuEngine, label: &str) {
             Dest::overwrite(&mut restored),
         )
         .expect("DCT-III slab through FFTW");
-    let actual = restored.as_slice::<T>().expect("DCT-III slab dtype");
-    for batch in 0..B {
-        let expected = dct_iii(&dct_ii(line(&source, batch)));
-        for (k, expected) in expected.into_iter().enumerate() {
-            close(
-                actual[batch * N + k],
-                expected,
-                &format!("{label}: DCT-II then DCT-III line {batch} wave {k}"),
-            );
-            close(
-                actual[batch * N + k],
-                2.0 * N as f64 * source[batch * N + k],
-                &format!("{label}: DCT-II/III pair gain at {batch}/{k}"),
-            );
-        }
-    }
+    check_lines(&restored, "DCT-II then DCT-III", &|l| dct_iii(&dct_ii(l)));
+    check_lines(&restored, "DCT-II/III pair gain", &|l| {
+        l.iter().map(|&x| 2.0 * N as f64 * x).collect()
+    });
 
     let mut hartley = zero_slab::<T>();
     executor
@@ -192,18 +182,8 @@ fn slab_transforms<T: Slab>(engine: &mut CpuEngine, label: &str) {
             Dest::overwrite(&mut hartley),
         )
         .expect("DHT slab through FFTW");
-    let actual = hartley.as_slice::<T>().expect("DHT slab dtype");
-    for batch in 0..B {
-        for (k, expected) in dht(line(&source, batch)).into_iter().enumerate() {
-            close(
-                actual[batch * N + k],
-                expected,
-                &format!("{label}: DHT line {batch} wave {k}"),
-            );
-        }
-    }
+    check_lines(&hartley, "DHT", &dht);
 
-    // The DHT is self-paired; its inverse norm divides by the length.
     let mut back = zero_slab::<T>();
     executor
         .dht_into(
@@ -213,10 +193,14 @@ fn slab_transforms<T: Slab>(engine: &mut CpuEngine, label: &str) {
             Dest::overwrite(&mut back),
         )
         .expect("normalized DHT slab through FFTW");
-    let actual = back.as_slice::<T>().expect("normalized DHT slab dtype");
-    for (index, value) in actual.iter().enumerate() {
+    for (index, &value) in back
+        .as_slice::<T>()
+        .expect("normalized DHT slab dtype")
+        .iter()
+        .enumerate()
+    {
         close(
-            *value,
+            value,
             source[index],
             &format!("{label}: DHT round trip at {index}"),
         );
@@ -235,11 +219,15 @@ fn slab_transforms<T: Slab>(engine: &mut CpuEngine, label: &str) {
             Dest::overwrite(&mut constant),
         )
         .expect("normalized DCT-II slab through FFTW");
-    let actual = constant.as_slice::<T>().expect("constant slab dtype");
-    for (index, value) in actual.iter().enumerate() {
+    for (index, &value) in constant
+        .as_slice::<T>()
+        .expect("constant slab dtype")
+        .iter()
+        .enumerate()
+    {
         let expected = if index % N == 0 { 1.0 } else { 0.0 };
         close(
-            *value,
+            value,
             expected,
             &format!("{label}: normalized DCT-II of a constant at {index}"),
         );

@@ -130,6 +130,7 @@ fn cartesian_topology_owns_and_maps_mpi_resources() {
         for j in 0..process_grid[1] {
             let rank = topology.rank_at([i, j]).unwrap();
             assert!((0..world.size()).contains(&rank));
+            assert_eq!(rank, i32::try_from(i * process_grid[1] + j).unwrap());
         }
     }
 

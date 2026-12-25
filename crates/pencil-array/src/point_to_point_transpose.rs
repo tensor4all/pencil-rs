@@ -447,33 +447,22 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
             Ok(prepared) => (Some(prepared.destination_index), Ok(prepared.exchange)),
             Err(error) => (None, Err(error)),
         };
-        let exchange = match exchange {
-            Ok(exchange) => {
-                let source = array
-                    .active_view()
-                    .expect("collective in-place preflight validated the active source");
-                execute_point_to_point_exchange(
-                    &self.core,
-                    source.as_slice(),
-                    Ok(exchange),
-                    workspace,
-                    &agreement,
-                    timing.as_deref_mut(),
-                    false,
-                )
-            }
-            // A failed preflight cannot pack; agreement returns before this
-            // empty slice would be read.
-            Err(error) => execute_point_to_point_exchange(
-                &self.core,
-                &[],
-                Err(error),
-                workspace,
-                &agreement,
-                timing.as_deref_mut(),
-                false,
-            ),
-        }?;
+        let active = exchange.is_ok().then(|| {
+            array
+                .active_view()
+                .expect("collective in-place preflight validated the active source")
+        });
+        // A failed preflight cannot pack; agreement returns before `&[]` would be read.
+        let source = active.as_ref().map_or(&[][..], PencilArrayView::as_slice);
+        let exchange = execute_point_to_point_exchange(
+            &self.core,
+            source,
+            exchange,
+            workspace,
+            &agreement,
+            timing.as_deref_mut(),
+            false,
+        )?;
         timed(timing.as_mut().map(|t| &mut t.unpack), || {
             finish_in_place(
                 &self.core,
@@ -496,27 +485,16 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         let comm = self.core.source().topology().cartesian();
         let (len, words) =
             checked_execute_words::<_, T, N, M>(&self.core, comm, source, destination, operation)?;
-        Ok(Agreement::begin(comm, source.element_count(), len, words))
+        Ok(Agreement {
+            extra_count: source.element_count(),
+            descriptor: DescriptorAgreement::begin(comm, len, words),
+        })
     }
 }
 
 struct Agreement {
     extra_count: usize,
     descriptor: DescriptorAgreement,
-}
-
-impl Agreement {
-    fn begin<C: CommunicatorCollectives>(
-        comm: &C,
-        extra_count: usize,
-        len: usize,
-        words: impl Iterator<Item = u64>,
-    ) -> Self {
-        Self {
-            extra_count,
-            descriptor: DescriptorAgreement::begin(comm, len, words),
-        }
-    }
 }
 
 /// Compare the last chunk and reduce two failure bits in the same MAX.

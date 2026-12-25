@@ -123,7 +123,6 @@ pub(crate) fn agree_controls<C: CommunicatorCollectives>(
     extra: &[u64],
 ) -> Result<(), IoError> {
     let descriptor = (|| {
-        let mut bytes = Vec::new();
         let limit = |_| IoError::SizeLimit {
             what: "options descriptor",
         };
@@ -133,9 +132,7 @@ pub(crate) fn agree_controls<C: CommunicatorCollectives>(
             size = mpi_protocol_kernel::options_descriptor_add_hint(size, key.len(), value.len())
                 .map_err(limit)?;
         }
-        bytes
-            .try_reserve_exact(size)
-            .map_err(|_| IoError::AllocationFailed { requested: size })?;
+        let mut bytes = crate::format::try_vec_cap(size)?;
         bytes.extend_from_slice(&(mode as u64).to_le_bytes());
         bytes.extend_from_slice(&(hints.len() as u64).to_le_bytes());
         for &x in extra {

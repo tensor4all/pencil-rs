@@ -33,14 +33,13 @@ use mpi::{
 use num_complex::{Complex32, Complex64};
 
 use crate::{
-    CollectiveError, ExtraShape, Pencil, PencilArray, PencilArrayView,
+    CollectiveError, Pencil, PencilArray, PencilArrayView,
     array_control_kernel::{SumNonFiniteOutcome, merge_nonfinite_flags, resolve_sum_nonfinite},
     checked::checked_product,
     error::ArrayError,
     layout_kernel::{self, LayoutKernelError},
     preflight::{agree_header, agree_preflight},
     transpose::collective_valid,
-    view::LocalArrayLayout,
 };
 
 const DESCRIPTOR_SCHEMA: u64 = 4;
@@ -389,10 +388,7 @@ macro_rules! impl_integer_scalar {
                 local: Self,
                 minimum: bool,
             ) -> Self {
-                let mut result = local;
-                let operation = if minimum { SystemOperation::min() } else { SystemOperation::max() };
-                communicator.all_reduce_into(&local, &mut result, operation);
-                result
+                collective_extreme_impl(communicator, local, minimum)
             }
         }
 
@@ -400,6 +396,29 @@ macro_rules! impl_integer_scalar {
             fn truth(self) -> bool { <Self as SupportedScalar>::truth(self) }
         }
     )+};
+}
+
+fn acc_local_sum<T: SupportedScalar>(values: &[T]) -> Result<T, CollectiveError> {
+    let mut acc = <T::SumAcc as sealed::SumAccumulator<T>>::new();
+    for &value in values {
+        sealed::SumAccumulator::push(&mut acc, value);
+    }
+    sealed::SumAccumulator::finish(acc).0
+}
+
+fn collective_extreme_impl<T: Equivalence + Copy, C: CommunicatorCollectives>(
+    communicator: &C,
+    local: T,
+    minimum: bool,
+) -> T {
+    let mut result = local;
+    let operation = if minimum {
+        SystemOperation::min()
+    } else {
+        SystemOperation::max()
+    };
+    communicator.all_reduce_into(&local, &mut result, operation);
+    result
 }
 
 macro_rules! impl_float_scalar {
@@ -455,11 +474,7 @@ macro_rules! impl_float_scalar {
             }
 
             fn local_sum(values: &[Self]) -> Result<Self, CollectiveError> {
-                let mut acc = <Self::SumAcc as sealed::SumAccumulator<Self>>::new();
-                for &value in values {
-                    sealed::SumAccumulator::push(&mut acc, value);
-                }
-                sealed::SumAccumulator::finish(acc).0
+                acc_local_sum(values)
             }
 
             fn collective_sum<C: CommunicatorCollectives>(
@@ -532,14 +547,7 @@ macro_rules! impl_float_scalar {
                 local: Self,
                 minimum: bool,
             ) -> Self {
-                let mut result = local;
-                let operation = if minimum {
-                    SystemOperation::min()
-                } else {
-                    SystemOperation::max()
-                };
-                communicator.all_reduce_into(&local, &mut result, operation);
-                result
+                collective_extreme_impl(communicator, local, minimum)
             }
         }
 
@@ -552,7 +560,7 @@ macro_rules! impl_float_scalar {
 }
 
 macro_rules! impl_complex_scalar {
-    ($ty:ty, $real:ty, $norm:ty, $sum_component:ident, $flags:ident) => {
+    ($ty:ty, $real:ty, $norm:ty, $sum_component:ident) => {
         impl sealed::SumAccumulator<$ty> for ComplexSumAcc<$real> {
             #[inline]
             fn new() -> Self {
@@ -597,11 +605,7 @@ macro_rules! impl_complex_scalar {
             }
 
             fn local_sum(values: &[Self]) -> Result<Self, CollectiveError> {
-                let mut acc = <Self::SumAcc as sealed::SumAccumulator<Self>>::new();
-                for &value in values {
-                    sealed::SumAccumulator::push(&mut acc, value);
-                }
-                sealed::SumAccumulator::finish(acc).0
+                acc_local_sum(values)
             }
 
             fn collective_sum<C: CommunicatorCollectives>(
@@ -620,7 +624,9 @@ macro_rules! impl_complex_scalar {
             }
 
             fn nonfinite_flags(self) -> [u32; 6] {
-                $flags(self)
+                let re = self.re.nonfinite_flags();
+                let im = self.im.nonfinite_flags();
+                [re[0], re[1], re[2], im[0], im[1], im[2]]
             }
 
             fn norm_abs(self) -> f64 {
@@ -648,8 +654,8 @@ macro_rules! impl_complex_scalar {
 impl_integer_scalar!(i32, i64);
 impl_float_scalar!(f32, f32, sum_component_f32);
 impl_float_scalar!(f64, f64, sum_component_f64);
-impl_complex_scalar!(Complex32, f32, f32, sum_component_f32, complex_flags_f32);
-impl_complex_scalar!(Complex64, f64, f64, sum_component_f64, complex_flags_f64);
+impl_complex_scalar!(Complex32, f32, f32, sum_component_f32);
+impl_complex_scalar!(Complex64, f64, f64, sum_component_f64);
 
 impl sealed::Truth for bool {}
 impl TruthValue for bool {
@@ -671,7 +677,15 @@ pub fn global_sum<T, const N: usize, const M: usize>(
 where
     T: SupportedScalar,
 {
-    sum_layout(view, OP_GLOBAL_SUM)
+    prepare_layout::<T, T, N, M>(view, OP_GLOBAL_SUM, 0, type_name::<()>())?;
+    let communicator = view.pencil().topology().communicator();
+    let mut acc = <T::SumAcc as sealed::SumAccumulator<T>>::new();
+    for &value in view.as_slice() {
+        sealed::SumAccumulator::push(&mut acc, value);
+    }
+    let (local, local_flags) = sealed::SumAccumulator::finish(acc);
+    let value = agree_sum_result(communicator, local)?;
+    T::collective_sum(communicator, value, local_flags)
 }
 
 /// Computes the replicated global minimum. `None` is returned for a globally
@@ -682,7 +696,7 @@ pub fn global_min<T, const N: usize, const M: usize>(
 where
     T: OrderedScalar,
 {
-    extreme_layout(view, OP_GLOBAL_MIN, true)
+    mapped_extreme_layout(view, OP_GLOBAL_MIN, true, type_name::<()>(), |v| *v)
 }
 
 /// Computes the replicated global maximum. `None` is returned for a globally
@@ -693,7 +707,7 @@ pub fn global_max<T, const N: usize, const M: usize>(
 where
     T: OrderedScalar,
 {
-    extreme_layout(view, OP_GLOBAL_MAX, false)
+    mapped_extreme_layout(view, OP_GLOBAL_MAX, false, type_name::<()>(), |v| *v)
 }
 
 /// Computes a replicated scaled global L2 norm.
@@ -709,7 +723,12 @@ pub fn l2_norm<T, const N: usize, const M: usize>(
 where
     T: SupportedScalar,
 {
-    norm_layout(view, OP_L2_NORM)
+    let global_count = prepare_layout::<T, T::Norm, N, M>(view, OP_L2_NORM, 0, type_name::<()>())?;
+    Ok(norm_values(
+        view.pencil().topology().communicator(),
+        view.as_slice(),
+        global_count,
+    ))
 }
 
 /// Computes global any using the fixed scalar truth rule.
@@ -719,7 +738,7 @@ pub fn any<T, const N: usize, const M: usize>(
 where
     T: TruthValue,
 {
-    truth_layout(view, OP_ANY, true)
+    by_truth_layout(view, OP_ANY, true, true, type_name::<()>(), |v| v.truth())
 }
 
 /// Computes global all using the fixed scalar truth rule.
@@ -729,7 +748,7 @@ pub fn all<T, const N: usize, const M: usize>(
 where
     T: TruthValue,
 {
-    truth_layout(view, OP_ALL, false)
+    by_truth_layout(view, OP_ALL, false, true, type_name::<()>(), |v| v.truth())
 }
 
 /// Computes global any after applying `predicate` once to every local value.
@@ -779,13 +798,21 @@ where
 /// Computes a global sum after invoking `f` once per local input value.
 pub fn sum_by<T, U, F, const N: usize, const M: usize>(
     view: &PencilArrayView<'_, T, N, M>,
-    f: F,
+    mut f: F,
 ) -> Result<U, CollectiveError>
 where
     U: SupportedScalar,
     F: FnMut(&T) -> U,
 {
-    mapped_sum_layout(view, OP_SUM_BY, f)
+    let _ = prepare_layout::<T, U, N, M>(view, OP_SUM_BY, 0, type_name::<F>())?;
+    let communicator = view.pencil().topology().communicator();
+    let mut partials = U::prepare_collective_sum(communicator)?;
+    let mut acc = <U::SumAcc as sealed::SumAccumulator<U>>::new();
+    for value in view.as_slice() {
+        sealed::SumAccumulator::push(&mut acc, f(value));
+    }
+    let (local, flags) = sealed::SumAccumulator::finish(acc);
+    finish_sum_prepared(communicator, local, flags, &mut partials)
 }
 
 /// Computes a global L2 norm after invoking `f` once per local input value.
@@ -793,13 +820,19 @@ where
 /// [`l2_norm`].
 pub fn norm_by<T, U, F, const N: usize, const M: usize>(
     view: &PencilArrayView<'_, T, N, M>,
-    f: F,
+    mut f: F,
 ) -> Result<U::Norm, CollectiveError>
 where
     U: SupportedScalar,
     F: FnMut(&T) -> U,
 {
-    mapped_norm_layout(view, OP_NORM_BY, f)
+    let global_count = prepare_layout::<T, U::Norm, N, M>(view, OP_NORM_BY, 0, type_name::<F>())?;
+    let communicator = view.pencil().topology().communicator();
+    let mut state = NormState::default();
+    for value in view.as_slice() {
+        state.push(f(value));
+    }
+    Ok(state.finish(communicator, global_count))
 }
 
 /// Computes a checked global minimum after mapping each value in memory order.
@@ -1368,23 +1401,13 @@ impl<T, const N: usize, const M: usize> PencilArray<T, N, M> {
 }
 
 #[derive(Debug)]
-struct MapPlan {
+struct MapPlan<const K: usize> {
     shape: Vec<usize>,
-    left_strides: Vec<usize>,
-    right_strides: Vec<usize>,
+    strides: [Vec<usize>; K],
     output_strides: Vec<usize>,
     spatial: usize,
-    count: usize,
+    extra: usize,
     global_count: usize,
-}
-
-#[derive(Debug)]
-struct MapPlan3 {
-    shape: Vec<usize>,
-    strides: [Vec<usize>; 3],
-    output_strides: Vec<usize>,
-    spatial: usize,
-    count: usize,
 }
 
 #[derive(Debug)]
@@ -1399,6 +1422,74 @@ struct ManyPlan {
     offsets: Vec<usize>,
 }
 
+fn build_combined_descriptor<U: SupportedScalar, const K: usize>(
+    expected: Option<usize>,
+    lengths: [Result<usize, ()>; K],
+    neutral: U,
+    parts: [Result<Vec<u32>, ()>; K],
+) -> Option<Vec<u32>> {
+    let expected = expected?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(expected).ok()?;
+    for (words, len) in parts.into_iter().zip(lengths) {
+        let words = words.ok()?;
+        if Some(words.len()) != len.ok() {
+            return None;
+        }
+        out.extend(words);
+    }
+    for byte in neutral_bytes(neutral).ok()? {
+        append_word(&mut out, u64::from(byte));
+    }
+    (out.len() == expected).then_some(out)
+}
+
+fn prepare_broadcast_plan<const K: usize, const N: usize, const M: usize>(
+    c: &CartesianCommunicator,
+    pencil: &Pencil<N, M>,
+    dims: [&[usize]; K],
+    shape: Vec<usize>,
+    map_stride_err_to_prep: bool,
+) -> Result<MapPlan<K>, CollectiveError> {
+    let extra = extra_count(&shape).ok();
+    // No element is visited for an empty extra shape, so the stride products
+    // may overflow without affecting the reduction.
+    let skip_strides = if map_stride_err_to_prep {
+        matches!(extra, None | Some(0))
+    } else {
+        extra == Some(0)
+    };
+    let strides = dims.map(|d| strides_or_empty(d, skip_strides));
+    let output_strides = strides_or_empty(&shape, skip_strides);
+    let ok = (!map_stride_err_to_prep || extra.is_some())
+        && strides.iter().all(Result::is_ok)
+        && output_strides.is_ok();
+    if !collective_valid(c, ok) {
+        if map_stride_err_to_prep {
+            return Err(CollectiveError::PreparationFailed);
+        }
+        let err = strides
+            .iter()
+            .find_map(|r| r.as_ref().err())
+            .or_else(|| output_strides.as_ref().err())
+            .cloned();
+        return Err(err.unwrap_or(CollectiveError::CollectivePreconditionFailed));
+    }
+    let count = extra.and_then(|e| pencil.local_len().checked_mul(e));
+    let global_count = extra.and_then(|e| pencil.global_len().checked_mul(e));
+    if !collective_valid(c, count.is_some() && global_count.is_some()) {
+        return Err(CollectiveError::CountOverflow);
+    }
+    Ok(MapPlan {
+        shape,
+        strides: strides.map(Result::unwrap),
+        output_strides: output_strides.unwrap(),
+        spatial: pencil.local_len(),
+        extra: extra.ok_or(CollectiveError::CountOverflow)?,
+        global_count: global_count.ok_or(CollectiveError::CountOverflow)?,
+    })
+}
+
 fn prepare_map_reduce3<A, B, D, U, const N: usize, const M: usize>(
     c: &CartesianCommunicator,
     a: &PencilArrayView<'_, A, N, M>,
@@ -1406,45 +1497,37 @@ fn prepare_map_reduce3<A, B, D, U, const N: usize, const M: usize>(
     d: &PencilArrayView<'_, D, N, M>,
     neutral: U,
     callback: &str,
-) -> Result<MapPlan3, CollectiveError>
+) -> Result<MapPlan<3>, CollectiveError>
 where
     U: SupportedScalar,
 {
     let lengths = [
-        descriptor_len::<A, U, N, M>(a, 0, callback),
-        descriptor_len::<B, U, N, M>(b, 0, callback),
-        descriptor_len::<D, U, N, M>(d, 0, callback),
+        descriptor_len::<A, U, N, M>(a, callback),
+        descriptor_len::<B, U, N, M>(b, callback),
+        descriptor_len::<D, U, N, M>(d, callback),
     ];
     agree_descriptor::<_, _, N, M>(
         c,
         OP_MAP_REDUCE3,
         descriptor_total(lengths, size_of::<U>().checked_mul(2)),
         |expected| {
-            let descriptor = (|| {
-                let mut out = Vec::new();
-                out.try_reserve_exact(expected.ok_or(())?).map_err(|_| ())?;
-                let words_a = build_descriptor::<_, A, U, N, M>(a, OP_MAP_REDUCE3, 0, callback)?;
-                let words_b = build_descriptor::<_, B, U, N, M>(b, OP_MAP_REDUCE3, 0, callback)?;
-                let words_d = build_descriptor::<_, D, U, N, M>(d, OP_MAP_REDUCE3, 0, callback)?;
-                for (words, len) in [
-                    (words_a, lengths[0]),
-                    (words_b, lengths[1]),
-                    (words_d, lengths[2]),
-                ] {
-                    if Some(words.len()) != len.ok() {
-                        return Err(());
-                    }
-                    out.extend(words);
-                }
-                for byte in neutral_bytes(neutral)? {
-                    append_word(&mut out, u64::from(byte));
-                }
-                Ok(out)
-            })();
-            descriptor.ok()
+            build_combined_descriptor(
+                expected,
+                lengths,
+                neutral,
+                [
+                    build_descriptor::<A, U, N, M>(a, OP_MAP_REDUCE3, 0, callback),
+                    build_descriptor::<B, U, N, M>(b, OP_MAP_REDUCE3, 0, callback),
+                    build_descriptor::<D, U, N, M>(d, OP_MAP_REDUCE3, 0, callback),
+                ],
+            )
         },
     )?;
-    let shape = broadcast_shape3(a.extra_shape(), b.extra_shape(), d.extra_shape());
+    let shape = broadcast_shape_dims(a.extra_shape().dimensions(), b.extra_shape().dimensions())
+        .and_then(|ab| {
+            let ab = ab.ok_or(CollectiveError::CollectivePreconditionFailed)?;
+            broadcast_shape_dims(&ab, d.extra_shape().dimensions())
+        });
     if !collective_valid(c, shape.is_ok()) {
         return Err(CollectiveError::CollectivePreconditionFailed);
     }
@@ -1458,46 +1541,17 @@ where
     if !collective_valid(c, valid) {
         return Err(CollectiveError::CollectivePreconditionFailed);
     }
-    let shape = shape.unwrap();
-    let dims = [
-        a.extra_shape().dimensions(),
-        b.extra_shape().dimensions(),
-        d.extra_shape().dimensions(),
-    ];
-    let extra = extra_count(&shape).ok();
-    // No element is visited for an empty extra shape, so the stride products
-    // may overflow without affecting the reduction.
-    let skip_strides = matches!(extra, None | Some(0));
-    let strides = dims.map(|dims| strides_or_empty(dims, skip_strides));
-    let output_strides = strides_or_empty(&shape, skip_strides);
-    let ok = extra.is_some() && strides.iter().all(Result::is_ok) && output_strides.is_ok();
-    if !collective_valid(c, ok) {
-        return Err(CollectiveError::PreparationFailed);
-    }
-    let extra = extra.ok_or(CollectiveError::CountOverflow)?;
-    let count = a.pencil().local_len().checked_mul(extra);
-    let global_count = a.pencil().global_len().checked_mul(extra);
-    if !collective_valid(c, count.is_some() && global_count.is_some()) {
-        return Err(CollectiveError::CountOverflow);
-    }
-    let count = count.ok_or(CollectiveError::CountOverflow)?;
-    Ok(MapPlan3 {
-        shape,
-        strides: strides.map(Result::unwrap),
-        output_strides: output_strides.unwrap(),
-        spatial: a.pencil().local_len(),
-        count,
-    })
-}
-
-fn broadcast_shape3(
-    a: &ExtraShape,
-    b: &ExtraShape,
-    d: &ExtraShape,
-) -> Result<Option<Vec<usize>>, CollectiveError> {
-    let ab = broadcast_shape_dims(a.dimensions(), b.dimensions())?
-        .ok_or(CollectiveError::CollectivePreconditionFailed)?;
-    broadcast_shape_dims(&ab, d.dimensions())
+    prepare_broadcast_plan(
+        c,
+        a.pencil(),
+        [
+            a.extra_shape().dimensions(),
+            b.extra_shape().dimensions(),
+            d.extra_shape().dimensions(),
+        ],
+        shape.unwrap(),
+        true,
+    )
 }
 
 fn is_congruent(c: &impl Communicator, other: &impl Communicator) -> bool {
@@ -1533,43 +1587,51 @@ fn strides_for_dims(dims: &[usize]) -> Result<Vec<usize>, CollectiveError> {
     }
 }
 
+fn broadcast_bases<const K: usize>(
+    plan: &MapPlan<K>,
+    dims: [&[usize]; K],
+    linear: usize,
+) -> [usize; K] {
+    let mut bases = [0usize; K];
+    for axis in 0..plan.shape.len() {
+        let index = (linear / plan.output_strides[axis]) % plan.shape[axis];
+        for q in 0..K {
+            if dims[q][axis] != 1 {
+                bases[q] += index * plan.strides[q][axis];
+            }
+        }
+    }
+    for base in &mut bases {
+        *base *= plan.spatial;
+    }
+    bases
+}
+
 fn for_each_triple<A, B, D, F, const N: usize, const M: usize>(
     a: &PencilArrayView<'_, A, N, M>,
     b: &PencilArrayView<'_, B, N, M>,
     d: &PencilArrayView<'_, D, N, M>,
-    p: &MapPlan3,
+    p: &MapPlan<3>,
     mut f: F,
 ) where
     F: FnMut(&A, &B, &D),
 {
-    let sa = a.as_slice();
-    let sb = b.as_slice();
-    let sd = d.as_slice();
-    if p.spatial == 0 {
+    if p.spatial == 0 || p.extra == 0 {
         return;
     }
+    let (sa, sb, sd) = (a.as_slice(), b.as_slice(), d.as_slice());
     let dims = [
         a.extra_shape().dimensions(),
         b.extra_shape().dimensions(),
         d.extra_shape().dimensions(),
     ];
-    let extra = p.count / p.spatial;
-    for linear in 0..extra {
-        let mut ix = [0; 3];
-        for q in 0..3 {
-            for (axis, &dim) in dims[q].iter().enumerate() {
-                let i = (linear / p.output_strides[axis]) % p.shape[axis];
-                if dim != 1 {
-                    ix[q] += i * p.strides[q][axis];
-                }
-            }
-        }
+    for linear in 0..p.extra {
+        let [ba, bb, bd] = broadcast_bases(p, dims, linear);
+        let ba = &sa[ba..ba + p.spatial];
+        let bb = &sb[bb..bb + p.spatial];
+        let bd = &sd[bd..bd + p.spatial];
         for k in 0..p.spatial {
-            f(
-                &sa[ix[0] * p.spatial + k],
-                &sb[ix[1] * p.spatial + k],
-                &sd[ix[2] * p.spatial + k],
-            );
+            f(&ba[k], &bb[k], &bd[k]);
         }
     }
 }
@@ -1608,7 +1670,7 @@ where
             .checked_mul(2)
             .ok_or(CollectiveError::CountOverflow)?;
         for input in inputs {
-            let length = descriptor_len::<T, U, N, M>(input, 0, callback)
+            let length = descriptor_len::<T, U, N, M>(input, callback)
                 .map_err(|_| CollectiveError::CountOverflow)?;
             expected = expected
                 .checked_add(length)
@@ -1617,7 +1679,7 @@ where
         }
         let mut descriptor = reserved_vec(expected)?;
         for (input, length) in inputs.iter().zip(&lengths) {
-            let words = build_descriptor::<_, T, U, N, M>(input, operation, 0, callback)
+            let words = build_descriptor::<T, U, N, M>(input, operation, 0, callback)
                 .map_err(|_| CollectiveError::PreparationFailed)?;
             if words.len() != *length {
                 return Err(CollectiveError::PreparationFailed);
@@ -1890,44 +1952,35 @@ fn prepare_map_reduce2<A, B, U, const N: usize, const M: usize>(
     neutral: U,
     callback_name: &str,
     operation: u64,
-) -> Result<MapPlan, CollectiveError>
+) -> Result<MapPlan<2>, CollectiveError>
 where
     U: SupportedScalar,
 {
     let communicator = left.pencil().topology().communicator();
     let lengths = [
-        descriptor_len::<A, U, N, M>(left, 0, callback_name),
-        descriptor_len::<B, U, N, M>(right, 0, callback_name),
+        descriptor_len::<A, U, N, M>(left, callback_name),
+        descriptor_len::<B, U, N, M>(right, callback_name),
     ];
     agree_descriptor::<_, _, N, M>(
         communicator,
         operation,
         descriptor_total(lengths, size_of::<U>().checked_mul(2)),
         |expected| {
-            let descriptor = match (lengths[0], lengths[1]) {
-                (Ok(_), Ok(_)) => (|| {
-                    let mut left_words =
-                        build_descriptor::<_, A, U, N, M>(left, operation, 0, callback_name)?;
-                    let right_words =
-                        build_descriptor::<_, B, U, N, M>(right, operation, 0, callback_name)?;
-                    left_words
-                        .try_reserve_exact(expected.ok_or(())?.saturating_sub(left_words.len()))
-                        .map_err(|_| ())?;
-                    left_words.extend(right_words);
-                    for byte in neutral_bytes(neutral)? {
-                        append_word(&mut left_words, u64::from(byte));
-                    }
-                    if Some(left_words.len()) != expected {
-                        return Err(());
-                    }
-                    Ok(left_words)
-                })(),
-                _ => Err(()),
-            };
-            descriptor.ok()
+            build_combined_descriptor(
+                expected,
+                lengths,
+                neutral,
+                [
+                    build_descriptor::<A, U, N, M>(left, operation, 0, callback_name),
+                    build_descriptor::<B, U, N, M>(right, operation, 0, callback_name),
+                ],
+            )
         },
     )?;
-    let shape = broadcast_shape(left.extra_shape(), right.extra_shape());
+    let shape = broadcast_shape_dims(
+        left.extra_shape().dimensions(),
+        right.extra_shape().dimensions(),
+    );
     if !collective_valid(communicator, shape.is_ok()) {
         return Err(shape
             .err()
@@ -1938,48 +1991,16 @@ where
     if !collective_valid(communicator, valid) {
         return Err(CollectiveError::CollectivePreconditionFailed);
     }
-    let shape = shape.expect("broadcast shape validated");
-    let left_dims = left.extra_shape().dimensions();
-    let right_dims = right.extra_shape().dimensions();
-    let extra = extra_count(&shape).ok();
-    // No element is visited for an empty extra shape, so the stride products
-    // may overflow without affecting the reduction.
-    let prepared = if extra == Some(0) {
-        (Ok(Vec::new()), Ok(Vec::new()), Ok(Vec::new()))
-    } else {
-        (
-            strides_for_dims(left_dims),
-            strides_for_dims(right_dims),
-            strides_for_dims(&shape),
-        )
-    };
-    let preparation_error = prepared
-        .0
-        .as_ref()
-        .err()
-        .or_else(|| prepared.1.as_ref().err())
-        .or_else(|| prepared.2.as_ref().err())
-        .cloned();
-    if !collective_valid(
+    prepare_broadcast_plan(
         communicator,
-        prepared.0.is_ok() && prepared.1.is_ok() && prepared.2.is_ok(),
-    ) {
-        return Err(preparation_error.unwrap_or(CollectiveError::CollectivePreconditionFailed));
-    }
-    let count = extra.and_then(|extra| left.pencil().local_len().checked_mul(extra));
-    let global_count = extra.and_then(|extra| left.pencil().global_len().checked_mul(extra));
-    if !collective_valid(communicator, count.is_some() && global_count.is_some()) {
-        return Err(CollectiveError::CountOverflow);
-    }
-    Ok(MapPlan {
-        left_strides: prepared.0?,
-        right_strides: prepared.1?,
-        output_strides: prepared.2?,
-        spatial: left.pencil().local_len(),
-        count: count.ok_or(CollectiveError::CountOverflow)?,
-        global_count: global_count.ok_or(CollectiveError::CountOverflow)?,
-        shape,
-    })
+        left.pencil(),
+        [
+            left.extra_shape().dimensions(),
+            right.extra_shape().dimensions(),
+        ],
+        shape.expect("broadcast shape validated"),
+        false,
+    )
 }
 
 fn neutral_bytes<U: SupportedScalar>(value: U) -> Result<Vec<u8>, ()> {
@@ -1990,13 +2011,6 @@ fn neutral_bytes<U: SupportedScalar>(value: U) -> Result<Vec<u8>, ()> {
         return Err(());
     }
     Ok(bytes)
-}
-
-fn broadcast_shape(
-    left: &ExtraShape,
-    right: &ExtraShape,
-) -> Result<Option<Vec<usize>>, CollectiveError> {
-    broadcast_shape_dims(left.dimensions(), right.dimensions())
 }
 
 fn broadcast_shape_dims(
@@ -2025,111 +2039,36 @@ fn broadcast_shape_dims(
 fn extra_count(shape: &[usize]) -> Result<usize, CollectiveError> {
     checked_product(shape).map_err(|_| CollectiveError::CountOverflow)
 }
+
 fn for_each_pair<A, B, F, const N: usize, const M: usize>(
     left: &PencilArrayView<'_, A, N, M>,
     right: &PencilArrayView<'_, B, N, M>,
-    plan: &MapPlan,
+    plan: &MapPlan<2>,
     mut f: F,
 ) where
     F: FnMut(&A, &B),
 {
-    let ls = left.as_slice();
-    let rs = right.as_slice();
-    if plan.count == 0 {
+    if plan.spatial == 0 || plan.extra == 0 {
         return;
     }
-    let extra = plan.count / plan.spatial;
-    for linear in 0..extra {
-        let mut li = 0;
-        let mut ri = 0;
-        for axis in 0..plan.shape.len() {
-            let index = (linear / plan.output_strides[axis]) % plan.shape[axis];
-            if left.extra_shape().dimensions()[axis] != 1 {
-                li += index * plan.left_strides[axis];
-            }
-            if right.extra_shape().dimensions()[axis] != 1 {
-                ri += index * plan.right_strides[axis];
-            }
-        }
-        let lb = &ls[li * plan.spatial..(li + 1) * plan.spatial];
-        let rb = &rs[ri * plan.spatial..(ri + 1) * plan.spatial];
-        for (a, b) in lb.iter().zip(rb) {
+    let (ls, rs) = (left.as_slice(), right.as_slice());
+    let dims = [
+        left.extra_shape().dimensions(),
+        right.extra_shape().dimensions(),
+    ];
+    for linear in 0..plan.extra {
+        let [lb, rb] = broadcast_bases(plan, dims, linear);
+        for (a, b) in ls[lb..lb + plan.spatial]
+            .iter()
+            .zip(&rs[rb..rb + plan.spatial])
+        {
             f(a, b);
         }
     }
 }
 
-fn sum_layout<L, T, const N: usize, const M: usize>(
-    layout: &L,
-    operation: u64,
-) -> Result<T, CollectiveError>
-where
-    L: LocalArrayLayout<T, N, M>,
-    T: SupportedScalar,
-{
-    prepare_layout::<L, T, T, N, M>(layout, operation, 0, type_name::<()>())?;
-    let communicator = layout.pencil().topology().communicator();
-    let mut acc = <T::SumAcc as sealed::SumAccumulator<T>>::new();
-    for &value in layout.as_slice() {
-        sealed::SumAccumulator::push(&mut acc, value);
-    }
-    let (local, local_flags) = sealed::SumAccumulator::finish(acc);
-    let value = agree_sum_result(communicator, local)?;
-    T::collective_sum(communicator, value, local_flags)
-}
-
-fn extreme_layout<L, T, const N: usize, const M: usize>(
-    layout: &L,
-    operation: u64,
-    minimum: bool,
-) -> Result<Option<T>, CollectiveError>
-where
-    L: LocalArrayLayout<T, N, M>,
-    T: OrderedScalar,
-{
-    mapped_extreme_layout(layout, operation, minimum, type_name::<()>(), |value| {
-        *value
-    })
-}
-
-fn norm_layout<L, T, const N: usize, const M: usize>(
-    layout: &L,
-    operation: u64,
-) -> Result<T::Norm, CollectiveError>
-where
-    L: LocalArrayLayout<T, N, M>,
-    T: SupportedScalar,
-{
-    let global_count =
-        prepare_layout::<L, T, T::Norm, N, M>(layout, operation, 0, type_name::<()>())?;
-    Ok(norm_values(
-        layout.pencil().topology().communicator(),
-        layout.as_slice(),
-        global_count,
-    ))
-}
-
-fn truth_layout<L, T, const N: usize, const M: usize>(
-    layout: &L,
-    operation: u64,
-    any_operation: bool,
-) -> Result<bool, CollectiveError>
-where
-    L: LocalArrayLayout<T, N, M>,
-    T: TruthValue,
-{
-    by_truth_layout(
-        layout,
-        operation,
-        any_operation,
-        true,
-        type_name::<()>(),
-        |value| TruthValue::truth(*value),
-    )
-}
-
-fn by_truth_layout<L, T, F, const N: usize, const M: usize>(
-    layout: &L,
+fn by_truth_layout<T, F, const N: usize, const M: usize>(
+    view: &PencilArrayView<'_, T, N, M>,
     operation: u64,
     any_operation: bool,
     short_circuit: bool,
@@ -2137,29 +2076,26 @@ fn by_truth_layout<L, T, F, const N: usize, const M: usize>(
     mut predicate: F,
 ) -> Result<bool, CollectiveError>
 where
-    L: LocalArrayLayout<T, N, M>,
     F: FnMut(&T) -> bool,
 {
-    let _ = prepare_layout::<L, T, bool, N, M>(layout, operation, 0, callback_name)?;
+    let _ = prepare_layout::<T, bool, N, M>(view, operation, 0, callback_name)?;
     let local = if short_circuit {
         // The direct any/all forms stop at the first deciding element.
         if any_operation {
-            layout.as_slice().iter().any(&mut predicate)
+            view.as_slice().iter().any(&mut predicate)
         } else {
-            layout.as_slice().iter().all(&mut predicate)
+            view.as_slice().iter().all(&mut predicate)
         }
     } else if any_operation {
-        layout
-            .as_slice()
+        view.as_slice()
             .iter()
             .fold(false, |result, value| result | predicate(value))
     } else {
-        layout
-            .as_slice()
+        view.as_slice()
             .iter()
             .fold(true, |result, value| result & predicate(value))
     };
-    let communicator = layout.pencil().topology().communicator();
+    let communicator = view.pencil().topology().communicator();
     let local_word = i32::from(local);
     let mut result = 0i32;
     let operation = if any_operation {
@@ -2171,44 +2107,22 @@ where
     Ok(result != 0)
 }
 
-fn mapped_sum_layout<L, T, U, F, const N: usize, const M: usize>(
-    layout: &L,
-    operation: u64,
-    mut f: F,
-) -> Result<U, CollectiveError>
-where
-    L: LocalArrayLayout<T, N, M>,
-    U: SupportedScalar,
-    F: FnMut(&T) -> U,
-{
-    let _ = prepare_layout::<L, T, U, N, M>(layout, operation, 0, type_name::<F>())?;
-    let communicator = layout.pencil().topology().communicator();
-    let mut partials = U::prepare_collective_sum(communicator)?;
-    let mut acc = <U::SumAcc as sealed::SumAccumulator<U>>::new();
-    for value in layout.as_slice() {
-        sealed::SumAccumulator::push(&mut acc, f(value));
-    }
-    let (local, flags) = sealed::SumAccumulator::finish(acc);
-    finish_sum_prepared(communicator, local, flags, &mut partials)
-}
-
-fn mapped_extreme_layout<L, T, U, F, const N: usize, const M: usize>(
-    layout: &L,
+fn mapped_extreme_layout<T, U, F, const N: usize, const M: usize>(
+    view: &PencilArrayView<'_, T, N, M>,
     operation: u64,
     minimum: bool,
     callback_name: &str,
     mut f: F,
 ) -> Result<Option<U>, CollectiveError>
 where
-    L: LocalArrayLayout<T, N, M>,
     U: OrderedScalar,
     F: FnMut(&T) -> U,
 {
-    let global_count = prepare_layout::<L, T, U, N, M>(layout, operation, 0, callback_name)?;
-    let communicator = layout.pencil().topology().communicator();
+    let global_count = prepare_layout::<T, U, N, M>(view, operation, 0, callback_name)?;
+    let communicator = view.pencil().topology().communicator();
     let mut local = U::local_extreme(&[], minimum);
     let mut flags = [0_u32; 6];
-    for value in layout.as_slice() {
+    for value in view.as_slice() {
         let mapped = f(value);
         local = U::local_extreme(&[local, mapped], minimum);
         flags = merge_nonfinite_flags(flags, mapped.nonfinite_flags());
@@ -2241,26 +2155,6 @@ where
     } else {
         Some(result)
     }
-}
-
-fn mapped_norm_layout<L, T, U, F, const N: usize, const M: usize>(
-    layout: &L,
-    operation: u64,
-    mut f: F,
-) -> Result<U::Norm, CollectiveError>
-where
-    L: LocalArrayLayout<T, N, M>,
-    U: SupportedScalar,
-    F: FnMut(&T) -> U,
-{
-    let global_count =
-        prepare_layout::<L, T, U::Norm, N, M>(layout, operation, 0, type_name::<F>())?;
-    let communicator = layout.pencil().topology().communicator();
-    let mut state = NormState::default();
-    for value in layout.as_slice() {
-        state.push(f(value));
-    }
-    Ok(state.finish(communicator, global_count))
 }
 
 fn finish_sum_prepared<T, C: CommunicatorCollectives>(
@@ -2397,36 +2291,29 @@ where
     <T::Norm as NormOutput>::from_f64(global_max * global_scaled.sqrt())
 }
 
-fn prepare_layout<L, T, U, const N: usize, const M: usize>(
-    layout: &L,
+fn prepare_layout<T, U, const N: usize, const M: usize>(
+    view: &PencilArrayView<'_, T, N, M>,
     operation: u64,
     root_word: u64,
     callback_name: &str,
-) -> Result<usize, CollectiveError>
-where
-    L: LocalArrayLayout<T, N, M>,
-{
-    let communicator = layout.pencil().topology().communicator();
-    let lengths = [descriptor_len::<T, U, N, M>(
-        layout,
-        root_word,
-        callback_name,
-    )];
+) -> Result<usize, CollectiveError> {
+    let communicator = view.pencil().topology().communicator();
+    let lengths = [descriptor_len::<T, U, N, M>(view, callback_name)];
     agree_descriptor::<_, _, N, M>(
         communicator,
         operation,
         descriptor_total(lengths, Some(0)),
         |expected_len| {
             expected_len.and_then(|_| {
-                build_descriptor::<L, T, U, N, M>(layout, operation, root_word, callback_name).ok()
+                build_descriptor::<T, U, N, M>(view, operation, root_word, callback_name).ok()
             })
         },
     )?;
 
-    let global_count = layout
+    let global_count = view
         .extra_shape()
         .element_count()
-        .checked_mul(layout.pencil().global_len())
+        .checked_mul(view.pencil().global_len())
         .ok_or(CollectiveError::CountOverflow);
     agree_preflight(
         communicator,
@@ -2436,8 +2323,7 @@ where
 }
 
 fn descriptor_len<T, U, const N: usize, const M: usize>(
-    layout: &impl LocalArrayLayout<T, N, M>,
-    root_word: u64,
+    view: &PencilArrayView<'_, T, N, M>,
     callback_name: &str,
 ) -> Result<usize, ()> {
     let mut length = 0usize;
@@ -2449,27 +2335,23 @@ fn descriptor_len<T, U, const N: usize, const M: usize>(
     add(&mut length, N)?; // global spatial shape
     add(&mut length, M)?; // ordered decomposition
     add(&mut length, N)?; // memory permutation
-    add(&mut length, 1 + layout.extra_shape().dimensions().len())?;
+    add(&mut length, 1 + view.extra_shape().dimensions().len())?;
     add(&mut length, M)?; // process grid
     add(&mut length, 1)?; // root word
     add(&mut length, 4)?; // size/alignment for both Rust types
     add(&mut length, 1 + type_name::<T>().len())?;
     add(&mut length, 1 + type_name::<U>().len())?;
     add(&mut length, 1 + callback_name.len())?;
-    let _ = root_word;
     length.checked_mul(2).ok_or(())
 }
 
-fn build_descriptor<L, T, U, const N: usize, const M: usize>(
-    layout: &L,
+fn build_descriptor<T, U, const N: usize, const M: usize>(
+    view: &PencilArrayView<'_, T, N, M>,
     operation: u64,
     root_word: u64,
     callback_name: &str,
-) -> Result<Vec<u32>, ()>
-where
-    L: LocalArrayLayout<T, N, M>,
-{
-    let length = descriptor_len::<T, U, N, M>(layout, root_word, callback_name)?;
+) -> Result<Vec<u32>, ()> {
+    let length = descriptor_len::<T, U, N, M>(view, callback_name)?;
     let mut descriptor = Vec::new();
     descriptor.try_reserve_exact(length).map_err(|_| ())?;
     append_word(&mut descriptor, DESCRIPTOR_SCHEMA);
@@ -2477,14 +2359,14 @@ where
     append_word(&mut descriptor, operation);
     append_word(&mut descriptor, u64::try_from(N).map_err(|_| ())?);
     append_word(&mut descriptor, u64::try_from(M).map_err(|_| ())?);
-    append_usizes(&mut descriptor, layout.pencil().global_shape())?;
-    for axis in layout.pencil().decomposition() {
+    append_usizes(&mut descriptor, view.pencil().global_shape())?;
+    for axis in view.pencil().decomposition() {
         append_word(
             &mut descriptor,
             u64::try_from(axis.index()).map_err(|_| ())?,
         );
     }
-    for axis in layout.pencil().permutation().axes() {
+    for axis in view.pencil().permutation().axes() {
         append_word(
             &mut descriptor,
             u64::try_from(axis.index()).map_err(|_| ())?,
@@ -2492,10 +2374,10 @@ where
     }
     append_word(
         &mut descriptor,
-        u64::try_from(layout.extra_shape().dimensions().len()).map_err(|_| ())?,
+        u64::try_from(view.extra_shape().dimensions().len()).map_err(|_| ())?,
     );
-    append_usizes(&mut descriptor, layout.extra_shape().dimensions())?;
-    append_usizes(&mut descriptor, layout.pencil().topology().process_grid())?;
+    append_usizes(&mut descriptor, view.extra_shape().dimensions())?;
+    append_usizes(&mut descriptor, view.pencil().topology().process_grid())?;
     append_word(&mut descriptor, root_word);
     append_word(&mut descriptor, size_of::<T>() as u64);
     append_word(&mut descriptor, align_of::<T>() as u64);
@@ -2633,7 +2515,7 @@ where
 }
 
 macro_rules! impl_float_nonfinite_helpers {
-    ($ty:ty, $complex:ty, $sum_component:ident, $complex_flags:ident) => {
+    ($ty:ty, $sum_component:ident) => {
         fn $sum_component(value: $ty, nan: u32, positive: u32, negative: u32) -> $ty {
             match resolve_sum_nonfinite(nan, positive, negative) {
                 SumNonFiniteOutcome::UseReduced => value,
@@ -2642,22 +2524,11 @@ macro_rules! impl_float_nonfinite_helpers {
                 SumNonFiniteOutcome::Nan => <$ty>::NAN,
             }
         }
-
-        fn $complex_flags(value: $complex) -> [u32; 6] {
-            [
-                u32::from(value.re.is_nan()),
-                u32::from(value.re.is_infinite() && value.re.is_sign_positive()),
-                u32::from(value.re.is_infinite() && value.re.is_sign_negative()),
-                u32::from(value.im.is_nan()),
-                u32::from(value.im.is_infinite() && value.im.is_sign_positive()),
-                u32::from(value.im.is_infinite() && value.im.is_sign_negative()),
-            ]
-        }
     };
 }
 
-impl_float_nonfinite_helpers!(f32, Complex32, sum_component_f32, complex_flags_f32);
-impl_float_nonfinite_helpers!(f64, Complex64, sum_component_f64, complex_flags_f64);
+impl_float_nonfinite_helpers!(f32, sum_component_f32);
+impl_float_nonfinite_helpers!(f64, sum_component_f64);
 
 fn prepare_integer_collective_sum<T, C>(communicator: &C) -> Result<Vec<T>, CollectiveError>
 where
@@ -2729,8 +2600,7 @@ where
     let communicator = view.pencil().topology().communicator();
     let parsed_root = root.try_into().ok();
     let root_word = parsed_root.map_or(INVALID_WORD, |value| value as u64);
-    let global_count =
-        prepare_layout::<_, T, T, N, M>(view, OP_GATHER, root_word, type_name::<()>())?;
+    let global_count = prepare_layout::<T, T, N, M>(view, OP_GATHER, root_word, type_name::<()>())?;
     let size = view.pencil().topology().size();
     let root_rank = parsed_root.and_then(|value| i32::try_from(value).ok());
     let root_valid = root_rank.is_some_and(|rank| rank >= 0 && rank < communicator.size());
