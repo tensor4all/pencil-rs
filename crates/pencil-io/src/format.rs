@@ -96,55 +96,17 @@ pub(crate) struct ScalarShape {
     pub(crate) complex: bool,
 }
 
-/// The stable code/width table for the six supported scalar representations.
-///
-/// Every width comes from `scalar_code_kernel::scalar_width`, which
-/// `IoElement::WIDTH` also reads, so the code/width pair a writer stores is the
-/// pair the MPI catalog decoder and the HDF5 scalar selection accept.
 #[cfg(any(feature = "mpi", feature = "hdf5"))]
-pub(crate) const SCALARS: [ScalarShape; 6] = [
-    ScalarShape {
-        code: code::I32,
-        width: table_width(code::I32),
+pub(crate) const fn scalar_shape(code: u64) -> Option<ScalarShape> {
+    let Some(width) = crate::scalar_code_kernel::scalar_width(code) else {
+        return None;
+    };
+    Some(ScalarShape {
+        code,
+        width,
         #[cfg(feature = "hdf5")]
-        complex: false,
-    },
-    ScalarShape {
-        code: code::I64,
-        width: table_width(code::I64),
-        #[cfg(feature = "hdf5")]
-        complex: false,
-    },
-    ScalarShape {
-        code: code::F32,
-        width: table_width(code::F32),
-        #[cfg(feature = "hdf5")]
-        complex: false,
-    },
-    ScalarShape {
-        code: code::F64,
-        width: table_width(code::F64),
-        #[cfg(feature = "hdf5")]
-        complex: false,
-    },
-    ScalarShape {
-        code: code::COMPLEX_F32,
-        width: table_width(code::COMPLEX_F32),
-        #[cfg(feature = "hdf5")]
-        complex: true,
-    },
-    ScalarShape {
-        code: code::COMPLEX_F64,
-        width: table_width(code::COMPLEX_F64),
-        #[cfg(feature = "hdf5")]
-        complex: true,
-    },
-];
-
-/// The table row of one stable code, if the code is supported.
-#[cfg(any(feature = "mpi", feature = "hdf5"))]
-pub(crate) fn scalar_shape(code: u64) -> Option<&'static ScalarShape> {
-    SCALARS.iter().find(|shape| shape.code == code)
+        complex: matches!(code, code::COMPLEX_F32 | code::COMPLEX_F64),
+    })
 }
 
 /// The canonical width of one supported code.
@@ -299,6 +261,44 @@ pub(crate) fn native_axes<'a, T: Copy + 'a>(
             },
             None => unreachable!("native position is below the total rank of two slices"),
         }
+    })
+}
+
+#[cfg(feature = "mpi")]
+pub(crate) struct NativeSubarray<T> {
+    pub(crate) global: Vec<T>,
+    pub(crate) local: Vec<T>,
+    pub(crate) starts: Vec<T>,
+}
+
+#[cfg(feature = "mpi")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn native_subarray<T>(
+    cap: usize,
+    global: &[usize],
+    extra: &[usize],
+    local: &[usize],
+    ranges: &[std::ops::Range<usize>],
+    mut to_global: impl FnMut(usize) -> Result<T, IoError>,
+    mut to_local: impl FnMut(usize) -> Result<T, IoError>,
+    mut to_start: impl FnMut(usize) -> Result<T, IoError>,
+) -> Result<NativeSubarray<T>, IoError> {
+    let mut global_dims = try_vec_cap(cap)?;
+    let mut local_dims = try_vec_cap(cap)?;
+    let mut starts = try_vec_cap(cap)?;
+    for axis in native_axes(global, extra) {
+        global_dims.push(to_global(axis.extent)?);
+        let (local_ext, start) = match axis.spatial {
+            Some(spatial) => (local[spatial], ranges[spatial].start),
+            None => (axis.extent, 0),
+        };
+        local_dims.push(to_local(local_ext)?);
+        starts.push(to_start(start)?);
+    }
+    Ok(NativeSubarray {
+        global: global_dims,
+        local: local_dims,
+        starts,
     })
 }
 

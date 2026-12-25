@@ -1,11 +1,10 @@
 use crate::format::{IoElement, element_count, prepare_physical_decode, try_vec_cap};
 use crate::mpi_io::{
-    FileOpenMode, ReadPhases, agree_file_error_handler, agree_mpi_preparation, agree_phase,
-    build_layout, checked_local_byte_count, create_subarray_datatype, descriptor_agreement,
-    duplicate_comm, finish_resources, mpi_preparation_error, open_guarded, path_cstring,
-    post_cleanup_gate, read_payload, read_payload_error,
+    FileOpenMode, NativeFileScope, ReadPhases, agree_local, agree_prepared, build_layout,
+    checked_local_byte_count, descriptor_agreement, path_cstring, post_cleanup_gate,
+    protocol_size_limit, read_payload, read_payload_error,
 };
-use crate::mpi_protocol_kernel::{self, MpiProtocolKernelError};
+use crate::mpi_protocol_kernel;
 use crate::options::{InfoGuard, RawByteOrder, RawReadOptions, agree_options};
 use crate::{IoError, OP_READ_RAW_MPI, ffi};
 use pencil_array::PencilArrayViewMut;
@@ -76,111 +75,84 @@ fn read_raw_inner<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
             options.endian.effective() as u64,
         ],
     )?;
-    let preparation = (|| {
-        let local_bytes = checked_local_byte_count(view.len(), T::WIDTH)?;
-        let layout = build_layout(
-            global,
-            extra,
-            &view.local_spatial_shape(),
-            view.pencil().local_ranges(),
-            view.len(),
-            T::WIDTH,
-        )?;
-        let path = path_cstring(path.as_ref())?;
-        let what = match mpi_protocol_kernel::raw_payload_bounds(
-            element_count(global)?,
-            element_count(extra)?,
-            T::WIDTH,
-            options.offset,
-        ) {
-            Ok(bounds) => return Ok((path, layout, bounds.offset, bounds.end, local_bytes)),
-            Err(MpiProtocolKernelError::RawGlobalPayload) => "raw global payload",
-            Err(MpiProtocolKernelError::RawPayloadEnd) => "raw payload end",
-            Err(MpiProtocolKernelError::RawOffset) => "raw offset",
-            Err(_) => unreachable!("the raw payload bounds report only their three limits"),
-        };
-        Err(IoError::SizeLimit { what })
-    })();
-    if let Err(agreement) =
-        agree_mpi_preparation(comm, preparation.as_ref().err(), "raw preparation")
-    {
-        return Err(mpi_preparation_error(preparation.err(), agreement));
-    }
-    let (path, layout, offset, end, local_bytes) =
-        preparation.expect("raw preparation agreement established");
-    let info = InfoGuard::new(comm, &options.mpi)?;
-    let duplicate = duplicate_comm(comm)?;
-    let (file, duplicate) = open_guarded(
+    let (path, layout, offset, end, local_bytes) = agree_prepared(
         comm,
-        duplicate,
-        &path,
-        FileOpenMode::Read,
-        Some(info.raw),
-        None,
+        (|| {
+            let local_bytes = checked_local_byte_count(view.len(), T::WIDTH)?;
+            let layout = build_layout(
+                global,
+                extra,
+                &view.local_spatial_shape(),
+                view.pencil().local_ranges(),
+                view.len(),
+                T::WIDTH,
+            )?;
+            let path = path_cstring(path.as_ref())?;
+            let bounds = mpi_protocol_kernel::raw_payload_bounds(
+                element_count(global)?,
+                element_count(extra)?,
+                T::WIDTH,
+                options.offset,
+            )
+            .map_err(protocol_size_limit)?;
+            Ok((path, layout, bounds.offset, bounds.end, local_bytes))
+        })(),
+        "raw preparation",
     )?;
-    let mut datatype = None;
-    let result = (|| {
-        agree_file_error_handler(comm, file.raw, "raw file handler", |code| {
-            Some(IoError::Mpi {
-                operation: "MPI_File_set_errhandler",
-                code,
-            })
-        })?;
-        let allocation = (|| {
-            let size = ffi::file_get_size(file.raw).map_err(|code| IoError::Mpi {
-                operation: "MPI_File_get_size",
-                code,
-            })?;
-            if !mpi_protocol_kernel::raw_file_size_sufficient(size, end) {
-                return Err(IoError::InvalidFile {
-                    reason: "truncated raw payload",
-                });
-            }
-            try_vec_cap(local_bytes)
-        })();
-        if let Err(e) = agree_phase(comm, allocation.is_ok(), "raw file size") {
-            return Err(allocation.err().unwrap_or(e));
-        }
-        let mut staging = allocation.expect("raw file-size agreement established");
-        staging.resize(local_bytes, 0);
-        let (native, filetype) =
-            create_subarray_datatype(comm, &layout, || IoError::CollectivePrecondition {
+    let info = InfoGuard::new(comm, &options.mpi)?;
+    let info_raw = info.raw;
+    let result = NativeFileScope::open_raw(comm, &path, FileOpenMode::Read, Some(info_raw), None)?
+        .run_with_handler(Some(info), "raw file handler", true, |scope| {
+            let mut staging = agree_local(
+                comm,
+                (|| {
+                    let size = ffi::file_get_size(scope.file()).map_err(|code| IoError::Mpi {
+                        operation: "MPI_File_get_size",
+                        code,
+                    })?;
+                    if !mpi_protocol_kernel::raw_file_size_sufficient(size, end) {
+                        return Err(IoError::InvalidFile {
+                            reason: "truncated raw payload",
+                        });
+                    }
+                    try_vec_cap(local_bytes)
+                })(),
+                "raw file size",
+            )?;
+            staging.resize(local_bytes, 0);
+            let filetype = scope.subarray(&layout, || IoError::CollectivePrecondition {
                 phase: "raw datatype",
             })?;
-        datatype = native;
-        if let Err(error) = read_payload(
-            comm,
-            file.raw,
-            info.raw,
-            options.mpi.mode,
-            offset,
-            filetype,
-            &mut staging,
-            ReadPhases {
-                view: "raw file view",
-                payload: "raw payload read",
-            },
-        ) {
-            return Err(read_payload_error(error));
-        }
-        // Existing v1 decoding is little endian, not native endian. Reverse each
-        // real component independently; never reverse a whole complex number.
-        if options.endian.effective() == RawByteOrder::Big {
-            let Ok(width) = mpi_protocol_kernel::raw_component_width(T::CODE, T::WIDTH) else {
-                unreachable!("every scalar width is positive and a complex width is even")
-            };
-            let Ok(()) = mpi_protocol_kernel::swap_component_endianness(&mut staging, width) else {
-                unreachable!("the staging length is a multiple of the scalar width")
-            };
-        }
-        let plan_result = prepare_physical_decode(&view, &staging);
-        if let Err(e) = agree_phase(comm, plan_result.is_ok(), "raw physical values") {
-            return Err(plan_result.err().unwrap_or(e));
-        }
-        plan_result.map(|plan| (plan, staging))
-    })();
-    finish_resources(comm, duplicate, file, datatype);
-    drop(info);
+            read_payload(
+                comm,
+                scope.file(),
+                info_raw,
+                options.mpi.mode,
+                offset,
+                filetype,
+                &mut staging,
+                ReadPhases {
+                    view: "raw file view",
+                    payload: "raw payload read",
+                },
+            )
+            .map_err(read_payload_error)?;
+            if options.endian.effective() == RawByteOrder::Big {
+                let Ok(width) = mpi_protocol_kernel::raw_component_width(T::CODE, T::WIDTH) else {
+                    unreachable!("every scalar width is positive and a complex width is even")
+                };
+                let Ok(()) = mpi_protocol_kernel::swap_component_endianness(&mut staging, width)
+                else {
+                    unreachable!("the staging length is a multiple of the scalar width")
+                };
+            }
+            let plan = agree_local(
+                comm,
+                prepare_physical_decode(&view, &staging),
+                "raw physical values",
+            )?;
+            Ok((plan, staging))
+        });
     post_cleanup_gate(
         comm,
         inject_cleanup_failure,

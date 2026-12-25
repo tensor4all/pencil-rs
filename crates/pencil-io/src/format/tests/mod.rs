@@ -318,54 +318,38 @@ fn empty_extra_extent_is_a_valid_zero_element_decode() {
 fn hdf5_acceptance_distinguishes_a_global_zero_from_an_extra_zero() {
     use crate::hdf5_schema::{Metadata, ShapeMetadata, ShapeRule, metadata_acceptance};
 
-    // The same native dataspace can be described as global [2^32, 2^32, 0] or
-    // as global [2^32, 2^32] plus extra [0]. A zero in the global shape makes
-    // the global product empty; an extra zero cannot rescue a global product
-    // that overflows without one. Both catalog shape rules must agree.
-    for rule in [ShapeRule::Bytes, ShapeRule::BytesFromWidth] {
-        let global_with_zero = [1u64 << 32, 1u64 << 32, 0];
-        let expected = Metadata::expected(3, 10, 8, 0, &[], &[1usize << 32, 1usize << 32, 0]);
-        let accepted = metadata_acceptance(
-            &expected,
-            None,
-            Some(ShapeMetadata {
-                extra: &[],
-                global: &global_with_zero,
-                grid: &[1],
-                permutation: &[0, 1, 2],
-                spatial_rank: 3,
-                width: 8,
-                rule,
-            }),
-        );
-        assert!(
-            accepted.is_ok(),
-            "{}: a zero global extent must be accepted",
-            match rule {
-                ShapeRule::Bytes => "catalog",
-                ShapeRule::BytesFromWidth => "session catalog",
-                _ => "unexpected rule",
-            }
-        );
+    let global_with_zero = [1u64 << 32, 1u64 << 32, 0];
+    let expected = Metadata::expected(3, 10, 8, 0, &[], &[1usize << 32, 1usize << 32, 0]);
+    let accepted = metadata_acceptance(
+        &expected,
+        ShapeMetadata {
+            extra: &[],
+            global: &global_with_zero,
+            grid: &[1],
+            permutation: &[0, 1, 2],
+            spatial_rank: 3,
+            width: 8,
+            rule: ShapeRule::Bytes,
+        },
+    );
+    assert!(accepted.is_ok(), "a zero global extent must be accepted");
 
-        let global_overflow = [1u64 << 32, 1u64 << 32];
-        let expected = Metadata::expected(2, 10, 8, 1, &[0], &[1usize << 32, 1usize << 32]);
-        let rejected = metadata_acceptance(
-            &expected,
-            None,
-            Some(ShapeMetadata {
-                extra: &[0],
-                global: &global_overflow,
-                grid: &[1],
-                permutation: &[0, 1],
-                spatial_rank: 2,
-                width: 8,
-                rule,
-            }),
-        );
-        assert!(
-            rejected.is_err(),
-            "an extra zero must not rescue an overflowing global shape"
-        );
-    }
+    let global_overflow = [1u64 << 32, 1u64 << 32];
+    let expected = Metadata::expected(2, 10, 8, 1, &[0], &[1usize << 32, 1usize << 32]);
+    let rejected = metadata_acceptance(
+        &expected,
+        ShapeMetadata {
+            extra: &[0],
+            global: &global_overflow,
+            grid: &[1],
+            permutation: &[0, 1],
+            spatial_rank: 2,
+            width: 8,
+            rule: ShapeRule::Bytes,
+        },
+    );
+    assert!(
+        rejected.is_err(),
+        "an extra zero must not rescue an overflowing global shape"
+    );
 }

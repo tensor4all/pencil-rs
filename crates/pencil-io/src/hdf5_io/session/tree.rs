@@ -31,13 +31,12 @@ impl Hdf5FileSession<'_> {
         bytes: &mut usize,
         out: &mut Vec<DatasetInfo>,
     ) -> Result<(), Hdf5SessionError> {
-        let count = native::group_link_count(group);
-        agree_phase(self.comm, count.is_ok(), "session catalog link count")?;
-        let count = count.map_err(|c| hdf5_error("H5Gget_info", c))?;
-        agree_session_descriptor(self.comm, &count.to_le_bytes())?;
-        agree_phase(
+        let count = read_group_link_count(
             self.comm,
-            count <= (MAX_OBJECTS - seen.len()) as u64,
+            group,
+            "session catalog link count",
+            agree_session_descriptor,
+            |count| count <= (MAX_OBJECTS - seen.len()) as u64,
             "session catalog object bound",
         )?;
         for index in 0..count {
@@ -66,11 +65,15 @@ impl Hdf5FileSession<'_> {
                 "session catalog aggregate bound",
             )?;
             let name = CString::new(component).expect("validated component");
-            let is_group =
-                native::link_is_hard_and_type(group, &name, native::LinkObjectType::Group);
-            agree_phase(self.comm, is_group.is_ok(), "session catalog group kind")?;
-            let is_group = is_group.map_err(|c| hdf5_error("session object kind", c))?;
-            agree_session_descriptor(self.comm, &[u8::from(is_group)])?;
+            let is_group = agreed_link_kind(
+                self.comm,
+                group,
+                &name,
+                native::LinkObjectType::Group,
+                "session catalog group kind",
+                "session object kind",
+                agree_session_descriptor,
+            )?;
             if !is_group {
                 check_kind(self.comm, group, &name, native::LinkObjectType::Dataset)?;
             }
@@ -99,12 +102,13 @@ impl Hdf5FileSession<'_> {
                     dataset: Some(dataset),
                     ..Hdf5Resources::default()
                 };
-                let result = leaf(
+                let result = read_leaf_metadata(
                     self.comm,
                     self.duplicate.expect("open"),
                     dataset,
-                    path,
                     &mut resources,
+                    LeafName::Path(path),
+                    LeafCatalogKind::Session,
                 );
                 crate::hdf5_io::close_hdf5_resources(self.comm, &mut resources);
                 let info = result?;
@@ -136,29 +140,4 @@ fn identity(
         "session object identity",
         "session hard object identity",
     )?)
-}
-fn leaf(
-    comm: &CartesianCommunicator,
-    duplicate: ffi::MPI_Comm,
-    dataset: native::Hid,
-    path: String,
-    resources: &mut Hdf5Resources,
-) -> Result<DatasetInfo, Hdf5SessionError> {
-    read_leaf_metadata(
-        comm,
-        duplicate,
-        dataset,
-        resources,
-        LeafName::Path(path),
-        LeafCatalogKind::Session,
-    )
-    .map_err(|error| match error {
-        crate::catalog::CatalogError::Io(error) => Hdf5SessionError::Io(error),
-        crate::catalog::CatalogError::Malformed(reason) => {
-            Hdf5SessionError::Io(IoError::InvalidFile { reason })
-        }
-        crate::catalog::CatalogError::InvalidTail => Hdf5SessionError::Io(IoError::InvalidFile {
-            reason: "invalid catalog tail",
-        }),
-    })
 }

@@ -47,18 +47,15 @@ impl ScalarType {
         Self::ComplexF64,
     ];
 
-    /// The shared code/width table row of this scalar type; code and width are
-    /// never restated here.
-    fn shape(self) -> &'static crate::format::ScalarShape {
-        crate::format::scalar_shape(self as u64).expect("ScalarType covers the shared table")
-    }
     /// Return the stable catalog code for this scalar type.
     pub fn code(self) -> u64 {
         self as u64
     }
     /// Return the number of bytes occupied by one scalar value.
     pub fn width(self) -> usize {
-        self.shape().width
+        crate::format::scalar_shape(self as u64)
+            .expect("ScalarType covers the shared table")
+            .width
     }
     /// Parses one on-disk code/width pair, or `None` when this version reads
     /// neither the code nor that width of it.
@@ -228,6 +225,23 @@ fn catalog_header_defect(defect: V1HeaderDefect) -> CatalogError {
         }),
     }
 }
+fn with_catalog_file<P: AsRef<Path>>(
+    p: P,
+    c: &CartesianCommunicator,
+    op: u64,
+    body: impl FnOnce(ffi::MPI_File) -> Result<Vec<DatasetInfo>, CatalogError>,
+) -> Result<Vec<DatasetInfo>, CatalogError> {
+    catalog_header(c, op)?;
+    let (d, f) = open(c, p)?;
+    let r = body(f.raw);
+    let agreement = agree(c, r.is_ok(), "catalog result validation");
+    finish_resources(c, d, f, None);
+    if r.is_ok() {
+        agreement?;
+    }
+    r
+}
+
 /// Read a strict metadata-only catalog from a native MPI v1 dataset collectively.
 ///
 /// All ranks in `c` must call this function with the same path. The returned
@@ -238,10 +252,8 @@ pub fn read_mpi_catalog<P: AsRef<Path>>(
     p: P,
     c: &CartesianCommunicator,
 ) -> Result<Vec<DatasetInfo>, CatalogError> {
-    catalog_header(c, MPI_CATALOG_OP)?;
-    let (d, f) = open(c, p)?;
-    let r = (|| {
-        let native_size = ffi::file_get_size(f.raw);
+    with_catalog_file(p, c, MPI_CATALOG_OP, |raw| {
+        let native_size = ffi::file_get_size(raw);
         agree(c, native_size.is_ok(), "MPI_File_get_size")?;
         let size = usize::try_from(native_size.map_err(|x| IoError::Mpi {
             operation: "MPI_File_get_size",
@@ -252,23 +264,16 @@ pub fn read_mpi_catalog<P: AsRef<Path>>(
         if size < HEADER_PREFIX_BYTES {
             return Err(CatalogError::Malformed("header"));
         }
-        let pre: [u8; HEADER_PREFIX_BYTES] = read_at(c, f.raw, 0, HEADER_PREFIX_BYTES)?
+        let pre: [u8; HEADER_PREFIX_BYTES] = read_at(c, raw, 0, HEADER_PREFIX_BYTES)?
             .try_into()
             .expect("catalog reads the complete v1 prefix");
         let file_size = u64::try_from(size).map_err(|_| CatalogError::Malformed("size"))?;
-        // The file bound is decided before the type descriptor and the payload
-        // offset, so a truncated header keeps the bounds defect.
         let hl = v1_header_len(&pre, file_size).map_err(catalog_header_defect)?;
-        let h = read_at(c, f.raw, 0, hl)?;
-        let metadata = decode_v1_catalog(&h, file_size).map_err(catalog_header_defect)?;
-        Ok(vec![metadata])
-    })();
-    let agreement = agree(c, r.is_ok(), "catalog result validation");
-    finish_resources(c, d, f, None);
-    if r.is_ok() {
-        agreement?;
-    }
-    r
+        let h = read_at(c, raw, 0, hl)?;
+        decode_v1_catalog(&h, file_size)
+            .map(|metadata| vec![metadata])
+            .map_err(catalog_header_defect)
+    })
 }
 
 #[cfg(feature = "parallel-hdf5")]
@@ -305,28 +310,17 @@ pub fn read_mpi_named_catalog<P: AsRef<Path>>(
     p: P,
     c: &CartesianCommunicator,
 ) -> Result<Vec<DatasetInfo>, CatalogError> {
-    catalog_header(c, NAMED_CATALOG_OP)?;
-    let (d, f) = open(c, p)?;
-    let r = (|| {
-        let (records, tail, size) = scan_file_bounded(c, f.raw, 65_536).map_err(|e| match e {
-            crate::NamedIoError::InvalidTail => CatalogError::InvalidTail,
+    with_catalog_file(p, c, NAMED_CATALOG_OP, |raw| {
+        let (records, tail, size) = scan_file_bounded(c, raw, 65_536).map_err(|e| match e {
             crate::NamedIoError::Io(e) => CatalogError::Io(e),
             _ => CatalogError::InvalidTail,
         })?;
         if tail != size || records.is_empty() {
-            // The path catalog rejects an empty container; the retained session
-            // catalog returns an empty Vec for the same file.
             return Err(CatalogError::InvalidTail);
         }
         records
             .into_iter()
             .map(|r| r.dataset_info().ok_or(CatalogError::InvalidTail))
             .collect()
-    })();
-    let agreement = agree(c, r.is_ok(), "catalog result validation");
-    finish_resources(c, d, f, None);
-    if r.is_ok() {
-        agreement?;
-    }
-    r
+    })
 }

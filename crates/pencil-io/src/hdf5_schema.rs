@@ -12,7 +12,7 @@ use hdf5_metno_sys::{
 };
 
 use crate::schema_kernel::{CommitStateKernel, commit_state};
-use crate::{FORMAT_VERSION, INCOMPLETE_MARKER, MAX_PROTOCOL_RANK};
+use crate::{FORMAT_VERSION, INCOMPLETE_MARKER, IoError, MAX_PROTOCOL_RANK};
 
 pub(crate) const ATTR_VERSION: &CStr = c"pencil_io_version";
 pub(crate) const ATTR_COMMIT: &CStr = c"pencil_io_commit";
@@ -169,6 +169,22 @@ impl<'a> Metadata<'a> {
             Slot::Shape(expected) => crate::schema_kernel::same_extents(read, expected),
         }
     }
+
+    pub(crate) fn matches_scalar(&self, attribute: Attribute, value: u64) -> bool {
+        self.matches(attribute, &[value])
+    }
+
+    pub(crate) fn check_retired_scalar(
+        &self,
+        version: &[u64],
+        type_code: u64,
+    ) -> Result<bool, IoError> {
+        let version_ok = self.matches(Attribute::Version, version);
+        if version_ok && crate::format::is_retired_scalar_code(type_code) {
+            return Err(IoError::UnsupportedScalar { code: type_code });
+        }
+        Ok(version_ok)
+    }
 }
 
 pub(crate) struct ScalarSpec {
@@ -180,8 +196,6 @@ pub(crate) struct ScalarSpec {
 /// Maps a sealed `IoElement` type code to its canonical HDF5 scalar.
 pub(crate) fn scalar_spec(code: u64) -> Option<ScalarSpec> {
     use hdf5_metno::globals::*;
-    // The code/width pair comes from the shared table; this maps its row to
-    // the native element type that stores those bytes.
     let shape = crate::format::scalar_shape(code)?;
     let base = match shape.code {
         5 => *H5T_STD_I32LE,
@@ -306,6 +320,28 @@ pub(crate) fn space_shape(space: hid_t) -> Result<Vec<hsize_t>, (&'static str, i
     })
 }
 
+pub(crate) fn attribute_length<D: Copy>(
+    shape: &[D],
+    is_scalar: impl FnOnce() -> bool,
+    expected_len: Option<usize>,
+    max_len: usize,
+    to_len: impl FnOnce(D) -> Result<usize, IoError>,
+) -> Result<usize, IoError> {
+    let mismatch = || IoError::MetadataMismatch {
+        field: "HDF5 attribute type or shape",
+    };
+    let len = match shape {
+        [] if is_scalar() => 1,
+        [dim] => to_len(*dim)?,
+        _ => return Err(mismatch()),
+    };
+    if len <= max_len && expected_len.is_none_or(|expected| expected == len) {
+        Ok(len)
+    } else {
+        Err(mismatch())
+    }
+}
+
 /// Writer provenance: a bounded positive grid and an axis permutation.
 pub(crate) fn valid_writer_provenance(
     grid: &[u64],
@@ -316,21 +352,13 @@ pub(crate) fn valid_writer_provenance(
         && crate::format_kernel::is_permutation(permutation, spatial_rank)
 }
 
-/// Which extra shape/overflow rule a reader applies to stored metadata.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(feature = "parallel-hdf5"), allow(dead_code))]
 pub(crate) enum ShapeRule {
-    /// Compare the stored shape with the caller's expected shape (serial read).
-    Expected,
-    /// Require a nonempty global shape whose product fits (parallel read).
-    Global,
-    /// Require the combined shape product and width to fit (catalog).
+    Elements,
     Bytes,
-    /// Require the width-first combined product to fit (session catalog).
-    BytesFromWidth,
 }
 
-/// Stored shape and provenance values already read from a dataset.
 pub(crate) struct ShapeMetadata<'a> {
     pub(crate) extra: &'a [u64],
     pub(crate) global: &'a [u64],
@@ -341,63 +369,40 @@ pub(crate) struct ShapeMetadata<'a> {
     pub(crate) rule: ShapeRule,
 }
 
-/// Why shared metadata acceptance rejected a dataset.
-pub(crate) enum MetadataIssue {
-    /// The commit marker records an unfinished write.
-    Incomplete,
-    /// The commit marker is not a recognized value.
-    InvalidCommit,
-    /// The stored shape or writer provenance is invalid.
-    Shape,
+pub(crate) fn accept_commit(commit: u64) -> Result<(), IoError> {
+    match commit_state(commit) {
+        CommitStateKernel::Complete => Ok(()),
+        CommitStateKernel::Incomplete => Err(IoError::IncompleteFile),
+        CommitStateKernel::Invalid => Err(IoError::InvalidFile {
+            reason: "HDF5 commit marker",
+        }),
+    }
 }
 
-/// The one acceptance rule for commit, shape and writer provenance metadata.
-/// Readers pass only the group they have read so far, preserving their own
-/// attribute read and error order.
 pub(crate) fn metadata_acceptance(
     expected: &Metadata<'_>,
-    commit: Option<u64>,
-    shape: Option<ShapeMetadata<'_>>,
-) -> Result<(), MetadataIssue> {
-    if let Some(value) = commit {
-        match commit_state(value) {
-            CommitStateKernel::Complete => {}
-            CommitStateKernel::Incomplete => return Err(MetadataIssue::Incomplete),
-            CommitStateKernel::Invalid => return Err(MetadataIssue::InvalidCommit),
-        }
-    }
-    let Some(shape) = shape else {
-        return Ok(());
-    };
-    // Multiplication is commutative, so the catalog (`Bytes`) and session
-    // (`BytesFromWidth`) orderings have the same result once zero extents are
-    // handled together: one zero factor makes the element count zero, and no
-    // later factor can overflow. Only a nonzero product may be rejected.
-    let width = match shape.rule {
-        ShapeRule::Bytes | ShapeRule::BytesFromWidth => Some(shape.width),
-        ShapeRule::Expected | ShapeRule::Global => None,
-    };
-    // A zero extent makes the element count zero, so an empty payload is legal
-    // even when an earlier partial product would overflow.
+    shape: ShapeMetadata<'_>,
+) -> Result<(), IoError> {
+    let width = matches!(shape.rule, ShapeRule::Bytes).then_some(shape.width);
     let bytes_ok = width == Some(0)
         || crate::format_kernel::element_count_u64_two(shape.global, shape.extra)
-            .and_then(|elements| width.map_or(Some(elements), |width| elements.checked_mul(width)))
+            .and_then(|elements| width.map_or(Some(elements), |w| elements.checked_mul(w)))
             .is_some();
-    let rule_ok = crate::format_kernel::valid_shape(shape.global)
-        && match shape.rule {
-            ShapeRule::Bytes => crate::schema_kernel::combined_rank_in_range(
-                shape.global.len() as u64,
-                shape.extra.len() as u64,
-            ),
-            ShapeRule::Expected | ShapeRule::Global | ShapeRule::BytesFromWidth => true,
-        };
+    let rank_ok = !matches!(shape.rule, ShapeRule::Bytes)
+        || crate::schema_kernel::combined_rank_in_range(
+            shape.global.len() as u64,
+            shape.extra.len() as u64,
+        );
     if !bytes_ok
-        || !rule_ok
+        || !rank_ok
+        || !crate::format_kernel::valid_shape(shape.global)
         || !expected.matches(Attribute::GlobalShape, shape.global)
         || !expected.matches(Attribute::ExtraShape, shape.extra)
         || !valid_writer_provenance(shape.grid, shape.permutation, shape.spatial_rank)
     {
-        return Err(MetadataIssue::Shape);
+        return Err(IoError::MetadataMismatch {
+            field: "shape or writer provenance",
+        });
     }
     Ok(())
 }

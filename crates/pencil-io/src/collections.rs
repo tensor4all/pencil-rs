@@ -1,9 +1,8 @@
 use crate::format::{ReadTarget, try_vec_cap};
 use crate::mpi_io::{
-    MPI_LOCAL_BYTE_LIMIT_WHAT, agree_mpi_preparation, agree_phase, build_layout,
-    checked_local_byte_count, descriptor_agreement, mpi_preparation_error,
+    MPI_LOCAL_BYTE_LIMIT_WHAT, agree_local, agree_prepared, build_layout, checked_local_byte_count,
+    descriptor_agreement,
 };
-#[cfg(feature = "parallel-hdf5")]
 use crate::named_mpi::agree_name;
 use crate::options::MpiIoOptions;
 use crate::{FORMAT_VERSION, IO_NAMESPACE, IoElement, IoError, NamedIoError};
@@ -79,10 +78,7 @@ fn header(
     Ok(())
 }
 
-// The public wrappers name their operation explicitly, so the check never
-// classifies an opcode: adding a named or read operation cannot silently miss
-// its limit.
-use crate::mpi_protocol_kernel::{GlobalPayloadKind as PayloadKind, MpiProtocolKernelError};
+use crate::mpi_protocol_kernel::GlobalPayloadKind as PayloadKind;
 
 /// Checks the wire-order global element prefix and the writer-representation
 /// global payload bytes of one collection payload.
@@ -103,22 +99,14 @@ fn check_mpi_global_payload(
     width: usize,
     word_max: u64,
 ) -> Result<(), IoError> {
-    match crate::mpi_protocol_kernel::check_mpi_global_payload(
+    crate::mpi_protocol_kernel::check_mpi_global_payload(
         kind,
         global,
         combined_extra,
         width,
         word_max,
-    ) {
-        Ok(()) => Ok(()),
-        Err(MpiProtocolKernelError::GlobalElementLimit) => Err(IoError::SizeLimit {
-            what: "global element count",
-        }),
-        Err(MpiProtocolKernelError::GlobalPayloadLimit) => Err(IoError::SizeLimit {
-            what: "global payload bytes",
-        }),
-        Err(_) => unreachable!("the global payload check reports only its two limits"),
-    }
+    )
+    .map_err(crate::mpi_io::protocol_size_limit)
 }
 
 fn prepare_metadata<'a, T: IoElement + 'a, const N: usize, const M: usize>(
@@ -196,27 +184,35 @@ fn prepare_metadata<'a, T: IoElement + 'a, const N: usize, const M: usize>(
         }
         Ok::<_, IoError>(dims)
     })();
-    let agreement = if preflight.is_some() {
-        agree_mpi_preparation(
-            comm,
-            dims.as_ref().err(),
-            "collection descriptor allocation",
-        )
+    let dims = if preflight.is_some() {
+        agree_prepared(comm, dims, "collection descriptor allocation")
     } else {
-        agree_phase(comm, dims.is_ok(), "collection descriptor allocation")
-    };
-    if let Err(agreement) = agreement {
-        let error = if preflight.is_some() {
-            mpi_preparation_error(dims.err(), agreement)
-        } else {
-            dims.err().unwrap_or(agreement)
-        };
-        return Err(error.into());
-    }
-    let dims = dims?;
+        agree_local(comm, dims, "collection descriptor allocation")
+    }?;
     descriptor_agreement(comm, path, operation, first, &dims, T::CODE, T::WIDTH)?;
     crate::options::agree_decomposition(first)?;
     Ok(dims)
+}
+
+fn stage_collection<T>(
+    comm: &CartesianCommunicator,
+    member_len: usize,
+    count: usize,
+    width: usize,
+    alloc: impl FnOnce(usize, usize) -> Result<T, IoError>,
+) -> Result<T, CollectionIoError> {
+    #[cfg(test)]
+    STAGING_CALLS.with(|calls| calls.set(calls.get() + 1));
+    let staged = (|| {
+        let len = member_len.checked_mul(count).ok_or(IoError::SizeLimit {
+            what: "collection storage",
+        })?;
+        let bytes = len.checked_mul(width).ok_or(IoError::SizeLimit {
+            what: "collection storage",
+        })?;
+        alloc(len, bytes)
+    })();
+    Ok(agree_local(comm, staged, "collection staging allocation")?)
 }
 
 fn prepare<T: IoElement, const N: usize, const M: usize>(
@@ -237,23 +233,11 @@ fn prepare<T: IoElement, const N: usize, const M: usize>(
             .iter()
             .map(|v| (v.pencil(), v.extra_shape(), v.as_slice())),
     )?;
-    #[cfg(test)]
-    STAGING_CALLS.with(|calls| calls.set(calls.get() + 1));
-    let staged = (|| {
-        let len = first
-            .len()
-            .checked_mul(views.len())
-            .ok_or(IoError::SizeLimit {
-                what: "collection storage",
-            })?;
-        let bytes = len.checked_mul(T::WIDTH).ok_or(IoError::SizeLimit {
-            what: "collection storage",
-        })?;
+    stage_collection(comm, first.len(), views.len(), T::WIDTH, |len, bytes| {
         let mut storage = Vec::new();
         storage
             .try_reserve_exact(len)
             .map_err(|_| IoError::AllocationFailed { requested: bytes })?;
-        // The index is used only by the per-member allocation fault check.
         #[cfg_attr(not(test), allow(clippy::unused_enumerate_index))]
         for (_index, view) in views.iter().enumerate() {
             #[cfg(test)]
@@ -273,11 +257,7 @@ fn prepare<T: IoElement, const N: usize, const M: usize>(
         .map_err(|_| IoError::InvalidInput("collection pencil"))?;
         PencilArray::from_vec(pencil, extra, storage)
             .map_err(|_| IoError::InvalidInput("collection storage"))
-    })();
-    if let Err(e) = agree_phase(comm, staged.is_ok(), "collection staging allocation") {
-        return Err(staged.err().unwrap_or(e).into());
-    }
-    Ok(staged?)
+    })
 }
 
 /// Prepares collection read metadata and reserves one combined byte-staging
@@ -299,35 +279,66 @@ fn prepare_read<'a, 'b, T: IoElement, const N: usize, const M: usize>(
             .iter()
             .map(|v| (v.pencil(), v.extra_shape(), v.as_slice())),
     )?;
-    let first = views.first().expect("nonempty collection");
-    #[cfg(test)]
-    STAGING_CALLS.with(|calls| calls.set(calls.get() + 1));
-    let staged = (|| {
-        let len = first
-            .len()
-            .checked_mul(views.len())
-            .ok_or(IoError::SizeLimit {
-                what: "collection storage",
-            })?;
-        let bytes = len.checked_mul(T::WIDTH).ok_or(IoError::SizeLimit {
-            what: "collection storage",
-        })?;
+    let first_len = views.first().expect("nonempty collection").len();
+    let (len, staging) = stage_collection(comm, first_len, views.len(), T::WIDTH, |len, bytes| {
         #[cfg(test)]
-        if STAGING_ALLOCATION_FAILURE.with(std::cell::Cell::get) {
+        if STAGING_ALLOCATION_FAILURE.with(std::cell::Cell::get)
+            || STAGING_FAILURE.with(|failure| failure.get().is_some())
+        {
             return Err(IoError::AllocationFailed { requested: bytes });
         }
-        #[cfg(test)]
-        if STAGING_FAILURE.with(|failure| failure.get().is_some()) {
-            return Err(IoError::AllocationFailed { requested: bytes });
-        }
-        let staging = try_vec_cap(bytes)?;
-        Ok::<_, IoError>((len, staging))
-    })();
-    if let Err(e) = agree_phase(comm, staged.is_ok(), "collection staging allocation") {
-        return Err(staged.err().unwrap_or(e).into());
-    }
-    let (len, staging) = staged?;
+        Ok((len, try_vec_cap(bytes)?))
+    })?;
     Ok(ReadTarget::collection(views, dims, len, staging))
+}
+
+macro_rules! collection_wrapper {
+    ($(#[$meta:meta])* write $fn_name:ident $(, $opt:ident : $opt_ty:ty)? => $call:ident($($arg:expr),+)) => {
+        $(#[$meta])*
+        pub fn $fn_name<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
+            path: P,
+            comm: &CartesianCommunicator,
+            views: &[PencilArrayView<'_, T, N, M>],
+            $($opt: $opt_ty,)?
+        ) -> Result<(), CollectionIoError> {
+            $call(path, comm, views, $($arg),+)
+        }
+    };
+    ($(#[$meta:meta])* read $fn_name:ident $(, $opt:ident : $opt_ty:ty)? => $call:ident($($arg:expr),+)) => {
+        $(#[$meta])*
+        pub fn $fn_name<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
+            path: P,
+            comm: &CartesianCommunicator,
+            views: &mut [PencilArrayViewMut<'_, T, N, M>],
+            $($opt: $opt_ty,)?
+        ) -> Result<(), CollectionIoError> {
+            $call(path, comm, views, $($arg),+)
+        }
+    };
+    ($(#[$meta:meta])* named_write $fn_name:ident, $opt:ident : $opt_ty:ty => $call:ident($($arg:expr),+)) => {
+        $(#[$meta])*
+        pub fn $fn_name<P: AsRef<Path>, S: AsRef<str>, T: IoElement, const N: usize, const M: usize>(
+            path: P,
+            name: S,
+            comm: &CartesianCommunicator,
+            views: &[PencilArrayView<'_, T, N, M>],
+            $opt: $opt_ty,
+        ) -> Result<(), CollectionIoError> {
+            $call(path, name, comm, views, $($arg),+)
+        }
+    };
+    ($(#[$meta:meta])* named_read $fn_name:ident, $opt:ident : $opt_ty:ty => $call:ident) => {
+        $(#[$meta])*
+        pub fn $fn_name<P: AsRef<Path>, S: AsRef<str>, T: IoElement, const N: usize, const M: usize>(
+            path: P,
+            name: S,
+            comm: &CartesianCommunicator,
+            views: &mut [PencilArrayViewMut<'_, T, N, M>],
+            $opt: $opt_ty,
+        ) -> Result<(), CollectionIoError> {
+            $call(path, name, comm, views, $opt)
+        }
+    };
 }
 
 fn mpi_write<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
@@ -338,54 +349,36 @@ fn mpi_write<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
     operation: u64,
 ) -> Result<(), CollectionIoError> {
     header(comm, operation, views.len())?;
-    let array = prepare(
-        comm,
-        path.as_ref(),
-        operation,
-        Some(PayloadKind::Write),
-        views,
-    )?;
+    let path = path.as_ref();
+    let array = prepare(comm, path, operation, Some(PayloadKind::Write), views)?;
     crate::mpi_io::write_mpi_target(path, array.view(), options)?;
     Ok(())
 }
-/// Write one native combined `[spatial..., extra..., member]` MPI payload.
-///
-/// Each rank's combined local payload is limited to 2147483647 bytes/rank
-/// (`combined_local_elements * scalar_width`; for `f64`, up to 268435455
-/// elements), not each member separately or the whole file. If any rank exceeds
-/// it, every rank returns `CollectionIoError::Io(IoError::SizeLimit { what: "MPI
-/// local byte count" })` before combined typed storage is allocated. Successful
-/// paths still allocate and copy the combined typed storage.
-///
-/// All ranks in `comm` participate. Writers using the same file from different
-/// jobs or communicators must be externally serialized. A failed write is not
-/// rolled back, and this operation does not overwrite or resize an existing
-/// dataset.
-pub fn write_mpi_collection<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
-    path: P,
-    comm: &CartesianCommunicator,
-    views: &[PencilArrayView<'_, T, N, M>],
-) -> Result<(), CollectionIoError> {
-    mpi_write(path, comm, views, None, MPI_WRITE)
+
+collection_wrapper! {
+    /// Write one native combined `[spatial..., extra..., member]` MPI payload.
+    ///
+    /// Each rank's combined local payload is limited to 2147483647 bytes/rank
+    /// (`combined_local_elements * scalar_width`; for `f64`, up to 268435455
+    /// elements), not each member separately or the whole file. If any rank exceeds
+    /// it, every rank returns `CollectionIoError::Io(IoError::SizeLimit { what: "MPI
+    /// local byte count" })` before combined typed storage is allocated. Successful
+    /// paths still allocate and copy the combined typed storage.
+    ///
+    /// All ranks in `comm` participate. Writers using the same file from different
+    /// jobs or communicators must be externally serialized. A failed write is not
+    /// rolled back, and this operation does not overwrite or resize an existing
+    /// dataset.
+    write write_mpi_collection => mpi_write(None, MPI_WRITE)
 }
-/// Write a collection with explicit MPI-IO controls. Applies the same
-/// combined-payload MPI local byte limit as [`write_mpi_collection`].
-///
-/// Writers using the same file from different jobs or communicators must be
-/// externally serialized. A failed write is not rolled back, and this
-/// operation does not overwrite or resize an existing dataset.
-pub fn write_mpi_collection_with_options<
-    P: AsRef<Path>,
-    T: IoElement,
-    const N: usize,
-    const M: usize,
->(
-    path: P,
-    comm: &CartesianCommunicator,
-    views: &[PencilArrayView<'_, T, N, M>],
-    options: &MpiIoOptions,
-) -> Result<(), CollectionIoError> {
-    mpi_write(path, comm, views, Some(options), MPI_WRITE_OPTIONS)
+collection_wrapper! {
+    /// Write a collection with explicit MPI-IO controls. Applies the same
+    /// combined-payload MPI local byte limit as [`write_mpi_collection`].
+    ///
+    /// Writers using the same file from different jobs or communicators must be
+    /// externally serialized. A failed write is not rolled back, and this
+    /// operation does not overwrite or resize an existing dataset.
+    write write_mpi_collection_with_options, options: &MpiIoOptions => mpi_write(Some(options), MPI_WRITE_OPTIONS)
 }
 
 fn mpi_read<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
@@ -396,55 +389,43 @@ fn mpi_read<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
     operation: u64,
 ) -> Result<(), CollectionIoError> {
     header(comm, operation, views.len())?;
-    let target = prepare_read(
-        comm,
-        path.as_ref(),
-        operation,
-        Some(PayloadKind::Read),
-        views,
-    )?;
+    let path = path.as_ref();
+    let target = prepare_read(comm, path, operation, Some(PayloadKind::Read), views)?;
     crate::mpi_io::read_mpi_target(path, target, options)?;
     Ok(())
 }
-/// Read a combined MPI collection into its member destinations.
-/// One combined byte-staging payload is reserved and read once; members are
-/// decoded directly from it only after native cleanup and collective success,
-/// so a returned error leaves every destination unchanged. The same
-/// combined-payload 2147483647 bytes/rank limit as [`write_mpi_collection`]
-/// applies before staging.
-///
-/// All ranks in `comm` participate; the file is not overwritten or resized.
-pub fn read_mpi_collection<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
-    path: P,
-    comm: &CartesianCommunicator,
-    views: &mut [PencilArrayViewMut<'_, T, N, M>],
-) -> Result<(), CollectionIoError> {
-    mpi_read(path, comm, views, None, MPI_READ)
+
+collection_wrapper! {
+    /// Read a combined MPI collection into its member destinations.
+    /// One combined byte-staging payload is reserved and read once; members are
+    /// decoded directly from it only after native cleanup and collective success,
+    /// so a returned error leaves every destination unchanged. The same
+    /// combined-payload 2147483647 bytes/rank limit as [`write_mpi_collection`]
+    /// applies before staging.
+    ///
+    /// All ranks in `comm` participate; the file is not overwritten or resized.
+    read read_mpi_collection => mpi_read(None, MPI_READ)
 }
-/// Read a collection with explicit MPI-IO controls. Applies the same
-/// combined-payload MPI local byte limit and one-payload direct decode as
-/// [`read_mpi_collection`].
-///
-/// All ranks in `comm` participate; the file is not overwritten or resized.
-pub fn read_mpi_collection_with_options<
-    P: AsRef<Path>,
-    T: IoElement,
-    const N: usize,
-    const M: usize,
->(
-    path: P,
-    comm: &CartesianCommunicator,
-    views: &mut [PencilArrayViewMut<'_, T, N, M>],
-    options: &MpiIoOptions,
-) -> Result<(), CollectionIoError> {
-    mpi_read(path, comm, views, Some(options), MPI_READ_OPTIONS)
+collection_wrapper! {
+    /// Read a collection with explicit MPI-IO controls. Applies the same
+    /// combined-payload MPI local byte limit and one-payload direct decode as
+    /// [`read_mpi_collection`].
+    ///
+    /// All ranks in `comm` participate; the file is not overwritten or resized.
+    read read_mpi_collection_with_options, options: &MpiIoOptions => mpi_read(Some(options), MPI_READ_OPTIONS)
 }
 
-/// The prelude shared by the named collection wrappers.
-///
-/// The header, the name agreement and the options agreement happen in this
-/// order for create, append and read, so a new precondition cannot be added to
-/// one wrapper and missed by the others.
+fn named_prelude(
+    comm: &CartesianCommunicator,
+    operation: u64,
+    count: usize,
+    name: &str,
+) -> Result<(), CollectionIoError> {
+    header(comm, operation, count)?;
+    agree_name(comm, name)?;
+    Ok(())
+}
+
 fn named_header(
     comm: &CartesianCommunicator,
     operation: u64,
@@ -452,13 +433,11 @@ fn named_header(
     name: &str,
     options: &MpiIoOptions,
 ) -> Result<(), CollectionIoError> {
-    header(comm, operation, count)?;
-    crate::named_mpi::agree_name(comm, name)?;
+    named_prelude(comm, operation, count, name)?;
     crate::options::agree_options(comm, options, &[])?;
     Ok(())
 }
 
-/// Creates or appends one named combined MPI collection.
 fn named_write_collection<
     P: AsRef<Path>,
     S: AsRef<str>,
@@ -474,68 +453,15 @@ fn named_write_collection<
     operation: u64,
     append: bool,
 ) -> Result<(), CollectionIoError> {
-    named_header(comm, operation, views.len(), name.as_ref(), o)?;
-    let a = prepare(
-        comm,
-        path.as_ref(),
-        operation,
-        Some(PayloadKind::Named),
-        views,
-    )?;
-    crate::named_mpi::write_named_target(path.as_ref(), name.as_ref(), a.view(), append, o)?;
+    let name = name.as_ref();
+    named_header(comm, operation, views.len(), name, o)?;
+    let path = path.as_ref();
+    let a = prepare(comm, path, operation, Some(PayloadKind::Named), views)?;
+    crate::named_mpi::write_named_target(path, name, a.view(), append, o)?;
     Ok(())
 }
 
-/// Write a named combined MPI collection. Applies the same combined-payload MPI
-/// local byte limit as [`write_mpi_collection`] to each named record, not the
-/// whole container.
-///
-/// Writers using the same file from different jobs or communicators must be
-/// externally serialized. A failed write is not rolled back, and this
-/// operation does not overwrite or resize an existing named dataset.
-pub fn write_mpi_named_collection<
-    P: AsRef<Path>,
-    S: AsRef<str>,
-    T: IoElement,
-    const N: usize,
-    const M: usize,
->(
-    path: P,
-    name: S,
-    comm: &CartesianCommunicator,
-    views: &[PencilArrayView<'_, T, N, M>],
-    o: &MpiIoOptions,
-) -> Result<(), CollectionIoError> {
-    named_write_collection(path, name, comm, views, o, MPI_NAMED_WRITE_OPTIONS, false)
-}
-/// Append a named combined MPI collection. Applies the same combined-payload MPI
-/// local byte limit as [`write_mpi_collection`] to the appended record.
-///
-/// Writers using the same file from different jobs or communicators must be
-/// externally serialized. Append is not rolled back and does not overwrite or
-/// resize an existing named dataset.
-pub fn append_mpi_named_collection<
-    P: AsRef<Path>,
-    S: AsRef<str>,
-    T: IoElement,
-    const N: usize,
-    const M: usize,
->(
-    path: P,
-    name: S,
-    comm: &CartesianCommunicator,
-    views: &[PencilArrayView<'_, T, N, M>],
-    o: &MpiIoOptions,
-) -> Result<(), CollectionIoError> {
-    named_write_collection(path, name, comm, views, o, MPI_NAMED_APPEND_OPTIONS, true)
-}
-/// Read a named combined MPI collection atomically into member destinations.
-/// Applies the same combined-payload MPI local byte limit and direct decode
-/// after cleanup as [`read_mpi_collection`]; a rejected read leaves all
-/// destinations unchanged.
-///
-/// The file is not overwritten or resized.
-pub fn read_mpi_named_collection<
+fn named_read_collection<
     P: AsRef<Path>,
     S: AsRef<str>,
     T: IoElement,
@@ -548,32 +474,75 @@ pub fn read_mpi_named_collection<
     views: &mut [PencilArrayViewMut<'_, T, N, M>],
     o: &MpiIoOptions,
 ) -> Result<(), CollectionIoError> {
-    named_header(comm, MPI_NAMED_READ_OPTIONS, views.len(), name.as_ref(), o)?;
+    let name = name.as_ref();
+    named_header(comm, MPI_NAMED_READ_OPTIONS, views.len(), name, o)?;
+    let path = path.as_ref();
     let target = prepare_read(
         comm,
-        path.as_ref(),
+        path,
         MPI_NAMED_READ_OPTIONS,
         Some(PayloadKind::Named),
         views,
     )?;
-    crate::named_mpi::read_named_target(path.as_ref(), name.as_ref(), target, Some(o))?;
+    crate::named_mpi::read_named_target(path, name, target, Some(o))?;
     Ok(())
 }
 
+collection_wrapper! {
+    /// Write a named combined MPI collection. Applies the same combined-payload MPI
+    /// local byte limit as [`write_mpi_collection`] to each named record, not the
+    /// whole container.
+    ///
+    /// Writers using the same file from different jobs or communicators must be
+    /// externally serialized. A failed write is not rolled back, and this
+    /// operation does not overwrite or resize an existing named dataset.
+    named_write write_mpi_named_collection, o: &MpiIoOptions => named_write_collection(o, MPI_NAMED_WRITE_OPTIONS, false)
+}
+collection_wrapper! {
+    /// Append a named combined MPI collection. Applies the same combined-payload MPI
+    /// local byte limit as [`write_mpi_collection`] to the appended record.
+    ///
+    /// Writers using the same file from different jobs or communicators must be
+    /// externally serialized. Append is not rolled back and does not overwrite or
+    /// resize an existing named dataset.
+    named_write append_mpi_named_collection, o: &MpiIoOptions => named_write_collection(o, MPI_NAMED_APPEND_OPTIONS, true)
+}
+collection_wrapper! {
+    /// Read a named combined MPI collection atomically into member destinations.
+    /// Applies the same combined-payload MPI local byte limit and direct decode
+    /// after cleanup as [`read_mpi_collection`]; a rejected read leaves all
+    /// destinations unchanged.
+    ///
+    /// The file is not overwritten or resized.
+    named_read read_mpi_named_collection, o: &MpiIoOptions => named_read_collection
+}
+
 #[cfg(feature = "parallel-hdf5")]
-fn hdf5_named_prelude(
+fn hdf5_descriptor_settings(
+    settings: Option<crate::hdf5_io::Hdf5Settings<'_>>,
+) -> crate::hdf5_io::Hdf5Settings<'_> {
+    crate::hdf5_io::Hdf5Settings {
+        agreement: crate::hdf5_io::Agreement::Descriptor,
+        ..settings.unwrap_or_default()
+    }
+}
+
+#[cfg(feature = "parallel-hdf5")]
+fn hdf5_named_prelude<'a, const N: usize>(
     comm: &CartesianCommunicator,
     operation: u64,
     count: usize,
+    extra_len: usize,
     name: &str,
-    settings: crate::hdf5_io::Hdf5Settings<'_>,
-    rank: usize,
+    settings: crate::hdf5_io::Hdf5Settings<'a>,
     width: usize,
-) -> Result<(), CollectionIoError> {
-    header(comm, operation, count)?;
-    agree_name(comm, name)?;
-    crate::hdf5_io::validate_controls(comm, settings, rank, width)?;
-    Ok(())
+) -> Result<crate::hdf5_io::Hdf5Settings<'a>, CollectionIoError> {
+    named_prelude(comm, operation, count, name)?;
+    crate::hdf5_io::validate_controls(comm, settings, N + extra_len + 1, width)?;
+    Ok(crate::hdf5_io::Hdf5Settings {
+        agreement: crate::hdf5_io::Agreement::DescriptorAndOptions,
+        ..settings
+    })
 }
 
 #[cfg(feature = "parallel-hdf5")]
@@ -585,72 +554,63 @@ fn hdf5_write<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
     settings: Option<&crate::hdf5_options::Hdf5WriteOptions>,
 ) -> Result<(), CollectionIoError> {
     header(comm, operation, views.len())?;
-    let a = prepare(comm, path.as_ref(), operation, None, views)?;
+    let path = path.as_ref();
+    let a = prepare(comm, path, operation, None, views)?;
     crate::hdf5_io::write_hdf5_target(
         path,
         a.view(),
-        crate::hdf5_io::Hdf5Settings {
-            agreement: crate::hdf5_io::Agreement::Descriptor,
-            ..settings.map_or_else(Default::default, |o| o.settings())
-        },
+        hdf5_descriptor_settings(settings.map(|o| o.settings())),
     )?;
     Ok(())
 }
 
 #[cfg(feature = "parallel-hdf5")]
-#[allow(clippy::too_many_arguments)]
 fn hdf5_read<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
     path: P,
     comm: &CartesianCommunicator,
     views: &mut [PencilArrayViewMut<'_, T, N, M>],
     operation: u64,
     settings: Option<&crate::hdf5_options::Hdf5ReadOptions>,
-    named: Option<&str>,
 ) -> Result<(), CollectionIoError> {
-    if let (Some(name), Some(o)) = (named, settings) {
-        let extra_len = views
-            .first()
-            .map_or(0, |v| v.extra_shape().dimensions().len());
-        hdf5_named_prelude(
-            comm,
-            operation,
-            views.len(),
-            name,
-            o.settings(),
-            N + extra_len + 1,
-            T::WIDTH,
-        )?;
-        let target = prepare_read(comm, path.as_ref(), operation, None, views)?;
-        crate::hdf5_io::read_named_with_options(
-            path.as_ref(),
-            name,
-            target,
-            crate::hdf5_io::Hdf5Settings {
-                agreement: crate::hdf5_io::Agreement::DescriptorAndOptions,
-                ..o.settings()
-            },
-            73,
-        )?;
-    } else {
-        header(comm, operation, views.len())?;
-        if let Some(name) = named {
-            agree_name(comm, name)?;
-        }
-        let target = prepare_read(comm, path.as_ref(), operation, None, views)?;
-        crate::hdf5_io::read_hdf5_target(
-            path,
-            target,
-            crate::hdf5_io::Hdf5Settings {
-                agreement: crate::hdf5_io::Agreement::Descriptor,
-                ..settings.map_or_else(Default::default, |o| o.settings())
-            },
-        )?;
-    }
+    header(comm, operation, views.len())?;
+    let path = path.as_ref();
+    let target = prepare_read(comm, path, operation, None, views)?;
+    crate::hdf5_io::read_hdf5_target(
+        path,
+        target,
+        hdf5_descriptor_settings(settings.map(|o| o.settings())),
+    )?;
     Ok(())
 }
 
 #[cfg(feature = "parallel-hdf5")]
-#[allow(clippy::too_many_arguments)]
+fn hdf5_named_read<P: AsRef<Path>, S: AsRef<str>, T: IoElement, const N: usize, const M: usize>(
+    path: P,
+    name: S,
+    comm: &CartesianCommunicator,
+    views: &mut [PencilArrayViewMut<'_, T, N, M>],
+    o: &crate::hdf5_options::Hdf5ReadOptions,
+) -> Result<(), CollectionIoError> {
+    let name = name.as_ref();
+    let extra_len = views
+        .first()
+        .map_or(0, |v| v.extra_shape().dimensions().len());
+    let settings = hdf5_named_prelude::<N>(
+        comm,
+        HDF5_NAMED_READ_OPTIONS,
+        views.len(),
+        extra_len,
+        name,
+        o.settings(),
+        T::WIDTH,
+    )?;
+    let path = path.as_ref();
+    let target = prepare_read(comm, path, HDF5_NAMED_READ_OPTIONS, None, views)?;
+    crate::hdf5_io::read_named_with_options(path, name, target, settings, 73)?;
+    Ok(())
+}
+
+#[cfg(feature = "parallel-hdf5")]
 fn hdf5_named_write<P: AsRef<Path>, S: AsRef<str>, T: IoElement, const N: usize, const M: usize>(
     path: P,
     name: S,
@@ -660,23 +620,21 @@ fn hdf5_named_write<P: AsRef<Path>, S: AsRef<str>, T: IoElement, const N: usize,
     o: &crate::hdf5_options::Hdf5WriteOptions,
     append: bool,
 ) -> Result<(), CollectionIoError> {
+    let name = name.as_ref();
     let extra_len = views
         .first()
         .map_or(0, |v| v.extra_shape().dimensions().len());
-    hdf5_named_prelude(
+    let settings = hdf5_named_prelude::<N>(
         comm,
         operation,
         views.len(),
-        name.as_ref(),
+        extra_len,
+        name,
         o.settings(),
-        N + extra_len + 1,
         T::WIDTH,
     )?;
-    let a = prepare(comm, path.as_ref(), operation, None, views)?;
-    let settings = crate::hdf5_io::Hdf5Settings {
-        agreement: crate::hdf5_io::Agreement::DescriptorAndOptions,
-        ..o.settings()
-    };
+    let path = path.as_ref();
+    let a = prepare(comm, path, operation, None, views)?;
     if append {
         crate::hdf5_io::append_hdf5_named_with_options_inner(path, name, a.view(), settings)?;
     } else {
@@ -685,138 +643,67 @@ fn hdf5_named_write<P: AsRef<Path>, S: AsRef<str>, T: IoElement, const N: usize,
     Ok(())
 }
 
-#[cfg(feature = "parallel-hdf5")]
-/// Write one combined parallel HDF5 collection.
-///
-/// Writers using the same file from different jobs or communicators must be
-/// externally serialized. A failed write is not rolled back, and this
-/// operation does not overwrite or resize an existing dataset.
-pub fn write_hdf5_collection<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
-    path: P,
-    comm: &CartesianCommunicator,
-    views: &[PencilArrayView<'_, T, N, M>],
-) -> Result<(), CollectionIoError> {
-    hdf5_write(path, comm, views, HDF5_WRITE, None)
+collection_wrapper! {
+    #[cfg(feature = "parallel-hdf5")]
+    /// Write one combined parallel HDF5 collection.
+    ///
+    /// Writers using the same file from different jobs or communicators must be
+    /// externally serialized. A failed write is not rolled back, and this
+    /// operation does not overwrite or resize an existing dataset.
+    write write_hdf5_collection => hdf5_write(HDF5_WRITE, None)
 }
-#[cfg(feature = "parallel-hdf5")]
-/// Write a combined HDF5 collection with explicit controls.
-///
-/// Writers using the same file from different jobs or communicators must be
-/// externally serialized. A failed write is not rolled back, and this
-/// operation does not overwrite or resize an existing dataset.
-pub fn write_hdf5_collection_with_options<
-    P: AsRef<Path>,
-    T: IoElement,
-    const N: usize,
-    const M: usize,
->(
-    path: P,
-    comm: &CartesianCommunicator,
-    views: &[PencilArrayView<'_, T, N, M>],
-    o: &crate::hdf5_options::Hdf5WriteOptions,
-) -> Result<(), CollectionIoError> {
-    hdf5_write(path, comm, views, HDF5_WRITE_OPTIONS, Some(o))
+collection_wrapper! {
+    #[cfg(feature = "parallel-hdf5")]
+    /// Write a combined HDF5 collection with explicit controls.
+    ///
+    /// Writers using the same file from different jobs or communicators must be
+    /// externally serialized. A failed write is not rolled back, and this
+    /// operation does not overwrite or resize an existing dataset.
+    write write_hdf5_collection_with_options, o: &crate::hdf5_options::Hdf5WriteOptions => hdf5_write(HDF5_WRITE_OPTIONS, Some(o))
 }
-#[cfg(feature = "parallel-hdf5")]
-/// Read one combined parallel HDF5 collection into its member destinations.
-/// One combined byte-staging payload is reserved and read once; members are
-/// decoded directly from it only after native cleanup and collective success,
-/// so a returned error leaves every destination unchanged. The file is not
-/// overwritten or resized.
-pub fn read_hdf5_collection<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
-    path: P,
-    comm: &CartesianCommunicator,
-    views: &mut [PencilArrayViewMut<'_, T, N, M>],
-) -> Result<(), CollectionIoError> {
-    hdf5_read(path, comm, views, HDF5_READ, None, None)
+collection_wrapper! {
+    #[cfg(feature = "parallel-hdf5")]
+    /// Read one combined parallel HDF5 collection into its member destinations.
+    /// One combined byte-staging payload is reserved and read once; members are
+    /// decoded directly from it only after native cleanup and collective success,
+    /// so a returned error leaves every destination unchanged. The file is not
+    /// overwritten or resized.
+    read read_hdf5_collection => hdf5_read(HDF5_READ, None)
 }
-#[cfg(feature = "parallel-hdf5")]
-/// Read a combined HDF5 collection with explicit controls; members are decoded
-/// directly from one byte-staging payload after native cleanup, so a returned
-/// error leaves every destination unchanged.
-///
-/// The file is not overwritten or resized.
-pub fn read_hdf5_collection_with_options<
-    P: AsRef<Path>,
-    T: IoElement,
-    const N: usize,
-    const M: usize,
->(
-    path: P,
-    comm: &CartesianCommunicator,
-    views: &mut [PencilArrayViewMut<'_, T, N, M>],
-    o: &crate::hdf5_options::Hdf5ReadOptions,
-) -> Result<(), CollectionIoError> {
-    hdf5_read(path, comm, views, HDF5_READ_OPTIONS, Some(o), None)
+collection_wrapper! {
+    #[cfg(feature = "parallel-hdf5")]
+    /// Read a combined HDF5 collection with explicit controls; members are decoded
+    /// directly from one byte-staging payload after native cleanup, so a returned
+    /// error leaves every destination unchanged.
+    ///
+    /// The file is not overwritten or resized.
+    read read_hdf5_collection_with_options, o: &crate::hdf5_options::Hdf5ReadOptions => hdf5_read(HDF5_READ_OPTIONS, Some(o))
 }
-#[cfg(feature = "parallel-hdf5")]
-/// Write a named combined HDF5 collection.
-///
-/// Writers using the same file from different jobs or communicators must be
-/// externally serialized. A failed write is not rolled back, and this
-/// operation does not overwrite or resize an existing named dataset.
-pub fn write_hdf5_named_collection<
-    P: AsRef<Path>,
-    S: AsRef<str>,
-    T: IoElement,
-    const N: usize,
-    const M: usize,
->(
-    path: P,
-    name: S,
-    comm: &CartesianCommunicator,
-    views: &[PencilArrayView<'_, T, N, M>],
-    o: &crate::hdf5_options::Hdf5WriteOptions,
-) -> Result<(), CollectionIoError> {
-    hdf5_named_write(path, name, comm, views, HDF5_NAMED_WRITE_OPTIONS, o, false)
+collection_wrapper! {
+    #[cfg(feature = "parallel-hdf5")]
+    /// Write a named combined HDF5 collection.
+    ///
+    /// Writers using the same file from different jobs or communicators must be
+    /// externally serialized. A failed write is not rolled back, and this
+    /// operation does not overwrite or resize an existing named dataset.
+    named_write write_hdf5_named_collection, o: &crate::hdf5_options::Hdf5WriteOptions => hdf5_named_write(HDF5_NAMED_WRITE_OPTIONS, o, false)
 }
-#[cfg(feature = "parallel-hdf5")]
-/// Append a named combined HDF5 collection.
-///
-/// Writers using the same file from different jobs or communicators must be
-/// externally serialized. Append is not rolled back and does not overwrite or
-/// resize an existing named dataset.
-pub fn append_hdf5_named_collection<
-    P: AsRef<Path>,
-    S: AsRef<str>,
-    T: IoElement,
-    const N: usize,
-    const M: usize,
->(
-    path: P,
-    name: S,
-    comm: &CartesianCommunicator,
-    views: &[PencilArrayView<'_, T, N, M>],
-    o: &crate::hdf5_options::Hdf5WriteOptions,
-) -> Result<(), CollectionIoError> {
-    hdf5_named_write(path, name, comm, views, HDF5_NAMED_APPEND_OPTIONS, o, true)
+collection_wrapper! {
+    #[cfg(feature = "parallel-hdf5")]
+    /// Append a named combined HDF5 collection.
+    ///
+    /// Writers using the same file from different jobs or communicators must be
+    /// externally serialized. Append is not rolled back and does not overwrite or
+    /// resize an existing named dataset.
+    named_write append_hdf5_named_collection, o: &crate::hdf5_options::Hdf5WriteOptions => hdf5_named_write(HDF5_NAMED_APPEND_OPTIONS, o, true)
 }
-#[cfg(feature = "parallel-hdf5")]
-/// Read a named combined HDF5 collection atomically into member destinations,
-/// decoding directly from one byte-staging payload after native cleanup.
-///
-/// The file is not overwritten or resized.
-pub fn read_hdf5_named_collection<
-    P: AsRef<Path>,
-    S: AsRef<str>,
-    T: IoElement,
-    const N: usize,
-    const M: usize,
->(
-    path: P,
-    name: S,
-    comm: &CartesianCommunicator,
-    views: &mut [PencilArrayViewMut<'_, T, N, M>],
-    o: &crate::hdf5_options::Hdf5ReadOptions,
-) -> Result<(), CollectionIoError> {
-    hdf5_read(
-        path,
-        comm,
-        views,
-        HDF5_NAMED_READ_OPTIONS,
-        Some(o),
-        Some(name.as_ref()),
-    )
+collection_wrapper! {
+    #[cfg(feature = "parallel-hdf5")]
+    /// Read a named combined HDF5 collection atomically into member destinations,
+    /// decoding directly from one byte-staging payload after native cleanup.
+    ///
+    /// The file is not overwritten or resized.
+    named_read read_hdf5_named_collection, o: &crate::hdf5_options::Hdf5ReadOptions => hdf5_named_read
 }
 
 #[cfg(test)]

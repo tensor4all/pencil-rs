@@ -9,7 +9,6 @@
 pub(crate) mod session;
 
 use std::ffi::CString;
-use std::ops::Range;
 use std::path::Path;
 
 use mpi::collective::CommunicatorCollectives;
@@ -64,19 +63,12 @@ pub(crate) fn agree_name<C: CommunicatorCollectives>(
         return Err(NamedIoError::InvalidName);
     }
     crate::options::agree_values(comm, &[name.len() as u64])?;
-    let ranks = u64::try_from(comm.size()).map_err(|_| IoError::SizeLimit { what: "MPI ranks" })?;
-    let descriptor_bytes = u64::try_from(name.len())
-        .ok()
-        .and_then(|len| len.checked_mul(ranks))
-        .ok_or(IoError::SizeLimit {
-            what: "named descriptor",
-        })?;
-    if descriptor_bytes > 64 * 1024 * 1024 {
-        return Err(IoError::SizeLimit {
-            what: "named descriptor allgather",
-        }
-        .into());
-    }
+    crate::mpi_io::check_allgather_limit(
+        comm,
+        name.len(),
+        "named descriptor",
+        "named descriptor allgather",
+    )?;
     crate::mpi_io::agree_byte_content(comm, name.as_bytes()).map_err(|_| {
         IoError::CollectivePrecondition {
             phase: "named key agreement",
@@ -153,32 +145,6 @@ impl Rec {
 }
 
 #[cfg(test)]
-thread_local! {
-    static SCAN_ALLREDUCES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static SCAN_BROADCASTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-fn count_scan_allreduce() {
-    SCAN_ALLREDUCES.with(|count| count.set(count.get() + 1));
-}
-
-#[cfg(test)]
-fn count_scan_broadcast() {
-    SCAN_BROADCASTS.with(|count| count.set(count.get() + 1));
-}
-
-#[cfg(test)]
-pub(crate) fn test_scan_collectives() -> (usize, usize) {
-    (
-        SCAN_ALLREDUCES.with(std::cell::Cell::get),
-        SCAN_BROADCASTS.with(std::cell::Cell::get),
-    )
-}
-
-/// Test-only direct scan of a named container, excluding descriptor, open, and
-/// cleanup collectives from the reported counts.
-#[cfg(test)]
 pub(crate) struct TestScanned {
     pub(crate) records: Vec<Rec>,
     pub(crate) tail: usize,
@@ -194,35 +160,6 @@ pub(crate) struct TestScan {
     pub(crate) collective_reads: usize,
 }
 
-#[cfg(test)]
-pub(crate) fn scan_path_for_test(
-    comm: &mpi::topology::CartesianCommunicator,
-    path: &Path,
-    max_records: usize,
-) -> Result<TestScan, NamedIoError> {
-    open_named(comm, &path_cstring(path)?, FileOpenMode::Read, None)?.run_with_handler(
-        None,
-        "named file error-handler setup",
-        |scope| {
-            let (allreduces, broadcasts) = test_scan_collectives();
-            let at_calls = ffi::test_at_calls();
-            let scanned = scan_file_bounded(comm, scope.file(), max_records);
-            let (allreduces_after, broadcasts_after) = test_scan_collectives();
-            let at_calls_after = ffi::test_at_calls();
-            Ok(TestScan {
-                scanned: scanned.map(|(records, tail, size)| TestScanned {
-                    records,
-                    tail,
-                    size,
-                }),
-                allreduces: allreduces_after - allreduces,
-                broadcasts: broadcasts_after - broadcasts,
-                independent_reads: at_calls_after[3] - at_calls[3],
-                collective_reads: at_calls_after[2] - at_calls[2],
-            })
-        },
-    )
-}
 const CATALOG_CHUNK_BYTES: usize = 1 << 30;
 
 #[cfg(test)]
@@ -242,9 +179,17 @@ pub(crate) enum ScanFault {
 
 #[cfg(test)]
 thread_local! {
+    static SCAN_COLLECTIVES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     static SCAN_FAULT: std::cell::Cell<ScanFault> = const { std::cell::Cell::new(ScanFault::None) };
-    static SCAN_CHUNK_BYTES: std::cell::Cell<usize> =
-        const { std::cell::Cell::new(CATALOG_CHUNK_BYTES) };
+    static SCAN_CHUNK_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(CATALOG_CHUNK_BYTES) };
+}
+
+#[cfg(test)]
+fn bump_scan(allreduces: usize, broadcasts: usize) {
+    SCAN_COLLECTIVES.with(|c| {
+        let (a, b) = c.get();
+        c.set((a + allreduces, b + broadcasts));
+    });
 }
 
 #[cfg(test)]
@@ -260,6 +205,40 @@ pub(crate) fn set_catalog_chunk_bytes(bytes: usize) {
 #[cfg(test)]
 fn scan_fault(fault: ScanFault) -> bool {
     SCAN_FAULT.with(|current| current.get() == fault)
+}
+
+#[cfg(test)]
+pub(crate) fn scan_path_for_test(
+    comm: &CartesianCommunicator,
+    path: &Path,
+    max_records: usize,
+) -> Result<TestScan, NamedIoError> {
+    open_named(comm, &path_cstring(path)?, FileOpenMode::Read, None)?.run_with_handler(
+        None,
+        "named file error-handler setup",
+        false,
+        |scope| {
+            let (ar0, bc0) = SCAN_COLLECTIVES.with(std::cell::Cell::get);
+            let at0 = ffi::test_at_calls();
+            let scanned =
+                scan_file_bounded(comm, scope.file(), max_records).map(|(records, tail, size)| {
+                    TestScanned {
+                        records,
+                        tail,
+                        size,
+                    }
+                });
+            let (ar1, bc1) = SCAN_COLLECTIVES.with(std::cell::Cell::get);
+            let at1 = ffi::test_at_calls();
+            Ok(TestScan {
+                scanned,
+                allreduces: ar1 - ar0,
+                broadcasts: bc1 - bc0,
+                independent_reads: at1[3] - at0[3],
+                collective_reads: at1[2] - at0[2],
+            })
+        },
+    )
 }
 
 fn catalog_chunk_bytes() -> usize {
@@ -279,8 +258,30 @@ fn scan_agree<C: CommunicatorCollectives>(
     phase: &'static str,
 ) -> Result<(), NamedIoError> {
     #[cfg(test)]
-    count_scan_allreduce();
+    bump_scan(1, 0);
     agree_phase(comm, local_ok, phase).map_err(NamedIoError::Io)
+}
+
+fn scan_bcast<C: CommunicatorCollectives>(
+    comm: &C,
+    bytes: &mut [u8],
+    _chunk_index: usize,
+    phase: &'static str,
+) -> Result<(), NamedIoError> {
+    let code = ffi::bcast_bytes(comm.as_raw(), 0, bytes);
+    #[cfg(test)]
+    let code = if scan_fault(if _chunk_index == 0 {
+        ScanFault::ReportBroadcast
+    } else {
+        ScanFault::ChunkBroadcast(_chunk_index)
+    }) {
+        mpi::ffi::MPI_ERR_OTHER as i32
+    } else {
+        code
+    };
+    #[cfg(test)]
+    bump_scan(0, 1);
+    scan_agree(comm, code == ffi::MPI_SUCCESS as i32, phase)
 }
 
 fn root_read(file: ffi::MPI_File, offset: usize, bytes: &mut [u8]) -> Result<(), u64> {
@@ -493,7 +494,7 @@ fn scan_root(
     Ok((out, p))
 }
 
-fn encode_catalog(records: &[Rec]) -> Result<Vec<u8>, u64> {
+pub(crate) fn encode_catalog(records: &[Rec]) -> Result<Vec<u8>, u64> {
     let mut catalog_len = 0u64;
     for record in records {
         catalog_len = mpi_protocol_kernel::named_catalog_add_entry_len(
@@ -542,7 +543,12 @@ fn catalog_slice<'a>(bytes: &'a [u8], at: &mut usize, len: usize) -> Option<&'a 
     Some(slice)
 }
 
-fn decode_catalog(bytes: &[u8], count: usize, tail: usize, size: usize) -> Option<Vec<Rec>> {
+pub(crate) fn decode_catalog(
+    bytes: &[u8],
+    count: usize,
+    tail: usize,
+    size: usize,
+) -> Option<Vec<Rec>> {
     let mut out = Vec::new();
     out.try_reserve_exact(count).ok()?;
     let mut at = 0usize;
@@ -615,62 +621,31 @@ fn decode_catalog(bytes: &[u8], count: usize, tail: usize, size: usize) -> Optio
     Some(out)
 }
 
-#[cfg(test)]
-pub(crate) fn encode_catalog_for_test(records: &[Rec]) -> Result<Vec<u8>, u64> {
-    encode_catalog(records)
-}
-
-#[cfg(test)]
-pub(crate) fn decode_catalog_for_test(
-    bytes: &[u8],
-    count: usize,
-    tail: usize,
-    size: usize,
-) -> Option<Vec<Rec>> {
-    decode_catalog(bytes, count, tail, size)
-}
-
 fn failure_status(status: u64) -> Option<NamedIoError> {
-    Some(
-        match mpi_protocol_kernel::decode_named_failure_status(status)? {
-            NamedFailureKind::UnsupportedScalar { code } => {
-                NamedIoError::Io(IoError::UnsupportedScalar { code })
-            }
-            NamedFailureKind::ContainerHeader => NamedIoError::Io(IoError::InvalidFile {
-                reason: "named container header",
-            }),
-            NamedFailureKind::ContainerSize => NamedIoError::Io(IoError::SizeLimit {
-                what: "container size",
-            }),
-            NamedFailureKind::RecordLimit => NamedIoError::Io(IoError::SizeLimit {
-                what: "catalog dataset count",
-            }),
-            NamedFailureKind::MetadataRead => NamedIoError::Io(IoError::CollectivePrecondition {
-                phase: "named metadata read",
-            }),
-            NamedFailureKind::Allocation => NamedIoError::Io(IoError::CollectivePrecondition {
-                phase: "named allocation",
-            }),
-            NamedFailureKind::DimensionsAllocation => {
-                NamedIoError::Io(IoError::CollectivePrecondition {
-                    phase: "named dimensions allocation",
-                })
-            }
-            NamedFailureKind::IndexAllocation => {
-                NamedIoError::Io(IoError::CollectivePrecondition {
-                    phase: "named record index allocation",
-                })
-            }
-            NamedFailureKind::CatalogBytes => NamedIoError::Io(IoError::SizeLimit {
-                what: "named catalog bytes",
-            }),
-            NamedFailureKind::CatalogEncoding => {
-                NamedIoError::Io(IoError::CollectivePrecondition {
-                    phase: "named catalog encoding",
-                })
-            }
+    use NamedFailureKind::*;
+    let io = match mpi_protocol_kernel::decode_named_failure_status(status)? {
+        UnsupportedScalar { code } => IoError::UnsupportedScalar { code },
+        ContainerHeader => IoError::InvalidFile {
+            reason: "named container header",
         },
-    )
+        kind @ (ContainerSize | RecordLimit | CatalogBytes) => IoError::SizeLimit {
+            what: match kind {
+                ContainerSize => "container size",
+                RecordLimit => "catalog dataset count",
+                _ => "named catalog bytes",
+            },
+        },
+        kind => IoError::CollectivePrecondition {
+            phase: match kind {
+                MetadataRead => "named metadata read",
+                Allocation => "named allocation",
+                DimensionsAllocation => "named dimensions allocation",
+                IndexAllocation => "named record index allocation",
+                _ => "named catalog encoding",
+            },
+        },
+    };
+    Some(NamedIoError::Io(io))
 }
 
 /// Scan only fixed headers, names, metadata, and commit markers. Rank zero
@@ -703,20 +678,9 @@ pub(crate) fn scan_file_bounded<C: CommunicatorCollectives>(
             code,
         })
     })?;
-    // The named scanner reports a size difference with the v1 reason: the two
-    // readers agree on one public variant, and
-    // `CollectiveDescriptorMismatch` stays descriptor-only.
     #[cfg(test)]
-    {
-        count_scan_allreduce();
-        count_scan_allreduce();
-    }
-    if crate::options::agree_values(comm, &[u64::try_from(local_size).unwrap_or(u64::MAX)]).is_err()
-    {
-        return Err(NamedIoError::Io(IoError::InvalidFile {
-            reason: "file size differs between ranks",
-        }));
-    }
+    bump_scan(2, 0);
+    crate::mpi_io::agree_file_size_value(comm, u64::try_from(local_size).unwrap_or(u64::MAX))?;
     let size = usize::try_from(local_size).ok();
 
     let mut report = encode_named_report([0; 5]);
@@ -744,25 +708,11 @@ pub(crate) fn scan_file_bounded<C: CommunicatorCollectives>(
             Err(status) => report = encode_named_report([status, 0, 0, 0, 0]),
         }
     }
-    let report_code = ffi::bcast_bytes(comm.as_raw(), 0, &mut report);
-    #[cfg(test)]
-    let report_code = if scan_fault(ScanFault::ReportBroadcast) {
-        mpi::ffi::MPI_ERR_OTHER as i32
-    } else {
-        report_code
-    };
-    #[cfg(test)]
-    count_scan_broadcast();
-    scan_agree(
-        comm,
-        report_code == ffi::MPI_SUCCESS as i32,
-        "named catalog report broadcast",
-    )?;
+    scan_bcast(comm, &mut report, 0, "named catalog report broadcast")?;
 
     let fields = decode_named_report(&report);
-    let status = fields[0];
-    if status != 0 {
-        if let Some(error) = failure_status(status) {
+    if fields[0] != 0 {
+        if let Some(error) = failure_status(fields[0]) {
             return Err(error);
         }
         scan_agree(comm, false, "named catalog preparation")?;
@@ -772,30 +722,25 @@ pub(crate) fn scan_file_bounded<C: CommunicatorCollectives>(
     let catalog_len = usize::try_from(fields[1]).ok();
     let count = usize::try_from(fields[2]).ok();
     let tail = usize::try_from(fields[3]).ok();
-    let file_size = usize::try_from(fields[4]).ok();
-    let report_valid = matches!(
-        (size, catalog_len, count, tail, file_size),
-        (Some(size), Some(catalog_len), Some(count), Some(tail), Some(file_size))
-            if file_size == size
-                && (CONTAINER_BYTES..=size).contains(&tail)
-                && count <= max_records
-                && if count == 0 {
-                    catalog_len == 0 && tail == CONTAINER_BYTES
-                } else {
-                    count
-                        .checked_mul(48)
-                        .is_some_and(|minimum| catalog_len >= minimum)
-                }
-    );
+    let report_valid =
+        size.zip(catalog_len)
+            .zip(count)
+            .zip(tail)
+            .is_some_and(|(((size, len), count), tail)| {
+                usize::try_from(fields[4]).ok() == Some(size)
+                    && (CONTAINER_BYTES..=size).contains(&tail)
+                    && count <= max_records
+                    && if count == 0 {
+                        len == 0 && tail == CONTAINER_BYTES
+                    } else {
+                        count.checked_mul(48).is_some_and(|min| len >= min)
+                    }
+            });
     #[cfg(test)]
     let report_valid = report_valid && !scan_fault(ScanFault::ReportValidation);
     let catalog_len = catalog_len.unwrap_or(0);
     let mut receive = Vec::new();
-    let receive_prepared = if comm.rank() == 0 {
-        true
-    } else {
-        receive.try_reserve_exact(catalog_len).is_ok()
-    };
+    let receive_prepared = comm.rank() == 0 || receive.try_reserve_exact(catalog_len).is_ok();
     #[cfg(test)]
     let receive_prepared =
         receive_prepared && (comm.rank() == 0 || !scan_fault(ScanFault::ReceiveAllocation));
@@ -808,45 +753,26 @@ pub(crate) fn scan_file_bounded<C: CommunicatorCollectives>(
         receive.resize(catalog_len, 0);
     }
 
-    let count = count.expect("validated catalog count");
-    let tail = tail.expect("validated catalog tail");
+    let (count, tail) = (
+        count.expect("validated catalog count"),
+        tail.expect("validated catalog tail"),
+    );
     let chunk = catalog_chunk_bytes();
-    let chunks = if catalog_len == 0 {
-        1
-    } else {
-        (catalog_len - 1) / chunk + 1
-    };
-    for index in 1..=chunks {
+    for index in 1..=catalog_len.saturating_sub(1) / chunk + 1 {
         let start = (index - 1) * chunk;
-        let end = start.saturating_add(chunk).min(catalog_len);
-        let code = if comm.rank() == 0 {
-            let catalog = root_catalog.as_mut().expect("root catalog");
-            ffi::bcast_bytes(comm.as_raw(), 0, &mut catalog[start..end])
+        let range = start..start.saturating_add(chunk).min(catalog_len);
+        let buf = if comm.rank() == 0 {
+            &mut root_catalog.as_mut().expect("root catalog")[range]
         } else {
-            ffi::bcast_bytes(comm.as_raw(), 0, &mut receive[start..end])
+            &mut receive[range]
         };
-        #[cfg(test)]
-        let code = if scan_fault(ScanFault::ChunkBroadcast(index)) {
-            mpi::ffi::MPI_ERR_OTHER as i32
-        } else {
-            code
-        };
-        #[cfg(test)]
-        count_scan_broadcast();
-        scan_agree(
-            comm,
-            code == ffi::MPI_SUCCESS as i32,
-            "named catalog broadcast",
-        )?;
+        scan_bcast(comm, buf, index, "named catalog broadcast")?;
     }
     drop(root_catalog);
 
-    let decoded = if comm.rank() == 0 {
-        None
-    } else {
-        Some(decode_catalog(&receive, count, tail, size.unwrap_or(0)))
-    };
-    let decode_ok = decoded.as_ref().is_none_or(|catalog| catalog.is_some());
+    let decoded =
+        (comm.rank() != 0).then(|| decode_catalog(&receive, count, tail, size.unwrap_or(0)));
+    let decode_ok = decoded.as_ref().is_none_or(Option::is_some);
     #[cfg(test)]
     let decode_ok = decode_ok && (comm.rank() == 0 || !scan_fault(ScanFault::Decode));
     scan_agree(comm, decode_ok, "named catalog decode")?;
@@ -869,14 +795,13 @@ fn record<T: IoElement, const N: usize, const M: usize>(
     const NON_IO_REDUCTION_STANDIN: IoError = IoError::CollectivePrecondition {
         phase: "named record preparation",
     };
+    let lim = |what| NamedIoError::Io(IoError::SizeLimit { what });
     let prepared = (|| -> Result<(Vec<u8>, usize), NamedIoError> {
         let global = view.pencil().global_shape();
         let extra = view.extra_shape().dimensions();
         let rank = N
             .checked_add(extra.len())
-            .ok_or(NamedIoError::Io(IoError::SizeLimit {
-                what: "logical rank",
-            }))?;
+            .ok_or_else(|| lim("logical rank"))?;
         if !valid_name_bytes(name.as_bytes())
             || N == 0
             || N > MAX_PROTOCOL_RANK
@@ -885,71 +810,49 @@ fn record<T: IoElement, const N: usize, const M: usize>(
         {
             return Err(NamedIoError::InvalidName);
         }
-        let elems = element_count(global)
-            .and_then(|x| {
-                element_count(extra).and_then(|y| {
-                    x.checked_mul(y).ok_or(IoError::SizeLimit {
-                        what: "global elements",
-                    })
-                })
-            })
-            .map_err(NamedIoError::Io)?;
-        let payload = elems
-            .checked_mul(T::WIDTH)
-            .ok_or(NamedIoError::Io(IoError::SizeLimit { what: "payload" }))?;
-        let meta_len = 16usize
-            .checked_add(
-                rank.checked_mul(8)
-                    .ok_or(NamedIoError::Io(IoError::SizeLimit { what: "metadata" }))?,
-            )
-            .ok_or(NamedIoError::Io(IoError::SizeLimit { what: "metadata" }))?;
-        if meta_len > crate::MAX_HEADER_BYTES {
-            return Err(NamedIoError::Io(IoError::SizeLimit { what: "metadata" }));
-        }
-        let mut meta = try_vec_cap(meta_len).map_err(NamedIoError::Io)?;
-        put(&mut meta, N as u64);
-        put(&mut meta, extra.len() as u64);
-        for &x in global {
+        let elems = element_count(global)?
+            .checked_mul(element_count(extra)?)
+            .ok_or_else(|| lim("global elements"))?;
+        let payload = elems.checked_mul(T::WIDTH).ok_or_else(|| lim("payload"))?;
+        let meta_len = rank
+            .checked_mul(8)
+            .and_then(|n| 16usize.checked_add(n))
+            .filter(|&n| n <= crate::MAX_HEADER_BYTES)
+            .ok_or_else(|| lim("metadata"))?;
+        let mut meta = try_vec_cap(meta_len)?;
+        for &x in [N, extra.len()].iter().chain(global).chain(extra) {
             put(&mut meta, x as u64);
         }
-        for &x in extra {
-            put(&mut meta, x as u64);
-        }
-        let total = RECORD_HEADER_BYTES
-            .checked_add(name.len())
-            .and_then(|x| x.checked_add(meta.len()))
-            .and_then(|x| x.checked_add(payload))
+        let header_len = RECORD_HEADER_BYTES + name.len() + meta.len();
+        let total = header_len
+            .checked_add(payload)
             .and_then(|x| x.checked_add(8))
-            .ok_or(NamedIoError::Io(IoError::SizeLimit { what: "record" }))?;
-        if offset
-            .checked_add(total)
-            .filter(|&x| i64::try_from(x).is_ok())
-            .is_none()
-        {
-            return Err(NamedIoError::Io(IoError::SizeLimit { what: "record" }));
-        }
-        let header_len = RECORD_HEADER_BYTES
-            .checked_add(name.len())
-            .and_then(|x| x.checked_add(meta.len()))
-            .ok_or(NamedIoError::Io(IoError::SizeLimit { what: "header" }))?;
-        let mut h = try_vec_cap(header_len).map_err(NamedIoError::Io)?;
+            .filter(|&t| {
+                offset
+                    .checked_add(t)
+                    .is_some_and(|e| i64::try_from(e).is_ok())
+            })
+            .ok_or_else(|| lim("record"))?;
+        let mut h = try_vec_cap(header_len)?;
         if elems == 0 {
             global.iter().chain(extra).try_fold(1usize, |acc, &dim| {
                 acc.checked_mul(dim)
-                    .ok_or(NamedIoError::Io(IoError::SizeLimit {
-                        what: "global element count",
-                    }))
+                    .ok_or_else(|| lim("global element count"))
             })?;
         }
         h.extend_from_slice(RECORD_MAGIC);
-        put(&mut h, VERSION);
-        put(&mut h, name.len() as u64);
-        put(&mut h, meta.len() as u64);
-        put(&mut h, payload as u64);
-        put(&mut h, total as u64);
-        put(&mut h, T::CODE);
-        put(&mut h, T::WIDTH as u64);
-        put(&mut h, 0);
+        for w in [
+            VERSION,
+            name.len() as u64,
+            meta.len() as u64,
+            payload as u64,
+            total as u64,
+            T::CODE,
+            T::WIDTH as u64,
+            0,
+        ] {
+            put(&mut h, w);
+        }
         h.extend_from_slice(name.as_bytes());
         h.extend_from_slice(&meta);
         Ok((h, offset + total))
@@ -959,122 +862,84 @@ fn record<T: IoElement, const N: usize, const M: usize>(
         Err(NamedIoError::Io(error)) => Some(error),
         Err(_) => Some(&NON_IO_REDUCTION_STANDIN),
     };
-    match agree_mpi_preparation_with(comm, local_error, "global element count", phase) {
-        Ok(()) => prepared,
-        Err(agreement) => Err(match prepared {
-            _ if matches!(&agreement, IoError::SizeLimit { what } if *what == "global element count") => {
-                NamedIoError::Io(agreement)
+    if let Err(agreement) =
+        agree_mpi_preparation_with(comm, local_error, "global element count", phase)
+    {
+        return Err(match prepared {
+            _ if matches!(
+                &agreement,
+                IoError::SizeLimit {
+                    what: "global element count"
+                }
+            ) =>
+            {
+                agreement.into()
             }
-            Err(NamedIoError::Io(local)) => NamedIoError::Io(mpi_preparation_error_with(
-                Some(local),
-                agreement,
-                "global element count",
-            )),
+            Err(NamedIoError::Io(local)) => {
+                mpi_preparation_error_with(Some(local), agreement, "global element count").into()
+            }
             Err(other) => other,
-            Ok(_) => NamedIoError::Io(agreement),
-        }),
+            Ok(_) => agreement.into(),
+        });
     }
+    prepared
 }
 
-/// Creates an exclusive v4 named container and collectively writes its first record.
-/// Keys are nonempty UTF-8 (at most 1024 bytes), without NUL; slashes are literal.
-/// Container offsets must fit MPI_Offset; local transfer counts and subarray
-/// dimensions must fit native MPI integers. Each record's local payload is limited
-/// to 2147483647 bytes/rank (`local_elements * scalar_width`; for `f64`, up to
-/// 268435455 elements), which is not a whole-container cap. If any rank exceeds
-/// it, every rank returns `NamedIoError::Io(IoError::SizeLimit { what: "MPI local
-/// byte count" })` before packing or staging that record.
-pub fn write_mpi_named<
-    P: AsRef<Path>,
-    S: AsRef<str>,
-    T: IoElement,
-    const N: usize,
-    const M: usize,
->(
-    path: P,
-    name: S,
-    view: PencilArrayView<'_, T, N, M>,
-) -> Result<(), NamedIoError> {
-    write_named(
-        path.as_ref(),
-        name.as_ref(),
-        view,
-        false,
-        false,
-        None,
-        false,
-    )
+macro_rules! named_wrapper {
+    ($(#[$meta:meta])* write $fn_name:ident $(, $opt:ident : &MpiIoOptions)? => ($append:expr, $opt_expr:expr)) => {
+        $(#[$meta])*
+        pub fn $fn_name<P: AsRef<Path>, S: AsRef<str>, T: IoElement, const N: usize, const M: usize>(
+            path: P,
+            name: S,
+            view: PencilArrayView<'_, T, N, M>,
+            $($opt: &MpiIoOptions,)?
+        ) -> Result<(), NamedIoError> {
+            write_named(path.as_ref(), name.as_ref(), view, $append, false, $opt_expr, false)
+        }
+    };
+    ($(#[$meta:meta])* read $fn_name:ident $(, $opt:ident : &MpiIoOptions)? => $opt_expr:expr) => {
+        $(#[$meta])*
+        pub fn $fn_name<P: AsRef<Path>, S: AsRef<str>, T: IoElement, const N: usize, const M: usize>(
+            path: P,
+            name: S,
+            view: PencilArrayViewMut<'_, T, N, M>,
+            $($opt: &MpiIoOptions,)?
+        ) -> Result<(), NamedIoError> {
+            read_named(path.as_ref(), name.as_ref(), view, false, $opt_expr)
+        }
+    };
 }
 
-/// Create a named MPI container with explicit native controls. Applies the same
-/// per-record MPI local payload limit as [`write_mpi_named`].
-pub fn write_mpi_named_with_options<
-    P: AsRef<Path>,
-    S: AsRef<str>,
-    T: IoElement,
-    const N: usize,
-    const M: usize,
->(
-    path: P,
-    name: S,
-    view: PencilArrayView<'_, T, N, M>,
-    options: &MpiIoOptions,
-) -> Result<(), NamedIoError> {
-    write_named(
-        path.as_ref(),
-        name.as_ref(),
-        view,
-        false,
-        false,
-        Some(options),
-        false,
-    )
+named_wrapper! {
+    /// Creates an exclusive v4 named container and collectively writes its first record.
+    /// Keys are nonempty UTF-8 (at most 1024 bytes), without NUL; slashes are literal.
+    /// Container offsets must fit MPI_Offset; local transfer counts and subarray
+    /// dimensions must fit native MPI integers. Each record's local payload is limited
+    /// to 2147483647 bytes/rank (`local_elements * scalar_width`; for `f64`, up to
+    /// 268435455 elements), which is not a whole-container cap. If any rank exceeds
+    /// it, every rank returns `NamedIoError::Io(IoError::SizeLimit { what: "MPI local
+    /// byte count" })` before packing or staging that record.
+    write write_mpi_named => (false, None)
 }
-
-/// Appends an independently committed record without modifying the committed prefix.
-/// Each appended record is independently limited to 2147483647 bytes/rank
-/// (`local_elements * scalar_width`; for `f64`, up to 268435455 elements), not
-/// the whole container; every rank returns the same wrapped `SizeLimit` as
-/// [`write_mpi_named`] before packing or staging that record. Duplicate keys and
-/// malformed or incomplete tails are rejected before writing.
-pub fn append_mpi_named<
-    P: AsRef<Path>,
-    S: AsRef<str>,
-    T: IoElement,
-    const N: usize,
-    const M: usize,
->(
-    path: P,
-    name: S,
-    view: PencilArrayView<'_, T, N, M>,
-) -> Result<(), NamedIoError> {
-    write_named(path.as_ref(), name.as_ref(), view, true, false, None, false)
+named_wrapper! {
+    /// Create a named MPI container with explicit native controls. Applies the same
+    /// per-record MPI local payload limit as [`write_mpi_named`].
+    write write_mpi_named_with_options, options: &MpiIoOptions => (false, Some(options))
 }
-
-/// Append a new name with native controls. Same-file writers require external
-/// serialization. Applies the same per-record MPI local payload limit as
-/// [`append_mpi_named`].
-pub fn append_mpi_named_with_options<
-    P: AsRef<Path>,
-    S: AsRef<str>,
-    T: IoElement,
-    const N: usize,
-    const M: usize,
->(
-    path: P,
-    name: S,
-    view: PencilArrayView<'_, T, N, M>,
-    options: &MpiIoOptions,
-) -> Result<(), NamedIoError> {
-    write_named(
-        path.as_ref(),
-        name.as_ref(),
-        view,
-        true,
-        false,
-        Some(options),
-        false,
-    )
+named_wrapper! {
+    /// Appends an independently committed record without modifying the committed prefix.
+    /// Each appended record is independently limited to 2147483647 bytes/rank
+    /// (`local_elements * scalar_width`; for `f64`, up to 268435455 elements), not
+    /// the whole container; every rank returns the same wrapped `SizeLimit` as
+    /// [`write_mpi_named`] before packing or staging that record. Duplicate keys and
+    /// malformed or incomplete tails are rejected before writing.
+    write append_mpi_named => (true, None)
+}
+named_wrapper! {
+    /// Append a new name with native controls. Same-file writers require external
+    /// serialization. Applies the same per-record MPI local payload limit as
+    /// [`append_mpi_named`].
+    write append_mpi_named_with_options, options: &MpiIoOptions => (true, Some(options))
 }
 
 /// Writes a prepared named collection after its caller agreed the options.
@@ -1088,212 +953,79 @@ pub(crate) fn write_named_target<T: IoElement, const N: usize, const M: usize>(
     write_named(path, name, view, append, false, Some(options), true)
 }
 
-/// The preflight shared by single named writes and reads.
-///
-/// Descriptor, name and options agreements are skipped only when the caller
-/// already agreed them; path preparation is always performed. The layout keeps
-/// the caller's existing phase name.
-#[allow(clippy::too_many_arguments)]
-fn named_preflight<T: IoElement, const N: usize, const M: usize>(
-    comm: &CartesianCommunicator,
-    path: &Path,
-    name: &str,
-    options: Option<&MpiIoOptions>,
-    operation: u64,
-    agreed: bool,
-    pencil: &Pencil<N, M>,
-    extra: &[usize],
-    local_shape: &[usize; N],
-    ranges: &[Range<usize>; N],
-    len: usize,
-    layout_phase: &'static str,
-) -> Result<(CString, MpiLayout), NamedIoError> {
-    if !agreed {
-        crate::mpi_io::descriptor_agreement(
-            comm,
-            path,
-            operation,
-            pencil,
-            extra,
-            T::CODE,
-            T::WIDTH,
-        )?;
-        agree_name(comm, name)?;
-        if let Some(options) = options {
-            agree_options(comm, options, &[])?;
-        }
-    }
-    let pc = prepared(comm, path_cstring(path), "named path preparation")?;
-    let layout = crate::mpi_io::prepared_layout(
-        comm,
-        pencil.global_shape(),
-        extra,
-        local_shape,
-        ranges,
-        len,
-        T::WIDTH,
-        layout_phase,
-    )
-    .map_err(NamedIoError::Io)?;
-    Ok((pc, layout))
+pub(crate) struct NamedProfile {
+    pub(crate) write_layout: &'static str,
+    pub(crate) payload_packing: &'static str,
+    pub(crate) record_prep: &'static str,
+    pub(crate) write_datatype: &'static str,
+    pub(crate) header_flush: &'static str,
+    pub(crate) write_phases: crate::mpi_io::WritePhases,
+    pub(crate) commit_uncertain: &'static str,
+    pub(crate) read_layout: &'static str,
+    pub(crate) read_buffer_what: &'static str,
+    pub(crate) read_size: &'static str,
+    pub(crate) read_metadata: Option<&'static str>,
+    pub(crate) read_datatype: &'static str,
+    pub(crate) staging: &'static str,
+    pub(crate) read_phases: crate::mpi_io::ReadPhases,
 }
 
-fn write_named<T: IoElement, const N: usize, const M: usize>(
-    path: &Path,
-    name: &str,
-    view: PencilArrayView<'_, T, N, M>,
-    append: bool,
-    inject_post_cleanup_failure: bool,
-    options: Option<&MpiIoOptions>,
-    agreed: bool,
-) -> Result<(), NamedIoError> {
-    let comm = view.pencil().topology().communicator();
-    let operation = if options.is_some() {
-        if append {
-            OP_APPEND_OPTIONS
-        } else {
-            OP_WRITE_OPTIONS
-        }
-    } else if append {
-        OP_APPEND
-    } else {
-        OP_WRITE
-    };
-    let (pc, layout) = named_preflight::<T, N, M>(
-        comm,
-        path,
-        name,
-        options,
-        operation,
-        agreed,
-        view.pencil(),
-        view.extra_shape().dimensions(),
-        &view.local_spatial_shape(),
-        view.pencil().local_ranges(),
-        view.len(),
-        "named layout preparation",
-    )?;
-    let packed = prepared(comm, pack_view(&view), "named payload packing")?;
-    // Build bounded metadata before opening. Append adjusts only the absolute end.
-    let (head, record_len) = record(comm, name, &view, 0, "named record preparation")?;
-    if options.is_some() && !agreed {
-        crate::options::agree_decomposition(view.pencil())?;
-    }
-    let info = options
-        .map(|options| InfoGuard::new(comm, options))
-        .transpose()?;
-    let native_info = info.as_ref().map_or_else(ffi::info_null, |i| i.raw);
-    let mode = if append {
-        FileOpenMode::Update
-    } else {
-        FileOpenMode::Write
-    };
-    let mut mutated = false;
-    let mut marker_attempted = false;
-    let header = (!append).then(mpi_protocol_kernel::named_container_header);
-    let result = open_named(comm, &pc, mode, info.as_ref())?.run_with_handler(
-        info,
-        "named file error-handler setup",
-        |scope| {
-            let raw = scope.file();
-            let offset = if append {
-                let (records, tail, size) = scan_file(comm, raw)?;
-                if tail != size {
-                    return Err(NamedIoError::InvalidTail);
-                }
-                if records.iter().any(|r| r.name == name.as_bytes()) {
-                    return Err(NamedIoError::DuplicateName);
-                }
-                size
-            } else {
-                CONTAINER_BYTES
-            };
-            let end = offset
-                .checked_add(record_len)
-                .filter(|&n| i64::try_from(n).is_ok())
-                .ok_or(IoError::SizeLimit {
-                    what: "named container",
-                })?;
-            append_record(
-                comm,
-                RecordAppend {
-                    file: raw,
-                    info: native_info,
-                    mode: options.map_or(MpiIoMode::Collective, |o| o.mode),
-                    layout: &layout,
-                    datatype_phase: "named datatype",
-                    container_header: header.as_ref().map(|header| header.as_slice()),
-                    offset,
-                    head: &head,
-                    header_flush_phase: "named header flush",
-                    packed: &packed,
-                    end,
-                    phases: crate::mpi_io::WritePhases {
-                        payload_view: "named payload view",
-                        payload_write: "named payload write",
-                        payload_flush: "named payload flush",
-                        marker_view: "named marker view",
-                        marker_write: "named metadata write",
-                        marker_flush: "named marker flush",
-                    },
-                },
-                &mut scope.datatype,
-                &mut mutated,
-                &mut marker_attempted,
-            )?;
-            Ok(())
-        },
-    );
-    let cleanup = post_cleanup_gate(
-        comm,
-        inject_post_cleanup_failure,
-        IoError::CommitUncertain {
-            stage: "named post-cleanup result",
-        },
-        None,
-    )
-    .map_err(NamedIoError::from);
-    finish_record_commit(result, cleanup, marker_attempted, "named commit or cleanup")
-}
+const SINGLE_PROFILE: NamedProfile = NamedProfile {
+    write_layout: "named layout preparation",
+    payload_packing: "named payload packing",
+    record_prep: "named record preparation",
+    write_datatype: "named datatype",
+    header_flush: "named header flush",
+    write_phases: crate::mpi_io::WritePhases {
+        payload_view: "named payload view",
+        payload_write: "named payload write",
+        payload_flush: "named payload flush",
+        marker_view: "named marker view",
+        marker_write: "named metadata write",
+        marker_flush: "named marker flush",
+    },
+    commit_uncertain: "named commit or cleanup",
+    read_layout: "named read layout",
+    read_buffer_what: "named read buffer",
+    read_size: "named read size",
+    read_metadata: None,
+    read_datatype: "named read datatype",
+    staging: "named physical staging",
+    read_phases: crate::mpi_io::ReadPhases {
+        view: "named read view",
+        payload: "named payload read",
+    },
+};
 
-fn write_metadata<C: CommunicatorCollectives>(
-    comm: &C,
-    file: ffi::MPI_File,
-    offset: usize,
-    bytes: &[u8],
-) -> Result<(), NamedIoError> {
-    write_root_bytes(comm, file, offset as i64, bytes, "named metadata write")
-        .map_err(|(agreement, _)| agreement.into())
-}
-
-struct RecordAppend<'a> {
-    file: ffi::MPI_File,
-    info: ffi::MPI_Info,
-    mode: MpiIoMode,
-    layout: &'a MpiLayout,
-    datatype_phase: &'static str,
-    container_header: Option<&'a [u8]>,
-    offset: usize,
-    head: &'a [u8],
-    header_flush_phase: &'static str,
-    packed: &'a [u8],
-    end: usize,
-    phases: crate::mpi_io::WritePhases,
-}
-
-struct RecordRead<'a> {
-    file: ffi::MPI_File,
-    info: ffi::MPI_Info,
-    mode: MpiIoMode,
-    layout: &'a MpiLayout,
-    datatype_phase: &'static str,
-    payload_offset: usize,
-    staging_phase: &'static str,
-    phases: crate::mpi_io::ReadPhases,
-}
+pub(crate) const SESSION_PROFILE: NamedProfile = NamedProfile {
+    write_layout: "session write layout",
+    payload_packing: "session payload packing",
+    record_prep: "session record preparation",
+    write_datatype: "session write datatype",
+    header_flush: "session header flush",
+    write_phases: crate::mpi_io::WritePhases {
+        payload_view: "session write view",
+        payload_write: "session payload write",
+        payload_flush: "session payload flush",
+        marker_view: "session byte view reset",
+        marker_write: "named metadata write",
+        marker_flush: "session marker flush",
+    },
+    commit_uncertain: "session append or operation cleanup",
+    read_layout: "session read layout",
+    read_buffer_what: "session read buffer",
+    read_size: "session read size",
+    read_metadata: Some("session read metadata"),
+    read_datatype: "session read datatype",
+    staging: "session physical staging",
+    read_phases: crate::mpi_io::ReadPhases {
+        view: "session read view",
+        payload: "session payload read",
+    },
+};
 
 #[derive(Debug, thiserror::Error)]
-enum RecordError {
+pub(crate) enum RecordError {
     #[error(transparent)]
     Named(NamedIoError),
     #[error(transparent)]
@@ -1309,41 +1041,285 @@ impl From<RecordError> for NamedIoError {
     }
 }
 
-fn append_record(
+pub(crate) fn ensure_complete_tail(tail: usize, size: usize) -> Result<usize, NamedIoError> {
+    (tail == size)
+        .then_some(size)
+        .ok_or(NamedIoError::InvalidTail)
+}
+
+pub(crate) fn check_append_target(
+    (records, tail, size): (Vec<Rec>, usize, usize),
+    name: &str,
+    max_records: Option<usize>,
+) -> Result<usize, RecordError> {
+    ensure_complete_tail(tail, size).map_err(RecordError::Named)?;
+    if records.iter().any(|r| r.name == name.as_bytes()) {
+        return Err(RecordError::Named(NamedIoError::DuplicateName));
+    }
+    if max_records.is_some_and(|max| records.len() == max) {
+        return Err(RecordError::Io(IoError::SizeLimit {
+            what: "session records",
+        }));
+    }
+    Ok(size)
+}
+
+pub(crate) fn find_matching_record<T: IoElement>(
     comm: &CartesianCommunicator,
-    request: RecordAppend<'_>,
+    records: &[Rec],
+    name: &str,
+    global: &[usize],
+    extra: &[usize],
+    agree_metadata: Option<&'static str>,
+) -> Result<usize, RecordError> {
+    let rec = records
+        .iter()
+        .find(|r| r.name == name.as_bytes())
+        .ok_or(RecordError::Named(NamedIoError::NotFound))?;
+    let matches =
+        rec.typ == T::CODE && rec.width == T::WIDTH && rec.global == global && rec.extra == extra;
+    match agree_metadata {
+        Some(phase) => agree_phase(comm, matches, phase).map_err(RecordError::Io)?,
+        None if !matches => {
+            return Err(RecordError::Io(IoError::MetadataMismatch {
+                field: "named record",
+            }));
+        }
+        None => {}
+    }
+    Ok(rec.payload_offset)
+}
+
+pub(crate) fn prepare_write_payload<T: IoElement, const N: usize, const M: usize>(
+    profile: &NamedProfile,
+    comm: &CartesianCommunicator,
+    view: &PencilArrayView<'_, T, N, M>,
+) -> Result<(MpiLayout, Vec<u8>), NamedIoError> {
+    let layout = crate::mpi_io::prepared_layout(
+        comm,
+        view.pencil().global_shape(),
+        view.extra_shape().dimensions(),
+        &view.local_spatial_shape(),
+        view.pencil().local_ranges(),
+        view.len(),
+        T::WIDTH,
+        profile.write_layout,
+    )
+    .map_err(NamedIoError::Io)?;
+    let packed = prepared(comm, pack_view(view), profile.payload_packing)?;
+    Ok((layout, packed))
+}
+
+pub(crate) fn prepare_read_target<T: IoElement, const N: usize, const M: usize>(
+    profile: &NamedProfile,
+    comm: &CartesianCommunicator,
+    target: &ReadTarget<'_, '_, T, N, M>,
+    packed: &mut Vec<u8>,
+) -> Result<MpiLayout, NamedIoError> {
+    let layout = crate::mpi_io::prepared_layout(
+        comm,
+        target.pencil().global_shape(),
+        target.extra(),
+        &target.local_spatial_shape(),
+        target.pencil().local_ranges(),
+        target.len(),
+        T::WIDTH,
+        profile.read_layout,
+    )
+    .map_err(NamedIoError::Io)?;
+    let size = prepared(
+        comm,
+        target
+            .len()
+            .checked_mul(T::WIDTH)
+            .ok_or(IoError::SizeLimit {
+                what: profile.read_buffer_what,
+            }),
+        profile.read_size,
+    )?;
+    allocate(comm, packed, size)?;
+    Ok(layout)
+}
+
+fn preflight_path<T: IoElement, const N: usize, const M: usize>(
+    path: &Path,
+    name: &str,
+    options: Option<&MpiIoOptions>,
+    operation: u64,
+    agreed: bool,
+    pencil: &Pencil<N, M>,
+    extra: &[usize],
+) -> Result<CString, NamedIoError> {
+    let comm = pencil.topology().communicator();
+    if !agreed {
+        crate::mpi_io::descriptor_agreement(
+            comm,
+            path,
+            operation,
+            pencil,
+            extra,
+            T::CODE,
+            T::WIDTH,
+        )?;
+        agree_name(comm, name)?;
+        if let Some(options) = options {
+            agree_options(comm, options, &[])?;
+        }
+    }
+    prepared(comm, path_cstring(path), "named path preparation")
+}
+
+fn open_named_ready<'c, const N: usize, const M: usize>(
+    comm: &'c CartesianCommunicator,
+    pc: &CString,
+    pencil: &Pencil<N, M>,
+    options: Option<&MpiIoOptions>,
+    agreed: bool,
+    mode: FileOpenMode,
+) -> Result<(NativeFileScope<'c>, Option<InfoGuard>, ffi::MPI_Info), NamedIoError> {
+    if options.is_some() && !agreed {
+        crate::options::agree_decomposition(pencil)?;
+    }
+    let info = options.map(|o| InfoGuard::new(comm, o)).transpose()?;
+    let native_info = info.as_ref().map_or_else(ffi::info_null, |i| i.raw);
+    let scope = open_named(comm, pc, mode, info.as_ref())?;
+    Ok((scope, info, native_info))
+}
+
+pub(crate) fn write_named<T: IoElement, const N: usize, const M: usize>(
+    path: &Path,
+    name: &str,
+    view: PencilArrayView<'_, T, N, M>,
+    append: bool,
+    inject_post_cleanup_failure: bool,
+    options: Option<&MpiIoOptions>,
+    agreed: bool,
+) -> Result<(), NamedIoError> {
+    let comm = view.pencil().topology().communicator();
+    let operation = match (options.is_some(), append) {
+        (true, true) => OP_APPEND_OPTIONS,
+        (true, false) => OP_WRITE_OPTIONS,
+        (false, true) => OP_APPEND,
+        (false, false) => OP_WRITE,
+    };
+    let pc = preflight_path::<T, N, M>(
+        path,
+        name,
+        options,
+        operation,
+        agreed,
+        view.pencil(),
+        view.extra_shape().dimensions(),
+    )?;
+    let (layout, packed) = prepare_write_payload(&SINGLE_PROFILE, comm, &view)?;
+    let (head, record_len) = record(comm, name, &view, 0, SINGLE_PROFILE.record_prep)?;
+    let mode = if append {
+        FileOpenMode::Update
+    } else {
+        FileOpenMode::Write
+    };
+    let (scope, info, native_info) =
+        open_named_ready(comm, &pc, view.pencil(), options, agreed, mode)?;
+    let (mut mutated, mut marker_attempted) = (false, false);
+    let header = (!append).then(mpi_protocol_kernel::named_container_header);
+    let result: Result<_, NamedIoError> =
+        scope.run_with_handler(info, "named file error-handler setup", false, |scope| {
+            let raw = scope.file();
+            let offset = if append {
+                check_append_target(scan_file(comm, raw)?, name, None)?
+            } else {
+                CONTAINER_BYTES
+            };
+            let end = offset
+                .checked_add(record_len)
+                .filter(|&n| i64::try_from(n).is_ok())
+                .ok_or(IoError::SizeLimit {
+                    what: "named container",
+                })?;
+            Ok(append_record(
+                &SINGLE_PROFILE,
+                comm,
+                raw,
+                native_info,
+                options.map_or(MpiIoMode::Collective, |o| o.mode),
+                &layout,
+                header.as_ref().map(|h| h.as_slice()),
+                offset,
+                &head,
+                &packed,
+                end,
+                &mut scope.datatype,
+                &mut mutated,
+                &mut marker_attempted,
+            )?)
+        });
+    let cleanup = post_cleanup_gate(
+        comm,
+        inject_post_cleanup_failure,
+        IoError::CommitUncertain {
+            stage: "named post-cleanup result",
+        },
+        None,
+    )
+    .map_err(NamedIoError::from);
+    finish_record_commit(
+        result,
+        cleanup,
+        marker_attempted,
+        SINGLE_PROFILE.commit_uncertain,
+    )
+}
+
+fn write_metadata<C: CommunicatorCollectives>(
+    comm: &C,
+    file: ffi::MPI_File,
+    offset: usize,
+    bytes: &[u8],
+) -> Result<(), NamedIoError> {
+    write_root_bytes(comm, file, offset as i64, bytes, "named metadata write")
+        .map_err(|(agreement, _)| agreement.into())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_record(
+    profile: &NamedProfile,
+    comm: &CartesianCommunicator,
+    file: ffi::MPI_File,
+    info: ffi::MPI_Info,
+    mode: MpiIoMode,
+    layout: &MpiLayout,
+    container_header: Option<&[u8]>,
+    offset: usize,
+    head: &[u8],
+    packed: &[u8],
+    end: usize,
     datatype: &mut Option<DatatypeGuard>,
     mutated: &mut bool,
     marker_attempted: &mut bool,
 ) -> Result<(), RecordError> {
     let (native, filetype) =
-        create_subarray_datatype(comm, request.layout, || IoError::CollectivePrecondition {
-            phase: request.datatype_phase,
+        create_subarray_datatype(comm, layout, || IoError::CollectivePrecondition {
+            phase: profile.write_datatype,
         })
         .map_err(RecordError::Io)?;
     *datatype = native;
     *mutated = true;
-    if let Some(header) = request.container_header {
-        write_metadata(comm, request.file, 0, header).map_err(RecordError::Named)?;
+    if let Some(header) = container_header {
+        write_metadata(comm, file, 0, header).map_err(RecordError::Named)?;
     }
-    write_metadata(comm, request.file, request.offset, request.head).map_err(RecordError::Named)?;
-    agree_phase(
-        comm,
-        ffi::file_sync(request.file) == ffi::MPI_SUCCESS as i32,
-        request.header_flush_phase,
-    )
-    .map_err(RecordError::Io)?;
+    write_metadata(comm, file, offset, head).map_err(RecordError::Named)?;
+    crate::mpi_io::sync_agreed(comm, file, profile.header_flush).map_err(RecordError::Io)?;
     crate::mpi_io::write_payload_and_commit(
         comm,
-        request.file,
-        request.info,
-        request.mode,
-        (request.offset + request.head.len()) as i64,
-        request.packed,
+        file,
+        info,
+        mode,
+        (offset + head.len()) as i64,
+        packed,
         filetype,
         None,
-        (request.end - 8) as i64,
-        request.phases,
+        (end - 8) as i64,
+        profile.write_phases,
         marker_attempted,
     )
     .map_err(|error| RecordError::Io(crate::mpi_io::write_payload_error(error)))
@@ -1365,68 +1341,52 @@ fn finish_record_commit<E: From<IoError>>(
     cleanup
 }
 
-fn read_record_payload<Plan>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_record_payload<Plan>(
+    profile: &NamedProfile,
     comm: &CartesianCommunicator,
-    request: RecordRead<'_>,
+    file: ffi::MPI_File,
+    info: ffi::MPI_Info,
+    mode: MpiIoMode,
+    layout: &MpiLayout,
+    payload_offset: usize,
     packed: &mut [u8],
     datatype: &mut Option<DatatypeGuard>,
     prepare_decode: impl FnOnce(&[u8]) -> Result<Plan, IoError>,
 ) -> Result<Plan, RecordError> {
     let (native, filetype) =
-        create_subarray_datatype(comm, request.layout, || IoError::CollectivePrecondition {
-            phase: request.datatype_phase,
+        create_subarray_datatype(comm, layout, || IoError::CollectivePrecondition {
+            phase: profile.read_datatype,
         })
         .map_err(RecordError::Io)?;
     *datatype = native;
     crate::mpi_io::read_payload(
         comm,
-        request.file,
-        request.info,
-        request.mode,
-        request.payload_offset as i64,
+        file,
+        info,
+        mode,
+        payload_offset as i64,
         filetype,
         packed,
-        request.phases,
+        profile.read_phases,
     )
     .map_err(|error| RecordError::Io(read_payload_error(error)))?;
-    prepared(comm, prepare_decode(packed), request.staging_phase).map_err(RecordError::Named)
+    prepared(comm, prepare_decode(packed), profile.staging).map_err(RecordError::Named)
 }
 
-/// Reads a committed named record using collective MPI payload I/O.
-/// A damaged tail does not hide earlier records. The destination changes only
-/// after staging, native cleanup, and final collective success. Each record is
-/// subject to the 2147483647 bytes/rank local payload limit described by
-/// [`write_mpi_named`]; a rejected read leaves the destination unchanged.
-pub fn read_mpi_named<
-    P: AsRef<Path>,
-    S: AsRef<str>,
-    T: IoElement,
-    const N: usize,
-    const M: usize,
->(
-    path: P,
-    name: S,
-    view: PencilArrayViewMut<'_, T, N, M>,
-) -> Result<(), NamedIoError> {
-    read_named(path.as_ref(), name.as_ref(), view, false, None)
+named_wrapper! {
+    /// Reads a committed named record using collective MPI payload I/O.
+    /// A damaged tail does not hide earlier records. The destination changes only
+    /// after staging, native cleanup, and final collective success. Each record is
+    /// subject to the 2147483647 bytes/rank local payload limit described by
+    /// [`write_mpi_named`]; a rejected read leaves the destination unchanged.
+    read read_mpi_named => None
 }
-
-/// Read a named MPI payload with explicit native controls. Applies the same
-/// per-record MPI local payload limit and destination guarantee as
-/// [`read_mpi_named`].
-pub fn read_mpi_named_with_options<
-    P: AsRef<Path>,
-    S: AsRef<str>,
-    T: IoElement,
-    const N: usize,
-    const M: usize,
->(
-    path: P,
-    name: S,
-    view: PencilArrayViewMut<'_, T, N, M>,
-    options: &MpiIoOptions,
-) -> Result<(), NamedIoError> {
-    read_named(path.as_ref(), name.as_ref(), view, false, Some(options))
+named_wrapper! {
+    /// Read a named MPI payload with explicit native controls. Applies the same
+    /// per-record MPI local payload limit and destination guarantee as
+    /// [`read_mpi_named`].
+    read read_mpi_named_with_options, options: &MpiIoOptions => Some(options)
 }
 
 /// Reads into a single view or a collection of member views using one byte
@@ -1440,7 +1400,7 @@ pub(crate) fn read_named_target<T: IoElement, const N: usize, const M: usize>(
     read_named_inner(path, name, target, false, options, true)
 }
 
-fn read_named<T: IoElement, const N: usize, const M: usize>(
+pub(crate) fn read_named<T: IoElement, const N: usize, const M: usize>(
     path: &Path,
     name: &str,
     view: PencilArrayViewMut<'_, T, N, M>,
@@ -1465,7 +1425,6 @@ fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
     options: Option<&MpiIoOptions>,
     agreed: bool,
 ) -> Result<(), NamedIoError> {
-    // Take the reserved staging out before borrowing the target's metadata.
     let mut packed = target.take_staging();
     let comm = target.pencil().topology().communicator();
     let operation = if options.is_some() {
@@ -1473,8 +1432,7 @@ fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
     } else {
         OP_READ
     };
-    let (pc, layout) = named_preflight::<T, N, M>(
-        comm,
+    let pc = preflight_path::<T, N, M>(
         path,
         name,
         options,
@@ -1482,68 +1440,41 @@ fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
         agreed,
         target.pencil(),
         target.extra(),
-        &target.local_spatial_shape(),
-        target.pencil().local_ranges(),
-        target.len(),
-        "named read layout",
     )?;
-    let size = target
-        .len()
-        .checked_mul(T::WIDTH)
-        .ok_or(IoError::SizeLimit {
-            what: "named read buffer",
-        });
-    let size = prepared(comm, size, "named read size")?;
-    allocate(comm, &mut packed, size)?;
-    if options.is_some() && !agreed {
-        crate::options::agree_decomposition(target.pencil())?;
-    }
-    let info = options
-        .map(|options| InfoGuard::new(comm, options))
-        .transpose()?;
-    let native_info = info.as_ref().map_or_else(ffi::info_null, |i| i.raw);
-    let result = open_named(comm, &pc, FileOpenMode::Read, info.as_ref())?.run_with_handler(
-        info,
-        "named file error-handler setup",
-        |scope| {
+    let layout = prepare_read_target::<T, N, M>(&SINGLE_PROFILE, comm, &target, &mut packed)?;
+    let (scope, info, native_info) = open_named_ready(
+        comm,
+        &pc,
+        target.pencil(),
+        options,
+        agreed,
+        FileOpenMode::Read,
+    )?;
+    let result: Result<_, NamedIoError> =
+        scope.run_with_handler(info, "named file error-handler setup", false, |scope| {
             let raw = scope.file();
             let (records, _, _) = scan_file(comm, raw)?;
-            let record = records
-                .iter()
-                .find(|r| r.name == name.as_bytes())
-                .ok_or(NamedIoError::NotFound)?;
-            if record.typ != T::CODE
-                || record.width != T::WIDTH
-                || record.global != target.pencil().global_shape()
-                || record.extra != target.extra()
-            {
-                return Err(IoError::MetadataMismatch {
-                    field: "named record",
-                }
-                .into());
-            }
-            read_record_payload(
+            let payload_offset = find_matching_record::<T>(
                 comm,
-                RecordRead {
-                    file: raw,
-                    info: native_info,
-                    mode: options.map_or(MpiIoMode::Collective, |o| o.mode),
-                    layout: &layout,
-                    datatype_phase: "named read datatype",
-                    payload_offset: record.payload_offset,
-                    staging_phase: "named physical staging",
-                    phases: crate::mpi_io::ReadPhases {
-                        view: "named read view",
-                        payload: "named payload read",
-                    },
-                },
+                &records,
+                name,
+                target.pencil().global_shape(),
+                target.extra(),
+                SINGLE_PROFILE.read_metadata,
+            )?;
+            Ok(read_record_payload(
+                &SINGLE_PROFILE,
+                comm,
+                raw,
+                native_info,
+                options.map_or(MpiIoMode::Collective, |o| o.mode),
+                &layout,
+                payload_offset,
                 &mut packed,
                 &mut scope.datatype,
                 |packed| target.prepare(packed),
-            )
-            .map_err(NamedIoError::from)
-        },
-    );
+            )?)
+        });
     let cleanup = post_cleanup_gate(
         comm,
         crate::mpi_io::post_cleanup_failure_injected(inject_post_cleanup_failure),
@@ -1557,22 +1488,4 @@ fn read_named_inner<T: IoElement, const N: usize, const M: usize>(
     cleanup?;
     target.commit(plan, &packed);
     Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn read_with_cleanup_failure<T: IoElement, const N: usize, const M: usize>(
-    path: &Path,
-    name: &str,
-    view: PencilArrayViewMut<'_, T, N, M>,
-) -> Result<(), NamedIoError> {
-    read_named(path, name, view, true, None)
-}
-
-#[cfg(test)]
-pub(crate) fn write_with_commit_uncertainty<T: IoElement, const N: usize, const M: usize>(
-    path: &Path,
-    name: &str,
-    view: PencilArrayView<'_, T, N, M>,
-) -> Result<(), NamedIoError> {
-    write_named(path, name, view, false, true, None, false)
 }

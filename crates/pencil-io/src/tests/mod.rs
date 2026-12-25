@@ -664,16 +664,23 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
 
     let named_path = directory.join("named-uncertain.pio");
     reset_file(&world, &named_path);
-    let named_error =
-        crate::named_mpi::write_with_commit_uncertainty(&named_path, "A/温度", source.view())
-            .expect_err("named post-marker uncertainty");
+    let named_error = crate::named_mpi::write_named(
+        &named_path,
+        "A/温度",
+        source.view(),
+        false,
+        true,
+        None,
+        false,
+    )
+    .expect_err("named post-marker uncertainty");
     assert!(matches!(
         named_error,
         super::NamedIoError::Io(IoError::CommitUncertain { .. })
     ));
     let before = destination.as_slice().to_vec();
     keeps_errhandler(dest_comm, || {
-        crate::named_mpi::read_with_cleanup_failure(&named_path, "A/温度", destination.view_mut())
+        crate::named_mpi::read_named(&named_path, "A/温度", destination.view_mut(), true, None)
             .expect_err("named post-cleanup failure");
     });
     assert_eq!(destination.as_slice(), before);

@@ -1,14 +1,13 @@
 use crate::format::IoElement;
 use crate::hdf5_io::{self, Hdf5Settings};
-use crate::{IoError, MpiIoMode};
+use crate::{IoError, MpiIoMode, MpiIoOptions};
 use pencil_array::{PencilArrayView, PencilArrayViewMut};
 use std::path::Path;
 
 /// Parallel HDF5 read controls. All ranks participate even in independent mode.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Hdf5ReadOptions {
-    pub(crate) mode: MpiIoMode,
-    pub(crate) hints: Vec<(String, String)>,
+    pub(crate) mpi: MpiIoOptions,
 }
 /// Parallel HDF5 write controls.
 ///
@@ -17,35 +16,28 @@ pub struct Hdf5ReadOptions {
 /// resize an existing dataset.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Hdf5WriteOptions {
-    pub(crate) mode: MpiIoMode,
-    pub(crate) hints: Vec<(String, String)>,
+    pub(crate) mpi: MpiIoOptions,
     pub(crate) chunks: Option<Vec<usize>>,
     pub(crate) shuffle: bool,
     pub(crate) deflate: Option<u8>,
 }
 
-macro_rules! hint_method {
-    () => {
-        /// Add a native MPI hint; duplicates and invalid strings fail collectively.
-        pub fn hint(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-            self.hints.push((key.into(), value.into()));
-            self.hints.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            self
-        }
-    };
-}
 impl Hdf5ReadOptions {
     /// Select native payload mode.
     pub fn mode(mut self, mode: MpiIoMode) -> Self {
-        self.mode = mode;
+        self.mpi.mode = mode;
         self
     }
-    hint_method!();
+    /// Add a native MPI hint; duplicates and invalid strings fail collectively.
+    pub fn hint(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.mpi = self.mpi.hint(key, value);
+        self
+    }
     pub(crate) fn settings(&self) -> Hdf5Settings<'_> {
         Hdf5Settings {
-            collective: self.mode == MpiIoMode::Collective,
+            collective: self.mpi.mode == MpiIoMode::Collective,
             chunks: None,
-            hints: &self.hints,
+            hints: &self.mpi.hints,
             explicit: true,
             agreement: crate::hdf5_io::Agreement::Fresh,
             shuffle: false,
@@ -56,7 +48,7 @@ impl Hdf5ReadOptions {
 impl Hdf5WriteOptions {
     /// Select native payload mode.
     pub fn mode(mut self, mode: MpiIoMode) -> Self {
-        self.mode = mode;
+        self.mpi.mode = mode;
         self
     }
     /// Set native HDF5 chunk extents in canonical logical order.
@@ -75,12 +67,16 @@ impl Hdf5WriteOptions {
         self.deflate = Some(level);
         self
     }
-    hint_method!();
+    /// Add a native MPI hint; duplicates and invalid strings fail collectively.
+    pub fn hint(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.mpi = self.mpi.hint(key, value);
+        self
+    }
     pub(crate) fn settings(&self) -> Hdf5Settings<'_> {
         Hdf5Settings {
-            collective: self.mode == MpiIoMode::Collective,
+            collective: self.mpi.mode == MpiIoMode::Collective,
             chunks: self.chunks.as_deref(),
-            hints: &self.hints,
+            hints: &self.mpi.hints,
             explicit: true,
             agreement: crate::hdf5_io::Agreement::Fresh,
             shuffle: self.shuffle,

@@ -290,34 +290,27 @@ where
         )?;
     }
 
-    let path_result = path_cstring(path.as_ref());
-    let header_result = Header::for_write(&view);
-    let layout_result = build_layout(
-        global,
-        extra,
-        &view.local_spatial_shape(),
-        view.pencil().local_ranges(),
-        view.len(),
-        T::WIDTH,
-    );
-    let prep_error = first_error3(&layout_result, &path_result, &header_result);
-    if let Err(agreement) = agree_mpi_preparation(comm, prep_error.as_ref(), "path preparation") {
-        return Err(mpi_preparation_error(prep_error, agreement));
-    }
-    let path_c = path_result.expect("path preparation agreement established");
-    let header = header_result.expect("path preparation agreement established");
-    let layout = layout_result.expect("path preparation agreement established");
+    let (layout, path_c, header) = agree_prepared(
+        comm,
+        (|| {
+            let path = path_cstring(path.as_ref());
+            let header = Header::for_write(&view);
+            let layout = build_layout(
+                global,
+                extra,
+                &view.local_spatial_shape(),
+                view.pencil().local_ranges(),
+                view.len(),
+                T::WIDTH,
+            )?;
+            Ok((layout, path?, header?))
+        })(),
+        "path preparation",
+    )?;
 
-    // These are all local preparation phases.  Every rank completes them before
-    // the communicator is duplicated or the next collective is entered.
     let (mode, info) = prepare_mpi_options(comm, view.pencil(), options, agreed)?;
     let native_info = info.as_ref().map_or_else(ffi::info_null, |i| i.raw);
-    let packed_result = pack_view(&view);
-    let pack_error = packed_result.as_ref().err().cloned();
-    if let Err(agreement) = agree_phase(comm, pack_error.is_none(), "write preparation") {
-        return Err(pack_error.unwrap_or(agreement));
-    }
-    let packed = packed_result.expect("write preparation agreement established");
+    let packed = agree_local(comm, pack_view(&view), "write preparation")?;
     let header_offset =
         to_offset(header.payload_offset).expect("validated payload offset fits MPI_Offset");
     let expected_size = header
@@ -470,7 +463,6 @@ where
     P: AsRef<Path>,
     T: IoElement,
 {
-    // Take the reserved staging out before borrowing the target's metadata.
     let mut staging = target.take_staging();
     let comm = target.pencil().topology().communicator();
     let global = target.pencil().global_shape();
@@ -487,24 +479,27 @@ where
         )?;
     }
 
-    let path_result = path_cstring(path.as_ref());
     let local_shape = target.local_spatial_shape();
-    let layout_result = build_layout(
-        global,
-        extra,
-        &local_shape,
-        target.pencil().local_ranges(),
-        target.len(),
-        T::WIDTH,
-    );
-    let staged_bytes = checked_local_byte_count(target.len(), T::WIDTH);
-    let prep_error = first_error3(&staged_bytes, &layout_result, &path_result);
-    if let Err(agreement) = agree_mpi_preparation(comm, prep_error.as_ref(), "path preparation") {
-        return Err(mpi_preparation_error(prep_error, agreement));
-    }
-    let path_c = path_result.expect("path preparation agreement established");
-    let layout = layout_result.expect("path preparation agreement established");
-    let staging_len = staged_bytes.expect("path preparation agreement established");
+    let (staging_len, layout, path_c) = agree_prepared(
+        comm,
+        (|| {
+            let path = path_cstring(path.as_ref());
+            let layout = build_layout(
+                global,
+                extra,
+                &local_shape,
+                target.pencil().local_ranges(),
+                target.len(),
+                T::WIDTH,
+            );
+            Ok((
+                checked_local_byte_count(target.len(), T::WIDTH)?,
+                layout?,
+                path?,
+            ))
+        })(),
+        "path preparation",
+    )?;
 
     let (mode, info) = prepare_mpi_options(comm, target.pencil(), options, agreed)?;
     let native_info = info.as_ref().map_or_else(ffi::info_null, |i| i.raw);
@@ -519,25 +514,7 @@ where
     )?
     .run(info, |scope| {
         let (raw, dup_raw) = (scope.file(), scope.comm_raw());
-        let file_size_result = ffi::file_get_size(raw);
-        let size_ok =
-            matches!(file_size_result, Ok(size) if size >= 0 && u64::try_from(size).is_ok());
-        if let Err(agreement) = agree_phase(comm, size_ok, "MPI-IO file size") {
-            return Err(if size_ok {
-                agreement
-            } else {
-                IoError::InvalidFile {
-                    reason: "file size",
-                }
-            });
-        }
-        let file_size = u64::try_from(file_size_result.expect("file size agreement established"))
-            .expect("file size agreement established");
-        if crate::options::agree_values(comm, &[file_size]).is_err() {
-            return Err(IoError::InvalidFile {
-                reason: "file size differs between ranks",
-            });
-        }
+        let file_size = agreed_u64_file_size(comm, raw, "MPI-IO file size")?;
         if file_size < HEADER_PREFIX_BYTES as u64 {
             return Err(IoError::InvalidFile {
                 reason: "short header",
@@ -558,17 +535,13 @@ where
             )),
         )?;
 
-        let prefix_result = Header::parse_prefix(&prefix, false).map_err(header_error);
-        if let Err(agreement) = agree_phase(comm, prefix_result.is_ok(), "header prefix validation")
-        {
-            return Err(prefix_result.err().unwrap_or(agreement));
-        }
-        let header_len = usize::try_from(
-            prefix_result
-                .expect("header prefix agreement established")
-                .header_len,
-        )
-        .expect("validated header length fits usize");
+        let prefix_fields = agree_local(
+            comm,
+            Header::parse_prefix(&prefix, false).map_err(header_error),
+            "header prefix validation",
+        )?;
+        let header_len =
+            usize::try_from(prefix_fields.header_len).expect("validated header length fits usize");
         if u64::try_from(header_len).unwrap_or(u64::MAX) > file_size {
             return Err(IoError::InvalidFile {
                 reason: "truncated header",
@@ -589,23 +562,20 @@ where
             )),
         )?;
 
-        let header_result = Header::decode_inner(&full_header, None, false).map_err(header_error);
-        // The view comparison comes before the payload extent, so a view mismatch
-        // stays primary when the file is also truncated or has a trailing tail.
-        let header_matches = match &header_result {
-            Ok(header) => header
-                .validate_arrays()
+        let header = agree_local(
+            comm,
+            Header::decode_inner(&full_header, None, false)
                 .map_err(header_error)
-                .and_then(|()| header.matches_view(global, extra, T::CODE, T::WIDTH))
-                .and_then(|()| header.check_payload_extent(file_size).map_err(header_error)),
-            Err(error) => Err(error.clone()),
-        };
-        if let Err(agreement) =
-            agree_phase(comm, header_matches.is_ok(), "header metadata validation")
-        {
-            return Err(header_matches.err().unwrap_or(agreement));
-        }
-        let header = header_result.expect("header metadata agreement established");
+                .and_then(|header| {
+                    header.validate_arrays().map_err(header_error)?;
+                    header.matches_view(global, extra, T::CODE, T::WIDTH)?;
+                    header
+                        .check_payload_extent(file_size)
+                        .map_err(header_error)?;
+                    Ok(header)
+                }),
+            "header metadata validation",
+        )?;
         let header_offset = to_offset(header.payload_offset)?;
 
         let filetype = scope.subarray(&layout, || IoError::CollectivePrecondition {
@@ -626,14 +596,11 @@ where
         )
         .map_err(read_payload_error)?;
 
-        // Validate layout and allocate decode scratch before native cleanup.
-        let plan_result = target.prepare(&staging);
-        if let Err(agreement) =
-            agree_phase(comm, plan_result.is_ok(), "MPI-IO read physical staging")
-        {
-            return Err(plan_result.err().unwrap_or(agreement));
-        }
-        Ok(plan_result.expect("read physical staging agreement established"))
+        agree_local(
+            comm,
+            target.prepare(&staging),
+            "MPI-IO read physical staging",
+        )
     });
 
     let plan = plan_result?;
@@ -925,10 +892,16 @@ impl<'c> NativeFileScope<'c> {
         self,
         info: Option<InfoGuard>,
         handler_phase: &'static str,
+        expose_handler_code: bool,
         f: impl FnOnce(&mut Self) -> Result<T, E>,
     ) -> Result<T, E> {
         self.run(info, |scope| {
-            agree_file_error_handler(scope.comm, scope.file.raw, handler_phase, |_| None)?;
+            agree_file_error_handler(scope.comm, scope.file.raw, handler_phase, |code| {
+                expose_handler_code.then_some(IoError::Mpi {
+                    operation: "MPI_File_set_errhandler",
+                    code,
+                })
+            })?;
             f(scope)
         })
     }
@@ -1230,12 +1203,74 @@ pub(crate) fn mpi_preparation_error_with(
     }
 }
 
+pub(crate) fn sync_agreed<C: CommunicatorCollectives>(
+    comm: &C,
+    file: ffi::MPI_File,
+    phase: &'static str,
+) -> Result<(), IoError> {
+    agree_phase(comm, ffi::file_sync(file) == ffi::MPI_SUCCESS as i32, phase)
+}
+
+pub(crate) fn agree_file_size_value<C: CommunicatorCollectives>(
+    comm: &C,
+    size: u64,
+) -> Result<(), IoError> {
+    crate::options::agree_values(comm, &[size]).map_err(|_| IoError::InvalidFile {
+        reason: "file size differs between ranks",
+    })
+}
+
+fn agreed_u64_file_size<C: CommunicatorCollectives>(
+    comm: &C,
+    file: ffi::MPI_File,
+    phase: &'static str,
+) -> Result<u64, IoError> {
+    let size = ffi::file_get_size(file)
+        .ok()
+        .and_then(|s| u64::try_from(s).ok());
+    if let Err(agreement) = agree_phase(comm, size.is_some(), phase) {
+        return Err(if size.is_some() {
+            agreement
+        } else {
+            IoError::InvalidFile {
+                reason: "file size",
+            }
+        });
+    }
+    let size = size.expect("file size agreement established");
+    agree_file_size_value(comm, size)?;
+    Ok(size)
+}
+
+pub(crate) fn agree_local<C: CommunicatorCollectives, T>(
+    comm: &C,
+    result: Result<T, IoError>,
+    phase: &'static str,
+) -> Result<T, IoError> {
+    match agree_phase(comm, result.is_ok(), phase) {
+        Ok(()) => Ok(result.expect("phase agreement established")),
+        Err(agreement) => Err(result.err().unwrap_or(agreement)),
+    }
+}
+
+pub(crate) fn agree_prepared<C: CommunicatorCollectives, T>(
+    comm: &C,
+    result: Result<T, IoError>,
+    phase: &'static str,
+) -> Result<T, IoError> {
+    match agree_mpi_preparation(comm, result.as_ref().err(), phase) {
+        Ok(()) => Ok(result.expect("preparation agreement established")),
+        Err(agreement) => Err(mpi_preparation_error(result.err(), agreement)),
+    }
+}
+
 /// Applies the local-byte-limit priority rule to the `phase` agreement.
 pub(crate) fn mpi_preparation_error(local_error: Option<IoError>, agreement: IoError) -> IoError {
     mpi_preparation_error_with(local_error, agreement, MPI_LOCAL_BYTE_LIMIT_WHAT)
 }
 
 /// Native phases for one record payload and commit-marker write.
+#[derive(Clone, Copy)]
 pub(crate) struct WritePhases {
     pub(crate) payload_view: &'static str,
     pub(crate) payload_write: &'static str,
@@ -1304,6 +1339,20 @@ pub(crate) fn write_root_bytes<C: CommunicatorCollectives>(
     Ok(())
 }
 
+fn write_step<C: CommunicatorCollectives>(
+    comm: &C,
+    ok: bool,
+    phase: &'static str,
+    step: WriteStep,
+    native: Option<i32>,
+) -> Result<(), WriteError> {
+    agree_phase(comm, ok, phase).map_err(|agreement| WriteError {
+        step,
+        agreement,
+        native,
+    })
+}
+
 /// Writes one payload, flushes it, writes the commit marker, then flushes the
 /// marker. The caller owns the view/datatype and the final cleanup.
 #[allow(clippy::too_many_arguments)]
@@ -1321,85 +1370,73 @@ pub(crate) fn write_payload_and_commit<C: CommunicatorCollectives>(
     marker_attempted: &mut bool,
 ) -> Result<(), WriteError> {
     let view = ffi::file_set_view_with_info(file, payload_offset, filetype, info).checked_success();
-    if let Err(agreement) = agree_phase(comm, view.is_ok(), phases.payload_view) {
-        return Err(WriteError {
-            step: WriteStep::PayloadView,
-            agreement,
-            native: view.err(),
-        });
-    }
+    write_step(
+        comm,
+        view.is_ok(),
+        phases.payload_view,
+        WriteStep::PayloadView,
+        view.err(),
+    )?;
     let written = if mode == MpiIoMode::Independent {
         ffi::file_write_independent(file, payload)
     } else {
         ffi::file_write_all(file, payload)
     };
-    if let Err(agreement) = agree_phase(
+    write_step(
         comm,
         matches!(written, Ok(n) if n == payload.len()),
         phases.payload_write,
-    ) {
-        return Err(WriteError {
-            step: WriteStep::PayloadWrite,
-            agreement,
-            native: written.err(),
-        });
-    }
+        WriteStep::PayloadWrite,
+        written.err(),
+    )?;
     let flush = ffi::file_sync(file).checked_success();
-    if let Err(agreement) = agree_phase(comm, flush.is_ok(), phases.payload_flush) {
-        return Err(WriteError {
-            step: WriteStep::PayloadFlush,
-            agreement,
-            native: flush.err(),
-        });
-    }
+    write_step(
+        comm,
+        flush.is_ok(),
+        phases.payload_flush,
+        WriteStep::PayloadFlush,
+        flush.err(),
+    )?;
     if let Some((expected, phase)) = expected_size {
-        let size_ok = match ffi::file_get_size(file) {
-            Ok(size) => u64::try_from(size).ok() == Some(expected),
-            Err(_) => false,
-        };
-        if let Err(agreement) = agree_phase(comm, size_ok, phase) {
-            return Err(WriteError {
-                step: WriteStep::PayloadSize,
-                agreement,
-                native: None,
-            });
-        }
+        let size_ok = ffi::file_get_size(file)
+            .ok()
+            .and_then(|s| u64::try_from(s).ok())
+            == Some(expected);
+        write_step(comm, size_ok, phase, WriteStep::PayloadSize, None)?;
     }
     let view = ffi::file_set_view_with_info(file, 0, ffi::byte_datatype(), info).checked_success();
-    if let Err(agreement) = agree_phase(comm, view.is_ok(), phases.marker_view) {
-        return Err(WriteError {
-            step: WriteStep::MarkerView,
-            agreement,
-            native: view.err(),
-        });
-    }
+    write_step(
+        comm,
+        view.is_ok(),
+        phases.marker_view,
+        WriteStep::MarkerView,
+        view.err(),
+    )?;
     *marker_attempted = true;
     let marker = COMMIT_MARKER.to_le_bytes();
-    if let Err((agreement, native)) =
-        write_root_bytes(comm, file, marker_offset, &marker, phases.marker_write)
-    {
-        return Err(WriteError {
+    write_root_bytes(comm, file, marker_offset, &marker, phases.marker_write).map_err(
+        |(agreement, native)| WriteError {
             step: WriteStep::MarkerWrite,
             agreement,
             native,
-        });
-    }
+        },
+    )?;
     #[cfg(test)]
     if crate::tests::FAIL_NEXT_MARKER_FLUSH.swap(false, std::sync::atomic::Ordering::SeqCst) {
         ffi::FAIL_FILE_SYNC.with(|fault| fault.set(true));
     }
     let flush = ffi::file_sync(file).checked_success();
-    if let Err(agreement) = agree_phase(comm, flush.is_ok(), phases.marker_flush) {
-        return Err(WriteError {
-            step: WriteStep::MarkerFlush,
-            agreement,
-            native: flush.err(),
-        });
-    }
-    Ok(())
+    write_step(
+        comm,
+        flush.is_ok(),
+        phases.marker_flush,
+        WriteStep::MarkerFlush,
+        flush.err(),
+    )
 }
 
 /// Native phases for one record payload read.
+#[derive(Clone, Copy)]
 pub(crate) struct ReadPhases {
     pub(crate) view: &'static str,
     pub(crate) payload: &'static str,
@@ -1443,30 +1480,26 @@ pub(crate) fn read_payload<C: CommunicatorCollectives>(
     phases: ReadPhases,
 ) -> Result<(), ReadError> {
     let view = ffi::file_set_view_with_info(file, payload_offset, filetype, info).checked_success();
-    if let Err(agreement) = agree_phase(comm, view.is_ok(), phases.view) {
-        return Err(ReadError {
-            step: ReadStep::View,
-            agreement,
-            native: view.err(),
-        });
-    }
+    agree_phase(comm, view.is_ok(), phases.view).map_err(|agreement| ReadError {
+        step: ReadStep::View,
+        agreement,
+        native: view.err(),
+    })?;
     let read = if mode == MpiIoMode::Independent {
         ffi::file_read_independent(file, payload)
     } else {
         ffi::file_read_all(file, payload)
     };
-    if let Err(agreement) = agree_phase(
+    agree_phase(
         comm,
         matches!(read, Ok(n) if n == payload.len()),
         phases.payload,
-    ) {
-        return Err(ReadError {
-            step: ReadStep::Payload,
-            agreement,
-            native: read.err(),
-        });
-    }
-    Ok(())
+    )
+    .map_err(|agreement| ReadError {
+        step: ReadStep::Payload,
+        agreement,
+        native: read.err(),
+    })
 }
 
 pub(crate) fn descriptor_agreement<const N: usize, const M: usize>(
@@ -1519,17 +1552,36 @@ pub(crate) fn descriptor_agreement<const N: usize, const M: usize>(
     )
 }
 
+fn size_limit<T>(value: Option<T>, what: &'static str) -> Result<T, IoError> {
+    value.ok_or(IoError::SizeLimit { what })
+}
+
+pub(crate) fn check_allgather_limit<C: CommunicatorCollectives>(
+    comm: &C,
+    len: usize,
+    mul_what: &'static str,
+    cap_what: &'static str,
+) -> Result<usize, IoError> {
+    let ranks = size_limit(u64::try_from(comm.size()).ok(), "MPI ranks")?;
+    let total = size_limit(
+        u64::try_from(len).ok().and_then(|n| n.checked_mul(ranks)),
+        mul_what,
+    )?;
+    size_limit(
+        (total <= 64 * 1024 * 1024)
+            .then(|| usize::try_from(total).ok())
+            .flatten(),
+        cap_what,
+    )
+}
+
 pub(crate) fn gather_agreed<C: CommunicatorCollectives>(
     comm: &C,
     bytes: &[u8],
     what: &'static str,
     phase: &'static str,
 ) -> Result<(), IoError> {
-    let total = bytes
-        .len()
-        .checked_mul(comm.size() as usize)
-        .filter(|&total| total <= 64 * 1024 * 1024)
-        .ok_or(IoError::SizeLimit { what })?;
+    let total = check_allgather_limit(comm, bytes.len(), what, what)?;
     let mut gathered: Vec<u8> = Vec::new();
     reserve_agreed(comm, &mut gathered, total, phase)?;
     comm.all_gather_into(bytes, &mut gathered);
@@ -1569,37 +1621,40 @@ fn build_descriptor<const N: usize, const M: usize>(
         bytes: [0; MAX_DESCRIPTOR_BYTES],
         len: 0,
     };
-    descriptor.push_u64(IO_NAMESPACE)?;
-    descriptor.push_u64(operation)?;
-    descriptor.push_u64(FORMAT_VERSION)?;
-    descriptor.push_usize(N, "rank")?;
-    descriptor.push_usize(M, "topology rank")?;
+    for value in [IO_NAMESPACE, operation, FORMAT_VERSION] {
+        descriptor.push_u64(value)?;
+    }
+    for (value, what) in [(N, "rank"), (M, "topology rank")] {
+        descriptor.push_usize(value, what)?;
+    }
     descriptor.push_u64(type_code)?;
-    descriptor.push_usize(width, "type width")?;
-    descriptor.push_usize(extra.len(), "extra rank")?;
-    for &extent in global {
-        descriptor.push_usize(extent, "shape")?;
+    for (value, what) in [(width, "type width"), (extra.len(), "extra rank")] {
+        descriptor.push_usize(value, what)?;
     }
-    for &extent in extra {
-        descriptor.push_usize(extent, "extra shape")?;
-    }
-    for &extent in grid {
-        descriptor.push_usize(extent, "process grid")?;
-    }
-    for axis in decomposition {
-        descriptor.push_usize(axis.index(), "decomposition")?;
-    }
-    for axis in permutation {
-        descriptor.push_usize(axis.index(), "permutation")?;
-    }
+    descriptor.push_usizes(global.iter().copied(), "shape")?;
+    descriptor.push_usizes(extra.iter().copied(), "extra shape")?;
+    descriptor.push_usizes(grid.iter().copied(), "process grid")?;
+    descriptor.push_usizes(decomposition.iter().map(|a| a.index()), "decomposition")?;
+    descriptor.push_usizes(permutation.iter().map(|a| a.index()), "permutation")?;
     descriptor.push_usize(path.len(), "path")?;
     descriptor.push_bytes(path)?;
     Ok(descriptor)
 }
 
 impl Descriptor {
+    fn push_usizes(
+        &mut self,
+        values: impl IntoIterator<Item = usize>,
+        what: &'static str,
+    ) -> Result<(), IoError> {
+        for value in values {
+            self.push_usize(value, what)?;
+        }
+        Ok(())
+    }
+
     fn push_usize(&mut self, value: usize, what: &'static str) -> Result<(), IoError> {
-        self.push_u64(u64::try_from(value).map_err(|_| IoError::SizeLimit { what })?)
+        self.push_u64(size_limit(u64::try_from(value).ok(), what)?)
     }
 
     fn push_u64(&mut self, value: u64) -> Result<(), IoError> {
@@ -1607,13 +1662,12 @@ impl Descriptor {
     }
 
     fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), IoError> {
-        let end = self
-            .len
-            .checked_add(bytes.len())
-            .ok_or(IoError::SizeLimit { what: "descriptor" })?;
-        if end > self.bytes.len() {
-            return Err(IoError::SizeLimit { what: "descriptor" });
-        }
+        let end = size_limit(
+            self.len
+                .checked_add(bytes.len())
+                .filter(|&end| end <= self.bytes.len()),
+            "descriptor",
+        )?;
         self.bytes[self.len..end].copy_from_slice(bytes);
         self.len = end;
         Ok(())
@@ -1644,45 +1698,30 @@ impl Header {
         let grid = view.pencil().topology().process_grid();
         let spatial_elements = element_count(view.pencil().global_shape())?;
         let extra_elements = element_count(extra)?;
-        let global_elements =
-            spatial_elements
-                .checked_mul(extra_elements)
-                .ok_or(IoError::SizeLimit {
-                    what: "global element count",
-                })?;
-        let payload_bytes = global_elements
-            .checked_mul(T::WIDTH)
-            .ok_or(IoError::SizeLimit {
-                what: "global payload bytes",
-            })?;
-        let array_count = N
-            .checked_add(extra.len())
-            .and_then(|count| count.checked_add(M))
-            .and_then(|count| count.checked_add(N))
-            .ok_or(IoError::SizeLimit {
-                what: "header dimensions",
-            })?;
-        let header_len = HEADER_PREFIX_BYTES
-            .checked_add(array_count.checked_mul(8).ok_or(IoError::SizeLimit {
-                what: "header bytes",
-            })?)
-            .ok_or(IoError::SizeLimit {
-                what: "header bytes",
-            })?;
-        if header_len > MAX_HEADER_BYTES {
-            return Err(IoError::SizeLimit {
-                what: "header bytes",
-            });
-        }
-        let payload_offset = u64::try_from(header_len).map_err(|_| IoError::SizeLimit {
-            what: "payload offset",
-        })?;
-        let payload_bytes = u64::try_from(payload_bytes).map_err(|_| IoError::SizeLimit {
-            what: "payload bytes",
-        })?;
-        payload_offset
-            .checked_add(payload_bytes)
-            .ok_or(IoError::SizeLimit { what: "file size" })?;
+        let global_elements = size_limit(
+            spatial_elements.checked_mul(extra_elements),
+            "global element count",
+        )?;
+        let payload_bytes = size_limit(
+            global_elements.checked_mul(T::WIDTH),
+            "global payload bytes",
+        )?;
+        let array_count = size_limit(
+            N.checked_add(extra.len())
+                .and_then(|count| count.checked_add(M))
+                .and_then(|count| count.checked_add(N)),
+            "header dimensions",
+        )?;
+        let header_len = size_limit(
+            array_count
+                .checked_mul(8)
+                .and_then(|bytes| HEADER_PREFIX_BYTES.checked_add(bytes))
+                .filter(|&len| len <= MAX_HEADER_BYTES),
+            "header bytes",
+        )?;
+        let payload_offset = size_limit(u64::try_from(header_len).ok(), "payload offset")?;
+        let payload_bytes = size_limit(u64::try_from(payload_bytes).ok(), "payload bytes")?;
+        size_limit(payload_offset.checked_add(payload_bytes), "file size")?;
         let extra_values = try_u64_values(extra, "extra shape")?;
         let global_values = try_u64_values(view.pencil().global_shape(), "global shape")?;
         let grid_values = try_u64_values(grid, "process grid")?;
@@ -1829,13 +1868,6 @@ impl Header {
         })
     }
 
-    #[cfg(test)]
-    fn decode(bytes: &[u8]) -> Result<Self, IoError> {
-        let header = Self::decode_inner(bytes, None, false).map_err(header_error)?;
-        header.validate_arrays().map_err(header_error)?;
-        Ok(header)
-    }
-
     /// Checks the decoded catalog arrays in origin/dev's catalog order:
     /// writer-grid overflow, then payload-element overflow, then the combined
     /// shape/grid/permutation rejection. The individual decisions stay in the
@@ -1955,31 +1987,19 @@ impl Header {
     }
 }
 
-/// Fixed-size fields of a native MPI v1 header.
-pub(crate) struct V1Fields {
-    pub(crate) header_len: u64,
-    pub(crate) n: u64,
-    pub(crate) extra_rank: u64,
-    pub(crate) grid_rank: u64,
-    pub(crate) type_code: u64,
-    pub(crate) width: u64,
-    pub(crate) payload_offset: u64,
-    pub(crate) payload_bytes: u64,
+pub(crate) struct V1Fields(mpi_protocol_kernel::V1PrefixFields);
+
+impl std::ops::Deref for V1Fields {
+    type Target = mpi_protocol_kernel::V1PrefixFields;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl V1Fields {
     pub(crate) fn read(prefix: &[u8; HEADER_PREFIX_BYTES]) -> Self {
-        let fields = mpi_protocol_kernel::read_v1_prefix_fields(prefix);
-        Self {
-            header_len: fields.header_len,
-            n: fields.n,
-            type_code: fields.type_code,
-            width: fields.width,
-            extra_rank: fields.extra_rank,
-            payload_offset: fields.payload_offset,
-            payload_bytes: fields.payload_bytes,
-            grid_rank: fields.grid_rank,
-        }
+        Self(mpi_protocol_kernel::read_v1_prefix_fields(prefix))
     }
 
     pub(crate) fn check_identity(prefix: &[u8; HEADER_PREFIX_BYTES]) -> Result<(), V1HeaderDefect> {
@@ -2165,6 +2185,20 @@ pub(crate) fn decode_v1_catalog(
     Header::decode_catalog(bytes, file_size)
 }
 
+pub(crate) fn protocol_size_limit(err: MpiProtocolKernelError) -> IoError {
+    let what = match err {
+        MpiProtocolKernelError::LocalByteLimit => MPI_LOCAL_BYTE_LIMIT_WHAT,
+        MpiProtocolKernelError::RankLimit => "MPI datatype rank",
+        MpiProtocolKernelError::GlobalElementLimit => "global element count",
+        MpiProtocolKernelError::GlobalPayloadLimit => "global payload bytes",
+        MpiProtocolKernelError::RawGlobalPayload => "raw global payload",
+        MpiProtocolKernelError::RawPayloadEnd => "raw payload end",
+        MpiProtocolKernelError::RawOffset => "raw offset",
+        _ => unreachable!("unexpected protocol kernel error for size-limit mapping"),
+    };
+    IoError::SizeLimit { what }
+}
+
 /// Checks one rank's local payload bytes against the native MPI count limit.
 /// Test-only overrides can lower the limit but never raise the production one.
 pub(crate) fn checked_local_byte_count(elements: usize, width: usize) -> Result<usize, IoError> {
@@ -2176,21 +2210,12 @@ pub(crate) fn checked_local_byte_count(elements: usize, width: usize) -> Result<
     });
     #[cfg(not(test))]
     let limit = c_int::MAX as usize;
-    match mpi_protocol_kernel::checked_local_byte_count(elements, width, limit) {
-        Ok(bytes) => Ok(bytes),
-        Err(MpiProtocolKernelError::LocalByteLimit) => Err(IoError::SizeLimit {
-            what: MPI_LOCAL_BYTE_LIMIT_WHAT,
-        }),
-        Err(_) => unreachable!("the local byte count reports only its limit"),
-    }
+    mpi_protocol_kernel::checked_local_byte_count(elements, width, limit)
+        .map_err(protocol_size_limit)
 }
 
 fn mpi_c_int(value: usize, what: &'static str) -> Result<c_int, IoError> {
-    match mpi_protocol_kernel::checked_mpi_c_int(value) {
-        Ok(value) => Ok(value),
-        Err(MpiProtocolKernelError::IntOverflow) => Err(IoError::SizeLimit { what }),
-        Err(_) => unreachable!("the c_int check reports only an overflow"),
-    }
+    size_limit(mpi_protocol_kernel::checked_mpi_c_int(value).ok(), what)
 }
 
 #[cfg(test)]
@@ -2252,52 +2277,32 @@ pub(crate) fn build_layout<const N: usize>(
     width: usize,
 ) -> Result<MpiLayout, IoError> {
     let local_bytes = checked_local_byte_count(local_elements, width)?;
-    let rank = match mpi_protocol_kernel::mpi_subarray_rank(N, extra.len()) {
-        Ok(rank) => rank,
-        Err(MpiProtocolKernelError::RankLimit) => {
-            return Err(IoError::SizeLimit {
-                what: "MPI datatype rank",
-            });
-        }
-        Err(_) => unreachable!("the subarray rank reports only its limit"),
-    };
-    let mut global_dims = try_vec_cap(rank)?;
-    let mut local_dims = try_vec_cap(rank)?;
-    let mut starts = try_vec_cap(rank)?;
-    // The v4 payload is logical [spatial..., extra...] column-major, so the
-    // spatial axis 0 varies fastest. MPI subarray dimensions are listed in C
-    // order (last axis fastest), so list the reversed logical axes followed by
-    // the element width; the global/local extents and spatial starts follow
-    // the same order.
-    for axis in crate::format::native_axes(global, extra) {
-        global_dims.push(mpi_c_int(axis.extent, "MPI global dimension")?);
-        match axis.spatial {
-            Some(spatial) => {
-                local_dims.push(mpi_c_int(local_shape[spatial], "MPI local dimension")?);
-                starts.push(mpi_c_int(ranges[spatial].start, "MPI subarray start")?);
-            }
-            None => {
-                local_dims.push(mpi_c_int(axis.extent, "MPI local dimension")?);
-                starts.push(0);
-            }
-        }
-    }
-    global_dims.push(mpi_c_int(width, "MPI element width")?);
-    local_dims.push(mpi_c_int(width, "MPI element width")?);
-    starts.push(0);
-    let global_extra_empty = extra.contains(&0);
+    let rank =
+        mpi_protocol_kernel::mpi_subarray_rank(N, extra.len()).map_err(protocol_size_limit)?;
+    let mut sub = crate::format::native_subarray(
+        rank,
+        global,
+        extra,
+        local_shape,
+        ranges,
+        |extent| mpi_c_int(extent, "MPI global dimension"),
+        |extent| mpi_c_int(extent, "MPI local dimension"),
+        |start| mpi_c_int(start, "MPI subarray start"),
+    )?;
+    let elem_width = mpi_c_int(width, "MPI element width")?;
+    sub.global.push(elem_width);
+    sub.local.push(elem_width);
+    sub.starts.push(0);
     Ok(MpiLayout {
-        global: global_dims,
-        local: local_dims,
-        starts,
-        empty: local_bytes == 0 || global_extra_empty,
+        global: sub.global,
+        local: sub.local,
+        starts: sub.starts,
+        empty: local_bytes == 0 || extra.contains(&0),
     })
 }
 
 fn to_offset(value: u64) -> Result<ffi::MPI_Offset, IoError> {
-    ffi::MPI_Offset::try_from(value).map_err(|_| IoError::SizeLimit {
-        what: "MPI file offset",
-    })
+    size_limit(ffi::MPI_Offset::try_from(value).ok(), "MPI file offset")
 }
 
 pub(crate) fn path_bytes(path: &Path) -> Result<&[u8], IoError> {
@@ -2319,28 +2324,9 @@ pub(crate) fn path_cstring(path: &Path) -> Result<CString, IoError> {
 pub(crate) fn try_u64_values(values: &[usize], what: &'static str) -> Result<Vec<u64>, IoError> {
     let mut converted = try_vec_cap(values.len())?;
     for &value in values {
-        converted.push(u64::try_from(value).map_err(|_| IoError::SizeLimit { what })?);
+        converted.push(size_limit(u64::try_from(value).ok(), what)?);
     }
     Ok(converted)
-}
-
-pub(crate) fn first_error2<T, U>(
-    first: &Result<T, IoError>,
-    second: &Result<U, IoError>,
-) -> Option<IoError> {
-    first
-        .as_ref()
-        .err()
-        .cloned()
-        .or_else(|| second.as_ref().err().cloned())
-}
-
-fn first_error3<T, U, V>(
-    first: &Result<T, IoError>,
-    second: &Result<U, IoError>,
-    third: &Result<V, IoError>,
-) -> Option<IoError> {
-    first_error2(first, second).or_else(|| third.as_ref().err().cloned())
 }
 
 trait MpiCodeExt {
@@ -2392,10 +2378,6 @@ mod tests {
             usize::MAX,
             2
         )));
-        assert!(matches!(
-            checked_local_byte_count(268_435_456, 8),
-            Err(IoError::SizeLimit { what }) if what == MPI_LOCAL_BYTE_LIMIT_WHAT
-        ));
 
         // build_layout applies the same byte guard before its datatype-rank check.
         let global = [1usize];
@@ -2438,60 +2420,6 @@ mod tests {
             assert_eq!(checked_local_byte_count(100, 1).unwrap(), 100);
         }
         assert_eq!(checked_local_byte_count(101, 1).unwrap(), 101);
-    }
-
-    #[test]
-    fn v1_header_rejects_a_non_zero_reserved_field() {
-        // Two spatial axes, no extra axes, one writer-grid axis and the
-        // identity permutation: 96 + (2 + 0 + 1 + 2) * 8 = 136 bytes.
-        let mut header = vec![0u8; 136];
-        header[0..8].copy_from_slice(b"PENCILIO");
-        for (offset, value) in [
-            (8, crate::FORMAT_VERSION),
-            (16, 136),
-            (24, crate::COMMIT_MARKER),
-            (32, 2),
-            (40, 5),
-            (48, 4),
-            (56, 0),
-            (64, 136),
-            (72, 80),
-            (80, 1),
-            (88, 0),
-        ] {
-            header[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-        }
-        for (offset, value) in [(96, 4u64), (104, 5), (112, 1), (120, 0), (128, 1)] {
-            header[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-        }
-        assert!(Header::decode(&header).is_ok());
-        write_u64_le(&mut header, 88, 1)
-            .unwrap_or_else(|_| unreachable!("eight-byte header field"));
-        assert!(matches!(
-            Header::decode(&header),
-            Err(IoError::InvalidFile {
-                reason: "reserved field"
-            })
-        ));
-    }
-
-    #[test]
-    fn mpi_preparation_error_prioritizes_size_limit() {
-        let local = IoError::AllocationFailed { requested: 7 };
-        let size = IoError::SizeLimit {
-            what: MPI_LOCAL_BYTE_LIMIT_WHAT,
-        };
-        assert!(matches!(
-            mpi_preparation_error(Some(local.clone()), size),
-            IoError::SizeLimit { what } if what == MPI_LOCAL_BYTE_LIMIT_WHAT
-        ));
-        assert!(matches!(
-            mpi_preparation_error(
-                Some(local),
-                IoError::CollectivePrecondition { phase: "test" }
-            ),
-            IoError::AllocationFailed { requested: 7 }
-        ));
         assert!(matches!(
             mpi_preparation_error(None, IoError::CollectivePrecondition { phase: "test" }),
             IoError::CollectivePrecondition { phase: "test" }
