@@ -53,8 +53,7 @@ open PencilSpec.Algorithm.IoControls PencilSpec.Algorithm.IoSession PencilSpec.A
 open PencilSpec.Impl.SerialLayoutKernel PencilSpec.Impl.Hdf5ControlKernel
 open PencilSpec.Impl.MpiProtocolKernel
 open PencilSpec.Impl.MpiProtocolKernelRefinement (resultVal)
-open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists eq_ok_of_spec cast_u64_val
-  usize_max_ge isize_max_toNat_le_usize_max hcast_isize_max_toNat)
+open PencilSpec.Impl.RefinementCommon
 
 def toBytes (s : Slice Std.U8) : Bytes := s.val.map fun b => UInt8.ofNat b.val
 
@@ -206,79 +205,51 @@ private theorem serial_payload_tail (elements len width : Std.Usize) :
   rw [hr, bind_ok]
   cases r with
   | Ok bytes =>
-    obtain ⟨he, hb, hle⟩ := hs
-    subst he
-    refine ⟨_, rfl, ?_⟩
-    simp [hb, hle, Except.map, pure, Except.pure]
+    obtain ⟨rfl, hb, hle⟩ := hs
+    exact ⟨_, rfl, by simp [hb, hle, Except.map, pure, Except.pure]⟩
   | Err e =>
-    rcases hs with ⟨hne, rfl⟩ | ⟨he, hlt, rfl⟩
-    · have : elements.val ≠ len.val := fun h => hne (UScalar.eq_of_val_eq h)
-      refine ⟨_, rfl, ?_⟩
-      simp [this, Except.map, throw, throwThe, MonadExceptOf.throw]
-      rfl
-    · subst he
-      refine ⟨_, rfl, ?_⟩
-      simp [not_le.2 hlt, Except.map, throw, throwThe, MonadExceptOf.throw]
+    rcases hs with ⟨hne, rfl⟩ | ⟨rfl, hlt, rfl⟩
+    · exact ⟨_, rfl, by simp [show elements.val ≠ len.val from mt UScalar.eq_of_val_eq hne,
+        Except.map, throw, throwThe, MonadExceptOf.throw]; rfl⟩
+    · exact ⟨_, rfl, by simp [not_le.2 hlt, Except.map, throw, throwThe, MonadExceptOf.throw]⟩
+
+private theorem except_err_map {ε : Type} (e : ε) :
+    (Except.error e : Except ε Std.Usize).map (·.val) = Except.error e := rfl
 
 theorem serial_layout_refines_spec (global extra : Slice Std.Usize) (len width : Std.Usize) :
     ∃ r, serialLayout global extra len width = ok r ∧
       r.map (·.val) = serialHdf5Layout Usize.max Isize.max.toNat (global.val.map (·.val))
         (extra.val.map (·.val)) len.val width.val := by
-  unfold serialLayout serialHdf5Layout
-  rw [validate_serial_rank_spec]
+  unfold serialLayout serialHdf5Layout; rw [validate_serial_rank_spec]
   have hgl : (Slice.len global).val = (global.val.map (·.val)).length := by simp
   have hel : (Slice.len extra).val = (extra.val.map (·.val)).length := by simp
   by_cases hr : 0 < (Slice.len global).val ∧ (Slice.len global).val + (Slice.len extra).val ≤ 32
-  · have hr' : ¬((global.val.map (·.val)).length = 0 ∨
-        32 < (global.val.map (·.val)).length + (extra.val.map (·.val)).length) := by omega
-    simp only [hr, and_self, ite_true, bind_ok, hr', ite_false]
+  · simp only [hr, and_self, ite_true, bind_ok, show ¬((global.val.map (·.val)).length = 0 ∨
+      32 < (global.val.map (·.val)).length + (extra.val.map (·.val)).length) by omega, ite_false]
     obtain ⟨g, hg, hgv⟩ := serial_zero_first global
-    rw [hg]
+    rw [hg, bind_ok, ← hgv]
     cases g with
-    | Err e =>
-      rw [← hgv]
-      simp only [bind_ok]
-      refine ⟨_, rfl, ?_⟩
-      simp [FormatKernelRefinement.okVal]
-      rfl
+    | Err _ => exact ⟨_, rfl, except_err_map _⟩
     | Ok g =>
-      rw [← hgv]
       dsimp only [FormatKernelRefinement.okVal]
-      simp only [bind_ok]
       by_cases hz : g.val = 0 ∨ 0 ∈ extra.val.map (·.val)
-      · simp only [hz, ite_true, bind_ok, pure_bind]
-        exact serial_payload_tail 0#usize len width
+      · simp only [hz, ite_true, bind_ok, pure_bind]; exact serial_payload_tail 0#usize len width
       · simp only [hz, ite_false]
-        have hg0 : g.val ≠ 0 := by tauto
-        have he0 : 0 ∉ extra.val.map (·.val) := by tauto
         obtain ⟨e, he, hev⟩ := serial_zero_first extra
         rw [he, bind_ok, ← hev]
         cases e with
-        | Err err =>
-          simp only [bind_ok]
-          refine ⟨_, rfl, ?_⟩
-          simp [FormatKernelRefinement.okVal]
-          rfl
+        | Err _ => simp only [bind_ok]; exact ⟨_, rfl, except_err_map _⟩
         | Ok e =>
           dsimp only [FormatKernelRefinement.okVal]
           obtain ⟨n, hn, hns⟩ := checked_combined_elements_spec g e
           rw [hn, bind_ok]
           cases n with
-          | Err err =>
-            obtain ⟨rfl, hbig⟩ := hns
-            simp only [bind_ok]
-            refine ⟨_, rfl, ?_⟩
-            simp [not_le.2 hbig]
-            rfl
+          | Err _ => simp only [bind_ok, not_le.2 hns.2, ↓reduceIte]; exact ⟨_, rfl, except_err_map _⟩
           | Ok n =>
-            obtain ⟨hnv, hle⟩ := hns
-            simp only [bind_ok]
-            simp only [hle, ↓reduceIte, pure_bind]
-            rw [← hnv]
+            simp only [bind_ok, hns.2, ↓reduceIte, pure_bind]; rw [← hns.1]
             exact serial_payload_tail n len width
-  · have hr' : ((global.val.map (·.val)).length = 0 ∨
-        32 < (global.val.map (·.val)).length + (extra.val.map (·.val)).length) := by omega
-    simp only [hr, ite_false, bind_ok, hr', ite_true]
+  · simp only [hr, ite_false, bind_ok, show (global.val.map (·.val)).length = 0 ∨
+      32 < (global.val.map (·.val)).length + (extra.val.map (·.val)).length by omega, ite_true]
     exact ⟨_, rfl, rfl⟩
 
 /-! ## HDF5 chunk and filter controls -/
@@ -303,82 +274,45 @@ private theorem hdf5_shift_32 : (1#u64 <<< 32#i32 : Result U64) = ok 4294967296#
 private theorem chunks_valid_wp (chunks : Slice Std.Usize) (width : Std.Usize) :
     chunks_valid chunks width ⦃ r =>
       r = decide (hdf5ChunksOk width.val (chunks.val.map (·.val))) ⦄ := by
-    unfold chunks_valid chunks_valid_loop
-    simp only [lift, bind_ok]
-    apply loop.spec_decr_nat (measure := fun st : Std.U64 × Std.Usize => chunks.length - st.2.val)
-      (inv := fun st => st.2.val ≤ chunks.length ∧
-        (hdf5ChunksOk width.val (chunks.val.map (·.val)) ↔
-          hdf5ChunksOk st.1.val ((chunks.val.map (·.val)).drop st.2.val)))
-    · rintro ⟨b, a⟩ ⟨ha, hp⟩
-      dsimp only at ha hp ⊢
-      unfold chunks_valid_loop.body
-      by_cases hlt : a.val < chunks.length
-      · have hlt' : a < Slice.len chunks := by simpa using hlt
-        simp only [hlt', ↓reduceIte]
-        apply WP.spec_bind (Slice.index_usize_spec chunks a hlt)
-        intro x hx
-        have hlen : a.val < (chunks.val.map (·.val)).length := by simpa using hlt
-        have hdrop : (chunks.val.map (·.val)).drop a.val =
-            x.val :: (chunks.val.map (·.val)).drop (a.val + 1) := by
-          rw [List.drop_eq_getElem_cons hlen, List.getElem_map, hx]
-        rw [hdrop] at hp
-        by_cases h0 : x = 0#usize
-        · simp only [h0, ↓reduceIte, WP.spec_ok, hp]
-          simp [hdf5ChunksOk]
-        · have h0v : x.val ≠ 0 := fun h => h0 (by scalar_tac)
-          simp only [h0, ↓reduceIte, lift, bind_ok]
-          by_cases hbig : x.val > 4294967295
-          · have hbig' : (UScalar.cast .U64 x) > UScalar.cast .U64 core.num.U32.MAX := by
-              show (UScalar.cast .U64 x).val > (UScalar.cast .U64 core.num.U32.MAX).val
-              rw [cast_u64_val]; exact hbig
-            simp only [hbig', ↓reduceIte, WP.spec_ok, hp]
-            simp [hdf5ChunksOk]
-            omega
-          · have hbig' : ¬ (UScalar.cast .U64 x) > UScalar.cast .U64 core.num.U32.MAX := by
-              show ¬ (UScalar.cast .U64 x).val > (UScalar.cast .U64 core.num.U32.MAX).val
-              rw [cast_u64_val]; exact hbig
-            simp only [hbig', ↓reduceIte]
-            have hchk := U64.checked_mul_bv_spec b (UScalar.cast .U64 x)
-            rw [cast_u64_val] at hchk
-            have hm : U64.max = 2 ^ 64 - 1 := by simp [U64.max, U64.numBits]
-            cases hmul : U64.checked_mul b (UScalar.cast .U64 x) with
-            | none =>
-              rw [hmul, hm] at hchk
-              simp only [WP.spec_ok, hp]
-              simp only [hdf5ChunksOk, List.mem_cons, List.prod_cons, forall_eq_or_imp,
-                decide_eq_false_iff_not, not_and, Bool.false_eq, not_lt]
-              rintro ⟨-, hall⟩
-              simp only at hchk
-              have hle : b.val * x.val ≤
-                  b.val * (x.val * ((chunks.val.map (·.val)).drop (a.val + 1)).prod) := by
-                rw [← mul_assoc]; exact Nat.le_mul_of_pos_right _ (hdf5_prod_pos _ hall)
-              omega
-            | some next =>
-              rw [hmul] at hchk
-              obtain ⟨-, hnext, -⟩ := hchk
-              simp only
-              apply WP.spec_bind (Usize.add_spec (x := a) (y := 1#usize)
-                (by have h1 := Slice.length_ineq chunks; simp only [Slice.length] at hlt
-                    simp; omega))
-              intro a1 ha1
-              have ha1' : a1.val = a.val + 1 := by simpa using ha1
-              simp only [WP.spec_ok]
-              refine ⟨⟨by omega, ?_⟩, by omega⟩
-              rw [hp, ha1', hnext]
-              simp only [hdf5ChunksOk, List.mem_cons, List.prod_cons, forall_eq_or_imp]
-              constructor
-              · rintro ⟨⟨-, hall⟩, hlt⟩; exact ⟨hall, by rw [mul_assoc]; exact hlt⟩
-              · rintro ⟨hall, hlt⟩
-                exact ⟨⟨⟨by omega, by omega⟩, hall⟩, by rw [← mul_assoc]; exact hlt⟩
-      · have hge : ¬ a < Slice.len chunks := by simpa using hlt
-        simp only [hge, ↓reduceIte]
-        rw [hdf5_shift_32]
-        simp only [bind_ok, WP.spec_ok]
-        have hall : (chunks.val.map (·.val)).drop a.val = [] :=
-          List.drop_of_length_le (by simp at *; omega)
-        simp only [hp, hall]
-        simp [hdf5ChunksOk]
-    · exact ⟨by simp, by simp⟩
+  unfold chunks_valid chunks_valid_loop; simp only [lift, bind_ok]
+  apply loop.spec_decr_nat («measure» := fun st : Std.U64 × Std.Usize => chunks.length - st.2.val)
+    («inv» := fun st => st.2.val ≤ chunks.length ∧
+      (hdf5ChunksOk width.val (chunks.val.map (·.val)) ↔
+        hdf5ChunksOk st.1.val ((chunks.val.map (·.val)).drop st.2.val)))
+  · rintro ⟨b, a⟩ ⟨ha, hp⟩; dsimp only at ha hp ⊢; unfold chunks_valid_loop.body
+    wp_if_lt hlt | hge
+    · wp_idx chunks a as x hx
+      rw [slice_map_drop chunks (·.val) a.val hlt, ← hx] at hp
+      by_cases h0 : x = 0#usize
+      · simp only [h0, ↓reduceIte, WP.spec_ok, hp]; simp [hdf5ChunksOk]
+      · have h0v : x.val ≠ 0 := fun h => h0 (by scalar_tac)
+        simp only [h0, ↓reduceIte, lift, bind_ok]
+        by_cases hbig : x.val > 4294967295
+        · simp only [show (UScalar.cast .U64 x) > UScalar.cast .U64 core.num.U32.MAX by
+            show (UScalar.cast .U64 x).val > _; rw [cast_u64_val]; exact hbig, ↓reduceIte, WP.spec_ok, hp]
+          simp [hdf5ChunksOk]; omega
+        · simp only [show ¬ (UScalar.cast .U64 x) > UScalar.cast .U64 core.num.U32.MAX by
+            show ¬ (UScalar.cast .U64 x).val > _; rw [cast_u64_val]; exact hbig, ↓reduceIte]
+          have hchk := U64.checked_mul_bv_spec b (UScalar.cast .U64 x)
+          rw [cast_u64_val, u64_max_eq] at hchk
+          cases hmul : U64.checked_mul b (UScalar.cast .U64 x) with
+          | none =>
+            rw [hmul] at hchk; simp only [WP.spec_ok, hp, hdf5ChunksOk, List.mem_cons,
+              List.prod_cons, forall_eq_or_imp, decide_eq_false_iff_not, not_and, Bool.false_eq, not_lt]
+            rintro ⟨-, hall⟩; simp only at hchk
+            have := Nat.le_mul_of_pos_right (b.val * x.val) (hdf5_prod_pos _ hall)
+            rw [mul_assoc] at this; omega
+          | some next =>
+            rw [hmul] at hchk; obtain ⟨-, hnext, -⟩ := hchk; simp only
+            wp_step_i chunks a as a1 ha1'
+            wp_ok; refine ⟨⟨by omega, ?_⟩, by omega⟩
+            rw [hp, ha1', hnext]; simp only [hdf5ChunksOk, List.mem_cons, List.prod_cons, forall_eq_or_imp]
+            exact ⟨fun ⟨⟨_, hall⟩, h⟩ => ⟨hall, by rw [mul_assoc]; exact h⟩,
+              fun ⟨hall, h⟩ => ⟨⟨⟨by omega, by omega⟩, hall⟩, by rw [← mul_assoc]; exact h⟩⟩
+    · rw [hdf5_shift_32]
+      simp only [bind_ok, WP.spec_ok, hp, slice_map_drop_eq_nil chunks (·.val) hge]
+      simp [hdf5ChunksOk]
+  · exact ⟨by simp, by dsimp only; rw [cast_u64_val]; simp⟩
 
 private theorem chunks_valid_spec (chunks : Slice Std.Usize) (width : Std.Usize) :
     chunks_valid chunks width =
@@ -401,59 +335,39 @@ theorem validate_hdf5_controls_refines_spec (has_chunks : Bool) (chunks : Slice 
     simp [hmax] <;> split_ifs <;> simp_all <;>
     (rename_i h; intro h1 h2; have := h h1; omega)
 
-private theorem enc_set_append (p d : List ℕ) (x : ℕ) (h : p.length < d.length) :
-    (p ++ d.drop p.length).set p.length x = p ++ x :: d.drop (p.length + 1) := by
-  rw [List.set_append_right _ _ (le_refl _), Nat.sub_self, List.drop_eq_getElem_cons h]
-  rfl
-
 private theorem enc_loop_spec (chunks : Slice Std.Usize) (s : Slice Std.U64) (pre : List ℕ)
     (hpre : pre.length = 4) (hlen : chunks.length + 4 ≤ s.length)
     (hs : s.val.map (·.val) = pre ++ (s.val.map (·.val)).drop 4) :
     encode_hdf5_control_words_loop chunks s 0#usize ⦃ s' =>
       s'.val.map (·.val) = pre ++ chunks.val.map (·.val) ++
         (s.val.map (·.val)).drop (chunks.length + 4) ⦄ := by
-  unfold encode_hdf5_control_words_loop
-  apply loop.spec_decr_nat
-    (measure := fun st : Slice Std.U64 × Std.Usize => chunks.length - st.2.val)
-    (inv := fun st => st.2.val ≤ chunks.length ∧ st.1.length = s.length ∧
+  wp_slice_loop' encode_hdf5_control_words_loop body encode_hdf5_control_words_loop.body
+    measure (fun st : Slice Std.U64 × Std.Usize => chunks.length - st.2.val)
+    inv (fun st => st.2.val ≤ chunks.length ∧ st.1.length = s.length ∧
       st.1.val.map (·.val) = pre ++ (chunks.val.map (·.val)).take st.2.val ++
         (s.val.map (·.val)).drop (st.2.val + 4))
-  · rintro ⟨t, a⟩ ⟨ha, hl, ht⟩
-    dsimp only at ha hl ht ⊢
-    unfold encode_hdf5_control_words_loop.body
-    by_cases hlt : a.val < chunks.length
-    · have hlt' : a < Slice.len chunks := by simpa using hlt
-      simp only [hlt', ↓reduceIte]
-      apply WP.spec_bind (Slice.index_usize_spec chunks a hlt)
-      intro x hx
-      apply WP.spec_bind (Usize.add_spec (x := a) (y := 4#usize)
-        (by have := Slice.length_ineq s; simp [Slice.length] at hlen hl hlt ⊢; omega))
-      intro i2 hi2
-      have hi2' : i2.val = a.val + 4 := by simpa using hi2
-      simp only [lift, bind_ok]
-      apply WP.spec_bind (Slice.update_spec t i2 _ (by rw [hl]; omega))
-      intro t1 ht1
-      apply WP.spec_bind (Usize.add_spec (x := a) (y := 1#usize)
-        (by have := Slice.length_ineq chunks; simp [Slice.length] at hlt ⊢; omega))
-      intro a1 ha1
-      simp only [WP.spec_ok]
-      have ha1' : a1.val = a.val + 1 := by simpa using ha1
-      refine ⟨⟨by omega, by simp [ht1, hl, Slice.length], ?_⟩, by omega⟩
-      have hp : (pre ++ (chunks.val.map (·.val)).take a.val).length = a.val + 4 := by
-        simp [hpre, Slice.length] at hlt ⊢; omega
-      have hset := enc_set_append (pre ++ (chunks.val.map (·.val)).take a.val)
-        (s.val.map (·.val)) (chunks.val[a.val]'hlt).val
-        (by rw [hp]; simp [Slice.length] at hlen hlt ⊢; omega)
-      rw [hp] at hset
-      rw [ht1, Slice.set_val_eq, List.map_set, ht, hi2', ha1', cast_u64_val, hx, hset,
-        List.take_succ_eq_append_getElem (by simpa [Slice.length] using hlt)]
-      simp [Nat.add_right_comm]
-    · have hge : ¬ a < Slice.len chunks := by simpa using hlt
-      simp only [hge, ↓reduceIte, WP.spec_ok]
-      have ha' : a.val = chunks.length := by omega
-      rw [ht, ha', List.take_of_length_le (by simp [Slice.length])]
-  · refine ⟨by simp, rfl, ?_⟩
-    simpa using hs
+    as ⟨t, a⟩ ⟨ha, hl, ht⟩ if hlt | hge
+  · wp_idx chunks a as x hx
+    wp_bind (Usize.add_spec (x := a) (y := 4#usize)
+      (by have := Slice.length_ineq s; simp [Slice.length] at hlen hl hlt ⊢; omega)) => i2 hi2
+    have hi2' : i2.val = a.val + 4 := by simpa using hi2
+    have hi2lt : i2.val < t.length := by omega
+    simp only [lift, bind_ok]
+    wp_upd t i2 _ as t1 ht1
+    wp_step_i chunks a as a1 ha1'
+    wp_ok; refine ⟨⟨by omega, by simp [ht1, hl, Slice.length], ?_⟩, by omega⟩
+    have hp : (pre ++ (chunks.val.map (·.val)).take a.val).length = a.val + 4 := by
+      simp [hpre, Slice.length] at hlt ⊢; omega
+    have hset := set_append_drop (pre ++ (chunks.val.map (·.val)).take a.val)
+      (s.val.map (·.val)) (chunks.val[a.val]'hlt).val
+      (by rw [hp]; simp [Slice.length] at hlen hlt ⊢; omega)
+    rw [hp] at hset
+    rw [ht1, Slice.set_val_eq, List.map_set, ht, hi2', ha1', cast_u64_val, hx, hset,
+      List.take_succ_eq_append_getElem (by simpa [Slice.length] using hlt)]
+    simp [Nat.add_right_comm]
+  · have ha' : a.val = chunks.length := by omega
+    wp_ok (by rw [ht, ha', List.take_of_length_le (by simp [Slice.length])])
+  · exact ⟨by simp, rfl, by simpa using hs⟩
 
 /-- The wrapper passes an empty `chunks` when it has none. -/
 theorem encode_hdf5_control_words_spec (has_chunks : Bool) (chunks : Slice Std.Usize)
@@ -513,26 +427,25 @@ theorem encode_hdf5_control_words_spec (has_chunks : Bool) (chunks : Slice Std.U
             scalar_tac
           obtain ⟨z, hz, hzv⟩ := wp_spec_to_exists (U64.add_spec hb)
           exact ⟨z, by simpa using hz, by simp [hzv, hc]⟩
-      apply WP.spec_bind (Slice.update_spec out 0#usize 2#u64 (by simp [Slice.length]; omega))
-      intro t1 ht1
+      wp_bind (Slice.update_spec out 0#usize 2#u64 (by simp [Slice.length]; omega)) => t1 ht1
       rw [hsh, hd]
       simp only [bind_ok]
-      apply WP.spec_bind (Slice.update_spec t1 1#usize _ (by simp [ht1, Slice.length]; omega))
-      intro t2 ht2
-      apply WP.spec_bind (Slice.update_spec t2 2#usize d (by simp [ht2, ht1, Slice.length]; omega))
-      intro t3 ht3
-      apply WP.spec_bind (Slice.update_spec t3 3#usize _
+      wp_bind (Slice.update_spec t1 1#usize _ (by simp [ht1, Slice.length]; omega)) => t2 ht2
+      wp_bind (Slice.update_spec t2 2#usize d (by simp [ht2, ht1, Slice.length]; omega)) => t3 ht3
+      wp_bind
+        (Slice.update_spec t3 3#usize _
         (by simp [ht3, ht2, ht1, Slice.length]; omega))
-      intro t4 ht4
+        => t4 ht4
       have ht4v : t4.val = 2#u64 :: (if shuffle then 1#u64 else 0#u64) :: d ::
           UScalar.cast UScalarTy.U64 chunks.len :: rest := by
         simp [ht4, ht3, ht2, ht1, hor]
-      apply WP.spec_bind (enc_loop_spec chunks t4
+      wp_bind
+        (enc_loop_spec chunks t4
         [2, if shuffle then 1 else 0, d.val, chunks.length] (by simp)
         (by simp [Slice.length, ht4v, hor] at hfit ⊢; omega)
         (by simp [ht4v]; cases shuffle <;> simp))
-      intro t5 ht5
-      simp only [WP.spec_ok]
+        => t5 ht5
+      wp_ok
       refine ⟨⟨len, rfl, by simpa [Slice.length] using hlen⟩, ?_⟩
       rw [ht5, ht4v]
       have hc : (chunks.val.map (·.val)) = ((filtersOf has_chunks chunks shuffle has_deflate
@@ -594,108 +507,76 @@ private theorem pathk_get (s : Slice Std.U8) (i : ℕ) (hi : i < s.length) :
 
 private theorem pathk_contains_nul_spec (bytes : Slice Std.U8) :
     Hdf5ControlKernel.contains_nul_u8 bytes = ok ((toBytes bytes).contains 0) := by
-  have h : Hdf5ControlKernel.contains_nul_u8 bytes ⦃ r => r = (toBytes bytes).contains 0 ⦄ := by
-    unfold Hdf5ControlKernel.contains_nul_u8 Hdf5ControlKernel.contains_nul_u8_loop
-    apply loop.spec_decr_nat (measure := fun i : Std.Usize => bytes.length - i.val)
-      (inv := fun i => i.val ≤ bytes.length ∧ ((toBytes bytes).take i.val).contains 0 = false)
-    · rintro i ⟨hi, hc⟩
-      unfold Hdf5ControlKernel.contains_nul_u8_loop.body
-      by_cases hlt : i.val < bytes.length
-      · have hlt' : i < Slice.len bytes := by simpa using hlt
-        simp only [hlt', ↓reduceIte]
-        apply WP.spec_bind (Slice.index_usize_spec bytes i hlt)
-        intro x hx
-        have hget : (toBytes bytes)[i.val]'(by rw [toBytes_length]; exact hlt) =
-            UInt8.ofNat x.val := by simp [toBytes, hx]
-        by_cases hz : x = 0#u8
-        · simp only [hz, ↓reduceIte, WP.spec_ok]
-          symm
-          rw [List.contains_iff_mem]
-          have hmem := List.getElem_mem (l := toBytes bytes) (n := i.val)
-            (by rw [toBytes_length]; exact hlt)
-          rw [hget, hz] at hmem
-          simpa using hmem
-        · simp only [hz, ↓reduceIte]
-          apply WP.spec_bind (Usize.add_spec (x := i) (y := 1#usize)
-            (by have := Slice.length_ineq bytes; simp at hlt ⊢; omega))
-          intro i1 hi1
-          simp only [WP.spec_ok]
-          have hi1' : i1.val = i.val + 1 := by simpa using hi1
-          refine ⟨⟨by omega, ?_⟩, by omega⟩
-          have hne : ¬ UInt8.ofNat x.val = 0 := by rw [ofNat_eq_zero]; exact hz
-          rw [hi1', List.take_add_one,
-            List.getElem?_eq_getElem (by rw [toBytes_length]; exact hlt), hget]
-          simp only [List.contains_iff_mem, Bool.eq_false_iff, ne_eq] at hc
-          simp [hc, Ne.symm hne]
-      · have hge : ¬ i < Slice.len bytes := by simpa using hlt
-        simp only [hge, ↓reduceIte, WP.spec_ok]
-        rw [← hc, List.take_of_length_le (by rw [toBytes_length]; omega)]
-    · exact ⟨by simp, by simp⟩
-  obtain ⟨v, hv, rfl⟩ := wp_spec_to_exists h
-  exact hv
+  apply eq_ok_of_spec
+  wp_slice_loop Hdf5ControlKernel.contains_nul_u8 Hdf5ControlKernel.contains_nul_u8_loop
+    body Hdf5ControlKernel.contains_nul_u8_loop.body
+    measure (fun i : Std.Usize => bytes.length - i.val)
+    inv (fun i => i.val ≤ bytes.length ∧ ((toBytes bytes).take i.val).contains 0 = false)
+    as i ⟨hi, hc⟩ if hlt | hge
+  · wp_idx bytes i as x hx
+    have hget : (toBytes bytes)[i.val]'(by rw [toBytes_length]; exact hlt) =
+        UInt8.ofNat x.val := by simp [toBytes, hx]
+    by_cases hz : x = 0#u8
+    · simp only [hz, ↓reduceIte, WP.spec_ok]
+      symm; rw [List.contains_iff_mem]
+      have hmem := List.getElem_mem (l := toBytes bytes) (n := i.val) (by rw [toBytes_length]; exact hlt)
+      rw [hget, hz] at hmem; simpa using hmem
+    · simp only [hz, ↓reduceIte]
+      wp_step_i bytes i as i1 hi1'
+      wp_ok; refine ⟨⟨by omega, ?_⟩, by omega⟩
+      have hne : ¬ UInt8.ofNat x.val = 0 := by rw [ofNat_eq_zero]; exact hz
+      rw [hi1', List.take_add_one, List.getElem?_eq_getElem (by rw [toBytes_length]; exact hlt), hget]
+      simp only [List.contains_iff_mem, Bool.eq_false_iff, ne_eq] at hc
+      simp [hc, Ne.symm hne]
+  · wp_ok (by rw [← hc, List.take_of_length_le (by rw [toBytes_length]; omega)])
 
 private theorem pathk_drop_cons (s : Slice Std.U8) (i : ℕ) (hi : i < s.length) :
     (toBytes s).drop i = UInt8.ofNat (s.val[i]'hi).val :: (toBytes s).drop (i + 1) := by
-  rw [List.drop_eq_getElem_cons (by rw [toBytes_length]; exact hi)]
-  simp [toBytes]
+  rw [List.drop_eq_getElem_cons (by rw [toBytes_length]; exact hi)]; simp [toBytes]
 
 private theorem pathk_is_dot_spec (bytes : Slice Std.U8) (start len : Std.Usize)
     (h : start.val + len.val ≤ bytes.length) :
     is_dot_or_dotdot bytes start len =
       ok (decide (((toBytes bytes).drop start.val).take len.val = [46] ∨
         ((toBytes bytes).drop start.val).take len.val = [46, 46])) := by
-  have h46 (x : Std.U8) : UInt8.ofNat x.val = 46 ↔ x = 46#u8 := by
-    rw [← UInt8.toNat_inj, UScalar.eq_equiv]
-    simp
   have hmax := Slice.length_ineq bytes
   have hl : bytes.length = bytes.val.length := rfl
-  apply eq_ok_of_spec
-  unfold is_dot_or_dotdot
+  have h46 (z : Std.U8) : UInt8.ofNat z.val = 46 ↔ z = 46#u8 := ofNat_inj z 46#u8
+  apply eq_ok_of_spec; unfold is_dot_or_dotdot
   by_cases h1 : len = 1#usize
   · have h1' : len.val = 1 := by simp [h1]
+    have : start.val < bytes.length := by omega
     rw [ite_eq_left_of_eq_true _ _ (eq_true h1)]
-    apply WP.spec_bind (Slice.index_usize_spec bytes start (by omega))
-    intro x hx
-    have hseg : ((toBytes bytes).drop start.val).take len.val = [UInt8.ofNat x.val] := by
-      rw [pathk_drop_cons bytes start.val (by omega), h1']
-      simp [hx]
-    rw [hseg]
-    by_cases hx46 : x = 46#u8 <;> simp [hx46, h46, h1]
-  · have h1' : len.val ≠ 1 := fun e => h1 (by scalar_tac)
-    rw [ite_eq_right_of_eq_false _ _ (eq_false h1)]
+    wp_idx bytes start as x hx
+    rw [show ((toBytes bytes).drop start.val).take len.val = [UInt8.ofNat x.val] by
+      rw [pathk_drop_cons bytes start.val (by omega), h1']; simp [hx]]
+    by_cases hx46 : x = 46#u8 <;> simp [hx46, h46]
+  · rw [ite_eq_right_of_eq_false _ _ (eq_false h1)]
     by_cases h2 : len = 2#usize
     · have h2' : len.val = 2 := by simp [h2]
+      have : start.val < bytes.length := by omega
       rw [ite_eq_left_of_eq_true _ _ (eq_true h2)]
-      apply WP.spec_bind (Slice.index_usize_spec bytes start (by omega))
-      intro x hx
+      wp_idx bytes start as x hx
       by_cases hx46 : x = 46#u8
       · simp only [hx46, ↓reduceIte]
-        apply WP.spec_bind (Usize.add_spec (x := start) (y := 1#usize)
-          (by simp; omega))
-        intro s1 hs1
-        have hs1' : s1.val = start.val + 1 := by simpa using hs1
-        apply WP.spec_bind (Slice.index_usize_spec bytes s1 (by omega))
-        intro y hy
-        have hseg : ((toBytes bytes).drop start.val).take len.val =
-            [UInt8.ofNat x.val, UInt8.ofNat y.val] := by
-          rw [pathk_drop_cons bytes start.val (by omega),
-            pathk_drop_cons bytes (start.val + 1) (by omega), h2']
-          simp [hx, hy, hs1']
-        rw [hseg]
+        have : start.val < Usize.max := by omega
+        wp_add_one start as s1 hs1'
+        have : s1.val < bytes.length := by omega
+        wp_idx bytes s1 as y hy
+        rw [show ((toBytes bytes).drop start.val).take len.val = [UInt8.ofNat x.val, UInt8.ofNat y.val] by
+          rw [pathk_drop_cons bytes start.val (by omega), pathk_drop_cons bytes (start.val + 1) (by omega), h2']
+          simp [hx, hy, hs1']]
         by_cases hy46 : y = 46#u8 <;> simp [hx46, hy46, h46]
       · simp only [hx46, ↓reduceIte, WP.spec_ok]
-        have hseg : ((toBytes bytes).drop start.val).take len.val =
-            UInt8.ofNat x.val :: (((toBytes bytes).drop (start.val + 1)).take 1) := by
-          rw [pathk_drop_cons bytes start.val (by omega), h2']
-          simp [hx]
-        rw [hseg]
+        rw [show ((toBytes bytes).drop start.val).take len.val =
+            UInt8.ofNat x.val :: (((toBytes bytes).drop (start.val + 1)).take 1) by
+          rw [pathk_drop_cons bytes start.val (by omega), h2']; simp [hx]]
         simp [h46, hx46]
-    · have h2' : len.val ≠ 2 := fun e => h2 (by scalar_tac)
-      rw [ite_eq_right_of_eq_false _ _ (eq_false h2), WP.spec_ok]
-      symm
-      simp only [decide_eq_false_iff_not]
-      rintro (e | e) <;> have := congrArg List.length e <;>
-        simp [toBytes_length] at this <;> omega
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false h2), WP.spec_ok]
+      have h1' : len.val ≠ 1 := fun e => h1 (by scalar_tac)
+      have h2' : len.val ≠ 2 := fun e => h2 (by scalar_tac)
+      symm; simp only [decide_eq_false_iff_not]
+      rintro (e | e) <;> have := congrArg List.length e <;> simp [toBytes_length] at this <;> omega
 
 private theorem pathk_valid_component_spec (bytes : Slice Std.U8) (start len : Std.Usize)
     (h : start.val + len.val ≤ bytes.length) :
@@ -741,10 +622,9 @@ private theorem pathk_components_spec (path : Slice Std.U8) :
   have hdepth : MAX_HDF5_DEPTH.val = 32 := by simp [MAX_HDF5_DEPTH]
   have hmax32 := usize_max_ge
   apply eq_ok_of_spec
-  unfold valid_hdf5_components valid_hdf5_components_loop
-  apply loop.spec_decr_nat
-    (measure := fun st : Std.Usize × Std.Usize × Std.Usize => path.length - st.2.2.val)
-    (inv := fun st => 1 ≤ st.1.val ∧ st.1.val ≤ 32 ∧ st.2.1.val ≤ st.2.2.val ∧
+  wp_loop valid_hdf5_components valid_hdf5_components_loop
+    measure (fun st : Std.Usize × Std.Usize × Std.Usize => path.length - st.2.2.val)
+    inv (fun st => 1 ≤ st.1.val ∧ st.1.val ≤ 32 ∧ st.2.1.val ≤ st.2.2.val ∧
       st.2.2.val ≤ path.length ∧
       (47 : UInt8) ∉ ((toBytes path).drop st.2.1.val).take (st.2.2.val - st.2.1.val) ∧
       (decide (st.1.val + (((toBytes path).drop st.2.1.val).splitOn 47).length ≤ 33) &&
@@ -759,8 +639,7 @@ private theorem pathk_components_spec (path : Slice Std.U8) :
     by_cases hlt : i.val < path.length
     · have hlt' : i < Slice.len path := by simpa using hlt
       rw [ite_eq_left_of_eq_true _ _ (eq_true hlt')]
-      apply WP.spec_bind (Slice.index_usize_spec path i hlt)
-      intro x hx
+      wp_idx path i as x hx
       have hdi := pathk_drop_cons path i.val hlt
       by_cases hslash : x = 47#u8
       · rw [ite_eq_left_of_eq_true _ _ (eq_true hslash)]
@@ -776,17 +655,14 @@ private theorem pathk_components_spec (path : Slice Std.U8) :
           omega
         · have hc32' : c.val ≠ 32 := fun e => hfull (by rw [UScalar.eq_equiv, hdepth]; exact e)
           rw [ite_eq_right_of_eq_false _ _ (eq_false hfull)]
-          apply WP.spec_bind (Usize.sub_spec (x := i) (y := s) hsi)
-          intro d hd
+          wp_bind (Usize.sub_spec (x := i) (y := s) hsi) => d hd
           have hd' : d.val = i.val - s.val := hd.1
           rw [pathk_valid_component_spec path s d (by omega), hd']
           simp only [bind_ok]
           by_cases hv : validComponentBytes (((toBytes path).drop s.val).take (i.val - s.val))
           · rw [ite_eq_left_of_eq_true _ _ (eq_true hv)]
-            apply WP.spec_bind (Usize.add_spec (x := c) (y := 1#usize) (by simp; omega))
-            intro c1 hc1'
-            apply WP.spec_bind (Usize.add_spec (x := i) (y := 1#usize) (by simp; omega))
-            intro i1 hi1
+            wp_bind (Usize.add_spec (x := c) (y := 1#usize) (by simp; omega)) => c1 hc1'
+            wp_bind (Usize.add_spec (x := i) (y := 1#usize) (by simp; omega)) => i1 hi1
             have hc1v : c1.val = c.val + 1 := by simpa using hc1'
             have hi1v : i1.val = i.val + 1 := by simpa using hi1
             rw [WP.spec_ok]
@@ -798,11 +674,8 @@ private theorem pathk_components_spec (path : Slice Std.U8) :
           · rw [ite_eq_right_of_eq_false _ _ (eq_false hv), WP.spec_ok, ← heq]
             simp [hv]
       · rw [ite_eq_right_of_eq_false _ _ (eq_false hslash)]
-        apply WP.spec_bind (Usize.add_spec (x := i) (y := 1#usize) (by simp; omega))
-        intro i1 hi1
-        have hi1v : i1.val = i.val + 1 := by simpa using hi1
-        rw [WP.spec_ok]
-        dsimp only
+        wp_add_one i as i1 hi1v
+        wp_ok
         refine ⟨⟨hc1, hc32, by omega, by omega, ?_, heq⟩, by omega⟩
         have hxne : UInt8.ofNat x.val ≠ 47 := fun e =>
           hslash ((ofNat_inj x 47#u8).1 (by rw [e]; rfl))
@@ -817,8 +690,7 @@ private theorem pathk_components_spec (path : Slice Std.U8) :
     · have hi : i.val = path.length := by omega
       have hlt' : ¬ i < Slice.len path := by simpa using hlt
       rw [ite_eq_right_of_eq_false _ _ (eq_false hlt')]
-      apply WP.spec_bind (Usize.sub_spec (x := Slice.len path) (y := s) (by simp; omega))
-      intro d hd
+      wp_bind (Usize.sub_spec (x := Slice.len path) (y := s) (by simp; omega)) => d hd
       have hd' : d.val = i.val - s.val := by have := hd.1; simp at this; omega
       rw [pathk_valid_component_spec path s d (by omega), hd']
       simp only [bind_ok, WP.spec_ok]
@@ -887,41 +759,8 @@ theorem options_descriptor_base_size_spec (extra_len : Std.Usize) :
         then .Ok (16 + 8 * extra_len.val) else .Err .DescriptorSizeLimit := by
   obtain ⟨m, hm, hmv⟩ := options_max_eq
   have := usize_max_ge
-  unfold options_descriptor_base_size maxOptionsDescriptorBytes
-  have hmul := Usize.checked_mul_bv_spec extra_len 8#usize
-  simp only [lift, bind_ok]
-  cases h : extra_len.checked_mul 8#usize with
-  | none =>
-    rw [h] at hmul
-    refine ⟨.Err .DescriptorSizeLimit, rfl, ?_⟩
-    simp at hmul
-    split_ifs
-    · omega
-    · rfl
-  | some w =>
-    rw [h] at hmul
-    obtain ⟨_, hw, _⟩ := hmul
-    have hadd := Usize.checked_add_bv_spec w 16#usize
-    simp at hw
-    cases h2 : w.checked_add 16#usize with
-    | none =>
-      rw [h2] at hadd
-      refine ⟨.Err .DescriptorSizeLimit, by simp [h2], ?_⟩
-      simp at hadd
-      split_ifs
-      · omega
-      · rfl
-    | some sz =>
-      rw [h2] at hadd
-      obtain ⟨_, hsz, _⟩ := hadd
-      simp at hsz
-      by_cases hle : sz.val ≤ m.val
-      · refine ⟨.Ok sz, by simp [h2, hm, hle], ?_⟩
-        split_ifs <;> simp [resultVal] <;> omega
-      · refine ⟨.Err .DescriptorSizeLimit, by simp [h2, hm, hle], ?_⟩
-        split_ifs
-        · omega
-        · rfl
+  apply wp_spec_to_exists; unfold options_descriptor_base_size maxOptionsDescriptorBytes
+  simp only [hm]; step*; all_goals kernel_result_finish [resultVal]
 
 theorem options_descriptor_add_hint_spec (current key_len val_len : Std.Usize) :
     ∃ r, options_descriptor_add_hint current key_len val_len = ok r ∧
@@ -930,50 +769,8 @@ theorem options_descriptor_add_hint_spec (current key_len val_len : Std.Usize) :
         then .Ok (current.val + 16 + key_len.val + val_len.val) else .Err .DescriptorSizeLimit := by
   obtain ⟨m, hm, hmv⟩ := options_max_eq
   have := usize_max_ge
-  unfold options_descriptor_add_hint maxOptionsDescriptorBytes
-  have h1 := Usize.checked_add_bv_spec current 16#usize
-  simp only [lift, bind_ok]
-  cases e1 : current.checked_add 16#usize with
-  | none =>
-    rw [e1] at h1
-    refine ⟨.Err .DescriptorSizeLimit, rfl, ?_⟩
-    simp at h1
-    split_ifs
-    · omega
-    · rfl
-  | some a =>
-    rw [e1] at h1
-    obtain ⟨_, ha, _⟩ := h1
-    simp at ha
-    have h2 := Usize.checked_add_bv_spec a key_len
-    cases e2 : a.checked_add key_len with
-    | none =>
-      rw [e2] at h2
-      refine ⟨.Err .DescriptorSizeLimit, by simp [e2], ?_⟩
-      split_ifs
-      · omega
-      · rfl
-    | some b =>
-      rw [e2] at h2
-      obtain ⟨_, hb, _⟩ := h2
-      have h3 := Usize.checked_add_bv_spec b val_len
-      cases e3 : b.checked_add val_len with
-      | none =>
-        rw [e3] at h3
-        refine ⟨.Err .DescriptorSizeLimit, by simp [e2, e3], ?_⟩
-        split_ifs
-        · omega
-        · rfl
-      | some c =>
-        rw [e3] at h3
-        obtain ⟨_, hc, _⟩ := h3
-        by_cases hle : c.val ≤ m.val
-        · refine ⟨.Ok c, by simp [e2, e3, hm, hle], ?_⟩
-          split_ifs <;> simp [resultVal] <;> omega
-        · refine ⟨.Err .DescriptorSizeLimit, by simp [e2, e3, hm, hle], ?_⟩
-          split_ifs
-          · omega
-          · rfl
+  apply wp_spec_to_exists; unfold options_descriptor_add_hint maxOptionsDescriptorBytes
+  simp only [hm]; step*; all_goals kernel_result_finish [resultVal]
 
 /-- The hint loop of `options.rs::agree_controls` after the base size. -/
 def hintSizes : Std.Usize → List (Std.Usize × Std.Usize) →
@@ -1078,116 +875,47 @@ private theorem options_ofNat_lt (a b : Std.U8) :
 
 private theorem options_contains_nul_spec (bytes : Slice Std.U8) :
     MpiProtocolKernel.contains_nul_u8 bytes = ok ((toBytes bytes).contains 0) := by
-  have h : MpiProtocolKernel.contains_nul_u8 bytes ⦃ r => r = (toBytes bytes).contains 0 ⦄ := by
+  have h : MpiProtocolKernel.contains_nul_u8 bytes = Hdf5ControlKernel.contains_nul_u8 bytes := by
     unfold MpiProtocolKernel.contains_nul_u8 MpiProtocolKernel.contains_nul_u8_loop
-    apply loop.spec_decr_nat (measure := fun i : Std.Usize => bytes.length - i.val)
-      (inv := fun i => i.val ≤ bytes.length ∧ ((toBytes bytes).take i.val).contains 0 = false)
-    · rintro i ⟨hi, hc⟩
-      unfold MpiProtocolKernel.contains_nul_u8_loop.body
-      by_cases hlt : i.val < bytes.length
-      · have hlt' : i < Slice.len bytes := by simpa using hlt
-        simp only [hlt', ↓reduceIte]
-        apply WP.spec_bind (Slice.index_usize_spec bytes i hlt)
-        intro x hx
-        have hget : (toBytes bytes)[i.val]'(by rw [toBytes_length]; exact hlt) =
-            UInt8.ofNat x.val := by simp [toBytes, hx]
-        by_cases hz : x = 0#u8
-        · simp only [hz, ↓reduceIte, WP.spec_ok]
-          symm
-          rw [List.contains_iff_mem]
-          have hmem := List.getElem_mem (l := toBytes bytes) (n := i.val)
-            (by rw [toBytes_length]; exact hlt)
-          rw [hget, hz] at hmem
-          simpa using hmem
-        · simp only [hz, ↓reduceIte]
-          apply WP.spec_bind (Usize.add_spec (x := i) (y := 1#usize)
-            (by have := Slice.length_ineq bytes; simp at hlt ⊢; omega))
-          intro i1 hi1
-          simp only [WP.spec_ok]
-          have hi1' : i1.val = i.val + 1 := by simpa using hi1
-          refine ⟨⟨by omega, ?_⟩, by omega⟩
-          have hne : ¬ UInt8.ofNat x.val = 0 := by rw [ofNat_eq_zero]; exact hz
-          rw [hi1', List.take_add_one,
-            List.getElem?_eq_getElem (by rw [toBytes_length]; exact hlt), hget]
-          simp only [List.contains_iff_mem, Bool.eq_false_iff, ne_eq] at hc
-          simp [hc, Ne.symm hne]
-      · have hge : ¬ i < Slice.len bytes := by simpa using hlt
-        simp only [hge, ↓reduceIte, WP.spec_ok]
-        rw [← hc, List.take_of_length_le (by rw [toBytes_length]; omega)]
-    · exact ⟨by simp, by simp⟩
-  obtain ⟨v, hv, rfl⟩ := wp_spec_to_exists h
-  exact hv
-
-private theorem options_drop_cons (s : Slice Std.U8) (i : Std.Usize) (hi : i.val < s.length) :
-    (toBytes s).drop i.val = UInt8.ofNat (s.val[i.val]'hi).val :: (toBytes s).drop (i.val + 1) := by
-  rw [List.drop_eq_getElem_cons (by rw [toBytes_length]; exact hi)]
-  simp [toBytes]
+      MpiProtocolKernel.contains_nul_u8_loop.body Hdf5ControlKernel.contains_nul_u8
+      Hdf5ControlKernel.contains_nul_u8_loop Hdf5ControlKernel.contains_nul_u8_loop.body; rfl
+  rw [h, pathk_contains_nul_spec]
 
 private theorem options_bytes_lex_lt_spec (left right : Slice Std.U8) :
     bytes_lex_lt left right = ok (decide (toBytes left < toBytes right)) := by
-  have h : bytes_lex_lt left right ⦃ r => r = decide (toBytes left < toBytes right) ⦄ := by
-    unfold bytes_lex_lt bytes_lex_lt_loop
-    apply loop.spec_decr_nat (measure := fun i : Std.Usize => left.length - i.val)
-      (inv := fun i => i.val ≤ left.length ∧ i.val ≤ right.length ∧
-        (toBytes left < toBytes right ↔
-          (toBytes left).drop i.val < (toBytes right).drop i.val))
-    · rintro i ⟨hil, hir, hc⟩
-      unfold bytes_lex_lt_loop.body
-      by_cases hl : i.val < left.length
-      · have hl' : i < Slice.len left := by simpa using hl
-        simp only [hl', ↓reduceIte]
-        by_cases hr : i.val < right.length
-        · have hr' : i < Slice.len right := by simpa using hr
-          simp only [hr', ↓reduceIte]
-          apply WP.spec_bind (Slice.index_usize_spec left i hl)
-          intro a ha
-          apply WP.spec_bind (Slice.index_usize_spec right i hr)
-          intro b hb
-          rw [options_drop_cons left i hl, options_drop_cons right i hr, ← ha, ← hb,
-            List.cons_lt_cons_iff] at hc
-          by_cases hab : a = b
-          · simp only [hab, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-            apply WP.spec_bind (Usize.add_spec (x := i) (y := 1#usize)
-              (by have := Slice.length_ineq left; simp at hl ⊢; omega))
-            intro i1 hi1
-            simp only [WP.spec_ok]
-            have hi1' : i1.val = i.val + 1 := by simpa using hi1
-            refine ⟨⟨by omega, by omega, ?_⟩, by omega⟩
-            rw [hc, hi1', hab]
-            simp
-          · have hne : (a != b) = true := by simpa using hab
-            simp only [hne, ↓reduceIte, WP.spec_ok]
-            have hne' : ¬ UInt8.ofNat a.val = UInt8.ofNat b.val := by
-              rw [ofNat_inj]; exact hab
-            rw [decide_eq_decide, hc, options_ofNat_lt]
-            simp [hne']
-        · have hr' : ¬ i < Slice.len right := by simpa using hr
-          simp only [hr', ↓reduceIte, WP.spec_ok]
-          rw [List.drop_of_length_le (l := toBytes right) (by rw [toBytes_length]; omega)]
-            at hc
-          simp only [List.not_lt_nil, iff_false] at hc
-          have := hl; have := hr
-          simp only [Slice.length] at *
-          simp [hc]; omega
-      · have hl' : ¬ i < Slice.len left := by simpa using hl
-        simp only [hl', ↓reduceIte, WP.spec_ok]
-        rw [List.drop_of_length_le (l := toBytes left) (by rw [toBytes_length]; omega)]
-          at hc
-        rw [decide_eq_decide, hc]
-        cases hd : List.drop i.val (toBytes right) with
-        | nil =>
-          have hlen := congrArg List.length hd
-          rw [List.length_drop, toBytes_length] at hlen
-          simp only [List.length_nil, List.not_lt_nil, iff_false] at hlen ⊢
-          simp only [UScalar.lt_equiv, Slice.len_val, Slice.length] at *; omega
-        | cons x xs =>
-          have hlen := congrArg List.length hd
-          rw [List.length_drop, toBytes_length] at hlen
-          simp only [List.length_cons, List.nil_lt_cons, iff_true] at hlen ⊢
-          simp only [UScalar.lt_equiv, Slice.len_val, Slice.length] at *; omega
-    · exact ⟨by simp, by simp, by simp⟩
-  obtain ⟨v, hv, rfl⟩ := wp_spec_to_exists h
-  exact hv
+  have hll : left.length = left.val.length := rfl
+  have hrl : right.length = right.val.length := rfl
+  apply eq_ok_of_spec
+  wp_slice_loop bytes_lex_lt bytes_lex_lt_loop body bytes_lex_lt_loop.body
+    measure (fun i : Std.Usize => left.length - i.val)
+    inv (fun i => i.val ≤ left.length ∧ i.val ≤ right.length ∧
+      (toBytes left < toBytes right ↔
+        (toBytes left).drop i.val < (toBytes right).drop i.val))
+    as i ⟨hil, hir, hc⟩ if hl | hl
+  · wp_if_lt hr | hr
+    · wp_idx left i as a ha
+      wp_idx right i as b hb
+      rw [pathk_drop_cons left i.val hl, pathk_drop_cons right i.val hr, ← ha, ← hb,
+        List.cons_lt_cons_iff] at hc
+      by_cases hab : a = b
+      · simp only [hab, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+        wp_step_i left i as i1 hi1'
+        wp_ok ⟨⟨by omega, by omega, by rw [hc, hi1', hab]; simp⟩, by omega⟩
+      · simp only [show (a != b) = true by simpa using hab, ↓reduceIte, WP.spec_ok,
+          decide_eq_decide, hc, options_ofNat_lt]
+        simp [show ¬ UInt8.ofNat a.val = UInt8.ofNat b.val by rwa [ofNat_inj]]
+    · wp_ok
+      rw [List.drop_of_length_le (l := toBytes right) (by rw [toBytes_length]; omega)] at hc
+      simp only [List.not_lt_nil, iff_false] at hc; simp [hc]; omega
+  · wp_ok
+    rw [List.drop_of_length_le (l := toBytes left) (by rw [toBytes_length]; omega)] at hc
+    rw [decide_eq_decide, hc]
+    cases hd : List.drop i.val (toBytes right) <;>
+      (have hlen := congrArg List.length hd
+       rw [List.length_drop, toBytes_length] at hlen
+       simp only [List.length_nil, List.length_cons, List.not_lt_nil, List.nil_lt_cons,
+         iff_false, iff_true, UScalar.lt_equiv, Slice.len_val, Slice.length] at hlen hl ⊢
+       omega)
 
 private theorem options_toBytes_eq_nil (s : Slice Std.U8) : toBytes s = [] ↔ s.val = [] := by
   simp [toBytes]
@@ -1261,14 +989,8 @@ theorem named_catalog_add_entry_len_spec (current : Std.U64)
             current.val + catalogEntryBytes name_len.val global_len.val extra_len.val ≤ U64.max
         then .Ok (current.val + catalogEntryBytes name_len.val global_len.val extra_len.val)
         else .Err .CatalogBytesLimit := by
-  apply wp_spec_to_exists
-  unfold named_catalog_add_entry_len
-  step*
-  all_goals
-    subst_vars
-    simp_all only [cast_u64_val]
-    unfold catalogEntryBytes
-    split_ifs <;> simp_all [resultVal] <;> omega
+  apply wp_spec_to_exists; unfold named_catalog_add_entry_len catalogEntryBytes; step*
+  all_goals simp_all only [cast_u64_val]; kernel_result_finish [resultVal]
 
 /-- The entry loop of `named_mpi.rs::encode_catalog`. -/
 def catalogLen : Std.U64 → List (Std.Usize × Std.Usize × Std.Usize) →
@@ -1359,23 +1081,12 @@ theorem checked_catalog_len_usize_spec (total : Std.U64) :
     ∃ r, checked_catalog_len_usize total = ok r ∧
       resultVal (·.val) r = if total.val ≤ Usize.max then .Ok total.val
         else .Err .CatalogBytesLimit := by
-  apply wp_spec_to_exists
-  unfold checked_catalog_len_usize
-  have hmax : (UScalar.cast .U64 core.num.Usize.MAX).val = Usize.max := by
-    rw [cast_u64_val]; rfl
-  step*
-  · rename_i h
-    subst_vars
-    simp only [gt_iff_lt, UScalar.lt_equiv, hmax] at h
-    simp [resultVal, not_le.mpr h]
-  · subst_vars
-    have h : ¬total > UScalar.cast .U64 core.num.Usize.MAX := by assumption
-    simp only [gt_iff_lt, UScalar.lt_equiv, hmax, not_lt] at h
-    simp only [resultVal, h, ite_true]
-    rw [UScalar.cast_val_eq, Nat.mod_eq_of_lt]
-    have := Nat.one_le_two_pow (n := System.Platform.numBits)
-    have : Usize.max = 2 ^ System.Platform.numBits - 1 := by simp [Usize.max, Usize.numBits]
-    simp; omega
+  apply wp_spec_to_exists; unfold checked_catalog_len_usize
+  have hmax := cast_u64_usize_max; step*
+  all_goals
+    subst_vars; simp only [gt_iff_lt, UScalar.lt_equiv, hmax, not_lt] at *
+    split_ifs <;> simp_all [resultVal, UScalar.cast_val_eq]
+    first | omega | exact mod_usize_pow _ (by omega)
 
 /-! ## Named MPI failure statuses -/
 

@@ -37,9 +37,7 @@ namespace PencilSpec.Impl.MpiProtocolKernelRefinement
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Spec.IoPersistence PencilSpec.Algorithm.IoFormat PencilSpec.Algorithm.IoSession
 open PencilSpec.Impl.MpiProtocolKernel
-open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists eq_ok_of_spec getElem!_set_eq
-  ite_taken ite_not_taken u64_bne_iff u64_max_eq usize_max_eq u64_eq_iff cast_to_usize_val
-  cast_u64_val i64_max_val usize_val_le_max usize_max_le usize_max_ge lift_wp u64_val_le)
+open PencilSpec.Impl.RefinementCommon
 
 /-! ## Little-endian wire words -/
 
@@ -141,7 +139,7 @@ private theorem wordAt_written (b bytes : List Std.U8) (o : ℕ) (value : Std.U6
     simp (disch := omega) only [ite_not_taken]
 
 @[local step]
-private theorem le_word_step (bytes : Slice Std.U8) (o : Std.Usize) (h : o.val + 8 ≤ bytes.length) :
+theorem le_word_step (bytes : Slice Std.U8) (o : Std.Usize) (h : o.val + 8 ≤ bytes.length) :
     le_word bytes o ⦃ w => w.val = wordAt bytes.val o.val ⦄ := by
   obtain ⟨w, hw, hv⟩ := le_word_spec bytes o h
   rw [hw]; exact (WP.spec_ok w).2 hv
@@ -155,43 +153,32 @@ private theorem put_word_step (bytes : Slice Std.U8) (o : Std.Usize) (value : St
   obtain ⟨w, hw, hv⟩ := put_word_spec bytes o value h
   rw [hw]; exact (WP.spec_ok w).2 hv
 
+local macro "slice_back_eq" s2:ident b:ident l:term:max : tactic =>
+  `(tactic| rw [$s2:ident, $b:ident, Array.from_slice_val _ _ $l])
+
 theorem encode_named_report_spec (fields : Array Std.U64 5#usize) :
     encode_named_report fields ⦃ r => ∀ k < 5, wordAt r.val (8 * k) = (fields.val[k]!).val ⦄ := by
-  unfold encode_named_report
-  step*
-  have l0 : s.val.length = 40 := by rw [s_post]; simp
-  have l1 : s1.val.length = 40 := s1_post.trans l0
-  have e2 : s2.val = s1.val := by
-    rw [s2_post, to_slice_mut_back_post, Array.from_slice_val _ _ l1]
+  unfold encode_named_report; step*
+  have l1 : s1.val.length = 40 := s1_post.trans (by simp [s_post])
+  have e2 : s2.val = s1.val := by slice_back_eq s2_post to_slice_mut_back_post l1
   have l3 : s3.val.length = 40 := s3_post.trans (by simp [Slice.length, e2, l1])
-  have e4 : s4.val = s3.val := by
-    rw [s4_post, to_slice_mut_back1_post, Array.from_slice_val _ _ l3]
+  have e4 : s4.val = s3.val := by slice_back_eq s4_post to_slice_mut_back1_post l3
   have l5 : s5.val.length = 40 := s5_post.trans (by simp [Slice.length, e4, l3])
-  have e6 : s6.val = s5.val := by
-    rw [s6_post, to_slice_mut_back2_post, Array.from_slice_val _ _ l5]
+  have e6 : s6.val = s5.val := by slice_back_eq s6_post to_slice_mut_back2_post l5
   have l7 : s7.val.length = 40 := s7_post.trans (by simp [Slice.length, e6, l5])
-  have e8 : s8.val = s7.val := by
-    rw [s8_post, to_slice_mut_back3_post, Array.from_slice_val _ _ l7]
-  have l9 : s9.val.length = 40 := s9_post.trans (by simp [Slice.length, e8, l7])
-  rw [to_slice_mut_back4_post, Array.from_slice_val _ _ l9]
+  have e8 : s8.val = s7.val := by slice_back_eq s8_post to_slice_mut_back3_post l7
+  rw [to_slice_mut_back4_post, Array.from_slice_val _ _ (s9_post.trans (by simp [Slice.length, e8, l7]))]
   have w1 := wordAt_written _ _ _ _ s1_post1
-  have w3 := wordAt_written _ _ _ _ s3_post1
-  have w5 := wordAt_written _ _ _ _ s5_post1
-  have w7 := wordAt_written _ _ _ _ s7_post1
-  have w9 := wordAt_written _ _ _ _ s9_post1
-  rw [e2] at w3; rw [e4] at w5; rw [e6] at w7; rw [e8] at w9
-  intro k hk
-  rcases k with _ | _ | _ | _ | _ | k
-  · rw [w9.2 0 (by omega), w7.2 0 (by omega), w5.2 0 (by omega), w3.2 0 (by omega), w1.1]
-    simp [i_post]
-  · rw [w9.2 8 (by omega), w7.2 8 (by omega), w5.2 8 (by omega), w3.1]
-    simp [i1_post]
-  · rw [w9.2 16 (by omega), w7.2 16 (by omega), w5.1]
-    simp [i2_post]
-  · rw [w9.2 24 (by omega), w7.1]
-    simp [i3_post]
-  · rw [w9.1]
-    simp [i4_post]
+  have w3 := e2 ▸ wordAt_written _ _ _ _ s3_post1
+  have w5 := e4 ▸ wordAt_written _ _ _ _ s5_post1
+  have w7 := e6 ▸ wordAt_written _ _ _ _ s7_post1
+  have w9 := e8 ▸ wordAt_written _ _ _ _ s9_post1
+  intro k hk; rcases k with _ | _ | _ | _ | _ | k
+  · rw [w9.2 0 (by omega), w7.2 0 (by omega), w5.2 0 (by omega), w3.2 0 (by omega), w1.1]; simp [i_post]
+  · rw [w9.2 8 (by omega), w7.2 8 (by omega), w5.2 8 (by omega), w3.1]; simp [i1_post]
+  · rw [w9.2 16 (by omega), w7.2 16 (by omega), w5.1]; simp [i2_post]
+  · rw [w9.2 24 (by omega), w7.1]; simp [i3_post]
+  · rw [w9.1]; simp [i4_post]
   · omega
 
 private theorem word_fits_eq (bytes : Slice Std.U8) (o : Std.Usize) :
@@ -260,16 +247,8 @@ theorem read_write_u64_le_roundTrip (bytes : Slice Std.U8) (o : Std.Usize) (valu
 
 theorem decode_named_report_spec (report : Array Std.U8 40#usize) :
     decode_named_report report ⦃ out => ∀ k < 5, (out.val[k]!).val = wordAt report.val (8 * k) ⦄ := by
-  unfold decode_named_report
-  step*
-  intro k hk
-  rcases k with _ | _ | _ | _ | _ | k
-  · simp [*]
-  · simp [*]
-  · simp [*]
-  · simp [*]
-  · simp [*]
-  · omega
+  unfold decode_named_report; step*; intro k hk
+  rcases k with _ | _ | _ | _ | _ | k <;> first | (simp [*]; done) | omega
 
 theorem decode_encode_named_report_roundTrip (fields : Array Std.U64 5#usize) :
     (do let report ← encode_named_report fields; decode_named_report report) = ok fields := by
@@ -329,14 +308,15 @@ private theorem magic_word_val {i : Std.U64} {a : Array Std.U8 8#usize}
   congr 1
   exact U64.bv_eq_imp_eq _ _ h
 
-private theorem v1_magic_bytes : V1_MAGIC.val.map (·.val) = v1Magic := by
-  unfold V1_MAGIC
-  simp only [Array.make_val, List.map_cons, List.map_nil]
-  rfl
+local macro "prove_magic_bytes" c:ident : tactic =>
+  `(tactic| (unfold $c; simp only [Array.make_val, List.map_cons, List.map_nil]; rfl))
 
-private theorem v1_magic_iff (bytes : List Std.U8) (h : 8 ≤ bytes.length) :
-    wordAt bytes 0 = leValue v1Magic ↔ (bytes.take 8).map (·.val) = v1Magic := by
-  rw [wordAt_eq_magic_iff bytes 0 v1Magic rfl (by decide) h, List.drop_zero]
+private theorem magic0_iff {m : List ℕ} (hm : m.length = 8) (hb : ∀ x ∈ m, x < 256)
+    (bytes : List Std.U8) (h : 8 ≤ bytes.length) :
+    wordAt bytes 0 = leValue m ↔ (bytes.take 8).map (·.val) = m := by
+  rw [wordAt_eq_magic_iff bytes 0 m hm hb h, List.drop_zero]
+
+private theorem v1_magic_bytes : V1_MAGIC.val.map (·.val) = v1Magic := by prove_magic_bytes V1_MAGIC
 
 theorem check_v1_magic_and_version_spec (pfx : Array Std.U8 96#usize) :
     check_v1_magic_and_version pfx = ok
@@ -349,14 +329,14 @@ theorem check_v1_magic_and_version_spec (pfx : Array Std.U8 96#usize) :
     have hm : i1.val = leValue v1Magic := by rw [magic_word_val i1_post, v1_magic_bytes]
     rw [u64_bne_iff, i_post, hm, s_post, Array.val_to_slice] at hne
     have h0 : ¬ (pfx.val.take 8).map (·.val) = v1Magic := by
-      rw [← v1_magic_iff pfx.val (by simp)]; simpa using hne
+      rw [← magic0_iff rfl (by decide) pfx.val (by simp)]; simpa using hne
     simp only [h0, ne_eq, not_false_eq_true, ↓reduceIte]
   all_goals
     have heq := ‹¬(i != i1) = true›
     have hm : i1.val = leValue v1Magic := by rw [magic_word_val i1_post, v1_magic_bytes]
     rw [u64_bne_iff, not_not, i_post, hm, s_post, Array.val_to_slice] at heq
     have hmag : (pfx.val.take 8).map (·.val) = v1Magic := by
-      rw [← v1_magic_iff pfx.val (by simp)]; simpa using heq
+      rw [← magic0_iff rfl (by decide) pfx.val (by simp)]; simpa using heq
     have h4 : FORMAT_VERSION.val = 4 := by simp [FORMAT_VERSION]
     simp only [hmag, ne_eq, not_true_eq_false, ↓reduceIte]
   · have hv := ‹(i2 != FORMAT_VERSION) = true›
@@ -399,39 +379,20 @@ def resultVal {α β : Type} (f : α → β) : core.result.Result α MpiProtocol
   | .Ok a => .Ok (f a)
   | .Err e => .Err e
 
+private theorem i32_rmax : (I32.rMax % 2 ^ System.Platform.numBits).toNat = 2147483647 := by
+  simp only [I32.rMax]; rcases System.Platform.numBits_eq with h | h <;> rw [h] <;> decide
+
+theorem max_rank_val : MAX_PROTOCOL_RANK.val = 1024 := by unfold MAX_PROTOCOL_RANK; rfl
+
+theorem max_header_bytes_eq : MAX_HEADER_BYTES = ok 1048576#u64 := by unfold MAX_HEADER_BYTES; rfl
+
+private theorem v1_prefix_val : V1_PREFIX_BYTES.val = 96 := by unfold V1_PREFIX_BYTES; rfl
+
 theorem v1_expected_header_len_spec (n e g : Std.U64) :
     ∃ r, v1_expected_header_len n e g = ok r ∧
       resultVal (·.val) r = v1ExpectedSpec n.val e.val g.val := by
-  apply wp_spec_to_exists
-  unfold v1_expected_header_len
-  step*
-  all_goals
-    subst_vars
-    have h96 : V1_PREFIX_BYTES.val = 96 := by simp [V1_PREFIX_BYTES]
-    simp only [u64_max_eq, h96] at *
-    unfold v1ExpectedSpec
-    split_ifs <;> simp_all [resultVal] <;> omega
-
-private theorem bmod_small (x : ℕ) (h : x ≤ 2147483647) : (x : ℤ).bmod 4294967296 = x := by
-  rw [Int.bmod_def]
-  push_cast
-  have h1 : (x : ℤ) % 4294967296 = x := Int.emod_eq_of_lt (by omega) (by omega)
-  rw [h1]
-  split_ifs <;> omega
-
-private theorem i32_rmax : (I32.rMax % 2 ^ System.Platform.numBits).toNat = 2147483647 := by
-  simp only [I32.rMax]
-  cases System.Platform.numBits_eq with
-  | inl h => rw [h]; decide
-  | inr h => rw [h]; decide
-
-private theorem max_rank_val : MAX_PROTOCOL_RANK.val = 1024 := by unfold MAX_PROTOCOL_RANK; rfl
-
-private theorem max_header_bytes_eq : MAX_HEADER_BYTES = ok 1048576#u64 := by
-  unfold MAX_HEADER_BYTES
-  rfl
-
-private theorem v1_prefix_val : V1_PREFIX_BYTES.val = 96 := by unfold V1_PREFIX_BYTES; rfl
+  apply wp_spec_to_exists; unfold v1_expected_header_len v1ExpectedSpec; step*
+  all_goals simp only [u64_max_eq, v1_prefix_val] at *; kernel_result_finish [resultVal]
 
 /-- The declared v1 header length rule: a length that does not fit `usize` is
 `InvalidHeader`; then the prefix, maximum and file-size bounds. -/
@@ -444,71 +405,40 @@ def v1DeclaredSpec (declared fileSize : ℕ) : core.result.Result ℕ MpiProtoco
 theorem v1_declared_header_len_spec (declared file_size : Std.U64) :
     ∃ r, v1_declared_header_len declared file_size = ok r ∧
       resultVal (·.val) r = v1DeclaredSpec declared.val file_size.val := by
-  apply wp_spec_to_exists
-  unfold v1_declared_header_len
-  simp only [max_header_bytes_eq]
-  step*
-  all_goals
-    subst_vars
-    unfold v1DeclaredSpec
-    split_ifs <;> simp_all [resultVal, v1_prefix_val] <;> first
-      | scalar_tac
-      | (apply Nat.mod_eq_of_lt
-         have := Nat.one_le_two_pow (n := System.Platform.numBits)
-         rw [usize_max_eq] at *
-         omega)
+  apply wp_spec_to_exists; unfold v1_declared_header_len v1DeclaredSpec
+  simp only [max_header_bytes_eq]; step*
+  all_goals kernel_result_finish [resultVal, v1_prefix_val]
 
 theorem check_payload_tail_spec (payload_offset payload_bytes file_size : Std.U64) :
     check_payload_tail payload_offset payload_bytes file_size =
       ok (decide (payload_offset.val + payload_bytes.val = file_size.val)) := by
-  apply eq_ok_of_spec
-  unfold check_payload_tail
-  step*
+  apply eq_ok_of_spec; unfold check_payload_tail; step*
 
 theorem checked_local_byte_count_spec (elements width limit : Std.Usize) :
     ∃ r, checked_local_byte_count elements width limit = ok r ∧
       resultVal (·.val) r = if elements.val * width.val ≤ limit.val
         then .Ok (elements.val * width.val) else .Err .LocalByteLimit := by
-  apply wp_spec_to_exists
-  unfold checked_local_byte_count
-  step*
-  all_goals
-    subst_vars
-    split_ifs <;> simp_all [resultVal]
-  all_goals scalar_tac
+  apply wp_spec_to_exists; unfold checked_local_byte_count; step*
+  all_goals kernel_result_finish [resultVal]
 
 theorem mpi_subarray_rank_spec (spatial_rank extra_rank : Std.Usize) :
     ∃ r, mpi_subarray_rank spatial_rank extra_rank = ok r ∧
       resultVal (·.val) r = if spatial_rank.val + extra_rank.val + 1 ≤ 1024
         then .Ok (spatial_rank.val + extra_rank.val + 1) else .Err .RankLimit := by
-  apply wp_spec_to_exists
-  unfold mpi_subarray_rank
-  step*
-  all_goals
-    subst_vars
-    split_ifs <;> simp_all [resultVal, max_rank_val]
-  all_goals scalar_tac
+  apply wp_spec_to_exists; unfold mpi_subarray_rank; step*
+  all_goals kernel_result_finish [resultVal, max_rank_val]
 
 theorem checked_mpi_c_int_spec (value : Std.Usize) :
     ∃ r, checked_mpi_c_int value = ok r ∧
       resultVal (·.val) r = if value.val ≤ 2 ^ 31 - 1
         then .Ok (value.val : ℤ) else .Err .IntOverflow := by
-  apply wp_spec_to_exists
-  unfold checked_mpi_c_int
-  step*
+  apply wp_spec_to_exists; unfold checked_mpi_c_int; step*
   all_goals
-    subst_vars
-    split_ifs <;> simp_all [resultVal, i32_rmax]
-  all_goals first | omega | exact bmod_small _ ‹_›
+    subst_vars; split_ifs <;> simp_all [resultVal, i32_rmax]
+    first | omega | exact bmod_small_pow 32 _ (by omega)
 
 private theorem named_magic_bytes : NAMED_MAGIC.val.map (·.val) = namedMagic := by
-  unfold NAMED_MAGIC
-  simp only [Array.make_val, List.map_cons, List.map_nil]
-  rfl
-
-private theorem named_magic_iff (bytes : List Std.U8) (h : 8 ≤ bytes.length) :
-    wordAt bytes 0 = leValue namedMagic ↔ (bytes.take 8).map (·.val) = namedMagic := by
-  rw [wordAt_eq_magic_iff bytes 0 namedMagic rfl (by decide) h, List.drop_zero]
+  prove_magic_bytes NAMED_MAGIC
 
 private theorem wordAt_zeros (n o : ℕ) (h : o + 8 ≤ n) : wordAt (List.replicate n 0#u8) o = 0 := by
   simp [wordAt, List.range_succ, List.getElem!_eq_getElem?_getD, leValue,
@@ -519,25 +449,19 @@ private theorem wordAt_zeros (n o : ℕ) (h : o + 8 ≤ n) : wordAt (List.replic
 theorem named_container_header_spec :
     ∃ h, named_container_header = ok h ∧ (h.val.take 8).map (·.val) = namedMagic ∧
       wordAt h.val 8 = 4 ∧ wordAt h.val 16 = 32 ∧ wordAt h.val 24 = 0 := by
-  apply wp_spec_to_exists
-  unfold named_container_header
-  step*
-  have l0 : s.val.length = 32 := by rw [s_post]; simp
-  have l1 : s1.val.length = 32 := s1_post.trans l0
-  have e2 : s2.val = s1.val := by
-    rw [s2_post, to_slice_mut_back_post, Array.from_slice_val _ _ l1]
+  apply wp_spec_to_exists; unfold named_container_header; step*
+  have l1 : s1.val.length = 32 := s1_post.trans (by simp [s_post])
+  have e2 : s2.val = s1.val := by slice_back_eq s2_post to_slice_mut_back_post l1
   have l3 : s3.val.length = 32 := s3_post.trans (by simp [Slice.length, e2, l1])
-  have e4 : s4.val = s3.val := by
-    rw [s4_post, to_slice_mut_back1_post, Array.from_slice_val _ _ l3]
+  have e4 : s4.val = s3.val := by slice_back_eq s4_post to_slice_mut_back1_post l3
   have l5 : s5.val.length = 32 := s5_post.trans (by simp [Slice.length, e4, l3])
   rw [to_slice_mut_back2_post, Array.from_slice_val _ _ l5]
   have w1 := wordAt_written _ _ _ _ s1_post1
-  have w3 := wordAt_written _ _ _ _ s3_post1
-  have w5 := wordAt_written _ _ _ _ s5_post1
-  rw [e2] at w3; rw [e4] at w5
+  have w3 := e2 ▸ wordAt_written _ _ _ _ s3_post1
+  have w5 := e4 ▸ wordAt_written _ _ _ _ s5_post1
   have hm : i.val = leValue namedMagic := by rw [magic_word_val i_post, named_magic_bytes]
   refine ⟨?_, ?_, ?_, ?_⟩
-  · rw [← named_magic_iff _ (by omega), w5.2 0 (by omega), w3.2 0 (by omega), w1.1, hm]
+  · rw [← magic0_iff rfl (by decide) _ (by omega), w5.2 0 (by omega), w3.2 0 (by omega), w1.1, hm]
   · rw [w5.2 8 (by omega), w3.1]; unfold FORMAT_VERSION; rfl
   · rw [w5.1]; unfold NAMED_CONTAINER_BYTES; rfl
   · rw [w5.2 24 (by omega), w3.2 24 (by omega), w1.2 24 (by omega), s_post]
@@ -546,9 +470,8 @@ theorem named_container_header_spec :
 theorem valid_named_container_header_spec (h : Array Std.U8 32#usize) :
     valid_named_container_header h = ok (decide ((h.val.take 8).map (·.val) = namedMagic ∧
       wordAt h.val 8 = 4 ∧ wordAt h.val 16 = 32 ∧ wordAt h.val 24 = 0)) := by
-  apply eq_ok_of_spec
-  unfold valid_named_container_header
-  have hm := named_magic_iff h.val (by simp)
+  apply eq_ok_of_spec; unfold valid_named_container_header
+  have hm := magic0_iff (m := namedMagic) rfl (by decide) h.val (by simp)
   have hv : FORMAT_VERSION.val = 4 := by unfold FORMAT_VERSION; rfl
   have hc : NAMED_CONTAINER_BYTES.val = 32 := by unfold NAMED_CONTAINER_BYTES; rfl
   step*
@@ -559,17 +482,10 @@ theorem valid_named_container_header_spec (h : Array Std.U8 32#usize) :
 theorem valid_named_container_header_self :
     (do let h ← named_container_header; valid_named_container_header h) = ok true := by
   obtain ⟨h, hh, h1, h2, h3, h4⟩ := named_container_header_spec
-  rw [hh, bind_ok, valid_named_container_header_spec]
-  simp [h1, h2, h3, h4]
+  rw [hh, bind_ok, valid_named_container_header_spec]; simp [h1, h2, h3, h4]
 
 private theorem record_magic_bytes : RECORD_MAGIC.val.map (·.val) = recordMagic := by
-  unfold RECORD_MAGIC
-  simp only [Array.make_val, List.map_cons, List.map_nil]
-  rfl
-
-private theorem record_magic_iff (bytes : List Std.U8) (h : 8 ≤ bytes.length) :
-    wordAt bytes 0 = leValue recordMagic ↔ (bytes.take 8).map (·.val) = recordMagic := by
-  rw [wordAt_eq_magic_iff bytes 0 recordMagic rfl (by decide) h, List.drop_zero]
+  prove_magic_bytes RECORD_MAGIC
 
 /-- A named MPI record header on natural numbers: magic, version and reserved words, the
 name and metadata bounds, an end offset within the file and `i64`, and the exact total.
@@ -595,7 +511,7 @@ theorem parse_named_record_header_spec (rh : Array Std.U8 72#usize) (cursor file
   simp only [max_header_bytes_eq, show lift (Array.to_slice rh) = ok rh.to_slice from rfl,
     show lift (core.num.U64.from_le_bytes RECORD_MAGIC) = ok (core.num.U64.from_le_bytes RECORD_MAGIC)
       from rfl, bind_ok]
-  have hm := record_magic_iff rh.val (by simp)
+  have hm := magic0_iff (m := recordMagic) rfl (by decide) rh.val (by simp)
   have hv : FORMAT_VERSION.val = 4 := by unfold FORMAT_VERSION; rfl
   have hn : MAX_NAME.val = 1024 := by unfold MAX_NAME; rfl
   have hr : NAMED_RECORD_HEADER_BYTES.val = 72 := by unfold NAMED_RECORD_HEADER_BYTES; rfl
@@ -631,22 +547,15 @@ theorem parse_named_record_header_refines_validHeader (rh : Array Std.U8 72#usiz
           a.fields.name.length + a.metadataLen) := by
   obtain ⟨r, hr, hv⟩ := parse_named_record_header_spec rh cursor file_size
   refine ⟨r, hr, ?_, fun h hh => ?_⟩
-  · have : r.isSome = (parseHeaderSpec rh.val cursor.val file_size.val).isSome := by
-      rw [← hv, Option.isSome_map]
-    rw [this, parseHeaderSpec]
+  · rw [show r.isSome = (parseHeaderSpec rh.val cursor.val file_size.val).isSome by
+      rw [← hv, Option.isSome_map], parseHeaderSpec]
     simp only [PencilSpec.Algorithm.IoSession.NamedScan.validHeader, hmv, hres, hname, hml, hpl,
       htot, PencilSpec.Spec.IoSession.PublicNamedKeyMax, decide_eq_true_eq, and_assoc]
-    split_ifs with hc
-    · simp only [Option.isSome_some, true_iff]
-      exact hc
-    · simp only [Option.isSome_none, Bool.false_eq_true, false_iff]
-      exact hc
+    split_ifs with hc <;>
+      (simp only [Option.isSome_some, Option.isSome_none, Bool.false_eq_true, true_iff, false_iff]; exact hc)
   · rw [hh, Option.map_some] at hv
-    unfold parseHeaderSpec at hv
-    dsimp only at hv
-    split_ifs at hv
-    simp only [Option.some.injEq] at hv
-    rw [hv, hname, hml, hpl, htot]
+    unfold parseHeaderSpec at hv; dsimp only at hv; split_ifs at hv
+    simp only [Option.some.injEq] at hv; rw [hv, hname, hml, hpl, htot]
 
 /-! ## Collection payload limits -/
 
@@ -676,64 +585,29 @@ private theorem checkedPrefix_append (cap a : ℕ) (xs ys : List ℕ) :
 private theorem checked_prefix_u64_spec (start : Std.U64) (values : Slice Std.Usize) (cap : Std.U64) :
     checked_prefix_u64 start values cap ⦃ r =>
       r.map (·.val) = checkedPrefix cap.val start.val (values.val.map (·.val)) ⦄ := by
-  unfold checked_prefix_u64 checked_prefix_u64_loop
-  apply loop.spec_decr_nat (measure := fun st : Std.U64 × Std.Usize => values.length - st.2.val)
-    (inv := fun st => st.2.val ≤ values.length ∧
+  wp_slice_loop checked_prefix_u64 checked_prefix_u64_loop body checked_prefix_u64_loop.body
+    measure (fun st : Std.U64 × Std.Usize => values.length - st.2.val)
+    inv (fun st => st.2.val ≤ values.length ∧
       checkedPrefix cap.val start.val (values.val.map (·.val)) =
         checkedPrefix cap.val st.1.val ((values.val.map (·.val)).drop st.2.val))
-  · rintro ⟨p, a⟩ ⟨ha, hp⟩
-    dsimp only at ha hp ⊢
-    unfold checked_prefix_u64_loop.body
-    by_cases hlt : a.val < values.length
-    · have hlt' : a < Slice.len values := by simpa using hlt
-      simp only [hlt', ↓reduceIte]
-      apply WP.spec_bind (Slice.index_usize_spec values a hlt)
-      intro x hx
-      apply WP.spec_bind (lift_wp _)
-      intro y hy
-      apply WP.spec_bind (lift_wp _)
-      intro o ho
-      have hyv : y.val = x.val := by rw [← hy, cast_u64_val]
-      have hchk := U64.checked_mul_bv_spec p y
-      rw [ho, hyv, u64_max_eq] at hchk
-      have hlen : a.val < (values.val.map (·.val)).length := by simpa using hlt
-      have hdrop : (values.val.map (·.val)).drop a.val =
-          x.val :: (values.val.map (·.val)).drop (a.val + 1) := by
-        rw [List.drop_eq_getElem_cons hlen, List.getElem_map, hx]
-      have hcap := u64_val_le cap
-      cases o with
-      | none =>
-        simp only [WP.spec_ok]
-        rw [hp, hdrop]
-        simp only [checkedPrefix, Option.map_none]
-        rw [ite_eq_right (fun h => by omega)]
-      | some next =>
-        obtain ⟨_, hnext, _⟩ := hchk
-        by_cases hgt : cap.val < next.val
-        · have hgt' : next > cap := hgt
-          simp only [hgt', ↓reduceIte, WP.spec_ok, Option.map_none]
-          rw [hp, hdrop]
-          simp only [checkedPrefix]
-          rw [ite_eq_right (fun h => by omega)]
-        · have hgt' : ¬ next > cap := hgt
-          simp only [hgt', ↓reduceIte]
-          apply WP.spec_bind (Usize.add_spec (x := a) (y := 1#usize)
-            (by have h1 := Slice.length_ineq values; have h2 : a.val < values.val.length := hlt
-                simp; omega))
-          intro a1 ha1
-          simp only [WP.spec_ok]
-          have ha1' : a1.val = a.val + 1 := by simpa using ha1
-          refine ⟨⟨by omega, ?_⟩, by omega⟩
-          rw [hp, hdrop]
-          simp only [checkedPrefix, ← hnext, show next.val ≤ cap.val by omega, ↓reduceIte]
-          rw [ha1']
-    · have hge : ¬ a < Slice.len values := by simpa using hlt
-      simp only [hge, ↓reduceIte, WP.spec_ok]
-      have hall : (values.val.map (·.val)).drop a.val = [] :=
-        List.drop_of_length_le (by simp at *; omega)
-      rw [hp, hall]
-      simp [checkedPrefix]
-  · exact ⟨by simp, by simp⟩
+    as ⟨p, a⟩ ⟨ha, hp⟩ if hlt | hge
+  · wp_idx values a as x hx
+    have hdrop := hx ▸ slice_map_drop values (·.val) a.val hlt
+    have hcap := u64_val_le cap
+    wp_bind (lift_wp _) => y hy
+    have hyv : y.val = x.val := by rw [← hy, cast_u64_val]
+    wp_u64_checked_mul hchk | next hnext _hle
+    · rw [hyv, u64_max_eq] at hchk
+      wp_ok (by rw [hp, hdrop]; simp only [checkedPrefix, Option.map_none]; rw [ite_eq_right (by omega)])
+    · rw [hyv] at hnext
+      by_cases hgt : cap.val < next.val
+      · simp only [show next > cap from hgt, ↓reduceIte, WP.spec_ok, Option.map_none, hp, hdrop,
+          checkedPrefix]
+        rw [ite_eq_right (by omega)]
+      · simp only [show ¬ next > cap from hgt, ↓reduceIte]
+        wp_step_i values a as a1 ha1'
+        wp_ok ⟨⟨by omega, by rw [hp, hdrop]; simp [checkedPrefix, ← hnext, show next.val ≤ cap.val by omega, ha1']⟩, by omega⟩
+  · wp_ok (by rw [hp, slice_map_drop_eq_nil values _ hge]; simp [checkedPrefix])
 
 private lemma prefix_pair {β : Type} (global extra : Slice Std.Usize) (cap : Std.U64) (e : β)
     (k : Std.U64 → Result β) (K : ℕ → β) (hk : ∀ z : Std.U64, k z = ok (K z.val)) :
@@ -837,55 +711,22 @@ theorem named_record_layout_spec (spatial extra_rank metadata_len : Std.Usize) :
   rw [MAX_PROTOCOL_RANK]
   step* <;> first | scalar_tac | (simp_all [NamedScan.recordLayout]; done) | (simp_all [NamedScan.recordLayout]; omega)
 
-private theorem checked_product_loop_spec (values : Slice Std.Usize) (start : Std.Usize) :
+theorem checked_product_loop_spec (values : Slice Std.Usize) (start : Std.Usize) :
     checked_product_loop values start 0#usize ⦃ r =>
       r.map (·.val) = checkedPrefix Usize.max start.val (values.val.map (·.val)) ⦄ := by
-  unfold checked_product_loop
-  apply loop.spec_decr_nat (measure := fun st : Std.Usize × Std.Usize => values.length - st.2.val)
-    (inv := fun st => st.2.val ≤ values.length ∧
+  wp_slice_loop checked_product_loop body checked_product_loop.body
+    measure (fun st : Std.Usize × Std.Usize => values.length - st.2.val)
+    inv (fun st => st.2.val ≤ values.length ∧
       checkedPrefix Usize.max start.val (values.val.map (·.val)) =
         checkedPrefix Usize.max st.1.val ((values.val.map (·.val)).drop st.2.val))
-  · rintro ⟨p, a⟩ ⟨ha, hp⟩
-    dsimp only at ha hp ⊢
-    unfold checked_product_loop.body
-    by_cases hlt : a.val < values.length
-    · have hlt' : a < Slice.len values := by simpa using hlt
-      simp only [hlt', ↓reduceIte]
-      apply WP.spec_bind (Slice.index_usize_spec values a hlt)
-      intro x hx
-      apply WP.spec_bind (lift_wp _)
-      intro o ho
-      have hchk := Usize.checked_mul_bv_spec p x
-      rw [ho] at hchk
-      have hlen : a.val < (values.val.map (·.val)).length := by simpa using hlt
-      have hdrop : (values.val.map (·.val)).drop a.val =
-          x.val :: (values.val.map (·.val)).drop (a.val + 1) := by
-        rw [List.drop_eq_getElem_cons hlen, List.getElem_map, hx]
-      cases o with
-      | none =>
-        simp only [WP.spec_ok]
-        rw [hp, hdrop]
-        simp only [checkedPrefix, Option.map_none]
-        rw [ite_eq_right (fun h => by omega)]
-      | some next =>
-        obtain ⟨hle, hnext, _⟩ := hchk
-        apply WP.spec_bind (Usize.add_spec (x := a) (y := 1#usize)
-          (by have h1 := Slice.length_ineq values; have h2 : a.val < values.val.length := hlt
-              simp; omega))
-        intro a1 ha1
-        simp only [WP.spec_ok]
-        have ha1' : a1.val = a.val + 1 := by simpa using ha1
-        refine ⟨⟨by omega, ?_⟩, by omega⟩
-        rw [hp, hdrop]
-        simp only [checkedPrefix, ← hnext, show next.val ≤ Usize.max by omega, ↓reduceIte]
-        rw [ha1']
-    · have hge : ¬ a < Slice.len values := by simpa using hlt
-      simp only [hge, ↓reduceIte, WP.spec_ok]
-      have hall : (values.val.map (·.val)).drop a.val = [] :=
-        List.drop_of_length_le (by simp at *; omega)
-      rw [hp, hall]
-      simp [checkedPrefix]
-  · exact ⟨by simp, by simp⟩
+    as ⟨p, a⟩ ⟨ha, hp⟩ if hlt | hge
+  · wp_idx values a as x hx
+    have hdrop := hx ▸ slice_map_drop values (·.val) a.val hlt
+    wp_checked_mul' hchk | next hnext hle
+    · wp_ok (by rw [hp, hdrop]; simp [checkedPrefix, not_le.2 hchk])
+    · wp_step_i values a as a1 ha1'
+      wp_ok ⟨⟨by omega, by rw [hp, hdrop]; simp [checkedPrefix, hle, ha1', hnext]⟩, by omega⟩
+  · wp_ok (by rw [hp, slice_map_drop_eq_nil values _ hge]; simp [checkedPrefix])
 
 /-- `check_named_record` on natural numbers, for either `usize` width. -/
 def namedRecordSpec (width metadataLen : ℕ) (declared : Option ℕ) (global extra : List ℕ)
@@ -907,21 +748,15 @@ theorem check_named_record_spec (width metadata_len : Std.Usize)
         namedRecordSpec width.val metadata_len.val (declared_payload.map (·.val))
           (global.val.map (·.val)) (extra.val.map (·.val)) name_valid scalar_status := by
   obtain ⟨r0, hr0, hv0⟩ := named_record_layout_spec (Slice.len global) (Slice.len extra) metadata_len
-  have hg : (Slice.len global).val = global.val.length := by simp
-  have he : (Slice.len extra).val = extra.val.length := by simp
-  rw [hg, he] at hv0
+  simp only [Slice.len_val] at hv0
   unfold check_named_record namedRecordSpec
-  simp only [List.length_map]
-  rw [hr0, bind_ok, checkedPrefix_append]
+  simp only [List.length_map, hr0, bind_ok, checkedPrefix_append]
   cases r0 with
   | none =>
-    have hl : ¬ NamedScan.recordLayout global.val.length extra.val.length
-        metadata_len.val = true := by
-      intro h; simp [h] at hv0
-    exact ⟨none, rfl, by simp [hl]⟩
+    exact ⟨none, rfl, by simp [show ¬ NamedScan.recordLayout global.val.length extra.val.length
+      metadata_len.val = true from fun h => by simp [h] at hv0]⟩
   | some n =>
-    have hl : NamedScan.recordLayout global.val.length extra.val.length
-        metadata_len.val = true := by
+    have hl : NamedScan.recordLayout global.val.length extra.val.length metadata_len.val = true := by
       by_contra h; simp [h] at hv0
     simp only [core.option.Option.is_none, Option.isNone_some, Bool.false_eq_true, ↓reduceIte, hl,
       true_and]
@@ -947,20 +782,15 @@ theorem check_named_record_spec (width metadata_len : Std.Usize)
     have hchk := Usize.checked_mul_bv_spec w width
     simp only [lift, bind_ok]
     cases h : w.checked_mul width with
-    | none =>
-      rw [h] at hchk
-      exact ⟨none, rfl, by simp only [Option.map_none]; rw [ite_eq_right (fun h => by omega)]⟩
+    | none => rw [h] at hchk; exact ⟨none, rfl, by simp [not_le.2 hchk]⟩
     | some bytes =>
-      rw [h] at hchk
-      obtain ⟨hle, hb, _⟩ := hchk
+      rw [h] at hchk; obtain ⟨hle, hb, _⟩ := hchk
       cases declared_payload with
       | none => exact ⟨some ⟨bytes, sc⟩, by simp, by simp [hb, hle]⟩
       | some d =>
         by_cases hd : d = bytes
-        · subst hd
-          exact ⟨some ⟨d, sc⟩, by simp, by simp [hb, hle]⟩
-        · have hdv : d.val ≠ w.val * width.val := by rw [← hb]; exact fun e => hd (by scalar_tac)
-          exact ⟨none, by simp [hd], by simp [hdv]⟩
+        · subst hd; exact ⟨some ⟨d, sc⟩, by simp, by simp [hb, hle]⟩
+        · exact ⟨none, by simp [hd], by simp [show d.val ≠ w.val * width.val by rw [← hb]; exact fun e => hd (by scalar_tac)]⟩
 
 /-- The `Spec.IoPersistence` scalar status a kernel scalar status stands for. -/
 def statusOf : Option NamedRecordScalar → ScalarStatus
