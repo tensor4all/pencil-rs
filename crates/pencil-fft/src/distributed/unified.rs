@@ -31,17 +31,6 @@ use crate::{Complex, FftReal};
 
 const OPERATION_PLAN: u64 = 138;
 const OPERATION_PREPARE: u64 = 139;
-const OPERATION_FORWARD: u32 = 140;
-// 141 stays unused so no word is recycled after the forward/inverse-only surface.
-const OPERATION_INVERSE: u32 = 142;
-const OPERATION_FORWARD_IN_PLACE: u32 = 143;
-// 144 stays unused for the same reason.
-const OPERATION_INVERSE_IN_PLACE: u32 = 145;
-// Distinct header words reject mixed single and collection calls.
-const OPERATION_FORWARD_COLLECTION: u32 = 146;
-const OPERATION_INVERSE_COLLECTION: u32 = 147;
-const OPERATION_FORWARD_IN_PLACE_COLLECTION: u32 = 148;
-const OPERATION_INVERSE_IN_PLACE_COLLECTION: u32 = 149;
 
 // Descriptor words for the value kinds and the backend. A complex value keeps
 // the input length; a real value does not.
@@ -236,8 +225,8 @@ pub enum MpiFftError {
     Fftw(#[from] tenferro_fft::FftwError),
 }
 
-fn backend_kind(kind: ErrorKind) -> &'static str {
-    match kind {
+fn map_backend(error: tenferro_tensor::Error) -> MpiFftError {
+    let kind = match error.kind() {
         ErrorKind::Validation(_) => "validation",
         ErrorKind::Unsupported => "unsupported",
         ErrorKind::NumericalFailure => "numerical",
@@ -246,12 +235,9 @@ fn backend_kind(kind: ErrorKind) -> &'static str {
         ErrorKind::RuntimeState => "runtime-state",
         ErrorKind::Internal => "internal",
         _ => "unknown",
-    }
-}
-
-fn map_backend(error: tenferro_tensor::Error) -> MpiFftError {
+    };
     MpiFftError::Backend {
-        kind: backend_kind(error.kind()),
+        kind,
         message: error.to_string(),
         source: Box::new(error),
     }
@@ -329,22 +315,18 @@ enum RunDirection {
 
 impl RunDirection {
     fn operation(self, in_place: bool) -> u32 {
-        match (self, in_place) {
-            (Self::Forward, false) => OPERATION_FORWARD,
-            (Self::Inverse, false) => OPERATION_INVERSE,
-            (Self::Forward, true) => OPERATION_FORWARD_IN_PLACE,
-            (Self::Inverse, true) => OPERATION_INVERSE_IN_PLACE,
-        }
+        (match self {
+            Self::Forward => [140, 143],
+            Self::Inverse => [142, 145],
+        })[usize::from(in_place)]
     }
 
     /// The collection word of this direction. It is never a single-call word.
     fn collection_operation(self, in_place: bool) -> u32 {
-        match (self, in_place) {
-            (Self::Forward, false) => OPERATION_FORWARD_COLLECTION,
-            (Self::Inverse, false) => OPERATION_INVERSE_COLLECTION,
-            (Self::Forward, true) => OPERATION_FORWARD_IN_PLACE_COLLECTION,
-            (Self::Inverse, true) => OPERATION_INVERSE_IN_PLACE_COLLECTION,
-        }
+        (match self {
+            Self::Forward => [146, 148],
+            Self::Inverse => [147, 149],
+        })[usize::from(in_place)]
     }
 }
 
@@ -397,22 +379,20 @@ impl Fold {
     }
 
     fn strides(self) -> Result<[isize; 3], MpiFftError> {
-        match route_kernel::fold_strides(self.dims) {
-            Ok(strides) => Ok(strides),
-            Err(_) => Err(FftError::PreparationFailed.into()),
-        }
+        map_fold_err(route_kernel::fold_strides(self.dims))
     }
 
     fn len(self) -> Result<usize, MpiFftError> {
-        match route_kernel::fold_len(self.dims) {
-            Ok(len) => Ok(len),
-            Err(_) => Err(FftError::PreparationFailed.into()),
-        }
+        map_fold_err(route_kernel::fold_len(self.dims))
     }
 
     fn is_empty(self) -> bool {
         self.dims.contains(&0)
     }
+}
+
+fn map_fold_err<T>(result: Result<T, RouteKernelError>) -> Result<T, MpiFftError> {
+    result.map_err(|_| FftError::PreparationFailed.into())
 }
 
 struct UnifiedStage<const N: usize, const M: usize> {
@@ -422,39 +402,18 @@ struct UnifiedStage<const N: usize, const M: usize> {
 }
 
 /// The plan-owned local backend: one serial engine and one executor.
-///
-/// The execution methods take `&self`, while the backend executor and engine
-/// take `&mut self`, so both live behind one mutex. A poisoned mutex is
-/// recovered instead of panicking: the backend holds no invariant that a panic
-/// elsewhere could break.
-struct LocalExec {
-    inner: Mutex<LocalExecInner>,
-}
-
-struct LocalExecInner {
-    executor: FftExecutor,
-    engine: CpuEngine,
-}
+struct LocalExec(Mutex<(FftExecutor, CpuEngine)>);
 
 impl LocalExec {
     /// A local stage can exceed the 100 MiB default pool cap. Keep its scratch
     /// after warm-up so the next execution does not allocate it again.
     fn adopt(mut engine: CpuEngine) -> Self {
         engine.set_buffer_pool_limit_bytes(usize::MAX);
-        Self {
-            inner: Mutex::new(LocalExecInner {
-                executor: FftExecutor::default(),
-                engine,
-            }),
-        }
+        Self(Mutex::new((FftExecutor::default(), engine)))
     }
 
     fn with<T>(&self, run: impl FnOnce(&mut FftExecutor, &mut CpuEngine) -> T) -> T {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let LocalExecInner { executor, engine } = &mut *guard;
+        let (executor, engine) = &mut *self.0.lock().unwrap_or_else(|e| e.into_inner());
         run(executor, engine)
     }
 }
@@ -727,19 +686,16 @@ enum Request<const N: usize> {
 }
 
 impl<const N: usize> Request<N> {
-    fn axis_mask(&self) -> [bool; N] {
-        match self {
-            Self::Fft { mask, .. } => *mask,
-            Self::RealSame { axes, .. } => (*axes).map(|op| op.is_some()),
-        }
-    }
-
     fn boundary(&self) -> Option<RequestedBoundary> {
         match self {
             Self::Fft { boundary, .. } => *boundary,
             Self::RealSame { .. } => None,
         }
     }
+}
+
+fn reject_padded_shape() -> MpiFftError {
+    MpiFftError::Unsupported("a padded or cropped transform")
 }
 
 /// Resolves the options of one family against the canonical input shape.
@@ -755,11 +711,14 @@ fn resolve_request<const N: usize>(
     global_shape: [usize; N],
     orientation: Option<Orientation>,
 ) -> Result<Request<N>, MpiFftError> {
-    let padded = || MpiFftError::Unsupported("a padded or cropped transform");
-    if orientation != Some(Orientation::C2r) && options.shape.is_some() {
-        return Err(padded());
-    }
-    let listed = resolve_axes::<N>(&options.axes)?;
+    let listed = resolve_axes::<N>(
+        if orientation == Some(Orientation::C2r) {
+            None
+        } else {
+            options.shape.as_deref()
+        },
+        &options.axes,
+    )?;
     let mut mask = [false; N];
     for &axis in &listed {
         mask[axis] = true;
@@ -786,7 +745,7 @@ fn resolve_request<const N: usize>(
                 .any(|(&length, &axis)| length != global_shape[axis])
                 || route_kernel::half_spectrum_len(n) != global_shape[axis]
             {
-                return Err(padded());
+                return Err(reject_padded_shape());
             }
             n
         }
@@ -802,12 +761,15 @@ fn resolve_request<const N: usize>(
     })
 }
 
-/// Resolves the caller's axes against the `N` logical spatial axes.
-///
-/// A negative index counts from `N`, an empty list selects every spatial axis
-/// in ascending order, and extra axes are never selected because an index of
-/// `N` or beyond is rejected. The result keeps the listed order.
-fn resolve_axes<const N: usize>(axes: &[isize]) -> Result<Vec<usize>, MpiFftError> {
+/// Resolves the caller's axes against the `N` logical spatial axes, rejecting
+/// any non-`None` `disallowed_shape`.
+fn resolve_axes<const N: usize>(
+    disallowed_shape: Option<&[usize]>,
+    axes: &[isize],
+) -> Result<Vec<usize>, MpiFftError> {
+    if disallowed_shape.is_some() {
+        return Err(reject_padded_shape());
+    }
     let mut seen = [false; N];
     let mut listed = vec![0; if axes.is_empty() { N } else { axes.len() }];
     match route_kernel::resolve_axes_into(N, axes, &mut seen, &mut listed) {
@@ -949,14 +911,44 @@ where
     .map_err(map_backend)
 }
 
+fn warm_stages<T: Clone, S>(
+    stages: impl IntoIterator<Item = S> + Clone,
+    zero: T,
+    stage_first: bool,
+    mut check: impl FnMut(&S) -> Result<(), MpiFftError>,
+    fold_of: impl Fn(&S) -> Fold,
+    mut run: impl FnMut(usize, &S, RunDirection, &mut [T]) -> Result<(), MpiFftError>,
+) -> Result<Vec<T>, MpiFftError> {
+    let mut required = 0usize;
+    for stage in stages.clone() {
+        check(&stage)?;
+        required = required.max(fold_of(&stage).len()?);
+    }
+    if required == 0 {
+        return Ok(Vec::new());
+    }
+    let mut buffer = initialized_vec(required, zero)?;
+    if stage_first {
+        for (index, stage) in stages.into_iter().enumerate() {
+            let len = fold_of(&stage).len()?;
+            for direction in [RunDirection::Forward, RunDirection::Inverse] {
+                run(index, &stage, direction, &mut buffer[..len])?;
+            }
+        }
+    } else {
+        for direction in [RunDirection::Forward, RunDirection::Inverse] {
+            for (index, stage) in stages.clone().into_iter().enumerate() {
+                let len = fold_of(&stage).len()?;
+                run(index, &stage, direction, &mut buffer[..len])?;
+            }
+        }
+    }
+    Ok(buffer)
+}
+
 /// Runs every complex stage (except an optional real-boundary stage) once on
 /// plan-owned zero buffers with the exact shapes, returning the complex scratch
 /// buffer (empty when no stage has nonzero length) for caller reuse.
-///
-/// The backend caches schedules, plans and scratch slabs by operation, dtype,
-/// shape and options, never by pointer or stride, so the caller's first
-/// execution then allocates nothing in the local stages. Caller data is never
-/// touched.
 fn warm_complex_stages<R: FftReal, const N: usize, const M: usize>(
     exec: &LocalExec,
     stages: &[UnifiedStage<N, M>],
@@ -966,29 +958,25 @@ fn warm_complex_stages<R: FftReal, const N: usize, const M: usize>(
 where
     Complex<R>: TensorScalar,
 {
-    let mut required = 0usize;
-    for stage in stages {
-        required = required.max(stage.fold.len()?);
-    }
-    if required == 0 {
-        return Ok(Vec::new());
-    }
-    let mut buffer = initialized_vec(required, zero_complex::<R>())?;
-    for direction in [RunDirection::Forward, RunDirection::Inverse] {
-        for (index, stage) in stages.iter().enumerate() {
-            if boundary != Some(index) {
-                let len = stage.fold.len()?;
-                run_c2c_stage(
-                    exec,
-                    stage,
-                    direction,
-                    norm,
-                    same_type::StageBuffers::InPlace(&mut buffer[..len]),
-                )?;
+    warm_stages(
+        stages,
+        zero_complex::<R>(),
+        false,
+        |_| Ok(()),
+        |s| s.fold,
+        |index, stage, direction, buf| {
+            if boundary == Some(index) {
+                return Ok(());
             }
-        }
-    }
-    Ok(buffer)
+            run_c2c_stage(
+                exec,
+                stage,
+                direction,
+                norm,
+                same_type::StageBuffers::InPlace(buf),
+            )
+        },
+    )
 }
 
 impl<const N: usize, const M: usize> UnifiedCore<N, M> {
@@ -1018,35 +1006,29 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let last = self.stages.len() - 1;
         for (index, step) in self.transitions.iter().enumerate() {
             let next = index + 1;
-            let overlapped_p2p =
-                outcome.overlap && matches!(step.forward, Transition::PointToPoint(_));
-            if next == last && !overlapped_p2p {
-                run_transition_into(
-                    outcome,
-                    &step.forward,
-                    intermediate,
-                    dst,
-                    transpose,
-                    Some(index),
-                )?;
+            let step = &step.forward;
+            if next == last && !(outcome.overlap && matches!(step, Transition::PointToPoint(_))) {
+                run_transition_into(outcome, step, intermediate, dst, transpose, Some(index))?;
                 outcome.stage(last, || {
                     run_stage(last, same_type::StageBuffers::InPlace(dst.as_mut_slice()))
                 });
             } else {
                 run_transition_and_stage(
                     outcome,
-                    &step.forward,
+                    step,
                     intermediate,
                     transpose,
                     Some(index),
                     next,
-                    |source| {
-                        let buffers = if next == last {
-                            same_type::StageBuffers::Split(source, dst.as_mut_slice())
-                        } else {
-                            same_type::StageBuffers::InPlace(source)
-                        };
-                        run_stage(next, buffers)
+                    |src| {
+                        run_stage(
+                            next,
+                            if next == last {
+                                same_type::StageBuffers::Split(src, dst.as_mut_slice())
+                            } else {
+                                same_type::StageBuffers::InPlace(src)
+                            },
+                        )
                     },
                 )?;
             }
@@ -1066,21 +1048,21 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         rest_stage: impl Fn(usize, &mut [T]) -> Result<(), MpiFftError>,
     ) -> Result<(), MpiFftError> {
         let last = self.stages.len() - 1;
-        let has_initial_backward =
-            !matches!(self.initial_transition.backward, Transition::Identity);
-        if last == 0 && !has_initial_backward {
+        let has_init = !matches!(self.initial_transition.backward, Transition::Identity);
+        if last == 0 && !has_init {
             outcome.stage(0, || first_stage(dst.as_mut_slice()));
             return Ok(());
         }
-        let stage = &self.stages[last];
         outcome.stage(last, || {
-            write_stage_and_commit_layout(intermediate, &stage.output, &first_stage)
+            write_stage_and_commit_layout(intermediate, &self.stages[last].output, &first_stage)
         });
         let mut wrote_dst = false;
         for index in (0..self.transitions.len()).rev() {
             let step = &self.transitions[index].backward;
-            let overlapped_p2p = outcome.overlap && matches!(step, Transition::PointToPoint(_));
-            if index == 0 && !has_initial_backward && !overlapped_p2p {
+            if index == 0
+                && !has_init
+                && !(outcome.overlap && matches!(step, Transition::PointToPoint(_)))
+            {
                 run_transition_into(outcome, step, intermediate, dst, transpose, Some(index))?;
                 outcome.stage(0, || rest_stage(0, dst.as_mut_slice()));
                 wrote_dst = true;
@@ -1092,11 +1074,11 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                     transpose,
                     Some(index),
                     index,
-                    |data| rest_stage(index, data),
+                    |d| rest_stage(index, d),
                 )?;
             }
         }
-        if has_initial_backward {
+        if has_init {
             run_transition_into(
                 outcome,
                 &self.initial_transition.backward,
@@ -1105,9 +1087,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                 transpose,
                 self.initial_slot(),
             )?;
-            wrote_dst = true;
-        }
-        if !wrote_dst {
+        } else if !wrote_dst {
             outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
         }
         Ok(())
@@ -1144,27 +1124,26 @@ fn build_route<const N: usize, const M: usize>(
     request: &Request<N>,
     permute_dims: bool,
 ) -> Result<RouteParts<N, M>, MpiFftError> {
-    let mask = request.axis_mask();
+    let mask = match request {
+        Request::Fft { mask, .. } => *mask,
+        Request::RealSame { axes, .. } => (*axes).map(|op| op.is_some()),
+    };
     let transverse = |real_axis: Option<usize>| {
         (0..N).filter(move |&axis| mask[axis] && Some(axis) != real_axis)
     };
-    let Some(RequestedBoundary {
-        orientation,
-        axis,
-        n,
-    }) = request.boundary()
-    else {
-        let axes: Vec<usize> = transverse(None).collect();
-        let route = build_route_ordered(Ok(input), topology, global_shape, &axes, permute_dims)?;
-        let initial_target = Arc::clone(&route.stages[0].output);
-        return Ok(RouteParts {
-            route,
-            initial_target,
-            real_pencil: None,
-        });
-    };
-    match orientation {
-        Orientation::R2c => {
+    let (route, initial_target, real_pencil) = match request.boundary() {
+        None => {
+            let axes: Vec<usize> = transverse(None).collect();
+            let route =
+                build_route_ordered(Ok(input), topology, global_shape, &axes, permute_dims)?;
+            let initial_target = Arc::clone(&route.stages[0].output);
+            (route, initial_target, None)
+        }
+        Some(RequestedBoundary {
+            orientation: Orientation::R2c,
+            axis,
+            n,
+        }) => {
             let axes: Vec<usize> = std::iter::once(axis)
                 .chain(transverse(Some(axis)))
                 .collect();
@@ -1179,25 +1158,20 @@ fn build_route<const N: usize, const M: usize>(
             )?;
             let complex_input =
                 Pencil::new_default(Arc::clone(topology), complex_shape).map_err(FftError::Pencil);
-            let complex_route =
+            let mut route =
                 build_route_ordered(complex_input, topology, complex_shape, &axes, permute_dims)?;
             // Stage 0 reads the real input after the real initial transition;
             // every later stage and transition is the complex route's.
-            let mut stages = complex_route.stages.into_vec();
-            stages[0].source = input;
-            let mut distributed = complex_route.distributed.into_vec();
-            distributed[0] = real_route.distributed[0];
+            route.stages[0].source = input;
+            route.distributed[0] = real_route.distributed[0];
             let real_pencil = Arc::clone(&real_route.stages[0].output);
-            Ok(RouteParts {
-                route: super::RouteCandidate {
-                    stages: stages.into_boxed_slice(),
-                    distributed: distributed.into_boxed_slice(),
-                },
-                initial_target: Arc::clone(&real_pencil),
-                real_pencil: Some(real_pencil),
-            })
+            (route, Arc::clone(&real_pencil), Some(real_pencil))
         }
-        Orientation::C2r => {
+        Some(RequestedBoundary {
+            orientation: Orientation::C2r,
+            axis,
+            n,
+        }) => {
             let axes: Vec<usize> = transverse(Some(axis))
                 .rev()
                 .chain(std::iter::once(axis))
@@ -1215,13 +1189,14 @@ fn build_route<const N: usize, const M: usize>(
             )
             .map_err(FftError::Pencil)?;
             let initial_target = Arc::clone(&route.stages[0].output);
-            Ok(RouteParts {
-                route,
-                initial_target,
-                real_pencil: Some(real_pencil),
-            })
+            (route, initial_target, Some(real_pencil))
         }
-    }
+    };
+    Ok(RouteParts {
+        route,
+        initial_target,
+        real_pencil,
+    })
 }
 
 fn prepare_stages<const N: usize, const M: usize>(
@@ -1713,6 +1688,35 @@ fn begin_run<const N: usize, const M: usize>(
     )
 }
 
+/// Shared out-of-place execution shell: agrees descriptor/options/preflight,
+/// runs `body` (returning transition errors immediately without closing
+/// agreement), then agrees local stage outcomes and produces the run report.
+fn execute_out_of_place<A, B, T, S, const N: usize, const M: usize>(
+    core: &Arc<UnifiedCore<N, M>>,
+    direction: RunDirection,
+    src: &PencilArray<A, N, M>,
+    dst: &mut PencilArray<B, N, M>,
+    ws: &mut MpiFftWorkspace<T, N, M, S>,
+    run: MpiFftRunOptions,
+    extra_preflight: impl FnOnce(&MpiFftWorkspace<T, N, M, S>) -> Result<(), MpiFftError>,
+    body: impl FnOnce(
+        &mut StageOutcome<N>,
+        &PencilArray<A, N, M>,
+        &mut PencilArray<B, N, M>,
+        &mut MpiFftWorkspace<T, N, M, S>,
+    ) -> Result<(), MpiFftError>,
+) -> Result<MpiFftRunReport<N>, MpiFftError> {
+    let communicator = core.input_pencil().topology().communicator();
+    let mut outcome = StageOutcome::new(run);
+    begin_run(communicator, core, direction, false, run, || {
+        preflight_out_of_place(core, direction, src, dst, ws)?;
+        extra_preflight(ws)
+    })?;
+    body(&mut outcome, src, dst, ws)?;
+    outcome.agree(communicator)?;
+    Ok(outcome.report(core.stages.len()))
+}
+
 /// Collects the first local stage failure while every collective step still runs.
 ///
 /// A local stage failure leaves this rank's payload unusable, but its peers are
@@ -1809,6 +1813,18 @@ impl<const N: usize> StageOutcome<N> {
     }
 }
 
+fn run_target<T: Equivalence + Copy + Clone, const N: usize, const M: usize>(
+    outcome: &mut StageOutcome<N>,
+    transition: &Transition<N, M>,
+    target: TransitionTarget<'_, T, N, M>,
+    workspace: &mut TransposeWorkspace<T>,
+    slot: Option<usize>,
+) -> Result<(), MpiFftError> {
+    let report = slot.and(outcome.timing());
+    execute_transition_timed(transition, target, workspace, report, slot.unwrap_or(0))
+        .map_err(MpiFftError::from)
+}
+
 /// Runs one route transition, recording it in `slot` when it has one.
 fn run_transition<T: Equivalence + Copy + Clone, const N: usize, const M: usize>(
     outcome: &mut StageOutcome<N>,
@@ -1817,15 +1833,13 @@ fn run_transition<T: Equivalence + Copy + Clone, const N: usize, const M: usize>
     workspace: &mut TransposeWorkspace<T>,
     slot: Option<usize>,
 ) -> Result<(), MpiFftError> {
-    let report = slot.and(outcome.timing());
-    execute_transition_timed(
+    run_target(
+        outcome,
         transition,
         TransitionTarget::InPlace(intermediate),
         workspace,
-        report,
-        slot.unwrap_or(0),
+        slot,
     )
-    .map_err(MpiFftError::from)
 }
 
 /// Runs one route transition directly from `intermediate` into `dst`, avoiding
@@ -1840,31 +1854,13 @@ fn run_transition_into<T: Equivalence + Copy + Clone, const N: usize, const M: u
     slot: Option<usize>,
 ) -> Result<(), MpiFftError> {
     let source = intermediate.active_view().map_err(map_array)?;
-    let report = slot.and(outcome.timing());
-    execute_transition_timed(
+    run_target(
+        outcome,
         transition,
         TransitionTarget::Views(source, dst.view_mut()),
         workspace,
-        report,
-        slot.unwrap_or(0),
+        slot,
     )
-    .map_err(MpiFftError::from)
-}
-
-/// Maps a transport failure of an overlapped transition.
-///
-/// The callback reports no local error of its own: a local stage failure is
-/// recorded in the run and the callback still succeeds, so `Callback` is
-/// uninhabited and `PeerCallbackFailed` cannot be agreed.
-fn map_overlap(overlap: OverlapError<Infallible>) -> MpiFftError {
-    match overlap {
-        OverlapError::Transpose(error) => MpiFftError::Fft(FftError::Transpose(error)),
-        OverlapError::Callback(never) => match never {},
-        OverlapError::PeerPanicked => MpiFftError::PeerPanicked,
-        OverlapError::PeerCallbackFailed | OverlapError::CollectivePreconditionFailed => {
-            FftError::CollectivePreconditionFailed.into()
-        }
-    }
 }
 
 /// Runs one route transition and the local stage that follows it.
@@ -1918,7 +1914,14 @@ where
         outcome.stage(stage_slot, || stage(data));
         Ok::<(), Infallible>(())
     })
-    .map_err(map_overlap)?;
+    .map_err(|overlap| match overlap {
+        OverlapError::Transpose(error) => MpiFftError::Fft(FftError::Transpose(error)),
+        OverlapError::Callback(never) => match never {},
+        OverlapError::PeerPanicked => MpiFftError::PeerPanicked,
+        OverlapError::PeerCallbackFailed | OverlapError::CollectivePreconditionFailed => {
+            FftError::CollectivePreconditionFailed.into()
+        }
+    })?;
     if let (Some(started), Some(slot)) = (started, transition_slot) {
         let wall = started.elapsed();
         // Subtract the stage's own measurement so the two slots' work stays
@@ -1984,7 +1987,6 @@ failure_hook!(
 pub(super) mod collections;
 mod r2r_stage;
 mod real;
-mod real_same;
 mod same_type;
 mod spectrum;
 

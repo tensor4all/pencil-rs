@@ -214,8 +214,7 @@ pub enum FftError {
     LocalTranspose(#[from] LocalTransposeError),
 }
 
-mod collections;
-pub use collections::CollectionError;
+pub use unified::collections::CollectionError;
 mod unified;
 
 #[cfg(test)]
@@ -296,15 +295,19 @@ struct RouteCandidate<const N: usize, const M: usize> {
     distributed: Box<[bool]>,
 }
 
+fn try_vec<T>(required: usize) -> Result<Vec<T>, FftError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(required)
+        .map_err(|_| FftError::AllocationFailed { required })?;
+    Ok(values)
+}
+
 fn registered_pencils<'a, const N: usize, const M: usize>(
     pencils: impl Iterator<Item = &'a Arc<Pencil<N, M>>>,
 ) -> Result<Box<[Arc<Pencil<N, M>>]>, FftError> {
     let (minimum, maximum) = pencils.size_hint();
-    let required = maximum.unwrap_or(minimum);
-    let mut registered = Vec::new();
-    registered
-        .try_reserve_exact(required)
-        .map_err(|_| FftError::AllocationFailed { required })?;
+    let mut registered = try_vec(maximum.unwrap_or(minimum))?;
     for pencil in pencils {
         if !registered
             .iter()
@@ -316,11 +319,13 @@ fn registered_pencils<'a, const N: usize, const M: usize>(
     Ok(registered.into_boxed_slice())
 }
 
-fn validate_route_input<const N: usize, const M: usize>(
+fn build_route_ordered<const N: usize, const M: usize>(
     input: Result<Arc<Pencil<N, M>>, FftError>,
     topology: &Arc<MpiTopology<M>>,
     global_shape: [usize; N],
-) -> Result<Arc<Pencil<N, M>>, FftError> {
+    axes: &[usize],
+    permute_dims: bool,
+) -> Result<RouteCandidate<N, M>, FftError> {
     if N < 2 || M == 0 || M >= N {
         return Err(FftError::InvalidDimensions);
     }
@@ -331,24 +336,11 @@ fn validate_route_input<const N: usize, const M: usize>(
     if !Arc::ptr_eq(input.topology(), topology) || input.global_shape() != &global_shape {
         return Err(FftError::PreparationFailed);
     }
-    let identity = std::array::from_fn(|axis| axis);
-    let default_decomposition = std::array::from_fn(|slot| N - M + slot);
-    if input.permutation().axes().map(SpatialAxis::index) != identity
-        || input.decomposition().map(SpatialAxis::index) != default_decomposition
+    if input.permutation().axes().map(SpatialAxis::index) != std::array::from_fn(|axis| axis)
+        || input.decomposition().map(SpatialAxis::index) != std::array::from_fn(|slot| N - M + slot)
     {
         return Err(FftError::InvalidInputLayout);
     }
-    Ok(input)
-}
-
-fn build_route_ordered<const N: usize, const M: usize>(
-    input: Result<Arc<Pencil<N, M>>, FftError>,
-    topology: &Arc<MpiTopology<M>>,
-    global_shape: [usize; N],
-    axes: &[usize],
-    permute_dims: bool,
-) -> Result<RouteCandidate<N, M>, FftError> {
-    let input = validate_route_input(input, topology, global_shape)?;
     let mut seen = [false; N];
     for &axis in axes {
         if axis >= N || std::mem::replace(&mut seen[axis], true) {
@@ -356,18 +348,8 @@ fn build_route_ordered<const N: usize, const M: usize>(
         }
     }
     let route_len = axes.len().max(1);
-    let mut stages = Vec::new();
-    stages
-        .try_reserve_exact(route_len)
-        .map_err(|_| FftError::AllocationFailed {
-            required: route_len,
-        })?;
-    let mut distributed = Vec::new();
-    distributed
-        .try_reserve_exact(route_len)
-        .map_err(|_| FftError::AllocationFailed {
-            required: route_len,
-        })?;
+    let mut stages = try_vec(route_len)?;
+    let mut distributed = try_vec(route_len)?;
 
     let mut current = input;
     if axes.is_empty() {
@@ -430,11 +412,7 @@ fn pencil_column<'a, I, const N: usize, const M: usize>(
 where
     I: ExactSizeIterator<Item = &'a Arc<Pencil<N, M>>>,
 {
-    let required = pencils.len();
-    let mut column = Vec::new();
-    column
-        .try_reserve_exact(required)
-        .map_err(|_| FftError::AllocationFailed { required })?;
+    let mut column = try_vec(pencils.len())?;
     column.extend(pencils.map(Arc::clone));
     Ok(column.into_boxed_slice())
 }
@@ -454,15 +432,7 @@ fn build_transitions<const N: usize, const M: usize>(
     if pencils.len() < required_columns {
         return Err(FftError::PreparationFailed);
     }
-    let mut transitions = Vec::new();
-    agree_result(
-        communicator,
-        transitions
-            .try_reserve_exact(distributed.len())
-            .map_err(|_| FftError::AllocationFailed {
-                required: distributed.len(),
-            }),
-    )?;
+    let mut transitions = agree_result(communicator, try_vec(distributed.len()))?;
 
     let mut transpose_send_len = 0usize;
     let mut transpose_receive_len = 0usize;
@@ -580,6 +550,25 @@ fn execute_transition_timed<T: Equivalence + Copy + Clone, const N: usize, const
 ) -> Result<(), FftError> {
     let started = report.as_ref().map(|_| Instant::now());
     let timed = report.is_some();
+    macro_rules! run_distributed {
+        ($plan:expr, $target:expr) => {
+            match ($target, timed) {
+                (TransitionTarget::InPlace(i), true) => {
+                    $plan.execute_in_place_with_timing(i, workspace).map(Some)
+                }
+                (TransitionTarget::InPlace(i), false) => {
+                    $plan.execute_in_place(i, workspace).map(|_| None)
+                }
+                (TransitionTarget::Views(s, d), true) => {
+                    $plan.execute_views_with_timing(s, d, workspace).map(Some)
+                }
+                (TransitionTarget::Views(s, d), false) => {
+                    $plan.execute_views(s, d, workspace).map(|_| None)
+                }
+            }
+            .map_err(FftError::Transpose)
+        };
+    }
     let result = match (transition, target) {
         (Transition::Identity, TransitionTarget::InPlace(_)) => Ok(None),
         (Transition::Identity, TransitionTarget::Views(source, mut destination)) => {
@@ -598,72 +587,63 @@ fn execute_transition_timed<T: Equivalence + Copy + Clone, const N: usize, const
                 .expect("local transition was preflighted");
             Ok(None)
         }
-        (Transition::AllToAllv(plan), target) => match (target, timed) {
-            (TransitionTarget::InPlace(i), true) => {
-                plan.execute_in_place_with_timing(i, workspace).map(Some)
-            }
-            (TransitionTarget::InPlace(i), false) => {
-                plan.execute_in_place(i, workspace).map(|_| None)
-            }
-            (TransitionTarget::Views(s, d), true) => {
-                plan.execute_views_with_timing(s, d, workspace).map(Some)
-            }
-            (TransitionTarget::Views(s, d), false) => {
-                plan.execute_views(s, d, workspace).map(|_| None)
-            }
-        }
-        .map_err(FftError::Transpose),
-        (Transition::PointToPoint(plan), target) => match (target, timed) {
-            (TransitionTarget::InPlace(i), true) => {
-                plan.execute_in_place_with_timing(i, workspace).map(Some)
-            }
-            (TransitionTarget::InPlace(i), false) => {
-                plan.execute_in_place(i, workspace).map(|_| None)
-            }
-            (TransitionTarget::Views(s, d), true) => {
-                plan.execute_views_with_timing(s, d, workspace).map(Some)
-            }
-            (TransitionTarget::Views(s, d), false) => {
-                plan.execute_views(s, d, workspace).map(|_| None)
-            }
-        }
-        .map_err(FftError::Transpose),
+        (Transition::AllToAllv(plan), target) => run_distributed!(plan, target),
+        (Transition::PointToPoint(plan), target) => run_distributed!(plan, target),
     };
     if let (Some(timing), Ok(Some(phases))) = (report.as_deref_mut(), result.as_ref()) {
-        timing.stages[stage_index].communication.pack += phases.pack;
-        timing.stages[stage_index].communication.post_receive += phases.post_receive;
-        timing.stages[stage_index].communication.receive_wait += phases.receive_wait;
-        timing.stages[stage_index].communication.collective_wait += phases.collective_wait;
-        timing.stages[stage_index].communication.unpack += phases.unpack;
-        timing.stages[stage_index].communication.send_wait += phases.send_wait;
-        timing.stages[stage_index].communication.total += phases.total;
+        let comm = &mut timing.stages[stage_index].communication;
+        comm.pack += phases.pack;
+        comm.post_receive += phases.post_receive;
+        comm.receive_wait += phases.receive_wait;
+        comm.collective_wait += phases.collective_wait;
+        comm.unpack += phases.unpack;
+        comm.send_wait += phases.send_wait;
+        comm.total += phases.total;
     }
     let result = result.map(|_| ());
     if let (Some(timing), Some(started)) = (report, started) {
-        timing.stages[stage_index].transpose += started.elapsed();
-        timing.stages[stage_index].transition_calls += 1;
-        timing.stages[stage_index].total =
-            timing.stages[stage_index].fft + timing.stages[stage_index].transpose;
+        let stage = &mut timing.stages[stage_index];
+        stage.transpose += started.elapsed();
+        stage.transition_calls += 1;
+        stage.total = stage.fft + stage.transpose;
     }
     result
 }
 
-fn agree_header<C: CommunicatorCollectives>(comm: &C, header: [u64; HEADER_WORDS]) -> bool {
-    let mut paired = [0u64; 2 * HEADER_WORDS];
-    let mut reduced = [0u64; 2 * HEADER_WORDS];
-    let (top, bottom) = paired.split_at_mut(HEADER_WORDS);
-    top.copy_from_slice(&header);
-    for (destination, &value) in bottom.iter_mut().zip(header.iter()) {
-        *destination = !value;
+const WORD_CHUNK: usize = 64;
+
+fn pair_complement(words: &[u64], paired: &mut [u64]) {
+    let (top, bottom) = paired.split_at_mut(words.len());
+    top.copy_from_slice(words);
+    for (dst, &value) in bottom.iter_mut().zip(words) {
+        *dst = !value;
     }
-    comm.all_reduce_into(&paired[..], &mut reduced[..], SystemOperation::max());
-    // The second half is the complement of the global minimum, so comparing it
-    // with the maximum half is the same exact agreement as min == max.
-    let (maximum, complemented_minimum) = reduced.split_at(HEADER_WORDS);
-    maximum
+}
+
+fn paired_equal(maxima: &[u64], complemented_minima: &[u64]) -> bool {
+    assert_eq!(maxima.len(), complemented_minima.len());
+    maxima
         .iter()
-        .zip(complemented_minimum)
+        .zip(complemented_minima)
         .all(|(&maximum, &complemented_minimum)| maximum == !complemented_minimum)
+}
+
+fn agree_words<C: CommunicatorCollectives>(comm: &C, words: &[u64]) -> bool {
+    let mut equal = true;
+    for chunk in words.chunks(WORD_CHUNK) {
+        let count = 2 * chunk.len();
+        let mut paired = [0u64; 2 * WORD_CHUNK];
+        let mut reduced = [0u64; 2 * WORD_CHUNK];
+        pair_complement(chunk, &mut paired[..count]);
+        comm.all_reduce_into(
+            &paired[..count],
+            &mut reduced[..count],
+            SystemOperation::max(),
+        );
+        let (maxima, complemented_minima) = reduced[..count].split_at(chunk.len());
+        equal &= paired_equal(maxima, complemented_minima);
+    }
+    equal
 }
 
 fn agree_plan_header<const N: usize, const M: usize>(
@@ -671,7 +651,7 @@ fn agree_plan_header<const N: usize, const M: usize>(
     operation: u64,
     expected_len: Option<usize>,
 ) -> Result<(), FftError> {
-    let header = [
+    let header: [u64; HEADER_WORDS] = [
         DESCRIPTOR_SCHEMA,
         operation,
         u64::try_from(N).unwrap_or(INVALID_WORD),
@@ -680,37 +660,10 @@ fn agree_plan_header<const N: usize, const M: usize>(
             .and_then(|length| u64::try_from(length).ok())
             .unwrap_or(INVALID_WORD),
     ];
-    if !agree_header(communicator, header) {
+    if !agree_words(communicator, &header) {
         return Err(FftError::CollectiveDescriptorMismatch);
     }
     Ok(())
-}
-
-const WORD_CHUNK: usize = 64;
-
-fn agree_descriptor_chunks<C: CommunicatorCollectives>(comm: &C, words: &[u64]) -> bool {
-    let mut equal = true;
-    for chunk in words.chunks(WORD_CHUNK) {
-        let len = chunk.len();
-        let mut paired = [0u64; 2 * WORD_CHUNK];
-        let mut reduced = [0u64; 2 * WORD_CHUNK];
-        let (top, bottom) = paired[..2 * len].split_at_mut(len);
-        top.copy_from_slice(chunk);
-        for (destination, &value) in bottom.iter_mut().zip(chunk.iter()) {
-            *destination = !value;
-        }
-        comm.all_reduce_into(
-            &paired[..2 * len],
-            &mut reduced[..2 * len],
-            SystemOperation::max(),
-        );
-        let (maximum, complemented_minimum) = reduced[..2 * len].split_at(len);
-        equal &= maximum
-            .iter()
-            .zip(complemented_minimum)
-            .all(|(&maximum, &complemented_minimum)| maximum == !complemented_minimum);
-    }
-    equal
 }
 
 fn agree_execution_descriptor_ref<const N: usize, const M: usize>(
@@ -719,7 +672,7 @@ fn agree_execution_descriptor_ref<const N: usize, const M: usize>(
     descriptor: &[u64],
 ) -> Result<(), FftError> {
     agree_plan_header::<N, M>(communicator, operation, Some(descriptor.len()))?;
-    if !agree_descriptor_chunks(communicator, descriptor) {
+    if !agree_words(communicator, descriptor) {
         return Err(FftError::CollectiveDescriptorMismatch);
     }
     Ok(())
@@ -747,37 +700,26 @@ where
         return agree_result(communicator, preflight());
     }
     let prefix = (descriptor.len() - 1) / WORD_CHUNK * WORD_CHUNK;
-    let prefix_equal = agree_descriptor_chunks(communicator, &descriptor[..prefix]);
+    let prefix_equal = agree_words(communicator, &descriptor[..prefix]);
     let tail = &descriptor[prefix..];
-    let tail_len = tail.len();
-
     let validated = validate();
     let local = if validated.is_ok() {
         preflight()
     } else {
         Ok(())
     };
-    let count = 2 * tail_len + 1;
+    let count = 2 * tail.len() + 1;
     let mut wire = [0u64; 2 * WORD_CHUNK + 1];
     let mut reduced = [0u64; 2 * WORD_CHUNK + 1];
     wire[0] = u64::from(local.is_err());
-    let (top, bottom) = wire[1..count].split_at_mut(tail_len);
-    top.copy_from_slice(tail);
-    for (destination, &value) in bottom.iter_mut().zip(tail.iter()) {
-        *destination = !value;
-    }
+    pair_complement(tail, &mut wire[1..count]);
     communicator.all_reduce_into(
         &wire[..count],
         &mut reduced[..count],
         SystemOperation::max(),
     );
-    let (maximum, complemented_minimum) = reduced[1..count].split_at(tail_len);
-    if !prefix_equal
-        || maximum
-            .iter()
-            .zip(complemented_minimum)
-            .any(|(&max_word, &comp_min)| max_word != !comp_min)
-    {
+    let (maxima, complemented_minima) = reduced[1..count].split_at(tail.len());
+    if !prefix_equal || !paired_equal(maxima, complemented_minima) {
         return Err(E::from(FftError::CollectiveDescriptorMismatch));
     }
     validated?;
@@ -821,17 +763,14 @@ fn collective_descriptor<C: CommunicatorCollectives>(
         return Err(FftError::PreparationFailed);
     }
     let descriptor = descriptor.expect("collective descriptor readiness succeeded");
-    if !agree_descriptor_chunks(comm, &descriptor) {
+    if !agree_words(comm, &descriptor) {
         return Err(FftError::CollectiveDescriptorMismatch);
     }
     Ok(descriptor)
 }
 
 fn initialized_vec<T: Clone>(length: usize, value: T) -> Result<Vec<T>, FftError> {
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(length)
-        .map_err(|_| FftError::AllocationFailed { required: length })?;
+    let mut values = try_vec(length)?;
     values.extend(std::iter::repeat_n(value, length));
     Ok(values)
 }

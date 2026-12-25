@@ -1,13 +1,14 @@
 use super::{
     CarrierState, FftError, MpiFftError, MpiFftInPlaceArray, MpiFftPlan, MpiFftRunOptions,
     MpiFftRunReport, MpiFftWorkspace, RunDirection, StageOutcome, Transition, UnifiedCore,
-    begin_run, collections, copy_into, copy_out, map_array, preflight_out_of_place, run_c2c_stage,
-    run_transition, run_transition_and_stage, validate_transpose_lengths,
+    begin_run, collections, copy_into, copy_out, execute_out_of_place, map_array,
+    preflight_out_of_place, run_c2c_stage, run_transition, run_transition_and_stage,
+    validate_transpose_lengths,
 };
 use crate::distributed::CollectionError;
 use crate::{Complex, FftReal, R2rScalar};
 use mpi::datatype::Equivalence;
-use pencil_array::{ManyPencilArray, PencilArray, TransposeWorkspace};
+use pencil_array::{ManyPencilArray, PencilArray};
 use std::sync::Arc;
 use tenferro_tensor::TensorScalar;
 
@@ -83,11 +84,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     /// not handle the error must agree it with its peers before the next
     /// collective call.
     pub fn allocate_workspace(&self) -> Result<MpiFftWorkspace<T, N, M>, MpiFftError> {
-        self.workspace(Some(self.empty_array()?))
-    }
-
-    fn empty_array(&self) -> Result<ManyPencilArray<T, N, M>, MpiFftError> {
-        self.core.empty_array(T::zero())
+        self.workspace(Some(self.core.empty_array(T::zero())?))
     }
 
     /// Allocates a zero-initialized workspace for in-place execution only.
@@ -130,7 +127,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     pub fn allocate_in_place(&self) -> Result<MpiFftInPlaceArray<T, N, M>, MpiFftError> {
         Ok(MpiFftInPlaceArray {
             core: Arc::clone(&self.core),
-            array: self.empty_array()?,
+            array: self.core.empty_array(T::zero())?,
             state: CarrierState::Input,
         })
     }
@@ -478,28 +475,77 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         ws: &mut MpiFftWorkspace<T, N, M>,
         run: MpiFftRunOptions,
     ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-        let communicator = self.core.input_pencil().topology().communicator();
-        let mut outcome = StageOutcome::new(run);
-        begin_run(communicator, &self.core, direction, false, run, || {
-            preflight_out_of_place(&self.core, direction, src, dst, ws)
-        })?;
-
-        let transitions = match direction {
-            RunDirection::Forward => self.execute_forward(&mut outcome, src, dst, ws),
-            RunDirection::Inverse => self.execute_reverse(&mut outcome, src, dst, ws),
-        };
-        // A transition error is agreed inside the transport, so every rank
-        // returns an error here at once, possibly a different variant per rank,
-        // without the closing agreement and ahead of any saved stage failure.
-        // A local stage failure is rank-local, so that path still runs every
-        // transition and agrees its outcome below.
-        transitions?;
-        // Reached only when every transition succeeded. The one agreement after
-        // the last transition: a rank whose local stage failed reports its
-        // error here instead of leaving its peers in the next collective, and
-        // the peers report the shared failure.
-        outcome.agree(communicator)?;
-        Ok(outcome.report(self.core.stages.len()))
+        execute_out_of_place(
+            &self.core,
+            direction,
+            src,
+            dst,
+            ws,
+            run,
+            |_| Ok(()),
+            |outcome, src, dst, ws| {
+                let core = &self.core;
+                let intermediate = ws
+                    .intermediate
+                    .as_mut()
+                    .expect("the agreed out-of-place preflight requires an intermediate");
+                let last = core.stages.len() - 1;
+                match direction {
+                    RunDirection::Forward
+                        if last == 0
+                            && matches!(core.initial_transition.forward, Transition::Identity) =>
+                    {
+                        outcome.stage(0, || {
+                            self.stage(
+                                0,
+                                direction,
+                                StageBuffers::Split(src.as_slice(), dst.as_mut_slice()),
+                            )
+                        });
+                        Ok(())
+                    }
+                    RunDirection::Forward => {
+                        outcome.local(|| {
+                            copy_into(intermediate, &core.stages[0].input, src.as_slice())
+                        });
+                        if matches!(core.initial_transition.forward, Transition::Identity) {
+                            outcome.stage(0, || self.stage_on(0, direction, intermediate));
+                        } else {
+                            run_transition_and_stage(
+                                outcome,
+                                &core.initial_transition.forward,
+                                intermediate,
+                                &mut ws.transpose,
+                                core.initial_slot(),
+                                0,
+                                |data| self.stage(0, direction, StageBuffers::InPlace(data)),
+                            )?;
+                        }
+                        core.run_forward_tail(
+                            outcome,
+                            intermediate,
+                            dst,
+                            &mut ws.transpose,
+                            |i, b| self.stage(i, direction, b),
+                        )?;
+                        if last == 0 {
+                            outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
+                        }
+                        Ok(())
+                    }
+                    RunDirection::Inverse => core.run_reverse_out_of_place(
+                        outcome,
+                        intermediate,
+                        dst,
+                        &mut ws.transpose,
+                        |target| {
+                            self.stage(last, direction, StageBuffers::Split(src.as_slice(), target))
+                        },
+                        |i, data| self.stage(i, direction, StageBuffers::InPlace(data)),
+                    ),
+                }
+            },
+        )
     }
 
     fn execute_in_place(
@@ -524,17 +570,8 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         // guard is live at this point, so it unwinds exactly like an arbitrary
         // panic from a local backend call.
         #[cfg(test)]
-        crate::distributed::collections::consume_in_place_panic();
-        let transitions = match direction {
-            RunDirection::Forward => self.run_forward_in_place(&mut outcome, carrier, ws),
-            RunDirection::Inverse => self.run_reverse_in_place(&mut outcome, carrier, ws),
-        };
-        // A transition error is agreed inside the transport, so every rank
-        // returns an error here at once, possibly a different variant per rank,
-        // without the closing agreement and ahead of any saved stage failure,
-        // leaving the carrier poisoned. A local stage failure is agreed below,
-        // once every transition succeeded.
-        transitions?;
+        super::collections::consume_in_place_panic();
+        self.run_in_place(direction, &mut outcome, carrier, ws)?;
         // The carrier commits only after the agreement, so one rank's failure
         // leaves it poisoned on every rank instead of half transformed.
         outcome.agree(communicator)?;
@@ -542,159 +579,59 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         Ok(outcome.report(self.core.stages.len()))
     }
 
-    fn execute_forward(
+    fn run_in_place(
         &self,
-        outcome: &mut StageOutcome<N>,
-        src: &PencilArray<T, N, M>,
-        dst: &mut PencilArray<T, N, M>,
-        ws: &mut MpiFftWorkspace<T, N, M>,
-    ) -> Result<(), MpiFftError> {
-        let core = &self.core;
-        // The agreed preflight requires the intermediate, so its absence is an
-        // internal invariant rather than a rank-local error after the agreement.
-        let intermediate = ws
-            .intermediate
-            .as_mut()
-            .expect("the agreed out-of-place preflight requires an intermediate");
-        let transpose = &mut ws.transpose;
-        let last = core.stages.len() - 1;
-        if last == 0 && matches!(core.initial_transition.forward, Transition::Identity) {
-            outcome.stage(0, || {
-                self.stage(
-                    0,
-                    RunDirection::Forward,
-                    StageBuffers::Split(src.as_slice(), dst.as_mut_slice()),
-                )
-            });
-            return Ok(());
-        }
-
-        outcome.local(|| copy_into(intermediate, &core.stages[0].input, src.as_slice()));
-
-        if !matches!(core.initial_transition.forward, Transition::Identity) {
-            run_transition_and_stage(
-                outcome,
-                &core.initial_transition.forward,
-                intermediate,
-                transpose,
-                core.initial_slot(),
-                0,
-                |data| self.stage(0, RunDirection::Forward, StageBuffers::InPlace(data)),
-            )?;
-        } else {
-            outcome.stage(0, || self.stage_on(0, RunDirection::Forward, intermediate));
-        }
-
-        core.run_forward_tail(
-            outcome,
-            intermediate,
-            dst,
-            transpose,
-            |stage_index, buffers| self.stage(stage_index, RunDirection::Forward, buffers),
-        )?;
-        if last == 0 {
-            outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
-        }
-        Ok(())
-    }
-
-    fn execute_reverse(
-        &self,
-        outcome: &mut StageOutcome<N>,
-        src: &PencilArray<T, N, M>,
-        dst: &mut PencilArray<T, N, M>,
-        ws: &mut MpiFftWorkspace<T, N, M>,
-    ) -> Result<(), MpiFftError> {
-        let core = &self.core;
-        let intermediate = ws
-            .intermediate
-            .as_mut()
-            .expect("the agreed out-of-place preflight requires an intermediate");
-        let last = core.stages.len() - 1;
-        core.run_reverse_out_of_place(
-            outcome,
-            intermediate,
-            dst,
-            &mut ws.transpose,
-            |target| {
-                self.stage(
-                    last,
-                    RunDirection::Inverse,
-                    StageBuffers::Split(src.as_slice(), target),
-                )
-            },
-            |index, data| self.stage(index, RunDirection::Inverse, StageBuffers::InPlace(data)),
-        )
-    }
-
-    fn in_place_step(
-        &self,
-        outcome: &mut StageOutcome<N>,
-        carrier: &mut MpiFftInPlaceArray<T, N, M>,
-        transpose: &mut TransposeWorkspace<T>,
-        step: usize,
         direction: RunDirection,
-    ) -> Result<(), MpiFftError> {
-        let (transition, exit) = match direction {
-            RunDirection::Forward => (&self.core.transitions[step].forward, step + 1),
-            RunDirection::Inverse => (&self.core.transitions[step].backward, step),
-        };
-        run_transition(
-            outcome,
-            transition,
-            &mut carrier.array,
-            transpose,
-            Some(step),
-        )?;
-        outcome.stage(exit, || self.stage_on(exit, direction, &mut carrier.array));
-        Ok(())
-    }
-
-    fn run_forward_in_place(
-        &self,
         outcome: &mut StageOutcome<N>,
         carrier: &mut MpiFftInPlaceArray<T, N, M>,
         ws: &mut MpiFftWorkspace<T, N, M>,
     ) -> Result<(), MpiFftError> {
         let core = &self.core;
         let transpose = &mut ws.transpose;
-        if !matches!(core.initial_transition.forward, Transition::Identity) {
+        let init = match direction {
+            RunDirection::Forward => &core.initial_transition.forward,
+            RunDirection::Inverse => &core.initial_transition.backward,
+        };
+        let has_init = !matches!(init, Transition::Identity);
+        if direction == RunDirection::Forward && has_init {
             run_transition(
                 outcome,
-                &core.initial_transition.forward,
+                init,
                 &mut carrier.array,
                 transpose,
                 core.initial_slot(),
             )?;
         }
-        outcome.stage(0, || {
-            self.stage_on(0, RunDirection::Forward, &mut carrier.array)
+        let first = if direction == RunDirection::Forward {
+            0
+        } else {
+            core.stages.len() - 1
+        };
+        outcome.stage(first, || {
+            self.stage_on(first, direction, &mut carrier.array)
         });
-        for step in 0..core.transitions.len() {
-            self.in_place_step(outcome, carrier, transpose, step, RunDirection::Forward)?;
-        }
-        Ok(())
-    }
-
-    fn run_reverse_in_place(
-        &self,
-        outcome: &mut StageOutcome<N>,
-        carrier: &mut MpiFftInPlaceArray<T, N, M>,
-        ws: &mut MpiFftWorkspace<T, N, M>,
-    ) -> Result<(), MpiFftError> {
-        let core = &self.core;
-        let transpose = &mut ws.transpose;
-        let last = core.stages.len() - 1;
-        outcome.stage(last, || {
-            self.stage_on(last, RunDirection::Inverse, &mut carrier.array)
-        });
-        for step in (0..core.transitions.len()).rev() {
-            self.in_place_step(outcome, carrier, transpose, step, RunDirection::Inverse)?;
-        }
-        if !matches!(core.initial_transition.backward, Transition::Identity) {
+        let steps = core.transitions.len();
+        for k in 0..steps {
+            let (step, transition, exit) = match direction {
+                RunDirection::Forward => (k, &core.transitions[k].forward, k + 1),
+                RunDirection::Inverse => {
+                    let s = steps - 1 - k;
+                    (s, &core.transitions[s].backward, s)
+                }
+            };
             run_transition(
                 outcome,
-                &core.initial_transition.backward,
+                transition,
+                &mut carrier.array,
+                transpose,
+                Some(step),
+            )?;
+            outcome.stage(exit, || self.stage_on(exit, direction, &mut carrier.array));
+        }
+        if direction == RunDirection::Inverse && has_init {
+            run_transition(
+                outcome,
+                init,
                 &mut carrier.array,
                 transpose,
                 core.initial_slot(),

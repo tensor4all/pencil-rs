@@ -1,23 +1,14 @@
 //! Real-to-complex and standalone complex-to-real plans.
 //!
 //! Both families share one boundary stage that changes the element type, and
-//! the complex stages and transitions of the complex plan. The construction
-//! orientation only decides which endpoint the caller supplies, where the
-//! boundary sits in the route and which direction is `forward_into`; the local
-//! operations follow the mathematical direction. Real to complex runs `rfft`
-//! on the boundary and `fft` on the complex stages, and complex to real runs
-//! `ifft` on the complex stages and `irfft` on the boundary, both with the
-//! plan's [`FftNorm`].
-//!
-//! Complex to real checks the constrained spectrum bins on every rank after
-//! the transverse inverse stages and before anything writes the real side.
+//! the complex stages and transitions of the complex plan. Complex to real
+//! checks the constrained spectrum bins on every rank after the transverse
+//! inverse stages and before anything writes the real side.
 
 use std::sync::Arc;
 
 use mpi::datatype::Equivalence;
-use pencil_array::{
-    ExtraShape, ManyPencilArray, Pencil, PencilArray, PencilArrayView, TransposeWorkspace,
-};
+use pencil_array::{ExtraShape, ManyPencilArray, Pencil, PencilArray, TransposeWorkspace};
 use tenferro_cpu::CpuEngine;
 use tenferro_fft::{FftExecutor, FftNorm, FftnOptions};
 use tenferro_tensor::{Dest, TensorScalar, TypedTensorView, TypedTensorViewMut, TypedTensorWrite};
@@ -25,28 +16,25 @@ use tenferro_tensor::{Dest, TensorScalar, TypedTensorView, TypedTensorViewMut, T
 use super::same_type::{self, StageBuffers};
 use super::spectrum::{
     EndpointStatistics, endpoint_tolerances, for_each_boundary_endpoint_ref, normalization_depth,
-    validate_boundary_endpoint_layout,
+    parse_boundary_endpoint_layout,
 };
 use super::{
     Fold, LocalExec, MpiFftError, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace,
     Orientation, RealBoundary, RealStaging, RequestedBoundary, RouteParts, RunDirection,
-    StageOutcome, UnifiedCore, UnifiedStage, begin_run, build_fft_core, check_stage, collections,
-    copy_into, map_array, map_backend, preflight_out_of_place, run_transition,
+    StageOutcome, UnifiedCore, UnifiedStage, build_fft_core, check_stage, collections, copy_into,
+    execute_out_of_place, map_array, map_backend, preflight_out_of_place, run_transition,
     run_transition_and_stage, run_transition_into, stage_options, validate_transpose_lengths,
     warm_complex_stages, write_stage_and_commit_layout,
 };
-use crate::distributed::CollectionError;
 use crate::distributed::{
-    DistributedLayout, FftError, Transition, agree_result, initialized_vec, registered_pencils,
-    zero_complex,
+    CollectionError, DistributedLayout, FftError, Transition, agree_result, initialized_vec,
+    registered_pencils, zero_complex,
 };
 use crate::{Complex, FftReal};
 
-/// The workspace of a real plan.
 type RealWorkspace<R, const N: usize, const M: usize> = MpiFftWorkspace<Complex<R>, N, M, R>;
 
 impl Orientation {
-    /// The index of the boundary stage in a route of `stage_count` stages.
     fn boundary(self, stage_count: usize) -> usize {
         match self {
             Orientation::R2c => 0,
@@ -56,17 +44,12 @@ impl Orientation {
 }
 
 impl<const N: usize, const M: usize> RealBoundary<N, M> {
-    /// The constrained endpoint planes: DC, plus Nyquist for an even length.
     fn plane_count(&self) -> usize {
         if self.n.is_multiple_of(2) { 2 } else { 1 }
     }
 }
 
 /// Checks the boundary of a real route and derives its spectrum tolerances.
-///
-/// The real side keeps the complex side's decomposition and permutation, so
-/// the two folds share their leading and trailing extents and differ only in
-/// the line: `n` on the real side and `n / 2 + 1` on the complex side.
 pub(super) fn prepare_boundary<R: FftReal, const N: usize, const M: usize>(
     parts: &RouteParts<N, M>,
     mask: [bool; N],
@@ -99,9 +82,6 @@ pub(super) fn prepare_boundary<R: FftReal, const N: usize, const M: usize>(
         return Err(failed());
     }
 
-    // The legacy C2R tolerance model: the relative bound and the normalized
-    // absolute bound grow with the transverse depth, and the absolute bound
-    // follows the actual normalization of the transverse inverse stages.
     let shape = *pencil.global_shape();
     let (relative, inverse_absolute) =
         endpoint_tolerances::<R>(normalization_depth(shape, mask, axis));
@@ -167,7 +147,6 @@ fn rfft_folded<R: FftReal + TensorScalar>(
 where
     Complex<R>: TensorScalar,
 {
-    let options = stage_options(norm);
     run_folded_into(
         exec,
         real,
@@ -175,7 +154,7 @@ where
         complex.is_empty(),
         source,
         destination,
-        |executor, view, engine, write| executor.rfft_into(view, &options, engine, write),
+        |e, v, eng, w| e.rfft_into(v, &stage_options(norm), eng, w),
     )
 }
 
@@ -190,7 +169,6 @@ fn irfft_folded<R: FftReal + TensorScalar>(
 where
     Complex<R>: TensorScalar,
 {
-    let options = stage_options(norm).n(Some(real.dims[1]));
     run_folded_into(
         exec,
         complex,
@@ -198,12 +176,12 @@ where
         complex.is_empty(),
         source,
         destination,
-        |executor, view, engine, write| executor.irfft_into(view, &options, engine, write),
+        |e, v, eng, w| e.irfft_into(v, &stage_options(norm).n(Some(real.dims[1])), eng, w),
     )
 }
 
 /// Primes the backend's plan and schedule caches and scratch pool with the
-/// route's local calls in both directions. The warm-up uses plan-owned buffers.
+/// route's local calls in both directions.
 fn warm_real<R: FftReal + TensorScalar, const N: usize, const M: usize>(
     exec: &LocalExec,
     stages: &[UnifiedStage<N, M>],
@@ -216,31 +194,14 @@ where
     let real = real.ok_or(FftError::PreparationFailed)?;
     let boundary = real.orientation.boundary(stages.len());
     let mut buffer = warm_complex_stages::<R, N, M>(exec, stages, Some(boundary), norm)?;
-    if buffer.is_empty() {
-        return Ok(());
-    }
     let stage = &stages[boundary];
-    if stage.fold.is_empty() {
+    if buffer.is_empty() || stage.fold.is_empty() {
         return Ok(());
     }
     let mut real_buffer = initialized_vec(real.fold.len()?, R::zero())?;
-    let len = stage.fold.len()?;
-    rfft_folded(
-        exec,
-        real.fold,
-        stage.fold,
-        norm,
-        &real_buffer,
-        &mut buffer[..len],
-    )?;
-    irfft_folded(
-        exec,
-        stage.fold,
-        real.fold,
-        norm,
-        &buffer[..len],
-        &mut real_buffer,
-    )
+    let buf = &mut buffer[..stage.fold.len()?];
+    rfft_folded(exec, real.fold, stage.fold, norm, &real_buffer, buf)?;
+    irfft_folded(exec, stage.fold, real.fold, norm, buf, &mut real_buffer)
 }
 
 impl<const N: usize, const M: usize> UnifiedCore<N, M> {
@@ -248,11 +209,6 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         self.real.as_ref().expect("a real plan has a real boundary")
     }
 
-    fn boundary_index(&self) -> usize {
-        self.real().orientation.boundary(self.stages.len())
-    }
-
-    /// Whether an R2C plan moves its real data before the boundary.
     fn real_staging(&self) -> bool {
         self.real
             .as_ref()
@@ -261,14 +217,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
     }
 
     /// Agrees the run so far, then checks the constrained bins of the complex
-    /// side of the boundary on every rank.
-    ///
-    /// If a local stage failed, all ranks return before the statistics
-    /// reductions. The failing rank keeps its error and peers get
-    /// [`FftError::CollectivePreconditionFailed`].
-    ///
-    /// `data` is `None` when this rank could not borrow the boundary view; the
-    /// caller has recorded that error in `outcome`.
+    /// side of the boundary on every rank before any real output is written.
     fn check_spectrum<R: FftReal>(
         &self,
         outcome: &mut StageOutcome<N>,
@@ -280,18 +229,21 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let data = data.expect("the agreed run left a valid boundary view on every rank");
 
         let real = self.real();
-        let boundary = &self.stages[self.boundary_index()];
+        let boundary = &self.stages[real.orientation.boundary(self.stages.len())];
         let [stride, line, _] = boundary.fold.dims;
         let local_len = boundary.output.local_len();
         let batch_count = self.extra_shape.element_count();
-        let prepared = batch_count
-            .checked_mul(local_len)
-            .filter(|&required| required == data.len())
-            .ok_or(FftError::PreparationFailed)
-            .and_then(|_| {
-                validate_boundary_endpoint_layout(local_len, local_len, line, 0, stride, real.n)
-            });
-        agree_result(communicator, prepared.map_err(MpiFftError::from))?;
+        let layout = agree_result(
+            communicator,
+            batch_count
+                .checked_mul(local_len)
+                .filter(|&required| required == data.len())
+                .ok_or(FftError::PreparationFailed)
+                .and_then(|_| {
+                    parse_boundary_endpoint_layout(local_len, local_len, line, 0, stride, real.n)
+                })
+                .map_err(MpiFftError::from),
+        )?;
 
         statistics.reduce_chunks(
             communicator,
@@ -301,11 +253,10 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             |values, visit| {
                 for_each_boundary_endpoint_ref(
                     values,
+                    layout,
                     local_len,
-                    line,
                     0,
                     stride,
-                    real.n,
                     |_, _, plane, value| visit(plane * 2, *value),
                 )
                 .expect("validated C2R boundary endpoint layout");
@@ -317,9 +268,8 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         Ok(())
     }
 
-    /// R2C `forward_into`: the real staging transition, the boundary, then
-    /// the complex stages front to back.
-    fn r2c_forward<R: FftReal + TensorScalar>(
+    /// Shared real-to-complex execution (`rfftn` forward and `irfftn` inverse).
+    fn run_r2c<R: FftReal + TensorScalar>(
         &self,
         outcome: &mut StageOutcome<N>,
         src: &PencilArray<R, N, M>,
@@ -339,18 +289,34 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let intermediate = intermediate
             .as_mut()
             .expect("the agreed out-of-place preflight requires an intermediate");
-        let boundary = &self.stages[0];
         let last = self.stages.len() - 1;
-        let exec = &self.exec;
+        let boundary = &self.stages[real.orientation.boundary(self.stages.len())];
         let norm = self.fft_norm();
-        // An R2C route with transverse axes ends in a complex stage, so the
-        // boundary writes through the intermediate and commits its complex
-        // layout. The commit failure is recorded rather than raised here, so
-        // it cannot keep one rank out of the transport that follows.
+        if real.orientation == Orientation::C2r {
+            return self.run_reverse_out_of_place(
+                outcome,
+                intermediate,
+                dst,
+                transpose,
+                |target| {
+                    rfft_folded(
+                        &self.exec,
+                        real.fold,
+                        boundary.fold,
+                        norm,
+                        src.as_slice(),
+                        target,
+                    )
+                },
+                |i, data| {
+                    same_type::c2c(self, i, RunDirection::Forward, StageBuffers::InPlace(data))
+                },
+            );
+        }
         let mut run_boundary = |source: &[R]| {
             if last == 0 {
                 rfft_folded(
-                    exec,
+                    &self.exec,
                     real.fold,
                     boundary.fold,
                     norm,
@@ -359,7 +325,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                 )
             } else {
                 write_stage_and_commit_layout(intermediate, &boundary.output, |target| {
-                    rfft_folded(exec, real.fold, boundary.fold, norm, source, target)
+                    rfft_folded(&self.exec, real.fold, boundary.fold, norm, source, target)
                 })
             }
         };
@@ -382,24 +348,18 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                     |source: &mut [R]| run_boundary(source),
                 )?;
             }
-            // The real axis is already local in the caller's layout when
-            // nothing is staged, so the boundary reads the caller's slice.
             None => outcome.stage(0, || run_boundary(src.as_slice())),
         }
-        self.run_forward_tail(
-            outcome,
-            intermediate,
-            dst,
-            transpose,
-            |stage_index, buffers| {
-                same_type::c2c(self, stage_index, RunDirection::Forward, buffers)
-            },
-        )
+        self.run_forward_tail(outcome, intermediate, dst, transpose, |i, b| {
+            same_type::c2c(self, i, RunDirection::Forward, b)
+        })
     }
 
-    /// R2C `inverse_into`: the complex stages back to front, the spectrum
-    /// check, the boundary, then the real staging transition.
-    fn r2c_inverse<R: FftReal + TensorScalar>(
+    /// Shared complex-to-real execution (`rfftn` inverse and `irfftn` forward).
+    ///
+    /// Runs every transverse inverse stage, collectively checks constrained DC
+    /// and Nyquist planes before touching `dst`, then runs the real boundary.
+    fn run_c2r<R: FftReal + TensorScalar>(
         &self,
         outcome: &mut StageOutcome<N>,
         src: &PencilArray<Complex<R>, N, M>,
@@ -423,73 +383,136 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let spectrum = spectrum
             .as_mut()
             .expect("the agreed real preflight requires the spectrum statistics");
-        let exec = &self.exec;
-        let norm = self.fft_norm();
         let last = self.stages.len() - 1;
-        if last > 0 {
-            let stage = &self.stages[last];
-            outcome.stage(last, || {
-                write_stage_and_commit_layout(intermediate, &stage.output, |target| {
+        let run_transverse_inverse = |outcome: &mut StageOutcome<N>,
+                                      transition: &Transition<N, M>,
+                                      intermediate: &mut ManyPencilArray<Complex<R>, N, M>,
+                                      transpose: &mut TransposeWorkspace<Complex<R>>,
+                                      slot: Option<usize>,
+                                      idx: usize| {
+            run_transition_and_stage(
+                outcome,
+                transition,
+                intermediate,
+                transpose,
+                slot,
+                idx,
+                |data| {
                     same_type::c2c(
                         self,
-                        last,
+                        idx,
                         RunDirection::Inverse,
-                        StageBuffers::Split(src.as_slice(), target),
+                        StageBuffers::InPlace(data),
                     )
-                })
-            });
-            for index in (0..self.transitions.len()).rev() {
-                // The last backward transition lands on the boundary's complex
-                // side, whose inverse transform follows the spectrum check, so
-                // it has no local stage to overlap with.
-                if index > 0 {
-                    run_transition_and_stage(
+                },
+            )
+        };
+
+        match real.orientation {
+            Orientation::R2c if last > 0 => {
+                outcome.stage(last, || {
+                    write_stage_and_commit_layout(
+                        intermediate,
+                        &self.stages[last].output,
+                        |target| {
+                            same_type::c2c(
+                                self,
+                                last,
+                                RunDirection::Inverse,
+                                StageBuffers::Split(src.as_slice(), target),
+                            )
+                        },
+                    )
+                });
+                for index in (1..self.transitions.len()).rev() {
+                    run_transverse_inverse(
                         outcome,
                         &self.transitions[index].backward,
                         intermediate,
                         transpose,
                         Some(index),
                         index,
-                        |data| {
-                            same_type::c2c(
-                                self,
-                                index,
-                                RunDirection::Inverse,
-                                StageBuffers::InPlace(data),
-                            )
-                        },
                     )?;
+                }
+                run_transition(
+                    outcome,
+                    &self.transitions[0].backward,
+                    intermediate,
+                    transpose,
+                    Some(0),
+                )?;
+            }
+            Orientation::R2c => {}
+            Orientation::C2r => {
+                outcome.local(|| copy_into(intermediate, &self.stages[0].input, src.as_slice()));
+                if last > 0 {
+                    run_transverse_inverse(
+                        outcome,
+                        &self.initial_transition.forward,
+                        intermediate,
+                        transpose,
+                        None,
+                        0,
+                    )?;
+                    for (index, step) in self.transitions.iter().enumerate() {
+                        if index + 1 < last {
+                            run_transverse_inverse(
+                                outcome,
+                                &step.forward,
+                                intermediate,
+                                transpose,
+                                Some(index),
+                                index + 1,
+                            )?;
+                        } else {
+                            run_transition(
+                                outcome,
+                                &step.forward,
+                                intermediate,
+                                transpose,
+                                Some(index),
+                            )?;
+                        }
+                    }
                 } else {
                     run_transition(
                         outcome,
-                        &self.transitions[index].backward,
+                        &self.initial_transition.forward,
                         intermediate,
                         transpose,
-                        Some(index),
+                        None,
                     )?;
                 }
             }
         }
-        // Without transverse stages the caller's spectrum is the complex side
-        // of the boundary.
-        let view = if last > 0 {
-            boundary_view(outcome, intermediate)
-        } else {
+
+        let direct_src = real.orientation == Orientation::R2c && last == 0;
+        let view = if direct_src {
             None
+        } else {
+            match intermediate.active_view() {
+                Ok(view) => Some(view),
+                Err(error) => {
+                    outcome.record(Err(map_array(error)));
+                    None
+                }
+            }
         };
-        let data = match &view {
-            Some(view) => Some(view.as_slice()),
-            None if last == 0 => Some(src.as_slice()),
-            None => None,
+        let data = if direct_src {
+            Some(src.as_slice())
+        } else {
+            view.as_ref().map(|v| v.as_slice())
         };
         self.check_spectrum(outcome, spectrum, data)?;
         let source = data.expect("the agreed spectrum check read the boundary view");
-        let boundary = &self.stages[0];
+        let b_idx = real.orientation.boundary(self.stages.len());
+        let b_fold = self.stages[b_idx].fold;
+        let norm = self.fft_norm();
         match staging.as_mut() {
-            None => outcome.stage(0, || {
+            None => outcome.stage(b_idx, || {
                 irfft_folded(
-                    exec,
-                    boundary.fold,
+                    &self.exec,
+                    b_fold,
                     real.fold,
                     norm,
                     source,
@@ -501,7 +524,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                     write_stage_and_commit_layout(
                         &mut staging.intermediate,
                         &real.pencil,
-                        |target| irfft_folded(exec, boundary.fold, real.fold, norm, source, target),
+                        |target| irfft_folded(&self.exec, b_fold, real.fold, norm, source, target),
                     )
                 });
                 run_transition_into(
@@ -516,168 +539,12 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         }
         Ok(())
     }
-
-    /// Standalone C2R `forward_into`: the complex stages front to back, the
-    /// spectrum check, then the boundary into the caller's real output.
-    fn c2r_forward<R: FftReal + TensorScalar>(
-        &self,
-        outcome: &mut StageOutcome<N>,
-        src: &PencilArray<Complex<R>, N, M>,
-        dst: &mut PencilArray<R, N, M>,
-        ws: &mut RealWorkspace<R, N, M>,
-    ) -> Result<(), MpiFftError>
-    where
-        Complex<R>: Equivalence + TensorScalar,
-    {
-        let real = self.real();
-        let MpiFftWorkspace {
-            intermediate,
-            transpose,
-            spectrum,
-            ..
-        } = ws;
-        let intermediate = intermediate
-            .as_mut()
-            .expect("the agreed out-of-place preflight requires an intermediate");
-        let spectrum = spectrum
-            .as_mut()
-            .expect("the agreed real preflight requires the spectrum statistics");
-        let exec = &self.exec;
-        let norm = self.fft_norm();
-        let last = self.stages.len() - 1;
-        outcome.local(|| copy_into(intermediate, &self.stages[0].input, src.as_slice()));
-        if last > 0 {
-            run_transition_and_stage(
-                outcome,
-                &self.initial_transition.forward,
-                intermediate,
-                transpose,
-                None,
-                0,
-                |data| same_type::c2c(self, 0, RunDirection::Inverse, StageBuffers::InPlace(data)),
-            )?;
-        } else {
-            // The only stage is the boundary, which follows the spectrum check.
-            run_transition(
-                outcome,
-                &self.initial_transition.forward,
-                intermediate,
-                transpose,
-                None,
-            )?;
-        }
-        for (index, step) in self.transitions.iter().enumerate() {
-            // The last transition lands on the boundary's complex side, whose
-            // transform follows the spectrum check.
-            if index + 1 < last {
-                run_transition_and_stage(
-                    outcome,
-                    &step.forward,
-                    intermediate,
-                    transpose,
-                    Some(index),
-                    index + 1,
-                    |data| {
-                        same_type::c2c(
-                            self,
-                            index + 1,
-                            RunDirection::Inverse,
-                            StageBuffers::InPlace(data),
-                        )
-                    },
-                )?;
-            } else {
-                run_transition(outcome, &step.forward, intermediate, transpose, Some(index))?;
-            }
-        }
-        let view = boundary_view(outcome, intermediate);
-        let data = view.as_ref().map(|view| view.as_slice());
-        self.check_spectrum(outcome, spectrum, data)?;
-        let source = data.expect("the agreed spectrum check read the boundary view");
-        outcome.stage(last, || {
-            irfft_folded(
-                exec,
-                self.stages[last].fold,
-                real.fold,
-                norm,
-                source,
-                dst.as_mut_slice(),
-            )
-        });
-        Ok(())
-    }
-
-    /// Standalone C2R `inverse_into`: the boundary from the caller's real
-    /// input, then the complex stages back to front.
-    fn c2r_inverse<R: FftReal + TensorScalar>(
-        &self,
-        outcome: &mut StageOutcome<N>,
-        src: &PencilArray<R, N, M>,
-        dst: &mut PencilArray<Complex<R>, N, M>,
-        ws: &mut RealWorkspace<R, N, M>,
-    ) -> Result<(), MpiFftError>
-    where
-        Complex<R>: Equivalence + TensorScalar,
-    {
-        let real = self.real();
-        let intermediate = ws
-            .intermediate
-            .as_mut()
-            .expect("the agreed out-of-place preflight requires an intermediate");
-        let last = self.stages.len() - 1;
-        let boundary = &self.stages[last];
-        self.run_reverse_out_of_place(
-            outcome,
-            intermediate,
-            dst,
-            &mut ws.transpose,
-            |target| {
-                rfft_folded(
-                    &self.exec,
-                    real.fold,
-                    boundary.fold,
-                    self.fft_norm(),
-                    src.as_slice(),
-                    target,
-                )
-            },
-            |index, data| {
-                same_type::c2c(
-                    self,
-                    index,
-                    RunDirection::Forward,
-                    StageBuffers::InPlace(data),
-                )
-            },
-        )
-    }
 }
 
-/// Borrows the active layout of `intermediate`, recording a failure in
-/// `outcome` so the next agreement reports it.
-fn boundary_view<'a, R, const N: usize, const M: usize>(
-    outcome: &mut StageOutcome<N>,
-    intermediate: &'a ManyPencilArray<Complex<R>, N, M>,
-) -> Option<PencilArrayView<'a, Complex<R>, N, M>> {
-    match intermediate.active_view() {
-        Ok(view) => Some(view),
-        Err(error) => {
-            outcome.record(Err(map_array(error)));
-            None
-        }
-    }
-}
-
-/// The real-plan preflight: the shared out-of-place checks, then the real
-/// staging buffers and the spectrum statistics.
-fn preflight_real<A, B, R, const N: usize, const M: usize>(
+fn preflight_real_extra<R, const N: usize, const M: usize>(
     core: &Arc<UnifiedCore<N, M>>,
-    direction: RunDirection,
-    src: &PencilArray<A, N, M>,
-    dst: &PencilArray<B, N, M>,
     ws: &RealWorkspace<R, N, M>,
 ) -> Result<(), MpiFftError> {
-    preflight_out_of_place(core, direction, src, dst, ws)?;
     if ws.spectrum.is_none() {
         return Err(FftError::WorkspaceMismatch.into());
     }
@@ -704,8 +571,6 @@ fn preflight_real<A, B, R, const N: usize, const M: usize>(
     }
 }
 
-/// The body of one real execution, between the preflight and the closing
-/// agreement.
 type RealBody<A, B, R, const N: usize, const M: usize> = fn(
     &UnifiedCore<N, M>,
     &mut StageOutcome<N>,
@@ -714,9 +579,6 @@ type RealBody<A, B, R, const N: usize, const M: usize> = fn(
     &mut RealWorkspace<R, N, M>,
 ) -> Result<(), MpiFftError>;
 
-/// Runs one out-of-place real execution with the complex plan's agreement
-/// sequence: the descriptor and run options, the agreed preflight, the body,
-/// and one closing agreement of the local stage outcome.
 fn execute_real<A, B, R, const N: usize, const M: usize>(
     core: &Arc<UnifiedCore<N, M>>,
     direction: RunDirection,
@@ -726,20 +588,18 @@ fn execute_real<A, B, R, const N: usize, const M: usize>(
     run: MpiFftRunOptions,
     body: RealBody<A, B, R, N, M>,
 ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-    let communicator = core.input_pencil().topology().communicator();
-    let mut outcome = StageOutcome::new(run);
-    begin_run(communicator, core, direction, false, run, || {
-        preflight_real(core, direction, src, dst, ws)
-    })?;
-    // A transition error is agreed inside the transport, so every rank returns
-    // here at once. A local stage failure is agreed below, or before the
-    // spectrum check of a complex-to-real run.
-    body(core, &mut outcome, src, dst, ws)?;
-    outcome.agree(communicator)?;
-    Ok(outcome.report(core.stages.len()))
+    execute_out_of_place(
+        core,
+        direction,
+        src,
+        dst,
+        ws,
+        run,
+        |ws| preflight_real_extra(core, ws),
+        |outcome, src, dst, ws| body(core, outcome, src, dst, ws),
+    )
 }
 
-/// Allocates the workspace of a real plan.
 fn real_workspace<R: FftReal, const N: usize, const M: usize>(
     core: &Arc<UnifiedCore<N, M>>,
 ) -> Result<RealWorkspace<R, N, M>, MpiFftError> {
@@ -795,15 +655,126 @@ fn execute_real_many<A, B, R: FftReal, const N: usize, const M: usize>(
         state.0.len(),
         *run,
         &mut state,
-        |i, (d, ws)| preflight_real(core, direction, &sources[i], &d[i], ws),
+        |i, (d, ws)| {
+            preflight_out_of_place(core, direction, &sources[i], &d[i], ws)?;
+            preflight_real_extra(core, ws)
+        },
         |i, (d, ws)| execute_real(core, direction, &sources[i], &mut d[i], ws, *run, body),
     )
 }
 
-impl<R: FftReal + TensorScalar, const N: usize, const M: usize> MpiFftPlan<R, Complex<R>, N, M>
-where
-    Complex<R>: Equivalence + TensorScalar,
-{
+macro_rules! impl_real_plan {
+    (
+        $in_ty:ty,
+        $out_ty:ty,
+        $orientation:expr,
+        $family:expr,
+        $fwd_body:ident,
+        $inv_body:ident,
+        $(#[$ctor_doc:meta])* $ctor:ident,
+        $(#[$engine_doc:meta])* $ctor_engine:ident,
+        $(#[$ws_doc:meta])* allocate_workspace,
+        $(#[$fwd_doc:meta])* forward_into,
+        $(#[$inv_doc:meta])* inverse_into,
+        $(#[$f_many_doc:meta])* forward_many_into,
+        $(#[$i_many_doc:meta])* inverse_many_into
+    ) => {
+        impl<R: FftReal + TensorScalar, const N: usize, const M: usize>
+            MpiFftPlan<$in_ty, $out_ty, N, M>
+        where
+            Complex<R>: Equivalence + TensorScalar,
+        {
+            $(#[$ctor_doc])*
+            pub fn $ctor(
+                input: Arc<Pencil<N, M>>,
+                extra: ExtraShape,
+                options: &FftnOptions,
+                layout: DistributedLayout,
+            ) -> Result<Self, MpiFftError> {
+                Self::$ctor_engine(input, extra, options, layout, Ok(CpuEngine::serial()))
+            }
+
+            $(#[$engine_doc])*
+            pub fn $ctor_engine(
+                input: Arc<Pencil<N, M>>,
+                extra: ExtraShape,
+                options: &FftnOptions,
+                layout: DistributedLayout,
+                engine: Result<CpuEngine, MpiFftError>,
+            ) -> Result<Self, MpiFftError> {
+                build_fft_core::<R, N, M>(
+                    input,
+                    extra,
+                    options,
+                    layout,
+                    Some($orientation),
+                    engine,
+                    warm_real::<R, N, M>,
+                )
+                .map(Self::from_core)
+            }
+
+            $(#[$ws_doc])*
+            pub fn allocate_workspace(
+                &self,
+            ) -> Result<MpiFftWorkspace<Complex<R>, N, M, R>, MpiFftError> {
+                real_workspace::<R, N, M>(&self.core)
+            }
+
+            $(#[$fwd_doc])*
+            pub fn forward_into(
+                &self,
+                src: &PencilArray<$in_ty, N, M>,
+                dst: &mut PencilArray<$out_ty, N, M>,
+                ws: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
+                run: &MpiFftRunOptions,
+            ) -> Result<MpiFftRunReport<N>, MpiFftError> {
+                execute_real(&self.core, RunDirection::Forward, src, dst, ws, *run, UnifiedCore::$fwd_body::<R>)
+            }
+
+            $(#[$inv_doc])*
+            pub fn inverse_into(
+                &self,
+                src: &PencilArray<$out_ty, N, M>,
+                dst: &mut PencilArray<$in_ty, N, M>,
+                ws: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
+                run: &MpiFftRunOptions,
+            ) -> Result<MpiFftRunReport<N>, MpiFftError> {
+                execute_real(&self.core, RunDirection::Inverse, src, dst, ws, *run, UnifiedCore::$inv_body::<R>)
+            }
+
+            $(#[$f_many_doc])*
+            pub fn forward_many_into(
+                &self,
+                sources: &[PencilArray<$in_ty, N, M>],
+                destinations: &mut [PencilArray<$out_ty, N, M>],
+                workspace: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
+                run: &MpiFftRunOptions,
+            ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
+                execute_real_many(&self.core, $family, RunDirection::Forward, sources, destinations, workspace, run, UnifiedCore::$fwd_body::<R>)
+            }
+
+            $(#[$i_many_doc])*
+            pub fn inverse_many_into(
+                &self,
+                sources: &[PencilArray<$out_ty, N, M>],
+                destinations: &mut [PencilArray<$in_ty, N, M>],
+                workspace: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
+                run: &MpiFftRunOptions,
+            ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
+                execute_real_many(&self.core, $family, RunDirection::Inverse, sources, destinations, workspace, run, UnifiedCore::$inv_body::<R>)
+            }
+        }
+    };
+}
+
+impl_real_plan! {
+    R,
+    Complex<R>,
+    Orientation::R2c,
+    collections::FAMILY_R2C,
+    run_r2c,
+    run_c2r,
     /// Collectively builds a distributed real-to-complex plan.
     ///
     /// `input` is the canonical real input pencil. [`FftnOptions::axes`]
@@ -883,15 +854,7 @@ where
     /// descriptor mismatch, a rejected route or a failed local preparation.
     /// This call is collective: every rejection is agreed and returned on every
     /// rank.
-    pub fn rfftn(
-        input: Arc<Pencil<N, M>>,
-        extra: ExtraShape,
-        options: &FftnOptions,
-        layout: DistributedLayout,
-    ) -> Result<Self, MpiFftError> {
-        Self::rfftn_with_engine(input, extra, options, layout, Ok(CpuEngine::serial()))
-    }
-
+    rfftn,
     /// Collectively builds a real-to-complex plan on the caller's own CPU
     /// engine.
     ///
@@ -908,25 +871,7 @@ where
     /// the `fftw` feature), and [`MpiFftError::Unsupported`] for a non-serial
     /// engine or an FFT provider this build cannot identify. This call is
     /// collective.
-    pub fn rfftn_with_engine(
-        input: Arc<Pencil<N, M>>,
-        extra: ExtraShape,
-        options: &FftnOptions,
-        layout: DistributedLayout,
-        engine: Result<CpuEngine, MpiFftError>,
-    ) -> Result<Self, MpiFftError> {
-        build_fft_core::<R, N, M>(
-            input,
-            extra,
-            options,
-            layout,
-            Some(Orientation::R2c),
-            engine,
-            warm_real::<R, N, M>,
-        )
-        .map(Self::from_core)
-    }
-
+    rfftn_with_engine,
     /// Allocates a zero-initialized workspace for this plan.
     ///
     /// The workspace holds the complex route layouts and transpose buffers,
@@ -939,10 +884,7 @@ where
     /// vector allocation. This call is noncollective, so the caller that does
     /// not handle the error must agree it with its peers before the next
     /// collective call.
-    pub fn allocate_workspace(&self) -> Result<MpiFftWorkspace<Complex<R>, N, M, R>, MpiFftError> {
-        real_workspace::<R, N, M>(&self.core)
-    }
-
+    allocate_workspace,
     /// Runs the real-to-complex transform from `src` into `dst`.
     ///
     /// # Errors
@@ -950,24 +892,7 @@ where
     /// Returns the same variants as the complex plan's `forward_into`, with
     /// `dst` unspecified on every rank once a local stage or a transition
     /// fails. This call is collective.
-    pub fn forward_into(
-        &self,
-        src: &PencilArray<R, N, M>,
-        dst: &mut PencilArray<Complex<R>, N, M>,
-        ws: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
-        run: &MpiFftRunOptions,
-    ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-        execute_real(
-            &self.core,
-            RunDirection::Forward,
-            src,
-            dst,
-            ws,
-            *run,
-            UnifiedCore::r2c_forward::<R>,
-        )
-    }
-
+    forward_into,
     /// Runs the complex-to-real transform from the spectrum `src` into `dst`.
     ///
     /// After the transverse inverse stages, every extra batch's DC plane and,
@@ -983,24 +908,7 @@ where
     /// constrained bin is rejected, before `dst` is written; `src` is never
     /// modified and the workspace may have changed. Otherwise returns the same
     /// variants as [`MpiFftPlan::forward_into`]. This call is collective.
-    pub fn inverse_into(
-        &self,
-        src: &PencilArray<Complex<R>, N, M>,
-        dst: &mut PencilArray<R, N, M>,
-        ws: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
-        run: &MpiFftRunOptions,
-    ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-        execute_real(
-            &self.core,
-            RunDirection::Inverse,
-            src,
-            dst,
-            ws,
-            *run,
-            UnifiedCore::r2c_inverse::<R>,
-        )
-    }
-
+    inverse_into,
     /// Runs the real-to-complex transform of every source into the matching
     /// spectrum, sequentially, with one workspace.
     ///
@@ -1013,25 +921,7 @@ where
     /// rejecting member reports its index and leaves all arrays untouched. A
     /// member that panics is fail-stop and aborts the communicator. This call is
     /// collective.
-    pub fn forward_many_into(
-        &self,
-        sources: &[PencilArray<R, N, M>],
-        destinations: &mut [PencilArray<Complex<R>, N, M>],
-        workspace: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
-        run: &MpiFftRunOptions,
-    ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-        execute_real_many(
-            &self.core,
-            collections::FAMILY_R2C,
-            RunDirection::Forward,
-            sources,
-            destinations,
-            workspace,
-            run,
-            UnifiedCore::r2c_forward::<R>,
-        )
-    }
-
+    forward_many_into,
     /// Runs the complex-to-real transform of every spectrum into the matching
     /// real output, sequentially, with one workspace.
     ///
@@ -1043,30 +933,16 @@ where
     /// a member whose constrained bins are rejected, which is agreed on every
     /// rank before that member's real output is written. This call is
     /// collective.
-    pub fn inverse_many_into(
-        &self,
-        sources: &[PencilArray<Complex<R>, N, M>],
-        destinations: &mut [PencilArray<R, N, M>],
-        workspace: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
-        run: &MpiFftRunOptions,
-    ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-        execute_real_many(
-            &self.core,
-            collections::FAMILY_R2C,
-            RunDirection::Inverse,
-            sources,
-            destinations,
-            workspace,
-            run,
-            UnifiedCore::r2c_inverse::<R>,
-        )
-    }
+    inverse_many_into
 }
 
-impl<R: FftReal + TensorScalar, const N: usize, const M: usize> MpiFftPlan<Complex<R>, R, N, M>
-where
-    Complex<R>: Equivalence + TensorScalar,
-{
+impl_real_plan! {
+    Complex<R>,
+    R,
+    Orientation::C2r,
+    collections::FAMILY_C2R,
+    run_c2r,
+    run_r2c,
     /// Collectively builds a standalone distributed complex-to-real plan.
     ///
     /// `input` is the canonical complex input pencil. [`FftnOptions::axes`]
@@ -1150,15 +1026,7 @@ where
     /// for one half-spectrum extent), a rejected route or a failed local
     /// preparation. This call is collective: every rejection is agreed and
     /// returned on every rank.
-    pub fn irfftn(
-        input: Arc<Pencil<N, M>>,
-        extra: ExtraShape,
-        options: &FftnOptions,
-        layout: DistributedLayout,
-    ) -> Result<Self, MpiFftError> {
-        Self::irfftn_with_engine(input, extra, options, layout, Ok(CpuEngine::serial()))
-    }
-
+    irfftn,
     /// Collectively builds a standalone complex-to-real plan on the caller's
     /// own CPU engine.
     ///
@@ -1175,25 +1043,7 @@ where
     /// the `fftw` feature), and [`MpiFftError::Unsupported`] for a non-serial
     /// engine or an FFT provider this build cannot identify. This call is
     /// collective.
-    pub fn irfftn_with_engine(
-        input: Arc<Pencil<N, M>>,
-        extra: ExtraShape,
-        options: &FftnOptions,
-        layout: DistributedLayout,
-        engine: Result<CpuEngine, MpiFftError>,
-    ) -> Result<Self, MpiFftError> {
-        build_fft_core::<R, N, M>(
-            input,
-            extra,
-            options,
-            layout,
-            Some(Orientation::C2r),
-            engine,
-            warm_real::<R, N, M>,
-        )
-        .map(Self::from_core)
-    }
-
+    irfftn_with_engine,
     /// Allocates a zero-initialized workspace for this plan.
     ///
     /// The workspace holds the complex route layouts, the transpose buffers
@@ -1205,10 +1055,7 @@ where
     /// vector allocation. This call is noncollective, so the caller that does
     /// not handle the error must agree it with its peers before the next
     /// collective call.
-    pub fn allocate_workspace(&self) -> Result<MpiFftWorkspace<Complex<R>, N, M, R>, MpiFftError> {
-        real_workspace::<R, N, M>(&self.core)
-    }
-
+    allocate_workspace,
     /// Runs the complex-to-real transform from `src` into `dst`.
     ///
     /// After the transverse inverse stages, every extra batch's DC plane and,
@@ -1226,24 +1073,7 @@ where
     /// variants as the complex plan's `forward_into`, with `dst` unspecified
     /// on every rank once a local stage or a transition fails. This call is
     /// collective.
-    pub fn forward_into(
-        &self,
-        src: &PencilArray<Complex<R>, N, M>,
-        dst: &mut PencilArray<R, N, M>,
-        ws: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
-        run: &MpiFftRunOptions,
-    ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-        execute_real(
-            &self.core,
-            RunDirection::Forward,
-            src,
-            dst,
-            ws,
-            *run,
-            UnifiedCore::c2r_forward::<R>,
-        )
-    }
-
+    forward_into,
     /// Runs the real-to-complex transform from the real `src` into `dst`.
     ///
     /// # Errors
@@ -1251,24 +1081,7 @@ where
     /// Returns the same variants as [`MpiFftPlan::forward_into`] except
     /// [`MpiFftError::InvalidSpectrum`], with `dst` unspecified on every rank
     /// once a local stage or a transition fails. This call is collective.
-    pub fn inverse_into(
-        &self,
-        src: &PencilArray<R, N, M>,
-        dst: &mut PencilArray<Complex<R>, N, M>,
-        ws: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
-        run: &MpiFftRunOptions,
-    ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-        execute_real(
-            &self.core,
-            RunDirection::Inverse,
-            src,
-            dst,
-            ws,
-            *run,
-            UnifiedCore::c2r_inverse::<R>,
-        )
-    }
-
+    inverse_into,
     /// Runs the complex-to-real transform of every spectrum into the matching
     /// real output, sequentially, with one workspace.
     ///
@@ -1279,25 +1092,7 @@ where
     /// [`MpiFftError::InvalidSpectrum`] through [`CollectionError::Member`] for a
     /// member whose constrained bins are rejected, which is agreed on every rank
     /// before that member's real output is written. This call is collective.
-    pub fn forward_many_into(
-        &self,
-        sources: &[PencilArray<Complex<R>, N, M>],
-        destinations: &mut [PencilArray<R, N, M>],
-        workspace: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
-        run: &MpiFftRunOptions,
-    ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-        execute_real_many(
-            &self.core,
-            collections::FAMILY_C2R,
-            RunDirection::Forward,
-            sources,
-            destinations,
-            workspace,
-            run,
-            UnifiedCore::c2r_forward::<R>,
-        )
-    }
-
+    forward_many_into,
     /// Runs the real-to-complex transform of every source into the matching
     /// spectrum, sequentially, with one workspace.
     ///
@@ -1306,22 +1101,5 @@ where
     /// Returns the [`CollectionError`] variants of
     /// [`MpiFftPlan::forward_many_into`], with this plan's own [`MpiFftError`]
     /// carried through [`CollectionError::Member`]. This call is collective.
-    pub fn inverse_many_into(
-        &self,
-        sources: &[PencilArray<R, N, M>],
-        destinations: &mut [PencilArray<Complex<R>, N, M>],
-        workspace: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
-        run: &MpiFftRunOptions,
-    ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-        execute_real_many(
-            &self.core,
-            collections::FAMILY_C2R,
-            RunDirection::Inverse,
-            sources,
-            destinations,
-            workspace,
-            run,
-            UnifiedCore::c2r_inverse::<R>,
-        )
-    }
+    inverse_many_into
 }

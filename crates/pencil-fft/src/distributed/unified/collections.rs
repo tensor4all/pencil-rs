@@ -1,31 +1,26 @@
 //! Sequential collections over the unified plan.
 //!
-//! One collection call walks the same checked single call once per member with
-//! one shared workspace. The collection helpers supply the agreement and
-//! the indexed result: [`begin`] agrees the header, the plan descriptor and the
-//! run options, [`member_result`] agrees one member's preflight, and
-//! [`execute_member`] keeps the single call's own agreement and turns an
-//! arbitrary member panic into MPI fail-stop.
-//!
-//! A collection word above every single-call word keeps a mixed single and
-//! collection call from agreeing: such a mix fails the five-word header on every
-//! rank. Every member is preflighted on every rank before the first write, so a
-//! rejecting member reports its index and leaves all arrays untouched. A member
-//! failure after execution starts reports the same index, keeps the earlier
-//! members' results, and leaves poisoned carriers poisoned.
+//! All ranks first agree the five-word header (`[header, !header]` MAX
+//! all-reduce), counts, complete plan descriptor, and run options, then
+//! preflight every member on every rank before any execution. Preflight errors
+//! change neither arrays nor workspace; execution errors carry the zero-based
+//! member index, keep earlier outputs, and leave poisoned carriers poisoned.
+//! Arbitrary member panics unwind owned guards and abort the MPI communicator.
 
 use std::sync::Arc;
 use std::time::Instant;
 
+use mpi::topology::Communicator;
+
 use super::{MpiFftError, MpiFftRunOptions, MpiFftRunReport, RunDirection, UnifiedCore};
 #[cfg(test)]
 use crate::Complex;
-use crate::distributed::collections::{CollectionError, begin, execute_member, member_result};
+use crate::distributed::{
+    DESCRIPTOR_SCHEMA, FftError, INVALID_WORD, TransformTiming, agree_execution_descriptor_ref,
+    agree_words, collective_valid,
+};
 #[cfg(test)]
 use crate::distributed::{DistributedLayout, FftnOptions, MpiFftPlan};
-use crate::distributed::{StageTiming, TransformTiming};
-#[cfg(test)]
-use mpi::topology::Communicator;
 #[cfg(test)]
 use pencil_array::{ExtraShape, MpiTopology, Pencil};
 
@@ -33,53 +28,70 @@ pub(super) const FAMILY_SAME_TYPE: u64 = 1;
 pub(super) const FAMILY_R2C: u64 = 2;
 pub(super) const FAMILY_C2R: u64 = 3;
 
-/// Agrees the collection header, descriptor, and run options, then rejects any
-/// run option the collection cannot honour before the first member preflight.
-fn begin_collection<const N: usize, const M: usize>(
-    core: &Arc<UnifiedCore<N, M>>,
-    operation: u32,
-    family: u64,
-    sources: usize,
-    destinations: usize,
-    run: MpiFftRunOptions,
-    in_place: bool,
-) -> Result<(), CollectionError<MpiFftError>> {
-    begin::<MpiFftError, N, M>(
-        core.input_pencil().topology().communicator(),
-        run.operation_word(operation),
-        family,
-        sources,
-        destinations,
-        &core.descriptor,
-    )?;
-    run.validate(in_place, core.layout.transpose_method)
-        .map_err(|error| CollectionError::Member { index: 0, error })
+/// Collection agreement, validation, or indexed execution failure.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CollectionError<E> {
+    /// Ranks disagree on operation, family, counts, or complete plan descriptor.
+    #[error("collection headers or plan descriptors differ across ranks")]
+    HeaderMismatch,
+    /// A non-mismatch descriptor agreement error (retained for compatibility;
+    /// execution descriptor agreement is allocation-free and reports
+    /// [`Self::HeaderMismatch`] on disagreement).
+    #[error("collection descriptor agreement failed: {error}")]
+    Descriptor {
+        /// The existing descriptor agreement error.
+        #[source]
+        error: FftError,
+    },
+    /// Empty collections are not executable.
+    #[error("empty FFT collection")]
+    Empty,
+    /// Source and destination counts differ.
+    #[error("collection counts differ: {sources} sources, {destinations} destinations")]
+    CountMismatch {
+        /// Number of sources.
+        sources: usize,
+        /// Number of destinations.
+        destinations: usize,
+    },
+    /// This rank rejected or failed the indexed member.
+    #[error("collection member {index}: {error}")]
+    Member {
+        /// Zero-based member index.
+        index: usize,
+        /// Existing single-array error, unchanged.
+        #[source]
+        error: E,
+    },
+    /// Another rank rejected the indexed member before execution began.
+    #[error("collection member {index} failed preflight on a peer")]
+    PeerPreflight {
+        /// Zero-based member index.
+        index: usize,
+    },
+    /// Another rank failed while executing this member.
+    #[error("collection member {index} failed execution on a peer")]
+    PeerExecution {
+        /// Zero-based member index.
+        index: usize,
+    },
 }
 
-fn accumulate<const N: usize>(report: &mut MpiFftRunReport<N>, member: MpiFftRunReport<N>) {
-    let (Some(total), Some(member)) = (report.timing.as_mut(), member.timing) else {
-        return;
-    };
-    total.stages.set_active_len(member.stages.len());
-    for (slot, next) in total.stages.iter_mut().zip(member.stages.iter()) {
-        add_slot(slot, next);
+fn member_result<E, T>(
+    comm: &mpi::topology::CartesianCommunicator,
+    index: usize,
+    result: Result<T, E>,
+    preflight: bool,
+) -> Result<T, CollectionError<E>> {
+    if collective_valid(comm, result.is_ok()) {
+        return result.map_err(|error| CollectionError::Member { index, error });
     }
-}
-
-fn add_slot(slot: &mut StageTiming, next: &StageTiming) {
-    slot.fft += next.fft;
-    slot.transpose += next.transpose;
-    slot.fft_calls += next.fft_calls;
-    slot.transition_calls += next.transition_calls;
-    let communication = &mut slot.communication;
-    communication.pack += next.communication.pack;
-    communication.post_receive += next.communication.post_receive;
-    communication.receive_wait += next.communication.receive_wait;
-    communication.collective_wait += next.communication.collective_wait;
-    communication.unpack += next.communication.unpack;
-    communication.send_wait += next.communication.send_wait;
-    communication.total += next.communication.total;
-    slot.total += next.total;
+    Err(match result {
+        Err(error) => CollectionError::Member { index, error },
+        Ok(_) if preflight => CollectionError::PeerPreflight { index },
+        Ok(_) => CollectionError::PeerExecution { index },
+    })
 }
 
 pub(super) fn run_members<S, const N: usize, const M: usize>(
@@ -96,15 +108,32 @@ pub(super) fn run_members<S, const N: usize, const M: usize>(
 ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
     let communicator = core.input_pencil().topology().communicator();
     let start = run.timing.then(Instant::now);
-    begin_collection(
-        core,
-        direction.collection_operation(in_place),
-        family,
-        sources_len,
-        destinations_len,
-        run,
-        in_place,
-    )?;
+    let operation = run.operation_word(direction.collection_operation(in_place));
+    if !agree_words(
+        communicator,
+        &[
+            DESCRIPTOR_SCHEMA,
+            operation,
+            u64::try_from(sources_len).unwrap_or(INVALID_WORD),
+            u64::try_from(destinations_len).unwrap_or(INVALID_WORD),
+            family,
+        ],
+    ) {
+        return Err(CollectionError::HeaderMismatch);
+    }
+    if sources_len != destinations_len {
+        return Err(CollectionError::CountMismatch {
+            sources: sources_len,
+            destinations: destinations_len,
+        });
+    }
+    if sources_len == 0 {
+        return Err(CollectionError::Empty);
+    }
+    agree_execution_descriptor_ref::<N, M>(communicator, operation, &core.descriptor)
+        .map_err(|_| CollectionError::HeaderMismatch)?;
+    run.validate(in_place, core.layout.transpose_method)
+        .map_err(|error| CollectionError::Member { index: 0, error })?;
     for index in 0..sources_len {
         member_result(communicator, index, preflight(index, state), true)?;
     }
@@ -116,8 +145,41 @@ pub(super) fn run_members<S, const N: usize, const M: usize>(
         if in_place {
             arm_member_failure(index);
         }
-        let member = execute_member(communicator, index, || execute(index, state))?;
-        accumulate(&mut report, member);
+        // Single execution retains its own result agreement; an arbitrary panic
+        // unwinds owned guards and aborts via a single stack-buffered write (#253).
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute(index, state)
+        })) {
+            Ok(result) => result,
+            Err(_) => {
+                use std::io::Write;
+                let mut line = [0u8; 64];
+                let mut cursor = std::io::Cursor::new(&mut line[..]);
+                let _ = writeln!(cursor, "COLLECTION_MEMBER_PANIC_ABORT index={index}");
+                let len = cursor.position() as usize;
+                let _ = std::io::stderr().write_all(&line[..len]);
+                communicator.abort(86)
+            }
+        };
+        let member = member_result(communicator, index, result, false)?;
+        if let (Some(total), Some(member)) = (report.timing.as_mut(), member.timing) {
+            total.stages.set_active_len(member.stages.len());
+            for (slot, next) in total.stages.iter_mut().zip(member.stages.iter()) {
+                slot.fft += next.fft;
+                slot.transpose += next.transpose;
+                slot.fft_calls += next.fft_calls;
+                slot.transition_calls += next.transition_calls;
+                let comm = &mut slot.communication;
+                comm.pack += next.communication.pack;
+                comm.post_receive += next.communication.post_receive;
+                comm.receive_wait += next.communication.receive_wait;
+                comm.collective_wait += next.communication.collective_wait;
+                comm.unpack += next.communication.unpack;
+                comm.send_wait += next.communication.send_wait;
+                comm.total += next.communication.total;
+                slot.total += next.total;
+            }
+        }
     }
     if let (Some(start), Some(timing)) = (start, report.timing.as_mut()) {
         timing.total = start.elapsed();
@@ -128,11 +190,10 @@ pub(super) fn run_members<S, const N: usize, const M: usize>(
 #[cfg(test)]
 std::thread_local! {
     static FAIL_MEMBER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static PANIC_MEMBER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Makes the local stage of one member fail on this rank. The hook arms the
-/// existing stage-failure flag just before that member runs, so the member fails
-/// inside its own single call while its peers keep the agreed outcome.
+/// Makes the local stage of one member fail on this rank.
 #[cfg(test)]
 pub(super) fn inject_member_failure(index: usize) {
     FAIL_MEMBER.with(|slot| slot.set(Some(index)));
@@ -145,6 +206,13 @@ fn arm_member_failure(index: usize) {
             slot.set(None);
             super::inject_stage_failure();
         }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn consume_in_place_panic() {
+    PANIC_MEMBER.with(|slot| {
+        assert!(!slot.replace(false), "COLLECTION_RANK_ASYMMETRIC_PANIC");
     });
 }
 
@@ -172,7 +240,7 @@ fn panic_regression() {
         .map(|_| plan.allocate_in_place().unwrap())
         .collect::<Vec<_>>();
     let mut workspace = plan.allocate_in_place_workspace().unwrap();
-    crate::distributed::collections::arm_in_place_panic(communicator.rank() == 0);
+    PANIC_MEMBER.with(|slot| slot.set(communicator.rank() == 0));
     let _ = plan.forward_many_in_place(&mut arrays, &mut workspace, &MpiFftRunOptions::default());
     panic!("collection unexpectedly survived member panic");
 }
