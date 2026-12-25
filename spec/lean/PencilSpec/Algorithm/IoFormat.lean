@@ -204,25 +204,27 @@ theorem packView_exists (p : PhysicalDecodePlan N) (src : ℕ → α)
   simp only [List.length_flatMap, (codec _).1, List.map_const', List.length_range,
     List.sum_replicate_nat]
 
+private theorem logical_bounds (p : PhysicalDecodePlan N) {x : Fin N → ℕ} {e : List ℕ}
+    (hx : ∀ i, x i < p.spatial i) (he : ValidExtra p.extra e) :
+    ValidExtra p.logical (List.ofFn x ++ e) := by
+  rw [PhysicalDecodePlan.logical, logicalDims_eq]; exact bounds_append (spatial_bounds hx) he
+
 theorem packView_at_logical_coord (p : PhysicalDecodePlan N) (src : ℕ → α)
     {len : ℕ} {bytes : Bytes} (codec : CodecValid width encode decode) (hc : 0 < cap)
     (packed : packView p encode src len width cap = some bytes)
     {x : Fin N → ℕ} {e : List ℕ} (hx : ∀ i, x i < p.spatial i) (he : ValidExtra p.extra e)
     {b : ℕ} (hb : b < width) :
     bytes[width * colMajorOffset p.logical (List.ofFn x ++ e) + b]? = (encode (src (p.slot x e)))[b]? := by
-  have valid : ValidExtra p.logical (List.ofFn x ++ e) := by
-    rw [PhysicalDecodePlan.logical, logicalDims_eq]; exact bounds_append (spatial_bounds hx) he
-  have idx := colMajorOffset_lt_prod _ _ valid
+  have valid := logical_bounds p hx he
   rw [packView, canonical_count p hc] at packed
-  split at packed
-  · simp only [Option.bind_eq_bind, Option.bind] at packed
-    split at packed
-    · contradiction
-    cases packed
-    rw [List.range_eq_range', packed_byte _ (fun _ => (codec _).1) _ _ _ _ idx hb, zero_add,
-      setIndicesColMajor_eq_colMajorDecode, colMajorDecode_offset _ _ valid, reorder_coord]
-    rfl
-  · contradiction
+  split at packed <;> try contradiction
+  simp only [Option.bind_eq_bind, Option.bind] at packed
+  split at packed; · contradiction
+  cases packed
+  rw [List.range_eq_range', packed_byte _ (fun _ => (codec _).1) _ _ _ _
+    (colMajorOffset_lt_prod _ _ valid) hb, zero_add, setIndicesColMajor_eq_colMajorDecode,
+    colMajorDecode_offset _ _ valid, reorder_coord]
+  rfl
 
 def PhysicalDecodePlan.decodeAt (p : PhysicalDecodePlan N) (decode : Bytes → α)
     (bytes : Bytes) (width flat : ℕ) : α :=
@@ -238,18 +240,15 @@ private theorem decodeFrom (p : PhysicalDecodePlan N) (codec : CodecValid width 
     (he : ValidExtra p.extra e) {v : α}
     (placed : ∀ b < width, bytes[width * colMajorOffset p.logical (List.ofFn x ++ e) + b]? =
       (encode v)[b]?) : p.decodeAt decode bytes width (p.slot x e) = v := by
-  have coords := physical_bounds p hx he
   have unpermute : (x ∘ p.perm) ∘ p.perm.symm = x := by funext i; simp
   have slice : (bytes.drop (width * colMajorOffset p.logical (List.ofFn x ++ e))).take width =
-      encode v := by
-    apply List.ext_getElem?
-    intro b
+      encode v := List.ext_getElem? fun b => by
     rw [List.getElem?_take, List.getElem?_drop]
     split
-    · exact placed _ (by assumption)
+    · exact placed _ ‹_›
     · exact (List.getElem?_eq_none (by rw [(codec v).1]; omega)).symm
   simp only [PhysicalDecodePlan.decodeAt, PhysicalDecodePlan.slot,
-    setIndicesColMajor_eq_colMajorDecode, colMajorDecode_offset _ _ coords,
+    setIndicesColMajor_eq_colMajorDecode, colMajorDecode_offset _ _ (physical_bounds p hx he),
     reorder_coord, unpermute, slice, (codec v).2]
 
 private theorem decode_at_slot (p : PhysicalDecodePlan N) (decode : Bytes → α)
@@ -276,12 +275,8 @@ theorem decodeInto_inverts_packView (writer reader : PhysicalDecodePlan N)
   have hr : ∀ i, x i < reader.spatial i := shape ▸ hx
   have er : ValidExtra reader.extra e := extra ▸ he
   rw [decode_at_slot _ _ _ _ hr er]
-  apply congrArg some
-  apply decodeFrom reader codec hr er
-  intro b hb
-  have logical : reader.logical = writer.logical := by
-    simp only [PhysicalDecodePlan.logical, shape, extra]
-  rw [logical]
+  refine congrArg some (decodeFrom reader codec hr er fun b hb => ?_)
+  rw [show reader.logical = writer.logical by simp [PhysicalDecodePlan.logical, shape, extra]]
   exact packView_at_logical_coord writer src codec hc packed hx he hb
 
 def PhysicalDecodePlan.combined (p : PhysicalDecodePlan N) (count : ℕ) :=
@@ -294,8 +289,7 @@ def PhysicalDecodePlan.decodeIntoMembers (p : PhysicalDecodePlan N) (decode : By
 private theorem member_slot (p : PhysicalDecodePlan N) {x : Fin N → ℕ} {e : List ℕ}
     (hx : ∀ j, x j < p.spatial j) (he : ValidExtra p.extra e) (i : Fin count) :
     (p.combined count).slot x (e ++ [i.val]) = i.val * p.logical.prod + p.slot x e := by
-  have h := offset_append (physical_bounds p hx he) [count] [i.val]
-  rw [p.same_count] at h
+  have h := p.same_count ▸ offset_append (physical_bounds p hx he) [count] [i.val]
   simp only [PhysicalDecodePlan.slot, PhysicalDecodePlan.physical, PhysicalDecodePlan.combined,
     List.append_assoc, colMajorOffset, mul_zero, add_zero] at h ⊢
   rw [h, Nat.add_comm, Nat.mul_comm]
@@ -318,27 +312,22 @@ theorem decodeIntoMembers_inverts_collectionPack [NeZero count]
     (he : ValidExtra (writers 0).extra e) :
     (readers 0).decodeIntoMembers decode bytes width perMember i ((readers i).slot x e) =
       members i.val ((writers i).slot x e) := by
+  subst len
   have hr : ∀ j, x j < (readers 0).spatial j := shape ▸ hx
   have er : ValidExtra (readers 0).extra e := extra ▸ he
-  have combined := bounds_append he (show ValidExtra [count] [i.val] from .cons i.isLt .nil)
-  subst len
+  have hi : ValidExtra [count] [i.val] := .cons i.isLt .nil
   have h := decodeInto_inverts_packView ((writers 0).combined count) ((readers 0).combined count)
-    shape (by simp [PhysicalDecodePlan.combined, extra]) codec hc packed hx combined
-  have re : ValidExtra ((readers 0).combined count).extra (e ++ [i.val]) :=
-    bounds_append er (.cons i.isLt .nil)
-  rw [decode_at_slot ((readers 0).combined count) _ _ _ hr re,
-    member_slot _ hr er, member_slot _ hx he] at h
+    shape (by simp [PhysicalDecodePlan.combined, extra]) codec hc packed hx (bounds_append he hi)
   have eq : (readers 0).logical.prod = perMember := by
-    simp only [size, PhysicalDecodePlan.logical, shape, extra]
-  have bound : (writers 0).slot x e < perMember := by
-    rw [size, ← (writers 0).same_count]
-    exact colMajorOffset_lt_prod _ _ (physical_bounds _ hx he)
-  have pos := Nat.zero_lt_of_lt bound
-  rw [eq, ← size, collectionPack, Nat.add_comm (i.val * perMember) ((writers 0).slot x e),
-    Nat.add_mul_div_right _ _ pos, Nat.div_eq_of_lt bound, Nat.zero_add,
-    Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt bound] at h
-  rw [sameW i, sameR i]
-  exact Option.some.inj h
+    simp [size, PhysicalDecodePlan.logical, shape, extra]
+  have bound : (writers 0).slot x e < perMember :=
+    size ▸ (writers 0).same_count ▸ colMajorOffset_lt_prod _ _ (physical_bounds _ hx he)
+  rw [decode_at_slot ((readers 0).combined count) _ _ _ hr (bounds_append er hi),
+    member_slot _ hr er, member_slot _ hx he, eq, ← size, collectionPack,
+    Nat.add_comm (i.val * perMember) ((writers 0).slot x e),
+    Nat.add_mul_div_right _ _ (Nat.zero_lt_of_lt bound),
+    Nat.div_eq_of_lt bound, Nat.zero_add, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt bound] at h
+  rw [sameW i, sameR i]; exact Option.some.inj h
 
 /-! ## Byte-axis placement and logical round-trip -/
 
@@ -555,15 +544,10 @@ theorem mpiIo_roundTrip_refines_spec (PW : PencilDist N Mw) (PR : PencilDist N M
   have hx : ∀ a, x a < p.spatial a := fun a => (relative_spec PR permR hr a).1
   apply decodeFrom p codec hx he
   intro b hb
-  have valid : ValidExtra p.logical (List.ofFn x ++ e) := by
-    rw [PhysicalDecodePlan.logical, logicalDims_eq]; exact bounds_append (spatial_bounds hx) he
-  have idx := colMajorOffset_lt_prod _ _ valid
+  have idx := colMajorOffset_lt_prod _ _ (logical_bounds p hx he)
   have bound : width * colMajorOffset p.logical (List.ofFn x ++ e) + b < width * p.logical.prod := by
-    have h := Nat.mul_le_mul_left width idx
-    rw [Nat.mul_succ] at h; omega
-  rw [stage, List.getElem?_ofFn, dite_eq_left bound]
-  have placed := fileOffset_at PR permR extra hr he hb
-  rw [show fileOffset PR permR extra r width _ = _ from placed, ← shape]
+    have h := Nat.mul_le_mul_left width idx; rw [Nat.mul_succ] at h; omega
+  rw [stage, List.getElem?_ofFn, dite_eq_left bound, fileOffset_at PR permR extra hr he hb, ← shape]
   exact wireByte_at PW permW extra src codec hw he hb
 
 /-! ## Rank and scalar metadata -/
@@ -624,13 +608,10 @@ def scalarStatusImpl (fmt : Format) (code width : ℕ) : ScalarStatus :=
 
 theorem scalarStatus_refines_spec (fmt : Format) (code width : ℕ) :
     scalarStatusImpl fmt code width = PublicScalarCodes fmt code width := by
-  -- Codes 0 through 12 exhaust the two tables. The remaining case is ≥ 13.
-  iterate 13
-    cases code
-    swap
-    rename_i code
-  · rfl
-  all_goals simp [scalarStatusImpl, PublicScalarCodes, supported, retired, List.lookup_cons, eq_comm]
+  match code with
+  | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 =>
+    simp [scalarStatusImpl, PublicScalarCodes, supported, retired, List.lookup_cons, eq_comm]
+  | _ + 13 => rfl
 
 def catalogScalarOutcome (kind : CatalogKind) (code width : ℕ) (namedRecordValid : Bool) :
     CatalogScalarOutcome :=

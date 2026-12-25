@@ -503,6 +503,36 @@ theorem strip_unique (hw : 0 < width) (z extent : ℕ) (hz : z < extent) :
   rw [← e, Nat.mul_comm tile, Nat.mul_add_div hw, Nat.div_eq_of_lt hl,
     Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt hl, Nat.add_zero]
 
+private lemma walk3d_offsets {L : Layout 3} {r : Region 3} (h : Preflight L r)
+    {x y z : ℕ} (hx : x < r.ext 0) (hy : y < r.ext 1) (hz : z < r.ext 2) :
+    let p := z * r.ext 1 + y
+    let st := L.off r.lo + x * L.stride 0 + y * L.stride 1 + z * L.stride 2
+    let sl := p * r.ext 0 + x
+    p < (regionWalk L r).outerLen ∧ sl < r.size ∧
+      ((regionWalk L r).cursorAt p).offset + x * L.stride 0 = st ∧
+      payloadCopy (regionWalk L r) true p x = (st, sl) ∧
+      payloadCopy (regionWalk L r) false p x = (sl, st) := by
+  intro p st sl
+  have hp : p < (regionWalk L r).outerLen := by
+    rw [Walk.outerLen, Fin.prod_univ_two]
+    change z * r.ext 1 + y < r.ext 1 * r.ext 2
+    have := Nat.mul_le_mul_right (r.ext 1) (Nat.succ_le_of_lt hz)
+    rw [Nat.succ_mul] at this; rw [Nat.mul_comm (r.ext 1)]; omega
+  have coord := (regionWalk L r).cursorAt_counter p hp
+  have cy : ((regionWalk L r).cursorAt p).counter 0 = y := by
+    rw [coord]; change (z * r.ext 1 + y) % r.ext 1 = y
+    rw [Nat.mul_comm z, Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt hy]
+  have cz : ((regionWalk L r).cursorAt p).counter 1 = z := by
+    rw [coord]; change ((z * r.ext 1 + y) / r.ext 1) % r.ext 2 = z
+    rw [Nat.mul_comm z, Nat.mul_add_div (h.ext_pos 1), Nat.div_eq_of_lt hy,
+      Nat.add_zero, Nat.mod_eq_of_lt hz]
+  have hoff : ((regionWalk L r).cursorAt p).offset + x * L.stride 0 = st := by
+    rw [((regionWalk L r).cursorAt_spec p hp).2.2, Fin.sum_univ_two, cy, cz]
+    change L.off r.lo + (y * L.stride 1 + z * L.stride 2) + x * L.stride 0 = st; omega
+  refine ⟨hp, slot_lt L p x hp hx, hoff, ?_, ?_⟩ <;>
+    simp only [payloadCopy, runIndex_eq, payloadStart_eq, Bool.false_eq_true, ↓reduceIte] <;>
+    rw [show (regionWalk L r).runStride = L.stride 0 from rfl, hoff] <;> rfl
+
 /-- A tile visits run `z * extent[1] + y`. Its computed storage index and
 payload index are exactly those of the original walk in both directions. -/
 theorem strip_offsets (h : Preflight L r) (unit : L.stride 2 = 1)
@@ -515,30 +545,11 @@ theorem strip_offsets (h : Preflight L r) (unit : L.stride 2 = 1)
     slot < r.size ∧ payloadCopy (regionWalk L r) true p x = (storage, slot) ∧
       payloadCopy (regionWalk L r) false p x = (slot, storage) := by
   intro z p slot storage
-  have hz : z < r.ext 2 := by
-    have := (lt_min_iff.mp clip).2
-    unfold z; omega
-  have hp : p < (regionWalk L r).outerLen := by
-    rw [Walk.outerLen, Fin.prod_univ_two]
-    change z * r.ext 1 + y < r.ext 1 * r.ext 2
-    rw [Nat.mul_comm (r.ext 1)]
-    exact lt_of_lt_of_le (Nat.add_lt_add_left hy _) (by
-      rw [← Nat.succ_mul]; exact Nat.mul_le_mul_right _ hz)
-  have coord := (regionWalk L r).cursorAt_counter p hp
-  have cy : ((regionWalk L r).cursorAt p).counter 0 = y := by
-    rw [coord]; change (z * r.ext 1 + y) % r.ext 1 = y
-    rw [Nat.mul_comm z, Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt hy]
-  have cz : ((regionWalk L r).cursorAt p).counter 1 = z := by
-    rw [coord]; change ((z * r.ext 1 + y) / r.ext 1) % r.ext 2 = z
-    rw [Nat.mul_comm z, Nat.mul_add_div (h.ext_pos 1), Nat.div_eq_of_lt hy,
-      Nat.add_zero, Nat.mod_eq_of_lt hz]
-  have off : ((regionWalk L r).cursorAt p).offset + x * L.stride 0 = storage := by
-    rw [((regionWalk L r).cursorAt_spec p hp).2.2, Fin.sum_univ_two, cy, cz]
-    change L.off r.lo + (y * L.stride 1 + z * L.stride 2) + x * L.stride 0 = storage
+  have hz : z < r.ext 2 := by have := (lt_min_iff.mp clip).2; unfold z; omega
+  obtain ⟨-, hsl, -, hp1, hp2⟩ := walk3d_offsets h hx hy hz
+  have hst : L.off r.lo + x * L.stride 0 + y * L.stride 1 + z * L.stride 2 = storage := by
     rw [unit, Nat.mul_one]; unfold storage; omega
-  refine ⟨slot_lt L p x hp hx, ?_, ?_⟩ <;>
-    simp only [payloadCopy, runIndex_eq, payloadStart_eq, ↓reduceIte] <;>
-    rw [show (regionWalk L r).runStride = L.stride 0 from rfl, off] <;> rfl
+  exact ⟨hsl, hst ▸ hp1, hst ▸ hp2⟩
 
 /-- Inverse of the flattened `(z,y,x)` index. Together with `strip_unique`
 this supplies the unique tile visit for every slot. -/
@@ -716,42 +727,14 @@ theorem oblivious_payload_3d_stride1_offsets {L : Layout 3} {r : Region 3}
     payloadCopy (regionWalk L r) true p x = (srcPack, dstPack) ∧
     payloadCopy (regionWalk L r) false p x = (srcUnpack, dstUnpack) := by
   intro p plane pBase sBase srcPack dstPack srcUnpack dstUnpack
-  have hp : p < (regionWalk L r).outerLen := by
-    rw [Walk.outerLen, Fin.prod_univ_two]
-    change z * r.ext 1 + y < r.ext 1 * r.ext 2
-    rw [Nat.mul_comm (r.ext 1)]
-    exact lt_of_lt_of_le (Nat.add_lt_add_left hy _) (by
-      rw [← Nat.succ_mul]; exact Nat.mul_le_mul_right _ hz)
-  have coord := (regionWalk L r).cursorAt_counter p hp
-  have cy : ((regionWalk L r).cursorAt p).counter 0 = y := by
-    rw [coord]; change (z * r.ext 1 + y) % r.ext 1 = y
-    rw [Nat.mul_comm z, Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt hy]
-  have cz : ((regionWalk L r).cursorAt p).counter 1 = z := by
-    rw [coord]; change ((z * r.ext 1 + y) / r.ext 1) % r.ext 2 = z
-    rw [Nat.mul_comm z, Nat.mul_add_div (h.ext_pos 1), Nat.div_eq_of_lt hy,
-      Nat.add_zero, Nat.mod_eq_of_lt hz]
-  have hoff : ((regionWalk L r).cursorAt p).offset + x * L.stride 0 = srcPack := by
-    rw [((regionWalk L r).cursorAt_spec p hp).2.2, Fin.sum_univ_two, cy, cz]
-    change L.off r.lo + (y * L.stride 1 + z * L.stride 2) + x * L.stride 0 = srcPack
-    rw [unit, Nat.mul_one]
-    unfold srcPack sBase
-    omega
-  have hslot : p * r.ext 0 + x = dstPack := by
-    unfold dstPack pBase plane p
-    rw [Nat.add_mul, Nat.mul_comm (z * r.ext 1), Nat.mul_left_comm]
-  have hsrcUnpack : srcUnpack = dstPack := by
-    unfold srcUnpack dstPack; omega
-  have hdstUnpack : dstUnpack = srcPack := by
-    unfold dstUnpack srcPack; omega
-  constructor
-  · simp only [payloadCopy, runIndex_eq, payloadStart_eq, ↓reduceIte]
-    rw [show (regionWalk L r).runStride = L.stride 0 from rfl, hoff]
-    change (srcPack, p * r.ext 0 + x) = (srcPack, dstPack)
-    rw [hslot]
-  · simp only [payloadCopy, runIndex_eq, payloadStart_eq, Bool.false_eq_true, ↓reduceIte]
-    rw [show (regionWalk L r).runStride = L.stride 0 from rfl, hoff]
-    change (p * r.ext 0 + x, srcPack) = (srcUnpack, dstUnpack)
-    rw [hslot, hsrcUnpack, hdstUnpack]
+  obtain ⟨-, -, -, hp1, hp2⟩ := walk3d_offsets h hx hy hz
+  have hst : L.off r.lo + x * L.stride 0 + y * L.stride 1 + z * L.stride 2 = srcPack := by
+    rw [unit, Nat.mul_one]; unfold srcPack sBase; omega
+  have hsl : p * r.ext 0 + x = dstPack := by
+    unfold dstPack pBase plane p; rw [Nat.add_mul, Nat.mul_comm (z * r.ext 1), Nat.mul_left_comm]
+  refine ⟨by simpa only [p, hst, hsl] using hp1, ?_⟩
+  dsimp only [p] at hsl ⊢
+  rw [hp2, hst, hsl]; ext <;> dsimp [srcUnpack, dstPack, dstUnpack, srcPack] <;> omega
 
 /-- 3D payload `copy_2d_oblivious_copy` with `stride[2] = 1` matches `payloadCopy`. -/
 theorem oblivious_payload_3d_stride2_offsets {L : Layout 3} {r : Region 3}
@@ -768,20 +751,15 @@ theorem oblivious_payload_3d_stride2_offsets {L : Layout 3} {r : Region 3}
     payloadCopy (regionWalk L r) true p x = (srcPack, dstPack) ∧
     payloadCopy (regionWalk L r) false p x = (srcUnpack, dstUnpack) := by
   intro p plane pBase sBase srcPack dstPack srcUnpack dstUnpack
-  have hstrip := strip_offsets (width := 1) h unit z 0 y x
-    (by simp; omega) hy hx
-  simp only [Nat.mul_one, Nat.add_zero] at hstrip
-  have hst : L.off r.lo + y * L.stride 1 + x * L.stride 0 + z = srcPack := by
-    unfold srcPack sBase; omega
-  have hpl : (z * r.ext 1 + y) * r.ext 0 + x = dstPack := by
-    unfold dstPack pBase plane
-    rw [Nat.add_mul, Nat.mul_comm (z * r.ext 1), Nat.mul_left_comm]
-    omega
-  have hsu : srcUnpack = dstPack := by unfold srcUnpack dstPack; omega
-  have hdu : dstUnpack = srcPack := by unfold dstUnpack srcPack; omega
-  refine ⟨?_, ?_⟩
-  · simpa only [p, hst, hpl] using hstrip.2.1
-  · simpa only [p, hst, hpl, hsu, hdu] using hstrip.2.2
+  obtain ⟨-, -, -, hp1, hp2⟩ := walk3d_offsets h hx hy hz
+  have hst : L.off r.lo + x * L.stride 0 + y * L.stride 1 + z * L.stride 2 = srcPack := by
+    rw [unit, Nat.mul_one]; unfold srcPack sBase; omega
+  have hsl : p * r.ext 0 + x = dstPack := by
+    unfold dstPack pBase plane p
+    rw [Nat.add_mul, Nat.mul_comm (z * r.ext 1), Nat.mul_left_comm]; omega
+  refine ⟨by simpa only [p, hst, hsl] using hp1, ?_⟩
+  dsimp only [p] at hsl ⊢
+  rw [hp2, hst, hsl]; ext <;> dsimp [srcUnpack, dstPack, dstUnpack, srcPack] <;> omega
 
 /-- 2D payload `copy_2d_oblivious_copy` with `stride[1] = 1` matches `payloadCopy`. -/
 theorem oblivious_payload_2d_stride1_offsets {L : Layout 2} {r : Region 2}
@@ -794,26 +772,17 @@ theorem oblivious_payload_2d_stride1_offsets {L : Layout 2} {r : Region 2}
     payloadCopy (regionWalk L r) true y x = (srcPack, dstPack) ∧
     payloadCopy (regionWalk L r) false y x = (srcUnpack, dstUnpack) := by
   intro srcPack dstPack srcUnpack dstUnpack
-  have hp : y < (regionWalk L r).outerLen := by
-    rw [Walk.outerLen, Fin.prod_univ_one]
-    exact hy
-  have coord := (regionWalk L r).cursorAt_counter y hp
+  have hp : y < (regionWalk L r).outerLen := by rwa [Walk.outerLen, Fin.prod_univ_one]
   have cy : ((regionWalk L r).cursorAt y).counter 0 = y := by
-    rw [coord]; change y % r.ext 1 = y; exact Nat.mod_eq_of_lt hy
+    rw [(regionWalk L r).cursorAt_counter y hp]; exact Nat.mod_eq_of_lt hy
   have hoff : ((regionWalk L r).cursorAt y).offset + x * L.stride 0 = srcPack := by
     rw [((regionWalk L r).cursorAt_spec y hp).2.2, Fin.sum_univ_one, cy]
-    change L.off r.lo + y * L.stride 1 + x * L.stride 0 = srcPack
-    rw [unit, Nat.mul_one]
-  have hsu : srcUnpack = dstPack := by unfold srcUnpack dstPack; omega
-  have hdu : dstUnpack = srcPack := by unfold dstUnpack srcPack; omega
-  constructor
-  · simp only [payloadCopy, runIndex_eq, payloadStart_eq, ↓reduceIte]
-    rw [show (regionWalk L r).runStride = L.stride 0 from rfl, hoff]
-    rfl
-  · simp only [payloadCopy, runIndex_eq, payloadStart_eq, Bool.false_eq_true, ↓reduceIte]
-    rw [show (regionWalk L r).runStride = L.stride 0 from rfl, hoff]
-    change (dstPack, srcPack) = (srcUnpack, dstUnpack)
-    rw [hsu, hdu]
+    change L.off r.lo + y * L.stride 1 + x * L.stride 0 = srcPack; rw [unit, Nat.mul_one]
+  have h1 : payloadCopy (regionWalk L r) true y x = (srcPack, dstPack) := by
+    simp only [payloadCopy, runIndex_eq, payloadStart_eq, ↓reduceIte]
+    rw [show (regionWalk L r).runStride = L.stride 0 from rfl, hoff]; rfl
+  refine ⟨h1, ?_⟩
+  rw [payloadCopy_unpack_swap, h1]; ext <;> dsimp [srcUnpack, dstPack, dstUnpack, srcPack] <;> omega
 
 /-- All six 3D `copy_region_between` `copy_2d_oblivious_copy` paths visit the exact
 `(src_storage, dst_storage)` offset pair of `betweenCopy`. -/
@@ -825,37 +794,13 @@ theorem oblivious_between_3d_offsets {Ls Ld : Layout 3} {r : Region 3}
     let dstOff := Ld.off r.lo + x * Ld.stride 0 + y * Ld.stride 1 + z * Ld.stride 2
     betweenCopy (regionWalk Ls r) (regionWalk Ld r) p x = (srcOff, dstOff) := by
   intro p srcOff dstOff
-  have hp : p < (regionWalk Ls r).outerLen := by
-    rw [Walk.outerLen, Fin.prod_univ_two]
-    change z * r.ext 1 + y < r.ext 1 * r.ext 2
-    rw [Nat.mul_comm (r.ext 1)]
-    exact lt_of_lt_of_le (Nat.add_lt_add_left hy _) (by
-      rw [← Nat.succ_mul]; exact Nat.mul_le_mul_right _ hz)
-  have hpD : p < (regionWalk Ld r).outerLen := hp
-  have calcOff (L : Layout 3) (hL : Preflight L r) (hpL : p < (regionWalk L r).outerLen) :
-      ((regionWalk L r).cursorAt p).offset + x * L.stride 0 =
-        L.off r.lo + x * L.stride 0 + y * L.stride 1 + z * L.stride 2 := by
-    have coord := (regionWalk L r).cursorAt_counter p hpL
-    have cy : ((regionWalk L r).cursorAt p).counter 0 = y := by
-      rw [coord]; change (z * r.ext 1 + y) % r.ext 1 = y
-      rw [Nat.mul_comm z, Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt hy]
-    have cz : ((regionWalk L r).cursorAt p).counter 1 = z := by
-      rw [coord]; change ((z * r.ext 1 + y) / r.ext 1) % r.ext 2 = z
-      rw [Nat.mul_comm z, Nat.mul_add_div (hL.ext_pos 1), Nat.div_eq_of_lt hy,
-        Nat.add_zero, Nat.mod_eq_of_lt hz]
-    rw [((regionWalk L r).cursorAt_spec p hpL).2.2, Fin.sum_univ_two, cy, cz]
-    change L.off r.lo + (y * L.stride 1 + z * L.stride 2) + x * L.stride 0 = _
-    omega
+  obtain ⟨-, -, hsrc, -⟩ := walk3d_offsets hs hx hy hz
+  obtain ⟨-, -, hdst, -⟩ := walk3d_offsets hd hx hy hz
   unfold betweenCopy
-  have hsrc := calcOff Ls hs hp
-  have hdst := calcOff Ld hd hpD
   split
   · next hone =>
     change Ls.stride 0 = 1 ∧ Ld.stride 0 = 1 at hone
-    rw [hone.1, Nat.mul_one] at hsrc
-    rw [hone.2, Nat.mul_one] at hdst
-    rw [hsrc, hdst]
-    simp only [srcOff, dstOff, hone.1, hone.2, Nat.mul_one]
+    simp_all [p, srcOff, dstOff]
   · rw [show (regionWalk Ls r).runStride = Ls.stride 0 from rfl,
       show (regionWalk Ld r).runStride = Ld.stride 0 from rfl, hsrc, hdst]
 
@@ -1051,6 +996,18 @@ def permutedSendWalk (w : Equiv.Perm (Fin (n + 1))) (c : Fin M → ℕ) (k : ℕ
 def permutedRecvWalk (w : Equiv.Perm (Fin (n + 1))) (c : Fin M → ℕ) (j : ℕ) : Walk n :=
   regionWalk (permuteLayout w (PD.layout c)) (permuteRegion w (recvRegion PS PD t c j))
 
+private lemma recv_preflight {c : Fin M → ℕ} {j : ℕ} {g : Fin (n + 1) → ℕ}
+    (hg : g ∈ (recvRegion PS PD t c j).toSet) :
+    Preflight (PD.layout c) (recvRegion PS PD t c j) :=
+  preflight_inter_right _ _ _ (lo_lt_hi_of_mem _ hg)
+
+private lemma send_of_recv_preflight {c : Fin M → ℕ} {j : ℕ} {g : Fin (n + 1) → ℕ}
+    (hg : g ∈ (recvRegion PS PD t c j).toSet) :
+    Preflight (PS.layout (Function.update c t j)) (recvRegion PS PD t c j) := by
+  rw [← sendRegion_of_recv PS PD t c j]
+  exact preflight_inter_left _ _ _ fun a => by
+    have hlt := lo_lt_hi_of_mem _ hg a; rwa [← sendRegion_of_recv] at hlt
+
 /-- The modeled pack lane for peer `k`, trailing index `e` and payload slot `s` reads
 `packValue` from source storage and has the write index `PeerSlot.index` for that slot. -/
 theorem pack_loop {α : Type} (cS : Fin M → ℕ) (extra : ℕ) (k : Fin (PS.parts t)) (e : Fin extra)
@@ -1065,14 +1022,11 @@ theorem pack_loop {α : Type} (cS : Fin M → ℕ) (extra : ℕ) (k : Fin (PS.pa
           (payloadCopy (sendWalk PS PD t cS k) true (s.val / (sendWalk PS PD t cS k).runLen)
             (s.val % (sendWalk PS PD t cS k).runLen)).2 =
         PeerSlot.index (⟨k, e, s⟩ : PeerSlot (PS.parts t) extra (sendSize PS PD t cS)) := by
-  have hs : s.val < (sendRegion PS PD t cS k).size := s.isLt
   have h : Preflight (PS.layout cS) (sendRegion PS PD t cS k) :=
-    preflight_inter_left _ _ _
-      (lo_lt_hi_of_size_pos _ (Nat.lt_of_le_of_lt (Nat.zero_le _) hs))
-  obtain ⟨hp, hi, hk⟩ := slot_run h s.val hs
-  refine ⟨hp, hi, ?_, ?_⟩
-  · simp only [sendWalk, payloadCopy_pack h _ _ hp hi, hk, packValue]
-  · simp only [sendWalk, payloadCopy_pack h _ _ hp hi, hk, sendIndex_seg]
+    preflight_inter_left _ _ _ (lo_lt_hi_of_size_pos _ ((Nat.zero_le _).trans_lt s.isLt))
+  obtain ⟨hp, hi, hk⟩ := slot_run h s.val s.isLt
+  exact ⟨hp, hi, by simp [sendWalk, payloadCopy_pack h _ _ hp hi, hk, packValue],
+    by simp [sendWalk, payloadCopy_pack h _ _ hp hi, hk, sendIndex_seg]⟩
 
 /-- The modeled unpack lane for peer `j`, trailing index `e` and coordinate `g` has read
 index `unpackIndex` in the receive buffer and write index `dstSlot` in destination storage. -/
@@ -1092,20 +1046,16 @@ theorem unpack_loop (c : Fin M → ℕ) (extra : ℕ) (j : Fin (PS.parts t)) (e 
             ((recvRegion PS PD t c j).payload g / (recvWalk PS PD t c j).runLen)
             ((recvRegion PS PD t c j).payload g % (recvWalk PS PD t c j).runLen)).2 =
         dstSlot PD c e.val g := by
-  have h : Preflight (PD.layout c) (recvRegion PS PD t c j) :=
-    preflight_inter_right _ _ _ (lo_lt_hi_of_mem _ hg)
+  have h := recv_preflight PS PD t hg
   obtain ⟨hp, hi, -⟩ := slot_run h _ (Region.payload_lt _ g hg)
-  refine ⟨hp, hi, ?_, ?_⟩
-  · simp only [recvWalk, payloadCopy_unpack_swap, payloadCopy_pack_coord h hg, Prod.swap_prod_mk,
-      unpackIndex]
-  · simp only [recvWalk, payloadCopy_unpack_swap, payloadCopy_pack_coord h hg, Prod.swap_prod_mk,
-      dstSlot]
+  exact ⟨hp, hi,
+    by simp [recvWalk, payloadCopy_unpack_swap, payloadCopy_pack_coord h hg, unpackIndex],
+    by simp [recvWalk, payloadCopy_unpack_swap, payloadCopy_pack_coord h hg, dstSlot]⟩
 
 /-- The self peer's send and receive regions are the same rectangle (theorem 2 at `k = c t`). -/
 theorem selfRegion_eq (c : Fin M → ℕ) :
     sendRegion PS PD t c (c t) = recvRegion PS PD t c (c t) := by
-  unfold sendRegion recvRegion
-  rw [Function.update_eq_self]
+  unfold sendRegion recvRegion; rw [Function.update_eq_self]
 
 /-- An in-place self lane unpacks the original value from the *send* segment.
 The receive walk supplies the relative lane, not its receive displacement. -/
@@ -1121,27 +1071,18 @@ theorem packed_self_loop {α : Type} (c : Fin M → ℕ) (hc : c t < PS.parts t)
       e.val * (PD.layout c).localLen + lane.2 = dstSlot PD c e.val g := by
   intro w slot lane
   let j : Fin (PS.parts t) := ⟨c t, hc⟩
-  have hd : Preflight (PD.layout c) (recvRegion PS PD t c (c t)) :=
-    preflight_inter_right _ _ _ (lo_lt_hi_of_mem _ hg)
   have hs : slot < sendSize PS PD t c j := by
     change slot < (sendRegion PS PD t c (c t)).size
-    rw [selfRegion_eq]
-    exact Region.payload_lt _ _ hg
+    rw [selfRegion_eq]; exact Region.payload_lt _ _ hg
   let s : Fin (sendSize PS PD t c j) := ⟨slot, hs⟩
-  let peer : PeerSlot (PS.parts t) extra (sendSize PS PD t c) := ⟨j, e, s⟩
-  refine ⟨⟨PeerSlot.index peer, PeerSlot.index_lt_len peer⟩, ?_, ?_, ?_⟩
-  · have rel : lane.1 = slot := by
-      simp only [lane, w, slot, recvWalk, payloadCopy_unpack_swap, payloadCopy_pack_coord hd hg,
-        Prod.swap_prod_mk]
-    rw [rel]
-    exact sendIndex_seg PS PD t c extra j e s
+  refine ⟨⟨PeerSlot.index (⟨j, e, s⟩ : PeerSlot (PS.parts t) extra (sendSize PS PD t c)),
+      PeerSlot.index_lt_len _⟩, ?_, ?_, (unpack_loop PS PD t c extra j e hg).2.2.2⟩
+  · simpa [lane, w, slot, recvWalk, payloadCopy_unpack_swap,
+      payloadCopy_pack_coord (recv_preflight PS PD t hg) hg] using sendIndex_seg PS PD t c extra j e s
   · rw [sendBuffer_index]
     change src c (e.val * (PS.layout c).localLen +
       (PS.layout c).off ((sendRegion PS PD t c (c t)).payloadCoord slot)) = _
-    rw [selfRegion_eq, show (recvRegion PS PD t c (c t)).payloadCoord slot = g from
-      Region.payloadCoord_payload _ _ hg]
-    rfl
-  · exact (unpack_loop PS PD t c extra j e hg).2.2.2
+    rw [selfRegion_eq, Region.payloadCoord_payload _ _ hg]; rfl
 
 /-- The modeled self-copy lane for coordinate `g` and trailing index `e` reads
 `selfCopyValue` from source storage and has the write index `dstSlot`. The Rust caller
@@ -1162,23 +1103,14 @@ theorem self_loop {α : Type} (c : Fin M → ℕ) (e : ℕ) {g : Fin (n + 1) →
             ((recvRegion PS PD t c (c t)).payload g / (sendWalk PS PD t c (c t)).runLen)
             ((recvRegion PS PD t c (c t)).payload g % (sendWalk PS PD t c (c t)).runLen)).2 =
         dstSlot PD c e g := by
-  have hsend : sendWalk PS PD t c (c t) =
-      regionWalk (PS.layout c) (recvRegion PS PD t c (c t)) := by
-    rw [sendWalk, selfRegion_eq]
-  have hs0 : Preflight (PS.layout c) (sendRegion PS PD t c (c t)) :=
-    preflight_inter_left _ _ _ (fun a => by
-      have hlt := lo_lt_hi_of_mem _ hg a
-      rw [← selfRegion_eq] at hlt
-      exact hlt)
-  have hs : Preflight (PS.layout c) (recvRegion PS PD t c (c t)) :=
-    selfRegion_eq PS PD t c ▸ hs0
-  have hd : Preflight (PD.layout c) (recvRegion PS PD t c (c t)) :=
-    preflight_inter_right _ _ _ (lo_lt_hi_of_mem _ hg)
+  have hs : Preflight (PS.layout c) (recvRegion PS PD t c (c t)) := by
+    simpa [Function.update_eq_self] using send_of_recv_preflight PS PD t hg
+  have hd := recv_preflight PS PD t hg
   obtain ⟨hp, hi, -⟩ := slot_run hs _ (Region.payload_lt _ g hg)
-  rw [hsend]
-  refine ⟨hp, hi, ?_, ?_⟩
-  · simp only [recvWalk, betweenCopy_coord hs hd hg, selfCopyValue]
-  · simp only [recvWalk, betweenCopy_coord hs hd hg, dstSlot]
+  rw [show sendWalk PS PD t c (c t) = regionWalk (PS.layout c) (recvRegion PS PD t c (c t)) by
+    rw [sendWalk, selfRegion_eq]]
+  exact ⟨hp, hi, by simp [recvWalk, betweenCopy_coord hs hd hg, selfCopyValue],
+    by simp [recvWalk, betweenCopy_coord hs hd hg, dstSlot]⟩
 
 /-- **Wire-permuted distributed pack/exchange/unpack composition.** Under any
 agreed wire permutation `w` (`transpose.rs::choose_wire_permutation`), for every
@@ -1217,46 +1149,24 @@ theorem permuted_pack_unpack_exchange_loop {α : Type} (w : Equiv.Perm (Fin (n +
         PeerSlot.index (⟨j, e, ⟨s, hsRecv⟩⟩ : PeerSlot (PS.parts t) extra (recvSize PS PD t c)) ∧
       e.val * (PD.layout c).localLen + unpackLane.2 = dstSlot PD c e.val g := by
   intro cS k rw ws wd s packLane unpackLane
-  have hreg : sendRegion PS PD t cS (c t) = recvRegion PS PD t c j.val :=
-    sendRegion_of_recv PS PD t c j.val
-  have hgw : g ∘ w ∈ rw.toSet := mem_permuteRegion_toSet w hg
-  have hsRw : s < rw.size := Region.payload_lt rw (g ∘ w) hgw
+  have hreg := sendRegion_of_recv PS PD t c j.val
+  have hsRw : s < rw.size := Region.payload_lt rw (g ∘ w) (mem_permuteRegion_toSet w hg)
   have hsRecv : s < recvSize PS PD t c j := by
-    change s < (recvRegion PS PD t c j.val).size
-    rwa [← permuteRegion_size w]
+    change s < (recvRegion PS PD t c j.val).size; rwa [← permuteRegion_size w]
   have hsSend : s < sendSize PS PD t cS k := by
-    change s < (sendRegion PS PD t cS (c t)).size
-    rw [hreg]
-    exact hsRecv
-  have hps0 : Preflight (PS.layout cS) (recvRegion PS PD t c j.val) := by
-    rw [← hreg]
-    exact preflight_inter_left _ _ _ (fun a => by
-      have hlt := lo_lt_hi_of_mem _ hg a
-      rwa [← hreg] at hlt)
-  have hpd0 : Preflight (PD.layout c) (recvRegion PS PD t c j.val) :=
-    preflight_inter_right _ _ _ (lo_lt_hi_of_mem _ hg)
-  have hps : Preflight (permuteLayout w (PS.layout cS)) rw := hps0.permute w
-  have hpd : Preflight (permuteLayout w (PD.layout c)) rw := hpd0.permute w
+    change s < (sendRegion PS PD t cS (c t)).size; rwa [hreg]
+  have hps0 := send_of_recv_preflight PS PD t hg
+  have hpd0 := recv_preflight PS PD t hg
   have hwsEq : ws = regionWalk (permuteLayout w (PS.layout cS)) rw := by
-    simp only [ws, permutedSendWalk, rw, hreg]
-  have hrt := permuted_pack_unpack_roundtrip w hps0 hpd0 hg
-  obtain ⟨hps1, hps2, -⟩ := slot_run hps s hsRw
-  obtain ⟨hpd1, hpd2, -⟩ := slot_run hpd s hsRw
-  refine ⟨hsSend, hsRecv, ?_, ?_, hpd1, hpd2, ?_, ?_, ?_, ?_⟩
-  · rwa [hwsEq]
-  · rwa [hwsEq]
-  · have hp : packLane = ((PS.layout cS).off g, s) := by
-      simpa only [packLane, hwsEq] using hrt.1
-    rw [hp]
-  · have hp : packLane = ((PS.layout cS).off g, s) := by
-      simpa only [packLane, hwsEq] using hrt.1
-    rw [hp, sendIndex_seg]
-  · have hu : unpackLane = (s, (PD.layout c).off g) := by
-      simpa only [unpackLane, wd, permutedRecvWalk] using hrt.2
-    rw [hu, recvIndex_seg]
-  · have hu : unpackLane = (s, (PD.layout c).off g) := by
-      simpa only [unpackLane, wd, permutedRecvWalk] using hrt.2
-    rw [hu]; rfl
+    simp [ws, permutedSendWalk, cS, rw, hreg]
+  obtain ⟨hp, hu⟩ := permuted_pack_unpack_roundtrip w hps0 hpd0 hg
+  obtain ⟨hps1, hps2, -⟩ := slot_run (hps0.permute w) s hsRw
+  obtain ⟨hpd1, hpd2, -⟩ := slot_run (hpd0.permute w) s hsRw
+  have hp' : packLane = ((PS.layout cS).off g, s) := by simpa only [packLane, hwsEq] using hp
+  have hu' : unpackLane = (s, (PD.layout c).off g) := by
+    simpa only [unpackLane, wd, permutedRecvWalk] using hu
+  exact ⟨hsSend, hsRecv, hwsEq ▸ hps1, hwsEq ▸ hps2, hpd1, hpd2, by rw [hp'],
+    by rw [hp', sendIndex_seg], by rw [hu', recvIndex_seg], by rw [hu']; rfl⟩
 
 /-- **Wire-permuted in-place self-unpack composition.** Under any agreed wire
 permutation `w`, packing the self peer (`k = c t`) with `permutedSendWalk`
@@ -1282,25 +1192,14 @@ theorem permuted_packed_self_loop {α : Type} (w : Equiv.Perm (Fin (n + 1)))
       sendSegStart PS PD t c extra (c t) e.val + unpackLane.1 = idx ∧
       e.val * (PD.layout c).localLen + unpackLane.2 = dstSlot PD c e.val g := by
   intro j rw ws wd s packLane unpackLane
-  have hself := permuted_pack_unpack_exchange_loop PS PD t w c hc extra j e hg src
   have hupd : Function.update c t j.val = c := Function.update_eq_self t c
-  obtain ⟨hsSend, -, -, -, -, -, hsrc, hsendIdx, -, hdst⟩ := hself
-  have hsSend' : s < sendSize PS PD t c j := by
-    change (permuteRegion w (recvRegion PS PD t c j.val)).payload (g ∘ w) < sendSize PS PD t c j
-    rwa [hupd] at hsSend
-  refine ⟨hsSend', PeerSlot.index_lt_len _, ?_, ?_, ?_, hdst⟩
-  · simpa only [hupd, selfCopyValue] using hsrc
-  · simpa only [hupd, sendIndex_seg] using hsendIdx
-  · have hpd0 : Preflight (PD.layout c) (recvRegion PS PD t c (c t)) :=
-      preflight_inter_right _ _ _ (lo_lt_hi_of_mem _ hg)
-    have hps0 : Preflight (PS.layout c) (recvRegion PS PD t c (c t)) := by
-      rw [← selfRegion_eq PS PD t c]
-      exact preflight_inter_left _ _ _ (fun a => by
-        have hlt := lo_lt_hi_of_mem _ hg a
-        rwa [← selfRegion_eq PS PD t c] at hlt)
-    have hu : unpackLane = (s, (PD.layout c).off g) :=
-      (permuted_pack_unpack_roundtrip w hps0 hpd0 hg).2
-    rw [hu, sendIndex_seg]
+  obtain ⟨hsSend, hsRecv, -, -, -, -, hsrc, hsendIdx, hrecvIdx, hdst⟩ :=
+    permuted_pack_unpack_exchange_loop PS PD t w c hc extra j e hg src
+  have hsSend' : s < sendSize PS PD t c j := hupd ▸ hsSend
+  have hu1 : unpackLane.1 = s :=
+    Nat.add_left_cancel (hrecvIdx.trans (recvIndex_seg PS PD t c extra j e ⟨s, hsRecv⟩).symm)
+  exact ⟨hsSend', PeerSlot.index_lt_len _, by simpa only [hupd, selfCopyValue] using hsrc,
+    by simpa only [hupd, sendIndex_seg] using hsendIdx, by rw [hu1, sendIndex_seg], hdst⟩
 
 end Pencil
 

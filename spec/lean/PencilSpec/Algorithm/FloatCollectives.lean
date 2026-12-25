@@ -176,102 +176,68 @@ def localMin (xs : List ExtFloat) : WithTop (WithBot ℝ) := xs.foldl minStep �
 /-- A rank's partial maximum, starting from `-Inf`. -/
 def localMax (xs : List ExtFloat) : WithTop (WithBot ℝ) := xs.foldl maxStep ⊥
 
-private theorem le_foldl_minStep (y acc : WithTop (WithBot ℝ)) (xs : List ExtFloat) :
-    y ≤ xs.foldl minStep acc ↔ y ≤ acc ∧ ∀ x, ExtFloat.val x ∈ xs → y ≤ x := by
+private theorem foldl_step_rel {R : WithTop (WithBot ℝ) → WithTop (WithBot ℝ) → Prop}
+    {step : WithTop (WithBot ℝ) → ExtFloat → WithTop (WithBot ℝ)}
+    (hval : ∀ acc x y, R y (step acc (.val x)) ↔ R y acc ∧ R y x)
+    (hnan : ∀ acc, step acc .nan = acc) (y acc : WithTop (WithBot ℝ)) (xs : List ExtFloat) :
+    R y (xs.foldl step acc) ↔ R y acc ∧ ∀ x, ExtFloat.val x ∈ xs → R y x := by
   induction xs generalizing acc with
   | nil => simp
   | cons v xs ih =>
     rw [List.foldl_cons, ih]
     cases v with
     | val x =>
-      simp only [minStep, le_min_iff, List.mem_cons, ExtFloat.val.injEq]
-      constructor
-      · rintro ⟨⟨ha, hx⟩, hr⟩
-        exact ⟨ha, fun z hz => hz.elim (fun e => e ▸ hx) (hr z)⟩
-      · rintro ⟨ha, hr⟩
-        exact ⟨⟨ha, hr x (Or.inl rfl)⟩, fun z hz => hr z (Or.inr hz)⟩
-    | nan => simp [minStep]
+      simp only [hval, List.mem_cons, ExtFloat.val.injEq]
+      exact ⟨fun ⟨⟨ha, hx⟩, hr⟩ => ⟨ha, fun z hz => hz.elim (· ▸ hx) (hr z)⟩,
+        fun ⟨ha, hr⟩ => ⟨⟨ha, hr x (.inl rfl)⟩, fun z hz => hr z (.inr hz)⟩⟩
+    | nan => simp [hnan]
 
-private theorem foldl_maxStep_le (y acc : WithTop (WithBot ℝ)) (xs : List ExtFloat) :
-    xs.foldl maxStep acc ≤ y ↔ acc ≤ y ∧ ∀ x, ExtFloat.val x ∈ xs → x ≤ y := by
-  induction xs generalizing acc with
-  | nil => simp
-  | cons v xs ih =>
-    rw [List.foldl_cons, ih]
-    cases v with
-    | val x =>
-      simp only [maxStep, max_le_iff, List.mem_cons, ExtFloat.val.injEq]
-      constructor
-      · rintro ⟨⟨ha, hx⟩, hr⟩
-        exact ⟨ha, fun z hz => hz.elim (fun e => e ▸ hx) (hr z)⟩
-      · rintro ⟨ha, hr⟩
-        exact ⟨⟨ha, hr x (Or.inl rfl)⟩, fun z hz => hr z (Or.inr hz)⟩
-    | nan => simp [maxStep]
-
-private theorem foldl_minStep_mem (acc : WithTop (WithBot ℝ)) (xs : List ExtFloat) :
-    xs.foldl minStep acc = acc ∨ ExtFloat.val (xs.foldl minStep acc) ∈ xs := by
+private theorem foldl_step_mem {step : WithTop (WithBot ℝ) → ExtFloat → WithTop (WithBot ℝ)}
+    (hch : ∀ acc x, step acc (.val x) = acc ∨ step acc (.val x) = x)
+    (hnan : ∀ acc, step acc .nan = acc) (acc : WithTop (WithBot ℝ)) (xs : List ExtFloat) :
+    xs.foldl step acc = acc ∨ ExtFloat.val (xs.foldl step acc) ∈ xs := by
   induction xs generalizing acc with
   | nil => simp
   | cons v xs ih =>
     rw [List.foldl_cons]
-    rcases ih (minStep acc v) with h | h
-    · rw [h]
-      cases v with
-      | val x =>
-        rcases min_choice acc x with e | e <;> simp [minStep, e]
-      | nan => simp [minStep]
-    · exact Or.inr (List.mem_cons_of_mem _ h)
+    refine (ih (step acc v)).elim (fun h => ?_) (Or.inr ∘ List.mem_cons_of_mem _)
+    rw [h]; cases v with
+    | val x => rcases hch acc x with e | e <;> simp [e]
+    | nan => simp [hnan]
 
-private theorem foldl_maxStep_mem (acc : WithTop (WithBot ℝ)) (xs : List ExtFloat) :
-    xs.foldl maxStep acc = acc ∨ ExtFloat.val (xs.foldl maxStep acc) ∈ xs := by
-  induction xs generalizing acc with
-  | nil => simp
-  | cons v xs ih =>
-    rw [List.foldl_cons]
-    rcases ih (maxStep acc v) with h | h
-    · rw [h]
-      cases v with
-      | val x =>
-        rcases max_choice acc x with e | e <;> simp [maxStep, e]
-      | nan => simp [maxStep]
-    · exact Or.inr (List.mem_cons_of_mem _ h)
+private theorem localExtreme_exact {R : WithTop (WithBot ℝ) → WithTop (WithBot ℝ) → Prop}
+    {step : WithTop (WithBot ℝ) → ExtFloat → WithTop (WithBot ℝ)} {init : WithTop (WithBot ℝ)}
+    (hrefl : ∀ a, R a a) (hinit : ∀ x, R init x → x = init)
+    (hval : ∀ acc x y, R y (step acc (.val x)) ↔ R y acc ∧ R y x)
+    (hch : ∀ acc x, step acc (.val x) = acc ∨ step acc (.val x) = x)
+    (hnanS : ∀ acc, step acc .nan = acc)
+    (xs : List ExtFloat) (hne : xs ≠ []) (hnan : ExtFloat.nan ∉ xs) :
+    ExtFloat.val (xs.foldl step init) ∈ xs ∧ ∀ x, ExtFloat.val x ∈ xs → R (xs.foldl step init) x := by
+  have hrel := ((foldl_step_rel hval hnanS _ init xs).1 (hrefl _)).2
+  refine ⟨(foldl_step_mem hch hnanS init xs).elim (fun h => ?_) id, hrel⟩
+  obtain ⟨v, hv⟩ := List.exists_mem_of_ne_nil xs hne
+  cases v with
+  | nan => exact absurd hv hnan
+  | val x => simpa [h, hinit x (h ▸ hrel x hv)] using hv
 
 private theorem le_localMin_iff (y : WithTop (WithBot ℝ)) (xs : List ExtFloat) :
     y ≤ localMin xs ↔ ∀ x, ExtFloat.val x ∈ xs → y ≤ x := by
-  unfold localMin; rw [le_foldl_minStep]; simp
+  simpa [localMin] using foldl_step_rel (R := (· ≤ ·)) (fun _ _ _ => le_min_iff) (fun _ => rfl) y ⊤ xs
 
 private theorem localMax_le_iff (y : WithTop (WithBot ℝ)) (xs : List ExtFloat) :
     localMax xs ≤ y ↔ ∀ x, ExtFloat.val x ∈ xs → x ≤ y := by
-  unfold localMax; rw [foldl_maxStep_le]; simp
+  simpa [localMax] using foldl_step_rel (R := (· ≥ ·)) (fun _ _ _ => max_le_iff) (fun _ => rfl) y ⊥ xs
 
 /-- On nonempty NaN-free input the partial minimum is attained and below every value. -/
 theorem localMin_exact (xs : List ExtFloat) (hne : xs ≠ []) (hnan : ExtFloat.nan ∉ xs) :
-    ExtFloat.val (localMin xs) ∈ xs ∧ ∀ x, ExtFloat.val x ∈ xs → localMin xs ≤ x := by
-  unfold localMin
-  refine ⟨?_, ((le_foldl_minStep _ ⊤ xs).1 le_rfl).2⟩
-  rcases foldl_minStep_mem ⊤ xs with h | h
-  · obtain ⟨v, hv⟩ := List.exists_mem_of_ne_nil xs hne
-    cases v with
-    | nan => exact absurd hv hnan
-    | val x =>
-      have hle := ((le_foldl_minStep _ ⊤ xs).1 le_rfl).2 x hv
-      have hx : x = ⊤ := top_le_iff.1 (by rwa [h] at hle)
-      simpa [h, hx] using hv
-  · exact h
+    ExtFloat.val (localMin xs) ∈ xs ∧ ∀ x, ExtFloat.val x ∈ xs → localMin xs ≤ x :=
+  localExtreme_exact (R := (· ≤ ·)) (fun _ => le_rfl) (fun _ => top_le_iff.1)
+    (fun _ _ _ => le_min_iff) min_choice (fun _ => rfl) xs hne hnan
 
 theorem localMax_exact (xs : List ExtFloat) (hne : xs ≠ []) (hnan : ExtFloat.nan ∉ xs) :
-    ExtFloat.val (localMax xs) ∈ xs ∧ ∀ x, ExtFloat.val x ∈ xs → x ≤ localMax xs := by
-  unfold localMax
-  refine ⟨?_, ((foldl_maxStep_le _ ⊥ xs).1 le_rfl).2⟩
-  rcases foldl_maxStep_mem ⊥ xs with h | h
-  · obtain ⟨v, hv⟩ := List.exists_mem_of_ne_nil xs hne
-    cases v with
-    | nan => exact absurd hv hnan
-    | val x =>
-      have hle := ((foldl_maxStep_le _ ⊥ xs).1 le_rfl).2 x hv
-      have hx : x = ⊥ := le_bot_iff.1 (by rwa [h] at hle)
-      simpa [h, hx] using hv
-  · exact h
+    ExtFloat.val (localMax xs) ∈ xs ∧ ∀ x, ExtFloat.val x ∈ xs → x ≤ localMax xs :=
+  localExtreme_exact (R := (· ≥ ·)) (fun _ => le_rfl) (fun _ => le_bot_iff.1)
+    (fun _ _ _ => max_le_iff) max_choice (fun _ => rfl) xs hne hnan
 
 open Classical in
 /-- The global NaN flag: some rank holds a NaN. -/

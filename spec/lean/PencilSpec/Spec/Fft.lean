@@ -448,216 +448,152 @@ theorem dht_involutive (n : ℕ) (x : ℕ → ℝ) (m : ℕ) (hm : m < n) :
 
 private lemma two_cos_mul_cos (a b : ℝ) :
     2 * Real.cos a * (2 * Real.cos b) = 2 * Real.cos (a - b) + 2 * Real.cos (a + b) := by
-  rw [Real.cos_sub, Real.cos_add]
-  ring
+  rw [Real.cos_sub, Real.cos_add]; ring
 
 private lemma two_sin_mul_sin (a b : ℝ) :
     2 * Real.sin a * (2 * Real.sin b) = 2 * Real.cos (a - b) - 2 * Real.cos (a + b) := by
-  rw [Real.cos_sub, Real.cos_add]
-  ring
+  rw [Real.cos_sub, Real.cos_add]; ring
 
-private lemma zpow_neg_one_eq (a b : ℤ) (h : 2 ∣ (a - b)) :
-    (-1 : ℝ) ^ a = (-1 : ℝ) ^ b := by
+private lemma zpow_neg_one_eq (a b : ℤ) (h : 2 ∣ (a - b)) : (-1 : ℝ) ^ a = (-1 : ℝ) ^ b := by
   rcases h with ⟨t, ht⟩
-  have ha : a = b + 2 * t := by omega
-  rw [ha, zpow_add₀ (by norm_num), zpow_mul]
-  norm_num
+  rw [show a = b + 2 * t by omega, zpow_add₀ (by norm_num), zpow_mul]; norm_num
 
 private lemma zpow_neg_one_add_cancel (a b : ℤ) (h : 2 ∣ (a - b - 1)) :
     (-1 : ℝ) ^ a + (-1 : ℝ) ^ b = 0 := by
   rcases h with ⟨t, ht⟩
-  have ha : a = b + 1 + 2 * t := by omega
-  rw [ha, zpow_add₀ (by norm_num), zpow_add₀ (by norm_num), zpow_mul]
+  rw [show a = b + 1 + 2 * t by omega, zpow_add₀ (by norm_num), zpow_add₀ (by norm_num), zpow_mul]
   norm_num
 
 private lemma dvd_two_mul_iff_eq_of_lt {N j m : ℕ} (hj : j < N) (hm : m < N) :
     ((2 * N : ℕ) : ℤ) ∣ ((j : ℤ) - (m : ℤ)) ↔ j = m := by
-  constructor
-  · rintro ⟨q, hq⟩
-    push_cast at hq
-    have hq0 : q = 0 := by nlinarith
-    subst hq0
-    simp at hq
-    omega
-  · rintro rfl; simp
+  refine ⟨fun ⟨q, hq⟩ => ?_, fun h => by subst h; simp⟩
+  push_cast at hq; obtain rfl : q = 0 := by nlinarith
+  simp at hq; omega
 
 private lemma not_dvd_two_mul_of_pos_lt {N : ℕ} {d : ℤ} (hpos : 0 < d) (hlt : d < 2 * (N : ℤ)) :
     ¬ ((2 * N : ℕ) : ℤ) ∣ d := by
-  rintro ⟨q, hq⟩
-  push_cast at hq
-  have : q ≤ 0 ∨ 1 ≤ q := by omega
-  rcases this with h1 | h2 <;> nlinarith
+  rintro ⟨q, hq⟩; push_cast at hq
+  rcases (by omega : q ≤ 0 ∨ 1 ≤ q) with h | h <;> nlinarith
+
+private lemma sum_range_succ_eq_Ico (f : ℕ → ℝ) (m : ℕ) :
+    ∑ k ∈ Finset.range m, f (k + 1) = ∑ k ∈ Finset.Ico 1 (m + 1), f k := by
+  simpa [add_comm, Nat.add_sub_cancel_right] using (Finset.sum_Ico_eq_sum_range f 1 (m + 1)).symm
+
+private lemma two_cos_pair_congr {a₁ a₂ b₁ b₂ : ℝ} (ha : a₁ = a₂) (hb : b₁ = b₂) :
+    (2 * Real.cos a₁ + 2 * Real.cos b₁ = 2 * Real.cos a₂ + 2 * Real.cos b₂) ∧
+    (2 * Real.cos a₁ - 2 * Real.cos b₁ = 2 * Real.cos a₂ - 2 * Real.cos b₂) := by
+  subst ha hb; exact ⟨rfl, rfl⟩
+
+private lemma r2rCoeff_dctI_eq {n j k : ℕ} (_hn : 2 ≤ n) :
+    r2rCoeff .dctI n j k = (if j = 0 ∨ j = n - 1 then (1 / 2 : ℝ) else 1) *
+      (2 * Real.cos (Real.pi * (j : ℝ) * (k : ℝ) / ((n - 1 : ℕ) : ℝ))) := by
+  by_cases hj0 : j = 0
+  · subst hj0; simp [r2rCoeff]
+  by_cases hjN : j = n - 1
+  · subst hjN
+    have hN0 : n - 1 ≠ 0 := by omega
+    have hNr : ((n - 1 : ℕ) : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr hN0
+    simp only [r2rCoeff, hN0, ↓reduceIte, or_true]
+    rw [show Real.pi * ((n - 1 : ℕ) : ℝ) * (k : ℝ) / ((n - 1 : ℕ) : ℝ) = (k : ℝ) * Real.pi by
+      field_simp [hNr], Real.cos_nat_mul_pi]; ring
+  · simp [r2rCoeff, hj0, hjN]
+
+private lemma r2rCoeff_dctIII_eq (n j k : ℕ) :
+    r2rCoeff .dctIII n j k = (if j = 0 then (1 / 2 : ℝ) else 1) *
+      (2 * Real.cos (Real.pi * (j : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ))) := by
+  by_cases hj0 : j = 0 <;> simp [r2rCoeff, hj0]
+
+private lemma r2rCoeff_dstIII_eq {n j k : ℕ} (hn : 1 ≤ n) :
+    r2rCoeff .dstIII n j k = (if j = n - 1 then (1 / 2 : ℝ) else 1) *
+      (2 * Real.sin (Real.pi * ((j : ℝ) + 1) * ((k : ℝ) + 1 / 2) / (n : ℝ))) := by
+  by_cases hj : j = n - 1
+  · subst hj; simp only [r2rCoeff, ↓reduceIte]
+    have hn0 : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
+    have hcast : ((n - 1 : ℕ) : ℝ) + 1 = (n : ℝ) := by exact_mod_cast Nat.sub_add_cancel hn
+    rw [show Real.pi * (((n - 1 : ℕ) : ℝ) + 1) * ((k : ℝ) + 1 / 2) / (n : ℝ) =
+      Real.pi / 2 + (k : ℝ) * Real.pi by rw [hcast]; field_simp [hn0]; ring,
+      Real.sin_add_nat_mul_pi, Real.sin_pi_div_two]; ring
+  · simp [r2rCoeff, hj]
 
 private lemma r2r_kernel_dctI (n j m : ℕ) (hn : 2 ≤ n) (hj : j < n) (hm : m < n) :
     ∑ k ∈ Finset.range n, r2rCoeff .dctI n j k * r2rCoeff .dctI n k m =
       if j = m then ((2 * (n - 1) : ℕ) : ℝ) else 0 := by
   set N := n - 1
   have hN : 0 < N := by omega
+  have hN0 : N ≠ 0 := by omega
+  have hNr : (N : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr hN0
+  have hfac : ∑ k ∈ Finset.range n, r2rCoeff .dctI n j k * r2rCoeff .dctI n k m =
+      (if j = 0 ∨ j = n - 1 then (1 / 2 : ℝ) else 1) *
+        ∑ k ∈ Finset.range n, 2 * Real.cos (Real.pi * (j : ℝ) * (k : ℝ) / (N : ℝ)) * r2rCoeff .dctI n k m := by
+    rw [Finset.mul_sum]; refine Finset.sum_congr rfl fun k _ => ?_; rw [r2rCoeff_dctI_eq hn, mul_assoc]
+  rw [hfac]
   have hsplit : Finset.range n = insert 0 (insert N (Finset.Ico 1 N)) := by
     ext k; simp only [Finset.mem_range, Finset.mem_insert, Finset.mem_Ico]; omega
-  rw [hsplit, Finset.sum_insert, Finset.sum_insert]
-  · have hN0 : N ≠ 0 := by omega
-    by_cases hj0 : j = 0
-    · subst hj0
-      have h0 : r2rCoeff .dctI n 0 0 * r2rCoeff .dctI n 0 m = 1 := by simp [r2rCoeff]
-      have hNterm : r2rCoeff .dctI n 0 N * r2rCoeff .dctI n N m = (-1 : ℝ) ^ (m : ℤ) := by
-        simp [r2rCoeff, N, hN0]
-      have hmid :
-          ∑ k ∈ Finset.Ico 1 N, r2rCoeff .dctI n 0 k * r2rCoeff .dctI n k m =
-            2 * ∑ k ∈ Finset.Ico 1 N, Real.cos (Real.pi * ((m : ℤ) : ℝ) * (k : ℝ) / (N : ℝ)) := by
-        rw [Finset.mul_sum]
-        refine Finset.sum_congr rfl fun k hk => ?_
-        rw [Finset.mem_Ico] at hk
-        have hk0 : k ≠ 0 := by omega
-        have hkN : k ≠ N := by omega
-        simp only [r2rCoeff, ↓reduceIte, hk0, hkN, N, one_mul]
-        congr 2; push_cast; ring
-      rw [h0, hNterm, hmid, ← add_assoc, sum_cos_pi_div_closed N hN (m : ℤ)]
-      by_cases hm0 : m = 0
-      · subst hm0; simp
-      · have hndvd : ¬ ((2 * N : ℕ) : ℤ) ∣ (m : ℤ) :=
-          not_dvd_two_mul_of_pos_lt (by omega) (by omega)
-        simp only [hndvd, Ne.symm hm0, ↓reduceIte]
-    · by_cases hjN : j = N
-      · subst hjN
-        have h0 : r2rCoeff .dctI n N 0 * r2rCoeff .dctI n 0 m = 1 := by
-          simp [r2rCoeff, N, hN0]
-        have hNterm :
-            r2rCoeff .dctI n N N * r2rCoeff .dctI n N m = (-1 : ℝ) ^ ((N : ℤ) - (m : ℤ)) := by
-          simp only [r2rCoeff, hN0, ↓reduceIte, N]
-          rw [← zpow_natCast (-1 : ℝ) N, ← zpow_natCast (-1 : ℝ) m, ← zpow_add₀ (by norm_num)]
-          exact zpow_neg_one_eq _ _ ⟨m, by omega⟩
-        have hmid :
-            ∑ k ∈ Finset.Ico 1 N, r2rCoeff .dctI n N k * r2rCoeff .dctI n k m =
-              2 * ∑ k ∈ Finset.Ico 1 N,
-                Real.cos (Real.pi * (((N : ℤ) - (m : ℤ) : ℤ) : ℝ) * (k : ℝ) / (N : ℝ)) := by
-          rw [Finset.mul_sum]
-          refine Finset.sum_congr rfl fun k hk => ?_
-          rw [Finset.mem_Ico] at hk
-          have hk0 : k ≠ 0 := by omega
-          have hkN : k ≠ N := by omega
-          simp only [r2rCoeff, hN0, ↓reduceIte, hk0, hkN, N]
-          have hNreal : (N : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
-          have harg :
-              Real.pi * (((N : ℤ) - (m : ℤ) : ℤ) : ℝ) * (k : ℝ) / (N : ℝ) =
-                -(Real.pi * (k : ℝ) * (m : ℝ) / (N : ℝ)) + (k : ℝ) * Real.pi := by
-            push_cast; field_simp [hNreal]; ring
-          rw [harg, Real.cos_add_nat_mul_pi, Real.cos_neg]
-          ring
-        rw [h0, hNterm, hmid, ← add_assoc, sum_cos_pi_div_closed N hN ((N : ℤ) - (m : ℤ))]
-        by_cases hmN : m = N
-        · subst hmN; simp
-        · have hndvd : ¬ ((2 * N : ℕ) : ℤ) ∣ ((N : ℤ) - (m : ℤ)) :=
-            not_dvd_two_mul_of_pos_lt (by omega) (by omega)
-          simp only [hndvd, Ne.symm hmN, ↓reduceIte]
-      · have h0 : r2rCoeff .dctI n j 0 * r2rCoeff .dctI n 0 m = 2 := by
-          simp [r2rCoeff, hj0, hjN, N]
-        have hNterm :
-            r2rCoeff .dctI n j N * r2rCoeff .dctI n N m =
-              (-1 : ℝ) ^ ((j : ℤ) - (m : ℤ)) + (-1 : ℝ) ^ ((j : ℤ) + (m : ℤ)) := by
-          simp only [r2rCoeff, hj0, hjN, hN0, ↓reduceIte, N]
-          have hNreal : (N : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
-          have harg : Real.pi * (j : ℝ) * (N : ℝ) / (N : ℝ) = (j : ℝ) * Real.pi := by
-            field_simp [hNreal]
-          rw [harg, Real.cos_nat_mul_pi, ← zpow_natCast (-1 : ℝ) j, ← zpow_natCast (-1 : ℝ) m]
-          have h1 : (-1 : ℝ) ^ (j : ℤ) * (-1 : ℝ) ^ (m : ℤ) = (-1 : ℝ) ^ ((j : ℤ) + (m : ℤ)) :=
-            (zpow_add₀ (by norm_num) (j : ℤ) (m : ℤ)).symm
-          have h2 : (-1 : ℝ) ^ ((j : ℤ) - (m : ℤ)) = (-1 : ℝ) ^ ((j : ℤ) + (m : ℤ)) :=
-            zpow_neg_one_eq _ _ ⟨-m, by omega⟩
-          linarith
-        have hmid :
-            ∑ k ∈ Finset.Ico 1 N, r2rCoeff .dctI n j k * r2rCoeff .dctI n k m =
-              2 * ∑ k ∈ Finset.Ico 1 N,
-                  Real.cos (Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * (k : ℝ) / (N : ℝ)) +
-              2 * ∑ k ∈ Finset.Ico 1 N,
-                  Real.cos (Real.pi * (((j : ℤ) + (m : ℤ) : ℤ) : ℝ) * (k : ℝ) / (N : ℝ)) := by
-          rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_add_distrib]
-          refine Finset.sum_congr rfl fun k hk => ?_
-          rw [Finset.mem_Ico] at hk
-          have hk0 : k ≠ 0 := by omega
-          have hkN : k ≠ N := by omega
-          simp only [r2rCoeff, hj0, hjN, hk0, hkN, ↓reduceIte, N]
-          rw [two_cos_mul_cos]
-          have hsub :
-              Real.pi * (j : ℝ) * (k : ℝ) / (N : ℝ) - Real.pi * (k : ℝ) * (m : ℝ) / (N : ℝ) =
-                Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * (k : ℝ) / (N : ℝ) := by push_cast; ring
-          have hadd :
-              Real.pi * (j : ℝ) * (k : ℝ) / (N : ℝ) + Real.pi * (k : ℝ) * (m : ℝ) / (N : ℝ) =
-                Real.pi * (((j : ℤ) + (m : ℤ) : ℤ) : ℝ) * (k : ℝ) / (N : ℝ) := by push_cast; ring
-          rw [hsub, hadd]
-        have hcl1 := sum_cos_pi_div_closed N hN ((j : ℤ) - (m : ℤ))
-        have hcl2 := sum_cos_pi_div_closed N hN ((j : ℤ) + (m : ℤ))
-        have hndvd2 : ¬ ((2 * N : ℕ) : ℤ) ∣ ((j : ℤ) + (m : ℤ)) :=
-          not_dvd_two_mul_of_pos_lt (by omega) (by omega)
-        simp only [hndvd2, ↓reduceIte] at hcl2
-        have hsum_eq :
-            r2rCoeff .dctI n j 0 * r2rCoeff .dctI n 0 m +
-              (r2rCoeff .dctI n j N * r2rCoeff .dctI n N m +
-                ∑ k ∈ Finset.Ico 1 N, r2rCoeff .dctI n j k * r2rCoeff .dctI n k m) =
-              if ((2 * N : ℕ) : ℤ) ∣ ((j : ℤ) - (m : ℤ)) then ((2 * N : ℕ) : ℝ) else 0 := by
-          rw [h0, hNterm, hmid]
-          linarith
-        rw [hsum_eq]
-        by_cases hjm : j = m
-        · subst hjm; simp
-        · have hndvd1 : ¬ ((2 * N : ℕ) : ℤ) ∣ ((j : ℤ) - (m : ℤ)) := by
-            rintro ⟨q, hq⟩
-            push_cast at hq
-            have hjN_lt : j < N := by omega
-            have hmN_le : m ≤ N := by omega
-            have hq0 : q = 0 := by nlinarith
-            subst hq0
-            simp at hq
-            omega
-          simp only [hndvd1, hjm, ↓reduceIte]
-  · simp only [Finset.mem_Ico]; omega
-  · simp only [Finset.mem_insert, Finset.mem_Ico]; omega
+  rw [hsplit, Finset.sum_insert (by simp [Finset.mem_Ico]; omega),
+      Finset.sum_insert (by simp [Finset.mem_Ico])]
+  have h0 : 2 * Real.cos (Real.pi * (j : ℝ) * ((0 : ℕ) : ℝ) / (N : ℝ)) * r2rCoeff .dctI n 0 m = 2 := by
+    simp [r2rCoeff]
+  have hNterm : 2 * Real.cos (Real.pi * (j : ℝ) * (N : ℝ) / (N : ℝ)) * r2rCoeff .dctI n N m =
+      (-1 : ℝ) ^ ((j : ℤ) - (m : ℤ)) + (-1 : ℝ) ^ ((j : ℤ) + (m : ℤ)) := by
+    simp only [r2rCoeff, hN0, ↓reduceIte, N]
+    rw [show Real.pi * (j : ℝ) * (N : ℝ) / (N : ℝ) = (j : ℝ) * Real.pi by field_simp [hNr],
+        Real.cos_nat_mul_pi, ← zpow_natCast (-1 : ℝ) j, ← zpow_natCast (-1 : ℝ) m]
+    have h1 := (zpow_add₀ (by norm_num : (-1 : ℝ) ≠ 0) (j : ℤ) (m : ℤ)).symm
+    have h2 := zpow_neg_one_eq ((j : ℤ) - (m : ℤ)) ((j : ℤ) + (m : ℤ)) ⟨-m, by omega⟩
+    linarith
+  have hmid : ∑ k ∈ Finset.Ico 1 N,
+      2 * Real.cos (Real.pi * (j : ℝ) * (k : ℝ) / (N : ℝ)) * r2rCoeff .dctI n k m =
+      2 * ∑ k ∈ Finset.Ico 1 N, Real.cos (Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * (k : ℝ) / (N : ℝ)) +
+      2 * ∑ k ∈ Finset.Ico 1 N, Real.cos (Real.pi * (((j : ℤ) + (m : ℤ) : ℤ) : ℝ) * (k : ℝ) / (N : ℝ)) := by
+    rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_add_distrib]
+    refine Finset.sum_congr rfl fun k hk => ?_
+    rw [Finset.mem_Ico] at hk
+    simp only [r2rCoeff, show k ≠ 0 by omega, show k ≠ N by omega, ↓reduceIte, N]
+    rw [two_cos_mul_cos]; exact (two_cos_pair_congr (by push_cast; ring) (by push_cast; ring)).1
+  have hcl1 := sum_cos_pi_div_closed N hN ((j : ℤ) - (m : ℤ))
+  have hcl2 := sum_cos_pi_div_closed N hN ((j : ℤ) + (m : ℤ))
+  rw [h0, hNterm, hmid, show 2 + ((-1 : ℝ) ^ ((j : ℤ) - (m : ℤ)) + (-1 : ℝ) ^ ((j : ℤ) + (m : ℤ)) +
+    (2 * ∑ k ∈ Finset.Ico 1 N, Real.cos (Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * (k : ℝ) / (N : ℝ)) +
+     2 * ∑ k ∈ Finset.Ico 1 N, Real.cos (Real.pi * (((j : ℤ) + (m : ℤ) : ℤ) : ℝ) * (k : ℝ) / (N : ℝ)))) =
+    (if ((2 * N : ℕ) : ℤ) ∣ ((j : ℤ) - (m : ℤ)) then ((2 * N : ℕ) : ℝ) else 0) +
+    (if ((2 * N : ℕ) : ℤ) ∣ ((j : ℤ) + (m : ℤ)) then ((2 * N : ℕ) : ℝ) else 0) by linarith]
+  by_cases hjm : j = m
+  · subst hjm; simp only [sub_self, dvd_zero, ↓reduceIte]
+    by_cases hbd : j = 0 ∨ j = N
+    · rcases hbd with rfl | rfl
+      · simp; ring
+      · have hdvd : ((2 * N : ℕ) : ℤ) ∣ ((N : ℤ) + (N : ℤ)) := ⟨1, by push_cast; ring⟩
+        simp only [hdvd, show (N = 0 ∨ N = n - 1) from .inr rfl, ↓reduceIte]; ring
+    · have hnd : ¬ ((2 * N : ℕ) : ℤ) ∣ ((j : ℤ) + (j : ℤ)) :=
+        not_dvd_two_mul_of_pos_lt (d := (j : ℤ) + (j : ℤ)) (by omega) (by omega)
+      simp only [show ¬(j = 0 ∨ j = n - 1) from hbd, hnd, ↓reduceIte]; ring
+  · have hnd1 : ¬ ((2 * N : ℕ) : ℤ) ∣ ((j : ℤ) - (m : ℤ)) := by
+      rcases (by omega : m < j ∨ j < m) with hlt | hlt
+      · exact not_dvd_two_mul_of_pos_lt (d := (j : ℤ) - (m : ℤ)) (by omega) (by omega)
+      · rw [← dvd_neg]; simpa using not_dvd_two_mul_of_pos_lt (N := N) (d := (m : ℤ) - (j : ℤ)) (by omega) (by omega)
+    have hnd2 : ¬ ((2 * N : ℕ) : ℤ) ∣ ((j : ℤ) + (m : ℤ)) :=
+      not_dvd_two_mul_of_pos_lt (d := (j : ℤ) + (m : ℤ)) (by omega) (by omega)
+    simp only [hjm, hnd1, hnd2, ↓reduceIte, add_zero, mul_zero]
 
 private lemma r2r_kernel_dstI (n j m : ℕ) (hn : 1 ≤ n) (hj : j < n) (hm : m < n) :
     ∑ k ∈ Finset.range n, r2rCoeff .dstI n j k * r2rCoeff .dstI n k m =
       if j = m then ((2 * (n + 1) : ℕ) : ℝ) else 0 := by
   set N := n + 1
-  have hN : 0 < N := by omega
-  have hshift :
-      ∑ k ∈ Finset.range n, r2rCoeff .dstI n j k * r2rCoeff .dstI n k m =
-        2 * ∑ k ∈ Finset.Ico 1 N,
-            Real.cos (Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * (k : ℝ) / (N : ℝ)) -
-        2 * ∑ k ∈ Finset.Ico 1 N,
-            Real.cos (Real.pi * (((j : ℤ) + (m : ℤ) + 2 : ℤ) : ℝ) * (k : ℝ) / (N : ℝ)) := by
-    rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_sub_distrib]
-    refine Finset.sum_nbij (· + 1) ?_ ?_ ?_ ?_
-    · intro k hk; simp only [Finset.mem_range, Finset.mem_Ico] at hk ⊢; omega
-    · intro a _ b _ hEq; dsimp only at hEq; omega
-    · intro k hk
-      simp only [Finset.mem_coe, Finset.mem_Ico] at hk
-      refine ⟨k - 1, ?_, ?_⟩
-      · simp only [Finset.mem_coe, Finset.mem_range]; omega
-      · dsimp only; omega
-    · intro k _
-      simp only [r2rCoeff, N]
-      rw [two_sin_mul_sin]
-      have hsub :
-          Real.pi * ((j : ℝ) + 1) * ((k : ℝ) + 1) / ((n + 1 : ℕ) : ℝ) -
-            Real.pi * ((k : ℝ) + 1) * ((m : ℝ) + 1) / ((n + 1 : ℕ) : ℝ) =
-              Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * ((k + 1 : ℕ) : ℝ) / ((n + 1 : ℕ) : ℝ) := by
-        push_cast; ring
-      have hadd :
-          Real.pi * ((j : ℝ) + 1) * ((k : ℝ) + 1) / ((n + 1 : ℕ) : ℝ) +
-            Real.pi * ((k : ℝ) + 1) * ((m : ℝ) + 1) / ((n + 1 : ℕ) : ℝ) =
-              Real.pi * (((j : ℤ) + (m : ℤ) + 2 : ℤ) : ℝ) * ((k + 1 : ℕ) : ℝ) / ((n + 1 : ℕ) : ℝ) := by
-        push_cast; ring
-      rw [hsub, hadd]
-  rw [hshift]
-  have hcl1 := sum_cos_pi_div_closed N hN ((j : ℤ) - (m : ℤ))
-  have hcl2 := sum_cos_pi_div_closed N hN ((j : ℤ) + (m : ℤ) + 2)
-  have hz : (-1 : ℝ) ^ ((j : ℤ) - (m : ℤ)) = (-1 : ℝ) ^ ((j : ℤ) + (m : ℤ) + 2) :=
-    zpow_neg_one_eq _ _ ⟨-(m + 1), by omega⟩
-  have hndvd2 : ¬ ((2 * N : ℕ) : ℤ) ∣ ((j : ℤ) + (m : ℤ) + 2) :=
-    not_dvd_two_mul_of_pos_lt (by omega) (by omega)
-  simp only [hndvd2, ↓reduceIte] at hcl2
-  have hdvd1 := dvd_two_mul_iff_eq_of_lt (N := N) (j := j) (m := m) (by omega) (by omega)
-  simp only [hdvd1] at hcl1
-  linarith
+  have hshift : ∑ k ∈ Finset.range n, r2rCoeff .dstI n j k * r2rCoeff .dstI n k m =
+      2 * ∑ k ∈ Finset.Ico 1 N, Real.cos (Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * (k : ℝ) / (N : ℝ)) -
+      2 * ∑ k ∈ Finset.Ico 1 N, Real.cos (Real.pi * (((j : ℤ) + (m : ℤ) + 2 : ℤ) : ℝ) * (k : ℝ) / (N : ℝ)) := by
+    rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_sub_distrib,
+        ← sum_range_succ_eq_Ico _ n]
+    refine Finset.sum_congr rfl fun k _ => ?_
+    simp only [r2rCoeff, N]; rw [two_sin_mul_sin]
+    exact (two_cos_pair_congr (by push_cast; ring) (by push_cast; ring)).2
+  have hcl1 := sum_cos_pi_div_closed N (by omega) ((j : ℤ) - (m : ℤ))
+  have hcl2 := sum_cos_pi_div_closed N (by omega) ((j : ℤ) + (m : ℤ) + 2)
+  have hz := zpow_neg_one_eq ((j : ℤ) - (m : ℤ)) ((j : ℤ) + (m : ℤ) + 2) ⟨-(m + 1), by omega⟩
+  have hnd2 := not_dvd_two_mul_of_pos_lt (N := N) (d := (j : ℤ) + (m : ℤ) + 2) (by omega) (by omega)
+  simp only [hnd2, ↓reduceIte] at hcl2
+  simp only [dvd_two_mul_iff_eq_of_lt (N := N) (j := j) (m := m) (by omega) (by omega)] at hcl1
+  rw [hshift]; linarith
 
 private lemma r2r_kernel_dctII_dctIII (n j m : ℕ) (hn : 1 ≤ n) (hj : j < n) (hm : m < n) :
     ∑ k ∈ Finset.range n, r2rCoeff .dctII n j k * r2rCoeff .dctIII n k m =
@@ -666,84 +602,44 @@ private lemma r2r_kernel_dctII_dctIII (n j m : ℕ) (hn : 1 ≤ n) (hj : j < n) 
     ext k; simp only [Finset.mem_range, Finset.mem_insert, Finset.mem_Ico]; omega
   rw [hsplit, Finset.sum_insert (by simp)]
   have h0 : r2rCoeff .dctII n j 0 * r2rCoeff .dctIII n 0 m = 2 := by simp [r2rCoeff]
-  have hmid :
-      ∑ k ∈ Finset.Ico 1 n, r2rCoeff .dctII n j k * r2rCoeff .dctIII n k m =
-        2 * ∑ k ∈ Finset.Ico 1 n,
-            Real.cos (Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * (k : ℝ) / (n : ℝ)) +
-        2 * ∑ k ∈ Finset.Ico 1 n,
-            Real.cos (Real.pi * (((j : ℤ) + (m : ℤ) + 1 : ℤ) : ℝ) * (k : ℝ) / (n : ℝ)) := by
+  have hmid : ∑ k ∈ Finset.Ico 1 n, r2rCoeff .dctII n j k * r2rCoeff .dctIII n k m =
+      2 * ∑ k ∈ Finset.Ico 1 n, Real.cos (Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * (k : ℝ) / (n : ℝ)) +
+      2 * ∑ k ∈ Finset.Ico 1 n, Real.cos (Real.pi * (((j : ℤ) + (m : ℤ) + 1 : ℤ) : ℝ) * (k : ℝ) / (n : ℝ)) := by
     rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_add_distrib]
     refine Finset.sum_congr rfl fun k hk => ?_
-    rw [Finset.mem_Ico] at hk
-    have hk0 : k ≠ 0 := by omega
-    simp only [r2rCoeff, hk0, ↓reduceIte]
-    rw [two_cos_mul_cos]
-    have hsub :
-        Real.pi * ((j : ℝ) + 1 / 2) * (k : ℝ) / (n : ℝ) -
-          Real.pi * (k : ℝ) * ((m : ℝ) + 1 / 2) / (n : ℝ) =
-            Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * (k : ℝ) / (n : ℝ) := by push_cast; ring
-    have hadd :
-        Real.pi * ((j : ℝ) + 1 / 2) * (k : ℝ) / (n : ℝ) +
-          Real.pi * (k : ℝ) * ((m : ℝ) + 1 / 2) / (n : ℝ) =
-            Real.pi * (((j : ℤ) + (m : ℤ) + 1 : ℤ) : ℝ) * (k : ℝ) / (n : ℝ) := by push_cast; ring
-    rw [hsub, hadd]
+    rw [Finset.mem_Ico] at hk; simp only [r2rCoeff, show k ≠ 0 by omega, ↓reduceIte]
+    rw [two_cos_mul_cos]; exact (two_cos_pair_congr (by push_cast; ring) (by push_cast; ring)).1
   have hcl1 := sum_cos_pi_div_closed n (by omega) ((j : ℤ) - (m : ℤ))
   have hcl2 := sum_cos_pi_div_closed n (by omega) ((j : ℤ) + (m : ℤ) + 1)
-  have hcancel :
-      (-1 : ℝ) ^ ((j : ℤ) - (m : ℤ)) + (-1 : ℝ) ^ ((j : ℤ) + (m : ℤ) + 1) = 0 :=
-    zpow_neg_one_add_cancel _ _ ⟨-(m + 1), by omega⟩
-  have hndvd2 : ¬ ((2 * n : ℕ) : ℤ) ∣ ((j : ℤ) + (m : ℤ) + 1) :=
-    not_dvd_two_mul_of_pos_lt (by omega) (by omega)
-  simp only [hndvd2, ↓reduceIte] at hcl2
-  have hdvd1 := dvd_two_mul_iff_eq_of_lt (N := n) hj hm
-  simp only [hdvd1] at hcl1
-  rw [h0, hmid]
-  linarith
+  have hcancel := zpow_neg_one_add_cancel ((j : ℤ) - (m : ℤ)) ((j : ℤ) + (m : ℤ) + 1) ⟨-(m + 1), by omega⟩
+  have hnd2 := not_dvd_two_mul_of_pos_lt (N := n) (d := (j : ℤ) + (m : ℤ) + 1) (by omega) (by omega)
+  simp only [hnd2, ↓reduceIte] at hcl2
+  simp only [dvd_two_mul_iff_eq_of_lt (N := n) hj hm] at hcl1
+  rw [h0, hmid]; linarith
 
 private lemma r2r_kernel_dctIII_dctII (n j m : ℕ) (hn : 1 ≤ n) (hj : j < n) (hm : m < n) :
     ∑ k ∈ Finset.range n, r2rCoeff .dctIII n j k * r2rCoeff .dctII n k m =
       if j = m then ((2 * n : ℕ) : ℝ) else 0 := by
-  by_cases hj0 : j = 0
-  · subst hj0
-    have hsum :
-        ∑ k ∈ Finset.range n, r2rCoeff .dctIII n 0 k * r2rCoeff .dctII n k m =
-          2 * ∑ k ∈ Finset.range n,
-              Real.cos (Real.pi * ((m : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) := by
-      rw [Finset.mul_sum]
-      refine Finset.sum_congr rfl fun k _ => ?_
-      simp only [r2rCoeff, ↓reduceIte, one_mul]
-      congr 2; push_cast; ring
-    rw [hsum, two_mul_sum_cos_half_small n (by omega) (m : ℤ) (by omega) (by omega)]
-    by_cases hm0 : m = 0
-    · subst hm0; simp
-    · simp [hm0, Ne.symm hm0]
-  · have hsum :
-        ∑ k ∈ Finset.range n, r2rCoeff .dctIII n j k * r2rCoeff .dctII n k m =
-          2 * ∑ k ∈ Finset.range n,
-              Real.cos (Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) +
-          2 * ∑ k ∈ Finset.range n,
-              Real.cos (Real.pi * (((j : ℤ) + (m : ℤ) : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) := by
-      rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_add_distrib]
-      refine Finset.sum_congr rfl fun k _ => ?_
-      simp only [r2rCoeff, hj0, ↓reduceIte]
-      rw [two_cos_mul_cos]
-      have hsub :
-          Real.pi * (j : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ) -
-            Real.pi * ((k : ℝ) + 1 / 2) * (m : ℝ) / (n : ℝ) =
-              Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ) := by
-        push_cast; ring
-      have hadd :
-          Real.pi * (j : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ) +
-            Real.pi * ((k : ℝ) + 1 / 2) * (m : ℝ) / (n : ℝ) =
-              Real.pi * (((j : ℤ) + (m : ℤ) : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ) := by
-        push_cast; ring
-      rw [hsub, hadd]
-    rw [hsum,
-        two_mul_sum_cos_half_small n (by omega) ((j : ℤ) - (m : ℤ)) (by omega) (by omega),
-        two_mul_sum_cos_half_small n (by omega) ((j : ℤ) + (m : ℤ)) (by omega) (by omega)]
-    have hne2 : ((j : ℤ) + (m : ℤ)) ≠ 0 := by omega
-    have hiff : ((j : ℤ) - (m : ℤ) = 0) ↔ j = m := by omega
-    simp only [hne2, hiff, ↓reduceIte, add_zero]
+  have hfac : ∑ k ∈ Finset.range n, r2rCoeff .dctIII n j k * r2rCoeff .dctII n k m =
+      (if j = 0 then (1 / 2 : ℝ) else 1) *
+        ∑ k ∈ Finset.range n, 2 * Real.cos (Real.pi * (j : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) * r2rCoeff .dctII n k m := by
+    rw [Finset.mul_sum]; refine Finset.sum_congr rfl fun k _ => ?_; rw [r2rCoeff_dctIII_eq, mul_assoc]
+  rw [hfac]
+  have hsum : ∑ k ∈ Finset.range n,
+      2 * Real.cos (Real.pi * (j : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) * r2rCoeff .dctII n k m =
+      2 * ∑ k ∈ Finset.range n, Real.cos (Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) +
+      2 * ∑ k ∈ Finset.range n, Real.cos (Real.pi * (((j : ℤ) + (m : ℤ) : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) := by
+    rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_add_distrib]
+    refine Finset.sum_congr rfl fun k _ => ?_
+    simp only [r2rCoeff]; rw [two_cos_mul_cos]
+    exact (two_cos_pair_congr (by push_cast; ring) (by push_cast; ring)).1
+  rw [hsum, two_mul_sum_cos_half_small n (by omega) ((j : ℤ) - (m : ℤ)) (by omega) (by omega),
+      two_mul_sum_cos_half_small n (by omega) ((j : ℤ) + (m : ℤ)) (by omega) (by omega)]
+  by_cases hj0 : j = 0 <;> by_cases hm0 : m = 0
+  · subst hj0 hm0; simp; ring
+  · subst hj0; simp [hm0, Ne.symm hm0]
+  · subst hm0; simp [hj0]
+  · simp [hj0, show ((j : ℤ) + (m : ℤ)) ≠ 0 by omega, show ((j : ℤ) - (m : ℤ) = 0) ↔ j = m by omega]
 
 private lemma r2r_kernel_iv_eval (n j m : ℕ) (hn : 1 ≤ n) (hj : j < n) (hm : m < n) :
     (2 * ∑ k ∈ Finset.range n,
@@ -753,9 +649,8 @@ private lemma r2r_kernel_iv_eval (n j m : ℕ) (hn : 1 ≤ n) (hj : j < n) (hm :
         Real.cos (Real.pi * (((j : ℤ) + (m : ℤ) + 1 : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) = 0) := by
   have h1 := two_mul_sum_cos_half_small n (by omega) ((j : ℤ) - (m : ℤ)) (by omega) (by omega)
   have h2 := two_mul_sum_cos_half_small n (by omega) ((j : ℤ) + (m : ℤ) + 1) (by omega) (by omega)
-  have hne2 : ((j : ℤ) + (m : ℤ) + 1) ≠ 0 := by omega
-  have hiff : ((j : ℤ) - (m : ℤ) = 0) ↔ j = m := by omega
-  simp only [hne2, hiff, ↓reduceIte] at h1 h2
+  simp only [show ((j : ℤ) + (m : ℤ) + 1) ≠ 0 by omega,
+    show ((j : ℤ) - (m : ℤ) = 0) ↔ j = m by omega, ↓reduceIte] at h1 h2
   exact ⟨h1, h2⟩
 
 private lemma r2r_iv_angle (n j m k : ℕ) :
@@ -764,38 +659,26 @@ private lemma r2r_iv_angle (n j m k : ℕ) :
         Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) ∧
     (Real.pi * ((j : ℝ) + 1 / 2) * ((k : ℝ) + 1 / 2) / (n : ℝ) +
       Real.pi * ((k : ℝ) + 1 / 2) * ((m : ℝ) + 1 / 2) / (n : ℝ) =
-        Real.pi * (((j : ℤ) + (m : ℤ) + 1 : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) := by
-  constructor <;> (push_cast; ring)
+        Real.pi * (((j : ℤ) + (m : ℤ) + 1 : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) :=
+  ⟨by push_cast; ring, by push_cast; ring⟩
 
 private lemma r2r_kernel_dctIV (n j m : ℕ) (hn : 1 ≤ n) (hj : j < n) (hm : m < n) :
     ∑ k ∈ Finset.range n, r2rCoeff .dctIV n j k * r2rCoeff .dctIV n k m =
       if j = m then ((2 * n : ℕ) : ℝ) else 0 := by
-  have hsum :
-      ∑ k ∈ Finset.range n, r2rCoeff .dctIV n j k * r2rCoeff .dctIV n k m =
-        2 * ∑ k ∈ Finset.range n,
-            Real.cos (Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) +
-        2 * ∑ k ∈ Finset.range n,
-            Real.cos (Real.pi * (((j : ℤ) + (m : ℤ) + 1 : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) := by
-    rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_add_distrib]
-    refine Finset.sum_congr rfl fun k _ => ?_
-    simp only [r2rCoeff]; rw [two_cos_mul_cos, (r2r_iv_angle n j m k).1, (r2r_iv_angle n j m k).2]
   obtain ⟨h1, h2⟩ := r2r_kernel_iv_eval n j m hn hj hm
-  rw [hsum, h1, h2, add_zero]
+  rw [← add_zero (if j = m then ((2 * n : ℕ) : ℝ) else 0), ← h1, ← h2,
+      Finset.mul_sum, Finset.mul_sum, ← Finset.sum_add_distrib]
+  refine Finset.sum_congr rfl fun k _ => ?_
+  simp only [r2rCoeff]; rw [two_cos_mul_cos, (r2r_iv_angle n j m k).1, (r2r_iv_angle n j m k).2]
 
 private lemma r2r_kernel_dstIV (n j m : ℕ) (hn : 1 ≤ n) (hj : j < n) (hm : m < n) :
     ∑ k ∈ Finset.range n, r2rCoeff .dstIV n j k * r2rCoeff .dstIV n k m =
       if j = m then ((2 * n : ℕ) : ℝ) else 0 := by
-  have hsum :
-      ∑ k ∈ Finset.range n, r2rCoeff .dstIV n j k * r2rCoeff .dstIV n k m =
-        2 * ∑ k ∈ Finset.range n,
-            Real.cos (Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) -
-        2 * ∑ k ∈ Finset.range n,
-            Real.cos (Real.pi * (((j : ℤ) + (m : ℤ) + 1 : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) := by
-    rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_sub_distrib]
-    refine Finset.sum_congr rfl fun k _ => ?_
-    simp only [r2rCoeff]; rw [two_sin_mul_sin, (r2r_iv_angle n j m k).1, (r2r_iv_angle n j m k).2]
   obtain ⟨h1, h2⟩ := r2r_kernel_iv_eval n j m hn hj hm
-  rw [hsum, h1, h2, sub_zero]
+  rw [← sub_zero (if j = m then ((2 * n : ℕ) : ℝ) else 0), ← h1, ← h2,
+      Finset.mul_sum, Finset.mul_sum, ← Finset.sum_sub_distrib]
+  refine Finset.sum_congr rfl fun k _ => ?_
+  simp only [r2rCoeff]; rw [two_sin_mul_sin, (r2r_iv_angle n j m k).1, (r2r_iv_angle n j m k).2]
 
 private lemma r2r_kernel_dstII_dstIII (n j m : ℕ) (hn : 1 ≤ n) (hj : j < n) (hm : m < n) :
     ∑ k ∈ Finset.range n, r2rCoeff .dstII n j k * r2rCoeff .dstIII n k m =
@@ -803,150 +686,69 @@ private lemma r2r_kernel_dstII_dstIII (n j m : ℕ) (hn : 1 ≤ n) (hj : j < n) 
   have hsplit : Finset.range n = insert (n - 1) (Finset.range (n - 1)) := by
     ext k; simp only [Finset.mem_range, Finset.mem_insert]; omega
   rw [hsplit, Finset.sum_insert (by simp)]
-  have hlast :
-      r2rCoeff .dstII n j (n - 1) * r2rCoeff .dstIII n (n - 1) m =
-        2 * (-1 : ℝ) ^ ((j : ℤ) - (m : ℤ)) := by
+  have hlast : r2rCoeff .dstII n j (n - 1) * r2rCoeff .dstIII n (n - 1) m =
+      2 * (-1 : ℝ) ^ ((j : ℤ) - (m : ℤ)) := by
     simp only [r2rCoeff, ↓reduceIte]
     have hn0 : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
-    have hcast : ((n - 1 : ℕ) : ℝ) + 1 = (n : ℝ) := by
-      rw [Nat.cast_sub hn]; push_cast; ring
-    have harg :
-        Real.pi * ((j : ℝ) + 1 / 2) * (((n - 1 : ℕ) : ℝ) + 1) / (n : ℝ) =
-          Real.pi / 2 + (j : ℝ) * Real.pi := by
-      rw [hcast]; field_simp [hn0]; ring
-    rw [harg, Real.sin_add_nat_mul_pi, Real.sin_pi_div_two, mul_one,
-        ← zpow_natCast (-1 : ℝ) j, ← zpow_natCast (-1 : ℝ) m, mul_assoc,
-        ← zpow_add₀ (by norm_num)]
-    have hz : (-1 : ℝ) ^ ((j : ℤ) + (m : ℤ)) = (-1 : ℝ) ^ ((j : ℤ) - (m : ℤ)) :=
-      zpow_neg_one_eq _ _ ⟨m, by omega⟩
-    rw [hz]
-  have hmid :
-      ∑ k ∈ Finset.range (n - 1), r2rCoeff .dstII n j k * r2rCoeff .dstIII n k m =
-        2 * ∑ k ∈ Finset.Ico 1 n,
-            Real.cos (Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * (k : ℝ) / (n : ℝ)) -
-        2 * ∑ k ∈ Finset.Ico 1 n,
-            Real.cos (Real.pi * (((j : ℤ) + (m : ℤ) + 1 : ℤ) : ℝ) * (k : ℝ) / (n : ℝ)) := by
-    rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_sub_distrib]
-    refine Finset.sum_nbij (· + 1) ?_ ?_ ?_ ?_
-    · intro k hk; simp only [Finset.mem_range, Finset.mem_Ico] at hk ⊢; omega
-    · intro a _ b _ hEq; dsimp only at hEq; omega
-    · intro k hk
-      simp only [Finset.mem_coe, Finset.mem_Ico] at hk
-      refine ⟨k - 1, ?_, ?_⟩
-      · simp only [Finset.mem_coe, Finset.mem_range]; omega
-      · dsimp only; omega
-    · intro k hk
-      rw [Finset.mem_range] at hk
-      have hne : k ≠ n - 1 := by omega
-      simp only [r2rCoeff, hne, ↓reduceIte]
-      rw [two_sin_mul_sin]
-      have hsub :
-          Real.pi * ((j : ℝ) + 1 / 2) * ((k : ℝ) + 1) / (n : ℝ) -
-            Real.pi * ((k : ℝ) + 1) * ((m : ℝ) + 1 / 2) / (n : ℝ) =
-              Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * ((k + 1 : ℕ) : ℝ) / (n : ℝ) := by
-        push_cast; ring
-      have hadd :
-          Real.pi * ((j : ℝ) + 1 / 2) * ((k : ℝ) + 1) / (n : ℝ) +
-            Real.pi * ((k : ℝ) + 1) * ((m : ℝ) + 1 / 2) / (n : ℝ) =
-              Real.pi * (((j : ℤ) + (m : ℤ) + 1 : ℤ) : ℝ) * ((k + 1 : ℕ) : ℝ) / (n : ℝ) := by
-        push_cast; ring
-      rw [hsub, hadd]
+    have hcast : ((n - 1 : ℕ) : ℝ) + 1 = (n : ℝ) := by exact_mod_cast Nat.sub_add_cancel hn
+    rw [show Real.pi * ((j : ℝ) + 1 / 2) * (((n - 1 : ℕ) : ℝ) + 1) / (n : ℝ) =
+      Real.pi / 2 + (j : ℝ) * Real.pi by rw [hcast]; field_simp [hn0]; ring,
+      Real.sin_add_nat_mul_pi, Real.sin_pi_div_two, mul_one,
+      ← zpow_natCast (-1 : ℝ) j, ← zpow_natCast (-1 : ℝ) m, mul_assoc, ← zpow_add₀ (by norm_num),
+      zpow_neg_one_eq ((j : ℤ) + (m : ℤ)) ((j : ℤ) - (m : ℤ)) ⟨m, by omega⟩]
+  have hmid : ∑ k ∈ Finset.range (n - 1), r2rCoeff .dstII n j k * r2rCoeff .dstIII n k m =
+      2 * ∑ k ∈ Finset.Ico 1 n, Real.cos (Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * (k : ℝ) / (n : ℝ)) -
+      2 * ∑ k ∈ Finset.Ico 1 n, Real.cos (Real.pi * (((j : ℤ) + (m : ℤ) + 1 : ℤ) : ℝ) * (k : ℝ) / (n : ℝ)) := by
+    rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_sub_distrib,
+        show n = n - 1 + 1 by omega, ← sum_range_succ_eq_Ico _ (n - 1)]
+    refine Finset.sum_congr rfl fun k hk => ?_
+    rw [Finset.mem_range] at hk
+    have hsub : n - 1 + 1 - 1 = n - 1 := by omega
+    simp only [r2rCoeff, hsub, show k ≠ n - 1 by omega, ↓reduceIte]
+    rw [two_sin_mul_sin]; exact (two_cos_pair_congr (by push_cast; ring) (by push_cast; ring)).2
   have hcl1 := sum_cos_pi_div_closed n (by omega) ((j : ℤ) - (m : ℤ))
   have hcl2 := sum_cos_pi_div_closed n (by omega) ((j : ℤ) + (m : ℤ) + 1)
-  have hcancel :
-      (-1 : ℝ) ^ ((j : ℤ) - (m : ℤ)) + (-1 : ℝ) ^ ((j : ℤ) + (m : ℤ) + 1) = 0 :=
-    zpow_neg_one_add_cancel _ _ ⟨-(m + 1), by omega⟩
-  have hndvd2 : ¬ ((2 * n : ℕ) : ℤ) ∣ ((j : ℤ) + (m : ℤ) + 1) :=
-    not_dvd_two_mul_of_pos_lt (by omega) (by omega)
-  simp only [hndvd2, ↓reduceIte] at hcl2
-  have hdvd1 := dvd_two_mul_iff_eq_of_lt (N := n) hj hm
-  simp only [hdvd1] at hcl1
-  rw [hlast, hmid]
-  linarith
+  have hcancel := zpow_neg_one_add_cancel ((j : ℤ) - (m : ℤ)) ((j : ℤ) + (m : ℤ) + 1) ⟨-(m + 1), by omega⟩
+  have hnd2 := not_dvd_two_mul_of_pos_lt (N := n) (d := (j : ℤ) + (m : ℤ) + 1) (by omega) (by omega)
+  simp only [hnd2, ↓reduceIte] at hcl2
+  simp only [dvd_two_mul_iff_eq_of_lt (N := n) hj hm] at hcl1
+  rw [hlast, hmid]; linarith
 
 private lemma r2r_kernel_dstIII_dstII (n j m : ℕ) (hn : 1 ≤ n) (hj : j < n) (hm : m < n) :
     ∑ k ∈ Finset.range n, r2rCoeff .dstIII n j k * r2rCoeff .dstII n k m =
       if j = m then ((2 * n : ℕ) : ℝ) else 0 := by
-  by_cases hjlast : j = n - 1
-  · subst hjlast
-    have hsum :
-        ∑ k ∈ Finset.range n, r2rCoeff .dstIII n (n - 1) k * r2rCoeff .dstII n k m =
-          (1 / 2 : ℝ) *
-            (2 * ∑ k ∈ Finset.range n,
-                Real.cos (Real.pi * (((n : ℤ) - (m : ℤ) - 1 : ℤ) : ℝ) *
-                  ((k : ℝ) + 1 / 2) / (n : ℝ)) -
-             2 * ∑ k ∈ Finset.range n,
-                Real.cos (Real.pi * (((n : ℤ) + (m : ℤ) + 1 : ℤ) : ℝ) *
-                  ((k : ℝ) + 1 / 2) / (n : ℝ))) := by
-      rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_sub_distrib, Finset.mul_sum]
-      refine Finset.sum_congr rfl fun k _ => ?_
-      simp only [r2rCoeff, ↓reduceIte]
-      have hn0 : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
-      have hpow : (-1 : ℝ) ^ k = Real.sin (Real.pi * (n : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) := by
-        have harg :
-            Real.pi * (n : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ) =
-              Real.pi / 2 + (k : ℝ) * Real.pi := by
-          field_simp [hn0]; ring
-        rw [harg, Real.sin_add_nat_mul_pi, Real.sin_pi_div_two, mul_one]
-      have hprod := two_sin_mul_sin
-        (Real.pi * (n : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ))
-        (Real.pi * ((k : ℝ) + 1 / 2) * ((m : ℝ) + 1) / (n : ℝ))
-      have hsub :
-          Real.pi * (n : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ) -
-            Real.pi * ((k : ℝ) + 1 / 2) * ((m : ℝ) + 1) / (n : ℝ) =
-              Real.pi * (((n : ℤ) - (m : ℤ) - 1 : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ) := by
-        push_cast; ring
-      have hadd :
-          Real.pi * (n : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ) +
-            Real.pi * ((k : ℝ) + 1 / 2) * ((m : ℝ) + 1) / (n : ℝ) =
-              Real.pi * (((n : ℤ) + (m : ℤ) + 1 : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ) := by
-        push_cast; ring
-      rw [hsub, hadd] at hprod
-      rw [hpow]
-      linarith
-    rw [hsum, two_mul_sum_cos_half_small n (by omega) ((n : ℤ) - (m : ℤ) - 1) (by omega) (by omega)]
-    by_cases hmlast : m = n - 1
-    · subst hmlast
-      have hz : ((n : ℤ) - ((n - 1 : ℕ) : ℤ) - 1) = 0 := by omega
-      have h2n : (((n : ℤ) + ((n - 1 : ℕ) : ℤ) + 1 : ℤ) : ℝ) = ((2 * n : ℕ) : ℝ) := by
-        have h2nz : ((n : ℤ) + ((n - 1 : ℕ) : ℤ) + 1) = ((2 * n : ℕ) : ℤ) := by omega
-        exact_mod_cast h2nz
-      simp_rw [h2n]
-      rw [two_mul_sum_cos_half_two_N n (by omega)]
-      simp only [hz, ↓reduceIte]
-      ring
-    · rw [two_mul_sum_cos_half_small n (by omega) ((n : ℤ) + (m : ℤ) + 1) (by omega) (by omega)]
-      have hne1 : ((n : ℤ) - (m : ℤ) - 1) ≠ 0 := by omega
-      have hne2 : ((n : ℤ) + (m : ℤ) + 1) ≠ 0 := by omega
-      simp only [hne1, hne2, Ne.symm hmlast, ↓reduceIte]
-      ring
-  · have hsum :
-        ∑ k ∈ Finset.range n, r2rCoeff .dstIII n j k * r2rCoeff .dstII n k m =
-          2 * ∑ k ∈ Finset.range n,
-              Real.cos (Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) -
-          2 * ∑ k ∈ Finset.range n,
-              Real.cos (Real.pi * (((j : ℤ) + (m : ℤ) + 2 : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) := by
-      rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_sub_distrib]
-      refine Finset.sum_congr rfl fun k _ => ?_
-      simp only [r2rCoeff, hjlast, ↓reduceIte]
-      rw [two_sin_mul_sin]
-      have hsub :
-          Real.pi * ((j : ℝ) + 1) * ((k : ℝ) + 1 / 2) / (n : ℝ) -
-            Real.pi * ((k : ℝ) + 1 / 2) * ((m : ℝ) + 1) / (n : ℝ) =
-              Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ) := by
-        push_cast; ring
-      have hadd :
-          Real.pi * ((j : ℝ) + 1) * ((k : ℝ) + 1 / 2) / (n : ℝ) +
-            Real.pi * ((k : ℝ) + 1 / 2) * ((m : ℝ) + 1) / (n : ℝ) =
-              Real.pi * (((j : ℤ) + (m : ℤ) + 2 : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ) := by
-        push_cast; ring
-      rw [hsub, hadd]
-    rw [hsum,
-        two_mul_sum_cos_half_small n (by omega) ((j : ℤ) - (m : ℤ)) (by omega) (by omega),
-        two_mul_sum_cos_half_small n (by omega) ((j : ℤ) + (m : ℤ) + 2) (by omega) (by omega)]
-    have hne2 : ((j : ℤ) + (m : ℤ) + 2) ≠ 0 := by omega
-    have hiff : ((j : ℤ) - (m : ℤ) = 0) ↔ j = m := by omega
-    simp only [hne2, hiff, ↓reduceIte, sub_zero]
+  have hfac : ∑ k ∈ Finset.range n, r2rCoeff .dstIII n j k * r2rCoeff .dstII n k m =
+      (if j = n - 1 then (1 / 2 : ℝ) else 1) *
+        ∑ k ∈ Finset.range n, 2 * Real.sin (Real.pi * ((j : ℝ) + 1) * ((k : ℝ) + 1 / 2) / (n : ℝ)) * r2rCoeff .dstII n k m := by
+    rw [Finset.mul_sum]; refine Finset.sum_congr rfl fun k _ => ?_; rw [r2rCoeff_dstIII_eq hn, mul_assoc]
+  rw [hfac]
+  have hsum : ∑ k ∈ Finset.range n,
+      2 * Real.sin (Real.pi * ((j : ℝ) + 1) * ((k : ℝ) + 1 / 2) / (n : ℝ)) * r2rCoeff .dstII n k m =
+      2 * ∑ k ∈ Finset.range n, Real.cos (Real.pi * (((j : ℤ) - (m : ℤ) : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) -
+      2 * ∑ k ∈ Finset.range n, Real.cos (Real.pi * (((j : ℤ) + (m : ℤ) + 2 : ℤ) : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ)) := by
+    rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_sub_distrib]
+    refine Finset.sum_congr rfl fun k _ => ?_
+    simp only [r2rCoeff]; rw [two_sin_mul_sin]
+    exact (two_cos_pair_congr (by push_cast; ring) (by push_cast; ring)).2
+  rw [hsum, two_mul_sum_cos_half_small n (by omega) ((j : ℤ) - (m : ℤ)) (by omega) (by omega)]
+  by_cases hjN : j = n - 1 <;> by_cases hmN : m = n - 1
+  · subst hjN hmN
+    have h2n : (((n - 1 : ℕ) : ℤ) + ((n - 1 : ℕ) : ℤ) + 2 : ℝ) = ((2 * n : ℕ) : ℝ) := by
+      exact_mod_cast (by omega : ((n - 1 : ℕ) : ℤ) + ((n - 1 : ℕ) : ℤ) + 2 = ((2 * n : ℕ) : ℤ))
+    simp_rw [show ((((n - 1 : ℕ) : ℤ) + ((n - 1 : ℕ) : ℤ) + 2 : ℤ) : ℝ) = ((2 * n : ℕ) : ℝ) by
+      push_cast at h2n ⊢; exact h2n]
+    rw [two_mul_sum_cos_half_two_N n (by omega)]; simp; ring
+  · subst hjN
+    rw [two_mul_sum_cos_half_small n (by omega) (((n - 1 : ℕ) : ℤ) + (m : ℤ) + 2) (by omega) (by omega)]
+    simp [Ne.symm hmN, show (((n - 1 : ℕ) : ℤ) - (m : ℤ)) ≠ 0 by omega,
+      show (((n - 1 : ℕ) : ℤ) + (m : ℤ) + 2) ≠ 0 by omega]
+  · subst hmN
+    rw [two_mul_sum_cos_half_small n (by omega) ((j : ℤ) + ((n - 1 : ℕ) : ℤ) + 2) (by omega) (by omega)]
+    simp [hjN, show ((j : ℤ) - ((n - 1 : ℕ) : ℤ)) ≠ 0 by omega,
+      show ((j : ℤ) + ((n - 1 : ℕ) : ℤ) + 2) ≠ 0 by omega]
+  · rw [two_mul_sum_cos_half_small n (by omega) ((j : ℤ) + (m : ℤ) + 2) (by omega) (by omega)]
+    simp [hjN, show ((j : ℤ) + (m : ℤ) + 2) ≠ 0 by omega,
+      show ((j : ℤ) - (m : ℤ) = 0) ↔ j = m by omega]
 
 private lemma r2r_kernel_orthogonal (kind : R2rKind) (n j m : ℕ)
     (hn : kind.ValidLen n) (hj : j < n) (hm : m < n) :

@@ -261,26 +261,23 @@ noncomputable def inputError (input : Layout N M) : Option Error := by
     else if ∃ a, input.dist.globalShape a = 0 then some .zeroGlobalExtent
     else if ¬ Canonical input then some .invalidInputLayout else none
 
+local macro "r2rErrorBody%" axes:term:max shape:term:max kinds:term:max
+    ok:term:max : term =>
+  `(if ($shape).isSome then some Error.unsupported
+    else if ($kinds).length ≠ 1 ∧ ($kinds).length ≠ ($axes).length then some Error.invalidKinds
+    else if ∀ pair ∈ ($axes).zip (if ($kinds).length = 1 then
+      List.replicate ($axes).length (($kinds).headD .dctI) else $kinds), $ok pair
+      then none else some Error.invalidShape)
+
 noncomputable def r2rError (full : Coord N) (axes : List (Fin N)) (shape : Option (List ℕ))
     (kinds : List R2rKind) : Option Error := by
-  classical
-  let pairs := axes.zip (if kinds.length = 1 then List.replicate axes.length (kinds.headD .dctI)
-    else kinds)
-  exact if shape.isSome then some .unsupported
-    else if kinds.length ≠ 1 ∧ kinds.length ≠ axes.length then some .invalidKinds
-    else if ∀ pair ∈ pairs, pair.2.ValidLen (full pair.1) then none else some .invalidShape
+  classical exact r2rErrorBody% axes shape kinds (fun pair => pair.2.ValidLen (full pair.1))
 
 /-- `R2rStages::prepare` also rejects a logical DFT length that does not fit `usize`. -/
 noncomputable def r2rErrorBounded (usizeMax : ℕ) (full : Coord N) (axes : List (Fin N))
     (shape : Option (List ℕ)) (kinds : List R2rKind) : Option Error := by
-  classical
-  let pairs := axes.zip (if kinds.length = 1 then List.replicate axes.length (kinds.headD .dctI)
-    else kinds)
-  exact if shape.isSome then some .unsupported
-    else if kinds.length ≠ 1 ∧ kinds.length ≠ axes.length then some .invalidKinds
-    else if ∀ pair ∈ pairs,
-      pair.2.ValidLen (full pair.1) ∧ pair.2.normalizationFactor (full pair.1) ≤ usizeMax
-      then none else some .invalidShape
+  classical exact r2rErrorBody% axes shape kinds (fun pair =>
+    pair.2.ValidLen (full pair.1) ∧ pair.2.normalizationFactor (full pair.1) ≤ usizeMax)
 
 theorem r2rErrorBounded_eq_r2rError_of_representable (usizeMax : ℕ) (full : Coord N)
     (axes : List (Fin N)) (shape : Option (List ℕ)) (kinds : List R2rKind)
@@ -289,20 +286,13 @@ theorem r2rErrorBounded_eq_r2rError_of_representable (usizeMax : ℕ) (full : Co
       pair.2.normalizationFactor (full pair.1) ≤ usizeMax) :
     r2rErrorBounded usizeMax full axes shape kinds = r2rError full axes shape kinds := by
   classical
-  have hvalid :
-      (∀ a b, (a, b) ∈ axes.zip (if kinds.length = 1 then
-          List.replicate axes.length (kinds.head?.getD .dctI) else kinds) →
-        b.ValidLen (full a) ∧ b.normalizationFactor (full a) ≤ usizeMax) ↔
-      (∀ a b, (a, b) ∈ axes.zip (if kinds.length = 1 then
-          List.replicate axes.length (kinds.head?.getD .dctI) else kinds) →
-        b.ValidLen (full a)) := by
-    constructor
-    · intro h a b hp
-      exact (h a b hp).1
-    · intro h a b hp
-      exact ⟨h a b hp, hrep (a, b) hp⟩
-  unfold r2rErrorBounded r2rError
-  simp [hvalid]
+  have hvalid : (∀ a b, (a, b) ∈ axes.zip (if kinds.length = 1 then
+      List.replicate axes.length (kinds.head?.getD .dctI) else kinds) →
+      b.ValidLen (full a) ∧ b.normalizationFactor (full a) ≤ usizeMax) ↔
+    (∀ a b, (a, b) ∈ axes.zip (if kinds.length = 1 then
+      List.replicate axes.length (kinds.head?.getD .dctI) else kinds) → b.ValidLen (full a)) :=
+    ⟨fun h a b hp => (h a b hp).1, fun h a b hp => ⟨h a b hp, hrep (a, b) hp⟩⟩
+  unfold r2rErrorBounded r2rError; simp [hvalid]
 
 inductive Provider where
   | cpu

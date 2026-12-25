@@ -179,23 +179,22 @@ def AsymmetricPreflightContract {k : Nat} {Err alpha : Type} (peerError : Err)
       | .error e => .error e
       | .ok _ => .error peerError)
 
+local macro "collectivePreflightStages%" mm:term:max prep:term:max
+    hdr:term:max rdy:term:max dsc:term:max agr:term:max tail:term : term =>
+  `((¬ CollectiveAgree Finset.univ $hdr true → ∀ r, $agr r = .error $mm) ∧
+    (CollectiveAgree Finset.univ $hdr true → CollectiveAllValid Finset.univ $rdy false →
+      ∀ r, $agr r = .error $prep) ∧
+    (CollectiveAgree Finset.univ $hdr true → CollectiveAllValid Finset.univ $rdy true →
+      ¬ CollectiveAgree Finset.univ $dsc true → ∀ r, $agr r = .error $mm) ∧
+    $tail)
+
 def CollectivePreflightContract {k : Nat} {Hdr Desc Err alpha : Type}
     (mismatchError preparationError peerError : Err)
     (header : Fin k → Hdr) (descReady : Fin k → Bool) (desc : Fin k → Desc)
     (localRes : Fin k → Except Err alpha) (agreed : Fin k → Except Err alpha) : Prop :=
-  (¬ CollectiveAgree Finset.univ header true →
-    ∀ r, agreed r = .error mismatchError) ∧
-  (CollectiveAgree Finset.univ header true →
-    CollectiveAllValid Finset.univ descReady false →
-      ∀ r, agreed r = .error preparationError) ∧
-  (CollectiveAgree Finset.univ header true →
-    CollectiveAllValid Finset.univ descReady true →
-      ¬ CollectiveAgree Finset.univ desc true →
-        ∀ r, agreed r = .error mismatchError) ∧
-  (CollectiveAgree Finset.univ header true →
-    CollectiveAllValid Finset.univ descReady true →
-      CollectiveAgree Finset.univ desc true →
-        AsymmetricPreflightContract peerError localRes agreed)
+  collectivePreflightStages% mismatchError preparationError header descReady desc agreed
+    (CollectiveAgree Finset.univ header true → CollectiveAllValid Finset.univ descReady true →
+      CollectiveAgree Finset.univ desc true → AsymmetricPreflightContract peerError localRes agreed)
 
 def P2pExecutionPreflightContract {k : Nat} {Hdr Desc Err alpha : Type}
     (mismatchError preparationError localReserveError peerError : Err)
@@ -206,25 +205,15 @@ def P2pExecutionPreflightContract {k : Nat} {Hdr Desc Err alpha : Type}
     match localRes r with
     | .error e => .error e
     | .ok v => if reserved r then .ok v else .error localReserveError
-  (¬ CollectiveAgree Finset.univ header true →
-    ∀ r, agreed r = .error mismatchError) ∧
-  (CollectiveAgree Finset.univ header true →
-    CollectiveAllValid Finset.univ descReady false →
-      ∀ r, agreed r = .error preparationError) ∧
-  (CollectiveAgree Finset.univ header true →
-    CollectiveAllValid Finset.univ descReady true →
-      ¬ CollectiveAgree Finset.univ desc true →
-        ∀ r, agreed r = .error mismatchError) ∧
-  (CollectiveAgree Finset.univ header true →
-    CollectiveAllValid Finset.univ descReady true →
+  collectivePreflightStages% mismatchError preparationError header descReady desc agreed
+    ((CollectiveAgree Finset.univ header true → CollectiveAllValid Finset.univ descReady true →
       CollectiveAgree Finset.univ desc true →
         CollectiveAllValid Finset.univ (fun r => (localRes r).isOk) false →
           AsymmetricPreflightContract peerError localRes agreed) ∧
-  (CollectiveAgree Finset.univ header true →
-    CollectiveAllValid Finset.univ descReady true →
-    CollectiveAgree Finset.univ desc true →
-    CollectiveAllValid Finset.univ (fun r => (localRes r).isOk) true →
-      AsymmetricPreflightContract peerError stage4Res agreed)
+    (CollectiveAgree Finset.univ header true → CollectiveAllValid Finset.univ descReady true →
+      CollectiveAgree Finset.univ desc true →
+        CollectiveAllValid Finset.univ (fun r => (localRes r).isOk) true →
+          AsymmetricPreflightContract peerError stage4Res agreed))
 
 def PreflightPreservesStateOnError {k : Nat} {Err alpha State : Type}
     (agreed : Fin k → Except Err alpha) (before after : Fin k → State) : Prop :=

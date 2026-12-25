@@ -253,44 +253,47 @@ theorem walkDfs_leaf_cleanup_fail_stop (reach : Reaches lim s front t) (rest : L
   simp [tick, enter, agreed, hard, path, parent, bytes, fresh, room, kind, opened, Result.bind,
     readLeafMetadata, cleanup]
 
+private theorem bind_ok {α : Type} {r : Result Unit} {k : Unit → Result α} {a : α}
+    (h : r.bind k = .ok a) : k () = .ok a := by
+  cases r <;> first | contradiction | exact h
+
+private theorem close_err_ne_ok {α : Type} {b : Bool} {a : α} : Result.close .err b ≠ .ok a := by
+  cases b <;> rintro ⟨⟩
+
+private theorem enter_guards {a : Cursor n} (eq : enter lim t v = .ok a) :
+    (!v.agreed || !v.hard || !validPathImpl v.path || v.path.dropLast != parentPath t) = false ∧
+    ¬(t.used + (String.intercalate "/" v.path).utf8ByteSize > lim.bytes ∨
+      missingFresh t v ∨ lim.objects ≤ (t.seen 0).length) := by
+  unfold enter at eq; dsimp only at eq
+  split at eq; · contradiction
+  split at eq; · contradiction
+  rename_i h1 h2; exact ⟨Bool.eq_false_iff.mpr h1, h2⟩
+
 theorem walkDfs_rejects_alias_or_cycle (reach : Reaches lim s front t) (rest : List (Event n))
     (repeatId : missingFresh t v) (u : Cursor n) :
     walkDfs lim s (front ++ .enter v :: rest) ≠ .ok u := by
-  apply no_success reach
-  intro a; simp [enter, repeatId]
+  apply no_success reach; exact fun _ eq => (enter_guards eq).2 (.inr (.inl repeatId))
 
 theorem walkDfs_rejects_nonhard_or_incomplete (reach : Reaches lim s front t)
     (rest : List (Event n)) (bad : v.hard = false ∨ v.kind = .other ∨
       ∃ l, v.kind = .dataset l ∧ l.metadata.committed = false) (u : Cursor n) :
     walkDfs lim s (front ++ .enter v :: rest) ≠ .ok u := by
-  apply no_success reach
-  intro a eq
-  unfold enter at eq; dsimp only at eq
-  split at eq; · contradiction
-  rename_i valid
-  split at eq; · contradiction
-  rcases bad with h | h | ⟨l, h, incomplete⟩
-  · simp [h] at valid
+  apply no_success reach; intro _ eq
+  have ⟨hv, h2⟩ := enter_guards eq
+  simp only [enter, hv, Bool.false_eq_true, h2, ↓reduceIte] at eq
+  rcases bad with h | h | ⟨l, h, inc⟩
+  · simp [h] at hv
   · rw [h] at eq; contradiction
-  · rw [h] at eq
-    cases ho : acquire v.opened <;> simp only [ho, Result.bind] at eq <;> try contradiction
-    have invalid : ¬ ValidLeafMetadata l.metadata := fun ok => Bool.noConfusion (incomplete.symm.trans ok.2.1)
-    simp only [readLeafMetadata, invalid, and_false, ↓reduceIte] at eq
-    split_ifs at eq
-    simp [Result.close] at eq
-    split_ifs at eq
+  · rw [h] at eq; dsimp only at eq; have eq := bind_ok eq
+    have inv : ¬ ValidLeafMetadata l.metadata := fun ok => Bool.noConfusion (inc.symm.trans ok.2.1)
+    simp only [readLeafMetadata, inv, and_false, ↓reduceIte] at eq
+    split_ifs at eq; exact close_err_ne_ok eq
 
 theorem walkDfs_rejects_limits (reach : Reaches lim s front t) (rest : List (Event n))
     (bad : lim.objects ≤ (t.seen 0).length ∨
       lim.bytes < t.used + (String.intercalate "/" v.path).utf8ByteSize) (u : Cursor n) :
     walkDfs lim s (front ++ .enter v :: rest) ≠ .ok u := by
-  apply no_success reach
-  intro a eq
-  unfold enter at eq; dsimp only at eq
-  split at eq; · contradiction
-  split at eq; · contradiction
-  rename_i room
-  exact room (by tauto)
+  apply no_success reach; exact fun _ eq => (enter_guards eq).2 (by tauto)
 
 /-- Declarative traversal certificate: the edge and leaf checks apply to the
 current ancestor path, seen sets and cumulative byte count, not to the result
@@ -341,32 +344,23 @@ theorem walkDfs_complete_on_valid_tree (valid : ValidWalk lim s front t) :
 theorem walkDfs_rejects_child_overflow (reach : Reaches lim s front t) (rest : List (Event n))
     (group : v.kind = .group) (bad : lim.objects < (t.seen 0).length + 1 + v.childCount)
     (u : Cursor n) : walkDfs lim s (front ++ .enter v :: rest) ≠ .ok u := by
-  apply no_success reach
-  intro a eq
-  unfold enter at eq; dsimp only at eq
-  split at eq; · contradiction
-  split at eq; · contradiction
-  rename_i room
-  have full : ¬ v.childCount ≤ lim.objects - ((t.seen 0).length + 1) := by omega
-  rw [group] at eq
-  cases ho : acquire v.opened <;> simp [ho, Result.bind, full, Result.close] at eq
-  split_ifs at eq
+  apply no_success reach; intro _ eq
+  have ⟨hv, h2⟩ := enter_guards eq
+  simp only [enter, hv, Bool.false_eq_true, h2, ↓reduceIte, group, List.length_cons] at eq
+  have eq := bind_ok eq
+  rw [ite_eq_right (by omega)] at eq; exact close_err_ne_ok eq
 
 theorem walkDfs_rejects_leaf_budget (reach : Reaches lim s front t) (rest : List (Event n))
     {l : Leaf} (kind : v.kind = .dataset l)
     (bad : lim.bytes < t.used + (String.intercalate "/" v.path).utf8ByteSize +
       (l.metadata.record.spatialRank + l.metadata.record.extraRank) * 8 + l.metadata.record.provenanceBytes)
     (u : Cursor n) : walkDfs lim s (front ++ .enter v :: rest) ≠ .ok u := by
-  apply no_success reach
-  intro a eq
-  unfold enter at eq; dsimp only at eq
-  split at eq; · contradiction
-  split at eq; · contradiction
-  rw [kind] at eq
-  cases ho : acquire v.opened <;> simp only [ho, Result.bind] at eq <;> try contradiction
-  unfold readLeafMetadata at eq
-  split_ifs at eq <;> simp [Result.close, not_le.mpr bad] at eq
-  all_goals split_ifs at eq
+  apply no_success reach; intro _ eq
+  have ⟨hv, h2⟩ := enter_guards eq
+  simp only [enter, hv, Bool.false_eq_true, h2, ↓reduceIte, kind] at eq
+  have eq := bind_ok eq; unfold readLeafMetadata at eq
+  split_ifs at eq <;> simp only [not_le.mpr bad, false_and, ↓reduceIte] at eq <;>
+    exact close_err_ne_ok eq
 
 end Walk
 

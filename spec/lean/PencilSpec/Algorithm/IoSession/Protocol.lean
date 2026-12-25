@@ -226,22 +226,27 @@ private theorem opening_valid {m : OpenMode} {s : S} {init : OpenMode → S → 
     | _ => trivial
   · trivial
 
+private theorem bind_ok {α : Type} {r : Result Unit} {k : Unit → Result α} {a : α}
+    (h : r.bind k = .ok a) : k () = .ok a := by
+  cases r <;> first | contradiction | exact h
+
+private theorem close_ok {r : Result Unit} {b : Bool}
+    (h : Result.close r b = .ok ()) : r = .ok () := by
+  cases r <;> cases b <;> first | contradiction | rfl
+
 omit [NeZero n] in
 private theorem finish_ok {f : Native n} {opened setup : Result Unit}
     (h : finishOpen f opened setup = .ok ()) : setup = .ok () := by
-  cases opened <;> cases setup <;> simp [finishOpen, Result.close] at * <;> split_ifs at h
+  cases opened <;> cases setup <;> simp only [finishOpen] at h <;>
+    first | rfl | cases (close_ok h) | contradiction
 
 omit [NeZero n] in
 private theorem mpi_ok {f : Native n} {setup : Result Unit}
     (h : mpiNativeOpen f setup = .ok ()) : setup = .ok () := by
   cases info : f.info <;> simp only [mpiNativeOpen, info] at h <;> try contradiction
-  cases dup : duplicateComm f <;> simp only [dup, Result.bind] at h <;> try contradiction
-  · generalize eq : finishOpen f _ _ = result at h
-    cases result with
-    | ok => have good := finish_ok eq; split at good <;> simp_all
-    | aborted => contradiction
-    | err => simp only [Result.close] at h; split_ifs at h
-  · unfold Result.close at h; split at h <;> contradiction
+  split at h
+  · cases (close_ok h)
+  · have hs := finish_ok (bind_ok h); split_ifs at hs; exact hs
 
 /-- A failed scan is `none`. A successful bounded scan is indexed by its
 actual container. Read-only sessions may retain an incomplete suffix. -/
@@ -258,24 +263,17 @@ theorem mpiSession_open_outcome_spec (counter : ℕ) (opts : PencilSpec.Spec.IoS
     let setup := mpiSetup m idx
     Opening.Valid (MpiOpen PublicMpiMaxRecords) opts
       (openResult .mpi counter opts m setup.1 (mpiNativeOpen f setup.2)) := by
-  intro setup
-  apply opening_valid
-  intro h
-  have ok := mpi_ok h
-  unfold setup mpiSetup at *
-  cases m <;> cases idx <;> simp only at ok ⊢ <;> try contradiction
+  intro setup; apply opening_valid; intro h; have ok := mpi_ok h
+  cases m <;> cases idx <;> simp only [setup, mpiSetup] at ok ⊢ <;> try contradiction
   · simp [MpiOpen]
   · simp [MpiOpen]
   · exact Index.open_ok _ _ (by decide) (by simp)
-  · rename_i i; exact i.open_ok _ (by decide) (by simpa using ok)
+  · exact Index.open_ok _ _ (by decide) (by simpa using ok)
 
 omit [NeZero n] in
 private theorem hdf5_ok {f : Native n} {hints : Bool} {setup : Result Unit}
-    (h : hdf5NativeOpen f hints setup = .ok ()) : setup = .ok () := by
-  unfold hdf5NativeOpen at h
-  cases dup : duplicateComm f <;> simp only [dup, Result.bind] at h <;> try contradiction
-  have good := finish_ok h
-  split at good <;> first | assumption | contradiction
+    (h : hdf5NativeOpen f hints setup = .ok ()) : setup = .ok () :=
+  bind_ok (finish_ok (bind_ok h))
 
 /-- The store is the projection of the native tree. Native enumeration
 supplies unique paths with their parent groups; aliases are not excluded. -/
@@ -786,6 +784,21 @@ theorem active_progress (p : SessionPhase S) (e : Exit D A S) (rest : List Gate)
     have impossible := congrArg List.length (Machine.busy.inj eq).2.2
     simp at impossible
 
+private theorem busy_progress {x : ℕ → Machine D A S} (trace : (protocol init calls).Trace x)
+    (fair : (protocol init calls).Fair x) {i p e cur} (atCall : x i = .busy p e cur) :
+    ∃ j > i, (protocol init calls).next (.busy p e cur) (x j) := by
+  by_contra no
+  have fixed : ∀ j ≥ i, x j = .busy p e cur := fun j hj => by
+    induction j, hj using Nat.le_induction with
+    | base => exact atCall
+    | succ j _ ih =>
+      rcases trace.2 j with step | same
+      · exact (no ⟨j + 1, by omega, ih ▸ step⟩).elim
+      · exact same.symm.trans ih
+  obtain ⟨j, hj, disabled | moved⟩ := fair i
+  · exact disabled (fixed j hj ▸ active_progress p e cur)
+  · exact moved.2 ((fixed j hj).trans (fixed (j + 1) (by omega)).symm)
+
 /-- Weak fairness is needed only for the current invocation, not for issuing
 another call. An aborted session never needs a scheduler step. -/
 theorem active_eventually_returns {x : ℕ → Machine D A S} (trace : (protocol init calls).Trace x)
@@ -793,38 +806,12 @@ theorem active_eventually_returns {x : ℕ → Machine D A S} (trace : (protocol
     ∃ j ≥ i, x j = .idle e.phase := by
   induction rest generalizing i with
   | nil =>
-    by_contra no
-    have fixed : ∀ j ≥ i, x j = .busy p e [] := by
-      intro j hj
-      induction j, hj using Nat.le_induction with
-      | base => exact atCall
-      | succ j hj ih =>
-        rcases trace.2 j with step | same
-        · rw [ih] at step
-          generalize eq : x (j + 1) = t at step
-          cases step; exact (no ⟨j+1, by omega, eq⟩).elim
-        · exact same.symm.trans ih
-    obtain ⟨j, hj, disabled | moved⟩ := fair i
-    · rw [fixed j hj] at disabled; exact disabled (active_progress _ _ _)
-    · exact moved.2 ((fixed j hj).trans (fixed (j+1) (by omega)).symm)
-  | cons g rest ih =>
-    by_cases advance : ∃ j ≥ i, x j = .busy p e rest
-    · obtain ⟨j, hj, eq⟩ := advance
-      obtain ⟨k, hk, done⟩ := ih j eq
-      exact ⟨k, by omega, done⟩
-    have fixed : ∀ j ≥ i, x j = .busy p e (g :: rest) := by
-      intro j hj
-      induction j, hj using Nat.le_induction with
-      | base => exact atCall
-      | succ j hj prior =>
-        rcases trace.2 j with step | same
-        · rw [prior] at step
-          generalize eq : x (j + 1) = t at step
-          cases step; exact (advance ⟨j+1, by omega, eq⟩).elim
-        · exact same.symm.trans prior
-    obtain ⟨j, hj, disabled | moved⟩ := fair i
-    · rw [fixed j hj] at disabled; exact (disabled (active_progress _ _ _)).elim
-    · exact (moved.2 ((fixed j hj).trans (fixed (j+1) (by omega)).symm)).elim
+    obtain ⟨j, hj, step⟩ := busy_progress trace fair atCall
+    generalize eq : x j = t at step; cases step; exact ⟨j, Nat.le_of_lt hj, eq⟩
+  | cons _ _ ih =>
+    obtain ⟨j, hj, step⟩ := busy_progress trace fair atCall
+    generalize eq : x j = t at step; cases step
+    obtain ⟨k, hk, done⟩ := ih j eq; exact ⟨k, by omega, done⟩
 
 theorem simulate_path (sound : Sound calls effect) {x y}
     (reach : (protocol init calls).Reachable x)

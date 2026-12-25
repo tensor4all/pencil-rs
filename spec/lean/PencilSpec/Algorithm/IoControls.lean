@@ -228,43 +228,24 @@ private theorem paths_splitOnAux (l m r : List Char) (acc : List String) :
     Nat.add_le_add_iff_left, (by omega : utf8Len m + utf8Len r ≤ utf8Len m ↔ utf8Len r = 0),
     utf8Len_eq_zero, List.reverse_cons]
   split
-  · subst r
-    simpa using extract_of_valid l m []
+  · subst r; simpa using extract_of_valid l m []
   · obtain ⟨c, r, rfl⟩ := r.exists_cons_of_ne_nil ‹_›
-    have get0 : Pos.Raw.get "/" 0 = '/' := rfl
-    have next0 : Pos.Raw.next "/" 0 = ⟨1⟩ := rfl
-    have end0 : "/".rawEndPos = ⟨1⟩ := rfl
     have unoff (p : Pos.Raw) : p.unoffsetBy 0 = p := by simp [Pos.Raw.unoffsetBy]
-    have slash : '/'.utf8Size = 1 := rfl
-    simp only [get0, next0, end0, unoff, Pos.Raw.mk_le_mk, Nat.le_refl, ↓reduceIte]
-    simp only [by
-      simpa [-ofList_append] using
-        (⟨get_of_valid (l ++ m) (c :: r), next_of_valid (l ++ m) c r,
-            extract_of_valid l m (c :: r)⟩ : _ ∧ _ ∧ _)]
+    simp only [show Pos.Raw.get "/" 0 = '/' from rfl, show Pos.Raw.next "/" 0 = ⟨1⟩ from rfl,
+      show "/".rawEndPos = ⟨1⟩ from rfl, unoff, Pos.Raw.mk_le_mk, Nat.le_refl, ↓reduceIte]
+    simp only [by simpa [-ofList_append] using
+      (⟨get_of_valid (l ++ m) (c :: r), next_of_valid (l ++ m) c r,
+        extract_of_valid l m (c :: r)⟩ : _ ∧ _ ∧ _)]
     split <;> rename_i h
-    · have hc : c = '/' := by simpa using h
-      subst hc
+    · obtain rfl : c = '/' := by simpa using h
       have unoff1 : (⟨utf8Len l + utf8Len m + '/'.utf8Size⟩ : Pos.Raw).unoffsetBy ⟨1⟩ =
-          ⟨utf8Len l + utf8Len m⟩ := by simp [Pos.Raw.unoffsetBy, slash]
-      have ex : Pos.Raw.extract (ofList (l ++ (m ++ '/' :: r))) ⟨utf8Len l⟩
-          ⟨utf8Len l + utf8Len m⟩ = ofList m := by
-        simpa [-ofList_append] using extract_of_valid l m ('/' :: r)
-      rw [unoff1, ex]
+          ⟨utf8Len l + utf8Len m⟩ := by simp [Pos.Raw.unoffsetBy, show '/'.utf8Size = 1 from rfl]
+      rw [unoff1, show Pos.Raw.extract (ofList (l ++ (m ++ '/' :: r))) ⟨utf8Len l⟩
+          ⟨utf8Len l + utf8Len m⟩ = ofList m by simpa [-ofList_append] using extract_of_valid l m ('/' :: r)]
       simpa [Nat.add_assoc, List.splitOnPPrepend_cons_eq_ite] using
         paths_splitOnAux (l ++ m ++ ['/']) [] r (ofList m :: acc)
     · simpa [List.splitOnPPrepend_cons_eq_ite, h, Nat.add_assoc] using
         paths_splitOnAux l (m ++ [c]) r acc
-
-private theorem paths_splitOn_slash (cs : List Char) :
-    (ofList cs).splitOn "/" = (cs.splitOn '/').map ofList := by
-  simpa [String.splitOn, List.splitOn_eq_splitOnP] using paths_splitOnAux [] [] cs []
-
-private theorem paths_mem_encode (c : Char) (x : UInt8) (hx : x.toNat < 128) :
-    x ∈ String.utf8EncodeChar c ↔ c.toNat = x.toNat := by
-  have hc : c.toNat = c.val.toNat := rfl
-  simp only [String.utf8EncodeChar]
-  split_ifs <;> simp only [List.mem_cons, List.not_mem_nil, or_false, ← UInt8.toNat_inj,
-    UInt8.toNat_ofNat'] <;> omega
 
 private theorem paths_mem_splitOn {α : Type} [DecidableEq α] (a x : α) (xs : List α) :
     (∃ l ∈ xs.splitOn a, x ∈ l) ↔ x ∈ xs ∧ x ≠ a := by
@@ -272,59 +253,36 @@ private theorem paths_mem_splitOn {α : Type} [DecidableEq α] (a x : α) (xs : 
   | nil => simp
   | cons y ys ih =>
     rw [List.splitOn_cons_eq_ite_modifyHead]
-    split <;> rename_i hy
-    · simp only [beq_iff_eq] at hy
-      subst hy
-      simp only [List.mem_cons, exists_eq_or_imp, List.not_mem_nil, false_or, ih]
-      tauto
-    · simp only [beq_iff_eq] at hy
-      obtain ⟨h, t, ht⟩ := List.exists_cons_of_ne_nil (List.splitOn_ne_nil a ys)
-      rw [ht] at ih ⊢
-      simp only [List.modifyHead_cons, List.mem_cons, exists_eq_or_imp] at ih ⊢
-      constructor
-      · rintro ((rfl | hx) | hx)
-        · exact ⟨Or.inl rfl, hy⟩
-        · exact ⟨Or.inr (ih.1 (Or.inl hx)).1, (ih.1 (Or.inl hx)).2⟩
-        · exact ⟨Or.inr (ih.1 (Or.inr hx)).1, (ih.1 (Or.inr hx)).2⟩
-      · rintro ⟨rfl | hx, hxa⟩
-        · exact Or.inl (Or.inl rfl)
-        · rcases ih.2 ⟨hx, hxa⟩ with h' | h'
-          · exact Or.inl (Or.inr h')
-          · exact Or.inr h'
+    obtain ⟨hd, t, ht⟩ := List.exists_cons_of_ne_nil (List.splitOn_ne_nil a ys)
+    split <;> rename_i hy <;> simp only [beq_iff_eq] at hy
+    · subst hy; simp only [List.mem_cons, exists_eq_or_imp, List.not_mem_nil, false_or, ih]; tauto
+    · rw [ht] at ih ⊢
+      simp only [List.modifyHead_cons, List.mem_cons, exists_eq_or_imp, or_assoc] at ih ⊢
+      rw [ih]
+      exact ⟨fun | .inl rfl => ⟨.inl rfl, hy⟩ | .inr h => ⟨.inr h.1, h.2⟩,
+        fun ⟨h, hne⟩ => h.imp id (⟨·, hne⟩)⟩
 
-private theorem paths_bytes (l : List Char) :
-    (ofList l).toByteArray.data.toList = l.flatMap utf8EncodeChar := by
-  rw [toByteArray_ofList]
-  exact List.toList_data_toByteArray
-
-private theorem paths_size (l : List Char) :
-    (ofList l).utf8ByteSize = (l.flatMap utf8EncodeChar).length := by
-  rw [← size_toByteArray, ← paths_bytes, Array.length_toList]
-  rfl
-
-private theorem paths_encode_inj {l m : List Char}
-    (h : l.flatMap utf8EncodeChar = m.flatMap utf8EncodeChar) : l = m := by
-  have hl := @List.utf8Decode?_utf8Encode l
-  have hm := @List.utf8Decode?_utf8Encode m
-  change (l.flatMap utf8EncodeChar).toByteArray.utf8Decode? = _ at hl
-  change (m.flatMap utf8EncodeChar).toByteArray.utf8Decode? = _ at hm
-  rw [h, hm] at hl
-  exact (congrArg Array.toList (Option.some.inj hl)).symm
+private theorem paths_encode_eq (l m : List Char) :
+    l.flatMap utf8EncodeChar = m.flatMap utf8EncodeChar ↔ l = m := by
+  refine ⟨fun h => ?_, congrArg _⟩
+  have hl : (l.flatMap utf8EncodeChar).toByteArray.utf8Decode? = _ := @List.utf8Decode?_utf8Encode l
+  have hm : (m.flatMap utf8EncodeChar).toByteArray.utf8Decode? = _ := @List.utf8Decode?_utf8Encode m
+  simpa using congrArg Array.toList (Option.some.inj (hl.symm.trans (h ▸ hm)))
 
 private theorem paths_mem_encode_iff (c d : Char) (hd : d.toNat < 128) :
     UInt8.ofNat d.toNat ∈ utf8EncodeChar c ↔ c = d := by
-  rw [paths_mem_encode c _ (by rw [UInt8.toNat_ofNat']; omega), UInt8.toNat_ofNat',
-    Nat.mod_eq_of_lt (by omega), Char.toNat_inj]
+  have hc : c.toNat = c.val.toNat := rfl
+  rw [← Char.toNat_inj]; simp only [String.utf8EncodeChar]
+  split_ifs <;> simp only [List.mem_cons, List.not_mem_nil, or_false, ← UInt8.toNat_inj,
+    UInt8.toNat_ofNat'] <;> omega
 
 private theorem paths_splitOn_append {α : Type} [DecidableEq α] (a : α) (xs ys : List α)
     (h : a ∉ xs) : (xs ++ ys).splitOn a = (ys.splitOn a).modifyHead (xs ++ ·) := by
+  obtain ⟨hd, t, ht⟩ := List.exists_cons_of_ne_nil (List.splitOn_ne_nil a ys)
   induction xs with
-  | nil =>
-    obtain ⟨h, t, ht⟩ := List.exists_cons_of_ne_nil (List.splitOn_ne_nil a ys)
-    simp [ht]
+  | nil => simp [ht]
   | cons x xs ih =>
     simp only [List.mem_cons, not_or] at h
-    obtain ⟨hd, t, ht⟩ := List.exists_cons_of_ne_nil (List.splitOn_ne_nil a ys)
     rw [List.cons_append, List.splitOn_cons_eq_ite_modifyHead, ih h.2, ht]
     simp [Ne.symm h.1]
 
@@ -335,27 +293,19 @@ private theorem paths_splitOn_bytes (cs : List Char) :
   | cons c cs ih =>
     rw [List.flatMap_cons, List.splitOn_cons_eq_ite_modifyHead]
     by_cases hc : c = '/'
-    · subst hc
-      simp [show utf8EncodeChar '/' = [47] from rfl, List.splitOn_cons_eq_ite_modifyHead, ih]
-    · have h47 : (47 : UInt8) ∉ utf8EncodeChar c := by
-        simpa using (paths_mem_encode_iff c '/' (by decide)).not.mpr hc
-      obtain ⟨hd, t, ht⟩ := List.exists_cons_of_ne_nil (List.splitOn_ne_nil '/' cs)
-      rw [paths_splitOn_append _ _ _ h47, ih, ht]
+    · subst hc; simp [show utf8EncodeChar '/' = [47] from rfl, List.splitOn_cons_eq_ite_modifyHead, ih]
+    · obtain ⟨hd, t, ht⟩ := List.exists_cons_of_ne_nil (List.splitOn_ne_nil '/' cs)
+      rw [paths_splitOn_append _ _ _ (by simpa using (paths_mem_encode_iff c '/' (by decide)).not.mpr hc),
+        ih, ht]
       simp [hc]
-
-private theorem paths_encode_eq (l m : List Char) :
-    l.flatMap utf8EncodeChar = m.flatMap utf8EncodeChar ↔ l = m :=
-  ⟨paths_encode_inj, congrArg _⟩
-
-private theorem paths_encode_nil (l : List Char) : l.flatMap utf8EncodeChar = [] ↔ l = [] := by
-  simpa using paths_encode_eq l []
 
 private theorem paths_component (l : List Char) :
     validComponentBytes (l.flatMap utf8EncodeChar) = true ↔
       l ≠ [] ∧ (l.flatMap utf8EncodeChar).length ≤ 255 ∧ l ≠ ['.'] ∧ l ≠ ['.', '.'] := by
-  simp only [ne_eq]
-  rw [← paths_encode_eq l ['.'], ← paths_encode_eq l ['.', '.'], ← paths_encode_nil]
-  simp [validComponentBytes, show ['.'].flatMap utf8EncodeChar = [46] from rfl,
+  simp only [ne_eq, ← paths_encode_eq l ['.'], ← paths_encode_eq l ['.', '.'],
+    ← paths_encode_eq l []]
+  simp [validComponentBytes, show ([] : List Char).flatMap utf8EncodeChar = [] from rfl,
+    show ['.'].flatMap utf8EncodeChar = [46] from rfl,
     show ['.', '.'].flatMap utf8EncodeChar = [46, 46] from rfl, and_assoc]
 
 /-- UTF-8 never encodes `/` inside another character, so splitting the bytes at `/` splits the
@@ -366,39 +316,42 @@ theorem validPathBytes_fromUTF8 (b : ByteArray) (h : b.IsValidUTF8) :
   change validPathBytes (String.fromUTF8 b h).toByteArray.data.toList = _
   generalize String.fromUTF8 b h = s
   obtain ⟨cs, rfl⟩ := s.exists_eq_ofList
+  have hbytes (l : List Char) : (ofList l).toByteArray.data.toList = l.flatMap utf8EncodeChar := by
+    rw [toByteArray_ofList]; exact List.toList_data_toByteArray
+  have hsize (l : List Char) : (ofList l).utf8ByteSize = (l.flatMap utf8EncodeChar).length := by
+    rw [← size_toByteArray, ← hbytes l, Array.length_toList]; rfl
+  have hslash : (ofList cs).splitOn "/" = (cs.splitOn '/').map ofList := by
+    simpa [String.splitOn, List.splitOn_eq_splitOnP] using paths_splitOnAux [] [] cs []
   have join : String.intercalate "/" ((cs.splitOn '/').map ofList) = ofList cs := by
     simp [String.ext_iff, toList_intercalate, Function.comp_def]
-  rw [paths_bytes, paths_splitOn_slash]
+  rw [hbytes cs, hslash]
   simp only [validPathBytes, paths_splitOn_bytes, Hdf5TreeWalk.validPathImpl, join, List.all_map,
     List.length_map]
-  have str (x m : List Char) (t : String) (ht : t = ofList m) : ofList x = t ↔ x = m := by
-    rw [ht, ofList_inj]
   have nul : (cs.flatMap utf8EncodeChar).contains 0 = false ↔
       ∀ x ∈ cs.splitOn '/', '\x00' ∉ x := by
     have h0 (c : Char) : (0 : UInt8) ∈ utf8EncodeChar c ↔ c = '\x00' :=
       paths_mem_encode_iff c '\x00' (by decide)
-    have := paths_mem_splitOn '/' '\x00' cs
+    have hm := paths_mem_splitOn '/' '\x00' cs
     simp only [Bool.eq_false_iff, ne_eq, List.contains_iff_mem, List.mem_flatMap, h0,
-      exists_eq_right] at this ⊢
-    refine ⟨fun hn x hx hm => hn (this.1 ⟨x, hx, hm⟩).1, fun hall hm => ?_⟩
-    obtain ⟨x, hx, hm'⟩ := this.2 ⟨hm, by decide⟩
-    exact hall x hx hm'
+      exists_eq_right] at hm ⊢
+    constructor
+    · exact fun hn x hx h => hn (hm.1 ⟨x, hx, h⟩).1
+    · rintro hall h; obtain ⟨x, hx, h'⟩ := hm.2 ⟨h, by decide⟩; exact hall x hx h'
   have slash : ∀ x ∈ cs.splitOn '/', '/' ∉ x :=
     fun x hx hm => ((paths_mem_splitOn '/' '/' cs).1 ⟨x, hx, hm⟩).2 rfl
   rw [Bool.eq_iff_iff]
   simp only [Bool.and_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff, decide_eq_true_eq,
-    List.all_eq_true, Function.comp_apply, paths_component, paths_size, toList_ofList,
-    str _ [] "" (by simp), str _ ['.'] "." (by simp), str _ ['.', '.'] ".." (by simp), nul,
-    ne_eq, paths_encode_nil, List.map_eq_nil_iff, List.splitOn_ne_nil]
-  constructor
-  · rintro ⟨⟨⟨⟨-, hlen⟩, hnul⟩, h32⟩, hc⟩
-    exact ⟨⟨not_false, h32, hlen⟩, fun x hx =>
-      ⟨(hc x hx).1, (hc x hx).2.1, hnul x hx, (hc x hx).2.2.1, (hc x hx).2.2.2, slash x hx⟩⟩
-  · rintro ⟨⟨-, h32, hlen⟩, hc⟩
-    refine ⟨⟨⟨⟨?_, hlen⟩, fun x hx => (hc x hx).2.2.1⟩, h32⟩, fun x hx =>
-      ⟨(hc x hx).1, (hc x hx).2.1, (hc x hx).2.2.2.1, (hc x hx).2.2.2.2.1⟩⟩
-    rintro rfl
-    exact (hc [] (by simp)).1 rfl
+    List.all_eq_true, Function.comp_apply, paths_component, hsize, toList_ofList,
+    show ∀ x : List Char, (ofList x = "" ↔ x = []) by intro x; rw [← ofList_nil, ofList_inj],
+    show ∀ x : List Char, (ofList x = "." ↔ x = ['.']) by intro x; rw [show "." = ofList ['.'] by simp, ofList_inj],
+    show ∀ x : List Char, (ofList x = ".." ↔ x = ['.', '.']) by intro x; rw [show ".." = ofList ['.', '.'] by simp, ofList_inj],
+    nul, ne_eq, show cs.flatMap utf8EncodeChar = [] ↔ cs = [] by simpa using paths_encode_eq cs [],
+    List.map_eq_nil_iff, List.splitOn_ne_nil]
+  refine ⟨fun ⟨⟨⟨⟨_, hlen⟩, hnul⟩, h32⟩, hc⟩ => ⟨⟨not_false, h32, hlen⟩, fun x hx =>
+      ⟨(hc x hx).1, (hc x hx).2.1, hnul x hx, (hc x hx).2.2.1, (hc x hx).2.2.2, slash x hx⟩⟩,
+    fun ⟨⟨_, h32, hlen⟩, hc⟩ => ⟨⟨⟨⟨fun h => (hc [] (by simp [h])).1 rfl, hlen⟩,
+      fun x hx => (hc x hx).2.2.1⟩, h32⟩, fun x hx =>
+      ⟨(hc x hx).1, (hc x hx).2.1, (hc x hx).2.2.2.1, (hc x hx).2.2.2.2.1⟩⟩⟩
 
 end Paths
 

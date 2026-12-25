@@ -105,100 +105,73 @@ private theorem new_post {left peers : Finset (Fin n)} (sub : left ⊆ peers) {i
   intro eq
   exact Finset.notMem_erase _ _ (Finset.sdiff_eq_empty_iff_subset.mp eq (sub h))
 
+omit [NeZero n] in
+private theorem mem_visit_cases {left : Finset (Fin n)} {readyF : Fin n → Bool}
+    {label : Option (Fin n) → Action n} {stay : Finset (Fin n) → Phase n}
+    {advance : Phase n} {pick : left.Nonempty → Fin n} {e : Action n} {t : Phase n}
+    (h : (e, t) ∈ visit left readyF label stay advance pick) :
+    (∃ hn : left.Nonempty, t = stay (left.erase (pick hn))) ∨ (left = ∅ ∧ t = advance) := by
+  unfold visit at h
+  split at h
+  · next hn =>
+    dsimp only at h; split at h
+    · exact Or.inl ⟨hn, (Prod.mk.inj (List.mem_singleton.mp h)).2⟩
+    · cases h
+  · next hn =>
+    exact Or.inr ⟨Finset.not_nonempty_iff_eq_empty.mp hn, (Prod.mk.inj (List.mem_singleton.mp h)).2⟩
+
 private theorem local_step (a : Ranks n) (r : Fin n) (q t : Phase n) (event : Action n)
     (ok : Admitted (input p)) (eq : a r = q) (valid : Valid p r q)
     (step : (event, t) ∈ choices p a r q) :
     (contract (input p)).Allowed (live p a) (live p (Function.update a r t)) := by
   cases q with
   | postRecv left =>
-    simp only [choices, visit] at step
-    split at step
-    · rename_i h
-      simp only [ite_true, List.mem_singleton, Prod.mk.injEq] at step
-      rw [step.2]
-      apply post_step p a r _ ok _ (by rw [eq]; rfl)
-      exact decide_eq_true (Or.inl (new_post valid (left.min'_mem h)))
-    · rename_i h
-      simp only [List.mem_singleton, Prod.mk.injEq] at step
-      rw [step.2]
-      apply quiet_step p a r _ _ (by rw [eq]; rfl)
-      simp [eq, posted, requests, Finset.not_nonempty_iff_eq_empty.mp h]
+    unfold choices at step
+    rcases mem_visit_cases step with ⟨h, rfl⟩ | ⟨rfl, rfl⟩
+    · exact post_step p a r _ ok (decide_eq_true (Or.inl (new_post valid (left.min'_mem h))))
+        (by rw [eq]; rfl)
+    · exact quiet_step p a r _ (by simp [eq, posted, requests]) (by rw [eq]; rfl)
   | postSend left =>
-    simp only [choices, visit] at step
-    split at step
-    · rename_i h
-      simp only [ite_true, List.mem_singleton, Prod.mk.injEq] at step
-      rw [step.2]
-      apply post_step p a r _ ok _ (by rw [eq]; rfl)
-      exact decide_eq_true (Or.inr (new_post valid (sendPeer_mem r h)))
-    · rename_i h
-      simp only [List.mem_singleton, Prod.mk.injEq] at step
-      rw [step.2]
-      have hp : posted p r (a r) = posted p r (.waitRecv (incoming p r)) := by
-        simp [eq, posted, requests, Finset.not_nonempty_iff_eq_empty.mp h]
+    unfold choices at step
+    rcases mem_visit_cases step with ⟨h, rfl⟩ | ⟨rfl, rfl⟩
+    · exact post_step p a r _ ok (decide_eq_true (Or.inr (new_post valid (sendPeer_mem r h))))
+        (by rw [eq]; rfl)
+    · have hp : posted p r (a r) = posted p r (.waitRecv (incoming p r)) := by
+        simp [eq, posted, requests]
       by_cases empty : incoming p r = ∅
-      · apply mark_receive p a r _ ok hp (by rw [eq]; rfl)
-        · simp [observe, ready, empty]
-        · simp [input, empty]
+      · exact mark_receive p a r _ ok hp (by rw [eq]; rfl) (by simp [observe, ready, empty])
+          (by simp [input, empty])
       · exact quiet_step p a r _ hp (by simp [eq, observe, empty])
   | waitRecv left =>
-    simp only [choices, visit] at step
-    split at step
-    · rename_i h
-      split at step
-      · simp only [List.mem_singleton, Prod.mk.injEq] at step
-        rw [step.2]
-        have hn := h.ne_empty
-        by_cases empty : left.erase (left.min' h) = ∅
-        · apply mark_receive p a r _ ok (by rw [eq]; rfl)
-            (by simp [observe, eq, hn]) (by simp [observe, ready, empty])
-          intro received
-          apply has_post p a r
-          rw [eq]
-          exact decide_eq_true (Or.inl (of_decide_eq_true received))
-        · exact quiet_step p a r _ (by rw [eq]; rfl) (by simp [eq, observe, empty, hn])
-      · contradiction
-    · rename_i h
-      simp only [List.mem_singleton, Prod.mk.injEq] at step
-      rw [step.2]
-      exact quiet_step p a r _ (by rw [eq]; rfl)
-        (by simp [eq, observe, ready, Finset.not_nonempty_iff_eq_empty.mp h])
+    unfold choices at step
+    rcases mem_visit_cases step with ⟨h, rfl⟩ | ⟨rfl, rfl⟩
+    · by_cases empty : left.erase (left.min' h) = ∅
+      · exact mark_receive p a r _ ok (by rw [eq]; rfl) (by simp [observe, eq, h.ne_empty])
+          (by simp [observe, ready, empty]) fun rec =>
+            has_post p a r (eq ▸ decide_eq_true (Or.inl (of_decide_eq_true rec)))
+      · exact quiet_step p a r _ (by rw [eq]; rfl) (by simp [eq, observe, empty, h.ne_empty])
+    · exact quiet_step p a r _ (by rw [eq]; rfl) (by simp [eq, observe, ready])
   | run =>
-    simp only [choices, List.mem_map, Prod.mk.injEq] at step
-    obtain ⟨o, _, rfl, rfl⟩ := step
+    obtain ⟨o, _, rfl, rfl⟩ := by simpa only [choices, List.mem_map, Prod.mk.injEq] using step
     rw [update_live p a r _ (by rw [eq]; rfl)]
     have hr : (live p a).rank r = ready := by simp [live, eq, observe]
     have hb := Step.callback (s := live p a) r o ok (by rw [hr]; rfl) (by rw [hr]; rfl)
       (by rw [hr]; rfl) (by rw [hr]; rfl) (by rw [hr]; rfl)
-    rw [hr] at hb
-    left
-    simpa [observe, ran, input, contract] using hb
+    rw [hr] at hb; left; simpa [observe, ran, input, contract] using hb
   | waitSend o left =>
-    simp only [choices, visit] at step
-    split at step
-    · rename_i h
-      split at step
-      · simp only [List.mem_singleton, Prod.mk.injEq] at step
-        rw [step.2]
-        have hn := h.ne_empty
-        by_cases empty : left.erase (sendPeer r left h) = ∅
-        · have nonempty : outgoing p r ≠ ∅ := (h.mono valid).ne_empty
-          have sender : (input p).sends r = true := decide_eq_true nonempty
-          have comm := has_post p a r (by rw [eq]; exact decide_eq_true (Or.inr nonempty))
-          have hr : (live p a).rank r = ran p r o false := by simp [live, eq, observe, hn]
-          rw [update_live p a r _ (by rw [eq]; rfl)]
-          have hd := Step.drain (s := live p a) r ok sender comm (by rw [hr]; rfl)
-            (by rw [hr]; exact sender) (by rw [hr]; rfl) (by rw [hr]; rfl)
-          rw [hr] at hd
-          left
-          simpa [contract, observe, ran, empty] using hd
-        · exact quiet_step p a r _ (by rw [eq]; rfl) (by simp [eq, observe, empty, hn])
-      · contradiction
-    · rename_i h
-      simp only [List.mem_singleton, Prod.mk.injEq] at step
-      rw [step.2]
-      exact quiet_step p a r _ (by rw [eq]; rfl)
-        (by simp [eq, observe, Finset.not_nonempty_iff_eq_empty.mp h])
+    unfold choices at step
+    rcases mem_visit_cases step with ⟨h, rfl⟩ | ⟨rfl, rfl⟩
+    · by_cases empty : left.erase (sendPeer r left h) = ∅
+      · have nonempty : outgoing p r ≠ ∅ := (h.mono valid).ne_empty
+        have sender : (input p).sends r = true := decide_eq_true nonempty
+        have comm := has_post p a r (eq ▸ decide_eq_true (Or.inr nonempty))
+        have hr : (live p a).rank r = ran p r o false := by simp [live, eq, observe, h.ne_empty]
+        rw [update_live p a r _ (by rw [eq]; rfl)]
+        have hd := Step.drain (s := live p a) r ok sender comm (by rw [hr]; rfl)
+          (by rw [hr]; exact sender) (by rw [hr]; rfl) (by rw [hr]; rfl)
+        rw [hr] at hd; left; simpa [contract, observe, ran, empty] using hd
+      · exact quiet_step p a r _ (by rw [eq]; rfl) (by simp [eq, observe, empty, h.ne_empty])
+    · exact quiet_step p a r _ (by rw [eq]; rfl) (by simp [eq, observe])
   | barrier => simp [choices] at step
 
 omit [NeZero n] in

@@ -29,99 +29,66 @@ theorem measureLT_wf : WellFounded measureLT :=
   WellFounded.prod_lex Nat.lt_wfRel.wf Nat.lt_wfRel.wf
 
 theorem card_le_n (s : Finset (Fin n)) : s.card ≤ n := by
-  calc
-    s.card ≤ Finset.univ.card := Finset.card_le_card (Finset.subset_univ s)
-    _ = n := by simp
+  simpa using Finset.card_le_card (Finset.subset_univ s)
+
+private theorem mem_visit_phase {left : Finset (Fin n)} {ready : Fin n → Bool}
+    {label : Option (Fin n) → Action n} {stay : Finset (Fin n) → Phase n}
+    {advance : Phase n} {pick : left.Nonempty → Fin n} {e : Action n} {q : Phase n}
+    (h : (e, q) ∈ visit left ready label stay advance pick) :
+    (∃ hn : left.Nonempty, q = stay (left.erase (pick hn))) ∨ q = advance := by
+  unfold visit at h
+  split at h
+  · next hn =>
+    dsimp only at h; split at h
+    · exact Or.inl ⟨hn, (Prod.mk.inj (List.mem_singleton.mp h)).2⟩
+    · cases h
+  · exact Or.inr (Prod.mk.inj (List.mem_singleton.mp h)).2
+
+private theorem visit_ne_nil {left : Finset (Fin n)} {ready : Fin n → Bool}
+    {label : Option (Fin n) → Action n} {stay : Finset (Fin n) → Phase n}
+    {advance : Phase n} {pick : left.Nonempty → Fin n}
+    (hr : ∀ h : left.Nonempty, ready (pick h) = true) :
+    visit left ready label stay advance pick ≠ [] := by
+  by_cases hn : left.Nonempty <;> simp [visit, hn, hr]
 
 theorem localWork_decreases {a : Ranks n} {r : Fin n} {q : Phase n} {e : Action n}
     (h : (e, q) ∈ choices p a r (a r)) : localWork q < localWork (a r) := by
+  have hc1 := card_le_n (outgoing p r)
+  have hc2 := card_le_n (incoming p r)
   cases hphase : a r with
   | postRecv left =>
-      rw [hphase] at h
-      change (e, q) ∈ visit left (fun _ => true) (.postRecv r) .postRecv
-        (.postSend (outgoing p r)) at h
-      by_cases hn : left.Nonempty
-      · simp [visit, hn] at h
-        rcases h with ⟨_, rfl⟩
-        have hcard := Finset.card_erase_lt_of_mem (Finset.min'_mem left hn)
-        simp only [localWork]
-        omega
-      · simp [visit, hn] at h
-        rcases h with ⟨_, rfl⟩
-        simp only [localWork]
-        have hcard := card_le_n (outgoing p r)
-        omega
+    rw [hphase] at h; unfold choices at h
+    rcases mem_visit_phase h with ⟨hn, rfl⟩ | rfl
+    · have := Finset.card_erase_lt_of_mem (left.min'_mem hn); simp only [localWork]; omega
+    · simp only [localWork]; omega
   | postSend left =>
-      rw [hphase] at h
-      change (e, q) ∈ visit left (fun _ => true) (.postSend r) .postSend
-        (.waitRecv (incoming p r)) (sendPeer r left) at h
-      by_cases hn : left.Nonempty
-      · simp [visit, hn] at h
-        rcases h with ⟨_, rfl⟩
-        have hcard := Finset.card_erase_lt_of_mem (sendPeer_mem r hn)
-        simp only [localWork]
-        omega
-      · simp [visit, hn] at h
-        rcases h with ⟨_, rfl⟩
-        simp only [localWork]
-        have hcard := card_le_n (incoming p r)
-        omega
+    rw [hphase] at h; unfold choices at h
+    rcases mem_visit_phase h with ⟨hn, rfl⟩ | rfl
+    · have := Finset.card_erase_lt_of_mem (sendPeer_mem r hn); simp only [localWork]; omega
+    · simp only [localWork]; omega
   | waitRecv left =>
-      rw [hphase] at h
-      change (e, q) ∈ visit left (fun s => decide (r ∈ (requests p s (a s)).postedSend))
-        (.waitRecv r) .waitRecv .run at h
-      by_cases hn : left.Nonempty
-      · let peer := left.min' hn
-        by_cases hr : r ∈ (requests p peer (a peer)).postedSend
-        · simp [visit, hn, peer, hr] at h
-          rcases h with ⟨_, rfl⟩
-          have hcard := Finset.card_erase_lt_of_mem (Finset.min'_mem left hn)
-          simp only [localWork]
-          omega
-        · simp [visit, hn, peer, hr] at h
-      · simp [visit, hn] at h
-        rcases h with ⟨_, rfl⟩
-        simp only [localWork]
-        omega
+    rw [hphase] at h; unfold choices at h
+    rcases mem_visit_phase h with ⟨hn, rfl⟩ | rfl
+    · have := Finset.card_erase_lt_of_mem (left.min'_mem hn); simp only [localWork]; omega
+    · simp only [localWork]; omega
   | run =>
-      rw [hphase] at h
-      simp only [choices, List.mem_map, Prod.mk.injEq] at h
-      obtain ⟨o, _, rfl, rfl⟩ := h
-      simp only [localWork]
-      have hcard := card_le_n (outgoing p r)
-      omega
+    rw [hphase] at h
+    obtain ⟨o, _, _, rfl⟩ := by simpa only [choices, List.mem_map, Prod.mk.injEq] using h
+    simp only [localWork]; omega
   | waitSend o left =>
-      rw [hphase] at h
-      change (e, q) ∈ visit left (fun d => decide (r ∈ (requests p d (a d)).completedRecv))
-        (.waitSend r) (.waitSend o) (.barrier o) (sendPeer r left) at h
-      by_cases hn : left.Nonempty
-      · let peer := sendPeer r left hn
-        by_cases hr : r ∈ (requests p peer (a peer)).completedRecv
-        · simp [visit, hn, peer, hr] at h
-          rcases h with ⟨_, rfl⟩
-          have hcard := Finset.card_erase_lt_of_mem (sendPeer_mem r hn)
-          simp only [localWork]
-          omega
-        · simp [visit, hn, peer, hr] at h
-      · simp [visit, hn] at h
-        rcases h with ⟨_, rfl⟩
-        simp only [localWork]
-        omega
-  | barrier o =>
-      rw [hphase] at h
-      simp only [choices] at h
-      simp at h
+    rw [hphase] at h; unfold choices at h
+    rcases mem_visit_phase h with ⟨hn, rfl⟩ | rfl
+    · have := Finset.card_erase_lt_of_mem (sendPeer_mem r hn); simp only [localWork]; omega
+    · simp only [localWork]; omega
+  | barrier _ => rw [hphase] at h; simp [choices] at h
 
 theorem postRecv_choice (a : Ranks n) (r : Fin n) (left : Finset (Fin n)) :
-    choices p a r (.postRecv left) ≠ [] := by
-  by_cases hn : left.Nonempty <;> simp [choices, visit, hn]
+    choices p a r (.postRecv left) ≠ [] := by unfold choices; exact visit_ne_nil fun _ => rfl
 
 theorem postSend_choice (a : Ranks n) (r : Fin n) (left : Finset (Fin n)) :
-    choices p a r (.postSend left) ≠ [] := by
-  by_cases hn : left.Nonempty <;> simp [choices, visit, hn]
+    choices p a r (.postSend left) ≠ [] := by unfold choices; exact visit_ne_nil fun _ => rfl
 
-theorem run_choice (a : Ranks n) (r : Fin n) : choices p a r .run ≠ [] := by
-  simp [choices]
+theorem run_choice (a : Ranks n) (r : Fin n) : choices p a r .run ≠ [] := by simp [choices]
 
 theorem waitRecv_choice (a : Ranks n) (r : Fin n) (left : Finset (Fin n))
     (hphase : a r = .waitRecv left)
@@ -129,28 +96,16 @@ theorem waitRecv_choice (a : Ranks n) (r : Fin n) (left : Finset (Fin n))
     (noPostRecv : ∀ i l, a i ≠ .postRecv l)
     (noPostSend : ∀ i l, a i ≠ .postSend l) :
     choices p a r (.waitRecv left) ≠ [] := by
-  by_cases hn : left.Nonempty
-  · let peer := left.min' hn
-    have hleft : peer ∈ left := Finset.min'_mem left hn
-    have hsubset : left ⊆ incoming p r := by
-      have hv := valid r
-      rw [hphase] at hv
-      exact hv
-    have hin : peer ∈ incoming p r := hsubset hleft
-    have hedge : p.edge peer r = true := (Finset.mem_filter.mp hin).2
-    have hout : r ∈ outgoing p peer := by
-      change r ∈ Finset.univ.filter (fun d => p.edge peer d)
-      exact Finset.mem_filter.mpr ⟨Finset.mem_univ _, hedge⟩
-    have hready : r ∈ (requests p peer (a peer)).postedSend := by
-      cases hp : a peer with
-      | postRecv l => exact (noPostRecv peer l hp).elim
-      | postSend l => exact (noPostSend peer l hp).elim
-      | waitRecv l => simpa [requests] using hout
-      | run => simpa [requests] using hout
-      | waitSend o l => simpa [requests] using hout
-      | barrier o => simpa [requests] using hout
-    simp [choices, visit, hn, peer, hready]
-  · simp [choices, visit, hn]
+  unfold choices
+  refine visit_ne_nil fun hn => decide_eq_true ?_
+  let peer := left.min' hn
+  have hv := valid r; rw [hphase] at hv
+  have hout : r ∈ outgoing p peer :=
+    Finset.mem_filter.mpr ⟨Finset.mem_univ _, (Finset.mem_filter.mp (hv (left.min'_mem hn))).2⟩
+  cases hp : a peer with
+  | postRecv l => exact (noPostRecv peer l hp).elim
+  | postSend l => exact (noPostSend peer l hp).elim
+  | _ => simpa [requests] using hout
 
 theorem waitSend_choice (a : Ranks n) (r : Fin n)
     (o : PencilSpec.Spec.P2pTransposeContract.Callback) (left : Finset (Fin n))
@@ -160,72 +115,39 @@ theorem waitSend_choice (a : Ranks n) (r : Fin n)
     (noPostSend : ∀ i l, a i ≠ .postSend l)
     (noWaitRecv : ∀ i l, a i ≠ .waitRecv l) :
     choices p a r (.waitSend o left) ≠ [] := by
-  by_cases hn : left.Nonempty
-  · let peer := sendPeer r left hn
-    have hleft : peer ∈ left := sendPeer_mem r hn
-    have hsubset : left ⊆ outgoing p r := by
-      have hv := valid r
-      rw [hphase] at hv
-      exact hv
-    have hout : peer ∈ outgoing p r := hsubset hleft
-    have hedge : p.edge r peer = true := (Finset.mem_filter.mp hout).2
-    have hin : r ∈ incoming p peer := by
-      change r ∈ Finset.univ.filter (fun s => p.edge s peer)
-      exact Finset.mem_filter.mpr ⟨Finset.mem_univ _, hedge⟩
-    have hready : r ∈ (requests p peer (a peer)).completedRecv := by
-      cases hp : a peer with
-      | postRecv l => exact (noPostRecv peer l hp).elim
-      | postSend l => exact (noPostSend peer l hp).elim
-      | waitRecv l => exact (noWaitRecv peer l hp).elim
-      | run => simpa [requests] using hin
-      | waitSend o l => simpa [requests] using hin
-      | barrier o => simpa [requests] using hin
-    simp [choices, visit, hn, peer, hready]
-  · simp [choices, visit, hn]
+  unfold choices
+  refine visit_ne_nil fun hn => decide_eq_true ?_
+  let peer := sendPeer r left hn
+  have hv := valid r; rw [hphase] at hv
+  have hin : r ∈ incoming p peer :=
+    Finset.mem_filter.mpr ⟨Finset.mem_univ _, (Finset.mem_filter.mp (hv (sendPeer_mem r hn))).2⟩
+  cases hp : a peer with
+  | postRecv l => exact (noPostRecv peer l hp).elim
+  | postSend l => exact (noPostSend peer l hp).elim
+  | waitRecv l => exact (noWaitRecv peer l hp).elim
+  | _ => simpa [requests] using hin
 
 theorem some_choice (a : Ranks n)
     (valid : ∀ r, Valid p r (a r))
     (notAllBarrier : ¬ ∀ r, atBarrier (a r) = true) :
     ∃ r, choices p a r (a r) ≠ [] := by
   by_contra h
-  have noChoices : ∀ r, choices p a r (a r) = [] := by
-    intro r
-    by_contra hn
-    exact h ⟨r, hn⟩
-  have noPostRecv : ∀ r l, a r ≠ .postRecv l := by
-    intro r left heq
-    have hnil := noChoices r
-    rw [heq] at hnil
-    exact (postRecv_choice p a r left) hnil
-  have noPostSend : ∀ r l, a r ≠ .postSend l := by
-    intro r left heq
-    have hnil := noChoices r
-    rw [heq] at hnil
-    exact (postSend_choice p a r left) hnil
-  have noRun : ∀ r, a r ≠ .run := by
-    intro r heq
-    have hnil := noChoices r
-    rw [heq] at hnil
-    exact (run_choice p a r) hnil
-  have noWaitRecv : ∀ r l, a r ≠ .waitRecv l := by
-    intro r left heq
-    have hnil := noChoices r
-    rw [heq] at hnil
-    exact (waitRecv_choice p a r left heq valid noPostRecv noPostSend) hnil
-  have noWaitSend : ∀ r o l, a r ≠ .waitSend o l := by
-    intro r o left heq
-    have hnil := noChoices r
-    rw [heq] at hnil
-    exact (waitSend_choice p a r o left heq valid noPostRecv noPostSend noWaitRecv) hnil
-  apply notAllBarrier
-  intro r
-  cases hp : a r with
-  | postRecv left => exact False.elim (noPostRecv r left hp)
-  | postSend left => exact False.elim (noPostSend r left hp)
-  | waitRecv left => exact False.elim (noWaitRecv r left hp)
-  | run => exact False.elim (noRun r hp)
-  | waitSend o left => exact False.elim (noWaitSend r o left hp)
-  | barrier o => rfl
+  have noC (r) : choices p a r (a r) = [] := by by_contra hn; exact h ⟨r, hn⟩
+  have noPR (r l) (he : a r = .postRecv l) : False := postRecv_choice p a r l (he ▸ noC r)
+  have noPS (r l) (he : a r = .postSend l) : False := postSend_choice p a r l (he ▸ noC r)
+  have noRun (r) (he : a r = .run) : False := run_choice p a r (he ▸ noC r)
+  have noWR (r l) (he : a r = .waitRecv l) : False :=
+    waitRecv_choice p a r l he valid noPR noPS (he ▸ noC r)
+  have noWS (r o l) (he : a r = .waitSend o l) : False :=
+    waitSend_choice p a r o l he valid noPR noPS noWR (he ▸ noC r)
+  exact notAllBarrier fun r => by
+    cases hp : a r with
+    | postRecv l => exact (noPR r l hp).elim
+    | postSend l => exact (noPS r l hp).elim
+    | waitRecv l => exact (noWR r l hp).elim
+    | run => exact (noRun r hp).elim
+    | waitSend o l => exact (noWS r o l hp).elim
+    | barrier _ => rfl
 
 theorem terminates :
     (protocol p).Terminates (fun s => allDone s = true) measure measureLT := by
@@ -233,111 +155,52 @@ theorem terminates :
   · intro s hs hnotdone
     cases s with
     | enter =>
-        refine ⟨afterCheck p, ?_⟩
-        change (∃ event, (event, afterCheck p) ∈ successors p .enter) ∧
-          .enter ≠ afterCheck p
-        constructor
-        · exact ⟨.preflight, by simp [successors]⟩
-        · cases hp : passed p <;> simp [afterCheck, hp]
-    | rejected => simp [allDone] at hnotdone
+      exact ⟨afterCheck p, ⟨.preflight, by simp [successors]⟩, by
+        cases hp : passed p <;> simp [afterCheck, hp]⟩
+    | rejected | done _ => simp [allDone] at hnotdone
     | active a =>
-        by_cases hall : ∀ r, atBarrier (a r) = true
-        · refine ⟨.done (outcomes a), ?_⟩
-          change (∃ event, (event, Machine.done (outcomes a)) ∈ successors p (Machine.active a)) ∧
-            Machine.active a ≠ Machine.done (outcomes a)
-          constructor
-          · exact ⟨.status, by simp [successors, hall]⟩
-          · intro h
-            cases h
-        · have hvalid := reachable_valid p a hs
-          obtain ⟨r, hchoices⟩ := some_choice p a hvalid hall
-          cases hc : choices p a r (a r) with
-          | nil => exact (hchoices hc).elim
-          | cons head tail =>
-              rcases head with ⟨event, q⟩
-              have hmem : (event, q) ∈ choices p a r (a r) := by simp [hc]
-              have hwork := localWork_decreases p hmem
-              refine ⟨.active (Function.update a r q), ?_⟩
-              change (∃ label,
-                (label, Machine.active (Function.update a r q)) ∈ successors p (Machine.active a)) ∧
-                Machine.active a ≠ Machine.active (Function.update a r q)
-              constructor
-              · refine ⟨event, ?_⟩
-                simp only [successors, ite_eq_right hall, List.mem_flatMap, List.mem_map]
-                exact ⟨r, List.mem_finRange r, (event, q), hmem, rfl⟩
-              · intro h
-                have hranks : a = Function.update a r q := by
-                  injection h
-                have heval := congrFun hranks r
-                rw [Function.update_self] at heval
-                subst q
-                exact (Nat.lt_irrefl _ hwork)
-    | done cb => simp [allDone] at hnotdone
-  · intro s t hr hmove
-    rcases hmove with ⟨hnext, hne⟩
-    change ∃ event, (event, t) ∈ successors p s at hnext
-    obtain ⟨event, hsucc⟩ := hnext
+      by_cases hall : ∀ r, atBarrier (a r) = true
+      · exact ⟨.done (outcomes a), ⟨.status, by simp [successors, hall]⟩, fun h => by cases h⟩
+      · obtain ⟨r, hchoices⟩ := some_choice p a (reachable_valid p a hs) hall
+        obtain ⟨⟨event, q⟩, hmem⟩ := List.exists_mem_of_ne_nil _ hchoices
+        refine ⟨.active (Function.update a r q),
+          ⟨event, by simp only [successors, ite_eq_right hall, List.mem_flatMap, List.mem_map];
+                     exact ⟨r, List.mem_finRange r, (event, q), hmem, rfl⟩⟩, fun h => ?_⟩
+        have heval := congrFun (Machine.active.inj h) r
+        rw [Function.update_self] at heval
+        exact Nat.lt_irrefl _ (heval ▸ localWork_decreases p hmem)
+  · rintro s t _ ⟨⟨event, hsucc⟩, hne⟩
     cases s with
     | enter =>
-        simp only [successors, List.mem_singleton, Prod.mk.injEq] at hsucc
-        rcases hsucc with ⟨_, rfl⟩
-        cases hp : passed p
-        · rw [afterCheck, hp]
-          change Prod.Lex Nat.lt Nat.lt (0, 0) (2, 0)
-          exact Prod.Lex.left 0 0 (Nat.zero_lt_succ 1)
-        · rw [afterCheck, hp]
-          change Prod.Lex Nat.lt Nat.lt
-            (1, Finset.univ.sum fun r : Fin n => localWork ((first p) r)) (2, 0)
-          exact Prod.Lex.left (Finset.univ.sum fun r : Fin n => localWork ((first p) r)) 0
-            (Nat.lt_succ_self 1)
-    | rejected =>
-        simp only [successors, List.mem_singleton, Prod.mk.injEq] at hsucc
-        rcases hsucc with ⟨_, rfl⟩
-        exact (hne rfl).elim
-    | done cb =>
-        simp only [successors, List.mem_singleton, Prod.mk.injEq] at hsucc
-        rcases hsucc with ⟨_, rfl⟩
-        exact (hne rfl).elim
+      obtain ⟨_, rfl⟩ := List.mem_singleton.mp hsucc
+      cases hp : passed p <;> rw [afterCheck, hp]
+      · exact Prod.Lex.left 0 0 (Nat.zero_lt_succ 1)
+      · exact Prod.Lex.left _ 0 (Nat.lt_succ_self 1)
+    | rejected | done _ =>
+      obtain ⟨_, rfl⟩ := List.mem_singleton.mp hsucc; exact (hne rfl).elim
     | active a =>
-        by_cases hall : ∀ r, atBarrier (a r) = true
-        · simp only [successors, ite_eq_left hall, List.mem_singleton, Prod.mk.injEq] at hsucc
-          rcases hsucc with ⟨_, rfl⟩
-          change Prod.Lex Nat.lt Nat.lt (0, 0)
-            (1, Finset.univ.sum fun r : Fin n => localWork (a r))
-          exact Prod.Lex.left 0 (Finset.univ.sum fun r : Fin n => localWork (a r))
-            Nat.zero_lt_one
-        · simp only [successors, ite_eq_right hall, List.mem_flatMap, List.mem_map,
-            Prod.exists, Prod.mk.injEq] at hsucc
-          obtain ⟨r, _, _, q, hchoice, _, rfl⟩ := hsucc
-          have hwork := localWork_decreases p hchoice
-          have hsum :
-              (Finset.univ.sum fun i : Fin n => localWork (Function.update a r q i)) <
-                Finset.univ.sum fun i : Fin n => localWork (a i) := by
-            apply Finset.sum_lt_sum
-            · intro i hi
-              by_cases hir : i = r
-              · subst i
-                rw [Function.update_self]
-                exact Nat.le_of_lt hwork
-              · rw [Function.update_of_ne hir]
-            · exact ⟨r, Finset.mem_univ r, by simp [Function.update_self, hwork]⟩
-          change Prod.Lex Nat.lt Nat.lt
-            (1, Finset.univ.sum fun i : Fin n => localWork (Function.update a r q i))
-            (1, Finset.univ.sum fun i : Fin n => localWork (a i))
-          exact Prod.Lex.right _ hsum
-  · intro s t hr hdone hnext
-    obtain ⟨event, hsucc⟩ := hnext
+      by_cases hall : ∀ r, atBarrier (a r) = true
+      · simp only [successors, ite_eq_left hall, List.mem_singleton, Prod.mk.injEq] at hsucc
+        rcases hsucc with ⟨_, rfl⟩; exact Prod.Lex.left _ _ Nat.zero_lt_one
+      · simp only [successors, ite_eq_right hall, List.mem_flatMap, List.mem_map,
+          Prod.exists, Prod.mk.injEq] at hsucc
+        obtain ⟨r, _, _, q, hchoice, _, rfl⟩ := hsucc
+        have hwork := localWork_decreases p hchoice
+        change Prod.Lex (· < ·) (· < ·)
+          (1, Finset.univ.sum fun i : Fin n => localWork (Function.update a r q i))
+          (1, Finset.univ.sum fun i : Fin n => localWork (a i))
+        apply Prod.Lex.right
+        apply Finset.sum_lt_sum
+        · intro i _
+          by_cases hir : i = r
+          · subst hir; rw [Function.update_self]; exact Nat.le_of_lt hwork
+          · rw [Function.update_of_ne hir]
+        · exact ⟨r, Finset.mem_univ r, by rw [Function.update_self]; exact hwork⟩
+  · rintro s t _ hdone ⟨_, hsucc⟩
     cases s with
-    | enter => simp [allDone] at hdone
-    | active a => simp [allDone] at hdone
-    | rejected =>
-        simp only [successors, List.mem_singleton, Prod.mk.injEq] at hsucc
-        rcases hsucc with ⟨_, rfl⟩
-        rfl
-    | done cb =>
-        simp only [successors, List.mem_singleton, Prod.mk.injEq] at hsucc
-        rcases hsucc with ⟨_, rfl⟩
-        rfl
+    | enter | active _ => simp [allDone] at hdone
+    | rejected | done _ =>
+      obtain ⟨_, rfl⟩ := List.mem_singleton.mp hsucc; exact hdone
 
 theorem deadlock_free {s : Machine n} (h : (protocol p).Reachable s) (unfinished : allDone s ≠ true) :
     (protocol p).Enabled s := (terminates p).progress s h unfinished

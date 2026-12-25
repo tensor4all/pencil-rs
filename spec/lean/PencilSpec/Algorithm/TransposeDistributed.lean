@@ -582,15 +582,22 @@ def recvSegStart {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ
 start. -/
 theorem sendSegStart_eq_start {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
     (extra k e : ℕ) :
-    sendSegStart PS PD t c extra k e = PeerSlot.start extra (sendSize PS PD t c) k e :=
-  rfl
+    sendSegStart PS PD t c extra k e = PeerSlot.start extra (sendSize PS PD t c) k e := rfl
 
 /-- The same for the receive side: the displacement `unpack_destination` counts with is the
 segment start the exchange writes. -/
 theorem recvSegStart_eq_start {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
     (extra k e : ℕ) :
-    recvSegStart PS PD t c extra k e = PeerSlot.start extra (recvSize PS PD t c) k e :=
-  rfl
+    recvSegStart PS PD t c extra k e = PeerSlot.start extra (recvSize PS PD t c) k e := rfl
+
+private lemma seg_disjoint {size : ℕ → ℕ} {extra j j' e e' : ℕ} (hjj' : j < j') (he : e < extra) :
+    PeerSlot.start extra size j e + size j ≤ PeerSlot.start extra size j' e' :=
+  PeerSlot.start_add_size_le_start he (Nat.succ_le_of_lt hjj')
+
+private lemma seg_lt_len {size : ℕ → ℕ} {parts extra j e : ℕ} (hj : j < parts) (he : e < extra) :
+    PeerSlot.start extra size j e + size j ≤ PeerSlot.len parts extra size := by
+  simpa only [PeerSlot.start_zero] using
+    PeerSlot.start_add_size_le_start (size := size) he (k' := parts) (e' := 0) (Nat.succ_le_of_lt hj)
 
 /-- **Theorem 3, buffer disjointness.** A peer's block ends before the next peer's block
 starts: with `e < extra` the whole block `[disp k * extra, (disp k + size k) * extra)` lies
@@ -599,38 +606,26 @@ disjoint. -/
 theorem sendSeg_disjoint {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
     (extra : ℕ) {j j' : ℕ} (hjj' : j < j') (e : ℕ) (he : e < extra) (e' : ℕ) :
     sendSegStart PS PD t c extra j e + (sendRegion PS PD t c j).size ≤
-      sendSegStart PS PD t c extra j' e' := by
-  simpa only [sendSegStart_eq_start, sendSize] using
-    PeerSlot.start_add_size_le_start (size := sendSize PS PD t c) (extra := extra) (k := j)
-      (e := e) he (k' := j') (e' := e') (by omega)
+      sendSegStart PS PD t c extra j' e' := seg_disjoint hjj' he
 
 /-- **Theorem 3, receive-side disjointness.** The same claim for the receive segments of a
 rank, whose displacements count the receive regions instead. -/
 theorem recvSeg_disjoint {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
     (extra : ℕ) {j j' : ℕ} (hjj' : j < j') (e : ℕ) (he : e < extra) (e' : ℕ) :
     recvSegStart PS PD t c extra j e + (recvRegion PS PD t c j).size ≤
-      recvSegStart PS PD t c extra j' e' := by
-  simpa only [recvSegStart_eq_start, recvSize] using
-    PeerSlot.start_add_size_le_start (size := recvSize PS PD t c) (extra := extra) (k := j)
-      (e := e) he (k' := j') (e' := e') (by omega)
+      recvSegStart PS PD t c extra j' e' := seg_disjoint hjj' he
 
 /-- The last peer's send block ends exactly at the workspace length. -/
 theorem sendSeg_lt_sendLen {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
     (extra : ℕ) {j : ℕ} (hj : j < PS.parts t) (e : ℕ) (he : e < extra) :
     sendSegStart PS PD t c extra j e + (sendRegion PS PD t c j).size ≤
-      sendLen PS PD t c extra := by
-  have h := PeerSlot.start_add_size_le_start (size := sendSize PS PD t c) (extra := extra)
-    (k := j) (e := e) he (k' := PS.parts t) (e' := 0) (hk := by omega)
-  simpa only [sendSegStart_eq_start, PeerSlot.start_zero, sendLen, sendSize] using h
+      sendLen PS PD t c extra := seg_lt_len hj he
 
 /-- Every receive segment lies inside the receive buffer. -/
 theorem recvSeg_lt_recvLen {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
     (extra : ℕ) {j : ℕ} (hj : j < PS.parts t) (e : ℕ) (he : e < extra) :
     recvSegStart PS PD t c extra j e + (recvRegion PS PD t c j).size ≤
-      recvLen PS PD t c extra := by
-  have h := PeerSlot.start_add_size_le_start (size := recvSize PS PD t c) (extra := extra)
-    (k := j) (e := e) he (k' := PS.parts t) (e' := 0) (hk := by omega)
-  simpa only [recvSegStart_eq_start, PeerSlot.start_zero, recvLen, recvSize] using h
+      recvLen PS PD t c extra := seg_lt_len hj he
 
 /-! ## The sender of a receive slot -/
 
@@ -663,14 +658,9 @@ theorem unpackWriter_spec {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
 theorem dstSlot_lt {N M : ℕ} (PD : Pencil N M) (c : Fin M → ℕ) {g : Fin N → ℕ}
     (hg : g ∈ (PD.box c).toSet) {e extra : ℕ} (he : e < extra) :
     dstSlot PD c e g < (PD.layout c).localLen * extra := by
-  have hoff : (PD.layout c).off g < (PD.layout c).localLen :=
-    Layout.off_lt_localLen (PD.layout c) g hg
-  unfold dstSlot
-  calc e * (PD.layout c).localLen + (PD.layout c).off g
-      < e * (PD.layout c).localLen + (PD.layout c).localLen := Nat.add_lt_add_left hoff _
-    _ = (e + 1) * (PD.layout c).localLen := (Nat.succ_mul _ _).symm
-    _ ≤ extra * (PD.layout c).localLen := Nat.mul_le_mul_right _ (Nat.succ_le_of_lt he)
-    _ = (PD.layout c).localLen * extra := Nat.mul_comm _ _
+  have hoff := Layout.off_lt_localLen (PD.layout c) g hg
+  have := Nat.mul_le_mul_right (PD.layout c).localLen (Nat.succ_le_of_lt he)
+  unfold dstSlot; rw [Nat.succ_mul, Nat.mul_comm extra] at this; omega
 
 /-- The receive region that holds `g` names the source's owner on the changed axis: the
 sender of the exchange is the rank that owns `g` in the source. -/

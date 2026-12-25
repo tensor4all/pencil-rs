@@ -237,27 +237,21 @@ theorem mem_chunkSet {CHUNK n c : ℕ} {i : Fin n} :
 
 /-- Every word index falls in some chunk of the trace. -/
 theorem mem_some_chunk {CHUNK n : ℕ} (hCHUNK : 0 < CHUNK) (i : Fin n) :
-    ∃ s ∈ chunkTrace CHUNK n, i ∈ s := by
-  refine ⟨chunkSet CHUNK n (i.val / CHUNK), ?_, (mem_chunkSet).2 rfl⟩
-  refine List.mem_map.2 ⟨i.val / CHUNK, List.mem_range.2 ?_, rfl⟩
-  have hi : i.val < n := i.isLt
-  rw [chunkCount, Nat.div_lt_iff_lt_mul hCHUNK]
-  have hdecomp : n + CHUNK - 1
-      = (n + CHUNK - 1) / CHUNK * CHUNK + (n + CHUNK - 1) % CHUNK := by
-    rw [Nat.mul_comm, Nat.div_add_mod]
-  have hrem : (n + CHUNK - 1) % CHUNK < CHUNK := Nat.mod_lt _ hCHUNK
-  omega
+    ∃ s ∈ chunkTrace CHUNK n, i ∈ s :=
+  ⟨chunkSet CHUNK n (i.val / CHUNK),
+    List.mem_map.2 ⟨_, List.mem_range.2 (by
+      rw [chunkCount, Nat.div_lt_iff_lt_mul hCHUNK]
+      have := i.isLt; have := Nat.div_add_mod' (n + CHUNK - 1) CHUNK
+      have := Nat.mod_lt (n + CHUNK - 1) hCHUNK; omega), rfl⟩,
+    mem_chunkSet.2 rfl⟩
 
 /-- `agree_words` succeeds iff every rank agrees on every word. -/
 theorem agreeWords_iff_all_eq (H : R.Nonempty) {n : ℕ} (CHUNK : ℕ) (hCHUNK : 0 < CHUNK)
     (word : ι → Fin n → ℕ) :
-    agreeWords (R := R) H CHUNK word ↔ ∀ r ∈ R, ∀ s ∈ R, ∀ i : Fin n, word r i = word s i := by
-  constructor
-  · intro h r hr s hs i
-    obtain ⟨c, hc, hic⟩ := mem_some_chunk hCHUNK i
-    exact (inf'_eq_sup'_iff H (fun t => word t i)).1 (h c hc i hic) r hr s hs
-  · intro h c _
-    exact fun i _ => (inf'_eq_sup'_iff H _).2 fun r hr t ht => h r hr t ht i
+    agreeWords (R := R) H CHUNK word ↔ ∀ r ∈ R, ∀ s ∈ R, ∀ i : Fin n, word r i = word s i :=
+  ⟨fun h r hr s hs i => let ⟨c, hc, hic⟩ := mem_some_chunk hCHUNK i
+    (inf'_eq_sup'_iff H _).1 (h c hc i hic) r hr s hs,
+   fun h _ _ i _ => (inf'_eq_sup'_iff H _).2 fun r hr t ht => h r hr t ht i⟩
 
 /-! ## `collective_valid` and `agree_preflight` -/
 
@@ -379,48 +373,18 @@ theorem agreePreflightWithPeer_projects_to_agreement {k : Nat} [NeZero k]
       agreePreflight (Finset.univ_nonempty (α := Fin k))
         (fun peer => exceptToOption (localRes peer)) rank := by
   classical
-  by_cases hall : ∀ peer, (localRes peer).isOk = true
-  · have hAll : ∀ peer ∈ Finset.univ, (localRes peer).isOk = true :=
-      fun peer _ => hall peer
-    have hvalid : collectiveValid (Finset.univ_nonempty (α := Fin k))
-        (fun peer => (exceptToOption (localRes peer)).isSome) = true := by
-      apply (collectiveValid_iff _ _).2
-      intro peer _
-      rw [exceptToOption_isSome]
-      exact hall peer
-    cases hresult : localRes rank with
-    | error error =>
-      have hself := hall rank
-      rw [hresult] at hself
-      simp [Except.isOk, Except.toBool] at hself
-    | ok value =>
-      unfold PencilSpec.Spec.Collectives.agreePreflightWithPeer
-      rw [ite_eq_left hAll]
-      unfold eraseExceptError agreePreflight
-      rw [hvalid]
-      simp [hresult, exceptToOption]
-  · have hnotAll : ¬ ∀ peer ∈ Finset.univ, (localRes peer).isOk = true := by
-      intro h
-      apply hall
-      intro peer
-      exact h peer (Finset.mem_univ peer)
-    have hvalid : collectiveValid (Finset.univ_nonempty (α := Fin k))
-        (fun peer => (exceptToOption (localRes peer)).isSome) = false := by
-      cases hflag : collectiveValid (Finset.univ_nonempty (α := Fin k))
-          (fun peer => (exceptToOption (localRes peer)).isSome) with
-      | false => rfl
-      | true =>
-        have hAllOptions := (collectiveValid_iff _ _).mp hflag
-        have hAllLocal : ∀ peer, (localRes peer).isOk = true := by
-          intro peer
-          rw [← exceptToOption_isSome]
-          exact hAllOptions peer (Finset.mem_univ peer)
-        exact False.elim (hall hAllLocal)
-    unfold PencilSpec.Spec.Collectives.agreePreflightWithPeer
-    rw [ite_eq_right hnotAll]
-    unfold eraseExceptError agreePreflight
-    rw [hvalid]
-    cases localRes rank <;> rfl
+  have hcv : collectiveValid (Finset.univ_nonempty (α := Fin k))
+      (fun peer => (exceptToOption (localRes peer)).isSome) =
+      decide (∀ peer, (localRes peer).isOk = true) := by
+    rw [Bool.eq_iff_iff, collectiveValid_iff, decide_eq_true_eq]
+    simp [exceptToOption_isSome]
+  unfold PencilSpec.Spec.Collectives.agreePreflightWithPeer agreePreflight
+  simp only [hcv, decide_eq_true_eq, Finset.mem_univ, forall_true_left]
+  split_ifs with h
+  · cases hr : localRes rank with
+    | error _ => have := h rank; simp [hr, Except.isOk, Except.toBool] at this
+    | ok _ => rfl
+  · cases localRes rank <;> rfl
 
 /-- "Every rank is ready" is not "every rank agrees on a length": two ranks can
 both pass their local precondition, so `collective_valid` reports success, while
@@ -507,18 +471,8 @@ theorem flagPass_eq (H : R.Nonempty) (ok : ι → Bool) :
 theorem flagPass_eq_collectiveAllValid {k : Nat} [NeZero k] (flags : Fin k → Bool) :
     flagPass (Finset.univ_nonempty (α := Fin k)) flags = true ↔
       CollectiveAllValid Finset.univ flags true := by
-  rw [flagPass_eq]
-  constructor
-  · intro h
-    constructor
-    · intro _ r hr
-      exact (collectiveValid_iff _ _).mp h r hr
-    · intro _
-      rfl
-  · intro h
-    apply (collectiveValid_iff _ _).mpr
-    intro r hr
-    exact (h.mp rfl) r hr
+  rw [flagPass_eq, collectiveValid_iff]
+  exact ⟨fun h => ⟨fun _ => h, fun _ => rfl⟩, fun h => h.mp rfl⟩
 
 theorem flagPass_false_of_collectiveAllValid_false {k : Nat} [NeZero k]
     (flags : Fin k → Bool)
@@ -526,26 +480,14 @@ theorem flagPass_false_of_collectiveAllValid_false {k : Nat} [NeZero k]
     flagPass (Finset.univ_nonempty (α := Fin k)) flags = false := by
   cases hp : flagPass (Finset.univ_nonempty (α := Fin k)) flags with
   | false => rfl
-  | true =>
-    have hvalid := (flagPass_eq_collectiveAllValid flags).mp hp
-    exact Bool.noConfusion (h.mpr (hvalid.mp rfl))
+  | true => exact Bool.noConfusion (h.mpr (((flagPass_eq_collectiveAllValid flags).mp hp).mp rfl))
 
 private theorem collectiveAllValid_true_or_false {k : Nat} (flags : Fin k → Bool) :
     CollectiveAllValid Finset.univ flags true ∨ CollectiveAllValid Finset.univ flags false := by
   classical
   by_cases hall : ∀ r, flags r = true
-  · left
-    constructor
-    · intro _ r _
-      exact hall r
-    · intro _
-      rfl
-  · right
-    constructor
-    · intro h
-      cases h
-    · intro h
-      exact False.elim (hall fun r => h r (Finset.mem_univ r))
+  · exact .inl ⟨fun _ r _ => hall r, fun _ => rfl⟩
+  · exact .inr ⟨Bool.noConfusion, fun h => (hall fun r => h r (Finset.mem_univ r)).elim⟩
 
 theorem asymmetricPreflight_all_ok_or_all_err {k : Nat} {Err alpha : Type}
     {peerError : Err} {localRes : Fin k → Except Err alpha}
@@ -554,25 +496,9 @@ theorem asymmetricPreflight_all_ok_or_all_err {k : Nat} {Err alpha : Type}
     (∀ r, (agreed r).isOk = true) ∨ (∀ r, (agreed r).isOk = false) := by
   classical
   by_cases hall : ∀ r, (localRes r).isOk = true
-  · left
-    have hvalid : CollectiveAllValid Finset.univ (fun r => (localRes r).isOk) true := by
-      constructor
-      · intro _ r _
-        exact hall r
-      · intro _
-        rfl
-    intro r
-    rw [h.1 hvalid r]
-    exact hall r
-  · right
-    have hinvalid : CollectiveAllValid Finset.univ (fun r => (localRes r).isOk) false := by
-      constructor
-      · intro h
-        cases h
-      · intro h
-        exact False.elim (hall fun r => h r (Finset.mem_univ r))
-    intro r
-    rw [h.2 hinvalid r]
+  · exact .inl fun r => (h.1 ⟨fun _ s _ => hall s, fun _ => rfl⟩ r).symm ▸ hall r
+  · refine .inr fun r => ?_
+    rw [h.2 ⟨Bool.noConfusion, fun hs => (hall fun s => hs s (Finset.mem_univ s)).elim⟩ r]
     cases localRes r <;> rfl
 
 theorem collectivePreflight_all_ok_or_all_err {k : Nat} {Hdr Desc Err alpha : Type}
@@ -588,18 +514,9 @@ theorem collectivePreflight_all_ok_or_all_err {k : Nat} {Hdr Desc Err alpha : Ty
   · rcases collectiveAllValid_true_or_false descReady with hready | hready
     · by_cases hdesc : CollectiveAgree Finset.univ desc true
       · exact asymmetricPreflight_all_ok_or_all_err (hPreflight hheader hready hdesc)
-      · right
-        intro r
-        rw [hDesc hheader hready hdesc r]
-        rfl
-    · right
-      intro r
-      rw [hReady hheader hready r]
-      rfl
-  · right
-    intro r
-    rw [hHeader hheader r]
-    rfl
+      · exact .inr fun r => by rw [hDesc hheader hready hdesc r]; rfl
+    · exact .inr fun r => by rw [hReady hheader hready r]; rfl
+  · exact .inr fun r => by rw [hHeader hheader r]; rfl
 
 theorem collectivePreflight_reduces_to_uniform {k : Nat} {Err beta : Type}
     {preflight : Except Err Unit} {answer : beta}
@@ -639,6 +556,19 @@ noncomputable def p2pFlagPassOutcome {k : Nat} [NeZero k] {Hdr Desc Err alpha : 
       else .error preparationError
     else .error mismatchError
 
+private theorem flagPass_ite_eq_agreePreflight {k : Nat} [NeZero k] {Err alpha : Type}
+    (peerError : Err) (res : Fin k → Except Err alpha) (r : Fin k) :
+    (if flagPass (Finset.univ_nonempty (α := Fin k)) (fun s => (res s).isOk) then res r
+     else match res r with | .error e => .error e | .ok _ => .error peerError) =
+    agreePreflightWithPeer Finset.univ peerError res r := by
+  classical
+  have hfp : flagPass (Finset.univ_nonempty (α := Fin k)) (fun s => (res s).isOk) =
+      decide (∀ s ∈ (Finset.univ : Finset (Fin k)), (res s).isOk = true) := by
+    rw [Bool.eq_iff_iff, flagPass_eq, collectiveValid_iff, decide_eq_true_eq]
+  unfold agreePreflightWithPeer
+  simp only [hfp, decide_eq_true_eq, Finset.mem_univ, forall_true_left]
+  split_ifs <;> rfl
+
 theorem p2p_flagPass_refines_p2pExecutionPreflight {k : Nat} [NeZero k]
     {Hdr Desc Err alpha : Type} [DecidableEq Hdr] [DecidableEq Desc]
     (mismatchError preparationError localReserveError peerError : Err)
@@ -669,30 +599,14 @@ theorem p2p_flagPass_refines_p2pExecutionPreflight {k : Nat} [NeZero k]
     have hflag := (flagPass_eq_collectiveAllValid (fun s => (localRes s).isOk)).mpr hlocal
     let stage4 := p2pReservationResult localReserveError localRes reserved
     have hflags : (fun s => (localRes s).isOk && reserved s) = (fun s => (stage4 s).isOk) := by
-      funext s
-      cases hres : localRes s <;> cases hreserved : reserved s <;>
-        simp [stage4, p2pReservationResult, hres, hreserved, Except.isOk, Except.toBool]
+      funext s; dsimp only [stage4, p2pReservationResult]; cases localRes s <;> cases reserved s <;> rfl
     change PencilSpec.Spec.Collectives.AsymmetricPreflightContract peerError stage4 _
     rw [show p2pFlagPassOutcome mismatchError preparationError localReserveError peerError
         header descReady desc localRes reserved =
         agreePreflightWithPeer Finset.univ peerError stage4 by
       funext r
       simp only [p2pFlagPassOutcome, hheader, hready, hdesc, hflag, ↓reduceIte, stage4, hflags,
-        agreePreflightWithPeer]
-      cases hpass : flagPass (Finset.univ_nonempty (α := Fin k)) (fun s => (stage4 s).isOk) with
-      | true =>
-        have hall : ∀ s, (stage4 s).isOk = true := fun s =>
-          ((flagPass_eq_collectiveAllValid (fun s => (stage4 s).isOk)).mp hpass).mp rfl
-            s (Finset.mem_univ s)
-        simp [stage4] at hall ⊢
-        simp [hall]
-      | false =>
-        have hnot : ¬ ∀ s, (stage4 s).isOk = true := fun hall => by
-          have htrue := (flagPass_eq_collectiveAllValid (fun s => (stage4 s).isOk)).mpr
-            ⟨fun _ t _ => hall t, fun _ => rfl⟩
-          rw [hpass] at htrue; cases htrue
-        dsimp only [stage4] at hnot
-        simp [hnot]; rfl]
+        flagPass_ite_eq_agreePreflight]]
     exact PencilSpec.Spec.Collectives.agreePreflightWithPeer_satisfies_contract peerError stage4
 
 def pairedChunks (H : R.Nonempty) {n : ℕ} (word : ι → Fin n → ℕ) : Prop :=

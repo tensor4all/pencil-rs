@@ -238,6 +238,29 @@ def DescriptorAgrees [NeZero n] (calls : Fin n → RankCall) : Prop :=
 instance [NeZero n] (calls : Fin n → RankCall) : Decidable (DescriptorAgrees calls) := by
   unfold DescriptorAgrees; infer_instance
 
+private theorem pairedChunks_iff_all_eq_zero [NeZero n] {len : ℕ} (word : Fin n → Fin len → ℕ)
+    (bound : ∀ q i, word q i < 2 ^ 64) :
+    pairedChunks (univ_nonempty (α := Fin n)) word ↔ ∀ q, word q = word 0 := by
+  rw [pairedChunks_eq (univ_nonempty (α := Fin n)) word (fun q _ i => bound q i)]
+  exact ⟨fun h q => h q (mem_univ _) 0 (mem_univ _), fun h q _ t _ => (h q).trans (h t).symm⟩
+
+private theorem word_eq_zero_iff_descriptorAgrees [NeZero n] (calls : Fin n → RankCall) {len : ℕ}
+    (hlen : ∀ r, (calls r).desc.words.length = len) :
+    (∀ r, (fun (i : Fin len) => (calls r).desc.words[i.val]'(by rw [hlen r]; exact i.isLt)) =
+      fun i => (calls 0).desc.words[i.val]'(by rw [hlen 0]; exact i.isLt)) ↔
+      DescriptorAgrees calls :=
+  ⟨fun h s => List.ext_getElem (by rw [hlen s, hlen 0]) fun i hi1 _ =>
+      congrFun (h s) ⟨i, by rw [← hlen s]; exact hi1⟩,
+    fun h r => funext fun i => by simp [h r]⟩
+
+private theorem sup_indicator_eq_zero_iff [NeZero n] (p : Fin n → Bool) :
+    (univ.sup' (univ_nonempty (α := Fin n)) fun q => indicator (p q)) = 0 ↔
+      ∀ q, p q = false :=
+  ⟨fun hz q => by
+      have hle : indicator (p q) ≤ 0 := hz ▸ Finset.le_sup' (fun q => indicator (p q)) (mem_univ q)
+      cases hpq : p q <;> simp [indicator, hpq] at hle ⊢,
+    fun hall => Nat.le_zero.mp (Finset.sup'_le _ _ fun q _ => by simp [indicator, hall q])⟩
+
 /-- Bridge between `DescriptorAgrees` and `agree_descriptor_chunks`
 (`Preflight.pairedChunks` with chunk width 64) after `agree_plan_header` fixes
 the descriptor word length `len`. -/
@@ -246,18 +269,8 @@ theorem descriptorAgrees_iff_pairedChunks [NeZero n] (calls : Fin n → RankCall
     (bound : ∀ r (i : Fin len), (calls r).desc.words[i.val]'(by rw [hlen r]; exact i.isLt) < 2 ^ 64) :
     pairedChunks (univ_nonempty (α := Fin n))
       (fun r (i : Fin len) => (calls r).desc.words[i.val]'(by rw [hlen r]; exact i.isLt)) ↔
-      DescriptorAgrees calls := by
-  rw [pairedChunks_eq (univ_nonempty (α := Fin n)) _ (fun r _ i => bound r i)]
-  constructor
-  · intro h s
-    apply List.ext_getElem (by rw [hlen s, hlen 0])
-    intro i hi1 hi2
-    have hEq := congrFun (h s (mem_univ _) 0 (mem_univ _)) ⟨i, by rw [← hlen s]; exact hi1⟩
-    exact hEq
-  · intro h r _ t _
-    funext i
-    have hrt : (calls r).desc.words = (calls t).desc.words := (h r).trans (h t).symm
-    simp only [hrt]
+      DescriptorAgrees calls :=
+  (pairedChunks_iff_all_eq_zero _ bound).trans (word_eq_zero_iff_descriptorAgrees calls hlen)
 
 /-- Exact model of `distributed.rs::agree_execution_descriptor_and_preflight`
 for a non-empty descriptor of length `len > 0` after `agree_plan_header` passes:
@@ -299,41 +312,22 @@ theorem fusedDescriptorAndPreflight_spec [NeZero n] {len : ℕ} (hlen : 0 < len)
         | none =>
           if ∀ q, preflightErr q = none then none
           else some ((preflightErr r).getD .otherPreflight) := by
-  have ht := tail_shape len hlen
   set pre := (len - 1) / 64 * 64
-  have htraceLen : (chunkTrace 64 len).length = pre / 64 + 1 := ht.2.2.2.1
+  have htraceLen : (chunkTrace 64 len).length = pre / 64 + 1 := (tail_shape len hlen).2.2.2.1
   let wordEq (i : Fin len) : Prop :=
     complement 64 (univ.sup' univ_nonempty fun q => complement 64 (word q i)) =
       univ.sup' univ_nonempty fun q => word q i
-  let allChunks : Prop :=
-    (∀ s ∈ (chunkTrace 64 len).take (pre / 64), ∀ i ∈ s, wordEq i) ∧
+  let allChunks : Prop := (∀ s ∈ (chunkTrace 64 len).take (pre / 64), ∀ i ∈ s, wordEq i) ∧
     (∀ i ∈ chunkSet 64 len (pre / 64), wordEq i)
-  have hchunks : allChunks ↔ pairedChunks (univ_nonempty (α := Fin n)) word := by
-    have hlt : pre / 64 < (chunkTrace 64 len).length := by omega
+  have hdescIff : allChunks ↔ ∀ q, word q = word 0 := by
+    have hlast := List.take_succ_eq_append_getElem (show pre / 64 < (chunkTrace 64 len).length by omega)
+    rw [List.take_of_length_le (by omega)] at hlast
     have htraceEq : chunkTrace 64 len =
         (chunkTrace 64 len).take (pre / 64) ++ [chunkSet 64 len (pre / 64)] := by
-      have hlast := List.take_succ_eq_append_getElem hlt
-      rw [List.take_of_length_le (by omega)] at hlast
       rw [hlast]; congr 1; congr 1; simp [chunkTrace]
-    unfold pairedChunks
-    conv_rhs => rw [htraceEq]
-    exact ⟨fun ⟨hp, htail⟩ s hs => by
-        rcases List.mem_append.mp hs with hs | hs
-        · exact hp s hs
-        · rw [List.mem_singleton.mp hs]; exact htail,
-      fun h => ⟨fun s hs => h s (List.mem_append_left _ hs),
-        h _ (List.mem_append_right _ (List.mem_singleton_self _))⟩⟩
-  have hpairEq : pairedChunks (univ_nonempty (α := Fin n)) word ↔ ∀ q, word q = word 0 := by
-    rw [pairedChunks_eq (univ_nonempty (α := Fin n)) word (fun q _ i => bound q i)]
-    exact ⟨fun h q => h q (mem_univ _) 0 (mem_univ _), fun h q _ t _ => (h q).trans (h t).symm⟩
-  have hdescIff : allChunks ↔ ∀ q, word q = word 0 := hchunks.trans hpairEq
-  have hsupZero : ∀ (p : Fin n → Bool),
-      (univ.sup' (univ_nonempty (α := Fin n)) fun q => indicator (p q)) = 0 ↔
-        ∀ q, p q = false := fun p =>
-    ⟨fun hz q => by
-        have hle : indicator (p q) ≤ 0 := hz ▸ Finset.le_sup' (fun q => indicator (p q)) (mem_univ q)
-        cases hpq : p q <;> simp [indicator, hpq] at hle ⊢,
-      fun hall => Nat.le_zero.mp (Finset.sup'_le _ _ fun q _ => by simp [indicator, hall q])⟩
+    refine Iff.trans ?_ (pairedChunks_iff_all_eq_zero word bound)
+    unfold pairedChunks; conv_rhs => rw [htraceEq]
+    dsimp only [allChunks, wordEq]; simp [List.mem_append, or_imp, forall_and]
   unfold fusedDescriptorAndPreflight
   change (if ¬ allChunks then some .otherPreflight
     else match validateErr r with
@@ -350,16 +344,14 @@ theorem fusedDescriptorAndPreflight_spec [NeZero n] {len : ℕ} (hlen : 0 < len)
     | some e => rfl
     | none =>
       have hvAll : ∀ q, validateErr q = none := fun q => (hval q).trans ((hval r).symm.trans hv)
-      have hflag :
-          (univ.sup' (univ_nonempty (α := Fin n)) fun q =>
-            indicator (if (validateErr q).isNone then preflightErr q else none).isSome) = 0 ↔
-            ∀ q, preflightErr q = none := by
-        rw [hsupZero]
-        exact ⟨fun h q => by simpa [hvAll q] using h q, fun h q => by simp [hvAll q, h q]⟩
+      have hflag : (univ.sup' (univ_nonempty (α := Fin n)) fun q =>
+          indicator (if (validateErr q).isNone then preflightErr q else none).isSome) = 0 ↔
+          ∀ q, preflightErr q = none := by
+        rw [sup_indicator_eq_zero_iff]; simp [hvAll]
       by_cases hp : ∀ q, preflightErr q = none
       · rw [ite_eq_right (not_not.mpr (hflag.mpr hp)), ite_eq_left hp]
-      · rw [ite_eq_left (fun hz => hp (hflag.mp hz)), ite_eq_right hp]; simp
-  · rw [ite_eq_left (fun h => hdesc (hdescIff.mp h)), ite_eq_left hdesc]
+      · rw [ite_eq_left (mt hflag.mp hp), ite_eq_right hp]; simp
+  · rw [ite_eq_left (mt hdescIff.mp hdesc), ite_eq_left hdesc]
 
 /-- One-line mutation of `fusedDescriptorAndPreflight` that omits the chunked
 descriptor-word comparison (`prefixOk ∧ tailOk`) and proceeds directly to
@@ -403,32 +395,29 @@ def standaloneEntryAt [NeZero n] (calls : Fin n → RankCall) : Option Error :=
   else if ¬ DescriptorAgrees calls then some .otherPreflight
   else none
 
+private theorem planWords_agree_fields [NeZero n] {calls : Fin n → RankCall}
+    (hs : ∀ r, (calls r).desc.shape.length < 2 ^ 64)
+    (hg : ∀ r, (calls r).desc.grid.length < 2 ^ 64)
+    (plan : Agreed fun r => (calls r).planWords) (r : Fin n) :
+    (calls r).opWord = (calls 0).opWord ∧
+      (calls r).desc.shape.length = (calls 0).desc.shape.length ∧
+      (calls r).desc.grid.length = (calls 0).desc.grid.length ∧
+      ((calls r).desc.words.length < 2 ^ 64 → (calls 0).desc.words.length < 2 ^ 64 →
+        (calls r).desc.words.length = (calls 0).desc.words.length) := by
+  have pw := (agreed_iff _ fun s => (calls s).planWords_lt).1 plan r
+  exact ⟨congrFun pw 1, countWord_inj (hs r) (hs 0) (congrFun pw 2),
+    countWord_inj (hg r) (hg 0) (congrFun pw 3),
+    fun hr h0 => countWord_inj hr h0 (congrFun pw 4)⟩
+
 private theorem standalonePlanWords_agree_headers [NeZero n] (calls : Fin n → RankCall)
     (bounded : ∀ r, (calls r).desc.shape.length < 2 ^ 64 ∧
       (calls r).desc.grid.length < 2 ^ 64 ∧ (calls r).desc.words.length < 2 ^ 64)
     (plan : Agreed fun r => (calls r).planWords) :
-    ∀ r, (calls r).standaloneHeader = (calls 0).standaloneHeader := by
-  have words := (agreed_iff _ fun s => (calls s).planWords_lt).1 plan
-  intro r
-  have hwords := words r
-  have hop : (calls r).opWord = (calls 0).opWord := by
-    simpa [RankCall.planWords] using congrFun hwords (1 : Fin 5)
-  have flags := RankCall.opWord_inj hop
-  have hshape : (calls r).desc.shape.length = (calls 0).desc.shape.length :=
-    countWord_inj (bounded r).1 (bounded 0).1
-      (by simpa [RankCall.planWords] using congrFun hwords (2 : Fin 5))
-  have hgrid : (calls r).desc.grid.length = (calls 0).desc.grid.length :=
-    countWord_inj (bounded r).2.1 (bounded 0).2.1
-      (by simpa [RankCall.planWords] using congrFun hwords (3 : Fin 5))
-  have hlen : (calls r).desc.words.length = (calls 0).desc.words.length :=
-    countWord_inj (bounded r).2.2 (bounded 0).2.2
-      (by simpa [RankCall.planWords] using congrFun hwords (4 : Fin 5))
-  apply StandaloneHeader.ext
-  · simp [RankCall.standaloneHeader, RankCall.header, flags.1]
-  · exact hop
-  · exact hshape
-  · exact hgrid
-  · exact hlen
+    ∀ r, (calls r).standaloneHeader = (calls 0).standaloneHeader := fun r => by
+  obtain ⟨hop, hshape, hgrid, hlen⟩ := planWords_agree_fields (fun s => (bounded s).1)
+    (fun s => (bounded s).2.1) plan r
+  exact StandaloneHeader.ext (by simp [RankCall.standaloneHeader, RankCall.header,
+    (RankCall.opWord_inj hop).1]) hop hshape hgrid (hlen (bounded r).2.2 (bounded 0).2.2)
 
 theorem standaloneEntryAt_eq_standaloneEntryError [NeZero n] (calls : Fin n → RankCall)
     (single : (calls 0).collection = false)
@@ -436,16 +425,12 @@ theorem standaloneEntryAt_eq_standaloneEntryError [NeZero n] (calls : Fin n → 
       (calls r).desc.grid.length < 2 ^ 64 ∧ (calls r).desc.words.length < 2 ^ 64) :
     standaloneEntryAt calls =
       standaloneEntryError (fun r => (calls r).standaloneHeader) (specDescriptor calls) := by
-  by_cases hplan : Agreed fun r => (calls r).planWords
-  · by_cases hdesc : DescriptorAgrees calls
-    · have headers := standalonePlanWords_agree_headers calls bounded hplan
-      have first : (calls 0).standaloneHeader.call = .single := by
-        simp [RankCall.standaloneHeader, RankCall.header, single]
-      simp [standaloneEntryAt, specDescriptor, standaloneEntryError, single,
-        hplan, hdesc, first, headers]
-    · simp [standaloneEntryAt, specDescriptor, standaloneEntryError, single,
-        hplan, hdesc]
-  · simp [standaloneEntryAt, specDescriptor, standaloneEntryError, single, hplan]
+  by_cases hplan : Agreed fun r => (calls r).planWords <;> by_cases hdesc : DescriptorAgrees calls
+  · have first : (calls 0).standaloneHeader.call = .single := by
+      simp [RankCall.standaloneHeader, RankCall.header, single]
+    simp [standaloneEntryAt, specDescriptor, standaloneEntryError, single, hplan, hdesc, first,
+      standalonePlanWords_agree_headers calls bounded hplan]
+  all_goals simp [standaloneEntryAt, specDescriptor, standaloneEntryError, single, hplan, hdesc]
 
 private def RankCall.withCollectionFields (c : RankCall) (family : BitVec 64)
     (sources destinations : ℕ) : RankCall :=
@@ -463,29 +448,16 @@ theorem standaloneEntryAt_fixes_run [NeZero n] (calls : Fin n → RankCall) (pla
     (bounded : ∀ r, (calls r).desc.shape.length < 2 ^ 64 ∧
       (calls r).desc.grid.length < 2 ^ 64 ∧ (calls r).desc.words.length < 2 ^ 64)
     (wellFormed : ∀ r, (calls r).WellFormed) (entered : standaloneEntryAt calls = none) :
-    ∀ r, (calls r).run plan = (calls 0).run plan := by
+    ∀ r, (calls r).run plan = (calls 0).run plan := fun r => by
   have hplan : Agreed fun r => (calls r).planWords := by
-    by_contra hnot
-    simp [standaloneEntryAt, single, hnot] at entered
+    by_contra hnot; simp [standaloneEntryAt, single, hnot] at entered
   have hdesc : DescriptorAgrees calls := by
-    by_contra hnot
-    simp [standaloneEntryAt, single, hplan, hnot] at entered
-  have words := (agreed_iff _ fun s => (calls s).planWords_lt).1 hplan
-  intro r
-  have hwords := words r
-  have hop : (calls r).opWord = (calls 0).opWord := by
-    simpa [RankCall.planWords] using congrFun hwords (1 : Fin 5)
+    by_contra hnot; simp [standaloneEntryAt, single, hplan, hnot] at entered
+  obtain ⟨hop, hshape, hgrid, -⟩ := planWords_agree_fields (fun s => (bounded s).1)
+    (fun s => (bounded s).2.1) hplan r
   have flags := RankCall.opWord_inj hop
-  have hshape : (calls r).desc.shape.length = (calls 0).desc.shape.length :=
-    countWord_inj (bounded r).1 (bounded 0).1
-      (by simpa [RankCall.planWords] using congrFun hwords (2 : Fin 5))
-  have hgrid : (calls r).desc.grid.length = (calls 0).desc.grid.length :=
-    countWord_inj (bounded r).2.1 (bounded 0).2.1
-      (by simpa [RankCall.planWords] using congrFun hwords (3 : Fin 5))
-  have haxes : (calls r).desc.axes.length = (calls 0).desc.axes.length := by
-    rw [(wellFormed r), (wellFormed 0), hshape]
-  have hmethod := descriptor_fixes_transposeMethod hshape hgrid haxes (hdesc r)
-  simp [RankCall.run, flags.2.1, flags.2.2.1, flags.2.2.2.2, hmethod]
+  simp [RankCall.run, flags.2.1, flags.2.2.1, flags.2.2.2.2,
+    descriptor_fixes_transposeMethod hshape hgrid (by rw [wellFormed r, wellFormed 0, hshape]) (hdesc r)]
 
 /-- After both headers and the descriptor agree, the inputs of `run.validate` agree:
 `in_place` through the operation word, `overlap` through its flag bit, and the
@@ -497,16 +469,12 @@ theorem validate_inputs_agree [NeZero n] {calls : Fin n → RankCall}
     (calls r).inPlace = (calls 0).inPlace ∧ (calls r).overlap = (calls 0).overlap ∧
       (calls r).desc.method = (calls 0).desc.method := by
   have hw := (agreed_iff _ fun s => (calls s).headerWords_lt).1 header r
-  have pw := (agreed_iff _ fun s => (calls s).planWords_lt).1 plan r
   obtain ⟨op, -⟩ := collectionHeader_fixes_counts coll (bounded 0) (bounded r) hw.symm
+  obtain ⟨-, shape, grid, -⟩ := planWords_agree_fields (fun s => (bounded s).2.2.1)
+    (fun s => (bounded s).2.2.2) plan r
   have flags := RankCall.opWord_inj op
-  have shape : (calls r).desc.shape.length = (calls 0).desc.shape.length :=
-    countWord_inj (bounded r).2.2.1 (bounded 0).2.2.1 (congrFun pw 2)
-  have grid : (calls r).desc.grid.length = (calls 0).desc.grid.length :=
-    countWord_inj (bounded r).2.2.2 (bounded 0).2.2.2 (congrFun pw 3)
-  refine ⟨flags.2.1.symm, flags.2.2.2.2.symm, descriptor_fixes_transposeMethod shape grid ?_
-    (descriptor r)⟩
-  rw [wf r, wf 0, shape]
+  exact ⟨flags.2.1.symm, flags.2.2.2.2.symm,
+    descriptor_fixes_transposeMethod shape grid (by rw [wf r, wf 0, shape]) (descriptor r)⟩
 
 /-- Every rank's entry result is the specification's `entryError` of the agreed
 collection: the Rust order and variants, read through the header bridge. -/
@@ -517,33 +485,24 @@ theorem entryAt_eq_entryError [NeZero n] {calls : Fin n → RankCall}
       entryError (fun s => (calls s).header) (specDescriptor calls) ((calls 0).run plan) := by
   have bridge := agreed_iff _ fun s => (calls s).headerWords_lt
   by_cases h : Agreed fun s => (calls s).headerWords
-  · have fix (s : Fin n) := collectionHeader_fixes_counts coll (bounded 0) (bounded s)
-      ((bridge.1 h s).symm)
+  · have fix (s : Fin n) := collectionHeader_fixes_counts coll (bounded 0) (bounded s) (bridge.1 h s).symm
     have heads (s : Fin n) : (calls s).header = (calls 0).header := by
-      obtain ⟨op, hc, src, dst, fam⟩ := fix s
-      simp [RankCall.header, hc, coll, op, src, dst, fam]
+      obtain ⟨op, hc, src, dst, fam⟩ := fix s; simp [RankCall.header, hc, coll, op, src, dst, fam]
     obtain ⟨-, -, src, dst, -⟩ := fix r
-    have first : ¬ ((calls 0).header.call ≠ .collection ∨
-        ∃ s, (calls s).header ≠ (calls 0).header) := by
-      simp only [ne_eq, not_or, not_not, not_exists]
-      exact ⟨by simp [RankCall.header, coll], heads⟩
+    have first : ¬ ((calls 0).header.call ≠ .collection ∨ ∃ s, (calls s).header ≠ (calls 0).header) := by
+      simp only [ne_eq, not_or, not_not, not_exists]; exact ⟨by simp [RankCall.header, coll], heads⟩
     simp only [entryAt, entryError, h, first, ← src, ← dst, not_true, ite_false]
     simp only [RankCall.header, specDescriptor]
     by_cases count : (calls 0).sources ≠ (calls 0).destinations
     · simp [count]
     by_cases empty : (calls 0).sources = 0
     · simp [empty]
-    by_cases planned : Agreed fun s => (calls s).planWords
-    swap; · simp [count, empty, planned]
-    by_cases same : DescriptorAgrees calls
-    swap; · simp [count, empty, planned, same]
-    have v := validate_inputs_agree coll bounded wf h planned same r
-    simp only [count, empty, planned, same, RankCall.run, v.1, v.2.1, v.2.2, not_true,
-      ite_false]
-    rfl
+    by_cases planned : Agreed fun s => (calls s).planWords <;> by_cases same : DescriptorAgrees calls
+    · obtain ⟨v1, v2, v3⟩ := validate_inputs_agree coll bounded wf h planned same r
+      simp only [count, empty, planned, same, RankCall.run, v1, v2, v3, not_true, ite_false]; rfl
+    all_goals simp [count, empty, planned, same]
   · have mixed : ∃ s, (calls s).header ≠ (calls 0).header := by
-      by_contra all
-      push Not at all
+      by_contra all; push Not at all
       exact h (bridge.2 fun s => (RankCall.headerWords_of_header coll (all s).symm).symm)
     simp [entryAt, entryError, h, mixed]
 
@@ -814,29 +773,42 @@ end Job
 section Walk
 variable {f : Faults n α} {ov rej : Bool}
 
+private theorem Acc.stage_failed {a : Acc n} (h : a.failed = true) (f : Faults n α)
+    (q : ℕ) (c o : Bool) : (a.stage f q c o).failed = true := by
+  simp only [Acc.failed, decide_eq_true_eq] at h ⊢
+  obtain ⟨r, hr⟩ := h; refine ⟨r, ?_⟩; simp only [Acc.stage]; split <;> simp_all
+
+private theorem Acc.start_stage_synced (f : Faults n α) :
+    (Acc.start.stage f 0 true false).synced = true := by
+  simp [Acc.synced, Acc.stage, Acc.start]
+
+private theorem route_tail_stage_commit_false {t : ℕ} {tail : List Gate}
+    (htail : ∀ c o, Gate.stage c o ∈ tail → c = false) {c o : Bool}
+    (mem : Gate.stage c o ∈
+      (List.replicate t [Gate.transition false, .stage false false]).flatten ++ tail) :
+    c = false := by
+  rcases List.mem_append.mp mem with h | h
+  · obtain ⟨l, hrep, hl⟩ := List.mem_flatten.mp h
+    obtain ⟨-, rfl⟩ := List.mem_replicate.mp hrep
+    simp at hl; exact hl.1
+  · exact htail c o h
+
+private theorem check_not_mem_replicate_stages (t : ℕ) (tail : List Gate)
+    (htail : Gate.check ∉ tail) :
+    Gate.check ∉ (List.replicate t [Gate.transition false, .stage false false]).flatten ++ tail := by
+  rw [List.mem_append, not_or]; refine ⟨fun h => ?_, htail⟩
+  obtain ⟨l, hrep, hl⟩ := List.mem_flatten.mp h
+  obtain ⟨-, rfl⟩ := List.mem_replicate.mp hrep; simp at hl
+
 theorem walk_invalid {p : ℕ} {gs : List Gate} {a : Acc n}
     (h : walk f ov rej p gs a = .invalidSpectrum) : rej = true := by
   induction gs generalizing p a with
   | nil => simp only [walk] at h; split at h <;> cases h
   | cons g gs ih =>
-    cases g with
-    | stage => exact ih h
-    | transition =>
-      simp only [walk] at h
-      split at h
-      · cases h
-      · split at h
-        · split at h
-          · cases h
-          · exact ih h
-        · cases h
-    | check =>
-      simp only [walk] at h
-      split at h
-      · cases h
-      · split at h
-        · assumption
-        · exact ih h
+    cases g <;> simp only [walk] at h
+    · exact ih h
+    · split at h <;> [cases h; (split at h <;> [ (split at h <;> [cases h; exact ih h]); cases h])]
+    · split at h <;> [cases h; (split at h <;> [assumption; exact ih h])]
 
 /-- A run that reaches the C2R check succeeds only after an accepted spectrum. -/
 theorem walk_success {p : ℕ} {gs : List Gate} {a : Acc n}
@@ -844,54 +816,23 @@ theorem walk_success {p : ℕ} {gs : List Gate} {a : Acc n}
   induction gs generalizing p a with
   | nil => cases checked
   | cons g gs ih =>
-    cases g with
-    | stage => exact ih h (by simpa using checked)
-    | transition =>
-      simp only [walk] at h
-      split at h
-      · cases h
-      · split at h
-        · split at h
-          · cases h
-          · exact ih h (by simpa using checked)
-        · cases h
-    | check =>
-      simp only [walk] at h
-      split at h
-      · cases h
-      · split at h
-        · cases h
-        · simpa using ‹¬rej = true›
+    cases g <;> simp only [walk] at h
+    · exact ih h (by simpa using checked)
+    · split at h <;> [cases h; (split at h <;> [(split at h <;> [cases h; exact ih h (by simpa using checked)]); cases h])]
+    · split at h <;> [cases h; (split at h <;> [cases h; simpa using ‹¬rej = true›])]
 
 theorem walk_panic {p : ℕ} {gs : List Gate} {a : Acc n} {o : Fin n} {site : Site}
     {w : Fin n → Bool} (h : walk f ov rej p gs a = .overlapPanic o site w) : ov = true := by
   induction gs generalizing p a with
   | nil => simp only [walk] at h; split at h <;> cases h
   | cons g gs ih =>
-    cases g with
-    | stage => exact ih h
-    | transition =>
-      simp only [walk] at h
-      split at h
-      · rename_i panic
-        unfold Faults.panicAt at panic
-        split at panic
-        · split at panic
-          · rename_i on; exact (Bool.and_eq_true _ _).mp on |>.1
-          · cases panic
-        · cases panic
-      · split at h
-        · split at h
-          · cases h
-          · exact ih h
-        · cases h
-    | check =>
-      simp only [walk] at h
-      split at h
-      · cases h
-      · split at h
-        · cases h
-        · exact ih h
+    cases g <;> simp only [walk] at h
+    · exact ih h
+    · split at h
+      · rename_i panic; unfold Faults.panicAt at panic
+        split at panic <;> [(split at panic <;> [exact (Bool.and_eq_true _ _).mp ‹_› |>.1; cases panic]); cases panic]
+      · split at h <;> [(split at h <;> [cases h; exact ih h]); cases h]
+    · split at h <;> [cases h; (split at h <;> [cases h; exact ih h])]
 
 /-- Layouts stay equal on every rank when only the first stage commits, so a
 deferred stage error never makes a later transition's agreed preflight fail. -/
@@ -901,27 +842,14 @@ theorem walk_synced {p : ℕ} {gs : List Gate} {a : Acc n} (sync : a.synced = tr
   induction gs generalizing p a with
   | nil => simp only [walk]; split <;> simp
   | cons g gs ih =>
-    have tail : ∀ c o, Gate.stage c o ∈ gs → c = false :=
-      fun c o mem => later c o (List.mem_cons_of_mem _ mem)
+    have tail : ∀ c o, Gate.stage c o ∈ gs → c = false := fun c o m => later c o (List.mem_cons_of_mem _ m)
     cases g with
     | stage c o =>
-      have c0 : c = false := later c o List.mem_cons_self
-      subst c0
+      obtain rfl := later c o List.mem_cons_self
       exact ih (by simpa [Acc.synced, Acc.stage] using sync) tail
     | transition =>
-      simp only [walk, sync, ite_true]
-      split
-      · simp
-      · split
-        · simp
-        · exact ih (by simp [Acc.synced]) tail
-    | check =>
-      simp only [walk]
-      split
-      · simp
-      · split
-        · simp
-        · exact ih sync tail
+      simp only [walk, sync, ite_true]; split <;> [simp; (split <;> [simp; exact ih (by simp [Acc.synced]) tail])]
+    | check => simp only [walk]; split <;> [simp; (split <;> [simp; exact ih sync tail])]
 
 /-- `unified.rs::write_stage_and_commit_layout`: from any earlier
 layouts, a committing stage leaves every rank on that stage's layout, including
@@ -933,63 +861,38 @@ theorem stage_error_activates_layout {p : ℕ} {o : Bool} (a : Acc n)
       ∀ gs : List Gate, (∀ c o, Gate.stage c o ∈ gs → c = false) → ∀ w,
         walk f ov rej (p + 1) gs (a.stage f p true o) ≠ .desync w := by
   have layout (s : Fin n) : (a.stage f p true o).layout s = some p := by simp [Acc.stage, clean]
-  refine ⟨by simp [Acc.stage, clean, fault], layout, fun gs later w => walk_synced ?_ later w⟩
-  simp [Acc.synced, layout]
+  exact ⟨by simp [Acc.stage, clean, fault], layout,
+    fun gs later w => walk_synced (by simp [Acc.synced, layout]) later w⟩
 
 /-- The start layout is none of the route's, so this fails unless the first stage
 commits on every rank, failing ones included. -/
 theorem halt_synced (j : Job n α) (w : Fin n → Bool) : j.halt ≠ .desync w := by
   unfold Job.halt Job.route Model.route
-  cases hk : j.kind with
+  cases j.kind with
   | complexToReal _ =>
     simp only [walk]
-    refine walk_synced (by simp [Acc.synced, Acc.stage, Acc.start]) ?_ w
-    intro c o mem
-    simp only [List.mem_append, List.mem_flatten, List.mem_replicate, List.mem_cons,
-      List.not_mem_nil, or_false, reduceCtorEq, Gate.stage.injEq, false_or] at mem
-    rcases mem with ⟨l, ⟨-, rfl⟩, mem⟩ | h
-    · simp at mem; exact mem.1
-    · exact h.1
+    exact walk_synced (Acc.start_stage_synced j.faults)
+      (fun _ _ => route_tail_stage_commit_false (by simp)) w
   | sameType | realToComplex =>
-    cases ht : j.transitions with
-    | zero =>
-      simp only [walk]
-      split <;> simp
+    cases j.transitions with
+    | zero => simp only [walk]; split <;> simp
     | succ t =>
       simp only [walk]
-      refine walk_synced (by simp [Acc.synced, Acc.stage, Acc.start]) ?_ w
-      intro c o mem
-      simp only [List.mem_append, List.mem_flatten, List.mem_replicate, List.mem_cons,
-        List.not_mem_nil, or_false, reduceCtorEq, Gate.stage.injEq, false_or] at mem
-      rcases mem with ⟨l, ⟨-, rfl⟩, mem⟩ | h | h
-      · simp at mem; exact mem.1
-      · exact h.1
-      · exact h.1
+      exact walk_synced (Acc.start_stage_synced j.faults)
+        (fun _ _ => route_tail_stage_commit_false (by simp)) w
 
 /-- A recorded local error is reported: the call neither succeeds nor reaches the
 spectrum verdict. -/
 theorem walk_failed {p : ℕ} {gs : List Gate} {a : Acc n} (failed : a.failed = true) :
     walk f ov rej p gs a ≠ .success ∧ walk f ov rej p gs a ≠ .invalidSpectrum := by
-  have keep (b : Acc n) (q : ℕ) (c o : Bool) (h : b.failed = true) : (b.stage f q c o).failed = true := by
-    simp only [Acc.failed, decide_eq_true_eq] at h ⊢
-    obtain ⟨r, hr⟩ := h
-    refine ⟨r, ?_⟩
-    simp only [Acc.stage]
-    split <;> simp_all
   induction gs generalizing p a with
   | nil => simp [walk, failed]
   | cons g gs ih =>
     cases g with
-    | stage c o => exact ih (keep a p c o failed)
+    | stage c o => exact ih (a.stage_failed failed f p c o)
     | transition =>
       simp only [walk]
-      split
-      · simp
-      · split
-        · split
-          · simp
-          · exact ih (by simpa [Acc.failed] using failed)
-        · simp
+      split <;> [simp; (split <;> [(split <;> [simp; exact ih (by simpa [Acc.failed] using failed)]); simp])]
     | check => simp [walk, failed]
 
 /-- A stage fault on a reached stage makes the call fail. Unless the spectrum
@@ -1004,13 +907,9 @@ theorem walk_stage_fault {p i : ℕ} {gs : List Gate} {a : Acc n} {c o : Bool} {
   | cons g gs ih =>
     cases i with
     | zero =>
-      simp only [List.getElem?_cons_zero, Option.some.injEq] at hi
-      subst hi
+      obtain rfl : g = .stage c o := Option.some.inj (by simpa using hi)
       have failed : (a.stage f p c o).failed = true := by
-        simp only [Acc.failed, decide_eq_true_eq]
-        refine ⟨r, ?_⟩
-        simp only [Acc.stage]
-        split <;> simp_all
+        simp only [Acc.failed, decide_eq_true_eq]; refine ⟨r, ?_⟩; simp only [Acc.stage]; split <;> simp_all
       have h := walk_failed (f := f) (ov := ov) (rej := rej) (p := p + 1) (gs := gs) failed
       exact ⟨h.1, fun _ => h.2⟩
     | succ i =>
@@ -1022,22 +921,12 @@ theorem walk_stage_fault {p i : ℕ} {gs : List Gate} {a : Acc n} {c o : Bool} {
         exact ⟨h.1, fun nc => h.2 (by simpa using nc)⟩
       | transition out =>
         simp only [walk]
-        split
-        · simp
-        · split
-          · split
-            · simp
-            · have h := ih (a := { a with layout := fun _ => some p, written := fun r => a.written r || out }) hi fault
-              exact ⟨h.1, fun nc => h.2 (by simpa using nc)⟩
-          · simp
+        split <;> [simp; (split <;> [(split <;> [simp; (
+          have h := ih (a := { a with layout := fun _ => some p, written := fun r => a.written r || out }) hi fault
+          exact ⟨h.1, fun nc => h.2 (by simpa using nc)⟩)]); simp])]
       | check =>
         refine ⟨?_, fun nc => absurd (by simp) nc⟩
-        simp only [walk]
-        split
-        · simp
-        · split
-          · simp
-          · exact (ih hi fault).1
+        simp only [walk]; split <;> [simp; (split <;> [simp; exact (ih hi fault).1])]
 
 /-- An agreed transition error returns at once with its own per-rank variants,
 ahead of any deferred local stage error (`same_type.rs:507-516, 547-555`), and
@@ -1052,8 +941,7 @@ theorem walk_transition_priority {p : ℕ} {out : Bool} {gs : List Gate} {a : Ac
 
 theorem check_mem_route (j : Job n α) (c2r : ∃ accepted, j.kind = .complexToReal accepted) :
     Gate.check ∈ j.route := by
-  obtain ⟨_, h⟩ := c2r
-  simp [Job.route, Model.route, h]
+  obtain ⟨_, h⟩ := c2r; simp [Job.route, Model.route, h]
 
 /-- A stage fault on any stage the route reaches makes the call fail. -/
 theorem halt_stage_fault (j : Job n α) {i : ℕ} {c o : Bool} {r : Fin n} {e : ℕ}
@@ -1071,12 +959,11 @@ theorem halt_deferred_before_verdict (j : Job n α) {i : ℕ} {c o : Bool} {r : 
     (rej := decide (j.kind = .complexToReal false)) (p := 0) (a := .start) hi (by rwa [Nat.zero_add])
   have synced := halt_synced j
   unfold Job.halt at synced ⊢
-  generalize walk _ _ _ _ _ _ = halt at h synced
-  cases halt with
-  | success => exact absurd rfl h.1
-  | invalidSpectrum => exact absurd rfl (h.2 before)
+  cases hh : walk j.faults j.run.overlap (decide (j.kind = .complexToReal false)) 0 j.route .start with
+  | success => exact absurd hh h.1
+  | invalidSpectrum => exact absurd hh (h.2 before)
   | failed codes w => exact .inl ⟨codes, w, rfl⟩
-  | desync w => exact absurd rfl (synced w)
+  | desync w => exact absurd hh (synced w)
   | overlapPanic o site w => exact .inr ⟨o, site, w, rfl⟩
 
 /-- The first transition's error wins over every deferred stage error of the
@@ -1085,87 +972,44 @@ theorem halt_transition_priority (j : Job n α) (more : 0 < j.transitions) {code
     (calm : j.faults.panicAt j.run.overlap 1 = none) (bad : j.faults.transition 1 = some codes) :
     ∃ w, j.halt = .failed codes w := by
   obtain ⟨t, ht⟩ := Nat.exists_eq_add_of_lt more
-  unfold Job.halt Job.route Model.route
-  rw [ht, Nat.zero_add]
+  unfold Job.halt Job.route Model.route; rw [ht, Nat.zero_add]
+  have step (rej out : Bool) (gs : List Gate) := walk_transition_priority (f := j.faults)
+    (ov := j.run.overlap) (rej := rej) (p := 1) (out := out) (gs := gs)
+    (Acc.start_stage_synced j.faults) calm bad
   cases j.kind with
-  | complexToReal _ =>
-    rw [List.replicate_succ, List.flatten_cons]
-    exact ⟨_, walk_transition_priority (p := 1) (a := Acc.start.stage j.faults 0 true false)
-      (by simp [Acc.synced, Acc.stage, Acc.start]) calm bad⟩
+  | complexToReal _ => rw [List.replicate_succ, List.flatten_cons]; simp only [walk]; exact ⟨_, step _ _ _⟩
   | sameType | realToComplex =>
-    cases t with
-    | zero =>
-      exact ⟨_, walk_transition_priority (p := 1) (a := Acc.start.stage j.faults 0 true false)
-        (by simp [Acc.synced, Acc.stage, Acc.start]) calm bad⟩
-    | succ t' =>
-      rw [List.replicate_succ, List.flatten_cons]
-      exact ⟨_, walk_transition_priority (p := 1) (a := Acc.start.stage j.faults 0 true false)
-        (by simp [Acc.synced, Acc.stage, Acc.start]) calm bad⟩
+    cases t <;> [skip; rw [List.replicate_succ, List.flatten_cons]] <;>
+      (simp only [walk]; exact ⟨_, step _ _ _⟩)
 
-private theorem walk_failed_written_all {p : ℕ} {gs : List Gate} {a : Acc n}
-    (sync : a.synced = true) (failed : a.failed = true) (allW : ∀ r, a.written r = true)
-    (later : ∀ c o, Gate.stage c o ∈ gs → c = false) (noCheck : Gate.check ∉ gs)
-    (noPanic : ∀ q, f.panicAt ov q = none) (noTrans : ∀ q, f.transition q = none) :
-    ∃ codes w, walk f ov rej p gs a = .failed codes w ∧ ∀ r, w r = true := by
-  induction gs generalizing p a with
-  | nil => exact ⟨a.codes, a.written, by simp [walk, failed], allW⟩
-  | cons g gs ih =>
-    have tailLater : ∀ c o, Gate.stage c o ∈ gs → c = false :=
-      fun c o mem => later c o (List.mem_cons_of_mem _ mem)
-    have tailNoCheck : Gate.check ∉ gs := fun mem => noCheck (List.mem_cons_of_mem _ mem)
-    cases g with
-    | stage c o =>
-      have hc : c = false := later c o List.mem_cons_self
-      subst hc
-      have hfail : (a.stage f p false o).failed = true := by
-        simp only [Acc.failed, decide_eq_true_eq] at failed ⊢
-        obtain ⟨r, hr⟩ := failed
-        refine ⟨r, ?_⟩; simp only [Acc.stage]; split <;> simp_all
-      exact ih (by simpa [Acc.synced, Acc.stage] using sync) hfail
-        (fun r => by simp [Acc.stage, allW r]) tailLater tailNoCheck
-    | transition out =>
-      simp only [walk, noPanic p, sync, ite_true, noTrans p]
-      exact ih (by simp [Acc.synced]) (by simpa [Acc.failed] using failed)
-        (fun r => by simp [allW r]) tailLater tailNoCheck
-    | check => exact absurd List.mem_cons_self noCheck
-
-private theorem walk_direct_transition_sets_written {p : ℕ} {gs : List Gate} {a : Acc n}
+private theorem walk_failed_written_of {p : ℕ} {gs : List Gate} {a : Acc n}
     (sync : a.synced = true) (failed : a.failed = true)
     (later : ∀ c o, Gate.stage c o ∈ gs → c = false) (noCheck : Gate.check ∉ gs)
-    (hasDirect : Gate.transition true ∈ gs)
+    (hw : (∀ r, a.written r = true) ∨ Gate.transition true ∈ gs)
     (noPanic : ∀ q, f.panicAt ov q = none) (noTrans : ∀ q, f.transition q = none) :
     ∃ codes w, walk f ov rej p gs a = .failed codes w ∧ ∀ r, w r = true := by
   induction gs generalizing p a with
-  | nil => cases hasDirect
+  | nil =>
+    rcases hw with allW | hmem
+    · exact ⟨a.codes, a.written, by simp [walk, failed], allW⟩
+    · cases hmem
   | cons g gs ih =>
-    have tailLater : ∀ c o, Gate.stage c o ∈ gs → c = false :=
-      fun c o mem => later c o (List.mem_cons_of_mem _ mem)
-    have tailNoCheck : Gate.check ∉ gs := fun mem => noCheck (List.mem_cons_of_mem _ mem)
+    have tailLater : ∀ c o, Gate.stage c o ∈ gs → c = false := fun c o m => later c o (List.mem_cons_of_mem _ m)
+    have tailNoCheck : Gate.check ∉ gs := fun m => noCheck (List.mem_cons_of_mem _ m)
     cases g with
     | stage c o =>
-      have hc : c = false := later c o List.mem_cons_self
-      subst hc
-      have hmem : Gate.transition true ∈ gs := by
-        rcases List.mem_cons.mp hasDirect with h | h
-        · cases h
-        · exact h
-      have hfail : (a.stage f p false o).failed = true := by
-        simp only [Acc.failed, decide_eq_true_eq] at failed ⊢
-        obtain ⟨r, hr⟩ := failed
-        refine ⟨r, ?_⟩; simp only [Acc.stage]; split <;> simp_all
-      exact ih (by simpa [Acc.synced, Acc.stage] using sync) hfail tailLater tailNoCheck hmem
+      obtain rfl := later c o List.mem_cons_self
+      refine ih (by simpa [Acc.synced, Acc.stage] using sync) (a.stage_failed failed f p false o)
+        tailLater tailNoCheck ?_
+      rcases hw with allW | hmem
+      · exact .inl fun r => by simp [Acc.stage, allW r]
+      · exact .inr (by simpa using hmem)
     | transition out =>
       simp only [walk, noPanic p, sync, ite_true, noTrans p]
-      cases out with
-      | true =>
-        exact walk_failed_written_all (by simp [Acc.synced]) (by simpa [Acc.failed] using failed)
-          (fun _ => by simp) tailLater tailNoCheck noPanic noTrans
-      | false =>
-        have hmem : Gate.transition true ∈ gs := by
-          rcases List.mem_cons.mp hasDirect with h | h
-          · cases h
-          · exact h
-        exact ih (by simp [Acc.synced]) (by simpa [Acc.failed] using failed) tailLater tailNoCheck hmem
+      refine ih (by simp [Acc.synced]) (by simpa [Acc.failed] using failed) tailLater tailNoCheck ?_
+      cases out
+      · exact hw.imp (fun allW r => by simp [allW r]) (by simp)
+      · exact .inl fun _ => by simp
     | check => exact absurd List.mem_cons_self noCheck
 
 /-- Direct-to-destination final transition (`run_transition_into`,
@@ -1183,31 +1027,16 @@ theorem directFinalTransition_writes_dst_after_stage_fault (j : Job n α)
     {r0 : Fin n} {e : ℕ} (fault : j.faults.stage r0 0 = some e) :
     ∃ codes w, j.halt = .failed codes w ∧ ∀ r, w r = true := by
   obtain ⟨t, ht⟩ := Nat.exists_eq_add_of_lt more
-  have hsync : (Acc.start.stage j.faults 0 true false).synced = true := by
-    simp [Acc.synced, Acc.stage, Acc.start]
-  have hfail : (Acc.start.stage j.faults 0 true false).failed = true := by
-    simp only [Acc.failed, decide_eq_true_eq]
-    exact ⟨r0, by simp [Acc.stage, Acc.start, fault]⟩
-  unfold Job.halt Job.route Model.route
-  rw [ht, Nat.zero_add, hdirect]
+  have hfail : (Acc.start.stage j.faults 0 true false).failed = true :=
+    decide_eq_true ⟨r0, by simp [Acc.stage, Acc.start, fault]⟩
+  unfold Job.halt Job.route Model.route; rw [ht, Nat.zero_add, hdirect]
   cases hk : j.kind with
   | complexToReal acc => exact absurd hk (notC2r acc)
   | sameType | realToComplex =>
     simp only [walk]
-    refine walk_direct_transition_sets_written hsync hfail ?_ ?_ ?_ noPanic noTrans
-    · intro c o mem
-      simp only [List.mem_append, List.mem_flatten, List.mem_replicate, List.mem_cons,
-        List.not_mem_nil, or_false, reduceCtorEq, Gate.stage.injEq, false_or] at mem
-      rcases mem with ⟨l, ⟨-, rfl⟩, mem⟩ | h | h
-      · simp at mem; exact mem.1
-      · exact h.1
-      · exact h.1
-    · intro mem
-      simp only [List.mem_append, List.mem_flatten, List.mem_replicate, List.mem_cons,
-        List.not_mem_nil, or_false, reduceCtorEq] at mem
-      rcases mem with ⟨l, ⟨-, rfl⟩, mem⟩
-      simp at mem
-    · simp
+    exact walk_failed_written_of (Acc.start_stage_synced j.faults) hfail
+      (fun _ _ => route_tail_stage_commit_false (by simp))
+      (check_not_mem_replicate_stages _ _ (by simp)) (.inr (by simp)) noPanic noTrans
 
 /-- When a direct-to-destination final transition (`j.directFinal = true`) fails
 before writing `dst` (e.g. descriptor, preflight, or P2P request-reservation
@@ -1450,77 +1279,53 @@ theorem invoke_checkedStandaloneRun [NeZero n] (j : Job n α) (x : Fin n → Mem
         (j.structural r) true = none := fun r => by
       have hp := pre_passed j (hpass r); simpa [hp.2.2] using hp.1
     exact ⟨hpass, hstatic, hagreed, by simp [standalonePreflightErrors, hagreed, hnone]⟩
+  refine ⟨usableWorkspace, structural, ?_⟩
   cases hrun : j.invoke x ws with
   | rejected errors =>
-    refine ⟨usableWorkspace, structural, ?_⟩
+    suffices standalonePreflightErrors j.run j.kind x (fun r => (ws r).abs) j.structural
+        j.descriptorAgreed = some errors by
+      simp [Reply.toStandalone, Reply.postStates,
+        PencilSpec.Spec.Transpose.PreflightFailurePreservesState, this]
     cases hstatic : j.static with
     | false =>
-      have hstaticBool : (j.run.inPlace && !(j.kind == .sameType)) = false := by
-        simpa [Job.static] using hstatic
+      have hstaticBool : (j.run.inPlace && !(j.kind == .sameType)) = false := hstatic
       cases hagreed : j.descriptorAgreed with
       | true =>
-        have hbad : ¬ ∀ r, j.pre x ws r = none := by
-          intro hpass
-          cases hp : j.ipPanic with
-          | some o => simp [Job.invoke, hstatic, hagreed, hpass, hp] at hrun
-          | none =>
-            cases hh : j.halt <;>
-              simp [Job.invoke, Job.publish, hstatic, hagreed, hpass, hp, hh] at hrun
-        have hEq : errors = fun r => (j.pre x ws r).getD .otherPreflight := by
-          have := hrun.symm.trans (invoke_agreed_rejection j x ws hagreed hbad); injection this
+        have hbad : ¬ ∀ r, j.pre x ws r = none := fun hpass => by
+          cases hp : j.ipPanic <;> cases hh : j.halt <;>
+            simp [Job.invoke, Job.publish, hstatic, hagreed, hpass, hp, hh] at hrun
+        have hEq : errors = fun r => (j.pre x ws r).getD .otherPreflight :=
+          Reply.rejected.inj (hrun.symm.trans (invoke_agreed_rejection j x ws hagreed hbad))
         have hnot : ¬ ∀ r, resourceError j.run (j.kind == .sameType) (x r) (ws r).abs
             (j.structural r) true = none := fun hnone =>
           hbad fun r => by rw [pre_usable j x (usable r)]; exact hnone r
-        have hErrors : standalonePreflightErrors j.run j.kind x
-            (fun r => (ws r).abs) j.structural true = some errors := by
-          dsimp [standalonePreflightErrors]
-          simp [hnot]
-          funext r; rw [hEq]
-          change (resourceError j.run (j.kind == .sameType) (x r) (ws r).abs
-            (j.structural r) true).getD .otherPreflight = (j.pre x ws r).getD .otherPreflight
-          rw [pre_usable j x (usable r)]
-        simp [Reply.toStandalone, Reply.postStates,
-          PencilSpec.Spec.Transpose.PreflightFailurePreservesState, hErrors]
+        dsimp [standalonePreflightErrors]; simp [hnot]
+        funext r; rw [hEq]
+        change (resourceError j.run (j.kind == .sameType) (x r) (ws r).abs
+          (j.structural r) true).getD .otherPreflight = (j.pre x ws r).getD .otherPreflight
+        rw [pre_usable j x (usable r)]
       | false =>
-        have hEq : errors = fun _ => Error.otherPreflight := by
-          have := hrun.symm.trans (invoke_descriptor_mismatch j x ws hstatic hagreed); injection this
-        subst errors
-        simp [Reply.toStandalone, Reply.postStates,
-          PencilSpec.Spec.Transpose.PreflightFailurePreservesState,
-          standalonePreflightErrors, resourceError, hstaticBool]
+        obtain rfl : errors = fun _ => Error.otherPreflight :=
+          Reply.rejected.inj (hrun.symm.trans (invoke_descriptor_mismatch j x ws hstatic hagreed))
+        simp [standalonePreflightErrors, resourceError, hstaticBool]
     | true =>
-      have hstaticBool : (j.run.inPlace && !(j.kind == .sameType)) = true := by
-        simpa [Job.static] using hstatic
-      have hEq : errors = fun _ => Error.unsupported := by
-        have hReply : j.invoke x ws = .rejected (fun _ => Error.unsupported) := by
-          simp [Job.invoke, Job.pre, resourceError, hstatic, hstaticBool]
-        have := hrun.symm.trans hReply; injection this
-      subst errors
-      simp [Reply.toStandalone, Reply.postStates,
-        PencilSpec.Spec.Transpose.PreflightFailurePreservesState,
-        standalonePreflightErrors, resourceError, hstaticBool]
+      have hstaticBool : (j.run.inPlace && !(j.kind == .sameType)) = true := hstatic
+      obtain rfl : errors = fun _ => Error.unsupported :=
+        Reply.rejected.inj (hrun.symm.trans (by simp [Job.invoke, Job.pre, resourceError, hstatic, hstaticBool]))
+      simp [standalonePreflightErrors, resourceError, hstaticBool]
   | unwound origin =>
     obtain ⟨_, _, _, hErrors⟩ := hPassed (fun _ h => by rw [hrun] at h; cases h)
-    have hRunContract : RunContract j.run j.kind (j.expected origin) .ipPanic
-        (x origin) { x origin with carrier := .poisoned } (ws origin).abs (ws origin).abs := by
-      simpa [Contract, hrun] using hContract
-    refine ⟨usableWorkspace, structural, ?_⟩
     simpa [CheckedStandaloneRun, Reply.toStandalone, Reply.postStates,
-      PencilSpec.Spec.Transpose.PreflightFailurePreservesState, hrun, hErrors] using hRunContract
+      PencilSpec.Spec.Transpose.PreflightFailurePreservesState, hrun, hErrors, Contract] using hContract
   | done out failure y next =>
     obtain ⟨hpass, hstatic, hagreed, hErrors⟩ := hPassed (fun _ h => by rw [hrun] at h; cases h)
     have hContractDone := by simpa [Contract, hrun] using hContract
     have hPanicNone : j.ipPanic = none := by
-      cases hp : j.ipPanic with
-      | none => rfl
-      | some o => simp [Job.invoke, hstatic, hagreed, hpass, hp] at hrun
+      cases hp : j.ipPanic <;> [rfl; simp [Job.invoke, hstatic, hagreed, hpass, hp] at hrun]
     have hPublish : j.publish x ws j.halt = .done out failure y next := by
       simpa [Job.invoke, hstatic, hagreed, hpass, hPanicNone] using hrun
-    have hNotPreflight : ∀ e, out ≠ .preflightErr e := by
-      intro e he
-      cases hhalt : j.halt <;> cases hip : j.run.inPlace <;>
-        simp_all [Job.publish, Job.failedOutcome]
-    refine ⟨usableWorkspace, structural, ?_⟩
+    have hNotPreflight : ∀ e, out ≠ .preflightErr e := fun e he => by
+      cases hhalt : j.halt <;> cases hip : j.run.inPlace <;> simp_all [Job.publish, Job.failedOutcome]
     simp [Reply.toStandalone, Reply.postStates, hErrors, hNotPreflight,
       hContractDone.1, hContractDone.2.1]
 
@@ -1540,49 +1345,17 @@ theorem invoke_withEntry_checkedStandaloneCall [NeZero n] (j : Job n α)
       (fun r => (ws r).abs) states.2 ∧
       (standaloneEntryAt calls = none →
         ∀ r, (calls r).run j.run.plan = job.run) := by
-  let job := Job.withEntry j calls
-  let reply := job.invoke x ws
-  let states := reply.postStates x ws
-  have entryBridge := standaloneEntryAt_eq_standaloneEntryError calls single bounded
+  intro job reply states
   have descriptorAgreedEq : job.descriptorAgreed =
-      decide (standaloneEntryError (fun r => (calls r).standaloneHeader)
-        (specDescriptor calls) = none) := by
-    simp [job, Job.withEntry, entryBridge]
-  have hdir : job.run.dir = (calls 0).dir := by rfl
-  have hip : job.run.inPlace = (calls 0).inPlace := by rfl
-  have hov : job.run.overlap = (calls 0).overlap := by rfl
-  have headerRun : StandaloneHeaderConsistent standaloneWireEncode
-      (calls 0).standaloneHeader job.run := by
-    refine ⟨?_, ⟨(calls 0).timing, ?_⟩⟩
-    · simp [RankCall.standaloneHeader, RankCall.header, single]
-    · have hword : (calls 0).standaloneHeader.operation =
-          standaloneWireEncode (calls 0).dir (calls 0).inPlace (calls 0).timing
-            (calls 0).overlap := by
-        simp [RankCall.standaloneHeader, RankCall.opWord, standaloneWireEncode,
-          opcode, single]
-      have hword' := hword
-      rw [← hdir, ← hip, ← hov] at hword'
-      exact hword'
-  have runChecked := invoke_checkedStandaloneRun job x ws structural usable
-  have callChecked : CheckedStandaloneCall standaloneWireEncode
-      (fun r => (calls r).standaloneHeader) (specDescriptor calls) job.run job.kind job.expected
-      job.structural reply.toStandalone x states.1 (fun r => (ws r).abs) states.2 := by
-    refine ⟨standaloneWireEncode_injective, ?_, ?_⟩
-    · intro _
-      exact headerRun
-    · have runChecked' : CheckedStandaloneRun job.run job.kind job.expected job.structural
-          (decide (standaloneEntryError (fun r => (calls r).standaloneHeader)
-            (specDescriptor calls) = none)) reply.toStandalone x states.1
-          (fun r => (ws r).abs) states.2 := by
-        simpa only [reply, states, descriptorAgreedEq] using runChecked
-      simpa only [reply, states] using runChecked'
-  refine ⟨?_, ?_⟩
-  · simpa [job, reply, states] using callChecked
-  · intro entered r
-    have runAgreement := standaloneEntryAt_fixes_run calls j.run.plan single bounded wellFormed entered r
-    calc
-      (calls r).run j.run.plan = (calls 0).run j.run.plan := runAgreement
-      _ = job.run := rfl
+      decide (standaloneEntryError (fun r => (calls r).standaloneHeader) (specDescriptor calls) = none) := by
+    simp [job, Job.withEntry, standaloneEntryAt_eq_standaloneEntryError calls single bounded]
+  have headerRun : StandaloneHeaderConsistent standaloneWireEncode (calls 0).standaloneHeader job.run :=
+    ⟨by simp [RankCall.standaloneHeader, RankCall.header, single], (calls 0).timing,
+      by simp [RankCall.standaloneHeader, RankCall.opWord, standaloneWireEncode, opcode, single,
+        job, Job.withEntry, RankCall.run]⟩
+  refine ⟨⟨standaloneWireEncode_injective, fun _ => headerRun, ?_⟩,
+    fun entered r => standaloneEntryAt_fixes_run calls j.run.plan single bounded wellFormed entered r⟩
+  simpa only [reply, states, descriptorAgreedEq] using invoke_checkedStandaloneRun job x ws structural usable
 
 /-- Direct bridge from `fusedDescriptorAndPreflight` over the actual
 `RankCall.desc.words` to `(Job.withEntry j calls).invoke`, proving
@@ -1616,24 +1389,13 @@ theorem fusedDescriptorAndPreflight_eq_withEntry_invoke [NeZero n]
     (∀ r e, out r = some e ↔ ∃ errs, j'.invoke x ws = .rejected errs ∧ errs r = e) := by
   intro j' word out
   have hlen : ∀ q, (calls q).desc.words.length = (calls 0).desc.words.length := fun q =>
-    congrArg StandaloneHeader.descriptorLen
-      (standalonePlanWords_agree_headers calls bounded plan q)
-  have hwordEq_iff : (∀ q, word q = word 0) ↔ DescriptorAgrees calls := by
-    constructor
-    · intro h q
-      apply List.ext_getElem (hlen q)
-      intro i hi1 hi2
-      exact congrFun (h q) ⟨i, hi2⟩
-    · intro h q
-      funext i
-      have hq := h q
-      simp [word, hq]
+    congrArg StandaloneHeader.descriptorLen (standalonePlanWords_agree_headers calls bounded plan q)
+  have hwordEq_iff : (∀ q, word q = word 0) ↔ DescriptorAgrees calls :=
+    word_eq_zero_iff_descriptorAgrees calls hlen
   have hvalAgreed : (∀ q, word q = word 0) →
-      ∀ q, (calls q).validateErr = (calls 0).validateErr := by
-    intro hw q
-    have hdesc : DescriptorAgrees calls := hwordEq_iff.mp hw
+      ∀ q, (calls q).validateErr = (calls 0).validateErr := fun hw q => by
     have hentered : standaloneEntryAt calls = none := by
-      simp [standaloneEntryAt, single, plan, hdesc]
+      simp [standaloneEntryAt, single, plan, hwordEq_iff.mp hw]
     have hrun := standaloneEntryAt_fixes_run calls j.run.plan single bounded wellFormed hentered q
     have hip : (calls q).inPlace = (calls 0).inPlace := congrArg Run.inPlace hrun
     have hov : (calls q).overlap = (calls 0).overlap := congrArg Run.overlap hrun
@@ -1643,73 +1405,47 @@ theorem fusedDescriptorAndPreflight_eq_withEntry_invoke [NeZero n]
       if ¬ ∀ q, word q = word 0 then some .otherPreflight
       else match (calls r).validateErr with
         | some e => some e
-        | none =>
-          if ∀ q, j'.pre x ws q = none then none
-          else some ((j'.pre x ws r).getD .otherPreflight) :=
+        | none => if ∀ q, j'.pre x ws q = none then none else some ((j'.pre x ws r).getD .otherPreflight) :=
     fusedDescriptorAndPreflight_spec hnonempty word hwordBound
       (fun q => (calls q).validateErr) hvalAgreed (fun q => j'.pre x ws q) r
-  have hnotRej (hagr : j'.descriptorAgreed = true) (hpre : ∀ q, j'.pre x ws q = none) :
-      ∀ errs, j'.invoke x ws ≠ .rejected errs := by
-    intro errs
-    unfold Job.invoke
-    simp only [hagr, hpre, Bool.true_eq_false, and_false, ↓reduceIte]
-    cases j'.ipPanic with
-    | some o => simp
-    | none =>
-      generalize j'.halt = h
-      cases h <;> simp [Job.publish]
+  have hrejIff (errs : Fin n → Error) (hout : ∀ r, out r = some (errs r))
+      (hinv : j'.invoke x ws = .rejected errs) :
+      (∀ r, out r = none ↔ ∀ errs, j'.invoke x ws ≠ .rejected errs) ∧
+      (∀ r e, out r = some e ↔ ∃ errs, j'.invoke x ws = .rejected errs ∧ errs r = e) :=
+    ⟨fun r => by simp [hout r, hinv], fun r e => by simp [hout r, hinv, eq_comm]⟩
   by_cases hdesc : DescriptorAgrees calls
   · have hw : ∀ q, word q = word 0 := hwordEq_iff.mpr hdesc
-    have hentered : standaloneEntryAt calls = none := by
-      simp [standaloneEntryAt, single, plan, hdesc]
-    have hagr : j'.descriptorAgreed = true := by simp [j', Job.withEntry, hentered]
+    have hagr : j'.descriptorAgreed = true := by
+      simp [j', Job.withEntry, standaloneEntryAt, single, plan, hdesc]
     cases hov : overlapUnsupported (calls 0).inPlace (calls 0).overlap (calls 0).desc.method with
     | true =>
-      have hout (r : Fin n) : out r = some .unsupported := by
-        rw [hspec r, ite_eq_right (not_not.mpr hw), hvalAgreed hw r]
-        simp [RankCall.validateErr, hov]
       have hpreUnsup (q : Fin n) : j'.pre x ws q = some .unsupported := by
         have hst : (j'.run.inPlace && !(j'.kind == .sameType)) = false := hstatic
         have hov' : overlapUnsupported j'.run.inPlace j'.run.overlap j'.run.method = true := hov
-        unfold Job.pre resourceError
-        simp [hst, hov']
-      have hinv : j'.invoke x ws = .rejected (fun _ => .unsupported) := by
-        unfold Job.invoke
-        simp [hagr, hpreUnsup]
-      refine ⟨fun r => ?_, fun r e => ?_⟩
-      · simp [hout r, hinv]
-      · simp [hout r, hinv]
+        simp [Job.pre, resourceError, hst, hov']
+      exact hrejIff (fun _ => .unsupported)
+        (fun r => by rw [hspec r, ite_eq_right (not_not.mpr hw), hvalAgreed hw r]; simp [RankCall.validateErr, hov])
+        (by unfold Job.invoke; simp [hagr, hpreUnsup])
     | false =>
       have hvalNone (r : Fin n) : (calls r).validateErr = none := by
-        rw [hvalAgreed hw r]
-        simp [RankCall.validateErr, hov]
+        rw [hvalAgreed hw r]; simp [RankCall.validateErr, hov]
       by_cases hpre : ∀ q, j'.pre x ws q = none
       · have hout (r : Fin n) : out r = none := by
           rw [hspec r, ite_eq_right (not_not.mpr hw), hvalNone r, ite_eq_left hpre]
-        refine ⟨fun r => ?_, fun r e => ?_⟩
-        · simp [hout r, hnotRej hagr hpre]
-        · simp [hout r, hnotRej hagr hpre]
-      · have hout (r : Fin n) : out r = some ((j'.pre x ws r).getD .otherPreflight) := by
-          rw [hspec r, ite_eq_right (not_not.mpr hw), hvalNone r, ite_eq_right hpre]
-        have hinv : j'.invoke x ws = .rejected (fun q => (j'.pre x ws q).getD .otherPreflight) := by
-          unfold Job.invoke
-          simp [hagr, hpre]
-        refine ⟨fun r => ?_, fun r e => ?_⟩
-        · simp [hout r, hinv]
-        · simp [hout r, hinv, eq_comm]
-  · have hnw : ¬ ∀ q, word q = word 0 := fun h => hdesc (hwordEq_iff.mp h)
-    have hbad : standaloneEntryAt calls = some .otherPreflight := by
-      simp [standaloneEntryAt, single, plan, hdesc]
-    have hagr : j'.descriptorAgreed = false := by simp [j', Job.withEntry, hbad]
-    have hst : j'.static = false := hstatic
-    have hout (r : Fin n) : out r = some .otherPreflight := by
-      rw [hspec r, ite_eq_left hnw]
-    have hinv : j'.invoke x ws = .rejected (fun _ => .otherPreflight) := by
-      unfold Job.invoke
-      simp [hst, hagr]
-    refine ⟨fun r => ?_, fun r e => ?_⟩
-    · simp [hout r, hinv]
-    · simp [hout r, hinv]
+        have hnotRej : ∀ errs, j'.invoke x ws ≠ .rejected errs := fun errs => by
+          unfold Job.invoke; simp only [hagr, hpre, Bool.true_eq_false, and_false, ↓reduceIte]
+          cases j'.ipPanic with
+          | some _ => simp
+          | none => generalize j'.halt = h; cases h <;> simp [Job.publish]
+        exact ⟨fun r => by simp [hout r, hnotRej], fun r e => by simp [hout r, hnotRej]⟩
+      · exact hrejIff (fun q => (j'.pre x ws q).getD .otherPreflight)
+          (fun r => by rw [hspec r, ite_eq_right (not_not.mpr hw), hvalNone r, ite_eq_right hpre])
+          (by unfold Job.invoke; simp [hagr, hpre])
+  · have hnw : ¬ ∀ q, word q = word 0 := mt hwordEq_iff.mp hdesc
+    have hagr : j'.descriptorAgreed = false := by
+      simp [j', Job.withEntry, standaloneEntryAt, single, plan, hdesc]
+    exact hrejIff (fun _ => .otherPreflight) (fun r => by rw [hspec r, ite_eq_left hnw])
+      (by unfold Job.invoke; simp [show j'.static = false from hstatic, hagr])
 
 /-! ## The standalone call sequence -/
 
