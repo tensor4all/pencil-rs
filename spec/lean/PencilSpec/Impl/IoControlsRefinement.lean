@@ -47,31 +47,9 @@ theorem validate_serial_rank_spec (global_rank extra_rank : Std.Usize) :
     validate_serial_rank global_rank extra_rank =
       ok (if 0 < global_rank.val ∧ global_rank.val + extra_rank.val ≤ 32 then .Ok ()
         else .Err .InvalidRank) := by
-  unfold validate_serial_rank
-  by_cases h0 : global_rank = 0#usize
-  · have : global_rank.val = 0 := by simp [h0]
-    simp [h0]
-  · have hpos : 0 < global_rank.val := by
-      rcases Nat.eq_zero_or_pos global_rank.val with h | h
-      · exact absurd (UScalar.eq_of_val_eq (by simp [h])) h0
-      · exact h
-    have ha := Usize.checked_add_bv_spec global_rank extra_rank
-    simp only [h0, ite_false, lift, bind_ok]
-    cases hc : global_rank.checked_add extra_rank with
-    | none =>
-      rw [hc] at ha
-      have := usize_max_ge
-      simp only
-      rw [ite_eq_right_of_eq_false _ _ (eq_false (by omega))]
-    | some r =>
-      rw [hc] at ha
-      obtain ⟨-, hr, -⟩ := ha
-      simp only [SERIAL_MAX_RANK]
-      by_cases hle : global_rank.val + extra_rank.val ≤ 32
-      · rw [ite_eq_left_of_eq_true _ _ (eq_true (by scalar_tac)),
-          ite_eq_left_of_eq_true _ _ (eq_true ⟨hpos, hle⟩)]
-      · rw [ite_eq_right_of_eq_false _ _ (eq_false (by scalar_tac)),
-          ite_eq_right_of_eq_false _ _ (eq_false (by omega))]
+  apply eq_ok_of_spec; unfold validate_serial_rank
+  have hs : SERIAL_MAX_RANK.val = 32 := by unfold SERIAL_MAX_RANK; rfl
+  step* <;> split_ifs <;> simp_all <;> omega
 
 theorem checked_combined_elements_spec (global_elements extra_elements : Std.Usize) :
     ∃ r, checked_combined_elements global_elements extra_elements = ok r ∧

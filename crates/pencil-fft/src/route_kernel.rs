@@ -26,21 +26,15 @@ pub struct BoundaryEndpointLayoutKernel {
 }
 
 /// Resolves one signed axis against `rank` axes; negative axes count from `rank`.
-// Pinned Aeneas does not model `?` on `Option`.
-#[allow(clippy::question_mark)]
 pub fn resolve_axis(rank: usize, axis: isize) -> Option<usize> {
     if axis < 0 {
-        if rank > isize::MAX as usize {
-            return None;
+        if rank <= isize::MAX as usize {
+            let resolved = rank as isize + axis;
+            if resolved >= 0 {
+                return Some(resolved as usize);
+            }
         }
-        let resolved = match (rank as isize).checked_add(axis) {
-            Some(resolved) => resolved,
-            None => return None,
-        };
-        if resolved < 0 || resolved as usize >= rank {
-            return None;
-        }
-        Some(resolved as usize)
+        None
     } else if (axis as usize) < rank {
         Some(axis as usize)
     } else {

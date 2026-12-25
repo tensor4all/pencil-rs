@@ -127,6 +127,11 @@ fn prepare_metadata<'a, T: IoElement + 'a, const N: usize, const M: usize>(
             index: first_bad as usize,
         });
     }
+    let agree = if preflight.is_some() {
+        agree_prepared
+    } else {
+        agree_local
+    };
     let dims = (|| {
         let combined = if preflight.is_some() {
             let combined = data.len().checked_mul(count).ok_or(IoError::SizeLimit {
@@ -175,11 +180,7 @@ fn prepare_metadata<'a, T: IoElement + 'a, const N: usize, const M: usize>(
         }
         Ok::<_, IoError>(dims)
     })();
-    let dims = if preflight.is_some() {
-        agree_prepared(comm, dims, "collection descriptor allocation")
-    } else {
-        agree_local(comm, dims, "collection descriptor allocation")
-    }?;
+    let dims = agree(comm, dims, "collection descriptor allocation")?;
     descriptor_agreement(comm, path, operation, first, &dims, T::CODE, T::WIDTH)?;
     crate::options::agree_decomposition(first)?;
     Ok(dims)

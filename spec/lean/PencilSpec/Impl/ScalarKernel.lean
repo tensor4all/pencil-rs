@@ -27,16 +27,15 @@ inductive PartitionKernelError where
 | CoordinateOutOfBounds : PartitionKernelError
 
 /-- [scalar_kernel::AffineKernelError]
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 8:0-12:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 8:0-11:1
     Visibility: public -/
 @[discriminant isize]
 inductive AffineKernelError where
 | InvalidExtent : AffineKernelError
 | InvalidSign : AffineKernelError
-| SizeOverflow : AffineKernelError
 
 /-- [scalar_kernel::partition_range_bounds]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 16:0-34:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 15:0-33:1
     Visibility: public -/
 def partition_range_bounds
   (length : Std.Usize) (parts : Std.Usize) (coordinate : Std.Usize) :
@@ -64,7 +63,7 @@ def partition_range_bounds
       ok (core.result.Result.Ok (start, «end»))
 
 /-- [scalar_kernel::rem_euclid_pos]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 40:0-46:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 39:0-45:1
     Visibility: public -/
 def rem_euclid_pos
   (value : Std.I128) (modulus : Std.I128) :
@@ -80,7 +79,7 @@ def rem_euclid_pos
     else ok (core.result.Result.Ok rem)
 
 /-- [scalar_kernel::affine_coordinate_axis]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 50:0-75:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 49:0-67:1
     Visibility: public -/
 def affine_coordinate_axis
   (destination : Std.Usize) (extent : Std.Usize) (sign : Std.I8)
@@ -90,58 +89,52 @@ def affine_coordinate_axis
   if extent = 0#usize
   then ok (core.result.Result.Err AffineKernelError.InvalidExtent)
   else
-    let extent_i128 ← lift (UScalar.hcast .I128 extent)
-    let destination_i128 ← lift (UScalar.hcast .I128 destination)
+    let e ← lift (UScalar.hcast .I128 extent)
+    let d ← lift (UScalar.hcast .I128 destination)
     if sign = 1#i8
     then
-      let r ← rem_euclid_pos offset extent_i128
+      let r ← rem_euclid_pos offset e
       let cf ← core.result.Result.Insts.CoreOpsTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
-        let o ← lift (I128.checked_add destination_i128 val)
-        match o with
-        | none => ok (core.result.Result.Err AffineKernelError.SizeOverflow)
-        | some value =>
-          let r1 ← rem_euclid_pos value extent_i128
-          let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            let i ← lift (IScalar.hcast .Usize val1)
-            ok (core.result.Result.Ok i)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              Std.Usize (core.convert.FromSame AffineKernelError) residual
+        let i ← d + val
+        let r1 ← rem_euclid_pos i e
+        let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let i1 ← lift (IScalar.hcast .Usize val1)
+          ok (core.result.Result.Ok i1)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            Std.Usize (core.convert.FromSame AffineKernelError) residual
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
           Std.Usize (core.convert.FromSame AffineKernelError) residual
     else
       if sign = (-1)#i8
       then
-        let signed ← -. destination_i128
-        let r ← rem_euclid_pos offset extent_i128
+        let signed ← -. d
+        let r ← rem_euclid_pos offset e
         let cf ← core.result.Result.Insts.CoreOpsTry.branch r
         match cf with
         | core.ops.control_flow.ControlFlow.Continue val =>
-          let o ← lift (I128.checked_add signed val)
-          match o with
-          | none => ok (core.result.Result.Err AffineKernelError.SizeOverflow)
-          | some value =>
-            let r1 ← rem_euclid_pos value extent_i128
-            let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-            match cf1 with
-            | core.ops.control_flow.ControlFlow.Continue val1 =>
-              let i ← lift (IScalar.hcast .Usize val1)
-              ok (core.result.Result.Ok i)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                Std.Usize (core.convert.FromSame AffineKernelError) residual
+          let i ← signed + val
+          let r1 ← rem_euclid_pos i e
+          let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let i1 ← lift (IScalar.hcast .Usize val1)
+            ok (core.result.Result.Ok i1)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              Std.Usize (core.convert.FromSame AffineKernelError) residual
         | core.ops.control_flow.ControlFlow.Break residual =>
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
             Std.Usize (core.convert.FromSame AffineKernelError) residual
       else ok (core.result.Result.Err AffineKernelError.InvalidSign)
 
 /-- [scalar_kernel::partition_owner]: loop body 0:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 1:0-104:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 1:0-96:1
     Visibility: public -/
 @[rust_loop_body]
 def partition_owner_loop.body
@@ -177,7 +170,7 @@ def partition_owner_loop.body
       PartitionKernelError.CoordinateOutOfBounds))
 
 /-- [scalar_kernel::partition_owner]: loop 0:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 1:0-104:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 1:0-96:1
     Visibility: public -/
 @[rust_loop]
 def partition_owner_loop
@@ -191,7 +184,7 @@ def partition_owner_loop
     (low, high)
 
 /-- [scalar_kernel::partition_owner]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 79:0-104:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 71:0-96:1
     Visibility: public -/
 def partition_owner
   (index : Std.Usize) (extent : Std.Usize) (parts : Std.Usize) :

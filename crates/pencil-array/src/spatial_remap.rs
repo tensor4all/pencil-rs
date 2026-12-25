@@ -24,9 +24,7 @@ use crate::{
     },
     geometry::column_major_offset,
     preflight::{WORD_CHUNK, agree_header, agree_preflight, agree_words},
-    scalar_kernel::{
-        AffineKernelError, affine_coordinate_axis, partition_owner as kernel_partition_owner,
-    },
+    scalar_kernel::{affine_coordinate_axis, partition_owner as kernel_partition_owner},
     spatial_remap_kernel::{self, SpatialRemapKernelError, sign_word},
 };
 
@@ -728,12 +726,7 @@ fn affine_coordinate<const N: usize>(
     for axis in 0..N {
         source[axis] =
             affine_coordinate_axis(destination[axis], shape[axis], signs[axis], offsets[axis])
-                .map_err(|err| match err {
-                    AffineKernelError::InvalidExtent | AffineKernelError::InvalidSign => {
-                        SpatialRemapError::StructuralInconsistency
-                    }
-                    AffineKernelError::SizeOverflow => SpatialRemapError::SizeOverflow,
-                })?;
+                .map_err(|_| SpatialRemapError::StructuralInconsistency)?;
     }
     Ok(source)
 }

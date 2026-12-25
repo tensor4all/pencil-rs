@@ -1,2 +1,2 @@
-f52cc06f64e83079f58f983e59e5078d650dbc92238f5bea6476817df503291a  crates/pencil-io/src/mpi_protocol_kernel.rs
-1b7847636bbe09054f73d231e1742406088195fb6a9090d270ea67872589650f  spec/lean/PencilSpec/Impl/MpiProtocolKernel.lean
+c565f3244b2fd316f17187209a8bec2c96d24014432951c0aeca0dfe60cda7aa  crates/pencil-io/src/mpi_protocol_kernel.rs
+0da70eb0925cfc3792edd699ed8e6ca5f8a5912a6d7f8583e7cb91ee5964abf4  spec/lean/PencilSpec/Impl/MpiProtocolKernel.lean
