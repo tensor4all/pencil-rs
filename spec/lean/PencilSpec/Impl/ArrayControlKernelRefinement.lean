@@ -34,8 +34,7 @@ namespace PencilSpec.Impl.ArrayControlKernelRefinement
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Impl.ArrayControlKernel
 open PencilSpec.Impl.LayoutKernelRefinement (vals vals_length vals_get checked_product_refines_spec)
-open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists usize_max_gt_i32_max i32_max_usize
-  hcast_usize_i32 hcast_i32_usize slice_len_le_max getElem!_set_eq getElem_eq_getElem!)
+open PencilSpec.Impl.RefinementCommon
 
 /-! ## `validate_grid_nonzero` -/
 
@@ -48,34 +47,25 @@ def NonzeroPost (g : Slice Std.Usize) : core.result.Result Unit ArrayControlKern
 theorem validate_grid_nonzero_spec (g : Slice Std.Usize) :
     ∃ r, validate_grid_nonzero g = ok r ∧ NonzeroPost g r := by
   apply wp_spec_to_exists
-  unfold validate_grid_nonzero validate_grid_nonzero_loop
-  apply loop.spec_decr_nat (measure := fun j : Std.Usize => g.length - j.val)
-    (inv := fun j : Std.Usize => j.val ≤ g.length ∧ ∀ k < j.val, g.val[k]!.val ≠ 0)
+  wp_loop validate_grid_nonzero validate_grid_nonzero_loop
+    measure (fun j : Std.Usize => g.length - j.val)
+    inv (fun j : Std.Usize => j.val ≤ g.length ∧ ∀ k < j.val, g.val[k]!.val ≠ 0)
   · rintro j ⟨hj, hpre⟩
     unfold validate_grid_nonzero_loop.body
-    by_cases hlt : j < Slice.len g
-    · have hlt' : j.val < g.length := by simpa using hlt
-      simp only [hlt, ↓reduceIte]
-      apply WP.spec_bind (Slice.index_usize_spec g j hlt')
-      rintro x rfl
+    wp_if_lt hlt hlt' | hge
+    · wp_bind (Slice.index_usize_spec g j hlt') as x rfl
       rw [getElem_eq_getElem! _ _ hlt']
       by_cases hz : g.val[j.val]! = 0#usize
-      · simp only [hz, ↓reduceIte, WP.spec_ok]
-        exact ⟨j, by trivial, hlt', by simp [hz], hpre⟩
+      · simp only [hz, ↓reduceIte]; wp_ok ⟨j, rfl, hlt', by simp [hz], hpre⟩
       · simp only [hz, ↓reduceIte]
-        have hz' : g.val[j.val]!.val ≠ 0 := fun h => hz (UScalar.eq_of_val_eq (by simpa using h))
-        apply WP.spec_bind (Usize.add_spec (x := j) (y := 1#usize)
-          (by have := slice_len_le_max g; simp; omega))
-        intro j1 hj1
-        simp only [WP.spec_ok]
-        have hj1' : j1.val = j.val + 1 := by simpa using hj1
-        refine ⟨⟨by omega, fun k hk => ?_⟩, by omega⟩
+        have hz' : g.val[j.val]!.val ≠ 0 := by rwa [ne_eq, ← usize_eq_zero_iff]
+        have := slice_len_le_max g
+        wp_add_one j as j1 hj1'
+        wp_ok; refine ⟨⟨by omega, fun k hk => ?_⟩, by omega⟩
         rcases Nat.lt_succ_iff_lt_or_eq.1 (hj1' ▸ hk) with hk | rfl
         · exact hpre k hk
         · exact hz'
-    · have hge : g.length ≤ j.val := by simpa using hlt
-      simp only [hlt, ↓reduceIte, WP.spec_ok]
-      exact fun k hk => hpre k (by omega)
+    · wp_ok (fun k hk => hpre k (by omega))
   · exact ⟨by simp, fun k hk => by simp at hk⟩
 
 /-! ## `validate_grid_dims_against_comm` -/
@@ -84,86 +74,61 @@ private lemma check_grid_extents_i32_spec (g : Slice Std.Usize) :
     check_grid_extents_i32 g ⦃ r =>
       (r = .Ok () ∧ ∀ j < g.length, g.val[j]!.val ≤ 2147483647) ∨
       (r = .Err .CountOverflow ∧ ∃ j < g.length, 2147483647 < g.val[j]!.val) ⦄ := by
-  unfold check_grid_extents_i32 check_grid_extents_i32_loop
-  apply loop.spec_decr_nat (measure := fun j : Std.Usize => g.length - j.val)
-    (inv := fun j : Std.Usize => j.val ≤ g.length ∧ ∀ k < j.val, g.val[k]!.val ≤ 2147483647)
+  wp_loop check_grid_extents_i32 check_grid_extents_i32_loop
+    measure (fun j : Std.Usize => g.length - j.val)
+    inv (fun j : Std.Usize => j.val ≤ g.length ∧ ∀ k < j.val, g.val[k]!.val ≤ 2147483647)
   · rintro j ⟨hj, hpre⟩
     unfold check_grid_extents_i32_loop.body
-    by_cases hlt : j < Slice.len g
-    · have hlt' : j.val < g.length := by simpa using hlt
-      simp only [hlt, ↓reduceIte]
-      apply WP.spec_bind (Slice.index_usize_spec g j hlt')
-      rintro x rfl
+    wp_if_lt hlt hlt' | hge
+    · wp_bind (Slice.index_usize_spec g j hlt') as x rfl
       rw [getElem_eq_getElem! _ _ hlt']
       simp only [lift, bind_ok]
       by_cases hbig : 2147483647 < g.val[j.val]!.val
       · have : g.val[j.val]! > IScalar.hcast .Usize core.num.I32.MAX := by
           rw [gt_iff_lt, UScalar.lt_equiv, i32_max_usize]; exact hbig
-        simp only [this, ↓reduceIte, WP.spec_ok]
-        exact Or.inr ⟨by trivial, j.val, hlt', hbig⟩
+        simp only [this, ↓reduceIte]; wp_ok (Or.inr ⟨rfl, j.val, hlt', hbig⟩)
       · have : ¬ g.val[j.val]! > IScalar.hcast .Usize core.num.I32.MAX := by
           rw [gt_iff_lt, UScalar.lt_equiv, i32_max_usize]; exact hbig
         simp only [this, ↓reduceIte]
-        apply WP.spec_bind (Usize.add_spec (x := j) (y := 1#usize)
-          (by have := slice_len_le_max g; simp; omega))
-        intro j1 hj1
-        simp only [WP.spec_ok]
-        have hj1' : j1.val = j.val + 1 := by simpa using hj1
-        refine ⟨⟨by omega, fun k hk => ?_⟩, by omega⟩
+        have := slice_len_le_max g
+        wp_add_one j as j1 hj1'
+        wp_ok; refine ⟨⟨by omega, fun k hk => ?_⟩, by omega⟩
         rcases Nat.lt_succ_iff_lt_or_eq.1 (hj1' ▸ hk) with hk | rfl
         · exact hpre k hk
         · omega
-    · have hge : g.length ≤ j.val := by simpa using hlt
-      simp only [hlt, ↓reduceIte, WP.spec_ok]
-      exact Or.inl ⟨by trivial, fun k hk => hpre k (by omega)⟩
+    · wp_ok (Or.inl ⟨rfl, fun k hk => hpre k (by omega)⟩)
   · exact ⟨by simp, fun k hk => by simp at hk⟩
 
 private lemma write_dims_loop_spec (g : Slice Std.Usize) (out : Slice Std.I32)
     (hlen : g.length = out.length) (hsmall : ∀ j < g.length, g.val[j]!.val ≤ 2147483647) :
     validate_grid_dims_against_comm_loop g out 0#usize ⦃ out' =>
       out'.val.map (·.val) = g.val.map (fun d => (d.val : ℤ)) ⦄ := by
-  unfold validate_grid_dims_against_comm_loop
-  apply loop.spec_decr_nat
-    (measure := fun st : Slice Std.I32 × Std.Usize => g.length - st.2.val)
-    (inv := fun st : Slice Std.I32 × Std.Usize => st.2.val ≤ g.length ∧
+  wp_loop validate_grid_dims_against_comm_loop
+    measure (fun st : Slice Std.I32 × Std.Usize => g.length - st.2.val)
+    inv (fun st : Slice Std.I32 × Std.Usize => st.2.val ≤ g.length ∧
       st.1.length = g.length ∧ ∀ k < st.2.val, (st.1.val[k]!.val : ℤ) = g.val[k]!.val)
   · rintro ⟨o, j⟩ ⟨hj, hol, hpre⟩
     dsimp only at hj hol hpre
     unfold validate_grid_dims_against_comm_loop.body
-    by_cases hlt : j < Slice.len g
-    · have hlt' : j.val < g.length := by simpa using hlt
-      simp only [hlt, ↓reduceIte]
-      apply WP.spec_bind (Slice.index_usize_spec g j hlt')
-      rintro x rfl
+    wp_if_lt hlt hlt' | hge
+    · wp_bind (Slice.index_usize_spec g j hlt') as x rfl
       simp only [lift, bind_ok]
-      apply WP.spec_bind (Slice.update_spec o j _ (by omega))
-      rintro o1 rfl
-      apply WP.spec_bind (Usize.add_spec (x := j) (y := 1#usize)
-        (by have := slice_len_le_max g; simp; omega))
-      intro j1 hj1
-      simp only [WP.spec_ok]
-      have hj1' : j1.val = j.val + 1 := by simpa using hj1
+      wp_bind (Slice.update_spec o j _ (by omega)) as o1 rfl
+      have := slice_len_le_max g
+      wp_add_one j as j1 hj1'
+      wp_ok
       have hcast := hcast_usize_i32 (g.val[j.val]) (by rw [getElem_eq_getElem! _ _ hlt']; exact hsmall _ hlt')
-      have hjo : j.val < o.val.length := by
-        have h1 : o.length = g.length := hol
-        simp only [Slice.length] at h1 hlt'; omega
+      have hjo : j.val < o.val.length := by simp only [Slice.length] at hol hlt'; omega
       refine ⟨⟨by omega, by simp [Slice.length] at hol ⊢; omega, fun k hk => ?_⟩, by omega⟩
-      simp only [Slice.set_val_eq]
+      simp only [Slice.set_val_eq, getElem!_set_eq _ _ _ _ hjo]
       rcases Nat.lt_succ_iff_lt_or_eq.1 (hj1' ▸ hk) with hk | rfl
-      · rw [getElem!_set_eq _ _ _ _ hjo]
-        simp only [show j.val ≠ k by omega, ↓reduceIte]
-        exact hpre k hk
-      · rw [getElem!_set_eq _ _ _ _ hjo]
-        simp only [↓reduceIte]
-        rw [hcast, getElem_eq_getElem! _ _ hlt']
-    · have hge : g.length ≤ j.val := by simpa using hlt
-      simp only [hlt, ↓reduceIte, WP.spec_ok]
-      apply List.ext_getElem (by simp [Slice.length] at hol ⊢; omega)
-      intro k h1 h2
+      · simp only [show j.val ≠ k by omega, ↓reduceIte]; exact hpre k hk
+      · simp only [↓reduceIte]; rw [hcast, getElem_eq_getElem! _ _ hlt']
+    · wp_ok
+      refine List.ext_getElem (by simp [Slice.length] at hol ⊢; omega) fun k h1 h2 => ?_
       simp only [List.getElem_map]
-      have := hpre k (by simp [Slice.length] at hge h2; omega)
       rw [getElem_eq_getElem! _ _ (by simpa using h1), getElem_eq_getElem! _ _ (by simpa using h2)]
-      exact this
+      exact hpre k (by simp [Slice.length] at hge h2; omega)
   · exact ⟨by simp, by simp [Slice.length] at hlen ⊢; omega, fun k hk => by simp at hk⟩
 
 /-- The exact result of `validate_grid_dims_against_comm`, in Rust's check order. Every error
@@ -183,64 +148,46 @@ theorem validate_grid_dims_against_comm_spec (g : Slice Std.Usize) (gs : Std.Usi
   apply wp_spec_to_exists
   unfold validate_grid_dims_against_comm GridDimsPost
   by_cases hl : g.length = out.length
-  · have hl' : (Slice.len g != Slice.len out) = false := by
-      simp only [bne_eq_false_iff_eq, UScalar.eq_equiv, Slice.len_val]; exact hl
-    simp only [eq_false (not_not.mpr hl), ↓reduceIte]
-    simp only [hl', Bool.false_eq_true, ↓reduceIte]
+  · simp only [eq_false (not_not.mpr hl), slice_len_eq_false hl, Bool.false_eq_true, ↓reduceIte]
     by_cases hneg : c.val < 0
     · have : c < 0#i32 := by rw [IScalar.lt_equiv]; simpa using hneg
-      simp only [eq_true hneg, ↓reduceIte]
-      simp only [this, ↓reduceIte, WP.spec_ok]
+      simp only [eq_true hneg, this, ↓reduceIte, WP.spec_ok]
     · have : ¬ c < 0#i32 := by rw [IScalar.lt_equiv]; simpa using hneg
       have hcast := hcast_i32_usize c (by omega)
-      simp only [eq_false hneg, ↓reduceIte]
-      simp only [this, ↓reduceIte, lift, bind_ok]
+      simp only [eq_false hneg, this, ↓reduceIte, lift, bind_ok]
       by_cases hsz : (gs.val : ℤ) = c.val
-      · have : (gs != IScalar.hcast .Usize c) = false := by
-          simp only [bne_eq_false_iff_eq]; apply UScalar.eq_of_val_eq; omega
-        simp only [eq_false (not_not.mpr hsz), ↓reduceIte]
-        simp only [this, Bool.false_eq_true, ↓reduceIte]
-        apply WP.spec_bind (check_grid_extents_i32_spec g)
-        rintro r (⟨rfl, hsmall⟩ | ⟨rfl, hbig⟩)
-        · have hnb : ¬ ∃ j < g.length, 2147483647 < g.val[j]!.val := by
-            rintro ⟨j, hj, hb⟩; have := hsmall j hj; omega
-          simp only [eq_false hnb, ↓reduceIte]
-          simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
-          apply WP.spec_bind (write_dims_loop_spec g out hl hsmall)
-          intro out' hout
-          simp only [WP.spec_ok]
-          exact ⟨by trivial, hout⟩
+      · simp only [eq_false (not_not.mpr hsz), usize_bne_false (x := gs) (y := IScalar.hcast .Usize c) (by omega),
+          Bool.false_eq_true, ↓reduceIte]
+        wp_bind (check_grid_extents_i32_spec g) as r (⟨rfl, hsmall⟩ | ⟨rfl, hbig⟩)
+        · have hnb : ¬ ∃ j < g.length, 2147483647 < g.val[j]!.val := fun ⟨j, hj, hb⟩ => by
+            have := hsmall j hj; omega
+          simp only [eq_false hnb, ↓reduceIte, core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
+          wp_bind (write_dims_loop_spec g out hl hsmall) => out' hout
+          wp_ok ⟨rfl, hout⟩
         · simp only [eq_true hbig, ↓reduceIte]
           simp [core.result.Result.Insts.CoreOpsTry.branch,
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual]
-      · have : (gs != IScalar.hcast .Usize c) = true := by
-          simp only [bne_iff_ne, ne_eq]; intro h; apply hsz; rw [h, hcast]; omega
-        simp only [eq_true hsz, ↓reduceIte]
-        simp only [this, ↓reduceIte, WP.spec_ok]
+      · simp only [eq_true hsz, usize_bne_true (x := gs) (y := IScalar.hcast .Usize c) (by omega),
+          ↓reduceIte, WP.spec_ok]
         exact ⟨_, by omega, rfl⟩
-  · have hl' : (Slice.len g != Slice.len out) = true := by
-      simp only [bne_iff_ne, ne_eq, UScalar.eq_equiv, Slice.len_val]; exact hl
-    simp only [eq_true hl, ↓reduceIte]
-    simp only [hl', ↓reduceIte, WP.spec_ok]
+  · simp only [eq_true hl, slice_len_ne_true hl, ↓reduceIte, WP.spec_ok]
 
 theorem validate_grid_dims_against_comm_err_unchanged (g : Slice Std.Usize) (gs : Std.Usize)
     (c : Std.I32) (out : Slice Std.I32) (e : ArrayControlKernelError) (out' : Slice Std.I32)
     (h : validate_grid_dims_against_comm g gs c out = ok (.Err e, out')) : out' = out := by
   obtain ⟨res, hres, hpost⟩ := validate_grid_dims_against_comm_spec g gs c out
-  rw [hres] at h
-  obtain rfl := Result.ok_injective h
+  obtain rfl := Result.ok_injective (hres.symm.trans h)
   unfold GridDimsPost at hpost
   split_ifs at hpost <;> first
     | (obtain ⟨_, _, hp⟩ := hpost; cases hp; rfl)
     | (cases hpost; rfl)
-    | (obtain ⟨hp, _⟩ := hpost; cases hp)
+    | cases hpost.1
 
 /-! ## `validate_grid`: the composed `MpiTopology::validate_grid` pipeline -/
 
 private lemma getElem!_mem_vals (g : Slice Std.Usize) (j : ℕ) (hj : j < g.length) :
     g.val[j]!.val ∈ vals g := by
-  rw [← getElem_eq_getElem! _ _ hj]
-  exact List.mem_map_of_mem (List.getElem_mem hj)
+  rw [← getElem_eq_getElem! _ _ hj]; exact List.mem_map_of_mem (List.getElem_mem hj)
 
 private lemma mem_vals (g : Slice Std.Usize) (d : ℕ) (hd : d ∈ vals g) :
     ∃ j < g.length, g.val[j]!.val = d := by
@@ -250,10 +197,7 @@ private lemma mem_vals (g : Slice Std.Usize) (d : ℕ) (hd : d ∈ vals g) :
 
 private lemma vals_get! (s : Slice Std.Usize) (i : ℕ) (hi : i < s.length) :
     (vals s)[i]! = s.val[i]!.val := by
-  have hiVals : i < (vals s).length := by simpa [vals_length] using hi
-  rw [getElem!_pos (vals s) i hiVals]
-  rw [vals_get s i hiVals]
-  rw [getElem_eq_getElem! _ _ hi]
+  rw [vals, slice_map_get! s _ i hi, getElem_eq_getElem! _ _ hi]
 
 /-- With positive extents, every extent divides and so is at most the grid size. -/
 theorem extent_le_of_prod (l : List ℕ) (hpos : ∀ d ∈ l, 0 < d) (d : ℕ) (hd : d ∈ l) :
@@ -372,41 +316,31 @@ private theorem firstZeroAxis_none_of_no_zero (dimensions : List ℕ)
   induction dimensions with
   | nil => rfl
   | cons extent rest ih =>
-      cases extent with
-      | zero => simp at hzero
-      | succ n =>
-          have hrest : 0 ∉ rest := by simpa using hzero
-          simp [PencilSpec.Spec.ArrayConstruction.firstZeroAxis, ih hrest]
+    cases extent with
+    | zero => simp at hzero
+    | succ n => simp [PencilSpec.Spec.ArrayConstruction.firstZeroAxis, ih (by simpa using hzero)]
 
 private theorem firstZeroAxis_eq_some_of_first_zero (dimensions : List ℕ) (axis : ℕ)
-    (haxis : axis < dimensions.length)
-    (hzero : dimensions[axis]! = 0)
+    (haxis : axis < dimensions.length) (hzero : dimensions[axis]! = 0)
     (hbefore : ∀ j, j < axis → dimensions[j]! ≠ 0) :
     PencilSpec.Spec.ArrayConstruction.firstZeroAxis dimensions = some axis := by
   induction axis generalizing dimensions with
   | zero =>
-      cases dimensions with
-      | nil => simp at haxis
-      | cons extent rest =>
-          have hextent : extent = 0 := by simpa using hzero
-          subst extent
-          simp [PencilSpec.Spec.ArrayConstruction.firstZeroAxis]
+    cases dimensions with
+    | nil => simp at haxis
+    | cons extent rest =>
+      obtain rfl : extent = 0 := by simpa using hzero
+      simp [PencilSpec.Spec.ArrayConstruction.firstZeroAxis]
   | succ axis ih =>
-      cases dimensions with
-      | nil => simp at haxis
-      | cons extent rest =>
-          have hextent : extent ≠ 0 := by
-            intro heq
-            have hnotzero := hbefore 0 (by omega)
-            simp [heq] at hnotzero
-          have haxis' : axis < rest.length := by simpa using haxis
-          have hzero' : rest[axis]! = 0 := by simpa using hzero
-          have hbefore' : ∀ j, j < axis → rest[j]! ≠ 0 := by
-            intro j hj
-            have hnotzero := hbefore (j + 1) (by omega)
-            simpa using hnotzero
-          have hrest := ih rest haxis' hzero' hbefore'
-          simp [PencilSpec.Spec.ArrayConstruction.firstZeroAxis, hrest]
+    cases dimensions with
+    | nil => simp at haxis
+    | cons extent rest =>
+      cases extent with
+      | zero => exact absurd rfl (hbefore 0 (by omega))
+      | succ _ =>
+        simp [PencilSpec.Spec.ArrayConstruction.firstZeroAxis,
+          ih rest (by simpa using haxis) (by simpa using hzero)
+            (fun j hj => by simpa using hbefore (j + 1) (by omega))]
 
 theorem validate_grid_refines_array_construction (g : Slice Std.Usize)
     (c : Std.I32) (out : Slice Std.I32)
@@ -419,76 +353,30 @@ theorem validate_grid_refines_array_construction (g : Slice Std.Usize)
         | .Ok _ => none
         | .Err error => gridErrorToTopologyLocal error := by
   unfold GridPost at hpost
+  have hfzn (hz : ¬ ∃ j < g.length, g.val[j]!.val = 0) :
+      PencilSpec.Spec.ArrayConstruction.firstZeroAxis (vals g) = none :=
+    firstZeroAxis_none_of_no_zero _ fun hmem => let ⟨j, hj, hv⟩ := mem_vals g 0 hmem; hz ⟨j, hj, hv⟩
   split_ifs at hpost with hzero hsize hnegative hmismatch
   · obtain ⟨axis, hresult, haxis, hzeroAt, hbefore⟩ := hpost
-    have hzeroIndex : axis.val < (vals g).length := by simp [vals_length]; exact haxis
-    have hzeroVal : (vals g)[axis.val]! = 0 := by
-      rw [getElem!_pos (vals g) axis.val hzeroIndex]
-      rw [vals_get g axis.val hzeroIndex]
-      rw [getElem_eq_getElem! _ _ haxis]
-      exact hzeroAt
-    have hbeforeVal : ∀ j, j < axis.val → (vals g)[j]! ≠ 0 := by
-      intro j hj hvalue
-      have hjG : j < g.length := by omega
-      have hjVal : j < (vals g).length := by simpa using hjG
-      have hget : (vals g)[j]! = g.val[j]!.val := by
-        rw [getElem!_pos (vals g) j hjVal]
-        rw [vals_get g j hjVal]
-        rw [getElem_eq_getElem! _ _ hjG]
-      apply hbefore j hj
-      rw [← hget]
-      exact hvalue
     have hfirstZero := firstZeroAxis_eq_some_of_first_zero (vals g) axis.val
-      (by simpa [vals_length] using haxis) hzeroVal hbeforeVal
-    simp [PencilSpec.Spec.ArrayConstruction.validateGridLocal, hfirstZero,
-      hresult, gridErrorToTopologyLocal]
-  · have hnoZero : 0 ∉ vals g := by
-      intro hmem
-      obtain ⟨j, hj, hvalue⟩ := mem_vals g 0 hmem
-      exact hzero ⟨j, hj, hvalue⟩
-    have hfirstZero := firstZeroAxis_none_of_no_zero (vals g) hnoZero
-    simp [PencilSpec.Spec.ArrayConstruction.validateGridLocal, hfirstZero,
-      hsize, hpost, gridErrorToTopologyLocal]
-  · have hnoZero : 0 ∉ vals g := by
-      intro hmem
-      obtain ⟨j, hj, hvalue⟩ := mem_vals g 0 hmem
-      exact hzero ⟨j, hj, hvalue⟩
-    have hfirstZero := firstZeroAxis_none_of_no_zero (vals g) hnoZero
-    simp [PencilSpec.Spec.ArrayConstruction.validateGridLocal, hfirstZero,
-      hsize, hnegative, hpost, gridErrorToTopologyLocal]
-  · have hnoZero : 0 ∉ vals g := by
-      intro hmem
-      obtain ⟨j, hj, hvalue⟩ := mem_vals g 0 hmem
-      exact hzero ⟨j, hj, hvalue⟩
-    have hfirstZero := firstZeroAxis_none_of_no_zero (vals g) hnoZero
-    obtain ⟨gridSize, commSize, hgridSize, hcommSize, hresult⟩ := hpost
-    have hcommNat : c.val.toNat = commSize.val := by omega
-    have hnot : (vals g).prod ≠ commSize.val := by
-      intro heq
-      have heqInt : ((vals g).prod : ℤ) = (commSize.val : ℤ) := by exact_mod_cast heq
-      rw [hcommSize] at heqInt
-      exact hmismatch heqInt
-    simp [PencilSpec.Spec.ArrayConstruction.validateGridLocal, hfirstZero,
-      hsize, hnegative, hnot, hgridSize, hcommNat, hresult,
-      gridErrorToTopologyLocal]
+      (by simpa [vals_length] using haxis) (by rwa [vals_get! g _ haxis])
+      (fun j hj => by rw [vals_get! g j (by omega)]; exact hbefore j hj)
+    simp [PencilSpec.Spec.ArrayConstruction.validateGridLocal, hfirstZero, hresult, gridErrorToTopologyLocal]
+  · simp [PencilSpec.Spec.ArrayConstruction.validateGridLocal, hfzn hzero, hsize, hpost, gridErrorToTopologyLocal]
+  · simp [PencilSpec.Spec.ArrayConstruction.validateGridLocal, hfzn hzero, hsize, hnegative, hpost, gridErrorToTopologyLocal]
+  · obtain ⟨gridSize, commSize, hgridSize, hcommSize, hresult⟩ := hpost
+    have hnot : (vals g).prod ≠ commSize.val := fun heq =>
+      hmismatch (by rw [← hcommSize]; exact_mod_cast heq)
+    simp [PencilSpec.Spec.ArrayConstruction.validateGridLocal, hfzn hzero, hsize, hnegative,
+      hnot, hgridSize, show c.val.toNat = commSize.val by omega, hresult, gridErrorToTopologyLocal]
   · obtain ⟨hok, -, hpositive, hproduct⟩ := hpost
-    have hcommNonnegative : 0 ≤ c.val := by omega
-    have hcommFits : c.val ≤ (2147483647 : ℤ) := by scalar_tac
-    have hproductNat : (vals g).prod = c.val.toNat := by omega
-    have hspec :
-        PencilSpec.Spec.ArrayConstruction.validateGridLocal Usize.max 2147483647
-          (vals g) c.val = none :=
-      PencilSpec.Spec.ArrayConstruction.validateGridLocal_extent_overflow_unreachable
-        Usize.max 2147483647 (vals g) c.val
-        (by
-          intro axis haxis
-          exact hpositive _ (List.getElem_mem (by simpa [vals_length] using haxis)))
-        (Nat.le_of_not_gt hsize) hcommNonnegative hproductNat hcommFits
-    rw [hspec]
+    rw [PencilSpec.Spec.ArrayConstruction.validateGridLocal_extent_overflow_unreachable
+      Usize.max 2147483647 (vals g) c.val
+      (fun _ haxis => hpositive _ (List.getElem_mem (by simpa [vals_length] using haxis)))
+      (Nat.le_of_not_gt hsize) (by omega) (by omega) (by scalar_tac)]
     simp [hok]
 
-private lemma one_le_usize_max : [()].length ≤ Usize.max := by
-  have := usize_max_gt_i32_max; simp; omega
+private lemma one_le_usize_max : [()].length ≤ Usize.max := usize_max_pos
 
 /-- The standalone kernel still rejects an extent above `i32::MAX` when `grid_size` is not the
 grid product. -/
@@ -499,15 +387,12 @@ theorem grid_extent_overflow_witness :
   intro out
   obtain ⟨res, hres, hpost⟩ := validate_grid_dims_against_comm_spec
     (Slice.from [2147483648#usize] one_le_usize_max) 1#usize 1#i32 out
-  rw [hres]
   unfold GridDimsPost at hpost
   have hbig : ∃ j < (Slice.from [2147483648#usize] one_le_usize_max).length,
-      2147483647 < (Slice.from [2147483648#usize] one_le_usize_max).val[j]!.val :=
-    ⟨0, by simp, by simp⟩
+      2147483647 < (Slice.from [2147483648#usize] one_le_usize_max).val[j]!.val := ⟨0, by simp, by simp⟩
   have hl : (Slice.from [2147483648#usize] one_le_usize_max).length = out.length := by simp [out]
   simp only [eq_false (not_not.mpr hl), eq_true hbig, ↓reduceIte] at hpost
-  simp at hpost
-  rw [hpost]
+  simp at hpost; rw [hres, hpost]
 
 /-! ## `validate_rank_coords` -/
 
@@ -540,53 +425,32 @@ private theorem validateRankCoordsAux_error_at (countMax axis : ℕ) (grid coord
       else .countOverflow) := by
   induction bad generalizing axis grid coordinates with
   | zero =>
-      cases grid with
-      | nil => simp at hbadIndex
-      | cons extent gridRest =>
-          cases coordinates with
-          | nil => simp at hlen
-          | cons coordinate coordinateRest =>
-              have hbad' : ¬ (coordinate < extent ∧ coordinate ≤ countMax) := by
-                simpa using hbad
-              by_cases hbound : extent ≤ coordinate
-              · simp [PencilSpec.Spec.ArrayConstruction.validateRankCoordsAux, hbound]
-              · have hcoord : coordinate < extent := Nat.lt_of_not_ge hbound
-                have hover : countMax < coordinate := by
-                  by_contra hnot
-                  exact hbad' ⟨hcoord, by omega⟩
-                simp [PencilSpec.Spec.ArrayConstruction.validateRankCoordsAux, hbound, hover]
+    cases grid with
+    | nil => simp at hbadIndex
+    | cons extent gridRest =>
+      cases coordinates with
+      | nil => simp at hlen
+      | cons coordinate coordinateRest =>
+        by_cases hbound : extent ≤ coordinate
+        · simp [PencilSpec.Spec.ArrayConstruction.validateRankCoordsAux, hbound]
+        · have hover : countMax < coordinate := by simpa [Nat.lt_of_not_ge hbound] using hbad
+          simp [PencilSpec.Spec.ArrayConstruction.validateRankCoordsAux, hbound, hover]
   | succ bad ih =>
-      cases grid with
-      | nil => simp at hbadIndex
-      | cons extent gridRest =>
-          cases coordinates with
-          | nil => simp at hlen
-          | cons coordinate coordinateRest =>
-              have hhead : coordinate < extent ∧ coordinate ≤ countMax := by
-                simpa using hpre 0 (by omega)
-              have htailLen : gridRest.length = coordinateRest.length := by
-                simp at hlen ⊢
-                omega
-              have htailIndex : bad < gridRest.length := by
-                simp at hbadIndex
-                omega
-              have htailPre : ∀ j, j < bad →
-                  coordinateRest[j]! < gridRest[j]! ∧ coordinateRest[j]! ≤ countMax := by
-                intro j hj
-                have h := hpre (j + 1) (by omega)
-                simpa [List.getElem!_cons_succ] using h
-              have htailBad :
-                  ¬ (coordinateRest[bad]! < gridRest[bad]! ∧ coordinateRest[bad]! ≤ countMax) := by
-                simpa [List.getElem!_cons_succ] using hbad
-              have hrec := ih (axis + 1) gridRest coordinateRest htailLen htailIndex
-                htailPre htailBad
-              have haxis : axis + 1 + bad = axis + (bad + 1) := by omega
-              rw [haxis] at hrec
-              have hlt : ¬ extent ≤ coordinate := Nat.not_le_of_gt hhead.1
-              have hcount : ¬ countMax < coordinate := by omega
-              simp only [PencilSpec.Spec.ArrayConstruction.validateRankCoordsAux,
-                ite_eq_right hlt, ite_eq_right hcount]
-              simpa only [List.getElem!_cons_succ] using hrec
+    cases grid with
+    | nil => simp at hbadIndex
+    | cons extent gridRest =>
+      cases coordinates with
+      | nil => simp at hlen
+      | cons coordinate coordinateRest =>
+        have hhead : coordinate < extent ∧ coordinate ≤ countMax := by simpa using hpre 0 (by omega)
+        have hrec := ih (axis + 1) gridRest coordinateRest (by simpa using hlen)
+          (by simpa using hbadIndex)
+          (fun j hj => by simpa [List.getElem!_cons_succ] using hpre (j + 1) (by omega))
+          (by simpa [List.getElem!_cons_succ] using hbad)
+        rw [show axis + 1 + bad = axis + (bad + 1) by omega] at hrec
+        simp only [PencilSpec.Spec.ArrayConstruction.validateRankCoordsAux,
+          ite_eq_right (Nat.not_le_of_gt hhead.1), ite_eq_right (show ¬ countMax < coordinate by omega)]
+        simpa only [List.getElem!_cons_succ] using hrec
 
 private lemma check_rank_coords_valid_spec (g coords : Slice Std.Usize)
     (hlen : coords.length = g.length) :
@@ -595,50 +459,39 @@ private lemma check_rank_coords_valid_spec (g coords : Slice Std.Usize)
       | .Ok _ => ∀ j < coords.length, CoordOk g coords j
       | .Err e => ∃ a : Std.Usize, a.val < coords.length ∧ (∀ j < a.val, CoordOk g coords j) ∧
           ¬ CoordOk g coords a.val ∧ e = coordError g coords a ⦄ := by
-  unfold check_rank_coords_valid check_rank_coords_valid_loop
-  apply loop.spec_decr_nat (measure := fun j : Std.Usize => coords.length - j.val)
-    (inv := fun j : Std.Usize => j.val ≤ coords.length ∧ ∀ k < j.val, CoordOk g coords k)
+  wp_loop check_rank_coords_valid check_rank_coords_valid_loop
+    measure (fun j : Std.Usize => coords.length - j.val)
+    inv (fun j : Std.Usize => j.val ≤ coords.length ∧ ∀ k < j.val, CoordOk g coords k)
   · rintro j ⟨hj, hpre⟩
     unfold check_rank_coords_valid_loop.body
-    by_cases hlt : j < Slice.len coords
-    · have hlt' : j.val < coords.length := by simpa using hlt
-      have hlg' : j.val < g.length := by omega
+    wp_if_lt hlt hlt' | hge
+    · have hlg' : j.val < g.length := by omega
       have hlg : j < Slice.len g := by simpa using hlg'
-      simp only [hlt, hlg, ↓reduceIte]
-      apply WP.spec_bind (Slice.index_usize_spec coords j hlt')
-      rintro x rfl
-      apply WP.spec_bind (Slice.index_usize_spec g j hlg')
-      rintro y rfl
+      simp only [hlg, ↓reduceIte]
+      wp_bind (Slice.index_usize_spec coords j hlt') as x rfl
+      wp_bind (Slice.index_usize_spec g j hlg') as y rfl
       rw [getElem_eq_getElem! _ _ hlt', getElem_eq_getElem! _ _ hlg']
       by_cases hoob : g.val[j.val]!.val ≤ coords.val[j.val]!.val
       · have : coords.val[j.val]! ≥ g.val[j.val]! := by rw [ge_iff_le, UScalar.le_equiv]; exact hoob
-        simp only [this, ↓reduceIte, WP.spec_ok]
-        refine ⟨j, hlt', hpre, fun h => by omega, ?_⟩
-        simp only [coordError, eq_true hoob, ↓reduceIte]
-      · have : ¬ coords.val[j.val]! ≥ g.val[j.val]! := by
-          rw [ge_iff_le, UScalar.le_equiv]; exact hoob
+        simp only [this, ↓reduceIte]
+        wp_ok ⟨j, hlt', hpre, fun h => by omega, by simp only [coordError, eq_true hoob, ↓reduceIte]⟩
+      · have : ¬ coords.val[j.val]! ≥ g.val[j.val]! := by rw [ge_iff_le, UScalar.le_equiv]; exact hoob
         simp only [this, ↓reduceIte, lift, bind_ok]
         by_cases hbig : 2147483647 < coords.val[j.val]!.val
         · have : coords.val[j.val]! > IScalar.hcast .Usize core.num.I32.MAX := by
             rw [gt_iff_lt, UScalar.lt_equiv, i32_max_usize]; exact hbig
-          simp only [this, ↓reduceIte, WP.spec_ok]
-          refine ⟨j, hlt', hpre, fun h => by omega, ?_⟩
-          simp only [coordError, eq_false hoob, ↓reduceIte]
+          simp only [this, ↓reduceIte]
+          wp_ok ⟨j, hlt', hpre, fun h => by omega, by simp only [coordError, eq_false hoob, ↓reduceIte]⟩
         · have : ¬ coords.val[j.val]! > IScalar.hcast .Usize core.num.I32.MAX := by
             rw [gt_iff_lt, UScalar.lt_equiv, i32_max_usize]; exact hbig
           simp only [this, ↓reduceIte]
-          apply WP.spec_bind (Usize.add_spec (x := j) (y := 1#usize)
-            (by have := slice_len_le_max coords; simp; omega))
-          intro j1 hj1
-          simp only [WP.spec_ok]
-          have hj1' : j1.val = j.val + 1 := by simpa using hj1
-          refine ⟨⟨by omega, fun k hk => ?_⟩, by omega⟩
+          have := slice_len_le_max coords
+          wp_add_one j as j1 hj1'
+          wp_ok; refine ⟨⟨by omega, fun k hk => ?_⟩, by omega⟩
           rcases Nat.lt_succ_iff_lt_or_eq.1 (hj1' ▸ hk) with hk | rfl
           · exact hpre k hk
           · exact ⟨by omega, by omega⟩
-    · have hge : coords.length ≤ j.val := by simpa using hlt
-      simp only [hlt, ↓reduceIte, WP.spec_ok]
-      exact fun k hk => hpre k (by omega)
+    · wp_ok (fun k hk => hpre k (by omega))
   · exact ⟨by simp, fun k hk => by simp at hk⟩
 
 private lemma write_coords_loop_eq (s : Slice Std.Usize) (o : Slice Std.I32) (i : Std.Usize) :
@@ -660,44 +513,25 @@ theorem validate_rank_coords_spec (g coords : Slice Std.Usize) (out : Slice Std.
   by_cases hl : coords.length ≠ g.length ∨ out.length ≠ coords.length
   · simp only [eq_true hl, ↓reduceIte]
     by_cases h1 : coords.length = g.length
-    · have h2 : out.length ≠ coords.length := by tauto
-      have e1 : (Slice.len coords != Slice.len g) = false := by
-        simp only [bne_eq_false_iff_eq, UScalar.eq_equiv, Slice.len_val]; exact h1
-      have e2 : (Slice.len out != Slice.len coords) = true := by
-        simp only [bne_iff_ne, ne_eq, UScalar.eq_equiv, Slice.len_val]; exact h2
-      simp only [e1, e2, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    · have e1 : (Slice.len coords != Slice.len g) = true := by
-        simp only [bne_iff_ne, ne_eq, UScalar.eq_equiv, Slice.len_val]; exact h1
-      simp only [e1, ↓reduceIte, WP.spec_ok]
+    · simp only [slice_len_eq_false h1, slice_len_ne_true (show out.length ≠ coords.length by tauto),
+        Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    · simp only [slice_len_ne_true h1, ↓reduceIte, WP.spec_ok]
   · have h1 : coords.length = g.length := by tauto
     have h2 : out.length = coords.length := by tauto
-    have e1 : (Slice.len coords != Slice.len g) = false := by
-      simp only [bne_eq_false_iff_eq, UScalar.eq_equiv, Slice.len_val]; exact h1
-    have e2 : (Slice.len out != Slice.len coords) = false := by
-      simp only [bne_eq_false_iff_eq, UScalar.eq_equiv, Slice.len_val]; exact h2
-    simp only [eq_false hl, e1, e2, Bool.false_eq_true, ↓reduceIte]
-    apply WP.spec_bind (check_rank_coords_valid_spec g coords h1)
-    rintro r hr
-    cases r with
-    | Ok u =>
-      simp only [eq_true hr, ↓reduceIte, core.result.Result.Insts.CoreOpsTry.branch, bind_ok,
+    simp only [eq_false hl, slice_len_eq_false h1, slice_len_eq_false h2, Bool.false_eq_true, ↓reduceIte]
+    wp_bind (check_rank_coords_valid_spec g coords h1) as (u | e) hr
+    · simp only [eq_true hr, ↓reduceIte, core.result.Result.Insts.CoreOpsTry.branch, bind_ok,
         write_coords_loop_eq]
-      apply WP.spec_bind (write_dims_loop_spec coords out h2.symm (fun j hj => (hr j hj).2))
-      intro out' hout
-      simp only [WP.spec_ok]
-      exact ⟨by trivial, hout⟩
-    | Err e =>
-      obtain ⟨a, ha, hpre, hbad, rfl⟩ := hr
+      wp_bind (write_dims_loop_spec coords out h2.symm (fun j hj => (hr j hj).2)) => out' hout
+      wp_ok ⟨rfl, hout⟩
+    · obtain ⟨a, ha, hpre, hbad, rfl⟩ := hr
       have hnot : ¬ ∀ j < coords.length, CoordOk g coords j := fun h => hbad (h a.val ha)
-      simp only [eq_false hnot, ↓reduceIte]
-      simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok,
+      simp only [eq_false hnot, ↓reduceIte, core.result.Result.Insts.CoreOpsTry.branch, bind_ok,
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual,
-        core.convert.FromSame.from]
-      simp only [bind_tc_ok]
+        core.convert.FromSame.from]; simp only [bind_tc_ok]
       apply WP.spec_bind (Pₘ := fun r => r = core.result.Result.Err (coordError g coords a))
         ((WP.spec_ok _).2 rfl)
-      rintro r1 rfl
-      exact (WP.spec_ok _).2 ⟨a, ha, hpre, hbad, rfl⟩
+      rintro r1 rfl; exact (WP.spec_ok _).2 ⟨a, ha, hpre, hbad, rfl⟩
 
 /-- `validate_rank_coords`: exact result, unchanged output on every error, and on `Ok` every
 written coordinate lies in its process-grid box `0 ≤ c < extent`. -/
@@ -738,131 +572,46 @@ theorem validate_rank_coords_refines_array_construction
           | .Err error => rankCoordsErrorToTopologyQuery error) := by
   intro result hrun
   obtain ⟨actual, hactual, hpost⟩ := validate_rank_coords_spec g coords out
-  rw [hactual] at hrun
-  have hresult : actual = result := Result.ok_injective hrun
-  subst result
+  obtain rfl := Result.ok_injective (hactual.symm.trans hrun)
   unfold RankCoordsPost at hpost
-  have hkernel :
-      (PencilSpec.Spec.ArrayConstruction.validateRankCoordsWithOutputLength 2147483647
-        (vals g) (vals coords) out.length =
-          (match actual.1 with
-          | .Ok _ => none
-          | .Err error => rankCoordsErrorToTopologyQuery error)) := by
-    split_ifs at hpost with hbadLength hall
-    · have hresult : actual = (.Err .LengthMismatch, out) := by simpa [hbadLength] using hpost
-      rw [hresult]
-      rcases hbadLength with hGridNe | hOutNe
-      · have hGridNeVals : (vals g).length ≠ (vals coords).length := by
-          simpa [vals_length] using Ne.symm hGridNe
-        change PencilSpec.Spec.ArrayConstruction.validateRankCoordsWithOutputLength 2147483647
-          (vals g) (vals coords) out.length = some .lengthMismatch
-        unfold PencilSpec.Spec.ArrayConstruction.validateRankCoordsWithOutputLength
-        have hguard : ¬ ((vals g).length = (vals coords).length ∧
-            out.length = (vals coords).length) := by
-          intro h
-          exact hGridNeVals h.1
-        rw [ite_eq_right hguard]
-      · have hOutNeVals : out.length ≠ (vals coords).length := by
-          simpa [vals_length] using hOutNe
-        change PencilSpec.Spec.ArrayConstruction.validateRankCoordsWithOutputLength 2147483647
-          (vals g) (vals coords) out.length = some .lengthMismatch
-        unfold PencilSpec.Spec.ArrayConstruction.validateRankCoordsWithOutputLength
-        have hguard : ¬ ((vals g).length = (vals coords).length ∧
-            out.length = (vals coords).length) := by
-          intro h
-          exact hOutNeVals h.2
-        rw [ite_eq_right hguard]
-    · have hCoordsG : coords.length = g.length := by
-        by_contra hne
-        exact hbadLength (Or.inl hne)
-      have hOut : out.length = coords.length := by
-        by_contra hne
-        exact hbadLength (Or.inr hne)
-      have hGridLen : (vals coords).length = (vals g).length := by
-        simp [vals_length, hCoordsG]
-      have hOutLen : out.length = (vals coords).length := by
-        simpa [vals_length] using hOut
-      rcases hpost with ⟨hok, _⟩
-      have hBounds : ∀ i (hi : i < (vals g).length),
-          (vals coords)[i]'(by omega) < (vals g)[i]'hi ∧
-            (vals coords)[i]'(by omega) ≤ 2147483647 := by
-        intro i hi
-        have hiG : i < g.length := by simpa [vals_length] using hi
-        have hiC : i < coords.length := by omega
-        have hcoord := hall i hiC
-        have hcoordVal : (vals coords)[i]'(by simpa [vals_length] using hiC) =
-            coords.val[i]!.val := by
-          rw [vals_get coords i (by simpa [vals_length] using hiC)]
-          congr 1
-          exact getElem_eq_getElem! _ _ (by simpa using hiC)
-        have hgridVal : (vals g)[i]'hi = g.val[i]!.val := by
-          rw [vals_get g i (by simpa [vals_length] using hiG)]
-          congr 1
-          exact getElem_eq_getElem! _ _ (by simpa using hiG)
-        rw [hcoordVal, hgridVal]
-        exact hcoord
-      have hnone := PencilSpec.Spec.ArrayConstruction.validateRankCoords_none_of_bounds
-        2147483647 (vals g) (vals coords) hGridLen hBounds
-      have hspec :
-          PencilSpec.Spec.ArrayConstruction.validateRankCoordsWithOutputLength 2147483647
-            (vals g) (vals coords) out.length = none := by
-        rw [PencilSpec.Spec.ArrayConstruction.validateRankCoordsWithOutputLength_eq_validateRankCoords
-          2147483647 (vals g) (vals coords) out.length hGridLen hOutLen]
-        exact hnone
-      rw [hspec, hok]
+  by_cases hbadLength : coords.length ≠ g.length ∨ out.length ≠ coords.length
+  · simp only [eq_true hbadLength, ↓reduceIte] at hpost; rw [hpost]
+    have hguard : ¬ ((vals g).length = (vals coords).length ∧ out.length = (vals coords).length) := by
+      rcases hbadLength with h | h <;> simp only [vals_length] <;> tauto
+    change PencilSpec.Spec.ArrayConstruction.validateRankCoordsWithOutputLength 2147483647
+      (vals g) (vals coords) out.length = some .lengthMismatch
+    unfold PencilSpec.Spec.ArrayConstruction.validateRankCoordsWithOutputLength
+    exact ite_eq_right hguard
+  · simp only [eq_false hbadLength, ↓reduceIte] at hpost
+    have hCoordsG : coords.length = g.length := by tauto
+    have hOut : out.length = coords.length := by tauto
+    have hGridLen : (vals coords).length = (vals g).length := by simp [vals_length, hCoordsG]
+    have hOutLen : out.length = (vals coords).length := by simpa [vals_length] using hOut
+    rw [PencilSpec.Spec.ArrayConstruction.validateRankCoordsWithOutputLength_eq_validateRankCoords
+      2147483647 (vals g) (vals coords) out.length hGridLen hOutLen]
+    split_ifs at hpost with hall
+    · rw [hpost.1]
+      refine PencilSpec.Spec.ArrayConstruction.validateRankCoords_none_of_bounds
+        2147483647 (vals g) (vals coords) hGridLen fun i hi => ?_
+      have hiG : i < g.length := by simpa [vals_length] using hi
+      have hiC : i < coords.length := hCoordsG ▸ hiG
+      rw [getElem_eq_getElem! (vals coords) i, getElem_eq_getElem! (vals g) i,
+        vals_get! coords i hiC, vals_get! g i hiG]
+      exact hall i hiC
     · obtain ⟨axis, haxis, hpre, hbad, hresult⟩ := hpost
-      have hCoordsG : coords.length = g.length := by
-        by_contra hne
-        exact hbadLength (Or.inl hne)
-      have hOut : out.length = coords.length := by
-        by_contra hne
-        exact hbadLength (Or.inr hne)
-      have hGridLen : (vals coords).length = (vals g).length := by
-        simp [vals_length, hCoordsG]
-      have hOutLen : out.length = (vals coords).length := by
-        simpa [vals_length] using hOut
-      have haxisGrid : axis.val < g.length := by omega
-      have haxisCoords : axis.val < coords.length := haxis
-      have hpreVals : ∀ j, j < axis.val →
-          (vals coords)[j]! < (vals g)[j]! ∧ (vals coords)[j]! ≤ 2147483647 := by
-        intro j hj
-        have hjG : j < g.length := by omega
-        have hjC : j < coords.length := by omega
-        have hcoord := hpre j hj
-        rw [vals_get! coords j hjC, vals_get! g j hjG]
-        exact hcoord
-      have hbadVals :
-          ¬ ((vals coords)[axis.val]! < (vals g)[axis.val]! ∧
-            (vals coords)[axis.val]! ≤ 2147483647) := by
-        intro hcoords
-        apply hbad
-        change coords.val[axis.val]!.val < g.val[axis.val]!.val ∧
-          coords.val[axis.val]!.val ≤ 2147483647
-        rw [← vals_get! coords axis.val haxisCoords, ← vals_get! g axis.val haxisGrid]
-        exact hcoords
-      have haux := validateRankCoordsAux_error_at 2147483647 0
-        (vals g) (vals coords) axis.val hGridLen.symm
-        (by simpa [vals_length] using haxisGrid) hpreVals hbadVals
-      have herrorProjection :
-          rankCoordsErrorToTopologyQuery (coordError g coords axis) =
-            some (if (vals g)[axis.val]! ≤ (vals coords)[axis.val]! then
-              .coordinateOutOfBounds axis.val (vals coords)[axis.val]! (vals g)[axis.val]!
-            else .countOverflow) := by
-        have hgridVals := vals_get! g axis.val haxisGrid
-        have hcoordVals := vals_get! coords axis.val haxisCoords
-        rw [hgridVals, hcoordVals]
-        unfold rankCoordsErrorToTopologyQuery coordError
-        split_ifs <;> rfl
-      have hspec :
-          PencilSpec.Spec.ArrayConstruction.validateRankCoordsWithOutputLength 2147483647
-            (vals g) (vals coords) out.length =
-              rankCoordsErrorToTopologyQuery (coordError g coords axis) := by
-        rw [PencilSpec.Spec.ArrayConstruction.validateRankCoordsWithOutputLength_eq_validateRankCoords
-          2147483647 (vals g) (vals coords) out.length hGridLen hOutLen]
-        simpa [PencilSpec.Spec.ArrayConstruction.validateRankCoords, hGridLen,
-          herrorProjection] using haux
-      rw [hresult, hspec]
-  exact hkernel
+      have haxisG : axis.val < g.length := hCoordsG ▸ haxis
+      have haux := validateRankCoordsAux_error_at 2147483647 0 (vals g) (vals coords) axis.val
+        hGridLen.symm (by simpa [vals_length] using haxisG)
+        (fun j hj => by rw [vals_get! coords j (by omega), vals_get! g j (by omega)]; exact hpre j hj)
+        (by rw [vals_get! coords _ haxis, vals_get! g _ haxisG]; exact hbad)
+      rw [hresult]
+      have herr : rankCoordsErrorToTopologyQuery (coordError g coords axis) =
+          some (if (vals g)[axis.val]! ≤ (vals coords)[axis.val]! then
+            .coordinateOutOfBounds axis.val (vals coords)[axis.val]! (vals g)[axis.val]!
+          else .countOverflow) := by
+        rw [vals_get! g _ haxisG, vals_get! coords _ haxis]
+        unfold rankCoordsErrorToTopologyQuery coordError; split_ifs <;> rfl
+      simpa [PencilSpec.Spec.ArrayConstruction.validateRankCoords, hGridLen, herr] using haux
 
 theorem validate_rank_coords_spec_refines_array_construction
     (g coords : Slice Std.Usize) (out : Slice Std.I32)
@@ -874,12 +623,9 @@ theorem validate_rank_coords_spec_refines_array_construction
         match result.1 with
         | .Ok _ => none
         | .Err error => rankCoordsErrorToTopologyQuery error := by
-  have hGridLen : (vals coords).length = (vals g).length := by
-    simp [vals_length, hCoordsG]
-  have hOutLen : out.length = (vals coords).length := by
-    simpa [vals_length] using hOut
   rw [← PencilSpec.Spec.ArrayConstruction.validateRankCoordsWithOutputLength_eq_validateRankCoords
-    2147483647 (vals g) (vals coords) out.length hGridLen hOutLen]
+    2147483647 (vals g) (vals coords) out.length (by simp [vals_length, hCoordsG])
+    (by simpa [vals_length] using hOut)]
   exact validate_rank_coords_refines_array_construction g coords out result hrun
 
 theorem rank_coords_output_length_counterexample :
@@ -891,12 +637,7 @@ theorem rank_coords_output_length_counterexample :
       some (.coordinateOutOfBounds 0 2 2) ∧
     PencilSpec.Spec.ArrayConstruction.validateRankCoordsWithOutputLength
       2147483647 [2] [2] 0 = some .lengthMismatch := by
-  intro g coords out
-  refine ⟨?_, ?_, ?_⟩
-  · unfold validate_rank_coords
-    simp [g, coords, out]
-  · decide
-  · decide
+  intro g coords out; exact ⟨by simp [validate_rank_coords, g, coords, out], by decide, by decide⟩
 
 /-! ## `validate_subcomm_axis` -/
 
@@ -904,11 +645,8 @@ theorem validate_subcomm_axis_spec (axis dimensions : Std.Usize) :
     validate_subcomm_axis axis dimensions =
       ok (if dimensions.val ≤ axis.val then .Err (.AxisOutOfBounds axis dimensions) else .Ok ()) := by
   unfold validate_subcomm_axis
-  by_cases h : dimensions.val ≤ axis.val
-  · have : axis ≥ dimensions := by rw [ge_iff_le, UScalar.le_equiv]; exact h
-    simp [this, h]
-  · have : ¬ axis ≥ dimensions := by rw [ge_iff_le, UScalar.le_equiv]; exact h
-    simp [this, h]
+  by_cases h : dimensions.val ≤ axis.val <;>
+    simp [show (axis ≥ dimensions) ↔ dimensions.val ≤ axis.val from UScalar.le_equiv _ _, h]
 
 theorem validate_subcomm_axis_refines_array_construction
     (axis dimensions : Std.Usize) (subcommunicatorSize : ℤ) :
@@ -945,55 +683,40 @@ private lemma flags_ext (a b : Flags) (h : ∀ i < 6, a.val[i]!.val = b.val[i]!.
 private lemma merge_loop_spec (l r : Flags) :
     merge_nonfinite_flags_loop l r 0#usize ⦃ m =>
       ∀ i < 6, m.val[i]!.val = max l.val[i]!.val r.val[i]!.val ⦄ := by
-  unfold merge_nonfinite_flags_loop
-  apply loop.spec_decr_nat
-    (measure := fun st : Flags × Std.Usize => 6 - st.2.val)
-    (inv := fun st : Flags × Std.Usize => st.2.val ≤ 6 ∧
+  wp_loop merge_nonfinite_flags_loop
+    measure (fun st : Flags × Std.Usize => 6 - st.2.val)
+    inv (fun st : Flags × Std.Usize => st.2.val ≤ 6 ∧
       (∀ i < st.2.val, st.1.val[i]!.val = max l.val[i]!.val r.val[i]!.val) ∧
       ∀ i, st.2.val ≤ i → st.1.val[i]! = l.val[i]!)
   · rintro ⟨m, k⟩ ⟨hk, hdone, hrest⟩
     dsimp only at hk hdone hrest
     unfold merge_nonfinite_flags_loop.body
-    by_cases hlt : k < 6#usize
-    · have hlt' : k.val < 6 := by simpa using hlt
-      simp only [hlt, ↓reduceIte]
+    wp_if_ult hlt hlt' | hge
+    · have : (6#usize : Std.Usize).val = 6 := rfl
       have hkm : k.val < m.val.length := by rw [flags_len]; omega
       have hkr : k.val < r.val.length := by rw [flags_len]; omega
-      apply WP.spec_bind (Array.index_usize_spec m k hkm)
-      rintro x rfl
-      apply WP.spec_bind (Array.index_usize_spec r k hkr)
-      rintro y rfl
+      wp_bind (Array.index_usize_spec m k hkm) as x rfl
+      wp_bind (Array.index_usize_spec r k hkr) as y rfl
       rw [getElem_eq_getElem! _ _ hkm, getElem_eq_getElem! _ _ hkr, hrest k.val le_rfl]
-      apply WP.spec_bind (Pₘ := fun z : Std.U32 => z.val = max l.val[k.val]!.val r.val[k.val]!.val)
-      · by_cases hc : l.val[k.val]! ≥ r.val[k.val]!
-        · have hc' : r.val[k.val]!.val ≤ l.val[k.val]!.val := hc
-          simp only [hc, ↓reduceIte, WP.spec_ok]
-          omega
-        · have hc' : ¬ r.val[k.val]!.val ≤ l.val[k.val]!.val := hc
-          simp only [hc, ↓reduceIte, WP.spec_ok]
-          omega
-      intro z hz
-      apply WP.spec_bind (Array.update_spec m k z (by rw [Std.Array.length, flags_len]; omega))
-      rintro m1 rfl
-      apply WP.spec_bind (Usize.add_spec (x := k) (y := 1#usize)
-        (by have := usize_max_gt_i32_max; simp; omega))
-      intro k1 hk1
-      have hk1' : k1.val = k.val + 1 := by simpa using hk1
-      simp only [WP.spec_ok]
-      have hset : ∀ i, (m.set k z).val[i]! = if k.val = i then z else m.val[i]! := by
-        intro i
-        simp only [Array.set_val_eq]
-        exact getElem!_set_eq _ _ _ _ hkm
+      wp_bind (show (if l.val[k.val]! ≥ r.val[k.val]! then ok l.val[k.val]! else ok r.val[k.val]!)
+          ⦃ z => z.val = max l.val[k.val]!.val r.val[k.val]!.val ⦄ by
+        by_cases hc : l.val[k.val]! ≥ r.val[k.val]!
+        · have : r.val[k.val]!.val ≤ l.val[k.val]!.val := hc; simp only [hc, ↓reduceIte, WP.spec_ok]; omega
+        · have : ¬ r.val[k.val]!.val ≤ l.val[k.val]!.val := hc; simp only [hc, ↓reduceIte, WP.spec_ok]; omega) => z hz
+      wp_bind (Array.update_spec m k z (by rw [Std.Array.length, flags_len]; omega)) as m1 rfl
+      have := usize_max_gt_i32_max
+      wp_add_one k as k1 hk1'
+      wp_ok
+      have hset (i : ℕ) : (m.set k z).val[i]! = if k.val = i then z else m.val[i]! := by
+        simpa only [Array.set_val_eq] using getElem!_set_eq _ _ _ _ hkm
       refine ⟨⟨by omega, fun i hi => ?_, fun i hi => ?_⟩, by omega⟩
       · rw [hset]
         rcases Nat.lt_succ_iff_lt_or_eq.1 (hk1' ▸ hi) with hi | rfl
         · simp only [show k.val ≠ i by omega, ↓reduceIte]; exact hdone i hi
         · simp only [↓reduceIte]; exact hz
-      · rw [hset]
-        simp only [show k.val ≠ i by omega, ↓reduceIte]; exact hrest i (by omega)
-    · have hge : ¬ k.val < 6 := by simpa using hlt
-      simp only [hlt, ↓reduceIte, WP.spec_ok]
-      exact fun i hi => hdone i (by omega)
+      · rw [hset]; simp only [show k.val ≠ i by omega, ↓reduceIte]; exact hrest i (by omega)
+    · have : (6#usize : Std.Usize).val = 6 := rfl
+      wp_ok (fun i hi => hdone i (by omega))
   · exact ⟨by simp, fun i hi => by simp at hi, fun i _ => rfl⟩
 
 theorem merge_nonfinite_flags_spec (l r : Flags) :
@@ -1021,45 +744,28 @@ theorem merge_nonfinite_flags_monoid (a b c : Flags) :
       toFlags m = (fun i => toFlags a i || toFlags b i) ∧
       toFlags m = PencilSpec.Algorithm.ArrayOps.reduceFlags (Finset.univ : Finset (Fin 2))
         ![toFlags a, toFlags b] := by
-  have hz : ∀ i < 6, zeroFlags.val[i]!.val = 0 := by
-    intro i hi
+  have hz (i : ℕ) (hi : i < 6) : zeroFlags.val[i]!.val = 0 := by
     simp only [zeroFlags, Std.Array.repeat_val]
-    rw [List.getElem!_eq_getElem?_getD, List.getElem?_replicate]
-    simp [hi]
+    rw [List.getElem!_eq_getElem?_getD, List.getElem?_replicate]; simp [hi]
+  have meq (x y z : Flags) (h : ∀ i < 6, max x.val[i]!.val y.val[i]!.val = z.val[i]!.val) :
+      merge_nonfinite_flags x y = ok z := by
+    obtain ⟨m, hm, hm'⟩ := merge_nonfinite_flags_spec x y
+    exact hm.trans (congrArg ok (flags_ext _ _ fun i hi => (hm' i hi).trans (h i hi)))
   obtain ⟨ab, hab, hab'⟩ := merge_nonfinite_flags_spec a b
-  obtain ⟨ba, hba, hba'⟩ := merge_nonfinite_flags_spec b a
   obtain ⟨bc, hbc, hbc'⟩ := merge_nonfinite_flags_spec b c
   obtain ⟨abc, habc, habc'⟩ := merge_nonfinite_flags_spec ab c
-  obtain ⟨abc', habc2, habc2'⟩ := merge_nonfinite_flags_spec a bc
-  obtain ⟨aa, haa, haa'⟩ := merge_nonfinite_flags_spec a a
-  obtain ⟨za, hza, hza'⟩ := merge_nonfinite_flags_spec zeroFlags a
-  obtain ⟨az, haz, haz'⟩ := merge_nonfinite_flags_spec a zeroFlags
   have hor : toFlags ab = fun i => toFlags a i || toFlags b i := by
-    funext i
-    have := hab' i.val i.isLt
-    simp only [toFlags]
-    rw [Bool.eq_iff_iff]
-    simp only [Bool.or_eq_true, decide_eq_true_eq, this]
-    omega
-  refine ⟨?_, ?_, ?_, ?_, ?_, ab, hab, hor, ?_⟩
-  · rw [hab, hba]; congr 1
-    exact flags_ext _ _ fun i hi => by rw [hab' i hi, hba' i hi, max_comm]
-  · intro ab1 bc1 h1 h2
-    rw [hab] at h1; rw [hbc] at h2
-    obtain rfl := Result.ok_injective h1
-    obtain rfl := Result.ok_injective h2
-    rw [habc, habc2]; congr 1
-    exact flags_ext _ _ fun i hi => by
-      rw [habc' i hi, habc2' i hi, hab' i hi, hbc' i hi, max_assoc]
-  · rw [haa]; congr 1
-    exact flags_ext _ _ fun i hi => by rw [haa' i hi, max_self]
-  · rw [hza]; congr 1
-    exact flags_ext _ _ fun i hi => by rw [hza' i hi, hz i hi]; simp
-  · rw [haz]; congr 1
-    exact flags_ext _ _ fun i hi => by rw [haz' i hi, hz i hi]; simp
-  · rw [hor]
-    funext i
-    rw [Bool.eq_iff_iff]
+    funext i; have := hab' i.val i.isLt; simp only [toFlags]; rw [Bool.eq_iff_iff]
+    simp only [Bool.or_eq_true, decide_eq_true_eq, this]; omega
+  refine ⟨hab.trans (meq b a ab fun i hi => (max_comm _ _).trans (hab' i hi).symm).symm,
+    fun ab1 bc1 h1 h2 => ?_, meq a a a fun _ _ => max_self _,
+    meq _ _ _ fun i hi => by rw [hz i hi]; simp, meq _ _ _ fun i hi => by rw [hz i hi]; simp,
+    ab, hab, hor, ?_⟩
+  · obtain rfl := Result.ok_injective (hab.symm.trans h1)
+    obtain rfl := Result.ok_injective (hbc.symm.trans h2)
+    exact habc.trans (meq a bc abc fun i hi => by
+      rw [habc' i hi, hab' i hi, hbc' i hi, max_assoc]).symm
+  · rw [hor]; funext i; rw [Bool.eq_iff_iff]
     simp [PencilSpec.Algorithm.ArrayOps.reduceFlags, Fin.exists_fin_two]
 
 /-! ## `resolve_sum_nonfinite` -/
@@ -1080,16 +786,12 @@ theorem resolve_sum_nonfinite_refines_floatCollectives (nan positive negative : 
       applyOutcome o reduced = sumComponentResolve reduced (decide (nan.val ≠ 0))
         (decide (positive.val ≠ 0)) (decide (negative.val ≠ 0)) := by
   unfold resolve_sum_nonfinite
-  have e : ∀ x : Std.U32, (x != 0#u32) = decide (x.val ≠ 0) := by
-    intro x
+  have e (x : Std.U32) : (x != 0#u32) = decide (x.val ≠ 0) := by
     by_cases h : x.val = 0
-    · have : x = 0#u32 := UScalar.eq_of_val_eq (by simpa using h)
-      simp [this]
-    · have : x ≠ 0#u32 := fun e => h (by simp [e])
-      simp [this, h]
+    · simp [UScalar.eq_of_val_eq (j := 0#u32) (by simpa using h)]
+    · simp [show x ≠ 0#u32 from fun e => h (by simp [e]), h]
   simp only [e]
   cases decide (nan.val ≠ 0) <;> cases decide (positive.val ≠ 0) <;>
-    cases decide (negative.val ≠ 0) <;>
-    simp [applyOutcome, sumComponentResolve]
+    cases decide (negative.val ≠ 0) <;> simp [applyOutcome, sumComponentResolve]
 
 end PencilSpec.Impl.ArrayControlKernelRefinement
