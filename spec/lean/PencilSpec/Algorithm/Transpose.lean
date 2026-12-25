@@ -72,110 +72,42 @@ theorem finColOff_eq_finColMajor (n : ℕ) (d v : Fin n → ℕ) :
   | zero => simp [finColOff, finColMajor]
   | succ n ih =>
     rw [finColOff, ih]
-    simp only [finColMajor]
-    rw [Fin.sum_univ_succ]
-    have hzero : ∏ q ∈ Finset.univ.filter (fun q : Fin (n + 1) => q < 0), d q = 1 := by
-      simp
-    rw [hzero, Nat.mul_one]
-    have htail : ∀ k : Fin n,
-        ∏ q ∈ Finset.univ.filter (fun q : Fin (n + 1) => q < k.succ), d q =
-          d 0 * ∏ q ∈ Finset.univ.filter (fun q : Fin n => q < k), d q.succ := by
-      intro k
-      rw [Finset.prod_filter, Finset.prod_filter,
+    simp only [finColMajor, Fin.sum_univ_succ, Finset.mul_sum]
+    congr 1
+    · simp
+    · refine Finset.sum_congr rfl fun k _ => ?_
+      rw [← Nat.mul_left_comm (v k.succ), Finset.prod_filter, Finset.prod_filter,
         Fin.prod_univ_succ (fun q : Fin (n + 1) => if q < k.succ then d q else 1)]
-      simp only [Fin.succ_pos k, ↓reduceIte, Fin.succ_lt_succ_iff]
-    have hsum : ∑ k : Fin n, v k.succ * ∏ q ∈ Finset.univ.filter (fun q : Fin (n + 1) => q < k.succ), d q =
-        ∑ k : Fin n, v k.succ * (d 0 * ∏ q ∈ Finset.univ.filter (fun q : Fin n => q < k), d q.succ) := by
-      refine Finset.sum_congr rfl (fun k (_ : k ∈ Finset.univ) => ?_)
-      rw [htail k]
-    rw [hsum, Finset.mul_sum]
-    have hcomm : ∀ k : Fin n,
-        v k.succ * (d 0 * ∏ q ∈ Finset.univ.filter (fun q : Fin n => q < k), d q.succ) =
-          d 0 * (v k.succ * ∏ q ∈ Finset.univ.filter (fun q : Fin n => q < k), d q.succ) := by
-      intro k
-      rw [Nat.mul_left_comm]
-    rw [Finset.sum_congr rfl (fun k (_ : k ∈ Finset.univ) => hcomm k)]
+      simp [Fin.succ_pos]
 
 /-! ### The mixed-radix bijection -/
+
+private lemma finColOff_eq_colMajorOffset (n : ℕ) (d v : Fin n → ℕ) :
+    finColOff n d v = colMajorOffset (List.ofFn d) (List.ofFn v) := by
+  induction n with
+  | zero => rfl
+  | succ n ih => simp [finColOff, List.ofFn_succ, colMajorOffset, ih]
+
+private lemma forall₂_ofFn {n : ℕ} (v d : Fin n → ℕ) :
+    List.Forall₂ (· < ·) (List.ofFn v) (List.ofFn d) ↔ ∀ p, v p < d p := by
+  rw [List.forall₂_iff_get]
+  simp only [List.length_ofFn, true_and, List.get_eq_getElem, List.getElem_ofFn]
+  exact ⟨fun h p => h p.val p.isLt p.isLt, fun h i hi _ => h ⟨i, hi⟩⟩
 
 /-- An in-bounds digit vector has an offset below the mixed-radix modulus. -/
 theorem finColOff_lt (n : ℕ) (d v : Fin n → ℕ) (h : ∀ p, v p < d p) :
     finColOff n d v < ∏ p, d p := by
-  induction n with
-  | zero => simp [finColOff]
-  | succ n ih =>
-    rw [finColOff, Fin.prod_univ_succ]
-    have hd : 0 < d 0 := Nat.lt_of_le_of_lt (Nat.zero_le _) (h 0)
-    have hrec : finColOff n (fun i => d i.succ) (fun i => v i.succ) <
-        ∏ i : Fin n, d i.succ := ih _ _ (fun i => h i.succ)
-    have : v 0 + d 0 * finColOff n (fun i => d i.succ) (fun i => v i.succ) <
-        d 0 * (∏ i : Fin n, d i.succ) := by
-      have h1 : v 0 + d 0 * finColOff n (fun i => d i.succ) (fun i => v i.succ) <
-          d 0 + d 0 * finColOff n (fun i => d i.succ) (fun i => v i.succ) :=
-        Nat.add_lt_add_right (h 0) _
-      have h2 : d 0 + d 0 * finColOff n (fun i => d i.succ) (fun i => v i.succ) =
-          d 0 * (finColOff n (fun i => d i.succ) (fun i => v i.succ) + 1) := by
-        rw [Nat.mul_succ, Nat.add_comm]
-      have h3 : d 0 * (finColOff n (fun i => d i.succ) (fun i => v i.succ) + 1) ≤
-          d 0 * ∏ i : Fin n, d i.succ :=
-        Nat.mul_le_mul_left _ (Nat.succ_le_of_lt hrec)
-      omega
-    exact this
+  rw [finColOff_eq_colMajorOffset, ← List.prod_ofFn]
+  exact colMajorOffset_lt_prod _ _ ((forall₂_ofFn v d).mpr h)
 
 /-- The offset determines the digit vector: two in-bounds digit vectors with the
 same offset are equal. -/
 theorem finColOff_inj (n : ℕ) (d v v' : Fin n → ℕ) (h : ∀ p, v p < d p)
     (h' : ∀ p, v' p < d p) (heq : finColOff n d v = finColOff n d v') : v = v' := by
-  induction n with
-  | zero =>
-    funext i
-    exact i.elim0
-  | succ n ih =>
-    rw [finColOff, finColOff] at heq
-    have hd : 0 < d 0 := Nat.lt_of_le_of_lt (Nat.zero_le _) (h 0)
-    have hmod : v 0 = v' 0 := by
-      have e1 : (v 0 + d 0 * finColOff n (fun i => d i.succ) (fun i => v i.succ)) % d 0 = v 0 := by
-        rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt (h 0)]
-      have e2 : (v' 0 + d 0 * finColOff n (fun i => d i.succ) (fun i => v' i.succ)) % d 0 = v' 0 := by
-        rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt (h' 0)]
-      rw [← e1, ← e2, heq]
-    have htail : finColOff n (fun i => d i.succ) (fun i => v i.succ) =
-        finColOff n (fun i => d i.succ) (fun i => v' i.succ) := by
-      have hY := heq
-      rw [hmod] at hY
-      exact Nat.mul_left_cancel hd (Nat.add_left_cancel hY)
-    have hrec := ih (fun i => d i.succ) (fun i => v i.succ) (fun i => v' i.succ)
-      (fun i => h i.succ) (fun i => h' i.succ) htail
-    funext i
-    refine Fin.cases ?_ ?_ i
-    · simpa using hmod
-    · intro j
-      exact congrFun hrec j
-
-/-- Every number below the mixed-radix modulus is the offset of an in-bounds digit
-vector. -/
-theorem finColOff_exists (n : ℕ) (d : Fin n → ℕ) (hd : ∀ p, 0 < d p) (m : ℕ)
-    (hm : m < ∏ p, d p) : ∃ v, (∀ p, v p < d p) ∧ finColOff n d v = m := by
-  induction n generalizing m with
-  | zero =>
-    have hm0 : m = 0 := by simpa using hm
-    subst hm0
-    refine ⟨fun i => i.elim0, fun i => i.elim0, ?_⟩
-    simp [finColOff]
-  | succ n ih =>
-    rw [Fin.prod_univ_succ] at hm
-    have hd0 : 0 < d 0 := hd 0
-    have hm' : m / d 0 < ∏ i : Fin n, d i.succ := Nat.div_lt_of_lt_mul hm
-    obtain ⟨v, hv, hoff⟩ := ih (fun i => d i.succ) (fun i => hd i.succ) (m / d 0) hm'
-    refine ⟨Fin.cons (m % d 0) v, ?_, ?_⟩
-    · intro p
-      refine Fin.cases ?_ ?_ p
-      · simpa using Nat.mod_lt m hd0
-      · intro j
-        simpa using hv j
-    · rw [finColOff]
-      simp only [Fin.cons_zero, Fin.cons_succ]
-      rw [hoff, Nat.mod_add_div]
+  rw [finColOff_eq_colMajorOffset, finColOff_eq_colMajorOffset] at heq
+  exact List.ofFn_inj.mp (by
+    rw [← colMajorDecode_offset _ _ ((forall₂_ofFn v d).mpr h), heq,
+      colMajorDecode_offset _ _ ((forall₂_ofFn v' d).mpr h')])
 
 /-- Radix decode: the digit vector of `m` in the mixed-radix extents `d`, first
 axis fastest. This is `logical_offsets`'s decode of `spatial_linear` over
@@ -184,34 +116,31 @@ def finColDecode : (n : ℕ) → (Fin n → ℕ) → ℕ → (Fin n → ℕ)
   | 0, _, _ => fun i => i.elim0
   | _ + 1, d, m => Fin.cons (m % d 0) (finColDecode _ (fun i => d i.succ) (m / d 0))
 
+private lemma ofFn_finColDecode (n : ℕ) (d : Fin n → ℕ) (m : ℕ) :
+    List.ofFn (finColDecode n d m) = colMajorDecode (List.ofFn d) m := by
+  induction n generalizing m with
+  | zero => rfl
+  | succ n ih => simp [finColDecode, List.ofFn_succ, colMajorDecode, ih]
+
 /-- Decoding a number below the modulus yields an in-bounds digit vector. -/
 theorem finColDecode_lt (n : ℕ) (d : Fin n → ℕ) (hd : ∀ p, 0 < d p) (m : ℕ)
-    (hm : m < ∏ p, d p) : ∀ p, finColDecode n d m p < d p := by
-  induction n generalizing m with
-  | zero => intro p; exact p.elim0
-  | succ n ih =>
-    rw [Fin.prod_univ_succ] at hm
-    intro p
-    refine Fin.cases ?_ ?_ p
-    · simpa [finColDecode] using Nat.mod_lt m (hd 0)
-    · intro j
-      have hm' : m / d 0 < ∏ i : Fin n, d i.succ := Nat.div_lt_of_lt_mul hm
-      simpa [finColDecode] using ih (fun i => d i.succ) (fun i => hd i.succ) (m / d 0) hm' j
+    (hm : m < ∏ p, d p) : ∀ p, finColDecode n d m p < d p :=
+  have _ := hd
+  (forall₂_ofFn _ d).mp <| ofFn_finColDecode n d m ▸
+    colMajorDecode_inBounds (List.ofFn d) m (by rwa [List.prod_ofFn])
 
 /-- Decoding and encoding a number below the modulus is the identity. -/
 theorem finColOff_finColDecode (n : ℕ) (d : Fin n → ℕ) (hd : ∀ p, 0 < d p) (m : ℕ)
     (hm : m < ∏ p, d p) : finColOff n d (finColDecode n d m) = m := by
-  induction n generalizing m with
-  | zero =>
-    have hm0 : m = 0 := by simpa using hm
-    subst hm0
-    simp [finColOff]
-  | succ n ih =>
-    rw [Fin.prod_univ_succ] at hm
-    rw [finColOff]
-    have hm' : m / d 0 < ∏ i : Fin n, d i.succ := Nat.div_lt_of_lt_mul hm
-    simp only [finColDecode, Fin.cons_zero, Fin.cons_succ]
-    rw [ih (fun i => d i.succ) (fun i => hd i.succ) (m / d 0) hm', Nat.mod_add_div]
+  let _ := hd
+  rw [finColOff_eq_colMajorOffset, ofFn_finColDecode]
+  exact colMajorOffset_decode (List.ofFn d) m (by rwa [List.prod_ofFn])
+
+/-- Every number below the mixed-radix modulus is the offset of an in-bounds digit
+vector. -/
+theorem finColOff_exists (n : ℕ) (d : Fin n → ℕ) (hd : ∀ p, 0 < d p) (m : ℕ)
+    (hm : m < ∏ p, d p) : ∃ v, (∀ p, v p < d p) ∧ finColOff n d v = m :=
+  ⟨finColDecode n d m, finColDecode_lt n d hd m hm, finColOff_finColDecode n d hd m hm⟩
 
 /-- Encoding an in-bounds digit vector and decoding it returns the vector. -/
 theorem finColDecode_finColOff (n : ℕ) (d v : Fin n → ℕ) (h : ∀ p, v p < d p) :
@@ -455,25 +384,17 @@ theorem localIndex_mod {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (extr
   rw [localIndex_def, Nat.mul_comm (linear / Ls.localLen) Ld.localLen,
     Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt (localSpatial_lt Ls Ld hbox linear hs)]
 
+private lemma block_offset_lt {a L x e : ℕ} (hx : x < L) (ha : a < e) : a * L + x < L * e := by
+  have := Nat.mul_le_mul_right L (Nat.succ_le_of_lt ha)
+  rw [Nat.succ_mul, Nat.mul_comm e L] at this; omega
+
 /-- The local transpose's destination offset stays inside the written range. -/
 theorem localIndex_lt {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (extra linear : ℕ)
     (h : linear < Ld.localLen * extra) : localIndex Ls Ld extra linear < Ld.localLen * extra := by
-  rcases Nat.eq_zero_or_pos Ld.localLen with h0 | hpos
-  · rw [h0, Nat.zero_mul] at h
-    exact absurd h (Nat.not_lt_zero _)
-  · have hs : linear % Ls.localLen < Ls.localLen := by
-      rw [hbox.localLen_eq]
-      exact Nat.mod_lt _ hpos
-    have hx := localSpatial_lt Ls Ld hbox linear hs
-    have he : linear / Ls.localLen < extra := by
-      rw [← hbox.localLen_eq] at h
-      exact Nat.div_lt_of_lt_mul h
-    rw [localIndex_def]
-    calc (linear / Ls.localLen) * Ld.localLen + localSpatial Ls Ld linear
-        < (linear / Ls.localLen) * Ld.localLen + Ld.localLen := Nat.add_lt_add_left hx _
-      _ = ((linear / Ls.localLen) + 1) * Ld.localLen := (Nat.succ_mul _ _).symm
-      _ ≤ extra * Ld.localLen := Nat.mul_le_mul_right _ (Nat.succ_le_of_lt he)
-      _ = Ld.localLen * extra := Nat.mul_comm _ _
+  have hpos : 0 < Ld.localLen := Nat.pos_of_ne_zero fun h0 => by simp [h0] at h
+  have hs : linear % Ls.localLen < Ls.localLen := hbox.localLen_eq ▸ Nat.mod_lt _ hpos
+  exact block_offset_lt (localSpatial_lt Ls Ld hbox linear hs)
+    (Nat.div_lt_of_lt_mul (hbox.localLen_eq ▸ h))
 
 /-- The local transpose's destination offset is injective on the written range, so
 every destination slot is written exactly once. -/
@@ -583,55 +504,23 @@ theorem localTranspose_value {N : ℕ} {α : Type} (Ls Ld : Layout N) (hbox : Sa
     (hlt : e * Ld.localLen + Ld.off g < Ld.localLen * extra) :
     localTransposeAt Ls Ld hbox extra src ⟨e * Ld.localLen + Ld.off g, hlt⟩ =
       src (e * Ls.localLen + Ls.off g) := by
-  have hgD : Ld.inBox g := (hbox.inBox_iff g).mp hg
   have hs : Ls.logicalOff g < Ls.localLen := logicalOff_lt Ls g hg
   have hdec := decodeCoord_logicalOff Ls g hg
-  have hlenD : 0 < Ld.localLen := by
-    have := Layout.off_lt_localLen Ld g hgD
-    omega
-  have hlenLs : 0 < Ls.localLen := by
-    have := Layout.off_lt_localLen Ls g hg
-    omega
-  have hlinlt : e * Ld.localLen + Ls.logicalOff g < Ld.localLen * extra := by
-    have hs' : Ls.logicalOff g < Ld.localLen := by rw [← hbox.localLen_eq]; exact hs
-    calc e * Ld.localLen + Ls.logicalOff g
-        < e * Ld.localLen + Ld.localLen := Nat.add_lt_add_left hs' _
-      _ = (e + 1) * Ld.localLen := (Nat.succ_mul _ _).symm
-      _ ≤ extra * Ld.localLen := Nat.mul_le_mul_right _ (Nat.succ_le_of_lt he)
-      _ = Ld.localLen * extra := Nat.mul_comm _ _
+  have hlinlt : e * Ld.localLen + Ls.logicalOff g < Ld.localLen * extra :=
+    block_offset_lt (hbox.localLen_eq ▸ hs) he
   have hdiv : (e * Ld.localLen + Ls.logicalOff g) / Ls.localLen = e := by
-    rw [← hbox.localLen_eq, Nat.mul_comm e Ls.localLen, Nat.mul_add_div hlenLs,
+    rw [← hbox.localLen_eq, Nat.mul_comm e, Nat.mul_add_div (Nat.zero_le _ |>.trans_lt hs),
       Nat.div_eq_of_lt hs, Nat.add_zero]
   have hmod : (e * Ld.localLen + Ls.logicalOff g) % Ls.localLen = Ls.logicalOff g := by
-    rw [← hbox.localLen_eq, Nat.mul_comm e Ls.localLen, Nat.mul_add_mod_self_left,
-      Nat.mod_eq_of_lt hs]
-  have hmemD : (fun p => decodeCoord Ls (Ls.logicalOff g) (Ld.perm p)) = Ld.memIdx g := by
-    funext p
-    rw [hdec]
-    simp only [Layout.memIdx, hbox.1 (Ld.perm p)]
-  have hmemS : (fun p => decodeCoord Ls (Ls.logicalOff g) (Ls.perm p)) = Ls.memIdx g := by
-    funext p
-    rw [hdec]
-    rfl
-  have hdstSpatial : localSpatial Ls Ld (e * Ld.localLen + Ls.logicalOff g) = Ld.off g := by
-    simp only [localSpatial, hmod, hmemD]
-    rw [← Layout.off_eq_finColMajor_mem]
-  have hsrcSpatial : localSpatial Ls Ls (e * Ld.localLen + Ls.logicalOff g) = Ls.off g := by
-    simp only [localSpatial, hmod, hmemS]
-    rw [← Layout.off_eq_finColMajor_mem]
-  have hdst : localIndex Ls Ld extra (e * Ld.localLen + Ls.logicalOff g) =
-      e * Ld.localLen + Ld.off g := by
-    rw [localIndex_def, hdiv, hdstSpatial]
-  have hsrc : localIndex Ls Ls extra (e * Ld.localLen + Ls.logicalOff g) =
-      e * Ls.localLen + Ls.off g := by
-    rw [localIndex_def, hdiv, hsrcSpatial]
+    rw [← hbox.localLen_eq, Nat.mul_comm e, Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt hs]
+  have hIdx (L : Layout N) (hlo : ∀ a, Ls.lo a = L.lo a) :
+      localIndex Ls L extra (e * Ld.localLen + Ls.logicalOff g) = e * L.localLen + L.off g := by
+    rw [localIndex_def, hdiv, localSpatial, hmod, Layout.off_eq_finColMajor_mem]
+    congr 2; funext p; simp [hdec, Layout.memIdx, hlo]
   have hsymm : (localDstEquiv Ls Ld hbox extra).symm ⟨e * Ld.localLen + Ld.off g, hlt⟩ =
       ⟨e * Ld.localLen + Ls.logicalOff g, hlinlt⟩ := by
-    rw [Equiv.symm_apply_eq]
-    refine Fin.ext ?_
-    simp only [localDstEquiv, Equiv.ofBijective_apply]
-    exact hdst.symm
-  rw [localTransposeAt, hsymm, hsrc]
+    rw [Equiv.symm_apply_eq]; exact Fin.ext (hIdx Ld hbox.1).symm
+  rw [localTransposeAt, hsymm, hIdx Ls (fun _ => rfl)]
 
 /-! ## Refinement to `PencilSpec.Spec.Transpose` -/
 
@@ -650,14 +539,7 @@ theorem localTranspose_refines_spec {N : ℕ} {α : Type} (Ls Ld : Layout N) (hb
         else
           fallback) := by
   rintro ⟨⟨g, e⟩, hg, he⟩
-  have hgD : Ld.inBox g := (hbox.inBox_iff g).mp hg
-  have hoff : Ld.off g < Ld.localLen := Layout.off_lt_localLen Ld g hgD
-  have hlt : e * Ld.localLen + Ld.off g < Ld.localLen * extra := by
-    calc e * Ld.localLen + Ld.off g
-        < e * Ld.localLen + Ld.localLen := Nat.add_lt_add_left hoff _
-      _ = (e + 1) * Ld.localLen := (Nat.succ_mul _ _).symm
-      _ ≤ extra * Ld.localLen := Nat.mul_le_mul_right _ (Nat.succ_le_of_lt he)
-      _ = Ld.localLen * extra := Nat.mul_comm _ _
+  have hlt := block_offset_lt (Layout.off_lt_localLen Ld g ((hbox.inBox_iff g).mp hg)) he
   simp only [hlt, ↓reduceDIte]
   exact localTranspose_value Ls Ld hbox extra src g e hg he hlt
 
@@ -764,9 +646,30 @@ theorem fusedOffsetPairs_coalesce (e1 e2 s1 d1 : ℕ) :
     ext <;> dsimp <;> rw [Nat.add_mul] <;>
       simp [Nat.mul_comm, Nat.mul_left_comm]
 
-private lemma reverse_cons_eq {α : Type*} {xs : List α} {x : α} {ys : List α}
-    (h : xs.reverse = x :: ys) : xs = ys.reverse ++ [x] := by
-  simpa [List.reverse_cons] using congrArg List.reverse h
+private lemma fuseStep_eq (acc : List FusedAxis) (ext ss ds : ℕ) :
+    (ext ≤ 1 ∧ fuseStep acc ext ss ds = acc) ∨
+    (1 < ext ∧ acc = [] ∧ fuseStep acc ext ss ds = [⟨ext, ss, ds⟩]) ∨
+    (∃ p last, 1 < ext ∧ acc = p ++ [last] ∧
+      ss = last.srcStride * last.ext ∧ ds = last.dstStride * last.ext ∧
+      fuseStep acc ext ss ds = p ++ [{ last with ext := last.ext * ext }]) ∨
+    (∃ p last, 1 < ext ∧ acc = p ++ [last] ∧
+      ¬(ss = last.srcStride * last.ext ∧ ds = last.dstStride * last.ext) ∧
+      fuseStep acc ext ss ds = acc ++ [⟨ext, ss, ds⟩]) := by
+  unfold fuseStep
+  by_cases hle : ext ≤ 1
+  · exact Or.inl ⟨hle, by simp [hle]⟩
+  · have hext : 1 < ext := by omega
+    cases hrev : acc.reverse with
+    | nil =>
+      exact Or.inr (Or.inl ⟨hext, List.reverse_eq_nil_iff.mp hrev, by simp [hle]⟩)
+    | cons last revInit =>
+      have hacc : acc = revInit.reverse ++ [last] := by
+        simpa [List.reverse_cons] using congrArg List.reverse hrev
+      by_cases hm : ss = last.srcStride * last.ext ∧ ds = last.dstStride * last.ext
+      · exact Or.inr (Or.inr (Or.inl ⟨revInit.reverse, last, hext, hacc, hm.1, hm.2,
+          by simp [hle, hm.1, hm.2]⟩))
+      · exact Or.inr (Or.inr (Or.inr ⟨revInit.reverse, last, hext, hacc, hm,
+          by simp [hle, hm]⟩))
 
 /-- One `fuseStep` appends `(ext, ss, ds)` while preserving the exact list of
 `(srcOffset, dstOffset)` pairs for any positive extent `ext > 0`. -/
@@ -774,56 +677,24 @@ theorem fusedOffsetPairs_fuseStep (acc : List FusedAxis) {ext ss ds : ℕ} (hext
     fusedOffsetPairs (fuseStep acc ext ss ds) =
       (List.range ext).flatMap fun c =>
         (fusedOffsetPairs acc).map fun (sa, da) => (sa + c * ss, da + c * ds) := by
-  unfold fuseStep
-  by_cases hle : ext ≤ 1
-  · have h1 : ext = 1 := by omega
-    subst h1
-    simp [List.range_one]
-  · simp only [hle, ↓reduceIte]
-    cases hrev : acc.reverse with
-    | nil =>
-      have hacc : acc = [] := List.reverse_eq_nil_iff.mp hrev
-      subst hacc
-      simp only [fusedOffsetPairs, List.flatMap_cons, List.flatMap_nil, List.append_nil,
-        List.map_cons, List.map_nil, Nat.zero_add]
-      induction (List.range ext) with
-      | nil => rfl
-      | cons a l ih => simp [ih]
-    | cons last revInit =>
-      have hacc := reverse_cons_eq hrev
-      by_cases hmatch : ss = last.srcStride * last.ext ∧ ds = last.dstStride * last.ext
-      · rcases hmatch with ⟨hss, hds⟩
-        simp only [hss, hds, and_self, ↓reduceIte]
-        rw [fusedOffsetPairs_append, fusedOffsetPairs_singleton]
-        rw [hacc, fusedOffsetPairs_append, fusedOffsetPairs_singleton]
-        simp only [List.flatMap_map, List.map_flatMap, List.map_map]
-        have hstep : ∀ e2 : ℕ,
-            (List.range (last.ext * e2)).flatMap (fun c =>
-              (fusedOffsetPairs revInit.reverse).map fun (sx, dx) =>
-                (c * last.srcStride + sx, c * last.dstStride + dx)) =
-            (List.range e2).flatMap (fun c2 =>
-              (List.range last.ext).flatMap fun c1 =>
-                (fusedOffsetPairs revInit.reverse).map fun (sx, dx) =>
-                  (c1 * last.srcStride + sx + c2 * (last.srcStride * last.ext),
-                    c1 * last.dstStride + dx + c2 * (last.dstStride * last.ext))) := by
-          intro e2
-          induction e2 with
-          | zero => simp
-          | succ k ih =>
-            rw [Nat.mul_succ, List.range_add, List.flatMap_append, ih, List.range_succ,
-              List.flatMap_append, List.flatMap_cons, List.flatMap_nil, List.append_nil,
-              List.flatMap_map]
-            congr 1
-            congr 1; funext c1; congr 1; funext p
-            ext <;> dsimp <;> rw [Nat.add_mul] <;>
-              simp only [Nat.mul_comm, Nat.mul_left_comm] <;> omega
-        simpa [List.flatMap_assoc, List.flatMap_map, List.map_flatMap, List.map_map,
-          Function.comp_def] using hstep ext
-      · simp only [hmatch, ↓reduceIte]
-        rw [fusedOffsetPairs_append, fusedOffsetPairs_singleton]
-        simp only [List.flatMap_map]
-        congr 1; funext c; congr 1; funext p
-        ext <;> dsimp <;> omega
+  have happEq (xs : List FusedAxis) :
+      fusedOffsetPairs (xs ++ [⟨ext, ss, ds⟩]) =
+        (List.range ext).flatMap fun c =>
+          (fusedOffsetPairs xs).map fun (sa, da) => (sa + c * ss, da + c * ds) := by
+    rw [fusedOffsetPairs_append, fusedOffsetPairs_singleton, List.flatMap_map]
+    congr 1; funext c; dsimp; congr 1; funext ⟨sa, da⟩; ext <;> dsimp <;> omega
+  rcases fuseStep_eq acc ext ss ds with
+    ⟨hle, hstep⟩ | ⟨_, hacc, hstep⟩ | ⟨p, last, _, hacc, hss, hds, hstep⟩ | ⟨_, _, _, _, _, hstep⟩
+  · obtain rfl : ext = 1 := by omega
+    simp [hstep, List.range_one]
+  · rw [hstep, hacc]; exact happEq []
+  · rw [hstep, ← happEq acc, hacc, hss, hds, List.append_assoc,
+      fusedOffsetPairs_append p, fusedOffsetPairs_append p,
+      show [last] ++ [⟨ext, last.srcStride * last.ext, last.dstStride * last.ext⟩] =
+        [⟨last.ext, last.srcStride, last.dstStride⟩,
+          ⟨ext, last.srcStride * last.ext, last.dstStride * last.ext⟩] from rfl,
+      fusedOffsetPairs_coalesce]
+  · rw [hstep, happEq]
 
 /-- **Semantic preservation of axis fusion.** For any layouts over the same non-empty
 box, iterating the fused axes visits the exact same list of `(srcOffset, dstOffset)`
@@ -879,363 +750,176 @@ theorem rawOffsetPairs_length {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld
     Finset.prod_congr rfl fun p _ => hbox.ext_eq (Ld.perm p)
   rw [hEq, ← Layout.localLen_eq_memProd, ← hbox.localLen_eq]
 
+private lemma flatMap_const_getElem {α β : Type} (xs : List α) (e : ℕ) (g : α → List β)
+    (hg : ∀ p, (g p).length = e) {i j : ℕ} (hi : i < xs.length) (hj : j < e) :
+    ∃ hlt : j + e * i < (xs.flatMap g).length,
+      (xs.flatMap g)[j + e * i]'hlt = (g (xs[i]'hi))[j]'(by rw [hg]; exact hj) := by
+  induction xs generalizing i with
+  | nil => cases hi
+  | cons x xs ih =>
+    cases i with
+    | zero =>
+      simp only [List.flatMap_cons, Nat.mul_zero, Nat.add_zero]
+      refine ⟨by rw [List.length_append, hg]; omega, ?_⟩
+      rw [List.getElem_append_left (by rw [hg]; exact hj)]; rfl
+    | succ i =>
+      obtain ⟨hlt', hget⟩ := ih (Nat.lt_of_succ_lt_succ hi)
+      have hidx : j + e * (i + 1) = e + (j + e * i) := by rw [Nat.mul_succ]; omega
+      simp only [List.flatMap_cons, hidx]
+      refine ⟨by rw [List.length_append, hg]; omega, ?_⟩
+      rw [List.getElem_append_right (by rw [hg]; omega)]
+      simpa [hg] using hget
+
+private lemma rawOffsetPairs_getElem :
+    ∀ (xs : List (ℕ × ℕ × ℕ)) (cs : List ℕ),
+      List.Forall₂ (· < ·) cs (xs.map (·.1)) →
+      ∃ hlt : colMajorOffset (xs.map (·.1)) cs < (rawOffsetPairs xs).length,
+        (rawOffsetPairs xs)[colMajorOffset (xs.map (·.1)) cs]'hlt =
+          ((List.zipWith (fun c t => c * t.2.1) cs xs).sum,
+           (List.zipWith (fun c t => c * t.2.2) cs xs).sum)
+  | [], [], _ => ⟨by simp [rawOffsetPairs, colMajorOffset], rfl⟩
+  | (e, ss, ds) :: rest, c :: cs, h => by
+    obtain ⟨hc, hcs⟩ := List.forall₂_cons.mp h
+    obtain ⟨hlt', hget⟩ := rawOffsetPairs_getElem rest cs hcs
+    change c < e at hc
+    obtain ⟨hlt, hflat⟩ := flatMap_const_getElem (rawOffsetPairs rest) e
+      (fun (s, d) => (List.range e).map fun ci => (s + ci * ss, d + ci * ds))
+      (fun ⟨_, _⟩ => by simp) hlt' hc
+    refine ⟨by simpa only [rawOffsetPairs, List.map_cons, colMajorOffset] using hlt, ?_⟩
+    show (List.flatMap _ (rawOffsetPairs rest))[c + e * colMajorOffset (rest.map (·.1)) cs]'hlt =
+      (c * ss + (List.zipWith (fun c t => c * t.2.1) cs rest).sum,
+       c * ds + (List.zipWith (fun c t => c * t.2.2) cs rest).sum)
+    rw [hflat, hget]; simp [Nat.add_comm]
+
+private lemma sum_zipWith_ofFn {n : ℕ} {α β : Type} (f : α → β → ℕ) (u : Fin n → α) (v : Fin n → β) :
+    (List.zipWith f (List.ofFn u) (List.ofFn v)).sum = ∑ p, f (u p) (v p) := by
+  induction n with
+  | zero => simp
+  | succ n ih => simp [List.ofFn_succ, Fin.sum_univ_succ, ih]
+
 /-- For every in-box coordinate `g`, the `(Ld.off g)`-th entry of
 `fusedOffsetPairs (fuseAxes Ls Ld)` is `(Ls.off g, Ld.off g)`. -/
 theorem fuseAxes_offsetPairs_getElem {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld)
     (g : Fin N → ℕ) (hg : Ls.inBox g) :
     ∃ hlt : Ld.off g < (fusedOffsetPairs (fuseAxes Ls Ld)).length,
       (fusedOffsetPairs (fuseAxes Ls Ld))[Ld.off g]'hlt = (Ls.off g, Ld.off g) := by
-  have hpos : 0 < Ls.localLen := by
-    unfold Layout.localLen
-    exact Nat.pos_of_ne_zero (Finset.prod_ne_zero_iff.mpr fun a _ => by
-      have := hg a; unfold Layout.ext; omega)
   have hgD : Ld.inBox g := (hbox.inBox_iff g).mp hg
-  have hoff_lt : Ld.off g < Ls.localLen := by
-    rw [hbox.localLen_eq]; exact Layout.off_lt_localLen Ld g hgD
+  have hpos : 0 < Ls.localLen := by
+    rw [hbox.localLen_eq]; exact (Nat.zero_le _).trans_lt (Layout.off_lt_localLen Ld g hgD)
   rw [fuseAxes_offsetPairs_eq Ls Ld hpos]
-  have hlen : (rawOffsetPairs (rawAxisTriples Ls Ld)).length = Ls.localLen :=
-    rawOffsetPairs_length Ls Ld hbox
-  refine ⟨by omega, ?_⟩
-  -- Prove by induction on `k ≤ N` for the suffix `drop k` of `rawAxisTriples`.
-  have hgen : ∀ (k : ℕ) (hk : k ≤ N),
-      let tail := (rawAxisTriples Ls Ld).drop k
-      let idx := ∑ p : Fin N, if k ≤ p.val then
-          Ld.memIdx g p * ∏ q ∈ Finset.univ.filter (fun q : Fin N => k ≤ q.val ∧ q < p), Ld.memExt q
-        else 0
-      let soff := ∑ p : Fin N, if k ≤ p.val then (g (Ld.perm p) - Ls.lo (Ld.perm p)) * Ls.stride (Ld.perm p) else 0
-      let doff := ∑ p : Fin N, if k ≤ p.val then (g (Ld.perm p) - Ld.lo (Ld.perm p)) * Ld.stride (Ld.perm p) else 0
-      ∃ hlt' : idx < (rawOffsetPairs tail).length,
-        (rawOffsetPairs tail)[idx]'hlt' = (soff, doff) := by
-    intro k hk
-    induction hrem : N - k generalizing k with
-    | zero =>
-      have hkN : k = N := by omega
-      subst k
-      have hdrop : (rawAxisTriples Ls Ld).drop N = [] := by
-        simp [rawAxisTriples]
-      have hzero : ∀ (f : Fin N → ℕ), (∑ p : Fin N, if N ≤ p.val then f p else 0) = 0 := by
-        intro f
-        exact Finset.sum_eq_zero fun p _ => by simp [show ¬ N ≤ p.val by omega]
-      simp only [hdrop, rawOffsetPairs, hzero]
-      exact ⟨by simp, rfl⟩
-    | succ r ih =>
-      have hklt : k < N := by omega
-      let pk : Fin N := ⟨k, hklt⟩
-      have hdrop : (rawAxisTriples Ls Ld).drop k =
-          (Ls.ext (Ld.perm pk), Ls.stride (Ld.perm pk), Ld.stride (Ld.perm pk)) ::
-            (rawAxisTriples Ls Ld).drop (k + 1) := by
-        rw [List.drop_eq_getElem_cons (by simp [rawAxisTriples]; omega)]
-        congr 1
-        simp [rawAxisTriples, pk]
-      obtain ⟨hlt_rest, hget_rest⟩ := ih (k + 1) (by omega) (by omega)
-      set rest := (rawAxisTriples Ls Ld).drop (k + 1)
-      set e := Ls.ext (Ld.perm pk)
-      set c := g (Ld.perm pk) - Ls.lo (Ld.perm pk)
-      have he_eq : e = Ld.memExt pk := hbox.ext_eq (Ld.perm pk)
-      have hc_eq : c = Ld.memIdx g pk := by
-        simp only [c, Layout.memIdx, hbox.1 (Ld.perm pk)]
-      have hc_lt : c < e := by
-        have := hg (Ld.perm pk); simp only [c, e, Layout.ext]; omega
-      set idx_rest := ∑ p : Fin N, if k + 1 ≤ p.val then
-          Ld.memIdx g p * ∏ q ∈ Finset.univ.filter (fun q : Fin N => k + 1 ≤ q.val ∧ q < p), Ld.memExt q
-        else 0
-      set idx_k := ∑ p : Fin N, if k ≤ p.val then
-          Ld.memIdx g p * ∏ q ∈ Finset.univ.filter (fun q : Fin N => k ≤ q.val ∧ q < p), Ld.memExt q
-        else 0
-      have hidx_eq : idx_k = idx_rest * e + c := by
-        rw [he_eq, hc_eq]
-        have hsplit : idx_k = Ld.memIdx g pk * 1 +
-            ∑ p : Fin N, if k + 1 ≤ p.val then
-              Ld.memIdx g p * ∏ q ∈ Finset.univ.filter (fun q : Fin N => k ≤ q.val ∧ q < p), Ld.memExt q
-            else 0 := by
-          simp only [idx_k]
-          rw [← Finset.add_sum_erase _ _ (Finset.mem_univ pk)]
-          congr 1
-          · have hempty : Finset.univ.filter (fun q : Fin N => k ≤ q.val ∧ q < pk) = ∅ := by
-              ext q; simp only [Finset.mem_filter, Finset.mem_univ, true_and, Finset.notMem_empty,
-                iff_false, pk, Fin.lt_def]; omega
-            simp [pk, hempty]
-          · rw [← Finset.add_sum_erase (f := fun p : Fin N => if k + 1 ≤ p.val then
-                Ld.memIdx g p * ∏ q ∈ Finset.univ.filter (fun q : Fin N => k ≤ q.val ∧ q < p), Ld.memExt q
-              else 0) _ (Finset.mem_univ pk)]
-            simp only [pk, show ¬ k + 1 ≤ k by omega, ↓reduceIte, Nat.zero_add]
-            refine Finset.sum_congr rfl fun p hp => ?_
-            have hne : p ≠ pk := Finset.ne_of_mem_erase hp
-            have hneVal : p.val ≠ k := fun h => hne (Fin.ext h)
-            by_cases hge : k ≤ p.val
-            · have hge1 : k + 1 ≤ p.val := by omega
-              simp [hge, hge1]
-            · have hnge1 : ¬ k + 1 ≤ p.val := by omega
-              simp [hge, hnge1]
-        have hmul : idx_rest * Ld.memExt pk =
-            ∑ p : Fin N, if k + 1 ≤ p.val then
-              Ld.memIdx g p * ∏ q ∈ Finset.univ.filter (fun q : Fin N => k ≤ q.val ∧ q < p), Ld.memExt q
-            else 0 := by
-          simp only [idx_rest, Finset.sum_mul]
-          refine Finset.sum_congr rfl fun p _ => ?_
-          by_cases hge : k + 1 ≤ p.val
-          · simp only [hge, ↓reduceIte, Nat.mul_assoc]
-            congr 1
-            have hmem : pk ∈ Finset.univ.filter (fun q : Fin N => k ≤ q.val ∧ q < p) := by
-              simp only [Finset.mem_filter, Finset.mem_univ, true_and, pk, Fin.lt_def]
-              omega
-            have herase : (Finset.univ.filter (fun q : Fin N => k ≤ q.val ∧ q < p)).erase pk =
-                Finset.univ.filter (fun q : Fin N => k + 1 ≤ q.val ∧ q < p) := by
-              ext q
-              simp only [Finset.mem_erase, Finset.mem_filter, Finset.mem_univ, true_and, pk,
-                Fin.lt_def]
-              have : (⟨k, hklt⟩ : Fin N).val = k := rfl
-              omega
-            rw [← Finset.mul_prod_erase _ _ hmem, herase, Nat.mul_comm]
-          · simp [hge]
-        rw [hsplit, ← hmul, Nat.mul_one, Nat.add_comm]
-      have hflat : ∀ (xs : List (ℕ × ℕ)) (i : ℕ) (hi : i < xs.length) (j : ℕ) (hj : j < e)
-          (f : ℕ × ℕ → ℕ → ℕ × ℕ),
-          ∃ hlt'' : i * e + j < (xs.flatMap fun p => (List.range e).map (f p)).length,
-            (xs.flatMap fun p => (List.range e).map (f p))[i * e + j]'hlt'' = f (xs[i]'hi) j := by
-        intro xs
-        induction xs with
-        | nil => intro i hi; simp at hi
-        | cons x xs ihx =>
-          intro i hi j hj f
-          cases i with
-          | zero =>
-            simp only [Nat.zero_mul, Nat.zero_add, List.flatMap_cons]
-            refine ⟨by simp; omega, ?_⟩
-            rw [List.getElem_append_left (by simp; omega)]
-            simp
-          | succ i =>
-            simp only [List.flatMap_cons]
-            obtain ⟨hlt_t, hget_t⟩ := ihx i (by simpa using hi) j hj f
-            have hidx_s : (i + 1) * e + j = e + (i * e + j) := by rw [Nat.succ_mul]; omega
-            refine ⟨by simp only [List.length_append, List.length_map, List.length_range]; omega, ?_⟩
-            have hge : e ≤ (i + 1) * e + j := by omega
-            rw [List.getElem_append_right (by simp; omega)]
-            simp only [List.length_map, List.length_range]
-            have hsub : (i + 1) * e + j - e = i * e + j := by omega
-            simpa [hsub] using hget_t
-      obtain ⟨hlt'', hget''⟩ := hflat (rawOffsetPairs rest) idx_rest hlt_rest c hc_lt
-        (fun p ci => (p.1 + ci * Ls.stride (Ld.perm pk), p.2 + ci * Ld.stride (Ld.perm pk)))
-      have hstep_len : (rawOffsetPairs ((rawAxisTriples Ls Ld).drop k)).length =
-          ((rawOffsetPairs rest).flatMap fun p =>
-            (List.range e).map fun ci =>
-              (p.1 + ci * Ls.stride (Ld.perm pk), p.2 + ci * Ld.stride (Ld.perm pk))).length := by
-        rw [hdrop, rawOffsetPairs]
-      refine ⟨by rw [hstep_len, hidx_eq]; exact hlt'', ?_⟩
-      have hget_final : (rawOffsetPairs ((rawAxisTriples Ls Ld).drop k))[idx_k]'(by
-          rw [hstep_len, hidx_eq]; exact hlt'') =
-          (((rawOffsetPairs rest)[idx_rest]'hlt_rest).1 + c * Ls.stride (Ld.perm pk),
-           ((rawOffsetPairs rest)[idx_rest]'hlt_rest).2 + c * Ld.stride (Ld.perm pk)) := by
-        simp only [hdrop, rawOffsetPairs, hidx_eq]
-        exact hget''
-      rw [hget_final, hget_rest]
-      have hsplitSum : ∀ (f : Fin N → ℕ),
-          (∑ p : Fin N, if k + 1 ≤ p.val then f p else 0) + f pk =
-          ∑ p : Fin N, if k ≤ p.val then f p else 0 := by
-        intro f
-        symm
-        rw [← Finset.add_sum_erase _ _ (Finset.mem_univ pk), Nat.add_comm]
-        congr 1
-        · rw [← Finset.add_sum_erase (f := fun p : Fin N => if k + 1 ≤ p.val then f p else 0)
-            _ (Finset.mem_univ pk)]
-          simp only [pk, show ¬ k + 1 ≤ k by omega, ↓reduceIte, Nat.zero_add]
-          refine Finset.sum_congr rfl fun p hp => ?_
-          have hne : p.val ≠ k := fun h => Finset.ne_of_mem_erase hp (Fin.ext h)
-          by_cases hge : k ≤ p.val <;> simp [hge, show k + 1 ≤ p.val ↔ k ≤ p.val by omega]
-        · simp [pk]
-      ext <;> dsimp
-      · exact hsplitSum (fun p => (g (Ld.perm p) - Ls.lo (Ld.perm p)) * Ls.stride (Ld.perm p))
-      · simpa [c, hbox.1 (Ld.perm pk)] using
-          hsplitSum (fun p => (g (Ld.perm p) - Ld.lo (Ld.perm p)) * Ld.stride (Ld.perm p))
-  obtain ⟨hlt0, hget0⟩ := hgen 0 (Nat.zero_le N)
-  have hidx0 : (∑ p : Fin N, if 0 ≤ p.val then
-      Ld.memIdx g p * ∏ q ∈ Finset.univ.filter (fun q : Fin N => 0 ≤ q.val ∧ q < p), Ld.memExt q
-    else 0) = Ld.off g := by
-    rw [Layout.off_eq_finColMajor_mem, finColMajor]
-    refine Finset.sum_congr rfl fun p _ => ?_
-    simp only [Nat.zero_le, true_and, ↓reduceIte]
-  have hsoff0 : (∑ p : Fin N, if 0 ≤ p.val then
-      (g (Ld.perm p) - Ls.lo (Ld.perm p)) * Ls.stride (Ld.perm p) else 0) = Ls.off g := by
+  have hmap : (rawAxisTriples Ls Ld).map (·.1) = List.ofFn Ld.memExt := by
+    unfold Layout.memExt; simp [rawAxisTriples, Function.comp_def, hbox.ext_eq]
+  have hb : List.Forall₂ (· < ·) (List.ofFn (Ld.memIdx g)) ((rawAxisTriples Ls Ld).map (·.1)) := by
+    rw [hmap, forall₂_ofFn]
+    intro p; have := hgD (Ld.perm p); simp only [Layout.memIdx, Layout.memExt, Layout.ext]; omega
+  obtain ⟨hlt, hget⟩ := rawOffsetPairs_getElem (rawAxisTriples Ls Ld) (List.ofFn (Ld.memIdx g)) hb
+  have hidx : colMajorOffset ((rawAxisTriples Ls Ld).map (·.1)) (List.ofFn (Ld.memIdx g)) =
+      Ld.off g := by
+    rw [hmap, ← finColOff_eq_colMajorOffset, finColOff_eq_finColMajor, ← Layout.off_eq_finColMajor_mem]
+  have hzip (L : Layout N) (f : ℕ × ℕ × ℕ → ℕ)
+      (hf : ∀ p, f (Ls.ext (Ld.perm p), Ls.stride (Ld.perm p), Ld.stride (Ld.perm p)) =
+        L.stride (Ld.perm p)) (hlo : ∀ a, Ld.lo a = L.lo a) :
+      (List.zipWith (fun c t => c * f t) (List.ofFn (Ld.memIdx g)) (rawAxisTriples Ls Ld)).sum =
+        L.off g := by
+    rw [rawAxisTriples, sum_zipWith_ofFn]
     unfold Layout.off
-    rw [← Equiv.sum_comp Ld.perm (fun a => (g a - Ls.lo a) * Ls.stride a)]
-    refine Finset.sum_congr rfl fun p _ => by simp
-  have hdoff0 : (∑ p : Fin N, if 0 ≤ p.val then
-      (g (Ld.perm p) - Ld.lo (Ld.perm p)) * Ld.stride (Ld.perm p) else 0) = Ld.off g := by
-    unfold Layout.off
-    rw [← Equiv.sum_comp Ld.perm (fun a => (g a - Ld.lo a) * Ld.stride a)]
-    refine Finset.sum_congr rfl fun p _ => by simp
-  simpa only [List.drop_zero, hidx0, hsoff0, hdoff0] using hget0
+    rw [← Equiv.sum_comp Ld.perm (fun a => (g a - L.lo a) * L.stride a)]
+    exact Finset.sum_congr rfl fun p _ => by simp [Layout.memIdx, hf, hlo]
+  refine ⟨hidx ▸ hlt, ?_⟩
+  have hget' : (rawOffsetPairs (rawAxisTriples Ls Ld))[Ld.off g]'(hidx ▸ hlt) =
+      ((List.zipWith (fun c t => c * t.2.1) (List.ofFn (Ld.memIdx g)) (rawAxisTriples Ls Ld)).sum,
+       (List.zipWith (fun c t => c * t.2.2) (List.ofFn (Ld.memIdx g)) (rawAxisTriples Ls Ld)).sum) := by
+    simpa [hidx] using hget
+  simpa [hzip Ls (·.2.1) (fun _ => rfl) (fun a => (hbox.1 a).symm),
+    hzip Ld (·.2.2) (fun _ => rfl) (fun _ => rfl)] using hget'
 
 theorem fuseStep_ext_gt_one {acc : List FusedAxis} {ext ss ds : ℕ}
     (hacc : ∀ a ∈ acc, 1 < a.ext) :
     ∀ a ∈ fuseStep acc ext ss ds, 1 < a.ext := by
-  unfold fuseStep
-  by_cases hle : ext ≤ 1
-  · simp only [hle, ↓reduceIte]; exact hacc
-  · simp only [hle, ↓reduceIte]
-    have hext : 1 < ext := by omega
-    cases hrev : acc.reverse with
-    | nil =>
-      intro a ha
-      simp only [List.mem_singleton] at ha
-      subst ha; exact hext
-    | cons last revInit =>
-      have haccEq := reverse_cons_eq hrev
-      have hlast : 1 < last.ext := hacc last (by rw [haccEq]; simp)
-      by_cases hm : ss = last.srcStride * last.ext ∧ ds = last.dstStride * last.ext
-      · simp only [hm.1, hm.2, and_self, ↓reduceIte]
-        intro a ha
-        simp only [List.mem_append, List.mem_singleton] at ha
-        rcases ha with ha | rfl
-        · exact hacc a (by rw [haccEq]; exact List.mem_append_left _ ha)
-        · dsimp; exact Nat.lt_of_lt_of_le hlast (Nat.le_mul_of_pos_right _ (by omega))
-      · simp only [hm, ↓reduceIte]
-        intro a ha
-        simp only [List.mem_append, List.mem_singleton] at ha
-        rcases ha with ha | rfl
-        · exact hacc a ha
-        · exact hext
+  rcases fuseStep_eq acc ext ss ds with
+    ⟨_, h⟩ | ⟨hext, _, h⟩ | ⟨p, last, hext, haccEq, _, _, h⟩ | ⟨_, _, hext, _, _, h⟩ <;> rw [h]
+  · exact hacc
+  · intro a ha; obtain rfl := List.mem_singleton.mp ha; exact hext
+  · intro a ha; rcases List.mem_append.mp ha with ha | ha
+    · exact hacc a (haccEq ▸ List.mem_append_left _ ha)
+    · obtain rfl := List.mem_singleton.mp ha
+      exact lt_of_lt_of_le (hacc last (by simp [haccEq])) (Nat.le_mul_of_pos_right _ (by omega))
+  · intro a ha; rcases List.mem_append.mp ha with ha | ha
+    · exact hacc a ha
+    · obtain rfl := List.mem_singleton.mp ha; exact hext
 
 theorem fuseStep_prod (acc : List FusedAxis) {ext ss ds : ℕ} (hext : 0 < ext) :
     ((fuseStep acc ext ss ds).map (·.ext)).prod = (acc.map (·.ext)).prod * ext := by
-  unfold fuseStep
-  by_cases hle : ext ≤ 1
-  · have h1 : ext = 1 := by omega
-    subst h1; simp
-  · simp only [hle, ↓reduceIte]
-    cases hrev : acc.reverse with
-    | nil =>
-      have hacc : acc = [] := List.reverse_eq_nil_iff.mp hrev
-      subst hacc; simp
-    | cons last revInit =>
-      have hacc := reverse_cons_eq hrev
-      by_cases hm : ss = last.srcStride * last.ext ∧ ds = last.dstStride * last.ext
-      · simp only [hm.1, hm.2, and_self, ↓reduceIte]
-        rw [hacc]; simp [List.map_append, List.prod_append, Nat.mul_assoc]
-      · simp only [hm, ↓reduceIte]
-        simp [List.map_append, List.prod_append]
+  rcases fuseStep_eq acc ext ss ds with
+    ⟨hle, h⟩ | ⟨_, hacc, h⟩ | ⟨_, _, _, hacc, _, _, h⟩ | ⟨_, _, _, _, _, h⟩ <;> rw [h]
+  · obtain rfl : ext = 1 := by omega
+    simp
+  · simp [hacc]
+  · simp [hacc, List.map_append, List.prod_append, Nat.mul_assoc]
+  · simp [List.map_append, List.prod_append]
 
 theorem fuseStep_length_le (acc : List FusedAxis) (ext ss ds : ℕ) :
     (fuseStep acc ext ss ds).length ≤ acc.length + 1 := by
-  unfold fuseStep
-  by_cases hle : ext ≤ 1
-  · simp only [hle, ↓reduceIte]; omega
-  · simp only [hle, ↓reduceIte]
-    cases hrev : acc.reverse with
-    | nil => simp
-    | cons last revInit =>
-      have hlen : revInit.length + 1 = acc.length := by
-        have := congrArg List.length hrev
-        simpa using this.symm
-      by_cases hm : ss = last.srcStride * last.ext ∧ ds = last.dstStride * last.ext
-      · simp only [hm.1, hm.2, and_self, ↓reduceIte, List.length_append, List.length_reverse,
-          List.length_singleton]
-        omega
-      · simp only [hm, ↓reduceIte, List.length_append, List.length_singleton]
-        omega
+  rcases fuseStep_eq acc ext ss ds with
+    ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, hacc, _, _, h⟩ | ⟨_, _, _, _, _, h⟩ <;> rw [h]
+  · omega
+  · simp
+  · simp [hacc]
+  · simp
 
 theorem fuseStep_preserves_head_strides {acc : List FusedAxis} (hne : acc ≠ [])
     (ext ss ds : ℕ) :
     ∃ hne' : fuseStep acc ext ss ds ≠ [],
       ((fuseStep acc ext ss ds).head hne').srcStride = (acc.head hne).srcStride ∧
       ((fuseStep acc ext ss ds).head hne').dstStride = (acc.head hne).dstStride := by
-  unfold fuseStep
-  by_cases hle : ext ≤ 1
-  · simp only [hle, ↓reduceIte]; exact ⟨hne, trivial, trivial⟩
-  · simp only [hle, ↓reduceIte]
-    cases hrev : acc.reverse with
-    | nil => exact absurd (List.reverse_eq_nil_iff.mp hrev) hne
-    | cons last revInit =>
-      have hacc := reverse_cons_eq hrev
-      by_cases hm : ss = last.srcStride * last.ext ∧ ds = last.dstStride * last.ext
-      · simp only [hm.1, hm.2, and_self, ↓reduceIte]
-        have hheadEq : ∀ (p : List FusedAxis), acc = p ++ [last] →
-            ∃ hne' : p ++ [{ last with ext := last.ext * ext }] ≠ [],
-              ((p ++ [{ last with ext := last.ext * ext }]).head hne').srcStride =
-                (acc.head hne).srcStride ∧
-              ((p ++ [{ last with ext := last.ext * ext }]).head hne').dstStride =
-                (acc.head hne).dstStride := by
-          intro p hp
-          cases p with
-          | nil =>
-            subst hp; exact ⟨by simp, rfl, rfl⟩
-          | cons hd tl =>
-            subst hp; exact ⟨by simp, rfl, rfl⟩
-        exact hheadEq revInit.reverse hacc
-      · simp only [hm, ↓reduceIte]
-        refine ⟨by simp, ?_, ?_⟩
-        · cases acc with
-          | nil => exact absurd rfl hne
-          | cons hd tl => simp
-        · cases acc with
-          | nil => exact absurd rfl hne
-          | cons hd tl => simp
+  rcases fuseStep_eq acc ext ss ds with
+    ⟨_, h⟩ | ⟨_, hacc, _⟩ | ⟨p, last, _, hacc, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
+  · rw [h]; exact ⟨hne, rfl, rfl⟩
+  · exact absurd hacc hne
+  · rw [h]; cases p <;> subst hacc <;> exact ⟨by simp, rfl, rfl⟩
+  · rw [h]; cases acc with
+    | nil => exact absurd rfl hne
+    | cons _ _ => exact ⟨by simp, rfl, rfl⟩
 
 theorem fuseStep_preserves_srcStride_mem {acc : List FusedAxis} {s : ℕ}
     (hmem : ∃ a ∈ acc, a.srcStride = s) (ext ss ds : ℕ) :
     ∃ a ∈ fuseStep acc ext ss ds, a.srcStride = s := by
   rcases hmem with ⟨a, ha, hs⟩
-  unfold fuseStep
-  by_cases hle : ext ≤ 1
-  · simp only [hle, ↓reduceIte]; exact ⟨a, ha, hs⟩
-  · simp only [hle, ↓reduceIte]
-    cases hrev : acc.reverse with
-    | nil =>
-      rw [List.reverse_eq_nil_iff.mp hrev] at ha; cases ha
-    | cons last revInit =>
-      have hacc := reverse_cons_eq hrev
-      by_cases hm : ss = last.srcStride * last.ext ∧ ds = last.dstStride * last.ext
-      · simp only [hm.1, hm.2, and_self, ↓reduceIte]
-        rw [hacc] at ha
-        simp only [List.mem_append, List.mem_singleton] at ha
-        rcases ha with ha | rfl
-        · exact ⟨a, List.mem_append_left _ ha, hs⟩
-        · exact ⟨{ a with ext := a.ext * ext }, by simp, hs⟩
-      · simp only [hm, ↓reduceIte]
-        exact ⟨a, List.mem_append_left _ ha, hs⟩
+  rcases fuseStep_eq acc ext ss ds with
+    ⟨_, h⟩ | ⟨_, hacc, _⟩ | ⟨p, last, _, hacc, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
+  · rw [h]; exact ⟨a, ha, hs⟩
+  · simp [hacc] at ha
+  · rw [h]
+    rcases List.mem_append.mp (hacc ▸ ha) with ha' | ha'
+    · exact ⟨a, List.mem_append_left _ ha', hs⟩
+    · obtain rfl := List.mem_singleton.mp ha'
+      exact ⟨{ a with ext := a.ext * ext }, by simp, hs⟩
+  · rw [h]; exact ⟨a, List.mem_append_left _ ha, hs⟩
 
 theorem fuseStep_inserts_srcStride_one {acc : List FusedAxis}
     (hgt : ∀ a ∈ acc, 1 < a.ext) (hpos : ∀ a ∈ acc, 0 < a.srcStride)
     {ext ds : ℕ} (hext : 1 < ext) :
     ∃ a ∈ fuseStep acc ext 1 ds, a.srcStride = 1 := by
-  unfold fuseStep
-  have hnotle : ¬ ext ≤ 1 := by omega
-  simp only [hnotle, ↓reduceIte]
-  cases hrev : acc.reverse with
-  | nil => exact ⟨⟨ext, 1, ds⟩, by simp, rfl⟩
-  | cons last revInit =>
-    have hacc := reverse_cons_eq hrev
-    have hlastExt : 1 < last.ext := hgt last (by rw [hacc]; simp)
-    have hlastPos : 0 < last.srcStride := hpos last (by rw [hacc]; simp)
-    have hneq : (1 : ℕ) ≠ last.srcStride * last.ext := by
-      have : 2 ≤ last.srcStride * last.ext :=
-        Nat.le_trans (by omega) (Nat.mul_le_mul hlastPos hlastExt)
-      omega
-    simp only [hneq, false_and, ↓reduceIte]
-    exact ⟨⟨ext, 1, ds⟩, by simp, rfl⟩
+  rcases fuseStep_eq acc ext 1 ds with
+    ⟨hle, _⟩ | ⟨_, _, h⟩ | ⟨_, last, _, hacc, h1, _, _⟩ | ⟨_, _, _, _, _, h⟩
+  · omega
+  · exact ⟨⟨ext, 1, ds⟩, by simp [h], rfl⟩
+  · have := Nat.mul_le_mul (hpos last (by simp [hacc])) (hgt last (by simp [hacc])); omega
+  · exact ⟨⟨ext, 1, ds⟩, by simp [h], rfl⟩
 
 private lemma fuseStep_srcStride_pos {acc : List FusedAxis} {ext ss ds : ℕ}
     (hacc : ∀ a ∈ acc, 0 < a.srcStride) (hss : 0 < ss) :
     ∀ a ∈ fuseStep acc ext ss ds, 0 < a.srcStride := by
-  unfold fuseStep
-  by_cases hle : ext ≤ 1
-  · simp only [hle, ↓reduceIte]; exact hacc
-  · simp only [hle, ↓reduceIte]
-    cases hrev : acc.reverse with
-    | nil => intro a ha; simp only [List.mem_singleton] at ha; subst ha; exact hss
-    | cons last revInit =>
-      have haccEq := reverse_cons_eq hrev
-      by_cases hm : ss = last.srcStride * last.ext ∧ ds = last.dstStride * last.ext
-      · simp only [hm.1, hm.2, and_self, ↓reduceIte]
-        intro a ha; simp only [List.mem_append, List.mem_singleton] at ha
-        rcases ha with ha | rfl
-        · exact hacc a (by rw [haccEq]; exact List.mem_append_left _ ha)
-        · exact hacc last (by rw [haccEq]; simp)
-      · simp only [hm, ↓reduceIte]
-        intro a ha; simp only [List.mem_append, List.mem_singleton] at ha
-        rcases ha with ha | rfl
-        · exact hacc a ha
-        · exact hss
+  rcases fuseStep_eq acc ext ss ds with
+    ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, last, _, haccEq, _, _, h⟩ | ⟨_, _, _, _, _, h⟩ <;> rw [h]
+  · exact hacc
+  · intro a ha; obtain rfl := List.mem_singleton.mp ha; exact hss
+  · intro a ha; rcases List.mem_append.mp ha with ha | ha
+    · exact hacc a (haccEq ▸ List.mem_append_left _ ha)
+    · obtain rfl := List.mem_singleton.mp ha; exact hacc last (by simp [haccEq])
+  · intro a ha; rcases List.mem_append.mp ha with ha | ha
+    · exact hacc a ha
+    · obtain rfl := List.mem_singleton.mp ha; exact hss
 
 private lemma fuseStep_foldl_empty (xs : List (ℕ × ℕ × ℕ)) (hxs : ∀ t ∈ xs, t.1 ≤ 1) :
     xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) [] = [] := by
@@ -1301,61 +985,65 @@ theorem fuseAxes_srcStride_pos {N : ℕ} (Ls Ld : Layout N) (hpos : 0 < Ls.local
   exact fuseStep_foldl_srcStride_pos _ [] (by simp) (by
     intro t ht; simp only [rawAxisTriples, List.mem_ofFn] at ht; rcases ht with ⟨p, rfl⟩; exact hstridePos _)
 
+private lemma first_nonunit_axis {N : ℕ} (L Ls Ld : Layout N) (hext : ∀ a, 0 < L.ext a)
+    (hne : fuseAxes Ls Ld ≠ []) (hL : ∀ a, Ls.ext a = L.ext a) :
+    ∃ p0 : Fin N, 1 < L.ext (L.perm p0) ∧ (∀ q < p0, L.ext (L.perm q) = 1) ∧
+      L.stride (L.perm p0) = 1 := by
+  have hex : ∃ p : Fin N, 1 < L.ext (L.perm p) := by
+    by_contra hall; push Not at hall
+    exact hne (fuseStep_foldl_empty (rawAxisTriples Ls Ld) fun t ht => by
+      obtain ⟨p, rfl⟩ := List.mem_ofFn.mp ht
+      simpa [hL] using hall (L.perm.symm (Ld.perm p)))
+  let p0 : Fin N := Fin.find (p := fun p : Fin N => 1 < L.ext (L.perm p)) hex
+  have hmin : ∀ q < p0, L.ext (L.perm q) = 1 := fun q hq => by
+    have := Fin.find_min hex hq; have := hext (L.perm q); omega
+  refine ⟨p0, Fin.find_spec hex, hmin, ?_⟩
+  rw [Layout.stride_perm]
+  exact Finset.prod_eq_one fun q hq => hmin q (Finset.mem_filter.mp hq).2
+
+private lemma fuseAxes_split_at {N : ℕ} (Ls Ld : Layout N) (p : Fin N) :
+    fuseAxes Ls Ld = ((rawAxisTriples Ls Ld).drop (p.val + 1)).foldl
+      (fun acc t => fuseStep acc t.1 t.2.1 t.2.2)
+      (fuseStep (((rawAxisTriples Ls Ld).take p.val).foldl
+        (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) [])
+        (Ls.ext (Ld.perm p)) (Ls.stride (Ld.perm p)) (Ld.stride (Ld.perm p))) := by
+  unfold fuseAxes
+  conv_lhs => rw [← List.take_append_drop p.val (rawAxisTriples Ls Ld), List.foldl_append]
+  rw [List.drop_eq_getElem_cons (by simp [rawAxisTriples]), List.foldl_cons]
+  simp [rawAxisTriples]
+
 /-- If the fused plan is non-empty, its leading axis (`index 0`) has
 `dstStride = 1`. -/
 theorem fuseAxes_head_dstStride_one {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld)
     (hpos : 0 < Ls.localLen) (hne : fuseAxes Ls Ld ≠ []) :
     ((fuseAxes Ls Ld).head hne).dstStride = 1 := by
-  have hext : ∀ a : Fin N, 0 < Ls.ext a := Layout.ext_pos Ls hpos
-  have hFoldHead : ∀ (xs : List (ℕ × ℕ × ℕ)) (acc : List FusedAxis) (h0 : acc ≠ []),
-      ∃ hne' : xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) acc ≠ [],
-        ((xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) acc).head hne').dstStride =
-          (acc.head h0).dstStride := by
-    intro xs
-    induction xs with
-    | nil => intro acc h0; exact ⟨h0, rfl⟩
-    | cons t xs ih =>
-      intro acc h0
-      obtain ⟨h1, -, hd1⟩ := fuseStep_preserves_head_strides h0 t.1 t.2.1 t.2.2
-      obtain ⟨h2, hd2⟩ := ih _ h1
-      exact ⟨h2, hd2.trans hd1⟩
-  have hexists : ∃ p : Fin N, 1 < Ls.ext (Ld.perm p) := by
-    by_contra hall
-    push Not at hall
-    exact hne (fuseStep_foldl_empty (rawAxisTriples Ls Ld) fun t ht => by
-      simp only [rawAxisTriples, List.mem_ofFn] at ht; rcases ht with ⟨p, rfl⟩; exact hall p)
-  let p0 : Fin N := Fin.find (p := fun p : Fin N => 1 < Ls.ext (Ld.perm p)) hexists
-  have hp0_gt : 1 < Ls.ext (Ld.perm p0) := Fin.find_spec hexists
-  have hp0_min : ∀ q : Fin N, q < p0 → Ls.ext (Ld.perm q) = 1 := fun q hq => by
-    have := Fin.find_min hexists hq; have := hext (Ld.perm q); omega
-  have hdStride1 : Ld.stride (Ld.perm p0) = 1 := by
-    rw [Layout.stride_perm]
-    refine Finset.prod_eq_one fun q hq => ?_
-    simp only [Finset.mem_filter, Finset.mem_univ, true_and] at hq
-    rw [Layout.memExt, ← hbox.ext_eq]; exact hp0_min q hq
+  have hextD : ∀ a, 0 < Ld.ext a := fun a => hbox.ext_eq a ▸ Layout.ext_pos Ls hpos a
+  obtain ⟨p0, hp0_gt, hp0_min, hd1⟩ := first_nonunit_axis Ld Ls Ld hextD hne hbox.ext_eq
   have hlen : (rawAxisTriples Ls Ld).length = N := by simp [rawAxisTriples]
-  have hsplit := (List.take_append_drop p0.val (rawAxisTriples Ls Ld)).symm
-  have hdrop : (rawAxisTriples Ls Ld).drop p0.val =
-      (Ls.ext (Ld.perm p0), Ls.stride (Ld.perm p0), Ld.stride (Ld.perm p0)) ::
-        (rawAxisTriples Ls Ld).drop (p0.val + 1) := by
-    rw [List.drop_eq_getElem_cons (by omega)]; congr 1; simp [rawAxisTriples]
-  have htakeEmpty : ((rawAxisTriples Ls Ld).take p0.val).foldl
+  have htake : ((rawAxisTriples Ls Ld).take p0.val).foldl
       (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) [] = [] :=
     fuseStep_foldl_empty _ fun t ht => by
       obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp ht
       rw [List.length_take] at hi; rw [List.getElem_take]
-      simp only [rawAxisTriples, List.getElem_ofFn]
-      have h1 := hp0_min ⟨i, by omega⟩ (show i < p0.val by omega); omega
-  have hEq : fuseAxes Ls Ld =
-      ((rawAxisTriples Ls Ld).drop (p0.val + 1)).foldl
-        (fun acc t => fuseStep acc t.1 t.2.1 t.2.2)
-        [⟨Ls.ext (Ld.perm p0), Ls.stride (Ld.perm p0), 1⟩] := by
-    unfold fuseAxes
-    conv_lhs => rw [hsplit, List.foldl_append, htakeEmpty, hdrop, List.foldl_cons]
-    simp only [fuseStep, show ¬ Ls.ext (Ld.perm p0) ≤ 1 by omega, ↓reduceIte,
-      List.reverse_nil, hdStride1]
-  obtain ⟨hne', hhead⟩ := hFoldHead ((rawAxisTriples Ls Ld).drop (p0.val + 1))
-    [⟨Ls.ext (Ld.perm p0), Ls.stride (Ld.perm p0), 1⟩] (by simp)
+      have hiN : i < N := lt_of_lt_of_le (lt_of_lt_of_le hi (min_le_left _ _)) (le_of_lt p0.isLt)
+      have hip : (⟨i, hiN⟩ : Fin N) < p0 := Fin.lt_def.mpr (lt_of_lt_of_le hi (min_le_left _ _))
+      simpa [rawAxisTriples, hbox.ext_eq] using le_of_eq (hp0_min ⟨i, hiN⟩ hip)
+  have hEq : fuseAxes Ls Ld = ((rawAxisTriples Ls Ld).drop (p0.val + 1)).foldl
+      (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) [⟨Ls.ext (Ld.perm p0), Ls.stride (Ld.perm p0), 1⟩] := by
+    rw [fuseAxes_split_at Ls Ld p0, htake]
+    simp [fuseStep, show ¬ Ls.ext (Ld.perm p0) ≤ 1 by rw [hbox.ext_eq]; omega, hd1]
+  have hFold : ∀ (xs : List (ℕ × ℕ × ℕ)) (acc : List FusedAxis) (h0 : acc ≠ []),
+      ∃ hne' : xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) acc ≠ [],
+        ((xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) acc).head hne').dstStride =
+          (acc.head h0).dstStride := by
+    intro xs; induction xs with
+    | nil => intro acc h0; exact ⟨h0, rfl⟩
+    | cons t xs ih =>
+      intro acc h0
+      obtain ⟨h1, -, hd⟩ := fuseStep_preserves_head_strides h0 t.1 t.2.1 t.2.2
+      obtain ⟨h2, hd'⟩ := ih _ h1
+      exact ⟨h2, hd'.trans hd⟩
+  obtain ⟨_, hhead⟩ := hFold ((rawAxisTriples Ls Ld).drop (p0.val + 1)) _ (List.cons_ne_nil _ _)
   simpa [hEq] using hhead
 
 /-- Whenever the fused plan is non-empty, some fused axis has `srcStride = 1`.
@@ -1364,47 +1052,24 @@ This formally justifies `LocalTransposePlan`'s `unreachable!` on
 theorem fuseAxes_exists_srcStride_one {N : ℕ} (Ls Ld : Layout N)
     (hpos : 0 < Ls.localLen) (hne : fuseAxes Ls Ld ≠ []) :
     ∃ a ∈ fuseAxes Ls Ld, a.srcStride = 1 := by
-  have hext : ∀ a : Fin N, 0 < Ls.ext a := Layout.ext_pos Ls hpos
-  have hstridePos : ∀ a : Fin N, 0 < Ls.stride a := fun a =>
-    Nat.pos_of_ne_zero (Finset.prod_ne_zero_iff.mpr fun q _ => Nat.ne_of_gt (hext (Ls.perm q)))
-  have hexists : ∃ p : Fin N, 1 < Ls.ext (Ls.perm p) := by
-    by_contra hall
-    push Not at hall
-    exact hne (fuseStep_foldl_empty (rawAxisTriples Ls Ld) fun t ht => by
-      simp only [rawAxisTriples, List.mem_ofFn] at ht; rcases ht with ⟨p, rfl⟩
-      simpa using hall (Ls.perm.symm (Ld.perm p)))
-  let q0 : Fin N := Fin.find (p := fun p : Fin N => 1 < Ls.ext (Ls.perm p)) hexists
-  have hq0_gt : 1 < Ls.ext (Ls.perm q0) := Fin.find_spec hexists
-  have hq0_min : ∀ r : Fin N, r < q0 → Ls.ext (Ls.perm r) = 1 := fun r hr => by
-    have := Fin.find_min hexists hr; have := hext (Ls.perm r); omega
-  have hsStride1 : Ls.stride (Ls.perm q0) = 1 := by
-    rw [Layout.stride_perm]
-    refine Finset.prod_eq_one fun r hr => ?_
-    simp only [Finset.mem_filter, Finset.mem_univ, true_and] at hr
-    exact hq0_min r hr
-  let pTarget : Fin N := Ld.perm.symm (Ls.perm q0)
-  have hpTarget_eq : Ld.perm pTarget = Ls.perm q0 := Equiv.apply_symm_apply _ _
-  have hsplit := (List.take_append_drop pTarget.val (rawAxisTriples Ls Ld)).symm
-  have hlen : (rawAxisTriples Ls Ld).length = N := by simp [rawAxisTriples]
-  have hdrop : (rawAxisTriples Ls Ld).drop pTarget.val =
-      (Ls.ext (Ls.perm q0), 1, Ld.stride (Ls.perm q0)) ::
-        (rawAxisTriples Ls Ld).drop (pTarget.val + 1) := by
-    rw [List.drop_eq_getElem_cons (by omega)]; congr 1
-    simp [rawAxisTriples, hpTarget_eq, hsStride1]
-  have hFoldPres : ∀ (xs : List (ℕ × ℕ × ℕ)) (acc : List FusedAxis),
+  have hext : ∀ a, 0 < Ls.ext a := Layout.ext_pos Ls hpos
+  have hsPos : ∀ a, 0 < Ls.stride a := fun a =>
+    Nat.pos_of_ne_zero (Finset.prod_ne_zero_iff.mpr fun q _ => (hext (Ls.perm q)).ne')
+  obtain ⟨q0, hq0_gt, -, hs1⟩ := first_nonunit_axis Ls Ls Ld hext hne (fun _ => rfl)
+  let pT : Fin N := Ld.perm.symm (Ls.perm q0)
+  have hpT : Ld.perm pT = Ls.perm q0 := Equiv.apply_symm_apply _ _
+  have hFold : ∀ (xs : List (ℕ × ℕ × ℕ)) (acc : List FusedAxis),
       (∃ a ∈ acc, a.srcStride = 1) →
       ∃ a ∈ xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) acc, a.srcStride = 1 := by
     intro xs; induction xs with
-    | nil => intro acc h; exact h
-    | cons t xs ih => intro acc h; exact ih _ (fuseStep_preserves_srcStride_mem h _ _ _)
-  unfold fuseAxes
-  rw [hsplit, List.foldl_append, hdrop, List.foldl_cons]
-  have hgtB := fuseStep_foldl_ext_gt_one ((rawAxisTriples Ls Ld).take pTarget.val) [] (by simp)
-  have hposB := fuseStep_foldl_srcStride_pos ((rawAxisTriples Ls Ld).take pTarget.val) [] (by simp)
-    (fun t ht => by
-      have hm := List.mem_of_mem_take ht
-      simp only [rawAxisTriples, List.mem_ofFn] at hm; rcases hm with ⟨p, rfl⟩; exact hstridePos _)
-  exact hFoldPres _ _ (fuseStep_inserts_srcStride_one hgtB hposB hq0_gt)
+    | nil => intro _ h; exact h
+    | cons _ xs ih => intro _ h; exact ih _ (fuseStep_preserves_srcStride_mem h _ _ _)
+  rw [fuseAxes_split_at Ls Ld pT, hpT, hs1]
+  exact hFold _ _ (fuseStep_inserts_srcStride_one
+    (fuseStep_foldl_ext_gt_one _ [] (by simp))
+    (fuseStep_foldl_srcStride_pos _ [] (by simp) fun t ht => by
+      obtain ⟨p, rfl⟩ := List.mem_ofFn.mp (List.mem_of_mem_take ht); exact hsPos _)
+    hq0_gt)
 
 /-- `fusedSrcUnitAxis` succeeds (`isSome = true`) whenever `fuseAxes Ls Ld` is
 non-empty. -/

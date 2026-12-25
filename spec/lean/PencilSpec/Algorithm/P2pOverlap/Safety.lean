@@ -82,34 +82,21 @@ def statusOutcome (f : Fin n → Callback) (r : Fin n) : Outcome :=
   else if highest f = 1 then .peerCallbackFailed
   else .ok
 
-theorem highest_panic (f : Fin n → Callback) : highest f = 2 ↔ ∃ i, f i = .panic := by
-  have bound : highest f ≤ 2 := Finset.sup_le fun i _ => by cases f i <;> decide
-  have test : 1 < highest f ↔ ∃ i, f i = .panic := by
-    unfold highest
-    rw [Finset.lt_sup_iff]
-    simp only [Finset.mem_univ, true_and]
-    apply exists_congr
-    intro i
-    cases f i <;> decide
-  rw [← test]
-  omega
+private theorem highest_eq {k : ℕ} {c : Callback} (f : Fin n → Callback)
+    (hb : ∀ i, status (f i) ≤ k + 1) (ht : ∀ i, k < status (f i) ↔ f i = c) :
+    highest f = k + 1 ↔ ∃ i, f i = c := by
+  have bound : highest f ≤ k + 1 := Finset.sup_le fun i _ => hb i
+  have test : k < highest f ↔ ∃ i, f i = c := by
+    simp [highest, Finset.lt_sup_iff, ht]
+  rw [← test]; omega
+
+theorem highest_panic (f : Fin n → Callback) : highest f = 2 ↔ ∃ i, f i = .panic :=
+  highest_eq f (fun i => by cases f i <;> decide) (fun i => by cases f i <;> decide)
 
 theorem highest_err (f : Fin n → Callback) (no : ¬ ∃ i, f i = .panic) :
-    highest f = 1 ↔ ∃ i, f i = .err := by
-  have noP (i : Fin n) : f i ≠ .panic := fun h => no ⟨i, h⟩
-  have bound : highest f ≤ 1 := Finset.sup_le fun i _ => by
-    have h := noP i
-    cases e : f i <;> simp_all [status]
-  have test : 0 < highest f ↔ ∃ i, f i = .err := by
-    unfold highest
-    rw [Finset.lt_sup_iff]
-    simp only [Finset.mem_univ, true_and]
-    apply exists_congr
-    intro i
-    have h := noP i
-    cases e : f i <;> simp_all [status]
-  rw [← test]
-  omega
+    highest f = 1 ↔ ∃ i, f i = .err :=
+  highest_eq f (fun i => by cases e : f i <;> simp_all [status])
+    (fun i => by cases e : f i <;> simp_all [status])
 
 theorem callback_precedence (f : Fin n → Callback) (s : State n)
     (seen : ∀ i, (s.rank i).result = some (f i)) (r : Fin n) :

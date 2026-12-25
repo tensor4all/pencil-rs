@@ -628,41 +628,6 @@ private theorem list_prod_eq_finset_prod {N : Nat} (values : List Nat) (hLen : v
       simp only [Finset.prod_cons, Finset.prod_map]
       simp [List.getElem_cons_succ, ih hLenTail]
 
-private theorem list_pairs_of_fin {M : Nat} (processGrid coordinates : List Nat)
-    (hGrid : processGrid.length = M) (hCoordinates : coordinates.length = M)
-    (countMax : Nat)
-    (hValid : ∀ t : Fin M,
-      coordinates[t.val]'(by rw [hCoordinates]; exact t.isLt) <
-          processGrid[t.val]'(by rw [hGrid]; exact t.isLt) ∧
-        coordinates[t.val]'(by rw [hCoordinates]; exact t.isLt) ≤ countMax) :
-    List.Forall₂ (fun extent coordinate => coordinate < extent ∧ coordinate ≤ countMax)
-      processGrid coordinates := by
-  induction M generalizing processGrid coordinates with
-  | zero =>
-    cases processGrid with
-    | nil =>
-      cases coordinates with
-      | nil => exact List.Forall₂.nil
-      | cons coordinate rest => simp at hCoordinates
-    | cons extent rest => simp at hGrid
-  | succ M ih =>
-    cases processGrid with
-    | nil => simp at hGrid
-    | cons extent gridRest =>
-      cases coordinates with
-      | nil => simp at hCoordinates
-      | cons coordinate coordinateRest =>
-        have hhead := hValid ⟨0, Nat.zero_lt_succ M⟩
-        have hhead' : coordinate < extent ∧ coordinate ≤ countMax := by simpa using hhead
-        have hGridTail : gridRest.length = M := by simpa using hGrid
-        have hCoordinatesTail : coordinateRest.length = M := by simpa using hCoordinates
-        apply List.Forall₂.cons
-        · exact hhead'
-        · apply ih gridRest coordinateRest hGridTail hCoordinatesTail
-          intro t
-          have htail := hValid t.succ
-          simpa [List.getElem_cons_succ] using htail
-
 private theorem validateRankCoordsAux_none_of_pairs (countMax axis : Nat)
     {processGrid coordinates : List Nat}
     (hPairs : List.Forall₂ (fun extent coordinate => coordinate < extent ∧
@@ -670,10 +635,8 @@ private theorem validateRankCoordsAux_none_of_pairs (countMax axis : Nat)
     validateRankCoordsAux countMax axis processGrid coordinates = none := by
   induction hPairs generalizing axis with
   | nil => rfl
-  | cons hhead htail ih =>
-    rcases hhead with ⟨hcoordinate, hcount⟩
-    simp [validateRankCoordsAux, Nat.not_le_of_gt hcoordinate,
-      Nat.not_lt_of_ge hcount, ih]
+  | cons hhead _ ih =>
+    simp [validateRankCoordsAux, Nat.not_le_of_gt hhead.1, Nat.not_lt_of_ge hhead.2, ih]
 
 private theorem list_pairs_of_bounds (countMax : Nat) (processGrid coordinates : List Nat)
     (hLen : processGrid.length = coordinates.length)
@@ -683,26 +646,15 @@ private theorem list_pairs_of_bounds (countMax : Nat) (processGrid coordinates :
     List.Forall₂ (fun extent coordinate => coordinate < extent ∧ coordinate ≤ countMax)
       processGrid coordinates := by
   induction processGrid generalizing coordinates with
-  | nil =>
-    cases coordinates with
-    | nil => exact List.Forall₂.nil
-    | cons coordinate rest => simp at hLen
+  | nil => cases coordinates <;> [exact .nil; simp at hLen]
   | cons extent rest ih =>
     cases coordinates with
     | nil => simp at hLen
     | cons coordinate coordinateRest =>
-      apply List.Forall₂.cons
-      · have hhead := hBounds 0 (by simp)
-        change coordinate < extent ∧ coordinate ≤ countMax at hhead
-        exact hhead
-      · have hLenTail : rest.length = coordinateRest.length := by
-          simp only [List.length_cons] at hLen
-          exact Nat.succ.inj hLen
-        apply ih coordinateRest hLenTail
-        intro i hi
-        have hnext : i + 1 < (extent :: rest).length := by simp; omega
-        have h := hBounds (i + 1) hnext
-        simpa [List.getElem_cons_succ] using h
+      refine .cons (hBounds 0 (by simp)) (ih coordinateRest (Nat.succ.inj (by simpa using hLen))
+        fun i hi => ?_)
+      have h := hBounds (i + 1) (Nat.succ_lt_succ hi)
+      simpa [List.getElem_cons_succ] using h
 
 theorem validateRankCoords_none_of_bounds (countMax : Nat) (processGrid coordinates : List Nat)
     (hLen : coordinates.length = processGrid.length)
@@ -710,10 +662,9 @@ theorem validateRankCoords_none_of_bounds (countMax : Nat) (processGrid coordina
       coordinates[i]'(by omega) < processGrid[i]'hi ∧
         coordinates[i]'(by omega) ≤ countMax) :
     validateRankCoords countMax processGrid coordinates hLen = none := by
-  have hPairs := list_pairs_of_bounds countMax processGrid coordinates hLen.symm hBounds
-  unfold validateRankCoords
-  rw [ite_eq_left hLen.symm]
-  exact validateRankCoordsAux_none_of_pairs countMax 0 hPairs
+  unfold validateRankCoords; rw [ite_eq_left hLen.symm]
+  exact validateRankCoordsAux_none_of_pairs countMax 0
+    (list_pairs_of_bounds countMax processGrid coordinates hLen.symm hBounds)
 
 theorem pencilNew_post_checks_infallible (usizeMax countMax N M : Nat)
     (globalShape decompAxes processGrid coordinates : List Nat)
@@ -737,34 +688,25 @@ theorem pencilNew_post_checks_infallible (usizeMax countMax N M : Nat)
   classical
   have hRankBad : ¬ (M = 0 ∨ N < M) := fun hbad => by simp [validatePencilNew, hbad] at hPencilOk
   have hFirstZero : firstZeroAxis globalShape = none := by
-    cases hzero : firstZeroAxis globalShape with
-    | none => rfl
-    | some axis => simp [validatePencilNew, hRankBad, hzero] at hPencilOk
+    cases hzero : firstZeroAxis globalShape <;> [rfl; simp [validatePencilNew, hRankBad, hzero] at hPencilOk]
   have hGlobalFits : globalShape.prod ≤ usizeMax := by
-    by_contra hlarge
-    simp [validatePencilNew, hRankBad, hFirstZero, Nat.lt_of_not_ge hlarge] at hPencilOk
-  have hSizeFalse : ¬ usizeMax < globalShape.prod := Nat.not_lt.mpr hGlobalFits
+    by_contra hlarge; simp [validatePencilNew, hRankBad, hFirstZero, Nat.lt_of_not_ge hlarge] at hPencilOk
   obtain ⟨decomposition, hDecomposition⟩ : ∃ decomposition,
       validateDecomposition N M decompAxes hDecompLen = .ok decomposition := by
     cases h : validateDecomposition N M decompAxes hDecompLen with
-    | error _ => simp [validatePencilNew, hRankBad, hFirstZero, hSizeFalse, h] at hPencilOk
+    | error _ => simp [validatePencilNew, hRankBad, hFirstZero, Nat.not_lt.mpr hGlobalFits, h] at hPencilOk
     | ok d => exact ⟨d, rfl⟩
-  have hPairs := list_pairs_of_fin processGrid coordinates hGrid hCoordinates countMax fun t => by
-    have h := hTopology t t.isLt
-    exact ⟨by simpa using h.2.1, Nat.le_of_lt (lt_of_lt_of_le (by simpa using h.2.1) (by simpa using h.2.2))⟩
-  have hCoordsValid : validateRankCoords countMax processGrid coordinates
-      (hCoordinates.trans hGrid.symm) = none := by
-    unfold validateRankCoords
-    rw [ite_eq_left (hGrid.trans hCoordinates.symm)]
-    exact validateRankCoordsAux_none_of_pairs countMax 0 hPairs
+  have hCoordsValid := validateRankCoords_none_of_bounds countMax processGrid coordinates
+    (hCoordinates.trans hGrid.symm) fun i hi => by
+      obtain ⟨_, hlt, hle⟩ := hTopology i (hGrid ▸ hi)
+      exact ⟨by simpa using hlt, le_trans (le_of_lt (by simpa using hlt)) (by simpa using hle)⟩
   let globalFn : Fin N → Nat := listAsFinFunction globalShape hGlobalShapeLen
   let ranges : Fin N → Nat × Nat := fun axis =>
     match (List.finRange M).find? (fun topologyAxis => decide (decomposition.1 topologyAxis = axis)) with
     | some topologyAxis =>
-      let extent := globalFn axis
       let coordinate := coordinates[topologyAxis.val]'(by rw [hCoordinates]; exact topologyAxis.isLt)
       let parts := processGrid[topologyAxis.val]'(by rw [hGrid]; exact topologyAxis.isLt)
-      (extent * coordinate / parts, extent * (coordinate + 1) / parts)
+      (globalFn axis * coordinate / parts, globalFn axis * (coordinate + 1) / parts)
     | none => (0, globalFn axis)
   have hGlobalProd : Finset.univ.prod (fun axis : Fin N => globalFn axis) = globalShape.prod := by
     simpa [globalFn, listAsFinFunction] using list_prod_eq_finset_prod globalShape hGlobalShapeLen
@@ -772,23 +714,13 @@ theorem pencilNew_post_checks_infallible (usizeMax countMax N M : Nat)
     by simp [pencilRangesAtOutcome, hCoordsValid, ranges, globalFn],
     Finset.prod_le_prod fun axis _ => ?_, by simpa [globalFn, hGlobalProd] using hGlobalFits⟩
   unfold ranges
-  cases hfind : (List.finRange M).find?
-      (fun topologyAxis => decide (decomposition.1 topologyAxis = axis)) with
+  cases hfind : (List.finRange M).find? (fun t => decide (decomposition.1 t = axis)) with
   | none => simp [globalFn]
-  | some topologyAxis =>
-    have ht := hTopology topologyAxis topologyAxis.isLt
-    have hpartsPos : 0 < processGrid[topologyAxis.val]'(by rw [hGrid]; exact topologyAxis.isLt) := by
-      simpa using ht.1
-    have hnext : coordinates[topologyAxis.val]'(by rw [hCoordinates]; exact topologyAxis.isLt) + 1 ≤
-        processGrid[topologyAxis.val]'(by rw [hGrid]; exact topologyAxis.isLt) := by
-      have : coordinates[topologyAxis.val]'(by rw [hCoordinates]; exact topologyAxis.isLt) <
-          processGrid[topologyAxis.val]'(by rw [hGrid]; exact topologyAxis.isLt) := by simpa using ht.2.1
-      omega
-    have hupper : globalFn axis *
-        (coordinates[topologyAxis.val]'(by rw [hCoordinates]; exact topologyAxis.isLt) + 1) /
-        processGrid[topologyAxis.val]'(by rw [hGrid]; exact topologyAxis.isLt) ≤ globalFn axis :=
-      (Nat.div_le_iff_le_mul hpartsPos).2 (by
-        have := Nat.mul_le_mul_left (globalFn axis) hnext; omega)
-    simpa [globalFn] using le_trans (Nat.sub_le _ _) hupper
+  | some t =>
+    have hlt : coordinates[t.val]'(by rw [hCoordinates]; exact t.isLt) <
+        processGrid[t.val]'(by rw [hGrid]; exact t.isLt) := by simpa using (hTopology t t.isLt).2.1
+    refine le_trans (Nat.sub_le _ _) (Nat.div_le_of_le_mul ?_)
+    dsimp only [globalFn]; rw [Nat.mul_comm _ (listAsFinFunction _ _ _)]
+    exact Nat.mul_le_mul_left _ (Nat.succ_le_of_lt hlt)
 
 end PencilSpec.Spec.ArrayConstruction

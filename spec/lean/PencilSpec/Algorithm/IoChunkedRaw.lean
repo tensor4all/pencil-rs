@@ -574,6 +574,12 @@ private lemma chunk_index_lt {q P k c cw b : ℕ} (hq : q < P) (hc : c < k) (hb 
   calc (q * k + c) * cw + b < (q * k + c + 1) * cw := by nlinarith
     _ ≤ P * k * cw := Nat.mul_le_mul_right _ h1
 
+private lemma payload_slice_get {file : List UInt8} {offset len j : ℕ}
+    (hfile : offset + len ≤ file.length) (hj : j < len) :
+    some (((file.drop offset).take len)[j]!) = file[offset + j]? := by
+  simp [List.getElem!_eq_getElem?_getD, hj, List.getElem?_drop,
+    List.getElem?_eq_getElem (show offset + j < file.length by omega)]
+
 /-- Accepted bounds and file size give `RawReadContract`: each element's components come from
 their file bytes, in order for little-endian files and mirrored within each component for
 big-endian files. -/
@@ -586,59 +592,43 @@ theorem rawRead_refines_spec {α : Type} (global extra : List ℕ) (offset paylo
     RawReadContract (global ++ extra) offset order (rawComponents code)
       (rawComponentWidth code width) decodeLE file
       (rawRead global extra offset order code width decodeLE file) := by
-  have hkw : rawComponents code * rawComponentWidth code width = width :=
-    components_mul_width code width hc
+  have hkw := components_mul_width code width hc
   have hk : 0 < rawComponents code := by unfold rawComponents; split_ifs <;> omega
-  have hcw : 0 < rawComponentWidth code width := by
-    rcases Nat.eq_zero_or_pos (rawComponentWidth code width) with h | h
-    · rw [h, mul_zero] at hkw; omega
-    · exact h
-  have hend : payloadEnd = offset + (global ++ extra).prod * width := by
-    unfold rawPayloadBounds at hb
-    rw [List.prod_append]
-    split_ifs at hb
-    cases hb
-    rfl
+  have hcw : 0 < rawComponentWidth code width :=
+    Nat.pos_of_ne_zero fun h => by rw [h, mul_zero] at hkw; omega
   have hfile : offset + (global ++ extra).prod * width ≤ file.length := by
-    unfold rawFileSizeSufficient at hs
-    simp only [decide_eq_true_eq] at hs
-    omega
-  have hpay : ((file.drop offset).take ((global ++ extra).prod * width)).length =
-      (global ++ extra).prod * width := by
-    rw [List.length_take, List.length_drop]; omega
-  have hkey : ∀ i, i < file.length → file[i]? = some file[i]! := fun i h => by
-    simp [List.getElem!_eq_getElem?_getD, List.getElem?_eq_getElem h]
-  have hget : ∀ j < (global ++ extra).prod * width,
-      ((file.drop offset).take ((global ++ extra).prod * width))[j]! = file[offset + j]! := by
-    intro j hj
-    simp only [List.getElem!_eq_getElem?_getD, List.getElem?_take, ite_eq_left hj,
-      List.getElem?_drop]
-  refine ⟨hk, hcw, by rw [mul_assoc, hkw]; exact hfile, fun p => ⟨_, rfl, fun c b => ?_⟩⟩
-  have hq := (extraEquiv (global ++ extra) p).isLt
-  have hlt := chunk_index_lt hq c.isLt b.isLt
-  rw [mul_assoc, hkw] at hlt
-  have hd : rawComponentWidth code width ∣
-      ((file.drop offset).take ((global ++ extra).prod * width)).length := by
-    rw [hpay]; exact Dvd.dvd.mul_left (Dvd.intro_left _ hkw) _
-  rw [rawStage_getElem order hcw _ hd]
-  cases order with
-  | little =>
-    dsimp only
-    rw [hget _ hlt]
-    refine (hkey _ (by omega)).trans ?_
-    congr 2
-    omega
-  | big =>
-    dsimp only
-    have hcwb := b.isLt
-    rw [Nat.add_comm _ b.val, Nat.add_mul_div_right _ _ hcw, Nat.div_eq_of_lt hcwb, zero_add,
-      Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hcwb]
-    have hlt' := chunk_index_lt hq c.isLt
-      (show rawComponentWidth code width - 1 - b.val < rawComponentWidth code width by omega)
-    rw [mul_assoc, hkw] at hlt'
-    rw [hget _ hlt']
-    refine (hkey _ (by omega)).trans ?_
-    congr 2
-    omega
+    unfold rawPayloadBounds at hb; unfold rawFileSizeSufficient at hs
+    rw [List.prod_append]; split_ifs at hb; cases hb; simp only [decide_eq_true_eq] at hs; omega
+  refine ⟨hk, hcw, by rwa [mul_assoc, hkw], fun p => ⟨_, rfl, fun c b => ?_⟩⟩
+  let slice := (file.drop offset).take ((global ++ extra).prod * width)
+  have hslen : slice.length = (global ++ extra).prod * width := by
+    simp only [slice, List.length_take, List.length_drop]; omega
+  have hd : rawComponentWidth code width ∣ slice.length :=
+    hslen ▸ Dvd.dvd.mul_left ⟨rawComponents code, by rw [mul_comm, hkw]⟩ _
+  rw [rawStage_getElem order hcw slice hd]
+  let b' := match order with | .little => b.val | .big => rawComponentWidth code width - 1 - b.val
+  have hb' : b' < rawComponentWidth code width := by cases order <;> dsimp [b'] <;> omega
+  have hidx : (match order with
+      | .little => ((extraEquiv (global ++ extra) p).val * rawComponents code + c.val) *
+          rawComponentWidth code width + b.val
+      | .big => (((extraEquiv (global ++ extra) p).val * rawComponents code + c.val) *
+          rawComponentWidth code width + b.val) / rawComponentWidth code width *
+          rawComponentWidth code width + (rawComponentWidth code width - 1 -
+          (((extraEquiv (global ++ extra) p).val * rawComponents code + c.val) *
+          rawComponentWidth code width + b.val) % rawComponentWidth code width)) =
+      ((extraEquiv (global ++ extra) p).val * rawComponents code + c.val) *
+        rawComponentWidth code width + b' := by
+    cases order with
+    | little => rfl
+    | big =>
+      dsimp only [b']
+      rw [Nat.add_comm _ b.val, Nat.add_mul_div_right _ _ hcw, Nat.div_eq_of_lt b.isLt, zero_add,
+        Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt b.isLt]
+  have hlt : ((extraEquiv (global ++ extra) p).val * rawComponents code + c.val) *
+      rawComponentWidth code width + b' < (global ++ extra).prod * width := by
+    have := chunk_index_lt (extraEquiv (global ++ extra) p).isLt c.isLt hb'
+    rwa [mul_assoc, hkw] at this
+  rw [hidx, payload_slice_get hfile hlt]
+  cases order <;> (dsimp only [b']; congr 1; omega)
 
 end PencilSpec.Algorithm.IoChunkedRaw

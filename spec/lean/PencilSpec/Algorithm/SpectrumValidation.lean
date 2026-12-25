@@ -209,32 +209,35 @@ theorem outerVisits_bounds {localLen gas stride outer : ℕ} {l : Layout}
   · simp only; omega
   · simp only; nlinarith
 
+private theorem pairwise_flatMap_range {α : Type} {n : ℕ} {f : ℕ → List α} {R : α → α → Prop}
+    (hinner : ∀ p < n, (f p).Pairwise R)
+    (hcross : ∀ {p q}, p < q → q < n → ∀ x ∈ f p, ∀ y ∈ f q, R x y) :
+    ((List.range n).flatMap f).Pairwise R :=
+  List.pairwise_flatMap.2 ⟨fun p hp => hinner p (List.mem_range.1 hp),
+    List.pairwise_lt_range.imp_of_mem fun _ hq hpq => hcross hpq (List.mem_range.1 hq)⟩
+
+private theorem count_eq_ite_of_nodup {α : Type} [DecidableEq α] {l : List α} {P : Prop}
+    [Decidable P] {a : α} (hnd : l.Nodup) (hiff : a ∈ l ↔ P) :
+    l.count a = if P then 1 else 0 := by
+  split_ifs with h
+  · exact List.count_eq_one_of_mem hnd (hiff.2 h)
+  · exact List.count_eq_zero.2 (mt hiff.1 h)
+
 theorem outerVisits_pairwise {localLen gas stride outer : ℕ} {l : Layout}
     (hf : LayoutFacts localLen gas stride l) :
     (outerVisits gas stride l outer).Pairwise (fun a b => a.offset < b.offset) := by
-  unfold outerVisits
-  rw [List.pairwise_flatMap]
-  refine ⟨fun plane _ => ?_, ?_⟩
-  · dsimp only
-    split_ifs
-    · exact List.Pairwise.nil
-    · rw [List.pairwise_map]
-      exact List.pairwise_lt_range.imp fun h => by simp only; omega
-  · refine List.pairwise_lt_range.imp_of_mem fun {p q} _ hq hpq => ?_
-    intro x hx y hy
-    rw [List.mem_range] at hq
-    have hb := hf.bin_lt p q hpq hq
+  refine pairwise_flatMap_range (fun plane _ => ?_) (fun {p q} hpq hq x hx y hy => ?_)
+  · dsimp only; split_ifs
+    · exact .nil
+    · exact List.pairwise_map.2 (List.pairwise_lt_range.imp fun h => by simp only; omega)
+  · have hb := hf.bin_lt p q hpq hq
     dsimp only at hx hy
-    by_cases h1 : endpointBin l.complexLen p < gas ∨ l.axisEnd ≤ endpointBin l.complexLen p
-    · simp [h1] at hx
-    by_cases h2 : endpointBin l.complexLen q < gas ∨ l.axisEnd ≤ endpointBin l.complexLen q
-    · simp [h2] at hy
-    simp only [h1, h2, ↓reduceIte, List.mem_map, List.mem_range] at hx hy
-    obtain ⟨i, hi, rfl⟩ := hx
-    obtain ⟨j, -, rfl⟩ := hy
-    have : (endpointBin l.complexLen p - gas + 1) * stride
-        ≤ (endpointBin l.complexLen q - gas) * stride :=
-      Nat.mul_le_mul_right stride (by omega)
+    split_ifs at hx; · cases hx
+    split_ifs at hy; · cases hy
+    simp only [List.mem_map, List.mem_range] at hx hy
+    obtain ⟨i, hi, rfl⟩ := hx; obtain ⟨j, -, rfl⟩ := hy
+    have := Nat.mul_le_mul_right stride (show endpointBin l.complexLen p - gas + 1 ≤
+      endpointBin l.complexLen q - gas by omega)
     nlinarith
 
 theorem sliceVisits_bounds {localLen gas stride : ℕ} {l : Layout}
@@ -243,39 +246,26 @@ theorem sliceVisits_bounds {localLen gas stride : ℕ} {l : Layout}
   obtain ⟨outer, ho, hv⟩ := List.mem_flatMap.1 hv
   have h := (outerVisits_bounds hf hv).2
   have := Nat.mul_le_mul_right l.lineBlock (show outer + 1 ≤ l.outerCount from List.mem_range.1 ho)
-  rw [hf.localEq]
-  omega
+  rw [hf.localEq]; omega
 
 theorem sliceVisits_pairwise {localLen gas stride : ℕ} {l : Layout}
     (hf : LayoutFacts localLen gas stride l) :
-    (sliceVisits gas stride l).Pairwise (fun a b => a.offset < b.offset) := by
-  unfold sliceVisits
-  rw [List.pairwise_flatMap]
-  refine ⟨fun _ _ => outerVisits_pairwise hf, ?_⟩
-  refine List.pairwise_lt_range.imp_of_mem fun {p q} _ _ hpq => ?_
-  intro x hx y hy
-  have hx' := (outerVisits_bounds hf hx).2
-  have hy' := (outerVisits_bounds hf hy).1
-  have := Nat.mul_le_mul_right l.lineBlock (show p + 1 ≤ q by omega)
-  omega
+    (sliceVisits gas stride l).Pairwise (fun a b => a.offset < b.offset) :=
+  pairwise_flatMap_range (fun _ _ => outerVisits_pairwise hf) fun {p q} hpq _ _ hx _ hy => by
+    have := (outerVisits_bounds hf hx).2; have := (outerVisits_bounds hf hy).1
+    have := Nat.mul_le_mul_right l.lineBlock (show p + 1 ≤ q by omega)
+    omega
 
 theorem candidateVisits_pairwise {localLen gas stride : ℕ} {l : Layout}
     (hf : LayoutFacts localLen gas stride l) :
-    (candidateVisits localLen gas stride l).Pairwise (fun a b => a.offset < b.offset) := by
-  unfold candidateVisits
-  rw [List.pairwise_flatMap]
-  refine ⟨fun _ _ => ?_, ?_⟩
-  · rw [List.pairwise_map]
-    exact (sliceVisits_pairwise hf).imp fun h => by simp only; omega
-  · refine List.pairwise_lt_range.imp_of_mem fun {p q} _ _ hpq => ?_
-    intro x hx y hy
-    simp only [List.mem_map] at hx hy
-    obtain ⟨x, hx, rfl⟩ := hx
-    obtain ⟨y, -, rfl⟩ := hy
-    have := sliceVisits_bounds hf hx
-    have := Nat.mul_le_mul_right localLen (show p + 1 ≤ q by omega)
-    simp only
-    nlinarith
+    (candidateVisits localLen gas stride l).Pairwise (fun a b => a.offset < b.offset) :=
+  pairwise_flatMap_range
+    (fun _ _ => List.pairwise_map.2 ((sliceVisits_pairwise hf).imp fun h => by simp only; omega))
+    fun {p q} hpq _ _ hx _ hy => by
+      obtain ⟨x', hx', rfl⟩ := List.mem_map.1 hx; obtain ⟨y', -, rfl⟩ := List.mem_map.1 hy
+      have := sliceVisits_bounds hf hx'
+      have := Nat.mul_le_mul_right localLen (show p + 1 ≤ q by omega)
+      simp only; nlinarith
 
 theorem mem_candidateVisits {localLen gas stride : ℕ} {l : Layout} {v : Visit} :
     v ∈ candidateVisits localLen gas stride l ↔
@@ -357,14 +347,12 @@ theorem forEachBoundaryEndpointOffset_nonempty_exact
       (planeOfBin_endpointBin hr hp).symm, batch, hb, outer, ho, inner, hi, rfl⟩
   rw [hwalk]
   refine ⟨rfl, Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero hvm), hf.localEq.symm, rfl, hpair, hmem,
-    fun batch hb outer ho inner hi k hk => ?_⟩
-  split_ifs with hown
-  · obtain ⟨plane, hp, rfl⟩ := (isConstrainedEndpoint_iff hr).1 hk
-    rw [planeOfBin_endpointBin hr hp]
-    refine List.count_eq_one_of_mem (hpair.imp fun hlt heq => ?_) ?_
-    · subst heq; exact lt_irrefl _ hlt
-    · exact mem_candidateVisits.2 ⟨batch, hb, outer, ho, plane, hp, inner, hi, hown.1, hown.2, rfl⟩
-  · exact List.count_eq_zero.2 fun hv => hown ⟨(hmem _ hv).2.2.1, (hmem _ hv).2.2.2.1⟩
+    fun batch hb outer ho inner hi k hk =>
+      count_eq_ite_of_nodup (hpair.imp fun hlt heq => by subst heq; exact lt_irrefl _ hlt)
+        ⟨fun hv => ⟨(hmem _ hv).2.2.1, (hmem _ hv).2.2.2.1⟩, fun hown => ?_⟩⟩
+  obtain ⟨plane, hp, rfl⟩ := (isConstrainedEndpoint_iff hr).1 hk
+  rw [planeOfBin_endpointBin hr hp]
+  exact mem_candidateVisits.2 ⟨batch, hb, outer, ho, plane, hp, inner, hi, hown.1, hown.2, rfl⟩
 
 /-- Partial-axis witnesses, `real_len = 6` split over two ranks as in the Rust
 test: `[0, 2)` owns only DC and `[2, 4)` owns only Nyquist `k = 3`. -/
@@ -888,6 +876,18 @@ theorem forEach_slices {localLen A gas stride realLen B : ℕ} {l : Layout}
   simp
   rfl
 
+private theorem prepared_parse_some {B A realLen : ℕ} {x : RankInput}
+    (hlen : 0 < x.localLen) (hprep : prepared B A realLen x = true) :
+    ∃ l, parseBoundaryEndpointLayout x.localLen x.localLen A 0 x.stride realLen = .ok (some l) := by
+  have hok := (Bool.and_eq_true_iff.1 hprep).2
+  cases hpar : parseBoundaryEndpointLayout x.localLen x.localLen A 0 x.stride realLen with
+  | error _ => simp [hpar, Except.isOk, Except.toBool] at hok
+  | ok o =>
+    rcases o with _ | l
+    · unfold parseBoundaryEndpointLayout at hpar
+      split_ifs at hpar <;> first | omega | cases hpar
+    · exact ⟨l, rfl⟩
+
 /-- `check_spectrum` covers the whole reduced axis (`global_axis_start = 0`,
 `local_axis_len = real_len / 2 + 1`): every batch, transverse coordinate and
 constrained bin is visited once in the MAX pass, once in the SUM pass, hence
@@ -907,31 +907,19 @@ theorem checkSpectrum_full_axis_coverage {B realLen : ℕ} {x : RankInput}
           e.2.offset = b' * x.localLen + (o * ((realLen / 2 + 1) * x.stride) + e.2.k * x.stride + i) := by
   intro t v
   have hB : 0 < B := by omega
-  have hok := (Bool.and_eq_true_iff.1 hprep).2
-  obtain ⟨l, hl⟩ : ∃ l, parseBoundaryEndpointLayout x.localLen x.localLen (realLen / 2 + 1) 0
-      x.stride realLen = .ok (some l) := by
-    cases hpar : parseBoundaryEndpointLayout x.localLen x.localLen (realLen / 2 + 1) 0 x.stride realLen with
-    | error e => simp [hpar, Except.isOk, Except.toBool] at hok
-    | ok o =>
-      cases o with
-      | none =>
-        unfold parseBoundaryEndpointLayout at hpar
-        split_ifs at hpar <;> first | omega | cases hpar
-      | some l => exact ⟨l, rfl⟩
-  have hcount : ∀ p w, t.count (p, w) =
+  obtain ⟨l, hl⟩ := prepared_parse_some hlen hprep
+  have hcount (p) (w) : t.count (p, w) =
       (forEachBoundaryEndpointOffset (B * x.localLen) x.localLen (realLen / 2 + 1) 0 x.stride
-        realLen).1.count w := fun p w => by
-    rw [checkVisitTrace_count, forEach_slices hl hB]
+        realLen).1.count w := by rw [checkVisitTrace_count, forEach_slices hl hB]
   obtain ⟨-, -, -, -, -, hmem, hexact⟩ := forEachBoundaryEndpointOffset_nonempty_exact (parse_mul hl hB)
+  have hkle : k < realLen / 2 + 1 := by unfold IsConstrainedEndpoint at hk; omega
   have hv : (forEachBoundaryEndpointOffset (B * x.localLen) x.localLen (realLen / 2 + 1) 0 x.stride
       realLen).1.count v = 1 := by
-    have hkle : k < realLen / 2 + 1 := by unfold IsConstrainedEndpoint at hk; omega
-    have := hexact b (by simp [layoutOf, Nat.mul_div_cancel _ hlen, hb]) outer houter inner hinner k hk
-    simpa [layoutOf, hkle] using this
-  refine ⟨by rw [hcount, hv], by rw [hcount, hv], by rw [count_map_snd, hcount, hcount, hv], ?_⟩
-  intro e he
-  have hpos := List.count_pos_iff.2 he
-  rw [show e = (e.1, e.2) from rfl, hcount] at hpos
+    simpa [layoutOf, hkle] using
+      hexact b (by simp [layoutOf, Nat.mul_div_cancel _ hlen, hb]) outer houter inner hinner k hk
+  refine ⟨by rw [hcount, hv], by rw [hcount, hv], by rw [count_map_snd, hcount, hcount, hv],
+    fun e he => ?_⟩
+  have hpos := hcount e.1 e.2 ▸ List.count_pos_iff.2 he
   obtain ⟨-, hc, -, -, hpl, b', hb', o, ho, i, hi, hoff⟩ := hmem e.2 (List.count_pos_iff.1 hpos)
   simp only [layoutOf, Nat.mul_div_cancel _ hlen, Nat.sub_zero] at hb' ho hoff
   exact ⟨hc, hpl, b', hb', o, ho, i, hi, hoff⟩
@@ -1081,45 +1069,37 @@ theorem sliceWalk_plane_values {x : RankInput} {A gas realLen k b : ℕ} {l : La
   obtain ⟨-, hl, -, -, -, -, -, -, rfl⟩ := parse_eq_some h
   simp only [candidateVisits, sliceVisits, outerVisits, layoutOf, Nat.div_self hl, List.range_one,
     List.flatMap_singleton, zero_mul, zero_add, List.map_flatMap, List.filter_flatMap]
-  unfold ownedPoints
-  split_ifs with hown
-  · rw [List.map_flatMap]
-    refine List.flatMap_congr fun o ho => ?_
-    rw [List.map_map, List.flatMap_congr (g := fun q =>
-      if q = planeOfBin k then (List.range x.stride).map (val ∘ tr o) else []), flatMap_range_ite]
-    · simp only [hq, ↓reduceIte]
-    intro q _
+  rw [show (ownedPoints A gas (x.localLen / (A * x.stride)) x.stride tr k).map val =
+      (List.range (x.localLen / (A * x.stride))).flatMap fun o =>
+        if gas ≤ k ∧ k < gas + A then (List.range x.stride).map (val ∘ tr o) else [] by
+    unfold ownedPoints; split_ifs <;> simp [List.map_flatMap, List.map_map]]
+  refine List.flatMap_congr fun o ho => ?_
+  rw [List.flatMap_congr (g := fun q => if q = planeOfBin k then
+      (if gas ≤ k ∧ k < gas + A then (List.range x.stride).map (val ∘ tr o) else []) else []),
+    flatMap_range_ite]
+  · simp [hq]
+  · intro q _
     by_cases hqk : q = planeOfBin k
     · subst hqk
-      have hc : ¬(k < gas ∨ gas + A ≤ k) := by omega
-      simp only [hbin, hc, ↓reduceIte, List.map_map, List.filter_map, Function.comp_def, decide_true, List.filter_true]
-      refine List.map_congr_left fun i hi => ?_
-      exact hdata hown.1 hown.2 o (List.mem_range.1 ho) i (List.mem_range.1 hi)
-    · split_ifs <;> simp [List.filter_map, Function.comp_def, hqk]
-  · simp only [List.map_nil, List.flatMap_eq_nil_iff, List.mem_range]
-    intro o _ q _
-    by_cases hqk : q = planeOfBin k
-    · subst hqk
-      have hc : k < gas ∨ gas + A ≤ k := by omega
-      simp [hbin, hc]
+      by_cases hown : gas ≤ k ∧ k < gas + A
+      · have hc : ¬(k < gas ∨ gas + A ≤ k) := by omega
+        simp only [hbin, hc, hown, and_self, ↓reduceIte, List.map_map, List.filter_map,
+          Function.comp_def, decide_true, List.filter_true]
+        exact List.map_congr_left fun i hi =>
+          hdata hown.1 hown.2 o (List.mem_range.1 ho) i (List.mem_range.1 hi)
+      · have hc : k < gas ∨ gas + A ≤ k := by omega
+        simp [hbin, hc, hown]
     · split_ifs <;> simp [List.filter_map, Function.comp_def, hqk]
 
 omit [DecidableEq T] in
 theorem finiteAt_of_plane_values {es : List Entry} {p : ℕ} {pts : List T} {val : T → Value}
     (hfin : ∀ t, (val t).finite = true)
     (h : ((es.filter fun e => e.plane = p).map (·.value)) = pts.map val) : finiteAt es p = pts.map val := by
-  rw [← h, finiteAt]
-  have : ∀ e ∈ es.filter (fun e => e.plane = p), e.value.finite = true := by
-    intro e he
-    have : e.value ∈ pts.map val := h ▸ List.mem_map_of_mem he
-    obtain ⟨t, -, ht⟩ := List.mem_map.1 this
-    exact ht ▸ hfin t
-  rw [show es.filter (fun e => decide (e.plane = p ∧ e.value.finite = true)) =
+  rw [← h, finiteAt, show es.filter (fun e => decide (e.plane = p ∧ e.value.finite = true)) =
       (es.filter fun e => e.plane = p).filter (·.value.finite) by
-    rw [List.filter_filter]
-    congr 1
-    funext e
-    cases e.value.finite <;> simp, List.filter_eq_self.2 this]
+    rw [List.filter_filter]; congr 1; funext e; cases e.value.finite <;> simp]
+  rw [List.filter_eq_self.2 fun e he => by
+    obtain ⟨t, -, ht⟩ := List.mem_map.1 (h ▸ List.mem_map_of_mem he); exact ht ▸ hfin t]
 
 /-- Rank `r` owns `[gas r, gas r + A r)` of the reduced axis and maps its
 transverse coordinate `(outer, inner)` at bin `k` to the global point
@@ -1180,33 +1160,19 @@ theorem axisSplit_partitions (inputs : ι → RankInput) (A gas : ι → ℕ) {r
       ({k} ×ˢ (Finset.range oc ×ˢ Finset.range s)) := by
   intro t
   have hkl : k < realLen / 2 + 1 := by unfold IsConstrainedEndpoint at hk; omega
-  let L := (List.range oc).flatMap fun o => (List.range s).map fun i => (k, o, i)
+  let L := (List.range oc ×ˢ List.range s).map (Prod.mk k)
   have hL : L.count t = if t ∈ {k} ×ˢ (Finset.range oc ×ˢ Finset.range s) then 1 else 0 := by
-    have hmem : t ∈ L ↔ t ∈ {k} ×ˢ (Finset.range oc ×ˢ Finset.range s) := by
-      obtain ⟨k', o, i⟩ := t
-      simp only [L, List.mem_flatMap, List.mem_range, List.mem_map, Prod.mk.injEq, Finset.mem_product,
-        Finset.mem_singleton, Finset.mem_range]
-      constructor
-      · rintro ⟨o', ho, i', hi, rfl, rfl, rfl⟩
-        exact ⟨rfl, ho, hi⟩
-      · rintro ⟨rfl, ho, hi⟩
-        exact ⟨o, ho, i, hi, rfl, rfl, rfl⟩
-    have hnd : L.Nodup := by
-      have : L = (List.range oc ×ˢ List.range s).map (Prod.mk k) := by
-        show _ = List.map (Prod.mk k) (List.product _ _)
-        rw [List.product, List.map_flatMap]
-        simp [L, List.map_map, Function.comp_def]
-      rw [this]
-      exact (List.Nodup.product List.nodup_range List.nodup_range).map (Prod.mk_right_injective k)
-    split_ifs with h
-    · exact List.count_eq_one_of_mem hnd (hmem.2 h)
-    · exact List.count_eq_zero.2 fun h' => h (hmem.1 h')
+    refine count_eq_ite_of_nodup
+      ((List.Nodup.product List.nodup_range List.nodup_range).map (Prod.mk_right_injective k)) ?_
+    rcases t with ⟨k', o, i⟩
+    simp [L, List.mem_product]
+  have hLeq : ((List.range oc).flatMap fun o => (List.range s).map fun i => (k, o, i)) = L := by
+    show _ = List.map (Prod.mk k) (List.product _ _)
+    rw [List.product, List.map_flatMap]; simp [List.map_map, Function.comp_def]
   rw [Finset.sum_congr rfl fun r hr => show (ownedPoints (A r) (gas r)
       ((inputs r).localLen / (A r * (inputs r).stride)) (inputs r).stride (fun o i => (k, o, i)) k).count t
       = if gas r ≤ k ∧ k < gas r + A r then L.count t else 0 by
-    unfold ownedPoints
-    rw [hoc r hr, hs r hr]
-    split_ifs <;> simp [L]]
+    unfold ownedPoints; rw [hoc r hr, hs r hr]; split_ifs <;> simp [hLeq]]
   rw [Finset.sum_ite, Finset.sum_const, Finset.sum_const_zero, hax k hkl, one_smul, add_zero, hL]
 
 /-- `rankWalks_cover_plane` for ranks that split the reduced axis: the reduced

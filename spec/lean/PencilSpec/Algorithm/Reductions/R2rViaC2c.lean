@@ -182,203 +182,132 @@ private lemma I_mul_dftKernel_quarter_odd (n k : ℕ) (hn : 1 ≤ n) :
         = -(Complex.I * Complex.I) * ↑((-1 : ℝ) ^ k) := by ring
     _ = ↑((-1 : ℝ) ^ k) := by rw [hI]; ring
 
+private lemma sum_dft_putPair_false {s : Finset ℕ} (L m : ℕ) (p : ℕ → ℕ) (x : ℕ → ℂ)
+    (θ : ℕ → ℝ) (hp : ∀ j ∈ s, 0 < p j ∧ p j < L)
+    (ha : ∀ j ∈ s, 2 * Real.pi * ((p j : ℝ) * (m : ℝ)) / (L : ℝ) = θ j) :
+    dft L (fun q => ∑ j ∈ s, putPair L (p j) (x j) false q) m =
+      ∑ j ∈ s, x j * ↑(2 * Real.cos (θ j)) := by
+  rw [dft_sum]
+  exact Finset.sum_congr rfl fun j hj => by
+    rw [dft_putPair_false L (p j) m (x j) (hp j hj).1 (hp j hj).2, ha j hj]
+
+private lemma sum_I_mul_dft_putPair_true {s : Finset ℕ} (L m : ℕ) (p : ℕ → ℕ) (x : ℕ → ℂ)
+    (θ : ℕ → ℝ) (hp : ∀ j ∈ s, 0 < p j ∧ p j < L)
+    (ha : ∀ j ∈ s, 2 * Real.pi * ((p j : ℝ) * (m : ℝ)) / (L : ℝ) = θ j) :
+    Complex.I * dft L (fun q => ∑ j ∈ s, putPair L (p j) (x j) true q) m =
+      ∑ j ∈ s, x j * ↑(2 * Real.sin (θ j)) := by
+  rw [dft_sum, Finset.mul_sum]
+  exact Finset.sum_congr rfl fun j hj => by
+    rw [I_mul_dft_putPair_true L (p j) m (x j) (hp j hj).1 (hp j hj).2, ha j hj]
+
 private lemma r2r_dctI (n : ℕ) (x : ℕ → ℂ) (k : ℕ) (hn : 2 ≤ n) :
     r2rViaC2c .dctI n x k = r2r .dctI n x k := by
-  have hL : 0 < 2 * (n - 1) := by omega
-  have hnm1_pos : 1 ≤ n - 1 := by omega
-  have hnm1_lt : n - 1 < 2 * (n - 1) := by omega
+  have hnm1 : ((n - 1 : ℕ) : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
   simp only [r2rViaC2c, isDst, Bool.false_eq_true, ↓reduceIte,
     embeddingLen, outputBin, buildEmbedding, r2r, r2rCoeff]
-  rw [dft_add, dft_add, dft_single (2 * (n - 1)) 0 k (x 0) hL,
-      dft_single (2 * (n - 1)) (n - 1) k (x (n - 1)) hnm1_lt,
-      dftKernel_zero_left, dftKernel_half_pi_nat (n - 1) k hnm1_pos, dft_sum]
-  have hmid :
-      ∑ j ∈ Finset.Ico 1 (n - 1), dft (2 * (n - 1)) (putPair (2 * (n - 1)) j (x j) false) k =
-        ∑ j ∈ Finset.Ico 1 (n - 1),
-          x j * ↑(2 * Real.cos (Real.pi * (j : ℝ) * (k : ℝ) / ((n - 1 : ℕ) : ℝ))) := by
-    refine Finset.sum_congr rfl fun j hj => ?_
-    rw [Finset.mem_Ico] at hj
-    rw [dft_putPair_false (2 * (n - 1)) j k (x j) (by omega) (by omega)]
-    have hnm1_0 : ((n - 1 : ℕ) : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
-    have hangle :
-        2 * Real.pi * ((j : ℝ) * (k : ℝ)) / ((2 * (n - 1) : ℕ) : ℝ) =
-          Real.pi * (j : ℝ) * (k : ℝ) / ((n - 1 : ℕ) : ℝ) := by
-      push_cast; field_simp [hnm1_0]
-    rw [hangle]
-  rw [hmid]
-  have hsplit :
-      Finset.range n = insert 0 (insert (n - 1) (Finset.Ico 1 (n - 1))) := by
+  rw [dft_add, dft_add, dft_single _ 0 k _ (by omega), dft_single _ (n - 1) k _ (by omega),
+      dftKernel_zero_left, dftKernel_half_pi_nat (n - 1) k (by omega),
+      sum_dft_putPair_false _ _ (fun j => j) x (fun j => Real.pi * j * k / (n - 1 : ℕ))
+        (fun j hj => by rw [Finset.mem_Ico] at hj; exact ⟨by omega, by omega⟩)
+        (fun j _ => by push_cast; field_simp [hnm1])]
+  have hsplit : Finset.range n = insert 0 (insert (n - 1) (Finset.Ico 1 (n - 1))) := by
     ext j; simp only [Finset.mem_range, Finset.mem_insert, Finset.mem_Ico]; omega
-  rw [hsplit, Finset.sum_insert, Finset.sum_insert]
-  · simp only [↓reduceIte, Complex.ofReal_one]
-    have hne0 : n - 1 ≠ 0 := by omega
-    simp only [hne0, ↓reduceIte]
-    have hcongr :
-        ∑ j ∈ Finset.Ico 1 (n - 1),
-            x j * ↑(if j = 0 then (1 : ℝ) else if j = n - 1 then (-1 : ℝ) ^ k
-                    else 2 * Real.cos (Real.pi * (j : ℝ) * (k : ℝ) / ((n - 1 : ℕ) : ℝ))) =
-          ∑ j ∈ Finset.Ico 1 (n - 1),
-            x j * ↑(2 * Real.cos (Real.pi * (j : ℝ) * (k : ℝ) / ((n - 1 : ℕ) : ℝ))) := by
-      refine Finset.sum_congr rfl fun j hj => ?_
-      rw [Finset.mem_Ico] at hj
-      have h1 : j ≠ 0 := by omega
-      have h2 : j ≠ n - 1 := by omega
-      simp [h1, h2]
-    rw [hcongr]
-    ring
-  · simp only [Finset.mem_Ico]; omega
-  · simp only [Finset.mem_insert, Finset.mem_Ico]; omega
+  rw [hsplit, Finset.sum_insert (by simp only [Finset.mem_insert, Finset.mem_Ico]; omega),
+    Finset.sum_insert (by simp)]
+  simp only [↓reduceIte, Complex.ofReal_one, show n - 1 ≠ 0 by omega]
+  have hc : ∑ j ∈ Finset.Ico 1 (n - 1),
+      x j * ↑(if j = 0 then (1 : ℝ) else if j = n - 1 then (-1 : ℝ) ^ k
+              else 2 * Real.cos (Real.pi * (j : ℝ) * (k : ℝ) / ((n - 1 : ℕ) : ℝ))) =
+      ∑ j ∈ Finset.Ico 1 (n - 1),
+        x j * ↑(2 * Real.cos (Real.pi * (j : ℝ) * (k : ℝ) / ((n - 1 : ℕ) : ℝ))) :=
+    Finset.sum_congr rfl fun j hj => by
+      rw [Finset.mem_Ico] at hj; simp only [show j ≠ 0 by omega, show j ≠ n - 1 by omega, ↓reduceIte]
+  rw [hc]; ring
 
 private lemma r2r_dctII (n : ℕ) (x : ℕ → ℂ) (k : ℕ) (hn : 1 ≤ n) :
     r2rViaC2c .dctII n x k = r2r .dctII n x k := by
+  have hn0 : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
   simp only [r2rViaC2c, isDst, Bool.false_eq_true, ↓reduceIte,
     embeddingLen, outputBin, buildEmbedding, r2r, r2rCoeff]
-  rw [dft_sum]
-  refine Finset.sum_congr rfl fun j hj => ?_
-  rw [Finset.mem_range] at hj
-  rw [dft_putPair_false (4 * n) (2 * j + 1) k (x j) (by omega) (by omega)]
-  have hn0 : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
-  have hangle :
-      2 * Real.pi * (((2 * j + 1 : ℕ) : ℝ) * (k : ℝ)) / ((4 * n : ℕ) : ℝ) =
-        Real.pi * ((j : ℝ) + 1 / 2) * (k : ℝ) / (n : ℝ) := by
-    push_cast; field_simp [hn0]; ring
-  rw [hangle]
+  exact sum_dft_putPair_false _ _ (2 * · + 1) x (fun j => Real.pi * (j + 1 / 2) * k / n)
+    (fun j hj => by rw [Finset.mem_range] at hj; omega)
+    (fun j _ => by push_cast; field_simp [hn0]; ring)
 
 private lemma r2r_dctIII (n : ℕ) (x : ℕ → ℂ) (k : ℕ) (hn : 1 ≤ n) :
     r2rViaC2c .dctIII n x k = r2r .dctIII n x k := by
-  have hL : 0 < 4 * n := by omega
+  have hn0 : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
   simp only [r2rViaC2c, isDst, Bool.false_eq_true, ↓reduceIte,
     embeddingLen, outputBin, buildEmbedding, r2r, r2rCoeff]
-  rw [dft_add, dft_single (4 * n) 0 (2 * k + 1) (x 0) hL, dftKernel_zero_left, dft_sum]
-  have hmid :
-      ∑ j ∈ Finset.Ico 1 n, dft (4 * n) (putPair (4 * n) j (x j) false) (2 * k + 1) =
-        ∑ j ∈ Finset.Ico 1 n,
-          x j * ↑(2 * Real.cos (Real.pi * (j : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ))) := by
-    refine Finset.sum_congr rfl fun j hj => ?_
-    rw [Finset.mem_Ico] at hj
-    rw [dft_putPair_false (4 * n) j (2 * k + 1) (x j) (by omega) (by omega)]
-    have hn0 : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
-    have hangle :
-        2 * Real.pi * ((j : ℝ) * ((2 * k + 1 : ℕ) : ℝ)) / ((4 * n : ℕ) : ℝ) =
-          Real.pi * (j : ℝ) * ((k : ℝ) + 1 / 2) / (n : ℝ) := by
-      push_cast; field_simp [hn0]; ring
-    rw [hangle]
-  rw [hmid]
+  rw [dft_add, dft_single _ 0 _ _ (by omega), dftKernel_zero_left,
+      sum_dft_putPair_false _ _ (fun j => j) x (fun j => Real.pi * j * (k + 1 / 2) / n)
+        (fun j hj => by rw [Finset.mem_Ico] at hj; exact ⟨by omega, by omega⟩)
+        (fun j _ => by push_cast; field_simp [hn0]; ring)]
   have hsplit : Finset.range n = insert 0 (Finset.Ico 1 n) := by
     ext j; simp only [Finset.mem_range, Finset.mem_insert, Finset.mem_Ico]; omega
   rw [hsplit, Finset.sum_insert (by simp)]
   simp only [↓reduceIte, Complex.ofReal_one]
-  congr 1
-  refine Finset.sum_congr rfl fun j hj => ?_
-  rw [Finset.mem_Ico] at hj
-  have hne : j ≠ 0 := by omega
-  simp [hne]
+  exact congrArg (x 0 * 1 + ·) (Finset.sum_congr rfl fun j hj => by
+    rw [Finset.mem_Ico] at hj; simp [show j ≠ 0 by omega])
 
 private lemma r2r_dctIV (n : ℕ) (x : ℕ → ℂ) (k : ℕ) (hn : 1 ≤ n) :
     r2rViaC2c .dctIV n x k = r2r .dctIV n x k := by
+  have hn0 : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
   simp only [r2rViaC2c, isDst, Bool.false_eq_true, ↓reduceIte,
     embeddingLen, outputBin, buildEmbedding, r2r, r2rCoeff]
-  rw [dft_sum]
-  refine Finset.sum_congr rfl fun j hj => ?_
-  rw [Finset.mem_range] at hj
-  rw [dft_putPair_false (8 * n) (2 * j + 1) (2 * k + 1) (x j) (by omega) (by omega)]
-  have hn0 : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
-  have hangle :
-      2 * Real.pi * (((2 * j + 1 : ℕ) : ℝ) * ((2 * k + 1 : ℕ) : ℝ)) / ((8 * n : ℕ) : ℝ) =
-        Real.pi * ((j : ℝ) + 1 / 2) * ((k : ℝ) + 1 / 2) / (n : ℝ) := by
-    push_cast; field_simp [hn0]; ring
-  rw [hangle]
+  exact sum_dft_putPair_false _ _ (2 * · + 1) x (fun j => Real.pi * (j + 1 / 2) * (k + 1 / 2) / n)
+    (fun j hj => by rw [Finset.mem_range] at hj; omega)
+    (fun j _ => by push_cast; field_simp [hn0]; ring)
 
 private lemma r2r_dstI (n : ℕ) (x : ℕ → ℂ) (k : ℕ) (hn : 1 ≤ n) :
     r2rViaC2c .dstI n x k = r2r .dstI n x k := by
-  simp only [r2rViaC2c, isDst, ↓reduceIte,
-    embeddingLen, outputBin, buildEmbedding, r2r, r2rCoeff]
-  rw [neg_im_re_eq_I_mul, dft_sum, Finset.mul_sum]
-  refine Finset.sum_congr rfl fun j hj => ?_
-  rw [Finset.mem_range] at hj
-  rw [I_mul_dft_putPair_true (2 * (n + 1)) (j + 1) (k + 1) (x j) (by omega) (by omega)]
   have hnp1 : ((n + 1 : ℕ) : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
-  have hangle :
-      2 * Real.pi * (((j + 1 : ℕ) : ℝ) * ((k + 1 : ℕ) : ℝ)) / ((2 * (n + 1) : ℕ) : ℝ) =
-        Real.pi * ((j : ℝ) + 1) * ((k : ℝ) + 1) / ((n + 1 : ℕ) : ℝ) := by
-    push_cast; field_simp [hnp1]
-  rw [hangle]
+  simp only [r2rViaC2c, isDst, ↓reduceIte, embeddingLen, outputBin, buildEmbedding, r2r, r2rCoeff]
+  rw [neg_im_re_eq_I_mul]
+  exact sum_I_mul_dft_putPair_true _ _ (· + 1) x (fun j => Real.pi * (j + 1) * (k + 1) / (n + 1 : ℕ))
+    (fun j hj => by rw [Finset.mem_range] at hj; omega)
+    (fun j _ => by push_cast; field_simp [hnp1])
 
 private lemma r2r_dstII (n : ℕ) (x : ℕ → ℂ) (k : ℕ) (hn : 1 ≤ n) :
     r2rViaC2c .dstII n x k = r2r .dstII n x k := by
-  simp only [r2rViaC2c, isDst, ↓reduceIte,
-    embeddingLen, outputBin, buildEmbedding, r2r, r2rCoeff]
-  rw [neg_im_re_eq_I_mul, dft_sum, Finset.mul_sum]
-  refine Finset.sum_congr rfl fun j hj => ?_
-  rw [Finset.mem_range] at hj
-  rw [I_mul_dft_putPair_true (4 * n) (2 * j + 1) (k + 1) (x j) (by omega) (by omega)]
   have hn0 : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
-  have hangle :
-      2 * Real.pi * (((2 * j + 1 : ℕ) : ℝ) * ((k + 1 : ℕ) : ℝ)) / ((4 * n : ℕ) : ℝ) =
-        Real.pi * ((j : ℝ) + 1 / 2) * ((k : ℝ) + 1) / (n : ℝ) := by
-    push_cast; field_simp [hn0]; ring
-  rw [hangle]
+  simp only [r2rViaC2c, isDst, ↓reduceIte, embeddingLen, outputBin, buildEmbedding, r2r, r2rCoeff]
+  rw [neg_im_re_eq_I_mul]
+  exact sum_I_mul_dft_putPair_true _ _ (2 * · + 1) x (fun j => Real.pi * (j + 1 / 2) * (k + 1) / n)
+    (fun j hj => by rw [Finset.mem_range] at hj; omega)
+    (fun j _ => by push_cast; field_simp [hn0]; ring)
 
 private lemma r2r_dstIII (n : ℕ) (x : ℕ → ℂ) (k : ℕ) (hn : 1 ≤ n) :
     r2rViaC2c .dstIII n x k = r2r .dstIII n x k := by
-  simp only [r2rViaC2c, isDst, ↓reduceIte,
-    embeddingLen, outputBin, buildEmbedding, r2r, r2rCoeff]
-  rw [neg_im_re_eq_I_mul, dft_add, mul_add, dft_sum, Finset.mul_sum,
-      dft_single (4 * n) n (2 * k + 1) (x (n - 1)) (by omega)]
-  have hlast :
-      Complex.I * (x (n - 1) * dftKernel (4 * n) n (2 * k + 1)) =
-        x (n - 1) * ↑((-1 : ℝ) ^ k) := by
-    calc
-      Complex.I * (x (n - 1) * dftKernel (4 * n) n (2 * k + 1))
-          = x (n - 1) * (Complex.I * dftKernel (4 * n) n (2 * k + 1)) := by ring
-      _ = x (n - 1) * ↑((-1 : ℝ) ^ k) := by rw [I_mul_dftKernel_quarter_odd n k hn]
-  rw [hlast]
-  have hmid :
-      ∑ j ∈ Finset.range (n - 1),
-          Complex.I * dft (4 * n) (putPair (4 * n) (j + 1) (x j) true) (2 * k + 1) =
-        ∑ j ∈ Finset.range (n - 1),
-          x j * ↑(2 * Real.sin (Real.pi * ((j : ℝ) + 1) * ((k : ℝ) + 1 / 2) / (n : ℝ))) := by
-    refine Finset.sum_congr rfl fun j hj => ?_
-    rw [Finset.mem_range] at hj
-    rw [I_mul_dft_putPair_true (4 * n) (j + 1) (2 * k + 1) (x j) (by omega) (by omega)]
-    have hn0 : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
-    have hangle :
-        2 * Real.pi * (((j + 1 : ℕ) : ℝ) * ((2 * k + 1 : ℕ) : ℝ)) / ((4 * n : ℕ) : ℝ) =
-          Real.pi * ((j : ℝ) + 1) * ((k : ℝ) + 1 / 2) / (n : ℝ) := by
-      push_cast; field_simp [hn0]; ring
-    rw [hangle]
-  rw [hmid]
+  have hn0 : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
+  simp only [r2rViaC2c, isDst, ↓reduceIte, embeddingLen, outputBin, buildEmbedding, r2r, r2rCoeff]
+  rw [neg_im_re_eq_I_mul, dft_add, mul_add, dft_single _ n _ _ (by omega),
+      show Complex.I * (x (n - 1) * dftKernel (4 * n) n (2 * k + 1)) = x (n - 1) * ↑((-1 : ℝ) ^ k) by
+        rw [← mul_left_comm, I_mul_dftKernel_quarter_odd n k hn],
+      sum_I_mul_dft_putPair_true _ _ (· + 1) x (fun j => Real.pi * (j + 1) * (k + 1 / 2) / n)
+        (fun j hj => by rw [Finset.mem_range] at hj; omega)
+        (fun j _ => by push_cast; field_simp [hn0]; ring)]
   have hsplit : Finset.range n = insert (n - 1) (Finset.range (n - 1)) := by
     ext j; simp only [Finset.mem_range, Finset.mem_insert]; omega
   rw [hsplit, Finset.sum_insert (by simp)]
   simp only [↓reduceIte]
-  have hcongr :
+  have hc : ∑ j ∈ Finset.range (n - 1),
+      x j * ↑(if j = n - 1 then (-1 : ℝ) ^ k
+              else 2 * Real.sin (Real.pi * ((j : ℝ) + 1) * ((k : ℝ) + 1 / 2) / (n : ℝ))) =
       ∑ j ∈ Finset.range (n - 1),
-          x j * ↑(if j = n - 1 then (-1 : ℝ) ^ k
-                  else 2 * Real.sin (Real.pi * ((j : ℝ) + 1) * ((k : ℝ) + 1 / 2) / (n : ℝ))) =
-        ∑ j ∈ Finset.range (n - 1),
-          x j * ↑(2 * Real.sin (Real.pi * ((j : ℝ) + 1) * ((k : ℝ) + 1 / 2) / (n : ℝ))) := by
-    refine Finset.sum_congr rfl fun j hj => ?_
-    rw [Finset.mem_range] at hj
-    have hne : j ≠ n - 1 := by omega
-    simp [hne]
-  rw [hcongr]
-  ring
+        x j * ↑(2 * Real.sin (Real.pi * ((j : ℝ) + 1) * ((k : ℝ) + 1 / 2) / (n : ℝ))) :=
+    Finset.sum_congr rfl fun j hj => by
+      rw [Finset.mem_range] at hj; simp only [show j ≠ n - 1 by omega, ↓reduceIte]
+  rw [hc]; ring
 
 private lemma r2r_dstIV (n : ℕ) (x : ℕ → ℂ) (k : ℕ) (hn : 1 ≤ n) :
     r2rViaC2c .dstIV n x k = r2r .dstIV n x k := by
-  simp only [r2rViaC2c, isDst, ↓reduceIte,
-    embeddingLen, outputBin, buildEmbedding, r2r, r2rCoeff]
-  rw [neg_im_re_eq_I_mul, dft_sum, Finset.mul_sum]
-  refine Finset.sum_congr rfl fun j hj => ?_
-  rw [Finset.mem_range] at hj
-  rw [I_mul_dft_putPair_true (8 * n) (2 * j + 1) (2 * k + 1) (x j) (by omega) (by omega)]
   have hn0 : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
-  have hangle :
-      2 * Real.pi * (((2 * j + 1 : ℕ) : ℝ) * ((2 * k + 1 : ℕ) : ℝ)) / ((8 * n : ℕ) : ℝ) =
-        Real.pi * ((j : ℝ) + 1 / 2) * ((k : ℝ) + 1 / 2) / (n : ℝ) := by
-    push_cast; field_simp [hn0]; ring
-  rw [hangle]
+  simp only [r2rViaC2c, isDst, ↓reduceIte, embeddingLen, outputBin, buildEmbedding, r2r, r2rCoeff]
+  rw [neg_im_re_eq_I_mul]
+  exact sum_I_mul_dft_putPair_true _ _ (2 * · + 1) x
+    (fun j => Real.pi * (j + 1 / 2) * (k + 1 / 2) / n)
+    (fun j hj => by rw [Finset.mem_range] at hj; omega)
+    (fun j _ => by push_cast; field_simp [hn0]; ring)
 
 /-- `r2rViaC2c` satisfies `PencilSpec.r2r` for all 8 kinds, every valid length,
 every complex input `x`, and every output index `k`. -/

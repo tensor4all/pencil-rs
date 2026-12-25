@@ -27,17 +27,11 @@ theorem done_shape {j : Job n α} {x : Fin n → Member α} {ws : Fin n → Ws} 
     (h : j.invoke x ws = .done out failure y next) :
     (next = ws ∧ (out = .success ∨ out = .invalidSpectrum ∨ out = j.failedOutcome)) ∨
       out = .oopOverlapPanic := by
-  unfold Job.invoke at h
-  split_ifs at h
-  split at h
+  unfold Job.invoke at h; split_ifs at h; split at h
   · cases h
   · generalize j.halt = halt at h
-    cases halt <;> simp only [Job.publish, Reply.done.injEq] at h
-    · obtain ⟨rfl, -, -, rfl⟩ := h; simp
-    · obtain ⟨rfl, -, -, rfl⟩ := h; simp
-    · obtain ⟨rfl, -, -, rfl⟩ := h; simp
-    · obtain ⟨rfl, -, -, rfl⟩ := h; simp
-    · exact .inr h.1.symm
+    cases halt <;> simp only [Job.publish, Reply.done.injEq] at h <;>
+      obtain ⟨rfl, -, -, rfl⟩ := h <;> simp
 
 theorem contract_carrier {run : Run} {kind : Execution} {expected : α} {out : RunOutcome}
     {x y : Member α} {ws next : Workspace} (h : RunContract run kind expected out x y ws next) :
@@ -139,6 +133,22 @@ theorem busy_enabled {x : Fin n → Member α} {ws : Fin n → Ws} {j : Job n α
     have := congrArg (fun | Runner.busy _ _ _ k => k | _ => 0) eq
     simp at this
 
+private theorem runner_leaves_state {x : ℕ → Runner n α} (trace : runner.Trace x)
+    (fair : runner.Fair x) {i : ℕ} {s : Runner n α} (atState : x i = s)
+    (en : ∀ k ≥ i, x k = s → runner.Enabled s) :
+    ∃ k ≥ i, ∃ t, runner.next s t ∧ x (k + 1) = t := by
+  by_contra hstay
+  have fixed : ∀ k ≥ i, x k = s := fun k hk => by
+    induction k, hk using Nat.le_induction with
+    | base => exact atState
+    | succ k hk ih =>
+      rcases trace.2 k with step | same
+      · exact (hstay ⟨k, hk, _, ih ▸ step, rfl⟩).elim
+      · exact same.symm.trans ih
+  obtain ⟨k, hk, disabled | moved⟩ := fair i
+  · exact disabled (fixed k hk ▸ en k hk (fixed k hk))
+  · exact moved.2 ((fixed k hk).trans (fixed (k + 1) (by omega)).symm)
+
 /-- Weak fairness of the active call alone returns it, whatever the caller does
 next. The standalone in-place panic is `unwound`, which has no successor. This
 holds by construction: a busy call is a countdown over its route gates with a
@@ -149,44 +159,14 @@ theorem runner_active_returns {x : ℕ → Runner n α} (trace : runner.Trace x)
     (atCall : x i = .busy xs ws j l) : ∃ k ≥ i, ∃ y next, x k = .idle y next := by
   induction l generalizing i with
   | zero =>
-    by_contra no
-    have fixed : ∀ k ≥ i, x k = .busy xs ws j 0 := by
-      intro k hk
-      induction k, hk using Nat.le_induction with
-      | base => exact atCall
-      | succ k hk ih =>
-        rcases trace.2 k with step | same
-        · rw [ih] at step
-          generalize eq : x (k + 1) = t at step
-          cases step
-          exact (no ⟨k + 1, by omega, _, _, eq⟩).elim
-        · exact same.symm.trans ih
-    obtain ⟨k, hk, disabled | moved⟩ := fair i
-    · rw [fixed k hk] at disabled
-      exact disabled (busy_enabled (fixed k hk ▸ runner_busy (runner.reachable_at trace k)))
-    · exact moved.2 ((fixed k hk).trans (fixed (k + 1) (by omega)).symm)
+    obtain ⟨k, hk, t, step, eq⟩ := runner_leaves_state trace fair atCall fun k _ h =>
+      busy_enabled (h ▸ runner_busy (runner.reachable_at trace k))
+    cases step; exact ⟨k + 1, by omega, _, _, eq⟩
   | succ l ih =>
-    by_cases advance : ∃ k ≥ i, x k = .busy xs ws j l
-    · obtain ⟨k, hk, eq⟩ := advance
-      obtain ⟨k', hk', done⟩ := ih k eq
-      exact ⟨k', by omega, done⟩
-    have fixed : ∀ k ≥ i, x k = .busy xs ws j (l + 1) := by
-      intro k hk
-      induction k, hk using Nat.le_induction with
-      | base => exact atCall
-      | succ k hk prior =>
-        rcases trace.2 k with step | same
-        · rw [prior] at step
-          generalize eq : x (k + 1) = t at step
-          cases step
-          exact (advance ⟨k + 1, by omega, eq⟩).elim
-        · exact same.symm.trans prior
-    obtain ⟨k, hk, disabled | moved⟩ := fair i
-    · rw [fixed k hk] at disabled
-      exact (disabled ⟨_, .advance, fun eq => by
-        have := congrArg (fun | Runner.busy _ _ _ k => k | _ => 0) eq
-        simp at this⟩).elim
-    · exact (moved.2 ((fixed k hk).trans (fixed (k + 1) (by omega)).symm)).elim
+    obtain ⟨k, hk, t, step, eq⟩ := runner_leaves_state trace fair atCall fun k _ h =>
+      busy_enabled (h ▸ runner_busy (runner.reachable_at trace k))
+    cases step; obtain ⟨k', hk', done⟩ := ih (k + 1) eq
+    exact ⟨k', by omega, done⟩
 
 theorem unwound_stuck (x : Fin n → Member α) (j : Job n α) (o : Fin n) (t : Runner n α) :
     ¬ runner.next (.unwound x j o) t := by
@@ -286,6 +266,25 @@ theorem prepared_err {b : CBatch n m α} (prep : Prepared s.spec b.abs) (r : Fin
   simp only [Setup.spec, CBatch.abs] at h structural
   rwa [structural] at h
 
+omit [NeZero n] in
+private theorem out_ne_success_of_memberResult_some {k : ℕ} {out : RunOutcome}
+    {failure : Fin n → RankFailure} {y : Fin n → Member α} {next : Fin n → Ws}
+    {errors : Fin n → CollectionError}
+    (bad : memberResult k false (Reply.results (.done out failure y next)) = some errors) :
+    out ≠ .success ∧ errors = fun _ => .member k (outcomeError out) := by
+  have ne : out ≠ .success := by rintro rfl; simp [memberResult, Reply.results] at bad
+  obtain ⟨-, eq⟩ := memberResult_some bad
+  rw [results_some ne] at eq
+  exact ⟨ne, eq⟩
+
+private theorem executing_done_contract {b0 b : CBatch n m α} {k : ℕ} (h : k < m)
+    {out : RunOutcome} {failure : Fin n → RankFailure} {y : Fin n → Member α} {next : Fin n → Ws}
+    (inv : Inv s (.executing b0 b k))
+    (ran : (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work = .done out failure y next) :
+    Contract (s.job ⟨k, h⟩) (b.column ⟨k, h⟩) b.work (.done out failure y next) := by
+  have c := passed_contract (fun e eq => by rw [ran] at eq; cases eq) (executing_obliged s inv h)
+  rwa [ran] at c
+
 theorem reachable_inv {a : Machine n m α} (h : (system s).Reachable a) : Inv s a := by
   refine (system s).invariant (I := Inv s) ?_ ?_ h
   · rintro _ ⟨b, rfl, usable⟩; exact usable
@@ -302,51 +301,26 @@ theorem reachable_inv {a : Machine n m α} (h : (system s).Reachable a) : Inv s 
     · rw [show j = ⟨i, h⟩ from Fin.ext eq]; exact memberResult_none.mp ok r
   | @reject b i errors h bad =>
     obtain ⟨-, eq⟩ := memberResult_some bad
-    intro r k
-    rw [eq]
-    simp only
-    split <;> simp
+    intro r k; rw [eq]; dsimp only; split <;> simp
   | begin =>
     exact ⟨checking_prepared s inv, inv.2.1, Nat.zero_le _, rfl,
       fun r j hj => absurd hj (Nat.not_lt_zero _), fun r j _ => rfl⟩
   | @member b0 b k out failure y next h ran ok =>
+    have c := executing_done_contract s h inv ran
     obtain ⟨prep, usable, -, work, before, after⟩ := inv
-    have success := results_none (memberResult_none.mp ok)
-    subst success
-    have nextEq : next = b.work := by
-      rcases done_shape ran with ⟨e, -⟩ | bad
-      · exact e
-      · cases bad
-    have c := passed_contract (fun e eq => by rw [ran] at eq; cases eq)
-      (executing_obliged s ⟨prep, usable, h.le, work, before, after⟩ h)
-    rw [ran] at c
+    obtain rfl := results_none (memberResult_none.mp ok)
+    have nextEq : next = b.work := (done_shape ran).elim And.left (by simp)
     refine ⟨prep, usable, h, by simp [CBatch.update, nextEq, work], fun r j hj => ?_,
       fun r j hj => ?_⟩
     · by_cases eq : j = ⟨k, h⟩
-      · subst eq
-        obtain ⟨-, -, -, -, -, -, kindOk, yEq, -⟩ := c.2.1 r
-        simp only [CBatch.update, ite_true]
-        refine ⟨?_, kindOk⟩
-        rw [yEq]
-        simp only [Setup.job, CBatch.column]
-        rw [after r ⟨k, h⟩ le_rfl]
-      · have lt : j.val < k := by
-          have := Fin.val_ne_of_ne eq
-          simp only at this
-          omega
-        simp only [CBatch.update, eq, ite_false]
-        exact before r j lt
+      · subst eq; obtain ⟨-, -, -, -, -, -, kindOk, yEq, -⟩ := c.2.1 r
+        simpa [CBatch.update, yEq, Setup.job, CBatch.column, after r ⟨k, h⟩ le_rfl] using kindOk
+      · simpa [CBatch.update, eq] using before r j (Nat.lt_of_le_of_ne (Nat.lt_succ_iff.mp hj) (Fin.val_ne_of_ne eq))
     · have ne : j ≠ ⟨k, h⟩ := fun e => by subst e; simp at hj
-      simp only [CBatch.update, ne, ite_false]
-      exact after r j (by omega)
+      simpa [CBatch.update, ne] using after r j (by omega)
   | @fail _ _ _ out _ _ _ _ h ran calm bad =>
-    obtain ⟨-, eq⟩ := memberResult_some bad
-    have ne : out ≠ .success := by
-      rintro rfl
-      simp [memberResult, Reply.results] at bad
-    intro r i
-    rw [eq, results_some ne]
-    simp
+    obtain ⟨-, eq⟩ := out_ne_success_of_memberResult_some bad
+    intro r i; rw [eq]; simp
   | panic | finish => trivial
 
 omit [NeZero n] in
@@ -405,56 +379,33 @@ theorem fftCollection_perRank_labelled_refines {l : Label n m} {a b : Machine n 
   | agree | pass | member => rfl
   | @reject b i errors h bad =>
     obtain ⟨e, usable, -, prior⟩ := inv
-    obtain ⟨some, eq⟩ := memberResult_some bad
-    have label : errors = memberError s.spec b.abs ⟨i, h⟩ := by
-      rw [eq]
-      funext r
-      simp only [memberError, ← pre_spec s usable, ite_true]
-      rfl
-    rw [label]
-    refine .memberFailure e ⟨fun j hj r => ?_, ?_⟩
-    · rw [← pre_spec s usable]; exact prior j hj r
-    · obtain ⟨r, hr⟩ := some
-      exact ⟨r, by rwa [← pre_spec s usable]⟩
+    obtain ⟨⟨r, hr⟩, eq⟩ := memberResult_some bad
+    rw [show errors = memberError s.spec b.abs ⟨i, h⟩ by
+      rw [eq]; funext q; simp only [memberError, ← pre_spec s usable, ite_true]; rfl]
+    exact .memberFailure e ⟨fun j hj q => pre_spec s usable q j ▸ prior j hj q,
+      r, by rwa [← pre_spec s usable]⟩
   | begin => exact .begin (checking_prepared s inv)
   | @fail b0 b k out failure y next errors h ran calm bad =>
+    have c := executing_done_contract s h inv ran
+    have column := column_eq s h inv
     obtain ⟨prep, usable, -, work, before, after⟩ := inv
-    have ne : out ≠ .success := by
-      rintro rfl
-      simp [memberResult, Reply.results] at bad
-    obtain ⟨-, eq⟩ := memberResult_some bad
-    rw [results_some ne] at eq
-    simp only at eq
-    have c := passed_contract (fun e eq => by rw [ran] at eq; cases eq)
-      (executing_obliged s ⟨prep, usable, h.le, work, before, after⟩ h)
-    rw [ran] at c
-    have column : b.column ⟨k, h⟩ = b0.column ⟨k, h⟩ := column_eq s h
-      ⟨prep, usable, h.le, work, before, after⟩
+    obtain ⟨ne, eq⟩ := out_ne_success_of_memberResult_some bad
     refine CollectionStep.fail (k := ⟨k, h⟩) (errors := errors) prep
       ⟨⟨0, outcomeError out, by rw [eq]⟩, fun r => ⟨fun i hi => ?_, fun i hi => ?_⟩, .inr fun r => ?_⟩
-    · have ne : i ≠ ⟨k, h⟩ := fun e => by subst e; exact lt_irrefl _ hi
-      simp only [CBatch.abs, CBatch.update, ne, ite_false]
-      exact before r i hi
-    · have ne : i ≠ ⟨k, h⟩ := fun e => by subst e; exact lt_irrefl _ hi
-      simp only [CBatch.abs, CBatch.update, ne, ite_false]
-      exact after r i hi.le
+    · have ne : i ≠ ⟨k, h⟩ := Fin.ne_of_lt hi
+      simp only [CBatch.abs, CBatch.update, ne, ite_false]; exact before r i hi
+    · have ne : i ≠ ⟨k, h⟩ := (Fin.ne_of_lt hi).symm
+      simp only [CBatch.abs, CBatch.update, ne, ite_false]; exact after r i hi.le
     · have rc := c.2.1 r
-      rw [column, work] at rc
-      simp only [CBatch.abs, CBatch.update, ite_true]
-      rw [eq]
+      rw [column, work] at rc; simp only [CBatch.abs, CBatch.update, ite_true, eq]
       rcases done_shape ran with ⟨-, o | o | o⟩ | o
       · exact absurd o ne
       · subst o
         have kind := rc.2.2.2.2.2.2.1
         have op : s.run.inPlace = false := by
-          cases ip : s.run.inPlace
-          · rfl
-          · have := ((resource_none rc.2.1).2.1 ip).1
-            simp only [Setup.job] at kind this
-            simp [kind] at this
+          cases ip : s.run.inPlace <;> [rfl; (have := ((resource_none rc.2.1).2.1 ip).1; simp_all [Setup.job])]
         exact .inr ⟨op, .inl ⟨rfl, rc⟩⟩
-      · subst o
-        unfold Job.failedOutcome at rc ⊢
+      · subst o; unfold Job.failedOutcome at rc ⊢
         cases ip : s.run.inPlace <;> simp only [Setup.job, ip] at rc ⊢
         · exact .inr ⟨ip, .inr (.inl ⟨rfl, rc⟩)⟩
         · exact .inl ⟨ip, ⟨_, rfl⟩, rc⟩
@@ -489,39 +440,38 @@ def measure : Machine n m α → ℕ
   | .executing _ _ k => m + 1 - k
   | _ => 0
 
+private theorem enabled_of_move {l : Label n m} {a b : Machine n m α} (step : Move s l a b)
+    (hne : measure a ≠ measure b) : (system s).Enabled a :=
+  ⟨b, ⟨l, step⟩, fun eq => hne (eq ▸ rfl)⟩
+
 theorem collection_enabled {a : Machine n m α} (reach : (system s).Reachable a) (busy : ¬ done a) :
     (system s).Enabled a := by
   have inv := reachable_inv s reach
   cases a with
   | ready b =>
     cases he : entryError s.spec.headers s.spec.descriptor s.spec.run with
-    | none =>
-      exact ⟨_, ⟨_, .agree fun r => (entry_spec s r).trans he⟩, fun eq => by cases eq⟩
-    | some e =>
-      exact ⟨_, ⟨_, .refuse (errors := fun _ => e) fun r => (entry_spec s r).trans he⟩,
-        fun eq => by cases eq⟩
+    | none => exact enabled_of_move s (.agree fun r => (entry_spec s r).trans he) (by simp [measure])
+    | some e => exact enabled_of_move s (.refuse (errors := fun _ => e) fun r => (entry_spec s r).trans he) (by simp [measure])
   | checking b i =>
     by_cases h : i < m
     · cases hr : memberResult i true (fun r => s.pre b r ⟨i, h⟩) with
-      | none => exact ⟨_, ⟨_, .pass h hr⟩, fun eq => by injection eq with _ hi; omega⟩
-      | some errors => exact ⟨_, ⟨_, .reject h hr⟩, fun eq => by cases eq⟩
+      | none => exact enabled_of_move s (.pass h hr) (by simp [measure]; omega)
+      | some _ => exact enabled_of_move s (.reject h hr) (by simp [measure]; omega)
     · obtain rfl : i = m := by have := inv.2.2.1; omega
-      exact ⟨_, ⟨_, .begin⟩, fun eq => by cases eq⟩
+      exact enabled_of_move s .begin (by simp [measure]; omega)
   | executing b0 b k =>
     by_cases h : k < m
     · cases hr : (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work with
-      | rejected e =>
-        exact absurd hr (executing_invoke_not_rejected s h reach e)
-      | unwound o => exact ⟨_, ⟨_, .panic h (.inl ⟨o, hr⟩)⟩, fun eq => by cases eq⟩
+      | rejected e => exact absurd hr (executing_invoke_not_rejected s h reach e)
+      | unwound o => exact enabled_of_move s (.panic h (.inl ⟨o, hr⟩)) (by simp [measure]; omega)
       | done out failure y next =>
         by_cases ov : out = .oopOverlapPanic
-        · subst ov
-          exact ⟨_, ⟨_, .panic h (.inr ⟨_, _, _, hr⟩)⟩, fun eq => by cases eq⟩
+        · subst ov; exact enabled_of_move s (.panic h (.inr ⟨_, _, _, hr⟩)) (by simp [measure]; omega)
         · cases mr : memberResult k false (Reply.results (.done out failure y next)) with
-          | none => exact ⟨_, ⟨_, .member h hr mr⟩, fun eq => by injection eq with _ _ hk; omega⟩
-          | some errors => exact ⟨_, ⟨_, .fail h hr ov mr⟩, fun eq => by cases eq⟩
+          | none => exact enabled_of_move s (.member h hr mr) (by simp [measure]; omega)
+          | some _ => exact enabled_of_move s (.fail h hr ov mr) (by simp [measure]; omega)
     · obtain rfl : k = m := by have := inv.2.2.1; omega
-      exact ⟨_, ⟨_, .finish⟩, fun eq => by cases eq⟩
+      exact enabled_of_move s .finish (by simp [measure])
   | returned | aborted => exact absurd trivial busy
 
 theorem collection_terminates : (system s).Terminates done measure Nat.lt := by

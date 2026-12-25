@@ -170,49 +170,37 @@ theorem advance_valid {c : Container} {seen p r q}
     (h : inspect c seen p = .advance r q) :
     p + 105 ≤ q ∧ q ≤ c.size ∧ r.fields.name ∉ seen ∧ nextOffset c.size p r = some q := by
   generalize ha : c.atOffset p = a at *
-  unfold inspect at h
-  rw [ha] at h
-  dsimp only at h
-  iterate 5
-    split at h
-    · contradiction
+  unfold inspect at h; rw [ha] at h; dsimp only at h
   cases check : checkRecord a.fields a.metadataLen (some a.payload) with
-  | none => rw [check] at h; contradiction
+  | none => rw [check] at h; split_ifs at h
   | some pair =>
     obtain ⟨bytes, supported⟩ := pair
-    rw [check] at h
-    cases supported <;> simp only [Bool.not_false, Bool.not_true] at h <;> split_ifs at h
-    cases h
-    exact finish bytes check (not_not.mp ‹¬¬validHeader c.size p a›) ‹a.fields.name ∉ seen›
+    rw [check] at h; dsimp only at h
+    split_ifs at h with h1 h2 h3 h4 h5 h6 h7 h8
+    obtain ⟨rfl, rfl⟩ := Decision.advance.inj h
+    obtain rfl : supported = true := by cases supported <;> simp_all
+    exact finish bytes check h3 h5
 where
   finish {a : Candidate} (bytes : ℕ)
       (check : checkRecord a.fields a.metadataLen (some a.payload) = some (bytes, true))
       (header : validHeader c.size p a) (fresh : a.fields.name ∉ seen) :
       p + 105 ≤ p + a.total ∧ p + a.total ≤ c.size ∧ (a.record p).fields.name ∉ seen ∧
       nextOffset c.size p (a.record p) = some (p + a.total) := by
-    obtain ⟨_, _, namePos, _, _, fits, repr, total⟩ := header
-    have layout : a.metadataLen = a.fields.meta ∧ 24 ≤ a.metadataLen := by
-      by_cases valid : recordLayout a.fields.global.length a.fields.extra.length a.metadataLen = true
-      · simp only [recordLayout, decide_eq_true_eq] at valid
-        unfold Fields.meta; exact ⟨valid.2.2, by omega⟩
-      · simp [checkRecord, valid] at check
-    have payload : checkRecord a.fields a.fields.meta none = some (a.payload, true) := by
-      rw [layout.1] at check
-      cases eq : checkedScalar a.fields with
-      | none => simp [checkRecord, eq] at check
-      | some pair =>
-        by_cases ok : recordLayout a.fields.global.length a.fields.extra.length a.fields.meta = true
-        · by_cases right : a.payload = pair.1
-          · simp [checkRecord, eq, ok, right] at check ⊢
-            rw [check]
-          · simp [checkRecord, eq, ok, right] at check
-        · simp [checkRecord, eq, ok] at check
+    obtain ⟨_, _, _, _, _, fits, repr, total⟩ := header
+    simp only [checkRecord, bind, Option.bind_eq_some_iff, Option.some.injEq, pure] at check
+    obtain ⟨_, hlay, _, hsc, _, hpay, ⟨⟩⟩ := check
+    have hlay' : recordLayout a.fields.global.length a.fields.extra.length a.metadataLen = true := by
+      simp [guard] at hlay; exact hlay
+    obtain ⟨_, _, hm⟩ := of_decide_eq_true hlay'
+    have hmeta : a.fields.meta = a.metadataLen := by unfold Fields.meta; omega
+    obtain rfl : a.payload = bytes := by simp [guard] at hpay; exact hpay
+    have payload : checkRecord a.fields a.metadataLen none = some (a.payload, true) := by
+      simp [checkRecord, hlay', hsc, guard]
     refine ⟨by omega, fits, fresh, ?_⟩
-    simp only [nextOffset, Candidate.record, acceptRecord, payload, layout.1]
-    simp only [layout.1] at total
-    have eq : p + 72 + a.fields.name.length + a.fields.meta + a.payload + 8 = p + a.total := by omega
     norm_num at repr
-    simp [eq, fits, repr]
+    simp [nextOffset, Candidate.record, acceptRecord, hmeta, payload, guard,
+      show p + 72 + a.fields.name.length + a.metadataLen + a.payload + 8 = p + a.total by omega,
+      fits, repr]
 
 private theorem checkRecord_some_facts (f : Fields) (metadata payload bytes : ℕ)
     (supported : Bool) (h : checkRecord f metadata (some payload) = some (bytes, supported)) :
@@ -329,77 +317,59 @@ theorem inspect_refines_namedCatalogRecordContract (kind : CatalogKind)
         seen (c.atOffset p).fields.name (c.atOffset p).fields.global (c.atOffset p).fields.extra
         (c.atOffset p).metadataLen (c.atOffset p).payload
         (c.atOffset p).fields.typ (c.atOffset p).fields.width (c.atOffset p).committed o := by
-  rcases hread with ⟨hheaderRead, hbodyRead, hmarkerRead⟩
+  rcases hread with ⟨hHR, hBR, hMR⟩
   generalize ha : c.atOffset p = a at *
-  have hInv : namedCatalogRecordValid wordMax (decide (validHeader c.size p a))
-      (validName a.fields.name) seen a.fields.name a.fields.global a.fields.extra a.metadataLen
-      a.payload a.fields.typ a.fields.width a.committed = false →
-      NamedCatalogRecordContract kind wordMax (decide (validHeader c.size p a))
+  have hStop (hd : inspect c seen p = .stop)
+      (hbad : namedCatalogRecordValid wordMax (decide (validHeader c.size p a))
         (validName a.fields.name) seen a.fields.name a.fields.global a.fields.extra a.metadataLen
-        a.payload a.fields.typ a.fields.width a.committed .invalidTail := by
-    intro hv; rcases hkind with rfl | rfl <;> simp [NamedCatalogRecordContract, CatalogScalarContract, hv]
-  unfold inspect; rw [ha]; dsimp only
+        a.payload a.fields.typ a.fields.width a.committed = false ∨
+        PublicScalarCodes .namedMpi a.fields.typ a.fields.width = .unknown) :
+      ∃ o, (inspect c seen p).toCatalogScalarOutcome = some o ∧
+        NamedCatalogRecordContract kind wordMax (decide (validHeader c.size p a))
+          (validName a.fields.name) seen a.fields.name a.fields.global a.fields.extra a.metadataLen
+          a.payload a.fields.typ a.fields.width a.committed o := by
+    refine ⟨.invalidTail, by simp [hd, Decision.toCatalogScalarOutcome], ?_⟩
+    rcases hkind with rfl | rfl <;> rcases hbad with h | h <;>
+      simp [NamedCatalogRecordContract, CatalogScalarContract, CatalogKind.format, h]
   by_cases hshort : c.size - p < 72
-  · have hnot : ¬ validHeader c.size p a := fun hv => by have := validHeader_has_room hv; omega
-    exact ⟨.invalidTail, by simp [hshort, Decision.toCatalogScalarOutcome],
-      hInv (by simp [namedCatalogRecordValid, hnot])⟩
-  · by_cases hvalid : validHeader c.size p a
-    · have hframeTrue : decide (validHeader c.size p a) = true := decide_eq_true_eq.mpr hvalid
-      by_cases hdup : a.fields.name ∈ seen
-      · exact ⟨.invalidTail,
-          by simp [hshort, hheaderRead, hvalid, hbodyRead, hdup, Decision.toCatalogScalarOutcome],
-          hInv (by simp [namedCatalogRecordValid, hframeTrue, hdup])⟩
-      · cases hcheck : checkRecord a.fields a.metadataLen (some a.payload) with
-        | none =>
-          refine ⟨.invalidTail,
-            by simp [hshort, hheaderRead, hvalid, hbodyRead, hdup, Decision.toCatalogScalarOutcome], ?_⟩
-          rcases checkRecord_none_invalid_or_unknown a.fields (decide (validHeader c.size p a))
-              seen a.metadataLen a.payload a.committed hcheck with hbad | hunknown
-          · exact hInv hbad
-          · have hspec : PublicScalarCodes .namedMpi a.fields.typ a.fields.width = .unknown :=
-              (scalarStatus_refines_spec .namedMpi _ _).symm.trans hunknown
-            rcases hkind with rfl | rfl <;>
-              simp [NamedCatalogRecordContract, CatalogScalarContract, CatalogKind.format, hspec]
-        | some pair =>
-          obtain ⟨bytes, supported⟩ := pair
-          cases hcommit : a.committed with
-          | false =>
-            exact ⟨.invalidTail,
-              by simp [hshort, hheaderRead, hvalid, hbodyRead, hdup, hmarkerRead,
-                Decision.toCatalogScalarOutcome],
-              by simpa [hcommit] using hInv (by simp [namedCatalogRecordValid, hframeTrue, hcommit])⟩
-          | true =>
-            have hrecord := by
-              simpa [hcommit] using checkRecord_some_namedValid a.fields
-                (decide (validHeader c.size p a)) seen a.metadataLen a.payload bytes supported
-                a.committed hframeTrue hcommit hdup hcheck
-            obtain ⟨_, _, _, _, _, ⟨_, _, _, _, _, hknown, hsupported⟩⟩ :=
-              checkRecord_some_facts a.fields a.metadataLen a.payload bytes supported hcheck
-            have hstatus_spec : ∀ st, scalarStatusImpl .namedMpi a.fields.typ a.fields.width = st →
-                PublicScalarCodes .namedMpi a.fields.typ a.fields.width = st :=
-              fun st hs => (scalarStatus_refines_spec .namedMpi _ _).symm.trans hs
-            cases hs : supported with
-            | true =>
-              have hst : PublicScalarCodes .namedMpi a.fields.typ a.fields.width = .supported :=
-                hstatus_spec _ (by cases h : scalarStatusImpl .namedMpi a.fields.typ a.fields.width <;>
-                  simp_all)
-              refine ⟨.accept, by simp [hshort, hheaderRead, hvalid, hbodyRead, hdup, hmarkerRead,
-                Decision.toCatalogScalarOutcome], ?_⟩
-              rcases hkind with rfl | rfl <;>
-                simp [NamedCatalogRecordContract, CatalogScalarContract, CatalogKind.format,
-                  hrecord, hst]
-            | false =>
-              have hst : PublicScalarCodes .namedMpi a.fields.typ a.fields.width = .retired :=
-                hstatus_spec _ (by cases h : scalarStatusImpl .namedMpi a.fields.typ a.fields.width <;>
-                  simp_all)
-              refine ⟨.unsupportedScalar, by simp [hshort, hheaderRead, hvalid, hbodyRead, hdup,
-                hmarkerRead, Decision.toCatalogScalarOutcome], ?_⟩
-              rcases hkind with rfl | rfl <;>
-                simp [NamedCatalogRecordContract, CatalogScalarContract, CatalogKind.format,
-                  hrecord, hst]
-    · exact ⟨.invalidTail,
-        by simp [hshort, hheaderRead, hvalid, Decision.toCatalogScalarOutcome],
-        hInv (by simp [namedCatalogRecordValid, hvalid])⟩
+  · have hnv : ¬validHeader c.size p a := fun hv => absurd (validHeader_has_room hv) (by omega)
+    exact hStop (by simp [inspect, hshort]) (.inl (by simp [namedCatalogRecordValid, hnv]))
+  by_cases hvalid : validHeader c.size p a
+  · have hframe : decide (validHeader c.size p a) = true := decide_eq_true hvalid
+    by_cases hdup : a.fields.name ∈ seen
+    · exact hStop (by simp [inspect, ha, hshort, hHR, hvalid, hBR, hdup])
+        (.inl (by simp [namedCatalogRecordValid, hframe, hdup]))
+    cases hcheck : checkRecord a.fields a.metadataLen (some a.payload) with
+    | none =>
+      exact hStop (by simp [inspect, ha, hshort, hHR, hvalid, hBR, hdup, hcheck])
+        ((checkRecord_none_invalid_or_unknown a.fields _ seen _ _ a.committed hcheck).imp_right
+          fun hu => (scalarStatus_refines_spec .namedMpi _ _).symm.trans hu)
+    | some pair =>
+      obtain ⟨bytes, supported⟩ := pair
+      by_cases hcommit : a.committed = true
+      · have hrec := checkRecord_some_namedValid a.fields _ seen
+          a.metadataLen a.payload bytes supported a.committed hframe hcommit hdup hcheck
+        obtain ⟨_, _, _, _, _, _, _, _, _, _, hknown, hsup⟩ :=
+          checkRecord_some_facts a.fields a.metadataLen a.payload bytes supported hcheck
+        have hsc := (scalarStatus_refines_spec .namedMpi a.fields.typ a.fields.width).symm
+        cases hs : supported
+        · have hst : PublicScalarCodes .namedMpi a.fields.typ a.fields.width = .retired :=
+            hsc.trans (by cases h : scalarStatusImpl .namedMpi a.fields.typ a.fields.width <;> simp_all)
+          refine ⟨.unsupportedScalar, by simp [inspect, ha, hshort, hHR, hvalid, hBR, hdup, hcheck,
+            hMR, hcommit, hs, Decision.toCatalogScalarOutcome], ?_⟩
+          rcases hkind with rfl | rfl <;>
+            simp [NamedCatalogRecordContract, CatalogScalarContract, CatalogKind.format, hrec, hst]
+        · have hst : PublicScalarCodes .namedMpi a.fields.typ a.fields.width = .supported :=
+            hsc.trans (by cases h : scalarStatusImpl .namedMpi a.fields.typ a.fields.width <;> simp_all)
+          refine ⟨.accept, by simp [inspect, ha, hshort, hHR, hvalid, hBR, hdup, hcheck,
+            hMR, hcommit, hs, Decision.toCatalogScalarOutcome], ?_⟩
+          rcases hkind with rfl | rfl <;>
+            simp [NamedCatalogRecordContract, CatalogScalarContract, CatalogKind.format, hrec, hst]
+      · have hcf : a.committed = false := Bool.eq_false_iff.mpr hcommit
+        exact hStop (by simp [inspect, ha, hshort, hHR, hvalid, hBR, hdup, hcheck, hMR, hcf])
+          (.inl (by simp [namedCatalogRecordValid, hcf]))
+  · exact hStop (by simp [inspect, ha, hshort, hHR, hvalid])
+      (.inl (by simp [namedCatalogRecordValid, hvalid]))
 
 def scan (c : Container) : ℕ → ℕ → List Bytes → Except ScanStatus (List Record × ℕ)
   | 0, p, _ => if p < c.size then .error .recordLimit else .ok ([], p)
@@ -493,6 +463,20 @@ theorem scanRoot_limit_precedes_tail {c : Container} {limit p seen}
     (reach : Prefix c limit p seen) (more : p < c.size) : scanRoot c limit = .error .recordLimit :=
   prefix_error reach 0 (by simp [scan, more])
 
+private theorem scan_retired_at {c : Container} {p seen left bytes}
+    (long : 72 ≤ c.size - p) (valid : validHeader c.size p (c.atOffset p))
+    (header : (c.atOffset p).headerRead = true) (body : (c.atOffset p).bodyRead = true)
+    (fresh : (c.atOffset p).fields.name ∉ seen)
+    (check : checkRecord (c.atOffset p).fields (c.atOffset p).metadataLen
+      (some (c.atOffset p).payload) = some (bytes, false))
+    (marker : (c.atOffset p).markerRead = true) :
+    scan c (left + 1) p seen =
+      if (c.atOffset p).committed then .error (.unsupportedScalar (c.atOffset p).fields.typ)
+      else .ok ([], p) := by
+  have more : p < c.size := by omega
+  cases h : (c.atOffset p).committed <;>
+    simp [scan, more, inspect, not_lt.mpr long, valid, header, body, fresh, check, marker, h]
+
 theorem scanRoot_retired_scalar_not_tail {c : Container} {n p seen limit bytes}
     (reach : Prefix c n p seen) (room : n < limit) (long : 72 ≤ c.size - p)
     (valid : validHeader c.size p (c.atOffset p))
@@ -502,11 +486,10 @@ theorem scanRoot_retired_scalar_not_tail {c : Container} {n p seen limit bytes}
       (some (c.atOffset p).payload) = some (bytes, false))
     (marker : (c.atOffset p).markerRead = true) (commit : (c.atOffset p).committed = true) :
     scanRoot c limit = .error (.unsupportedScalar (c.atOffset p).fields.typ) := by
-  obtain ⟨left, eq⟩ := Nat.exists_eq_add_of_le room
-  rw [eq, Nat.succ_add]
-  apply prefix_error reach (left + 1)
-  have more : p < c.size := by omega
-  simp [scan, more, inspect, not_lt.mpr long, valid, header, body, fresh, check, marker, commit]
+  obtain ⟨left, rfl⟩ := Nat.exists_eq_add_of_le room
+  rw [Nat.succ_add]
+  exact prefix_error reach (left + 1) (by
+    simpa [commit] using scan_retired_at long valid header body fresh check marker)
 
 /-- The commit marker is checked before support: an uncommitted retired
 record ends the scan as a tail instead of failing. -/
@@ -519,12 +502,10 @@ theorem scanRoot_uncommitted_retired_is_tail {c : Container} {n p seen limit byt
       (some (c.atOffset p).payload) = some (bytes, false))
     (marker : (c.atOffset p).markerRead = true) (uncommitted : (c.atOffset p).committed = false) :
     ∃ rs, scanRoot c limit = .ok (rs, p) := by
-  obtain ⟨left, eq⟩ := Nat.exists_eq_add_of_le room
-  rw [eq, Nat.succ_add]
-  have more : p < c.size := by omega
-  obtain ⟨pre, ok⟩ := prefix_ok reach (left + 1) (rs := []) (q := p)
-    (by simp [scan, more, inspect, not_lt.mpr long, valid, header, body, fresh, check, marker,
-      uncommitted])
+  obtain ⟨left, rfl⟩ := Nat.exists_eq_add_of_le room
+  rw [Nat.succ_add]
+  obtain ⟨pre, ok⟩ := prefix_ok reach (left + 1) (rs := []) (q := p) (by
+    simpa [uncommitted] using scan_retired_at long valid header body fresh check marker)
   exact ⟨pre ++ [], ok⟩
 
 /-! ## Catalog wire encoding -/

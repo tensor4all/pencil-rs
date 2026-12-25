@@ -695,20 +695,15 @@ theorem rustMany_refines_spec : (rustMany R (α := α)).Refines (manySystem R) (
     have h := rustMany_labelled R reach step
     cases eq : projectLabel R t label with
     | none => rw [eq] at h; exact Or.inr h
-    | some event =>
-      obtain ⟨op, out⟩ := event
-      rw [eq] at h
-      exact Or.inl ⟨op, out, h⟩
+    | some ev => rw [eq] at h; exact Or.inl ⟨ev.1, ev.2, h⟩
 
 theorem unrestricted_storage_breaks_tail {i : Fin k} (j : Fin R.storageLen)
     (tail : R.activeLen i ≤ j.val) :
     let before := fun _ : Fin R.storageLen => 0
     let after := Function.update before j 1
     ¬ ManyStep R (.write .commitInPlaceWrite i (takeActive R i after)) .ok
-      (.writing i, before) (.valid i, after) := by
-  intro before after h
-  have bad : after j = 0 := many_write_preserves_tail R h j tail
-  simp [after] at bad
+      (.writing i, before) (.valid i, after) := fun h => by
+  simpa using many_write_preserves_tail R h j tail
 
 theorem guard_witness (i : Fin k) (b : Buffer R α) :
     let start : Concrete R α := ⟨.valid i, none, b⟩
@@ -716,9 +711,8 @@ theorem guard_witness (i : Fin k) (b : Buffer R α) :
     let failed : Concrete R α := ⟨.poisoned, none, b⟩
     (rustMany R).init start ∧ (rustMany R).next start guard ∧
       RustManyStep R (.call (.abortOrUnwindInPlaceWrite, .errorOrUnwind)) guard failed ∧
-      (rustMany R).next failed start := by
-  exact ⟨⟨i, b, rfl⟩, ⟨_, .beginWrite⟩, .invalidCommit k le_rfl,
-    ⟨_, .overwrite rfl (fun _ _ => rfl)⟩⟩
+      (rustMany R).next failed start :=
+  ⟨⟨i, b, rfl⟩, ⟨_, .beginWrite⟩, .invalidCommit k le_rfl, ⟨_, .overwrite rfl fun _ _ => rfl⟩⟩
 
 theorem complete_overwrite {raw : RustLayoutState k} {i : Fin k} {before after : Buffer R α}
     {values : Fin (R.activeLen i) → α}
@@ -747,25 +741,25 @@ noncomputable def tailRegistry : ManyRegistry 2 1 2 where
   spatial i := spatialOrder (samplePencil i) _ (fun _ => Nat.zero_lt_succ 1)
   extraShape := []
   capacity := 1
-  fits := by
-    apply Finset.sup_le
-    intro i _
-    simp only [Transpose.Layout.localLen, Fin.prod_univ_two, List.prod_nil, mul_one]
-    rcases show i = 0 ∨ i = 1 by omega with rfl | rfl <;> decide
+  fits := Finset.sup_le fun i _ => by
+    rcases show i = 0 ∨ i = 1 by omega with rfl | rfl <;>
+      (simp only [Transpose.Layout.localLen, Fin.prod_univ_two, List.prod_nil, mul_one]; decide)
+
+private theorem tailRegistry_activeLen :
+    tailRegistry.activeLen 0 = 0 ∧ tailRegistry.activeLen 1 = 1 := by
+  constructor <;>
+    (simp only [ManyRegistry.activeLen, tailRegistry, Transpose.Layout.localLen,
+      Fin.prod_univ_two, List.prod_nil, mul_one]; decide)
 
 theorem stage_error_not_complete :
     let b := fun _ : Fin tailRegistry.storageLen => 0
     let s : Concrete tailRegistry ℕ := ⟨.valid 0, none, b⟩
     let t : Concrete tailRegistry ℕ := ⟨.valid 1, none, b⟩
     RustManyStep tailRegistry (.activateOnStageError 1) s t ∧
-    ¬ RustManyStep tailRegistry (.call (.write .overwriteWith 1 (fun _ => 1), .ok)) s t := by
-  intro b s t
-  have positive : 0 < tailRegistry.activeLen 1 := by
-    simp only [ManyRegistry.activeLen, tailRegistry, Transpose.Layout.localLen,
-      Fin.prod_univ_two, List.prod_nil, mul_one]; decide
-  refine ⟨.activate (fun _ _ => rfl), ?_⟩
-  intro step
-  exact Nat.zero_ne_one (congrFun (complete_overwrite tailRegistry step) ⟨0, positive⟩)
+    ¬ RustManyStep tailRegistry (.call (.write .overwriteWith 1 (fun _ => 1), .ok)) s t :=
+  ⟨.activate fun _ _ => rfl, fun step =>
+    Nat.zero_ne_one (congrFun (complete_overwrite tailRegistry step)
+      ⟨0, by rw [tailRegistry_activeLen.2]; decide⟩)⟩
 
 theorem reachable_bad_tail :
     ∃ j : Fin tailRegistry.storageLen,
@@ -776,24 +770,14 @@ theorem reachable_bad_tail :
         ⟨.poisoned, some (0, before), after⟩ ∧
       ¬ ManyStep tailRegistry (.write .commitInPlaceWrite 0 (takeActive tailRegistry 0 after)) .ok
         (.writing 0, before) (.valid 0, after) := by
-  have h0 : tailRegistry.activeLen 0 = 0 := by
-    simp only [ManyRegistry.activeLen, tailRegistry, Transpose.Layout.localLen,
-      Fin.prod_univ_two, List.prod_nil, mul_one]; decide
-  have h1 : tailRegistry.activeLen 1 = 1 := by
-    simp only [ManyRegistry.activeLen, tailRegistry, Transpose.Layout.localLen,
-      Fin.prod_univ_two, List.prod_nil, mul_one]; decide
-  have size := tailRegistry.activeLen_le 1
-  rw [h1] at size
-  let j : Fin tailRegistry.storageLen := ⟨0, size⟩
+  obtain ⟨h0, h1⟩ := tailRegistry_activeLen
+  let j : Fin tailRegistry.storageLen :=
+    ⟨0, by have := tailRegistry.activeLen_le 1; rw [h1] at this; exact this⟩
   have hj : tailRegistry.activeLen 0 ≤ j.val := by rw [h0]
-  refine ⟨j, ?_, ?_, unrestricted_storage_breaks_tail _ j hj⟩
-  · obtain ⟨start, step, _⟩ := guard_witness tailRegistry 0 (fun _ => 0)
-    exact (rustMany tailRegistry).advance ((rustMany tailRegistry).initial start) step
-  · intro step
-    cases step with
-    | storageMut within =>
-      have bad := within j hj
-      simp at bad
+  obtain ⟨start, step, _⟩ := guard_witness tailRegistry 0 (fun _ => 0)
+  exact ⟨j, (rustMany tailRegistry).advance ((rustMany tailRegistry).initial start) step,
+    fun | .storageMut within => by simpa using within j hj,
+    unrestricted_storage_breaks_tail _ j hj⟩
 
 end Guards
 
@@ -854,31 +838,29 @@ def peak (xs : List NormScalar) := (magnitudes xs).foldl max 0
 def localScale (xs : List NormScalar) : NormMag :=
   if xs.any (fun v => decide (v.mag = .posInf)) then .posInf else .finite (peak xs)
 
+private theorem stream_append (xs : List NormScalar) (v : NormScalar) :
+    stream (xs ++ [v]) = (stream xs).push v := by simp [stream, List.foldl_append]
+
+private theorem peak_append (xs : List NormScalar) (v : NormScalar) :
+    peak (xs ++ [v]) = max (peak xs) v.mag.value := by simp [peak, magnitudes, List.foldl_append]
+
 theorem stream_summary (xs : List NormScalar) :
     (stream xs).scale = localScale xs ∧ ∀ i, (stream xs).flags i = xs.any (fun v => v.flags i) := by
   induction xs using List.reverseRecOn with
   | nil => exact ⟨rfl, fun _ => rfl⟩
   | append_singleton xs v ih =>
-    have append : stream (xs ++ [v]) = (stream xs).push v := by simp [stream, List.foldl_append]
-    rw [append]
-    constructor
-    · have mx : peak (xs ++ [v]) = max (peak xs) v.mag.value := by
-        simp [peak, magnitudes, List.foldl_append]
-      unfold NormState.push
-      simp only [ih.1, localScale, mx, List.any_append, List.any_cons, List.any_nil,
-        Bool.or_false]
-      cases xs.any (fun v => decide (v.mag = .posInf)) <;> cases v.mag <;>
-        simp [NormMag.value]
+    rw [stream_append]
+    refine ⟨?_, fun i => ?_⟩
+    · simp only [NormState.push, ih.1, localScale, peak_append, List.any_append, List.any_cons,
+        List.any_nil, Bool.or_false]
+      cases xs.any (fun v => decide (v.mag = .posInf)) <;> cases v.mag <;> simp [NormMag.value]
       split_ifs with hz hl
-      · subst_vars; simp
-      · rw [max_eq_right hl.le]
-      · rw [max_eq_left (le_of_not_gt hl)]
-    · intro i
-      have flags (st : NormState) (x : NormScalar) :
-          (st.push x).flags i = (st.flags i || x.flags i) := by
+      · subst hz; simp
+      · exact congrArg _ (max_eq_right hl.le).symm
+      · exact congrArg _ (max_eq_left (le_of_not_gt hl)).symm
+    · have hf : ((stream xs).push v).flags i = ((stream xs).flags i || v.flags i) := by
         unfold NormState.push; split <;> first | rfl | (split_ifs <;> rfl)
-      rw [flags, ih.2]
-      simp
+      simp [hf, ih.2]
 
 private theorem rescale (a b : ℝ≥0) (hb : b ≠ 0) : b ^ 2 * (a / b) ^ 2 = a ^ 2 := by
   rw [← mul_pow, mul_div_cancel₀ _ hb]
@@ -890,25 +872,19 @@ theorem normState_push_finite_invariant (xs : List NormScalar)
   induction xs using List.reverseRecOn with
   | nil => simp [stream, initialNorm, peak, magnitudes]
   | append_singleton xs v ih =>
-    obtain ⟨hs, hsum⟩ := ih (fun x hx => finite x (List.mem_append_left _ hx))
+    obtain ⟨hs, hsum⟩ := ih fun x hx => finite x (List.mem_append_left _ hx)
     obtain ⟨a, ha⟩ := (finite v (by simp)).2
-    have hm : magnitudes (xs ++ [v]) = magnitudes xs ++ [a] := by
-      simp [magnitudes, ha, NormMag.value]
-    have mx : peak (xs ++ [v]) = max (peak xs) a := by
-      simp [peak, hm, List.foldl_append]
-    have append : stream (xs ++ [v]) = (stream xs).push v := by simp [stream, List.foldl_append]
-    rw [append, mx, hm, List.map_append, List.sum_append, ← hsum]
-    simp only [NormState.push, ha, hs, List.map_cons, List.map_nil, List.sum_cons,
-      List.sum_nil, add_zero]
+    rw [stream_append, peak_append, magnitudes, List.map_append, List.map_append, List.sum_append,
+      ← magnitudes, ← hsum]
+    simp only [NormState.push, ha, hs, NormMag.value, List.map_singleton, List.sum_singleton]
     split_ifs with z inc
     · subst a; simp
     · rw [max_eq_right inc.le]
-      refine ⟨rfl, ?_⟩
-      dsimp only
-      rw [mul_add, mul_one, mul_left_comm _ (stream xs).ssq, rescale _ _ z, add_comm, mul_comm]
-    · have hp : peak xs ≠ 0 := ne_of_gt (lt_of_lt_of_le (pos_of_ne_zero z) (le_of_not_gt inc))
-      rw [max_eq_left (le_of_not_gt inc)]
-      exact ⟨rfl, by dsimp only; rw [mul_add, rescale _ _ hp]⟩
+      exact ⟨rfl, by dsimp only; rw [mul_add, mul_one, mul_left_comm _ (stream xs).ssq,
+        rescale _ _ z, add_comm, mul_comm]⟩
+    · rw [max_eq_left (le_of_not_gt inc)]
+      exact ⟨rfl, by dsimp only; rw [mul_add, rescale _ _
+        (ne_of_gt ((pos_of_ne_zero z).trans_le (le_of_not_gt inc)))]⟩
 
 variable {ι : Type} (R : Finset ι) (shards : ι → List NormScalar)
 
@@ -985,11 +961,8 @@ private theorem peak_zero (xs : List NormScalar) :
   induction xs using List.reverseRecOn with
   | nil => simp [peak, magnitudes]
   | append_singleton xs v ih =>
-    have mx : peak (xs ++ [v]) = max (peak xs) v.mag.value := by
-      simp [peak, magnitudes, List.foldl_append]
     have hz (x y : ℝ≥0) : max x y = 0 ↔ x = 0 ∧ y = 0 := sup_eq_bot_iff
-    rw [mx, hz, ih]
-    simp [or_imp, forall_and]
+    rw [peak_append, hz, ih]; simp [or_imp, forall_and]
 
 private theorem scale_zero (noInf : dataScale R shards ≠ .posInf) :
     dataScale R shards = .finite 0 ↔ ∀ r ∈ R, ∀ x ∈ shards r, x.mag.value = 0 := by
@@ -1118,24 +1091,19 @@ private theorem finish_exact (finite : ∀ r ∈ R, ∀ x ∈ shards r, x.IsFini
 
 theorem scaledL2Norm_eq_exact (finite : ∀ r ∈ R, ∀ x ∈ shards r, x.IsFinite)
     (count : ℕ) (hc : count = ∑ r ∈ R, (shards r).length) :
-    (normValuesReduce R shards count).value = some (exactL2Norm R (magnitudes ∘ shards)) := by
-  refine finish_exact R shards finite _ ?_ count hc
-  intro b nz
-  rw [scaledSum, Finset.mul_sum]
-  apply Finset.sum_congr rfl
-  intro r _
-  rw [← List.sum_map_mul_left]
-  simp only [rescale _ _ nz]
+    (normValuesReduce R shards count).value = some (exactL2Norm R (magnitudes ∘ shards)) :=
+  finish_exact R shards finite _ (fun b nz => by
+    rw [scaledSum, Finset.mul_sum]
+    exact Finset.sum_congr rfl fun r _ => by rw [← List.sum_map_mul_left]; simp [rescale _ _ nz])
+    count hc
 
 theorem normState_finish_eq_exact (finite : ∀ r ∈ R, ∀ x ∈ shards r, x.IsFinite)
     (count : ℕ) (hc : count = ∑ r ∈ R, (shards r).length) :
     (normStateFinish R shards count).value = some (exactL2Norm R (magnitudes ∘ shards)) := by
   rw [stream_reductions]
-  refine finish_exact R shards finite _ ?_ count hc
-  intro b nz
+  refine finish_exact R shards finite _ (fun b nz => ?_) count hc
   rw [streamedSum, Finset.mul_sum]
-  apply Finset.sum_congr rfl
-  intro r hr
+  refine Finset.sum_congr rfl fun r hr => ?_
   obtain ⟨scale, eq⟩ := normState_push_finite_invariant _ (finite r hr)
   rw [scale, NormMag.value, mul_left_comm, rescale _ _ nz, mul_comm, eq]
 

@@ -423,19 +423,19 @@ theorem collective_uniform {Err : Type} {preflight : Except Err Unit} {answer : 
     {result : Fin k → Except Err β} (h : CollectiveResult preflight answer result) (r s : Fin k) :
     result r = result s := (h r).trans (h s).symm
 
+local macro "normEdgeBody%" fl:term:max sq:term:max sh:term:max
+    ok:term:max wrap:term:max : term =>
+  `(let edge := normEdge $fl
+    let value := match edge with | .zero => some 0 | .finitePos => some (finiteNorm $sq $sh) | _ => none
+    ($ok → ($fl).hasNaN = false → ($fl).hasInfAbs = false →
+      (($fl).allZeroOrEmpty = true ↔ normSq $sq $sh = 0)) ∧ $wrap (edge, value))
+
 /-- `norm_by` uses the same semantic contract as `l2_norm` after mapping.
 Scaled accumulation and MPI MAX/SUM approximate this exact finite value. -/
 def NormContract {Err : Type} (preflight : Except Err Unit) (flags : NormEdgeInput)
     (sq : α → ℝ≥0) (shards : List (List α))
     (result : Fin shards.length → Except Err (NormEdge × Option ℝ)) : Prop :=
-  let edge := normEdge flags
-  let value := match edge with
-    | .zero => some 0
-    | .finitePos => some (finiteNorm sq shards)
-    | _ => none
-  (preflight = .ok () → flags.hasNaN = false → flags.hasInfAbs = false →
-    (flags.allZeroOrEmpty = true ↔ normSq sq shards = 0)) ∧
-  CollectiveResult preflight (edge, value) result
+  normEdgeBody% flags sq shards (preflight = .ok ()) (fun ans => CollectiveResult preflight ans result)
 
 /-- In contrast to a norm, `map_reduce` folds local partials in rank order.
 The neutral value starts each shard and the final fold, even for empty ranks. -/
@@ -456,14 +456,8 @@ def AsymmetricNormContract {Err alpha : Type}
     (flags : NormEdgeInput) (sq : alpha → NNReal) (shards : List (List alpha))
     (agreed : Fin shards.length → Except Err Unit)
     (result : Fin shards.length → Except Err (NormEdge × Option Real)) : Prop :=
-  let edge := normEdge flags
-  let value := match edge with
-    | .zero => some 0
-    | .finitePos => some (finiteNorm sq shards)
-    | _ => none
-  ((∀ r, agreed r = .ok ()) → flags.hasNaN = false → flags.hasInfAbs = false →
-    (flags.allZeroOrEmpty = true ↔ normSq sq shards = 0)) ∧
-  AsymmetricCollectiveResult agreed (edge, value) result
+  normEdgeBody% flags sq shards (∀ r, agreed r = .ok ())
+    (fun ans => AsymmetricCollectiveResult agreed ans result)
 
 def AsymmetricMapReduceContract {Err alpha beta : Type}
     (f : alpha → beta) (op : beta → beta → beta) (neutral : beta) (shards : List (List alpha))

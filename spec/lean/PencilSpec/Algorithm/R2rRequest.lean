@@ -165,30 +165,10 @@ theorem bindKinds_getElem (listed : List (Fin N)) (hnd : listed.Nodup) (kinds : 
     (hlen : kinds.length = 1 ∨ kinds.length = listed.length) (i : ℕ) (hi : i < listed.length) :
     bindKinds listed kinds listed[i] = kinds[if kinds.length = 1 then 0 else i]? := by
   have hidx : listed.idxOf? listed[i] = some i := List.idxOf?_eq_some_iff.mpr
-    ⟨hi, rfl, fun j hj h => absurd ((hnd.getElem_inj_iff).mp h) (by omega)⟩
-  simp only [bindKinds, hidx, Option.bind_some]
+    ⟨hi, rfl, fun j hj h => absurd (hnd.getElem_inj_iff.mp h) (by omega)⟩
   by_cases h1 : kinds.length = 1
-  · simp [h1, Nat.mod_one]
-  · have hl : kinds.length = listed.length := hlen.resolve_left h1
-    simp [h1, Nat.mod_eq_of_lt (hl ▸ hi : i < kinds.length)]
-
-private lemma zip_forall_iff (listed : List (Fin N)) (ks : List R2rKind)
-    (f : Fin N → Option R2rKind) (P : Fin N → R2rKind → Prop) (hkl : ks.length = listed.length)
-    (hget : ∀ i (hi : i < listed.length), f listed[i] = ks[i]?) :
-    (∀ pair ∈ listed.zip ks, P pair.1 pair.2) ↔ ∀ a ∈ listed, ∃ k, f a = some k ∧ P a k := by
-  constructor
-  · intro hall a ha
-    obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp ha
-    have hk : i < ks.length := hkl ▸ hi
-    refine ⟨ks[i], by rw [hget i hi, List.getElem?_eq_getElem hk], ?_⟩
-    exact hall (listed[i], ks[i]) (List.mem_iff_getElem.mpr ⟨i, by simp [hkl, hi], by simp⟩)
-  · intro hall pair hp
-    obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hp
-    have hi' : i < listed.length := by simp at hi; omega
-    have hk : i < ks.length := hkl ▸ hi'
-    obtain ⟨k, hfk, hv⟩ := hall _ (List.getElem_mem hi')
-    rw [hget i hi', List.getElem?_eq_getElem hk, Option.some.injEq] at hfk
-    simpa [List.getElem_zip, hfk] using hv
+  · simp [bindKinds, hidx, h1, Nat.mod_one]
+  · simp [bindKinds, hidx, h1, Nat.mod_eq_of_lt (hlen.resolve_left h1 ▸ hi : i < kinds.length)]
 
 private lemma pairs_prop_iff (P : Fin N → R2rKind → Prop) (listed : List (Fin N))
     (hnd : listed.Nodup) (kinds : List R2rKind)
@@ -197,16 +177,46 @@ private lemma pairs_prop_iff (P : Fin N → R2rKind → Prop) (listed : List (Fi
         List.replicate listed.length (kinds.headD .dctI) else kinds),
         P pair.1 pair.2) ↔
       ∀ a ∈ listed, ∃ k, bindKinds listed kinds a = some k ∧ P a k := by
-  apply zip_forall_iff listed _ _ P
-  · split_ifs with h
-    · simp
-    · exact hlen.resolve_left h
-  · intro i hi
-    rw [bindKinds_getElem listed hnd kinds hlen i hi]
+  set ks := if kinds.length = 1 then List.replicate listed.length (kinds.headD .dctI) else kinds
+  have hkl : ks.length = listed.length := by dsimp [ks]; split_ifs with h <;> [simp; exact hlen.resolve_left h]
+  have hget (i : ℕ) (hi : i < listed.length) : bindKinds listed kinds listed[i] = ks[i]? := by
+    rw [bindKinds_getElem listed hnd kinds hlen i hi]; dsimp [ks]
     split_ifs with h
-    · obtain ⟨k, hk⟩ := List.length_eq_one_iff.mp h
-      simp [hk, hi]
+    · obtain ⟨k, hk⟩ := List.length_eq_one_iff.mp h; simp [hk, hi]
     · rfl
+  refine ⟨fun hall a ha => ?_, fun hall pair hp => ?_⟩
+  · obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp ha
+    exact ⟨ks[i]'(hkl ▸ hi), by rw [hget i hi, List.getElem?_eq_getElem (hkl ▸ hi)],
+      hall _ (List.mem_iff_getElem.mpr ⟨i, by simp [hkl, hi], List.getElem_zip⟩)⟩
+  · obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hp
+    have hi' : i < listed.length := by simp at hi; omega
+    obtain ⟨k, hfk, hv⟩ := hall _ (List.getElem_mem hi')
+    rw [hget i hi', List.getElem?_eq_getElem (hkl ▸ hi'), Option.some.injEq] at hfk
+    simpa [List.getElem_zip, hfk] using hv
+
+private lemma stages_opAccepts_iff (usizeMax : ℕ) (full : Coord N) (kinds : List R2rKind)
+    (resolved : List (Fin N)) (stages : List (Fin N × ℕ × ℕ × ℕ)) (hnd : resolved.Nodup)
+    (hlen : kinds.length = 1 ∨ kinds.length = resolved.length)
+    (hperm : (stages.map Prod.fst).Perm resolved) (hline : ∀ s ∈ stages, s.2.2.1 = full s.1) :
+    (∀ s ∈ stages.map (fun s => (s.2, bindKinds resolved kinds s.1)),
+        opAccepts usizeMax s.2 s.1.2.1 = true) ↔
+      ∀ a ∈ resolved, ∃ k, bindKinds resolved kinds a = some k ∧
+        k.ValidLen (full a) ∧ k.normalizationFactor (full a) ≤ usizeMax := by
+  simp only [List.mem_map, forall_exists_index, and_imp, forall_apply_eq_imp_iff₂]
+  have hmem (a) : a ∈ resolved ↔ ∃ s ∈ stages, s.1 = a := by rw [← hperm.mem_iff]; simp
+  have hacc (a) (ha : a ∈ resolved) :
+      opAccepts usizeMax (bindKinds resolved kinds a) (full a) = true ↔
+        ∃ k, bindKinds resolved kinds a = some k ∧ k.ValidLen (full a) ∧
+          k.normalizationFactor (full a) ≤ usizeMax := by
+    obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp ha
+    have hlt : (if kinds.length = 1 then 0 else i) < kinds.length := by split_ifs <;> omega
+    rw [bindKinds_getElem resolved hnd kinds hlen i hi, List.getElem?_eq_getElem hlt,
+      opAccepts, checkedLogicalDftLen_isSome_iff]
+    simp
+  exact ⟨fun h a ha => by
+      obtain ⟨s, hs, rfl⟩ := (hmem a).1 ha; exact (hacc _ ha).1 (hline s hs ▸ h s hs),
+    fun h s hs => by
+      have ha := (hmem s.1).2 ⟨s, hs, rfl⟩; exact hline s hs ▸ (hacc _ ha).2 (h s.1 ha)⟩
 
 theorem r2rRequest_and_prepare_refines_r2rErrorBounded (usizeMax : ℕ) (full : Coord N)
     (rawAxes : List ℤ) (shape : Option (List ℕ)) (kinds : List R2rKind)
@@ -231,47 +241,17 @@ theorem r2rRequest_and_prepare_refines_r2rErrorBounded (usizeMax : ℕ) (full : 
   have hreq : r2rRequestValidate N rawAxes shape kinds = .ok (resolved, bindKinds resolved kinds) := by
     simp [r2rRequestValidate, hshape, hres, hk]
   refine ⟨?_, fun listed bound h => ?_⟩
-  · rw [r2rOutcome, hreq]
-    dsimp only
+  · rw [r2rOutcome, hreq]; dsimp only
     rw [r2rPrepareValidate_of_fold _ _ fun x hx => by
       obtain ⟨s, hs, rfl⟩ := List.mem_map.1 hx; exact hfold s hs]
-    have hiff : (∀ s ∈ stages.map (fun s => (s.2, bindKinds resolved kinds s.1)),
-        opAccepts usizeMax s.2 s.1.2.1 = true) ↔
-        ∀ a ∈ resolved, ∃ k, bindKinds resolved kinds a = some k ∧
-          k.ValidLen (full a) ∧ k.normalizationFactor (full a) ≤ usizeMax := by
-      simp only [List.mem_map, forall_exists_index, and_imp, forall_apply_eq_imp_iff₂]
-      have hmem : ∀ a, a ∈ resolved ↔ ∃ s ∈ stages, s.1 = a := fun a => by
-        rw [← hperm.mem_iff]; simp
-      have hbound : ∀ a ∈ resolved, ∃ k ∈ kinds, bindKinds resolved kinds a = some k := by
-        intro a ha
-        obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp ha
-        rw [bindKinds_getElem resolved hnd kinds hlen i hi]
-        have : (if kinds.length = 1 then 0 else i) < kinds.length := by split_ifs <;> omega
-        exact ⟨_, List.getElem_mem this, List.getElem?_eq_getElem this⟩
-      have hacc : ∀ a ∈ resolved,
-          (opAccepts usizeMax (bindKinds resolved kinds a) (full a) = true ↔
-            ∃ k, bindKinds resolved kinds a = some k ∧ k.ValidLen (full a) ∧
-              k.normalizationFactor (full a) ≤ usizeMax) := by
-        intro a ha
-        obtain ⟨k, _, hb⟩ := hbound a ha
-        rw [hb, opAccepts, checkedLogicalDftLen_isSome_iff]
-        exact ⟨fun h => ⟨k, rfl, h.1, h.2⟩, fun ⟨k', hbind, hv, hr⟩ => by
-          obtain rfl := Option.some.inj hbind; exact ⟨hv, hr⟩⟩
-      exact ⟨fun h a ha => by
-          obtain ⟨s, hs, rfl⟩ := (hmem a).1 ha; rw [← hacc _ ha, ← hline s hs]; exact h s hs,
-        fun h s hs => by
-          have ha := (hmem s.1).2 ⟨s, hs, rfl⟩; rw [hline s hs, hacc _ ha]; exact h _ ha⟩
-    have hAB := hiff.trans (pairs_prop_iff
-      (fun a k => k.ValidLen (full a) ∧ k.normalizationFactor (full a) ≤ usizeMax)
-      resolved hnd kinds hlen).symm
+    have hAB := (stages_opAccepts_iff usizeMax full kinds resolved stages hnd hlen hperm hline).trans
+      (pairs_prop_iff _ resolved hnd kinds hlen).symm
     simp only [r2rErrorBounded, hshape, hk, Bool.false_eq_true, ↓reduceIte]
     by_cases hA : ∀ s ∈ stages.map (fun s => (s.2, bindKinds resolved kinds s.1)),
         opAccepts usizeMax s.2 s.1.2.1 = true
     · rw [ite_eq_left hA, ite_eq_left (hAB.1 hA)]; rfl
     · rw [ite_eq_right hA, ite_eq_right (mt hAB.2 hA)]; rfl
-  · rw [hreq] at h
-    simp only [Except.ok.injEq, Prod.mk.injEq] at h
-    obtain ⟨rfl, rfl⟩ := h
+  · obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Except.ok.inj (hreq.symm.trans h))
     exact ⟨rfl, bindKinds_getElem resolved hnd kinds hlen⟩
 
 theorem r2rRequest_and_prepare_refines_r2rError (usizeMax : ℕ) (full : Coord N)

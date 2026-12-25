@@ -130,70 +130,49 @@ theorem affineAxis_i128_bounds (d extent : ℕ) (sign offset : ℤ) (he : 0 < ex
   have hpos : (0 : ℤ) ≤ (extent : ℤ) - 1 := by omega
   constructor <;> linarith
 
+private lemma toNat_emod_lt (z : ℤ) {extent : ℕ} (he : 0 < extent) :
+    (z % (extent : ℤ)).toNat < extent :=
+  (Int.toNat_lt (Int.emod_nonneg _ (by omega))).mpr (Int.emod_lt_of_pos _ (by exact_mod_cast he))
+
 /-- The axis index stays below the extent, so `usize::try_from` in
 `affine_coordinate` is total. -/
 theorem affineAxis_lt (d extent : ℕ) (sign offset : ℤ) (he : 0 < extent) :
-    affineAxis d extent sign offset < extent := by
-  have heZ : (0 : ℤ) < extent := by exact_mod_cast he
-  have hzero : (0 : ℤ) ≤ (sign * (d : ℤ) + offset) % (extent : ℤ) :=
-    Int.emod_nonneg _ (by omega)
-  have hlt : (sign * (d : ℤ) + offset) % (extent : ℤ) < (extent : ℤ) :=
-    Int.emod_lt_of_pos _ heZ
-  unfold affineAxis
-  exact (Int.toNat_lt hzero).mpr hlt
+    affineAxis d extent sign offset < extent := toNat_emod_lt _ he
 
 /-- The inverse map stays below the extent as well. -/
 theorem affineAxisInv_lt (s extent : ℕ) (sign offset : ℤ) (he : 0 < extent) :
-    affineAxisInv s extent sign offset < extent := by
-  have heZ : (0 : ℤ) < extent := by exact_mod_cast he
-  have hzero : (0 : ℤ) ≤ (sign * ((s : ℤ) - offset)) % (extent : ℤ) :=
-    Int.emod_nonneg _ (by omega)
-  have hlt : (sign * ((s : ℤ) - offset)) % (extent : ℤ) < (extent : ℤ) :=
-    Int.emod_lt_of_pos _ heZ
-  unfold affineAxisInv
-  exact (Int.toNat_lt hzero).mpr hlt
+    affineAxisInv s extent sign offset < extent := toNat_emod_lt _ he
 
 /-- Undoing the offset and the sign after the forward residue returns the index. -/
 theorem inv_cancel (sign o x : ℤ) (n : ℕ) (hs : sign * sign = 1) :
     (sign * ((sign * x + o) % n) - sign * o) % n = x % n := by
-  rw [Int.sub_emod, sign_mul_emod, ← Int.sub_emod]
-  have hcancel : sign * (sign * x + o) - sign * o = x := by
-    rw [Int.mul_add, sign_mul_self sign x hs]
-    ring
-  rw [hcancel]
+  rw [Int.sub_emod, sign_mul_emod, ← Int.sub_emod, Int.mul_add, sign_mul_self sign x hs,
+    add_sub_cancel_right]
 
 /-- Undoing the offset and the sign after the inverse residue returns the index. -/
 theorem fwd_cancel (sign o x : ℤ) (n : ℕ) (hs : sign * sign = 1) :
     (sign * ((sign * (x - o)) % n) + o) % n = x % n := by
-  rw [Int.add_emod, sign_mul_emod, ← Int.add_emod]
-  have hcancel : sign * (sign * (x - o)) + o = (x - o) + o := by
-    rw [sign_mul_self sign (x - o) hs]
-  rw [hcancel, Int.sub_add_cancel]
+  rw [Int.add_emod, sign_mul_emod, ← Int.add_emod, sign_mul_self sign (x - o) hs,
+    Int.sub_add_cancel]
 
 /-- **The forward map followed by the inverse map returns the destination index.**
 This is the bijection half of `affineAxis` inside the box. -/
 theorem affineAxisInv_affineAxis (d extent : ℕ) (sign offset : ℤ) (he : 0 < extent)
     (hd : d < extent) (hs : sign * sign = 1) :
-    affineAxisInv (affineAxis d extent sign offset) extent sign offset = d := by
-  have key : ((affineAxisInv (affineAxis d extent sign offset) extent sign offset : ℕ) : ℤ) =
-      (d : ℤ) := by
-    rw [affineAxisInv_value _ _ _ _ he, affineAxis_value _ _ _ _ he]
-    rw [show sign * ((sign * (d : ℤ) + offset) % (extent : ℤ) - offset) =
-        sign * ((sign * (d : ℤ) + offset) % (extent : ℤ)) - sign * offset from by ring]
-    rw [inv_cancel sign offset (d : ℤ) extent hs,
+    affineAxisInv (affineAxis d extent sign offset) extent sign offset = d :=
+  Nat.cast_injective (R := ℤ) <| by
+    rw [affineAxisInv_value _ _ _ _ he, affineAxis_value _ _ _ _ he, mul_sub,
+      inv_cancel sign offset (d : ℤ) extent hs,
       Int.emod_eq_of_lt (Int.natCast_nonneg d) (by exact_mod_cast hd)]
-  exact Int.ofNat_injective key
 
 /-- The inverse map followed by the forward map returns the source index. -/
 theorem affineAxis_affineAxisInv (s extent : ℕ) (sign offset : ℤ) (he : 0 < extent)
     (hs' : s < extent) (hs : sign * sign = 1) :
-    affineAxis (affineAxisInv s extent sign offset) extent sign offset = s := by
-  have key : ((affineAxis (affineAxisInv s extent sign offset) extent sign offset : ℕ) : ℤ) =
-      (s : ℤ) := by
+    affineAxis (affineAxisInv s extent sign offset) extent sign offset = s :=
+  Nat.cast_injective (R := ℤ) <| by
     rw [affineAxis_value _ _ _ _ he, affineAxisInv_value _ _ _ _ he,
       fwd_cancel sign offset (s : ℤ) extent hs,
       Int.emod_eq_of_lt (Int.natCast_nonneg s) (by exact_mod_cast hs')]
-  exact Int.ofNat_injective key
 
 /-- **The per-axis bijection.** Every bounded destination index has exactly one
 source index, and the inverse map names it. -/
@@ -259,8 +238,7 @@ theorem affineCoordSetEquiv_apply {N : ℕ} (extent : Fin N → ℕ) (sign offse
 /-- The window `[low, high)` halved: `low + (high - low) / 2`, the probe
 `partition_owner` takes. It always lies in `[low, high)`. -/
 theorem mid_bounds {low high : ℕ} (h : low < high) :
-    low ≤ low + (high - low) / 2 ∧ low + (high - low) / 2 < high := by
-  constructor <;> omega
+    low ≤ low + (high - low) / 2 ∧ low + (high - low) / 2 < high := by omega
 
 /-- `partition_owner`'s `while low < high` loop: probe the floor-rule range of the
 middle rank, go left when the index is below it, go right when it is at or above its
@@ -276,56 +254,37 @@ def partitionOwnerAux (index extent parts : ℕ) : ℕ → ℕ → Option ℕ
       else partitionOwnerAux index extent parts (low + (high - low) / 2 + 1) high
     else none
 termination_by low high => high - low
-decreasing_by
-  · have := mid_bounds (low := low) (high := high) h; omega
-  · have := mid_bounds (low := low) (high := high) h; omega
+decreasing_by all_goals omega
 
 /-- **Termination.** Both recursive branches of the search strictly shrink the window
 `high - low`, which is the measure `partitionOwnerAux` is defined on; a window of length
 `n` therefore costs at most `n` probes, and the loop cannot run forever. -/
 theorem partitionOwnerAux_window (low high : ℕ) (h : low < high) :
     let middle := low + (high - low) / 2
-    middle - low < high - low ∧ high - (middle + 1) < high - low := by
-  intro middle
-  obtain ⟨hm1, hm2⟩ := mid_bounds h
-  constructor <;> omega
+    middle - low < high - low ∧ high - (middle + 1) < high - low := by dsimp; omega
 
 /-- Every `some` the search returns is a rank inside the window whose floor-rule range
 contains the index. -/
 theorem partitionOwnerAux_sound (index extent parts : ℕ) :
     ∀ low high, high ≤ parts → ∀ m, partitionOwnerAux index extent parts low high = some m →
       low ≤ m ∧ m < high ∧ partStart extent parts m ≤ index ∧ index < partEnd extent parts m := by
-  refine partitionOwnerAux.induct index extent parts
-    (fun low high => high ≤ parts → ∀ m, partitionOwnerAux index extent parts low high = some m →
-      low ≤ m ∧ m < high ∧ partStart extent parts m ≤ index ∧ index < partEnd extent parts m)
-    ?_ ?_ ?_ ?_
-  · intro low high hlt hcond ih hp m hres
-    rw [partitionOwnerAux] at hres
-    rw [dite_eq_left hlt, ite_eq_left hcond] at hres
-    obtain ⟨a, b, c, d⟩ := ih (show low + (high - low) / 2 ≤ parts by omega) m hres
-    exact ⟨a, by omega, c, d⟩
-  · intro low high hlt hcond hcond2
-    exact fun hp m hres => by
-      rw [partitionOwnerAux] at hres
-      rw [dite_eq_left hlt, ite_eq_right hcond, ite_eq_left hcond2] at hres
-      obtain rfl := (Option.some.inj hres).symm
-      obtain ⟨hm1, hm2⟩ := mid_bounds hlt
-      exact ⟨hm1, hm2, by omega, by omega⟩
-  · intro low high hlt hcond hcond2 ih hp m hres
-    rw [partitionOwnerAux] at hres
-    rw [dite_eq_left hlt, ite_eq_right hcond, ite_eq_right hcond2] at hres
-    obtain ⟨a, b, c, d⟩ := ih hp m hres
-    exact ⟨by omega, b, c, d⟩
-  · intro low high hge hp m hres
-    rw [partitionOwnerAux] at hres
-    rw [dite_eq_right hge] at hres
-    exact absurd hres (by simp)
+  refine partitionOwnerAux.induct index extent parts (fun low high =>
+      high ≤ parts → ∀ m, partitionOwnerAux index extent parts low high = some m →
+        low ≤ m ∧ m < high ∧ partStart extent parts m ≤ index ∧ index < partEnd extent parts m)
+    (fun low high hlt h1 ih hp m hres => ?_) (fun low high hlt h1 h2 _ m hres => ?_)
+    (fun low high hlt h1 h2 ih hp m hres => ?_) (fun low high hge _ _ hres => ?_)
+  · rw [partitionOwnerAux, dite_eq_left hlt, ite_eq_left h1] at hres
+    obtain ⟨a, b, c, d⟩ := ih (by omega) m hres; exact ⟨a, by omega, c, d⟩
+  · rw [partitionOwnerAux, dite_eq_left hlt, ite_eq_right h1, ite_eq_left h2] at hres
+    obtain rfl := (Option.some.inj hres).symm; omega
+  · rw [partitionOwnerAux, dite_eq_left hlt, ite_eq_right h1, ite_eq_right h2] at hres
+    obtain ⟨a, b, c, d⟩ := ih hp m hres; exact ⟨by omega, b, c, d⟩
+  · rw [partitionOwnerAux, dite_eq_right hge] at hres; cases hres
 
 /-- Floor-rule start boundaries are monotone in the rank. -/
 theorem partStart_mono {length parts c c' : ℕ} (h : c ≤ c') :
-    partStart length parts c ≤ partStart length parts c' := by
-  unfold partStart
-  exact Nat.div_le_div_right (Nat.mul_le_mul_left length h)
+    partStart length parts c ≤ partStart length parts c' :=
+  Nat.div_le_div_right (Nat.mul_le_mul_left length h)
 
 /-- Consecutive floor-rule ranges are adjacent: the end of rank `c` is the start of
 rank `c + 1`, so no index falls between them. -/
@@ -334,9 +293,8 @@ theorem partEnd_eq_partStart_succ (length parts c : ℕ) :
 
 /-- Floor-rule end boundaries are monotone in the rank. -/
 theorem partEnd_mono {length parts c c' : ℕ} (h : c ≤ c') :
-    partEnd length parts c ≤ partEnd length parts c' := by
-  unfold partEnd
-  exact Nat.div_le_div_right (Nat.mul_le_mul_left length (Nat.succ_le_succ h))
+    partEnd length parts c ≤ partEnd length parts c' :=
+  partStart_mono (Nat.succ_le_succ h)
 
 /-- The search finds the rank that owns the index whenever the window contains it:
 the probe either overshoots, in which case the owner is strictly to its left, or
@@ -346,45 +304,22 @@ theorem partitionOwnerAux_complete (index extent parts c : ℕ)
     (hlo : partStart extent parts c ≤ index) (hhi : index < partEnd extent parts c) :
     ∀ low high, low ≤ c → c < high → high ≤ parts →
       partitionOwnerAux index extent parts low high = some c := by
+  have hsep {a b : ℕ} (h : a < b) : partEnd extent parts a ≤ partStart extent parts b :=
+    partStart_mono (length := extent) (parts := parts) h
   refine partitionOwnerAux.induct index extent parts
     (fun low high => low ≤ c → c < high → high ≤ parts →
-      partitionOwnerAux index extent parts low high = some c) ?_ ?_ ?_ ?_
-  · intro low high hlt hcond ih hl hh hp
-    have hcm : c < low + (high - low) / 2 := by
-      by_contra hge
-      have hmono := partStart_mono (length := extent) (parts := parts)
-        (c := low + (high - low) / 2) (c' := c) (by omega)
-      omega
-    rw [partitionOwnerAux]
-    rw [dite_eq_left hlt, ite_eq_left hcond]
-    exact ih hl hcm (show low + (high - low) / 2 ≤ parts by omega)
-  · intro low high hlt hcond hcond2
-    exact fun _ _ _ => by
-      have hmid : partStart extent parts (low + (high - low) / 2) ≤ index := by omega
-      have hm : low + (high - low) / 2 = c := by
-        rcases lt_trichotomy (low + (high - low) / 2) c with hlt' | heq | hgt'
-        · have hadj := partEnd_eq_partStart_succ extent parts (low + (high - low) / 2)
-          have hmono := partStart_mono (length := extent) (parts := parts)
-            (c := low + (high - low) / 2 + 1) (c' := c) hlt'
-          omega
-        · exact heq
-        · have hadj := partEnd_eq_partStart_succ extent parts c
-          have hmono := partStart_mono (length := extent) (parts := parts) (c := c + 1)
-            (c' := low + (high - low) / 2) hgt'
-          omega
-      rw [partitionOwnerAux]
-      rw [dite_eq_left hlt, ite_eq_right hcond, ite_eq_left hcond2, hm]
-  · intro low high hlt hcond hcond2 ih hl hh hp
-    have hcm : low + (high - low) / 2 < c := by
-      by_contra hge
-      have hmono := partEnd_mono (length := extent) (parts := parts) (c := c)
-        (c' := low + (high - low) / 2) (by omega)
-      omega
-    rw [partitionOwnerAux]
-    rw [dite_eq_left hlt, ite_eq_right hcond, ite_eq_right hcond2]
-    exact ih (by omega) hh hp
-  · intro low high hge hl hh _
-    omega
+      partitionOwnerAux index extent parts low high = some c)
+    (fun low high hlt h1 ih hl _ _ => ?_) (fun low high hlt h1 h2 _ _ _ => ?_)
+    (fun low high hlt h1 h2 ih _ hh hp => ?_) (fun _ _ _ _ _ _ => by omega)
+  · rw [partitionOwnerAux, dite_eq_left hlt, ite_eq_left h1]
+    exact ih hl (lt_of_not_ge fun hge => by have := partStart_mono (length := extent) (parts := parts) hge; omega) (by omega)
+  · rw [partitionOwnerAux, dite_eq_left hlt, ite_eq_right h1, ite_eq_left h2]
+    rcases lt_trichotomy (low + (high - low) / 2) c with h | rfl | h
+    · exact absurd (hsep h) (by omega)
+    · rfl
+    · exact absurd (hsep h) (by omega)
+  · rw [partitionOwnerAux, dite_eq_left hlt, ite_eq_right h1, ite_eq_right h2]
+    exact ih (Nat.succ_le_of_lt (lt_of_not_ge fun hge => by have := partEnd_mono (length := extent) (parts := parts) hge; omega)) hh hp
 
 /-- `partition_owner` including its guard: `extent == 0`, `index >= extent`, or
 `parts == 0` is the `StructuralInconsistency` error, and otherwise the search over the
@@ -395,21 +330,15 @@ def partitionOwner (index extent parts : ℕ) : Option ℕ :=
 
 /-- The `extent == 0` error branch. -/
 theorem partitionOwner_none_of_extent_zero (index parts : ℕ) :
-    partitionOwner index 0 parts = none := by
-  rw [partitionOwner]
-  rw [ite_eq_left (Or.inl rfl)]
+    partitionOwner index 0 parts = none := by simp [partitionOwner]
 
 /-- The `index >= extent` error branch. -/
 theorem partitionOwner_none_of_index_ge (index extent parts : ℕ) (h : extent ≤ index) :
-    partitionOwner index extent parts = none := by
-  rw [partitionOwner]
-  exact ite_eq_left (Or.inr (Or.inl h))
+    partitionOwner index extent parts = none := by simp [partitionOwner, h]
 
 /-- The `parts == 0` error branch. -/
 theorem partitionOwner_none_of_parts_zero (index extent : ℕ) :
-    partitionOwner index extent 0 = none := by
-  rw [partitionOwner]
-  rw [ite_eq_left (Or.inr (Or.inr rfl))]
+    partitionOwner index extent 0 = none := by simp [partitionOwner]
 
 /-- **Correctness.** For a nonempty index range and a nonempty rank range, the search
 returns a rank whose floor-rule range contains the index. This covers
@@ -767,28 +696,16 @@ noncomputable def requestSlots (d : Fin ranks) :
 once. This uses the global bijection, not just the checked request count. -/
 noncomputable def sourceSlots (s : Fin ranks) : (Σ d, Fin (routes.count d s)) ≃ Fin (srcLen s) :=
   Equiv.ofBijective (fun k => routes.sourceOffset k.1 s k.2) <| by
-    constructor
-    · rintro ⟨d, i⟩ ⟨d', j⟩ hij
-      have h : (⟨d, (routes.order d s i).val⟩ : Σ d, Fin (dstLen d)) =
-          ⟨d', (routes.order d' s j).val⟩ := address.injective (by
-            rw [routes.sourceOffset_spec d s i, routes.sourceOffset_spec d' s j]
-            exact congrArg (Sigma.mk s) hij)
-      have heq : d = d' := congrArg Sigma.fst h
-      subst d'
-      have hoff : (routes.order d s i).val = (routes.order d s j).val := by
-        simpa using h
-      exact congrArg (Sigma.mk d) ((routes.order d s).injective (Subtype.ext hoff))
-    · intro i
-      obtain ⟨⟨d, j⟩, hj⟩ := address.surjective ⟨s, i⟩
-      let q : {j : Fin (dstLen d) // (address ⟨d, j⟩).1 = s} := ⟨j, congrArg Sigma.fst hj⟩
-      let k := (routes.order d s).symm q
-      refine ⟨⟨d, k⟩, ?_⟩
-      change routes.sourceOffset d s k = i
-      have h := routes.sourceOffset_spec d s k
-      change address ⟨d, ((routes.order d s) ((routes.order d s).symm q)).val⟩ = _ at h
+    refine ⟨fun ⟨d, i⟩ ⟨d', j⟩ hij => ?_, fun i => ?_⟩
+    · have h := address.injective ((routes.sourceOffset_spec d s i).trans
+        ((congrArg (Sigma.mk s) hij).trans (routes.sourceOffset_spec d' s j).symm))
+      cases congrArg Sigma.fst h
+      exact congrArg (Sigma.mk d) ((routes.order d s).injective (Subtype.ext (by simpa using h)))
+    · obtain ⟨⟨d, j⟩, hj⟩ := address.surjective ⟨s, i⟩
+      refine ⟨⟨d, (routes.order d s).symm ⟨j, congrArg Sigma.fst hj⟩⟩, ?_⟩
+      have h := routes.sourceOffset_spec d s ((routes.order d s).symm ⟨j, congrArg Sigma.fst hj⟩)
       rw [Equiv.apply_symm_apply] at h
-      have hp : (⟨s, routes.sourceOffset d s k⟩ : Σ s, Fin (srcLen s)) = ⟨s, i⟩ := h.symm.trans hj
-      simpa using hp
+      simpa using h.symm.trans hj
 
 theorem received_request_total (s : Fin ranks) :
     ∑ d : Fin ranks, routes.count d s = srcLen s := by
@@ -831,15 +748,9 @@ theorem receivedRequests_value (word : ∀ d, Fin (dstLen d) → ℕ) (s d : Fin
         (PeerSlot.peerEquiv ranks 1 (routes.replyCount s)
           ⟨d, 0, Fin.cast (routes.replyCount_at s d).symm k⟩) =
       word d (routes.order d s k).val := by
-  unfold receivedRequests
-  rw [Equiv.symm_apply_apply]
-  unfold requestBuffer
-  dsimp only
-  rw [Equiv.symm_apply_apply]
-  let w : PeerSlot ranks 1 (routes.replyCount s) := ⟨d, 0, Fin.cast (routes.replyCount_at s d).symm k⟩
-  let k' := Fin.cast (routes.reqCount_at d s) (routes.originalRequest s w).2.2
-  change word d (routes.order d s k').val = _
-  rw [show k' = k from Fin.ext rfl]
+  unfold receivedRequests; rw [Equiv.symm_apply_apply]
+  unfold requestBuffer; dsimp only; rw [Equiv.symm_apply_apply]
+  exact congrArg (fun x => word d (routes.order d s x).val) (Fin.ext rfl)
 
 /-- The flat send/receive offset is determined by the same ordered segment in
 both exchanges, even though each side uses its own peer displacement. -/
@@ -903,25 +814,17 @@ theorem unpack_value {α : Type} {extra : ℕ} (src : ∀ s, Fin (extra * srcLen
   have hw : routes.destinationSlot d w = finProdFinEquiv (e, i) := by
     change finProdFinEquiv (e, (routes.order d s (Fin.cast (routes.reqCount_at d s)
       (Fin.cast (routes.reqCount_at d s).symm k))).val) = _
-    simp [hk]
-  rw [← hw]
-  unfold unpack
-  rw [Equiv.symm_apply_apply]
-  unfold exchangedBuffer
-  rw [Equiv.symm_apply_apply]
-  unfold sendBuffer
-  dsimp only
-  rw [Equiv.symm_apply_apply]
-  have hsrc := routes.sourceOffset_spec d s k
-  rw [hk] at hsrc
+    rw [show Fin.cast (routes.reqCount_at d s) (Fin.cast (routes.reqCount_at d s).symm k) = k from
+      Fin.ext rfl, hk]
   have hs : routes.sourceOffset d s k = (address ⟨d, i⟩).2 := by
-    have eq : (⟨s, routes.sourceOffset d s k⟩ : Σ s, Fin (srcLen s)) =
-        ⟨s, (address ⟨d, i⟩).2⟩ := hsrc.symm.trans (Sigma.eta _).symm
+    have hsrc := routes.sourceOffset_spec d s k; rw [hk] at hsrc
+    have eq : (⟨s, routes.sourceOffset d s k⟩ : Σ s, Fin (srcLen s)) = ⟨s, (address ⟨d, i⟩).2⟩ :=
+      hsrc.symm.trans (Sigma.eta _).symm
     simpa using eq
-  let k' := Fin.cast (routes.replyCount_at s d) (routes.replySlot d w).2.2
-  have hk' : k' = k := Fin.ext rfl
-  change src s (finProdFinEquiv (e, routes.sourceOffset d s k')) = _
-  rw [hk', hs]
+  rw [← hw]; unfold unpack; rw [Equiv.symm_apply_apply]
+  unfold exchangedBuffer; rw [Equiv.symm_apply_apply]
+  unfold sendBuffer; dsimp only; rw [Equiv.symm_apply_apply, ← hs]
+  exact congrArg (fun x => src s (finProdFinEquiv (e, routes.sourceOffset d s x))) (Fin.ext rfl)
 
 end Routes
 
@@ -1046,14 +949,7 @@ def requestedAffineEquiv {N M : ℕ} (ps pd : Pencil N M)
     (sign offset : Fin N → ℤ)
     (he : ∀ a, 0 < ps.globalShape a)
     (hs : ∀ a, sign a = 1 ∨ sign a = -1) : Global pd ≃ Global ps :=
-  let castGlobal : Global pd ≃ Global ps :=
-    { toFun := fun g => ⟨g.val, fun a => hshape ▸ g.prop a⟩
-      invFun := fun g => ⟨g.val, fun a => hshape.symm ▸ g.prop a⟩
-      left_inv := fun _ => Subtype.ext rfl
-      right_inv := fun _ => Subtype.ext rfl }
-  have hsq : ∀ a, sign a * sign a = 1 := fun a => by
-    rcases hs a with h | h <;> simp [h]
-  castGlobal.trans (affineCoordSetEquiv ps.globalShape sign offset he hsq)
+  affineBetween hshape sign offset he fun a => by rcases hs a with h | h <;> simp [h]
 
 /-- The routed pencil exchange for the requested `(sign, offset)` affine map
 refines `Spec.Remap.RemapPreservesValues` against the **untransformed** source

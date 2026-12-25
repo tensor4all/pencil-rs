@@ -551,21 +551,29 @@ theorem routeAxes_ne_nil (resolved : List (Fin N)) (hne : resolved ≠ []) (o : 
   · simp [routeAxes]
   · simp [routeAxes]
 
+private lemma buildRouteOrdered_nonempty [NeZero N] (hMN : M < N) (input : StageLayout N M)
+    (hcan : Canonical input) (resolved : List (Fin N)) (hne : resolved ≠ [])
+    (mode : Option Orientation) (pd : Bool) :
+    ∃ first rest,
+      buildRouteOrdered input (routeAxes resolved hne mode) pd = some (first :: rest) ∧
+      (first :: rest).map RouteStage.axis = routeAxes resolved hne mode ∧
+      Chained input (first :: rest) ∧ ∀ s ∈ first :: rest, StageValid pd s := by
+  obtain ⟨stages, hrun, hch, hmap, hall, -⟩ := buildRouteOrdered_rust_valid hMN input hcan
+    (routeAxes resolved hne mode) (routeAxes_nodup _ _ _) pd
+  simp only [routeAxes_ne_nil, ↓reduceIte] at hmap
+  rcases stages with _ | ⟨first, rest⟩
+  · exact absurd (by simpa using hmap.symm) (routeAxes_ne_nil resolved hne mode)
+  · exact ⟨first, rest, hrun, hmap, hch, hall⟩
+
 /-- Same-type plans: one route, its stage axes ascending. -/
 theorem unifiedBuildRoute_sameType [NeZero N] (hMN : M < N) (input : StageLayout N M)
     (hcan : Canonical input) (resolved : List (Fin N)) (hne : resolved ≠ []) (n : ℕ) (pd : Bool) :
     ∃ parts, unifiedBuildRoute input resolved hne none n pd = some parts ∧
       parts.stages.map RouteStage.axis = transverse resolved none ∧ Chained input parts.stages ∧
       (∀ s ∈ parts.stages, StageValid pd s) ∧ parts.realLayout = none := by
-  obtain ⟨stages, hrun, hch, hmap, hall, -⟩ := buildRouteOrdered_rust_valid hMN input hcan
-    (routeAxes resolved hne none) (routeAxes_nodup _ _ _) pd
-  simp only [routeAxes_ne_nil, ↓reduceIte] at hmap
-  obtain ⟨first, rest, rfl⟩ : ∃ first rest, stages = first :: rest := by
-    cases stages with
-    | nil => exact absurd (by simpa using hmap.symm) (routeAxes_ne_nil resolved hne none)
-    | cons first rest => exact ⟨first, rest, rfl⟩
-  exact ⟨⟨first :: rest, first.output, none⟩, by simp [unifiedBuildRoute, hrun], hmap, hch, hall,
-    rfl⟩
+  obtain ⟨first, rest, hrun, hmap, hch, hall⟩ :=
+    buildRouteOrdered_nonempty hMN input hcan resolved hne none pd
+  exact ⟨⟨first :: rest, first.output, none⟩, by simp [unifiedBuildRoute, hrun], hmap, hch, hall, rfl⟩
 
 /-- R2C: stage 0 of the plan is the same-shape real transition of the real route
 (the only place a real `DecompChange` happens), then a local shape change into the
@@ -584,26 +592,18 @@ theorem r2c_real_complex_layout_eq [NeZero N] (hMN : M < N) (input : StageLayout
       (complex0 :: rest).map RouteStage.axis = routeAxes resolved hne (some .r2c) ∧
       Chained complex0.output rest ∧ ∀ s ∈ rest, StageValid pd s ∧ s.output.shape = complexShape := by
   intro a complexShape
-  obtain ⟨stages, hrun, hch, hmap, hall, -⟩ := buildRouteOrdered_rust_valid hMN input hcan
-    (routeAxes resolved hne (some .r2c)) (routeAxes_nodup _ _ _) pd
-  simp only [routeAxes_ne_nil, ↓reduceIte] at hmap
-  obtain ⟨real0, rest, rfl⟩ : ∃ real0 rest, stages = real0 :: rest := by
-    cases stages with
-    | nil => simp [routeAxes] at hmap
-    | cons real0 rest => exact ⟨real0, rest, rfl⟩
-  have hcomplex := buildRouteOrdered_reshape input (routeAxes resolved hne (some .r2c)) pd
-    complexShape
-  rw [hrun] at hcomplex
+  obtain ⟨real0, rest, hrun, hmap, hch, hall⟩ :=
+    buildRouteOrdered_nonempty hMN input hcan resolved hne (some .r2c) pd
+  have hcomplex := hrun ▸ buildRouteOrdered_reshape input (routeAxes resolved hne (some .r2c)) pd complexShape
   have h0 := hall real0 (by simp)
-  have hax : real0.axis = a := by simp only [routeAxes, List.map_cons, List.cons.injEq] at hmap; exact hmap.1
+  have hax : real0.axis = a := (List.cons.inj hmap).1
   refine ⟨⟨{ real0.reshape complexShape with source := input, distributed := real0.distributed } ::
       rest.map (RouteStage.reshape complexShape), real0.output, some real0.output⟩,
     real0, real0.reshape complexShape, rest.map (RouteStage.reshape complexShape),
     by simp [unifiedBuildRoute, hrun, hcomplex, complexShape, a], h0, hch.1, hax,
-    by rw [h0.shape, hch.1], rfl, rfl, rfl, hax,
-    rfl, by simp only [List.map_cons, List.map_map]; exact hmap,
-    Chained.reshape complexShape _ rest hch.2, ?_⟩
-  intro s hs
+    by rw [h0.shape, hch.1], rfl, rfl, rfl, hax, rfl,
+    by simp only [List.map_cons, List.map_map]; exact hmap,
+    Chained.reshape complexShape _ rest hch.2, fun s hs => ?_⟩
   obtain ⟨s', hs', rfl⟩ := List.mem_map.mp hs
   exact ⟨(hall s' (List.mem_cons_of_mem _ hs')).reshape complexShape, rfl⟩
 
@@ -619,24 +619,15 @@ theorem c2r_real_layout_eq [NeZero N] (hMN : M < N) (input : StageLayout N M)
       parts.realLayout = some (last.output.reshape (Function.update input.shape a n)) ∧
       ∀ t, last.output.decomp t ≠ a := by
   intro a
-  obtain ⟨stages, hrun, hch, hmap, hall, -⟩ := buildRouteOrdered_rust_valid hMN input hcan
-    (routeAxes resolved hne (some .c2r)) (routeAxes_nodup _ _ _) pd
-  simp only [routeAxes_ne_nil, ↓reduceIte] at hmap
-  have hlast : (stages.map RouteStage.axis).getLast? = some a := by
-    rw [hmap]
-    simp [routeAxes, a]
+  obtain ⟨first, rest, hrun, hmap, hch, hall⟩ :=
+    buildRouteOrdered_nonempty hMN input hcan resolved hne (some .c2r) pd
+  have hlast : ((first :: rest).map RouteStage.axis).getLast? = some a := by simp [hmap, routeAxes, a]
   rw [List.getLast?_map] at hlast
   obtain ⟨last, hl, hla⟩ := Option.map_eq_some_iff.mp hlast
-  obtain ⟨first, rest, rfl⟩ : ∃ first rest, stages = first :: rest := by
-    cases stages with
-    | nil => simp at hl
-    | cons first rest => exact ⟨first, rest, rfl⟩
-  have hv := hall last (List.mem_of_getLast? hl)
   refine ⟨⟨first :: rest, first.output,
       some (last.output.reshape (Function.update input.shape a n))⟩, last,
-    by simp [unifiedBuildRoute, hrun, hl]; rfl, hmap, hch, hall, hl, hla, rfl, ?_⟩
-  rw [← hla]
-  exact hv.isLocal
+    by simp [unifiedBuildRoute, hrun, hl]; rfl, hmap, hch, hall, hl, hla, rfl,
+    hla ▸ (hall last (List.mem_of_getLast? hl)).isLocal⟩
 
 /-! ## The folded local view of one stage -/
 
@@ -655,42 +646,38 @@ def foldEmpty (ms : Fin N → ℕ) (p : Fin N) (extraCount : ℕ) : Prop :=
   let d := foldDims ms p extraCount
   d.1 = 0 ∨ d.2.1 = 0 ∨ d.2.2 = 0
 
-private lemma prod_split_at (d : Fin N → ℕ) (p : Fin N) :
-    ∏ r, d r = (∏ r, maskBelow p d 1 r) * d p * ∏ r, maskAbove p d 1 r := by
-  have hp : d p = ∏ r, if r = p then d r else 1 := by simp
-  rw [hp, ← Finset.prod_mul_distrib, ← Finset.prod_mul_distrib]
+private lemma prod_cond_split (P : Fin N → Prop) [DecidablePred P] (d : Fin N → ℕ) (p : Fin N)
+    (hp : P p) (hlow : ∀ r < p, P r) :
+    (∏ r, if P r then d r else 1) =
+      (∏ r, maskBelow p d 1 r) * d p * ∏ r, (if P r then maskAbove p d 1 r else 1) := by
+  rw [show d p = ∏ r, if r = p then d r else 1 by simp, ← Finset.prod_mul_distrib,
+    ← Finset.prod_mul_distrib]
   refine Finset.prod_congr rfl fun r _ => ?_
   rcases lt_trichotomy r p with h | rfl | h
-  · simp [maskBelow, maskAbove, h, not_lt.mpr h.le, h.ne]
-  · simp [maskBelow, maskAbove]
-  · simp [maskBelow, maskAbove, h, not_lt.mpr h.le, h.ne']
+  · simp [maskBelow, maskAbove, h, hlow r h, not_lt.mpr h.le, h.ne]
+  · simp [maskBelow, maskAbove, hp]
+  · by_cases hr : P r <;> simp [maskBelow, maskAbove, h, hr, not_lt.mpr h.le, h.ne']
+
+private lemma prod_split_at (d : Fin N → ℕ) (p : Fin N) :
+    ∏ r, d r = (∏ r, maskBelow p d 1 r) * d p * ∏ r, maskAbove p d 1 r := by
+  simpa using prod_cond_split (fun _ => True) d p trivial fun _ _ => trivial
 
 private lemma prefix_split (d : Fin N → ℕ) (p q : Fin N) (hpq : p < q) :
     ∏ r, (if r < q then d r else 1) =
-      (∏ r, maskBelow p d 1 r) * d p * ∏ r, (if r < q then maskAbove p d 1 r else 1) := by
-  have hp : d p = ∏ r, if r = p then d r else 1 := by simp
-  rw [hp, ← Finset.prod_mul_distrib, ← Finset.prod_mul_distrib]
-  refine Finset.prod_congr rfl fun r _ => ?_
-  rcases lt_trichotomy r p with h | rfl | h
-  · simp [maskBelow, maskAbove, h, h.trans hpq, not_lt.mpr h.le, h.ne]
-  · simp [maskBelow, maskAbove, hpq]
-  · by_cases hrq : r < q <;> simp [maskBelow, maskAbove, h, hrq, not_lt.mpr h.le, h.ne']
+      (∏ r, maskBelow p d 1 r) * d p * ∏ r, (if r < q then maskAbove p d 1 r else 1) :=
+  prod_cond_split (· < q) d p hpq fun _ hr => hr.trans hpq
 
 theorem foldLen_eq (ms : Fin N → ℕ) (p : Fin N) (extraCount : ℕ) :
     let d := foldDims ms p extraCount
     d.1 * d.2.1 * d.2.2 = (∏ q, ms q) * extraCount := by
-  simp only [foldDims, prod_split_at ms p]
-  ring
+  simp only [foldDims, prod_split_at ms p]; ring
 
 /-- The stage kernel runs iff `0 < spatialLocalLen * extraCount`. -/
 theorem foldEmpty_iff (ms : Fin N → ℕ) (p : Fin N) (extraCount : ℕ) :
     foldEmpty ms p extraCount ↔ ∏ q, ms q = 0 ∨ extraCount = 0 := by
-  have h := foldLen_eq ms p extraCount
-  simp only at h
-  have hz : foldEmpty ms p extraCount ↔ (foldDims ms p extraCount).1 *
-      (foldDims ms p extraCount).2.1 * (foldDims ms p extraCount).2.2 = 0 := by
-    simp only [foldEmpty, mul_eq_zero, or_assoc]
-  rw [hz, h, mul_eq_zero]
+  rw [show foldEmpty ms p extraCount ↔ (foldDims ms p extraCount).1 *
+      (foldDims ms p extraCount).2.1 * (foldDims ms p extraCount).2.2 = 0 by
+    simp [foldEmpty, mul_eq_zero, or_assoc], foldLen_eq, mul_eq_zero]
 
 private lemma colMajor_split (d v : Fin N → ℕ) (p : Fin N) (e E : ℕ) (hv : ∀ q, v q < d q)
     (he : e < E) :
@@ -702,49 +689,32 @@ private lemma colMajor_split (d v : Fin N → ℕ) (p : Fin N) (e E : ℕ) (hv :
         e * (∏ q, d q) + Transpose.finColMajor d v := by
   intro inner outer
   have hinner : inner < ∏ q, maskBelow p d 1 q :=
-    Transpose.finColMajor_lt _ _ fun q => by
-      unfold maskBelow; split_ifs
-      · exact hv q
-      · exact Nat.one_pos
-  have habove : Transpose.finColMajor (maskAbove p d 1) (maskAbove p v 0) <
-      ∏ q, maskAbove p d 1 q :=
-    Transpose.finColMajor_lt _ _ fun q => by
-      unfold maskAbove; split_ifs
-      · exact hv q
-      · exact Nat.one_pos
-  refine ⟨hinner, ?_, ?_⟩
-  · calc outer < e * (∏ q, maskAbove p d 1 q) + ∏ q, maskAbove p d 1 q := by omega
-      _ = (e + 1) * ∏ q, maskAbove p d 1 q := by ring
-      _ ≤ (∏ q, maskAbove p d 1 q) * E := by rw [mul_comm]; exact Nat.mul_le_mul_left _ he
-  · simp only [inner, outer, Transpose.finColMajor, Finset.prod_filter]
-    set S := fun q : Fin N => ∏ r, if r < q then d r else 1
-    have hsum : ∑ q, v q * S q = (∑ q, if q < p then v q * S q else 0) + v p * S p +
-        (∑ q, maskAbove p v 0 q * ∏ r, if r < q then maskAbove p d 1 r else 1) * d p *
-          ∏ q, maskBelow p d 1 q := by
-      have hp : v p * S p = ∑ q, if q = p then v q * S q else 0 := by simp
-      rw [hp, Finset.sum_mul, Finset.sum_mul, ← Finset.sum_add_distrib,
-        ← Finset.sum_add_distrib]
-      refine Finset.sum_congr rfl fun q _ => ?_
-      rcases lt_trichotomy q p with h | rfl | h
-      · simp [maskAbove, h, not_lt.mpr h.le, h.ne]
-      · simp [maskAbove]
-      · simp only [maskAbove, h, not_lt.mpr h.le, h.ne', ↓reduceIte, S, zero_add,
-          prefix_split d p q h]
-        ring
-    have hinner' : (∑ q, maskBelow p v 0 q * ∏ r, if r < q then maskBelow p d 1 r else 1) =
-        ∑ q, if q < p then v q * S q else 0 := by
-      refine Finset.sum_congr rfl fun q _ => ?_
-      by_cases h : q < p
-      · simp only [maskBelow, h, ↓reduceIte, S]
-        congr 1
-        refine Finset.prod_congr rfl fun r _ => ?_
-        by_cases hr : r < q
-        · simp [hr, hr.trans h]
-        · simp [hr]
-      · simp [maskBelow, h]
-    have hSp : S p = ∏ q, maskBelow p d 1 q := rfl
-    rw [hinner', hsum, prod_split_at d p, hSp]
-    ring
+    Transpose.finColMajor_lt _ _ fun q => by unfold maskBelow; split_ifs <;> [exact hv q; exact Nat.one_pos]
+  have habove : Transpose.finColMajor (maskAbove p d 1) (maskAbove p v 0) < ∏ q, maskAbove p d 1 q :=
+    Transpose.finColMajor_lt _ _ fun q => by unfold maskAbove; split_ifs <;> [exact hv q; exact Nat.one_pos]
+  refine ⟨hinner, lt_of_lt_of_le (Nat.add_lt_add_left habove _)
+    (by rw [← Nat.succ_mul, mul_comm]; exact Nat.mul_le_mul_left _ he), ?_⟩
+  simp only [inner, outer, Transpose.finColMajor, Finset.prod_filter]
+  set S := fun q : Fin N => ∏ r, if r < q then d r else 1
+  have hsum : ∑ q, v q * S q = (∑ q, if q < p then v q * S q else 0) + v p * S p +
+      (∑ q, maskAbove p v 0 q * ∏ r, if r < q then maskAbove p d 1 r else 1) * d p *
+        ∏ q, maskBelow p d 1 q := by
+    rw [show v p * S p = ∑ q, if q = p then v q * S q else 0 by simp,
+      Finset.sum_mul, Finset.sum_mul, ← Finset.sum_add_distrib, ← Finset.sum_add_distrib]
+    refine Finset.sum_congr rfl fun q _ => ?_
+    rcases lt_trichotomy q p with h | rfl | h
+    · simp [maskAbove, h, not_lt.mpr h.le, h.ne]
+    · simp [maskAbove]
+    · simp only [maskAbove, h, not_lt.mpr h.le, h.ne', ↓reduceIte, S, zero_add, prefix_split d p q h]
+      ring
+  have hinner' : (∑ q, maskBelow p v 0 q * ∏ r, if r < q then maskBelow p d 1 r else 1) =
+      ∑ q, if q < p then v q * S q else 0 := by
+    refine Finset.sum_congr rfl fun q _ => ?_
+    by_cases h : q < p
+    · simp only [maskBelow, h, ↓reduceIte, S]; congr 1
+      exact Finset.prod_congr rfl fun r _ => by by_cases hr : r < q <;> [simp [hr, hr.trans h]; simp [hr]]
+    · simp [maskBelow, h]
+  rw [hinner', hsum, prod_split_at d p, show S p = ∏ q, maskBelow p d 1 q from rfl]; ring
 
 /-- Index `(inner, k, outer)` of the `[leading, line, trailing]` fold equals the
 permuted column-major storage slot `e * localLen + off g` of `Layout`. -/
@@ -893,76 +863,41 @@ theorem bindKinds_eq (axes : List (Fin N)) (hnd : axes.Nodup) (kinds : List R2rK
   intro a ha
   obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp ha
   have hidx : axes.idxOf? axes[i] = some i := List.idxOf?_eq_some_iff.mpr
-    ⟨hi, rfl, fun j hj h => absurd ((hnd.getElem_inj_iff).mp h) (by omega)⟩
-  have := hk ⟨i, hi⟩
-  simp only [bindKinds, hidx, Option.bind_some]
+    ⟨hi, rfl, fun j hj h => absurd (hnd.getElem_inj_iff.mp h) (by omega)⟩
   by_cases h1 : kinds.length = 1
-  · rw [h1, Nat.mod_one]
-    simpa [h1] using this
-  · have hl : kinds.length = axes.length := hlen.resolve_left h1
-    simpa [h1, Nat.mod_eq_of_lt (hl ▸ hi : i < kinds.length)] using this
+  · simpa [bindKinds, hidx, h1, Nat.mod_one] using hk ⟨i, hi⟩
+  · simpa [bindKinds, hidx, h1, Nat.mod_eq_of_lt (hlen.resolve_left h1 ▸ hi : i < kinds.length)]
+      using hk ⟨i, hi⟩
 
 theorem realAxis_eq_getLast {p : Plan N} {listed : List ℤ} {shape : Option (List ℕ)}
     {kinds : List R2rKind} (hreq : ValidRequest p listed shape kinds) (r : Fin N)
     (hr : p.transform.realAxis = some r) : r = p.axes.getLast p.nonempty := by
-  obtain ⟨hres, htr⟩ := hreq
+  have htr := hreq.2
   cases ht : p.transform with
-  | r2c a norm =>
-    simp only [ht] at htr hr
+  | r2c _ _ =>
+    simp only [ht, Transform.realAxis, Option.some.injEq] at htr hr
     obtain ⟨-, resolved, hne, h1, h2, -⟩ := htr
-    obtain rfl : resolved = p.axes := Option.some.inj (h1.symm.trans hres)
-    simp only [Transform.realAxis, Option.some.injEq] at hr
-    rw [← hr, h2]
-  | c2r a norm =>
-    simp only [ht] at htr hr
+    obtain rfl := Option.some.inj (h1.symm.trans hreq.1); exact hr.symm.trans h2
+  | c2r _ _ =>
+    simp only [ht, Transform.realAxis, Option.some.injEq] at htr hr
     obtain ⟨resolved, -, hne, h1, h2, -⟩ := htr
-    obtain rfl : resolved = p.axes := Option.some.inj (h1.symm.trans hres)
-    simp only [Transform.realAxis, Option.some.injEq] at hr
-    rw [← hr, h2]
+    obtain rfl := Option.some.inj (h1.symm.trans hreq.1); exact hr.symm.trans h2
   | _ => simp [ht, Transform.realAxis] at hr
 
 theorem transverse_perm_none (l : List (Fin N)) (hnd : l.Nodup) : (transverse l none).Perm l := by
-  rw [List.perm_ext_iff_of_nodup (transverse_nodup _ _) hnd]
-  intro a
-  simp [mem_transverse]
+  rw [List.perm_ext_iff_of_nodup (transverse_nodup _ _) hnd]; intro a; simp [mem_transverse]
 
 theorem transverse_perm_dropLast (l : List (Fin N)) (hne : l ≠ []) (hnd : l.Nodup) :
     (transverse l (some (l.getLast hne))).Perm l.dropLast := by
   have hsplit := List.dropLast_append_getLast hne
-  have hnd' : (l.dropLast ++ [l.getLast hne]).Nodup := by rw [hsplit]; exact hnd
+  have hnd' : (l.dropLast ++ [l.getLast hne]).Nodup := hsplit.symm ▸ hnd
   have hz : l.getLast hne ∉ l.dropLast := fun h =>
     (List.nodup_append.mp hnd').2.2 _ h _ (List.mem_singleton_self _) rfl
-  rw [List.perm_ext_iff_of_nodup (transverse_nodup _ _)
-    (hnd'.sublist (List.sublist_append_left _ _))]
-  intro a
-  rw [mem_transverse]
-  constructor
-  · rintro ⟨ha, hne'⟩
-    rw [← hsplit, List.mem_append, List.mem_singleton] at ha
-    exact ha.resolve_right fun h => hne' (by rw [h])
-  · intro ha
-    exact ⟨List.mem_of_mem_dropLast ha, fun h => hz (by simp only [Option.some.injEq] at h; rwa [← h])⟩
-
-/-- `StageOrder` of `Spec.DistributedFft.ValidRoute` holds for the route axes. -/
-theorem planRoute_stageOrder {p : Plan N} {listed : List ℤ} {shape : Option (List ℕ)}
-    {kinds : List R2rKind} (hreq : ValidRequest p listed shape kinds) :
-    StageOrder p (planRoute p) := by
-  have hreal := realAxis_eq_getLast hreq
-  have hD := transverse_perm_dropLast p.axes p.nonempty p.distinct
-  have hsplit := List.dropLast_append_getLast p.nonempty
-  unfold StageOrder planRoute
-  cases ht : p.transform with
-  | r2c r norm =>
-    have hr := hreal r (by simp [ht, Transform.realAxis])
-    refine ⟨?_, by simp [orientationOf, routeAxes, hr]⟩
-    simp only [orientationOf, routeAxes]
-    exact ((hD.cons _).trans (List.perm_append_singleton _ _).symm).trans (by rw [hsplit])
-  | c2r r norm =>
-    have hr := hreal r (by simp [ht, Transform.realAxis])
-    refine ⟨?_, by simp [orientationOf, routeAxes, hr]⟩
-    simp only [orientationOf, routeAxes]
-    exact ((List.reverse_perm _).append_right _).trans ((hD.append_right _).trans (by rw [hsplit]))
-  | _ => exact ⟨transverse_perm_none _ p.distinct, trivial⟩
+  rw [List.perm_ext_iff_of_nodup (transverse_nodup _ _) (hnd'.sublist (List.sublist_append_left _ _))]
+  intro a; rw [mem_transverse]
+  refine ⟨fun ⟨ha, hne'⟩ => ?_, fun ha => ⟨List.mem_of_mem_dropLast ha, fun h => hz (Option.some.inj h ▸ ha)⟩⟩
+  rw [← hsplit, List.mem_append, List.mem_singleton] at ha
+  exact ha.resolve_right fun h => hne' (h ▸ rfl)
 
 theorem transverse_sorted (resolved : List (Fin N)) (real : Option (Fin N)) :
     (transverse resolved real).Pairwise (· < ·) :=
@@ -977,18 +912,35 @@ theorem planRoute_exact {p : Plan N} {listed : List ℤ} {shape : Option (List �
     | .r2c r _ => ∃ T, planRoute p = r :: T ∧ T.Perm p.axes.dropLast ∧ T.Pairwise (· < ·)
     | .c2r r _ => ∃ T, planRoute p = T ++ [r] ∧ T.Perm p.axes.dropLast ∧ T.Pairwise (· > ·)
     | _ => (planRoute p).Perm p.axes ∧ (planRoute p).Pairwise (· < ·) := by
-  have hreal := realAxis_eq_getLast hreq
   have hD := transverse_perm_dropLast p.axes p.nonempty p.distinct
   unfold planRoute
   cases ht : p.transform with
-  | r2c r norm =>
-    obtain rfl := hreal r (by simp [ht, Transform.realAxis])
+  | r2c r _ =>
+    obtain rfl := realAxis_eq_getLast hreq r (by simp [ht, Transform.realAxis])
     exact ⟨_, rfl, hD, transverse_sorted _ _⟩
-  | c2r r norm =>
-    obtain rfl := hreal r (by simp [ht, Transform.realAxis])
-    exact ⟨_, rfl, (List.reverse_perm _).trans hD,
-      List.pairwise_reverse.mpr (transverse_sorted _ _)⟩
+  | c2r r _ =>
+    obtain rfl := realAxis_eq_getLast hreq r (by simp [ht, Transform.realAxis])
+    exact ⟨_, rfl, (List.reverse_perm _).trans hD, List.pairwise_reverse.mpr (transverse_sorted _ _)⟩
   | _ => exact ⟨transverse_perm_none _ p.distinct, transverse_sorted _ _⟩
+
+/-- `StageOrder` of `Spec.DistributedFft.ValidRoute` holds for the route axes. -/
+theorem planRoute_stageOrder {p : Plan N} {listed : List ℤ} {shape : Option (List ℕ)}
+    {kinds : List R2rKind} (hreq : ValidRequest p listed shape kinds) :
+    StageOrder p (planRoute p) := by
+  have hex := planRoute_exact hreq
+  have hsplit := List.dropLast_append_getLast p.nonempty
+  unfold StageOrder
+  cases ht : p.transform with
+  | r2c r _ =>
+    simp only [ht] at hex; obtain ⟨T, hroute, hperm, -⟩ := hex
+    have hr := realAxis_eq_getLast hreq r (by simp [ht, Transform.realAxis])
+    exact ⟨hroute ▸ (hperm.cons r).trans ((List.perm_append_singleton _ _).symm.trans (by rw [hr, hsplit])),
+      by simp [hroute]⟩
+  | c2r r _ =>
+    simp only [ht] at hex; obtain ⟨T, hroute, hperm, -⟩ := hex
+    have hr := realAxis_eq_getLast hreq r (by simp [ht, Transform.realAxis])
+    exact ⟨hroute ▸ (hperm.append_right [r]).trans (by rw [hr, hsplit]), by simp [hroute]⟩
+  | _ => simp only [ht] at hex; exact ⟨hex.1, trivial⟩
 
 /-- Listed axes `[2, 0, 3, 1]` of `N = 4`: real axis `1`. -/
 theorem routeAxes_witness :
@@ -1102,6 +1054,19 @@ private lemma exec_c2r_last (s : Coord N) (D L : List (Fin N)) (hL : L.reverse.P
   push_cast
   ring
 
+private lemma exec_transverse_none (p : Plan N) (d : ApiDir) (st : Fin N → ExecStage N)
+    (K K' : Fin N → ℕ → ℕ → ℂ) (c : Fin N → ℝ) (hscale : (p.axes.map c).prod = p.scale d)
+    (hst : ∀ a, st a = ⟨a, .line (K a), c a⟩) (hK : ∀ a ∈ p.axes, K a = K' a)
+    (x : Field N) (g : Coord N) :
+    executeStages p.full ((match d with
+      | .forward => transverse p.axes none
+      | .inverse => (transverse p.axes none).reverse).map st) x g =
+      ((p.scale d : ℝ) : ℂ) * applyAxisList p.full p.axes K' x g := by
+  have hR := transverse_perm_none p.axes p.distinct
+  cases d <;>
+    rw [exec_lines p.full p.axes _ (by first | exact (List.reverse_perm _).trans hR | simpa using hR)
+      st K c (fun a _ => hst a), hscale, applyAxisList_congr _ _ _ hK]
+
 /-- Running one 1-D transform per stage in route order (reverse order for
 `inverse_into`), with the stage's kind, direction and per-axis scale, computes
 `Spec.DistributedFft.globalTransform` for every transform family. -/
@@ -1110,99 +1075,65 @@ theorem executeRoute_refines_distributedFft (p : Plan N) (listed : List ℤ)
     (d : ApiDir) (x : Field N) :
     executeRoute p (bindKinds p.axes kinds) d x = globalTransform p d x := by
   funext g
-  have hreal := realAxis_eq_getLast hreq
   have hbound : ∀ kind norm, p.transform = .r2r kind norm → ∀ a ∈ p.axes,
-      bindKinds p.axes kinds a = some (kind a) := by
-    intro kind norm ht
-    have h := hreq.2
-    simp only [ht] at h
+      bindKinds p.axes kinds a = some (kind a) := fun kind norm ht => by
+    have h := hreq.2; simp only [ht] at h
     exact bindKinds_eq p.axes p.distinct kinds kind h.2.1 h.2.2.1
-  obtain ⟨c, hc⟩ : ∃ c : Fin N → ℝ, c = fun a => (stageFor p (bindKinds p.axes kinds) d a).scale :=
-    ⟨_, rfl⟩
+  let c : Fin N → ℝ := fun a => (stageFor p (bindKinds p.axes kinds) d a).scale
   have hscale : (p.axes.map c).prod = p.scale d :=
-    hc ▸ stageScale_prod_eq_planScale p (bindKinds p.axes kinds) d hbound
-  have hD := transverse_perm_dropLast p.axes p.nonempty p.distinct
-  have hsplit := List.dropLast_append_getLast p.nonempty
-  have hR := transverse_perm_none p.axes p.distinct
+    stageScale_prod_eq_planScale p (bindKinds p.axes kinds) d hbound
+  have hreal_facts (r : Fin N) (hr : r = p.axes.getLast p.nonempty) :
+      (transverse p.axes (some r)).Perm p.axes.dropLast ∧
+        (∀ a ∈ transverse p.axes (some r), a ≠ r) ∧
+        c r * (p.axes.dropLast.map c).prod = p.scale d := by
+    refine ⟨hr ▸ transverse_perm_dropLast p.axes p.nonempty p.distinct,
+      fun a ha h => (mem_transverse.mp ha).2 (h ▸ rfl), ?_⟩
+    have := congrArg (fun l => (l.map c).prod) (hr ▸ List.dropLast_append_getLast p.nonempty)
+    simp only [List.map_append, List.prod_append, List.map_cons, List.map_nil, List.prod_cons,
+      List.prod_nil, mul_one] at this
+    rw [← hscale, ← this, mul_comm]
   unfold executeRoute planRoute globalTransform
   cases ht : p.transform with
   | c2c norm =>
-    have hst : ∀ a, stageFor p (bindKinds p.axes kinds) d a =
-        ⟨a, .line (fourierKernel (p.transform.direction d) p.full a), c a⟩ := fun a => by
-      simp [stageFor, ht, hc]
-    simp only [orientationOf, routeAxes]
-    cases d
-    · rw [exec_lines p.full p.axes _ ((List.reverse_perm _).trans hR) _ _ c (fun a _ => hst a),
-        hscale, ht]
-    · rw [exec_lines p.full p.axes _ (by simpa using hR) _ _ c (fun a _ => hst a), hscale, ht]
+    simpa [orientationOf, routeAxes, ht] using exec_transverse_none p d _
+      (fourierKernel (p.transform.direction d) p.full)
+      (fourierKernel (p.transform.direction d) p.full) c hscale
+      (fun a => by simp [stageFor, ht, c]) (fun _ _ => rfl) x g
   | dht norm =>
-    have hst : ∀ a, stageFor p (bindKinds p.axes kinds) d a = ⟨a, .line fun j m =>
-        let z := dftKernel (p.full a) j m
-        ((z.re - z.im : ℝ) : ℂ), c a⟩ := fun a => by
-      simp [stageFor, ht, hc]
-    simp only [orientationOf, routeAxes]
-    cases d
-    · rw [exec_lines p.full p.axes _ ((List.reverse_perm _).trans hR) _ _ c (fun a _ => hst a),
-        hscale]
-    · rw [exec_lines p.full p.axes _ (by simpa using hR) _ _ c (fun a _ => hst a), hscale]
+    simpa [orientationOf, routeAxes] using exec_transverse_none p d _
+      (fun a j m => let z := dftKernel (p.full a) j m; ((z.re - z.im : ℝ) : ℂ))
+      (fun a j m => let z := dftKernel (p.full a) j m; ((z.re - z.im : ℝ) : ℂ)) c hscale
+      (fun a => by simp [stageFor, ht, c]) (fun _ _ => rfl) x g
   | r2r kind norm =>
-    have hst : ∀ a, stageFor p (bindKinds p.axes kinds) d a = ⟨a, .line fun j m =>
-        ↑(r2rCoeff (effectiveKind d ((bindKinds p.axes kinds a).getD .dctI)) (p.full a) j m),
-        c a⟩ := fun a => by
-      simp [stageFor, ht, hc]
-    have hK : ∀ a ∈ p.axes, (fun j m =>
-        (↑(r2rCoeff (effectiveKind d ((bindKinds p.axes kinds a).getD .dctI)) (p.full a) j m) : ℂ)) =
-        fun j m => ↑(r2rCoeff (Spec.DistributedFft.effectiveKind d (kind a)) (p.full a) j m) := by
-      intro a ha
-      simp [hbound kind norm ht a ha, effectiveKind_eq_spec]
-    simp only [orientationOf, routeAxes]
-    cases d
-    · rw [exec_lines p.full p.axes _ ((List.reverse_perm _).trans hR) _ _ c (fun a _ => hst a),
-        hscale, applyAxisList_congr _ _ _ hK]
-    · rw [exec_lines p.full p.axes _ (by simpa using hR) _ _ c (fun a _ => hst a), hscale,
-        applyAxisList_congr _ _ _ hK]
+    simpa [orientationOf, routeAxes] using exec_transverse_none p d _
+      (fun a j m => ↑(r2rCoeff (effectiveKind d ((bindKinds p.axes kinds a).getD .dctI)) (p.full a) j m))
+      (fun a j m => ↑(r2rCoeff (Spec.DistributedFft.effectiveKind d (kind a)) (p.full a) j m)) c hscale
+      (fun a => by simp [stageFor, ht, c])
+      (fun a ha => by simp [hbound kind norm ht a ha, effectiveKind_eq_spec]) x g
   | r2c r norm =>
-    have hr := hreal r (by simp [ht, Transform.realAxis])
-    rw [← hr] at hD hsplit
-    have hT : ∀ a ∈ transverse p.axes (some r), a ≠ r := fun a ha h =>
-      (mem_transverse.mp ha).2 (by rw [h])
-    have hprod : c r * (p.axes.dropLast.map c).prod = p.scale d := by
-      have := congrArg (fun l => (l.map c).prod) hsplit
-      simp only [List.map_append, List.prod_append, List.map_cons, List.map_nil, List.prod_cons,
-        List.prod_nil, mul_one] at this
-      rw [← hscale, ← this, mul_comm]
+    have hr := realAxis_eq_getLast hreq r (by simp [ht, Transform.realAxis])
+    obtain ⟨hD, hT, hprod⟩ := hreal_facts r hr
     simp only [orientationOf, routeAxes, ← hr]
     cases d
     · rw [exec_r2c_first p.full p.axes.dropLast _ ((List.reverse_perm _).trans hD) r _
-        (fourierKernel .forward p.full) c (by simp [stageFor, ht, hc, Transform.direction])
-        (fun a ha => by simp [stageFor, ht, hc, hT a ha, Transform.direction]), hprod]
-      rfl
+        (fourierKernel .forward p.full) c (by simp [stageFor, ht, c, Transform.direction])
+        (fun a ha => by simp [stageFor, ht, c, hT a ha, Transform.direction]), hprod]; rfl
     · rw [List.reverse_cons, exec_c2r_last p.full p.axes.dropLast _ (by simpa using hD) r _
-        (fourierKernel .backward p.full) c (by simp [stageFor, ht, hc, Transform.direction])
-        (fun a ha => by simp [stageFor, ht, hc, hT a (List.mem_reverse.mp ha), Transform.direction]),
-        hprod]
-      rfl
+        (fourierKernel .backward p.full) c (by simp [stageFor, ht, c, Transform.direction])
+        (fun a ha => by simp [stageFor, ht, c, hT a (List.mem_reverse.mp ha), Transform.direction]),
+        hprod]; rfl
   | c2r r norm =>
-    have hr := hreal r (by simp [ht, Transform.realAxis])
-    rw [← hr] at hD hsplit
-    have hT : ∀ a ∈ transverse p.axes (some r), a ≠ r := fun a ha h =>
-      (mem_transverse.mp ha).2 (by rw [h])
-    have hprod : c r * (p.axes.dropLast.map c).prod = p.scale d := by
-      have := congrArg (fun l => (l.map c).prod) hsplit
-      simp only [List.map_append, List.prod_append, List.map_cons, List.map_nil, List.prod_cons,
-        List.prod_nil, mul_one] at this
-      rw [← hscale, ← this, mul_comm]
+    have hr := realAxis_eq_getLast hreq r (by simp [ht, Transform.realAxis])
+    obtain ⟨hD, hT, hprod⟩ := hreal_facts r hr
     simp only [orientationOf, routeAxes, ← hr]
     cases d
     · rw [exec_c2r_last p.full p.axes.dropLast _ (by simpa using hD) r _
-        (fourierKernel .backward p.full) c (by simp [stageFor, ht, hc, Transform.direction])
-        (fun a ha => by simp [stageFor, ht, hc, hT a (List.mem_reverse.mp ha), Transform.direction]),
-        hprod]
-      rfl
+        (fourierKernel .backward p.full) c (by simp [stageFor, ht, c, Transform.direction])
+        (fun a ha => by simp [stageFor, ht, c, hT a (List.mem_reverse.mp ha), Transform.direction]),
+        hprod]; rfl
     · rw [List.reverse_append, List.reverse_reverse, List.reverse_singleton, List.singleton_append,
         exec_r2c_first p.full p.axes.dropLast _ ((List.reverse_perm _).trans hD) r _
-        (fourierKernel .forward p.full) c (by simp [stageFor, ht, hc, Transform.direction])
-        (fun a ha => by simp [stageFor, ht, hc, hT a ha, Transform.direction]), hprod]
-      rfl
+        (fourierKernel .forward p.full) c (by simp [stageFor, ht, c, Transform.direction])
+        (fun a ha => by simp [stageFor, ht, c, hT a ha, Transform.direction]), hprod]; rfl
 
 end PencilSpec.Algorithm.DistributedFftRoute
