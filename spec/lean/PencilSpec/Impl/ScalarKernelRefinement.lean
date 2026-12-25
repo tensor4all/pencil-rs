@@ -35,7 +35,7 @@ open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Algorithm.ArrayLayout
 open PencilSpec.Algorithm.SpatialRemap
 open PencilSpec.Impl.ScalarKernel
-open PencilSpec.Impl.RefinementCommon (wp_spec_to_exists usize_val_le_max usize_val_le_u64_max)
+open PencilSpec.Impl.RefinementCommon
 
 /-! ## WP and platform-width helpers -/
 
@@ -68,24 +68,44 @@ private lemma div_le_self_of_le (length parts pos : ℕ) (hparts : 0 < parts) (h
 
 /-! ## `partition_range_bounds` refinement -/
 
+private lemma u128_mul_div_usize_spec {β : Type} (length pos parts : Std.Usize)
+    (hparts : 0 < parts.val) (hpos : pos.val ≤ parts.val)
+    (k : Std.Usize → Result β) (P : β → Prop)
+    (hk : ∀ out : Std.Usize, out.val = length.val * pos.val / parts.val → k out ⦃ P ⦄) :
+    (do
+      let a ← lift (UScalar.cast .U128 length)
+      let b ← lift (UScalar.cast .U128 pos)
+      let ab ← a * b
+      let p ← lift (UScalar.cast .U128 parts)
+      let q ← ab / p
+      let out ← lift (UScalar.cast .Usize q)
+      k out) ⦃ P ⦄ := by
+  wp_bind (UScalar.cast_inBounds_spec .U128 length (usize_val_le_u128_max length)) => a ha
+  wp_bind (UScalar.cast_inBounds_spec .U128 pos (usize_val_le_u128_max pos)) => b hb
+  have hmul : a.val * b.val ≤ U128.max := by
+    rw [ha, hb]; exact usize_mul_le_u128_max _ _ (usize_val_le_u64_max length) (usize_val_le_u64_max pos)
+  wp_bind (U128.mul_spec (x := a) (y := b) hmul) => ab hab
+  wp_bind (UScalar.cast_inBounds_spec .U128 parts (usize_val_le_u128_max parts)) => p hp
+  wp_bind (U128.div_spec ab (y := p) (by omega)) => q hq
+  have hqe : q.val = length.val * pos.val / parts.val := by rw [hq, hab, ha, hb, hp]
+  have hql : q.val ≤ UScalar.max .Usize := by
+    rw [UScalar.max_USize_eq, hqe]
+    exact le_trans (div_le_self_of_le _ _ _ hparts hpos) (usize_val_le_max length)
+  wp_bind (UScalar.cast_inBounds_spec .Usize q hql) => out hout
+  exact hk out (hout.trans hqe)
+
 theorem partition_range_bounds_zero_parts
     (length parts coordinate : Std.Usize) (hparts : parts.val = 0) :
     partition_range_bounds length parts coordinate =
       ok (core.result.Result.Err PartitionKernelError.ZeroPartitions) := by
-  have hp : parts = 0#usize := by
-    apply UScalar.eq_of_val_eq
-    simpa using hparts
-  simp [partition_range_bounds, hp]
+  simp [partition_range_bounds, (usize_eq_zero_iff parts).2 hparts]
 
 theorem partition_range_bounds_oob
     (length parts coordinate : Std.Usize) (hparts : 0 < parts.val)
     (hoob : parts.val ≤ coordinate.val) :
     partition_range_bounds length parts coordinate =
       ok (core.result.Result.Err PartitionKernelError.CoordinateOutOfBounds) := by
-  have hp : parts ≠ 0#usize := by
-    intro h
-    have : parts.val = 0 := by simpa using congrArg UScalar.val h
-    omega
+  have hp : parts ≠ 0#usize := by rw [ne_eq, usize_eq_zero_iff]; omega
   have hge : coordinate ≥ parts := hoob
   simp [partition_range_bounds, hp, hge]
 
@@ -97,13 +117,8 @@ theorem partition_range_bounds_spec
         ok (core.result.Result.Ok (start, «end»)) ∧
       start.val = partStart length.val parts.val coordinate.val ∧
       «end».val = partEnd length.val parts.val coordinate.val := by
-  have hp : parts ≠ 0#usize := by
-    intro h
-    have : parts.val = 0 := by simpa using congrArg UScalar.val h
-    omega
-  have hlt : ¬ coordinate ≥ parts := by
-    change ¬ parts.val ≤ coordinate.val
-    omega
+  have hp : parts ≠ 0#usize := by rw [ne_eq, usize_eq_zero_iff]; omega
+  have hlt : ¬ coordinate ≥ parts := by change ¬ parts.val ≤ coordinate.val; omega
   have hspec :
       partition_range_bounds length parts coordinate ⦃ res =>
         ∃ start «end» : Std.Usize,
@@ -112,68 +127,24 @@ theorem partition_range_bounds_spec
           «end».val = partEnd length.val parts.val coordinate.val ⦄ := by
     unfold partition_range_bounds
     simp only [hp, hlt, ↓reduceIte]
-    have hlen64 := usize_val_le_u64_max length
-    have hcoord64 := usize_val_le_u64_max coordinate
-    have hparts64 := usize_val_le_u64_max parts
-    have hlen128 := usize_val_le_u128_max length
-    have hcoord128 := usize_val_le_u128_max coordinate
-    have hparts128 := usize_val_le_u128_max parts
-    have hsucc_le : coordinate.val + 1 ≤ parts.val := hcoord
-    have hsucc_max : coordinate.val + 1 ≤ Usize.max := le_trans hsucc_le (usize_val_le_max parts)
-    have hsucc64 : coordinate.val + 1 ≤ U64.max := le_trans hsucc_le hparts64
-    apply WP.spec_bind (UScalar.cast_inBounds_spec .U128 length hlen128)
-    intro i hi
-    apply WP.spec_bind (UScalar.cast_inBounds_spec .U128 coordinate hcoord128)
-    intro i1 hi1
-    have hmul1 : i.val * i1.val ≤ U128.max := by
-      rw [hi, hi1]
-      exact usize_mul_le_u128_max length.val coordinate.val hlen64 hcoord64
-    apply WP.spec_bind (U128.mul_spec (x := i) (y := i1) hmul1)
-    intro i2 hi2
-    apply WP.spec_bind (UScalar.cast_inBounds_spec .U128 parts hparts128)
-    intro i3 hi3
-    have hnz3 : i3.val ≠ 0 := by omega
-    apply WP.spec_bind (U128.div_spec i2 (y := i3) hnz3)
-    intro i4 hi4
-    have hi4_eq : i4.val = partStart length.val parts.val coordinate.val := by
-      unfold partStart
-      rw [hi4, hi2, hi, hi1, hi3]
-    have hi4_le : i4.val ≤ UScalar.max .Usize := by
-      rw [UScalar.max_USize_eq, hi4_eq]
-      exact le_trans
-        (div_le_self_of_le length.val parts.val coordinate.val hparts (Nat.le_of_lt hcoord))
-        (usize_val_le_max length)
-    apply WP.spec_bind (UScalar.cast_inBounds_spec .Usize i4 hi4_le)
-    intro start hstart
-    apply WP.spec_bind (UScalar.cast_inBounds_spec .U128 length hlen128)
-    intro i5 hi5
-    apply WP.spec_bind (Usize.add_spec (x := coordinate) (y := 1#usize) (by simpa using hsucc_max))
-    intro i6 hi6
-    have hi6_val : i6.val = coordinate.val + 1 := by simpa using hi6
-    apply WP.spec_bind (UScalar.cast_inBounds_spec .U128 i6 (usize_val_le_u128_max i6))
-    intro i7 hi7
+    have hmax := usize_val_le_max parts
+    apply u128_mul_div_usize_spec length coordinate parts hparts hcoord.le
+    intro start hs
+    wp_bind (UScalar.cast_inBounds_spec .U128 length (usize_val_le_u128_max length)) => i5 hi5
+    wp_add_one coordinate as i6 hi6
+    wp_bind (UScalar.cast_inBounds_spec .U128 i6 (usize_val_le_u128_max i6)) => i7 hi7
     have hmul2 : i5.val * i7.val ≤ U128.max := by
-      rw [hi5, hi7, hi6_val]
-      exact usize_mul_le_u128_max length.val (coordinate.val + 1) hlen64 hsucc64
-    apply WP.spec_bind (U128.mul_spec (x := i5) (y := i7) hmul2)
-    intro i8 hi8
-    apply WP.spec_bind (UScalar.cast_inBounds_spec .U128 parts hparts128)
-    intro i9 hi9
-    have hnz9 : i9.val ≠ 0 := by omega
-    apply WP.spec_bind (U128.div_spec i8 (y := i9) hnz9)
-    intro i10 hi10
+      rw [hi5, hi7]; exact usize_mul_le_u128_max _ _ (usize_val_le_u64_max length) (usize_val_le_u64_max i6)
+    wp_bind (U128.mul_spec (x := i5) (y := i7) hmul2) => i8 hi8
+    wp_bind (UScalar.cast_inBounds_spec .U128 parts (usize_val_le_u128_max parts)) => i9 hi9
+    wp_bind (U128.div_spec i8 (y := i9) (by omega)) => i10 hi10
     have hi10_eq : i10.val = partEnd length.val parts.val coordinate.val := by
-      unfold partEnd
-      rw [hi10, hi8, hi5, hi7, hi6_val, hi9]
+      unfold partEnd; rw [hi10, hi8, hi5, hi7, hi6, hi9]
     have hi10_le : i10.val ≤ UScalar.max .Usize := by
       rw [UScalar.max_USize_eq, hi10_eq]
-      exact le_trans
-        (div_le_self_of_le length.val parts.val (coordinate.val + 1) hparts hsucc_le)
-        (usize_val_le_max length)
-    apply WP.spec_bind (UScalar.cast_inBounds_spec .Usize i10 hi10_le)
-    intro «end» hend
-    simp only [WP.spec_ok]
-    exact ⟨start, «end», rfl, by rw [hstart, hi4_eq], by rw [hend, hi10_eq]⟩
+      exact le_trans (div_le_self_of_le _ _ _ hparts hcoord) (usize_val_le_max length)
+    wp_bind (UScalar.cast_inBounds_spec .Usize i10 hi10_le) => «end» hend
+    wp_ok ⟨start, «end», rfl, hs, hend.trans hi10_eq⟩
   obtain ⟨res, hres, start, «end», rfl, hs, he⟩ := wp_spec_to_exists hspec
   exact ⟨start, «end», hres, hs, he⟩
 
@@ -244,41 +215,22 @@ theorem rem_euclid_pos_spec
         ∃ res : Std.I128, r = core.result.Result.Ok res ∧ res.val = value.val % modulus.val ⦄ := by
     unfold rem_euclid_pos
     simp only [hnotle, ↓reduceIte]
-    have hnz : modulus.val ≠ 0 := ne_of_gt hmod
-    apply WP.spec_bind (I128.rem_spec value hnz)
-    intro rem hrem
+    wp_bind (I128.rem_spec value (ne_of_gt hmod)) => rem hrem
     have hrem_eq : rem.val = value.val.tmod modulus.val := hrem
     have hmod_le : modulus.val ≤ I128.max := by
       have h := modulus.hBounds.2
-      simp only [I128.max, I128.numBits, IScalarTy.I128_numBits_eq] at h ⊢
-      omega
-    have hrem_lt : rem.val < modulus.val := by
-      rw [hrem_eq]; exact Int.tmod_lt_of_pos value.val hmod
-    have hrem_gt : -modulus.val < rem.val := by
-      rw [hrem_eq]; exact neg_lt_tmod_of_pos value.val modulus.val hmod
+      simp only [I128.max, I128.numBits, IScalarTy.I128_numBits_eq] at h ⊢; omega
+    have hrem_lt : rem.val < modulus.val := hrem_eq ▸ Int.tmod_lt_of_pos value.val hmod
+    have hrem_gt : -modulus.val < rem.val := hrem_eq ▸ neg_lt_tmod_of_pos value.val modulus.val hmod
+    have ht := tmod_to_emod_of_pos value.val modulus.val hmod
     by_cases hneg : rem < 0#i128
     · simp only [hneg, ↓reduceIte]
       have hneg_val : rem.val < 0 := hneg
-      have hmin : I128.min ≤ 0 := by
-        simp only [I128.min, I128.numBits]; norm_num
-      have hlo : I128.min ≤ rem.val + modulus.val := by omega
-      have hhi : rem.val + modulus.val ≤ I128.max := by omega
-      apply WP.spec_bind (I128.add_spec (x := rem) (y := modulus) hlo hhi)
-      intro res hres
-      simp only [WP.spec_ok]
-      refine ⟨res, rfl, ?_⟩
-      rw [hres, hrem_eq]
-      have ht := tmod_to_emod_of_pos value.val modulus.val hmod
-      have hneg' : value.val.tmod modulus.val < 0 := by omega
-      simpa [hneg'] using ht
-    · simp only [hneg, ↓reduceIte, WP.spec_ok]
-      refine ⟨rem, rfl, ?_⟩
-      have hnonneg : ¬ value.val.tmod modulus.val < 0 := by
-        have : ¬ rem.val < 0 := hneg
-        omega
-      have ht := tmod_to_emod_of_pos value.val modulus.val hmod
-      rw [hrem_eq]
-      simpa [hnonneg] using ht
+      have hmin : I128.min ≤ 0 := by simp only [I128.min, I128.numBits]; norm_num
+      wp_bind (I128.add_spec (x := rem) (y := modulus) (by omega) (by omega)) => res hres
+      wp_ok ⟨res, rfl, by rw [hres, hrem_eq]; simpa [show value.val.tmod modulus.val < 0 by omega] using ht⟩
+    · simp only [hneg, ↓reduceIte]
+      wp_ok ⟨rem, rfl, by rw [hrem_eq]; simpa [show ¬ value.val.tmod modulus.val < 0 by change ¬ rem.val < 0 at hneg; omega] using ht⟩
   obtain ⟨r, hr, res, rfl, hval⟩ := wp_spec_to_exists hspec
   exact ⟨res, hr, hval⟩
 
@@ -287,41 +239,25 @@ theorem affine_coordinate_axis_zero_extent
     (hextent : extent.val = 0) :
     affine_coordinate_axis destination extent sign offset =
       ok (core.result.Result.Err AffineKernelError.InvalidExtent) := by
-  have he : extent = 0#usize := by
-    apply UScalar.eq_of_val_eq
-    simpa using hextent
-  simp [affine_coordinate_axis, he]
+  simp [affine_coordinate_axis, (usize_eq_zero_iff extent).2 hextent]
 
 theorem affine_coordinate_axis_invalid_sign
     (destination extent : Std.Usize) (sign : Std.I8) (offset : Std.I128)
     (hextent : 0 < extent.val) (hpos : sign.val ≠ 1) (hneg : sign.val ≠ -1) :
     affine_coordinate_axis destination extent sign offset =
       ok (core.result.Result.Err AffineKernelError.InvalidSign) := by
-  have he : extent ≠ 0#usize := by
-    intro h
-    have : extent.val = 0 := by simpa using congrArg UScalar.val h
-    omega
-  have hs1 : sign ≠ 1#i8 := by
-    intro h
-    have : sign.val = 1 := by simpa using congrArg IScalar.val h
-    exact hpos this
-  have hsm1 : sign ≠ (-1)#i8 := by
-    intro h
-    have : sign.val = -1 := by simpa using congrArg IScalar.val h
-    exact hneg this
+  have he : extent ≠ 0#usize := by rw [ne_eq, usize_eq_zero_iff]; omega
+  have hs1 : sign ≠ 1#i8 := fun h => hpos (by simpa using congrArg IScalar.val h)
+  have hsm1 : sign ≠ (-1)#i8 := fun h => hneg (by simpa using congrArg IScalar.val h)
   have hspec :
       affine_coordinate_axis destination extent sign offset ⦃ res =>
         res = core.result.Result.Err AffineKernelError.InvalidSign ⦄ := by
     unfold affine_coordinate_axis
     simp only [he, ↓reduceIte]
-    apply WP.spec_bind (UScalar.hcast_inBounds_spec .I128 extent (usize_val_le_i128_max extent))
-    intro _ _
-    apply WP.spec_bind
-      (UScalar.hcast_inBounds_spec .I128 destination (usize_val_le_i128_max destination))
-    intro _ _
+    wp_bind (UScalar.hcast_inBounds_spec .I128 extent (usize_val_le_i128_max extent)) => _ _
+    wp_bind (UScalar.hcast_inBounds_spec .I128 destination (usize_val_le_i128_max destination)) => _ _
     simp only [hs1, hsm1, ↓reduceIte, WP.spec_ok]
-  obtain ⟨res, hres, rfl⟩ := wp_spec_to_exists hspec
-  exact hres
+  exact eq_ok_of_spec hspec
 
 /-- Helper: finish the `checked_add` + `rem_euclid_pos` + `hcast .Usize` tail of
 `affine_coordinate_axis` for a signed coordinate in `[-(2^64 - 1), 2^64 - 1]`. -/
@@ -357,72 +293,33 @@ private lemma affine_axis_tail_spec
         (src.val : ℤ) = (signed.val + offset.val) % (extent.val : ℤ) ⦄ := by
   have hext_pos : 0 < extent_i128.val := by omega
   obtain ⟨red, hred_ok, hred_val⟩ := rem_euclid_pos_spec offset extent_i128 hext_pos
-  have hred_wp : rem_euclid_pos offset extent_i128 ⦃ r => core.result.Result.Ok red = r ⦄ := by
-    rw [hred_ok]; simp [WP.spec_ok]
-  apply WP.spec_bind hred_wp
-  rintro r rfl
-  have hbr_wp :
-      core.result.Result.Insts.CoreOpsTry.branch
-        (core.result.Result.Ok (E := AffineKernelError) red)
-      ⦃ cf => core.ops.control_flow.ControlFlow.Continue red = cf ⦄ := by
-    simp [core.result.Result.Insts.CoreOpsTry.branch, WP.spec_ok]
-  apply WP.spec_bind hbr_wp
-  rintro cf rfl
-  dsimp only
+  simp only [hred_ok, core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
   have hext64 : (extent.val : ℤ) ≤ (U64.max : ℤ) := by exact_mod_cast usize_val_le_u64_max extent
-  have hred_lo : 0 ≤ red.val := by
-    rw [hred_val]; exact Int.emod_nonneg _ (ne_of_gt hext_pos)
-  have hred_lt : red.val < extent_i128.val := by
-    rw [hred_val]; exact Int.emod_lt_of_pos _ hext_pos
-  have hsum_inBounds :
-      I128.min ≤ signed.val + red.val ∧
-      signed.val + red.val ≤ I128.max := by
+  have hred_lo : 0 ≤ red.val := hred_val ▸ Int.emod_nonneg _ (ne_of_gt hext_pos)
+  have hred_lt : red.val < extent_i128.val := hred_val ▸ Int.emod_lt_of_pos _ hext_pos
+  have hsum_inBounds : I128.min ≤ signed.val + red.val ∧ signed.val + red.val ≤ I128.max := by
     simp only [I128.min, I128.max, U64.max, I128.numBits, U64.numBits,
-      IScalarTy.I128_numBits_eq, UScalarTy.U64_numBits_eq] at *
-    omega
+      IScalarTy.I128_numBits_eq, UScalarTy.U64_numBits_eq] at *; omega
   have hchk := I128.checked_add_bv_spec signed red
-  have hlift_wp :
-      lift (I128.checked_add signed red) ⦃ o => I128.checked_add signed red = o ⦄ := by
-    simp [lift, WP.spec_ok]
-  apply WP.spec_bind hlift_wp
-  rintro o rfl
+  wp_bind (lift_spec _) as o rfl
   cases ho : I128.checked_add signed red with
-  | none =>
-    simp only [I128.checked_add] at ho
-    rw [ho] at hchk
-    exact absurd hsum_inBounds hchk
+  | none => simp only [I128.checked_add] at ho; rw [ho] at hchk; exact absurd hsum_inBounds hchk
   | some value =>
-    simp only [I128.checked_add] at ho
-    rw [ho] at hchk
+    simp only [I128.checked_add] at ho; rw [ho] at hchk
     obtain ⟨_, _, hval_eq, _⟩ := hchk
     obtain ⟨source, hsrc_ok, hsrc_val⟩ := rem_euclid_pos_spec value extent_i128 hext_pos
-    have hsrc_wp : rem_euclid_pos value extent_i128 ⦃ s => core.result.Result.Ok source = s ⦄ := by
-      rw [hsrc_ok]; simp [WP.spec_ok]
-    apply WP.spec_bind hsrc_wp
-    rintro s rfl
-    have hbr1_wp :
-        core.result.Result.Insts.CoreOpsTry.branch
-          (core.result.Result.Ok (E := AffineKernelError) source)
-        ⦃ cf1 => core.ops.control_flow.ControlFlow.Continue source = cf1 ⦄ := by
-      simp [core.result.Result.Insts.CoreOpsTry.branch, WP.spec_ok]
-    apply WP.spec_bind hbr1_wp
-    rintro cf1 rfl
-    dsimp only
-    have hsrc_lo : 0 ≤ source.val := by
-      rw [hsrc_val]; exact Int.emod_nonneg _ (ne_of_gt hext_pos)
+    simp only [hsrc_ok, bind_ok]
+    have hsrc_lo : 0 ≤ source.val := hsrc_val ▸ Int.emod_nonneg _ (ne_of_gt hext_pos)
     have hsrc_lt : source.val < (extent.val : ℤ) := by
       rw [hsrc_val, hext_val]; exact Int.emod_lt_of_pos _ (by exact_mod_cast hextent)
     have hsrc_le_usize : source.val ≤ (UScalar.max .Usize : ℤ) := by
       rw [UScalar.max_USize_eq]
       have : (extent.val : ℤ) ≤ (Usize.max : ℤ) := by exact_mod_cast usize_val_le_max extent
       omega
-    apply WP.spec_bind (IScalar.hcast_inBounds_spec .Usize source ⟨hsrc_lo, hsrc_le_usize⟩)
-    intro src hsrc_cast
-    simp only [WP.spec_ok]
-    refine ⟨src, rfl, ?_⟩
-    have hcast_z : (src.val : ℤ) = source.val := by omega
-    rw [hcast_z, hsrc_val, hval_eq, hred_val, hext_val]
-    rw [Int.add_comm signed.val, Int.add_comm signed.val, Int.emod_add_emod]
+    wp_bind (IScalar.hcast_inBounds_spec .Usize source ⟨hsrc_lo, hsrc_le_usize⟩) => src hsrc_cast
+    wp_ok ⟨src, rfl, by
+      rw [show (src.val : ℤ) = source.val by omega, hsrc_val, hval_eq, hred_val, hext_val,
+        Int.add_comm signed.val, Int.add_comm signed.val, Int.emod_add_emod]⟩
 
 theorem affine_coordinate_axis_spec
     (destination extent : Std.Usize) (sign : Std.I8) (offset : Std.I128)
@@ -431,10 +328,7 @@ theorem affine_coordinate_axis_spec
       affine_coordinate_axis destination extent sign offset =
         ok (core.result.Result.Ok src) ∧
       src.val = affineAxis destination.val extent.val sign.val offset.val := by
-  have he : extent ≠ 0#usize := by
-    intro h
-    have : extent.val = 0 := by simpa using congrArg UScalar.val h
-    omega
+  have he : extent ≠ 0#usize := by rw [ne_eq, usize_eq_zero_iff]; omega
   have hdest64 : (destination.val : ℤ) ≤ (U64.max : ℤ) := by
     exact_mod_cast usize_val_le_u64_max destination
   have hspec :
@@ -444,48 +338,24 @@ theorem affine_coordinate_axis_spec
           src.val = affineAxis destination.val extent.val sign.val offset.val ⦄ := by
     unfold affine_coordinate_axis
     simp only [he, ↓reduceIte]
-    apply WP.spec_bind (UScalar.hcast_inBounds_spec .I128 extent (usize_val_le_i128_max extent))
-    intro extent_i128 hext_val
-    apply WP.spec_bind
-      (UScalar.hcast_inBounds_spec .I128 destination (usize_val_le_i128_max destination))
-    intro destination_i128 hdest_val
+    wp_bind (UScalar.hcast_inBounds_spec .I128 extent (usize_val_le_i128_max extent)) => extent_i128 hext_val
+    wp_bind (UScalar.hcast_inBounds_spec .I128 destination (usize_val_le_i128_max destination)) => destination_i128 hdest_val
     rcases hsign with hs1 | hsm1
-    · have hs_eq : sign = 1#i8 := by
-        apply IScalar.eq_of_val_eq
-        simpa using hs1
-      simp only [hs_eq, ↓reduceIte]
-      apply WP.spec_mono
-        (affine_axis_tail_spec extent extent_i128 destination_i128 offset hextent hext_val
-          (by omega) (by omega))
-      rintro res ⟨src, rfl, hsrc_z⟩
-      refine ⟨src, rfl, ?_⟩
+    · simp only [IScalar.eq_of_val_eq (j := 1#i8) (by simpa using hs1), ↓reduceIte]
+      apply WP.spec_mono (affine_axis_tail_spec extent extent_i128 destination_i128 offset hextent hext_val (by omega) (by omega))
+      rintro _ ⟨src, rfl, hsrc_z⟩
       have hval := affineAxis_value destination.val extent.val 1 offset.val hextent
-      rw [Int.one_mul] at hval
-      rw [hdest_val] at hsrc_z
-      have hsign_val : (1#i8 : Std.I8).val = 1 := rfl
-      rw [hsign_val]
-      omega
-    · have hs_eq : sign = (-1)#i8 := by
-        apply IScalar.eq_of_val_eq
-        simpa using hsm1
-      simp only [hs_eq, ↓reduceIte]
-      have hne_min : destination_i128 ≠ IScalar.min .I128 := by
-        intro h
-        simp only [IScalar.min, IScalarTy.I128_numBits_eq] at h
-        omega
-      apply WP.spec_bind (IScalar.neg_step destination_i128 hne_min)
-      intro signed hsigned_val
-      apply WP.spec_mono
-        (affine_axis_tail_spec extent extent_i128 signed offset hextent hext_val
-          (by omega) (by omega))
-      rintro res ⟨src, rfl, hsrc_z⟩
-      refine ⟨src, rfl, ?_⟩
+      rw [Int.one_mul] at hval; rw [hdest_val] at hsrc_z
+      exact ⟨src, rfl, by change _ = affineAxis _ _ 1 _; omega⟩
+    · simp only [IScalar.eq_of_val_eq (j := (-1)#i8) (by simpa using hsm1), ↓reduceIte]
+      have hne_min : destination_i128 ≠ IScalar.min .I128 := fun h => by
+        simp only [IScalar.min, IScalarTy.I128_numBits_eq] at h; omega
+      wp_bind (IScalar.neg_step destination_i128 hne_min) => signed hsigned_val
+      apply WP.spec_mono (affine_axis_tail_spec extent extent_i128 signed offset hextent hext_val (by omega) (by omega))
+      rintro _ ⟨src, rfl, hsrc_z⟩
       have hval := affineAxis_value destination.val extent.val (-1) offset.val hextent
-      rw [Int.neg_mul, Int.one_mul] at hval
-      rw [hsigned_val, hdest_val] at hsrc_z
-      have hsign_val : ((-1)#i8 : Std.I8).val = -1 := rfl
-      rw [hsign_val]
-      omega
+      rw [Int.neg_mul, Int.one_mul] at hval; rw [hsigned_val, hdest_val] at hsrc_z
+      exact ⟨src, rfl, by change _ = affineAxis _ _ (-1) _; omega⟩
   obtain ⟨res, hres, src, rfl, hsrc⟩ := wp_spec_to_exists hspec
   exact ⟨src, hres, hsrc⟩
 
@@ -510,37 +380,22 @@ theorem partition_owner_zero_parts
     (index extent parts : Std.Usize) (hparts : parts.val = 0) :
     partition_owner index extent parts =
       ok (core.result.Result.Err PartitionKernelError.ZeroPartitions) := by
-  have hp : parts = 0#usize := by
-    apply UScalar.eq_of_val_eq
-    simpa using hparts
-  simp [partition_owner, hp]
+  simp [partition_owner, (usize_eq_zero_iff parts).2 hparts]
 
 theorem partition_owner_zero_extent
     (index extent parts : Std.Usize) (hparts : 0 < parts.val) (hextent : extent.val = 0) :
     partition_owner index extent parts =
       ok (core.result.Result.Err PartitionKernelError.CoordinateOutOfBounds) := by
-  have hp : parts ≠ 0#usize := by
-    intro h
-    have : parts.val = 0 := by simpa using congrArg UScalar.val h
-    omega
-  have he : extent = 0#usize := by
-    apply UScalar.eq_of_val_eq
-    simpa using hextent
-  simp [partition_owner, hp, he]
+  have hp : parts ≠ 0#usize := by rw [ne_eq, usize_eq_zero_iff]; omega
+  simp [partition_owner, hp, (usize_eq_zero_iff extent).2 hextent]
 
 theorem partition_owner_oob
     (index extent parts : Std.Usize) (hparts : 0 < parts.val)
     (hextent : 0 < extent.val) (hoob : extent.val ≤ index.val) :
     partition_owner index extent parts =
       ok (core.result.Result.Err PartitionKernelError.CoordinateOutOfBounds) := by
-  have hp : parts ≠ 0#usize := by
-    intro h
-    have : parts.val = 0 := by simpa using congrArg UScalar.val h
-    omega
-  have he : extent ≠ 0#usize := by
-    intro h
-    have : extent.val = 0 := by simpa using congrArg UScalar.val h
-    omega
+  have hp : parts ≠ 0#usize := by rw [ne_eq, usize_eq_zero_iff]; omega
+  have he : extent ≠ 0#usize := by rw [ne_eq, usize_eq_zero_iff]; omega
   have hge : index ≥ extent := hoob
   simp [partition_owner, hp, he, hge]
 
@@ -556,87 +411,39 @@ private lemma partition_owner_loop_spec
         owner.val < parts.val ∧
         partStart extent.val parts.val owner.val ≤ index.val ∧
         index.val < partEnd extent.val parts.val owner.val ⦄ := by
-  unfold partition_owner_loop
-  apply loop.spec_decr_nat
-    (measure := fun st => st.2.val - st.1.val)
-    (inv := fun st =>
-      st.1.val ≤ st.2.val ∧
-      st.2.val ≤ parts.val ∧
+  wp_loop partition_owner_loop measure (fun st => st.2.val - st.1.val)
+    inv (fun st => st.1.val ≤ st.2.val ∧ st.2.val ≤ parts.val ∧
       partStart extent.val parts.val st.1.val ≤ index.val ∧
       index.val < extent.val * st.2.val / parts.val)
   · rintro ⟨l, h⟩ ⟨hl_le_h, hh_le_p, hlo, hhi⟩
     dsimp only at hl_le_h hh_le_p hlo hhi
     have hl_lt_h : l.val < h.val := by
-      by_contra hge
-      have heq : l.val = h.val := by omega
-      unfold partStart at hlo
-      rw [heq] at hlo
-      omega
+      by_contra hge; unfold partStart at hlo; rw [show l.val = h.val by omega] at hlo; omega
     have hl_lt_h_cmp : l < h := hl_lt_h
     unfold partition_owner_loop.body
     simp only [hl_lt_h_cmp, ↓reduceIte]
-    apply WP.spec_bind (Usize.sub_spec (x := h) (y := l) hl_le_h)
-    intro diff hdiff
-    have hnz2 : (2#usize : Std.Usize).val ≠ 0 := by decide
-    apply WP.spec_bind (Usize.div_spec diff (y := 2#usize) hnz2)
-    intro half hhalf
-    have hhalf_val : half.val = (h.val - l.val) / 2 := by
-      have h2 : (2#usize : Std.Usize).val = 2 := rfl
-      rw [hhalf, hdiff.1, h2]
-    have hmid_le : l.val + half.val ≤ Usize.max := by
-      have : l.val + half.val < h.val := by omega
-      exact le_trans (Nat.le_of_lt this) (usize_val_le_max h)
-    apply WP.spec_bind (Usize.add_spec (x := l) (y := half) hmid_le)
-    intro middle hmid
-    have hmid_val : middle.val = l.val + (h.val - l.val) / 2 := by omega
+    wp_bind (Usize.sub_spec (x := h) (y := l) hl_le_h) => diff hdiff
+    wp_bind (Usize.div_spec diff (y := 2#usize) (by decide)) => half hhalf
+    have hhalf_val : half.val = (h.val - l.val) / 2 := by rw [hhalf, hdiff.1]; rfl
+    have hmid_le : l.val + half.val ≤ Usize.max :=
+      le_trans (by omega : l.val + half.val ≤ h.val) (usize_val_le_max h)
+    wp_bind (Usize.add_spec (x := l) (y := half) hmid_le) => middle hmid
     have hmid_lt_h : middle.val < h.val := by omega
     have hmid_lt_p : middle.val < parts.val := lt_of_lt_of_le hmid_lt_h hh_le_p
     obtain ⟨start, «end», hpr_ok, hstart_val, hend_val⟩ :=
       partition_range_bounds_spec extent parts middle hparts hmid_lt_p
-    have hpr_wp : partition_range_bounds extent parts middle ⦃ r =>
-        core.result.Result.Ok (start, «end») = r ⦄ := by
-      rw [hpr_ok]; simp [WP.spec_ok]
-    apply WP.spec_bind hpr_wp
-    rintro r rfl
-    have hbr_wp :
-        core.result.Result.Insts.CoreOpsTry.branch
-          (core.result.Result.Ok (E := PartitionKernelError) (start, «end»))
-        ⦃ cf => core.ops.control_flow.ControlFlow.Continue (start, «end») = cf ⦄ := by
-      simp [core.result.Result.Insts.CoreOpsTry.branch, WP.spec_ok]
-    apply WP.spec_bind hbr_wp
-    rintro cf rfl
-    change (if index < start then ok (cont (l, middle))
-      else if index ≥ «end» then do let low1 ← middle + 1#usize; ok (cont (low1, h))
-      else ok (done (core.result.Result.Ok middle))) ⦃ _ ⦄
-    by_cases hlt_start : index < start
-    · simp only [hlt_start, ↓reduceIte, WP.spec_ok]
-      have hidx_lt_start : index.val < start.val := hlt_start
-      refine ⟨⟨by omega, le_trans (Nat.le_of_lt hmid_lt_h) hh_le_p, hlo, ?_⟩, by omega⟩
-      unfold partStart at hstart_val
-      omega
-    · simp only [hlt_start, ↓reduceIte]
-      have hstart_le_idx : start.val ≤ index.val := by
-        have : ¬ index.val < start.val := hlt_start
-        omega
-      by_cases hge_end : index ≥ «end»
+    simp only [hpr_ok, core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
+    wp_if_ult hlt_start hidx_lt_start | hstart_le_idx
+    · wp_ok ⟨⟨by omega, hmid_lt_h.le.trans hh_le_p, hlo, by unfold partStart at hstart_val; omega⟩, by omega⟩
+    · by_cases hge_end : index ≥ «end»
       · simp only [hge_end, ↓reduceIte]
         have hend_le_idx : «end».val ≤ index.val := hge_end
-        have hmid1_le : middle.val + 1 ≤ Usize.max :=
-          le_trans hmid_lt_h (usize_val_le_max h)
-        apply WP.spec_bind (Usize.add_spec (x := middle) (y := 1#usize) (by simpa using hmid1_le))
-        intro low1 hlow1
-        simp only [WP.spec_ok]
-        have hlow1_val : low1.val = middle.val + 1 := by simpa using hlow1
-        refine ⟨⟨by omega, hh_le_p, ?_, hhi⟩, by omega⟩
-        unfold partStart
-        unfold partEnd at hend_val
-        rw [hlow1_val]
-        omega
-      · simp only [hge_end, ↓reduceIte, WP.spec_ok]
-        have hidx_lt_end : index.val < «end».val := by
-          have : ¬ «end».val ≤ index.val := hge_end
-          omega
-        exact ⟨middle, rfl, hmid_lt_p, by omega, by omega⟩
+        have := usize_val_le_max h
+        wp_add_one middle as low1 hlow1_val
+        wp_ok ⟨⟨by omega, hh_le_p, by unfold partStart; unfold partEnd at hend_val; rw [hlow1_val]; omega, hhi⟩, by omega⟩
+      · simp only [hge_end, ↓reduceIte]
+        have : ¬ «end».val ≤ index.val := hge_end
+        wp_ok ⟨middle, rfl, hmid_lt_p, by omega, by omega⟩
   · exact ⟨hlow_le_high, hhigh_le_parts, hlo_bound, hhi_bound⟩
 
 theorem partition_owner_spec
@@ -647,17 +454,9 @@ theorem partition_owner_spec
       owner.val < parts.val ∧
       partStart extent.val parts.val owner.val ≤ index.val ∧
       index.val < partEnd extent.val parts.val owner.val := by
-  have hp : parts ≠ 0#usize := by
-    intro h
-    have : parts.val = 0 := by simpa using congrArg UScalar.val h
-    omega
-  have he : extent ≠ 0#usize := by
-    intro h
-    have : extent.val = 0 := by simpa using congrArg UScalar.val h
-    omega
-  have hlt : ¬ index ≥ extent := by
-    change ¬ extent.val ≤ index.val
-    omega
+  have hp : parts ≠ 0#usize := by rw [ne_eq, usize_eq_zero_iff]; omega
+  have he : extent ≠ 0#usize := by rw [ne_eq, usize_eq_zero_iff]; omega
+  have hlt : ¬ index ≥ extent := by change ¬ extent.val ≤ index.val; omega
   have hspec :
       partition_owner index extent parts ⦃ res =>
         ∃ owner : Std.Usize,
@@ -667,11 +466,8 @@ theorem partition_owner_spec
           index.val < partEnd extent.val parts.val owner.val ⦄ := by
     unfold partition_owner
     simp only [hp, he, hlt, ↓reduceIte]
-    apply partition_owner_loop_spec index extent parts 0#usize parts hparts
-    · simp
-    · exact le_rfl
-    · simp [partStart]
-    · rwa [Nat.mul_div_cancel extent.val hparts]
+    exact partition_owner_loop_spec index extent parts 0#usize parts hparts (by simp) le_rfl
+      (by simp [partStart]) (by rwa [Nat.mul_div_cancel extent.val hparts])
   obtain ⟨res, hres, owner, rfl, hlt_p, hlo, hhi⟩ := wp_spec_to_exists hspec
   exact ⟨owner, hres, hlt_p, hlo, hhi⟩
 
