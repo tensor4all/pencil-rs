@@ -88,10 +88,7 @@ pub fn invert_permutation(
 fn write_inverse(axes: &[usize], inverse: &mut [usize]) {
     let mut pos = 0usize;
     while pos < axes.len() {
-        let axis = axes[pos];
-        if axis < inverse.len() {
-            inverse[axis] = pos;
-        }
+        inverse[axes[pos]] = pos;
         pos += 1;
     }
 }
@@ -146,11 +143,8 @@ fn fill(out: &mut [usize], value: usize) {
 
 fn scatter(axes: &[usize], values: &[usize], out: &mut [usize]) {
     let mut i = 0usize;
-    while i < axes.len() && i < values.len() {
-        let axis = axes[i];
-        if axis < out.len() {
-            out[axis] = values[i];
-        }
+    while i < axes.len() {
+        out[axes[i]] = values[i];
         i += 1;
     }
 }
@@ -240,11 +234,7 @@ fn region_product(region: &[AxisRange]) -> Result<usize, TransposeKernelError> {
     let mut axis = 0usize;
     while axis < region.len() {
         let range = region[axis];
-        let length = match range.end.checked_sub(range.start) {
-            Some(value) => value,
-            None => return Err(TransposeKernelError::PreparationFailed),
-        };
-        product = match product.checked_mul(length) {
+        product = match product.checked_mul(range.end - range.start) {
             Some(value) => value,
             None => return Err(TransposeKernelError::PreparationFailed),
         };
@@ -328,19 +318,15 @@ pub fn checked_partition_count(
 /// Word count of a plan descriptor: six header words, four per topology axis and four per
 /// spatial axis.
 pub fn plan_descriptor_len(n: usize, m: usize) -> Result<usize, TransposeKernelError> {
-    let topology_words = match m.checked_mul(4) {
+    let axes = match n.checked_add(m) {
         Some(value) => value,
         None => return Err(TransposeKernelError::CountOverflow),
     };
-    let spatial_words = match n.checked_mul(4) {
+    let axis_words = match axes.checked_mul(4) {
         Some(value) => value,
         None => return Err(TransposeKernelError::CountOverflow),
     };
-    let header = match 6usize.checked_add(topology_words) {
-        Some(value) => value,
-        None => return Err(TransposeKernelError::CountOverflow),
-    };
-    match header.checked_add(spatial_words) {
+    match 6usize.checked_add(axis_words) {
         Some(value) => Ok(value),
         None => Err(TransposeKernelError::CountOverflow),
     }
@@ -419,14 +405,7 @@ fn last_corner_offset(
         if axis >= region.len() {
             return Err(TransposeKernelError::PreparationFailed);
         }
-        let last = match region[axis].end.checked_sub(1) {
-            Some(value) => value,
-            None => return Err(TransposeKernelError::PreparationFailed),
-        };
-        let index = match last.checked_sub(local_ranges[axis].start) {
-            Some(value) => value,
-            None => return Err(TransposeKernelError::PreparationFailed),
-        };
+        let index = region[axis].end - 1 - local_ranges[axis].start;
         let extent = local_shape_memory[pos];
         if index >= extent {
             return Err(TransposeKernelError::PreparationFailed);
@@ -506,10 +485,7 @@ fn write_walk_strides(
     let mut running = 1usize;
     let mut pos = 0usize;
     while pos < perm_axes.len() {
-        let axis = perm_axes[pos];
-        if axis < stride_out.len() {
-            stride_out[axis] = running;
-        }
+        stride_out[perm_axes[pos]] = running;
         if pos + 1 < perm_axes.len() {
             running = match running.checked_mul(shape_memory[pos]) {
                 Some(value) => value,
@@ -535,18 +511,9 @@ fn walk_summary(
     let mut axis = 0usize;
     while axis < region.len() {
         let requested = region[axis];
-        let length = match requested.end.checked_sub(requested.start) {
-            Some(value) => value,
-            None => return Err(TransposeKernelError::PreparationFailed),
-        };
-        let first = match requested.start.checked_sub(local_ranges[axis].start) {
-            Some(value) => value,
-            None => return Err(TransposeKernelError::PreparationFailed),
-        };
-        let last = match length.checked_sub(1) {
-            Some(value) => value,
-            None => return Err(TransposeKernelError::PreparationFailed),
-        };
+        let length = requested.end - requested.start;
+        let first = requested.start - local_ranges[axis].start;
+        let last = length - 1;
         extent_out[axis] = length;
         let start_term = match first.checked_mul(stride[axis]) {
             Some(value) => value,
@@ -601,21 +568,6 @@ pub fn advance_region_outer(
 ) -> Result<usize, TransposeKernelError> {
     if stride.len() != extent.len() || counter.len() != extent.len() {
         return Err(TransposeKernelError::LengthMismatch);
-    }
-    // The first outer axis steps on almost every call; peel it off the loop.
-    if extent.len() > 1 {
-        let next = match counter[1].checked_add(1) {
-            Some(value) => value,
-            None => extent[1],
-        };
-        if next < extent[1] {
-            let advanced = match offset.checked_add(stride[1]) {
-                Some(value) => value,
-                None => return Err(TransposeKernelError::PreparationFailed),
-            };
-            counter[1] = next;
-            return Ok(advanced);
-        }
     }
     carry_outer(extent, stride, counter, offset)
 }
@@ -727,10 +679,8 @@ fn decode_logical(spatial: usize, logical_shape: &[usize], out: &mut [usize]) {
     let mut axis = 0usize;
     while axis < logical_shape.len() {
         let extent = logical_shape[axis];
-        if extent != 0 {
-            out[axis] = remainder % extent;
-            remainder /= extent;
-        }
+        out[axis] = remainder % extent;
+        remainder /= extent;
         axis += 1;
     }
 }
@@ -864,9 +814,6 @@ fn fuse_transpose_axes(
     let mut pos = 0usize;
     while pos < n {
         let axis = dst_perm[pos];
-        if axis >= n {
-            return Err(TransposeKernelError::PreparationFailed);
-        }
         let ext = logical_shape[axis];
         if ext == 0 {
             return Err(TransposeKernelError::PreparationFailed);
