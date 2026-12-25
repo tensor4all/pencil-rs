@@ -67,9 +67,9 @@
 //! Drop all arrays, topologies, and MPI-IO handles before `MPI_Finalize`, and
 //! close persistent sessions explicitly. Do not overlap I/O calls with any
 //! concurrent MPI operation on the topology communicator (`MPI_ERRORS_RETURN`
-//! is installed around `MPI_Comm_dup` and then restored). Process loss and
-//! unrecoverable native cleanup faults are fail-stop, whereas missing,
-//! existing, or malformed files return ordinary errors.
+//! is installed around `MPI_Comm_dup` and then restored). Process loss promises
+//! no global recovery and unrecoverable native cleanup faults are fail-stop,
+//! whereas missing, existing, or malformed files return ordinary errors.
 //!
 //! `write_mpi_named`, `append_mpi_named`, `read_mpi_named`, and their HDF5
 //! counterparts store append-only UTF-8 dataset keys (duplicate names fail

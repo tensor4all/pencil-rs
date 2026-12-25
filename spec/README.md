@@ -122,18 +122,21 @@ transforms from resource state (standalone `irfftn` runs backward C2R in
 | Endpoint checks, workspaces, carriers | `ExecutionFor` checks DC and even-length Nyquist planes per batch after transverse inverses (`InvalidSpectrum` preserves `dst`); `RunContract` and `CheckedStandaloneRun` preserve resources on preflight rejection, poison same-type carriers on mid-run failure across all ranks, and retire workspaces on overlap panic. |
 | Collections | `entryError` checks header, counts, emptiness, descriptor, and overlap before `FirstRejected`; `FailureAt` preserves completed prefixes and untouched suffixes, while `PreTransactionFailure` (`otherPreflight` in `Prepared` batches via `prepared_member_preflightErr`) fails uniformly across ranks before transaction entry and panics reach terminal `aborted`. |
 
-Routes specify legal layouts rather than exact planner choices, and
-`SingleRun`/`CollectionValues` treat payloads as opaque values (reusing an
-unusable workspace after an overlap panic is outside the caller contract).
-Out-of-place preflight checks owner identity, then layouts and extra shapes,
-then in-place-only workspace rejection (matching `Job.pre` and collections;
-infallible internal workspace/carrier buffer checks on usable same-plan objects
-are omitted). Per-rank `RunContract` keeps `descriptorReady = false`, while
-`CheckedStandaloneRun` and `CheckedStandaloneCall` add multi-rank `otherPreflight`
-mapping, uniform unready-descriptor rejection past the static in-place gate, and
-injective header agreement (`Spec.DistributedFft.Error` documents the Rust
-mapping; timing magnitudes, IEEE rounding, allocations, MPI progress, and
-non-returning local in-place panics are unmodeled).
+Routes specify legal layouts rather than exact planner choices. Resource
+checks (`RunContract`, `CheckedStandaloneRun`, `CheckedStandaloneCall`) treat
+payloads as opaque values and take expected outputs as inputs, whereas
+`SingleRun` and `CollectionValues` require a valid request and bind outputs to
+`globalTransform` (reusing an unusable workspace after an overlap panic is
+outside the caller contract). Out-of-place preflight checks owner identity,
+then layouts and extra shapes, then in-place-only workspace rejection (matching
+`Job.pre` and collections; infallible internal workspace/carrier buffer checks
+on usable same-plan objects are omitted). Per-rank `RunContract` keeps
+`descriptorReady = false`, while `CheckedStandaloneRun` and
+`CheckedStandaloneCall` add multi-rank `otherPreflight` mapping, uniform
+unready-descriptor rejection past the static in-place gate, and injective
+header agreement (`Spec.DistributedFft.Error` documents the Rust mapping;
+timing magnitudes, IEEE rounding, allocations, MPI progress, and non-returning
+local in-place panics are unmodeled).
 
 ### `PencilSpec.Algorithm.*` (concrete algorithms refining `Spec`)
 
@@ -360,8 +363,10 @@ for the 8 compared finite graphs).
 
 Every extracted `*Kernel.lean` module has zero custom axioms and a `.sha256`
 manifest checked by `check_aeneas_manifests.sh`; its `*Refinement.lean` module
-proves 32- and 64-bit `usize` panic/overflow freedom, exact `Ok`/`Err` and slice
-post-states, and refinement into `Algorithm/` and `Spec/`:
+proves 32- and 64-bit `usize` panic/overflow freedom (except
+`check_named_record_refines_checkRecord` and
+`check_named_record_refines_acceptRecord`, which take `System.Platform.numBits = 64`),
+exact `Ok`/`Err` and slice post-states, and refinement into `Algorithm/` and `Spec/`:
 
 | Extracted kernel & manifest | Rust source | Refinement module & scope |
 |---|---|---|

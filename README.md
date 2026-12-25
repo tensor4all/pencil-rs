@@ -292,13 +292,14 @@ catalog after cleanup without reading payloads or inferring raw formats.
 
 ### Rank-contiguous MPI files
 
-`write_mpi_chunked`, `read_mpi_chunked`, and `read_mpi_chunked_catalog` use the
-v4 `PNCHUNK4` rank-block format (1 MiB metadata cap, exclusive create,
+`write_mpi_chunked` and `read_mpi_chunked` use the v4 `PNCHUNK4` rank-block
+format (1 MiB metadata cap, exclusive create,
 [per-rank MPI local payload limit](#native-collective-io), and `MpiIoOptions`
-transfer controls). Each rank writes one physical-order little-endian block in
-rank order, and reads require the writer's exact process grid, ownership,
-decomposition, permutation, and file length before updating the destination
-after cleanup agreement.
+transfer controls), while `read_mpi_chunked_catalog` inspects metadata only
+without a local payload cap. Each rank writes one physical-order little-endian
+block in rank order, and reads require the writer's exact process grid,
+ownership, decomposition, permutation, and file length before updating the
+destination after cleanup agreement.
 
 ### Persistent parallel file sessions
 
@@ -308,10 +309,10 @@ duplicated communicator over `PIONAM04`/`PIOREC04` containers (fixing MPI hints
 and mode at open and enforcing the [per-rank MPI local payload limit](#native-collective-io)
 per record). With `parallel-hdf5`, `Hdf5FileSession` retains an HDF5 file for
 real groups and datasets under `/pencil_io_tree_v4` (`create_group` for one
-child under an existing parent, `write`, `read`, `catalog`; rejecting
-overwrite, resize, soft/external links, hard-link aliases or cycles, and paths
-exceeding depth 32, 65,536 objects, 255-byte components, 4,096-byte paths, or
-16 MiB of names).
+child under an existing parent, `write` rejecting overwrite or resize, `read`,
+`catalog`; tree inspection at open and `catalog` rejects soft/external links,
+hard-link aliases or cycles, and paths exceeding depth 32, 65,536 objects,
+255-byte components, 4,096-byte paths, or 16 MiB of names).
 
 **Call `session.close()` collectively before `MPI_Finalize`.** Close takes
 `&mut self` so preflight mismatches remain retryable, whereas dropping an open

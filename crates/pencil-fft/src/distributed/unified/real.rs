@@ -820,7 +820,8 @@ impl_real_plan! {
     ///
     /// Collectively returns [`MpiFftError::Unsupported`] when `shape` is set,
     /// [`MpiFftError::InvalidAxes`] or [`MpiFftError::DuplicateAxes`] for bad
-    /// axes, and [`FftError`] variants for descriptor, route, or preparation failures.
+    /// axes, [`MpiFftError::Backend`] on stage warm-up failure, and
+    /// [`FftError`] variants for descriptor, route, or preparation failures.
     rfftn,
     /// Collectively builds a real-to-complex plan taking a serial `engine`
     /// under [`MpiFftPlan::fftn_with_engine`]'s ownership and agreement rules.
@@ -927,8 +928,9 @@ impl_real_plan! {
     /// Collectively returns [`MpiFftError::InvalidShape`] for missing,
     /// wrong-length, or zero-real-length `shape`, [`MpiFftError::Unsupported`]
     /// for padded/cropped shapes, [`MpiFftError::InvalidAxes`] or
-    /// [`MpiFftError::DuplicateAxes`] for bad axes, and [`FftError`] variants
-    /// for descriptor (including real-length disagreement), route, or preparation failures.
+    /// [`MpiFftError::DuplicateAxes`] for bad axes, [`MpiFftError::Backend`]
+    /// on stage warm-up failure, and [`FftError`] variants for descriptor
+    /// (including real-length disagreement), route, or preparation failures.
     irfftn,
     /// Collectively builds a standalone complex-to-real plan taking a serial
     /// `engine` under [`MpiFftPlan::fftn_with_engine`]'s ownership and agreement rules.

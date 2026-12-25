@@ -141,7 +141,12 @@ noncomputable def globalTransform (p : Plan N) (d : ApiDir) (x : Field N) (g : C
 
 /-! ## Requests and legal distributed routes -/
 
-/-- Rust's preflight errors read as follows. -/
+/-- Rust preflight error mapping: `unsupported` is `MpiFftError::Unsupported` (`run.validate` or
+plan `r2rError`), static in-place gates fail at Rust typecheck, `workspaceMismatch` is
+`FftError::WorkspaceMismatch`, `invalidCarrierState` is `MpiFftError::InvalidCarrierState`
+(`.active dir` matches state and active layout), and `otherPreflight` covers `PreparationFailed`,
+`CollectiveDescriptorMismatch`, peer `CollectivePreconditionFailed`, layout/extra/buffer-length,
+and array errors. -/
 inductive Error where
   | invalidDimensions | zeroGlobalExtent | invalidInputLayout | invalidAxes | invalidShape
   | invalidKinds | unsupported | workspaceMismatch | invalidCarrierState | invalidSpectrum

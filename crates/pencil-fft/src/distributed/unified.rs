@@ -1355,7 +1355,8 @@ where
     ///
     /// Collectively returns [`MpiFftError::Unsupported`] when `shape` is set,
     /// [`MpiFftError::InvalidAxes`] or [`MpiFftError::DuplicateAxes`] for bad
-    /// axes, and [`FftError`] variants for descriptor, route, or preparation failures.
+    /// axes, [`MpiFftError::Backend`] on stage warm-up failure, and
+    /// [`FftError`] variants for descriptor, route, or preparation failures.
     pub fn fftn(
         input: Arc<Pencil<N, M>>,
         extra: ExtraShape,
