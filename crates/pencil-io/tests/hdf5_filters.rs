@@ -11,26 +11,41 @@ use pencil_io::{
 mod support;
 use support::{cleanup_owned_temp_dir, owned_temp_dir, root_status};
 
-fn array<T>(
+fn array_extra<T: pencil_io::IoElement>(
+    world: &mpi::topology::SimpleCommunicator,
+    global: [usize; 2],
+    extra: ExtraShape,
+    value: T,
+) -> PencilArray<T, 2, 2> {
+    let topology = MpiTopology::<2>::new(world, [world.size() as usize, 1]).unwrap();
+    let pencil = Pencil::<2, 2>::new(topology, global, [0, 1]).unwrap();
+    PencilArray::from_elem(pencil, extra, value).unwrap()
+}
+
+fn array<T: pencil_io::IoElement>(
     world: &mpi::topology::SimpleCommunicator,
     global: [usize; 2],
     value: T,
-) -> PencilArray<T, 2, 2>
-where
-    T: pencil_io::IoElement,
-{
-    let topology = MpiTopology::<2>::new(world, [world.size() as usize, 1]).unwrap();
-    let pencil = Pencil::<2, 2>::new(topology, global, [0, 1]).unwrap();
-    PencilArray::from_elem(pencil, ExtraShape::scalar(), value).unwrap()
+) -> PencilArray<T, 2, 2> {
+    array_extra(world, global, ExtraShape::scalar(), value)
 }
 
-fn empty_extra<T>(world: &mpi::topology::SimpleCommunicator, value: T) -> PencilArray<T, 2, 2>
-where
-    T: pencil_io::IoElement,
-{
-    let topology = MpiTopology::<2>::new(world, [world.size() as usize, 1]).unwrap();
-    let pencil = Pencil::<2, 2>::new(topology, [world.size() as usize, 2], [0, 1]).unwrap();
-    PencilArray::from_elem(pencil, ExtraShape::new([0]).unwrap(), value).unwrap()
+fn inspect_root_dcpl(
+    world: &mpi::topology::SimpleCommunicator,
+    path: &std::path::Path,
+    check: impl FnOnce(&hdf5_metno::Dataset, &hdf5_metno::plist::DatasetCreate) -> Result<(), String>,
+) {
+    root_status(world, || {
+        let file = hdf5_metno::File::open(path).map_err(|e| e.to_string())?;
+        let dataset = file
+            .dataset("/pencil_io_v4/data")
+            .map_err(|e| e.to_string())?;
+        let dcpl = dataset.dcpl().map_err(|e| e.to_string())?;
+        check(&dataset, &dcpl)?;
+        drop((dcpl, dataset));
+        file.close().map_err(|e| e.to_string())
+    });
+    world.barrier();
 }
 
 fn roundtrip<T>(
@@ -108,14 +123,16 @@ fn native_filters_and_empty_ranks() {
 
     // A zero extra extent is still a real dataset. Every rank has a none
     // selection, but the global spatial extents remain non-zero.
+    let size = world.size() as usize;
     let empty_path = dir.join("extra-zero.h5");
-    let empty = empty_extra(&world, 7.0_f32);
+    let empty = array_extra(&world, [size, 2], ExtraShape::new([0]).unwrap(), 7.0_f32);
     let empty_options = Hdf5WriteOptions::default()
         .chunks(vec![1, 1, 2])
         .shuffle(true)
         .deflate(1);
     write_hdf5_with_options(&empty_path, empty.view(), &empty_options).unwrap();
-    let mut empty_destination = empty_extra(&world, -1.0_f32);
+    let mut empty_destination =
+        array_extra(&world, [size, 2], ExtraShape::new([0]).unwrap(), -1.0_f32);
     read_hdf5_with_options(
         &empty_path,
         empty_destination.view_mut(),
@@ -124,28 +141,18 @@ fn native_filters_and_empty_ranks() {
     .unwrap();
     assert!(empty_destination.as_slice().is_empty());
 
-    root_status(&world, || {
-        let file = hdf5_metno::File::open(&empty_path).map_err(|e| e.to_string())?;
-        let dataset = file
-            .dataset("/pencil_io_v4/data")
-            .map_err(|e| e.to_string())?;
-        if dataset.shape() != vec![0, 2, world.size() as usize] {
+    inspect_root_dcpl(&world, &empty_path, |dataset, dcpl| {
+        if dataset.shape() != vec![0, 2, size] {
             return Err("empty native shape".to_owned());
         }
-        let dcpl = dataset.dcpl().map_err(|e| e.to_string())?;
         if dcpl.get_chunk().map_err(|e| e.to_string())? != Some(vec![2, 1, 1]) {
             return Err("empty native chunks".to_owned());
         }
-        if !matches!(
-            dcpl.get_filters().map_err(|e| e.to_string())?.as_slice(),
-            [Filter::Shuffle, Filter::Deflate(1)]
-        ) {
+        if dcpl.get_filters().map_err(|e| e.to_string())? != [Filter::Shuffle, Filter::Deflate(1)] {
             return Err("empty filters".to_owned());
         }
-        drop(dcpl);
-        file.close().map_err(|e| e.to_string())
+        Ok(())
     });
-    world.barrier();
 
     for (name, options, expected) in [
         (
@@ -160,29 +167,27 @@ fn native_filters_and_empty_ranks() {
         ),
     ] {
         let path = dir.join(name);
-        let values = array(&world, [world.size() as usize, 2], 1.0_f32);
+        let values = array(&world, [size, 2], 1.0_f32);
         write_hdf5_with_options(&path, values.view(), &options).unwrap();
-        root_status(&world, || {
-            let file = hdf5_metno::File::open(&path).map_err(|e| e.to_string())?;
-            let dataset = file
-                .dataset("/pencil_io_v4/data")
-                .map_err(|e| e.to_string())?;
-            if dataset
-                .dcpl()
-                .map_err(|e| e.to_string())?
-                .get_filters()
-                .map_err(|e| e.to_string())?
-                != expected
-            {
+        inspect_root_dcpl(&world, &path, |_, dcpl| {
+            if dcpl.get_filters().map_err(|e| e.to_string())? != expected {
                 return Err("filter set".to_owned());
             }
-            file.close().map_err(|e| e.to_string())
+            Ok(())
         });
-        world.barrier();
     }
 
-    // Validation occurs before H5Fcreate, so rejected descriptors must not
-    // leave an empty or partial file behind.
+    let assert_rejected_write_no_file = |name: &str, options: &Hdf5WriteOptions| {
+        let path = dir.join(name);
+        let values = array(&world, [size, 2], 1.0_f32);
+        assert!(write_hdf5_with_options(&path, values.view(), options).is_err());
+        world.barrier();
+        assert!(
+            !support::root_try_exists(&world, &path).unwrap(),
+            "rejected options created {path:?}"
+        );
+        world.barrier();
+    };
     for (name, options) in [
         (
             "bad-level.h5",
@@ -208,14 +213,7 @@ fn native_filters_and_empty_ranks() {
                 .shuffle(true),
         ),
     ] {
-        let path = dir.join(name);
-        let invalid = array(&world, [world.size() as usize, 2], 1.0_f32);
-        assert!(write_hdf5_with_options(&path, invalid.view(), &options).is_err());
-        world.barrier();
-        if world.rank() == 0 {
-            assert!(!path.exists(), "invalid options created {path:?}");
-        }
-        world.barrier();
+        assert_rejected_write_no_file(name, &options);
     }
 
     if world.size() > 1 {
@@ -235,18 +233,11 @@ fn native_filters_and_empty_ranks() {
                     .deflate(if world.rank() == 0 { 1 } else { 2 }),
             ),
         ] {
-            let path = dir.join(name);
-            let values = array(&world, [world.size() as usize, 2], 1.0_f32);
-            assert!(write_hdf5_with_options(&path, values.view(), &options).is_err());
-            world.barrier();
-            if world.rank() == 0 {
-                assert!(!path.exists(), "mismatched options created {path:?}");
-            }
-            world.barrier();
+            assert_rejected_write_no_file(name, &options);
         }
 
         let retry_path = dir.join("crossrank-retry.h5");
-        let values = array(&world, [world.size() as usize, 2], 1.0_f32);
+        let values = array(&world, [size, 2], 1.0_f32);
         let valid = Hdf5WriteOptions::default()
             .chunks(vec![1, 2])
             .shuffle(true)
@@ -257,25 +248,16 @@ fn native_filters_and_empty_ranks() {
 
     // Defaults are native contiguous, unfiltered HDF5 controls.
     let default_path = dir.join("defaults.h5");
-    let defaults = array(&world, [world.size() as usize, 2], 1.0_f32);
+    let defaults = array(&world, [size, 2], 1.0_f32);
     write_hdf5_with_options(&default_path, defaults.view(), &Hdf5WriteOptions::default()).unwrap();
-    root_status(&world, || {
-        let file = hdf5_metno::File::open(&default_path).map_err(|e| e.to_string())?;
-        let dataset = file
-            .dataset("/pencil_io_v4/data")
-            .map_err(|e| e.to_string())?;
-        let dcpl = dataset.dcpl().map_err(|e| e.to_string())?;
-        if dcpl.get_chunk().map_err(|e| e.to_string())?.is_some() {
-            return Err("default chunked".to_owned());
+    inspect_root_dcpl(&world, &default_path, |_, dcpl| {
+        if dcpl.get_chunk().map_err(|e| e.to_string())?.is_some()
+            || !dcpl.get_filters().map_err(|e| e.to_string())?.is_empty()
+        {
+            return Err("default chunked or filtered".to_owned());
         }
-        if !dcpl.get_filters().map_err(|e| e.to_string())?.is_empty() {
-            return Err("default filters".to_owned());
-        }
-        drop(dcpl);
-        drop(dataset);
-        file.close().map_err(|e| e.to_string())
+        Ok(())
     });
-    world.barrier();
     cleanup_owned_temp_dir(&world, &dir);
     if world.rank() == 0 {
         println!("HDF5_FILTERS_OK");

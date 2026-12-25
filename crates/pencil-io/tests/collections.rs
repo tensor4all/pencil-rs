@@ -1,12 +1,10 @@
 use std::sync::Arc;
 
 use mpi::traits::*;
-use pencil_array::{
-    AxisPermutation, ExtraShape, MpiTopology, Pencil, PencilArray, PencilArrayView,
-    PencilArrayViewMut,
-};
+use pencil_array::{AxisPermutation, ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_io::{CollectionIoError, IoError, read_mpi_collection, write_mpi_collection};
 mod support;
+use support::{assert_eq_saved, views as member_views, views_mut as member_views_mut};
 
 fn collection_arrays<const D: usize>(
     pencil: &Arc<Pencil<D, 2>>,
@@ -19,16 +17,67 @@ fn collection_arrays<const D: usize>(
         .collect()
 }
 
-fn member_views<const D: usize>(
-    arrays: &[PencilArray<i32, D, 2>],
-) -> Vec<PencilArrayView<'_, i32, D, 2>> {
-    arrays.iter().map(|a| a.view()).collect()
+fn fill_3d_members(
+    arrays: &mut [PencilArray<i32, 3, 2>],
+    e0_max: usize,
+    e1_max: usize,
+    val: fn(usize, usize, usize, usize, usize, usize) -> i32,
+) {
+    for (member, array) in arrays.iter_mut().enumerate() {
+        let mut view = array.view_mut();
+        let ranges = view.pencil().local_ranges().clone();
+        for e0 in 0..e0_max {
+            for e1 in 0..e1_max {
+                for x in 0..ranges[0].len() {
+                    for y in 0..ranges[1].len() {
+                        for z in 0..ranges[2].len() {
+                            *view.get_local_mut(&[e0, e1], [x, y, z]).unwrap() = val(
+                                member,
+                                e0,
+                                e1,
+                                ranges[0].start + x,
+                                ranges[1].start + y,
+                                ranges[2].start + z,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
-fn member_views_mut<const D: usize>(
-    arrays: &mut [PencilArray<i32, D, 2>],
-) -> Vec<PencilArrayViewMut<'_, i32, D, 2>> {
-    arrays.iter_mut().map(|a| a.view_mut()).collect()
+fn check_3d_members(
+    arrays: &[PencilArray<i32, 3, 2>],
+    e0_max: usize,
+    e1_max: usize,
+    val: fn(usize, usize, usize, usize, usize, usize) -> i32,
+) -> bool {
+    let mut ok = true;
+    for (member, array) in arrays.iter().enumerate() {
+        let view = array.view();
+        let ranges = view.pencil().local_ranges().clone();
+        for e0 in 0..e0_max {
+            for e1 in 0..e1_max {
+                for x in 0..ranges[0].len() {
+                    for y in 0..ranges[1].len() {
+                        for z in 0..ranges[2].len() {
+                            let expected = val(
+                                member,
+                                e0,
+                                e1,
+                                ranges[0].start + x,
+                                ranges[1].start + y,
+                                ranges[2].start + z,
+                            );
+                            ok &= view.get_local(&[e0, e1], [x, y, z]) == Some(&expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ok
 }
 
 fn assert_size_limit(
@@ -77,29 +126,7 @@ fn collections_are_single_payloads_and_atomic_reads() {
         )
         .unwrap();
         let mut source = collection_arrays(&writer_pencil, &member_extra, COUNT, 0);
-        for (member, array) in source.iter_mut().enumerate() {
-            let mut view = array.view_mut();
-            let ranges = view.pencil().local_ranges().clone();
-            for e0 in 0..3 {
-                for e1 in 0..2 {
-                    for x in 0..ranges[0].len() {
-                        for y in 0..ranges[1].len() {
-                            for z in 0..ranges[2].len() {
-                                *view.get_local_mut(&[e0, e1], [x, y, z]).unwrap() =
-                                    member_last_value(
-                                        member,
-                                        e0,
-                                        e1,
-                                        ranges[0].start + x,
-                                        ranges[1].start + y,
-                                        ranges[2].start + z,
-                                    );
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        fill_3d_members(&mut source, 3, 2, member_last_value);
         let path = dir.join("member-last-collection.pio");
         write_mpi_collection(&path, comm, &member_views(&source)).unwrap();
         world.barrier();
@@ -111,32 +138,8 @@ fn collections_are_single_payloads_and_atomic_reads() {
         world.barrier();
         let mut dest = collection_arrays(&permuted_reader, &member_extra, COUNT, -1);
         read_mpi_collection(&path, comm, &mut member_views_mut(&mut dest)).unwrap();
-        let mut local_ok = true;
-        for (member, array) in dest.iter().enumerate() {
-            let view = array.view();
-            let ranges = view.pencil().local_ranges().clone();
-            for e0 in 0..3 {
-                for e1 in 0..2 {
-                    for x in 0..ranges[0].len() {
-                        for y in 0..ranges[1].len() {
-                            for z in 0..ranges[2].len() {
-                                let expected = member_last_value(
-                                    member,
-                                    e0,
-                                    e1,
-                                    ranges[0].start + x,
-                                    ranges[1].start + y,
-                                    ranges[2].start + z,
-                                );
-                                local_ok &= view.get_local(&[e0, e1], [x, y, z]) == Some(&expected);
-                            }
-                        }
-                    }
-                }
-            }
-        }
         assert!(
-            support::all_ranks(&world, local_ok),
+            support::all_ranks(&world, check_3d_members(&dest, 3, 2, member_last_value)),
             "CM_COLLECTION_COORDS assertion failed: member-last read coordinates"
         );
     }
@@ -191,6 +194,7 @@ fn collections_are_single_payloads_and_atomic_reads() {
         });
     }
 
+    let tag2d = |c: usize, e: usize, x: usize, y: usize| (c * 1000 + e * 100 + x * 5 + y) as i32;
     for count in [1, 2, 3] {
         let extra = ExtraShape::new([2]).unwrap();
         let mut source = collection_arrays(&pencil, &extra, count, 0);
@@ -201,7 +205,7 @@ fn collections_are_single_payloads_and_atomic_reads() {
                 for x in 0..r[0].len() {
                     for y in 0..r[1].len() {
                         *v.get_local_mut(&[e], [x, y]).unwrap() =
-                            (c * 1000 + e * 100 + (x + r[0].start) * 5 + y + r[1].start) as i32;
+                            tag2d(c, e, x + r[0].start, y + r[1].start);
                     }
                 }
             }
@@ -214,9 +218,7 @@ fn collections_are_single_payloads_and_atomic_reads() {
         let oracle: Vec<i32> = (0..count)
             .flat_map(|c| {
                 (0..2).flat_map(move |e| {
-                    (0..5).flat_map(move |y| {
-                        (0..3).map(move |x| (c * 1000 + e * 100 + x * 5 + y) as i32)
-                    })
+                    (0..5).flat_map(move |y| (0..3).map(move |x| tag2d(c, e, x, y)))
                 })
             })
             .collect();
@@ -240,15 +242,15 @@ fn collections_are_single_payloads_and_atomic_reads() {
                 .map(|b| i32::from_le_bytes(*b))
                 .collect();
             if actual != oracle {
-                let index = actual
+                let i = actual
                     .iter()
                     .zip(&oracle)
-                    .position(|(actual, oracle)| actual != oracle)
+                    .position(|(a, b)| a != b)
                     .unwrap_or(0);
                 return Err(format!(
-                    "CM_COLLECTION_PAYLOAD assertion failed: first mismatch {index} actual {:?} expected {:?}",
-                    actual.get(index),
-                    oracle.get(index)
+                    "CM_COLLECTION_PAYLOAD assertion failed: first mismatch {i} actual {:?} expected {:?}",
+                    actual.get(i),
+                    oracle.get(i)
                 ));
             }
             Ok(())
@@ -262,9 +264,8 @@ fn collections_are_single_payloads_and_atomic_reads() {
             for e in 0..2 {
                 for x in 0..r[0].len() {
                     for y in 0..r[1].len() {
-                        let expected =
-                            (c * 1000 + e * 100 + (x + r[0].start) * 5 + y + r[1].start) as i32;
-                        local_ok &= v.get_local(&[e], [x, y]) == Some(&expected);
+                        local_ok &= v.get_local(&[e], [x, y])
+                            == Some(&tag2d(c, e, x + r[0].start, y + r[1].start));
                     }
                 }
             }
@@ -311,26 +312,18 @@ fn collections_are_single_payloads_and_atomic_reads() {
         )
         .unwrap();
         let bad_before = bad_destination.as_slice().to_vec();
-        // Replace the last member with a differently shaped one on rank 0, so a
-        // later member is rejected before the first destination is touched.
         let mut bad_views = member_views_mut(&mut dest);
         bad_views.pop();
         bad_views.push(bad_destination.view_mut());
         assert!(read_mpi_collection(&path, comm, &mut bad_views).is_err());
         assert_eq!(bad_destination.as_slice(), bad_before);
-        for (a, b) in dest.iter().zip(&sentinel) {
-            assert_eq!(a.as_slice(), b);
-        }
+        assert_eq_saved(&dest, &sentinel);
         assert!(
             read_mpi_collection(dir.join("missing"), comm, &mut member_views_mut(&mut dest))
                 .is_err()
         );
-        for (a, b) in dest.iter().zip(&sentinel) {
-            assert_eq!(a.as_slice(), b);
-        }
-        for (a, b) in source.iter().zip(&preserved) {
-            assert_eq!(a.as_slice(), b);
-        }
+        assert_eq_saved(&dest, &sentinel);
+        assert_eq_saved(&source, &preserved);
         #[cfg(feature = "parallel-hdf5")]
         {
             let hpath = dir.join(format!("collection-{count}.h5"));
@@ -344,8 +337,7 @@ fn collections_are_single_payloads_and_atomic_reads() {
                 if dataset.shape() != vec![count, 2, 5, 3] {
                     return Err("collection native shape".to_owned());
                 }
-                let raw = dataset.read_raw::<i32>().map_err(|e| e.to_string())?;
-                if raw != oracle {
+                if dataset.read_raw::<i32>().map_err(|e| e.to_string())? != oracle {
                     return Err("collection native payload".to_owned());
                 }
                 file.close().map_err(|e| e.to_string())
@@ -356,9 +348,7 @@ fn collections_are_single_payloads_and_atomic_reads() {
             }
             pencil_io::read_hdf5_collection(&hpath, comm, &mut member_views_mut(&mut dest))
                 .unwrap();
-            for (a, b) in dest.iter().zip(&file_values) {
-                assert_eq!(a.as_slice(), b);
-            }
+            assert_eq_saved(&dest, &file_values);
             assert!(
                 pencil_io::read_hdf5_collection(
                     dir.join("missing.h5"),
@@ -367,9 +357,7 @@ fn collections_are_single_payloads_and_atomic_reads() {
                 )
                 .is_err()
             );
-            for (a, b) in dest.iter().zip(&file_values) {
-                assert_eq!(a.as_slice(), b);
-            }
+            assert_eq_saved(&dest, &file_values);
         }
     }
 
@@ -386,12 +374,12 @@ fn collections_are_single_payloads_and_atomic_reads() {
         )
         .unwrap();
         let mut source = collection_arrays(&writer_pencil, &extra, COUNT, 0);
-        fill_permuted_collection(&mut source);
+        fill_3d_members(&mut source, 2, 3, permuted_collection_value);
         let mut dest = collection_arrays(&permuted_reader, &extra, COUNT, -11);
         let path = dir.join("permuted-collection.pio");
         write_mpi_collection(&path, comm, &member_views(&source)).unwrap();
         read_mpi_collection(&path, comm, &mut member_views_mut(&mut dest)).unwrap();
-        assert_permuted_collection(&dest);
+        assert!(check_3d_members(&dest, 2, 3, permuted_collection_value));
         #[cfg(feature = "parallel-hdf5")]
         {
             let hpath = dir.join("permuted-collection.h5");
@@ -401,7 +389,7 @@ fn collections_are_single_payloads_and_atomic_reads() {
             }
             pencil_io::read_hdf5_collection(&hpath, comm, &mut member_views_mut(&mut dest))
                 .unwrap();
-            assert_permuted_collection(&dest);
+            assert!(check_3d_members(&dest, 2, 3, permuted_collection_value));
         }
     }
 
@@ -449,60 +437,6 @@ fn permuted_collection_value(
     z: usize,
 ) -> i32 {
     (component * 1_000_000 + e * 100_000 + f * 10_000 + x * 100 + y * 10 + z) as i32
-}
-
-fn fill_permuted_collection(source: &mut [PencilArray<i32, 3, 2>]) {
-    for (component, array) in source.iter_mut().enumerate() {
-        let mut view = array.view_mut();
-        let ranges = view.pencil().local_ranges().clone();
-        for e in 0..2 {
-            for f in 0..3 {
-                for x in 0..ranges[0].len() {
-                    for y in 0..ranges[1].len() {
-                        for z in 0..ranges[2].len() {
-                            *view.get_local_mut(&[e, f], [x, y, z]).unwrap() =
-                                permuted_collection_value(
-                                    component,
-                                    e,
-                                    f,
-                                    ranges[0].start + x,
-                                    ranges[1].start + y,
-                                    ranges[2].start + z,
-                                );
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn assert_permuted_collection(dest: &[PencilArray<i32, 3, 2>]) {
-    for (component, array) in dest.iter().enumerate() {
-        let view = array.view();
-        let ranges = view.pencil().local_ranges().clone();
-        for e in 0..2 {
-            for f in 0..3 {
-                for x in 0..ranges[0].len() {
-                    for y in 0..ranges[1].len() {
-                        for z in 0..ranges[2].len() {
-                            assert_eq!(
-                                view.get_local(&[e, f], [x, y, z]),
-                                Some(&permuted_collection_value(
-                                    component,
-                                    e,
-                                    f,
-                                    ranges[0].start + x,
-                                    ranges[1].start + y,
-                                    ranges[2].start + z,
-                                ))
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 fn member_last_value(member: usize, e0: usize, e1: usize, x: usize, y: usize, z: usize) -> i32 {
@@ -561,49 +495,30 @@ fn check_member_last_collection(bytes: &[u8], grid: &[u64], oracle: &[i32]) -> R
             ));
         }
     }
-    let values = |start: usize, len: usize| {
-        (0..len)
-            .map(|index| u64_at(start + index * 8))
-            .collect::<Vec<_>>()
-    };
-    let global = values(96, 3);
-    if global != [2, 3, 5] {
-        return Err(format!(
-            "CM_COLLECTION_HEADER assertion failed: global actual {global:?} expected [2, 3, 5]"
-        ));
-    }
-    let extra = values(120, 3);
-    if extra != [3, 2, 4] {
-        return Err(format!(
-            "CM_COLLECTION_HEADER assertion failed: extra actual {extra:?} expected [3, 2, 4]"
-        ));
-    }
-    let actual_grid = values(144, 2);
-    if actual_grid != grid {
-        return Err(format!(
-            "CM_COLLECTION_HEADER assertion failed: grid actual {actual_grid:?} expected {grid:?}"
-        ));
-    }
-    let permutation = values(160, 3);
-    if permutation != [0, 1, 2] {
-        return Err(format!(
-            "CM_COLLECTION_HEADER assertion failed: writer permutation actual {permutation:?} expected [0, 1, 2]"
-        ));
+    for (start, len, expected, label) in [
+        (96, 3, &[2u64, 3, 5][..], "global"),
+        (120, 3, &[3, 2, 4], "extra"),
+        (144, 2, grid, "grid"),
+        (160, 3, &[0, 1, 2], "writer permutation"),
+    ] {
+        let actual: Vec<_> = (0..len).map(|i| u64_at(start + i * 8)).collect();
+        if actual != expected {
+            return Err(format!(
+                "CM_COLLECTION_HEADER assertion failed: {label} actual {actual:?} expected {expected:?}"
+            ));
+        }
     }
     let payload = &bytes[HEADER_BYTES..];
-    let expected = oracle
-        .iter()
-        .flat_map(|value| value.to_le_bytes())
-        .collect::<Vec<_>>();
+    let expected: Vec<u8> = oracle.iter().flat_map(|v| v.to_le_bytes()).collect();
     if payload != expected.as_slice() {
-        let index = payload
+        let i = payload
             .iter()
             .zip(&expected)
-            .position(|(actual, expected)| actual != expected)
+            .position(|(a, b)| a != b)
             .unwrap_or(0);
         return Err(format!(
-            "CM_COLLECTION_HEADER assertion failed: payload first mismatch byte {index} actual {} expected {}",
-            payload[index], expected[index]
+            "CM_COLLECTION_HEADER assertion failed: payload first mismatch byte {i} actual {} expected {}",
+            payload[i], expected[i]
         ));
     }
     Ok(())

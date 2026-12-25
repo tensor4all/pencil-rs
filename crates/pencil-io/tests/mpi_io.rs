@@ -1,6 +1,5 @@
 use std::path::Path;
 
-use mpi::collective::SystemOperation;
 use mpi::traits::*;
 use num_complex::Complex;
 use pencil_array::{AxisPermutation, ExtraShape, MpiTopology, Pencil, PencilArray};
@@ -11,31 +10,96 @@ use pencil_io::{
 
 mod support;
 use support::{
-    assert_i32_values, cleanup_owned_temp_dir, owned_temp_dir, record_case, reset_file,
+    all_ranks, assert_i32_values, cleanup_owned_temp_dir, owned_temp_dir, record_case, reset_file,
     root_absent, root_read, root_status, run_decomposition_mismatch_scenario, run_scalar_case,
 };
 
-fn patch_u64(bytes: &mut [u8], offset: usize, value: u64) -> Result<(), String> {
+fn checked_word_range(
+    offset: usize,
+    len: usize,
+    prefix: &str,
+) -> Result<std::ops::Range<usize>, String> {
     let end = offset
         .checked_add(8)
-        .ok_or_else(|| "patch offset overflow".to_owned())?;
-    let slot = bytes
-        .get_mut(offset..end)
-        .ok_or_else(|| format!("patch offset {offset} outside file"))?;
-    slot.copy_from_slice(&value.to_le_bytes());
+        .ok_or_else(|| format!("{prefix} offset overflow"))?;
+    if end > len {
+        return Err(format!("{prefix} offset {offset} outside file"));
+    }
+    Ok(offset..end)
+}
+
+fn patch_u64(bytes: &mut [u8], offset: usize, value: u64) -> Result<(), String> {
+    let range = checked_word_range(offset, bytes.len(), "patch")?;
+    bytes[range].copy_from_slice(&value.to_le_bytes());
     Ok(())
 }
 
 fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, String> {
-    let end = offset
-        .checked_add(8)
-        .ok_or_else(|| "CM_IO_V4_header_field offset overflow".to_owned())?;
-    let slot = bytes
-        .get(offset..end)
-        .ok_or_else(|| format!("CM_IO_V4_header_field offset {offset} outside file"))?;
-    Ok(u64::from_le_bytes(
-        slot.try_into().expect("validated eight-byte header field"),
-    ))
+    let range = checked_word_range(offset, bytes.len(), "CM_IO_V4_header_field")?;
+    Ok(u64::from_le_bytes(bytes[range].try_into().unwrap()))
+}
+
+fn verify_v4_image(
+    bytes: &[u8],
+    expected_header_len: u64,
+    expected_payload: &[u8],
+) -> Result<(), String> {
+    if bytes.get(0..8) != Some(b"PENCILIO") {
+        return Err("CM_IO_V4_magic".to_owned());
+    }
+    if read_u64_le(bytes, 8)? != 4 {
+        return Err("CM_IO_V4_version".to_owned());
+    }
+    if read_u64_le(bytes, 24)? != 0x434f_4d4d_4954_5445u64 {
+        return Err("CM_IO_V4_commit_marker".to_owned());
+    }
+    let header_len = read_u64_le(bytes, 16)?;
+    if header_len != expected_header_len {
+        return Err(format!(
+            "CM_IO_V4_header_length actual={header_len} expected={expected_header_len}"
+        ));
+    }
+    let payload_offset = read_u64_le(bytes, 64)?;
+    if payload_offset != header_len {
+        return Err(format!(
+            "CM_IO_V4_payload_offset actual={payload_offset} expected={header_len}"
+        ));
+    }
+    let payload_bytes = read_u64_le(bytes, 72)?;
+    let exp_payload_bytes = expected_payload.len() as u64;
+    if payload_bytes != exp_payload_bytes {
+        return Err(format!(
+            "CM_IO_V4_payload_bytes actual={payload_bytes} expected={exp_payload_bytes}"
+        ));
+    }
+    let expected_file_len = header_len
+        .checked_add(payload_bytes)
+        .ok_or_else(|| "CM_IO_V4_file_length overflow".to_owned())?;
+    if u64::try_from(bytes.len()).ok() != Some(expected_file_len) {
+        return Err(format!(
+            "CM_IO_V4_file_length actual={} expected={expected_file_len}",
+            bytes.len()
+        ));
+    }
+    let actual_payload = bytes
+        .get(payload_offset as usize..)
+        .ok_or_else(|| "CM_IO_V4_payload bounds".to_owned())?;
+    if actual_payload != expected_payload {
+        let first = actual_payload
+            .iter()
+            .zip(expected_payload)
+            .position(|(a, b)| a != b);
+        return Err(format!(
+            "CM_IO_V4_payload first_byte={first:?} actual_len={} expected_len={}",
+            actual_payload.len(),
+            expected_payload.len()
+        ));
+    }
+    Ok(())
+}
+
+fn volume_tag(x: usize, y: usize, z: usize, e0: usize, e1: usize) -> i32 {
+    (x + 10 * y + 100 * z + 1000 * e0 + 10000 * e1) as i32
 }
 
 fn prepare_case<C, F>(world: &C, baseline: &Path, case: &Path, mutate: F)
@@ -123,40 +187,15 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
 
     let baseline = root_read(&world, &path);
     root_status(&world, || {
-        if baseline.get(0..8) != Some(b"PENCILIO") {
-            return Err("MPI magic".to_owned());
-        }
-        if read_u64_le(&baseline, 8)? != 4 {
-            return Err("CM_IO_V4_version".to_owned());
-        }
-        let marker = baseline
-            .get(24..32)
-            .ok_or_else(|| "MPI commit marker bounds".to_owned())?;
-        if marker != 0x434f_4d4d_4954_5445u64.to_le_bytes() {
-            return Err("MPI commit marker".to_owned());
-        }
         let mut expected_payload = Vec::new();
-        for e in 0..2 {
-            for y in 0..5 {
-                for x in 0..4 {
-                    let value: i32 = e * 1000 + x * 100 + y;
-                    expected_payload.extend_from_slice(&value.to_le_bytes());
+        for e in 0_i32..2 {
+            for y in 0_i32..5 {
+                for x in 0_i32..4 {
+                    expected_payload.extend_from_slice(&(e * 1000 + x * 100 + y).to_le_bytes());
                 }
             }
         }
-        if baseline.get(152..) != Some(expected_payload.as_slice()) {
-            let actual = baseline.get(152..).unwrap_or_default();
-            let first = actual
-                .iter()
-                .zip(expected_payload.iter())
-                .position(|(actual, expected)| actual != expected);
-            return Err(format!(
-                "CM_IO_V4_payload first_byte={first:?} actual_len={} expected_len={}",
-                actual.len(),
-                expected_payload.len()
-            ));
-        }
-        Ok(())
+        verify_v4_image(&baseline, 152, &expected_payload)
     });
     world.barrier();
 
@@ -203,15 +242,13 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
                 for x in 0..ranges[0].len() {
                     for y in 0..ranges[1].len() {
                         for z in 0..ranges[2].len() {
-                            let global_x = ranges[0].start + x;
-                            let global_y = ranges[1].start + y;
-                            let global_z = ranges[2].start + z;
-                            *view.get_local_mut(&[e0, e1], [x, y, z]).unwrap() = (global_x
-                                + 10 * global_y
-                                + 100 * global_z
-                                + 1000 * e0
-                                + 10000 * e1)
-                                as i32;
+                            *view.get_local_mut(&[e0, e1], [x, y, z]).unwrap() = volume_tag(
+                                ranges[0].start + x,
+                                ranges[1].start + y,
+                                ranges[2].start + z,
+                                e0,
+                                e1,
+                            );
                         }
                     }
                 }
@@ -223,73 +260,24 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
 
     let volume_baseline = root_read(&world, &volume_path);
     root_status(&world, || {
-        if volume_baseline.get(0..8) != Some(b"PENCILIO") {
-            return Err("CM_IO_V4_magic".to_owned());
-        }
-        if read_u64_le(&volume_baseline, 8)? != 4 {
-            return Err("CM_IO_V4_version".to_owned());
-        }
-        if read_u64_le(&volume_baseline, 24)? != 0x434f_4d4d_4954_5445u64 {
-            return Err("CM_IO_V4_commit_marker".to_owned());
-        }
-        let header_len = read_u64_le(&volume_baseline, 16)?;
-        let expected_header_len = 96 + 8 * (2 * 3 + 2 + 2);
-        if header_len != expected_header_len {
-            return Err(format!(
-                "CM_IO_V4_header_length actual={header_len} expected={expected_header_len}"
-            ));
-        }
-        let payload_offset = read_u64_le(&volume_baseline, 64)?;
-        if payload_offset != header_len {
-            return Err(format!(
-                "CM_IO_V4_payload_offset actual={payload_offset} expected={header_len}"
-            ));
-        }
-        let payload_bytes = read_u64_le(&volume_baseline, 72)?;
-        if payload_bytes != 720 {
-            return Err(format!(
-                "CM_IO_V4_payload_bytes actual={payload_bytes} expected=720"
-            ));
-        }
-        let expected_file_len = header_len
-            .checked_add(payload_bytes)
-            .ok_or_else(|| "CM_IO_V4_file_length overflow".to_owned())?;
-        if u64::try_from(volume_baseline.len()).ok() != Some(expected_file_len) {
-            return Err(format!(
-                "CM_IO_V4_file_length actual={} expected={expected_file_len}",
-                volume_baseline.len()
-            ));
-        }
         let mut expected_payload = Vec::new();
         for e1 in 0..3 {
             for e0 in 0..2 {
                 for z in 0..5 {
                     for y in 0..3 {
                         for x in 0..2 {
-                            let value: i32 = x + 10 * y + 100 * z + 1000 * e0 + 10000 * e1;
-                            expected_payload.extend_from_slice(&value.to_le_bytes());
+                            expected_payload
+                                .extend_from_slice(&volume_tag(x, y, z, e0, e1).to_le_bytes());
                         }
                     }
                 }
             }
         }
-        let payload_start = usize::try_from(payload_offset)
-            .map_err(|_| "CM_IO_V4_payload_offset does not fit usize".to_owned())?;
-        let actual_payload = volume_baseline
-            .get(payload_start..)
-            .ok_or_else(|| "CM_IO_V4_payload bounds".to_owned())?;
-        if actual_payload != expected_payload.as_slice() {
-            let first = actual_payload
-                .iter()
-                .zip(expected_payload.iter())
-                .position(|(actual, expected)| actual != expected);
-            return Err(format!(
-                "CM_IO_V4_payload first_byte={first:?} actual_len={} expected_len={}",
-                actual_payload.len(),
-                expected_payload.len()
-            ));
-        }
-        Ok(())
+        verify_v4_image(
+            &volume_baseline,
+            96 + 8 * (2 * 3 + 2 + 2),
+            &expected_payload,
+        )
     });
     world.barrier();
 
@@ -313,18 +301,16 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
                 for z in 0..ranges[2].len() {
                     for y in 0..ranges[1].len() {
                         for x in 0..ranges[0].len() {
-                            let global_x = ranges[0].start + x;
-                            let global_y = ranges[1].start + y;
-                            let global_z = ranges[2].start + z;
-                            let expected = (global_x
-                                + 10 * global_y
-                                + 100 * global_z
-                                + 1000 * e0
-                                + 10000 * e1) as i32;
+                            let (gx, gy, gz) = (
+                                ranges[0].start + x,
+                                ranges[1].start + y,
+                                ranges[2].start + z,
+                            );
+                            let expected = volume_tag(gx, gy, gz, e0, e1);
                             let actual = view.get_local(&[e0, e1], [x, y, z]);
                             if actual != Some(&expected) {
                                 mismatch = Some(format!(
-                                    "global=({global_x},{global_y},{global_z},{e0},{e1}) expected={expected} actual={actual:?}"
+                                    "global=({gx},{gy},{gz},{e0},{e1}) expected={expected} actual={actual:?}"
                                 ));
                                 break 'coordinates;
                             }
@@ -336,10 +322,7 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
         if let Some(detail) = &mismatch {
             eprintln!("CM_IO_V4_coordinate rank={} {detail}", world.rank());
         }
-        let local_ok = i32::from(mismatch.is_none());
-        let mut all_ok = 0;
-        world.all_reduce_into(&local_ok, &mut all_ok, SystemOperation::min());
-        assert_eq!(all_ok, 1, "CM_IO_V4_coordinate");
+        assert!(all_ranks(&world, mismatch.is_none()), "CM_IO_V4_coordinate");
     }
     world.barrier();
 
@@ -366,142 +349,106 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
 
     let invalid = |reason: &'static str| move |error: &IoError| matches!(error, IoError::InvalidFile { reason: found } if *found == reason);
     let mismatch = |field: &'static str| move |error: &IoError| matches!(error, IoError::MetadataMismatch { field: found } if *found == field);
-    let check = |mutate: fn(&mut Vec<u8>) -> Result<(), String>,
-                 expected: fn(&IoError) -> bool,
-                 dst: &mut PencilArray<i32, 2, 2>| {
+    let mut check_case = |mutate: &dyn Fn(&mut Vec<u8>) -> Result<(), String>,
+                          expected: &dyn Fn(&IoError) -> bool| {
         prepare_case(&world, &baseline_path, &case_path, mutate);
-        assert_mpi_failure(&world, &case_path, dst, expected);
-    };
-    let check_reason = |mutate: fn(&mut Vec<u8>) -> Result<(), String>,
-                        reason: &'static str,
-                        dst: &mut PencilArray<i32, 2, 2>| {
-        prepare_case(&world, &baseline_path, &case_path, mutate);
-        assert_mpi_failure(&world, &case_path, dst, invalid(reason));
-    };
-    let check_mismatch = |mutate: fn(&mut Vec<u8>) -> Result<(), String>,
-                          field: &'static str,
-                          dst: &mut PencilArray<i32, 2, 2>| {
-        prepare_case(&world, &baseline_path, &case_path, mutate);
-        assert_mpi_failure(&world, &case_path, dst, mismatch(field));
+        assert_mpi_failure(&world, &case_path, &mut destination, expected);
     };
 
-    // An empty writer grid must not preempt the type check in the prefix, the
-    // reserved field must stay zero, writer grid provenance must stay positive
-    // with rank <= spatial rank, and a declared payload defect precedes short
-    // file length while type mismatch precedes physical truncation.
-    check_reason(
-        |b| {
-            b[0] = b'X';
-            Ok(())
-        },
-        "magic",
-        &mut destination,
-    );
-    check_reason(|b| patch_u64(b, 8, 2), "version", &mut destination);
-    check_reason(
-        |b| patch_u64(b, 40, 99),
-        "type descriptor",
-        &mut destination,
-    );
-    check_reason(
-        |b| {
-            b.drain(112..136);
-            patch_u64(b, 16, 128)?;
-            patch_u64(b, 40, 99)?;
-            patch_u64(b, 56, 0)?;
-            patch_u64(b, 64, 128)?;
-            patch_u64(b, 80, 0)
-        },
-        "type descriptor",
-        &mut destination,
-    );
-    check_reason(|b| patch_u64(b, 88, 1), "reserved field", &mut destination);
-    check_reason(
-        |b| patch_u64(b, 120, 0),
-        "header metadata",
-        &mut destination,
-    );
-    check_reason(
-        |b| {
-            patch_u64(b, 80, 3)?;
-            b.splice(136..136, 1u64.to_le_bytes());
-            patch_u64(b, 16, 160)?;
-            patch_u64(b, 64, 160)
-        },
-        "rank bound",
-        &mut destination,
-    );
-    check_mismatch(
-        |b| {
-            patch_u64(b, 96, 3)?;
-            patch_u64(b, 72, 2 * 3 * 5 * 4)?;
-            b.truncate(152 + 2 * 3 * 5 * 4);
-            Ok(())
-        },
-        "global shape",
-        &mut destination,
-    );
-    check_mismatch(
-        |b| {
-            patch_u64(b, 40, 9)?;
-            b.truncate(b.len() - 4);
-            Ok(())
-        },
-        "type or rank",
-        &mut destination,
-    );
-    check_reason(
-        |b| {
-            patch_u64(b, 72, 164)?;
-            b.truncate(b.len() - 4);
-            Ok(())
-        },
-        "payload bytes",
-        &mut destination,
-    );
-    check_reason(|b| patch_u64(b, 24, 7), "commit marker", &mut destination);
-    check(
-        |b| patch_u64(b, 24, 0x494e_434f_4d50_4c45),
-        |e| matches!(e, IoError::IncompleteFile),
-        &mut destination,
-    );
-    check_reason(
-        |b| {
-            b.truncate(8);
-            Ok(())
-        },
-        "short header",
-        &mut destination,
-    );
-    check_reason(
-        |b| {
-            b.pop();
-            Ok(())
-        },
-        "trailing or truncated payload",
-        &mut destination,
-    );
-    check_reason(
-        |b| {
-            b.push(0);
-            Ok(())
-        },
-        "trailing or truncated payload",
-        &mut destination,
-    );
-    check_mismatch(|b| patch_u64(b, 40, 9), "type or rank", &mut destination);
-
-    // A retired scalar code is intact metadata about a type this version no
-    // longer reads, so it names the code instead of reporting a type mismatch.
+    for (mutate, reason) in [
+        (
+            (&|b: &mut Vec<u8>| {
+                b[0] = b'X';
+                Ok(())
+            }) as &dyn Fn(&mut Vec<u8>) -> Result<(), String>,
+            "magic",
+        ),
+        (&|b| patch_u64(b, 8, 2), "version"),
+        (&|b| patch_u64(b, 40, 99), "type descriptor"),
+        (
+            &|b| {
+                b.drain(112..136);
+                patch_u64(b, 16, 128)?;
+                patch_u64(b, 40, 99)?;
+                patch_u64(b, 56, 0)?;
+                patch_u64(b, 64, 128)?;
+                patch_u64(b, 80, 0)
+            },
+            "type descriptor",
+        ),
+        (&|b| patch_u64(b, 88, 1), "reserved field"),
+        (&|b| patch_u64(b, 120, 0), "header metadata"),
+        (
+            &|b| {
+                patch_u64(b, 80, 3)?;
+                b.splice(136..136, 1u64.to_le_bytes());
+                patch_u64(b, 16, 160)?;
+                patch_u64(b, 64, 160)
+            },
+            "rank bound",
+        ),
+        (
+            &|b| {
+                patch_u64(b, 72, 164)?;
+                b.truncate(b.len() - 4);
+                Ok(())
+            },
+            "payload bytes",
+        ),
+        (&|b| patch_u64(b, 24, 7), "commit marker"),
+        (
+            &|b| {
+                b.truncate(8);
+                Ok(())
+            },
+            "short header",
+        ),
+        (
+            &|b| {
+                b.pop();
+                Ok(())
+            },
+            "trailing or truncated payload",
+        ),
+        (
+            &|b| {
+                b.push(0);
+                Ok(())
+            },
+            "trailing or truncated payload",
+        ),
+    ] {
+        check_case(mutate, &invalid(reason));
+    }
+    for (mutate, field) in [
+        (
+            (&|b: &mut Vec<u8>| {
+                patch_u64(b, 96, 3)?;
+                patch_u64(b, 72, 2 * 3 * 5 * 4)?;
+                b.truncate(152 + 2 * 3 * 5 * 4);
+                Ok(())
+            }) as &dyn Fn(&mut Vec<u8>) -> Result<(), String>,
+            "global shape",
+        ),
+        (
+            &|b| {
+                patch_u64(b, 40, 9)?;
+                b.truncate(b.len() - 4);
+                Ok(())
+            },
+            "type or rank",
+        ),
+        (&|b| patch_u64(b, 40, 9), "type or rank"),
+    ] {
+        check_case(mutate, &mismatch(field));
+    }
+    check_case(&|b| patch_u64(b, 24, 0x494e_434f_4d50_4c45), &|e| {
+        matches!(e, IoError::IncompleteFile)
+    });
     for code in [1u64, 2, 3, 4, 6, 8] {
-        prepare_case(&world, &baseline_path, &case_path, |bytes| {
-            patch_u64(bytes, 40, code)
-        });
-        assert_mpi_failure(
-            &world,
-            &case_path,
-            &mut destination,
-            |error| matches!(error, IoError::UnsupportedScalar { code: found } if *found == code),
+        check_case(
+            &|b| patch_u64(b, 40, code),
+            &|e| matches!(e, IoError::UnsupportedScalar { code: found } if *found == code),
         );
     }
 
@@ -512,78 +459,92 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
 
     let zero_path = directory.join("zero-extra.pio");
     reset_file(&world, &zero_path);
-    let zero_writer_topology = MpiTopology::<2>::new(&world, [size, 1]).unwrap();
-    let zero_writer_pencil = Pencil::<2, 2>::new(zero_writer_topology, [4, 5], [0, 1]).unwrap();
     let zero_extra = ExtraShape::new([0]).unwrap();
-    let zero_source = PencilArray::from_elem(zero_writer_pencil, zero_extra.clone(), 7i32).unwrap();
+    let zero_source = PencilArray::from_elem(
+        Pencil::<2, 2>::new(
+            MpiTopology::<2>::new(&world, [size, 1]).unwrap(),
+            [4, 5],
+            [0, 1],
+        )
+        .unwrap(),
+        zero_extra.clone(),
+        7i32,
+    )
+    .unwrap();
     write_mpi(&zero_path, zero_source.view()).unwrap();
     world.barrier();
-    let zero_reader_topology = MpiTopology::<2>::new(&world, [1, size]).unwrap();
-    let zero_reader_pencil = Pencil::<2, 2>::new(zero_reader_topology, [4, 5], [1, 0]).unwrap();
-    let mut zero_destination =
-        PencilArray::from_elem(zero_reader_pencil, zero_extra, -9i32).unwrap();
+    let mut zero_destination = PencilArray::from_elem(
+        Pencil::<2, 2>::new(
+            MpiTopology::<2>::new(&world, [1, size]).unwrap(),
+            [4, 5],
+            [1, 0],
+        )
+        .unwrap(),
+        zero_extra,
+        -9i32,
+    )
+    .unwrap();
     read_mpi(&zero_path, zero_destination.view_mut()).unwrap();
     assert!(zero_destination.as_slice().is_empty());
     world.barrier();
 
-    macro_rules! scalar_case {
-        ($name:literal, $ty:ty, $make:expr) => {
-            run_scalar_case::<_, $ty, _>(
+    fn run_mpi_scalar<T: Clone + std::fmt::Debug + PartialEq + pencil_io::IoElement>(
+        world: &mpi::topology::SimpleCommunicator,
+        directory: &Path,
+        name: &str,
+        make: fn(usize, usize) -> T,
+    ) {
+        run_scalar_case::<_, T, _>(
+            world,
+            directory,
+            name,
+            make,
+            |path, view| write_mpi(path, view).unwrap(),
+            |path, view| read_mpi(path, view).unwrap(),
+        );
+    }
+    run_mpi_scalar(&world, &directory, "i32.pio", |x, y| (x * 100 + y) as i32);
+    run_mpi_scalar(&world, &directory, "i64.pio", |x, y| (x * 100 + y) as i64);
+    run_mpi_scalar(&world, &directory, "f32.pio", |x, y| (x * 100 + y) as f32);
+    run_mpi_scalar(&world, &directory, "f64.pio", |x, y| (x * 100 + y) as f64);
+    run_mpi_scalar(&world, &directory, "complex-f32.pio", |x, y| {
+        Complex::new((x * 100 + y) as f32, (x as f32) - (y as f32))
+    });
+    run_mpi_scalar(&world, &directory, "complex-f64.pio", |x, y| {
+        Complex::new((x * 100 + y) as f64, (x as f64) - (y as f64))
+    });
+
+    // #193 and #186 empty-payload contracts.
+    let mut empty_failures = Vec::new();
+    macro_rules! rec_empty {
+        ($name:expr, $ok:expr, $res:expr) => {
+            record_case(
                 &world,
-                &directory,
+                &mut empty_failures,
                 $name,
-                $make,
-                |path, view| write_mpi(path, view).unwrap(),
-                |path, view| read_mpi(path, view).unwrap(),
-            );
+                $ok,
+                &format!("{:?}", $res),
+            )
         };
     }
-    scalar_case!("i32.pio", i32, |x, y| (x * 100 + y) as i32);
-    scalar_case!("i64.pio", i64, |x, y| (x * 100 + y) as i64);
-    scalar_case!("f32.pio", f32, |x, y| (x * 100 + y) as f32);
-    scalar_case!("f64.pio", f64, |x, y| (x * 100 + y) as f64);
-    scalar_case!("complex-f32.pio", Complex<f32>, |x, y| Complex::new(
-        (x * 100 + y) as f32,
-        (x as f32) - (y as f32),
-    ));
-    scalar_case!("complex-f64.pio", Complex<f64>, |x, y| Complex::new(
-        (x * 100 + y) as f64,
-        (x as f64) - (y as f64),
-    ));
-
-    // #193: `format::element_count` must reach a zero extent before an
-    // earlier overflowing partial product, so an empty array whose extra shape
-    // is `[i32::MAX, i32::MAX, 5, 0]` is written and read instead of rejected
-    // with `SizeLimit`.
-    let mut empty_failures = Vec::new();
-    let empty_topology = MpiTopology::<1>::new(&world, [size]).unwrap();
-    let empty_pencil = Pencil::<1, 1>::new(empty_topology, [1], [0]).unwrap();
+    let empty_pencil =
+        Pencil::<1, 1>::new(MpiTopology::<1>::new(&world, [size]).unwrap(), [1], [0]).unwrap();
     let zero_tail_extra = ExtraShape::new([i32::MAX as usize, i32::MAX as usize, 5, 0]).unwrap();
     let empty_source =
         PencilArray::from_elem(empty_pencil.clone(), zero_tail_extra.clone(), 7i32).unwrap();
     let zero_tail_path = directory.join("zero-tail.pio");
     reset_file(&world, &zero_tail_path);
     let write = write_mpi(&zero_tail_path, empty_source.view());
-    record_case(
-        &world,
-        &mut empty_failures,
-        "issue193_write_zero_tail_extra",
-        write.is_ok(),
-        &format!("{write:?}"),
-    );
+    rec_empty!("issue193_write_zero_tail_extra", write.is_ok(), write);
     world.barrier();
     let mut empty_target = PencilArray::from_elem(empty_pencil, zero_tail_extra, -1i32).unwrap();
     let read = read_mpi(&zero_tail_path, empty_target.view_mut());
-    record_case(
-        &world,
-        &mut empty_failures,
+    rec_empty!(
         "issue193_read_zero_tail_extra",
         read.is_ok() && empty_target.as_slice().is_empty(),
-        &format!("{read:?}"),
+        read
     );
 
-    // #186: an empty payload goes through the collective and independent
-    // write/read entry points with the same pointer rule.
     let payload_extra = ExtraShape::new([0]).unwrap();
     let payload_pencil =
         Pencil::<1, 1>::new(MpiTopology::<1>::new(&world, [size]).unwrap(), [2], [0]).unwrap();
@@ -597,23 +558,19 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
         let source =
             PencilArray::from_elem(payload_pencil.clone(), payload_extra.clone(), 3i32).unwrap();
         let write = write_mpi_with_options(&path, source.view(), &options);
-        record_case(
-            &world,
-            &mut empty_failures,
+        rec_empty!(
             &format!("issue186_write_empty_payload_{mode:?}"),
             write.is_ok(),
-            &format!("{write:?}"),
+            write
         );
         world.barrier();
         let mut target =
             PencilArray::from_elem(payload_pencil.clone(), payload_extra.clone(), -1i32).unwrap();
         let read = read_mpi_with_options(&path, target.view_mut(), &options);
-        record_case(
-            &world,
-            &mut empty_failures,
+        rec_empty!(
             &format!("issue186_read_empty_payload_{mode:?}"),
             read.is_ok() && target.as_slice().is_empty(),
-            &format!("{read:?}"),
+            read
         );
     }
 
@@ -629,9 +586,10 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
     issue38_failures.extend(issue38_unit_grid_case(&world, &directory));
     issue38_failures.extend(empty_failures);
     cleanup_owned_temp_dir(&world, &directory);
-    if !issue38_failures.is_empty() {
-        panic!("MPI I/O regression failures: {issue38_failures:?}");
-    }
+    assert!(
+        issue38_failures.is_empty(),
+        "MPI I/O regression failures: {issue38_failures:?}"
+    );
 }
 
 // Issue #38: the MPI-only unit-grid decomposition contract stays in this caller.
@@ -644,8 +602,6 @@ where
     if size == 1 {
         return failures;
     }
-    // The second grid axis has extent one, so `[0, 1]` and `[0, 2]` give every
-    // rank the same local ranges; only the decomposition itself differs.
     let unit_path = directory.join("issue38-unit-grid.pio");
     reset_file(world, &unit_path);
     let unit_shape = [2 * size, 2, 3];
@@ -654,12 +610,11 @@ where
     let unit_pencil =
         Pencil::<3, 2>::new(unit_topology.clone(), unit_shape, unit_decomposition).unwrap();
     let reference = Pencil::<3, 2>::new(unit_topology, unit_shape, [0, 1]).unwrap();
-    let same_ranges = unit_pencil.local_ranges() == reference.local_ranges();
     record_case(
         world,
         &mut failures,
         "unit_grid_axis_decomposition_values_must_match/same_ranges",
-        same_ranges,
+        unit_pencil.local_ranges() == reference.local_ranges(),
         &format!(
             "{:?} vs {:?}",
             unit_pencil.local_ranges(),
@@ -668,16 +623,14 @@ where
     );
     let unit_source = PencilArray::from_elem(unit_pencil, ExtraShape::scalar(), 1i32).unwrap();
     let result = write_mpi(&unit_path, unit_source.view());
-    let local_ok = matches!(result, Err(IoError::CollectiveDescriptorMismatch));
     world.barrier();
     let absent = root_absent(world, &unit_path);
     record_case(
         world,
         &mut failures,
         "unit_grid_axis_decomposition_values_must_match",
-        local_ok && absent,
+        matches!(result, Err(IoError::CollectiveDescriptorMismatch)) && absent,
         &format!("{result:?} file_absent={absent}"),
     );
-
     failures
 }

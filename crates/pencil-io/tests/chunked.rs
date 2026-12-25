@@ -10,7 +10,8 @@ use pencil_io::{
 use std::{fmt::Debug, path::Path, sync::Arc};
 mod support;
 use support::{
-    all_ranks as agreed, cleanup_owned_temp_dir, owned_temp_dir, root_bytes, wire_rank_size,
+    all_ranks as agreed, cleanup_owned_temp_dir, owned_temp_dir, put_u64_word,
+    root_image_status as root_read_status, root_write as replace_checked, u64_word, wire_rank_size,
 };
 
 fn observed<C: CommunicatorCollectives, T, E: Debug>(
@@ -32,44 +33,19 @@ struct WireObservation {
     actual: String,
 }
 
-fn root_read_status<C: Communicator + CommunicatorCollectives>(
-    world: &C,
-    path: &Path,
-) -> Result<Vec<u8>, String> {
-    root_bytes(world, || {
-        std::fs::read(path).map_err(|error| error.to_string())
-    })
-}
-
 fn chunked_wire<C: Communicator + CommunicatorCollectives>(
     world: &C,
     path: &Path,
 ) -> Result<String, String> {
     let bytes = root_read_status(world, path)?;
-    let magic = bytes
-        .get(..8)
-        .ok_or_else(|| "short chunked wire image".to_owned())?;
-    let version = bytes
-        .get(8..16)
-        .and_then(|raw| <[u8; 8]>::try_from(raw).ok())
-        .map(u64::from_le_bytes)
-        .ok_or_else(|| "short chunked wire image".to_owned())?;
-    Ok(format!("{}/{}", String::from_utf8_lossy(magic), version))
-}
-
-fn replace_checked<C: Communicator + CommunicatorCollectives>(c: &C, p: &Path, b: &[u8]) {
-    let local = if c.rank() == 0 {
-        std::fs::write(p, b).map_err(|error| error.to_string())
-    } else {
-        Ok(())
-    };
-    if !agreed(c, local.is_ok()) {
-        panic!(
-            "chunked wire image write failed: {}",
-            local.err().unwrap_or_default()
-        );
+    if bytes.len() < 16 {
+        return Err("short chunked wire image".to_owned());
     }
-    c.barrier();
+    Ok(format!(
+        "{}/{}",
+        String::from_utf8_lossy(&bytes[..8]),
+        u64_word(&bytes, 1)
+    ))
 }
 
 fn replace(c: &impl CommunicatorCollectives, p: &Path, b: &[u8]) {
@@ -79,7 +55,7 @@ fn replace(c: &impl CommunicatorCollectives, p: &Path, b: &[u8]) {
     c.barrier();
 }
 fn u(b: &[u8], i: usize) -> usize {
-    u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap()) as usize
+    u64_word(b, i) as usize
 }
 fn array<T: IoElement>(
     t: Arc<MpiTopology<2>>,
@@ -151,14 +127,12 @@ fn scalar<T: IoElement + PartialEq + std::fmt::Debug>(
                                     .map_err(|error| error.to_string())?;
                                 for e in 0..extra {
                                     if perm == [1, 0] {
-                                        // Memory axes [y, x] with y fastest.
                                         for x in r.clone() {
                                             for y in 0..5 {
                                                 value(e * 15 + x * 5 + y).encode_le(&mut expected);
                                             }
                                         }
                                     } else {
-                                        // Memory axes [x, y] with x fastest.
                                         for y in 0..5 {
                                             for x in r.clone() {
                                                 value(e * 15 + x * 5 + y).encode_le(&mut expected);
@@ -167,11 +141,11 @@ fn scalar<T: IoElement + PartialEq + std::fmt::Debug>(
                                     }
                                 }
                             }
-                            let header_ok =
-                                &b[..8] == b"PNCHUNK4" && u(&b, 1) == 4 && u(&b, 10) == 1;
-                            let payload_ok = b.get(u(&b, 2)..) == Some(expected.as_slice());
-                            let end_ok = u(&b, 3) == b.len();
-                            Ok(header_ok && payload_ok && end_ok)
+                            Ok(&b[..8] == b"PNCHUNK4"
+                                && u(&b, 1) == 4
+                                && u(&b, 10) == 1
+                                && b.get(u(&b, 2)..) == Some(expected.as_slice())
+                                && u(&b, 3) == b.len())
                         })
                 } else {
                     Ok(true)
@@ -190,6 +164,11 @@ fn total_rank_bound(
     // Each rank count is legal independently, but 2 + 1023 exceeds 1024.
     let t = MpiTopology::new(world, [world.size() as usize, 1]).unwrap();
     let c = t.communicator();
+    macro_rules! assert_agreed {
+        ($cond:expr, $($msg:tt)+) => {
+            assert!(agreed(c, $cond), $($msg)+);
+        };
+    }
     let pencil = Pencil::new(t.clone(), [3, 5], [0, 1]).unwrap();
     let mut dst = PencilArray::from_elem(
         pencil.clone(),
@@ -202,12 +181,15 @@ fn total_rank_bound(
     let existing = dir.join("rank-bound-existing");
     replace_checked(c, &existing, b"unchanged");
     for path in [&absent, &existing] {
-        let write = write_mpi_chunked(path, dst.view(), &opts);
-        assert!(agreed(c, write.is_err()), "chunked invalid write rejected");
-        let read = read_mpi_chunked(path, dst.view_mut(), &opts);
-        assert!(agreed(c, read.is_err()), "chunked invalid read rejected");
+        assert_agreed!(
+            write_mpi_chunked(path, dst.view(), &opts).is_err(),
+            "chunked invalid write rejected"
+        );
+        assert_agreed!(
+            read_mpi_chunked(path, dst.view_mut(), &opts).is_err(),
+            "chunked invalid read rejected"
+        );
     }
-    // A single invalid rank must also reject collectively, after common entry.
     if world.size() > 1 {
         let valid = array(t.clone(), 1, 42i64, [0, 1]);
         let src = if c.rank() == 0 {
@@ -215,8 +197,8 @@ fn total_rank_bound(
         } else {
             valid.view()
         };
-        assert!(
-            agreed(c, write_mpi_chunked(&absent, src, &opts).is_err()),
+        assert_agreed!(
+            write_mpi_chunked(&absent, src, &opts).is_err(),
             "chunked invalid-rank write rejected"
         );
         let result = if c.rank() == 0 {
@@ -224,29 +206,23 @@ fn total_rank_bound(
         } else {
             read_mpi_chunked_catalog(&absent, c, &opts).map(|_| ())
         };
-        assert!(
-            agreed(
-                c,
-                matches!(
-                    result,
-                    Err(pencil_io::IoError::CollectiveDescriptorMismatch)
-                )
-            ),
+        assert_agreed!(
+            matches!(result, Err(IoError::CollectiveDescriptorMismatch)),
             "chunked mixed entry rejected"
         );
     }
-    assert!(agreed(c, !absent.exists()), "chunked absent path");
+    assert_agreed!(!absent.exists(), "chunked absent path");
     let existing_bytes = observed(
         c,
         "chunked existing image observation",
-        std::fs::read(&existing).map_err(|error| error.to_string()),
+        std::fs::read(&existing).map_err(|e| e.to_string()),
     );
-    assert!(
-        agreed(c, existing_bytes.as_slice() == b"unchanged"),
+    assert_agreed!(
+        existing_bytes == b"unchanged",
         "chunked existing image bytes"
     );
-    assert!(
-        agreed(c, dst.as_slice().iter().all(|&x| x == 99)),
+    assert_agreed!(
+        dst.as_slice().iter().all(|&x| x == 99),
         "chunked rank-bound destination unchanged"
     );
 
@@ -261,15 +237,14 @@ fn total_rank_bound(
         write_mpi_chunked(&path, valid.view(), &opts),
     );
     let (rank, size) =
-        wire_rank_size(world).unwrap_or_else(|error| panic!("chunked wire setup failed: {error}"));
+        wire_rank_size(world).unwrap_or_else(|e| panic!("chunked wire setup failed: {e}"));
     let actual = chunked_wire(world, &path)
-        .unwrap_or_else(|error| panic!("chunked wire observation failed: {error}"));
+        .unwrap_or_else(|e| panic!("chunked wire observation failed: {e}"));
     if actual != "PNCHUNK4/4" {
         return Some(WireObservation { rank, size, actual });
     }
-    let boundary_catalog = read_mpi_chunked_catalog(&path, c, &opts);
-    assert!(
-        agreed(c, boundary_catalog.is_ok()),
+    assert_agreed!(
+        read_mpi_chunked_catalog(&path, c, &opts).is_ok(),
         "chunked boundary catalog"
     );
     let mutation = if c.rank() == 0 {
@@ -285,12 +260,12 @@ fn total_rank_bound(
                 let end = b.len() + 8;
                 b.splice((12 + 2 + 1022) * 8..(12 + 2 + 1022) * 8, 1u64.to_le_bytes());
                 for (i, value) in [(2, header_len), (3, end), (7, 1023)] {
-                    b[i * 8..i * 8 + 8].copy_from_slice(&(value as u64).to_le_bytes());
+                    put_u64_word(&mut b, i, value as u64);
                 }
                 for rank in 0..c.size() as usize {
                     let i = records + rank * 8 + 7;
-                    let offset = u(&b, i) + 8;
-                    b[i * 8..i * 8 + 8].copy_from_slice(&(offset as u64).to_le_bytes());
+                    let next = (u(&b, i) + 8) as u64;
+                    put_u64_word(&mut b, i, next);
                 }
                 std::fs::write(&path, b).map_err(|error| error.to_string())
             })
@@ -302,29 +277,25 @@ fn total_rank_bound(
     let before = observed(
         c,
         "chunked mutated image observation",
-        std::fs::read(&path).map_err(|error| error.to_string()),
+        std::fs::read(&path).map_err(|e| e.to_string()),
     );
     let mut valid_dst = valid;
-    let valid_read = read_mpi_chunked(&path, valid_dst.view_mut(), &opts);
-    let valid_ok = valid_read.is_err() && valid_dst.as_slice().iter().all(|&x| x == 42);
-    assert!(agreed(c, valid_ok), "chunked mutated valid read");
-    let dst_read = read_mpi_chunked(&path, dst.view_mut(), &opts);
-    let dst_ok = dst_read.is_err() && dst.as_slice().iter().all(|&x| x == 99);
-    assert!(agreed(c, dst_ok), "chunked mutated destination unchanged");
-    let mutated_catalog = read_mpi_chunked_catalog(&path, c, &opts);
-    assert!(
-        agreed(c, mutated_catalog.is_err()),
+    let valid_ok = read_mpi_chunked(&path, valid_dst.view_mut(), &opts).is_err()
+        && valid_dst.as_slice().iter().all(|&x| x == 42);
+    assert_agreed!(valid_ok, "chunked mutated valid read");
+    let dst_ok = read_mpi_chunked(&path, dst.view_mut(), &opts).is_err()
+        && dst.as_slice().iter().all(|&x| x == 99);
+    assert_agreed!(dst_ok, "chunked mutated destination unchanged");
+    assert_agreed!(
+        read_mpi_chunked_catalog(&path, c, &opts).is_err(),
         "chunked mutated catalog"
     );
     let after = observed(
         c,
         "chunked mutated image observation",
-        std::fs::read(&path).map_err(|error| error.to_string()),
+        std::fs::read(&path).map_err(|e| e.to_string()),
     );
-    assert!(
-        agreed(c, after == before),
-        "chunked mutated image unchanged"
-    );
+    assert_agreed!(after == before, "chunked mutated image unchanged");
     None
 }
 #[test]
@@ -354,52 +325,39 @@ fn chunked() {
     let opts = MpiIoOptions::default();
     let src = array(t.clone(), 2, 42i64, [1, 0]);
     write_mpi_chunked(&p, src.view(), &opts).unwrap();
-    // Broadcast a pristine image, then corrupt every metadata word, including
-    // every rank's coordinates, ranges, local count and byte offset.
     let b = root_read_status(c, &p)
         .unwrap_or_else(|error| panic!("chunked corruption image observation failed: {error}"));
     let mut dst = array(t.clone(), 2, 99i64, [1, 0]);
+    let mut check_corrupt = |bytes: &[u8], check_cat: bool| {
+        replace(c, &p, bytes);
+        assert!(read_mpi_chunked(&p, dst.view_mut(), &opts).is_err());
+        assert!(dst.as_slice().iter().all(|&x| x == 99));
+        if check_cat {
+            assert!(read_mpi_chunked_catalog(&p, c, &opts).is_err());
+        }
+    };
     for i in 0..u(&b, 2) / 8 {
         for value in [u64::MAX, 0] {
-            if value == u(&b, i) as u64 {
-                continue;
+            if value != u64_word(&b, i) {
+                let mut bad = b.clone();
+                put_u64_word(&mut bad, i, value);
+                check_corrupt(&bad, true);
             }
-            let mut bad = b.clone();
-            bad[i * 8..i * 8 + 8].copy_from_slice(&value.to_le_bytes());
-            replace(c, &p, &bad);
-            assert!(
-                read_mpi_chunked(&p, dst.view_mut(), &opts).is_err(),
-                "word {i}"
-            );
-            assert!(dst.as_slice().iter().all(|&x| x == 99));
-            assert!(
-                read_mpi_chunked_catalog(&p, c, &opts).is_err(),
-                "catalog word {i}"
-            );
         }
     }
-    // Offset overlap, header intrusion, gap, and out-of-bounds.
     let first_offset = 12 + 2 * 2 + 1 + 2 * 2 + 2 + 2 * 2 + 1;
     for off in [8, u(&b, 2) - 1, u(&b, 2) + 1, b.len() + 1] {
         let mut bad = b.clone();
-        bad[first_offset * 8..first_offset * 8 + 8].copy_from_slice(&(off as u64).to_le_bytes());
-        replace(c, &p, &bad);
-        assert!(read_mpi_chunked(&p, dst.view_mut(), &opts).is_err());
-        assert!(dst.as_slice().iter().all(|&x| x == 99));
+        put_u64_word(&mut bad, first_offset, off as u64);
+        check_corrupt(&bad, false);
     }
     for cut in [0, 7, 95, u(&b, 2) - 1, b.len() - 1] {
-        replace(c, &p, &b[..cut]);
-        assert!(read_mpi_chunked(&p, dst.view_mut(), &opts).is_err());
-        assert!(dst.as_slice().iter().all(|&x| x == 99));
+        check_corrupt(&b[..cut], false);
     }
     let mut trailing = b.clone();
     trailing.push(0);
-    replace(c, &p, &trailing);
-    assert!(read_mpi_chunked(&p, dst.view_mut(), &opts).is_err());
-    // A retired scalar code is intact metadata about a type this version no
-    // longer reads, so it reports the code instead of a malformed header (code
-    // 8 is 8 bytes, matching i64); old version and old magic are rejected
-    // independently, with destination unchanged.
+    check_corrupt(&trailing, false);
+
     for (label, offset, patch, check_err) in [
         (
             "retired code",
@@ -408,18 +366,12 @@ fn chunked() {
             (|e: &IoError| matches!(e, IoError::UnsupportedScalar { code: 8 }))
                 as fn(&IoError) -> bool,
         ),
-        (
-            "old version",
-            8,
-            3u64.to_le_bytes(),
-            (|e: &IoError| matches!(e, IoError::InvalidFile { .. })) as fn(&IoError) -> bool,
-        ),
-        (
-            "old magic",
-            0,
-            *b"PNCHUNK3",
-            (|e: &IoError| matches!(e, IoError::InvalidFile { .. })) as fn(&IoError) -> bool,
-        ),
+        ("old version", 8, 3u64.to_le_bytes(), |e| {
+            matches!(e, IoError::InvalidFile { .. })
+        }),
+        ("old magic", 0, *b"PNCHUNK3", |e| {
+            matches!(e, IoError::InvalidFile { .. })
+        }),
     ] {
         let mut patched = b.clone();
         patched[offset..offset + 8].copy_from_slice(&patch);
@@ -435,14 +387,15 @@ fn chunked() {
         );
     }
     replace_checked(c, &p, &b);
-    // A different payload type and a different memory permutation are separate
-    // rejections.
-    let mut wrong = array(t.clone(), 2, 99f64, [1, 0]);
-    assert!(read_mpi_chunked(&p, wrong.view_mut(), &opts).is_err());
-    assert!(wrong.as_slice().iter().all(|&x| x == 99.0));
-    let mut wrong = array(t.clone(), 2, 99i64, [0, 1]);
-    assert!(read_mpi_chunked(&p, wrong.view_mut(), &opts).is_err());
-    assert!(wrong.as_slice().iter().all(|&x| x == 99));
+    let assert_unchanged_err = |arr: &mut PencilArray<_, 2, 2>, expected: _| {
+        assert!(read_mpi_chunked(&p, arr.view_mut(), &opts).is_err());
+        assert!(arr.as_slice().iter().all(|&x| x == expected));
+    };
+    let mut wrong_f64 = array(t.clone(), 2, 99f64, [1, 0]);
+    assert_unchanged_err(&mut wrong_f64, 99.0);
+    let mut wrong_perm = array(t.clone(), 2, 99i64, [0, 1]);
+    assert!(read_mpi_chunked(&p, wrong_perm.view_mut(), &opts).is_err());
+    assert!(wrong_perm.as_slice().iter().all(|&x| x == 99));
     if world.size() > 1 {
         let other = MpiTopology::new(&world, [1, world.size() as usize]).unwrap();
         let same =
@@ -450,8 +403,10 @@ fn chunked() {
                 .unwrap();
         assert_eq!(same.local_ranges(), src.pencil().local_ranges());
         let mut wrong = PencilArray::from_elem(same, ExtraShape::new([2]).unwrap(), 99i64).unwrap();
-        assert!(read_mpi_chunked(&p, wrong.view_mut(), &opts).is_err());
-        assert!(wrong.as_slice().iter().all(|&x| x == 99));
+        assert!(
+            read_mpi_chunked(&p, wrong.view_mut(), &opts).is_err()
+                && wrong.as_slice().iter().all(|&x| x == 99)
+        );
         let one_axis = MpiTopology::new(&world, [world.size() as usize]).unwrap();
         assert!(read_mpi_chunked_catalog(&p, one_axis.communicator(), &opts).is_err());
         let solo = world
@@ -459,83 +414,94 @@ fn chunked() {
             .unwrap();
         let solo_topology = MpiTopology::new(&solo, [1, 1]).unwrap();
         assert!(read_mpi_chunked_catalog(&p, solo_topology.communicator(), &opts).is_err());
-        let divergent = if c.rank() == 0 {
-            MpiIoOptions::default()
-        } else {
-            MpiIoOptions::default().mode(MpiIoMode::Independent)
-        };
-        assert!(read_mpi_chunked(&p, dst.view_mut(), &divergent).is_err());
-        let divergent = if c.rank() == 0 {
-            MpiIoOptions::default()
-        } else {
-            MpiIoOptions::default().hint("cb_buffer_size", "1048576")
-        };
-        assert!(read_mpi_chunked(&p, dst.view_mut(), &divergent).is_err());
-        // Legacy/new calls must agree on the original communicator before any
-        // new-format branch or communicator duplication.
-        if c.rank() == 0 {
-            assert!(pencil_io::read_mpi(&p, dst.view_mut()).is_err());
-        } else {
-            assert!(read_mpi_chunked(&p, dst.view_mut(), &opts).is_err());
+        for divergent in [
+            if c.rank() == 0 {
+                opts.clone()
+            } else {
+                MpiIoOptions::default().mode(MpiIoMode::Independent)
+            },
+            if c.rank() == 0 {
+                opts.clone()
+            } else {
+                MpiIoOptions::default().hint("cb_buffer_size", "1048576")
+            },
+        ] {
+            assert!(read_mpi_chunked(&p, dst.view_mut(), &divergent).is_err());
         }
-        // Different operation and arity must stop at the common entry protocol.
-        if c.rank() == 0 {
-            assert!(read_mpi_chunked_catalog(&p, c, &opts).is_err());
-        } else {
-            assert!(read_mpi_chunked(&p, dst.view_mut(), &opts).is_err());
-        }
-        let p1 = Pencil::new(t.clone(), [3, 5, 1], [0, 1]).unwrap();
-        let mut a1 = PencilArray::from_elem(p1, ExtraShape::new([2]).unwrap(), 99i64).unwrap();
-        if world.rank() == 0 {
-            assert!(read_mpi_chunked(&p, a1.view_mut(), &opts).is_err());
-        } else {
-            assert!(read_mpi_chunked(&p, dst.view_mut(), &opts).is_err());
-        }
+        assert!(
+            if c.rank() == 0 {
+                pencil_io::read_mpi(&p, dst.view_mut())
+            } else {
+                read_mpi_chunked(&p, dst.view_mut(), &opts)
+            }
+            .is_err()
+        );
+        assert!(
+            if c.rank() == 0 {
+                read_mpi_chunked_catalog(&p, c, &opts).map(|_| ())
+            } else {
+                read_mpi_chunked(&p, dst.view_mut(), &opts)
+            }
+            .is_err()
+        );
+        let mut a1 = PencilArray::from_elem(
+            Pencil::new(t.clone(), [3, 5, 1], [0, 1]).unwrap(),
+            ExtraShape::new([2]).unwrap(),
+            99i64,
+        )
+        .unwrap();
+        assert!(
+            if world.rank() == 0 {
+                read_mpi_chunked(&p, a1.view_mut(), &opts)
+            } else {
+                read_mpi_chunked(&p, dst.view_mut(), &opts)
+            }
+            .is_err()
+        );
     }
     assert!(pencil_io::read_mpi(&p, dst.view_mut()).is_err());
-    let invalid_options = MpiIoOptions::default().hint("bad\0key", "value");
     let invalid_path = dir.join("must-not-exist");
-    assert!(write_mpi_chunked(&invalid_path, src.view(), &invalid_options).is_err());
+    assert!(
+        write_mpi_chunked(
+            &invalid_path,
+            src.view(),
+            &MpiIoOptions::default().hint("bad\0key", "value")
+        )
+        .is_err()
+    );
     assert!(!invalid_path.exists());
-    assert!(src.as_slice().iter().all(|&x| x == 42));
-    assert!(dst.as_slice().iter().all(|&x| x == 99));
+    assert!(src.as_slice().iter().all(|&x| x == 42) && dst.as_slice().iter().all(|&x| x == 99));
     read_mpi_chunked(&p, dst.view_mut(), &opts).unwrap();
     assert_eq!(dst.as_slice(), src.as_slice());
 
     let overflow_extent = i32::MAX as usize;
-    let empty_extra =
-        ExtraShape::new([overflow_extent, overflow_extent, 5, 0]).expect("zero-element extra");
-    let empty_src = PencilArray::from_elem(src.pencil().clone(), empty_extra.clone(), 42i64)
-        .expect("empty source");
-    let mut empty_dst =
-        PencilArray::from_elem(dst.pencil().clone(), empty_extra, 99i64).expect("empty dest");
-    let mpi_empty_path = dir.join("mpi-empty-overflow-extra");
+    let empty_extra = ExtraShape::new([overflow_extent, overflow_extent, 5, 0]).unwrap();
+    let empty_src =
+        PencilArray::from_elem(src.pencil().clone(), empty_extra.clone(), 42i64).unwrap();
+    let mut empty_dst = PencilArray::from_elem(dst.pencil().clone(), empty_extra, 99i64).unwrap();
     let chunked_empty_path = dir.join("chunked-empty-overflow-extra");
     assert!(agreed(
         c,
-        pencil_io::write_mpi(&mpi_empty_path, empty_src.view()).is_ok()
+        pencil_io::write_mpi(dir.join("mpi-empty-overflow-extra"), empty_src.view()).is_ok()
     ));
-    let chunked_empty_write = write_mpi_chunked(&chunked_empty_path, empty_src.view(), &opts);
-    assert!(
-        agreed(c, chunked_empty_write.is_ok()),
-        "chunked zero-first write failed: {chunked_empty_write:?}"
-    );
-    let chunked_empty_read = read_mpi_chunked(&chunked_empty_path, empty_dst.view_mut(), &opts);
-    assert!(
-        agreed(c, chunked_empty_read.is_ok()),
-        "chunked zero-first read failed: {chunked_empty_read:?}"
-    );
-    let chunked_empty_catalog = read_mpi_chunked_catalog(&chunked_empty_path, c, &opts);
     assert!(
         agreed(
             c,
-            chunked_empty_catalog.as_ref().is_ok_and(|info| {
-                info.extra_shape()
-                    == [overflow_extent as u64, overflow_extent as u64, 5, 0].as_slice()
-            })
+            write_mpi_chunked(&chunked_empty_path, empty_src.view(), &opts).is_ok()
         ),
-        "chunked zero-first catalog failed: {chunked_empty_catalog:?}"
+        "chunked zero-first write failed"
     );
+    assert!(
+        agreed(
+            c,
+            read_mpi_chunked(&chunked_empty_path, empty_dst.view_mut(), &opts).is_ok()
+        ),
+        "chunked zero-first read failed"
+    );
+    let cat_ok = read_mpi_chunked_catalog(&chunked_empty_path, c, &opts).is_ok_and(|info| {
+        info.extra_shape() == [overflow_extent as u64, overflow_extent as u64, 5, 0]
+    });
+    assert!(agreed(c, cat_ok), "chunked zero-first catalog failed");
 
     cleanup_owned_temp_dir(&world, &dir);
 }
