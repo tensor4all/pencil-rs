@@ -9,19 +9,17 @@ use mpi::traits::AsRaw;
 use crate::ffi;
 use pencil_array::{Pencil, PencilArrayView, PencilArrayViewMut, SpatialAxis};
 
-use crate::format::{IoElement, ReadTarget, element_count, pack_view, try_vec_cap, try_vec_zeroed};
-use crate::mpi_protocol_kernel::{self, MpiProtocolKernelError, write_u64_le};
+use crate::format::{IoElement, ReadTarget, element_count, pack_view, try_vec_zeroed};
+use crate::mpi_protocol_kernel::{self, MpiProtocolKernelError, V1PrefixFields, write_u64_le};
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::schema_kernel::{CommitStateKernel, WriterGridError, same_extents};
 use crate::{
     COMMIT_MARKER, DatasetInfo, FORMAT_VERSION, INCOMPLETE_MARKER, IO_NAMESPACE, IoError,
-    MAX_DESCRIPTOR_BYTES, MAX_HEADER_BYTES, MAX_PROTOCOL_RANK, OP_READ_MPI, OP_WRITE_MPI,
-    ScalarType,
+    MAX_DESCRIPTOR_BYTES, MAX_HEADER_BYTES, OP_READ_MPI, OP_WRITE_MPI, ScalarType,
 };
 
-pub(crate) const HEADER_PREFIX_BYTES: usize = 96;
+pub(crate) const HEADER_PREFIX_BYTES: usize = mpi_protocol_kernel::V1_PREFIX_BYTES as usize;
 pub(crate) const MPI_LOCAL_BYTE_LIMIT_WHAT: &str = "MPI local byte count";
-const MAGIC: &[u8; 8] = b"PENCILIO";
 const COMMIT_OFFSET: i64 = 24;
 const ROOT_RANK: i32 = 0;
 
@@ -290,7 +288,7 @@ where
         )?;
     }
 
-    let (layout, path_c, header) = agree_prepared(
+    let (layout, path_c, (header_bytes, payload_offset, payload_bytes)) = agree_prepared(
         comm,
         (|| {
             let path = path_cstring(path.as_ref());
@@ -312,10 +310,9 @@ where
     let native_info = info.as_ref().map_or_else(ffi::info_null, |i| i.raw);
     let packed = agree_local(comm, pack_view(&view), "write preparation")?;
     let header_offset =
-        to_offset(header.payload_offset).expect("validated payload offset fits MPI_Offset");
-    let expected_size = header
-        .payload_offset
-        .checked_add(header.payload_bytes)
+        to_offset(payload_offset).expect("validated payload offset fits MPI_Offset");
+    let expected_size = payload_offset
+        .checked_add(payload_bytes)
         .expect("validated file size does not overflow");
 
     let result = NativeFileScope::open_mpi(
@@ -327,7 +324,7 @@ where
     )?
     .run(info, |scope| {
         let raw = scope.file();
-        if write_root_bytes(comm, raw, 0, &header.bytes, "MPI-IO header write").is_err() {
+        if write_root_bytes(comm, raw, 0, &header_bytes, "MPI-IO header write").is_err() {
             return Err(IoError::WriteIncomplete {
                 stage: "header write",
             });
@@ -564,7 +561,7 @@ where
 
         let header = agree_local(
             comm,
-            Header::decode_inner(&full_header, None, false)
+            Header::decode_inner(&full_header, None)
                 .map_err(header_error)
                 .and_then(|header| {
                     header.validate_arrays().map_err(header_error)?;
@@ -1675,8 +1672,6 @@ impl Descriptor {
 }
 
 struct Header {
-    bytes: Vec<u8>,
-    n: usize,
     type_code: u64,
     width: usize,
     extra: Vec<u64>,
@@ -1687,192 +1682,184 @@ struct Header {
     payload_bytes: u64,
 }
 
+fn v1_check_identity(prefix: &[u8; HEADER_PREFIX_BYTES]) -> Result<(), V1HeaderDefect> {
+    match mpi_protocol_kernel::check_v1_magic_and_version(prefix) {
+        Ok(()) => {}
+        Err(MpiProtocolKernelError::InvalidMagic) => return Err(Invalid("magic")),
+        Err(MpiProtocolKernelError::InvalidVersion) => return Err(Invalid("version")),
+        Err(_) => unreachable!("v1 identity reports only magic or version"),
+    }
+    match crate::schema_kernel::commit_state(mpi_protocol_kernel::read_v1_commit_word(prefix)) {
+        CommitStateKernel::Complete => Ok(()),
+        CommitStateKernel::Incomplete => Err(Incomplete),
+        CommitStateKernel::Invalid => Err(Invalid("commit marker")),
+    }
+}
+
 impl Header {
-    fn for_write<T, const N: usize, const M: usize>(
+    fn for_write<T: IoElement, const N: usize, const M: usize>(
         view: &PencilArrayView<'_, T, N, M>,
-    ) -> Result<Self, IoError>
-    where
-        T: IoElement,
-    {
-        let extra = view.extra_shape().dimensions();
-        let grid = view.pencil().topology().process_grid();
-        let spatial_elements = element_count(view.pencil().global_shape())?;
-        let extra_elements = element_count(extra)?;
-        let global_elements = size_limit(
-            spatial_elements.checked_mul(extra_elements),
+    ) -> Result<(Vec<u8>, u64, u64), IoError> {
+        let (extra, global, grid) = (
+            view.extra_shape().dimensions(),
+            view.pencil().global_shape(),
+            view.pencil().topology().process_grid(),
+        );
+        let perm = view.pencil().permutation().axes().map(|a| a.index());
+        let elements = size_limit(
+            element_count(global)?.checked_mul(element_count(extra)?),
             "global element count",
         )?;
-        let payload_bytes = size_limit(
-            global_elements.checked_mul(T::WIDTH),
-            "global payload bytes",
-        )?;
-        let array_count = size_limit(
+        let payload_bytes =
+            size_limit(elements.checked_mul(T::WIDTH), "global payload bytes")? as u64;
+        size_limit(
             N.checked_add(extra.len())
-                .and_then(|count| count.checked_add(M))
-                .and_then(|count| count.checked_add(N)),
+                .and_then(|c| c.checked_add(M))
+                .and_then(|c| c.checked_add(N)),
             "header dimensions",
         )?;
-        let header_len = size_limit(
-            array_count
-                .checked_mul(8)
-                .and_then(|bytes| HEADER_PREFIX_BYTES.checked_add(bytes))
-                .filter(|&len| len <= MAX_HEADER_BYTES),
-            "header bytes",
-        )?;
-        let payload_offset = size_limit(u64::try_from(header_len).ok(), "payload offset")?;
-        let payload_bytes = size_limit(u64::try_from(payload_bytes).ok(), "payload bytes")?;
+        let payload_offset =
+            mpi_protocol_kernel::v1_expected_header_len(N as u64, extra.len() as u64, M as u64)
+                .map_err(protocol_size_limit)?;
+        let header_len = mpi_protocol_kernel::v1_declared_header_len(payload_offset, u64::MAX)
+            .map_err(|_| IoError::SizeLimit {
+                what: "header bytes",
+            })?;
         size_limit(payload_offset.checked_add(payload_bytes), "file size")?;
-        let extra_values = try_u64_values(extra, "extra shape")?;
-        let global_values = try_u64_values(view.pencil().global_shape(), "global shape")?;
-        let grid_values = try_u64_values(grid, "process grid")?;
-        let permutation_values = try_u64_values(
-            &view.pencil().permutation().axes().map(|a| a.index()),
-            "permutation",
-        )?;
-        let mut header = Self {
-            bytes: try_vec_zeroed(header_len)?,
-            n: N,
-            type_code: T::CODE,
-            width: T::WIDTH,
-            extra: extra_values,
-            global: global_values,
-            writer_grid: grid_values,
-            writer_permutation: permutation_values,
+        let mut bytes = try_vec_zeroed(header_len)?;
+        bytes[..8].copy_from_slice(&mpi_protocol_kernel::V1_MAGIC);
+        let mut offset = 8;
+        for word in [
+            FORMAT_VERSION,
+            payload_offset,
+            INCOMPLETE_MARKER,
+            N as u64,
+            T::CODE,
+            T::WIDTH as u64,
+            extra.len() as u64,
             payload_offset,
             payload_bytes,
-        };
-        header.encode_into();
-        Ok(header)
-    }
-
-    fn encode_into(&mut self) {
-        self.bytes[0..8].copy_from_slice(MAGIC);
-        let header_len = self.bytes.len() as u64;
-        for (offset, value) in [
-            (8, FORMAT_VERSION),
-            (16, header_len),
-            (24, INCOMPLETE_MARKER),
-            (32, self.n as u64),
-            (40, self.type_code),
-            (48, self.width as u64),
-            (56, self.extra.len() as u64),
-            (64, self.payload_offset),
-            (72, self.payload_bytes),
-            (80, self.writer_grid.len() as u64),
-            (88, 0),
+            grid.len() as u64,
+            0,
         ] {
-            write_u64_le(&mut self.bytes, offset, value)
-                .unwrap_or_else(|_| unreachable!("eight-byte header field"));
+            write_u64_le(&mut bytes, offset, word)
+                .ok()
+                .expect("eight-byte header field");
+            offset += 8;
         }
-        let mut offset = HEADER_PREFIX_BYTES;
-        for values in [
-            &self.global,
-            &self.extra,
-            &self.writer_grid,
-            &self.writer_permutation,
-        ] {
-            for &value in values.as_slice() {
-                write_u64_le(&mut self.bytes, offset, value)
-                    .unwrap_or_else(|_| unreachable!("eight-byte header field"));
-                offset += 8;
-            }
+        for &value in global.iter().chain(extra).chain(grid).chain(&perm) {
+            write_u64_le(&mut bytes, offset, value as u64)
+                .ok()
+                .expect("eight-byte header field");
+            offset += 8;
         }
-        debug_assert_eq!(offset, self.bytes.len());
+        debug_assert_eq!(offset, bytes.len());
+        Ok((bytes, payload_offset, payload_bytes))
     }
 
     fn parse_prefix(
         bytes: &[u8; HEADER_PREFIX_BYTES],
         catalog: bool,
-    ) -> Result<V1Fields, V1HeaderDefect> {
-        let fields = V1Fields::read(bytes);
-        V1Fields::check_identity(bytes)?;
-        // The catalog rejects an empty spatial rank or writer grid in the same
-        // header-bound stage as the other rank limits; the single-file reader
-        // instead bounds the writer grid by the spatial rank. Both stay before
-        // the expected length, the type descriptor and the payload offset.
-        let rank_invalid = fields.n > MAX_PROTOCOL_RANK as u64
-            || fields.extra_rank > MAX_PROTOCOL_RANK as u64
-            || !fields.metadata_rank_is_bounded()
-            || fields.grid_rank > MAX_PROTOCOL_RANK as u64;
-        let rank_invalid = rank_invalid
-            || if catalog {
-                fields.n == 0 || fields.grid_rank == 0
-            } else {
-                fields.grid_rank > fields.n
-            };
-        if rank_invalid {
+    ) -> Result<V1PrefixFields, V1HeaderDefect> {
+        let f = mpi_protocol_kernel::read_v1_prefix_fields(bytes);
+        v1_check_identity(bytes)?;
+        if !crate::schema_kernel::combined_rank_in_range(f.n, f.extra_rank)
+            || !mpi_protocol_kernel::v1_ranks_valid(f.n, f.extra_rank, f.grid_rank, catalog)
+        {
             return Err(Invalid("rank bound"));
         }
-        let expected_len = fields.expected_header_len()?;
-        if fields.header_len != expected_len || fields.header_len > MAX_HEADER_BYTES as u64 {
+        let expected = mpi_protocol_kernel::v1_expected_header_len(f.n, f.extra_rank, f.grid_rank)
+            .map_err(|e| {
+                Invalid(
+                    if matches!(e, MpiProtocolKernelError::InvalidHeaderDimensions) {
+                        "header dimensions"
+                    } else {
+                        "header length"
+                    },
+                )
+            })?;
+        if f.header_len != expected || f.header_len > MAX_HEADER_BYTES as u64 {
             return Err(Invalid("header length"));
         }
-        // The catalog reports an invalid type descriptor before a payload
-        // offset; the single-file reader keeps its own offset-first order.
+        let check_type = || {
+            ScalarType::decode(f.type_code, f.width)
+                .map(|_| ())
+                .ok_or_else(|| {
+                    if crate::format::is_retired_scalar_code(f.type_code) {
+                        UnsupportedScalar(f.type_code)
+                    } else {
+                        Invalid("type descriptor")
+                    }
+                })
+        };
+        let check_off = || {
+            (f.payload_offset == f.header_len)
+                .then_some(())
+                .ok_or(Invalid("payload offset"))
+        };
         if catalog {
-            fields.scalar_type()?;
-            fields.check_payload_offset()?;
+            check_type()?;
+            check_off()?;
         } else {
-            fields.check_payload_offset()?;
-            fields.scalar_type()?;
+            check_off()?;
+            check_type()?;
         }
-        Ok(fields)
+        Ok(f)
     }
 
-    fn decode_inner(
-        bytes: &[u8],
-        file_size: Option<u64>,
-        catalog: bool,
-    ) -> Result<Self, V1HeaderDefect> {
+    fn decode_inner(bytes: &[u8], catalog_file_size: Option<u64>) -> Result<Self, V1HeaderDefect> {
         if bytes.len() < HEADER_PREFIX_BYTES || bytes.len() > MAX_HEADER_BYTES {
             return Err(Invalid("header size"));
         }
-        let mut prefix = [0u8; HEADER_PREFIX_BYTES];
-        prefix.copy_from_slice(&bytes[..HEADER_PREFIX_BYTES]);
-        let fields = Self::parse_prefix(&prefix, catalog)?;
-        if usize::try_from(fields.header_len).ok() != Some(bytes.len()) {
+        let prefix: &[u8; HEADER_PREFIX_BYTES] = bytes[..HEADER_PREFIX_BYTES]
+            .try_into()
+            .expect("checked prefix length");
+        let f = Self::parse_prefix(prefix, catalog_file_size.is_some())?;
+        if usize::try_from(f.header_len).ok() != Some(bytes.len()) {
             return Err(Invalid("header trailing bytes"));
         }
-        V1Fields::check_reserved(&prefix)?;
-        // The catalog keeps its tail check before the header arrays, as the
-        // reader did before the view comparison existed.
-        if let Some(file_size) = file_size {
-            mpi_protocol_kernel::check_payload_tail(
-                fields.payload_offset,
-                fields.payload_bytes,
-                file_size,
-            )
-            .then_some(())
-            .ok_or(PayloadTail)?;
+        if !mpi_protocol_kernel::check_v1_reserved(prefix) {
+            return Err(Invalid("reserved field"));
         }
-        let arrays = fields.read_arrays(&bytes[HEADER_PREFIX_BYTES..])?;
-        let n = arrays.global.len();
-        let mut stored_bytes = Vec::new();
-        stored_bytes
-            .try_reserve_exact(bytes.len())
-            .map_err(|_| Allocation {
-                requested: bytes.len(),
-            })?;
-        stored_bytes.extend_from_slice(bytes);
+        if let Some(sz) = catalog_file_size
+            && !mpi_protocol_kernel::check_payload_tail(f.payload_offset, f.payload_bytes, sz)
+        {
+            return Err(PayloadTail);
+        }
+        let (n, er, gr) = (
+            usize::try_from(f.n).map_err(|_| Invalid("rank"))?,
+            usize::try_from(f.extra_rank).map_err(|_| Invalid("extra rank"))?,
+            usize::try_from(f.grid_rank).map_err(|_| Invalid("grid rank"))?,
+        );
+        let (rest, mut off) = (&bytes[HEADER_PREFIX_BYTES..], 0usize);
+        let mut read_vec = |count: usize| -> Result<Vec<u64>, V1HeaderDefect> {
+            let nb = count.checked_mul(8).ok_or(Invalid("header array"))?;
+            let end = off.checked_add(nb).ok_or(Invalid("header array"))?;
+            let s = rest.get(off..end).ok_or(Invalid("header array"))?;
+            let mut v = Vec::new();
+            v.try_reserve_exact(count)
+                .map_err(|_| Allocation { requested: nb })?;
+            v.extend(s.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)));
+            off = end;
+            Ok(v)
+        };
+        let (global, extra, writer_grid, writer_permutation) =
+            (read_vec(n)?, read_vec(er)?, read_vec(gr)?, read_vec(n)?);
+        if off != rest.len() {
+            return Err(Invalid("header array"));
+        }
         Ok(Self {
-            bytes: stored_bytes,
-            n,
-            type_code: fields.type_code,
-            width: usize::try_from(fields.width).map_err(|_| Invalid("type width"))?,
-            extra: arrays.extra,
-            global: arrays.global,
-            writer_grid: arrays.writer_grid,
-            writer_permutation: arrays.writer_permutation,
-            payload_offset: fields.payload_offset,
-            payload_bytes: fields.payload_bytes,
+            type_code: f.type_code,
+            width: usize::try_from(f.width).map_err(|_| Invalid("type width"))?,
+            extra,
+            global,
+            writer_grid,
+            writer_permutation,
+            payload_offset: f.payload_offset,
+            payload_bytes: f.payload_bytes,
         })
     }
 
-    /// Checks the decoded catalog arrays in origin/dev's catalog order:
-    /// writer-grid overflow, then payload-element overflow, then the combined
-    /// shape/grid/permutation rejection. The individual decisions stay in the
-    /// shared `check_writer_grid` and `check_payload` helpers that the reader
-    /// also uses.
     fn validate_catalog_arrays(&self) -> Result<(), V1HeaderDefect> {
         let grid = check_writer_grid(&self.writer_grid, self.global.len());
         let payload = check_payload(
@@ -1884,10 +1871,6 @@ impl Header {
         if matches!(grid, Err(WriterGridOverflow)) {
             return Err(WriterGridOverflow);
         }
-        // A zero extent anywhere in the global shape makes the product empty,
-        // so only a non-empty zero-free global shape can overflow on its own.
-        // That pure product defect is the payload-element shape rejection, not
-        // the generic metadata one.
         let global_overflow = !self.global.is_empty()
             && !self.global.contains(&0)
             && !crate::format_kernel::valid_shape(&self.global);
@@ -1895,7 +1878,7 @@ impl Header {
             return Err(PayloadElements);
         }
         if !crate::format_kernel::valid_shape(&self.global)
-            || !crate::format_kernel::is_permutation(&self.writer_permutation, self.n)
+            || !crate::format_kernel::is_permutation(&self.writer_permutation, self.global.len())
             || grid.is_err()
             || payload.is_err()
         {
@@ -1904,15 +1887,12 @@ impl Header {
         Ok(())
     }
 
-    /// Checks the decoded header arrays. The reader runs this after comparing
-    /// the view, so a view mismatch stays primary for a header whose declared
-    /// payload also disagrees with its shape.
     fn validate_arrays(&self) -> Result<(), V1HeaderDefect> {
         if !crate::format_kernel::valid_shape(&self.global) {
             return Err(Invalid("header metadata"));
         }
         check_writer_grid(&self.writer_grid, self.global.len())?;
-        if !crate::format_kernel::is_permutation(&self.writer_permutation, self.n) {
+        if !crate::format_kernel::is_permutation(&self.writer_permutation, self.global.len()) {
             return Err(Invalid("header metadata"));
         }
         check_payload(
@@ -1923,27 +1903,10 @@ impl Header {
         )
     }
 
-    /// A declared payload extent that does not match the file is the tail
-    /// defect. The reader checks this after its view comparison, so a view
-    /// mismatch stays primary when both defects are present.
     fn check_payload_extent(&self, file_size: u64) -> Result<(), V1HeaderDefect> {
         mpi_protocol_kernel::check_payload_tail(self.payload_offset, self.payload_bytes, file_size)
             .then_some(())
             .ok_or(PayloadTail)
-    }
-
-    fn decode_catalog(bytes: &[u8], file_size: u64) -> Result<DatasetInfo, V1HeaderDefect> {
-        let header = Self::decode_inner(bytes, Some(file_size), true)?;
-        header.validate_catalog_arrays()?;
-        let at = HEADER_PREFIX_BYTES + (header.n + header.extra.len()) * 8;
-        Ok(DatasetInfo {
-            name: None,
-            scalar_type: ScalarType::decode(header.type_code, header.width as u64)
-                .expect("validated type descriptor"),
-            global_shape: header.global,
-            extra_shape: header.extra,
-            provenance: header.bytes[at..].to_vec(),
-        })
     }
 
     fn matches_view<const N: usize>(
@@ -1953,150 +1916,29 @@ impl Header {
         type_code: u64,
         width: usize,
     ) -> Result<(), IoError> {
-        if self.n != N || self.type_code != type_code || self.width != width {
-            return Err(IoError::MetadataMismatch {
-                field: "type or rank",
-            });
-        }
-        if !same_extents(&self.extra, extra) {
-            return Err(IoError::MetadataMismatch {
-                field: "extra shape",
-            });
-        }
-        if !same_extents(&self.global, global) {
-            return Err(IoError::MetadataMismatch {
-                field: "global shape",
-            });
-        }
-        // The reader applies the writer's zero-first element rule: a zero
-        // extent anywhere makes the payload empty before any partial product
-        // can overflow.
-        // `same_extents` made the stored u64 extents equal the view's.
-        let expected_payload =
-            crate::format_kernel::element_count_u64_two(&self.global, &self.extra)
-                .and_then(|elements| elements.checked_mul(width as u64))
-                .ok_or(IoError::SizeLimit {
-                    what: "expected payload",
-                })?;
-        if expected_payload != self.payload_bytes {
-            return Err(IoError::MetadataMismatch {
-                field: "payload size",
-            });
-        }
-        Ok(())
-    }
-}
-
-pub(crate) struct V1Fields(mpi_protocol_kernel::V1PrefixFields);
-
-impl std::ops::Deref for V1Fields {
-    type Target = mpi_protocol_kernel::V1PrefixFields;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl V1Fields {
-    pub(crate) fn read(prefix: &[u8; HEADER_PREFIX_BYTES]) -> Self {
-        Self(mpi_protocol_kernel::read_v1_prefix_fields(prefix))
-    }
-
-    pub(crate) fn check_identity(prefix: &[u8; HEADER_PREFIX_BYTES]) -> Result<(), V1HeaderDefect> {
-        match mpi_protocol_kernel::check_v1_magic_and_version(prefix) {
-            Ok(()) => {}
-            Err(MpiProtocolKernelError::InvalidMagic) => return Err(Invalid("magic")),
-            Err(MpiProtocolKernelError::InvalidVersion) => return Err(Invalid("version")),
-            Err(_) => unreachable!("the v1 identity check reports only magic or version"),
-        }
-        match crate::schema_kernel::commit_state(mpi_protocol_kernel::read_v1_commit_word(prefix)) {
-            CommitStateKernel::Complete => Ok(()),
-            CommitStateKernel::Incomplete => Err(Incomplete),
-            CommitStateKernel::Invalid => Err(Invalid("commit marker")),
-        }
-    }
-
-    pub(crate) fn metadata_rank_is_bounded(&self) -> bool {
-        crate::schema_kernel::combined_rank_in_range(self.n, self.extra_rank)
-    }
-
-    pub(crate) fn expected_header_len(&self) -> Result<u64, V1HeaderDefect> {
-        match mpi_protocol_kernel::v1_expected_header_len(self.n, self.extra_rank, self.grid_rank) {
-            Ok(len) => Ok(len),
-            Err(MpiProtocolKernelError::InvalidHeaderDimensions) => {
-                Err(Invalid("header dimensions"))
+        for (ok, field) in [
+            (
+                self.global.len() == N && self.type_code == type_code && self.width == width,
+                "type or rank",
+            ),
+            (same_extents(&self.extra, extra), "extra shape"),
+            (same_extents(&self.global, global), "global shape"),
+        ] {
+            if !ok {
+                return Err(IoError::MetadataMismatch { field });
             }
-            Err(MpiProtocolKernelError::InvalidHeaderLength) => Err(Invalid("header length")),
-            Err(_) => unreachable!("the expected header length reports only its two overflows"),
         }
-    }
-
-    pub(crate) fn scalar_type(&self) -> Result<ScalarType, V1HeaderDefect> {
-        ScalarType::decode(self.type_code, self.width).ok_or_else(|| {
-            if crate::format::is_retired_scalar_code(self.type_code) {
-                UnsupportedScalar(self.type_code)
-            } else {
-                Invalid("type descriptor")
-            }
-        })
-    }
-
-    pub(crate) fn check_payload_offset(&self) -> Result<(), V1HeaderDefect> {
-        (self.payload_offset == self.header_len)
-            .then_some(())
-            .ok_or(Invalid("payload offset"))
-    }
-
-    pub(crate) fn check_reserved(prefix: &[u8; HEADER_PREFIX_BYTES]) -> Result<(), V1HeaderDefect> {
-        mpi_protocol_kernel::check_v1_reserved(prefix)
-            .then_some(())
-            .ok_or(Invalid("reserved field"))
-    }
-
-    pub(crate) fn read_arrays(&self, rest: &[u8]) -> Result<V1Arrays, V1HeaderDefect> {
-        let n = usize::try_from(self.n).map_err(|_| Invalid("rank"))?;
-        let extra_rank = usize::try_from(self.extra_rank).map_err(|_| Invalid("extra rank"))?;
-        let grid_rank = usize::try_from(self.grid_rank).map_err(|_| Invalid("grid rank"))?;
-        let mut offset = 0usize;
-        let mut read_values = |count: usize| -> Result<Vec<u64>, V1HeaderDefect> {
-            let bytes_count = count.checked_mul(8).ok_or(Invalid("header array"))?;
-            let end = offset
-                .checked_add(bytes_count)
-                .ok_or(Invalid("header array"))?;
-            let bytes = rest.get(offset..end).ok_or(Invalid("header array"))?;
-            let mut values = Vec::new();
-            values.try_reserve_exact(count).map_err(|_| Allocation {
-                requested: bytes_count,
+        let expected = crate::format_kernel::element_count_u64_two(&self.global, &self.extra)
+            .and_then(|e| e.checked_mul(width as u64))
+            .ok_or(IoError::SizeLimit {
+                what: "expected payload",
             })?;
-            for chunk in bytes.as_chunks::<8>().0 {
-                values.push(u64::from_le_bytes(*chunk));
-            }
-            offset = end;
-            Ok(values)
-        };
-        let global = read_values(n)?;
-        let extra = read_values(extra_rank)?;
-        let writer_grid = read_values(grid_rank)?;
-        let writer_permutation = read_values(n)?;
-        if offset != rest.len() {
-            return Err(Invalid("header array"));
-        }
-        Ok(V1Arrays {
-            global,
-            extra,
-            writer_grid,
-            writer_permutation,
-        })
+        (expected == self.payload_bytes)
+            .then_some(())
+            .ok_or(IoError::MetadataMismatch {
+                field: "payload size",
+            })
     }
-}
-
-/// Validation is shared with the reader, which runs it after its view
-/// comparison instead of inside the structural decode.
-pub(crate) struct V1Arrays {
-    pub(crate) global: Vec<u64>,
-    pub(crate) extra: Vec<u64>,
-    pub(crate) writer_grid: Vec<u64>,
-    pub(crate) writer_permutation: Vec<u64>,
 }
 
 fn check_writer_grid(writer_grid: &[u64], global_len: usize) -> Result<(), V1HeaderDefect> {
@@ -2112,14 +1954,11 @@ fn check_payload(
     width: u64,
     len: u64,
 ) -> Result<(), V1HeaderDefect> {
-    // The zero-first element rule: a zero extent anywhere makes the payload
-    // empty before any partial product can overflow.
     let elements =
         crate::format_kernel::element_count_u64_two(global, extra).ok_or(PayloadElements)?;
-    let bytes = elements
-        .checked_mul(width)
-        .ok_or(Invalid("payload bytes"))?;
-    (bytes == len).then_some(()).ok_or(Invalid("payload bytes"))
+    (elements.checked_mul(width) == Some(len))
+        .then_some(())
+        .ok_or(Invalid("payload bytes"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2163,18 +2002,13 @@ pub(crate) fn v1_header_len(
     prefix: &[u8; HEADER_PREFIX_BYTES],
     file_size: u64,
 ) -> Result<usize, V1HeaderDefect> {
-    // Identity dominates the declared length, as in the original catalog: a
-    // broken magic, version, or commit marker is `header`, not a bounds defect.
-    let fields = V1Fields::read(prefix);
-    V1Fields::check_identity(prefix).map_err(|_| Invalid("header"))?;
-    // The declared length is a structural bound on the file, so the catalog
-    // decides it before the full header read: a truncated header keeps the
-    // bounds defect even when its type is also invalid.
-    match mpi_protocol_kernel::v1_declared_header_len(fields.header_len, file_size) {
+    v1_check_identity(prefix).map_err(|_| Invalid("header"))?;
+    let header_len = mpi_protocol_kernel::read_v1_prefix_fields(prefix).header_len;
+    match mpi_protocol_kernel::v1_declared_header_len(header_len, file_size) {
         Ok(hl) => Ok(hl),
         Err(MpiProtocolKernelError::InvalidHeader) => Err(Invalid("header")),
         Err(MpiProtocolKernelError::InvalidHeaderLength) => Err(Invalid("header length")),
-        Err(_) => unreachable!("the declared header length reports only its two defects"),
+        Err(_) => unreachable!("declared header length reports only its two defects"),
     }
 }
 
@@ -2182,7 +2016,24 @@ pub(crate) fn decode_v1_catalog(
     bytes: &[u8],
     file_size: u64,
 ) -> Result<DatasetInfo, V1HeaderDefect> {
-    Header::decode_catalog(bytes, file_size)
+    let h = Header::decode_inner(bytes, Some(file_size))?;
+    h.validate_catalog_arrays()?;
+    let tail = &bytes[HEADER_PREFIX_BYTES + (h.global.len() + h.extra.len()) * 8..];
+    let mut provenance = Vec::new();
+    provenance
+        .try_reserve_exact(tail.len())
+        .map_err(|_| Allocation {
+            requested: tail.len(),
+        })?;
+    provenance.extend_from_slice(tail);
+    Ok(DatasetInfo {
+        name: None,
+        scalar_type: ScalarType::decode(h.type_code, h.width as u64)
+            .expect("validated type descriptor"),
+        global_shape: h.global,
+        extra_shape: h.extra,
+        provenance,
+    })
 }
 
 pub(crate) fn protocol_size_limit(err: MpiProtocolKernelError) -> IoError {
@@ -2191,6 +2042,8 @@ pub(crate) fn protocol_size_limit(err: MpiProtocolKernelError) -> IoError {
         MpiProtocolKernelError::RankLimit => "MPI datatype rank",
         MpiProtocolKernelError::GlobalElementLimit => "global element count",
         MpiProtocolKernelError::GlobalPayloadLimit => "global payload bytes",
+        MpiProtocolKernelError::InvalidHeaderDimensions => "header dimensions",
+        MpiProtocolKernelError::InvalidHeaderLength => "header bytes",
         MpiProtocolKernelError::RawGlobalPayload => "raw global payload",
         MpiProtocolKernelError::RawPayloadEnd => "raw payload end",
         MpiProtocolKernelError::RawOffset => "raw offset",
@@ -2321,8 +2174,9 @@ pub(crate) fn path_cstring(path: &Path) -> Result<CString, IoError> {
     CString::new(path_bytes(path)?).map_err(|_| IoError::InvalidPath)
 }
 
+#[cfg(feature = "parallel-hdf5")]
 pub(crate) fn try_u64_values(values: &[usize], what: &'static str) -> Result<Vec<u64>, IoError> {
-    let mut converted = try_vec_cap(values.len())?;
+    let mut converted = crate::format::try_vec_cap(values.len())?;
     for &value in values {
         converted.push(size_limit(u64::try_from(value).ok(), what)?);
     }
@@ -2346,6 +2200,7 @@ impl MpiCodeExt for i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MAX_PROTOCOL_RANK;
 
     fn is_local_limit_error<T>(result: Result<T, IoError>) -> bool {
         matches!(
