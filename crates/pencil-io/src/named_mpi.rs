@@ -319,7 +319,7 @@ struct RecordFields<'a> {
 /// `elements * width`.
 fn accept_record(fields: RecordFields<'_>) -> Option<usize> {
     let check = check_record(fields)?;
-    (check.scalar == NamedRecordScalar::Supported).then_some(check.payload_bytes)
+    matches!(check.scalar, NamedRecordScalar::Supported).then_some(check.payload_bytes)
 }
 
 /// Checks a structurally valid record and whether this version reads its
@@ -460,7 +460,7 @@ fn scan_root(
         }
         // A committed, otherwise valid record whose scalar this version no
         // longer reads is a named failure, not a broken tail.
-        if scalar == NamedRecordScalar::Retired {
+        if matches!(scalar, NamedRecordScalar::Retired) {
             return Err(STATUS_UNSUPPORTED_SCALAR | typ);
         }
         let mut extra = Vec::new();

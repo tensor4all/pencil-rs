@@ -253,7 +253,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             |values, visit| {
                 for_each_boundary_endpoint_ref(
                     values,
-                    layout,
+                    layout.as_ref(),
                     local_len,
                     0,
                     stride,

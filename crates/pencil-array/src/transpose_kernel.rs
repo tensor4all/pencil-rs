@@ -1,17 +1,4 @@
-//! Pure, dependency-free transpose kernels for `pencil-array`: axis and
-//! permutation validation, decomposition completion, peer-region arithmetic,
-//! MPI count checks, the region walk and its odometer, and the local transpose
-//! offsets.
-//!
-//! This module is intentionally standalone (no external crates, no `#[cfg]`
-//! divergence) so Charon and Aeneas can extract it directly into
-//! `spec/lean/PencilSpec/Impl/TransposeKernel.lean`. The column-major offset
-//! and zero-first product duplicate `layout_kernel.rs` on purpose: each kernel
-//! file is extracted and refined on its own.
-//!
-//! Pinned Aeneas allows one loop per function and rejects a loop's early
-//! returns when an earlier check shares its function, so every loop is its own
-//! helper.
+//! Standalone transpose and region-walk kernels (`PencilSpec.Impl.TransposeKernel`).
 
 /// A half-open `start..end` range on one axis.
 #[derive(Clone, Copy)]
@@ -21,7 +8,6 @@ pub struct AxisRange {
 }
 
 /// The scalar part of a region walk; strides and extents go to output slices.
-#[derive(Clone, Copy)]
 pub struct RegionWalkSummary {
     pub start: usize,
     pub outer_len: usize,
@@ -30,33 +16,24 @@ pub struct RegionWalkSummary {
     pub max_offset: usize,
 }
 
-/// Summary of an axis-fused local transpose plan; fused extents and strides
-/// go to the caller's output slices.
-#[derive(Clone, Copy)]
+/// Summary of an axis-fused local transpose plan; fused extents and strides go to the caller's
+/// output slices.
 pub struct FusedPlanSummary {
     pub rank: usize,
     pub src_unit_axis: Option<usize>,
 }
 
-/// Failure modes shared by every transpose kernel.
-#[derive(Clone, Copy)]
 pub enum TransposeKernelError {
-    /// An axis index is not below the dimension count.
     OutOfBounds { axis: usize },
-    /// An axis index appears twice.
     Duplicate { axis: usize },
-    /// The topology rank is zero or exceeds the spatial rank.
     InvalidDecompositionRank,
-    /// An MPI count, displacement or scaled length does not fit.
     CountOverflow,
-    /// Region, offset or walk arithmetic failed its checks.
     PreparationFailed,
-    /// Slices that must have equal lengths differ.
     LengthMismatch,
 }
 
-/// Checks that `axes` are distinct and below `dimensions`, using `seen` as
-/// scratch. Reports the first offending axis in scan order.
+/// Checks that `axes` are distinct and below `dimensions`, using `seen` as scratch. Reports the
+/// first offending axis in scan order.
 pub fn validate_axes(
     dimensions: usize,
     axes: &[usize],
@@ -130,8 +107,8 @@ pub fn validate_decomposition_rank(
     Ok(())
 }
 
-/// Fills `out` with `default`, then writes `out[axes[i]] = values[i]`. Every
-/// check runs before `out` is touched.
+/// Fills `out` with `default`, then writes `out[axes[i]] = values[i]`. Every check runs before
+/// `out` is touched.
 pub fn complete_axes(
     axes: &[usize],
     values: &[usize],
@@ -178,8 +155,7 @@ fn scatter(axes: &[usize], values: &[usize], out: &mut [usize]) {
     }
 }
 
-/// The single index where the decompositions differ, or `None` when none or
-/// several do.
+/// The single index where the decompositions differ, or `None` when none or several do.
 pub fn single_changed_axis(
     source_decomp: &[usize],
     dest_decomp: &[usize],
@@ -232,8 +208,8 @@ fn write_intersections(left: &[AxisRange], right: &[AxisRange], out: &mut [AxisR
     }
 }
 
-/// Number of coordinates in `region`. An inverted range fails even after a
-/// zero-length axis; a zero-length axis then wins over product overflow.
+/// Number of coordinates in `region`. An inverted range fails even after a zero-length axis; a
+/// zero-length axis then wins over product overflow.
 pub fn region_spatial_len(region: &[AxisRange]) -> Result<usize, TransposeKernelError> {
     match region_has_zero(region) {
         Ok(true) => return Ok(0),
@@ -309,8 +285,8 @@ pub fn peer_scaled(
     ))
 }
 
-/// Checks that `count` (and the displacement, when MPI receives it) fits the
-/// MPI count type whose maximum is `count_max`, and that their sum fits `usize`.
+/// Checks that `count` (and the displacement, when MPI receives it) fits the MPI count type
+/// whose maximum is `count_max`, and that their sum fits `usize`.
 pub fn checked_mpi_count(
     count: usize,
     displacement: usize,
@@ -329,8 +305,8 @@ pub fn checked_mpi_count(
     }
 }
 
-/// `checked_mpi_count`, plus the partition `displacement..displacement + count`
-/// must end inside `total`.
+/// `checked_mpi_count`, plus the partition `displacement..displacement + count` must end inside
+/// `total`.
 pub fn checked_partition_count(
     count: usize,
     displacement: usize,
@@ -349,8 +325,8 @@ pub fn checked_partition_count(
     Ok(checked)
 }
 
-/// Word count of a plan descriptor: six header words, four per topology axis
-/// and four per spatial axis.
+/// Word count of a plan descriptor: six header words, four per topology axis and four per
+/// spatial axis.
 pub fn plan_descriptor_len(n: usize, m: usize) -> Result<usize, TransposeKernelError> {
     let topology_words = match m.checked_mul(4) {
         Some(value) => value,
@@ -370,9 +346,8 @@ pub fn plan_descriptor_len(n: usize, m: usize) -> Result<usize, TransposeKernelE
     }
 }
 
-/// Bounds a region's storage offsets with metadata only: the last corner of a
-/// nonempty in-box region must lie inside the local block and the last extra
-/// block inside `storage_len`.
+/// Bounds a region's storage offsets with metadata only: the last corner of a nonempty in-box
+/// region must lie inside the local block and the last extra block inside `storage_len`.
 pub fn validate_region_offsets(
     local_ranges: &[AxisRange],
     local_shape_memory: &[usize],
@@ -475,8 +450,8 @@ fn last_corner_offset(
     Ok(offset)
 }
 
-/// Builds the walk of a nonempty in-box `region`: per-axis strides and
-/// extents into the output slices, and the scalar summary.
+/// Builds the walk of a nonempty in-box `region`: per-axis strides and extents into the output
+/// slices, and the scalar summary.
 pub fn build_region_walk(
     local_ranges: &[AxisRange],
     shape_memory: &[usize],
@@ -613,10 +588,10 @@ fn walk_summary(
     })
 }
 
-/// Advances the odometer over axes `1..` and returns the next run's storage
-/// offset. A wrapping axis first gives back `counter * stride` and only then
-/// carries, so a length-1 axis whose stride exceeds the remaining range cannot
-/// overflow. Every outer axis wrapping returns `offset` unchanged.
+/// Advances the odometer over axes `1..` and returns the next run's storage offset. A wrapping
+/// axis first gives back `counter * stride` and only then carries, so a length-1 axis whose
+/// stride exceeds the remaining range cannot overflow. Every outer axis wrapping returns
+/// `offset` unchanged.
 #[inline]
 pub fn advance_region_outer(
     extent: &[usize],
@@ -683,10 +658,9 @@ fn carry_outer(
     Ok(offset)
 }
 
-/// Source and destination storage offsets of local transpose element
-/// `linear`: decode `linear % local_len` over `logical_shape` (axis 0 fastest)
-/// into `scratch_logical`, then take each layout's permuted column-major
-/// offset inside extra block `linear / local_len`.
+/// Source and destination storage offsets of local transpose element `linear`: decode `linear %
+/// local_len` over `logical_shape` (axis 0 fastest) into `scratch_logical`, then take each
+/// layout's permuted column-major offset inside extra block `linear / local_len`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn local_transpose_offsets(
@@ -796,12 +770,10 @@ fn permuted_offset(
     Ok(offset)
 }
 
-/// Computes the axis-fused local transpose plan from validated layout shapes
-/// and permutations.
-///
-/// Writes `rank` fused entries into `extents[..rank]`, `src_strides[..rank]`,
-/// and `dst_strides[..rank]`. Skips extent-1 axes and merges adjacent axes
-/// whose source and destination strides both match `prev_stride * prev_extent`.
+/// Computes the axis-fused local transpose plan from validated layout shapes and permutations.
+/// Writes `rank` fused entries into `extents[..rank]`, `src_strides[..rank]`, and
+/// `dst_strides[..rank]`. Skips extent-1 axes and merges adjacent axes whose source and
+/// destination strides both match `prev_stride * prev_extent`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_fused_transpose_plan(
     local_len: usize,

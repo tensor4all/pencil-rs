@@ -1,7 +1,4 @@
-//! The supported scalar code/width table for `pencil-io`.
-//!
-//! Standalone (no external crates, no `#[cfg]`) so Charon and Aeneas extract
-//! it into `spec/lean/PencilSpec/Impl/ScalarCodeKernel.lean`.
+//! Standalone on-disk scalar code/width table (`PencilSpec.Impl.ScalarCodeKernel`).
 
 /// The canonical width of a supported on-disk scalar `code`, or `None`.
 pub const fn scalar_width(code: u64) -> Option<usize> {

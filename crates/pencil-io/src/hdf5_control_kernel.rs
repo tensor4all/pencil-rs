@@ -1,21 +1,16 @@
-//! The parallel HDF5 chunk and filter control checks, their agreed control
-//! words, and the session path rules of `pencil-io`.
-//!
-//! Standalone (no external crates, no `#[cfg]`) so Charon and Aeneas extract
-//! it into `spec/lean/PencilSpec/Impl/Hdf5ControlKernel.lean`.
+//! Standalone parallel HDF5 chunk/filter and session path kernels (`PencilSpec.Impl.Hdf5ControlKernel`).
 
 pub const HDF5_MAX_RANK: usize = 32;
 pub const MAX_HDF5_DEPTH: usize = 32;
 pub const MAX_HDF5_PATH: usize = 4096;
 pub const MAX_HDF5_COMPONENT: usize = 255;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Hdf5ControlKernelError {
     OutputTooSmall,
 }
 
-/// Every chunk extent fits `1..=u32::MAX` and one chunk of `width`-byte
-/// elements stays below 4 GiB.
+/// Every chunk extent fits `1..=u32::MAX` and one chunk of `width`-byte elements stays below 4
+/// GiB.
 fn chunks_valid(chunks: &[usize], width: usize) -> bool {
     let mut bytes = width as u64;
     let mut axis = 0;
@@ -100,8 +95,8 @@ pub fn validate_hdf5_controls(
     !(filtered && !collective && has_chunks)
 }
 
-/// Writes `[2, shuffle, deflate + 1 or 0, chunks.len(), chunks...]` and returns
-/// its length. Leaves `out` unchanged on `OutputTooSmall`.
+/// Writes `[2, shuffle, deflate + 1 or 0, chunks.len(), chunks...]` and returns its length.
+/// Leaves `out` unchanged on `OutputTooSmall`.
 pub fn encode_hdf5_control_words(
     chunks: &[usize],
     shuffle: bool,
@@ -132,9 +127,8 @@ pub fn encode_hdf5_control_words(
     Ok(len)
 }
 
-/// A non-empty path of at most `MAX_HDF5_PATH` bytes without NUL, split at
-/// `/` into at most `MAX_HDF5_DEPTH` components of `1..=MAX_HDF5_COMPONENT`
-/// bytes, none of them `.` or `..`.
+/// A non-empty path of at most `MAX_HDF5_PATH` bytes without NUL, split at `/` into at most
+/// `MAX_HDF5_DEPTH` components of `1..=MAX_HDF5_COMPONENT` bytes, none of them `.` or `..`.
 pub fn valid_hdf5_path_bytes(path: &[u8]) -> bool {
     !path.is_empty()
         && path.len() <= MAX_HDF5_PATH

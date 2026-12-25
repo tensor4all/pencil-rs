@@ -1,21 +1,14 @@
-//! Shape-product, axis-permutation and retired-scalar predicates shared by the
-//! MPI and HDF5 readers and writers of `pencil-io`.
-//!
-//! Standalone (no external crates, no `#[cfg]`) so Charon and Aeneas extract
-//! it into `spec/lean/PencilSpec/Impl/FormatKernel.lean`.
+//! Standalone shape-product, permutation, and retired-scalar kernels (`PencilSpec.Impl.FormatKernel`).
 
 /// MPI counts and HDF5 dimensions use this conservative protocol rank limit.
 pub const MAX_PROTOCOL_RANK: usize = 1024;
 
-/// Failure mode of [`element_count`].
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FormatKernelError {
-    /// A nonzero product overflowed `usize`.
     SizeOverflow,
 }
 
-/// The zero-first `usize` element count: zero when any extent is zero, so an
-/// empty payload is accepted even when an earlier partial product overflows.
+/// The zero-first `usize` element count: zero when any extent is zero, so an empty payload is
+/// accepted even when an earlier partial product overflows.
 pub fn element_count(dims: &[usize]) -> Result<usize, FormatKernelError> {
     if contains_zero(dims) {
         return Ok(0);

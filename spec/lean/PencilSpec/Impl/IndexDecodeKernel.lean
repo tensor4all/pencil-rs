@@ -19,73 +19,15 @@ set_option maxRecDepth 2048
 namespace PencilSpec.Impl.IndexDecodeKernel
 
 /-- [index_decode_kernel::IndexDecodeKernelError]
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 8:0-13:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 3:0-6:1
     Visibility: public -/
 @[discriminant isize]
 inductive IndexDecodeKernelError where
 | LengthMismatch : IndexDecodeKernelError
 | ZeroExtent : IndexDecodeKernelError
 
-/-- [index_decode_kernel::{impl core::clone::Clone for index_decode_kernel::IndexDecodeKernelError}::clone]:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 7:9-7:14
-    Visibility: public -/
-def IndexDecodeKernelError.Insts.CoreCloneClone.clone
-  (self : IndexDecodeKernelError) : Result IndexDecodeKernelError := do
-  ok self
-
-/-- Trait implementation: [index_decode_kernel::{impl core::clone::Clone for index_decode_kernel::IndexDecodeKernelError}]
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 7:9-7:14 -/
-@[reducible]
-def IndexDecodeKernelError.Insts.CoreCloneClone : core.clone.Clone
-  IndexDecodeKernelError := {
-  clone := IndexDecodeKernelError.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [index_decode_kernel::{impl core::marker::Copy for index_decode_kernel::IndexDecodeKernelError}]
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 7:16-7:20 -/
-@[reducible]
-def IndexDecodeKernelError.Insts.CoreMarkerCopy : core.marker.Copy
-  IndexDecodeKernelError := {
-  cloneInst := IndexDecodeKernelError.Insts.CoreCloneClone
-}
-
-/-- [index_decode_kernel::{impl core::cmp::PartialEq<index_decode_kernel::IndexDecodeKernelError> for index_decode_kernel::IndexDecodeKernelError}::eq]:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 7:22-7:31
-    Visibility: public -/
-def IndexDecodeKernelError.Insts.CoreCmpPartialEqIndexDecodeKernelError.eq
-  (self : IndexDecodeKernelError) (other : IndexDecodeKernelError) :
-  Result Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- Trait implementation: [index_decode_kernel::{impl core::cmp::PartialEq<index_decode_kernel::IndexDecodeKernelError> for index_decode_kernel::IndexDecodeKernelError}]
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 7:22-7:31 -/
-@[reducible]
-def IndexDecodeKernelError.Insts.CoreCmpPartialEqIndexDecodeKernelError :
-  core.cmp.PartialEq IndexDecodeKernelError IndexDecodeKernelError := {
-  eq := IndexDecodeKernelError.Insts.CoreCmpPartialEqIndexDecodeKernelError.eq
-}
-
-/-- Trait implementation: [index_decode_kernel::{impl core::marker::StructuralPartialEq for index_decode_kernel::IndexDecodeKernelError}]
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 7:22-7:31 -/
-@[reducible]
-def IndexDecodeKernelError.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq IndexDecodeKernelError := {
-}
-
-/-- Trait implementation: [index_decode_kernel::{impl core::cmp::Eq for index_decode_kernel::IndexDecodeKernelError}]
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 7:33-7:35 -/
-@[reducible]
-def IndexDecodeKernelError.Insts.CoreCmpEq : core.cmp.Eq IndexDecodeKernelError
-  := {
-  partialEqInst :=
-    IndexDecodeKernelError.Insts.CoreCmpPartialEqIndexDecodeKernelError
-}
-
 /-- [index_decode_kernel::set_indices_column_major]: loop body 1:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 36:4-40:5
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 27:4-31:5
     Visibility: public -/
 @[rust_loop_body]
 def set_indices_column_major_loop0_loop0.body
@@ -106,7 +48,7 @@ def set_indices_column_major_loop0_loop0.body
   else ok (done indices)
 
 /-- [index_decode_kernel::set_indices_column_major]: loop 1:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 36:4-40:5
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 27:4-31:5
     Visibility: public -/
 @[rust_loop]
 def set_indices_column_major_loop0_loop0
@@ -120,7 +62,7 @@ def set_indices_column_major_loop0_loop0
     (indices, remaining, axis)
 
 /-- [index_decode_kernel::set_indices_column_major]: loop body 0:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 28:4-42:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 19:4-33:1
     Visibility: public -/
 @[rust_loop_body]
 def set_indices_column_major_loop0.body
@@ -145,7 +87,7 @@ def set_indices_column_major_loop0.body
     ok (done (core.result.Result.Ok (), indices1))
 
 /-- [index_decode_kernel::set_indices_column_major]: loop 0:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 28:4-42:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 19:4-33:1
     Visibility: public -/
 @[rust_loop]
 def set_indices_column_major_loop0
@@ -159,7 +101,7 @@ def set_indices_column_major_loop0
     axis
 
 /-- [index_decode_kernel::set_indices_column_major]:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 19:0-42:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 10:0-33:1
     Visibility: public -/
 def set_indices_column_major
   (flat : Std.Usize) (dims : Slice Std.Usize) (indices : Slice Std.Usize) :

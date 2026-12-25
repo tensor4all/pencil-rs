@@ -43,7 +43,7 @@ fn endpoint_visit_matches_full_scan_for_owners_and_edge_shapes() {
         .unwrap();
         for_each_boundary_endpoint_ref(
             &original,
-            layout,
+            layout.as_ref(),
             local_len,
             global_start,
             stride,

@@ -19,35 +19,35 @@ set_option maxRecDepth 2048
 namespace PencilSpec.Impl.TransposeKernel
 
 /-- [transpose_kernel::AxisRange]
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 18:0-21:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 5:0-8:1
     Visibility: public -/
 structure AxisRange where
   start : Std.Usize
   «end» : Std.Usize
 
 /-- [transpose_kernel::{impl core::clone::Clone for transpose_kernel::AxisRange}::clone]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 17:9-17:14
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 4:9-4:14
     Visibility: public -/
 def AxisRange.Insts.CoreCloneClone.clone
   (self : AxisRange) : Result AxisRange := do
   ok self
 
 /-- Trait implementation: [transpose_kernel::{impl core::clone::Clone for transpose_kernel::AxisRange}]
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 17:9-17:14 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 4:9-4:14 -/
 @[reducible]
 def AxisRange.Insts.CoreCloneClone : core.clone.Clone AxisRange := {
   clone := AxisRange.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [transpose_kernel::{impl core::marker::Copy for transpose_kernel::AxisRange}]
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 17:16-17:20 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 4:16-4:20 -/
 @[reducible]
 def AxisRange.Insts.CoreMarkerCopy : core.marker.Copy AxisRange := {
   cloneInst := AxisRange.Insts.CoreCloneClone
 }
 
 /-- [transpose_kernel::RegionWalkSummary]
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 25:0-31:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 11:0-17:1
     Visibility: public -/
 structure RegionWalkSummary where
   start : Std.Usize
@@ -56,61 +56,15 @@ structure RegionWalkSummary where
   run_stride : Std.Usize
   max_offset : Std.Usize
 
-/-- [transpose_kernel::{impl core::clone::Clone for transpose_kernel::RegionWalkSummary}::clone]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 24:9-24:14
-    Visibility: public -/
-def RegionWalkSummary.Insts.CoreCloneClone.clone
-  (self : RegionWalkSummary) : Result RegionWalkSummary := do
-  ok self
-
-/-- Trait implementation: [transpose_kernel::{impl core::clone::Clone for transpose_kernel::RegionWalkSummary}]
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 24:9-24:14 -/
-@[reducible]
-def RegionWalkSummary.Insts.CoreCloneClone : core.clone.Clone RegionWalkSummary
-  := {
-  clone := RegionWalkSummary.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [transpose_kernel::{impl core::marker::Copy for transpose_kernel::RegionWalkSummary}]
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 24:16-24:20 -/
-@[reducible]
-def RegionWalkSummary.Insts.CoreMarkerCopy : core.marker.Copy RegionWalkSummary
-  := {
-  cloneInst := RegionWalkSummary.Insts.CoreCloneClone
-}
-
 /-- [transpose_kernel::FusedPlanSummary]
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 36:0-39:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 21:0-24:1
     Visibility: public -/
 structure FusedPlanSummary where
   rank : Std.Usize
   src_unit_axis : Option Std.Usize
 
-/-- [transpose_kernel::{impl core::clone::Clone for transpose_kernel::FusedPlanSummary}::clone]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 35:9-35:14
-    Visibility: public -/
-def FusedPlanSummary.Insts.CoreCloneClone.clone
-  (self : FusedPlanSummary) : Result FusedPlanSummary := do
-  ok self
-
-/-- Trait implementation: [transpose_kernel::{impl core::clone::Clone for transpose_kernel::FusedPlanSummary}]
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 35:9-35:14 -/
-@[reducible]
-def FusedPlanSummary.Insts.CoreCloneClone : core.clone.Clone FusedPlanSummary
-  := {
-  clone := FusedPlanSummary.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [transpose_kernel::{impl core::marker::Copy for transpose_kernel::FusedPlanSummary}]
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 35:16-35:20 -/
-@[reducible]
-def FusedPlanSummary.Insts.CoreMarkerCopy : core.marker.Copy FusedPlanSummary
-  := {
-  cloneInst := FusedPlanSummary.Insts.CoreCloneClone
-}
-
 /-- [transpose_kernel::TransposeKernelError]
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 43:0-56:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 26:0-33:1
     Visibility: public -/
 @[discriminant isize]
 inductive TransposeKernelError where
@@ -121,31 +75,8 @@ inductive TransposeKernelError where
 | PreparationFailed : TransposeKernelError
 | LengthMismatch : TransposeKernelError
 
-/-- [transpose_kernel::{impl core::clone::Clone for transpose_kernel::TransposeKernelError}::clone]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 42:9-42:14
-    Visibility: public -/
-def TransposeKernelError.Insts.CoreCloneClone.clone
-  (self : TransposeKernelError) : Result TransposeKernelError := do
-  ok self
-
-/-- Trait implementation: [transpose_kernel::{impl core::clone::Clone for transpose_kernel::TransposeKernelError}]
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 42:9-42:14 -/
-@[reducible]
-def TransposeKernelError.Insts.CoreCloneClone : core.clone.Clone
-  TransposeKernelError := {
-  clone := TransposeKernelError.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [transpose_kernel::{impl core::marker::Copy for transpose_kernel::TransposeKernelError}]
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 42:16-42:20 -/
-@[reducible]
-def TransposeKernelError.Insts.CoreMarkerCopy : core.marker.Copy
-  TransposeKernelError := {
-  cloneInst := TransposeKernelError.Insts.CoreCloneClone
-}
-
 /-- [transpose_kernel::mark_axes]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-94:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-71:1 -/
 @[rust_loop_body]
 def mark_axes_loop.body
   (axes : Slice Std.Usize) (seen : Slice Bool) (i : Std.Usize) :
@@ -174,7 +105,7 @@ def mark_axes_loop.body
   else ok (done (core.result.Result.Ok (), seen))
 
 /-- [transpose_kernel::mark_axes]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-94:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-71:1 -/
 @[rust_loop]
 def mark_axes_loop
   (axes : Slice Std.Usize) (seen : Slice Bool) (i : Std.Usize) :
@@ -185,7 +116,7 @@ def mark_axes_loop
     (seen, i)
 
 /-- [transpose_kernel::mark_axes]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 80:0-94:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 57:0-71:1 -/
 @[reducible]
 def mark_axes
   (axes : Slice Std.Usize) (seen : Slice Bool) :
@@ -194,7 +125,7 @@ def mark_axes
   mark_axes_loop axes seen 0#usize
 
 /-- [transpose_kernel::clear_flags]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 74:4-77:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 51:4-54:5 -/
 @[rust_loop_body]
 def clear_flags_loop.body
   (seen : Slice Bool) (i : Std.Usize) :
@@ -209,7 +140,7 @@ def clear_flags_loop.body
   else ok (done seen)
 
 /-- [transpose_kernel::clear_flags]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 74:4-77:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 51:4-54:5 -/
 @[rust_loop]
 def clear_flags_loop
   (seen : Slice Bool) (i : Std.Usize) : Result (Slice Bool) := do
@@ -218,13 +149,13 @@ def clear_flags_loop
     (seen, i)
 
 /-- [transpose_kernel::clear_flags]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 72:0-78:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 49:0-55:1 -/
 @[reducible]
 def clear_flags (seen : Slice Bool) : Result (Slice Bool) := do
   clear_flags_loop seen 0#usize
 
 /-- [transpose_kernel::validate_axes]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 60:0-70:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 37:0-47:1
     Visibility: public -/
 def validate_axes
   (dimensions : Std.Usize) (axes : Slice Std.Usize) (seen : Slice Bool) :
@@ -237,7 +168,7 @@ def validate_axes
        mark_axes axes seen1
 
 /-- [transpose_kernel::write_inverse]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 113:4-119:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 90:4-96:5 -/
 @[rust_loop_body]
 def write_inverse_loop.body
   (axes : Slice Std.Usize) (inverse : Slice Std.Usize) (pos : Std.Usize) :
@@ -257,7 +188,7 @@ def write_inverse_loop.body
   else ok (done inverse)
 
 /-- [transpose_kernel::write_inverse]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 113:4-119:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 90:4-96:5 -/
 @[rust_loop]
 def write_inverse_loop
   (axes : Slice Std.Usize) (inverse : Slice Std.Usize) (pos : Std.Usize) :
@@ -268,7 +199,7 @@ def write_inverse_loop
     (inverse, pos)
 
 /-- [transpose_kernel::write_inverse]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 111:0-120:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 88:0-97:1 -/
 @[reducible]
 def write_inverse
   (axes : Slice Std.Usize) (inverse : Slice Std.Usize) :
@@ -277,7 +208,7 @@ def write_inverse
   write_inverse_loop axes inverse 0#usize
 
 /-- [transpose_kernel::invert_permutation]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 98:0-109:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 75:0-86:1
     Visibility: public -/
 def invert_permutation
   (axes : Slice Std.Usize) (seen : Slice Bool) (inverse : Slice Std.Usize) :
@@ -312,7 +243,7 @@ def invert_permutation
         ok (r1, seen1, inverse)
 
 /-- [transpose_kernel::validate_decomposition_rank]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 123:0-131:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 100:0-108:1
     Visibility: public -/
 def validate_decomposition_rank
   (spatial_dimensions : Std.Usize) (topology_dimensions : Std.Usize) :
@@ -328,7 +259,7 @@ def validate_decomposition_rank
     else ok (core.result.Result.Ok ())
 
 /-- [transpose_kernel::scatter]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-178:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-155:5 -/
 @[rust_loop_body]
 def scatter_loop.body
   (axes : Slice Std.Usize) (values : Slice Std.Usize) (out : Slice Std.Usize)
@@ -355,7 +286,7 @@ def scatter_loop.body
   else ok (done out)
 
 /-- [transpose_kernel::scatter]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-178:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-155:5 -/
 @[rust_loop]
 def scatter_loop
   (axes : Slice Std.Usize) (values : Slice Std.Usize) (out : Slice Std.Usize)
@@ -367,7 +298,7 @@ def scatter_loop
     (out, i)
 
 /-- [transpose_kernel::scatter]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 170:0-179:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 147:0-156:1 -/
 @[reducible]
 def scatter
   (axes : Slice Std.Usize) (values : Slice Std.Usize) (out : Slice Std.Usize) :
@@ -376,7 +307,7 @@ def scatter
   scatter_loop axes values out 0#usize
 
 /-- [transpose_kernel::fill]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 164:4-167:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 141:4-144:5 -/
 @[rust_loop_body]
 def fill_loop.body
   (value : Std.Usize) (out : Slice Std.Usize) (i : Std.Usize) :
@@ -391,7 +322,7 @@ def fill_loop.body
   else ok (done out)
 
 /-- [transpose_kernel::fill]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 164:4-167:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 141:4-144:5 -/
 @[rust_loop]
 def fill_loop
   (out : Slice Std.Usize) (value : Std.Usize) (i : Std.Usize) :
@@ -402,14 +333,14 @@ def fill_loop
     (out, i)
 
 /-- [transpose_kernel::fill]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 162:0-168:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 139:0-145:1 -/
 @[reducible]
 def fill
   (out : Slice Std.Usize) (value : Std.Usize) : Result (Slice Std.Usize) := do
   fill_loop out value 0#usize
 
 /-- [transpose_kernel::axes_below]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 152:4-160:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 129:4-137:1 -/
 @[rust_loop_body]
 def axes_below_loop.body
   (axes : Slice Std.Usize) (bound : Std.Usize) (i : Std.Usize) :
@@ -428,7 +359,7 @@ def axes_below_loop.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [transpose_kernel::axes_below]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 152:4-160:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 129:4-137:1 -/
 @[rust_loop]
 def axes_below_loop
   (axes : Slice Std.Usize) (bound : Std.Usize) (i : Std.Usize) :
@@ -439,7 +370,7 @@ def axes_below_loop
     i
 
 /-- [transpose_kernel::axes_below]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 150:0-160:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 127:0-137:1 -/
 @[reducible]
 def axes_below
   (axes : Slice Std.Usize) (bound : Std.Usize) :
@@ -448,7 +379,7 @@ def axes_below
   axes_below_loop axes bound 0#usize
 
 /-- [transpose_kernel::complete_axes]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 135:0-148:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 112:0-125:1
     Visibility: public -/
 def complete_axes
   (axes : Slice Std.Usize) (values : Slice Std.Usize) (default : Std.Usize)
@@ -475,7 +406,7 @@ def complete_axes
       ok (r1, out)
 
 /-- [transpose_kernel::find_single_change]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 196:4-206:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 172:4-182:1 -/
 @[rust_loop_body]
 def find_single_change_loop.body
   (source : Slice Std.Usize) (dest : Slice Std.Usize)
@@ -499,7 +430,7 @@ def find_single_change_loop.body
   else ok (done changed)
 
 /-- [transpose_kernel::find_single_change]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 196:4-206:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 172:4-182:1 -/
 @[rust_loop]
 def find_single_change_loop
   (source : Slice Std.Usize) (dest : Slice Std.Usize)
@@ -512,7 +443,7 @@ def find_single_change_loop
     (changed, axis)
 
 /-- [transpose_kernel::find_single_change]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 193:0-206:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 169:0-182:1 -/
 @[reducible]
 def find_single_change
   (source : Slice Std.Usize) (dest : Slice Std.Usize) :
@@ -521,7 +452,7 @@ def find_single_change
   find_single_change_loop source dest none 0#usize
 
 /-- [transpose_kernel::single_changed_axis]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 183:0-191:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 159:0-167:1
     Visibility: public -/
 def single_changed_axis
   (source_decomp : Slice Std.Usize) (dest_decomp : Slice Std.Usize) :
@@ -536,7 +467,7 @@ def single_changed_axis
     ok (core.result.Result.Ok o)
 
 /-- [transpose_kernel::write_intersections]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 223:4-232:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 199:4-208:5 -/
 @[rust_loop_body]
 def write_intersections_loop.body
   (left : Slice AxisRange) (right : Slice AxisRange) (out : Slice AxisRange)
@@ -559,7 +490,7 @@ def write_intersections_loop.body
   else ok (done out)
 
 /-- [transpose_kernel::write_intersections]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 223:4-232:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 199:4-208:5 -/
 @[rust_loop]
 def write_intersections_loop
   (left : Slice AxisRange) (right : Slice AxisRange) (out : Slice AxisRange)
@@ -571,7 +502,7 @@ def write_intersections_loop
     (out, axis)
 
 /-- [transpose_kernel::write_intersections]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 221:0-233:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 197:0-209:1 -/
 @[reducible]
 def write_intersections
   (left : Slice AxisRange) (right : Slice AxisRange) (out : Slice AxisRange) :
@@ -580,7 +511,7 @@ def write_intersections
   write_intersections_loop left right out 0#usize
 
 /-- [transpose_kernel::intersect_ranges]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 209:0-219:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 185:0-195:1
     Visibility: public -/
 def intersect_ranges
   (left : Slice AxisRange) (right : Slice AxisRange) (out : Slice AxisRange) :
@@ -600,7 +531,7 @@ def intersect_ranges
       ok (core.result.Result.Ok (), out1)
 
 /-- [transpose_kernel::region_product]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-278:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-254:1 -/
 @[rust_loop_body]
 def region_product_loop.body
   (region : Slice AxisRange) (product : Std.Usize) (axis : Std.Usize) :
@@ -626,7 +557,7 @@ def region_product_loop.body
   else ok (done (core.result.Result.Ok product))
 
 /-- [transpose_kernel::region_product]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-278:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-254:1 -/
 @[rust_loop]
 def region_product_loop
   (region : Slice AxisRange) (product : Std.Usize) (axis : Std.Usize) :
@@ -637,7 +568,7 @@ def region_product_loop
     (product, axis)
 
 /-- [transpose_kernel::region_product]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 262:0-278:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 238:0-254:1 -/
 @[reducible]
 def region_product
   (region : Slice AxisRange) :
@@ -646,7 +577,7 @@ def region_product
   region_product_loop region 1#usize 0#usize
 
 /-- [transpose_kernel::region_has_zero]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 249:4-260:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 225:4-236:1 -/
 @[rust_loop_body]
 def region_has_zero_loop.body
   (region : Slice AxisRange) (has_zero : Bool) (axis : Std.Usize) :
@@ -670,7 +601,7 @@ def region_has_zero_loop.body
   else ok (done (core.result.Result.Ok has_zero))
 
 /-- [transpose_kernel::region_has_zero]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 249:4-260:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 225:4-236:1 -/
 @[rust_loop]
 def region_has_zero_loop
   (region : Slice AxisRange) (has_zero : Bool) (axis : Std.Usize) :
@@ -682,7 +613,7 @@ def region_has_zero_loop
     (has_zero, axis)
 
 /-- [transpose_kernel::region_has_zero]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 246:0-260:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 222:0-236:1 -/
 @[reducible]
 def region_has_zero
   (region : Slice AxisRange) :
@@ -691,7 +622,7 @@ def region_has_zero
   region_has_zero_loop region false 0#usize
 
 /-- [transpose_kernel::region_spatial_len]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 237:0-244:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 213:0-220:1
     Visibility: public -/
 def region_spatial_len
   (region : Slice AxisRange) :
@@ -706,7 +637,7 @@ def region_spatial_len
   | core.result.Result.Err err => ok (core.result.Result.Err err)
 
 /-- [transpose_kernel::peer_scaled]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 281:0-310:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 257:0-286:1
     Visibility: public -/
 def peer_scaled
   (send_spatial_len : Std.Usize) (receive_spatial_len : Std.Usize)
@@ -735,7 +666,7 @@ def peer_scaled
           ok (core.result.Result.Ok (value, value1, value2, value3))
 
 /-- [transpose_kernel::checked_mpi_count]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 314:0-330:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 290:0-306:1
     Visibility: public -/
 def checked_mpi_count
   (count : Std.Usize) (displacement : Std.Usize) (check_displacement : Bool)
@@ -762,7 +693,7 @@ def checked_mpi_count
       | some _ => ok (core.result.Result.Ok count)
 
 /-- [transpose_kernel::checked_partition_count]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 334:0-350:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 310:0-326:1
     Visibility: public -/
 def checked_partition_count
   (count : Std.Usize) (displacement : Std.Usize) (total : Std.Usize)
@@ -785,7 +716,7 @@ def checked_partition_count
       Std.Usize (core.convert.FromSame TransposeKernelError) residual
 
 /-- [transpose_kernel::plan_descriptor_len]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 354:0-371:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 330:0-347:1
     Visibility: public -/
 def plan_descriptor_len
   (n : Std.Usize) (m : Std.Usize) :
@@ -810,7 +741,7 @@ def plan_descriptor_len
         | some value3 => ok (core.result.Result.Ok value3)
 
 /-- [transpose_kernel::last_corner_offset]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-476:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-451:1 -/
 @[rust_loop_body]
 def last_corner_offset_loop.body
   (local_ranges : Slice AxisRange) (local_shape_memory : Slice Std.Usize)
@@ -874,7 +805,7 @@ def last_corner_offset_loop.body
   else ok (done (core.result.Result.Ok offset))
 
 /-- [transpose_kernel::last_corner_offset]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-476:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-451:1 -/
 @[rust_loop]
 def last_corner_offset_loop
   (local_ranges : Slice AxisRange) (local_shape_memory : Slice Std.Usize)
@@ -888,7 +819,7 @@ def last_corner_offset_loop
     (offset, stride, pos)
 
 /-- [transpose_kernel::last_corner_offset]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 433:0-476:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 408:0-451:1 -/
 @[reducible]
 def last_corner_offset
   (local_ranges : Slice AxisRange) (local_shape_memory : Slice Std.Usize)
@@ -899,7 +830,7 @@ def last_corner_offset
     0#usize 1#usize 0#usize
 
 /-- [transpose_kernel::region_inside]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 421:4-430:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 396:4-405:1 -/
 @[rust_loop_body]
 def region_inside_loop.body
   (local_ranges : Slice AxisRange) (region : Slice AxisRange)
@@ -924,7 +855,7 @@ def region_inside_loop.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [transpose_kernel::region_inside]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 421:4-430:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 396:4-405:1 -/
 @[rust_loop]
 def region_inside_loop
   (local_ranges : Slice AxisRange) (region : Slice AxisRange)
@@ -936,7 +867,7 @@ def region_inside_loop
     axis
 
 /-- [transpose_kernel::region_inside]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 416:0-430:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 391:0-405:1 -/
 @[reducible]
 def region_inside
   (local_ranges : Slice AxisRange) (region : Slice AxisRange) :
@@ -945,7 +876,7 @@ def region_inside
   region_inside_loop local_ranges region 0#usize
 
 /-- [transpose_kernel::validate_region_offsets]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 376:0-414:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 351:0-389:1
     Visibility: public -/
 def validate_region_offsets
   (local_ranges : Slice AxisRange) (local_shape_memory : Slice Std.Usize)
@@ -1018,7 +949,7 @@ def validate_region_offsets
           | core.result.Result.Err err => ok (core.result.Result.Err err)
 
 /-- [transpose_kernel::walk_summary]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-614:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-589:1 -/
 @[rust_loop_body]
 def walk_summary_loop.body
   (local_ranges : Slice AxisRange) (region : Slice AxisRange)
@@ -1111,7 +1042,7 @@ def walk_summary_loop.body
         extent_out))
 
 /-- [transpose_kernel::walk_summary]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-614:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-589:1 -/
 @[rust_loop]
 def walk_summary_loop
   (local_ranges : Slice AxisRange) (region : Slice AxisRange)
@@ -1128,7 +1059,7 @@ def walk_summary_loop
     (extent_out, start, offset_span, outer_len, run_len, run_stride, axis)
 
 /-- [transpose_kernel::walk_summary]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 549:0-614:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 524:0-589:1 -/
 @[reducible]
 def walk_summary
   (local_ranges : Slice AxisRange) (region : Slice AxisRange)
@@ -1140,7 +1071,7 @@ def walk_summary
     1#usize 0#usize 0#usize 0#usize
 
 /-- [transpose_kernel::write_walk_strides]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 533:4-547:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 508:4-522:1 -/
 @[rust_loop_body]
 def write_walk_strides_loop.body
   (shape_memory : Slice Std.Usize) (perm_axes : Slice Std.Usize)
@@ -1172,7 +1103,7 @@ def write_walk_strides_loop.body
   else ok (done (core.result.Result.Ok (), stride_out))
 
 /-- [transpose_kernel::write_walk_strides]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 533:4-547:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 508:4-522:1 -/
 @[rust_loop]
 def write_walk_strides_loop
   (shape_memory : Slice Std.Usize) (perm_axes : Slice Std.Usize)
@@ -1185,7 +1116,7 @@ def write_walk_strides_loop
     (stride_out, running, pos)
 
 /-- [transpose_kernel::write_walk_strides]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 526:0-547:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 501:0-522:1 -/
 @[reducible]
 def write_walk_strides
   (shape_memory : Slice Std.Usize) (perm_axes : Slice Std.Usize)
@@ -1195,7 +1126,7 @@ def write_walk_strides
   write_walk_strides_loop shape_memory perm_axes stride_out 1#usize 0#usize
 
 /-- [transpose_kernel::region_nonempty_inside]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 512:4-524:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 487:4-499:1 -/
 @[rust_loop_body]
 def region_nonempty_inside_loop.body
   (local_ranges : Slice AxisRange) (region : Slice AxisRange)
@@ -1225,7 +1156,7 @@ def region_nonempty_inside_loop.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [transpose_kernel::region_nonempty_inside]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 512:4-524:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 487:4-499:1 -/
 @[rust_loop]
 def region_nonempty_inside_loop
   (local_ranges : Slice AxisRange) (region : Slice AxisRange)
@@ -1237,7 +1168,7 @@ def region_nonempty_inside_loop
     axis
 
 /-- [transpose_kernel::region_nonempty_inside]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 507:0-524:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 482:0-499:1 -/
 @[reducible]
 def region_nonempty_inside
   (local_ranges : Slice AxisRange) (region : Slice AxisRange) :
@@ -1246,7 +1177,7 @@ def region_nonempty_inside
   region_nonempty_inside_loop local_ranges region 0#usize
 
 /-- [transpose_kernel::build_region_walk]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 480:0-505:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 455:0-480:1
     Visibility: public -/
 def build_region_walk
   (local_ranges : Slice AxisRange) (shape_memory : Slice Std.Usize)
@@ -1320,7 +1251,7 @@ def build_region_walk
               ok (r1, stride_out, extent_out)
 
 /-- [transpose_kernel::carry_outer]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-684:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-659:1 -/
 @[rust_loop_body]
 def carry_outer_loop.body
   (extent : Slice Std.Usize) (stride : Slice Std.Usize)
@@ -1369,7 +1300,7 @@ def carry_outer_loop.body
   else ok (done (core.result.Result.Ok offset, counter))
 
 /-- [transpose_kernel::carry_outer]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-684:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-659:1 -/
 @[rust_loop]
 def carry_outer_loop
   (extent : Slice Std.Usize) (stride : Slice Std.Usize)
@@ -1383,7 +1314,7 @@ def carry_outer_loop
     (counter, offset, axis)
 
 /-- [transpose_kernel::carry_outer]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 649:0-684:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 624:0-659:1 -/
 @[reducible]
 def carry_outer
   (extent : Slice Std.Usize) (stride : Slice Std.Usize)
@@ -1394,7 +1325,7 @@ def carry_outer
   carry_outer_loop extent stride counter offset 1#usize
 
 /-- [transpose_kernel::advance_region_outer]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 621:0-646:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 596:0-621:1
     Visibility: public -/
 def advance_region_outer
   (extent : Slice Std.Usize) (stride : Slice Std.Usize)
@@ -1438,7 +1369,7 @@ def advance_region_outer
       else carry_outer extent stride counter offset
 
 /-- [transpose_kernel::permuted_offset]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-797:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-771:1 -/
 @[rust_loop_body]
 def permuted_offset_loop.body
   (shape_memory : Slice Std.Usize) (perm : Slice Std.Usize)
@@ -1483,7 +1414,7 @@ def permuted_offset_loop.body
   else ok (done (core.result.Result.Ok offset))
 
 /-- [transpose_kernel::permuted_offset]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-797:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-771:1 -/
 @[rust_loop]
 def permuted_offset_loop
   (shape_memory : Slice Std.Usize) (perm : Slice Std.Usize)
@@ -1497,7 +1428,7 @@ def permuted_offset_loop
     (offset, stride, pos)
 
 /-- [transpose_kernel::permuted_offset]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 766:0-797:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 740:0-771:1 -/
 @[reducible]
 def permuted_offset
   (shape_memory : Slice Std.Usize) (perm : Slice Std.Usize)
@@ -1507,7 +1438,7 @@ def permuted_offset
   permuted_offset_loop shape_memory perm logical 0#usize 1#usize 0#usize
 
 /-- [transpose_kernel::decode_logical]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 754:4-761:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 728:4-735:5 -/
 @[rust_loop_body]
 def decode_logical_loop.body
   (logical_shape : Slice Std.Usize) (out : Slice Std.Usize)
@@ -1533,7 +1464,7 @@ def decode_logical_loop.body
   else ok (done out)
 
 /-- [transpose_kernel::decode_logical]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 754:4-761:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 728:4-735:5 -/
 @[rust_loop]
 def decode_logical_loop
   (logical_shape : Slice Std.Usize) (out : Slice Std.Usize)
@@ -1546,7 +1477,7 @@ def decode_logical_loop
     (out, remainder, axis)
 
 /-- [transpose_kernel::decode_logical]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 751:0-762:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 725:0-736:1 -/
 @[reducible]
 def decode_logical
   (spatial : Std.Usize) (logical_shape : Slice Std.Usize)
@@ -1556,7 +1487,7 @@ def decode_logical
   decode_logical_loop logical_shape out spatial 0#usize
 
 /-- [transpose_kernel::local_shape_valid]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 741:4-748:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 715:4-722:1 -/
 @[rust_loop_body]
 def local_shape_valid_loop.body
   (logical_shape : Slice Std.Usize) (source_perm : Slice Std.Usize)
@@ -1586,7 +1517,7 @@ def local_shape_valid_loop.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [transpose_kernel::local_shape_valid]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 741:4-748:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 715:4-722:1 -/
 @[rust_loop]
 def local_shape_valid_loop
   (logical_shape : Slice Std.Usize) (source_perm : Slice Std.Usize)
@@ -1599,7 +1530,7 @@ def local_shape_valid_loop
     i
 
 /-- [transpose_kernel::local_shape_valid]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 734:0-748:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 708:0-722:1 -/
 def local_shape_valid
   (logical_shape : Slice Std.Usize) (source_perm : Slice Std.Usize)
   (dest_perm : Slice Std.Usize) :
@@ -1609,7 +1540,7 @@ def local_shape_valid
   local_shape_valid_loop logical_shape source_perm dest_perm n 0#usize
 
 /-- [transpose_kernel::local_transpose_offsets]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 692:0-731:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 666:0-705:1
     Visibility: public -/
 def local_transpose_offsets
   (linear : Std.Usize) (local_len : Std.Usize)
@@ -1718,7 +1649,7 @@ def local_transpose_offsets
                 ok (r1, scratch_logical)
 
 /-- [transpose_kernel::find_unit_stride]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-948:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-920:1 -/
 @[rust_loop_body]
 def find_unit_stride_loop.body
   (strides : Slice Std.Usize) (rank : Std.Usize) (k : Std.Usize) :
@@ -1738,7 +1669,7 @@ def find_unit_stride_loop.body
   else ok (done none)
 
 /-- [transpose_kernel::find_unit_stride]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-948:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-920:1 -/
 @[rust_loop]
 def find_unit_stride_loop
   (strides : Slice Std.Usize) (rank : Std.Usize) (k : Std.Usize) :
@@ -1749,7 +1680,7 @@ def find_unit_stride_loop
     k
 
 /-- [transpose_kernel::find_unit_stride]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 939:0-948:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 911:0-920:1 -/
 @[reducible]
 def find_unit_stride
   (strides : Slice Std.Usize) (rank : Std.Usize) :
@@ -1758,7 +1689,7 @@ def find_unit_stride
   find_unit_stride_loop strides rank 0#usize
 
 /-- [transpose_kernel::fuse_transpose_axes]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-937:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-909:1 -/
 @[rust_loop_body]
 def fuse_transpose_axes_loop.body
   (logical_shape : Slice Std.Usize) (dst_perm : Slice Std.Usize)
@@ -1852,7 +1783,7 @@ def fuse_transpose_axes_loop.body
     ok (done (core.result.Result.Ok rank, extents, src_strides, dst_strides))
 
 /-- [transpose_kernel::fuse_transpose_axes]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-937:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-909:1 -/
 @[rust_loop]
 def fuse_transpose_axes_loop
   (logical_shape : Slice Std.Usize) (dst_perm : Slice Std.Usize)
@@ -1870,7 +1801,7 @@ def fuse_transpose_axes_loop
     (extents, src_strides, dst_strides, rank, pos)
 
 /-- [transpose_kernel::fuse_transpose_axes]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 881:0-937:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 853:0-909:1 -/
 def fuse_transpose_axes
   (logical_shape : Slice Std.Usize) (dst_perm : Slice Std.Usize)
   (src_logical_strides : Slice Std.Usize)
@@ -1884,7 +1815,7 @@ def fuse_transpose_axes
     dst_logical_strides extents src_strides dst_strides n 0#usize 0#usize
 
 /-- [transpose_kernel::write_logical_strides]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-879:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-851:1 -/
 @[rust_loop_body]
 def write_logical_strides_loop.body
   (mem_shape : Slice Std.Usize) (perm : Slice Std.Usize) (n : Std.Usize)
@@ -1918,7 +1849,7 @@ def write_logical_strides_loop.body
   else ok (done (core.result.Result.Ok (), out))
 
 /-- [transpose_kernel::write_logical_strides]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-879:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1:0-851:1 -/
 @[rust_loop]
 def write_logical_strides_loop
   (mem_shape : Slice Std.Usize) (perm : Slice Std.Usize)
@@ -1932,7 +1863,7 @@ def write_logical_strides_loop
     (out, stride, pos)
 
 /-- [transpose_kernel::write_logical_strides]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 856:0-879:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 828:0-851:1 -/
 def write_logical_strides
   (mem_shape : Slice Std.Usize) (perm : Slice Std.Usize)
   (out : Slice Std.Usize) :
@@ -1942,7 +1873,7 @@ def write_logical_strides
   write_logical_strides_loop mem_shape perm out n 1#usize 0#usize
 
 /-- [transpose_kernel::build_fused_transpose_plan]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 806:0-854:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 778:0-826:1
     Visibility: public -/
 def build_fused_transpose_plan
   (local_len : Std.Usize) (logical_shape : Slice Std.Usize)

@@ -1,2 +1,2 @@
-3564687513f3d5370d81cd04d81bb1644312dac894490fb67511486e71a66e3f  crates/pencil-array/src/layout_kernel.rs
-666658dc80c6c58a9bd29ef9ffd91fa13b04156eaad773b8e2587c3fc78841a7  spec/lean/PencilSpec/Impl/LayoutKernel.lean
+4f73f60c3de06d7bc8141727df3a6e1661f5acb394c261691605daa9d6123a37  crates/pencil-array/src/layout_kernel.rs
+22abd84c7539a7681ebb78b2de865e664e6e2ec2e80621858df4e01179088e34  spec/lean/PencilSpec/Impl/LayoutKernel.lean

@@ -19,70 +19,14 @@ set_option maxRecDepth 2048
 namespace PencilSpec.Impl.PreflightKernel
 
 /-- [preflight_kernel::PreflightKernelError]
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 9:0-12:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 3:0-5:1
     Visibility: public -/
 @[discriminant isize]
 inductive PreflightKernelError where
 | LengthMismatch : PreflightKernelError
 
-/-- [preflight_kernel::{impl core::clone::Clone for preflight_kernel::PreflightKernelError}::clone]:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 8:9-8:14
-    Visibility: public -/
-def PreflightKernelError.Insts.CoreCloneClone.clone
-  (self : PreflightKernelError) : Result PreflightKernelError := do
-  ok self
-
-/-- Trait implementation: [preflight_kernel::{impl core::clone::Clone for preflight_kernel::PreflightKernelError}]
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 8:9-8:14 -/
-@[reducible]
-def PreflightKernelError.Insts.CoreCloneClone : core.clone.Clone
-  PreflightKernelError := {
-  clone := PreflightKernelError.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [preflight_kernel::{impl core::marker::Copy for preflight_kernel::PreflightKernelError}]
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 8:16-8:20 -/
-@[reducible]
-def PreflightKernelError.Insts.CoreMarkerCopy : core.marker.Copy
-  PreflightKernelError := {
-  cloneInst := PreflightKernelError.Insts.CoreCloneClone
-}
-
-/-- [preflight_kernel::{impl core::cmp::PartialEq<preflight_kernel::PreflightKernelError> for preflight_kernel::PreflightKernelError}::eq]:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 8:22-8:31
-    Visibility: public -/
-def PreflightKernelError.Insts.CoreCmpPartialEqPreflightKernelError.eq
-  (self : PreflightKernelError) (other : PreflightKernelError) :
-  Result Bool
-  := do
-  ok true
-
-/-- Trait implementation: [preflight_kernel::{impl core::cmp::PartialEq<preflight_kernel::PreflightKernelError> for preflight_kernel::PreflightKernelError}]
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 8:22-8:31 -/
-@[reducible]
-def PreflightKernelError.Insts.CoreCmpPartialEqPreflightKernelError :
-  core.cmp.PartialEq PreflightKernelError PreflightKernelError := {
-  eq := PreflightKernelError.Insts.CoreCmpPartialEqPreflightKernelError.eq
-}
-
-/-- Trait implementation: [preflight_kernel::{impl core::marker::StructuralPartialEq for preflight_kernel::PreflightKernelError}]
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 8:22-8:31 -/
-@[reducible]
-def PreflightKernelError.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq PreflightKernelError := {
-}
-
-/-- Trait implementation: [preflight_kernel::{impl core::cmp::Eq for preflight_kernel::PreflightKernelError}]
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 8:33-8:35 -/
-@[reducible]
-def PreflightKernelError.Insts.CoreCmpEq : core.cmp.Eq PreflightKernelError
-  := {
-  partialEqInst :=
-    PreflightKernelError.Insts.CoreCmpPartialEqPreflightKernelError
-}
-
 /-- [preflight_kernel::expand_for_max]: loop body 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 23:4-27:5
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 15:4-19:5
     Visibility: public -/
 @[rust_loop_body]
 def expand_for_max_loop.body
@@ -102,7 +46,7 @@ def expand_for_max_loop.body
   else ok (done paired)
 
 /-- [preflight_kernel::expand_for_max]: loop 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 23:4-27:5
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 15:4-19:5
     Visibility: public -/
 @[rust_loop]
 def expand_for_max_loop
@@ -115,7 +59,7 @@ def expand_for_max_loop
     (paired, i)
 
 /-- [preflight_kernel::expand_for_max]:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 16:0-29:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 8:0-21:1
     Visibility: public -/
 def expand_for_max
   (values : Slice Std.U64) (paired : Slice Std.U64) :
@@ -136,7 +80,7 @@ def expand_for_max
       ok (core.result.Result.Ok (), paired1)
 
 /-- [preflight_kernel::split_min_max]: loop body 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 44:4-48:5
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 36:4-40:5
     Visibility: public -/
 @[rust_loop_body]
 def split_min_max_loop.body
@@ -158,7 +102,7 @@ def split_min_max_loop.body
   else ok (done (minimum, maximum))
 
 /-- [preflight_kernel::split_min_max]: loop 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 44:4-48:5
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 36:4-40:5
     Visibility: public -/
 @[rust_loop]
 def split_min_max_loop
@@ -172,7 +116,7 @@ def split_min_max_loop
     (minimum, maximum, i)
 
 /-- [preflight_kernel::split_min_max]:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 34:0-50:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 26:0-42:1
     Visibility: public -/
 def split_min_max
   (reduced : Slice Std.U64) (minimum : Slice Std.U64) (maximum : Slice Std.U64)

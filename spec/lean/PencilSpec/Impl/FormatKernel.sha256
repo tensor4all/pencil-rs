@@ -1,2 +1,2 @@
-b0b106b2bd2eb225bd5d73bdbad59d4e44b6393d3da19112ffea44a68709b3af  crates/pencil-io/src/format_kernel.rs
-58e2d9bc5c96e61671b7fc1d00db593689be9b7bc2fd212612ce46cf46b2f51b  spec/lean/PencilSpec/Impl/FormatKernel.lean
+92fbde913e8e1ee6e530294220a087c4d6209a23c7c741a69dc7f0ee138df11d  crates/pencil-io/src/format_kernel.rs
+7f522852f3a859c2a9792d9bd480d819c4a163a7435c5182224b3fe7f4361e0f  spec/lean/PencilSpec/Impl/FormatKernel.lean

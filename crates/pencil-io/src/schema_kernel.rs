@@ -1,9 +1,4 @@
-//! Commit-marker, rank-bound, extent and writer-grid predicates, and the
-//! reversed logical-axis mapping, shared by the MPI and HDF5 backends of
-//! `pencil-io`.
-//!
-//! Standalone (no external crates, no `#[cfg]`) so Charon and Aeneas extract
-//! it into `spec/lean/PencilSpec/Impl/SchemaKernel.lean`.
+//! Standalone commit-marker, rank-bound, writer-grid, and axis-slot kernels (`PencilSpec.Impl.SchemaKernel`).
 
 /// The on-file format version used by both backends.
 pub const FORMAT_VERSION: u64 = 4;
@@ -18,25 +13,18 @@ pub const INCOMPLETE_MARKER: u64 = 0x494e_434f_4d50_4c45;
 pub const MAX_PROTOCOL_RANK: usize = 1024;
 
 /// Classification of a stored commit word.
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CommitStateKernel {
     Complete,
     Incomplete,
     Invalid,
 }
 
-/// Failure mode of [`check_writer_grid`].
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WriterGridError {
-    /// A left-to-right partial product overflowed `u64`.
     Overflow,
-    /// The grid is empty, longer than the spatial rank, or has a zero extent.
     Invalid,
 }
 
-/// Where a native (C-order) axis comes from in the logical
-/// `[spatial..., extra...]` axis list.
-#[derive(Clone, Copy)]
+/// Where a native (C-order) axis comes from in the logical `[spatial..., extra...]` axis list.
 pub enum NativeAxisSlot {
     Spatial { axis: usize },
     Extra { axis: usize },
@@ -56,8 +44,7 @@ pub fn rank_in_range(rank: u64) -> bool {
     rank <= MAX_PROTOCOL_RANK as u64
 }
 
-/// True when `rank + extra_rank` neither overflows `u64` nor exceeds the
-/// protocol rank limit.
+/// True when `rank + extra_rank` neither overflows `u64` nor exceeds the protocol rank limit.
 pub fn combined_rank_in_range(rank: u64, extra_rank: u64) -> bool {
     match rank.checked_add(extra_rank) {
         Some(total) => rank_in_range(total),
@@ -105,8 +92,8 @@ fn all_positive(values: &[u64]) -> bool {
     true
 }
 
-/// Checks a writer process grid: overflow of the left-to-right product first,
-/// then a non-empty, rank-bounded, positive grid.
+/// Checks a writer process grid: overflow of the left-to-right product first, then a non-empty,
+/// rank-bounded, positive grid.
 pub fn check_writer_grid(writer_grid: &[u64], spatial_rank: usize) -> Result<(), WriterGridError> {
     if !left_product_fits(writer_grid) {
         return Err(WriterGridError::Overflow);
@@ -117,9 +104,9 @@ pub fn check_writer_grid(writer_grid: &[u64], spatial_rank: usize) -> Result<(),
     Ok(())
 }
 
-/// The logical axis at native position `native_pos`: the column-major payload
-/// varies logical axis 0 fastest, while MPI subarrays and HDF5 dataspaces list
-/// the fastest axis last, so native order is the reversed logical order.
+/// The logical axis at native position `native_pos`: the column-major payload varies logical
+/// axis 0 fastest, while MPI subarrays and HDF5 dataspaces list the fastest axis last, so
+/// native order is the reversed logical order.
 // Pinned Aeneas does not model `?` on `Option`.
 #[allow(clippy::question_mark)]
 pub fn native_axis_slot(

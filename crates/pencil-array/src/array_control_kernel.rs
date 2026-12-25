@@ -1,38 +1,28 @@
-//! Pure, dependency-free topology validation and non-finite flag kernels.
-//!
-//! This module is intentionally standalone (no external crates, no `#[cfg]`
-//! divergence) so Charon and Aeneas can extract it directly into
-//! `spec/lean/PencilSpec/Impl/ArrayControlKernel.lean`. The grid product is
-//! not recomputed here: callers pass the verified `layout_kernel` product.
+//! Standalone topology validation and non-finite flag kernels (`PencilSpec.Impl.ArrayControlKernel`).
 
-/// Failure modes for the topology validators.
-#[derive(Clone, Copy)]
 pub enum ArrayControlKernelError {
-    /// A process-grid axis had zero extent.
-    ZeroExtent { axis: usize },
-    /// A size or coordinate does not fit an MPI `i32` count.
+    ZeroExtent {
+        axis: usize,
+    },
     CountOverflow,
-    /// The process-grid product differs from the communicator size.
     CommunicatorSizeMismatch {
         grid_size: usize,
         communicator_size: usize,
     },
-    /// A Cartesian coordinate is outside its process-grid extent.
     CoordinateOutOfBounds {
         axis: usize,
         coordinate: usize,
         extent: usize,
     },
-    /// A topology axis is outside `0..dimensions`.
-    AxisOutOfBounds { axis: usize, dimensions: usize },
-    /// Paired slices have different lengths.
+    AxisOutOfBounds {
+        axis: usize,
+        dimensions: usize,
+    },
     LengthMismatch,
 }
 
 /// How a floating-point sum component resolves its global non-finite flags.
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SumNonFiniteOutcome {
-    /// No input flag is set: return the reduced IEEE value as is.
     UseReduced,
     PosInf,
     NegInf,
@@ -62,8 +52,8 @@ fn check_grid_extents_i32(process_grid: &[usize]) -> Result<(), ArrayControlKern
     Ok(())
 }
 
-/// Checks `grid_size` (the process-grid product) against the communicator
-/// size and writes the MPI extents. `out_dims` is unchanged on every error.
+/// Checks `grid_size` (the process-grid product) against the communicator size and writes the
+/// MPI extents. `out_dims` is unchanged on every error.
 pub fn validate_grid_dims_against_comm(
     process_grid: &[usize],
     grid_size: usize,
@@ -115,8 +105,8 @@ fn check_rank_coords_valid(
     Ok(())
 }
 
-/// Checks Cartesian coordinates against the process grid and writes their MPI
-/// form. `out_mpi_coords` is unchanged on every error.
+/// Checks Cartesian coordinates against the process grid and writes their MPI form.
+/// `out_mpi_coords` is unchanged on every error.
 pub fn validate_rank_coords(
     process_grid: &[usize],
     coords: &[usize],

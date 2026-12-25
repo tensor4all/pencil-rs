@@ -1,18 +1,10 @@
-//! Pure, dependency-free word kernels behind the complemented-MAX preflight.
-//!
-//! This module is intentionally standalone (no external crates, no `#[cfg]`
-//! divergence) so Charon and Aeneas can extract it directly into
-//! `spec/lean/PencilSpec/Impl/PreflightKernel.lean`.
+//! Standalone complemented-MAX preflight word kernels (`PencilSpec.Impl.PreflightKernel`).
 
-/// Failure mode for [`expand_for_max`] and [`split_min_max`].
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PreflightKernelError {
-    /// The paired buffer is not exactly twice the length of the word buffers.
     LengthMismatch,
 }
 
-/// Writes `[values, !values]` into `paired`, which must hold exactly
-/// `2 * values.len()` words.
+/// Writes `[values, !values]` into `paired`, which must hold exactly `2 * values.len()` words.
 pub fn expand_for_max(values: &[u64], paired: &mut [u64]) -> Result<(), PreflightKernelError> {
     let len = values.len();
     // The first test keeps `len * 2` from overflowing on any `usize` width.
@@ -28,9 +20,9 @@ pub fn expand_for_max(values: &[u64], paired: &mut [u64]) -> Result<(), Prefligh
     Ok(())
 }
 
-/// Splits a max-reduced `[values, !values]` buffer into `maximum` (first half)
-/// and `minimum` (complemented second half). Both outputs must have the same
-/// length and `reduced` exactly twice that length.
+/// Splits a max-reduced `[values, !values]` buffer into `maximum` (first half) and `minimum`
+/// (complemented second half). Both outputs must have the same length and `reduced` exactly
+/// twice that length.
 pub fn split_min_max(
     reduced: &[u64],
     minimum: &mut [u64],
