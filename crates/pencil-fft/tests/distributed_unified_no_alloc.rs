@@ -15,7 +15,7 @@ use counting_alloc::measure;
 use mpi::topology::Communicator;
 use pencil_array::{ExtraShape, MpiTopology, Pencil};
 use pencil_fft::{
-    Complex, DhtnOptions, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions,
+    Complex, CpuEngine, DhtnOptions, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions,
     MpiFftRunReport, R2rnOptions, TransposeMethod,
 };
 
@@ -33,14 +33,16 @@ fn counts<const N: usize, const M: usize>(
 ) -> (usize, usize, usize) {
     let topology = MpiTopology::<M>::new(world, grid).expect("process grid");
     let input = Pencil::new_default(Arc::clone(&topology), shape).expect("input pencil");
+    let mut engine = CpuEngine::serial();
     let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, N, M>::fftn(
         input,
         extra,
         &FftnOptions::default(),
         layout,
+        Ok(&mut engine),
     )
     .expect("unified plan");
-    let [first, second, third] = alloc_harness::measure_forwards::<_, 3, N, M>(&plan);
+    let [first, second, third] = alloc_harness::measure_forwards::<_, 3, N, M>(&plan, &mut engine);
     println!("unified alloc: {label} first={first} second={second} third={third}");
     (first, second, third)
 }
@@ -86,11 +88,13 @@ fn real_counts(
     match run {
         RealRun::R2cForward | RealRun::R2cInverse => {
             let input = Pencil::new_default(Arc::clone(&topology), real_shape).expect("input");
+            let mut engine = CpuEngine::serial();
             let plan = MpiFftPlan::<f64, Complex<f64>, 3, 1>::rfftn(
                 input,
                 extra.clone(),
                 &options,
                 DistributedLayout::default(),
+                Ok(&mut engine),
             )
             .expect("R2C plan");
             let mut real = elem_array(plan.input_pencil(), &extra, 0.0, "real");
@@ -98,9 +102,9 @@ fn real_counts(
             let mut workspace = plan.allocate_workspace().expect("workspace");
             measure_three("R2C run", || {
                 if matches!(run, RealRun::R2cForward) {
-                    plan.forward_into(&real, &mut half, &mut workspace, &run_options)
+                    plan.forward_into(&real, &mut half, &mut workspace, &run_options, &mut engine)
                 } else {
-                    plan.inverse_into(&half, &mut real, &mut workspace, &run_options)
+                    plan.inverse_into(&half, &mut real, &mut workspace, &run_options, &mut engine)
                 }
             })
         }
@@ -113,11 +117,13 @@ fn real_counts(
                 .map(|&axis| real_shape[usize::try_from(axis).expect("non-negative axis")])
                 .collect();
             let input = Pencil::new_default(Arc::clone(&topology), complex_shape).expect("input");
+            let mut engine = CpuEngine::serial();
             let plan = MpiFftPlan::<Complex<f64>, f64, 3, 1>::irfftn(
                 input,
                 extra.clone(),
                 &options.shape(Some(lengths)),
                 DistributedLayout::default(),
+                Ok(&mut engine),
             )
             .expect("C2R plan");
             let mut half = elem_array(plan.input_pencil(), &extra, zero, "half");
@@ -125,9 +131,9 @@ fn real_counts(
             let mut workspace = plan.allocate_workspace().expect("workspace");
             measure_three("C2R run", || {
                 if matches!(run, RealRun::C2rForward) {
-                    plan.forward_into(&half, &mut real, &mut workspace, &run_options)
+                    plan.forward_into(&half, &mut real, &mut workspace, &run_options, &mut engine)
                 } else {
-                    plan.inverse_into(&real, &mut half, &mut workspace, &run_options)
+                    plan.inverse_into(&real, &mut half, &mut workspace, &run_options, &mut engine)
                 }
             })
         }
@@ -167,6 +173,43 @@ fn real_cases(world: &mpi::topology::SimpleCommunicator) {
     }
 }
 
+fn hybrid_counts(world: &mpi::topology::SimpleCommunicator) {
+    if world.size() != 2 {
+        return;
+    }
+    let width = 2;
+    let pool = tenferro_cpu::Pool::builder()
+        .threads(width)
+        .build()
+        .expect("thread pool");
+    let mut engine = CpuEngine::try_new(pool).expect("reserve workers");
+    assert!(engine.has_team(), "hybrid test requires a reserved team");
+    assert_eq!(engine.num_threads(), width);
+    let topology = MpiTopology::<1>::new(world, [2]).expect("two-rank grid");
+    let input = Pencil::new_default(topology, [256, 256]).expect("input pencil");
+    let extra = ExtraShape::scalar();
+    let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+        input,
+        extra,
+        &FftnOptions::default().axes(vec![0]),
+        DistributedLayout::default(),
+        Ok(&mut engine),
+    )
+    .expect("hybrid plan");
+    let [first, steady] = alloc_harness::measure_forwards::<_, 2, 2, 1>(&plan, &mut engine);
+    assert_eq!([first, steady], [0, 0], "warmed hybrid FFT allocations");
+    let leader = std::thread::current().id();
+    let exec = engine.exec().unwrap().into_token();
+    let allocations = measure(|| {
+        exec.fork(2, |_, _| {
+            if std::thread::current().id() != leader {
+                std::hint::black_box(Box::new(42));
+            }
+        });
+    });
+    assert_eq!(allocations, 1, "the counter must see the worker allocation");
+}
+
 fn real_same_counts(
     world: &mpi::topology::SimpleCommunicator,
     dht: bool,
@@ -183,12 +226,14 @@ fn real_same_counts(
         permute_dims,
         ..DistributedLayout::default()
     };
+    let mut engine = CpuEngine::serial();
     let plan = if dht {
         MpiFftPlan::<f64, f64, 3, 1>::dhtn(
             input,
             extra,
             &DhtnOptions::default().axes(vec![1]),
             layout,
+            Ok(&mut engine),
         )
     } else {
         MpiFftPlan::<f64, f64, 3, 1>::r2rn(
@@ -196,15 +241,21 @@ fn real_same_counts(
             extra,
             &R2rnOptions::default().axes(vec![1]),
             layout,
+            Ok(&mut engine),
         )
     }
     .unwrap();
-    alloc_harness::measure_real_same_rounds(&plan, inverse_first, false, |_| 1.0)
+    alloc_harness::measure_real_same_rounds(&plan, &mut engine, inverse_first, false, |_| 1.0)
 }
 
 #[test]
 fn distributed_unified_no_alloc_one_mpi_binary() {
-    let universe = mpi::initialize().expect("MPI initialization failed");
+    let (universe, provided) = mpi::initialize_with_threading(mpi::Threading::Funneled)
+        .expect("MPI initialization failed");
+    assert!(
+        provided >= mpi::Threading::Funneled,
+        "MPI must provide FUNNELED"
+    );
     let world = universe.world();
     {
         let ranks = usize::try_from(world.size()).expect("MPI size fits usize");
@@ -266,6 +317,7 @@ fn distributed_unified_no_alloc_one_mpi_binary() {
             "steady-state count depends on rank"
         );
         real_cases(&world);
+        hybrid_counts(&world);
         for dht in [false, true] {
             for n in [1, 4] {
                 for inverse_first in [false, true] {

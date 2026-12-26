@@ -82,42 +82,47 @@ fn assert_same<T: PartialEq + std::fmt::Debug>(
     }
 }
 
-fn c2c_plan(topology: &Arc<MpiTopology<1>>, layout: DistributedLayout) -> ComplexPlan {
+fn c2c_plan(
+    topology: &Arc<MpiTopology<1>>,
+    layout: DistributedLayout,
+    engine: &mut CpuEngine,
+) -> ComplexPlan {
     ComplexPlan::fftn(
         Pencil::new_default(Arc::clone(topology), SHAPE).unwrap(),
         ExtraShape::scalar(),
         &FftnOptions::default(),
         layout,
+        Ok(engine),
     )
     .unwrap()
 }
 
-fn same_type_c2c(topology: &Arc<MpiTopology<1>>) {
-    let plan = c2c_plan(topology, DistributedLayout::default());
+fn same_type_c2c(topology: &Arc<MpiTopology<1>>, engine: &mut CpuEngine) {
+    let plan = c2c_plan(topology, DistributedLayout::default(), engine);
     let sources = filled(plan.input_pencil(), Complex::new(0.0, 0.0), fill_complex);
     let before = snapshot(&sources);
     let mut workspace = plan.allocate_workspace().unwrap();
     let run = MpiFftRunOptions::default();
 
     macro_rules! check_many {
-        ($plan:expr, $ws:expr, $s_opts:expr, $m_opts:expr) => {{
+        ($plan:expr, $ws:expr, $s_opts:expr, $m_opts:expr, $engine:expr) => {{
             let zero = Complex::new(0.0, 0.0);
             let mut many = arrays($plan.output_pencil(), zero);
             let mut singles = arrays($plan.output_pencil(), zero);
             let s_rep: Vec<_> = sources
                 .iter()
                 .zip(&mut singles)
-                .map(|(s, d)| $plan.forward_into(s, d, $ws, $s_opts).unwrap())
+                .map(|(s, d)| $plan.forward_into(s, d, $ws, $s_opts, $engine).unwrap())
                 .collect();
             let rep = $plan
-                .forward_many_into(&sources, &mut many, $ws, $m_opts)
+                .forward_many_into(&sources, &mut many, $ws, $m_opts, $engine)
                 .unwrap();
             assert_same(&many, &singles);
             (many, singles, s_rep, rep)
         }};
     }
 
-    let (_, _, _, report) = check_many!(plan, &mut workspace, &run, &run);
+    let (_, _, _, report) = check_many!(plan, &mut workspace, &run, &run, &mut *engine);
     assert!(report.timing.is_none(), "an untimed run reports no timing");
     assert_eq!(before, snapshot(&sources), "sources stay unchanged");
 
@@ -126,7 +131,7 @@ fn same_type_c2c(topology: &Arc<MpiTopology<1>>) {
     let mut timed = MpiFftRunOptions::default();
     timed.timing = true;
     let (mut many, singles, member_reports, report) =
-        check_many!(plan, &mut workspace, &timed, &timed);
+        check_many!(plan, &mut workspace, &timed, &timed, &mut *engine);
     let timing = report.timing.expect("a timed collection reports timing");
     let member_timings: Vec<_> = member_reports
         .iter()
@@ -159,7 +164,7 @@ fn same_type_c2c(topology: &Arc<MpiTopology<1>>) {
         for option in [timed, overlapped] {
             let mismatched = if topology.rank() == 0 { run } else { option };
             assert!(matches!(
-                plan.forward_many_into(&sources, &mut many, &mut workspace, &mismatched),
+                plan.forward_many_into(&sources, &mut many, &mut workspace, &mismatched, engine),
                 Err(CollectionError::HeaderMismatch)
             ));
             assert_same(&many, &singles);
@@ -168,7 +173,7 @@ fn same_type_c2c(topology: &Arc<MpiTopology<1>>) {
 
     // The default Alltoallv layout rejects agreed overlap before execution.
     assert!(matches!(
-        plan.forward_many_into(&sources, &mut many, &mut workspace, &overlapped),
+        plan.forward_many_into(&sources, &mut many, &mut workspace, &overlapped, engine),
         Err(CollectionError::Member {
             index: 0,
             error: MpiFftError::Unsupported(_)
@@ -181,12 +186,19 @@ fn same_type_c2c(topology: &Arc<MpiTopology<1>>) {
             transpose_method: TransposeMethod::PointToPoint,
             permute_dims: false,
         },
+        engine,
     );
     let mut point_workspace = point_to_point.allocate_workspace().unwrap();
-    check_many!(point_to_point, &mut point_workspace, &run, &overlapped);
+    check_many!(
+        point_to_point,
+        &mut point_workspace,
+        &run,
+        &overlapped,
+        &mut *engine
+    );
 }
 
-fn same_type_in_place(plan: RealPlan) {
+fn same_type_in_place(plan: RealPlan, engine: &mut CpuEngine) {
     let make_carriers = || {
         let mut members = (0..MEMBERS)
             .map(|_| plan.allocate_in_place().unwrap())
@@ -211,25 +223,28 @@ fn same_type_in_place(plan: RealPlan) {
     let mut workspace = plan.allocate_in_place_workspace().unwrap();
     let run = MpiFftRunOptions::default();
     for single in singles.iter_mut() {
-        plan.forward_in_place(single, &mut workspace, &run).unwrap();
+        plan.forward_in_place(single, &mut workspace, &run, engine)
+            .unwrap();
     }
-    plan.forward_many_in_place(&mut carriers, &mut workspace, &run)
+    plan.forward_many_in_place(&mut carriers, &mut workspace, &run, engine)
         .unwrap();
     assert_members_match(&carriers, &singles);
     for single in singles.iter_mut() {
-        plan.inverse_in_place(single, &mut workspace, &run).unwrap();
+        plan.inverse_in_place(single, &mut workspace, &run, engine)
+            .unwrap();
     }
-    plan.inverse_many_in_place(&mut carriers, &mut workspace, &run)
+    plan.inverse_many_in_place(&mut carriers, &mut workspace, &run, engine)
         .unwrap();
     assert_members_match(&carriers, &singles);
 }
 
-fn real_families(topology: &Arc<MpiTopology<1>>) {
+fn real_families(topology: &Arc<MpiTopology<1>>, engine: &mut CpuEngine) {
     let r2c = MpiFftPlan::<f64, Complex<f64>, 2, 1>::rfftn(
         Pencil::new_default(Arc::clone(topology), SHAPE).unwrap(),
         ExtraShape::scalar(),
         &FftnOptions::default(),
         DistributedLayout::default(),
+        Ok(engine),
     )
     .unwrap();
     let real_sources = filled(r2c.input_pencil(), 0.0, fill_real);
@@ -244,12 +259,12 @@ fn real_families(topology: &Arc<MpiTopology<1>>) {
         .zip(single_spectra.iter_mut())
         .zip(real_destinations.iter_mut())
     {
-        r2c.forward_into(source, single, &mut workspace, &run)
+        r2c.forward_into(source, single, &mut workspace, &run, engine)
             .unwrap();
-        r2c.inverse_into(single, destination, &mut workspace, &run)
+        r2c.inverse_into(single, destination, &mut workspace, &run, engine)
             .unwrap();
     }
-    r2c.forward_many_into(&real_sources, &mut spectra, &mut workspace, &run)
+    r2c.forward_many_into(&real_sources, &mut spectra, &mut workspace, &run, engine)
         .unwrap();
     assert_same(&spectra, &single_spectra);
     assert_eq!(
@@ -258,8 +273,14 @@ fn real_families(topology: &Arc<MpiTopology<1>>) {
         "R2C sources stay unchanged"
     );
     assert_close(&real_destinations, &before, "R2C round trip");
-    r2c.inverse_many_into(&spectra, &mut real_destinations, &mut workspace, &run)
-        .unwrap();
+    r2c.inverse_many_into(
+        &spectra,
+        &mut real_destinations,
+        &mut workspace,
+        &run,
+        engine,
+    )
+    .unwrap();
     assert_close(&real_destinations, &before, "R2C collection round trip");
 
     // The standalone complex-to-real plan runs both directions out of place.
@@ -268,6 +289,7 @@ fn real_families(topology: &Arc<MpiTopology<1>>) {
         ExtraShape::scalar(),
         &FftnOptions::default().shape(Some(SHAPE.to_vec())),
         DistributedLayout::default(),
+        Ok(engine),
     )
     .unwrap();
     let inputs = snapshot(&spectra);
@@ -277,18 +299,24 @@ fn real_families(topology: &Arc<MpiTopology<1>>) {
     let mut complex_singles = arrays(c2r.input_pencil(), Complex::new(0.0, 0.0));
     let mut c2r_workspace = c2r.allocate_workspace().unwrap();
     for (spectrum, single) in spectra.iter().zip(real_singles.iter_mut()) {
-        c2r.forward_into(spectrum, single, &mut c2r_workspace, &run)
+        c2r.forward_into(spectrum, single, &mut c2r_workspace, &run, engine)
             .unwrap();
     }
     for (real, single) in real_singles.iter().zip(complex_singles.iter_mut()) {
-        c2r.inverse_into(real, single, &mut c2r_workspace, &run)
+        c2r.inverse_into(real, single, &mut c2r_workspace, &run, engine)
             .unwrap();
     }
-    c2r.forward_many_into(&spectra, &mut real_many, &mut c2r_workspace, &run)
+    c2r.forward_many_into(&spectra, &mut real_many, &mut c2r_workspace, &run, engine)
         .unwrap();
     assert_same(&real_many, &real_singles);
-    c2r.inverse_many_into(&real_many, &mut complex_many, &mut c2r_workspace, &run)
-        .unwrap();
+    c2r.inverse_many_into(
+        &real_many,
+        &mut complex_many,
+        &mut c2r_workspace,
+        &run,
+        engine,
+    )
+    .unwrap();
     assert_same(&complex_many, &complex_singles);
     assert_eq!(inputs, snapshot(&spectra), "C2R spectra stay unchanged");
 
@@ -307,7 +335,7 @@ fn real_families(topology: &Arc<MpiTopology<1>>) {
     }
     let written = snapshot(&real_many);
     assert!(matches!(
-        c2r.forward_many_into(&bad, &mut real_many, &mut c2r_workspace, &run),
+        c2r.forward_many_into(&bad, &mut real_many, &mut c2r_workspace, &run, engine),
         Err(CollectionError::Member {
             index: 1,
             error: MpiFftError::InvalidSpectrum
@@ -322,8 +350,8 @@ fn real_families(topology: &Arc<MpiTopology<1>>) {
 
 /// The shared collection contract: empty, asymmetric, indexed preflight and
 /// workspace rejection, all before the first write.
-fn collection_errors(topology: &Arc<MpiTopology<1>>) {
-    let plan = c2c_plan(topology, DistributedLayout::default());
+fn collection_errors(topology: &Arc<MpiTopology<1>>, engine: &mut CpuEngine) {
+    let plan = c2c_plan(topology, DistributedLayout::default(), engine);
     let sources = filled(plan.input_pencil(), Complex::new(0.0, 0.0), fill_complex);
     let mut many = filled(plan.output_pencil(), Complex::new(0.0, 0.0), fill_complex);
     let before = snapshot(&many);
@@ -332,11 +360,11 @@ fn collection_errors(topology: &Arc<MpiTopology<1>>) {
 
     let empty: &[PencilArray<Complex<f64>, 2, 1>] = &[];
     assert!(matches!(
-        plan.forward_many_into(empty, &mut [], &mut workspace, &run),
+        plan.forward_many_into(empty, &mut [], &mut workspace, &run, engine),
         Err(CollectionError::Empty)
     ));
     assert!(matches!(
-        plan.forward_many_into(&sources[..2], &mut many, &mut workspace, &run),
+        plan.forward_many_into(&sources[..2], &mut many, &mut workspace, &run, engine),
         Err(CollectionError::CountMismatch {
             sources: 2,
             destinations: 3
@@ -352,7 +380,7 @@ fn collection_errors(topology: &Arc<MpiTopology<1>>) {
     );
     let good = mem::replace(&mut many[MEMBERS - 1], bad);
     assert!(matches!(
-        plan.forward_many_into(&sources, &mut many, &mut workspace, &run),
+        plan.forward_many_into(&sources, &mut many, &mut workspace, &run, engine),
         Err(CollectionError::Member {
             index: 2,
             error: MpiFftError::Fft(FftError::ExtraShapeMismatch)
@@ -362,10 +390,10 @@ fn collection_errors(topology: &Arc<MpiTopology<1>>) {
     many[MEMBERS - 1] = good;
 
     // A workspace of another plan is rejected at the first member too.
-    let foreign_plan = c2c_plan(topology, DistributedLayout::default());
+    let foreign_plan = c2c_plan(topology, DistributedLayout::default(), engine);
     let mut foreign = foreign_plan.allocate_workspace().unwrap();
     assert!(matches!(
-        plan.forward_many_into(&sources, &mut many, &mut foreign, &run),
+        plan.forward_many_into(&sources, &mut many, &mut foreign, &run, engine),
         Err(CollectionError::Member {
             index: 0,
             error: MpiFftError::Fft(FftError::WorkspaceMismatch)
@@ -374,28 +402,35 @@ fn collection_errors(topology: &Arc<MpiTopology<1>>) {
     assert_eq!(before, snapshot(&many));
 
     // A one-member collection is still a collection.
-    plan.forward_many_into(&sources[..1], &mut many[..1], &mut workspace, &run)
+    plan.forward_many_into(&sources[..1], &mut many[..1], &mut workspace, &run, engine)
         .expect("a one-member collection runs");
 }
 
 pub(crate) fn run(topology: &Arc<MpiTopology<1>>) {
-    same_type_c2c(topology);
+    let mut engine = CpuEngine::serial();
+    same_type_c2c(topology, &mut engine);
     let input = Pencil::new_default(Arc::clone(topology), SHAPE).unwrap();
     let layout = DistributedLayout::default();
-    same_type_in_place(
-        RealPlan::dhtn(
-            Arc::clone(&input),
-            ExtraShape::scalar(),
-            &DhtnOptions::default(),
-            layout,
-        )
-        .unwrap(),
-    );
-    same_type_in_place(
-        RealPlan::r2rn(input, ExtraShape::scalar(), &R2rnOptions::default(), layout).unwrap(),
-    );
-    real_families(topology);
-    collection_errors(topology);
+    let dht = RealPlan::dhtn(
+        Arc::clone(&input),
+        ExtraShape::scalar(),
+        &DhtnOptions::default(),
+        layout,
+        Ok(&mut engine),
+    )
+    .unwrap();
+    same_type_in_place(dht, &mut engine);
+    let r2r = RealPlan::r2rn(
+        input,
+        ExtraShape::scalar(),
+        &R2rnOptions::default(),
+        layout,
+        Ok(&mut engine),
+    )
+    .unwrap();
+    same_type_in_place(r2r, &mut engine);
+    real_families(topology, &mut engine);
+    collection_errors(topology, &mut engine);
     println!(
         "COLLECTIONS_UNIFIED_OK rank={} size={}",
         topology.rank(),

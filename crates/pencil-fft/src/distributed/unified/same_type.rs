@@ -10,6 +10,7 @@ use crate::{Complex, FftReal, R2rScalar};
 use mpi::datatype::Equivalence;
 use pencil_array::{ManyPencilArray, PencilArray};
 use std::sync::Arc;
+use tenferro_cpu::CpuEngine;
 use tenferro_tensor::TensorScalar;
 
 pub(super) enum StageBuffers<'a, T> {
@@ -17,25 +18,33 @@ pub(super) enum StageBuffers<'a, T> {
     InPlace(&'a mut [T]),
 }
 
-pub(super) type StageFn<T, const N: usize, const M: usize> =
-    dyn Fn(&UnifiedCore<N, M>, usize, RunDirection, StageBuffers<'_, T>) -> Result<(), MpiFftError>;
+pub(super) type StageFn<T, const N: usize, const M: usize> = dyn Fn(
+    &UnifiedCore<N, M>,
+    usize,
+    RunDirection,
+    StageBuffers<'_, T>,
+    &mut CpuEngine,
+) -> Result<(), MpiFftError>;
 
 pub(super) fn c2c<R: FftReal, const N: usize, const M: usize>(
     core: &UnifiedCore<N, M>,
     index: usize,
     direction: RunDirection,
     buffers: StageBuffers<'_, Complex<R>>,
+    engine: &mut CpuEngine,
 ) -> Result<(), MpiFftError>
 where
     Complex<R>: TensorScalar,
 {
-    run_c2c_stage(
-        &core.exec,
-        &core.stages[index],
-        direction,
-        core.fft_norm(),
-        buffers,
-    )
+    core.with_local(engine, |exec| {
+        run_c2c_stage(
+            exec,
+            &core.stages[index],
+            direction,
+            core.fft_norm(),
+            buffers,
+        )
+    })
 }
 
 impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T, N, M> {
@@ -46,6 +55,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
             usize,
             RunDirection,
             StageBuffers<'_, T>,
+            &mut CpuEngine,
         ) -> Result<(), MpiFftError>
         + 'static,
     ) -> Self {
@@ -58,10 +68,13 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         index: usize,
         direction: RunDirection,
         buffers: StageBuffers<'_, T>,
+        engine: &mut CpuEngine,
     ) -> Result<(), MpiFftError> {
         self.same_type
             .as_ref()
-            .expect("same-type plan has local stages")(&self.core, index, direction, buffers)
+            .expect("same-type plan has local stages")(
+            &self.core, index, direction, buffers, engine,
+        )
     }
 
     fn stage_on(
@@ -69,9 +82,15 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         index: usize,
         direction: RunDirection,
         array: &mut ManyPencilArray<T, N, M>,
+        engine: &mut CpuEngine,
     ) -> Result<(), MpiFftError> {
         let mut view = array.active_view_mut().map_err(map_array)?;
-        self.stage(index, direction, StageBuffers::InPlace(view.as_mut_slice()))
+        self.stage(
+            index,
+            direction,
+            StageBuffers::InPlace(view.as_mut_slice()),
+            engine,
+        )
     }
 
     /// Noncollectively allocates a zero-initialized workspace for in-place and out-of-place runs.
@@ -131,7 +150,9 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     /// mismatched run options, [`FftError::InputLayoutMismatch`],
     /// [`FftError::OutputLayoutMismatch`], [`FftError::ExtraShapeMismatch`],
     /// [`FftError::WorkspaceMismatch`], [`FftError::WorkspaceTooSmall`], or
-    /// [`MpiFftError::Unsupported`] (`overlap` without `PointToPoint`). Local
+    /// [`MpiFftError::Unsupported`] (`overlap` without `PointToPoint` or an
+    /// incompatible engine). A broken engine returns [`MpiFftError::BrokenEngine`].
+    /// Peers see [`FftError::CollectivePreconditionFailed`] before any write. Local
     /// stage failures return [`MpiFftError::Backend`]/[`FftError`] locally and
     /// [`FftError::CollectivePreconditionFailed`] on peers (`dst` unspecified);
     /// transport failures win over saved stage errors (`dst` unspecified). An
@@ -143,8 +164,9 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         dst: &mut PencilArray<T, N, M>,
         ws: &mut MpiFftWorkspace<T, N, M>,
         run: &MpiFftRunOptions,
+        engine: &mut CpuEngine,
     ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-        self.execute_into(RunDirection::Forward, src, dst, ws, *run)
+        self.execute_into(RunDirection::Forward, src, dst, ws, *run, engine)
     }
 
     /// Collectively runs the inverse transform from `src` into `dst` under the plan's normalization.
@@ -159,8 +181,9 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         dst: &mut PencilArray<T, N, M>,
         ws: &mut MpiFftWorkspace<T, N, M>,
         run: &MpiFftRunOptions,
+        engine: &mut CpuEngine,
     ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-        self.execute_into(RunDirection::Inverse, src, dst, ws, *run)
+        self.execute_into(RunDirection::Inverse, src, dst, ws, *run, engine)
     }
 
     /// Collectively runs the forward transform inside `carrier`.
@@ -170,7 +193,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     /// ```
     /// use mpi::traits::*;
     /// use pencil_array::{ExtraShape, MpiTopology, Pencil};
-    /// use pencil_fft::{Complex, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions};
+    /// use pencil_fft::{Complex, CpuEngine, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions};
     ///
     /// fn main() -> Result<(), Box<dyn std::error::Error>> {
     ///     let universe = mpi::initialize().expect("MPI must not already be initialized");
@@ -178,8 +201,9 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     ///     let ranks = usize::try_from(world.size())?;
     ///     let topology = MpiTopology::<1>::new(&world, [ranks])?;
     ///     let input = Pencil::<2, 1>::new_default(topology, [4 * ranks, 4])?;
+    ///     let mut engine = CpuEngine::serial();
     ///     let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
-    ///         input, ExtraShape::scalar(), &FftnOptions::default(), DistributedLayout::default(),
+    ///         input, ExtraShape::scalar(), &FftnOptions::default(), DistributedLayout::default(), Ok(&mut engine),
     ///     )?;
     ///     let mut carrier = plan.allocate_in_place()?;
     ///     for (i, v) in carrier.view_mut()?.as_mut_slice().iter_mut().enumerate() {
@@ -187,8 +211,8 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     ///     }
     ///     let orig = carrier.view()?.as_slice().to_vec();
     ///     let (mut ws, run) = (plan.allocate_in_place_workspace()?, MpiFftRunOptions::default());
-    ///     plan.forward_in_place(&mut carrier, &mut ws, &run)?;
-    ///     plan.inverse_in_place(&mut carrier, &mut ws, &run)?;
+    ///     plan.forward_in_place(&mut carrier, &mut ws, &run, &mut engine)?;
+    ///     plan.inverse_in_place(&mut carrier, &mut ws, &run, &mut engine)?;
     ///     for (a, e) in carrier.view()?.as_slice().iter().zip(&orig) {
     ///         assert!((a.re - e.re).abs() < 1e-9 && (a.im - e.im).abs() < 1e-9);
     ///     }
@@ -202,7 +226,8 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     /// or poisoned), [`FftError::WorkspaceMismatch`],
     /// [`FftError::ExtraShapeMismatch`], [`FftError::WorkspaceTooSmall`],
     /// [`FftError::CollectiveDescriptorMismatch`], or [`MpiFftError::Unsupported`]
-    /// (`overlap` is always rejected in place). Preflight rejections preserve
+    /// (overlap or incompatible engine). A broken engine returns
+    /// [`MpiFftError::BrokenEngine`]. Preflight rejections preserve
     /// `carrier`; post-preflight failures leave `carrier` poisoned on all ranks
     /// (transport errors win over local stage failures, which report
     /// [`FftError::CollectivePreconditionFailed`] on peers).
@@ -211,8 +236,9 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         carrier: &mut MpiFftInPlaceArray<T, N, M>,
         ws: &mut MpiFftWorkspace<T, N, M>,
         run: &MpiFftRunOptions,
+        engine: &mut CpuEngine,
     ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-        self.execute_in_place(RunDirection::Forward, carrier, ws, *run)
+        self.execute_in_place(RunDirection::Forward, carrier, ws, *run, engine)
     }
 
     /// Collectively runs the inverse transform inside `carrier`.
@@ -226,8 +252,9 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         carrier: &mut MpiFftInPlaceArray<T, N, M>,
         ws: &mut MpiFftWorkspace<T, N, M>,
         run: &MpiFftRunOptions,
+        engine: &mut CpuEngine,
     ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-        self.execute_in_place(RunDirection::Inverse, carrier, ws, *run)
+        self.execute_in_place(RunDirection::Inverse, carrier, ws, *run, engine)
     }
 
     /// Collectively runs `forward_into` sequentially across `(sources, destinations)` with one `workspace`.
@@ -241,7 +268,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     /// ```
     /// use mpi::traits::*;
     /// use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
-    /// use pencil_fft::{Complex, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions};
+    /// use pencil_fft::{Complex, CpuEngine, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions};
     ///
     /// fn main() -> Result<(), Box<dyn std::error::Error>> {
     ///     let universe = mpi::initialize().expect("MPI must not already be initialized");
@@ -250,15 +277,16 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     ///     let topology = MpiTopology::<1>::new(&world, [ranks])?;
     ///     let input = Pencil::<2, 1>::new_default(topology, [4 * ranks, 4])?;
     ///     let extra = ExtraShape::scalar();
+    ///     let mut engine = CpuEngine::serial();
     ///     let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
-    ///         input, extra.clone(), &FftnOptions::default(), DistributedLayout::default(),
+    ///         input, extra.clone(), &FftnOptions::default(), DistributedLayout::default(), Ok(&mut engine),
     ///     )?;
     ///     let sources = [1.0, 2.0].map(|x| PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), Complex::new(x, 0.0)).unwrap());
     ///     let mut destinations = [(); 2].map(|_| PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), Complex::new(0.0, 0.0)).unwrap());
     ///     let mut single = PencilArray::from_elem(plan.output_pencil().clone(), extra, Complex::new(0.0, 0.0))?;
     ///     let (mut ws, run) = (plan.allocate_workspace()?, MpiFftRunOptions::default());
-    ///     plan.forward_into(&sources[1], &mut single, &mut ws, &run)?;
-    ///     let report = plan.forward_many_into(&sources, &mut destinations, &mut ws, &run)?;
+    ///     plan.forward_into(&sources[1], &mut single, &mut ws, &run, &mut engine)?;
+    ///     let report = plan.forward_many_into(&sources, &mut destinations, &mut ws, &run, &mut engine)?;
     ///     assert!(report.timing.is_none());
     ///     for (a, e) in destinations[1].as_slice().iter().zip(single.as_slice()) {
     ///         assert!((a.re - e.re).abs() < 1e-9 && (a.im - e.im).abs() < 1e-9);
@@ -272,7 +300,8 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     /// Collectively returns [`CollectionError::HeaderMismatch`] (on header or
     /// plan-descriptor disagreement), [`CollectionError::Empty`],
     /// [`CollectionError::CountMismatch`], or zero-based
-    /// [`CollectionError::Member`] (unsupported run options report `index: 0`),
+    /// [`CollectionError::Member`] (run-option and engine errors report `index: 0`
+    /// even for empty slices),
     /// [`CollectionError::PeerPreflight`], and [`CollectionError::PeerExecution`].
     /// Preflight preserves all arrays and `workspace`; post-preflight failures
     /// do not roll back earlier members, and panics abort the communicator.
@@ -282,8 +311,16 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         destinations: &mut [PencilArray<T, N, M>],
         workspace: &mut MpiFftWorkspace<T, N, M>,
         run: &MpiFftRunOptions,
+        engine: &mut CpuEngine,
     ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-        self.execute_many_into(RunDirection::Forward, sources, destinations, workspace, run)
+        self.execute_many_into(
+            RunDirection::Forward,
+            sources,
+            destinations,
+            workspace,
+            run,
+            engine,
+        )
     }
 
     /// Collectively runs `inverse_into` sequentially across `(sources, destinations)` with one `workspace`.
@@ -297,8 +334,16 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         destinations: &mut [PencilArray<T, N, M>],
         workspace: &mut MpiFftWorkspace<T, N, M>,
         run: &MpiFftRunOptions,
+        engine: &mut CpuEngine,
     ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-        self.execute_many_into(RunDirection::Inverse, sources, destinations, workspace, run)
+        self.execute_many_into(
+            RunDirection::Inverse,
+            sources,
+            destinations,
+            workspace,
+            run,
+            engine,
+        )
     }
 
     /// Collectively runs `forward_in_place` sequentially across `arrays` (same-type plans only; preflights all carriers first).
@@ -314,8 +359,9 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         arrays: &mut [MpiFftInPlaceArray<T, N, M>],
         workspace: &mut MpiFftWorkspace<T, N, M>,
         run: &MpiFftRunOptions,
+        engine: &mut CpuEngine,
     ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-        self.execute_many_in_place(RunDirection::Forward, arrays, workspace, run)
+        self.execute_many_in_place(RunDirection::Forward, arrays, workspace, run, engine)
     }
 
     /// Collectively runs `inverse_in_place` sequentially across `arrays`.
@@ -328,8 +374,9 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         arrays: &mut [MpiFftInPlaceArray<T, N, M>],
         workspace: &mut MpiFftWorkspace<T, N, M>,
         run: &MpiFftRunOptions,
+        engine: &mut CpuEngine,
     ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-        self.execute_many_in_place(RunDirection::Inverse, arrays, workspace, run)
+        self.execute_many_in_place(RunDirection::Inverse, arrays, workspace, run, engine)
     }
 
     fn execute_many_into(
@@ -339,6 +386,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         destinations: &mut [PencilArray<T, N, M>],
         workspace: &mut MpiFftWorkspace<T, N, M>,
         run: &MpiFftRunOptions,
+        engine: &mut CpuEngine,
     ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
         let mut state = (destinations, workspace);
         collections::run_members(
@@ -349,9 +397,12 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
             sources.len(),
             state.0.len(),
             *run,
+            engine,
             &mut state,
             |i, (d, ws)| preflight_out_of_place(&self.core, direction, &sources[i], &d[i], ws),
-            |i, (d, ws)| self.execute_into(direction, &sources[i], &mut d[i], ws, *run),
+            |i, (d, ws), engine| {
+                self.execute_into(direction, &sources[i], &mut d[i], ws, *run, engine)
+            },
         )
     }
 
@@ -361,6 +412,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         arrays: &mut [MpiFftInPlaceArray<T, N, M>],
         workspace: &mut MpiFftWorkspace<T, N, M>,
         run: &MpiFftRunOptions,
+        engine: &mut CpuEngine,
     ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
         let len = arrays.len();
         let mut state = (arrays, workspace);
@@ -372,9 +424,10 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
             len,
             len,
             *run,
+            engine,
             &mut state,
             |i, (a, ws)| self.preflight_in_place(direction, &a[i], ws),
-            |i, (a, ws)| self.execute_in_place(direction, &mut a[i], ws, *run),
+            |i, (a, ws), engine| self.execute_in_place(direction, &mut a[i], ws, *run, engine),
         )
     }
 
@@ -385,6 +438,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         dst: &mut PencilArray<T, N, M>,
         ws: &mut MpiFftWorkspace<T, N, M>,
         run: MpiFftRunOptions,
+        engine: &mut CpuEngine,
     ) -> Result<MpiFftRunReport<N>, MpiFftError> {
         execute_out_of_place(
             &self.core,
@@ -393,8 +447,9 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
             dst,
             ws,
             run,
+            engine,
             |_| Ok(()),
-            |outcome, src, dst, ws| {
+            |outcome, src, dst, ws, engine| {
                 let core = &self.core;
                 let intermediate = ws
                     .intermediate
@@ -411,6 +466,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
                                 0,
                                 direction,
                                 StageBuffers::Split(src.as_slice(), dst.as_mut_slice()),
+                                engine,
                             )
                         });
                         Ok(())
@@ -420,7 +476,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
                             copy_into(intermediate, &core.stages[0].input, src.as_slice())
                         });
                         if matches!(core.initial_transition.forward, Transition::Identity) {
-                            outcome.stage(0, || self.stage_on(0, direction, intermediate));
+                            outcome.stage(0, || self.stage_on(0, direction, intermediate, engine));
                         } else {
                             run_transition_and_stage(
                                 outcome,
@@ -429,7 +485,10 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
                                 &mut ws.transpose,
                                 core.initial_slot(),
                                 0,
-                                |data| self.stage(0, direction, StageBuffers::InPlace(data)),
+                                engine,
+                                |data, engine| {
+                                    self.stage(0, direction, StageBuffers::InPlace(data), engine)
+                                },
                             )?;
                         }
                         core.run_forward_tail(
@@ -437,7 +496,8 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
                             intermediate,
                             dst,
                             &mut ws.transpose,
-                            |i, b| self.stage(i, direction, b),
+                            engine,
+                            |i, b, engine| self.stage(i, direction, b, engine),
                         )?;
                         if last == 0 {
                             outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
@@ -449,10 +509,18 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
                         intermediate,
                         dst,
                         &mut ws.transpose,
-                        |target| {
-                            self.stage(last, direction, StageBuffers::Split(src.as_slice(), target))
+                        engine,
+                        |target, engine| {
+                            self.stage(
+                                last,
+                                direction,
+                                StageBuffers::Split(src.as_slice(), target),
+                                engine,
+                            )
                         },
-                        |i, data| self.stage(i, direction, StageBuffers::InPlace(data)),
+                        |i, data, engine| {
+                            self.stage(i, direction, StageBuffers::InPlace(data), engine)
+                        },
                     ),
                 }
             },
@@ -465,12 +533,19 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         carrier: &mut MpiFftInPlaceArray<T, N, M>,
         ws: &mut MpiFftWorkspace<T, N, M>,
         run: MpiFftRunOptions,
+        engine: &mut CpuEngine,
     ) -> Result<MpiFftRunReport<N>, MpiFftError> {
         let communicator = self.core.input_pencil().topology().communicator();
         let mut outcome = StageOutcome::new(run);
-        begin_run(communicator, &self.core, direction, true, run, || {
-            self.preflight_in_place(direction, carrier, ws)
-        })?;
+        begin_run(
+            communicator,
+            &self.core,
+            direction,
+            true,
+            run,
+            engine,
+            || self.preflight_in_place(direction, carrier, ws),
+        )?;
 
         let target = match direction {
             RunDirection::Forward => CarrierState::Output,
@@ -482,7 +557,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         // panic from a local backend call.
         #[cfg(test)]
         super::collections::consume_in_place_panic();
-        self.run_in_place(direction, &mut outcome, carrier, ws)?;
+        self.run_in_place(direction, &mut outcome, carrier, ws, engine)?;
         // The carrier commits only after the agreement, so one rank's failure
         // leaves it poisoned on every rank instead of half transformed.
         outcome.agree(communicator)?;
@@ -496,6 +571,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         outcome: &mut StageOutcome<N>,
         carrier: &mut MpiFftInPlaceArray<T, N, M>,
         ws: &mut MpiFftWorkspace<T, N, M>,
+        engine: &mut CpuEngine,
     ) -> Result<(), MpiFftError> {
         let core = &self.core;
         let transpose = &mut ws.transpose;
@@ -519,7 +595,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
             core.stages.len() - 1
         };
         outcome.stage(first, || {
-            self.stage_on(first, direction, &mut carrier.array)
+            self.stage_on(first, direction, &mut carrier.array, engine)
         });
         let steps = core.transitions.len();
         for k in 0..steps {
@@ -537,7 +613,9 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
                 transpose,
                 Some(step),
             )?;
-            outcome.stage(exit, || self.stage_on(exit, direction, &mut carrier.array));
+            outcome.stage(exit, || {
+                self.stage_on(exit, direction, &mut carrier.array, engine)
+            });
         }
         if direction == RunDirection::Inverse && has_init {
             run_transition(

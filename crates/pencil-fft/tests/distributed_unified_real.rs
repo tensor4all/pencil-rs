@@ -16,8 +16,8 @@ use array::elem_array;
 use mpi::{collective::SystemOperation, datatype::Equivalence, traits::*};
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::{
-    Complex, DistributedLayout, FftError, FftNorm, FftReal, FftnOptions, MpiFftError, MpiFftPlan,
-    MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace, TransposeMethod,
+    Complex, CpuEngine, DistributedLayout, FftError, FftNorm, FftReal, FftnOptions, MpiFftError,
+    MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace, TransposeMethod,
 };
 use tenferro_tensor::TensorScalar;
 
@@ -174,10 +174,12 @@ fn run_dir<S, D, const N: usize, const M: usize>(
     layout: DistributedLayout,
     check_untimed_none: bool,
     label: &str,
+    engine: &mut CpuEngine,
     mut exec: impl FnMut(
         &PencilArray<S, N, M>,
         &mut PencilArray<D, N, M>,
         &MpiFftRunOptions,
+        &mut CpuEngine,
     ) -> MpiFftRunReport<N>,
 ) -> PencilArray<D, N, M>
 where
@@ -186,7 +188,7 @@ where
 {
     let before = src.as_slice().to_vec();
     let mut out = elem_array(dst_pencil, extra, dst_zero, label);
-    let report = exec(src, &mut out, &MpiFftRunOptions::default());
+    let report = exec(src, &mut out, &MpiFftRunOptions::default(), engine);
     if check_untimed_none {
         assert_eq!(report.timing, None, "{label}: untimed reports none");
     }
@@ -196,7 +198,7 @@ where
     for (tag, opts) in [("", Some(timed)), ("overlap ", overlap_run(layout, timed))] {
         if let Some(opts) = opts {
             let mut timed_out = elem_array(dst_pencil, extra, dst_zero, label);
-            let r = exec(src, &mut timed_out, &opts);
+            let r = exec(src, &mut timed_out, &opts, engine);
             assert_eq!(src.as_slice(), before, "{label}: modified source");
             assert_eq!(
                 timed_out.as_slice(),
@@ -216,6 +218,7 @@ fn real_case<R: Real, const N: usize, const M: usize>(
     axes: &[isize],
     extra: &ExtraShape,
     layout: DistributedLayout,
+    engine: &mut CpuEngine,
 ) where
     Complex<R>: Equivalence + TensorScalar,
 {
@@ -250,6 +253,7 @@ fn real_case<R: Real, const N: usize, const M: usize>(
             extra.clone(),
             &options,
             layout,
+            Ok(engine),
         )
         .unwrap();
         assert_eq!(
@@ -272,7 +276,11 @@ fn real_case<R: Real, const N: usize, const M: usize>(
             layout,
             true,
             &fwd_label,
-            |s, out, opts| plan.forward_into(s, out, &mut workspace, opts).unwrap(),
+            engine,
+            |s, out, opts, engine| {
+                plan.forward_into(s, out, &mut workspace, opts, engine)
+                    .unwrap()
+            },
         );
         check_complex(&fwd_label, &mut spectrum_out, |b, k| {
             spectrum_at(b, k) * rfft_scale
@@ -280,7 +288,7 @@ fn real_case<R: Real, const N: usize, const M: usize>(
 
         let mut restored = elem_array(plan.input_pencil(), extra, R::zero(), "restored");
         let spectrum_before = spectrum_out.as_slice().to_vec();
-        plan.inverse_into(&spectrum_out, &mut restored, &mut workspace, &run)
+        plan.inverse_into(&spectrum_out, &mut restored, &mut workspace, &run, engine)
             .unwrap();
         assert_eq!(
             spectrum_out.as_slice(),
@@ -306,7 +314,11 @@ fn real_case<R: Real, const N: usize, const M: usize>(
             layout,
             false,
             &inv_label,
-            |s, out, opts| plan.inverse_into(s, out, &mut workspace, opts).unwrap(),
+            engine,
+            |s, out, opts, engine| {
+                plan.inverse_into(s, out, &mut workspace, opts, engine)
+                    .unwrap()
+            },
         );
         check_real(&inv_label, &mut restored, |b, x| {
             signal_at(b, x) * irfft_scale * lengths
@@ -326,6 +338,7 @@ fn real_case<R: Real, const N: usize, const M: usize>(
             extra.clone(),
             &options,
             layout,
+            Ok(engine),
         )
         .unwrap();
         assert_eq!(plan.output_pencil().global_shape(), &real_shape, "{case}");
@@ -343,7 +356,11 @@ fn real_case<R: Real, const N: usize, const M: usize>(
             layout,
             false,
             &c2r_fwd,
-            |s, out, opts| plan.forward_into(s, out, &mut workspace, opts).unwrap(),
+            engine,
+            |s, out, opts, engine| {
+                plan.forward_into(s, out, &mut workspace, opts, engine)
+                    .unwrap()
+            },
         );
         check_real(&c2r_fwd, &mut output, |b, x| {
             signal_at(b, x) * irfft_scale * lengths
@@ -360,12 +377,16 @@ fn real_case<R: Real, const N: usize, const M: usize>(
             layout,
             false,
             &c2r_inv,
-            |s, out, opts| plan.inverse_into(s, out, &mut workspace, opts).unwrap(),
+            engine,
+            |s, out, opts, engine| {
+                plan.inverse_into(s, out, &mut workspace, opts, engine)
+                    .unwrap()
+            },
         );
         check_complex(&c2r_inv, &mut recovered, |b, k| {
             spectrum_at(b, k) * rfft_scale
         });
-        plan.forward_into(&recovered, &mut output, &mut workspace, &run)
+        plan.forward_into(&recovered, &mut output, &mut workspace, &run, engine)
             .unwrap();
         check_real(
             &format!("{case} c2r round trip {norm:?}"),
@@ -396,7 +417,7 @@ fn assert_rejected_sentinel<R: Real>(
     }
 }
 
-fn overlap_spectrum_sentinel<R: Real>(two: &Arc<MpiTopology<2>>)
+fn overlap_spectrum_sentinel<R: Real>(two: &Arc<MpiTopology<2>>, engine: &mut CpuEngine)
 where
     Complex<R>: Equivalence + TensorScalar,
 {
@@ -414,9 +435,11 @@ where
         dst_p: &Arc<Pencil<3, 2>>,
         extra: &ExtraShape,
         label: &str,
+        engine: &mut CpuEngine,
         mut exec: impl FnMut(
             &PencilArray<Complex<R>, 3, 2>,
             &mut PencilArray<R, 3, 2>,
+            &mut CpuEngine,
         ) -> Result<MpiFftRunReport<3>, MpiFftError>,
     ) {
         let sentinel = real::<R>(-7.25);
@@ -427,14 +450,14 @@ where
             label,
         );
         let mut dst = elem_array(dst_p, extra, sentinel, label);
-        let res = exec(&bad, &mut dst).map(|_| ());
+        let res = exec(&bad, &mut dst, engine).map(|_| ());
         assert!(
             matches!(res, Err(MpiFftError::InvalidSpectrum)),
             "{label}: accepted a NaN DC plane"
         );
         assert_rejected_sentinel(&res, dst.as_slice(), sentinel, label);
         let good = elem_array(src_p, extra, Complex::new(R::zero(), R::zero()), label);
-        exec(&good, &mut dst).expect("the accepted overlapped run failed");
+        exec(&good, &mut dst, engine).expect("the accepted overlapped run failed");
     }
 
     let r2c = MpiFftPlan::<R, Complex<R>, 3, 2>::rfftn(
@@ -442,6 +465,7 @@ where
         extra.clone(),
         &FftnOptions::default(),
         layout,
+        Ok(engine),
     )
     .unwrap();
     let mut r2c_ws = r2c.allocate_workspace().unwrap();
@@ -450,7 +474,8 @@ where
         r2c.input_pencil(),
         &extra,
         "overlapped r2c inverse",
-        |s, d| r2c.inverse_into(s, d, &mut r2c_ws, &run),
+        engine,
+        |s, d, engine| r2c.inverse_into(s, d, &mut r2c_ws, &run, engine),
     );
 
     let c2r = MpiFftPlan::<Complex<R>, R, 3, 2>::irfftn(
@@ -458,6 +483,7 @@ where
         extra.clone(),
         &FftnOptions::default().shape(Some(real_shape.to_vec())),
         layout,
+        Ok(engine),
     )
     .unwrap();
     let mut c2r_ws = c2r.allocate_workspace().unwrap();
@@ -466,12 +492,17 @@ where
         c2r.output_pencil(),
         &extra,
         "overlapped c2r forward",
-        |s, d| c2r.forward_into(s, d, &mut c2r_ws, &run),
+        engine,
+        |s, d, engine| c2r.forward_into(s, d, &mut c2r_ws, &run, engine),
     );
 }
 
-fn matrix<R: Real>(one: &Arc<MpiTopology<1>>, two: &Arc<MpiTopology<2>>, ranks: usize)
-where
+fn matrix<R: Real>(
+    one: &Arc<MpiTopology<1>>,
+    two: &Arc<MpiTopology<2>>,
+    ranks: usize,
+    engine: &mut CpuEngine,
+) where
     Complex<R>: Equivalence + TensorScalar,
 {
     let scalar = ExtraShape::scalar();
@@ -492,14 +523,14 @@ where
                 ([1, 3, 2], &[0], &batches),
                 ([2, 3, 6], &[-1], &scalar),
             ] {
-                real_case::<R, 3, 1>(one, shape, axes, extra, layout);
+                real_case::<R, 3, 1>(one, shape, axes, extra, layout, engine);
             }
             for n in [1, 2, 5, 6] {
-                real_case::<R, 3, 2>(two, [2, 3, n], &[], &batches, layout);
-                real_case::<R, 3, 2>(two, [n, 2, 3], &[1, 2, 0], &scalar, layout);
+                real_case::<R, 3, 2>(two, [2, 3, n], &[], &batches, layout, engine);
+                real_case::<R, 3, 2>(two, [n, 2, 3], &[1, 2, 0], &scalar, layout, engine);
             }
-            real_case::<R, 3, 2>(two, [1, 2, 3], &[], &empty, layout);
-            real_case::<R, 4, 1>(one, [2, 5, 2, 3], &[3, 1], &scalar, layout);
+            real_case::<R, 3, 2>(two, [1, 2, 3], &[], &empty, layout, engine);
+            real_case::<R, 4, 1>(one, [2, 5, 2, 3], &[3, 1], &scalar, layout, engine);
         }
     }
 }
@@ -533,7 +564,7 @@ fn unchanged<R: Real>(actual: &[Complex<R>], expected: &[Complex<R>]) -> bool {
 /// a rejection decided on the lowest DC owner's data alone, the sentinel
 /// output, workspace reuse, the unchecked final bin of an odd length, and the
 /// absolute tolerance in input units at every normalization.
-fn spectrum_checks<R: Real>(two: &Arc<MpiTopology<2>>, rank: i32)
+fn spectrum_checks<R: Real>(two: &Arc<MpiTopology<2>>, rank: i32, engine: &mut CpuEngine)
 where
     Complex<R>: Equivalence + TensorScalar,
 {
@@ -554,6 +585,7 @@ where
                 extra.clone(),
                 &options,
                 DistributedLayout::default(),
+                Ok(engine),
             )
             .unwrap();
             let c2r = MpiFftPlan::<Complex<R>, R, 3, 2>::irfftn(
@@ -561,45 +593,45 @@ where
                 extra.clone(),
                 &options.clone().shape(Some(real_shape.to_vec())),
                 DistributedLayout::default(),
+                Ok(engine),
             )
             .unwrap();
             let mut r2c_ws = r2c.allocate_workspace().unwrap();
             let mut c2r_ws = c2r.allocate_workspace().unwrap();
             let case = format!("{} n={n} {norm:?}", std::any::type_name::<R>());
-            let mut run_both =
-                |accept: bool,
-                 name: &str,
-                 r2c_src: &PencilArray<Complex<R>, 3, 2>,
-                 c2r_src: &PencilArray<Complex<R>, 3, 2>| {
-                    let mut r2c_out = elem_array(r2c.input_pencil(), &extra, sentinel, name);
-                    let mut c2r_out = elem_array(c2r.output_pencil(), &extra, sentinel, name);
-                    let (r2c_before, c2r_before) =
-                        (r2c_src.as_slice().to_vec(), c2r_src.as_slice().to_vec());
-                    let results = [
-                        r2c.inverse_into(r2c_src, &mut r2c_out, &mut r2c_ws, &run)
-                            .map(|_| ()),
-                        c2r.forward_into(c2r_src, &mut c2r_out, &mut c2r_ws, &run)
-                            .map(|_| ()),
-                    ];
-                    assert!(
-                        unchanged(r2c_src.as_slice(), &r2c_before)
-                            && unchanged(c2r_src.as_slice(), &c2r_before),
-                        "{name}: source kept"
-                    );
-                    for (result, output) in
-                        results.iter().zip([r2c_out.as_slice(), c2r_out.as_slice()])
-                    {
-                        assert_rejected_sentinel(result, output, sentinel, name);
-                        if accept {
-                            assert!(result.is_ok(), "{case} {name}: {result:?}");
-                        } else {
-                            assert!(
-                                matches!(result, Err(MpiFftError::InvalidSpectrum)),
-                                "{case} {name}: {result:?}"
-                            );
-                        }
+            let mut run_both = |accept: bool,
+                                name: &str,
+                                r2c_src: &PencilArray<Complex<R>, 3, 2>,
+                                c2r_src: &PencilArray<Complex<R>, 3, 2>,
+                                engine: &mut CpuEngine| {
+                let mut r2c_out = elem_array(r2c.input_pencil(), &extra, sentinel, name);
+                let mut c2r_out = elem_array(c2r.output_pencil(), &extra, sentinel, name);
+                let (r2c_before, c2r_before) =
+                    (r2c_src.as_slice().to_vec(), c2r_src.as_slice().to_vec());
+                let results = [
+                    r2c.inverse_into(r2c_src, &mut r2c_out, &mut r2c_ws, &run, engine)
+                        .map(|_| ()),
+                    c2r.forward_into(c2r_src, &mut c2r_out, &mut c2r_ws, &run, engine)
+                        .map(|_| ()),
+                ];
+                assert!(
+                    unchanged(r2c_src.as_slice(), &r2c_before)
+                        && unchanged(c2r_src.as_slice(), &c2r_before),
+                    "{name}: source kept"
+                );
+                for (result, output) in results.iter().zip([r2c_out.as_slice(), c2r_out.as_slice()])
+                {
+                    assert_rejected_sentinel(result, output, sentinel, name);
+                    if accept {
+                        assert!(result.is_ok(), "{case} {name}: {result:?}");
+                    } else {
+                        assert!(
+                            matches!(result, Err(MpiFftError::InvalidSpectrum)),
+                            "{case} {name}: {result:?}"
+                        );
                     }
-                };
+                }
+            };
             let fill = |plan_pencil: &Arc<Pencil<3, 2>>, edit: Edit<'_, R>| {
                 filled_array(plan_pencil, &extra, zero, |batch, k| {
                     let mut value = complex(spectrum(batch, k, real_shape, mask));
@@ -625,6 +657,7 @@ where
                 "accepted noise",
                 &fill(r2c.output_pencil(), &noisy),
                 &fill(c2r.input_pencil(), &noisy),
+                engine,
             );
 
             for (name, bad) in [
@@ -652,6 +685,7 @@ where
                     name,
                     &corrupted(r2c.output_pencil()),
                     &corrupted(c2r.input_pencil()),
+                    engine,
                 );
                 let clean = |_: usize, _: [usize; 3], _: &mut Complex<R>| {};
                 run_both(
@@ -659,6 +693,7 @@ where
                     "rerun after a rejection",
                     &fill(r2c.output_pencil(), &clean),
                     &fill(c2r.input_pencil(), &clean),
+                    engine,
                 );
             }
 
@@ -674,6 +709,7 @@ where
                     "odd final bin",
                     &fill(r2c.output_pencil(), &odd),
                     &fill(c2r.input_pencil(), &odd),
+                    engine,
                 );
             }
 
@@ -699,6 +735,7 @@ where
                     &format!("absolute tolerance x{factor}"),
                     &fill(r2c.output_pencil(), &edit),
                     &fill(c2r.input_pencil(), &edit),
+                    engine,
                 );
             }
         }
@@ -706,59 +743,70 @@ where
 }
 
 /// Rank-local option errors and descriptor mismatches fail on every rank.
-fn agreement_checks(one: &Arc<MpiTopology<1>>, rank: i32, ranks: usize) {
+fn agreement_checks(one: &Arc<MpiTopology<1>>, rank: i32, ranks: usize, engine: &mut CpuEngine) {
     let extra = ExtraShape::scalar();
     let complex_shape = [4, 3, ranks];
-    let new_c2r = |options: &FftnOptions| {
+    let new_c2r = |options: &FftnOptions, engine: &mut CpuEngine| {
         MpiFftPlan::<Complex<f64>, f64, 3, 1>::irfftn(
             Pencil::new_default(Arc::clone(one), complex_shape).unwrap(),
             extra.clone(),
             options,
             DistributedLayout::default(),
+            Ok(engine),
         )
     };
-    let new_r2c = |options: &FftnOptions| {
+    let new_r2c = |options: &FftnOptions, engine: &mut CpuEngine| {
         MpiFftPlan::<f64, Complex<f64>, 3, 1>::rfftn(
             Pencil::new_default(Arc::clone(one), [4, 3, ranks]).unwrap(),
             extra.clone(),
             options,
             DistributedLayout::default(),
+            Ok(engine),
         )
     };
     let c2r = |shape: Vec<usize>| FftnOptions::default().axes(vec![2, 0]).shape(Some(shape));
 
     for bad_shape in [FftnOptions::default(), c2r(vec![4]), c2r(vec![ranks, 0])] {
         assert!(matches!(
-            new_c2r(&bad_shape),
+            new_c2r(&bad_shape, engine),
             Err(MpiFftError::InvalidShape)
         ));
     }
     for padded in [c2r(vec![ranks, 8]), c2r(vec![ranks + 1, 6])] {
         assert!(matches!(
-            new_c2r(&padded),
+            new_c2r(&padded, engine),
             Err(MpiFftError::Unsupported("a padded or cropped transform"))
         ));
     }
     assert!(matches!(
-        new_c2r(&c2r(vec![ranks, 6]).axes(vec![2, 2])),
+        new_c2r(&c2r(vec![ranks, 6]).axes(vec![2, 2]), engine),
         Err(MpiFftError::DuplicateAxes { axis: 2 })
     ));
     assert!(matches!(
-        new_r2c(&FftnOptions::default().shape(Some(vec![4, 3, ranks]))),
+        new_r2c(
+            &FftnOptions::default().shape(Some(vec![4, 3, ranks])),
+            engine
+        ),
         Err(MpiFftError::Unsupported("a padded or cropped transform"))
     ));
     assert!(matches!(
-        new_r2c(&FftnOptions::default().axes(vec![3])),
+        new_r2c(&FftnOptions::default().axes(vec![3]), engine),
         Err(MpiFftError::InvalidAxes { axis: 3 })
     ));
     let even = c2r(vec![ranks, 6]);
     let odd = c2r(vec![ranks, 7]);
     assert_eq!(
-        new_c2r(&even).unwrap().output_pencil().global_shape(),
+        new_c2r(&even, engine)
+            .unwrap()
+            .output_pencil()
+            .global_shape(),
         &[6, 3, ranks]
     );
     assert_eq!(
-        new_c2r(&odd).unwrap().output_pencil().global_shape(),
+        new_c2r(&odd, engine)
+            .unwrap()
+            .output_pencil()
+            .global_shape(),
         &[7, 3, ranks]
     );
 
@@ -767,22 +815,25 @@ fn agreement_checks(one: &Arc<MpiTopology<1>>, rank: i32, ranks: usize) {
     } else {
         even.clone()
     };
-    match new_c2r(&local) {
+    match new_c2r(&local, engine) {
         Err(MpiFftError::InvalidShape) => assert_eq!(rank, 0),
         Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed)) => assert_ne!(rank, 0),
         other => panic!("unexpected one-rank shape result: {:?}", other.err()),
     }
     if ranks > 1 {
         mismatch::assert_descriptor_mismatch(
-            new_c2r(if rank == 0 { &even } else { &odd }),
+            new_c2r(if rank == 0 { &even } else { &odd }, engine),
             "real length parity",
         );
         mismatch::assert_descriptor_mismatch(
-            new_c2r(&if rank == 0 {
-                even.clone()
-            } else {
-                even.clone().norm(FftNorm::Ortho)
-            }),
+            new_c2r(
+                &if rank == 0 {
+                    even.clone()
+                } else {
+                    even.clone().norm(FftNorm::Ortho)
+                },
+                engine,
+            ),
             "norm",
         );
         let real_axis = if rank == 0 {
@@ -790,23 +841,24 @@ fn agreement_checks(one: &Arc<MpiTopology<1>>, rank: i32, ranks: usize) {
         } else {
             FftnOptions::default().axes(vec![2, 1])
         };
-        mismatch::assert_descriptor_mismatch(new_r2c(&real_axis), "real axis");
+        mismatch::assert_descriptor_mismatch(new_r2c(&real_axis, engine), "real axis");
         let family = if rank == 0 {
-            new_r2c(&FftnOptions::default()).map(|_| ())
+            new_r2c(&FftnOptions::default(), engine).map(|_| ())
         } else {
             MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::fftn(
                 Pencil::new_default(Arc::clone(one), [4, 3, ranks]).unwrap(),
                 extra.clone(),
                 &FftnOptions::default(),
                 DistributedLayout::default(),
+                Ok(engine),
             )
             .map(|_| ())
         };
         mismatch::assert_descriptor_mismatch(family, "family");
     }
 
-    let plan = new_c2r(&even).unwrap();
-    let other = new_c2r(&even).unwrap();
+    let plan = new_c2r(&even, engine).unwrap();
+    let other = new_c2r(&even, engine).unwrap();
     let source = elem_array(
         plan.input_pencil(),
         &extra,
@@ -820,7 +872,8 @@ fn agreement_checks(one: &Arc<MpiTopology<1>>, rank: i32, ranks: usize) {
             &source,
             &mut output,
             &mut foreign,
-            &MpiFftRunOptions::default()
+            &MpiFftRunOptions::default(),
+            engine,
         ),
         Err(MpiFftError::Fft(FftError::WorkspaceMismatch))
     ));
@@ -833,10 +886,11 @@ fn agreement_checks(one: &Arc<MpiTopology<1>>, rank: i32, ranks: usize) {
         &mut untimed,
         &mut workspace,
         &MpiFftRunOptions::default(),
+        engine,
     )
     .unwrap();
     let report = plan
-        .forward_into(&source, &mut output, &mut workspace, &timing)
+        .forward_into(&source, &mut output, &mut workspace, &timing, engine)
         .unwrap();
     assert_eq!(
         output.as_slice(),
@@ -865,13 +919,14 @@ fn distributed_unified_real_one_mpi_binary() {
             },
         )
         .unwrap();
-        agreement_checks(&one, rank, ranks);
-        spectrum_checks::<f64>(&two, rank);
-        spectrum_checks::<f32>(&two, rank);
-        overlap_spectrum_sentinel::<f64>(&two);
-        overlap_spectrum_sentinel::<f32>(&two);
-        matrix::<f64>(&one, &two, ranks);
-        matrix::<f32>(&one, &two, ranks);
+        let mut engine = CpuEngine::serial();
+        agreement_checks(&one, rank, ranks, &mut engine);
+        spectrum_checks::<f64>(&two, rank, &mut engine);
+        spectrum_checks::<f32>(&two, rank, &mut engine);
+        overlap_spectrum_sentinel::<f64>(&two, &mut engine);
+        overlap_spectrum_sentinel::<f32>(&two, &mut engine);
+        matrix::<f64>(&one, &two, ranks, &mut engine);
+        matrix::<f32>(&one, &two, ranks, &mut engine);
     }
     drop(universe);
 }

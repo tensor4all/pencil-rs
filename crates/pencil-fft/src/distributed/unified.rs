@@ -191,7 +191,11 @@ pub enum MpiFftError {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
-    /// Rank-local FFTW load failure passed into `*_with_engine` (preserving [`std::error::Error::source`]).
+    /// A caller-supplied [`CpuEngine`] is broken and cannot run operations.
+    #[error("the caller's CpuEngine is broken")]
+    BrokenEngine,
+
+    /// Rank-local engine setup error passed into a plan constructor (preserving [`std::error::Error::source`]).
     #[cfg(feature = "fftw")]
     #[error("FFTW provider setup failed: {0}")]
     Fftw(#[from] tenferro_fft::FftwError),
@@ -238,13 +242,13 @@ impl BackendSpec {
     }
 }
 
-// Empty ranks must reject an unrecognized provider even though they do not
-// enter the backend during warm-up.
+// Empty ranks must reject an unrecognized provider or broken engine even
+// though they do not enter the backend during warm-up.
 fn classify_engine(engine: &CpuEngine) -> Result<BackendSpec, MpiFftError> {
-    if engine.num_threads() != 1 {
-        return Err(MpiFftError::Unsupported("a multi-threaded CpuEngine"));
+    if engine.is_broken() {
+        return Err(MpiFftError::BrokenEngine);
     }
-    if let Some(backend) = installed_backend(engine) {
+    if let Some(backend) = installed_backend(engine)? {
         return Ok(backend);
     }
     if engine.fft_provider().is_some() {
@@ -255,23 +259,39 @@ fn classify_engine(engine: &CpuEngine) -> Result<BackendSpec, MpiFftError> {
     Ok(BackendSpec::CPU)
 }
 
+fn check_execution_engine(engine: &CpuEngine, expected: BackendSpec) -> Result<(), MpiFftError> {
+    if classify_engine(engine)? != expected {
+        return Err(MpiFftError::Unsupported(
+            "a CpuEngine whose FFT provider does not match the plan",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "fftw")]
-fn installed_backend(engine: &CpuEngine) -> Option<BackendSpec> {
-    let fftw = Fftw::installed(engine)?;
+fn installed_backend(engine: &CpuEngine) -> Result<Option<BackendSpec>, MpiFftError> {
+    let Some(fftw) = Fftw::installed(engine) else {
+        return Ok(None);
+    };
+    if fftw.threads().get() > 1 && engine.num_threads() > 1 {
+        return Err(MpiFftError::Unsupported(
+            "a CpuEngine combining multi-threaded workers and multi-threaded FFTW",
+        ));
+    }
     let planning = match fftw.planning() {
         FftwPlanning::Estimate => 0,
         FftwPlanning::Measure => 1,
     };
-    Some(BackendSpec {
+    Ok(Some(BackendSpec {
         kind: BACKEND_FFTW,
         planning,
         threads: u64::try_from(fftw.threads().get()).unwrap_or(u64::MAX),
-    })
+    }))
 }
 
 #[cfg(not(feature = "fftw"))]
-fn installed_backend(_engine: &CpuEngine) -> Option<BackendSpec> {
-    None
+fn installed_backend(_engine: &CpuEngine) -> Result<Option<BackendSpec>, MpiFftError> {
+    Ok(None)
 }
 
 /// The direction of one execution.
@@ -373,20 +393,15 @@ struct UnifiedStage<const N: usize, const M: usize> {
     output: Arc<Pencil<N, M>>,
 }
 
-/// The plan-owned local backend: one serial engine and one executor.
-struct LocalExec(Mutex<(FftExecutor, CpuEngine)>);
+/// A short-lived local execution pair: plan-owned executor and caller's engine.
+struct LocalExec<'a> {
+    executor: &'a mut FftExecutor,
+    engine: &'a mut CpuEngine,
+}
 
-impl LocalExec {
-    /// A local stage can exceed the 100 MiB default pool cap. Keep its scratch
-    /// after warm-up so the next execution does not allocate it again.
-    fn adopt(mut engine: CpuEngine) -> Self {
-        engine.set_buffer_pool_limit_bytes(usize::MAX);
-        Self(Mutex::new((FftExecutor::default(), engine)))
-    }
-
-    fn with<T>(&self, run: impl FnOnce(&mut FftExecutor, &mut CpuEngine) -> T) -> T {
-        let (executor, engine) = &mut *self.0.lock().unwrap_or_else(|e| e.into_inner());
-        run(executor, engine)
+impl<'a> LocalExec<'a> {
+    fn new(executor: &'a mut FftExecutor, engine: &'a mut CpuEngine) -> Self {
+        Self { executor, engine }
     }
 }
 
@@ -407,7 +422,8 @@ struct UnifiedCore<const N: usize, const M: usize> {
     transitions: Box<[StageTransition<N, M>]>,
     real: Option<RealBoundary<N, M>>,
     extra_shape: ExtraShape,
-    exec: LocalExec,
+    executor: Mutex<FftExecutor>,
+    backend: BackendSpec,
     fft_norm: Option<FftNorm>,
     layout: DistributedLayout,
     descriptor: Box<[u64]>,
@@ -436,6 +452,19 @@ struct RealBoundary<const N: usize, const M: usize> {
 }
 
 impl<const N: usize, const M: usize> UnifiedCore<N, M> {
+    fn with_local<T>(
+        &self,
+        engine: &mut CpuEngine,
+        run: impl FnOnce(&mut LocalExec<'_>) -> T,
+    ) -> T {
+        let mut executor = self
+            .executor
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut local = LocalExec::new(&mut executor, engine);
+        run(&mut local)
+    }
+
     fn fft_norm(&self) -> FftNorm {
         self.fft_norm
             .expect("Fourier plans have a Fourier normalization")
@@ -487,17 +516,28 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
 ///
 /// Construction and execution are collective (matching communicator context,
 /// shapes, axes, and options required; header/descriptor and preparation are
-/// agreed so rank-local rejections fail together). Owns the route, checked
-/// transitions, and a serial `CpuEngine` (`!Send` and `!Sync`); out-of-place
-/// calls never modify `src`. Same-type plans (`fftn`, `r2rn`, `dhtn`) support
-/// in-place execution; type-changing plans (`rfftn`, `irfftn`) run out of place only.
+/// agreed so rank-local rejections fail together). The plan owns the route,
+/// checked transitions, and `FftExecutor` cache. The caller lends a [`CpuEngine`]
+/// at construction and execution. Out-of-place calls never modify `src`.
+/// Same-type plans (`fftn`, `r2rn`, `dhtn`) support in-place execution;
+/// type-changing plans (`rfftn`, `irfftn`) run out of place only.
+///
+/// Construction warms both directions at the supplied engine's thread width.
+/// Local stages allocate no scratch on the first call if the warmed engine
+/// retains its plans and buffers. Another compatible engine, including one
+/// with a different CPU width, may need its own warm-up. The caller controls
+/// [`CpuEngine::set_buffer_pool_limit_bytes`].
+///
+/// With a CPU team, request at least `MPI_THREAD_FUNNELED`. Run all collectives
+/// and drop MPI objects on the initializing thread. FFTW plans with more than
+/// one native thread require a single-threaded CPU engine.
 ///
 /// # Example
 ///
 /// ```
 /// use mpi::traits::*;
 /// use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
-/// use pencil_fft::{Complex, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions};
+/// use pencil_fft::{Complex, CpuEngine, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions};
 ///
 /// fn main() -> Result<(), Box<dyn std::error::Error>> {
 ///     let universe = mpi::initialize().expect("MPI must not already be initialized");
@@ -506,8 +546,9 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
 ///     let topology = MpiTopology::<1>::new(&world, [ranks])?;
 ///     let input = Pencil::<2, 1>::new_default(topology, [4 * ranks, 4])?;
 ///     let extra = ExtraShape::scalar();
+///     let mut engine = CpuEngine::serial();
 ///     let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
-///         input, extra.clone(), &FftnOptions::default(), DistributedLayout::default(),
+///         input, extra.clone(), &FftnOptions::default(), DistributedLayout::default(), Ok(&mut engine),
 ///     )?;
 ///     let z = Complex::new(0.0, 0.0);
 ///     let mut src = PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), z)?;
@@ -516,8 +557,8 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
 ///     let mut spec = PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), z)?;
 ///     let mut out = PencilArray::from_elem(plan.input_pencil().clone(), extra, z)?;
 ///     let (mut ws, run) = (plan.allocate_workspace()?, MpiFftRunOptions::default());
-///     plan.forward_into(&src, &mut spec, &mut ws, &run)?;
-///     plan.inverse_into(&spec, &mut out, &mut ws, &run)?;
+///     plan.forward_into(&src, &mut spec, &mut ws, &run, &mut engine)?;
+///     plan.inverse_into(&spec, &mut out, &mut ws, &run, &mut engine)?;
 ///     for (a, e) in out.as_slice().iter().zip(&orig) {
 ///         assert!((a.re - e.re).abs() < 1e-9 && (a.im - e.im).abs() < 1e-9);
 ///     }
@@ -798,7 +839,7 @@ fn check_stage(a: Fold, a_len: usize, b: Fold, b_len: usize) -> Result<(), MpiFf
 /// Runs one folded complex stage on the plan's local backend, copying from
 /// `source` into `destination` first when given split buffers.
 fn run_c2c_stage<R: FftReal, const N: usize, const M: usize>(
-    exec: &LocalExec,
+    exec: &mut LocalExec<'_>,
     stage: &UnifiedStage<N, M>,
     direction: RunDirection,
     norm: FftNorm,
@@ -828,10 +869,10 @@ where
     let view = TypedTensorViewMut::from_slice(stage.fold.dims, stage.fold.strides()?, 0, data)
         .map_err(map_backend)?;
     let write = TypedTensorWrite::from_view(view).into_tensor_write();
-    exec.with(|executor, engine| match direction {
-        RunDirection::Forward => executor.fft_in_place(write, &options, engine),
-        RunDirection::Inverse => executor.ifft_in_place(write, &options, engine),
-    })
+    match direction {
+        RunDirection::Forward => exec.executor.fft_in_place(write, &options, exec.engine),
+        RunDirection::Inverse => exec.executor.ifft_in_place(write, &options, exec.engine),
+    }
     .map_err(map_backend)
 }
 
@@ -874,7 +915,7 @@ fn warm_stages<T: Clone, S>(
 /// plan-owned zero buffers with the exact shapes, returning the complex scratch
 /// buffer (empty when no stage has nonzero length) for caller reuse.
 fn warm_complex_stages<R: FftReal, const N: usize, const M: usize>(
-    exec: &LocalExec,
+    exec: &mut LocalExec<'_>,
     stages: &[UnifiedStage<N, M>],
     boundary: Option<usize>,
     norm: FftNorm,
@@ -925,7 +966,12 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         intermediate: &mut ManyPencilArray<T, N, M>,
         dst: &mut PencilArray<T, N, M>,
         transpose: &mut TransposeWorkspace<T>,
-        run_stage: impl Fn(usize, same_type::StageBuffers<'_, T>) -> Result<(), MpiFftError>,
+        engine: &mut CpuEngine,
+        mut run_stage: impl FnMut(
+            usize,
+            same_type::StageBuffers<'_, T>,
+            &mut CpuEngine,
+        ) -> Result<(), MpiFftError>,
     ) -> Result<(), MpiFftError> {
         let last = self.stages.len() - 1;
         for (index, step) in self.transitions.iter().enumerate() {
@@ -934,7 +980,11 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             if next == last && !(outcome.overlap && matches!(step, Transition::PointToPoint(_))) {
                 run_transition_into(outcome, step, intermediate, dst, transpose, Some(index))?;
                 outcome.stage(last, || {
-                    run_stage(last, same_type::StageBuffers::InPlace(dst.as_mut_slice()))
+                    run_stage(
+                        last,
+                        same_type::StageBuffers::InPlace(dst.as_mut_slice()),
+                        engine,
+                    )
                 });
             } else {
                 run_transition_and_stage(
@@ -944,7 +994,8 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                     transpose,
                     Some(index),
                     next,
-                    |src| {
+                    engine,
+                    |src, engine| {
                         run_stage(
                             next,
                             if next == last {
@@ -952,6 +1003,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                             } else {
                                 same_type::StageBuffers::InPlace(src)
                             },
+                            engine,
                         )
                     },
                 )?;
@@ -968,17 +1020,20 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         intermediate: &mut ManyPencilArray<T, N, M>,
         dst: &mut PencilArray<T, N, M>,
         transpose: &mut TransposeWorkspace<T>,
-        first_stage: impl Fn(&mut [T]) -> Result<(), MpiFftError>,
-        rest_stage: impl Fn(usize, &mut [T]) -> Result<(), MpiFftError>,
+        engine: &mut CpuEngine,
+        mut first_stage: impl FnMut(&mut [T], &mut CpuEngine) -> Result<(), MpiFftError>,
+        mut rest_stage: impl FnMut(usize, &mut [T], &mut CpuEngine) -> Result<(), MpiFftError>,
     ) -> Result<(), MpiFftError> {
         let last = self.stages.len() - 1;
         let has_init = !matches!(self.initial_transition.backward, Transition::Identity);
         if last == 0 && !has_init {
-            outcome.stage(0, || first_stage(dst.as_mut_slice()));
+            outcome.stage(0, || first_stage(dst.as_mut_slice(), engine));
             return Ok(());
         }
         outcome.stage(last, || {
-            write_stage_and_commit_layout(intermediate, &self.stages[last].output, &first_stage)
+            write_stage_and_commit_layout(intermediate, &self.stages[last].output, |target| {
+                first_stage(target, engine)
+            })
         });
         let mut wrote_dst = false;
         for index in (0..self.transitions.len()).rev() {
@@ -988,7 +1043,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                 && !(outcome.overlap && matches!(step, Transition::PointToPoint(_)))
             {
                 run_transition_into(outcome, step, intermediate, dst, transpose, Some(index))?;
-                outcome.stage(0, || rest_stage(0, dst.as_mut_slice()));
+                outcome.stage(0, || rest_stage(0, dst.as_mut_slice(), engine));
                 wrote_dst = true;
             } else {
                 run_transition_and_stage(
@@ -998,7 +1053,8 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                     transpose,
                     Some(index),
                     index,
-                    |d| rest_stage(index, d),
+                    engine,
+                    |d, engine| rest_stage(index, d, engine),
                 )?;
             }
         }
@@ -1165,9 +1221,9 @@ fn build_fft_core<R: FftReal, const N: usize, const M: usize>(
     options: &FftnOptions,
     layout: DistributedLayout,
     orientation: Option<Orientation>,
-    engine: Result<CpuEngine, MpiFftError>,
+    engine: Result<&mut CpuEngine, MpiFftError>,
     warm: impl Fn(
-        &LocalExec,
+        &mut LocalExec<'_>,
         &[UnifiedStage<N, M>],
         Option<&RealBoundary<N, M>>,
         FftNorm,
@@ -1193,14 +1249,14 @@ fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
     input: Arc<Pencil<N, M>>,
     extra: ExtraShape,
     layout: DistributedLayout,
-    engine: Result<CpuEngine, MpiFftError>,
+    engine: Result<&mut CpuEngine, MpiFftError>,
     resolve: impl FnOnce([usize; N]) -> Result<Request<N>, MpiFftError>,
     prepare: impl FnOnce(
         &Request<N>,
         &RouteParts<N, M>,
         &[UnifiedStage<N, M>],
         Option<&RealBoundary<N, M>>,
-        &LocalExec,
+        &mut LocalExec<'_>,
     ) -> Result<Local, MpiFftError>,
 ) -> Result<(UnifiedCore<N, M>, Local), MpiFftError> {
     let topology = Arc::clone(input.topology());
@@ -1215,12 +1271,11 @@ fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
     // keeps its own error, including a provider load failure, and the peers
     // return the shared precondition failure instead of entering a different
     // collective.
-    let resolved = (|| {
-        let request = resolve(global_shape)?;
+    let resolved = resolve(global_shape).and_then(move |request| {
         let engine = engine?;
-        let backend = classify_engine(&engine)?;
+        let backend = classify_engine(engine)?;
         Ok::<_, MpiFftError>((request, engine, backend))
-    })();
+    });
     let (request, engine, backend) = agree_result(communicator, resolved)?;
 
     let descriptor = expected_len.and_then(|_| {
@@ -1268,11 +1323,14 @@ fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
             )?),
             _ => None,
         };
-        let exec = LocalExec::adopt(engine);
-        let local = prepare(&request, &parts, &stages, real.as_ref(), &exec)?;
-        Ok::<_, MpiFftError>((stages, real, exec, local))
+        let mut executor = FftExecutor::default();
+        let local = {
+            let mut exec = LocalExec::new(&mut executor, engine);
+            prepare(&request, &parts, &stages, real.as_ref(), &mut exec)?
+        };
+        Ok::<_, MpiFftError>((stages, real, executor, local))
     })();
-    let (stages, mut real, exec, local) = agree_result(communicator, prepared)?;
+    let (stages, mut real, executor, local) = agree_result(communicator, prepared)?;
 
     // The initial transition of an R2C plan moves real data, so its buffers
     // are the real staging buffers instead of the complex transpose buffers.
@@ -1322,7 +1380,8 @@ fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
             transitions: transitions.into_boxed_slice(),
             real,
             extra_shape: extra,
-            exec,
+            executor: Mutex::new(executor),
+            backend,
             fft_norm: match request {
                 Request::Fft { norm, .. } => Some(norm),
                 Request::RealSame { .. } => None,
@@ -1340,8 +1399,13 @@ impl<R: FftReal, const N: usize, const M: usize> MpiFftPlan<Complex<R>, Complex<
 where
     Complex<R>: Equivalence + TensorScalar,
 {
-    /// Collectively builds a complex plan using an owned serial [`CpuEngine`]
-    /// (see [`MpiFftPlan::fftn_with_engine`] for custom/FFTW engines).
+    /// Collectively builds a complex plan using the caller-owned `engine`.
+    ///
+    /// Pass `Ok(&mut engine)` or a local setup error. Do not return early on
+    /// one rank if loading FFTW fails: the constructor propagates rejection
+    /// to all ranks. Provider kind, planning mode, and FFTW thread count are
+    /// part of the agreed descriptor (`CollectiveDescriptorMismatch` on
+    /// mismatch); CPU worker width is not.
     ///
     /// [`FftnOptions::axes`] indexes logical spatial axes `0..N` (negatives
     /// count from `N`; empty selects all spatial axes; extra axes are never
@@ -1353,36 +1417,17 @@ where
     ///
     /// Collectively returns [`MpiFftError::Unsupported`] when `shape` is set,
     /// [`MpiFftError::InvalidAxes`] or [`MpiFftError::DuplicateAxes`] for bad
-    /// axes, [`MpiFftError::Backend`] on stage warm-up failure, and
-    /// [`FftError`] variants for descriptor, route, or preparation failures.
+    /// axes, [`MpiFftError::BrokenEngine`] for a broken engine,
+    /// [`MpiFftError::Unsupported`] for unknown providers or dual thread pools,
+    /// this rank's engine setup error (with `fftw`), [`MpiFftError::Backend`]
+    /// on stage warm-up failure, and [`FftError`] variants for descriptor,
+    /// route, or preparation failures.
     pub fn fftn(
         input: Arc<Pencil<N, M>>,
         extra: ExtraShape,
         options: &FftnOptions,
         layout: DistributedLayout,
-    ) -> Result<Self, MpiFftError> {
-        Self::fftn_with_engine(input, extra, options, layout, Ok(CpuEngine::serial()))
-    }
-
-    /// Collectively builds a complex plan taking ownership of a serial `engine`
-    /// (`num_threads() == 1`; raises buffer retention for allocation-free stages).
-    ///
-    /// Pass `Result<CpuEngine, MpiFftError>` (e.g. from `Fftw::load(...)`) so a
-    /// rank-local load failure is agreed rather than falling back to CPU while
-    /// peers run FFTW. Provider kind, planning mode, and FFTW thread count are
-    /// part of the agreed descriptor (`CollectiveDescriptorMismatch` on mismatch).
-    ///
-    /// # Errors
-    ///
-    /// Collectively returns [`MpiFftPlan::fftn`]'s errors, this rank's FFTW
-    /// load error (with `fftw`, while peers get [`FftError::CollectivePreconditionFailed`]),
-    /// or [`MpiFftError::Unsupported`] for non-serial engines or unknown providers.
-    pub fn fftn_with_engine(
-        input: Arc<Pencil<N, M>>,
-        extra: ExtraShape,
-        options: &FftnOptions,
-        layout: DistributedLayout,
-        engine: Result<CpuEngine, MpiFftError>,
+        engine: Result<&mut CpuEngine, MpiFftError>,
     ) -> Result<Self, MpiFftError> {
         build_fft_core::<R, N, M>(
             input,
@@ -1562,6 +1607,7 @@ fn begin_run<const N: usize, const M: usize>(
     direction: RunDirection,
     in_place: bool,
     run: MpiFftRunOptions,
+    engine: &CpuEngine,
     preflight: impl FnOnce() -> Result<(), MpiFftError>,
 ) -> Result<(), MpiFftError> {
     agree_execution_descriptor_and_preflight::<MpiFftError, N, M>(
@@ -1569,7 +1615,10 @@ fn begin_run<const N: usize, const M: usize>(
         run.operation_word(direction.operation(in_place)),
         &core.descriptor,
         || run.validate(in_place, core.layout.transpose_method),
-        preflight,
+        || {
+            check_execution_engine(engine, core.backend)?;
+            preflight()
+        },
     )
 }
 
@@ -1583,21 +1632,23 @@ fn execute_out_of_place<A, B, T, S, const N: usize, const M: usize>(
     dst: &mut PencilArray<B, N, M>,
     ws: &mut MpiFftWorkspace<T, N, M, S>,
     run: MpiFftRunOptions,
+    engine: &mut CpuEngine,
     extra_preflight: impl FnOnce(&MpiFftWorkspace<T, N, M, S>) -> Result<(), MpiFftError>,
     body: impl FnOnce(
         &mut StageOutcome<N>,
         &PencilArray<A, N, M>,
         &mut PencilArray<B, N, M>,
         &mut MpiFftWorkspace<T, N, M, S>,
+        &mut CpuEngine,
     ) -> Result<(), MpiFftError>,
 ) -> Result<MpiFftRunReport<N>, MpiFftError> {
     let communicator = core.input_pencil().topology().communicator();
     let mut outcome = StageOutcome::new(run);
-    begin_run(communicator, core, direction, false, run, || {
+    begin_run(communicator, core, direction, false, run, engine, || {
         preflight_out_of_place(core, direction, src, dst, ws)?;
         extra_preflight(ws)
     })?;
-    body(&mut outcome, src, dst, ws)?;
+    body(&mut outcome, src, dst, ws, engine)?;
     outcome.agree(communicator)?;
     Ok(outcome.report(core.stages.len()))
 }
@@ -1763,7 +1814,8 @@ fn run_transition_and_stage<T, const N: usize, const M: usize>(
     workspace: &mut TransposeWorkspace<T>,
     transition_slot: Option<usize>,
     stage_slot: usize,
-    stage: impl FnOnce(&mut [T]) -> Result<(), MpiFftError>,
+    engine: &mut CpuEngine,
+    stage: impl FnOnce(&mut [T], &mut CpuEngine) -> Result<(), MpiFftError>,
 ) -> Result<(), MpiFftError>
 where
     T: Equivalence + Copy + Clone,
@@ -1782,7 +1834,7 @@ where
         )?;
         outcome.stage(stage_slot, || {
             let mut active = intermediate.active_view_mut().map_err(map_array)?;
-            stage(active.as_mut_slice())
+            stage(active.as_mut_slice(), engine)
         });
         return Ok(());
     };
@@ -1796,7 +1848,7 @@ where
         if consume_overlap_panic() {
             panic!("injected overlap callback panic");
         }
-        outcome.stage(stage_slot, || stage(data));
+        outcome.stage(stage_slot, || stage(data, engine));
         Ok::<(), Infallible>(())
     })
     .map_err(|overlap| match overlap {

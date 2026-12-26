@@ -9,7 +9,7 @@ use super::{
 use mpi::traits::*;
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::{
-    DhtnOptions, DistributedLayout, MpiFftError, MpiFftPlan, MpiFftRunOptions, R2rNorm,
+    CpuEngine, DhtnOptions, DistributedLayout, MpiFftError, MpiFftPlan, MpiFftRunOptions, R2rNorm,
     R2rnOptions, TransposeMethod,
 };
 use std::sync::Arc;
@@ -24,26 +24,27 @@ fn point_to_point(permute_dims: bool) -> DistributedLayout {
 
 /// An empty axis list selects every axis, so it matches the explicit full list
 /// and applies the full Hartley transform in place too.
-pub(super) fn empty_axes_select_every_axis(topology: &Arc<MpiTopology<1>>) {
+pub(super) fn empty_axes_select_every_axis(topology: &Arc<MpiTopology<1>>, engine: &mut CpuEngine) {
     const SHAPE: [usize; 3] = [5, 4, 3];
     let extra = ExtraShape::scalar();
     let layout = point_to_point(false);
-    let plan = |axes: Vec<isize>| {
+    let plan = |axes: Vec<isize>, engine: &mut CpuEngine| {
         MpiFftPlan::<f64, f64, 3, 1>::dhtn(
             Pencil::new_default(topology.clone(), SHAPE).unwrap(),
             extra.clone(),
             &DhtnOptions::default().axes(axes),
             layout,
+            Ok(engine),
         )
         .unwrap()
     };
-    let empty = plan(Vec::new());
-    let full = plan(vec![0, 1, 2]);
+    let empty = plan(Vec::new(), engine);
+    let full = plan(vec![0, 1, 2], engine);
     assert!(empty.input_pencil().same_layout(full.input_pencil()));
     assert!(empty.output_pencil().same_layout(full.output_pencil()));
 
     let values = value_tensor::<f64, 3>(SHAPE, extra.dimensions(), 4.0);
-    let forward = |plan: &MpiFftPlan<f64, f64, 3, 1>| {
+    let forward = |plan: &MpiFftPlan<f64, f64, 3, 1>, engine: &mut CpuEngine| {
         let mut source =
             PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), 0.0).unwrap();
         fill_slice(source.as_mut_slice(), plan.input_pencil(), &extra, &values);
@@ -55,13 +56,14 @@ pub(super) fn empty_axes_select_every_axis(topology: &Arc<MpiTopology<1>>) {
             &mut output,
             &mut workspace,
             &MpiFftRunOptions::default(),
+            engine,
         )
         .unwrap();
         output
     };
     let expected = dht_oracle(&values, SHAPE, extra.dimensions(), [true; 3], false);
-    let empty_output = forward(&empty);
-    let full_output = forward(&full);
+    let empty_output = forward(&empty, engine);
+    let full_output = forward(&full, engine);
     assert_eq!(
         empty_output.as_slice(),
         full_output.as_slice(),
@@ -82,7 +84,12 @@ pub(super) fn empty_axes_select_every_axis(topology: &Arc<MpiTopology<1>>) {
     }
     let mut in_place = empty.allocate_in_place_workspace().unwrap();
     empty
-        .forward_in_place(&mut carrier, &mut in_place, &MpiFftRunOptions::default())
+        .forward_in_place(
+            &mut carrier,
+            &mut in_place,
+            &MpiFftRunOptions::default(),
+            engine,
+        )
         .unwrap();
     let actual = carrier.view().unwrap();
     check_slice(
@@ -100,6 +107,7 @@ pub(super) fn empty_axes_select_every_axis(topology: &Arc<MpiTopology<1>>) {
 pub(super) fn negative_collective_cases(
     world: &mpi::topology::SimpleCommunicator,
     topology: &Arc<MpiTopology<1>>,
+    engine: &mut CpuEngine,
 ) {
     let rank = world.rank();
     let size = world.size();
@@ -107,39 +115,40 @@ pub(super) fn negative_collective_cases(
     let extra = ExtraShape::scalar();
 
     for layout in [point_to_point(true), DistributedLayout::default()] {
-        let hartley = |shape: [usize; 2]| {
+        let hartley = |shape: [usize; 2], engine: &mut CpuEngine| {
             MpiFftPlan::<f64, f64, 2, 1>::dhtn(
                 Pencil::new_default(topology.clone(), shape).unwrap(),
                 extra.clone(),
                 &DhtnOptions::default().axes(vec![0]),
                 layout,
+                Ok(engine),
             )
             .unwrap()
         };
-        let plan = hartley(SHAPE);
+        let plan = hartley(SHAPE, engine);
         let mut workspace = plan.allocate_in_place_workspace().unwrap();
         let run = MpiFftRunOptions::default();
 
         let mut carrier = plan.allocate_in_place().unwrap();
         let before = carrier.view().unwrap().as_slice().to_vec();
         assert!(matches!(
-            plan.inverse_in_place(&mut carrier, &mut workspace, &run),
+            plan.inverse_in_place(&mut carrier, &mut workspace, &run, engine),
             Err(MpiFftError::InvalidCarrierState)
         ));
         assert_eq!(carrier.view().unwrap().as_slice(), before.as_slice());
-        plan.forward_in_place(&mut carrier, &mut workspace, &run)
+        plan.forward_in_place(&mut carrier, &mut workspace, &run, engine)
             .unwrap();
         let output_before = carrier.view().unwrap().as_slice().to_vec();
         assert!(matches!(
-            plan.forward_in_place(&mut carrier, &mut workspace, &run),
+            plan.forward_in_place(&mut carrier, &mut workspace, &run, engine),
             Err(MpiFftError::InvalidCarrierState)
         ));
         assert_eq!(carrier.view().unwrap().as_slice(), output_before.as_slice());
-        plan.inverse_in_place(&mut carrier, &mut workspace, &run)
+        plan.inverse_in_place(&mut carrier, &mut workspace, &run, engine)
             .unwrap();
         world.barrier();
 
-        let foreign = hartley(SHAPE);
+        let foreign = hartley(SHAPE, engine);
         let mut foreign_carrier = foreign.allocate_in_place().unwrap();
         let foreign_before = foreign_carrier.view().unwrap().as_slice().to_vec();
         let mut foreign_workspace = foreign.allocate_in_place_workspace().unwrap();
@@ -147,9 +156,13 @@ pub(super) fn negative_collective_cases(
             let mut valid = plan.allocate_in_place().unwrap();
             let valid_before = valid.view().unwrap().as_slice().to_vec();
             let result = match (rank == 0, use_foreign_carrier) {
-                (true, true) => plan.forward_in_place(&mut foreign_carrier, &mut workspace, &run),
-                (true, false) => plan.forward_in_place(&mut valid, &mut foreign_workspace, &run),
-                (false, _) => plan.forward_in_place(&mut valid, &mut workspace, &run),
+                (true, true) => {
+                    plan.forward_in_place(&mut foreign_carrier, &mut workspace, &run, engine)
+                }
+                (true, false) => {
+                    plan.forward_in_place(&mut valid, &mut foreign_workspace, &run, engine)
+                }
+                (false, _) => plan.forward_in_place(&mut valid, &mut workspace, &run, engine),
             };
             assert!(if rank == 0 {
                 matches!(result, Err(MpiFftError::Fft(FftError::WorkspaceMismatch)))
@@ -164,10 +177,10 @@ pub(super) fn negative_collective_cases(
                 foreign_carrier.view().unwrap().as_slice(),
                 foreign_before.as_slice()
             );
-            plan.forward_in_place(&mut valid, &mut workspace, &run)
+            plan.forward_in_place(&mut valid, &mut workspace, &run, engine)
                 .unwrap();
             if use_foreign_carrier {
-                plan.inverse_in_place(&mut valid, &mut workspace, &run)
+                plan.inverse_in_place(&mut valid, &mut workspace, &run, engine)
                     .unwrap();
             }
             world.barrier();
@@ -185,19 +198,24 @@ pub(super) fn negative_collective_cases(
                 &mut destination,
                 &mut out_of_place,
                 "DHT AllToAllv overlap",
+                engine,
             );
         }
-        plan.forward_into(&source, &mut destination, &mut out_of_place, &run)
+        plan.forward_into(&source, &mut destination, &mut out_of_place, &run, engine)
             .unwrap();
         world.barrier();
 
         if size > 1 {
-            let r2r = |options: &R2rnOptions, shape: [usize; 2], layout: DistributedLayout| {
+            let r2r = |options: &R2rnOptions,
+                       shape: [usize; 2],
+                       layout: DistributedLayout,
+                       engine: &mut CpuEngine| {
                 MpiFftPlan::<f64, f64, 2, 1>::r2rn(
                     Pencil::new_default(topology.clone(), shape).unwrap(),
                     extra.clone(),
                     options,
                     layout,
+                    Ok(engine),
                 )
                 .map(|_| ())
             };
@@ -207,13 +225,14 @@ pub(super) fn negative_collective_cases(
 
             assert_descriptor_mismatch(
                 if rank == 0 {
-                    r2r(&base, SHAPE, layout)
+                    r2r(&base, SHAPE, layout, engine)
                 } else {
                     MpiFftPlan::<f64, f64, 2, 1>::dhtn(
                         Pencil::new_default(topology.clone(), SHAPE).unwrap(),
                         extra.clone(),
                         &DhtnOptions::default().axes(vec![0, 1]),
                         layout,
+                        Ok(engine),
                     )
                     .map(|_| ())
                 },
@@ -240,13 +259,13 @@ pub(super) fn negative_collective_cases(
                 } else {
                     (&peer_opts, peer_shape, peer_layout)
                 };
-                assert_descriptor_mismatch(r2r(opts, sh, lay), what);
+                assert_descriptor_mismatch(r2r(opts, sh, lay, engine), what);
             }
             world.barrier();
 
             let mut array = plan.allocate_in_place().unwrap();
             let mut in_place = plan.allocate_in_place_workspace().unwrap();
-            plan.forward_in_place(&mut array, &mut in_place, &run)
+            plan.forward_in_place(&mut array, &mut in_place, &run, engine)
                 .unwrap();
             if rank != 0 {
                 array = plan.allocate_in_place().unwrap();
@@ -254,9 +273,9 @@ pub(super) fn negative_collective_cases(
             array.view_mut().unwrap().as_mut_slice().fill(7.0);
             let before = array.view().unwrap().as_slice().to_vec();
             let result = if rank == 0 {
-                plan.inverse_in_place(&mut array, &mut in_place, &run)
+                plan.inverse_in_place(&mut array, &mut in_place, &run, engine)
             } else {
-                plan.forward_in_place(&mut array, &mut in_place, &run)
+                plan.forward_in_place(&mut array, &mut in_place, &run, engine)
             };
             assert_descriptor_mismatch(result, "in-place direction");
             assert_eq!(array.view().unwrap().as_slice(), before.as_slice());

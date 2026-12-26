@@ -43,8 +43,12 @@ decompositions, with collective descriptor checks and allocation-free apply.
 ## Unified distributed FFT plan
 
 Enable `pencil-fft/system` for `MpiFftPlan<Tin, Tout, N, M>` (`fftn`, `rfftn`,
-`irfftn`, `r2rn`, `dhtn`, plus `*_with_engine` for custom serial `CpuEngine`s
-and native `system,fftw`). Every transform kernel comes from `tenferro-fft`.
+`irfftn`, `r2rn`, `dhtn`). Every transform kernel comes from `tenferro-fft`.
+The caller owns the `CpuEngine`. Pass `Ok(&mut engine)` last at construction
+and `&mut engine` last on every execution. Use `CpuEngine::serial()` or reserve
+a team per rank with `CpuEngine::try_new(pool)`. CPU widths may differ by rank.
+For hybrid runs request at least `MPI_THREAD_FUNNELED` and keep MPI calls and
+MPI object destruction on the initializing thread.
 Axis resolution, real-axis-last and `irfftn` `shape` rules, `FftNorm` and
 `R2rNorm` scaling, DC/Nyquist `InvalidSpectrum` checks, in-place
 `MpiFftInPlaceArray` carriers, `MpiFftRunOptions` (`timing` and `overlap`), and
@@ -53,9 +57,11 @@ FFTW provider agreement are documented in the
 [MPI example](crates/pencil-fft/examples/mpi_directions.rs).
 
 Each local stage folds buffers into column-major `[leading, line, trailing]`
-views warmed in both directions at construction (length-one real stages warm
-reusable pool scratch so steady-state execution stays allocation-free, verified
-against zero-extent controls up to logical rank 9). The distributed backend pins
+views. Construction warms both directions on the supplied engine. Reuse it and
+retain its scratch for allocation-free local stages from the first execution.
+The caller controls `CpuEngine::set_buffer_pool_limit_bytes`. The default
+100 MiB normally covers 1D lane scratch. A different compatible engine or an
+evicted buffer may require another warm-up. The distributed backend pins
 three crates.io releases: `tenferro-fft` 0.18.0, `tenferro-cpu` 0.17.0, and
 `tenferro-tensor` 0.17.0. The collective descriptor includes all three versions
 so ranks with different backends reject the plan before execution.
@@ -188,8 +194,9 @@ only after native cleanup and collective agreement.
 ## Optional native CPU FFTW backend
 
 Enable `pencil-fft` with `system,fftw` (`fftw` alone is weak) to run any
-distributed family on `tenferro-fft`'s native FFTW backend via `*_with_engine`
-and `Fftw::load(planning, threads)` (see
+distributed family on `tenferro-fft`'s native FFTW backend. Install the provider
+from `Fftw::load(planning, threads)` on the caller's engine. Use one FFTW thread
+with a multi-threaded CPU team, or a serial engine for threaded FFTW (see
 [`pencil-fft`](crates/pencil-fft/README.md#distributed-transforms) for
 `FftwPlanning` modes, `f32`+`f64` and >= 3.3.9 thread runtime requirements, and
 [#verification](#verification) for the opt-in `fftw_local` and
@@ -530,6 +537,9 @@ cargo doc --workspace --no-deps --locked
 cargo doc -p pencil-fft --features system --no-deps --locked
 cargo test --workspace --doc --locked -- --show-output
 cargo test -p pencil-fft --features system --doc --locked -- --show-output
+# Two unbound ranks, up to two CPU threads per rank, including native FFTW.
+.github/scripts/mpi-matrix.sh rust-hybrid
+
 # One test binary per MPI launch, with a single MPI initialization per rank.
 for n in 1 4 6; do
   for suite in distributed_unified_c2c distributed_unified_real distributed_unified_no_alloc \
@@ -540,7 +550,7 @@ for n in 1 4 6; do
   done
   # The same plans on a caller-supplied FFTW engine: numeric agreement with the
   # CPU reference, a known DC value, a real length of one, a steady-state
-  # allocation count on the adopted engine, and the agreed rejection of engines
+  # allocation count on the borrowed engine, and the agreed rejection of engines
   # that differ in provider, planning mode or thread count. Opt-in: it needs a
   # host with both FFTW precisions and the FFTW thread runtime.
   timeout --kill-after=5s 240s mpiexec --oversubscribe -n "$n" \
