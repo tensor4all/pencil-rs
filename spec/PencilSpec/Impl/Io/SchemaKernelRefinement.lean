@@ -145,20 +145,20 @@ theorem same_extents_iff (stored : Slice Std.U64) (expected : Slice Std.Usize) :
 
 private lemma left_product_fits_spec (values : Slice Std.U64) :
     left_product_fits values ⦃ b =>
-      b = (checkedPrefix U64.max 1 (values.val.map (·.val))).isSome ⦄ := by
+      b = (checkedPrefixProduct U64.max 1 (values.val.map (·.val))).isSome ⦄ := by
   wp_slice_loop left_product_fits left_product_fits_loop body left_product_fits_loop.body
     measure (fun st : Std.U64 × Std.Usize => values.length - st.2.val)
     inv (fun st => st.2.val ≤ values.length ∧
-      checkedPrefix U64.max 1 (values.val.map (·.val)) =
-        checkedPrefix U64.max st.1.val ((values.val.map (·.val)).drop st.2.val))
+      checkedPrefixProduct U64.max 1 (values.val.map (·.val)) =
+        checkedPrefixProduct U64.max st.1.val ((values.val.map (·.val)).drop st.2.val))
     as ⟨p, a⟩ ⟨ha, hp⟩ if hlt | hge
   · wp_idx values a as x hx
     have hdrop := hx ▸ slice_map_drop values (·.val) a.val hlt
     wp_u64_checked_mul hchk | next hnext hle
-    · wp_ok (by rw [hp, hdrop]; simp [checkedPrefix, not_le.2 hchk])
+    · wp_ok (by rw [hp, hdrop]; simp [checkedPrefixProduct, not_le.2 hchk])
     · wp_step_i values a as a1 ha1'
-      wp_ok ⟨⟨by omega, by rw [hp, hdrop]; simp [checkedPrefix, hle, ha1', hnext]⟩, by omega⟩
-  · wp_ok (by rw [hp, slice_map_drop_eq_nil values _ hge]; simp [checkedPrefix])
+      wp_ok ⟨⟨by omega, by rw [hp, hdrop]; simp [checkedPrefixProduct, hle, ha1', hnext]⟩, by omega⟩
+  · wp_ok (by rw [hp, slice_map_drop_eq_nil values _ hge]; simp [checkedPrefixProduct])
 
 private lemma all_positive_spec (values : Slice Std.U64) :
     all_positive values ⦃ b => b = decide (∀ v ∈ values.val.map (·.val), 0 < v) ⦄ := by
@@ -182,21 +182,21 @@ private lemma all_positive_spec (values : Slice Std.U64) :
     wp_ok (decide_eq_true fun _ h => by
       obtain ⟨y, hy, rfl⟩ := List.mem_map.1 h; exact Nat.pos_of_ne_zero (hpre y hy)).symm
 
-private lemma checkedPrefix_pos {g : List ℕ} (hz : 0 ∉ g) :
-    checkedPrefix U64.max 1 g = if g.prod ≤ U64.max then some g.prod else none := by
+private lemma checkedPrefixProduct_pos {g : List ℕ} (hz : 0 ∉ g) :
+    checkedPrefixProduct U64.max 1 g = if g.prod ≤ U64.max then some g.prod else none := by
   have h := elementCountImpl_refines_spec u64_max_pos g
   unfold ZeroFirstCheckedProductSpec elementCountImpl at h
   simpa [hz] using h
 
 private lemma check_writer_grid_spec (grid : Slice Std.U64) (spatial_rank : Std.Usize) :
     check_writer_grid grid spatial_rank ⦃ res =>
-      res = if (checkedPrefix U64.max 1 (grid.val.map (·.val))).isSome then
+      res = if (checkedPrefixProduct U64.max 1 (grid.val.map (·.val))).isSome then
         (if grid.val ≠ [] ∧ grid.length ≤ spatial_rank.val ∧
             ∀ v ∈ grid.val.map (·.val), 0 < v then .Ok () else .Err .Invalid)
       else .Err .Overflow ⦄ := by
   unfold check_writer_grid
   wp_bind (left_product_fits_spec grid) => b hb
-  cases hf : (checkedPrefix U64.max 1 (grid.val.map (·.val))).isSome
+  cases hf : (checkedPrefixProduct U64.max 1 (grid.val.map (·.val))).isSome
   · simp [hb, hf, WP.spec_ok]
   · simp only [hb, hf, ↓reduceIte]
     wp_bind (core.slice.Slice.is_empty_spec grid) => e he
@@ -219,7 +219,7 @@ private lemma check_writer_grid_spec (grid : Slice Std.U64) (spatial_rank : Std.
         simp [hgt, hr]
 
 /-- The writer-grid check refines both backends. MPI v1 (`mpi_io.rs`) reports `Overflow`
-exactly when the left-to-right checked `u64` product (`Algorithm.Io.IoFormat.checkedPrefix`,
+exactly when the left-to-right checked `u64` product (`Algorithm.Io.IoFormat.checkedPrefixProduct`,
 which also overflows before a later zero) fails, and `Invalid` exactly when that product
 fits but the grid is empty, longer than the spatial rank, or has a zero extent. HDF5
 (`hdf5_schema.rs`) accepts exactly the non-empty, rank-bounded, positive grids whose
@@ -227,8 +227,8 @@ product satisfies `Spec.Io.IoPersistence.ZeroFirstCheckedProductSpec` at `u64::M
 theorem check_writer_grid_refines_both_backends (grid : Slice Std.U64)
     (spatial_rank : Std.Usize) :
     ∃ res, check_writer_grid grid spatial_rank = ok res ∧
-      (res = .Err .Overflow ↔ checkedPrefix U64.max 1 (grid.val.map (·.val)) = none) ∧
-      (res = .Err .Invalid ↔ (checkedPrefix U64.max 1 (grid.val.map (·.val))).isSome ∧
+      (res = .Err .Overflow ↔ checkedPrefixProduct U64.max 1 (grid.val.map (·.val)) = none) ∧
+      (res = .Err .Invalid ↔ (checkedPrefixProduct U64.max 1 (grid.val.map (·.val))).isSome ∧
         ¬ (grid.val ≠ [] ∧ grid.length ≤ spatial_rank.val ∧
           ∀ v ∈ grid.val.map (·.val), 0 < v)) ∧
       (res = .Ok () ↔ grid.val ≠ [] ∧ grid.length ≤ spatial_rank.val ∧
@@ -241,18 +241,18 @@ theorem check_writer_grid_refines_both_backends (grid : Slice Std.U64)
   have hzf : (∀ v ∈ grid.val.map (·.val), 0 < v) →
       (ZeroFirstCheckedProductSpec U64.max (grid.val.map (·.val))
         (some (grid.val.map (·.val)).prod) ↔
-        (checkedPrefix U64.max 1 (grid.val.map (·.val))).isSome) := by
+        (checkedPrefixProduct U64.max 1 (grid.val.map (·.val))).isSome) := by
     intro hpos
     have hz : 0 ∉ grid.val.map (·.val) := fun h => Nat.lt_irrefl 0 (hpos 0 h)
-    rw [checkedPrefix_pos hz]
+    rw [checkedPrefixProduct_pos hz]
     unfold ZeroFirstCheckedProductSpec
     by_cases h : (grid.val.map (·.val)).prod ≤ U64.max <;> simp [hz, h]
-  cases hf : (checkedPrefix U64.max 1 (grid.val.map (·.val))).isSome
-  · have hn : checkedPrefix U64.max 1 (grid.val.map (·.val)) = none := by simpa using hf
+  cases hf : (checkedPrefixProduct U64.max 1 (grid.val.map (·.val))).isSome
+  · have hn : checkedPrefixProduct U64.max 1 (grid.val.map (·.val)) = none := by simpa using hf
     refine ⟨by simp [hn], by simp, ?_⟩
     simp only [Bool.false_eq_true, ↓reduceIte, reduceCtorEq, false_iff, not_and]
     exact fun _ _ hpos hz => by simpa [hf] using (hzf hpos).1 hz
-  · have hn : checkedPrefix U64.max 1 (grid.val.map (·.val)) ≠ none := by
+  · have hn : checkedPrefixProduct U64.max 1 (grid.val.map (·.val)) ≠ none := by
       simpa [Option.isSome_iff_ne_none] using hf
     by_cases hc : grid.val ≠ [] ∧ grid.length ≤ spatial_rank.val ∧
         ∀ v ∈ grid.val.map (·.val), 0 < v

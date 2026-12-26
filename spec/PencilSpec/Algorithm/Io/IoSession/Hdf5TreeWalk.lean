@@ -249,7 +249,7 @@ theorem walkDfs_leaf_cleanup_fail_stop (reach : Reaches lim s front t) (rest : L
   simp [tick, enter, agreed, hard, path, parent, bytes, fresh, room, kind, opened, Result.bind,
     readLeafMetadata, cleanup]
 
-private theorem bind_ok {α : Type} {r : Result Unit} {k : Unit → Result α} {a : α}
+theorem bind_ok {α : Type} {r : Result Unit} {k : Unit → Result α} {a : α}
     (h : r.bind k = .ok a) : k () = .ok a := by
   cases r <;> first | contradiction | exact h
 

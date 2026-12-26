@@ -534,7 +534,7 @@ theorem parse_named_record_header_refines_validHeader (rh : Array Std.U8 72#usiz
 def globalPayloadSpec (kind : GlobalPayloadKind) (global extra : List ℕ) (width wordMax : ℕ) :
     core.result.Result Unit MpiProtocolKernelError :=
   let cap := match kind with | .Named => wordMax | .Write | .Read => 2 ^ 64 - 1
-  match checkedPrefix cap 1 (global ++ extra) with
+  match checkedPrefixProduct cap 1 (global ++ extra) with
   | none => .Err .GlobalElementLimit
   | some elements =>
     if 2 ^ 64 - 1 < elements * width then .Err .GlobalPayloadLimit
@@ -543,24 +543,24 @@ def globalPayloadSpec (kind : GlobalPayloadKind) (global extra : List ℕ) (widt
       | .Write | .Named =>
         if elements ≤ wordMax ∧ elements * width ≤ wordMax then .Ok () else .Err .GlobalPayloadLimit
 
-private theorem checkedPrefix_append (cap a : ℕ) (xs ys : List ℕ) :
-    checkedPrefix cap a (xs ++ ys) = (checkedPrefix cap a xs).bind (fun b => checkedPrefix cap b ys) := by
+private theorem checkedPrefixProduct_append (cap a : ℕ) (xs ys : List ℕ) :
+    checkedPrefixProduct cap a (xs ++ ys) = (checkedPrefixProduct cap a xs).bind (fun b => checkedPrefixProduct cap b ys) := by
   induction xs generalizing a with
   | nil => rfl
   | cons x xs ih =>
-    simp only [List.cons_append, checkedPrefix]
+    simp only [List.cons_append, checkedPrefixProduct]
     split
     · exact ih _
     · rfl
 
 private theorem checked_prefix_u64_spec (start : Std.U64) (values : Slice Std.Usize) (cap : Std.U64) :
     checked_prefix_u64 start values cap ⦃ r =>
-      r.map (·.val) = checkedPrefix cap.val start.val (values.val.map (·.val)) ⦄ := by
+      r.map (·.val) = checkedPrefixProduct cap.val start.val (values.val.map (·.val)) ⦄ := by
   wp_slice_loop checked_prefix_u64 checked_prefix_u64_loop body checked_prefix_u64_loop.body
     measure (fun st : Std.U64 × Std.Usize => values.length - st.2.val)
     inv (fun st => st.2.val ≤ values.length ∧
-      checkedPrefix cap.val start.val (values.val.map (·.val)) =
-        checkedPrefix cap.val st.1.val ((values.val.map (·.val)).drop st.2.val))
+      checkedPrefixProduct cap.val start.val (values.val.map (·.val)) =
+        checkedPrefixProduct cap.val st.1.val ((values.val.map (·.val)).drop st.2.val))
     as ⟨p, a⟩ ⟨ha, hp⟩ if hlt | hge
   · wp_idx values a as x hx
     have hdrop := hx ▸ slice_map_drop values (·.val) a.val hlt
@@ -569,16 +569,16 @@ private theorem checked_prefix_u64_spec (start : Std.U64) (values : Slice Std.Us
     have hyv : y.val = x.val := by rw [← hy, cast_u64_val]
     wp_u64_checked_mul hchk | next hnext _hle
     · rw [hyv, u64_max_eq] at hchk
-      wp_ok (by rw [hp, hdrop]; simp only [checkedPrefix, Option.map_none]; rw [ite_eq_right (by omega)])
+      wp_ok (by rw [hp, hdrop]; simp only [checkedPrefixProduct, Option.map_none]; rw [ite_eq_right (by omega)])
     · rw [hyv] at hnext
       by_cases hgt : cap.val < next.val
       · simp only [show next > cap from hgt, ↓reduceIte, WP.spec_ok, Option.map_none, hp, hdrop,
-          checkedPrefix]
+          checkedPrefixProduct]
         rw [ite_eq_right (by omega)]
       · simp only [show ¬ next > cap from hgt, ↓reduceIte]
         wp_step_i values a as a1 ha1'
-        wp_ok ⟨⟨by omega, by rw [hp, hdrop]; simp [checkedPrefix, ← hnext, show next.val ≤ cap.val by omega, ha1']⟩, by omega⟩
-  · wp_ok (by rw [hp, slice_map_drop_eq_nil values _ hge]; simp [checkedPrefix])
+        wp_ok ⟨⟨by omega, by rw [hp, hdrop]; simp [checkedPrefixProduct, ← hnext, show next.val ≤ cap.val by omega, ha1']⟩, by omega⟩
+  · wp_ok (by rw [hp, slice_map_drop_eq_nil values _ hge]; simp [checkedPrefixProduct])
 
 private lemma prefix_pair {β : Type} (global extra : Slice Std.Usize) (cap : Std.U64) (e : β)
     (k : Std.U64 → Result β) (K : ℕ → β) (hk : ∀ z : Std.U64, k z = ok (K z.val)) :
@@ -591,11 +591,11 @@ private lemma prefix_pair {β : Type} (global extra : Slice Std.Usize) (cap : St
         match o1 with
         | none => ok e
         | some elements1 => k elements1) =
-    ok (match checkedPrefix cap.val 1 (global.val.map (·.val) ++ extra.val.map (·.val)) with
+    ok (match checkedPrefixProduct cap.val 1 (global.val.map (·.val) ++ extra.val.map (·.val)) with
       | none => e
       | some n => K n) := by
   obtain ⟨r1, hr1, hv1⟩ := wp_spec_to_exists (checked_prefix_u64_spec 1#u64 global cap)
-  rw [hr1, bind_ok, checkedPrefix_append]
+  rw [hr1, bind_ok, checkedPrefixProduct_append]
   rw [show (1#u64).val = 1 from rfl] at hv1
   cases r1 with
   | none => rw [← hv1]; rfl
@@ -639,10 +639,10 @@ theorem check_mpi_global_payload_overflow_witness (kind : GlobalPayloadKind)
   refine ⟨?_, overflowing_prefix.1, fun first second hf hs =>
     (FormatKernelRefinement.hdf5_global_overflow_witness first second hf hs).1⟩
   have hnone : ∀ cap : ℕ, cap ≤ 2 ^ 64 - 1 →
-      checkedPrefix cap 1 ([2 ^ 32, 2 ^ 32, 0] ++ combined_extra.val.map (·.val)) = none := by
+      checkedPrefixProduct cap 1 ([2 ^ 32, 2 ^ 32, 0] ++ combined_extra.val.map (·.val)) = none := by
     intro cap hcap
-    rw [checkedPrefix_append]
-    simp only [checkedPrefix]
+    rw [checkedPrefixProduct_append]
+    simp only [checkedPrefixProduct]
     split_ifs <;> first | rfl | omega
   have hw := u64_val_le word_max
   rw [check_mpi_global_payload_refines_spec, hg]
@@ -678,26 +678,26 @@ theorem named_record_layout_spec (spatial extra_rank metadata_len : Std.Usize) :
 
 theorem checked_product_loop_spec (values : Slice Std.Usize) (start : Std.Usize) :
     checked_product_loop values start 0#usize ⦃ r =>
-      r.map (·.val) = checkedPrefix Usize.max start.val (values.val.map (·.val)) ⦄ := by
+      r.map (·.val) = checkedPrefixProduct Usize.max start.val (values.val.map (·.val)) ⦄ := by
   wp_slice_loop checked_product_loop body checked_product_loop.body
     measure (fun st : Std.Usize × Std.Usize => values.length - st.2.val)
     inv (fun st => st.2.val ≤ values.length ∧
-      checkedPrefix Usize.max start.val (values.val.map (·.val)) =
-        checkedPrefix Usize.max st.1.val ((values.val.map (·.val)).drop st.2.val))
+      checkedPrefixProduct Usize.max start.val (values.val.map (·.val)) =
+        checkedPrefixProduct Usize.max st.1.val ((values.val.map (·.val)).drop st.2.val))
     as ⟨p, a⟩ ⟨ha, hp⟩ if hlt | hge
   · wp_idx values a as x hx
     have hdrop := hx ▸ slice_map_drop values (·.val) a.val hlt
     wp_checked_mul' hchk | next hnext hle
-    · wp_ok (by rw [hp, hdrop]; simp [checkedPrefix, not_le.2 hchk])
+    · wp_ok (by rw [hp, hdrop]; simp [checkedPrefixProduct, not_le.2 hchk])
     · wp_step_i values a as a1 ha1'
-      wp_ok ⟨⟨by omega, by rw [hp, hdrop]; simp [checkedPrefix, hle, ha1', hnext]⟩, by omega⟩
-  · wp_ok (by rw [hp, slice_map_drop_eq_nil values _ hge]; simp [checkedPrefix])
+      wp_ok ⟨⟨by omega, by rw [hp, hdrop]; simp [checkedPrefixProduct, hle, ha1', hnext]⟩, by omega⟩
+  · wp_ok (by rw [hp, slice_map_drop_eq_nil values _ hge]; simp [checkedPrefixProduct])
 
 /-- `check_named_record` on natural numbers, for either `usize` width. -/
 def namedRecordSpec (width metadataLen : ℕ) (declared : Option ℕ) (global extra : List ℕ)
     (nameValid : Bool) (scalar : Option NamedRecordScalar) : Option (ℕ × NamedRecordScalar) :=
   if NamedScan.recordLayout global.length extra.length metadataLen = true ∧ nameValid = true then
-    match checkedPrefix Usize.max 1 (global ++ extra), scalar with
+    match checkedPrefixProduct Usize.max 1 (global ++ extra), scalar with
     | some elements, some s =>
       if elements * width ≤ Usize.max ∧ (declared = none ∨ declared = some (elements * width))
       then some (elements * width, s) else none
@@ -715,7 +715,7 @@ theorem check_named_record_spec (width metadata_len : Std.Usize)
   obtain ⟨r0, hr0, hv0⟩ := named_record_layout_spec (Slice.len global) (Slice.len extra) metadata_len
   simp only [Slice.len_val] at hv0
   unfold check_named_record namedRecordSpec
-  simp only [List.length_map, hr0, bind_ok, checkedPrefix_append]
+  simp only [List.length_map, hr0, bind_ok, checkedPrefixProduct_append]
   cases r0 with
   | none =>
     exact ⟨none, rfl, by simp [show ¬ NamedScan.recordLayout global.val.length extra.val.length
@@ -774,7 +774,7 @@ private theorem checkRecord_unfold (f : NamedScan.Fields) (m : ℕ) (p : Option 
         guard (NamedScan.validName f.name)
         guard (f.typ ≤ NamedScan.wordMax ∧ f.width ≤ NamedScan.wordMax)
         guard ((f.global ++ f.extra).all (· ≤ NamedScan.wordMax))
-        let elements ← checkedPrefix NamedScan.wordMax 1 (f.global ++ f.extra)
+        let elements ← checkedPrefixProduct NamedScan.wordMax 1 (f.global ++ f.extra)
         let status := scalarStatusImpl .namedMpi f.typ f.width
         guard (status ≠ .unknown)
         let bytes := elements * f.width
@@ -824,7 +824,7 @@ theorem check_named_record_refines_checkRecord (h64 : System.Platform.numBits = 
   dsimp only
   have hw := usize_le_wordMax h64 width
   clear hv hmap hr hstatus
-  generalize checkedPrefix NamedScan.wordMax 1 _ = cp
+  generalize checkedPrefixProduct NamedScan.wordMax 1 _ = cp
   cases cp <;> rcases scalar_status with _ | _ | _ <;> cases declared <;>
     cases NamedScan.validName «name» <;>
     by_cases hl : NamedScan.recordLayout (List.map (fun x => x.val) global.val).length

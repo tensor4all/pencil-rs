@@ -20,31 +20,17 @@ variable {α : Type} {N Mw Mr count width cap : ℕ}
 
 /-! ## Size checks -/
 
-def checkedPrefix (cap : ℕ) : ℕ → List ℕ → Option ℕ
-  | acc, [] => some acc
-  | acc, d :: ds => if acc * d ≤ cap then checkedPrefix cap (acc * d) ds else none
-
-theorem checkedPrefix_refines_checkedPrefixProduct (cap acc : ℕ) (dims : List ℕ) :
-    checkedPrefix cap acc dims = checkedPrefixProduct cap acc dims := by
-  induction dims generalizing acc with
-  | nil => rfl
-  | cons d ds ih =>
-    simp only [checkedPrefix, checkedPrefixProduct]
-    split
-    · exact ih (acc * d)
-    · rfl
-
 def elementCountImpl (cap : ℕ) (dims : List ℕ) :=
-  if 0 ∈ dims then some 0 else checkedPrefix cap 1 dims
+  if 0 ∈ dims then some 0 else checkedPrefixProduct cap 1 dims
 
-private theorem checkedPrefix_eq {acc : ℕ} (fits : acc ≤ cap) {ds : List ℕ} (nz : 0 ∉ ds) :
-    checkedPrefix cap acc ds = if acc * ds.prod ≤ cap then some (acc * ds.prod) else none := by
+theorem checkedPrefix_eq {acc : ℕ} (fits : acc ≤ cap) {ds : List ℕ} (nz : 0 ∉ ds) :
+    checkedPrefixProduct cap acc ds = if acc * ds.prod ≤ cap then some (acc * ds.prod) else none := by
   induction ds generalizing acc with
-  | nil => simp [checkedPrefix, fits]
+  | nil => simp [checkedPrefixProduct, fits]
   | cons d ds ih =>
     have pos : 0 < ds.prod := Nat.pos_of_ne_zero (fun h => nz (List.mem_cons_of_mem _
       (List.prod_eq_zero_iff.mp h)))
-    rw [checkedPrefix, List.prod_cons, ← mul_assoc]
+    rw [checkedPrefixProduct, List.prod_cons, ← mul_assoc]
     split
     · exact ih (by assumption) (fun h => nz (List.mem_cons_of_mem _ h))
     · rename_i tooBig
@@ -59,7 +45,7 @@ theorem elementCountImpl_refines_spec (hc : 0 < cap) (dims : List ℕ) :
 
 theorem overflowing_prefix :
     elementCountImpl (2^64 - 1) [2^32, 2^32, 0] = some 0 ∧
-    checkedPrefix (2^64 - 1) 1 [2^32, 2^32, 0] = none := by decide
+    checkedPrefixProduct (2^64 - 1) 1 [2^32, 2^32, 0] = none := by decide
 
 def canonicalDimsWith (extra spatial : List ℕ) := extra ++ spatial
 
@@ -84,17 +70,8 @@ theorem rotateLeft_canonicalDims (extra spatial : List ℕ) :
     logicalDims extra spatial = spatial ++ extra := rotateLeft_canonicalDims _ _
 
 /-- One remainder and one quotient at each spatial or extra axis. -/
-def setIndicesColMajor : List ℕ → ℕ → List ℕ
-  | [], _ => []
-  | d :: ds, n => n % d :: setIndicesColMajor ds (n / d)
-
-theorem setIndicesColMajor_eq_colMajorDecode (dims : List ℕ) (n : ℕ) :
-    setIndicesColMajor dims n = colMajorDecode dims n := by
-  induction dims generalizing n <;> simp_all [setIndicesColMajor, colMajorDecode]
-
 theorem indices_roundTrip (dims : List ℕ) (n : ℕ) (hn : n < dims.prod) :
-    ValidExtra dims (setIndicesColMajor dims n) ∧ colMajorOffset dims (setIndicesColMajor dims n) = n := by
-  rw [setIndicesColMajor_eq_colMajorDecode]
+    ValidExtra dims (colMajorDecode dims n) ∧ colMajorOffset dims (colMajorDecode dims n) = n := by
   exact ⟨colMajorDecode_inBounds _ _ hn, colMajorOffset_decode _ _ hn⟩
 
 private theorem bounds_append {ds es xs ys : List ℕ} (left : ValidExtra ds xs)
@@ -165,7 +142,7 @@ def packView (p : PhysicalDecodePlan N) (encode : α → Bytes) (src : ℕ → �
   let elements ← elementCountImpl cap (canonicalDimsWith p.extra (List.ofFn p.spatial))
   if elements ≠ len ∨ elements * width > cap then none else
     some ((List.range elements).flatMap fun n => encode (src (colMajorOffset p.physical
-      (reorder p.perm (setIndicesColMajor p.logical n)))))
+      (reorder p.perm (colMajorDecode p.logical n)))))
 
 private theorem packed_byte (f : ℕ → Bytes) (fixed : ∀ i, (f i).length = width)
     (start len i b : ℕ) (hi : i < len) (hb : b < width) :
@@ -225,13 +202,13 @@ theorem packView_at_logical_coord (p : PhysicalDecodePlan N) (src : ℕ → α)
   split at packed; · contradiction
   cases packed
   rw [List.range_eq_range', packed_byte _ (fun _ => (codec _).1) _ _ _ _
-    (colMajorOffset_lt_prod _ _ valid) hb, zero_add, setIndicesColMajor_eq_colMajorDecode,
+    (colMajorOffset_lt_prod _ _ valid) hb, zero_add,
     colMajorDecode_offset _ _ valid, reorder_coord]
   rfl
 
 def PhysicalDecodePlan.decodeAt (p : PhysicalDecodePlan N) (decode : Bytes → α)
     (bytes : Bytes) (width flat : ℕ) : α :=
-  let logicalCoord := reorder p.perm.symm (setIndicesColMajor p.physical flat)
+  let logicalCoord := reorder p.perm.symm (colMajorDecode p.physical flat)
   decode ((bytes.drop (width * colMajorOffset p.logical logicalCoord)).take width)
 
 def PhysicalDecodePlan.decodeInto (p : PhysicalDecodePlan N) (decode : Bytes → α)
@@ -251,7 +228,7 @@ private theorem decodeFrom (p : PhysicalDecodePlan N) (codec : CodecValid width 
     · exact placed _ ‹_›
     · exact (List.getElem?_eq_none (by rw [(codec v).1]; omega)).symm
   simp only [PhysicalDecodePlan.decodeAt, PhysicalDecodePlan.slot,
-    setIndicesColMajor_eq_colMajorDecode, colMajorDecode_offset _ _ (physical_bounds p hx he),
+    colMajorDecode_offset _ _ (physical_bounds p hx he),
     reorder_coord, unpermute, slice, (codec v).2]
 
 private theorem decode_at_slot (p : PhysicalDecodePlan N) (decode : Bytes → α)
@@ -440,7 +417,7 @@ noncomputable def readPhysical (src : (Fin M → ℕ) → ℕ → α) (c : Fin M
 its physical value. No C integer bound enters this step. -/
 noncomputable def wireValue (src : (Fin M → ℕ) → ℕ → α) (flat : ℕ) : α := by
   classical
-  let coords := setIndicesColMajor (List.ofFn P.globalShape ++ extra) flat
+  let coords := colMajorDecode (List.ofFn P.globalShape ++ extra) flat
   let g := fun a : Fin N => coords[a.val]?.getD 0
   let e := coords.drop N
   let c := if h : P.ValidGlobal g then (P.unique_owner g h).exists.choose else fun _ => 0
@@ -455,14 +432,14 @@ private theorem wireValue_at (src : (Fin M → ℕ) → ℕ → α) {c g} (own :
   have project : (fun a : Fin N => (List.ofFn g ++ e)[a.val]?.getD 0) = g := by
     funext a; rw [List.getElem?_append_left (by simp), List.getElem?_ofFn, dite_eq_left a.isLt]; rfl
   have owner := P.unique_owner g own.2.1
-  simp only [wireValue, setIndicesColMajor_eq_colMajorDecode, colMajorDecode_offset _ _ bounds,
+  simp only [wireValue, colMajorDecode_offset _ _ bounds,
     project, dite_eq_left own.2.1, owner.unique owner.exists.choose_spec own]
   simp
 
 /-- The byte displacement into the global MPI file of one local staging byte. -/
 noncomputable def fileOffset (c : Fin M → ℕ) (width j : ℕ) : ℕ :=
   let p := localPlan P perm extra c
-  let coords := setIndicesColMajor p.logical (j / width)
+  let coords := colMajorDecode p.logical (j / width)
   let g := List.ofFn fun a : Fin N => (rankLayout P perm c).lo a + coords[a.val]?.getD 0
   rowMajorOffset (mpiSubarrayDims (List.ofFn P.globalShape) extra width)
     ((g ++ coords.drop N).reverse ++ [j % width])
@@ -485,8 +462,8 @@ private theorem fileOffset_at {c g} (own : P.Owns c g) {e : List ℕ} (he : Vali
   have pos := Nat.zero_lt_of_lt hb
   have mod : (width * localIndex + b) % width = b := by
     rw [add_comm, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hb]
-  have back : setIndicesColMajor (localPlan P perm extra c).logical localIndex = List.ofFn x ++ e := by
-    rw [setIndicesColMajor_eq_colMajorDecode]; exact colMajorDecode_offset _ _ valid
+  have back : colMajorDecode (localPlan P perm extra c).logical localIndex = List.ofFn x ++ e :=
+    colMajorDecode_offset _ _ valid
   rw [fileOffset]
   simp only [mod, Nat.mul_add_div pos, Nat.div_eq_of_lt hb, add_zero, back, project]
   simpa using mpiSubarray_byte_offset (spatial_bounds own.2.1) he hb
