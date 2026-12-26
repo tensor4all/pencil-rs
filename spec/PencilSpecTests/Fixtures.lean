@@ -6,7 +6,7 @@ import PencilSpec.Spec.Array.ArrayOps
 import PencilSpec.Spec.Array.ArrayConstruction
 import PencilSpec.Spec.Io.IoPersistence
 import PencilSpec.Spec.Io.IoSession
-import PencilSpec.Spec.Fft.DistributedFft
+import PencilSpec.Spec.Fft.DistributedFftExecution
 import PencilSpec.Spec.Protocol
 import PencilSpec.Spec.Fft.Dft
 import PencilSpec.Spec.Fft.R2cNd
