@@ -39,10 +39,14 @@ on:
       - 'crates/pencil-io/src/serial_layout_kernel.rs'
       - 'crates/pencil-io/src/hdf5_control_kernel.rs'
       - '.github/workflows/formal-spec.yml'
+  # Daily macOS check of dev. GitHub reads schedules only from the default branch (main).
+  schedule:
+    - cron: '11 17 * * *' # 02:11 JST
   workflow_dispatch:
 
 concurrency:
-  group: formal-spec-${{ github.ref }}
+  # The event name keeps pushes from cancelling a scheduled or manual macOS run.
+  group: formal-spec-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -50,6 +54,7 @@ permissions:
 
 jobs:
   lean-proofs:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -90,7 +95,10 @@ jobs:
   # The verification scripts must run on macOS's own bash 3.2 and BSD tools (#384).
   # Intel (14 GB), not arm64 (7 GB): `import PencilSpec` peaks at 7.7 GB RSS on Linux,
   # and on arm64 each layer-audit case took about 8 minutes, so the job timed out.
+  # Not on push or pull_request: the organisation shares five concurrent macOS jobs (#427).
+  # To check a branch: gh workflow run formal-spec.yml --ref <branch>
   lean-proofs-macos:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: macos-15-intel
     timeout-minutes: 150
     env:
@@ -99,6 +107,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'dev' || github.ref }}
 
       - name: Cache Mathlib oleans
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -131,3 +141,28 @@ jobs:
           export PATH="$HOME/.elan/bin:/usr/bin:/bin:/usr/sbin:/sbin"
           bash -c '[[ "${BASH_VERSINFO[0]}" == 3 ]]' || { bash --version; exit 1; }
           ./spec/verify_lean.sh
+
+  report-macos:
+    needs: lean-proofs-macos
+    if: always() && github.event_name == 'schedule' && needs.lean-proofs-macos.result != 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: File or update the failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          label=ci-nightly
+          body="The scheduled \`lean-proofs-macos\` job on \`dev\` did not succeed: $RUN_URL"
+          gh label create "$label" --force --description "A scheduled CI job is failing"
+          number=$(gh issue list --label "$label" --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --label "$label" --title "ci: scheduled lean-proofs-macos is failing" --body "$body"
+          fi
