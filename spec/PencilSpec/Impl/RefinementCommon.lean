@@ -1,6 +1,6 @@
 import Aeneas
-import PencilSpec.Algorithm.ArrayLayout
-import PencilSpec.Algorithm.Transpose
+import PencilSpec.Algorithm.Array.ArrayLayout
+import PencilSpec.Algorithm.Array.Transpose
 
 /-!
 # Shared WP, scalar-width, slice, and list helpers for `Impl/*Refinement.lean`
@@ -13,7 +13,7 @@ the `Impl/*Refinement.lean` modules.
 namespace PencilSpec.Impl.RefinementCommon
 
 open Aeneas Aeneas.Std Result ControlFlow
-open PencilSpec.Algorithm.ArrayLayout
+open PencilSpec.Algorithm.Array.ArrayLayout
 
 /-! ## WP and control-flow combinators -/
 
@@ -365,19 +365,19 @@ lemma slice_map_set {α β : Type} (s : Slice α) (f : α → β) (j : Std.Usize
 
 lemma cmo_ofFn (n : ℕ) (d v : Fin n → ℕ) :
     colMajorOffset (List.ofFn d) (List.ofFn v) =
-      PencilSpec.Algorithm.Transpose.finColOff n d v := by
+      PencilSpec.Algorithm.Array.Transpose.finColOff n d v := by
   induction n with
-  | zero => simp [colMajorOffset, PencilSpec.Algorithm.Transpose.finColOff]
+  | zero => simp [colMajorOffset, PencilSpec.Algorithm.Array.Transpose.finColOff]
   | succ n ih =>
-    simp [List.ofFn_succ, colMajorOffset, PencilSpec.Algorithm.Transpose.finColOff, ih]
+    simp [List.ofFn_succ, colMajorOffset, PencilSpec.Algorithm.Array.Transpose.finColOff, ih]
 
 lemma decode_ofFn (n : ℕ) (d : Fin n → ℕ) (m : ℕ) :
     colMajorDecode (List.ofFn d) m =
-      List.ofFn (PencilSpec.Algorithm.Transpose.finColDecode n d m) := by
+      List.ofFn (PencilSpec.Algorithm.Array.Transpose.finColDecode n d m) := by
   induction n generalizing m with
   | zero => simp [colMajorDecode]
   | succ n ih =>
-    simp [List.ofFn_succ, colMajorDecode, PencilSpec.Algorithm.Transpose.finColDecode, ih]
+    simp [List.ofFn_succ, colMajorDecode, PencilSpec.Algorithm.Array.Transpose.finColDecode, ih]
 
 lemma forall₂_lt_ofFn (n : ℕ) (v d : Fin n → ℕ) (h : ∀ i, v i < d i) :
     List.Forall₂ (· < ·) (List.ofFn v) (List.ofFn d) := by

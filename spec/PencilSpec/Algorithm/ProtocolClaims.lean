@@ -1,10 +1,10 @@
-import PencilSpec.Algorithm.ArrayOps
-import PencilSpec.Algorithm.P2pOverlap.Progress
-import PencilSpec.Algorithm.P2pOverlap.Mutations
-import PencilSpec.Algorithm.CollectiveProtocol.Progress
-import PencilSpec.Algorithm.CollectiveProtocol.Mutations
-import PencilSpec.Algorithm.IoSession.Mutations
-import PencilSpec.Algorithm.FftCollectionProtocol.Mutations
+import PencilSpec.Algorithm.Array.ArrayOps
+import PencilSpec.Algorithm.Array.P2pOverlap.Progress
+import PencilSpec.Algorithm.Array.P2pOverlap.Mutations
+import PencilSpec.Algorithm.Array.CollectiveProtocol.Progress
+import PencilSpec.Algorithm.Array.CollectiveProtocol.Mutations
+import PencilSpec.Algorithm.Io.IoSession.Mutations
+import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations
 
 /-! Independently stated protocol obligations. -/
 namespace PencilSpec.Algorithm.ProtocolClaims
@@ -27,8 +27,8 @@ theorem finite_stuttering (n : ℕ) :
 
 namespace P2P
 
-open PencilSpec.Algorithm.P2pOverlap PencilSpec.Algorithm.P2pOverlap.Model
-open PencilSpec.Spec.P2pTransposeContract
+open PencilSpec.Algorithm.Array.P2pOverlap PencilSpec.Algorithm.Array.P2pOverlap.Model
+open PencilSpec.Spec.Array.P2pTransposeContract
 
 variable {n : ℕ} [NeZero n] (p : Plan n)
 
@@ -79,7 +79,7 @@ theorem outcomes_agree (m : Machine n) (h : allDone m = true) :
 
 omit [NeZero n] in
 theorem failure_order (r : Fin n) :
-    Safety.abortOutcome p r = PencilSpec.Spec.P2pTransposeContract.failure (input p) r :=
+    Safety.abortOutcome p r = PencilSpec.Spec.Array.P2pTransposeContract.failure (input p) r :=
   Safety.preflight_precedence p r
 
 omit [NeZero n] in
@@ -110,9 +110,9 @@ end P2P
 
 namespace Collective
 
-open PencilSpec.Algorithm.CollectiveProtocol PencilSpec.Algorithm.CollectiveProtocol.Plan
-open PencilSpec.Algorithm.CollectiveProtocol.Model PencilSpec.Algorithm.CollectiveProtocol.Observation
-open PencilSpec.Spec.CollectiveOperationContract
+open PencilSpec.Algorithm.Array.CollectiveProtocol PencilSpec.Algorithm.Array.CollectiveProtocol.Plan
+open PencilSpec.Algorithm.Array.CollectiveProtocol.Model PencilSpec.Algorithm.Array.CollectiveProtocol.Observation
+open PencilSpec.Spec.Array.CollectiveOperationContract
 
 variable {n : ℕ} [NeZero n] (p : Inputs n) {s : Stage n}
 
@@ -207,7 +207,7 @@ theorem bad_traces (f : Mutations.Fault) :
 end Collective
 
 namespace ManyGuard
-open PencilSpec.Spec.ArrayOps PencilSpec.Algorithm.ArrayOps
+open PencilSpec.Spec.Array.ArrayOps PencilSpec.Algorithm.Array.ArrayOps
 
 variable {N M k : ℕ} {α : Type} (R : ManyRegistry N M k)
 
@@ -283,8 +283,8 @@ theorem concrete_bad_tail :
 
 end ManyGuard
 namespace IoSession
-open PencilSpec.Spec.IoSession PencilSpec.Algorithm.IoSession
-open PencilSpec.Algorithm.IoSession.Protocol PencilSpec.Algorithm.IoSession.Hdf5TreeWalk
+open PencilSpec.Spec.Io.IoSession PencilSpec.Algorithm.Io.IoSession
+open PencilSpec.Algorithm.Io.IoSession.Protocol PencilSpec.Algorithm.Io.IoSession.Hdf5TreeWalk
 
 variable {n : ℕ} [NeZero n]
 
@@ -444,47 +444,47 @@ theorem mutations (opts : Options) :
 
 end IoSession
 namespace Fft
-open PencilSpec.Spec.DistributedFft PencilSpec.Spec.Protocol
-open PencilSpec.Algorithm.FftCollectionProtocol.Model PencilSpec.Algorithm.FftCollectionProtocol.Safety
+open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Protocol
+open PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety
 
 variable {n m : ℕ} {α : Type}
 
 theorem operationWord_injective {a b : BitVec 32} {t t' o o' : Bool}
     (h : operationWord a t o = operationWord b t' o') : a = b ∧ t = t' ∧ o = o' :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Model.operationWord_injective h
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.operationWord_injective h
 
 theorem collectionHeader_fixes_counts {a b : RankCall} (ha : a.collection = true)
     (ba : a.Bounded) (bb : b.Bounded) (h : a.headerWords = b.headerWords) :
     a.opWord = b.opWord ∧ b.collection = true ∧ a.sources = b.sources ∧
       a.destinations = b.destinations ∧ a.family = b.family :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Model.collectionHeader_fixes_counts ha ba bb h
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.collectionHeader_fixes_counts ha ba bb h
 
 theorem agreed_iff [NeZero n] (w : Fin n → Fin 5 → ℕ) (bound : ∀ r i, w r i < 2 ^ 64) :
     Agreed w ↔ ∀ r, w r = w 0 :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Model.agreed_iff w bound
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.agreed_iff w bound
 
 theorem descriptor_fixes_transposeMethod {d e : DescriptorFields}
     (shape : d.shape.length = e.shape.length) (grid : d.grid.length = e.grid.length)
     (axes : d.axes.length = e.axes.length) (h : d.words = e.words) : d.method = e.method :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Model.descriptor_fixes_transposeMethod shape grid axes h
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.descriptor_fixes_transposeMethod shape grid axes h
 
 theorem halt_synced (j : Job n α) (w : Fin n → Bool) : j.halt ≠ .desync w :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Model.halt_synced j w
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.halt_synced j w
 
 theorem invoke_contract [NeZero n] (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
     (structural : ∀ r, j.structural r = none ∨ j.structural r = some .otherPreflight)
     (usable : ∀ r, (ws r).poisoned = false) : Contract j x ws (j.invoke x ws) :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Model.invoke_contract j x ws structural usable
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.invoke_contract j x ws structural usable
 
 theorem invoke_rejects_poisoned (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
     (op : j.run.inPlace = false) {r : Fin n} (poisoned : (ws r).poisoned = true) :
     ∃ errors, j.invoke x ws = .rejected errors :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Model.invoke_rejects_poisoned j x ws op poisoned
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.invoke_rejects_poisoned j x ws op poisoned
 
 theorem invoke_descriptor_mismatch (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
     (static : j.static = false) (bad : j.descriptorAgreed = false) :
     j.invoke x ws = .rejected fun _ => .otherPreflight :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Model.invoke_descriptor_mismatch j x ws static bad
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.invoke_descriptor_mismatch j x ws static bad
 
 theorem invoke_descriptor_mismatch_contract (j : Job n α) (x : Fin n → Member α)
     (ws : Fin n → Ws) (static : j.static = false) (bad : j.descriptorAgreed = false)
@@ -492,13 +492,13 @@ theorem invoke_descriptor_mismatch_contract (j : Job n α) (x : Fin n → Member
     ∃ errors, j.invoke x ws = .rejected errors ∧ ∀ r, errors r = .otherPreflight ∧
       RunContract j.run j.kind (j.expected r) (.preflightErr (errors r)) (x r) (x r) (ws r).abs
         (ws r).abs :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Model.invoke_descriptor_mismatch_contract j x ws static
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.invoke_descriptor_mismatch_contract j x ws static
     bad usable
 
 theorem invoke_agreed_rejection (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
     (agreed : j.descriptorAgreed = true) (bad : ¬ ∀ r, j.pre x ws r = none) :
     j.invoke x ws = .rejected fun r => (j.pre x ws r).getD .otherPreflight :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Model.invoke_agreed_rejection j x ws agreed bad
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.invoke_agreed_rejection j x ws agreed bad
 
 theorem runValidate_uniform_after_begin [NeZero n] {calls : Fin n → RankCall}
     (coll : (calls 0).collection = true) (bounded : ∀ r, (calls r).Bounded)
@@ -506,22 +506,22 @@ theorem runValidate_uniform_after_begin [NeZero n] {calls : Fin n → RankCall}
     (plan : Agreed fun s => (calls s).planWords) (descriptor : DescriptorAgrees calls) (r : Fin n) :
     overlapUnsupported (calls r).inPlace (calls r).overlap (calls r).desc.method =
       overlapUnsupported (calls 0).inPlace (calls 0).overlap (calls 0).desc.method :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Safety.runValidate_uniform_after_begin coll bounded wf header plan descriptor r
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety.runValidate_uniform_after_begin coll bounded wf header plan descriptor r
 
 theorem runner_refines_carrier [NeZero n] (r : Fin n) :
     (runner (n := n) (α := α)).Refines carrierSystem fun s => inFlightCarrier s r :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Safety.runner_refines_carrier r
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety.runner_refines_carrier r
 
 theorem inFlight_hides_poison {x : Fin n → Member α} {ws : Fin n → Ws} {j : Job n α} {l : ℕ}
     (reach : runner.Reachable (.busy x ws j l)) (ip : j.run.inPlace = true) (r : Fin n) :
     physicalCarrier (.busy x ws j l) r = .poisoned ∧
       inFlightCarrier (.busy x ws j l) r = .active j.run.dir :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Safety.inFlight_hides_poison reach ip r
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety.inFlight_hides_poison reach ip r
 
 theorem halt_stage_fault (j : Job n α) {i : ℕ} {c o : Bool} {r : Fin n} {e : ℕ}
     (hi : j.route[i]? = some (.stage c o)) (fault : j.faults.stage r i = some e) :
     j.halt ≠ .success :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Model.halt_stage_fault j hi fault
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.halt_stage_fault j hi fault
 
 theorem directFinalTransition_writes_dst_after_stage_fault (j : Job n α)
     (hdirect : j.directFinal = true)
@@ -531,7 +531,7 @@ theorem directFinalTransition_writes_dst_after_stage_fault (j : Job n α)
     (noTrans : ∀ q, j.faults.transition q = none)
     {r0 : Fin n} {e : ℕ} (fault : j.faults.stage r0 0 = some e) :
     ∃ codes w, j.halt = .failed codes w ∧ ∀ r, w r = true :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Model.directFinalTransition_writes_dst_after_stage_fault
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.directFinalTransition_writes_dst_after_stage_fault
     j hdirect notC2r more noPanic noTrans fault
 
 theorem directFinalTransition_failure_preserves_written (j : Job n α)
@@ -541,7 +541,7 @@ theorem directFinalTransition_failure_preserves_written (j : Job n α)
     (calm : j.faults.panicAt j.run.overlap 1 = none)
     (bad : j.faults.transition 1 = some codes) :
     j.halt = .failed codes (fun _ => false) :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Model.directFinalTransition_failure_preserves_written
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.directFinalTransition_failure_preserves_written
     j hdirect notC2r one calm bad
 
 section Walk
@@ -552,13 +552,13 @@ theorem stage_error_activates_layout {p : ℕ} {o : Bool} (a : Acc n)
     (a.stage f p true o).firstError r = some e ∧ (∀ s, (a.stage f p true o).layout s = some p) ∧
       ∀ gs : List Gate, (∀ c o, Gate.stage c o ∈ gs → c = false) → ∀ w,
         walk f ov (p + 1) gs (a.stage f p true o) ≠ .desync w :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Model.stage_error_activates_layout a clean fault
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.stage_error_activates_layout a clean fault
 
 theorem walk_transition_priority {p : ℕ} {out : Bool} {gs : List Gate} {a : Acc n}
     {codes : Fin n → ℕ}
     (sync : a.synced = true) (calm : f.panicAt ov p = none) (bad : f.transition p = some codes) :
     walk f ov p (.transition out :: gs) a = .failed codes a.written :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Model.walk_transition_priority sync calm bad
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.walk_transition_priority sync calm bad
 
 end Walk
 
@@ -566,17 +566,17 @@ section Collection
 variable [NeZero n] (s : Setup n m α)
 
 theorem fftCollection_refines_spec : (system s).Refines (collectionSystem s.spec) view :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Safety.fftCollection_refines_spec s
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety.fftCollection_refines_spec s
 
 theorem fftCollection_perRank_labelled_refines {l : Label n m} {a b : Machine n m α}
     (reach : (system s).Reachable a) (step : Move s l a b) :
     Simulates s l (view a) (view b) :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Safety.fftCollection_perRank_labelled_refines s reach step
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety.fftCollection_perRank_labelled_refines s reach step
 
 theorem executing_invoke_not_rejected {b0 b : CBatch n m α} {k : ℕ} (h : k < m)
     (reach : (system s).Reachable (.executing b0 b k)) (errors : Fin n → Error) :
     (s.job ⟨k, h⟩).invoke (b.column ⟨k, h⟩) b.work ≠ .rejected errors :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Safety.executing_invoke_not_rejected s h reach errors
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety.executing_invoke_not_rejected s h reach errors
 
 theorem fftCollection_safety_and_progress :
     (∀ a, (system s).Reachable a → ¬ done a → (system s).Enabled a) ∧
@@ -598,12 +598,12 @@ theorem fftCollection_safety_and_progress :
     (∀ (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) (site : Site) (r : Fin n),
       j.run.inPlace = false →
       ∃ errors, j.invoke x (Function.update ws r ((ws r).poison site)) = .rejected errors) :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Safety.fftCollection_safety_and_progress s
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety.fftCollection_safety_and_progress s
 
 end Collection
 
 section Mutations
-open PencilSpec.Algorithm.FftCollectionProtocol.Mutations
+open PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations
 
 theorem m_exec_before_all_preflight :
     (system s1).Reachable (.checking (batch oopWs) 1) ∧
@@ -612,7 +612,7 @@ theorem m_exec_before_all_preflight :
       memberResult 1 true (fun r => s1.pre ((batch oopWs).update 0 y next) r 1) = some errors ∧
       ¬ (collectionSystem s1.spec).Allowed (view (.checking (batch oopWs) 1))
         (view (.returned ((batch oopWs).update 0 y next) (.rejected errors))) :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_exec_before_all_preflight
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations.m_exec_before_all_preflight
 
 theorem m_skip_inner_agreement :
     (¬ ∃ out, ∀ r, RunContract ipJob.run ipJob.kind (ipJob.expected r) out member
@@ -622,7 +622,7 @@ theorem m_skip_inner_agreement :
       (view (.returned ((batch ipWs).update 0
         (skipped (s2.job 0) ((batch ipWs).column 0) (batch ipWs).work) (batch ipWs).work)
         (.rejected fun _ => .member 0 .stage))) :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_skip_inner_agreement
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations.m_skip_inner_agreement
 
 theorem m_generic_execute_member_skip_agreement :
     (system s3).Reachable (.executing (batch oopWs) (batch oopWs) 0) ∧
@@ -630,7 +630,7 @@ theorem m_generic_execute_member_skip_agreement :
       some (fun r => if r = 0 then .member 0 .stage else .peerExecution 0) ∧
     ¬ (collectionSystem s3.spec).Allowed (view (.executing (batch oopWs) (batch oopWs) 0))
       (view (.returned diverged (.rejected fun _ => .member 0 .stage))) :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_generic_execute_member_skip_agreement
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations.m_generic_execute_member_skip_agreement
 
 theorem m_panic_collective_recovery :
     (system s4).Reachable (.executing (batch oopWs) (batch oopWs) 0) ∧
@@ -639,7 +639,7 @@ theorem m_panic_collective_recovery :
       (system s4).next (.executing (batch oopWs) (batch oopWs) 0) .aborted ∧
       ¬ (collectionSystem s4.spec).Allowed (view (.executing (batch oopWs) (batch oopWs) 0))
         (view (.returned ((batch oopWs).update 0 y next) (.rejected fun _ => .member 0 .peerPanicked))) :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_panic_collective_recovery
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations.m_panic_collective_recovery
 
 theorem m_descriptor_mismatch_wrong_variant :
     (system s5).Reachable (.ready (batch oopWs)) ∧
@@ -647,7 +647,7 @@ theorem m_descriptor_mismatch_wrong_variant :
     (system s5).next (.ready (batch oopWs)) (.returned (batch oopWs) (.rejected fun _ => .headerMismatch)) ∧
     ¬ CollectionStep s5.spec .enter (.rejected fun _ => .descriptor) (view (.ready (batch oopWs)))
       (view (.returned (batch oopWs) (.rejected fun _ => .descriptor))) :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_descriptor_mismatch_wrong_variant
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations.m_descriptor_mismatch_wrong_variant
 
 theorem m_early_carrier_commit :
     (runner (n := 2) (α := ℕ)).Reachable (.idle (fun _ => member) fun _ => ipWs) ∧
@@ -655,7 +655,7 @@ theorem m_early_carrier_commit :
       (∀ r, (y r).carrier = .poisoned) ∧
       ∀ r, ¬ RunContract ipJob.run ipJob.kind (ipJob.expected r) .ipExecErr member
         { y r with carrier := ApiDir.forward.flip |> .active } ipWs.abs ipWs.abs :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_early_carrier_commit
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations.m_early_carrier_commit
 
 theorem m_reuse_unusable_workspace_single_run :
     (runner (n := 2) (α := ℕ)).Reachable (.idle (fun _ => member) fun _ => poisonedWs) ∧
@@ -665,7 +665,7 @@ theorem m_reuse_unusable_workspace_single_run :
       poisonedWs.abs next) ∧
     ∃ errors, (single false false .sameType quiet).invoke (fun _ => member) (fun _ => poisonedWs) =
       .rejected errors :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_reuse_unusable_workspace_single_run
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations.m_reuse_unusable_workspace_single_run
 
 theorem m_fail_mutates_suffix :
     (system s9).Reachable (.executing (batch oopWs) (batch oopWs) 0) ∧
@@ -675,14 +675,14 @@ theorem m_fail_mutates_suffix :
         (.returned ((batch oopWs).update 0 y next) (.rejected errors)) ∧
       ¬ (collectionSystem s9.spec).Allowed (view (.executing (batch oopWs) (batch oopWs) 0))
         (view (.returned (touchSuffix ((batch oopWs).update 0 y next)) (.rejected errors))) :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_fail_mutates_suffix
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations.m_fail_mutates_suffix
 
 theorem w_collection_member_descriptor_infallible :
     (system s10).Reachable (.executing (batch ipWs) afterFirst 1) ∧
     (∀ errors, (s10.job 1).invoke (afterFirst.column 1) afterFirst.work ≠ .rejected errors) ∧
     (system s10).Reachable (.returned
       (afterFirst.update 1 (fun _ => Completed s10.run member 1) afterFirst.work) .success) :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.w_collection_member_descriptor_infallible
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations.w_collection_member_descriptor_infallible
 
 theorem w_standalone_descriptor_preempts_resource :
     (runner (n := 2) (α := ℕ)).Reachable (.idle (fun _ => member) fun _ => wrongOwnerWs) ∧
@@ -696,7 +696,7 @@ theorem w_standalone_descriptor_preempts_resource :
       .rejected (fun _ => .workspaceMismatch) ∧
     (inverseJob false true).invoke (fun _ => member) (fun _ => ipWs) =
       .rejected fun _ => .invalidCarrierState :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.w_standalone_descriptor_preempts_resource
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations.w_standalone_descriptor_preempts_resource
 
 theorem m_fused_without_descriptor_check :
     (∀ r, standaloneInverseFused r = some .otherPreflight) ∧
@@ -709,7 +709,7 @@ theorem m_fused_without_descriptor_check :
         (inverseJob true false).run .sameType (inverseJob true false).expected (fun _ => none)
         (.preflightRejected fun r => (standaloneInverseFusedNoDesc r).getD .otherPreflight)
         (fun _ => member) (fun _ => member) (fun _ => wrongOwnerWs.abs) (fun _ => wrongOwnerWs.abs) :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_fused_without_descriptor_check
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations.m_fused_without_descriptor_check
 
 end Mutations
 end Fft

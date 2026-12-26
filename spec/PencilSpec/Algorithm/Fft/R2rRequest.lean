@@ -1,0 +1,287 @@
+import PencilSpec.Spec.Fft.Dft
+import PencilSpec.Spec.Fft.FftApi
+import PencilSpec.Spec.Fft.DistributedFft
+import PencilSpec.Algorithm.Fft.DistributedFftRoute
+
+/-! R2R and DHT request validation of `pencil-fft`. An R2R plan validates its options in two
+stages: - `r2rRequestValidate` is `r2r_request` (`real_same.rs`): a given shape is
+`Unsupported`, the signed axes resolve through `Spec.Fft.FftApi.resolveAxes`
+(`InvalidAxes`/`DuplicateAxes`, both `Error.invalidAxes`), the kind count is one or one per
+listed axis (`InvalidKinds`), and kinds bind to axes in listed order
+(`Algorithm.Fft.DistributedFftRoute.bindKinds`). -/
+
+namespace PencilSpec.Algorithm.Fft.R2rRequest
+
+open PencilSpec.Spec.Fft.Dft PencilSpec.Spec.Fft.FftApi
+open PencilSpec.Spec.Fft.DistributedFft (Error Coord r2rError r2rErrorBounded)
+open PencilSpec.Algorithm.Fft.DistributedFftRoute (bindKinds)
+
+variable {N : ℕ}
+
+/-! ## Stage 1: `r2r_request` and `dht_request` -/
+
+/-- `r2r_request`: the resolved listed axes and the kind bound to each axis. -/
+def r2rRequestValidate (N : ℕ) (rawAxes : List ℤ) (shape : Option (List ℕ))
+    (kinds : List R2rKind) : Except Error (List (Fin N) × (Fin N → Option R2rKind)) :=
+  if shape.isSome then .error .unsupported
+  else match resolveAxes N rawAxes with
+    | none => .error .invalidAxes
+    | some listed =>
+      if kinds.length ≠ 1 ∧ kinds.length ≠ listed.length then .error .invalidKinds
+      else .ok (listed, bindKinds listed kinds)
+
+/-- `dht_request`: the axes the Hartley plan transforms. -/
+def dhtRequestValidate (N : ℕ) (rawAxes : List ℤ) (shape : Option (List ℕ)) :
+    Except Error (Fin N → Bool) :=
+  if shape.isSome then .error .unsupported
+  else match resolveAxes N rawAxes with
+    | none => .error .invalidAxes
+    | some listed => .ok fun a => decide (a ∈ listed)
+
+/-! ## Stage 2: `R2rStages::prepare` -/
+
+/-- `R2rKind::checked_logical_dft_len` (`tenferro-fft@094f1b9b`, `spec.rs:136-162`). -/
+def checkedLogicalDftLen (usizeMax : ℕ) : R2rKind → ℕ → Option ℕ
+  | .dctI, n => if n < 2 then none else if (n - 1) * 2 ≤ usizeMax then some ((n - 1) * 2) else none
+  | .dstI, n =>
+    if n < 1 then none
+    else if n + 1 ≤ usizeMax then (if (n + 1) * 2 ≤ usizeMax then some ((n + 1) * 2) else none)
+    else none
+  | _, n => if n < 1 then none else if n * 2 ≤ usizeMax then some (n * 2) else none
+
+theorem checkedLogicalDftLen_eq_some_iff (usizeMax : ℕ) (k : R2rKind) (n L : ℕ) :
+    checkedLogicalDftLen usizeMax k n = some L ↔
+      k.ValidLen n ∧ k.normalizationFactor n ≤ usizeMax ∧ L = k.normalizationFactor n := by
+  cases k <;>
+    simp only [checkedLogicalDftLen, R2rKind.ValidLen, R2rKind.normalizationFactor] <;>
+    split_ifs <;> simp <;> omega
+
+theorem checkedLogicalDftLen_isSome_iff (usizeMax : ℕ) (k : R2rKind) (n : ℕ) :
+    (checkedLogicalDftLen usizeMax k n).isSome ↔
+      k.ValidLen n ∧ k.normalizationFactor n ≤ usizeMax := by
+  rw [Option.isSome_iff_exists]
+  simp only [checkedLogicalDftLen_eq_some_iff, exists_and_left, exists_eq, and_true]
+
+/-- DCT-I needs two points. -/
+theorem checkedLogicalDftLen_dctI_one (usizeMax : ℕ) : checkedLogicalDftLen usizeMax .dctI 1 = none :=
+  rfl
+
+/-- `2 * (n + 1)` for DST-I and `2 * n` for DCT-II overflow at `n = usize::MAX`. -/
+theorem checkedLogicalDftLen_overflow (usizeMax : ℕ) (h : 1 ≤ usizeMax) :
+    checkedLogicalDftLen usizeMax .dstI usizeMax = none ∧
+      checkedLogicalDftLen usizeMax .dctII usizeMax = none := by
+  simp only [checkedLogicalDftLen]
+  constructor <;> split_ifs <;> first | rfl | omega
+
+/-- `Fold::len`: `leading * line`, then `* trailing`, each checked. -/
+def checkedFoldLen (usizeMax : ℕ) (d : ℕ × ℕ × ℕ) : Option ℕ :=
+  if d.1 * d.2.1 ≤ usizeMax ∧ d.1 * d.2.1 * d.2.2 ≤ usizeMax then some (d.1 * d.2.1 * d.2.2)
+  else none
+
+/-- The first failure of the length loop of `R2rStages::prepare`. -/
+inductive PrepareFailure where
+  /-- `checked_logical_dft_len` rejects a line: `MpiFftError::InvalidShape`. -/
+  | invalidShape
+  /-- `Fold::len` overflows: `FftError::PreparationFailed`. -/
+  | foldLen
+  deriving DecidableEq
+
+/-- The `Spec.Fft.DistributedFft.Error` a failure is reported as; `r2rError` has no
+`PreparationFailed`, so `foldLen` maps outside its range. -/
+def PrepareFailure.toError : PrepareFailure → Error
+  | .invalidShape => .invalidShape
+  | .foldLen => .otherPreflight
+
+/-- Whether the stage operation accepts line length `n`; `none` is `R2rOp::Dht`, which this loop
+does not check. -/
+def opAccepts (usizeMax : ℕ) (op : Option R2rKind) (n : ℕ) : Bool :=
+  match op with
+  | some k => (checkedLogicalDftLen usizeMax k n).isSome
+  | none => true
+
+/-- The length loop of `R2rStages::prepare` over `(fold dims, operation)` in route order. -/
+def r2rPrepareValidate (usizeMax : ℕ) :
+    List ((ℕ × ℕ × ℕ) × Option R2rKind) → Option PrepareFailure
+  | [] => none
+  | (d, op) :: rest =>
+    if !opAccepts usizeMax op d.2.1 then some .invalidShape
+    else if (checkedFoldLen usizeMax d).isNone then some .foldLen
+    else r2rPrepareValidate usizeMax rest
+
+/-- An empty local slice still rejects DCT-I of length one (`r2r_stage/tests.rs`). -/
+theorem r2rPrepareValidate_empty_slice (usizeMax : ℕ) :
+    r2rPrepareValidate usizeMax [((0, 1, 0), some .dctI)] = some .invalidShape := rfl
+
+/-- Without `Fold::len` failures the loop fails exactly when some line is rejected. -/
+theorem r2rPrepareValidate_of_fold (usizeMax : ℕ) (L : List ((ℕ × ℕ × ℕ) × Option R2rKind))
+    (hfold : ∀ s ∈ L, checkedFoldLen usizeMax s.1 ≠ none) :
+    r2rPrepareValidate usizeMax L =
+      if ∀ s ∈ L, opAccepts usizeMax s.2 s.1.2.1 = true then none else some .invalidShape := by
+  induction L with
+  | nil => simp [r2rPrepareValidate]
+  | cons s rest ih =>
+    obtain ⟨d, op⟩ := s
+    have hs : (checkedFoldLen usizeMax d).isNone = false := by
+      have := hfold (d, op) List.mem_cons_self
+      cases h : checkedFoldLen usizeMax d <;> simp_all
+    rw [r2rPrepareValidate, ih fun x hx => hfold x (List.mem_cons_of_mem _ hx), hs]
+    by_cases h : opAccepts usizeMax op d.2.1 = true
+    · simp only [h, Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.mem_cons,
+        forall_eq_or_imp, true_and]
+    · simp [h]
+
+/-- Both stages of an R2R constructor in order, over route stages `(axis, fold dims)`. -/
+def r2rOutcome (N usizeMax : ℕ) (rawAxes : List ℤ) (shape : Option (List ℕ))
+    (kinds : List R2rKind) (stages : List (Fin N × ℕ × ℕ × ℕ)) : Option Error :=
+  match r2rRequestValidate N rawAxes shape kinds with
+  | .error e => some e
+  | .ok (_, bound) =>
+    (r2rPrepareValidate usizeMax (stages.map fun s => (s.2, bound s.1))).map PrepareFailure.toError
+
+/-! ## Refinement of `Spec.Fft.DistributedFft.r2rError` -/
+
+/-- `bindKinds` on a duplicate-free list: position `i` takes kind `0` or kind `i`. -/
+theorem bindKinds_getElem (listed : List (Fin N)) (hnd : listed.Nodup) (kinds : List R2rKind)
+    (hlen : kinds.length = 1 ∨ kinds.length = listed.length) (i : ℕ) (hi : i < listed.length) :
+    bindKinds listed kinds listed[i] = kinds[if kinds.length = 1 then 0 else i]? := by
+  have hidx : listed.idxOf? listed[i] = some i := List.idxOf?_eq_some_iff.mpr
+    ⟨hi, rfl, fun j hj h => absurd (hnd.getElem_inj_iff.mp h) (by omega)⟩
+  by_cases h1 : kinds.length = 1
+  · simp [bindKinds, hidx, h1, Nat.mod_one]
+  · simp [bindKinds, hidx, h1, Nat.mod_eq_of_lt (hlen.resolve_left h1 ▸ hi : i < kinds.length)]
+
+private lemma pairs_prop_iff (P : Fin N → R2rKind → Prop) (listed : List (Fin N))
+    (hnd : listed.Nodup) (kinds : List R2rKind)
+    (hlen : kinds.length = 1 ∨ kinds.length = listed.length) :
+    (∀ pair ∈ listed.zip (if kinds.length = 1 then
+        List.replicate listed.length (kinds.headD .dctI) else kinds),
+        P pair.1 pair.2) ↔
+      ∀ a ∈ listed, ∃ k, bindKinds listed kinds a = some k ∧ P a k := by
+  set ks := if kinds.length = 1 then List.replicate listed.length (kinds.headD .dctI) else kinds
+  have hkl : ks.length = listed.length := by dsimp [ks]; split_ifs with h <;> [simp; exact hlen.resolve_left h]
+  have hget (i : ℕ) (hi : i < listed.length) : bindKinds listed kinds listed[i] = ks[i]? := by
+    rw [bindKinds_getElem listed hnd kinds hlen i hi]; dsimp [ks]
+    split_ifs with h
+    · obtain ⟨k, hk⟩ := List.length_eq_one_iff.mp h; simp [hk, hi]
+    · rfl
+  refine ⟨fun hall a ha => ?_, fun hall pair hp => ?_⟩
+  · obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp ha
+    exact ⟨ks[i]'(hkl ▸ hi), by rw [hget i hi, List.getElem?_eq_getElem (hkl ▸ hi)],
+      hall _ (List.mem_iff_getElem.mpr ⟨i, by simp [hkl, hi], List.getElem_zip⟩)⟩
+  · obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hp
+    have hi' : i < listed.length := by simp at hi; omega
+    obtain ⟨k, hfk, hv⟩ := hall _ (List.getElem_mem hi')
+    rw [hget i hi', List.getElem?_eq_getElem (hkl ▸ hi'), Option.some.injEq] at hfk
+    simpa [List.getElem_zip, hfk] using hv
+
+private lemma stages_opAccepts_iff (usizeMax : ℕ) (full : Coord N) (kinds : List R2rKind)
+    (resolved : List (Fin N)) (stages : List (Fin N × ℕ × ℕ × ℕ)) (hnd : resolved.Nodup)
+    (hlen : kinds.length = 1 ∨ kinds.length = resolved.length)
+    (hperm : (stages.map Prod.fst).Perm resolved) (hline : ∀ s ∈ stages, s.2.2.1 = full s.1) :
+    (∀ s ∈ stages.map (fun s => (s.2, bindKinds resolved kinds s.1)),
+        opAccepts usizeMax s.2 s.1.2.1 = true) ↔
+      ∀ a ∈ resolved, ∃ k, bindKinds resolved kinds a = some k ∧
+        k.ValidLen (full a) ∧ k.normalizationFactor (full a) ≤ usizeMax := by
+  simp only [List.mem_map, forall_exists_index, and_imp, forall_apply_eq_imp_iff₂]
+  have hmem (a) : a ∈ resolved ↔ ∃ s ∈ stages, s.1 = a := by rw [← hperm.mem_iff]; simp
+  have hacc (a) (ha : a ∈ resolved) :
+      opAccepts usizeMax (bindKinds resolved kinds a) (full a) = true ↔
+        ∃ k, bindKinds resolved kinds a = some k ∧ k.ValidLen (full a) ∧
+          k.normalizationFactor (full a) ≤ usizeMax := by
+    obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp ha
+    have hlt : (if kinds.length = 1 then 0 else i) < kinds.length := by split_ifs <;> omega
+    rw [bindKinds_getElem resolved hnd kinds hlen i hi, List.getElem?_eq_getElem hlt,
+      opAccepts, checkedLogicalDftLen_isSome_iff]
+    simp
+  exact ⟨fun h a ha => by
+      obtain ⟨s, hs, rfl⟩ := (hmem a).1 ha; exact (hacc _ ha).1 (hline s hs ▸ h s hs),
+    fun h s hs => by
+      have ha := (hmem s.1).2 ⟨s, hs, rfl⟩; exact hline s hs ▸ (hacc _ ha).2 (h s.1 ha)⟩
+
+theorem r2rRequest_and_prepare_refines_r2rErrorBounded (usizeMax : ℕ) (full : Coord N)
+    (rawAxes : List ℤ) (shape : Option (List ℕ)) (kinds : List R2rKind)
+    (resolved : List (Fin N)) (stages : List (Fin N × ℕ × ℕ × ℕ))
+    (hres : resolveAxes N rawAxes = some resolved)
+    (hperm : (stages.map Prod.fst).Perm resolved)
+    (hline : ∀ s ∈ stages, s.2.2.1 = full s.1)
+    (hfold : ∀ s ∈ stages, checkedFoldLen usizeMax s.2 ≠ none) :
+    r2rOutcome N usizeMax rawAxes shape kinds stages =
+        r2rErrorBounded usizeMax full resolved shape kinds ∧
+      ∀ listed bound, r2rRequestValidate N rawAxes shape kinds = .ok (listed, bound) →
+        listed = resolved ∧ ∀ i (hi : i < resolved.length),
+          bound resolved[i] = kinds[if kinds.length = 1 then 0 else i]? := by
+  have hnd := resolveAxes_nodup N rawAxes resolved hres
+  by_cases hshape : shape.isSome
+  · exact ⟨by simp [r2rOutcome, r2rRequestValidate, r2rErrorBounded, hshape],
+      fun _ _ h => by simp [r2rRequestValidate, hshape] at h⟩
+  by_cases hk : kinds.length ≠ 1 ∧ kinds.length ≠ resolved.length
+  · exact ⟨by simp [r2rOutcome, r2rRequestValidate, r2rErrorBounded, hshape, hres, hk],
+      fun _ _ h => by simp [r2rRequestValidate, hshape, hres, hk] at h⟩
+  have hlen : kinds.length = 1 ∨ kinds.length = resolved.length := by tauto
+  have hreq : r2rRequestValidate N rawAxes shape kinds = .ok (resolved, bindKinds resolved kinds) := by
+    simp [r2rRequestValidate, hshape, hres, hk]
+  refine ⟨?_, fun listed bound h => ?_⟩
+  · rw [r2rOutcome, hreq]; dsimp only
+    rw [r2rPrepareValidate_of_fold _ _ fun x hx => by
+      obtain ⟨s, hs, rfl⟩ := List.mem_map.1 hx; exact hfold s hs]
+    have hAB := (stages_opAccepts_iff usizeMax full kinds resolved stages hnd hlen hperm hline).trans
+      (pairs_prop_iff _ resolved hnd kinds hlen).symm
+    simp only [r2rErrorBounded, hshape, hk, Bool.false_eq_true, ↓reduceIte]
+    by_cases hA : ∀ s ∈ stages.map (fun s => (s.2, bindKinds resolved kinds s.1)),
+        opAccepts usizeMax s.2 s.1.2.1 = true
+    · rw [ite_eq_left hA, ite_eq_left (hAB.1 hA)]; rfl
+    · rw [ite_eq_right hA, ite_eq_right (mt hAB.2 hA)]; rfl
+  · obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Except.ok.inj (hreq.symm.trans h))
+    exact ⟨rfl, bindKinds_getElem resolved hnd kinds hlen⟩
+
+theorem r2rRequest_and_prepare_refines_r2rError (usizeMax : ℕ) (full : Coord N)
+    (rawAxes : List ℤ) (shape : Option (List ℕ)) (kinds : List R2rKind)
+    (resolved : List (Fin N)) (stages : List (Fin N × ℕ × ℕ × ℕ))
+    (hres : resolveAxes N rawAxes = some resolved)
+    (hperm : (stages.map Prod.fst).Perm resolved)
+    (hline : ∀ s ∈ stages, s.2.2.1 = full s.1)
+    (hfold : ∀ s ∈ stages, checkedFoldLen usizeMax s.2 ≠ none)
+    (hrep : ∀ a ∈ resolved, ∀ k ∈ kinds, k.normalizationFactor (full a) ≤ usizeMax) :
+    r2rOutcome N usizeMax rawAxes shape kinds stages = r2rError full resolved shape kinds ∧
+      ∀ listed bound, r2rRequestValidate N rawAxes shape kinds = .ok (listed, bound) →
+        listed = resolved ∧ ∀ i (hi : i < resolved.length),
+          bound resolved[i] = kinds[if kinds.length = 1 then 0 else i]? := by
+  obtain ⟨hout, hbind⟩ := r2rRequest_and_prepare_refines_r2rErrorBounded usizeMax full rawAxes shape
+    kinds resolved stages hres hperm hline hfold
+  refine ⟨hout.trans (PencilSpec.Spec.Fft.DistributedFft.r2rErrorBounded_eq_r2rError_of_representable
+    usizeMax full resolved shape kinds ?_), hbind⟩
+  intro pair hpair
+  have ha : pair.1 ∈ resolved := (List.of_mem_zip hpair).1
+  have hk : pair.2 ∈ kinds := by
+    have h2 := (List.of_mem_zip hpair).2
+    split_ifs at h2 with h1
+    · obtain ⟨k, rfl⟩ := List.length_eq_one_iff.mp h1
+      simp only [List.mem_replicate] at h2
+      simp [h2.2]
+    · exact h2
+  exact hrep pair.1 ha pair.2 hk
+
+theorem r2rPrepareValidate_fold_failure_precedes_later_invalid_shape :
+    r2rPrepareValidate 7 [((3, 3, 1), some .dctII), ((1, 4, 1), some .dctII)] = some .foldLen ∧
+    r2rPrepareValidate 7 [((1, 4, 1), some .dctII)] = some .invalidShape ∧
+    checkedFoldLen 7 (1, 4, 1) ≠ none ∧ opAccepts 7 (some .dctII) 4 = false := by
+  decide
+
+/-- Same-type plans route over a permutation of the resolved axes. -/
+theorem sameType_stage_axes_perm {M : ℕ} [NeZero N] (hMN : M < N)
+    (input : DistributedFftRoute.StageLayout N M) (hcan : DistributedFftRoute.Canonical input)
+    (resolved : List (Fin N)) (hnd : resolved.Nodup) (hne : resolved ≠ []) (n : ℕ) (pd : Bool) :
+    ∃ parts, DistributedFftRoute.unifiedBuildRoute input resolved hne none n pd = some parts ∧
+      (parts.stages.map DistributedFftRoute.RouteStage.axis).Perm resolved := by
+  obtain ⟨parts, hp, hmap, -⟩ :=
+    DistributedFftRoute.unifiedBuildRoute_sameType hMN input hcan resolved hne n pd
+  exact ⟨parts, hp, hmap ▸ DistributedFftRoute.transverse_perm_none resolved hnd⟩
+
+/-- The hypotheses are satisfiable: listed axes `[1, 0]` route ascending, DCT-I on the three-point
+axis and DCT-II on the two-point axis are accepted. -/
+theorem r2rOutcome_witness :
+    resolveAxes 2 [1, 0] = some [1, 0] ∧
+      r2rOutcome 2 (2 ^ 64 - 1) [1, 0] none [.dctI, .dctII] [(0, 1, 2, 1), (1, 1, 3, 1)] = none := by
+  decide
+
+end PencilSpec.Algorithm.Fft.R2rRequest

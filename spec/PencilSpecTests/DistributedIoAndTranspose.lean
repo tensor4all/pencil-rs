@@ -2,16 +2,16 @@ import PencilSpecTests.Fixtures
 
 namespace PencilSpecTests.DistributedIoAndTranspose
 
-open PencilSpec.Spec.Distribution
-open PencilSpec.Spec.Remap
-open PencilSpec.Spec.Transpose
-open PencilSpec.Spec.Collectives
-open PencilSpec.Spec.ArrayOps
-open PencilSpec.Spec.ArrayConstruction
-open PencilSpec.Spec.FftApi
+open PencilSpec.Spec.Array.Distribution
+open PencilSpec.Spec.Array.Remap
+open PencilSpec.Spec.Array.Transpose
+open PencilSpec.Spec.Array.Collectives
+open PencilSpec.Spec.Array.ArrayOps
+open PencilSpec.Spec.Array.ArrayConstruction
+open PencilSpec.Spec.Fft.FftApi
 open PencilSpecTests.Fixtures
 
-open PencilSpec.Spec.IoPersistence PencilSpec.Spec.Collectives
+open PencilSpec.Spec.Io.IoPersistence PencilSpec.Spec.Array.Collectives
 
 /-! ## pencil-io pre-agreement and catalog scalar contracts -/
 
@@ -500,7 +500,7 @@ private abbrev transposeSelect (loc : Fin 2 → Except TransposePreflightError U
   | .ok v => if res r then .ok v else .error .preparationFailed
 
 private def transposeP2pInput (loc : Fin 2 → Except TransposePreflightError Unit)
-    (res : Fin 2 → Bool) : PencilSpec.Spec.P2pTransposeContract.Input 2 :=
+    (res : Fin 2 → Bool) : PencilSpec.Spec.Array.P2pTransposeContract.Input 2 :=
   ⟨fun r => (loc r).isOk, fun r => (loc r).isOk && res r, fun _ => false, fun _ => false⟩
 
 private def transposeStage4Local := transposeMismatchLocal
@@ -622,7 +622,7 @@ private theorem transposeAllPassContract_proof : transposeAllPassContract :=
 
 private def transposeP2pPreflightChecks : Prop :=
   let p2pRes := p2pExecutionPreflightResult
-  let p2pFail := PencilSpec.Spec.P2pTransposeContract.failure
+  let p2pFail := PencilSpec.Spec.Array.P2pTransposeContract.failure
   let toErr := p2pOutcomeToError
   (transposeMismatchHeader 0 ≠ transposeMismatchHeader 1) ∧
   (transposeMismatchLocal 0 = .error .sourceLayoutMismatch) ∧
