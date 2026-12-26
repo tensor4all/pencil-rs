@@ -1,7 +1,7 @@
 import Aeneas
 import PencilSpec.Spec.Array.Remap
 import PencilSpec.Algorithm.Array.ArrayLayout
-import PencilSpec.Algorithm.Array.SpatialRemap
+import PencilSpec.Algorithm.Array.SpatialRemap.Routing
 import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.SpatialRemapKernel
 
@@ -14,12 +14,12 @@ give the exact `Ok` values, `Err` variants and mutable-slice post-states:
 - `decode_local_logical`, `decode_global_coordinate`: `Algorithm.Array.ArrayLayout.colMajorDecode`
   on acceptance, with `out` unchanged on every error; the errors are exactly an index at or
   past the length, a zero extent, or a nonzero residual (an index at or past the product).
-- `local_source_offset`: `Algorithm.Array.Transpose.Layout.off` of an in-box coordinate whose
+- `local_source_offset`: `Algorithm.Array.Transpose.LayoutAndLocal.Layout.off` of an in-box coordinate whose
   memory extents multiply within `usize`.
 - `prefix_displacements`: the exclusive prefix sums, which `validate_partition_layout` then
   accepts; the first negative count or prefix above `i32::MAX` stops it.
 - `validate_partition_layout`: acceptance exactly for
-  `Algorithm.Array.SpatialRemap.SpatialRemapRouting.ValidPartition` with nonnegative entries.
+  `Algorithm.Array.SpatialRemap.Routing.ValidPartition` with nonnegative entries.
 - `validate_payload_layout`, `fill_scaled_payload_layout`: the check order and the exact
   scaled `ValidPartition`s of the payload send and receive buffers.
 -/
@@ -28,7 +28,7 @@ namespace PencilSpec.Impl.Array.SpatialRemapKernelRefinement
 
 open Aeneas Aeneas.Std Result
 open PencilSpec.Algorithm.Array.ArrayLayout
-open PencilSpec.Algorithm.Array.SpatialRemap.SpatialRemapRouting
+open PencilSpec.Algorithm.Array.SpatialRemap.Routing
 open PencilSpec.Impl.RefinementCommon
 open PencilSpec.Impl.SpatialRemapKernel
 
@@ -639,7 +639,7 @@ theorem local_source_offset_err (g lo hi perm shapeMem : Slice Std.Usize)
     · exact Or.inr rfl
   · cases Result.ok_injective (hr.symm.trans h); exact Or.inl rfl
 
-theorem local_source_offset_refines_layout {N : ℕ} (L : PencilSpec.Algorithm.Array.Transpose.Layout N)
+theorem local_source_offset_refines_layout {N : ℕ} (L : PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.Layout N)
     (gc : Fin N → ℕ) (g lo hi perm shapeMem : Slice Std.Usize)
     (hg : vals g = List.ofFn gc) (hlo : vals lo = List.ofFn L.lo) (hhi : vals hi = List.ofFn L.hi)
     (hperm : vals perm = List.ofFn (fun p => (L.perm p).val))
@@ -660,17 +660,17 @@ theorem local_source_offset_refines_layout {N : ℕ} (L : PencilSpec.Algorithm.A
     rw [hcoords, hmem]
     exact forall₂_lt_ofFn N _ _ fun p => by
       have := hbox (L.perm p)
-      unfold PencilSpec.Algorithm.Array.Transpose.Layout.memIdx PencilSpec.Algorithm.Array.Transpose.Layout.memExt
-        PencilSpec.Algorithm.Array.Transpose.Layout.ext
+      unfold PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.Layout.memIdx PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.Layout.memExt
+        PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.Layout.ext
       omega
   have hP : (vals shapeMem).prod ≤ Usize.max := by
     rw [hmem, List.prod_ofFn]
-    unfold PencilSpec.Algorithm.Array.Transpose.Layout.memExt
+    unfold PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.Layout.memExt
     rw [Equiv.prod_comp L.perm L.ext]; exact hprod
   obtain ⟨v, hv, hvv⟩ := local_source_offset_complete g lo hi perm shapeMem hB hF hP
   exact ⟨v, hv, by rw [hvv, hcoords, hmem, cmo_ofFn,
-    PencilSpec.Algorithm.Array.Transpose.finColOff_eq_finColMajor,
-    PencilSpec.Algorithm.Array.Transpose.Layout.off_eq_finColMajor_mem]⟩
+    PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.finColOff_eq_finColMajor,
+    PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.Layout.off_eq_finColMajor_mem]⟩
 
 private lemma pc_prefixSum_succ (c : List ℤ) (p : ℕ) :
     prefixSum c (p + 1) = prefixSum c p + c[p]! := by

@@ -8,7 +8,7 @@ module proves the value theorem through them instead of from region to region. -
 
 namespace PencilSpec.Algorithm.Array.TransposeExchange
 
-open PencilSpec.Algorithm.Array.ArrayLayout PencilSpec.Algorithm.Array.Transpose PencilSpec.Algorithm.Array.TransposeBuffer PencilSpec.Algorithm.Array.TransposeDistributed
+open ArrayLayout Transpose.LayoutAndLocal Transpose.FusedPlan TransposeBuffer TransposeDistributed
 
 open Finset
 

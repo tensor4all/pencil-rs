@@ -105,21 +105,6 @@ private theorem new_post {left peers : Finset (Fin n)} (sub : left ⊆ peers) {i
   intro eq
   exact Finset.notMem_erase _ _ (Finset.sdiff_eq_empty_iff_subset.mp eq (sub h))
 
-omit [NeZero n] in
-private theorem mem_visit_cases {left : Finset (Fin n)} {readyF : Fin n → Bool}
-    {label : Option (Fin n) → Action n} {stay : Finset (Fin n) → Phase n}
-    {advance : Phase n} {pick : left.Nonempty → Fin n} {e : Action n} {t : Phase n}
-    (h : (e, t) ∈ visit left readyF label stay advance pick) :
-    (∃ hn : left.Nonempty, t = stay (left.erase (pick hn))) ∨ (left = ∅ ∧ t = advance) := by
-  unfold visit at h
-  split at h
-  · next hn =>
-    dsimp only at h; split at h
-    · exact Or.inl ⟨hn, (Prod.mk.inj (List.mem_singleton.mp h)).2⟩
-    · cases h
-  · next hn =>
-    exact Or.inr ⟨Finset.not_nonempty_iff_eq_empty.mp hn, (Prod.mk.inj (List.mem_singleton.mp h)).2⟩
-
 private theorem local_step (a : Ranks n) (r : Fin n) (q t : Phase n) (event : Action n)
     (ok : Admitted (input p)) (eq : a r = q) (valid : Valid p r q)
     (step : (event, t) ∈ choices p a r q) :
@@ -217,15 +202,16 @@ theorem refinement : (protocol p).Refines (contract (input p)) (view p) where
           (fun _ => ⟨rfl, rfl, rfl, rfl⟩)
     | active a =>
       obtain ⟨ok, valid⟩ := reachable_safe p hr
+      have hstep := step
       simp only [successors] at step
       split at step
       · rename_i all
         simp at step
         rw [step.2]
         exact Or.inl (barrier_step p a ((passed_iff p).mp ok) all)
-      · simp only [List.mem_flatMap, List.mem_map, Prod.exists, Prod.mk.injEq] at step
-        obtain ⟨r, _, e, q, hq, _, rfl⟩ := step
-        exact local_step p a r _ q e ((passed_iff p).mp ok) rfl (valid r) hq
+      · rename_i notAll
+        obtain ⟨r, q, hq, rfl⟩ := mem_active_successors p notAll hstep
+        exact local_step p a r _ q event ((passed_iff p).mp ok) rfl (valid r) hq
     | rejected | done =>
       simp [successors] at step
       right

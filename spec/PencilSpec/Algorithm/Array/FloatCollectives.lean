@@ -1,7 +1,8 @@
 import Mathlib.Tactic.FinCases
 import PencilSpec.Spec.Array.Collectives
 import PencilSpec.Algorithm.Array.Collectives
-import PencilSpec.Algorithm.Array.ArrayOps
+import PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards
+import PencilSpec.Algorithm.Array.ArrayOps.Norms
 
 /-! Floating-point `sum`, `min` and `max` resolution in `collectives.rs`. `Spec.Array.Collectives`
 leaves floating-point sums out of its contract, so this module states algorithmic properties
@@ -9,7 +10,7 @@ of the Rust resolution step instead of refining a float-sum specification. -/
 
 namespace PencilSpec.Algorithm.Array.FloatCollectives
 
-open PencilSpec.Algorithm.Array.ArrayOps
+open ArrayOps.GridAndGuards ArrayOps.Norms
 
 /-! ## Sum -/
 

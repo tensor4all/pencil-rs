@@ -1,4 +1,7 @@
-import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model
+import PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry
+import PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk
+import PencilSpec.Algorithm.Fft.FftCollectionProtocol.SingleRun
+import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Collection
 
 /-! The concrete protocol refines `Spec.Fft.DistributedFftExecution`: every single call meets `RunContract`, an
 in-flight carrier stutters on its snapshot, and the collection machine refines
@@ -6,7 +9,8 @@ in-flight carrier stutters on its snapshot, and the collection machine refines
 namespace PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety
 
 open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Fft.DistributedFftExecution PencilSpec.Spec.Protocol
-open PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model
+open FftCollectionProtocol.WireEntry FftCollectionProtocol.RouteWalk FftCollectionProtocol.SingleRun
+  FftCollectionProtocol.Collection
 
 variable {n m : ℕ} {α : Type}
 
@@ -47,10 +51,14 @@ theorem contract_carrier {run : Run} {kind : Execution} {expected : α} {out : R
     cases ip : run.inPlace
     · exact .inr (by simp [Completed, ip])
     · exact .inl ⟨run.dir, active err ip, .inl (by simp [Completed, ip])⟩
-  | oopStageErr => exact .inr h.2.2.2.2.2.2.1.symm
-  | oopOverlapPanic => exact .inr h.2.2.2.2.2.2.2.1.symm
-  | ipExecErr => exact .inl ⟨run.dir, active h.1 h.2.2.2.2.2.1, .inr h.2.2.2.2.2.2.1⟩
-  | ipPanic => exact .inl ⟨run.dir, active h.1 h.2.2.2.2.2.1, .inr h.2.2.2.2.2.2⟩
+  | oopStageErr => obtain ⟨-, -, -, -, -, -, kept, -⟩ := h; exact .inr kept.symm
+  | oopOverlapPanic => obtain ⟨-, -, -, -, -, -, -, kept, -⟩ := h; exact .inr kept.symm
+  | ipExecErr =>
+    obtain ⟨err, -, -, -, -, ip, poisoned, -⟩ := h
+    exact .inl ⟨run.dir, active err ip, .inr poisoned⟩
+  | ipPanic =>
+    obtain ⟨err, -, -, -, -, ip, poisoned⟩ := h
+    exact .inl ⟨run.dir, active err ip, .inr poisoned⟩
 
 theorem unwound_carrier [NeZero n] {j : Job n α} {x : Fin n → Member α} {ws : Fin n → Ws} {o : Fin n}
     (h : j.invoke x ws = .unwound o) (obliged : Obliged j ws) :
@@ -232,20 +240,20 @@ theorem entryAt_not_peer (r : Fin n) (e : CollectionError) (h : entryAt s.calls 
 
 theorem column_eq {b0 b : CBatch n m α} {k : ℕ} (h : k < m)
     (inv : Inv s (.executing b0 b k)) : b.column ⟨k, h⟩ = b0.column ⟨k, h⟩ := by
-  funext r; exact inv.2.2.2.2.2 r ⟨k, h⟩ le_rfl
+  obtain ⟨-, -, -, -, -, after⟩ := inv
+  exact funext fun r => after r ⟨k, h⟩ le_rfl
 
 theorem executing_passed {b0 b : CBatch n m α} {k : ℕ} (h : k < m)
     (inv : Inv s (.executing b0 b k)) : ∀ r, s.pre b r ⟨k, h⟩ = none := by
   intro r
-  have usable : ∀ r, (b.work r).poisoned = false := by rw [inv.2.2.2.1]; exact inv.2.1
-  rw [pre_spec s usable]
-  have := inv.1.2.2 r ⟨k, h⟩
-  simp only [preflight, CBatch.abs] at this ⊢
-  rw [inv.2.2.2.1, show b.member r ⟨k, h⟩ = b0.member r ⟨k, h⟩ from inv.2.2.2.2.2 r _ le_rfl]
-  exact this
+  obtain ⟨prep, usable, -, work, -, after⟩ := inv
+  rw [pre_spec s (work ▸ usable)]
+  simpa only [preflight, CBatch.abs, work, after r ⟨k, h⟩ le_rfl] using prep.2.2 r ⟨k, h⟩
 
 theorem executing_obliged {b0 b : CBatch n m α} {k : ℕ} (inv : Inv s (.executing b0 b k))
-    (h : k < m) : Obliged (s.job ⟨k, h⟩) b.work := fun _ r => by rw [inv.2.2.2.1]; exact inv.2.1 r
+    (h : k < m) : Obliged (s.job ⟨k, h⟩) b.work := by
+  obtain ⟨-, usable, -, work, -⟩ := inv
+  exact fun _ => work ▸ usable
 
 theorem checking_prepared {b : CBatch n m α} (inv : Inv s (.checking b m)) :
     Prepared s.spec b.abs := by

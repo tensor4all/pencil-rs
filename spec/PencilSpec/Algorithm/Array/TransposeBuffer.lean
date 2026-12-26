@@ -44,20 +44,8 @@ theorem disp_succ (size : ℕ → ℕ) (k : ℕ) :
   Finset.sum_range_succ (fun i => size i) k
 
 /-- The displacement is monotone, so the peer blocks appear in peer order. -/
-theorem disp_mono (size : ℕ → ℕ) : Monotone (disp size) := by
-  have hstep : ∀ n, disp size n ≤ disp size (n + 1) := fun n => by
-    rw [disp_succ]
-    exact Nat.le_add_right _ _
-  intro a b hab
-  obtain ⟨d, hd⟩ : ∃ d, b = a + d := ⟨b - a, by omega⟩
-  rw [hd]
-  clear hd hab
-  induction d with
-  | zero => exact le_rfl
-  | succ d ih =>
-    refine ih.trans ?_
-    rw [← Nat.add_assoc]
-    exact hstep (a + d)
+theorem disp_mono (size : ℕ → ℕ) : Monotone (disp size) :=
+  monotone_nat_of_le_succ fun n => by rw [disp_succ]; exact Nat.le_add_right _ _
 
 /-- **A peer's block ends before the next peer's block starts.** With `e < extra` the whole block
 of peer `k` lies below the start of every later peer's block, which is what makes the peer

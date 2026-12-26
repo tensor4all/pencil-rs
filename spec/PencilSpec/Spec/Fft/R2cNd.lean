@@ -32,18 +32,8 @@ noncomputable def c2r (n : ℕ) (X : ℕ → ℂ) (j : ℕ) : ℝ :=
 /-- Conjugating the forward kernel is the same as replacing the frequency `k` by `n - k`. -/
 private lemma dftKernel_conj (n p k : ℕ) (hn : 0 < n) (hk : k ≤ n) :
     dftKernel n p (n - k) = starRingEnd ℂ (dftKernel n p k) := by
-  have hn0 : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (Nat.ne_of_gt hn)
-  rw [dftKernel_eq_cos_sub_sin, dftKernel_eq_cos_sub_sin]
-  have hcast : ((n - k : ℕ) : ℝ) = (n : ℝ) - (k : ℝ) := Nat.cast_sub hk
-  have hangle :
-      2 * Real.pi * ((p : ℝ) * ((n - k : ℕ) : ℝ)) / (n : ℝ) =
-        -(2 * Real.pi * ((p : ℝ) * (k : ℝ)) / (n : ℝ)) + (p : ℤ) * (2 * Real.pi) := by
-    rw [hcast]
-    field_simp [hn0]
-    push_cast
-    ring
-  rw [hangle, Real.cos_add_int_mul_two_pi, Real.sin_add_int_mul_two_pi, Real.cos_neg,
-    Real.sin_neg]
+  rw [dftKernel_eq_cos_sub_sin, dftKernel_eq_cos_sub_sin, (dftMirror_trig n p k hn hk).1,
+    (dftMirror_trig n p k hn hk).2]
   simp only [map_sub, map_mul, Complex.conj_ofReal, Complex.conj_I, Complex.ofReal_neg]
   ring
 

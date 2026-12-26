@@ -3,10 +3,11 @@ import PencilSpec.Spec.Io.IoPersistence
 import PencilSpec.Spec.Array.ArrayConstruction
 import PencilSpec.Spec.Array.Transpose
 import PencilSpec.Algorithm.Array.ArrayLayout
-import PencilSpec.Algorithm.Array.Transpose
+import PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal
+import PencilSpec.Algorithm.Array.Transpose.FusedPlan
 import PencilSpec.Algorithm.Array.TransposeDistributed
 import PencilSpec.Algorithm.Array.TransposeExchange
-import PencilSpec.Algorithm.Array.RegionWalk
+import PencilSpec.Algorithm.Array.RegionWalk.Core
 import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.TransposeKernel
 
@@ -23,12 +24,12 @@ give the exact `Ok` values, `Err` variants and mutable-slice post-states:
 - `peer_scaled`, `checked_mpi_count`, `checked_partition_count`, `plan_descriptor_len`: exact
   checked arithmetic.
 - `validate_region_offsets`: early accepts, soundness and completeness against
-  `Algorithm.Array.Transpose.Layout.off`.
-- `build_region_walk`, `advance_region_outer`: `Algorithm.Array.RegionWalk.regionWalk` and
+  `Algorithm.Array.Transpose.LayoutAndLocal.Layout.off`.
+- `build_region_walk`, `advance_region_outer`: `Algorithm.Array.RegionWalk.Core.regionWalk` and
   `advanceOuter`, including length-1 outer axes with any stride.
 - `local_transpose_offsets`: `Layout.off` of the decoded coordinate and
-  `Algorithm.Array.Transpose.localIndex`.
-- `build_fused_transpose_plan`: `Algorithm.Array.Transpose.fuseAxes`, `fusedSrcUnitAxis`,
+  `Algorithm.Array.Transpose.LayoutAndLocal.localIndex`.
+- `build_fused_transpose_plan`: `Algorithm.Array.Transpose.FusedPlan.fuseAxes`, `fusedSrcUnitAxis`,
   `dst_strides[0] = 1`, `src_unit_axis.isSome`, and `fusedOffsetPairs`.
 
 Overflow errors after `build_region_walk` starts writing its outputs, and the
@@ -40,8 +41,9 @@ contents are not described.
 namespace PencilSpec.Impl.Array.TransposeKernelRefinement
 
 open Aeneas Aeneas.Std Result
-open PencilSpec.Algorithm.Array.Transpose PencilSpec.Algorithm.Array.TransposeDistributed
-open PencilSpec.Algorithm.Array.RegionWalk
+open PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal
+  PencilSpec.Algorithm.Array.Transpose.FusedPlan PencilSpec.Algorithm.Array.TransposeDistributed
+open PencilSpec.Algorithm.Array.RegionWalk.Core
 open PencilSpec.Impl.RefinementCommon
 open PencilSpec.Impl.TransposeKernel
 
@@ -1755,7 +1757,7 @@ theorem build_region_walk_total (local_ranges : Slice AxisRange)
       fun err h => Or.inl (by cases h; rfl)⟩
 
 /-- **The walk.** For a preflighted region of a valid layout whose local length fits `usize`,
-`build_region_walk` succeeds with exactly `Algorithm.Array.RegionWalk.regionWalk`, and the walk's
+`build_region_walk` succeeds with exactly `Algorithm.Array.RegionWalk.Core.regionWalk`, and the walk's
 largest offset stays inside the local block. -/
 theorem build_region_walk_refines_regionWalk {n : ℕ} (local_ranges : Slice AxisRange)
     (shape_memory perm_axes : Slice Std.Usize) (region : Slice AxisRange)
@@ -2247,7 +2249,7 @@ theorem advance_region_outer_total (extent stride counter : Slice Std.Usize)
 
 /-- **One advance.** With in-range outer counters, a next run, the offset invariant
 `offset = base + Σ counter * stride`, and the walk's largest offset inside `usize`,
-`advance_region_outer` is `Algorithm.Array.RegionWalk.advanceOuter` over axes `1 ..< n + 1` and leaves
+`advance_region_outer` is `Algorithm.Array.RegionWalk.Core.advanceOuter` over axes `1 ..< n + 1` and leaves
 `counter[0]` alone. A length-1 outer axis may have any stride. -/
 theorem advance_region_outer_refines_advanceOuter {n : ℕ} (extent stride counter : Slice Std.Usize)
     (offset : Std.Usize) (base : ℕ) (he : extent.length = n + 1) (hs : stride.length = n + 1)
@@ -2794,7 +2796,7 @@ theorem local_transpose_offsets_refines_spec {N : ℕ} (linear local_len : Std.U
   · rw [hs, hdec, hVS, hcS, hlen]
   · rw [hd, hdec, hVD, hcD, hlen]
 
-/-- The same result as `Algorithm.Array.Transpose.localIndex`, the modeled `logical_offsets`. -/
+/-- The same result as `Algorithm.Array.Transpose.LayoutAndLocal.localIndex`, the modeled `logical_offsets`. -/
 theorem local_transpose_offsets_localIndex {N : ℕ} (linear local_len : Std.Usize)
     (logical_shape source_perm dest_perm source_shape_memory dest_shape_memory
       scratch : Slice Std.Usize) (Ls Ld : Layout N) (extra : ℕ) (hbox : SameBox Ls Ld)
@@ -4130,7 +4132,7 @@ private lemma pf_fuse_total (logical_shape dst_perm src_ls dst_ls extents src_st
       exact (WP.spec_ok _).2 ⟨he, hs, hd, (fun r h => by cases h; omega), (fun _ h => by cases h)⟩
   · exact ⟨h4, h5, h6, by simp, by simp⟩
 
-/-- Exact refinement of `fuse_transpose_axes` against `Algorithm.Array.Transpose.fuseAxes`. -/
+/-- Exact refinement of `fuse_transpose_axes` against `Algorithm.Array.Transpose.FusedPlan.fuseAxes`. -/
 private lemma pf_fuse_exact {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld)
     (hpos : 0 < Ls.localLen) (hmax : Ls.localLen ≤ Usize.max)
     (logical_shape dst_perm src_ls dst_ls extents src_strides dst_strides : Slice Std.Usize)
@@ -4627,7 +4629,7 @@ theorem build_fused_transpose_plan_total (local_len : Std.Usize)
 
 /-- **Exact refinement of `build_fused_transpose_plan`.** Under the layout invariants of two
 layouts over the same non-empty box fitting `usize`, the extracted Rust kernel succeeds,
-computes `Algorithm.Array.Transpose.fuseAxes Ls Ld` and `fusedSrcUnitAxis`, guarantees
+computes `Algorithm.Array.Transpose.FusedPlan.fuseAxes Ls Ld` and `fusedSrcUnitAxis`, guarantees
 `dst_strides[0] = 1` and `src_unit_axis = some u` with `src_strides[u] = 1` whenever the
 fused rank is non-zero, and its mathematical offset enumeration `fusedOffsetPairs`
 visits `(Ls.off g, Ld.off g)` for every in-box coordinate `g`. (The Rust copy loops

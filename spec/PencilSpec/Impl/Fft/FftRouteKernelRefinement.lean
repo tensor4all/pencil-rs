@@ -1,8 +1,15 @@
 import Aeneas
 import PencilSpec.Spec.Fft.FftApi
 import PencilSpec.Spec.Fft.DistributedFft
-import PencilSpec.Algorithm.Fft.DistributedFftRoute
-import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model
+import PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute
+import PencilSpec.Algorithm.Fft.DistributedFftRoute.StageTransitions
+import PencilSpec.Algorithm.Fft.DistributedFftRoute.UnifiedBuildRoute
+import PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold
+import PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution
+import PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry
+import PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk
+import PencilSpec.Algorithm.Fft.FftCollectionProtocol.SingleRun
+import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Collection
 import PencilSpec.Algorithm.Fft.R2rRequest
 import PencilSpec.Impl.FftRouteKernel
 import PencilSpec.Impl.RefinementCommon
@@ -10,7 +17,7 @@ import PencilSpec.Impl.RefinementCommon
 /-!
 # Rust-to-Algorithm-to-Spec refinement for `crates/pencil-fft/src/route_kernel.rs`
 Connects `Impl.FftRouteKernel` (32/64-bit `usize`, panic/overflow-free `ok`, exact slice post-states)
-to `Spec.Fft.FftApi` and `Algorithm.Fft.{DistributedFftRoute,R2rRequest,FftCollectionProtocol.Model}`.
+to `Spec.Fft.FftApi` and `Algorithm.Fft.{DistributedFftRoute,R2rRequest,FftCollectionProtocol.WireEntry}`.
 -/
 
 namespace PencilSpec.Impl.Fft.FftRouteKernelRefinement
@@ -80,11 +87,11 @@ theorem half_spectrum_len_refines_spec (n : Std.Usize) :
 
 theorem operation_word_refines_spec (op : Std.U32) (t o : Bool) :
     ∃ w, operation_word op t o = ok w ∧
-      w.bv = PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.operationWord op.bv t o := by
+      w.bv = PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry.operationWord op.bv t o := by
   apply wp_spec_to_exists
   unfold operation_word
   cases t <;> cases o <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> step* <;>
-    simp_all [PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.operationWord]
+    simp_all [PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry.operationWord]
 
 /-- Distinct operations and flags give distinct agreed words. -/
 theorem operation_word_injective_impl (a b : Std.U32) (t t' o o' : Bool) (w : Std.U64)
@@ -96,7 +103,7 @@ theorem operation_word_injective_impl (a b : Std.U32) (t t' o o' : Bool) (w : St
   rw [hb, ok.injEq] at hwb
   subst hwa hwb
   obtain ⟨h1, h2, h3⟩ :=
-    PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.operationWord_injective (hba.symm.trans hbb)
+    PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry.operationWord_injective (hba.symm.trans hbb)
   exact ⟨(UScalar.eq_equiv_bv_eq a b).2 h1, h2, h3⟩
 
 /-! ## Axis resolution -/
@@ -589,7 +596,7 @@ theorem move_to_front_perm_refines_spec {N : ℕ} [NeZero N] (σ : Equiv.Perm (F
     (hout : out.length = prev.length) :
     ∃ out', move_to_front_perm prev axis out = ok (.Ok (), out') ∧
       vals out' = List.ofFn (fun i =>
-        (PencilSpec.Algorithm.Fft.DistributedFftRoute.moveToFrontPerm σ a i).val) := by
+        (PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute.moveToFrontPerm σ a i).val) := by
   obtain ⟨r, out', hm, hpost⟩ := move_to_front_perm_spec prev out axis
   have hcount : (vals prev).count axis.val = 1 := by
     rw [hprev, haxis]
@@ -601,11 +608,11 @@ theorem move_to_front_perm_refines_spec {N : ℕ} [NeZero N] (σ : Equiv.Perm (F
   rw [ite_eq_right_of_eq_false _ _ hl, ite_eq_right_of_eq_false _ _ hc] at hpost
   obtain ⟨rfl, hv⟩ := hpost
   refine ⟨out', hm, ?_⟩
-  have e1 : List.ofFn (fun i => (PencilSpec.Algorithm.Fft.DistributedFftRoute.moveToFrontPerm σ a i).val) =
-      (List.ofFn (PencilSpec.Algorithm.Fft.DistributedFftRoute.moveToFrontPerm σ a)).map Fin.val :=
+  have e1 : List.ofFn (fun i => (PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute.moveToFrontPerm σ a i).val) =
+      (List.ofFn (PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute.moveToFrontPerm σ a)).map Fin.val :=
     List.map_ofFn.symm
   have e2 : List.ofFn (fun i => (σ i).val) = (List.ofFn σ).map Fin.val := List.map_ofFn.symm
-  rw [e1, PencilSpec.Algorithm.Fft.DistributedFftRoute.moveToFrontPerm_spec, List.map_cons, hv, hprev,
+  rw [e1, PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute.moveToFrontPerm_spec, List.map_cons, hv, hprev,
     haxis, e2, List.filter_map]
   simp [Function.comp_def, Fin.val_inj]
 
@@ -794,7 +801,11 @@ private lemma ofFn_update {N M : ℕ} (f : Fin M → Fin N) (s : Fin M) (c : Fin
   simp only [List.getElem_ofFn, List.getElem_set, Function.update_apply, Fin.ext_iff, eq_comm]
   split_ifs <;> rfl
 
-open PencilSpec.Algorithm.Fft.DistributedFftRoute in
+open PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute
+  PencilSpec.Algorithm.Fft.DistributedFftRoute.StageTransitions
+  PencilSpec.Algorithm.Fft.DistributedFftRoute.UnifiedBuildRoute
+  PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold
+  PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution in
 private lemma stepDecomp_routeStep {N M : ℕ} [NeZero N] (pd : Bool) (prev : Option (Fin N))
     (cur : StageLayout N M) (a : Fin N) (stage pv : ℕ)
     (hstage : stage = 0 ↔ prev = none) (hpv : ∀ p ∈ prev, pv = p.val) :
@@ -838,20 +849,20 @@ private lemma stepDecomp_routeStep {N M : ℕ} [NeZero N] (pd : Bool) (prev : Op
 /-- Exact agreement with one `routeStep` of `buildRouteOrdered`: `stage_index = 0` is
 `prev = none`, and `prev_axis` is the previous stage axis otherwise. -/
 theorem route_step_decomp_refines_routeStep {N M : ℕ} [NeZero N] (pd : Bool)
-    (prev : Option (Fin N)) (cur : PencilSpec.Algorithm.Fft.DistributedFftRoute.StageLayout N M)
+    (prev : Option (Fin N)) (cur : PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute.StageLayout N M)
     (a : Fin N) (rank stage_index axis prev_axis : Std.Usize) (decomp : Slice Std.Usize)
     (hrank : rank.val = N) (haxis : axis.val = a.val)
     (hstage : stage_index.val = 0 ↔ prev = none)
     (hprevAxis : ∀ p ∈ prev, prev_axis.val = p.val)
     (hdecomp : vals decomp = List.ofFn (fun t => (cur.decomp t).val)) :
     ∃ r d', route_step_decomp rank stage_index axis prev_axis decomp = ok (r, d') ∧
-      match PencilSpec.Algorithm.Fft.DistributedFftRoute.routeStep pd prev cur a with
+      match PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute.routeStep pd prev cur a with
       | none => r = .Err .PreparationFailed ∧ d' = decomp
       | some s => r = .Ok s.distributed ∧ vals d' = List.ofFn (fun t => (s.output.decomp t).val) := by
   obtain ⟨r, d', hm, hpost⟩ := route_step_decomp_spec rank stage_index axis prev_axis decomp
   refine ⟨r, d', hm, ?_⟩
   rw [hdecomp, hrank, haxis, stepDecomp_routeStep pd prev cur a _ _ hstage hprevAxis] at hpost
-  cases hs : PencilSpec.Algorithm.Fft.DistributedFftRoute.routeStep pd prev cur a with
+  cases hs : PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute.routeStep pd prev cur a with
   | none =>
     rw [hs] at hpost
     exact hpost
@@ -862,19 +873,19 @@ theorem route_step_decomp_refines_routeStep {N M : ℕ} [NeZero N] (pd : Bool)
 /-- Under the route invariants (`M < N`, injective decomposition, previous axis local) the
 step succeeds and emits a valid stage. -/
 theorem route_step_decomp_refines_spec {N M : ℕ} [NeZero N] (hMN : M < N) (pd : Bool)
-    (prev : Option (Fin N)) (cur : PencilSpec.Algorithm.Fft.DistributedFftRoute.StageLayout N M)
+    (prev : Option (Fin N)) (cur : PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute.StageLayout N M)
     (a : Fin N) (rank stage_index axis prev_axis : Std.Usize) (decomp : Slice Std.Usize)
     (hinj : Function.Injective cur.decomp) (hlocal : ∀ p ∈ prev, ∀ t, cur.decomp t ≠ p)
     (hrank : rank.val = N) (haxis : axis.val = a.val)
     (hstage : stage_index.val = 0 ↔ prev = none)
     (hprevAxis : ∀ p ∈ prev, prev_axis.val = p.val)
     (hdecomp : vals decomp = List.ofFn (fun t => (cur.decomp t).val)) :
-    ∃ s d', PencilSpec.Algorithm.Fft.DistributedFftRoute.routeStep pd prev cur a = some s ∧
-      PencilSpec.Algorithm.Fft.DistributedFftRoute.StageValid pd s ∧
+    ∃ s d', PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute.routeStep pd prev cur a = some s ∧
+      PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute.StageValid pd s ∧
       route_step_decomp rank stage_index axis prev_axis decomp = ok (.Ok s.distributed, d') ∧
       vals d' = List.ofFn (fun t => (s.output.decomp t).val) := by
   obtain ⟨s, hs, -, -, hv⟩ :=
-    PencilSpec.Algorithm.Fft.DistributedFftRoute.routeStep_valid hMN pd prev cur a hinj hlocal
+    PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute.routeStep_valid hMN pd prev cur a hinj hlocal
   obtain ⟨r, d', hm, hpost⟩ := route_step_decomp_refines_routeStep pd prev cur a rank stage_index
     axis prev_axis decomp hrank haxis hstage hprevAxis hdecomp
   rw [hs] at hpost
@@ -976,13 +987,13 @@ private lemma prod_drop_ofFn : ∀ {N : ℕ} (f : Fin N → ℕ) (k : ℕ),
     rw [List.ofFn_succ, List.drop_succ_cons, prod_drop_ofFn, Fin.prod_univ_succ]
     simp
 
-/-- A successful `fold_dims` is `Algorithm.Fft.DistributedFftRoute.foldDims`. -/
+/-- A successful `fold_dims` is `Algorithm.Fft.DistributedFftRoute.StageFold.foldDims`. -/
 theorem fold_dims_refines_foldDims {N : ℕ} (ms : Fin N → ℕ) (p : Fin N) (memory : Slice Std.Usize)
     (position extra : Std.Usize) (hms : vals memory = List.ofFn ms) (hp : position.val = p.val)
     (d : Array Std.Usize 3#usize) (h : fold_dims memory position extra = ok (.Ok d)) :
-    (d.val.map (·.val)) = [(PencilSpec.Algorithm.Fft.DistributedFftRoute.foldDims ms p extra.val).1,
-      (PencilSpec.Algorithm.Fft.DistributedFftRoute.foldDims ms p extra.val).2.1,
-      (PencilSpec.Algorithm.Fft.DistributedFftRoute.foldDims ms p extra.val).2.2] := by
+    (d.val.map (·.val)) = [(PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold.foldDims ms p extra.val).1,
+      (PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold.foldDims ms p extra.val).2.1,
+      (PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold.foldDims ms p extra.val).2.2] := by
   obtain ⟨r, hr, hs⟩ := fold_dims_spec memory position extra
   rw [h] at hr
   cases Result.ok_injective hr
@@ -995,9 +1006,9 @@ theorem fold_dims_refines_foldDims {N : ℕ} (ms : Fin N → ℕ) (p : Fin N) (m
     cases hd'
     rw [hdv, checkedProd_eq_prod hl, checkedProd_eq_prod ht, List.prod_take_ofFn, prod_drop_ofFn,
       Finset.prod_filter]
-    simp [PencilSpec.Algorithm.Fft.DistributedFftRoute.foldDims,
-      PencilSpec.Algorithm.Fft.DistributedFftRoute.maskBelow,
-      PencilSpec.Algorithm.Fft.DistributedFftRoute.maskAbove]
+    simp [PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold.foldDims,
+      PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold.maskBelow,
+      PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold.maskAbove]
   · cases hs
 
 private lemma array3_eq (dims : Array Std.Usize 3#usize) : ∃ a b c, dims.val = [a, b, c] := by
@@ -1287,7 +1298,7 @@ private lemma vals_resolved {N : ℕ} {listed : Slice Std.Usize} {resolved : Lis
 `Algorithm.Fft.R2rRequest.r2rRequestValidate`: `InvalidKinds` exactly when it rejects the kind count
 (`out_kind_index` unchanged), and otherwise index `0` for one shared kind and `j` at listed
 position `j`, `None` elsewhere, so every axis gets the kind
-`Algorithm.Fft.DistributedFftRoute.bindKinds` binds to it. -/
+`Algorithm.Fft.DistributedFftRoute.RouteExecution.bindKinds` binds to it. -/
 theorem assign_r2r_kind_indices_refines_r2rRequest {N : ℕ} (rawAxes : List ℤ)
     (kinds : List PencilSpec.Spec.Fft.Dft.R2rKind) (resolved : List (Fin N)) (listed : Slice Std.Usize)
     (kinds_len : Std.Usize) (out : Slice (Option Std.Usize))
@@ -1328,7 +1339,7 @@ theorem assign_r2r_kind_indices_refines_r2rRequest {N : ℕ} (rawAxes : List ℤ
     · obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp ha
       have hj' : j < listed.length := by omega
       have hv : (vals listed)[j]'(by simpa using hj') = resolved[j].val := by simp [hl]
-      rw [PencilSpec.Algorithm.Fft.R2rRequest.bindKinds_getElem resolved hnd kinds hlen' j hj, ← hv,
+      rw [PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution.bindKinds_getElem resolved hnd kinds hlen' j hj, ← hv,
         hset j hj', hk]
       rfl
     · have hna : a.val ∉ vals listed := by
@@ -1338,7 +1349,7 @@ theorem assign_r2r_kind_indices_refines_r2rRequest {N : ℕ} (rawAxes : List ℤ
         exact ha (Fin.ext hba ▸ hb)
       rw [hrest a.val (hN ▸ a.isLt) hna]
       simp only [Option.getD_some, Option.bind_none,
-        PencilSpec.Algorithm.Fft.DistributedFftRoute.bindKinds]
+        PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution.bindKinds]
       rw [List.idxOf?_eq_none_iff.mpr ha, Option.bind_none]
 
 /-- With resolved axes and no shape, `assign_dht_axes` succeeds and flags exactly the axes

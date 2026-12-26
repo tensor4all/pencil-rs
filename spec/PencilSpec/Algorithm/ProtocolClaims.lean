@@ -1,4 +1,6 @@
-import PencilSpec.Algorithm.Array.ArrayOps
+import PencilSpec.Algorithm.Array.ArrayOps.Pointwise
+import PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards
+import PencilSpec.Algorithm.Array.ArrayOps.Norms
 import PencilSpec.Algorithm.Array.P2pOverlap.Progress
 import PencilSpec.Algorithm.Array.P2pOverlap.Mutations
 import PencilSpec.Algorithm.Array.CollectiveProtocol.Progress
@@ -207,7 +209,8 @@ theorem bad_traces (f : Mutations.Fault) :
 end Collective
 
 namespace ManyGuard
-open PencilSpec.Spec.Array.ArrayOps PencilSpec.Algorithm.Array.ArrayOps
+open PencilSpec.Spec.Array.ArrayOps PencilSpec.Algorithm.Array.ArrayOps.Pointwise
+  PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards PencilSpec.Algorithm.Array.ArrayOps.Norms
 
 variable {N M k : ℕ} {α : Type} (R : ManyRegistry N M k)
 
@@ -446,46 +449,50 @@ end IoSession
 namespace Fft
 open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Fft.DistributedFftExecution
 open PencilSpec.Spec.Protocol
-open PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety
+open PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.SingleRun
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Collection
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety
 
 variable {n m : ℕ} {α : Type}
 
 theorem operationWord_injective {a b : BitVec 32} {t t' o o' : Bool}
     (h : operationWord a t o = operationWord b t' o') : a = b ∧ t = t' ∧ o = o' :=
-  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.operationWord_injective h
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry.operationWord_injective h
 
 theorem collectionHeader_fixes_counts {a b : RankCall} (ha : a.collection = true)
     (ba : a.Bounded) (bb : b.Bounded) (h : a.headerWords = b.headerWords) :
     a.opWord = b.opWord ∧ b.collection = true ∧ a.sources = b.sources ∧
       a.destinations = b.destinations ∧ a.family = b.family :=
-  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.collectionHeader_fixes_counts ha ba bb h
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry.collectionHeader_fixes_counts ha ba bb h
 
 theorem agreed_iff [NeZero n] (w : Fin n → Fin 5 → ℕ) (bound : ∀ r i, w r i < 2 ^ 64) :
     Agreed w ↔ ∀ r, w r = w 0 :=
-  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.agreed_iff w bound
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry.agreed_iff w bound
 
 theorem descriptor_fixes_transposeMethod {d e : DescriptorFields}
     (shape : d.shape.length = e.shape.length) (grid : d.grid.length = e.grid.length)
     (axes : d.axes.length = e.axes.length) (h : d.words = e.words) : d.method = e.method :=
-  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.descriptor_fixes_transposeMethod shape grid axes h
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry.descriptor_fixes_transposeMethod shape grid axes h
 
 theorem halt_synced (j : Job n α) (w : Fin n → Bool) : j.halt ≠ .desync w :=
-  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.halt_synced j w
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk.halt_synced j w
 
 theorem invoke_contract [NeZero n] (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
     (structural : ∀ r, j.structural r = none ∨ j.structural r = some .otherPreflight)
     (usable : ∀ r, (ws r).poisoned = false) : Contract j x ws (j.invoke x ws) :=
-  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.invoke_contract j x ws structural usable
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.SingleRun.invoke_contract j x ws structural usable
 
 theorem invoke_rejects_poisoned (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
     (op : j.run.inPlace = false) {r : Fin n} (poisoned : (ws r).poisoned = true) :
     ∃ errors, j.invoke x ws = .rejected errors :=
-  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.invoke_rejects_poisoned j x ws op poisoned
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.SingleRun.invoke_rejects_poisoned j x ws op poisoned
 
 theorem invoke_descriptor_mismatch (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
     (static : j.static = false) (bad : j.descriptorAgreed = false) :
     j.invoke x ws = .rejected fun _ => .otherPreflight :=
-  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.invoke_descriptor_mismatch j x ws static bad
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.SingleRun.invoke_descriptor_mismatch j x ws static bad
 
 theorem invoke_descriptor_mismatch_contract (j : Job n α) (x : Fin n → Member α)
     (ws : Fin n → Ws) (static : j.static = false) (bad : j.descriptorAgreed = false)
@@ -493,13 +500,13 @@ theorem invoke_descriptor_mismatch_contract (j : Job n α) (x : Fin n → Member
     ∃ errors, j.invoke x ws = .rejected errors ∧ ∀ r, errors r = .otherPreflight ∧
       RunContract j.run j.kind (j.expected r) (.preflightErr (errors r)) (x r) (x r) (ws r).abs
         (ws r).abs :=
-  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.invoke_descriptor_mismatch_contract j x ws static
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.SingleRun.invoke_descriptor_mismatch_contract j x ws static
     bad usable
 
 theorem invoke_agreed_rejection (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws)
     (agreed : j.descriptorAgreed = true) (bad : ¬ ∀ r, j.pre x ws r = none) :
     j.invoke x ws = .rejected fun r => (j.pre x ws r).getD .otherPreflight :=
-  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.invoke_agreed_rejection j x ws agreed bad
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.SingleRun.invoke_agreed_rejection j x ws agreed bad
 
 theorem runValidate_uniform_after_begin [NeZero n] {calls : Fin n → RankCall}
     (coll : (calls 0).collection = true) (bounded : ∀ r, (calls r).Bounded)
@@ -522,7 +529,7 @@ theorem inFlight_hides_poison {x : Fin n → Member α} {ws : Fin n → Ws} {j :
 theorem halt_stage_fault (j : Job n α) {i : ℕ} {c o : Bool} {r : Fin n} {e : ℕ}
     (hi : j.route[i]? = some (.stage c o)) (fault : j.faults.stage r i = some e) :
     j.halt ≠ .success :=
-  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.halt_stage_fault j hi fault
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk.halt_stage_fault j hi fault
 
 theorem directFinalTransition_writes_dst_after_stage_fault (j : Job n α)
     (hdirect : j.directFinal = true)
@@ -532,7 +539,7 @@ theorem directFinalTransition_writes_dst_after_stage_fault (j : Job n α)
     (noTrans : ∀ q, j.faults.transition q = none)
     {r0 : Fin n} {e : ℕ} (fault : j.faults.stage r0 0 = some e) :
     ∃ codes w, j.halt = .failed codes w ∧ ∀ r, w r = true :=
-  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.directFinalTransition_writes_dst_after_stage_fault
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk.directFinalTransition_writes_dst_after_stage_fault
     j hdirect notC2r more noPanic noTrans fault
 
 theorem directFinalTransition_failure_preserves_written (j : Job n α)
@@ -542,7 +549,7 @@ theorem directFinalTransition_failure_preserves_written (j : Job n α)
     (calm : j.faults.panicAt j.run.overlap 1 = none)
     (bad : j.faults.transition 1 = some codes) :
     j.halt = .failed codes (fun _ => false) :=
-  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.directFinalTransition_failure_preserves_written
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk.directFinalTransition_failure_preserves_written
     j hdirect notC2r one calm bad
 
 section Walk
@@ -553,13 +560,13 @@ theorem stage_error_activates_layout {p : ℕ} {o : Bool} (a : Acc n)
     (a.stage f p true o).firstError r = some e ∧ (∀ s, (a.stage f p true o).layout s = some p) ∧
       ∀ gs : List Gate, (∀ c o, Gate.stage c o ∈ gs → c = false) → ∀ w,
         walk f ov (p + 1) gs (a.stage f p true o) ≠ .desync w :=
-  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.stage_error_activates_layout a clean fault
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk.stage_error_activates_layout a clean fault
 
 theorem walk_transition_priority {p : ℕ} {out : Bool} {gs : List Gate} {a : Acc n}
     {codes : Fin n → ℕ}
     (sync : a.synced = true) (calm : f.panicAt ov p = none) (bad : f.transition p = some codes) :
     walk f ov p (.transition out :: gs) a = .failed codes a.written :=
-  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model.walk_transition_priority sync calm bad
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk.walk_transition_priority sync calm bad
 
 end Walk
 

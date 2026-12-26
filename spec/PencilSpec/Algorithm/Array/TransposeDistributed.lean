@@ -2,7 +2,8 @@ import Mathlib.Algebra.BigOperators.Fin
 import Mathlib.Algebra.Order.BigOperators.GroupWithZero.Finset
 import Mathlib.Data.Fintype.Card
 import PencilSpec.Algorithm.Array.ArrayLayout
-import PencilSpec.Algorithm.Array.Transpose
+import PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal
+import PencilSpec.Algorithm.Array.Transpose.FusedPlan
 import PencilSpec.Algorithm.Array.TransposeBuffer
 import PencilSpec.Spec.Array.Distribution
 
@@ -12,7 +13,7 @@ proves end-to-end value preservation across ranks. -/
 
 namespace PencilSpec.Algorithm.Array.TransposeDistributed
 
-open PencilSpec.Algorithm.Array.ArrayLayout PencilSpec.Algorithm.Array.Transpose PencilSpec.Algorithm.Array.TransposeBuffer
+open ArrayLayout Transpose.LayoutAndLocal Transpose.FusedPlan TransposeBuffer
 
 open Finset
 
@@ -135,11 +136,6 @@ theorem payload_injOn (r : Region N) : Set.InjOn r.payload r.toSet := by
   calc g = r.payloadCoord (r.payload g) := (payloadCoord_payload r g hg).symm
     _ = r.payloadCoord (r.payload g') := by rw [h]
     _ = g' := payloadCoord_payload r g' hg'
-
-/-- A region's coordinates and its payload slots correspond exactly. -/
-theorem payload_bijOn (r : Region N) (hd : ∀ a, 0 < r.ext a) :
-    Set.BijOn r.payload r.toSet (Set.Iio r.size) :=
-  ⟨fun _ hg => payload_lt r _ hg, payload_injOn r, fun _ hs => payload_exists r hd _ hs⟩
 
 end Region
 
@@ -535,17 +531,6 @@ same formula on `receive_spatial_displacement`, which is what `unpack_destinatio
 def recvSegStart {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (extra : ℕ)
     (k e : ℕ) : ℕ :=
   recvDisp PS PD t c k * extra + e * recvSize PS PD t c k
-
-/-- The named send displacement and the shared `PeerSlot` formula give the same segment start. -/
-theorem sendSegStart_eq_start {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
-    (extra k e : ℕ) :
-    sendSegStart PS PD t c extra k e = PeerSlot.start extra (sendSize PS PD t c) k e := rfl
-
-/-- The same for the receive side: the displacement `unpack_destination` counts with is the
-segment start the exchange writes. -/
-theorem recvSegStart_eq_start {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
-    (extra k e : ℕ) :
-    recvSegStart PS PD t c extra k e = PeerSlot.start extra (recvSize PS PD t c) k e := rfl
 
 private lemma seg_disjoint {size : ℕ → ℕ} {extra j j' e e' : ℕ} (hjj' : j < j') (he : e < extra) :
     PeerSlot.start extra size j e + size j ≤ PeerSlot.start extra size j' e' :=

@@ -31,19 +31,6 @@ theorem measureLT_wf : WellFounded measureLT :=
 theorem card_le_n (s : Finset (Fin n)) : s.card ≤ n := by
   simpa using Finset.card_le_card (Finset.subset_univ s)
 
-private theorem mem_visit_phase {left : Finset (Fin n)} {ready : Fin n → Bool}
-    {label : Option (Fin n) → Action n} {stay : Finset (Fin n) → Phase n}
-    {advance : Phase n} {pick : left.Nonempty → Fin n} {e : Action n} {q : Phase n}
-    (h : (e, q) ∈ visit left ready label stay advance pick) :
-    (∃ hn : left.Nonempty, q = stay (left.erase (pick hn))) ∨ q = advance := by
-  unfold visit at h
-  split at h
-  · next hn =>
-    dsimp only at h; split at h
-    · exact Or.inl ⟨hn, (Prod.mk.inj (List.mem_singleton.mp h)).2⟩
-    · cases h
-  · exact Or.inr (Prod.mk.inj (List.mem_singleton.mp h)).2
-
 private theorem visit_ne_nil {left : Finset (Fin n)} {ready : Fin n → Bool}
     {label : Option (Fin n) → Action n} {stay : Finset (Fin n) → Phase n}
     {advance : Phase n} {pick : left.Nonempty → Fin n}
@@ -58,17 +45,17 @@ theorem localWork_decreases {a : Ranks n} {r : Fin n} {q : Phase n} {e : Action 
   cases hphase : a r with
   | postRecv left =>
     rw [hphase] at h; unfold choices at h
-    rcases mem_visit_phase h with ⟨hn, rfl⟩ | rfl
+    rcases mem_visit_cases h with ⟨hn, rfl⟩ | ⟨rfl, rfl⟩
     · have := Finset.card_erase_lt_of_mem (left.min'_mem hn); simp only [localWork]; omega
     · simp only [localWork]; omega
   | postSend left =>
     rw [hphase] at h; unfold choices at h
-    rcases mem_visit_phase h with ⟨hn, rfl⟩ | rfl
+    rcases mem_visit_cases h with ⟨hn, rfl⟩ | ⟨rfl, rfl⟩
     · have := Finset.card_erase_lt_of_mem (sendPeer_mem r hn); simp only [localWork]; omega
     · simp only [localWork]; omega
   | waitRecv left =>
     rw [hphase] at h; unfold choices at h
-    rcases mem_visit_phase h with ⟨hn, rfl⟩ | rfl
+    rcases mem_visit_cases h with ⟨hn, rfl⟩ | ⟨rfl, rfl⟩
     · have := Finset.card_erase_lt_of_mem (left.min'_mem hn); simp only [localWork]; omega
     · simp only [localWork]; omega
   | run =>
@@ -77,7 +64,7 @@ theorem localWork_decreases {a : Ranks n} {r : Fin n} {q : Phase n} {e : Action 
     simp only [localWork]; omega
   | waitSend o left =>
     rw [hphase] at h; unfold choices at h
-    rcases mem_visit_phase h with ⟨hn, rfl⟩ | rfl
+    rcases mem_visit_cases h with ⟨hn, rfl⟩ | ⟨rfl, rfl⟩
     · have := Finset.card_erase_lt_of_mem (sendPeer_mem r hn); simp only [localWork]; omega
     · simp only [localWork]; omega
   | barrier _ => rw [hphase] at h; simp [choices] at h
@@ -182,9 +169,7 @@ theorem terminates :
       by_cases hall : ∀ r, atBarrier (a r) = true
       · simp only [successors, ite_eq_left hall, List.mem_singleton, Prod.mk.injEq] at hsucc
         rcases hsucc with ⟨_, rfl⟩; exact Prod.Lex.left _ _ Nat.zero_lt_one
-      · simp only [successors, ite_eq_right hall, List.mem_flatMap, List.mem_map,
-          Prod.exists, Prod.mk.injEq] at hsucc
-        obtain ⟨r, _, _, q, hchoice, _, rfl⟩ := hsucc
+      · obtain ⟨r, q, hchoice, rfl⟩ := mem_active_successors p hall hsucc
         have hwork := localWork_decreases p hchoice
         change Prod.Lex (· < ·) (· < ·)
           (1, Finset.univ.sum fun i : Fin n => localWork (Function.update a r q i))

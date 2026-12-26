@@ -3,8 +3,10 @@ import PencilSpec.Spec.Array.Distribution
 import PencilSpec.Spec.Array.ArrayOps
 import PencilSpec.Spec.Array.ArrayConstruction
 import PencilSpec.Algorithm.Array.ArrayLayout
-import PencilSpec.Algorithm.Array.RegionWalk
-import PencilSpec.Algorithm.Array.ArrayOps
+import PencilSpec.Algorithm.Array.RegionWalk.Core
+import PencilSpec.Algorithm.Array.ArrayOps.Pointwise
+import PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards
+import PencilSpec.Algorithm.Array.ArrayOps.Norms
 import PencilSpec.Impl.LayoutKernel
 import PencilSpec.Impl.RefinementCommon
 
@@ -17,11 +19,11 @@ give the exact `Ok` values, `Err` variants and mutable-slice post-states:
 - `column_major_offset`: (a) sequential error completeness, (b) soundness against
   `Algorithm.Array.ArrayLayout.colMajorOffset`, (c) guaranteed success, with witnesses showing
   which hypotheses are needed.
-- `write_strides`: `Algorithm.Array.ArrayOps.extraStrides`, and the exact `out` after an overflow.
-- `validate_extents`: `Algorithm.Array.ArrayOps.validateExtents`.
-- `broadcast_linear_index`: `Algorithm.Array.ArrayOps.broadcastLinearRust`, in bounds for the input.
-- `advance_memory_indices`: `Algorithm.Array.ArrayOps.advanceMemoryIndices` and the zero-stride
-  `Algorithm.Array.RegionWalk.advanceOuter`; every `Err` leaves the indices unchanged.
+- `write_strides`: `Algorithm.Array.ArrayOps.Pointwise.extraStrides`, and the exact `out` after an overflow.
+- `validate_extents`: `Spec.Array.ArrayOps.extentError`.
+- `broadcast_linear_index`: `Algorithm.Array.ArrayOps.Pointwise.broadcastLinearRust`, in bounds for the input.
+- `advance_memory_indices`: `Algorithm.Array.ArrayOps.GridAndGuards.advanceMemoryIndices` and the zero-stride
+  `Algorithm.Array.RegionWalk.Core.advanceOuter`; every `Err` leaves the indices unchanged.
 -/
 
 namespace PencilSpec.Impl.Array.LayoutKernelRefinement
@@ -465,11 +467,11 @@ private lemma ws_vals_set (o : Slice Std.Usize) (j x : Std.Usize) :
 private def ws_post (dims out : Slice Std.Usize) :
     core.result.Result Unit LayoutKernelError × Slice Std.Usize → Prop
   | (.Ok _, o') => (∀ i ≤ dims.length, ((vals dims).take i).prod ≤ Usize.max) ∧
-      vals o' = PencilSpec.Algorithm.Array.ArrayOps.extraStrides (vals dims)
+      vals o' = PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides (vals dims)
   | (.Err e, o') => e = .SizeOverflow ∧ ∃ k < dims.length,
       (∀ i ≤ k, ((vals dims).take i).prod ≤ Usize.max) ∧
       Usize.max < ((vals dims).take (k + 1)).prod ∧
-      vals o' = (PencilSpec.Algorithm.Array.ArrayOps.extraStrides (vals dims)).take (k + 1) ++
+      vals o' = (PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides (vals dims)).take (k + 1) ++
         (vals out).drop (k + 1)
 
 private lemma ws_loop_spec (dims out : Slice Std.Usize) (hlen : dims.length = out.length) :
@@ -478,7 +480,7 @@ private lemma ws_loop_spec (dims out : Slice Std.Usize) (hlen : dims.length = ou
     measure (fun st : Slice Std.Usize × Std.Usize × Std.Usize => dims.length - st.2.2.val)
     inv (fun st : Slice Std.Usize × Std.Usize × Std.Usize =>
       st.1.length = out.length ∧ st.2.2.val ≤ dims.length ∧
-      vals st.1 = (PencilSpec.Algorithm.Array.ArrayOps.extraStrides (vals dims)).take st.2.2.val ++
+      vals st.1 = (PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides (vals dims)).take st.2.2.val ++
         (vals out).drop st.2.2.val ∧
       st.2.1.val = ((vals dims).take st.2.2.val).prod ∧
       ∀ i ≤ st.2.2.val, ((vals dims).take i).prod ≤ Usize.max)
@@ -488,10 +490,10 @@ private lemma ws_loop_spec (dims out : Slice Std.Usize) (hlen : dims.length = ou
     wp_if_lt hlt hlt' | hge
     · wp_bind (Slice.index_mut_usize_spec o j (by omega)) as ⟨x, back⟩ ⟨_, rfl⟩
       wp_bind (Slice.index_usize_spec dims j hlt') as d rfl
-      have hE : (PencilSpec.Algorithm.Array.ArrayOps.extraStrides (vals dims))[j.val]'(by simpa) =
-          s.val := by rw [PencilSpec.Algorithm.Array.ArrayOps.extraStrides_get _ _ (by simpa), hs]
+      have hE : (PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides (vals dims))[j.val]'(by simpa) =
+          s.val := by rw [PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides_get _ _ (by simpa), hs]
       have hset : vals (o.set j s) =
-          (PencilSpec.Algorithm.Array.ArrayOps.extraStrides (vals dims)).take (j.val + 1) ++
+          (PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides (vals dims)).take (j.val + 1) ++
             (vals out).drop (j.val + 1) := by
         rw [ws_vals_set, ho]
         exact list_set_step _ _ _ _ (by simpa) (by rw [vals_length]; omega) hE.symm
@@ -541,7 +543,7 @@ theorem write_strides_refines_spec (dims out : Slice Std.Usize)
     (hlen : dims.length = out.length)
     (hfit : ∀ i ≤ dims.length, ((vals dims).take i).prod ≤ Usize.max) :
     ∃ out' : Slice Std.Usize, write_strides dims out = ok (.Ok (), out') ∧
-      vals out' = PencilSpec.Algorithm.Array.ArrayOps.extraStrides (vals dims) := by
+      vals out' = PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides (vals dims) := by
   obtain ⟨⟨r, out'⟩, hr, hspec⟩ := wp_spec_to_exists (ws_spec dims out)
   rcases hspec with ⟨h', _⟩ | ⟨_, hpost⟩
   · exact absurd hlen h'
@@ -559,7 +561,7 @@ theorem write_strides_overflow (dims out : Slice Std.Usize)
     (hfit : ∀ i ≤ k, ((vals dims).take i).prod ≤ Usize.max)
     (hover : Usize.max < ((vals dims).take (k + 1)).prod) :
     ∃ out' : Slice Std.Usize, write_strides dims out = ok (.Err .SizeOverflow, out') ∧
-      vals out' = (PencilSpec.Algorithm.Array.ArrayOps.extraStrides (vals dims)).take (k + 1) ++
+      vals out' = (PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides (vals dims)).take (k + 1) ++
         (vals out).drop (k + 1) := by
   obtain ⟨⟨r, out'⟩, hr, hspec⟩ := wp_spec_to_exists (ws_spec dims out)
   rcases hspec with ⟨h', _⟩ | ⟨_, hpost⟩
@@ -585,7 +587,7 @@ theorem write_strides_err (dims out out' : Slice Std.Usize) (e : LayoutKernelErr
       (dims.length = out.length ∧ e = .SizeOverflow ∧ ∃ k < dims.length,
         (∀ i ≤ k, ((vals dims).take i).prod ≤ Usize.max) ∧
         Usize.max < ((vals dims).take (k + 1)).prod ∧
-        vals out' = (PencilSpec.Algorithm.Array.ArrayOps.extraStrides (vals dims)).take (k + 1) ++
+        vals out' = (PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides (vals dims)).take (k + 1) ++
           (vals out).drop (k + 1)) := by
   obtain ⟨r, hr, hspec⟩ := wp_spec_to_exists (ws_spec dims out)
   obtain rfl := Result.ok_injective (hr.symm.trans h)
@@ -701,12 +703,12 @@ private lemma ami_odo_eq (S I : List ℕ) (h : S.length = I.length) (p : ℕ) (h
         congr 1; split_ifs <;> first | rfl | omega
 
 private lemma ami_outer (n : ℕ) (ext cur : Fin n → ℕ) :
-    PencilSpec.Algorithm.Array.RegionWalk.advanceOuter n ext (fun _ => 0) ⟨cur, 0⟩ =
+    PencilSpec.Algorithm.Array.RegionWalk.Core.advanceOuter n ext (fun _ => 0) ⟨cur, 0⟩ =
       ⟨fun a => (ami_odo (List.ofFn ext) (List.ofFn cur)).getD a 0, 0⟩ := by
   induction n with
-  | zero => simp only [PencilSpec.Algorithm.Array.RegionWalk.advanceOuter]; congr 1; funext a; exact a.elim0
+  | zero => simp only [PencilSpec.Algorithm.Array.RegionWalk.Core.advanceOuter]; congr 1; funext a; exact a.elim0
   | succ n ih =>
-    simp only [PencilSpec.Algorithm.Array.RegionWalk.advanceOuter, List.ofFn_succ, ami_odo,
+    simp only [PencilSpec.Algorithm.Array.RegionWalk.Core.advanceOuter, List.ofFn_succ, ami_odo,
       mul_zero, Nat.sub_zero, Nat.add_zero]
     split_ifs with h <;> (try rw [ih]) <;> congr 1 <;> funext a <;>
       exact Fin.cases (by simp) (fun _ => by simp) a
@@ -833,8 +835,8 @@ theorem advance_memory_indices_err (shape idx idx' : Slice Std.Usize) (e : Layou
     exact ⟨rfl, Or.inl ⟨hne, rfl⟩⟩
   · exact ⟨hidx, Or.inr ⟨heq, hpost⟩⟩
 
-/-- Valid odometer state: exact agreement with `Algorithm.Array.ArrayOps.advanceMemoryIndices` and the
-zero-stride `Algorithm.Array.RegionWalk.advanceOuter`; `wrapped` iff every coordinate was last. -/
+/-- Valid odometer state: exact agreement with `Algorithm.Array.ArrayOps.GridAndGuards.advanceMemoryIndices` and the
+zero-stride `Algorithm.Array.RegionWalk.Core.advanceOuter`; `wrapped` iff every coordinate was last. -/
 theorem advance_memory_indices_refines_spec (shape idx : Slice Std.Usize)
     (hlen : shape.length = idx.length)
     (hvalid : ∀ a < shape.length,
@@ -843,10 +845,10 @@ theorem advance_memory_indices_refines_spec (shape idx : Slice Std.Usize)
       advance_memory_indices shape idx = ok (.Ok wrapped, idx') ∧
       idx'.length = shape.length ∧
       (fun a : Fin shape.length => (vals idx').getD a 0) =
-        PencilSpec.Algorithm.Array.ArrayOps.advanceMemoryIndices
+        PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.advanceMemoryIndices
           (fun a : Fin shape.length => (vals shape).getD a 0)
           (fun a : Fin shape.length => (vals idx).getD a 0) ∧
-      PencilSpec.Algorithm.Array.RegionWalk.advanceOuter shape.length
+      PencilSpec.Algorithm.Array.RegionWalk.Core.advanceOuter shape.length
           (fun a : Fin shape.length => (vals shape).getD a 0) (fun _ => 0)
           ⟨fun a => (vals idx).getD a 0, 0⟩ =
         ⟨fun a => (vals idx').getD a 0, 0⟩ ∧
@@ -869,7 +871,7 @@ theorem advance_memory_indices_refines_spec (shape idx : Slice Std.Usize)
       (fun a => (vals idx).getD a 0)
     rw [ami_ofFn _ _ (vals_length _), ami_ofFn _ _ (by simp [hlen]), hodo] at hout
     refine ⟨w, idx', hr, hl, ?_, hout, ?_⟩
-    · rw [PencilSpec.Algorithm.Array.ArrayOps.advanceMemoryIndices, hout]
+    · rw [PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.advanceMemoryIndices, hout]
     · rw [hw]
       constructor
       · intro hpn a ha
@@ -952,22 +954,22 @@ private lemma ve_loop_spec (input output : Slice Std.Usize) (hlen : input.length
   · rfl
 
 private lemma ve_rest_zero (input output : List ℕ) (h : input.length = output.length) :
-    PencilSpec.Algorithm.Array.ArrayOps.validateExtents none input output = ve_rest input output 0 := by
-  simp only [PencilSpec.Algorithm.Array.ArrayOps.validateExtents, h, ne_eq, not_true_eq_false,
+    PencilSpec.Spec.Array.ArrayOps.extentError none input output = ve_rest input output 0 := by
+  simp only [PencilSpec.Spec.Array.ArrayOps.extentError, h, ne_eq, not_true_eq_false,
     ↓reduceIte, ve_rest, List.drop_zero]
   rfl
 
-/-- Exact agreement with `Algorithm.Array.ArrayOps.validateExtents` (no index tag). -/
+/-- Exact agreement with `Spec.Array.ArrayOps.extentError` (no index tag). -/
 theorem validate_extents_refines_spec (input output : Slice Std.Usize) :
     ∃ r, validate_extents input output = ok r ∧
       match r with
       | .Ok () =>
-          PencilSpec.Algorithm.Array.ArrayOps.validateExtents none (vals input) (vals output) = none
+          PencilSpec.Spec.Array.ArrayOps.extentError none (vals input) (vals output) = none
       | .Err (.RankMismatch expected actual) =>
-          PencilSpec.Algorithm.Array.ArrayOps.validateExtents none (vals input) (vals output) =
+          PencilSpec.Spec.Array.ArrayOps.extentError none (vals input) (vals output) =
             some (.rank none expected.val actual.val)
       | .Err (.ExtentMismatch axis out inp) =>
-          PencilSpec.Algorithm.Array.ArrayOps.validateExtents none (vals input) (vals output) =
+          PencilSpec.Spec.Array.ArrayOps.extentError none (vals input) (vals output) =
             some (.extent none axis.val inp.val out.val)
       | .Err _ => False := by
   apply wp_spec_to_exists
@@ -981,14 +983,14 @@ theorem validate_extents_refines_spec (input output : Slice Std.Usize) :
     · exact hr
     · cases e <;> first | exact hr | exact hr.elim
   · simp only [slice_len_ne_true hl, ↓reduceIte, WP.spec_ok]
-    simp [PencilSpec.Algorithm.Array.ArrayOps.validateExtents, hl]
+    simp [PencilSpec.Spec.Array.ArrayOps.extentError, hl]
 
 /-- `validate_extents` succeeds exactly on broadcast-compatible extents. -/
 theorem validate_extents_ok_iff (input output : Slice Std.Usize) :
     validate_extents input output = ok (.Ok ()) ↔
       PencilSpec.Spec.Array.ArrayOps.BroadcastCompatible (vals input) (vals output) := by
   obtain ⟨r, hr, hspec⟩ := validate_extents_refines_spec input output
-  rw [hr, ← PencilSpec.Algorithm.Array.ArrayOps.validateExtents_ok none]
+  rw [hr, ← PencilSpec.Algorithm.Array.ArrayOps.Pointwise.validateExtents_ok none]
   rcases r with _ | e
   · simpa using hspec
   · cases e <;> simp_all
@@ -1140,9 +1142,9 @@ private lemma bl_loop_spec (out : Std.Usize)
 
 private lemma bl_rust_eq_range (out : ℕ) (od dims s os : List ℕ)
     (hd : dims.length = od.length) (hi : s.length = dims.length) (ho : os.length = od.length) :
-    PencilSpec.Algorithm.Array.ArrayOps.broadcastLinearRust out od dims s os hd hi ho =
+    PencilSpec.Algorithm.Array.ArrayOps.Pointwise.broadcastLinearRust out od dims s os hd hi ho =
       ∑ a ∈ Finset.range od.length, bl_term out od dims s os a := by
-  rw [PencilSpec.Algorithm.Array.ArrayOps.broadcastLinearRust, ← Fin.sum_univ_eq_sum_range]
+  rw [PencilSpec.Algorithm.Array.ArrayOps.Pointwise.broadcastLinearRust, ← Fin.sum_univ_eq_sum_range]
   apply Finset.sum_congr rfl
   intro a _
   have ha : a.val < dims.length := by rw [hd]; exact a.isLt
@@ -1153,19 +1155,19 @@ private lemma bl_rust_eq_range (out : ℕ) (od dims s os : List ℕ)
 
 private lemma bl_rust_eq_slot (out : ℕ) (od dims s os : List ℕ)
     (hd : dims.length = od.length) (hi : s.length = dims.length) (ho : os.length = od.length)
-    (hs : s = PencilSpec.Algorithm.Array.ArrayOps.extraStrides dims)
-    (hos : os = PencilSpec.Algorithm.Array.ArrayOps.extraStrides od) :
-    PencilSpec.Algorithm.Array.ArrayOps.broadcastLinearRust out od dims s os hd hi ho =
-      PencilSpec.Algorithm.Array.ArrayOps.broadcastSlot dims od hd out := by
+    (hs : s = PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides dims)
+    (hos : os = PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides od) :
+    PencilSpec.Algorithm.Array.ArrayOps.Pointwise.broadcastLinearRust out od dims s os hd hi ho =
+      PencilSpec.Algorithm.Array.ArrayOps.Pointwise.broadcastSlot dims od hd out := by
   subst hs hos
   rfl
 
 private lemma bl_strides_ne_zero (l : List ℕ) (h : 0 ∉ l) :
-    0 ∉ PencilSpec.Algorithm.Array.ArrayOps.extraStrides l := by
+    0 ∉ PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides l := by
   intro hm
   obtain ⟨i, hi, he⟩ := List.mem_iff_getElem.1 hm
   have hi' : i < l.length := by simpa using hi
-  rw [PencilSpec.Algorithm.Array.ArrayOps.extraStrides_get l i hi'] at he
+  rw [PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides_get l i hi'] at he
   exact h (List.mem_of_mem_take (List.prod_eq_zero_iff.1 he))
 
 /-- Exact agreement with `broadcastLinearRust`, and the result is the column-major offset of
@@ -1173,12 +1175,12 @@ the broadcast coordinate, in bounds for the input. -/
 theorem broadcast_linear_index_refines_spec (out : Std.Usize)
     (output_dims dims strides output_strides : Slice Std.Usize)
     (hcompat : PencilSpec.Spec.Array.ArrayOps.BroadcastCompatible (vals dims) (vals output_dims))
-    (hs : vals strides = PencilSpec.Algorithm.Array.ArrayOps.extraStrides (vals dims))
-    (hos : vals output_strides = PencilSpec.Algorithm.Array.ArrayOps.extraStrides (vals output_dims))
+    (hs : vals strides = PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides (vals dims))
+    (hos : vals output_strides = PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides (vals output_dims))
     (hout : out.val < (vals output_dims).prod) (hfit : (vals dims).prod ≤ Usize.max) :
     ∃ idx : Std.Usize,
       broadcast_linear_index out output_dims dims strides output_strides = ok (.Ok idx) ∧
-      idx.val = PencilSpec.Algorithm.Array.ArrayOps.broadcastLinearRust out.val (vals output_dims)
+      idx.val = PencilSpec.Algorithm.Array.ArrayOps.Pointwise.broadcastLinearRust out.val (vals output_dims)
         (vals dims) (vals strides) (vals output_strides) hcompat.length_eq
         (by rw [hs]; simp) (by rw [hos]; simp) ∧
       idx.val = colMajorOffset (vals dims)
@@ -1193,7 +1195,7 @@ theorem broadcast_linear_index_refines_spec (out : Std.Usize)
   have hzd : 0 ∉ vals output_dims := fun h => by
     rw [List.prod_eq_zero h] at hout; omega
   have hzo : 0 ∉ vals output_strides := hos ▸ bl_strides_ne_zero _ hzd
-  have hslot := PencilSpec.Algorithm.Array.ArrayOps.broadcastLinearRust_eq_colMajorOffset hcompat hout
+  have hslot := PencilSpec.Algorithm.Array.ArrayOps.Pointwise.broadcastLinearRust_eq_colMajorOffset hcompat hout
   have heq := bl_rust_eq_slot out.val (vals output_dims) (vals dims) (vals strides)
     (vals output_strides) hcompat.length_eq (by rw [hs]; simp) (by rw [hos]; simp) hs hos
   have hrange := (bl_rust_eq_range out.val (vals output_dims) (vals dims) (vals strides)

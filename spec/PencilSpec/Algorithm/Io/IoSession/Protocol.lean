@@ -139,36 +139,6 @@ def Index.store {c : NamedScan.Container} (i : Index c) : MpiNamedStore :=
   ⟨i.records.map (fun r => recordView r (i.name r) (i.value r)), decide (i.tail < c.size),
     decide (i.records.length = PublicMpiMaxRecords ∧ i.tail < c.size)⟩
 
-private theorem scan_invariant {c : NamedScan.Container} {left p seen rs tail}
-    (ok : NamedScan.scan c left p seen = .ok (rs, tail)) :
-    (rs.map (fun r => r.fields.name)).Nodup ∧ (∀ r ∈ rs, r.fields.name ∉ seen) ∧
-    (rs.length = left → c.size ≤ tail) := by
-  induction left generalizing p seen rs tail with
-  | zero =>
-    rw [NamedScan.scan] at ok; split at ok; · contradiction
-    cases ok; simp; omega
-  | succ left ih =>
-    rw [NamedScan.scan] at ok
-    split at ok
-    · split at ok
-      · cases ok; simp
-      · contradiction
-      · rename_i r q step
-        cases recursed : NamedScan.scan c left q (r.fields.name :: seen) with
-        | error => rw [recursed] at ok; contradiction
-        | ok result =>
-          obtain ⟨rest, stop⟩ := result
-          rw [recursed] at ok; cases ok
-          obtain ⟨unique, fresh, last⟩ := ih recursed
-          refine ⟨List.nodup_cons.mpr ⟨?_, unique⟩, ?_, fun h => last (Nat.succ.inj h)⟩
-          · rintro h
-            obtain ⟨x, hx, eq⟩ := List.mem_map.mp h
-            exact fresh x hx (List.mem_cons.mpr (.inl eq))
-          · rw [List.forall_mem_cons]
-            exact ⟨(NamedScan.advance_valid step).2.2.1,
-              fun x hx h => fresh x hx (List.mem_cons_of_mem _ h)⟩
-    · cases ok; simp
-
 theorem Index.open_ok {c : NamedScan.Container} (i : Index c) (mode : OpenMode)
     (existing : mode ≠ .create) (complete : mode = .append → i.tail = c.size) :
     MpiOpen PublicMpiMaxRecords mode i.store := by
@@ -176,7 +146,7 @@ theorem Index.open_ok {c : NamedScan.Container} (i : Index c) (mode : OpenMode)
   have bounds := (NamedScan.scanRoot_terminates h).2
   unfold NamedScan.scanRoot at h
   split_ifs at h
-  obtain ⟨unique, _, atLimit⟩ := scan_invariant h
+  obtain ⟨_, _, unique, _, atLimit⟩ := NamedScan.scanned (by omega) h
   have noTail : ¬ (i.records.length = PublicMpiMaxRecords ∧ i.tail < c.size) :=
     fun pair => (not_lt.mpr (atLimit pair.1)) pair.2
   refine ⟨by simp [store, noTail], ?_, ?_, ?_⟩
@@ -223,10 +193,6 @@ private theorem opening_valid {m : OpenMode} {s : S} {init : OpenMode → S → 
     | ok => exact ⟨rfl, id.1, m, s, rfl, good rfl⟩
     | _ => trivial
   · trivial
-
-private theorem bind_ok {α : Type} {r : Result Unit} {k : Unit → Result α} {a : α}
-    (h : r.bind k = .ok a) : k () = .ok a := by
-  cases r <;> first | contradiction | exact h
 
 private theorem close_ok {r : Result Unit} {b : Bool}
     (h : Result.close r b = .ok ()) : r = .ok () := by

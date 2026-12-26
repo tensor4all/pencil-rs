@@ -4,7 +4,8 @@ import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety
 namespace PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations
 
 open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Fft.DistributedFftExecution PencilSpec.Spec.Protocol
-open PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety
+open FftCollectionProtocol.WireEntry FftCollectionProtocol.RouteWalk FftCollectionProtocol.SingleRun
+  FftCollectionProtocol.Collection FftCollectionProtocol.Safety
 
 /-! ## Fixtures -/
 

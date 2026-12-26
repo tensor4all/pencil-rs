@@ -1,4 +1,5 @@
 import Mathlib.Algebra.BigOperators.Group.Finset.Basic
+import Mathlib.Algebra.Order.Group.Nat
 import Mathlib.Data.List.Forall2
 import Mathlib.Data.Nat.Find
 import PencilSpec.Spec.Array.Distribution
@@ -21,15 +22,14 @@ def partEnd (length parts coord : ℕ) : ℕ := (length * (coord + 1)) / parts
 /-- Number of indices owned by rank `coord`; some ranks have length `0` when `length < parts`. -/
 def partLen (length parts coord : ℕ) : ℕ := partEnd length parts coord - partStart length parts coord
 
-/-- The floor-rule boundary `⌊length * position / parts⌋` is monotone in `position`, so
-consecutive rank ranges are ordered and never overlap. -/
-private lemma partBoundary_mono (length parts : ℕ) : Monotone fun c => length * c / parts :=
-  fun _ _ hab => Nat.div_le_div_right (Nat.mul_le_mul_left length hab)
+/-- Floor-rule start boundaries are monotone in the rank. -/
+theorem partStart_mono {length parts c c' : ℕ} (h : c ≤ c') :
+    partStart length parts c ≤ partStart length parts c' :=
+  Nat.div_le_div_right (Nat.mul_le_mul_left length h)
 
 theorem partStart_le_partEnd (length parts coord : ℕ) :
-    partStart length parts coord ≤ partEnd length parts coord := by
-  unfold partStart partEnd
-  exact Nat.div_le_div_right (Nat.mul_le_mul_left length (Nat.le_succ coord))
+    partStart length parts coord ≤ partEnd length parts coord :=
+  partStart_mono (Nat.le_succ coord)
 
 theorem partEnd_le_length (length parts coord : ℕ) (hparts : 0 < parts) (hcoord : coord < parts) :
     partEnd length parts coord ≤ length := by
@@ -51,7 +51,6 @@ theorem partEnd_last (length parts : ℕ) (hparts : 0 < parts) :
 most ranges are empty. -/
 theorem partition_unique_owner (length parts i : ℕ) (hparts : 0 < parts) (hi : i < length) :
     ∃! c, c < parts ∧ partStart length parts c ≤ i ∧ i < partEnd length parts c := by
-  have hmono := partBoundary_mono length parts
   have hparts_boundary : length * parts / parts = length := Nat.mul_div_cancel length hparts
   have hex : ∃ c, i < length * c / parts := ⟨parts, by rw [hparts_boundary]; exact hi⟩
   have hspec : i < length * Nat.find hex / parts := Nat.find_spec hex
@@ -79,35 +78,18 @@ theorem partition_unique_owner (length parts i : ℕ) (hparts : 0 < parts) (hi :
   intro c hc
   obtain ⟨hclt, hcs, hce⟩ := hc
   rcases lt_trichotomy c (Nat.find hex - 1) with hlt | heq | hgt
-  · have hle : partEnd length parts c ≤ partStart length parts (Nat.find hex - 1) := by
-      unfold partEnd partStart
-      exact Nat.div_le_div_right (Nat.mul_le_mul_left length (by omega))
+  · have hle : partEnd length parts c ≤ partStart length parts (Nat.find hex - 1) :=
+      partStart_mono (Nat.succ_le_of_lt hlt)
     omega
   · exact heq
-  · have hle : partEnd length parts (Nat.find hex - 1) ≤ partStart length parts c := by
-      unfold partEnd partStart
-      exact Nat.div_le_div_right (Nat.mul_le_mul_left length (by omega))
-    omega
-
-/-- Telescoping of a monotone `ℕ`-valued difference sum. -/
-private lemma sum_range_tsub_le {f : ℕ → ℕ} (hf : Monotone f) (n : ℕ) :
-    ∑ c ∈ Finset.range n, (f (c + 1) - f c) = f n - f 0 := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-    rw [Finset.sum_range_succ, ih]
-    have h0 : f 0 ≤ f n := hf (Nat.zero_le n)
-    have h1 : f n ≤ f (n + 1) := hf (Nat.le_succ n)
+  · have hle : partEnd length parts (Nat.find hex - 1) ≤ partStart length parts c :=
+      partStart_mono (Nat.succ_le_of_lt hgt)
     omega
 
 theorem partition_sum_lengths (length parts : ℕ) (hparts : 0 < parts) :
     ∑ c ∈ Finset.range parts, partLen length parts c = length := by
-  have step : ∑ c ∈ Finset.range parts, partLen length parts c =
-      ∑ c ∈ Finset.range parts,
-        (length * (c + 1) / parts - length * c / parts) :=
-    Finset.sum_congr rfl (fun c _ => rfl)
-  rw [step, sum_range_tsub_le (partBoundary_mono length parts) parts,
-    Nat.mul_div_cancel length hparts, Nat.mul_zero, Nat.zero_div, Nat.sub_zero]
+  have h := Finset.sum_range_tsub (f := partStart length parts) (fun _ _ => partStart_mono) parts
+  rwa [partStart_zero, Nat.sub_zero, partStart, Nat.mul_div_cancel length hparts] at h
 
 /-! ## Column-major flat offsets (first axis fastest) -/
 
@@ -211,45 +193,23 @@ private lemma min_max_clamp (a b x y : ℕ) (hxy : x ≤ y) :
     min b y - max a x = max a (min b y) - max a (min b x) := by
   omega
 
-/-- Clamping a monotone map to `[a, b]` keeps it monotone. -/
-private lemma monotone_max_min_comp {f : ℕ → ℕ} (hf : Monotone f) (a b : ℕ) :
-    Monotone fun d => max a (min b (f d)) := by
-  intro d₁ d₂ h
-  have hle := hf h
-  show max a (min b (f d₁)) ≤ max a (min b (f d₂))
-  omega
-
 /-- A source range sends all of its indices, split over the destination ranges. -/
 private lemma sum_interLen_eq (L p q c : ℕ) (hp : 0 < p) (hq : 0 < q) (hc : c < p) :
     ∑ d ∈ Finset.range q,
         (min (partEnd L p c) (partEnd L q d) - max (partStart L p c) (partStart L q d)) =
       partLen L p c := by
-  have hmono : Monotone fun d => L * d / q := partBoundary_mono L q
-  have hfq : L * q / q = L := Nat.mul_div_cancel L hq
-  have hf0 : L * 0 / q = 0 := by simp
   have hab : partStart L p c ≤ partEnd L p c := partStart_le_partEnd L p c
   have hbL : partEnd L p c ≤ L := partEnd_le_length L p c hp hc
-  set g : ℕ → ℕ := fun d => max (partStart L p c) (min (partEnd L p c) (L * d / q)) with hg
-  have hmono_g : Monotone g := by
-    rw [hg]
-    exact monotone_max_min_comp hmono _ _
-  have step : ∑ d ∈ Finset.range q,
-        (min (partEnd L p c) (partEnd L q d) - max (partStart L p c) (partStart L q d)) =
-      ∑ d ∈ Finset.range q, (g (d + 1) - g d) := by
-    refine Finset.sum_congr rfl (fun d _ => ?_)
-    have hle : L * d / q ≤ L * (d + 1) / q := hmono (Nat.le_succ d)
-    have hclamp := min_max_clamp (partStart L p c) (partEnd L p c) (L * d / q)
-      (L * (d + 1) / q) hle
-    simpa only [partStart, partEnd, hg] using hclamp
-  have htop : g q = partEnd L p c := by
-    simp only [hg, hfq]
-    omega
-  have hbot : g 0 = partStart L p c := by
-    simp only [hg, hf0]
-    omega
-  rw [step, sum_range_tsub_le hmono_g q, htop, hbot]
-  unfold partLen
-  rfl
+  let g : ℕ → ℕ := fun d => max (partStart L p c) (min (partEnd L p c) (partStart L q d))
+  have hg : Monotone g := fun a b h =>
+    max_le_max_left _ (min_le_min_left _ (partStart_mono h))
+  calc _ = ∑ d ∈ Finset.range q, (g (d + 1) - g d) := Finset.sum_congr rfl fun d _ =>
+        min_max_clamp _ _ _ _ (partStart_le_partEnd L q d)
+    _ = g q - g 0 := Finset.sum_range_tsub hg q
+    _ = partLen L p c := by
+      simp only [g, partStart_zero, partLen]
+      rw [show partStart L q q = L from Nat.mul_div_cancel L hq]
+      omega
 
 theorem transpose_unique_route (length p₁ p₂ i : ℕ) (hp₁ : 0 < p₁) (hp₂ : 0 < p₂)
     (hi : i < length) :
@@ -303,30 +263,18 @@ def floorPartition1D (length parts : ℕ) (hparts : 0 < parts) :
 private theorem partLen_bounds (length parts c : ℕ) (hparts : 0 < parts) :
     length / parts ≤ partLen length parts c ∧ partLen length parts c ≤ length / parts + 1 := by
   unfold partLen partEnd partStart
-  have hdiv : length = parts * (length / parts) + length % parts := (Nat.div_add_mod length parts).symm
-  have hmod : length % parts < parts := Nat.mod_lt length hparts
-  have hlo : (length * c) / parts = (length / parts) * c + ((length % parts) * c) / parts := by
-    conv_lhs => rw [hdiv, Nat.add_mul, Nat.mul_assoc]
+  have hsplit : ∀ k, length * k / parts = length / parts * k + length % parts * k / parts := by
+    intro k
+    conv_lhs => rw [← Nat.div_add_mod length parts, Nat.add_mul, Nat.mul_assoc]
     rw [Nat.mul_add_div hparts]
-  have hhi : (length * (c + 1)) / parts =
-      (length / parts) * (c + 1) + ((length % parts) * (c + 1)) / parts := by
-    conv_lhs => rw [hdiv, Nat.add_mul, Nat.mul_assoc]
-    rw [Nat.mul_add_div hparts]
-  have hstep_lo : ((length % parts) * c) / parts ≤ ((length % parts) * (c + 1)) / parts :=
+  have hmod := Nat.mod_lt length hparts
+  have hlo : length % parts * c / parts ≤ length % parts * (c + 1) / parts :=
     Nat.div_le_div_right (Nat.mul_le_mul_left _ (Nat.le_succ c))
-  have hstep_hi : ((length % parts) * (c + 1)) / parts ≤ ((length % parts) * c) / parts + 1 := by
-    have hlt : (length % parts) * (c + 1) < (length % parts) * c + parts := by
-      rw [Nat.mul_add, Nat.mul_one]
-      exact Nat.add_lt_add_left hmod _
-    have hle : ((length % parts) * (c + 1)) / parts ≤ ((length % parts) * c + parts) / parts :=
-      Nat.div_le_div_right (Nat.le_of_lt hlt)
-    rwa [Nat.add_div_right _ hparts] at hle
-  have hmul : (length / parts) * (c + 1) = (length / parts) * c + length / parts := by
-    rw [Nat.mul_add, Nat.mul_one]
-  rw [hlo, hhi, hmul]
+  have hhi : length % parts * (c + 1) / parts ≤ length % parts * c / parts + 1 := by
+    rw [← Nat.add_div_right _ hparts, Nat.mul_succ]
+    exact Nat.div_le_div_right (by omega)
+  rw [hsplit c, hsplit (c + 1), Nat.mul_succ]
   generalize length / parts = q
-  generalize (length % parts * c) / parts = b at hstep_lo hstep_hi ⊢
-  generalize (length % parts * (c + 1)) / parts = d at hstep_lo hstep_hi ⊢
   omega
 
 /-- The floor-rule partition additionally satisfies the optional `Balanced` property (`|len c₁ -

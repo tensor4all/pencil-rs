@@ -253,18 +253,18 @@ private theorem has_zero_usize_spec (values : Slice Std.Usize) :
 @[local step]
 private theorem checked_product_spec (start : Std.Usize) (values : Slice Std.Usize) :
     checked_product start values ⦃ r =>
-      r.map (·.val) = checkedPrefix Usize.max start.val (values.val.map (·.val)) ⦄ := by
+      r.map (·.val) = checkedPrefixProduct Usize.max start.val (values.val.map (·.val)) ⦄ := by
   simpa [checked_product] using checked_product_loop_spec values start
 
-private theorem checkedPrefix_pos (cap : ℕ) {acc : ℕ} (fits : acc ≤ cap) (ds : List ℕ)
+private theorem checkedPrefixProduct_pos (cap : ℕ) {acc : ℕ} (fits : acc ≤ cap) (ds : List ℕ)
     (nz : 0 ∉ ds) :
-    checkedPrefix cap acc ds = if acc * ds.prod ≤ cap then some (acc * ds.prod) else none := by
+    checkedPrefixProduct cap acc ds = if acc * ds.prod ≤ cap then some (acc * ds.prod) else none := by
   induction ds generalizing acc with
-  | nil => simp [checkedPrefix, fits]
+  | nil => simp [checkedPrefixProduct, fits]
   | cons d ds ih =>
     have hd : 0 < d := Nat.pos_of_ne_zero fun h => nz (h ▸ List.mem_cons_self)
     have hds : 0 ∉ ds := fun h => nz (List.mem_cons_of_mem _ h)
-    simp only [checkedPrefix, List.prod_cons]
+    simp only [checkedPrefixProduct, List.prod_cons]
     by_cases h : acc * d ≤ cap
     · rw [ite_eq_left h, ih h hds, Nat.mul_assoc]
       by_cases h2 : acc * (d * ds.prod) ≤ cap <;> simp [h2]
@@ -274,9 +274,9 @@ private theorem checkedPrefix_pos (cap : ℕ) {acc : ℕ} (fits : acc ≤ cap) (
         rw [← Nat.mul_assoc]; exact Nat.le_mul_of_pos_right _ hp) h')
       simp [this]
 
-private theorem checkedPrefix_one (l : List ℕ) (h : 0 ∉ l) :
-    checkedPrefix Usize.max 1 l = if l.prod ≤ Usize.max then some l.prod else none := by
-  rw [checkedPrefix_pos _ (by have := usize_max_ge; omega) l h, one_mul]
+private theorem checkedPrefixProduct_one (l : List ℕ) (h : 0 ∉ l) :
+    checkedPrefixProduct Usize.max 1 l = if l.prod ≤ Usize.max then some l.prod else none := by
+  rw [checkedPrefixProduct_pos _ (by have := usize_max_ge; omega) l h, one_mul]
 
 private theorem elementCount_eq (l : List ℕ) :
     elementCountImpl Usize.max l =
@@ -285,7 +285,7 @@ private theorem elementCount_eq (l : List ℕ) :
   by_cases h : 0 ∈ l
   · simp [h]
   · simp only [h, ite_false]
-    exact checkedPrefix_one l h
+    exact checkedPrefixProduct_one l h
 
 @[local step]
 private theorem product_zero_first_spec (values : Slice Std.Usize) :
@@ -434,7 +434,7 @@ private theorem chunked_layout_valid_spec (global extra grid decomp perm : Slice
       refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> scalar_tac
     have hb0 : 0 ∉ global.val.map (·.val) := by simpa [b_post] using ‹¬b = true›
     have hg0 : 0 ∉ grid.val.map (·.val) := by simpa [b1_post] using ‹¬b1 = true›
-    rw [checkedPrefix_one _ hg0] at o_post
+    rw [checkedPrefixProduct_one _ hg0] at o_post
     have hgl : (Slice.len global).val = global.val.length := Slice.len_val global
   · simp only [Bool.false_eq_true, false_iff]
     rintro ⟨-, -, -, -, -, -, -, -, hprod, -⟩
@@ -533,13 +533,13 @@ private theorem chunked_payload_end_spec (header_len : Std.Usize) (global extra 
   unfold chunked_payload_end payloadEndSpec
   have hi := i64_max_val; have hM := usize_max_le
   step*
-  · rw [checkedPrefix_one _ hg] at o_post
+  · rw [checkedPrefixProduct_one _ hg] at o_post
     rw [ite_eq_right (fun h => opt_none o_post ‹o = none› h.1)]; rfl
-  · rw [checkedPrefix_one _ hg] at o_post
+  · rw [checkedPrefixProduct_one _ hg] at o_post
     obtain ⟨hE0, hE⟩ := elem_none o1_post ‹o1 = none›
     rw [ite_eq_right (fun h => by rcases h.2.1 with h' | h' <;> [exact hE0 h'; omega])]; rfl
   all_goals
-    rw [checkedPrefix_one _ hg] at o_post
+    rw [checkedPrefixProduct_one _ hg] at o_post
     obtain ⟨he, hG⟩ := opt_some o_post ‹o = some elements›
     obtain ⟨he1, hE⟩ := elem_some o1_post ‹o1 = some elements1›
     subst_vars; simp only [he, he1, hE, true_and, gt_iff_lt, UScalar.lt_equiv, cast_u64_val, not_lt] at *

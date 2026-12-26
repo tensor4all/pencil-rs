@@ -20,18 +20,8 @@ private lemma dftKernel_mirror (L p m : ℕ) (hL : 0 < L) (hp : p ≤ L) :
     dftKernel L (L - p) m =
       ↑(Real.cos (2 * Real.pi * (p * m : ℝ) / (L : ℝ))) +
         ↑(Real.sin (2 * Real.pi * (p * m : ℝ) / (L : ℝ))) * Complex.I := by
-  rw [dftKernel_eq_cos_sub_sin]
-  have hL0 : (L : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (Nat.ne_of_gt hL)
-  have hcast : ((L - p : ℕ) : ℝ) = (L : ℝ) - (p : ℝ) := Nat.cast_sub hp
-  have hangle :
-      2 * Real.pi * (((L - p : ℕ) : ℝ) * (m : ℝ)) / (L : ℝ) =
-        -(2 * Real.pi * ((p : ℝ) * (m : ℝ)) / (L : ℝ)) + (m : ℤ) * (2 * Real.pi) := by
-    rw [hcast]
-    field_simp [hL0]
-    push_cast
-    ring
-  rw [hangle, Real.cos_add_int_mul_two_pi, Real.sin_add_int_mul_two_pi,
-      Real.cos_neg, Real.sin_neg, Complex.ofReal_neg]
+  rw [dftKernel_eq_cos_sub_sin, mul_comm ((L - p : ℕ) : ℝ), (dftMirror_trig L m p hL hp).1,
+    (dftMirror_trig L m p hL hp).2, mul_comm (m : ℝ), Complex.ofReal_neg]
   ring
 
 private lemma dftKernel_add_mirror (L p m : ℕ) (hL : 0 < L) (hp : p ≤ L) :

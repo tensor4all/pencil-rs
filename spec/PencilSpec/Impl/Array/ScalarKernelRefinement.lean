@@ -2,7 +2,8 @@ import Aeneas
 import PencilSpec.Spec.Array.Distribution
 import PencilSpec.Spec.Array.Remap
 import PencilSpec.Algorithm.Array.ArrayLayout
-import PencilSpec.Algorithm.Array.SpatialRemap
+import PencilSpec.Algorithm.Array.SpatialRemap.AffineAndOwner
+import PencilSpec.Algorithm.Array.SpatialRemap.Routing
 import PencilSpec.Impl.ScalarKernel
 import PencilSpec.Impl.RefinementCommon
 
@@ -23,9 +24,9 @@ Proves, with standard Lean axioms only (`propext`, `Classical.choice`, `Quot.sou
   Lean's Euclidean `Int.emod` for every positive `i128` modulus.
 - `affine_coordinate_axis`: error completeness, total panic- and overflow-freedom
   for all `destination : Usize` and all `offset : I128`, and exact equality with
-  `Algorithm.Array.SpatialRemap.affineAxis` and `Spec.Array.Remap.affineAxis`.
+  `Algorithm.Array.SpatialRemap.AffineAndOwner.affineAxis` and `Spec.Array.Remap.affineAxis`.
 - `partition_owner`: error completeness, binary-search termination and panic-freedom,
-  exact agreement with `Algorithm.Array.SpatialRemap.partitionOwner`, and unique ownership
+  exact agreement with `Algorithm.Array.SpatialRemap.AffineAndOwner.partitionOwner`, and unique ownership
   in `Spec.Array.Distribution.Partition1D`.
 -/
 
@@ -33,7 +34,8 @@ namespace PencilSpec.Impl.Array.ScalarKernelRefinement
 
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Algorithm.Array.ArrayLayout
-open PencilSpec.Algorithm.Array.SpatialRemap
+open PencilSpec.Algorithm.Array.SpatialRemap.AffineAndOwner
+  PencilSpec.Algorithm.Array.SpatialRemap.Routing
 open PencilSpec.Impl.ScalarKernel
 open PencilSpec.Impl.RefinementCommon
 
@@ -440,7 +442,7 @@ theorem partition_owner_spec
 
 /-- Exact agreement between the Aeneas-extracted Rust binary search
 `Impl.ScalarKernel.partition_owner` and the algorithmic model
-`Algorithm.Array.SpatialRemap.partitionOwner`. -/
+`Algorithm.Array.SpatialRemap.AffineAndOwner.partitionOwner`. -/
 theorem partition_owner_eq_algorithm
     (index extent parts : Std.Usize)
     (hparts : 0 < parts.val) (hextent : 0 < extent.val) (hidx : index.val < extent.val) :

@@ -2,7 +2,8 @@ import Aeneas
 import PencilSpec.Spec.Array.Collectives
 import PencilSpec.Spec.Array.ArrayConstruction
 import PencilSpec.Algorithm.Array.Collectives
-import PencilSpec.Algorithm.Array.ArrayOps
+import PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards
+import PencilSpec.Algorithm.Array.ArrayOps.Norms
 import PencilSpec.Algorithm.Array.FloatCollectives
 import PencilSpec.Impl.ArrayControlKernel
 import PencilSpec.Impl.Array.LayoutKernelRefinement
@@ -24,7 +25,7 @@ Every public kernel returns an outer `ok` on all inputs and both `usize` widths,
   `CountOverflow` on each axis, and in-box output coordinates.
 - `validate_subcomm_axis_spec`: the axis bound.
 - `merge_nonfinite_flags_monoid`: a commutative, associative, idempotent merge with identity
-  `[0; 6]`, refining the pairwise `or` and `reduceFlags` of `Algorithm.Array.ArrayOps.NonFiniteFlags`.
+  `[0; 6]`, refining the pairwise `or` and `reduceFlags` of `Algorithm.Array.ArrayOps.Norms.NonFiniteFlags`.
 - `resolve_sum_nonfinite_refines_floatCollectives`: exactly
   `Algorithm.Array.FloatCollectives.sumComponentResolve`.
 -/
@@ -727,8 +728,8 @@ theorem merge_nonfinite_flags_spec (l r : Flags) :
 /-- `[0; 6]`. -/
 def zeroFlags : Flags := Std.Array.repeat 6#usize 0#u32
 
-/-- A Rust flag word read as `Algorithm.Array.ArrayOps.NonFiniteFlags`: set iff nonzero. -/
-def toFlags (a : Flags) : PencilSpec.Algorithm.Array.ArrayOps.NonFiniteFlags :=
+/-- A Rust flag word read as `Algorithm.Array.ArrayOps.Norms.NonFiniteFlags`: set iff nonzero. -/
+def toFlags (a : Flags) : PencilSpec.Algorithm.Array.ArrayOps.Norms.NonFiniteFlags :=
   fun i => decide (a.val[i.val]!.val ≠ 0)
 
 /-- `merge_nonfinite_flags` is a commutative, associative, idempotent merge with identity
@@ -742,7 +743,7 @@ theorem merge_nonfinite_flags_monoid (a b c : Flags) :
     merge_nonfinite_flags zeroFlags a = ok a ∧ merge_nonfinite_flags a zeroFlags = ok a ∧
     ∃ m, merge_nonfinite_flags a b = ok m ∧
       toFlags m = (fun i => toFlags a i || toFlags b i) ∧
-      toFlags m = PencilSpec.Algorithm.Array.ArrayOps.reduceFlags (Finset.univ : Finset (Fin 2))
+      toFlags m = PencilSpec.Algorithm.Array.ArrayOps.Norms.reduceFlags (Finset.univ : Finset (Fin 2))
         ![toFlags a, toFlags b] := by
   have hz (i : ℕ) (hi : i < 6) : zeroFlags.val[i]!.val = 0 := by
     simp only [zeroFlags, Std.Array.repeat_val]
@@ -766,7 +767,7 @@ theorem merge_nonfinite_flags_monoid (a b c : Flags) :
     exact habc.trans (meq a bc abc fun i hi => by
       rw [habc' i hi, hab' i hi, hbc' i hi, max_assoc]).symm
   · rw [hor]; funext i; rw [Bool.eq_iff_iff]
-    simp [PencilSpec.Algorithm.Array.ArrayOps.reduceFlags, Fin.exists_fin_two]
+    simp [PencilSpec.Algorithm.Array.ArrayOps.Norms.reduceFlags, Fin.exists_fin_two]
 
 /-! ## `resolve_sum_nonfinite` -/
 

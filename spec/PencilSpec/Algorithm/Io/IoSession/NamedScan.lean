@@ -29,7 +29,7 @@ private def checkedScalar (f : Fields) : Option (ℕ × Bool) := do
   guard (validName f.name)
   guard (f.typ ≤ wordMax ∧ f.width ≤ wordMax)
   guard ((f.global ++ f.extra).all (· ≤ wordMax))
-  let elements ← checkedPrefix wordMax 1 (f.global ++ f.extra)
+  let elements ← checkedPrefixProduct wordMax 1 (f.global ++ f.extra)
   let status := scalarStatusImpl .namedMpi f.typ f.width
   guard (status ≠ .unknown)
   let bytes := elements * f.width
@@ -53,7 +53,7 @@ def writerCheckedProduct (global extra : List ℕ) : Option ℕ := do
   let x ← elementCountImpl wordMax global
   let y ← elementCountImpl wordMax extra
   guard (x * y ≤ wordMax)
-  if x * y = 0 then checkedPrefix wordMax 1 (global ++ extra) else some (x * y)
+  if x * y = 0 then checkedPrefixProduct wordMax 1 (global ++ extra) else some (x * y)
 
 private theorem count_eq (ds : List ℕ) : elementCountImpl wordMax ds =
     if ds.prod ≤ wordMax then some ds.prod else none := by
@@ -63,12 +63,12 @@ private theorem count_eq (ds : List ℕ) : elementCountImpl wordMax ds =
   · rfl
 
 private theorem prefix_nonzero (ds : List ℕ) (nz : ds.prod ≠ 0) :
-    checkedPrefix wordMax 1 ds = if ds.prod ≤ wordMax then some ds.prod else none := by
-  rw [← count_eq, elementCountImpl, ite_eq_right (fun h => nz (List.prod_eq_zero h))]
+    checkedPrefixProduct wordMax 1 ds = if ds.prod ≤ wordMax then some ds.prod else none := by
+  rw [checkedPrefix_eq (acc := 1) (by decide) (fun h => nz (List.prod_eq_zero h)), one_mul]
 
 theorem writer_product_iff (global extra : List ℕ) (hg : global.prod ≤ wordMax)
     (he : extra.prod ≤ wordMax) :
-    writerCheckedProduct global extra = checkedPrefix wordMax 1 (global ++ extra) := by
+    writerCheckedProduct global extra = checkedPrefixProduct wordMax 1 (global ++ extra) := by
   rw [writerCheckedProduct, count_eq, count_eq, ite_eq_left hg, ite_eq_left he]
   by_cases z : global.prod * extra.prod = 0
   · simp only [Option.bind_eq_bind, Option.bind, z]; simp
@@ -82,7 +82,7 @@ def writerAccepts (f : Fields) (offset : ℕ) : Prop :=
     offset + 72 + f.name.length + f.meta + n * f.width + 8 < 2^63
 
 theorem writer_implies_scanner_checkedProduct {f : Fields} {offset : ℕ}
-    (h : writerAccepts f offset) : ∃ n, checkedPrefix wordMax 1 (f.global ++ f.extra) = some n := by
+    (h : writerAccepts f offset) : ∃ n, checkedPrefixProduct wordMax 1 (f.global ++ f.extra) = some n := by
   obtain ⟨_, _, _, n, ok, _⟩ := h
   refine ⟨n, ?_⟩
   have hg : f.global.prod ≤ wordMax := by
@@ -206,7 +206,7 @@ private theorem checkRecord_some_facts (f : Fields) (metadata payload bytes : �
     recordLayout f.global.length f.extra.length metadata = true ∧
     validName f.name = true ∧ f.typ ≤ wordMax ∧ f.width ≤ wordMax ∧
     (∀ d ∈ f.global ++ f.extra, d ≤ wordMax) ∧
-    ∃ elems, checkedPrefix wordMax 1 (f.global ++ f.extra) = some elems ∧
+    ∃ elems, checkedPrefixProduct wordMax 1 (f.global ++ f.extra) = some elems ∧
       elems * f.width = bytes ∧ payload = bytes ∧ bytes ≤ wordMax ∧
       scalarStatusImpl .namedMpi f.typ f.width ≠ .unknown ∧
       supported = (scalarStatusImpl .namedMpi f.typ f.width == .supported) := by
@@ -249,8 +249,7 @@ private theorem namedRecordValid_true_checkRecord (f : Fields) (headerFramed : B
     rcases hrest with ⟨hrest, hlayout⟩
     rcases hrest with ⟨hrest, _⟩
     rcases hrest with ⟨_, hname⟩
-    have hprefix : checkedPrefix wordMax 1 (f.global ++ f.extra) = some elems := by
-      rw [checkedPrefix_refines_checkedPrefixProduct, hp]
+    have hprefix : checkedPrefixProduct wordMax 1 (f.global ++ f.extra) = some elems := hp
     have hDimsCheck : (f.global ++ f.extra).all (· ≤ wordMax) = true := by
       apply List.all_eq_true.mpr
       intro d hd
@@ -284,8 +283,6 @@ private theorem checkRecord_some_namedValid (f : Fields) (headerFramed : Bool)
       f.global f.extra metadata payload f.typ f.width committed = true := by
   obtain ⟨hlayout, hname, hcode, hwidth, hdims, elems, hprefix, hproduct, hpayload,
       hbytes, _, _⟩ := checkRecord_some_facts f metadata payload bytes supported hcheck
-  have hproductSpec : checkedPrefixProduct wordMax 1 (f.global ++ f.extra) = some elems := by
-    exact (checkedPrefix_refines_checkedPrefixProduct wordMax 1 _).symm.trans hprefix
   have hLayoutProp : 0 < f.global.length ∧ f.global.length + f.extra.length ≤ 1024 ∧
       metadata = 16 + (f.global.length + f.extra.length) * 8 := by
     unfold recordLayout at hlayout
@@ -297,7 +294,7 @@ private theorem checkRecord_some_namedValid (f : Fields) (headerFramed : Bool)
   have hproductLe : elems * f.width ≤ wordMax := by rw [hproduct]; exact hbytes
   have hproductPayload : payload = elems * f.width := by rw [hproduct]; exact hpayload
   simp [namedCatalogRecordValid, hframe, hcommit, hname, hfresh, hLayoutProp, hcode,
-    hwidth, hproductSpec, hproductLe, hproductPayload]
+    hwidth, hprefix, hproductLe, hproductPayload]
   exact hDimsAppend
 
 private theorem validHeader_has_room {size p : ℕ} {a : Candidate}
@@ -390,17 +387,20 @@ inductive Chain (size : ℕ) : ℕ → List Record → ℕ → Prop where
   | cons {p q r rs tail} (advance : p + 105 ≤ q) (valid : nextOffset size p r = some q)
       (rest : Chain size q rs tail) : Chain size p (r :: rs) tail
 
-private theorem scanned {c : Container} {left p seen rs tail} (bound : p ≤ c.size)
-    (ok : scan c left p seen = .ok (rs, tail)) : Chain c.size p rs tail ∧ rs.length ≤ left := by
+theorem scanned {c : Container} {left p seen rs tail} (bound : p ≤ c.size)
+    (ok : scan c left p seen = .ok (rs, tail)) :
+    Chain c.size p rs tail ∧ rs.length ≤ left ∧
+      (rs.map (fun r => r.fields.name)).Nodup ∧
+      (∀ r ∈ rs, r.fields.name ∉ seen) ∧ (rs.length = left → c.size ≤ tail) := by
   induction left generalizing p seen rs tail with
   | zero =>
     rw [scan] at ok; split at ok; · contradiction
-    cases ok; exact ⟨.nil bound, le_rfl⟩
+    cases ok; exact ⟨.nil bound, le_rfl, .nil, by simp, fun _ => by omega⟩
   | succ left ih =>
     rw [scan] at ok
     split at ok
     · split at ok
-      · cases ok; exact ⟨.nil bound, Nat.zero_le _⟩
+      · cases ok; exact ⟨.nil bound, Nat.zero_le _, .nil, by simp, fun h => by simp at h⟩
       · contradiction
       · rename_i r q step
         obtain ⟨adv, fits, _, good⟩ := advance_valid step
@@ -409,16 +409,23 @@ private theorem scanned {c : Container} {left p seen rs tail} (bound : p ≤ c.s
         | ok result =>
           obtain ⟨rest, stop⟩ := result
           rw [recursed] at ok; cases ok
-          obtain ⟨chain, len⟩ := ih fits recursed
-          exact ⟨.cons adv good chain, Nat.succ_le_succ len⟩
-    · cases ok; exact ⟨.nil bound, Nat.zero_le _⟩
+          obtain ⟨chain, len, unique, fresh, last⟩ := ih fits recursed
+          refine ⟨.cons adv good chain, Nat.succ_le_succ len,
+            List.nodup_cons.mpr ⟨?_, unique⟩, ?_, fun h => last (Nat.succ.inj h)⟩
+          · rintro h
+            obtain ⟨x, hx, eq⟩ := List.mem_map.mp h
+            exact fresh x hx (List.mem_cons.mpr (.inl eq))
+          · rw [List.forall_mem_cons]
+            exact ⟨(advance_valid step).2.2.1,
+              fun x hx h => fresh x hx (List.mem_cons_of_mem _ h)⟩
+    · cases ok; exact ⟨.nil bound, Nat.zero_le _, .nil, by simp, fun h => by simp at h⟩
 
 theorem scanRoot_terminates {c : Container} {limit rs tail}
     (ok : scanRoot c limit = .ok (rs, tail)) :
     Chain c.size 32 rs tail ∧ rs.length ≤ limit ∧ 32 + 105 * rs.length ≤ tail ∧ tail ≤ c.size := by
   unfold scanRoot at ok
   split_ifs at ok
-  obtain ⟨chain, len⟩ := scanned (by omega) ok
+  obtain ⟨chain, len, _, _, _⟩ := scanned (by omega) ok
   refine ⟨chain, len, ?_⟩
   suffices ∀ {p rs tail}, Chain c.size p rs tail → p + 105 * rs.length ≤ tail ∧ tail ≤ c.size from
     this chain
