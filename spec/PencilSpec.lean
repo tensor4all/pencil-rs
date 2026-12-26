@@ -36,7 +36,6 @@ import PencilSpec.Algorithm.Array.CollectiveProtocol.Progress
 import PencilSpec.Algorithm.Array.CollectiveProtocol.Mutations
 import PencilSpec.Algorithm.Array.Preflight
 import PencilSpec.Algorithm.Fft.DistributedFftRoute
-import PencilSpec.Algorithm.Fft.SpectrumValidation
 import PencilSpec.Algorithm.Fft.R2rRequest
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety

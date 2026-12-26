@@ -2,8 +2,9 @@
 //!
 //! Both families share one boundary stage that changes the element type, and
 //! the complex stages and transitions of the complex plan. Complex to real
-//! checks the constrained spectrum bins on every rank after the transverse
-//! inverse stages and before anything writes the real side.
+//! agrees the transverse stages on every rank before writing the real side;
+//! the local C2R stage ignores DC and even-length Nyquist imaginary parts like
+//! the local `tenferro-fft` transform.
 
 use std::sync::Arc;
 
@@ -14,10 +15,6 @@ use tenferro_fft::{FftExecutor, FftNorm, FftnOptions};
 use tenferro_tensor::{Dest, TensorScalar, TypedTensorView, TypedTensorViewMut, TypedTensorWrite};
 
 use super::same_type::{self, StageBuffers};
-use super::spectrum::{
-    EndpointStatistics, endpoint_tolerances, for_each_boundary_endpoint_ref, normalization_depth,
-    parse_boundary_endpoint_layout,
-};
 use super::{
     Fold, LocalExec, MpiFftError, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace,
     Orientation, RealBoundary, RealStaging, RequestedBoundary, RouteParts, RunDirection,
@@ -27,8 +24,8 @@ use super::{
     warm_complex_stages, write_stage_and_commit_layout,
 };
 use crate::distributed::{
-    CollectionError, DistributedLayout, FftError, Transition, agree_result, initialized_vec,
-    registered_pencils, zero_complex,
+    CollectionError, DistributedLayout, FftError, Transition, initialized_vec, registered_pencils,
+    zero_complex,
 };
 use crate::{Complex, FftReal};
 
@@ -43,16 +40,9 @@ impl Orientation {
     }
 }
 
-impl<const N: usize, const M: usize> RealBoundary<N, M> {
-    fn plane_count(&self) -> usize {
-        if self.n.is_multiple_of(2) { 2 } else { 1 }
-    }
-}
-
-/// Checks the boundary of a real route and derives its spectrum tolerances.
-pub(super) fn prepare_boundary<R: FftReal, const N: usize, const M: usize>(
+/// Checks the boundary of a real route.
+pub(super) fn prepare_boundary<const N: usize, const M: usize>(
     parts: &RouteParts<N, M>,
-    mask: [bool; N],
     RequestedBoundary {
         orientation,
         axis,
@@ -60,7 +50,6 @@ pub(super) fn prepare_boundary<R: FftReal, const N: usize, const M: usize>(
     }: RequestedBoundary,
     stages: &[UnifiedStage<N, M>],
     extra_count: usize,
-    norm: FftNorm,
 ) -> Result<RealBoundary<N, M>, MpiFftError> {
     let failed = || MpiFftError::from(FftError::PreparationFailed);
     let pencil = parts.real_pencil.clone().ok_or_else(failed)?;
@@ -82,28 +71,10 @@ pub(super) fn prepare_boundary<R: FftReal, const N: usize, const M: usize>(
         return Err(failed());
     }
 
-    let shape = *pencil.global_shape();
-    let (relative, inverse_absolute) =
-        endpoint_tolerances::<R>(normalization_depth(shape, mask, axis));
-    let transverse = (0..N)
-        .filter(|&other| other != axis && mask[other])
-        .map(|other| shape[other] as f64)
-        .product::<f64>();
-    let absolute = match norm {
-        FftNorm::Backward => inverse_absolute,
-        FftNorm::Forward => inverse_absolute * transverse,
-        FftNorm::Ortho => inverse_absolute * transverse.sqrt(),
-    };
-    if !(relative.is_finite() && absolute.is_finite() && absolute > 0.0) {
-        return Err(failed());
-    }
     Ok(RealBoundary {
         orientation,
         pencil,
         fold,
-        n,
-        relative,
-        absolute,
         transpose_send_len: 0,
         transpose_receive_len: 0,
     })
@@ -215,58 +186,6 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             && !matches!(self.initial_transition.forward, Transition::Identity)
     }
 
-    /// Agrees the run so far, then checks the constrained bins of the complex
-    /// side of the boundary on every rank before any real output is written.
-    fn check_spectrum<R: FftReal>(
-        &self,
-        outcome: &mut StageOutcome<N>,
-        statistics: &mut EndpointStatistics,
-        data: Option<&[Complex<R>]>,
-    ) -> Result<(), MpiFftError> {
-        let communicator = self.input_pencil().topology().communicator();
-        outcome.agree(communicator)?;
-        let data = data.expect("the agreed run left a valid boundary view on every rank");
-
-        let real = self.real();
-        let boundary = &self.stages[real.orientation.boundary(self.stages.len())];
-        let [stride, line, _] = boundary.fold.dims;
-        let local_len = boundary.output.local_len();
-        let batch_count = self.extra_shape.element_count();
-        let layout = agree_result(
-            communicator,
-            batch_count
-                .checked_mul(local_len)
-                .filter(|&required| required == data.len())
-                .ok_or(FftError::PreparationFailed)
-                .and_then(|_| {
-                    parse_boundary_endpoint_layout(local_len, local_len, line, 0, stride, real.n)
-                })
-                .map_err(MpiFftError::from),
-        )?;
-
-        statistics.reduce_chunks(
-            communicator,
-            batch_count,
-            data,
-            local_len,
-            |values, visit| {
-                for_each_boundary_endpoint_ref(
-                    values,
-                    layout.as_ref(),
-                    local_len,
-                    0,
-                    stride,
-                    |_, _, plane, value| visit(plane * 2, *value),
-                )
-                .expect("validated C2R boundary endpoint layout");
-            },
-        );
-        if !statistics.accepted(communicator) {
-            return Err(MpiFftError::InvalidSpectrum);
-        }
-        Ok(())
-    }
-
     /// Shared real-to-complex execution (`rfftn` forward and `irfftn` inverse).
     fn run_r2c<R: FftReal + TensorScalar>(
         &self,
@@ -369,8 +288,10 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
 
     /// Shared complex-to-real execution (`rfftn` inverse and `irfftn` forward).
     ///
-    /// Runs every transverse inverse stage, collectively checks constrained DC
-    /// and Nyquist planes before touching `dst`, then runs the real boundary.
+    /// Runs every transverse inverse stage, agrees the run before touching
+    /// `dst`, then runs the real boundary. The local C2R stage ignores DC and
+    /// even-length Nyquist imaginary parts (and uses the final odd bin's
+    /// imaginary part), matching local `tenferro-fft`.
     fn run_c2r<R: FftReal + TensorScalar>(
         &self,
         outcome: &mut StageOutcome<N>,
@@ -387,15 +308,11 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             intermediate,
             transpose,
             staging,
-            spectrum,
             ..
         } = ws;
         let intermediate = intermediate
             .as_mut()
             .expect("the agreed out-of-place preflight requires an intermediate");
-        let spectrum = spectrum
-            .as_mut()
-            .expect("the agreed real preflight requires the spectrum statistics");
         let last = self.stages.len() - 1;
         let run_transverse_inverse = |outcome: &mut StageOutcome<N>,
                                       transition: &Transition<N, M>,
@@ -526,8 +443,8 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         } else {
             view.as_ref().map(|v| v.as_slice())
         };
-        self.check_spectrum(outcome, spectrum, data)?;
-        let source = data.expect("the agreed spectrum check read the boundary view");
+        outcome.agree(self.input_pencil().topology().communicator())?;
+        let source = data.expect("the agreed run left a valid boundary view on every rank");
         let b_idx = real.orientation.boundary(self.stages.len());
         let b_fold = self.stages[b_idx].fold;
         let norm = self.fft_norm();
@@ -568,7 +485,7 @@ fn preflight_real_extra<R, const N: usize, const M: usize>(
     core: &Arc<UnifiedCore<N, M>>,
     ws: &RealWorkspace<R, N, M>,
 ) -> Result<(), MpiFftError> {
-    if ws.spectrum.is_none() {
+    if !ws.real {
         return Err(FftError::WorkspaceMismatch.into());
     }
     match (&ws.staging, core.real_staging()) {
@@ -646,18 +563,12 @@ fn real_workspace<R: FftReal, const N: usize, const M: usize>(
     } else {
         None
     };
-    let spectrum = EndpointStatistics::new(
-        extra.element_count(),
-        real.plane_count(),
-        real.relative,
-        real.absolute,
-    )?;
     Ok(MpiFftWorkspace {
         core: Arc::clone(core),
         intermediate: Some(intermediate),
         transpose,
         staging,
-        spectrum: Some(spectrum),
+        real: true,
     })
 }
 
@@ -860,8 +771,8 @@ impl_real_plan! {
     /// on stage warm-up failure, and [`FftError`] variants for descriptor,
     /// route, or preparation failures.
     rfftn,
-    /// Noncollectively allocates a zero-initialized workspace (complex route,
-    /// optional real staging, and C2R spectrum-check buffers).
+    /// Noncollectively allocates a zero-initialized workspace (complex route
+    /// and optional real staging).
     ///
     /// # Errors
     ///
@@ -877,14 +788,15 @@ impl_real_plan! {
     forward_into,
     /// Collectively runs the complex-to-real transform from `src` into `dst`.
     ///
-    /// Checks each batch's DC plane (including `n == 1`) and even-length
-    /// Nyquist plane for finiteness and absolute/relative L2 imaginary bounds
-    /// after transverse inverse stages (odd `n > 1` leaves the last bin unconstrained).
+    /// Matches local `tenferro-fft` C2R behavior: the imaginary part of DC
+    /// (including `n == 1`) and of the even-length Nyquist bin is ignored, while
+    /// an odd-length final bin keeps its imaginary part. Any spectrum is
+    /// accepted; non-finite values propagate.
     ///
     /// # Errors
     ///
-    /// Collectively returns [`MpiFftError::InvalidSpectrum`] before `dst` is
-    /// written (`src` unchanged; workspace may change), or [`MpiFftPlan::forward_into`]'s errors.
+    /// Collectively returns [`MpiFftPlan::forward_into`]'s errors (`dst`
+    /// unspecified on stage or transition failure).
     inverse_into,
     /// Collectively runs `forward_into` sequentially across `(sources, destinations)`.
     ///
@@ -899,8 +811,7 @@ impl_real_plan! {
     /// # Errors
     ///
     /// Collectively returns [`CollectionError`] variants as in
-    /// [`MpiFftPlan::forward_many_into`], reporting [`MpiFftError::InvalidSpectrum`]
-    /// via [`CollectionError::Member`] before writing that member's real output.
+    /// [`MpiFftPlan::forward_many_into`].
     inverse_many_into
 }
 
@@ -965,39 +876,39 @@ impl_real_plan! {
     /// variants for descriptor (including real-length disagreement), route, or
     /// preparation failures.
     irfftn,
-    /// Noncollectively allocates a zero-initialized workspace (complex route,
-    /// transpose, and `forward_into` spectrum-check buffers).
+    /// Noncollectively allocates a zero-initialized workspace (complex route
+    /// and transpose buffers).
     ///
     /// # Errors
     ///
     /// Returns [`MpiFftError::Fft`] on local layout/allocation failure (agree
     /// unhandled errors across ranks before the next collective).
     allocate_workspace,
-    /// Collectively runs the complex-to-real transform from `src` into `dst`,
-    /// checking DC (including `n == 1`) and even-length Nyquist planes after
-    /// transverse inverse stages.
+    /// Collectively runs the complex-to-real transform from `src` into `dst`.
+    ///
+    /// Matches local `tenferro-fft` C2R behavior: the imaginary part of DC
+    /// (including `n == 1`) and of the even-length Nyquist bin is ignored, while
+    /// an odd-length final bin keeps its imaginary part. Any spectrum is
+    /// accepted; non-finite values propagate.
     ///
     /// # Errors
     ///
-    /// Collectively returns [`MpiFftError::InvalidSpectrum`] before `dst` is
-    /// written (`src` unchanged; workspace may change), or complex
-    /// `forward_into`'s errors (`dst` unspecified on stage/transition failure).
+    /// Collectively returns complex `forward_into`'s errors (`dst` unspecified
+    /// on stage or transition failure).
     forward_into,
     /// Collectively runs the real-to-complex transform from `src` into `dst`.
     ///
     /// # Errors
     ///
-    /// Collectively returns [`MpiFftPlan::forward_into`]'s errors (excluding
-    /// [`MpiFftError::InvalidSpectrum`]; `dst` unspecified on stage or
-    /// transition failure).
+    /// Collectively returns [`MpiFftPlan::forward_into`]'s errors (`dst`
+    /// unspecified on stage or transition failure).
     inverse_into,
     /// Collectively runs `forward_into` sequentially across `(sources, destinations)`.
     ///
     /// # Errors
     ///
     /// Collectively returns [`CollectionError`] variants as in complex
-    /// [`MpiFftPlan::forward_many_into`], reporting [`MpiFftError::InvalidSpectrum`]
-    /// via [`CollectionError::Member`] before writing that member's real output.
+    /// [`MpiFftPlan::forward_many_into`].
     forward_many_into,
     /// Collectively runs `inverse_into` sequentially across `(sources, destinations)`.
     ///

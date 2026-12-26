@@ -788,8 +788,8 @@ fn expect_rank_zero_failure<T: std::fmt::Debug>(
 
 /// The real plans keep the two-phase agreement: one rank's preparation
 /// failure, and one rank's local stage failure on either side of the type
-/// change or of the spectrum check, fail every rank with the same split of
-/// errors, and the plan and workspace stay usable.
+/// change or of the C2R boundary agreement, fail every rank with the same
+/// split of errors, and the plan and workspace stay usable.
 fn real_local_failures_are_agreed(topology: &Arc<MpiTopology<1>>, rank: i32) {
     let ranks = topology.process_grid()[0];
     let extra = ExtraShape::scalar();
@@ -819,7 +819,7 @@ fn real_local_failures_are_agreed(topology: &Arc<MpiTopology<1>>, rank: i32) {
     };
     let full = FftnOptions::default().shape(Some(real_shape.to_vec()));
     // Only the real axis: the boundary is the only local call, after the
-    // spectrum check of the C2R direction.
+    // C2R boundary agreement.
     let only_real = FftnOptions::default()
         .axes(vec![2])
         .shape(Some(vec![2 * ranks]));
@@ -847,20 +847,10 @@ fn real_local_failures_are_agreed(topology: &Arc<MpiTopology<1>>, rank: i32) {
     let source = elem_array(plan.input_pencil(), &extra, 1.0, "source");
     let mut spectrum = elem_array(plan.output_pencil(), &extra, zero, "spectrum");
     let mut restored = elem_array(plan.input_pencil(), &extra, 0.0, "restored");
-    let nan = elem_array(
-        plan.output_pencil(),
-        &extra,
-        Complex::new(f64::NAN, 0.0),
-        "NaN spectrum",
-    );
     for _ in 0..2 {
         inject_and_recover(rank, "R2C forward", || {
             plan.forward_into(&source, &mut spectrum, &mut workspace, &run, &mut engine)
         });
-        assert!(matches!(
-            plan.inverse_into(&nan, &mut restored, &mut workspace, &run, &mut engine),
-            Err(MpiFftError::InvalidSpectrum)
-        ));
         inject_and_recover(rank, "R2C inverse", || {
             plan.inverse_into(&spectrum, &mut restored, &mut workspace, &run, &mut engine)
         });

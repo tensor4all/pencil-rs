@@ -2,7 +2,6 @@ import Aeneas
 import PencilSpec.Spec.Fft.FftApi
 import PencilSpec.Spec.Fft.DistributedFft
 import PencilSpec.Algorithm.Fft.DistributedFftRoute
-import PencilSpec.Algorithm.Fft.SpectrumValidation
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model
 import PencilSpec.Algorithm.Fft.R2rRequest
 import PencilSpec.Impl.FftRouteKernel
@@ -11,7 +10,7 @@ import PencilSpec.Impl.RefinementCommon
 /-!
 # Rust-to-Algorithm-to-Spec refinement for `crates/pencil-fft/src/route_kernel.rs`
 Connects `Impl.FftRouteKernel` (32/64-bit `usize`, panic/overflow-free `ok`, exact slice post-states)
-to `Spec.Fft.FftApi` and `Algorithm.Fft.{DistributedFftRoute,SpectrumValidation,R2rRequest,FftCollectionProtocol.Model}`.
+to `Spec.Fft.FftApi` and `Algorithm.Fft.{DistributedFftRoute,R2rRequest,FftCollectionProtocol.Model}`.
 -/
 
 namespace PencilSpec.Impl.Fft.FftRouteKernelRefinement
@@ -1105,169 +1104,6 @@ theorem fold_len_left_to_right (dims : Array Std.Usize 3#usize)
   simp only [checkedProd, Nat.one_mul, le_refl, ↓reduceIte,
     show ¬ Usize.max * 2 ≤ Usize.max by omega] at hs
   rw [hr, hs]
-
-/-! ## Endpoint chunks and layout -/
-
-theorem endpoint_chunk_refines_spec (batch_count chunk_start : Std.Usize) :
-    (∃ c, endpoint_chunk_count batch_count = ok c ∧
-      c.val = PencilSpec.Algorithm.Array.Preflight.chunkCount
-        PencilSpec.Algorithm.Fft.SpectrumValidation.endpointBatchChunk batch_count.val) ∧
-    (if chunk_start.val ≤ batch_count.val then
-      ∃ len, endpoint_chunk_len batch_count chunk_start = ok (.Ok len) ∧
-        len.val = min (batch_count.val - chunk_start.val) 1024
-    else endpoint_chunk_len batch_count chunk_start = ok (.Err .PreparationFailed)) := by
-  have hc : ENDPOINT_BATCH_CHUNK.val = 1024 := by simp [ENDPOINT_BATCH_CHUNK]
-  constructor
-  · obtain ⟨z, hz, hzv⟩ := wp_spec_to_exists
-      (core.num.Usize.div_ceil.spec batch_count ENDPOINT_BATCH_CHUNK (by omega))
-    refine ⟨z, hz, ?_⟩
-    rw [hzv, Nat.ceilDiv_eq_add_pred_div, hc]
-    rfl
-  · unfold endpoint_chunk_len
-    by_cases hle : chunk_start.val ≤ batch_count.val
-    · have hng : ¬ chunk_start > batch_count := by rw [gt_iff_lt, UScalar.lt_equiv]; omega
-      obtain ⟨z, hz, hzv, -⟩ := wp_spec_to_exists (UScalar.sub_spec (x := batch_count)
-        (y := chunk_start) hle)
-      simp only [hle, ↓reduceIte, hng, hz, lift, bind_ok]
-      refine ⟨_, rfl, ?_⟩
-      simp [hzv, hc]
-    · have hg : chunk_start > batch_count := by rw [gt_iff_lt, UScalar.lt_equiv]; omega
-      simp only [hle, ↓reduceIte, hg]
-
-/-- The caller's `chunk_index * ENDPOINT_BATCH_CHUNK` and `chunk_start + chunk_len` never
-overflow, even at `batch_count = usize::MAX`, and each chunk is `chunkBatches`. -/
-theorem endpoint_chunk_caller_safe (B : ℕ) (hB : B ≤ Usize.max) (c : ℕ)
-    (hc : c < PencilSpec.Algorithm.Array.Preflight.chunkCount
-      PencilSpec.Algorithm.Fft.SpectrumValidation.endpointBatchChunk B) :
-    c * 1024 ≤ Usize.max ∧ c * 1024 ≤ B ∧ c * 1024 + min (B - c * 1024) 1024 ≤ B ∧
-      (PencilSpec.Algorithm.Fft.SpectrumValidation.chunkBatches B c).length =
-        min (B - c * 1024) 1024 := by
-  simp only [PencilSpec.Algorithm.Array.Preflight.chunkCount,
-    PencilSpec.Algorithm.Fft.SpectrumValidation.endpointBatchChunk,
-    PencilSpec.Algorithm.Fft.SpectrumValidation.chunkBatches, List.length_range', and_true] at hc ⊢
-  omega
-
-private lemma parse_alg_error_iff (v l a g s r : ℕ) (hl : l ≤ Usize.max) (hr : r ≤ Usize.max)
-    (hmax : 2 ≤ Usize.max) :
-    PencilSpec.Algorithm.Fft.SpectrumValidation.parseBoundaryEndpointLayout v l a g s r = .error () ↔
-      0 < v ∧ (l = 0 ∨ a = 0 ∨ s = 0 ∨ r = 0 ∨ v % l ≠ 0 ∨ Usize.max < g + a ∨
-        Usize.max < a * s ∨ r / 2 + 1 < g + a ∨ l % (a * s) ≠ 0) := by
-  have hm : Usize.max < a * s → l % (a * s) = l := fun h => Nat.mod_eq_of_lt (by omega)
-  unfold PencilSpec.Algorithm.Fft.SpectrumValidation.parseBoundaryEndpointLayout
-  split_ifs <;> simp <;> omega
-
-/-- The kernel layout of a parsed algorithm layout. -/
-def LayoutMatches (k : BoundaryEndpointLayoutKernel)
-    (l : PencilSpec.Algorithm.Fft.SpectrumValidation.Layout) : Prop :=
-  k.complex_len.val = l.complexLen ∧ k.axis_end.val = l.axisEnd ∧
-    k.line_block.val = l.lineBlock ∧ k.outer_count.val = l.outerCount ∧
-    k.batch_count.val = l.batchCount ∧ k.plane_count.val = l.planeCount
-
-theorem parse_boundary_endpoint_layout_refines_spec (values_len local_len local_axis_len
-    global_axis_start stride real_len : Std.Usize) :
-    ∃ r, parse_boundary_endpoint_layout values_len local_len local_axis_len global_axis_start
-        stride real_len = ok r ∧
-      match PencilSpec.Algorithm.Fft.SpectrumValidation.parseBoundaryEndpointLayout values_len.val
-          local_len.val local_axis_len.val global_axis_start.val stride.val real_len.val with
-      | .ok none => r = .Ok none
-      | .ok (some l) => ∃ k, r = .Ok (some k) ∧ LayoutMatches k l
-      | .error () => r = .Err .PreparationFailed := by
-  have hrb : real_len.val ≤ Usize.max := usize_val_le_max real_len
-  have hlb : local_len.val ≤ Usize.max := usize_val_le_max local_len
-  apply wp_spec_to_exists
-  unfold parse_boundary_endpoint_layout
-  simp only [usize_eq_zero_iff, PencilSpec.Algorithm.Fft.SpectrumValidation.parseBoundaryEndpointLayout]
-  by_cases hv : values_len.val = 0
-  · simp [hv]
-  by_cases hl0 : local_len.val = 0; · simp [hv, hl0]
-  by_cases ha0 : local_axis_len.val = 0; · simp [hv, hl0, ha0]
-  by_cases hs0 : stride.val = 0; · simp [hv, hl0, ha0, hs0]
-  by_cases hr0 : real_len.val = 0; · simp [hv, hl0, ha0, hs0, hr0]
-  simp only [hv, hl0, ha0, hs0, hr0, ↓reduceIte, core.num.Usize.is_multiple_of,
-    UScalar.is_multiple_of, bind_ok, false_or]
-  by_cases hvm : values_len.val % local_len.val = 0
-  swap
-  · simp [hvm]
-  obtain ⟨cl, hcl, hclv⟩ := half_spectrum_len_refines_spec real_len
-  have hcl' : cl.val = real_len.val / 2 + 1 := hclv
-  simp only [hvm, beq_self_eq_true, ↓reduceIte, hcl, bind_ok, ne_eq, not_true_eq_false]
-  wp_checked_add' hadd | axis_end hae' _hle
-  · wp_ok (by simp [show real_len.val / 2 + 1 < global_axis_start.val + local_axis_len.val by omega])
-  · wp_checked_mul' hmul | line_block hlb2 _hle2
-    · wp_ok (by simp [show local_len.val % (local_axis_len.val * stride.val) ≠ 0 by
-        rw [Nat.mod_eq_of_lt (by omega)]; exact hl0])
-    · by_cases hgt : real_len.val / 2 + 1 < global_axis_start.val + local_axis_len.val
-      · simp [show axis_end > cl by rw [gt_iff_lt, UScalar.lt_equiv]; omega, hgt]
-      have hlb0 : line_block.val ≠ 0 := by rw [hlb2]; exact Nat.mul_ne_zero ha0 hs0
-      simp only [show ¬ axis_end > cl by rw [gt_iff_lt, UScalar.lt_equiv]; omega, hlb0,
-        ↓reduceIte, hgt, false_or]
-      by_cases hlm : local_len.val % (local_axis_len.val * stride.val) = 0
-      swap
-      · simp [hlb2, hlm]
-      obtain ⟨q, hq, hqv⟩ := UScalar.div_spec local_len hlb0
-      obtain ⟨q2, hq2, hq2v⟩ := UScalar.div_spec values_len hl0
-      simp only [hlb2, hlm, beq_self_eq_true, ↓reduceIte, hq, hq2, bind_ok]
-      by_cases h2 : real_len.val % 2 = 0 <;>
-        simp [h2, LayoutMatches, PencilSpec.Algorithm.Fft.SpectrumValidation.layoutOf,
-          PencilSpec.Algorithm.Fft.SpectrumValidation.planeCount, hcl', hae', hlb2, hqv, hq2v]
-
-private lemma parse_layout_alg_iff (v l a g s r : Std.Usize) :
-    (parse_boundary_endpoint_layout v l a g s r = ok (.Err .PreparationFailed) ↔
-      PencilSpec.Algorithm.Fft.SpectrumValidation.parseBoundaryEndpointLayout
-        v.val l.val a.val g.val s.val r.val = .error ()) ∧
-    ∀ k, parse_boundary_endpoint_layout v l a g s r = ok (.Ok (some k)) →
-      ∃ lo, PencilSpec.Algorithm.Fft.SpectrumValidation.parseBoundaryEndpointLayout
-        v.val l.val a.val g.val s.val r.val = .ok (some lo) ∧ LayoutMatches k lo := by
-  obtain ⟨res, hr, hm⟩ := parse_boundary_endpoint_layout_refines_spec v l a g s r
-  rw [hr]
-  rcases halg : PencilSpec.Algorithm.Fft.SpectrumValidation.parseBoundaryEndpointLayout
-      v.val l.val a.val g.val s.val r.val with _ | _ | lo <;>
-    rw [halg] at hm
-  · exact ⟨by simp [hm], fun k hk => by simp [hm] at hk⟩
-  · exact ⟨by simp [hm], fun k hk => by simp [hm] at hk⟩
-  · obtain ⟨k', hk', hmatch⟩ := hm
-    exact ⟨by simp [hk'], fun k hk => ⟨lo, rfl, by
-      have heq := Result.ok_injective hk
-      rw [hk'] at heq; cases heq; exact hmatch⟩⟩
-
-/-- Error completeness: `values_len = 0` wins, then every failing check, `real_len = 0`
-and both checked overflows included. -/
-theorem parse_boundary_endpoint_layout_err_iff (values_len local_len local_axis_len
-    global_axis_start stride real_len : Std.Usize) :
-    parse_boundary_endpoint_layout values_len local_len local_axis_len global_axis_start
-        stride real_len = ok (.Err .PreparationFailed) ↔
-      0 < values_len.val ∧ (local_len.val = 0 ∨ local_axis_len.val = 0 ∨ stride.val = 0 ∨
-        real_len.val = 0 ∨ values_len.val % local_len.val ≠ 0 ∨
-        Usize.max < global_axis_start.val + local_axis_len.val ∨
-        Usize.max < local_axis_len.val * stride.val ∨
-        real_len.val / 2 + 1 < global_axis_start.val + local_axis_len.val ∨
-        local_len.val % (local_axis_len.val * stride.val) ≠ 0) := by
-  have := usize_max_ge
-  exact (parse_layout_alg_iff _ _ _ _ _ _).1.trans
-    (parse_alg_error_iff _ _ _ _ _ _ (usize_val_le_max _) (usize_val_le_max _) (by omega))
-
-theorem parse_boundary_endpoint_layout_empty (local_len local_axis_len global_axis_start
-    stride real_len : Std.Usize) :
-    parse_boundary_endpoint_layout 0#usize local_len local_axis_len global_axis_start stride
-      real_len = ok (.Ok none) := by
-  unfold parse_boundary_endpoint_layout; simp
-
-theorem parse_boundary_endpoint_layout_sound (values_len local_len local_axis_len
-    global_axis_start stride real_len : Std.Usize) (k : BoundaryEndpointLayoutKernel)
-    (h : parse_boundary_endpoint_layout values_len local_len local_axis_len global_axis_start
-      stride real_len = ok (.Ok (some k))) :
-    0 < real_len.val ∧
-      k.complex_len.val = PencilSpec.Spec.Fft.FftApi.halfSpectrumLen real_len.val ∧
-      k.plane_count.val = (if 2 ∣ real_len.val then 2 else 1) ∧
-      LayoutMatches k (PencilSpec.Algorithm.Fft.SpectrumValidation.layoutOf values_len.val
-        local_len.val local_axis_len.val global_axis_start.val stride.val real_len.val) := by
-  obtain ⟨lo, halg, hmatch⟩ := (parse_layout_alg_iff _ _ _ _ _ _).2 k h
-  obtain ⟨-, -, -, -, hr0, -, -, -, rfl⟩ :=
-    PencilSpec.Algorithm.Fft.SpectrumValidation.parse_eq_some halg
-  refine ⟨hr0, hmatch.1, ?_, hmatch⟩
-  rw [hmatch.2.2.2.2.2]
-  simp [PencilSpec.Algorithm.Fft.SpectrumValidation.layoutOf,
-    PencilSpec.Algorithm.Fft.SpectrumValidation.planeCount, Nat.dvd_iff_mod_eq_zero]
 
 /-! ## R2R kind indices and DHT axes -/
 

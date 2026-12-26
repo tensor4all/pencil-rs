@@ -25,9 +25,10 @@
 //!
 //! Structural preflight validates the engine and all inputs (including every collection member)
 //! before the first write, preserving arrays and workspace on rejection;
-//! out-of-place calls always preserve `src`. Complex-to-real runs check DC and
-//! even-length Nyquist planes before writing real output (`InvalidSpectrum`
-//! preserves `dst` while workspace may change). Other execution errors leave
+//! out-of-place calls always preserve `src`. Complex-to-real runs accept any
+//! spectrum and ignore the imaginary part of DC and, for even lengths, Nyquist,
+//! matching local `tenferro-fft` (the final bin of an odd length keeps its
+//! imaginary part; non-finite values propagate). Other execution errors leave
 //! `dst` unspecified, poison in-place carriers, and do not roll back earlier
 //! collection members; member panics abort the communicator.
 //!

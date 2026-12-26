@@ -124,7 +124,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
             intermediate,
             transpose: self.core.transpose_workspace(T::zero())?,
             staging: None,
-            spectrum: None,
+            real: false,
         })
     }
 

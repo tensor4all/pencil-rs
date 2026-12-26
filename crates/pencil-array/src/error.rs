@@ -344,6 +344,11 @@ pub enum PencilError {
     #[error("pencil shape or range calculation overflowed usize")]
     SizeOverflow,
 
+    /// At least one rank's expected local ranges differed from its pencil's
+    /// [`crate::Pencil::local_ranges`].
+    #[error("expected local ranges differ from the pencil's local ranges on at least one rank")]
+    LocalRangesMismatch,
+
     /// Topology validation or lookup failed.
     #[error(transparent)]
     Topology(#[from] TopologyError),

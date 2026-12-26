@@ -84,8 +84,8 @@ pub struct MpiFftRunOptions {
     ///
     /// Accepted only for out-of-place runs on `PointToPoint` plans; local
     /// transitions, trailing transitions without an FFT, and the C2R boundary
-    /// (gated by the collective spectrum check) stay sequential. Adds one
-    /// status all-reduce per callback exchange after sends drain.
+    /// (which agrees the run before writing real output) stay sequential. Adds
+    /// one status all-reduce per callback exchange after sends drain.
     pub overlap: bool,
 }
 
@@ -164,11 +164,6 @@ pub enum MpiFftError {
     /// or a real-to-real axis has an invalid or unrepresentable logical length.
     #[error("invalid transform shape or logical transform length")]
     InvalidShape,
-
-    /// A C2R DC bin (or even-length Nyquist bin) after transverse inverse stages
-    /// is non-finite or outside real tolerance; agreed on all ranks before writing `dst`.
-    #[error("the complex-to-real input has a non-finite or non-real DC or Nyquist bin")]
-    InvalidSpectrum,
 
     /// The in-place carrier is poisoned, or holds the other endpoint layout.
     #[error("distributed in-place carrier is poisoned or has the wrong layout")]
@@ -440,11 +435,6 @@ struct RealBoundary<const N: usize, const M: usize> {
     /// `[leading, n, trailing]` on `pencil`. It equals the boundary stage's
     /// complex fold except for the line length.
     fold: Fold,
-    /// The real length of the real axis.
-    n: usize,
-    /// The relative and absolute `InvalidSpectrum` tolerances.
-    relative: f64,
-    absolute: f64,
     /// The real transpose buffers of an R2C initial transition that moves the
     /// real data, and zero otherwise.
     transpose_send_len: usize,
@@ -582,8 +572,9 @@ pub struct MpiFftWorkspace<T, const N: usize, const M: usize, R = T> {
     /// Present exactly when an R2C plan moves its real data before the
     /// boundary stage.
     staging: Option<RealStaging<R, N, M>>,
-    /// The `InvalidSpectrum` statistics buffers of a real plan.
-    spectrum: Option<spectrum::EndpointStatistics>,
+    /// Whether this workspace belongs to a real plan; same-type workspaces are
+    /// rejected by real-plan preflight.
+    real: bool,
 }
 
 /// The real layouts and transpose buffers of an R2C initial transition.
@@ -1327,16 +1318,13 @@ fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
         let stages = prepare_stages(&parts, &extra)?;
         let real = match &request {
             Request::Fft {
-                mask,
-                norm,
                 boundary: Some(boundary),
-            } => Some(real::prepare_boundary::<R, N, M>(
+                ..
+            } => Some(real::prepare_boundary::<N, M>(
                 &parts,
-                *mask,
                 *boundary,
                 &stages,
                 extra.element_count(),
-                *norm,
             )?),
             _ => None,
         };
@@ -1742,7 +1730,7 @@ impl<const N: usize> StageOutcome<N> {
     /// Agrees the run's outcome with the peers and returns the local error.
     ///
     /// The timing collection survives, so the checks that agree the run before
-    /// it continues, like the complex-to-real spectrum check, do not drop it.
+    /// it continues, like the complex-to-real boundary agreement, do not drop it.
     fn agree(
         &mut self,
         communicator: &mpi::topology::CartesianCommunicator,
@@ -1965,7 +1953,6 @@ pub(super) mod collections;
 mod r2r_stage;
 mod real;
 mod same_type;
-mod spectrum;
 
 #[cfg(test)]
 #[path = "unified/tests.rs"]

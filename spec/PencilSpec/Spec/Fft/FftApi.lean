@@ -189,34 +189,4 @@ noncomputable def R2rNorm.scale (norm : R2rNorm) (L : ℕ) : ℝ :=
 theorem dct1_rejects_len_one : ¬ R2rKind.ValidLen .dctI 1 := by
   simp [R2rKind.ValidLen]
 
-/-! ## C2R endpoint constraints and spectrum acceptance -/
-
-/-- Constrained frequency bins on a length-`n` C2R real axis: DC (`k = 0`) is always constrained
-(for `n > 0`); Nyquist (`k = n / 2`) is constrained iff `n` is even and positive. -/
-def IsConstrainedEndpoint (n k : ℕ) : Prop :=
-  (0 < n ∧ k = 0) ∨ (0 < n ∧ 2 ∣ n ∧ k = n / 2)
-
-theorem odd_gt_one_only_dc (n k : ℕ) (hodd : ¬ 2 ∣ n) :
-    IsConstrainedEndpoint n k ↔ 0 < n ∧ k = 0 := by
-  unfold IsConstrainedEndpoint
-  constructor
-  · rintro (h | ⟨_, heven, _⟩)
-    · exact h
-    · exact absurd heven hodd
-  · exact Or.inl
-
-/-- Tolerance-bounded acceptance for one constrained endpoint plane (modeling `spectrum.rs`'s
-`absolute_ok || relative_ok`, separated from exact Hermitian symmetry). -/
-def SpectrumPlaneAccepted (absTol relTol maxIm normRe normIm : ℝ) : Prop :=
-  0 ≤ absTol ∧ 0 ≤ relTol ∧ 0 ≤ maxIm ∧ 0 ≤ normRe ∧ 0 ≤ normIm ∧
-    (maxIm ≤ absTol ∨ normIm ≤ relTol * normRe)
-
-/-- Any exact Hermitian endpoint plane (`maxIm = 0`, `normIm = 0`, as guaranteed for real inputs
-by `Spec.Fft.R2cNd.dft_real_dc_im_zero` and `Spec.Fft.R2cNd.dft_real_nyquist_im_zero`) is accepted for
-every nonnegative tolerance pair. -/
-theorem exactHermitian_accepted (absTol relTol normRe : ℝ)
-    (habs : 0 ≤ absTol) (hrel : 0 ≤ relTol) (hre : 0 ≤ normRe) :
-    SpectrumPlaneAccepted absTol relTol 0 normRe 0 :=
-  ⟨habs, hrel, le_refl 0, hre, le_refl 0, Or.inl habs⟩
-
 end PencilSpec.Spec.Fft.FftApi

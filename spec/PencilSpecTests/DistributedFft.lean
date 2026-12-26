@@ -518,38 +518,12 @@ theorem pre_resource_preparation_failed :
 
 theorem misplaced_real_axis :
     let p := { fftPlan with transform := .r2c 0 .backward }
-    ∀ planes x y ws next, ¬ SingleRun p oop 0 0 planes .success x y ws next := by
-  intro p planes x y ws next h
+    ∀ x y ws next, ¬ SingleRun p oop .success x y ws next := by
+  intro p x y ws next h
   obtain ⟨listed, shape, _, resolved, _, axes, _, eq, last, _⟩ := h.1.2
   rw [resolved] at eq
   cases Option.some.inj eq
   exact Fin.zero_ne_one last
-
-theorem invalid_spectrum :
-    RunContract oop (.complexToReal false) 10 .invalidSpectrum initialMember initialMember
-      workspace scratch ∧
-    ¬ RunContract oop (.complexToReal false) 10 .invalidSpectrum initialMember doneMember
-      workspace scratch ∧
-    ¬ RunContract oop (.complexToReal false) 10 .success initialMember doneMember workspace scratch := by
-  simp [RunContract, resourceError, overlapUnsupported, OwnershipContract, oop, initialMember, doneMember, workspace, scratch]
-
-private def zeroPlane : Plane := ⟨true, 0, 0, 0⟩
-private def badPlane : Plane := ⟨true, 1, 0, 1⟩
-
-theorem endpoint_planes :
-    SpectrumAccepted 1 2 0 0 (fun _ _ => zeroPlane) ∧
-    ¬ SpectrumAccepted 1 2 0 0 (fun b _ => if b = 1 then badPlane else zeroPlane) ∧
-    ¬ SpectrumAccepted 4 1 0 0 (fun _ k => if k = 2 then badPlane else zeroPlane) ∧
-    SpectrumAccepted 5 1 0 0 (fun _ k => if k = 2 then badPlane else zeroPlane) ∧
-    ¬ SpectrumAccepted 1 1 0 0 (fun _ _ => { zeroPlane with finite := false }) := by
-  have good : SpectrumPlaneAccepted 0 0 0 0 0 := exactHermitian_accepted 0 0 0 le_rfl le_rfl le_rfl
-  have bad : ¬ SpectrumPlaneAccepted 0 0 1 0 1 := by norm_num [SpectrumPlaneAccepted]
-  refine ⟨fun _ _ _ => ⟨rfl, good⟩, fun h => bad (h 1 0 (.inl ⟨by decide, rfl⟩)).2,
-    fun h => bad (h 0 2 (.inr ⟨by decide, by decide, rfl⟩)).2, ?_, ?_⟩
-  · intro b k hk
-    obtain ⟨_, rfl⟩ := (odd_gt_one_only_dc 5 k (by decide)).mp hk
-    exact ⟨rfl, good⟩
-  · intro h; exact Bool.noConfusion (h 0 0 (.inl ⟨by decide, rfl⟩)).1
 
 private def headers (src dst : ℕ) : Fin 2 → Header := fun _ => ⟨.collection, 7, 1, src, dst⟩
 
@@ -566,42 +540,6 @@ theorem count_rejection :
   refine ⟨.entryFailure err, ?_⟩
   intro step
   cases step with | begin ok => exact absurd ok.1 (by rw [err]; simp)
-
-theorem single_spectrum :
-    let p : Plan 2 := ⟨fun _ => 1, [0], by decide, by decide, .c2r 0 .backward, []⟩
-    let data : Member (Fin p.extra.prod → Field 2) :=
-      ⟨fun _ _ => Complex.I, fun _ _ => 0, 3, .active .forward⟩
-    SingleRun p oop 0 0 (fun _ _ => badPlane) .invalidSpectrum data data workspace scratch ∧
-    ¬ SingleRun p oop 0 0 (fun _ _ => badPlane) .success data data workspace scratch := by
-  intro p data
-  have rejected : ¬ SpectrumAccepted 1 p.extra.prod 0 0 (fun _ _ => badPlane) := by
-    intro h
-    have := (h ⟨0, by decide⟩ 0 (.inl ⟨by decide, rfl⟩)).2
-    norm_num [SpectrumPlaneAccepted, badPlane] at this
-  constructor
-  · have valid : ValidTransform p := by
-      refine ⟨fun _ => Nat.zero_lt_succ _, [0], some [1], [], rfl, [0], [1],
-        by decide, rfl, rfl, rfl, rfl, ?_, ?_⟩
-      · intro i hi
-        have eq : i = 0 := by change i < 1 at hi; omega
-        subst i; exact ⟨Nat.zero_lt_succ _, rfl⟩
-      · intro a; fin_cases a <;> rfl
-    refine ⟨valid, .complexToReal false, ⟨?_, false, rfl, iff_of_false (by decide) rejected⟩, ?_⟩
-    · intro b k hk _
-      obtain ⟨_, rfl⟩ := (odd_gt_one_only_dc 1 k (by decide)).mp hk
-      refine ⟨{fun _ => 0}, ?_, ?_⟩
-      · intro g
-        simp only [Finset.mem_singleton]
-        constructor
-        · rintro rfl; exact ⟨rfl, fun _ => Nat.zero_lt_succ _⟩
-        · intro h; funext i; exact Nat.eq_zero_of_le_zero (Nat.le_of_lt_succ (h.2 i))
-      · simp [boundaryValues, p, data, oop, badPlane, FftNorm.backwardScale, transverseInverse,
-          PencilSpec.Spec.Fft.R2cNd.applyAxisList]
-    · simp [RunContract, resourceError, overlapUnsupported, OwnershipContract, oop, workspace, scratch]
-  · rintro ⟨_, kind, ⟨_, accepted, rfl, ha⟩, ok⟩
-    have hf : accepted = false := Bool.eq_false_iff.mpr (fun h => rejected (ha.mp h))
-    subst accepted
-    exact ok.2.2.2.2.2.2.1 rfl
 
 theorem entry_precedence :
     entryErrorAt (headers 0 1) .mismatch oop (fun _ => .cpu) (fun _ => serialEngine) 0 =
@@ -630,7 +568,6 @@ theorem collection_dc :
     let project := fun (_ : Fin 2) (field : Fin fftPlan.extra.prod → PencilSpec.Spec.Fft.DistributedFft.Field 2) =>
       field ⟨0, by decide⟩ (fun _ => 0)
     let values := fun config => CollectionValues fftPlan config (fun _ _ _ => 1) project
-      0 0 (fun _ _ _ => zeroPlane)
     values c ∧ ¬ values { c with expected := fun _ _ => 1 } := by
   intro c project values
   have valid : ValidTransform fftPlan := (legal_route (Equiv.refl _)).1.2.2.2.2.2
@@ -694,7 +631,7 @@ private theorem canRun : Prepared calls batch := by
 
 theorem member_panic : (collectionSystem calls).Reachable .aborted ∧
     ∀ t, ¬ (collectionSystem calls).next .aborted t :=
-  ⟨panic_reachable calls batch canRun 1 (by intro _ _ _ h; cases h), aborted_terminal calls⟩
+  ⟨panic_reachable calls batch canRun 1, aborted_terminal calls⟩
 
 theorem member_preflight :
     let check : Fin 2 → Fin 3 → Option PencilSpec.Spec.Fft.DistributedFft.Error :=
@@ -719,14 +656,14 @@ theorem execution_prefix :
     ¬ FailureAt calls 1 batch { afterFailure with member := fun _ _ => doneMember } failure ∧
     ¬ FailureAt calls 1 batch afterFailure (fun _ => .peerExecution 1) := by
   refine ⟨.fail canRun ⟨⟨0, .stage, rfl⟩, fun _ => ⟨?_, ?_⟩,
-    .inr fun _ => .inr ⟨rfl, .inr (.inl ⟨rfl, workspace_reuse.1⟩)⟩⟩, ?_, ?_, ?_⟩
+    .inr fun _ => .inr ⟨rfl, .inl ⟨rfl, workspace_reuse.1⟩⟩⟩, ?_, ?_, ?_⟩
   · intro j hj
     have eq : j = 0 := Fin.ext (by change j.val < 1 at hj; omega)
-    subst j; exact ⟨rfl, by intro h; cases h⟩
+    subst j; rfl
   · intro j hj
     have eq : j = 2 := Fin.ext (by change 1 < j.val at hj; change _ = 2; omega)
     subst j; rfl
-  · intro h; exact absurd (h.2.1 0 |>.1 0 (by decide)).1 (by decide)
+  · intro h; exact absurd ((h.2.1 0).1 0 (by decide)) (by decide)
   · intro h; exact absurd ((h.2.1 0).2 2 (by decide)) (by decide)
   · rintro ⟨⟨_, _, eq⟩, _⟩; cases eq
 
@@ -751,11 +688,10 @@ theorem member_before_transaction :
     ¬ FailureAt calls 1 batch { oopDone with work := fun _ => scratch } unready := by
   have head (c : PencilSpec.Spec.Fft.DistributedFftExecution.Collection 2 3 ℕ) (after : Batch 2 3 ℕ)
       (done : ∀ r, after.member r 0 = Completed c.run initialMember 10)
-      (kinds : ∀ r i, c.kinds r i = .sameType) (expected : ∀ r i, c.expected r i = 10) (r) :
-      ∀ i < (1 : Fin 3), after.member r i = Completed c.run (batch.member r i) (c.expected r i) ∧
-        c.kinds r i ≠ .complexToReal false := fun i hi => by
+      (expected : ∀ r i, c.expected r i = 10) (r) :
+      ∀ i < (1 : Fin 3), after.member r i = Completed c.run (batch.member r i) (c.expected r i) := fun i hi => by
     obtain rfl : i = 0 := Fin.ext (by change i.val < 1 at hi; omega)
-    rw [kinds, expected]; exact ⟨done r, by intro h; cases h⟩
+    rw [expected]; exact done r
   have tail (after : Batch 2 3 ℕ) (r) (same : after.member r 2 = initialMember) :
       ∀ i > (1 : Fin 3), after.member r i = batch.member r i := fun i hi => by
     obtain rfl : i = 2 := Fin.ext (by change 1 < i.val at hi; change _ = 2; omega)
@@ -775,14 +711,14 @@ theorem member_before_transaction :
         (1 : Fin 3).val (batch.member 0 1) (after.member 0 1) (batch.work 0) (after.work 0) (unready 0)) :
       ¬ FailureAt calls 1 batch after unready :=
     fun h => h.2.2.elim (fun pre => hpre (pre 0)) fun failed => by
-      rcases failed 0 with ⟨hip, -⟩ | ⟨-, ⟨e, -⟩ | ⟨e, -⟩ | ⟨e, -⟩⟩
+      rcases failed 0 with ⟨hip, -⟩ | ⟨-, ⟨e, -⟩ | ⟨e, -⟩⟩
       · exact Bool.noConfusion hip
       all_goals exact absurd e (by decide)
   exact ⟨.fail canRunIp ⟨⟨0, _, rfl⟩, fun r => ⟨head ipCalls ipDone (fun _ => rfl)
-      (fun _ _ => rfl) (fun _ _ => rfl) r, tail ipDone r rfl⟩,
+      (fun _ _ => rfl) r, tail ipDone r rfl⟩,
       .inl fun _ => ⟨_, rfl, rfl, .inr rfl, rfl⟩⟩,
     .fail canRun ⟨⟨0, _, rfl⟩, fun r => ⟨head calls oopDone (fun _ => rfl)
-      (fun _ _ => rfl) (fun _ _ => rfl) r, tail oopDone r rfl⟩,
+      (fun _ _ => rfl) r, tail oopDone r rfl⟩,
       .inl fun _ => ⟨_, rfl, rfl, .inr rfl, rfl⟩⟩,
     noIp (fun ⟨_, _, _, _, s⟩ => absurd (congrArg Prod.fst s) (by decide)) (by decide),
     noOop (fun ⟨_, _, _, _, s⟩ => absurd (congrArg Prod.fst s) (by decide)),
@@ -798,8 +734,7 @@ private def mixedErrors : Fin 2 → CollectionError := twoRank (.member 1 .stage
 
 /-- #358: `FailureAt` rejects mixing rank 0 poisoned member 1 with rank 1 pre-transaction failure. -/
 theorem mixed_member_outcome :
-    (∀ r, (∀ i < (1 : Fin 3), mixedIp.member r i = Completed ip (batch.member r i) 10 ∧
-        ipCalls.kinds r i ≠ .complexToReal false) ∧
+    (∀ r, (∀ i < (1 : Fin 3), mixedIp.member r i = Completed ip (batch.member r i) 10) ∧
       ∀ i > (1 : Fin 3), mixedIp.member r i = batch.member r i) ∧
     FailedMember ip .sameType 10 1 initialMember (mixedIp.member 0 1) workspace workspace
       (mixedErrors 0) ∧
@@ -813,7 +748,7 @@ theorem mixed_member_outcome :
       fun failed => (failed 1).elim (fun ⟨_, _, rc⟩ => absurd rc.2.2.2.2.2.2.2.1 (by decide))
         (fun ⟨op, _⟩ => Bool.noConfusion op)⟩
   · obtain rfl : i = 0 := Fin.ext (by change i.val < 1 at hi; omega)
-    fin_cases r <;> exact ⟨rfl, by intro h; cases h⟩
+    fin_cases r <;> exact rfl
   · obtain rfl : i = 2 := Fin.ext (by change 1 < i.val at hi; change _ = 2; omega)
     fin_cases r <;> rfl
 

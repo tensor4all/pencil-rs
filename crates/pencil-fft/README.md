@@ -36,7 +36,16 @@ for the checks required when updating the pins.
 Construct `MpiFftPlan<Tin, Tout, N, M>` collectively from a canonical input
 `Pencil`, exact `ExtraShape`, n-axis options (`FftnOptions` for `fftn`,
 `rfftn`, `irfftn`; `R2rnOptions` for `r2rn`; `DhtnOptions` for `dhtn`),
-`DistributedLayout`, and `Ok(&mut engine)`. Pass `&mut engine` after the run
+`DistributedLayout`, and `Ok(&mut engine)`. The canonical input layout is the
+identity permutation with the trailing `M` spatial axes decomposed and the
+topology grid's rank order (last topology axis fastest); construction rejects
+another decomposition or permutation with `FftError::InvalidInputLayout`, and
+execution rejects arrays on another pencil with `FftError::InputLayoutMismatch`
+or `FftError::OutputLayoutMismatch`. A caller with its own grid partition should
+validate it with `Pencil::check_local_ranges` before filling the canonical
+array; a mismatch, including equal-length blocks in a different rank order,
+returns `PencilError::LocalRangesMismatch` on every rank instead of a silently
+mismapped transform. Pass `&mut engine` after the run
 options on every execution. Construction agrees the header, resolved axis mask, norm,
 layout, engine descriptor, and local stage preparation under dedicated
 operation words so rank-local rejections fail on all ranks instead of hanging.
@@ -59,12 +68,12 @@ In real plans, the last listed axis is the real axis (`N - 1` when empty).
 `rfftn` requires `shape = None` and outputs `n / 2 + 1` along real extent `n`.
 `irfftn` requires `shape` with matching transverse extents and the final real
 length `n` (`MpiFftError::InvalidShape` if missing or malformed,
-`MpiFftError::Unsupported` if padded or cropped). Complex-to-real runs check
-each batch's DC plane (including `n = 1`) and even-length Nyquist plane after
-transverse inverse stages for finiteness and absolute or relative L2 imaginary
-bounds across all ranks, returning `MpiFftError::InvalidSpectrum` before
-writing real output on failure (odd `n > 1` leaves the final bin unconstrained).
-Real plans run out of place only with `MpiFftWorkspace<Complex<R>, N, M, R>`.
+`MpiFftError::Unsupported` if padded or cropped). Complex-to-real runs accept
+any spectrum and match local `tenferro-fft`: the imaginary part of DC
+(including `n = 1`) and of the even-length Nyquist bin is ignored, while the
+final bin of an odd length keeps its imaginary part and non-finite values
+propagate. Real plans run out of place only with
+`MpiFftWorkspace<Complex<R>, N, M, R>`.
 
 `r2rn` and `dhtn` preserve the element type (`f32`/`f64` real or componentwise
 complex, `shape = None`, no mixed families). `r2rn` accepts one `R2rKind` for
@@ -116,8 +125,8 @@ clock). `MpiFftRunOptions::overlap` runs eligible local stages inside preceding
 out-of-place `PointToPoint` receive callbacks before send waits (recording
 callback FFT time in `fft`, excluding it from `transpose`, and leaving
 callback-exchange `communication` phase fields zero while non-overlapped
-transitions still record them; C2R boundaries wait for the spectrum check,
-in-place or `AllToAllv` runs return `MpiFftError::Unsupported`, and an overlap
+transitions still record them; C2R boundaries stay sequential, in-place or
+`AllToAllv` runs return `MpiFftError::Unsupported`, and an overlap
 callback panic drains sends so peers return `MpiFftError::PeerPanicked` and
 retire the workspace).
 
