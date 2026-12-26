@@ -28,9 +28,6 @@ open PencilSpec.Impl.RefinementCommon
 
 /-! ## Helpers -/
 
-/-- The values of a `usize` slice. -/
-abbrev vals (s : Slice Std.Usize) : List ℕ := s.val.map (·.val)
-
 /-- The values of a `usize` array. -/
 abbrev avals {n : Std.Usize} (s : Std.Array Std.Usize n) : List ℕ := s.val.map (·.val)
 
@@ -453,10 +450,6 @@ theorem resolve_axes_into_refines_spec (rank : Std.Usize) (axes : Slice Std.Isiz
 
 /-! ## Route step -/
 
-private lemma vals_take_succ (s : Slice Std.Usize) (i : ℕ) (x : Std.Usize) (h : i < s.length)
-    (hx : x = s.val[i]) : (vals s).take (i + 1) = (vals s).take i ++ [x.val] := by
-  simpa [hx] using slice_map_take_succ s (·.val) i h
-
 private lemma count_occurrences_spec (values : Slice Std.Usize) (value : Std.Usize) :
     count_occurrences values value ⦃ c => c.val = (vals values).count value.val ⦄ := by
   have hmax := Slice.length_ineq values
@@ -467,7 +460,7 @@ private lemma count_occurrences_spec (values : Slice Std.Usize) (value : Std.Usi
       st.1.val = ((vals values).take st.2.val).count value.val)
     as ⟨c, i⟩ ⟨hi, hc⟩ if hlt | hlt
   · wp_idx values i as x hx
-    have htake := vals_take_succ values i.val x hlt hx
+    have htake := hx ▸ vals_take_succ values i.val hlt
     have hcle : ((vals values).take i.val).count value.val ≤ i.val :=
       List.count_le_length.trans (by simp)
     by_cases hxv : x = value
@@ -481,7 +474,7 @@ private lemma count_occurrences_spec (values : Slice Std.Usize) (value : Std.Usi
       wp_ok ⟨⟨by omega, by
         rw [hi1', htake, List.count_append, hc]
         simp [show x.val ≠ value.val from fun h => hxv (UScalar.eq_of_val_eq h)]⟩, by omega⟩
-  · wp_ok (by rw [hc, slice_map_take_eq_self values _ hlt])
+  · wp_ok (by rw [hc, vals_take_eq_self values hlt])
 
 private lemma length_filter_add_count (l : List ℕ) (a : ℕ) :
     (l.filter (· ≠ a)).length + l.count a = l.length := by
@@ -493,8 +486,6 @@ private lemma length_filter_add_count (l : List ℕ) (a : ℕ) :
       omega
     · simp [h] at ih ⊢
       omega
-
-private lemma vals_length (s : Slice Std.Usize) : (vals s).length = s.length := List.length_map _
 
 private lemma copy_others_spec (prev out : Slice Std.Usize) (axis : Std.Usize)
     (hlen : out.length = prev.length) (hcount : (vals prev).count axis.val = 1)
@@ -514,7 +505,7 @@ private lemma copy_others_spec (prev out : Slice Std.Usize) (axis : Std.Usize)
     have hol' : o.length = o.val.length := rfl
     wp_if_lt hlt | hlt
     · wp_idx prev i as x hx
-      have htake := vals_take_succ prev i.val x hlt hx
+      have htake := hx ▸ vals_take_succ prev i.val hlt
       have hsub : (((vals prev).take (i.val + 1)).filter (· ≠ axis.val)).length ≤
           ((vals prev).filter (· ≠ axis.val)).length :=
         ((List.take_sublist _ _).filter _).length_le
@@ -623,7 +614,7 @@ private lemma all_below_spec (values : Slice Std.Usize) (bound : Std.Usize) :
     inv (fun i => i.val ≤ values.length ∧ ∀ x ∈ (vals values).take i.val, x < bound.val)
     as i ⟨hi, hpre⟩ if hlt | hlt
   · wp_idx values i as x hx
-    have htake := vals_take_succ values i.val x hlt hx
+    have htake := hx ▸ vals_take_succ values i.val hlt
     by_cases hge : bound.val ≤ x.val
     · simp only [show x ≥ bound by simpa using hge, ↓reduceIte, WP.spec_ok,
         Bool.false_eq_true, false_iff, not_forall, not_lt]
@@ -636,7 +627,7 @@ private lemma all_below_spec (values : Slice Std.Usize) (bound : Std.Usize) :
         · exact hpre y hy
         · rw [List.mem_singleton.1 hy]; omega⟩, by omega⟩
   · simp only [WP.spec_ok, true_iff]
-    rwa [slice_map_take_eq_self values _ hlt] at hpre
+    rwa [vals_take_eq_self values hlt] at hpre
 
 private lemma all_below_cases {β : Type} (s : Slice Std.Usize) (b : Std.Usize)
     (k : Bool → Result β) (P : β → Prop)
@@ -658,7 +649,7 @@ private lemma find_slot_spec (values : Slice Std.Usize) (value : Std.Usize) :
     inv (fun i => i.val ≤ values.length ∧ value.val ∉ (vals values).take i.val)
     as i ⟨hi, hpre⟩ if hlt | hlt
   · wp_idx values i as x hx
-    have htake := vals_take_succ values i.val x hlt hx
+    have htake := hx ▸ vals_take_succ values i.val hlt
     by_cases heq : x.val = value.val
     · simp only [UScalar.eq_of_val_eq heq, ↓reduceIte, WP.spec_ok, Option.map_some]
       symm; rw [List.idxOf?, List.findIdx?_eq_some_iff_getElem]
@@ -671,7 +662,7 @@ private lemma find_slot_spec (values : Slice Std.Usize) (value : Std.Usize) :
         rw [hi1', htake, List.mem_append, List.mem_singleton]
         exact fun h => h.elim hpre fun h => heq h.symm⟩, by omega⟩
   · simp only [WP.spec_ok, Option.map_none]
-    rw [slice_map_take_eq_self values _ hlt] at hpre
+    rw [vals_take_eq_self values hlt] at hpre
     exact (List.idxOf?_eq_none_iff.2 hpre).symm
 
 private lemma first_free_axis_spec (rank : Std.Usize) (decomp : Slice Std.Usize) :
@@ -928,8 +919,8 @@ private lemma checked_product_loop_spec (values : Slice Std.Usize) (e product in
       wp_idx values i as x hx
       have hdrop : ((vals values).take e.val).drop i.val =
           x.val :: ((vals values).take e.val).drop (i.val + 1) := by
-        rw [List.drop_eq_getElem_cons (by simp only [List.length_take, List.length_map, Slice.length] at he ⊢; omega)]
-        simp [hx]
+        rw [List.drop_eq_getElem_cons (by rw [List.length_take, vals_length]; omega)]
+        simp [hx, vals_getElem]
       wp_checked_mul' hchk | next hnext hle
       · wp_ok (by rw [hinv, hdrop]; simp [checkedProd, not_le.2 hchk])
       · wp_step_i values i as i1 hi1
@@ -966,7 +957,7 @@ theorem fold_dims_spec (ms : Slice Std.Usize) (position extra : Std.Usize) :
       wp_step_i ms position as i1 hi1
       wp_bind (checked_product_loop_spec ms (Slice.len ms) 1#usize i1 (by simp)) => o1 ho1
       rw [show checkedProd 1 ((vals ms).drop (position.val + 1)) = o1.map (·.val) by
-        simpa [hi1, slice_map_take_eq_self ms (·.val) (le_refl _)] using ho1]
+        simpa [hi1, vals_take_eq_self ms (le_refl _)] using ho1]
       cases o1 with
       | none => simp only [Option.map_none, WP.spec_ok]
       | some trail =>
@@ -977,7 +968,7 @@ theorem fold_dims_spec (ms : Slice Std.Usize) (position extra : Std.Usize) :
           have : position.val < ms.length := by omega
           wp_idx ms position as x hx
           apply (WP.spec_ok _).2
-          exact ⟨_, rfl, by simp [hx, ht1, List.getElem?_eq_getElem (show position.val < ms.val.length by omega)]⟩
+          exact ⟨_, rfl, by simp [hx, ht1, vals, this]⟩
 
 private lemma prod_drop_ofFn : ∀ {N : ℕ} (f : Fin N → ℕ) (k : ℕ),
     ((List.ofFn f).drop k).prod = ∏ j : Fin N, if k ≤ j.val then f j else 1
@@ -1157,13 +1148,13 @@ private lemma bind_kind_indices_spec (listed : Slice Std.Usize) (single : Bool)
           v.val = if single then 0 else i.val := by cases single <;> simp
     rw [hvok, bind_ok]
     wp_idx listed i as x hx
-    have hxv : x.val = (vals listed)[i.val]'(by simpa using hlt) := by simp [hx]
+    have hxv : x.val = (vals listed)[i.val]'(by simpa using hlt) := by simp [hx, vals_getElem]
     have hxo : x.val < out.length := hin _ (by rw [hxv]; exact List.getElem_mem _)
     have : x.val < s.length := hl ▸ hxo
     wp_upd s x _ as s1 hs1
     wp_step_i listed i as i1 hi1'
     wp_ok
-    have htake := vals_take_succ listed i.val x hlt hx
+    have htake := hx ▸ vals_take_succ listed i.val hlt
     have hkv : kvals s1 = (kvals s).set x.val (some (if single then 0 else i.val)) := by
       rw [hs1, kvals, Slice.set_val_eq, List.map_set, Option.map_some, hvv]
     refine ⟨⟨by omega, by simp [hs1, hl], fun hnd j hj hji1 => ?_, fun a ha => ?_⟩, by omega⟩
@@ -1178,7 +1169,7 @@ private lemma bind_kind_indices_spec (listed : Slice Std.Usize) (single : Bool)
       rw [hkv, List.getElem?_set, ite_eq_right (Ne.symm hax)]
       exact hrest a (fun h => ha (List.mem_append_left _ h))
   · wp_ok ⟨hl, fun hnd j hj => hset hnd j hj (by omega), fun a ha =>
-      hrest a (by rwa [slice_map_take_eq_self listed _ hlt])⟩
+      hrest a (by rwa [vals_take_eq_self listed hlt])⟩
   · exact ⟨by simp, rfl, fun _ j _ hj => absurd hj (by simp), fun a _ => rfl⟩
 
 private lemma set_listed_flags_spec (listed : Slice Std.Usize) (out : Slice Bool)
@@ -1191,7 +1182,7 @@ private lemma set_listed_flags_spec (listed : Slice Std.Usize) (out : Slice Bool
       st.1.val = (List.range out.length).map (fun a => decide (a ∈ (vals listed).take st.2.val)))
     as ⟨s, i⟩ ⟨hi, hsl, hs⟩ if hlt | hlt
   · wp_idx listed i as x hx
-    have htake := vals_take_succ listed i.val x hlt hx
+    have htake := hx ▸ vals_take_succ listed i.val hlt
     have hxo : x.val < out.length := hin _ (List.mem_of_mem_take
       (by rw [htake]; simp : x.val ∈ (vals listed).take (i.val + 1)))
     have : x.val < s.length := hsl ▸ hxo
@@ -1203,7 +1194,7 @@ private lemma set_listed_flags_spec (listed : Slice Std.Usize) (out : Slice Bool
     simp only [List.getElem_set, List.getElem_map, List.getElem_range, List.mem_append,
       List.mem_singleton]
     by_cases hn : x.val = n <;> simp [hn, Ne.symm]
-  · wp_ok (by rw [hs, slice_map_take_eq_self listed _ hlt])
+  · wp_ok (by rw [hs, vals_take_eq_self listed hlt])
   · refine ⟨by simp, rfl, ?_⟩
     rw [hout]; apply List.ext_getElem (by simp); intro n _ _; simp
 

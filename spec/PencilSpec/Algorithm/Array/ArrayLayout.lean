@@ -2,6 +2,7 @@ import Mathlib.Algebra.BigOperators.Group.Finset.Basic
 import Mathlib.Algebra.Order.Group.Nat
 import Mathlib.Data.List.Forall2
 import Mathlib.Data.Nat.Find
+import Mathlib.Tactic.Ring
 import PencilSpec.Spec.Array.Distribution
 
 /-! Spatial layout contracts of `pencil-array`. Formalizes, independently of the Rust
@@ -123,6 +124,31 @@ theorem colMajorOffset_lt_prod (shape coords : List ℕ)
             Nat.add_lt_add_right hid _
         _ = d * (colMajorOffset ds is + 1) := by rw [Nat.add_comm, Nat.mul_succ]
         _ ≤ d * ds.prod := Nat.mul_le_mul_left d (Nat.succ_le_of_lt hrec)
+
+theorem colMajorOffset_append (s c : List ℕ) (d i : ℕ) (h : s.length = c.length) :
+    colMajorOffset (s ++ [d]) (c ++ [i]) = colMajorOffset s c + i * s.prod := by
+  induction s generalizing c with
+  | nil => cases c with | nil => simp [colMajorOffset] | cons _ _ => simp at h
+  | cons d' s ih =>
+    cases c with
+    | nil => simp at h
+    | cons i' c =>
+      simp only [List.cons_append, colMajorOffset, List.prod_cons]
+      rw [ih c (by simpa using h)]; ring
+
+theorem colMajorOffset_take_le (s c : List ℕ) (k : ℕ) :
+    colMajorOffset (s.take k) (c.take k) ≤ colMajorOffset s c := by
+  induction s generalizing c k with
+  | nil => cases c <;> cases k <;> simp [colMajorOffset]
+  | cons d s ih =>
+    cases c with
+    | nil => cases k <;> simp [colMajorOffset]
+    | cons i c =>
+      cases k with
+      | zero => simp [colMajorOffset]
+      | succ k =>
+        simp only [List.take_succ_cons, colMajorOffset]
+        exact Nat.add_le_add_left (Nat.mul_le_mul_left d (ih c k)) i
 
 theorem colMajorDecode_inBounds (shape : List ℕ) (flat : ℕ) (hflat : flat < shape.prod) :
     List.Forall₂ (· < ·) (colMajorDecode shape flat) shape := by

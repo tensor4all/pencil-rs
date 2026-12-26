@@ -49,9 +49,6 @@ open PencilSpec.Impl.TransposeKernel
 
 /-! ## Slice contents as lists of naturals -/
 
-/-- The natural-number contents of a `usize` slice. -/
-def vals (s : Slice Std.Usize) : List ℕ := s.val.map (·.val)
-
 /-- The `start` fields of an `AxisRange` slice. -/
 def starts (s : Slice AxisRange) : List ℕ := s.val.map (·.start.val)
 
@@ -87,18 +84,6 @@ def permVals {N : ℕ} (perm : Equiv.Perm (Fin N)) : List ℕ := List.ofFn (fun 
 
 /-! ## Axes: `validate_axes`, `invert_permutation`, `validate_decomposition_rank`,
 `complete_axes`, `single_changed_axis` -/
-
-@[simp] private lemma vals_length (s : Slice Std.Usize) : (vals s).length = s.length := by
-  simp [vals]
-
-private lemma vals_get (s : Slice Std.Usize) (i : ℕ) (hi : i < s.length) :
-    (vals s)[i]! = (s.val[i]'hi).val := slice_map_get! s (·.val) i hi
-
-private lemma vals_drop (s : Slice Std.Usize) (j : ℕ) (hj : j < s.length) :
-    (vals s).drop j = (s.val[j]'hj).val :: (vals s).drop (j + 1) := slice_map_drop s (·.val) j hj
-
-private lemma vals_set (o : Slice Std.Usize) (j x : Std.Usize) :
-    vals (o.set j x) = (vals o).set j.val x.val := slice_map_set o (·.val) j x
 
 private lemma starts_length (s : Slice AxisRange) : (starts s).length = s.length := by
   simp [starts, Slice.length]
@@ -1305,10 +1290,6 @@ private lemma pc_set_get (l : List ℕ) (k i x : ℕ) (hk : k < l.length) :
 
 /-! ### `build_region_walk` loops -/
 
-private lemma pc_vals_get' (s : Slice Std.Usize) (i : ℕ) (h : i < (vals s).length) :
-    (vals s)[i] = (s.val[i]'(by simpa [vals] using h)).val := by
-  simp [vals]
-
 private lemma pc_slice_len0 (a b : Slice Std.Usize) (ha : a.length = 0) (hb : b.length = 0) :
     a = b :=
   Slice.ext a b (by rw [List.eq_nil_of_length_eq_zero ha, List.eq_nil_of_length_eq_zero hb])
@@ -1477,7 +1458,7 @@ private lemma pc_wws_exact {N : ℕ} (shape perm s : Slice Std.Usize) (P : Equiv
         wp_bind (lift_spec _) as c rfl
         have htake : ((vals shape).take (pos.val + 1)).prod =
             run.val * (shape.val[pos.val]).val := by
-          rw [List.prod_take_succ _ _ (by rw [vals_length]; exact hps), hrun hlt, pc_vals_get']
+          rw [List.prod_take_succ _ _ (by rw [vals_length]; exact hps), hrun hlt, vals_getElem]
         have hck := Usize.checked_mul_bv_spec run shape.val[pos.val]
         cases h : Usize.checked_mul run shape.val[pos.val] with
         | none =>
@@ -2479,13 +2460,13 @@ private lemma pd_po_spec (E P G : Slice Std.Usize) (hP : P.length = E.length)
             ((pd_pv (vals G) (vals P)).take (j.val + 1)) =
             o.val + (G.val[(P.val[j.val]).val]).val * s.val := by
           rw [list_take_succ _ _ (by simpa using hltE), list_take_succ _ _ (by omega),
-            cmo_append _ _ _ _
+            colMajorOffset_append _ _ _ _
               (by rw [List.length_take, List.length_take, vals_length, hVl, hP]),
             ho, hVj, hs hlt']
         have hprod : ((vals E).take (j.val + 1)).prod =
             ((vals E).take j.val).prod * (E.val[j.val]).val := by
           rw [list_take_succ _ _ (by simpa using hltE), List.prod_append, List.prod_singleton, hEj]
-        have := cmo_take_le (vals E) (pd_pv (vals G) (vals P)) (j.val + 1)
+        have := colMajorOffset_take_le (vals E) (pd_pv (vals G) (vals P)) (j.val + 1)
         have := prod_take_le_of_no_zero (vals E) hnz (j.val + 1)
         exact ⟨hlt2, hstep, by omega, hprod, by omega⟩
       simp only [hlt, ↓reduceIte]
@@ -2732,7 +2713,7 @@ theorem local_transpose_offsets_refines_spec {N : ℕ} (linear local_len : Std.U
     finColDecode_lt N Ls.ext hext _ (Nat.mod_lt _ hpos)
   have hdec : colMajorDecode (vals logical_shape) (linear.val % local_len.val) =
       List.ofFn (decodeCoord Ls (linear.val % Ls.localLen)) := by
-    rw [hshape, hlen, decode_ofFn]; rfl
+    rw [hshape, hlen, ← ofFn_finColDecode]; rfl
   have hVS : pd_pv (List.ofFn (decodeCoord Ls (linear.val % Ls.localLen))) (vals source_perm) =
       List.ofFn (fun p => decodeCoord Ls (linear.val % Ls.localLen) (Ls.perm p)) := by
     rw [hsp, pd_pv_ofFn]
@@ -2746,11 +2727,11 @@ theorem local_transpose_offsets_refines_spec {N : ℕ} (linear local_len : Std.U
   have hcS : colMajorOffset (vals source_shape_memory)
       (List.ofFn fun p => decodeCoord Ls (linear.val % Ls.localLen) (Ls.perm p)) =
       Ls.off (fun a => Ls.lo a + decodeCoord Ls (linear.val % Ls.localLen) a) := by
-    rw [hsm, cmo_ofFn, pd_off]
+    rw [hsm, ← finColOff_eq_colMajorOffset, pd_off]
   have hcD : colMajorOffset (vals dest_shape_memory)
       (List.ofFn fun p => decodeCoord Ls (linear.val % Ls.localLen) (Ld.perm p)) =
       Ld.off (fun a => Ld.lo a + decodeCoord Ls (linear.val % Ls.localLen) a) := by
-    rw [hdm, cmo_ofFn, pd_off]
+    rw [hdm, ← finColOff_eq_colMajorOffset, pd_off]
   have hpS : (vals source_shape_memory).prod = Ls.localLen := by
     rw [hsm, List.prod_ofFn, ← Layout.localLen_eq_memProd]
   have hpD : (vals dest_shape_memory).prod = Ls.localLen := by
@@ -2758,11 +2739,11 @@ theorem local_transpose_offsets_refines_spec {N : ℕ} (linear local_len : Std.U
   have hFS : List.Forall₂ (· < ·)
       (List.ofFn fun p => decodeCoord Ls (linear.val % Ls.localLen) (Ls.perm p))
       (vals source_shape_memory) := by
-    rw [hsm]; exact forall₂_lt_ofFn _ _ _ hbS
+    rw [hsm]; exact (forall₂_ofFn _ _).mpr hbS
   have hFD : List.Forall₂ (· < ·)
       (List.ofFn fun p => decodeCoord Ls (linear.val % Ls.localLen) (Ld.perm p))
       (vals dest_shape_memory) := by
-    rw [hdm]; exact forall₂_lt_ofFn _ _ _ hbD
+    rw [hdm]; exact (forall₂_ofFn _ _).mpr hbD
   have hltS := colMajorOffset_lt_prod _ _ hFS
   have hltD := colMajorOffset_lt_prod _ _ hFD
   rw [hcS, hpS] at hltS
@@ -4007,7 +3988,7 @@ private lemma pf_wls_exact {N : ℕ} (L : Layout N) (mem_shape perm out : Slice 
         wp_bind (Slice.index_usize_spec mem_shape pos hps) as d rfl
         have htake : ((vals mem_shape).take (pos.val + 1)).prod =
             stride.val * (mem_shape.val[pos.val]).val := by
-          rw [List.prod_take_succ _ _ (by rw [vals_length]; exact hps), hstr hlt, pc_vals_get']
+          rw [List.prod_take_succ _ _ (by rw [vals_length]; exact hps), hstr hlt, vals_getElem]
         have hfit := Nat.le_trans (pf_take_prod_le_localLen L hpos mem_shape hshape pos.val hnx') hmax
         wp_checked_mul hck | next hnext
         · omega

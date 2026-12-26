@@ -34,7 +34,7 @@ namespace PencilSpec.Impl.Array.ArrayControlKernelRefinement
 
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Impl.ArrayControlKernel
-open PencilSpec.Impl.Array.LayoutKernelRefinement (vals vals_length vals_get checked_product_refines_spec)
+open PencilSpec.Impl.Array.LayoutKernelRefinement (checked_product_refines_spec)
 open PencilSpec.Impl.RefinementCommon
 
 /-! ## `validate_grid_nonzero` -/

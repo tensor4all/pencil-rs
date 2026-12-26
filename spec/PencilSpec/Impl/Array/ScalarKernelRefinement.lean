@@ -41,26 +41,6 @@ open PencilSpec.Impl.RefinementCommon
 
 /-! ## WP and platform-width helpers -/
 
-private lemma usize_val_le_u128_max (x : Std.Usize) : x.val ≤ UScalar.max .U128 := by
-  have h := usize_val_le_u64_max x
-  simp only [UScalar.max, U64.max, U64.numBits, UScalarTy.U64_numBits_eq,
-    UScalarTy.U128_numBits_eq] at h ⊢
-  omega
-
-private lemma usize_val_le_i128_max (x : Std.Usize) : (x.val : ℤ) ≤ IScalar.max .I128 := by
-  have h := usize_val_le_u64_max x
-  simp only [IScalar.max, U64.max, U64.numBits, UScalarTy.U64_numBits_eq,
-    IScalarTy.I128_numBits_eq] at h ⊢
-  omega
-
-private lemma usize_mul_le_u128_max (a b : ℕ) (ha : a ≤ U64.max) (hb : b ≤ U64.max) :
-    a * b ≤ U128.max := by
-  have hmul : a * b ≤ U64.max * U64.max := Nat.mul_le_mul ha hb
-  have hbound : U64.max * U64.max ≤ U128.max := by
-    simp only [U64.max, U128.max, U64.numBits, U128.numBits]
-    norm_num
-  exact le_trans hmul hbound
-
 private lemma div_le_self_of_le (length parts pos : ℕ) (hparts : 0 < parts) (hpos : pos ≤ parts) :
     length * pos / parts ≤ length := by
   calc

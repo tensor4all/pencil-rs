@@ -28,17 +28,11 @@ namespace PencilSpec.Impl.Array.SpatialRemapKernelRefinement
 
 open Aeneas Aeneas.Std Result
 open PencilSpec.Algorithm.Array.ArrayLayout
-open PencilSpec.Algorithm.Array.SpatialRemap.Routing
+open PencilSpec.Algorithm.Array.SpatialRemap.Routing PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal
 open PencilSpec.Impl.RefinementCommon
 open PencilSpec.Impl.SpatialRemapKernel
 
 /-! ## Slice contents and reference predicates -/
-
-/-- The natural-number contents of a `usize` slice. -/
-def vals (s : Slice Std.Usize) : List ℕ := s.val.map (·.val)
-
-/-- The integer contents of an `i32` slice. -/
-def ivals (s : Slice Std.I32) : List ℤ := s.val.map (·.val)
 
 /-- The checks `decode_local_logical` runs before it writes `out`. -/
 def DecodeAccepts (idx len : ℕ) (shape : List ℕ) (outLen : ℕ) : Prop :=
@@ -92,27 +86,6 @@ def scaledPrefix (src old : List ℤ) (e k : ℕ) : List ℤ :=
   (src.take k).map (· * (e : ℤ)) ++ old.drop k
 
 /-! ## Private helpers -/
-
-@[local simp] private lemma vals_length (s : Slice Std.Usize) : (vals s).length = s.length := by
-  simp [vals]
-
-private lemma vals_get (s : Slice Std.Usize) (i : ℕ) (hi : i < s.length) :
-    (vals s)[i]! = (s.val[i]'hi).val := slice_map_get! s (·.val) i hi
-
-private lemma vals_drop (s : Slice Std.Usize) (j : ℕ) (hj : j < s.length) :
-    (vals s).drop j = (s.val[j]'hj).val :: (vals s).drop (j + 1) := slice_map_drop s (·.val) j hj
-
-private lemma vals_set (o : Slice Std.Usize) (j x : Std.Usize) :
-    vals (o.set j x) = (vals o).set j.val x.val := slice_map_set o (·.val) j x
-
-@[local simp] private lemma ivals_length (s : Slice Std.I32) : (ivals s).length = s.length := by
-  simp [ivals]
-
-private lemma ivals_get (s : Slice Std.I32) (i : ℕ) (h : i < s.length) :
-    (ivals s)[i]! = (s.val[i]'h).val := slice_map_get! s (·.val) i h
-
-private lemma ivals_set (s : Slice Std.I32) (i : Std.Usize) (y : Std.I32) :
-    ivals (s.set i y) = (ivals s).set i.val y.val := slice_map_set s (·.val) i y
 
 private lemma pa_foldl_div (shape : List ℕ) (idx : ℕ) :
     shape.foldl (· / ·) idx = idx / shape.prod := by
@@ -501,7 +474,7 @@ private lemma pb_mo_loop_spec (g lo hi perm shapeMem : Slice Std.Usize)
         have hoffS : colMajorOffset ((vals shapeMem).take (j.val + 1))
             ((memCoords (vals g) (vals lo) (vals perm)).take (j.val + 1)) =
             o.val + c.val * s.val := by
-          rw [hts, htc, cmo_append _ _ _ _ (by simp [hCl, hSl]), ho, hC, hs']
+          rw [hts, htc, colMajorOffset_append _ _ _ _ (by simp [hCl, hSl]), ho, hC, hs']
         have hbd (hF : List.Forall₂ (· < ·) (memCoords (vals g) (vals lo) (vals perm))
             (vals shapeMem)) :
             o.val + c.val * s.val < (vals shapeMem).prod ∧
@@ -639,7 +612,7 @@ theorem local_source_offset_err (g lo hi perm shapeMem : Slice Std.Usize)
     · exact Or.inr rfl
   · cases Result.ok_injective (hr.symm.trans h); exact Or.inl rfl
 
-theorem local_source_offset_refines_layout {N : ℕ} (L : PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.Layout N)
+theorem local_source_offset_refines_layout {N : ℕ} (L : Layout N)
     (gc : Fin N → ℕ) (g lo hi perm shapeMem : Slice Std.Usize)
     (hg : vals g = List.ofFn gc) (hlo : vals lo = List.ofFn L.lo) (hhi : vals hi = List.ofFn L.hi)
     (hperm : vals perm = List.ofFn (fun p => (L.perm p).val))
@@ -658,19 +631,15 @@ theorem local_source_offset_refines_layout {N : ℕ} (L : PencilSpec.Algorithm.A
     exact ⟨(hbox ⟨i, hi⟩).1, (hbox ⟨i, hi⟩).2, (L.perm ⟨i, hi⟩).isLt⟩
   have hF : List.Forall₂ (· < ·) (memCoords (vals g) (vals lo) (vals perm)) (vals shapeMem) := by
     rw [hcoords, hmem]
-    exact forall₂_lt_ofFn N _ _ fun p => by
-      have := hbox (L.perm p)
-      unfold PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.Layout.memIdx PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.Layout.memExt
-        PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.Layout.ext
-      omega
+    exact (forall₂_ofFn _ _).mpr (L.memIdx_lt_memExt hbox)
   have hP : (vals shapeMem).prod ≤ Usize.max := by
     rw [hmem, List.prod_ofFn]
-    unfold PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.Layout.memExt
+    unfold Layout.memExt
     rw [Equiv.prod_comp L.perm L.ext]; exact hprod
   obtain ⟨v, hv, hvv⟩ := local_source_offset_complete g lo hi perm shapeMem hB hF hP
-  exact ⟨v, hv, by rw [hvv, hcoords, hmem, cmo_ofFn,
-    PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.finColOff_eq_finColMajor,
-    PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.Layout.off_eq_finColMajor_mem]⟩
+  exact ⟨v, hv, by rw [hvv, hcoords, hmem, ← finColOff_eq_colMajorOffset,
+    finColOff_eq_finColMajor,
+    Layout.off_eq_finColMajor_mem]⟩
 
 private lemma pc_prefixSum_succ (c : List ℤ) (p : ℕ) :
     prefixSum c (p + 1) = prefixSum c p + c[p]! := by

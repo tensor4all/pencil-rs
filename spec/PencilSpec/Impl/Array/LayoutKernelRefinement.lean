@@ -33,26 +33,6 @@ open PencilSpec.Algorithm.Array.ArrayLayout
 open PencilSpec.Impl.LayoutKernel
 open PencilSpec.Impl.RefinementCommon
 
-/-! ## Helpers -/
-
-/-- The natural-number contents of a `usize` slice. -/
-def vals (s : Slice Std.Usize) : List ℕ := s.val.map (·.val)
-
-@[simp] lemma vals_length (s : Slice Std.Usize) : (vals s).length = s.length := by
-  simp [vals]
-
-lemma vals_get (s : Slice Std.Usize) (i : ℕ) (hi : i < (vals s).length) :
-    (vals s)[i] = (s.val[i]'(by simpa using hi)).val := by
-  simp [vals]
-
-lemma vals_drop (s : Slice Std.Usize) (j : ℕ) (hj : j < s.length) :
-    (vals s).drop j = (s.val[j]'hj).val :: (vals s).drop (j + 1) :=
-  slice_map_drop s (·.val) j hj
-
-private lemma vals_getD (s : Slice Std.Usize) (a : ℕ) (ha : a < s.length) :
-    (vals s).getD a 0 = (s.val[a]'ha).val := by
-  simp [vals, ha]
-
 /-! ## `checked_product` -/
 
 private lemma contains_zero_loop_spec (values : Slice Std.Usize) (i : Std.Usize) :
@@ -90,7 +70,7 @@ private lemma checked_product_loop_spec (values : Slice Std.Usize) (product i : 
     wp_if_lt hlt hlt' | hge
     · wp_bind (Slice.index_usize_spec values j hlt') as x rfl
       have htake : ((vals values).take (j.val + 1)).prod = q.val * (values.val[j.val]).val := by
-        rw [List.prod_take_succ _ _ (by simpa using hlt'), vals_get, hq]
+        rw [List.prod_take_succ _ _ (by simpa using hlt'), vals_getElem, hq]
       wp_checked_mul hchk | z hz
       · have := prod_take_le_of_no_zero (vals values) hnz (j.val + 1)
         wp_ok ⟨by omega, rfl⟩
@@ -164,7 +144,7 @@ def CmoStepOk (shape indices : List ℕ) (b : ℕ) : Prop :=
 
 private lemma cmo_take_succ (s : Slice Std.Usize) (a : ℕ) (ha : a < s.length) :
     (vals s).take (a + 1) = (vals s).take a ++ [(s.val[a]'ha).val] := by
-  rw [list_take_succ _ _ (by simpa using ha), vals_get]
+  rw [list_take_succ _ _ (by simpa using ha), vals_getElem]
 
 private lemma cmo_max_ge : 3 ≤ Usize.max := by simpa using usize_val_le_max 3#usize
 
@@ -219,7 +199,7 @@ private lemma cmo_loop_spec (shape indices : Slice Std.Usize)
         have hoffS : colMajorOffset ((vals shape).take (j.val + 1))
             ((vals indices).take (j.val + 1)) =
             o.val + (indices.val[j.val]).val * ((vals shape).take j.val).prod := by
-          rw [hts, hti, cmo_append _ _ _ _ (by simp [hlen]), ho]
+          rw [hts, hti, colMajorOffset_append _ _ _ _ (by simp [hlen]), ho]
         have hstep : CmoStepOk (vals shape) (vals indices) j.val ↔
             ((indices.val[j.val]).val * s.val ≤ Usize.max ∧
               o.val + (indices.val[j.val]).val * s.val ≤ Usize.max ∧
@@ -289,7 +269,7 @@ private lemma cmo_off_succ (shape indices : Slice Std.Usize)
       colMajorOffset ((vals shape).take b) ((vals indices).take b) +
         (vals indices).getD b 0 * ((vals shape).take b).prod := by
   rw [cmo_take_succ shape b hb, cmo_take_succ indices b (hlen ▸ hb),
-    cmo_append _ _ _ _ (by simp [hlen]), vals_getD indices b (hlen ▸ hb)]
+    colMajorOffset_append _ _ _ _ (by simp [hlen]), vals_getD indices b (hlen ▸ hb)]
 
 /-- (a) The rank check comes first. -/
 theorem column_major_offset_rank_mismatch (shape indices : Slice Std.Usize)
@@ -388,7 +368,7 @@ theorem column_major_offset_complete (shape indices : Slice Std.Usize)
       off.val = colMajorOffset (vals shape) (vals indices) := by
   have hall : ∀ b < shape.length, CmoStepOk (vals shape) (vals indices) b := by
     intro b hb
-    have h1 := cmo_take_le (vals shape) (vals indices) (b + 1)
+    have h1 := colMajorOffset_take_le (vals shape) (vals indices) (b + 1)
     have h2 := cmo_off_succ shape indices hlen b hb
     exact ⟨hin b hb, by omega, by omega, by simpa using hstride b⟩
   obtain ⟨off, h⟩ := (column_major_offset_ok_iff shape indices hlen).2 hall
@@ -460,10 +440,6 @@ theorem column_major_offset_prod_witness (shape indices : Slice Std.Usize)
 
 /-! ## `write_strides` -/
 
-private lemma ws_vals_set (o : Slice Std.Usize) (j x : Std.Usize) :
-    vals (o.set j x) = (vals o).set j.val x.val :=
-  slice_map_set o (·.val) j x
-
 private def ws_post (dims out : Slice Std.Usize) :
     core.result.Result Unit LayoutKernelError × Slice Std.Usize → Prop
   | (.Ok _, o') => (∀ i ≤ dims.length, ((vals dims).take i).prod ≤ Usize.max) ∧
@@ -495,10 +471,10 @@ private lemma ws_loop_spec (dims out : Slice Std.Usize) (hlen : dims.length = ou
       have hset : vals (o.set j s) =
           (PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides (vals dims)).take (j.val + 1) ++
             (vals out).drop (j.val + 1) := by
-        rw [ws_vals_set, ho]
+        rw [vals_set, ho]
         exact list_set_step _ _ _ _ (by simpa) (by rw [vals_length]; omega) hE.symm
       have htake : ((vals dims).take (j.val + 1)).prod = s.val * (dims.val[j.val]).val := by
-        rw [List.prod_take_succ _ _ (by simpa using hlt'), vals_get, hs]
+        rw [List.prod_take_succ _ _ (by simpa using hlt'), vals_getElem, hs]
       wp_checked_mul' hchk | z hz hz1
       · wp_ok ⟨rfl, j.val, hlt', hfit, by omega, hset⟩
       · wp_add_one_slice dims j hlt' as j1 hj1'
@@ -670,7 +646,7 @@ private lemma ami_zero_prefix_spec (m : Slice Std.Usize) (e : Std.Usize) (he : e
       wp_add_one j as j1 hj1'
       have hjm : j.val < m.length := by omega
       wp_ok ⟨⟨by simp [hl], by omega, by
-        rw [ws_vals_set, hv, hj1']
+        rw [vals_set, hv, hj1']
         exact list_set_step _ _ _ _ (by simpa using hjm) (by simpa using hjm) (by simp)⟩, by omega⟩
     · rw [show j.val = e.val by omega] at hv; wp_ok ⟨hl, hv⟩
   · exact ⟨rfl, by simp, by simp⟩
@@ -765,7 +741,7 @@ private lemma ami_step_spec (shape idx : Slice Std.Usize) (h : shape.length = id
     have := usize_val_le_max (shape.val[0]'h0s)
     wp_bind (Usize.add_spec (y := 1#usize) (by simp; omega)) => i2 hi2
     wp_bind (Slice.update_spec idx 0#usize i2 (by simpa using h0i)) as m rfl
-    wp_ok (Or.inl ⟨rfl, h0s, by omega, by omega, by simp, by rw [ws_vals_set, hI]; simp [hi2]⟩)
+    wp_ok (Or.inl ⟨rfl, h0s, by omega, by omega, by simp, by rw [vals_set, hI]; simp [hi2]⟩)
   · simp only [hl, ↓reduceIte]; wp_ok (Or.inr ⟨rfl, rfl⟩)
 
 private lemma ami_spec (shape idx : Slice Std.Usize) :
@@ -799,7 +775,7 @@ private lemma ami_spec (shape idx : Slice Std.Usize) :
           apply WP.spec_mono (Slice.update_spec idx p i4 hpl')
           rintro m rfl
           simp only [hps, ↓reduceIte]
-          exact ⟨by simp, by rw [ws_vals_set, hI]; congr 1⟩
+          exact ⟨by simp, by rw [vals_set, hI]; congr 1⟩
         · wp_ok ⟨rfl, by simp [Nat.not_lt.2 hge]⟩
       · rintro m1 ⟨hl1, hv1⟩
         wp_bind (ami_zero_prefix_spec m1 p (by omega)) as m2 ⟨hl2, hv2⟩
@@ -1101,7 +1077,7 @@ theorem broadcast_linear_index_total (out : Std.Usize)
 
 private lemma bl_ne_zero (s : Slice Std.Usize) (h : 0 ∉ vals s) (k : ℕ) (hk : k < s.length) :
     (s.val[k]'hk).val ≠ 0 := fun e =>
-  h (e ▸ vals_get s k (by simpa using hk) ▸ List.getElem_mem _)
+  h (e ▸ vals_getElem s k (by simpa using hk) ▸ List.getElem_mem _)
 
 private lemma bl_loop_spec (out : Std.Usize)
     (output_dims dims strides output_strides : Slice Std.Usize)
