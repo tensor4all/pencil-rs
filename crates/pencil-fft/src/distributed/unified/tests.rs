@@ -7,15 +7,25 @@ use super::*;
 use crate::distributed::{CollectionError, FftError, MPI_TEST_LOCK, TransposeMethod};
 use crate::{Complex, DistributedLayout, FftNorm, FftnOptions};
 
-/// The descriptor tag and the manifest pin must move together.
 #[test]
 fn pinned_backend_revision_matches_the_manifest() {
     let manifest = include_str!("../../../Cargo.toml");
-    let pin = format!("rev = \"{TENFERRO_REVISION_TAG:016x}");
-    assert!(
-        manifest.contains(&pin),
-        "the tenferro pin in Cargo.toml does not start with the descriptor tag {TENFERRO_REVISION_TAG:016x}"
-    );
+    let tag = TENFERRO_REVISION_TAG.to_be_bytes();
+    assert_eq!(tag[..2], [0, 0]);
+    for (name, offset) in [
+        ("tenferro-fft", 2),
+        ("tenferro-cpu", 4),
+        ("tenferro-tensor", 6),
+    ] {
+        let pin = format!("version = \"=0.{}.{}\"", tag[offset], tag[offset + 1]);
+        let key = format!("{name} = ");
+        assert!(
+            manifest
+                .lines()
+                .any(|line| line.starts_with(&key) && line.contains(&pin)),
+            "expected {name} with {pin} in Cargo.toml"
+        );
+    }
 }
 
 /// The backend error stays reachable through the public error's source, so a

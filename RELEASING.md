@@ -21,13 +21,12 @@ part of this release.
   FFTW (>= 3.3.9 with threads for multi-thread plans) prerequisites documented
   in [README.md](README.md#prerequisites), [`pencil-fft`](crates/pencil-fft/README.md),
   and [`pencil-io`](crates/pencil-io/README.md).
-- For prerequisite A4, replace `pencil-fft`'s unpublishable `tenferro-fft`,
-  `tenferro-cpu`, and `tenferro-tensor` git pin (`094f1b9`) with a published
-  tenferro release that includes the same entry points, native `fftw` R2R/DHT,
-  and [the length-one scratch reuse fix](https://github.com/tensor4all/tenferro-rs/pull/3122)
-  missing from `0.14.0` (never `0.13.x` or path dependencies). Run
-  `distributed_unified_no_alloc` and `distributed_unified_fftw` against that
-  release and update `Cargo.toml`, `Cargo.lock`, and these docs together.
+- Prerequisite A4 is satisfied by the exact crates.io pins for `tenferro-fft`
+  0.18.0, `tenferro-cpu` 0.17.0, and `tenferro-tensor` 0.17.0. They support
+  native FFTW R2R/DHT and include the [length-one scratch reuse fix](https://github.com/tensor4all/tenferro-rs/pull/3122).
+  When changing these pins, update the collective descriptor tag, `Cargo.lock`,
+  and the documentation together. Rerun `distributed_unified_no_alloc` and
+  `distributed_unified_fftw` against the new releases.
 - Use a clean checkout, separate target directories per compiler, and optional
   private Cargo home isolation; never include credentials or environment dumps
   in logs or `.crate` archives.
@@ -116,11 +115,8 @@ again at release time; dry-run success is not registry acceptance.
 
 Publish `pencil-array` first. Wait until it is available in the registry index
 before publishing `pencil-fft`; `pencil-io` depends only on `pencil-array` and
-can follow it. `pencil-fft`'s first published release must build without the
-unpublishable git pin, so it ships only after the A4 re-check above replaces
-that pin with a published tenferro release. Workspace dry-runs stage
-dependencies locally; this does not prove those versions have propagated in the
-real registry.
+can follow it. Workspace dry-runs stage dependencies locally and do not prove
+that those versions have propagated in the real registry.
 
 All intercrate path dependencies also specify `version = "0.1.0"`, Cargo's
 compatible `^0.1.0` range (`>=0.1.0, <0.2.0`). Packaged manifests use registry
