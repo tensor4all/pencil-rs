@@ -1,7 +1,7 @@
 name = "PencilSpec"
 version = "0.1.0"
 keywords = ["math"]
-defaultTargets = ["PencilSpec"]
+defaultTargets = ["PencilSpec", "PencilSpecTests"]
 
 [leanOptions]
 pp.unicode.fun = true # pretty-prints `fun a ↦ b`
@@ -19,3 +19,6 @@ subDir = "backends/lean"
 
 [[lean_lib]]
 name = "PencilSpec"
+
+[[lean_lib]]
+name = "PencilSpecTests"

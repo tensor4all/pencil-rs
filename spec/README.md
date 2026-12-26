@@ -434,19 +434,30 @@ Formal proofs cover `Spec/`, `Algorithm/`, and the kernels in
 
 ## Verification
 
-Lean 4 (`leanprover/lean4:v4.36.0`, `mathlib v4.36.0`, and pinned
-`AeneasVerif/aeneas` runtime; validates `aeneas_kernels.tsv`,
-`check_aeneas_manifests.sh`, comment-aware `audit_layers.py`, zero-`sorry`
-`PencilSpec` build, `test_layer_audit.sh`, two-sided `Spec` witnesses and
-counterexamples in `test_spec_soundness.sh`, and declaration namespace,
-source-range provenance, `moduleData` imports, and `{propext, Classical.choice,
-Quot.sound}` axioms):
+Run the verifier with Lean 4.36.0, Mathlib 4.36.0 and the pinned Aeneas runtime:
 
 ```sh
 cd spec
 lake exe cache get
 ./verify_lean.sh
 ```
+
+`verify_lean.sh` checks the Aeneas manifests, runs `audit_layers.py`, builds
+both Lake libraries, rejects `sorry` warnings and runs `test_layer_audit.sh`.
+It then audits each import-only root in a separate Lean process:
+
+- [`PencilSpec`](PencilSpec.lean) must not import the tests. Its imports must
+  respect the `Spec`, `Algorithm`, `Impl` layer order.
+- [`PencilSpecTests`](PencilSpecTests.lean) may depend on `PencilSpec` only
+  through `PencilSpec.Spec.*`. The audit counts exactly 183 source-ranged
+  theorems, including private ones, and checks the three alternative witnesses
+  in [`Fixtures`](PencilSpecTests/Fixtures.lean). Use named theorems instead of
+  `example` so the audit can inspect each proof.
+
+Both audits check module coverage, declaration ownership and source ranges.
+Every declaration, including generated lemmas, may use only `propext`,
+`Classical.choice` and `Quot.sound` as axioms. The static audit also rejects
+native decision procedures and `#eval` in both libraries.
 
 ### Aeneas kernel registry
 

@@ -13,11 +13,11 @@ fi
 
 python3 -B audit_layers.py PencilSpec
 
-echo "Building PencilSpec..."
+echo "Building PencilSpec and PencilSpecTests..."
 BUILD_LOG="$(mktemp "${TMPDIR:-/tmp}/pencil-lean-build.XXXXXX")"
 LEAN_PATHS="$(mktemp "${TMPDIR:-/tmp}/pencil-lean-paths.XXXXXX")"
 trap 'rm -f -- "$BUILD_LOG" "$LEAN_PATHS"' EXIT
-lake build 2>&1 | tee "$BUILD_LOG"
+lake build PencilSpec PencilSpecTests 2>&1 | tee "$BUILD_LOG"
 if grep -Eq "declaration uses ['\`]sorry['\`]" "$BUILD_LOG"; then
   echo "error: Lean build reported declaration uses sorry" >&2
   exit 1
@@ -25,24 +25,28 @@ fi
 
 if [[ "${SKIP_LAYER_MUTATIONS:-0}" != 1 ]]; then
   bash test_layer_audit.sh
-  bash test_spec_soundness.sh
 fi
 
 # NUL-separated identifier paths via file so `set -e` sees a failing `find` on bash 3.2.
 find . -name .lake -prune -o -name '*.lean' -print0 > "$LEAN_PATHS"
 EXPECTED_PATHS=""
+EXPECTED_TEST_PATHS=""
 while IFS= read -r -d '' path; do
   path=${path#./}
   if [[ ! "$path" =~ ^[A-Za-z_][A-Za-z0-9_]*(/[A-Za-z_][A-Za-z0-9_]*)*\.lean$ ]]; then
     echo "error: Lean source path is not a plain identifier path: $path" >&2
     exit 1
   fi
-  EXPECTED_PATHS+="$path"$'\n'
+  case "$path" in
+    PencilSpecTests.lean|PencilSpecTests/*) EXPECTED_TEST_PATHS+="$path"$'\n' ;;
+    PencilSpec.lean|PencilSpec/*) EXPECTED_PATHS+="$path"$'\n' ;;
+    *) echo "error: unexpected Lean source path: $path" >&2; exit 1 ;;
+  esac
 done < "$LEAN_PATHS"
 
-echo "Auditing every declaration and module import edge in PencilSpec..."
-EXPECTED_PATHS="$EXPECTED_PATHS" lake env lean --stdin <<'LEAN'
-import PencilSpec
+audit_root() {
+  echo "Auditing $1..."
+  { printf 'import %s\n' "$1"; cat <<'LEAN'
 import Lean
 
 open Lean
@@ -50,6 +54,27 @@ open Lean
 -- Reject `sorryAx` and `native_decide` by allowing only the three standard axioms.
 #eval show CoreM Unit from do
   let env ← getEnv
+  let root := ((← IO.getEnv "AUDIT_ROOT").getD "").toName
+  let tests := root == `PencilSpecTests
+  let modules := Std.HashSet.ofArray env.header.moduleNames
+  if !tests then
+    for mod in env.header.moduleNames do
+      if (`PencilSpecTests).isPrefixOf mod then
+        throwError "PencilSpec imports PencilSpecTests: {mod}"
+  else
+    let mut pending := #[(root, #[root])]
+    let mut visited : Std.HashSet Name := {}
+    let mut cursor := 0
+    while cursor < pending.size do
+      let (mod, path) := pending[cursor]!
+      cursor := cursor + 1
+      if mod == `PencilSpec || (`PencilSpec.Algorithm).isPrefixOf mod || (`PencilSpec.Impl).isPrefixOf mod then
+        throwError "PencilSpecTests transitive non-Spec dependency: {" -> ".intercalate (path.toList.map Name.toString)}"
+      let some idx := env.getModuleIdx? mod | throwError "missing module {mod}"
+      for imp in env.header.moduleData[idx]!.imports do
+        if !visited.contains imp.module then
+          visited := visited.insert imp.module
+          pending := pending.push (imp.module, path.push imp.module)
   let allowed : Std.HashSet Name :=
     Std.HashSet.ofList [``propext, ``Classical.choice, ``Quot.sound]
   let aeneasExtractedModules : Std.HashSet Name :=
@@ -57,9 +82,11 @@ open Lean
       |>.filter (!·.isEmpty) |>.map String.toName)
   if aeneasExtractedModules.isEmpty then
     throwError "AENEAS_EXTRACTED_MODULES is empty"
-  for registered in aeneasExtractedModules do
-    if !env.header.moduleNames.contains registered then
-      throwError "registered Aeneas module {registered} is not reachable from PencilSpec.lean"
+  if !tests then
+    for registered in aeneasExtractedModules do
+      if !modules.contains registered then
+        throwError "registered Aeneas module {registered} is not reachable from PencilSpec.lean"
+  let mut theorems := 0
   let expected := ((← IO.getEnv "EXPECTED_PATHS").getD "").splitOn "\n" |>.filter (!·.isEmpty)
   let mut audited : Std.HashSet String := {}
   let mut checked : Nat := 0
@@ -90,10 +117,12 @@ open Lean
   for modIdx in [:env.header.moduleNames.size] do
     let modName := env.header.moduleNames[modIdx]!
     let modData := env.header.moduleData[modIdx]!
-    if modName == `PencilSpec || (`PencilSpec).isPrefixOf modName then
+    if root.isPrefixOf modName then
+      if modName == root && !modData.constants.isEmpty then
+        throwError "root module must be import-only: {root}"
       audited := audited.insert ("/".intercalate (modName.components.map Name.toString) ++ ".lean")
       let components := modName.toString.splitOn "."
-      if components.length > 1 then
+      if !tests && components.length > 1 then
         let layer := components.drop 1 |>.headD ""
         let rank := match layer with
           | "Spec" => some 0
@@ -105,10 +134,17 @@ open Lean
         else
           throwError "out-of-layer Lean module namespace: {modName}"
       importsByModule := importsByModule.insert modName (modData.imports.map (·.module))
+      -- A theorem can precede its native_decide helper axiom in the module table.
+      for info in modData.constants do
+        if let .axiomInfo _ := info then
+          throwError "custom axiom in {modName}: {info.name}"
       for info in modData.constants do
         let declName := info.name
         let userName := Lean.privateToUserName declName
-        let underSelf := modName.isPrefixOf userName
+        let mut owner := userName
+        while !owner.isAnonymous && !modules.contains owner do
+          owner := owner.getPrefix
+        let underSelf := owner == modName
         let kindOk :=
           if isEqLemmaName userName then
             match info with
@@ -117,6 +153,9 @@ open Lean
           else
             true
         let hasNoSourceRange := (← findDeclarationRanges? declName).isNone
+        if tests && !hasNoSourceRange then
+          if let .thmInfo _ := info then
+            theorems := theorems + 1
         let isValidImportedAux :=
           hasNoSourceRange &&
           kindOk &&
@@ -131,7 +170,7 @@ open Lean
         let posLe (a b : Lean.Position) : Bool :=
           a.line < b.line || (a.line == b.line && a.column ≤ b.column)
         let isAeneasDiscriminantInst : Bool ←
-          if !aeneasExtractedModules.contains modName ||
+          if tests || !aeneasExtractedModules.contains modName ||
               layers[modName]? != some 2 ||
               !Meta.isInstanceCore env declName then
             pure false
@@ -157,8 +196,6 @@ open Lean
             | _, _ => pure false
         if !underSelf && !isValidImportedAux && !isAeneasDiscriminantInst then
           throwError "declaration outside module namespace in {modName}: {userName}"
-        if let .axiomInfo _ := info then
-          throwError "custom axiom in {modName}: {declName}"
         for ax in ← collectAxioms declName do
           if !allowed.contains ax then
             throwError "{declName} in {modName} depends on nonstandard axiom {ax}"
@@ -166,9 +203,19 @@ open Lean
 
   for path in expected do
     if !audited.contains path then
-      throwError "{path} is not imported by PencilSpec.lean, so it was not audited"
+      throwError "{path} is not imported by {root}.lean, so it was not audited"
   if expected.isEmpty || checked == 0 then
     throwError "nothing to audit"
+
+  if tests then
+    if theorems != 183 then
+      throwError "expected 183 soundness theorems, found {theorems}"
+    for witness in [`PencilSpecTests.Fixtures.remFirstPartition1D, `PencilSpecTests.Fixtures.allOnRank0,
+                    `PencilSpecTests.Fixtures.rowMajor2D] do
+      if !env.contains witness then
+        throwError "missing soundness witness {witness}"
+    IO.println s!"Verified {theorems} soundness theorems and 3 witnesses; audited {checked} declarations across {audited.size} test modules."
+    return
 
   for selectedRank in [0, 1, 2] do
     for (start, startRank) in layers.toList do
@@ -197,3 +244,8 @@ open Lean
 
   IO.println s!"Verified {checked} declarations across {audited.size} modules; moduleData imports obey Spec < Algorithm < Impl and only propext, Classical.choice and Quot.sound."
 LEAN
+  } | AUDIT_ROOT="$1" EXPECTED_PATHS="$2" lake env lean --stdin
+}
+
+audit_root PencilSpec "$EXPECTED_PATHS"
+audit_root PencilSpecTests "$EXPECTED_TEST_PATHS"
