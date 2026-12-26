@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static source layout, comment-aware namespace, and sorry/admit audit for PencilSpec."""
+"""Check source layout, namespaces and forbidden tokens in both Lean libraries."""
 
 from __future__ import annotations
 
@@ -151,55 +151,75 @@ def strip_lean_comments_and_strings(text: str, path: Path) -> str:
     return "".join(out)
 
 
-def check_forbidden_tokens(stripped: str, path: Path) -> None:
-    # Use Unicode Lean identifier boundaries (including `'`) so identifiers
-    # such as `addDecl'` and `addDeclα` are not falsely flagged.
+def check_forbidden_tokens(stripped: str, path: Path, tests: bool) -> None:
+    # Unicode identifier boundaries prevent matching longer Lean identifiers.
     if re.search(r"(?<![\w'])(?:sorry|admit)(?![\w'])", stripped):
         raise SystemExit(f"forbidden 'sorry' or 'admit' in {path}")
     if re.search(r"#guard_msgs(?![\w'])", stripped):
         raise SystemExit(f"forbidden '#guard_msgs' in {path}")
     if re.search(
-        r"(?<![\w'])(?:run_cmd|run_elab|elab_rules|addDecl)(?![\w'])",
-        stripped,
+        r"(?<![\w'])(?:run_cmd|run_elab|elab_rules|addDecl)(?![\w'])", stripped
     ):
         raise SystemExit(f"forbidden metaprogramming declaration hook in {path}")
+    if re.search(
+        r"(?<![\w'])(?:native_decide|bv_decide|ofReduceBool|ofReduceNat|importModules)(?![\w'])"
+        r"|\+\s*native(?![\w'])|#eval(?![\w'])",
+        stripped,
+    ):
+        raise SystemExit(f"forbidden metaprogramming or native reduction token in {path}")
+    if tests and re.search(r"(?<![\w'])example(?![\w'])", stripped):
+        raise SystemExit(f"forbidden 'example' in PencilSpecTests: {path}")
+
+
+IMPORT = re.compile(r"\b(?:(?:public|meta)\s+)*import\s+(?:all\s+)?([\w.]+)")
 
 
 def main() -> int:
     root = Path(sys.argv[1] if len(sys.argv) > 1 else "PencilSpec")
-    files = sorted(root.rglob("*.lean"))
-    if not files:
-        raise SystemExit(f"no Lean modules under {root}")
-
-    for path in sorted(root.parent.rglob("*.lean")):
+    spec_dir = root.parent
+    if root.name != "PencilSpec":
+        raise SystemExit(f"expected PencilSpec root, found {root}")
+    counts = {"PencilSpecTests": 0, "PencilSpec": 0}
+    for name in counts:
+        if not (spec_dir / f"{name}.lean").is_file():
+            raise SystemExit(f"missing Lean root: {name}.lean")
+    for path in sorted(spec_dir.rglob("*.lean")):
         if ".lake" in path.parts:
             continue
-        if path != root.parent / "PencilSpec.lean" and root not in path.parents:
+        parts = path.relative_to(spec_dir).with_suffix("").parts
+        root_name = parts[0]
+        tests = root_name == "PencilSpecTests"
+        if root_name not in counts or (not tests and len(parts) > 1 and (
+            len(parts) < 3 or parts[1] not in {"Spec", "Algorithm", "Impl"}
+        )):
             raise SystemExit(f"out-of-layer module path: {path}")
+        counts[root_name] += 1
 
-    for path in files:
-        parts = path.relative_to(root).with_suffix("").parts
-        if len(parts) < 2 or parts[0] not in {"Spec", "Algorithm", "Impl"}:
-            raise SystemExit(f"out-of-layer module path: {path}")
-        expected = "PencilSpec." + ".".join(parts)
         raw = path.read_text(encoding="utf-8")
         stripped = strip_lean_comments_and_strings(raw, path)
-        namespaces = re.findall(r"^[ \t]*namespace\s+([A-Za-z0-9_.]+)", stripped, re.M)
-        if not namespaces or namespaces[0] != expected:
-            actual = namespaces[0] if namespaces else "<none>"
-            raise SystemExit(
-                f"out-of-layer namespace: {path}: expected {expected}, found {actual}"
-            )
-        check_forbidden_tokens(stripped, path)
+        check_forbidden_tokens(stripped, path, tests)
+        if len(parts) == 1:
+            if IMPORT.sub("", stripped).strip():
+                raise SystemExit(f"root file must be import-only: {path}")
+        else:
+            expected = ".".join(parts)
+            namespaces = re.findall(r"^[ \t]*namespace\s+([A-Za-z0-9_.]+)", stripped, re.M)
+            if not namespaces or namespaces[0] != expected:
+                actual = namespaces[0] if namespaces else "<none>"
+                raise SystemExit(
+                    f"out-of-layer namespace: {path}: expected {expected}, found {actual}"
+                )
+        for module in IMPORT.findall(stripped):
+            dependency = module.split(".", 1)[0]
+            if tests and dependency == "PencilSpec" and not module.startswith("PencilSpec.Spec."):
+                raise SystemExit(f"PencilSpecTests may import only PencilSpec.Spec.*: {path}: {module}")
+            if not tests and dependency == "PencilSpecTests":
+                raise SystemExit(f"PencilSpec imports PencilSpecTests: {path}: {module}")
 
-    root_file = root.parent / "PencilSpec.lean"
-    if root_file.is_file():
-        root_stripped = strip_lean_comments_and_strings(
-            root_file.read_text(encoding="utf-8"), root_file
-        )
-        check_forbidden_tokens(root_stripped, root_file)
-
-    print(f"Layer source audit passed: {len(files)} modules; paths and namespaces match.")
+    for name, count in counts.items():
+        if count < 2:
+            raise SystemExit(f"no Lean modules under {name}")
+        print(f"Layer source audit passed: {count} files in {name}.")
     return 0
 
 
