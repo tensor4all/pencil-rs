@@ -116,17 +116,16 @@ def Agreed [NeZero n] (w : Fin n → Fin 5 → ℕ) : Prop :=
 instance [NeZero n] (w : Fin n → Fin 5 → ℕ) : Decidable (Agreed w) := by
   unfold Agreed; infer_instance
 
+private theorem pairwise_eq_iff_eq_zero [NeZero n] {β : Type} (w : Fin n → β) :
+    (∀ r ∈ univ, ∀ s ∈ univ, w r = w s) ↔ ∀ r, w r = w 0 :=
+  ⟨fun h r => h r (mem_univ _) 0 (mem_univ _), fun h r _ s _ => (h r).trans (h s).symm⟩
+
 /-- The 5-word bridge: `agree_header` succeeds iff every rank sent the same words. -/
 theorem agreed_iff [NeZero n] (w : Fin n → Fin 5 → ℕ) (bound : ∀ r i, w r i < 2 ^ 64) :
     Agreed w ↔ ∀ r, w r = w 0 := by
-  have bridge := agreeHeader_complement_iff 64 (univ_nonempty (α := Fin n)) 5 w
-    (fun r _ i => bound r i)
-  unfold Agreed
-  constructor
-  · intro h r
-    exact bridge.1 (fun i => (h i).symm) r (mem_univ _) 0 (mem_univ _)
-  · intro h i
-    exact (bridge.2 (fun r _ s _ => (h r).trans (h s).symm) i).symm
+  rw [← pairwise_eq_iff_eq_zero, ← agreeHeader_complement_iff 64 univ_nonempty 5 w
+    fun r _ i => bound r i]
+  exact forall_congr' fun _ => eq_comm
 
 def backendWords : Provider → List ℕ
   | .cpu => [0, 0, 0]
@@ -239,8 +238,8 @@ instance [NeZero n] (calls : Fin n → RankCall) : Decidable (DescriptorAgrees c
 private theorem pairedChunks_iff_all_eq_zero [NeZero n] {len : ℕ} (word : Fin n → Fin len → ℕ)
     (bound : ∀ q i, word q i < 2 ^ 64) :
     pairedChunks (univ_nonempty (α := Fin n)) word ↔ ∀ q, word q = word 0 := by
-  rw [pairedChunks_eq (univ_nonempty (α := Fin n)) word (fun q _ i => bound q i)]
-  exact ⟨fun h q => h q (mem_univ _) 0 (mem_univ _), fun h q _ t _ => (h q).trans (h t).symm⟩
+  rw [pairedChunks_eq (univ_nonempty (α := Fin n)) word (fun q _ i => bound q i),
+    pairwise_eq_iff_eq_zero]
 
 theorem word_eq_zero_iff_descriptorAgrees [NeZero n] (calls : Fin n → RankCall) {len : ℕ}
     (hlen : ∀ r, (calls r).desc.words.length = len) :

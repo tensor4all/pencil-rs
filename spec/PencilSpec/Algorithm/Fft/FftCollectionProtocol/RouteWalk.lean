@@ -278,39 +278,33 @@ private theorem check_not_mem_replicate_stages (t : ℕ) (tail : List Gate)
   obtain ⟨l, hrep, hl⟩ := List.mem_flatten.mp h
   obtain ⟨-, rfl⟩ := List.mem_replicate.mp hrep; simp at hl
 
+/-- What each outcome of the walk says about the spectrum verdict and the overlap flag. -/
+private theorem walk_outcome {p : ℕ} {gs : List Gate} {a : Acc n} :
+    match walk f ov rej p gs a with
+    | .invalidSpectrum => rej = true
+    | .success => Gate.check ∈ gs → rej = false
+    | .overlapPanic .. => ov = true
+    | _ => True := by
+  have overlapped {o site p} (h : f.panicAt ov p = some (o, site)) : ov = true := by
+    unfold Faults.panicAt at h
+    split at h <;> simp_all
+  fun_induction walk f ov rej p gs a <;> first
+    | trivial
+    | exact overlapped ‹_›
+    | (split at * <;> simp_all)
+
 theorem walk_invalid {p : ℕ} {gs : List Gate} {a : Acc n}
     (h : walk f ov rej p gs a = .invalidSpectrum) : rej = true := by
-  induction gs generalizing p a with
-  | nil => simp only [walk] at h; split at h <;> cases h
-  | cons g gs ih =>
-    cases g <;> simp only [walk] at h
-    · exact ih h
-    · split at h <;> [cases h; (split at h <;> [ (split at h <;> [cases h; exact ih h]); cases h])]
-    · split at h <;> [cases h; (split at h <;> [assumption; exact ih h])]
+  simpa [h] using walk_outcome (f := f) (ov := ov) (rej := rej) (p := p) (gs := gs) (a := a)
 
 /-- A run that reaches the C2R check succeeds only after an accepted spectrum. -/
 theorem walk_success {p : ℕ} {gs : List Gate} {a : Acc n}
     (h : walk f ov rej p gs a = .success) (checked : Gate.check ∈ gs) : rej = false := by
-  induction gs generalizing p a with
-  | nil => cases checked
-  | cons g gs ih =>
-    cases g <;> simp only [walk] at h
-    · exact ih h (by simpa using checked)
-    · split at h <;> [cases h; (split at h <;> [(split at h <;> [cases h; exact ih h (by simpa using checked)]); cases h])]
-    · split at h <;> [cases h; (split at h <;> [cases h; simpa using ‹¬rej = true›])]
+  simpa [h, checked] using walk_outcome (f := f) (ov := ov) (rej := rej) (p := p) (gs := gs) (a := a)
 
 theorem walk_panic {p : ℕ} {gs : List Gate} {a : Acc n} {o : Fin n} {site : Site}
     {w : Fin n → Bool} (h : walk f ov rej p gs a = .overlapPanic o site w) : ov = true := by
-  induction gs generalizing p a with
-  | nil => simp only [walk] at h; split at h <;> cases h
-  | cons g gs ih =>
-    cases g <;> simp only [walk] at h
-    · exact ih h
-    · split at h
-      · rename_i panic; unfold Faults.panicAt at panic
-        split at panic <;> [(split at panic <;> [exact (Bool.and_eq_true _ _).mp ‹_› |>.1; cases panic]); cases panic]
-      · split at h <;> [(split at h <;> [cases h; exact ih h]); cases h]
-    · split at h <;> [cases h; (split at h <;> [cases h; exact ih h])]
+  simpa [h] using walk_outcome (f := f) (ov := ov) (rej := rej) (p := p) (gs := gs) (a := a)
 
 /-- Layouts stay equal on every rank when only the first stage commits, so a deferred stage error
 never makes a later transition's agreed preflight fail. -/

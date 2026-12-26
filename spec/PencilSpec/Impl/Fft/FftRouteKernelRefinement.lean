@@ -1505,7 +1505,7 @@ theorem assign_r2r_kind_indices_refines_r2rRequest {N : ℕ} (rawAxes : List ℤ
     · obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp ha
       have hj' : j < listed.length := by omega
       have hv : (vals listed)[j]'(by simpa using hj') = resolved[j].val := by simp [hl]
-      rw [PencilSpec.Algorithm.Fft.R2rRequest.bindKinds_getElem resolved hnd kinds hlen' j hj, ← hv,
+      rw [PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution.bindKinds_getElem resolved hnd kinds hlen' j hj, ← hv,
         hset j hj', hk]
       rfl
     · have hna : a.val ∉ vals listed := by

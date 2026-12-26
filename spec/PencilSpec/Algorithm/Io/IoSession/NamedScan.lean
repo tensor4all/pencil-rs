@@ -283,7 +283,6 @@ private theorem checkRecord_some_namedValid (f : Fields) (headerFramed : Bool)
       f.global f.extra metadata payload f.typ f.width committed = true := by
   obtain ⟨hlayout, hname, hcode, hwidth, hdims, elems, hprefix, hproduct, hpayload,
       hbytes, _, _⟩ := checkRecord_some_facts f metadata payload bytes supported hcheck
-  have hproductSpec : checkedPrefixProduct wordMax 1 (f.global ++ f.extra) = some elems := hprefix
   have hLayoutProp : 0 < f.global.length ∧ f.global.length + f.extra.length ≤ 1024 ∧
       metadata = 16 + (f.global.length + f.extra.length) * 8 := by
     unfold recordLayout at hlayout
@@ -295,7 +294,7 @@ private theorem checkRecord_some_namedValid (f : Fields) (headerFramed : Bool)
   have hproductLe : elems * f.width ≤ wordMax := by rw [hproduct]; exact hbytes
   have hproductPayload : payload = elems * f.width := by rw [hproduct]; exact hpayload
   simp [namedCatalogRecordValid, hframe, hcommit, hname, hfresh, hLayoutProp, hcode,
-    hwidth, hproductSpec, hproductLe, hproductPayload]
+    hwidth, hprefix, hproductLe, hproductPayload]
   exact hDimsAppend
 
 private theorem validHeader_has_room {size p : ℕ} {a : Candidate}

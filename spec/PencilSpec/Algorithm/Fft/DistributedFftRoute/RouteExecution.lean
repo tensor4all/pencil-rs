@@ -94,6 +94,16 @@ noncomputable def executeRoute (p : Plan N) (bound : Fin N → Option R2rKind) (
     ((match d with | .forward => planRoute p | .inverse => (planRoute p).reverse).map
       (stageFor p bound d)) x
 
+/-- `bindKinds` on a duplicate-free list: position `i` takes kind `0` or kind `i`. -/
+theorem bindKinds_getElem (listed : List (Fin N)) (hnd : listed.Nodup) (kinds : List R2rKind)
+    (hlen : kinds.length = 1 ∨ kinds.length = listed.length) (i : ℕ) (hi : i < listed.length) :
+    bindKinds listed kinds listed[i] = kinds[if kinds.length = 1 then 0 else i]? := by
+  have hidx : listed.idxOf? listed[i] = some i := List.idxOf?_eq_some_iff.mpr
+    ⟨hi, rfl, fun j hj h => absurd (hnd.getElem_inj_iff.mp h) (by omega)⟩
+  by_cases h1 : kinds.length = 1
+  · simp [bindKinds, hidx, h1, Nat.mod_one]
+  · simp [bindKinds, hidx, h1, Nat.mod_eq_of_lt (hlen.resolve_left h1 ▸ hi : i < kinds.length)]
+
 theorem bindKinds_eq (axes : List (Fin N)) (hnd : axes.Nodup) (kinds : List R2rKind)
     (kind : Fin N → R2rKind) (hlen : kinds.length = 1 ∨ kinds.length = axes.length)
     (hk : ∀ i : Fin axes.length,
@@ -101,12 +111,8 @@ theorem bindKinds_eq (axes : List (Fin N)) (hnd : axes.Nodup) (kinds : List R2rK
     ∀ a ∈ axes, bindKinds axes kinds a = some (kind a) := by
   intro a ha
   obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp ha
-  have hidx : axes.idxOf? axes[i] = some i := List.idxOf?_eq_some_iff.mpr
-    ⟨hi, rfl, fun j hj h => absurd (hnd.getElem_inj_iff.mp h) (by omega)⟩
-  by_cases h1 : kinds.length = 1
-  · simpa [bindKinds, hidx, h1, Nat.mod_one] using hk ⟨i, hi⟩
-  · simpa [bindKinds, hidx, h1, Nat.mod_eq_of_lt (hlen.resolve_left h1 ▸ hi : i < kinds.length)]
-      using hk ⟨i, hi⟩
+  rw [bindKinds_getElem axes hnd kinds hlen i hi]
+  exact hk ⟨i, hi⟩
 
 theorem realAxis_eq_getLast {p : Plan N} {listed : List ℤ} {shape : Option (List ℕ)}
     {kinds : List R2rKind} (hreq : ValidRequest p listed shape kinds) (r : Fin N)

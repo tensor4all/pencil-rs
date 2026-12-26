@@ -323,6 +323,13 @@ theorem invoke_withEntry_checkedStandaloneCall [NeZero n] (j : Job n α)
   simpa only [reply, states, descriptorAgreedEq] using
     invoke_checkedStandaloneRun job x ws structural usable
 
+private theorem descriptorLen_eq [NeZero n] {calls : Fin n → RankCall}
+    (bounded : ∀ r, (calls r).desc.shape.length < 2 ^ 64 ∧
+      (calls r).desc.grid.length < 2 ^ 64 ∧ (calls r).desc.words.length < 2 ^ 64)
+    (plan : Agreed fun r => (calls r).planWords) (q : Fin n) :
+    (calls q).desc.words.length = (calls 0).desc.words.length :=
+  congrArg StandaloneHeader.descriptorLen (standalonePlanWords_agree_headers calls bounded plan q)
+
 /-- Direct bridge from `fusedDescriptorAndPreflight` over the actual `RankCall.desc.words` to
 `(Job.withEntry j calls).invoke`, proving `validateAgreed` from `planWords` + descriptor
 agreement and showing exact equivalence of preflight acceptance and per-rank rejection
@@ -336,28 +343,18 @@ theorem fusedDescriptorAndPreflight_eq_withEntry_invoke [NeZero n]
     (plan : Agreed fun r => (calls r).planWords)
     (hnonempty : 0 < (calls 0).desc.words.length)
     (hwordBound : ∀ q (i : Fin (calls 0).desc.words.length),
-      (calls q).desc.words[i.val]'(by
-        have hEq : (calls q).desc.words.length = (calls 0).desc.words.length :=
-          congrArg StandaloneHeader.descriptorLen
-            (standalonePlanWords_agree_headers calls bounded plan q)
-        rw [hEq]; exact i.isLt) < 2 ^ 64)
+      (calls q).desc.words[i.val]'(by rw [descriptorLen_eq bounded plan q]; exact i.isLt) < 2 ^ 64)
     (hstatic : (Job.withEntry j calls).static = false) :
     let j' := Job.withEntry j calls
     let word : Fin n → Fin (calls 0).desc.words.length → ℕ := fun q i =>
-      (calls q).desc.words[i.val]'(by
-        have hEq : (calls q).desc.words.length = (calls 0).desc.words.length :=
-          congrArg StandaloneHeader.descriptorLen
-            (standalonePlanWords_agree_headers calls bounded plan q)
-        rw [hEq]; exact i.isLt)
+      (calls q).desc.words[i.val]'(by rw [descriptorLen_eq bounded plan q]; exact i.isLt)
     let out := fusedDescriptorAndPreflight hnonempty word
       (fun q => (calls q).validateErr) (fun q => j'.pre x ws q)
     (∀ r, out r = none ↔ ∀ errs, j'.invoke x ws ≠ .rejected errs) ∧
     (∀ r e, out r = some e ↔ ∃ errs, j'.invoke x ws = .rejected errs ∧ errs r = e) := by
   intro j' word out
-  have hlen : ∀ q, (calls q).desc.words.length = (calls 0).desc.words.length := fun q =>
-    congrArg StandaloneHeader.descriptorLen (standalonePlanWords_agree_headers calls bounded plan q)
   have hwordEq_iff : (∀ q, word q = word 0) ↔ DescriptorAgrees calls :=
-    word_eq_zero_iff_descriptorAgrees calls hlen
+    word_eq_zero_iff_descriptorAgrees calls (descriptorLen_eq bounded plan)
   have hvalAgreed : (∀ q, word q = word 0) →
       ∀ q, (calls q).validateErr = (calls 0).validateErr := fun hw q => by
     have hentered : standaloneEntryAt calls = none := by

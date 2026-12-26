@@ -17,7 +17,7 @@ namespace PencilSpec.Algorithm.Fft.R2rRequest
 
 open PencilSpec.Spec.Fft.Dft PencilSpec.Spec.Fft.FftApi
 open PencilSpec.Spec.Fft.DistributedFft (Error Coord r2rError r2rErrorBounded)
-open PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution (bindKinds)
+open PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution (bindKinds bindKinds_getElem)
 
 variable {N : ℕ}
 
@@ -142,16 +142,6 @@ def r2rOutcome (N usizeMax : ℕ) (rawAxes : List ℤ) (shape : Option (List ℕ
     (r2rPrepareValidate usizeMax (stages.map fun s => (s.2, bound s.1))).map PrepareFailure.toError
 
 /-! ## Refinement of `Spec.Fft.DistributedFft.r2rError` -/
-
-/-- `bindKinds` on a duplicate-free list: position `i` takes kind `0` or kind `i`. -/
-theorem bindKinds_getElem (listed : List (Fin N)) (hnd : listed.Nodup) (kinds : List R2rKind)
-    (hlen : kinds.length = 1 ∨ kinds.length = listed.length) (i : ℕ) (hi : i < listed.length) :
-    bindKinds listed kinds listed[i] = kinds[if kinds.length = 1 then 0 else i]? := by
-  have hidx : listed.idxOf? listed[i] = some i := List.idxOf?_eq_some_iff.mpr
-    ⟨hi, rfl, fun j hj h => absurd (hnd.getElem_inj_iff.mp h) (by omega)⟩
-  by_cases h1 : kinds.length = 1
-  · simp [bindKinds, hidx, h1, Nat.mod_one]
-  · simp [bindKinds, hidx, h1, Nat.mod_eq_of_lt (hlen.resolve_left h1 ▸ hi : i < kinds.length)]
 
 private lemma pairs_prop_iff (P : Fin N → R2rKind → Prop) (listed : List (Fin N))
     (hnd : listed.Nodup) (kinds : List R2rKind)

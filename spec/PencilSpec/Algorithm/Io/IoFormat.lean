@@ -69,10 +69,9 @@ theorem rotateLeft_canonicalDims (extra spatial : List ℕ) :
 @[simp] theorem logicalDims_eq (extra spatial : List ℕ) :
     logicalDims extra spatial = spatial ++ extra := rotateLeft_canonicalDims _ _
 
-/-- One remainder and one quotient at each spatial or extra axis. -/
 theorem indices_roundTrip (dims : List ℕ) (n : ℕ) (hn : n < dims.prod) :
-    ValidExtra dims (colMajorDecode dims n) ∧ colMajorOffset dims (colMajorDecode dims n) = n := by
-  exact ⟨colMajorDecode_inBounds _ _ hn, colMajorOffset_decode _ _ hn⟩
+    ValidExtra dims (colMajorDecode dims n) ∧ colMajorOffset dims (colMajorDecode dims n) = n :=
+  ⟨colMajorDecode_inBounds _ _ hn, colMajorOffset_decode _ _ hn⟩
 
 private theorem bounds_append {ds es xs ys : List ℕ} (left : ValidExtra ds xs)
     (right : ValidExtra es ys) : ValidExtra (ds ++ es) (xs ++ ys) := by

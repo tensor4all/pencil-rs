@@ -34,6 +34,19 @@ lemma dftKernel_eq_cos_sub_sin (L p m : ℕ) :
       Real.cos_neg, Real.sin_neg, Complex.ofReal_neg]
   ring
 
+/-- Replacing the index `k` by `n - k` keeps the cosine and negates the sine. -/
+lemma dftMirror_trig (n j k : ℕ) (hn : 0 < n) (hk : k ≤ n) :
+    Real.cos (2 * Real.pi * ((j : ℝ) * ((n - k : ℕ) : ℝ)) / (n : ℝ)) =
+      Real.cos (2 * Real.pi * ((j : ℝ) * (k : ℝ)) / (n : ℝ)) ∧
+    Real.sin (2 * Real.pi * ((j : ℝ) * ((n - k : ℕ) : ℝ)) / (n : ℝ)) =
+      -Real.sin (2 * Real.pi * ((j : ℝ) * (k : ℝ)) / (n : ℝ)) := by
+  have hn0 : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr hn.ne'
+  have hangle : 2 * Real.pi * ((j : ℝ) * ((n - k : ℕ) : ℝ)) / (n : ℝ) =
+      -(2 * Real.pi * ((j : ℝ) * (k : ℝ)) / (n : ℝ)) + (j : ℤ) * (2 * Real.pi) := by
+    rw [Nat.cast_sub hk]; field_simp [hn0]; push_cast; ring
+  rw [hangle, Real.cos_add_int_mul_two_pi, Real.sin_add_int_mul_two_pi, Real.cos_neg, Real.sin_neg]
+  exact ⟨rfl, rfl⟩
+
 /-- Unnormalized FFTW-compatible Discrete Hartley Transform of a real sequence. -/
 noncomputable def dht (n : ℕ) (x : ℕ → ℝ) (k : ℕ) : ℝ :=
   ∑ j ∈ Finset.range n,

@@ -220,13 +220,16 @@ theorem le_globalMaxAbs {walk : Walk ι} {b p : ℕ} {r : ι} (hr : r ∈ R) {v 
   (le_foldr_max (List.mem_map_of_mem (f := fun v : Value => max |v.re| |v.im|) hv)).trans
     (Finset.le_sup' (fun r => localMaxAbs (finiteAt (walk r b) p)) hr)
 
-theorem globalMaxAbs_nonneg (walk : Walk ι) (b p : ℕ) : 0 ≤ globalMaxAbs H walk b p := by
+private theorem sup_foldr_max_nonneg (values : ι → List ℝ) :
+    0 ≤ R.sup' H fun r => (values r).foldr max 0 := by
   obtain ⟨r, hr⟩ := H
-  exact (foldr_max_nonneg _).trans (Finset.le_sup' (fun r => localMaxAbs (finiteAt (walk r b) p)) hr)
+  exact (foldr_max_nonneg _).trans (Finset.le_sup' (fun r => (values r).foldr max 0) hr)
 
-theorem globalMaxIm_nonneg (walk : Walk ι) (b p : ℕ) : 0 ≤ globalMaxIm H walk b p := by
-  obtain ⟨r, hr⟩ := H
-  exact (foldr_max_nonneg _).trans (Finset.le_sup' (fun r => localMaxIm (finiteAt (walk r b) p)) hr)
+theorem globalMaxAbs_nonneg (walk : Walk ι) (b p : ℕ) : 0 ≤ globalMaxAbs H walk b p :=
+  sup_foldr_max_nonneg H _
+
+theorem globalMaxIm_nonneg (walk : Walk ι) (b p : ℕ) : 0 ≤ globalMaxIm H walk b p :=
+  sup_foldr_max_nonneg H _
 
 theorem globalSumSq_eq (f : Value → ℝ) (walk : Walk ι) (b p : ℕ) (hs : globalMaxAbs H walk b p ≠ 0) :
     globalSumSq H f walk b p = sumSq (R := R) f walk b p * (globalMaxAbs H walk b p ^ 2)⁻¹ := by
